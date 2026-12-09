@@ -230,7 +230,7 @@ impl Os for System {
         command.arg("run").arg("--app").arg(app).arg("--data").arg(&self.options.data).arg("--launcher-pipe").arg(&name).arg("--launcher-ports").arg(ports);
         // What it holds only in memory (the vault's grants) carried to the next at a handover, and its heartbeat, as
         // on Unix (lifecycle.rs takes both from either; tests/node_flags.rs holds the two to what Node reads).
-        command.args(["--launcher-carries", "--launcher-heartbeat"]);
+        command.args(["--launcher-carries", "--launcher-heartbeat", "--launcher-sleep"]);
         command.stdin(Stdio::null()).creation_flags(CREATE_NEW_PROCESS_GROUP);
         let mut child = command.spawn()?;
         let pid = child.id();

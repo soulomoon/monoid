@@ -86,7 +86,7 @@ test("the core says every key of the parts it carries as it is written", () => {
   }
   assert.deepEqual(wrong, []);
   // Every part has words, those of the keys the base says among them (13 of the core's, 7 of those).
-  assert.equal(carried("zh").length, 20);
+  assert.equal(carried("zh").length, 21);
   assert.ok(n > 14_000, String(n));
 });
 

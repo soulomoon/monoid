@@ -3,7 +3,9 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EventEmitter } from "node:events";
 import { test } from "node:test";
+import { Readers } from "../src/read/pool.ts";
 import { Admin } from "../src/api/admin.ts";
 import { json } from "../src/api/request.ts";
 import { RUNTIME_KINDS } from "../src/agents/runtime.ts";
@@ -102,7 +104,7 @@ test("a batch given a line at a time is said to a client from before as the whol
   const lines = await ask({ accept: "application/x-ndjson" });
   assert.deepEqual(lines[0], { status: 200, body: { session: sessions[0] } });
   assert.equal(lines[1].status, 426, "a runtime it cannot read: told to update, as a GET of it is");
-  assert.deepEqual(lines[2], { status: 400, body: { error: "not read in a batch: /nope" } });
+  assert.deepEqual(lines[2], { status: 400, body: { error: "not read in a batch: /nope", errorCode: { key: "station.refused.badRequest", args: { status: 400 } } } });
   assert.deepEqual(lines, await ask({}), "each line as the whole batch's answer");
   const modern = await ask({ accept: "application/vnd.stillfail.batch-lines+json, application/json", "stillfail-runtimes": RUNTIME_KINDS.join(",") });
   assert.deepEqual(modern[1], { status: 200, body: { session: sessions[1] } });
@@ -207,4 +209,36 @@ for (const batch of [false, true]) test(`a device abandoning ${batch ? "a batch"
   await stream.reset(0);
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(signal?.aborted, true);
+});
+
+// The reader's refusals reach a device with the code it gave (read/pool.ts), and a refusal without one gets none made up (R2).
+test("a reader's valid code is passed on, an invalid one dropped, and an uncoded refusal gets none", async () => {
+  const answers: Record<string, Record<string, unknown>> = {
+    coded: { status: 404, error: "unknown session s1", errorCode: { key: "station.refused.chat.gone" } },
+    args: { status: 400, error: "too long", errorCode: { key: "station.refused.search.tooLong", args: { limit: 200 } } },
+    invalid: { status: 404, error: "unknown session s2", errorCode: { key: "not.a.key" } },
+    uncoded: { status: 404, error: "unknown session s3" },
+  };
+  const fake = () => {
+    const reader = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    reader.postMessage = (ask: { id: number; args: { case: string } }) => queueMicrotask(() => reader.emit("message", { id: ask.id, ...answers[ask.args.case] }));
+    reader.terminate = async () => 0;
+    reader.getHeapStatistics = async () => ({ used_heap_size: 0 });
+    return reader as never;
+  };
+  const data = mkdtempSync(join(tmpdir(), "reader-code-"));
+  const readers = new Readers(data, 1, fake);
+  try {
+    const refused = async (which: string) => {
+      const error = await readers.read("thread", { case: which }, "en").then(() => assert.fail("refused"), (e: unknown) => e as HttpError & { errorCode?: unknown });
+      return { status: error.status, message: error.message, errorCode: error.errorCode };
+    };
+    assert.deepEqual(await refused("coded"), { status: 404, message: "unknown session s1", errorCode: { key: "station.refused.chat.gone" } });
+    assert.deepEqual(await refused("args"), { status: 400, message: "too long", errorCode: { key: "station.refused.search.tooLong", args: { limit: 200 } } });
+    assert.deepEqual(await refused("invalid"), { status: 404, message: "unknown session s2", errorCode: undefined });
+    assert.deepEqual(await refused("uncoded"), { status: 404, message: "unknown session s3", errorCode: undefined });
+  } finally {
+    readers.close();
+    rmSync(data, { recursive: true, force: true });
+  }
 });

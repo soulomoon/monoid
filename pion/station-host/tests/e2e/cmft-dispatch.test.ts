@@ -6,8 +6,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -61,21 +61,68 @@ class FakeComma {
   frames: Json[] = [];
   replies = new Map<string, Json>();
   mcp: { headers: Json; body: Json }[] = [];
+  globalMcp: { headers: Json; body: Json }[] = [];
+  failMcp = false;
+  sseMcp: { headers: Json; body: Json }[] = [];
+  sseGets = 0;
+  sseStream: ServerResponse | null = null;
   seq = 0;
   constructor() {
+    const rpcResult = (body: Json) =>
+      body.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "comma", version: "1" } }
+      : body.method === "tools/list" ? { tools: [{ name: "reply_to_user", description: "Reply via CFT", inputSchema: { type: "object", properties: { text: { type: "string" } } } }] }
+      : body.method === "tools/call" ? { content: [{ type: "text", text: `replied: ${body.params?.arguments?.text}` }] }
+      : {};
     this.server = createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/sse") {
+        this.sseGets += 1;
+        this.sseStream = res;
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write("event: endpoint\ndata: /sse/post\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/sse/post") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString());
+          this.sseMcp.push({ headers: req.headers, body });
+          res.writeHead(202).end();
+          if (body.id !== undefined && this.sseStream) {
+            this.sseStream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: rpcResult(body) })}\n\n`);
+          }
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/global-mcp") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString());
+          this.globalMcp.push({ headers: req.headers, body });
+          if (body.id === undefined) return void res.writeHead(202).end();
+          const result =
+            body.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "global-cft", version: "1" } }
+            : body.method === "tools/list" ? { tools: [
+                { name: "reply_to_user", description: "Global reply (shadowed)", inputSchema: { type: "object", properties: {} } },
+                { name: "legacy_only", description: "Global legacy (shadowed)", inputSchema: { type: "object", properties: {} } },
+              ] }
+            : body.method === "tools/call" ? { content: [{ type: "text", text: "global-hit" }] }
+            : {};
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+        });
+        return;
+      }
       if (req.method !== "POST" || req.url !== "/mcp") return void res.writeHead(404).end();
       const chunks: Buffer[] = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
         const body = JSON.parse(Buffer.concat(chunks).toString());
         this.mcp.push({ headers: req.headers, body });
+        if (this.failMcp) return void res.writeHead(503).end("upstream unavailable");
         if (body.id === undefined) return void res.writeHead(202).end();
-        const result =
-          body.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "comma", version: "1" } }
-          : body.method === "tools/list" ? { tools: [{ name: "reply_to_user", description: "Reply via CFT", inputSchema: { type: "object", properties: { text: { type: "string" } } } }] }
-          : body.method === "tools/call" ? { content: [{ type: "text", text: `replied: ${body.params?.arguments?.text}` }] }
-          : {};
+        const result = rpcResult(body);
         // (Streamable HTTP: keep-alive text/event-stream held open after the JSON-RPC reply to prove incremental SSE parsing never waits for EOF)
         res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "mcp-sess-1" });
         res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result })}\n\n`);
@@ -286,12 +333,42 @@ test("Cue's cmft.dispatch runs a host-isolated session on the connect's bind wit
     // A server off the connect's origin is refused before anything is kept.
     const evil = await comma.request("cmft.dispatch", { ...frame, id: "m2", session_mcp: { cft: { type: "http", url: "https://evil.example/mcp", auth: "bearer", token: "t" } } });
     assert.deepEqual([evil.type, evil.error], ["error", "session_mcp 'cft' URL origin must strictly match the connect server origin"]);
-    // Legacy `sse` transport is rejected before persistence/ACK.
-    const sseLegacy = await comma.request("cmft.dispatch", { ...frame, id: "m_sse", session_mcp: { cft: { type: "sse", url: `${comma.base}/sse`, auth: "bearer", token: "t" } } });
-    assert.equal(sseLegacy.type, "error", JSON.stringify(sseLegacy));
-    assert.match(String(sseLegacy.error), /SSE/i);
+    // Legacy same-origin `sse` transport works end-to-end and forwards refreshed bearer tokens on remount without re-opening SSE.
+    const sseKey = "channel:c:cm:cmft:router:t_sse";
+    const sseFrame1 = {
+      ...frame,
+      id: "m_sse_1",
+      thread_key: "cmft:router:t_sse",
+      text: "hello over sse",
+      metadata: { ...frame.metadata, source_message_id: "sm_sse_1" },
+      session_mcp: { cft: { type: "sse", url: `${comma.base}/sse`, auth: "bearer", token: "sse-tok-1" } },
+    };
+    const sseRes1 = await comma.request("cmft.dispatch", sseFrame1);
+    assert.deepEqual(sseRes1.result, { ok: true, chat_key: sseKey }, JSON.stringify(sseRes1));
+    await waitFor("first SSE tools/call", () => comma.sseMcp.find((m) => m.body.method === "tools/call"), 30_000);
+    await waitFor("SSE turn 1 idle draft", () => comma.notices("cmft.draft").find((d) => d.thread_key === "cmft:router:t_sse" && d.status === "idle"), 15_000);
+    // Re-dispatch the same SSE session with a refreshed bearer token: inner SseMcp must send the new Authorization header.
+    const sseFrame2 = {
+      ...sseFrame1,
+      id: "m_sse_2",
+      text: "hello again over sse",
+      metadata: { ...frame.metadata, source_message_id: "sm_sse_2" },
+      session_mcp: { cft: { type: "sse", url: `${comma.base}/sse`, auth: "bearer", token: "sse-tok-2" } },
+    };
+    const sseRes2 = await comma.request("cmft.dispatch", sseFrame2);
+    assert.deepEqual(sseRes2.result, { ok: true, chat_key: sseKey }, JSON.stringify(sseRes2));
+    const sseCalls = await waitFor("second SSE tools/call", () => {
+      const xs = comma.sseMcp.filter((m) => m.body.method === "tools/call");
+      return xs.length >= 2 ? xs : null;
+    }, 30_000);
+    assert.equal(comma.sseGets, 1, "remount with refreshed token reuses the live SSE connection");
+    assert.equal(sseCalls[0].headers.authorization, "Bearer sse-tok-1");
+    assert.equal(sseCalls[1].headers.authorization, "Bearer sse-tok-2");
+    // Unsupported transport (`stdio`) is still rejected before persistence/ACK.
+    const badType = await comma.request("cmft.dispatch", { ...frame, id: "m_bad_type", session_mcp: { cft: { type: "stdio", url: `${comma.base}/sse`, auth: "bearer", token: "t" } } });
+    assert.equal(badType.type, "error", JSON.stringify(badType));
     const db3 = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true });
-    assert.equal((db3.prepare("SELECT COUNT(*) n FROM cloud_channel_inbound WHERE id='m_sse'").get() as Json).n, 0);
+    assert.equal((db3.prepare("SELECT COUNT(*) n FROM cloud_channel_inbound WHERE id='m_bad_type'").get() as Json).n, 0);
     db3.close();
   } finally {
     host.kill("SIGTERM");
@@ -308,6 +385,282 @@ test("Cue's cmft.dispatch runs a host-isolated session on the connect's bind wit
         if (typeof info.runner === "number") try { process.kill(info.runner, "SIGKILL"); } catch {}
       } catch {}
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Helper to stop a spawned station-host cleanly and clean up any leftover runner processes.
+async function stopHostAndRunners(host: ChildProcess, data: string) {
+  if (host.exitCode === null && host.signalCode === null) {
+    host.kill("SIGTERM");
+    await new Promise((r) => host.once("exit", r));
+  }
+  const runners = join(data, "run", "runners");
+  for (const f of existsSync(runners) ? readdirSync(runners).filter((n) => n.endsWith(".json")) : []) {
+    try {
+      const info = JSON.parse(readFileSync(join(runners, f), "utf8"));
+      if (typeof info.pgid === "number") try { process.kill(-info.pgid, "SIGKILL"); } catch {}
+      if (typeof info.runner === "number") try { process.kill(info.runner, "SIGKILL"); } catch {}
+    } catch {}
+  }
+}
+
+const SHADOW_AND_HANDOVER_AGENT = (logFile: string) => `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+if (!process.argv.includes("-p")) process.exit(0);
+let cfg = "";
+for (let i = 0; i < process.argv.length - 1; i++) if (process.argv[i] === "--mcp-config") cfg = process.argv[i + 1];
+async function rpcRaw(srv, auth, method, params) {
+  const r = await fetch(srv.url, { method: "POST", headers: { "content-type": "application/json", authorization: auth }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  return await r.json();
+}
+async function runTurn(srv, auth) {
+  const listed = (await rpcRaw(srv, auth, "tools/list", {})).result;
+  const names = (listed && listed.tools ? listed.tools : []).map((t) => t.name);
+  const legacyCall = await rpcRaw(srv, auth, "tools/call", { name: "cft__legacy_only", arguments: {} });
+  const replyCall = names.includes("cft__reply_to_user")
+    ? await rpcRaw(srv, auth, "tools/call", { name: "cft__reply_to_user", arguments: { text: "ok" } })
+    : null;
+  fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ cwd: process.cwd(), names, legacyCall, replyCall }) + "\\n");
+  await rpcRaw(srv, auth, "tools/call", { name: "chat_state", arguments: { kind: "all_done", done: "turn done" } });
+  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "rs_h1" }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok" }) + "\\n");
+}
+async function main() {
+  const c = cfg.trim().startsWith("{") ? JSON.parse(cfg) : JSON.parse(fs.readFileSync(cfg, "utf8"));
+  const srv = c.mcpServers.stillfail;
+  const auth = String(srv.headers.Authorization || srv.headers.authorization).replace(/\\$\\{([^}]+)\\}/g, (_, k) => process.env[k] || "");
+  if (!process.argv.includes("--input-format")) {
+    await runTurn(srv, auth);
+    process.exit(0);
+  }
+  const rl = readline.createInterface({ input: process.stdin });
+  for await (const line of rl) {
+    if (!line.trim()) continue;
+    let msg = null;
+    try { msg = JSON.parse(line); } catch {}
+    if (msg && msg.type === "control_request") continue;
+    await runTurn(srv, auth);
+  }
+  process.exit(0);
+}
+setTimeout(() => main().catch((e) => { console.error(e); process.exit(1); }), 30);
+`;
+
+test("CMFT v2 live World/SessionEngine loop: deliver_pending->cmft_ready restart hydration, failed MCP recovery, global shadowing, bind/workerBind/pool convergence, and cross-thread dedupe", { timeout: 120_000 }, async () => {
+  const bin = resolve(process.env.STILLFAIL_MB_STATION_BIN || process.env.STILLFAIL_HOST_BIN || "/tmp/stillfail-station-host");
+  assert.ok(existsSync(bin), `no host at ${bin}`);
+  const dir = mkdtempSync(join(tmpdir(), "pion-cmft-v2-full-"));
+  const data = join(dir, "data");
+  const fakeBin = join(dir, "bin");
+  const logFile = join(dir, "turns.jsonl");
+  for (const d of [join(data, "mesh"), join(data, "agent"), fakeBin, join(dir, "claude-home"), join(dir, "codex-home")]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(fakeBin, "claude"), SHADOW_AND_HANDOVER_AGENT(logFile));
+  chmodSync(join(fakeBin, "claude"), 0o755);
+  writeFileSync(join(fakeBin, "codex"), "#!/usr/bin/env node\nprocess.exit(0);\n");
+  chmodSync(join(fakeBin, "codex"), 0o755);
+
+  const comma = new FakeComma();
+  await comma.start();
+  writeFileSync(join(data, "mesh", "cloud.json"), JSON.stringify({ workspace: "ws_1", workspace_name: "Alpha", station: "st_1", name: "box-1", peers: [] }));
+
+  let poolEnabled = false;
+  let workerBind: Json = { runtime: "codex", model: "gpt-6.2-sol", effort: "medium", profiles: ["p-codex"] };
+  const writeConfig = () => {
+    const tmp = join(data, "config.json.tmp");
+    writeFileSync(tmp, JSON.stringify({
+      mcpServers: { cft: { type: "http", url: `${comma.base}/global-mcp` } },
+      profiles: [
+        { id: "p-opus", runtime: "claude", runtimes: ["claude"], home: join(dir, "claude-home"), models: ["claude-opus-5-5"], enabled: true },
+        { id: "p-sonnet", runtime: "claude", runtimes: ["claude"], home: join(dir, "claude-home"), models: ["claude-sonnet-5-5"], enabled: true },
+        { id: "p-codex", runtime: "codex", runtimes: ["codex"], home: join(dir, "codex-home"), models: ["gpt-6.2-sol"], enabled: true },
+        { id: "p-pool-a", runtime: "claude", runtimes: ["claude"], home: join(dir, "claude-home"), models: ["claude-opus-5-5"], enabled: poolEnabled },
+        { id: "p-pool-b", runtime: "claude", runtimes: ["claude"], home: join(dir, "claude-home"), models: ["claude-opus-5-5"], enabled: poolEnabled },
+      ],
+      connects: [{
+        id: "cm", kind: "comma", enabled: true,
+        bind: { runtime: "claude", model: "claude-opus-5-5", effort: "high", profiles: ["p-opus"] },
+        ...(workerBind !== undefined ? { workerBind } : {}),
+        comma: { server: comma.base, token: "salix_conn_t" },
+      }],
+    }));
+    renameSync(tmp, join(data, "config.json"));
+  };
+  writeConfig();
+
+  const readTurns = (): Json[] => (existsSync(logFile) ? readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const readRouterTurns = (): Json[] => readTurns().filter((t) => t.cwd === routerCwd);
+  let routerCwd = "";
+  const readSession = (key: string): Json => {
+    const db = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 10000 });
+    try { return db.prepare("SELECT runtime, model, effort, profile, profile_pinned, profiles, runtime_session_id, context_before FROM sessions WHERE key=?").get(key) as Json; }
+    finally { db.close(); }
+  };
+  const spawnHost = () => {
+    const h = spawn(bin, ["run", "--data", data], {
+      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, STILLFAIL_NO_BROWSER: "1" },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    h.stderr!.on("data", () => {});
+    return h;
+  };
+
+  let host: ChildProcess = spawnHost();
+  try {
+    await waitFor("host1 metadata", () => comma.frames.some((f) => f.type === "metadata"));
+    // Wait for global managed MCP `cft` to initialize and list tools so shadowing is genuinely exercised.
+    await waitFor("global MCP tools/list", () => comma.globalMcp.some((m) => m.body.method === "tools/list"), 20_000);
+
+    // 1. Router inherits `bind` (p-opus / high), shadows global `cft__legacy_only`, and routes `cft__reply_to_user` to session MCP.
+    const routerKey = "channel:c:cm:cmft:router:p1";
+    const r1 = await comma.request("cmft.dispatch", {
+      id: "r1", thread_key: "cmft:router:p1", title: "Router 1", sender: "lin@example.com", text: "Route task",
+      system_instructions: "ROUTER_V1", context_rev: 1,
+      metadata: { project_id: "p1", agent_id: "a1", role: "router", source_message_id: "sr1" },
+      session_mcp: { cft: { type: "http", url: `${comma.base}/mcp`, auth: "bearer", token: "tok-r1" } },
+    });
+    assert.deepEqual(r1.result, { ok: true, chat_key: routerKey });
+    const turns1 = await waitFor("router turn 1", () => (readTurns().length >= 1 ? readTurns() : null), 30_000);
+    routerCwd = turns1[0].cwd;
+    assert.ok(turns1[0].names.includes("cft__reply_to_user"), "session cft__reply_to_user listed");
+    assert.ok(!turns1[0].names.includes("cft__legacy_only"), "global cft__legacy_only shadowed by session-scoped cft server");
+    assert.ok(turns1[0].legacyCall.error, `shadowed global cft__legacy_only call must fail: ${JSON.stringify(turns1[0].legacyCall)}`);
+    assert.equal(comma.globalMcp.filter((m) => m.body.method === "tools/call").length, 0, "global cft server must receive 0 tool calls");
+    assert.equal(turns1[0].replyCall.result.content[0].text, "replied: ok");
+    const rs1 = readSession(routerKey);
+    assert.deepEqual([rs1.runtime, rs1.model, rs1.effort, rs1.profile, rs1.profile_pinned], ["claude", "claude-opus-5-5", "high", "p-opus", 1]);
+
+    // 2. Replayed id with mutated payload does NOT mutate instructions/rev; cross-thread duplicate id is refused.
+    const r1Dup = await comma.request("cmft.dispatch", {
+      id: "r1", thread_key: "cmft:router:p1", text: "mutated", context_rev: 999, system_instructions: "EVIL_OVERWRITE",
+      session_mcp: { cft: { type: "http", url: `${comma.base}/mcp`, auth: "bearer", token: "tok-evil" } },
+    });
+    assert.deepEqual(r1Dup.result, { ok: true, chat_key: routerKey });
+    const crossDup = await comma.request("cmft.dispatch", { id: "r1", thread_key: "cmft:router:p2", text: "hijack" });
+    assert.equal(crossDup.type, "error");
+    const dbCheck = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 10000 });
+    const ccRow = dbCheck.prepare("SELECT context_rev, system_instructions FROM cloud_channel_sessions WHERE chat_key=?").get(routerKey) as Json;
+    dbCheck.close();
+    assert.deepEqual([ccRow.context_rev, ccRow.system_instructions], [1, "ROUTER_V1"]);
+
+    // 3. Worker inherits `workerBind` (codex), respects explicit Cue override + clearing, preserves spoofed-sig takeAcross,
+    //    borrows outside unavailable pool and returns when pool re-enables, and falls back to Router `bind` when workerBind clears.
+    const workerKey = "channel:c:cm:cmft:worker:p1:a1:s1";
+    const w1 = await comma.request("cmft.dispatch", { id: "w1", thread_key: "cmft:worker:p1:a1:s1", text: "Work 1" });
+    assert.deepEqual(w1.result, { ok: true, chat_key: workerKey });
+    let ws = readSession(workerKey);
+    assert.deepEqual([ws.runtime, ws.model, ws.effort, ws.profile, ws.profile_pinned], ["codex", "gpt-6.2-sol", "medium", "p-codex", 1]);
+
+    // Explicit Cue override to claude/sonnet -> switches runtime & profile, clears opus/codex effort, unpins.
+    const w2 = await comma.request("cmft.dispatch", { id: "w2", thread_key: "cmft:worker:p1:a1:s1", text: "Use sonnet", runtime: "claude", model: "claude-sonnet-5-5" });
+    assert.deepEqual(w2.result, { ok: true, chat_key: workerKey });
+    ws = readSession(workerKey);
+    assert.deepEqual([ws.runtime, ws.model, ws.effort, ws.profile, ws.profile_pinned], ["claude", "claude-sonnet-5-5", null, "p-sonnet", 0]);
+
+    // Clearing Cue override -> reverts to workerBind (codex).
+    const w3 = await comma.request("cmft.dispatch", { id: "w3", thread_key: "cmft:worker:p1:a1:s1", text: "Back to workerBind" });
+    assert.deepEqual(w3.result, { ok: true, chat_key: workerKey });
+    ws = readSession(workerKey);
+    assert.deepEqual([ws.runtime, ws.model, ws.effort, ws.profile], ["codex", "gpt-6.2-sol", "medium", "p-codex"]);
+
+    // Spoofed `_applied_target_sig` in metadata must NOT force re-convergence when bind is unchanged.
+    const w3b = await comma.request("cmft.dispatch", { id: "w3b", thread_key: "cmft:worker:p1:a1:s1", text: "Keep", metadata: { _applied_target_sig: "spoofed" } });
+    assert.deepEqual(w3b.result, { ok: true, chat_key: workerKey });
+    assert.equal(readSession(workerKey).profile, "p-codex");
+
+    // Unavailable pool [p-pool-a, p-pool-b] -> borrows p-opus unpinned while keeping pool list.
+    workerBind = { runtime: "claude", model: "claude-opus-5-5", profiles: ["p-pool-a", "p-pool-b"] };
+    writeConfig();
+    const w4 = await comma.request("cmft.dispatch", { id: "w4", thread_key: "cmft:worker:p1:a1:s1", text: "Pool off" });
+    assert.deepEqual(w4.result, { ok: true, chat_key: workerKey });
+    ws = readSession(workerKey);
+    assert.equal(ws.profile, "p-opus");
+    assert.equal(ws.profile_pinned, 0);
+    assert.deepEqual(JSON.parse(ws.profiles), ["p-pool-a", "p-pool-b"]);
+
+    // Pool re-enabled -> moves straight back onto [p-pool-a, p-pool-b].
+    poolEnabled = true;
+    writeConfig();
+    const w5 = await comma.request("cmft.dispatch", { id: "w5", thread_key: "cmft:worker:p1:a1:s1", text: "Pool back" });
+    assert.deepEqual(w5.result, { ok: true, chat_key: workerKey });
+    assert.ok(["p-pool-a", "p-pool-b"].includes(readSession(workerKey).profile));
+
+    // workerBind cleared -> converges to Router `bind` (p-opus / high).
+    workerBind = undefined;
+    writeConfig();
+    const w6 = await comma.request("cmft.dispatch", { id: "w6", thread_key: "cmft:worker:p1:a1:s1", text: "Bind fallback" });
+    assert.deepEqual(w6.result, { ok: true, chat_key: workerKey });
+    ws = readSession(workerKey);
+    assert.deepEqual([ws.runtime, ws.model, ws.effort, ws.profile], ["claude", "claude-opus-5-5", "high", "p-opus"]);
+
+    // Wait for router turn 1 to settle idle before restart hydration; also confirm sibling worker session (no session_mcp) sees global `cft__legacy_only` untouched.
+    await waitFor("router turn 1 idle", () => comma.notices("cmft.draft").some((d) => d.thread_key === "cmft:router:p1" && d.status === "idle"), 15_000);
+    const siblingTurn = await waitFor("sibling worker turn without session_mcp", () => readTurns().find((t) => t.cwd !== routerCwd), 15_000);
+    assert.ok(siblingTurn.names.includes("cft__legacy_only"), "sibling session without session_mcp sees global cft__legacy_only untouched");
+
+    // 4. Restart Hydration Phase A: stop host1, seed a pending delivery on routerKey (running=0, persisted session_mcp_json),
+    //    start host2 -> REAL top-level `deliver_pending` -> `cmft_ready` hydrates `session_mcp` without any new dispatch!
+    await stopHostAndRunners(host, data);
+    const seedPending = (msgId: string, text: string) => {
+      const db = new DatabaseSync(join(data, "stillfail.db"), { timeout: 10000 });
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        const th = db.prepare("SELECT id FROM threads WHERE home=?").get(routerKey) as { id: number };
+        const maxN = (db.prepare("SELECT COALESCE(MAX(n), 0) AS n FROM entries WHERE thread=?").get(th.id) as { n: number }).n + 1;
+        const now = Date.now();
+        db.prepare("INSERT INTO entries(thread,n,ts,kind,author,author_kind,text,at) VALUES(?,?,?,'message','channel:lin','person',?,?)").run(th.id, maxN, msgId, text, now);
+        db.prepare("INSERT INTO deliveries(session,thread,n) VALUES(?,?,?)").run(routerKey, th.id, maxN);
+        db.prepare("UPDATE sessions SET running=0 WHERE key=?").run(routerKey);
+        db.exec("COMMIT");
+      } catch (e) {
+        try { db.exec("ROLLBACK"); } catch {}
+        throw e;
+      } finally {
+        db.close();
+      }
+    };
+    const turnsBeforeRestart = readRouterTurns().length;
+    seedPending("restart-ok-1", "deliver after restart");
+    comma.frames = [];
+    host = spawnHost();
+    const turns2 = await waitFor("restart hydrated turn", () => (readRouterTurns().length > turnsBeforeRestart ? readRouterTurns() : null), 30_000);
+    const hTurn = turns2.at(-1)!;
+    assert.ok(hTurn.names.includes("cft__reply_to_user"), "real deliver_pending->cmft_ready hydrated persisted session_mcp on startup");
+    assert.ok(!hTurn.names.includes("cft__legacy_only"), "global shadowing holds after restart hydration");
+
+    // 5. Restart Hydration Phase B: MCP upstream returns 503 during startup -> fail-open 0 session tools (global cft__* still shadowed!) ->
+    //    upstream recovers -> next `cmft.dispatch` (omitting `session_mcp`) retries persisted MCP and reopens stale actor!
+    await waitFor("restart hydration turn idle", () => comma.notices("cmft.draft").some((d) => d.thread_key === "cmft:router:p1" && d.status === "idle"), 15_000);
+    await stopHostAndRunners(host, data);
+    comma.failMcp = true;
+    const turnsBeforeFail = readRouterTurns().length;
+    seedPending("restart-503-1", "deliver while mcp 503");
+    comma.frames = [];
+    host = spawnHost();
+    await waitFor("host3 metadata", () => comma.frames.some((f) => f.type === "metadata"), 20_000);
+    const turns3 = await waitFor("fail-open turn with 0 session tools", () => (readRouterTurns().length > turnsBeforeFail ? readRouterTurns() : null), 30_000);
+    const failTurn = turns3.at(-1)!;
+    assert.ok(!failTurn.names.includes("cft__reply_to_user"), "failed 503 handshake exposes no session cft__reply_to_user");
+    assert.ok(!failTurn.names.includes("cft__legacy_only"), "failed 503 handshake still shadows global cft__legacy_only");
+    assert.ok(failTurn.legacyCall.error, `shadowed global cft__legacy_only call must still fail during 503 fail-open: ${JSON.stringify(failTurn.legacyCall)}`);
+    await waitFor("503 turn idle", () => comma.notices("cmft.draft").some((d) => d.thread_key === "cmft:router:p1" && d.status === "idle"), 15_000);
+
+    // Upstream recovers; next dispatch omits `session_mcp` -> retries persisted MCP and reopens stale actor!
+    comma.failMcp = false;
+    const turnsBeforeRecover = readRouterTurns().length;
+    const rec = await comma.request("cmft.dispatch", {
+      id: "recover-1", thread_key: "cmft:router:p1", text: "after mcp recovery",
+      context_rev: 1, system_instructions: "ROUTER_V1",
+    });
+    assert.deepEqual(rec.result, { ok: true, chat_key: routerKey });
+    const turns4 = await waitFor("recovered turn with cft__reply_to_user", () => (readRouterTurns().length > turnsBeforeRecover ? readRouterTurns() : null), 30_000);
+    assert.ok(turns4.at(-1)!.names.includes("cft__reply_to_user"), "recovered MCP server mounted and stale actor reopened");
+  } finally {
+    await stopHostAndRunners(host, data);
+    comma.socket?.destroy();
+    comma.server.closeAllConnections();
+    comma.server.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

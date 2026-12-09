@@ -122,7 +122,7 @@ test("takeup reads names, pending keys and session rows from one snapshot", () =
     const observed = new Proxy(db, { get(target, property) {
       if (property === "prepare") return (sql: string) => {
         const statement = target.prepare(sql);
-        if (!sql.startsWith("SELECT 1 FROM sandbox_name_meta")) return statement;
+        if (!sql.includes("FROM sandbox_name_meta")) return statement;
         return new Proxy(statement, { get(stmt, part) {
           if (part === "get") return (...args: Parameters<typeof statement.get>) => {
             const result = stmt.get(...args);

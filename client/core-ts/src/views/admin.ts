@@ -8,7 +8,8 @@ import { branded } from "../../../i18n/brand.ts";
 import * as brand from "../brand.ts";
 import type { Topic } from "../protocol.ts";
 import type { Value } from "../store.ts";
-import { arr as arrU, compareKeys, get as getU, toJson } from "../util.ts";
+import { arr as arrU, compareKeys, get as getU, isObject, toJson } from "../util.ts";
+import { clientMetrics } from "./admin-client-metrics.ts";
 import { hubLoad } from "./admin-hub-load.ts";
 import { relays } from "./admin-relays.ts";
 
@@ -37,6 +38,8 @@ export function sources(view: Topic): Topic[] {
       return [of(view.account, "relays")];
     case "adminHubLoad":
       return [of(view.account, "hub/load")];
+    case "adminClientMetrics":
+      return [of(view.account, "client-metrics")];
   }
   return [];
 }
@@ -52,7 +55,7 @@ function roleLabel(role: string): string {
 }
 
 function admissionLabel(admission: string): string {
-  return ["admin", "code", "granted", "invitation", "early", "free"].includes(admission) ? t(`core-views.admin.admission.${admission}`) : t("core-views.admin.not_in");
+  return ["admin", "code", "granted", "invitation", "early", "free", "referral"].includes(admission) ? t(`core-views.admin.admission.${admission}`) : t("core-views.admin.not_in");
 }
 
 const mark = (label: string, tone: string) => ({ label, tone });
@@ -293,10 +296,13 @@ function auditAction(action: string, detail: string): string {
     case "workspace.added_remove":
     case "workspace.enroll":
     case "workspace.delete":
+    case "workspace.provision_key_create":
+    case "workspace.provision_key_revoke":
     case "workspace.hub":
     case "hub.config":
     case "hub.rotate_key":
     case "hub.rotate_report_token":
+    case "hub.rotate_wake_token":
     case "code.create":
     case "code.revoke":
     case "feedback.status":
@@ -334,7 +340,7 @@ function auditDetail(action: string, detail: string): string {
       return days !== undefined ? t("core-views.admin.audit.detail.days", { n: Number(days) }) : part === "beta" ? channelLabel("beta") : part;
     }).join(" · ");
   }
-  if (action === "key.create") {
+  if (action === "key.create" || action === "workspace.provision_key_create") {
     return detail.split(" · ").map((part) => {
       const days = /^days=([0-9]+)$/.exec(part)?.[1];
       return days !== undefined ? t("core-views.admin.audit.detail.days", { n: Number(days) }) : part === "never" ? t("core-views.admin.key.never_expires") : part;
@@ -365,7 +371,8 @@ function haystack(list: string, v: J): string {
     const action = strOf(v, "action");
     text = `${action} ${auditAction(action, strOf(v, "detail"))} ${strOf(v, "actor")} ${strOf(v, "target")} ${strOf(v, "detail")}`;
   } else if (list === "keys") {
-    text = `${strOf(v, "name")} ${strOf(v, "prefix")} ${strOf(v, "created_by_email")} ${strOf(v, "id")}`;
+    const scopes = Array.isArray(get(v, "scopes")) ? (get(v, "scopes") as unknown[]).filter((s): s is string => typeof s === "string") : [];
+    text = `${strOf(v, "name")} ${strOf(v, "prefix")} ${strOf(v, "created_by_email")} ${strOf(v, "id")} ${scopes.join(" ")}`;
   } else {
     const u = get(v, "used_by");
     const user = u !== undefined ? `${strOf(u, "name")} ${strOf(u, "email")}` : "";
@@ -499,10 +506,12 @@ function row(list: string, v: J, now: number): J {
     if (by !== "") parts.push(by);
     if (num(v, "last_used_at") === null) parts.push(t("core-views.admin.key.never_used"));
     if (num(v, "expires_at") === null) parts.push(t("core-views.admin.key.never_expires"));
+    const scopes = Array.isArray(get(v, "scopes")) ? (get(v, "scopes") as unknown[]).filter((s): s is string => typeof s === "string") : [];
     return {
       id: strOf(v, "id"),
       title: strOf(v, "name"),
       prefix: strOf(v, "prefix"),
+      ...(scopes.length > 0 ? { scopes } : {}),
       line: parts.join(" · "),
       state,
       marks: [mark(keyLabel(state), tone)],
@@ -764,6 +773,7 @@ export function workspace(id: string, workspaces: J, users: J, now: number): J {
     limits: whole(seats) && (whole(stationSeats) || get(w, "stations_unlimited") === true) ? { members: seats, stations: whole(stationSeats) ? stationSeats : null } : null,
     // The admin puts a station in only before the company's owners are in (directory.ts adminEnrollment).
     enrollable: get(w, "enrollable") === true,
+    ...(isObject(get(w, "l4es")) ? { l4es: get(w, "l4es") } : {}),
     ...(typeof get(w, "hub_enabled") === "boolean" ? { hubEnabled: get(w, "hub_enabled") === true } : {}),
     members,
     added,
@@ -1000,6 +1010,11 @@ export function admin(view: Topic, read: (account: string, list: string) => Valu
       if (w === undefined || "err" in w) return w;
       const users = okOr(read(account, "users"));
       return attempt(() => workspace(id, w.ok, users, now));
+    }
+    case "adminClientMetrics": {
+      const v = read(account, "client-metrics");
+      if (v === undefined || "err" in v) return v;
+      return attempt(() => clientMetrics(v.ok, view.range, offsetMin));
     }
     case "adminHubLoad": {
       const v = read(account, "hub/load");

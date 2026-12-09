@@ -56,7 +56,7 @@ export function rebrand(html, site) {
   if (site === TEMPLATE_SITE) return html;
   const { name, app, cloud, beta } = SITES[site];
   return html
-    .replace(/https:\/\/app\.monoid\.build(\/releases\/latest\/(?:mac|win|android)\b|\/(?:<wbr>)?install\.sh)?/g,
+    .replace(/https:\/\/app\.monoid\.build(\/releases\/latest\/(?:mac|win|android)\b|\/(?:<wbr>)?install\.(?:sh|ps1))?/g,
       (_, path) => (!path ? app : path.startsWith("/releases") ? `${cloud}${path}${beta ? "-beta" : ""}` : cloud + path))
     .replaceAll("/assets/og/", `/assets/og/${site}/`)
     .replaceAll("/assets/android-qr.svg", `/assets/android-qr-${site}.svg`)
@@ -319,9 +319,11 @@ export function render(tpl, cfg, loc, dict) {
 // ---------- The latest release ----------
 
 /** The newest stable release's notes (docs/releases/0.1.<n>.md, scripts/changelog.ts): its version, its date, its lines
- *  by kind. A release's notes are merged into main after the commit it is built from (.github/stable-plan.py), so the
- *  stable run's checkout lacks its own: origin/main's are read too, those of releases up to the checkout's own count
- *  (a release is the commits up to it), so a site built for an older release never names a newer one. */
+ *  by kind, and its highlights in the site's other languages where it has them (docs/releases/0.1.<n>.highlights.json:
+ *  { "<locale code>": ["…", …] }, the Chinese notes' first new and improved things said for that page). A release's
+ *  notes are merged into main after the commit it is built from (.github/stable-plan.py), so the stable run's checkout
+ *  lacks its own: origin/main's are read too, those of releases up to the checkout's own count (a release is the commits
+ *  up to it), so a site built for an older release never names a newer one. */
 export function latestRelease(root = here("..")) {
   const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   const notes = new Map();
@@ -341,27 +343,40 @@ export function latestRelease(root = here("..")) {
   const front = (key) => new RegExp(`^${key}:\\s*(\\S+)`, "m").exec(text.split("\n---", 1)[0])?.[1];
   const lines = { new: [], improved: [], fixed: [] };
   for (const m of text.matchAll(/^- (新增|改进|修复)：(.+)$/gm)) lines[{ 新增: "new", 改进: "improved", 修复: "fixed" }[m[1]]].push(m[2].trim());
-  return { version: Number(front("version")), date: front("date"), lines };
+  const said = notes.get(versions[0][1].replace(/\.md$/, ".highlights.json"));
+  let highlights = {};
+  try { highlights = said ? JSON.parse(said()) : {}; } catch (e) { throw new Error(`docs/releases/${versions[0][1].replace(/\.md$/, ".highlights.json")}: ${e.message}`); }
+  return { version: Number(front("version")), date: front("date"), lines, highlights };
 }
 
 /** A locale's page with the release in its changelog: the version on the cover, the date in the locale's own words, how
- *  many of each kind (the bars and the headline's numbers), and, in Chinese, which the notes are written in, the first
- *  three new things, each up to its first "；" (another language has no words for them: the list is left out). */
+ *  many of each kind (the bars and the headline's numbers), and its first three new things: in Chinese, which the notes
+ *  are written in, each up to its first "；"; in another language its highlights for that language, else the English
+ *  ones (latestRelease), else none (the list is left out rather than shown in a language the page is not in). */
 export function withRelease(html, loc, release) {
   if (!release) return html;
   const count = (kind) => release.lines[kind].length;
   const [y, m, d] = release.date.split("-").map(Number);
   const date = new Intl.DateTimeFormat(loc.htmlLang, { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" }).format(Date.UTC(y, m - 1, d));
-  const shown = [...release.lines.new, ...release.lines.improved].slice(0, 3).map((l) => esc(l.split("；")[0]));
+  const said = release.highlights?.[loc.code] ?? release.highlights?.en ?? [];
+  const shown = (loc.code === "zh-CN" ? [...release.lines.new, ...release.lines.improved].map((l) => l.split("；")[0]) : said).slice(0, 3).map(esc);
   return html
     .replace(/(<text data-release="version"[^>]*>)[^<]*/, `$1${"0.1." + release.version}`)
     .replace(/(data-release="date">)[^<]*/, `$1${date}`)
     .replace(/(<span data-n="(\w+)">)\d+/g, (_, open, kind) => open + count(kind))
     .replace(/(style="--n:)\d+([^"]*" data-n="(\w+)")/g, (_, a, b, kind) => a + count(kind) + b)
     .replace(/(<span class="val" data-n="(\w+)">)\d+/g, (_, open, kind) => open + count(kind))
-    .replace(/(<ul class="changes" data-release="lines">)[\s\S]*?(<\/ul>)/, (_, open, close) => loc.code === "zh-CN"
+    .replace(/(<ul class="changes" data-release="lines">)[\s\S]*?(<\/ul>)/, (_, open, close) => shown.length
       ? open + shown.map((l) => `<li><svg class="ico"><use href="#i-plus"/></svg><span>${l}</span></li>`).join("") + close
       : "");
+}
+
+/** The language a locale's page asks the installer for (cloud/src/i18n.ts LANGS), none for Simplified Chinese, the
+ *  installer's own: the template's commands ask for English (`'…/install.sh?lang=en'`, quoted for zsh's `?`), so a
+ *  page's command says what the station's installer prints in the page's language. */
+export function withInstallLang(html, loc) {
+  const lang = loc.code === "zh-CN" ? null : loc.code;
+  return html.replace(/'(https:\/\/app\.monoid\.build\/(?:<wbr>)?install\.(?:sh|ps1))\?lang=en'/g, (_, url) => (lang ? `'${url}?lang=${lang}'` : url));
 }
 
 // ---------- Build ----------
@@ -612,7 +627,7 @@ function main(argv) {
   const release = latestRelease();
   console.log(release ? `release 0.1.${release.version} (${release.date}) in the changelog` : "! no release notes: the changelog as the template has it");
   for (const loc of cfg.locales) {
-    const rendered = render(tpl, cfg, loc, loadDict(loc.code)), html = withRelease(rendered.html, loc, release), { missing } = rendered;
+    const rendered = render(tpl, cfg, loc, loadDict(loc.code)), html = withInstallLang(withRelease(rendered.html, loc, release), loc), { missing } = rendered;
     if (missing.length) {
       const msg = `${loc.code}: ${missing.length} key(s) not translated, shown in English: ${missing.slice(0, 4).join(", ")}${missing.length > 4 ? " … (--check lists them all)" : ""}`;
       if (has("--strict")) throw new Error(msg);

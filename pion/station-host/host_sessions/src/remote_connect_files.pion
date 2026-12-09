@@ -1,0 +1,292 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+import "station_sys"
+
+let REMOTE_DL_FLIGHTS : Mutex[Map[String, Array[Channel[Result[String, String]]]]] = Mutex::new(Map::new())
+
+fn is_remote_thread_connect(data : String, session : String, to_thread : String) -> Bool {
+  let wdb = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(_) => return false }
+  let cid = match wdb.first(
+    "SELECT m.connect FROM threads t JOIN thread_sessions m ON m.thread=t.id WHERE m.session=?1 AND t.channel||'/'||t.thread_ts=?2 LIMIT 1",
+    [base_codec::json_str(session), base_codec::json_str(to_thread)],
+  ) {
+    Ok(Some(r)) => text_column(r, "connect")
+    _ => ""
+  }
+  wdb.close()
+  cid != "" && remote_connect_of(data, cid).is_some()
+}
+
+fn finish_remote_dl_flight(flight_key : String, res : Result[String, String]) -> Unit {
+  if flight_key == "" { return }
+  let m = REMOTE_DL_FLIGHTS.lock()
+  let waiters = match m.get(flight_key) { Some(ws) => ws; None => [] }
+  let _ = m.remove(flight_key)
+  REMOTE_DL_FLIGHTS.unlock()
+  for ch in waiters { let _ = ch.send(res) }
+}
+
+// Downloads deferred Slack/Feishu/Group attachments (both cross-station via `connect.call download` and local)
+// into `<session_workspace>/uploads/`, records the resolved attachment on the entry, and marks
+// `deferred_files.resolved_at` (matching `group_files.pion:238-289`).
+fn remote_or_local_download_inbound_files(
+  w : World,
+  stop : host_runtime::CancelToken,
+  plane : Option[host_mesh::PlaneInbox],
+  data : String,
+  session : String,
+  to_thread : String,
+  file_ids : Array[String],
+) -> Result[Array[String], String] {
+  let wdb = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err("cannot open store: " + e.message)
+  }
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let info = wdb.first(
+    "SELECT t.id, t.surface, m.connect, s.workspace, COALESCE(NULLIF(s.ws,''), ?3) AS eff_ws FROM threads t JOIN thread_sessions m ON m.thread=t.id JOIN sessions s ON s.key=m.session WHERE m.session=?1 AND t.channel||'/'||t.thread_ts=?2 LIMIT 1",
+    [base_codec::json_str(session), base_codec::json_str(to_thread), base_codec::json_str(home_ws)],
+  )
+  let row = match info {
+    Ok(Some(r)) => r
+    _ => { wdb.close(); return Err("thread not found: " + to_thread) }
+  }
+  let tid = match sql_db::row_val(row, "id") { Num(d, _) => d.to_int64(); _ => 0L }
+  let surface = text_column(row, "surface")
+  let connect_id = text_column(row, "connect")
+  let sess_ws_dir = text_column(row, "workspace")
+  let eff_ws = text_column(row, "eff_ws")
+  let specs : Array[(String, String, String, String)] = []
+  for fid in file_ids {
+    let df = wdb.first(
+      "SELECT name, url, upload_name FROM deferred_files WHERE thread=?1 AND file_id=?2 ORDER BY n DESC LIMIT 1",
+      [sql_db::int64_to_json(tid), base_codec::json_str(fid)],
+    )
+    match df {
+      Ok(Some(dr)) => {
+        let nm = { let s = text_column(dr, "name"); if s != "" { s } else { fid } }
+        let url = text_column(dr, "url")
+        let up = text_column(dr, "upload_name")
+        let upload_name = if up != "" { up } else { host_connects::group_safe_upload_name(fid, nm) }
+        specs.push((fid, nm, url, upload_name))
+      }
+      _ => {
+        wdb.close()
+        return Err("no unfetched file " + fid + " in " + to_thread)
+      }
+    }
+  }
+  let uploads_dir = sess_ws_dir + "/uploads"
+  if !station_sys::mkdir_p(uploads_dir) {
+    wdb.close()
+    return Err("cannot create uploads directory")
+  }
+  let here = field(remote_connects_here(data), "station")
+  let paths : Array[String] = []
+  let now = clock_now_ms(w)
+  let dl_scope = eff_ws + "\u{0}" + surface
+  for spec in specs {
+    let (fid, fname, url, upload_name) = spec
+    let saved = uploads_dir + "/" + upload_name
+    let mut cached_size : Option[Int64] = match (station_jobs::sys_fs().stat)(saved) {
+      Some(st) if st.kind == "file" => Some(st.size)
+      _ => None
+    }
+    if cached_size.is_none() && fid != "" {
+      match wdb.first(
+        "SELECT path FROM downloaded_files WHERE scope=?1 AND file_id=?2 LIMIT 1",
+        [base_codec::json_str(dl_scope), base_codec::json_str(fid)],
+      ) {
+        Ok(Some(cr)) => {
+          let cpath = text_column(cr, "path")
+          if cpath != "" {
+            match (station_jobs::sys_fs().stat)(cpath) {
+              Some(st) if st.kind == "file" => match station_sys::read_file_strict(cpath) {
+                Ok(bs) => {
+                  if station_sys::write_file_atomic(saved, bs, mode=384) {
+                    cached_size = Some(bs.length().to_int64())
+                  }
+                }
+                Err(_) => ()
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    let fsize = match cached_size {
+      Some(sz) => sz
+      None => {
+        let flight_key = if fid != "" { dl_scope + "\u{0}" + fid } else { "" }
+        let mut waiter_ch : Option[Channel[Result[String, String]]] = None
+        if flight_key != "" {
+          let fm = REMOTE_DL_FLIGHTS.lock()
+          match fm.get(flight_key) {
+            Some(ws) => {
+              let ch : Channel[Result[String, String]] = Channel::new(1)
+              ws.push(ch)
+              fm.set(flight_key, ws)
+              waiter_ch = Some(ch)
+            }
+            None => fm.set(flight_key, [])
+          }
+          REMOTE_DL_FLIGHTS.unlock()
+        }
+        match waiter_ch {
+          Some(ch) => {
+            let leader_path = match ch.recv_timeout(60000L) {
+              Ok(Some(Ok(lp))) => lp
+              Ok(Some(Err(e))) => { wdb.close(); return Err(e) }
+              _ => { wdb.close(); return Err("download flight timed out") }
+            }
+            let bs = match station_sys::read_file_strict(leader_path) {
+              Ok(b) => b
+              Err(_) => { wdb.close(); return Err("failed to read cached flight file") }
+            }
+            if !station_sys::write_file_atomic(saved, bs, mode=384) {
+              wdb.close()
+              return Err("failed to save fetched file")
+            }
+            bs.length().to_int64()
+          }
+          None => {
+            let dl_bytes : Result[Bytes, String] = match remote_connect_of(data, connect_id) {
+              Some((station, d)) => {
+                let route_ws = field(d, "workspace")
+                if route_ws == "" || eff_ws == "" || route_ws != eff_ws {
+                  Err("remote connect workspace mismatch")
+                } else {
+                  match plane {
+                    None => Err("station mesh unavailable")
+                    Some(p) => {
+                      let (id, origin) = connect_known_of(connect_id, here)
+                      let fref = base_codec::json_obj([
+                        ("id", base_codec::json_str(fid)),
+                        ("name", base_codec::json_str(fname)),
+                        ("url", base_codec::json_str(url)),
+                      ])
+                      let rq = base_codec::json_obj([
+                        ("method", base_codec::json_str("connect.call")),
+                        ("workspace", base_codec::json_str(route_ws)),
+                        ("connect", base_codec::json_obj([("id", base_codec::json_str(id)), ("origin", base_codec::json_str(origin))])),
+                        ("op", base_codec::json_str("download")),
+                        ("args", base_codec::json_arr([fref])),
+                        ("whole", base_codec::json_bool(true)),
+                      ])
+                      match p.ask_cancel(stop, Some(route_ws), station, rq, None) {
+                        Ok(ans) => match ans.raw {
+                          Some(s) => Ok(s.to_bytes())
+                          None => Err("remote connect download returned no bytes")
+                        }
+                        Err(e) => Err(e)
+                      }
+                    }
+                  }
+                }
+              }
+              None => {
+                let dl = if surface.starts_with("feishu") {
+                  host_connects::feishu_download_resource(w, data, connect_id, eff_ws, home_ws, url)
+                } else {
+                  host_connects::slack_download_private(w, data, connect_id, eff_ws, home_ws, url)
+                }
+                match dl { Ok(s) => Ok(s.to_bytes()); Err(e) => Err(e) }
+              }
+            }
+            match dl_bytes {
+              Err(e) => {
+                finish_remote_dl_flight(flight_key, Err(e))
+                wdb.close()
+                return Err(e)
+              }
+              Ok(bytes) => {
+                if !station_sys::write_file_atomic(saved, bytes, mode=384) {
+                  finish_remote_dl_flight(flight_key, Err("failed to save fetched file"))
+                  wdb.close()
+                  return Err("failed to save fetched file")
+                }
+                let sz = bytes.length().to_int64()
+                if fid != "" {
+                  let _ = wdb.run(
+                    "INSERT OR REPLACE INTO downloaded_files(scope,file_id,name,size,path,at) VALUES(?1,?2,?3,?4,?5,?6)",
+                    [base_codec::json_str(dl_scope), base_codec::json_str(fid), base_codec::json_str(fname), sql_db::int64_to_json(sz), base_codec::json_str(saved), sql_db::int64_to_json(now)],
+                  )
+                  let _ = wdb.run("DELETE FROM downloaded_files WHERE at < ?1", [sql_db::int64_to_json(now - 2592000000L)])
+                }
+                finish_remote_dl_flight(flight_key, Ok(saved))
+                sz
+              }
+            }
+          }
+        }
+      }
+    }
+    let att_obj = base_codec::json_obj([
+      ("name", base_codec::json_str(fname)),
+      ("path", base_codec::json_str(saved)),
+      ("size", sql_db::int64_to_json(fsize)),
+    ])
+    let tx_res = wdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let ns = t.all(
+        "SELECT DISTINCT n FROM deferred_files WHERE thread=?1 AND file_id=?2 AND resolved_at IS NULL ORDER BY n LIMIT 500",
+        [sql_db::int64_to_json(tid), base_codec::json_str(fid)],
+      )?
+      for nr in ns {
+        let orig_n = row_id(nr, "n")?
+        let orig = match t.first(
+          "SELECT author_kind, author, text, attachments, quotes FROM entries WHERE thread=?1 AND n=?2 AND kind='message' LIMIT 1",
+          [sql_db::int64_to_json(tid), sql_db::int64_to_json(orig_n)],
+        )? {
+          Some(r) => r
+          None => continue
+        }
+        let latest = t.first(
+          "SELECT text, attachments FROM entries WHERE thread=?1 AND target=?2 AND n>?2 AND kind='edit' ORDER BY n DESC LIMIT 1",
+          [sql_db::int64_to_json(tid), sql_db::int64_to_json(orig_n)],
+        )?
+        let cur_text = match latest { Some(lr) => text_column(lr, "text"); None => text_column(orig, "text") }
+        let cur_att_raw = match latest { Some(lr) => text_column(lr, "attachments"); None => text_column(orig, "attachments") }
+        let cur_atts : Array[base_codec::Json] = match base_codec::json_parse(cur_att_raw) { Ok(Arr(xs)) => xs; _ => [] }
+        let mut already = false
+        for a in cur_atts { if field(a, "path") == saved { already = true; break } }
+        if !already {
+          cur_atts.push(att_obj)
+          let next_n = match t.first("SELECT COALESCE(MAX(n),0)+1 AS next_n FROM entries WHERE thread=?1", [sql_db::int64_to_json(tid)])? {
+            Some(r) => match sql_db::row_val(r, "next_n") { Num(d, _) => d.to_int64(); _ => orig_n + 1L }
+            None => orig_n + 1L
+          }
+          let _ = t.run(
+            "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,attachments,quotes,at,target) VALUES(?1,?2,'edit',NULL,?3,?4,?5,?6,?7,?8,?9)",
+            [
+              sql_db::int64_to_json(tid),
+              sql_db::int64_to_json(next_n),
+              base_codec::json_str(text_column(orig, "author_kind")),
+              base_codec::json_str(text_column(orig, "author")),
+              base_codec::json_str(cur_text),
+              base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(cur_atts))),
+              sql_db::row_val(orig, "quotes"),
+              sql_db::int64_to_json(now),
+              sql_db::int64_to_json(orig_n),
+            ],
+          )?
+        }
+      }
+      let _ = t.run(
+        "UPDATE deferred_files SET resolved_at=?1 WHERE thread=?2 AND file_id=?3 AND resolved_at IS NULL",
+        [sql_db::int64_to_json(now), sql_db::int64_to_json(tid), base_codec::json_str(fid)],
+      )?
+      Ok(())
+    })
+    match tx_res {
+      Ok(_) => paths.push(saved)
+      Err(e) => { wdb.close(); return Err("failed to record resolved attachment: " + e.message) }
+    }
+  }
+  wdb.close()
+  Ok(paths)
+}

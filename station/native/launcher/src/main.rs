@@ -970,12 +970,13 @@ pub(crate) mod tests {
         let dir = temp_dir("timeout-cooldown");
         let data = dir.join("data");
         std::fs::write(dir.join("station/main.js"), "").unwrap();
-        let flag = dir.join("already-slept");
+        let flag = dir.join("ready-to-pass");
         let bin = dir.join("candidate");
-        // First invocation sleeps past the 50ms probe timeout; second succeeds immediately.
+        // Sleeps until the test creates `flag` (avoiding any race between `/bin/sh` creating a
+        // sentinel file and the short probe timeout killing it under load). `exec` ensures killing
+        // `/bin/sh` on timeout also terminates `sleep` without leaving an orphan process.
         let script = format!(
-            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  sleep 1\nfi\necho 'stillfail-station-pion 0.1.0 roles:whole commands:channel'\n",
-            flag.display(),
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  exec sleep 10\nfi\necho 'stillfail-station-pion 0.1.0 roles:whole commands:channel'\n",
             flag.display()
         );
         write_test_executable(&bin, &script, true);
@@ -988,12 +989,16 @@ pub(crate) mod tests {
             Some(OsStr::new("pion")),
             Some(bin.as_os_str()),
             true,
-            Duration::from_millis(50),
+            Duration::from_millis(100),
             PROBE_TIMEOUT_COOLDOWN,
             t0,
         )
         .unwrap_err();
         assert!(err.contains("timed out"), "unexpected err: {err}");
+
+        // Flip the stub to fast-path before checking cooldown: if the cache were bypassed, the
+        // stub would now succeed immediately instead of returning the cached timeout error.
+        std::fs::write(&flag, b"").unwrap();
 
         // Still within cooldown -> cached timeout error returned without re-running binary.
         let still_cooled = station_of_with_now(
@@ -1010,8 +1015,9 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(still_cooled.contains("timed out"), "unexpected err during cooldown: {still_cooled}");
 
-        // Advance virtual `now` past PROBE_TIMEOUT_COOLDOWN (zero std::thread::sleep!) -> re-probes and succeeds,
-        // and engine_label() reports "Pion" even though filename is "candidate".
+        // Advance virtual `now` past PROBE_TIMEOUT_COOLDOWN (zero std::thread::sleep!) ->
+        // re-probes and succeeds, and engine_label() reports "Pion" even though filename is
+        // "candidate".
         let st = station_of_with_now(
             &dir,
             &data,

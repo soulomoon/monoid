@@ -1,0 +1,226 @@
+// Parity tests for `station/test/storage-classes.test.ts`:
+// - STORAGE_MANIFEST completeness, uniqueness, classes, bounds, and glob matching
+// - cap_by_age (thumbnails oldest-first, 0 when within bound)
+// - keep_newest (config.json.bak-* keeps newest 3; config.json untouched)
+// - remove_stale (stale node/.part-* removed; fresh .part-* and release dir stay)
+// - orphan_marks (existing .jsonl and .jsonl.zst stay; gone and invalid JSON removed)
+// - wal_checkpoint (within WAL_CAP no-op; past WAL_CAP invokes checkpoint once)
+// - Upkeep round (log rotation, thumbs eviction, callbacks, authoritative files untouched)
+// - tree_bytes (bytes >= 64 KiB, symlink skip, max_entries truncation partial=true)
+
+fn sc_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn sc_mem_with_bytes(mfs : MemFs, path : String, size : Int, mtime_ms : Int64) -> Unit {
+  mfs.put_file(path, "", mtime_ms)
+  match mfs.nodes.get(norm_mem_path(path)) {
+    Some(node) => { node.data = Bytes::new(size) }
+    None => panic("missing node: " + path)
+  }
+}
+
+test "parity(storage-classes): STORAGE_MANIFEST entries have unique names, valid classes, bounds, and glob lookup" {
+  let manifest = storage_manifest()
+  sc_assert(manifest.length() >= 65, "manifest has at least 65 entries: " + manifest.length().to_string())
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<manifest.length() {
+    let e = manifest[i]
+    sc_assert(!seen.contains(e.name), "duplicate manifest entry: " + e.name)
+    seen.set(e.name, true)
+    match e.class {
+      StorageClass::Authoritative => ()
+      StorageClass::SessionBound | StorageClass::BoundedEphemeral => {
+        sc_assert(
+          e.max_bytes.is_some() || e.max_age_ms.is_some() || e.reclaim.is_some(),
+          e.name + ": non-authoritative entry must declare max_bytes, max_age_ms, or reclaim",
+        )
+      }
+    }
+  }
+  for lasting in ["stillfail.db", "config.json", "transcripts", "uploads", "homes"] {
+    match storage_entry(lasting) {
+      Some(e) => sc_assert(e.class is StorageClass::Authoritative, lasting + " must be authoritative")
+      None => panic("missing manifest entry: " + lasting)
+    }
+  }
+  match storage_entry("repos") {
+    Some(e) => sc_assert(e.class is StorageClass::SessionBound, "repos must be session-bound")
+    None => panic("missing manifest entry: repos")
+  }
+  match storage_entry("config.json.bak-1794678500") {
+    Some(e) => sc_assert(e.class is StorageClass::BoundedEphemeral, "config.json.bak-* must be bounded-ephemeral")
+    None => panic("missing glob match for config.json.bak-1794678500")
+  }
+  match storage_entry("upkeep-state.json") {
+    Some(e) => sc_assert(e.class is StorageClass::BoundedEphemeral, "upkeep-state.json must be bounded-ephemeral")
+    None => panic("missing manifest entry: upkeep-state.json")
+  }
+  sc_assert(storage_entry("unregistered-random-file").is_none(), "unregistered name returns None")
+}
+
+test "parity(storage-classes): cap_by_age evicts oldest thumbnails first and no-ops within bound" {
+  let mfs = MemFs::new(50000L)
+  mfs.put_dir("/data/thumbs", 1L, 1000L)
+  for i in 0..<5 {
+    sc_mem_with_bytes(mfs, "/data/thumbs/t" + i.to_string() + ".jpg", 1048576, (1000 + i).to_int64() * 1000L)
+  }
+  let fs = mfs.to_port()
+  let freed = cap_by_age(fs, "/data/thumbs", 3L * MIB)
+  sc_assert(freed >= 2L * MIB, "freed at least 2 MiB: " + freed.to_string())
+  let left = (fs.read_dir)("/data/thumbs").unwrap_or([])
+  sc_assert(left.length() == 3, "3 newest kept")
+  sc_assert(left.contains("t2.jpg") && left.contains("t3.jpg") && left.contains("t4.jpg"), "t2/t3/t4 kept")
+  sc_assert(!left.contains("t0.jpg") && !left.contains("t1.jpg"), "t0/t1 evicted")
+  sc_assert(cap_by_age(fs, "/data/thumbs", 3L * MIB) == 0L, "within bound frees 0")
+}
+
+test "parity(storage-classes): keep_newest retains newest config backups and protects authoritative config.json" {
+  let mfs = MemFs::new(50000L)
+  mfs.put_dir("/data", 1L, 1000L)
+  mfs.put_file("/data/config.json", "{}", 100L)
+  for i in 0..<6 {
+    mfs.put_file("/data/config.json.bak-" + i.to_string(), "{}", (1000 + i).to_int64() * 1000L)
+  }
+  let fs = mfs.to_port()
+  let gone = keep_newest(fs, "/data", "config.json.bak-", CONFIG_BACKUPS_KEPT)
+  sc_assert(gone.length() == 3, "3 oldest backups removed")
+  sc_assert(gone.contains("config.json.bak-0") && gone.contains("config.json.bak-1") && gone.contains("config.json.bak-2"), "0/1/2 removed")
+  sc_assert((fs.exists)("/data/config.json"), "config.json untouched")
+  // Even with a broad prefix and kept=0, authoritative config.json is never removed.
+  let _ = keep_newest(fs, "/data", "config.json", 0)
+  sc_assert((fs.exists)("/data/config.json"), "authoritative config.json protected by storage_entry")
+}
+
+test "parity(storage-classes): remove_stale removes old node .part-* and keeps fresh .part-* and release dir" {
+  let mfs = MemFs::new(5000000L)
+  mfs.put_dir("/data/node/v24.22.1", 1L, 1000L)
+  mfs.put_dir("/data/node/.part-v24.23.0.123", 1L, 1000L)
+  mfs.put_dir("/data/node/.part-v24.23.0.456", 1L, 5000000L)
+  let fs = mfs.to_port()
+  let gone = remove_stale(fs, "/data/node", ".part-", 3600000L, 5001000L)
+  sc_assert(gone.length() == 1 && gone[0] == ".part-v24.23.0.123", "only stale .part removed")
+  let left = (fs.read_dir)("/data/node").unwrap_or([])
+  sc_assert(left.length() == 2 && left.contains(".part-v24.23.0.456") && left.contains("v24.22.1"), "fresh .part and release dir stay")
+}
+
+test "parity(storage-classes): orphan_marks keeps live and .zst transcripts and removes gone and invalid json" {
+  let mfs = MemFs::new(5000L)
+  mfs.put_dir("/d/transcript-marks", 1L)
+  mfs.put_file("/d/t.jsonl", "{}\n")
+  mfs.put_file("/d/p.jsonl.zst", "")
+  mfs.put_file("/d/transcript-marks/a.json", "{\"reading\":1,\"state\":{\"path\":\"/d/t.jsonl\"},\"marks\":[]}")
+  mfs.put_file("/d/transcript-marks/b.json", "{\"reading\":1,\"state\":{\"path\":\"/d/gone.jsonl\"},\"marks\":[]}")
+  mfs.put_file("/d/transcript-marks/c.json", "not json")
+  mfs.put_file("/d/transcript-marks/d.json", "{\"reading\":1,\"state\":{\"path\":\"/d/p.jsonl\"},\"marks\":[]}")
+  let fs = mfs.to_port()
+  let gone = orphan_marks(fs, "/d/transcript-marks")
+  sc_assert(gone.length() == 2 && gone.contains("b.json") && gone.contains("c.json"), "gone and invalid json removed")
+  let left = (fs.read_dir)("/d/transcript-marks").unwrap_or([])
+  sc_assert(left.length() == 2 && left.contains("a.json") && left.contains("d.json"), "live and .zst marks stay")
+}
+
+test "parity(storage-classes): wal_checkpoint triggers only past WAL_CAP and Upkeep round enforces bounds without touching authoritative files" {
+  let mfs = MemFs::new(100000L)
+  for d in ["thumbs", "transcript-marks", "transcripts", "uploads", "homes", "repos", "run", "node"] {
+    mfs.put_dir("/data/" + d, 1L, 1000L)
+  }
+  let lasting = [
+    ("stillfail.db", "db"),
+    ("config.json", "{}"),
+    ("transcripts/a.jsonl", "{}\n"),
+    ("uploads/a.png", "png"),
+    ("homes/x", "x"),
+    ("repos/r", "r"),
+  ]
+  for pair in lasting {
+    mfs.put_file("/data/" + pair.0, pair.1, 1000L)
+  }
+  // Fake WAL size via stat wrapper so we don't allocate 128 MiB in test memory.
+  mfs.put_file("/data/stillfail.db-wal", "w", 1000L)
+  let mut fake_wal_size = 1024L
+  let mut fake_thumb_size = THUMBS_CAP + 1L
+  mfs.put_file("/data/thumbs/old.jpg", "img", 1000L)
+  let base_fs = mfs.to_port()
+  let fs = FsPort::{
+    ..base_fs,
+    stat: fn(p : String) -> Option[FsStat] {
+      match (base_fs.stat)(p) {
+        Some(st) => {
+          if norm_mem_path(p) == "/data/stillfail.db-wal" {
+            Some(FsStat::{ ..st, size: fake_wal_size })
+          } else if norm_mem_path(p) == "/data/thumbs/old.jpg" {
+            Some(FsStat::{ ..st, size: fake_thumb_size })
+          } else {
+            Some(st)
+          }
+        }
+        None => None
+      }
+    },
+    lstat: fn(p : String) -> Option[FsStat] {
+      match (base_fs.lstat)(p) {
+        Some(st) => {
+          if norm_mem_path(p) == "/data/stillfail.db-wal" {
+            Some(FsStat::{ ..st, size: fake_wal_size })
+          } else if norm_mem_path(p) == "/data/thumbs/old.jpg" {
+            Some(FsStat::{ ..st, size: fake_thumb_size })
+          } else {
+            Some(st)
+          }
+        }
+        None => None
+      }
+    },
+  }
+
+  // wal_checkpoint: <= WAL_CAP does not trigger; > WAL_CAP triggers once.
+  let mut asked = 0
+  sc_assert(!wal_checkpoint(fs, "/data/stillfail.db-wal", fn() -> Unit { asked = asked + 1 }), "below WAL_CAP returns false")
+  sc_assert(asked == 0, "checkpoint not called below cap")
+  fake_wal_size = WAL_CAP + 1L
+  sc_assert(wal_checkpoint(fs, "/data/stillfail.db-wal", fn() -> Unit { asked = asked + 1; fake_wal_size = 0L }), "above WAL_CAP returns true")
+  sc_assert(asked == 1, "checkpoint called once")
+
+  // Upkeep round: WAL > cap, thumbs > cap, hooks called, authoritative files untouched.
+  fake_wal_size = WAL_CAP + 1L
+  let said : Array[String] = []
+  let upkeep = Upkeep::new("/data", 42, fs)
+  let hooks = UpkeepHooks::{
+    ..empty_upkeep_hooks(),
+    on_runners: Some(fn(_now : Int64) -> Unit { said.push("runners") }),
+    on_jobs: Some(fn(_now : Int64) -> Unit { said.push("jobs") }),
+    on_remote: Some(fn(_now : Int64, _free : Option[Int64], _total : Option[Int64]) -> Unit { said.push("remote") }),
+    on_checkpoint: Some(fn() -> Unit { fake_wal_size = 0L; said.push("checkpoint") }),
+  }
+  let cur = upkeep.begin_round(UPKEEP_FIRST_MS, hooks)
+  let mut done_rep : Option[UpkeepReport] = None
+  for _ in 0..<20 {
+    match upkeep.step_upkeep(cur, 256) {
+      UpkeepStep::Done(rep) => { done_rep = Some(rep); break }
+      UpkeepStep::Yielded(_) => ()
+    }
+  }
+  let rep = match done_rep { Some(r) => r; None => panic("upkeep did not complete") }
+  sc_assert(rep.wal_checkpointed, "upkeep checkpointed WAL")
+  sc_assert(rep.thumbs_freed > 0L, "upkeep evicted oversized thumbnail")
+  sc_assert((fs.read_dir)("/data/thumbs").unwrap_or([]).length() == 0, "thumbs dir emptied")
+  sc_assert(said.contains("runners") && said.contains("jobs") && said.contains("remote") && said.contains("checkpoint"), "all upkeep hooks ran")
+  for pair in lasting {
+    sc_assert((fs.read_file)("/data/" + pair.0) == Some(pair.1), pair.0 + " untouched")
+  }
+}
+
+test "parity(storage-classes): tree_bytes sums bytes, skips symlinks, and reports partial at entry cap" {
+  let mfs = MemFs::new(10000L)
+  mfs.put_dir("/tree/a/b", 1L, 1000L)
+  sc_mem_with_bytes(mfs, "/tree/a/b/f", 65536, 1000L)
+  mfs.put_link("/tree/a/link", "/elsewhere")
+  let fs = mfs.to_port()
+  let full = tree_bytes(fs, "/tree")
+  sc_assert(full.bytes >= 65536L && !full.partial, "full tree_bytes >= 64 KiB and not partial")
+  let capped = tree_bytes(fs, "/tree", 2)
+  sc_assert(capped.partial, "tree_bytes(max_entries=2) sets partial=true")
+}

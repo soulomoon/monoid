@@ -6,14 +6,15 @@ import "station_tools"
 
 // The transports of a station-managed third-party MCP server (tools/managed-mcp-client.ts): a stdio subprocess
 // speaking newline-delimited JSON-RPC 2.0, its pipes held by a thread of its own (a child is that thread's alone);
-// a streamable HTTP server asked by whichever thread calls it, its `Mcp-Session-Id` shared. A legacy HTTP+SSE server
-// (`type: "sse"`) is not served here yet and fails its connect, so it shows `failed` with why.
+// a streamable HTTP server asked by whichever thread calls it, its `Mcp-Session-Id` shared; and a legacy HTTP+SSE
+// server (`type: "sse"`, `mcp_sse.pion`) with a persistent GET event stream and POST endpoint.
 
 pub let MCP_HANDSHAKE_MS : Int64 = 30000L
 pub let MCP_CALL_MS : Int64 = 900000L
 let MCP_STDIO_GRACE_MS : Int64 = 3000L
+let MCP_STDIO_REAP_MS : Int64 = 200L
 let MCP_HTTP_CLOSE_MS : Int = 2000
-let MCP_MAX_FRAME : Int = 4194304
+let MCP_MAX_FRAME : Int = 12582912
 let MCP_MAX_STDERR : Int = 4096
 let MCP_PROTOCOL_VERSION : String = "2025-06-18"
 let MCP_LIST_PAGES : Int = 16
@@ -21,6 +22,7 @@ let MCP_LIST_PAGES : Int = 16
 let STDIO_TURN_MS : Int = 25
 
 extern "C" fn hn_http_full(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, status : Ptr, head_len : Ptr, body_out_len : Ptr) -> Ptr
+extern "C" fn upkeep_child_exited_nowait(pid : Int) -> Int
 
 // A tool an upstream server lists (`UpstreamTool`).
 pub struct McpTool {
@@ -152,16 +154,18 @@ struct Stdio {
   name : String
   gen : Int
   child : proc::Child
+  pid : Int
   mut next : Int
   pending : Map[Int, Waiting]
   mut out : Bytes
-  mut err : String
+  mut err : Bytes
   // Tools pages read so far, while a list is under way (`listTools`).
   listing : Array[McpTool]
   mut listing_id : Int
   // Pages of the list under way asked so far (its own count: request ids go on with every call).
   mut pages : Int
   mut ready : Bool
+  mut reaped : Bool
   mut deadline : Int64
 }
 
@@ -186,10 +190,10 @@ fn Stdio::list_page(self : Stdio, w : World, cursor : Option[String], now : Int6
 }
 
 // One line of the server's: a reply to what was asked, or its tools changed. Some(why) once it must end.
-fn Stdio::heard(self : Stdio, w : World, line : String, told : Channel[McpTold], now : Int64) -> Option[String] {
+fn Stdio::heard(self : Stdio, w : World, line : String, told : Channel[McpTold], now : Int64, stop : host_runtime::CancelToken) -> Option[String] {
   let msg = match base_codec::json_parse(line) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => return None }
   if station_common::json_str_field(msg, "method") == Some("notifications/tools/list_changed") {
-    if self.ready && self.listing_id == 0 { self.listing.clear(); if !self.list_page(w, None, now) { return Some("cannot write to the server") } }
+    if self.ready && self.listing_id == 0 { self.listing.clear(); if !self.list_page(w, None, now) { return Some(self.write_failed(w, stop)) } }
     return None
   }
   let id = match base_codec::json_get(msg, "id") { Some(Num(d, _)) if d == d.floor() => d.to_int(); _ => return None }
@@ -208,8 +212,8 @@ fn Stdio::heard(self : Stdio, w : World, line : String, told : Channel[McpTold],
     Inner(kind) => {
       match error { Some(e) if !(e is Null) => return Some(rpc_error_text(e)); _ => () }
       if kind == "initialize" {
-        if !self.write(w, notify_line("notifications/initialized", base_codec::json_obj([]))) { return Some("cannot write to the server") }
-        if !self.list_page(w, None, now) { return Some("cannot write to the server") }
+        if !self.write(w, notify_line("notifications/initialized", base_codec::json_obj([]))) { return Some(self.write_failed(w, stop)) }
+        if !self.list_page(w, None, now) { return Some(self.write_failed(w, stop)) }
         return None
       }
       // (a page of tools/list: the next asked, or all of them told)
@@ -218,7 +222,7 @@ fn Stdio::heard(self : Stdio, w : World, line : String, told : Channel[McpTold],
       let mut full = false
       for t in page { if self.listing.length() >= station_tools::MOST_TOOLS_PER_SERVER { full = true; break }; self.listing.push(t) }
       match cursor {
-        Some(c) if !full && self.pages < MCP_LIST_PAGES => { if !self.list_page(w, Some(c), now) { return Some("cannot write to the server") }; return None }
+        Some(c) if !full && self.pages < MCP_LIST_PAGES => { if !self.list_page(w, Some(c), now) { return Some(self.write_failed(w, stop)) }; return None }
         _ => ()
       }
       let tools : Array[McpTool] = []
@@ -239,28 +243,306 @@ fn Stdio::fail_all(self : Stdio, why : String) -> Unit {
   self.pending.clear()
 }
 
-// Ends the child: its input closed, its group asked to stop, killed after the grace (`close`).
-fn Stdio::end(self : Stdio, w : World) -> Unit {
-  proc::child_close_stdin(w, self.child)
-  let _ = proc::child_terminate_tree(w, self.child)
-  let until = clock_now_ms(w) + MCP_STDIO_GRACE_MS
-  let mut gone = false
-  while !gone && clock_now_ms(w) < until {
-    match proc::child_try_wait(w, self.child) { Ok(Some(_)) | Err(_) => gone = true; Ok(None) => { let _ = proc::child_read_stdout_timeout(w, self.child, 65536, 50) } }
-  }
-  if !gone { let _ = proc::child_kill_tree(w, self.child); let _ = proc::child_wait(w, self.child) }
-  proc::child_close(w, self.child)
+pub enum ReapPoll {
+  Reaped
+  StillRunning
+  WaitErr
 }
 
-fn stderr_tail(s : String) -> String {
-  let t = s.trim()
-  let b = t.to_bytes()
-  if b.length() <= 300 { t } else { b.slice(b.length() - 300, b.length()).to_string() }
+// Polls `child_try_wait` up to `budget_ms`. On `Reaped`, closes the handle immediately and returns
+// `true`; on `StillRunning` (at budget expiry) or `WaitErr`, never calls `child_close` so the
+// owning worker thread retains sole `proc::Child` ownership for `reap_until_stopped`.
+pub fn reap_bounded_child(w : World, child : proc::Child, budget_ms : Int64) -> Bool {
+  let until = clock_monotonic_us() + budget_ms * 1000L
+  while true {
+    let poll = match proc::child_try_wait(w, child) {
+      Ok(Some(_)) => ReapPoll::Reaped
+      Ok(None) => ReapPoll::StillRunning
+      Err(_) => ReapPoll::WaitErr
+    }
+    match poll {
+      Reaped => {
+        proc::child_close(w, child)
+        return true
+      }
+      WaitErr => return false
+      StillRunning => {
+        if clock_monotonic_us() >= until { return false }
+        sleep_ms(w, 10)
+      }
+    }
+  }
+  false
+}
+
+// Finishes reaping an un-reaped `proc::Child` on its owning worker thread after `McpTold::Exited`
+// has already been sent, stopping promptly when `stop` is cancelled so station shutdown never blocks.
+pub fn reap_until_stopped(w : World, child : proc::Child, stop : host_runtime::CancelToken) -> Bool {
+  while !host_runtime::cancelled(stop) {
+    let poll = match proc::child_try_wait(w, child) {
+      Ok(Some(_)) => ReapPoll::Reaped
+      Ok(None) => ReapPoll::StillRunning
+      Err(_) => ReapPoll::WaitErr
+    }
+    match poll {
+      Reaped => {
+        proc::child_close(w, child)
+        return true
+      }
+      WaitErr => {
+        proc::child_close(w, child)
+        return false
+      }
+      StillRunning => sleep_ms(w, 25)
+    }
+  }
+  proc::child_close(w, child)
+  false
+}
+
+// Ends the child: its input closed, its process group asked to stop, killed after the grace (`close`).
+// Keeps the POSIX group leader unreaped via waitid(WNOWAIT) during the TERM grace window so
+// `child_kill_tree` can terminate any same-pgid helper ignoring SIGTERM before the leader is reaped.
+// Reaping after SIGKILL is bounded (`budget_ms`) so an unkillable child cannot block `McpTold::Exited`
+// or station shutdown; returns `true` if reaped and closed, or `false` if the caller still owns
+// `self.child` for `reap_until_stopped` after emitting `McpTold::Exited`.
+fn Stdio::end(self : Stdio, w : World, budget_ms : Int64 = MCP_STDIO_REAP_MS) -> Bool {
+  if self.reaped {
+    proc::child_close(w, self.child)
+    return true
+  }
+  proc::child_close_stdin(w, self.child)
+  let _ = proc::child_terminate_tree(w, self.child)
+  let until = clock_monotonic_us() + MCP_STDIO_GRACE_MS * 1000L
+  let mut stdout_open = true
+  while clock_monotonic_us() < until {
+    let nowait = upkeep_child_exited_nowait(self.pid)
+    if nowait == 1 {
+      // Leader exited on SIGTERM, still unreaped: exit grace loop and kill_tree before reaping.
+      break
+    } else if nowait < 0 {
+      // Non-POSIX fallback (e.g. Windows Job Object kills the entire tree).
+      match proc::child_try_wait(w, self.child) {
+        Ok(Some(_)) => {
+          self.reaped = true
+          break
+        }
+        Err(_) => break
+        Ok(None) => ()
+      }
+    }
+    if stdout_open {
+      match proc::child_read_stdout_timeout(w, self.child, 65536, 50) {
+        Ok(Eof) | Err(_) => stdout_open = false
+        _ => ()
+      }
+    } else {
+      sleep_ms(w, 50)
+    }
+  }
+  // Always terminate any remaining same-pgid helpers before reaping the leader.
+  let _ = proc::child_kill_tree(w, self.child)
+  if !self.reaped {
+    self.reaped = reap_bounded_child(w, self.child, budget_ms)
+  } else {
+    proc::child_close(w, self.child)
+  }
+  self.reaped
+}
+
+// Decodes the last `max_bytes` bytes of `b` into valid UTF-8, dropping leading continuation bytes and any
+// malformed or truncated multi-byte sequences at either end.
+pub fn utf8_bytes_tail(b : Bytes, max_bytes : Int) -> String {
+  let n = b.length()
+  if n == 0 || max_bytes <= 0 { return "" }
+  let mut start = if n > max_bytes { n - max_bytes } else { 0 }
+  while start < n && (b[start].to_int() & 0xC0) == 0x80 {
+    start += 1
+  }
+  let valid : Array[Byte] = []
+  let mut i = start
+  while i < n {
+    let c0 = b[i].to_int()
+    if c0 < 0x80 {
+      valid.push(b[i])
+      i += 1
+    } else if c0 >= 0xC2 && c0 <= 0xDF {
+      if i + 1 < n && (b[i + 1].to_int() & 0xC0) == 0x80 {
+        valid.push(b[i])
+        valid.push(b[i + 1])
+        i += 2
+      } else {
+        i += 1
+      }
+    } else if c0 >= 0xE0 && c0 <= 0xEF {
+      if i + 2 < n {
+        let c1 = b[i + 1].to_int()
+        let c2 = b[i + 2].to_int()
+        let ok1 = if c0 == 0xE0 { c1 >= 0xA0 && c1 <= 0xBF } else if c0 == 0xED { c1 >= 0x80 && c1 <= 0x9F } else { (c1 & 0xC0) == 0x80 }
+        if ok1 && (c2 & 0xC0) == 0x80 {
+          valid.push(b[i])
+          valid.push(b[i + 1])
+          valid.push(b[i + 2])
+          i += 3
+        } else {
+          i += 1
+        }
+      } else {
+        i += 1
+      }
+    } else if c0 >= 0xF0 && c0 <= 0xF4 {
+      if i + 3 < n {
+        let c1 = b[i + 1].to_int()
+        let c2 = b[i + 2].to_int()
+        let c3 = b[i + 3].to_int()
+        let ok1 = if c0 == 0xF0 { c1 >= 0x90 && c1 <= 0xBF } else if c0 == 0xF4 { c1 >= 0x80 && c1 <= 0x8F } else { (c1 & 0xC0) == 0x80 }
+        if ok1 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 {
+          valid.push(b[i])
+          valid.push(b[i + 1])
+          valid.push(b[i + 2])
+          valid.push(b[i + 3])
+          i += 4
+        } else {
+          i += 1
+        }
+      } else {
+        i += 1
+      }
+    } else {
+      i += 1
+    }
+  }
+  let out = Bytes::new(valid.length())
+  for j in 0..<valid.length() { out[j] = valid[j] }
+  out.to_string()
+}
+
+pub fn utf8_tail_bytes(s : String, max_bytes : Int) -> String {
+  utf8_bytes_tail(s.to_bytes(), max_bytes)
+}
+
+fn stderr_tail_bytes(raw : Bytes) -> String {
+  let decoded = utf8_bytes_tail(raw, MCP_MAX_STDERR).trim()
+  utf8_bytes_tail(decoded.to_bytes(), 300)
+}
+
+pub fn append_stderr_bytes(prev : Bytes, chunk : Bytes, cap : Int) -> Bytes {
+  if chunk.length() == 0 { return prev }
+  let total = prev.length() + chunk.length()
+  let keep = if total > cap { cap } else { total }
+  let drop = total - keep
+  let out = Bytes::new(keep)
+  let mut dst = 0
+  if drop < prev.length() {
+    for i in drop..<prev.length() {
+      out[dst] = prev[i]
+      dst += 1
+    }
+    for i in 0..<chunk.length() {
+      out[dst] = chunk[i]
+      dst += 1
+    }
+  } else {
+    let cstart = drop - prev.length()
+    for i in cstart..<chunk.length() {
+      out[dst] = chunk[i]
+      dst += 1
+    }
+  }
+  out
+}
+
+fn Stdio::append_stderr(self : Stdio, b : Bytes) -> Unit {
+  if b.length() == 0 { return }
+  self.err = append_stderr_bytes(self.err, b, MCP_MAX_STDERR)
+}
+
+fn Stdio::drain_stderr(self : Stdio, w : World) -> Unit {
+  for _ in 0..<16 {
+    match proc::child_read_stderr_timeout(w, self.child, 65536, 0) {
+      Ok(Data(b)) if b.length() > 0 => self.append_stderr(b)
+      _ => break
+    }
+  }
+}
+
+fn Stdio::format_exit(self : Stdio, status : proc::ExitStatus) -> String {
+  let why = match status {
+    Exited(c) => "exited with code " + c.to_string()
+    Signaled(sig) => "killed by signal " + sig.to_string()
+  }
+  let detail = stderr_tail_bytes(self.err)
+  if detail == "" { why } else { why + ": " + detail }
+}
+
+// Unified bounded, monotonic, cancellable exit reaper for both stdin EPIPE and stdout EOF/error.
+// On POSIX, probes exit via waitid(WNOWAIT) so std/proc's child_terminate_tree/child_kill_tree can signal
+// `-pgid` before the leader is reaped (zero PID-reuse risk); never calls unbounded blocking `child_wait`.
+fn Stdio::await_exit(self : Stdio, w : World, stop : host_runtime::CancelToken, stdout_open_init : Bool, fallback : String) -> String {
+  proc::child_close_stdin(w, self.child)
+  let until = clock_monotonic_us() + 500000L
+  let mut stdout_open = stdout_open_init
+  while !host_runtime::cancelled(stop) {
+    self.drain_stderr(w)
+    let nowait = upkeep_child_exited_nowait(self.pid)
+    if nowait == 1 {
+      let _ = proc::child_terminate_tree(w, self.child)
+      sleep_ms(w, 20)
+      let _ = proc::child_kill_tree(w, self.child)
+      match proc::child_try_wait(w, self.child) {
+        Ok(Some(status)) => {
+          self.reaped = true
+          self.drain_stderr(w)
+          return self.format_exit(status)
+        }
+        _ => break
+      }
+    } else if nowait < 0 {
+      match proc::child_try_wait(w, self.child) {
+        Ok(Some(status)) => {
+          self.reaped = true
+          let _ = proc::child_terminate_tree(w, self.child)
+          let _ = proc::child_kill_tree(w, self.child)
+          self.drain_stderr(w)
+          return self.format_exit(status)
+        }
+        Err(_) => break
+        Ok(None) => ()
+      }
+    }
+    let left_us = until - clock_monotonic_us()
+    if left_us <= 0L { break }
+    let slice_ms = if left_us > 10000L { 10 } else { ((left_us + 999L) / 1000L).to_int() }
+    if stdout_open {
+      match proc::child_read_stdout_timeout(w, self.child, 65536, slice_ms) {
+        Ok(Eof) | Err(_) => stdout_open = false
+        _ => ()
+      }
+    } else {
+      sleep_ms(w, slice_ms)
+    }
+  }
+  self.drain_stderr(w)
+  let detail = stderr_tail_bytes(self.err)
+  if detail == "" { fallback } else { fallback + ": " + detail }
+}
+
+fn Stdio::write_failed(self : Stdio, w : World, stop : host_runtime::CancelToken) -> String {
+  self.await_exit(w, stop, true, "cannot write to the server")
 }
 
 // The thread a stdio server runs on (`StdioMcpClient`): started, its handshake and tools told, then calls taken from
 // `asks` until it is closed or the child goes.
-pub fn run_stdio_server(w : World, name : String, gen : Int, cfg_raw : String, asks : Channel[StdioAsk], told : Channel[McpTold], stop : host_runtime::CancelToken) -> Unit {
+pub fn run_stdio_server(
+  w : World,
+  name : String,
+  gen : Int,
+  cfg_raw : String,
+  asks : Channel[StdioAsk],
+  told : Channel[McpTold],
+  stop : host_runtime::CancelToken,
+  reap_on_end : Option[(World, proc::Child) -> Bool] = None,
+) -> Unit {
   let cfg = server_config_of(cfg_raw)
   let env : Map[String, String] = Map::new()
   for kv in cfg.env { let (k, v) = kv; env.set(k, v) }
@@ -271,14 +553,25 @@ pub fn run_stdio_server(w : World, name : String, gen : Int, cfg_raw : String, a
     Ok(c) => c
     Err(e) => { let _ = told.send(McpTold::Exited(name, gen, "failed to start " + cfg.command + ": " + e)); return }
   }
-  let s = Stdio::{ name: name, gen: gen, child: child, next: 1, pending: Map::new(), out: Bytes::new(0), err: "", listing: [], listing_id: 0, pages: 0, ready: false, deadline: clock_now_ms(w) + MCP_HANDSHAKE_MS }
-  let why = if !s.request(w, "initialize", initialize_params(), Waiting::Inner("initialize")) { Some("cannot write to the server") } else { s.serve(w, asks, told, stop) }
+  let pid = proc::child_pid(child)
+  let s = Stdio::{ name: name, gen: gen, child: child, pid: pid, next: 1, pending: Map::new(), out: Bytes::new(0), err: Bytes::new(0), listing: [], listing_id: 0, pages: 0, ready: false, reaped: false, deadline: clock_now_ms(w) + MCP_HANDSHAKE_MS }
+  let why = if !s.request(w, "initialize", initialize_params(), Waiting::Inner("initialize")) { Some(s.write_failed(w, stop)) } else { s.serve(w, asks, told, stop) }
+  let end_stdio = fn() -> Bool {
+    match reap_on_end {
+      Some(f) => f(w, s.child)
+      None => s.end(w)
+    }
+  }
   match why {
-    None => { s.fail_all("MCP server " + name + " closed"); s.end(w) }
+    None => {
+      s.fail_all("MCP server " + name + " closed")
+      if !end_stdio() { let _ = reap_until_stopped(w, s.child, stop) }
+    }
     Some(e) => {
       s.fail_all(e)
-      s.end(w)
+      let reaped = end_stdio()
       let _ = told.send(McpTold::Exited(name, gen, e))
+      if !reaped { let _ = reap_until_stopped(w, s.child, stop) }
     }
   }
 }
@@ -292,7 +585,7 @@ fn Stdio::serve(self : Stdio, w : World, asks : Channel[StdioAsk], told : Channe
         Ok(Some(Close)) | Ok(None) => return None
         Ok(Some(Call(tool, args, reply))) => {
           let params = base_codec::json_obj([("name", base_codec::json_str(tool)), ("arguments", match base_codec::json_parse(args) { Ok(v) => v; Err(_) => base_codec::json_obj([]) })])
-          if !self.request(w, "tools/call", params, Waiting::Outer(reply, now + MCP_CALL_MS)) { return Some("cannot write to the server") }
+          if !self.request(w, "tools/call", params, Waiting::Outer(reply, now + MCP_CALL_MS)) { return Some(self.write_failed(w, stop)) }
         }
         Err(_) => break
       }
@@ -305,11 +598,7 @@ fn Stdio::serve(self : Stdio, w : World, asks : Channel[StdioAsk], told : Channe
       }
     }
     match proc::child_read_stderr_timeout(w, self.child, 65536, 0) {
-      Ok(Data(b)) => {
-        self.err = self.err + b.to_string()
-        let eb = self.err.to_bytes()
-        if eb.length() > MCP_MAX_STDERR { self.err = eb.slice(eb.length() - MCP_MAX_STDERR, eb.length()).to_string() }
-      }
+      Ok(Data(b)) => self.append_stderr(b)
       _ => ()
     }
     match proc::child_read_stdout_timeout(w, self.child, 65536, STDIO_TURN_MS) {
@@ -322,18 +611,14 @@ fn Stdio::serve(self : Stdio, w : World, asks : Channel[StdioAsk], told : Channe
           if joined[i].to_int() == 10 {
             let line = joined.slice(start, i).to_string().trim()
             start = i + 1
-            if line != "" { match self.heard(w, line, told, now) { Some(e) => return Some(e); None => () } }
+            if line != "" { match self.heard(w, line, told, now, stop) { Some(e) => return Some(e); None => () } }
           }
         }
         self.out = joined.slice(start, joined.length())
-        if self.out.length() > MCP_MAX_FRAME { return Some("stdio server " + self.name + ": stdout line exceeded 4 MiB limit") }
+        if self.out.length() > MCP_MAX_FRAME { return Some("stdio server " + self.name + ": stdout line exceeded 12 MiB limit") }
       }
       Ok(Timeout) => ()
-      Ok(Eof) | Err(_) => {
-        let status = match proc::child_wait(w, self.child) { Ok(Exited(c)) => "exited with code " + c.to_string(); Ok(Signaled(sig)) => "killed by signal " + sig.to_string(); Err(_) => "exited" }
-        let detail = stderr_tail(self.err)
-        return Some(if detail == "" { status } else { status + ": " + detail })
-      }
+      Ok(Eof) | Err(_) => return Some(self.await_exit(w, stop, false, "exited"))
     }
   }
   None

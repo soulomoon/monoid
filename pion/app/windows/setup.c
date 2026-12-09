@@ -778,11 +778,21 @@ static uint64_t parse_build_number(const wchar_t *ver) {
   return out;
 }
 
+// Whether an existing file on disk has byte-identical contents to `data[0..size)`.
+static int file_matches_bytes(const wchar_t *path, const unsigned char *data, size_t size) {
+  size_t n = 0;
+  unsigned char *b = read_all(path, &n);
+  int same = b && n == size && (size == 0 || memcmp(b, data, size) == 0);
+  free(b);
+  return same;
+}
+
 // Atomically write a root file into `dst` (via temp sibling + MoveFileExW). If `dst` is a currently-running
 // executable held open by Windows, rename it aside to `<dst>.old-<pid>` first (Windows allows renaming running
 // executables!), move the new file into place, and leave old copies for best-effort cleanup. If a scanner or
 // process holds `dst` with `FileShare.None` (blocking rename/replace), wait boundedly via Restart Manager.
 static int atomic_place_root_file(const wchar_t *dst, const unsigned char *data, size_t size) {
+  if (file_matches_bytes(dst, data, size)) return 1;
   wchar_t tmp[MAX_PATH * 2], aside[MAX_PATH * 2];
   _snwprintf(tmp, MAX_PATH * 2, L"%ls.new-%lu", dst, GetCurrentProcessId());
   if (!write_all(tmp, data, size)) {
@@ -1017,7 +1027,8 @@ static uint64_t read_pe_build_number(const wchar_t *exe_path) {
   return out;
 }
 
-static int run_hidden(wchar_t *command, DWORD ms);
+static int run_hidden_ex(const wchar_t *command, DWORD ms, DWORD *start_err, int *timed_out);
+static int run_hidden(const wchar_t *command, DWORD ms);
 
 static int install(int silent, int run_after, const wchar_t *dir_given, DWORD wait_pid) {
   wchar_t local[MAX_PATH], key[256], path[MAX_PATH * 2];
@@ -1153,16 +1164,24 @@ static int install(int silent, int run_after, const wchar_t *dir_given, DWORD wa
   int slot_identical = (GetFileAttributesW(slot_final) != INVALID_FILE_ATTRIBUTES) && slot_matches_stage(slot_final, slot_stage);
   if (slot_identical) remove_tree(slot_stage);
 
-  // Run `stage-slot` from a temporary helper binary outside `slot_stage` so Windows never holds a directory lock
-  // on `slot_stage` while `stage-slot --promote-from` atomically renames it into `releases\<build>` under lock.
-  wchar_t tmp_dir[MAX_PATH], tmp_updater[MAX_PATH * 2];
-  GetTempPathW(MAX_PATH, tmp_dir);
-  _snwprintf(tmp_updater, MAX_PATH * 2, L"%lsmbui-stage-updater-%lu.exe", tmp_dir, GetCurrentProcessId());
-  if (!write_all(tmp_updater, updater_entry->data, updater_entry->size)) {
-    say(L"failed to write temporary updater helper %ls (%lu)", tmp_updater, GetLastError());
-    if (!slot_identical) remove_tree(slot_stage);
-    if (created_legacy_slot && legacy_prev_slot[0]) remove_tree(legacy_prev_slot);
-    goto done;
+  // Run `stage-slot` from a binary outside `slot_stage` so Windows never holds a directory lock on `slot_stage`
+  // while `stage-slot --promote-from` atomically renames it into `releases\<build>` under lock. Prefer an
+  // already-installed byte-identical `<install_dir>\stillfail-updater.exe` to avoid dropping a fresh unsigned
+  // temp executable into `%TEMP%` on every update (which triggers AV/EDR real-time scan locks and cloud delays).
+  wchar_t stage_updater[MAX_PATH * 2];
+  int wrote_tmp_updater = 0;
+  _snwprintf(stage_updater, MAX_PATH * 2, L"%ls\\stillfail-updater.exe", install_dir);
+  if (!file_matches_bytes(stage_updater, updater_entry->data, updater_entry->size)) {
+    wchar_t tmp_dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp_dir);
+    _snwprintf(stage_updater, MAX_PATH * 2, L"%lsmbui-stage-updater-%lu.exe", tmp_dir, GetCurrentProcessId());
+    if (!write_all(stage_updater, updater_entry->data, updater_entry->size)) {
+      say(L"failed to write temporary updater helper %ls (%lu)", stage_updater, GetLastError());
+      if (!slot_identical) remove_tree(slot_stage);
+      if (created_legacy_slot && legacy_prev_slot[0]) remove_tree(legacy_prev_slot);
+      goto done;
+    }
+    wrote_tmp_updater = 1;
   }
 
   wchar_t state_dir[MAX_PATH * 2], stage_cmd[MAX_PATH * 8];
@@ -1172,27 +1191,35 @@ static int install(int silent, int run_after, const wchar_t *dir_given, DWORD wa
     if (legacy_prev_build > 0) {
       _snwprintf(stage_cmd, MAX_PATH * 8,
                  L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --prev-build %llu --exe \"%ls.exe\"",
-                 tmp_updater, install_dir, state_dir, (unsigned long long)build_num, (unsigned long long)legacy_prev_build, exe_name);
+                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, (unsigned long long)legacy_prev_build, exe_name);
     } else {
       _snwprintf(stage_cmd, MAX_PATH * 8,
                  L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --exe \"%ls.exe\"",
-                 tmp_updater, install_dir, state_dir, (unsigned long long)build_num, exe_name);
+                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, exe_name);
     }
   } else {
     if (legacy_prev_build > 0) {
       _snwprintf(stage_cmd, MAX_PATH * 8,
                  L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --prev-build %llu --promote-from \"%ls\" --exe \"%ls.exe\"",
-                 tmp_updater, install_dir, state_dir, (unsigned long long)build_num, (unsigned long long)legacy_prev_build, slot_stage, exe_name);
+                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, (unsigned long long)legacy_prev_build, slot_stage, exe_name);
     } else {
       _snwprintf(stage_cmd, MAX_PATH * 8,
                  L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --promote-from \"%ls\" --exe \"%ls.exe\"",
-                 tmp_updater, install_dir, state_dir, (unsigned long long)build_num, slot_stage, exe_name);
+                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, slot_stage, exe_name);
     }
   }
-  int st_rc = run_hidden(stage_cmd, 30000);
-  DeleteFileW(tmp_updater);
+  DWORD st_start_err = 0;
+  int st_timed_out = 0;
+  int st_rc = run_hidden_ex(stage_cmd, 60000, &st_start_err, &st_timed_out);
+  if (wrote_tmp_updater) DeleteFileW(stage_updater);
   if (st_rc != 0) {
-    say(L"stage-slot rejected build %llu (exit %d); preserving previous release", (unsigned long long)build_num, st_rc);
+    if (st_timed_out) {
+      say(L"stage-slot timed out after 60000 ms for build %llu; preserving previous release", (unsigned long long)build_num);
+    } else if (st_start_err) {
+      say(L"stage-slot failed to start for build %llu (win32 error %lu); preserving previous release", (unsigned long long)build_num, (unsigned long)st_start_err);
+    } else {
+      say(L"stage-slot rejected build %llu (exit %d); preserving previous release", (unsigned long long)build_num, st_rc);
+    }
     if (!slot_identical) remove_tree(slot_stage);
     if (created_legacy_slot && legacy_prev_slot[0]) remove_tree(legacy_prev_slot);
     goto done;
@@ -1363,16 +1390,56 @@ static int uninstall(int silent, int from_copy) {
   return 0;
 }
 
-// `command` run with no window, waited for (`ms` at most): its exit code, -1 where it did not start or end in time
-static int run_hidden(wchar_t *command, DWORD ms) {
+// `command` run with no window, waited for (`ms` at most): its exit code, or -1 where it did not start or end in time.
+// Retries `CreateProcessW` boundedly on transient AV/EDR scanner locks (`ERROR_SHARING_VIOLATION`, `ERROR_ACCESS_DENIED`,
+// `ERROR_LOCK_VIOLATION`) and terminates the child on timeout so it cannot leak file or lock handles.
+static int run_hidden_ex(const wchar_t *command, DWORD ms, DWORD *start_err, int *timed_out) {
+  if (start_err) *start_err = 0;
+  if (timed_out) *timed_out = 0;
+  size_t cmd_len = wcslen(command) + 1;
+  wchar_t *cmd_buf = (wchar_t *)malloc(cmd_len * sizeof(wchar_t));
+  if (!cmd_buf) {
+    if (start_err) *start_err = ERROR_OUTOFMEMORY;
+    return -1;
+  }
   STARTUPINFOW si = {sizeof si};
   PROCESS_INFORMATION pi;
-  if (!CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return -1;
+  BOOL created = FALSE;
+  DWORD last_err = 0;
+  DWORD delay = 100;
+  for (ULONGLONG t0 = GetTickCount64();;) {
+    memcpy(cmd_buf, command, cmd_len * sizeof(wchar_t));
+    created = CreateProcessW(NULL, cmd_buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (created) break;
+    last_err = GetLastError();
+    if (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_ACCESS_DENIED && last_err != ERROR_LOCK_VIOLATION) break;
+    if (GetTickCount64() - t0 >= 10000) break;
+    Sleep(delay);
+    if (delay < 500) delay *= 2;
+  }
+  free(cmd_buf);
+  if (!created) {
+    if (start_err) *start_err = last_err;
+    return -1;
+  }
   DWORD code = (DWORD)-1;
-  if (WaitForSingleObject(pi.hProcess, ms) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+  DWORD wr = WaitForSingleObject(pi.hProcess, ms);
+  if (wr == WAIT_OBJECT_0) {
+    GetExitCodeProcess(pi.hProcess, &code);
+  } else if (wr == WAIT_TIMEOUT) {
+    if (timed_out) *timed_out = 1;
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 5000);
+  } else if (start_err) {
+    *start_err = GetLastError();
+  }
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   return (int)code;
+}
+
+static int run_hidden(const wchar_t *command, DWORD ms) {
+  return run_hidden_ex(command, ms, NULL, NULL);
 }
 
 // Reads `APP_ID=<val>` from `<dir>\setup.env` into `out` (UTF-8), returning 1 if found.

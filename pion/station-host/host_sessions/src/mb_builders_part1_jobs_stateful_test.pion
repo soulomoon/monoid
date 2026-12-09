@@ -1,0 +1,407 @@
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_stateful"
+import "sql_db"
+import "station_store"
+
+// Real-SQLite parity tests in host_sessions for Wave 1 builders (Part 1):
+// - station/test/mb-active-jobs.test.ts (builders_legacy::active_step)
+// - station/test/mb-process-jobs.test.ts (builders_legacy::process_jobs_install, process_jobs_step)
+// - station/test/mb-archive-last.test.ts (builders_stateful::Archive::step)
+// - station/test/mb-page-letters.test.ts (builders_stateful::Letters::step)
+
+fn mb_p1_tx(db : sql_db::Db, body : (sql_db::Db) -> Result[Unit, sql_db::SqlError]) -> Unit {
+  match db.tx_err(body, fn(e : sql_db::SqlError) -> sql_db::SqlError { e }) {
+    Ok(_) => ()
+    Err(e) => panic("seed tx failed: " + e.message)
+  }
+}
+
+fn mb_p1_str(row : Map[String, base_codec::Json], col : String) -> String {
+  match sql_db::row_val(row, col) {
+    Str(s) => s
+    _ => ""
+  }
+}
+
+test "mb-active-jobs: active_step builds active_watch_jobs/active_other_jobs and copies remote keys with concurrent writes and schema restart" {
+  for remote_i in 0..<2 {
+    let remote = remote_i == 1
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(
+      db.exec(
+        "CREATE TABLE jobs(id TEXT PRIMARY KEY, session_key TEXT NOT NULL, state TEXT NOT NULL, watch INTEGER NOT NULL, token TEXT UNIQUE NOT NULL);" +
+        "CREATE INDEX jobs_state ON jobs(state);",
+      ).is_ok(),
+      "jobs table",
+    )
+    mb_p1_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<400 {
+        let id = if i % 5 == 0 { "remote_" + i.to_string() } else { "job-" + i.to_string() }
+        let sess = "s" + (i % 7).to_string()
+        let st = if i % 4 == 0 { "exited" } else { "running" }
+        let watch = if i % 3 == 0 { 1 } else { 0 }
+        let tok = "token-" + i.to_string()
+        match t.run(
+          "INSERT INTO jobs VALUES (?1, ?2, ?3, ?4, ?5)",
+          [
+            base_codec::json_str(id),
+            base_codec::json_str(sess),
+            base_codec::json_str(st),
+            base_codec::json_int(watch),
+            base_codec::json_str(tok),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    if remote {
+      debug_assert(
+        db.exec(
+          "CREATE TABLE active_watch_jobs (job TEXT PRIMARY KEY, session TEXT NOT NULL, token TEXT NOT NULL UNIQUE) WITHOUT ROWID;" +
+          "CREATE TABLE active_other_jobs (session TEXT NOT NULL, job TEXT NOT NULL, PRIMARY KEY (session, job)) WITHOUT ROWID;" +
+          "INSERT INTO active_other_jobs SELECT session_key, id FROM jobs WHERE state = 'running' AND watch = 0;",
+        ).is_ok(),
+        "pre-remote active tables",
+      )
+    }
+
+    let mut steps = 0
+    let mut done = false
+    while steps < 30 && !done {
+      if steps == 1 {
+        debug_assert(
+          db.exec(
+            "INSERT INTO jobs VALUES ('remote_late', 's1', 'running', 0, 'late');" +
+            "UPDATE jobs SET state = 'exited' WHERE id = 'job-1';" +
+            "UPDATE jobs SET watch = 1 WHERE id = 'job-2';" +
+            "DELETE FROM jobs WHERE id = 'job-398';" +
+            "INSERT OR REPLACE INTO jobs VALUES ('job-3', 's9', 'running', 0, 'token-397');",
+          ).is_ok(),
+          "concurrent job writes",
+        )
+        if remote {
+          debug_assert(
+            db.exec(
+              "INSERT INTO active_other_jobs VALUES ('s1', 'remote_late');" +
+              "DELETE FROM active_other_jobs WHERE job = 'remote_5';",
+            ).is_ok(),
+            "concurrent remote active_other_jobs writes",
+          )
+        }
+      }
+      if steps == 2 {
+        // Schema change between batches forces the walk to restart cleanly
+        debug_assert(db.exec("CREATE INDEX IF NOT EXISTS mb_test_jobs_session ON jobs(session_key)").is_ok(), "schema change")
+      }
+      match builders_legacy::active_step(db, limit=64) {
+        Ok(d) => done = d
+        Err(e) => panic("active_step failed: " + mb_b_err(e))
+      }
+      steps += 1
+    }
+    debug_assert(done && steps >= 4, "active_step remote=" + remote.to_string() + " steps=" + steps.to_string())
+    if !remote {
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, session_key, token FROM jobs WHERE state='running' AND watch=1 EXCEPT SELECT job, session, token FROM active_watch_jobs)") == 0L,
+        "jobs(watch) minus active_watch_jobs == 0",
+      )
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT job, session, token FROM active_watch_jobs EXCEPT SELECT id, session_key, token FROM jobs WHERE state='running' AND watch=1)") == 0L,
+        "active_watch_jobs minus jobs(watch) == 0",
+      )
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT session_key, id FROM jobs WHERE state='running' AND watch=0 EXCEPT SELECT session, job FROM active_other_jobs)") == 0L,
+        "jobs(other) minus active_other_jobs == 0",
+      )
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT session, job FROM active_other_jobs EXCEPT SELECT session_key, id FROM jobs WHERE state='running' AND watch=0)") == 0L,
+        "active_other_jobs minus jobs(other) == 0",
+      )
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name IN ('active_watch_jobs_session','active_other_remote_jobs')") == 2L,
+        "active_watch_jobs_session and active_other_remote_jobs indexes published",
+      )
+    } else {
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('active_watch_jobs','active_other_jobs','active_remote_job_meta','active_remote_job_rows')") == 4L,
+        "remote branch preserves active_watch_jobs/active_other_jobs and publishes active_remote_job_* tables",
+      )
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger' AND name LIKE 'active_remote_job_%'") == 3L,
+        "remote branch installs all 3 active_remote_job_* triggers",
+      )
+      debug_assert(mb_b_count(db, "SELECT complete AS n FROM active_remote_job_meta WHERE id=1") == 1L, "active_remote_job_meta complete=1")
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT job, session FROM active_other_jobs WHERE job >= 'remote_' AND job < 'remote`' EXCEPT SELECT job, session FROM active_remote_job_rows)") == 0L,
+        "active_other_jobs(remote) minus active_remote_job_rows == 0",
+      )
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT job, session FROM active_remote_job_rows EXCEPT SELECT job, session FROM active_other_jobs WHERE job >= 'remote_' AND job < 'remote`')") == 0L,
+        "active_remote_job_rows minus active_other_jobs(remote) == 0",
+      )
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM active_remote_job_rows WHERE job='remote_late'") == 1L, "remote_late copied")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM active_remote_job_rows WHERE job='remote_5'") == 0L, "remote_5 deleted")
+    }
+    db.close()
+  }
+}
+
+test "mb-process-jobs: process_jobs_install and process_jobs_step backfill 400 jobs with concurrent writes and schema restart" {
+  let db = mb_b_db()
+  let triggers = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'process_job_%'", []) {
+    Ok(rows) => rows
+    Err(e) => panic(e.message)
+  }
+  for r in triggers {
+    let name = mb_p1_str(r, "name")
+    debug_assert(db.exec("DROP TRIGGER " + name).is_ok(), "drop trigger " + name)
+  }
+  debug_assert(db.exec("DROP TABLE IF EXISTS process_job_meta; DROP TABLE IF EXISTS process_job_rows; DROP TABLE IF EXISTS process_job_replaced").is_ok(), "drop process_job tables")
+  mb_p1_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<401 {
+      let state = if i % 4 == 0 { "exited" } else { "running" }
+      let pgid = if i % 3 == 0 { base_codec::json_null() } else { base_codec::json_int(100 + i) }
+      let port = if i % 7 == 0 { base_codec::json_int(8000) } else { base_codec::json_null() }
+      match t.run(
+        "INSERT OR REPLACE INTO jobs(rowid,id,token,session_key,state,pgid,name,command,cwd,port,started_at,log) VALUES(?1,?2,?3,?4,?5,?6,?7,'','',?8,?1,'')",
+        [
+          base_codec::json_int(i),
+          base_codec::json_str("j" + i.to_string()),
+          base_codec::json_str("t" + i.to_string()),
+          base_codec::json_str("s" + (i % 5).to_string()),
+          base_codec::json_str(state),
+          pgid,
+          base_codec::json_str("name" + i.to_string()),
+          port,
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    Ok(())
+  })
+
+  let mut steps = 0
+  let mut done = false
+  while steps < 30 && !done {
+    if steps == 1 {
+      debug_assert(
+        db.exec(
+          "INSERT OR REPLACE INTO jobs(rowid,id,token,session_key,state,pgid,name,command,cwd,port,started_at,log) VALUES(500,'late','tl','s1','running',900,'late','','',NULL,500,'');" +
+          "UPDATE jobs SET state = 'exited' WHERE id = 'j2';" +
+          "UPDATE jobs SET pgid = 777 WHERE id = 'j3';" +
+          "DELETE FROM jobs WHERE id = 'j399';" +
+          "INSERT OR REPLACE INTO jobs(rowid,id,token,session_key,state,pgid,name,command,cwd,port,started_at,log) VALUES(5,'j5','t398','s1','running',55,'replaced','','',NULL,5,'');",
+        ).is_ok(),
+        "concurrent process job writes",
+      )
+    }
+    if steps == 3 {
+      debug_assert(db.exec("CREATE INDEX IF NOT EXISTS mb_test_jobs_name ON jobs(name)").is_ok(), "schema change")
+    }
+    match builders_legacy::process_jobs_install(db) {
+      Ok(_) => ()
+      Err(e) => panic("process_jobs_install: " + mb_b_err(e))
+    }
+    match builders_legacy::process_jobs_step(db, limit=64) {
+      Ok(d) => done = d
+      Err(e) => panic("process_jobs_step: " + mb_b_err(e))
+    }
+    steps += 1
+  }
+  debug_assert(done && steps >= 6, "process_jobs_step took >=6 batches, got " + steps.to_string())
+  debug_assert(mb_b_count(db, "SELECT complete AS n FROM process_job_meta WHERE id=1") == 1L, "process_job_meta complete=1")
+  debug_assert(
+    mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id AS job FROM jobs WHERE state='running' AND pgid IS NOT NULL EXCEPT SELECT job FROM process_job_rows)") == 0L,
+    "jobs(running+pgid) minus process_job_rows == 0",
+  )
+  debug_assert(
+    mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT job FROM process_job_rows EXCEPT SELECT id AS job FROM jobs WHERE state='running' AND pgid IS NOT NULL)") == 0L,
+    "process_job_rows minus jobs(running+pgid) == 0",
+  )
+  debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM process_job_rows WHERE job='late'") == 1L, "late job indexed")
+  debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM process_job_rows WHERE job='j2'") == 0L, "exited j2 removed")
+  debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM process_job_rows WHERE job='j3'") == 1L, "updated j3 pgid=777 added")
+  debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM process_job_rows WHERE job='j399'") == 0L, "deleted j399 removed")
+  db.close()
+}
+
+test "mb-archive-last: Archive::step walks 700-edit tail slice by slice and triggers drop guard on late message insert" {
+  let db = mb_b_db()
+  let tails = [700, 3, 0, -1]
+  mb_p1_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<tails.length() {
+      let tid = i + 1
+      let tail = tails[i]
+      match t.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'ember','CHAT',?2,1)",
+        [base_codec::json_int(tid), base_codec::json_str("chat-" + i.to_string())],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      if tail >= 0 {
+        match t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at,letter) VALUES(?1,1,'message','person','me','x',?2,?3,NULL)",
+          [base_codec::json_int(tid), base_codec::json_str("m" + i.to_string()), base_codec::json_int(77 + i)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      if tail != 0 {
+        let end_n = (if tail > 3 { tail } else { 3 }) + 1
+        for n in 2..<(end_n + 1) {
+          let letter = if n % 3 == 0 { base_codec::json_str("{}") } else { base_codec::json_null() }
+          match t.run(
+            "INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at,letter) VALUES(?1,?2,'edit','person','me','x',?3,?2,?4)",
+            [
+              base_codec::json_int(tid),
+              base_codec::json_int(n),
+              base_codec::json_str("e" + i.to_string() + "-" + n.to_string()),
+              letter,
+            ],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+      }
+    }
+    Ok(())
+  })
+
+  let arch = builders_stateful::Archive::new(db)
+  let mut total_steps = 0
+  let mut saw_before_n_decrease = false
+  let mut prev_before_n = 1000000L
+  for tid in [1L, 2L, 3L, 4L] {
+    let mut done = false
+    for _ in 0..<25 {
+      match arch.step(tid) {
+        Ok(d) => done = d
+        Err(e) => panic("Archive::step failed: " + mb_b_err(e))
+      }
+      total_steps += 1
+      if tid == 1L && !done {
+        let cur_bn = mb_b_count(db, "SELECT before_n AS n FROM archive_last_guard WHERE thread = 1")
+        debug_assert(cur_bn > 0L && cur_bn < prev_before_n, "thread 1 before_n cursor strictly decreases, got " + cur_bn.to_string())
+        prev_before_n = cur_bn
+        saw_before_n_decrease = true
+      }
+      if done { break }
+    }
+    debug_assert(done, "Archive::step done for thread " + tid.to_string())
+  }
+  debug_assert(saw_before_n_decrease, "thread 1 walked intermediate before_n cursors")
+  debug_assert(total_steps >= 14, "expected >=14 slices across 700-edit tail, got " + total_steps.to_string())
+  debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM archive_last_guard WHERE ready = 1") == 4L, "all 4 guards ready=1")
+  debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM archive_last_guard WHERE thread IN (1, 2, 3) AND before_n = 1") == 3L, "threads 1..3 settle before_n=1 (the found message n)")
+  debug_assert(mb_b_count(db, "SELECT at AS n FROM archive_last_guard WHERE thread = 1") == 77L, "thread 1 latest message at=77")
+  debug_assert(mb_b_count(db, "SELECT at AS n FROM archive_last_guard WHERE thread = 2") == 78L, "thread 2 latest message at=78")
+  debug_assert(mb_b_count(db, "SELECT at AS n FROM archive_last_guard WHERE thread = 3") == 79L, "thread 3 latest message at=79")
+  debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM archive_last_guard WHERE thread = 4 AND at IS NULL AND before_n IS NULL") == 1L, "only-edits thread 4 has NULL at and NULL before_n")
+
+  // Late message insert fires trigger to invalidate guard; re-stepping finds at=5000
+  debug_assert(
+    db.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(1,9000,'message','person','me','x','late',5000)").is_ok(),
+    "late message insert",
+  )
+  debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM archive_last_guard WHERE thread = 1") == 0L, "trigger dropped guard for thread 1")
+  match arch.step(1L) {
+    Ok(d) => debug_assert(d, "re-step after late message completes in 1 step")
+    Err(e) => panic("re-step failed: " + mb_b_err(e))
+  }
+  debug_assert(mb_b_count(db, "SELECT at AS n FROM archive_last_guard WHERE thread = 1") == 5000L, "re-stepped guard at=5000")
+  debug_assert(mb_b_count(db, "SELECT before_n AS n FROM archive_last_guard WHERE thread = 1") == 9000L, "re-stepped guard before_n=9000")
+  db.close()
+}
+
+test "mb-page-letters: Letters::step fills 500-entry thread with and without entries_letters index and reconciles mid-scan writes" {
+  for lose_i in 0..<2 {
+    let lose = lose_i == 1
+    let db = mb_b_db()
+    let sizes = [500, 3]
+    mb_p1_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<sizes.length() {
+        let tid = i + 1
+        let sz = sizes[i]
+        match t.run(
+          "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'ember','CHAT',?2,1)",
+          [base_codec::json_int(tid), base_codec::json_str("chat-" + i.to_string())],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        for n in 1..<(sz + 1) {
+          let kind = if n % 4 == 0 { "status" } else { "message" }
+          let letter = if n % 3 == 0 { base_codec::json_null() } else { base_codec::json_str("{}") }
+          match t.run(
+            "INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,text,at) VALUES(?1,?2,?3,?4,?5,'agent','a','x',?2)",
+            [
+              base_codec::json_int(tid),
+              base_codec::json_int(n),
+              base_codec::json_str(kind),
+              letter,
+              base_codec::json_str("t" + i.to_string() + "-" + n.to_string()),
+            ],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+      }
+      Ok(())
+    })
+    if lose {
+      debug_assert(db.exec("DROP INDEX IF EXISTS entries_letters").is_ok(), "drop entries_letters")
+    }
+
+    let letters = builders_stateful::Letters::new(db)
+    let mut total_steps = 0
+    for tid in [1L, 2L] {
+      let mut done = false
+      for k in 0..<25 {
+        match letters.step(tid) {
+          Ok(d) => done = d
+          Err(e) => panic("Letters::step failed: " + mb_b_err(e))
+        }
+        total_steps += 1
+        if tid == 1L && k == 2 {
+          debug_assert(db.exec("UPDATE entries SET letter=NULL WHERE thread=1 AND n=2; DELETE FROM entries WHERE thread=1 AND n=5").is_ok(), "mid-scan mutations")
+        }
+        if done { break }
+      }
+      debug_assert(done, "Letters::step done for thread " + tid.to_string())
+      match builders_stateful::letters_ready_token(db, base_codec::json_num(tid.to_double())) {
+        Ok(Some(_)) => ()
+        Ok(None) => panic("expected ready token for thread " + tid.to_string())
+        Err(e) => panic("letters_ready_token: " + mb_b_err(e))
+      }
+    }
+    // One follow-up step reconciles the <=64 buffered dirty keys (n=2, n=5) into page_letter_rows
+    match letters.step(1L) { Ok(d) => debug_assert(d, "dirty reconciliation step done"); Err(e) => panic("dirty drain: " + mb_b_err(e)) }
+    debug_assert(total_steps >= 7, "expected >=7 steps, got " + total_steps.to_string())
+    debug_assert(
+      mb_b_count(db, "SELECT COUNT(*) AS n FROM page_letter_scopes WHERE thread IN (1, 2) AND complete = 1 AND cursor_n IS NOT NULL AND end_n IS NOT NULL") == 2L,
+      "page_letter_scopes records complete=1 with cursor_n and end_n for both threads",
+    )
+    debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM page_letter_dirty") == 0L, "all dirty rows reconciled")
+    debug_assert(
+      mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT thread, n FROM entries WHERE kind='message' AND letter IS NOT NULL EXCEPT SELECT thread, n FROM page_letter_rows)") == 0L,
+      "entries(letter) minus page_letter_rows == 0",
+    )
+    debug_assert(
+      mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT thread, n FROM page_letter_rows EXCEPT SELECT thread, n FROM entries WHERE kind='message' AND letter IS NOT NULL)") == 0L,
+      "page_letter_rows minus entries(letter) == 0",
+    )
+    debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM page_letter_rows WHERE thread=1 AND n IN (2, 5)") == 0L, "mutated n=2 and deleted n=5 removed")
+    db.close()
+  }
+}

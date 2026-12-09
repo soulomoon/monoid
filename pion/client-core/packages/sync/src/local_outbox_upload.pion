@@ -11,6 +11,7 @@ import "base_codec"
 import "crypto"
 import "effect"
 import "i18n"
+import "mesh"
 import "protocol"
 import "sql"
 import "views"
@@ -64,9 +65,60 @@ fn LocalOutbox::replace_queued_message(self : LocalOutbox, msg : OutboxMessage) 
   false
 }
 
+fn LocalOutbox::owns_thread_slot(self : LocalOutbox, fk : String, epoch : Int64, st : String, client_key : String) -> Bool {
+  self.station_epoch(st) == epoch && self.in_flight_threads.get(fk) == Some(client_key)
+}
+
+fn LocalOutbox::release_thread_slot(self : LocalOutbox, fk : String, epoch : Int64, st : String, client_key : String) -> Bool {
+  // (an answer from before its station's epoch moved never frees the lane: the same message sent again since holds it)
+  if self.station_epoch(st) != epoch {
+    return false
+  }
+  if self.in_flight_threads.get(fk) == Some(client_key) {
+    self.in_flight_threads.remove(fk)
+    // (back where it was sent from before its answer came: the try it waited for is this one)
+    match self.moved_flights.get(client_key) {
+      Some(f) if f.source == st && f.epoch == epoch => self.moved_flights.remove(client_key)
+      _ => ()
+    }
+    true
+  } else {
+    false
+  }
+}
+
+fn build_send_http_body(msg : OutboxMessage) -> Bytes {
+  let att_j = match base_codec::json_get(msg.raw_json, "attachments") {
+    Some(v) => v
+    None => base_codec::json_arr([])
+  }
+  let q_j = match base_codec::json_get(msg.raw_json, "quotes") {
+    Some(v) => v
+    None => base_codec::json_arr([])
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("text", base_codec::json_str(sent_words(msg))),
+    ("attachments", att_j),
+    ("quotes", q_j),
+    ("idem", base_codec::json_str(msg.client_key)),
+    ("clientKey", base_codec::json_str(msg.client_key)),
+    ("author", base_codec::json_str(msg.author)),
+    ("at", base_codec::json_int64(msg.created_at)),
+  ]
+  match base_codec::json_get(msg.raw_json, "client") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(v) => fields.push(("client", v))
+  }
+  match base_codec::json_get(msg.raw_json, "cc") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(v) => fields.push(("cc", v))
+  }
+  base_codec::json_stringify(base_codec::json_obj(fields)).to_bytes()
+}
+
 /// The entry's words gone up as its file, then the entry sent with that file among its own (`then`, the request as
-/// `dispatch_message` sends it). A refusal (4xx but a station from before parts) takes the entry back as a refused
-/// send does; no answer, or a 5xx, holds it failed to be sent again as its station is reached again.
+/// `dispatch_message` sends it). A refusal (4xx but a station from before parts) keeps the entry failed as a refused
+/// send does (`keep_refused_send`), as does a 5xx; no answer holds it failed to be sent again as its station is reached again.
 fn LocalOutbox::dispatch_inline_upload(
   self : LocalOutbox,
   rt : effect::Runtime,
@@ -81,23 +133,22 @@ fn LocalOutbox::dispatch_inline_upload(
   let bytes = msg.text.to_bytes()
   // (the same key each time it is tried: the station goes on from what it has of it)
   let key = crypto::sha256_hex(("inline-upload\n" + msg.station + "\n" + msg.client_key + "\n" + upload_id).to_bytes()).slice(0, 24)
-  let failed = fn(code : String, hint : String) -> Unit {
-    self.in_flight_threads.remove(fk)
-    self.mark_message_transient_failed(msg, code, hint)
+  let failed = fn(code : String, hint : String, coded : Option[base_codec::Json]) -> Unit {
+    if !self.release_thread_slot(fk, epoch, msg.station, msg.client_key) {
+      return
+    }
+    self.mark_message_transient_failed(msg, code, hint, error_code=coded)
   }
   let refused = fn(status : Int, body : Bytes) -> Unit {
-    self.in_flight_threads.remove(fk)
-    let (code, recovery) = parse_station_error(body, status)
-    let _ = self.remove_queued_message_in_thread(msg.station, msg.thread, msg.client_key)
-    let burst = sql::Burst::new(self.db)
-    let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
-    self.outbox.tell(CoreEvent::OverlayRolledBack(msg.station, msg.client_key, "chat.send", code, recovery))
-    self.pump_thread(rt, msg.station, msg.thread)
+    if !self.release_thread_slot(fk, epoch, msg.station, msg.client_key) {
+      return
+    }
+    self.send_failed(msg.station, msg.client_key)
+    self.keep_refused_send(rt, msg, status, body)
   }
   // (up: the file among the entry's own, its uploads done, kept so; the words kept by the file's path; then sent)
   let uploaded = fn(file : base_codec::Json) -> Unit {
-    if self.station_epoch(msg.station) != epoch {
-      self.in_flight_threads.remove(fk)
+    if !self.owns_thread_slot(fk, epoch, msg.station, msg.client_key) {
       return
     }
     let atts : Array[base_codec::Json] = match base_codec::json_get(msg.raw_json, "attachments") {
@@ -137,7 +188,7 @@ fn LocalOutbox::dispatch_inline_upload(
     }
     // (taken back meanwhile: nothing more of it)
     if !self.replace_queued_message(next) {
-      self.in_flight_threads.remove(fk)
+      let _ = self.release_thread_slot(fk, epoch, msg.station, msg.client_key)
       return
     }
     let burst = sql::Burst::new(self.db)
@@ -149,8 +200,7 @@ fn LocalOutbox::dispatch_inline_upload(
     then(next)
   }
   station_upload_k(rt, transport, "outbox-upload:" + msg.station + ":" + msg.client_key, key, name, upload_source_of(bytes), fn(_n : Int) -> Unit { () }, fn(out : UploadOut) -> Unit {
-    if self.station_epoch(msg.station) != epoch {
-      self.in_flight_threads.remove(fk)
+    if !self.owns_thread_slot(fk, epoch, msg.station, msg.client_key) {
       return
     }
     match out {
@@ -158,14 +208,14 @@ fn LocalOutbox::dispatch_inline_upload(
       UploadOut::Refused(status, body) => refused(status, body)
       UploadOut::Failed(status, body) =>
       if status > 0 {
-        let (code, hint) = parse_station_error(body, status)
-        failed(code, hint)
+        // (answered: failed as the station said, sent again by the person alone)
+        refused(status, body)
       } else {
-        failed("upload", network_error_hint(msg.station))
+        failed("upload", network_error_hint(msg.station), None)
       }
-      UploadOut::Unreached => failed("network_error", network_error_hint(msg.station))
+      UploadOut::Unreached => failed("network_error", network_error_hint(msg.station), None)
     }
-  })
+  }, stands=fn() -> Bool { self.owns_thread_slot(fk, epoch, msg.station, msg.client_key) })
 }
 
 /// How a file sent up to a station came out (`requests.ts` `uploadPart`): up, as the station keeps it; refused for what
@@ -180,11 +230,11 @@ pub let UPLOAD_OLD_STATION : String = "upload_old_station"
 
 /// A file's refusal in the person's words: one too big for a station from before parts said so (`#wholeUpload`'s
 /// `station.core.uploadOldStation`), else as its station said it.
-pub fn upload_refused_error(lang : String, status : Int, body : Bytes) -> protocol::CoreError {
+pub fn upload_refused_error(lang : String, status : Int, body : Bytes, origin~ : String = "") -> protocol::CoreError {
   if status == 413 && bytes_to_str(body) == UPLOAD_OLD_STATION {
     return protocol::CoreError::{ code: "http_413", message: i18n::tr(lang, "station.core.uploadOldStation") }
   }
-  station_http_error(lang, status, body)
+  station_http_error(lang, status, body, origin=origin)
 }
 
 pub enum UploadOut {
@@ -223,6 +273,14 @@ pub fn upload_source_of(bytes : Bytes) -> UploadSource {
   }
 }
 
+fn upload_headers(bulk : Bool) -> Array[(String, String)] {
+  if bulk {
+    [("content-type", "application/octet-stream"), (BULK_HEADER, "1")]
+  } else {
+    [("content-type", "application/octet-stream")]
+  }
+}
+
 /// File `src` sent up to a station as file `name`, a part at a time from what it has (`POST /uploads/parts?id=&name=
 /// &size=&offset=`, the same `key` each time it is tried: the station goes on from what it has of it), each part read
 /// of `src` only once the station said where it goes on from (`composer.ts` `#upload`'s loop: never a part ahead of
@@ -241,11 +299,33 @@ fn station_upload_k(
   went : (Int) -> Unit,
   k : (UploadOut) -> Unit,
   stands~ : () -> Bool = fn() -> Bool { true },
+  request_wrote_k~ : Option[(String, String, Array[(String, String)], Bytes, (Int) -> Unit, (effect::Exit[HttpReply]) -> Unit) -> Unit] = None,
 ) -> Unit {
   let size = src.size
-  let headers = [("content-type", "application/octet-stream")]
+  let headers = upload_headers(false)
+  let furthest = [0]
+  let report_went = fn(n : Int) -> Unit {
+    let clamped = if n < 0 { 0 } else if n > size { size } else { n }
+    if clamped > furthest[0] || clamped == 0 && furthest[0] == 0 {
+      furthest[0] = clamped
+      went(clamped)
+    }
+  }
+  let send_req_k = fn(
+    method_name : String,
+    path : String,
+    req_headers : Array[(String, String)],
+    body : Bytes,
+    on_wrote : (Int) -> Unit,
+    rk : (effect::Exit[HttpReply]) -> Unit,
+  ) -> Unit {
+    match request_wrote_k {
+      Some(f) => f(method_name, path, req_headers, body, on_wrote, rk)
+      None => (transport.request_k)(method_name, path, req_headers, body, rk)
+    }
+  }
   let answer = fn(ex : effect::Exit[HttpReply], ok : (HttpReply) -> Unit) -> Unit {
-    match ex {
+    match station_http_outcome(ex) {
       effect::Exit::Succeeded(r) =>
       if r.status >= 200 && r.status < 300 {
         ok(r)
@@ -281,12 +361,16 @@ fn station_upload_k(
           k(UploadOut::Failed(0, "auth_stale".to_bytes()))
           return
         }
-        (transport.request_k)("POST", "/uploads?name=" + encode_uri_component(name), headers, bytes, fn(ex : effect::Exit[HttpReply]) -> Unit {
+        send_req_k("POST", "/uploads?name=" + encode_uri_component(name), upload_headers(bytes.length() >= mesh::speed_min_bytes), bytes, fn(n : Int) -> Unit {
+          if n > 0 {
+            report_went(n)
+          }
+        }, fn(ex : effect::Exit[HttpReply]) -> Unit {
           fk(effect::Exit::Succeeded(()))
           answer(ex, fn(r : HttpReply) -> Unit {
             match base_codec::json_parse(bytes_to_str(r.body)) {
               base_codec::JsonParseResult::Ok(file) => {
-                went(size)
+                report_went(size)
                 k(UploadOut::Up(file))
               }
               base_codec::JsonParseResult::Err(_) => k(UploadOut::Failed(0, Bytes::new(0)))
@@ -296,7 +380,7 @@ fn station_upload_k(
       })
     })
   }
-  let u = UploadParts::{ rt, transport, label, key, name, src, headers, went, k, answer, whole, stands }
+  let u = UploadParts::{ rt, transport, send_req_k, label, key, name, src, headers, went: report_went, k, answer, whole, stands }
   match src.hash_k {
     None => upload_part_from(u, 0)
     Some(hash) =>
@@ -322,7 +406,7 @@ fn upload_named(u : UploadParts, sha : String) -> Unit {
     }
     (u.transport.request_k)("POST", path, u.headers, Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
       fk(effect::Exit::Succeeded(()))
-      match ex {
+      match station_http_outcome(ex) {
         effect::Exit::Succeeded(r) => if r.status >= 200 && r.status < 300 {
           match base_codec::json_parse(bytes_to_str(r.body)) {
             base_codec::JsonParseResult::Ok(told) => match base_codec::json_get(told, "file") {
@@ -347,6 +431,7 @@ fn upload_named(u : UploadParts, sha : String) -> Unit {
 struct UploadParts {
   rt : effect::Runtime
   transport : StationTransport
+  send_req_k : (String, String, Array[(String, String)], Bytes, (Int) -> Unit, (effect::Exit[HttpReply]) -> Unit) -> Unit
   label : String
   key : String
   name : String
@@ -392,9 +477,13 @@ fn upload_part_send(u : UploadParts, have : Int, part : Bytes) -> Unit {
       k(UploadOut::Failed(0, "auth_stale".to_bytes()))
       return
     }
-    (u.transport.request_k)("POST", path, u.headers, part, fn(ex : effect::Exit[HttpReply]) -> Unit {
+    (u.send_req_k)("POST", path, upload_headers(part.length() > 0), part, fn(n : Int) -> Unit {
+      if n > 0 {
+        went(have + n)
+      }
+    }, fn(ex : effect::Exit[HttpReply]) -> Unit {
       fk(effect::Exit::Succeeded(()))
-      match ex {
+      match station_http_outcome(ex) {
         effect::Exit::Succeeded(r) => if r.status == 404 || r.status == 405 {
           whole()
           return
@@ -458,8 +547,7 @@ fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg :
   let fk = thread_flight_key(msg.station, msg.thread)
   let epoch = self.station_epoch(msg.station)
   (self.uploads_k)(msg.station, due, fn(r : Result[Array[base_codec::Json], protocol::CoreError]) -> Unit {
-    if self.station_epoch(msg.station) != epoch {
-      self.in_flight_threads.remove(fk)
+    if !self.owns_thread_slot(fk, epoch, msg.station, msg.client_key) {
       return
     }
     match r {
@@ -489,7 +577,7 @@ fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg :
         }
         // (taken back meanwhile: nothing more of it)
         if !self.replace_queued_message(next) {
-          self.in_flight_threads.remove(fk)
+          let _ = self.release_thread_slot(fk, epoch, msg.station, msg.client_key)
           return
         }
         let burst = sql::Burst::new(self.db)
@@ -502,15 +590,34 @@ fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg :
         self.dispatch_message(rt, next)
       }
       Err(e) => {
-        self.in_flight_threads.remove(fk)
+        if !self.release_thread_slot(fk, epoch, msg.station, msg.client_key) {
+          return
+        }
+        if self.outbox_entry(msg.station, msg.thread, msg.client_key).is_none() {
+          if self.online {
+            self.pump_thread(rt, msg.station, msg.thread)
+          }
+          return
+        }
         if views::upload_unreached(e.code, None) || (self.station_down)(msg.station) {
           self.mark_message_transient_failed(msg, "network_error", network_error_hint(msg.station))
-        } else {
+        } else if e.code == "auth_stale" {
+          self.send_failed(msg.station, msg.client_key)
           let _ = self.remove_queued_message_in_thread(msg.station, msg.thread, msg.client_key)
           let burst = sql::Burst::new(self.db)
           let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
-          // (taken back for good: its files let go of with it)
           (self.on_uploads_sent)(upload_ids_of(msg.raw_json))
+          self.outbox.tell(CoreEvent::OverlayRolledBack(msg.station, msg.client_key, "chat.send", e.code, e.message))
+          self.pump_thread(rt, msg.station, msg.thread)
+        } else {
+          // Keep the failed message in the outbox with `state = "failed"` and its upload source intact so
+          // `chat.retry` re-uploads before delivery (`views/calls.ts:343`, `composer.test.ts:862, 921`).
+          self.send_failed(msg.station, msg.client_key)
+          msg.state = "failed"
+          msg.unreached = false
+          msg.error = Some(e.message)
+          let burst = sql::Burst::new(self.db)
+          let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
           self.outbox.tell(CoreEvent::OverlayRolledBack(msg.station, msg.client_key, "chat.send", e.code, e.message))
           self.pump_thread(rt, msg.station, msg.thread)
         }

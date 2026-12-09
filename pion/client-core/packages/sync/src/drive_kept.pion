@@ -9,9 +9,10 @@
 // A file saved where the person keeps files is that file's copy on the device only where the host reads it back
 // (`Host.savedRead`, the host's `kept.read`): a host without it (the web, iOS, this core's runtime as yet) keeps what
 // was fetched, as the TypeScript core does there.
-// `part_bytes` (the TypeScript core's count of each file's parts, kept by triggers) is not made here: its triggers keep
-// it where the other core made it, and this core sums the parts (`ensurePartBytes` false: as the TypeScript core does
-// where it could not be written).
+// The shared `part_bytes` table keeps each file's count. See `drive_kept_counts.pion`.
+// A workspace plugin's module the app runs is kept here too (`plugin`, `cc_plugin_module.pion`): by the account, its
+// workspace and the module's hash, one part whole, the least lately read let go past PLUGINS_MAX, and let go with the
+// account, the workspace or the last registry naming it.
 
 import "base_codec"
 import "sql"
@@ -22,6 +23,8 @@ pub let FILES_MAX : Int64 = 536870912L
 pub let PLAYED_MAX : Int64 = 1610612736L
 /// Files sent up from here.
 pub let SENT_MAX : Int64 = 1073741824L
+/// Workspace plugins' modules (`plugin.module`, `cc_plugin_module.pion`): the least lately read go past this.
+pub let PLUGINS_MAX : Int64 = 67108864L
 /// How seldom a file's last reading is written down.
 let USED_EVERY_MS : Int64 = 60000L
 
@@ -58,7 +61,6 @@ pub struct KeptBytes {
 }
 
 let KEPT_DDL : String = "CREATE TABLE IF NOT EXISTS kept (id TEXT PRIMARY KEY, kind TEXT NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL, type TEXT NOT NULL, used INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS part (id TEXT NOT NULL, at INTEGER NOT NULL, length INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY (id, at, length)); CREATE TABLE IF NOT EXISTS download (id TEXT PRIMARY KEY, json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS saved (id TEXT PRIMARY KEY, at TEXT NOT NULL, size INTEGER NOT NULL, type TEXT NOT NULL, mtime INTEGER); CREATE TABLE IF NOT EXISTS upload (id TEXT PRIMARY KEY, json TEXT NOT NULL, at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS origin (id TEXT PRIMARY KEY, json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS wanted (id TEXT PRIMARY KEY, kind TEXT NOT NULL, size INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS kept_read ON kept (kind, used);"
-let KEPT_SAVED_COLUMNS : String = "PRAGMA table_info(saved)"
 let KEPT_SAVED_MTIME : String = "ALTER TABLE saved ADD COLUMN mtime INTEGER"
 pub let KEPT_ROW : String = "SELECT kind, mtime, size, type, used FROM kept WHERE id = ?"
 pub let KEPT_PART_KEYS : String = "SELECT key FROM part WHERE id = ?"
@@ -93,6 +95,7 @@ pub let KEPT_ORIGIN_PUT : String = "INSERT OR REPLACE INTO origin (id, json) VAL
 pub let KEPT_ORIGIN_OF : String = "SELECT json FROM origin WHERE id = ?"
 pub let KEPT_IDS_BETWEEN : String = "SELECT id FROM kept WHERE id > ? AND id < ?"
 pub let KEPT_SAVED_DROP_BETWEEN : String = "DELETE FROM saved WHERE id > ? AND id < ?"
+pub let KEPT_HAS_SAVED : String = "SELECT 1 FROM saved WHERE id = ?"
 
 /// A file's own name among those kept: where it is (`keptId`).
 pub fn kept_id(station : String, root : String, path : String) -> String {
@@ -109,6 +112,20 @@ pub fn sent_kept_id(station : String, name : String) -> String {
   "sent\n" + station + "\n" + name
 }
 
+/// A workspace plugin's module among those kept (`pluginKeptId`): the account it was read for, its workspace, its
+/// SHA-256. One account's or workspace's are never another's, the same module or not.
+pub fn plugin_kept_id(sub : String, ws : String, sha : String) -> String {
+  "plugin\n" + sub + "\n" + ws + "\n" + sha
+}
+
+/// What every plugin module kept of account `sub` starts with (`pluginKeptFrom`), of its workspace `ws` where given.
+pub fn plugin_kept_from(sub : String, ws : Option[String]) -> String {
+  match ws {
+    Some(w) => "plugin\n" + sub + "\n" + w + "\n"
+    None => "plugin\n" + sub + "\n"
+  }
+}
+
 /// A file going up with a message, kept whole on the device while it waits or goes (`outboxKeptId`).
 pub fn outbox_kept_id(id : String) -> String {
   "outbox\n" + id
@@ -117,6 +134,7 @@ pub fn outbox_kept_id(id : String) -> String {
 pub struct DriveKept {
   /// None: nothing to keep it in (no database, or one that would not open).
   mut sql : Option[sql::Sql]
+  part_bytes : Bool
   host : KeptHost
   now : () -> Int64
   /// Files a part of which is being written, how many: not let go meanwhile.
@@ -128,43 +146,37 @@ pub struct DriveKept {
 /// What is kept in `db` (the device's `drive-kept` database; None where the host has none), its tables made where
 /// missing (`#db`). A database whose tables cannot be made keeps nothing.
 pub fn DriveKept::new(db : Option[sql::Sql], host : KeptHost, now : () -> Int64) -> DriveKept {
-  let opened = match db {
-    None => None
+  let (opened, part_bytes) = match db {
+    None => (None, false)
     Some(s) =>
     match s.exec(KEPT_DDL) {
-      sql::SqlResult::Err(_) => None
-      sql::SqlResult::Ok(_) => {
-        // (a database from before `saved` said the version it was saved as)
-        let has_mtime = match s.all(KEPT_SAVED_COLUMNS, []) {
-          sql::SqlResult::Ok(rows) => {
-            let mut found = false
-            for i in 0..<rows.length() {
-              if sql::col_text(rows[i], 1) == "mtime" {
-                found = true
-              }
-            }
-            found
+      sql::SqlResult::Err(_) => (None, false)
+      sql::SqlResult::Ok(_) =>
+      // Inspect the saved-file version column and the part-count triggers in one call.
+      match s.all(KEPT_PART_SCHEMA, []) {
+        sql::SqlResult::Err(_) => (Some(s), false)
+        sql::SqlResult::Ok(rows) => {
+          let had : Map[String, String] = Map::new()
+          for row in rows {
+            had.set(sql::col_text(row, 0), sql::col_text(row, 1))
           }
-          sql::SqlResult::Err(_) => true
-        }
-        if has_mtime {
-          Some(s)
-        } else {
-          match s.exec(KEPT_SAVED_MTIME) {
-            sql::SqlResult::Ok(_) => Some(s)
-            sql::SqlResult::Err(_) => None
+          if had.get(KEPT_SAVED_MTIME_COLUMN).is_none() && !(s.exec(KEPT_SAVED_MTIME) is sql::SqlResult::Ok(_)) {
+            (None, false)
+          } else {
+            (Some(s), ensure_kept_part_bytes(s, had))
           }
         }
       }
     }
   }
-  DriveKept::{ sql: opened, host: host, now: now, writing: Map::new(), putting: Map::new() }
+  DriveKept::{ sql: opened, part_bytes, host: host, now: now, writing: Map::new(), putting: Map::new() }
 }
 
 /// Nothing kept: a host without a database.
 pub fn DriveKept::none(now : () -> Int64) -> DriveKept {
   DriveKept::{
     sql: None,
+    part_bytes: false,
     host: KeptHost::{
       get_k: fn(_k : String, k : (Result[Option[Bytes], String]) -> Unit) -> Unit { k(Ok(None)) },
       set_k: fn(_k : String, _b : Bytes, k : (Result[Unit, String]) -> Unit) -> Unit { k(Err("no storage")) },
@@ -204,7 +216,7 @@ fn DriveKept::row(self : DriveKept, db : sql::Sql, id : String) -> Option[KeptRo
   }
   let r = rows[0]
   let k = sql::col_text(r, 0)
-  let kind = if k == "played" || k == "chat" || k == "sent" || k == "outbox" { k } else { "file" }
+  let kind = if k == "played" || k == "chat" || k == "sent" || k == "outbox" || k == "plugin" { k } else { "file" }
   Some(KeptRow::{
     kind: kind,
     mtime: sql::col_int64(r, 1),
@@ -485,6 +497,8 @@ fn kept_most(kind : String) -> Option[Int64] {
     Some(PLAYED_MAX)
   } else if kind == "sent" {
     Some(SENT_MAX)
+  } else if kind == "plugin" {
+    Some(PLUGINS_MAX)
   } else {
     None
   }
@@ -594,7 +608,12 @@ fn DriveKept::trim_k(self : DriveKept, db : sql::Sql, kind : String, keep : Stri
       return
     }
   }
-  let rows = kept_rows(db, KEPT_OF_KIND, [kj_str(kind)])
+  let query = if self.part_bytes {
+    "SELECT k.id, coalesce(b.bytes, 0) FROM kept k LEFT JOIN part_bytes b ON b.id = k.id WHERE k.kind = ? ORDER BY k.used DESC, k.id"
+  } else {
+    KEPT_OF_KIND
+  }
+  let rows = kept_rows(db, query, [kj_str(kind)])
   let drop : Array[String] = []
   let mut total = 0L
   for i in 0..<rows.length() {
@@ -621,6 +640,14 @@ fn DriveKept::drop_all_k(self : DriveKept, db : sql::Sql, ids : Array[String], i
 /// Whether all of the file `id`, `size` long, is kept (its parts from its start to its end, one after another).
 pub fn DriveKept::whole(self : DriveKept, id : String, size : Int64) -> Bool {
   self.complete_size(id) == Some(size)
+}
+
+/// Whether anything of the file `id` is kept or saved (`drive-kept.ts` `has`).
+pub fn DriveKept::has(self : DriveKept, id : String) -> Bool {
+  match self.sql {
+    None => false
+    Some(db) => self.row(db, id).is_some() || kept_rows(db, KEPT_HAS_SAVED, [kj_str(id)]).length() > 0
+  }
 }
 
 /// The original size if the part index covers the whole file. Reads no file bytes.
@@ -857,6 +884,72 @@ pub fn DriveKept::drop_download(self : DriveKept, id : String) -> Unit {
     Some(db) => kept_run(db, KEPT_DOWNLOAD_DROP, [kj_str(id)])
     None => ()
   }
+}
+
+/// The key of the one part holding the whole of the file `id`, `size` long (kept so: `keep_k` of it whole at 0), its
+/// bytes not read (`partKey`); None where it is not kept so, or its bytes are still being written (a reader then would
+/// find them missing and let go of what the writer is about to answer with).
+pub fn DriveKept::part_key(self : DriveKept, id : String, size : Int64) -> Option[String] {
+  let db = match self.sql {
+    Some(d) => d
+    None => return None
+  }
+  match self.row(db, id) {
+    Some(r) => if r.size != size { return None }
+    None => return None
+  }
+  let rows = kept_rows(db, KEPT_PARTS_IN, [kj_str(id), kj_int(size), kj_int(0L)])
+  for i in 0..<rows.length() {
+    if sql::col_int64(rows[i], 0) == 0L && sql::col_int64(rows[i], 1) == size {
+      let key = sql::col_text(rows[i], 2)
+      return if self.putting.get(key).is_some() { None } else { Some(key) }
+    }
+  }
+  None
+}
+
+/// The file `id` written down as read now (`touch`, at most once in USED_EVERY_MS): the least lately read go first.
+pub fn DriveKept::touch(self : DriveKept, id : String) -> Unit {
+  match self.sql {
+    Some(db) =>
+    match self.row(db, id) {
+      Some(r) => {
+        let now = (self.now)()
+        if now - r.used >= USED_EVERY_MS {
+          kept_run(db, KEPT_USED, [kj_int(now), kj_str(id)])
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+/// The files kept whose names start with `from` (which ends with "\n") let go, but those `stays` keeps and what is
+/// being written (`forgetFrom`).
+pub fn DriveKept::forget_from_k(self : DriveKept, from : String, stays : (String) -> Bool, k : () -> Unit) -> Unit {
+  let db = match self.sql {
+    Some(d) => d
+    None => {
+      k()
+      return
+    }
+  }
+  if !from.ends_with("\n") {
+    k()
+    return
+  }
+  // (every name that starts so: up to the start with its last character, "\n", one more)
+  let to = from.slice(0, from.length() - 1) + "\u{0b}"
+  let ids : Array[String] = []
+  let rows = kept_rows(db, KEPT_IDS_BETWEEN, [kj_str(from), kj_str(to)])
+  for i in 0..<rows.length() {
+    let id = sql::col_text(rows[i], 0)
+    if !stays(id) && !self.is_writing(id) {
+      ids.push(id)
+    }
+  }
+  self.drop_all_k(db, ids, 0, k)
 }
 
 /// What is kept of the files of station `st` let go (its workspace left: none of it is read again here), but what is

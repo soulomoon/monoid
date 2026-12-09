@@ -13,13 +13,25 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     "accounts": {
         "counterparts": [
             "pion/station-host/host_sessions/src/profiles_member.pion",
+            "pion/station-host/host_sessions/src/profiles_crud.pion",
+            "pion/station-host/host_sessions/src/profiles_pace.pion",
             "pion/station-host/host_sessions/src/profile_jobs.pion",
+            "pion/station-host/host_sessions/src/profile_check.pion",
+            "pion/station-host/host_sessions/src/profile_quota.pion",
+            "pion/station-host/host_sessions/src/profile_quota_agy_kiro.pion",
+            "pion/station-host/host_sessions/src/profile_reset.pion",
+            "pion/station-host/host_sessions/src/profile_logins.pion",
             "pion/station-host/host_sessions/src/claude_token.pion",
+            "pion/station-host/host_sessions/src/claude_oauth.pion",
+            "pion/station-host/host_sessions/src/accounts_console.pion",
+            "pion/station-host/host_sessions/src/accounts_interactive_flow.pion",
+            "pion/station-host/host_sessions/src/accounts_interactive_login.pion",
+            "pion/station-host/host_sessions/src/accounts_kimi.pion",
+            "pion/station-host/host_sessions/src/colab_service.pion",
             "pion/station-host/host_upkeep/src/accounts_of.pion",
             "pion/station-host/host_upkeep/src/machine_logins.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Core profile/token/machine-login flows exist in host_sessions & host_upkeep, but fusion/pace/auto-decisions/skill-share/reset-quota routes are missing or 501.",
+        "reason": "Profile CRUD, quota/check/reset-quota/pace/fusion/token/machine-login/Colab/OpenCode-Console/Kimi renewal and interactive logins for claude/codex/grok/console/kimi/copilot/cursor implemented in host_sessions & host_upkeep.",
     },
     "adb": {
         "counterparts": [
@@ -46,12 +58,27 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station/packages/parse_pi/src/",
             "pion/station/packages/parse_acp/src/",
             "pion/station/packages/parse_dsh/src/",
+            "pion/station-main/packages/station_drivers/src/",
             "pion/station-host/host_sessions/src/acp.pion",
+            "pion/station-host/host_sessions/src/acp_runtimes.pion",
+            "pion/station-host/host_sessions/src/acp_warm.pion",
+            "pion/station-host/host_sessions/src/codex.pion",
+            "pion/station-host/host_sessions/src/dsh.pion",
+            "pion/station-host/host_sessions/src/pi.pion",
+            "pion/station-host/host_sessions/src/cursor.pion",
+            "pion/station-host/host_sessions/src/copilot.pion",
+            "pion/station-host/host_sessions/src/warm.pion",
             "pion/station-host/host_sessions/src/warm_agents.pion",
+            "pion/station-host/host_sessions/src/runner.pion",
+            "pion/station-host/host_sessions/src/agent_io.pion",
+            "pion/station-host/host_sessions/src/model_servers.pion",
+            "pion/station-host/host_sessions/src/runtime_compat.pion",
+            "pion/station-host/host_sessions/src/agy_state.pion",
             "pion/station-host/host_sessions/src/sandbox.pion",
+            "pion/station-host/host_sessions/src/sandbox_bridge.pion",
+            "pion/station-host/host_upkeep/src/machine_logins.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "All 6 runtime parsers & warm/ACP/sandbox drivers ported; some helper/bug-report/model-probe edges remain partial.",
+        "reason": "All 11 runtime drivers, 6 parsers, warm handover, instructions/migrations/repo-rules/rules-folder, AGY PostToolUse/PostInvocation/Stop hooks, no-keychain, model servers, and sandboxes ported in pion/station, station_drivers, host_sessions, and host_upkeep.",
     },
     "api": {
         "counterparts": [
@@ -61,20 +88,20 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_main/src/admin_parts.pion",
             "pion/station/packages/reader_serve/src/",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Core member reads/events/batch/marks/uploads/drive/vault covered; many admin-api & route modules (board, presets, stars, projects, network, context, diagnostics, progress, mcp-servers, feedback, updates) missing or stubbed.",
+        "reason": "All 368 HTTP routes dispatched, including live GET /host cpuBusy sampling, relay opening-message fold (hub.openings), Slack channels:join / 429 Retry-After handling, and connect PUT modelEfforts validation.",
     },
     "browser": {
         "counterparts": [
             "pion/station-host/host_connects/src/browser.pion",
             "pion/station-host/host_connects/src/chrome_agent_screens.pion",
+            "pion/station-host/host_connects/src/chrome_handover.pion",
             "pion/station-host/host_connects/src/farview_screen.pion",
             "pion/station-host/host_main/src/admin_screens_browser.pion",
             "pion/station-host/host_sessions/src/site_signin.pion",
             "pion/station-host/host_vault/src/ask.pion",
+            "pion/station-host/host_vault/src/browser_renewal_sealed.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Chrome and Farview sessions, browser screens and site sign-ins with vault save run. Browser-mode vault grant use, expiry and revocation remain open.",
+        "reason": "Chrome and Farview sessions, screen views, site sign-in save, browser-mode grants, encrypted renewal, and live Chrome handover (including Windows) implemented in host_connects, host_main, host_sessions, and host_vault.",
     },
     "cloud": {
         "counterparts": [
@@ -94,8 +121,7 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_sessions/src/cmft_mcp.pion",
             "pion/station-host/host_sessions/src/cmft_turns.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Comma tasks, the index keeper and CMFT v2 (cmft.dispatch, session MCP over Streamable HTTP, cmft.usage/draft) exist, but a session MCP server of the legacy SSE transport is refused (cmft_mcp.pion), and a turn's usage is read without waiting for the usage counter (cmft_turns.pion).",
+        "reason": "Comma tasks, index keeper, and CMFT v2 (cmft.dispatch, Streamable HTTP & legacy HTTP+SSE session MCP, cmft.usage with counter wait, cmft.draft) implemented in host_connects & host_sessions.",
     },
     "connects": {
         "counterparts": [
@@ -103,14 +129,24 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_connects/src/channels.pion",
             "pion/station-host/host_connects/src/live_connects.pion",
             "pion/station-host/host_connects/src/connect_config.pion",
+            "pion/station-host/host_sessions/src/connects_door.pion",
+            "pion/station-host/host_sessions/src/connect_peer_forward.pion",
+            "pion/station-host/host_sessions/src/connect_peer_routing.pion",
+            "pion/station-host/host_sessions/src/connect_put.pion",
+            "pion/station-host/host_sessions/src/remote_connects.pion",
+            "pion/station-host/host_upkeep/src/connect_directory.pion",
+            "pion/station-host/host_upkeep/src/connects_move.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Connects actor & channels live in host_connects; remote connects & connect move/reconnect admin routes are partial.",
+        "reason": "Connects actor, directory, move/takeover/drain, Hub transfer, inbound/outbound peer connect forwarding, modelEfforts validation, and Slack 429 Retry-After handling implemented in host_connects, host_sessions, and host_upkeep.",
     },
     "device": {
         "counterparts": [
+            "pion/station-host/host_mesh/src/presence_tools.pion",
+            "pion/station-host/host_mesh/src/presence_tools_exec.pion",
+            "pion/station-host/host_mesh/src/presence_tools_fs.pion",
+            "pion/station-host/host_mesh/src/presence_tools_session.pion",
         ],
-        "reason": "station/src/device/tools.ts (local device fs/runtime.probe/session.start bridge) has no direct counterpart in pion/station-host.",
+        "reason": "Presence-socket device local tools (process.*, exec, fs.{read,write,list,stat}, runtime.probe, session.{start,say}) implemented in host_mesh.",
     },
     "devices": {
         "counterparts": [
@@ -119,9 +155,9 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_devices/src/mcp_handlers.pion",
             "pion/station-host/host_devices/src/airplay_http.pion",
             "pion/station-host/host_devices/src/android_tv_http.pion",
+            "pion/station-host/host_devices/src/rig_device_stream.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Whole-station AirPlay and Android TV pair and accept device_control and local bridge requests. Task-only rig AirPlay and Android TV remain open.",
+        "reason": "Whole-station and task-only rig AirPlay and Android TV pairing, device_control, local bridge requests, and device tunnels implemented in host_devices & station_rig.",
     },
     "drive": {
         "counterparts": [
@@ -142,8 +178,10 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     },
     "feedback": {
         "counterparts": [
+            "pion/station-host/host_sessions/src/feedback.pion",
+            "pion/station-host/host_sessions/src/member_report.pion",
         ],
-        "reason": "feedback_send / feedback_reply tools and feedback module are not wired in pion/station-host (schemas only in station_tools).",
+        "reason": "feedback_send / feedback_reply MCP tools and POST /threads/:id/report implemented in host_sessions.",
     },
     "feishu": {
         "counterparts": [
@@ -156,8 +194,9 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     },
     "git-identity": {
         "counterparts": [
+            "pion/station-host/host_sessions/src/git_identities.pion",
         ],
-        "reason": "No /git-identities route or git_identity MCP handler in pion/station-host.",
+        "reason": "Per-member git commit identity routes and GIT_CONFIG_* env injection implemented in host_sessions.",
     },
     "group": {
         "counterparts": [
@@ -171,11 +210,13 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     },
     "helper": {
         "counterparts": [
-            "pion/station-host/host_devices/src/",
-            "pion/station-host/host_main/src/",
+            "pion/station-host/host_connects/src/helper.pion",
+            "pion/station-host/host_connects/src/helper_files.pion",
+            "pion/station-host/host_connects/src/helper_grants.pion",
+            "pion/station-host/host_connects/src/helper_permission_watch.pion",
+            "pion/station-host/host_connects/src/drive_helper.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Helper grants/files partly represented via host_devices/host_sessions permissions, no full HelperApp parity.",
+        "reason": "DesktopHelper socket RPC, HelperFiles protected-folder routing, HelperApp bundle install, HelperGrants caching/backoff, and permission watch implemented in host_connects.",
     },
     "jobs": {
         "counterparts": [
@@ -189,8 +230,11 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     },
     "links": {
         "counterparts": [
+            "pion/station-host/host_sessions/src/link_preview.pion",
+            "pion/station-host/host_sessions/src/link_page.pion",
+            "pion/station-host/host_sessions/src/link_fetch.pion",
         ],
-        "reason": "actions-run / link preview modules not implemented in pion/station-host.",
+        "reason": "GET /link-preview web page fetch, oEmbed, and GitHub Actions run preview implemented in host_sessions.",
     },
     "logins": {
         "counterparts": [
@@ -209,8 +253,14 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     },
     "models": {
         "counterparts": [
+            "pion/station-host/host_sessions/src/releases_catalog.pion",
+            "pion/station-host/host_sessions/src/model_servers.pion",
+            "pion/station-host/host_sessions/src/model_server_runner.pion",
+            "pion/station-host/host_sessions/src/model_server_manager.pion",
+            "pion/station-host/host_sessions/src/model_server_hub.pion",
+            "pion/station-host/host_sessions/src/model_server_sessions.pion",
         ],
-        "reason": "Local model server discovery (Ollama/llama.cpp/LM Studio/Portato) not implemented in pion/station-host.",
+        "reason": "ModelCatalog ETag persistence/revalidation (releases_catalog.pion) and full managed local model-server process manager & Portato/local routing (model_servers.pion, model_server_runner.pion, model_server_manager.pion, model_server_hub.pion, model_server_sessions.pion) implemented in host_sessions.",
     },
     "move": {
         "counterparts": [
@@ -226,9 +276,9 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-main/packages/station_ops/src/",
             "pion/station-host/host_main/src/",
             "pion/station-host/host_runtime/src/",
+            "pion/station-host/host_upkeep/src/",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Config, i18n, paths, restart, health covered; heap.ts/cpu-profile.ts are V8-only (node_only_bootstrap).",
+        "reason": "Config, i18n, paths, restart, health, telemetry, OTLP log export (log_export.pion/log_export_worker.pion), upkeep-state, launcher-events, repo-branches, and self-memory covered (heap.ts/cpu-profile.ts are node_only_bootstrap).",
     },
     "passwords": {
         "counterparts": [
@@ -247,8 +297,14 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     },
     "projects": {
         "counterparts": [
+            "pion/station-host/host_sessions/src/projects_info.pion",
+            "pion/station-host/host_sessions/src/projects_jsonl.pion",
+            "pion/station-host/host_sessions/src/projects_routes.pion",
+            "pion/station-host/host_sessions/src/projects_rename.pion",
+            "pion/station-host/host_sessions/src/projects_rename_store.pion",
+            "pion/station-host/host_sessions/src/project_manage.pion",
         ],
-        "reason": "project_manage MCP tool & /projects* routes not implemented in pion/station-host.",
+        "reason": "PROJECTS.jsonl info/watermarks, /projects/* and classification/proposal routes, rename/merge fan-out, and project_manage MCP tool implemented in host_sessions.",
     },
     "read": {
         "counterparts": [
@@ -280,10 +336,16 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     },
     "rescue": {
         "counterparts": [
+            "pion/station-main/packages/station_cloud/src/rescue_trust.pion",
+            "pion/station-main/packages/station_cloud/src/rescue_wire.pion",
             "pion/station-main/packages/station_tools/src/schemas.pion",
+            "pion/station-host/host_mesh/src/presence.pion",
+            "pion/station-host/host_mesh/src/rescue_plane.pion",
+            "pion/station-host/host_mesh/src/rescue_dial.pion",
+            "pion/station-host/host_mesh/src/relay_token.pion",
+            "pion/station-host/host_sessions/src/rescue_tool.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "station_rescue schema exists in station_tools, but rescue client/trust/MCP dispatch missing in host_sessions.",
+        "reason": "Rescue wire framing, v1/v2 binding sign/verify, direct-dial validation, trust snapshot with clean-stop flush, peers cache, relay-token handoff, stillfail/rescue/1 dials, and station_rescue MCP tool ported in station_cloud, station_tools, host_mesh, and host_sessions.",
     },
     "resources": {
         "counterparts": [
@@ -313,11 +375,16 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
         "counterparts": [
             "pion/station-host/host_main/src/admin_screens_browser.pion",
             "pion/station-host/host_connects/src/simulator_screens.pion",
+            "pion/station-host/host_connects/src/simulator_case_render.pion",
+            "pion/station-host/host_connects/src/simulator_pixels.pion",
+            "pion/station-host/host_connects/src/android_screens.pion",
+            "pion/station-host/host_connects/src/simulator_recording.pion",
             "pion/station-host/host_connects/src/desktop_frames.pion",
+            "pion/station-host/host_connects/src/desktop_win_frames.pion",
+            "pion/station-host/host_connects/src/linux_mic.pion",
             "pion/station-host/host_sessions/src/mcp_devices_connects.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Native desktop and iOS simulator capture and input, browser shares and screen view events run. Simulator recording and logs, Android screen sources and desktop audio and clipboard remain open.",
+        "reason": "Native desktop and simulator capture/chrome/input, desktop audio, Linux mic, clipboard, Android screen sources, simulator logs/recording, browser shares, and view events implemented in host_main, host_connects, and host_sessions.",
     },
     "search": {
         "counterparts": [
@@ -387,17 +454,28 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-main/packages/station_tools/src/",
             "pion/station-host/host_sessions/src/mcp.pion",
             "pion/station-host/host_sessions/src/mcp_devices_connects.pion",
+            "pion/station-host/host_upkeep/src/managed_mcp.pion",
+            "pion/station-host/host_upkeep/src/mcp_client.pion",
+            "pion/station-host/host_upkeep/src/mcp_sse.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Core chat/job/remote/vault/search/connects MCP tools implemented, but several tools (feedback, project_manage, mcp_servers, relays dispatch, station_retire, station_rescue, session_usage) are missing or unexposed.",
+        "reason": "All 60 MCP tools and managed MCP client transports (stdio, Streamable HTTP, and legacy HTTP+SSE) implemented and dispatched in station_tools, host_sessions, and host_upkeep.",
     },
     "updates": {
         "counterparts": [
-            "pion/station-host/host_upkeep/src/",
+            "pion/station-host/host_upkeep/src/updates_door.pion",
+            "pion/station-host/host_upkeep/src/own_node_path.pion",
             "pion/station-host/host_main/src/update_cli.pion",
+            "pion/station-host/host_main/src/updates.pion",
+            "pion/station-host/host_main/src/updates_asks.pion",
+            "pion/station-host/host_main/src/updates_own_node.pion",
+            "pion/station-host/host_main/src/updates_run.pion",
+            "pion/station-host/host_main/src/updates_runtimes.pion",
+            "pion/station-host/host_main/src/updates_station.pion",
+            "pion/station-host/host_sessions/src/member_updates.pion",
+            "pion/station-main/packages/station_cli/src/update.pion",
+            "pion/station-main/packages/station_drivers/src/runtime_updates.pion",
         ],
-        "cap": "partial_or_stub",
-        "reason": "Update CLI & check/feed exist in host_upkeep & host_main, but /updates/* member/admin routes are partial.",
+        "reason": "Update CLI, /updates/* member/admin routes, feed/delta/rollback, holds, replace, agy download progress, codex repair, and station-owned Node fallback (updates_own_node.pion) implemented in host_main, host_upkeep, host_sessions, station_cli, and station_drivers.",
     },
     "usage": {
         "counterparts": [
@@ -412,6 +490,17 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-main/packages/station_vault/src/",
         ],
         "reason": "Vault store, locked/plain, grants, member routes, restore, and secret_* tools implemented in host_vault & station_vault.",
+    },
+    "weixin": {
+        "counterparts": [
+            "pion/station-main/packages/station_connects/src/weixin.pion",
+            "pion/station-main/packages/station_connects/src/weixin_crypto.pion",
+            "pion/station-host/host_connects/src/weixin_live.pion",
+            "pion/station-host/host_connects/src/weixin_media.pion",
+            "pion/station-host/host_sessions/src/connects_weixin.pion",
+            "pion/station-host/host_sessions/src/weixin_apps.pion",
+        ],
+        "reason": "Personal Weixin iLink protocol, AES-128-ECB media crypto, QR registration, and live connector implemented in station_connects, host_connects, and host_sessions.",
     },
     "xshare": {
         "counterparts": [

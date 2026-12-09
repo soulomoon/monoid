@@ -224,31 +224,36 @@ export const MEASURE_ROOM: Required<MeasureBudget> = { maxEntries: 500_000, maxD
 type Measured = { bytes: number; complete: boolean; reason?: string; rebuild?: [string, number][]; enough?: true };
 type Ask = { finding: boolean; strict: boolean; stopAfter?: number };
 
-function parseMeasureMessage(raw: unknown): { ok: true; value: Measured } | { ok: false; error: Error } {
+type ParsedMeasure =
+  | { ok: true; value: Measured }
+  | { ok: false; error: Error; protocolError: boolean };
+
+function parseMeasureMessage(raw: unknown): ParsedMeasure {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    return { ok: false, error: new Error("the measure's program returned a malformed response") };
+    return { ok: false, error: new Error("the measure's program returned a malformed response"), protocolError: true };
   }
   const m = raw as Record<string, unknown>;
   if (typeof m.error === "string") {
     return {
       ok: false,
       error: Object.assign(new Error(m.error), typeof m.code === "string" ? { code: m.code } : {}),
+      protocolError: false,
     };
   }
   if (typeof m.size !== "number" || !Number.isFinite(m.size) || typeof m.complete !== "boolean") {
-    return { ok: false, error: new Error("the measure's program returned a malformed response") };
+    return { ok: false, error: new Error("the measure's program returned a malformed response"), protocolError: true };
   }
   const value: Measured = { bytes: m.size, complete: m.complete };
   if (typeof m.reason === "string") value.reason = m.reason;
   if (m.enough === true) value.enough = true;
   if (m.rebuild !== undefined) {
     if (!Array.isArray(m.rebuild)) {
-      return { ok: false, error: new Error("the measure's program returned a malformed rebuild list") };
+      return { ok: false, error: new Error("the measure's program returned a malformed rebuild list"), protocolError: true };
     }
     const rebuild: [string, number][] = [];
     for (const item of m.rebuild) {
       if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== "string" || typeof item[1] !== "number" || !Number.isFinite(item[1])) {
-        return { ok: false, error: new Error("the measure's program returned a malformed rebuild list") };
+        return { ok: false, error: new Error("the measure's program returned a malformed rebuild list"), protocolError: true };
       }
       rebuild.push([item[0], item[1]]);
     }
@@ -257,96 +262,341 @@ function parseMeasureMessage(raw: unknown): { ok: true; value: Measured } | { ok
   return { ok: true, value };
 }
 
-function spawnMeasureBinary(
-  binary: string,
-  path: string,
-  ask: Ask,
-  budget: MeasureBudget,
-  signal?: AbortSignal,
-  engine?: TelemetryEngine,
-): { result: Promise<Measured>; closed: Promise<void>; kill: () => void; timeout: (error: Error) => void } {
-  if (signal?.aborted) {
-    return {
-      result: Promise.reject(signal.reason),
-      closed: Promise.resolve(),
-      kill: () => {},
-      timeout: () => {},
-    };
-  }
-  const startedAt = wall.now();
-  const p = new MbProcess(binary, ["--builder", "footprint", "--sep", sep], { background: true, engine });
-  let resolveClosed!: () => void;
-  const closed = new Promise<void>((r) => { resolveClosed = r; });
-  let onTimeout!: (error: Error) => void;
+/// How long an idle `--builder footprint --keep-open` process is kept before being let go.
+export const FOOTPRINT_IDLE_MS = 30_000;
 
-  const result = new Promise<Measured>((resolve, reject) => {
-    let settled = false;
-    let exited = false;
-    const settle = (f: () => void, ok?: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (ok !== undefined) readerTelemetry.recordCall(p.engine, p.mode, wall.now() - startedAt, ok);
-      f();
-    };
-    const stop = () => {
-      p.kill();
-      settle(() => reject(signal!.reason));
-    };
-    onTimeout = (error: Error) => {
-      p.kill();
-      settle(() => reject(error), false);
-    };
-    const markClosed = () => {
-      if (exited) return;
-      exited = true;
-      // Keep the abort -> kill listener armed until the child actually exits/closes,
-      // so an abort after a lingering child emitted its first frame still kills it immediately.
-      signal?.removeEventListener("abort", stop);
+type Worker = {
+  child: MbProcess;
+  binary: string;
+  exited: boolean;
+  closed: Promise<void>;
+};
+
+type IdleWorker = {
+  worker: Worker;
+  cancelTimer: () => void;
+  detach: () => void;
+};
+
+type ActiveHandle = {
+  worker: Worker;
+  abort: (reason: Error) => void;
+};
+
+/// Reuses at most one idle background `--builder footprint --keep-open` worker across sequential measures
+/// (e.g. `WorkspaceReader` rounds and `ColdRooms` upkeep), avoiding repeated `posix_spawn` overhead on the
+/// station's main thread while keeping every concurrent or aborted measure strictly isolated to one child.
+export class FootprintProgram {
+  readonly #binary: (() => string) | null;
+  readonly #after: (ms: number, f: () => void) => () => void;
+  readonly #idleMs: number;
+  readonly #maxLineBytes: number | undefined;
+  #idle: IdleWorker | null = null;
+  readonly #active = new Set<ActiveHandle>();
+  readonly #liveWorkers = new Set<Worker>();
+  #closed = false;
+  /// How many `--builder footprint` processes this instance has spawned (tests/benchmarks).
+  started = 0;
+
+  constructor(options: {
+    binary?: string | (() => string);
+    after?: (ms: number, f: () => void) => () => void;
+    idleMs?: number;
+    maxLineBytes?: number;
+  } = {}) {
+    this.#binary = typeof options.binary === "string"
+      ? () => options.binary as string
+      : (options.binary ?? null);
+    this.#after = options.after ?? wall.after;
+    this.#idleMs = options.idleMs ?? FOOTPRINT_IDLE_MS;
+    this.#maxLineBytes = options.maxLineBytes;
+  }
+
+  /// Whether any footprint worker (active or idle) is currently running.
+  get running(): boolean {
+    return this.#idle !== null || this.#active.size > 0;
+  }
+
+  /// Whether an idle worker is parked waiting for the next measure.
+  get hasIdle(): boolean {
+    return this.#idle !== null;
+  }
+
+  #resolveBinary(): string {
+    return this.#binary !== null ? this.#binary() : readerBinary();
+  }
+
+  #spawn(binary: string, engine: TelemetryEngine | undefined): Worker {
+    this.started++;
+    const child = new MbProcess(
+      binary,
+      ["--builder", "footprint", "--sep", sep, "--keep-open"],
+      { background: true, engine, jsonLinesOnly: true, maxLineBytes: this.#maxLineBytes },
+    );
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
+    const worker: Worker = { child, binary, exited: false, closed };
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      worker.exited = true;
+      this.#liveWorkers.delete(worker);
       resolveClosed();
     };
-    signal?.addEventListener("abort", stop, { once: true });
-    // (its bytes said `size`: a line that says `bytes` has a body after it, read/mb-reader.ts `Said`)
-    p.on("message", (raw: unknown) => {
-      const parsed = parseMeasureMessage(raw);
-      settle(() => {
-        if (parsed.ok) resolve(parsed.value);
-        else reject(parsed.error);
-      }, parsed.ok);
+    this.#liveWorkers.add(worker);
+    // Keep a process-lifetime 'error' sink so async spawn failures (e.g. ENOENT racing with abort/close)
+    // can never surface as an uncaught Node EventEmitter 'error' crash after per-request listeners detach,
+    // and settle `closed` when the child never spawned (pid === null, where Node may never emit 'close').
+    child.on("error", () => {
+      if (child.pid === null) finish();
     });
-    p.on("error", (e: Error) => {
-      settle(() => reject(e), false);
-      markClosed();
-    });
-    p.on("exit", (code: number) => {
-      settle(() => reject(new Error(`the measure's program ended saying nothing (${code})`)), false);
-      markClosed();
-    });
-    p.postMessage({
-      path, base: normalize(path), ...ask,
-      maxEntries: budget.maxEntries ?? MEASURE_ROOM.maxEntries, maxDurationMs: Math.max(0, budget.maxDurationMs ?? MEASURE_ROOM.maxDurationMs),
-    });
-  });
+    child.once("exit", finish);
+    return worker;
+  }
 
-  return { result, closed, kill: () => p.kill(), timeout: onTimeout };
+  #takeIdle(binary: string): Worker | null {
+    const entry = this.#idle;
+    if (entry === null) return null;
+    this.#idle = null;
+    entry.cancelTimer();
+    entry.detach();
+    if (entry.worker.exited) return null;
+    if (entry.worker.binary !== binary) {
+      entry.worker.child.ref(true);
+      void entry.worker.child.terminate();
+      return null;
+    }
+    entry.worker.child.ref(true);
+    return entry.worker;
+  }
+
+  #parkIdle(worker: Worker): void {
+    if (this.#closed || worker.exited || this.#idle !== null) {
+      worker.child.kill();
+      return;
+    }
+    const { child } = worker;
+    const drop = () => {
+      if (this.#idle?.worker !== worker) return;
+      const entry = this.#idle;
+      this.#idle = null;
+      entry.cancelTimer();
+      entry.detach();
+    };
+    const onUnexpectedOutput = () => {
+      if (this.#idle?.worker !== worker) return;
+      drop();
+      child.kill();
+    };
+    const onExit = () => drop();
+    const onError = () => drop();
+    const detach = () => {
+      child.off("message", onUnexpectedOutput);
+      child.off("malformed", onUnexpectedOutput);
+      child.off("exit", onExit);
+      child.off("error", onError);
+    };
+    child.on("message", onUnexpectedOutput);
+    child.on("malformed", onUnexpectedOutput);
+    child.on("exit", onExit);
+    child.on("error", onError);
+    child.ref(false);
+    // timer: a deadline (an idle footprint program let go)
+    const cancelTimer = this.#after(this.#idleMs, () => {
+      if (this.#idle?.worker === worker) this.#letGoIdle();
+    });
+    this.#idle = { worker, cancelTimer, detach };
+  }
+
+  #letGoIdle(): number {
+    const entry = this.#idle;
+    if (entry === null) return 0;
+    this.#idle = null;
+    entry.cancelTimer();
+    entry.detach();
+    if (entry.worker.exited) return 0;
+    // (waited for by the process as it ends: not left behind it)
+    entry.worker.child.ref(true);
+    void entry.worker.child.terminate();
+    return 1;
+  }
+
+  /// Lets go of any idle worker at once: 1 if one was parked, else 0.
+  trimIdle(): number {
+    if (this.#closed) return 0;
+    return this.#letGoIdle();
+  }
+
+  /// Stops idle and active workers and waits until every worker spawned by this program has finished closing.
+  async close(): Promise<void> {
+    this.#closed = true;
+    this.#letGoIdle();
+    const stopErr = new Error("station stopping");
+    for (const handle of [...this.#active]) handle.abort(stopErr);
+    const pending = [...this.#liveWorkers];
+    for (const worker of pending) {
+      if (!worker.exited) worker.child.ref(true);
+    }
+    if (pending.length > 0) await Promise.all(pending.map((w) => w.closed));
+  }
+
+  measure(
+    path: string,
+    ask: Ask,
+    budget: MeasureBudget,
+    signal?: AbortSignal,
+    engine?: TelemetryEngine,
+  ): Promise<Measured> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.#closed) return Promise.reject(new Error("station stopping"));
+    const binary = this.#resolveBinary();
+    return this.#run(binary, path, ask, budget, signal, engine, true, wall.now());
+  }
+
+  #run(
+    binary: string,
+    path: string,
+    ask: Ask,
+    budget: MeasureBudget,
+    signal: AbortSignal | undefined,
+    engine: TelemetryEngine | undefined,
+    allowReuse: boolean,
+    logicalStartedAt: number,
+  ): Promise<Measured> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.#closed) return Promise.reject(new Error("station stopping"));
+
+    const reusedWorker = allowReuse ? this.#takeIdle(binary) : null;
+    const reused = reusedWorker !== null;
+    const worker = reusedWorker ?? this.#spawn(binary, engine);
+    const p = worker.child;
+
+    return new Promise<Measured>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onSignalAbort);
+        p.off("message", onMessage);
+        p.off("malformed", onMalformed);
+        p.off("error", onError);
+        p.off("exit", onExit);
+        this.#active.delete(handle);
+      };
+      const killAndSettle = (reason: unknown, recordFail: boolean) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        p.kill();
+        if (recordFail) readerTelemetry.recordCall(p.engine, p.mode, wall.now() - logicalStartedAt, false);
+        reject(reason);
+      };
+      const onSignalAbort = () => killAndSettle(signal!.reason, false);
+      const handle: ActiveHandle = {
+        worker,
+        abort: (err: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          void p.terminate();
+          reject(err);
+        },
+      };
+      const onMessage = (raw: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const parsed = parseMeasureMessage(raw);
+        readerTelemetry.recordCall(p.engine, p.mode, wall.now() - logicalStartedAt, parsed.ok);
+        if (parsed.ok) {
+          this.#parkIdle(worker);
+          resolve(parsed.value);
+        } else {
+          if (parsed.protocolError) p.kill();
+          else this.#parkIdle(worker);
+          reject(parsed.error);
+        }
+      };
+      const onMalformed = (err: Error) => killAndSettle(err, true);
+      const failOrRetry = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (reused && !signal?.aborted && !this.#closed) {
+          // A parked worker may have exited just before reuse (e.g. OS kill or one-shot binary);
+          // retry once on a fresh process because footprint reads are strictly idempotent.
+          this.#run(binary, path, ask, budget, signal, engine, false, logicalStartedAt).then(resolve, reject);
+          return;
+        }
+        readerTelemetry.recordCall(p.engine, p.mode, wall.now() - logicalStartedAt, false);
+        reject(error);
+      };
+      const onError = (e: Error) => failOrRetry(e);
+      const onExit = (code: number) => failOrRetry(new Error(`the measure's program ended saying nothing (${code})`));
+
+      this.#active.add(handle);
+      signal?.addEventListener("abort", onSignalAbort, { once: true });
+      p.on("message", onMessage);
+      p.on("malformed", onMalformed);
+      p.on("error", onError);
+      p.on("exit", onExit);
+      try {
+        p.postMessage({
+          path, base: normalize(path), ...ask,
+          maxEntries: budget.maxEntries ?? MEASURE_ROOM.maxEntries, maxDurationMs: Math.max(0, budget.maxDurationMs ?? MEASURE_ROOM.maxDurationMs),
+        });
+      } catch (error) {
+        killAndSettle(error, true);
+      }
+    });
+  }
 }
 
-/// The size of `path` and everything under it, on its file system, by `--builder footprint`, one process a measure under the system's background
-/// priority, so none of the walk's entries are the station's thread's or its heap's: links not followed (a link counted
-/// as itself), another file system mounted in it not gone into, at most 32 deep, each file once however many names it
-/// has, within `budget` (the walks of what it finds sharing it). With `finding`, directories that can be made again are
-/// listed (each counted whole, not looked into further for more); never in a `.git` or `uploads`. `strict`: an error of
-/// the file system but a path gone fails it (else what cannot be read is passed over). `signal` ends the process at
-/// once and fails the measure with its reason. There is no walk in TypeScript to fall back to: the one it replaced is
-/// station/test/footprint-reference.ts, which station/test/mb-footprint.test.ts holds the program to.
+let shared: FootprintProgram | null = null;
+let beforeExitHooked = false;
+
+/// The shared `--builder footprint --keep-open` worker manager, created at its first measure.
+/// On `beforeExit`, any parked idle worker is cleanly terminated so short-lived CLI runs and test files exit promptly.
+export function footprintProgram(): FootprintProgram {
+  if (shared === null) {
+    shared = new FootprintProgram();
+    if (!beforeExitHooked) {
+      beforeExitHooked = true;
+      process.on("beforeExit", () => void shared?.trimIdle());
+    }
+  }
+  return shared;
+}
+
+/// The shared footprint worker manager, if one has been created (used by memory trim and shutdown).
+export function peekFootprintProgram(): FootprintProgram | null {
+  return shared;
+}
+
+/// Stops the shared footprint worker (if created) and resets the singleton so subsequent tests/stations start clean.
+export async function closeFootprintProgram(): Promise<void> {
+  const current = shared;
+  if (current === null) return;
+  shared = null;
+  await current.close();
+}
+
+/// The size of `path` and everything under it, on its file system, by `--builder footprint --keep-open` under the
+/// system's background priority (reusing one idle worker across sequential measures; concurrent measures run on
+/// separate children and `signal` kills only that call's child immediately), so none of the walk's entries are the
+/// station's thread's or its heap's: links not followed (a link counted as itself), another file system mounted in it
+/// not gone into, at most 32 deep, each file once however many names it has, within `budget` (the walks of what it
+/// finds sharing it). With `finding`, directories that can be made again are listed (each counted whole, not looked
+/// into further for more); never in a `.git` or `uploads`. `strict`: an error of the file system but a path gone fails
+/// it (else what cannot be read is passed over). `signal` ends the process at once and fails the measure with its
+/// reason. There is no walk in TypeScript to fall back to: the one it replaced is station/test/footprint-reference.ts,
+/// which station/test/mb-footprint.test.ts holds the program to.
 function measure(
   path: string,
   ask: Ask,
   budget: MeasureBudget,
   signal?: AbortSignal,
 ): Promise<Measured> {
-  if (signal?.aborted) return Promise.reject(signal.reason);
-  const resolved = readerBinary();
-  return spawnMeasureBinary(resolved, path, ask, budget, signal).result;
+  return footprintProgram().measure(path, ask, budget, signal);
 }
 
 /// Measures one chat's directory again (after something in it was cleaned).

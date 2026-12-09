@@ -13,6 +13,8 @@ import "station_rules_bridge"
 let MOVED_FROM_BUILD : Int64 = 9144L
 let ROOT_OUT_FROM_BUILD : Int64 = 9244L
 let LOGS_ANY_FROM_BUILD : Int64 = 9275L
+// shared/moved-from.ts `SETTINGS_FROM_BUILD`: the first build whose rules take a chain's `settings` entry.
+let SETTINGS_FROM_BUILD : Int64 = 13751L
 let LOGS_BEFORE : Int = 256
 pub let OLDEST_CORE : Int64 = 7917L
 let BUILD_COUNTED_FROM : Int64 = 1000L
@@ -20,51 +22,133 @@ let DEVICE_BUILDS_DAY_SECS : Int64 = 86400L
 
 struct DeviceBuilds {
   mut loaded : Bool
+  mut dirty : Bool
   mut since : Int64
+  mut retry_at_ms : Int64
+  mut retry_backoff_ms : Int64
+  mut db_attempts : Int
   rows : Map[String, (Int64, Int64)]
   floor_cache : Map[String, (String, Int64)]
 }
 
 fn DeviceBuilds::new() -> DeviceBuilds {
-  DeviceBuilds::{ loaded: false, since: 0L, rows: Map::new(), floor_cache: Map::new() }
+  DeviceBuilds::{
+    loaded: false,
+    dirty: false,
+    since: 0L,
+    retry_at_ms: 0L,
+    retry_backoff_ms: BUILDS_RETRY_MIN_MS,
+    db_attempts: 0,
+    rows: Map::new(),
+    floor_cache: Map::new(),
+  }
 }
 
 fn db_path_of(store : station_cloud::CloudStore) -> String {
   store.data + store.sep + "stillfail.db"
 }
 
-fn open_builds_db(store : station_cloud::CloudStore) -> Option[sql_db::Db] {
+// Keep Plane-thread SQLite waits brief so contention with host_sessions never stalls the mesh Plane;
+// busy writes stay buffered in memory and retry on `members_tick` backoff and once on Plane shutdown.
+let BUILDS_DB_WAIT_MS : Int = 25
+let BUILDS_STOP_WAIT_MS : Int = 500
+let BUILDS_RETRY_MIN_MS : Int64 = 200L
+let BUILDS_RETRY_MAX_MS : Int64 = 2000L
+
+fn builds_sql_err(e : sql_db::SqlError) -> String {
+  if sql_db::is_busy(e) { "device builds write is busy" } else { e.message }
+}
+
+fn open_builds_db_raw(store : station_cloud::CloudStore) -> Result[Option[sql_db::Db], String] {
   let path = db_path_of(store)
-  if !(store.fs.exists)(path) { return None }
-  match sql_db::Db::create(path) {
-    Ok(db) => {
-      let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS device_builds (id TEXT PRIMARY KEY, build INTEGER NOT NULL, at INTEGER NOT NULL); " +
-        "CREATE TABLE IF NOT EXISTS device_builds_since (one INTEGER PRIMARY KEY CHECK (one = 1), at INTEGER NOT NULL);",
-      )
-      Some(db)
-    }
-    Err(_) => None
+  if !(store.fs.exists)(path) { return Ok(None) }
+  match sql_db::Db::create(path, wait_ms=1000) {
+    Ok(db) => Ok(Some(db))
+    Err(e) => Err(builds_sql_err(e))
   }
 }
 
-fn DeviceBuilds::ensure_loaded(self : DeviceBuilds, store : station_cloud::CloudStore, now_s : Int64) -> Unit {
-  if self.loaded { return }
-  self.loaded = true
-  self.since = now_s
-  let db = match open_builds_db(store) {
-    Some(d) => d
-    None => return
+fn ensure_builds_tables(db : sql_db::Db) -> Result[Unit, String] {
+  match db.exec(
+    "CREATE TABLE IF NOT EXISTS device_builds (id TEXT PRIMARY KEY, build INTEGER NOT NULL, at INTEGER NOT NULL); " +
+    "CREATE TABLE IF NOT EXISTS device_builds_since (one INTEGER PRIMARY KEY CHECK (one = 1), at INTEGER NOT NULL);",
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(builds_sql_err(e))
   }
-  match db.all("SELECT at FROM device_builds_since WHERE one = 1", []) {
-    Ok(rows) if rows.length() > 0 => match rows[0].get("at") {
-      Some(base_codec::Json::Num(n, _)) => self.since = n.to_int64()
-      _ => ()
+}
+
+fn read_busy_timeout(db : sql_db::Db) -> Int64 {
+  match db.all("PRAGMA busy_timeout", []) {
+    Ok(rows) if rows.length() > 0 => match rows[0].get("timeout") {
+      Some(base_codec::Json::Num(n, _)) => n.to_int64()
+      _ => 5000L
     }
-    _ => {
-      let _ = db.tx(fn(tx) {
-        tx.run("INSERT OR IGNORE INTO device_builds_since (one, at) VALUES (1, ?1)", [base_codec::json_int64(now_s)])
-      })
+    _ => 5000L
+  }
+}
+
+// Loads `device_builds_since` and `device_builds` from `<data>/stillfail.db` without writing when
+// an epoch row already exists (so a handover succeeds even while another writer holds `BEGIN IMMEDIATE`).
+// On a fresh DB whose first epoch write hits a writer lock, waits up to a bounded 1000ms (riding out
+// in-process `host_sessions` schema init without blocking for SQLite's 5s default), restores the
+// previous timeout, and leaves `self.loaded = false` so the caller backs off and retries.
+fn DeviceBuilds::ensure_loaded_checked(self : DeviceBuilds, store : station_cloud::CloudStore, now_s : Int64) -> Result[Int64, String] {
+  if self.loaded { return Ok(self.since) }
+  let db = match open_builds_db_raw(store) {
+    Ok(Some(d)) => d
+    Ok(None) => {
+      self.loaded = true
+      self.since = now_s
+      return Ok(now_s)
+    }
+    Err(e) => return Err(e)
+  }
+  let existing : Option[Int64] = match db.all("SELECT at FROM device_builds_since WHERE one = 1", []) {
+    Ok(rows) if rows.length() > 0 => match rows[0].get("at") {
+      Some(base_codec::Json::Num(n, _)) => Some(n.to_int64())
+      _ => None
+    }
+    _ => None
+  }
+  match existing {
+    Some(at) => {
+      self.since = at
+    }
+    None => {
+      let prev_timeout = read_busy_timeout(db)
+      let _ = db.exec("PRAGMA busy_timeout = 1000")
+      let write_res : Result[Unit, String] = match ensure_builds_tables(db) {
+        Err(e) => Err(e)
+        Ok(_) => match db.tx_err(
+          fn(tx : sql_db::Db) -> Result[Unit, String] {
+            match tx.run("INSERT OR IGNORE INTO device_builds_since (one, at) VALUES (1, ?1)", [base_codec::json_int64(now_s)]) {
+              Ok(_) => Ok(())
+              Err(e) => Err(builds_sql_err(e))
+            }
+          },
+          fn(e : sql_db::SqlError) -> String { builds_sql_err(e) },
+        ) {
+          Ok(_) => Ok(())
+          Err(e) => Err(e)
+        }
+      }
+      let _ = db.exec("PRAGMA busy_timeout = " + prev_timeout.to_string())
+      match write_res {
+        Err(e) => {
+          db.close()
+          return Err(e)
+        }
+        Ok(_) => {
+          self.since = match db.all("SELECT at FROM device_builds_since WHERE one = 1", []) {
+            Ok(rows) if rows.length() > 0 => match rows[0].get("at") {
+              Some(base_codec::Json::Num(n, _)) => n.to_int64()
+              _ => now_s
+            }
+            _ => now_s
+          }
+        }
+      }
     }
   }
   match db.all("SELECT id, build, at FROM device_builds", []) {
@@ -80,27 +164,175 @@ fn DeviceBuilds::ensure_loaded(self : DeviceBuilds, store : station_cloud::Cloud
     }
     Err(_) => ()
   }
+  self.loaded = true
   db.close()
+  Ok(self.since)
 }
 
-fn DeviceBuilds::save_row(self : DeviceBuilds, store : station_cloud::CloudStore, dev_id : String, b : Int64, at : Int64) -> Unit {
-  let _ = self
+fn open_builds_db(store : station_cloud::CloudStore, wait_ms : Int = BUILDS_DB_WAIT_MS) -> Option[sql_db::Db] {
+  let path = db_path_of(store)
+  if !(store.fs.exists)(path) { return None }
+  match sql_db::Db::create(path, wait_ms=wait_ms) {
+    Ok(db) => {
+      match db.exec(
+        "CREATE TABLE IF NOT EXISTS device_builds (id TEXT PRIMARY KEY, build INTEGER NOT NULL, at INTEGER NOT NULL); " +
+        "CREATE TABLE IF NOT EXISTS device_builds_since (one INTEGER PRIMARY KEY CHECK (one = 1), at INTEGER NOT NULL);",
+      ) {
+        Ok(_) => Some(db)
+        Err(_) => { db.close(); None }
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn DeviceBuilds::arm_retry(self : DeviceBuilds, now_ms : Int64) -> Unit {
+  self.dirty = true
+  if now_ms >= 0L {
+    self.retry_at_ms = now_ms + self.retry_backoff_ms
+    let next = self.retry_backoff_ms * 2L
+    self.retry_backoff_ms = if next > BUILDS_RETRY_MAX_MS { BUILDS_RETRY_MAX_MS } else { next }
+  }
+}
+
+fn DeviceBuilds::sync_db(self : DeviceBuilds, store : station_cloud::CloudStore, now_s : Int64, wait_ms : Int = BUILDS_DB_WAIT_MS) -> Bool {
+  if self.since == 0L { self.since = now_s }
+  self.db_attempts += 1
+  let db = match open_builds_db(store, wait_ms=wait_ms) {
+    Some(d) => d
+    None => return false
+  }
+  let mut since_ok = false
+  match db.all("SELECT at FROM device_builds_since WHERE one = 1", []) {
+    Ok(rows) if rows.length() > 0 => match rows[0].get("at") {
+      Some(base_codec::Json::Num(n, _)) => { self.since = n.to_int64(); since_ok = true }
+      _ => ()
+    }
+    Ok(_) => {
+      let inserted = db.tx(fn(tx) {
+        tx.run("INSERT OR IGNORE INTO device_builds_since (one, at) VALUES (1, ?1)", [base_codec::json_int64(self.since)])
+      })
+      if inserted.is_ok() {
+        match db.all("SELECT at FROM device_builds_since WHERE one = 1", []) {
+          Ok(rows) if rows.length() > 0 => match rows[0].get("at") {
+            Some(base_codec::Json::Num(n, _)) => { self.since = n.to_int64(); since_ok = true }
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  let mut rows_ok = false
+  let mut flush_rows : Array[(String, Int64, Int64)] = []
+  match db.all("SELECT id, build, at FROM device_builds", []) {
+    Ok(rows) => {
+      rows_ok = true
+      let db_rows : Map[String, (Int64, Int64)] = Map::new()
+      for r in rows {
+        let id = match r.get("id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+        if id.length() > 0 {
+          let b = match r.get("build") { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => -1L }
+          let at = match r.get("at") { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => 0L }
+          db_rows.set(id, (b, at))
+          match self.rows.get(id) {
+            Some((mb, mat)) => {
+              let nb = if b > mb { b } else { mb }
+              let nat = if at > mat { at } else { mat }
+              self.rows.set(id, (nb, nat))
+              if nb > b || nat > at { flush_rows.push((id, nb, nat)) }
+            }
+            None => self.rows.set(id, (b, at))
+          }
+        }
+      }
+      for id in self.rows.keys() {
+        if !db_rows.contains(id) {
+          match self.rows.get(id) {
+            Some((mb, mat)) => flush_rows.push((id, mb, mat))
+            None => ()
+          }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  if since_ok && rows_ok && flush_rows.length() > 0 {
+    let flushed = db.tx(fn(tx) {
+      for row in flush_rows {
+        match tx.run(
+          "INSERT INTO device_builds (id, build, at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET build = max(build, excluded.build), at = max(at, excluded.at)",
+          [base_codec::json_str(row.0), base_codec::json_int64(row.1), base_codec::json_int64(row.2)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    if flushed.is_err() { rows_ok = false }
+  }
+  db.close()
+  if since_ok && rows_ok {
+    self.loaded = true
+    self.dirty = false
+    self.retry_at_ms = 0L
+    self.retry_backoff_ms = BUILDS_RETRY_MIN_MS
+    true
+  } else {
+    false
+  }
+}
+
+fn DeviceBuilds::ensure_loaded(self : DeviceBuilds, store : station_cloud::CloudStore, now_s : Int64, now_ms : Int64 = -1L) -> Unit {
+  if self.since == 0L { self.since = now_s }
+  if self.loaded && !self.dirty { return }
+  if now_ms >= 0L && self.retry_at_ms > 0L && now_ms < self.retry_at_ms { return }
+  if !self.sync_db(store, now_s) {
+    self.arm_retry(now_ms)
+  }
+}
+
+fn DeviceBuilds::save_row(
+  self : DeviceBuilds,
+  store : station_cloud::CloudStore,
+  dev_id : String,
+  b : Int64,
+  at : Int64,
+) -> Bool {
+  self.db_attempts += 1
   match open_builds_db(store) {
     Some(db) => {
-      let _ = db.tx(fn(tx) {
+      let since = self.since
+      let saved = db.tx(fn(tx) {
+        if since > 0L {
+          match tx.run("INSERT OR IGNORE INTO device_builds_since (one, at) VALUES (1, ?1)", [base_codec::json_int64(since)]) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
         tx.run(
-          "INSERT INTO device_builds (id, build, at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET build = excluded.build, at = excluded.at",
+          "INSERT INTO device_builds (id, build, at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET build = max(build, excluded.build), at = max(at, excluded.at)",
           [base_codec::json_str(dev_id), base_codec::json_int64(b), base_codec::json_int64(at)],
         )
       })
       db.close()
+      saved.is_ok()
     }
-    None => ()
+    None => false
   }
 }
 
-fn DeviceBuilds::saw(self : DeviceBuilds, store : station_cloud::CloudStore, dev_id : String, build_opt : Option[Int64], now_s : Int64) -> Unit {
-  self.ensure_loaded(store, now_s)
+fn DeviceBuilds::saw(
+  self : DeviceBuilds,
+  store : station_cloud::CloudStore,
+  dev_id : String,
+  build_opt : Option[Int64],
+  now_s : Int64,
+  now_ms : Int64 = -1L,
+) -> Unit {
+  self.ensure_loaded(store, now_s, now_ms=now_ms)
   let b = build_opt.unwrap_or(-1L)
   let (next_b, next_at) = match self.rows.get(dev_id) {
     Some((wb, wat)) => {
@@ -110,7 +342,30 @@ fn DeviceBuilds::saw(self : DeviceBuilds, store : station_cloud::CloudStore, dev
     None => (b, now_s)
   }
   self.rows.set(dev_id, (next_b, next_at))
-  self.save_row(store, dev_id, next_b, next_at)
+  // If ensure_loaded could not sync (DB missing or busy), keep buffered in memory and retry on tick
+  // instead of blocking the Plane a second time in the same turn.
+  if !self.loaded || self.dirty {
+    if !self.dirty || (now_ms >= 0L && self.retry_at_ms == 0L) {
+      self.arm_retry(now_ms)
+    }
+    return
+  }
+  if !self.save_row(store, dev_id, next_b, next_at) {
+    self.arm_retry(now_ms)
+  }
+}
+
+fn DeviceBuilds::tick(self : DeviceBuilds, store : station_cloud::CloudStore, now_ms : Int64, now_s : Int64) -> Unit {
+  if self.since == 0L || (self.loaded && !self.dirty) { return }
+  if self.retry_at_ms > 0L && now_ms < self.retry_at_ms { return }
+  if !self.sync_db(store, now_s) {
+    self.arm_retry(now_ms)
+  }
+}
+
+fn DeviceBuilds::flush_on_stop(self : DeviceBuilds, store : station_cloud::CloudStore, now_s : Int64) -> Unit {
+  if self.since == 0L || (self.loaded && !self.dirty) { return }
+  let _ = self.sync_db(store, now_s, wait_ms=BUILDS_STOP_WAIT_MS)
 }
 
 // Authenticated device id: admitted lock device id (`serve.ts:760` `lockId: device.id`),
@@ -257,7 +512,14 @@ fn moved_floor_cache_key(store : station_cloud::CloudStore, ws_opt : Option[Stri
 fn moved_workspace_floor(store : station_cloud::CloudStore, ws : String, ws_opt : Option[String], now_d : Double, builds : DeviceBuilds) -> Int64 {
   let ch = match store.chain(ws=ws_opt) { Some(c) => c; None => return 0L }
   let st = match ch.state { Some(s) => s; None => return 0L }
-  if st.disabled || st.moved is None { return 0L }
+  if st.disabled { return 0L }
+  // (moved nowhere: a core from before `settings` refuses a chain holding one and all after it, serve.ts `movedFloor`)
+  if st.moved is None {
+    for e in ch.entries {
+      if station_cloud::entry_kind(e) == "settings" { return SETTINGS_FROM_BUILD }
+    }
+    return 0L
+  }
   let ck = moved_floor_cache_key(store, ws_opt, st.head)
   match builds.floor_cache.get(ws) {
     Some((prev_ck, cached)) if prev_ck == ck => return cached
@@ -284,6 +546,7 @@ fn DeviceBuilds::check_floor_and_record(
   head : base_codec::Json,
   secs : Int64,
   lock_id : Option[String] = None,
+  now_ms : Int64 = -1L,
 ) -> Option[(Int, String)] {
   if core_too_old(head) {
     let payload = base_codec::json_obj([
@@ -294,7 +557,7 @@ fn DeviceBuilds::check_floor_and_record(
   }
   let build_opt = header_build_of(head)
   let dev_id = authenticated_device_id(viewer, lock_id=lock_id)
-  if dev_id.length() > 0 { self.saw(store, dev_id, build_opt, secs) }
+  if dev_id.length() > 0 { self.saw(store, dev_id, build_opt, secs, now_ms=now_ms) }
   match build_opt {
     Some(build_num) if build_num >= BUILD_COUNTED_FROM => {
       let ws_opt = if viewer.home { None } else { Some(viewer.workspace) }
@@ -312,8 +575,8 @@ fn DeviceBuilds::check_floor_and_record(
   None
 }
 
-fn DeviceBuilds::of_ids(self : DeviceBuilds, store : station_cloud::CloudStore, allowed : Map[String, Bool], now_s : Int64) -> form::Json {
-  self.ensure_loaded(store, now_s)
+fn DeviceBuilds::of_ids(self : DeviceBuilds, store : station_cloud::CloudStore, allowed : Map[String, Bool], now_s : Int64, now_ms : Int64 = -1L) -> form::Json {
+  self.ensure_loaded(store, now_s, now_ms=now_ms)
   let devs : Array[(String, form::Json)] = []
   for id in self.rows.keys() {
     if allowed.contains(id) {
@@ -331,10 +594,10 @@ fn DeviceBuilds::of_lock_devices(
   store : station_cloud::CloudStore,
   ws_opt : Option[String],
   now_d : Double,
-) -> Option[form::Json] {
+  now_ms : Int64 = -1L,
+) -> form::Json {
   let chain_state = match store.chain(ws=ws_opt) { Some(ch) => ch.state; None => None }
   let eff_state = match store.locked(now_d, ws=ws_opt) { Some(eff) => eff.state; None => None }
-  if chain_state is None && eff_state is None { return None }
   let allowed : Map[String, Bool] = Map::new()
   match chain_state {
     Some(s) => {
@@ -350,7 +613,7 @@ fn DeviceBuilds::of_lock_devices(
     }
     None => ()
   }
-  Some(self.of_ids(store, allowed, now_d.to_int64()))
+  self.of_ids(store, allowed, now_d.to_int64(), now_ms=now_ms)
 }
 
 fn person_device_ids(store : station_cloud::CloudStore, sub : String) -> Map[String, Bool] {
@@ -383,6 +646,7 @@ fn DeviceBuilds::of_person_devices(
   store : station_cloud::CloudStore,
   sub : String,
   now_d : Double,
+  now_ms : Int64 = -1L,
 ) -> form::Json {
-  self.of_ids(store, person_device_ids(store, sub), now_d.to_int64())
+  self.of_ids(store, person_device_ids(store, sub), now_d.to_int64(), now_ms=now_ms)
 }

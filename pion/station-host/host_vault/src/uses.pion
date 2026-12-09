@@ -57,23 +57,30 @@ let HOME_THREAD_TITLE_SQL : String =
 let SINGLE_MEMBERSHIP_SQL : String =
 "SELECT thread FROM thread_sessions WHERE session = ?1 LIMIT 2"
 
+enum ChatTitle {
+  Ready(Option[String])
+  NeedsPrep
+}
+
 // Resolve a session's chat title boundedly without scanning/sorting old memberships
 // (aligned with `senderTitleIfReady` + `given(thread)` in `station/src/sessions/messages.ts`):
 // 1) session's own home thread via `INDEXED BY threads_home CROSS JOIN thread_sessions` (starts at threads_home index, never scans historical thread_sessions_session),
 // 2) indexed `latest_thread_rows` when `latest_thread_meta.version = 1` and `latest_thread_scopes.complete = 1`,
 // 3) single-membership fast path (`SELECT thread FROM thread_sessions WHERE session = ?1 LIMIT 2`, then PK lookup on `threads` only when `length == 1`),
-// 4) title precedence: `threads.title` -> `threads.auto_title` -> `sessions.title` -> `session` key.
-// Returns `None` when the session does not exist (removed session).
-fn session_chat_title(db : sql_db::Db, session : String) -> Option[String] {
-  if session == "" { return None }
+// 4) when `latest_thread_meta.version = 1`, `ready == 0`, and `length >= 2`, returns `NeedsPrep` so the off-reader
+//    writer runs bounded `builders_requested::cc_latest_step` before retrying,
+// 5) title precedence: `threads.title` -> `threads.auto_title` -> `sessions.title` -> `session` key.
+// Returns `Ready(None)` when the session does not exist (removed session).
+fn session_chat_title_checked(db : sql_db::Db, session : String, allow_prep : Bool) -> ChatTitle {
+  if session == "" { return ChatTitle::Ready(None) }
   let (own_title, conv) = match db.first("SELECT title, conv FROM sessions WHERE key = ?1", [text(session)]) {
     Ok(Some(row)) => (trimmed_title(row_text(row, "title")), row_text(row, "conv").trim())
-    Ok(None) => return None
+    Ok(None) => return ChatTitle::Ready(None)
     Err(_) => {
       // Minimal test schemas may omit `conv` or `title`; check `title` alone before treating as absent.
       match db.first("SELECT title FROM sessions WHERE key = ?1", [text(session)]) {
         Ok(Some(row)) => (trimmed_title(row_text(row, "title")), "")
-        _ => return None
+        _ => return ChatTitle::Ready(None)
       }
     }
   }
@@ -114,6 +121,7 @@ fn session_chat_title(db : sql_db::Db, session : String) -> Option[String] {
                 }
                 None => ()
               }
+              Ok(rs) if rs.length() >= 2 && allow_prep => return ChatTitle::NeedsPrep
               _ => ()
             }
           }
@@ -122,16 +130,29 @@ fn session_chat_title(db : sql_db::Db, session : String) -> Option[String] {
       _ => ()
     }
   }
-  match thread_title {
+  let resolved = match thread_title {
     Some(t) => Some(t)
     None => match own_title {
       Some(s) => Some(s)
       None => Some(session)
     }
   }
+  ChatTitle::Ready(resolved)
 }
 
-fn use_page(db : sql_db::Db, rows : Array[(String, String)], vault : String, owner : String) -> VaultReply {
+fn session_chat_title(db : sql_db::Db, session : String) -> Option[String] {
+  match session_chat_title_checked(db, session, false) {
+    ChatTitle::Ready(v) => v
+    ChatTitle::NeedsPrep => Some(session)
+  }
+}
+
+enum UsePageOutcome {
+  Built(VaultReply)
+  NeedsLatest(String)
+}
+
+fn use_page_checked(db : sql_db::Db, rows : Array[(String, String)], vault : String, owner : String, allow_prep : Bool) -> UsePageOutcome {
   let uses : Array[js_json::JValue] = []
   let title_cache : Map[String, Option[String]] = Map::new()
   for row in rows {
@@ -158,10 +179,12 @@ fn use_page(db : sql_db::Db, rows : Array[(String, String)], vault : String, own
     } else {
       let cached = match title_cache.get(sess) {
         Some(v) => v
-        None => {
-          let resolved = session_chat_title(db, sess)
-          title_cache.set(sess, resolved)
-          resolved
+        None => match session_chat_title_checked(db, sess, allow_prep) {
+          ChatTitle::NeedsPrep => return UsePageOutcome::NeedsLatest(sess)
+          ChatTitle::Ready(resolved) => {
+            title_cache.set(sess, resolved)
+            resolved
+          }
         }
       }
       match cached {
@@ -178,12 +201,19 @@ fn use_page(db : sql_db::Db, rows : Array[(String, String)], vault : String, own
     fields.push((js_json::utf16_units("denied"), js_json::JValue::Bool(status == "denied")))
     uses.push(js_json::JValue::Obj(fields))
   }
-  reply(200, "{\"uses\":" + js_json::stringify(js_json::JValue::Arr(uses)) + "}")
+  UsePageOutcome::Built(reply(200, "{\"uses\":" + js_json::stringify(js_json::JValue::Arr(uses)) + "}"))
 }
 
-struct Prepare {
+fn use_page(db : sql_db::Db, rows : Array[(String, String)], vault : String, owner : String) -> VaultReply {
+  match use_page_checked(db, rows, vault, owner, false) {
+    UsePageOutcome::Built(r) => r
+    UsePageOutcome::NeedsLatest(_) => empty_page()
+  }
+}
+
+struct PrepareDone {
   ws : String
-  done : Channel[Bool]
+  retryable : Bool
 }
 pub struct Read {
   query : UsesQuery
@@ -191,7 +221,16 @@ pub struct Read {
   result : ReplyTo
 }
 
-fn read_page(db : sql_db::Db, writer : Channel[Prepare], job : Read, stop : host_runtime::CancelToken) -> VaultReply {
+enum TryReadOutcome {
+  Ready(VaultReply)
+  NeedsBackfill
+  NeedsLatestThread(String)
+}
+
+fn try_read_page_now(db : sql_db::Db, job : Read, stop : host_runtime::CancelToken) -> TryReadOutcome {
+  if host_runtime::cancelled(stop) || host_runtime::cancelled(job.cancel) {
+    return TryReadOutcome::Ready(reply(499, "vault read cancelled"))
+  }
   let ask = job.query
   let owner = jscase::lower(ask.email)
   let q = builders_vault::UseRead::{
@@ -199,17 +238,12 @@ fn read_page(db : sql_db::Db, writer : Channel[Prepare], job : Read, stop : host
     owner: if ask.vault == "plain" { Some(js_json::utf16_units(owner)) } else { None },
     limit: base_codec::json_int(ask.limit)
   }
-  while !host_runtime::cancelled(stop) && !host_runtime::cancelled(job.cancel) {
-    match builders_vault::try_read_uses_with_status(db, q) {
-      Ok(Some(rows)) => return use_page(db, rows, ask.vault, owner)
-      Err(_) => return reply(500, "cannot read vault use history")
-      Ok(None) => {
-        let done : Channel[Bool] = Channel::new(1)
-        if !writer.send(Prepare::{ ws: ask.workspace, done: done }) || done.recv() != Some(true) {
-          return reply(500, "cannot prepare vault use history")
-        }
-      }
+  match builders_vault::try_read_uses_with_status(db, q) {
+    Ok(Some(rows)) => match use_page_checked(db, rows, ask.vault, owner, true) {
+      UsePageOutcome::Built(page) => TryReadOutcome::Ready(page)
+      UsePageOutcome::NeedsLatest(sess) => TryReadOutcome::NeedsLatestThread(sess)
     }
+    Err(_) => TryReadOutcome::Ready(reply(500, "cannot read vault use history"))
+    Ok(None) => TryReadOutcome::NeedsBackfill
   }
-  reply(499, "vault read cancelled")
 }

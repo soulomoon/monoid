@@ -232,7 +232,7 @@ export function noteCompactContexts(db: DatabaseSync, session: string, runtime: 
         WHERE session = ?`).run(session, session);
     }
     const previous = state.calls.at(-1);
-    const next: RecentCall = { id: call.id, turn: of.turn, profile: of.profile, model: call.model, context: call.context,
+    const next: RecentCall = { id: call.id, turn: of.turn, profile: of.profile, runtime, model: call.model, context: call.context,
       window: call.window, at: call.at, fast: call.fast, cacheWrite: call.cacheWrite, cacheWriteLong: call.cacheWriteLong };
     const ordered = previous === undefined || call.at > previous.at || (call.at === previous.at && call.id > previous.id);
     if (!ordered) {
@@ -263,7 +263,10 @@ export function noteCompactContexts(db: DatabaseSync, session: string, runtime: 
 export function compactContexts(db: DatabaseSync, session: string, limit: number): ContextCall[] {
   if (limit <= 0) return [];
   const snapshot = contextSnapshot(db, session);
-  return reliableTail(snapshot) ? snapshot.state.calls.slice(-limit).map(({ id: _id, ...call }) => call) : [];
+  return reliableTail(snapshot) ? snapshot.state.calls.slice(-limit).map(({ id, ...call }) => {
+    if (call.runtime === undefined && typeof id === "string" && id.startsWith("agy:") && id.length > 4) call.runtime = "agy";
+    return call;
+  }) : [];
 }
 
 export function compactRecentlyCompacted(db: DatabaseSync, session: string): boolean {

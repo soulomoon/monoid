@@ -28,9 +28,10 @@ export const LISTED = 30;
 /// Where a shared thing goes: a chat (its row's `id`) or, without one, a new chat on `station`.
 export type Target = { station: string; id?: string };
 
-/// A link in what is shared: parentheses in the address stay, but an unmatched closer belongs to the words around it.
+/// A link in what is shared: parentheses in the address stay, but an unmatched closer or CJK/full-width
+/// sentence punctuation belongs to the words around it.
 function sharedLink(source: string): { url: string; index: number } | null {
-  const m = /https?:\/\/[^\s<>"'）)】」][^\s<>"'）】」]*/i.exec(source);
+  const m = /https?:\/\/[^\s<>"'（(）)【】「」『』《》〈〉。，、；：！？“”‘’][^\s<>"'（）【】「」『』《》〈〉。，、；：！？“”‘’]*/i.exec(source); // non-ui: URL punctuation boundary matcher
   if (m === null) return null;
   let depth = 0, url = m[0];
   for (let i = 0; i < url.length; i++) {
@@ -90,10 +91,12 @@ export function splitShared(source: string, title: string | null): { link: Compo
   const tt = title?.trim() ?? "";
   if (m === null) return { link: null, words: messageOf(source, title, null) };
   const url = withoutTracking(m.url);
-  const rest = (source.slice(0, m.index) + source.slice(m.index + m.url.length)).replace(/[ \t]+\n/g, "\n").trim();
+  const before = source.slice(0, m.index);
+  const after = source.slice(m.index + m.url.length);
+  const rest = (before + after).replace(/[ \t]+\n/g, "\n").trim();
   const site = siteOf(url);
   // Words that only name it (an app's "<title> <link>", or the subject itself): its title, not words of the message.
-  const naming = rest !== "" && !rest.includes("\n") && Array.from(rest).length <= TITLE_MAX && (tt === "" || rest === tt);
+  const naming = rest !== "" && !rest.includes("\n") && Array.from(rest).length <= TITLE_MAX && (tt !== "" ? rest === tt : after.trim() === "");
   const linkTitle = tt !== "" ? tt : naming ? rest : "";
   const words = naming || rest === tt ? "" : rest;
   return { link: { url, ...(linkTitle ? { title: linkTitle } : {}), ...(site ? { site } : {}) }, words };
@@ -190,7 +193,7 @@ export class ShareIn implements Owner {
   /// workspace's new chat, made to start on `station`: `new:<workspace>`, or `newKey`, the key the page that opens it
   /// keeps a new chat's words by), after what is written there already, once; the page opens that chat and the person
   /// sends it from its composer. The chat is kept as where that site's things go.
-  open(scope: string, source: string, title: string | null, target: Target, newKey: string | null = null): J {
+  open(scope: string, source: string, title: string | null, target: Target, newKey: string | null = null): { station: string; key: string; session?: string; thread?: number; title?: string } {
     if (source.trim() === "") throw CoreError.invalid(t("core-logic.shareIn.error.empty"));
     let row: J | undefined;
     let key: string;
@@ -217,9 +220,13 @@ export class ShareIn implements Owner {
 export function install(inner: Inner): ShareIn {
   const share = new ShareIn(inner);
   inner.router.owners.push(share);
-  handlers.shareIn = (_inner, call) => {
+  handlers.shareIn = (core, call) => {
     const c = call as Extract<Call, { kind: "shareIn" }>;
-    return Effect.try({ try: () => share.open(c.scope, c.source, c.title, c.target, c.key), catch: asCoreError });
+    return Effect.gen(function* () {
+      const opened = yield* Effect.try({ try: () => share.open(c.scope, c.source, c.title, c.target, c.key), catch: asCoreError });
+      yield* core.composers.persistDraft(opened.key);
+      return opened;
+    });
   };
   return share;
 }

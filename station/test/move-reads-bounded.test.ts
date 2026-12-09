@@ -7,6 +7,9 @@ import { test } from "node:test";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { Store } from "../src/store/store.ts";
 import { CHAT_TABLES } from "../src/store/handover.ts";
+import { routes as hubRoutes } from "../src/api/routes/hub.ts";
+import type { Request } from "../src/api/request.ts";
+import type { Tools } from "../src/api/admin.ts";
 
 const TABLES = new Set([...CHAT_TABLES, "handed_over"]);
 
@@ -74,9 +77,66 @@ test("a migration's reads go by an index and a limit, on a store with many chats
     pages.push(["sessions of a workspace", store.sessionsOfWs("other", "home", "", 2).length]);
     pages.push(["sessions of a connect", store.sessionsOfConnect("cl", 2).length]);
     pages.push(["handed", store.handedChats("", 2).length]);
+    pages.push(["visible handovers", store.handedChats("", 2, "home").length]);
     for (const [what, n] of pages) assert.ok(n <= 2, `${what}: ${n} rows for a page of 2`);
     assert.ok(seen.length >= CHAT_TABLES.length, "every read was watched");
     for (const s of [...seen]) assert.deepEqual(scans(db, s.sql, s.args), [], `a scan in: ${s.sql}`);
+  } finally {
+    store.close();
+  }
+});
+
+test("a workspace's first moved page skips 500 other workspaces' rows", async () => {
+  const store = Store.open(":memory:");
+  try {
+    const keys = Array.from({ length: 501 }, (_, i) => `k${String(i).padStart(4, "0")}`);
+    for (const [i, key] of keys.entries()) {
+      store.insertSession({ key, connect: "ember", runtime: "claude", profile: "cc", workspace: `/d/${key}`, token: key, createdAt: 1, lastActiveAt: 1, ws: i < 500 ? "B" : "A" });
+    }
+    store.handOff(keys, "peer", "A", { k0500: { thread: 7, there: 42 } });
+    assert.deepEqual(store.handedChats("", 500, "A").map((row) => [row.session, row.thread, row.there]), [["k0500", 7, 42]]);
+    const pending = "k0501";
+    store.insertSession({ key: pending, connect: "ember", runtime: "claude", profile: "cc", workspace: `/d/${pending}`, token: pending, createdAt: 1, lastActiveAt: 1, ws: "A" });
+    store.goneTo([pending], "peer", {});
+    const legacy = "k0502";
+    store.insertSession({ key: legacy, connect: "ember", runtime: "claude", profile: "cc", workspace: `/d/${legacy}`, token: legacy, createdAt: 1, lastActiveAt: 1, ws: null });
+    store.handOff([legacy], "peer", "A", {});
+
+    assert.deepEqual(store.handedChats("", 1, "A").map((row) => [row.session, row.thread, row.there]), [["k0500", 7, 42]]);
+    assert.deepEqual(store.handedChats("k0500", 500, "A").map((row) => row.session), [legacy]);
+    assert.deepEqual(store.handedChats(legacy, 500, "A"), []);
+    assert.deepEqual(store.handedChats("k0499", 500, "B").map((row) => row.session), [legacy]);
+    assert.equal(store.handedChats("", 500, null).length, 500, "an unscoped reader sees other workspaces too");
+    assert.deepEqual(store.handedChats("k0500", 500).map((row) => row.session), [pending, legacy], "recovery includes unfinished moves");
+
+    const movedRoute = hubRoutes({
+      store,
+      agents: {} as never,
+    } as unknown as Tools).find((r) => r.method === "GET" && r.pattern.test("/moved"))!;
+    const askMoved = async (after: string, limit: number, workspace: string) => {
+      const req: Request = {
+        method: "GET",
+        path: "/moved",
+        query: [["after", after], ["limit", String(limit)]],
+        headers: {},
+        body: Buffer.alloc(0),
+        lang: "en",
+        viewer: { email: "lin@example.com", sub: "u-lin", name: "Lin", role: "owner", workspace, device: "d-lin", home: true },
+      };
+      const ans = await movedRoute.handle(req, ["/moved"]);
+      assert.equal(ans.status, 200);
+      assert(Buffer.isBuffer(ans.body));
+      return JSON.parse(ans.body.toString("utf8")) as { moved: { session: string }[]; complete: boolean };
+    };
+    const fullPage = await askMoved("", 1, "A");
+    assert.deepEqual(fullPage.moved.map((row) => row.session), ["k0500"]);
+    assert.equal(fullPage.complete, false, "a full page reports complete: false so the client reads the next page");
+    const tailPage = await askMoved("k0500", 500, "A");
+    assert.deepEqual(tailPage.moved.map((row) => row.session), [legacy]);
+    assert.equal(tailPage.complete, true, "a page shorter than limit reports complete: true");
+    const emptyPage = await askMoved(legacy, 500, "A");
+    assert.deepEqual(emptyPage.moved, []);
+    assert.equal(emptyPage.complete, true, "an empty page reports complete: true");
   } finally {
     store.close();
   }

@@ -164,19 +164,30 @@ test("PUT /memory through the admin API answers each refusal with its own status
     const ok = await put(m, { path: "MEMORY.md", text: "- new\n", baseHash: sha("- old\n") });
     assert.equal(ok.status, 200);
     assert.deepEqual(ok.body, { ok: true, hash: sha("- new\n"), size: 6 });
-    assert.equal((await put(m, { path: "MEMORY.md", text: "x", baseHash: sha("- old\n") })).status, 409);
+    const stale = await put(m, { path: "MEMORY.md", text: "x", baseHash: sha("- old\n") });
+    assert.equal(stale.status, 409);
+    assert.deepEqual(stale.body, { error: "the file changed since it was read", errorCode: { key: "station.refused.memory.changed" } });
     assert.equal((await put(m, { path: "PROJECTS.jsonl", text: "x" })).status, 400);
     assert.equal((await put(m, { path: "MEMORY.md", text: "x" }, "viewer")).status, 403);
     assert.equal((await put(m, { path: "skills/none/SKILL.md", text: "x" })).status, 404);
-    assert.equal((await put(m, { path: "MEMORY.md", text: "x".repeat(FILE_MOST + 1) })).status, 413);
+    const large = await put(m, { path: "MEMORY.md", text: "x".repeat(FILE_MOST + 1) });
+    assert.equal(large.status, 413);
+    assert.deepEqual(large.body, { error: `a file of the memory is at most ${FILE_MOST} bytes`, errorCode: { key: "station.refused.memory.tooLarge", args: { most: FILE_MOST } } });
     const elsewhere = mkdtempSync(join(tmpdir(), "memory-edit-link-"));
     symlinkSync(elsewhere, join(w.a.home, "skills", "linked"));
-    assert.equal((await put(m, { path: "skills/linked/SKILL.md", text: "x" })).status, 403);
+    const linked = await put(m, { path: "skills/linked/SKILL.md", text: "x" });
+    assert.equal(linked.status, 403);
+    assert.deepEqual(linked.body.errorCode, { key: "station.refused.memory.linkedSkill" });
     rmSync(elsewhere, { recursive: true, force: true });
     mkdirSync(join(w.a.home, "skills", "own"));
     writeFileSync(join(w.a.home, "skills", "own", "SKILL.md"), "mine\n");
     chmodSync(join(w.a.home, "skills", "own", "SKILL.md"), 0o600);
-    assert.equal((await put(m, { path: "skills/own/SKILL.md", text: "x" })).status, 403);
+    const own = await put(m, { path: "skills/own/SKILL.md", text: "x" });
+    assert.equal(own.status, 403);
+    assert.deepEqual(own.body.errorCode, { key: "station.refused.memory.privateFile" });
+    // (the other refusals of the route keep text alone: the app reads `no such skill` as words)
+    const none = await put(m, { path: "skills/none/SKILL.md", text: "x" });
+    assert.deepEqual(none.body, { error: "no such skill" });
     assert.equal(readFileSync(join(w.a.home, "MEMORY.md"), "utf8"), "- new\n");
   } finally {
     await w.done();

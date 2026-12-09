@@ -1,0 +1,103 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+fn sab_setup() -> (sql_db::Db, TurnOwner, Int64, String) {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(
+    db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,model,effort) VALUES('s1','ember','s','claude','cc','/w','t1',1,1,'m','high')", []).is_ok(),
+    "seed session",
+  )
+  debug_assert(db.run("INSERT INTO threads(surface,channel,thread_ts,created_at,home) VALUES('chat','CHAT','t-1',1,'s1')", []).is_ok(), "open thread")
+  let tid = match db.first("SELECT id FROM threads WHERE thread_ts='t-1'", []) {
+    Ok(Some(r)) => match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => panic("no tid") }
+    _ => panic("missing tid")
+  }
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','ember',1)", [sql_db::int64_to_json(tid)]).is_ok(), "join")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES('turn-1','s1','message',10)", []).is_ok(), "seed turn")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,1,'message','10.000001','person','ada@example.com','please do this',10)", [sql_db::int64_to_json(tid)]).is_ok(), "person msg")
+  (db, wt_test_owner("/tmp/sab-test"), tid, "CHAT/t-1")
+}
+
+test "parity(state-about-bounded): chat_post/chat_state all_done & waiting resolve about without merged view; need_human checks latest edited question text" {
+  let cases = [
+    (true, "all_done"),
+    (false, "all_done"),
+    (false, "waiting"),
+  ]
+  for c in cases {
+    let (is_post, kind) = c
+    let (db, owner, tid, to) = sab_setup()
+    // Drop `merged` view to prove all_done and waiting never touch `merged`!
+    debug_assert(db.exec("DROP VIEW merged").is_ok(), "drop merged")
+    let make_args = fn(about_ts : String) -> base_codec::Json {
+      let fs : Array[(String, base_codec::Json)] = [("kind", base_codec::json_str(kind)), ("about", base_codec::json_str(about_ts))]
+      if kind == "all_done" {
+        fs.push(("done", base_codec::json_str("Finished the requested work")))
+      } else {
+        fs.push(("for", base_codec::json_str("The requested work")))
+        fs.push(("seconds", base_codec::json_int(60)))
+      }
+      if is_post {
+        fs.push(("to", base_codec::json_str(to)))
+        fs.push(("text", base_codec::json_str("Here is the update")))
+      }
+      base_codec::json_obj(fs)
+    }
+    let bad = base_codec::json_stringify(post_state_at(db, owner, "s1", make_args("missing"), is_post, 20L))
+    debug_assert(bad.contains("about must be the ts of a message"), "missing about rejected: " + bad)
+    let ok_res = base_codec::json_stringify(post_state_at(db, owner, "s1", make_args("10.000001"), is_post, 20L))
+    debug_assert(ok_res.contains("Posted") || ok_res.contains("Recorded state"), "valid about accepted without merged: " + ok_res)
+    let turn = match db.first("SELECT about_thread, about_n, about_ts FROM turns WHERE id='turn-1'", []) {
+      Ok(Some(r)) => r
+      _ => panic("missing turn")
+    }
+    debug_assert(int_column(turn, "about_thread") == tid && int_column(turn, "about_n") == 1L && text_column(turn, "about_ts") == "10.000001", "turn about recorded")
+    db.close()
+  }
+
+  // need_human checks the question's latest edited words (and refuses person message or whitespace-only edit)
+  for is_post in [true, false] {
+    let (db, owner, tid, to) = sab_setup()
+    let posted = base_codec::json_stringify(
+      post_state_at(db, owner, "s1", base_codec::json_obj([("to", base_codec::json_str(to)), ("text", base_codec::json_str("May I continue?"))]), true, 30L),
+    )
+    debug_assert(posted.contains("Posted"), "posted question: " + posted)
+    let q_row = match db.first("SELECT n, ts FROM entries WHERE thread=?1 AND author='s1' ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(tid)]) {
+      Ok(Some(r)) => r
+      _ => panic("missing question")
+    }
+    let q_n = int_column(q_row, "n")
+    let q_ts = text_column(q_row, "ts")
+    // Edit question text to whitespace -> need_human must refuse!
+    debug_assert(
+      db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,?2,'edit',?3,'agent','s1','   ',40)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(q_n + 1L), sql_db::int64_to_json(q_n)]).is_ok(),
+      "edit question blank",
+    )
+    let make_need = fn(about_ts : String) -> base_codec::Json {
+      let fs : Array[(String, base_codec::Json)] = [
+        ("kind", base_codec::json_str("need_human")),
+        ("need", base_codec::json_str("permission to continue")),
+        ("about", base_codec::json_str(about_ts)),
+      ]
+      if is_post {
+        fs.push(("to", base_codec::json_str(to)))
+        fs.push(("text", base_codec::json_str("Still waiting")))
+      }
+      base_codec::json_obj(fs)
+    }
+    let blank_refused = base_codec::json_stringify(post_state_at(db, owner, "s1", make_need(q_ts), is_post, 50L))
+    debug_assert(blank_refused.contains("your visible question"), "whitespace-edited question refused: " + blank_refused)
+    let person_refused = base_codec::json_stringify(post_state_at(db, owner, "s1", make_need("10.000001"), is_post, 50L))
+    debug_assert(person_refused.contains("your visible question"), "person message refused: " + person_refused)
+    // Edit question back to visible text -> accepted!
+    debug_assert(
+      db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,?2,'edit',?3,'agent','s1','May I continue?',60)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(q_n + 2L), sql_db::int64_to_json(q_n)]).is_ok(),
+      "restore question text",
+    )
+    let accepted = base_codec::json_stringify(post_state_at(db, owner, "s1", make_need(q_ts), is_post, 70L))
+    debug_assert(accepted.contains("Posted") || accepted.contains("Recorded state"), "restored question accepted: " + accepted)
+    db.close()
+  }
+}

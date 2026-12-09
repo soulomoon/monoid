@@ -48,6 +48,8 @@ const SPECS: Record<string, Spec> = {
   changelog: { fields: { tabs: { key: ["part"], item: { fields: { days: { key: ["day"], item: { fields: { entries: items("version") } } } } } } } },
   vaults: { fields: { vaults: items("id"), requests: items("id") } },
   vaultItems: { fields: { items: items("id") } },
+  // (a page of a station's plugins by id: one turned on or off is that row's patch)
+  plugins: { fields: { plugins: items("id") } },
   driveTransfers: { fields: { transfers: { key: ["station", "id"] } } },
   downloads: { fields: { downloads: items("id") } },
   // (a job's log's lines by their numbers, log-lines.ts: a line more put, the first gone dropped, the last rewritten patched)
@@ -61,6 +63,7 @@ const SPECS: Record<string, Spec> = {
   profiles: { fields: { items: items("key") } },
   // (a pool by its name: what one change of the accounts moves goes out as that pool's fields that moved)
   profilesOverview: { fields: { pools: items("title") } },
+  modelCache: { fields: { rows: items("key") } },
   // (each workspace's 待处理 by its chats: one coming, going or changing is that item alone, not the list again)
   workspaceMarks: { fields: { workspaces: { item: { fields: { items: { key: ["station", "thread", "session"] } } } } } },
   // (each bucket by its start timestamp and each station row by its address: tail-bucket updates send < 1 KB)

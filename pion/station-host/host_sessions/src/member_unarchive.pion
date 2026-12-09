@@ -5,6 +5,7 @@ import "host_runtime"
 import "host_upkeep"
 import "sql_db"
 import "station_jobs"
+import "station_sys"
 
 // Chats shown again and archived on a member's pages (api/routes/hub.ts `DELETE /sessions/:key/archive`, `POST|DELETE
 // /threads/:id/archive`; sessions/lifecycle.ts `archiveBy`, `archiveChat`): the store written on the sessions actor at
@@ -14,6 +15,73 @@ import "station_jobs"
 
 // Each session's restore by key: "" while one runs, else why the last one failed (said by the next turn, once).
 let RESTORES : Mutex[Map[String,String]] = Mutex::new(Map::new())
+// Waiters blocked on an in-flight restore for a session key (e.g. `chat_history {fetch}` across threads).
+let RESTORE_WAITERS : Mutex[Map[String,Array[Channel[Result[Unit,String]]]]] = Mutex::new(Map::new())
+// Last-known-good full `config.json` keyed by `data` dir (fail-closed on unreadable/corrupt/malformed config.json).
+let LAST_LOCAL_CONFIGS : Mutex[Map[String,base_codec::Json]] = Mutex::new(Map::new())
+
+fn settle_restore_state(key : String, result : Result[Unit,String]) -> Option[String] {
+  let left = RESTORES.lock()
+  let err_out = match result {
+    Ok(_) => { let _ = left.remove(key); None }
+    Err(e) => {
+      left.set(key,"restoring the archived workspace: " + e)
+      Some(e)
+    }
+  }
+  let wm = RESTORE_WAITERS.lock()
+  let waiters = match wm.get(key) { Some(ws) => ws; None => [] }
+  let _ = wm.remove(key)
+  RESTORE_WAITERS.unlock()
+  RESTORES.unlock()
+  for ch in waiters { let _ = ch.send(result) }
+  err_out
+}
+
+enum RestoreBarrier {
+  Ready
+  Wait(Channel[Result[Unit,String]])
+}
+
+// Checks whether a restore is currently in flight for `key` without performing any I/O under lock.
+// Matches Node `hub.ts:1982,2815` (`waitRestore`): only waits on an active restore started via
+// `begin_restore` (which holds the room lease and emits `Request::Release`), never starts a
+// lease-less restore on its own.
+fn try_enter_restore_barrier(key : String) -> RestoreBarrier {
+  let held = RESTORES.lock()
+  if held.get(key) == Some("") {
+    let ch : Channel[Result[Unit,String]] = Channel::new(1)
+    let wm = RESTORE_WAITERS.lock()
+    let ws = match wm.get(key) { Some(xs) => xs; None => [] }
+    ws.push(ch)
+    wm.set(key, ws)
+    RESTORE_WAITERS.unlock()
+    RESTORES.unlock()
+    return RestoreBarrier::Wait(ch)
+  }
+  RESTORES.unlock()
+  RestoreBarrier::Ready
+}
+
+/// Barrier ensuring any in-flight cold workspace restore finishes before
+/// `chat_history {fetch}` writes downloaded files into `<workspace>/uploads` (`hub.ts` `waitRestore`).
+fn wait_session_restore(stop : host_runtime::CancelToken, key : String, on_wait~ : Option[Channel[String]] = None) -> Result[Unit,String] {
+  if host_runtime::cancelled(stop) { return Err("station stopping") }
+  match try_enter_restore_barrier(key) {
+    Ready => Ok(())
+    Wait(ch) => {
+      match on_wait { Some(wch) => { let _ = wch.send(key) }; None => () }
+      while !host_runtime::cancelled(stop) {
+        match ch.recv_timeout(100L) {
+          Ok(Some(res)) => return res
+          Ok(None) => return Ok(())
+          Err(_) => ()
+        }
+      }
+      Err("station stopping")
+    }
+  }
+}
 
 // A restore of `key`'s files begun unless one runs: on a thread of the sessions actor's scope, once it holds the
 // session's room (whoever holds it now, a maintenance pass packing it, a command in it, let go first), told back to
@@ -28,38 +96,59 @@ fn begin_restore(w : World, s : Scope, owner : TurnOwner, key : String) -> Unit 
   let stop = owner.stop
   let box = owner.box
   spawn(s,fn() -> Unit {
-    let mut leased = rooms.start(key,true)
+    let mut leased = rooms.start_restore(key)
     while !leased && !host_runtime::cancelled(stop) {
       // timer: a room held by another (maintenance, a command) has no wake of its own for this thread
       let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
       match opened { Ok(r) => { let _ = r.wait(w,100); r.close(w) }; Err(_) => break }
-      leased = rooms.start(key,true)
+      leased = rooms.start_restore(key)
     }
     let result = if leased { host_upkeep::restore_session(w,stop,data,key) } else { Err("station stopping") }
-    let left = RESTORES.lock()
-    match result {
-      Ok(_) => { let _ = left.remove(key) }
-      Err(e) => {
-        io_eprintln(w,"an archived session's files not restored: " + key + ": " + e)
-        left.set(key,"restoring the archived workspace: " + e)
-      }
+    match settle_restore_state(key, result) {
+      Some(e) => io_eprintln(w,"an archived session's files not restored: " + key + ": " + e)
+      None => ()
     }
-    RESTORES.unlock()
     if leased { if box.send(Request::Release(key)) { wake() } else { rooms.end(key) } }
   })
 }
 
-// Whether a turn of session `row` waits for its files (hub.ts `archiveIsCold`, `restoreArchive`): None, it goes on;
-// Some(""), it waits for the restore begun or running, handed its input again as that ends; Some(why), the restore
-// failed and the turn fails with why (once: the next input tries again).
-fn files_wait(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_codec::Json]) -> Option[String] {
-  if !(sql_db::row_val(row,"archived_at") is Null) { return None }
-  let room = match host_upkeep::session_room(owner.data,text_column(row,"workspace")) { Some(r) => r; None => return None }
-  if !host_upkeep::room_cold(room) { return None }
+// Starts a cold-workspace restore if needed WITHOUT consuming any stored restore failure.
+// Returns `true` when a restore is now in flight (caller should skip starting a turn yet),
+// `false` when not cold or a prior failure is waiting to be consumed once all pre-turn gates pass.
+fn files_kick(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_codec::Json]) -> Bool {
+  if !(sql_db::row_val(row,"archived_at") is Null) { return false }
+  let away = !(sql_db::row_val(row,"cloud_evicted_at") is Null)
+  if !away {
+    let room = match host_upkeep::session_room(owner.data,text_column(row,"workspace")) { Some(r) => r; None => return false }
+    if !host_upkeep::room_cold(room) { return false }
+  }
   let key = text_column(row,"key")
   let held = RESTORES.lock()
   let state = held.get(key)
-  match state { Some(e) if e != "" => { let _ = held.remove(key) }; _ => () }
+  RESTORES.unlock()
+  match state {
+    Some("") => true
+    Some(_) => false
+    None => { begin_restore(w,s,owner,key); true }
+  }
+}
+
+// Whether a turn of session `row` waits for its files (hub.ts `archiveIsCold`, `restoreArchive`): None, it goes on;
+// Some(""), it waits for the restore begun or running, handed its input again as that ends; Some(why), the restore
+// failed and the turn fails with why (consumed only once `startTurnFor` is actually written via
+// `consume_restore_error`, so any deferral — rooms/tiers/auth/CMFT — never drops the failure).
+fn files_wait(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_codec::Json]) -> Option[String] {
+  if !(sql_db::row_val(row,"archived_at") is Null) { return None }
+  // (its transcripts in its cloud archive wait as a cold room does: `restore_session` brings them back first, hub.ts
+  // `restoreArchive` with `cloudHere`)
+  let away = !(sql_db::row_val(row,"cloud_evicted_at") is Null)
+  if !away {
+    let room = match host_upkeep::session_room(owner.data,text_column(row,"workspace")) { Some(r) => r; None => return None }
+    if !host_upkeep::room_cold(room) { return None }
+  }
+  let key = text_column(row,"key")
+  let held = RESTORES.lock()
+  let state = held.get(key)
   RESTORES.unlock()
   match state {
     Some("") => Some("")
@@ -68,25 +157,145 @@ fn files_wait(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
   }
 }
 
+fn consume_restore_error(key : String) -> Unit {
+  let held = RESTORES.lock()
+  match held.get(key) { Some(e) if e != "" => { let _ = held.remove(key) }; _ => () }
+  RESTORES.unlock()
+}
+
+fn validate_local_connects_config(j : base_codec::Json) -> Result[base_codec::Json, String] {
+  if !(j is Obj(_)) { return Err("invalid config.json: root must be an object") }
+  match base_codec::json_get(j, "connects") {
+    None => Ok(j)
+    Some(Arr(xs)) => {
+      for x in xs {
+        if !(x is Obj(_)) || field(x, "id") == "" {
+          return Err("invalid config.json: connects entry must be an object with id")
+        }
+      }
+      Ok(j)
+    }
+    _ => Err("invalid config.json: connects must be an array")
+  }
+}
+
+// Fail-closed reader for local connect configuration: distinguishes ENOENT from read/stat errors,
+// validates config.json structure (top-level object + array `connects` of `{id}` objects when present;
+// explicit `null` is rejected), preserves the complete last-known-good config (including auto/bind/account
+// constraints) on transient read/parse errors, and refuses inbound when no valid config can be recovered.
+fn read_local_connect_config(_w : Option[World], data : String, connect_id : String) -> Result[(base_codec::Json, base_codec::Json), String] {
+  let path = data + "/config.json"
+  let parsed : Result[Option[base_codec::Json], String] = match station_sys::read_file_strict(path) {
+    Err(station_sys::StrictReadErr::NotFound) => Ok(None)
+    Err(station_sys::StrictReadErr::PermissionDenied) => Err("config.json permission denied")
+    Err(station_sys::StrictReadErr::TooLarge) => Err("config.json too large")
+    Err(station_sys::StrictReadErr::Other) => Err("config.json read error")
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(j) => match validate_local_connects_config(j) { Ok(v) => Ok(Some(v)); Err(e) => Err(e) }
+      Err(e) => Err("invalid config.json: " + e)
+    }
+  }
+  match parsed {
+    Ok(None) => {
+      let cache = LAST_LOCAL_CONFIGS.lock()
+      let _ = cache.remove(data)
+      LAST_LOCAL_CONFIGS.unlock()
+      Ok((base_codec::json_null(), base_codec::json_null()))
+    }
+    Ok(Some(cfg)) => {
+      let cache = LAST_LOCAL_CONFIGS.lock()
+      cache.set(data, cfg)
+      LAST_LOCAL_CONFIGS.unlock()
+      Ok((cfg, local_connect_desc(cfg, connect_id)))
+    }
+    Err(e) => {
+      let cache = LAST_LOCAL_CONFIGS.lock()
+      let prev = cache.get(data)
+      LAST_LOCAL_CONFIGS.unlock()
+      match prev {
+        Some(cfg) => Ok((cfg, local_connect_desc(cfg, connect_id)))
+        None => Err(e)
+      }
+    }
+  }
+}
+
+fn refuse_connect_inbound(w : Option[World], ack : Option[Channel[Bool]], connect_id : String, err : String) -> Bool {
+  match w {
+    Some(world) => io_eprintln(world, "connect inbound refused (" + connect_id + "): " + err)
+    None => ()
+  }
+  match ack {
+    Some(ch) => { let _ = ch.send(false) }
+    None => ()
+  }
+  false
+}
+
 fn thread_ids_json(ids : Array[Int64]) -> Array[base_codec::Json] {
   let out : Array[base_codec::Json] = []
   for id in ids { out.push(base_codec::json_obj([("type",base_codec::json_str("thread")),("id",sql_db::int64_to_json(id))])) }
   out
 }
 
+fn archive_change_rows(threads : Array[Int64], sessions : Array[String], leaders : Array[String]) -> Array[base_codec::Json] {
+  let out = thread_ids_json(threads)
+  let seen : Map[String, Bool] = Map::new()
+  for k in sessions {
+    if k != "" && !seen.contains(k) {
+      seen.set(k, true)
+      out.push(base_codec::json_obj([("type",base_codec::json_str("session")),("key",base_codec::json_str(k))]))
+    }
+  }
+  for l in leaders {
+    if l != "" && !seen.contains(l) {
+      seen.set(l, true)
+      out.push(base_codec::json_obj([("type",base_codec::json_str("session")),("key",base_codec::json_str(l))]))
+    }
+  }
+  out
+}
+
+// Whether an unarchived session has cold-storage artifacts, a current runtime transcript to unpack, or an in-flight
+// room hold that needs background restore. Warm sessions that were never packed and have no runtime transcript skip
+// spawning `begin_restore` so they do not acquire a transient restore lease that races with immediate follow-up
+// operations (such as `DELETE /sessions/:key`).
+fn session_needs_restore(db : sql_db::Db, owner : TurnOwner, key : String) -> Bool {
+  if owner.rooms.held(key) { return true }
+  if station_sys::lstat_raw(owner.data + "/archive/transcripts/" + key + ".jsonl.zst").is_some() { return true }
+  let row = match db.first("SELECT workspace, runtime_session_id FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    _ => return true
+  }
+  if text_column(row,"runtime_session_id") != "" { return true }
+  match host_upkeep::session_room(owner.data,text_column(row,"workspace")) {
+    Some(room) => host_upkeep::room_cold(room)
+    None => false
+  }
+}
+
 // A session shown again by hand (lifecycle.ts `archiveBy(key, false)`): the store at once, its conversation's chats told
-// changed to the streams, each member's files brought back (a failure before said again, cleared: asked anew).
-fn show_again(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, events : MemberEvents, key : String) -> Result[Unit,String] {
-  let shown = match host_upkeep::show_session(db,key,clock_now_ms(w)) { Ok(v) => v; Err(e) => return Err(e.message) }
+// changed to the streams, returning the conversation members that need background file restoration (any prior restore
+// error cleared: asked anew).
+fn show_again_at(db : sql_db::Db, owner : TurnOwner, events : MemberEvents, key : String, now : Int64) -> Result[Array[String],String] {
+  let shown = match host_upkeep::show_session(db,key,now) { Ok(v) => v; Err(e) => return Err(e.message) }
   for k in shown.sessions { told_session(owner,k) }
   for k in shown.leaders { told_session(owner,k) }
-  events.changed(thread_ids_json(shown.threads))
+  events.changed(archive_change_rows(shown.threads,shown.sessions,shown.leaders))
+  let to_restore : Array[String] = []
   for m in host_upkeep::conversation_members(db,key) {
+    owner.rooms.cancel_pack(m)
     let held = RESTORES.lock()
     match held.get(m) { Some(e) if e != "" => { let _ = held.remove(m) }; _ => () }
     RESTORES.unlock()
-    begin_restore(w,s,owner,m)
+    if session_needs_restore(db,owner,m) { to_restore.push(m) }
   }
+  Ok(to_restore)
+}
+
+fn show_again(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, events : MemberEvents, key : String) -> Result[Unit,String] {
+  let to_restore = show_again_at(db,owner,events,key,clock_now_ms(w))?
+  for m in to_restore { begin_restore(w,s,owner,m) }
   Ok(())
 }
 
@@ -94,7 +303,7 @@ fn show_again(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, events :
 fn member_show_session(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, events : MemberEvents, lang : String, key : String) -> host_http::Reply {
   match db.first("SELECT 1 AS x FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
     Ok(Some(_)) => ()
-    Ok(None) => return said(404,"unknown session " + key)
+    Ok(None) => return coded(404,"unknown session " + key,"station.refused.chat.gone")
     Err(e) => return said(500,e.message)
   }
   match show_again(w,s,db,owner,events,key) { Err(e) => return said(500,e); Ok(_) => () }
@@ -105,10 +314,10 @@ fn member_show_session(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner,
 // its own goes alone, its sessions staying as they are, but one shown again with none of them shown brings them back
 // first (lists show a chat through a session that is shown). Answered with the chat as `GET /threads/:id` has it.
 fn member_archive_thread(w : World, s : Scope, db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, events : MemberEvents, viewer : host_mesh::Viewer, lang : String, raw : String, archived : Bool) -> host_http::Reply {
-  let id = match thread_number(raw) { Some(n) => n; None => return said(404,"unknown thread " + raw) }
+  let id = match thread_number(raw) { Some(n) => n; None => return coded(404,"unknown thread " + raw,"station.refused.chat.gone") }
   let row = match db.first("SELECT surface, home FROM threads WHERE id=?1",[sql_db::int64_to_json(id)]) {
     Ok(Some(r)) => r
-    Ok(None) => return said(404,"unknown thread " + raw)
+    Ok(None) => return coded(404,"unknown thread " + raw,"station.refused.chat.gone")
     Err(e) => return said(500,e.message)
   }
   if text_column(row,"surface") != "chat" { return said(400,"no still.fail chat " + id.to_string()) }

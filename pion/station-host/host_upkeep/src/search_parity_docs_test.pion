@@ -1,0 +1,463 @@
+// Track Phase2-Search: ReadingStepper chat-only and message-edits-bounded parity tests with real SQLite metrics.
+// Covers:
+// - station/test/search-chat-only.test.ts
+// - station/test/search-message-edits-bounded.test.ts
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_search"
+import "host_native"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "station_sys"
+import "upkeep_routes_wire"
+
+fn spd_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("spd_open_mem: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(station_store::install_session_list_index(db).is_ok(), "install_session_list_index")
+  db
+}
+
+fn spd_tmp(tag : String) -> String {
+  let dir = "/tmp/sf-spd-" + tag + "-" + station_sys::proc_ppid().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn spd_plan(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN QUERY PLAN failed: " + e.message + " for " + sql)
+  }
+  let parts : Array[String] = []
+  for r in rows {
+    match r.get("detail") {
+      Some(Str(s)) => parts.push(s)
+      _ => ()
+    }
+  }
+  parts.join(" | ")
+}
+
+fn spd_add_session(db : sql_db::Db, key : String, ws : Option[String], title : Option[String] = None, model : Option[String] = None, archived : Bool = false) -> Unit {
+  let ws_j = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+  let title_j = match title { Some(t) => base_codec::json_str(t); None => base_codec::json_null() }
+  let model_j = match model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }
+  let arch_j = if archived { base_codec::json_int(1) } else { base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,model,created_at,last_active_at,archived_at,ws) VALUES(?1,'ember','thread','claude','cc','/work',?1,?2,?3,1,1,?4,?5)",
+      [base_codec::json_str(key), title_j, model_j, arch_j, ws_j],
+    ).is_ok(),
+    "insert session " + key,
+  )
+}
+
+fn spd_run_reading(db : sql_db::Db, dir : String, kinds : Option[Array[String]], asker : builders_search::Asker, archived : Bool, words : Array[String], limit : Int, offset : Int) -> Array[base_codec::Json] {
+  let client = builders_core::ShellClient::new()
+  let stepper = builders_search::ReadingStepper::new(dir, "/", kinds, asker, archived, words, limit, offset)
+  for _ in 0..<2000 {
+    match stepper.step(db, client) {
+      builders_search::ReadStepResult::Finished => break
+      builders_search::ReadStepResult::Yielded => ()
+      builders_search::ReadStepResult::Failed(e) => panic("ReadingStepper failed: " + e)
+    }
+  }
+  let out : Array[base_codec::Json] = []
+  for raw in stepper.pages.result_raw() {
+    match base_codec::json_parse(raw) {
+      Ok(j) => out.push(j)
+      Err(e) => panic("parse group: " + e)
+    }
+  }
+  out
+}
+
+fn spd_hit_field(groups : Array[base_codec::Json], key : String) -> Array[String] {
+  let out : Array[String] = []
+  for g in groups {
+    match base_codec::json_get(g, "hits") {
+      Some(Arr(hs)) => {
+        for h in hs {
+          match base_codec::json_get(h, key) {
+            Some(Str(s)) => out.push(s)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn spd_groups_json(groups : Array[base_codec::Json]) -> String {
+  base_codec::json_stringify(base_codec::json_arr(groups))
+}
+
+fn spd_audit_session_list(db : sql_db::Db) -> Unit {
+  for _ in 0..<64 {
+    match builders_index::session_list_step(db, limit=64) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(_) => panic("session_list_step failed")
+    }
+  }
+  let mut done = false
+  for _ in 0..<64 {
+    match builders_index::session_list_audit(db, limit=64) {
+      Ok(true) => { done = true; break }
+      Ok(false) => ()
+      Err(_) => panic("session_list_audit failed")
+    }
+  }
+  debug_assert(done, "session_list_audit did not finish")
+}
+
+test "parity(search-chat-only): EXPLAIN QUERY PLAN, zero message/body reads, timestamp-only parity across queries/archived/offset, and 128-chat first-yield bound" {
+  let dir = spd_tmp("chat-only")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = spd_open_mem()
+  spd_add_session(db, "other", Some("W"), model=Some("shared-claude"), archived=true)
+  spd_add_session(db, "wanted", Some("W"), title=Some("details about the report"), model=Some("shared-claude"))
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,auto_title,created_at,home) VALUES(1,'chat','ember','other','Unrelated',1,'other'),(2,'chat','ember','wanted','Needle report',1,'wanted')").is_ok(), "threads")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'other','ember',1),(2,'wanted','ember',1)").is_ok(), "members")
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<513 {
+          let at = if i == 3 { 999999 } else { i }
+          let letter = if i == 3 { base_codec::json_str("{\"way\":\"in\",\"title\":\"old\",\"link\":null}") } else { base_codec::json_null() }
+          let _ = t.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,letter) VALUES(1,?1,?2,'message','person','a@x',?3,?4,?5)", [base_codec::json_int(i), base_codec::json_str(i.to_string()), base_codec::json_str("unrelated " + i.to_string()), base_codec::json_int(at), letter])?
+        }
+        let _ = t.run("INSERT INTO entries(thread,n,ts,kind,target,author_kind,author,text,at) VALUES(1,513,'e0','edit',0,'person','a@x','edited later',2000000)", [])?
+        let _ = t.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(2,1,'1','message','person','a@x','the report',10)", [])?
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed entries",
+  )
+
+  // 1. EXPLAIN QUERY PLAN on production SEARCH_NEXT_MESSAGE_TIMES.
+  let plan = spd_plan(db, builders_search::search_next_message_times_sql(), [base_codec::json_int(1), base_codec::json_int(256), base_codec::json_int(513), base_codec::json_int(256)])
+  debug_assert(plan.contains("SEARCH entries USING INDEX sqlite_autoindex_entries_1 (thread=? AND n=?)"), "pk plan: " + plan)
+  debug_assert(plan.contains("SEARCH entries USING COVERING INDEX entries_said"), "said plan: " + plan)
+  debug_assert(plan.contains("SEARCH entries USING INDEX entries_letters"), "letters plan: " + plan)
+  debug_assert(!plan.contains("USE TEMP B-TREE FOR ORDER BY"), "no temp b-tree: " + plan)
+
+  // 2. Real SQLite observer: nonmatching chat reads 0 entry/merged rows; matching chat reads 0 merged body rows.
+  let asker = builders_search::Asker::{ workspace: "W", home: false, scopes: ["write"] }
+  let other_entry_rows = [0]
+  let wanted_body_rows = [0]
+  let wanted_time_rows = [0]
+  db.set_query_observer(
+    Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+      if sql.contains("FROM entries") || sql.contains("FROM merged") || sql.contains("FROM legacy_said") {
+        let tid = if params.length() > 0 {
+          match params[0] { Num(n, _) => n.to_int(); _ => -1 }
+        } else { -1 }
+        if tid == 1 { other_entry_rows[0] = other_entry_rows[0] + rows }
+        if tid == 2 && sql.contains("FROM merged") { wanted_body_rows[0] = wanted_body_rows[0] + rows }
+        if tid == 2 && sql.contains("SELECT n, at FROM entries") { wanted_time_rows[0] = wanted_time_rows[0] + rows }
+      }
+    }),
+  )
+  let needle_only = spd_run_reading(db, dir, Some(["chat"]), asker, false, builders_search::terms("needle"), 10, 0)
+  db.set_query_observer(None)
+  let needle_keys = spd_hit_field(needle_only, "key")
+  debug_assert(needle_keys.length() == 1 && needle_keys[0] == "c:2", "needle finds c:2")
+  debug_assert(other_entry_rows[0] == 0, "nonmatching chat must read 0 message rows, got " + other_entry_rows[0].to_string())
+  debug_assert(wanted_body_rows[0] == 0, "matching chat must read 0 merged body rows, got " + wanted_body_rows[0].to_string())
+  debug_assert(wanted_time_rows[0] == 1, "matching chat reads timestamp row, got " + wanted_time_rows[0].to_string())
+
+  // 3. Timestamp-only preserves letter at=999999 (ignoring later edit at=2000000) and matches full scan across queries/archived/offset.
+  let unrelated_only = spd_run_reading(db, dir, Some(["chat"]), asker, false, builders_search::terms("unrelated"), 10, 0)
+  debug_assert(spd_groups_json(unrelated_only).contains("\"at\":999999"), "other preserves at=999999: " + spd_groups_json(unrelated_only))
+
+  for q in ["Needle", "needle details", "claude", "unrelated", "absent"] {
+    let words = builders_search::terms(q)
+    for archived in [false, true] {
+      for offset in [0, 1] {
+        let chat_only = spd_run_reading(db, dir, Some(["chat"]), asker, archived, words, 1, offset)
+        let full = spd_run_reading(db, dir, None, asker, archived, words, 1, offset)
+        let full_chat : Array[base_codec::Json] = []
+        for g in full {
+          match base_codec::json_get(g, "kind") {
+            Some(Str("chat")) => full_chat.push(g)
+            _ => ()
+          }
+        }
+        debug_assert(spd_groups_json(chat_only) == spd_groups_json(full_chat), "chat-only parity mismatch for " + q)
+        let mixed = spd_run_reading(db, dir, Some(["chat", "message"]), asker, archived, words, 1, offset)
+        let full_mixed : Array[base_codec::Json] = []
+        for g in full {
+          match base_codec::json_get(g, "kind") {
+            Some(Str("chat")) | Some(Str("message")) => full_mixed.push(g)
+            _ => ()
+          }
+        }
+        debug_assert(spd_groups_json(mixed) == spd_groups_json(full_mixed), "mixed chat/message parity mismatch for " + q)
+      }
+    }
+  }
+
+  // 4. End-to-end run_local_search_with kinds=["chat"].
+  host_native::release_shell()
+  let stop = host_runtime::CancelToken::new()
+  let viewer = UpkeepViewer::{ workspace: "W", home: false, scopes: ImmArray::from_array(["write"]), email: "lin@example.com", lang: "en", manage: false }
+  let raw_res = match run_local_search_with(
+    db, dir, stop, viewer, "{\"query\":\"Needle details\",\"kinds\":[\"chat\"]}",
+    fn(_p : String) -> Result[String, String] { Err("enoent") },
+    fn(_v : UpkeepViewer, _ws : Array[String], _l : Int, _t : host_runtime::CancelToken, _d : Int64) -> Result[Option[base_codec::Json], String] { Ok(None) },
+    fn(_m : String) -> Unit { () },
+  ) {
+    Ok(s) => s
+    Err(e) => panic("run_local_search_with failed: " + e)
+  }
+  debug_assert(raw_res.contains("\"key\":\"c:2\""), "run_local_search_with finds c:2: " + raw_res)
+  db.close()
+
+  // 5. Chat-only search visits at most 128 distinct chats BEFORE its very first yield (P2).
+  debug_assert(host_native::acquire_shell(dir), "re-acquire_shell")
+  let db2 = spd_open_mem()
+  debug_assert(
+    db2.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<260 {
+          let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'ember','CHAT',?2,1)", [base_codec::json_int(i + 1), base_codec::json_str("chat-" + i.to_string())])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 260 threads",
+  )
+  let visited_before_first_yield : Map[Int, Bool] = Map::new()
+  db2.set_query_observer(
+    Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+      if sql == "SELECT * FROM threads WHERE id = ?" && params.length() > 0 {
+        match params[0] { Num(n, _) => visited_before_first_yield.set(n.to_int(), true); _ => () }
+      }
+    }),
+  )
+  let client = builders_core::ShellClient::new()
+  let home_asker = builders_search::Asker::{ workspace: "home", home: true, scopes: ["write"] }
+  let step260 = builders_search::ReadingStepper::new(dir, "/", Some(["chat"]), home_asker, false, builders_search::terms("needle"), 10, 0)
+  match step260.step(db2, client) {
+    builders_search::ReadStepResult::Yielded => ()
+    _ => panic("expected first yield before scanning all 260 chats")
+  }
+  db2.set_query_observer(None)
+  debug_assert(visited_before_first_yield.length() > 0 && visited_before_first_yield.length() <= 128, "visited " + visited_before_first_yield.length().to_string() + " chats before first yield (limit 128)")
+  db2.close()
+  host_native::release_shell()
+}
+
+test "parity(search-message-edits-bounded): real SQLite VM-step edit non-traversal, dual-index short/long bound, and full-column merged equivalence" {
+  let dir = spd_tmp("msg-edits")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = spd_open_mem()
+  let home = builders_search::Asker::{ workspace: "W", home: true, scopes: [] }
+
+  // 1. Thread 1: 1 message + 40 edits vs +360 edits (400 total).
+  //    Measure REAL SQLite VM steps on production ReadingStepper: must NOT grow with edit count!
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','search-edits',1)").is_ok(), "t1")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,1,'message',NULL,'person','viewer','original',1)").is_ok(), "m1")
+  let add_edits = fn(tid : Int, from_n : Int, to_n : Int) -> Unit {
+    debug_assert(
+      db.tx_err(
+        fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          for n in from_n..<(to_n + 1) {
+            let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,?2,'edit',1,'person','viewer',?3,?2)", [base_codec::json_int(tid), base_codec::json_int(n), base_codec::json_str("edited-" + n.to_string())])?
+          }
+          Ok(())
+        },
+        fn(e) { e },
+      ).is_ok(),
+      "add edits",
+    )
+  }
+  let measure_msg_vm = fn(word : String) -> (String, Int) {
+    let vm_total = [0]
+    db.set_query_observer(
+      Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+        if sql.contains("FROM merged") { vm_total[0] = vm_total[0] + vm }
+      }),
+    )
+    let gs = spd_run_reading(db, dir, Some(["message"]), home, false, builders_search::terms(word), 10, 0)
+    db.set_query_observer(None)
+    (spd_groups_json(gs), vm_total[0])
+  }
+  add_edits(1, 2, 41)
+  let (j41, vm41) = measure_msg_vm("edited-41")
+  debug_assert(j41.contains("edited-41") && vm41 > 0, "edited-41 found with observed VM steps")
+  add_edits(1, 42, 401)
+  let (j401, vm401) = measure_msg_vm("edited-401")
+  debug_assert(j401.contains("edited-401"), "edited-401 found")
+  debug_assert(vm401 <= vm41 + 30, "message search VM steps grew across 360 added edits: before=" + vm41.to_string() + " after=" + vm401.to_string())
+
+  // 2. Thread 2: 256 messages + 40 edits + 1 message (n=297) + 360 edits -> next batch VM steps stay bounded!
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'ember','CHAT','search-edits-batches',1)").is_ok(), "t2")
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 1..<257 {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(2,?1,'message',NULL,'person','viewer',?2,?1)", [base_codec::json_int(n), base_codec::json_str("message-" + n.to_string())])?
+        }
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(2,297,'message',NULL,'person','viewer','next batch',297)", [])?
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 257 messages",
+  )
+  add_edits(2, 257, 296)
+  let (jb1, vm_b1) = measure_msg_vm("next batch")
+  debug_assert(jb1.contains("\"key\":\"m:2:297\""), "next batch found before 360 edits")
+  add_edits(2, 298, 657)
+  let (jb2, vm_b2) = measure_msg_vm("next batch")
+  debug_assert(jb2.contains("\"key\":\"m:2:297\""), "next batch found after 360 edits")
+  debug_assert(vm_b2 <= vm_b1 + 60, "batch VM steps grew across 360 intervening edits: before=" + vm_b1.to_string() + " after=" + vm_b2.to_string())
+  let (je657, _) = measure_msg_vm("edited-657")
+  debug_assert(je657.contains("\"key\":\"m:2:1\""), "first message edited to 657 found")
+
+  // 3. Exhaustive full-column equivalence of SEARCH_FIRST_MESSAGES & SEARCH_NEXT_MESSAGES vs merged view.
+  let db3 = spd_open_mem()
+  debug_assert(db3.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','bounds',1),(2,'ember','CHAT','other',1)").is_ok(), "t3")
+  let letter = "{\"way\":\"in\",\"title\":\"old\",\"link\":null}"
+  debug_assert(db3.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(2,2,'message',NULL,'person','viewer','other',1,NULL),(1,-2,'message',NULL,'person','viewer','earliest',60,NULL),(1,1,'message',NULL,'person','viewer','first',40,NULL),(1,2,'message',NULL,'person','viewer','old letter',30,?1),(1,3,'edit',1,'person','viewer','first edited',50,NULL),(1,4,'message',NULL,'person','viewer','third',20,NULL),(1,5,'edit',2,'person','viewer','letter edited',70,?1),(1,6,'message',NULL,'person','viewer','last letter',10,?1),(1,7,'edit',4,'person','viewer','third edited after bound',80,NULL)", [base_codec::json_str(letter)]).is_ok(), "seed bounds")
+
+  let first_sql = builders_search::search_first_messages_sql()
+  let next_sql = builders_search::search_next_messages_sql()
+  let old_first = "SELECT n, author_kind, author, text, attachments, agent_identity, created_at FROM merged WHERE thread = ?1 AND n <= ?2 ORDER BY n LIMIT ?3"
+  let old_next = "SELECT n, author_kind, author, text, attachments, agent_identity, created_at FROM merged WHERE thread = ?1 AND n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
+
+  for pl in [
+    spd_plan(db3, first_sql, [base_codec::json_int(1), base_codec::json_int(8), base_codec::json_int(3)]),
+    spd_plan(db3, next_sql, [base_codec::json_int(1), base_codec::json_int(1), base_codec::json_int(8), base_codec::json_int(3)]),
+  ] {
+    debug_assert(pl.contains("entries_said") && pl.contains("entries_letters") && !pl.contains("USE TEMP B-TREE FOR ORDER BY"), "dual-index plan: " + pl)
+  }
+
+  let rows_sig = fn(sql : String, params : Array[base_codec::Json]) -> String {
+    let rs = match db3.all(sql, params) { Ok(r) => r; Err(e) => panic("query failed: " + e.message) }
+    let out : Array[String] = []
+    for r in rs {
+      let cols = ["n", "author_kind", "author", "text", "attachments", "agent_identity", "created_at"]
+      let parts : Array[String] = []
+      for c in cols {
+        parts.push(match r.get(c) { Some(v) => base_codec::json_stringify(v); None => "null" })
+      }
+      out.push(parts.join("|"))
+    }
+    out.join("\n")
+  }
+  let check_matrix = fn(tag : String) -> Unit {
+    for end_n in [-3, -2, 0, 1, 2, 4, 6, 7, 8] {
+      for lim in [0, 1, 3, 10] {
+        debug_assert(rows_sig(first_sql, [base_codec::json_int(1), base_codec::json_int(end_n), base_codec::json_int(lim)]) == rows_sig(old_first, [base_codec::json_int(1), base_codec::json_int(end_n), base_codec::json_int(lim)]), tag + " first")
+        for after_n in [-3, -2, 0, 1, 2, 4, 6, 7, 8] {
+          debug_assert(rows_sig(next_sql, [base_codec::json_int(1), base_codec::json_int(after_n), base_codec::json_int(end_n), base_codec::json_int(lim)]) == rows_sig(old_next, [base_codec::json_int(1), base_codec::json_int(after_n), base_codec::json_int(end_n), base_codec::json_int(lim)]), tag + " next")
+        }
+      }
+    }
+  }
+  check_matrix("indexed")
+  debug_assert(db3.exec("DROP INDEX entries_letters").is_ok(), "drop entries_letters")
+  check_matrix("no-letters-index")
+  debug_assert(db3.exec("DELETE FROM entries WHERE thread = 1 AND n = 6").is_ok(), "del n=6")
+  check_matrix("after-delete")
+  db3.close()
+
+  // 4. Dual-index merge stop: short thread (40 msgs) vs long thread (400 msgs), limit=3 -> VM steps do NOT scale with thread length!
+  let db4 = spd_open_mem()
+  debug_assert(db4.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','short',1),(2,'ember','CHAT','long',1)").is_ok(), "t4")
+  debug_assert(
+    db4.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 1..<401 {
+          let l = if n % 9 == 0 { base_codec::json_str(letter) } else { base_codec::json_null() }
+          if n <= 40 {
+            let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,letter) VALUES(1,?1,'message','person','viewer','words',?1,?2)", [base_codec::json_int(n), l])?
+          }
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,letter) VALUES(2,?1,'message','person','viewer','words',?1,?2)", [base_codec::json_int(n), l])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed short+long",
+  )
+  let measure_batch = fn(sql : String, params : Array[base_codec::Json]) -> (Int, Int) {
+    let vm_out = [0]
+    db4.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { vm_out[0] = vm }))
+    let rs = match db4.all(sql, params) { Ok(r) => r; Err(e) => panic(e.message) }
+    db4.set_query_observer(None)
+    (rs.length(), vm_out[0])
+  }
+  let (n_s1, vm_s1) = measure_batch(first_sql, [base_codec::json_int(1), base_codec::json_int(40), base_codec::json_int(3)])
+  let (n_l1, vm_l1) = measure_batch(first_sql, [base_codec::json_int(2), base_codec::json_int(400), base_codec::json_int(3)])
+  debug_assert(n_s1 == 3 && n_l1 == 3 && vm_l1 <= vm_s1 + 30, "first batch dual-index merge must stop after limit=3: short=" + vm_s1.to_string() + " long=" + vm_l1.to_string())
+  let (n_s2, vm_s2) = measure_batch(next_sql, [base_codec::json_int(1), base_codec::json_int(20), base_codec::json_int(40), base_codec::json_int(3)])
+  let (n_l2, vm_l2) = measure_batch(next_sql, [base_codec::json_int(2), base_codec::json_int(20), base_codec::json_int(400), base_codec::json_int(3)])
+  debug_assert(n_s2 == 3 && n_l2 == 3 && vm_l2 <= vm_s2 + 30, "next batch dual-index merge must stop after limit=3: short=" + vm_s2.to_string() + " long=" + vm_l2.to_string())
+
+  // 5. Verify Db::set_query_observer zeroes pre-observer cached statement VM steps across all/all_rows/all_ordered
+  //    using 3 distinct SQL strings (distinct prepared-statement cache entries) and preserves Db::run changes().
+  let warm_sql_all = "SELECT n AS n_all FROM entries WHERE thread = ?1 LIMIT 1"
+  let warm_sql_rows = "SELECT n AS n_rows FROM entries WHERE thread = ?1 LIMIT 1"
+  let warm_sql_ord = "SELECT n AS n_ord FROM entries WHERE thread = ?1 LIMIT 1"
+  for _ in 0..<10 {
+    debug_assert(db4.all(warm_sql_all, [base_codec::json_int(1)]).is_ok(), "warm all")
+    debug_assert(db4.all_rows(warm_sql_rows, [base_codec::json_int(1)]).is_ok(), "warm all_rows")
+    debug_assert(db4.all_ordered(warm_sql_ord, [base_codec::json_int(1)]).is_ok(), "warm all_ordered")
+  }
+  let warm_all : Array[Int] = []
+  db4.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { warm_all.push(vm) }))
+  debug_assert(db4.all(warm_sql_all, [base_codec::json_int(1)]).is_ok(), "obs all 1")
+  debug_assert(db4.all(warm_sql_all, [base_codec::json_int(1)]).is_ok(), "obs all 2")
+  db4.set_query_observer(None)
+  debug_assert(warm_all.length() == 2 && warm_all[0] > 0 && warm_all[0] == warm_all[1], "all observer must pre-reset VM steps: got " + warm_all[0].to_string() + " vs " + warm_all[1].to_string())
+
+  let warm_rows : Array[Int] = []
+  db4.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { warm_rows.push(vm) }))
+  debug_assert(db4.all_rows(warm_sql_rows, [base_codec::json_int(1)]).is_ok(), "obs all_rows 1")
+  debug_assert(db4.all_rows(warm_sql_rows, [base_codec::json_int(1)]).is_ok(), "obs all_rows 2")
+  db4.set_query_observer(None)
+  debug_assert(warm_rows.length() == 2 && warm_rows[0] > 0 && warm_rows[0] == warm_rows[1], "all_rows observer must pre-reset VM steps: got " + warm_rows[0].to_string() + " vs " + warm_rows[1].to_string())
+
+  let warm_ord : Array[Int] = []
+  db4.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { warm_ord.push(vm) }))
+  debug_assert(db4.all_ordered(warm_sql_ord, [base_codec::json_int(1)]).is_ok(), "obs all_ordered 1")
+  debug_assert(db4.all_ordered(warm_sql_ord, [base_codec::json_int(1)]).is_ok(), "obs all_ordered 2")
+  db4.set_query_observer(None)
+  debug_assert(warm_ord.length() == 2 && warm_ord[0] > 0 && warm_ord[0] == warm_ord[1], "all_ordered observer must pre-reset VM steps: got " + warm_ord[0].to_string() + " vs " + warm_ord[1].to_string())
+
+  debug_assert(db4.exec("CREATE TABLE obs_run_a(x INTEGER); CREATE TABLE obs_run_b(x INTEGER)").is_ok(), "obs_run tables")
+  let obs_nested = [false]
+  db4.set_query_observer(
+    Some(fn(s : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+      if !obs_nested[0] && s.starts_with("INSERT INTO obs_run_a") {
+        obs_nested[0] = true
+        debug_assert(db4.exec("INSERT INTO obs_run_b(x) VALUES(99)").is_ok(), "observer nested write")
+      }
+    }),
+  )
+  let run_changed = match db4.run("INSERT INTO obs_run_a(x) VALUES(1),(2)", []) {
+    Ok(n) => n
+    Err(e) => panic("obs_run_a insert: " + e.message)
+  }
+  db4.set_query_observer(None)
+  debug_assert(obs_nested[0] && run_changed == 2, "Db::run must return original changes()=2 even when observer writes 1 row, got " + run_changed.to_string())
+
+  db4.close()
+  db.close()
+  host_native::release_shell()
+}

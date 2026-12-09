@@ -1,0 +1,631 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "crypto"
+import "host_native"
+import "host_runtime"
+import "readops_core"
+import "readops_usage"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn d2_eqp_text(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(r) => r
+    Err(e) => panic("EQP failed: " + e.message + " for " + sql)
+  }
+  let parts : Array[String] = []
+  for r in rows { parts.push(text_column(r, "detail")) }
+  parts.join("; ")
+}
+
+fn d2_ready_outflow(db : sql_db::Db, scopes : Array[String]) -> Unit {
+  match builders_index::outflow_install(db) {
+    Ok(_) => ()
+    Err(_) => panic("outflow_install failed")
+  }
+  for sc in scopes {
+    let mut steps = 0
+    while true {
+      match builders_index::outflow_step(db, sc, 100) {
+        Ok(true) => break
+        Ok(false) => {
+          steps = steps + 1
+          debug_assert(steps < 200, "outflow_step converged for " + sc)
+        }
+        Err(_) => panic("outflow_step failed for " + sc)
+      }
+    }
+  }
+}
+
+fn d2_measure_vm(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> (Array[Map[String, base_codec::Json]], Int) {
+  let mut steps = 0
+  db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+    steps = steps + vm
+  }))
+  let rows = match db.all(sql, args) {
+    Ok(r) => r
+    Err(e) => {
+      db.set_query_observer(None)
+      panic("query failed: " + e.message)
+    }
+  }
+  db.set_query_observer(None)
+  (rows, steps)
+}
+
+test "domain2(profile-hours-bounded): vm_steps invariance old=100 vs 1000 across 4 SQLs, p25 skip invariance, and post-ANALYZE ordering" {
+  let hour_ms = 3600000L
+  let pace_hours = 192L
+  let speed_hours = 48L
+  let now_hour = 900000L
+  let from_h = now_hour - pace_hours
+  let speed_from = (now_hour - speed_hours) * 4L
+
+  let vms : Array[(Int, Int, Int, Int)] = []
+  for old in [100L, 1000L] {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    debug_assert(station_store::install_usage_15m(db, 0L).is_ok(), "install_usage_15m")
+    let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('s', 'ember', 'all', 'claude', 'p0', '/w', 't1', 1, 1, NULL)", [])?
+      let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('j', 'ember', 'all', 'claude', 'p0', '/w', 't2', 1, 1, 'W2')", [])?
+      let mut uid = 0L
+      let mut h = from_h - old
+      while h <= now_hour {
+        for p in 0..<5 {
+          let skey = if p < 2 { "j" } else { "s" }
+          let pid = "p" + p.to_string()
+          let _ = t.run(
+            "INSERT INTO usage(id, at, session, profile, runtime, model, input, cache_read, cache_write, cache_write_long, output, gen_ms, gen_output) VALUES (?1, ?2, ?3, ?4, 'claude', 'claude-opus-5-5', 1, 0, 0, 0, 1, 1000, 1)",
+            [base_codec::json_str("u" + uid.to_string()), sql_db::int64_to_json(h * hour_ms + 1L), base_codec::json_str(skey), base_codec::json_str(pid)],
+          )?
+          let _ = t.run(
+            "INSERT INTO profile_quota_hours(profile, hour, windows_json, at) VALUES (?1, ?2, '[]', ?3)",
+            [base_codec::json_str(pid), sql_db::int64_to_json(h), sql_db::int64_to_json(h * hour_ms)],
+          )?
+          uid = uid + 1L
+        }
+        h = h + 1L
+      }
+      Ok(())
+    })
+    match seed_r { Ok(_) => (); Err(e) => panic("seed profile-hours: " + e.message) }
+
+    let (q_rows, q_vm) = d2_measure_vm(db, readops_core::QUOTA_HOURS_READ_SQL, [sql_db::int64_to_json(from_h)])
+    let (o_rows, o_vm) = d2_measure_vm(db, PROFILES_PACE_QUOTA_SQL, [base_codec::json_str("p3"), sql_db::int64_to_json(from_h)])
+    let (s_rows, s_vm) = d2_measure_vm(db, readops_core::SPEND_HOURS_READ_SQL, [sql_db::int64_to_json(from_h * 4L)])
+    let (v_rows, v_vm) = d2_measure_vm(db, readops_core::SPEED_QUARTERS_READ_SQL, [sql_db::int64_to_json(speed_from)])
+    vms.push((q_vm, o_vm, s_vm, v_vm))
+    debug_assert(q_vm > 0 && o_vm > 0 && s_vm > 0 && v_vm > 0, "observer captured positive vm_steps")
+    debug_assert(q_rows.length() == ((pace_hours + 1L) * 5L).to_int(), "quota rows")
+    debug_assert(o_rows.length() == (pace_hours + 1L).to_int(), "one profile rows")
+    debug_assert(s_rows.length() == ((pace_hours + 1L) * 5L).to_int(), "spend rows")
+    debug_assert(v_rows.length() == ((speed_hours + 1L) * 5L).to_int(), "speed rows")
+
+    let q_plan = d2_eqp_text(db, readops_core::QUOTA_HOURS_READ_SQL, [sql_db::int64_to_json(from_h)])
+    debug_assert(q_plan.contains("SEARCH profile_quota_hours USING PRIMARY KEY (profile>?)"), "q_plan skip: " + q_plan)
+    debug_assert(q_plan.contains("SEARCH q USING PRIMARY KEY (profile=? AND hour>?)"), "q_plan range: " + q_plan)
+    debug_assert(!q_plan.contains("SCAN profile_quota_hours") && !q_plan.contains("TEMP B-TREE"), "q_plan no scan/temp: " + q_plan)
+    let sp_plan = d2_eqp_text(db, readops_core::SPEND_HOURS_READ_SQL, [sql_db::int64_to_json(from_h * 4L)])
+    debug_assert(sp_plan.contains("SEARCH u USING PRIMARY KEY (scope=? AND quarter>?)"), "spend plan: " + sp_plan)
+    let sd_plan = d2_eqp_text(db, readops_core::SPEED_QUARTERS_READ_SQL, [sql_db::int64_to_json(speed_from)])
+    debug_assert(sd_plan.contains("SEARCH u USING PRIMARY KEY (scope=? AND quarter>?)"), "speed plan: " + sd_plan)
+
+    // Profile p25 with 200 vs 2000 hours all older than from_h: skipped with identical vm_steps.
+    if old == 100L {
+      let p25_a = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let mut h2 = from_h - 200L
+        while h2 < from_h {
+          let _ = t.run("INSERT INTO profile_quota_hours(profile, hour, windows_json, at) VALUES ('p25', ?1, '[]', ?2)", [sql_db::int64_to_json(h2), sql_db::int64_to_json(h2 * hour_ms)])?
+          h2 = h2 + 1L
+        }
+        Ok(())
+      })
+      debug_assert(p25_a.is_ok(), "insert p25 200")
+      let (after_200, vm_200) = d2_measure_vm(db, readops_core::QUOTA_HOURS_READ_SQL, [sql_db::int64_to_json(from_h)])
+      debug_assert(after_200.length() == ((pace_hours + 1L) * 5L).to_int(), "p25 200 excluded")
+      for r in after_200 { debug_assert(text_column(r, "profile") != "p25", "no p25 row") }
+
+      let p25_b = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let mut h2 = from_h - 2000L
+        while h2 < from_h - 200L {
+          let _ = t.run("INSERT INTO profile_quota_hours(profile, hour, windows_json, at) VALUES ('p25', ?1, '[]', ?2)", [sql_db::int64_to_json(h2), sql_db::int64_to_json(h2 * hour_ms)])?
+          h2 = h2 + 1L
+        }
+        Ok(())
+      })
+      debug_assert(p25_b.is_ok(), "insert p25 2000")
+      let (after_2000, vm_2000) = d2_measure_vm(db, readops_core::QUOTA_HOURS_READ_SQL, [sql_db::int64_to_json(from_h)])
+      debug_assert(after_2000.length() == ((pace_hours + 1L) * 5L).to_int(), "p25 2000 excluded")
+      debug_assert(vm_200 == vm_2000, "p25 skip vm_steps invariant across 200 vs 2000 old hours: " + vm_200.to_string() + " vs " + vm_2000.to_string())
+    }
+    db.close()
+  }
+  debug_assert(vms[0].0 == vms[1].0, "QUOTA_HOURS_READ_SQL vm_steps invariant: " + vms[0].0.to_string() + " vs " + vms[1].0.to_string())
+  debug_assert(vms[0].1 == vms[1].1, "PROFILES_PACE_QUOTA_SQL vm_steps invariant: " + vms[0].1.to_string() + " vs " + vms[1].1.to_string())
+  debug_assert(vms[0].2 == vms[1].2, "SPEND_HOURS_READ_SQL vm_steps invariant: " + vms[0].2.to_string() + " vs " + vms[1].2.to_string())
+  debug_assert(vms[0].3 == vms[1].3, "SPEED_QUARTERS_READ_SQL vm_steps invariant: " + vms[0].3.to_string() + " vs " + vms[1].3.to_string())
+
+  // Ascending (profile, hour) order without TEMP B-TREE both before and after ANALYZE.
+  let db2 = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db2, 1).is_ok(), "init_schema db2")
+  let seed2 = db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for pair in [("p9", 5L), ("p1", 3L), ("p5", -10L), ("p9", 0L), ("p2", 1L), ("p1", 1L), ("p2", 4L), ("p9", 2L), ("p1", 2L)] {
+      let hh = from_h + pair.1
+      let _ = t.run("INSERT INTO profile_quota_hours(profile, hour, windows_json, at) VALUES (?1, ?2, '[]', ?3)", [base_codec::json_str(pair.0), sql_db::int64_to_json(hh), sql_db::int64_to_json(hh * hour_ms)])?
+    }
+    Ok(())
+  })
+  debug_assert(seed2.is_ok(), "seed db2")
+  let p_before = d2_eqp_text(db2, readops_core::QUOTA_HOURS_READ_SQL, [sql_db::int64_to_json(from_h)])
+  debug_assert(!p_before.contains("TEMP B-TREE"), "no TEMP B-TREE before ANALYZE: " + p_before)
+  debug_assert(db2.exec("ANALYZE").is_ok(), "ANALYZE")
+  let p_after = d2_eqp_text(db2, readops_core::QUOTA_HOURS_READ_SQL, [sql_db::int64_to_json(from_h)])
+  debug_assert(!p_after.contains("TEMP B-TREE"), "no TEMP B-TREE after ANALYZE: " + p_after)
+  let rows_after = match db2.all(readops_core::QUOTA_HOURS_READ_SQL, [sql_db::int64_to_json(from_h)]) { Ok(r) => r; Err(e) => panic(e.message) }
+  let want = [("p1", 1L), ("p1", 2L), ("p1", 3L), ("p2", 1L), ("p2", 4L), ("p9", 0L), ("p9", 2L), ("p9", 5L)]
+  debug_assert(rows_after.length() == want.length(), "ordered count")
+  for i in 0..<want.length() {
+    debug_assert(text_column(rows_after[i], "profile") == want[i].0 && count_number(rows_after[i], "hour").to_int64() == from_h + want[i].1, "order at " + i.to_string())
+  }
+  db2.close()
+}
+
+test "domain2(profile-quota-hours): pace_spend_scopes, spend weight, and real keep_usage_at 193-hour retention + no-window skip" {
+  // Spend weights (opus=20, fast=40, unknown=6.1).
+  debug_assert(pace_spend_weight(None, "claude-opus-5-5", 0L, 0L, 1000000L, 0L, 0L, 0L) == 20.0, "opus output 1M == 20")
+  debug_assert(pace_spend_weight(None, "claude-opus-5-5", 1L, 0L, 1000000L, 0L, 0L, 0L) == 40.0, "opus fast output 1M == 40")
+  let unk = pace_spend_weight(None, "no-such-model", 0L, 1000000L, 1000000L, 1000000L, 0L, 0L)
+  debug_assert(unk > 6.09 && unk < 6.11, "unknown model middling weight == 6.1: " + unk.to_string())
+
+  // Spend scopes for Claude, Codex, and Antigravity.
+  debug_assert(pace_spend_scopes("claude", "claude-fable-5-2") == ["Fable", ""], "claude fable scopes")
+  debug_assert(pace_spend_scopes("claude", "claude-opus-5-5") == [""], "claude opus scope")
+  debug_assert(pace_spend_scopes("codex", "gpt-6.1-terra") == [""], "codex scope")
+  debug_assert(pace_spend_scopes("agy", "gemini-4-carbon") == ["gemini"], "agy gemini-4-carbon")
+  debug_assert(pace_spend_scopes("agy", "gemini-4-hydrogen-high") == ["gemini"], "agy gemini-4-hydrogen-high")
+  debug_assert(pace_spend_scopes("agy", "google/gemini-4-argon[high]") == ["gemini", "Argon"], "agy argon")
+  debug_assert(pace_spend_scopes("agy", "us.google.gemma-3-27b") == ["gemini"], "agy gemma")
+  debug_assert(pace_spend_scopes("agy", "") == ["gemini"], "agy empty defaults to gemini")
+  debug_assert(pace_spend_scopes("agy", "claude-opus-5-5") == ["3p"], "agy claude 3p")
+  debug_assert(pace_spend_scopes("agy", "anthropic/claude-fable-5-2") == ["3p"], "agy fable 3p")
+  debug_assert(pace_spend_scopes("agy", "gpt-6.1-terra") == ["3p"], "agy gpt 3p")
+  debug_assert(pace_spend_scopes("agy", "grok-5") == ["3p"], "agy grok 3p")
+
+  // Drive real production `keep_usage_at` (`usage.pion:51`) directly.
+  let data = lrm_tmp_dir("d2-pqh")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let owner = wt_test_owner(data)
+  let tok_cc = "sk-ant-oat01-pqh-token"
+  let gen_cc = crypto::sha256_hex(tok_cc.to_bytes())
+  debug_assert(
+    db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('chat:pqh','ember','chat:pqh','claude','cc','m','/tmp','tok',1,1000,1000)", []).is_ok(),
+    "insert session",
+  )
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set("chat:pqh", Running::{
+    progress_post: false, progress_seq: 0L,
+    pending: None,
+    tried: ["cc"],
+    profile: "cc",
+    prompt: "",
+    steerable: true,
+    input: steer,
+    unread: false, unread_threads: Map::new(),
+    held: Map::new(),
+    next_held: 0,
+    stop: host_runtime::CancelToken::new(),
+    turn: "t-pqh",
+    thread_id: 1L,
+    trigger_ts: "", opening: false,
+  })
+  let tokens = TokenQuotas::new()
+  let tok_fn = fn(id : String) -> Option[String] { if id == "cc" { Some(tok_cc) } else { None } }
+
+  let start_h = 500000L
+  let hour_ms = 3600000L
+  let start_ms = start_h * hour_ms
+
+  // Two readings in the same hour: last reading wins; single commit writes status + hour + prune.
+  let raw_20 = "{\"rateLimitType\":\"five_hour\",\"utilization\":0.20,\"status\":\"allowed\"}"
+  let raw_36 = "{\"rateLimitType\":\"five_hour\",\"utilization\":0.36,\"status\":\"allowed\"}"
+  let mut writes_valid : Array[String] = []
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if sql.starts_with("INSERT") || sql.starts_with("DELETE") || sql.starts_with("UPDATE") {
+      writes_valid.push(sql)
+    }
+  }))
+  debug_assert(match keep_usage_at(db, owner, tokens, "chat:pqh", "t-pqh", gen_cc, raw_20, start_ms + 60000L, tok_fn) { Ok(Some(("cc", _))) => true; _ => false }, "first reading kept")
+  db.set_query_observer(None)
+  debug_assert(writes_valid.length() == 3 && writes_valid[0].contains("profile_status") && writes_valid[1].contains("profile_quota_hours") && writes_valid[2].contains("DELETE FROM profile_quota_hours"), "status + hour + prune committed together")
+
+  debug_assert(match keep_usage_at(db, owner, tokens, "chat:pqh", "t-pqh", gen_cc, raw_36, start_ms + 1800000L, tok_fn) { Ok(Some(("cc", _))) => true; _ => false }, "second same-hour reading kept")
+
+  // Reading with no windows / unavailable: returns Ok(None), writes nothing to profile_status or profile_quota_hours.
+  let mut writes_empty = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if sql.starts_with("INSERT") || sql.starts_with("DELETE") || sql.starts_with("UPDATE") {
+      writes_empty = writes_empty + 1
+    }
+  }))
+  debug_assert(match keep_usage_at(db, owner, tokens, "chat:pqh", "t-pqh", gen_cc, "{\"status\":\"unavailable\"}", start_ms + 2400000L, tok_fn) { Ok(None) => true; _ => false }, "no-window reading skipped")
+  db.set_query_observer(None)
+  debug_assert(writes_empty == 0, "no-window reading performs zero writes")
+
+  let h0 = match db.first("SELECT windows_json FROM profile_quota_hours WHERE profile = 'cc' AND hour = ?1", [sql_db::int64_to_json(start_h)]) {
+    Ok(Some(r)) => text_column(r, "windows_json")
+    _ => panic("missing start_h row")
+  }
+  debug_assert(h0.contains("\"usedPercent\":36"), "same-hour last reading kept (36%): " + h0)
+
+  // Write 193 more consecutive hours via real keep_usage_at (total 194 hours): oldest pruned, 193 kept.
+  for offset in 1..<194 {
+    let at = start_ms + offset.to_int64() * hour_ms + 60000L
+    match keep_usage_at(db, owner, tokens, "chat:pqh", "t-pqh", gen_cc, raw_36, at, tok_fn) {
+      Ok(Some(("cc", _))) => ()
+      _ => panic("keep_usage_at failed at offset " + offset.to_string())
+    }
+  }
+  let kept = match db.all("SELECT hour FROM profile_quota_hours WHERE profile = 'cc' ORDER BY hour ASC", []) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(kept.length() == 193, "193 hours kept (PACE_HOURS + 1): " + kept.length().to_string())
+  debug_assert(count_number(kept[0], "hour").to_int64() == start_h + 1L, "oldest hour pruned")
+  debug_assert(count_number(kept[192], "hour").to_int64() == start_h + 193L, "newest hour kept")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "domain2(outflow-index): zero-usage-read install/step batches of 2 and production OUTFLOW_CHAT_PAGE_SQL tied-timestamp seek" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('a', 'chat', 'all', 'claude', 'cc', '/w', 'a', 1, 1, 'A')", [])?
+    for i in 1..<13 {
+      let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (?1, 'chat', 'CHAT', ?2, ?2, 'ann@x', 10, 'a')", [base_codec::json_int(i), base_codec::json_str("old-" + i.to_string())])?
+      let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (?1, 'a', 'chat', 1)", [base_codec::json_int(i)])?
+      let _ = t.run("INSERT INTO entries(thread, n, kind, author_kind, author, text, at) VALUES (?1, 1, 'message', 'person', 'ann@x', 'body', ?2)", [base_codec::json_int(i), base_codec::json_int(20 + i)])?
+    }
+    Ok(())
+  })
+  debug_assert(seed_r.is_ok(), "seed 12 threads")
+
+  // Install + bounded batches of 2 must never touch usage or usage_compact tables.
+  let mut touched_usage = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if sql.contains("usage") { touched_usage = true }
+  }))
+  debug_assert(builders_index::outflow_install(db).is_ok(), "outflow_install")
+  let before_n = match db.first("SELECT COUNT(*) AS n FROM outflow_chat_order", []) { Ok(Some(r)) => count_number(r, "n"); _ => -1.0 }
+  debug_assert(before_n == 0.0, "install does not populate rows synchronously")
+  for b in 1..<4 {
+    debug_assert(match builders_index::outflow_step(db, "WA", 2) { Ok(false) => true; _ => false }, "batch " + b.to_string() + " returns Ok(false)")
+    let cur_n = match db.first("SELECT COUNT(*) AS n FROM outflow_chat_order WHERE scope = 'WA' AND dirty = 0", []) { Ok(Some(r)) => count_number(r, "n"); _ => -1.0 }
+    debug_assert(cur_n == (b * 2).to_double(), "batch " + b.to_string() + " visited exactly 2 rows: " + cur_n.to_string())
+  }
+  // Concurrent new thread mid-backfill is picked up before convergence.
+  debug_assert(db.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (13, 'chat', 'CHAT', 'new-13', 'new-13', 'ann@x', 99, 'a')", []).is_ok(), "add new thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (13, 'a', 'chat', 1)", []).is_ok(), "join new thread")
+  let mut settled = false
+  for _ in 0..<20 {
+    match builders_index::outflow_step(db, "WA", 2) {
+      Ok(true) => { settled = true; break }
+      Ok(false) => ()
+      Err(_) => panic("outflow_step failed")
+    }
+  }
+  db.set_query_observer(None)
+  debug_assert(settled, "outflow_step converged")
+  debug_assert(!touched_usage, "install and outflow_step never read usage tables")
+  let total_n = match db.first("SELECT COUNT(*) AS n FROM outflow_chat_order WHERE scope = 'WA' AND dirty = 0", []) { Ok(Some(r)) => count_number(r, "n"); _ => -1.0 }
+  debug_assert(total_n == 13.0, "all 13 threads indexed: " + total_n.to_string())
+  db.close()
+
+  // Production readops_usage::OUTFLOW_CHAT_PAGE_SQL tied-timestamp cursor seek: 50 vs 5000 rows bounded vm_steps.
+  let page_args = [base_codec::json_str("WA"), base_codec::json_int(0), base_codec::json_int(10), base_codec::json_int(25), base_codec::json_int(2)]
+  let seek_vms : Array[Int] = []
+  for total in [50, 5000] {
+    let dbs = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(dbs, 1).is_ok(), "init_schema seek")
+    debug_assert(builders_index::outflow_install(dbs).is_ok(), "outflow_install seek")
+    let sr = dbs.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(total + 1) {
+        let _ = t.run("INSERT INTO outflow_chat_order(thread, scope, at) VALUES (?1, 'WA', 10)", [base_codec::json_int(n)])?
+        let _ = t.run("INSERT INTO outflow_chat_order(thread, scope, at) VALUES (?1, 'WB', 10)", [base_codec::json_int(n + total)])?
+      }
+      Ok(())
+    })
+    debug_assert(sr.is_ok(), "seed tied rows")
+    let (rows, vm) = d2_measure_vm(dbs, readops_usage::OUTFLOW_CHAT_PAGE_SQL, page_args)
+    debug_assert(rows.length() == 2 && count_number(rows[0], "thread") == 24.0 && count_number(rows[1], "thread") == 23.0, "tied cursor returns [24, 23]")
+    seek_vms.push(vm)
+    let plan = d2_eqp_text(dbs, readops_usage::OUTFLOW_CHAT_PAGE_SQL, page_args)
+    debug_assert(plan.contains("SEARCH outflow_chat_order USING COVERING INDEX outflow_chat_scope_order"), "covering index: " + plan)
+    debug_assert(!plan.contains("TEMP B-TREE"), "no TEMP B-TREE: " + plan)
+    dbs.close()
+  }
+  debug_assert(seek_vms[1] < 200 && seek_vms[1] <= seek_vms[0] + 60, "5000 tied rows cursor seek bounded: 50=" + seek_vms[0].to_string() + " 5000=" + seek_vms[1].to_string())
+}
+
+test "domain2(stats-reads): usage fields, outflow_chats attention/pagination/no-unread/no-pending/no-scan, thread_people PK plans, and outflow_messages" {
+  let root = lrm_tmp_dir("d2-stats-reads")
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"connects\":[{\"id\":\"fs\",\"kind\":\"feishu\",\"feishu\":{}}]}".to_bytes()), "write config.json")
+  debug_assert(station_sys::write_file_atomic(root + "/feishu-names.json", "{\"u:fs:ou_ada\":{\"person\":{\"name\":\"Ada\",\"email\":\"ada@x\"},\"at\":1},\"u:fs:ou_bo\":{\"person\":{\"name\":\"Bo\",\"email\":\"\"},\"at\":1}}".to_bytes()), "write feishu-names.json")
+
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('a', 'fs', 'all', 'claude', 'cc', '/w/a', 'a', 1, 1, 'slack:fs:ou_ada', NULL)", [])?
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('b', 'ember', 'all', 'codex', 'cx', '/w/b', 'b', 1, 1, 'bob@x', 'other-ws')", [])?
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('c', 'ember', 'all', 'gemini', 'gm', '/w/c', 'c', 1, 1, 'ann@x', 'ws-home')", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (1, 'chat', 'CHAT', '100.1', 'Fix the build', 'ann@x', 10, 'a')", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (2, 'chat', 'CHAT', '100.2', 'Theirs', 'bob@x', 10, 'b')", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (3, 'chat', 'CHAT', '100.3', 'Shared', 'ann@x', 20, 'c')", [])?
+    let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 'a', 'ember', 1), (2, 'b', 'ember', 1), (3, 'a', 'ember', 1), (3, 'b', 'ember', 1), (3, 'c', 'ember', 1)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (1, 1, 'message', '100.3', 'person', 'ann@x', 'a secret plan', 50)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (1, 2, 'message', '100.4', 'agent', 'a', 'fixed', 60)", [])?
+    // An edit at at=999999 must not replace the message's original activity time (60).
+    let _ = t.run("INSERT INTO entries(thread, n, kind, target, author_kind, author, text, at) VALUES (1, 3, 'edit', 2, 'agent', 'a', 'fixed-edit', 999999)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (3, 1, 'message', '100.5', 'person', 'slack:cm:Router', 'routed', 70)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (3, 2, 'message', '100.6', 'person', 'ann@x', 'hello', 80)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (3, 3, 'message', '100.7', 'person', 'bob@x', 'world', 85)", [])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, declared, profile, person, thread) VALUES ('t1', 'a', 'input', 50, 60, 'completed', 'all_done', 'cc', 'ann@x', 1)", [])?
+    let _ = t.run("INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u1', 86400001, 'a', 't1', 1, 'slack:fs:ou_ada', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 100, 40, 10, 0, 5, 1)", [])?
+    let _ = t.run("INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u2', 86400002, 'a', 't1', 1, 'slack:fs:ou_bo', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 1, 0, 0, 0, 1, 1)", [])?
+    let _ = t.run("INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u3', 86400003, 'a', 't1', 1, 'slack:fs:ou_cy', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 1, 0, 0, 0, 1, 1)", [])?
+    let _ = t.run("INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u4', 86400004, 'b', NULL, 2, 'bob@x', 'cx', 'codex', 'gpt-6-astra', 0, 0, 10, 0, 0, 0, 5, 1)", [])?
+    for n in 1..<20 {
+      let _ = t.run("INSERT INTO deliveries(thread, n, session) VALUES (1, ?1, 'a')", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  match seed_r { Ok(_) => (); Err(e) => panic("seed stats-reads: " + e.message) }
+
+  let client = builders_core::ShellClient::new()
+  let state = readops_core::ReaderState::new(client, "/")
+  // 1. outflow_usage: all 14 keys, cost > 0, Feishu people, other-ws isolation, 31-day cap.
+  let u_home = match readops_usage::outflow_usage(db, state, root, base_codec::json_obj([
+    ("args", base_codec::json_obj([("lang", base_codec::json_str("en")), ("from", base_codec::json_num(86400000.0)), ("to", base_codec::json_num(172800000.0)), ("tz", base_codec::json_int(0))])),
+  ])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  let u_rows = match prop(u_home, "rows") { Arr(xs) => xs; _ => panic("home usage rows") }
+  debug_assert(u_rows.length() == 3, "home usage has 3 rows")
+  for k in ["account", "cacheRead", "cacheWrite", "calls", "cost", "day", "fast", "input", "model", "output", "person", "runtime", "session", "thread"] {
+    debug_assert(base_codec::json_get(u_rows[0], k).is_some(), "usage row missing key: " + k)
+  }
+  let people = prop(u_home, "people")
+  debug_assert(field(prop(people, "slack:fs:ou_ada"), "name") == "Ada" && field(prop(people, "slack:fs:ou_ada"), "email") == "ada@x" && field(prop(people, "slack:fs:ou_ada"), "via") == "feishu", "feishu ada")
+  debug_assert(field(prop(people, "slack:fs:ou_bo"), "name") == "Bo" && prop(prop(people, "slack:fs:ou_bo"), "email") is base_codec::Json::Null, "feishu bo")
+  debug_assert(prop(prop(people, "slack:fs:ou_cy"), "name") is base_codec::Json::Null && field(prop(people, "slack:fs:ou_cy"), "via") == "feishu", "feishu cy")
+
+  let u_other = match readops_usage::outflow_usage(db, state, root, base_codec::json_obj([
+    ("args", base_codec::json_obj([("lang", base_codec::json_str("en")), ("from", base_codec::json_num(0.0)), ("to", base_codec::json_num(31536000000.0)), ("tz", base_codec::json_int(0)), ("ws", base_codec::json_obj([("workspace", base_codec::json_str("other-ws")), ("home", base_codec::json_bool(false))]))])),
+  ])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(base_codec::json_eq(prop(u_other, "to"), base_codec::json_num(2678400000.0)), "31-day span cap")
+  let u_other_rows = match prop(u_other, "rows") { Arr(xs) => xs; _ => panic("other rows") }
+  debug_assert(u_other_rows.length() == 1 && field(u_other_rows[0], "person") == "bob@x", "other-ws isolated")
+
+  // 2. outflow_chats: pagination, since=later empty, no unread/pending/full-session scan, router & participants + PK plans.
+  d2_ready_outflow(db, ["H", "Wws-home", "Wother-ws"])
+  let mut bad_sql = ""
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if sql.contains("deliveries_pending") || sql == "SELECT * FROM sessions ORDER BY last_active_at DESC" {
+      bad_sql = sql
+    }
+  }))
+  let p1 = match readops_usage::outflow_chats(db, client, root, "/", base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("since", base_codec::json_int(0)),
+      ("ws", base_codec::json_obj([("workspace", base_codec::json_str("ws-home")), ("home", base_codec::json_bool(true))])),
+      ("limit", base_codec::json_int(1)),
+      ("before", base_codec::json_null()),
+    ])),
+  ])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  let p2 = match readops_usage::outflow_chats(db, client, root, "/", base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("since", base_codec::json_int(0)),
+      ("ws", base_codec::json_obj([("workspace", base_codec::json_str("ws-home")), ("home", base_codec::json_bool(true))])),
+      ("limit", base_codec::json_int(1)),
+      ("before", prop(p1, "next")),
+    ])),
+  ])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  db.set_query_observer(None)
+  debug_assert(bad_sql == "", "outflow_chats must not scan deliveries_pending or all sessions: " + bad_sql)
+  debug_assert(prop(p1, "more") is Bool(true) && !(prop(p1, "next") is base_codec::Json::Null), "page 1 has more + next")
+  debug_assert(prop(p2, "more") is Bool(false) && prop(p2, "next") is base_codec::Json::Null, "page 2 ends pagination")
+  let c1 = match prop(p1, "chats") { Arr(xs) => xs[0]; _ => panic("p1 chat") }
+  let c2 = match prop(p2, "chats") { Arr(xs) => xs[0]; _ => panic("p2 chat") }
+  debug_assert(field(c1, "title") == "Shared" && prop(c1, "router") is Bool(true), "page 1 is Shared with router=true")
+  debug_assert(field(c2, "title") == "Fix the build" && base_codec::json_eq(prop(c2, "lastActiveAt"), base_codec::json_int(60)), "edit at 999999 does not change lastActiveAt from 60")
+  debug_assert(!base_codec::json_stringify(p2).contains("secret"), "outflow_chats leaks no message text")
+  let shared_agents = match prop(c1, "agents") { Arr(xs) => xs; _ => panic("agents") }
+  debug_assert(shared_agents.length() == 2, "ws-home+home excludes other-ws agent b")
+  let parts = match prop(c1, "participants") { Arr(xs) => xs; _ => panic("participants") }
+  debug_assert(parts.length() == 2, "Router excluded from human participants: " + base_codec::json_stringify(prop(c1, "participants")))
+  let empty_since = match readops_usage::outflow_chats(db, client, root, "/", base_codec::json_obj([
+    ("args", base_codec::json_obj([("since", base_codec::json_int(9999999))])),
+  ])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(match prop(empty_since, "chats") { Arr(xs) => xs.length() == 0; _ => false }, "since=later returns empty chats")
+
+  // thread_people PK plans for ROUTER_WROTE_SQL and PARTICIPANTS_SQL.
+  let rw_plan = d2_eqp_text(db, readops_usage::ROUTER_WROTE_SQL, [base_codec::json_int(3)])
+  debug_assert(rw_plan.contains("SEARCH thread_people USING PRIMARY KEY (thread=? AND author>? AND author<?)"), "router plan: " + rw_plan)
+  let pt_plan = d2_eqp_text(db, readops_usage::PARTICIPANTS_SQL, [base_codec::json_int(3)])
+  debug_assert(pt_plan.contains("SEARCH thread_people USING PRIMARY KEY (thread=?)"), "participants plan: " + pt_plan)
+
+  // 3. Attention matrix (carded assignee over creator, asks, done unread, seen read, failed, stopped, archived) + pages url.
+  let att_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for pair in [(10, "carded"), (11, "asks"), (12, "done"), (13, "seen"), (14, "failed"), (15, "stopped"), (16, "archived")] {
+      let tid = pair.0
+      let k = pair.1
+      let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES (?1, 'ember', 'all', 'claude', 'cc', '/w', ?1, 1, 1, 'ann@x', NULL)", [base_codec::json_str(k)])?
+      let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (?1, 'chat', 'CHAT', ?2, ?2, 'ann@x', 100, ?2)", [base_codec::json_int(tid), base_codec::json_str(k)])?
+      let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (?1, ?2, 'ember', 1)", [base_codec::json_int(tid), base_codec::json_str(k)])?
+      let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (?1, 1, 'message', ?2, 'person', 'ann@x', 'please', 100)", [base_codec::json_int(tid), base_codec::json_str(k + ".1")])?
+    }
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, card, at) VALUES (10, 2, 'message', 'carded.2', 'agent', 'carded', 'Ship it?', '{\"type\":\"options\",\"options\":[{\"label\":\"Ship\"}],\"assignee\":\"Bob@X\"}', 101)", [])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, declared, need, about_thread, about_n, about_ts, profile, person) VALUES ('tc', 'carded', 'input', 100, 102, 'completed', 'need_human', 'Should 1389 ship?', 10, 2, 'carded.2', 'cc', 'ann@x')", [])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, declared, need, profile, person) VALUES ('ta', 'asks', 'input', 100, 102, 'completed', 'need_human', 'Which branch?', 'cc', 'ann@x')", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (12, 2, 'message', 'done.2', 'agent', 'done', 'merged', 101)", [])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, declared, need, profile, person) VALUES ('td', 'done', 'input', 100, 102, 'completed', 'all_done', 'Merged into main', 'cc', 'ann@x')", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (13, 2, 'message', 'seen.2', 'agent', 'seen', 'merged', 101)", [])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, declared, need, profile, person) VALUES ('ts', 'seen', 'input', 100, 102, 'completed', 'all_done', 'Merged', 'cc', 'ann@x')", [])?
+    let _ = t.run("INSERT INTO reads(viewer, thread, n, at) VALUES ('ann@x', 13, 2, 102)", [])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, detail, profile, person) VALUES ('tf', 'failed', 'input', 100, 102, 'failed', 'rate_limit: out of quota\nretry after 5h', 'cc', 'ann@x')", [])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, detail, profile, person) VALUES ('tx', 'stopped', 'input', 100, 102, 'aborted', 'other: stopped', 'cc', 'ann@x')", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (16, 2, 'message', 'archived.2', 'agent', 'archived', 'merged', 101)", [])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, declared, need, profile, person) VALUES ('tr', 'archived', 'input', 100, 102, 'completed', 'all_done', 'Merged', 'cc', 'ann@x')", [])?
+    let _ = t.run("UPDATE threads SET hidden_at = 5 WHERE id = 16", [])?
+    Ok(())
+  })
+  match att_r { Ok(_) => (); Err(e) => panic("seed attention matrix: " + e.message) }
+  d2_ready_outflow(db, ["H"])
+  let att_out = match readops_usage::outflow_chats(db, client, root, "/", base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("since", base_codec::json_int(0)),
+      ("pages", base_codec::json_obj([("origin", base_codec::json_str("https://still.fail")), ("workspace", base_codec::json_str("ws-home")), ("station", base_codec::json_str("st-1"))])),
+    ])),
+  ])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  let by_tid : Map[Int, base_codec::Json] = Map::new()
+  match prop(att_out, "chats") {
+    Arr(xs) => { for c in xs { by_tid.set(match prop(c, "thread") { Num(v, _) => v.to_int(); _ => -1 }, c) } }
+    _ => panic("att chats")
+  }
+  let c10 = by_tid.get(10).unwrap_or(base_codec::json_null())
+  let c11 = by_tid.get(11).unwrap_or(base_codec::json_null())
+  let c12 = by_tid.get(12).unwrap_or(base_codec::json_null())
+  let c13 = by_tid.get(13).unwrap_or(base_codec::json_null())
+  let c14 = by_tid.get(14).unwrap_or(base_codec::json_null())
+  let c15 = by_tid.get(15).unwrap_or(base_codec::json_null())
+  let c16 = by_tid.get(16).unwrap_or(base_codec::json_null())
+  let att_carded = prop(c10, "attention")
+  debug_assert(field(att_carded, "kind") == "need" && field(att_carded, "card") == "options" && field(att_carded, "note") == "Should 1389 ship?" && base_codec::json_stringify(prop(att_carded, "waitsFor")) == "[\"bob@x\"]", "carded attention: " + base_codec::json_stringify(att_carded))
+  let att_asks = prop(c11, "attention")
+  debug_assert(field(att_asks, "kind") == "need" && field(att_asks, "note") == "Which branch?" && base_codec::json_stringify(prop(att_asks, "waitsFor")) == "[\"ann@x\"]", "asks attention")
+  let att_done = prop(c12, "attention")
+  debug_assert(field(att_done, "kind") == "done" && field(att_done, "note") == "Merged into main" && field(c12, "url") == "https://still.fail/o/ws-home/st-1/done", "done attention + url")
+  debug_assert(base_codec::json_get(c13, "attention").is_none(), "seen read has no attention")
+  let att_failed = prop(c14, "attention")
+  debug_assert(field(att_failed, "kind") == "failed" && field(att_failed, "note") == "rate_limit: out of quota", "failed attention first line")
+  debug_assert(base_codec::json_get(c15, "attention").is_none(), "stopped has no attention")
+  debug_assert(base_codec::json_get(c16, "attention").is_none(), "archived has no attention")
+  // Marking done read clears its attention; omitting pages omits url.
+  debug_assert(db.run("INSERT INTO reads(viewer, thread, n, at) VALUES ('ann@x', 12, 10, 105)", []).is_ok(), "mark done read")
+  let att_after = match readops_usage::outflow_chats(db, client, root, "/", base_codec::json_obj([("args", base_codec::json_obj([("since", base_codec::json_int(0))]))])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  match prop(att_after, "chats") {
+    Arr(xs) => {
+      for c in xs {
+        debug_assert(base_codec::json_get(c, "url").is_none(), "no pages => no url")
+        if match prop(c, "thread") { Num(v, _) => v.to_int() == 12; _ => false } {
+          debug_assert(base_codec::json_get(c, "attention").is_none(), "read done clears attention")
+        }
+      }
+    }
+    _ => panic("att_after chats")
+  }
+
+  // 4. outflow_messages: cursor pagination and cross-workspace chat returns null.
+  let m_home = match readops_usage::outflow_messages(db, client, root, "/", base_codec::json_obj([("thread", base_codec::json_int(1)), ("after", base_codec::json_int(0)), ("limit", base_codec::json_int(100))])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  let m_msgs = match prop(m_home, "messages") { Arr(xs) => xs; _ => panic("messages") }
+  debug_assert(m_msgs.length() >= 2 && field(m_msgs[0], "text") == "a secret plan", "outflow_messages reads home thread")
+  let m_page = match readops_usage::outflow_messages(db, client, root, "/", base_codec::json_obj([("thread", base_codec::json_int(1)), ("after", base_codec::json_int(1)), ("limit", base_codec::json_int(1))])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(match prop(m_page, "messages") { Arr(xs) => xs.length() == 1; _ => false }, "outflow_messages limit=1")
+  let m_away = match readops_usage::outflow_messages(db, client, root, "/", base_codec::json_obj([("thread", base_codec::json_int(2)), ("after", base_codec::json_int(0)), ("limit", base_codec::json_int(100))])) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(m_away is base_codec::Json::Null, "other workspace thread returns null")
+
+  db.close()
+  host_native::release_shell()
+  lrm_rm_dir(root)
+}
+
+test "parity(stats-reads): peerRead outflow.read overrides forged ws, serves outflowChats/outflowUsage, rejects unknown op & missing ws" {
+  let root = lrm_tmp_dir("p-stats-peer-read")
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  debug_assert(station_sys::mkdir_p(root + "/mesh"), "mkdir mesh")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"language\":\"en\"}".to_bytes()), "write config.json")
+  debug_assert(
+    station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"workspace\":\"ws-home\",\"station\":\"st-1\"}".to_bytes()),
+    "write cloud.json",
+  )
+
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('a', 'ember', 'all', 'claude', 'cc', '/w/a', 'a', 1, 1, 'ann@x', NULL)", [])?
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('b', 'ember', 'all', 'codex', 'cx', '/w/b', 'b', 1, 1, 'bob@x', 'ws-joined')", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (1, 'chat', 'CHAT', '100.1', 'Home Chat', 'ann@x', 10, 'a')", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (2, 'chat', 'CHAT', '100.2', 'Joined Chat', 'bob@x', 10, 'b')", [])?
+    let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 'a', 'ember', 1), (2, 'b', 'ember', 1)", [])?
+    let _ = t.run("INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u1', 86400001, 'a', NULL, 1, 'ann@x', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 100, 0, 0, 0, 5, 1)", [])?
+    let _ = t.run("INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u2', 86400002, 'b', NULL, 2, 'bob@x', 'cx', 'codex', 'gpt-6-astra', 0, 0, 50, 0, 0, 0, 10, 1)", [])?
+    Ok(())
+  })
+  match seed_r { Ok(_) => (); Err(e) => panic("seed peerRead: " + e.message) }
+  d2_ready_outflow(db, ["H", "Wws-home", "Wws-joined"])
+
+  let words = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let now_ms = 200000000L
+
+  // 1. outflowChats on ws-home with forged args.ws={workspace:"ws-joined",home:false}: transport ws-home wins.
+  let forged = "{\"since\":0,\"ws\":{\"workspace\":\"ws-joined\",\"home\":false}}"
+  let raw1 = match comma_peer_read_here(root, db, "ws-home", "outflowChats", forged, words, now_ms) {
+    Ok(t) => t
+    Err(e) => panic("outflowChats failed: " + e)
+  }
+  let j1 = match base_codec::json_parse(raw1) { Ok(v) => v; Err(e) => panic("parse j1: " + e) }
+  let chats1 = match prop(j1, "chats") { Arr(xs) => xs; _ => panic("j1 chats") }
+  debug_assert(chats1.length() == 1 && field(chats1[0], "title") == "Home Chat", "transport ws-home overrides forged args.ws: " + raw1)
+
+  // 2. outflowUsage on ws-joined (home: false): returns only ws-joined usage rows.
+  let u_args = "{\"from\":0,\"to\":172800000,\"tz\":0}"
+  let raw2 = match comma_peer_read_here(root, db, "ws-joined", "outflowUsage", u_args, words, now_ms) {
+    Ok(t) => t
+    Err(e) => panic("outflowUsage failed: " + e)
+  }
+  let j2 = match base_codec::json_parse(raw2) { Ok(v) => v; Err(e) => panic("parse j2: " + e) }
+  let urows2 = match prop(j2, "rows") { Arr(xs) => xs; _ => panic("j2 rows") }
+  debug_assert(urows2.length() == 1 && field(urows2[0], "session") == "b" && field(urows2[0], "person") == "bob@x", "ws-joined outflowUsage isolated: " + raw2)
+
+  // 3. Unknown op ("usage") is refused with "no such read" by both comma_peer_read_here and handle_peer_outflow_read.
+  match comma_peer_read_here(root, db, "ws-home", "usage", "{}", words, now_ms) {
+    Err(e) => debug_assert(e.contains("no such read"), "unknown op error: " + e)
+    Ok(_) => panic("expected Err(no such read) for op=usage")
+  }
+  match handle_peer_outflow_read(db, root, "ws-home", base_codec::json_obj([("op", base_codec::json_str("usage"))])) {
+    Err(e) => debug_assert(e.contains("no such read"), "handle_peer_outflow_read unknown op: " + e)
+    Ok(_) => panic("expected handle_peer_outflow_read Err(no such read)")
+  }
+
+  // 4. Empty workspace is refused with "which workspace is not known".
+  match comma_peer_read_here(root, db, "", "outflowChats", "{}", words, now_ms) {
+    Err(e) => debug_assert(e.contains("workspace"), "empty ws error: " + e)
+    Ok(_) => panic("expected Err(which workspace is not known)")
+  }
+
+  // 5. peer_outflow_read_guarded aborts when home workspace changes mid-read.
+  let mut home_val = "ws-home"
+  let guarded_err = peer_outflow_read_guarded(
+    "peer-1",
+    "ws-home",
+    fn() -> String { home_val },
+    fn() -> Int64 { 1L },
+    fn(_p : String, _ws : String) -> Result[Unit, String] { Ok(()) },
+    fn() -> Result[String, String] {
+      home_val = "ws-other"
+      Ok("{\"chats\":[]}")
+    },
+  )
+  match guarded_err {
+    Err(e) => debug_assert(e.contains("workspace changed"), "mid-read workspace change refused: " + e)
+    Ok(_) => panic("expected workspace changed error")
+  }
+
+  db.close()
+  host_native::release_shell()
+  lrm_rm_dir(root)
+}

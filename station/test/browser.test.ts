@@ -284,6 +284,7 @@ test("a person's pointer lands on the page where they see it; a quick second pre
     mouse.map((m) => [m.type, m.x, m.y, m.button, m.clickCount]),
     [
       ["mouseMoved", 600, 300, "none", undefined],
+      ["mouseMoved", 300, 300, "none", undefined],
       ["mousePressed", 300, 300, "left", 1],
       ["mouseReleased", 300, 300, "left", 1],
       ["mousePressed", 300, 300, "left", 2],

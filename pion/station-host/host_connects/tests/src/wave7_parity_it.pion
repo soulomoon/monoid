@@ -1,0 +1,519 @@
+// Wave 7 Part B multi-thread & in-process TCP parity integration tests (zero subprocesses):
+// 1. slack-stop.test.ts: live Slack HTTP `Date` header extraction into clock offset table
+//    (`host_connects::slack_api_call` -> `host_connects::slack_stop_local_at_ms`).
+// 2. slack-subscription.test.ts:44-75: live `host_connects::slack_call_working` receiving
+//    `agents.sessions.setStatus` `not_authorized`, invoking `host_sessions`'s registered
+//    manifest upgrade hook, and retrying `agents.sessions.setStatus` to success.
+// 3. slack-apps.test.ts:109-130, 257-275: true 2-thread OS concurrency barrier proving
+//    (a) two DIFFERENT apps (`cl`/`A1` & `cl2`/`A2`) sharing team `T1` serialize token rotation
+//        strictly via `SLACK_ROTATE_LOCK` (`rotations == 1`, both exports receive rotated token),
+//    (b) two concurrent edits to the SAME app serialize via `SLACK_EDIT_LOCK` without clobbering.
+// 4. slack-routes.test.ts:176-256, 332-346, 406-467: live `/admin-api/slack/apps`,
+//    `/admin-api/slack/installs`, `DELETE /admin-api/slack/apps/:id`, and
+//    `GET/PUT /admin-api/connects/:id/slack-app` over real `host_sessions::run` + `host_http::serve_routes`.
+
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn w7_json_str(j : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(j, k) { Some(Str(s)) => s; _ => "" }
+}
+
+fn w7_url_decode(s : String) -> String {
+  let out : Array[Byte] = []
+  let b = s.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 255
+    if c == 43 {
+      out.push(32 as Byte)
+      i += 1
+    } else if c == 37 && i + 2 < b.length() {
+      let hex_d = fn(x : Int) -> Int {
+        if x >= 48 && x <= 57 { x - 48 }
+        else if x >= 65 && x <= 70 { x - 55 }
+        else if x >= 97 && x <= 102 { x - 87 }
+        else { -1 }
+      }
+      let hi = hex_d(b[i + 1].to_int() & 255)
+      let lo = hex_d(b[i + 2].to_int() & 255)
+      if hi >= 0 && lo >= 0 {
+        out.push(((hi << 4) | lo) as Byte)
+        i += 3
+      } else {
+        out.push(c as Byte)
+        i += 1
+      }
+    } else {
+      out.push(c as Byte)
+      i += 1
+    }
+  }
+  let res = Bytes::new(out.length())
+  for j in 0..<out.length() { res[j] = out[j] }
+  res.to_string()
+}
+
+fn w7_form_param(body : String, key : String) -> String {
+  for pair in body.split("&") {
+    let eq = pair.index_of("=")
+    if eq > 0 && pair.slice(0, eq) == key {
+      return w7_url_decode(pair.slice(eq + 1, pair.length()))
+    }
+  }
+  ""
+}
+
+fn w7_read_http_req(w : World, fd : Int) -> (String, String, String, String) {
+  let mut raw = ""
+  let mut hdr_end = -1
+  let mut content_len = 0
+  let mut rounds = 0
+  while rounds < 200 {
+    rounds += 1
+    let chunk = tcp_read(w, fd, 8192)
+    if chunk.length() == 0 { break }
+    raw = raw + chunk
+    if hdr_end < 0 {
+      let idx = raw.index_of("\r\n\r\n")
+      if idx >= 0 {
+        hdr_end = idx + 4
+        let hdrs = raw.slice(0, idx)
+        for line in hdrs.split("\r\n") {
+          let colon = line.index_of(":")
+          if colon > 0 {
+            let k = line.slice(0, colon).trim()
+            if k == "Content-Length" || k == "content-length" {
+              match base_codec::parse_int64_str(line.slice(colon + 1, line.length()).trim()) {
+                Some(n) => content_len = n.to_int()
+                None => ()
+              }
+            }
+          }
+        }
+      }
+    }
+    if hdr_end >= 0 && raw.to_bytes().length() >= hdr_end + content_len { break }
+  }
+  if hdr_end < 0 { return ("", "", "", "") }
+  let head = raw.slice(0, hdr_end - 4)
+  let body = raw.slice(hdr_end, raw.length())
+  let first_nl = head.index_of("\r\n")
+  let req_line = if first_nl >= 0 { head.slice(0, first_nl) } else { head }
+  let parts = req_line.split(" ")
+  let method = if parts.length() >= 1 { parts[0] } else { "" }
+  let path = if parts.length() >= 2 { parts[1] } else { "" }
+  let mut auth = ""
+  for line in head.split("\r\n") {
+    let colon = line.index_of(":")
+    if colon > 0 {
+      let k = line.slice(0, colon).trim()
+      if k == "Authorization" || k == "authorization" {
+        let v = line.slice(colon + 1, line.length()).trim()
+        auth = if v.starts_with("Bearer ") { v.slice(7, v.length()) } else { v }
+      }
+    }
+  }
+  (method, path, auth, body)
+}
+
+fn w7_send_json_resp(w : World, fd : Int, body : String, extra_hdr : String = "") -> Unit {
+  let blen = body.to_bytes().length().to_string()
+  let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" + extra_hdr + "Content-Length: " + blen + "\r\nConnection: close\r\n\r\n" + body
+  let _ = tcp_write(w, fd, resp)
+}
+
+fn w7_make_base_manifest(name : String, has_agent_view : Bool, has_stop : Bool) -> base_codec::Json {
+  let evs : Array[base_codec::Json] = [base_codec::json_str("app_mention"), base_codec::json_str("custom_event")]
+  if has_stop { evs.push(base_codec::json_str("agent_session_stopped")) }
+  let feat_fields : Array[(String, base_codec::Json)] = [
+    ("bot_user", base_codec::json_obj([("display_name", base_codec::json_str(name)), ("always_online", base_codec::json_bool(true))])),
+    ("app_home", base_codec::json_obj([("messages_tab_enabled", base_codec::json_bool(true)), ("messages_tab_read_only_enabled", base_codec::json_bool(false))])),
+  ]
+  if has_agent_view {
+    feat_fields.push(("agent_view", base_codec::json_obj([("agent_description", base_codec::json_str("Agent"))])))
+  }
+  base_codec::json_obj([
+    ("display_information", base_codec::json_obj([("name", base_codec::json_str(name)), ("description", base_codec::json_str("desc0"))])),
+    ("features", base_codec::json_obj(feat_fields)),
+    ("oauth_config", base_codec::json_obj([("scopes", base_codec::json_obj([("bot", base_codec::json_arr([base_codec::json_str("app_mentions:read"), base_codec::json_str("chat:write"), base_codec::json_str("commands")]))]))])),
+    ("settings", base_codec::json_obj([
+      ("socket_mode_enabled", base_codec::json_bool(true)),
+      ("interactivity", base_codec::json_obj([("is_enabled", base_codec::json_bool(true))])),
+      ("event_subscriptions", base_codec::json_obj([("bot_events", base_codec::json_arr(evs))])),
+    ])),
+  ])
+}
+
+// ── Live Slack API server for slack-stop Date header, slack-subscription, slack-apps concurrency, and slack-routes ──
+
+struct FakeSlackState {
+  manifest_json : String
+  manifest2_json : String
+  rotations : Int
+  export_next_tokens : Int
+  set_status_count : Int
+  last_status : String
+  fallback_calls : Int
+  manifest_updates : Int
+  icon_uploads : Int
+  last_oauth_code : String
+  rotate_delay_ms : Int
+}
+
+fn start_w7_fake_slack(w : World, s : Scope, st_mu : Mutex[FakeSlackState], stop : host_runtime::CancelToken) -> Result[Int, String] {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  if listener < 0 { return Err("fake slack tcp_listen failed") }
+  let port = tcp_local_port(w, listener)
+  let _ = tcp_set_nonblock(w, listener, true)
+  spawn(s, fn() -> Unit {
+    while !host_runtime::cancelled(stop) {
+      let fd = tcp_accept(w, listener)
+      if fd < 0 {
+        sleep_ms(w, 5)
+        continue
+      }
+      // On macOS/BSD, accept() inherits O_NONBLOCK from the non-blocking listener; clear it so
+      // blocking w7_read_http_req waits for full request headers and body instead of breaking on EAGAIN.
+      let _ = tcp_set_nonblock(w, fd, false)
+      spawn(s, fn() -> Unit {
+        let (_, path, auth, body) = w7_read_http_req(w, fd)
+        let method = if path.starts_with("/") { path.slice(1, path.length()) } else { path }
+        let mut resp = "{\"ok\":true}"
+        let mut delay = 0
+        let st = st_mu.lock()
+        let mut next = st
+        if method == "tooling.tokens.rotate" {
+          next = FakeSlackState::{ ..next, rotations: next.rotations + 1 }
+          delay = next.rotate_delay_ms
+          resp = "{\"ok\":true,\"token\":\"next-access\",\"refresh_token\":\"r-next\",\"exp\":2000000000,\"team_id\":\"T1\"}"
+        } else if method == "bots.info" {
+          resp = "{\"ok\":true,\"bot\":{\"app_id\":\"A1\"}}"
+        } else if method == "apps.manifest.export" {
+          let aid = w7_form_param(body, "app_id")
+          let tok = if auth != "" { auth } else { w7_form_param(body, "token") }
+          if tok == "next-access" {
+            next = FakeSlackState::{ ..next, export_next_tokens: next.export_next_tokens + 1 }
+          }
+          let mj = if aid == "A2" { next.manifest2_json } else { next.manifest_json }
+          resp = "{\"ok\":true,\"manifest\":" + mj + "}"
+        } else if method == "apps.manifest.validate" {
+          resp = "{\"ok\":true}"
+        } else if method == "apps.manifest.update" {
+          let aid = w7_form_param(body, "app_id")
+          let m_raw = w7_form_param(body, "manifest")
+          match base_codec::json_parse(m_raw) {
+            Ok(j) => {
+              let sj = base_codec::json_stringify(j)
+              if aid == "A2" {
+                next = FakeSlackState::{ ..next, manifest2_json: sj, manifest_updates: next.manifest_updates + 1 }
+              } else {
+                next = FakeSlackState::{ ..next, manifest_json: sj, manifest_updates: next.manifest_updates + 1 }
+              }
+              resp = "{\"ok\":true}"
+            }
+            Err(_) => resp = "{\"ok\":false,\"error\":\"invalid_manifest\"}"
+          }
+        } else if method == "apps.manifest.create" {
+          resp = "{\"ok\":true,\"app_id\":\"A0NEW\",\"credentials\":{\"client_id\":\"C1\",\"client_secret\":\"S1\"}}"
+        } else if method == "oauth.v2.access" {
+          next = FakeSlackState::{ ..next, last_oauth_code: w7_form_param(body, "code") }
+          resp = "{\"ok\":true,\"access_token\":\"xoxb-installed\",\"team\":{\"name\":\"Acme\"}}"
+        } else if method == "apps.icon.set" {
+          next = FakeSlackState::{ ..next, icon_uploads: next.icon_uploads + 1 }
+          resp = "{\"ok\":true}"
+        } else if method == "agents.sessions.setStatus" {
+          let status_v = w7_form_param(body, "status")
+          next = FakeSlackState::{ ..next, set_status_count: next.set_status_count + 1, last_status: status_v }
+          let cur_m = match base_codec::json_parse(next.manifest_json) { Ok(j) => j; Err(_) => base_codec::json_null() }
+          let has_view = match base_codec::json_get(base_codec::json_get(cur_m, "features").unwrap_or(base_codec::json_null()), "agent_view") {
+            Some(Obj(_)) => true
+            _ => false
+          }
+          resp = if has_view { "{\"ok\":true}" } else { "{\"ok\":false,\"error\":\"not_authorized\"}" }
+        } else if method == "assistant.threads.setStatus" || method == "reactions.add" {
+          next = FakeSlackState::{ ..next, fallback_calls: next.fallback_calls + 1 }
+          resp = "{\"ok\":true}"
+        }
+        st_mu.set(next)
+        st_mu.unlock()
+        if delay > 0 { sleep_ms(w, delay) }
+        w7_send_json_resp(w, fd, resp, extra_hdr="Date: Tue, 14 Nov 2023 22:13:20 GMT\r\n")
+        tcp_close(w, fd)
+      })
+    }
+    tcp_close(w, listener)
+  })
+  Ok(port)
+}
+
+fn w7_http_json(method : String, port : Int, path : String, body : String) -> Result[(Int, base_codec::Json), String] {
+  let url = "http://127.0.0.1:" + port.to_string() + path
+  let hdrs = [("Content-Type", "application/json"), ("Host", "127.0.0.1:" + port.to_string())]
+  let (st, text, _) = host_connects::http_request(method, url, hdrs, body, 10000)?
+  let j = match base_codec::json_parse(text) { Ok(v) => v; Err(_) => base_codec::json_null() }
+  Ok((st, j))
+}
+
+fn test_wave7_slack_subscription_apps_and_routes(w : World, base : String) -> Result[Unit, String] {
+  let dir = base + "/w7-slack-live"
+  if !station_sys::mkdir_p(dir + "/mesh") { return Err("mkdir " + dir) }
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => return Err(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => { db.close(); return Err(e.message) } }
+  let _ = station_store::install_session_counts(db)
+  let _ = host_sessions::read_indexes(db)
+  db.close()
+
+  // Seed cloud.json so OAuth redirect URL uses https://cloud.test/slack/installed
+  let cloud_json = "{\"origin\":\"https://cloud.test\",\"station\":\"st\",\"workspace\":\"ws\",\"workspace_name\":\"Team\",\"name\":\"s0\"}"
+  if !station_sys::write_file_atomic(dir + "/mesh/cloud.json", cloud_json.to_bytes()) { return Err("write cloud.json") }
+
+  // Seed config.json with expiring token for owner (triggers rotation under SLACK_ROTATE_LOCK),
+  // a second team T2 for multi-team disambiguation, a stranger's token T3, and connect `cl`.
+  let now_ms = clock_now_ms(w)
+  let cfg_json =
+  "{\"connects\":[" +
+  "{\"id\":\"cl\",\"kind\":\"slack\",\"createdBy\":{\"id\":\"local\",\"name\":\"Local\"},\"slack\":{\"appToken\":\"xapp-test\",\"botToken\":\"xoxb-test\",\"appId\":\"A1\",\"team\":{\"id\":\"T1\",\"name\":\"Acme\"}}}," +
+  "{\"id\":\"cl2\",\"kind\":\"slack\",\"createdBy\":{\"id\":\"local\",\"name\":\"Local\"},\"slack\":{\"appToken\":\"xapp-test-2\",\"botToken\":\"xoxb-test-2\",\"appId\":\"A2\",\"team\":{\"id\":\"T1\",\"name\":\"Acme\"}}}" +
+  "]," +
+  "\"slackConfigTokens\":[" +
+  "{\"by\":\"local\",\"teamId\":\"T1\",\"accessToken\":\"old-t1\",\"refreshToken\":\"refresh-t1\",\"expiresAt\":" + (now_ms + 1000L).to_string() + ",\"owner\":{\"team\":\"Acme\",\"user\":\"Ada\"}}," +
+  "{\"by\":\"local\",\"teamId\":\"T2\",\"accessToken\":\"tok-t2\",\"refreshToken\":\"refresh-t2\",\"expiresAt\":" + (now_ms + 3600000L).to_string() + ",\"owner\":{\"team\":\"Other\",\"user\":\"Ada\"}}," +
+  "{\"by\":\"bob@example.com\",\"teamId\":\"T3\",\"accessToken\":\"tok-t3\",\"refreshToken\":\"refresh-t3\",\"expiresAt\":" + (now_ms + 3600000L).to_string() + ",\"owner\":{\"team\":\"Theirs\",\"user\":\"Bob\"}}" +
+  "]}"
+  if !station_sys::write_file_atomic(dir + "/config.json", cfg_json.to_bytes()) { return Err("write config.json") }
+
+  let st_mu = Mutex::new(FakeSlackState::{
+    manifest_json: base_codec::json_stringify(w7_make_base_manifest("old", false, false)),
+    manifest2_json: base_codec::json_stringify(w7_make_base_manifest("old2", true, true)),
+    rotations: 0,
+    export_next_tokens: 0,
+    set_status_count: 0,
+    last_status: "",
+    fallback_calls: 0,
+    manifest_updates: 0,
+    icon_uploads: 0,
+    last_oauth_code: "",
+    rotate_delay_ms: 60,
+  })
+  let stop = host_runtime::CancelToken::new()
+  let mut err_opt : Option[String] = None
+  scope(w, fn(s : Scope) -> Unit {
+    let slack_port = match start_w7_fake_slack(w, s, st_mu, stop) {
+      Ok(p) => p
+      Err(e) => { err_opt = Some(e); return }
+    }
+    let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), ("http://127.0.0.1:" + slack_port.to_string()).as_cstr(), 1)
+
+    let http_listener = tcp_listen(w, "127.0.0.1", 0)
+    if http_listener < 0 { err_opt = Some("http tcp_listen failed"); host_runtime::cancel(stop); return }
+    let http_port = tcp_local_port(w, http_listener)
+
+    let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let admin_box = match admin_res { Ok(b) => b; Err(e) => { err_opt = Some(e); tcp_close(w, http_listener); host_runtime::cancel(stop); return } }
+    let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let events_box = match events_res { Ok(b) => b; Err(e) => { err_opt = Some(e); admin_box.release(w); tcp_close(w, http_listener); host_runtime::cancel(stop); return } }
+    let sess_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+    let sess_box = match sess_res { Ok(b) => b; Err(e) => { err_opt = Some(e); admin_box.release(w); events_box.release(w); tcp_close(w, http_listener); host_runtime::cancel(stop); return } }
+    let sess_ready : Channel[Bool] = Channel::new(1)
+    let http_ready : Channel[Bool] = Channel::new(1)
+
+    let routes = host_http::Routes::new()
+    host_sessions::register(routes, sess_box, true, data=dir)
+    let rib = host_sessions::ReadIndexBuilder::start(w, s, dir + "/stillfail.db", stop)
+    let cleanup = fn() -> Unit {
+      rib.stop()
+      host_runtime::cancel(stop)
+      let _ = unsetenv("STILLFAIL_SLACK_API".as_cstr())
+    }
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, dir, "", http_port, admin_box, events_box, sess_box, sess_ready, stop)
+    })
+    spawn(s, fn() -> Unit {
+      let _ = host_http::serve_routes(w, None, stop, http_listener, host_http::Door::Admin, admin_box, fn() -> String { "{\"ok\":true}" }, http_ready, move routes)
+    })
+    let _ = sess_ready.recv_timeout(5000L)
+    let _ = http_ready.recv_timeout(5000L)
+
+    // (0) slack-stop: live HTTP `Date` header from Slack API (`Tue, 14 Nov 2023 22:13:20 GMT` = 1700000000000ms)
+    //     MUST enter the clock offset table via `host_connects::slack_api_call` so `slack_stop_local_at_ms`
+    //     maps Slack event timestamps onto the station's local clock!
+    match host_connects::slack_api_call(w, dir, "cl", "ws", "ws", "auth.test", base_codec::json_obj([])) {
+      Ok(_) => ()
+      Err(e) => { err_opt = Some("slack_api_call auth.test failed: " + e); cleanup(); return }
+    }
+    let after_date_now = clock_now_ms(w)
+    match host_connects::slack_stop_local_at_ms("cl", "1700000005.000000") {
+      Some(local_ms) => {
+        let expected = after_date_now + 5000L
+        let diff = if local_ms > expected { local_ms - expected } else { expected - local_ms }
+        if diff > 15000L {
+          err_opt = Some("slack-stop HTTP Date offset wrong: local_ms=" + local_ms.to_string() + " expected~" + expected.to_string())
+          cleanup()
+          return
+        }
+      }
+      None => {
+        err_opt = Some("slack-stop HTTP Date header was not recorded into clock offset table")
+        cleanup()
+        return
+      }
+    }
+
+    // (A) slack-subscription: live `slack_call_working` hits `not_authorized`, invokes registered
+    //     upgrade hook (which also rotates expiring T1 token under SLACK_ROTATE_LOCK), upgrades
+    //     manifest (`agent_view` + `agent_session_stopped`), and retries `agents.sessions.setStatus` -> Ok!
+    let _ = host_connects::slack_call_working(w, dir, "cl", "ws", "ws", "C1", "1.1", Some("1.1"), "working", "")
+    let st1 = st_mu.lock()
+    let sc1 = st1.set_status_count
+    let fb1 = st1.fallback_calls
+    let mu1 = st1.manifest_updates
+    let rot1 = st1.rotations
+    st_mu.unlock()
+    if sc1 != 2 || fb1 != 0 || mu1 != 1 || rot1 != 1 {
+      err_opt = Some("slack-subscription live retry mismatch: setStatus=" + sc1.to_string() + " fallback=" + fb1.to_string() + " updates=" + mu1.to_string() + " rotations=" + rot1.to_string())
+      cleanup()
+      return
+    }
+
+    // (B1) slack-apps: true 2-thread OS concurrency barrier across TWO DIFFERENT APPS (`cl`/`A1` & `cl2`/`A2`)
+    //      sharing team `T1`! Different app IDs bypass `SLACK_EDIT_LOCK`, so ONLY `SLACK_ROTATE_LOCK`
+    //      prevents double rotation (`rotations == 1`) and ensures BOTH exports receive `"next-access"`.
+    let cfg_race =
+    "{\"connects\":[" +
+    "{\"id\":\"cl\",\"kind\":\"slack\",\"createdBy\":{\"id\":\"local\",\"name\":\"Local\"},\"slack\":{\"appToken\":\"xapp-test\",\"botToken\":\"xoxb-test\",\"appId\":\"A1\",\"team\":{\"id\":\"T1\",\"name\":\"Acme\"}}}," +
+    "{\"id\":\"cl2\",\"kind\":\"slack\",\"createdBy\":{\"id\":\"local\",\"name\":\"Local\"},\"slack\":{\"appToken\":\"xapp-test-2\",\"botToken\":\"xoxb-test-2\",\"appId\":\"A2\",\"team\":{\"id\":\"T1\",\"name\":\"Acme\"}}}" +
+    "]," +
+    "\"slackConfigTokens\":[" +
+    "{\"by\":\"local\",\"teamId\":\"T1\",\"accessToken\":\"old-race\",\"refreshToken\":\"refresh-race\",\"expiresAt\":" + (clock_now_ms(w) + 1000L).to_string() + ",\"owner\":{\"team\":\"Acme\",\"user\":\"Ada\"}}," +
+    "{\"by\":\"local\",\"teamId\":\"T2\",\"accessToken\":\"tok-t2\",\"refreshToken\":\"refresh-t2\",\"expiresAt\":" + (clock_now_ms(w) + 3600000L).to_string() + ",\"owner\":{\"team\":\"Other\",\"user\":\"Ada\"}}," +
+    "{\"by\":\"bob@example.com\",\"teamId\":\"T3\",\"accessToken\":\"tok-t3\",\"refreshToken\":\"refresh-t3\",\"expiresAt\":" + (clock_now_ms(w) + 3600000L).to_string() + ",\"owner\":{\"team\":\"Theirs\",\"user\":\"Bob\"}}" +
+    "]}"
+    let _ = station_sys::write_file_atomic(dir + "/config.json", cfg_race.to_bytes())
+    let st_r0 = st_mu.lock()
+    st_mu.set(FakeSlackState::{ ..st_r0, rotations: 0, export_next_tokens: 0, manifest_updates: 0 })
+    st_mu.unlock()
+
+    let rot_barrier = AtomicInt::new(0)
+    let rot_go = AtomicInt::new(0)
+    let rot_a : Channel[Int] = Channel::new(1)
+    let rot_b : Channel[Int] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let _ = rot_barrier.fetch_add(1)
+      while rot_go.load() == 0 { sleep_ms(w, 1) }
+      let code = match w7_http_json("GET", http_port, "/admin-api/connects/cl/slack-app", "") { Ok((c, _)) => c; Err(_) => -1 }
+      let _ = rot_a.send(code)
+    })
+    spawn(s, fn() -> Unit {
+      let _ = rot_barrier.fetch_add(1)
+      while rot_go.load() == 0 { sleep_ms(w, 1) }
+      let code = match w7_http_json("GET", http_port, "/admin-api/connects/cl2/slack-app", "") { Ok((c, _)) => c; Err(_) => -1 }
+      let _ = rot_b.send(code)
+    })
+    while rot_barrier.load() < 2 { sleep_ms(w, 1) }
+    rot_go.store(1)
+    let cra = rot_a.recv_timeout(10000L).unwrap_or(Some(-1)).unwrap_or(-1)
+    let crb = rot_b.recv_timeout(10000L).unwrap_or(Some(-1)).unwrap_or(-1)
+    let st_rot = st_mu.lock()
+    let rot_cnt = st_rot.rotations
+    let exp_next = st_rot.export_next_tokens
+    st_mu.unlock()
+    if cra != 200 || crb != 200 || rot_cnt != 1 || exp_next != 2 {
+      err_opt = Some("2-app SLACK_ROTATE_LOCK barrier failed: cra=" + cra.to_string() + " crb=" + crb.to_string() + " rot=" + rot_cnt.to_string() + " export_next=" + exp_next.to_string())
+      cleanup()
+      return
+    }
+
+    // (B2) slack-apps: true 2-thread OS concurrency barrier on the SAME app (`cl`/`A1`) proving
+    //      `SLACK_EDIT_LOCK` serializes concurrent edits without clobbering (`name` + `description`).
+    let st_r = st_mu.lock()
+    st_mu.set(FakeSlackState::{ ..st_r, manifest_updates: 0 })
+    st_mu.unlock()
+
+    let barrier = AtomicInt::new(0)
+    let go = AtomicInt::new(0)
+    let r_a : Channel[Int] = Channel::new(1)
+    let r_b : Channel[Int] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let _ = barrier.fetch_add(1)
+      while go.load() == 0 { sleep_ms(w, 1) }
+      let code = match w7_http_json("PUT", http_port, "/admin-api/connects/cl/slack-app", "{\"name\":\"after\"}") { Ok((c, _)) => c; Err(_) => -1 }
+      let _ = r_a.send(code)
+    })
+    spawn(s, fn() -> Unit {
+      let _ = barrier.fetch_add(1)
+      while go.load() == 0 { sleep_ms(w, 1) }
+      let code = match w7_http_json("PUT", http_port, "/admin-api/connects/cl/slack-app", "{\"description\":\"desc-after\"}") { Ok((c, _)) => c; Err(_) => -1 }
+      let _ = r_b.send(code)
+    })
+    while barrier.load() < 2 { sleep_ms(w, 1) }
+    go.store(1)
+    let ca = r_a.recv_timeout(10000L).unwrap_or(Some(-1)).unwrap_or(-1)
+    let cb = r_b.recv_timeout(10000L).unwrap_or(Some(-1)).unwrap_or(-1)
+    let st2 = st_mu.lock()
+    let upd2 = st2.manifest_updates
+    let m2_j = match base_codec::json_parse(st2.manifest_json) { Ok(j) => j; Err(_) => base_codec::json_null() }
+    let final_name = w7_json_str(base_codec::json_get(m2_j, "display_information").unwrap_or(base_codec::json_null()), "name")
+    let final_desc = w7_json_str(base_codec::json_get(m2_j, "display_information").unwrap_or(base_codec::json_null()), "description")
+    st_mu.unlock()
+    if ca != 200 || cb != 200 || upd2 != 2 || final_name != "after" || final_desc != "desc-after" {
+      err_opt = Some("2-thread SLACK_EDIT_LOCK barrier failed: ca=" + ca.to_string() + " cb=" + cb.to_string() + " upd=" + upd2.to_string() + " name=" + final_name + " desc=" + final_desc)
+      cleanup()
+      return
+    }
+
+    // (C) slack-routes: POST /admin-api/slack/apps, POST /admin-api/slack/installs, DELETE /admin-api/slack/apps/:id,
+    //     GET /admin-api/connects/cl/slack-app, PUT /admin-api/connects/cl/slack-app (with icon + validation).
+    let (st_amb, _) = match w7_http_json("POST", http_port, "/admin-api/slack/apps", "{\"settings\":{\"name\":\"ember\"}}") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    if st_amb != 400 { err_opt = Some("expected 400 for ambiguous multi-team POST /slack/apps, got " + st_amb.to_string()); cleanup(); return }
+    let (st_other, _) = match w7_http_json("POST", http_port, "/admin-api/slack/apps", "{\"team\":\"T3\",\"settings\":{\"name\":\"x\"}}") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    if st_other != 400 { err_opt = Some("expected 400 for another owner's team T3, got " + st_other.to_string()); cleanup(); return }
+    let (st_mk, mk_j) = match w7_http_json("POST", http_port, "/admin-api/slack/apps", "{\"team\":\"T2\",\"settings\":{\"name\":\"Helper\",\"description\":\"Hi\",\"groups\":{\"dm\":false}}}") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    if st_mk != 200 || w7_json_str(mk_j, "appId") != "A0NEW" { err_opt = Some("POST /slack/apps failed: " + st_mk.to_string() + " " + base_codec::json_stringify(mk_j)); cleanup(); return }
+
+    // Unknown install state refused with 400; real saved state exchanges OAuth code via oauth.v2.access!
+    let (st_bad_ins, _) = match w7_http_json("POST", http_port, "/admin-api/slack/installs", "{\"code\":\"c\",\"state\":\"ws/st~other\"}") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    if st_bad_ins != 400 { err_opt = Some("expected 400 for unknown install state, got " + st_bad_ins.to_string()); cleanup(); return }
+    let saved_raw = match fs_read(w, dir + "/config.json") { Ok(s) => s; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    let saved_j = match base_codec::json_parse(saved_raw) { Ok(v) => v; Err(_) => base_codec::json_null() }
+    let mut app_state = ""
+    match base_codec::json_get(saved_j, "slackApps") {
+      Some(Arr(xs)) if xs.length() > 0 => app_state = w7_json_str(base_codec::json_get(xs[0], "oauth").unwrap_or(base_codec::json_null()), "state")
+      _ => ()
+    }
+    if app_state == "" { err_opt = Some("slackApps[0].oauth.state missing in config.json"); cleanup(); return }
+    let (st_ins, ins_j) = match w7_http_json("POST", http_port, "/admin-api/slack/installs", "{\"code\":\"the-code\",\"state\":\"" + app_state + "\"}") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    if st_ins != 200 || w7_json_str(ins_j, "team") != "Acme" { err_opt = Some("POST /slack/installs failed: " + st_ins.to_string() + " " + base_codec::json_stringify(ins_j)); cleanup(); return }
+
+    // Warm overview / session_counts_meta so overview-returning DELETE /slack/apps/:id is admitted.
+    let _ = w7_http_json("GET", http_port, "/admin-api/overview", "")
+    sleep_ms(w, 80)
+    // DELETE /admin-api/slack/apps/A0NEW succeeds; missing app returns 404.
+    let (st_del_miss, _) = match w7_http_json("DELETE", http_port, "/admin-api/slack/apps/A0MISSING", "") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    let (st_del_ok, _) = match w7_http_json("DELETE", http_port, "/admin-api/slack/apps/A0NEW", "") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    if st_del_miss != 404 || st_del_ok != 200 { err_opt = Some("DELETE /slack/apps status mismatch: miss=" + st_del_miss.to_string() + " ok=" + st_del_ok.to_string()); cleanup(); return }
+
+    // GET /admin-api/connects/cl/slack-app + PUT with invalid color (400) + PUT with icon upload (200).
+    let (st_get, get_j) = match w7_http_json("GET", http_port, "/admin-api/connects/cl/slack-app", "") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    if st_get != 200 || w7_json_str(get_j, "state") != "ok" || w7_json_str(get_j, "appId") != "A1" { err_opt = Some("GET /connects/cl/slack-app failed: " + base_codec::json_stringify(get_j)); cleanup(); return }
+    let (st_bad_col, _) = match w7_http_json("PUT", http_port, "/admin-api/connects/cl/slack-app", "{\"backgroundColor\":\"not-a-color\"}") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    if st_bad_col != 400 { err_opt = Some("expected 400 for bad backgroundColor, got " + st_bad_col.to_string()); cleanup(); return }
+    let (st_icon, _) = match w7_http_json("PUT", http_port, "/admin-api/connects/cl/slack-app", "{\"backgroundColor\":\"#112233\",\"icon\":\"data:image/png;base64,iVBORw0KGgo=\"}") { Ok(v) => v; Err(e) => { err_opt = Some(e); cleanup(); return } }
+    let st3 = st_mu.lock()
+    let icons = st3.icon_uploads
+    st_mu.unlock()
+    if st_icon != 200 || icons != 1 { err_opt = Some("PUT /connects/cl/slack-app icon failed: st=" + st_icon.to_string() + " icons=" + icons.to_string()); cleanup(); return }
+
+    cleanup()
+  })
+  match err_opt {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}

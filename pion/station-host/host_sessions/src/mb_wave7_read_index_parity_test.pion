@@ -1,0 +1,356 @@
+// Wave 7 production ReadIndexBuilder parity tests for:
+// - station/test/mb-archive-marks.test.ts:74-113 (pending-write / handover deferral, SQLITE_BUSY retry without dropping waiters, and full completion)
+// - station/test/mb-said.test.ts:138-152 (ReadIndexBuilder::prepare_said waiter scheduling, SQLITE_BUSY scan preservation, and drain_cancelled_said guard cleanup)
+
+import "base_codec"
+import "builders_core"
+import "builders_requested"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn w7_ri_tmp_db(tag : String) -> (String, String) {
+  let dir = station_sys::tmpdir() + "/sf-w7-ri-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp dir")
+  (dir, dir + "/stillfail.db")
+}
+
+fn w7_ri_cleanup(dir : String) -> Unit {
+  for suf in ["", "-wal", "-shm"] {
+    let _ = station_sys::unlink(dir + "/stillfail.db" + suf)
+  }
+  let _ = station_sys::rmdir(dir)
+}
+
+fn w7_ri_count(db : sql_db::Db, sql : String) -> Int64 {
+  match db.all(sql, []) {
+    Ok(rows) if rows.length() == 1 => match rows[0].get("n") {
+      Some(base_codec::Json::Num(n, _)) => n.to_int64()
+      _ => -1L
+    }
+    _ => -1L
+  }
+}
+
+fn w7_ri_am_ready(db : sql_db::Db) -> Bool {
+  match readops_chats::archive_marks_ready(db) {
+    Ok(b) => b
+    Err(_) => false
+  }
+}
+
+test "w7-archive-marks: ReadIndexBuilder defers under handover gate and BEGIN IMMEDIATE write lock, then finishes waiters and marks index ready" {
+  let (dir, db_path) = w7_ri_tmp_db("am")
+  let store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("open store: " + e.message)
+  }
+  let db = store.db
+  // Drop archive_marks index artifacts to simulate an unindexed legacy database.
+  debug_assert(
+    db.exec(
+      "DROP TRIGGER IF EXISTS archive_pin_before_add; DROP TRIGGER IF EXISTS archive_pin_add; DROP TRIGGER IF EXISTS archive_pin_before_change; DROP TRIGGER IF EXISTS archive_pin_change; DROP TRIGGER IF EXISTS archive_pin_drop;" +
+      "DROP TRIGGER IF EXISTS archive_keep_before_add; DROP TRIGGER IF EXISTS archive_keep_add; DROP TRIGGER IF EXISTS archive_keep_before_change; DROP TRIGGER IF EXISTS archive_keep_change; DROP TRIGGER IF EXISTS archive_keep_drop;" +
+      "DROP TABLE IF EXISTS archive_pin_rows; DROP TABLE IF EXISTS archive_keep_rows; DROP TABLE IF EXISTS archive_pin_replaced; DROP TABLE IF EXISTS archive_keep_replaced; DROP TABLE IF EXISTS archive_mark_meta;",
+    ).is_ok(),
+    "drop archive mark tables",
+  )
+  debug_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<240 {
+        let tid = (i + 1).to_int64()
+        let key = "chat:am-" + i.to_string()
+        debug_assert(
+          d.run(
+            "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(?1,'ember','CHAT',?2,?3,1)",
+            [base_codec::json_num(tid.to_double()), base_codec::json_str("ts-" + i.to_string()), base_codec::json_str("t-" + i.to_string())],
+          ).is_ok(),
+          "insert thread",
+        )
+        debug_assert(
+          d.run(
+            "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?2,1,100,'ws1')",
+            [base_codec::json_str(key), base_codec::json_str("tok-" + i.to_string())],
+          ).is_ok(),
+          "insert session",
+        )
+        debug_assert(
+          d.run(
+            "INSERT INTO pins(viewer,session,at) VALUES('alice@example.com',?1,?2)",
+            [base_codec::json_str(key), base_codec::json_int(1000 + i)],
+          ).is_ok(),
+          "insert pin",
+        )
+        if i % 3 == 0 {
+          debug_assert(
+            d.run(
+              "INSERT OR REPLACE INTO kept_chats(viewer,thread) VALUES('alice@example.com',?1)",
+              [base_codec::json_num(tid.to_double())],
+            ).is_ok(),
+            "insert kept_chat",
+          )
+        }
+      }
+      Ok(())
+    }).is_ok(),
+    "seed pins and kept_chats",
+  )
+  debug_assert(!w7_ri_am_ready(db), "not ready before build")
+
+  let parent_stop = host_runtime::CancelToken::new()
+  let builder = ReadIndexBuilder::new(db_path, parent_stop, handover_open=false)
+  let cancel = host_runtime::CancelToken::new()
+  let waiter = match builder.try_register_waiter(KEY_ARCHIVE_MARKS, cancel) {
+    Some(ch) => ch
+    None => panic("register archive_marks waiter")
+  }
+  let cc = builders_requested::Cc::new()
+
+  // 1. Handover gate closed: step_one_with must defer and write nothing.
+  match builder.step_one_with(db, cc) {
+    Ok(did) => debug_assert(!did, "no work while handover gate closed")
+    Err(_) => panic("unexpected error while handover closed")
+  }
+  debug_assert(waiter.recv_timeout(0L) is Err(_), "waiter still pending while handover closed")
+  debug_assert(!w7_ri_am_ready(db), "still not ready while handover closed")
+
+  // 2. Open handover gate, but hold a foreground BEGIN IMMEDIATE write lock on a second connection.
+  builder.release_handover()
+  let builder_db = match sql_db::Db::attach(db_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("open builder_db: " + e.message)
+  }
+  let fg_writer = match sql_db::Db::attach(db_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("open fg_writer: " + e.message)
+  }
+  debug_assert(fg_writer.exec("BEGIN IMMEDIATE").is_ok(), "fg_writer acquires write lock")
+  match builder.step_one_with(builder_db, cc) {
+    Err(e) => debug_assert(is_step_busy(e), "expected SQLITE_BUSY under foreground write lock")
+    Ok(_) => panic("expected SQLITE_BUSY while foreground writer holds lock")
+  }
+  debug_assert(waiter.recv_timeout(0L) is Err(_), "waiter preserved across SQLITE_BUSY")
+
+  // 3. Release foreground write lock; stepping builder completes archive_marks and resolves waiter.
+  debug_assert(fg_writer.exec("ROLLBACK").is_ok(), "fg_writer rollback")
+  fg_writer.close()
+
+  let mut steps = 0
+  while steps < 64 {
+    steps = steps + 1
+    match builder.step_one_with(builder_db, cc) {
+      Ok(true) => ()
+      Ok(false) => break
+      Err(_) => panic("unexpected step error after write lock released")
+    }
+    if w7_ri_am_ready(builder_db) {
+      break
+    }
+  }
+  debug_assert(steps >= 4, "expected multi-batch archive_marks backfill, steps=" + steps.to_string())
+  match waiter.recv_timeout(0L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("expected archive_marks waiter to resolve Ok")
+  }
+  debug_assert(w7_ri_am_ready(db), "archive_marks_ready == true")
+  debug_assert(w7_ri_count(db, "SELECT COUNT(*) AS n FROM archive_pin_rows") == 240L, "all 240 pins indexed")
+  debug_assert(w7_ri_count(db, "SELECT COUNT(*) AS n FROM archive_keep_rows") == 80L, "all 80 kept_chats indexed")
+
+  builder.stop()
+  builder_db.close()
+  store.close()
+  w7_ri_cleanup(dir)
+}
+
+test "w7-said: ReadIndexBuilder schedules multi-thread said_step under handover/busy deferral and drains cancelled guard" {
+  let (dir, db_path) = w7_ri_tmp_db("said")
+  let store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("open store: " + e.message)
+  }
+  let db = store.db
+  debug_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      // Thread 1 (long: 200 entries), Thread 2 (short: 4 entries), Thread 3 (to cancel mid-scan: 200 entries).
+      for tid in [1L, 2L, 3L] {
+        debug_assert(
+          d.run(
+            "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(?1,'ember','CHAT',?2,?3,1)",
+            [base_codec::json_num(tid.to_double()), base_codec::json_str("s-" + tid.to_string()), base_codec::json_str("st-" + tid.to_string())],
+          ).is_ok(),
+          "insert thread",
+        )
+      }
+      for n in 1..<201 {
+        let role = if n == 1 { "agent" } else { "person" }
+        let author = if n == 1 { "agent:1" } else { "me" }
+        debug_assert(
+          d.run(
+            "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at,text) VALUES(1,?1,'message',?2,?3,?4,?5,'msg')",
+            [base_codec::json_int(n), base_codec::json_str(role), base_codec::json_str(author), base_codec::json_str("t1-" + n.to_string()), base_codec::json_int(n * 10)],
+          ).is_ok(),
+          "insert entry t1",
+        )
+        debug_assert(
+          d.run(
+            "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at,text) VALUES(3,?1,'message',?2,?3,?4,?5,'msg')",
+            [base_codec::json_int(n), base_codec::json_str(role), base_codec::json_str(author), base_codec::json_str("t3-" + n.to_string()), base_codec::json_int(n * 10)],
+          ).is_ok(),
+          "insert entry t3",
+        )
+      }
+      for n in 1..<5 {
+        debug_assert(
+          d.run(
+            "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at,text) VALUES(2,?1,'message','person','me',?2,?3,'msg')",
+            [base_codec::json_int(n), base_codec::json_str("t2-" + n.to_string()), base_codec::json_int(n * 10)],
+          ).is_ok(),
+          "insert entry t2",
+        )
+      }
+      debug_assert(
+        d.run("UPDATE thread_state SET said_other_known=0, said_other_n=NULL WHERE thread IN (1,2,3)", []).is_ok(),
+        "reset thread_state",
+      )
+      Ok(())
+    }).is_ok(),
+    "seed said threads",
+  )
+
+  let parent_stop = host_runtime::CancelToken::new()
+  let builder = ReadIndexBuilder::new(db_path, parent_stop, handover_open=false)
+  let c12 = host_runtime::CancelToken::new()
+  let w1 = match builder.try_register_waiter(said_key(1L), c12) { Some(ch) => ch; None => panic("w1") }
+  let w2 = match builder.try_register_waiter(said_key(2L), c12) { Some(ch) => ch; None => panic("w2") }
+  let cc = builders_requested::Cc::new()
+  let scans : Map[Int64, builders_requested::SaidScan] = Map::new()
+
+  // 1. Handover closed: nothing runs.
+  match builder.step_one_with(db, cc, said_scans=Some(scans)) {
+    Ok(did) => debug_assert(!did, "no said work while handover closed")
+    Err(_) => panic("unexpected error")
+  }
+  debug_assert(w7_ri_count(db, "SELECT said_other_known AS n FROM thread_state WHERE thread=1") == 0L, "t1 still unknown")
+  debug_assert(w7_ri_count(db, "SELECT said_other_known AS n FROM thread_state WHERE thread=2") == 0L, "t2 still unknown")
+
+  // 2. Open handover, hold BEGIN IMMEDIATE on fg_writer -> SQLITE_BUSY preserves waiters.
+  builder.release_handover()
+  let builder_db = match sql_db::Db::attach(db_path, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  let fg_writer = match sql_db::Db::attach(db_path, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(fg_writer.exec("BEGIN IMMEDIATE").is_ok(), "fg_writer lock")
+  match builder.step_one_with(builder_db, cc, said_scans=Some(scans), on_err=Some(fn(k : String, m : String) -> Unit { panic("unexpected on_err " + k + ": " + m) })) {
+    Err(e) => debug_assert(is_step_busy(e), "expected SQLITE_BUSY on said_step")
+    Ok(did) => panic("expected SQLITE_BUSY, got Ok(" + did.to_string() + "), scans=" + scans.length().to_string())
+  }
+  debug_assert(fg_writer.exec("ROLLBACK").is_ok(), "fg_writer rollback")
+  fg_writer.close()
+
+  // 3. Step to completion for threads 1 & 2.
+  let mut steps = 0
+  while steps < 64 {
+    steps = steps + 1
+    match builder.step_one_with(builder_db, cc, said_scans=Some(scans)) {
+      Ok(true) => ()
+      Ok(false) => break
+      Err(_) => panic("unexpected said_step error")
+    }
+    if w7_ri_count(builder_db, "SELECT COUNT(*) AS n FROM thread_state WHERE thread IN (1,2) AND said_other_known=1") == 2L {
+      break
+    }
+  }
+  match w1.recv_timeout(0L) { Ok(Some(Ok(_))) => (); _ => panic("w1 must resolve Ok") }
+  match w2.recv_timeout(0L) { Ok(Some(Ok(_))) => (); _ => panic("w2 must resolve Ok") }
+  debug_assert(w7_ri_count(db, "SELECT said_other_known AS n FROM thread_state WHERE thread=1") == 1L, "t1 known")
+  debug_assert(w7_ri_count(db, "SELECT said_other_known AS n FROM thread_state WHERE thread=2") == 1L, "t2 known")
+  debug_assert(w7_ri_count(db, "SELECT COUNT(*) AS n FROM said_state_guard") == 0L, "no guard left after completion")
+
+  // 4. Mid-scan cancellation of thread 3: step once to install live guard, cancel waiter, verify drain_cancelled_said removes guard.
+  let c3 = host_runtime::CancelToken::new()
+  let _ = match builder.try_register_waiter(said_key(3L), c3) { Some(ch) => ch; None => panic("w3") }
+  match builder.step_one_with(builder_db, cc, said_scans=Some(scans)) {
+    Ok(true) => ()
+    _ => panic("expected first slice of thread 3 to run")
+  }
+  debug_assert(w7_ri_count(builder_db, "SELECT COUNT(*) AS n FROM said_state_guard WHERE thread=3 AND ready=0") == 1L, "live guard installed for thread 3")
+  host_runtime::cancel(c3)
+  builder.prune_cancelled_key(said_key(3L))
+  match builder.step_one_with(builder_db, cc, said_scans=Some(scans)) {
+    Ok(_) => ()
+    Err(_) => panic("drain_cancelled_said must succeed")
+  }
+  debug_assert(w7_ri_count(builder_db, "SELECT COUNT(*) AS n FROM said_state_guard WHERE thread=3") == 0L, "cancelled guard deleted by drain_cancelled_said")
+
+  builder.stop()
+  builder_db.close()
+  store.close()
+  w7_ri_cleanup(dir)
+}
+
+test "w7-enqueue-keys-rr: enqueue_keys(tc:s) then try_register_waiter(tc:s) resolves Ok without hanging" {
+  let (dir, db_path) = w7_ri_tmp_db("enq-rr")
+  let store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("open store: " + e.message)
+  }
+  let db = store.db
+  debug_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      debug_assert(
+        d.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s','ember','thread','claude','cc','/w/s','s',1,1)", []).is_ok(),
+        "insert session s",
+      )
+      for n in 0..<5 {
+        debug_assert(
+          d.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'s','input',?3)", [sql_db::int64_to_json((n + 10).to_int64()), base_codec::json_str("t-" + n.to_string()), base_codec::json_int(n)]).is_ok(),
+          "insert turn",
+        )
+      }
+      Ok(())
+    }).is_ok(),
+    "seed session s turns",
+  )
+  debug_assert(
+    db.exec(
+      "DROP TRIGGER IF EXISTS session_turns_add; DROP TRIGGER IF EXISTS session_turns_drop; DROP TRIGGER IF EXISTS session_turns_before_insert; DROP TRIGGER IF EXISTS session_turns_move; DROP TABLE IF EXISTS session_turns_guard; DROP TABLE IF EXISTS session_turns;",
+    ).is_ok(),
+    "drop session_turns",
+  )
+  debug_assert(station_store::init_schema(db).is_ok(), "reinstall session_turns")
+
+  let parent_stop = host_runtime::CancelToken::new()
+  let builder = ReadIndexBuilder::new(db_path, parent_stop, handover_open=true)
+  // 1. Background enqueue_keys BEFORE any waiter is registered: must push "tc:s" into session_up_queue via is_rr_prefix_key.
+  builder.enqueue_keys([turn_counts_key("s")])
+  // 2. Subsequent waiter registration for the same key hits the already-pending branch and attaches to the waiter list.
+  let cancel = host_runtime::CancelToken::new()
+  let waiter = match builder.try_register_waiter(turn_counts_key("s"), cancel) {
+    Some(ch) => ch
+    None => panic("register tc:s waiter")
+  }
+  let cc = builders_requested::Cc::new()
+  let turn_scans : Map[String, builders_requested::TurnScan] = Map::new()
+  let mut steps = 0
+  while steps < 16 {
+    steps = steps + 1
+    match builder.next_work() {
+      ReadIndexWork::NoneWork => break
+      work => {
+        match builder.run_work_with(db, work, cc, turn_scans=Some(turn_scans)) {
+          Ok(_) => ()
+          Err(_) => panic("unexpected step error")
+        }
+      }
+    }
+  }
+  match waiter.recv_timeout(0L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("tc:s waiter must resolve Ok (would hang forever if enqueue_keys omitted tc: from session_up_queue)")
+  }
+  debug_assert(w7_ri_count(db, "SELECT n FROM session_turns WHERE session='s'") == 5L, "session_turns[s] == 5")
+  builder.stop()
+  store.close()
+  w7_ri_cleanup(dir)
+}

@@ -1,0 +1,340 @@
+// chats asked for here (`chat.create`, `new:…`) and messages sent to them before and after the
+// station made them (`chat.send` by session), while `POST /sessions` and message POSTs are lost, answered late or
+// with 5xx, the station's `chat-shared` row (with the client key) comes before or after the answer, and the stream
+// drops and resumes. Every chat is made once, every message lands once in its chat's thread, in order, nothing stuck.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "store"
+
+struct ChaosNewChats {
+  // the station's sessions by client key: (session key, thread)
+  made : Map[String, (String, Int)]
+  mut next_thread : Int
+  created_500 : Map[String, Bool]
+}
+
+fn chaos_new_emit_row(st : ChaosStation, session : String, th : Int, ck : String) -> Unit {
+  let ev = ChaosEvent::{
+    eid: st.next_eid,
+    raw: "{\"id\":\"" + session + "\",\"thread\":" + th.to_string() + ",\"title\":\"New\",\"clientKey\":\"" + ck + "\",\"mineOf\":[]}",
+  }
+  st.next_eid += 1
+  st.log.push(ev)
+  if st.chunk.is_some() {
+    let conn = st.conn
+    let want = st.rt.now() + st.rng.below(st.max_event_ms + 1).to_int64()
+    st.deliver_at = if st.deliver_at > want { st.deliver_at } else { want }
+    st.rt.after((st.deliver_at - st.rt.now()).to_int(), fn() -> Unit {
+      if st.conn != conn { return }
+      match st.chunk {
+        Some(cb) => {
+          cb(("id: ev-" + ev.eid.to_string() + "\nevent: chat-shared\ndata: " + ev.raw + "\n\n").to_bytes())
+        }
+        None => ()
+      }
+    })
+  }
+}
+
+fn chaos_new_make(st : ChaosStation, chats : ChaosNewChats, ck : String) -> (String, Int) {
+  match chats.made.get(ck) {
+    Some(m) => return m
+    None => ()
+  }
+  let th = chats.next_thread
+  chats.next_thread += 1
+  let session = "s-" + th.to_string()
+  chats.made.set(ck, (session, th))
+  st.entries.set(th, [])
+  chaos_new_emit_row(st, session, th, ck)
+  (session, th)
+}
+
+fn chaos_new_transport(st : ChaosStation, chats : ChaosNewChats) -> StationTransport {
+  let inner = chaos_pages_transport(st)
+  StationTransport::{
+    request_k: fn(m : String, path : String, h : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      if m == "POST" && path == "/sessions" && !st.offline {
+        let ck = match base_codec::json_parse(bytes_to_str(body)) {
+          base_codec::JsonParseResult::Ok(j) => match base_codec::json_get(j, "clientKey") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+          _ => ""
+        }
+        let delay = 1 + st.rng.below(st.max_reply_ms)
+        let answer = fn(made : (String, Int)) -> effect::Exit[HttpReply] {
+          chaos_ok("{\"key\":\"" + made.0 + "\",\"thread\":{\"id\":" + made.1.to_string() + "}}")
+        }
+        let roll = st.rng.below(100)
+        if roll < st.p_drop {
+          chaos_reply(st, delay, effect::Exit::Failed(effect::EffectError::Custom("reset")), k)
+        } else if roll < st.p_drop + st.p_500 && chats.made.get(ck).is_none() {
+          chats.created_500.set(ck, true)
+          chaos_reply(st, delay, effect::Exit::Succeeded(HttpReply::{ status: 500, headers: [], body: "{\"error\":\"boom\"}".to_bytes() }), k)
+        } else {
+          let lost = roll < st.p_drop + st.p_500 + st.p_lost
+          effect::sleep_k(delay / 2, fn(sex : effect::Exit[Unit]) -> Unit {
+            match sex {
+              effect::Exit::Succeeded(_) => {
+                let made = chaos_new_make(st, chats, ck)
+                chaos_reply(st, delay - delay / 2, if lost { effect::Exit::Failed(effect::EffectError::Custom("timeout")) } else { answer(made) }, k)
+              }
+              effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+            }
+          })
+        }
+        return
+      }
+      if m == "GET" && path == "/chats?shared=1" && !st.offline {
+        // (the station's chats as its shared list says them: each made one's row, its client key among it)
+        let rows : Array[String] = []
+        for ck in chats.made.keys() {
+          match chats.made.get(ck) {
+            Some((session, th)) => rows.push("{\"id\":\"" + session + "\",\"thread\":" + th.to_string() + ",\"title\":\"New\",\"clientKey\":\"" + ck + "\",\"mineOf\":[]}")
+            None => ()
+          }
+        }
+        chaos_reply(st, 1 + st.rng.below(st.max_reply_ms), chaos_ok("[" + rows.join(",") + "]"), k)
+        return
+      }
+      (inner.request_k)(m, path, h, body, k)
+    },
+    stream_k: inner.stream_k,
+  }
+}
+
+/// A chat-shared event is replayed as such on a resumed stream (the base station replays `thread` events only).
+fn chaos_new_stream(st : ChaosStation, miss_pct : Int) -> StationEventStream {
+  StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path : String, _h : Array[(String, String)], on_headers : (Array[(String, String)]) -> Unit, on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      st.reqs.push("SSE " + path)
+      if st.offline {
+        effect::sleep_k(10, fn(_s : effect::Exit[Unit]) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("offline"))) })
+        return
+      }
+      st.conn += 1
+      let done : effect::Deferred[Unit] = effect::Deferred::new()
+      st.chunk = Some(on_chunk)
+      st.done = Some(done)
+      st.deliver_at = st.rt.now()
+      let since = match chaos_find(path, "since=ev-") {
+        Some(i) => {
+          let rest = path.slice(i + 9, path.length())
+          let end = match chaos_find(rest, "&") { Some(j) => j; None => rest.length() }
+          match base_codec::parse_int64_str(rest.slice(0, end)) { Some(v) => Some(v.to_int()); None => None }
+        }
+        None => None
+      }
+      let resumes = since.is_some() && st.rng.below(100) >= miss_pct
+      on_headers(if resumes { [("stillfail-resumed", "1")] } else { [] })
+      on_chunk(": ok\n\n".to_bytes())
+      match since {
+        Some(s) => {
+          if resumes {
+            for ev in st.log {
+              if ev.eid > s {
+                let name = if ev.raw.starts_with("{\"id\":\"s-") { "chat-shared" } else { "thread" }
+                on_chunk(("id: ev-" + ev.eid.to_string() + "\nevent: " + name + "\ndata: " + ev.raw + "\n\n").to_bytes())
+              }
+            }
+          } else {
+            on_chunk("event: missed\ndata: {}\n\n".to_bytes())
+          }
+        }
+        None => ()
+      }
+      done.wait_k(fn(dex : effect::Exit[Unit]) -> Unit { k(dex) })
+    },
+  }
+}
+
+/// `b6c2a_cor_setup_core` with a device whose random bytes are drawn (the stand-in shell's are all zero, so every key
+/// a core draws would be the same one).
+fn chaos_new_setup_core(rt : effect::Runtime, seed : Int, name : String, st : String, tr : StationTransport, es : StationEventStream) -> ClientCore {
+  let sim_db = B6c2aSql::new(rt)
+  let rng = effect::Rng::new(seed * 7 + 3)
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    sim_db.answer_fn,
+    fn(n : Int) -> Bytes {
+      let b = Bytes::new(n)
+      for i in 0..<n { b[i] = rng.below(256).to_byte() }
+      b
+    },
+  )
+  let db = match sql::Sql::open(sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let core = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  let ws_json = "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"s1\",\"name\":\"studio\",\"online\":true}]}"
+  let _ = store::upsert_workspace(db, "ws", ws_json, confirmed=Some(1000L))
+  core.set_wire_sink(fn(_j : String, _b : Option[Bytes]) -> Unit {})
+  core.attach_station_transport(st, tr, workspace="ws", event_stream=Some(es))
+  core
+}
+
+fn chaos_new_ok_key(txt : Option[(String, Option[Bytes])]) -> String {
+  match txt {
+    Some((t, _)) => match base_codec::json_parse(t) {
+      base_codec::JsonParseResult::Ok(j) => match base_codec::json_get(j, "ok") {
+        Some(ok) => j_str(ok, "key")
+        None => ""
+      }
+      _ => ""
+    }
+    None => ""
+  }
+}
+
+fn chaos_new_run(seed : Int, steps : Int, miss_pct : Int) -> Option[String] {
+  let rt = effect::Runtime::new_seeded(seed)
+  let st = chaos_new(rt, seed * 15485863 + 11)
+  st.ws = "ws"
+  st.max_reply_ms = 500
+  let chats = ChaosNewChats::{ made: Map::new(), next_thread: 100, created_500: Map::new() }
+  let rng = effect::Rng::new(seed + 7)
+  let stn = "ws/s1"
+  let core = chaos_new_setup_core(rt, seed, "chaos-new-" + seed.to_string(), stn, chaos_new_transport(st, chats), chaos_new_stream(st, miss_pct))
+  core.start()
+  chaos_pages_pump(core, rt, 300)
+  let keys : Array[String] = []
+  // what was sent to each chat (its pending key), in order
+  let sent : Array[(String, String)] = []
+  let mut next_id = 10
+  for step in 0..<steps {
+    let a = rng.below(100)
+    if a < 15 || keys.length() == 0 {
+      let r = core.handle_wire("{\"id\":" + next_id.to_string() + ",\"call\":\"chat.create\",\"params\":{\"station\":\"" + stn + "\",\"runtime\":\"claude\"}}")
+      let key = chaos_new_ok_key(r)
+      if key.length() == 0 {
+        return Some("chat.create answered " + (match r { Some((t, _)) => t; None => "later" }))
+      }
+      keys.push(key)
+    } else if a < 70 {
+      let key = keys[rng.below(keys.length())]
+      let ck = "ck-" + seed.to_string() + "-" + step.to_string()
+      let said = core.handle_wire("{\"id\":" + next_id.to_string() + ",\"call\":\"chat.send\",\"params\":{\"station\":\"" + stn + "\",\"session\":\"" + key + "\",\"text\":\"m " + ck + "\",\"clientKey\":\"" + ck + "\"}}")
+      // (the core draws the message's key itself: what the station knows it by)
+      let mid = match said {
+        Some((t, _)) => match base_codec::json_parse(t) {
+          base_codec::JsonParseResult::Ok(j) => match base_codec::json_get(j, "ok") { Some(ok) => j_str(ok, "id"); None => "" }
+          _ => ""
+        }
+        None => ""
+      }
+      if mid.length() == 0 {
+        return Some("chat.send to " + key + " refused: " + (match said { Some((t, _)) => t; None => "later" }))
+      }
+      sent.push((key, mid))
+      let op_s = match core.local_outbox.pending_of(key) { Some(op) => "made=" + (match op.made { Some(m) => m.0 + "/" + m.1.to_string(); None => "none" }) + " making=" + op.making.to_string() + " listed=" + op.listed.to_string() + " failed=" + op.failed.unwrap_or("-") + " q=" + op.queue.length().to_string(); None => "no-pending" }
+    } else if a < 80 {
+      chaos_drop_stream(st)
+    } else if a < 86 {
+      st.offline = !st.offline
+    }
+    next_id += 1
+    chaos_pages_pump(core, rt, rng.below(400), step=25)
+  }
+  // heal, then the person retries what is shown failed
+  st.offline = false
+  st.p_drop = 0
+  st.p_lost = 0
+  st.p_500 = 0
+  chaos_pages_pump(core, rt, 70000, step=500)
+  for _ in 0..<5 {
+    for key in keys {
+      match core.local_outbox.pending_of(key) {
+        Some(op) if op.failed.is_some() && op.made.is_none() => {
+          next_id += 1
+          let _ = core.local_outbox.make_pending_again(rt, key)
+        }
+        _ => ()
+      }
+    }
+    let failed : Array[(Int, String)] = []
+    for m in core.local_outbox.queued_messages {
+      if m.state == "failed" && !m.final_failed { failed.push((m.thread, m.client_key)) }
+    }
+    for f in failed {
+      next_id += 1
+      let _ = core.handle_wire("{\"id\":" + next_id.to_string() + ",\"call\":\"chat.retry\",\"params\":{\"station\":\"" + stn + "\",\"thread\":" + f.0.to_string() + ",\"id\":\"" + f.1 + "\"}}")
+    }
+    chaos_pages_pump(core, rt, 20000, step=500)
+  }
+  // the person opens each chat made (what its page reads of the station then)
+  let mut sub_id = 900
+  for key in keys {
+    match chats.made.get(key) {
+      Some((_, th)) => {
+        sub_id += 1
+        let _ = core.handle_wire("{\"id\":" + sub_id.to_string() + ",\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + stn + "\",\"thread\":" + th.to_string() + "}}")
+      }
+      None => ()
+    }
+  }
+  chaos_pages_pump(core, rt, 20000, step=500)
+  // ── invariants ──
+  for key in keys {
+    match chats.made.get(key) {
+      None => return Some(key + " was never made by the station (pending: " + (match core.local_outbox.pending_of(key) { Some(op) => "making=" + op.making.to_string() + " failed=" + op.failed.unwrap_or("-") + " unsent=" + op.unsent.to_string() + " queue=" + op.queue.length().to_string(); None => "gone" }) + ")")
+      Some(_) => ()
+    }
+    match core.local_outbox.pending_of(key) {
+      Some(op) if !op.listed => {
+        let row = match store::get_chat_by_client_key(core.db, "ws/s1", key) { sql::SqlResult::Ok(Some(r)) => "db row " + r.id + " " + r.json; sql::SqlResult::Ok(None) => "no db row by key"; _ => "db err" }
+        return Some(row + ": " + key + " still pending after settling: made=" + (match op.made { Some(m) => m.0 + "/" + m.1.to_string(); None => "none" }) + " making=" + op.making.to_string() + " failed=" + op.failed.unwrap_or("-") + " queue=" + op.queue.length().to_string())
+      }
+      _ => ()
+    }
+  }
+  for m in core.local_outbox.queued_messages {
+    return Some("outbox still holds " + m.client_key + " on thread " + m.thread.to_string() + " state=" + m.state + " unreached=" + m.unreached.to_string() + " seq=" + (match m.seq { Some(n) => n.to_string(); None => "none" }))
+  }
+  for s in sent {
+    let (_, th) = match chats.made.get(s.0) { Some(x) => x; None => return Some("no chat for " + s.0) }
+    let entries = match st.entries.get(th) { Some(a) => a; None => [] }
+    let mut count = 0
+    for e in entries { if e.1 == s.1 { count += 1 } }
+    if count != 1 {
+      let other = StringBuilder::new()
+      for t in st.entries.keys() {
+        match st.entries.get(t) {
+          Some(es) => { for e in es { if e.1 == s.1 { other.write_string(" thread " + t.to_string()) } } }
+          None => ()
+        }
+      }
+      return Some(s.1 + " (to " + s.0 + ", thread " + th.to_string() + ") landed " + count.to_string() + " times there;" + other.to_string())
+    }
+  }
+  // order within each chat among sends never refused
+  for key in keys {
+    let (_, th) = match chats.made.get(key) { Some(x) => x; None => continue }
+    let want : Array[String] = []
+    for s in sent { if s.0 == key && st.answered_500.get(s.1).is_none() { want.push(s.1) } }
+    let got : Array[String] = []
+    for e in st.entries.get(th).unwrap_or([]) { if st.answered_500.get(e.1).is_none() { got.push(e.1) } }
+    for i in 0..<want.length() {
+      if got[i] != want[i] {
+        return Some(key + " thread " + th.to_string() + ": order broken at " + i.to_string() + ": sent " + want[i] + ", station has " + got[i])
+      }
+    }
+  }
+  core.stop()
+  None
+}
+
+test "new chat chaos: create + send-before-made under faults (25 seeds)" {
+  effect::for_seeds(25, fn(seed : Int) -> Option[String] { chaos_new_run(seed, 40, 0) })
+}
+
+test "new chat chaos: with missed resumes (25 seeds)" {
+  effect::for_seeds(25, fn(seed : Int) -> Option[String] { chaos_new_run(seed, 40, 40) })
+}

@@ -1,0 +1,305 @@
+// Parity tests for:
+// - station/test/awake-waits-index.test.ts (builders_legacy::recovery_step & awake_step)
+// - station/test/autoarchive-unread-bounded.test.ts (builders_requested::said_step & builders_legacy::said_step)
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_requested"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn aa_setup_awake_db(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("create awake db: " + e.message)
+  }
+  debug_assert(
+    db.exec(
+      "CREATE TABLE sessions (key TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, running INTEGER NOT NULL DEFAULT 0, archived_at INTEGER, last_active_at INTEGER NOT NULL);" +
+      "CREATE TABLE turns (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, detail TEXT, declared TEXT, wait_seconds INTEGER);" +
+      "CREATE INDEX turns_by_session ON turns (session_key, started_at);" +
+      "CREATE TABLE session_recover_waits (session TEXT PRIMARY KEY, awake_deadline INTEGER) WITHOUT ROWID;" +
+      "CREATE TABLE session_recover_wait_meta (id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, complete INTEGER NOT NULL) WITHOUT ROWID;" +
+      "INSERT INTO session_recover_wait_meta VALUES (1, NULL, 0);" +
+      "CREATE TABLE session_awake_deadlines (deadline INTEGER NOT NULL, session TEXT NOT NULL, PRIMARY KEY(deadline, session)) WITHOUT ROWID;" +
+      "CREATE TABLE session_awake_wait_meta (id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, complete INTEGER NOT NULL) WITHOUT ROWID;" +
+      "INSERT INTO session_awake_wait_meta VALUES (1, NULL, 0);",
+    ).is_ok(),
+    "awake schema",
+  )
+  db
+}
+
+fn aa_awake_actual(db : sql_db::Db) -> String {
+  let rows = match db.all("SELECT session, awake_deadline FROM session_recover_waits WHERE awake_deadline IS NOT NULL ORDER BY session", []) {
+    Ok(rs) => rs
+    Err(e) => panic("actual: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    out.push(text_column(r, "session") + "=" + base_codec::json_stringify(sql_db::row_val(r, "awake_deadline")))
+  }
+  out.join(",")
+}
+
+fn aa_awake_expected(db : sql_db::Db) -> String {
+  let rows = match db.all(
+    "SELECT s.key AS session, t.ended_at + COALESCE(t.wait_seconds, 0) * 1000 AS deadline " +
+    "FROM sessions s CROSS JOIN turns t ON t.rowid = (SELECT rowid FROM turns INDEXED BY turns_by_session WHERE session_key=s.key ORDER BY started_at DESC, rowid DESC LIMIT 1) " +
+    "WHERE s.archived_at IS NULL AND s.running != 1 AND t.ended_at IS NOT NULL AND t.declared='waiting' ORDER BY s.key",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("expected: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    out.push(text_column(r, "session") + "=" + base_codec::json_stringify(sql_db::row_val(r, "deadline")))
+  }
+  out.join(",")
+}
+
+fn aa_plan(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("explain: " + e.message)
+  }
+  let parts : Array[String] = []
+  for r in rows { parts.push(text_column(r, "detail")) }
+  parts.join(" | ")
+}
+
+test "parity(awake-waits-index): builders_legacy recovery_step/awake_step bounded batching, trigger rollback, concurrent writer, 250-mutation agreement & EXPLAIN QUERY PLAN" {
+  // 1. Bounded resumable batches while waits ahead of cursor change mid-backfill (no cursor reset).
+  let db = aa_setup_awake_db(":memory:")
+  for k in ["a", "b", "c", "d"] {
+    debug_assert(db.run("INSERT INTO sessions(key,token,last_active_at) VALUES(?1,?1,0)", [base_codec::json_str(k)]).is_ok(), "add s")
+    debug_assert(db.run("INSERT INTO turns(id,session_key,started_at,ended_at,outcome,declared,wait_seconds) VALUES(?1,?2,1,10,'completed','waiting',1)", [base_codec::json_str("turn-" + k), base_codec::json_str(k)]).is_ok(), "add t")
+  }
+  let mut rec_done = false
+  while !rec_done {
+    match builders_legacy::recovery_step(db, limit=2) {
+      Ok(d) => rec_done = d
+      Err(_) => panic("recovery_step failed")
+    }
+  }
+  // Clear awake_deadline to exercise awake_step bounded forward-cursor batching.
+  debug_assert(db.exec("UPDATE session_recover_waits SET awake_deadline=NULL").is_ok(), "clear deadlines")
+  debug_assert(builders_legacy::awake_step(db, limit=2) is Ok(false), "first awake_step batch is partial (visited a,b)")
+  // Mutate unvisited keys ahead of cursor ("c", "d") mid-backfill, then resume WITHOUT resetting cursor/complete.
+  debug_assert(db.exec("UPDATE turns SET wait_seconds=8 WHERE id='turn-c'; UPDATE turns SET declared='all_done' WHERE id='turn-d';").is_ok(), "mutate ahead of cursor")
+  let mut aw_done = false
+  while !aw_done { aw_done = match builders_legacy::awake_step(db, limit=2) { Ok(d) => d; Err(_) => panic("aw resume") } }
+  debug_assert(aa_awake_actual(db) == aa_awake_expected(db), "resumed batch agreement: " + aa_awake_actual(db) + " vs " + aa_awake_expected(db))
+  debug_assert(builders_legacy::awake_step(db, limit=2) is Ok(true), "completed awake_step is idempotent")
+  db.close()
+
+  // 2. Failed expiry batch rolls back its entries and cursor together on trigger abort.
+  let db2 = aa_setup_awake_db(":memory:")
+  for k in ["a", "b"] {
+    debug_assert(db2.run("INSERT INTO sessions(key,token,last_active_at) VALUES(?1,?1,0)", [base_codec::json_str(k)]).is_ok(), "add2 s")
+    debug_assert(db2.run("INSERT INTO turns(id,session_key,started_at,ended_at,outcome,declared,wait_seconds) VALUES(?1,?1,1,10,'completed','waiting',1)", [base_codec::json_str(k)]).is_ok(), "add2 t")
+  }
+  while !(match builders_legacy::recovery_step(db2, limit=2) { Ok(d) => d; Err(_) => panic("rec fail") }) {}
+  debug_assert(db2.exec("UPDATE session_recover_waits SET awake_deadline=NULL").is_ok(), "clear2")
+  debug_assert(db2.exec("CREATE TRIGGER fail_expiry BEFORE UPDATE ON session_recover_waits WHEN NEW.session='b' BEGIN SELECT RAISE(ABORT,'test failure'); END").is_ok(), "trigger")
+  match builders_legacy::awake_step(db2, limit=2) {
+    Err(builders_core::StepError::Sql(e)) => debug_assert(e.message.contains("test failure"), "trigger error: " + e.message)
+    _ => panic("expected trigger abort")
+  }
+  debug_assert(aa_awake_actual(db2) == "", "failed batch rolled back all updates")
+  match db2.first("SELECT cursor, complete FROM session_awake_wait_meta WHERE id=1", []) {
+    Ok(Some(r)) => debug_assert(sql_db::is_json_null(sql_db::row_val(r, "cursor")) && sql_db::row_int(r, "complete") == 0, "cursor and complete rolled back")
+    _ => panic("meta row missing")
+  }
+  debug_assert(db2.exec("DROP TRIGGER fail_expiry").is_ok(), "drop trigger")
+  while !(match builders_legacy::awake_step(db2, limit=2) { Ok(d) => d; Err(_) => panic("aw recover") }) {}
+  debug_assert(aa_awake_actual(db2) == aa_awake_expected(db2), "recovers after trigger drop")
+  db2.close()
+
+  // 3. Concurrent second SQLite connection writing ahead of cursor while awake_step resumes (no cursor reset).
+  let fpath = "pion-awake-conc-" + host_shim::wall_ms().to_string() + "-" + clock_monotonic_us().to_string() + ".db"
+  let db3 = aa_setup_awake_db(fpath)
+  let other = match sql_db::Db::attach(fpath) { Ok(d) => d; Err(e) => panic("attach: " + e.message) }
+  for k in ["a", "b", "c"] {
+    debug_assert(db3.run("INSERT INTO sessions(key,token,last_active_at) VALUES(?1,?1,0)", [base_codec::json_str(k)]).is_ok(), "s3")
+    debug_assert(db3.run("INSERT INTO turns(id,session_key,started_at,ended_at,outcome,declared,wait_seconds) VALUES(?1,?1,1,10,'completed','waiting',1)", [base_codec::json_str(k)]).is_ok(), "t3")
+  }
+  debug_assert(db3.exec("UPDATE session_recover_wait_meta SET complete=1 WHERE id=1; INSERT INTO session_recover_waits(session,awake_deadline) VALUES('a',NULL),('b',NULL);").is_ok(), "seed3")
+  debug_assert(builders_legacy::awake_step(db3, limit=1) is Ok(false), "step 1 visits 'a'")
+  // Concurrent writer archives 'b' and appends 'c' ahead of cursor 'a' with updated wait_seconds.
+  debug_assert(other.exec("UPDATE sessions SET archived_at=1 WHERE key='b'; UPDATE turns SET wait_seconds=15 WHERE id='c'; INSERT INTO session_recover_waits(session,awake_deadline) VALUES('c',NULL);").is_ok(), "concurrent writes ahead of cursor")
+  // Resume awake_step from cursor='a' without resetting cursor/complete.
+  while !(match builders_legacy::awake_step(db3, limit=1) { Ok(d) => d; Err(_) => panic("aw3 resume") }) {}
+  debug_assert(aa_awake_actual(db3) == aa_awake_expected(db3), "concurrent writer resumed agreement: " + aa_awake_actual(db3) + " vs " + aa_awake_expected(db3))
+  other.close()
+  db3.close()
+  let _ = station_sys::unlink(fpath)
+  let _ = station_sys::unlink(fpath + "-wal")
+  let _ = station_sys::unlink(fpath + "-shm")
+
+  // 4. Randomized 3-seed x 250-mutation agreement with SQL oracle.
+  for seed in [1L, 9L, 73L] {
+    let dbf = aa_setup_awake_db(":memory:")
+    for i in 0..<12 {
+      let sk = "s" + i.to_string()
+      debug_assert(dbf.run("INSERT INTO sessions(key,token,last_active_at) VALUES(?1,?1,0)", [base_codec::json_str(sk)]).is_ok(), "sf")
+    }
+    let mut state = seed
+    let rand = fn(n : Int64) -> Int64 {
+      state = (state * 1664525L + 1013904223L) & 4294967295L
+      state % n
+    }
+    for _ in 0..<250 {
+      let tid = "t" + rand(28L).to_string()
+      let key = "s" + rand(12L).to_string()
+      let started = rand(5L)
+      let ended = if rand(4L) == 0L { base_codec::json_null() } else { base_codec::json_int64(rand(200L)) }
+      let outcome = if rand(2L) == 0L { "failed" } else { "completed" }
+      let detail_idx = rand(3L)
+      let detail = if detail_idx == 0L { base_codec::json_null() } else if detail_idx == 1L { base_codec::json_str("rate_limit:tomorrow") } else { base_codec::json_str("other") }
+      let decl_idx = rand(3L)
+      let declared = if decl_idx == 0L { base_codec::json_null() } else if decl_idx == 1L { base_codec::json_str("waiting") } else { base_codec::json_str("all_done") }
+      let wait_s = if rand(4L) == 0L { base_codec::json_null() } else { base_codec::json_int64(rand(300L)) }
+      let op = rand(6L)
+      if op == 0L {
+        let _ = dbf.run("INSERT OR REPLACE INTO turns VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", [base_codec::json_str(tid), base_codec::json_str(key), base_codec::json_int64(started), ended, base_codec::json_str(outcome), detail, declared, wait_s])
+      } else if op == 1L {
+        let _ = dbf.run("UPDATE turns SET session_key=?1,started_at=?2,ended_at=?3,outcome=?4,detail=?5,declared=?6,wait_seconds=?7 WHERE id=?8", [base_codec::json_str(key), base_codec::json_int64(started), ended, base_codec::json_str(outcome), detail, declared, wait_s, base_codec::json_str(tid)])
+      } else if op == 2L {
+        let _ = dbf.run("DELETE FROM turns WHERE id=?1", [base_codec::json_str(tid)])
+      } else if op == 3L {
+        let arch = if rand(2L) == 1L { base_codec::json_int(1) } else { base_codec::json_null() }
+        let _ = dbf.run("UPDATE sessions SET archived_at=?1 WHERE key=?2", [arch, base_codec::json_str(key)])
+      } else if op == 4L {
+        let _ = dbf.run("UPDATE sessions SET running=?1 WHERE key=?2", [base_codec::json_int64(rand(2L)), base_codec::json_str(key)])
+      } else {
+        let _ = dbf.run("UPDATE turns SET wait_seconds=?1 WHERE id=?2", [base_codec::json_int64(rand(300L)), base_codec::json_str(tid)])
+      }
+      debug_assert(dbf.exec("UPDATE session_recover_wait_meta SET cursor=NULL, complete=0 WHERE id=1; UPDATE session_awake_wait_meta SET cursor=NULL, complete=0 WHERE id=1;").is_ok(), "reset fuzz")
+      while !(match builders_legacy::recovery_step(dbf, limit=64) { Ok(d) => d; Err(_) => panic("fuzz rec") }) {}
+      while !(match builders_legacy::awake_step(dbf, limit=64) { Ok(d) => d; Err(_) => panic("fuzz aw") }) {}
+      debug_assert(aa_awake_actual(dbf) == aa_awake_expected(dbf), "fuzz mismatch seed=" + seed.to_string())
+    }
+    dbf.close()
+  }
+
+  // 5. EXPLAIN QUERY PLAN verifies PRIMARY KEY seek on the production awake_step backfill query.
+  let dbp = aa_setup_awake_db(":memory:")
+  let p_backfill = aa_plan(
+    dbp,
+    "SELECT session AS k FROM session_recover_waits WHERE session > ?1 ORDER BY session LIMIT ?2",
+    [base_codec::json_str("a"), base_codec::json_int(64)],
+  )
+  debug_assert(p_backfill.contains("SEARCH session_recover_waits USING PRIMARY KEY"), "backfill plan: " + p_backfill)
+  dbp.close()
+}
+
+test "parity(autoarchive-unread-bounded): builders_requested said_step and builders_legacy said_step stay bounded <= 64 across 5000 messages and changed-away/ignored keys" {
+  // 1. 5000-message thread scanned via builders_requested::said_step rejects limit > 64 and completes cleanly in bounded slices.
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic("create: " + e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','unread-5k',1)").is_ok(), "thread 1")
+  let ins = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','a','first',1)", [])?
+    for n in 2..=5001 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','person','me','own',?1)", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  debug_assert(ins.is_ok(), "inserted 5001 entries")
+  // Install said_state index AFTER seeding 5001 entries (and clear said_other_known) so said_step scans in bounded <=64 slices.
+  debug_assert(station_store::install_said_state_index(db).is_ok(), "install_said_state_index")
+  debug_assert(db.exec("UPDATE thread_state SET said_other_known=0 WHERE thread=1").is_ok(), "clear said_other_known")
+  // Reject limit > 64 (SAID_BATCH bound).
+  debug_assert(
+    builders_requested::said_step(db, 1L, None, fn() -> String { "tok" }, fn() -> Bool { true }, limit=65).is_err(),
+    "said_step enforces <= 64 batch bound",
+  )
+  let mut scan : Option[builders_requested::SaidScan] = None
+  let mut done = false
+  let mut steps = 0
+  while !done && steps < 200 {
+    steps += 1
+    match builders_requested::said_step(db, 1L, scan, fn() -> String { "t-" + steps.to_string() }, fn() -> Bool { true }, limit=64) {
+      Ok((d, next)) => { done = d; scan = next }
+      Err(_) => panic("said_step failed")
+    }
+  }
+  debug_assert(done && steps >= 78 && steps <= 120, "5001 entries scanned in bounded <=64 slices, steps=" + steps.to_string())
+  match db.first("SELECT said_n, said_other_n, said_other_known FROM thread_state WHERE thread=1", []) {
+    Ok(Some(r)) => {
+      debug_assert(sql_db::row_int(r, "said_n") == 5001, "said_n=5001")
+      debug_assert(sql_db::row_int(r, "said_other_n") == 1, "said_other_n=1 (other author before 5000 own)")
+      debug_assert(sql_db::row_int(r, "said_other_known") == 1, "said_other_known=1")
+    }
+    _ => panic("thread_state missing")
+  }
+  db.close()
+
+  // 2. Legacy said_step handles changed-away (letter='{}') and ignored duplicate keys cleanly.
+  for scenario in ["changed-away", "ignored"] {
+    let dbl = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic("create legacy: " + e.message) }
+    debug_assert(station_store::init_schema(dbl, 1).is_ok(), "init_schema legacy")
+    debug_assert(
+      dbl.exec(
+        "CREATE TABLE legacy_said_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,scanned INTEGER NOT NULL,cursor_thread INTEGER,cursor_n INTEGER,end_thread INTEGER,end_n INTEGER) WITHOUT ROWID;" +
+        "CREATE TABLE legacy_said_build(thread INTEGER NOT NULL,n INTEGER NOT NULL,author_kind TEXT NOT NULL,author TEXT NOT NULL,PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+        "CREATE TABLE legacy_said_dirty(thread INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+        "CREATE VIEW legacy_said AS SELECT e.thread,e.n,e.author_kind,e.author FROM legacy_said_meta m CROSS JOIN entries e WHERE m.id=1 AND m.scanned=0 AND e.kind='message' AND e.letter IS NULL UNION ALL SELECT s.thread,s.n,s.author_kind,s.author FROM legacy_said_meta m CROSS JOIN legacy_said_build s WHERE m.id=1 AND m.scanned=1 AND NOT EXISTS (SELECT 1 FROM legacy_said_dirty d WHERE d.thread=s.thread AND d.n=s.n) UNION ALL SELECT d.thread,d.n,e.author_kind,e.author FROM legacy_said_meta m CROSS JOIN legacy_said_dirty d CROSS JOIN entries e ON e.thread=d.thread AND e.n=d.n WHERE m.id=1 AND m.scanned=1 AND e.kind='message' AND e.letter IS NULL;",
+      ).is_ok(),
+      "legacy_said schema",
+    )
+    debug_assert(dbl.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','leg',1)").is_ok(), "thread leg")
+    let seed = dbl.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(1,1,'message','person','me','text','occupied',1)", [])?
+      if scenario == "changed-away" {
+        for n in 2..=121 {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(1,?1,'message','person','me','text',?2,?1)", [base_codec::json_int(n), base_codec::json_str("t" + n.to_string())])?
+        }
+      }
+      let _ = t.exec("INSERT INTO legacy_said_meta VALUES(1,1,0,NULL,NULL,1,200);")?
+      Ok(())
+    })
+    debug_assert(seed.is_ok(), "seed legacy")
+    let mut leg_done = false
+    for _ in 0..<20 {
+      if leg_done { break }
+      leg_done = match builders_legacy::said_step(dbl) { Ok(d) => d; Err(_) => panic("legacy said_step") }
+    }
+    debug_assert(leg_done, "legacy_said scanned")
+    if scenario == "changed-away" {
+      debug_assert(dbl.exec("UPDATE entries SET letter='{}' WHERE thread=1 AND n>1").is_ok(), "mark letters")
+      debug_assert(dbl.exec("INSERT OR IGNORE INTO legacy_said_dirty(thread,n) SELECT thread,n FROM entries WHERE thread=1 AND n>1").is_ok(), "mark dirty")
+    } else {
+      let ign = dbl.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 2..=121 {
+          let _ = t.run("INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(1,?1,'message','person','me','text','occupied',?1)", [base_codec::json_int(n)])?
+        }
+        Ok(())
+      })
+      debug_assert(ign.is_ok(), "ignored inserts")
+    }
+    debug_assert(station_store::install_said_state_index(dbl).is_ok(), "install_said_state_index legacy")
+    let mut lscan : Option[builders_requested::SaidScan] = None
+    let mut ldone = false
+    for _ in 0..<50 {
+      if ldone { break }
+      match builders_requested::said_step(dbl, 1L, lscan, fn() -> String { "ltok" }, fn() -> Bool { true }, limit=64) {
+        Ok((d, next)) => { ldone = d; lscan = next }
+        Err(_) => panic("legacy said_step req")
+      }
+    }
+    debug_assert(ldone, "legacy scenario completed: " + scenario)
+    match builders_requested::legacy_said_head(dbl, sql_db::int64_to_json(1L)) {
+      Ok((ready, Some(r))) => {
+        debug_assert(ready && sql_db::row_int(r, "n") == 1, "legacy_said_head resolves n=1 for " + scenario)
+      }
+      _ => panic("expected legacy_said_head n=1 for " + scenario)
+    }
+    dbl.close()
+  }
+}

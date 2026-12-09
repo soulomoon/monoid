@@ -1,0 +1,169 @@
+// Parity tests for `station/test/orphan-runners.test.ts:19-83`:
+// `take_up_left_from` adopts live unarchived session runners into `owner.left`,
+// ignores/reaps runners whose sessions are deleted/archived/moved, preserves
+// terminal runners (`term-*`), and `trim_warm_runners_at` preserves held runners
+// until their grace period elapses.
+
+import "base_codec"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+fn orp_seed_runner(runners_dir : String, id : String, pid : Int) -> Unit {
+  let meta = "{\"id\":\"" + id + "\",\"runner\":" + pid.to_string() + ",\"startedAt\":1000}"
+  debug_assert(station_sys::write_file_atomic(runners_dir + "/" + id + ".json", meta.to_bytes(), 384), "seed runner " + id)
+}
+
+test "parity(orphan-runners): take_up_left_from adopts live session runner, skips gone/archived/moved, and preserves terminals" {
+  let dir = "/tmp/sf-orphan-runners-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let runners_dir = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(runners_dir), "mkdir runners")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+
+  let kept_key = "chat:cl:kept"
+  let gone_key = "chat:cl:gone"
+  let arch_key = "chat:cl:archived"
+  afb_seed_session(db, kept_key, "claude", "cc", None)
+  afb_seed_session(db, arch_key, "claude", "cc", None)
+  debug_assert(db.run("UPDATE sessions SET archived_at = 500 WHERE key = ?1", [base_codec::json_str(arch_key)]).is_ok(), "archive session")
+
+  let kept_id = match warm_runner_id("claude", kept_key) { Some(id) => id; None => panic("kept_id") }
+  let gone_id = match warm_runner_id("claude", gone_key) { Some(id) => id; None => panic("gone_id") }
+  let arch_id = match warm_runner_id("claude", arch_key) { Some(id) => id; None => panic("arch_id") }
+  let moved_id = match warm_runner_id("claude", "chat:moved:away") { Some(id) => id; None => panic("moved_id") }
+
+  // Live PID for kept_id (adopted into owner.left, never killed by take_up_left_from);
+  // non-existent PID for gone/archived/moved runners; terminal runner untouched.
+  orp_seed_runner(runners_dir, kept_id, host_shim::pid())
+  orp_seed_runner(runners_dir, gone_id, 999999999)
+  orp_seed_runner(runners_dir, arch_id, 999999999)
+  orp_seed_runner(runners_dir, moved_id, 999999999)
+  orp_seed_runner(runners_dir, "term-1", host_shim::pid())
+
+  let owner = wt_test_owner(dir)
+  let now = 10000L
+  let keep = 30000L
+  debug_assert(take_up_left_from(db, owner, keep, now).is_ok(), "take_up_left_from must succeed")
+
+  // Live unarchived session runner is taken up into owner.left with grace deadline.
+  debug_assert(owner.left.contains(kept_id), "kept session runner must be adopted into owner.left")
+  debug_assert(owner.left[kept_id].due == now + keep, "kept runner due must equal now + keep")
+  debug_assert(owner.left[kept_id].key == kept_key, "kept runner key must match kept_key")
+  // Deleted, archived, and moved runners are NOT adopted into owner.left.
+  debug_assert(!owner.left.contains(gone_id), "deleted session runner must not be kept")
+  debug_assert(!owner.left.contains(arch_id), "archived session runner must not be kept")
+  debug_assert(!owner.left.contains(moved_id), "moved session runner must not be kept")
+  // Terminal runner is never tracked as an agent runner and its metadata is preserved.
+  debug_assert(!owner.left.contains("term-1"), "terminal runner not tracked as agent runner")
+  debug_assert(station_sys::stat_raw(runners_dir + "/term-1.json").is_some(), "terminal runner metadata preserved")
+
+  // Before grace deadline: kept_id remains adopted with its grace due timestamp.
+  let (_, reaped_before) = trim_warm_runners_at(owner, now + keep - 1L)
+  debug_assert(reaped_before == 0 && owner.left.contains(kept_id), "kept runner survives before grace deadline")
+
+  db.close()
+  let _ = station_sys::unlink(runners_dir + "/term-1.json")
+  let _ = station_sys::unlink(runners_dir + "/" + kept_id + ".json")
+  let _ = station_sys::unlink(runners_dir + "/" + gone_id + ".json")
+  let _ = station_sys::unlink(runners_dir + "/" + arch_id + ".json")
+  let _ = station_sys::unlink(runners_dir + "/" + moved_id + ".json")
+  let _ = station_sys::rmdir(runners_dir)
+  let _ = station_sys::rmdir(dir + "/run")
+  let _ = station_sys::unlink(dir + "/stillfail.db-wal")
+  let _ = station_sys::unlink(dir + "/stillfail.db-shm")
+  let _ = station_sys::unlink(dir + "/stillfail.db")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(orphan-runners): live orphan child without socket is retained fail-closed and reaped after exit" {
+  let dir = "/tmp/sf-orphan-live-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let runners_dir = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(runners_dir), "mkdir runners")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+
+  let opts = station_sys::SpawnOptions::{
+    program: "/bin/sleep",
+    args: ["30"],
+    env: None,
+    cwd: dir,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: false,
+    pipe_stderr: false,
+  }
+  let cp = match station_sys::proc_spawn(919001L, opts) {
+    Ok(c) => c
+    Err(e) => panic("spawn sleep: " + e)
+  }
+  let cpid = cp.pid
+  let started = station_sys::proc_start_time_ms(cpid).unwrap_or(1000L)
+  let orphan_id = match warm_runner_id("claude", "chat:cl:live-orphan") { Some(id) => id; None => panic("orphan_id") }
+  let meta = "{\"id\":\"" + orphan_id + "\",\"runner\":" + cpid.to_string() + ",\"startedAt\":" + started.to_string() + "}"
+  debug_assert(station_sys::write_file_atomic(runners_dir + "/" + orphan_id + ".json", meta.to_bytes(), 384), "seed live orphan")
+
+  let owner = wt_test_owner(dir)
+  let now = 10000L
+  let keep = 30000L
+  // While the orphan process is live and unreachable (no socket), take_up_left_from fails closed:
+  // retains it in owner.left with empty key for retry and does NOT unlink its metadata.
+  debug_assert(take_up_left_from(db, owner, keep, now).is_ok(), "take_up_left_from ok")
+  debug_assert(owner.left.contains(orphan_id) && owner.left[orphan_id].key == "", "live unreachable orphan must be retained with empty key")
+  debug_assert(station_sys::stat_raw(runners_dir + "/" + orphan_id + ".json").is_some(), "live orphan metadata must not be unlinked prematurely")
+
+  // Terminate and reap the child process, then verify trim_warm_runners_at reaps the orphan metadata.
+  let _ = station_sys::proc_kill(cpid, station_sys::SIG_KILL, false)
+  let _ = jl_wait_exit(919001L, host_shim::now_ms() + 5000L)
+  let _ = cp.close()
+  let mut deadline = 0
+  while deadline < 100 && station_sys::proc_kill(cpid, station_sys::SIG_PROBE, false) == 0 {
+    let _ = host_shim::wait(10L)
+    deadline += 1
+  }
+  let soonest = trim_left_runners(owner, now + keep + 1L)
+  debug_assert(soonest == -1L && !owner.left.contains(orphan_id), "exited orphan must be reaped by trim_left_runners")
+  debug_assert(station_sys::stat_raw(runners_dir + "/" + orphan_id + ".json").is_none(), "reaped orphan metadata must be unlinked")
+
+  db.close()
+  let _ = station_sys::unlink(runners_dir + "/" + orphan_id + ".json")
+  let _ = station_sys::rmdir(runners_dir)
+  let _ = station_sys::rmdir(dir + "/run")
+  let _ = station_sys::unlink(dir + "/stillfail.db-wal")
+  let _ = station_sys::unlink(dir + "/stillfail.db-shm")
+  let _ = station_sys::unlink(dir + "/stillfail.db")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(runner-takeup-responsive): take_up_left_from fails closed when run/runners is a regular file (ENOTDIR)" {
+  let dir = "/tmp/sf-orphan-enotdir-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/run"), "mkdir run")
+  let runners_file = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::write_file_atomic(runners_file, "not-a-dir".to_bytes(), 384), "write regular file at run/runners")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+
+  let owner = wt_test_owner(dir)
+  let res = take_up_left_from(db, owner, 30000L, 10000L)
+  debug_assert(res.is_err(), "take_up_left_from must fail closed on ENOTDIR when run/runners is a regular file")
+
+  db.close()
+  let _ = station_sys::unlink(runners_file)
+  let _ = station_sys::rmdir(dir + "/run")
+  let _ = station_sys::unlink(dir + "/stillfail.db-wal")
+  let _ = station_sys::unlink(dir + "/stillfail.db-shm")
+  let _ = station_sys::unlink(dir + "/stillfail.db")
+  let _ = station_sys::rmdir(dir)
+}

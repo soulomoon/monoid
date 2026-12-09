@@ -21,18 +21,12 @@ fn quantize_owner_active_ms(at_ms : Int64) -> Option[Int64] {
   if bucket > 0L { Some(bucket) } else { None }
 }
 
-// Builds `capabilities.stillfail_workspace` object `{ id, name, station, emoji?, icon?, stations }`
-// aligned 1:1 with `workspaceMetaOf` in `station/src/comma/surface.ts:214-248`.
-fn comma_workspace_meta_json(w : World, data : String, connect_ws : String) -> Option[base_codec::Json] {
-  let cloud = match disk_json(w, data + "/mesh/cloud.json") {
-    Ok(j) => j
-    Err(_) => return None
-  }
+// Pure workspace metadata builder from parsed cloud.json (shared by `comma_workspace_meta_json` and tests).
+fn comma_workspace_meta_from_cloud(cloud : base_codec::Json, connect_ws : String, fallback_host : String) -> Option[base_codec::Json] {
   let home = field(cloud, "workspace").trim()
   if home == "" || !matches_null(prop(cloud, "removed_at")) { return None }
   let target_ws = if connect_ws != "" { connect_ws } else { home }
   let self_id = field(cloud, "station").trim()
-  let fallback_host = station_sys::hostname()
   let mut ws_obj = cloud
   if target_ws != home {
     let mut found = false
@@ -101,6 +95,16 @@ fn comma_workspace_meta_json(w : World, data : String, connect_ws : String) -> O
   if ws_icon != "" { fields.push(("icon", base_codec::json_str(ws_icon))) }
   fields.push(("stations", base_codec::json_arr(final_stations)))
   Some(base_codec::json_obj(fields))
+}
+
+// Builds `capabilities.stillfail_workspace` object `{ id, name, station, emoji?, icon?, stations }`
+// aligned 1:1 with `workspaceMetaOf` in `station/src/comma/surface.ts:214-248`.
+fn comma_workspace_meta_json(w : World, data : String, connect_ws : String) -> Option[base_codec::Json] {
+  let cloud = match disk_json(w, data + "/mesh/cloud.json") {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  comma_workspace_meta_from_cloud(cloud, connect_ws, station_sys::hostname())
 }
 
 fn parse_chat_ref(ref_str : String) -> Option[(Int64, Option[String])] {
@@ -249,6 +253,21 @@ fn comma_project_card(
 
 let COMMA_LEGACY_READ_PAGES : Int = 8
 let COMMA_LEGACY_READ_ROWS : Int = 100
+let COMMA_ROUTER_TARGETS_INSERT : String =
+"INSERT INTO comma_router_once_targets (id, position, session) SELECT o.id, CAST(j.key AS INTEGER), j.value FROM comma_router_once o, json_each(?1) j WHERE o.key = ?2"
+
+fn comma_router_is_busy(msg : String) -> Bool {
+  let lower = jscase::lower(msg)
+  lower.contains("database is locked") || lower.contains("database table is locked") || lower.contains("busy")
+}
+
+fn comma_router_busy_error(scoped_key : String) -> String {
+  if scoped_key == "" {
+    "the station is busy; retry the write"
+  } else {
+    "the station is busy; retry the Router request with the same key"
+  }
+}
 
 fn project_outflow_entry(entry : base_codec::Json, n : Int64) -> base_codec::Json {
   let ak = field(entry, "authorKind")
@@ -282,33 +301,20 @@ fn project_outflow_entry(entry : base_codec::Json, n : Int64) -> base_codec::Jso
 }
 
 // P1-4: bounded continuation for peer `outflow.read` aligned 1:1 with `station/src/comma/chats.ts:64-108`.
-fn forward_peer_outflow_page(
-  remoting : Remoting,
-  eff_ws : String,
-  st : String,
+fn forward_peer_outflow_page_with(
+  ask_fn : (Int64, Int, (Result[String, String]) -> Unit) -> Unit,
   tid : Int64,
   cursor : Int64,
   limit : Int,
   page_num : Int,
   acc_msgs : Array[base_codec::Json],
   reply_ch : Channel[Result[String, String]],
+  title_fn : Option[() -> Result[base_codec::Json, String]] = None,
 ) -> Unit {
   let req_limit = if page_num == 1 { limit } else { COMMA_LEGACY_READ_ROWS }
-  let req = base_codec::json_obj([
-    ("method", base_codec::json_str("outflow.read")),
-    ("workspace", base_codec::json_str(eff_ws)),
-    ("op", base_codec::json_str("outflowMessages")),
-    ("args", base_codec::json_obj([
-      ("thread", base_codec::json_num(tid.to_double())),
-      ("after", base_codec::json_num(cursor.to_double())),
-      ("limit", base_codec::json_int(req_limit)),
-      ("messagesOnly", base_codec::json_bool(true)),
-    ])),
-    ("whole", base_codec::json_bool(true)),
-  ])
-  remoting.ask(Some(eff_ws), st, req, None, fn(ans : Result[host_mesh::PeerAnswer, String]) -> Unit {
+  ask_fn(cursor, req_limit, fn(ans : Result[String, String]) -> Unit {
     let txt = match ans {
-      Ok(pa) => match pa.raw { Some(s) => s; None => pa.result }
+      Ok(s) => s
       Err(e) => { let _ = reply_ch.send(Err(e)); return }
     }
     let got = match base_codec::json_parse(txt) {
@@ -365,11 +371,17 @@ fn forward_peer_outflow_page(
           return
         }
       } else {
-        forward_peer_outflow_page(remoting, eff_ws, st, tid, previous, limit, page_num + 1, acc_msgs, reply_ch)
+        forward_peer_outflow_page_with(ask_fn, tid, previous, limit, page_num + 1, acc_msgs, reply_ch, title_fn=title_fn)
         return
       }
     }
-    let title_v = match base_codec::json_get(got, "title") { Some(Str(s)) if s != "" => base_codec::json_str(s); _ => base_codec::json_null() }
+    let title_v = match title_fn {
+      Some(f) => match f() {
+        Ok(v) => v
+        Err(e) => { let _ = reply_ch.send(Err(e)); return }
+      }
+      None => match base_codec::json_get(got, "title") { Some(Str(s)) if s != "" => base_codec::json_str(s); _ => base_codec::json_null() }
+    }
     let _ = reply_ch.send(Ok(base_codec::json_stringify(base_codec::json_obj([
       ("title", title_v),
       ("messages", base_codec::json_arr(acc_msgs)),
@@ -378,12 +390,119 @@ fn forward_peer_outflow_page(
   })
 }
 
+struct CommaRouterTitleJob {
+  data : String
+  eff_ws : String
+  task_ref : String
+  msgs_json : String
+  last_n : Int64
+  reply_ch : Channel[Result[String, String]]
+}
+
+fn CommaRouterTitleJob::run(self : CommaRouterTitleJob) -> Unit {
+  let title_v = match comma_task_title_at(self.data, self.eff_ws, self.task_ref) {
+    Ok(v) => v
+    Err(e) => { let _ = self.reply_ch.send(Err(e)); return }
+  }
+  let msgs_v = match base_codec::json_parse(self.msgs_json) {
+    Ok(v) => v
+    Err(_) => base_codec::json_arr([])
+  }
+  let _ = self.reply_ch.send(Ok(base_codec::json_stringify(base_codec::json_obj([
+    ("title", title_v),
+    ("messages", msgs_v),
+    ("through", base_codec::json_num(self.last_n.to_double())),
+  ]))))
+}
+
+fn finish_comma_router_read(
+  pool : Option[WaitPool],
+  data : String,
+  eff_ws : String,
+  task_ref : String,
+  msgs : Array[base_codec::Json],
+  last_n : Int64,
+  reply_ch : Channel[Result[String, String]],
+) -> Unit {
+  let job = CommaRouterTitleJob::{
+    data: data,
+    eff_ws: eff_ws,
+    task_ref: task_ref,
+    msgs_json: base_codec::json_stringify(base_codec::json_arr(msgs)),
+    last_n: last_n,
+    reply_ch: reply_ch,
+  }
+  match pool {
+    Some(p) => if !p.submit(Job::CommaRouterTitle(job)) { let _ = reply_ch.send(Err("too many requests")) }
+    None => job.run()
+  }
+}
+
+fn forward_peer_outflow_page(
+  remoting : Remoting,
+  pool : Option[WaitPool],
+  data : String,
+  eff_ws : String,
+  task_ref : String,
+  st : String,
+  tid : Int64,
+  cursor : Int64,
+  limit : Int,
+  page_num : Int,
+  acc_msgs : Array[base_codec::Json],
+  reply_ch : Channel[Result[String, String]],
+) -> Unit {
+  let page_ch : Channel[Result[String, String]] = Channel::new(1)
+  forward_peer_outflow_page_with(
+    fn(cur : Int64, req_limit : Int, cb : (Result[String, String]) -> Unit) -> Unit {
+      let req = base_codec::json_obj([
+        ("method", base_codec::json_str("outflow.read")),
+        ("workspace", base_codec::json_str(eff_ws)),
+        ("op", base_codec::json_str("outflowMessages")),
+        ("args", base_codec::json_obj([
+          ("thread", base_codec::json_num(tid.to_double())),
+          ("after", base_codec::json_num(cur.to_double())),
+          ("limit", base_codec::json_int(req_limit)),
+          ("messagesOnly", base_codec::json_bool(true)),
+        ])),
+        ("whole", base_codec::json_bool(true)),
+      ])
+      remoting.ask(Some(eff_ws), st, req, None, fn(ans : Result[host_mesh::PeerAnswer, String]) -> Unit {
+        match ans {
+          Ok(pa) => cb(Ok(match pa.raw { Some(s) => s; None => pa.result }))
+          Err(e) => cb(Err(e))
+        }
+        match page_ch.try_recv() {
+          Ok(Some(Ok(body))) => match base_codec::json_parse(body) {
+            Ok(j) => {
+              let msgs = match base_codec::json_get(j, "messages") { Some(Arr(xs)) => xs; _ => [] }
+              let through = match base_codec::json_get(j, "through") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+              finish_comma_router_read(pool, data, eff_ws, task_ref, msgs, through, reply_ch)
+            }
+            Err(e) => { let _ = reply_ch.send(Err(e)) }
+          }
+          Ok(Some(Err(e))) => { let _ = reply_ch.send(Err(e)) }
+          _ => ()
+        }
+      })
+    },
+    tid,
+    cursor,
+    limit,
+    page_num,
+    acc_msgs,
+    page_ch,
+  )
+}
+
 // Handles `task.read` locally or forwards to a peer station via `remoting.ask` (`outflow.read`).
+// Title lookup from `task_index` always runs off the sessions actor on `pool` (`connect_pool`).
 fn handle_comma_router_read(
   w : World,
   db : sql_db::Db,
   data : String,
-  remoting : Remoting,
+  remoting : Option[Remoting],
+  pool : Option[WaitPool],
   connect_id : String,
   connect_ws : String,
   task_ref : String,
@@ -402,21 +521,38 @@ fn handle_comma_router_read(
   let home_ws = home_workspace(w, data).unwrap_or("")
   let eff_ws = target_ws.unwrap_or(home_ws)
   match st_opt {
-    Some(st) if st != self_station_id(w, data) => {
-      forward_peer_outflow_page(remoting, eff_ws, st, tid, after, limit, 1, [], reply_ch)
-      return
+    Some(st) if st != self_station_id(w, data) => match remoting {
+      Some(rem) => {
+        forward_peer_outflow_page(rem, pool, data, eff_ws, task_ref, st, tid, after, limit, 1, [], reply_ch)
+        return
+      }
+      None => { let _ = reply_ch.send(Err("peer remoting unavailable")); return }
     }
     _ => ()
   }
-  let th_row = match db.first(
-    "SELECT t.id, t.title FROM threads t JOIN sessions s ON s.key=t.home WHERE t.id=?1 AND COALESCE(s.ws,?2)=?3 AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",
+  comma_router_read_local_rows(db, data, eff_ws, home_ws, task_ref, tid, after, limit, pool, reply_ch)
+}
+
+fn comma_router_read_local_rows(
+  db : sql_db::Db,
+  data : String,
+  eff_ws : String,
+  home_ws : String,
+  task_ref : String,
+  tid : Int64,
+  after : Int64,
+  limit : Int,
+  pool : Option[WaitPool],
+  reply_ch : Channel[Result[String, String]],
+) -> Unit {
+  let _th_row = match db.first(
+    "SELECT t.id FROM threads t JOIN sessions s ON s.key=t.home WHERE t.id=?1 AND COALESCE(s.ws,?2)=?3 AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",
     [sql_db::int64_to_json(tid), base_codec::json_str(home_ws), base_codec::json_str(eff_ws)],
   ) {
     Ok(Some(r)) => r
     Ok(None) => { let _ = reply_ch.send(Err("no such chat of the workspace")); return }
     Err(e) => { let _ = reply_ch.send(Err(e.message)); return }
   }
-  let title = text_column(th_row, "title")
   let rows = match db.all(
     "SELECT n, author_kind, author, text, quotes, at, card, options, attachments FROM entries WHERE thread=?1 AND kind='message' AND n>?2 ORDER BY n ASC LIMIT ?3",
     [sql_db::int64_to_json(tid), sql_db::int64_to_json(after), base_codec::json_int(limit)],
@@ -452,11 +588,7 @@ fn handle_comma_router_read(
     }
     msgs.push(base_codec::json_obj(mf))
   }
-  let _ = reply_ch.send(Ok(base_codec::json_stringify(base_codec::json_obj([
-    ("title", if title != "" { base_codec::json_str(title) } else { base_codec::json_null() }),
-    ("messages", base_codec::json_arr(msgs)),
-    ("through", base_codec::json_num(last_n.to_double())),
-  ]))))
+  finish_comma_router_read(pool, data, eff_ws, task_ref, msgs, last_n, reply_ch)
 }
 
 fn comma_router_say_in_db(
@@ -474,6 +606,9 @@ fn comma_router_say_in_db(
   requester_email : String,
   now : Int64,
 ) -> Result[(Int64, Bool, Option[Int64]), String] {
+  if !legacy_edits_handover_ready() {
+    return Err("the previous station is still handing over; retry the write")
+  }
   let home_ws = home_ws_from_disk(data)
   let valid_email = valid_router_email(requester_email)
   let author = "slack:" + connect_id + ":" + requester
@@ -491,19 +626,27 @@ fn comma_router_say_in_db(
           if prev_tid != tid { return Err(reject("Router key already used on another chat")) }
           if prev_pending == 2L { return Err(reject("the Router's write has expired")) }
           if prev_pending != 0L {
-            let cur_targets = verify_thread_all_members_in_ws(t, prev_tid, home_ws, eff_ws)?
-            let trows = t.all("SELECT session FROM comma_router_once_targets WHERE id=?1 ORDER BY position", [sql_db::int64_to_json(prev_id)])?
-            for tr in trows {
-              let sess = text_column(tr, "session")
-              if cur_targets.contains(sess) {
-                let _ = t.run(
-                  "INSERT OR IGNORE INTO deliveries(thread, n, session, delivered_at) VALUES(?1, ?2, ?3, NULL)",
-                  [sql_db::int64_to_json(prev_tid), sql_db::int64_to_json(prev_n), base_codec::json_str(sess)],
-                )?
+            let snap = t.all(
+              "SELECT o.pending, t.session FROM comma_router_once o LEFT JOIN comma_router_once_targets t ON t.id = o.id WHERE o.id = ?1 AND o.key = ?2 ORDER BY t.position",
+              [sql_db::int64_to_json(prev_id), base_codec::json_str(scoped_key)],
+            )?
+            if snap.length() == 0 { return Err(reject("the Router's recorded write changed; retry")) }
+            let cur_state = row_id(snap[0], "pending")?
+            if cur_state == 2L { return Err(reject("the Router's write has expired")) }
+            if cur_state != 0L {
+              let cur_targets = verify_thread_all_members_in_ws(t, prev_tid, home_ws, eff_ws)?
+              for tr in snap {
+                let sess = text_column(tr, "session")
+                if sess != "" && cur_targets.contains(sess) {
+                  let _ = t.run(
+                    "INSERT OR IGNORE INTO deliveries(thread, n, session, delivered_at) VALUES(?1, ?2, ?3, NULL)",
+                    [sql_db::int64_to_json(prev_tid), sql_db::int64_to_json(prev_n), base_codec::json_str(sess)],
+                  )?
+                }
               }
+              should_deliver = true
+              complete_once_id = Some(prev_id)
             }
-            should_deliver = true
-            complete_once_id = Some(prev_id)
           }
           return Ok(prev_n)
         }
@@ -585,6 +728,21 @@ fn comma_router_say_in_db(
       None => ()
     }
     if scoped_key != "" {
+      // Bounded 31-day expiration: at most 64 keys and 64 target rows per write (station/src/comma/chats.ts:356-363).
+      let expired = now - BUILD_SPAN_MS
+      let oldest = "SELECT id FROM comma_router_once INDEXED BY comma_router_once_age WHERE at < ?1 ORDER BY at LIMIT 64"
+      let _ = t.run(
+        "UPDATE comma_router_once SET pending = 2 WHERE pending = 1 AND id IN (" + oldest + ")",
+        [sql_db::int64_to_json(expired)],
+      )?
+      let _ = t.run(
+        "DELETE FROM comma_router_once_targets WHERE (id, position) IN (SELECT t.id, t.position FROM (" + oldest + ") a CROSS JOIN comma_router_once_targets t WHERE t.id = a.id LIMIT 64)",
+        [sql_db::int64_to_json(expired)],
+      )?
+      let _ = t.run(
+        "DELETE FROM comma_router_once WHERE id IN (SELECT a.id FROM (" + oldest + ") a WHERE NOT EXISTS (SELECT 1 FROM comma_router_once_targets t WHERE t.id = a.id))",
+        [sql_db::int64_to_json(expired)],
+      )?
       let ins_row = t.first(
         "INSERT INTO comma_router_once(key, thread, n, at, pending) VALUES(?1, ?2, ?3, ?4, 1) RETURNING id",
         [base_codec::json_str(scoped_key), sql_db::int64_to_json(tid), sql_db::int64_to_json(n), sql_db::int64_to_json(now)],
@@ -592,12 +750,13 @@ fn comma_router_say_in_db(
       match ins_row {
         Some(ir) => {
           let oid = row_id(ir, "id")?
-          for pos in 0..<targets.length() {
-            let _ = t.run(
-              "INSERT OR IGNORE INTO comma_router_once_targets(id, position, session) VALUES(?1, ?2, ?3)",
-              [sql_db::int64_to_json(oid), base_codec::json_int(pos), base_codec::json_str(targets[pos])],
-            )?
-          }
+          let target_js : Array[base_codec::Json] = []
+          for tg in targets { target_js.push(base_codec::json_str(tg)) }
+          let encoded_targets = base_codec::json_stringify(base_codec::json_arr(target_js))
+          let _ = t.run(
+            COMMA_ROUTER_TARGETS_INSERT,
+            [base_codec::json_str(encoded_targets), base_codec::json_str(scoped_key)],
+          )?
           complete_once_id = Some(oid)
         }
         None => ()
@@ -613,7 +772,7 @@ fn comma_router_say_in_db(
       }
       Ok((n, should_deliver, complete_once_id))
     }
-    Err(e) => Err(e.message)
+    Err(e) => if comma_router_is_busy(e.message) { Err(comma_router_busy_error(scoped_key)) } else { Err(e.message) }
   }
 }
 
@@ -623,6 +782,14 @@ fn parse_expected_card_seq_strict(obj : base_codec::Json, key_name : String) -> 
     None | Some(Null) => Ok(None)
     Some(Num(d, _)) if d >= 1.0 && d.to_int64().to_double() == d => Ok(Some(d.to_int64()))
     _ => Err("no such write")
+  }
+}
+
+fn comma_router_complete_once(db : sql_db::Db, oid : Int64, scoped_key : String) -> Result[Unit, String] {
+  match db.run("UPDATE comma_router_once SET pending=0 WHERE id=?1 AND pending=1", [sql_db::int64_to_json(oid)]) {
+    Ok(changed) if changed > 0 => Ok(())
+    Ok(_) => Err("the Router's recorded write changed; retry")
+    Err(e) => Err(if comma_router_is_busy(e.message) { comma_router_busy_error(scoped_key) } else { e.message })
   }
 }
 
@@ -645,18 +812,20 @@ fn comma_router_say_exec(
   expected_card_seq : Option[Int64],
   requester_email : String,
 ) -> Result[Int64, String] {
+  if !legacy_edits_handover_ready() {
+    return Err("the previous station is still handing over; retry the write")
+  }
   let now = clock_now_ms(w)
   let (n, should_deliver, complete_once_id) = comma_router_say_in_db(
     db, data, eff_ws, tid, connect_id, scope_key, text, scoped_key, requester, close_card, expected_card_seq, requester_email, now,
   )?
   if should_deliver {
-    deliver_pending(w, s, engine, db, owner)?
+    match deliver_pending(w, s, engine, db, owner) {
+      Ok(_) => ()
+      Err(e) => return Err(if comma_router_is_busy(e) { comma_router_busy_error(scoped_key) } else { e })
+    }
     match complete_once_id {
-      Some(oid) => match db.run("UPDATE comma_router_once SET pending=0 WHERE id=?1", [sql_db::int64_to_json(oid)]) {
-        Ok(changed) if changed > 0 => ()
-        Ok(_) => return Err("the Router's recorded write changed; retry")
-        Err(e) => return Err(e.message)
-      }
+      Some(oid) => comma_router_complete_once(db, oid, scoped_key)?
       None => ()
     }
     if scoped_key != "" {

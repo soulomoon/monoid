@@ -1,0 +1,379 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "http"
+import "station_sys"
+
+// Loopback mock-HTTP E2E parity tests for `station/test/feishu-api-files.test.ts` driving the real
+// production `host_connects::feishu_api_call_or_save` entrypoint (the exact path invoked by
+// `host_sessions/src/connects_live.pion` for the `feishu_api` MCP tool).
+
+struct FeishuMockResp {
+  status : Int
+  headers : Array[(String, String)]
+  body : Bytes
+}
+
+fn feishu_mock_bytes(xs : Array[Int]) -> Bytes {
+  let b = Bytes::new(xs.length())
+  for i in 0..<xs.length() { b[i] = xs[i].to_byte() }
+  b
+}
+
+fn feishu_mock_jstr(j : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(j, k) { Some(Str(s)) => s; _ => "" }
+}
+
+fn feishu_mock_jint(j : base_codec::Json, k : String, def : Int) -> Int {
+  match base_codec::json_get(j, k) { Some(Num(n, _)) => n.to_int(); _ => def }
+}
+
+fn feishu_mock_dir(p : String) -> String {
+  let mut idx = -1
+  for i in 0..<p.length() { if p.code_unit_at(i) == 47 { idx = i } }
+  if idx >= 0 { p.slice(0, idx) } else { "" }
+}
+
+fn feishu_mock_base(p : String) -> String {
+  let mut idx = -1
+  for i in 0..<p.length() { if p.code_unit_at(i) == 47 { idx = i } }
+  if idx >= 0 { p.slice(idx + 1, p.length()) } else { p }
+}
+
+fn feishu_mock_bytes_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() { if a[i] != b[i] { return false } }
+  true
+}
+
+fn feishu_mock_send(w : World, fd : Int, resp : FeishuMockResp) -> Unit {
+  let sb = StringBuilder()
+  let reason = if resp.status == 200 { "OK" } else if resp.status == 403 { "Forbidden" } else if resp.status == 429 { "Too Many Requests" } else { "Status" }
+  sb.write_string("HTTP/1.1 " + resp.status.to_string() + " " + reason + "\r\n")
+  sb.write_string("Content-Length: " + resp.body.length().to_string() + "\r\n")
+  sb.write_string("Connection: close\r\n")
+  for h in resp.headers {
+    sb.write_string(h.0 + ": " + h.1 + "\r\n")
+  }
+  sb.write_string("\r\n")
+  let _ = tcp_write(w, fd, sb.to_string())
+  if resp.body.length() > 0 {
+    let _ = tcp_write(w, fd, resp.body.to_string())
+  }
+}
+
+fn feishu_mock_read_req(w : World, fd : Int) -> (String, String, String) {
+  let mut acc = ""
+  while !acc.contains("\r\n\r\n") {
+    let chunk = tcp_read(w, fd, 8192)
+    if chunk == "" { break }
+    acc = acc + chunk
+    if acc.length() > 16384 { break }
+  }
+  let mut method = ""
+  let mut target = ""
+  let mut auth = ""
+  let lines = acc.split("\r\n")
+  if lines.length() > 0 {
+    let parts = lines[0].split(" ")
+    if parts.length() >= 2 {
+      method = parts[0]
+      target = parts[1]
+    }
+  }
+  for i in 1..<lines.length() {
+    let line = lines[i]
+    if line == "" { break }
+    let colon = line.index_of(":")
+    if colon > 0 && http::ascii_lower(line.slice(0, colon).trim()) == "authorization" {
+      let v = line.slice(colon + 1, line.length()).trim()
+      auth = if v.starts_with("Bearer ") { v.slice(7, v.length()) } else { v }
+    }
+  }
+  (method, target, auth)
+}
+
+fn feishu_mock_write_cfg(w : World, data : String) -> Result[Unit, String] {
+  if !fs_mkdir_p(w, data) { return Err("mkdir data failed") }
+  fs_write(
+    w,
+    data + "/config.json",
+    "{\"connects\":[{\"id\":\"fs\",\"kind\":\"feishu\",\"feishu\":{\"appId\":\"cli_test\",\"appSecret\":\"s\",\"domain\":\"feishu\"},\"bind\":{\"runtime\":\"claude\"}}]}",
+  )
+}
+
+fn feishu_serve_script(
+  w : World,
+  listener : Int,
+  resps : Array[FeishuMockResp],
+  targets_out : Channel[String],
+  auths_out : Channel[String],
+  srv_stop : AtomicInt,
+) -> Unit {
+  for resp in resps {
+    if srv_stop.load() != 0 { return }
+    let client = tcp_accept(w, listener)
+    if client < 0 { return }
+    if srv_stop.load() != 0 { tcp_close(w, client); return }
+    let (_method, target, auth) = feishu_mock_read_req(w, client)
+    let _ = targets_out.send(target)
+    let _ = auths_out.send(auth)
+    feishu_mock_send(w, client, resp)
+    tcp_close(w, client)
+  }
+}
+
+fn feishu_token_resp(tok : String) -> FeishuMockResp {
+  FeishuMockResp::{
+    status: 200,
+    headers: [("Content-Type", "application/json")],
+    body: ("{\"code\":0,\"tenant_access_token\":\"" + tok + "\",\"expire\":7200}").to_bytes(),
+  }
+}
+
+fn test_feishu_api_files_e2e(w : World, base_dir : String) -> Result[Unit, String] {
+  let resource = "/open-apis/im/v1/messages/om_other/resources/file_key"
+  let stop = host_runtime::CancelToken::new()
+
+  // 1-3: Binary JPEG, PDF, and HTML download to session uploads, lossless bytes, no overwrite on repeat.
+  let bin_cases : Array[(String, String, String, Bytes, String)] = [
+    ("image", "image", "image/jpeg", feishu_mock_bytes([0xff, 0xd8, 0xff, 0x00, 0x80, 0xfe]), ".jpg"),
+    ("pdf", "file", "application/pdf", feishu_mock_bytes([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0x00, 0xff]), ".pdf"),
+    ("html", "file", "text/html; charset=utf-8", "<!doctype html><p>你好</p>".to_bytes(), ".html"),
+  ]
+  for c in bin_cases {
+    let (label, rtype, mime, payload, ext) = c
+    let data = base_dir + "/feishu-api-" + label
+    let ws = data + "/ws"
+    feishu_mock_write_cfg(w, data)?
+    if !fs_mkdir_p(w, ws) { return Err("mkdir ws failed") }
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { return Err("tcp_listen failed") }
+    let port = tcp_local_port(w, listener)
+    let base_url = "http://127.0.0.1:" + port.to_string()
+    let targets_ch : Channel[String] = Channel::new(8)
+    let auths_ch : Channel[String] = Channel::new(8)
+    let srv_stop = AtomicInt::new(0)
+    let res_ch : Channel[Result[Unit, String]] = Channel::new(1)
+    let file_resp = FeishuMockResp::{
+      status: 200,
+      headers: [
+        ("Content-Type", mime),
+        ("Content-Disposition", "attachment; filename=\"report" + ext + "\""),
+      ],
+      body: payload,
+    }
+    let script = [feishu_token_resp("tok-bin"), file_resp, file_resp]
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { feishu_serve_script(w, listener, move script, targets_ch, auths_ch, srv_stop) })
+      let out : Result[Unit, String] = {
+        let params = base_codec::json_obj([("type", base_codec::json_str(rtype))])
+        match host_connects::feishu_api_call_or_save(w, stop, data, "fs", "ws", "ws", ws, "GET " + resource, params, base_override=base_url) {
+          Err(e) => Err(label + " first failed: " + e)
+          Ok(r1_raw) => match base_codec::json_parse(r1_raw) {
+            Err(e) => Err(e)
+            Ok(r1) => {
+              let p1 = feishu_mock_jstr(r1, "path")
+              if feishu_mock_dir(p1) != ws + "/uploads" { Err(label + " wrong dir: " + p1) }
+              else if !feishu_mock_base(p1).ends_with(ext) { Err(label + " wrong ext: " + p1) }
+              else if feishu_mock_jstr(r1, "content_type") != mime { Err(label + " wrong content_type") }
+              else if feishu_mock_jint(r1, "size", -1) != payload.length() { Err(label + " wrong size") }
+              else {
+                match station_sys::read_file_strict(p1) {
+                  Err(_) => Err(label + " read_file_strict failed")
+                  Ok(got1) => if !feishu_mock_bytes_eq(got1, payload) { Err(label + " bytes mismatch") } else {
+                    match host_connects::feishu_api_call_or_save(w, stop, data, "fs", "ws", "ws", ws, "GET " + resource, params, base_override=base_url) {
+                      Err(e) => Err(label + " second failed: " + e)
+                      Ok(r2_raw) => match base_codec::json_parse(r2_raw) {
+                        Err(e) => Err(e)
+                        Ok(r2) => {
+                          let p2 = feishu_mock_jstr(r2, "path")
+                          if p2 == p1 { Err(label + " second download overwrote first") } else {
+                            match station_sys::read_file_strict(p2) {
+                              Err(_) => Err(label + " second read failed")
+                              Ok(got2) => if !feishu_mock_bytes_eq(got2, payload) { Err(label + " second bytes mismatch") } else { Ok(()) }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      srv_stop.store(1)
+      let wake = tcp_connect(w, "127.0.0.1", port)
+      if wake >= 0 { tcp_close(w, wake) }
+      let _ = res_ch.send(out)
+    })
+    tcp_close(w, listener)
+    res_ch.recv().unwrap_or(Err("no outcome"))?
+    let _t0 = targets_ch.recv().unwrap_or("")
+    let t1 = targets_ch.recv().unwrap_or("")
+    let t2 = targets_ch.recv().unwrap_or("")
+    if t1 != resource + "?type=" + rtype || t2 != resource + "?type=" + rtype {
+      return Err(label + " query mismatch: " + t1 + " / " + t2)
+    }
+  }
+
+  // 4: Feishu JSON errors (230001), non-JSON HTTP 403 error, and code==0 JSON response.
+  let data_err = base_dir + "/feishu-api-err"
+  let ws_err = data_err + "/ws"
+  feishu_mock_write_cfg(w, data_err)?
+  if !fs_mkdir_p(w, ws_err) { return Err("mkdir ws_err") }
+  let l_err = tcp_listen(w, "127.0.0.1", 0)
+  if l_err < 0 { return Err("tcp_listen err") }
+  let p_err = tcp_local_port(w, l_err)
+  let u_err = "http://127.0.0.1:" + p_err.to_string()
+  let t_err : Channel[String] = Channel::new(8)
+  let a_err : Channel[String] = Channel::new(8)
+  let s_err = AtomicInt::new(0)
+  let r_err : Channel[Result[Unit, String]] = Channel::new(1)
+  let err_script = [
+    feishu_token_resp("tok-err"),
+    FeishuMockResp::{ status: 200, headers: [("Content-Type", "application/json")], body: "{\"code\":230001,\"msg\":\"no permission\"}".to_bytes() },
+    FeishuMockResp::{ status: 403, headers: [("Content-Type", "text/html")], body: "Forbidden".to_bytes() },
+    FeishuMockResp::{ status: 200, headers: [("Content-Type", "application/json")], body: "{\"code\":0,\"data\":{\"value\":42}}".to_bytes() },
+  ]
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { feishu_serve_script(w, l_err, move err_script, t_err, a_err, s_err) })
+    let params = base_codec::json_obj([("type", base_codec::json_str("file"))])
+    let mut out : Result[Unit, String] = Ok(())
+    match host_connects::feishu_api_call_or_save(w, stop, data_err, "fs", "ws", "ws", ws_err, "GET " + resource, params, base_override=u_err) {
+      Err(e) if e.contains("230001 no permission") => ()
+      _ => out = Err("expected 230001 error")
+    }
+    if out.is_ok() {
+      match host_connects::feishu_api_call_or_save(w, stop, data_err, "fs", "ws", "ws", ws_err, "GET " + resource, params, base_override=u_err) {
+        Err(e) if e.contains("403") => ()
+        _ => out = Err("expected 403 error")
+      }
+    }
+    if out.is_ok() {
+      match host_connects::feishu_api_call_or_save(w, stop, data_err, "fs", "ws", "ws", ws_err, "GET " + resource, params, base_override=u_err) {
+        Ok(ok_raw) => match base_codec::json_parse(ok_raw) {
+          Ok(j) => {
+            let d = base_codec::json_get(j, "data").unwrap_or(base_codec::json_null())
+            if feishu_mock_jint(j, "code", -1) != 0 || feishu_mock_jint(d, "value", -1) != 42 { out = Err("unexpected ok JSON") }
+          }
+          Err(e) => out = Err(e)
+        }
+        Err(e) => out = Err(e)
+      }
+    }
+    s_err.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", p_err)
+    if wake >= 0 { tcp_close(w, wake) }
+    let _ = r_err.send(out)
+  })
+  tcp_close(w, l_err)
+  r_err.recv().unwrap_or(Err("no outcome"))?
+
+  // 5: Content-Disposition traversal filename stays inside uploads with sanitized UTF-8 basename.
+  let data_trav = base_dir + "/feishu-api-trav"
+  let ws_trav = data_trav + "/ws"
+  feishu_mock_write_cfg(w, data_trav)?
+  if !fs_mkdir_p(w, ws_trav) { return Err("mkdir ws_trav") }
+  let l_trav = tcp_listen(w, "127.0.0.1", 0)
+  if l_trav < 0 { return Err("tcp_listen trav") }
+  let p_trav = tcp_local_port(w, l_trav)
+  let u_trav = "http://127.0.0.1:" + p_trav.to_string()
+  let t_trav : Channel[String] = Channel::new(4)
+  let a_trav : Channel[String] = Channel::new(4)
+  let s_trav = AtomicInt::new(0)
+  let r_trav : Channel[Result[Unit, String]] = Channel::new(1)
+  let trav_script = [
+    feishu_token_resp("tok-trav"),
+    FeishuMockResp::{
+      status: 200,
+      headers: [
+        ("Content-Type", "application/octet-stream"),
+        ("Content-Disposition", "attachment; filename*=UTF-8''..%2F%E6%8A%A5%E5%91%8A.pdf"),
+      ],
+      body: "file".to_bytes(),
+    },
+  ]
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { feishu_serve_script(w, l_trav, move trav_script, t_trav, a_trav, s_trav) })
+    let params = base_codec::json_obj([("type", base_codec::json_str("file"))])
+    let out : Result[Unit, String] = match host_connects::feishu_api_call_or_save(w, stop, data_trav, "fs", "ws", "ws", ws_trav, "GET " + resource, params, base_override=u_trav) {
+      Err(e) => Err(e)
+      Ok(raw) => match base_codec::json_parse(raw) {
+        Err(e) => Err(e)
+        Ok(j) => {
+          let p = feishu_mock_jstr(j, "path")
+          if feishu_mock_dir(p) != ws_trav + "/uploads" { Err("traversal escaped uploads: " + p) }
+          else if !feishu_mock_base(p).ends_with(".._报告.pdf") { Err("traversal name mismatch: " + p) }
+          else { Ok(()) }
+        }
+      }
+    }
+    s_trav.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", p_trav)
+    if wake >= 0 { tcp_close(w, wake) }
+    let _ = r_trav.send(out)
+  })
+  tcp_close(w, l_trav)
+  r_trav.recv().unwrap_or(Err("no outcome"))?
+
+  // 6: Retries expired token (99991663) and rate limits (99991400, HTTP 429 Retry-After: 1).
+  let data_retry = base_dir + "/feishu-api-retry"
+  let ws_retry = data_retry + "/ws"
+  feishu_mock_write_cfg(w, data_retry)?
+  if !fs_mkdir_p(w, ws_retry) { return Err("mkdir ws_retry") }
+  let l_ret = tcp_listen(w, "127.0.0.1", 0)
+  if l_ret < 0 { return Err("tcp_listen retry") }
+  let p_ret = tcp_local_port(w, l_ret)
+  let u_ret = "http://127.0.0.1:" + p_ret.to_string()
+  let t_ret : Channel[String] = Channel::new(16)
+  let a_ret : Channel[String] = Channel::new(16)
+  let s_ret = AtomicInt::new(0)
+  let r_ret : Channel[Result[Unit, String]] = Channel::new(1)
+  let ret_script = [
+    feishu_token_resp("token-1"),
+    FeishuMockResp::{ status: 200, headers: [("Content-Type", "application/json")], body: "{\"code\":99991663,\"msg\":\"token expired\"}".to_bytes() },
+    feishu_token_resp("token-2"),
+    FeishuMockResp::{ status: 200, headers: [("Content-Type", "application/json")], body: "{\"code\":99991400,\"msg\":\"rate limited\"}".to_bytes() },
+    FeishuMockResp::{ status: 429, headers: [("Content-Type", "text/plain"), ("Retry-After", "1")], body: "rate limited".to_bytes() },
+    FeishuMockResp::{ status: 200, headers: [("Content-Type", "application/pdf")], body: "file".to_bytes() },
+  ]
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { feishu_serve_script(w, l_ret, move ret_script, t_ret, a_ret, s_ret) })
+    let params = base_codec::json_obj([("type", base_codec::json_str("file"))])
+    let out : Result[Unit, String] = match host_connects::feishu_api_call_or_save(w, stop, data_retry, "fs", "ws", "ws", ws_retry, "GET " + resource, params, base_override=u_ret) {
+      Err(e) => Err("retry failed: " + e)
+      Ok(raw) => match base_codec::json_parse(raw) {
+        Err(e) => Err(e)
+        Ok(j) => {
+          let p = feishu_mock_jstr(j, "path")
+          if !p.ends_with(".pdf") { Err("expected .pdf ext: " + p) } else {
+            match station_sys::read_file_strict(p) {
+              Ok(got) => if feishu_mock_bytes_eq(got, "file".to_bytes()) { Ok(()) } else { Err("retry file bytes mismatch") }
+              Err(_) => Err("retry read failed")
+            }
+          }
+        }
+      }
+    }
+    s_ret.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", p_ret)
+    if wake >= 0 { tcp_close(w, wake) }
+    let _ = r_ret.send(out)
+  })
+  tcp_close(w, l_ret)
+  r_ret.recv().unwrap_or(Err("no outcome"))?
+  // Verify auth sequence across the 4 resource calls: token-1, token-2, token-2, token-2
+  let _a0 = a_ret.recv().unwrap_or("") // token request 1
+  let a1 = a_ret.recv().unwrap_or("")
+  let _a2 = a_ret.recv().unwrap_or("") // token request 2
+  let a3 = a_ret.recv().unwrap_or("")
+  let a4 = a_ret.recv().unwrap_or("")
+  let a5 = a_ret.recv().unwrap_or("")
+  if a1 != "token-1" || a3 != "token-2" || a4 != "token-2" || a5 != "token-2" {
+    return Err("auth retry sequence mismatch: " + a1 + "," + a3 + "," + a4 + "," + a5)
+  }
+  Ok(())
+}

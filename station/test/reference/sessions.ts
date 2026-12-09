@@ -631,11 +631,15 @@ export function sessionPlace(s: Store, key: string, given: string, lang: Lang): 
   } else {
     found = inRepositories([row.workspace, row.cwd], asked);
     if (found === null) {
-      loadedTouched = touchedReposFor(s, key, row, reposDir, agentDir, false);
-      if (loadedTouched.repos.length > 0) found = inRepositories(loadedTouched.repos, asked, false, true);
-      if (found === null && loadedTouched.fromCache) {
-        loadedTouched = touchedReposFor(s, key, row, reposDir, agentDir, true);
-        if (loadedTouched.repos.length > 0) found = inRepositories(loadedTouched.repos, asked, false, true);
+      const firstTouched = touchedReposFor(s, key, row, reposDir, agentDir, false);
+      loadedTouched = { repos: firstTouched.repos, fromCache: firstTouched.fromCache };
+      if (firstTouched.repos.length > 0) found = inRepositories(firstTouched.repos, asked, false, true);
+      if (found === null && firstTouched.fromCache) {
+        const refreshedTouched = touchedReposFor(s, key, row, reposDir, agentDir, true);
+        loadedTouched = { repos: refreshedTouched.repos, fromCache: false };
+        if (refreshedTouched.refreshed && refreshedTouched.repos.length > 0) {
+          found = inRepositories(refreshedTouched.repos, asked, false, true);
+        }
       }
       if (found === null) found = inRepositories([reposDir], asked, true);
     }
@@ -650,7 +654,7 @@ export function sessionPlace(s: Store, key: string, given: string, lang: Lang): 
       allowed = true;
     } else if (cur.fromCache) {
       const fresh = touchedReposFor(s, key, row, reposDir, agentDir, true);
-      if (fresh.repos.some((r) => within(path, r))) allowed = true;
+      if (fresh.refreshed && fresh.repos.some((r) => within(path, r))) allowed = true;
     }
   }
   if (!allowed) throw new HttpError(403, "station.files.outside");
@@ -677,11 +681,13 @@ export function sessionPlace(s: Store, key: string, given: string, lang: Lang): 
 }
 
 /// The files git has of each repository, by its directory, as last listed (kept a minute).
-const listed = new Map<string, { at: number; files: string[] }>();
+const listed = new Map<string, { at: number; fp: string; files: string[] }>();
 /// The files git has at a specific commit OID of each shared repository, refreshed immediately when the ref moves.
 const treeListed = new Map<string, { ref: string; files: string[] }>();
-/// External git repositories recently touched by a session's tool calls or background jobs (15s TTL, refreshed on miss).
-const sessionRepos = new Map<string, { at: number; repos: string[] }>();
+/// Cached `repoGitRef` decisions validated by exact ref-file fingerprints (60s TTL cap).
+const repoRefs = new Map<string, { at: number; fp: string; ref: { oid: string; mtime: number } | null }>();
+/// External git repositories recently touched by a session's tool calls or background jobs (15s TTL, input-sig validated).
+const sessionRepos = new Map<string, { at: number; sig: string; repos: string[] }>();
 
 function shellTokens(cmd: string): string[] {
   const win = process.platform === "win32";
@@ -860,7 +866,103 @@ function resolveExternalRepo(
   return null;
 }
 
-function discoverTouchedRepos(s: Store, key: string, row: SessionRow, reposDir: string, agentDir: string): string[] {
+function metaSig(path: string): string {
+  try {
+    const st = statSync(path);
+    return `${st.isDirectory() ? "d" : "f"}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return "";
+  }
+}
+
+function readRefLine(path: string): string {
+  try {
+    const st = statSync(path);
+    if (!st.isFile() || st.size > 1024) return "";
+    return readFileSync(path, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function symrefTargetLine(gitDir: string, raw: string): string {
+  if (!raw.startsWith("ref:")) return "";
+  const target = raw.slice(4).trim();
+  if (!target.startsWith("refs/") || target.includes("..") || target.includes("\\") || target.includes("\0")) return "";
+  return readRefLine(join(gitDir, target));
+}
+
+function gitDirIfFilesBackend(repo: string, isBare: boolean): string | null {
+  const gitDir = isBare ? repo : join(repo, ".git");
+  try {
+    if (!statSync(gitDir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  if (existsSync(join(gitDir, "reftable"))) return null;
+  return gitDir;
+}
+
+function repoRefFingerprint(repo: string, isBare: boolean): string | null {
+  const gitDir = gitDirIfFilesBackend(repo, isBare);
+  if (gitDir === null) return null;
+  const headRaw = readRefLine(join(gitDir, "HEAD"));
+  const headTarget = symrefTargetLine(gitDir, headRaw);
+  const ohRaw = readRefLine(join(gitDir, "refs", "remotes", "origin", "HEAD"));
+  const ohTarget = symrefTargetLine(gitDir, ohRaw);
+  const omRaw = readRefLine(join(gitDir, "refs", "remotes", "origin", "main"));
+  const omasRaw = readRefLine(join(gitDir, "refs", "remotes", "origin", "master"));
+  const packedSig = metaSig(join(gitDir, "packed-refs"));
+  const fetchSig = metaSig(join(gitDir, "FETCH_HEAD"));
+  return `${headRaw}\0${headTarget}\0${ohRaw}\0${ohTarget}\0${omRaw}\0${omasRaw}\0${packedSig}\0${fetchSig}`;
+}
+
+function repoIndexFingerprint(repo: string): string | null {
+  const gitDir = gitDirIfFilesBackend(repo, false);
+  if (gitDir === null) return null;
+  const headRaw = readRefLine(join(gitDir, "HEAD"));
+  const headTarget = symrefTargetLine(gitDir, headRaw);
+  const indexSig = metaSig(join(gitDir, "index"));
+  const fetchSig = metaSig(join(gitDir, "FETCH_HEAD"));
+  return `${headRaw}\0${headTarget}\0${indexSig}\0${fetchSig}`;
+}
+
+function withinTtl(now: number, cachedAt: number, ttlMs: number): boolean {
+  return !(now < cachedAt) && !(now - cachedAt > ttlMs);
+}
+
+function touchedInputs(s: Store, key: string, row: SessionRow): {
+  sig: string;
+  tx: { runtime: RuntimeKind; paths: { path: string; runtime: RuntimeKind }[] } | null;
+  jobCwds: string[];
+} {
+  const parts: string[] = [row.workspace ?? "", row.cwd ?? ""];
+  const tx = transcriptsOfRow(s, key, row);
+  if (tx !== null) {
+    parts.push(tx.runtime);
+    for (const p of tx.paths) parts.push(`${p.runtime}:${p.path}=${metaSig(p.path)}`);
+  }
+  parts.push("|jobs|");
+  const jobCwds: string[] = [];
+  try {
+    const jobRows = s.db.prepare("SELECT rowid, cwd FROM jobs INDEXED BY jobs_by_session WHERE session_key = ? ORDER BY rowid DESC LIMIT 20").all(key) as { rowid: number; cwd: string | null }[];
+    for (const jr of jobRows) {
+      const jc = typeof jr.cwd === "string" ? jr.cwd : "";
+      if (jc !== "") jobCwds.push(jc);
+      parts.push(`${jr.rowid}:${jc}`);
+    }
+  } catch {}
+  return { sig: parts.join("\0"), tx, jobCwds };
+}
+
+function discoverTouchedRepos(
+  s: Store,
+  row: SessionRow,
+  reposDir: string,
+  agentDir: string,
+  tx: { runtime: RuntimeKind; paths: { path: string; runtime: RuntimeKind }[] } | null,
+  jobCwds: string[],
+): string[] {
   const cleanData = s.dataDir ? clean(s.dataDir) : "";
   const realData = cleanData ? realOutside(cleanData) : null;
   const home = process.env.HOME ?? "";
@@ -878,7 +980,6 @@ function discoverTouchedRepos(s: Store, key: string, row: SessionRow, reposDir: 
     if (rr !== null) skipRoots.push(rr);
   }
   const candidates: string[] = [];
-  const tx = transcriptsOfRow(s, key, row);
   if (tx !== null && tx.paths.length > 0) {
     try {
       const chain = chainOf(tx.runtime, tx.paths, marksDir(s.dataDir));
@@ -893,10 +994,7 @@ function discoverTouchedRepos(s: Store, key: string, row: SessionRow, reposDir: 
       }
     } catch {}
   }
-  try {
-    const jobRows = s.db.prepare("SELECT cwd FROM jobs INDEXED BY jobs_by_session WHERE session_key = ? ORDER BY rowid DESC LIMIT 20").all(key) as { cwd: string | null }[];
-    for (const jr of jobRows) if (typeof jr.cwd === "string" && jr.cwd !== "") candidates.push(jr.cwd);
-  } catch {}
+  for (const jc of jobCwds) candidates.push(jc);
   const found: string[] = [];
   const visited = new Set<string>();
   for (const c of candidates) {
@@ -914,16 +1012,24 @@ function touchedReposFor(
   reposDir: string,
   agentDir: string,
   forceRefresh: boolean,
-): { repos: string[]; fromCache: boolean } {
+): { repos: string[]; fromCache: boolean; refreshed: boolean } {
   const cacheKey = `${s.dataDir}\0${key}`;
   const now = store.nowMs();
   if (!forceRefresh) {
     const cached = sessionRepos.get(cacheKey);
-    if (cached !== undefined && !(now - cached.at > 15_000)) return { repos: cached.repos, fromCache: true };
+    if (cached !== undefined && withinTtl(now, cached.at, 15_000)) return { repos: cached.repos, fromCache: true, refreshed: false };
   }
-  const repos = discoverTouchedRepos(s, key, row, reposDir, agentDir);
-  sessionRepos.set(cacheKey, { at: now, repos });
-  return { repos, fromCache: false };
+  const { sig, tx, jobCwds } = touchedInputs(s, key, row);
+  if (forceRefresh) {
+    const cached = sessionRepos.get(cacheKey);
+    if (cached !== undefined && cached.sig === sig && withinTtl(now, cached.at, 15_000)) {
+      return { repos: cached.repos, fromCache: false, refreshed: false };
+    }
+  }
+  const repos = discoverTouchedRepos(s, row, reposDir, agentDir, tx, jobCwds);
+  if (sessionRepos.size >= 512) sessionRepos.clear();
+  sessionRepos.set(cacheKey, { at: now, sig, repos });
+  return { repos, fromCache: false, refreshed: true };
 }
 
 function gitRun(args: string[], timeout = 5000): string | null {
@@ -952,6 +1058,22 @@ function gitRefCommit(repo: string, refName: string): { oid: string; ct: number 
 }
 
 function repoGitRef(repo: string, isBare: boolean): { oid: string; mtime: number } | null {
+  const now = store.nowMs();
+  const fp = repoRefFingerprint(repo, isBare);
+  const cacheKey = `${isBare ? "1" : "0"}\0${repo}`;
+  if (fp !== null) {
+    const cached = repoRefs.get(cacheKey);
+    if (cached !== undefined && cached.fp === fp && withinTtl(now, cached.at, 60_000)) return cached.ref;
+  }
+  const ref = repoGitRefUncached(repo, isBare);
+  if (fp !== null) {
+    if (repoRefs.size >= 512) repoRefs.clear();
+    repoRefs.set(cacheKey, { at: now, fp, ref });
+  }
+  return ref;
+}
+
+function repoGitRefUncached(repo: string, isBare: boolean): { oid: string; mtime: number } | null {
   const out = gitRun([
     "-C",
     repo,
@@ -1127,10 +1249,11 @@ function inRepositories(dirs: (string | null)[], given: string, latest = false, 
     if (best !== null && (at < bestAt || (at === bestAt && path.length >= best.length))) return;
     [best, bestMatch, bestAt] = [path, resolved, at];
   };
-  const listGit = (repo: string) => {
+  const listGit = (repo: string, fp: string) => {
     const out = gitRun(["-C", repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
     const files = out === null ? [] : out.split("\0").filter(Boolean);
-    const entry = { at: store.nowMs(), files };
+    const entry = { at: store.nowMs(), fp, files };
+    if (listed.size >= 512) listed.clear();
     listed.set(repo, entry);
     return entry;
   };
@@ -1191,13 +1314,26 @@ function inRepositories(dirs: (string | null)[], given: string, latest = false, 
       }
     }
     if (directHit) continue;
+    const curFp = latest ? (repoIndexFingerprint(repo) ?? "") : "";
     let seen = listed.get(repo);
-    const fromCache = seen !== undefined && store.nowMs() - seen.at <= 60_000;
-    if (!fromCache) seen = listGit(repo);
+    const now = store.nowMs();
+    let allowMissRefresh = false;
+    // Shared `<data>/repos` caches (`latest=true`) validate via `(HEAD, index, FETCH_HEAD)` when available
+    // (direct repo-relative paths still resolve above; untracked short-name lookups heal within the 60s TTL).
+    // When `latest=false` or the fingerprint is unavailable (`curFp === ""`), keep the 60s TTL + refresh-on-miss path.
+    if (latest && curFp !== "") {
+      if (seen === undefined || seen.fp !== curFp || !withinTtl(now, seen.at, 60_000)) {
+        seen = listGit(repo, curFp);
+      }
+    } else {
+      const fromCache = seen !== undefined && withinTtl(now, seen.at, 60_000);
+      if (!fromCache) seen = listGit(repo, curFp);
+      else allowMissRefresh = true;
+    }
     let matched = false;
     for (const v of variants) if (searchFiles(repo, seen!.files, v.names, at)) matched = true;
-    if (!matched && fromCache) {
-      const fresh = listGit(repo).files;
+    if (!matched && allowMissRefresh) {
+      const fresh = listGit(repo, curFp).files;
       for (const v of variants) searchFiles(repo, fresh, v.names, at);
     }
   }

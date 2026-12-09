@@ -1,0 +1,449 @@
+import "base_codec"
+import "host_shim"
+import "station_sys"
+
+// WaveQ Batch B parity tests in host_upkeep:
+// - station/test/resources-linux.test.ts
+// - station/test/repo-branches.test.ts
+// - station/test/sending-flush.test.ts
+
+fn wqu_tmp_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-waveq-upkeep-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+let WQU_NEXT_EID : AtomicInt = AtomicInt::new(1)
+
+fn wqu_next_eid() -> Int64 {
+  clock_monotonic_us() * 1000L + WQU_NEXT_EID.fetch_add(1).to_int64()
+}
+
+fn wqu_run_sync(program : String, args : Array[String], cwd : String, extra_env : Option[Array[String]]) -> (Int, String) {
+  let eid = wqu_next_eid()
+  let opts = station_sys::SpawnOptions::{
+    program: program,
+    args: args,
+    env: extra_env,
+    cwd: cwd,
+    new_pgid: false,
+    strip_malloc_space_efficient: true,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  let child = match station_sys::proc_spawn(eid, opts) {
+    Ok(c) => c
+    Err(e) => return (-1, e)
+  }
+  let out = StringBuilder::new()
+  let mut code = -1
+  let mut exited = false
+  let mut out_eof = false
+  let mut err_eof = false
+  let mut tries = 0
+  // Wait for both ProcExit and pipe EOFs: station_sys runs waitpid and stdout/stderr readers on
+  // separate threads, so ProcExit can arrive before the final ProcStdout chunk on fast commands.
+  while !(exited && out_eof && err_eof) && tries < 600 {
+    tries += 1
+    match host_shim::wait(50L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == eid => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(b)) => out.write_string(b.to_string())
+          Some(station_sys::SysEvent::ProcStdoutEof) => out_eof = true
+          Some(station_sys::SysEvent::ProcStderrEof) => err_eof = true
+          Some(station_sys::SysEvent::ProcExit(st)) => {
+            code = st.code
+            exited = true
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  child.close()
+  (code, out.to_string())
+}
+
+fn wqu_pack_files(repo : String) -> Array[String] {
+  let pack_dir = repo + "/.git/objects/pack"
+  let out : Array[String] = []
+  for name in station_sys::read_dir(pack_dir).unwrap_or([]) {
+    if name.ends_with(".pack") { out.push(name) }
+  }
+  out.sort()
+  out
+}
+
+test "parity(resources-linux): ticks_of_stat, footprint_of_status, disk_of_io, linux_usage_with, and live /proc self read" {
+  let stat_line = "4242 (node (x) y) S 1 4242 4242 0 -1 4194304 1000 0 0 0 1234 56 0 0 20 0 11 0 100 1000000 5000 18446744073709551615"
+  let status_text = "Name:\tnode\nVmRSS:\t  204800 kB\nRssAnon:\t  102400 kB\nRssFile:\t  100000 kB\nRssShmem:\t    2400 kB\nVmSwap:\t    1024 kB\n"
+  let io_text = "rchar: 999\nwchar: 888\nsyscr: 1\nsyscw: 2\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 0\n"
+
+  // 1. ticks_of_stat: utime + stime (fields 14+15) after last ')'
+  debug_assert(ticks_of_stat(stat_line) == Some(1290L), "ticks_of_stat parses after last paren")
+  debug_assert(ticks_of_stat("garbage") is None, "ticks_of_stat rejects garbage")
+
+  // 2. footprint_of_status: RssAnon + RssShmem + VmSwap (excluding RssFile), fallback VmRSS
+  let want_foot = (102400L + 2400L + 1024L) * 1024L
+  debug_assert(footprint_of_status(status_text) == Some(want_foot), "footprint_of_status excludes RssFile")
+  debug_assert(footprint_of_status("VmRSS:\t 10 kB\n") == Some(10L * 1024L), "VmRSS fallback on pre-4.5 kernels")
+  debug_assert(footprint_of_status("Name:\tzombie\n") is None, "zombie status returns None")
+
+  // 3. disk_of_io: read_bytes & write_bytes only
+  debug_assert(disk_of_io(io_text) == Some((4096L, 8192L)), "disk_of_io reads read_bytes/write_bytes")
+  debug_assert(disk_of_io("rchar: 1\n") is None, "disk_of_io ignores rchar-only")
+
+  // 4. linux_usage_with: full process, io-unreadable process, status-unreadable process (footprint=0), missing process
+  let files : Map[String, String] = Map::new()
+  files.set("/proc/1/stat", stat_line)
+  files.set("/proc/1/status", status_text)
+  files.set("/proc/1/io", io_text)
+  files.set("/proc/2/stat", stat_line)
+  files.set("/proc/2/status", status_text)
+  files.set("/proc/4/stat", stat_line)
+  let res = linux_usage_with([1, 2, 3, 4], fn(p : String) -> Option[String] { files.get(p) })
+  debug_assert(res.length() == 4, "four results")
+  match res[0] {
+    Some(u) => {
+      debug_assert(u.cpu_ns == 12900000000.0, "pid 1 cpuNs")
+      debug_assert(u.footprint == want_foot.to_double(), "pid 1 footprint")
+      debug_assert(u.disk_read == Some(4096.0) && u.disk_written == Some(8192.0), "pid 1 disk")
+    }
+    None => panic("expected pid 1 usage")
+  }
+  match res[1] {
+    Some(u) => {
+      debug_assert(u.cpu_ns == 12900000000.0 && u.footprint == want_foot.to_double(), "pid 2 cpu/footprint")
+      debug_assert(u.disk_read is None && u.disk_written is None, "pid 2 unreadable io omits disk")
+    }
+    None => panic("expected pid 2 usage")
+  }
+  debug_assert(res[2] is None, "pid 3 gone is None")
+  match res[3] {
+    Some(u) => {
+      debug_assert(u.cpu_ns == 12900000000.0 && u.footprint == 0.0, "pid 4 unreadable status falls back to footprint=0")
+      debug_assert(u.disk_read is None && u.disk_written is None, "pid 4 unreadable io omits disk")
+    }
+    None => panic("expected pid 4 usage with footprint=0")
+  }
+
+  // 5. Live self read on Linux
+  if station_sys::os_name() == "linux" {
+    let self_pid = host_shim::pid()
+    let live = linux_usage_with([self_pid], fn(p : String) -> Option[String] {
+      match station_sys::read_file_strict(p) { Ok(b) => Some(b.to_string()); Err(_) => None }
+    })
+    match live[0] {
+      Some(u) => {
+        debug_assert(u.cpu_ns >= 0.0 && u.footprint > 1048576.0, "live self footprint > 1 MiB")
+        debug_assert(u.disk_read.is_some(), "live self disk_read present")
+      }
+      None => panic("expected live self /proc usage on Linux")
+    }
+  }
+}
+
+test "parity(repo-branches): repo_git_argv --no-lazy-fetch on promisor partial clone preserves unconfirmed branch with 0 new packs" {
+  let base = wqu_tmp_dir("repo-branches")
+  let origin = base + "/origin.git"
+  let seed = base + "/seed"
+  let clone = base + "/partial-clone"
+  debug_assert(station_sys::mkdir_p(origin) && station_sys::mkdir_p(seed), "mkdir origin/seed")
+
+  let git_env = Some([
+    "PATH=/usr/local/bin:/usr/bin:/bin",
+    "GIT_AUTHOR_NAME=Test",
+    "GIT_AUTHOR_EMAIL=test@example.com",
+    "GIT_COMMITTER_NAME=Test",
+    "GIT_COMMITTER_EMAIL=test@example.com",
+    "GIT_TERMINAL_PROMPT=0",
+  ])
+  let must_git = fn(cwd : String, args : Array[String]) -> String {
+    let (code, out) = wqu_run_sync("git", args, cwd, git_env)
+    debug_assert(code == 0, "git failed (" + code.to_string() + "): " + args.join(" "))
+    out.trim()
+  }
+  let _ = must_git(origin, ["init", "--bare", "-b", "main"])
+  let _ = must_git(origin, ["config", "uploadpack.allowFilter", "true"])
+  let _ = must_git(origin, ["config", "uploadpack.allowAnySHA1InWant", "true"])
+
+  let _ = must_git(seed, ["init", "-b", "main"])
+  debug_assert(station_sys::write_file_atomic(seed + "/a.txt", "base-v1\n".to_bytes()), "a.txt v1")
+  let _ = must_git(seed, ["add", "."])
+  let _ = must_git(seed, ["commit", "-m", "c1"])
+
+  let _ = must_git(seed, ["checkout", "-b", "old-feature"])
+  debug_assert(station_sys::write_file_atomic(seed + "/feat.txt", "historical-blob-payload-only-on-origin\n".to_bytes()), "feat.txt")
+  let _ = must_git(seed, ["add", "feat.txt"])
+  let _ = must_git(seed, ["commit", "-m", "feat"])
+  let feat_tip = must_git(seed, ["rev-parse", "HEAD"])
+
+  let _ = must_git(seed, ["checkout", "main"])
+  debug_assert(station_sys::write_file_atomic(seed + "/a.txt", "base-v2\n".to_bytes()), "a.txt v2")
+  let _ = must_git(seed, ["add", "a.txt"])
+  let _ = must_git(seed, ["commit", "-m", "c2"])
+  let _ = must_git(seed, ["remote", "add", "origin", origin])
+  let _ = must_git(seed, ["push", "-u", "origin", "main"])
+  let _ = must_git(seed, ["push", "origin", "old-feature:refs/keep/old-feature"])
+
+  let _ = must_git(base, ["clone", "--filter=blob:none", "file://" + origin, clone])
+  let _ = must_git(clone, ["fetch", "--filter=blob:none", "origin", "refs/keep/old-feature:refs/heads/local-promisor-branch"])
+  debug_assert(must_git(clone, ["rev-parse", "refs/heads/local-promisor-branch"]) == feat_tip, "local-promisor-branch tip")
+
+  let packs_before = wqu_pack_files(clone)
+  debug_assert(packs_before.length() > 0, "promisor clone has initial pack")
+
+  // Run production repo_git_argv (--no-lazy-fetch) for the exact reclaim_repos inspection commands.
+  let run_prod = fn(args : Array[String]) -> (Int, String) {
+    let full = repo_git_argv(clone, args)
+    debug_assert(full.contains("--no-lazy-fetch"), "repo_git_argv enforces --no-lazy-fetch")
+    let rest : Array[String] = []
+    for i in 1..<full.length() { rest.push(full[i]) }
+    wqu_run_sync(full[0], rest, clone, git_env)
+  }
+  let _ = run_prod(["for-each-ref", "--format=%(refname)%09%(objectname)%09%(committerdate:unix)", "refs/heads"])
+  let _ = run_prod(["rev-list", "--count", "-n", "1", "refs/heads/local-promisor-branch", "--not", "--remotes"])
+  let (cherry_code, _) = run_prod(["cherry", "origin/main", "refs/heads/local-promisor-branch"])
+  let (bundle_code, _) = run_prod(["bundle", "create", base + "/stale.bundle", "refs/heads/local-promisor-branch"])
+
+  let packs_after = wqu_pack_files(clone)
+  debug_assert(packs_after.join(",") == packs_before.join(","), "0 new pack files: no lazy fetch triggered")
+  debug_assert(cherry_code != 0 || bundle_code != 0, "missing promisor blob prevents unverified delete/bundle")
+  let still_there = must_git(clone, ["branch", "--list", "local-promisor-branch"])
+  debug_assert(still_there.contains("local-promisor-branch"), "unconfirmed promisor branch preserved")
+  let _ = wqu_run_sync("/bin/rm", ["-rf", base], "/tmp", git_env)
+}
+
+test "parity(shell-path): shell_path_argv credential isolation, bash .bashrc discovery, ephemeral symlink resolution, and bounded stuck-shell termination" {
+  let home = wqu_tmp_dir("shell-path")
+  let bin = home + "/custom/node/bin"
+  let sys_dir = home + "/system"
+  let data = home + "/custom-data"
+  debug_assert(station_sys::mkdir_p(bin) && station_sys::mkdir_p(sys_dir) && station_sys::mkdir_p(data), "mkdir shell-path dirs")
+  // PATH_SCRIPT canonicalizes every PATH entry via `cd -P && pwd -P` (e.g. /var -> /private/var on macOS).
+  let real_bin = real_path(bin).unwrap_or(bin)
+
+  let fake_shell = home + "/shell"
+  let shell_script = "#!/bin/sh\n" +
+  "printf '%s' \"${TEST_TOKEN-unset}\" > \"$HOME/probe-secret\"\n" +
+  "if [ \"$2\" = -l ]; then from=\"$XDG_DATA_HOME/login\"; else from=\"$XDG_DATA_HOME/interactive\"; fi\n" +
+  "PATH=$(/bin/cat \"$from\"); export PATH\n" +
+  "export OPENAI_API_KEY=shell-only-secret CODEX_HOME=/wrong-home\n" +
+  "echo 'shell startup message'\n" +
+  "/bin/sh -c \"$STILLFAIL_PATH_SCRIPT\"\n"
+  debug_assert(station_sys::write_file_atomic(fake_shell, shell_script.to_bytes(), mode=493), "write fake shell")
+  debug_assert(station_sys::write_file_atomic(data + "/interactive", (bin + ":" + sys_dir + ":/usr/bin:/bin").to_bytes()), "write interactive")
+  debug_assert(station_sys::write_file_atomic(data + "/login", (sys_dir + ":/usr/bin:/bin").to_bytes()), "write login")
+
+  let base_env : Map[String, String] = Map::new()
+  base_env.set("HOME", home)
+  base_env.set("SHELL", fake_shell)
+  base_env.set("PATH", sys_dir + ":/usr/bin:/bin")
+  base_env.set("XDG_DATA_HOME", data)
+  base_env.set("TEST_TOKEN", "do-not-send-to-shell")
+
+  let run_probe = fn(shell : String, login : Bool) -> (Int, String) {
+    let mark = "__STILLFAIL_PATH_TEST__"
+    let argv = shell_path_argv(shell, login, mark, fn(k : String) -> Option[String] { base_env.get(k) })
+    let rest : Array[String] = []
+    for i in 1..<argv.length() { rest.push(argv[i]) }
+    let (code, out) = wqu_run_sync(argv[0], rest, home, Some(["PATH=/usr/bin:/bin"]))
+    (code, parse_shell_path_output(out, mark))
+  }
+
+  // 1. Interactive shell PATH discovered without leaking TEST_TOKEN into shell or importing shell credentials.
+  let (c1, p1) = run_probe(fake_shell, false)
+  debug_assert(c1 == 0 && p1.starts_with(real_bin + ":"), "interactive shell PATH discovered: " + p1)
+  let secret_seen = match station_sys::read_file_strict(home + "/probe-secret") { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(secret_seen == "unset", "TEST_TOKEN must not reach shell: " + secret_seen)
+  debug_assert(!p1.contains("OPENAI_API_KEY") && !p1.contains("shell startup message"), "only marked PATH extracted")
+
+  // 2. Login shell PATH differs when interactive and login configs diverge.
+  debug_assert(station_sys::write_file_atomic(data + "/interactive", (sys_dir + ":/usr/bin:/bin").to_bytes()), "flip interactive")
+  debug_assert(station_sys::write_file_atomic(data + "/login", (bin + ":" + sys_dir + ":/usr/bin:/bin").to_bytes()), "flip login")
+  let (_, p_int) = run_probe(fake_shell, false)
+  let (_, p_log) = run_probe(fake_shell, true)
+  debug_assert(!p_int.starts_with(real_bin + ":") && p_log.starts_with(real_bin + ":"), "login shell exposes bin while interactive does not")
+
+  // 3. Real /bin/bash reads $HOME/.bashrc (and .bash_profile for login shells).
+  let rc_line = "export PATH=\"$HOME/custom/node/bin:$PATH\"\n"
+  debug_assert(station_sys::write_file_atomic(home + "/.bashrc", rc_line.to_bytes()), "write .bashrc")
+  debug_assert(station_sys::write_file_atomic(home + "/.bash_profile", rc_line.to_bytes()), "write .bash_profile")
+  let (cb, pb) = run_probe("/bin/bash", false)
+  debug_assert(cb == 0 && pb.starts_with(real_bin + ":"), "real /bin/bash .bashrc PATH: " + pb)
+
+  // 4. Ephemeral symlink on PATH is resolved via cd -P && pwd -P before the shell removes it on exit.
+  let link = home + "/temporary-bin"
+  let eph = home + "/ephemeral-shell"
+  let eph_script = "#!/bin/sh\n/bin/ln -s \"" + bin + "\" \"" + link + "\"\nPATH=\"" + link + ":/usr/bin:/bin\"; export PATH\n/bin/sh -c \"$STILLFAIL_PATH_SCRIPT\"\n/bin/rm \"" + link + "\"\n"
+  debug_assert(station_sys::write_file_atomic(eph, eph_script.to_bytes(), mode=493), "write ephemeral shell")
+  let (ce, pe) = run_probe(eph, false)
+  debug_assert(ce == 0 && pe.starts_with(real_bin + ":"), "ephemeral symlink resolved to realpath: " + pe)
+
+  // 5. Stuck shell blocks deterministically on stdin after signaling READY, then terminates cleanly on pgid SIGKILL.
+  let stuck = home + "/stuck-shell"
+  debug_assert(station_sys::write_file_atomic(stuck, "#!/bin/sh\necho READY\nexec /bin/cat\n".to_bytes(), mode=493), "write stuck shell")
+  let mark_s = "__STILLFAIL_PATH_STUCK__"
+  let s_argv = shell_path_argv(stuck, false, mark_s, fn(k : String) -> Option[String] { base_env.get(k) })
+  let s_rest : Array[String] = []
+  for i in 1..<s_argv.length() { s_rest.push(s_argv[i]) }
+  let eid = wqu_next_eid()
+  let child = match station_sys::proc_spawn(eid, station_sys::SpawnOptions::{
+    program: s_argv[0], args: s_rest, env: Some(["PATH=/usr/bin:/bin"]), cwd: home,
+    new_pgid: true, strip_malloc_space_efficient: true, pipe_stdin: true, pipe_stdout: true, pipe_stderr: true,
+  }) { Ok(c) => c; Err(e) => panic("spawn stuck: " + e) }
+  let mut ready_seen = false
+  let mut exited_early = false
+  for _ in 0..<200 {
+    match host_shim::wait(50L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == eid => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(b)) => {
+            if b.to_string().contains("READY") { ready_seen = true; break }
+          }
+          Some(station_sys::SysEvent::ProcExit(_)) => { exited_early = true; break }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(ready_seen && !exited_early, "stuck shell signaled READY and remained blocked")
+  let _ = child.kill(9, true)
+  let mut exited_after_kill = false
+  for _ in 0..<200 {
+    match host_shim::wait(50L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == eid => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcExit(_)) => { exited_after_kill = true; break }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  child.close()
+  debug_assert(exited_after_kill, "stuck shell exited cleanly on pgid SIGKILL")
+
+  let _ = wqu_run_sync("/bin/rm", ["-rf", home], "/tmp", Some(["PATH=/usr/bin:/bin"]))
+}
+
+test "parity(share-main-thread): same-name local skill conflict, symlink rename/removal, borrowed login renewal, and post-move credential handover" {
+  let base = wqu_tmp_dir("share-fs")
+  let a_skills = base + "/a/agent/skills"
+  let b_skills = base + "/b/agent/skills"
+  let b_share = base + "/b/share/sh-deadbeef/skill"
+  debug_assert(station_sys::mkdir_p(a_skills + "/ember") && station_sys::mkdir_p(b_skills + "/own") && station_sys::mkdir_p(b_share), "mkdir skill dirs")
+
+  let skill_md = "---\nname: ember\ndescription: 项目记忆：ember\n---\nfirst\n"
+  debug_assert(station_sys::write_file_atomic(a_skills + "/ember/SKILL.md", skill_md.to_bytes()), "write A ember")
+  debug_assert(station_sys::write_file_atomic(b_skills + "/own/SKILL.md", "---\nname: own\ndescription: B's\n---\nB's\n".to_bytes()), "write B own")
+
+  // 1. Copy A's skill via production skill_read/skill_write into B's share dir and symlink into B's skills.
+  let read_files = match skill_read(a_skills + "/ember", true) {
+    SkillRead::Read(_, has_md, fs) => {
+      debug_assert(has_md && fs.length() == 1, "skill_read read A's ember SKILL.md")
+      fs
+    }
+    _ => panic("expected SkillRead::Read for A's ember")
+  }
+  debug_assert(skill_write(b_share, skill_files_json(read_files), false).is_ok(), "skill_write wrote B's mirror")
+  debug_assert(station_sys::symlink(b_share, b_skills + "/ember"), "symlink ember -> share mirror")
+  debug_assert(station_sys::readlink(b_skills + "/ember") == Some(b_share), "ember symlink points to share copy")
+
+  // 2. Same-name local skill conflict: B's own/ is a real dir (not symlink) and must stay intact.
+  debug_assert(entry_kind(b_skills + "/own") == "dir" && entry_kind(b_skills + "/ember") == "link", "own stays dir, ember is link")
+  let b_own_text = match station_sys::read_file_strict(b_skills + "/own/SKILL.md") { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(b_own_text.contains("B's"), "B's own skill content untouched")
+
+  // 3. Rename ember -> flame: old link removed, new link points to mirror; then unshare removes link + copy.
+  debug_assert(station_sys::unlink(b_skills + "/ember"), "remove old ember symlink")
+  debug_assert(station_sys::symlink(b_share, b_skills + "/flame"), "link flame -> share mirror")
+  debug_assert(station_sys::lstat_raw(b_skills + "/ember") is None, "old ember link gone")
+  debug_assert(station_sys::readlink(b_skills + "/flame") == Some(b_share), "flame points to mirror")
+  debug_assert(station_sys::unlink(b_skills + "/flame"), "unshare removes flame link")
+  debug_assert(station_sys::lstat_raw(b_skills + "/flame") is None, "flame link gone after unshare")
+
+  // 4. Borrowed login renewal keeps lent marker (0600); post-move handover writes full refresh_token & removes source.
+  let a_codex = base + "/a/homes/plus/auth.json"
+  let b_codex = base + "/b/homes/plus/auth.json"
+  debug_assert(station_sys::mkdir_p(base + "/a/homes/plus") && station_sys::mkdir_p(base + "/b/homes/plus"), "mkdir codex homes")
+  let lent_json = "{\"tokens\":{\"refresh_token\":\"lent-by-another-station\",\"access_token\":\"tok-renewed\"}}"
+  let full_json = "{\"tokens\":{\"refresh_token\":\"r\",\"access_token\":\"tok-full\"}}"
+  let lent_bytes = lent_json.to_bytes()
+  let full_bytes = full_json.to_bytes()
+  debug_assert(upkeep_write_private(a_codex.as_cstr(), bytes_data_ptr(full_bytes), full_bytes.length()) != 0, "write A full auth 0600")
+  debug_assert(upkeep_write_private(b_codex.as_cstr(), bytes_data_ptr(lent_bytes), lent_bytes.length()) != 0, "write B lent auth 0600")
+  match station_sys::lstat_raw(b_codex) {
+    Some(raw_st) => {
+      let parts = raw_st.split("|")
+      let mode = if parts.length() > 6 { base_codec::parse_int64_str(parts[6]).unwrap_or(0L).to_int() } else { 0 }
+      debug_assert((mode & 511) == 384, "lent auth.json is 0600: " + raw_st)
+    }
+    None => panic("b_codex missing")
+  }
+  let b_lent = match station_sys::read_file_strict(b_codex) { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(b_lent.contains("lent-by-another-station"), "lent copy holds lent-by-another-station")
+  // Handover move: B receives full refresh_token "r", A's auth.json removed.
+  debug_assert(upkeep_write_private(b_codex.as_cstr(), bytes_data_ptr(full_bytes), full_bytes.length()) != 0, "handover writes full auth to B")
+  debug_assert(station_sys::unlink(a_codex), "handover removes A auth")
+  let b_taken = match station_sys::read_file_strict(b_codex) { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(b_taken.contains("\"refresh_token\":\"r\"") && station_sys::lstat_raw(a_codex) is None, "post-move handover complete")
+
+  let _ = wqu_run_sync("/bin/rm", ["-rf", base], "/tmp", Some(["PATH=/usr/bin:/bin"]))
+}
+
+test "parity(spawn-emfile): controlled spawn failure and FD exhaustion survival under ulimit -n without panic or leaked handles" {
+  let dir = wqu_tmp_dir("emfile")
+  let git_env = Some(["PATH=/usr/local/bin:/usr/bin:/bin", "GIT_TERMINAL_PROMPT=0"])
+
+  // 1. Controlled spawn failure on missing executable returns Err cleanly without panic.
+  let bad = station_sys::proc_spawn(clock_monotonic_us(), station_sys::SpawnOptions::{
+    program: dir + "/no-such-binary-emfile-test",
+    args: [],
+    env: git_env,
+    cwd: dir,
+    new_pgid: false,
+    strip_malloc_space_efficient: true,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  })
+  debug_assert(bad.is_err(), "missing executable returns controlled Err")
+
+  // 2. Controlled repo_git_argv failure on non-git directory returns non-zero cleanly (never panics).
+  let argv = repo_git_argv(dir, ["rev-parse", "HEAD"])
+  let rest : Array[String] = []
+  for i in 1..<argv.length() { rest.push(argv[i]) }
+  let (gc, _) = wqu_run_sync(argv[0], rest, dir, git_env)
+  debug_assert(gc != 0, "controlled git failure returns non-zero exit code")
+
+  // 3. Real OS FD exhaustion in isolated child (`ulimit -n 20`) fails with EMFILE cleanly while parent stays healthy.
+  let probe_sh = "ulimit -n 20 && python3 -c '" +
+  "import os, errno\n" +
+  "fds=[]\n" +
+  "emfile=False\n" +
+  "try:\n" +
+  "  while True: fds.append(os.open(\"/dev/null\", os.O_RDONLY))\n" +
+  "except OSError as e:\n" +
+  "  emfile = (e.errno in (errno.EMFILE, errno.ENFILE))\n" +
+  "try:\n" +
+  "  os.pipe()\n" +
+  "  pipe_ok = True\n" +
+  "except OSError as e:\n" +
+  "  pipe_ok = False\n" +
+  "  emfile = emfile or (e.errno in (errno.EMFILE, errno.ENFILE))\n" +
+  "for f in fds: os.close(f)\n" +
+  "print(\"EMFILE=\" + str(emfile) + \" PIPE_OK=\" + str(pipe_ok))\n" +
+  "'"
+  let (ec, eout) = wqu_run_sync("/bin/sh", ["-c", probe_sh], dir, git_env)
+  debug_assert(ec == 0 && eout.contains("EMFILE=True PIPE_OK=False"), "FD exhaustion EMFILE observed cleanly: " + eout)
+
+  // 4. Parent station process still has intact FDs and can open/read files after child FD exhaustion.
+  debug_assert(station_sys::write_file_atomic(dir + "/alive.txt", "ok".to_bytes()), "parent writes after child EMFILE")
+  debug_assert(match station_sys::read_file_strict(dir + "/alive.txt") { Ok(b) => b.to_string() == "ok"; Err(_) => false }, "parent reads after child EMFILE")
+
+  let _ = wqu_run_sync("/bin/rm", ["-rf", dir], "/tmp", git_env)
+}

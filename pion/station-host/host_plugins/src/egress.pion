@@ -1,0 +1,323 @@
+// A plugin's `Effect::HttpRequest`, made by the host: the URL checked against the plugin's effective manifest, its
+// name resolved once (`Net::resolve`) and every address checked (`check_resolved`: one private answer among public
+// ones is a rebinding attempt), the connection made to a checked address with TLS verified for the name
+// (`Net::dial`, never the name again), its secret added by the host after `plan_secret` (the plugin never holds it),
+// and each redirect followed by hand: `check_redirect` (a request carrying a secret never leaves its host) and the
+// new name resolved and checked again. The secret is asked of the vault once a request and checked still in force
+// before a redirect uses it again. HTTP/1.1, `connection: close`, `identity` alone, at most `MAX_HTTP_BODY` of
+// answer, within `HTTP_DEADLINE_MS` and the call's own deadline, and ended as the station stops. There is no
+// exception for loopback: tests point `resolve` and `dial` elsewhere, and hold the clock every deadline is read from.
+
+import "host_native"
+import "host_runtime"
+import "http1"
+import "plugin_proto" as proto
+
+pub let HTTP_DEADLINE_MS : Int64 = 15000L
+pub let MAX_REDIRECTS : Int = 5
+let DNS_MS : Int = 3000
+let MAX_INTERIM : Int = 8
+
+/// A connection the host dialed: what is written, what is read ("" at its end), each within `ms`.
+pub struct Conn {
+  pub write : (Bytes, Int) -> Result[Unit, String]
+  pub read : (Int) -> Result[Bytes, String]
+  pub close : () -> Unit
+}
+
+/// How a host reaches the network: `resolve(host, ms)` its addresses, `dial(ip, port, sni, ca_pem, ms)` a TLS
+/// connection to a checked address verified for `sni` (Mozilla's roots, and `ca_pem` where not "").
+pub struct Net {
+  pub resolve : (String, Int) -> Result[Array[String], String]
+  pub dial : (String, Int, String, String, Int) -> Result[Conn, String]
+}
+
+/// A secret the vault gave for one request, and whether it is still in force (asked again before a redirect).
+pub struct Secret {
+  pub value : String
+  pub active : () -> Bool
+}
+
+/// The station's own: the system's resolver and the shell's TLS sockets, each step ended at once by `wake`. With no
+/// wake (`subscribe` failed) there is none: a socket the station's stop could not end is never opened.
+pub fn system_net(wake : Int) -> Result[Net, String] {
+  if wake < 0 {
+    return Err("the station cannot end this call's sockets as it stops")
+  }
+  Ok(Net::{
+    resolve: fn(host, ms) { host_native::lookup_all_timeout(host, ms) },
+    dial: fn(ip, port, sni, ca, ms) {
+      let h = host_native::sock_tls_dial(ip, port, sni, ca, wake, ms)?
+      Ok(Conn::{ write: fn(b, ms) { host_native::sock_write(h, b, wake, ms) }, read: fn(ms) { host_native::sock_read(h, wake, ms) }, close: fn() { host_native::sock_close(h) } })
+    },
+  })
+}
+
+// What is left of `deadline` by `clock`; the station's stop first.
+fn left(deadline : Int64, stop : host_runtime::CancelToken, clock : () -> Int64) -> Result[Int, proto::PolicyError] {
+  let ms = deadline - clock()
+  if host_runtime::cancelled(stop) {
+    Err(proto::policy_err("stopped", "the station is stopping"))
+  } else if ms <= 0L {
+    Err(proto::policy_err("timeout", "the request took too long"))
+  } else {
+    Ok(ms.to_int())
+  }
+}
+
+fn net_err(e : String) -> proto::PolicyError {
+  proto::policy_err("network", e)
+}
+
+fn too_large() -> proto::PolicyError {
+  proto::policy_err("http_body", "the answer is larger than the host takes")
+}
+
+/// One request of the plugin, within `call_deadline`; `secret(key, host)` gives a secret for `host` (the vault's
+/// word), and each value given is kept in `given` so nothing echoing it is handed back to the plugin.
+pub fn fetch(
+  m : proto::Manifest,
+  method0 : String,
+  url : String,
+  headers : Array[proto::Header],
+  body0 : String,
+  secret_ref : String,
+  secret : (String, String) -> Result[Secret, proto::PolicyError],
+  net : Net,
+  given : Array[String],
+  call_deadline : Int64,
+  stop : host_runtime::CancelToken,
+  clock : () -> Int64,
+) -> Result[(Int, Array[proto::Header], String), proto::PolicyError] {
+  let own = clock() + HTTP_DEADLINE_MS
+  let deadline = if own < call_deadline { own } else { call_deadline }
+  for h in headers {
+    if proto::ascii_lower(h.name) == "accept-encoding" {
+      return Err(proto::policy_err("http_header", "answers come as `identity` alone"))
+    }
+  }
+  let mut method = method0
+  let mut body = body0
+  let mut u = proto::check_outbound(m, proto::NetKind::Http, url)?
+  let mut hops = 0
+  let mut held : Option[Secret] = None
+  while true {
+    let ips = match u.ip {
+      Some(_) => [u.host]
+      None => {
+        let ms = left(deadline, stop, clock)?
+        match (net.resolve)(u.host, if ms < DNS_MS { ms } else { DNS_MS }) {
+          Ok(ips) => ips
+          Err(e) => return Err(proto::policy_err("dns", e))
+        }
+      }
+    }
+    if ips.length() == 0 {
+      return Err(proto::policy_err("dns", "no address for " + u.host))
+    }
+    for ip in ips {
+      proto::check_resolved(m, proto::NetKind::Http, ip)?
+    }
+    let hs : Array[proto::Header] = []
+    for h in headers {
+      hs.push(h)
+    }
+    let mut ready : () -> Bool = fn() { true }
+    if secret_ref != "" {
+      let plan = proto::plan_secret(m, secret_ref, u)?
+      let s = match held {
+        Some(s) => s
+        None => {
+          let s = secret(plan.secret_key, u.host)?
+          proto::check_secret_value(s.value)?
+          given.push(s.value)
+          held = Some(s)
+          s
+        }
+      }
+      hs.push(proto::Header::{ name: plan.header, value: plan.prefix + s.value })
+      ready = s.active
+    }
+    let (status, rh, rb) = exchange(net, ips, u, method, hs, body, ready, deadline, stop, clock)?
+    if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+      let mut loc = ""
+      for h in rh {
+        if proto::ascii_lower(h.name) == "location" {
+          loc = h.value
+        }
+      }
+      hops = hops + 1
+      if hops > MAX_REDIRECTS {
+        return Err(proto::policy_err("redirects", "more than " + MAX_REDIRECTS.to_string() + " redirects"))
+      }
+      u = proto::check_redirect(m, proto::NetKind::Http, u, loc, secret_ref)?
+      if status == 303 {
+        method = "GET"
+        body = ""
+      }
+      continue
+    }
+    return Ok((status, rh, rb))
+  }
+  Err(proto::policy_err("unreachable", ""))
+}
+
+// `ready`: whether the secret the request carries is still in force, asked once the connection is made and before a
+// byte of the request goes.
+fn exchange(net : Net, ips : Array[String], u : proto::ParsedUrl, method : String, hs : Array[proto::Header], body : String, ready : () -> Bool, deadline : Int64, stop : host_runtime::CancelToken, clock : () -> Int64) -> Result[(Int, Array[proto::Header], String), proto::PolicyError] {
+  let mut conn : Option[Conn] = None
+  let mut why = "cannot connect to " + u.host
+  for ip in ips {
+    match (net.dial)(ip, u.port, u.host, "", left(deadline, stop, clock)?) {
+      Ok(c) => {
+        conn = Some(c)
+        break
+      }
+      Err(e) => why = e
+    }
+  }
+  let c = match conn {
+    Some(c) => c
+    None => {
+      // (a dial the stop or the deadline ended is said as that)
+      let _ = left(deadline, stop, clock)?
+      return Err(net_err(why))
+    }
+  }
+  let sb = StringBuilder::new()
+  sb.write_string(method + " " + u.path + (if u.query != "" { "?" + u.query } else { "" }) + " HTTP/1.1\r\n")
+  sb.write_string("host: " + (if u.host.contains(":") { "[" + u.host + "]" } else { u.host }) + (if u.port != 443 { ":" + u.port.to_string() } else { "" }) + "\r\n")
+  sb.write_string("user-agent: monoid-plugin\r\naccept-encoding: identity\r\nconnection: close\r\n")
+  if body != "" || method == "POST" || method == "PUT" || method == "PATCH" {
+    sb.write_string("content-length: " + body.to_bytes().length().to_string() + "\r\n")
+  }
+  for h in hs {
+    sb.write_string(h.name + ": " + h.value + "\r\n")
+  }
+  sb.write_string("\r\n" + body)
+  // (once made, the connection is closed whatever happens)
+  let out = match left(deadline, stop, clock) {
+    Ok(_) if !ready() => Err(proto::policy_err("secret_unavailable", "the secret's use ended"))
+    Ok(ms) =>
+    match (c.write)(sb.to_string().to_bytes(), ms) {
+      Ok(_) => read_answer(c, method == "HEAD", deadline, stop, clock)
+      Err(e) =>
+      match left(deadline, stop, clock) {
+        Ok(_) => Err(net_err(e))
+        Err(pe) => Err(pe)
+      }
+    }
+    Err(pe) => Err(pe)
+  }
+  (c.close)()
+  out
+}
+
+// The whole answer (the server ends it: `connection: close`), at most a head and `MAX_HTTP_BODY` of body; interim
+// `1xx` answers are passed over. A server that drops the connection without TLS's close is taken at its word only
+// where the answer's framing says it is whole.
+fn read_answer(c : Conn, head_only : Bool, deadline : Int64, stop : host_runtime::CancelToken, clock : () -> Int64) -> Result[(Int, Array[proto::Header], String), proto::PolicyError] {
+  let parts : Array[Bytes] = []
+  let mut n = 0
+  let mut cut = false
+  while true {
+    let piece = match (c.read)(left(deadline, stop, clock)?) {
+      Ok(p) => p
+      Err(e) => {
+        // (a read the stop's wake or the deadline ended is said as that)
+        let _ = left(deadline, stop, clock)?
+        if n > 0 {
+          cut = true
+          Bytes::new(0)
+        } else {
+          return Err(net_err(e))
+        }
+      }
+    }
+    if piece.length() == 0 {
+      break
+    }
+    n = n + piece.length()
+    if n > proto::MAX_HTTP_BODY + 65536 {
+      return Err(too_large())
+    }
+    parts.push(piece)
+  }
+  let all = Bytes::new(n)
+  let mut at = 0
+  for p in parts {
+    p.blit_to(all, 0, at, p.length())
+    at = at + p.length()
+  }
+  // (interim answers passed over by where the next starts, at most `MAX_INTERIM`)
+  let mut start = 0
+  let mut interim = 0
+  while true {
+    let _ = left(deadline, stop, clock)?
+    let (res, used) = match http1::parse_response_at(all, start, n, http1::Limits::default()) {
+      Ok(http1::ParseStatus::Complete(r, k)) => (r, start + k)
+      Ok(http1::ParseStatus::Partial) => return Err(net_err("the answer ended early"))
+      Err(e) => return Err(net_err(http1::http_error_string(e)))
+    }
+    if res.status >= 100 && res.status < 200 {
+      interim = interim + 1
+      if interim > MAX_INTERIM {
+        return Err(net_err("more than " + MAX_INTERIM.to_string() + " interim answers"))
+      }
+      start = used
+      continue
+    }
+    let rest = Bytes::new(n - used)
+    all.blit_to(rest, used, 0, n - used)
+    let hs : Array[proto::Header] = []
+    for h in res.headers {
+      if proto::ascii_lower(h.name) == "content-encoding" && proto::ascii_lower(h.value.trim()) != "identity" {
+        return Err(proto::policy_err("http_encoding", "answers come as `identity` alone"))
+      }
+      hs.push(proto::Header::{ name: h.name, value: h.value })
+    }
+    if head_only || res.status == 204 || res.status == 304 {
+      return Ok((res.status, hs, ""))
+    }
+    let body = match res.framing {
+      http1::Framing::Chunked => {
+        let d = http1::ChunkedDecoder::new()
+        d.feed(rest)
+        let out : Array[Bytes] = []
+        let mut got = 0
+        while true {
+          match d.next() {
+            Ok(http1::ChunkStep::Data(x)) => {
+              got = got + x.length()
+              out.push(x)
+            }
+            Ok(http1::ChunkStep::NeedMore) => return Err(net_err("the answer ended early"))
+            Ok(http1::ChunkStep::Done(_)) => break
+            Err(e) => return Err(net_err(http1::http_error_string(e)))
+          }
+        }
+        let b = Bytes::new(got)
+        let mut k = 0
+        for x in out {
+          x.blit_to(b, 0, k, x.length())
+          k = k + x.length()
+        }
+        b
+      }
+      http1::Framing::ContentLength(len) => {
+        if len > rest.length().to_int64() {
+          return Err(net_err("the answer ended early"))
+        }
+        let b = Bytes::new(len.to_int())
+        rest.blit_to(b, 0, 0, len.to_int())
+        b
+      }
+      _ => if cut { return Err(net_err("the answer ended early")) } else { rest }
+    }
+    if body.length() > proto::MAX_HTTP_BODY {
+      return Err(too_large())
+    }
+    return Ok((res.status, hs, body.to_string()))
+  }
+  Err(net_err("unreachable"))
+}

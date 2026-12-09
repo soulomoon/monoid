@@ -15,32 +15,94 @@ use crate::{Answer, Done, Handle, Inner, err, id_of, str_of, tar};
 pub(crate) struct Unzstd {
     decoder: zstd::stream::raw::Decoder<'static>,
     pub(crate) whole: bool,
+    pending: Vec<u8>,
+    pending_pos: usize,
 }
 
 impl Unzstd {
     pub(crate) fn new() -> Result<Unzstd, String> {
-        Ok(Unzstd { decoder: zstd::stream::raw::Decoder::new().map_err(err)?, whole: true })
+        Ok(Unzstd {
+            decoder: zstd::stream::raw::Decoder::new().map_err(err)?,
+            whole: true,
+            pending: Vec::new(),
+            pending_pos: 0,
+        })
     }
 
-    /// `input` taken apart: all it makes, nothing held back.
-    pub(crate) fn take(&mut self, input: &[u8]) -> Result<Vec<u8>, String> {
+    /// `input` taken apart: all it makes when `chunk` is `None`, or at most `chunk` bytes when `Some(limit)`
+    /// (pausing with unconsumed input buffered and returning `more = true` until drained with empty input).
+    pub(crate) fn take(&mut self, input: &[u8], most: usize, chunk: Option<usize>) -> Result<(Vec<u8>, bool), String> {
         use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+        let (pending_buf, pending_start) = if self.pending_pos < self.pending.len() {
+            let mut buf = std::mem::take(&mut self.pending);
+            let start = std::mem::replace(&mut self.pending_pos, 0);
+            if !input.is_empty() {
+                if start > 0 {
+                    buf.drain(..start);
+                }
+                buf.extend_from_slice(input);
+                (buf, 0)
+            } else {
+                (buf, start)
+            }
+        } else {
+            self.pending.clear();
+            self.pending_pos = 0;
+            (Vec::new(), 0)
+        };
+        let data: &[u8] = if pending_buf.is_empty() { input } else { &pending_buf[pending_start..] };
         let mut out = Vec::new();
-        let mut src = InBuffer::around(input);
-        let mut buf = vec![0u8; 128 * 1024];
+        let mut src = InBuffer::around(data);
+        let reserve_cap = chunk.map_or(most, |limit| most.min(limit));
+        let mut buf = vec![0u8; (128 * 1024).min(most.saturating_add(1)).min(chunk.unwrap_or(usize::MAX))];
+        let mut more = false;
         loop {
-            let mut dst = OutBuffer::around(&mut buf[..]);
+            let remaining = most - out.len();
+            let capacity = match chunk {
+                Some(limit) => buf.len().min(remaining.saturating_add(1)).min(limit - out.len()),
+                None => buf.len().min(remaining.saturating_add(1)),
+            };
+            let mut dst = OutBuffer::around(&mut buf[..capacity]);
+            let before = src.pos();
             let hint = self.decoder.run(&mut src, &mut dst).map_err(err)?;
             let made = dst.pos();
+            let consumed = src.pos() - before;
+            if made > remaining {
+                return Err(format!("more than {most} bytes unpacked"));
+            }
+            let needed = out.len() + made;
+            if needed > out.capacity() {
+                let reserve = out.capacity().saturating_mul(2).max(needed).min(reserve_cap);
+                out.try_reserve_exact(reserve - out.len()).map_err(err)?;
+            }
             out.extend_from_slice(&buf[..made]);
-            // (0: a frame ended and all of it is out; said only of what took something, an empty piece says nothing)
-            if made > 0 || src.pos() > 0 {
+            // (0: a frame ended and all of it is out; said only of what took something or finished a frame,
+            // an empty piece that neither consumes nor produces nor finishes a frame says nothing)
+            if made > 0 || consumed > 0 || hint == 0 {
                 self.whole = hint == 0;
             }
-            if src.pos() >= input.len() && made < buf.len() {
-                return Ok(out);
+            if let Some(limit) = chunk {
+                if out.len() >= limit {
+                    more = src.pos() < data.len() || (hint != 0 && made == capacity);
+                    break;
+                }
+            }
+            if src.pos() >= data.len() && (hint == 0 || made < capacity) {
+                break;
             }
         }
+        let consumed_total = src.pos();
+        let data_len = data.len();
+        if consumed_total < data_len {
+            if pending_buf.is_empty() {
+                self.pending = input[consumed_total..].to_vec();
+                self.pending_pos = 0;
+            } else {
+                self.pending = pending_buf;
+                self.pending_pos = pending_start + consumed_total;
+            }
+        }
+        Ok((out, more))
     }
 }
 
@@ -364,8 +426,21 @@ impl Inner {
                 let Handle::Unzstd(z) = self.handle(id_of(a)?)? else { return Err("not a zstd stream".into()) };
                 let input = bytes.unwrap_or_default();
                 let mut z = z.lock().unwrap();
-                let out = z.take(&input)?;
-                Ok(Answer::bytes(json!({ "whole": z.whole }), out))
+                let most = match a.get("most") {
+                    Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("invalid zstd output limit")?,
+                    None => usize::MAX,
+                };
+                let chunk = match a.get("chunk") {
+                    Some(value) => Some(value.as_u64().filter(|&n| n > 0).and_then(|n| usize::try_from(n).ok()).ok_or("invalid zstd chunk size")?),
+                    None => None,
+                };
+                let (out, more) = z.take(&input, most, chunk)?;
+                let meta = if chunk.is_some() {
+                    json!({ "whole": z.whole, "more": more })
+                } else {
+                    json!({ "whole": z.whole })
+                };
+                Ok(Answer::bytes(meta, out))
             }
             "pack.open" => Ok(Answer::json(json!({ "id": self.keep(Handle::Pack(Arc::new(Mutex::new(HashMap::new())))) }))),
             // Pieces of files packed into one zstd frame written to the file at `out` (its own, made anew), off the caller's

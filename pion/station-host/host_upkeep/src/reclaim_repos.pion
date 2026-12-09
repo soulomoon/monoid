@@ -3,6 +3,7 @@ import "crypto"
 import "host_runtime"
 import "sql_db"
 import "station_common"
+import "station_jobs"
 
 pub struct RepoBranchSummary {
   pub repo : String
@@ -380,9 +381,162 @@ fn dirname_posix(path : String) -> String {
   if slash <= 0 { "/" } else { trimmed.slice(0, slash) }
 }
 
-pub fn relieve_repos_now(w : World, t : host_runtime::CancelToken, db : sql_db::Db, data : String, now : Int64, low_bytes : Int64) -> Result[Array[String], String] {
-  match disk_space(data) {
-    Some((free, _)) if free < low_bytes => ()
+pub let REPO_UPKEEP_EVERY_MS : Int64 = 600000L
+
+pub struct RepoPackState {
+  last_run_at : Array[Int64]
+  failed : Map[String, Bool]
+  cursor : Array[Int]
+  daily_pending : Map[String, Bool]
+  daily_seed_pending : Array[Bool]
+}
+
+pub fn RepoPackState::new() -> RepoPackState {
+  RepoPackState::{
+    last_run_at: [0L],
+    failed: Map::new(),
+    cursor: [0],
+    daily_pending: Map::new(),
+    daily_seed_pending: [false],
+  }
+}
+
+fn run_repo_git_captured(
+  w : World,
+  t : host_runtime::CancelToken,
+  data : String,
+  dir : String,
+  args : Array[String],
+  timeout_ms : Int64,
+  bg : Bool,
+) -> (Bool, String) {
+  let ms = if timeout_ms > 0L && timeout_ms < 2147483647L { timeout_ms.to_int() } else { 60000 }
+  let base_argv = repo_git_argv(dir, args)
+  if station_sys::os_name() == "win32" {
+    return match command(w, t, base_argv, ms) {
+      Ok(out) => (true, out)
+      Err(err) => (false, err)
+    }
+  }
+  let marker = "__SF_REPO_GIT_ERR_7e9a__\n"
+  // Keep stderr scratch file under `<data>` and always unlink it in Pion after `command` returns
+  // so a timeout SIGKILL (which bypasses shell traps) never leaks temp files into `/tmp`.
+  let err_file = data + "/.repo-git-err-" + clock_monotonic_us().to_string() + ".tmp"
+  let script = "f=\"$1\"; shift; \"$@\" 2>\"$f\"; rc=$?; if [ \"$rc\" -eq 0 ]; then exit 0; fi; printf '" + marker + "'; cat \"$f\" 2>/dev/null || true; exit 0"
+  let argv : Array[String] = ["sh", "-c", script, "_", err_file]
+  if bg {
+    if station_sys::os_name() == "linux" && stat("/usr/bin/ionice").kind != 0 {
+      argv.push("/usr/bin/ionice")
+      argv.push("-c")
+      argv.push("3")
+    }
+    if stat("/usr/bin/nice").kind != 0 {
+      argv.push("/usr/bin/nice")
+      argv.push("-n")
+      argv.push("10")
+    }
+  }
+  for a in base_argv { argv.push(a) }
+  let res = command(w, t, argv, ms)
+  let _ = station_sys::unlink(err_file)
+  match res {
+    Err(err) => (false, err)
+    Ok(out) => {
+      if out.contains(marker) {
+        let parts = out.split(marker)
+        let stderr_txt = if parts.length() >= 2 { parts[parts.length() - 1] } else { out }
+        (false, stderr_txt)
+      } else {
+        (true, out)
+      }
+    }
+  }
+}
+
+// Runs shared-clone repo branch pruning (daily, reading/writing `lastRepoBranchesAt` from the single
+// `upkeep-state.json` source of truth) and pack maintenance (`station_jobs::keep_all_shared_clone_packs`),
+// throttled to `REPO_UPKEEP_EVERY_MS` (10m) with a real monotonic `elapsed_ms` clock and zero locks held
+// while spawning git subprocesses.
+pub fn run_repo_packs_upkeep(
+  w : World,
+  t : host_runtime::CancelToken,
+  pack_state : RepoPackState,
+  data : String,
+  now : Int64,
+  state_lock : Mutex[Int],
+  on_warn : (String) -> Unit,
+  repo_git : Option[(String, Array[String], Int64, Bool) -> (Bool, String)] = None,
+  gc_round_budget_ms : Int64 = station_jobs::REPO_GC_TIMEOUT_MS,
+  elapsed_ms : Option[() -> Int64] = None,
+  force : Bool = false,
+) -> Bool {
+  if !force && pack_state.last_run_at[0] > 0L && now - pack_state.last_run_at[0] < REPO_UPKEEP_EVERY_MS {
+    return false
+  }
+  let _ = state_lock.lock()
+  let fields_res = state_fields(w, data)
+  state_lock.unlock()
+  let last_branches = match fields_res {
+    Ok(fs) => station_common::json_int64_field(base_codec::json_obj(fs), "lastRepoBranchesAt").unwrap_or(-86400000L)
+    Err(_) => -86400000L
+  }
+  let daily = now - last_branches >= 86400000L
+  if daily {
+    match prune_repositories(w, t, data, now) {
+      Ok(_) => {
+        let _ = state_lock.lock()
+        let _ = save_field(w, data, "lastRepoBranchesAt", base_codec::json_int64(now))
+        state_lock.unlock()
+      }
+      Err(e) => on_warn("repo upkeep: " + e)
+    }
+  }
+  let git_fn = match repo_git {
+    Some(f) => f
+    None => fn(dir : String, args : Array[String], timeout_ms : Int64, bg : Bool) -> (Bool, String) {
+      run_repo_git_captured(w, t, data, dir, args, timeout_ms, bg)
+    }
+  }
+  let clock_fn = match elapsed_ms {
+    Some(f) => f
+    None => fn() -> Int64 { clock_monotonic_us() / 1000L }
+  }
+  station_jobs::keep_all_shared_clone_packs(
+    station_jobs::sys_fs(),
+    data,
+    daily,
+    now,
+    pack_state.failed,
+    fn() -> Bool { host_runtime::cancelled(t) },
+    git_fn,
+    on_warn=Some(on_warn),
+    round_budget_ms=gc_round_budget_ms,
+    cursor=Some(pack_state.cursor),
+    daily_pending=Some(pack_state.daily_pending),
+    elapsed_ms=Some(clock_fn),
+    daily_seed_pending=Some(pack_state.daily_seed_pending),
+  )
+  pack_state.last_run_at[0] = now
+  true
+}
+
+pub fn relieve_repos_now(
+  w : World,
+  t : host_runtime::CancelToken,
+  db : sql_db::Db,
+  data : String,
+  now : Int64,
+  low_bytes : Int64,
+  free_probe : Option[() -> Option[Int64]] = None,
+) -> Result[Array[String], String] {
+  let check_free = fn() -> Option[Int64] {
+    match free_probe {
+      Some(f) => f()
+      None => match disk_space(data) { Some((free, _)) => Some(free); None => None }
+    }
+  }
+  match check_free() {
+    Some(free) if free < low_bytes => ()
     _ => return Ok([])
   }
   let _ = prune_repo_worktrees_all(w, t, data)?
@@ -502,8 +656,8 @@ pub fn relieve_repos_now(w : World, t : host_runtime::CancelToken, db : sql_db::
   let removed : Array[String] = []
   for cand in cands {
     if host_runtime::cancelled(t) { return Err("relieve repos cancelled") }
-    match disk_space(data) {
-      Some((free, _)) if free < low_bytes => ()
+    match check_free() {
+      Some(free) if free < low_bytes => ()
       _ => break
     }
     let remotes_raw = match git(w, t, cand.clone.path, ["remote"]) { Ok(s) => s; Err(_) => continue }
@@ -546,8 +700,8 @@ pub fn relieve_repos_now(w : World, t : host_runtime::CancelToken, db : sql_db::
       Some(mt) if mt == cand.mtime => ()
       _ => continue
     }
-    match disk_space(data) {
-      Some((free, _)) if free < low_bytes => ()
+    match check_free() {
+      Some(free) if free < low_bytes => ()
       _ => break
     }
     if real(cand.clone.path) != Some(cand.clone.path) || !within(cand.clone.path, real_repos) { continue }

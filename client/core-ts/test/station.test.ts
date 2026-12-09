@@ -54,7 +54,7 @@ test("a_reached_station_is_linked_read_as_its_stream_opens_and_its_topics_read_o
   assert.equal(streams.length, 1, "its events stream is open");
   const read = host.requests.find(r => r.url.endsWith("/admin/api/overview"));
   assert.equal(read?.headers.find(([key]) => key === "stillfail-runtimes")?.[1], RUNTIMES.join(","));
-  assert.equal(streams[0].path, "/events?running=1&views=1&rows=1&shared=1&overviewPatch=1&spare=1");
+  assert.equal(streams[0].path, "/events?running=1&views=1&rows=1&shared=1&overviewPatch=1&profilePatch=1&spare=1");
   for (const path of ["/admin/api/overview", "/admin/api/sessions", "/admin/api/threads", "/admin/api/chats?marks=1&own=1"]) assert.equal(gets(host, path), 1, path);
   // Its chats' entries are brought onto the device, nobody looking.
   assert.equal(gets(host, "/admin/api/threads/7/entries?limit=50"), 1);
@@ -302,6 +302,46 @@ test("a_session_at_work_is_followed_live", async () => {
   assert.deepEqual(Object.keys(v(values, 1)), ["activity"]);
   assert.equal(v(values, 1).activity.now.key, "think");
   core.close();
+});
+
+test("live_topic_reuses_frozen_timeline_across_streaming_step_updates", async () => {
+  const answers = base();
+  answers["GET /chats"] = [{ id: "7", thread: 7, session: "k1", title: "部署", agents: [{ key: "k1", process: "running" }], lastActiveAt: 1 }];
+  const { host, core, push } = await started(answers);
+  try {
+    await host.time.pass(200);
+    const ui = core.connect();
+    subscribe(core, ui, 1, { topic: "live", station: "ws/st", key: "k1" });
+    await host.settle();
+    push("live", { key: "k1", type: "timeline", start: 0, entries: [{ kind: "user", text: "go" }, { kind: "assistant", text: "ok" }], usage: { modelCalls: 1, inputTokens: 1, cachedTokens: 0, outputTokens: 1 } });
+    await host.time.pass(100);
+    const first = (core.inner.store.value({ topic: "live", station: "ws/st", key: "k1" }) as { ok: { timeline: readonly unknown[] } }).ok.timeline;
+    assert.equal(Object.isFrozen(first), true, "live timeline is frozen for O(1) downstream memoization");
+
+    let logRangeCalls = 0;
+    const origLogRange = core.inner.data.logRange.bind(core.inner.data);
+    core.inner.data.logRange = ((table, station, id, from, to) => {
+      if (table === "transcript" && id === "k1") logRangeCalls++;
+      return origLogRange(table, station, id, from, to);
+    }) as typeof core.inner.data.logRange;
+
+    for (let k = 1; k <= 5; k++) {
+      push("live", { key: "k1", type: "steps", steps: [{ id: `s${k}`, step: "thinking", input: "", startedAt: k }], phase: { phase: "thinking", elapsedMs: k * 10 } });
+      await host.time.pass(50);
+    }
+    const afterSteps = (core.inner.store.value({ topic: "live", station: "ws/st", key: "k1" }) as { ok: { timeline: readonly unknown[] } }).ok.timeline;
+    assert.equal(logRangeCalls, 0, "pure step/phase updates must not re-run logRange on unchanged transcript");
+    assert.equal(afterSteps, first, "unchanged transcript reuses exact frozen timeline array reference");
+
+    push("live", { key: "k1", type: "timeline", start: 2, entries: [{ kind: "assistant", text: "more" }], usage: { modelCalls: 2, inputTokens: 2, cachedTokens: 0, outputTokens: 2 } });
+    await host.time.pass(100);
+    const afterAppend = (core.inner.store.value({ topic: "live", station: "ws/st", key: "k1" }) as { ok: { timeline: readonly unknown[] } }).ok.timeline;
+    assert.equal(logRangeCalls, 1, "appending a transcript entry reads the updated range once");
+    assert.equal(afterAppend.length, 3);
+    assert.notEqual(afterAppend, first);
+  } finally {
+    core.close();
+  }
 });
 
 test("an_important_activity_reaches_the_live_topic_ahead_of_a_routine_call", async () => {
@@ -620,4 +660,141 @@ test("station detail exposes legacyOrigin for legacy still.fail origins while st
   await host.time.pass(600);
   assert.equal(page()?.legacyOrigin, undefined);
   core.close();
+});
+
+test("unlisted_archived_session_reconciles_stale_cached_turn_on_restart", async () => {
+  const runningTurn = { id: "t1", kind: "input", startedAt: 1000, endedAt: null, outcome: null, detail: null, declared: null };
+  const doneTurn = { id: "t1", kind: "input", startedAt: 1000, endedAt: 2000, outcome: "completed", detail: null, declared: "all_done" };
+  const answers = base();
+  answers["GET /sessions"] = [{ ...session("k1", 1), process: "running", lastTurn: runningTurn }];
+  answers["GET /sessions/k1?turns=0&jobs=now"] = {
+    session: { ...session("k1", 1), process: "running", lastTurn: runningTurn },
+    turns: [runningTurn],
+    threads: [],
+    jobs: [],
+  };
+  const first = await started(answers);
+  const ui1 = first.core.connect();
+  subscribe(first.core, ui1, 1, { topic: "chat", station: "ws/st", thread: 7 });
+  await first.host.settle();
+  await run(first.core.inner.data.written);
+  first.core.close();
+
+  // Session k1 was archived on the station (absent from GET /sessions) before its turn ended.
+  answers["GET /sessions"] = [];
+  answers["GET /sessions/k1?turns=0&jobs=now"] = {
+    session: { ...session("k1", 1), archivedAt: 1500, process: "idle", lastTurn: doneTurn },
+    turns: [doneTurn],
+    threads: [],
+    jobs: [],
+  };
+  const host = first.host;
+  host.requests.length = 0;
+  const second = await Core.create(host, { clock: host.time.clock, sample: 0, wire: () => new HostWire(host) });
+  await host.time.pass(500);
+  const ui2 = second.connect();
+  const values = new Map();
+  subscribe(second, ui2, 1, { topic: "chat", station: "ws/st", thread: 7 });
+  await host.time.pass(500);
+  apply(host, values);
+  assert.equal(gets(host, "/admin/api/sessions/k1?turns=0&jobs=now"), 1, "reconciles stale cached detail once on the new link");
+  assert.equal(v(values, 1).agents[0].status, "final");
+  assert.equal(v(values, 1).agents[0].since, undefined);
+
+  // Subsequent list refreshes on the same link do not re-fetch the reconciled unlisted session.
+  first.push("overview", answers["GET /overview"]);
+  await host.time.pass(600);
+  assert.equal(gets(host, "/admin/api/sessions/k1?turns=0&jobs=now"), 1);
+  second.close();
+});
+
+for (const oldPage of [false, true]) test(`review R19 a live message keeps its divider classification after chat.latest (older page: ${oldPage})`, async () => {
+  const answers = base();
+  answers["GET /threads"] = [threadView(7, 300)];
+  answers["GET /threads/7/entries?limit=50"] = { last: 300, entries: entries(251, 300) };
+  for (let from = 1; from <= 201; from += 50) {
+    answers[`GET /threads/7/entries?from=${from}&to=${from + 49}`] = { last: 300, entries: entries(from, from + 49) };
+  }
+  const { host, core, push } = await started(answers);
+  try {
+    await host.time.pass(10_000, 500);
+    const opened = host.nowMs();
+    const ui = core.connect();
+    const values = new Map();
+    const chat = { station: "ws/st", thread: 7 };
+    subscribe(core, ui, 1, { topic: "chat", ...chat });
+    call(core, ui, 2, "client.focus", { focused: true, visible: true, chat: { ...chat, end: false } });
+    await host.time.pass(500);
+    apply(host, values);
+    assert.equal(v(values, 1).messages.at(-1).seq, 300);
+    if (oldPage) {
+      call(core, ui, 3, "chat.find", { ...chat, query: "m27", bring: true });
+      await host.time.pass(500);
+      call(core, ui, 4, "chat.around", { ...chat, seq: 27 });
+      await host.settle();
+      apply(host, values);
+      assert.equal(v(values, 1).newer, true);
+    }
+    push("thread", { id: 7, entries: [{ ...entry(301, "live"), ts: "1.9", at: 1, authorKind: "agent", author: "k1" }] });
+    await host.time.pass(500);
+    apply(host, values);
+    if (oldPage) assert.ok(v(values, 1).messages.at(-1).seq < 301);
+    call(core, ui, 5, "chat.latest", chat);
+    await host.time.pass(500);
+    apply(host, values);
+    assert.equal(v(values, 1).messages.at(-1).seq, 301);
+    const arrived = v(values, 1).messages.at(-1);
+    assert.ok(arrived.createdAt <= opened && !arrived.mine, JSON.stringify({ arrived, opened }));
+    assert.equal(v(values, 1).unreadLine, undefined, "arrived during this visit");
+  } finally {
+    core.close();
+  }
+});
+
+for (const beforeFocus of [false, true]) test(`review R24 returning to the latest page preserves when the first unread entry arrived (before focus: ${beforeFocus})`, async () => {
+  const answers = base();
+  answers["GET /chats?marks=1"] = { ...MARKS, reads: { "7": 300 } };
+  answers["GET /threads"] = [threadView(7, 300)];
+  answers["GET /threads/7/entries?limit=50"] = { last: 300, entries: entries(251, 300) };
+  for (let from = 1; from <= 201; from += 50) {
+    answers[`GET /threads/7/entries?from=${from}&to=${from + 49}`] = { last: 300, entries: entries(from, from + 49) };
+  }
+  const { host, core, push } = await started(answers);
+  try {
+    await host.time.pass(10_000, 500);
+    const opened = host.nowMs();
+    const ui = core.connect();
+    const values = new Map();
+    const chat = { station: "ws/st", thread: 7 };
+    subscribe(core, ui, 1, { topic: "chat", ...chat });
+    const focus = () => call(core, ui, 2, "client.focus", { focused: true, visible: true, chat: { ...chat, end: false } });
+    await host.time.pass(500);
+    apply(host, values);
+    assert.equal(v(values, 1).messages.at(-1).seq, 300);
+    {
+      call(core, ui, 3, "chat.find", { ...chat, query: "m27", bring: true });
+      await host.time.pass(500);
+      call(core, ui, 4, "chat.around", { ...chat, seq: 27 });
+      await host.settle();
+      apply(host, values);
+      assert.equal(v(values, 1).newer, true);
+    }
+    if (!beforeFocus) { focus(); await host.settle(); }
+    push("thread", { id: 7, entries: [{ ...entry(301, "live"), ts: String((opened - 1000) / 1000), at: opened - 1000, authorKind: "agent", author: "k1" }] });
+    await host.time.pass(500);
+    apply(host, values);
+    if (beforeFocus) { focus(); await host.settle(); }
+    assert.ok(v(values, 1).messages.at(-1).seq < 301);
+    const visit = [...(core.inner.attention?.attend.visits.values() ?? [])][0];
+    assert.equal(visit?.read, 300, "visit starts with 300 read");
+    call(core, ui, 5, "chat.latest", chat);
+    await host.time.pass(500);
+    apply(host, values);
+    assert.equal(v(values, 1).messages.at(-1).seq, 301);
+    const arrived = v(values, 1).messages.at(-1);
+    assert.ok(arrived.createdAt <= opened && !arrived.mine, JSON.stringify({ arrived, opened }));
+    assert.equal(v(values, 1).unreadLine, beforeFocus ? 301 : undefined, JSON.stringify({beforeFocus, line: v(values, 1).unreadLine, first: v(values, 1).messages[0].seq, visit, arrived}));
+  } finally {
+    core.close();
+  }
 });

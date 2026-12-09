@@ -39,3 +39,10 @@ export const LOGS_BEFORE = 256;
 // change was made ready: as ROOT_OUT_FROM_BUILD above, only ever the build every reader needs, known once the commit is
 // on main. No workspace of that size has moved: the hold of 200 members went with the same commit.)
 export const LOGS_ANY_FROM_BUILD = 9275;
+
+// The first build whose rules take a workspace chain's `settings` entry (an owner's origins, rp_id and control plane's
+// keys on a chain that did not move, `lock.switchToMonoid` there; rules/src/lock/lock.mbt): a core of a release before it
+// refuses that chain and every entry after it, so it is told to update (mesh/serve.ts `movedTooOld`) only in a
+// workspace whose chain holds one, and nowhere else. 13751: the build of the commit that brought it on main
+// (1d968061ad, `git rev-list --count`), never below it.
+export const SETTINGS_FROM_BUILD = 13751;

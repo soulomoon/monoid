@@ -7,9 +7,12 @@
 // `lock.put {entries}`: answered as before, and asked as before where the other is one of them. Each station checks
 // every entry itself (cloud/state.ts `keepLock`). A station in several workspaces does this for each of their locks,
 // with each one's stations, asked in it.
+// Only a chain that moved is kept level so now, with its people's logs and bodies (and one a station has yet to pin):
+// a chain that did not move is the control plane's to keep level (`Cloud.cloudLevel`), so its stations ask each other
+// nothing of it (`followLock`, person-sync.ts `followPersons`) and take nothing of it from one another (`answerLock`).
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
-import { type Cloud, NOT_GIVEN } from "../cloud/state.ts";
+import { CLOUD_LEVEL, type Cloud, NOT_GIVEN } from "../cloud/state.ts";
 import { asEntry, type Entry, fold } from "../../../shared/lock.ts";
 import { ASIDE_MOST, type Kept, hashOf } from "../../../shared/log-keep.ts";
 import type { PeerCall } from "./bus.ts";
@@ -32,6 +35,9 @@ const entriesOf = (raw: unknown): Entry[] => {
 /// A lock request of another station of the workspace (the transport checked it is in the roster, so in the lock), of
 /// the lock of the workspace it was asked in (`workspace`).
 export function answerLock(cloud: Cloud, request: any, workspace: string | null = null, peer: string | null = null): unknown {
+  // (a person's log or a body: only where the chain is pinned, Cloud `cloudLevel`)
+  const ofPersons = typeof request?.method === "string" && (request.method.startsWith("lock.person.") || request.method.startsWith("lock.bodies."));
+  if (cloud.cloudLevel?.(workspace && workspace !== cloud.home() ? workspace : null, !ofPersons) === true) return answerCloudLevel(request);
   // A person's own lock, as heard in the workspace (person-sync.ts); the workspace's statements' bodies, to the station
   // asking (`peer`: none said, none given).
   if (typeof request?.method === "string" && request.method.startsWith("lock.person.")) return answerPerson(personChainsOf(cloud), request, workspace ?? cloud.home() ?? "");
@@ -74,6 +80,38 @@ export function answerLock(cloud: Cloud, request: any, workspace: string | null 
       const s = cloud.chain(ws)?.state;
       return { taken: t.taken, seq: s?.seq ?? seq, hash: s?.head ?? null };
     }
+  }
+  throw new Error("unknown lock method");
+}
+
+/// A lock request of another station in a workspace whose lock the control plane keeps level (`Cloud.cloudLevel`):
+/// nothing of the chain, a person's log or a body is said (as a station with none answers, so a station from before
+/// takes it as level and offers nothing), and what it would put or offer is refused before anything is read of it:
+/// nothing is checked, kept, set aside or told.
+function answerCloudLevel(request: any): unknown {
+  switch (request?.method) {
+    case "lock.head":
+      return { seq: -1, hash: null };
+    case "lock.kept":
+      return { seq: -1, hash: null, genesis: null, hashes: [] };
+    case "lock.get":
+      return { entries: [] };
+    case "lock.person.heads":
+      return { heads: {} };
+    case "lock.person.kept":
+      return { logs: {} };
+    case "lock.person.get":
+      return Array.isArray(request.hashes) ? { entries: [] } : { chain: null };
+    case "lock.bodies.kept":
+      return { hashes: [] };
+    case "lock.bodies.get":
+      return { bodies: [] };
+    case "lock.put":
+    case "lock.offer":
+    case "lock.person.put":
+    case "lock.person.offer":
+    case "lock.bodies.offer":
+      throw new Error(CLOUD_LEVEL);
   }
   throw new Error("unknown lock method");
 }
@@ -309,6 +347,8 @@ export function followLock(cloud: Cloud, call: PeerCall, after: (ms: number, f: 
     const offJoined = (st.joined ?? []).filter((j) => j.workspace !== st.workspace && !listed.some((m) => m.workspace === j.workspace) && cloud.lockOff(j.workspace) !== null);
     for (const m of [...listed, ...offJoined.map((j) => ({ ...j, home: false }))]) {
       const ws = m.home ? null : m.workspace;
+      // (a chain that did not move, on or off: the control plane's to keep level, no station or rig of it asked)
+      if (cloud.cloudLevel?.(ws) === true) continue;
       const s = cloud.chain(ws)?.state;
       const off = s === undefined ? cloud.lockOff(ws) : null;
       const skipFull = typeof rigsOnly === "function" ? rigsOnly(m.workspace) : rigsOnly;

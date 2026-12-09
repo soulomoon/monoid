@@ -656,6 +656,14 @@ static void sa_app(int64_t id, const char *op, const char *json, size_t jn, cons
   free(dir);
 }
 
+void pion_core_kept_stage(int64_t id, const char *json, int64_t json_len, const uint8_t *bytes, int64_t len) {
+  if (!json || json_len <= 0 || len < 0 || len > 4LL * 1024 * 1024 || (len > 0 && !bytes)) {
+    cs_answer(cs_now_gen(), id, NULL, "invalid stage request", NULL, 0, 0);
+    return;
+  }
+  sa_app(id, "kept.stage", json, (size_t)json_len, bytes, (size_t)len);
+}
+
 void pion_core_kept_read(int64_t id, const char *at, int64_t at_len, int64_t start, int64_t end) {
   if (!at || at_len <= 0 || start < 0 || end < start) {
     cs_answer(cs_now_gen(), id, NULL, "kept.read: at, start and end", NULL, 0, 0);
@@ -768,4 +776,30 @@ void pion_core_picked_release(int64_t id, int32_t file) {
   char json[32];
   int n = snprintf(json, sizeof json, "{\"file\":%d}", (int)file);
   sa_app(id, "picked.release", json, (size_t)n, NULL, 0);
+}
+
+void *pion_core_collate_names(const char *ask, int64_t ask_len, int64_t *out_len) {
+  *out_len = 0;
+  JNIEnv *env = sa_env();
+  if (!env || !ask || ask_len <= 0) return NULL;
+  pthread_mutex_lock(&sa_lock);
+  int ready = sa_ready(env);
+  pthread_mutex_unlock(&sa_lock);
+  if (!ready) return NULL;
+
+  jmethodID sync = (*env)->GetStaticMethodID(env, sa_class, "sync", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+  if (sa_cleared(env) || !sync) return NULL;
+  jstring op = (*env)->NewStringUTF(env, "text.collate");
+  if (sa_cleared(env) || !op) return NULL;
+  jstring arg = sa_jstring(env, ask, (size_t)ask_len);
+  jstring answer = arg ? (jstring)(*env)->CallStaticObjectMethod(env, sa_class, sync, op, arg) : NULL;
+  int failed = sa_cleared(env);
+  if (arg) (*env)->DeleteLocalRef(env, arg);
+  (*env)->DeleteLocalRef(env, op);
+  if (failed || !answer) return NULL;
+  size_t len;
+  char *out = sa_utf8(env, answer, &len);
+  (*env)->DeleteLocalRef(env, answer);
+  *out_len = (int64_t)len;
+  return out;
 }

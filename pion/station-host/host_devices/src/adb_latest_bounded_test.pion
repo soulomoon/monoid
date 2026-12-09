@@ -1,0 +1,104 @@
+import "grant_proto"
+import "sqlite_ffi"
+
+fn alb_assert(ok : Bool, why : String) -> Unit {
+  if !ok { panic("adb_latest_bounded_test: " + why) }
+}
+
+test "parity(adb-ask-latest-bounded): select_latest_session_thread uses latest_thread_rows PRIMARY KEY without TEMP B-TREE and O(1) single-chat fast path" {
+  let store = match DevicesStore::open(":memory:", "ws-1") { Ok(s) => s; Err(e) => panic(e) }
+  let ddl =
+  "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, title TEXT, auto_title TEXT);" +
+  "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, left_at INTEGER, joined_at INTEGER);" +
+  "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT, at INTEGER NOT NULL, card TEXT);" +
+  "CREATE TABLE latest_thread_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL) WITHOUT ROWID;" +
+  "INSERT INTO latest_thread_meta VALUES(1, 1);" +
+  "CREATE TABLE latest_thread_scopes (session TEXT PRIMARY KEY, complete INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;" +
+  "CREATE TABLE latest_thread_rows (session TEXT NOT NULL, has_last INTEGER NOT NULL, last_delivery INTEGER NOT NULL, joined_at INTEGER NOT NULL, member_rowid INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(session, has_last DESC, last_delivery DESC, joined_at DESC, member_rowid DESC)) WITHOUT ROWID;"
+  alb_assert(store.db.exec(ddl).is_ok(), "ddl")
+  // 1. Single-chat session resolves via O(1) LIMIT 2 fast path without latest_thread_scopes.
+  alb_assert(store.db.exec("INSERT INTO threads VALUES(999,'slack','C1','only','Single',NULL); INSERT INTO thread_sessions VALUES(999,'s-single',NULL,1);").is_ok(), "single")
+  match select_latest_session_thread(store.db, "s-single") {
+    Some((tid, _, _, tts, _, _)) => alb_assert(tid == 999L && tts == "only", "single-chat resolved")
+    None => panic("expected single-chat thread")
+  }
+  // 2. Multi-chat session with prepared latest_thread_rows picks latest delivered thread (id=2), not highest id (401).
+  alb_assert(store.db.exec("INSERT INTO threads VALUES(1,'slack','C','first',NULL,NULL); INSERT INTO thread_sessions VALUES(1,'s-multi',NULL,1);").is_ok(), "first")
+  for n in 0..<100 {
+    let tid = (n + 2).to_string()
+    alb_assert(store.db.exec("INSERT INTO threads VALUES(" + tid + ",'slack','C','old-" + n.to_string() + "',NULL,NULL); INSERT INTO thread_sessions VALUES(" + tid + ",'s-multi',NULL,1);").is_ok(), "old")
+  }
+  alb_assert(store.db.exec("INSERT INTO latest_thread_scopes VALUES('s-multi', 1); INSERT INTO latest_thread_rows VALUES('s-multi', 1, 2, 1, 2, 2); INSERT INTO latest_thread_rows VALUES('s-multi', 1, 1, 1, 1, 1);").is_ok(), "rows")
+  match select_latest_session_thread(store.db, "s-multi") {
+    Some((tid, _, _, tts, _, _)) => alb_assert(tid == 2L && tts == "old-0", "latest_thread_rows picked old-0")
+    None => panic("expected multi-chat thread")
+  }
+  // 3. EXPLAIN QUERY PLAN on ADB_LATEST_THREAD_ROW_SQL uses PRIMARY KEY with zero TEMP B-TREE.
+  let st = match store.db.prepare("EXPLAIN QUERY PLAN " + ADB_LATEST_THREAD_ROW_SQL) { Ok(s) => s; Err(e) => panic(sql_err(e)) }
+  let _ = st.bind_text(1, "s-multi")
+  let mut saw_pk = false
+  while st.step() == sqlite_ffi::SQLITE_ROW {
+    let detail = st.column_text(3)
+    alb_assert(!detail.contains("TEMP B-TREE"), "no TEMP B-TREE: " + detail)
+    if detail.contains("SEARCH r USING PRIMARY KEY") { saw_pk = true }
+  }
+  let _ = st.finalize()
+  alb_assert(saw_pk, "EXPLAIN uses latest_thread_rows PRIMARY KEY")
+  // 4. create_phone_request_with_card posts card on thread id=2 (old-0).
+  let req = grant_proto::PhoneRequestRecord::{
+    id: "req-lb-1",
+    session: "s-multi",
+    chat: "",
+    owner: "a@example.com",
+    reason: "debug",
+    at: 1000L,
+    status: grant_proto::GrantStatus::Pending,
+    grant_scope: Some(grant_proto::GrantScope::Idle),
+    exp: None,
+    thread: None,
+    card_ts: None,
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  let saved = match store.create_phone_request_with_card(req, 1000L) { Ok(r) => r; Err(e) => panic(e) }
+  alb_assert(saved.thread == Some(2L) && saved.chat == "C/old-0", "card posted to old-0")
+  store.close()
+}
+
+test "parity(adb-ask-latest-bounded): ADB_LATEST_THREAD_ROW_SQL keeps constant non-zero SQLITE_STMTSTATUS_VM_STEP across 40 vs 400 older memberships" {
+  let vm_steps : Array[Int] = []
+  for size in [40, 400] {
+    let store = match DevicesStore::open(":memory:", "ws-1") { Ok(s) => s; Err(e) => panic(e) }
+    let ddl =
+    "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, title TEXT, auto_title TEXT);" +
+    "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, left_at INTEGER, joined_at INTEGER, UNIQUE(thread, session));" +
+    "CREATE TABLE latest_thread_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL) WITHOUT ROWID;" +
+    "INSERT INTO latest_thread_meta VALUES(1, 1);" +
+    "CREATE TABLE latest_thread_scopes (session TEXT PRIMARY KEY, complete INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;" +
+    "CREATE TABLE latest_thread_rows (session TEXT NOT NULL, has_last INTEGER NOT NULL, last_delivery INTEGER NOT NULL, joined_at INTEGER NOT NULL, member_rowid INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(session, has_last DESC, last_delivery DESC, joined_at DESC, member_rowid DESC)) WITHOUT ROWID;"
+    alb_assert(store.db.exec(ddl).is_ok(), "ddl")
+    alb_assert(store.db.exec("BEGIN;").is_ok(), "begin")
+    let mut n = 0
+    while n < size {
+      let tid = (n + 1).to_int64()
+      alb_assert(store.db.exec("INSERT INTO threads VALUES(" + tid.to_string() + ",'slack','C','old-" + n.to_string() + "',NULL,NULL);").is_ok(), "ins thread")
+      alb_assert(store.db.exec("INSERT INTO thread_sessions VALUES(" + tid.to_string() + ",'s-b',NULL,1);").is_ok(), "ins ts")
+      alb_assert(store.db.exec("INSERT INTO latest_thread_rows VALUES('s-b', 1, " + tid.to_string() + ", 1, " + tid.to_string() + ", " + tid.to_string() + ");").is_ok(), "ins ltr")
+      n = n + 1
+    }
+    alb_assert(store.db.exec("INSERT INTO latest_thread_scopes VALUES('s-b', 1); COMMIT;").is_ok(), "commit")
+    let st = match store.db.prepare(ADB_LATEST_THREAD_ROW_SQL) { Ok(s) => s; Err(e) => panic(sql_err(e)) }
+    let _ = st.bind_text(1, "s-b")
+    alb_assert(st.step() == sqlite_ffi::SQLITE_ROW, "selected latest row")
+    alb_assert(st.column_int64(0) == size.to_int64(), "selected highest delivery thread")
+    let steps = st.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, false)
+    let _ = st.finalize()
+    alb_assert(steps > 0, "real non-zero vm_steps")
+    vm_steps.push(steps)
+    store.close()
+  }
+  alb_assert(vm_steps[0] == vm_steps[1], "constant vm_steps across 40 vs 400 memberships: " + vm_steps[0].to_string() + " vs " + vm_steps[1].to_string())
+}

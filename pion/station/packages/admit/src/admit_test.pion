@@ -14,12 +14,12 @@ fn opt_int_eq(a : Option[Int], b : Option[Int]) -> Bool {
   }
 }
 
-fn w(id : String, session : String, queued_at : Double, screen : Bool = false, small : Bool = false) -> Waiting {
-  Waiting::{ id: id, session: session, screen: screen, queued_at: queued_at, small: small }
+fn w(id : String, session : String, queued_at : Double, screen : Bool = false, small : Bool = false, cpus : Int = 1) -> Waiting {
+  Waiting::{ id: id, session: session, screen: screen, queued_at: queued_at, small: small, cpus: cpus }
 }
 
-fn r(id : String, screen : Bool = false, small : Bool = false) -> Started {
-  Started::{ id: id, screen: screen, small: small }
+fn r(id : String, screen : Bool = false, small : Bool = false, cpus : Int = 1, ran_at : Double = 0.0) -> Started {
+  Started::{ id: id, screen: screen, small: small, cpus: cpus, ran_at: ran_at }
 }
 
 fn never(_s : String) -> Option[Double] {
@@ -214,4 +214,191 @@ test "admit: a small task holds the small slot only for SMALL_SLOT_MS (FB-108 #2
   let hung = r("hung", small=holds_small_slot(true, now - 29.0 * 3600000.0, now))
   assert(picked_eq(normal([next], [brief]), Some(Picked::Wait("small"))))
   assert(picked_eq(normal([next], [hung]), Some(Picked::Start(next))))
+}
+
+test "admit: MemoryGate holds ordinary tasks through transient normal or unread readings after pressure" {
+  let g = MemoryGate::new()
+  // Never pressed: normal and None pass through at once.
+  assert(g.observe(Some("normal"), 0.0) == Some("normal"))
+  assert(g.observe(None, 100.0) == None)
+  assert(g.peek(Some("normal")) == Some("normal"))
+  assert(!g.pressed)
+
+  // Critical pressure latches the gate.
+  assert(g.observe(Some("critical"), 1000.0) == Some("critical"))
+  assert(g.pressed)
+  assert(g.peek(Some("normal")) == Some("high"))
+  assert(g.peek(Some("critical")) == Some("critical"))
+
+  // First normal reading relaxes critical -> high (allowing small tasks) but does NOT clear the gate.
+  assert(g.observe(Some("normal"), 3000.0) == Some("high"))
+  assert(g.pressed)
+  // Rapid duplicate normal reading within 1s does NOT count as a second eased look.
+  assert(g.observe(Some("normal"), 3500.0) == Some("high"))
+  assert(g.eased_looks == 1)
+  // Second spaced normal reading before MEMORY_EASED_MS still holds high.
+  assert(g.observe(Some("normal"), 6000.0) == Some("high"))
+  assert(g.eased_looks == 2)
+  assert(g.pressed)
+
+  // An unread pressure (None) is no ease: resets eased_looks and keeps holding high.
+  assert(g.observe(None, 9000.0) == Some("high"))
+  assert(g.eased_looks == 0)
+  assert(g.pressed)
+
+  // NaN timestamp holds high safely.
+  let nan = 0.0 / 0.0
+  assert(g.observe(Some("normal"), nan) == Some("high"))
+  assert(g.pressed)
+
+  // Need MEMORY_EASED_LOOKS spaced normal readings AND elapsed >= MEMORY_EASED_MS.
+  assert(g.observe(Some("normal"), 11000.0) == Some("high"))
+  assert(g.eased_looks == 1)
+  assert(g.observe(Some("normal"), 12000.0) == Some("normal"))
+  assert(!g.pressed)
+  assert(g.peek(Some("normal")) == Some("normal"))
+
+  // Backward clock jump re-anchors safely without deadlocking.
+  assert(g.observe(Some("high"), 50000.0) == Some("high"))
+  assert(g.observe(Some("normal"), 10000.0) == Some("high"))
+  assert(g.observe(Some("normal"), 20000.0) == Some("normal"))
+  assert(!g.pressed)
+}
+
+test "admit: MemoryGate fails open after MEMORY_UNREAD_FAILOPEN_MS of continuous unread pressure" {
+  let g = MemoryGate::new()
+  assert(g.observe(Some("high"), 1000.0) == Some("high"))
+  assert(g.pressed)
+
+  // Brief unread readings keep holding high.
+  assert(g.observe(None, 5000.0) == Some("high"))
+  assert(g.observe(None, 5000.0 + MEMORY_UNREAD_FAILOPEN_MS - 1.0) == Some("high"))
+  assert(g.pressed)
+
+  // A valid normal reading resets the unread timer.
+  assert(g.observe(Some("normal"), 70000.0) == Some("high"))
+  assert(g.observe(None, 75000.0) == Some("high"))
+  assert(g.observe(None, 75000.0 + MEMORY_UNREAD_FAILOPEN_MS - 1.0) == Some("high"))
+  assert(g.pressed)
+
+  // Continuous unreadable pressure for MEMORY_UNREAD_FAILOPEN_MS fails open instead of starving forever.
+  assert(g.observe(None, 75000.0 + MEMORY_UNREAD_FAILOPEN_MS) == None)
+  assert(!g.pressed)
+  assert(g.peek(None) == None)
+}
+
+// Task CPU slots (`slots`) with backfill: what a waiting task too big for them leaves free is given to tasks behind it
+// until it is held for.
+fn slotted(waiting : Array[Waiting], running : Array[Started], slots : Int, now : Double, pressure : String = "normal") -> Option[Picked] {
+  pick(waiting, running, Some(pressure), false, never, free_claims(), slots~, now~)
+}
+
+test "no slots said: every task starts as before" {
+  let waiting = [w("big", "s1", 1.0, cpus=64), w("b", "s2", 2.0)]
+  let running = [r("x", cpus=8), r("y", cpus=8)]
+  assert(picked_eq(slotted(waiting, running, -1, 9.0e9), Some(Picked::Start(waiting[0]))))
+}
+
+test "a big task at the head: small ones behind it start in what is free" {
+  let big = w("big", "s1", 1000.0, cpus=4)
+  let small = w("small", "s2", 2000.0, small=true)
+  let plain = w("plain", "s3", 3000.0, cpus=2)
+  let running = [r("x", cpus=6, ran_at=500.0)]
+  // (8 slots, 6 taken: the big one waits, the small one behind it starts)
+  assert(picked_eq(slotted([big, small, plain], running, 8, 5000.0), Some(Picked::Start(small))))
+  // (one 1-slot task running beside: 1 free, the 2-slot one cannot start either)
+  let more = [r("x", cpus=6, ran_at=500.0), r("y", ran_at=600.0)]
+  assert(picked_eq(slotted([big, plain], more, 8, 5000.0), Some(Picked::Wait("cpu_slots"))))
+  // (room for the head: it goes first)
+  assert(picked_eq(slotted([big, small], [r("x", cpus=4)], 8, 5000.0), Some(Picked::Start(big))))
+  // (a task asking more than all the slots waits for all of them, never for good)
+  let huge = w("huge", "s1", 1.0, cpus=64)
+  assert(picked_eq(slotted([huge], [], 8, 2.0), Some(Picked::Start(huge))))
+  assert(picked_eq(slotted([huge, small], [r("x")], 8, 2.0), Some(Picked::Start(small))))
+}
+
+test "a task too big held for: backfill stops till it starts" {
+  let big = w("big", "s1", 1000.0, cpus=4)
+  let small = w("small", "s2", 2000.0)
+  // (four tasks started since it was queued run: nothing else starts, though a slot is free)
+  let ahead = [r("a", ran_at=1500.0), r("b", ran_at=1600.0), r("c", ran_at=1700.0), r("d", ran_at=1800.0), r("x", cpus=1, ran_at=10.0)]
+  assert(picked_eq(slotted([big, small], ahead, 8, 3000.0), Some(Picked::Wait("cpu_slots"))))
+  // (three: backfill goes on)
+  assert(picked_eq(slotted([big, small], [r("a", ran_at=1500.0), r("b", ran_at=1600.0), r("c", ran_at=1700.0), r("x", cpus=2, ran_at=10.0)], 8, 3000.0), Some(Picked::Start(small))))
+  // (waited BACKFILL_HOLD_MS: held for though few run)
+  let late = 1000.0 + BACKFILL_HOLD_MS
+  assert(picked_eq(slotted([big, small], [r("x", cpus=6, ran_at=10.0)], 8, late), Some(Picked::Wait("cpu_slots"))))
+  // (the moment what runs ends, it starts before anything behind it that takes slots)
+  let plain = w("plain", "s4", 1500.0)
+  assert(picked_eq(slotted([plain, big], [], 8, late), Some(Picked::Start(big))))
+  assert(picked_eq(slotted([big, small], [r("y", cpus=4, ran_at=late)], 8, late), Some(Picked::Start(big))))
+  // (of two held for, the one waiting longest)
+  let older = w("older", "s3", 500.0, cpus=8)
+  assert(picked_eq(slotted([big, older], [], 8, late), Some(Picked::Start(older))))
+}
+
+test "backfill never takes the screen ahead of a task waiting for it" {
+  let big = w("big", "s1", 1000.0, screen=true, cpus=4)
+  let screen = w("screen", "s2", 2000.0, screen=true)
+  let plain = w("plain", "s3", 3000.0)
+  let running = [r("x", cpus=6, ran_at=10.0)]
+  assert(picked_eq(slotted([big, screen, plain], running, 8, 4000.0), Some(Picked::Start(plain))))
+  assert(picked_eq(slotted([big, screen], running, 8, 4000.0), Some(Picked::Wait("cpu_slots"))))
+  // (the screen held by a running task: no screen task is ready at all)
+  assert(picked_eq(slotted([screen], [r("s", screen=true)], 8, 4000.0), Some(Picked::Wait("screen"))))
+}
+
+test "memory under pressure: no backfill beyond what pressure allows" {
+  let big = w("big", "s1", 1000.0, cpus=4)
+  let plain = w("plain", "s2", 2000.0)
+  let small = w("small", "s3", 3000.0, small=true)
+  let running = [r("x", cpus=6, ran_at=10.0)]
+  assert(picked_eq(slotted([big, plain, small], running, 8, 4000.0, pressure="critical"), Some(Picked::Wait("memory"))))
+  assert(picked_eq(slotted([big, plain], running, 8, 4000.0, pressure="high"), Some(Picked::Wait("memory"))))
+  assert(picked_eq(slotted([big, plain, small], running, 8, 4000.0, pressure="high"), Some(Picked::Start(small))))
+}
+
+test "small tasks take no task CPU slot and are never held back by one held for" {
+  let big = w("big", "s1", 1000.0, cpus=8)
+  let small = w("small", "s2", 2000.0, small=true)
+  let plain = w("plain", "s3", 3000.0)
+  let late = 1000.0 + BACKFILL_HOLD_MS
+  // (all 8 slots taken, the big one held for: the small one still starts, the plain one waits)
+  let full = [r("x", cpus=8, ran_at=10.0)]
+  assert(picked_eq(slotted([big, small, plain], full, 8, late), Some(Picked::Start(small))))
+  assert(picked_eq(slotted([big, plain], full, 8, late), Some(Picked::Wait("cpu_slots"))))
+  // (small tasks started since the big one was queued do not count toward holding for it: the plain one backfills)
+  let smalls = [r("a", small=true, cpus=0, ran_at=1500.0), r("b", small=true, cpus=0, ran_at=1600.0), r("c", small=true, cpus=0, ran_at=1700.0), r("d", small=true, cpus=0, ran_at=1800.0), r("x", cpus=6, ran_at=10.0)]
+  let big4 = w("big4", "s1", 1000.0, cpus=4)
+  assert(picked_eq(slotted([big4, plain], smalls, 8, 5000.0), Some(Picked::Start(plain))))
+  // (a running small task takes none: the big one starts beside it)
+  assert(picked_eq(slotted([big], [r("s", small=true, cpus=0, ran_at=10.0)], 8, 5000.0), Some(Picked::Start(big))))
+}
+
+test "a station that gives no task CPU slots runs small tasks alone, and says why the others wait" {
+  let small = w("small", "s1", 1000.0, small=true)
+  let plain = w("plain", "s2", 500.0)
+  assert(picked_eq(slotted([plain, small], [], 0, 2000.0), Some(Picked::Start(small))))
+  assert(picked_eq(slotted([plain], [], 0, 2000.0), Some(Picked::Wait("no_cpu_slots"))))
+  assert(picked_eq(slotted([w("huge", "s3", 1.0, cpus=64)], [], 0, 2000.0), Some(Picked::Wait("no_cpu_slots"))))
+}
+
+test "a task held for is never kept from the screen by one it holds back" {
+  // (the earlier task waits for slots and the screen, but the held one waited longer: it alone may start)
+  let held = w("held", "s1", 1000.0, screen=true, cpus=2)
+  let later = w("later", "s2", 900000.0, screen=true, cpus=8)
+  let late = 1000.0 + BACKFILL_HOLD_MS
+  assert(picked_eq(pick([later, held], [r("x", cpus=4, ran_at=10.0)], Some("normal"), false, fn(s : String) -> Option[Double] { if s == "s1" { Some(5.0) } else { None } }, free_claims(), slots=8, now=late), Some(Picked::Start(held))))
+}
+
+test "small tasks start however far what runs is over the slots" {
+  let small = w("small", "s1", 1000.0, small=true)
+  let plain = w("plain", "s2", 500.0)
+  assert(picked_eq(slotted([plain, small], [r("x", cpus=16, ran_at=10.0)], 8, 2000.0), Some(Picked::Start(small))))
+  assert(picked_eq(slotted([plain, small], [r("x", cpus=4, ran_at=10.0)], 2, 2000.0), Some(Picked::Start(small))))
+  assert(picked_eq(slotted([plain, small], [r("x", cpus=1, ran_at=10.0)], 0, 2000.0), Some(Picked::Start(small))))
+  assert(picked_eq(slotted([plain, small], [r("x", cpus=6, ran_at=10.0), r("y", cpus=6, ran_at=20.0)], 8, 2000.0), Some(Picked::Start(small))))
+  // (and a task that takes slots waits until what runs is under them again)
+  assert(picked_eq(slotted([plain], [r("x", cpus=16, ran_at=10.0)], 8, 2000.0), Some(Picked::Wait("cpu_slots"))))
+  assert(picked_eq(slotted([plain], [r("x", cpus=4, ran_at=10.0)], 2, 2000.0), Some(Picked::Wait("cpu_slots"))))
 }

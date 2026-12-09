@@ -272,12 +272,12 @@ function collectPionSources(rootDir: string, prefix = ""): string[] {
   return out;
 }
 
-/// Strip ONLY the body of `fn run_smoke_sqlite(...)` from `smoke/src/main.pion` so low-level
+/// Strip ONLY the body of `fn run_smoke_sqlite(...)` from `reader_cli/src/reader_cli.pion` so low-level
 /// `sqlite_ffi` smoke tests (`BEGIN;` / `COMMIT;`) are exempted while the rest of `main.pion` stays guarded.
 function stripRunSmokeSqlite(source: string): string {
   const marker = "fn run_smoke_sqlite(";
   const start = source.indexOf(marker);
-  assert.ok(start >= 0, "expected fn run_smoke_sqlite in smoke/src/main.pion");
+  assert.ok(start >= 0, "expected fn run_smoke_sqlite in reader_cli/src/reader_cli.pion");
   const openBrace = source.indexOf("{", start);
   assert.ok(openBrace >= 0, "expected opening brace for run_smoke_sqlite");
   let depth = 0;
@@ -378,7 +378,7 @@ test("recursive zero-exception static SQLite transaction guard across ALL SQLite
   assert.ok(checkedFiles.includes("builders_search/src/history_search.pion"), "must discover history_search.pion");
   assert.ok(checkedFiles.includes("sessions_core/src/host.pion"), "must discover sessions_core/src/host.pion");
   assert.ok(checkedFiles.includes("sessions_actors/src/actor_store.pion"), "must discover sessions_actors/src/actor_store.pion");
-  assert.ok(checkedFiles.includes("smoke/src/main.pion"), "must discover smoke/src/main.pion");
+  assert.ok(checkedFiles.includes("reader_cli/src/reader_cli.pion"), "must discover reader_cli/src/reader_cli.pion");
 
   // Positive + negative unit checks for direct source-based SQLite handle discovery:
   // a pure protocol package depending on BOTH `sessions_core` and `builders_core` with `"begin"`/`"end"`
@@ -461,7 +461,7 @@ test("recursive zero-exception static SQLite transaction guard across ALL SQLite
   for (const rel of checkedFiles) {
     if (rel === "sql_db/src/sql_db.pion") continue;
     const raw = readFileSync(join(pkgsDir, rel), "utf8");
-    const content = rel === "smoke/src/main.pion" ? stripRunSmokeSqlite(raw) : raw;
+    const content = rel === "reader_cli/src/reader_cli.pion" ? stripRunSmokeSqlite(raw) : raw;
     assert.deepStrictEqual(
       findRawTxControlViolations(rel, content),
       [],
@@ -627,7 +627,11 @@ test("Static guard: recursive lexical scan forbids blocking shell ops & raw host
 
   const pkgRoot = join(REPO_ROOT, "pion", "station", "packages");
   const guardedPkgs = readdirSync(pkgRoot).filter(
-    (name) => name === "front" || name.startsWith("readops_") || name.startsWith("reader_") || name.startsWith("sessions_"),
+    (name) =>
+      name === "front" ||
+      name.startsWith("readops_") ||
+      (name.startsWith("reader_") && name !== "reader_cli") ||
+      name.startsWith("sessions_"),
   );
   assert.ok(guardedPkgs.includes("front"));
   assert.ok(guardedPkgs.includes("readops_core"));

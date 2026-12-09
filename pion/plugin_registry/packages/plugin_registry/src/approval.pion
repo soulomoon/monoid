@@ -1,0 +1,377 @@
+// What an owner approves, how an owner device signs it, and the checks a host runs: on a registry before it takes
+// it, and on an entry before its module loads.
+//
+// Two things are signed, each as NUL-separated tagged bytes (as `host_mesh`'s `lock_crypto.pion` signs a lock
+// entry):
+//
+//   an install:  "monoid-plugin-install/1" NUL workspace NUL plugin_id NUL version NUL manifest_sha256 NUL
+//                wasm_sha256 NUL granted_caps
+//   a registry:  "monoid.plugin.registry.v1" NUL workspace NUL epoch NUL body_sha256
+//
+// No field can hold a NUL (a workspace id, a plugin id, SemVer, a decimal and lowercase hex cannot; `granted_caps` is
+// canonical JSON, which escapes it), so no two different approvals share one payload. The workspace is in both, so a
+// signature is never good in another workspace.
+//
+// In safe mode a copy of the registry is taken only under a current owner device's head signature: with the epoch
+// only going up, an old install approval can never put back what was removed, roll a plugin back to an older
+// version or turn one on again. Each entry's own approval is checked as its module loads, against the owners the
+// lock has then: an entry whose approver's device is gone (or one installed before safe mode) `NeedsReapproval`,
+// shown and not run, while the rest of the registry still syncs and runs.
+
+import "base_codec"
+import "crypto"
+import "plugin_proto" as proto
+
+pub let INSTALL_TAG : String = "monoid-plugin-install/1"
+pub let REGISTRY_TAG : String = "monoid.plugin.registry.v1"
+
+/// An owner device's signing key and the member the lock says it is.
+pub struct OwnerKey {
+  pub key_id : String
+  pub sub : String
+}
+
+/// Whether the workspace is in safe mode, and then its owners' devices that the lock holds now: a removed or expired
+/// device is no longer among them.
+pub enum SafeModePolicy {
+  Open
+  Locked(Array[OwnerKey])
+}
+
+/// Whether an entry's module may load here, as far as the workspace's word goes.
+pub enum EntryState {
+  Ready
+  /// Its approval is not a current owner's (a device gone, a member no longer an owner, none at all in safe mode):
+  /// shown, not run, until an owner approves it again.
+  NeedsReapproval(String)
+  /// It contradicts its own manifest or grants: never run.
+  Invalid(String)
+}
+
+/// What an approval card shows and what an owner device signs.
+pub struct ApprovalRequest {
+  pub workspace : String
+  pub plugin_id : String
+  pub version : String
+  pub name : String
+  pub summary : String
+  pub manifest_json : String
+  pub manifest_sha256 : String
+  pub wasm_sha256 : String
+  pub wasm_size : Int64
+  pub tier : proto::Tier
+  pub permissions : Array[proto::Permission]
+  pub granted_caps : String
+  /// SHA-256 of `install_payload`, for a person to compare across devices.
+  pub digest_hex : String
+}
+
+// ---- the payload ----
+
+fn push_str(out : Array[Byte], s : String) -> Unit {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    out.push(b[i])
+  }
+}
+
+pub fn install_payload(ws : String, id : String, version : String, manifest_sha : String, wasm_sha : String, granted_caps : String) -> Bytes {
+  let parts = [INSTALL_TAG, ws, id, version, manifest_sha, wasm_sha, granted_caps]
+  let out : Array[Byte] = []
+  for i, p in parts {
+    if i > 0 {
+      out.push(0 as Byte)
+    }
+    push_str(out, p)
+  }
+  let b = Bytes::new(out.length())
+  for i, x in out {
+    b[i] = x
+  }
+  b
+}
+
+fn has_nul(s : String) -> Bool {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    if b[i].to_int() == 0 {
+      return true
+    }
+  }
+  false
+}
+
+pub fn entry_payload(ws : String, e : InstalledPlugin) -> Bytes {
+  install_payload(ws, e.id, e.version, e.manifest_sha256, e.wasm_sha256, e.granted_caps)
+}
+
+pub fn request_payload(r : ApprovalRequest) -> Bytes {
+  install_payload(r.workspace, r.plugin_id, r.version, r.manifest_sha256, r.wasm_sha256, r.granted_caps)
+}
+
+// ---- the approval card ----
+
+fn issues_text(xs : Array[proto::Issue]) -> String {
+  let sb = StringBuilder::new()
+  for i, x in xs {
+    if i > 0 {
+      sb.write_string("; ")
+    }
+    sb.write_string(x.path + " [" + x.code + "] " + x.message)
+  }
+  sb.to_string()
+}
+
+/// Checks a plugin package (manifest, module) and makes its approval card, granting what the manifest asks for or
+/// `granted_caps` when given (`""`: everything). Nothing that fails `parse_manifest` or `audit_wasm` gets a card.
+pub fn build_approval_request(ws : String, manifest_text : String, wasm : Bytes, granted_caps : String = "") -> Result[ApprovalRequest, String] {
+  if !is_workspace_id(ws) {
+    return Err("not a workspace id")
+  }
+  if wasm.length() > MAX_WASM_BYTES {
+    return Err("the module is larger than 4 MiB")
+  }
+  let m = match proto::parse_manifest(manifest_text) {
+    Ok(m) => m
+    Err(xs) => return Err("the manifest is refused: " + issues_text(xs))
+  }
+  let sha = crypto::sha256_hex(wasm)
+  let audit = proto::audit_wasm(m, wasm, sha)
+  if !audit.ok {
+    return Err("the module is refused: " + issues_text(audit.issues))
+  }
+  let granted = if granted_caps == "" { proto::full_grants(m) } else { granted_caps }
+  proto::grants_within(m, granted)?
+  let r = ApprovalRequest::{
+    workspace: ws,
+    plugin_id: m.id,
+    version: m.version,
+    name: m.name,
+    summary: m.summary,
+    manifest_json: manifest_text,
+    manifest_sha256: sha256_text(manifest_text),
+    wasm_sha256: sha,
+    wasm_size: wasm.length().to_int64(),
+    tier: proto::classify_tier(m),
+    permissions: proto::permissions(m),
+    granted_caps: granted,
+    digest_hex: "",
+  }
+  Ok(ApprovalRequest::{ ..r, digest_hex: crypto::sha256_hex(request_payload(r)) })
+}
+
+pub fn approval_request_json(r : ApprovalRequest) -> proto::Json {
+  let perms : Array[proto::Json] = []
+  for p in r.permissions {
+    perms.push(proto::permission_json(p))
+  }
+  proto::obj([
+    ("workspace", proto::js(r.workspace)),
+    ("plugin_id", proto::js(r.plugin_id)),
+    ("version", proto::js(r.version)),
+    ("name", proto::js(r.name)),
+    ("summary", proto::js(r.summary)),
+    ("manifest_sha256", proto::js(r.manifest_sha256)),
+    ("wasm_sha256", proto::js(r.wasm_sha256)),
+    ("wasm_size", proto::ji(r.wasm_size)),
+    ("tier", proto::js(proto::tier_name(r.tier))),
+    ("permissions", proto::Json::Arr(perms)),
+    ("granted_caps", proto::js(r.granted_caps)),
+    ("digest_hex", proto::js(r.digest_hex)),
+  ])
+}
+
+/// Signs an approval with an owner device's Ed25519 seed (what a client device does; tests sign with it too).
+pub fn sign_install_ed25519(seed : Bytes, signer_sub : String, r : ApprovalRequest) -> Result[OwnerApprovalSig, String] {
+  let pk = match crypto::ed25519_public_key(seed) {
+    Ok(k) => k
+    Err(_) => return Err("not an Ed25519 seed")
+  }
+  match crypto::ed25519_sign(seed, request_payload(r)) {
+    Ok(sig) => Ok(OwnerApprovalSig::{ key_id: "ed25519:" + base_codec::hex_encode(pk), signer_sub, sig_hex: base_codec::hex_encode(sig) })
+    Err(_) => Err("not an Ed25519 seed")
+  }
+}
+
+/// The registry entry an approved request installs (its epoch is set by `install_entry`).
+pub fn entry_of_request(r : ApprovalRequest, installed_by : String, sig : Option[OwnerApprovalSig]) -> InstalledPlugin {
+  InstalledPlugin::{
+    id: r.plugin_id,
+    version: r.version,
+    enabled: true,
+    manifest_json: r.manifest_json,
+    manifest_sha256: r.manifest_sha256,
+    wasm_sha256: r.wasm_sha256,
+    wasm_size: r.wasm_size,
+    tier: r.tier,
+    granted_caps: r.granted_caps,
+    installed_by,
+    installed_epoch: 0L,
+    approval_sig: sig,
+  }
+}
+
+// ---- the registry's head ----
+
+pub fn registry_head_payload(reg : PluginRegistry) -> Bytes {
+  let parts = [REGISTRY_TAG, reg.workspace, reg.epoch.to_string(), body_sha256(reg)]
+  let out : Array[Byte] = []
+  for i, p in parts {
+    if i > 0 {
+      out.push(0 as Byte)
+    }
+    push_str(out, p)
+  }
+  let b = Bytes::new(out.length())
+  for i, x in out {
+    b[i] = x
+  }
+  b
+}
+
+/// Signs a registry's head with an owner device's Ed25519 seed (what a client device does once it changed the
+/// registry; tests sign with it too).
+pub fn sign_registry_head(seed : Bytes, signer_sub : String, reg : PluginRegistry) -> Result[PluginRegistry, String] {
+  let pk = match crypto::ed25519_public_key(seed) {
+    Ok(k) => k
+    Err(_) => return Err("not an Ed25519 seed")
+  }
+  match crypto::ed25519_sign(seed, registry_head_payload(reg)) {
+    Ok(sig) =>
+    Ok(PluginRegistry::{ ..reg, head_sig: Some(OwnerApprovalSig::{ key_id: "ed25519:" + base_codec::hex_encode(pk), signer_sub, sig_hex: base_codec::hex_encode(sig) }) })
+    Err(_) => Err("not an Ed25519 seed")
+  }
+}
+
+// ---- verification ----
+
+fn sig_valid(payload : Bytes, s : OwnerApprovalSig) -> Bool {
+  if !is_ed25519_key_id(s.key_id) || !is_sig_hex(s.sig_hex) {
+    return false
+  }
+  match (base_codec::hex_decode(s.key_id.slice(8, s.key_id.length())), base_codec::hex_decode(s.sig_hex)) {
+    (Some(pk), Some(sig)) => crypto::ed25519_verify(pk, payload, sig)
+    _ => false
+  }
+}
+
+/// Whether `sig` over `payload` is an approval the policy takes: in safe mode a current owner device's, its member
+/// the one the lock names for that key; outside it any valid signature (none at all too).
+fn approved(policy : SafeModePolicy, sig : Option[OwnerApprovalSig], payload : Bytes, what : String) -> Result[Unit, String] {
+  match (policy, sig) {
+    (SafeModePolicy::Locked(_), None) => Err(what + " needs an owner's approval in safe mode, and has none")
+    (SafeModePolicy::Locked(keys), Some(s)) => {
+      let mut owner : Option[OwnerKey] = None
+      for k in keys {
+        if k.key_id == s.key_id {
+          owner = Some(k)
+        }
+      }
+      match owner {
+        None => Err(what + " is signed by a key that is not a current owner device's")
+        Some(k) =>
+        if k.sub != s.signer_sub {
+          Err(what + " names " + s.signer_sub + " as its signer, but the lock says that device is " + k.sub + "'s")
+        } else if !sig_valid(payload, s) {
+          Err(what + ": the owner's signature does not match what it signs")
+        } else {
+          Ok(())
+        }
+      }
+    }
+    (SafeModePolicy::Open, Some(s)) => if sig_valid(payload, s) { Ok(()) } else { Err(what + ": the signature does not match what it signs") }
+    (SafeModePolicy::Open, None) => Ok(())
+  }
+}
+
+/// What an entry says against its own manifest: its hash and content, its tier and its grants. An entry a newer host
+/// approved of a plugin contributing points this build does not know is read for what this build knows: those points'
+/// grants are passed over (`grants_within`) and grant nothing here, the surfaces beside them load and run as any other.
+pub fn entry_static(ws : String, e : InstalledPlugin) -> Result[proto::Manifest, String] {
+  if !is_workspace_id(ws) {
+    return Err("not a workspace id")
+  }
+  if sha256_text(e.manifest_json) != e.manifest_sha256 {
+    return Err(e.id + ": the manifest does not hash to manifest_sha256")
+  }
+  let m = match proto::parse_manifest(e.manifest_json) {
+    Ok(m) => m
+    Err(xs) => return Err(e.id + ": the manifest is refused: " + issues_text(xs))
+  }
+  if m.id != e.id || m.version != e.version || m.wasm.sha256 != e.wasm_sha256 {
+    return Err(e.id + ": the entry disagrees with its manifest (id, version or module hash)")
+  }
+  // (a newer host that knows a point this build does not (`unknown_points`) may say a higher tier for what that point
+  // asks; never a lower one than what this build reads)
+  let (mine, said) = (proto::tier_rank(proto::classify_tier(m)), proto::tier_rank(e.tier))
+  if said != mine && !(m.unknown_points.length() > 0 && said > mine) {
+    return Err(e.id + ": the entry's tier is not the manifest's")
+  }
+  match proto::grants_within(m, e.granted_caps) {
+    Ok(_) => ()
+    Err(why) => return Err(e.id + ": " + why)
+  }
+  if has_nul(e.granted_caps) {
+    return Err(e.id + ": granted_caps holds a NUL")
+  }
+  Ok(m)
+}
+
+/// The entry's own approval, against the owners the lock has now.
+pub fn entry_approval(ws : String, e : InstalledPlugin, policy : SafeModePolicy) -> Result[Unit, String] {
+  approved(policy, e.approval_sig, entry_payload(ws, e), e.id + "'s install")
+}
+
+pub fn entry_state(ws : String, e : InstalledPlugin, policy : SafeModePolicy) -> EntryState {
+  match entry_static(ws, e) {
+    Err(why) => EntryState::Invalid(why)
+    Ok(_) =>
+    match entry_approval(ws, e, policy) {
+      Ok(_) => EntryState::Ready
+      Err(why) => EntryState::NeedsReapproval(why)
+    }
+  }
+}
+
+pub fn entry_state_name(s : EntryState) -> String {
+  match s {
+    EntryState::Ready => "ready"
+    EntryState::NeedsReapproval(_) => "needs_reapproval"
+    EntryState::Invalid(_) => "invalid"
+  }
+}
+
+/// What an entry says checked against the module's bytes, its approval aside: `entry_static`, then the module itself
+/// (size, SHA-256, `audit_wasm`). What a station checks before it keeps a pulled module.
+pub fn entry_module(ws : String, e : InstalledPlugin, wasm : Bytes) -> Result[proto::Manifest, String] {
+  let m = entry_static(ws, e)?
+  if wasm.length() > MAX_WASM_BYTES {
+    return Err(e.id + ": the module is larger than 4 MiB")
+  }
+  if wasm.length().to_int64() != e.wasm_size {
+    return Err(e.id + ": the module is not wasm_size bytes")
+  }
+  let sha = crypto::sha256_hex(wasm)
+  if sha != e.wasm_sha256 {
+    return Err(e.id + ": the module does not hash to wasm_sha256")
+  }
+  let audit = proto::audit_wasm(m, wasm, sha)
+  if !audit.ok {
+    return Err(e.id + ": the module is refused: " + issues_text(audit.issues))
+  }
+  Ok(m)
+}
+
+/// The one check before a module loads: `entry_approval` as the lock says now, then `entry_module`.
+pub fn verify_install(ws : String, e : InstalledPlugin, wasm : Bytes, policy : SafeModePolicy) -> Result[proto::Manifest, String] {
+  let _ = entry_static(ws, e)?
+  entry_approval(ws, e, policy)?
+  entry_module(ws, e, wasm)
+}
+
+/// What a station checks of a copy it is offered before it asks for any module: in safe mode, a current owner
+/// device's signature over its head; outside it, a head signature present must be valid. Entries are checked one by
+/// one as they load (`entry_state`), so one gone stale never stops the rest.
+pub fn verify_registry(reg : PluginRegistry, policy : SafeModePolicy) -> Result[Unit, String] {
+  approved(policy, reg.head_sig, registry_head_payload(reg), "the registry")
+}

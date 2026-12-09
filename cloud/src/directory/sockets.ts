@@ -668,7 +668,11 @@ export class DirectorySockets {
       // Refused when it does not follow: the station hears the cloud's head in the state frame and asks again. `keep`:
       // what the station keeps of the lock that the cloud's chain parted from (its head an entry that lost), kept by
       // the fork choice (a station from before says none, and is answered as before).
-      await this.#host.appendLockInternal(workspace, body.entries, body.keep === true).catch(() => this.sendState(station));
+      // (a `moved` it will not take, `handover_disabled`: answered with nothing, since its head said again would only have
+      // the station put the same entries once more, for ever)
+      await this.#host.appendLockInternal(workspace, body.entries, body.keep === true).catch((error) => {
+        if (!(error instanceof Error && error.message === "handover_disabled")) this.sendState(station);
+      });
     } else if (body.type === "person_lock.get") {
       const valid = this.authorizePersonLockAsks(station, message);
       if (valid.length === 0) return;

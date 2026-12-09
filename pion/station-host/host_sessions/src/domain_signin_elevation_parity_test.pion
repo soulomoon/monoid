@@ -1,0 +1,196 @@
+// Domain 1 parity tests for `station/test/signin-outcome-outbox.test.ts`,
+// `station/test/signin-save-builder.test.ts`, and `station/test/signin-save-index.test.ts`.
+
+import "base_codec"
+import "builders_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "domain(signin-outcome-outbox): reissued card queues on replacement, rolls back on outbox failure, and cross-connection WAL takeover preserves previous edit" {
+  let dir = "/tmp/sf-signin-dom-" + station_sys::random_hex(6).unwrap_or("1")
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+
+  let db1 = match sql_db::Db::create(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  co_ok(db1.exec(
+    "CREATE TABLE entries(thread INTEGER,n INTEGER,ts TEXT,kind TEXT,author_kind TEXT,author TEXT,text TEXT,card TEXT,at INTEGER,target INTEGER,PRIMARY KEY(thread,n));" +
+    "CREATE TABLE closed_cards(thread INTEGER,n INTEGER,viewer TEXT,at INTEGER,PRIMARY KEY(thread,n,viewer));" +
+    "CREATE TABLE signin_asks(id TEXT PRIMARY KEY,session TEXT,owner TEXT,status TEXT,body TEXT);" +
+    "CREATE INDEX signin_asks_by_session ON signin_asks(session,status);" +
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,10,'first','message','agent','agent','sign in','{\"type\":\"options\",\"signin\":{\"id\":\"g1\",\"site\":\"example.com\",\"reason\":\"test\"}}',50);" +
+    "INSERT INTO signin_asks VALUES('g1','agent','lin@example.test','pending','{\"id\":\"g1\",\"session\":\"agent\",\"thread\":1,\"cardTs\":\"first\",\"status\":\"pending\"}');",
+  ), "seed signin db")
+
+  // 1. Reissue rollback on card_outbox failure keeps original cardTs and leaves 0 orphan outbox rows
+  co_ok(station_store::install_card_outbox(db1), "install outbox")
+  co_ok(db1.exec("CREATE TRIGGER fail_reissue_outbox BEFORE INSERT ON card_outbox BEGIN SELECT RAISE(ABORT,'queue failed'); END;"), "fail trigger")
+  let row0 = signin_by_id(db1, "g1").unwrap_or(base_codec::json_null())
+  let reissue_fail = db1.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = tx.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,11,'replacement','message','agent','agent','sign in','{\"type\":\"options\",\"signin\":{\"id\":\"g1\"}}',60)", [])?
+    let fs = match row0 { Obj(xs) => xs; _ => [] }
+    base_codec::json_obj_set(fs, "cardTs", base_codec::json_str("replacement"))
+    let body = base_codec::json_obj(fs)
+    let _ = tx.run("UPDATE signin_asks SET body=?2 WHERE id=?1", [base_codec::json_str("g1"), base_codec::json_str(base_codec::json_stringify(body))])?
+    queue_signin_card_in_tx(tx, 60L, body, false)
+  })
+  debug_assert(reissue_fail.is_err(), "failed reissue must abort transaction")
+  debug_assert(field(signin_by_id(db1, "g1").unwrap_or(base_codec::json_null()), "cardTs") == "first", "rollback preserves original cardTs")
+  debug_assert(co_scalar_str(db1, "SELECT CAST(COUNT(*) AS TEXT) AS n FROM entries WHERE ts='replacement'", "n") == "0", "replacement entry rolled back")
+  debug_assert(co_ok(station_store::card_outcome_heads(db1, "0"), "heads").is_empty(), "zero orphan heads")
+  co_ok(db1.exec("DROP TRIGGER fail_reissue_outbox"), "drop fail trigger")
+
+  // 2. Reissue succeeds and queues state on old card + new card + subsequent transition
+  co_ok(signin_record_state(db1, 70L, signin_by_id(db1, "g1").unwrap_or(base_codec::json_null()), "person"), "queue person on first")
+  co_ok(db1.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = tx.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,11,'replacement','message','agent','agent','sign in','{\"type\":\"options\",\"signin\":{\"id\":\"g1\"}}',75)", [])?
+    let cur = signin_by_id(tx, "g1").unwrap_or(base_codec::json_null())
+    let fs = match cur { Obj(xs) => xs; _ => [] }
+    base_codec::json_obj_set(fs, "cardTs", base_codec::json_str("replacement"))
+    let body = base_codec::json_obj(fs)
+    let _ = tx.run("UPDATE signin_asks SET body=?2 WHERE id=?1", [base_codec::json_str("g1"), base_codec::json_str(base_codec::json_stringify(body))])?
+    queue_signin_card_in_tx(tx, 75L, body, false)
+  }), "reissue commit")
+  co_ok(signin_record_state(db1, 80L, signin_by_id(db1, "g1").unwrap_or(base_codec::json_null()), "left"), "queue left on replacement")
+  debug_assert(co_scalar_str(db1, "SELECT group_concat(ts || ':' || json_extract(outcome,'$.status'), ',') AS q FROM (SELECT ts, outcome FROM card_outbox ORDER BY id)", "q") == "first:person,replacement:person,replacement:left", "reissued queue order matches Node")
+  while co_ok(next_signin_card(db1, 90L, None), "drain reissued") {}
+  debug_assert(co_scalar_str(db1, "SELECT json_extract(card,'$.signin.outcome.status') AS s FROM entries WHERE thread=1 ORDER BY n DESC LIMIT 1", "s") == "left", "final replayed status is left")
+
+  // 3. Cross-connection WAL restart takeover: deny commits -> previous writer edits card -> restarted connection replays preserving previous text & card fields
+  co_ok(db1.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,201,'card2','message','agent','agent','sign in 2','{\"type\":\"options\",\"signin\":{\"id\":\"g2\",\"site\":\"example.com\",\"reason\":\"orig\"}}',201)", []), "seed card2")
+  co_ok(db1.run("INSERT INTO signin_asks VALUES('g2','agent','lin@example.test','pending','{\"id\":\"g2\",\"session\":\"agent\",\"thread\":1,\"cardTs\":\"card2\",\"status\":\"pending\"}')", []), "seed g2")
+  co_ok(signin_record_state(db1, 205L, signin_by_id(db1, "g2").unwrap_or(base_codec::json_null()), "denied", close=true), "deny g2")
+  db1.close()
+
+  // Live previous station connection appends an edit during handover and stays OPEN while restarted takes over
+  let prev_conn = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  co_ok(prev_conn.run(
+    "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(1,202,'edit',201,'agent','agent','previous station text',202,'{\"type\":\"options\",\"signin\":{\"id\":\"g2\",\"reason\":\"edited during handover\"}}')",
+    [],
+  ), "previous station edit")
+
+  // Restarted station replays queued outcome on top of previous station's edit while prev_conn is still open
+  let restarted = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(co_scalar_str(restarted, "SELECT status FROM signin_asks WHERE id='g2'", "status") == "denied", "status persisted across restart")
+  debug_assert(co_ok(station_store::card_outcome_heads(restarted, "0"), "heads after restart").length() == 1, "1 queued head after restart")
+  debug_assert(co_ok(next_signin_card(restarted, 210L, None), "replay g2"), "replayed g2")
+  debug_assert(co_ok(station_store::card_outcome_heads(restarted, "0"), "heads drained").is_empty(), "outbox drained")
+  debug_assert(co_scalar_str(restarted, "SELECT text FROM entries WHERE thread=1 ORDER BY n DESC LIMIT 1", "text") == "previous station text", "preserves previous station text")
+  let final_card = co_scalar_str(restarted, "SELECT card FROM entries WHERE thread=1 ORDER BY n DESC LIMIT 1", "card")
+  debug_assert(final_card.contains("edited during handover") && final_card.contains("\"status\":\"denied\""), "preserves previous card fields and applies denial")
+  restarted.close()
+  prev_conn.close()
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "domain(signin-save-index & builder): 5000-row same-status rowid seek and 130-row interrupted multi-batch restart resume" {
+  let dir = "/tmp/sf-signin-idx-" + station_sys::random_hex(6).unwrap_or("2")
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+
+  let db = match sql_db::Db::create(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  co_ok(db.exec(SIGNIN_ASK_FIXTURE), "create signin_asks")
+  // Seed 5000 target + 5000 other rows in a single transaction
+  co_ok(db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 0..<5000 {
+      let ns = n.to_string()
+      let _ = tx.run("INSERT INTO signin_asks (id,session,owner,status,body) VALUES (?1,'target','p','done',?2)", [base_codec::json_str("old-" + ns), base_codec::json_str("{\"id\":\"old-" + ns + "\",\"session\":\"target\",\"status\":\"done\"}")])?
+      let _ = tx.run("INSERT INTO signin_asks (id,session,owner,status,body) VALUES (?1,'other','p','done',?2)", [base_codec::json_str("other-" + ns), base_codec::json_str("{\"id\":\"other-" + ns + "\",\"session\":\"other\",\"status\":\"done\"}")])?
+    }
+    Ok(())
+  }), "seed 10000 rows")
+
+  // Install index without scanning signin_asks (observed via sql_db::Db::set_query_observer)
+  let mut install_reads = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM signin_asks") { install_reads = install_reads + rows }
+  }))
+  co_ok(install_site_signin_save_index(db), "install index")
+  db.set_query_observer(None)
+  debug_assert(install_reads == 0, "install_site_signin_save_index must scan 0 rows from signin_asks")
+  debug_assert(co_scalar_str(db, "SELECT CAST(COUNT(*) AS TEXT) AS c FROM signin_save_lookup", "c") == "0", "install leaves lookup empty")
+
+  // Seed cursor at row 4900 and step limit=2 -> observe real SQLite rows & VM steps via set_query_observer
+  let row_4900 = match db.first("SELECT rowid AS row FROM signin_asks WHERE id = 'old-4900'", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "row") { Num(v, _) => v.to_int64(); _ => panic("bad rowid") }
+    _ => panic("missing old-4900")
+  }
+  co_ok(db.run("INSERT INTO signin_save_progress VALUES ('target', 'done', ?1, 0)", [base_codec::json_int64(row_4900)]), "seed cursor")
+  let mut step_rows = 0
+  let mut step_vm = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, vm_steps : Int) -> Unit {
+    if sql.contains("FROM signin_asks") {
+      step_rows = step_rows + rows
+      step_vm = step_vm + vm_steps
+    }
+  }))
+  let step1 = match builders_core::signin_save_step(db, "target", limit=2) { Ok(d) => d; Err(_) => panic("step failed") }
+  db.set_query_observer(None)
+  debug_assert(!step1, "limit=2 on remaining 99 rows is not done")
+  debug_assert(step_rows <= 4, "resumed step must visit <= 4 rows, saw " + step_rows.to_string())
+  debug_assert(step_vm > 0 && step_vm < 500, "resumed step must seek in O(1) VM steps (not scan 5000 rows), saw " + step_vm.to_string())
+  let row_after = match db.first("SELECT row FROM signin_save_progress WHERE session = 'target'", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "row") { Num(v, _) => v.to_int64(); _ => panic("bad row") }
+    _ => panic("missing progress")
+  }
+  // Each target row is interleaved with an other row (+2 rowid per target row -> 2 target rows = +4 rowid)
+  debug_assert(row_after > row_4900 && row_after <= row_4900 + 6L, "cursor advanced by exactly 2 target rows")
+  db.close()
+
+  // Interrupted builder resume across restart on a 130-row session with persisted signin_save_pending
+  let db2 = match sql_db::Db::create(dir + "/builder.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  co_ok(db2.exec(
+    SIGNIN_ASK_FIXTURE +
+    "CREATE TABLE entries(thread INTEGER,n INTEGER,ts TEXT,kind TEXT,author_kind TEXT,author TEXT,text TEXT,card TEXT,at INTEGER,target INTEGER,PRIMARY KEY(thread,n));" +
+    "CREATE TABLE closed_cards(thread INTEGER,n INTEGER,viewer TEXT,at INTEGER,PRIMARY KEY(thread,n,viewer));" +
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,10,'c129','message','agent','s','sign in','{\"signin\":{\"id\":\"old-129\"}}',50);",
+  ), "builder schema")
+  co_ok(db2.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 0..<130 {
+      let ns = n.to_string()
+      let body = if n == 129 {
+        "{\"id\":\"old-129\",\"session\":\"s\",\"save\":\"save-129\",\"thread\":1,\"cardTs\":\"c129\",\"status\":\"done\"}"
+      } else {
+        "{\"id\":\"old-" + ns + "\",\"session\":\"s\",\"save\":\"save-" + ns + "\",\"status\":\"done\"}"
+      }
+      let _ = tx.run("INSERT INTO signin_asks VALUES (?1,'s','p','done',?2)", [base_codec::json_str("old-" + ns), base_codec::json_str(body)])?
+    }
+    Ok(())
+  }), "seed 130 rows")
+  co_ok(install_site_signin_save_index(db2), "install builder index")
+  // Partial batch before simulated interruption
+  debug_assert(match builders_core::signin_save_step(db2, "s", limit=2) { Ok(false) => true; _ => false }, "partial step before crash")
+  co_ok(db2.exec("INSERT INTO signin_save_pending VALUES('s','save-129','granted')"), "persist pending save")
+  db2.close()
+
+  // Reopen after simulated worker exit / restart and resume to completion
+  let db3 = match sql_db::Db::attach(dir + "/builder.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut steps = 0
+  let mut done = false
+  while !done && steps < 20 {
+    steps += 1
+    match builders_core::signin_save_step(db3, "s", limit=16) {
+      Ok(d) => done = d
+      Err(_) => panic("resume step failed")
+    }
+  }
+  debug_assert(done, "resumed builder completed")
+  let found = co_ok(signin_save_lookup(db3, "s", "save-129"), "lookup old-129")
+  debug_assert(text_column(found.unwrap_or(Map::new()), "id") == "old-129", "found old-129 after resumed build")
+  let args = [base_codec::json_str("s"), base_codec::json_str("save-129"), base_codec::json_str("granted")]
+  co_ok(apply_pending_signin_save(db3, 300L, args, found), "apply pending save")
+  debug_assert(co_scalar_str(db3, "SELECT CAST(COUNT(*) AS TEXT) AS c FROM signin_save_pending", "c") == "0", "pending cleared")
+  debug_assert(co_ok(next_signin_card(db3, 301L, None), "replay card"), "card replayed")
+  debug_assert(co_scalar_str(db3, "SELECT json_extract(card,'$.signin.outcome.kept') AS k FROM entries WHERE kind='edit'", "k") == "granted", "kept=granted written")
+  db3.close()
+  let _ = station_sys::unlink(dir + "/builder.db")
+  let _ = station_sys::unlink(dir + "/builder.db-wal")
+  let _ = station_sys::unlink(dir + "/builder.db-shm")
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}

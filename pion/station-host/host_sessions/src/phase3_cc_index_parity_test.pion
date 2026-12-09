@@ -1,0 +1,680 @@
+import "base_codec"
+import "builders_core"
+import "builders_requested"
+import "host_native"
+import "readops_core"
+import "readops_views"
+import "sql_db"
+import "station_store"
+
+fn p3_cc_open_db(dir : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("Db::create failed: " + e.message)
+  }
+  let _ = db.exec("PRAGMA synchronous = OFF;")
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema failed: " + e.message)
+  }
+  db
+}
+
+fn p3_cc_add_session(db : sql_db::Db, key : String) -> Unit {
+  p3_run(
+    db,
+    "INSERT OR IGNORE INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES(?1,'chat',?1,'claude','p','/w',?2,'ws1',1,1)",
+    [base_codec::json_str(key), base_codec::json_str("tok-" + key)],
+    "insert session " + key,
+  )
+}
+
+fn p3_cc_finish(cc : builders_requested::Cc, db : sql_db::Db, session : String, limit : Int = 4) -> Unit {
+  let mut ok = false
+  for _ in 0..<1000 {
+    match cc.step(db, session, existing=false, limit=limit) {
+      Ok(true) => { ok = true; break }
+      Ok(false) => ()
+      Err(e) => panic("Cc::step(" + session + ") failed: " + p3_step_err_msg(e))
+    }
+  }
+  debug_assert(ok, "Cc::step did not finish for " + session)
+  match builders_requested::cc_ready(db, base_codec::json_str(session)) {
+    Ok(true) => ()
+    Ok(false) => panic("cc_ready false after Cc::step done for " + session)
+    Err(e) => panic("cc_ready err: " + p3_step_err_msg(e))
+  }
+}
+
+fn p3_cc_open_thread(db : sql_db::Db, surface : String, ch : String, ts : String, created_at : Int64 = 1L) -> Int64 {
+  match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES(?1,?2,?3,?4) RETURNING id", [base_codec::json_str(surface), base_codec::json_str(ch), base_codec::json_str(ts), sql_db::int64_to_json(created_at)]) {
+    Ok(Some(r)) => aaa_int_col(r, "id")
+    Ok(None) => panic("open thread returned None")
+    Err(e) => panic("open thread failed: " + e.message)
+  }
+}
+
+fn p3_cc_put(db : sql_db::Db, thread : Int64, n : Int, at : base_codec::Json, kind : String = "message") -> Unit {
+  p3_run(
+    db,
+    "INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(?1,?2,?3,'person','viewer',?4)",
+    [sql_db::int64_to_json(thread), base_codec::json_int(n), base_codec::json_str(kind), at],
+    "insert entry",
+  )
+}
+
+fn p3_cc_rows_ids(db : sql_db::Db, session : String, limit : Int = 20) -> Array[Int64] {
+  let rs = match db.all("SELECT thread FROM cc_session_rows INDEXED BY cc_session_order WHERE session=?1 AND surface != 'chat' ORDER BY last_at DESC, created_at DESC, thread DESC LIMIT ?2", [base_codec::json_str(session), base_codec::json_int(limit)]) {
+    Ok(xs) => xs
+    Err(e) => panic("cc_session_rows query failed: " + e.message)
+  }
+  let out : Array[Int64] = []
+  for r in rs { out.push(aaa_int_col(r, "thread")) }
+  out
+}
+
+// Node `CC_THREADS_SQL` ground truth: unique destinations with winning connect by smallest session.
+let P3_CC_GROUND_TRUTH_SQL : String =
+"SELECT t.id, o.connect FROM threads t JOIN (SELECT m.thread, m.connect, ROW_NUMBER() OVER (PARTITION BY m.thread ORDER BY m.session) AS rn FROM thread_sessions m JOIN thread_sessions h ON h.session = m.session WHERE h.thread = ?1) o ON o.thread = t.id AND o.rn = 1 WHERE t.surface != 'chat' ORDER BY (SELECT e.at FROM entries e WHERE e.thread = t.id ORDER BY e.n DESC LIMIT 1) DESC, t.created_at DESC, t.id DESC LIMIT 20"
+
+// Calls real production `readops_views::thread_of` (which executes `cc_threads` in-process) and
+// resolves each returned cc thread's winning `connect` from the candidates JSON that `cc_threads`
+// actually passed to `CC_INDEXED_THREADS_SQL`.
+fn p3_thread_cc_via_readops(db : sql_db::Db, data : String, home : Int64) -> Result[Array[(Int64, String)], String] {
+  let viewer = base_codec::json_obj([
+    ("email", base_codec::json_str("v@example.com")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("home", base_codec::json_bool(true)),
+  ])
+  let ask = base_codec::json_obj([("args", base_codec::json_obj([("viewer", viewer), ("id", base_codec::json_str(home.to_string()))]))])
+  let captured_cands : Array[String] = []
+  db.set_query_observer(
+    Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+      if sql == readops_core::CC_INDEXED_THREADS_SQL && params.length() > 0 {
+        match params[0] {
+          base_codec::Json::Str(s) => captured_cands.push(s)
+          _ => ()
+        }
+      }
+    }),
+  )
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let res = readops_views::thread_of(db, builders_core::ShellClient::new(), data, "/", ask)
+  host_native::release_shell()
+  db.set_query_observer(None)
+  match res {
+    Err(e) => Err(readops_core::read_error_message(e))
+    Ok(v) => {
+      let sess_by_tid : Map[String, String] = Map::new()
+      if captured_cands.length() > 0 {
+        match base_codec::json_parse(captured_cands[0]) {
+          Ok(Arr(pairs)) => {
+            for p in pairs {
+              match p {
+                Arr(xs) if xs.length() == 2 => {
+                  let tk = match xs[0] { Str(s) => s; Num(d, _) => d.to_int64().to_string(); _ => "" }
+                  let sk = match xs[1] { Str(s) => s; _ => "" }
+                  if tk != "" && !sess_by_tid.contains(tk) { sess_by_tid.set(tk, sk) }
+                }
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      let out : Array[(Int64, String)] = []
+      match base_codec::json_get(v, "cc") {
+        Some(Arr(items)) => {
+          for it in items {
+            let tid = match base_codec::json_get(it, "thread") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+            let conn = match sess_by_tid.get(tid.to_string()) {
+              Some(sess) => match db.first("SELECT connect FROM thread_sessions WHERE thread=?1 AND session=?2 LIMIT 1", [sql_db::int64_to_json(tid), base_codec::json_str(sess)]) {
+                Ok(Some(r)) => text_column(r, "connect")
+                _ => ""
+              }
+              None => ""
+            }
+            out.push((tid, conn))
+          }
+        }
+        _ => ()
+      }
+      Ok(out)
+    }
+  }
+}
+
+fn p3_thread_cc_ok(db : sql_db::Db, data : String, home : Int64) -> Array[(Int64, String)] {
+  match p3_thread_cc_via_readops(db, data, home) {
+    Ok(xs) => xs
+    Err(e) => panic("p3_thread_cc_via_readops failed: " + e)
+  }
+}
+
+fn p3_truth_cc_pairs(db : sql_db::Db, home : Int64) -> Array[(Int64, String)] {
+  let rows = match db.all(P3_CC_GROUND_TRUTH_SQL, [sql_db::int64_to_json(home)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let out : Array[(Int64, String)] = []
+  for r in rows { out.push((aaa_int_col(r, "id"), text_column(r, "connect"))) }
+  out
+}
+
+fn p3_assert_pairs_eq(got : Array[(Int64, String)], exp : Array[(Int64, String)], label : String) -> Unit {
+  debug_assert(got.length() == exp.length(), label + ": len " + got.length().to_string() + " != " + exp.length().to_string())
+  for i in 0..<exp.length() {
+    debug_assert(got[i].0 == exp[i].0 && got[i].1 == exp[i].1, label + "[" + i.to_string() + "]: (" + got[i].0.to_string() + "," + got[i].1 + ") != (" + exp[i].0.to_string() + "," + exp[i].1 + ")")
+  }
+}
+
+test "parity(cc-thread-index): batch prep, shared dispatch, finite boundary, multi-session merge, non-int times, recursive rowid/oid fuzz, EXPLAIN, incompatible version, and two-connection snapshot" {
+  // 1. Seed data BEFORE install_cc_index; batch prep stays current across older writes behind cursor and after boundary
+  let d1 = p3_dir("cc-idx-1")
+  let db1 = p3_cc_open_db(d1)
+  p3_cc_add_session(db1, "agent")
+  let ids1 : Array[Int64] = []
+  for i in 0..<12 {
+    let tid = p3_cc_open_thread(db1, "slack:one", "C", "target-" + i.to_string())
+    p3_run(db1, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'agent','slack',1)", [sql_db::int64_to_json(tid)], "join")
+    p3_cc_put(db1, tid, 1, base_codec::json_int(i + 1))
+    ids1.push(tid)
+  }
+  debug_assert(station_store::install_cc_index(db1).is_ok(), "install_cc_index 1")
+  let cc1 = builders_requested::Cc::new()
+  match cc1.step(db1, "agent", existing=false, limit=3) {
+    Ok(false) => ()
+    Ok(true) => panic("expected partial batch on 12 rows with limit=3")
+    Err(e) => panic("step 1 failed: " + p3_step_err_msg(e))
+  }
+  debug_assert(builders_requested::cc_ready(db1, base_codec::json_str("agent")).unwrap_or(true) == false, "not ready mid-scan")
+  p3_cc_put(db1, ids1[0], 2, base_codec::json_int(100))
+  let added = p3_cc_open_thread(db1, "slack:one", "C", "added")
+  p3_run(db1, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'agent','slack',1)", [sql_db::int64_to_json(added)], "join added")
+  p3_cc_put(db1, added, 1, base_codec::json_int(200))
+  p3_cc_finish(cc1, db1, "agent", limit=3)
+  let top3 = p3_cc_rows_ids(db1, "agent", limit=3)
+  debug_assert(top3.length() == 3 && top3[0] == added && top3[1] == ids1[0] && top3[2] == ids1[11], "batch prep order")
+  debug_assert(builders_requested::cc_ready(db1, base_codec::json_str("another")).unwrap_or(true) == false, "untracked session not ready")
+  db1.close()
+  p3_cleanup(d1)
+
+  // 2. Shared destination changed during distribution, finite 4-step boundary, 40-session bounded dispatch(3), retired cleanup, and empty after removal
+  let d2 = p3_dir("cc-idx-2")
+  let db2 = p3_cc_open_db(d2)
+  let home2 = p3_cc_open_thread(db2, "chat", "CHAT", "home2")
+  let shared = p3_cc_open_thread(db2, "slack:one", "C", "shared")
+  let other = p3_cc_open_thread(db2, "slack:one", "C", "other")
+  for s in ["a", "b", "c", "retired"] {
+    p3_cc_add_session(db2, s)
+    p3_run(db2, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'slack',1),(?3,?2,'slack',1)", [sql_db::int64_to_json(shared), base_codec::json_str(s), sql_db::int64_to_json(other)], "join shared")
+  }
+  p3_run(db2, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'a','chat',1)", [sql_db::int64_to_json(home2)], "join home2")
+  p3_cc_put(db2, shared, 1, base_codec::json_int(10))
+  p3_cc_put(db2, other, 1, base_codec::json_int(20))
+  debug_assert(station_store::install_cc_index(db2).is_ok(), "install_cc_index 2")
+  let cc2 = builders_requested::Cc::new()
+  for s in ["a", "b", "c", "retired"] { p3_cc_finish(cc2, db2, s) }
+  p3_run(db2, "DELETE FROM thread_sessions WHERE session='retired'", [], "delete retired")
+  debug_assert(p3_count(db2, "SELECT COUNT(*) AS n FROM cc_session_rows WHERE session='retired'") == 0L, "retired rows cleared")
+  debug_assert(p3_count(db2, "SELECT COUNT(*) AS n FROM cc_session_dirty WHERE session='retired'") == 0L, "retired dirty cleared")
+  p3_cc_put(db2, shared, 2, base_codec::json_int(30))
+  p3_cc_put(db2, shared, 3, base_codec::json_int(40))
+  debug_assert(p3_count(db2, "SELECT COUNT(*) AS n FROM cc_order_dispatch") == 1L, "single dispatch row")
+  debug_assert(p3_count(db2, "SELECT COUNT(*) AS n FROM cc_session_dirty") == 0L, "0 dirty before dispatch step")
+  debug_assert(builders_requested::cc_ready(db2, base_codec::json_str("a")).unwrap_or(true) == false, "a dirty during dispatch")
+  // Finish shared's dispatch before testing growing's isolated finite boundary
+  p3_cc_put(db2, shared, 4, base_codec::json_int(50))
+  p3_cc_add_session(db2, "0")
+  p3_run(db2, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'0','slack',1)", [sql_db::int64_to_json(shared)], "join 0")
+  for s in ["0", "a", "b", "c"] {
+    p3_cc_finish(cc2, db2, s, limit=1)
+    let top = p3_cc_rows_ids(db2, s, limit=1)
+    debug_assert(top.length() == 1 && top[0] == shared, "shared top for " + s)
+  }
+  debug_assert(p3_count(db2, "SELECT COUNT(*) AS n FROM cc_order_dispatch") == 0L, "dispatch empty before growing")
+  // Finite boundary: newly joined sessions during an in-progress distribution cannot extend it forever (drains within 4 steps)
+  let growing = p3_cc_open_thread(db2, "slack:one", "C", "growing")
+  for s in ["ga", "gb"] {
+    p3_cc_add_session(db2, s)
+    p3_run(db2, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'slack',1)", [sql_db::int64_to_json(growing), base_codec::json_str(s)], "join growing base")
+  }
+  p3_cc_put(db2, growing, 1, base_codec::json_int(10))
+  for s in ["ga", "gb"] { p3_cc_finish(cc2, db2, s) }
+  p3_cc_put(db2, growing, 2, base_codec::json_int(20))
+  // First step with limit=1 starts dispatch on growing (ga..gb); dispatch still pending
+  match cc2.step(db2, "ga", existing=false, limit=1) {
+    Ok(_) => ()
+    Err(e) => panic("growing dispatch step 0 failed: " + p3_step_err_msg(e))
+  }
+  let mut dispatch_drained = false
+  for n in 0..<4 {
+    let zs = "gz" + n.to_string()
+    p3_cc_add_session(db2, zs)
+    p3_run(db2, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'slack',1)", [sql_db::int64_to_json(growing), base_codec::json_str(zs)], "join growing late")
+    match cc2.step(db2, zs, existing=false, limit=1) {
+      Ok(_) => ()
+      Err(e) => panic("growing scan step failed: " + p3_step_err_msg(e))
+    }
+    match cc2.step(db2, "ga", existing=false, limit=1) {
+      Ok(_) => ()
+      Err(e) => panic("growing dispatch step failed: " + p3_step_err_msg(e))
+    }
+    if p3_count(db2, "SELECT COUNT(*) AS n FROM cc_order_dispatch WHERE thread=?1", [sql_db::int64_to_json(growing)]) == 0L {
+      dispatch_drained = true
+      break
+    }
+  }
+  debug_assert(dispatch_drained, "in-progress distribution must finish within 4 steps despite newly joined sessions")
+  for s in ["ga", "gb", "gz0"] {
+    p3_cc_finish(cc2, db2, s, limit=1)
+    let top = p3_cc_rows_ids(db2, s, limit=1)
+    debug_assert(top.length() == 1 && top[0] == growing, "growing top for " + s)
+  }
+  // 40-session shared destination: 2 writes queue 1 dispatch & 0 dirty; stepping limit=3 dirties exactly 3 sessions
+  let many_t = p3_cc_open_thread(db2, "slack:one", "C", "many-40")
+  for n in 0..<40 {
+    let sk = "m-" + (if n < 10 { "0" + n.to_string() } else { n.to_string() })
+    p3_cc_add_session(db2, sk)
+    p3_run(db2, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'slack',1)", [sql_db::int64_to_json(many_t), base_codec::json_str(sk)], "join many")
+  }
+  p3_cc_put(db2, many_t, 1, base_codec::json_int(1))
+  for n in 0..<40 {
+    let sk = "m-" + (if n < 10 { "0" + n.to_string() } else { n.to_string() })
+    p3_cc_finish(cc2, db2, sk)
+  }
+  p3_cc_put(db2, many_t, 2, base_codec::json_int(2))
+  p3_cc_put(db2, many_t, 3, base_codec::json_int(3))
+  debug_assert(p3_count(db2, "SELECT COUNT(*) AS n FROM cc_order_dispatch WHERE thread=?1", [sql_db::int64_to_json(many_t)]) == 1L, "many: 1 dispatch")
+  debug_assert(p3_count(db2, "SELECT COUNT(*) AS n FROM cc_session_dirty WHERE thread=?1", [sql_db::int64_to_json(many_t)]) == 0L, "many: 0 dirty before dispatch")
+  match cc2.step(db2, "m-39", existing=false, limit=3) {
+    Ok(false) => ()
+    Ok(true) => panic("m-39 should not be done after 3 of 40 dispatched")
+    Err(e) => panic("many step failed: " + p3_step_err_msg(e))
+  }
+  debug_assert(p3_count(db2, "SELECT COUNT(*) AS n FROM cc_session_dirty WHERE thread=?1", [sql_db::int64_to_json(many_t)]) == 3L, "many: exactly 3 dirty after limit=3")
+  // Surface change + membership deletion -> production thread_of returns empty cc []
+  p3_run(db2, "UPDATE entries SET at=99 WHERE thread=?1 AND n=1", [sql_db::int64_to_json(other)], "update entry at")
+  debug_assert(builders_requested::cc_ready(db2, base_codec::json_str("a")).unwrap_or(true) == false, "entry update marks dirty")
+  p3_cc_finish(cc2, db2, "a")
+  debug_assert(p3_cc_rows_ids(db2, "a", limit=2)[0] == other, "other now first")
+  p3_run(db2, "UPDATE threads SET surface='chat' WHERE id=?1", [sql_db::int64_to_json(other)], "surface->chat")
+  p3_run(db2, "DELETE FROM thread_sessions WHERE thread=?1 AND session='a'", [sql_db::int64_to_json(shared)], "remove shared membership")
+  p3_cc_finish(cc2, db2, "a")
+  debug_assert(p3_cc_rows_ids(db2, "a", limit=20).length() == 0, "cc_session_rows empty after surface+delete")
+  debug_assert(p3_thread_cc_ok(db2, d2, home2).length() == 0, "production thread_of cc empty after removal")
+  db2.close()
+  p3_cleanup(d2)
+
+  // 3. Multi-session merge via real production readops_views::thread_of (35->20, CC_SESSIONS_PENDING, non-int times, 70-thread Unicode fuzz)
+  let d3 = p3_dir("cc-idx-3")
+  let db3 = p3_cc_open_db(d3)
+  debug_assert(station_store::install_cc_index(db3).is_ok(), "install_cc_index 3")
+  p3_cc_add_session(db3, "a")
+  p3_cc_add_session(db3, "b")
+  let home3 = p3_cc_open_thread(db3, "chat", "CHAT", "multi")
+  p3_run(db3, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'b','chat',1),(?1,'a','chat',1)", [sql_db::int64_to_json(home3)], "join home")
+  for n in 0..<35 {
+    let tid = p3_cc_open_thread(db3, "slack:one", "C", "target-" + n.to_string())
+    if n % 3 != 0 { p3_run(db3, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'b','b-slack',1)", [sql_db::int64_to_json(tid)], "join b") }
+    if n % 3 != 1 { p3_run(db3, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'a','a-slack',1)", [sql_db::int64_to_json(tid)], "join a") }
+    p3_cc_put(db3, tid, 1, base_codec::json_int(n % 7))
+  }
+  let cc3 = builders_requested::Cc::new()
+  p3_cc_finish(cc3, db3, "a")
+  match p3_thread_cc_via_readops(db3, d3, home3) {
+    Err(m) => debug_assert(m.contains(readops_views::CC_SESSIONS_PENDING) && m.contains("\"b\""), "expected pending b, got: " + m)
+    Ok(_) => panic("must refuse when session b is unprepared")
+  }
+  p3_cc_finish(cc3, db3, "b")
+  let merged3 = p3_thread_cc_ok(db3, d3, home3)
+  let truth3 = p3_truth_cc_pairs(db3, home3)
+  debug_assert(merged3.length() == 20, "exact 20 destinations")
+  p3_assert_pairs_eq(merged3, truth3, "multi-session merge via production thread_of")
+
+  // Non-integer entry times (1, 5.5, "old", null) through production thread_of
+  p3_cc_add_session(db3, "nt-a")
+  p3_cc_add_session(db3, "nt-b")
+  let home_nt = p3_cc_open_thread(db3, "chat", "CHAT", "old-times")
+  p3_run(db3, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'nt-a','chat',1),(?1,'nt-b','chat',1)", [sql_db::int64_to_json(home_nt)], "join nt")
+  let nt_vals : Array[Option[base_codec::Json]] = [Some(base_codec::json_int(1)), Some(base_codec::Json::Num(5.5, "5.5")), Some(base_codec::json_str("old")), None]
+  for i in 0..<nt_vals.length() {
+    let tid = p3_cc_open_thread(db3, "slack:one", "C", "old-" + i.to_string())
+    let s = if i % 2 == 1 { "nt-a" } else { "nt-b" }
+    p3_run(db3, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'slack',1)", [sql_db::int64_to_json(tid), base_codec::json_str(s)], "join nt dest")
+    match nt_vals[i] { Some(v) => p3_cc_put(db3, tid, 1, v); None => () }
+  }
+  p3_cc_finish(cc3, db3, "nt-a")
+  p3_cc_finish(cc3, db3, "nt-b")
+  p3_assert_pairs_eq(p3_thread_cc_ok(db3, d3, home_nt), p3_truth_cc_pairs(db3, home_nt), "non-int entry times via production thread_of")
+
+  // Overlapping memberships fuzz (6 Unicode/special names x 70 threads) through production thread_of
+  let fuzz_sessions = ["z", "agent a", "a/1", "甲", "β", "a\"b"]
+  let home_ov = p3_cc_open_thread(db3, "chat", "CHAT", "overlap")
+  for s in fuzz_sessions {
+    p3_cc_add_session(db3, s)
+    p3_run(db3, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'chat',1)", [sql_db::int64_to_json(home_ov), base_codec::json_str(s)], "join ov home")
+  }
+  let mut ov_rng : Int64 = 42L
+  let ov_next = fn() -> Int64 {
+    ov_rng = (ov_rng * 1664525L + 1013904223L) & 0xFFFFFFFFL
+    ov_rng
+  }
+  for n in 0..<70 {
+    let surf = if n % 9 != 0 { "slack:one" } else { "chat" }
+    let tid = p3_cc_open_thread(db3, surf, "C", "overlap-" + n.to_string())
+    for s in fuzz_sessions {
+      if (ov_next() & 3L) != 0L {
+        p3_run(db3, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,1)", [sql_db::int64_to_json(tid), base_codec::json_str(s), base_codec::json_str("connect-" + s)], "join ov")
+      }
+    }
+    if n % 11 != 0 { p3_cc_put(db3, tid, 1, sql_db::int64_to_json(ov_next() % 8L)) }
+  }
+  for s in fuzz_sessions { p3_cc_finish(cc3, db3, s) }
+  p3_assert_pairs_eq(p3_thread_cc_ok(db3, d3, home_ov), p3_truth_cc_pairs(db3, home_ov), "overlapping memberships fuzz via production thread_of")
+  db3.close()
+  p3_cleanup(d3)
+
+  // 4. recursive_triggers OFF/ON x rowid/_rowid_/oid replacements + transaction ROLLBACK (seeded before install_cc_index)
+  for recursive in [false, true] {
+    for alias in ["rowid", "_rowid_", "oid"] {
+      let d4 = p3_dir("cc-alias-" + alias)
+      let db4 = p3_cc_open_db(d4)
+      p3_exec(db4, if recursive { "PRAGMA recursive_triggers=ON;" } else { "PRAGMA recursive_triggers=OFF;" }, "pragma rec")
+      p3_cc_add_session(db4, "agent")
+      let home = p3_cc_open_thread(db4, "chat", "CHAT", "home")
+      p3_run(db4, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'agent','chat',1)", [sql_db::int64_to_json(home)], "join home")
+      let tids : Array[Int64] = []
+      for n in 0..<6 {
+        let id = p3_cc_open_thread(db4, "slack:one", "C", "target-" + n.to_string())
+        p3_run(db4, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'agent','slack',1)", [sql_db::int64_to_json(id)], "join t")
+        p3_cc_put(db4, id, 1, base_codec::json_int(n + 1))
+        tids.push(id)
+      }
+      debug_assert(station_store::install_cc_index(db4).is_ok(), "install_cc_index alias")
+      let cc4 = builders_requested::Cc::new()
+      let check_match = fn(step_lbl : String) -> Unit {
+        p3_cc_finish(cc4, db4, "agent")
+        p3_assert_pairs_eq(p3_thread_cc_ok(db4, d4, home), p3_truth_cc_pairs(db4, home), step_lbl)
+      }
+      check_match("initial")
+      let rb = db4.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("UPDATE entries SET at=1000 WHERE thread=?1 AND n=1", [sql_db::int64_to_json(tids[0])])?
+        debug_assert(builders_requested::cc_ready(t, base_codec::json_str("agent")).unwrap_or(true) == false, "dirty inside tx")
+        Err(sql_db::SqlError::{ code: -1, message: "force rollback" })
+      })
+      debug_assert(rb.is_err(), "tx rolled back")
+      debug_assert(builders_requested::cc_ready(db4, base_codec::json_str("agent")).unwrap_or(false), "ready after rollback")
+      let m_row = match db4.first("SELECT rowid FROM thread_sessions WHERE thread=?1 AND session='agent'", [sql_db::int64_to_json(tids[0])]) { Ok(Some(r)) => aaa_int_col(r, "rowid"); _ => panic("m_row") }
+      p3_run(db4, "INSERT OR REPLACE INTO thread_sessions(" + alias + ",thread,session,connect,joined_at) VALUES(?1,?2,'another','slack',1)", [sql_db::int64_to_json(m_row), sql_db::int64_to_json(tids[1])], "replace ts")
+      check_match("replace ts")
+      let e_row = match db4.first("SELECT rowid FROM entries WHERE thread=?1 AND n=1", [sql_db::int64_to_json(tids[2])]) { Ok(Some(r)) => aaa_int_col(r, "rowid"); _ => panic("e_row") }
+      p3_run(db4, "INSERT OR REPLACE INTO entries(" + alias + ",thread,n,kind,author_kind,author,at) VALUES(?1,?2,2,'message','person','viewer',100)", [sql_db::int64_to_json(e_row), sql_db::int64_to_json(tids[3])], "replace entries")
+      check_match("replace entries")
+      let dm_row = match db4.first("SELECT rowid FROM thread_sessions WHERE thread=?1 AND session='agent'", [sql_db::int64_to_json(tids[3])]) { Ok(Some(r)) => aaa_int_col(r, "rowid"); _ => panic("dm_row") }
+      p3_run(db4, "UPDATE OR REPLACE thread_sessions SET " + alias + "=?1 WHERE thread=?2 AND session='agent'", [sql_db::int64_to_json(dm_row), sql_db::int64_to_json(tids[2])], "update replace ts")
+      check_match("update replace ts")
+      let de_row = match db4.first("SELECT rowid FROM entries WHERE thread=?1 AND n=1", [sql_db::int64_to_json(tids[4])]) { Ok(Some(r)) => aaa_int_col(r, "rowid"); _ => panic("de_row") }
+      p3_run(db4, "UPDATE OR REPLACE entries SET " + alias + "=?1 WHERE thread=?2 AND n=1", [sql_db::int64_to_json(de_row), sql_db::int64_to_json(tids[5])], "update replace entries")
+      check_match("update replace entries")
+      p3_run(db4, "UPDATE threads SET surface='chat' WHERE id=?1", [sql_db::int64_to_json(tids[4])], "surface chat")
+      check_match("surface chat")
+      p3_run(db4, "INSERT OR REPLACE INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:one','C','target-5',200)", [], "replace threads")
+      check_match("replace threads")
+      db4.close()
+      p3_cleanup(d4)
+    }
+  }
+
+  // 5. Short session finishes while long session prepares, EXPLAIN QUERY PLAN, two-connection write during prep + snapshot, incompatible version
+  let d5 = p3_dir("cc-idx-5")
+  let db5 = p3_cc_open_db(d5)
+  p3_cc_add_session(db5, "long")
+  p3_cc_add_session(db5, "short")
+  p3_cc_add_session(db5, "midconn")
+  debug_assert(station_store::install_cc_index(db5).is_ok(), "install_cc_index 5")
+  for n in 0..<30 {
+    let id = p3_cc_open_thread(db5, "slack:one", "C", "long-" + n.to_string())
+    p3_run(db5, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'long','slack',1)", [sql_db::int64_to_json(id)], "join long")
+    p3_cc_put(db5, id, 1, base_codec::json_int(n))
+  }
+  let short_id = p3_cc_open_thread(db5, "slack:one", "C", "short")
+  p3_run(db5, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'short','slack',1)", [sql_db::int64_to_json(short_id)], "join short")
+  p3_cc_put(db5, short_id, 1, base_codec::json_int(100))
+  let cc5 = builders_requested::Cc::new()
+  let mut short_done = false
+  for _ in 0..<6 {
+    if short_done { break }
+    match cc5.step(db5, "long", existing=false, limit=2) {
+      Ok(_) => ()
+      Err(e) => panic("long step failed: " + p3_step_err_msg(e))
+    }
+    match cc5.step(db5, "short", existing=false, limit=2) { Ok(d) => { short_done = d }; Err(e) => panic(p3_step_err_msg(e)) }
+  }
+  debug_assert(short_done, "short session finished")
+  debug_assert(builders_requested::cc_ready(db5, base_codec::json_str("long")).unwrap_or(true) == false, "long still preparing")
+  debug_assert(p3_cc_rows_ids(db5, "short", limit=1)[0] == short_id, "short top matches")
+
+  let kp = aaa_explain(db5, readops_core::CC_SESSION_KEYS_SQL, [base_codec::json_str("short")])
+  debug_assert(kp.contains("cc_session_order") && !kp.contains("TEMP B-TREE"), "CC_SESSION_KEYS_SQL plan: " + kp)
+  let mp = aaa_explain(db5, readops_core::CC_INDEXED_THREADS_SQL, [base_codec::json_str("[[\"" + short_id.to_string() + "\",\"short\"]]")])
+  debug_assert(mp.contains("SEARCH t USING INTEGER PRIMARY KEY"), "CC_INDEXED_THREADS_SQL t plan: " + mp)
+  debug_assert(mp.contains("SEARCH o USING") && !mp.contains("SCAN t") && !mp.contains("SCAN o"), "CC_INDEXED_THREADS_SQL o plan: " + mp)
+
+  // Two-connection write DURING preparation AND during read snapshot
+  let other5 = match sql_db::Db::attach(d5 + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mid_ids : Array[Int64] = []
+  for n in 0..<6 {
+    let tid = p3_cc_open_thread(db5, "slack:one", "C", "mid-" + n.to_string())
+    p3_run(db5, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'midconn','slack',1)", [sql_db::int64_to_json(tid)], "join mid")
+    p3_cc_put(db5, tid, 1, base_codec::json_int(n + 1))
+    mid_ids.push(tid)
+  }
+  match cc5.step(db5, "midconn", existing=false, limit=2) {
+    Ok(false) => ()
+    Ok(true) => panic("midconn should be incomplete after limit=2")
+    Err(e) => panic("midconn step failed: " + p3_step_err_msg(e))
+  }
+  // Another connection writes to mid_ids[0] while db5 is mid-preparation
+  p3_cc_put(other5, mid_ids[0], 2, base_codec::json_int(100))
+  p3_cc_finish(cc5, db5, "midconn", limit=2)
+  debug_assert(p3_cc_rows_ids(db5, "midconn", limit=1)[0] == mid_ids[0], "other writer during prep must not be missed")
+  let snap_ok = db5.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> String { e.message },
+    fn() -> Result[Unit, String] {
+      debug_assert(builders_requested::cc_ready(db5, base_codec::json_str("midconn")).unwrap_or(false), "ready in snapshot")
+      p3_cc_put(other5, mid_ids[1], 2, base_codec::json_int(200))
+      debug_assert(p3_cc_rows_ids(db5, "midconn", limit=1)[0] == mid_ids[0], "snapshot keeps pre-commit order")
+      Ok(())
+    },
+  )
+  debug_assert(snap_ok.is_ok(), "deferred snapshot")
+  debug_assert(builders_requested::cc_ready(db5, base_codec::json_str("midconn")).unwrap_or(true) == false, "other writer invalidated readiness")
+  p3_cc_finish(cc5, db5, "midconn", limit=2)
+  debug_assert(p3_cc_rows_ids(db5, "midconn", limit=1)[0] == mid_ids[1], "updated after re-prep")
+  other5.close()
+
+  p3_run(db5, "UPDATE cc_index_meta SET version=2 WHERE id=1", [], "bump version")
+  match builders_requested::cc_ready(db5, base_codec::json_str("short")) {
+    Err(e) => debug_assert(p3_step_err_msg(e).contains("incompatible"), "expected incompatible: " + p3_step_err_msg(e))
+    Ok(_) => panic("cc_ready must reject version 2")
+  }
+  match cc5.step(db5, "short", existing=false) {
+    Err(e) => debug_assert(p3_step_err_msg(e).contains("incompatible"), "expected incompatible step: " + p3_step_err_msg(e))
+    Ok(_) => panic("Cc::step must reject version 2")
+  }
+  db5.close()
+  p3_cleanup(d5)
+}
+
+test "parity(cc-threads-bounded): shared membership order, 25->20 dedup cap, tie-breaking by created_at and numeric thread id, and 40 vs 400 observer visit/VM-step invariance" {
+  let d = p3_dir("cc-bounded")
+  let db = p3_cc_open_db(d)
+  debug_assert(station_store::install_cc_index(db).is_ok(), "install_cc_index")
+  let cc = builders_requested::Cc::new()
+
+  // 1. Shared membership & last entry order through production readops_views::thread_of
+  p3_cc_add_session(db, "a")
+  p3_cc_add_session(db, "b")
+  let h1 = p3_cc_open_thread(db, "chat", "CHAT", "home1")
+  p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'a','chat',1),(?1,'b','chat',1)", [sql_db::int64_to_json(h1)], "join h1")
+  let sh = p3_cc_open_thread(db, "slack:one", "C", "shared")
+  let lt = p3_cc_open_thread(db, "slack:one", "C", "later")
+  let em = p3_cc_open_thread(db, "slack:one", "C", "empty")
+  let ot = p3_cc_open_thread(db, "slack:one", "C", "other")
+  p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'a','a-slack',1),(?1,'b','b-slack',1),(?2,'a','a-slack',1),(?3,'b','b-slack',1),(?4,'another','other-slack',1)", [sql_db::int64_to_json(sh), sql_db::int64_to_json(lt), sql_db::int64_to_json(em), sql_db::int64_to_json(ot)], "join 1")
+  p3_cc_put(db, sh, 1, base_codec::json_int(20))
+  p3_cc_put(db, lt, 1, base_codec::json_int(10))
+  p3_cc_put(db, lt, 2, base_codec::json_int(30), kind="edit")
+  p3_cc_put(db, ot, 1, base_codec::json_int(1000))
+  p3_cc_finish(cc, db, "a")
+  p3_cc_finish(cc, db, "b")
+  p3_assert_pairs_eq(p3_thread_cc_ok(db, d, h1), [(lt, "a-slack"), (sh, "a-slack"), (em, "b-slack")], "initial order")
+  p3_run(db, "UPDATE thread_sessions SET left_at=99 WHERE thread=?1 AND session='a'", [sql_db::int64_to_json(lt)], "leave thread")
+  p3_cc_finish(cc, db, "a")
+  p3_assert_pairs_eq(p3_thread_cc_ok(db, d, h1), [(lt, "a-slack"), (sh, "a-slack"), (em, "b-slack")], "left_at keeps cc")
+  p3_run(db, "UPDATE entries SET at=5 WHERE thread=?1 AND n=2", [sql_db::int64_to_json(lt)], "lower edit at")
+  p3_cc_finish(cc, db, "a")
+  p3_assert_pairs_eq(p3_thread_cc_ok(db, d, h1), [(sh, "a-slack"), (lt, "a-slack"), (em, "b-slack")], "reordered after edit at=5")
+  p3_run(db, "DELETE FROM thread_sessions WHERE thread=?1 AND session='a'", [sql_db::int64_to_json(sh)], "delete a from shared")
+  p3_cc_finish(cc, db, "a")
+  p3_assert_pairs_eq(p3_thread_cc_ok(db, d, h1), [(sh, "b-slack"), (lt, "a-slack"), (em, "b-slack")], "fallback to b-slack")
+
+  // 2. 25 destinations with 12 shared -> counted once before choosing 20 most recent
+  p3_cc_add_session(db, "sa")
+  p3_cc_add_session(db, "sb")
+  let h2 = p3_cc_open_thread(db, "chat", "CHAT", "home2")
+  p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'sa','chat',1),(?1,'sb','chat',1)", [sql_db::int64_to_json(h2)], "join h2")
+  let dests : Array[Int64] = []
+  for n in 0..<25 {
+    let id = p3_cc_open_thread(db, "slack:one", "C", "dest-" + n.to_string())
+    p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'sa','slack',1)", [sql_db::int64_to_json(id)], "join sa")
+    if n >= 13 { p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'sb','slack',1)", [sql_db::int64_to_json(id)], "join sb") }
+    p3_cc_put(db, id, 1, base_codec::json_int(n + 1))
+    dests.push(id)
+  }
+  p3_cc_finish(cc, db, "sa")
+  p3_cc_finish(cc, db, "sb")
+  let got2 = p3_thread_cc_ok(db, d, h2)
+  debug_assert(got2.length() == 20, "dedup cap 20")
+  for i in 0..<20 { debug_assert(got2[i].0 == dests[24 - i], "dedup order[" + i.to_string() + "]") }
+
+  // 3. Tied last_at=5 -> created_at DESC, thread id DESC, empty NULL last
+  p3_cc_add_session(db, "stie")
+  let h3 = p3_cc_open_thread(db, "chat", "CHAT", "home3")
+  p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'stie','chat',1)", [sql_db::int64_to_json(h3)], "join h3")
+  let t_first = p3_cc_open_thread(db, "slack:one", "C", "t-first", created_at=10L)
+  let t_second = p3_cc_open_thread(db, "slack:one", "C", "t-second", created_at=20L)
+  let t_third = p3_cc_open_thread(db, "slack:one", "C", "t-third", created_at=20L)
+  let t_empty = p3_cc_open_thread(db, "slack:one", "C", "t-empty", created_at=30L)
+  for tid in [t_first, t_second, t_third, t_empty] {
+    p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'stie','slack',1)", [sql_db::int64_to_json(tid)], "join tie")
+  }
+  for tid in [t_first, t_second, t_third] { p3_cc_put(db, tid, 1, base_codec::json_int(5)) }
+  p3_cc_finish(cc, db, "stie")
+  let got3 = p3_thread_cc_ok(db, d, h3)
+  debug_assert(got3.length() == 4 && got3[0].0 == t_third && got3[1].0 == t_second && got3[2].0 == t_first && got3[3].0 == t_empty, "tie break order")
+
+  // 4. 30 tied times -> 20 largest thread numbers numerically
+  p3_cc_add_session(db, "snum")
+  let h4 = p3_cc_open_thread(db, "chat", "CHAT", "home4")
+  p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'snum','chat',1)", [sql_db::int64_to_json(h4)], "join h4")
+  let num_ids : Array[Int64] = []
+  for n in 0..<30 {
+    let id = p3_cc_open_thread(db, "slack:one", "C", "tied-" + n.to_string(), created_at=10L)
+    p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'snum','slack',1)", [sql_db::int64_to_json(id)], "join snum")
+    p3_cc_put(db, id, 1, base_codec::json_int(5))
+    num_ids.push(id)
+  }
+  p3_cc_finish(cc, db, "snum")
+  let got4 = p3_thread_cc_ok(db, d, h4)
+  debug_assert(got4.length() == 20, "numeric cap 20")
+  for i in 0..<20 { debug_assert(got4[i].0 == num_ids[29 - i], "numeric id order[" + i.to_string() + "]") }
+
+  // 5. 40 vs 400 older linked threads: real production readops_views::thread_of query/row/VM-step invariance via set_query_observer
+  p3_cc_add_session(db, "s400")
+  let h5 = p3_cc_open_thread(db, "chat", "CHAT", "home5")
+  p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s400','chat',1)", [sql_db::int64_to_json(h5)], "join h5")
+  let recent : Array[Int64] = []
+  for n in 0..<20 {
+    let id = p3_cc_open_thread(db, "slack:one", "C", "rec-" + n.to_string())
+    p3_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s400','slack',1)", [sql_db::int64_to_json(id)], "join rec")
+    p3_cc_put(db, id, 1, base_codec::json_int(100000 + n))
+    recent.push(id)
+  }
+  let add_old = fn(lo : Int, hi : Int) -> Unit {
+    let r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in lo..<hi {
+        let id = match t.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:one','C',?1,1) RETURNING id", [base_codec::json_str("old-" + n.to_string())])? {
+          Some(row) => aaa_int_col(row, "id")
+          None => return Err(sql_db::SqlError::{ code: -1, message: "insert old failed" })
+        }
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s400','slack',1)", [sql_db::int64_to_json(id)])?
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(?1,1,'message','person','viewer',?2)", [sql_db::int64_to_json(id), base_codec::json_int(n + 1)])?
+      }
+      Ok(())
+    })
+    debug_assert(r.is_ok(), "add old threads")
+  }
+  let measure_thread_of = fn() -> (Array[Int64], Int, Int, Int, Array[(String, Array[base_codec::Json])]) {
+    let viewer = base_codec::json_obj([
+      ("email", base_codec::json_str("v@example.com")),
+      ("role", base_codec::json_str("owner")),
+      ("workspace", base_codec::json_str("ws1")),
+      ("home", base_codec::json_bool(true)),
+    ])
+    let ask = base_codec::json_obj([("args", base_codec::json_obj([("viewer", viewer), ("id", base_codec::json_str(h5.to_string()))]))])
+    let counts = [0, 0, 0] // [queries, rows, vm_steps]
+    let cc_sqls : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(
+      Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, vm : Int) -> Unit {
+        if sql == readops_core::CC_SESSION_KEYS_SQL || sql == readops_core::CC_INDEXED_THREADS_SQL {
+          counts[0] = counts[0] + 1
+          counts[1] = counts[1] + rows
+          counts[2] = counts[2] + vm
+          cc_sqls.push((sql, params))
+        }
+      }),
+    )
+    debug_assert(host_native::acquire_shell(d), "acquire_shell bounded")
+    let res = readops_views::thread_of(db, builders_core::ShellClient::new(), d, "/", ask)
+    host_native::release_shell()
+    db.set_query_observer(None)
+    let tids : Array[Int64] = []
+    match res {
+      Ok(v) => match base_codec::json_get(v, "cc") {
+        Some(Arr(items)) => {
+          for it in items {
+            match base_codec::json_get(it, "thread") { Some(Num(x, _)) => tids.push(x.to_int64()); _ => () }
+          }
+        }
+        _ => panic("expected cc array from thread_of")
+      }
+      Err(e) => panic("thread_of failed: " + readops_core::read_error_message(e))
+    }
+    (tids, counts[0], counts[1], counts[2], cc_sqls)
+  }
+  add_old(0, 40)
+  p3_cc_finish(cc, db, "s400")
+  let (got40, q40, r40, vm40, sqls40) = measure_thread_of()
+  debug_assert(got40.length() == 20, "40 old -> 20 recent")
+  for i in 0..<20 { debug_assert(got40[i] == recent[19 - i], "40 old order[" + i.to_string() + "]") }
+  add_old(40, 400)
+  p3_cc_finish(cc, db, "s400")
+  let (got400, q400, r400, vm400, sqls400) = measure_thread_of()
+  debug_assert(got400.length() == 20, "400 old -> 20 recent")
+  for i in 0..<20 { debug_assert(got400[i] == recent[19 - i], "400 old order[" + i.to_string() + "]") }
+  debug_assert(q40 > 0 && q40 == q400, "cc query count invariant 40 vs 400: " + q40.to_string() + " vs " + q400.to_string())
+  debug_assert(r40 > 0 && r40 == r400, "cc rows read invariant 40 vs 400: " + r40.to_string() + " vs " + r400.to_string())
+  debug_assert(vm40 > 0 && vm400 == vm40, "cc VM steps invariant 40 vs 400: " + vm40.to_string() + " vs " + vm400.to_string())
+  debug_assert(sqls40.length() > 0 && sqls400.length() > 0, "captured production cc SQLs")
+  for pair in sqls400 {
+    let plan = aaa_explain(db, pair.0, pair.1)
+    if pair.0 == readops_core::CC_SESSION_KEYS_SQL {
+      debug_assert(plan.contains("cc_session_order") && !plan.contains("SCAN cc_session_rows") && !plan.contains("TEMP B-TREE"), "captured CC_SESSION_KEYS_SQL plan: " + plan)
+    } else {
+      debug_assert(plan.contains("SEARCH t USING INTEGER PRIMARY KEY") && plan.contains("SEARCH o USING") && !plan.contains("SCAN t") && !plan.contains("SCAN o"), "captured CC_INDEXED_THREADS_SQL plan: " + plan)
+    }
+  }
+  db.close()
+  p3_cleanup(d)
+}

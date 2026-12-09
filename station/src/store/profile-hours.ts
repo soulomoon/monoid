@@ -4,6 +4,7 @@
 // hour, store/usage-15m.ts: the one statistic of `usage`). A read takes the PACE_HOURS asked alone.
 import type { DatabaseSync } from "node:sqlite";
 import type { QuotaWindowKind } from "../accounts/profiles.ts";
+import { CACHE_HOURS_READ, CACHE_QUARTERS_READ, dirtyCache, USAGE_CACHE_HAS } from "./usage-cache.ts";
 
 /// How many hours back an account's are kept and read (8 days: a week's window and the day before it).
 export const PACE_HOURS = 192;
@@ -78,6 +79,79 @@ export const SPEED_QUARTERS_READ = `SELECT u.quarter, u.profile, u.model, SUM(u.
   GROUP BY 1, 2, 3
   ORDER BY u.quarter, u.profile, u.model`;
 
+/// How well one profile's main calls of a model (on a runtime, at a speed) read their prompts from the cache in an hour
+/// or a quarter hour (`at` its index): store/usage-cache.ts usage_cache_15m's rows added up.
+export type CacheBucket = {
+  at: number; scope: string; profile: string; runtime: string; model: string; fast: boolean; calls: number; totalIn: number; cacheRead: number;
+  cont: number; drop: number; dropHot: number; dropTtl: number; dropSwitch: number; expTok: number; lostTok: number;
+  lost1h: number; lost5m: number; lostIn: number;
+};
+/// Maps a raw `CACHE_HOURS_READ` / `CACHE_QUARTERS_READ` row to a `CacheBucket`.
+export function cacheBucketOf(r: Record<string, unknown>): CacheBucket {
+  const n = (k: string) => Number(r[k] ?? 0);
+  return {
+    at: n("at"), scope: (r.scope as string | undefined) ?? "", profile: r.profile as string, runtime: r.runtime as string, model: r.model as string, fast: r.fast === 1,
+    calls: n("calls"), totalIn: n("total_in"), cacheRead: n("cache_read"), cont: n("cont"), drop: n("drop_count"),
+    dropHot: n("drop_hot"), dropTtl: n("drop_ttl"), dropSwitch: n("drop_switch"), expTok: n("expected_tok"), lostTok: n("lost_tok"),
+    lost1h: n("lost_1h"), lost5m: n("lost_5m"), lostIn: n("lost_in"),
+  };
+}
+
+/// Whether the cache statistic is there to read (a database the station before this one made has none yet).
+export const HAS_CACHE_READ = USAGE_CACHE_HAS;
+
+const SUMMED = ["calls", "totalIn", "cacheRead", "cont", "drop", "dropHot", "dropTtl", "dropSwitch", "expTok", "lostTok", "lost1h", "lost5m", "lostIn"] as const;
+/// Text in SQLite's order (its bytes').
+const byText = (a: string, b: string) => (a === b ? 0 : Buffer.compare(Buffer.from(a), Buffer.from(b)));
+const bucketOrder = (a: CacheBucket, b: CacheBucket) => a.at - b.at || byText(a.scope, b.scope) || byText(a.profile, b.profile)
+  || byText(a.runtime, b.runtime) || byText(a.model, b.model) || Number(a.fast) - Number(b.fast);
+
+/// The cache statistic by hour (`hours`) or quarter from the quarter `fromQuarter` on, as CACHE_HOURS_READ /
+/// CACHE_QUARTERS_READ would read it were every noted session made again: what is kept of the others, and those noted
+/// made in memory (usage-cache.ts `dirtyCache`), added together by key in the same order.
+export function readCacheBuckets(db: DatabaseSync, hours: boolean, fromQuarter: number): CacheBucket[] {
+  return inSnapshot(db, () => cacheBuckets(db, hours, fromQuarter));
+}
+
+/// `f`'s reads in one snapshot of the database (one already open: in it), so a write another connection commits
+/// meanwhile is seen whole or not at all.
+export function inSnapshot<T>(db: DatabaseSync, f: () => T): T {
+  if (db.isTransaction) return f();
+  db.exec("BEGIN"); // deferred: reads alone, in one snapshot
+  try {
+    const out = f();
+    db.exec("COMMIT");
+    return out;
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function cacheBuckets(db: DatabaseSync, hours: boolean, fromQuarter: number): CacheBucket[] {
+  if (db.prepare(HAS_CACHE_READ).get() === undefined) return [];
+  const noted = dirtyCache(db, fromQuarter);
+  const kept = (db.prepare(hours ? CACHE_HOURS_READ : CACHE_QUARTERS_READ).all(fromQuarter, noted.sessions) as Record<string, unknown>[]).map(cacheBucketOf);
+  if (noted.rows.length === 0) return kept;
+  const byKey = new Map<string, CacheBucket>();
+  const keyOf = (b: CacheBucket) => `${b.at}\0${b.scope}\0${b.profile}\0${b.runtime}\0${b.model}\0${b.fast ? 1 : 0}`;
+  for (const b of kept) byKey.set(keyOf(b), b);
+  for (const r of noted.rows) {
+    if (r.quarter < fromQuarter || r.profile === "" || r.m[0]! <= 0) continue;
+    const at = hours ? Math.floor(r.quarter / 4) : r.quarter;
+    const add: CacheBucket = {
+      at, scope: r.scope, profile: r.profile, runtime: r.runtime, model: r.model, fast: r.fast === 1,
+      calls: r.m[1]!, totalIn: r.m[2]!, cacheRead: r.m[3]!, cont: r.m[4]!, drop: r.m[5]!, dropHot: r.m[6]!, dropTtl: r.m[7]!,
+      dropSwitch: r.m[8]!, expTok: r.m[9]!, lostTok: r.m[10]!, lost1h: r.m[11]!, lost5m: r.m[12]!, lostIn: r.m[13]!,
+    };
+    const k = keyOf(add);
+    const was = byKey.get(k);
+    if (was === undefined) byKey.set(k, add);
+    else byKey.set(k, { ...was, ...Object.fromEntries(SUMMED.map((f) => [f, was[f] + add[f]])) });
+  }
+  return [...byKey.values()].sort(bucketOrder);
+}
+
 /// One window of an allowance as an hour keeps it (`kind` and `group` only where the allowance said them).
 export type HourWindow = {
   label: string; kind?: QuotaWindowKind; group?: string; scope: string | null; usedPercent: number; resetsAt: number | null; minutes: number | null;
@@ -91,6 +165,9 @@ export type ProfileHoursReadRequest = {
   quotaFromHour?: number;
   spendFromHour?: number;
   speedFromQuarter?: number;
+  /// The cache statistic's hours from this hour on, and its quarters from this quarter on.
+  cacheFromHour?: number;
+  cacheFromQuarter?: number;
 };
 
 /// What `Readers.profileHours` (`internalProfileHours`) returns for the requested slices.
@@ -98,6 +175,8 @@ export type ProfileHoursReadResult = {
   quotas?: QuotaHour[];
   spend?: SpendHour[];
   speed?: SpeedQuarter[];
+  cacheHours?: CacheBucket[];
+  cacheQuarters?: CacheBucket[];
 };
 
 /// Maps a raw `profile_quota_hours` row to a `QuotaHour`.
@@ -157,6 +236,10 @@ export function speedQuarterOf(r: Record<string, unknown>): SpeedQuarter {
 /// Reads the requested pace slices (`quotas`, `spend`, `speed`) from `db`. Used by the readers' reference
 /// (`test/reference-worker.ts` `internalProfileHours`); the native readers' counterparts are readops `profile_hours`.
 export function readProfileHours(db: DatabaseSync, req: ProfileHoursReadRequest): ProfileHoursReadResult {
+  return inSnapshot(db, () => profileHoursOf(db, req));
+}
+
+function profileHoursOf(db: DatabaseSync, req: ProfileHoursReadRequest): ProfileHoursReadResult {
   const out: ProfileHoursReadResult = {};
   if (typeof req.quotaFromHour === "number" && Number.isFinite(req.quotaFromHour)) {
     const fromHour = Math.trunc(req.quotaFromHour);
@@ -169,6 +252,12 @@ export function readProfileHours(db: DatabaseSync, req: ProfileHoursReadRequest)
   if (typeof req.speedFromQuarter === "number" && Number.isFinite(req.speedFromQuarter)) {
     const fromQuarter = Math.trunc(req.speedFromQuarter);
     out.speed = (db.prepare(SPEED_QUARTERS_READ).all(fromQuarter) as Record<string, unknown>[]).map(speedQuarterOf);
+  }
+  if (typeof req.cacheFromHour === "number" && Number.isFinite(req.cacheFromHour)) {
+    out.cacheHours = readCacheBuckets(db, true, Math.trunc(req.cacheFromHour) * 4);
+  }
+  if (typeof req.cacheFromQuarter === "number" && Number.isFinite(req.cacheFromQuarter)) {
+    out.cacheQuarters = readCacheBuckets(db, false, Math.trunc(req.cacheFromQuarter));
   }
   return out;
 }

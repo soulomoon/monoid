@@ -9,6 +9,7 @@ import "host_mesh"
 import "host_native"
 import "host_runtime"
 import "host_sessions"
+import "host_upkeep"
 import "sqlite_ffi"
 import "station_cli"
 import "station_cloud"
@@ -81,19 +82,25 @@ fn has_rig_due_in_raw_cloud_json(raw : String) -> Bool {
   }
 }
 
+fn is_rig_in_data(data : String) -> Bool {
+  match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => is_rig_raw_cloud_json(b.to_string())
+    Err(_) => false
+  }
+}
+
 fn should_run_rig(w : World, args : Array[String], data : String) -> Bool {
   for i in 1..<args.length() {
     if args[i] == "--whole-daemon" { return false }
   }
   if env_get(w, "STILLFAIL_PION_WHOLE_DAEMON") == Some("1") { return false }
-  match fs_read(w, data + "/mesh/cloud.json") {
-    Ok(raw) => is_rig_raw_cloud_json(raw)
-    Err(_) => false
-  }
+  is_rig_in_data(data)
 }
 
 fn run_rig_duplex_dispatcher(
   w : World,
+  data : String,
+  assets : String,
   station_id : String,
   devices : host_devices::DevicesService,
   queue : host_mesh::DuplexQueue[host_mesh::MemberDuplexOpen],
@@ -107,7 +114,7 @@ fn run_rig_duplex_dispatcher(
           let q = queue
           spawn(s, fn() -> Unit {
             match open.kind {
-              host_mesh::MemberDuplexKind::PeerRig => handle_peer_rig_duplex_open(w, station_id, move d, move open)
+              host_mesh::MemberDuplexKind::PeerRig => handle_peer_rig_duplex_open(w, station_id, move d, move open, data_dir=data, assets_dir=assets)
               _ => open.reply_error(w, 404, "not supported in rig mode")
             }
             q.done_worker()
@@ -210,7 +217,9 @@ fn spawn_rig_host_bridge(
 ) -> Channel[host_devices::RigHostOp] {
   let ch : Channel[host_devices::RigHostOp] = Channel::new(16)
   devices.set_rig_host_bridge(ch)
+  let dev_heal = devices.clone()
   spawn(s, fn() -> Unit {
+    let dev = move dev_heal
     while true {
       match ch.recv() {
         None => break
@@ -223,9 +232,24 @@ fn spawn_rig_host_bridge(
         Some(host_devices::RigHostOp::VerifyAdd(ws, signed_json, reply)) => {
           let _ = reply.send(plane.verify_rig_add(ws, signed_json))
         }
+        Some(host_devices::RigHostOp::DropRigAddIfMatches(ws, rig_id, signed_json, reply)) => {
+          let _ = reply.send(plane.drop_rig_add_if_matches(ws, rig_id, signed_json))
+        }
+        Some(host_devices::RigHostOp::HealMissingProof(ws, rig_id, owner)) => {
+          // Spawn off the single-threaded bridge loop and use fire-and-forget enqueue so `DevicesActor`
+          // synchronously awaiting a bridge RPC (e.g. `RigWorkspaceSnapshot` / `ForwardRigGrant`) can never deadlock.
+          let dev_t = dev.clone()
+          spawn(s, fn() -> Unit {
+            let d = move dev_t
+            match plane.rig_add_recovery_payload(ws, rig_id, owner) {
+              Ok(Some(body_json)) => d.enqueue_rig_add_recovery_async(ws, rig_id, body_json)
+              _ => ()
+            }
+          })
+        }
         Some(host_devices::RigHostOp::ForwardRigGrant(ws, rig_id, req_json, reply)) => {
           let req_j = match base_codec::json_parse(req_json) { Ok(v) => v; Err(_) => base_codec::json_null() }
-          let res = match plane.ask(Some(ws), rig_id, req_j, None, allow_rig=true) {
+          let res = match plane.ask_rig(Some(ws), rig_id, req_j) {
             Ok(ans) => Ok(ans.result)
             Err(e) => Err(e)
           }
@@ -267,7 +291,9 @@ fn serve_rig(
   status : Int,
   control : Launcher,
   signals : Int,
-  watch : Int,
+  watch : AtomicInt,
+  assets : String = "",
+  app : String = "",
 ) -> Result[Unit, String] {
   open_schema(w, data + "/stillfail.db")?
   let key = station_cloud::StationKey::from_seed(seed(w, data + "/mesh")?)?
@@ -299,41 +325,84 @@ fn serve_rig(
   let failed = AtomicInt::new(0)
   let mut dev_handle : Option[host_devices::DevicesService] = None
   scope(w, fn(owners : Scope) -> Unit {
-    let read_indexes_bg = host_sessions::ReadIndexBuilder::start(w, owners, data + "/stillfail.db", token)
+    let mut read_indexes_bg : Option[host_sessions::ReadIndexBuilder] = None
     spawn(owners, fn() -> Unit {
-      match host_mesh::run_mesh_actor(w, cfg, mesh, mesh_ready) { Err(e) => io_eprintln(w, e); Ok(_) => () }
+      match host_mesh::run_mesh_actor(w, cfg, mesh, mesh_ready) { Err(e) => host_upkeep::station_log_error(w, "mesh", "mesh actor failed", [("error", base_codec::json_str(e))]); Ok(_) => () }
     })
     if mesh_ready.recv() == Some(true) {
       let dev_cfg = host_devices::DevicesConfig::{ db_path: data + "/stillfail.db", home_workspace: home_ws, self_pid: getpid() }
       match host_devices::DevicesService::start(w, owners, dev_cfg, host_runtime::CancelToken::new()) {
-        Err(e) => { io_eprintln(w, e); failed.store(1) }
+        Err(e) => { host_upkeep::station_log_error(w, "devices", "devices service failed", [("error", base_codec::json_str(e))]); failed.store(1) }
         Ok(devices) => {
           devices.set_station_id(station_id)
           dev_handle = Some(devices)
           let opened : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(8)
           let job_notices = match opened {
             Ok(box) => box
-            Err(e) => { io_eprintln(w, e); failed.store(1); devices.stop(); return }
+            Err(e) => { host_upkeep::station_log_error(w, "rig", "job notices mailbox failed", [("error", base_codec::json_str(e))]); failed.store(1); devices.stop(); return }
           }
           let rig_bridge_ch = spawn_rig_host_bridge(w, owners, data, ver, plane, devices)
           let rig_rpc_devices = devices.clone()
           let mcp_port = shown_port(tcp_local_port(w, mcp), control.shown_mcp)
           spawn(owners, fn() -> Unit {
             match host_sessions::run_rig_remoting(w, data, mcp_port, move rig_rpc_devices, plane, remoting_ready, shell_stop, job_notices) {
-              Err(e) => { io_eprintln(w, e); failed.store(1); host_runtime::cancel(token) }
+              Err(e) => { host_upkeep::station_log_error(w, "rig", "rig remoting failed", [("error", base_codec::json_str(e))]); failed.store(1); host_runtime::cancel(token) }
               Ok(_) => ()
             }
           })
           if remoting_ready.recv() == Some(true) {
+            let rig_resources = host_upkeep::ProcessWatchHandle::start(w, owners, data, token)
+            spawn(owners, fn() -> Unit {
+              while true {
+                match rig_resources.next_oom_notice() {
+                  Some((Some(jid), _, text)) if jid != "" => {
+                    if job_notices.send(host_sessions::Request::RemoteJobNotice(jid, text)) { host_sessions::wake() } else { break }
+                  }
+                  Some(_) => ()
+                  None => break
+                }
+              }
+            })
+            spawn(owners, fn() -> Unit {
+              while true {
+                match rig_resources.next_stop_job() {
+                  Some(jid) => {
+                    if job_notices.send(host_sessions::Request::StopJobNow(jid)) { host_sessions::wake() } else { break }
+                  }
+                  None => break
+                }
+              }
+            })
+            spawn(owners, fn() -> Unit {
+              while true {
+                match rig_resources.next_pressure() {
+                  Some(p) => {
+                    if job_notices.send(host_sessions::Request::MemoryPressure(p)) { host_sessions::wake() } else { break }
+                  }
+                  None => break
+                }
+              }
+            })
+            let bg = host_sessions::ReadIndexBuilder::start_with_gate(w, owners, data + "/stillfail.db", token, false)
+            read_indexes_bg = Some(bg)
             let duplex_queue : host_mesh::DuplexQueue[host_mesh::MemberDuplexOpen] = host_mesh::DuplexQueue::new(64, 32)
             let _ = plane.member_duplex(duplex_queue)
             let duplex_devices = devices.clone()
             let rig_sync_devices = devices.clone()
-            spawn(owners, fn() -> Unit { run_rig_duplex_dispatcher(w, station_id, move duplex_devices, duplex_queue) })
+            spawn(owners, fn() -> Unit { run_rig_duplex_dispatcher(w, data, assets, station_id, move duplex_devices, duplex_queue) })
             spawn(owners, fn() -> Unit { run_rig_cloud_sync_watcher(w, data, move rig_sync_devices, plane, token) })
             spawn(owners, fn() -> Unit { run_rig_release_watcher(w, data, plane, token) })
+            let rig_status_events = boxes[2]
+            let rig_status_roster = host_mesh::RosterLatch::new()
+            if plane.watch_rosters_latch(rig_status_roster) {
+              spawn(owners, fn() -> Unit {
+                while rig_status_roster.wait() {
+                  let _ = rig_status_events.try_send(host_http::Publication::{ name: "status", data: "{}" })
+                }
+              })
+            }
             let _ = plane.own_ports(own_ports(w, mcp, api, control))
-            spawn(owners, fn() -> Unit { host_mesh::run_presence(w, data, ver, host_native::cloud_files(w), move key, plane) })
+            spawn(owners, fn() -> Unit { host_mesh::run_presence(w, data, ver, host_native::cloud_files(w), move key, plane, app=app) })
             let local_admin = env_get(w, "STILLFAIL_LOCAL_ADMIN") == Some("1")
             scope(w, fn(s : Scope) -> Unit {
               for i in 0..<3 {
@@ -350,7 +419,7 @@ fn serve_rig(
                     register_devices_routes(w, routes, data, move door_devices, plane=Some(plane))
                   }
                   match host_http::serve_routes(w, None, token, fd, door, box, report, door_ready, routes, shown=shown) {
-                    Err(e) => { io_eprintln(w, e); failed.store(1); host_runtime::cancel(token) }
+                    Err(e) => { host_upkeep::station_log_error(w, "http", "rig http door failed", [("error", base_codec::json_str(e))]); failed.store(1); host_runtime::cancel(token) }
                     Ok(_) => ()
                   }
                   box.stop()
@@ -359,9 +428,11 @@ fn serve_rig(
               let mut ok = true
               for _i in 0..<3 { if door_ready.recv() != Some(true) { ok = false } }
               if ok {
-                io_eprintln(w, "[rig] station ready (pid=" + getpid().to_string() + ")")
-                match supervise(w, data, dir, ver, mcp, api, control, signals, watch, token, boxes[1]) {
-                  Err(e) => { io_eprintln(w, e); failed.store(1) }
+                host_sessions::set_legacy_edits_handover_ready(true)
+                bg.release_handover()
+                host_upkeep::station_log_info(w, "rig", "station ready", [("pid", base_codec::json_int(getpid()))])
+                match supervise(w, data, dir, ver, mcp, api, control, signals, watch, token, boxes[1], plane=Some(plane)) {
+                  Err(e) => { host_upkeep::station_log_error(w, "rig", "rig supervise failed", [("error", base_codec::json_str(e))]); failed.store(1) }
                   Ok(_) => ()
                 }
                 plane.stop(3000L)
@@ -372,6 +443,8 @@ fn serve_rig(
               }
               host_runtime::cancel(token)
             })
+            rig_status_roster.close()
+            rig_resources.stop()
           } else {
             failed.store(1)
           }
@@ -385,7 +458,7 @@ fn serve_rig(
       failed.store(1)
     }
     plane.input.close()
-    read_indexes_bg.stop()
+    match read_indexes_bg { Some(b) => b.stop(); None => () }
     host_runtime::cancel(shell_stop)
     host_sessions::wake()
     mesh.stop()

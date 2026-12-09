@@ -1,0 +1,141 @@
+// Parity tests for `station/test/drive-helper.test.ts` (wired production subset):
+// - `files.access` response parsing (`parse_files_access_rows`) and `DesktopHelper` response parser (`helper_parse_response`)
+// - Non-helper OS permission errors (`chmod 0o000`, guarded for Windows/root) via `drive_root_view` and `..` path escape refusal
+
+import "station_common"
+import "station_sys"
+
+test "parity(drive-helper): files.access parsing and helper_parse_response" {
+  let raw_access = "{\"access\":[{\"path\":\"/Users/alice/Documents\",\"grant\":\"documents\",\"state\":\"granted\"},{\"path\":\"/Users/alice/Desktop\",\"grant\":\"desktop\",\"state\":\"unknown\"}]}"
+  let parsed = match helper_parse_response(raw_access) {
+    Ok(doc) => doc
+    Err(e) => panic("helper_parse_response failed: " + e)
+  }
+  let rows = parse_files_access_rows(parsed)
+  debug_assert(rows.length() == 2, "two access rows")
+  debug_assert(rows[0] == ("/Users/alice/Documents", "documents", "granted"), "documents granted")
+  debug_assert(rows[1] == ("/Users/alice/Desktop", "desktop", "unknown"), "desktop unknown")
+
+  // Error replies and invalid JSON are rejected cleanly.
+  match helper_parse_response("{\"error\":\"starting again\",\"code\":\"restart\",\"pid\":100}") {
+    Err(e) => debug_assert(e == "starting again", "restart error propagated, got " + e)
+    Ok(_) => panic("expected restart error")
+  }
+  debug_assert(helper_parse_response("not-json").is_err(), "invalid JSON rejected")
+}
+
+test "parity(drive-helper): non-helper OS permission errors and path_escape stay enforced" {
+  if station_sys::os_name() == "win32" { return }
+  let base = station_sys::tmpdir() + "/drive-helper-perm-" + station_sys::random_hex(6).unwrap_or("000000")
+  let docs = base + "/Documents"
+  let project = docs + "/project"
+  debug_assert(station_sys::mkdir_p(project), "mkdir project")
+  // `..` path traversal refused as path_escape without touching helper.
+  match validate_rel_http("../.stillfail/key") {
+    Err(e) => debug_assert(e.code == "path_escape", "expected path_escape, got " + e.code)
+    Ok(_) => panic(".. traversal must be refused")
+  }
+  // OS chmod 0o000 makes root unreadable when not running as uid 0.
+  if station_sys::chmod(docs, 0) {
+    if read_dir_names(docs).is_none() {
+      let rv = drive_root_view(project)
+      debug_assert(station_common::json_str_field(rv, "state") == Some("unreadable") || station_common::json_str_field(rv, "state") == Some("missing"), "chmod 000 root is unreadable")
+    }
+    let _ = station_sys::chmod(docs, 493)
+  }
+  let _ = station_sys::rmdir(project)
+  let _ = station_sys::rmdir(docs)
+  let _ = station_sys::rmdir(base)
+}
+
+test "parity(drive-helper): HTTP 403 permission reply wording, drive_root_view grant transition, and protected watch refusal" {
+  if station_sys::os_name() == "win32" { return }
+  let base_raw = station_sys::tmpdir() + "/drive-helper-http-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(base_raw), "mkdir base")
+  let base = path_realpath_opt(base_raw).unwrap_or(base_raw)
+  let home = base + "/home"
+  let docs = home + "/Documents"
+  let project = docs + "/project"
+  let data = base + "/data"
+  debug_assert(station_sys::mkdir_p(project), "mkdir project")
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  write_test_roots_cfg(data, [project])
+  let app = make_release_bundle_fs(base + "/release", "bin-v1", "<plist/>", "sig-v1")
+  let helper = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L))
+  let hf = HelperFiles::new(helper, home)
+  let rig = FakeHelperRig::new(home, helper)
+  rig.grants.set("documents", "unknown")
+  let backend = rig.backend()
+  let prot = protected_dirs_in_data(data, "")
+  let viewer = DriveViewer::member("ws1", true, true, true, "alice@example.com", "en")
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+
+  // 1. Before grant: drive_root_view reports unreadable.
+  let rv_before = drive_root_view(project, helper_files=Some(hf))
+  debug_assert(station_common::json_str_field(rv_before, "state") == Some("unreadable"), "protected root unreadable before grant")
+
+  // 2. Protected watch check refuses without showing helper permission window.
+  debug_assert(hf.protected_top_soon(project, []).is_some(), "project is under protected Documents")
+  debug_assert(rig.shown_count == 0, "watch check never pops permission window")
+
+  // 3. Missing-grant place/list error formats exact HTTP 403 reply wording (drive-helper.test.ts:508).
+  let rep_up = match helper_place_for(backend, data, prot, viewer, project, "", false, hf, words) {
+    Err(e) => reply_drive_err(e)
+    Ok(Some(p_proj)) => match helper_drive_list(backend, prot, project, false, p_proj, hf, words) {
+      Err(e) => reply_drive_err(e)
+      Ok(_) => panic("missing grant must fail")
+    }
+    Ok(None) => panic("protected project must route through helper")
+  }
+  debug_assert(rep_up.status == 403, "HTTP 403 on missing grant")
+  let body_up = match base_codec::json_parse(rep_up.body) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(station_common::json_str_field(body_up, "code") == Some("permission"), "code=permission")
+  debug_assert(
+    station_common::json_str_field(body_up, "error") == Some("This Mac hasn't let still.fail Helper open “Documents” yet. A window is up on that Mac: click Allow there and it opens."),
+    "exact 403 window-up message: " + rep_up.body,
+  )
+  debug_assert(rig.shown_count == 1, "window shown once")
+
+  // 4. Grant arrives via helper watch status update -> drive_root_view transitions to ok and place+list succeed.
+  rig.grants.set("documents", "granted")
+  rig.window_up = false
+  let st_granted = match base_codec::json_parse("{\"capture\":true,\"control\":true,\"files\":{\"documents\":\"granted\"}}") { Ok(j) => j; Err(e) => panic(e) }
+  hf.sync_from_status(st_granted, true)
+  let rv_after = drive_root_view(project, helper_files=Some(hf))
+  debug_assert(station_common::json_str_field(rv_after, "state") == Some("ok"), "protected root ok after grant watch update")
+  let p_after = match helper_place_for(backend, data, prot, viewer, project, "", false, hf, words) {
+    Ok(Some(p)) => p
+    Err(e) => panic("place after grant: " + e.message)
+    Ok(None) => panic("protected project must route through helper")
+  }
+  let listed = helper_drive_list(backend, prot, project, false, p_after, hf, words)
+  debug_assert(listed.is_ok(), "list succeeds immediately after grant")
+
+  // 5. DriveHttpState::attach_helper_with_home -> get_helper_files() shares live state and
+  // check_helper_watch_refusal (wired in resolve_drive_watch_dir) refuses protected roots with 403 permission
+  // while allowing non-protected roots.
+  let state = DriveHttpState::open(data, 1000000L)
+  debug_assert(state.get_helper_files().is_none(), "no helper before attach")
+  let dirty : Channel[Bool] = Channel::new(4)
+  let attached = state.attach_helper_with_home(home, helper, dirty)
+  let fetched = match state.get_helper_files() {
+    Some(f) => f
+    None => panic("get_helper_files must return Some after attach_helper_with_home")
+  }
+  match check_helper_watch_refusal(fetched, [], project, "") {
+    Err(rep) => {
+      debug_assert(rep.status == 403, "protected watch refusal status 403")
+      let j = match base_codec::json_parse(rep.body) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(station_common::json_str_field(j, "code") == Some("permission"), "protected watch refusal code=permission")
+    }
+    Ok(()) => panic("protected folder watch must be refused")
+  }
+  debug_assert(check_helper_watch_refusal(fetched, [], base + "/unprotected", "").is_ok(), "unprotected folder watch allowed")
+  // Verify attached and fetched share live root state transitions.
+  let st_unknown = match base_codec::json_parse("{\"capture\":true,\"control\":true,\"files\":{\"documents\":\"unknown\"}}") { Ok(j) => j; Err(e) => panic(e) }
+  attached.sync_from_status(st_unknown, true)
+  let rv_shared = drive_root_view(project, helper_files=state.get_helper_files())
+  debug_assert(station_common::json_str_field(rv_shared, "state") == Some("unreadable"), "DriveHttpState::get_helper_files reflects shared grant state")
+
+  helper_rm_tree(base)
+}

@@ -133,12 +133,15 @@ A `.mbui` file is a UTF-8 JSON object with optional initial `state` and a `body`
 ## Sandboxed Wasm 1.0 Mini-Programs (`.wasm` & `"wasm"`)
 
 When a widget needs custom computation (simulations, live aggregations, pricing/capacity calculators, or dynamic view
-generation), use the built-in sandboxed Wasm 1.0 bytecode runtime (`viz_wasm_vm.mbt`):
-- **Cross-platform & iOS-ready**: interpreted in pure MoonBit at ~880 MIPS (~0.02 ms for 20k instructions; 0 ms during
-  list scrolling/animations) with zero JIT requirement.
+generation), use the built-in sandboxed Wasm runtime (`pion/wasm_vm`: Wasm 1.0 with sign-extension, saturating
+conversions and bulk memory, each module validated before it runs):
+- **Cross-platform & iOS-ready**: interpreted in pure Pion (0 ms during list scrolling/animations) with zero JIT
+  requirement.
 - **Deterministic sandbox**:
-  - Capability-based host import allowlist (`mbui` / `env` only; WASI, filesystem, and network imports are rejected at
-    instantiation).
+  - Capability-based host function allowlist (the `mbui` functions, imported from `mbui`, `env` or `spectest`, each
+    `(module, name)` under one signature; any other function import, WASI, filesystem or network, is rejected at
+    instantiation). An imported memory, table or global (a
+    linker's `env.memory`, `__stack_pointer`, `__indirect_function_table`) is given empty by the sandbox.
   - Per-invocation instruction gas metering (`"gas_limit"`, default `1,000,000` instructions per event) that traps
     infinite loops without blocking the UI thread.
   - Hard linear memory cap (`64` pages = `4 MiB`) and call stack depth limit (`256`).
@@ -147,7 +150,7 @@ generation), use the built-in sandboxed Wasm 1.0 bytecode runtime (`viz_wasm_vm.
      Buttons can invoke any exported function via `"wasm_call": "fn_name"` (with optional `"args": [...]` and `"into": "state_key"`),
      and state changes automatically invoke exported `mbui_event` or `mbui_update`.
   2. **Standalone `.wasm` file**: attach `app.wasm` and link `[Title](app.wasm)`. On load, `mbui_init()` runs and emits
-     the initial `.mbui` JSON tree via `mbui.set_tree(ptr, len)` (or returns a `(ptr << 32) | len` `i64` slice).
+     the initial `.mbui` JSON tree via `mbui.set_tree(ptr, len)` (or returns a `(ptr << 32) | len` `i64` slice; a function returns one value at most, so not a `(ptr, len)` pair).
 - **Host imports (`"mbui"` or `"env"` module)**:
   - `state_get_i32(key_ptr: i32, key_len: i32, fallback: i32) -> i32`
   - `state_set_i32(key_ptr: i32, key_len: i32, val: i32)`

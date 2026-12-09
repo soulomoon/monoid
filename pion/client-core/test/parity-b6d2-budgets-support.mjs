@@ -17,8 +17,9 @@ function pionc() {
 }
 
 export function buildPion(dir) {
+  if (process.env.PION_PARITY_BIN) return new Pion(process.env.PION_PARITY_BIN);
   const bin = path.join(dir, "parity_cli");
-  execFileSync(pionc(), ["build", "-o", bin, "pion/client-core/packages/parity_cli"], { cwd: repoRoot, stdio: "inherit" });
+  execFileSync(pionc(), ["build", "--release", "-o", bin, "pion/client-core/packages/parity_cli"], { cwd: repoRoot, stdio: "inherit" });
   return new Pion(bin);
 }
 
@@ -45,8 +46,9 @@ const writes = (sql) => /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/
 /// `parity_cli`, its `sql.*` asks answered by the database of the call, each counted: statements, rows returned, bytes
 /// of text in them, statements that write, transactions begun; every statement seen kept for its plan.
 export class Pion {
-  constructor(bin) {
-    this.proc = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+  /// (`env`: the process's environment, the bench's own when none is given)
+  constructor(bin, env = undefined) {
+    this.proc = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env });
     this.buf = "";
     this.waiting = [];
     this.sql = null;
@@ -137,43 +139,90 @@ export class Pion {
     this.proc.stdin.end();
     this.proc.kill();
   }
+
+  /// Its input ended and its own exit waited for (what it writes as it exits, a profile, written whole): its exit code.
+  async finished() {
+    this.closing = true;
+    if (this.proc.exitCode !== null) return this.proc.exitCode;
+    const exited = once(this.proc, "exit");
+    this.proc.stdin.end();
+    const [code] = await exited;
+    return code;
+  }
 }
 
-export async function coldRuntime(dir, accounts, files, request, onStarted, storageDir = dir) {
+export async function coldRuntime(dir, accounts, files, request, onStarted, storageDir = dir, slowDevice = false) {
   const lib = path.join(dir, "runtime.a");
   const bin = path.join(dir, "startup");
   const compiler = pionc();
   if (!fs.existsSync(bin)) {
-    execFileSync(compiler, ["build", "--no-main", "--emit-staticlib", lib, "pion/client-core/packages/core_runtime"], { cwd: repoRoot });
+    // The station fixture can feed the running session, with no test entry point in the shipped ABI.
+    // Keep the fixture path deterministic when `PION_COLD_RUNTIME_FIXTURE_ROOT` is set so `--release`
+    // reuses the workspace's CAS dependency objects instead of recompiling them in debug mode.
+    const packages = path.join(repoRoot, "pion/client-core/packages");
+    const fixtureBase = process.env.PION_COLD_RUNTIME_FIXTURE_ROOT || path.join(dir, "fixture");
+    const fixtureRoot = path.join(fixtureBase, "pion");
+    const peers = path.join(fixtureRoot, "client-core/packages");
+    if (process.env.PION_COLD_RUNTIME_FIXTURE_ROOT) fs.rmSync(fixtureBase, { recursive: true, force: true });
+    fs.mkdirSync(peers, { recursive: true });
+    for (const name of ["base", "rules", "plugin_registry", "plugin_sdk"]) fs.symlinkSync(path.join(repoRoot, "pion", name), path.join(fixtureRoot, name), "dir");
+    for (const name of fs.readdirSync(packages)) {
+      if (name !== "core_runtime") fs.symlinkSync(path.join(packages, name), path.join(peers, name), "dir");
+    }
+    const runtime = path.join(peers, "core_runtime");
+    fs.cpSync(path.join(packages, "core_runtime"), runtime, { recursive: true });
+    fs.copyFileSync(path.join(packages, "../test/b6d1b1b_runtime_entries_test.pion"), path.join(runtime, "src/budget_station_event.pion"));
+    execFileSync(compiler, ["build", "--release", "--no-main", "--emit-staticlib", lib, runtime], { cwd: repoRoot });
     const rt = process.env.PION_RT_LIB || path.resolve(path.dirname(fs.realpathSync(compiler)), "../lib/libpionrt.a");
     execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror",
       "pion/client-core/test/parity-b6d2-budgets-host.c", "pion/client-core/packages/core_runtime/native/core_runtime_test_host.c",
       lib, rt, "-lpthread", "-lm", "-o", bin], { cwd: repoRoot });
   }
   const requests = Array.isArray(request) ? request : [request];
-  const proc = spawn(bin, [storageDir, JSON.stringify(accounts), ...requests.map(r => r === "wake" ? "--wake" : JSON.stringify(r))], { stdio: ["pipe", "pipe", "inherit"] });
+  const proc = spawn(bin, [storageDir, JSON.stringify(accounts), ...requests.map(r => r === "wake" ? "--wake" : r.stationEvent ? "--station-event=" + JSON.stringify(r.stationEvent) : JSON.stringify(r))], {
+    stdio: ["pipe", "pipe", "inherit"],
+    env: slowDevice ? { ...process.env, BUDGET_SLOW_DEVICE: "1" } : process.env,
+  });
   const exited = once(proc, "exit");
   const handles = new Map();
   const opens = [], reads = [], writes = [], frames = [];
   let started = false;
-  let startupReads = 0;
-  const requestsAt = [], writesAt = [];
+  let startupReads = 0, startupMs = 0;
+  const requestMs = [];
+  const requestsAt = [], writesAt = [], messagesMade = [], rowsAt = [], wire = [];
+  let requestIndex = -1;
+  let entryRows = 0;
   try {
     for await (const line of createInterface({ input: proc.stdout })) {
       const msg = JSON.parse(line);
       if (msg.started) {
         started = true;
         startupReads = reads.length;
+        startupMs = msg.startupMs;
         if (onStarted) await onStarted(opens);
         continue;
       }
-      if ("requestIndex" in msg) { requestsAt[msg.requestIndex] = reads.length; writesAt[msg.requestIndex] = writes.length; continue; }
-      if (!msg.op) { frames.push(msg); continue; }
+      if ("requestDoneMs" in msg) { requestMs[requestIndex] = msg.requestDoneMs; continue; }
+      if ("messagesMade" in msg) { messagesMade.push(msg.messagesMade); continue; }
+      if ("requestIndex" in msg) {
+        requestIndex = msg.requestIndex;
+        rowsAt[requestIndex] = entryRows;
+        requestsAt[requestIndex] = reads.length;
+        writesAt[requestIndex] = writes.length;
+        continue;
+      }
+      if (!msg.op) {
+        frames.push(msg);
+        wire.push({ frame: msg, index: requestIndex, size: Buffer.byteLength(line) });
+        continue;
+      }
       const { op, args } = msg;
       let value;
       if (op === "sql.open") {
         opens.push(args.name);
-        const db = files.get(args.name);
+        // (an account's slot starts signed out on a `:memory:` database of its own before its account's is mounted:
+        // core_runtime's account_slots.pion)
+        const db = files.get(args.name) ?? (args.name === ":memory:" ? nodeSql(":memory:") : undefined);
         if (!db) throw new Error("unexpected database " + args.name);
         const id = handles.size + 1;
         handles.set(id, db);
@@ -184,8 +233,9 @@ export async function coldRuntime(dir, accounts, files, request, onStarted, stor
         if (op === "sql.all") {
           reads.push(args.sql);
           value = db.all(args.sql, args.params);
+          if (/^SELECT n, json FROM entry WHERE/i.test(args.sql)) entryRows += value.length;
         } else if (op === "sql.run" || op === "sql.exec") {
-          if ((op === "sql.run" || /\b(BEGIN|COMMIT|CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b/i.test(args.sql))) writes.push({ name: [...files].find(([, f]) => f === db)[0], sql: args.sql });
+          if ((op === "sql.run" || /\b(BEGIN|COMMIT|CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b/i.test(args.sql))) writes.push({ name: [...files].find(([, f]) => f === db)?.[0] ?? ":memory:", sql: args.sql });
           value = op === "sql.run" ? db.run(args.sql, args.params) : (db.exec(args.sql), null);
         } else if (op === "sql.inTransaction") value = db.raw.isTransaction;
         else if (op === "sql.close") value = null;
@@ -195,7 +245,7 @@ export async function coldRuntime(dir, accounts, files, request, onStarted, stor
     }
     const [code] = await exited;
     if (code !== 0 || !started) throw new Error(`startup exited ${code}`);
-    return { opens, reads, requestsAt, writesAt, startupReads, writes, frames };
+    return { opens, reads, requestsAt, writesAt, rowsAt, messagesMade, wire, startupReads, startupMs, requestMs, writes, frames };
   } finally {
     proc.stdin.end();
     proc.kill();

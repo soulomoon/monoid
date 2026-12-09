@@ -68,9 +68,15 @@ export function doing(state: string, cause: unknown, overview: J): { running: nu
   return { running: 0, doing: t("core-views.station.offline_short") };
 }
 
-export function listNote(stations: J[], any: boolean, loading: boolean, unread: string[]): J {
+export function listNote(stations: J[], any: boolean, loading: boolean, unread: string[], filtered = false): J {
   const is = (s: J, w: string) => get(s, "state") === w;
   if (any) return { reading: false, failing: [], empty: false };
+  // A filtered list (unread, mine, watching, hidden, project, tag) with 0 matching rows once at least one station's
+  // chats have been read is empty: unreachable or retrying peer stations stay on `trouble` rather than turning the
+  // empty filtered state into error pills and skeleton rows.
+  if (filtered && stations.some((s) => typeof get(s, "station") === "string" && !unread.includes(s.station))) {
+    return { reading: false, text: t("core-logic.looks.reading"), failing: [], empty: true };
+  }
   const connecting = stations.some((s) => is(s, "connecting"));
   const failing = loading
     ? []
@@ -107,9 +113,24 @@ export function waitNote(waiting: string[] | null, failing: { station: string; n
   };
 }
 
+/// A chat's link while it is down or coming back, in words; null while it is up. What is not the station being out of
+/// reach is said as what it is, never as 无法连接: its update under way (`cause: "updating"`, busy: it comes back by
+/// itself), one side too old for the other (`old`, a 426: which to update), the workspace's safe mode not letting this
+/// device in (`cause: "lock"`, with the station's own words of it).
 export function linkShown(link: J, name: string): J {
   const said = (key: string, named: string) => (name === "" ? t(key) : t(named, { name }));
   const state = get(link, "state");
+  const cause = get(link, "cause");
+  const old = get(link, "old");
+  // (a side too old before an update under way: the update is the station's own and ends by itself, the 426 is what
+  // the person has to act on, and it stands whether or not the station is also updating)
+  if (state === "error" && old === "app") return { tone: "trouble", text: said("core-logic.looks.link.oldApp", "core-logic.looks.link.oldApp.named"), detail: null };
+  if (state === "error" && old === "station") return { tone: "trouble", text: said("core-logic.looks.link.oldStation", "core-logic.looks.link.oldStation.named"), detail: null };
+  if (state !== "online" && cause === "updating") return { tone: "busy", text: said("core-logic.looks.link.updating", "core-logic.looks.link.updating.named") };
+  if ((state === "offline" || state === "error") && cause === "lock") {
+    const m = strOf(link, "message");
+    return { tone: "trouble", text: said("core-logic.looks.link.lock", "core-logic.looks.link.lock.named"), detail: m !== "" ? m : null };
+  }
   if (state === "offline" || state === "error") {
     const m = strOf(link, "message");
     let why: string | null = null;
@@ -308,7 +329,7 @@ export function outboxShown(outbox: J[]): J[] {
 export function outboxHeld(outbox: J[]): J[] {
   return outbox.map((e) => {
     if (get(e, "state") !== "failed" || get(e, "unreached") !== true || get(e, "final") === true) return e;
-    const { error: _error, ...rest } = e as Record<string, unknown>;
+    const { error: _error, errorCode: _errorCode, ...rest } = e as Record<string, unknown>;
     const { unsure: _unsure, ...left } = rest;
     return { ...left, state: "sending", waits: t("core-logic.looks.outbox.held"), ...(!outboxUnsure(e) ? { held: true } : {}) };
   });

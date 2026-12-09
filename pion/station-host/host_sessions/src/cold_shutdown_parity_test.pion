@@ -1,0 +1,350 @@
+// Parity tests for `station/test/cold-shutdown.test.ts` (RoomUses non-blocking close gate & restore settlement):
+// 1. Busy session refuses disposal immediately without setting/leaking `closing`, and once idle `try_begin_close` blocks new archives/restores.
+// 2. Directory removal runs only after active archive releases its lease and `try_begin_close` succeeds.
+// 3. A failed archive that releases its lease does not prevent subsequent disposal.
+// 4. In-flight background restores block disposal until released and `settle_restore_state` clears/records restore outcome.
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+import "host_vault"
+import "station_sys"
+
+fn cs_scratch(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/cold-shutdown-" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+test "parity(cold-shutdown): try_begin_close refuses busy session without wedging and blocks new leases once idle" {
+  let rooms = RoomUses::new()
+  debug_assert(rooms.start("s", true), "active archive acquires exclusive lease")
+  debug_assert(rooms.held("s"), "room held while archive writes")
+  // Busy: try_begin_close returns false immediately and does NOT leave `closing` set.
+  debug_assert(!rooms.try_begin_close("s"), "busy disposal returns false immediately")
+  rooms.end("s")
+  // Because `closing` was never leaked, a normal restore lease can still be acquired after busy refusal.
+  debug_assert(rooms.start_restore("s"), "no permanent wedge after busy refusal")
+  rooms.end("s")
+  // Now idle: try_begin_close succeeds and blocks any new archive/restore/stopped leases until finish_close.
+  debug_assert(rooms.try_begin_close("s"), "idle disposal acquires close gate")
+  debug_assert(!rooms.start("s", true), "queued archive blocked while closing")
+  debug_assert(!rooms.start_restore("s"), "restore blocked while closing")
+  debug_assert(!rooms.start_stopped("s"), "stopped hold blocked while closing")
+  rooms.finish_close("s")
+  debug_assert(!rooms.held("s"), "no leases remain")
+}
+
+test "parity(cold-shutdown): directory removal proceeds only after active archive releases lease" {
+  let dir = cs_scratch("pack-dir")
+  let rooms = RoomUses::new()
+  debug_assert(rooms.start("s", true), "archive acquires room")
+  debug_assert(!rooms.try_begin_close("s"), "disposal refused while archive writes")
+  debug_assert(station_sys::write_file_mode(dir + "/archive-writing", "archive".to_bytes(), 384, false), "archive writes file")
+  rooms.end("s")
+  debug_assert(rooms.try_begin_close("s"), "disposal acquires close gate after archive settles")
+  debug_assert(host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir).is_ok(), "remove directory after archive settled")
+  rooms.finish_close("s")
+  debug_assert(station_sys::lstat_raw(dir).is_none(), "no archive write recreates directory after removal")
+}
+
+test "parity(cold-shutdown): an archive that fails still releases its lease so disposal succeeds" {
+  let rooms = RoomUses::new()
+  debug_assert(rooms.start("s", true), "archive starts")
+  let archive_res : Result[Unit, String] = Err("archive failed")
+  debug_assert(archive_res.is_err(), "archive failed")
+  rooms.end("s")
+  debug_assert(rooms.try_begin_close("s"), "disposal succeeds after failing archive releases lease")
+  rooms.finish_close("s")
+  debug_assert(!rooms.held("s"), "room is cleanly released")
+}
+
+test "parity(cold-shutdown): in-flight background restore blocks disposal until settled" {
+  let dir = cs_scratch("restore-dir")
+  let rooms = RoomUses::new()
+  let key = "s-restore-" + station_sys::random_hex(4).unwrap_or("0000")
+  let held = RESTORES.lock()
+  held.set(key, "")
+  RESTORES.unlock()
+  debug_assert(rooms.start_restore(key), "background restore acquires restore lease")
+  debug_assert(!rooms.try_begin_close(key), "disposal refused while background restore runs")
+  debug_assert(station_sys::write_file_mode(dir + "/restore-writing", "restore".to_bytes(), 384, false), "restore writes file")
+  debug_assert(settle_restore_state(key, Ok(())).is_none(), "RESTORES cleared on Ok")
+  rooms.end(key)
+  debug_assert(rooms.try_begin_close(key), "disposal acquires close gate after restore settles")
+  debug_assert(!rooms.start_restore(key), "no new restore starts while closing")
+  debug_assert(host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir).is_ok(), "remove directory after restore settled")
+  rooms.finish_close(key)
+  debug_assert(station_sys::lstat_raw(dir).is_none(), "no background restore recreates directory after removal")
+  debug_assert(settle_restore_state(key, Err("restore boom")) == Some("restore boom"), "failed restore recorded")
+  let left = RESTORES.lock()
+  let _ = left.remove(key)
+  RESTORES.unlock()
+}
+
+test "warm unarchive skips background restore lease while cold, transcript, copy, or held rooms still schedule restore" {
+  let dir = cs_scratch("warm-unarchive")
+  let db = wt_setup_db(dir)
+  let room = dir + "/sessions/chat/warm-1"
+  let ws = room + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws), "mkdir warm workspace")
+  let key = "chat:warm-1"
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,archived_at,archived_by) VALUES(?1,'ember',?1,'claude','cc','m',?2,'tw',0,100,100,200,'manual')",
+      [base_codec::json_str(key), base_codec::json_str(ws)],
+    ).is_ok(),
+    "insert warm archived session",
+  )
+  let owner = wt_test_owner(dir)
+  // 1. Warm session (no cold markers, no runtime_session_id, no transcript copy, no active lease): needs_restore == false.
+  debug_assert(!session_needs_restore(db, owner, key), "warm session needs no background restore")
+
+  // 2. Active room lease -> needs_restore == true.
+  debug_assert(owner.rooms.start(key, true), "acquire maintenance lease")
+  debug_assert(session_needs_restore(db, owner, key), "held room requires restore")
+  owner.rooms.end(key)
+  debug_assert(!session_needs_restore(db, owner, key), "released room returns to warm")
+
+  // 3. Cold marker -> needs_restore == true.
+  let cold_file = room + "/cold"
+  debug_assert(station_sys::write_file_mode(cold_file, "1".to_bytes(), 384, false), "write cold marker")
+  debug_assert(session_needs_restore(db, owner, key), "cold room requires restore")
+  debug_assert(station_sys::unlink(cold_file), "remove cold marker")
+
+  // 4. Worktree lock file -> needs_restore == true.
+  let locks_file = room + "/workspace-locks.json"
+  debug_assert(station_sys::write_file_mode(locks_file, "[]".to_bytes(), 384, false), "write locks file")
+  debug_assert(session_needs_restore(db, owner, key), "locked worktree room requires restore")
+  debug_assert(station_sys::unlink(locks_file), "remove locks file")
+
+  // 5. Transcript archive copy -> needs_restore == true.
+  let copy_dir = dir + "/archive/transcripts"
+  let copy_file = copy_dir + "/" + key + ".jsonl.zst"
+  debug_assert(station_sys::mkdir_p(copy_dir), "mkdir archive transcripts")
+  debug_assert(station_sys::write_file_mode(copy_file, "x".to_bytes(), 384, false), "write transcript copy")
+  debug_assert(session_needs_restore(db, owner, key), "transcript copy requires restore")
+  debug_assert(station_sys::unlink(copy_file), "remove transcript copy")
+
+  // 6. Non-empty runtime_session_id -> needs_restore == true.
+  debug_assert(db.run("UPDATE sessions SET runtime_session_id='rt-1' WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "set runtime_session_id")
+  debug_assert(session_needs_restore(db, owner, key), "session with runtime_session_id requires restore")
+  debug_assert(db.run("UPDATE sessions SET runtime_session_id='' WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "clear runtime_session_id")
+  debug_assert(!session_needs_restore(db, owner, key), "warm again")
+
+  // 7. Unarchiving a warm session via show_again_at clears any stale RESTORES error, schedules no restore,
+  // and leaves owner.rooms idle so an immediate delete close gate succeeds without 409.
+  let held = RESTORES.lock()
+  held.set(key, "previous restore error")
+  RESTORES.unlock()
+  let events = MemberEvents::{ data: dir, db: db, log: host_http::EventLog::new("run-1"), clients: Map::new(), local_clients: Map::new(), next_local: 1L, last_overview: None, overview_seq: 0L, live_now: Map::new(), handed: Map::new(), listened: 0L, local_listened: false, next_ping: 0L, samples: EventSamples::new(), told_overviews: Map::new(), status_sink: None, status_procs: None, last_rows_made_with: None, shared: SharedEventsState::new() }
+  let warm_plan = match show_again_at(db, owner, events, key, 300L) {
+    Ok(xs) => xs
+    Err(e) => panic("show_again_at warm failed: " + e)
+  }
+  debug_assert(warm_plan.length() == 0, "warm unarchive schedules zero restores")
+  let after = RESTORES.lock()
+  let cleared = after.get(key).is_none()
+  RESTORES.unlock()
+  debug_assert(cleared, "stale restore error cleared even when warm")
+  debug_assert(!owner.rooms.held(key), "warm show_again_at must not take a restore room lease")
+  debug_assert(owner.rooms.try_begin_close(key), "immediate delete close gate succeeds after warm unarchive")
+  owner.rooms.finish_close(key)
+
+  // 8. When cold, show_again_at returns the session in the restore list.
+  debug_assert(station_sys::write_file_mode(cold_file, "1".to_bytes(), 384, false), "re-write cold marker")
+  let cold_plan = match show_again_at(db, owner, events, key, 400L) {
+    Ok(xs) => xs
+    Err(e) => panic("show_again_at cold failed: " + e)
+  }
+  debug_assert(cold_plan == [key], "cold unarchive schedules restore for key")
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+test "parity(cold-shutdown): single-call delete_local_session_deferred waits for active archive Release, skips queued archive, survives failed archive, and waits for background restore" {
+  let dir = cs_scratch("deferred-dispose")
+  let db = wt_setup_db(dir)
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let owner = wt_test_owner(dir)
+  let key1 = "chat:cs-defer-1"
+  let room1 = dir + "/sessions/chat/cs-defer-1"
+  let ws1 = room1 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws1), "mkdir ws1")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES(?1,'ember',?1,'claude','cc','m',?2,'t1',0,100,100)",
+      [base_codec::json_str(key1), base_codec::json_str(ws1)],
+    ).is_ok(),
+    "insert key1",
+  )
+
+  // Case 1 & 2: Active archive holds room; single-call delete_local_session_deferred_at defers without blocking,
+  // blocks queued archive behind it (packs == 1), waits until active archive writes & releases, then removes dir.
+  let mut packs = 0
+  debug_assert(owner.rooms.start(key1, true), "active archive acquires exclusive lease")
+  packs += 1
+  let done1 : Channel[host_http::Reply] = Channel::new(1)
+  let immediate1 = delete_local_session_deferred_at(None, 500L, db, jobs, owner, key1, None, None, None, host_http::Pending::waiting(done1))
+  debug_assert(immediate1.is_none(), "delete_local_session_deferred_at must defer while archive is active")
+  debug_assert(station_sys::lstat_raw(ws1).is_some(), "workspace must not be removed while archive is writing")
+  // Queued archive behind active one is skipped once closing is set.
+  if owner.rooms.start(key1, true) {
+    packs += 1
+    owner.rooms.end(key1)
+  }
+  debug_assert(packs == 1, "queued archive must be skipped after disposal begins")
+  // Active archive writes file and releases via rooms.end + complete_pending_closes_at (as handle_release does).
+  debug_assert(station_sys::write_file_mode(ws1 + "/archive-writing", "archive".to_bytes(), 384, false), "archive writes file")
+  owner.rooms.end(key1)
+  complete_pending_closes_at(None, 501L, db, jobs, owner, key1, None, None, None)
+  let rep1 = match done1.recv() { Some(r) => r; None => panic("expected deferred delete reply 1") }
+  debug_assert(rep1.status == 200, "deferred delete succeeded after active archive released, got " + rep1.status.to_string())
+  debug_assert(station_sys::lstat_raw(ws1).is_none(), "workspace removed after archive settled")
+  debug_assert(!owner.rooms.held(key1), "no leases remain after deferred delete")
+
+  // Case 3: An archive that fails while closing still releases its lease and disposal succeeds (200).
+  let key2 = "chat:cs-defer-2"
+  let room2 = dir + "/sessions/chat/cs-defer-2"
+  let ws2 = room2 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws2), "mkdir ws2")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES(?1,'ember',?1,'claude','cc','m',?2,'t2',0,100,100)",
+      [base_codec::json_str(key2), base_codec::json_str(ws2)],
+    ).is_ok(),
+    "insert key2",
+  )
+  debug_assert(owner.rooms.start(key2, true), "failing archive starts")
+  let done2 : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(delete_local_session_deferred_at(None, 600L, db, jobs, owner, key2, None, None, None, host_http::Pending::waiting(done2)).is_none(), "deferred while failing archive runs")
+  let failed_archive : Result[Unit, String] = Err("archive failed")
+  debug_assert(failed_archive.is_err(), "archive failed")
+  owner.rooms.end(key2)
+  complete_pending_closes_at(None, 601L, db, jobs, owner, key2, None, None, None)
+  let rep2 = match done2.recv() { Some(r) => r; None => panic("expected deferred delete reply 2") }
+  debug_assert(rep2.status == 200, "disposal succeeds even when active archive failed")
+  debug_assert(station_sys::lstat_raw(ws2).is_none(), "ws2 removed")
+
+  // Case 4: In-flight background restore blocks disposal until settled; drain_close_waiters_stopping answers 503 on stop.
+  let key3 = "chat:cs-defer-3"
+  let room3 = dir + "/sessions/chat/cs-defer-3"
+  let ws3 = room3 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws3), "mkdir ws3")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES(?1,'ember',?1,'claude','cc','m',?2,'t3',0,100,100)",
+      [base_codec::json_str(key3), base_codec::json_str(ws3)],
+    ).is_ok(),
+    "insert key3",
+  )
+  debug_assert(owner.rooms.start_restore(key3), "background restore acquires restore lease")
+  let done3 : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(delete_local_session_deferred_at(None, 700L, db, jobs, owner, key3, None, None, None, host_http::Pending::waiting(done3)).is_none(), "disposal waits for background restore")
+  debug_assert(station_sys::write_file_mode(ws3 + "/restore-writing", "restore".to_bytes(), 384, false), "restore writes file")
+  debug_assert(settle_restore_state(key3, Ok(())).is_none(), "settle restore ok")
+  owner.rooms.end(key3)
+  complete_pending_closes_at(None, 701L, db, jobs, owner, key3, None, None, None)
+  let rep3 = match done3.recv() { Some(r) => r; None => panic("expected deferred delete reply 3") }
+  debug_assert(rep3.status == 200, "disposal succeeds after background restore settles")
+  debug_assert(station_sys::lstat_raw(ws3).is_none(), "no restore write recreates ws3 after disposal")
+
+  // Stopping drains any remaining pending close waiters with 503 without hanging.
+  let key4 = "chat:cs-defer-stop"
+  debug_assert(owner.rooms.start(key4, true), "lease key4")
+  let done4 : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(delete_local_session_deferred_at(None, 800L, db, jobs, owner, key4, None, None, None, host_http::Pending::waiting(done4)).is_none(), "defer key4")
+  for p in owner.rooms.drain_close_waiters_stopping() {
+    p.answer(reply(503, "station stopping"))
+  }
+  let rep4 = match done4.recv() { Some(r) => r; None => panic("expected 503 stopping reply") }
+  debug_assert(rep4.status == 503, "stopping drains pending close with 503")
+  owner.rooms.end(key4)
+
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+test "parity(cold-shutdown): worker release_room routes through actor Request::Release so PwRun/GrantJob::Run refusal wakes deferred delete waiters" {
+  let rooms = RoomUses::new()
+  let box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_res { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let key = "chat:worker-rel-1"
+  debug_assert(rooms.start(key, false), "worker acquires shared lease")
+  // Queue a GrantJob::Run and refuse it as pool shutdown / worker completion does: must send Request::Release(key) to box!
+  let done_run : Channel[host_http::Reply] = Channel::new(1)
+  let ask = RunAsk::{
+    caller: host_vault::Caller::{ token: "t", workspace: "ws" },
+    home: "ws", session: key, grant: "g1", command: "echo hi", cwd: "/tmp", under: "", station: "", env: "", seconds: 10L, req_stop: None, stop_id: 0L,
+  }
+  let job = GrantJob::Run(ask, box, rooms, "1", host_http::Pending::waiting(done_run))
+  job.refuse("mutated")
+  match box.receive() {
+    Some(Request::Release(k)) => debug_assert(k == key, "GrantJob::Run::refuse sent Request::Release for " + key)
+    _ => panic("GrantJob::Run::refuse bypassed actor mailbox instead of sending Request::Release")
+  }
+  rooms.end(key)
+  box.stop()
+}
+
+test "parity(vault-once-handover): real vault_command pre-enqueue registration cancels queued run on VaultRuns::archived without cancelling other session or door.stop" {
+  let dir = scratch("vault-cmd-pre-enqueue")
+  let db = match sql_db::Db::attach(":memory:") { Ok(d) => d; Err(e) => panic("db: " + e.message) }
+  debug_assert(
+    db.exec(
+      "CREATE TABLE sessions (key TEXT PRIMARY KEY, workspace TEXT NOT NULL, archived_at INTEGER);" +
+      "INSERT INTO sessions(key, workspace, archived_at) VALUES('s-a', '" + dir + "', NULL);" +
+      "INSERT INTO sessions(key, workspace, archived_at) VALUES('s-b', '" + dir + "', NULL);",
+    ).is_ok(),
+    "seed sessions table",
+  )
+  let door_stop = host_runtime::CancelToken::new()
+  let box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_res { Ok(b) => b; Err(e) => panic("box: " + e) }
+  let rooms = RoomUses::new()
+  let stops = VaultStopBook::new()
+  let waits = WaitPool::new(1, 8)
+  let pool = WaitPool::new(1, 8)
+  let args = match base_codec::json_parse("{\"grant\":\"g-once\",\"command\":\"echo hi\"}") { Ok(j) => j; Err(e) => panic(e) }
+  let done_a : Channel[host_http::Reply] = Channel::new(1)
+  let done_b : Channel[host_http::Reply] = Channel::new(1)
+
+  // Submit both requests through production vault_command(..., stops=Some(stops)) while pool has no worker yet (stays queued).
+  match vault_command(None, waits, pool, box, rooms, "secret_run", db, "", "s-a", "tok-a", Some("ws"), args, base_codec::json_int(1), host_http::Pending::waiting(done_a), stops=Some(stops), home_override="ws") {
+    Ok(_) => ()
+    Err(e) => panic("vault_command s-a failed: " + e)
+  }
+  match vault_command(None, waits, pool, box, rooms, "secret_run", db, "", "s-b", "tok-b", Some("ws"), args, base_codec::json_int(2), host_http::Pending::waiting(done_b), stops=Some(stops), home_override="ws") {
+    Ok(_) => ()
+    Err(e) => panic("vault_command s-b failed: " + e)
+  }
+
+  // Cancel s-a via VaultStopBook::cancel_session (called by VaultRuns::archived) while BOTH requests are still queued in pool.
+  let _ = stops.cancel_session("s-a")
+
+  // Inspect both queued jobs from pool.queue: s-a's per-request token MUST already be cancelled, s-b & door_stop MUST stay active.
+  let job_a = match pool.queue.try_recv() { Ok(Some(Grant(Run(a, _, _, _, _)))) => a; _ => panic("expected queued Grant::Run for s-a") }
+  let job_b = match pool.queue.try_recv() { Ok(Some(Grant(Run(b, _, _, _, _)))) => b; _ => panic("expected queued Grant::Run for s-b") }
+  debug_assert(job_a.session == "s-a" && job_b.session == "s-b", "queued sessions match")
+  let tok_a = match job_a.req_stop { Some(t) => t; None => panic("missing req_stop on s-a") }
+  let tok_b = match job_b.req_stop { Some(t) => t; None => panic("missing req_stop on s-b") }
+  debug_assert(host_runtime::cancelled(tok_a), "queued s-a token cancelled by VaultStopBook::cancel_session before worker start")
+  debug_assert(!host_runtime::cancelled(tok_b), "other session s-b token remains active")
+  debug_assert(!host_runtime::cancelled(door_stop), "station door_stop remains active")
+
+  // Cancelling s-b cancels s-b's token too, still leaving door_stop untouched.
+  let _ = stops.cancel_session("s-b")
+  debug_assert(host_runtime::cancelled(tok_b), "s-b token cancelled by VaultStopBook::cancel_session")
+  debug_assert(!host_runtime::cancelled(door_stop), "door_stop still active after all session archives")
+
+  stops.end("s-a", job_a.stop_id)
+  stops.end("s-b", job_b.stop_id)
+  rooms.end("s-a")
+  rooms.end("s-b")
+  waits.stop()
+  pool.stop()
+  box.stop()
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+}

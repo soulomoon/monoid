@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { usageNow } from "./reference/usage.ts";
+import { usageNow as usageNowRun } from "../src/read/usage.ts";
 import { goesAfresh } from "../src/sessions/afresh.ts";
 import { sessionKey } from "../src/sessions/hub.ts";
 import { configure } from "../src/sessions/lifecycle.ts";
@@ -262,6 +263,32 @@ test("cleared to go on afresh, its usage no longer says the context before nor i
   await settle();
   assert.notEqual(r.session(key).runtimeSessionId, null);
   assert.deepEqual(context(), [undefined, true, undefined], "warmed");
+  await r.close();
+});
+
+test("an Antigravity CLI chat's cache is taken to be over an hour after its last call where its station is set to: then it goes afresh as Claude's would", async () => {
+  const r = new Rig();
+  const { key } = await done(r);
+  r.store.db.prepare("UPDATE sessions SET runtime = 'agy' WHERE key = ?").run(key);
+  r.store.db.prepare("UPDATE runtime_sessions SET at = 0 WHERE session_key = ?").run(key);
+  const at = Date.now() - 2 * 3_600_000;
+  r.store.recordUsage(`/t/${key}`, { session: key, offset: 1, model: "gemini-4-neon" }, "agy", [[
+    { id: "g1", at, model: "gemini-4-neon", subagent: false, fast: false, input: 10, cacheRead: 150_000, cacheWrite: 0, cacheWriteLong: 0, output: 1, calls: 1, context: 300_000, window: null },
+    { turn: null, person: null, thread: null, profile: null },
+  ]]);
+  const u = usageNowRun(r.store, key)!;
+  assert.equal(u.cacheMs, 3_600_000);
+  assert.equal(u.lastCallAt, at);
+  assert.equal(goesAfresh(r.hub, key, Date.now()), false, "the station not set to: it goes on");
+  r.edit((raw) => { raw.afreshWhenCold = true; raw.afreshAbove = 5; });
+  assert.equal(goesAfresh(r.hub, key, Date.now()), false, "its hour not counted (agyColdAfterHour off, the default): it goes on");
+  r.edit((raw) => { raw.agyColdAfterHour = true; });
+  assert.equal(goesAfresh(r.hub, key, Date.now()), true, "set to: woken past the hour, it starts afresh whatever the threshold");
+  assert.equal(goesAfresh(r.hub, key, at + 30 * 60_000), false, "within the hour it goes on");
+  r.edit((raw) => { raw.afreshWhenCold = false; });
+  assert.equal(goesAfresh(r.hub, key, Date.now()), true, "its own switch alone, Claude Code's off: it starts afresh");
+  r.store.db.prepare("UPDATE sessions SET afresh = 0 WHERE key = ?").run(key);
+  assert.equal(goesAfresh(r.hub, key, Date.now()), false, "its chat chose to go on: it goes on");
   await r.close();
 });
 

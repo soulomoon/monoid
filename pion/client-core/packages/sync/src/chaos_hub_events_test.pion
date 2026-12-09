@@ -1,0 +1,365 @@
+// Seeded chaos over the joint path a station's `/events` takes behind a Hub: a real `StationEvents` reading
+// `HubWrappedStation::event_stream` over the real `HubClientPool` (`chaos_hub_wire_test.pion`'s scripted Hub), falling
+// back to a P2P stream while the Hub cannot carry it and back to the Hub as it can again. Checked with panics: the cursor
+// never goes back nor past what was served, a stream the core let go of never moves it, and once the Hub is healthy the
+// stream is carried by the Hub again and caught up, without a loop of opens.
+import "base_codec"
+import "effect"
+import "outbox"
+
+struct HeStream {
+  no : Int
+  hub : Bool
+  sock : Option[CxSock]
+  sid : Int64
+  p2p : Option[CxP2pEvents]
+  since : Int
+  mut next_id : Int
+  mut headed : Bool
+  mut ended : Bool
+}
+
+struct He {
+  cx : Cx
+  sim : SimAccountDb
+  ev : StationEvents
+  streams : Array[HeStream]
+  violations : Array[String]
+  // the property each violation broke (`HE_*`), one for each
+  broke : Array[String]
+  mut served : Int
+  mut prev_cursor : Int
+  mut p2p_seen : Int
+  mut wakes : Int
+}
+
+fn he_since_of(path : String) -> Int {
+  ce_since(path)
+}
+
+fn He::new(seed : Int) -> He {
+  let cx = Cx::new(seed, hold_events=true)
+  let sim = SimAccountDb::new(cx.rt)
+  let db = match sql::Sql::open(sim.sh, "acct-hub-events") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let station = cx.station
+  let ev = StationEvents::new("a", "a/s", db, outbox::FrameOutbox::new(fn() -> Unit {}), station.transport())
+  ev.set_event_stream(Some(station.event_stream()))
+  ev.hub_alive = Some(fn() -> Bool { station.hub_alive() })
+  ev.start(cx.rt)
+  let he = He::{ cx, sim, ev, streams: [], violations: [], broke: [], served: 0, prev_cursor: 0, p2p_seen: 0, wakes: 0 }
+  // (`he` holds `cx`, and this hook holds `he`: a cycle `He::dispose` breaks however a run ends)
+  cx.on_delivered = fn(data : Bytes) -> Unit { he.frame_delivered(data) }
+  he.pump()
+  he
+}
+
+// The properties a run checks (`HE_*`), named in every violation and in a shrunk case's `PROP-FAIL` line.
+let HE_CURSOR : String = "cursor_monotonic"
+let HE_STALE : String = "stale_stream_silent"
+let HE_HEAL : String = "hub_fallback_and_heal"
+let HE_WIRE : String = "hub_wire_contract"
+
+fn He::violate(self : He, property : String, text : String) -> Unit {
+  self.violations.push(property + ": " + text)
+  self.broke.push(property)
+}
+
+/// What the scripted Hub saw go wrong on the wire, taken as broken `HE_WIRE`.
+fn He::take_hub_violations(self : He) -> Unit {
+  for v in self.cx.violations { self.violate(HE_WIRE, "hub: " + v) }
+  self.cx.violations.clear()
+}
+
+/// Everything a run made let go of, however it ended (a violation half way included): the events and the pool
+/// closed, what is left settled, the delivery hook that holds `self` and the stood-in database's hold on itself
+/// dropped, so no run keeps the last alive.
+fn He::dispose(self : He) -> Unit {
+  self.cx.on_delivered = fn(_ : Bytes) -> Unit {}
+  self.ev.dispose()
+  self.cx.pool.close()
+  self.cx.settle_all(20)
+  self.sim.dispose()
+}
+
+/// Shell calls read, new `/events` streams taken up on either side, the Hub's other asks answered 404.
+fn He::pump(self : He) -> Unit {
+  for _ in 0..<20 {
+    self.cx.pump()
+    let mut moved = false
+    for s in self.cx.live_socks() {
+      let keep : Array[(Int64, Bool)] = []
+      for o in s.opens {
+        let meta = s.metas.get(o.0).unwrap_or("")
+        if o.1 && meta.contains("/events") {
+          let path = match base_codec::json_parse(meta) { base_codec::JsonParseResult::Ok(j) => j_str(j, "path"); _ => "" }
+          let since = he_since_of(path)
+          self.streams.push(HeStream::{ no: self.streams.length(), hub: true, sock: Some(s), sid: o.0, p2p: None, since, next_id: since + 1, headed: false, ended: false })
+          moved = true
+        } else if o.1 {
+          keep.push(o)
+        } else {
+          // (a read of the station's lists: none here)
+          s.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(cx_res(o.0, HUB_FIN, "{\"status\":404,\"headers\":[]}", Bytes::new(0)))))
+          moved = true
+        }
+      }
+      s.opens.clear()
+      for o in keep { s.opens.push(o) }
+    }
+    while self.p2p_seen < self.cx.p2p_events.length() {
+      let p = self.cx.p2p_events[self.p2p_seen]
+      self.p2p_seen += 1
+      let since = he_since_of(p.path)
+      self.streams.push(HeStream::{ no: self.streams.length(), hub: false, sock: None, sid: 0L, p2p: Some(p), since, next_id: since + 1, headed: false, ended: false })
+      moved = true
+    }
+    if !moved { return }
+  }
+}
+
+/// The events `body` carries counted served as it is handed to the client (each written whole: `he_events`).
+fn He::served_up_to(self : He, body : Bytes) -> Unit {
+  let text = bytes_to_str(body)
+  for line in text.split("\n") {
+    if line.starts_with("id: ") {
+      let raw = line.slice(4, line.length())
+      let id = ce_num(if raw.ends_with("\r") { raw.slice(0, raw.length() - 1) } else { raw })
+      if id >= 0 && id < 1000000 && id > self.served { self.served = id }
+    }
+  }
+}
+
+/// A Hub frame handed to the client: the events of its body served.
+fn He::frame_delivered(self : He, data : Bytes) -> Unit {
+  match hub_decode(data) {
+    Some(f) => if f.kind == HUB_DATA {
+      self.served_up_to(f.payload)
+    } else if f.kind == HUB_RES {
+      match hub_meta_at(f.payload, 0) {
+        Some(m) => self.served_up_to(m.body)
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+fn He::check(self : He, what : String) -> Unit {
+  let c = ce_cursor(self.ev)
+  if c < 0 { self.violate(HE_CURSOR, what + ": unreadable cursor") }
+  if c < self.prev_cursor { self.violate(HE_CURSOR, what + ": cursor went back " + self.prev_cursor.to_string() + " -> " + c.to_string()) }
+  if c > self.served { self.violate(HE_CURSOR, what + ": cursor " + c.to_string() + " past served " + self.served.to_string()) }
+  self.prev_cursor = c
+  for s in self.streams {
+    if s.since > self.served { self.violate(HE_CURSOR, "stream " + s.no.to_string() + " asked since=" + s.since.to_string() + " never served") }
+  }
+}
+
+fn He::latest(self : He) -> Option[HeStream] {
+  if self.streams.length() == 0 { None } else { Some(self.streams[self.streams.length() - 1]) }
+}
+
+fn he_events(s : HeStream, n : Int, crlf : Bool) -> Bytes {
+  let sb = StringBuilder::new()
+  let nl = if crlf { "\r\n" } else { "\n" }
+  for _ in 0..<n {
+    let id = s.next_id
+    s.next_id += 1
+    sb.write_string("event: workload" + nl + "id: " + id.to_string() + nl + "data: {\"t\":\"负载\"}" + nl + nl)
+  }
+  sb.to_string().to_bytes()
+}
+
+/// `n` events written on `s` (a head first where none was), told as they are written; line ends and whether a head
+/// says the stream resumed drawn from the run's seed.
+fn He::write(self : He, s : HeStream, n : Int) -> Unit {
+  let rng = self.cx.rt.rng
+  self.write_as(s, n, fn() -> Bool { rng.chance(0.3) }, fn() -> Bool { rng.chance(0.5) })
+}
+
+/// `n` events written on `s` (a head first where none was), told as they are written: CRLF line ends where `crlf`
+/// says, a Hub head saying the stream resumed where `resumed` says (asked only for a head after `since`).
+fn He::write_as(self : He, s : HeStream, n : Int, crlf : () -> Bool, resumed : () -> Bool) -> Unit {
+  if s.ended { return }
+  let stale = match self.latest() { Some(l) => l.no != s.no; None => true }
+  if stale && s.next_id < 1000000 { s.next_id = 1000000 + s.no * 1000 }
+  let body = he_events(s, n, crlf())
+  let before = ce_cursor(self.ev)
+  match (s.sock, s.p2p) {
+    (Some(sock), _) => {
+      if sock.ended || sock.told_close || sock.reset.get(s.sid) == Some(true) { return }
+      let frame = if !s.headed {
+        s.headed = true
+        let said = if s.since > 0 && resumed() { "[[\"stillfail-resumed\",\"1\"]]" } else { "[]" }
+        cx_res(s.sid, HUB_SSE_PRIO, "{\"status\":200,\"headers\":" + said + "}", body)
+      } else {
+        cx_frame(HUB_DATA, s.sid, HUB_SSE_PRIO, body)
+      }
+      sock.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(frame)))
+      while self.cx.deliver(sock) { self.pump() }
+    }
+    (None, Some(p)) => {
+      if p.open.is_done() || p.dead { return }
+      if !s.headed {
+        s.headed = true
+        (p.on_headers)([])
+      }
+      self.served_up_to(body)
+      (p.on_piece)(body)
+    }
+    _ => ()
+  }
+  let _ = self.cx.rt.run_ready()
+  self.pump()
+  if stale && ce_cursor(self.ev) != before {
+    self.violate(HE_STALE, "stream " + s.no.to_string() + " (let go of; latest " + (self.streams.length() - 1).to_string() + ") moved the cursor " + before.to_string() + " -> " + ce_cursor(self.ev).to_string())
+  }
+}
+
+fn He::end(self : He, s : HeStream, fail : Bool) -> Unit {
+  if s.ended { return }
+  s.ended = true
+  match (s.sock, s.p2p) {
+    (Some(sock), _) => if !sock.ended && !sock.told_close {
+      let frame = if fail { cx_frame(HUB_RST, s.sid, HUB_SSE_PRIO, hub_number(9L, 2)) } else if s.headed {
+        cx_frame(HUB_DATA, s.sid, HUB_SSE_PRIO | HUB_FIN, Bytes::new(0))
+      } else {
+        cx_res(s.sid, HUB_SSE_PRIO | HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0))
+      }
+      sock.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(frame)))
+      while self.cx.deliver(sock) { self.pump() }
+    }
+    (None, Some(p)) => if !p.open.is_done() && !p.dead {
+      if fail { let _ = p.open.fail(effect::EffectError::Custom("p2p stream reset")) } else { let _ = p.open.succeed(()) }
+    }
+    _ => ()
+  }
+  let _ = self.cx.rt.run_ready()
+  self.pump()
+}
+
+fn He::step(self : He) -> Unit {
+  let cx = self.cx
+  let rng = cx.rt.rng
+  let roll = rng.below(100)
+  let n = self.streams.length()
+  if roll < 8 {
+    cx.answer_open(rng.chance(0.85))
+  } else if roll < 26 {
+    cx.ack_send(rng.chance(0.99), true)
+  } else if roll < 44 {
+    let live = cx.live_socks()
+    if live.length() > 0 { let _ = cx.deliver(live[rng.below(live.length())]) }
+  } else if roll < 62 {
+    if n > 0 {
+      let s = if rng.chance(0.75) { self.streams[n - 1] } else { self.streams[rng.below(n)] }
+      self.write(s, if rng.chance(0.15) { rng.between(17, 40) } else { rng.between(1, 4) })
+    }
+  } else if roll < 66 {
+    if n > 0 { self.end(self.streams[if rng.chance(0.7) { n - 1 } else { rng.below(n) }], rng.chance(0.5)) }
+  } else if roll < 69 {
+    let live = cx.live_socks()
+    if live.length() > 0 && rng.chance(0.5) { cx.remote_end(live[rng.below(live.length())], rng.chance(0.5)) }
+  } else if roll < 72 {
+    // the Hub says the station is gone or back
+    let live = cx.live_socks()
+    if live.length() > 0 {
+      let st = if rng.chance(0.5) { "offline" } else { "online" }
+      live[rng.below(live.length())].queue.push((base_codec::json_obj([("text", base_codec::json_str("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"s\",\"status\":\"" + st + "\",\"at\":" + cx.rt.now().to_string() + "}"))]), None))
+    }
+  } else if roll < 84 {
+    cx.rt.advance(rng.between(1, if rng.chance(0.05) { 60000 } else { 3000 }))
+  } else if roll < 87 {
+    self.wakes += 1
+    let suspect = rng.chance(0.4)
+    cx.pool.note_wake(suspect, !suspect)
+    self.ev.note_wake(cx.rt, self.wakes, true)
+  } else {
+    let _ = cx.rt.run_ready()
+  }
+  let _ = cx.rt.run_ready()
+  self.pump()
+  self.take_hub_violations()
+  self.check("step")
+}
+
+fn he_dump(he : He) -> String {
+  let parts : Array[String] = []
+  for s in he.streams {
+    parts.push("#" + s.no.to_string() + (if s.hub { " hub sid=" + s.sid.to_string() } else { " p2p" }) + " since=" + s.since.to_string() + " next=" + s.next_id.to_string() + " ended=" + s.ended.to_string() + (match s.p2p { Some(p) => " done=" + p.open.is_done().to_string() + " dead=" + p.dead.to_string() + " why=" + p.code; None => "" }))
+  }
+  "cursor=" + ce_cursor(he.ev).to_string() + " served=" + he.served.to_string() + " t=" + he.cx.rt.now().to_string() + " hub_alive=" + he.cx.station.hub_alive().to_string() + " state=" + (match he.ev.connection_state() { ConnectionState::Connected => "connected"; ConnectionState::Connecting => "connecting"; ConnectionState::Reconnecting(d) => "reconnecting " + d.to_string(); ConnectionState::Disconnected(w) => "disconnected " + w; _ => "other" }) + " streams: " + parts.join("; ")
+}
+
+fn he_run(seed : Int, steps : Int) -> Option[String] {
+  let he = He::new(seed)
+  let out = he_run_on(he, steps)
+  he.dispose()
+  out
+}
+
+fn he_run_on(he : He, steps : Int) -> Option[String] {
+  for _ in 0..<steps {
+    he.step()
+    if he.violations.length() > 0 { return Some(he.violations.join(" | ") + "\n" + he_dump(he)) }
+  }
+  he_heal(he)
+}
+
+/// Healthy from the step after the last: the Hub answers everything, says the station is online, the newest stream
+/// fed. Within 600 s the stream is carried by the Hub again (or stays on P2P where the Hub timed out on it) and caught
+/// up, with at most 4 streams opened meanwhile; none where it is.
+fn he_heal(he : He) -> Option[String] {
+  he_heal_by(he, fn(rounds : Int) -> Unit { he.cx.settle_all(rounds) }, fn(s : HeStream) -> Unit { he.write(s, 1) }, fn() -> Unit {})
+}
+
+/// `he_heal` with how what is pending is settled (`settle`, rounds), how the newest stream is fed one event (`feed`),
+/// and what is checked after each second (`each`, its violations ending the healing).
+fn he_heal_by(he : He, settle : (Int) -> Unit, feed : (HeStream) -> Unit, each : () -> Unit) -> Option[String] {
+  for s in he.cx.live_socks() {
+    s.queue.push((base_codec::json_obj([("text", base_codec::json_str("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"s\",\"status\":\"online\",\"at\":" + he.cx.rt.now().to_string() + "}"))]), None))
+  }
+  let opened_before = he.streams.length()
+  let mut caught = false
+  for _ in 0..<600 {
+    settle(1)
+    he.pump()
+    match he.latest() {
+      Some(s) => if !s.ended {
+        feed(s)
+        // (a stream the Hub timed out on stays on the P2P link while the Hub keeps serving, as `hub-wire.ts`'s
+        // `#preferHub` waits for a station newly online too: a gap both cores share, counted apart)
+        let stays = match s.p2p { Some(p) => p.code == "hub_timeout"; None => false }
+        if (s.hub || stays) && he.cx.station.hub_alive() && ce_cursor(he.ev) == he.served {
+          match he.ev.connection_state() {
+            ConnectionState::Connected => { caught = true; break }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    he.cx.rt.advance(1000)
+    he.pump()
+    he.take_hub_violations()
+    he.check("healing")
+    each()
+    if he.violations.length() > 0 { return Some(he.violations.join(" | ") + "\n" + he_dump(he)) }
+  }
+  if !caught {
+    he.violate(HE_HEAL, "with the Hub healthy for 600 s the stream was not carried by the Hub and caught up")
+    return Some(he.violations.join(" | ") + "\n" + he_dump(he))
+  }
+  if he.streams.length() - opened_before > 4 {
+    he.violate(HE_HEAL, "opened " + (he.streams.length() - opened_before).to_string() + " streams while healthy")
+    return Some(he.violations.join(" | ") + "\n" + he_dump(he))
+  }
+  None
+}
+
+test "chaos hub events: cursor monotonic, stale streams silent, back on the Hub and caught up once it is healthy" {
+  effect::for_seeds_with(40, CHAOS_SEED, fn(seed : Int) -> Option[String] { he_run(seed, 500) })
+}

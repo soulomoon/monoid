@@ -1,0 +1,151 @@
+// Production parity test for station/test/admit.test.ts:195-291:
+// Store-backed JobManager persistence across station restart for queued waiting tasks
+// and `<jobs_dir>/screen.json` held claims (including Node-format entries without `held`),
+// EPERM-alive vs ESRCH-dead probing, waiting `who` wording, and unknown-token refusal.
+
+import "base_codec"
+import "station_common"
+import "station_sys"
+
+test "parity(admit): JobManager persists waiting tasks and screen.json across restart, adopts Node format, keeps EPERM alive, releases ESRCH" {
+  let mem = MemFs::new(now_ms=100000L)
+  let fs = mem.to_port()
+  let (base_backend, _killed, _spawned, alive_pids) = make_test_backend()
+  let eperm_pids : Map[Int, Bool] = Map::new()
+  let backend = ProcBackend::{
+    spawn_proc: base_backend.spawn_proc,
+    kill_handle: base_backend.kill_handle,
+    close_handle: base_backend.close_handle,
+    kill_pid: fn(pid : Int, sig : Int, group : Bool) -> Int {
+      if sig == station_sys::SIG_PROBE && eperm_pids.contains(pid) {
+        return -1
+      }
+      (base_backend.kill_pid)(pid, sig, group)
+    },
+    proc_start_time_ms: base_backend.proc_start_time_ms,
+    base_env: base_backend.base_env,
+    random_token: base_backend.random_token,
+  }
+  alive_pids.set(5001, true)
+  alive_pids.set(5002, true)
+  eperm_pids.set(7001, true)
+
+  let jm1 = JobManager::new("/data", fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : JobRecord) -> Unit {})
+  let one = match jm1.start(
+    JobStartRequest::{
+      session: "s1",
+      name: "one",
+      command: "sleep 60",
+      cwd: "/data/work",
+      port: None,
+      watch: false,
+      id: None,
+      queued: false,
+      screen: false,
+      small: false,
+      pipe_stdio: false,
+    },
+    100000L,
+  ) {
+    Ok(j) => j
+    Err(e) => panic("start one failed: " + e)
+  }
+  let two = match jm1.start(
+    JobStartRequest::{
+      session: "s2",
+      name: "two",
+      command: "sleep 60",
+      cwd: "/data/work",
+      port: None,
+      watch: false,
+      id: None,
+      queued: false,
+      screen: false,
+      small: false,
+      pipe_stdio: false,
+    },
+    100001L,
+  ) {
+    Ok(j) => j
+    Err(e) => panic("start two failed: " + e)
+  }
+
+  // Persist a queued waiting task (no pgid yet) to verify restart preserves waiting state.
+  let queued_job = JobRecord::{
+    id: "remote_kept",
+    session: "remote:k",
+    name: "kept",
+    command: "echo ran",
+    cwd: "/data/work",
+    port: None,
+    token: "tok-kept",
+    state: JobState::Running,
+    pgid: None,
+    start_time_ms: None,
+    exit_code: None,
+    started_at: 100002L,
+    ended_at: None,
+    restarts: 0,
+    log_path: "/data/jobs/logs/remote_kept.log",
+    watch: false,
+    queued: true,
+    screen: false,
+    small: false,
+    ran_at: None,
+    notices: [],
+    next_restart_at: None,
+    stop_deadline_at: None,
+  }
+  jm1.jobs.set(queued_job.id, queued_job)
+  jm1.job_ids.push(queued_job.id)
+  jm1.token_to_job.set(queued_job.token, queued_job.id)
+  jm1.persist_job(queued_job)
+
+  // Process 5001 takes the screen on job `one`; 5002 queues behind it.
+  // Only the held claim (5001) is persisted atomically to `/data/jobs/screen.json` (no leftover .tmp).
+  let r1 = jm1.handle_screen("Bearer " + one.token, "take 5001", 100010L)
+  expect(r1.status == 200 && station_common::json_str_field(r1.body, "screen") == Some("yours"), "first claim gets screen")
+  let r_wait1 = jm1.handle_screen("Bearer " + two.token, "take 5002", 100012L)
+  expect(r_wait1.status == 200 && station_common::json_str_field(r_wait1.body, "screen") == Some("waiting"), "second claim queues")
+  match (fs.read_file)("/data/jobs/screen.json") {
+    Some(txt) => expect(txt.contains("5001") && !txt.contains("5002"), "screen.json persists only held claims: " + txt)
+    None => panic("expected /data/jobs/screen.json")
+  }
+  expect((fs.read_file)("/data/jobs/screen.json.tmp").is_none(), "no leftover screen.json.tmp")
+
+  // Simulate station restart: brand-new JobManager instance relaunches from persisted state.
+  let jm2 = JobManager::new("/data", fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : JobRecord) -> Unit {})
+  let _ = jm2.relaunch(100020L)
+
+  // Queued waiting task is preserved in queued state across restart.
+  match jm2.jobs.get("remote_kept") {
+    Some(j) => expect(j.queued && j.state is JobState::Running && j.pgid.is_none(), "queued waiting task persisted across restart")
+    None => panic("missing persisted queued task after relaunch")
+  }
+
+  // Process 5002 asks for the screen after restart -> must wait because 5001 still holds it.
+  let r2 = jm2.handle_screen("Bearer " + two.token, "take 5002", 100030L)
+  expect(r2.status == 200 && station_common::json_str_field(r2.body, "screen") == Some("waiting"), "second claim waits after restart")
+  let who = station_common::json_str_field(r2.body, "who").unwrap_or("")
+  expect(who.contains("one") && who.contains("of chat s1, for 0 min"), "waiting who matches Node format: " + who)
+
+  // Holder process 5001 dies (ESRCH = -3) -> next ask by 5002 immediately grants screen.
+  let _ = alive_pids.remove(5001)
+  let r3 = jm2.handle_screen("Bearer " + two.token, "take 5002", 100040L)
+  expect(r3.status == 200 && station_common::json_str_field(r3.body, "screen") == Some("yours"), "dead holder releases screen to waiter")
+
+  // Unknown job token is refused with 400.
+  let bad = jm2.handle_screen("Bearer nope", "take 5002", 100050L)
+  expect(bad.status == 400 && station_common::json_str_field(bad.body, "error") == Some("unknown job token"), "unknown job token refused")
+
+  // Node-written screen.json (omitting `held`) with EPERM (-1) holder PID 7001 is adopted as held on relaunch!
+  let node_json = "[{\"job\":\"" + one.id + "\",\"pid\":7001,\"at\":100000,\"since\":100000}]\n"
+  expect((fs.write_file)("/data/jobs/screen.json", node_json), "write Node-format screen.json")
+  let jm3 = JobManager::new("/data", fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : JobRecord) -> Unit {})
+  let _ = jm3.relaunch(100060L)
+  let r_eperm = jm3.handle_screen("Bearer " + two.token, "take 5002", 100070L)
+  expect(r_eperm.status == 200 && station_common::json_str_field(r_eperm.body, "screen") == Some("waiting"), "Node-format screen.json + EPERM PID stays held across restart")
+  let _ = eperm_pids.remove(7001)
+  let r_after = jm3.handle_screen("Bearer " + two.token, "take 5002", 100080L)
+  expect(r_after.status == 200 && station_common::json_str_field(r_after.body, "screen") == Some("yours"), "ESRCH after EPERM holder exits releases screen")
+}

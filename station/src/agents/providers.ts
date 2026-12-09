@@ -124,6 +124,9 @@ export const SOURCES: Source[] = [
   // LM Studio's local server where a person has it on: never started or ended by the station. Its /v1/messages
   // refuses the `tool_reference` blocks of Claude Code's tool search (400), so that is off there.
   source("lmstudio", "LM Studio", { served: true, protocols: ["anthropic"], keyOptional: true, auth: "both", claudeEnv: { ENABLE_TOOL_SEARCH: "false" } }),
+  // Splash on this Apple silicon Mac: used where a person runs it, started by the station over an installed model
+  // where none does. Speaks Anthropic Messages, OpenAI Responses and Chat Completions; gives no verdict on tool calls.
+  source("splash", "Splash", { served: true, protocols: ALL, keyOptional: true, auth: "both", claudeEnv: { CLAUDE_CODE_AUTO_MODE_SERVER: "0" } }),
 ];
 
 /// Where a served source's profile points while no session has been given its server's address: nothing listens there,
@@ -159,7 +162,15 @@ export type Endpoints = { chat?: string; responses?: string; anthropic?: string;
 /// The endpoints of a source; for one at the person's own address, derived from it and the protocol chosen for it (none
 /// chosen: all it can speak). Undefined when the address is needed and is not a usable one.
 export function endpoints(source: Source, endpoint: string | undefined, protocol: string | undefined): Endpoints | undefined {
-  if (source.served) return { anthropic: anthropicRoot((endpoint === undefined ? undefined : cleanEndpoint(endpoint)) ?? UNSERVED) };
+  if (source.served) {
+    const root = anthropicRoot((endpoint === undefined ? undefined : cleanEndpoint(endpoint)) ?? UNSERVED);
+    const v1 = `${root}/v1`;
+    return {
+      ...(source.protocols.includes("chat_completions") ? { chat: v1 } : {}),
+      ...(source.protocols.includes("responses") ? { responses: v1 } : {}),
+      ...(source.protocols.includes("anthropic") ? { anthropic: root } : {}),
+    };
+  }
   if (!source.endpointRequired) return { chat: source.chat, responses: source.responses, anthropic: source.anthropic, decision: source.decision };
   const base = endpoint === undefined ? undefined : cleanEndpoint(endpoint);
   if (base === undefined) return undefined;

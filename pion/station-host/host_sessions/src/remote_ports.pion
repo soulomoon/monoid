@@ -4,6 +4,7 @@ import "host_mesh"
 import "host_shim"
 import "nodepath"
 import "station_jobs"
+import "station_ops"
 import "station_sessions_host"
 import "station_store"
 import "station_sys"
@@ -129,11 +130,20 @@ fn log_tail(path : String, lines : Int) -> String {
 }
 
 fn Remoting::places(self : Remoting) -> station_sessions_host::PlacesPort {
+  let home = match self.w { Some(ww) => env_get(ww, "HOME").unwrap_or(""); None => "" }
+  let is_mac = station_sys::os_name() == "darwin"
   station_sessions_host::PlacesPort::{check_directory:fn(path : String, reply : (Result[Unit,station_sessions_host::PlaceError]) -> Unit) -> Unit {
-    match station_sys::stat_raw_err(path) {
-      Err(-2) => reply(Err(station_sessions_host::PlaceError::Gone))
-      Err(_) => reply(Err(station_sessions_host::PlaceError::NotADirectory))
-      Ok(raw) => reply(if raw.starts_with("dir|") { Ok(()) } else { Err(station_sessions_host::PlaceError::NotADirectory) })
+    let waits = match self.place_waits {
+      Some(pool) => pool
+      None => { reply(Err(station_sessions_host::PlaceError::Other(rpc_err("station worker pool unavailable")))); return }
+    }
+    let token = self.next_place
+    self.next_place = token + 1L
+    self.place_waiters.set(token, reply)
+    let job = PlaceCheckJob::{ token, path, data: self.data, home, is_mac, mounts: [], drive_state: self.connects_drive, flight: self.place_flight, place_done: self.place_done, box: self.box }
+    if !waits.submit(Job::PlaceCheck(job)) {
+      let _ = self.place_waiters.remove(token)
+      reply(Err(station_sessions_host::PlaceError::Other(rpc_err("station is busy; try again shortly"))))
     }
   }}
 }
@@ -173,10 +183,11 @@ fn Remoting::remote_ports(self : Remoting) -> station_sessions_host::RemoteHostP
       // A sync's packed pieces in the file at `path`, after the request (or base64 in it, to a station from before).
       let data = match station_sys::read_file_strict_capped(path,17825792L) { Ok(b) => b; Err(_) => { reply(Err(rpc_err("cannot read the sync's packed pieces"))); return } }
       let ws = match base_codec::json_get(req,"workspace") { Some(Str(w)) if w!="" => Some(w); _ => None }
-      if send_bytes { self.ask(ws,station,req,Some(data),answered(reply)); return }
+      let on_no_bytes = Some(fn(e : String) -> Unit { reply(Err(station_sessions_host::RpcError::no_bytes(e))) })
+      if send_bytes { self.ask(ws,station,req,Some(data),answered(reply),no_bytes=on_no_bytes); return }
       let fields = match req { Obj(f) => f; _ => [] }
       base_codec::json_obj_set(fields,"data",base_codec::json_str(base_codec::base64_encode(data)))
-      self.ask(ws,station,base_codec::json_obj(fields),None,answered(reply))
+      self.ask(ws,station,base_codec::json_obj(fields),None,answered(reply),no_bytes=on_no_bytes)
     },
     tree_bytes:fn(path : String, reply : (Result[base_codec::Json,station_sessions_host::RpcError]) -> Unit) -> Unit {
       reply(Ok(base_codec::json_int64(station_jobs::tree_bytes(self.fs,path).bytes)))
@@ -237,10 +248,30 @@ fn Remoting::remote_node(self : Remoting, op : String, args : Array[base_codec::
         Err(e) => reply(Err(rpc_err(e)))
       }
     })
-    "diskLow" => reply(Ok(base_codec::json_bool(self.disk_low())))
-    "ensureIdentity" => match ensure_sandbox_identity(self.w, self.data) {
-      Ok(_) => reply(Ok(base_codec::json_null()))
-      Err(e) => reply(Err(rpc_err(e)))
+    "diskLow" => {
+      let threshold = self.relieve_below.unwrap_or(self.disk_low_below)
+      let path = arg_str(args, 0)
+      if path == "" {
+        let low = match self.relieve_below {
+          Some(below) => match (self.disk_fn)() { Some(sp) => sp.free < below; None => false }
+          None => self.disk_low()
+        }
+        reply(Ok(base_codec::json_bool(low)))
+        return
+      }
+      let waits = match self.place_waits { Some(p) => p; None => { reply(Err(rpc_err("station worker pool unavailable"))); return } }
+      let token = self.next_place
+      self.next_place = token + 1L
+      self.disk_low_waiters.set(token, reply)
+      let job = DiskLowJob::{ token, path, threshold, disk_low_done: self.disk_low_done, box: self.box }
+      if !waits.submit(Job::DiskLow(job)) { let _ = self.disk_low_waiters.remove(token); reply(Err(rpc_err("station worker pool busy"))) }
+    }
+    "ensureIdentity" => match self.w {
+      Some(ww) => match ensure_sandbox_identity(ww, self.data) {
+        Ok(_) => reply(Ok(base_codec::json_null()))
+        Err(e) => reply(Err(rpc_err(e)))
+      }
+      None => reply(Ok(base_codec::json_null()))
     }
     "load" => reply(Ok(self.host_load()))
     "tail" => reply(Ok(base_codec::json_str(log_tail(arg_str(args,0),arg_i64(args,1,50L).to_int()))))
@@ -315,7 +346,7 @@ fn Remoting::close_room(self : Remoting, room : String, dirs : base_codec::Json,
 fn Remoting::notify(self : Remoting, session : String, text : String) -> Unit {
   match self.notices.push(self.db,session,text,remote_now()) {
     Ok(pushed) => if pushed { self.notified = true }
-    Err(e) => io_eprintln(self.w,"could not queue station notice: "+e.message)
+    Err(e) => match self.w { Some(ww) => io_eprintln(ww,"could not queue station notice: "+e.message); None => () }
   }
 }
 
@@ -456,14 +487,57 @@ fn Remoting::station_file(self : Remoting, station : String, request : base_code
   let ws = match base_codec::json_get(request,"workspace") { Some(Str(w)) if w!="" => Some(w); _ => None }
   match base_codec::json_get(args,"direction") {
     Some(Str("upload")) => {
-      let size = match file_size(path) { Some(s) if s<=MAX_FILE => s; _ => { reply(Err(rpc_err("input must be a regular file of at most 1 GiB"))); return } }
-      let data = match station_sys::read_range(path,0L,size) { Some(b) => b; None => { reply(Err(rpc_err("cannot read the input"))); return } }
+      let _ = match file_size(path) { Some(s) if s<=MAX_FILE => s; _ => { reply(Err(rpc_err("input must be a regular file of at most 1 GiB"))); return } }
+      let real_root = match station_sys::realpath(root) {
+        Some(rr) => rr
+        None => { reply(Err(rpc_err("session workspace does not exist"))); return }
+      }
+      let src_rel = if path.starts_with(real_root + "/") {
+        path.slice(real_root.length() + 1, path.length())
+      } else if path.starts_with(root + "/") {
+        path.slice(root.length() + 1, path.length())
+      } else {
+        reply(Err(rpc_err("local file must be inside this session workspace")))
+        return
+      }
+      let run_bulk = fn(work : (Int, () -> Bool, (Result[base_codec::Json,station_sessions_host::RpcError]) -> Unit) -> Unit, cb : (Result[base_codec::Json,station_sessions_host::RpcError]) -> Unit) -> Unit {
+        match self.hosts {
+          Some(h) => { let _ = h.remote.enqueue_bulk(work, cb) }
+          None => cb(Err(rpc_err("station stopping")))
+        }
+      }
       base_codec::json_obj_set(fields,"method",base_codec::json_str("file.put"))
       base_codec::json_obj_set(fields,"offset",base_codec::json_int(0))
-      base_codec::json_obj_set(fields,"size",base_codec::json_int64(size))
-      self.ask(ws,station,base_codec::json_obj(fields),Some(data),fn(r : Result[host_mesh::PeerAnswer,String]) -> Unit {
-        match r { Ok(_) => reply(Ok(base_codec::json_obj([("uploaded",base_codec::json_str(path)),("bytes",base_codec::json_int64(size))]))); Err(e) => reply(Err(rpc_err(e))) }
-      })
+      match self.resolve_peer_route(station, Some(fields)) {
+        PeerRoute::Local(from_peer) => {
+          self.upload_local_staged(ws, from_peer, fields, real_root, src_rel, path, reply)
+          return
+        }
+        PeerRoute::Remote(target_peer) => {
+          run_bulk(fn(_tid : Int, is_cancelled : () -> Bool, done : (Result[base_codec::Json,station_sessions_host::RpcError]) -> Unit) -> Unit {
+            if is_cancelled() { done(Err(rpc_err("bulk task cancelled"))); return }
+            let ro = match station_sys::file_open_ro_under_nofollow(real_root, src_rel) {
+              Ok(f) => f
+              Err(_) => { done(Err(rpc_err("input must be a regular file of at most 1 GiB"))); return }
+            }
+            let size = ro.size
+            if size > MAX_FILE { let _ = ro.close(); done(Err(rpc_err("input must be a regular file of at most 1 GiB"))); return }
+            let req_fields : Array[(String, base_codec::Json)] = []
+            for kv in fields { req_fields.push(kv) }
+            base_codec::json_obj_set(req_fields,"size",base_codec::json_int64(size))
+            let whole_req = base_codec::json_obj(req_fields)
+            let done_json = base_codec::json_obj([("uploaded",base_codec::json_str(path)),("bytes",base_codec::json_int64(size))])
+            self.ask_file(ws,target_peer,whole_req,ro,fn(r : Result[host_mesh::PeerAnswer,String]) -> Unit {
+              match r {
+                Ok(_) => done(Ok(done_json))
+                Err(e) => done(Err(rpc_err(e)))
+              }
+            },no_bytes=Some(fn(_e : String) -> Unit {
+              self.upload_chunks_base64_step(ws, target_peer, fields, ro, size, 0L, done_json, is_cancelled, done)
+            }),keep_on_no_bytes=true)
+          }, reply)
+        }
+      }
     }
     Some(Str("download")) => {
       if file_size(path).is_some() || station_sys::lstat_raw(path).is_some() { reply(Err(rpc_err("local output already exists; choose another path"))); return }
@@ -578,7 +652,6 @@ fn Remoting::download_file_under_root(
     if kv.0 != "offset" && kv.0 != "whole" { req_fields.push(kv) }
   }
   req_fields.push(("offset", base_codec::json_int64(offset)))
-  if offset == 0L { req_fields.push(("whole", base_codec::json_bool(true))) }
   let part_seq = self.next_ask
   self.next_ask = self.next_ask + 1L
   self.ask(ws, station, base_codec::json_obj(req_fields), None, fn(r : Result[host_mesh::PeerAnswer, String]) -> Unit {
@@ -710,14 +783,7 @@ fn Remoting::remote_store(self : Remoting, op : String, args : Array[base_codec:
       for n in notices { out.push(base_codec::json_obj([("at",base_codec::json_int64(n.at)),("text",base_codec::json_str(n.text))])) }
       reply(Ok(base_codec::json_arr(out)))
     }
-    "jobsEnds" => {
-      let out : Array[base_codec::Json] = []
-      match arg(args,0) {
-        Arr(ids) => { for v in ids { match v { Str(id) => match self.jobs.get(id) { Some(j) if j.ended_at.is_some() => out.push(job_row(j)); _ => () }; _ => () } } }
-        _ => ()
-      }
-      reply(Ok(base_codec::json_arr(out)))
-    }
+    "jobsEnds" => self.start_jobs_ends(args, reply)
     _ => self.jobs_store(op,args,reply)
   }
 }

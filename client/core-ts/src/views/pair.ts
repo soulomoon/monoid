@@ -52,7 +52,7 @@ import { type BoxCert, fromB64url } from "../vault/crypto.ts";
 import { type Checked, checkLock } from "../vault/lock-check.ts";
 import { Priority } from "../sync/scheduler.ts";
 import { ownBuild } from "../station/oldest.ts";
-import { type AdoptTargetHead, Lock, approvedHere, askPerson, asked, baseOf, beginsFor, beginsHere, bindsHere, commitAdoptedRoot, leftAppsIn, leftIn, leftFirstIn, needsAppIn, deviceText, deviceVerifyCode, fold, held, inForceOf, live, lockSeen, movedHere, movedRootHeads, movedWorks, nameOf, offOwnLock, onBoundPerson, reboundIn, pairs, putOnBound, read, refusedAgain, safeMode, sayAdmit, signerKnown, signerLoading, signerOf, stateOf, stateWithOwn, unnote, view, withBound, notedRole, roleText } from "./lock.ts";
+import { type AdoptTargetHead, Lock, approvedHere, askPerson, asked, baseOf, beginsFor, beginsHere, bindsHere, boundHere, commitAdoptedRoot, leftAppsIn, leftIn, leftFirstIn, needsAppIn, deviceText, deviceVerifyCode, fold, held, inForceOf, live, lockSeen, movedHere, movedRootHeads, movedWorks, nameOf, offOwnLock, onBoundPerson, reboundIn, pairs, putOnBound, read, refusedAgain, safeMode, sayAdmit, signerKnown, signerLoading, signerOf, stateOf, stateWithOwn, unnote, view, withBound, notedRole, roleText } from "./lock.ts";
 import type { Folded } from "../lock-moved.ts";
 import { BOX_KEY, type HandedVault, handoverForApproved, needsBoxForHandover, pairBoxCerts, previewHandoverVaults, takeHanded } from "./vault.ts";
 import type { Said } from "../lock-statements.ts";
@@ -517,7 +517,7 @@ const hasMovedRefresh = (r: MovedRefresh): boolean => r.lockWs.length > 0 || r.v
 
 /// One new device, met: what it asks checked, its code shown until it is typed, turned away, or too late.
 export function serveTrusted(inner: Inner, peer: string, me: string, d: Duplex): Effect.Effect<void, CoreError> {
-  return Effect.gen(function* () {
+  return Effect.scoped(Effect.gen(function* () {
     const hello = yield* Effect.timeoutOption(d.next(), "30 seconds");
     if (hello._tag === "None" || !isObject(hello.value) || hello.value.t !== "hello") return;
     // An app can accept a connection while its kept signing key is still being read at startup. That is not a refusal:
@@ -711,9 +711,10 @@ export function serveTrusted(inner: Inner, peer: string, me: string, d: Duplex):
       ...(adoptReq !== null ? { adoptRoot: { ws: adoptReq.ws, genesis: adoptReq.genesis, later: true as const } } : {}),
       ...(boxCerts !== undefined ? { boxCerts } : {}),
     };
+    const where = [...new Set([...places.map((p) => p.ws), ...(personal !== null ? personal.subs.map(personOf) : [])])];
+    yield* holdPair(inner, adoptReq === null ? where : [...where, adoptReq.ws]);
     all.set(peer, asking);
     told(inner);
-    const where = [...new Set([...places.map((p) => p.ws), ...(personal !== null ? personal.subs.map(personOf) : [])])];
     const session = pairSession(peer, me, where);
     yield* Effect.ensuring(
       Effect.gen(function* () {
@@ -790,7 +791,7 @@ export function serveTrusted(inner: Inner, peer: string, me: string, d: Duplex):
         told(inner);
       }),
     );
-  });
+  }));
 }
 
 /// What a new device that asked with its personal part to come later said of itself with its confirmation (`later`):
@@ -1099,7 +1100,10 @@ function approve(inner: Inner, a: Asking, me?: string): Effect.Effect<J> {
       } else failed.push({ ws: p.ws, error: said.failure.message, code: said.failure.code });
       if (pending === null && said._tag === "Success" && isObject(said.success) && isObject(said.success.pending)) pending = said.success.pending;
     }
-    const moved = a.places.filter((p) => p.moved === true && p.admit === undefined);
+    // (and, moved nowhere, a web page of this person's own where the chain binds them to the lock of theirs pinned here:
+    // that lock's `web` too, which lets it into every workspace that binds them at once, views/lock.ts `boundHere`)
+    const viaLog = (p: (typeof a.places)[number]) => (p.moved === true && p.admit === undefined) || (a.kind === "web" && p.moved !== true && p.admit === undefined && p.joins !== true && p.sub === inner.workspaces.owner(p.ws) && boundHere(inner, p.ws, p.sub));
+    const moved = a.places.filter(viaLog);
     if (moved.length > 0) {
       const sub = moved[0]!.sub;
       const exp = Math.floor(inner.host.nowMs() / 1000) + WEB_DEVICE_SECS;
@@ -1114,7 +1118,7 @@ function approve(inner: Inner, a: Asking, me?: string): Effect.Effect<J> {
     }
     const signedWs: string[] = [];
     for (const p of a.places) {
-      if (p.moved === true) continue;
+      if (p.moved === true || moved.includes(p)) continue;
       const body: J = { id: a.device, sub: p.sub, kind: a.kind, label: a.label };
       if (a.kind === "app" && a.signKey !== null) body.sign_key = a.signKey;
       if (a.kind === "web") body.exp = Math.floor(inner.host.nowMs() / 1000) + WEB_DEVICE_SECS;
@@ -1244,6 +1248,7 @@ export type Met = { id: string; d: Duplex; workspaces: string[]; first?: string;
 export type Trying = { elsewhere?: string; adoptRoot?: { ws: string; expectedGenesis: string; oldGenesis: string; oldHash: string }; told?: readonly Device[]; unverified?: Map<string, readonly Device[]>; later?: J; state: "finding" | "code" | "checking" | "wrong" | "none" | "failed" | "done"; asking?: boolean; left?: number; error?: string; lost?: boolean; approvedIn?: string[]; workspaces: string[]; met: Map<string, Met>; run: number; approvers?: Map<string, string[]>; credentialErrors?: Map<string, string>; lockMoved?: (ws: string) => void; lockSigned?: (ws: string) => void; lockReading?: (ws: string) => void; searching?: boolean; lastEnds?: CoreError[]; offReread?: boolean; answering?: Map<string, Deferred.Deferred<void>> };
 
 const tryings = new WeakMap<Inner, Trying>();
+const pairHolds = new WeakMap<Trying, Deferred.Deferred<void>>();
 let runs = 0;
 
 /// Whether `places` (where a trusted device shows its code, or this device was approved) take in workspace `ws`: by
@@ -1303,7 +1308,35 @@ function mine(inner: Inner, ws: string): J | null {
   };
 }
 
+function pairWorkspaces(inner: Inner, requested: readonly string[], workspace: string): boolean {
+  if (requested.includes(workspace)) return true;
+  const sub = inner.workspaces.owner(workspace);
+  return sub !== null && requested.includes(personOf(sub));
+}
+
+function holdPair(inner: Inner, requested: readonly string[]): Effect.Effect<void, never, import("effect").Scope.Scope> {
+  const mesh = inner.meshNow?.();
+  if (mesh == null || typeof mesh.hold !== "function") return Effect.void;
+  const active = new Set<string>();
+  for (const [ws] of inner.workspaces.owned()) {
+    if (!pairWorkspaces(inner, requested, ws)) continue;
+    for (const station of arr(get(view(inner, ws), "stations"))) {
+      if (typeof station?.id === "string") active.add(`${ws}/${station.id}`);
+    }
+  }
+  return Effect.forEach(active, (addr) => mesh.hold(addr, "pairing"), { discard: true });
+}
+
+function endPairHold(y: Trying): void {
+  const held = pairHolds.get(y);
+  if (held !== undefined) {
+    pairHolds.delete(y);
+    Deferred.doneUnsafe(held, Effect.void);
+  }
+}
+
 const changed = (inner: Inner, y: Trying) => {
+  if (!looking(inner, y)) endPairHold(y);
   // (a person's own lock tried: their workspaces' locks show it too, where that lock is what lets this device in and the
   // page that waits there asked for it, views/lock.ts lockView's `pair`)
   const theirs = y.workspaces.some(isPerson) ? [...inner.workspaces.owned()].map(([ws]) => `lock ${ws}`) : [];
@@ -1323,6 +1356,7 @@ function finishLooking(inner: Inner, y: Trying): void {
 }
 
 function drop(y: Trying): void {
+  endPairHold(y);
   for (const m of y.met.values()) m.d.close();
   y.met.clear();
 }
@@ -1395,8 +1429,13 @@ export function waitingIn(inner: Inner, base: string): { workspaces: string[]; a
       checked = checkLock(h.entries, Math.floor(inner.host.nowMs() / 1000));
     } catch {}
     const first = checked === null || !checked.signed.has(sub);
+    // (whom it dials, never whom it trusts: the device dialled checks everything itself. Where the chain binds members to
+    // their own logs, this device, let in nowhere yet, holds none of those logs and the state in force names none of
+    // their devices (`linearOf`, fail closed): the chain's own app devices of theirs are dialled too)
+    const dialled = new Map<string, { id: string; sub: string; kind: string; sign_key?: string }>(f.devices);
+    for (const [id, d] of checked?.devices ?? fold(h.entries).devices) if (!dialled.has(id)) dialled.set(id, d);
     const here: string[] = [];
-    for (const d of f.devices.values()) {
+    for (const d of dialled.values()) {
       const role = f.members.get(d.sub)?.role;
       const own = checked === null || checked.devices.get(d.id)?.own === true;
       if (d.id !== base && own && typeof d.sign_key === "string" && d.kind === "app" && (d.sub === sub || (first && (role === "owner" || role === "admin")))) {
@@ -1940,7 +1979,12 @@ function dial(inner: Inner, y: Trying, id: string, relays: string[], hello: J): 
 /// This device's try begun, in `workspaces`: what came of one before forgotten.
 export function trying(inner: Inner, workspaces: string[]): Trying {
   const y: Trying = { state: "finding", workspaces, met: new Map(), run: ++runs };
+  const before = tryings.get(inner);
+  if (before !== undefined) endPairHold(before);
   tryings.set(inner, y);
+  const stop = Deferred.makeUnsafe<void>();
+  pairHolds.set(y, stop);
+  inner.runner.fork(Effect.scoped(Effect.andThen(holdPair(inner, workspaces), Deferred.await(stop))));
   changed(inner, y);
   return y;
 }
@@ -2532,6 +2576,11 @@ export function install(_inner: Inner): void {
   pairs.reading = (inner, ws) => tryings.get(inner)?.lockReading?.(ws);
   pairs.dialled = personalDialled;
   pairs.unverified = personalUnverified;
+  pairs.active = (inner, ws) => {
+    const y = tryings.get(inner);
+    return (y !== undefined && looking(inner, y) && pairWorkspaces(inner, y.workspaces, ws)) ||
+      [...(askings.get(inner)?.values() ?? [])].some((ask) => pairWorkspaces(inner, [...ask.places.map((place) => place.ws), ...(ask.personal?.subs.map(personOf) ?? []), ...(ask.adoptRoot ? [ask.adoptRoot.ws] : [])], ws));
+  };
   pairs.waiting = (inner) => {
     const base = inner.meshNow()?.deviceId() ?? baseOf(inner);
     return base != null && waitingIn(inner, base).workspaces.length > 0;
@@ -2545,4 +2594,8 @@ export function install(_inner: Inner): void {
   pairs.personalBegin = (inner, subs) => personalBegin(inner, subs);
   pairs.beginAdoptRoot = (inner, ws, expectedGenesis, oldGenesis, oldHash, approvers) => beginAdoptRoot(inner, ws, expectedGenesis, oldGenesis, oldHash, approvers);
   pairs.adoptingRoot = (inner, ws) => tryings.get(inner)?.adoptRoot?.ws === ws;
+  pairs.adoptingGenesis = (inner, ws) => {
+    const a = tryings.get(inner)?.adoptRoot;
+    return a?.ws === ws ? a.expectedGenesis : null;
+  };
 }

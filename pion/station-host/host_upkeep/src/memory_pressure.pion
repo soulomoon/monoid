@@ -1,0 +1,507 @@
+// Active memory-pressure state machine (`MemoryPressureWatch`, 1:1 with `station/src/jobs/memory.ts`).
+// Constants, cgroup v2 parsers, `OOM_FIRST`, and detached orphan unit discovery live in `memory_pressure_units.pion`.
+
+import "base_codec"
+
+struct PressurePendingKill {
+  due : Int64
+  unit_key : String
+  pids : Array[Int]
+}
+
+struct MemoryPressureWatch {
+  mut looks : Int
+  since : Map[String, Int]
+  paused : Map[String, Array[Int]]
+  stopping : Map[String, Bool]
+  pending_kills : Array[PressurePendingKill]
+  non_orphan : Map[Int, String]
+  remembered : Map[Int, (Option[String], String, String)]
+  mut pressed_level : Option[String]
+  mut eased : Int
+  mut last_stop : Option[Int64]
+  mut all_paused_since : Option[Int64]
+  told : Map[String, Int64]
+  told_pressed : Map[String, Bool]
+  mut closed : Bool
+}
+
+fn MemoryPressureWatch::new() -> MemoryPressureWatch {
+  MemoryPressureWatch::{
+    looks: 0,
+    since: Map::new(),
+    paused: Map::new(),
+    stopping: Map::new(),
+    pending_kills: [],
+    non_orphan: Map::new(),
+    remembered: Map::new(),
+    pressed_level: None,
+    eased: 0,
+    last_stop: None,
+    all_paused_since: None,
+    told: Map::new(),
+    told_pressed: Map::new(),
+    closed: false,
+  }
+}
+
+fn MemoryPressureWatch::holding_queue(self : MemoryPressureWatch) -> Bool {
+  self.paused.length() > 0
+}
+
+fn MemoryPressureWatch::is_pressed(self : MemoryPressureWatch) -> Bool {
+  self.pressed_level == Some("high") || self.pressed_level == Some("critical")
+}
+
+fn MemoryPressureWatch::effective_pressure(self : MemoryPressureWatch, pressure : Option[String]) -> Option[String] {
+  match pressure {
+    None | Some("normal") if self.paused.length() > 0 => Some("high")
+    _ => pressure
+  }
+}
+
+fn MemoryPressureWatch::all_paused_pids(self : MemoryPressureWatch) -> Array[Int] {
+  let out : Array[Int] = []
+  let seen : Map[Int, Bool] = Map::new()
+  for k in self.paused.keys() {
+    match self.paused.get(k) {
+      Some(ps) => {
+        for pid in ps {
+          if !seen.contains(pid) { seen.set(pid, true); out.push(pid) }
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+fn MemoryPressureWatch::next_kill_due(self : MemoryPressureWatch) -> Int64 {
+  let mut at = -1L
+  for k in self.pending_kills {
+    if at < 0L || k.due < at { at = k.due }
+  }
+  at
+}
+
+fn MemoryPressureWatch::flush_due_kills(self : MemoryPressureWatch, now : Int64, signal : (Int, Int) -> Unit) -> Unit {
+  if self.pending_kills.length() == 0 { return }
+  let keep : Array[PressurePendingKill] = []
+  let due : Array[PressurePendingKill] = []
+  for k in self.pending_kills {
+    if k.due <= now { due.push(k) } else { keep.push(k) }
+  }
+  if due.length() == 0 { return }
+  self.pending_kills.clear()
+  for k in keep { self.pending_kills.push(k) }
+  for d in due {
+    for pid in d.pids { signal(pid, SIGKILL_NUM) }
+    let _ = self.stopping.remove(d.unit_key)
+  }
+}
+
+fn MemoryPressureWatch::close(
+  self : MemoryPressureWatch,
+  signal : (Int, Int) -> Unit,
+  pause : Option[(Array[Int], Bool) -> Bool],
+  save_paused : (Array[Int]) -> Unit,
+) -> Unit {
+  self.closed = true
+  let pids = self.all_paused_pids()
+  if pids.length() == 0 { return }
+  let resumed_ok = match pause {
+    Some(pfn) => pfn(pids, false)
+    None => {
+      for pid in pids { signal(pid, SIGCONT_NUM) }
+      true
+    }
+  }
+  if resumed_ok {
+    self.paused.clear()
+    save_paused([])
+  } else {
+    // Keep failed-to-resume PIDs persisted on disk so the next station startup resumes them.
+    save_paused(pids)
+  }
+}
+
+fn sort_units_by_bytes_desc(units : Array[PressureUnit]) -> Array[PressureUnit] {
+  let out : Array[PressureUnit] = []
+  for u in units {
+    let mut at = out.length()
+    while at > 0 && out[at - 1].bytes < u.bytes { at -= 1 }
+    insert_at(out, at, u)
+  }
+  out
+}
+
+fn MemoryPressureWatch::step(
+  self : MemoryPressureWatch,
+  now : Int64,
+  pressure : Option[String],
+  table : Array[WatchedProc],
+  total_bytes : Int64,
+  jobs : Array[(String, String, Int, String)],
+  agents : Array[RunnerSeen],
+  self_pid : Int,
+  orphan_roots : Array[String],
+  cwds_fn : (Array[Int]) -> Option[Map[Int, String]],
+  session_at : (String) -> Option[String],
+  cgroup_fn : () -> Option[CgroupMemory],
+  kill_first : (Array[Int]) -> Unit,
+  signal : (Int, Int) -> Unit,
+  pause : Option[(Array[Int], Bool) -> Bool],
+  save_paused : (Array[Int]) -> Unit,
+  stop_job : (String) -> Unit,
+  tell : (PressureUnit, String) -> Unit,
+  on_pressure : (Option[String]) -> Unit,
+  on_log : (String, base_codec::Json) -> Unit,
+) -> Unit {
+  self.flush_due_kills(now, signal)
+  let pressed = pressure == Some("high") || pressure == Some("critical")
+  if pressed { on_pressure(pressure) }
+  let escalated = pressed && (self.pressed_level.is_none() || (pressure == Some("critical") && self.pressed_level != Some("critical")))
+  let by_pid : Map[Int, WatchedProc] = Map::new()
+  for p in table { by_pid.set(p.pid, p) }
+  if escalated {
+    self.non_orphan.clear()
+  } else {
+    let dead : Array[Int] = []
+    for pid in self.non_orphan.keys() { if !by_pid.contains(pid) { dead.push(pid) } }
+    for pid in dead { let _ = self.non_orphan.remove(pid) }
+  }
+
+  let raw_units = pressure_units_of(table, jobs, agents, self_pid, self.remembered)
+  if orphan_roots.length() > 0 {
+    let claimed : Map[Int, Bool] = Map::new()
+    for u in raw_units { for pid in u.pids { claimed.set(pid, true) } }
+    let dc = detached_orphan_candidates(table, agents, self_pid, claimed, self.non_orphan)
+    if dc.candidates.length() > 0 {
+      match cwds_fn(dc.candidates) {
+        Some(cwds) => {
+          let detached = detached_orphan_units(table, dc.protected_pids, cwds, orphan_roots, session_at)
+          let detached_pids : Map[Int, Bool] = Map::new()
+          for u in detached { for pid in u.pids { detached_pids.set(pid, true) } }
+          for pid in dc.candidates {
+            if !detached_pids.contains(pid) {
+              match by_pid.get(pid) { Some(pr) => self.non_orphan.set(pid, pr.command); None => () }
+            }
+          }
+          for u in detached { raw_units.push(u) }
+        }
+        None => ()
+      }
+    }
+  }
+  let units = sort_units_by_bytes_desc(raw_units)
+  let present : Map[String, Bool] = Map::new()
+  let all_unit_pids : Array[Int] = []
+  for u in units {
+    present.set(u.key, true)
+    for pid in u.pids { all_unit_pids.push(pid) }
+  }
+  if all_unit_pids.length() > 0 { kill_first(all_unit_pids) }
+
+  let drop_told : Array[String] = []
+  for k in self.told.keys() { if !present.contains(k) { drop_told.push(k) } }
+  for k in drop_told { let _ = self.told.remove(k) }
+
+  self.looks = self.looks + 1
+  let drop_since : Array[String] = []
+  for k in self.since.keys() { if !present.contains(k) { drop_since.push(k) } }
+  for k in drop_since { let _ = self.since.remove(k) }
+  for u in units { if !self.since.contains(u.key) { self.since.set(u.key, self.looks) } }
+
+  let drop_paused : Array[String] = []
+  for k in self.paused.keys() { if !present.contains(k) { drop_paused.push(k) } }
+  if drop_paused.length() > 0 {
+    for k in drop_paused { let _ = self.paused.remove(k) }
+    save_paused(self.all_paused_pids())
+  }
+
+  let limit = pressure_limit_of(total_bytes)
+  let to_tell : Array[PressureUnit] = []
+  let to_tell_keys : Map[String, Bool] = Map::new()
+  for u in units {
+    let last = self.told.get(u.key)
+    let over = u.bytes > limit && (match last { Some(prev) => u.bytes >= prev * 2L; None => true })
+    if over && !to_tell_keys.contains(u.key) {
+      to_tell_keys.set(u.key, true)
+      to_tell.push(u)
+    }
+  }
+  if pressed {
+    let pcap = if units.length() < TOLD_PRESSED { units.length() } else { TOLD_PRESSED }
+    for i in 0..<pcap {
+      let u = units[i]
+      if u.bytes >= TOLD_MIN && !self.told_pressed.contains(u.key) && !self.stopping.contains(u.key) && !to_tell_keys.contains(u.key) {
+        to_tell_keys.set(u.key, true)
+        to_tell.push(u)
+      }
+    }
+  }
+  resolve_unit_sessions(to_tell, cwds_fn, session_at)
+  for u in units {
+    let last = self.told.get(u.key)
+    let over = u.bytes > limit && (match last { Some(prev) => u.bytes >= prev * 2L; None => true })
+    if over {
+      self.told.set(u.key, u.bytes)
+      tell(
+        u,
+        "Your " + u.label + " on this station uses " + gib_text(u.bytes) + " of memory, more than an eighth of the machine's " + gib_text(total_bytes) + ". The station does not stop it for that: only when the machine is about to run out of memory is the largest of what the agents run here stopped.",
+      )
+    }
+  }
+
+  // Remember non-job units across looks.
+  let dead_rem : Array[Int] = []
+  for pid in self.remembered.keys() { if !by_pid.contains(pid) { dead_rem.push(pid) } }
+  for pid in dead_rem { let _ = self.remembered.remove(pid) }
+  for u in units {
+    if u.job.is_some() { continue }
+    for pid in u.pids {
+      let cmd = match by_pid.get(pid) { Some(p) => p.command; None => "" }
+      let prev_sess = match self.remembered.get(pid) { Some((s, _, _)) => s; None => None }
+      let eff_sess = match u.session { Some(s) => Some(s); None => prev_sess }
+      self.remembered.set(pid, (eff_sess, cmd, u.label))
+    }
+  }
+
+  let do_pause = fn(pids : Array[Int], stop_flag : Bool) -> Bool {
+    match pause {
+      Some(pfn) => pfn(pids, stop_flag)
+      None => {
+        let sig = if stop_flag { SIGSTOP_NUM } else { SIGCONT_NUM }
+        for pid in pids { signal(pid, sig) }
+        true
+      }
+    }
+  }
+
+  let stop_unit = fn(u : PressureUnit, msg : String) -> Unit {
+    self.stopping.set(u.key, true)
+    tell(u, msg)
+    match u.job {
+      Some(jid) => {
+        stop_job(jid)
+        let _ = self.stopping.remove(u.key)
+      }
+      None => {
+        for pid in u.pids { signal(pid, SIGTERM_NUM) }
+        if self.paused.contains(u.key) {
+          let _ = self.paused.remove(u.key)
+          if pause.is_none() { let _ = do_pause(u.pids, false) }
+          save_paused(self.all_paused_pids())
+        }
+        self.pending_kills.push(PressurePendingKill::{ due: now + STOP_GRACE_MS, unit_key: u.key, pids: u.pids })
+      }
+    }
+  }
+
+  if !pressed {
+    self.pressed_level = None
+    self.told_pressed.clear()
+    if pressure == Some("normal") { self.eased = self.eased + 1 }
+    if self.eased >= EASED_LOOKS {
+      self.all_paused_since = None
+      if self.paused.length() > 0 {
+        let mut earliest : Option[PressureUnit] = None
+        let mut earliest_since = 0
+        let mut earliest_pid = 0
+        for u in units {
+          if !self.paused.contains(u.key) { continue }
+          let s = self.since.get(u.key).unwrap_or(self.looks)
+          let p0 = if u.pids.length() > 0 { u.pids[0] } else { 0 }
+          let better = match earliest {
+            None => true
+            Some(_) => s < earliest_since || (s == earliest_since && p0 < earliest_pid)
+          }
+          if better { earliest = Some(u); earliest_since = s; earliest_pid = p0 }
+        }
+        match earliest {
+          Some(u) => {
+            let old_pids = self.paused.get(u.key).unwrap_or([])
+            let _ = self.paused.remove(u.key)
+            let merged : Array[Int] = []
+            let seen : Map[Int, Bool] = Map::new()
+            for pid in old_pids { if !seen.contains(pid) { seen.set(pid, true); merged.push(pid) } }
+            for pid in u.pids { if !seen.contains(pid) { seen.set(pid, true); merged.push(pid) } }
+            let _ = do_pause(merged, false)
+            tell(u, "Your " + u.label + ", paused while this station's memory was under pressure, goes on now (SIGCONT).")
+            save_paused(self.all_paused_pids())
+          }
+          None => ()
+        }
+      }
+    }
+    on_pressure(self.effective_pressure(pressure))
+    return
+  }
+
+  self.eased = 0
+  if escalated {
+    let fields : Array[(String, base_codec::Json)] = [("pressure", base_codec::json_str(pressure.unwrap_or("")))]
+    let largest_arr : Array[base_codec::Json] = []
+    let lcap = if units.length() < TOLD_PRESSED { units.length() } else { TOLD_PRESSED }
+    for i in 0..<lcap {
+      largest_arr.push(base_codec::json_arr([base_codec::json_str(units[i].label), base_codec::json_num(units[i].bytes.to_double())]))
+    }
+    fields.push(("largest", base_codec::json_arr(largest_arr)))
+    match cgroup_fn() {
+      Some(cg) => {
+        let mut units_bytes = 0L
+        let unit_pids : Map[Int, Bool] = Map::new()
+        for u in units {
+          units_bytes = units_bytes + u.bytes
+          for pid in u.pids { unit_pids.set(pid, true) }
+        }
+        let unattr : Array[WatchedProc] = []
+        for p in table {
+          if cg.pids.contains(p.pid) && !unit_pids.contains(p.pid) && p.bytes > 0L {
+            let mut at = unattr.length()
+            while at > 0 && (unattr[at - 1].bytes < p.bytes || (unattr[at - 1].bytes == p.bytes && unattr[at - 1].pid > p.pid)) {
+              at -= 1
+            }
+            insert_at(unattr, at, p)
+          }
+        }
+        let unattr_bytes = if cg.pids.length() > 0 {
+          let mut sum = 0L
+          for p in unattr { sum = sum + p.bytes }
+          sum
+        } else {
+          let diff = cg.anon_bytes - units_bytes
+          if diff > 0L { diff } else { 0L }
+        }
+        fields.push(("cgroupAnonBytes", base_codec::json_num(cg.anon_bytes.to_double())))
+        fields.push(("unitsBytes", base_codec::json_num(units_bytes.to_double())))
+        fields.push(("unattributedBytes", base_codec::json_num(unattr_bytes.to_double())))
+        if unattr_bytes >= TOLD_MIN && unattr.length() > 0 {
+          let lu : Array[base_codec::Json] = []
+          let ucap = if unattr.length() < TOLD_PRESSED { unattr.length() } else { TOLD_PRESSED }
+          for i in 0..<ucap {
+            let p = unattr[i]
+            let nm = program_of(p.command)
+            let disp = (if nm == "?" { "a process" } else { nm }) + " (pid " + p.pid.to_string() + ")"
+            lu.push(base_codec::json_arr([base_codec::json_str(disp), base_codec::json_num(p.bytes.to_double())]))
+          }
+          fields.push(("largestUnattributed", base_codec::json_arr(lu)))
+        }
+      }
+      None => ()
+    }
+    on_log("the memory is under pressure", base_codec::json_obj(fields))
+  }
+  self.pressed_level = pressure
+
+  // Notify top TOLD_PRESSED heavy units once per pressure episode (matching `memory.ts:638-642`).
+  let pcap2 = if units.length() < TOLD_PRESSED { units.length() } else { TOLD_PRESSED }
+  for i in 0..<pcap2 {
+    let u = units[i]
+    if u.bytes < TOLD_MIN || self.told_pressed.contains(u.key) || self.stopping.contains(u.key) { continue }
+    self.told_pressed.set(u.key, true)
+    tell(
+      u,
+      "This station's memory is under pressure, and your " + u.label + " uses " + gib_text(u.bytes) + ", among the most of what the agents run here. New station tasks wait until it eases; if the machine is about to run out of memory, the largest is stopped.",
+    )
+  }
+
+  // Queue big commands under pressure: earliest runs on, others wait paused.
+  let big : Array[PressureUnit] = []
+  for u in units {
+    if u.job.is_none() && !u.orphan && u.bytes >= PAUSED_MIN && !self.stopping.contains(u.key) {
+      let s = self.since.get(u.key).unwrap_or(self.looks)
+      let p0 = if u.pids.length() > 0 { u.pids[0] } else { 0 }
+      let mut at = big.length()
+      while at > 0 {
+        let prev = big[at - 1]
+        let ps = self.since.get(prev.key).unwrap_or(self.looks)
+        let pp0 = if prev.pids.length() > 0 { prev.pids[0] } else { 0 }
+        if ps > s || (ps == s && pp0 > p0) { at -= 1 } else { break }
+      }
+      insert_at(big, at, u)
+    }
+  }
+  if big.length() == 0 {
+    self.all_paused_since = None
+  } else {
+    let mut all_paused = true
+    for u in big { if !self.paused.contains(u.key) { all_paused = false; break } }
+    if all_paused {
+      let since_at = match self.all_paused_since { Some(t) => t; None => { self.all_paused_since = Some(now); now } }
+      let settled = match self.last_stop { Some(t) => now - t >= PRESSURE_SETTLE_MS; None => true }
+      if pressure == Some("high") && now - since_at >= PRESSURE_SETTLE_MS && settled {
+        let mut largest = big[0]
+        for i in 1..<big.length() { if big[i].bytes > largest.bytes { largest = big[i] } }
+        self.all_paused_since = None
+        resolve_unit_sessions([largest], cwds_fn, session_at)
+        self.last_stop = Some(now)
+        stop_unit(
+          largest,
+          "This station's memory stayed under pressure with every large command the agents run here paused, so it stopped your " + largest.label + " (" + gib_text(largest.bytes) + "), the largest: letting it go on would have run the machine out of memory. Run it again with less at once, or on another station (station_task).",
+        )
+      }
+    } else {
+      self.all_paused_since = None
+      let waiting_big : Array[PressureUnit] = []
+      for i in 1..<big.length() {
+        let u = big[i]
+        if !self.paused.contains(u.key) { waiting_big.push(u) }
+      }
+      resolve_unit_sessions(waiting_big, cwds_fn, session_at)
+      let mut paused_any = false
+      for u in waiting_big {
+        if self.closed { break }
+        self.paused.set(u.key, u.pids)
+        let _ = do_pause(u.pids, true)
+        paused_any = true
+        tell(
+          u,
+          "This station's memory is under pressure, so your " + u.label + " (" + gib_text(u.bytes) + ") is paused (SIGSTOP) while an earlier command of the agents here runs: what the agents run on this machine queues as other stations' tasks do. It goes on by itself once the memory eases. Stop it if you no longer need it; a build or test suite need not wait, on another station (station_task).",
+        )
+      }
+      if paused_any { save_paused(self.all_paused_pids()) }
+    }
+  }
+
+  // High pressure: stop largest detached orphan immediately.
+  if pressure != Some("critical") {
+    for u in units {
+      if u.orphan && u.bytes >= TOLD_MIN && !self.stopping.contains(u.key) {
+        resolve_unit_sessions([u], cwds_fn, session_at)
+        stop_unit(
+          u,
+          "This station's memory is under pressure, so it stopped your " + u.label + " (" + gib_text(u.bytes) + "): it was left running after the shell that started it ended, and nothing waits on it. End what a command starts with it (its whole process group) when its shell ends.",
+        )
+        break
+      }
+    }
+  }
+
+  // Critical pressure: stop detached orphans first, then largest unit.
+  let settled_crit = match self.last_stop { Some(t) => now - t >= PRESSURE_SETTLE_MS; None => true }
+  if pressure == Some("critical") && settled_crit {
+    let mut best : Option[PressureUnit] = None
+    for u in units {
+      if u.bytes < TOLD_MIN || self.stopping.contains(u.key) { continue }
+      let better = match best {
+        None => true
+        Some(b) => {
+          let ru = if u.orphan { 0 } else { 1 }
+          let rb = if b.orphan { 0 } else { 1 }
+          ru < rb || (ru == rb && u.bytes > b.bytes)
+        }
+      }
+      if better { best = Some(u) }
+    }
+    match best {
+      Some(target) => {
+        if !to_tell_keys.contains(target.key) { resolve_unit_sessions([target], cwds_fn, session_at) }
+        self.last_stop = Some(now)
+        self.all_paused_since = None
+        stop_unit(target, "This station was about to run out of memory, so it stopped your " + target.label + " (" + gib_text(target.bytes) + ", the largest of what the agents run here) to keep the machine up.")
+      }
+      None => ()
+    }
+  }
+}

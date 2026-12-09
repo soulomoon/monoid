@@ -7,150 +7,748 @@ import "station_sys"
 
 extern "C" fn hc_helper_dial(path : Ptr) -> Int
 extern "C" fn hc_helper_lan() -> Int
+extern "C" fn hc_lan_interface(name : Ptr) -> Int
+extern "C" fn hc_lan_neighbour(ip : Int64, mask : Int64, name : Ptr, is_loopback : Int, is_active : Int) -> Int64
+extern "C" fn hc_lan_classify(seen : Int, denied : Int, allowed : Int) -> Int
+extern "C" fn hc_helper_copy_symlink(src : Ptr, dst : Ptr) -> Int
+extern "C" fn hc_helper_symlink(target : Ptr, link_path : Ptr) -> Int
+extern "C" fn hc_helper_file_mode(path : Ptr) -> Int
 
 let HELPER_APP : String = "still.fail Helper.app"
 let HELPER_LOCAL_NETWORK : String = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+let HELPER_CODE_FILES : Array[String] = [
+  "Contents/MacOS/stillfail-helper",
+  "Contents/Info.plist",
+  "Contents/_CodeSignature/CodeResources",
+]
+let HELPER_START_MS : Int64 = 15000L
+let HELPER_LAUNCH_BACKOFF_MS : Int64 = 30000L
+let HELPER_WRITE_CHUNK : Int = 262144
+
+struct HelperInstallResult {
+  path : String
+  replaced : Bool
+}
+
+pub struct HelperRefusal {
+  pub message : String
+  pub code : String
+  pub grant : String
+  pub state : String
+  pub top : String
+  pub pid : Int64
+  /// What the answer said is `on` beside its error (the curtain's: a put up refused, said with it as it is); None
+  /// where it said none.
+  pub on : Option[Bool]
+}
+
+pub fn helper_refusal(code : String, message : String) -> HelperRefusal {
+  HelperRefusal::{ message, code, grant: "", state: "", top: "", pid: 0L, on: None }
+}
 
 pub struct DesktopHelper {
   data : String
   source : String
   launching : Mutex[Array[Int64]]
-  requests : Mutex[Map[String,Int64]]
+  installed : Mutex[Array[String]]
+  requests : Mutex[Map[String, Int64]]
+  // Grants cache: [status_json, unanswered_key] and [checked_ms, attempted_ms, has_unanswered, folders_enabled]
+  grants_text : Mutex[Array[String]]
+  grants_meta : Mutex[Array[Int64]]
+  test_port : AtomicInt
+  test_now_ms : Mutex[Option[Int64]]
+  test_launch_mode : AtomicInt
+  test_launches : AtomicInt
+  start_timeout_ms : Int64
 }
 
 pub fn DesktopHelper::new(w : World, data : String, assets : String) -> Option[DesktopHelper] {
   if station_sys::os_name() != "darwin" { return None }
-  let source = env_get(w,"STILLFAIL_HELPER").unwrap_or("")
-  let released = assets+"/"+HELPER_APP
-  let found = if source != "" && fs_exists(w,source+"/Contents/Info.plist") { source }
-  else if fs_exists(w,released+"/Contents/Info.plist") { released }
-  else if fs_exists(w,data+"/helper/"+HELPER_APP+"/Contents/Info.plist") { data+"/helper/"+HELPER_APP }
+  let source = env_get(w, "STILLFAIL_HELPER").unwrap_or("")
+  let released = assets + "/" + HELPER_APP
+  let found = if source != "" && fs_exists(w, source + "/Contents/Info.plist") { source }
+  else if fs_exists(w, released + "/Contents/Info.plist") { released }
+  else if fs_exists(w, data + "/helper/" + HELPER_APP + "/Contents/Info.plist") { data + "/helper/" + HELPER_APP }
   else { return None }
-  Some(DesktopHelper::{data,source:found,launching:Mutex::new([-1000000000L]),requests:Mutex::new(Map::new())})
+  Some(DesktopHelper::with_hooks(data, found))
 }
 
-fn helper_token(data : String) -> Result[String,String] {
-  match station_sys::read_file_under_nofollow_capped(data,"helper/token",4096L) {
+fn DesktopHelper::with_hooks(
+  data : String,
+  source : String,
+  test_port : Int = 0,
+  test_now : Option[Int64] = None,
+  test_launch_mode : Int = 0,
+  start_timeout_ms : Int64 = HELPER_START_MS,
+  folders_enabled : Bool = true,
+) -> DesktopHelper {
+  DesktopHelper::{
+    data,
+    source,
+    launching: Mutex::new([-1000000000L]),
+    installed: Mutex::new([""]),
+    requests: Mutex::new(Map::new()),
+    grants_text: Mutex::new(["", ""]),
+    grants_meta: Mutex::new([-1000000000L, -1000000000L, 0L, if folders_enabled { 1L } else { 0L }]),
+    test_port: AtomicInt::new(test_port),
+    test_now_ms: Mutex::new(test_now),
+    test_launch_mode: AtomicInt::new(test_launch_mode),
+    test_launches: AtomicInt::new(0),
+    start_timeout_ms,
+  }
+}
+
+fn DesktopHelper::set_test_now(self : DesktopHelper, now : Int64) -> Unit {
+  let _ = self.test_now_ms.lock()
+  self.test_now_ms.set(Some(now))
+  self.test_now_ms.unlock()
+}
+
+fn DesktopHelper::advance_test_now(self : DesktopHelper, delta_ms : Int64) -> Unit {
+  let cur = self.test_now_ms.lock()
+  let next = match cur { Some(t) => t + delta_ms; None => clock_monotonic_us() / 1000L + delta_ms }
+  self.test_now_ms.set(Some(next))
+  self.test_now_ms.unlock()
+}
+
+fn DesktopHelper::now_ms(self : DesktopHelper) -> Int64 {
+  let cur = self.test_now_ms.lock()
+  self.test_now_ms.unlock()
+  match cur {
+    Some(t) => t
+    None => clock_monotonic_us() / 1000L
+  }
+}
+
+fn DesktopHelper::dial(self : DesktopHelper, w : World) -> Int {
+  let port = self.test_port.load()
+  if port > 0 {
+    let fd = tcp_connect(w, "127.0.0.1", port)
+    if fd >= 0 { let _ = tcp_set_nonblock(w, fd, true) }
+    return fd
+  }
+  let path = self.data + "/helper/helper.sock"
+  let fd = hc_helper_dial(path.as_cstr())
+  let _ = path.length()
+  fd
+}
+
+fn helper_token(data : String) -> Result[String, String] {
+  match station_sys::read_file_under_nofollow_capped(data, "helper/token", 4096L) {
     Ok(raw) if raw.to_string().trim() != "" => Ok(raw.to_string().trim())
     _ => Err("still.fail Helper's token is unavailable")
   }
 }
 
-fn DesktopHelper::endpoint(self : DesktopHelper, w : World, stop : host_runtime::CancelToken, fields : Array[(String,base_codec::Json)], timeout : Int) -> Result[base_codec::Json,String] {
-  let token = helper_token(self.data)?
-  base_codec::json_obj_set(fields,"token",base_codec::json_str(token))
-  let path = self.data+"/helper/helper.sock"
-  let fd = hc_helper_dial(path.as_cstr())
-  let _ = path.length()
-  if fd < 0 { return Err("still.fail Helper did not answer") }
-  let reactor : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
-  let answer = match reactor {
-    Ok(r) => {
-      let result = helper_exchange(w,r,fd,base_codec::json_stringify(base_codec::json_obj(fields))+"\n",timeout)
-      r.close(w)
-      result
+fn ensure_helper_token(data : String) -> Result[String, String] {
+  let token_path = data + "/helper/token"
+  match helper_token(data) {
+    Ok(existing) => {
+      if station_sys::os_name() != "win32" { let _ = station_sys::chmod(token_path, 384) }
+      Ok(existing)
     }
-    Err(e) => Err(e)
+    Err(_) => {
+      if station_sys::ensure_dir_mode_under_nofollow(data, "helper") is Err(_) {
+        return Err("cannot prepare the still.fail Helper directory")
+      }
+      let secret = station_sys::random_hex(32)?
+      if station_sys::write_atomic_under_nofollow(data, "helper/token", secret.to_bytes()) is Err(_) {
+        return Err("cannot keep still.fail Helper's token")
+      }
+      if station_sys::os_name() != "win32" { let _ = station_sys::chmod(token_path, 384) }
+      Ok(secret)
+    }
   }
-  tcp_close(w,fd)
-  answer
 }
 
-fn helper_exchange(w : World, reactor : host_runtime::Reactor[Int], fd : Int, wire : String, timeout : Int) -> Result[base_codec::Json,String] {
-  if !reactor.add(w,fd,0,net::EV_READ|net::EV_WRITE) { return Err("cannot watch still.fail Helper") }
-  let output = host_runtime::Stream::new(fd)
-  if !output.enqueue(wire) { return Err("still.fail Helper request is too large") }
+fn helper_bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+fn helper_bundle_matches(source : String, dest : String) -> Bool {
+  match stat_nofollow(dest) {
+    Ok(st) if st.is_symlink => return false
+    Ok(_) => ()
+    Err(_) => return false
+  }
+  for rel in HELPER_CODE_FILES {
+    let ours = match read_file_bytes(source + "/" + rel) { Ok(b) => b; Err(_) => return false }
+    let there = match read_file_bytes(dest + "/" + rel) { Ok(b) => b; Err(_) => return false }
+    if !helper_bytes_equal(ours, there) { return false }
+  }
+  true
+}
+
+fn helper_copy_tree(src : String, dst : String) -> Result[Unit, String] {
+  match stat_nofollow(src) {
+    Ok(st) if st.is_symlink => {
+      if hc_helper_copy_symlink(src.as_cstr(), dst.as_cstr()) != 0 {
+        return Err("cannot copy helper symlink")
+      }
+      Ok(())
+    }
+    Ok(st) if st.is_dir => {
+      if !station_sys::mkdir_p(dst) { return Err("cannot create helper directory") }
+      let mode = hc_helper_file_mode(src.as_cstr())
+      if mode > 0 { let _ = station_sys::chmod(dst, mode) }
+      match read_dir_names(src) {
+        Some(names) => {
+          for name in names {
+            helper_copy_tree(src + "/" + name, dst + "/" + name)?
+          }
+          Ok(())
+        }
+        None => Err("cannot list helper directory")
+      }
+    }
+    Ok(_) => {
+      let bytes = match read_file_bytes(src) { Ok(b) => b; Err(_) => return Err("cannot read helper file") }
+      if !write_atomic_bytes(dst, bytes) { return Err("cannot write helper file") }
+      let mode = hc_helper_file_mode(src.as_cstr())
+      if mode > 0 { let _ = station_sys::chmod(dst, mode) }
+      Ok(())
+    }
+    Err(_) => Err("cannot stat helper bundle entry")
+  }
+}
+
+fn helper_rm_tree(path : String) -> Unit {
+  let _ = remove_path_tree_strict(path, [])
+}
+
+/// Pure-filesystem bundle installation: version/CODE diff, top-level symlink dereference,
+/// internal symlink preservation, and atomic `.staging-*`/`.old-*` directory swap.
+fn install_helper_bundle_fs(
+  app : String,
+  dir : String,
+  os_override : String = "",
+) -> Result[HelperInstallResult, String] {
+  let os = if os_override != "" { os_override } else { station_sys::os_name() }
+  if os == "win32" { return Err("still.fail Helper is not supported on Windows") }
+  let real_source = path_realpath_opt(app).unwrap_or(app)
+  if stat_follow(real_source + "/Contents/Info.plist").is_err() {
+    return Err("still.fail Helper bundle is missing Contents/Info.plist")
+  }
+  let dest = dir + "/" + drive_base_name(app)
+  if helper_bundle_matches(real_source, dest) {
+    return Ok(HelperInstallResult::{ path: dest, replaced: false })
+  }
+  if !station_sys::mkdir_p(dir) {
+    return Err("cannot prepare the still.fail Helper directory")
+  }
+  let suffix = station_sys::random_hex(6)?
+  let staging = dir + "/.staging-" + suffix
+  if helper_copy_tree(real_source, staging).is_err() || stat_follow(staging + "/Contents/Info.plist").is_err() {
+    helper_rm_tree(staging)
+    return Err("cannot install still.fail Helper")
+  }
+  let had_dest = stat_nofollow(dest).is_ok()
+  let old = dest + ".old-" + suffix
+  if had_dest {
+    if !station_sys::rename(dest, old) {
+      helper_rm_tree(staging)
+      return Err("cannot replace still.fail Helper")
+    }
+  }
+  if !station_sys::rename(staging, dest) {
+    if had_dest { let _ = station_sys::rename(old, dest) }
+    helper_rm_tree(staging)
+    return Err("cannot install still.fail Helper")
+  }
+  if had_dest { helper_rm_tree(old) }
+  Ok(HelperInstallResult::{ path: dest, replaced: true })
+}
+
+/// Copies the release's helper `.app` bundle into `dir` unless the installed copy matches all code/signature files.
+/// Uses `/usr/bin/ditto` on macOS to preserve extended attributes/code signatures, and `install_helper_bundle_fs` elsewhere.
+fn install_helper_bundle(
+  w : World,
+  stop : host_runtime::CancelToken,
+  app : String,
+  dir : String,
+  os_override : String = "",
+) -> Result[HelperInstallResult, String] {
+  let os = if os_override != "" { os_override } else { station_sys::os_name() }
+  if os != "darwin" {
+    return install_helper_bundle_fs(app, dir, os_override=os)
+  }
+  let real_source = path_realpath_opt(app).unwrap_or(app)
+  if !fs_exists(w, real_source + "/Contents/Info.plist") {
+    return Err("still.fail Helper bundle is missing Contents/Info.plist")
+  }
+  let dest = dir + "/" + drive_base_name(app)
+  if helper_bundle_matches(real_source, dest) {
+    return Ok(HelperInstallResult::{ path: dest, replaced: false })
+  }
+  if !station_sys::mkdir_p(dir) {
+    return Err("cannot prepare the still.fail Helper directory")
+  }
+  let suffix = station_sys::random_hex(6)?
+  let staging = dir + "/.staging-" + suffix
+  let copied = host_upkeep::command(w, stop, ["/usr/bin/ditto", real_source, staging], 15000)
+  if copied.is_err() || !fs_exists(w, staging + "/Contents/Info.plist") {
+    helper_rm_tree(staging)
+    return Err("cannot install still.fail Helper")
+  }
+  let had_dest = stat_nofollow(dest).is_ok()
+  let old = dest + ".old-" + suffix
+  if had_dest {
+    if !station_sys::rename(dest, old) {
+      helper_rm_tree(staging)
+      return Err("cannot replace still.fail Helper")
+    }
+  }
+  if !station_sys::rename(staging, dest) {
+    if had_dest { let _ = station_sys::rename(old, dest) }
+    helper_rm_tree(staging)
+    return Err("cannot install still.fail Helper")
+  }
+  if had_dest { helper_rm_tree(old) }
+  Ok(HelperInstallResult::{ path: dest, replaced: true })
+}
+
+fn helper_parse_reply(raw : String) -> Result[base_codec::Json, HelperRefusal] {
+  match base_codec::json_parse(raw) {
+    Ok(Obj(fields)) => {
+      let json = base_codec::json_obj(fields)
+      match station_common::json_str_field(json, "error") {
+        Some(msg) => Err(HelperRefusal::{
+          message: msg,
+          code: station_common::json_str_field(json, "code").unwrap_or("EIO"),
+          grant: station_common::json_str_field(json, "grant").unwrap_or(""),
+          state: station_common::json_str_field(json, "state").unwrap_or(""),
+          top: station_common::json_str_field(json, "top").unwrap_or(""),
+          pid: station_common::json_int64_field(json, "pid").unwrap_or(0L),
+          on: station_common::json_bool_field(json, "on"),
+        })
+        None => Ok(json)
+      }
+    }
+    _ => Err(helper_refusal("EIO", "still.fail Helper returned an invalid reply"))
+  }
+}
+
+fn helper_parse_response(raw : String) -> Result[base_codec::Json, String] {
+  match helper_parse_reply(raw) {
+    Ok(json) => Ok(json)
+    Err(r) => Err(r.message)
+  }
+}
+
+fn helper_find_newline(bytes : Bytes) -> Int {
+  for i in 0..<bytes.length() {
+    if bytes[i].to_int() == 10 { return i }
+  }
+  -1
+}
+
+fn helper_slice_bytes(bytes : Bytes, start : Int, end : Int) -> Bytes {
+  if end <= start { return Bytes::new(0) }
+  let out = Bytes::new(end - start)
+  for i in 0..<(end - start) { out[i] = bytes[start + i] }
+  out
+}
+
+fn helper_read_head_line(
+  w : World,
+  reactor : host_runtime::Reactor[Int],
+  fd : Int,
+  output : host_runtime::Stream,
+  timeout : Int,
+) -> Result[(base_codec::Json, Bytes), HelperRefusal] {
   let received : Array[Bytes] = []
   let mut size = 0
-  let deadline = clock_monotonic_us() + timeout.to_int64()*1000L
+  let deadline = clock_monotonic_us() + timeout.to_int64() * 1000L
   while clock_monotonic_us() < deadline {
-    let left = (deadline-clock_monotonic_us()+999L)/1000L
-    for event in reactor.wait(w,left.to_int())? {
+    let left = (deadline - clock_monotonic_us() + 999L) / 1000L
+    let events = match reactor.wait(w, left.to_int()) {
+      Ok(ev) => ev
+      Err(e) => return Err(helper_refusal("EIO", e))
+    }
+    for event in events {
       match event {
-        Cancelled => return Err("station stopping")
-        Timeout => return Err("still.fail Helper did not answer in time")
-        Source(_,mask) => {
-          if (mask&net::EV_WRITE) != 0 && !output.drain(w) { return Err("still.fail Helper closed the connection") }
-          if (mask&(net::EV_READ|net::EV_ERR)) != 0 {
+        Cancelled => return Err(helper_refusal("EIO", "station stopping"))
+        Timeout => return Err(helper_refusal("EIO", "still.fail Helper did not answer in time"))
+        Source(_, mask) => {
+          if (mask & net::EV_WRITE) != 0 && !output.drain(w) {
+            return Err(helper_refusal("EIO", "still.fail Helper closed the connection"))
+          }
+          if (mask & (net::EV_READ | net::EV_ERR)) != 0 {
             let part = StringBuilder()
-            let n = tcp_read_nb(w,fd,part,16384)
+            let n = tcp_read_nb(w, fd, part, 16384)
             if n == net::IO_AGAIN { continue }
-            if n <= 0 { return Err("still.fail Helper closed the connection") }
+            if n <= 0 { return Err(helper_refusal("EIO", "still.fail Helper closed the connection")) }
             let bytes = part.to_string().to_bytes()
             size += bytes.length()
-            if size > 16777216 { return Err("still.fail Helper reply is too large") }
+            if size > 16777216 { return Err(helper_refusal("EIO", "still.fail Helper reply is too large")) }
             received.push(bytes)
-            for i in 0..<bytes.length() {
-              if bytes[i].to_int() == 10 {
-                let response = station_common::bytes_concat_all(received).to_string()
-                return helper_parse_response(response.slice(0,response.index_of("\n")))
-              }
+            if helper_find_newline(bytes) >= 0 {
+              let all = station_common::bytes_concat_all(received)
+              let nl = helper_find_newline(all)
+              let head_str = station_common::slice_bytes_str(all, 0, nl)
+              let rest = helper_slice_bytes(all, nl + 1, all.length())
+              let head = helper_parse_reply(head_str)?
+              return Ok((head, rest))
             }
           }
         }
       }
     }
-    if !reactor.interest(w,fd,true,output.pending()>0) { return Err("cannot watch still.fail Helper") }
-  }
-  Err("still.fail Helper did not answer in time")
-}
-
-fn helper_parse_response(raw : String) -> Result[base_codec::Json,String] {
-  match base_codec::json_parse(raw) {
-    Ok(Obj(fields)) => {
-      let json = base_codec::json_obj(fields)
-      match station_common::json_str_field(json,"error") { Some(e) => Err(e); None => Ok(json) }
+    if !reactor.interest(w, fd, true, output.pending() > 0) {
+      return Err(helper_refusal("EIO", "cannot watch still.fail Helper"))
     }
-    _ => Err("still.fail Helper returned an invalid reply")
+  }
+  Err(helper_refusal("EIO", "still.fail Helper did not answer in time"))
+}
+
+fn DesktopHelper::endpoint_rich(
+  self : DesktopHelper,
+  w : World,
+  stop : host_runtime::CancelToken,
+  fields : Array[(String, base_codec::Json)],
+  timeout : Int,
+) -> Result[base_codec::Json, HelperRefusal] {
+  let token = match helper_token(self.data) { Ok(t) => t; Err(e) => return Err(helper_refusal("EIO", e)) }
+  base_codec::json_obj_set(fields, "token", base_codec::json_str(token))
+  let fd = self.dial(w)
+  if fd < 0 { return Err(helper_refusal("EIO", "still.fail Helper did not answer")) }
+  let reactor : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let answer = match reactor {
+    Ok(r) => {
+      let res = if !r.add(w, fd, 0, net::EV_READ | net::EV_WRITE) {
+        Err(helper_refusal("EIO", "cannot watch still.fail Helper"))
+      } else {
+        let output = host_runtime::Stream::new(fd)
+        let wire = base_codec::json_stringify(base_codec::json_obj(fields)) + "\n"
+        if !output.enqueue(wire) {
+          Err(helper_refusal("EIO", "still.fail Helper request is too large"))
+        } else {
+          match helper_read_head_line(w, r, fd, output, timeout) {
+            Ok((head, _)) => Ok(head)
+            Err(e) => Err(e)
+          }
+        }
+      }
+      r.close(w)
+      res
+    }
+    Err(e) => Err(helper_refusal("EIO", e))
+  }
+  tcp_close(w, fd)
+  answer
+}
+
+fn DesktopHelper::endpoint(self : DesktopHelper, w : World, stop : host_runtime::CancelToken, fields : Array[(String, base_codec::Json)], timeout : Int) -> Result[base_codec::Json, String] {
+  match self.endpoint_rich(w, stop, fields, timeout) {
+    Ok(doc) => Ok(doc)
+    Err(r) => Err(r.message)
   }
 }
 
-pub fn DesktopHelper::request(self : DesktopHelper, w : World, stop : host_runtime::CancelToken, fields : Array[(String,base_codec::Json)], timeout : Int = 3000) -> Result[base_codec::Json,String] {
-  self.ensure(w,stop)?
-  self.endpoint(w,stop,fields,timeout)
+/// Streams a `files.read` reply: JSON head line followed by raw binary bytes until EOF.
+/// Rejects truncated streams (`got < head.length`) with `EIO`.
+fn DesktopHelper::stream_read(
+  self : DesktopHelper,
+  w : World,
+  stop : host_runtime::CancelToken,
+  fields : Array[(String, base_codec::Json)],
+  timeout : Int,
+  on_chunk : (Bytes) -> Result[Unit, HelperRefusal],
+) -> Result[(base_codec::Json, Int64), HelperRefusal] {
+  match self.ensure(w, stop) { Ok(_) => (); Err(e) => return Err(helper_refusal("EIO", e)) }
+  let token = match helper_token(self.data) { Ok(t) => t; Err(e) => return Err(helper_refusal("EIO", e)) }
+  base_codec::json_obj_set(fields, "token", base_codec::json_str(token))
+  let fd = self.dial(w)
+  if fd < 0 { return Err(helper_refusal("EIO", "still.fail Helper did not answer")) }
+  let reactor : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let answer = match reactor {
+    Ok(r) => {
+      let res = helper_run_stream_read(w, r, fd, base_codec::json_stringify(base_codec::json_obj(fields)) + "\n", timeout, on_chunk)
+      r.close(w)
+      res
+    }
+    Err(e) => Err(helper_refusal("EIO", e))
+  }
+  tcp_close(w, fd)
+  answer
 }
 
-fn DesktopHelper::ensure(self : DesktopHelper, w : World, stop : host_runtime::CancelToken) -> Result[Unit,String] {
+fn helper_run_stream_read(
+  w : World,
+  reactor : host_runtime::Reactor[Int],
+  fd : Int,
+  wire : String,
+  timeout : Int,
+  on_chunk : (Bytes) -> Result[Unit, HelperRefusal],
+) -> Result[(base_codec::Json, Int64), HelperRefusal] {
+  if !reactor.add(w, fd, 0, net::EV_READ | net::EV_WRITE) {
+    return Err(helper_refusal("EIO", "cannot watch still.fail Helper"))
+  }
+  let output = host_runtime::Stream::new(fd)
+  if !output.enqueue(wire) { return Err(helper_refusal("EIO", "still.fail Helper request is too large")) }
+  let (head, rest) = helper_read_head_line(w, reactor, fd, output, timeout)?
+  let want = station_common::json_int64_field(head, "length").unwrap_or(0L)
+  let mut got = 0L
+  if rest.length() > 0 {
+    on_chunk(rest)?
+    got = got + rest.length().to_int64()
+  }
+  let _ = reactor.interest(w, fd, true, false)
+  let deadline = clock_monotonic_us() + timeout.to_int64() * 1000L
+  while got < want && clock_monotonic_us() < deadline {
+    let left = (deadline - clock_monotonic_us() + 999L) / 1000L
+    let events = match reactor.wait(w, left.to_int()) {
+      Ok(ev) => ev
+      Err(e) => return Err(helper_refusal("EIO", e))
+    }
+    let mut eof = false
+    for event in events {
+      match event {
+        Cancelled => return Err(helper_refusal("EIO", "station stopping"))
+        Timeout => return Err(helper_refusal("EIO", "still.fail Helper ended before it answered"))
+        Source(_, mask) => {
+          if (mask & (net::EV_READ | net::EV_ERR)) != 0 {
+            let part = StringBuilder()
+            let n = tcp_read_nb(w, fd, part, 65536)
+            if n == net::IO_AGAIN { continue }
+            if n <= 0 { eof = true; break }
+            let bytes = part.to_string().to_bytes()
+            on_chunk(bytes)?
+            got = got + bytes.length().to_int64()
+          }
+        }
+      }
+    }
+    if eof { break }
+  }
+  if got < want {
+    return Err(helper_refusal("EIO", "still.fail Helper ended before it answered"))
+  }
+  Ok((head, got))
+}
+
+/// Streams a `files.write` request: sends head JSON, reads initial `{ size }`, checks `at_least` (returning
+/// `short=true` without writing if smaller), streams `data` in chunks, then reads final `{ size }`.
+fn DesktopHelper::stream_write(
+  self : DesktopHelper,
+  w : World,
+  stop : host_runtime::CancelToken,
+  fields : Array[(String, base_codec::Json)],
+  data : Bytes,
+  at_least : Int64,
+  timeout : Int,
+) -> Result[(Int64, Bool), HelperRefusal] {
+  match self.ensure(w, stop) { Ok(_) => (); Err(e) => return Err(helper_refusal("EIO", e)) }
+  let token = match helper_token(self.data) { Ok(t) => t; Err(e) => return Err(helper_refusal("EIO", e)) }
+  base_codec::json_obj_set(fields, "token", base_codec::json_str(token))
+  let fd = self.dial(w)
+  if fd < 0 { return Err(helper_refusal("EIO", "still.fail Helper did not answer")) }
+  let reactor : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let answer = match reactor {
+    Ok(r) => {
+      let res = helper_run_stream_write(w, r, fd, base_codec::json_stringify(base_codec::json_obj(fields)) + "\n", data, at_least, timeout)
+      r.close(w)
+      res
+    }
+    Err(e) => Err(helper_refusal("EIO", e))
+  }
+  tcp_close(w, fd)
+  answer
+}
+
+fn helper_run_stream_write(
+  w : World,
+  reactor : host_runtime::Reactor[Int],
+  fd : Int,
+  wire : String,
+  data : Bytes,
+  at_least : Int64,
+  timeout : Int,
+) -> Result[(Int64, Bool), HelperRefusal] {
+  if !reactor.add(w, fd, 0, net::EV_READ | net::EV_WRITE) {
+    return Err(helper_refusal("EIO", "cannot watch still.fail Helper"))
+  }
+  let output = host_runtime::Stream::new(fd)
+  if !output.enqueue(wire) { return Err(helper_refusal("EIO", "still.fail Helper request is too large")) }
+  let (head, rest) = helper_read_head_line(w, reactor, fd, output, timeout)?
+  let cur_size = station_common::json_int64_field(head, "size").unwrap_or(0L)
+  if at_least >= 0L && cur_size < at_least {
+    return Ok((cur_size, true))
+  }
+  let mut sent = 0
+  let deadline = clock_monotonic_us() + timeout.to_int64() * 1000L
+  while sent < data.length() || output.pending() > 0 {
+    if clock_monotonic_us() >= deadline {
+      return Err(helper_refusal("EIO", "still.fail Helper did not answer in time"))
+    }
+    if sent < data.length() && output.pending() < HELPER_WRITE_CHUNK {
+      let end = if sent + HELPER_WRITE_CHUNK < data.length() { sent + HELPER_WRITE_CHUNK } else { data.length() }
+      let chunk = helper_slice_bytes(data, sent, end)
+      if !output.enqueue(chunk.to_string()) {
+        return Err(helper_refusal("EIO", "still.fail Helper write buffer overflow"))
+      }
+      sent = end
+    }
+    if !reactor.interest(w, fd, true, output.pending() > 0) {
+      return Err(helper_refusal("EIO", "cannot watch still.fail Helper"))
+    }
+    let left = (deadline - clock_monotonic_us() + 999L) / 1000L
+    let events = match reactor.wait(w, left.to_int()) {
+      Ok(ev) => ev
+      Err(e) => return Err(helper_refusal("EIO", e))
+    }
+    for event in events {
+      match event {
+        Cancelled => return Err(helper_refusal("EIO", "station stopping"))
+        Timeout => return Err(helper_refusal("EIO", "still.fail Helper did not answer in time"))
+        Source(_, mask) => {
+          if (mask & net::EV_WRITE) != 0 && !output.drain(w) {
+            return Err(helper_refusal("EIO", "still.fail Helper closed the connection"))
+          }
+          if (mask & net::EV_ERR) != 0 {
+            return Err(helper_refusal("EIO", "still.fail Helper closed the connection"))
+          }
+        }
+      }
+    }
+  }
+  if rest.length() > 0 && helper_find_newline(rest) >= 0 {
+    let nl = helper_find_newline(rest)
+    let done = helper_parse_reply(station_common::slice_bytes_str(rest, 0, nl))?
+    return Ok((station_common::json_int64_field(done, "size").unwrap_or(0L), false))
+  }
+  let _ = reactor.interest(w, fd, true, false)
+  let (done, _) = helper_read_head_line(w, reactor, fd, output, timeout)?
+  Ok((station_common::json_int64_field(done, "size").unwrap_or(0L), false))
+}
+
+pub fn DesktopHelper::request(self : DesktopHelper, w : World, stop : host_runtime::CancelToken, fields : Array[(String, base_codec::Json)], timeout : Int = 3000, force : Bool = false) -> Result[base_codec::Json, String] {
+  match self.request_rich(w, stop, fields, timeout=timeout, force=force) {
+    Ok(doc) => Ok(doc)
+    Err(r) => Err(r.message)
+  }
+}
+
+fn DesktopHelper::request_rich(self : DesktopHelper, w : World, stop : host_runtime::CancelToken, fields : Array[(String, base_codec::Json)], timeout : Int = 3000, force : Bool = false) -> Result[base_codec::Json, HelperRefusal] {
+  match self.ensure(w, stop, force=force) { Ok(_) => (); Err(e) => return Err(helper_refusal("EIO", e)) }
+  self.endpoint_rich(w, stop, fields, timeout)
+}
+
+fn DesktopHelper::pid(self : DesktopHelper, w : World, stop : host_runtime::CancelToken) -> Option[Int64] {
+  if helper_token(self.data).is_err() { return None }
+  match self.endpoint_rich(w, stop, [("op", base_codec::json_str("hello"))], 1000) {
+    Ok(doc) => station_common::json_int64_field(doc, "pid")
+    Err(_) => None
+  }
+}
+
+fn DesktopHelper::restarted(self : DesktopHelper, w : World, stop : host_runtime::CancelToken, old_pid : Int64, ms : Int64 = HELPER_START_MS) -> Result[Unit, String] {
+  let until = clock_monotonic_us() + ms * 1000L
+  while !host_runtime::cancelled(stop) {
+    match self.pid(w, stop) {
+      Some(now_pid) if now_pid > 0L && now_pid != old_pid => return Ok(())
+      _ => ()
+    }
+    if clock_monotonic_us() >= until { return Err("still.fail Helper did not start again") }
+    // timer: wait for the Helper process to restart after receiving a new grant.
+    sleep_ms(w, 50)
+  }
+  Err("station stopping")
+}
+
+fn DesktopHelper::ensure_with(
+  self : DesktopHelper,
+  force : Bool,
+  hello : () -> Bool,
+  install : () -> Result[HelperInstallResult, String],
+  quit : () -> Unit,
+  launch : (String) -> Result[Unit, String],
+) -> Result[Unit, String] {
   let attempt = self.launching.lock()
-  let hello = fn() -> Bool {
-    match self.endpoint(w,stop,[("op",base_codec::json_str("hello"))],1000) {
-      Ok(doc) => base_codec::json_get(doc,"ok") is Some(Bool(true))
-      Err(_) => false
+  let inst = self.installed.lock()
+  let now = self.now_ms()
+  let result = if inst[0] != "" {
+    if hello() {
+      Ok(())
+    } else if !force && now - attempt[0] < HELPER_LAUNCH_BACKOFF_MS {
+      Err("still.fail Helper did not answer")
+    } else {
+      attempt[0] = now
+      launch(inst[0])
+    }
+  } else {
+    match install() {
+      Err(e) => {
+        attempt[0] = now
+        Err(e)
+      }
+      Ok(installed) => {
+        inst[0] = installed.path
+        let up = hello()
+        if up && installed.replaced {
+          quit()
+          attempt[0] = now
+          launch(installed.path)
+        } else if up {
+          Ok(())
+        } else if !force && now - attempt[0] < HELPER_LAUNCH_BACKOFF_MS {
+          Err("still.fail Helper did not answer")
+        } else {
+          attempt[0] = now
+          launch(installed.path)
+        }
+      }
     }
   }
-  let result = if hello() { Ok(()) } else if clock_monotonic_us()/1000L - attempt[0] < 30000L {
-    Err("still.fail Helper did not answer")
-  } else {
-    attempt[0] = clock_monotonic_us()/1000L
-    self.launch(w,stop,hello)
-  }
+  self.installed.unlock()
   self.launching.unlock()
   result
 }
 
-fn DesktopHelper::launch(self : DesktopHelper, w : World, stop : host_runtime::CancelToken, hello : () -> Bool) -> Result[Unit,String] {
-  if station_sys::ensure_dir_mode_under_nofollow(self.data,"helper") is Err(_) { return Err("cannot prepare the still.fail Helper directory") }
-  let helper = self.data+"/helper"
-  let bundle = helper+"/"+HELPER_APP
-  if !fs_exists(w,bundle+"/Contents/Info.plist") {
-    let suffix = station_sys::random_hex(6)?
-    let scratch = helper+"/.staging-"+suffix
-    let copied = host_upkeep::command(w,stop,["/usr/bin/ditto",self.source,scratch],15000)
-    if copied.is_err() || !fs_exists(w,scratch+"/Contents/Info.plist") || !station_sys::rename(scratch,bundle) {
-      let _ = host_upkeep::command(w,stop,["/bin/rm","-r","-f",scratch],15000)
-      return Err("cannot install still.fail Helper")
+fn DesktopHelper::ensure(self : DesktopHelper, w : World, stop : host_runtime::CancelToken, force : Bool = false) -> Result[Unit, String] {
+  let hello = fn() -> Bool {
+    match self.endpoint_rich(w, stop, [("op", base_codec::json_str("hello"))], 1000) {
+      Ok(doc) => base_codec::json_get(doc, "ok") is Some(Bool(true))
+      Err(_) => false
     }
   }
-  if helper_token(self.data).is_err() {
-    let secret = station_sys::random_hex(32)?
-    if station_sys::write_atomic_under_nofollow(self.data,"helper/token",secret.to_bytes()) is Err(_) { return Err("cannot keep still.fail Helper's token") }
+  self.ensure_with(
+    force,
+    hello,
+    fn() -> Result[HelperInstallResult, String] { install_helper_bundle(w, stop, self.source, self.data + "/helper") },
+    fn() -> Unit { let _ = self.endpoint_rich(w, stop, [("op", base_codec::json_str("quit"))], 1000) },
+    fn(bundle : String) -> Result[Unit, String] { self.launch_installed(w, stop, bundle, hello) },
+  )
+}
+
+fn DesktopHelper::launch_installed(
+  self : DesktopHelper,
+  w : World,
+  stop : host_runtime::CancelToken,
+  bundle : String,
+  hello : () -> Bool,
+) -> Result[Unit, String] {
+  let _ = ensure_helper_token(self.data)?
+  let sock = self.data + "/helper/helper.sock"
+  let _ = hc_path_unlink(sock.as_cstr())
+  let mode = self.test_launch_mode.load()
+  if mode == 1 {
+    let _ = self.test_launches.fetch_add(1)
+  } else if mode == 2 {
+    let _ = self.test_launches.fetch_add(1)
+    return Err("LSOpenURLsWithRole() failed with error -610 at 0x7a68c38ff0")
+  } else {
+    let _ = host_upkeep::command(w, stop, ["/usr/bin/open", "-n", "-g", "--env", "STILLFAIL_HELPER_SOCKET=" + sock, bundle], 15000)?
   }
-  let _ = host_upkeep::command(w,stop,["/usr/bin/open","-n","-g","--env","STILLFAIL_HELPER_SOCKET="+helper+"/helper.sock",bundle],15000)?
-  let deadline = clock_monotonic_us()+15000000L
+  let deadline = clock_monotonic_us() + self.start_timeout_ms * 1000L
   while clock_monotonic_us() < deadline && !host_runtime::cancelled(stop) {
     if hello() { return Ok(()) }
     // timer: wait for LaunchServices to publish the external Helper's socket.
-    sleep_ms(w,100)
+    sleep_ms(w, 50)
   }
   Err("still.fail Helper did not start or no one is signed in to the Mac")
 }

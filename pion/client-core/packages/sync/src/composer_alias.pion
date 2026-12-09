@@ -1,0 +1,609 @@
+// Composer draft keys, random draft IDs, quiescent-aware state LRU, and pending-to-made session
+// alias joining (`composer.ts` `#keys`, `#state`, `#before`, `#id`, `refs.ts` `draftAt`).
+
+import "base_codec"
+import "sql"
+import "store"
+import "views"
+
+/// Split composer key into `(station_or_ws, chat)` matching `refs.ts draftAt`:
+/// - `new:<workspace>:board:<id>` -> `(<workspace>, "board:<id>")`
+/// - `new:<workspace>` -> `(<workspace>, "new")`
+/// - `<station>:<chat>` -> `(<station>, <chat>)` (first colon separator)
+pub fn draft_at_key(key : String) -> Option[(String, String)] {
+  if key.starts_with("new:") {
+    let ws = key.slice(4, key.length())
+    let board = ws.index_of(":board:")
+    if board > 0 && board + 7 < ws.length() {
+      return Some((ws.slice(0, board), ws.slice(board + 1, ws.length())))
+    }
+    if ws.length() > 0 {
+      return Some((ws, "new"))
+    }
+    return None
+  }
+  match key.index_of(":") {
+    idx if idx > 0 => {
+      let st = key.slice(0, idx)
+      let ch = key.slice(idx + 1, key.length())
+      if ch.length() > 0 { Some((st, ch)) } else { None }
+    }
+    _ => None
+  }
+}
+
+pub fn draft_key_for(station : String, chat : String) -> String {
+  if chat == "new" {
+    "new:" + station
+  } else if chat.starts_with("board:") && !station.contains("/") {
+    "new:" + station + ":" + chat
+  } else {
+    station + ":" + chat
+  }
+}
+
+fn is_fresh_key(key : String) -> Bool {
+  key.starts_with("new:")
+}
+
+fn is_named_file(f : ComposerFile) -> Bool {
+  if f.link.is_some() {
+    return true
+  }
+  match f.ref_ {
+    Some(r) => r.mode == "path"
+    None => false
+  }
+}
+
+/// Whether `r.dir` can be zipped and sent as a file (`composer.ts` `zippable`):
+/// only a folder on the target chat's own station's drive.
+fn is_zippable_drive(drive : Option[ComposerDrive], target_station : String) -> Bool {
+  match drive {
+    Some(d) => match d.station {
+      Some(ds) => ds.length() == 0 || ds == target_station
+      None => true
+    }
+    None => false
+  }
+}
+
+/// `s.trim()` as JavaScript trims (its `\s`, the full-width space among it): the draft's, the button's and the sent
+/// words' blank alike, as the station's own `trim()` refuses an empty message.
+fn trim_ws_cm(s : String) -> String {
+  views::js_space_trim(s)
+}
+
+/// `s.trimEnd()` as JavaScript trims.
+fn trim_end_ws_cm(s : String) -> String {
+  views::js_space_trim_end(s)
+}
+
+fn cm_opt_str(j : base_codec::Json, k : String) -> Option[String] {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn cm_nonempty_str(j : base_codec::Json, k : String) -> Option[String] {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+}
+
+fn cm_int64(j : base_codec::Json, k : String) -> Int64 {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Num(n, repr)) => {
+      if repr.length() > 0 {
+        match base_codec::parse_int64_str(repr) {
+          Some(v) => return v
+          None => ()
+        }
+      }
+      n.to_int64()
+    }
+    _ => 0L
+  }
+}
+
+fn cm_opt_int(j : base_codec::Json, k : String) -> Option[Int] {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int())
+    _ => None
+  }
+}
+
+fn cm_bool(j : base_codec::Json, k : String) -> Bool {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => false
+  }
+}
+
+fn ref_to_json(r : ComposerRef) -> base_codec::Json {
+  base_codec::json_obj([
+    ("station", base_codec::json_str(r.station)),
+    ("stationName", base_codec::json_str(r.station_name)),
+    ("path", base_codec::json_str(r.path)),
+    ("dir", base_codec::json_bool(r.dir)),
+    ("mode", base_codec::json_str(r.mode)),
+  ])
+}
+
+fn link_to_json(l : ComposerLink) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [("url", base_codec::json_str(l.url))]
+  match l.title { Some(t) => fs.push(("title", base_codec::json_str(t))); None => () }
+  match l.site { Some(s) => fs.push(("site", base_codec::json_str(s))); None => () }
+  base_codec::json_obj(fs)
+}
+
+fn shown_file_json(f : ComposerFile, retryable : Bool = false) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(f.id)),
+    ("name", base_codec::json_str(f.name)),
+    ("size", base_codec::json_int64(f.size)),
+  ]
+  match f.sent { Some(s) => fs.push(("sent", base_codec::json_int64(s))); None => () }
+  match f.width { Some(w) => fs.push(("width", base_codec::json_int(w))); None => () }
+  match f.height { Some(h) => fs.push(("height", base_codec::json_int(h))); None => () }
+  match f.done { Some(d) => fs.push(("done", d)); None => () }
+  match f.error { Some(e) => fs.push(("error", base_codec::json_str(e))); None => () }
+  if retryable { fs.push(("retryable", base_codec::json_bool(true))) }
+  if f.waits { fs.push(("waits", base_codec::json_bool(true))) }
+  match f.pasted { Some(p) => fs.push(("pasted", p)); None => () }
+  match f.ref_ { Some(r) => fs.push(("ref", ref_to_json(r))); None => () }
+  match f.link { Some(l) => fs.push(("link", link_to_json(l))); None => () }
+  base_codec::json_obj(fs)
+}
+
+fn sent_quote_json(q : ComposerQuote, files : Array[ComposerFile], strip_mark : Bool) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [
+    ("author", base_codec::json_str(q.author)),
+    ("text", base_codec::json_str(q.text)),
+    ("comment", base_codec::json_str(if strip_mark { trim_ws_cm(q.comment) } else { q.comment })),
+  ]
+  match q.ts { Some(t) => fs.push(("ts", base_codec::json_str(t))); None => () }
+  match q.role { Some(r) => fs.push(("role", base_codec::json_str(r))); None => () }
+  if !strip_mark {
+    match q.mark { Some(m) => fs.push(("mark", base_codec::json_str(m))); None => () }
+  }
+  for i in 0..<files.length() {
+    match files[i].quote {
+      Some(qid) => if qid == q.id {
+        let fname = match files[i].done {
+          Some(d) => match cm_nonempty_str(d, "name") { Some(n) => n; None => files[i].name }
+          None => files[i].name
+        }
+        fs.push(("file", base_codec::json_str(fname)))
+        break
+      }
+      None => ()
+    }
+  }
+  base_codec::json_obj(fs)
+}
+
+fn up_once_files(files : Array[ComposerFile]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<files.length() {
+    match files[i].done {
+      Some(d) => {
+        let p = match cm_opt_str(d, "path") { Some(s) => s; None => files[i].id }
+        if seen.get(p).is_none() {
+          seen.set(p, true)
+          out.push(d)
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+/// Random `draft-<18hex>` matching `ids.ts` `localId("draft")` (9 random bytes).
+/// If a test stub's `shell.random` returns all zeros, mixes `seq` + monotonic step so IDs never collide.
+fn ComposerManager::random_draft_id(self : ComposerManager) -> String {
+  let raw = self.db.shell.random(9)
+  let mut all_zero = true
+  for i in 0..<raw.length() {
+    if raw[i].to_int() != 0 {
+      all_zero = false
+      break
+    }
+  }
+  let out = Bytes::new(9)
+  for i in 0..<9 {
+    if i < raw.length() {
+      out[i] = raw[i]
+    }
+  }
+  if all_zero {
+    let n = self.seq
+    self.seq += 1
+    let salt = (n.to_int64() * 6364136223846793005L) + 1442695040888963407L
+    for i in 0..<8 {
+      out[i] = ((salt >> (i * 8)) & 255L).to_int().to_byte()
+    }
+    out[8] = (n & 255).to_byte()
+  }
+  "draft-" + base_codec::hex_encode(out)
+}
+
+fn state_evictable(s : ComposerState) -> Bool {
+  if s.joined.is_some() {
+    return false
+  }
+  for i in 0..<s.files.length() {
+    let f = s.files[i]
+    if f.done.is_none() && f.error.is_none() && !f.waits && !is_named_file(f) {
+      return false
+    }
+  }
+  true
+}
+
+fn ComposerManager::touch_state_lru(self : ComposerManager, key : String) -> Unit {
+  let next : Array[String] = []
+  for i in 0..<self.state_order.length() {
+    if self.state_order[i] != key {
+      next.push(self.state_order[i])
+    }
+  }
+  next.push(key)
+  self.state_order.clear()
+  for i in 0..<next.length() {
+    self.state_order.push(next[i])
+  }
+  while self.state_order.length() > COMPOSER_MAX_STATES {
+    let mut victim_idx = -1
+    for i in 0..<self.state_order.length() {
+      let cand = self.state_order[i]
+      if cand == key {
+        continue
+      }
+      let evict_ok = match self.states.get(cand) {
+        Some(st) => state_evictable(st)
+        None => true
+      }
+      if evict_ok {
+        victim_idx = i
+        break
+      }
+    }
+    if victim_idx < 0 {
+      break
+    }
+    let victim = self.state_order[victim_idx]
+    let trimmed : Array[String] = []
+    for i in 0..<self.state_order.length() {
+      if i != victim_idx {
+        trimmed.push(self.state_order[i])
+      }
+    }
+    self.state_order.clear()
+    for i in 0..<trimmed.length() {
+      self.state_order.push(trimmed[i])
+    }
+    self.flush_draft_save(victim)
+    self.states.remove(victim)
+  }
+}
+
+fn ComposerManager::remove_state_key(self : ComposerManager, key : String) -> Unit {
+  self.states.remove(key)
+  let next : Array[String] = []
+  for i in 0..<self.state_order.length() {
+    if self.state_order[i] != key {
+      next.push(self.state_order[i])
+    }
+  }
+  self.state_order.clear()
+  for i in 0..<next.length() {
+    self.state_order.push(next[i])
+  }
+}
+
+/// `composer.ts` `#keys(key)`: `[<station>:<original>, <station>:<made_session>]` when `key` names either
+/// side of a made pending chat on `station`, else `[key]`.
+pub fn ComposerManager::alias_keys(self : ComposerManager, raw_key : String) -> Array[String] {
+  let key = self.canonical_key(raw_key)
+  let at = match draft_at_key(key) {
+    Some(p) => p
+    None => return [key]
+  }
+  let (st, sess) = at
+  if sess == "new" || sess.starts_with("board:") {
+    return [key]
+  }
+  match (self.resolve_alias)(st, sess) {
+    Some((orig, made_sess)) => if orig.length() > 0 && made_sess.length() > 0 && orig != made_sess {
+      [st + ":" + orig, st + ":" + made_sess]
+    } else {
+      [key]
+    }
+    None => [key]
+  }
+}
+
+enum DraftRead {
+  Found(base_codec::Json)
+  Missing
+  ReadErr
+}
+
+fn ComposerManager::kept_draft_read(self : ComposerManager, key : String) -> DraftRead {
+  match self.resolve_at(key) {
+    Some((st, ch)) => match store::get_draft(self.db, st, ch) {
+      sql::SqlResult::Ok(Some(row)) => match base_codec::json_parse(row.json) {
+        base_codec::JsonParseResult::Ok(base_codec::Json::Obj(fs)) => DraftRead::Found(base_codec::Json::Obj(fs))
+        _ => DraftRead::Missing
+      }
+      sql::SqlResult::Ok(None) => DraftRead::Missing
+      sql::SqlResult::Err(_) => DraftRead::ReadErr
+    }
+    None => DraftRead::Missing
+  }
+}
+
+fn ComposerManager::kept_draft_json(self : ComposerManager, key : String) -> Option[base_codec::Json] {
+  match self.kept_draft_read(key) {
+    DraftRead::Found(j) => Some(j)
+    DraftRead::Missing | DraftRead::ReadErr => None
+  }
+}
+
+/// `composer.ts` `#before(key)`: migrate a legacy `new:<ws>/<st>` draft to `new:<ws>` when `<st>` is `keptStation(ws)`
+/// atomically inside one SQLite transaction (`INSERT` destination first, `DELETE` legacy row second; roll back on error).
+fn ComposerManager::before_draft_json(self : ComposerManager, key : String) -> (Option[base_codec::Json], Bool) {
+  let at = match draft_at_key(key) {
+    Some(p) => p
+    None => return (None, true)
+  }
+  let (ws, ch) = at
+  if ch != "new" || ws.contains("/") {
+    return (None, true)
+  }
+  let st_id = (self.kept_station_of)(ws)
+  if st_id.length() == 0 {
+    return (None, true)
+  }
+  let old_st = ws + "/" + st_id
+  match store::get_draft(self.db, old_st, "new") {
+    sql::SqlResult::Ok(Some(row)) => match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(base_codec::Json::Obj(fs)) => {
+        let j = base_codec::Json::Obj(fs)
+        let migrated = match sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+          match b.run(store::sql_draft_put(), params=[base_codec::json_str(ws), base_codec::json_str("new"), base_codec::json_str(row.json)]) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => ()
+          }
+          match b.run(store::sql_draft_delete(), params=[base_codec::json_str(old_st), base_codec::json_str("new")]) {
+            sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+          }
+        }) {
+          sql::SqlResult::Ok(_) => true
+          sql::SqlResult::Err(_) => false
+        }
+        (Some(j), migrated)
+      }
+      _ => (None, true)
+    }
+    sql::SqlResult::Ok(None) => (None, true)
+    sql::SqlResult::Err(_) => (None, false)
+  }
+}
+
+fn ComposerManager::read_state_checked(self : ComposerManager, key : String, allow_uncommitted : Bool = false) -> (Option[ComposerState], Bool) {
+  match self.kept_draft_read(key) {
+    DraftRead::Found(j) => (Some(self.state_from_draft(j)), true)
+    DraftRead::ReadErr => (None, false)
+    DraftRead::Missing => match self.before_draft_json(key) {
+      (Some(b), true) => (Some(self.state_from_draft(b)), true)
+      (Some(b), false) => if allow_uncommitted { (Some(self.state_from_draft(b)), false) } else { (None, false) }
+      (None, true) => (Some(self.state_from_draft(base_codec::json_null())), true)
+      (None, false) => (None, false)
+    }
+  }
+}
+
+fn ComposerManager::read_state(self : ComposerManager, key : String) -> ComposerState {
+  match self.read_state_checked(key, allow_uncommitted=true).0 {
+    Some(s) => s
+    None => self.state_from_draft(base_codec::json_null())
+  }
+}
+
+fn ComposerManager::forget_key(self : ComposerManager, key : String) -> Unit {
+  match self.resolve_at(key) {
+    Some((st, ch)) => {
+      let _ = store::delete_draft(self.db, st, ch)
+    }
+    None => ()
+  }
+}
+
+/// `composer.ts` `#state(key)`: joins `[original, made]` aliases keeping the latest actual user edit
+/// (`edited`), falling back to persisted canonical `alias` draft on reload, and consolidating atomically in SQLite.
+/// Returns `None` if SQLite fails while loading either key so callers never mutate or overwrite an unreadable draft.
+fn ComposerManager::try_state_for(self : ComposerManager, raw_key : String, allow_uncommitted : Bool = false) -> Option[ComposerState] {
+  let keys = self.alias_keys(raw_key)
+  let key = keys[0]
+  let before = self.states.get(key)
+  if keys.length() < 2 {
+    match before {
+      Some(existing) => {
+        self.touch_state_lru(key)
+        return Some(existing)
+      }
+      None => match self.read_state_checked(key, allow_uncommitted=allow_uncommitted) {
+        (Some(s), cache_ok) => {
+          if cache_ok {
+            self.states.set(key, s)
+            self.touch_state_lru(key)
+          }
+          return Some(s)
+        }
+        (None, _) => return None
+      }
+    }
+  }
+  let alias = keys[1]
+  let other = self.states.get(alias)
+  match (before, other) {
+    (Some(b), None) => if b.joined == Some(alias) {
+      self.touch_state_lru(key)
+      return Some(b)
+    }
+    _ => ()
+  }
+  let saved_alias = self.kept_draft_read(alias)
+  if saved_alias is DraftRead::ReadErr {
+    if !allow_uncommitted {
+      return None
+    }
+    return match (before, other) {
+      (Some(b), Some(o)) => if b.edited > o.edited { Some(b) } else { Some(o) }
+      (Some(b), None) => Some(b)
+      (None, o) => o
+    }
+  }
+  let other_edited = match other { Some(o) => o.edited; None => 0 }
+  let s = match before {
+    Some(b) if b.edited > other_edited => b
+    _ => match other {
+      Some(o) if o.edited > 0 => o
+      _ => match saved_alias {
+        DraftRead::Found(sj) => match other {
+          Some(o) => o
+          None => self.state_from_draft(sj)
+        }
+        _ => match before {
+          Some(b) => b
+          None => match self.read_state_checked(key, allow_uncommitted=allow_uncommitted).0 {
+            Some(st_read) => st_read
+            None => return None
+          }
+        }
+      }
+    }
+  }
+  let was_rev = s.rev
+  let was_ver = s.version
+  let was_joined = s.joined
+  let b_rev = match before { Some(b) => b.rev; None => 0 }
+  let o_rev = match other { Some(o) => o.rev; None => 0 }
+  let mut max_rev = s.rev
+  if b_rev > max_rev { max_rev = b_rev }
+  if o_rev > max_rev { max_rev = o_rev }
+  s.rev = max_rev + 1
+
+  let b_ver = match before { Some(b) => b.version; None => 0 }
+  let o_ver = match other { Some(o) => o.version; None => 0 }
+  let mut max_ver = s.version
+  if b_ver > max_ver { max_ver = b_ver }
+  if o_ver > max_ver { max_ver = o_ver }
+  s.version = max_ver + 1
+
+  let committed = match sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    match self.save_in_burst(b, key, s) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+    match self.resolve_at(alias) {
+      Some((ast, ach)) => match b.run(store::sql_draft_delete(), params=[base_codec::json_str(ast), base_codec::json_str(ach)]) {
+        sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+      }
+      None => sql::SqlResult::Ok(())
+    }
+  }) {
+    sql::SqlResult::Ok(_) => true
+    sql::SqlResult::Err(_) => false
+  }
+  if !committed {
+    s.rev = was_rev
+    s.version = was_ver
+    s.joined = was_joined
+    return if allow_uncommitted { Some(s) } else { None }
+  }
+  self.draft_saves.remove(key)
+  self.draft_saves.remove(alias)
+  s.joined = Some(alias)
+  self.states.set(key, s)
+  self.remove_state_key(alias)
+  self.touch_state_lru(key)
+  if !self.telling {
+    self.telling = true
+    (self.on_tell)(keys)
+    self.telling = false
+  }
+  Some(s)
+}
+
+/// Read-only view accessor: preserves uncommitted alias state on consolidation TX failure, and falls back to an
+/// uncached empty state when SQLite cannot read the draft.
+fn ComposerManager::state_for(self : ComposerManager, raw_key : String) -> ComposerState {
+  match self.try_state_for(raw_key, allow_uncommitted=true) {
+    Some(s) => s
+    None => self.state_from_draft(base_codec::json_null())
+  }
+}
+
+/// `composer.ts` `made(station, key)`: join any live composers immediately when the creation reply arrives.
+pub fn ComposerManager::made(self : ComposerManager, station : String, pending_key : String) -> Unit {
+  let _ = self.state_for(station + ":" + pending_key)
+}
+
+/// `composer.attach` (`attach`): files of a message that did not go, back in what is written as it is taken back to be
+/// written again: each as the station keeps it already (its `path` there), so nothing goes up; one what is written
+/// holds already is not put twice, one the station does not have yet (`upload:<id>`) not at all.
+pub fn ComposerManager::attach(self : ComposerManager, key : String, files : Array[base_codec::Json]) -> Option[Int] {
+  let s = match self.try_state_for(key) {
+    Some(s) => s
+    None => return None
+  }
+  let held : Map[String, Bool] = Map::new()
+  for i in 0..<s.files.length() {
+    match s.files[i].done {
+      Some(d) => match cm_opt_str(d, "path") { Some(p) => held.set(p, true); None => () }
+      None => ()
+    }
+  }
+  let mut put = false
+  for i in 0..<files.length() {
+    let f = files[i]
+    let path = match f {
+      base_codec::Json::Obj(_) => match cm_opt_str(f, "path") { Some(p) => p; None => "" }
+      _ => ""
+    }
+    if path == "" || path.starts_with("upload:") || held.get(path).is_some() {
+      continue
+    }
+    held.set(path, true)
+    s.files.push(ComposerFile::{
+      id: self.local_id("back"),
+      name: match cm_opt_str(f, "name") { Some(n) => n; None => "" },
+      size: cm_int64(f, "size"),
+      sent: None,
+      width: cm_opt_int(f, "width"),
+      height: cm_opt_int(f, "height"),
+      done: Some(f),
+      error: None,
+      waits: false,
+      pasted: None,
+      ref_: None,
+      drive: None,
+      link: None,
+      quote: None,
+    })
+    put = true
+  }
+  if !put {
+    return Some(s.version)
+  }
+  Some(self.changed(key, s, count=true))
+}

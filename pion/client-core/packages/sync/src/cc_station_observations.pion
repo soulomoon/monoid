@@ -1,0 +1,187 @@
+// The account's station documents for observations that last across a restart (station/memory.ts).
+// A disk value is read once, on demand, and does not mark the station as having replied this run.
+
+import "base_codec"
+import "effect"
+import "present"
+import "sql"
+import "store"
+
+let OBSERVATION_KEEP_MS : Int64 = 60000L
+
+struct StationObservation {
+  station : String
+  ws : String
+  name : String
+  mut looked : Bool
+  mut value : base_codec::Json
+  mut written : Option[Int64]
+  mut turn : Int64
+  mut pending : Bool
+}
+
+fn StationObservation::discard(self : StationObservation, allow_disk : Bool) -> Unit {
+  self.looked = !allow_disk
+  self.value = base_codec::json_null()
+  self.written = None
+  self.turn += 1L
+  self.pending = false
+}
+
+fn StationObservation::write(self : StationObservation, db : sql::Sql, now : Int64) -> Unit {
+  self.turn += 1L
+  self.pending = false
+  match store::upsert_station_doc(db, self.station, "memory\n" + self.name, base_codec::json_stringify(self.value), confirmed=Some(now)) {
+    sql::SqlResult::Ok(_) => {
+      // (the kinds that grow without end kept to their most, `link.ts` `bound`)
+      for kind in [("linkPreview", LINK_PREVIEWS_KEPT), ("filePeek", FILE_PEEKS_KEPT), ("messagePeek", MESSAGE_PEEKS_KEPT)] {
+        if self.name.starts_with(kind.0 + "\n") {
+          let _ = store::prune_station_memory_kind(db, self.station, kind.0, kind.1)
+        }
+      }
+      self.written = Some(now)
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+}
+
+fn StationObservation::keep(self : StationObservation, value : base_codec::Json, db : sql::Sql, now : Int64, rt : effect::Runtime, due : Array[(StationObservation, Int64)]) -> Unit {
+  self.looked = true
+  self.value = value
+  match self.written {
+    Some(last) if now >= last && now - last < OBSERVATION_KEEP_MS => {
+      if self.pending {
+        return
+      }
+      self.pending = true
+      let turn = self.turn
+      // timer: write the latest observation after its storage cadence elapses.
+      rt.after((last + OBSERVATION_KEEP_MS - now).to_int(), fn() {
+        if self.pending && self.turn == turn {
+          due.push((self, turn))
+        }
+      })
+    }
+    _ => self.write(db, now)
+  }
+}
+
+fn ClientCore::observation(self : ClientCore, st : String, name : String) -> StationObservation {
+  let key = st + "\n" + name
+  match self.station_observations.get(key) {
+    Some(rec) => rec
+    None => {
+      let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+      let rec = StationObservation::{
+        station: st, ws, name, looked: false, value: base_codec::json_null(), written: None, turn: 0L, pending: false,
+      }
+      self.station_observations.set(key, rec)
+      rec
+    }
+  }
+}
+
+/// Whether what the account's database keeps of station `st` may not be read now: its workspace's authorization (or
+/// every workspace's) is being confirmed again.
+fn ClientCore::observations_fenced(self : ClientCore, st : String) -> Bool {
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  self.station_observation_fences.get("").is_some() || self.station_observation_fences.get(ws).is_some()
+}
+
+/// Station `st`'s observation `name` let go of, and of the account's database (`memory.delete`).
+fn ClientCore::forget_observation(self : ClientCore, st : String, name : String) -> Unit {
+  match self.station_observations.get(st + "\n" + name) {
+    Some(rec) => {
+      rec.discard(false)
+      rec.looked = true
+    }
+    None => ()
+  }
+  if self.station_read_open(st) {
+    let _ = store::delete_station_doc(self.db, st, "memory\n" + name)
+  }
+}
+
+fn ClientCore::kept_observation(self : ClientCore, st : String, name : String) -> base_codec::Json {
+  if !self.station_read_open(st) {
+    return base_codec::json_null()
+  }
+  let rec = self.observation(st, name)
+  if !rec.looked {
+    rec.looked = true
+    if self.station_observation_fences.get("").is_some() || self.station_observation_fences.get(rec.ws).is_some() {
+      return base_codec::json_null()
+    }
+    rec.value = self.read_kept_station_memory(st, name)
+  }
+  rec.value
+}
+
+fn ClientCore::keep_observation(self : ClientCore, st : String, name : String, value : base_codec::Json) -> Unit {
+  if self.station_read_open(st) && !present::cj_none(value) {
+    self.observation(st, name).keep(value, self.db, self.choose_now(), self.rt, self.station_observation_due)
+  }
+}
+
+fn ClientCore::discard_observations(self : ClientCore, discard : (StationObservation) -> Bool, allow_disk : Bool) -> Unit {
+  for key in self.station_observations.keys() {
+    match self.station_observations.get(key) {
+      Some(rec) if discard(rec) => {
+        rec.discard(allow_disk)
+        if allow_disk {
+          self.station_observations.remove(key)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+/// A workspace's disk observations are no longer from this authorization, including keys never read this run.
+fn ClientCore::fence_station_observations(self : ClientCore, ws : Option[String]) -> Unit {
+  match ws {
+    // A revoked workspace cannot be read again until the pending disk purge commits.
+    Some(workspace) if !self.can_read_workspace(workspace) => ()
+    _ => self.station_observation_fences.set(ws.unwrap_or(""), true)
+  }
+  self.discard_observations(fn(rec : StationObservation) -> Bool { ws.is_none() || ws == Some(rec.ws) }, false)
+}
+
+/// Takes due writes on the core turn. Timers own neither the database nor a reference to the core.
+pub fn ClientCore::drain_station_observations(self : ClientCore) -> Unit {
+  let _ = self.db.flush_due_soon()
+  if self.station_observation_due.length() == 0 && self.station_contact_due.length() == 0 {
+    return
+  }
+  let observations = self.station_observation_due.copy()
+  self.station_observation_due.clear()
+  let contacts = self.station_contact_due.copy()
+  self.station_contact_due.clear()
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return
+  }
+  let now = self.choose_now()
+  for item in observations {
+    let (rec, turn) = item
+    if rec.pending && rec.turn == turn {
+      if self.station_read_open(rec.station) {
+        rec.write(self.db, now)
+        match card_of_disk_name(rec.name) {
+          Some(kept) => self.trim_cards(rec.station, kept)
+          None => ()
+        }
+      } else {
+        rec.discard(false)
+      }
+    }
+  }
+  for due in contacts {
+    if due.active {
+      match self.station_contacts.get(due.station) {
+        Some(contact) if self.station_read_open(due.station) => contact.queue(now, contact_commit_timer(self.rt))
+        Some(contact) => contact.cancel_due()
+        None => ()
+      }
+    }
+  }
+}

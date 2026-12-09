@@ -178,8 +178,8 @@ test("presence open batches kept personal locks on stillfail; later-dated archiv
   assert.deepEqual(personFold(chains.kept(g0.genesis)!, "alice").devices.map((d) => d.label), ["first"]);
   assert.deepEqual(personFold(chains.kept(g1.genesis)!, "alice").devices.map((d) => d.label), ["first"]);
   assert.equal(s.state.vaultLock(ws)?.persons.get("alice"), g1.genesis, "later-dated archived revocation on G0 MUST NOT reselect G0 over G1");
-  assert.ok(events.some((e) => e.event === "person" && e.data.genesis === g0.genesis && e.data.length === 3), "SSE person event emitted for G0");
-  assert.ok(events.some((e) => e.event === "person" && e.data.genesis === g1.genesis && e.data.length === 3), "SSE person event emitted for G1");
+  assert.ok(events.some((e) => e.event === "person" && e.data.genesis === g0.genesis && e.data.length === 3 && e.data.head === entryHash(rev0)), "SSE person event emitted for G0, with its head");
+  assert.ok(events.some((e) => e.event === "person" && e.data.genesis === g1.genesis && e.data.length === 3 && e.data.head === entryHash(rev1)), "SSE person event emitted for G1, with its head");
 
   // Reload from disk verifies persistence AND preserved G1 selection after restart.
   const reloaded = new Cloud(s.data);
@@ -911,4 +911,37 @@ test("person_lock_retry race: delayed older takeDurable NEVER cancels a newer re
   assert.equal(sent.at(-1)?.type, "person_lock.get");
   assert.equal(sent.at(-1)?.after, 1, "preserved retry uses updated durable cursor");
   retries.clear();
+});
+
+test("a pinned chain that did not move binds a member by a log not kept here: asked of the plane whole as the socket opens and as a binding comes, taken from its answer, no station having brought it", async (t) => {
+  const s = await makeStation(t);
+  const ws = s.state.state!.workspace;
+  const alice = { signer: ed(), base: ed() }, bob = { signer: ed(), base: ed() }, carol = { signer: ed(), base: ed() };
+  const logOf = (sub: string, d: { signer: Key; base: Key }) => {
+    const key = ed();
+    return [signed({ v: 1, ws: `person:${sub}`, seq: 0, prev: null, at: 1700000000, kind: "genesis", body: { sub, device: { key: key.id, id: d.base.hex, label: sub, sign_key: d.signer.id } } }, key)];
+  };
+  const bobs = logOf("bob", bob), carols = logOf("carol", carol);
+  const genesis = signed({ v: 1, ws, seq: 0, prev: null, at: 1700000000, kind: "genesis", body: {
+    owner: "alice", origins: ["https://app.still.fail"], rp_id: "app.still.fail", cloud_keys: { keys: [] },
+    members: [{ sub: "alice", email: "alice@x", role: "owner" }, { sub: "bob", email: "bob@x", role: "member" }, { sub: "carol", email: "carol@x", role: "member" }],
+    devices: [["alice", alice], ["bob", bob], ["carol", carol]].map(([sub, d]) => ({ id: (d as typeof alice).base.hex, sub, kind: "app", label: sub, sign_key: (d as typeof alice).signer.id })),
+    passkeys: [], stations: [{ key: s.state.state!.station, name: "s" }], gateways: [],
+  } }, alice.signer);
+  const bind = (prev: Entry, sub: string, log: Entry[], by: Key) => signed({ v: 1, ws, seq: prev.seq + 1, prev: entryHash(prev), at: prev.at + 10, kind: "person", body: { sub, person: entryHash(log[0]!) } }, by);
+  const bobBound = bind(genesis, "bob", bobs, bob.signer);
+  s.state.takeLock([genesis, bobBound]);
+  assert.equal(s.state.cloudLevel(null, false), true);
+  s.start();
+  await s.barrier();
+  assert.deepEqual(s.personGets(), [{ sub: "bob", root: entryHash(bobs[0]!), genesis: entryHash(bobs[0]!), after: -1 }], "asked whole as the socket opens");
+  // The plane's answer: kept, and bob's device is his log's.
+  s.fake.sockets[0]!.send(JSON.stringify({ type: "person_lock", sub: "bob", head: { genesis: entryHash(bobs[0]!), seq: 0, hash: entryHash(bobs[0]!) }, entries: bobs }));
+  await s.barrier();
+  await personChainsOf(s.state).durableWritten();
+  assert.deepEqual(personChainsOf(s.state).kept(entryHash(bobs[0]!)), bobs);
+  // A binding the plane brings while the socket is open (carol's): her log asked at once, of the plane alone.
+  s.state.takeLock([bind(bobBound, "carol", carols, carol.signer)]);
+  await s.fake.when(() => s.personGets().some((g) => g.sub === "carol"));
+  assert.deepEqual(s.personGets().filter((g) => g.sub === "carol"), [{ sub: "carol", root: entryHash(carols[0]!), genesis: entryHash(carols[0]!), after: -1 }]);
 });

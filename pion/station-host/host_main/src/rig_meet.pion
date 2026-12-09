@@ -201,7 +201,161 @@ fn watch_rig_changes(w : World, data : String, devices : host_devices::DevicesSe
   }
 }
 
-fn meet_waiting_rigs_ws(plane : host_mesh::PlaneInbox, ws : String) -> Bool {
+fn collect_roster_rigs(arr : Option[base_codec::Json]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match arr {
+    Some(base_codec::Json::Arr(xs)) => {
+      for r in xs {
+        let rid = match base_codec::json_get(r, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+        let rowner = match base_codec::json_get(r, "owner") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+        if rid != "" && rowner != "" { out.push((rid, rowner)) }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn rig_describe_missing_proof(ans : base_codec::Json) -> Bool {
+  match base_codec::json_get(ans, "rig") {
+    Some(base_codec::Json::Obj(_)) => match base_codec::json_get(ans, "rig") {
+      Some(r) => match base_codec::json_get(r, "proof") {
+        Some(base_codec::Json::Bool(true)) => false
+        _ => true
+      }
+      None => false
+    }
+    _ => false
+  }
+}
+
+struct RigMeetState {
+  asked : Map[String, Bool]
+  proof_healed : Map[String, Bool]
+}
+
+fn RigMeetState::new() -> RigMeetState {
+  RigMeetState::{ asked: Map::new(), proof_healed: Map::new() }
+}
+
+fn rig_meet_key(ws : String, rid : String) -> String {
+  ws + "\u{0}" + rid
+}
+
+fn rig_meet_forget_ws_missing(state : RigMeetState, ws : String, present : Map[String, Bool]) -> Unit {
+  let prefix = ws + "\u{0}"
+  let drop_asked : Array[String] = []
+  for k in state.asked.keys() {
+    if k.starts_with(prefix) && !present.contains(k) { drop_asked.push(k) }
+  }
+  for k in drop_asked {
+    let _ = state.asked.remove(k)
+    let heal_prefix = k + "\u{0}"
+    let drop_healed : Array[String] = []
+    for pk in state.proof_healed.keys() {
+      if pk.starts_with(heal_prefix) { drop_healed.push(pk) }
+    }
+    for pk in drop_healed { let _ = state.proof_healed.remove(pk) }
+  }
+}
+
+fn rig_describe_boot(ans : base_codec::Json) -> String {
+  match base_codec::json_get(ans, "boot") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+/// Core meet-and-recover step for a locked workspace (1:1 with Node `RigMeetLoop` + `onDescribeRefused` + `healMissingProof`):
+/// 1. Forgets rigs removed from `ws` (along with their `proof_healed` entries).
+/// 2. For each rig in `rigsWaiting`: probes `rig.proof` and calls `take_rig_add_fn`; newly vouched rigs proceed to `rig.describe`.
+/// 3. For each vouched rig (`rigs` + newly vouched) not already in `state.asked`: probes `rig.describe`:
+///    - On `Ok(ans)`: marks `state.asked`, notifies `notify_heard_fn`; if `rig.proof != true`, enqueues recovery `rig.added`
+///      at most once per `ws\0rig\0boot` (`state.proof_healed`).
+///    - On `Err(NOT_GIVEN)`: clears `state.asked`, builds recovery payload (with stored `pin` + matching owner personal-lock `chain`),
+///      and enqueues an idempotent `rig.added` recovery row, returning `still_waiting = true`.
+fn meet_workspace_rigs_with(
+  state : RigMeetState,
+  ws : String,
+  roster_j : base_codec::Json,
+  ask_rig_fn : (String, base_codec::Json) -> Result[base_codec::Json, String],
+  take_rig_add_fn : (String, String, String, String) -> Bool,
+  recovery_payload_fn : (String, String, String) -> Option[String],
+  enqueue_recovery_fn : (String, String, String) -> Bool,
+  notify_heard_fn : (String, String, String) -> Unit,
+) -> Bool {
+  let locked = match base_codec::json_get(roster_j, "locked") {
+    Some(base_codec::Json::Bool(true)) => true
+    _ => false
+  }
+  if !locked { return false }
+  let admitted = collect_roster_rigs(base_codec::json_get(roster_j, "rigs"))
+  let waiting = collect_roster_rigs(base_codec::json_get(roster_j, "rigsWaiting"))
+  let present : Map[String, Bool] = Map::new()
+  for pair in admitted { present.set(rig_meet_key(ws, pair.0), true) }
+  for pair in waiting { present.set(rig_meet_key(ws, pair.0), true) }
+  rig_meet_forget_ws_missing(state, ws, present)
+  if admitted.length() == 0 && waiting.length() == 0 { return false }
+  let mut still_waiting = false
+  for pair in waiting {
+    let (rid, rowner) = pair
+    let k = rig_meet_key(ws, rid)
+    let _ = state.asked.remove(k)
+    let proof_req = base_codec::json_obj([
+      ("method", base_codec::json_str("rig.proof")),
+      ("workspace", base_codec::json_str(ws)),
+    ])
+    let vouched = match ask_rig_fn(rid, proof_req) {
+      Ok(ans) => match base_codec::json_get(ans, "add") {
+        Some(add_v) => match add_v {
+          base_codec::Json::Null => false
+          _ => take_rig_add_fn(ws, rid, rowner, base_codec::json_stringify(add_v))
+        }
+        None => false
+      }
+      Err(_) => false
+    }
+    if vouched { admitted.push((rid, rowner)) } else { still_waiting = true }
+  }
+  for pair in admitted {
+    let (rid, rowner) = pair
+    let k = rig_meet_key(ws, rid)
+    if state.asked.contains(k) { continue }
+    let desc_req = base_codec::json_obj([
+      ("method", base_codec::json_str("rig.describe")),
+      ("workspace", base_codec::json_str(ws)),
+    ])
+    match ask_rig_fn(rid, desc_req) {
+      Ok(ans) => {
+        state.asked.set(k, true)
+        notify_heard_fn(ws, rid, base_codec::json_stringify(ans))
+        if rig_describe_missing_proof(ans) {
+          let pk = ws + "\u{0}" + rid + "\u{0}" + rig_describe_boot(ans)
+          if !state.proof_healed.contains(pk) {
+            state.proof_healed.set(pk, true)
+            match recovery_payload_fn(ws, rid, rowner) {
+              Some(body_json) => { let _ = enqueue_recovery_fn(ws, rid, body_json) }
+              None => ()
+            }
+          }
+        }
+      }
+      Err(msg) => {
+        if msg == host_mesh::RIG_NOT_GIVEN {
+          let _ = state.asked.remove(k)
+          match recovery_payload_fn(ws, rid, rowner) {
+            Some(body_json) => { let _ = enqueue_recovery_fn(ws, rid, body_json) }
+            None => ()
+          }
+          still_waiting = true
+        }
+      }
+    }
+  }
+  still_waiting
+}
+
+fn meet_waiting_rigs_ws(state : RigMeetState, plane : host_mesh::PlaneInbox, devices : host_devices::DevicesService, ws : String) -> Bool {
   let q = host_mesh::ReplyQueue::new(1)
   if !plane.roster_to(Some(ws), host_mesh::Reply::{ queue: q, token: 0L, wake: 0L }) {
     return false
@@ -210,55 +364,51 @@ fn meet_waiting_rigs_ws(plane : host_mesh::PlaneInbox, ws : String) -> Bool {
     Ok(Some(r)) => match r.result { Ok(a) => a.json(); Err(_) => return false }
     _ => return false
   }
-  let locked = match base_codec::json_get(roster_j, "locked") {
-    Some(base_codec::Json::Bool(true)) => true
-    _ => false
-  }
-  if !locked { return false }
-  let waiting = match base_codec::json_get(roster_j, "rigsWaiting") {
-    Some(base_codec::Json::Arr(xs)) if xs.length() > 0 => xs
-    _ => return false
-  }
-  let mut still_waiting = false
-  for r in waiting {
-    let rid = match base_codec::json_get(r, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
-    let rowner = match base_codec::json_get(r, "owner") { Some(base_codec::Json::Str(s)) => s; _ => "" }
-    if rid == "" || rowner == "" { continue }
-    let proof_req = base_codec::json_obj([
-      ("method", base_codec::json_str("rig.proof")),
-      ("workspace", base_codec::json_str(ws)),
-    ])
-    let vouched = match plane.ask(Some(ws), rid, proof_req, None, allow_rig=true) {
-      Ok(ans) => {
-        match base_codec::json_get(ans.json(), "add") {
-          Some(add_v) => match add_v {
-            base_codec::Json::Null => false
-            _ => plane.take_rig_add(ws, rid, rowner, base_codec::json_stringify(add_v), pin_json=None).is_ok()
-          }
-          None => false
-        }
+  meet_workspace_rigs_with(
+    state,
+    ws,
+    roster_j,
+    fn(rid : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+      match plane.ask_rig(Some(ws), rid, req) {
+        Ok(ans) => Ok(ans.json())
+        Err(e) => Err(e)
       }
-      Err(_) => false
-    }
-    if !vouched { still_waiting = true }
-  }
-  still_waiting
+    },
+    fn(w : String, rid : String, rowner : String, add_json : String) -> Bool {
+      plane.take_rig_add(w, rid, rowner, add_json, pin_json=None).is_ok()
+    },
+    fn(w : String, rid : String, rowner : String) -> Option[String] {
+      match plane.rig_add_recovery_payload(w, rid, rowner) {
+        Ok(v) => v
+        Err(_) => None
+      }
+    },
+    fn(w : String, rid : String, body_json : String) -> Bool {
+      match devices.enqueue_rig_add_recovery(w, rid, body_json) {
+        Ok(b) => b
+        Err(_) => false
+      }
+    },
+    fn(w : String, rid : String, desc_json : String) -> Unit {
+      devices.on_rig_heard(w, rid, desc_json)
+    },
+  )
 }
 
-fn meet_waiting_rigs_from_cloud(w : World, data : String, plane : host_mesh::PlaneInbox) -> Bool {
+fn meet_waiting_rigs_from_cloud(w : World, data : String, state : RigMeetState, devices : host_devices::DevicesService, plane : host_mesh::PlaneInbox) -> Bool {
   let raw = match fs_read(w, data + "/mesh/cloud.json") { Ok(s) => s; Err(_) => return false }
   let root = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => return false }
   let mut any_waiting = false
   let home_ws = match base_codec::json_get(root, "workspace") { Some(base_codec::Json::Str(s)) => s; _ => "" }
   if home_ws != "" && !(base_codec::json_get(root, "rig") is Some(base_codec::Json::Obj(_))) {
-    if meet_waiting_rigs_ws(plane, home_ws) { any_waiting = true }
+    if meet_waiting_rigs_ws(state, plane, devices, home_ws) { any_waiting = true }
   }
   match base_codec::json_get(root, "joined") {
     Some(base_codec::Json::Arr(js)) => {
       for item in js {
         let jws = match base_codec::json_get(item, "workspace") { Some(base_codec::Json::Str(s)) => s; _ => "" }
         if jws != "" && !(base_codec::json_get(item, "rig") is Some(base_codec::Json::Obj(_))) {
-          if meet_waiting_rigs_ws(plane, jws) { any_waiting = true }
+          if meet_waiting_rigs_ws(state, plane, devices, jws) { any_waiting = true }
         }
       }
     }

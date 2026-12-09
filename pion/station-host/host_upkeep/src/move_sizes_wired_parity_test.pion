@@ -1,0 +1,539 @@
+import "base_codec"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+// End-to-end production-wired parity tests for `station/test/move-sizes.test.ts`:
+// - incremental stamp-based `MoveSizes` caching via `chat_items` (`move_plan`) across restarts, turn/job changes,
+//   mid-turn `quiet` suppression, and handed-over pruning at rest;
+// - resilient catch-and-continue `settle` under a real unreadable (`chmod 0`) session directory so subsequent
+//   healthy sessions in the same batch are never starved;
+// - whole-move `move_room_for_all` `HEADROOM` (1 GiB) refusal vs already-present target copy subtraction vs
+//   `MOVE_FLOOR_MIN` (20 GiB) / `FLOOR_SHARE` (10%) reminder vs legacy peer without `move.sizes` / `free` fallback;
+// - `summarize_move_modules` + `move_room_summary` + `move_room_words` `belowFloor` reminder formatting;
+// - `EXPLAIN QUERY PLAN` 0-table-SCAN check for `station_store::jobs_mark_of`.
+
+fn msw_words_en() -> Words {
+  Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+}
+
+fn msw_tmp_dir(tag : String) -> String {
+  let root = station_sys::tmpdir()
+  let suffix = station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  let dir = root + "/host-upkeep-msw-" + tag + "-" + suffix
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp dir")
+  dir
+}
+
+fn msw_open_db(dir : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  match db.exec(
+    "CREATE TABLE IF NOT EXISTS vault_grants (ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_plain (ws TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vaults (ws TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id));",
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("create vault tables: " + e.message)
+  }
+  db
+}
+
+fn msw_insert_session(db : sql_db::Db, key : String, workspace : String, last_active : Int64) -> Unit {
+  match db.run(
+    "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, title) VALUES (?1, 'chat', 'thread', 'claude', 'cc', ?2, ?3, 1, ?4, 'ws-home', ?1)",
+    [
+      base_codec::json_str(key),
+      base_codec::json_str(workspace),
+      base_codec::json_str("tok-" + key),
+      sql_db::int64_to_json(last_active),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert session " + key + ": " + e.message)
+  }
+}
+
+fn msw_write_bytes(path : String, size : Int, fill : Int) -> Unit {
+  let buf = Bytes::new(size)
+  for i in 0..<size { buf[i] = fill.to_byte() }
+  debug_assert(station_sys::write_file_atomic(path, buf), "write " + path)
+}
+
+fn msw_plan_chats(db : sql_db::Db, sizes : MoveSizes) -> Array[base_codec::Json] {
+  match chat_items(
+    "/tmp",
+    db,
+    msw_words_en(),
+    "st-a",
+    "ws-home",
+    "ws-home",
+    "st-b",
+    "",
+    ("", ""),
+    Map::new(),
+    [],
+    [],
+    [],
+    Map::new(),
+    Map::new(),
+    Map::new(),
+    [],
+    fn(_k : String) -> String { "" },
+    sizes=Some(sizes),
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic("chat_items: " + e)
+  }
+}
+
+test "move-sizes-wired parity: incremental stamp cache across chat_items, restart, turn/job updates, mid-turn quiet suppression, and handed-over prune" {
+  let tmp = station_sys::tmpdir()
+  let dir = msw_tmp_dir("incremental")
+  let db = msw_open_db(dir)
+  let db_path = dir + "/stillfail.db"
+
+  let room1 = dir + "/sessions/chat/c-1/workspace"
+  let room2 = dir + "/sessions/chat/c-2/workspace"
+  debug_assert(station_sys::mkdir_p(room1), "mkdir room1")
+  debug_assert(station_sys::mkdir_p(room2), "mkdir room2")
+  msw_write_bytes(room1 + "/big.bin", 65536, 7)
+  msw_write_bytes(room2 + "/small.bin", 4096, 9)
+
+  msw_insert_session(db, "chat:c-1", room1, 100L)
+  msw_insert_session(db, "chat:c-2", room2, 100L)
+
+  let sizes = MoveSizes::open(dir)
+
+  // First plan read seeds stale stamps; read_pass measures both rooms once and persists move/sizes.log.
+  let _ = msw_plan_chats(db, sizes)
+  let before_pass = sizes.sum(["chat:c-1", "chat:c-2"])
+  debug_assert(before_pass.known == 0 && before_pass.measuring == 2, "both measuring before pass")
+  sizes.read_pass(db_path, prune_gone=true)
+  debug_assert(sizes.measured.load() == 2, "measured both rooms once, got " + sizes.measured.load().to_string())
+  let after_pass = sizes.sum(["chat:c-1", "chat:c-2"])
+  debug_assert(after_pass.known == 2 && after_pass.measuring == 0, "both known after pass")
+  debug_assert(after_pass.bytes >= 69632.0, "bytes >= 65536 + 4096, got " + after_pass.bytes.to_string())
+  debug_assert(station_sys::lstat_raw(dir + "/move/sizes.log").is_some(), "sizes.log persisted")
+
+  // Second plan read with unchanged stamps measures nothing.
+  let _ = msw_plan_chats(db, sizes)
+  sizes.read_pass(db_path, prune_gone=true)
+  debug_assert(sizes.measured.load() == 2, "unchanged plan measures 0 additional rooms")
+
+  // Simulated restart: MoveSizes::open reloads sizes.log and measures nothing when stamps match.
+  let again = MoveSizes::open(dir)
+  let _ = msw_plan_chats(db, again)
+  again.read_pass(db_path, prune_gone=true)
+  debug_assert(again.measured.load() == 0, "restart reuses sizes.log with 0 re-measurements")
+
+  // Turn ends on chat:c-1 -> only chat:c-1 becomes stale and is re-measured.
+  match db.run("UPDATE sessions SET last_active_at = 200 WHERE key = 'chat:c-1'", []) {
+    Ok(_) => ()
+    Err(e) => panic("update last_active_at: " + e.message)
+  }
+  let _ = msw_plan_chats(db, again)
+  debug_assert(again.sum(["chat:c-1", "chat:c-2"]).measuring == 1, "only changed chat measuring")
+  again.read_pass(db_path, prune_gone=true)
+  debug_assert(again.measured.load() == 1, "only chat:c-1 re-measured on turn end")
+
+  // Job starts on chat:c-1 -> stamp changes via jobs_mark_of -> re-measured.
+  match db.run(
+    "INSERT INTO jobs (id, session_key, name, command, cwd, token, state, started_at, log) VALUES ('j1', 'chat:c-1', 'build', 'make', ?1, 't1', 'running', 10, '/dev/null')",
+    [base_codec::json_str(room1)],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert job: " + e.message)
+  }
+  let _ = msw_plan_chats(db, again)
+  again.read_pass(db_path, prune_gone=true)
+  debug_assert(again.measured.load() == 2, "job start triggers re-measurement")
+
+  // Job ends on chat:c-1 -> stamp changes again -> re-measured.
+  match db.run("UPDATE jobs SET state = 'exited', ended_at = 25 WHERE id = 'j1'", []) {
+    Ok(_) => ()
+    Err(e) => panic("update job ended: " + e.message)
+  }
+  let _ = msw_plan_chats(db, again)
+  again.read_pass(db_path, prune_gone=true)
+  debug_assert(again.measured.load() == 3, "job end triggers re-measurement")
+
+  // Mid-turn quiet suppression: no room measured and sizes.log untouched while quiet=true.
+  let log_before_turn = match station_sys::read_file_strict(dir + "/move/sizes.log") { Ok(b) => b.to_string(); Err(_) => panic("read sizes.log") }
+  again.set_quiet(true)
+  match db.run("UPDATE sessions SET last_active_at = 300 WHERE key = 'chat:c-2'", []) {
+    Ok(_) => ()
+    Err(e) => panic("update c-2: " + e.message)
+  }
+  let _ = msw_plan_chats(db, again)
+  again.read_pass(db_path, prune_gone=true)
+  debug_assert(again.measured.load() == 3, "quiet suppresses read_pass during turn")
+  let log_during_turn = match station_sys::read_file_strict(dir + "/move/sizes.log") { Ok(b) => b.to_string(); Err(_) => panic("read sizes.log 2") }
+  debug_assert(log_during_turn == log_before_turn, "sizes.log unchanged during quiet turn")
+
+  // Mark chat:c-1 handed over, leave quiet, run read_pass at rest -> chat:c-2 measured, chat:c-1 pruned from sizes.log.
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("UPDATE sessions SET ws = 'handed:ws-home' WHERE key = 'chat:c-1'", [])?
+    let _ = t.run("INSERT INTO handed_over (session, station, ws, thread, there, at) VALUES ('chat:c-1', 'st-b', 'ws-home', 1, 1, 1)", [])?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("mark handed_over: " + e.message)
+  }
+  again.set_quiet(false)
+  again.read_pass(db_path, prune_gone=true)
+  debug_assert(again.measured.load() == 4, "c-2 measured at rest after turn")
+  debug_assert(again.bytes_of("chat:c-1") == 0.0, "handed-over chat:c-1 pruned from ledger")
+  debug_assert(again.bytes_of("chat:c-2") >= 4096.0, "chat:c-2 kept in ledger")
+
+  db.close()
+  debug_assert(remove_tree_under_root(tmp, dir).is_ok(), "cleanup incremental dir")
+  debug_assert(station_sys::lstat_raw(dir).is_none(), "incremental dir removed")
+}
+
+test "move-sizes-wired parity: settle tolerates unreadable subdir and missing session, and logs + clears stale on batch error" {
+  let tmp = station_sys::tmpdir()
+  let dir = msw_tmp_dir("resilient")
+  let db = msw_open_db(dir)
+  let db_path = dir + "/stillfail.db"
+
+  let room_a = dir + "/sessions/chat/a-ok/workspace"
+  let room_b = dir + "/sessions/chat/b-bad/workspace"
+  let bad_sub = room_b + "/locked"
+  let room_c = dir + "/sessions/chat/c-ok/workspace"
+  let room_d = dir + "/sessions/chat/d-after-err/workspace"
+  debug_assert(station_sys::mkdir_p(room_a), "mkdir room_a")
+  debug_assert(station_sys::mkdir_p(bad_sub), "mkdir bad_sub")
+  debug_assert(station_sys::mkdir_p(room_c), "mkdir room_c")
+  debug_assert(station_sys::mkdir_p(room_d), "mkdir room_d")
+  msw_write_bytes(room_a + "/a.bin", 4096, 1)
+  msw_write_bytes(bad_sub + "/secret.bin", 2048, 2)
+  msw_write_bytes(room_c + "/c.bin", 8192, 3)
+  msw_write_bytes(room_d + "/d.bin", 2048, 4)
+
+  msw_insert_session(db, "chat:a-ok", room_a, 10L)
+  msw_insert_session(db, "chat:b-bad", room_b, 10L)
+  msw_insert_session(db, "chat:c-ok", room_c, 10L)
+  msw_insert_session(db, "chat:d-after-err", room_d, 10L)
+  db.close()
+
+  // Inject real EACCES failure on chat:b-bad's subdirectory AND a ghost session missing from SQLite.
+  debug_assert(station_sys::chmod(bad_sub, 0), "chmod 0 on bad_sub")
+
+  let sizes = MoveSizes::open(dir)
+  sizes.seen("chat:a-ok", [("chat:a-ok", "10//")])
+  sizes.seen("chat:b-bad", [("chat:b-bad", "10//")])
+  sizes.seen("chat:b-ghost", [("chat:b-ghost", "10//")])
+  sizes.seen("chat:c-ok", [("chat:c-ok", "10//")])
+  sizes.settle(db_path)
+
+  // Restore permissions immediately so cleanup always succeeds even if assertions fail.
+  debug_assert(station_sys::chmod(bad_sub, 448), "restore chmod 0700 on bad_sub")
+
+  debug_assert(sizes.bytes_of("chat:a-ok") >= 4096.0, "a-ok measured: " + sizes.bytes_of("chat:a-ok").to_string())
+  debug_assert(sizes.bytes_of("chat:c-ok") >= 8192.0, "c-ok NOT starved by b-bad/b-ghost: " + sizes.bytes_of("chat:c-ok").to_string())
+  let ok_sum = sizes.sum(["chat:a-ok", "chat:c-ok"])
+  debug_assert(ok_sum.known == 2 && ok_sum.measuring == 0 && ok_sum.bytes >= 12288.0, "healthy sessions settled completely")
+
+  // Hard error path (corrupt/unopenable DB path): catch-and-continue logs warning, clears stale without looping,
+  // and subsequent healthy session settles normally on the valid DB.
+  let warns : Array[String] = []
+  sizes.seen("chat:d-after-err", [("chat:d-after-err", "99//")])
+  sizes.settle(dir + "/nonexistent-dir/bad.db", log_warn=Some(fn(msg : String) -> Unit { warns.push(msg) }))
+  debug_assert(warns.length() > 0, "hard measure error logged via catch-and-continue")
+  sizes.seen("chat:d-after-err", [("chat:d-after-err", "10//")])
+  sizes.settle(db_path)
+  debug_assert(sizes.bytes_of("chat:d-after-err") >= 2048.0, "d-after-err settled after prior hard error")
+
+  debug_assert(remove_tree_under_root(tmp, dir).is_ok(), "cleanup resilient dir")
+  debug_assert(station_sys::lstat_raw(dir).is_none(), "resilient dir removed")
+}
+
+test "move-sizes-wired parity: multi-batch (>MOVE_SIZES_BATCH) settles all sessions once, reuses sizes.log across restart, and re-measures single changed session" {
+  let tmp = station_sys::tmpdir()
+  let dir = msw_tmp_dir("multibatch")
+  let db = msw_open_db(dir)
+  let db_path = dir + "/stillfail.db"
+  let n = MOVE_SIZES_BATCH + 15
+  let ids : Array[String] = []
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<n {
+      let key = "chat:mb-" + (1000 + i).to_string()
+      let room = dir + "/sessions/chat/mb-" + i.to_string() + "/workspace"
+      debug_assert(station_sys::mkdir_p(room), "mkdir room")
+      msw_write_bytes(room + "/f.bin", 1024, 3)
+      ids.push(key)
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, title) VALUES (?1, 'chat', 'thread', 'claude', 'cc', ?2, ?3, 1, 10, 'ws-home', ?1)",
+        [base_codec::json_str(key), base_codec::json_str(room), base_codec::json_str("tok-" + key)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed multibatch: " + e.message)
+  }
+
+  let sizes = MoveSizes::open(dir)
+  let _ = msw_plan_chats(db, sizes)
+  sizes.settle(db_path)
+  debug_assert(sizes.measured.load() == n, "all " + n.to_string() + " measured across 2 batches, got " + sizes.measured.load().to_string())
+  let sum = sizes.sum(ids)
+  debug_assert(sum.known == n && sum.measuring == 0 && sum.bytes >= (n * 1024).to_double(), "all known with bytes")
+
+  // Restart and verify 0 re-measurements, then bump 1 session and verify exactly 1 re-measurement.
+  let again = MoveSizes::open(dir)
+  let _ = msw_plan_chats(db, again)
+  again.settle(db_path)
+  debug_assert(again.measured.load() == 0, "0 re-measured after restart")
+
+  match db.run("UPDATE sessions SET last_active_at = 20 WHERE key = ?1", [base_codec::json_str(ids[7])]) {
+    Ok(_) => ()
+    Err(e) => panic("bump one session: " + e.message)
+  }
+  let _ = msw_plan_chats(db, again)
+  debug_assert(again.sum(ids).measuring == 1, "exactly 1 measuring")
+  again.settle(db_path)
+  debug_assert(again.measured.load() == 1, "exactly 1 re-measured")
+
+  db.close()
+  debug_assert(remove_tree_under_root(tmp, dir).is_ok(), "cleanup multibatch dir")
+  debug_assert(station_sys::lstat_raw(dir).is_none(), "multibatch dir removed")
+}
+
+test "move-sizes-wired parity: move_room_for_all enforces HEADROOM refusal, subtracts target copy, allows below FLOOR_MIN, and falls back on legacy peer" {
+  let tmp = station_sys::tmpdir()
+  let src_dir = msw_tmp_dir("room-src")
+  let dst_dir = msw_tmp_dir("room-dst")
+  let db = msw_open_db(src_dir)
+
+  let room = src_dir + "/sessions/chat/c-big/workspace"
+  debug_assert(station_sys::mkdir_p(room), "mkdir src room")
+  msw_write_bytes(room + "/big.bin", 204800, 7)
+  msw_insert_session(db, "chat:c-big", room, 50L)
+
+  let lang = msw_words_en()
+  let sizes = MoveSizes::open(src_dir)
+  let mut asked_sizes = false
+
+  // Case 1: Target has HEADROOM + 50 KiB free and NO copy -> refused before holding anything.
+  let tight_free = HEADROOM + 51200.0
+  let refused = match move_room_for_all(src_dir, db, lang, "ws-home", "ws-home", "B", sizes, fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+    let m = jstr(req, "method")
+    if m == "move.open" {
+      Ok(base_codec::json_obj([("on", base_codec::json_bool(true)), ("free", base_codec::json_num(tight_free)), ("total", base_codec::json_num(107374182400.0))]))
+    } else if m == "move.sizes" {
+      asked_sizes = true
+      move_sizes_answer(dst_dir, req)
+    } else {
+      Err("unexpected " + m)
+    }
+  }) {
+    Ok(v) => v
+    Err(e) => panic("case 1 err: " + e)
+  }
+  debug_assert(asked_sizes, "target was asked move.sizes")
+  match refused {
+    Some(msg) => debug_assert(msg.contains("B") && msg.contains("1.0 GB"), "allNoRoom refusal includes station and HEADROOM: " + msg)
+    None => panic("expected HEADROOM refusal when target lacks space")
+  }
+
+  // Case 2: Target already has a copy of the 200 KiB room at the mapped path -> adds == 0 -> fits!
+  let dst_room = dst_dir + "/sessions/chat/c-big/workspace"
+  debug_assert(station_sys::mkdir_p(dst_room), "mkdir dst room")
+  msw_write_bytes(dst_room + "/big.bin", 204800, 7)
+  let with_copy = match move_room_for_all(src_dir, db, lang, "ws-home", "ws-home", "B", sizes, fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+    let m = jstr(req, "method")
+    if m == "move.open" {
+      Ok(base_codec::json_obj([("on", base_codec::json_bool(true)), ("free", base_codec::json_num(tight_free)), ("total", base_codec::json_num(107374182400.0))]))
+    } else if m == "move.sizes" {
+      move_sizes_answer(dst_dir, req)
+    } else {
+      Err("unexpected " + m)
+    }
+  }) {
+    Ok(v) => v
+    Err(e) => panic("case 2 err: " + e)
+  }
+  debug_assert(with_copy.is_none(), "existing target copy subtracted so whole move fits")
+
+  // Case 3: Below MOVE_FLOOR_MIN (20 GiB) but above HEADROOM (1 GiB) with empty target -> reminder only, NOT refused.
+  let empty_dst = msw_tmp_dir("room-empty-dst")
+  let below_floor_free = MOVE_FLOOR_MIN - 1073741824.0
+  let below_floor = match move_room_for_all(src_dir, db, lang, "ws-home", "ws-home", "B", sizes, fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+    let m = jstr(req, "method")
+    if m == "move.open" {
+      Ok(base_codec::json_obj([("on", base_codec::json_bool(true)), ("free", base_codec::json_num(below_floor_free)), ("total", base_codec::json_num(107374182400.0))]))
+    } else if m == "move.sizes" {
+      move_sizes_answer(empty_dst, req)
+    } else {
+      Err("unexpected " + m)
+    }
+  }) {
+    Ok(v) => v
+    Err(e) => panic("case 3 err: " + e)
+  }
+  debug_assert(below_floor.is_none(), "below FLOOR_MIN is a reminder, not a limit")
+
+  // Case 4: Legacy peer without move.sizes -> graceful fallback Ok(None) (no whole-move sum refusal).
+  let legacy_no_sizes = match move_room_for_all(src_dir, db, lang, "ws-home", "ws-home", "B", sizes, fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+    let m = jstr(req, "method")
+    if m == "move.open" {
+      Ok(base_codec::json_obj([("on", base_codec::json_bool(true)), ("free", base_codec::json_num(tight_free))]))
+    } else {
+      Err("no such method")
+    }
+  }) {
+    Ok(v) => v
+    Err(e) => panic("case 4 err: " + e)
+  }
+  debug_assert(legacy_no_sizes.is_none(), "legacy peer without move.sizes falls back gracefully")
+
+  // Case 5: Legacy peer without free in move.open -> graceful fallback Ok(None).
+  let legacy_no_free = match move_room_for_all(src_dir, db, lang, "ws-home", "ws-home", "B", sizes, fn(_req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("on", base_codec::json_bool(true))]))
+  }) {
+    Ok(v) => v
+    Err(e) => panic("case 5 err: " + e)
+  }
+  debug_assert(legacy_no_free.is_none(), "legacy peer without free in move.open falls back gracefully")
+
+  db.close()
+  debug_assert(remove_tree_under_root(tmp, src_dir).is_ok(), "cleanup src_dir")
+  debug_assert(remove_tree_under_root(tmp, dst_dir).is_ok(), "cleanup dst_dir")
+  debug_assert(remove_tree_under_root(tmp, empty_dst).is_ok(), "cleanup empty_dst")
+  debug_assert(station_sys::lstat_raw(src_dir).is_none(), "src_dir removed")
+}
+
+test "move-sizes-wired parity: summarize_move_modules room and roomWords report belowFloor reminder, FLOOR_SHARE 10%, and jobs_mark_of 0-SCAN" {
+  let tmp = station_sys::tmpdir()
+  let dir = msw_tmp_dir("summary-room")
+  let db = msw_open_db(dir)
+  let room = dir + "/sessions/chat/c-1/workspace"
+  debug_assert(station_sys::mkdir_p(room), "mkdir room")
+  msw_write_bytes(room + "/data.bin", 204800, 5)
+  msw_insert_session(db, "chat:c-1", room, 10L)
+
+  let sizes = MoveSizes::open(dir)
+  let chats = msw_plan_chats(db, sizes)
+  sizes.settle(dir + "/stillfail.db")
+
+  // Below FLOOR_MIN (19 GiB free on 100 GiB disk) -> belowFloor: true + reminder wording.
+  let below_room = move_room_summary(sizes, ["chat:c-1"], Some((MOVE_FLOOR_MIN - 1073741824.0, Some(107374182400.0))))
+  let below_j = summarize_move_modules([("chats", chats)], [], "st-b", "B", false, base_codec::json_null(), base_codec::json_null(), room=Some(below_room))
+  debug_assert(jtrue(jget(jget(below_j, "summary"), "room"), "belowFloor"), "belowFloor is true")
+  debug_assert(jstr(below_j, "say").contains("a reminder, not a limit"), "say includes reminder wording")
+
+  // Above FLOOR_MIN (50 GiB free on 100 GiB disk) -> no belowFloor, no reminder wording.
+  let above_room = move_room_summary(sizes, ["chat:c-1"], Some((MOVE_FLOOR_MIN + 32212254720.0, Some(107374182400.0))))
+  let above_j = summarize_move_modules([("chats", chats)], [], "st-b", "B", false, base_codec::json_null(), base_codec::json_null(), room=Some(above_room))
+  debug_assert(!jtrue(jget(jget(above_j, "summary"), "room"), "belowFloor"), "belowFloor omitted when above floor")
+  debug_assert(!jstr(above_j, "say").contains("reminder"), "say omits reminder when above floor")
+
+  // Large disk (500 GiB total -> 10% floor = 50 GiB > 20 GiB FLOOR_MIN, 25 GiB free -> belowFloor: true).
+  let large_room = move_room_summary(sizes, ["chat:c-1"], Some((26843545600.0, Some(536870912000.0))))
+  debug_assert(jtrue(large_room, "belowFloor"), "belowFloor true against 10% share of 500 GiB")
+  debug_assert(jstr(large_room, "floorThere") == "50.0 GB", "floorThere is 50.0 GB, got " + jstr(large_room, "floorThere"))
+
+  // Verify jobs_mark_of uses jobs_by_session index with 0 full table SCAN.
+  let plan_rows = match db.all(
+    "EXPLAIN QUERY PLAN SELECT session_key AS k, rowid AS r, ended_at AS e, state FROM jobs WHERE rowid IN (SELECT MAX(rowid) FROM jobs INDEXED BY jobs_by_session WHERE session_key IN (SELECT value FROM json_each(?1)) GROUP BY session_key)",
+    [base_codec::json_str("[\"chat:c-1\"]")],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN jobs_mark_of: " + e.message)
+  }
+  for r in plan_rows {
+    let detail = match sql_db::row_val(r, "detail") { Str(s) => s; _ => "" }
+    debug_assert(!detail.starts_with("SCAN jobs"), "jobs_mark_of must not full-scan jobs: " + detail)
+  }
+
+  db.close()
+  debug_assert(remove_tree_under_root(tmp, dir).is_ok(), "cleanup summary-room dir")
+  debug_assert(station_sys::lstat_raw(dir).is_none(), "summary-room dir removed")
+}
+
+test "move-sizes-wired parity: move_room_for_all 1/20 headroom boundary refuses below adds+ceil_twentieth and allows at exact threshold" {
+  let tmp = station_sys::tmpdir()
+  let src_dir = msw_tmp_dir("twentieth-src")
+  let empty_dst = msw_tmp_dir("twentieth-dst")
+  let db = msw_open_db(src_dir)
+
+  let room = src_dir + "/sessions/chat/c-20th/workspace"
+  debug_assert(station_sys::mkdir_p(room), "mkdir room")
+  // 204800 bytes -> 1/20 is 10240 bytes -> need = 215040 bytes.
+  msw_write_bytes(room + "/exact.bin", 204800, 7)
+  msw_insert_session(db, "chat:c-20th", room, 50L)
+
+  let lang = msw_words_en()
+  let sizes = MoveSizes::open(src_dir)
+
+  // free = HEADROOM + 210000: fits adds (204800) alone, but FAILS adds + ceil(adds/20) (215040).
+  let between_free = HEADROOM + 210000.0
+  let refused = match move_room_for_all(src_dir, db, lang, "ws-home", "ws-home", "B", sizes, fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+    let m = jstr(req, "method")
+    if m == "move.open" {
+      Ok(base_codec::json_obj([("on", base_codec::json_bool(true)), ("free", base_codec::json_num(between_free)), ("total", base_codec::json_num(107374182400.0))]))
+    } else if m == "move.sizes" {
+      move_sizes_answer(empty_dst, req)
+    } else {
+      Err("unexpected " + m)
+    }
+  }) {
+    Ok(v) => v
+    Err(e) => panic("between err: " + e)
+  }
+  debug_assert(refused.is_some(), "free between HEADROOM+adds and HEADROOM+adds+ceil_twentieth(adds) must be refused")
+
+  // free = HEADROOM + 215040: exact threshold where left == HEADROOM -> allowed.
+  let exact_free = HEADROOM + 215040.0
+  let allowed = match move_room_for_all(src_dir, db, lang, "ws-home", "ws-home", "B", sizes, fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+    let m = jstr(req, "method")
+    if m == "move.open" {
+      Ok(base_codec::json_obj([("on", base_codec::json_bool(true)), ("free", base_codec::json_num(exact_free)), ("total", base_codec::json_num(107374182400.0))]))
+    } else if m == "move.sizes" {
+      move_sizes_answer(empty_dst, req)
+    } else {
+      Err("unexpected " + m)
+    }
+  }) {
+    Ok(v) => v
+    Err(e) => panic("exact err: " + e)
+  }
+  debug_assert(allowed.is_none(), "free == HEADROOM + adds + ceil_twentieth(adds) must be allowed")
+
+  db.close()
+  debug_assert(remove_tree_under_root(tmp, src_dir).is_ok(), "cleanup twentieth-src")
+  debug_assert(remove_tree_under_root(tmp, empty_dst).is_ok(), "cleanup twentieth-dst")
+  debug_assert(station_sys::lstat_raw(src_dir).is_none(), "twentieth-src removed")
+}
+
+test "move-sizes-wired parity: mid-measurement stamp update preserves newer stale stamp for re-measurement" {
+  let tmp = station_sys::tmpdir()
+  let dir = msw_tmp_dir("stamp-race")
+  let sizes = MoveSizes::open(dir)
+  sizes.seen("chat:race", [("chat:race", "10//")])
+
+  let mut bumped = false
+  let mut attempts = 0
+  // During batch 1 (for stamp "10//"), simulate a concurrent plan read updating stamp to "20//".
+  // The guard `m2.get("s:" + key) == Some(stamp)` must preserve "20//" so run_pass executes a second batch.
+  sizes.settle(dir + "/nonexistent-dir/bad.db", log_warn=Some(fn(_msg : String) -> Unit {
+    attempts += 1
+    if !bumped {
+      bumped = true
+      sizes.seen("chat:race", [("chat:race", "20//")])
+    }
+  }))
+  debug_assert(attempts == 2, "expected 2 settle attempts (original stamp + newer concurrent stamp), got " + attempts.to_string())
+
+  debug_assert(remove_tree_under_root(tmp, dir).is_ok(), "cleanup stamp-race dir")
+  debug_assert(station_sys::lstat_raw(dir).is_none(), "stamp-race dir removed")
+}

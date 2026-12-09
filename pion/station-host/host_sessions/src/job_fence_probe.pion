@@ -1,0 +1,242 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "station_jobs"
+import "station_sys"
+
+// What this machine gives station_jobs' probe of the jobs' memory fence (job_fence.pion `probe_job_fence`,
+// linux-cgroup.ts `liveIo`), probed once off the startup path (matching Node linux-cgroup.ts `jobFence`: doors open
+// immediately, a background prewarm probes asynchronously, and only a reboot relaunch or first local job spawn waits
+// for it), plus the station's own oom_score_adj lowered (linux-cgroup.ts `protectSelfOomScore`).
+
+// Only immutable scalar fields so `Mutex[Array[JobFenceProbeState]]` (and `JobFenceProbeTask`) is `Send`.
+struct JobFenceProbeState {
+  started : Bool
+  done : Bool
+  cancelled : Bool
+  has_fence : Bool
+  argv_json : String
+  limit_max : Int64
+  has_high : Bool
+  limit_high : Int64
+  has_total : Bool
+  total : Int64
+  cpu_most : Int
+}
+
+enum JobFenceOutcome {
+  Pending
+  Cancelled
+  Ready(Option[station_jobs::JobFence])
+}
+
+fn empty_job_fence_state(started : Bool, done : Bool, cancelled : Bool = false) -> JobFenceProbeState {
+  JobFenceProbeState::{
+    started: started,
+    done: done,
+    cancelled: cancelled,
+    has_fence: false,
+    argv_json: "",
+    limit_max: 0L,
+    has_high: false,
+    limit_high: 0L,
+    has_total: false,
+    total: 0L,
+    cpu_most: 0,
+  }
+}
+
+fn encode_job_fence_state(fence : Option[station_jobs::JobFence], started : Bool, done : Bool, cancelled : Bool = false) -> JobFenceProbeState {
+  match fence {
+    Some(f) => {
+      let arr : Array[base_codec::Json] = []
+      for a in f.argv { arr.push(base_codec::json_str(a)) }
+      let (has_high, limit_high) = match f.limits.high { Some(h) => (true, h); None => (false, 0L) }
+      let (has_total, total) = match f.total { Some(t) => (true, t); None => (false, 0L) }
+      JobFenceProbeState::{
+        started: started,
+        done: done,
+        cancelled: false,
+        has_fence: true,
+        argv_json: base_codec::json_stringify(base_codec::json_arr(arr)),
+        limit_max: f.limits.max,
+        has_high: has_high,
+        limit_high: limit_high,
+        has_total: has_total,
+        total: total,
+        cpu_most: f.cpu_most,
+      }
+    }
+    None => empty_job_fence_state(started, done, cancelled)
+  }
+}
+
+fn decode_job_fence(st : JobFenceProbeState) -> Option[station_jobs::JobFence] {
+  if !st.has_fence { return None }
+  let argv : Array[String] = []
+  match base_codec::json_parse(st.argv_json) {
+    Ok(Arr(xs)) => {
+      for x in xs {
+        match x { Str(s) => argv.push(s); _ => () }
+      }
+    }
+    _ => return None
+  }
+  let high = if st.has_high { Some(st.limit_high) } else { None }
+  let total = if st.has_total { Some(st.total) } else { None }
+  Some(station_jobs::JobFence::{
+    argv: argv,
+    limits: station_jobs::JobMemoryLimits::{ max: st.limit_max, high: high },
+    total: total,
+    cpu_most: st.cpu_most,
+  })
+}
+
+// Single-flight holder so background prewarm and any on-demand spawn/relaunch share one probe invocation.
+// Holds only `Mutex[Array[...]]` + `Channel[Bool]` so it is `Send` across `spawn` with zero captured closures.
+struct JobFenceProbeTask {
+  state : Mutex[Array[JobFenceProbeState]]
+  ready : Channel[Bool]
+}
+
+fn JobFenceProbeTask::new() -> JobFenceProbeTask {
+  JobFenceProbeTask::{
+    state: Mutex::new([empty_job_fence_state(false, false)]),
+    ready: Channel::new(1),
+  }
+}
+
+fn JobFenceProbeTask::resolve(self : JobFenceProbeTask, w : World, stop : host_runtime::CancelToken) -> Option[station_jobs::JobFence] {
+  self.resolve_with(
+    fn() -> Option[station_jobs::JobFence] { probed_job_fence(w, stop) },
+    is_cancelled=fn() -> Bool { host_runtime::cancelled(stop) },
+  )
+}
+
+fn JobFenceProbeTask::resolve_with(
+  self : JobFenceProbeTask,
+  probe : () -> Option[station_jobs::JobFence],
+  is_cancelled~ : () -> Bool = fn() -> Bool { false },
+) -> Option[station_jobs::JobFence] {
+  let mut run_here = false
+  let mut already_done = false
+  let mut cached : Option[station_jobs::JobFence] = None
+  self.state.with_lock(fn(xs : Array[JobFenceProbeState]) -> Unit {
+    let st = xs[0]
+    if st.done {
+      already_done = true
+      cached = decode_job_fence(st)
+    } else if !st.started {
+      xs[0] = empty_job_fence_state(true, false)
+      run_here = true
+    }
+  })
+  if already_done {
+    return cached
+  }
+  if run_here {
+    let f = probe()
+    let was_cancelled = f.is_none() && is_cancelled()
+    self.state.with_lock(fn(xs : Array[JobFenceProbeState]) -> Unit {
+      xs[0] = encode_job_fence_state(f, true, true, was_cancelled)
+    })
+    self.ready.close()
+    return f
+  }
+  let _ = self.ready.recv()
+  let mut out : Option[station_jobs::JobFence] = None
+  self.state.with_lock(fn(xs : Array[JobFenceProbeState]) -> Unit { out = decode_job_fence(xs[0]) })
+  out
+}
+
+fn JobFenceProbeTask::ready_result(self : JobFenceProbeTask) -> JobFenceOutcome {
+  let mut out = JobFenceOutcome::Pending
+  self.state.with_lock(fn(xs : Array[JobFenceProbeState]) -> Unit {
+    let st = xs[0]
+    if !st.done {
+      out = JobFenceOutcome::Pending
+    } else if st.cancelled {
+      out = JobFenceOutcome::Cancelled
+    } else {
+      out = JobFenceOutcome::Ready(decode_job_fence(st))
+    }
+  })
+  out
+}
+
+// Where a command is on PATH, as the shell finds it.
+fn command_on_path(w : World, name : String) -> Option[String] {
+  let os = station_sys::os_name()
+  for dir in env_get(w, "PATH").unwrap_or("").split(":") {
+    if dir != "" && host_upkeep::program_on_path_for_os(dir, name, os) && station_sys::is_executable(dir + "/" + name) {
+      return Some(dir + "/" + name)
+    }
+  }
+  None
+}
+
+fn meminfo_now(key : String) -> Int64 {
+  match station_sys::read_file_strict("/proc/meminfo") {
+    Ok(info) => station_jobs::meminfo_bytes(info.to_string(), key)
+    Err(_) => 0L
+  }
+}
+
+fn live_job_fence_io(w : World, stop : host_runtime::CancelToken) -> station_jobs::JobFenceIo {
+  station_jobs::JobFenceIo::{
+    os: station_sys::os_name(),
+    cores: fn() -> Int {
+      match station_sys::read_file_strict("/sys/devices/system/cpu/online") { Ok(said) => station_jobs::online_cpus(said.to_string()); Err(_) => 0 }
+    },
+    env: fn(name : String) -> String { env_get(w, name).unwrap_or("") },
+    total: fn() -> Int64 { meminfo_now("MemTotal") },
+    swap_bytes: fn() -> Int64 { meminfo_now("SwapTotal") },
+    find: fn(name : String) -> Option[String] { command_on_path(w, name) },
+    // Runs off the startup path (or on reboot relaunch); each probe command is bounded by JOB_PROBE_MS or `stop`.
+    run: fn(argv : Array[String]) -> Result[String, String] { host_upkeep::command(w, stop, argv, station_jobs::JOB_PROBE_MS) },
+  }
+}
+
+// This station's fence for its jobs; none: they run unfenced, said why on Linux.
+fn probed_job_fence(w : World, stop : host_runtime::CancelToken) -> Option[station_jobs::JobFence] {
+  if station_sys::os_name() != "linux" {
+    return None
+  }
+  let said = station_jobs::probe_job_fence(live_job_fence_io(w, stop))
+  match said.fence {
+    Some(f) => {
+      let all = match f.total {
+        Some(t) => " allJobsMax=" + t.to_string()
+        None => " notUnderOne=" + said.alone
+      }
+      let high = match f.limits.high {
+        Some(h) => " memoryHigh=" + h.to_string()
+        None => ""
+      }
+      let cpu = if f.cpu_most > 0 { " cpuQuotaMost=" + f.cpu_most.to_string() + "%" } else { " noCpuQuota=" + said.cpu_why }
+      io_eprintln(w, "jobs: jobs fenced in cgroup scopes memoryMax=" + f.limits.max.to_string() + high + all + cpu)
+    }
+    None => io_eprintln(w, "jobs: jobs not fenced in cgroup scopes: " + said.why)
+  }
+  said.fence
+}
+
+/// The station's own oom_score_adj lowered as far as it may (Linux; nothing elsewhere), so the kernel's OOM killer
+/// takes what its agents run before it. Failing quietly.
+pub fn protect_self_oom_score(w : World) -> Unit {
+  if station_sys::os_name() != "linux" {
+    return
+  }
+  let file = "/proc/self/oom_score_adj"
+  let was = match station_sys::read_file_strict(file) {
+    Ok(said) => said.to_string().trim()
+    Err(_) => return
+  }
+  let now = station_jobs::lower_oom_score(was, fn(to : String) -> Bool {
+    station_sys::write_at(file, 0L, to.to_bytes(), false, None, None, false) is Ok(_)
+  })
+  match now {
+    Some(n) if n.to_string() != was => io_eprintln(w, "station: the station's oom_score_adj lowered from " + was + " to " + n.to_string())
+    _ => ()
+  }
+}

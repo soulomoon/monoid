@@ -1,0 +1,428 @@
+// Slack inbound `events_api` dispatch, `files.info` (`check_file_info`) parallel hydration with deadline,
+// and bounded per-thread-ordered async worker pool off the Socket Mode WS read thread
+// (Node `station/src/slack/surface.ts:167-230, 398-455, 1173-1181`).
+
+import "base_codec"
+import "host_runtime"
+
+let SLACK_HYDRATE_DEADLINE_MS : Int64 = 10000L
+let SLACK_EVENT_SHARDS : Int = 4
+let SLACK_INTERACTIVE_WORKERS : Int = 2
+
+// Told the pool's backlog (`pending`) as the reader hands each envelope on, before it may block on a full `event_q`: a
+// test waits on it for the queue to fill instead of sleeping, on a channel wide enough for all it sends. None outside
+// tests.
+let SLACK_EVENT_BACKLOG_PROBE : Mutex[Option[Channel[Int]]] = Mutex::new(None)
+
+pub fn slack_event_backlog_probe(ch : Option[Channel[Int]]) -> Unit {
+  let _ = SLACK_EVENT_BACKLOG_PROBE.lock()
+  SLACK_EVENT_BACKLOG_PROBE.set(ch)
+  SLACK_EVENT_BACKLOG_PROBE.unlock()
+}
+
+struct SlackWsWriter {
+  ws : Int64
+  mu : Mutex[Bool]
+}
+
+fn SlackWsWriter::new(ws : Int64) -> SlackWsWriter {
+  SlackWsWriter::{ ws, mu: Mutex::new(true) }
+}
+
+fn SlackWsWriter::write(self : SlackWsWriter, opcode : Int, data : Bytes) -> Bool {
+  let _ = self.mu.lock()
+  let ok = ws_write_bytes(self.ws, opcode, data)
+  self.mu.unlock()
+  ok
+}
+
+/// Returns file ids that Slack delivered only as `{ id, file_access: "check_file_info" }`.
+fn slack_files_to_lookup(ev : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(ev, "files") {
+    Some(Arr(fs)) => {
+      for f in fs {
+        let id = j_str(f, "id")
+        if id != "" && j_str(f, "file_access") == "check_file_info" {
+          if !out.contains(id) { out.push(id) }
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// Calls Slack `files.info` for a single `check_file_info` stub within `timeout_ms` and maps `info.file`.
+fn slack_hydrate_file_info(
+  w : World,
+  stop : host_runtime::CancelToken,
+  base : String,
+  bot_token : String,
+  connect_id : String,
+  file_id : String,
+  timeout_ms : Int = 10000,
+) -> Option[base_codec::Json] {
+  if bot_token == "" || file_id == "" || timeout_ms <= 0 { return None }
+  let body = "file=" + url_encode_form_part(file_id)
+  let res = http_request_head_cancel(
+    w,
+    stop,
+    "POST",
+    base + "/files.info",
+    [
+      ("Authorization", "Bearer " + bot_token),
+      ("Content-Type", "application/x-www-form-urlencoded"),
+    ],
+    body,
+    timeout_ms,
+  )
+  match res {
+    Ok((st, text, head)) if st >= 200 && st < 300 => {
+      let _ = slack_record_http_date(connect_id, head, clock_now_ms(w))
+      match base_codec::json_parse(text) {
+        Ok(j) if j_bool(j, "ok", false) => match base_codec::json_get(j, "file") {
+          Some(f) if f is Obj(_) => {
+            let wrap = base_codec::json_obj([("files", base_codec::json_arr([f]))])
+            let mapped = slack_message_files(wrap)
+            if mapped.length() > 0 { Some(mapped[0]) } else { None }
+          }
+          _ => None
+        }
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+/// Maps `ev.files` and hydrates any `file_access: "check_file_info"` entries via `files.info` in parallel
+/// under a shared total deadline (`SLACK_HYDRATE_DEADLINE_MS`). Failures keep the original entry.
+fn slack_hydrate_message_files(
+  w : World,
+  stop : host_runtime::CancelToken,
+  base : String,
+  bot_token : String,
+  connect_id : String,
+  ev : base_codec::Json,
+  deadline_ms : Int64 = SLACK_HYDRATE_DEADLINE_MS,
+) -> Array[base_codec::Json] {
+  let base_files = slack_message_files(ev)
+  let lookup = slack_files_to_lookup(ev)
+  if lookup.length() == 0 || bot_token == "" {
+    return base_files
+  }
+  let hydrated_map : Map[String, String] = Map::new()
+  let budget = if deadline_ms <= 0L { 1 } else if deadline_ms > 60000L { 60000 } else { deadline_ms.to_int() }
+  if lookup.length() == 1 {
+    let fid = lookup[0]
+    match slack_hydrate_file_info(w, stop, base, bot_token, connect_id, fid, timeout_ms=budget) {
+      Some(hj) => hydrated_map.set(fid, base_codec::json_stringify(hj))
+      None => ()
+    }
+  } else {
+    let results : Mutex[Map[String, String]] = Mutex::new(Map::new())
+    scope(w, fn(ps : Scope) -> Unit {
+      for fid in lookup {
+        let f_id = fid
+        spawn(ps, fn() -> Unit {
+          match slack_hydrate_file_info(w, stop, base, bot_token, connect_id, f_id, timeout_ms=budget) {
+            Some(hj) => {
+              let raw = base_codec::json_stringify(hj)
+              let g = results.lock()
+              g.set(f_id, raw)
+              results.unlock()
+            }
+            None => ()
+          }
+        })
+      }
+    })
+    let g = results.lock()
+    for k in g.keys() { hydrated_map.set(k, g[k]) }
+    results.unlock()
+  }
+  let out : Array[base_codec::Json] = []
+  for f in base_files {
+    let fid = j_str(f, "id")
+    match hydrated_map.get(fid) {
+      Some(raw) => match base_codec::json_parse(raw) {
+        Ok(hj) => out.push(hj)
+        Err(_) => out.push(f)
+      }
+      None => out.push(f)
+    }
+  }
+  out
+}
+
+/// Handles a Slack Socket Mode `events_api` envelope on a per-thread-ordered worker:
+/// - `agent_session_stopped`: parses and gates ACK on stop outcome.
+/// - `app_mention` / `message` (including `file_share`, `thread_broadcast`, `bot_message` from other apps, and DM `channel_type == "im"`):
+///   hydrates `check_file_info` files via `files.info`, delivers to `inbound`, and ACKs only if `inbound.send` succeeded.
+/// - `message_changed`: extracts full `slack_message_text` (including table blocks), delivers `slack-edit`, and ACKs only if `inbound.send` succeeded.
+fn slack_handle_events_api(
+  w : World,
+  stop : host_runtime::CancelToken,
+  writer : SlackWsWriter,
+  base : String,
+  cfg : LiveConnectConfig,
+  team_id : String,
+  bot_uid : String,
+  bot_id : String,
+  msg : base_codec::Json,
+  inbound : Channel[ConnectInboundEvent],
+) -> Unit {
+  if host_runtime::cancelled(stop) { return }
+  let eid = j_str(msg, "envelope_id")
+  let payload = base_codec::json_get(msg, "payload").unwrap_or(base_codec::json_null())
+  let ev = base_codec::json_get(payload, "event").unwrap_or(base_codec::json_null())
+  let etype = j_str(ev, "type")
+  if etype == "agent_session_stopped" {
+    let ack_ch : Channel[Bool] = Channel::new(1)
+    let should_ack = match parse_slack_stop_envelope(msg, cfg.id, cfg.workspace, team_id, cfg.bind_runtime, cfg.bind_profile, ack_ch) {
+      Some(stop_ev) => dispatch_slack_stop_and_wait(inbound, stop_ev, ack_ch, 10000L)
+      None => true
+    }
+    if should_ack { slack_ws_ack(writer, eid) }
+    return
+  }
+  let subtype = j_str(ev, "subtype")
+  let mut delivered_ok = true
+  if etype == "message" && subtype == "message_changed" {
+    let changed = base_codec::json_get(ev, "message").unwrap_or(base_codec::json_null())
+    let cts = j_str(changed, "ts")
+    let c_user = j_str(changed, "user")
+    let c_bot = j_str(changed, "bot_id")
+    let c_own = (bot_uid != "" && c_user == bot_uid) || (bot_id != "" && c_bot == bot_id)
+    if cts != "" && !c_own {
+      let tts = j_str(changed, "thread_ts")
+      let ev_team = j_str(payload, "team_id")
+      let edit = ConnectInboundEvent::{
+        kind: "slack-edit",
+        connect_id: cfg.id,
+        workspace: cfg.workspace,
+        surface: "slack:" + (if ev_team != "" { ev_team } else { team_id }),
+        channel: j_str(ev, "channel"),
+        thread_ts: if tts != "" { tts } else { cts },
+        message_ts: cts,
+        author: if c_user != "" { c_user } else { c_bot },
+        text: slack_message_text(changed),
+        attachments: None,
+        is_mention: false,
+        bind_runtime: cfg.bind_runtime,
+        bind_profile: cfg.bind_profile,
+        explicit_runtime: "",
+        explicit_model: "",
+        ack: None,
+        files_json: "",
+        quoted: "",
+        from_bot: false,
+      }
+      delivered_ok = inbound.send(move edit)
+    }
+  } else {
+    match classify_slack_talk_event(cfg, team_id, bot_uid, bot_id, payload, ev) {
+      Some(ev_item) => {
+        let final_ev = if ev_item.kind == "slack" && slack_files_to_lookup(ev).length() > 0 && cfg.slack_bot_token != "" {
+          let ev_files = slack_hydrate_message_files(w, stop, base, cfg.slack_bot_token, cfg.id, ev)
+          if host_runtime::cancelled(stop) { return }
+          let files_json = if ev_files.length() > 0 { base_codec::json_stringify(base_codec::json_arr(ev_files)) } else { "" }
+          ConnectInboundEvent::{
+            kind: ev_item.kind,
+            connect_id: ev_item.connect_id,
+            workspace: ev_item.workspace,
+            surface: ev_item.surface,
+            channel: ev_item.channel,
+            thread_ts: ev_item.thread_ts,
+            message_ts: ev_item.message_ts,
+            author: ev_item.author,
+            text: ev_item.text,
+            attachments: None,
+            is_mention: ev_item.is_mention,
+            bind_runtime: ev_item.bind_runtime,
+            bind_profile: ev_item.bind_profile,
+            explicit_runtime: ev_item.explicit_runtime,
+            explicit_model: ev_item.explicit_model,
+            ack: None,
+            files_json,
+            quoted: ev_item.quoted,
+            from_bot: ev_item.from_bot,
+          }
+        } else {
+          ev_item
+        }
+        delivered_ok = inbound.send(move final_ev)
+      }
+      None => ()
+    }
+  }
+  if delivered_ok { slack_ws_ack(writer, eid) }
+}
+
+fn slack_event_thread_key(msg : base_codec::Json) -> String {
+  let payload = base_codec::json_get(msg, "payload").unwrap_or(base_codec::json_null())
+  let ev = base_codec::json_get(payload, "event").unwrap_or(base_codec::json_null())
+  let ch = j_str(ev, "channel")
+  let tts = j_str(ev, "thread_ts")
+  let ts = j_str(ev, "ts")
+  let root = if tts != "" { tts } else { ts }
+  ch + "\n" + root
+}
+
+enum SlackInteractiveTask {
+  SlashCommand(String)
+  Interactive(String)
+}
+
+struct SlackThreadEventQueue {
+  mut head : Int
+  queue : Array[String]
+}
+
+struct SlackEventQueueState {
+  mut closed : Bool
+  mut pending : Int
+  threads : Map[String, SlackThreadEventQueue]
+}
+
+/// Bounded per-WS-connection async dispatcher:
+/// - `SLACK_EVENT_SHARDS` worker threads share a head-of-thread queue (`event_q`): waiting same-thread
+///   events stay in `state.threads[key].queue` without occupying any worker thread, so a burst of slow
+///   `files.info` calls on one thread NEVER starves other threads; idle thread entries are evicted on drain.
+/// - `SLACK_INTERACTIVE_WORKERS` workers handle `/sf`, `block_suggestion`, `view_submission`, `block_actions`.
+struct SlackAsyncPool {
+  event_q : Channel[(String, String)]
+  state : Mutex[SlackEventQueueState]
+  interactive_q : Channel[SlackInteractiveTask]
+}
+
+fn SlackAsyncPool::start(
+  w : World,
+  s : Scope,
+  stop : host_runtime::CancelToken,
+  writer : SlackWsWriter,
+  base : String,
+  data : String,
+  cfg : LiveConnectConfig,
+  team_id : String,
+  bot_uid : String,
+  bot_id : String,
+  inbound : Channel[ConnectInboundEvent],
+) -> SlackAsyncPool {
+  let event_q : Channel[(String, String)] = Channel::new(64)
+  let state : Mutex[SlackEventQueueState] = Mutex::new(
+    SlackEventQueueState::{ closed: false, pending: 0, threads: Map::new() },
+  )
+  for _ in 0..<SLACK_EVENT_SHARDS {
+    let w_cfg = cfg
+    let w_writer = writer
+    spawn(s, fn() -> Unit {
+      let c = move w_cfg
+      while true {
+        match event_q.recv() {
+          Some((key, first)) => {
+            let mut cur = first
+            while true {
+              if !host_runtime::cancelled(stop) {
+                match base_codec::json_parse(cur) {
+                  Ok(msg) => slack_handle_events_api(w, stop, w_writer, base, c, team_id, bot_uid, bot_id, msg, inbound)
+                  Err(_) => ()
+                }
+              }
+              let st = state.lock()
+              st.pending = st.pending - 1
+              let mut next_raw : Option[String] = None
+              match st.threads.get(key) {
+                Some(slot) if slot.head < slot.queue.length() => {
+                  next_raw = Some(slot.queue[slot.head])
+                  slot.head = slot.head + 1
+                }
+                _ => { st.threads.remove(key) }
+              }
+              let close_now = next_raw.is_none() && st.closed && st.pending <= 0
+              state.unlock()
+              match next_raw {
+                Some(nr) => cur = nr
+                None => { if close_now { event_q.close() }; break }
+              }
+            }
+          }
+          None => break
+        }
+      }
+    })
+  }
+  let interactive_q : Channel[SlackInteractiveTask] = Channel::new(32)
+  for _ in 0..<SLACK_INTERACTIVE_WORKERS {
+    let w_cfg = cfg
+    let w_writer = writer
+    spawn(s, fn() -> Unit {
+      let c = move w_cfg
+      while true {
+        match interactive_q.recv() {
+          Some(SlashCommand(raw)) => match base_codec::json_parse(raw) {
+            Ok(msg) => slack_handle_slash_command(w, stop, w_writer, base, data, c, msg)
+            Err(_) => ()
+          }
+          Some(Interactive(raw)) => match base_codec::json_parse(raw) {
+            Ok(msg) => slack_handle_interactive(w, stop, w_writer, base, data, c, team_id, msg, inbound)
+            Err(_) => ()
+          }
+          None => break
+        }
+      }
+    })
+  }
+  SlackAsyncPool::{ event_q, state, interactive_q }
+}
+
+fn SlackAsyncPool::submit_event(self : SlackAsyncPool, msg : base_codec::Json, raw : String) -> Unit {
+  let key = slack_event_thread_key(msg)
+  let st = self.state.lock()
+  if st.closed {
+    self.state.unlock()
+    return
+  }
+  st.pending = st.pending + 1
+  let dispatch_now = match st.threads.get(key) {
+    Some(slot) => {
+      slot.queue.push(raw)
+      false
+    }
+    None => {
+      st.threads.set(key, SlackThreadEventQueue::{ head: 0, queue: [] })
+      true
+    }
+  }
+  let backlog = st.pending
+  self.state.unlock()
+  let probe = SLACK_EVENT_BACKLOG_PROBE.lock()
+  match probe { Some(ch) => { let _ = ch.send(backlog) }; None => () }
+  SLACK_EVENT_BACKLOG_PROBE.unlock()
+  if dispatch_now {
+    if !self.event_q.send((key, raw)) {
+      let st2 = self.state.lock()
+      st2.pending = st2.pending - 1
+      st2.threads.remove(key)
+      self.state.unlock()
+    }
+  }
+}
+
+fn SlackAsyncPool::submit_slash(self : SlackAsyncPool, raw : String) -> Unit {
+  let _ = self.interactive_q.send(SlackInteractiveTask::SlashCommand(raw))
+}
+
+fn SlackAsyncPool::submit_interactive(self : SlackAsyncPool, raw : String) -> Unit {
+  let _ = self.interactive_q.send(SlackInteractiveTask::Interactive(raw))
+}
+
+fn SlackAsyncPool::close(self : SlackAsyncPool) -> Unit {
+  let st = self.state.lock()
+  st.closed = true
+  let close_now = st.pending <= 0
+  self.state.unlock()
+  if close_now { self.event_q.close() }
+  self.interactive_q.close()
+}

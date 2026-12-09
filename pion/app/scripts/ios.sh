@@ -163,7 +163,7 @@ xcrun actool --compile $APPDIR --platform $IOS_SDK --minimum-deployment-target 1
 EXT=$APPDIR/PlugIns/Share.appex
 mkdir -p $EXT
 $CC -fobjc-arc -O2 -fapplication-extension -Wl,-e,_NSExtensionMain -Wl,-application_extension $SECT \
-  ios/ios_share.m -o $EXT/Share -framework Foundation -framework UIKit -framework UniformTypeIdentifiers -framework ImageIO
+  ios/ios_share.m ios/share_said.m -o $EXT/Share -framework Foundation -framework UIKit -framework UniformTypeIdentifiers -framework ImageIO
 cp ios/Share-Info.plist $EXT/Info.plist
 plutil -replace CFBundleIdentifier -string $BID.share $EXT/Info.plist
 for k in CFBundleVersion CFBundleShortVersionString; do

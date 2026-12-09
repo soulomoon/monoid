@@ -1,0 +1,551 @@
+// Station OTLP log export core (1:1 with station/src/ops/log-export.ts and station/src/ops/log.ts writeStderr):
+// scrubbing (secrets, emails, email slugs, home paths, quoted text, WRITTEN fields, workspace ID-only),
+// OTLP JSON log record/resource serialization, and closed-stream-safe stderr writer.
+import "base_codec"
+import "js_json"
+import "station_common"
+
+pub let LOG_EVERY_MS : Int64 = 5000L
+pub let LOG_MAX_WAITING : Int = 5000
+pub let LOG_MAX_BATCH : Int = 500
+pub let LOG_MAX_VALUE : Int = 2000
+pub let LOG_SAY_FAILED_MS : Int64 = 600000L
+pub let LOG_SHUTDOWN_MS : Int64 = 5000L
+
+pub enum LogLevel {
+  Info
+  Warn
+  Error
+}
+
+pub fn log_level_text(level : LogLevel) -> String {
+  match level {
+    LogLevel::Info => "INFO"
+    LogLevel::Warn => "WARN"
+    LogLevel::Error => "ERROR"
+  }
+}
+
+pub fn log_level_severity(level : LogLevel) -> Int {
+  match level {
+    LogLevel::Info => 9
+    LogLevel::Warn => 13
+    LogLevel::Error => 17
+  }
+}
+
+pub fn log_level_from_str(s : String) -> LogLevel {
+  match station_common::ascii_lower(s) {
+    "error" => LogLevel::Error
+    "warn" | "warning" => LogLevel::Warn
+    _ => LogLevel::Info
+  }
+}
+
+pub struct LogLine {
+  pub ms : Int64
+  pub level : LogLevel
+  pub at : String
+  pub message : String
+  pub fields : Array[(String, base_codec::Json)]
+}
+
+pub enum LogSendResult {
+  Sent
+  Refused(Int, String)
+  Retryable(String)
+}
+
+fn is_ascii_alpha(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_ascii_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn is_ascii_alnum(c : Int) -> Bool {
+  is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+fn is_word_char(c : Int) -> Bool {
+  is_ascii_alnum(c) || c == 95
+}
+
+fn is_token_char(c : Int) -> Bool {
+  is_word_char(c) || c == 45
+}
+
+fn is_upper_alnum(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || is_ascii_digit(c)
+}
+
+fn is_written_field(key : String) -> Bool {
+  key == "text" ||
+  key == "name" ||
+  key == "title" ||
+  key == "command" ||
+  key == "args" ||
+  key == "prompt" ||
+  key == "body" ||
+  key == "question" ||
+  key == "content"
+}
+
+fn is_workspace_id(s : String) -> Bool {
+  if s.length() != 26 { return false }
+  for i in 0..<26 {
+    let c = s[i]
+    let ok = (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 72) ||
+    (c >= 74 && c <= 75) ||
+    (c >= 77 && c <= 78) ||
+    (c >= 80 && c <= 84) ||
+    (c >= 86 && c <= 90)
+    if !ok { return false }
+  }
+  true
+}
+
+fn is_valid_trace_id(s : String) -> Bool {
+  if s.length() != 32 { return false }
+  let mut all_zero = true
+  for i in 0..<32 {
+    let c = s[i]
+    let is_hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !is_hex { return false }
+    if c != 48 { all_zero = false }
+  }
+  !all_zero
+}
+
+fn match_jwt_at(s : String, i : Int) -> Int {
+  let n = s.length()
+  if i > 0 && is_word_char(s[i - 1]) { return -1 }
+  if i + 3 > n || s[i] != 101 || s[i + 1] != 121 || s[i + 2] != 74 { return -1 }
+  let mut j = i + 3
+  let mut seg1 = 0
+  while j < n && is_token_char(s[j]) {
+    j += 1
+    seg1 += 1
+  }
+  if seg1 < 8 || j >= n || s[j] != 46 { return -1 }
+  j += 1
+  let mut seg2 = 0
+  while j < n && is_token_char(s[j]) {
+    j += 1
+    seg2 += 1
+  }
+  if seg2 < 8 || j >= n || s[j] != 46 { return -1 }
+  j += 1
+  while j < n && is_token_char(s[j]) { j += 1 }
+  j
+}
+
+fn match_secret_prefix_at(s : String, i : Int) -> Int {
+  let n = s.length()
+  if i > 0 && is_word_char(s[i - 1]) { return -1 }
+  let prefixes = [
+    "github_pat",
+    "glpat",
+    "xoxa",
+    "xoxb",
+    "xoxp",
+    "xoxr",
+    "ghp",
+    "gho",
+    "ghs",
+    "ghu",
+    "sk",
+    "pk",
+    "rk",
+  ]
+  let mut after_prefix = -1
+  for p in prefixes {
+    let plen = p.length()
+    if i + plen < n && s.slice(i, i + plen) == p {
+      let sep = s[i + plen]
+      if sep == 45 || sep == 95 {
+        after_prefix = i + plen + 1
+        break
+      }
+    }
+  }
+  if after_prefix < 0 { return -1 }
+  let mut j = after_prefix
+  while j < n && is_token_char(s[j]) { j += 1 }
+  if j - after_prefix < 16 { return -1 }
+  j
+}
+
+fn match_aws_key_at(s : String, i : Int) -> Int {
+  let n = s.length()
+  if i > 0 && is_word_char(s[i - 1]) { return -1 }
+  if i + 20 > n || s.slice(i, i + 4) != "AKIA" { return -1 }
+  for k in (i + 4)..<(i + 20) {
+    if !is_upper_alnum(s[k]) { return -1 }
+  }
+  if i + 20 < n && is_word_char(s[i + 20]) { return -1 }
+  i + 20
+}
+
+fn scrub_secrets(text : String) -> String {
+  let sb = StringBuilder()
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    let mut end = match_jwt_at(text, i)
+    if end < 0 { end = match_secret_prefix_at(text, i) }
+    if end < 0 { end = match_aws_key_at(text, i) }
+    if end > i {
+      sb.write_string("<secret>")
+      i = end
+    } else {
+      let clen = utf8_char_len(text[i])
+      let next = if i + clen <= n { i + clen } else { n }
+      sb.write_string(text.slice(i, next))
+      i = next
+    }
+  }
+  sb.to_string()
+}
+
+fn is_email_char(c : Int) -> Bool {
+  if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 { return false }
+  if c == 64 || c == 34 || c == 39 || c == 96 || c == 60 || c == 62 { return false }
+  if c == 40 || c == 41 || c == 61 || c == 44 || c == 59 || c == 58 { return false }
+  true
+}
+
+fn scrub_emails(text : String) -> String {
+  let n = text.length()
+  let sb = StringBuilder()
+  let mut pos = 0
+  let mut scan = 0
+  while scan < n {
+    if text[scan] != 64 {
+      scan += 1
+      continue
+    }
+    let mut start = scan
+    while start > pos && is_email_char(text[start - 1]) { start -= 1 }
+    if start == scan {
+      scan += 1
+      continue
+    }
+    let mut dom_end = scan + 1
+    while dom_end < n && is_email_char(text[dom_end]) { dom_end += 1 }
+    let mut match_end = -1
+    let mut dot = dom_end - 1
+    while dot > scan + 1 {
+      if text[dot] == 46 {
+        let mut tld = dot + 1
+        while tld < dom_end && is_ascii_alpha(text[tld]) { tld += 1 }
+        if tld - (dot + 1) >= 2 {
+          match_end = tld
+          break
+        }
+      }
+      dot -= 1
+    }
+    if match_end > scan {
+      sb.write_string(text.slice(pos, start))
+      sb.write_string("<email>")
+      pos = match_end
+      scan = match_end
+    } else {
+      scan += 1
+    }
+  }
+  sb.write_string(text.slice(pos, n))
+  sb.to_string()
+}
+
+fn is_slug_tld(s : String) -> Bool {
+  let lo = station_common::ascii_lower(s)
+  lo == "com" ||
+  lo == "net" ||
+  lo == "org" ||
+  lo == "me" ||
+  lo == "io" ||
+  lo == "cn" ||
+  lo == "dev" ||
+  lo == "ai" ||
+  lo == "co" ||
+  lo == "app"
+}
+
+fn is_slug_first_char(c : Int) -> Bool {
+  is_word_char(c) || c == 46 || c == 43
+}
+
+fn valid_email_slug(s : String) -> Bool {
+  let parts = s.split("-")
+  if parts.length() < 2 { return false }
+  let first = parts[0]
+  if first.length() == 0 { return false }
+  for i in 0..<first.length() {
+    if !is_slug_first_char(first[i]) { return false }
+  }
+  let last = parts[parts.length() - 1]
+  if !is_slug_tld(last) { return false }
+  for p in 1..<(parts.length() - 1) {
+    let seg = parts[p]
+    if seg.length() == 0 { return false }
+    for i in 0..<seg.length() {
+      if !is_ascii_alnum(seg[i]) { return false }
+    }
+  }
+  true
+}
+
+fn scrub_email_slugs(text : String) -> String {
+  let n = text.length()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let prev_word = i > 0 && is_word_char(text[i - 1])
+    let cur_word = is_word_char(text[i])
+    let at_boundary = cur_word != prev_word
+    if at_boundary && is_slug_first_char(text[i]) {
+      let mut j = i
+      while j < n && (is_slug_first_char(text[j]) || text[j] == 45) { j += 1 }
+      let mut best = -1
+      let mut k = j
+      while k > i {
+        let end_word = is_word_char(text[k - 1])
+        let next_word = k < n && is_word_char(text[k])
+        if end_word && !next_word && valid_email_slug(text.slice(i, k)) {
+          best = k
+          break
+        }
+        k -= 1
+      }
+      if best > i {
+        sb.write_string("<email>")
+        i = best
+        continue
+      }
+    }
+    let clen = utf8_char_len(text[i])
+    let next = if i + clen <= n { i + clen } else { n }
+    sb.write_string(text.slice(i, next))
+    i = next
+  }
+  sb.to_string()
+}
+
+fn truncate_chars(text : String, max_chars : Int) -> String {
+  let n = text.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    if count >= max_chars {
+      return text.slice(0, i) + "…"
+    }
+    let clen = utf8_char_len(text[i])
+    i = if i + clen <= n { i + clen } else { n }
+    count += 1
+  }
+  text
+}
+
+/// A piece of the log as it may leave the machine.
+pub fn scrub_log_text(text : String, home : String) -> String {
+  let cut = truncate_chars(text, LOG_MAX_VALUE)
+  let s1 = scrub_secrets(cut)
+  let s2 = scrub_emails(s1)
+  let s3 = scrub_email_slugs(s2)
+  scrub_message(s3, home)
+}
+
+fn scrub_log_value(key : String, value : base_codec::Json, home : String) -> base_codec::Json {
+  if is_written_field(key) { return base_codec::json_str("…") }
+  match value {
+    base_codec::Json::Str(s) => {
+      if key == "workspace" && !is_workspace_id(s) {
+        return base_codec::json_str("…")
+      }
+      base_codec::json_str(scrub_log_text(s, home))
+    }
+    base_codec::Json::Arr(xs) => {
+      let out : Array[base_codec::Json] = []
+      for v in xs { out.push(scrub_log_value("", v, home)) }
+      base_codec::json_arr(out)
+    }
+    base_codec::Json::Obj(kvs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in kvs { out.push((kv.0, scrub_log_value(kv.0, kv.1, home))) }
+      base_codec::json_obj(out)
+    }
+    _ => value
+  }
+}
+
+fn is_safe_int_double(n : Double) -> Bool {
+  if !n.is_finite() { return false }
+  if n < -9007199254740991.0 || n > 9007199254740991.0 { return false }
+  n.to_int64().to_double() == n
+}
+
+fn otlp_log_attribute(key : String, value : base_codec::Json) -> base_codec::Json {
+  let attr_val = match value {
+    base_codec::Json::Num(n, _) => {
+      if is_safe_int_double(n) {
+        base_codec::json_obj([("intValue", base_codec::json_str(n.to_int64().to_string()))])
+      } else {
+        base_codec::json_obj([("doubleValue", value)])
+      }
+    }
+    base_codec::Json::Bool(b) => base_codec::json_obj([("boolValue", base_codec::json_bool(b))])
+    base_codec::Json::Str(s) => base_codec::json_obj([("stringValue", base_codec::json_str(s))])
+    _ => base_codec::json_obj([("stringValue", base_codec::json_str(base_codec::json_stringify(value)))])
+  }
+  base_codec::json_obj([("key", base_codec::json_str(key)), ("value", attr_val)])
+}
+
+/// Converts a log line into an OpenTelemetry JSON logRecord, scrubbed.
+/// If `fields` carries a valid 32-hex non-zero `trace`, sets top-level `traceId` alongside `log.trace`.
+pub fn log_record(line : LogLine, home : String) -> base_codec::Json {
+  let attrs : Array[base_codec::Json] = [
+    otlp_log_attribute("log.target", base_codec::json_str(line.at)),
+  ]
+  let mut trace_id : Option[String] = None
+  for kv in line.fields {
+    if kv.0 == "trace" {
+      match kv.1 {
+        base_codec::Json::Str(t) if is_valid_trace_id(t) => trace_id = Some(t)
+        _ => ()
+      }
+    }
+    attrs.push(otlp_log_attribute("log." + kv.0, scrub_log_value(kv.0, kv.1, home)))
+  }
+  let rec : Array[(String, base_codec::Json)] = [
+    ("timeUnixNano", base_codec::json_str((line.ms * 1000000L).to_string())),
+    ("severityNumber", base_codec::json_int(log_level_severity(line.level))),
+    ("severityText", base_codec::json_str(log_level_text(line.level))),
+    ("body", base_codec::json_obj([("stringValue", base_codec::json_str(scrub_log_text(line.message, home)))])),
+    ("attributes", base_codec::json_arr(attrs)),
+  ]
+  match trace_id {
+    Some(tid) => rec.push(("traceId", base_codec::json_str(tid)))
+    None => ()
+  }
+  base_codec::json_obj(rec)
+}
+
+pub fn format_log_stderr_line(line : LogLine) -> String {
+  let lvl = match line.level {
+    LogLevel::Info => " INFO"
+    LogLevel::Warn => " WARN"
+    LogLevel::Error => "ERROR"
+  }
+  let sb = StringBuilder()
+  sb.write_string(js_json::format_iso_ms(line.ms))
+  sb.write_string(" ")
+  sb.write_string(lvl)
+  sb.write_string(" ")
+  sb.write_string(line.at)
+  sb.write_string(": ")
+  sb.write_string(line.message)
+  for kv in line.fields {
+    sb.write_string(" ")
+    sb.write_string(kv.0)
+    sb.write_string("=")
+    match kv.1 {
+      base_codec::Json::Str(s) => sb.write_string(s)
+      v => sb.write_string(base_codec::json_stringify(v))
+    }
+  }
+  sb.write_string("\n")
+  sb.to_string()
+}
+
+pub fn is_closed_stream_error(code : String) -> Bool {
+  code == "EIO" ||
+  code == "EPIPE" ||
+  code == "EBADF" ||
+  code == "ERR_STREAM_DESTROYED" ||
+  code == "ERR_STREAM_WRITE_AFTER_END"
+}
+
+/// Safe stderr writer matching Node `writeStderr` (station/src/ops/log.ts:30-45):
+/// swallows closed-stream errors (`EIO`, `EPIPE`, `EBADF`, ...) and marks the stream broken so
+/// subsequent writes stop pounding it, while transient errors (e.g. `ENOSPC`) do not silence it.
+pub struct StderrWriter {
+  mut broken : Bool
+  write_fn : (String) -> Result[Unit, String]
+}
+
+pub fn StderrWriter::new(write_fn : (String) -> Result[Unit, String]) -> StderrWriter {
+  StderrWriter::{ broken: false, write_fn }
+}
+
+pub fn StderrWriter::write(self : StderrWriter, text : String) -> Unit {
+  if self.broken { return }
+  match (self.write_fn)(text) {
+    Ok(_) => ()
+    Err(code) => if is_closed_stream_error(code) { self.broken = true }
+  }
+}
+
+pub fn StderrWriter::is_broken(self : StderrWriter) -> Bool {
+  self.broken
+}
+
+pub fn build_otlp_logs_body(
+  lines : Array[LogLine],
+  station : String,
+  dropped : Int,
+  home : String,
+  now_ms : Int64,
+  version : String,
+  os : Option[String],
+  arch : Option[String],
+  runtime : Option[String],
+  role : Option[String],
+) -> String {
+  let records : Array[base_codec::Json] = []
+  for l in lines { records.push(log_record(l, home)) }
+  if dropped > 0 {
+    records.push(log_record(
+      LogLine::{
+        ms: now_ms,
+        level: LogLevel::Warn,
+        at: "telemetry",
+        message: "log lines dropped before they could be sent",
+        fields: [("dropped", base_codec::json_int(dropped))],
+      },
+      home,
+    ))
+  }
+  let resource : Array[base_codec::Json] = [
+    otlp_log_attribute("service.name", base_codec::json_str("stillfail-station")),
+    otlp_log_attribute("service.version", base_codec::json_str(version)),
+    otlp_log_attribute("stillfail.station", base_codec::json_str(station)),
+  ]
+  match os { Some(v) => resource.push(otlp_log_attribute("os.type", base_codec::json_str(v))); None => () }
+  match arch { Some(v) => resource.push(otlp_log_attribute("host.arch", base_codec::json_str(v))); None => () }
+  match runtime { Some(v) => resource.push(otlp_log_attribute("process.runtime.name", base_codec::json_str(v))); None => () }
+  match role { Some(v) => resource.push(otlp_log_attribute("stillfail.role", base_codec::json_str(v))); None => () }
+  let payload = base_codec::json_obj([
+    (
+      "resourceLogs",
+      base_codec::json_arr([
+        base_codec::json_obj([
+          ("resource", base_codec::json_obj([("attributes", base_codec::json_arr(resource))])),
+          (
+            "scopeLogs",
+            base_codec::json_arr([
+              base_codec::json_obj([
+                ("scope", base_codec::json_obj([("name", base_codec::json_str("stillfail-station"))])),
+                ("logRecords", base_codec::json_arr(records)),
+              ]),
+            ]),
+          ),
+        ]),
+      ]),
+    ),
+  ])
+  base_codec::json_stringify(payload)
+}

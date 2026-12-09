@@ -20,7 +20,7 @@ import { LoginPages } from "../src/logins/pages.ts";
 import type { InWorkspace } from "../src/store/rows.ts";
 import type { Viewer } from "../src/mesh/credential.ts";
 import type { Stream } from "../src/mesh/native.ts";
-import { DGRAM_HEADER, FrameIn, KIND, MAX_CLIP_IN, MAX_IN, SCREEN_TYPE, answerScreen, asked, clipPayload, cursorPayload, frame, parseClip, parseInput, parseWindowPick, revealAllowed } from "../src/mesh/screens.ts";
+import { DGRAM_HEADER, FrameIn, KIND, MAX_CLIP_IN, MAX_IN, SCREEN_TYPE, answerScreen, asked, clipPayload, cursorPayload, frame, parseClip, parseCurtain, parseInput, parseResolution, parseWindowPick, revealAllowed } from "../src/mesh/screens.ts";
 import { ALPN, Reader, writeLine } from "../src/mesh/serve.ts";
 import { HELPER_APP, HelperApp, install as installHelper } from "../src/helper/app.ts";
 import { HelperGrants } from "../src/helper/grants.ts";
@@ -224,7 +224,7 @@ test("a view: its answer, what it is, then the config and frames as the source g
   const v = await open(hub, member, { maxWidth: 99999, codecs: ["vp9", "h264"], control: true });
   assert.deepEqual(v.answer, { status: 200, headers: { "content-type": SCREEN_TYPE } });
   // What it asked, bounded; the codecs ours only; the height as not said; at the pace's start rate.
-  assert.deepEqual(source.opened, [{ maxWidth: 8192, maxHeight: 1080, codecs: ["h264"], bitrate: START_RATE }]);
+  assert.deepEqual(source.opened, [{ maxWidth: 8192, maxHeight: 1080, codecs: ["h264"], control: true, bitrate: START_RATE }]);
   const states: any[] = [];
   const config = json(await until(v.frames, KIND.config, states));
   assert.deepEqual([states[0], named(states[1])], [{ title: "Tab", control: true }, { viewers: ["Pat"], controlledBy: ["Pat"] }]);
@@ -1465,6 +1465,450 @@ test("a view let go of from elsewhere: ended, said why and by whom; made to only
   agent.close();
 });
 
+test("a resolution asked: an upright phone's size and a rate of 60 or 120 taken, others not", () => {
+  assert.deepEqual(parseResolution({ t: "resolution", width: 390, height: 844 }), { width: 390, height: 844 });
+  assert.deepEqual(parseResolution({ t: "resolution", width: 430, height: 932, hz: 120 }), { width: 430, height: 932, hz: 120 });
+  assert.deepEqual(parseResolution({ t: "resolution", width: 1920, height: 1080, hz: 60 }), { width: 1920, height: 1080, hz: 60 });
+  assert.equal(parseResolution({ t: "resolution", width: 200, height: 200 }), null);
+  assert.equal(parseResolution({ t: "resolution", width: 390, height: 844, hz: 90 }), null);
+  assert.equal(parseResolution({ t: "resolution", width: 390, height: 844, hz: "120" }), null);
+  assert.equal(parseCurtain({ t: "curtain", on: true }), true);
+  assert.equal(parseCurtain({ t: "curtain", on: false }), false);
+  assert.equal(parseCurtain({ t: "curtain", on: 1 }), null);
+  assert.equal(parseCurtain({ t: "curtain" }), null);
+  // Never a view's input (an agent's `computer` goes by view.input alone): only a person's driving view sets it.
+  assert.equal(parseInput({ t: "curtain", on: true }), null);
+});
+
+/// A source with a curtain held as the Mac's desktop holds it: by the view that put it up, taken away (locked) only by
+/// that view; what was asked of it, in order.
+function curtained(source: FakeSource) {
+  const c = { on: false, refuse: false, holder: null as object | null, asked: [] as string[], heard: new Set<(c: { on: boolean; reason?: "escape" | "ended" }) => void>() };
+  Object.assign(source, {
+    curtain: async () => ({ on: c.on }),
+    setCurtain: async (want: boolean, owner: object) => (c.asked.push(want ? "up" : "down"), want && c.refuse ? { on: false } : ((c.on = want), (c.holder = want ? owner : null), { on: c.on })),
+    dropCurtain: (owner: object, heir?: () => object | null) => {
+      if (c.holder !== owner) return;
+      const next = heir?.() ?? null;
+      if (next !== null) {
+        c.asked.push("handed");
+        c.holder = next;
+        return;
+      }
+      c.asked.push("down locked");
+      c.on = false;
+      c.holder = null;
+    },
+    watchCurtain: (listener: (x: { on: boolean; reason?: "escape" | "ended" }) => void) => (c.heard.add(listener), () => c.heard.delete(listener)),
+  });
+  return c;
+}
+
+/// The next state of a view's that `test` takes.
+async function stateWith(frames: { next(): Promise<any> }, test: (s: any) => boolean): Promise<any> {
+  for (;;) {
+    const got = await frames.next();
+    if (got?.kind === KIND.state && test(json(got.payload))) return json(got.payload);
+  }
+}
+
+test("the curtain: told to the person who drives, put up and taken away as they ask (unlocked); never by one who only watches; taken away locked as they only watch or end", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const driver = await open(hub, member);
+  const states: any[] = [];
+  await until(driver.frames, KIND.video, states);
+  while (!states.some((s) => s.curtain)) states.push(json(await until(driver.frames, KIND.state)));
+  assert.deepEqual(states.find((s) => s.curtain).curtain, { on: false });
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(driver.frames, (s) => s.curtain?.on === true);
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: false }))));
+  await stateWith(driver.frames, (s) => s.curtain?.on === false);
+  assert.deepEqual(c.asked, ["up", "down"]);
+  // A read-only member's view neither hears nor sets it.
+  const viewer = await open(hub, reader, { codecs: ["h264"], control: true });
+  const seen: any[] = [];
+  await until(viewer.frames, KIND.video, seen);
+  await viewer.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await settle();
+  assert.deepEqual(c.asked, ["up", "down"]);
+  assert.ok(!seen.some((s) => s.curtain));
+  // Up again, and down (locked) as its view is made to only look; asking then does nothing.
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(driver.frames, (s) => s.curtain?.on === true);
+  hub.watchOnly("fake", hub.people("fake").views.find((v) => v.name === "Pat")!.id);
+  assert.equal((await stateWith(driver.frames, (s) => s.control === false)).curtain, null);
+  assert.deepEqual(c.asked, ["up", "down", "up", "down locked"]);
+  assert.equal(c.heard.size, 0);
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await settle();
+  assert.deepEqual(c.asked, ["up", "down", "up", "down locked"]);
+  await driver.stream.finish();
+  await viewer.stream.finish();
+  await Promise.all([driver.served, viewer.served]);
+  // A view that put it up and ends: taken away, locked.
+  const again = await open(hub, member, { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true, taken: true });
+  await until(again.frames, KIND.video, []);
+  await again.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(again.frames, (s) => s.curtain?.on === true);
+  await again.stream.finish();
+  await again.served;
+  await settle();
+  assert.deepEqual(c.asked, ["up", "down", "up", "down locked", "up", "down locked"]);
+});
+
+test("the curtain: the same person's next view opened in place of the one that put it up (画质 changed) takes it over as that one ends: nothing taken away, nothing locked; it goes locked once the next one ends", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const first = await open(hub, member);
+  await until(first.frames, KIND.video, []);
+  await first.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(first.frames, (s) => s.curtain?.on === true);
+  // (the next stream opens first, reads it up, then the one it replaces goes)
+  const next = await open(hub, member, { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true });
+  await stateWith(next.frames, (s) => s.curtain?.on === true);
+  await first.stream.finish();
+  await first.served;
+  await settle();
+  assert.deepEqual(c.asked, ["up", "handed"]);
+  assert.equal(c.on, true);
+  // The next one taken away by its person's own ask: unlocked; up again, and it ends with none in its place: locked.
+  await next.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: false }))));
+  await stateWith(next.frames, (s) => s.curtain?.on === false);
+  await next.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(next.frames, (s) => s.curtain?.on === true);
+  await next.stream.finish();
+  await next.served;
+  await settle();
+  assert.deepEqual(c.asked, ["up", "handed", "down", "up", "down locked"]);
+});
+
+test("the curtain: the one that put it up ending as its next view's answer is written (its client closing it once answered) hands it on all the same: nothing locked", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const first = await open(hub, member);
+  await until(first.frames, KIND.video, []);
+  await first.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(first.frames, (s) => s.curtain?.on === true);
+  // (the next's answer held until the first has ended: whoever it goes to is known before the client is answered)
+  const { conn, theirs } = await link();
+  const stream = await conn.openBi();
+  await writeLine(stream, { method: "POST", path: "/admin/api/screens/fake/view", headers: { "stillfail-lang": "en", "stillfail-build": "0.1.0" }, screen: { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true } });
+  const incoming = (await theirs.acceptBi())!;
+  const heard = new Reader(incoming);
+  const head = await heard.line();
+  const write = incoming.write.bind(incoming);
+  let answered = false;
+  incoming.write = async (bytes: Buffer) => {
+    if (!answered) {
+      answered = true;
+      await first.stream.finish();
+      await first.served;
+      await settle();
+    }
+    return write(bytes);
+  };
+  const served = answerScreen(hub, incoming, heard.carry, head, member, () => true);
+  const client = new Reader(stream);
+  assert.equal(((await client.line()) as any).status, 200);
+  assert.deepEqual(c.asked, ["up", "handed"]);
+  assert.equal(c.on, true);
+  const next = new FrameIn(stream, client.carry);
+  await stateWith(next, (s) => s.curtain?.on === true);
+  await stream.finish();
+  await served;
+  await settle();
+  assert.deepEqual(c.asked, ["up", "handed", "down locked"]);
+});
+
+test("the curtain: a next view whose client is never answered is no heir: the one that put it up ending takes it away, locked", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const first = await open(hub, member);
+  await until(first.frames, KIND.video, []);
+  await first.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(first.frames, (s) => s.curtain?.on === true);
+  const { conn, theirs } = await link();
+  const stream = await conn.openBi();
+  await writeLine(stream, { method: "POST", path: "/admin/api/screens/fake/view", headers: { "stillfail-lang": "en", "stillfail-build": "0.1.0" }, screen: { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true } });
+  const incoming = (await theirs.acceptBi())!;
+  const heard = new Reader(incoming);
+  const head = await heard.line();
+  incoming.write = async () => {
+    throw new Error("gone");
+  };
+  await answerScreen(hub, incoming, heard.carry, head, member, () => true);
+  await first.stream.finish();
+  await first.served;
+  await settle();
+  assert.deepEqual(c.asked, ["up", "down locked"]);
+  assert.equal(c.on, false);
+});
+
+test("the curtain: handed on to a next view whose client's answer then fails: taken away, locked, never left with a view that never runs", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const first = await open(hub, member);
+  await until(first.frames, KIND.video, []);
+  await first.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(first.frames, (s) => s.curtain?.on === true);
+  const { conn, theirs } = await link();
+  const stream = await conn.openBi();
+  await writeLine(stream, { method: "POST", path: "/admin/api/screens/fake/view", headers: { "stillfail-lang": "en", "stillfail-build": "0.1.0" }, screen: { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true } });
+  const incoming = (await theirs.acceptBi())!;
+  const heard = new Reader(incoming);
+  const head = await heard.line();
+  // (the first ends while the next's answer is on its way, handing it the curtain; then that answer fails)
+  incoming.write = async () => {
+    await first.stream.finish();
+    await first.served;
+    await settle();
+    assert.deepEqual(c.asked, ["up", "handed"]);
+    throw new Error("gone");
+  };
+  await answerScreen(hub, incoming, heard.carry, head, member, () => true);
+  await settle();
+  assert.deepEqual(c.asked, ["up", "handed", "down locked"]);
+  assert.equal(c.on, false);
+});
+
+test("the curtain: handed on to a next view as its client is being answered, then ended by the Mac's own person (Esc twice): that view starts only watching, told why, its input dropped", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const first = await open(hub, member);
+  await until(first.frames, KIND.video, []);
+  await first.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(first.frames, (s) => s.curtain?.on === true);
+  const { conn, theirs } = await link();
+  const stream = await conn.openBi();
+  await writeLine(stream, { method: "POST", path: "/admin/api/screens/fake/view", headers: { "stillfail-lang": "en", "stillfail-build": "0.1.0" }, screen: { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true } });
+  const incoming = (await theirs.acceptBi())!;
+  const heard = new Reader(incoming);
+  const head = await heard.line();
+  // (the next's answer held: the first ends, handing it the curtain, and the Mac's person ends that, all before it)
+  const write = incoming.write.bind(incoming);
+  let answered = false;
+  incoming.write = async (bytes: Buffer) => {
+    if (!answered) {
+      answered = true;
+      await first.stream.finish();
+      await first.served;
+      await settle();
+      assert.deepEqual(c.asked, ["up", "handed"]);
+      c.on = false;
+      c.holder = null;
+      for (const listener of [...c.heard]) listener({ on: false, reason: "escape" });
+      await settle();
+    }
+    return write(bytes);
+  };
+  const served = answerScreen(hub, incoming, heard.carry, head, member, () => true);
+  const client = new Reader(stream);
+  assert.equal(((await client.line()) as any).status, 200);
+  const next = new FrameIn(stream, client.carry);
+  const states: any[] = [];
+  await until(next, KIND.video, states);
+  assert.equal(states[0].control, false, "it starts only watching");
+  while (!states.some((s) => s.curtain?.reason === "escape")) states.push(json(await until(next, KIND.state)));
+  assert.equal(hub.people("fake").views.find((v) => v.name === "Pat")!.control, false);
+  assert.equal(hub.mayDrive("fake", member.device, false), false);
+  await stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "text", text: "nope" }))));
+  await stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await settle();
+  assert.deepEqual(source.views.at(-1)!.inputs, []);
+  assert.deepEqual(c.asked, ["up", "handed"]);
+  await stream.finish();
+  await served;
+});
+
+test("the curtain: a put up whose helper did not answer (no refusal): said as read back, never said refused; nothing said where none is read", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  let read: { on: boolean } | null = { on: false };
+  let reads = 0;
+  Object.assign(source, { setCurtain: async () => Promise.reject(new Error("helper closed")), curtain: async () => (reads++, read) });
+  hub.add(source);
+  const driver = await open(hub, member);
+  const states: any[] = [];
+  await until(driver.frames, KIND.video, states);
+  while (!states.some((s) => s.curtain)) states.push(json(await until(driver.frames, KIND.state)));
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  assert.deepEqual((await stateWith(driver.frames, (s) => s.curtain !== undefined)).curtain, { on: false });
+  // (none read back: nothing said; the next said is the one read after it)
+  read = null;
+  const before = reads;
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  while (reads === before) await settle();
+  await settle();
+  read = { on: true };
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  assert.deepEqual((await stateWith(driver.frames, (s) => s.curtain !== undefined)).curtain, { on: true });
+  await driver.stream.finish();
+  await driver.served;
+  assert.equal(c.asked.length, 0);
+});
+
+test("the curtain: a view whose source opened while the Mac's own person ended the curtain of the same device's view (Esc twice) only watches as it starts, its input dropped", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const first = await open(hub, member);
+  await until(first.frames, KIND.video, []);
+  await first.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(first.frames, (s) => s.curtain?.on === true);
+  // (the next's source held open while the Mac's person ends it)
+  let go!: () => void;
+  const opening = new Promise<void>((resolve) => (go = resolve));
+  const open1 = source.open.bind(source);
+  let held = false;
+  source.open = async (o: ViewOptions) => {
+    if (!held) {
+      held = true;
+      await opening;
+    }
+    return open1(o);
+  };
+  const pending = open(hub, member, { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true });
+  await settle();
+  assert.ok(held);
+  c.on = false;
+  c.holder = null;
+  for (const listener of [...c.heard]) listener({ on: false, reason: "escape" });
+  await stateWith(first.frames, (s) => s.control === false);
+  go();
+  const next = await pending;
+  const states: any[] = [];
+  await until(next.frames, KIND.video, states);
+  assert.equal(states[0].control, false, "it starts only watching");
+  assert.ok(hub.people("fake").views.every((v) => !v.control));
+  await next.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "text", text: "nope" }))));
+  await next.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await settle();
+  assert.deepEqual(source.views.at(-1)!.inputs, []);
+  assert.deepEqual(c.asked, ["up"]);
+  await first.stream.finish();
+  await next.stream.finish();
+  await Promise.all([first.served, next.served]);
+});
+
+test("the curtain: asked up and its helper refuses it: said down, refused", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  c.refuse = true;
+  hub.add(source);
+  const driver = await open(hub, member);
+  await until(driver.frames, KIND.video, []);
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  assert.deepEqual((await stateWith(driver.frames, (s) => s.curtain?.reason === "refused")).curtain, { on: false, reason: "refused" });
+  assert.equal(c.on, false);
+  await driver.stream.finish();
+  await driver.served;
+});
+
+test("the curtain: a view ending is not handed it by another person's view nor one that only watches: taken away, locked", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const driver = await open(hub, member);
+  await until(driver.frames, KIND.video, []);
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(driver.frames, (s) => s.curtain?.on === true);
+  const watcher = await open(hub, reader, { codecs: ["h264"], control: true });
+  await until(watcher.frames, KIND.video, []);
+  await driver.stream.finish();
+  await driver.served;
+  await settle();
+  assert.deepEqual(c.asked, ["up", "down locked"]);
+  await watcher.stream.finish();
+  await watcher.served;
+});
+
+test("the curtain: A puts it up, B takes over and puts it up, A ends: B's stays up", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const kim: Viewer = { sub: "u3", email: "kim@example.com", name: "Kim", role: "member", workspace: "w", device: "k" };
+  const a = await open(hub, member);
+  await until(a.frames, KIND.video, []);
+  await a.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(a.frames, (s) => s.curtain?.on === true);
+  const b = await open(hub, kim, { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true, taken: true });
+  await until(b.frames, KIND.video, []);
+  await stateWith(a.frames, (s) => s.control === false);
+  await b.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(b.frames, (s) => s.curtain?.on === true);
+  await a.stream.finish();
+  await a.served;
+  await settle();
+  assert.deepEqual(c.asked, ["up", "down locked", "up"]);
+  assert.equal(c.on, true);
+  await b.stream.finish();
+  await b.served;
+  await settle();
+  assert.deepEqual(c.asked, ["up", "down locked", "up", "down locked"]);
+});
+
+test("the curtain: the Mac's own person ends it (Esc twice): told why, and the view that drove only watches, held from driving again", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  const c = curtained(source);
+  hub.add(source);
+  const driver = await open(hub, member);
+  await until(driver.frames, KIND.video, []);
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await stateWith(driver.frames, (s) => s.curtain?.on === true);
+  c.on = false;
+  c.holder = null;
+  for (const listener of [...c.heard]) listener({ on: false, reason: "escape" });
+  assert.deepEqual((await stateWith(driver.frames, (s) => s.curtain !== undefined)).curtain, { on: false, reason: "escape" });
+  await stateWith(driver.frames, (s) => s.control === false);
+  assert.equal(hub.people("fake").views.find((v) => v.name === "Pat")!.control, false);
+  assert.equal(hub.mayDrive("fake", member.device, false), false);
+  // Its last view gone by itself: told, still driving.
+  const next = await open(hub, member, { maxWidth: 1920, maxHeight: 1080, codecs: ["h264", "jpeg"], control: true, taken: true });
+  await until(next.frames, KIND.video, []);
+  for (const listener of [...c.heard]) listener({ on: false, reason: "ended" });
+  assert.deepEqual((await stateWith(next.frames, (s) => typeof s.curtain?.reason === "string")).curtain, { on: false, reason: "ended" });
+  await settle();
+  assert.equal(hub.people("fake").views.find((v) => v.control)?.name, "Pat");
+  await driver.stream.finish();
+  await next.stream.finish();
+  await Promise.all([driver.served, next.served]);
+  assert.deepEqual(c.asked, ["up"]);
+});
+
+test("a source with no curtain: none told, the ask dropped", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  hub.add(source);
+  const driver = await open(hub, member);
+  const states: any[] = [];
+  await until(driver.frames, KIND.video, states);
+  await driver.stream.write(frame(KIND.input, Buffer.from(JSON.stringify({ t: "curtain", on: true }))));
+  await settle();
+  await driver.stream.finish();
+  states.push(...(await rest(driver.frames)));
+  await driver.served;
+  assert.ok(!states.some((s) => s && "curtain" in s));
+});
+
 test("made to only look with a key and the button down: both let go of, the release after it not needed", async () => {
   const hub = new ScreenHub();
   const source = new FakeSource();
@@ -2145,6 +2589,18 @@ class FakeHelperApp {
   modes: { width: number; height: number }[] = [];
   /// The ops asked, in order (`resolution` with what it set).
   asked: any[] = [];
+  /// Its curtain (`curtain`); null: a helper from before it, whose `hello` says no such capability.
+  curtain: boolean | null = null;
+  /// The screen does not lock: a taking away with `lock` leaves it up.
+  unlocked = false;
+  /// Why it refuses to put it up (Daemon.swift: `{error, on}`, `on` as it is); null: it does not.
+  curtainRefused: string | null = null;
+  #watches = new Set<net.Socket>();
+  /// The Mac's own person pressed Esc twice: the curtain gone, told on the watch.
+  escape() {
+    this.curtain = false;
+    for (const w of this.#watches) w.write(`${JSON.stringify({ event: "curtain", on: false, reason: "escape" })}\n`);
+  }
   #server: net.Server | null = null;
   #where: { path: string; token: string } | null = null;
   #conns = new Set<net.Socket>();
@@ -2231,7 +2687,12 @@ class FakeHelperApp {
           return line({ ...this.resolution, modes: this.modes });
         }
         case "hello":
-          return line({ ok: true, v: 1 });
+          return line({ ok: true, v: 1, ...(this.curtain !== null ? { capabilities: ["screen", "resolution", "curtain"] } : {}) });
+        case "curtain":
+          if (this.curtain === null) break;
+          if (ask.on === true && this.curtainRefused !== null) return line({ error: this.curtainRefused, on: this.curtain });
+          if (typeof ask.on === "boolean" && !(ask.on === false && ask.lock === true && this.unlocked)) this.curtain = ask.on;
+          return line({ ok: true, on: this.curtain });
         case "status":
           return line({ ...this.status, asking: this.asking });
         case "permissions.show":
@@ -2240,6 +2701,8 @@ class FakeHelperApp {
           return line({ ok: true });
         case "watch":
           this.watching++;
+          this.#watches.add(conn);
+          conn.on("close", () => this.#watches.delete(conn));
           conn.write(`${JSON.stringify({ ok: true })}\n`);
           return;
         case "quit":
@@ -2466,6 +2929,144 @@ test("the Mac's display's resolution: set while viewed, put back as it was (its 
     assert.deepEqual(fake.resolution, { width: 1512, height: 982, modeID: 7 });
     const ops = fake.asked.map((a) => a.op);
     assert.ok(ops.indexOf("resolution") >= 0 && ops.indexOf("resolution") < ops.lastIndexOf("quit"), ops.join(" "));
+  } finally {
+    fake.close();
+  }
+});
+
+test("the Mac's curtain: none from a helper from before it; held by the view that put it up; taken away locked as the last view ends and as the station stops, before the helper quits; its going by itself heard", { skip: WINDOWS }, async () => {
+  const { app, dir } = helperRelease();
+  const fake = new FakeHelperApp({ capture: true, control: true, display, live: { capture: true, control: true } });
+  const helper = new HelperApp({ app, dir, launch: fake.launch });
+  const desktop = new Desktop({ supported: true, helper, changed: () => {}, lang: () => "zh" });
+  const set = () => fake.asked.filter((x) => x.op === "curtain" && x.on !== undefined).map((x) => `${x.on ? "up" : "down"}${x.lock ? " locked" : ""}`);
+  const a = {};
+  const b = {};
+  try {
+    // A helper from before it: none told, none put up, nothing asked of it.
+    assert.equal(await desktop.curtain(), null);
+    await assert.rejects(desktop.setCurtain(true, a), /no curtain/);
+    assert.deepEqual(set(), []);
+    // (asked again once it comes back)
+    fake.curtain = false;
+    await desktop.helperBack();
+    const v1 = await desktop.open({ maxWidth: 1280, maxHeight: 720, codecs: ["h264"] });
+    const v2 = await desktop.open({ maxWidth: 1280, maxHeight: 720, codecs: ["h264"] });
+    assert.deepEqual(await desktop.curtain(), { on: false });
+    assert.deepEqual(await desktop.setCurtain(true, a), { on: true });
+    assert.match(fake.asked.findLast((x) => x.op === "curtain").words, /Esc/);
+    // The person driving takes it away: unlocked.
+    assert.deepEqual(await desktop.setCurtain(false, a), { on: false });
+    // A puts it up, B after it: A's view going takes nothing away; B's does, locked.
+    await desktop.setCurtain(true, a);
+    await desktop.setCurtain(true, b);
+    desktop.dropCurtain(a);
+    assert.deepEqual(await desktop.curtain(), { on: true });
+    // A's own off once B holds it: B's stays up, nothing asked.
+    assert.deepEqual(await desktop.setCurtain(false, a), { on: true });
+    // B's view going while the helper does not answer: held on to, and taken away once it does.
+    fake.curtain = null;
+    desktop.dropCurtain(b);
+    await desktop.curtain();
+    // The screen not locking: kept up, held on to, taken away once it does.
+    fake.curtain = true;
+    fake.unlocked = true;
+    desktop.dropCurtain(b);
+    assert.deepEqual(await desktop.curtain(), { on: true });
+    fake.unlocked = false;
+    desktop.dropCurtain(b);
+    assert.deepEqual(await desktop.curtain(), { on: false });
+    // A puts it up and its view ends while that is still on its way, its next view driving: handed on once it is up
+    // (one after the other), nothing locked; A's going after it takes nothing, the next's own end (none after it) locks.
+    const upping = desktop.setCurtain(true, a);
+    desktop.dropCurtain(a, () => b);
+    assert.deepEqual(await upping, { on: true });
+    assert.deepEqual(await desktop.curtain(), { on: true });
+    desktop.dropCurtain(a);
+    assert.deepEqual(await desktop.curtain(), { on: true });
+    desktop.dropCurtain(b, () => null);
+    assert.deepEqual(await desktop.curtain(), { on: false });
+    // Up, and the last view ends: taken away, locked; one view still open keeps it.
+    await desktop.setCurtain(true, a);
+    v1.close();
+    assert.deepEqual(await desktop.curtain(), { on: true });
+    const heard: { on: boolean; reason?: string }[] = [];
+    const unheard = desktop.watchCurtain((c) => heard.push(c));
+    v2.close();
+    assert.deepEqual(await desktop.curtain(), { on: false });
+    // (taken away, not by itself: every view that hears it told it is down, no reason)
+    assert.deepEqual(heard, [{ on: false }]);
+    unheard();
+    // (the one the helper did not answer asked too)
+    assert.deepEqual(set(), ["up", "down", "up", "up", "down locked", "down locked", "down locked", "up", "down locked", "up", "down locked"]);
+    // Up while the last view's close is under way: taken away all the same.
+    const v3 = await desktop.open({ maxWidth: 1280, maxHeight: 720, codecs: ["h264"] });
+    const up = desktop.setCurtain(true, a);
+    v3.close();
+    await up;
+    assert.deepEqual(await desktop.curtain(), { on: false });
+    // Its going by itself (the Mac's Esc twice): heard with why, and not taken away again after.
+    const told: { on: boolean; reason?: string }[] = [];
+    const stop = desktop.watchCurtain((c) => told.push(c));
+    const v4 = await desktop.open({ maxWidth: 1280, maxHeight: 720, codecs: ["h264"] });
+    await desktop.setCurtain(true, a);
+    await helper.request({ op: "hello" });
+    fake.escape();
+    for (let i = 0; i < 100 && told.length === 0; i++) await new Promise((r) => setImmediate(r));
+    assert.deepEqual(told, [{ on: false, reason: "escape" }]);
+    stop();
+    const before = set().length;
+    desktop.dropCurtain(a);
+    assert.deepEqual(await desktop.curtain(), { on: false });
+    assert.equal(set().length, before);
+    // The station stops while it is up: taken away, locked, before the helper quits.
+    await desktop.setCurtain(true, a);
+    fake.asked = [];
+    v4.close();
+    await desktop.close();
+    const ops = fake.asked.map((x) => `${x.op}${x.on === undefined ? "" : `:${x.on}`}${x.lock ? ":locked" : ""}`);
+    assert.ok(ops.includes("curtain:false:locked") && ops.indexOf("curtain:false:locked") < ops.lastIndexOf("quit"), ops.join(" "));
+    assert.equal(fake.curtain, false);
+  } finally {
+    fake.close();
+  }
+});
+
+test("the Mac's curtain refused by its helper (its error said with it as it is): down, said refused, held by none, every view told; up still (another's going as the screen locks), left its holder's, said up, nothing told down", { skip: WINDOWS }, async () => {
+  const { app, dir } = helperRelease();
+  const fake = new FakeHelperApp({ capture: true, control: true, display, live: { capture: true, control: true } });
+  const helper = new HelperApp({ app, dir, launch: fake.launch });
+  const desktop = new Desktop({ supported: true, helper, changed: () => {}, lang: () => "zh" });
+  const a = {};
+  try {
+    fake.curtain = false;
+    await desktop.helperBack();
+    const v = await desktop.open({ maxWidth: 1280, maxHeight: 720, codecs: ["h264"] });
+    const heard: { on: boolean; reason?: string }[] = [];
+    const unheard = desktop.watchCurtain((c) => heard.push(c));
+    fake.curtainRefused = "secure input";
+    assert.deepEqual(await desktop.setCurtain(true, a), { on: false, reason: "refused" });
+    assert.deepEqual(heard, [{ on: false }]);
+    // (held by none: a view's going asks nothing)
+    desktop.dropCurtain(a);
+    assert.deepEqual(await desktop.curtain(), { on: false });
+    assert.ok(!fake.asked.some((x) => x.op === "curtain" && x.lock === true));
+    // A's up, going as the screen locks: B's put up refused with it up still: left A's, nothing told down, said up.
+    fake.curtainRefused = null;
+    assert.deepEqual(await desktop.setCurtain(true, a), { on: true });
+    fake.curtainRefused = "the Mac is locking";
+    const b = {};
+    assert.deepEqual(await desktop.setCurtain(true, b), { on: true });
+    assert.deepEqual(heard, [{ on: false }]);
+    desktop.dropCurtain(b);
+    assert.deepEqual(await desktop.curtain(), { on: true });
+    assert.ok(!fake.asked.some((x) => x.op === "curtain" && x.lock === true));
+    // (A's own going still takes it away, locked)
+    desktop.dropCurtain(a);
+    assert.deepEqual(await desktop.curtain(), { on: false });
+    assert.ok(fake.asked.some((x) => x.op === "curtain" && x.on === false && x.lock === true));
+    unheard();
+    v.close();
   } finally {
     fake.close();
   }

@@ -79,7 +79,7 @@ export type Answered = { _tag: "Success"; success: unknown } | { _tag: "Failure"
 /// How channels reach their stations.
 export type Reach = {
   /// A read of a station.
-  read(station: string, path: string, options: { quiet: boolean; ctx?: SpanContext | null }): Effect.Effect<unknown, CoreError>;
+  read(station: string, path: string, options: { quiet: boolean; ctx?: SpanContext | null; wake?: boolean }): Effect.Effect<unknown, CoreError>;
   /// Whether a station is worth asking in the background: linked, and not found down.
   reached(station: string): boolean;
   /// A task of the station's lane: one a name, the one asked for again while it waits being the same task.
@@ -349,7 +349,7 @@ export class Channels {
 
   /// One read of a channel, now, for someone who waits on it (it fails as the read does): what came of it that the
   /// read asked for is put, in place of what is held of it. How many items.
-  read(c: Channel, read: fill.Read, options: { quiet: boolean; ctx?: SpanContext | null }): Effect.Effect<number, CoreError> {
+  read(c: Channel, read: fill.Read, options: { quiet: boolean; ctx?: SpanContext | null; wake?: boolean }): Effect.Effect<number, CoreError> {
     return Effect.gen({ self: this }, function* () {
       const revision = this.#held.revision?.(c);
       const answer = yield* this.#reach.read(c.station, c.kind.path(c.id, read), options);

@@ -1,0 +1,291 @@
+// Host HTTP and socket wake policy. The embedding keeps the clock and names the errors and hedge header.
+
+import "base_codec"
+import "effect"
+
+pub let REQUEST_AWAY_MS : Int64 = 10000L
+pub let REQUEST_QUIET_MS : Int64 = 3000L
+pub let STREAM_AWAY_MS : Int64 = 30000L
+let RESEND_MS : Int = 2000
+let HEDGES : Int = 3
+
+/// Private fetch control header, consumed before a request reaches the host.
+pub let REQUEST_HEDGE_HEADER : String = "x-stillfail-hedge"
+
+pub struct RequestWake {
+  pub at : Int64
+  pub away : Int64
+  pub network : Bool
+  pub retry : Bool
+}
+
+pub fn RequestWake::hedges(self : RequestWake, sent : Int64) -> Bool {
+  (self.network || self.retry || self.away >= REQUEST_AWAY_MS) && sent <= self.at
+}
+
+pub fn RequestWake::drops(self : RequestWake, sent : Int64) -> Bool {
+  self.network || (self.away >= REQUEST_AWAY_MS && self.at - sent >= REQUEST_QUIET_MS)
+}
+
+pub fn RequestWake::drops_stream(self : RequestWake, heard : Int64) -> Bool {
+  self.network || (self.away >= STREAM_AWAY_MS && self.at - heard >= STREAM_AWAY_MS)
+}
+
+struct RequestWakes {
+  hedge_header : String
+  dropped : String
+  gone : String
+  network : String
+  mut next : Int64
+  listeners : Map[Int64, effect::Deferred[RequestWake]]
+  heard : Map[Int64, Int64]
+}
+
+pub fn Shell::enable_request_wakes(
+  self : Shell,
+  hedge_header : String,
+  dropped : String,
+  gone : String,
+  network : String,
+) -> Unit {
+  self.request_wakes = Some(RequestWakes::{
+    hedge_header: hedge_header,
+    dropped: dropped,
+    gone: gone,
+    network: network,
+    next: 0L,
+    listeners: Map::new(),
+    heard: Map::new(),
+  })
+}
+
+pub fn Shell::wake_requests(self : Shell, wake : RequestWake) -> Unit {
+  match self.request_wakes {
+    Some(wakes) => {
+      for id in wakes.listeners.keys() {
+        match wakes.listeners.get(id) {
+          Some(listener) => {
+            wakes.listeners.remove(id)
+            let _ = listener.succeed(wake)
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn RequestWakes::until_k(
+  self : RequestWakes,
+  take : (RequestWake) -> Bool,
+  k : (effect::Exit[RequestWake]) -> Unit,
+) -> Unit {
+  self.next += 1L
+  let id = self.next
+  let next : effect::Deferred[RequestWake] = effect::Deferred::new()
+  self.listeners.set(id, next)
+  next.wait_k(fn(ex : effect::Exit[RequestWake]) -> Unit {
+    self.listeners.remove(id)
+    match ex {
+      effect::Exit::Succeeded(w) if !take(w) => self.until_k(take, k)
+      _ => k(ex)
+    }
+  })
+}
+
+fn wake_ascii_lower(s : String) -> String {
+  let bytes = s.to_bytes()
+  let out = StringBuilder::new()
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    out.write_byte((if b >= 65 && b <= 90 { b + 32 } else { b }) as Byte)
+  }
+  out.to_string()
+}
+
+fn has_request_hedge(args : base_codec::Json, header : String) -> Bool {
+  if header.length() == 0 { return false }
+  for field in parse_headers_json(args) {
+    if wake_ascii_lower(field.0) == header { return true }
+  }
+  false
+}
+
+fn strip_request_hedges(args : base_codec::Json, header : String) -> base_codec::Json {
+  let headers = parse_headers_json(args)
+  let kept : Array[(String, String)] = []
+  for field in headers {
+    let name = wake_ascii_lower(field.0)
+    if name != REQUEST_HEDGE_HEADER && (header.length() == 0 || name != header) { kept.push(field) }
+  }
+  if kept.length() == headers.length() { return args }
+  match args {
+    base_codec::Json::Obj(fields) => {
+      let wire = fields.copy()
+      base_codec::json_obj_set(wire, "headers", headers_to_json(kept))
+      base_codec::json_obj(wire)
+    }
+    _ => args
+  }
+}
+
+fn RequestWakes::unless_dropped_k(
+  self : RequestWakes,
+  sent : Int64,
+  ask : ((effect::Exit[Answer]) -> Unit) -> Unit,
+  k : (effect::Exit[Answer]) -> Unit,
+  stream : Bool = false,
+) -> Unit {
+  effect::race_first_k(ask, fn(done : (effect::Exit[Answer]) -> Unit) -> Unit {
+    let should_drop = fn(w : RequestWake) -> Bool {
+      if stream { w.drops_stream(sent) } else { w.drops(sent) }
+    }
+    self.until_k(should_drop, fn(ex : effect::Exit[RequestWake]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(w) => {
+          let reason = if w.network { self.network } else if stream { self.gone } else { self.dropped }
+          done(effect::Exit::Failed(effect::EffectError::Custom(reason)))
+        }
+        effect::Exit::Failed(e) => done(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+      }
+    })
+  }, k)
+}
+
+struct HedgedRequest {
+  ask : ((effect::Exit[Answer]) -> Unit) -> Unit
+  answer : effect::Deferred[Answer]
+  attempts : effect::EffectScope
+  mut open : Int
+  mut sent : Int64
+}
+
+fn HedgedRequest::attempt(self : HedgedRequest) -> Unit {
+  self.open += 1
+  let _ = self.attempts.fork_quiet_named("HTTP attempt", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (self.ask)(fn(ex : effect::Exit[Answer]) -> Unit {
+      self.open -= 1
+      match ex {
+        effect::Exit::Succeeded(answer) => { let _ = self.answer.succeed(answer) }
+        effect::Exit::Failed(e) if self.open == 0 => { let _ = self.answer.fail(e) }
+        _ => ()
+      }
+      done(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+fn HedgedRequest::follow_k(self : HedgedRequest, wakes : RequestWakes, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  wakes.until_k(fn(w : RequestWake) -> Bool { w.hedges(self.sent) }, fn(ex : effect::Exit[RequestWake]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(w) if !self.answer.is_done() => {
+        self.sent = w.at
+        if self.open < HEDGES { self.attempt() }
+        self.follow_k(wakes, k)
+      }
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+      _ => k(effect::Exit::Interrupted)
+    }
+  })
+}
+
+fn RequestWakes::hedged_k(
+  self : RequestWakes,
+  sent : Int64,
+  ask : ((effect::Exit[Answer]) -> Unit) -> Unit,
+  k : (effect::Exit[Answer]) -> Unit,
+) -> Unit {
+  effect::scoped_k(fn(attempts : effect::EffectScope, done : (effect::Exit[Answer]) -> Unit) -> Unit {
+    let request = HedgedRequest::{ ask, answer: effect::Deferred::new(), attempts, open: 0, sent }
+    request.attempt()
+    let _ = attempts.fork_quiet_named("HTTP wake", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit { request.follow_k(self, fk) })
+    request.answer.wait_k(done)
+  }, k)
+}
+
+fn RequestWakes::resend_k(
+  self : RequestWakes,
+  ask : ((effect::Exit[Answer]) -> Unit) -> Unit,
+  k : (effect::Exit[Answer]) -> Unit,
+) -> Unit {
+  // timer: one resend after a transport failure, or at the next wake if it comes first.
+  effect::race_first_k(fn(done : (effect::Exit[Unit]) -> Unit) -> Unit { effect::sleep_k(RESEND_MS, done) },
+    fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      self.until_k(fn(_w : RequestWake) -> Bool { true }, fn(ex : effect::Exit[RequestWake]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(_) => done(effect::Exit::Succeeded(()))
+          effect::Exit::Failed(e) => done(effect::Exit::Failed(e))
+          effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+        }
+      })
+    },
+    fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => ask(k)
+        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
+  })
+}
+
+fn Shell::waking_fetch_k(
+  self : Shell,
+  wakes : RequestWakes,
+  args : base_codec::Json,
+  ask : ((effect::Exit[Answer]) -> Unit) -> Unit,
+  k : (effect::Exit[Answer]) -> Unit,
+) -> Unit {
+  let method_name = wake_ascii_lower(field_opt_str(args, "method").unwrap_or(""))
+  let hedge = method_name == "get" || method_name == "head" || has_request_hedge(args, wakes.hedge_header)
+  if hedge {
+    wakes.hedged_k(self.rt.now(), ask, k)
+    return
+  }
+  let once = fn(done : (effect::Exit[Answer]) -> Unit) -> Unit {
+    wakes.unless_dropped_k(self.rt.now(), ask, done)
+  }
+  once(fn(ex : effect::Exit[Answer]) -> Unit {
+    match ex {
+      effect::Exit::Failed(_) if method_name == "put" || method_name == "patch" => wakes.resend_k(once, k)
+      _ => k(ex)
+    }
+  })
+}
+
+fn Shell::waking_call_k(
+  self : Shell,
+  wakes : RequestWakes,
+  op : String,
+  args : base_codec::Json,
+  bytes : Option[Bytes],
+  called : (Int64) -> Unit,
+  k : (effect::Exit[Answer]) -> Unit,
+) -> Unit {
+  if op == "fetch" {
+    self.waking_fetch_k(wakes, args, fn(done : (effect::Exit[Answer]) -> Unit) -> Unit {
+      self.call_raw_k(op, args, done, bytes, called)
+    }, k)
+    return
+  }
+  let now = self.rt.now()
+  let id = field_opt_int64(args, "id").unwrap_or(-1L)
+  let stream = op == "stream.read"
+  let sent = if stream { wakes.heard.get(id).unwrap_or(now) } else { now }
+  wakes.unless_dropped_k(sent, fn(done : (effect::Exit[Answer]) -> Unit) -> Unit {
+    self.call_raw_k(op, args, done, bytes, called)
+  }, fn(ex : effect::Exit[Answer]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(answer) if op == "stream.open" => {
+        match field_opt_int64(answer.json, "id") {
+          Some(opened) => wakes.heard.set(opened, self.rt.now())
+          None => ()
+        }
+      }
+      effect::Exit::Succeeded(answer) if stream && !field_bool(answer.json, "end") => wakes.heard.set(id, self.rt.now())
+      _ => if stream { wakes.heard.remove(id) }
+    }
+    k(ex)
+  }, stream=stream)
+}

@@ -14,6 +14,66 @@ import { ofAddress } from "./workspace.ts";
 // deno-lint-ignore no-explicit-any
 type J = any;
 
+/// Sorted disjoint inclusive `[lo, hi]` ranges of sequence numbers for one open visit (O(1) append/merge at monotonic tail, O(log k) lookup, O(k) mid-array insert; exact fidelity for sparse sequences, cleared on visit end).
+class SeqRanges {
+  readonly #ranges: [number, number][] = [];
+  clear(): void {
+    this.#ranges.length = 0;
+  }
+  get size(): number {
+    return this.#ranges.length;
+  }
+  has(n: number): boolean {
+    let lo = 0;
+    let hi = this.#ranges.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const r = this.#ranges[mid]!;
+      if (n < r[0]) hi = mid - 1;
+      else if (n > r[1]) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  }
+  add(n: number): void {
+    const r = this.#ranges;
+    const len = r.length;
+    if (len > 0) {
+      const last = r[len - 1]!;
+      if (n > last[1] + 1) {
+        r.push([n, n]);
+        return;
+      }
+      if (n === last[1] + 1) {
+        last[1] = n;
+        return;
+      }
+      if (n >= last[0]) return;
+    }
+    let lo = 0;
+    let hi = len;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (r[mid]![1] < n) lo = mid + 1;
+      else hi = mid;
+    }
+    const i = lo;
+    if (i < len && r[i]![0] <= n && n <= r[i]![1]) return;
+    const mergePrev = i > 0 && r[i - 1]![1] + 1 === n;
+    const mergeNext = i < len && n + 1 === r[i]![0];
+    if (mergePrev && mergeNext) {
+      r[i - 1]![1] = r[i]![1];
+      r.splice(i, 1);
+    } else if (mergePrev) {
+      r[i - 1]![1] = n;
+    } else if (mergeNext) {
+      r[i]![0] = n;
+    } else {
+      r.splice(i, 0, [n, n]);
+    }
+  }
+}
+
 /// Where the settings are kept (host storage).
 const KEY = "notify";
 /// A notice no page took this long is not shown any more.
@@ -52,8 +112,8 @@ function is(c: ChatOf, station: string, thread: number | null, session: string |
   return c.station === station && ((thread !== null && c.thread === thread) || (session !== null && c.session === session));
 }
 
-/// What one UI shows.
-type Focus = { visible: boolean; focused: boolean; chat: ChatOf | null; workspace: string | null };
+/// What one UI shows. `hid`: it said outright it is out of view (`visible: false`), as against never saying (`shownNow`).
+type Focus = { visible: boolean; hid: boolean; focused: boolean; chat: ChatOf | null; workspace: string | null };
 
 function workspaceOf(f: Focus): string | null {
   return f.workspace ?? (f.chat ? ofAddress(f.chat.station) : null);
@@ -65,7 +125,9 @@ type Visit = {
   read: number;
   session: string | null;
   top: number;
+  openTop: number;
   said: Set<number>;
+  liveSeen: SeqRanges;
   visible: boolean;
   /// Come into view again: what it holds by then came while it was not (`top` is taken up to it as it is next made).
   again: boolean;
@@ -90,7 +152,10 @@ export class Attend {
   #pushing = false;
   /// What the system lets this device do, as its app last said (`notify.permission`); not kept: said again each start.
   #permission: Permission = "unknown";
-  readonly #focus = new Map<ClientId, Focus>();
+  /// What each UI's windows show, by the UI and its window (`client.focus`'s `window`, 0 where it says none): one app
+  /// with one link and many windows is one UI, its windows each a focus of its own that another of its windows never
+  /// changes. A UI with no window left is not kept.
+  readonly #focus = new Map<ClientId, Map<number, Focus>>();
   /// Done when a page comes into view again (`untilShown`).
   #shownAgain = Deferred.makeUnsafe<void>();
   /// Done when no page is in view any more (`untilHidden`).
@@ -173,10 +238,17 @@ export class Attend {
     this.#pushing = on;
   }
 
+  /// Every window of every UI.
+  #windows(): Focus[] {
+    const out: Focus[] = [];
+    for (const windows of this.#focus.values()) for (const f of windows.values()) out.push(f);
+    return out;
+  }
+
   /// Any page in view.
   seen(): boolean {
     this.#seen.read("focus");
-    return [...this.#focus.values()].some((f) => f.visible);
+    return this.#windows().some((f) => f.visible);
   }
 
   /// Any page in view, or none said where it is (a UI that never says is taken as looking): what is measured only to
@@ -184,6 +256,13 @@ export class Attend {
   shown(): boolean {
     this.#seen.read("focus");
     return this.#focus.size === 0 || this.seen();
+  }
+
+  /// Whether any page may be in view, without recording a reactive read (the mesh's `isStationIdle`): false only once
+  /// some UI said where it is and every window of every UI said outright it is hidden (`visible: false`, not merely out
+  /// of focus); a window that never said whether it is in view counts as looking.
+  shownNow(): boolean {
+    return this.#focus.size === 0 || this.#windows().some((f) => !f.hid);
   }
 
   /// Returns once a page is in view (at once if one is).
@@ -225,7 +304,7 @@ export class Attend {
 
   /// Any page in front: shown and focused.
   #inFront(): boolean {
-    return [...this.#focus.values()].some((f) => f.visible && f.focused);
+    return this.#windows().some((f) => f.visible && f.focused);
   }
 
   /// The workspaces the viewer is in; null while no UI says.
@@ -236,7 +315,7 @@ export class Attend {
 
   /// The workspaces the viewer is in, without recording a reactive read; null while no UI says.
   currentWorkspaces(): Set<string> | null {
-    const ofUis = (inView: boolean) => new Set([...this.#focus.values()].filter((f) => f.visible || !inView).flatMap((f) => (workspaceOf(f) !== null ? [workspaceOf(f)!] : [])));
+    const ofUis = (inView: boolean) => new Set(this.#windows().filter((f) => f.visible || !inView).flatMap((f) => (workspaceOf(f) !== null ? [workspaceOf(f)!] : [])));
     const shown = ofUis(true);
     const all = shown.size === 0 ? ofUis(false) : shown;
     return all.size > 0 ? all : null;
@@ -245,7 +324,7 @@ export class Attend {
   /// The station addresses whose chats are currently shown in a visible UI, without recording a reactive read.
   focusedStations(): Set<string> {
     const out = new Set<string>();
-    for (const f of this.#focus.values()) if (f.visible && f.chat !== null) out.add(f.chat.station);
+    for (const f of this.#windows()) if (f.visible && f.chat !== null) out.add(f.chat.station);
     return out;
   }
 
@@ -254,27 +333,42 @@ export class Attend {
     return c === null || c.has(workspace);
   }
 
-  /// A UI's focus changed.
+  /// A UI's window's focus changed (`closed`: that window went away, as `gone` takes a UI, its other windows kept).
   focus(client: ClientId, call: FocusCall): void {
-    let f = this.#focus.get(client);
-    if (!f) {
-      f = { visible: false, focused: false, chat: null, workspace: null };
-      this.#focus.set(client, f);
+    let windows = this.#focus.get(client);
+    if (call.closed) {
+      if (!windows?.delete(call.window)) return;
+      if (windows.size === 0) this.#focus.delete(client);
+      this.#moved();
+      return;
     }
-    if (call.visible !== null) f.visible = call.visible;
+    if (!windows) {
+      windows = new Map();
+      this.#focus.set(client, windows);
+    }
+    let f = windows.get(call.window);
+    if (!f) {
+      f = { visible: false, hid: false, focused: false, chat: null, workspace: null };
+      windows.set(call.window, f);
+    }
+    if (call.visible !== null) {
+      f.visible = call.visible;
+      f.hid = !call.visible;
+    }
     if (call.focused !== null) f.focused = call.focused;
     if (call.left !== null && f.chat !== null && is(f.chat, call.left.station, call.left.thread, call.left.session)) f.chat = null;
     if (call.chat !== undefined) f.chat = call.chat;
     if (call.workspace !== null) f.workspace = call.workspace;
-    this.#endVisits();
-    this.#told();
-    this.onFocus();
-    this.#seen.touch("focus");
+    this.#moved();
   }
 
-  /// A UI went away.
+  /// A UI went away, every window of it.
   gone(client: ClientId): void {
     this.#focus.delete(client);
+    this.#moved();
+  }
+
+  #moved(): void {
     this.#endVisits();
     this.#told();
     this.onFocus();
@@ -282,7 +376,7 @@ export class Attend {
   }
 
   #endVisits(): void {
-    const focus = [...this.#focus.values()];
+    const focus = this.#windows();
     for (const [key, v] of [...this.visits]) {
       const at = key.indexOf("\u0001");
       const station = key.slice(0, at);
@@ -308,7 +402,7 @@ export class Attend {
   }
 
   #showing(station: string, thread: number | null, session: string | null): Focus[] {
-    return [...this.#focus.values()].filter((f) => f.chat !== null && is(f.chat, station, thread, session));
+    return this.#windows().filter((f) => f.chat !== null && is(f.chat, station, thread, session));
   }
 
   /// A chat's value as computed, with its unread line (and what was said and started while it showed) put in, and
@@ -330,9 +424,9 @@ export class Attend {
     const endSeq = (m: J) => (typeof m?.notice?.lastSeq === "number" ? m.notice.lastSeq : seq(m));
     const now = this.#host.nowMs();
     const more = value.more === true;
-    const unreadLine = (read: number, opened: number) => {
+    const unreadLine = (read: number, opened: number, liveSeen?: SeqRanges) => {
       if (more && (messages.length === 0 || seq(messages[0]) > read + 1)) return null;
-      const m = messages.find((x) => endSeq(x) > read && typeof x.createdAt === "number" && x.createdAt <= opened && x.mine !== true);
+      const m = messages.find((x) => endSeq(x) > read && typeof x.createdAt === "number" && x.createdAt <= opened && x.mine !== true && !(liveSeen?.has(seq(x)) ?? false));
       return m === undefined ? null : seq(m);
     };
     const out: J = { ...value, unreadAbove: false };
@@ -353,7 +447,9 @@ export class Attend {
         read: known,
         session,
         top: newest,
+        openTop: Math.max(newest, typeof value.thread?.last === "number" ? value.thread.last : 0, typeof value.lastEntry === "number" ? value.lastEntry : 0, ...(Array.isArray(value.told) ? value.told.filter((x: unknown): x is number => typeof x === "number") : [])),
         said: new Set(),
+        liveSeen: new SeqRanges(),
         visible: shown.some((f) => f.visible),
         again: false,
         settledEpoch: !offline && !catching ? epoch : null,
@@ -367,6 +463,7 @@ export class Attend {
     // Said: what its station's stream told as it happened (`caught` stops before it: station/topics.ts) after what the
     // chat held as it came into view. What a stream told again as it resumed, a read caught up on, or what came while it
     // was out of view is not; told by the stream's own facts, never by the station's clock against this device's.
+    const livePrevTop = visit.top;
     if (visit.again) {
       visit.top = Math.max(visit.top, newest);
       visit.again = false;
@@ -374,12 +471,25 @@ export class Attend {
     const prevTop = visit.top;
     const caught = typeof value.caught === "number" ? value.caught : 0;
     const told: Set<number> | null = Array.isArray(value.told) ? new Set(value.told) : null;
+    if (told !== null && value.newer === true) {
+      for (const n of told) {
+        if (n > caught && n > visit.openTop && n > newest) {
+          visit.liveSeen.add(n);
+        }
+      }
+    }
     let anyLiveMessage = false;
     for (const m of messages) {
       const n = seq(m);
-      if (visit.visible && n > prevTop && n > caught && (told === null || told.has(n))) {
-        visit.said.add(n);
-        anyLiveMessage = true;
+      const explicitlyTold = told !== null && told.has(n);
+      if (n > caught && n > visit.openTop && (explicitlyTold || (told === null && n > livePrevTop))) {
+        if (typeof m.createdAt === "number" && m.createdAt <= visit.at) {
+          visit.liveSeen.add(n);
+        }
+        if (n > livePrevTop && n > prevTop && visit.visible) {
+          visit.said.add(n);
+          anyLiveMessage = true;
+        }
       }
     }
     visit.top = Math.max(visit.top, newest);
@@ -419,17 +529,23 @@ export class Attend {
       if (visit.started.has(k)) started.push(a);
     }
     if (started.length > 0) out.agents = agents.map((a) => (started.includes(a) ? { ...a, started: true } : a));
-    out.unreadLine = unreadLine(visit.read, visit.at);
+    out.unreadLine = unreadLine(visit.read, visit.at, visit.liveSeen);
     // Read only on a page in front (shown and focused): a window left open on the chat behind others, or on another
     // screen, is not being looked at. Read up to its newest while its end shows, and up to a message shown whole
     // (`seen`) whether the end does or not: a message seen whole is read.
+    // Its end shown with every message it shows laid out (`endSeq` up to the newest shown, or not said: a client from
+    // before it) reads past what follows that is never shown (`tail`: the last entry loaded, the page at its end:
+    // letters, notices folded under a message, edits): its station counts them unread (`said`) and nothing else would
+    // ever read them. A message shown not laid out yet (`endSeq` short of the newest) is never read past.
     const short = value.newer === true;
+    const last = typeof value.lastEntry === "number" ? value.lastEntry : 0;
+    const tail = !short && last > newest ? last : newest;
     let upTo = 0;
     for (const f of shown) {
       if (!f.visible || !f.focused || f.chat === null) continue;
       if (!short && f.chat.end === true) {
         const endAt = typeof f.chat.endSeq === "number" ? Math.min(f.chat.endSeq, newest) : newest;
-        upTo = Math.max(upTo, endAt);
+        upTo = Math.max(upTo, endAt >= newest ? tail : endAt);
       }
       if (typeof f.chat.seen === "number") upTo = Math.max(upTo, Math.min(f.chat.seen, newest));
     }

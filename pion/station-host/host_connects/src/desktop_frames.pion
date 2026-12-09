@@ -1,8 +1,10 @@
 import "base_codec"
 import "host_runtime"
+import "js_json"
 import "net"
 import "proc"
 import "station_common"
+import "station_ops"
 import "station_sys"
 
 pub struct DesktopPicture {
@@ -11,7 +13,7 @@ pub struct DesktopPicture {
   pub jpeg : Bytes
 }
 
-enum DesktopWire { Helper; Simulator(SimulatorInput); LinuxNative; LinuxPortal }
+enum DesktopWire { Helper; Simulator(SimulatorInput); LinuxNative; LinuxPortal; WinNative(WinInputState) }
 
 pub struct DesktopFrames {
   wire : DesktopWire
@@ -30,6 +32,46 @@ pub struct DesktopFrames {
   mut height : Int
   mut started : Bool
   mut asked : Bool
+  mut closed : Bool
+  mut released : Bool
+  mut last_jpeg : Bytes
+  mut last_ts : Int64
+  lang : station_ops::Lang
+  audio : Option[DesktopAudio]
+  clipboard : Option[DesktopClipboard]
+  cursor : DesktopCursor
+  mic : Option[DesktopMic]
+  linux_mic : Option[LinuxMicPort]
+  mut pointer_lock : Bool
+  viewport : DesktopViewport
+  pads : Option[DesktopPads]
+  linux_keys : Map[Int,Bool]
+  mut x11_releaser : Option[LinuxX11Releaser]
+  mut on_close : Option[() -> Unit]
+}
+
+pub fn DesktopFrames::release_target(self : DesktopFrames) -> ScreenReleaseTarget {
+  match self.x11_releaser {
+    Some(r) => ScreenReleaseTarget::X11(r)
+    None => ScreenReleaseTarget::Fallback
+  }
+}
+
+/// Strictly idempotent close on the production desktop view object owning capture cleanup
+/// (mirrors `station/test/x11-desktop-lifecycle.test.ts:51` `view.close()` double-close safety).
+/// Uses a dedicated `released` guard so a prior read EOF (`closed = true`) never skips cleanup.
+pub fn DesktopFrames::close(self : DesktopFrames) -> Unit {
+  self.closed = true
+  if self.released { return }
+  self.released = true
+  if let Some(pads) = self.pads { pads.release(self.write) }
+  match self.on_close {
+    Some(cleanup) => {
+      self.on_close = None
+      cleanup()
+    }
+    None => ()
+  }
 }
 
 fn screen_u32(raw : Bytes, at : Int) -> Int64 {
@@ -48,13 +90,18 @@ pub fn screen_packet(kind : Int, payload : String) -> String {
 }
 
 fn DesktopFrames::fill(self : DesktopFrames, data : Bytes, until : Int64) -> Result[Bool,String] {
+  if self.closed { return Err("the desktop helper closed before sending a picture") }
   while self.filled < data.length() {
     if self.at == self.buffer.length() {
       let remaining = (until-clock_monotonic_us()+999L)/1000L
       if remaining <= 0L { return Ok(false) }
-      self.buffer = match self.read(remaining.to_int())? { Some(bytes) => bytes; None => return Ok(false) }
+      self.buffer = match self.read(remaining.to_int()) {
+        Ok(Some(bytes)) => bytes
+        Ok(None) => return Ok(false)
+        Err(e) => { self.closed = true; return Err(e) }
+      }
       self.at = 0
-      if self.buffer.length() == 0 { return Err("the desktop helper closed before sending a picture") }
+      if self.buffer.length() == 0 { self.closed = true; return Err("the desktop helper closed before sending a picture") }
     }
     let have = self.buffer.length() - self.at
     let left = data.length()-self.filled
@@ -104,12 +151,21 @@ fn DesktopFrames::metadata(self : DesktopFrames, bytes : Bytes) -> Result[Unit,S
   let kind = station_common::json_str_field(doc,"type").unwrap_or("")
   if let Some(e) = station_common::json_str_field(doc,"error") { return Err(e) }
   if kind == "error" || kind == "input_error" {
-    return Err(station_common::json_str_field(doc,"message").unwrap_or("the desktop helper refused input"))
+    if let Some(msg) = station_common::json_str_field(doc,"message") { return Err(msg) }
+    if kind == "input_error" && station_common::json_str_field(doc,"code") == Some("textUnsupported") {
+      return Err(station_ops::tr(self.lang,"station.screen.linuxTextUnsupported",[]))
+    }
+    return Err("the desktop helper refused input")
+  }
+  if let Some(audio) = self.audio {
+    audio.enabled = station_common::json_bool_field(doc,"audio").unwrap_or(false)
   }
   if let Some(codec) = station_common::json_str_field(doc,"codec") {
     if !self.options.codecs.contains(codec) { return Err(NO_DESKTOP_CODEC) }
     self.codec = codec
   }
+  if let Some(regions) = station_common::json_bool_field(doc,"regions") { self.viewport.regions = regions }
+  if self.wire is Helper { self.viewport.update_windows(doc) }
   match self.wire {
     LinuxPortal if kind == "ready" && !self.started => {
       let fields = self.options.fields("jpeg")
@@ -126,10 +182,27 @@ fn DesktopFrames::metadata(self : DesktopFrames, bytes : Bytes) -> Result[Unit,S
   Ok(())
 }
 
-fn DesktopFrames::video(self : DesktopFrames, first : Bool, force : Bool) -> Result[Option[ScreenVideo],String] {
-  if !(self.wire is LinuxPortal) {
+fn DesktopFrames::video(self : DesktopFrames, first : Bool, force : Bool, ask_picture : Bool = true) -> Result[Option[ScreenVideo],String] {
+  if self.wire is LinuxPortal {
+    if !first && force && self.last_jpeg.length() > 0 && self.config != "" {
+      let now = clock_monotonic_us()
+      let ts = if now > self.last_ts { now } else { self.last_ts + 1L }
+      self.last_ts = ts
+      return Ok(Some(jpeg_screen_video_at(self.width,self.height,self.last_jpeg,ts)))
+    }
+  } else {
     if force { self.write(screen_packet(2,""))? }
-    if !self.asked { self.write(screen_packet(1,""))?; self.asked = true }
+    let now = clock_monotonic_us()
+    let due = match self.audio { Some(audio) => now >= audio.video_at; None => true }
+    if ask_picture && !self.asked && (force || due) {
+      self.write(screen_packet(1,""))?
+      self.asked = true
+      if let Some(audio) = self.audio {
+        let fps = if self.options.fps > 0 { self.options.fps } else { 15 }
+        audio.video_at = now + 1000000L/fps.to_int64()
+      }
+    }
+    if let Some(audio) = self.audio { audio.request(self.write) }
   }
   let until = clock_monotonic_us()+if first { if self.wire is Simulator(_) { 30000000L } else { 10000000L } } else { 1000L }
   while !host_runtime::cancelled(self.stop) {
@@ -139,24 +212,47 @@ fn DesktopFrames::video(self : DesktopFrames, first : Bool, force : Bool) -> Res
         if kind == 1 { self.metadata(data)? }
         if kind == 2 {
           if self.config == "" { return Err("the desktop helper sent a picture without its size") }
-          return Ok(Some(jpeg_screen_video(self.width,self.height,data)))
+          let now = clock_monotonic_us()
+          let ts = if now > self.last_ts { now } else { self.last_ts + 1L }
+          self.last_ts = ts
+          self.last_jpeg = data
+          return Ok(Some(jpeg_screen_video_at(self.width,self.height,data,ts)))
         }
       }
       _ => {
         if kind == 1 { self.metadata(data)? }
+        if let Some(audio) = self.audio { audio.receive(kind,data) }
+        if let Some(clipboard) = self.clipboard { clipboard.receive(kind,data) }
+        self.cursor.receive(kind,data)
+        if let Some(mic) = self.mic { mic.receive(kind,data) }
+        self.pointer_event(kind,data)
+        if kind == 7 && self.viewport.regions && data.length() <= 65536 {
+          if let Ok(doc) = desktop_meta(data) { self.viewport.region = screen_region(base_codec::json_get(doc,"region").unwrap_or(base_codec::json_null())) }
+        }
         if kind == 2 {
           if data.length() < 8 || data.length() > 65536 { return Err("the desktop helper sent an invalid configuration") }
           self.dimensions(screen_u32(data,0).to_int(),screen_u32(data,4).to_int(),data.slice(8,data.length()))?
         }
-        if kind == 3 && data.length() > 9 {
+        if kind == 3 {
+          if data.length() < 9 { return Err("truncated helper video") }
           if self.config == "" { return Err("the desktop helper sent a picture without its size") }
           self.asked = false
-          return Ok(Some(ScreenVideo::{config:self.config,payload:data.to_string()}))
+          return Ok(Some(ScreenVideo::{config:self.viewport.config(self.config),payload:data.to_string()}))
         }
       }
     }
   }
   Err("station stopping")
+}
+
+fn DesktopFrames::pointer_event(self : DesktopFrames, kind : Int, data : Bytes) -> Unit {
+  if (self.wire is Helper || self.wire is LinuxNative || self.wire is WinNative(_)) && !self.options.peek && kind == 4 && data.length() <= 65536 {
+    if let Ok(doc) = desktop_meta(data) {
+      if let Some(locked) = station_common::json_bool_field(doc,"pointerLock") { self.pointer_lock = locked }
+      if self.wire is Helper { self.viewport.update_windows(doc) }
+      if let Some(pads) = self.pads { pads.observe(doc) }
+    }
+  }
 }
 
 pub fn DesktopFrames::picture(self : DesktopFrames) -> Result[DesktopPicture,String] {
@@ -167,6 +263,90 @@ pub fn DesktopFrames::picture(self : DesktopFrames) -> Result[DesktopPicture,Str
   Ok(DesktopPicture::{width:self.width,height:self.height,jpeg})
 }
 
+fn linux_temp_mods(held : Map[Int,Bool], keycode : Int, mods : Int) -> Array[Int] {
+  let groups = [(1,[56,100]),(2,[29,97]),(4,[125,126]),(8,[42,54])]
+  let out : Array[Int] = []
+  for g in groups {
+    let bit = g.0
+    let codes = g.1
+    if (mods & bit) != 0 && !codes.contains(keycode) {
+      let mut already = false
+      for c in codes { if held.contains(c) { already = true } }
+      if !already { out.push(codes[0]) }
+    }
+  }
+  out
+}
+
+fn linux_native_ops(held : Map[Int,Bool], linux : base_codec::Json, portal : base_codec::Json) -> Array[base_codec::Json] {
+  if station_common::json_str_field(portal,"t") == Some("key") {
+    let kind = station_common::json_str_field(portal,"kind").unwrap_or("")
+    let code = station_common::json_str_field(portal,"code").unwrap_or("")
+    let key = station_common::json_str_field(portal,"key").unwrap_or("")
+    let mods = station_common::json_int_field(portal,"mods").unwrap_or(0) & 15
+    let key_op = fn(evdev : Int, down : Bool) -> base_codec::Json {
+      base_codec::json_obj([input_word("op","key"),input_int("evdev",evdev),("down",base_codec::json_bool(down))])
+    }
+    match desktop_keycodes(code) {
+      None => {
+        if kind == "down" && (mods & 6) == 0 && js_json::points(key).length() == 1 {
+          return [base_codec::json_obj([input_word("op","text"),input_word("text",key)])]
+        }
+        return []
+      }
+      Some((_, evdev)) => {
+        let down = kind == "down"
+        if !down {
+          let _ = held.remove(evdev)
+          return [key_op(evdev,false)]
+        }
+        let temp = linux_temp_mods(held,evdev,mods)
+        let ops : Array[base_codec::Json] = []
+        for m in temp { ops.push(key_op(m,true)) }
+        held.set(evdev,true)
+        ops.push(key_op(evdev,true))
+        let mut i = temp.length() - 1
+        while i >= 0 { ops.push(key_op(temp[i],false)); i -= 1 }
+        return ops
+      }
+    }
+  }
+  if linux is Null { [] } else { [linux] }
+}
+
+fn linux_portal_events(held : Map[Int,Bool], portal : base_codec::Json) -> Array[base_codec::Json] {
+  if station_common::json_str_field(portal,"t") != Some("key") { return [portal] }
+  let kind = station_common::json_str_field(portal,"kind").unwrap_or("")
+  let code = station_common::json_str_field(portal,"code").unwrap_or("")
+  let key = station_common::json_str_field(portal,"key").unwrap_or("")
+  let mods = station_common::json_int_field(portal,"mods").unwrap_or(0) & 15
+  let key_ev = fn(keycode : Int, k : String) -> base_codec::Json {
+    base_codec::json_obj([input_word("t","key"),input_int("keycode",keycode),input_word("kind",k)])
+  }
+  match desktop_keycodes(code) {
+    None => {
+      if kind == "down" && (mods & 6) == 0 && js_json::points(key).length() == 1 {
+        return [base_codec::json_obj([input_word("t","text"),input_word("text",key)])]
+      }
+      return []
+    }
+    Some((_, keycode)) => {
+      if kind == "up" {
+        let _ = held.remove(keycode)
+        return [key_ev(keycode,"up")]
+      }
+      let temp = linux_temp_mods(held,keycode,mods)
+      let out : Array[base_codec::Json] = []
+      for m in temp { out.push(key_ev(m,"down")) }
+      held.set(keycode,true)
+      out.push(key_ev(keycode,"down"))
+      let mut i = temp.length() - 1
+      while i >= 0 { out.push(key_ev(temp[i],"up")); i -= 1 }
+      out
+    }
+  }
+}
+
 pub fn DesktopFrames::input(self : DesktopFrames, mac : base_codec::Json, linux : base_codec::Json, portal : base_codec::Json) -> Result[Unit,String] {
   match self.wire {
     Helper => self.write(screen_packet(3,base_codec::json_stringify(mac)))
@@ -174,21 +354,39 @@ pub fn DesktopFrames::input(self : DesktopFrames, mac : base_codec::Json, linux 
       for op in input.convert(portal) { self.write(screen_packet(3,base_codec::json_stringify(op)))? }
       Ok(())
     }
-    LinuxNative => self.write(screen_packet(3,base_codec::json_stringify(linux)))
-    LinuxPortal => self.write(base_codec::json_stringify(base_codec::json_obj([("op",base_codec::json_str("input")),("event",portal)]))+"\n")
+    LinuxNative => {
+      for op in linux_native_ops(self.linux_keys,linux,portal) { self.write(screen_packet(3,base_codec::json_stringify(op)))? }
+      Ok(())
+    }
+    WinNative(win) => {
+      for op in win.convert(portal,mac) { self.write(screen_packet(3,base_codec::json_stringify(op)))? }
+      Ok(())
+    }
+    LinuxPortal => {
+      for ev in linux_portal_events(self.linux_keys,portal) {
+        self.write(base_codec::json_stringify(base_codec::json_obj([("op",base_codec::json_str("input")),("event",ev)]))+"\n")?
+      }
+      Ok(())
+    }
   }
 }
 
-fn desktop_pipe(stop : host_runtime::CancelToken, wire : DesktopWire, options : DesktopVideoOptions, codec : String, read : (Int) -> Result[Option[Bytes],String], write : (String) -> Result[Unit,String]) -> DesktopFrames {
-  DesktopFrames::{wire,read,write,stop,options,header:Bytes::new(5),buffer:Bytes::new(0),at:0,pending:None,filled:0,codec,config:"",width:0,height:0,started:false,asked:false}
+fn desktop_pipe(stop : host_runtime::CancelToken, wire : DesktopWire, options : DesktopVideoOptions, codec : String, read : (Int) -> Result[Option[Bytes],String], write : (String) -> Result[Unit,String], lang : station_ops::Lang = station_ops::Lang::En) -> DesktopFrames {
+  let native_helper = wire is Helper || wire is WinNative(_)
+  let audio = if native_helper && options.audio { Some(DesktopAudio::new(options.opus)) } else { None }
+  let clipboard = if native_helper && !options.peek { Some(DesktopClipboard::new(options.private_clip)) } else { None }
+  let cursor = DesktopCursor::new(options.binary_cursor,options.custom_cursor)
+  let mic = if native_helper && !options.peek { Some(DesktopMic::new()) } else { None }
+  let pads = if native_helper && !options.peek { Some(DesktopPads::new()) } else { None }
+  DesktopFrames::{wire,read,write,stop,options,header:Bytes::new(5),buffer:Bytes::new(0),at:0,pending:None,filled:0,codec,config:"",width:0,height:0,started:false,asked:false,closed:false,released:false,last_jpeg:Bytes::new(0),last_ts:0L,lang,audio,clipboard,cursor,mic,linux_mic:None,pointer_lock:false,viewport:DesktopViewport::new(),pads,linux_keys:Map::new(),x11_releaser:None,on_close:None}
 }
 
-pub fn[T] with_desktop_frames(w : World, stop : host_runtime::CancelToken, helper : Option[DesktopHelper], assets : String, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
-  let options = DesktopVideoOptions::{codecs:["jpeg"],peek:false,width:1280,height:1280,fps:0,bitrate:0,gamut:false,chroma:false}
-  with_desktop_video(w,stop,helper,assets,options,use)
+pub fn[T] with_desktop_frames(w : World, stop : host_runtime::CancelToken, helper : Option[DesktopHelper], data : String, assets : String, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
+  let options = desktop_video_options(base_codec::json_obj([("codecs",base_codec::json_arr([base_codec::json_str("jpeg")])),input_int("maxWidth",1280),input_int("maxHeight",1280)]))
+  with_desktop_video(w,stop,helper,data,assets,options,use,agent_view=true)
 }
 
-fn[T] with_desktop_video(w : World, stop : host_runtime::CancelToken, helper : Option[DesktopHelper], assets : String, options : DesktopVideoOptions, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
+pub fn[T] with_desktop_video(w : World, stop : host_runtime::CancelToken, helper : Option[DesktopHelper], data : String, assets : String, options : DesktopVideoOptions, use : (DesktopFrames) -> Result[T,String], agent_view : Bool = false) -> Result[T,String] {
   let os = station_sys::os_name()
   if os == "darwin" {
     return match helper {
@@ -196,8 +394,9 @@ fn[T] with_desktop_video(w : World, stop : host_runtime::CancelToken, helper : O
       None => Err("still.fail Helper is not installed on this Mac")
     }
   }
+  if os == "win32" { return with_win_frames(w,stop,assets,options,agent_view,use) }
   if os != "linux" { return Err("this station has no supported desktop screen") }
-  with_linux_frames(w,stop,assets,options,use)
+  with_linux_frames(w,stop,data,assets,options,use)
 }
 
 fn[T] with_mac_frames(w : World, stop : host_runtime::CancelToken, helper : DesktopHelper, options : DesktopVideoOptions, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
@@ -209,6 +408,11 @@ fn[T] with_mac_frames(w : World, stop : host_runtime::CancelToken, helper : Desk
   let fields = options.fields(codec)
   fields.push(("token",base_codec::json_str(helper_token(helper.data)?)))
   fields.push(("op",base_codec::json_str("screen.view")))
+  if options.gamepad_mouse { fields.push(("gamepadMouse",base_codec::json_bool(true))) }
+  if options.audio {
+    fields.push(("audio",base_codec::json_bool(true)))
+    if options.opus { fields.push(input_word("audioCodec","opus")) }
+  }
   let where = base_codec::json_get(at,"display").unwrap_or(base_codec::json_null())
   if base_codec::json_get(where,"id") is Some(id) { fields.push(("display",id)) }
   with_mac_helper_frames(w,stop,helper,options,codec,fields,Helper,use)
@@ -227,7 +431,7 @@ fn[T] with_simulator_frames(w : World, stop : host_runtime::CancelToken, helper 
 
 pub fn[T] with_simulator_pictures(w : World, stop : host_runtime::CancelToken, helper : Option[DesktopHelper], device : SimulatorScreen, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
   let helper = match helper { Some(helper) => helper; None => return Err("still.fail Helper is not installed on this Mac") }
-  let options = DesktopVideoOptions::{codecs:["jpeg"],peek:false,width:4096,height:4096,fps:0,bitrate:0,gamut:false,chroma:false}
+  let options = desktop_video_options(base_codec::json_obj([("codecs",base_codec::json_arr([base_codec::json_str("jpeg")])),input_int("maxWidth",4096),input_int("maxHeight",4096)]))
   with_simulator_frames(w,stop,helper,options,device,use)
 }
 

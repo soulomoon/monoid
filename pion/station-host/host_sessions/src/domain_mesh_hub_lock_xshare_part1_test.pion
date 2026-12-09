@@ -1,0 +1,455 @@
+// Domain 5 (`Mesh / Hub / Lock / XShare / Remote / Presence`) parity tests — part 1:
+// - `station/test/xshare-expiry-bounded.test.ts`
+// - `station/test/remote-task-workspace.test.ts` (`session_seen` + `job_seen` + `unseen_path("/jobs/:id")` matrix)
+
+import "base_codec"
+import "builders_legacy"
+import "host_mesh"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn d5_open_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("d5_open_db: " + e.message)
+  }
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  db
+}
+
+fn d5_viewer(ws : String, home : Bool) -> host_mesh::Viewer {
+  host_mesh::Viewer::{
+    sub: "a@example.test",
+    email: "a@example.test",
+    name: "A",
+    role: "member",
+    workspace: ws,
+    home: home,
+    device: "dev",
+    lock_base: None,
+    lock_proof: None,
+  }
+}
+
+// ── xshare-expiry-bounded.test.ts ───────────────────────────────────────────
+
+test "parity(xshare-expiry-bounded): chat_shares, lapse_chat_shares, and lapsed_share_workspaces use chat_share_targets without scanning 40 or 400 old lapsed rows" {
+  let now : Int64 = 1000000000L
+  let idle : Int64 = station_store::XSHARE_IDLE_MS
+  let guests : Array[String] = ["due-workspace", "old-workspace", "live-workspace"]
+  for old_shares in [40, 400] {
+    let db = d5_open_db()
+    let mk_shared = fn(ws : String, used : Int64) -> String {
+      "[{\"workspace\":\"" + ws + "\",\"name\":\"" + ws + "\",\"used\":" + used.to_string() + "}]"
+    }
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<old_shares {
+        let _ = t.run(
+          "INSERT INTO chat_shares (session, shared, write, by, at) VALUES (?1, ?2, 0, 'a', 0)",
+          [base_codec::json_str("old:" + i.to_string()), base_codec::json_str(mk_shared("old-workspace", now - idle - 10000L))],
+        )?
+      }
+      let _ = t.run(
+        "INSERT INTO chat_shares (session, shared, write, by, at) VALUES (?1, ?2, 0, 'a', 0)",
+        [base_codec::json_str("due"), base_codec::json_str(mk_shared("due-workspace", now - idle - 100L))],
+      )?
+      let _ = t.run(
+        "INSERT INTO chat_shares (session, shared, write, by, at) VALUES (?1, ?2, 0, 'a', 0)",
+        [base_codec::json_str("live"), base_codec::json_str(mk_shared("live-workspace", now - 1000L))],
+      )?
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed chat_shares: " + e.message)
+    }
+
+    // Install and backfill chat_share_targets index to completion in bounded steps.
+    match builders_legacy::share_install(db) {
+      Ok(_) => ()
+      Err(_) => panic("share_install failed")
+    }
+    let mut settled = false
+    for _ in 0..<64 {
+      match builders_legacy::share_step(db, limit=64) {
+        Ok(true) => {
+          settled = true
+          break
+        }
+        Ok(false) => ()
+        Err(_) => panic("share_step failed")
+      }
+    }
+    debug_assert(settled, "chat-share backfill must converge")
+
+    // Warm up once as Node test does before measuring.
+    let _ = match station_store::chat_shares(db, now) { Ok(v) => v; Err(e) => panic(e.message) }
+    let _ = match station_store::lapse_chat_shares(db, now - 200L, now) { Ok(v) => v; Err(e) => panic(e.message) }
+    let _ = match station_store::lapsed_share_workspaces(db, Some(guests), now) { Ok(v) => v; Err(e) => panic(e.message) }
+
+    // Observe all SQL calls and row counts across the 3 reads:
+    // zero full-table scans on chat_shares, and bounded row counts independent of 40 vs 400 old rows.
+    let full_scans : Array[Int] = [0]
+    let total_rows : Array[Int] = [0]
+    let indexed_hits : Array[Int] = [0]
+    db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], rows : Int, _changes : Int) -> Unit {
+      if sql == "SELECT * FROM chat_shares ORDER BY rowid" || sql == "SELECT * FROM chat_shares" {
+        full_scans[0] = full_scans[0] + 1
+      }
+      if sql.contains("chat_share_targets") {
+        indexed_hits[0] = indexed_hits[0] + 1
+        total_rows[0] = total_rows[0] + rows
+      }
+    }))
+
+    let live = match station_store::chat_shares(db, now) {
+      Ok(v) => v
+      Err(e) => panic("chat_shares: " + e.message)
+    }
+    debug_assert(live.length() == 1 && live[0].0 == "live", "only live share returned")
+
+    let (lapsed_keys, next_at) = match station_store::lapse_chat_shares(db, now - 200L, now) {
+      Ok(v) => v
+      Err(e) => panic("lapse_chat_shares: " + e.message)
+    }
+    debug_assert(lapsed_keys.length() == 1 && lapsed_keys[0] == "due", "only due share lapsed in window")
+    debug_assert(next_at == Some(now - 1000L + idle), "next expiry matches live share")
+
+    let lapsed_ws = match station_store::lapsed_share_workspaces(db, Some(guests), now) {
+      Ok(v) => v
+      Err(e) => panic("lapsed_share_workspaces: " + e.message)
+    }
+    debug_assert(lapsed_ws.length() == 2, "expected 2 lapsed workspaces")
+    debug_assert(lapsed_ws.contains("due-workspace") && lapsed_ws.contains("old-workspace"), "exact lapsed workspaces")
+    debug_assert(!lapsed_ws.contains("live-workspace"), "live-workspace is not lapsed")
+
+    db.set_query_observer(None)
+    db.close()
+    debug_assert(full_scans[0] == 0, "must not fall back to full scan of chat_shares")
+    debug_assert(indexed_hits[0] >= 5, "all three reads must hit chat_share_targets")
+    // Across 40 vs 400 old rows: 1 live + 1 due + 1 next + 2 lapsed workspace probes = 5 rows total.
+    debug_assert(total_rows[0] <= 6, "indexed row count must stay O(1) across 40/400 old rows, got " + total_rows[0].to_string())
+  }
+}
+
+// ── remote-task-workspace.test.ts (`session_seen` + `job_seen` + `unseen_path`) ──
+
+test "parity(remote-task-workspace): session_seen, job_seen, and unseen_path(/jobs/:id) enforce remote workspace isolation across all 15 keys and 5 viewers" {
+  let db = d5_open_db()
+
+  let keys : Array[(String, String)] = [
+    ("remote:w1:st:a", "w1"),
+    ("remote:w2:st:b", "w2"),
+    ("remote:w3:st:c", "w3"),
+    ("remote:w2:st:g:h", "w2"),
+    ("remote:w2:st:é", "w2"),
+    // Not of valid remote:<ws>:<station>:<session> form: home workspace (w1)
+    ("remote:w2", "w1"),
+    ("remote:w2:st:", "w1"),
+    ("remote:w2/x:st:d", "w1"),
+    ("remote:w2:st/x:f", "w1"),
+    ("remote::st:e", "w1"),
+    ("remote:w2:st:a\nb", "w1"),
+    ("nobody", "w1"),
+    ("zzz", "w1"),
+    // Local sessions
+    ("mine", "w2"),
+    ("home", "w1"),
+  ]
+
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES('mine','ember','all','claude','cc','/w','mine',1,1,'w2')",
+      [],
+    )?
+    let _ = t.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES('home','ember','all','claude','cc','/w','home',1,1,NULL)",
+      [],
+    )?
+    for i in 0..<keys.length() {
+      let (k, _) = keys[i]
+      let jid = "j" + i.to_string()
+      let port = if i % 3 == 0 { base_codec::json_int(5000 + i) } else { base_codec::json_null() }
+      let st = if i % 3 == 0 { "exited" } else { "running" }
+      let _ = t.run(
+        "INSERT INTO jobs(id, session_key, name, command, cwd, port, token, state, pgid, exit_code, started_at, ended_at, restarts, log, watch) " +
+        "VALUES(?1, ?2, ?2, 'true', '/', ?3, ?4, ?5, NULL, NULL, ?6, NULL, 0, '/dev/null', 0)",
+        [
+          base_codec::json_str(jid),
+          base_codec::json_str(k),
+          port,
+          base_codec::json_str("t" + i.to_string()),
+          base_codec::json_str(st),
+          base_codec::json_int(100 - i),
+        ],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed remote-task-workspace: " + e.message)
+  }
+
+  let viewers : Array[(host_mesh::Viewer, String)] = [
+    (d5_viewer("w1", true), "w1"),
+    (d5_viewer("w2", false), "w2"),
+    (d5_viewer("w3", false), "w3"),
+    (d5_viewer("w2:st", false), "none"),
+  ]
+
+  for pair in viewers {
+    let (v, expected_ws) = pair
+    for i in 0..<keys.length() {
+      let (k, owner_ws) = keys[i]
+      let want = owner_ws == expected_ws
+      let jid = "j" + i.to_string()
+      debug_assert(session_seen(db, v, k) == want, "session_seen(" + v.workspace + ", " + k + ") expected " + want.to_string())
+      debug_assert(job_seen(db, v, jid) == want, "job_seen(" + v.workspace + ", " + jid + ") expected " + want.to_string())
+      let got_path = unseen_path(db, v, "GET", "/jobs/" + jid, fn() -> String { "moved" }) is None
+      debug_assert(got_path == want, "unseen_path(/jobs/" + jid + ") for " + v.workspace + " expected " + want.to_string())
+    }
+  }
+  db.close()
+}
+
+// ── remote-gone-sweep.test.ts (real OS filesystem) ──────────────────────────
+
+fn d5_sweep_tmp(tag : String) -> String {
+  let rand = match station_sys::random_hex(4) {
+    Ok(h) => h
+    Err(_) => "0000"
+  }
+  let dir = station_sys::tmpdir() + "/d5-remote-gone-" + tag + "-" + rand
+  debug_assert(station_sys::mkdir_p(dir), "mkdir_p tmp: " + dir)
+  dir
+}
+
+fn d5_populate_ro_room(room_dir : String, ws : String, peer : String, session : String, seen : Int64) -> String {
+  let ro_dir = room_dir + "/work/ro-pkg"
+  debug_assert(station_sys::mkdir_p(ro_dir), "mkdir_p ro_dir")
+  let sess_json = "{\"workspace\":\"" + ws + "\",\"station\":\"" + peer + "\",\"session\":\"" + session + "\",\"seen\":" + seen.to_string() + "}"
+  debug_assert(station_sys::write_file_mode(room_dir + "/session.json", sess_json.to_bytes(), 420), "write session.json")
+  let ro_file = ro_dir + "/readonly.txt"
+  let mut payload = ""
+  for _ in 0..<256 {
+    payload = payload + "aaaaaaaaaaaaaaaa"
+  }
+  debug_assert(station_sys::write_file_mode(ro_file, payload.to_bytes(), 292), "write ro_file 0o444")
+  debug_assert(station_sys::chmod(ro_file, 292), "chmod ro_file 0o444")
+  debug_assert(station_sys::chmod(ro_dir, 365), "chmod ro_dir 0o555")
+  ro_file
+}
+
+fn d5_noop_proc_backend() -> station_jobs::ProcBackend {
+  station_jobs::real_proc_backend()
+}
+
+test "parity(remote-gone-sweep): real-OS close_session_room, budget eviction, and idle sweep clean 0o555/0o444 rooms without chmod-ing regular files" {
+  let base = d5_sweep_tmp("ro-clean")
+  let live_fs = station_jobs::sys_fs("/")
+  let file_chmods : Array[String] = []
+  let tracked_fs = station_jobs::FsPort::{
+    ..live_fs,
+    chmod: fn(p : String, mode : Int) -> Bool {
+      match (live_fs.lstat)(p) {
+        Some(st) if !st.is_dir() && p.contains("/remote/") => file_chmods.push(p)
+        _ => ()
+      }
+      (live_fs.chmod)(p, mode)
+    },
+  }
+  let backend = d5_noop_proc_backend()
+
+  // 1. close_session_room on real 0o555 dir + 0o444 file
+  {
+    let d1 = base + "/c1"
+    debug_assert(station_sys::mkdir_p(d1), "mkdir c1")
+    let jm = station_jobs::JobManager::new(d1, tracked_fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : station_jobs::JobRecord) -> Unit {})
+    let rm = station_jobs::RemoteManager::new(d1, tracked_fs, jm, station_jobs::noop_remote_callbacks())
+    let rid = station_jobs::remote_room_id_v2("ws", "peer-a", "s-close")
+    let room_dir = rm.root + "/sessions/" + rid
+    let _ = d5_populate_ro_room(room_dir, "ws", "peer-a", "s-close", 100000L)
+
+    let closed = rm.close_session_room("ws", "peer-a", "s-close", 100000L)
+    debug_assert(closed, "close_session_room must return true")
+    let _ = rm.sweep(100000L)
+    let left_sess = (tracked_fs.read_dir)(rm.root + "/sessions").unwrap_or([])
+    debug_assert(left_sess.length() == 0, "no leftover room or .gone-* after close_session_room")
+    let left_tomb = (tracked_fs.read_dir)(rm.root + "/tombstones").unwrap_or([])
+    debug_assert(left_tomb.length() == 0, "no leftover tombstones after close_session_room sweep")
+  }
+
+  // 2. budget eviction on real 0o555 dir + 0o444 file
+  {
+    let d2 = base + "/c2"
+    debug_assert(station_sys::mkdir_p(d2), "mkdir c2")
+    let jm = station_jobs::JobManager::new(d2, tracked_fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : station_jobs::JobRecord) -> Unit {})
+    let rm = station_jobs::RemoteManager::new(d2, tracked_fs, jm, station_jobs::noop_remote_callbacks())
+    let now : Int64 = 1000000000L
+    let rid = station_jobs::remote_room_id_v2("ws", "peer-a", "s-budget")
+    let room_dir = rm.root + "/sessions/" + rid
+    let _ = d5_populate_ro_room(room_dir, "ws", "peer-a", "s-budget", now - 3L * 24L * 3600000L)
+    let _ = rm.adopt_existing(now)
+    match rm.rooms.get(rid) {
+      Some(r) => r.last_used_at = now - 3L * 24L * 3600000L
+      None => panic("room not adopted for budget test")
+    }
+
+    let rep = rm.sweep(now, low_disk=true, disk_total=Some(1024L), disk_still_low=Some(fn() -> Bool { true }))
+    debug_assert(rep.budget_evicted_rooms.length() >= 1, "budget sweep must evict over-budget room")
+    let left_sess = (tracked_fs.read_dir)(rm.root + "/sessions").unwrap_or([])
+    debug_assert(left_sess.length() == 0, "no leftover room after budget sweep")
+    let left_tomb = (tracked_fs.read_dir)(rm.root + "/tombstones").unwrap_or([])
+    debug_assert(left_tomb.length() == 0, "no leftover tombstones after budget sweep")
+  }
+
+  // 3. idle room sweep on real 0o555 dir + 0o444 file
+  {
+    let d3 = base + "/c3"
+    debug_assert(station_sys::mkdir_p(d3), "mkdir c3")
+    let jm = station_jobs::JobManager::new(d3, tracked_fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : station_jobs::JobRecord) -> Unit {})
+    let rm = station_jobs::RemoteManager::new(d3, tracked_fs, jm, station_jobs::noop_remote_callbacks())
+    let now : Int64 = 2000000000L
+    let rid = station_jobs::remote_room_id_v2("ws", "peer-a", "s-sweep")
+    let room_dir = rm.root + "/sessions/" + rid
+    let _ = d5_populate_ro_room(room_dir, "ws", "peer-a", "s-sweep", now - station_jobs::REMOTE_IDLE_MS - 60000L)
+    let _ = rm.adopt_existing(now)
+    match rm.rooms.get(rid) {
+      Some(r) => r.last_used_at = now - station_jobs::REMOTE_IDLE_MS - 60000L
+      None => panic("room not adopted for idle sweep test")
+    }
+
+    let rep = rm.sweep(now)
+    debug_assert(rep.rooms_removed.length() >= 1, "idle sweep must evict idle room")
+    let left_sess = (tracked_fs.read_dir)(rm.root + "/sessions").unwrap_or([])
+    debug_assert(left_sess.length() == 0, "no leftover room after idle sweep")
+  }
+
+  debug_assert(file_chmods.length() == 0, "Unix removal must never chmod regular files, got: " + (if file_chmods.length() > 0 { file_chmods[0] } else { "" }))
+  let _ = (live_fs.remove_dir_all)(base)
+}
+
+test "parity(remote-gone-sweep): <64hex>.gone-<8hex> tombstone is never double-suffixed, live room stays intact, and cross-engine tombstones drain" {
+  let base = d5_sweep_tmp("tomb-iso")
+  let live_fs = station_jobs::sys_fs("/")
+  let backend = d5_noop_proc_backend()
+  let jm = station_jobs::JobManager::new(base, live_fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : station_jobs::JobRecord) -> Unit {})
+  let rm = station_jobs::RemoteManager::new(base, live_fs, jm, station_jobs::noop_remote_callbacks())
+  let now : Int64 = 3000000000L
+
+  // Plant a stray <64hex>.gone-<8hex> tombstone beside a fresh live room for the same session.
+  let rid = station_jobs::remote_room_id_v2("ws", "peer-a", "s-tomb")
+  let tomb_dir = rm.root + "/sessions/" + rid + ".gone-deadbeef"
+  let _ = d5_populate_ro_room(tomb_dir, "ws", "peer-a", "s-tomb", now - 3L * 24L * 3600000L)
+
+  let live_dir = rm.root + "/sessions/" + rid
+  debug_assert(station_sys::mkdir_p(live_dir + "/work"), "mkdir live work")
+  debug_assert(
+    station_sys::write_file_mode(
+      live_dir + "/session.json",
+      ("{\"workspace\":\"ws\",\"station\":\"peer-a\",\"session\":\"s-tomb\",\"seen\":" + now.to_string() + "}").to_bytes(),
+      420,
+    ),
+    "write live session.json",
+  )
+  let live_file = live_dir + "/work/live.txt"
+  debug_assert(station_sys::write_file_mode(live_file, "alive\n".to_bytes(), 420), "write live.txt")
+
+  // Also plant a cross-engine tombstone in <remote.root>/tombstones/.gone-monoid-... with a 0o555 nested dir.
+  let cross_ro = rm.root + "/tombstones/.gone-monoid-1700000000000-1/pkg/ro"
+  debug_assert(station_sys::mkdir_p(cross_ro), "mkdir cross_ro")
+  debug_assert(station_sys::write_file_mode(cross_ro + "/artifact.txt", "leftover\n".to_bytes(), 292), "write artifact")
+  debug_assert(station_sys::chmod(cross_ro, 365), "chmod cross_ro 0o555")
+
+  // Sweep drains both tombstones without touching the fresh live room or double-suffixing anything.
+  let _ = rm.sweep(now)
+  let sess_after = (live_fs.read_dir)(rm.root + "/sessions").unwrap_or([])
+  debug_assert(sess_after.length() == 1 && sess_after[0] == rid, "only live room remains in sessions/")
+  debug_assert((live_fs.exists)(live_file), "live room file untouched by tombstone sweep")
+  let tombs_after = (live_fs.read_dir)(rm.root + "/tombstones").unwrap_or([])
+  debug_assert(tombs_after.length() == 0, "cross-engine remote/tombstones drained")
+
+  let _ = (live_fs.remove_dir_all)(base)
+}
+
+test "parity(hub-recover-waits-bounded): restore_waiting_timers uses session_recover_waits when complete and falls back when incomplete" {
+  let run_case = fn(idle_n : Int) -> (Int, Int, Int, String) {
+    let db = match sql_db::Db::attach(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    match db.exec(
+      "CREATE TABLE sessions(key TEXT PRIMARY KEY, ws TEXT, runtime TEXT, archived_at INTEGER, running INTEGER);" +
+      "CREATE TABLE turns(id TEXT PRIMARY KEY, session_key TEXT, outcome TEXT, detail TEXT, declared TEXT, wait_seconds INTEGER, ended_at INTEGER, started_at INTEGER, wait_watch INTEGER);" +
+      "CREATE INDEX turns_session ON turns(session_key, started_at);" +
+      "CREATE TABLE handed_over(session TEXT PRIMARY KEY);" +
+      "CREATE TABLE session_recover_waits(session TEXT PRIMARY KEY, awake_deadline INTEGER) WITHOUT ROWID;" +
+      "CREATE TABLE session_recover_wait_meta(id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, complete INTEGER NOT NULL) WITHOUT ROWID;" +
+      "INSERT INTO session_recover_wait_meta VALUES(1, NULL, 1);"
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+    match db.tx(fn(_tx) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<idle_n {
+        let k = "idle-" + i.to_string()
+        db.run("INSERT INTO sessions(key,ws,runtime,archived_at,running) VALUES(?1,'w1','claude',NULL,0)", [base_codec::json_str(k)])?
+        db.run("INSERT INTO turns(id,session_key,outcome,detail,declared,wait_seconds,ended_at,started_at,wait_watch) VALUES(?1,?2,'completed','','all_done',NULL,1000,900,NULL)", [base_codec::json_str("t-" + k), base_codec::json_str(k)])?
+      }
+      // Two waiting sessions: w-live (remaining 20s) and w-due (already elapsed -> clamped to 0ms).
+      db.run("INSERT INTO sessions(key,ws,runtime,archived_at,running) VALUES('w-live','w1','claude',NULL,0)", [])?
+      db.run("INSERT INTO turns(id,session_key,outcome,detail,declared,wait_seconds,ended_at,started_at,wait_watch) VALUES('tw-live','w-live','completed','','waiting',30,10000,9000,NULL)", [])?
+      db.run("INSERT INTO session_recover_waits(session,awake_deadline) VALUES('w-live',NULL)", [])?
+      db.run("INSERT INTO sessions(key,ws,runtime,archived_at,running) VALUES('w-due','w1','claude',NULL,0)", [])?
+      db.run("INSERT INTO turns(id,session_key,outcome,detail,declared,wait_seconds,ended_at,started_at,wait_watch) VALUES('tw-due','w-due','completed','','waiting',5,10000,9000,NULL)", [])?
+      db.run("INSERT INTO session_recover_waits(session,awake_deadline) VALUES('w-due',NULL)", [])?
+      // One rate_limit: failed session in session_recover_waits (test 2 parity: refill recovery).
+      db.run("INSERT INTO sessions(key,ws,runtime,archived_at,running) VALUES('w-refill','w1','claude',NULL,0)", [])?
+      db.run("INSERT INTO turns(id,session_key,outcome,detail,declared,wait_seconds,ended_at,started_at,wait_watch) VALUES('tw-refill','w-refill','failed','rate_limit:tomorrow',NULL,NULL,10000,9000,NULL)", [])?
+      db.run("INSERT INTO session_recover_waits(session,awake_deadline) VALUES('w-refill',NULL)", [])?
+      // One waiting session + one rate_limit: session NOT in session_recover_waits (proves complete=1 uses index and complete=0 falls back).
+      db.run("INSERT INTO sessions(key,ws,runtime,archived_at,running) VALUES('w-unindexed','w1','claude',NULL,0)", [])?
+      db.run("INSERT INTO turns(id,session_key,outcome,detail,declared,wait_seconds,ended_at,started_at,wait_watch) VALUES('tw-un','w-unindexed','completed','','waiting',15,10000,9000,NULL)", [])?
+      db.run("INSERT INTO sessions(key,ws,runtime,archived_at,running) VALUES('w-refill-unindexed','w1','claude',NULL,0)", [])?
+      db.run("INSERT INTO turns(id,session_key,outcome,detail,declared,wait_seconds,ended_at,started_at,wait_watch) VALUES('tw-refill-un','w-refill-unindexed','failed','rate_limit:tomorrow',NULL,NULL,10000,9000,NULL)", [])?
+      Ok(())
+    }) { Ok(_) => (); Err(e) => panic(e.message) }
+
+    // Verify EXPLAIN QUERY PLAN for the indexed path drives from session_recover_waits, never scanning sessions.
+    let plan_rows = match db.all("EXPLAIN QUERY PLAN " + RECOVER_WAITS_INDEXED_SQL, []) { Ok(xs) => xs; Err(e) => panic(e.message) }
+    let mut plan = ""
+    for r in plan_rows { plan = plan + text_column(r, "detail") + "\n" }
+
+    // 1. With complete=1: only the 3 indexed sessions (w-live, w-due, w-refill) are restored (O(waiting), independent of idle_n).
+    let mut indexed_steps = 0
+    db.set_query_observer(
+      Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+        if sql == RECOVER_WAITS_INDEXED_SQL { indexed_steps = indexed_steps + steps }
+      }),
+    )
+    let owner1 = wt_test_owner("")
+    restore_waiting_timers(db, owner1, Map::new(), 20000L, 50000L)
+    db.set_query_observer(None)
+    let c1 = owner1.waiting.length()
+    debug_assert(owner1.waiting.contains("w-live") && owner1.waiting["w-live"].due_mono_ms == 70000L, "w-live remaining 20s")
+    debug_assert(owner1.waiting.contains("w-due") && owner1.waiting["w-due"].due_mono_ms == 50000L, "w-due elapsed clamped to 0ms")
+    debug_assert(owner1.waiting.contains("w-refill") && owner1.waiting["w-refill"].due_mono_ms == 50000L, "w-refill recovered on indexed path")
+    debug_assert(!owner1.waiting.contains("w-unindexed") && !owner1.waiting.contains("w-refill-unindexed"), "complete=1 drives from session_recover_waits")
+
+    // 2. With complete=0: falls back to full sessions scan and recovers both unindexed waiting & rate_limit: refill sessions.
+    match db.run("UPDATE session_recover_wait_meta SET complete=0 WHERE id=1", []) { Ok(_) => (); Err(e) => panic(e.message) }
+    let owner2 = wt_test_owner("")
+    restore_waiting_timers(db, owner2, Map::new(), 20000L, 50000L)
+    let c2 = owner2.waiting.length()
+    debug_assert(owner2.waiting.contains("w-unindexed"), "complete=0 fallback recovers unindexed waiting session")
+    debug_assert(owner2.waiting.contains("w-refill-unindexed"), "complete=0 fallback recovers unindexed rate_limit: refill session")
+    db.close()
+    (c1, c2, indexed_steps, plan)
+  }
+
+  let (c40, f40, s40, plan40) = run_case(40)
+  let (c400, f400, s400, plan400) = run_case(400)
+  debug_assert(c40 == 3 && c400 == 3, "indexed restore count invariant across 40 vs 400 idle sessions")
+  debug_assert(f40 == 5 && f400 == 5, "fallback restore recovers all 5 waiting+refill sessions")
+  debug_assert(s40 > 0 && s400 == s40, "constant indexed vm_steps across 40 vs 400 idle sessions: " + s40.to_string() + " vs " + s400.to_string())
+  debug_assert(plan40.contains("SCAN w") || plan40.contains("session_recover_waits"), "plan drives from session_recover_waits: " + plan40)
+  debug_assert(plan40.contains("SEARCH s USING") && plan400.contains("SEARCH s USING"), "sessions joined by primary key, never full scanned")
+}

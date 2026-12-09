@@ -1,0 +1,320 @@
+// A connect plugin's WebSocket (`Effect::WsConnect`), made by the host as `egress.pion` makes a request: the URL
+// checked against the plugin's effective manifest (`wss://` alone where it allows no private address), its name
+// resolved once and every address checked (`check_resolved`: one private answer among public ones is a rebinding
+// attempt), the TLS connection made to a checked address verified for the name, never the name again. Its secret is
+// added to the upgrade request by the host (`plan_secret`, the plugin never holds it) and kept in `given`, so nothing
+// echoing it is handed to the plugin. RFC 6455 client side (`websocket`): the upgrade's key and its answer checked,
+// every frame the host sends masked, a ping answered, a message at most `proto::MAX_WS_PAYLOAD`.
+//
+// The codec is Sans-IO (`ws_target`, `upgrade_request`, `upgrade_answered`, `LinkReader`), so tests hold every byte;
+// `system_wire` is the station's: the shell's TLS sockets, ended at once by the station's stop.
+
+import "base_codec"
+import "crypto"
+import "host_native"
+import "plugin_proto" as proto
+import "station_sys"
+import "websocket"
+
+pub let WS_OPEN_MS : Int64 = 15000L
+let WS_HEAD_MOST : Int = 16384
+
+/// Where a socket goes once checked: the URL, the addresses its name resolved to (each checked) and the headers the
+/// host adds (the secret's, where one is asked for).
+pub struct WsTarget {
+  pub url : proto::ParsedUrl
+  pub ips : Array[String]
+  pub headers : Array[proto::Header]
+}
+
+/// Checks `url` for plugin manifest `m` and resolves it once (`resolve(host, ms)`); the secret `secret_ref` names is
+/// asked of `secret(key, host)` and kept in `given`. Nothing is dialed here.
+pub fn ws_target(m : proto::Manifest, url : String, secret_ref : String, resolve : (String, Int) -> Result[Array[String], String], secret : (String, String) -> Result[Secret, proto::PolicyError], given : Array[String]) -> Result[WsTarget, proto::PolicyError] {
+  let u = proto::check_outbound(m, proto::NetKind::Ws, url)?
+  let ips = match u.ip {
+    Some(_) => [u.host]
+    None =>
+    match resolve(u.host, 3000) {
+      Ok(ips) => ips
+      Err(e) => return Err(proto::policy_err("dns", e))
+    }
+  }
+  if ips.length() == 0 {
+    return Err(proto::policy_err("dns", "no address for " + u.host))
+  }
+  for ip in ips {
+    proto::check_resolved(m, proto::NetKind::Ws, ip)?
+  }
+  let headers : Array[proto::Header] = []
+  if secret_ref != "" {
+    let plan = proto::plan_secret(m, secret_ref, u)?
+    let s = secret(plan.secret_key, u.host)?
+    proto::check_secret_value(s.value)?
+    if !given.contains(s.value) {
+      given.push(s.value)
+    }
+    headers.push(proto::Header::{ name: plan.header, value: plan.prefix + s.value })
+  }
+  Ok(WsTarget::{ url: u, ips, headers })
+}
+
+/// The upgrade request for `t` with key `key` (16 random bytes in base64).
+pub fn upgrade_request(t : WsTarget, key : String) -> Result[String, String] {
+  let u = t.url
+  let host = (if u.host.contains(":") { "[" + u.host + "]" } else { u.host }) + (if u.port != 443 { ":" + u.port.to_string() } else { "" })
+  let path = u.path + (if u.query != "" { "?" + u.query } else { "" })
+  let head = match websocket::try_build_client_handshake(host, path, key, []) {
+    Ok(h) => h
+    Err(e) => return Err(websocket::ws_error_string(e))
+  }
+  // (the host's headers before the blank line that ends the head; a value is CR- and LF-free by `check_secret_value`)
+  let sb = StringBuilder::new()
+  sb.write_string(head.slice(0, head.length() - 2))
+  sb.write_string("User-Agent: monoid-plugin\r\n")
+  for h in t.headers {
+    sb.write_string(h.name + ": " + h.value + "\r\n")
+  }
+  sb.write_string("\r\n")
+  Ok(sb.to_string())
+}
+
+/// Where the server's answer to key `key` ends in `got` (what follows is the first frames' bytes), None while its
+/// head is not whole; an answer that is no upgrade is an error.
+pub fn upgrade_answered(got : String, key : String) -> Result[Option[Int], String] {
+  let end = got.index_of("\r\n\r\n")
+  if end < 0 {
+    return if got.length() > WS_HEAD_MOST { Err("the server's answer head is too long") } else { Ok(None) }
+  }
+  if end + 4 > WS_HEAD_MOST {
+    return Err("the server's answer head is too long")
+  }
+  match websocket::verify_server_handshake(got.slice(0, end + 4), key, []) {
+    Ok(_) => Ok(Some(end + 4))
+    Err(e) => Err(websocket::ws_error_string(e))
+  }
+}
+
+/// A fresh `Sec-WebSocket-Key`.
+pub fn new_key() -> String {
+  match station_sys::random_bytes(16) {
+    Ok(b) => base_codec::base64_encode(b)
+    Err(_) => base_codec::base64_encode(crypto::sha256_hex(clock_monotonic_us().to_string().to_bytes()).slice(0, 16).to_bytes())
+  }
+}
+
+// A frame's mask, from the system's randomness (none: no frame is sent, a fixed mask being no mask).
+fn mask() -> Result[UInt, String] {
+  match station_sys::random_bytes(4) {
+    Ok(b) if b.length() == 4 => Ok(((b[0].to_int() << 24) | (b[1].to_int() << 16) | (b[2].to_int() << 8) | b[3].to_int()).to_uint())
+    _ => Err("no randomness for a frame's mask")
+  }
+}
+
+/// A message as the host sends it (masked).
+pub fn client_frame(msg : websocket::Message) -> Result[Bytes, String] {
+  Ok(websocket::encode_message(msg, Some(mask()?)))
+}
+
+/// A text message as the host sends it (masked).
+pub fn text_frame(s : String) -> Result[Bytes, String] {
+  client_frame(websocket::Message::Text(s))
+}
+
+/// What a socket's bytes came to.
+pub enum LinkEvent {
+  Text(String)
+  // (a ping: its pong, to be written)
+  Pong(Bytes)
+  Ended(String)
+}
+
+/// Reads one socket's frames as its bytes come.
+pub struct LinkReader {
+  dec : websocket::Decoder
+  mut ended : Bool
+}
+
+pub fn LinkReader::new() -> LinkReader {
+  LinkReader::{ dec: websocket::Decoder::new(websocket::Role::Client, proto::MAX_WS_PAYLOAD), ended: false }
+}
+
+/// The events `chunk` completes ("" bytes: the server ended the connection).
+pub fn LinkReader::feed(self : LinkReader, chunk : Bytes) -> Array[LinkEvent] {
+  let out : Array[LinkEvent] = []
+  if self.ended {
+    return out
+  }
+  if chunk.length() == 0 {
+    self.ended = true
+    out.push(LinkEvent::Ended("the server ended the connection"))
+    return out
+  }
+  self.dec.feed(chunk)
+  while true {
+    match self.dec.next_message() {
+      Ok(None) => break
+      Ok(Some(websocket::Message::Text(s))) => out.push(LinkEvent::Text(s))
+      Ok(Some(websocket::Message::Ping(b))) =>
+      match client_frame(websocket::Message::Pong(b)) {
+        Ok(f) => out.push(LinkEvent::Pong(f))
+        Err(e) => {
+          self.ended = true
+          out.push(LinkEvent::Ended(e))
+          break
+        }
+      }
+      Ok(Some(websocket::Message::Close(_))) => {
+        self.ended = true
+        out.push(LinkEvent::Ended("the server closed the connection"))
+        break
+      }
+      // (binary messages and pongs carry nothing a connect plugin reads)
+      Ok(Some(_)) => ()
+      Err(e) => {
+        self.ended = true
+        out.push(LinkEvent::Ended(websocket::ws_error_string(e)))
+        break
+      }
+    }
+  }
+  out
+}
+
+/// How a driver reaches its sockets, on its own thread alone: `open` a checked socket (its id, > 0), `send` a text
+/// message on one, `close` one. What a socket reads goes to the driver's inbox (`ConnectInbox`), not through here.
+pub struct Wire {
+  pub open : (proto::Manifest, String, String, Array[String], Int64) -> Result[Int64, proto::PolicyError]
+  pub send : (Int64, String) -> Result[Unit, String]
+  pub close : (Int64) -> Unit
+}
+
+/// The station's sockets: names resolved by the system, the shell's TLS verified by Web PKI, every step ended at once
+/// by `wake` (the station's stop, or the connect's own).
+pub fn station_wire(wake : Int, secret : (String, String) -> Result[Secret, proto::PolicyError], clock : () -> Int64, reader : (Int64, Int64, String) -> Unit) -> Wire {
+  system_wire(wake, fn(h, ms) { host_native::lookup_all_timeout(h, ms) }, fn(ip, port, sni, ms) { host_native::sock_tls_dial(ip, port, sni, "", wake, ms) }, secret, clock, reader)
+}
+
+/// Sockets of the shell: `resolve(host, ms)` a name's addresses, `dial(ip, port, sni, ms)` a TLS socket's handle to a
+/// checked address verified for the name. Each socket opened is read on a thread `reader(conn, handle, first bytes)`
+/// starts (its handle alone crosses to it), which hands its events to the driver's inbox; the driver writes.
+/// `secret(key, host)` is the vault's word.
+pub fn system_wire(wake : Int, resolve : (String, Int) -> Result[Array[String], String], dial : (String, Int, String, Int) -> Result[Int64, String], secret : (String, String) -> Result[Secret, proto::PolicyError], clock : () -> Int64, reader : (Int64, Int64, String) -> Unit) -> Wire {
+  let handles : Map[Int64, Int64] = Map::new()
+  let mut next = 0L
+  Wire::{
+    open: fn(m, url, secret_ref, given, deadline) {
+      let t = ws_target(m, url, secret_ref, resolve, secret, given)?
+      let key = new_key()
+      let req = match upgrade_request(t, key) {
+        Ok(r) => r
+        Err(e) => return Err(proto::policy_err("ws_handshake", e))
+      }
+      let left = fn() -> Result[Int, String] {
+        let ms = deadline - clock()
+        if ms <= 0L { Err("the socket took too long to open") } else { Ok(ms.to_int()) }
+      }
+      let mut why = "cannot connect to " + t.url.host
+      for ip in t.ips {
+        let ms = match left() {
+          Ok(ms) => ms
+          Err(e) => return Err(proto::policy_err("timeout", e))
+        }
+        let h = match dial(ip, t.url.port, t.url.host, ms) {
+          Ok(h) => h
+          Err(e) => {
+            why = e
+            continue
+          }
+        }
+        match open_on(h, wake, req, key, left) {
+          Ok(rest) => {
+            next = next + 1L
+            handles.set(next, h)
+            reader(next, h, rest)
+            return Ok(next)
+          }
+          Err(e) => {
+            host_native::sock_close(h)
+            return Err(proto::policy_err("ws_handshake", e))
+          }
+        }
+      }
+      Err(proto::policy_err("network", why))
+    },
+    send: fn(conn, text) {
+      match handles.get(conn) {
+        Some(h) => host_native::sock_write(h, text_frame(text)?, wake, WS_OPEN_MS.to_int())
+        None => Err("no such connection")
+      }
+    },
+    close: fn(conn) {
+      match handles.get(conn) {
+        Some(h) => {
+          match client_frame(websocket::Message::Close(None)) {
+            Ok(f) => {
+              let _ = host_native::sock_write(h, f, wake, 1000)
+            }
+            Err(_) => ()
+          }
+          host_native::sock_close(h)
+          let _ = handles.remove(conn)
+        }
+        None => ()
+      }
+    },
+  }
+}
+
+// The upgrade on handle `h`: what came after the answer's head, as the first frames' bytes.
+fn open_on(h : Int64, wake : Int, req : String, key : String, left : () -> Result[Int, String]) -> Result[String, String] {
+  host_native::sock_write(h, req.to_bytes(), wake, left()?)?
+  let sb = StringBuilder::new()
+  while true {
+    let piece = host_native::sock_read(h, wake, left()?)?
+    if piece.length() == 0 {
+      return Err("the server ended the connection before upgrading it")
+    }
+    sb.write_string(piece.to_string())
+    let got = sb.to_string()
+    match upgrade_answered(got, key)? {
+      Some(at) => return Ok(got.slice(at, got.length()))
+      None => ()
+    }
+  }
+  Err("unreachable")
+}
+
+/// Reads socket `conn` (shell handle `h`) until it ends, each event handed to `inbox`; a ping answered at once.
+/// `first`: what came after the upgrade's answer. Runs on a thread of its own: the handle alone crosses to it.
+pub fn read_link(inbox : ConnectInbox, conn : Int64, h : Int64, wake : Int, first : String) -> Unit {
+  let r = LinkReader::new()
+  let mut chunk = first.to_bytes()
+  while true {
+    if chunk.length() > 0 {
+      for ev in r.feed(chunk) {
+        match ev {
+          LinkEvent::Text(s) => inbox.frame(conn, s)
+          LinkEvent::Pong(b) => {
+            let _ = host_native::sock_write(h, b, wake, 5000)
+          }
+          LinkEvent::Ended(why) => {
+            inbox.dropped(conn, why)
+            return
+          }
+        }
+      }
+    }
+    // (no deadline: a socket the driver closes, or the station's stop, ends the read)
+    chunk = match host_native::sock_read(h, wake, 0) {
+      Ok(b) => b
+      Err(e) => {
+        inbox.dropped(conn, e)
+        return
+      }
+    }
+    if chunk.length() == 0 {
+      inbox.dropped(conn, "the server ended the connection")
+      return
+    }
+  }
+}

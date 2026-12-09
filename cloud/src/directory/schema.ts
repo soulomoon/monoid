@@ -1,10 +1,11 @@
+import { STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
 import { nowSeconds } from "../auth";
 import { MESH_RELAY_TABLES } from "../mesh-relay-registry";
 import { RELAY_TABLES } from "../relay-registry";
 import type { DirectoryDb } from "./db";
 
 /** Sets up Durable Object SQLite tables and forward-only column migrations. */
-export function initSchema(db: DirectoryDb, runMigrations: { freePlan(): void; stationMembers(): void }): void {
+export function initSchema(db: DirectoryDb, runMigrations: { freePlan(): void; stationMembers(): void; stationCapFloor(): void }): void {
   db.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS users (sub TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', picture TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_seen INTEGER, admitted TEXT, beta INTEGER);
       CREATE TABLE IF NOT EXISTS workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -51,7 +52,7 @@ export function initSchema(db: DirectoryDb, runMigrations: { freePlan(): void; s
       CREATE TABLE IF NOT EXISTS operators (sub TEXT PRIMARY KEY, email TEXT NOT NULL, seen_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS admin_audit (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '');
       CREATE INDEX IF NOT EXISTS idx_admin_audit_at ON admin_audit (created_at DESC);
-      CREATE TABLE IF NOT EXISTS admin_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL, created_by_email TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, last_used_at INTEGER, revoked_at INTEGER);
+      CREATE TABLE IF NOT EXISTS admin_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, scopes TEXT, created_by TEXT NOT NULL, created_by_email TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, last_used_at INTEGER, revoked_at INTEGER);
       CREATE INDEX IF NOT EXISTS admin_keys_hash ON admin_keys (key_hash);
       CREATE TABLE IF NOT EXISTS provision_keys (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, last_used_at INTEGER, revoked_at INTEGER);
       CREATE INDEX IF NOT EXISTS provision_keys_workspace ON provision_keys (workspace, created_at DESC);
@@ -61,9 +62,19 @@ export function initSchema(db: DirectoryDb, runMigrations: { freePlan(): void; s
   // nor own_picture (the picture the account put up for itself: setOwnPicture) before it could; the table in
   // production gains them here.
   const columns = new Set(db.rows("PRAGMA table_info(users)").map((r) => r.name as string));
-  for (const column of ["last_seen INTEGER", "admitted TEXT", "beta INTEGER", "blocked INTEGER", "own_picture TEXT"]) {
+  for (const column of ["last_seen INTEGER", "admitted TEXT", "beta INTEGER", "blocked INTEGER", "own_picture TEXT", "referral_code TEXT", "first_station_at INTEGER", "referral_revoked INTEGER"]) {
     if (!columns.has(column.split(" ")[0]!)) db.run(`ALTER TABLE users ADD COLUMN ${column}`);
   }
+  // Nor its referral code (made as it is first asked for), when it first enrolled a whole station, whether the admin
+  // stopped its referrals counting, who claimed whose, nor every station identity ever enrolled, before referrals
+  // (directory/referrals.ts): a station identity counts for one claim at most, and only as it is first enrolled.
+  db.ctx.storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS enrolled_stations (station TEXT PRIMARY KEY, at INTEGER NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS users_referral_code ON users (referral_code) WHERE referral_code IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS referrals (invitee_sub TEXT PRIMARY KEY, inviter_sub TEXT NOT NULL, code TEXT NOT NULL, claimed_at INTEGER NOT NULL, activated_at INTEGER, activated_station TEXT);
+    CREATE INDEX IF NOT EXISTS referrals_by_inviter ON referrals (inviter_sub, activated_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS referrals_by_station ON referrals (activated_station) WHERE activated_station IS NOT NULL;
+  `);
   // Nor had feedback where it was fixed (the changelog's version and parts, changelog.ts) and when its station was
   // told, before the changelog.
   const reported = new Set(db.rows("PRAGMA table_info(feedback)").map((r) => r.name as string));
@@ -72,6 +83,8 @@ export function initSchema(db: DirectoryDb, runMigrations: { freePlan(): void; s
   }
   // Nor had invite codes the test channel to give with them (1), before they could.
   if (!db.rows("PRAGMA table_info(invite_codes)").some((r) => r.name === "beta")) db.run("ALTER TABLE invite_codes ADD COLUMN beta INTEGER");
+  // Nor had admin API keys explicit scopes (JSON array; legacy NULL decodes to ["*"]).
+  if (!db.rows("PRAGMA table_info(admin_keys)").some((r) => r.name === "scopes")) db.run("ALTER TABLE admin_keys ADD COLUMN scopes TEXT");
   // Nor had workspaces relays of their own (a JSON array of URLs, null for none), before they could have.
   if (!db.rows("PRAGMA table_info(workspaces)").some((r) => r.name === "relays")) db.run("ALTER TABLE workspaces ADD COLUMN relays TEXT");
   // Nor ways turned off (a JSON array of relay URLs and kinds of way, null for none: setWay), before they could be.
@@ -98,7 +111,7 @@ export function initSchema(db: DirectoryDb, runMigrations: { freePlan(): void; s
     if (!marked.has(column.split(" ")[0]!)) db.run(`ALTER TABLE workspaces ADD COLUMN ${column}`);
   }
   // Nor had workspaces limits of their own (people, stations; both or neither), before the admin could make one for
-  // a company. max_stations stays for old clients and records; the current cap is shared by all workspaces.
+  // a company. max_stations is its full station cap (its rigs keep the shared one).
   for (const column of ["max_members INTEGER", "max_stations INTEGER", "lock_strict INTEGER", "hub_enabled INTEGER"]) {
     if (!marked.has(column.split(" ")[0]!)) db.run(`ALTER TABLE workspaces ADD COLUMN ${column}`);
   }
@@ -116,17 +129,23 @@ export function initSchema(db: DirectoryDb, runMigrations: { freePlan(): void; s
       updated_by TEXT NOT NULL DEFAULT ''
     );
   `);
-  const hubColumns = new Set(db.rows("PRAGMA table_info(hub_config)").map((r) => r.name));
-  for (const column of ["report_token_hash TEXT", "report_token_prefix TEXT", "report_token_at INTEGER"]) {
-    if (!hubColumns.has(column.split(" ")[0]!)) db.run(`ALTER TABLE hub_config ADD COLUMN ${column}`);
-  }
+  db.run(`CREATE TABLE IF NOT EXISTS workspace_l4es (
+    workspace TEXT PRIMARY KEY, l4es_url TEXT NOT NULL, l4es_org_id INTEGER NOT NULL, l4es_org_name TEXT NOT NULL,
+    token_prefix TEXT NOT NULL, wake_token TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL
+  )`);
+  db.run(`CREATE TABLE IF NOT EXISTS hub_wake_jtis (
+    jti TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  )`);
   runMigrations.freePlan();
   runMigrations.stationMembers();
+  runMigrations.stationCapFloor();
   // A rig (a station that only runs tasks, 2026-11-10): a machine that only runs what the workspace's stations send it, its person's (the one
   // who added it: `enrolled_by`). `rig` is 1 on its row and on the enrollment that makes one; absent before them.
   for (const table of ["station_members", "enrollments"]) {
     if (!db.rows(`PRAGMA table_info(${table})`).some((r) => r.name === "rig")) db.run(`ALTER TABLE ${table} ADD COLUMN rig INTEGER`);
   }
+  migrateReferralHistory(db);
   // The cloud's list of relays (relay-registry.ts), and the tokens made for relays to put themselves on it. (What a
   // deploy's config said before was taken as the list once, 2026-11-17: the `relays-listed` migration.)
   db.ctx.storage.sql.exec(RELAY_TABLES);
@@ -165,4 +184,30 @@ export function migrateFreePlan(db: DirectoryDb): void {
       AND (admitted IS NULL OR admitted NOT IN ('code', 'granted')) AND NOT (admitted IS NULL AND sub IN (SELECT sub FROM members))`);
     db.run("INSERT INTO migrations (name, at) VALUES ('free-plan', ?)", nowSeconds());
   });
+}
+
+/**
+ * While every workspace shared one station cap, a company's max_stations was kept but not read, and the console wrote
+ * other values into it. Now that it is read, each is set to the cap it had in practice (STATIONS_PER_WORKSPACE, also
+ * the most a limit may be now), once; one the admin sets after this stands.
+ */
+export function migrateStationCapFloor(db: DirectoryDb): void {
+  if (db.one("SELECT 1 AS x FROM migrations WHERE name = 'station-cap-floor'")) return;
+  db.ctx.storage.transactionSync(() => {
+    db.run("UPDATE workspaces SET max_stations = ? WHERE max_members IS NOT NULL AND max_stations IS NOT NULL AND max_stations <> ?", STATIONS_PER_WORKSPACE, STATIONS_PER_WORKSPACE);
+    db.run("INSERT INTO migrations (name, at) VALUES ('station-cap-floor', ?)", nowSeconds());
+  });
+}
+
+/**
+ * Referrals count a station identity only as this cloud first enrolls it, and a claim only from an account that never
+ * enrolled a whole station: those enrolled before referrals were kept are noted as such, once.
+ */
+export function migrateReferralHistory(db: DirectoryDb): void {
+  if (db.one("SELECT 1 AS x FROM migrations WHERE name = 'referral-history'")) return;
+  // (each step may be run again: one cut short is finished by the next start)
+  db.run("INSERT OR IGNORE INTO enrolled_stations (station, at) SELECT station, MIN(enrolled_at) FROM station_members GROUP BY station");
+  db.run(`UPDATE users SET first_station_at = (SELECT MIN(enrolled_at) FROM station_members s WHERE s.enrolled_by = users.sub AND s.rig IS NULL)
+    WHERE first_station_at IS NULL AND sub IN (SELECT enrolled_by FROM station_members WHERE rig IS NULL)`);
+  db.run("INSERT INTO migrations (name, at) VALUES ('referral-history', ?)", nowSeconds());
 }

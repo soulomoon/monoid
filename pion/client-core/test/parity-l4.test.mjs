@@ -394,7 +394,7 @@ test("L4 Suite 1a: lock-handover constants, ableBuild, ableLarge, genesisPerson,
     [genesisMatch, removeAlice],
     [genesisNoOwner],
   ];
-  const froms = [lockHandoverTs.HAND_OVER_FROM, gAt - 100000, gAt + 100000];
+  const froms = [lockHandoverTs.HAND_OVER_FROM ?? 0, 1794614400, gAt - 100000, gAt + 100000];
   const firstSecs = lockHandoverTs.HAND_OVER_FIRST_SECS;
   for (const entries of chainsMatrix) {
     for (const sub of ["alice", "bob", "carol", "nobody"]) {
@@ -1262,7 +1262,7 @@ test("L4 Suite 4a: Multi-hop `moved` chat resolution, cycle protection & multi-s
   counts.suite4Moved += 2;
 });
 
-test("L4 Suite 4b: LocalOutbox optimistic write, exact clientKey SSE reconciliation, 4xx rollback & offline FIFO flush", async () => {
+test("L4 Suite 4b: LocalOutbox optimistic write, exact clientKey SSE reconciliation, a 4xx kept failed & offline FIFO flush", async () => {
   // 1. Optimistic write + exact clientKey reconciliation (two identical-text messages with distinct clientKeys!)
   const exactRes = await rpc.call("outbox.simRun", {
     station: "ws1/s1",
@@ -1292,7 +1292,7 @@ test("L4 Suite 4b: LocalOutbox optimistic write, exact clientKey SSE reconciliat
   assert.deepEqual(exactRes.snapshots[3].dbOutbox, []);
   counts.suite4Outbox += 4;
 
-  // 2. Station 4xx rejection -> atomic rollback of outbox + recovery hint
+  // 2. Station 4xx rejection -> kept failed with its words (views/calls.ts `deliver`: never dropped here) + recovery hint
   const rejectRes = await rpc.call("outbox.simRun", {
     station: "ws1/s1",
     replies: [
@@ -1309,7 +1309,9 @@ test("L4 Suite 4b: LocalOutbox optimistic write, exact clientKey SSE reconciliat
     ],
   });
   assert.equal(rejectRes.finalPendingCount, 0);
-  assert.deepEqual(rejectRes.snapshots[0].dbOutbox, []);
+  assert.equal(rejectRes.snapshots[0].dbOutbox.length, 1);
+  const kept = rejectRes.snapshots[0].dbOutbox[0];
+  assert.deepEqual([kept.clientKey, kept.text, kept.state, kept.queued, kept.unreached, kept.final], ["ck-bad", "blocked", "failed", false, undefined, undefined]);
   const rb = rejectRes.events.find((e) => e.kind === "rolledBack");
   assert.ok(rb, "expected OverlayRolledBack event on 403 rejection");
   assert.equal(rb.clientKey, "ck-bad");

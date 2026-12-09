@@ -1,0 +1,328 @@
+import "base_codec"
+import "sql_db"
+
+// ── Session Home Thread (`station/src/store/store.ts` `SESSION_HOME_THREAD` & `others.ts` `sessionThreadOf`) ──
+
+pub let SESSION_HOME_THREAD_SQL : String = "SELECT t.*, ts.connect FROM threads t INDEXED BY threads_home CROSS JOIN thread_sessions ts WHERE t.home = COALESCE((SELECT NULLIF(conv, '') FROM sessions WHERE key = ?1), ?1) AND ts.thread = t.id AND ts.session = ?1 ORDER BY ts.joined_at DESC, ts.rowid DESC LIMIT 1"
+
+let LATEST_THREAD_VERSION : Int = 1
+
+let LATEST_THREAD_ATTEMPT_SQL : String = "WITH small AS MATERIALIZED (SELECT thread FROM thread_sessions INDEXED BY thread_sessions_session WHERE session=?1 LIMIT 2), choice AS MATERIALIZED (SELECT (SELECT version FROM latest_thread_meta WHERE id=1) AS version, (SELECT COUNT(*) FROM small) AS members, COALESCE((SELECT complete FROM latest_thread_scopes WHERE session=?1),0) AS ready) SELECT p.version AS _latest_version, p.members AS _latest_members, p.ready AS _latest_ready, t.*, ts.connect FROM choice p LEFT JOIN thread_sessions ts ON ts.session=?1 AND ts.thread = CASE WHEN p.ready=1 THEN (SELECT t2.id FROM latest_thread_rows r CROSS JOIN thread_sessions m ON m.session=r.session AND m.thread=r.thread CROSS JOIN threads t2 ON t2.id=r.thread WHERE r.session=?1 ORDER BY r.has_last DESC, r.last_delivery DESC, r.joined_at DESC, r.member_rowid DESC LIMIT 1) WHEN p.members<2 THEN (SELECT thread FROM small LIMIT 1) ELSE NULL END LEFT JOIN threads t ON t.id=ts.thread"
+
+let LATEST_THREAD_SINGLE_SQL : String = "WITH small AS MATERIALIZED (SELECT thread FROM thread_sessions INDEXED BY thread_sessions_session WHERE session=?1 LIMIT 2) SELECT (SELECT COUNT(*) FROM small) AS _latest_members, t.*, ts.connect FROM (SELECT 1) x LEFT JOIN thread_sessions ts ON ts.session=?1 AND ts.thread = CASE WHEN (SELECT COUNT(*) FROM small)<2 THEN (SELECT thread FROM small LIMIT 1) ELSE NULL END LEFT JOIN threads t ON t.id=ts.thread"
+
+pub let LATEST_THREAD_SQL : String = "SELECT t.*, ts.connect FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session = ?1 ORDER BY (SELECT d.rowid FROM deliveries d INDEXED BY deliveries_session WHERE d.session = ts.session AND d.thread = ts.thread ORDER BY d.rowid DESC LIMIT 1) DESC, ts.joined_at DESC, ts.rowid DESC LIMIT 1"
+
+pub fn session_home_thread(db : sql_db::Db, session : String) -> Result[Option[(ThreadRow, String)], sql_db::SqlError] {
+  match db.first(SESSION_HOME_THREAD_SQL, [base_codec::json_str(session)])? {
+    Some(r) => Ok(Some((decode_thread_row(r), row_str(r, "connect", ""))))
+    None => Ok(None)
+  }
+}
+
+pub fn latest_thread(db : sql_db::Db, session : String) -> Result[Option[(ThreadRow, String)], sql_db::SqlError] {
+  latest_thread_with_request(db, session, fn(_ : String) -> Unit {})
+}
+
+pub fn latest_thread_with_request(
+  db : sql_db::Db,
+  session : String,
+  on_request : (String) -> Unit,
+) -> Result[Option[(ThreadRow, String)], sql_db::SqlError] {
+  let arg = [base_codec::json_str(session)]
+  if db.has_schema("table", "latest_thread_meta")? {
+    match db.first(LATEST_THREAD_ATTEMPT_SQL, arg)? {
+      Some(attempt) => {
+        match attempt.get("_latest_version") {
+          Some(base_codec::Json::Num(v, _)) if v.to_int() == LATEST_THREAD_VERSION => ()
+          Some(base_codec::Json::Num(v, _)) => return Err(sql_db::SqlError::{ code: 1, message: "latest thread index version " + v.to_int().to_string() + " is incompatible with " + LATEST_THREAD_VERSION.to_string() })
+          _ => return Err(sql_db::SqlError::{ code: 1, message: "latest thread index version missing is incompatible with " + LATEST_THREAD_VERSION.to_string() })
+        }
+        let ready = match attempt.get("_latest_ready") { Some(base_codec::Json::Num(v, _)) => v.to_int() == 1; _ => false }
+        let members = match attempt.get("_latest_members") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+        if ready || members < 2 {
+          return match attempt.get("id") {
+            None | Some(base_codec::Json::Null) => Ok(None)
+            _ => Ok(Some((decode_thread_row(attempt), row_str(attempt, "connect", ""))))
+          }
+        }
+        on_request(session)
+      }
+      None => ()
+    }
+  } else {
+    match db.first(LATEST_THREAD_SINGLE_SQL, arg)? {
+      Some(small) => {
+        let members = match small.get("_latest_members") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+        if members < 2 {
+          return match small.get("id") {
+            None | Some(base_codec::Json::Null) => Ok(None)
+            _ => Ok(Some((decode_thread_row(small), row_str(small, "connect", ""))))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  match db.first(LATEST_THREAD_SQL, arg)? {
+    Some(r) => Ok(Some((decode_thread_row(r), row_str(r, "connect", ""))))
+    None => Ok(None)
+  }
+}
+
+pub fn session_thread_of(db : sql_db::Db, session : String) -> Result[(ThreadRow, String), String] {
+  match session_home_thread(db, session) {
+    Ok(Some(found)) => return Ok(found)
+    Ok(None) => ()
+    Err(e) => return Err(e.message)
+  }
+  match latest_thread(db, session) {
+    Ok(Some(found)) => Ok(found)
+    Ok(None) => Err("session " + session + " has no conversation yet")
+    Err(e) => Err(e.message)
+  }
+}
+
+// ── Session Bindings Bounded Use (`station/src/store/session-bindings-index.ts` & `store.ts` `deleteSession`) ──
+
+pub let SESSION_BINDING_EXISTS_SQL : String = "SELECT 1 FROM session_binding_rows WHERE session = ?1 LIMIT 1"
+
+pub let SESSION_BINDING_ROWIDS_SQL : String = "SELECT CAST(binding_rowid AS TEXT) AS binding_rowid FROM session_binding_rows WHERE session = ?1"
+
+pub fn session_bindings_ready(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  if !(db.has_schema("table", "session_binding_meta")?) {
+    return Ok(false)
+  }
+  match db.first("SELECT version, complete FROM session_binding_meta WHERE id = 1", [])? {
+    Some(r) => {
+      let ver = match r.get("version") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => -1 }
+      if ver != 1 {
+        return Err(sql_db::SqlError::{ code: 1, message: "session binding index version " + ver.to_string() + " is incompatible with 1" })
+      }
+      let comp = match r.get("complete") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => 0 }
+      Ok(comp == 1)
+    }
+    None => Err(sql_db::SqlError::{ code: 1, message: "session binding index version marker is missing" })
+  }
+}
+
+pub fn session_has_binding(db : sql_db::Db, session : String) -> Result[Bool, sql_db::SqlError] {
+  match db.first(SESSION_BINDING_EXISTS_SQL, [base_codec::json_str(session)])? {
+    Some(_) => Ok(true)
+    None => Ok(false)
+  }
+}
+
+/// Deletes a session's bindings using `session_binding_rows` when prepared (bounded seek, preserving 64-bit rowids),
+/// falling back to `DELETE FROM bindings WHERE session_key = ?1` before preparation so unseen old bindings are removed.
+pub fn delete_session_bindings_in_tx(t : sql_db::Db, key_j : base_codec::Json) -> Result[Unit, sql_db::SqlError] {
+  if !(t.has_schema("table", "bindings")?) {
+    return Ok(())
+  }
+  let ready = match session_bindings_ready(t) {
+    Ok(b) => b
+    Err(_) => false
+  }
+  if ready {
+    let rows = t.all(SESSION_BINDING_ROWIDS_SQL, [key_j])?
+    for i in 0..<rows.length() {
+      let rid_str = row_str(rows[i], "binding_rowid", "")
+      if rid_str != "" {
+        let _ = t.run("DELETE FROM bindings WHERE rowid = CAST(?1 AS INTEGER)", [base_codec::json_str(rid_str)])?
+      }
+    }
+    return Ok(())
+  }
+  let _ = t.run("DELETE FROM bindings WHERE session_key = ?1", [key_j])?
+  Ok(())
+}
+
+// ── Session Chat Index (`station/src/store/session-chat-index.ts`) ──
+
+pub let SESSION_CHAT_VERSION : Int = 1
+
+pub let SESSION_CHAT_INDEXED_SQL : String = "SELECT t.* FROM session_chat_rows r CROSS JOIN threads t ON t.id=r.thread WHERE r.session=?1 ORDER BY r.has_last DESC,r.last_at DESC,r.created_at DESC,r.thread DESC LIMIT 1"
+
+pub let SESSION_CHAT_SMALL_SQL : String = "WITH small AS MATERIALIZED (SELECT thread FROM thread_sessions INDEXED BY thread_sessions_session WHERE session=?1 LIMIT 2) SELECT (SELECT version FROM session_chat_meta WHERE id=1) AS _session_chat_version, (SELECT COUNT(*) FROM small) AS _member_count, t.* FROM (SELECT 1) x LEFT JOIN threads t ON (SELECT COUNT(*) FROM small)=1 AND t.id=(SELECT thread FROM small LIMIT 1)"
+
+pub let SESSION_CHAT_MANY_SQL : String = "SELECT 1 FROM thread_sessions INDEXED BY thread_sessions_session WHERE session=?1 LIMIT 1 OFFSET 1"
+
+pub let SESSION_CHAT_FALLBACK_SQL : String = "SELECT t.* FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=?1 ORDER BY (SELECT e.at FROM entries e WHERE e.thread=t.id ORDER BY e.n DESC LIMIT 1) DESC, t.created_at DESC, t.id DESC LIMIT 1"
+
+fn sc_last_at(thread_expr : String) -> String {
+  "(SELECT at FROM entries WHERE thread=" + thread_expr + " ORDER BY n DESC LIMIT 1)"
+}
+
+fn sc_exists(session_expr : String, thread_expr : String) -> String {
+  "(EXISTS (SELECT 1 FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=" + session_expr + " AND m.thread=" + thread_expr + "))"
+}
+
+fn sc_refresh_sql(session_expr : String, thread_expr : String) -> String {
+  let ex = sc_exists(session_expr, thread_expr)
+  let la = sc_last_at(thread_expr)
+  "UPDATE cc_session_rows SET name_present=" + ex +
+  ", name_has_last=CASE WHEN " + ex + " THEN (" + la + " IS NOT NULL) END" +
+  ", name_last_at=CASE WHEN " + ex + " THEN COALESCE(" + la + ",0) END" +
+  ", name_created_at=(SELECT created_at FROM threads WHERE id=" + thread_expr + ")" +
+  " WHERE session=" + session_expr + " AND thread=" + thread_expr +
+  " AND EXISTS (SELECT 1 FROM session_chat_scopes WHERE session=" + session_expr + ")" +
+  " AND (name_present IS NOT " + ex + " OR (" + ex + " AND (name_has_last IS NOT (" + la + " IS NOT NULL) OR name_last_at IS NOT COALESCE(" + la + ",0) OR name_created_at IS NOT (SELECT created_at FROM threads WHERE id=" + thread_expr + "))))"
+}
+
+fn sc_ensure_sql(session_expr : String, thread_expr : String) -> String {
+  "INSERT OR IGNORE INTO session_chat_rows(session,has_last,last_at,created_at,thread) SELECT session,name_has_last,name_last_at,name_created_at,thread FROM cc_session_rows WHERE session=" +
+  session_expr + " AND thread=" + thread_expr + " AND name_present=1 AND EXISTS (SELECT 1 FROM session_chat_scopes WHERE session=" + session_expr + ")"
+}
+
+pub fn check_session_chat_index(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  match db.first("SELECT version FROM session_chat_meta WHERE id=1", [])? {
+    Some(r) => {
+      let ver = match r.get("version") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => -1 }
+      if ver != SESSION_CHAT_VERSION {
+        return Err(sql_db::SqlError::{ code: 1, message: "session chat index version " + ver.to_string() + " is incompatible with " + SESSION_CHAT_VERSION.to_string() })
+      }
+      Ok(())
+    }
+    None => Err(sql_db::SqlError::{ code: 1, message: "session chat index version missing is incompatible with " + SESSION_CHAT_VERSION.to_string() })
+  }
+}
+
+pub fn install_session_chat_index(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  if db.has_schema("table", "session_chat_meta")? {
+    return check_session_chat_index(db)
+  }
+  install_cc_index(db)?
+  db.tx_err(
+    fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      if t.has_schema("table", "session_chat_meta")? {
+        return check_session_chat_index(t)
+      }
+      let cols = t.all("PRAGMA table_info(cc_session_rows)", [])?
+      let mut has_present = false
+      let mut has_last = false
+      let mut has_last_at = false
+      let mut has_created = false
+      for i in 0..<cols.length() {
+        match cols[i].get("name") {
+          Some(base_codec::Json::Str("name_present")) => has_present = true
+          Some(base_codec::Json::Str("name_has_last")) => has_last = true
+          Some(base_codec::Json::Str("name_last_at")) => has_last_at = true
+          Some(base_codec::Json::Str("name_created_at")) => has_created = true
+          _ => ()
+        }
+      }
+      if !has_present { t.exec("ALTER TABLE cc_session_rows ADD COLUMN name_present INTEGER NOT NULL DEFAULT 0;")? }
+      if !has_last { t.exec("ALTER TABLE cc_session_rows ADD COLUMN name_has_last INTEGER;")? }
+      if !has_last_at { t.exec("ALTER TABLE cc_session_rows ADD COLUMN name_last_at;")? }
+      if !has_created { t.exec("ALTER TABLE cc_session_rows ADD COLUMN name_created_at INTEGER;")? }
+      let ddl = "CREATE TABLE session_chat_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL) WITHOUT ROWID;" +
+      " INSERT INTO session_chat_meta VALUES(1," + SESSION_CHAT_VERSION.to_string() + ");" +
+      " CREATE TABLE session_chat_scopes (session TEXT PRIMARY KEY, scan_after INTEGER, scan_end INTEGER, complete INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;" +
+      " CREATE TABLE session_chat_rows (session TEXT NOT NULL, has_last INTEGER NOT NULL, last_at NOT NULL, created_at INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(session,has_last DESC,last_at DESC,created_at DESC,thread DESC)) WITHOUT ROWID;" +
+      " CREATE TRIGGER session_chat_session_drop AFTER DELETE ON sessions BEGIN DELETE FROM session_chat_scopes WHERE session=OLD.key; END;" +
+      " CREATE TRIGGER session_chat_scope_drop AFTER DELETE ON session_chat_scopes BEGIN DELETE FROM session_chat_rows WHERE session=OLD.session; END;" +
+      " CREATE TRIGGER session_chat_cc_drop AFTER DELETE ON cc_session_rows BEGIN DELETE FROM session_chat_rows WHERE session=OLD.session AND has_last=OLD.name_has_last AND last_at=OLD.name_last_at AND created_at=OLD.name_created_at AND thread=OLD.thread AND OLD.name_present=1; END;" +
+      " CREATE TRIGGER session_chat_cc_name AFTER UPDATE OF name_present,name_has_last,name_last_at,name_created_at ON cc_session_rows WHEN OLD.name_present IS NOT NEW.name_present OR OLD.name_has_last IS NOT NEW.name_has_last OR OLD.name_last_at IS NOT NEW.name_last_at OR OLD.name_created_at IS NOT NEW.name_created_at BEGIN DELETE FROM session_chat_rows WHERE session=OLD.session AND has_last=OLD.name_has_last AND last_at=OLD.name_last_at AND created_at=OLD.name_created_at AND thread=OLD.thread AND OLD.name_present=1; INSERT OR IGNORE INTO session_chat_rows(session,has_last,last_at,created_at,thread) SELECT NEW.session,NEW.name_has_last,NEW.name_last_at,NEW.name_created_at,NEW.thread WHERE NEW.name_present=1 AND EXISTS (SELECT 1 FROM session_chat_scopes WHERE session=NEW.session); END;" +
+      " CREATE TRIGGER session_chat_cc_settled AFTER DELETE ON cc_session_dirty WHEN EXISTS (SELECT 1 FROM session_chat_scopes WHERE session=OLD.session) BEGIN UPDATE cc_session_rows SET name_present=(EXISTS (SELECT 1 FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=OLD.session AND m.thread=OLD.thread)), name_has_last=CASE WHEN (EXISTS (SELECT 1 FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=OLD.session AND m.thread=OLD.thread)) THEN ((SELECT at FROM entries WHERE thread=OLD.thread ORDER BY n DESC LIMIT 1) IS NOT NULL) END, name_last_at=CASE WHEN (EXISTS (SELECT 1 FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=OLD.session AND m.thread=OLD.thread)) THEN COALESCE((SELECT at FROM entries WHERE thread=OLD.thread ORDER BY n DESC LIMIT 1),0) END, name_created_at=(SELECT created_at FROM threads WHERE id=OLD.thread) WHERE session=OLD.session AND thread=OLD.thread AND EXISTS (SELECT 1 FROM session_chat_scopes WHERE session=OLD.session) AND (name_present IS NOT (EXISTS (SELECT 1 FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=OLD.session AND m.thread=OLD.thread)) OR ((EXISTS (SELECT 1 FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=OLD.session AND m.thread=OLD.thread)) AND (name_has_last IS NOT ((SELECT at FROM entries WHERE thread=OLD.thread ORDER BY n DESC LIMIT 1) IS NOT NULL) OR name_last_at IS NOT COALESCE((SELECT at FROM entries WHERE thread=OLD.thread ORDER BY n DESC LIMIT 1),0) OR name_created_at IS NOT (SELECT created_at FROM threads WHERE id=OLD.thread)))); INSERT OR IGNORE INTO session_chat_rows(session,has_last,last_at,created_at,thread) SELECT session,name_has_last,name_last_at,name_created_at,thread FROM cc_session_rows WHERE session=OLD.session AND thread=OLD.thread AND name_present=1 AND EXISTS (SELECT 1 FROM session_chat_scopes WHERE session=OLD.session); END;"
+      t.exec(ddl)
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+}
+
+fn cc_session_is_ready(db : sql_db::Db, session : String) -> Result[Bool, sql_db::SqlError] {
+  let s = base_codec::json_str(session)
+  let complete = match db.first("SELECT complete FROM cc_sessions WHERE session=?1", [s])? {
+    Some(r) => match r.get("complete") { Some(base_codec::Json::Num(n, _)) => n.to_int() == 1; _ => false }
+    None => false
+  }
+  if !complete {
+    return Ok(false)
+  }
+  if db.first("SELECT 1 FROM cc_session_dirty WHERE session=?1 LIMIT 1", [s])?.is_some() {
+    return Ok(false)
+  }
+  match db.first(
+    "SELECT COUNT(*) AS n, MAX(EXISTS (SELECT 1 FROM cc_session_rows r WHERE r.session=?1 AND r.thread=d.thread)) AS affects FROM (SELECT thread FROM cc_order_dispatch ORDER BY thread LIMIT 65) d",
+    [s],
+  )? {
+    Some(r) => {
+      let n = match r.get("n") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+      let affects = match r.get("affects") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+      Ok(n <= 64 && affects != 1)
+    }
+    None => Ok(true)
+  }
+}
+
+pub fn session_chat_ready(db : sql_db::Db, session : String) -> Result[Bool, sql_db::SqlError] {
+  check_session_chat_index(db)?
+  let complete = match db.first("SELECT complete FROM session_chat_scopes WHERE session=?1", [base_codec::json_str(session)])? {
+    Some(r) => match r.get("complete") { Some(base_codec::Json::Num(n, _)) => n.to_int() == 1; _ => false }
+    None => false
+  }
+  if !complete {
+    return Ok(false)
+  }
+  cc_session_is_ready(db, session)
+}
+
+pub fn session_chat_readable(db : sql_db::Db, session : String) -> Result[Bool, sql_db::SqlError] {
+  check_session_chat_index(db)?
+  if db.first(SESSION_CHAT_MANY_SQL, [base_codec::json_str(session)])?.is_none() {
+    return Ok(true)
+  }
+  session_chat_ready(db, session)
+}
+
+/// Reads readiness and the chosen chat in one SQLite snapshot (`session-chat-index.ts` `indexedSessionChat`).
+/// Returns `Ok(Some(row))` / `Ok(None)` when single-chat fast path or prepared index answers;
+/// returns `Err("session chat is still being prepared")` when multi-chat index is not yet ready.
+pub fn indexed_session_chat(db : sql_db::Db, session : String) -> Result[Option[ThreadRow], String] {
+  let map_err = fn(e : sql_db::SqlError) -> String { e.message }
+  db.savepoint_err("session_chat_read", fn(t : sql_db::Db) -> Result[Option[ThreadRow], String] {
+    match check_session_chat_index(t) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let small = match t.first(SESSION_CHAT_SMALL_SQL, [base_codec::json_str(session)]) {
+      Ok(Some(r)) => r
+      Ok(None) => return Ok(None)
+      Err(e) => return Err(e.message)
+    }
+    let cnt = match small.get("_member_count") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => 0 }
+    if cnt < 2 {
+      return match small.get("id") {
+        None | Some(base_codec::Json::Null) => Ok(None)
+        _ => Ok(Some(decode_thread_row(small)))
+      }
+    }
+    match session_chat_ready(t, session) {
+      Ok(true) => ()
+      Ok(false) => return Err("session chat is still being prepared")
+      Err(e) => return Err(e.message)
+    }
+    match t.first(SESSION_CHAT_INDEXED_SQL, [base_codec::json_str(session)]) {
+      Ok(Some(r)) => Ok(Some(decode_thread_row(r)))
+      Ok(None) => Ok(None)
+      Err(e) => Err(e.message)
+    }
+  }, map_err)
+}
+
+/// Synchronous session chat lookup (`store.ts` `sessionChat`): zero-prep fast path for <=1 chat,
+/// indexed O(1) lookup when ready, or immediate fallback while requesting background preparation.
+pub fn store_session_chat(db : sql_db::Db, session : String, on_request : (String) -> Unit) -> Result[Option[ThreadRow], String] {
+  match indexed_session_chat(db, session) {
+    Ok(v) => Ok(v)
+    Err(msg) if msg == "session chat is still being prepared" => {
+      on_request(session)
+      match db.first(SESSION_CHAT_FALLBACK_SQL, [base_codec::json_str(session)]) {
+        Ok(Some(r)) => Ok(Some(decode_thread_row(r)))
+        Ok(None) => Ok(None)
+        Err(e) => Err(e.message)
+      }
+    }
+    Err(msg) => Err(msg)
+  }
+}

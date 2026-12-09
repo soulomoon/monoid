@@ -1,0 +1,316 @@
+// Per-session agent screen view lifecycle (`station/src/tools/computer.ts` `AgentView` + `Computer`):
+// one view per `(session, screen)` reused across calls, joined to `ScreenViews` as `agent: <chat>`,
+// closed after `COMPUTER_VIEW_IDLE_MS` (60 s) unused, on session archive, on station shutdown,
+// or pruned and reopened if the underlying view ended.
+//
+// Exclusive ownership for `BrowserAgentSession`: when WaitPool checks out a browser connection
+// (`in_use = true`), actor-side archive/sweep/shutdown only marks `closing = true` and signals
+// `browser.abort()` (never freeing native handles while I/O is in flight). WaitPool closes and
+// frees the connection in `checkin_browser` once in-flight I/O completes.
+
+import "host_connects"
+
+let COMPUTER_VIEW_IDLE_MS : Int64 = 60000L
+
+struct ComputerViewSlot {
+  session : String
+  screen : String
+  view : host_connects::ScreenView
+  mut browser : Option[host_connects::BrowserAgentSession]
+  mut in_use : Bool
+  mut closing : Bool
+  mut expires_at : Int64
+  mut closed : Bool
+}
+
+struct ComputerViewsState {
+  slots : Map[String, ComputerViewSlot]
+  epochs : Map[String, Int]
+  mut global_epoch : Int
+}
+
+struct ComputerViews {
+  views : Option[host_connects::ScreenViews]
+  state : Mutex[ComputerViewsState]
+  opened_count : AtomicInt
+}
+
+fn ComputerViews::new(views : Option[host_connects::ScreenViews]) -> ComputerViews {
+  ComputerViews::{
+    views,
+    state: Mutex::new(ComputerViewsState::{
+      slots: Map::new(),
+      epochs: Map::new(),
+      global_epoch: 0,
+    }),
+    opened_count: AtomicInt::new(0),
+  }
+}
+
+fn computer_current_epoch_locked(st : ComputerViewsState, session : String) -> Int {
+  st.global_epoch + st.epochs.get(session).unwrap_or(0)
+}
+
+/// Reads the current monotonic lifetime epoch for `session` under `self.state`.
+/// Captured synchronously on the actor side before dispatching async `ComputerPixelsJob` work.
+fn ComputerViews::session_epoch(self : ComputerViews, session : String) -> Int {
+  let st = self.state.lock()
+  let epoch = computer_current_epoch_locked(st, session)
+  self.state.unlock()
+  epoch
+}
+
+fn computer_view_key(session : String, screen : String) -> String {
+  session + "\n" + screen
+}
+
+fn computer_slot_dead(slot : ComputerViewSlot, now_ms : Int64) -> Bool {
+  if slot.closed || slot.closing || slot.view.ended.load() != 0 || slot.expires_at <= now_ms { return true }
+  match slot.browser { Some(b) => !b.alive(); None => false }
+}
+
+fn computer_slot_retire(views : Option[host_connects::ScreenViews], slot : ComputerViewSlot) -> Unit {
+  slot.closed = true
+  slot.closing = true
+  if let Some(b) = slot.browser {
+    slot.browser = None
+    if slot.in_use { b.abort() } else { b.close() }
+  }
+  if let Some(v) = views { v.leave(slot.view.id) }
+}
+
+fn computer_views_sweep_locked(
+  views : Option[host_connects::ScreenViews],
+  slots : Map[String, ComputerViewSlot],
+  now_ms : Int64,
+) -> Int {
+  let mut closed = 0
+  let drop : Array[String] = []
+  for key in slots.keys() {
+    let slot = slots[key]
+    if computer_slot_dead(slot, now_ms) {
+      drop.push(key)
+    }
+  }
+  for key in drop {
+    if let Some(slot) = slots.get(key) {
+      let _ = slots.remove(key)
+      computer_slot_retire(views, slot)
+      closed += 1
+    }
+  }
+  closed
+}
+
+/// Acquires or reuses the agent view for `(session, screen)` at `now_ms`, refreshing its 60 s idle deadline.
+/// When `expected_epoch >= 0` and `session` has been archived/closed since `expected_epoch` was captured,
+/// returns `None` without joining `ScreenViews` or creating a slot.
+fn ComputerViews::acquire(
+  self : ComputerViews,
+  session : String,
+  screen : String,
+  name : String,
+  now_ms : Int64,
+  expected_epoch : Int = -1,
+) -> Option[host_connects::ScreenView] {
+  let views = match self.views {
+    Some(v) => v
+    None => return None
+  }
+  let key = computer_view_key(session, screen)
+  let st = self.state.lock()
+  if expected_epoch >= 0 && computer_current_epoch_locked(st, session) != expected_epoch {
+    self.state.unlock()
+    return None
+  }
+  let slots = st.slots
+  let _ = computer_views_sweep_locked(Some(views), slots, now_ms)
+  if let Some(slot) = slots.get(key) {
+    if !computer_slot_dead(slot, now_ms) {
+      slot.expires_at = now_ms + COMPUTER_VIEW_IDLE_MS
+      let reused = slot.view
+      self.state.unlock()
+      return Some(reused)
+    }
+  }
+  let who = host_connects::ScreenReader::{ name, device: "agent:" + session, app: "", client: "", self_id: "" }
+  let view = views.join(screen, who, true, false, now_ms, agent=true)
+  let _ = self.opened_count.fetch_add(1)
+  slots.set(key, ComputerViewSlot::{
+    session,
+    screen,
+    view,
+    browser: None,
+    in_use: false,
+    closing: false,
+    expires_at: now_ms + COMPUTER_VIEW_IDLE_MS,
+    closed: false,
+  })
+  self.state.unlock()
+  Some(view)
+}
+
+/// Checks out an existing live `BrowserAgentSession` for exclusive I/O ownership by WaitPool.
+fn ComputerViews::checkout_browser(
+  self : ComputerViews,
+  session : String,
+  screen : String,
+  now_ms : Int64,
+) -> Option[host_connects::BrowserAgentSession] {
+  let key = computer_view_key(session, screen)
+  let st = self.state.lock()
+  let slots = st.slots
+  let _ = computer_views_sweep_locked(self.views, slots, now_ms)
+  let found = match slots.get(key) {
+    Some(slot) if !slot.in_use && !computer_slot_dead(slot, now_ms) => match slot.browser {
+      Some(b) if b.alive() => {
+        slot.in_use = true
+        slot.expires_at = now_ms + COMPUTER_VIEW_IDLE_MS
+        Some(b)
+      }
+      _ => None
+    }
+    _ => None
+  }
+  self.state.unlock()
+  found
+}
+
+/// Attaches a freshly opened `BrowserAgentSession` to its slot in `in_use = true` state.
+/// Returns false (and closes `browser`) if the slot was archived/closed before attach.
+fn ComputerViews::attach_browser_in_use(
+  self : ComputerViews,
+  session : String,
+  screen : String,
+  browser : host_connects::BrowserAgentSession,
+) -> Bool {
+  let key = computer_view_key(session, screen)
+  let st = self.state.lock()
+  let slots = st.slots
+  let mut old_to_close : Option[host_connects::BrowserAgentSession] = None
+  let attached = match slots.get(key) {
+    Some(slot) if !slot.closed && !slot.closing => {
+      if let Some(old) = slot.browser {
+        if slot.in_use { old.abort() } else { old_to_close = Some(old) }
+      }
+      slot.browser = Some(browser)
+      slot.in_use = true
+      true
+    }
+    _ => false
+  }
+  self.state.unlock()
+  if let Some(old) = old_to_close { old.close() }
+  if !attached { browser.close() }
+  attached
+}
+
+/// Returns exclusive ownership of `browser` after WaitPool I/O completes.
+/// If the slot was retired/archived while in use or `browser` died, closes `browser` safely here.
+fn ComputerViews::checkin_browser(
+  self : ComputerViews,
+  session : String,
+  screen : String,
+  browser : host_connects::BrowserAgentSession,
+  now_ms : Int64,
+  drop : Bool = false,
+) -> Unit {
+  let key = computer_view_key(session, screen)
+  let st = self.state.lock()
+  let slots = st.slots
+  let mut close_now = false
+  match slots.get(key) {
+    Some(slot) if !drop && !slot.closed && !slot.closing && browser.alive() => {
+      slot.in_use = false
+      slot.browser = Some(browser)
+      slot.expires_at = now_ms + COMPUTER_VIEW_IDLE_MS
+    }
+    Some(slot) => {
+      let _ = slots.remove(key)
+      slot.closed = true
+      slot.closing = true
+      slot.in_use = false
+      slot.browser = None
+      if let Some(v) = self.views { v.leave(slot.view.id) }
+      close_now = true
+    }
+    None => close_now = true
+  }
+  self.state.unlock()
+  if close_now { browser.close() }
+}
+
+/// Milliseconds until the earliest open agent view expires (-1 if none).
+fn ComputerViews::delay(self : ComputerViews, now_ms : Int64) -> Int64 {
+  let st = self.state.lock()
+  let slots = st.slots
+  let mut best = -1L
+  for key in slots.keys() {
+    let slot = slots[key]
+    if slot.closed { continue }
+    let rem = if computer_slot_dead(slot, now_ms) { 0L } else { slot.expires_at - now_ms }
+    if best < 0L || rem < best { best = rem }
+  }
+  self.state.unlock()
+  best
+}
+
+/// Closes any agent views idle for `>= COMPUTER_VIEW_IDLE_MS` or whose underlying source ended.
+fn ComputerViews::sweep_idle(self : ComputerViews, now_ms : Int64) -> Int {
+  let st = self.state.lock()
+  let closed = computer_views_sweep_locked(self.views, st.slots, now_ms)
+  self.state.unlock()
+  closed
+}
+
+/// Closes all open agent views belonging to `session` (e.g. when the chat is archived)
+/// and bumps `session`'s lifetime epoch so any pre-archive in-flight call cannot acquire a new view.
+fn ComputerViews::close_session(self : ComputerViews, session : String) -> Int {
+  let st = self.state.lock()
+  st.epochs.set(session, st.epochs.get(session).unwrap_or(0) + 1)
+  let slots = st.slots
+  let mut closed = 0
+  let drop : Array[String] = []
+  for key in slots.keys() {
+    if slots[key].session == session { drop.push(key) }
+  }
+  for key in drop {
+    if let Some(slot) = slots.get(key) {
+      let _ = slots.remove(key)
+      computer_slot_retire(self.views, slot)
+      closed += 1
+    }
+  }
+  self.state.unlock()
+  closed
+}
+
+/// Closes all open agent views (e.g. on station shutdown) and bumps the global epoch.
+fn ComputerViews::close_all(self : ComputerViews) -> Int {
+  let st = self.state.lock()
+  st.global_epoch += 1
+  let slots = st.slots
+  let mut closed = 0
+  for key in slots.keys() {
+    let slot = slots[key]
+    computer_slot_retire(self.views, slot)
+    closed += 1
+  }
+  slots.clear()
+  self.state.unlock()
+  closed
+}
+
+/// Returns currently open `"<session> <screen>"` keys after pruning expired/ended views.
+fn ComputerViews::open_keys(self : ComputerViews, now_ms : Int64) -> Array[String] {
+  let st = self.state.lock()
+  let slots = st.slots
+  let _ = computer_views_sweep_locked(self.views, slots, now_ms)
+  let out : Array[String] = []
+  for key in slots.keys() {
+    let slot = slots[key]
+    out.push(slot.session + " " + slot.screen)
+  }
+  self.state.unlock()
+  out
+}

@@ -16,6 +16,7 @@ import {
 const EXPECTED_SENSITIVE = [
   "accounts",
   "admin",
+  "adminClientMetrics",
   "adminHubLoad",
   "adminItem",
   "adminList",
@@ -32,6 +33,8 @@ const EXPECTED_SENSITIVE = [
   "machineLogins",
   "memberships",
   "passwords",
+  "plugin",
+  "plugins",
   "rigs",
   "slackTokens",
   "vaultItems",
@@ -44,6 +47,7 @@ const EXPECTED_LASTING = [
   "changelog",
   "chats",
   "connects",
+  "hub",
   "longJobs",
   "profiles",
   "screens",
@@ -72,6 +76,7 @@ const EXPECTED_VIEWS_KEPT: Record<string, number> = {
   presets: 8,
   profile: 16,
   profilesOverview: 4,
+  modelCache: 4,
   project: 16,
   projects: 8,
   releases: 4,
@@ -84,6 +89,7 @@ const EXPECTED_B2B_POLICY_GATED = [
   "chatFeedback",
   "fonts",
   "jobLog",
+  "modelCache",
   "otherPresets",
   "presets",
   "profilesOverview",
@@ -92,10 +98,10 @@ const EXPECTED_B2B_POLICY_GATED = [
 ];
 
 describe("topic-policy SSOT", () => {
-  it("matches TOPICS bidirectionally across all 129 protocol topics", () => {
+  it("matches TOPICS bidirectionally across all 137 protocol topics", () => {
     const protocolKeys = Object.keys(TOPICS).sort();
     const policyKeys = Object.keys(TOPIC_POLICY).sort();
-    assert.equal(protocolKeys.length, 129);
+    assert.equal(protocolKeys.length, 137);
     assert.deepEqual(policyKeys, protocolKeys);
     assert.deepEqual([...TOPIC_NAMES].sort(), protocolKeys);
     for (const name of protocolKeys) {
@@ -123,16 +129,19 @@ describe("topic-policy SSOT", () => {
     assert.equal(LASTING_KEPT, 64);
 
     assert.deepEqual([...ASKED_BY_WORDS].sort(), ["chatSearch", "chatSubchats", "search", "stationSearch"]);
-    assert.deepEqual([...topicsWhere((p) => p.lazyWhenIdle === true)].sort(), ["profilesOverview"]);
+    assert.deepEqual(
+      [...topicsWhere((p) => p.lazyWhenIdle === true)].sort(),
+      ["agentRates", "archive", "fleet", "modelCache", "newChat", "pick", "profilesOverview", "usage", "usageWorkload"],
+    );
     assert.deepEqual(
       [...topicsWhere((p) => p.unseen === true)].sort(),
-      ["downloads", "driveTransfers", "notify", "workspaceMarks"],
+      ["chatWatch", "downloads", "driveTransfers", "notify", "workspaceMarks"],
     );
   });
 
-  it("enforces all 23 unconditional sensitive topics and stationPart byParam branches", () => {
+  it("enforces all 26 unconditional sensitive topics and stationPart byParam branches", () => {
     const sensitive = [...topicsWhere((p) => p.retention === "sensitive")].sort();
-    assert.equal(sensitive.length, 23);
+    assert.equal(sensitive.length, 26);
     assert.deepEqual(sensitive, EXPECTED_SENSITIVE);
     for (const name of EXPECTED_SENSITIVE) {
       for (const topicPolicy of [true, false]) {
@@ -346,6 +355,7 @@ describe("topic-policy SSOT", () => {
 
     for (const [name, cap] of [
       ["profilesOverview", 4],
+      ["modelCache", 4],
       ["presets", 8],
       ["otherPresets", 8],
       ["releases", 4],

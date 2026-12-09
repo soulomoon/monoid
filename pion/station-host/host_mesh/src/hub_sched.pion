@@ -1,0 +1,221 @@
+import "base_codec"
+import "sched_core"
+import "sql_db"
+
+// The workspaces' scheduling policies on the hub (STATE kind `scheduling_policy`): each full station puts what stands
+// there under its own id (`{epoch, policyHash, policy}`, as `sched.policy` carries it between stations), so the hub
+// places a connector's chats by the one that wins (the higher epoch, then the larger hash) and a station come back
+// reads what it missed. The sessions actor keeps the policy and says what stands here (`PlaneInbox::set_sched_policy`:
+// kept under a lock for the plane to read at its next round, never a message a workspace, so a station of any number
+// of workspaces saying them all as it starts neither waits on the plane nor fills its inbox); the plane puts it once
+// a hub connection and as it changes, never on a timer. A put the hub did not answer, or refused for now, is put
+// again with a backoff; one it refuses for good (a hub from before, which knows no such kind) is not put again on
+// that connection. Another station's record that stands over what is kept here is handed to the part that serves
+// `sched.policy` as that station's own request, which checks who said it and takes it in as any other; one that does
+// not is let go here, so the stations putting the same policy one after another never ask each other again.
+
+let HUB_SCHED_KIND : String = "scheduling_policy"
+let HUB_SCHED_HEARD_MOST : Int = 4096
+let HUB_SCHED_RETRY_MS : Int64 = 1000L
+let HUB_SCHED_RETRY_MOST_MS : Int64 = 30000L
+
+// What stands here for a workspace (its record's JSON text), which of it this hub connection was put (`<epoch>:<hash>`;
+// "": none yet), and how a put that failed goes on: `again_at` when it is put again (0: not waiting; -1: from the next
+// round, once its backoff `again_ms` is counted from then), `refused` once the hub refused it for good on this
+// connection.
+struct HubSchedKept {
+  epoch : Int64
+  hash : String
+  value : String
+  mut put : String
+  mut again_at : Int64
+  mut again_ms : Int64
+  mut refused : Bool
+}
+
+fn HubSchedKept::mark(self : HubSchedKept) -> String { self.epoch.to_string() + ":" + self.hash }
+
+struct HubSched {
+  // By workspace.
+  kept : Map[String,HubSchedKept]
+  // `PlaneInbox.sched_generation` as last read.
+  mut generation : Int
+  // Other stations' records not handed on yet (`<workspace>\n<station>`), the latest of each, and when they are
+  // tried again (0: none waits), twice as long each time up to `HUB_SCHED_RETRY_MOST_MS`.
+  heard : Map[String,base_codec::Json]
+  mut retry_at : Int64
+  mut retry_ms : Int64
+}
+
+fn HubSched::new() -> HubSched { HubSched::{kept:Map::new(),generation:0,heard:Map::new(),retry_at:0L,retry_ms:0L} }
+
+// Whether a record of `epoch` and `hash` does not stand over what is kept here for `ws` (pion/sched's
+// `policy_wire_is_newer`: an older epoch, the very one kept, or one of its epoch with a hash no larger).
+fn HubSched::settled(self : HubSched, ws : String, epoch : Int64, hash : String) -> Bool {
+  match self.kept.get(ws) {
+    Some(k) => !sched_core::policy_wire_is_newer(epoch,hash,k.epoch,k.hash)
+    None => false
+  }
+}
+
+// What stands here for workspace `ws` now: its epoch (from 1), the SHA-256 of its policy and the record's JSON text
+// (`{"epoch", "policyHash", "policy"}`). Said by the sessions actor as it starts and whenever it changes; never waits.
+// True where it is another than was said before.
+pub fn PlaneInbox::set_sched_policy(self : PlaneInbox, ws : String, epoch : Int64, hash : String, value : String) -> Bool {
+  if ws == "" || epoch < 1L || hash == "" { return false }
+  let head = epoch.to_string() + "\n" + hash + "\n"
+  let mut changed = false
+  self.sched_said.with_lock(fn(m : Map[String,String]) -> Unit {
+    match m.get(ws) {
+      Some(was) if was.starts_with(head) => ()
+      _ => { m.set(ws,head + value); changed = true }
+    }
+  })
+  if changed { let _ = self.sched_generation.fetch_add(1) }
+  changed
+}
+
+// What the sessions actor said since the plane last read it, taken in.
+fn Plane::hub_sched_read(self : Plane, secs : Int64) -> Unit {
+  let generation = self.inbox.sched_generation.load()
+  if generation == self.hub.sched.generation { return }
+  self.hub.sched.generation = generation
+  let said : Array[(String,String)] = []
+  self.inbox.sched_said.with_lock(fn(m : Map[String,String]) -> Unit { for ws in m.keys() { said.push((ws,m[ws])) } })
+  for kv in said {
+    let text = kv.1
+    let a = text.index_of("\n")
+    if a <= 0 { continue }
+    let rest = text.slice(a + 1,text.length())
+    let b = rest.index_of("\n")
+    if b <= 0 { continue }
+    let epoch = match sql_db::parse_int64_strict(text.slice(0,a)) { Some(n) => n; None => continue }
+    self.hub_sched_set(kv.0,epoch,rest.slice(0,b),rest.slice(b + 1,rest.length()),secs)
+  }
+}
+
+fn Plane::hub_sched_set(self : Plane, ws : String, epoch : Int64, hash : String, value : String, secs : Int64) -> Unit {
+  if ws == "" || epoch < 1L || hash == "" { return }
+  let s = self.hub.sched
+  match s.kept.get(ws) { Some(k) if k.epoch == epoch && k.hash == hash => return; _ => () }
+  s.kept.set(ws,HubSchedKept::{epoch:epoch,hash:hash,value:value,put:"",again_at:0L,again_ms:0L,refused:false})
+  self.hub_publish_sched(ws,secs)
+}
+
+// A hub connection welcomed: what stands here is put on it once, whatever the one before was put or refused.
+fn Plane::hub_sched_welcome(self : Plane, ws : String, secs : Int64) -> Unit {
+  match self.hub.sched.kept.get(ws) {
+    Some(k) => { k.put = ""; k.again_at = 0L; k.again_ms = 0L; k.refused = false }
+    None => return
+  }
+  self.hub_publish_sched(ws,secs)
+}
+
+// What stands here for `ws` put under this station's own key, unless this connection was put it already or refused
+// it for good. Only where this station is a full one of the workspace: a task-only station keeps no policy record
+// (the hub refuses one). A put that could not be sent on a connection that takes puts waits its backoff.
+fn Plane::hub_publish_sched(self : Plane, ws : String, secs : Int64) -> Unit {
+  let kept = match self.hub.sched.kept.get(ws) { Some(k) => k; None => return }
+  if kept.refused || kept.put == kept.mark() || !self.hub.machine.welcomed || !self.hub.announced.contains(ws) { return }
+  match self.client.store.membership(ws,secs.to_double()) { Some(m) if m.rig.is_none() => (); _ => return }
+  let deadline = clock_monotonic_us() / 1000L + HUB_REQUEST_MS
+  match self.hub_state_put_tracked(ws,HUB_SCHED_KIND,self.client.key.id,decoded(kept.value),deadline,0L,HubPutConfirm::NoConfirm) {
+    Some(_) => kept.put = kept.mark()
+    None => kept.wait()
+  }
+}
+
+// Put again after its backoff, counted from the plane's next round: twice as long each time up to
+// `HUB_SCHED_RETRY_MOST_MS`.
+fn HubSchedKept::wait(self : HubSchedKept) -> Unit {
+  self.again_ms = if self.again_ms == 0L { HUB_SCHED_RETRY_MS } else { hub_smaller64(self.again_ms * 2L,HUB_SCHED_RETRY_MOST_MS) }
+  self.again_at = -1L
+}
+
+// The workspace whose record of this station's `key` (`<workspace>\n<kind>\n<key>`) names, where it is one.
+fn Plane::hub_sched_of(self : Plane, key : String) -> Option[HubSchedKept] {
+  let tail = "\n" + HUB_SCHED_KIND + "\n" + self.client.key.id
+  if !key.ends_with(tail) { return None }
+  self.hub.sched.kept.get(key.slice(0,key.length() - tail.length()))
+}
+
+// The hub took the put of `key`: nothing of it waits.
+fn Plane::hub_sched_put_done(self : Plane, key : String) -> Unit {
+  match self.hub_sched_of(key) { Some(k) => { k.again_at = 0L; k.again_ms = 0L }; None => () }
+}
+
+// The hub refused or did not answer the put of `key` (`code`: the hub's, or "timeout", or "closed" for a connection
+// gone, whose next welcome puts it anyway): where it was this station's policy record it counts as not put. One the
+// hub did not answer, lost to another write or could not take for now (Monoid Hub says a write that failed as
+// `error`) is put again after a backoff; any other refusal stands for this connection (a hub from before, which knows
+// no such kind, says `invalid` each time).
+fn Plane::hub_sched_put_failed(self : Plane, key : String, code : String) -> Unit {
+  let k = match self.hub_sched_of(key) { Some(k) => k; None => return }
+  k.put = ""
+  if code == "closed" { return }
+  if code == "timeout" || code == "error" || code == "cas_mismatch" || code == "busy" || code == "unavailable" || code == "rate_limited" || code == "internal" { k.wait() } else { k.refused = true }
+}
+
+// Station `from`'s own record in `ws` as the hub said it (a state event or a sync's item, its sender admitted by
+// `hub_take_state`): let go where it says nothing newer than what stands here, else handed on.
+fn Plane::hub_take_sched(self : Plane, ws : String, from : String, value : base_codec::Json, now : Int64) -> Unit {
+  let s = self.hub.sched
+  let epoch = hub_number(value,"epoch")
+  if epoch < 1L || s.settled(ws,epoch,hub_text(value,"policyHash")) { return }
+  let key = ws + "\n" + from
+  if s.heard.length() >= HUB_SCHED_HEARD_MOST && !s.heard.contains(key) { return }
+  s.heard.set(key,value)
+  self.hub_sched_hand(now)
+}
+
+// Each record heard and not handed on yet given to the part serving `sched.policy` as a request of the station that
+// wrote it (its answer goes nowhere: the token is no exchange's). One its queue has no room for, or heard before that
+// part registered, waits and is handed again after a backoff.
+fn Plane::hub_sched_hand(self : Plane, now : Int64) -> Unit {
+  let s = self.hub.sched
+  let mut left = false
+  for key in s.heard.keys() {
+    let value = match s.heard.get(key) { Some(v) => v; None => continue }
+    let at = key.index_of("\n")
+    let ws = key.slice(0,at)
+    let from = key.slice(at + 1,key.length())
+    if s.settled(ws,hub_number(value,"epoch"),hub_text(value,"policyHash")) { let _ = s.heard.remove(key); continue }
+    let request = base_codec::json_obj([
+      ("method",base_codec::json_str("sched.policy")),("workspace",base_codec::json_str(ws)),
+      ("epoch",base_codec::json_get(value,"epoch").unwrap_or(base_codec::json_null())),
+      ("policyHash",base_codec::json_get(value,"policyHash").unwrap_or(base_codec::json_null())),
+      ("policy",base_codec::json_get(value,"policy").unwrap_or(base_codec::json_null())),
+    ])
+    self.serial -= 1L
+    let ask = PeerRequest::{
+      workspace:ws,peer:from,request:base_codec::json_stringify(request),raw:None,spool:None,
+      allow_rig:false,bootstrap_peer:false,outside:false,token:self.serial,inbox:self.inbox,cancelled:AtomicInt::new(0),
+    }
+    match dispatch_peer_request(self.net.sinks,"sched.policy",move ask) {
+      Queued | Closed => { let _ = s.heard.remove(key) }
+      Busy | Unsupported => left = true
+    }
+  }
+  if left {
+    s.retry_ms = if s.retry_ms == 0L { HUB_SCHED_RETRY_MS } else { hub_smaller64(s.retry_ms * 2L,HUB_SCHED_RETRY_MOST_MS) }
+    s.retry_at = now + s.retry_ms
+  } else {
+    s.retry_ms = 0L
+    s.retry_at = 0L
+  }
+}
+
+// The plane's round: what the sessions actor said since the last one taken in, the puts whose backoff is over put
+// again, the records heard and not handed on yet handed again.
+fn Plane::hub_sched_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  self.hub_sched_read(secs)
+  let s = self.hub.sched
+  for ws in s.kept.keys() {
+    let k = s.kept[ws]
+    if k.again_at == -1L { k.again_at = now + k.again_ms } else if k.again_at != 0L && now >= k.again_at {
+      k.again_at = 0L
+      self.hub_publish_sched(ws,secs)
+    }
+  }
+  if s.retry_at != 0L && now >= s.retry_at { self.hub_sched_hand(now) }
+}

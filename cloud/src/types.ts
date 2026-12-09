@@ -42,7 +42,9 @@ export interface StationMembershipItem {
 /** Every workspace a shared station of this workspace belongs to, home first. Single-workspace stations are omitted. */
 export interface StationMembershipsEntry { id: string; workspaces: StationMembershipItem[] }
 /** rev: the version of what the view says alike to every member (directory.ts `#told`), once a change was told so. */
-export interface WorkspaceView { rev?: number; id: string; name: string; emoji?: string; icon?: string; role: Role; created_at: number; members: MemberView[]; stations: StationView[]; /** Absent with none (and from a cloud before them). */ rigs?: RigView[]; /** Manager-only, computed live on GET alone (never in mutation responses or pushed events): workspaces each shared station/rig in this workspace belongs to, with each workspace's owners. */ station_memberships?: StationMembershipsEntry[]; invitations: InvitationView[]; added: AddedView[]; relays?: string[]; ways_off?: string[]; /** Every way, on or off (setWay). */ ways?: WayView[]; lock?: LockHead | null; /** In security mode now: a lock not turned off. */ locked?: true; lock_requests?: number }
+export interface WorkspaceL4es { url: string; org_id: number; org_name: string; token_prefix: string; updated_at: number }
+
+export interface WorkspaceView { l4es?: WorkspaceL4es; rev?: number; id: string; name: string; emoji?: string; icon?: string; role: Role; created_at: number; members: MemberView[]; stations: StationView[]; /** Absent with none (and from a cloud before them). */ rigs?: RigView[]; /** Manager-only, computed live on GET alone (never in mutation responses or pushed events): workspaces each shared station/rig in this workspace belongs to, with each workspace's owners. */ station_memberships?: StationMembershipsEntry[]; invitations: InvitationView[]; added: AddedView[]; relays?: string[]; ways_off?: string[]; /** Every way, on or off (setWay). */ ways?: WayView[]; lock?: LockHead | null; /** In security mode now: a lock not turned off. */ locked?: true; lock_requests?: number }
 
 /** How far the workspace's lock goes as the cloud keeps it: null, none. */
 export interface LockHead { seq: number; hash: string; genesis: string }
@@ -77,7 +79,7 @@ export type AccountEvent =
   | { type: "feedback"; workspace: string };
 
 /** The operator's console's lists (AccountEvent `admin`). */
-export type AdminList = "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys" | "hub" | "hub/load";
+export type AdminList = "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys" | "hub" | "hub/load" | "client-metrics";
 
 /** How Monoid Hub rollout is controlled from the admin console. */
 export type AdminHubMode = "off" | "allowlist" | "all";
@@ -96,30 +98,31 @@ export interface AdminHubConfig {
   mode: AdminHubMode;
   key_id: string;
   public_key: string;
-  keys_url: string;
+  cloud_url: string;
   prev_key_id: string | null;
   prev_expires_at: number | null;
   enabled_workspaces: number;
   updated_at: number;
   updated_by: string;
-  report_url: string;
-  report_token_configured: boolean;
-  report_token_prefix: string | null;
-  report_token_at: number | null;
 }
 
-export interface AdminHubReportToken {
-  report_token: string;
-  report_token_prefix: string;
-  report_token_at: number;
-  report_url: string;
-}
+/** Orthogonal least-privilege scopes for Admin API keys (`sfa_`). */
+export type AdminKeyScope =
+  | "read"
+  | "feedback"
+  | "users"
+  | "users:block"
+  | "workspaces:provision"
+  | "workspaces:admin"
+  | "infra"
+  | "*";
 
 /** An Admin API key listed in the console (never includes the secret or its hash). Times in seconds. */
 export interface AdminKeyView {
   id: string;
   name: string;
   prefix: string;
+  scopes: AdminKeyScope[];
   created_by: string;
   created_by_email: string;
   created_at: number;
@@ -171,9 +174,9 @@ export type StationEvent =
 
 /**
  * How someone got in: the admin, a code, the admin's say (`granted`), an invitation, a member from before codes existed,
- * or creating a workspace on the free plan.
+ * creating a workspace on the free plan, or three referrals counted (`referral`, the standard plan).
  */
-export type Admission = "admin" | "code" | "granted" | "invitation" | "early" | "free";
+export type Admission = "admin" | "code" | "granted" | "invitation" | "early" | "free" | "referral";
 /** Which plan an account, or a workspace (its creator's), is on (directory.ts PLANS). */
 export type PlanName = "free" | "standard" | "admin";
 export interface AdminUser extends UserView {
@@ -185,7 +188,7 @@ export interface AdminUser extends UserView {
   workspaces: { id: string; name: string; role: Role }[];
   /** Let into the test channel (app.youdid.wtf). Missing from a cloud from before it. */
   beta?: boolean;
-  /** Whether they are on the standard plan (create up to 5 workspaces of 6 people); `creator`: kept it by having made one (before the free plan). Missing from a cloud from before. */
+  /** Whether they are on the standard plan (create up to 5 workspaces of 5 people); `creator`: kept it by having made one (before the free plan). Missing from a cloud from before. */
   may_create?: boolean;
   /** may_create as a plan. Missing from a cloud from before; creator is false from the free plan on. */
   plan?: PlanName;
@@ -227,6 +230,7 @@ export interface AdminWorkspace {
   rigs?: RigView[];
   /** Whether this workspace is on the Monoid Hub allowlist (admin console). */
   hub_enabled?: boolean;
+  l4es?: WorkspaceL4es;
 }
 /** What a bug report is about (feedback.ts). */
 export type FeedbackArea = "station" | "web" | "android" | "desktop" | "slack" | "cloud" | "unknown";

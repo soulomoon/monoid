@@ -1,0 +1,663 @@
+// Production health.json builder, event-loop lag sampler, and off-supervise outbound authenticated
+// peer `describe` probe worker (`station/src/main.ts` `sayHealth` / `runPeerProbe` + `station/src/ops/health.ts`).
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "station_ops"
+import "station_sys"
+
+// Bounded retry interval when an outbound peer probe was refused solely by local background
+// transport saturation (`PEER_TRANSPORT_BUSY`): prevents waiting the full 5m heartbeat before
+// recovering `peerProbe` once background startup/reconnect sync slots drain.
+let PEER_PROBE_BUSY_RETRY_MS : Int64 = 2000L
+
+struct HealthMonitor {
+  loop_lag : Mutex[station_ops::LoopLagHistogram]
+  last_loop_lag : Mutex[Option[station_ops::LoopLag]]
+  last_peer_probe : Mutex[Option[station_ops::PeerProbe]]
+  probe_cursor : AtomicInt
+  last_probe_at : Mutex[Int64]
+  busy_retry_at : Mutex[Int64]
+  probe_in_flight : AtomicInt
+  probe_seq : AtomicInt
+}
+
+fn HealthMonitor::new() -> HealthMonitor {
+  HealthMonitor::{
+    loop_lag: Mutex::new(station_ops::LoopLagHistogram::new()),
+    last_loop_lag: Mutex::new(None),
+    last_peer_probe: Mutex::new(None),
+    probe_cursor: AtomicInt::new(0),
+    last_probe_at: Mutex::new(0L),
+    busy_retry_at: Mutex::new(0L),
+    probe_in_flight: AtomicInt::new(0),
+    probe_seq: AtomicInt::new(1),
+  }
+}
+
+fn HealthMonitor::record_loop_lag(self : HealthMonitor, excess_ms : Int64) -> Unit {
+  let h = self.loop_lag.lock()
+  h.record(excess_ms)
+  self.loop_lag.unlock()
+}
+
+fn HealthMonitor::rotate_loop_lag(self : HealthMonitor, window_ms : Int64) -> station_ops::LoopLag {
+  let h = self.loop_lag.lock()
+  let snap = h.snapshot(window_ms)
+  h.reset()
+  self.loop_lag.unlock()
+  let _ = self.last_loop_lag.lock()
+  self.last_loop_lag.set(Some(snap))
+  self.last_loop_lag.unlock()
+  snap
+}
+
+fn HealthMonitor::current_loop_lag(self : HealthMonitor) -> Option[station_ops::LoopLag] {
+  let v = self.last_loop_lag.lock()
+  self.last_loop_lag.unlock()
+  v
+}
+
+fn HealthMonitor::current_peer_probe(self : HealthMonitor) -> Option[station_ops::PeerProbe] {
+  let v = self.last_peer_probe.lock()
+  self.last_peer_probe.unlock()
+  v
+}
+
+fn HealthMonitor::set_peer_probe(self : HealthMonitor, p : station_ops::PeerProbe) -> Unit {
+  let _ = self.last_peer_probe.lock()
+  self.last_peer_probe.set(Some(p))
+  self.last_peer_probe.unlock()
+}
+
+/// Reads `<data>/replica/formerly.json` (station IDs retired into this station) so outbound peer
+/// probes never dial aliases that route back to self (`peers.cameHere` in `station/src/main.ts`).
+fn formerly_aliases_of(data : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  match station_sys::read_file_strict(data + "/replica/formerly.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(Arr(items)) => {
+        for item in items {
+          match item {
+            Str(s) if s != "" => out.set(s, true)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+/// Parses `<data>/mesh/cloud.json` and `PlaneInbox::sample_peer_rtts()` into home-workspace
+/// `ProbeTarget` candidates (matching `station/src/main.ts` `runPeerProbe`).
+fn build_probe_candidates_from_cloud(
+  cloud_raw : String,
+  live_rtts : Array[(String, Double)],
+) -> (String, Array[station_ops::ProbeTarget]) {
+  let live_ids : Map[String, Bool] = Map::new()
+  for pair in live_rtts {
+    if pair.0 != "" { live_ids.set(pair.0, true) }
+  }
+  let cloud = match base_codec::json_parse(cloud_raw) {
+    Ok(j) => j
+    Err(_) => return ("", [])
+  }
+  let self_id = match base_codec::json_get(cloud, "station") { Some(Str(s)) => s; _ => "" }
+  let home_ws = match base_codec::json_get(cloud, "workspace") { Some(Str(s)) => s; _ => "" }
+  let out : Array[station_ops::ProbeTarget] = []
+  if home_ws != "" {
+    match base_codec::json_get(cloud, "peers") {
+      Some(Arr(ps)) => {
+        for p in ps {
+          let pid = match base_codec::json_get(p, "id") { Some(Str(s)) => s; _ => "" }
+          if pid == "" { continue }
+          let online : Option[Bool] = match base_codec::json_get(p, "online") {
+            Some(Bool(b)) => Some(b)
+            _ => None
+          }
+          out.push(station_ops::ProbeTarget::{
+            id: pid,
+            workspace: home_ws,
+            home: true,
+            online: online,
+            live: live_ids.contains(pid),
+          })
+        }
+      }
+      _ => ()
+    }
+  }
+  match base_codec::json_get(cloud, "joined") {
+    Some(Arr(js)) => {
+      for j in js {
+        let jws = match base_codec::json_get(j, "workspace") { Some(Str(s)) => s; _ => "" }
+        if jws == "" { continue }
+        match base_codec::json_get(j, "peers") {
+          Some(Arr(ps)) => {
+            for p in ps {
+              let pid = match base_codec::json_get(p, "id") { Some(Str(s)) => s; _ => "" }
+              if pid == "" { continue }
+              let online : Option[Bool] = match base_codec::json_get(p, "online") {
+                Some(Bool(b)) => Some(b)
+                _ => None
+              }
+              out.push(station_ops::ProbeTarget::{
+                id: pid,
+                workspace: jws,
+                home: false,
+                online: online,
+                live: live_ids.contains(pid),
+              })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  (self_id, out)
+}
+
+struct ProbeTransport {
+  on_mesh : () -> Bool
+  sample_peer_rtts : () -> Array[(String, Double)]
+  ask_describe : (String, String, host_mesh::ReplyQueue, Int64) -> Bool
+}
+
+fn probe_transport_of(plane : host_mesh::PlaneInbox) -> ProbeTransport {
+  ProbeTransport::{
+    on_mesh: fn() -> Bool { plane.on_mesh() },
+    sample_peer_rtts: fn() -> Array[(String, Double)] { plane.sample_peer_rtts() },
+    ask_describe: fn(ws : String, peer_id : String, queue : host_mesh::ReplyQueue, token : Int64) -> Bool {
+      let req = base_codec::json_obj([
+        ("method", base_codec::json_str("describe")),
+        ("workspace", base_codec::json_str(ws)),
+      ])
+      plane.try_ask_to(Some(ws), peer_id, req, None, host_mesh::Reply::{ queue: queue, token: token, wake: 0L })
+    },
+  }
+}
+
+fn wait_probe_reply(
+  stop : host_runtime::CancelToken,
+  queue : host_mesh::ReplyQueue,
+  token : Int64,
+  now_ms : () -> Int64,
+  deadline_ms : Int64,
+) -> Result[Unit, String] {
+  while true {
+    if host_runtime::cancelled(stop) { return Err("station stopping") }
+    let rem = deadline_ms - now_ms()
+    if rem <= 0L { return Err("peer describe timed out") }
+    let slice = if rem > 50L { 50L } else { rem }
+    // timer: bounded wait slice on probe worker thread so cancellation exits promptly while preserving exact RTT
+    match queue.recv_timeout(slice) {
+      Ok(Some(rep)) if rep.token == token => return match rep.result { Ok(_) => Ok(()); Err(e) => Err(e) }
+      Ok(Some(_)) => continue
+      Ok(None) => return Err("station mesh stopped")
+      Err(_) => ()
+    }
+  }
+  Err("peer describe timed out")
+}
+
+/// Executes one outbound peer `describe` probe round on the dedicated probe worker thread.
+/// Excludes `<data>/replica/formerly.json` aliases via `came_here`, respects `PEER_PROBE_MIN_INTERVAL_MS`
+/// cooldown (bypassed on initial attach), rotates `probe_cursor`, measures true RTT immediately on reply,
+/// and falls back to the 2nd target on error/timeout.
+fn run_live_peer_probe_once(
+  data : String,
+  transport : ProbeTransport,
+  stop : host_runtime::CancelToken,
+  monitor : HealthMonitor,
+  now_ms : () -> Int64,
+  is_attach : Bool,
+) -> Option[station_ops::PeerProbe] {
+  if !(transport.on_mesh)() || host_runtime::cancelled(stop) { return None }
+  if monitor.probe_in_flight.fetch_add(1) != 0 {
+    let _ = monitor.probe_in_flight.fetch_add(-1)
+    return None
+  }
+  let now = now_ms()
+  let prev = monitor.last_probe_at_ms()
+  let skip_cooldown = is_attach && prev == 0L
+  if !skip_cooldown && prev > 0L && now - prev < station_ops::PEER_PROBE_MIN_INTERVAL_MS {
+    monitor.probe_in_flight.store(0)
+    return None
+  }
+  monitor.set_busy_retry_at(0L)
+  // All disk reads (`cloud.json`, `formerly.json`) and RTT sampling run strictly outside any monitor lock
+  // so slow disk/mesh I/O can NEVER block the launcher heartbeat (`last_probe_at_ms()`).
+  let raw = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => b.to_string()
+    Err(_) => {
+      monitor.probe_in_flight.store(0)
+      return None
+    }
+  }
+  let (self_id, candidates) = build_probe_candidates_from_cloud(raw, (transport.sample_peer_rtts)())
+  if self_id == "" || candidates.length() == 0 {
+    monitor.probe_in_flight.store(0)
+    return None
+  }
+  let aliases = formerly_aliases_of(data)
+  let came_here = Some(fn(id : String, _ws : String) -> Bool { aliases.contains(id) })
+  let cursor = monitor.probe_cursor.load()
+  let (targets, total) = station_ops::pick_probe_targets(candidates, self_id, cursor, limit=2, came_here=came_here)
+  let _ = monitor.last_probe_at.lock()
+  monitor.last_probe_at.set(now)
+  monitor.last_probe_at.unlock()
+  if targets.length() == 0 || total <= 0 {
+    monitor.probe_in_flight.store(0)
+    return None
+  }
+  monitor.probe_cursor.store((cursor + 1) % total)
+  let queue = host_mesh::ReplyQueue::new(4)
+  let mut last_err = "peer describe failed"
+  let mut last_peer = targets[0].id
+  let mut all_busy = true
+  for target in targets {
+    if host_runtime::cancelled(stop) {
+      queue.close()
+      monitor.probe_in_flight.store(0)
+      return None
+    }
+    let tok = monitor.probe_seq.fetch_add(1).to_int64()
+    let t0 = now_ms()
+    if !(transport.ask_describe)(target.workspace, target.id, queue, tok) {
+      all_busy = false
+      last_peer = target.id
+      last_err = "station mesh stopped"
+      continue
+    }
+    match wait_probe_reply(stop, queue, tok, now_ms, t0 + station_ops::PEER_PROBE_TIMEOUT_MS) {
+      Ok(_) => {
+        let done_at = now_ms()
+        let rtt = if done_at > t0 { done_at - t0 } else { 0L }
+        let res = station_ops::PeerProbe::{
+          ok: true,
+          checked_at: done_at,
+          peer: Some(target.id),
+          rtt_ms: Some(rtt),
+          error: None,
+        }
+        queue.close()
+        monitor.set_peer_probe(res)
+        monitor.probe_in_flight.store(0)
+        return Some(res)
+      }
+      Err(err) => {
+        if err != host_mesh::PEER_TRANSPORT_BUSY {
+          all_busy = false
+          last_peer = target.id
+          last_err = err
+        } else if all_busy {
+          last_peer = target.id
+          last_err = err
+        }
+      }
+    }
+  }
+  if all_busy {
+    // Local background peer budget was saturated (e.g. startup/reconnect sync burst); do not mark
+    // the mesh unreachable or consume the cooldown window for a pre-dial local busy refusal, and
+    // arm a bounded retry so the heartbeat scheduler re-probes promptly once slots drain instead
+    // of waiting the full 5m cadence.
+    let _ = monitor.last_probe_at.lock()
+    monitor.last_probe_at.set(prev)
+    monitor.last_probe_at.unlock()
+    monitor.set_busy_retry_at(now_ms() + PEER_PROBE_BUSY_RETRY_MS)
+    queue.close()
+    monitor.probe_in_flight.store(0)
+    return None
+  }
+  let fail = station_ops::PeerProbe::{
+    ok: false,
+    checked_at: now_ms(),
+    peer: Some(last_peer),
+    rtt_ms: None,
+    error: Some(last_err),
+  }
+  queue.close()
+  monitor.set_peer_probe(fail)
+  monitor.probe_in_flight.store(0)
+  Some(fail)
+}
+
+/// Non-blocking trigger from `supervise_with`: enqueues a probe signal on a 1-slot `Mailbox::try_send`.
+/// Returns `false` immediately without blocking when the probe worker is busy (e.g. mesh inbox full) or stopped.
+fn trigger_peer_probe_nonblocking(probe_box : host_runtime::Mailbox[Bool], is_attach : Bool) -> Bool {
+  probe_box.try_send(is_attach)
+}
+
+/// Dedicated off-supervise worker thread that drains `probe_box` and runs `run_live_peer_probe_once`.
+fn run_peer_probe_worker(
+  w : World,
+  data : String,
+  plane : host_mesh::PlaneInbox,
+  stop : host_runtime::CancelToken,
+  monitor : HealthMonitor,
+  probe_box : host_runtime::Mailbox[Bool],
+) -> Unit {
+  let transport = probe_transport_of(plane)
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let r = match opened {
+    Ok(rx) => rx
+    Err(_) => return
+  }
+  if !r.add(w, probe_box.fd, 1, net::EV_READ) {
+    r.close(w)
+    return
+  }
+  while !host_runtime::cancelled(stop) {
+    match probe_box.receive() {
+      Some(is_attach) => {
+        let _ = run_live_peer_probe_once(data, transport, stop, monitor, fn() -> Int64 { clock_now_ms(w) }, is_attach)
+      }
+      None => {
+        if r.wait(w, -1).is_err() || host_runtime::cancelled(stop) { break }
+      }
+    }
+  }
+  r.close(w)
+}
+
+fn HealthMonitor::last_probe_at_ms(self : HealthMonitor) -> Int64 {
+  let ts = self.last_probe_at.lock()
+  self.last_probe_at.unlock()
+  ts
+}
+
+fn HealthMonitor::busy_retry_at_ms(self : HealthMonitor) -> Int64 {
+  let ts = self.busy_retry_at.lock()
+  self.busy_retry_at.unlock()
+  ts
+}
+
+fn HealthMonitor::set_busy_retry_at(self : HealthMonitor, ts : Int64) -> Unit {
+  let _ = self.busy_retry_at.lock()
+  self.busy_retry_at.set(ts)
+  self.busy_retry_at.unlock()
+}
+
+/// Decides whether `supervise_with` should enqueue a non-blocking peer probe on this heartbeat.
+/// Matches Node `station/src/main.ts:511-516`: triggers immediately on initial attach or reconnect,
+/// preserves `pending_reprobe` across the 15s `PEER_PROBE_MIN_INTERVAL_MS` cooldown so a reconnect
+/// during cooldown fires as soon as cooldown expires (never delayed 5m), retries local busy refusals
+/// after `PEER_PROBE_BUSY_RETRY_MS`, and otherwise probes every 5m.
+fn should_trigger_peer_probe(
+  on_mesh : Bool,
+  last_on_mesh : Bool,
+  pending_reprobe : Bool,
+  now_ms : Int64,
+  last_probe_ms : Int64,
+  next_probe_ms : Int64,
+  probe_in_flight : Bool,
+  busy_retry_ms : Int64 = 0L,
+) -> (Bool, Bool, Bool, Int64) {
+  if !on_mesh { return (false, false, false, next_probe_ms) }
+  let want = pending_reprobe || !last_on_mesh
+  if probe_in_flight { return (false, false, want, next_probe_ms) }
+  let initial_attach = next_probe_ms == 0L
+  if want {
+    if !initial_attach && last_probe_ms > 0L && now_ms - last_probe_ms < station_ops::PEER_PROBE_MIN_INTERVAL_MS {
+      return (false, false, true, next_probe_ms)
+    }
+    return (true, initial_attach, false, now_ms + station_ops::PEER_PROBE_HEARTBEAT_MS)
+  }
+  if busy_retry_ms > 0L && now_ms >= busy_retry_ms {
+    if last_probe_ms > 0L && now_ms - last_probe_ms < station_ops::PEER_PROBE_MIN_INTERVAL_MS {
+      return (false, false, true, next_probe_ms)
+    }
+    return (true, last_probe_ms == 0L, false, now_ms + station_ops::PEER_PROBE_HEARTBEAT_MS)
+  }
+  if now_ms >= next_probe_ms {
+    return (true, false, false, now_ms + station_ops::PEER_PROBE_HEARTBEAT_MS)
+  }
+  (false, false, false, next_probe_ms)
+}
+
+/// Production heartbeat scheduling step invoked directly by `supervise_with` in `lifecycle.pion`.
+fn advance_peer_probe_heartbeat(
+  on_mesh : Bool,
+  last_on_mesh : Bool,
+  pending_reprobe : Bool,
+  now_ms : Int64,
+  monitor : HealthMonitor,
+  next_probe_ms : Int64,
+) -> (Bool, Bool, Bool, Int64) {
+  if !on_mesh {
+    monitor.set_busy_retry_at(0L)
+    return (false, false, false, next_probe_ms)
+  }
+  should_trigger_peer_probe(
+    on_mesh,
+    last_on_mesh,
+    pending_reprobe,
+    now_ms,
+    monitor.last_probe_at_ms(),
+    next_probe_ms,
+    monitor.probe_in_flight.load() != 0,
+    busy_retry_ms=monitor.busy_retry_at_ms(),
+  )
+}
+
+/// Runs one periodic heartbeat tick of `supervise_with` while measuring BOTH schedule overdue lag
+/// AND active loop-work stalls (so a 200ms stall inside `do_work` is recorded in `loopLag.maxMs`
+/// instead of being masked by resetting `next_heartbeat = after_work + 1s`).
+fn supervise_heartbeat_tick_at(
+  now_us : () -> Int64,
+  next_heartbeat : Int64,
+  lag_window_start : Int64,
+  monitor : HealthMonitor,
+  do_work : () -> Result[Unit, String],
+) -> Result[(Int64, Int64), String] {
+  let start_us = now_us()
+  let overdue_ms = if start_us > next_heartbeat { (start_us - next_heartbeat) / 1000L } else { 0L }
+  do_work()?
+  let end_us = now_us()
+  let work_ms = if end_us > start_us { (end_us - start_us) / 1000L } else { 0L }
+  let sample_ms = if work_ms > overdue_ms { work_ms } else { overdue_ms }
+  monitor.record_loop_lag(sample_ms)
+  let mut next_win = lag_window_start
+  let lag_win_ms = (end_us - lag_window_start) / 1000L
+  if lag_win_ms >= 10000L {
+    let _ = monitor.rotate_loop_lag(lag_win_ms)
+    next_win = end_us
+  }
+  let mut next_hb = next_heartbeat + 1000000L
+  if next_hb < end_us {
+    next_hb = end_us
+  }
+  Ok((next_hb, next_win))
+}
+
+/// Runs one full supervise loop iteration without starving ready signals/launcher frames after slow heartbeats
+/// (polls with `wait_ms = 0` whenever a heartbeat ran) and records event-handling stalls into `loopLag`.
+fn supervise_step_at[E](
+  now_us : () -> Int64,
+  next_heartbeat : Int64,
+  lag_window_start : Int64,
+  carried_left_us : Int64,
+  monitor : HealthMonitor,
+  do_heartbeat : () -> Result[Bool, String],
+  poll_events : (Int) -> Result[Array[E], String],
+  handle_events : (Array[E]) -> Result[Bool, String],
+) -> Result[(Bool, Int64, Int64), String] {
+  let mut cur_hb = next_heartbeat
+  let mut cur_win = lag_window_start
+  let t0 = now_us()
+  let left = cur_hb - t0
+  let mut ran_hb = false
+  if left <= 0L {
+    ran_hb = true
+    let keep_going : Array[Bool] = [true]
+    let (next_hb, next_win) = supervise_heartbeat_tick_at(
+      now_us,
+      cur_hb,
+      cur_win,
+      monitor,
+      fn() -> Result[Unit, String] {
+        keep_going[0] = do_heartbeat()?
+        Ok(())
+      },
+    )?
+    cur_hb = next_hb
+    cur_win = next_win
+    if !keep_going[0] {
+      return Ok((false, cur_hb, cur_win))
+    }
+  }
+  let wait_ms = if ran_hb {
+    0
+  } else {
+    let wait_us = if carried_left_us > 0L && carried_left_us < left { carried_left_us } else { left }
+    ((wait_us + 999L) / 1000L).to_int()
+  }
+  let evs = poll_events(wait_ms)?
+  if evs.length() > 0 {
+    let ev_start = now_us()
+    let cont = handle_events(evs)?
+    let ev_end = now_us()
+    let ev_ms = if ev_end > ev_start { (ev_end - ev_start) / 1000L } else { 0L }
+    if ev_ms > 0L {
+      monitor.record_loop_lag(ev_ms)
+      let lag_win_ms = (ev_end - cur_win) / 1000L
+      if lag_win_ms >= 10000L {
+        let _ = monitor.rotate_loop_lag(lag_win_ms)
+        cur_win = ev_end
+      }
+    }
+    return Ok((cont, cur_hb, cur_win))
+  }
+  Ok((true, cur_hb, cur_win))
+}
+
+fn format_health_json(
+  ver : String,
+  pid : String,
+  updated_at : Int64,
+  open_fds : Int,
+  rss_bytes : Int64,
+  front_env : Bool,
+  has_plane : Bool,
+  on_mesh : Bool,
+  conflict : Bool,
+  loop_lag : Option[station_ops::LoopLag],
+  peer_probe : Option[station_ops::PeerProbe],
+) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"version\":\"")
+  sb.write_string(ver)
+  sb.write_string("\",\"pid\":")
+  sb.write_string(pid)
+  sb.write_string(",\"updatedAt\":")
+  sb.write_string(updated_at.to_string())
+  sb.write_string(",\"openFds\":")
+  sb.write_string(open_fds.to_string())
+  sb.write_string(",\"rssBytes\":")
+  sb.write_string(rss_bytes.to_string())
+  if has_plane {
+    let front = if front_env { station_ops::FrontLink::Ok } else { station_ops::FrontLink::Direct }
+    let reachable = station_ops::compute_mesh_reachable(front, on_mesh, conflict, peer_probe)
+    sb.write_string(",\"front\":\"")
+    sb.write_string(station_ops::front_link_str(front))
+    sb.write_string("\",\"frontAttached\":")
+    sb.write_string(on_mesh.to_string())
+    sb.write_string(",\"meshReachable\":")
+    sb.write_string(reachable.to_string())
+    sb.write_string(",\"relayConflict\":")
+    sb.write_string(conflict.to_string())
+  } else {
+    sb.write_string(",\"relayConflict\":false")
+  }
+  match loop_lag {
+    Some(l) => {
+      sb.write_string(",\"loopLag\":{\"p50Ms\":")
+      sb.write_string(l.p50_ms.to_string())
+      sb.write_string(",\"p99Ms\":")
+      sb.write_string(l.p99_ms.to_string())
+      sb.write_string(",\"maxMs\":")
+      sb.write_string(l.max_ms.to_string())
+      sb.write_string(",\"samples\":")
+      sb.write_string(l.samples.to_string())
+      sb.write_string(",\"windowMs\":")
+      sb.write_string(l.window_ms.to_string())
+      sb.write_string("}")
+    }
+    None => ()
+  }
+  match peer_probe {
+    Some(p) => {
+      sb.write_string(",\"peerProbe\":{\"ok\":")
+      sb.write_string(p.ok.to_string())
+      sb.write_string(",\"checkedAt\":")
+      sb.write_string(p.checked_at.to_string())
+      match p.peer {
+        Some(s) if s != "" => {
+          sb.write_string(",\"peer\":")
+          sb.write_string(base_codec::json_stringify(base_codec::json_str(s)))
+        }
+        _ => ()
+      }
+      match p.rtt_ms {
+        Some(ms) if ms >= 0L => {
+          sb.write_string(",\"rttMs\":")
+          sb.write_string(ms.to_string())
+        }
+        _ => ()
+      }
+      match p.error {
+        Some(err) if err != "" => {
+          sb.write_string(",\"error\":")
+          sb.write_string(base_codec::json_stringify(base_codec::json_str(err)))
+        }
+        _ => ()
+      }
+      sb.write_string("}")
+    }
+    None => ()
+  }
+  sb.write_string("}")
+  sb.to_string()
+}
+
+fn health(
+  w : World,
+  pid : String,
+  ver : String,
+  plane : Option[host_mesh::PlaneInbox] = None,
+  monitor : Option[HealthMonitor] = None,
+) -> String {
+  let front_env = env_get(w, "STILLFAIL_MESH_FRONT").unwrap_or("") != ""
+  let (has_plane, on_mesh, conflict) = match plane {
+    Some(p) => (true, p.on_mesh(), p.has_relay_conflict())
+    None => (false, false, false)
+  }
+  let (lag, probe) = match monitor {
+    Some(m) => (m.current_loop_lag(), m.current_peer_probe())
+    None => (None, None)
+  }
+  format_health_json(
+    ver,
+    pid,
+    clock_now_ms(w),
+    host_open_fds(),
+    host_rss_bytes(),
+    front_env,
+    has_plane,
+    on_mesh,
+    conflict,
+    lag,
+    probe,
+  )
+}
+
+fn health_mesh(front : Bool, on_mesh : Bool, conflict : Bool) -> String {
+  ",\"front\":\"" + (if front { "ok" } else { "direct" }) + "\",\"frontAttached\":" + on_mesh.to_string() + ",\"meshReachable\":" + (on_mesh && !conflict).to_string() + ",\"relayConflict\":" + conflict.to_string()
+}

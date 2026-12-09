@@ -9,6 +9,8 @@ import "js_json"
 import "readops_core"
 import "readops_usage"
 import "sql_db"
+import "station_cloud"
+import "station_ops"
 import "station_store"
 import "station_sys"
 
@@ -62,9 +64,13 @@ struct IndexKeeper {
   all : Map[String, WsIndex]
   mut notify_at : Int64
   notify_gen : AtomicInt
+  stopping : AtomicInt
   // What each workspace's other stations are told of this station's reads (`Active`).
   active : Map[String, String]
   mut reads : Option[sql_db::Db]
+  busy_ms : Int
+  build_gate : Option[(Channel[Bool], Channel[Bool])]
+  build_gated : AtomicInt
 }
 
 // The indexes' directory, its own alone (stats.ts `makeDirs`: 0700 as made).
@@ -73,8 +79,12 @@ fn comma_indexes_dir(data : String) -> Unit {
   let _ = station_sys::mkdir_mode(data + "/comma-indexes", 448)
 }
 
+fn comma_index_path_u16(data : String, units : Array[Int]) -> String {
+  data + "/comma-indexes/" + bytes_hex_lower(crypto::sha256(js_json::utf16le_bytes(units))) + ".db"
+}
+
 fn comma_index_path(data : String, ws : String) -> String {
-  data + "/comma-indexes/" + bytes_hex_lower(crypto::sha256(js_json::utf16le_bytes(js_json::utf16_units(ws)))) + ".db"
+  comma_index_path_u16(data, js_json::utf16_units(ws))
 }
 
 fn cloud_of(data : String) -> base_codec::Json {
@@ -95,13 +105,13 @@ fn comma_pages_of(data : String, ws : Option[String], now_secs : Double) -> Opti
 
 fn step_err(e : builders_core::StepError) -> String { match e { Sql(x) => x.message; _ => "the outflow chat index failed" } }
 
-fn read_err(e : readops_core::ReadError) -> String { match e { App(m) => m; Refused(_, m) => m; Sql(x) => x.message } }
+fn read_err(e : readops_core::ReadError) -> String { match e { App(m) => m; Refused(_, m) => m; RefusedCoded(_, m, _) => m; Sql(x) => x.message } }
 
 fn comma_read_usage(db : sql_db::Db, client : builders_core::ShellClient, data : String, ask : base_codec::Json) -> Result[String, String] {
   let mut made = false
   while true {
-    match readops_usage::outflow_usage(db, readops_core::ReaderState::new(client, "/"), data, ask) {
-      Ok(j) => return Ok(base_codec::json_stringify(j))
+    match readops_usage::outflow_usage_json(db, readops_core::ReaderState::new(client, "/"), data, ask) {
+      Ok(s) => return Ok(s)
       Err(Sql(s)) if !made && s.message.contains("no such table: usage_span") => {
         made = true
         match station_store::install_usage_span(db) { Err(e) => return Err(e.message); Ok(_) => () }
@@ -114,27 +124,30 @@ fn comma_read_usage(db : sql_db::Db, client : builders_core::ShellClient, data :
 
 // This station's `outflowUsage` or `outflowChats` of the workspace `args.ws` names, as its reader answers it
 // (read/outflow.ts), the chat order index made first where it is not yet.
-fn comma_read_here(w : World, data : String, db : sql_db::Db, op : String, args : base_codec::Json) -> Result[String, String] {
+fn comma_read_here_at(data : String, db : sql_db::Db, op : String, args : base_codec::Json, words : host_upkeep::Words, now_ms : Int64) -> Result[String, String] {
   let client = builders_core::ShellClient::new()
   let fields = match args { Obj(fs) => fs; _ => [] }
   if op == "outflowUsage" {
     return comma_read_usage(db, client, data, base_codec::json_obj([("args", base_codec::json_obj(fields))]))
   }
   if op != "outflowChats" { return Err("no such read") }
-  let words = host_upkeep::config_lang(w, data)
   base_codec::json_obj_set(fields, "words", base_codec::json_obj([
     ("localPage", base_codec::json_str(words.tr("station.creator.localPage", []))), ("admin", base_codec::json_str(words.tr("station.author.admin", []))),
     ("untitled", base_codec::json_str(words.tr("station.chat.untitled", []))), ("directMessage", base_codec::json_str(words.tr("station.chat.directMessage", []))),
   ]))
-  let now_ms = clock_now_ms(w)
   base_codec::json_obj_set(fields, "now", base_codec::json_int64(now_ms))
   let req_ws = optional(field(prop(args, "ws"), "workspace"))
   match comma_pages_of(data, req_ws, now_ms.to_double() / 1000.0) { Some(p) => base_codec::json_obj_set(fields, "pages", p); None => () }
   let ask = base_codec::json_obj([("args", base_codec::json_obj(fields))])
   let mut made = false
   while true {
-    match readops_usage::outflow_chats(db, client, data, "/", ask) {
-      Ok(j) => return Ok(base_codec::json_stringify(j))
+    match db.read_snapshot_err(
+      readops_core::map_sql_err,
+      fn() -> Result[String, readops_core::ReadError] {
+        readops_usage::outflow_chats_json(db, client, data, "/", ask)
+      },
+    ) {
+      Ok(s) => return Ok(s)
       Err(App(m)) if !made && m == readops_usage::OUTFLOW_CHATS_PENDING => {
         // (the order of the workspace's chats made as the reader's builder makes it: `--builder outflow-chats`)
         made = true
@@ -149,6 +162,36 @@ fn comma_read_here(w : World, data : String, db : sql_db::Db, op : String, args 
     }
   }
   Err("unreachable")
+}
+
+fn comma_read_here(w : World, data : String, db : sql_db::Db, op : String, args : base_codec::Json) -> Result[String, String] {
+  comma_read_here_at(data, db, op, args, host_upkeep::config_lang(w, data), clock_now_ms(w))
+}
+
+fn comma_peer_read_here(
+  data : String,
+  db : sql_db::Db,
+  ws : String,
+  op : String,
+  args : String,
+  words : host_upkeep::Words,
+  now_ms : Int64,
+) -> Result[String, String] {
+  if ws.trim() == "" {
+    return Err("which workspace is not known")
+  }
+  let cloud = cloud_of(data)
+  let fields = match base_codec::json_parse(args) { Ok(Obj(fs)) => fs; _ => [] }
+  let lang_str = match words.lang {
+    station_ops::Lang::Zh => "zh"
+    station_ops::Lang::ZhTw => "zh-TW"
+    station_ops::Lang::En => "en"
+    station_ops::Lang::Ja => "ja"
+    station_ops::Lang::Ko => "ko"
+  }
+  base_codec::json_obj_set(fields, "lang", base_codec::json_str(lang_str))
+  base_codec::json_obj_set(fields, "ws", base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("home", base_codec::json_bool(ws == field(cloud, "workspace")))]))
+  comma_read_here_at(data, db, op, base_codec::json_obj(fields), words, now_ms)
 }
 
 // One station's usage (when `usage`) and chats of the workspace from `from` until `to` by `ask` (peer.ts `stationRows`):
@@ -188,12 +231,140 @@ fn comma_station_rows(ask : (String, base_codec::Json) -> Result[String, String]
   Ok(StationRows::{ station: station, usage: used, chats: chats })
 }
 
+let COMMA_PEER_PARALLEL : Int = 2
+
+fn comma_collect_peer_results[T](ids : Array[String], results : Map[Int, Result[T, String]]) -> (Array[T], Array[String]) {
+  let ok_rows : Array[T] = []
+  let unread : Array[String] = []
+  for i in 0..<ids.length() {
+    match results.get(i) {
+      Some(Ok(r)) => ok_rows.push(r)
+      _ => unread.push(ids[i])
+    }
+  }
+  (ok_rows, unread)
+}
+
+pub enum CommaPeerFetcher {
+  Plane(host_mesh::PlaneInbox, String, Int64, Int64, Bool)
+  Chan(Channel[(String, Channel[Option[(Option[String], String)]])])
+}
+
+pub fn comma_fetch_peers_parallel(
+  w : World,
+  peer_ids : Array[String],
+  fetcher : CommaPeerFetcher,
+) -> (Array[StationRows], Array[String]) {
+  if peer_ids.length() == 0 { return ([], []) }
+  let work : Channel[(Int, String)] = Channel::new(peer_ids.length())
+  for i in 0..<peer_ids.length() { let _ = work.send((i, peer_ids[i])) }
+  work.close()
+  let done : Channel[(Int, Option[(Option[String], String)])] = Channel::new(peer_ids.length())
+  let workers = if peer_ids.length() < COMMA_PEER_PARALLEL { peer_ids.length() } else { COMMA_PEER_PARALLEL }
+  scope(w, fn(ps : Scope) -> Unit {
+    for _ in 0..<workers {
+      spawn(ps, fn() -> Unit {
+        while true {
+          let item = match work.recv() { Some(v) => v; None => break }
+          let idx = item.0
+          let id = item.1
+          let encoded = match fetcher {
+            Plane(p, ws, from, now, usage) => {
+              let there = fn(op : String, args : base_codec::Json) -> Result[String, String] {
+                let req = base_codec::json_obj([("method", base_codec::json_str("outflow.read")), ("workspace", base_codec::json_str(ws)), ("op", base_codec::json_str(op)), ("args", args), ("whole", base_codec::json_bool(true))])
+                match p.ask(Some(ws), id, req, None) { Ok(a) => Ok(match a.raw { Some(t) => t; None => a.result }); Err(e) => Err(e) }
+              }
+              match comma_station_rows(there, Some(id), from, now, usage) {
+                Ok(r) => {
+                  let u_str = match r.usage { Some(u) => Some(base_codec::json_stringify(u)); None => None }
+                  Some((u_str, base_codec::json_stringify(base_codec::json_arr(r.chats))))
+                }
+                Err(_) => None
+              }
+            }
+            Chan(req_ch) => {
+              let rep : Channel[Option[(Option[String], String)]] = Channel::new(1)
+              if req_ch.send((id, rep)) { rep.recv().unwrap_or(None) } else { None }
+            }
+          }
+          let _ = done.send((idx, encoded))
+        }
+      })
+    }
+  })
+  done.close()
+  let results : Map[Int, Result[StationRows, String]] = Map::new()
+  while true {
+    let item = match done.recv() { Some(v) => v; None => break }
+    let idx = item.0
+    match item.1 {
+      Some((u_opt, chats_raw)) => {
+        let u_val = match u_opt {
+          Some(us) => match base_codec::json_parse(us) { Ok(j) => Some(j); Err(_) => None }
+          None => None
+        }
+        let chats_val = match base_codec::json_parse(chats_raw) {
+          Ok(Arr(cs)) => cs
+          _ => []
+        }
+        results.set(idx, Ok(StationRows::{ station: Some(peer_ids[idx]), usage: u_val, chats: chats_val }))
+      }
+      None => results.set(idx, Err("unread"))
+    }
+  }
+  comma_collect_peer_results(peer_ids, results)
+}
+
+fn comma_build_scope_still_valid(data : String, initial_home : String, stopping : AtomicInt) -> Bool {
+  if stopping.load() != 0 { return false }
+  field(cloud_of(data), "workspace") == initial_home
+}
+
+fn comma_build_scope_still_valid_ver(
+  data : String,
+  initial_home : String,
+  initial_ver : Int64,
+  stopping : AtomicInt,
+) -> Bool {
+  if stopping.load() != 0 { return false }
+  field(cloud_of(data), "workspace") == initial_home && station_cloud::home_workspace_gen(data) == initial_ver
+}
+
+fn comma_apply_rows(
+  idb : sql_db::Db,
+  stations : Array[StationRows],
+  unread : Array[String],
+  from_day : String,
+  usage : Bool,
+  valid : () -> Bool = fn() -> Bool { true },
+  yield_step : () -> Unit = fn() -> Unit { () },
+  sleep_retry : (Int64) -> Unit = fn(_ms : Int64) -> Unit { () },
+) -> Result[(Int, Int), String] {
+  let stats_rows : Array[(String, String, String)] = []
+  let task_rows : Array[(String, String, String)] = []
+  for s in stations {
+    for r in comma_stats_rows_of(s, from_day) { stats_rows.push(r) }
+    for r in comma_task_rows_of(s) { task_rows.push(r) }
+  }
+  let stats = RevIndex::open(idb, "stats_index")?
+  let tasks = RevIndex::open(idb, "task_index")?
+  match comma_prepare_and_apply_stats(idb, stats, tasks, stats_rows, task_rows, unread, from_day, usage, valid, yield_step, sleep_retry)? {
+    Some(v) => Ok(v)
+    None => Ok((0, 0))
+  }
+}
+
 // A build of workspace `ws` (`CommaStats.build` + `#apply`): this station's rows and those of each other station that
-// answers, written where they changed; (stations unread, Stats rows changed, Task rows changed).
-fn comma_build(w : World, data : String, plane : Option[host_mesh::PlaneInbox], ws : String, usage : Bool, now : Int64) -> Result[(Int, Int, Int), String] {
+// answers, read with bounded-2 parallelism while preserving roster order; (stations unread, Stats rows changed, Task rows changed).
+fn comma_build(w : World, data : String, plane : Option[host_mesh::PlaneInbox], ws : String, usage : Bool, now : Int64, stopping : AtomicInt, busy_ms : Int = 5000, build_gate : Option[(Channel[Bool], Channel[Bool])] = None) -> Result[(Int, Int, Int), String] {
+  match build_gate { Some((entered, release)) => { let _ = entered.send(true); let _ = release.recv() }; None => () }
   let cloud = cloud_of(data)
   let here = field(cloud, "station")
-  let of = base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("home", base_codec::json_bool(field(cloud, "workspace") == ws))])
+  let initial_home = field(cloud, "workspace")
+  let initial_ver = station_cloud::home_workspace_gen(data)
+  let is_home = initial_home == ws
+  let still_valid = fn() -> Bool { comma_build_scope_still_valid_ver(data, initial_home, initial_ver, stopping) }
+  let of = base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("home", base_codec::json_bool(is_home))])
   let from = comma_build_from(now, BUILD_SPAN_MS)
   let rdb = ix(sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000))?
   let mine = comma_station_rows(fn(op : String, args : base_codec::Json) -> Result[String, String] {
@@ -210,41 +381,46 @@ fn comma_build(w : World, data : String, plane : Option[host_mesh::PlaneInbox], 
       let _ = p.roster_to(Some(ws), host_mesh::Reply::{ queue: queue, token: 0L, wake: 0L })
       let roster = match queue.recv_timeout(5000L) { Ok(Some(r)) => match r.result { Ok(a) => a.json(); Err(e) => return Err(e) }; _ => return Err("the roster is not known now") }
       if !(prop(roster, "current") is Bool(true)) { return Err("the roster is not current") }
+      let peer_ids : Array[String] = []
       match prop(roster, "stations") {
         Arr(sts) => {
           for st in sts {
             let id = field(st, "id")
-            if id == "" || id == here { continue }
-            let there = fn(op : String, args : base_codec::Json) -> Result[String, String] {
-              let req = base_codec::json_obj([("method", base_codec::json_str("outflow.read")), ("workspace", base_codec::json_str(ws)), ("op", base_codec::json_str(op)), ("args", args), ("whole", base_codec::json_bool(true))])
-              match p.ask(Some(ws), id, req, None) { Ok(a) => Ok(match a.raw { Some(t) => t; None => a.result }); Err(e) => Err(e) }
-            }
-            // (a station that cannot answer keeps its rows as they were)
-            match comma_station_rows(there, Some(id), from, now, usage) { Ok(r) => stations.push(r); Err(_) => unread.push(id) }
+            if id != "" && id != here { peer_ids.push(id) }
           }
         }
         _ => ()
+      }
+      if peer_ids.length() > 0 {
+        let (peer_rows, peer_unread) = comma_fetch_peers_parallel(w, peer_ids, CommaPeerFetcher::Plane(p, ws, from, now, usage))
+        for r in peer_rows { stations.push(r) }
+        for u in peer_unread { unread.push(u) }
       }
     }
     None => ()
   }
   let from_day = comma_day_of(from)
-  let stats_rows : Array[(String, String, String)] = []
-  let task_rows : Array[(String, String, String)] = []
-  for s in stations {
-    for r in comma_stats_rows_of(s, from_day) { stats_rows.push(r) }
-    for r in comma_task_rows_of(s) { task_rows.push(r) }
+  if !still_valid() {
+    return Ok((0, 0, 0))
   }
   comma_indexes_dir(data)
-  let idb = ix(sql_db::Db::create(comma_index_path(data, ws), wait_ms=5000))?
-  let stats = RevIndex::open(idb, "stats_index")?
-  let tasks = RevIndex::open(idb, "task_index")?
-  let read = fn(row : base_codec::Json) -> Bool { !unread.contains(field(row, "station")) }
-  let changed = idb.tx_err(fn(_t : sql_db::Db) -> Result[(Int, Int), String] {
-    let sc = if usage { stats.write(stats_rows, fn(row : base_codec::Json) -> Bool { match prop(row, "day") { Str(d) => d >= from_day && read(row); _ => false } })? } else { stats.write(stats_rows, fn(_row : base_codec::Json) -> Bool { false }, scan=false)? }
-    let tc = tasks.write(task_rows, read)?
-    Ok((sc, tc))
-  }, index_db_err)
+  let idb = ix(sql_db::Db::create(comma_index_path(data, ws), wait_ms=busy_ms))?
+  let changed = comma_apply_rows(
+    idb,
+    stations,
+    unread,
+    from_day,
+    usage,
+    valid=still_valid,
+    sleep_retry=fn(ms : Int64) -> Unit {
+      let mut left = ms
+      while left > 0L && still_valid() {
+        let step = if left > 20L { 20L } else { left }
+        sleep_ms(w, step.to_int())
+        left = left - step
+      }
+    },
+  )
   idb.close()
   let (sc, tc) = changed?
   Ok((unread.length(), sc, tc))
@@ -253,7 +429,7 @@ fn comma_build(w : World, data : String, plane : Option[host_mesh::PlaneInbox], 
 fn IndexKeeper::open(self : IndexKeeper, ws : String) -> Result[WsIndex, String] {
   match self.all.get(ws) { Some(x) => return Ok(x); None => () }
   comma_indexes_dir(self.data)
-  let db = ix(sql_db::Db::create(comma_index_path(self.data, ws), wait_ms=5000))?
+  let db = ix(sql_db::Db::create(comma_index_path(self.data, ws), wait_ms=self.busy_ms))?
   let x = WsIndex::{ db: db, stats: RevIndex::open(db, "stats_index")?, tasks: RevIndex::open(db, "task_index")?, stats_syncs: Map::new(), task_syncs: Map::new(), started: false, building: false, again: false, again_usage: false, has_unread: false, unread_needs_usage: false, attempts: 0, chats_at: 0L, usage_at: 0L, hourly_at: 0L, retry_at: 0L }
   self.all.set(ws, x)
   Ok(x)
@@ -268,8 +444,14 @@ fn IndexKeeper::build(self : IndexKeeper, ws : String, x : WsIndex, usage : Bool
   let data = self.data
   let plane = self.plane
   let bridge = self.bridge
+  let stopping = self.stopping
+  let busy_ms = self.busy_ms
+  let gate_once = match self.build_gate {
+    Some(g) => if self.build_gated.fetch_add(1) == 0 { Some(g) } else { None }
+    None => None
+  }
   spawn(self.s, fn() -> Unit {
-    let (unread, sc, tc) = match comma_build(w, data, plane, ws, usage, clock_now_ms(w)) { Ok(v) => v; Err(e) => { io_eprintln(w, "comma: the statistics were not read this time: " + e); (-1, 0, 0) } }
+    let (unread, sc, tc) = match comma_build(w, data, plane, ws, usage, clock_now_ms(w), stopping, busy_ms=busy_ms, build_gate=gate_once) { Ok(v) => v; Err(e) => { io_eprintln(w, "comma: the statistics were not read this time: " + e); (-1, 0, 0) } }
     let _ = bridge.index_in.send(host_connects::CommaIndexAsk::Built(ws, usage, unread, sc, tc))
   })
 }
@@ -336,6 +518,38 @@ fn IndexKeeper::due(self : IndexKeeper, now : Int64) -> Int64 {
   next
 }
 
+fn notify_peers_retry_loop(
+  current : AtomicInt,
+  gen : Int,
+  retry_ms : Array[Int64],
+  lookup_roster : () -> Option[Array[String]],
+  send_peer : (String) -> Bool,
+  sleep_delay : (Int64) -> Unit,
+) -> Unit {
+  // (None: the roster not read; told again with a backoff, its stations read again then: peer.ts `scheduleRetry`)
+  let mut targets : Option[Array[String]] = None
+  let mut attempt = 0
+  while current.load() == gen {
+    let asked : Option[Array[String]] = match targets {
+      Some(t) => Some(t)
+      None => lookup_roster()
+    }
+    let failed : Option[Array[String]] = match asked {
+      Some(ids) => {
+        let f : Array[String] = []
+        for id in ids { if current.load() == gen && !send_peer(id) { f.push(id) } }
+        if f.length() == 0 { break }
+        Some(f)
+      }
+      None => None
+    }
+    if attempt >= retry_ms.length() { break }
+    sleep_delay(retry_ms[attempt])
+    attempt = attempt + 1
+    targets = failed
+  }
+}
+
 // A second after a chat here moved or was read: each workspace's other stations told (`peerChangeNotifier`), those that
 // did not take it told again with a backoff; a newer telling stops an older one.
 fn IndexKeeper::notify_peers(self : IndexKeeper) -> Unit {
@@ -360,39 +574,27 @@ fn IndexKeeper::notify_peers(self : IndexKeeper) -> Unit {
     for t in told {
       let (ws, said) = t
       let msg = match base_codec::json_parse(said) { Ok(j) => j; Err(_) => continue }
-      // (None: the roster not read; told again with a backoff, its stations read again then: peer.ts `scheduleRetry`)
-      let mut targets : Option[Array[String]] = None
-      let mut attempt = 0
-      while current.load() == gen {
-        let asked : Option[Array[String]] = match targets {
-          Some(t) => Some(t)
-          None => {
-            let queue = host_mesh::ReplyQueue::new(1)
-            let _ = p.roster_to(Some(ws), host_mesh::Reply::{ queue: queue, token: 0L, wake: 0L })
-            match queue.recv_timeout(5000L) {
-              Ok(Some(r)) => match r.result {
-                Ok(a) => { let ids : Array[String] = []; match prop(a.json(), "stations") { Arr(sts) => { for st in sts { let id = field(st, "id"); if id != "" && id != here { ids.push(id) } } }; _ => () }; Some(ids) }
-                Err(_) => None
-              }
-              _ => None
+      notify_peers_retry_loop(
+        current,
+        gen,
+        PEER_CHANGE_RETRY_MS,
+        fn() -> Option[Array[String]] {
+          let queue = host_mesh::ReplyQueue::new(1)
+          let _ = p.roster_to(Some(ws), host_mesh::Reply::{ queue: queue, token: 0L, wake: 0L })
+          match queue.recv_timeout(5000L) {
+            Ok(Some(r)) => match r.result {
+              Ok(a) => { let ids : Array[String] = []; match prop(a.json(), "stations") { Arr(sts) => { for st in sts { let id = field(st, "id"); if id != "" && id != here { ids.push(id) } } }; _ => () }; Some(ids) }
+              Err(_) => None
             }
+            _ => None
           }
-        }
-        let failed : Option[Array[String]] = match asked {
-          Some(ids) => {
-            let f : Array[String] = []
-            for id in ids { if current.load() == gen && p.ask(Some(ws), id, msg, None).is_err() { f.push(id) } }
-            if f.length() == 0 { break }
-            Some(f)
-          }
-          None => None
-        }
-        if attempt >= PEER_CHANGE_RETRY_MS.length() { break }
-        let until = clock_now_ms(w) + PEER_CHANGE_RETRY_MS[attempt] // timer: retry failed peer comma change with backoff
-        while current.load() == gen && clock_now_ms(w) < until { sleep_ms(w, 100) }
-        attempt = attempt + 1
-        targets = failed
-      }
+        },
+        fn(id : String) -> Bool { p.ask(Some(ws), id, msg, None).is_ok() },
+        fn(delay : Int64) -> Unit {
+          let until = clock_now_ms(w) + delay // timer: retry failed peer comma change with backoff
+          while current.load() == gen && clock_now_ms(w) < until { sleep_ms(w, 100) }
+        },
+      )
     }
   })
 }
@@ -405,8 +607,8 @@ fn take_active(active : Map[String, String], by : String, notify_at : Int64, now
 }
 
 // The keeper's thread: until the bridge's asks close (the sessions actor stopping).
-fn run_comma_indexes(w : World, s : Scope, data : String, bridge : host_connects::CommaBridge, plane : Option[host_mesh::PlaneInbox]) -> Unit {
-  let k = IndexKeeper::{ w: w, s: s, data: data, bridge: bridge, plane: plane, all: Map::new(), notify_at: 0L, notify_gen: AtomicInt::new(0), active: Map::new(), reads: None }
+pub fn run_comma_indexes(w : World, s : Scope, data : String, bridge : host_connects::CommaBridge, plane : Option[host_mesh::PlaneInbox], busy_ms : Int = 5000, build_gate : Option[(Channel[Bool], Channel[Bool])] = None) -> Unit {
+  let k = IndexKeeper::{ w: w, s: s, data: data, bridge: bridge, plane: plane, all: Map::new(), notify_at: 0L, notify_gen: AtomicInt::new(0), stopping: AtomicInt::new(0), active: Map::new(), reads: None, busy_ms: busy_ms, build_gate: build_gate, build_gated: AtomicInt::new(0) }
   // (`index_kept` raised by the starter before this thread runs, so no connect starts without it; lowered here at its end)
   while true {
     let wait = k.due(clock_now_ms(w))
@@ -415,6 +617,7 @@ fn run_comma_indexes(w : World, s : Scope, data : String, bridge : host_connects
     }
     match got { Some(m) => k.take(m); None => () }
   }
+  k.stopping.store(1)
   let _ = bridge.index_kept.fetch_add(-1)
   let _ = k.notify_gen.fetch_add(1)
   for ws in k.all.keys() { k.all[ws].db.close() }
@@ -432,20 +635,28 @@ fn IndexKeeper::take(self : IndexKeeper, m : host_connects::CommaIndexAsk) -> Un
           else if x.has_unread { x.attempts = 0; x.retry_at = 0L; self.build(ws, x, x.unread_needs_usage) }
           if cancelled.load() != 0 { return }
           if method == "stats.index" {
-            let sync = IndexSync::new(x.stats)
-            x.stats_syncs.set(sync.token, sync)
-            let _ = got.send(sync.token)
-            if cancelled.load() != 0 {
-              let _ = x.stats_syncs.remove(sync.token)
-              x.stats.gone(sync.token)
+            match IndexSync::try_new(x.stats) {
+              Some(sync) => {
+                x.stats_syncs.set(sync.token, sync)
+                let _ = got.send(sync.token)
+                if cancelled.load() != 0 {
+                  let _ = x.stats_syncs.remove(sync.token)
+                  x.stats.gone(sync.token)
+                }
+              }
+              None => { let _ = got.send(0L) }
             }
           } else {
-            let sync = IndexSync::new(x.tasks)
-            x.task_syncs.set(sync.token, sync)
-            let _ = got.send(sync.token)
-            if cancelled.load() != 0 {
-              let _ = x.task_syncs.remove(sync.token)
-              x.tasks.gone(sync.token)
+            match IndexSync::try_new(x.tasks) {
+              Some(sync) => {
+                x.task_syncs.set(sync.token, sync)
+                let _ = got.send(sync.token)
+                if cancelled.load() != 0 {
+                  let _ = x.task_syncs.remove(sync.token)
+                  x.tasks.gone(sync.token)
+                }
+              }
+              None => { let _ = got.send(0L) }
             }
           }
         }
@@ -456,8 +667,8 @@ fn IndexKeeper::take(self : IndexKeeper, m : host_connects::CommaIndexAsk) -> Un
       let x = match self.all.get(ws) { Some(x) => x; None => { let _ = reply.send(Err("no such index")); return } }
       let stats = method == "stats.index"
       let index = if stats { x.stats } else { x.tasks }
-      if what == host_connects::INDEX_PROBE { let _ = reply.send(Ok(index_probe_page(index))); return }
       let sync = match (if stats { x.stats_syncs } else { x.task_syncs }).get(token) { Some(y) => y; None => { let _ = reply.send(Err("not followed")); return } }
+      if what == host_connects::INDEX_PROBE { let _ = reply.send(Ok(index_probe_page(index))); return }
       let station = field(cloud_of(self.data), "station")
       let wire = if stats { index_stats_wire } else { fn(row : IndexRow) -> Option[base_codec::Json] { comma_task_wire(row, connect, station) } }
       let _ = reply.send(match sync.next(index, IndexHeld::{ epoch: epoch, through: through }, wire, omit_tombstone_body=true) {
@@ -478,11 +689,14 @@ fn IndexKeeper::take(self : IndexKeeper, m : host_connects::CommaIndexAsk) -> Un
     }
     Built(ws, usage, unread, sc, tc) => self.built(ws, usage, unread, sc, tc, now)
     Read(ws, op, args, reply, wake) => {
+      if ws.trim() == "" {
+        let _ = reply.send(Err("which workspace is not known"))
+        if wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
+        return
+      }
       let db = match self.reads { Some(d) => Ok(d); None => match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=5000) { Ok(d) => { self.reads = Some(d); Ok(d) }; Err(e) => Err(e.message) } }
-      let cloud = cloud_of(self.data)
-      let fields = match base_codec::json_parse(args) { Ok(Obj(fs)) => fs; _ => [] }
-      base_codec::json_obj_set(fields, "ws", base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("home", base_codec::json_bool(ws == field(cloud, "workspace")))]))
-      let _ = reply.send(match db { Ok(d) => comma_read_here(self.w, self.data, d, op, base_codec::json_obj(fields)); Err(e) => Err(e) })
+      let words = host_upkeep::config_lang(self.w, self.data)
+      let _ = reply.send(match db { Ok(d) => comma_peer_read_here(self.data, d, ws, op, args, words, clock_now_ms(self.w)); Err(e) => Err(e) })
       if wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
     }
     Active(by) => {

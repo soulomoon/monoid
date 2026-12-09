@@ -46,6 +46,8 @@ void pion_core_secure_past(int64_t id, const char *key, int64_t key_len);
 void pion_core_secure_ask(int64_t id, const char *reason, int64_t reason_len);
 void *pion_core_secure_take(int64_t *out_len);
 void pion_core_secure_free(void *p, int64_t len);
+// Synchronous text.collate, with the answer allocated in this module and freed by pion_core_secure_free.
+void *pion_core_collate_names(const char *ask, int64_t ask_len, int64_t *out_len);
 int32_t pion_core_secure_test_asked(void);
 
 typedef struct cs_frame {

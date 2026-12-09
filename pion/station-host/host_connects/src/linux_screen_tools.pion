@@ -1,0 +1,537 @@
+// Private Linux X11 screen tool pair (ffmpeg + xdotool) extracted from APT under `<data>/screen-tools/apt`
+// without root or system package database mutation (mirrors `station/src/screens/linux-tools.ts`).
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "net"
+import "proc"
+import "station_sys"
+
+extern "C" fn hc_is_executable(path : Ptr) -> Int
+extern "C" fn hc_pgrp_gone(pgid : Int) -> Int
+
+struct LinuxToolPair {
+  ffmpeg : String
+  xdotool : String
+  env : Map[String, String]
+}
+
+struct LinuxToolsWaiter {
+  id : Int64
+  done : host_runtime::Mailbox[Result[Unit, String]]
+}
+
+struct LinuxToolsState {
+  closed : Bool
+  preparing : Bool
+  has_actor : Bool
+  next_waiter : Int64
+  waiters : Array[LinuxToolsWaiter]
+  station_stop : host_runtime::CancelToken
+}
+
+struct LinuxScreenTools {
+  dir : String
+  commands : Channel[String]
+  state : Mutex[LinuxToolsState]
+}
+
+fn linux_tool_arch() -> Option[String] {
+  match station_sys::arch_name() {
+    "x64" | "x86_64" => Some("x86_64-linux-gnu")
+    "arm64" | "aarch64" => Some("aarch64-linux-gnu")
+    _ => None
+  }
+}
+
+fn linux_executable(name : String, env : Map[String, String]) -> Option[String] {
+  if name == "" { return None }
+  if name.starts_with("/") || name.contains("/") {
+    return if hc_is_executable(name.as_cstr()) != 0 { Some(name) } else { None }
+  }
+  let path_val = env.get("PATH").unwrap_or("")
+  for dir in path_val.split(":") {
+    if dir == "" { continue }
+    let full = dir + "/" + name
+    if hc_is_executable(full.as_cstr()) != 0 { return Some(full) }
+  }
+  None
+}
+
+fn linux_pair_at(root : String, env : Map[String, String]) -> Option[LinuxToolPair] {
+  let ffmpeg = match linux_executable(root + "/usr/bin/ffmpeg", env) { Some(p) => p; None => return None }
+  let xdotool = match linux_executable(root + "/usr/bin/xdotool", env) { Some(p) => p; None => return None }
+  let arch = match linux_tool_arch() { Some(a) => a; None => return None }
+  let libs : Array[String] = [root + "/usr/lib/" + arch, root + "/lib/" + arch, root + "/usr/lib", root + "/lib"]
+  match env.get("LD_LIBRARY_PATH") {
+    Some(existing) if existing != "" => libs.push(existing)
+    _ => ()
+  }
+  let next_env : Map[String, String] = Map::new()
+  for k in env.keys() { next_env.set(k, env[k]) }
+  next_env.set("LD_LIBRARY_PATH", libs.join(":"))
+  Some(LinuxToolPair::{ ffmpeg, xdotool, env: next_env })
+}
+
+/// Strictly no-follow recursive removal of `rel` under trusted `root`.
+/// Symlinks (including directory symlinks pointing outside `root`) are unlinked as entries and never descended into.
+/// Fails closed on any non-ENOENT error.
+fn linux_rm_tree_under(root : String, rel : String) -> Result[Unit, String] {
+  if rel == "" || rel == "." || rel == ".." || rel.starts_with("/") || rel.contains("..") {
+    return Err("refusing unsafe relative removal path: " + rel)
+  }
+  match station_sys::unlink_under_nofollow(root, rel) {
+    Ok(()) | Err(-2) => return Ok(())
+    Err(-4) | Err(-1) | Err(-3) | Err(-5) => ()
+    Err(code) => return Err("unlink_under_nofollow failed for " + rel + ": " + code.to_string())
+  }
+  let entries = match station_sys::read_dir_under_nofollow(root, rel) {
+    Some(e) => e
+    None => return Err("read_dir_under_nofollow failed for " + rel)
+  }
+  for entry in entries {
+    let name = entry.0
+    let kind = entry.1
+    if name == "." || name == ".." { continue }
+    let child_rel = rel + "/" + name
+    if kind == "dir" {
+      linux_rm_tree_under(root, child_rel)?
+    } else {
+      match station_sys::unlink_under_nofollow(root, child_rel) {
+        Ok(()) | Err(-2) => ()
+        Err(code) => return Err("unlink_under_nofollow failed for " + child_rel + ": " + code.to_string())
+      }
+    }
+  }
+  match station_sys::rmdir_under_nofollow(root, rel) {
+    Ok(()) | Err(-2) => Ok(())
+    Err(code) => Err("rmdir_under_nofollow failed for " + rel + ": " + code.to_string())
+  }
+}
+
+fn linux_has_x11grab(devices_stdout : String) -> Bool {
+  for line in devices_stdout.split("\n") {
+    let words : Array[String] = []
+    for part in line.replace("\t", " ").split(" ") {
+      if part != "" { words.push(part) }
+    }
+    for i in 0..<words.length() {
+      if words[i] == "D" && i + 1 < words.length() && words[i + 1] == "x11grab" { return true }
+    }
+  }
+  false
+}
+
+fn linux_sort_strings(items : Array[String]) -> Unit {
+  let n = items.length()
+  for i in 1..<n {
+    let cur = items[i]
+    let mut j = i
+    while j > 0 && items[j - 1] > cur {
+      items[j] = items[j - 1]
+      j -= 1
+    }
+    items[j] = cur
+  }
+}
+
+/// Runs a preparation or X11 tool command in its own process group.
+/// Drains both stdout and stderr under a shared byte cap so stderr never deadlocks;
+/// normal completion waits for the real exit status without killing the process group;
+/// cancellation, timeout, or oversized output kills the entire process group and reaps before returning.
+fn linux_run_group_command(
+  w : World,
+  stop : host_runtime::CancelToken,
+  args : Array[String],
+  env : Map[String, String],
+  timeout_ms : Int,
+  max_bytes : Int,
+) -> Result[String, String] {
+  if host_runtime::cancelled(stop) { return Err(args[0] + " stopped") }
+  let opts = linux_desktop_options(env)
+  let child = proc::child_spawn(w, args, opts)?
+  let tree = host_runtime::child_tree(child)
+  let done_tok = host_runtime::CancelToken::new()
+  let out = StringBuilder::new()
+  let mut failed : Option[String] = None
+  let mut total = 0
+  let mut stdout_eof = false
+  let mut stderr_eof = false
+  let mut waited : Option[Result[proc::ExitStatus, String]] = None
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let reactor : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+      if let Ok(r) = reactor {
+        let done_fd = host_runtime::subscribe(done_tok)
+        if done_fd >= 0 {
+          let _ = r.add(w, done_fd, 1, net::EV_READ)
+          // timer: bound command lifetime and kill the whole process group on timeout or cancel.
+          let _ = r.wait(w, timeout_ms)
+          host_runtime::unsubscribe(w, done_tok, done_fd)
+        }
+        r.close(w)
+      }
+      if !host_runtime::cancelled(done_tok) { tree.kill() }
+    })
+    while !stdout_eof || !stderr_eof {
+      if host_runtime::cancelled(stop) {
+        failed = Some(args[0] + " stopped")
+        tree.kill()
+        break
+      }
+      let left = (deadline - clock_monotonic_us() + 999L) / 1000L
+      if left <= 0L {
+        failed = Some(args[0] + " took more than " + timeout_ms.to_string() + " ms")
+        tree.kill()
+        break
+      }
+      let slice = if left < 25L { left.to_int() } else { 25 }
+      if !stdout_eof {
+        // timer: read child stdout with cancellation check and deadline bound.
+        match proc::child_read_stdout_timeout(w, child, 16384, if stderr_eof { slice } else { 5 }) {
+          Ok(Data(chunk)) => {
+            total += chunk.length()
+            if total > max_bytes {
+              failed = Some(args[0] + " said more than " + max_bytes.to_string() + " bytes")
+              tree.kill()
+              break
+            }
+            out.write_string(chunk.to_string())
+          }
+          Ok(Eof) => stdout_eof = true
+          Ok(Timeout) => ()
+          Err(e) => {
+            failed = Some(e)
+            tree.kill()
+            break
+          }
+        }
+      }
+      if !stderr_eof && failed.is_none() {
+        // timer: drain child stderr concurrently under the same byte cap so pipes never block.
+        match proc::child_read_stderr_timeout(w, child, 16384, if stdout_eof { slice } else { 5 }) {
+          Ok(Data(chunk)) => {
+            total += chunk.length()
+            if total > max_bytes {
+              failed = Some(args[0] + " said more than " + max_bytes.to_string() + " bytes")
+              tree.kill()
+              break
+            }
+          }
+          Ok(Eof) => stderr_eof = true
+          Ok(Timeout) => ()
+          Err(e) => {
+            failed = Some(e)
+            tree.kill()
+            break
+          }
+        }
+      }
+    }
+    if failed.is_none() {
+      // Wait for real exit inside scope while the cancel/timeout watcher still guards the process group.
+      waited = Some(proc::child_wait(w, child))
+    }
+    host_runtime::cancel(done_tok)
+  })
+  if failed.is_some() || host_runtime::cancelled(stop) {
+    let _ = proc::child_kill_tree(w, child)
+    if waited.is_none() { waited = Some(proc::child_wait(w, child)) }
+    // Ensure every descendant in the process group has exited (ESRCH) before returning to stage cleanup.
+    let pg_deadline = clock_monotonic_us() + 500000L
+    if hc_pgrp_gone(child.pid) == 0 {
+      let pg_wait : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+      if let Ok(r) = pg_wait {
+        while hc_pgrp_gone(child.pid) == 0 && clock_monotonic_us() < pg_deadline {
+          // timer: brief wait for kernel exit_group teardown of SIGKILL'd process-group descendants.
+          let _ = r.wait(w, 2)
+        }
+        r.close(w)
+      }
+    }
+  }
+  proc::child_close(w, child)
+  tree.close()
+  if let Some(why) = failed { return Err(why) }
+  if host_runtime::cancelled(stop) { return Err(args[0] + " stopped") }
+  match waited.unwrap_or(Err("child status unavailable")) {
+    Ok(proc::ExitStatus::Exited(0)) => Ok(out.to_string())
+    Ok(proc::ExitStatus::Exited(code)) => Err(args[0] + " ended with " + code.to_string())
+    Ok(_) => Err(args[0] + " terminated by signal")
+    Err(e) => Err(e)
+  }
+}
+
+fn LinuxScreenTools::new(data : String) -> LinuxScreenTools {
+  LinuxScreenTools::{
+    dir: data + "/screen-tools/apt",
+    commands: Channel::new(4),
+    state: Mutex::new(LinuxToolsState::{
+      closed: false,
+      preparing: false,
+      has_actor: false,
+      next_waiter: 1L,
+      waiters: [],
+      station_stop: host_runtime::CancelToken::new(),
+    }),
+  }
+}
+
+let LINUX_SCREEN_TOOLS_REG : Mutex[Map[String, LinuxScreenTools]] = Mutex::new(Map::new())
+
+fn linux_screen_tools_for(data : String) -> LinuxScreenTools {
+  let reg = LINUX_SCREEN_TOOLS_REG.lock()
+  let tools = match reg.get(data) {
+    Some(existing) => existing
+    None => {
+      let created = LinuxScreenTools::new(data)
+      reg.set(data, created)
+      created
+    }
+  }
+  LINUX_SCREEN_TOOLS_REG.unlock()
+  tools
+}
+
+fn close_linux_screen_tools(data : String) -> Unit {
+  let reg = LINUX_SCREEN_TOOLS_REG.lock()
+  let existing = reg.get(data)
+  let _ = reg.remove(data)
+  LINUX_SCREEN_TOOLS_REG.unlock()
+  if let Some(tools) = existing { tools.close() }
+}
+
+fn LinuxScreenTools::prepared(self : LinuxScreenTools, env : Map[String, String]) -> Option[LinuxToolPair] {
+  if station_sys::read_file_strict(self.dir + "/ready").is_err() { return None }
+  linux_pair_at(self.dir + "/root", env)
+}
+
+fn LinuxScreenTools::can_prepare(self : LinuxScreenTools, env : Map[String, String]) -> Bool {
+  let _ = self.dir
+  linux_tool_arch().is_some() && linux_executable("apt-get", env).is_some() && linux_executable("dpkg-deb", env).is_some()
+}
+
+fn LinuxScreenTools::finish_waiters(self : LinuxScreenTools, res : Result[Unit, String]) -> Unit {
+  let after = self.state.lock()
+  let pending = after.waiters
+  self.state.set(LinuxToolsState::{ ..after, preparing: false, waiters: [] })
+  self.state.unlock()
+  for waiter in pending { let _ = waiter.done.try_send(res) }
+}
+
+fn LinuxScreenTools::close(self : LinuxScreenTools) -> Unit {
+  let st = self.state.lock()
+  let stop = st.station_stop
+  let pending = st.waiters
+  self.state.set(LinuxToolsState::{ ..st, closed: true, waiters: [] })
+  self.state.unlock()
+  host_runtime::cancel(stop)
+  self.commands.close()
+  for waiter in pending { let _ = waiter.done.try_send(Err("screen tools closed")) }
+}
+
+/// Marks this station's screen-tools instance as actor-owned synchronously before spawning `run(w)`.
+fn linux_screen_tools_start(data : String) -> LinuxScreenTools {
+  let tools = linux_screen_tools_for(data)
+  let st = tools.state.lock()
+  tools.state.set(LinuxToolsState::{ ..st, has_actor: true })
+  tools.state.unlock()
+  tools
+}
+
+/// Station-scoped worker loop owning shared APT tool preparations independently of individual member connections.
+fn LinuxScreenTools::run(self : LinuxScreenTools, w : World) -> Unit {
+  let st = self.state.lock()
+  let station_stop = st.station_stop
+  self.state.set(LinuxToolsState::{ ..st, has_actor: true })
+  self.state.unlock()
+  while let Some(raw_env) = self.commands.recv() {
+    let env : Map[String, String] = Map::new()
+    if let Ok(Obj(fields)) = base_codec::json_parse(raw_env) {
+      for item in fields {
+        if let Str(v) = item.1 { env.set(item.0, v) }
+      }
+    }
+    let res = if self.prepared(env).is_some() { Ok(()) } else { self.install(w, env, station_stop) }
+    self.finish_waiters(res)
+  }
+  let end_st = self.state.lock()
+  self.state.set(LinuxToolsState::{ ..end_st, has_actor: false })
+  self.state.unlock()
+}
+
+fn LinuxScreenTools::remove_waiter(self : LinuxScreenTools, id : Int64) -> Unit {
+  let st = self.state.lock()
+  let kept : Array[LinuxToolsWaiter] = []
+  for item in st.waiters {
+    if item.id != id { kept.push(item) }
+  }
+  self.state.set(LinuxToolsState::{ ..st, waiters: kept })
+  self.state.unlock()
+}
+
+/// Shares one station-lifecycle preparation across concurrent callers while allowing each caller's
+/// `caller_stop` to cancel its own wait independently without aborting the shared preparation.
+fn LinuxScreenTools::prepare(
+  self : LinuxScreenTools,
+  w : World,
+  env : Map[String, String],
+  caller_stop : host_runtime::CancelToken = host_runtime::CancelToken::new(),
+  wait_ms : Int = -1,
+) -> Result[Unit, String] {
+  if host_runtime::cancelled(caller_stop) { return Err("screen tools wait cancelled") }
+  let done : host_runtime::Mailbox[Result[Unit, String]] = host_runtime::Mailbox::new(1)?
+  let st = self.state.lock()
+  if st.closed {
+    self.state.unlock()
+    done.stop()
+    done.release(w)
+    return Err("screen tools closed")
+  }
+  let my_id = st.next_waiter
+  let start_worker = !st.preparing
+  let has_actor = st.has_actor
+  let station_stop = st.station_stop
+  let waiters = st.waiters
+  waiters.push(LinuxToolsWaiter::{ id: my_id, done })
+  self.state.set(LinuxToolsState::{ ..st, preparing: true, next_waiter: my_id + 1L, waiters })
+  self.state.unlock()
+
+  if start_worker {
+    if has_actor {
+      let pairs : Array[(String, base_codec::Json)] = []
+      for k in env.keys() { pairs.push((k, base_codec::json_str(env[k]))) }
+      if !self.commands.send(base_codec::json_stringify(base_codec::json_obj(pairs))) {
+        self.finish_waiters(Err("screen tools closed"))
+      }
+    } else {
+      // No station actor started: run synchronously under station_stop (still shared with concurrent waiters).
+      let res = if self.prepared(env).is_some() { Ok(()) } else { self.install(w, env, station_stop) }
+      self.finish_waiters(res)
+      self.remove_waiter(my_id)
+      done.stop()
+      done.release(w)
+      return res
+    }
+  }
+
+  let mut outcome : Result[Unit, String] = Err("screen tools wait cancelled")
+  let deadline = if wait_ms > 0 { clock_monotonic_us() + wait_ms.to_int64() * 1000L } else { 0L }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, caller_stop)
+  match opened {
+    Ok(reactor) => {
+      if reactor.add(w, done.fd, 1, net::EV_READ) {
+        while !host_runtime::cancelled(caller_stop) {
+          if let Ok(Some(res)) = done.try_recv() {
+            outcome = res
+            break
+          }
+          let step = if wait_ms > 0 {
+            let left = ((deadline - clock_monotonic_us() + 999L) / 1000L).to_int()
+            if left <= 0 {
+              outcome = Err("linuxToolsPreparing")
+              break
+            }
+            left
+          } else {
+            -1
+          }
+          // timer: bounded wait for background APT screen-tools preparation (8s open contract).
+          match reactor.wait(w, step) {
+            Ok(_) => {
+              if let Ok(Some(res)) = done.try_recv() {
+                outcome = res
+                break
+              }
+            }
+            Err(_) => break
+          }
+        }
+      }
+      reactor.close(w)
+    }
+    Err(e) => outcome = Err(e)
+  }
+  self.remove_waiter(my_id)
+  done.stop()
+  done.release(w)
+  outcome
+}
+
+fn LinuxScreenTools::install(self : LinuxScreenTools, w : World, env : Map[String, String], stop : host_runtime::CancelToken) -> Result[Unit, String] {
+  let apt = match linux_executable("apt-get", env) { Some(p) => p; None => return Err("APT package tools are unavailable") }
+  let dpkg = match linux_executable("dpkg-deb", env) { Some(p) => p; None => return Err("APT package tools are unavailable") }
+  if !self.can_prepare(env) { return Err("APT package tools are unavailable") }
+  let parent = self.dir.slice(0, self.dir.length() - 4)
+  if !station_sys::mkdir_p(parent) { return Err("cannot create screen-tools directory") }
+  let _ = station_sys::chmod(parent, 448)
+  let stage_name = ".apt-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let stage = parent + "/" + stage_name
+  if !station_sys::mkdir_exclusive(stage) { return Err("cannot create screen-tools staging directory") }
+  let _ = station_sys::chmod(stage, 448)
+  let result = self.install_in_stage(w, env, stop, apt, dpkg, parent, stage_name, stage)
+  let cleaned = linux_rm_tree_under(parent, stage_name)
+  match (result, cleaned) {
+    (Err(e), _) => Err(e)
+    (Ok(()), Err(ce)) => Err(ce)
+    (Ok(()), Ok(())) => Ok(())
+  }
+}
+
+fn LinuxScreenTools::install_in_stage(
+  self : LinuxScreenTools,
+  w : World,
+  env : Map[String, String],
+  stop : host_runtime::CancelToken,
+  apt : String,
+  dpkg : String,
+  parent : String,
+  stage_name : String,
+  stage : String,
+) -> Result[Unit, String] {
+  let archives = stage + "/archives"
+  let root = stage + "/root"
+  if !station_sys::mkdir_p(archives + "/partial") { return Err("cannot create archives directory") }
+  let _ = station_sys::chmod(archives + "/partial", 448)
+  let apt_env : Map[String, String] = Map::new()
+  for k in env.keys() { apt_env.set(k, env[k]) }
+  apt_env.set("DEBIAN_FRONTEND", "noninteractive")
+  let _ = linux_run_group_command(
+    w, stop,
+    [
+      apt, "--download-only", "--assume-yes", "--reinstall", "--no-remove", "--no-install-recommends",
+      "-o", "Debug::NoLocking=1", "-o", "Dir::Cache::archives=" + archives,
+      "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=", "install", "ffmpeg", "xdotool",
+    ],
+    apt_env, 180000, 4194304,
+  )?
+  let entries = match station_sys::read_dir_under_nofollow(parent, stage_name + "/archives") {
+    Some(e) => e
+    None => return Err("APT returned no packages")
+  }
+  let packages : Array[String] = []
+  for entry in entries {
+    if entry.1 == "file" && entry.0.ends_with(".deb") { packages.push(entry.0) }
+  }
+  linux_sort_strings(packages)
+  if packages.length() == 0 { return Err("APT returned no packages") }
+  if !station_sys::mkdir_exclusive(root) { return Err("cannot create root directory") }
+  let _ = station_sys::chmod(root, 448)
+  for file in packages {
+    let _ = linux_run_group_command(w, stop, [dpkg, "--extract", archives + "/" + file, root], env, 30000, 1048576)?
+  }
+  let pair = match linux_pair_at(root, env) { Some(p) => p; None => return Err("APT packages lack the screen programs") }
+  let devices = linux_run_group_command(w, stop, [pair.ffmpeg, "-hide_banner", "-devices"], pair.env, 30000, 1048576)?
+  let _ = linux_run_group_command(w, stop, [pair.xdotool, "--version"], pair.env, 30000, 1048576)?
+  if !linux_has_x11grab(devices) { return Err("FFmpeg does not support X11 capture") }
+  linux_rm_tree_under(parent, stage_name + "/archives")?
+  if !station_sys::write_file_atomic(stage + "/ready", "\n".to_bytes(), mode=384) {
+    return Err("cannot write screen-tools ready marker")
+  }
+  if host_runtime::cancelled(stop) { return Err("screen tools closed") }
+  if !station_sys::rename(stage, self.dir) {
+    if self.prepared(env).is_none() { return Err("cannot publish prepared screen tools") }
+  }
+  Ok(())
+}

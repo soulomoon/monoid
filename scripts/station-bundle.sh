@@ -11,7 +11,9 @@
 #                                                          what the installer, bin/stillfail, the desktop app and
 #                                                          services run)
 #   stillfail/station/{main.js, built workers and assets, mesh.node, stillfail-runner,
-#                      stillfail-pion, stillfail-station-pion, package.json, pion-rules/ (pion/rules/js)}
+#                      stillfail-pion, stillfail-station-pion, stillfail-cli (pion/cli: each job's stillfail-job,
+#                      and what bin/stillfail and bin/stillfail.cmd run),
+#                      package.json, pion-rules/ (pion/rules/js)}
 #                                                         (and on darwin-arm64 "still.fail Helper.app": the station's
 #                                                          macOS app for what macOS grants §4;
 #                                                          on win32-x64 and win32-arm64 stillfail-screen.exe: the desktop's screen,
@@ -24,8 +26,8 @@
 #   stillfail/VERSION, BUILD, BUILT_AT                    (the commit; commits in its history; commit Unix ms timestamp)
 # On darwin-arm64 the native parts are signed when $STILLFAIL_SIGN_STATION is set (the station release job).
 # Its Node is the station's own: the agents' PATH never has it (a runtime installed with it would land there).
-# On win32-x64 and win32-arm64 the executables are .exe, and the command is bin/stillfail.cmd (bin/stillfail.ps1 behind
-# it); its installers are bin/install.{zh,en}.ps1. Every .exe, .dll and .node of it is checked to be for its machine
+# On win32-x64 and win32-arm64 the executables are .exe, and the command is bin/stillfail.cmd (bin/stillfail.ps1 beside
+# it for some); its installers are bin/install.{zh,en}.ps1. Every .exe, .dll and .node of it is checked to be for its machine
 # (x64's or ARM64's) and to need no Visual C++ redistributable (scripts/native.ts check-win), agent-desktop.exe (its
 # upstream's MSVC build) apart. On win32-arm64 the runner's ghostty-vt.dll is beside it (scripts/native.ts withGhosttyVt).
 # STILLFAIL_STATION_BUILT=1: dist/admin and station/dist were built by the caller already (scripts/release.sh, once for
@@ -48,9 +50,9 @@ launcher="$(native launcher)"
 mesh="$(native mesh)"
 runner="$(native runner)"
 rescue="$(native rescue)"
+cli="$(native cli)"
 helper=; [ "$platform" = darwin-arm64 ] && helper="$(native helper)"
-# The reader (pion/station) and the opt-in full Pion station (pion/station-main).
-pion_reader="$(native pion-reader)"
+# The multi-call Pion binary (`stillfail-station-pion`, also serving `stillfail-pion` reader/builder/mesh-front modes).
 station_pion="$(native station-pion)"
 screen=; [ -z "$win" ] || screen="$(native screen)"
 screen_linux=; case "$platform" in linux-*) screen_linux="$(native screen-linux)" ;; esac
@@ -77,7 +79,11 @@ cp "$launcher" "$app/mesh/target/release/stillfail-station$x"
 cp "$mesh" "$runner" "$app/station/"
 [ "$platform" != win32-arm64 ] || cp "$(dirname "$runner")/ghostty-vt.dll" "$app/station/"
 cp "$rescue" "$app/rescue/stillfail-rescue$x"
-cp "$pion_reader" "$station_pion" "$app/station/"
+cp "$station_pion" "$app/station/"
+cp "$cli" "$app/station/"
+# Unix ships `stillfail-pion` as a symlink to the multi-call `stillfail-station-pion` binary (0 extra bytes);
+# Windows resolves `stillfail-station-pion.exe` directly in mb-reader.ts because zip does not preserve symlinks.
+[ -n "$win" ] || ln -sf stillfail-station-pion "$app/station/stillfail-pion"
 [ -z "$helper" ] || cp -R "$helper" "$app/station/"
 [ -z "$screen" ] || cp "$screen" "$app/station/"
 [ -z "$screen" ] || [ ! -f "$(dirname "$screen")/stillfail-screen-svc.exe" ] || cp "$(dirname "$screen")/stillfail-screen-svc.exe" "$app/station/"
@@ -93,12 +99,11 @@ if [ "$platform" = darwin-arm64 ] && [ -n "${STILLFAIL_SIGN_STATION:-}" ]; then
   sh "$root/.github/sign-station.sh" "$app/mesh/target/release/stillfail-station" fail.still.station \
     "$app/station/$(basename "$runner")" fail.still.runner "$app/station/$(basename "$mesh")" fail.still.mesh \
     "$app/rescue/stillfail-rescue" fail.still.rescue \
-    "$app/station/stillfail-pion" fail.still.pion \
-    "$app/station/stillfail-station-pion" fail.still.station-pion \
+    "$app/station/stillfail-station-pion" fail.still.station-pion "$app/station/stillfail-cli" fail.still.cli \
     "$hm/agent-desktop" fail.still.agent-desktop "$hm/agent-desktop-macos-helper" fail.still.agent-desktop-macos-helper \
     "$app/station/still.fail Helper.app" fail.still.helper >&2 ||
     { echo "::warning::the station's native parts were not signed (.github/sign-station.sh): ad hoc" >&2
-      cp "$launcher" "$app/mesh/target/release/stillfail-station"; cp "$mesh" "$runner" "$pion_reader" "$station_pion" "$app/station/"; cp "$rescue" "$app/rescue/stillfail-rescue"
+      cp "$launcher" "$app/mesh/target/release/stillfail-station"; cp "$mesh" "$runner" "$station_pion" "$cli" "$app/station/"; cp "$rescue" "$app/rescue/stillfail-rescue"
       rm -rf "$app/station/still.fail Helper.app"; cp -R "$helper" "$app/station/"; }
 fi
 # Copy all files produced by the station build, including workers in new directories. Naming individual workers here

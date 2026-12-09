@@ -1,0 +1,275 @@
+// Parity tests for `station/test/peer-file-names.test.ts`:
+// same-named local/remote uploads keeping distinct copies without overwrite,
+// consumed transfer refusal + re-staging without replacing old attachments,
+// colliding sanitized names staying inside `uploads/` without NUL, and `(to, destWs)` binding.
+
+import "base_codec"
+import "host_mesh"
+import "host_shim"
+import "nodepath"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn pfn_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-sessions-pfn-" + tag + "-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir pfn dir")
+  dir
+}
+
+fn pfn_open_db(ws_a : String, ws_b : String, ws_tag : String) -> sql_db::Db {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('toA','ember','thread','claude','cc',?1,'toA',1,1,?2)",
+      [base_codec::json_str(ws_a), base_codec::json_str(ws_tag)],
+    ).is_ok(),
+    "insert toA",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('toB','ember','thread','claude','cc',?1,'toB',1,1,?2)",
+      [base_codec::json_str(ws_b), base_codec::json_str(ws_tag)],
+    ).is_ok(),
+    "insert toB",
+  )
+  db
+}
+
+fn pfn_read(path : String) -> String {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => b.to_string()
+    Err(_) => panic("cannot read " + path)
+  }
+}
+
+fn pfn_put_chunk(db : sql_db::Db, data : String, home : String, peer : String, ws : String, from : String, to : String, id : String, name : String, body : String) -> Result[base_codec::Json, sql_db::SqlError] {
+  let payload = base_codec::json_obj([
+    ("method", base_codec::json_str("session.put")),
+    ("session", base_codec::json_str(from)),
+    ("to", base_codec::json_str(to)),
+    ("toWorkspace", base_codec::json_str(ws)),
+    ("id", base_codec::json_str(id)),
+    ("name", base_codec::json_str(name)),
+    ("offset", base_codec::json_int(0)),
+    ("data", base_codec::json_str(base_codec::base64_encode(body.to_bytes()))),
+    ("final", base_codec::json_bool(true)),
+  ])
+  let plane = host_mesh::PlaneInbox::new()
+  let req = host_mesh::PeerRequest::local(ws, peer, base_codec::json_stringify(payload), plane)
+  peer_put(db, data, home, req, payload)
+}
+
+fn pfn_claimed_list(c : PeerClaims) -> Array[base_codec::Json] {
+  match c.attachments {
+    Str(raw) => match base_codec::json_parse(raw) { Ok(Arr(xs)) => xs; _ => panic("bad attachments json") }
+    _ => panic("expected string attachments")
+  }
+}
+
+test "peer-file-names parity: local copy_attachments keeps same-named files and repeated inputs distinct" {
+  let data = pfn_dir("local")
+  let source = data + "/source"
+  let uploads = data + "/destination/uploads"
+  debug_assert(station_sys::mkdir_p(source + "/before"), "mkdir before")
+  debug_assert(station_sys::mkdir_p(source + "/after"), "mkdir after")
+  debug_assert(station_sys::mkdir_p(uploads), "mkdir uploads")
+  debug_assert(station_sys::write_file_atomic(source + "/before/report.txt", "first contents".to_bytes()), "write first")
+  debug_assert(station_sys::write_file_atomic(source + "/after/report.txt", "second contents".to_bytes()), "write second")
+
+  let plain_places = host_connects::Places::new(false, "")
+  let kept = match copy_attachments(source, uploads, ["before/report.txt", "after/report.txt", "before/report.txt"], 1700000000000L, plain_places) {
+    Ok(xs) => xs
+    Err(e) => panic(e)
+  }
+  debug_assert(kept.length() == 3, "3 copies")
+  debug_assert(field(kept[0], "name") == "report.txt" && field(kept[1], "name") == "report.txt" && field(kept[2], "name") == "report.txt", "names preserved")
+  let p0 = field(kept[0], "path")
+  let p1 = field(kept[1], "path")
+  let p2 = field(kept[2], "path")
+  debug_assert(p0 != p1 && p1 != p2 && p0 != p2, "3 distinct paths")
+  debug_assert(pfn_read(p0) == "first contents" && pfn_read(p1) == "second contents" && pfn_read(p2) == "first contents", "distinct contents preserved")
+
+  // Simultaneous posts at identical timestamp never overwrite an earlier copy.
+  let c1 = match copy_attachments(source, uploads, ["before/report.txt"], 1700000005000L, plain_places) { Ok(xs) => xs; Err(e) => panic(e) }
+  let c2 = match copy_attachments(source, uploads, ["after/report.txt"], 1700000005000L, plain_places) { Ok(xs) => xs; Err(e) => panic(e) }
+  debug_assert(field(c1[0], "path") != field(c2[0], "path"), "same-timestamp copies distinct")
+  debug_assert(pfn_read(field(c1[0], "path")) == "first contents" && pfn_read(field(c2[0], "path")) == "second contents", "same-timestamp contents preserved")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "peer-file-names parity: remote same-named transfers retain distinct copies, refuse replay, and re-stage cleanly" {
+  let data = pfn_dir("remote")
+  let dest_a = data + "/dest-a"
+  let dest_b = data + "/dest-b"
+  debug_assert(station_sys::mkdir_p(dest_a), "mkdir dest-a")
+  debug_assert(station_sys::mkdir_p(dest_b), "mkdir dest-b")
+  let db = pfn_open_db(dest_a, dest_b, "ws")
+
+  debug_assert(pfn_put_chunk(db, data, "ws", "near", "ws", "from", "toA", "id-1", "report.txt", "first contents").is_ok(), "put 1")
+  debug_assert(pfn_put_chunk(db, data, "ws", "near", "ws", "from", "toA", "id-2", "report.txt", "second contents").is_ok(), "put 2")
+
+  let given = base_codec::json_arr([
+    base_codec::json_obj([("id", base_codec::json_str("id-1")), ("name", base_codec::json_str("report.txt"))]),
+    base_codec::json_obj([("id", base_codec::json_str("id-2")), ("name", base_codec::json_str("report.txt"))]),
+  ])
+  let claimed = match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, given) { Ok(c) => c; Err(e) => panic(e.message) }
+  claimed.clear(data)
+  let kept = pfn_claimed_list(claimed)
+  debug_assert(kept.length() == 2, "2 claimed")
+  debug_assert(field(kept[0], "name") == "report.txt" && field(kept[1], "name") == "report.txt", "remote display names preserved")
+  let p0 = field(kept[0], "path")
+  let p1 = field(kept[1], "path")
+  debug_assert(p0 != p1, "distinct paths for same-named remote files")
+  debug_assert(pfn_read(p0) == "first contents" && pfn_read(p1) == "second contents", "distinct remote contents")
+
+  // Consumed transfer is refused.
+  match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, given) {
+    Err(e) => debug_assert(e.message.contains("did not all arrive"), "unexpected err: " + e.message)
+    Ok(_) => panic("consumed transfer must be refused")
+  }
+
+  // Re-staging id-1 with third contents must not overwrite earlier attachments.
+  debug_assert(pfn_put_chunk(db, data, "ws", "near", "ws", "from", "toA", "id-1", "report.txt", "third contents").is_ok(), "put 3")
+  let again_given = base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("id-1")), ("name", base_codec::json_str("report.txt"))])])
+  let again_c = match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, again_given) { Ok(c) => c; Err(e) => panic(e.message) }
+  again_c.clear(data)
+  let again = pfn_claimed_list(again_c)
+  let p2 = field(again[0], "path")
+  debug_assert(p2 != p0 && p2 != p1, "re-staged file gets fresh path")
+  debug_assert(pfn_read(p0) == "first contents" && pfn_read(p1) == "second contents" && pfn_read(p2) == "third contents", "all 3 contents intact")
+
+  // Remote names that sanitize alike stay in uploads/ with no NUL and separate copies.
+  debug_assert(pfn_put_chunk(db, data, "ws", "near", "ws", "from", "toA", "san-1", "../a\\b\u{0}.txt", "first contents").is_ok(), "put san-1")
+  debug_assert(pfn_put_chunk(db, data, "ws", "near", "ws", "from", "toA", "san-2", ".._a_b_.txt", "second contents").is_ok(), "put san-2")
+  let san_given = base_codec::json_arr([
+    base_codec::json_obj([("id", base_codec::json_str("san-1")), ("name", base_codec::json_str("../a\\b\u{0}.txt"))]),
+    base_codec::json_obj([("id", base_codec::json_str("san-2")), ("name", base_codec::json_str(".._a_b_.txt"))]),
+  ])
+  let san_c = match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, san_given) { Ok(c) => c; Err(e) => panic(e.message) }
+  san_c.clear(data)
+  let san = pfn_claimed_list(san_c)
+  debug_assert(field(san[0], "name") == "../a\\b\u{0}.txt" && field(san[1], "name") == ".._a_b_.txt", "sanitized remote attachments keep exact original display names")
+  let sp0 = field(san[0], "path")
+  let sp1 = field(san[1], "path")
+  let sep = if station_sys::os_name() == "win32" { "\\" } else { "/" }
+  let expected_dir = nodepath::join(sep, [dest_a, "uploads"])
+  debug_assert(nodepath::dirname(sep, sp0) == expected_dir && nodepath::dirname(sep, sp1) == expected_dir, "both stay in uploads/")
+  debug_assert(!sp0.contains("\u{0}") && !sp1.contains("\u{0}"), "no NUL in path")
+  debug_assert(sp0 != sp1, "colliding sanitized names kept separate")
+  debug_assert(pfn_read(sp0) == "first contents" && pfn_read(sp1) == "second contents", "colliding sanitized contents intact")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "peer-file-names parity: staged files are bound to destination session and destination workspace" {
+  let data = pfn_dir("bind")
+  let dest_a = data + "/dest-a"
+  let dest_b = data + "/dest-b"
+  debug_assert(station_sys::mkdir_p(dest_a), "mkdir dest-a")
+  debug_assert(station_sys::mkdir_p(dest_b), "mkdir dest-b")
+  let db = pfn_open_db(dest_a, dest_b, "W3")
+
+  debug_assert(pfn_put_chunk(db, data, "W3", "near", "W3", "from", "toA", "staged-bound-1", "secret.txt", "bound-to-toA-W3").is_ok(), "stage for (toA, W3)")
+  let req_files = base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("staged-bound-1")), ("name", base_codec::json_str("secret.txt"))])])
+
+  // Refused for a different destination session (toB, W3).
+  match peer_claim_files(data, "near", "from", "toB", "W3", dest_b, req_files) {
+    Err(e) => debug_assert(e.message.contains("did not all arrive"), "wrong session refused")
+    Ok(_) => panic("must not claim across destination sessions")
+  }
+  // Refused for the same session under a different workspace (toA, W1).
+  match peer_claim_files(data, "near", "from", "toA", "W1", dest_a, req_files) {
+    Err(e) => debug_assert(e.message.contains("did not all arrive"), "wrong workspace refused")
+    Ok(_) => panic("must not claim across workspaces")
+  }
+  // Claimable only for the original (toA, W3) binding.
+  let ok_c = match peer_claim_files(data, "near", "from", "toA", "W3", dest_a, req_files) { Ok(c) => c; Err(e) => panic(e.message) }
+  ok_c.clear(data)
+  let claimed = pfn_claimed_list(ok_c)
+  debug_assert(pfn_read(field(claimed[0], "path")) == "bound-to-toA-W3", "exact bound contents")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "peer-file-names parity: streaming multi-chunk copy, tx rollback orphan cleanup, and idempotent opener orphan cleanup" {
+  let data = pfn_dir("rollback")
+  let dest_a = data + "/dest-a"
+  let dest_b = data + "/dest-b"
+  debug_assert(station_sys::mkdir_p(dest_a), "mkdir dest-a")
+  debug_assert(station_sys::mkdir_p(dest_b), "mkdir dest-b")
+  let db = pfn_open_db(dest_a, dest_b, "ws")
+
+  // 1. Multi-chunk streaming copy (> 256 KiB): write 300 KiB staged file directly and claim via peer_claim_files.
+  let big_len = 300000
+  let big_bytes = Bytes::new(big_len)
+  for i in 0..<big_len { big_bytes[i] = ((i * 31 + 7) % 251).to_byte() }
+  let big_key = peer_file_key("near", "from", "toA", "ws", "big-1")
+  debug_assert(station_sys::mkdir_p(data + "/remote/staged"), "mkdir staged")
+  debug_assert(station_sys::write_file_atomic(data + "/remote/staged/" + big_key, big_bytes), "write 300KiB staged")
+  let big_given = base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("big-1")), ("name", base_codec::json_str("big.bin"))])])
+  let big_c = match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, big_given) { Ok(c) => c; Err(e) => panic(e.message) }
+  let big_list = pfn_claimed_list(big_c)
+  let big_path = field(big_list[0], "path")
+  let read_back = match station_sys::read_file_strict(big_path) { Ok(b) => b; Err(_) => panic("read big.bin") }
+  debug_assert(read_back.length() == big_len && read_back[0] == big_bytes[0] && read_back[262144] == big_bytes[262144] && read_back[big_len - 1] == big_bytes[big_len - 1], "300KiB multi-chunk stream copy exact")
+  debug_assert(finish_peer_claim(data, big_c, Ok((base_codec::json_obj([]), true))).is_ok(), "commit clears staged")
+  debug_assert(station_sys::lstat_raw(big_path).is_some(), "committed file remains in uploads/")
+  debug_assert(station_sys::lstat_raw(data + "/remote/staged/" + big_key).is_none(), "staged file cleared on commit")
+
+  // 2. Transaction failure rollback: deletes newly copied orphan from uploads/, keeps staged file intact for retry.
+  debug_assert(pfn_put_chunk(db, data, "ws", "near", "ws", "from", "toA", "rb-1", "retry.txt", "retry payload").is_ok(), "put rb-1")
+  let rb_given = base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("rb-1")), ("name", base_codec::json_str("retry.txt"))])])
+  let rb_c = match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, rb_given) { Ok(c) => c; Err(e) => panic(e.message) }
+  let rb_path = field(pfn_claimed_list(rb_c)[0], "path")
+  debug_assert(station_sys::lstat_raw(rb_path).is_some(), "copied before tx")
+  debug_assert(finish_peer_claim(data, rb_c, Err(reject("the chat's room changed: send it again"))).is_err(), "tx error returned")
+  debug_assert(station_sys::lstat_raw(rb_path).is_none(), "orphan file deleted from uploads/ on tx rollback")
+  let rb_staged = data + "/remote/staged/" + peer_file_key("near", "from", "toA", "ws", "rb-1")
+  debug_assert(station_sys::lstat_raw(rb_staged).is_some(), "staged file preserved for retry on tx rollback")
+
+  // 3. Idempotent opener hit (`Ok((answer, false))`): deletes newly copied orphan from uploads/ and clears re-sent staged file.
+  let idem_c = match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, rb_given) { Ok(c) => c; Err(e) => panic(e.message) }
+  let idem_path = field(pfn_claimed_list(idem_c)[0], "path")
+  debug_assert(station_sys::lstat_raw(idem_path).is_some(), "copied before idempotent hit")
+  debug_assert(finish_peer_claim(data, idem_c, Ok((base_codec::json_obj([]), false))).is_ok(), "idempotent opener returns Ok")
+  debug_assert(station_sys::lstat_raw(idem_path).is_none(), "orphan file deleted from uploads/ on idempotent opener hit")
+  debug_assert(station_sys::lstat_raw(rb_staged).is_none(), "re-sent staged file cleared on idempotent opener hit")
+
+  // 4. Atomic claim ownership under concurrent same-ID re-stage:
+  //    stage v1 (300 KiB) -> claim v1 -> concurrently stage v2 under the SAME id -> commit v1:
+  //    uploads/ keeps pure v1, remote/staged/ STILL has v2 intact, and next claim receives v2!
+  let race_len = 300000
+  let v1_bytes = Bytes::new(race_len)
+  let v2_bytes = Bytes::new(race_len)
+  for i in 0..<race_len {
+    v1_bytes[i] = 65.to_byte() // 'A'
+    v2_bytes[i] = 66.to_byte() // 'B'
+  }
+  let race_key = peer_file_key("near", "from", "toA", "ws", "id-race")
+  let race_staged = data + "/remote/staged/" + race_key
+  debug_assert(station_sys::write_file_atomic(race_staged, v1_bytes), "stage v1")
+  let race_given = base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("id-race")), ("name", base_codec::json_str("race.bin"))])])
+  let c_v1 = match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, race_given) { Ok(c) => c; Err(e) => panic(e.message) }
+  // Concurrent re-stage of v2 while v1's DB tx is still in flight!
+  debug_assert(station_sys::write_file_atomic(race_staged, v2_bytes), "concurrent re-stage v2")
+  debug_assert(finish_peer_claim(data, c_v1, Ok((base_codec::json_obj([]), true))).is_ok(), "commit v1")
+  let v1_path = field(pfn_claimed_list(c_v1)[0], "path")
+  let got_v1 = match station_sys::read_file_strict(v1_path) { Ok(b) => b; Err(_) => panic("read v1") }
+  debug_assert(got_v1.length() == race_len && got_v1[0] == 65.to_byte() && got_v1[race_len - 1] == 65.to_byte(), "v1 pure A bytes")
+  debug_assert(station_sys::lstat_raw(race_staged).is_some(), "v1 commit MUST NOT delete concurrently re-staged v2")
+  let c_v2 = match peer_claim_files(data, "near", "from", "toA", "ws", dest_a, race_given) { Ok(c) => c; Err(e) => panic(e.message) }
+  debug_assert(finish_peer_claim(data, c_v2, Ok((base_codec::json_obj([]), true))).is_ok(), "commit v2")
+  let v2_path = field(pfn_claimed_list(c_v2)[0], "path")
+  let got_v2 = match station_sys::read_file_strict(v2_path) { Ok(b) => b; Err(_) => panic("read v2") }
+  debug_assert(v2_path != v1_path && got_v2.length() == race_len && got_v2[0] == 66.to_byte() && got_v2[race_len - 1] == 66.to_byte(), "v2 pure B bytes")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}

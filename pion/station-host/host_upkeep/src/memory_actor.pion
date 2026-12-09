@@ -3,6 +3,7 @@ import "jscase"
 import "host_http"
 import "host_mesh"
 import "host_runtime"
+import "host_shim"
 import "station_sys"
 
 // The memory's thread (share/memory.ts `MemorySync`'s): it serves the workspace's other stations' `memory.*`
@@ -20,6 +21,8 @@ pub enum MemoryMsg {
   // A directory of the agents' home changed, by where it is in it.
   Changed(String)
   Rosters
+  // The Hub mirror's memory state for `ws` changed (remote state.event or CAS mismatch).
+  HubChanged(String)
   // A person's edit: the workspace ("": the home's), the path, the text, the base hash ("\u{0}": none) and where the
   // answer (`[status, body]` as JSON) goes.
   Edit(String, String, String, String, Channel[String])
@@ -36,6 +39,7 @@ pub struct MemoryHandle {
   peers : host_mesh::PeerQueue
   answers : host_mesh::ReplyQueue
   latch : host_mesh::RosterLatch
+  hub_mem : host_mesh::HubMemoryLatch
   stop : host_runtime::CancelToken
   // Each workspace whose `PROJECTS.jsonl` changed here or came from a station (`onProjectsChanged`), told on as it
   // changes (`projects_told`).
@@ -75,18 +79,40 @@ struct Levels {
 }
 
 pub fn MemoryHandle::start(w : World, s : Scope, data : String, program : String, plane : host_mesh::PlaneInbox) -> MemoryHandle {
-  let h = MemoryHandle::{ input: Channel::new(0), peers: host_mesh::PeerQueue::new(), answers: host_mesh::ReplyQueue::new(), latch: host_mesh::RosterLatch::new(), stop: host_runtime::CancelToken::new(), projects: Channel::new(0) }
+  let h = MemoryHandle::{ input: Channel::new(0), peers: host_mesh::PeerQueue::new(), answers: host_mesh::ReplyQueue::new(), latch: host_mesh::RosterLatch::new(), hub_mem: host_mesh::HubMemoryLatch::new(), stop: host_runtime::CancelToken::new(), projects: Channel::new(0) }
   spawn(s, fn() -> Unit { while true { match h.peers.recv() { Some(r) => if r.is_cancelled() { r.discard_spool() } else if !h.input.send(MemoryMsg::Peer(r)) { break }; None => break } } })
   spawn(s, fn() -> Unit { while true { match h.answers.recv() { Some(r) => if !h.input.send(MemoryMsg::Heard(r)) { break }; None => break } } })
   spawn(s, fn() -> Unit { while h.latch.wait() { if !h.input.send(MemoryMsg::Rosters) { break } } })
+  spawn(s, fn() -> Unit {
+    while true {
+      match h.hub_mem.wait() {
+        Some(workspaces) => {
+          for ws in workspaces {
+            if !h.input.send(MemoryMsg::HubChanged(ws)) { return }
+          }
+        }
+        None => break
+      }
+    }
+  })
   spawn(s, fn() -> Unit { run_memory_watch(w, data, h.input, h.stop) })
   spawn(s, fn() -> Unit {
-    let m = Memory::{ data: data, program: MemoryProgram::new(program, data + "/share/memory"), kept: Map::new(), mended_clean: Map::new(), dirty: Map::new(), projects_changed: [] }
+    let prog = MemoryProgram::new(program, data + "/share/memory")
+    let m = Memory::{
+      data: data,
+      program: prog,
+      ask_program: fn(op : String, args : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] { prog.ask(w, op, args) },
+      kept: Map::new(),
+      mended_clean: Map::new(),
+      dirty: Map::new(),
+      projects_changed: [],
+    }
     let l = Levels::{ runs: Map::new(), going: Map::new(), level_at: Map::new(), retries: Map::new(), settle: Map::new(), next: 0L }
     m.run(w, l, h, plane)
   })
   let _ = plane.serve(["memory."], base_codec::json_obj([("memory", base_codec::json_int(1))]), h.peers, 0L)
   let _ = plane.watch_rosters_latch(h.latch)
+  plane.watch_hub_memory(h.hub_mem)
   h
 }
 
@@ -94,6 +120,7 @@ pub fn MemoryHandle::stop(self : MemoryHandle) -> Unit {
   host_runtime::cancel(self.stop)
   let _ = self.input.send(MemoryMsg::Halt)
   self.latch.close()
+  self.hub_mem.close()
   self.projects.close()
   self.peers.close()
   self.answers.close()
@@ -126,11 +153,11 @@ fn Memory::run(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : h
     match got {
       Ok(None) | Ok(Some(Halt)) => break
       Err(_) => ()
-      Ok(Some(Peer(req))) => { self.serve(w, req); self.look_all(w, l, h, plane) }
+      Ok(Some(Peer(req))) => { self.serve(req); self.look_all(w, l, h, plane) }
       Ok(Some(Asked(ws, request, reply))) => {
         let r = match base_codec::json_parse(request) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
         let method = match base_codec::json_get(r, "method") { Some(Str(m)) => m; _ => "" }
-        let _ = reply.send(match self.answer(w, ws, method, r) {
+        let _ = reply.send(match self.answer(ws, method, r) {
           Ok(v) => host_http::Reply::{ status: 200, body: base_codec::json_stringify(v) }
           Err(e) => host_http::Reply::{ status: 400, body: base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])) }
         })
@@ -138,16 +165,20 @@ fn Memory::run(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : h
       }
       Ok(Some(Kept(ws, reply))) => {
         // (a workspace this station is not in: nothing kept, nothing made for it)
-        let member = self.is_member(w, ws)
-        if member { let _ = match self.look(w, ws) { Ok(_) => (); Err(_) => () } }
+        let member = self.is_member(ws)
+        if member { let _ = match self.look(ws) { Ok(_) => (); Err(_) => () } }
         let _ = reply.send(host_http::Reply::{ status: 200, body: match self.kept.get(ws) {
           Some(_) if !member => "null" Some(k) => base_codec::json_stringify(k.to_json()); None => "null" } })
       }
       Ok(Some(Heard(r))) => self.heard(w, l, h, plane, r)
       Ok(Some(Rosters)) => self.look_all(w, l, h, plane)
-      Ok(Some(Changed(rel))) => self.changed(w, l, rel)
+      Ok(Some(HubChanged(ws))) => {
+        self.hub_changed_on(l, ws)
+        self.look_all(w, l, h, plane)
+      }
+      Ok(Some(Changed(rel))) => self.changed(l, rel)
       Ok(Some(Edit(ws, path, text, base, reply))) => {
-        let (status, body) = self.edit(w, ws, path, text, if base == "\u{0}" { None } else { Some(base) })
+        let (status, body) = self.edit(ws, path, text, if base == "\u{0}" { None } else { Some(base) })
         let _ = reply.send(base_codec::json_stringify(base_codec::json_arr([base_codec::json_int(status), base_codec::json_str(body)])))
         if status == 200 { self.look_all(w, l, h, plane) }
       }
@@ -165,32 +196,32 @@ fn Memory::run(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : h
 }
 
 // `#changed`: an edit of a workspace's memory looked at once it settled.
-fn Memory::changed(self : Memory, w : World, l : Levels, rel : String) -> Unit {
+fn Memory::changed(self : Memory, l : Levels, rel : String) -> Unit {
   let parts = rel.split("/")
-  let ws = if parts[0] == "workspaces" { if parts.length() > 1 { parts[1] } else { "" } } else { self.home_ws(w).unwrap_or("") }
+  let ws = if parts[0] == "workspaces" { if parts.length() > 1 { parts[1] } else { "" } } else { self.home_ws().unwrap_or("") }
   let what = if parts[0] == "workspaces" { if parts.length() > 2 { parts[2] } else { "" } } else { parts[0] }
   if ws == "" || (what != "MEMORY.md" && what != MEMORY_PROJECTS && what != "skills" && what != "") { return }
   // timer: a debounce of a burst (an edit looked at once it settled)
-  l.settle.set(ws, clock_now_ms(w) + SETTLE_MS)
+  l.settle.set(ws, host_shim::wall_ms() + SETTLE_MS)
 }
 
-fn Memory::is_member(self : Memory, w : World, ws : String) -> Bool {
-  ws != "" && self.store(w).membership(ws, clock_now_ms(w).to_double() / 1000.0).is_some()
+fn Memory::is_member(self : Memory, ws : String) -> Bool {
+  ws != "" && self.store().membership(ws, host_shim::wall_ms().to_double() / 1000.0).is_some()
 }
 
 fn b64(b : Bytes) -> String { base_codec::base64_encode(b) }
 
 // `handle`: another station's `memory.*` in workspace `ws` (the transport checked it is of it).
-fn Memory::serve(self : Memory, w : World, req : host_mesh::PeerRequest) -> Unit {
+fn Memory::serve(self : Memory, req : host_mesh::PeerRequest) -> Unit {
   let request = match base_codec::json_parse(req.request) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
-  let answer = self.answer(w, req.workspace, req.method(), request)
+  let answer = self.answer(req.workspace, req.method(), request)
   req.answer(match answer { Ok(v) => Ok(host_mesh::PeerAnswer::of(v, None)); Err(e) => Err(e) })
 }
 
-fn Memory::answer(self : Memory, w : World, ws : String, method : String, request : base_codec::Json) -> Result[base_codec::Json, String] {
-  if !self.is_member(w, ws) { return Err("not a workspace of this station's") }
+fn Memory::answer(self : Memory, ws : String, method : String, request : base_codec::Json) -> Result[base_codec::Json, String] {
+  if !self.is_member(ws) { return Err("not a workspace of this station's") }
   match method {
-    "memory.get" => match self.look(w, ws) {
+    "memory.get" => match self.look(ws) {
       Err(e) => Err(e)
       Ok(_) => {
         let files : Array[(String, base_codec::Json)] = []
@@ -199,7 +230,7 @@ fn Memory::answer(self : Memory, w : World, ws : String, method : String, reques
       }
     }
     "memory.blobs" => {
-      let (kept, _) = self.state(w, ws)
+      let (kept, _) = self.state(ws)
       let out : Array[(String, base_codec::Json)] = []
       let mut bytes = 0
       match base_codec::json_get(request, "hashes") {
@@ -210,19 +241,19 @@ fn Memory::answer(self : Memory, w : World, ws : String, method : String, reques
           let mut named = false
           for p in kept.files.keys() { match kept.files.get(p) { Some(r) if r.hash == h || r.prev.contains(h) => named = true; _ => () } }
           if !named { continue }
-          match self.content(w, h) { Some(c) => { out.push((h, base_codec::json_str(b64(c)))); bytes = bytes + c.length() }; None => () }
+          match self.content(h) { Some(c) => { out.push((h, base_codec::json_str(b64(c)))); bytes = bytes + c.length() }; None => () }
         } }
         _ => ()
       }
       Ok(base_codec::json_obj([("blobs", base_codec::json_obj(out))]))
     }
-    "memory.put" => self.put(w, ws, request)
+    "memory.put" => self.put(ws, request)
     _ => Err("unknown memory method")
   }
 }
 
-fn Memory::put(self : Memory, w : World, ws : String, request : base_codec::Json) -> Result[base_codec::Json, String] {
-  let _ = self.look(w, ws)?
+fn Memory::put(self : Memory, ws : String, request : base_codec::Json) -> Result[base_codec::Json, String] {
+  let _ = self.look(ws)?
   let theirs : Map[String, Rec] = Map::new()
   match base_codec::json_get(request, "files") {
     Some(Obj(fs)) => { for kv in fs {
@@ -238,7 +269,7 @@ fn Memory::put(self : Memory, w : World, ws : String, request : base_codec::Json
     Some(Obj(fs)) => { for kv in fs { match kv.1 { Str(s) => match base_codec::base64_decode(s) { Some(b) if sha_hex(b) == kv.0 => given.set(kv.0, b); _ => () }; _ => () } } }
     _ => ()
   }
-  if self.take(w, ws, theirs, given)? { if self.mend(w, ws)? { self.save(ws) } }
+  if self.take(ws, theirs, given)? { if self.mend(ws)? { self.save(ws) } }
   Ok(base_codec::json_obj([("taken", base_codec::json_bool(true))]))
 }
 
@@ -248,20 +279,45 @@ fn before(e : String) -> Bool {
   l.contains("unsupported peer method") || l.contains("unknown memory method") || l.contains("session and task key are required") || l.contains("unsupported peer request") || l.contains("unknown method")
 }
 
+fn Memory::hub_changed_on(self : Memory, l : Levels, ws : String) -> Unit {
+  let _ = self
+  let key = ws + "|" + host_mesh::hub_peer_id()
+  let _ = l.level_at.remove(key)
+  let _ = l.retries.remove(key)
+}
+
 // `#lookAll`: each workspace's files looked at, and each station of it brought level where it is not yet.
 fn Memory::look_all(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : host_mesh::PlaneInbox) -> Unit {
-  let store = self.store(w)
+  self.look_all_on(clock_now_ms(w), l, plane, fn(rws : String, rpeer : String, token : Int64, request : base_codec::Json) -> Unit {
+    let _ = plane.ask_to(Some(rws), rpeer, request, None, host_mesh::Reply::{ queue: h.answers, token: token, wake: 0L })
+  }, on_err=fn(line : String) -> Unit { log_memory(w, line) })
+}
+
+fn Memory::look_all_on(
+  self : Memory,
+  now_ms : Int64,
+  l : Levels,
+  plane : host_mesh::PlaneInbox,
+  send_req : (String, String, Int64, base_codec::Json) -> Unit,
+  on_err : (String) -> Unit = fn(_ : String) -> Unit { () },
+) -> Unit {
+  let store = self.store()
   let st = match store.state { Some(s) => s; None => return }
   if st.rig.is_some() { return }
-  for m in store.full_memberships(clock_now_ms(w).to_double() / 1000.0) {
+  for m in store.full_memberships(now_ms.to_double() / 1000.0) {
     let ws = m.workspace
+    let via_hub = plane.hub_carries_ws(ws)
     let peers : Array[String] = []
-    for p in m.peers { match base_codec::json_get(p, "id") { Some(Str(id)) if memory_hex64(id) && id != st.station => peers.push(id); _ => () } }
-    if !self.kept.contains(ws) || self.dirty.contains(ws) {
-      match self.look(w, ws) { Err(e) => { log_memory(w, "the memory's files not read: " + e); continue }; Ok(_) => () }
+    if via_hub {
+      peers.push(host_mesh::hub_peer_id())
+    } else {
+      for p in m.peers { match base_codec::json_get(p, "id") { Some(Str(id)) if memory_hex64(id) && id != st.station => peers.push(id); _ => () } }
     }
-    // (none asked before the mesh listens: the plane's roster watch says when it does)
-    if plane.on_mesh() { for p in peers { self.bring(w, l, h, plane, p, ws) } }
+    if !self.kept.contains(ws) || self.dirty.contains(ws) {
+      match self.look(ws) { Err(e) => { on_err("the memory's files not read: " + e); continue }; Ok(_) => () }
+    }
+    // (none asked before the mesh listens unless the hub carries this workspace)
+    if via_hub || plane.on_mesh() { for p in peers { self.bring_on(l, p, ws, send_req) } }
   }
 }
 
@@ -269,6 +325,19 @@ fn log_memory(w : World, line : String) -> Unit { io_eprintln(w, "memory: " + li
 
 // `#bring`: an exchange with `peer` begun unless one is under way, it waits to be tried again, or it is level.
 fn Memory::bring(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : host_mesh::PlaneInbox, peer : String, ws : String) -> Unit {
+  let _ = w
+  self.bring_on(l, peer, ws, fn(rws : String, rpeer : String, token : Int64, request : base_codec::Json) -> Unit {
+    let _ = plane.ask_to(Some(rws), rpeer, request, None, host_mesh::Reply::{ queue: h.answers, token: token, wake: 0L })
+  })
+}
+
+fn Memory::bring_on(
+  self : Memory,
+  l : Levels,
+  peer : String,
+  ws : String,
+  send_req : (String, String, Int64, base_codec::Json) -> Unit,
+) -> Unit {
   let key = ws + "|" + peer
   if l.going.contains(key) { return }
   match l.retries.get(key) { Some(r) if r.due > 0L => return; _ => () }
@@ -278,27 +347,51 @@ fn Memory::bring(self : Memory, w : World, l : Levels, h : MemoryHandle, plane :
   let token = l.next
   l.runs.set(token, LevelRun::{ ws: ws, peer: peer, phase: "get", theirs: Map::new(), supports: false, wanted: [], wi: 0, given: Map::new(), give: [], gi: 0, synced: "" })
   l.going.set(key, token)
-  self.send(l, h, plane, token, base_codec::json_obj([("method", base_codec::json_str("memory.get"))]))
-}
-
-fn Memory::send(self : Memory, l : Levels, h : MemoryHandle, plane : host_mesh::PlaneInbox, token : Int64, request : base_codec::Json) -> Unit {
-  let run = match l.runs.get(token) { Some(r) => r; None => return }
-  let _ = plane.ask_to(Some(run.ws), run.peer, request, None, host_mesh::Reply::{ queue: h.answers, token: token, wake: 0L })
+  send_req(ws, peer, token, base_codec::json_obj([("method", base_codec::json_str("memory.get"))]))
 }
 
 fn Memory::heard(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : host_mesh::PlaneInbox, r : host_mesh::PeerReply) -> Unit {
-  let run = match l.runs.get(r.token) { Some(x) => x; None => return }
-  match r.result {
-    Err(e) => self.level_failed(w, l, h, plane, r.token, e)
-    Ok(a) => match self.step(w, l, h, plane, r.token, run, a.json()) {
+  let send_req = fn(rws : String, rpeer : String, token : Int64, request : base_codec::Json) -> Unit {
+    let _ = plane.ask_to(Some(rws), rpeer, request, None, host_mesh::Reply::{ queue: h.answers, token: token, wake: 0L })
+  }
+  let on_done = fn() -> Unit { self.look_all(w, l, h, plane) }
+  let res : Result[base_codec::Json, String] = match r.result {
+    Ok(a) => Ok(a.json())
+    Err(e) => Err(e)
+  }
+  self.heard_on(l, r.token, res, host_runtime::cancelled(h.stop), send_req, on_done, on_err=fn(line : String) -> Unit { log_memory(w, line) })
+}
+
+fn Memory::heard_on(
+  self : Memory,
+  l : Levels,
+  token : Int64,
+  result : Result[base_codec::Json, String],
+  stopping : Bool,
+  send_req : (String, String, Int64, base_codec::Json) -> Unit,
+  on_done : () -> Unit,
+  on_err : (String) -> Unit = fn(_ : String) -> Unit { () },
+) -> Unit {
+  let run = match l.runs.get(token) { Some(x) => x; None => return }
+  match result {
+    Err(e) => self.level_failed_on(l, token, e, stopping, on_done, on_err)
+    Ok(got) => match self.step_on(l, token, run, got, send_req, on_done) {
       Ok(_) => ()
-      Err(e) => self.level_failed(w, l, h, plane, r.token, e)
+      Err(e) => self.level_failed_on(l, token, e, stopping, on_done, on_err)
     }
   }
 }
 
 // The exchange's next step, with what the station said to the last.
-fn Memory::step(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : host_mesh::PlaneInbox, token : Int64, run : LevelRun, got : base_codec::Json) -> Result[Unit, String] {
+fn Memory::step_on(
+  self : Memory,
+  l : Levels,
+  token : Int64,
+  run : LevelRun,
+  got : base_codec::Json,
+  send_req : (String, String, Int64, base_codec::Json) -> Unit,
+  on_done : () -> Unit,
+) -> Result[Unit, String] {
   let ws = run.ws
   match run.phase {
     "get" => {
@@ -307,7 +400,7 @@ fn Memory::step(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : 
         _ => ()
       }
       run.supports = run.theirs.contains(MEMORY_PROJECTS) || (match base_codec::json_get(got, "supports") { Some(Arr(xs)) => { let mut has = false; for x in xs { if x is Str("PROJECTS.jsonl") { has = true } }; has }; _ => false })
-      let _ = self.look(w, ws)?
+      let _ = self.look(ws)?
       let kept = match self.kept.get(ws) { Some(k) => k; None => return Err("no records") }
       // (their versions this station has not, and the version both came from where it is not kept)
       let maybe : Array[Rec] = []
@@ -334,34 +427,40 @@ fn Memory::step(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : 
       if maybe.length() > 0 {
         let hs : Array[base_codec::Json] = []
         for m in maybe { hs.push(base_codec::json_str(m.hash)) }
-        let have = self.program.ask(w, "have", [("blobs", base_codec::json_str(self.blobs())), ("hashes", base_codec::json_arr(hs))])?
+        let have = (self.ask_program)("have", [("blobs", base_codec::json_str(self.blobs())), ("hashes", base_codec::json_arr(hs))])?
         let flags = match base_codec::json_get(have, "have") { Some(Arr(xs)) => xs; _ => [] }
         for i in 0..<maybe.length() { if !(i < flags.length() && flags[i] is Bool(true)) { run.wanted.push(maybe[i]) } }
       }
       if run.wanted.length() == 0 {
-        let _ = self.take(w, ws, run.theirs, Map::new())?
+        let _ = self.take(ws, run.theirs, Map::new())?
         self.snapshot(run)
-        return self.put_next(w, l, h, plane, token, run)
+        return self.put_next_on(l, token, run, send_req, on_done)
       }
       run.phase = "blobs"
-      self.blobs_next(l, h, plane, token, run)
+      self.blobs_next_on(token, run, send_req)
     }
     "blobs" => {
       match base_codec::json_get(got, "blobs") {
         Some(Obj(fs)) => { for kv in fs { match kv.1 { Str(s) => match base_codec::base64_decode(s) { Some(b) if sha_hex(b) == kv.0 => run.given.set(kv.0, b); _ => () }; _ => () } } }
         _ => ()
       }
-      if run.wi < run.wanted.length() { return self.blobs_next(l, h, plane, token, run) }
-      let _ = self.look(w, ws)?
-      let _ = self.take(w, ws, run.theirs, run.given)?
+      if run.wi < run.wanted.length() { return self.blobs_next_on(token, run, send_req) }
+      let _ = self.look(ws)?
+      let _ = self.take(ws, run.theirs, run.given)?
       self.snapshot(run)
-      self.put_next(w, l, h, plane, token, run)
+      self.put_next_on(l, token, run, send_req, on_done)
     }
-    _ => self.put_next(w, l, h, plane, token, run)
+    _ => self.put_next_on(l, token, run, send_req, on_done)
   }
 }
 
-fn Memory::blobs_next(self : Memory, l : Levels, h : MemoryHandle, plane : host_mesh::PlaneInbox, token : Int64, run : LevelRun) -> Result[Unit, String] {
+fn Memory::blobs_next_on(
+  self : Memory,
+  token : Int64,
+  run : LevelRun,
+  send_req : (String, String, Int64, base_codec::Json) -> Unit,
+) -> Result[Unit, String] {
+  let _ = self
   let batch : Array[base_codec::Json] = []
   let mut bytes = 0L
   while run.wi < run.wanted.length() && (batch.length() == 0 || bytes + run.wanted[run.wi].size <= MEMORY_BATCH_BYTES.to_int64()) {
@@ -369,7 +468,7 @@ fn Memory::blobs_next(self : Memory, l : Levels, h : MemoryHandle, plane : host_
     batch.push(base_codec::json_str(run.wanted[run.wi].hash))
     run.wi = run.wi + 1
   }
-  self.send(l, h, plane, token, base_codec::json_obj([("method", base_codec::json_str("memory.blobs")), ("hashes", base_codec::json_arr(batch))]))
+  send_req(run.ws, run.peer, token, base_codec::json_obj([("method", base_codec::json_str("memory.blobs")), ("hashes", base_codec::json_arr(batch))]))
   Ok(())
 }
 
@@ -388,7 +487,14 @@ fn Memory::snapshot(self : Memory, run : LevelRun) -> Unit {
   run.phase = "put"
 }
 
-fn Memory::put_next(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : host_mesh::PlaneInbox, token : Int64, run : LevelRun) -> Result[Unit, String] {
+fn Memory::put_next_on(
+  self : Memory,
+  l : Levels,
+  token : Int64,
+  run : LevelRun,
+  send_req : (String, String, Int64, base_codec::Json) -> Unit,
+  on_done : () -> Unit,
+) -> Result[Unit, String] {
   while run.gi < run.give.length() {
     let files : Array[(String, base_codec::Json)] = []
     let blobs : Array[(String, base_codec::Json)] = []
@@ -396,13 +502,13 @@ fn Memory::put_next(self : Memory, w : World, l : Levels, h : MemoryHandle, plan
     while run.gi < run.give.length() && (files.length() == 0 || bytes + run.give[run.gi].1.size <= MEMORY_BATCH_BYTES.to_int64()) {
       let (path, r) = run.give[run.gi]
       run.gi = run.gi + 1
-      let c = if r.hash == "" { None } else { self.content(w, r.hash) }
+      let c = if r.hash == "" { None } else { self.content(r.hash) }
       if r.hash != "" && c.is_none() { continue }
       files.push((path, r.to_json()))
       match c { Some(b) => { blobs.push((r.hash, base_codec::json_str(b64(b)))); bytes = bytes + b.length().to_int64() }; None => () }
     }
     if files.length() > 0 {
-      self.send(l, h, plane, token, base_codec::json_obj([("method", base_codec::json_str("memory.put")), ("files", base_codec::json_obj(files)), ("blobs", base_codec::json_obj(blobs))]))
+      send_req(run.ws, run.peer, token, base_codec::json_obj([("method", base_codec::json_str("memory.put")), ("files", base_codec::json_obj(files)), ("blobs", base_codec::json_obj(blobs))]))
       return Ok(())
     }
   }
@@ -412,11 +518,11 @@ fn Memory::put_next(self : Memory, w : World, l : Levels, h : MemoryHandle, plan
   let _ = l.retries.remove(key)
   let _ = l.going.remove(key)
   let _ = l.runs.remove(token)
-  self.look_all(w, l, h, plane)
+  on_done()
   Ok(())
 }
 
-fn Memory::level_failed(self : Memory, w : World, l : Levels, h : MemoryHandle, plane : host_mesh::PlaneInbox, token : Int64, e : String) -> Unit {
+fn Memory::level_failed_on(self : Memory, l : Levels, token : Int64, e : String, stopping : Bool, on_done : () -> Unit, on_err : (String) -> Unit) -> Unit {
   let run = match l.runs.get(token) { Some(r) => r; None => return }
   let key = run.ws + "|" + run.peer
   let _ = l.runs.remove(token)
@@ -426,12 +532,17 @@ fn Memory::level_failed(self : Memory, w : World, l : Levels, h : MemoryHandle, 
     let _ = l.retries.remove(key)
     return
   }
-  log_memory(w, "the memory was not brought level with a station " + (if run.peer.length() > 12 { run.peer.slice(0, 12) } else { run.peer }) + " of " + run.ws + ": " + e)
-  if host_runtime::cancelled(h.stop) { return }
+  // (the hub kept another station's version written meanwhile, now taken: brought level again at once, merging it)
+  if e == "cas_mismatch" || e.starts_with("cas_mismatch:") {
+    let _ = l.retries.remove(key)
+    if !stopping { on_done() }
+    return
+  }
+  on_err("the memory was not brought level with a station " + (if run.peer.length() > 12 { run.peer.slice(0, 12) } else { run.peer }) + " of " + run.ws + ": " + e)
+  if stopping { return }
   let wait = match l.retries.get(key) { Some(r) => if r.wait * 2L > MEMORY_RETRY_MOST_MS { MEMORY_RETRY_MOST_MS } else { r.wait * 2L }; None => MEMORY_RETRY_MS }
   // timer: a retry after a failure, with a backoff
-  l.retries.set(key, Retry::{ wait: wait, due: clock_now_ms(w) + wait })
-  let _ = plane
+  l.retries.set(key, Retry::{ wait: wait, due: host_shim::wall_ms() + wait })
 }
 
 let MEMORY_STOPPING : String = "{\"error\":\"station stopping\"}"

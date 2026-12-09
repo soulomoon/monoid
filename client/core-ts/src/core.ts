@@ -22,7 +22,7 @@ import { Data, holds } from "./data.ts";
 import { chatDerive } from "./views/views.ts";
 import { Doing, FAILED_SHOWN_MS, heavy } from "./doing.ts";
 import { DriveKept } from "./drive-kept.ts";
-import { CoreError, HostError, asCoreError, failedIn } from "./error.ts";
+import { CoreError, HostError, asCoreError, failedIn, hostFailedLine } from "./error.ts";
 import { HEDGE, type Host } from "./host.ts";
 import { t } from "./i18n.ts";
 import { markdown } from "./markdown.ts";
@@ -48,13 +48,15 @@ import { install as installStationCalls } from "./station/calls.ts";
 import { install as installScreens, screenViewAuthOf } from "./screens.ts";
 import { install as installTerminals, terminalViewAuthOf } from "./terminals.ts";
 import { install as installFarview, farviewViewAuthOf } from "./farview.ts";
+import { install as installScheduling } from "./scheduling.ts";
 import { Composers, install as installComposer } from "./composer.ts";
 import { StationsSync } from "./station/sync.ts";
 import { SendTrace } from "./station/send-trace.ts";
 import { StationTopics } from "./station/topics.ts";
 import type { StationWire } from "./station/wire.ts";
 import { HubConnectors } from "./station/hub-connectors.ts";
-import type { Mesh } from "./mesh.ts";
+import { HubShown } from "./station/hub-shown.ts";
+import { type Mesh, readDeviceId } from "./mesh.ts";
 import { credentialsFor, meshWire } from "./station/mesh-wire.ts";
 import type { Iroh } from "./iroh.ts";
 import { ViewCalls } from "./views/calls.ts";
@@ -76,7 +78,7 @@ import { Rigs } from "./rigs.ts";
 import { Devices } from "./devices.ts";
 import { Signer } from "./lock.ts";
 import { EarlyReads, PersonalLock } from "./personal-lock.ts";
-import { answersOf, asked, bindPerson, enrolled, inForceOf, keepToPerson, lockSeen, movedBySelf, movedHere, ownLockEnv, ownLockFor, personStations, personalStations, pinHash, refusedAgain, safeNow, signerKnown, signerLoading, signerOf, signsAs, takeOffBound, tellStations, tookOrRefused, withBound } from "./views/lock.ts";
+import { answersOf, asked, bindPerson, enrolled, hubCarried, inForceOf, keepToPerson, lockSeen, movedBySelf, movedHere, ownLockEnv, ownLockFor, personStations, personalStations, pinHash, refusedAgain, safeNow, signerKnown, signerLoading, signerOf, signsAs, takeOffBound, tellStations, tookOrRefused, withBound } from "./views/lock.ts";
 import { personalBegin, personalCancel, personalDialled, personalPairState, personalProve, personalUnverified } from "./views/pair.ts";
 import { envOf, Views } from "./views/views.ts";
 import * as xshare from "./views/xshare.ts";
@@ -86,6 +88,8 @@ import * as lockCalls from "./views/lock.ts";
 import * as pairing from "./views/pair.ts";
 import * as vaultCalls from "./views/vault.ts";
 import * as passwordCalls from "./views/passwords.ts";
+import * as pluginCalls from "./views/plugins.ts";
+import * as pluginModules from "./views/plugin-module.ts";
 import * as waysCalls from "./views/ways-stations.ts";
 import * as stationMarkCalls from "./views/station-marks.ts";
 import * as presetCalls from "./views/presets.ts";
@@ -191,6 +195,7 @@ export class Inner {
   cloudSync!: CloudSync;
   stations!: StationsSync;
   hubConnectors!: HubConnectors;
+  hubShown!: HubShown;
   stationTopics!: StationTopics;
   views!: Views;
   /// The iroh this host has, and the mesh over it once up (mesh.ts).
@@ -198,6 +203,9 @@ export class Inner {
   /// None until a wire over the mesh is made (a core whose stations answer otherwise has none).
   mesh: () => Effect.Effect<Mesh, CoreError> = () => Effect.fail(new CoreError("unsupported", t("station.core.oneWay")));
   meshNow: () => Mesh | null = () => null;
+  // A supplied wire can provide its own device identity through its mesh.
+  deviceId: () => Effect.Effect<string, CoreError> = () =>
+    Effect.catch(Effect.map(this.mesh(), (mesh) => mesh.deviceId()), () => readDeviceId(this.host));
   attention!: Attention;
   choose!: Choose;
   /// A person's presets and starred models as their devices carry them (views/presets.ts).
@@ -232,6 +240,8 @@ export class Inner {
   calls = new Map<string, Fiber.Fiber<unknown, unknown>>();
   /// Synchronous cleanup hooks for cancellable calls (e.g. releasing a view name before async fiber finalizers finish).
   callCancels = new Map<string, () => void>();
+  /// Calls (`client/id`) whose `chat.send`/`chat.sendTo` message is already persisted in the outbox.
+  callOutboxKept = new Set<string>();
   doing = new Doing();
   /// What is being written in each chat (composer.ts).
   composers!: Composers;
@@ -361,8 +371,10 @@ export class Core {
       inner.runner.onIgnored = (what, error) => {
         const span = inner.tracer.root("ignored", Kind.Internal);
         span.set("stillfail.ignored", what);
-        failedIn(span, asCoreError(error));
+        const said = asCoreError(error);
+        failedIn(span, said);
         span.end();
+        logHostFailed(what, said);
       };
       inner.waited = new Waited(() => inner.host.nowMs());
       inner.status = new Status(inner.host, inner.runner, inner.waited);
@@ -402,7 +414,13 @@ export class Core {
         importFormer(inner.host, inner.runner, inner.data, inner.accounts.list().map((a) => a.sub), db);
       // What was done here and kept in it goes on once the database is published (opened after the start: deferred or signed in).
       inner.data.onPublished = (db) => inner.views?.local.opened(db);
-      inner.data.onSignedOut = (sub, me) => inner.cloudSync?.signedOut(sub, me);
+      // (an archive held for a station that left its workspace is never sent: local.ts `held`)
+      inner.data.onForgotten = (station) => inner.views?.local.forgetStation(station);
+      inner.data.onSignedOut = (sub, me) => {
+        inner.cloudSync?.signedOut(sub, me);
+        pluginModules.forgetAccount(inner, sub);
+      };
+      inner.data.onWorkspaceDropped = (sub, ws) => pluginModules.forgetWorkspace(inner, sub, ws);
       inner.data.onNote = () => inner.status.setDb(inner.data.notes);
       inner.data.onRoomAgain = (kept) => inner.stations?.roomAgain(kept);
       inner.data.onReplay = (affected) => inner.stations?.replayWrites(affected);
@@ -479,9 +497,11 @@ export class Core {
       prefs.followApp(inner.data);
       // What goes out is what the clients' types say (client/core-ts/src/shapes/schema.ts).
       store.setShaped((path, error) => console.warn(`[shape] dropped ${path}: ${error}`));
-      store.setHeld((topic, forUi) => topic.topic === "draft"
-        ? inner.composers.readDraft(String(topic.station), String(topic.chat))
-        : forUi ? inner.data.held(topic) : inner.data.shared(topic), (topic) => inner.data.release(topic));
+      store.setHeld((topic, forUi) => {
+        if (topic.topic === "draft") return inner.composers.readDraft(String(topic.station), String(topic.chat));
+        if (topic.topic === "admin" && inner.cloudSync.adminDenial(String(topic.account))) return undefined;
+        return forUi ? inner.data.held(topic) : inner.data.shared(topic);
+      }, (topic) => inner.data.release(topic));
       inner.data.onChange((topic) => {
         if (topic.topic === "*") {
           for (const [ws] of inner.workspaces.owned()) syncWorkspaceAuth(inner, ws);
@@ -506,10 +526,13 @@ export class Core {
       inner.hubConnectors = new HubConnectors(inner);
       inner.stationTopics = new StationTopics(inner, inner.stations);
       inner.router.owners.push(inner.stationTopics);
+      inner.hubShown = new HubShown(inner);
+      inner.router.owners.push(inner.hubShown);
       installStationCalls();
       installScreens();
       installTerminals();
       installFarview();
+      installScheduling();
       inner.composers = new Composers(inner);
       installComposer();
       inner.views = new Views(envOf(inner));
@@ -532,6 +555,7 @@ export class Core {
       pairing.install(inner);
       vaultCalls.install(inner);
       passwordCalls.install(inner);
+      pluginCalls.install(inner);
       waysCalls.install(inner);
       stationMarkCalls.install(inner);
       inner.presets = presetCalls.install(inner);
@@ -573,6 +597,8 @@ export class Core {
         runner: inner.runner,
         store: inner.store,
         mesh: () => inner.mesh(),
+        // (carried by the Hub as `views/lock.ts` `hubCarried` says: its way now, else its workspace given one)
+        hubRouted: (at) => hubCarried(inner, at),
         credentials: credentialsFor(inner, () => inner.meshNow()),
         relays: (workspace) => inner.cloudSync.workspaceRelays(workspace),
         off: (workspace) => inner.cloudSync.workspaceOff(workspace),
@@ -583,7 +609,7 @@ export class Core {
           runner: inner.runner,
           early,
           cloud: (sub, method, path, body) => inner.provider.request(sub, method, path, body),
-          device: () => Effect.map(inner.mesh(), (m) => m.deviceId()),
+          device: () => inner.deviceId(),
           signBase: (bytes) => Effect.flatMap(inner.mesh(), (m) => (typeof m.sign === "function" ? Effect.succeed(hex(m.sign(bytes).signature)) : Effect.fail(new CoreError("personal_no_key", "mesh signer unavailable")))),
           label: () => prefs.deviceName(inner.data) ?? "",
           signKey: () => signerOf(inner),
@@ -699,8 +725,27 @@ export class Core {
       };
       inner.router.owners.push({ owns: (topic) => topic.topic === "rigs" || topic.topic === "devices", start: shown, resume: shown });
       // This person's chats' grants of their phone, as each station says them.
+      const readAdbShown = (topic: Topic) => {
+        if (topic.topic === "adbCard" && typeof topic.station === "string") {
+          if (inner.stations.reachable(topic.station)) inner.runner.fork(Effect.ignore(inner.adb.readGrants(topic.station, false)));
+          return;
+        }
+        for (const [ws] of inner.workspaces.owned()) {
+          const view = inner.data.shared({ topic: "workspace", workspace: ws });
+          for (const s of isObject(view) && Array.isArray(view.stations) ? view.stations : []) {
+            if (!isObject(s) || typeof s.id !== "string") continue;
+            const address = `${ws}/${s.id}`;
+            if (inner.stations.reachable(address)) inner.runner.fork(Effect.ignore(inner.adb.readGrants(address, false)));
+          }
+        }
+      };
+      const adbShownFor = (address: string): boolean =>
+        inner.store.liveTopics().some((topic) =>
+          inner.store.inUse(topic) && (topic.topic === "adbShare" || (topic.topic === "adbCard" && topic.station === address)),
+        );
+      inner.router.owners.push({ owns: (topic) => topic.topic === "adbShare" || topic.topic === "adbCard", start: readAdbShown, resume: readAdbShown });
       inner.stations.also.push({
-        read: (address) => inner.adb.readGrants(address),
+        read: (address) => inner.adb.readGrants(address, !adbShownFor(address)),
         event: (address, name, data, readGen) =>
           name === "adb-grant"
             ? inner.adb.heard(address, data, readGen)
@@ -833,6 +878,9 @@ export class Core {
       });
       // An account signed in has its database opened; one signed out, removed (before what it reached is let go).
       inner.accounts.onChange((removed) => {
+        if (removed && removed.length > 0) {
+          hooks.accountsChangedPasswords?.(inner);
+        }
         const subs = inner.accounts.list().map((a) => a.sub);
         inner.store.authGen.syncAccounts(subs);
         inner.adb.accountsKnown();
@@ -1214,8 +1262,10 @@ export class Core {
       doing = inner.doing.start(name, asked, inner.host.nowMs());
     }
     // Each call is a trace: what it asks of stations and still.fail cloud are its spans. One that asks nothing and
-    // answers at once is not sent (trace.ts QUIET_MS).
-    const span = inner.tracer.root(name, Kind.Internal);
+    // answers at once is not sent (trace.ts QUIET_MS). `client.*` calls are local/telemetry lifecycle calls (mirroring
+    // pion client_trace.pion) that emit their own spans when needed and must not emit slow-RPC spans colliding with
+    // telemetry names such as `client.error` or `client.wake`.
+    const span = name.startsWith("client.") ? inner.tracer.unsampled(name, Kind.Internal) : inner.tracer.root(name, Kind.Internal);
     span.quiet();
     const station = callStation(call);
     if (station !== null) span.set("stillfail.station", stationId(station));
@@ -1282,8 +1332,9 @@ export class Core {
         Effect.sync(() => {
           inner.calls.delete(key);
           inner.callCancels.delete(key);
+          const keptInOutbox = inner.callOutboxKept.delete(key);
           span.cancel();
-          const cancelled = new CoreError("cancelled", t("core-misc.call.cancelled"));
+          const cancelled = new CoreError(keptInOutbox ? "outbox_kept" : "cancelled", t("core-misc.call.cancelled"));
           // Its resource ends with it: the page's progress counts it as failed.
           if (loads && resource) {
             loads.end(resource, inner.host.nowMs(), cancelled.message);
@@ -1297,13 +1348,17 @@ export class Core {
       Effect.exit,
       Effect.flatMap((exit) =>
         Effect.gen(function* () {
+          inner.callOutboxKept.delete(key);
           if (stoppable) {
             inner.calls.delete(key);
             inner.callCancels.delete(key);
           }
           const result: { ok: unknown } | { err: CoreError } =
             exit._tag === "Success" ? { ok: exit.value } : { err: failureOf(exit.cause) };
-          if ("err" in result) failedIn(span, result.err);
+          if ("err" in result) {
+            failedIn(span, result.err);
+            logHostFailed(name, result.err);
+          }
           if (loads && resource) {
             const said = "ok" in result ? (result.ok instanceof Beside ? result.ok.value : result.ok) : undefined;
             const status = isObject(said) ? said.status : undefined;
@@ -1372,6 +1427,13 @@ function failureOf(cause: Cause.Cause<unknown>): CoreError {
   return asCoreError(Cause.squash(cause));
 }
 
+/// `what` failed under the core: said in this device's log too (a trace goes only where the person lets it, and is not
+/// what their feedback carries), or 「此设备上的操作失败」 is all anyone has of it.
+function logHostFailed(what: string, error: CoreError): void {
+  const line = hostFailedLine(what, error);
+  if (line !== null) console.warn(line);
+}
+
 export function answer(id: RequestId, result: { ok: unknown } | { err: CoreError }, gen?: WireGen): CoreMessage {
   if (!("ok" in result)) return gen ? { id, error: result.err, ...gen } : { id, error: result.err };
   if (result.ok instanceof Beside) return gen ? { id, ok: result.ok.value, bytes: result.ok.bytes, ...gen } : { id, ok: result.ok.value, bytes: result.ok.bytes };
@@ -1400,7 +1462,7 @@ export function entryTargetsOf(me: unknown): Record<string, string> {
 
 /// Resolves the authoritative authorization target (`account`, `workspace`, `vault`) and whether a parsed
 /// `Call` is a protected write RPC that must carry matching `CallAuth` on a handshaked connection.
-function callAuthTarget(
+export function callAuthTarget(
   inner: Inner,
   client: ClientId,
   call: Call,
@@ -1419,6 +1481,9 @@ function callAuthTarget(
         ...(v !== undefined ? { vault: v } : {}),
       };
     }
+    case "plugin":
+      // (every `plugin.*` call but an ask read and a module read writes, held to the workspace it names: views/plugins.ts)
+      return { protectedWrite: call.call.kind !== "inspectAsk" && call.call.kind !== "module", workspace: call.call.workspace };
     case "lock": {
       const action = call.name;
       const readOnly = action === "state" || action === "prompts";
@@ -1454,6 +1519,9 @@ function callAuthTarget(
         ...(bound ? { workspace: bound.workspace, viewAuthGen: bound.authGen } : {}),
       };
     }
+    case "scheduling":
+      // (read-only: what the workspace's stations say of its policy, asked under its permissions)
+      return { protectedWrite: false, workspace: ofAddress(call.call.stations[0]!) };
     case "farview": {
       if (call.call.kind === "view") {
         return { protectedWrite: false, workspace: ofAddress(call.call.station) };
@@ -1464,6 +1532,13 @@ function callAuthTarget(
         ...(bound ? { workspace: bound.workspace, viewAuthGen: bound.authGen } : {}),
       };
     }
+    case "choose":
+      // (where a new chat goes, asked of a station: a write of the workspace's, as the Pion core gates it,
+      // cc_calls_choose_pick.pion `newChat.place`)
+      if (call.name === "newChat.place" && typeof call.params.scope === "string" && call.params.scope !== "") {
+        return { protectedWrite: true, workspace: call.params.scope };
+      }
+      return { protectedWrite: false };
     case "signOut":
     case "deleteAccount":
       return { protectedWrite: true, account: call.account };
@@ -1490,11 +1565,14 @@ function callAuthTarget(
       return { protectedWrite: true, ...(ws ? { workspace: ws } : {}) };
     }
     case "composer": {
-      const ws = call.key.startsWith("new:")
-        ? call.key.slice(4)
-        : call.key.includes("/")
-          ? ofAddress(call.key)
-          : undefined;
+      let ws: string | undefined;
+      if (call.key.startsWith("new:")) {
+        const rest = call.key.slice(4);
+        const board = rest.indexOf(":board:");
+        ws = board > 0 && board + 7 < rest.length ? rest.slice(0, board) : rest;
+      } else if (call.key.includes("/")) {
+        ws = ofAddress(call.key);
+      }
       return { protectedWrite: true, ...(ws ? { workspace: ws } : {}) };
     }
     case "stationJoin":

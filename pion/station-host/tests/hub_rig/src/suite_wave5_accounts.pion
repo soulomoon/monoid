@@ -1,0 +1,328 @@
+// Wave 5 Accounts live HTTP E2E suites:
+// 1. accounts-console-live-wave5: live loopback HTTP mock OpenCode Console + Go Gateway server
+//    covering near-expiry renewal, config-failure recovery without re-spending refresh token, and write-race guard.
+// 2. accounts-kimi-live-wave5: live loopback HTTP mock Kimi Auth + Kimi API server
+//    covering OAuth token refresh, live check_quota_full /usages parsing, and revoked refresh -> state:"login".
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "station_sys"
+
+fn w5_set_env(name : String, value : String) -> Unit {
+  let _ = setenv(name.as_cstr(), value.as_cstr(), 1)
+  let _ = name.length()
+  let _ = value.length()
+}
+
+fn w5_unset_env(name : String) -> Unit {
+  let _ = unsetenv(name.as_cstr())
+  let _ = name.length()
+}
+
+fn w5_json_str(doc : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(doc, key) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+
+fn suite_accounts_console_live(w : World) -> Unit {
+  let dir = station_sys::tmpdir() + "/sf-w5-console-" + station_sys::random_hex(6).unwrap_or("000000")
+  let home = dir + "/homes/oc1"
+  rig_assert(station_sys::mkdir_p(home), "mkdir console home")
+  let now = clock_now_ms(w)
+
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  rig_assert(listener >= 0, "tcp_listen console mock")
+  let port = tcp_local_port(w, listener)
+  let token_calls = AtomicInt::new(0)
+  let models_auth : Mutex[Array[String]] = Mutex::new([])
+
+  let routes = host_http::Routes::new()
+  routes.add("POST", "/console/auth/device/token", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(body : String) -> host_http::Reply {
+      let n = token_calls.fetch_add(1) + 1
+      if body.contains("refresh_token=rt_1") {
+        let resp = base_codec::json_stringify(base_codec::json_obj([
+          ("access_token", base_codec::json_str("st_2")),
+          ("refresh_token", base_codec::json_str("rt_2")),
+          ("expires_in", base_codec::json_int(2592000)),
+          ("org_id", base_codec::json_str("wrk_1")),
+        ]))
+        host_http::Reply::{ status: 200, body: resp }
+      } else {
+        let _ = n
+        host_http::Reply::{ status: 400, body: "{\"error\":\"invalid_grant\"}" }
+      }
+    })
+  }))
+  routes.add("GET", "/zen/go/v1/usage", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let mut auth = ""
+    for h in req.head.headers {
+      if h.name == "authorization" || h.name == "Authorization" { auth = h.value }
+    }
+    if auth == "Bearer st_2" || auth == "Bearer st_3" || auth == "Bearer sk-manual" {
+      host_http::Handler::Respond(host_http::Reply::{ status: 200, body: "{}" })
+    } else {
+      host_http::Handler::Respond(host_http::Reply::{ status: 401, body: "{\"error\":\"unauthorized\"}" })
+    }
+  }))
+  routes.add("GET", "/zen/go/v1/models", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let mut auth = ""
+    for h in req.head.headers {
+      if h.name == "authorization" || h.name == "Authorization" { auth = h.value }
+    }
+    let cur = models_auth.lock()
+    cur.push(auth)
+    models_auth.unlock()
+    if auth == "Bearer st_2" || auth == "Bearer st_3" || auth == "Bearer sk-manual" {
+      host_http::Handler::Respond(host_http::Reply::{ status: 200, body: "{\"data\":[{\"id\":\"kimi-k3\"}]}" })
+    } else {
+      host_http::Handler::Respond(host_http::Reply::{ status: 401, body: "{\"error\":\"unauthorized\"}" })
+    }
+  }))
+
+  let pub_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let pub_box = match pub_res { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let http_ready : Channel[Bool] = Channel::new(1)
+  let http_stop = host_runtime::CancelToken::new()
+
+  let write_cfg = fn(key : String, login : Bool) -> base_codec::Json {
+    let prof = base_codec::json_obj([
+      ("id", base_codec::json_str("oc1")),
+      ("home", base_codec::json_str("homes/oc1")),
+      ("access", base_codec::json_obj([
+        ("kind", base_codec::json_str("opencode-go")),
+        ("key", base_codec::json_str(key)),
+        ("login", base_codec::json_bool(login)),
+      ])),
+    ])
+    let cfg = base_codec::json_stringify(base_codec::json_obj([("profiles", base_codec::json_arr([prof]))]))
+    rig_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "write config.json")
+    prof
+  }
+
+  let write_console_file = fn(access : String, refresh : String, expires_at : Int64) -> Unit {
+    let doc = base_codec::json_stringify(base_codec::json_obj([
+      ("access", base_codec::json_str(access)),
+      ("refresh", base_codec::json_str(refresh)),
+      ("expiresAt", base_codec::json_int64(expires_at)),
+      ("org", base_codec::json_str("wrk_1")),
+      ("email", base_codec::json_str("go@example.com")),
+    ]))
+    rig_assert(station_sys::write_file_atomic(home + "/opencode-console.json", doc.to_bytes()), "write opencode-console.json")
+  }
+
+  let base = "http://127.0.0.1:" + port.to_string()
+  w5_set_env("STILLFAIL_OPENCODE_CONSOLE_API", base + "/console")
+  w5_set_env("STILLFAIL_OPENCODE_API", base + "/zen/go")
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_http::serve_routes(w, None, http_stop, listener, host_http::Door::Admin, pub_box, fn() -> String { "{}" }, http_ready, move routes)
+    })
+    let ok_ready = match http_ready.recv_timeout(5000L) { Ok(Some(true)) => true; _ => false }
+    rig_assert(ok_ready, "console mock server ready")
+
+    let check_stop = host_runtime::CancelToken::new()
+
+    // 1. Near-expiry token triggers live HTTP renewal -> opencode-console.json + config.json updated to st_2/rt_2.
+    let p1 = write_cfg("st_1", true)
+    write_console_file("st_1", "rt_1", now + 60000L)
+    let r1 = host_sessions::check_profile_full(w, check_stop, dir, p1, true)
+    rig_assert(w5_json_str(r1, "state") == "ok", "renewed profile check state=ok, got " + base_codec::json_stringify(r1))
+    rig_assert(token_calls.load() == 1, "expected 1 console token renewal call, got " + token_calls.load().to_string())
+    let raw_home1 = match station_sys::read_file_strict(home + "/opencode-console.json") { Ok(b) => b.to_string(); Err(e) => panic(e) }
+    rig_assert(raw_home1.contains("\"access\":\"st_2\"") && raw_home1.contains("\"refresh\":\"rt_2\""), "opencode-console.json rotated: " + raw_home1)
+    let raw_cfg1 = match station_sys::read_file_strict(dir + "/config.json") { Ok(b) => b.to_string(); Err(e) => panic(e) }
+    rig_assert(raw_cfg1.contains("\"key\":\"st_2\""), "config.json updated to st_2: " + raw_cfg1)
+
+    // 2. Config-failure recovery: fresh home token st_3 synced to config.json WITHOUT calling /auth/device/token again.
+    let p2 = write_cfg("st_2", true)
+    write_console_file("st_3", "rt_3", now + 25L * 86400000L)
+    let r2 = host_sessions::check_profile_full(w, check_stop, dir, p2, true)
+    rig_assert(w5_json_str(r2, "state") == "ok", "config-failure recovery state=ok, got " + base_codec::json_stringify(r2))
+    rig_assert(token_calls.load() == 1, "recovery must NOT spend refresh token again, got " + token_calls.load().to_string())
+    let raw_cfg2 = match station_sys::read_file_strict(dir + "/config.json") { Ok(b) => b.to_string(); Err(e) => panic(e) }
+    rig_assert(raw_cfg2.contains("\"key\":\"st_3\""), "config.json recovered to st_3: " + raw_cfg2)
+
+    // 3. Write-race guard: manual key edit (login:false) is never overwritten by console renewal.
+    let p3 = write_cfg("sk-manual", false)
+    write_console_file("st_3", "rt_3", now + 60000L)
+    let r3 = host_sessions::check_profile_full(w, check_stop, dir, p3, true)
+    rig_assert(w5_json_str(r3, "state") == "ok", "manual key profile check ok, got " + base_codec::json_stringify(r3))
+    rig_assert(token_calls.load() == 1, "manual key profile must not call console renewal")
+    let raw_cfg3 = match station_sys::read_file_strict(dir + "/config.json") { Ok(b) => b.to_string(); Err(e) => panic(e) }
+    rig_assert(raw_cfg3.contains("\"key\":\"sk-manual\""), "manual key preserved: " + raw_cfg3)
+
+    host_runtime::cancel(http_stop)
+    pub_box.stop()
+  })
+  w5_unset_env("STILLFAIL_OPENCODE_CONSOLE_API")
+  w5_unset_env("STILLFAIL_OPENCODE_API")
+
+  let auths = models_auth.lock()
+  let joined = auths.join(",")
+  models_auth.unlock()
+  rig_assert(joined == "Bearer st_2,Bearer st_3,Bearer sk-manual", "models gateway saw renewed/recovered/manual tokens: " + joined)
+
+  let _ = station_sys::unlink(home + "/opencode-console.json")
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::rmdir(home)
+  let _ = station_sys::rmdir(dir + "/homes")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn suite_accounts_kimi_live(w : World) -> Unit {
+  let dir = station_sys::tmpdir() + "/sf-w5-kimi-" + station_sys::random_hex(6).unwrap_or("000000")
+  let home = dir + "/homes/km1"
+  rig_assert(station_sys::mkdir_p(home), "mkdir kimi home")
+  let now = clock_now_ms(w)
+
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  rig_assert(listener >= 0, "tcp_listen kimi mock")
+  let port = tcp_local_port(w, listener)
+  let refresh_calls = AtomicInt::new(0)
+  let quota_auths : Mutex[Array[String]] = Mutex::new([])
+
+  let routes = host_http::Routes::new()
+  routes.add("POST", "/api/oauth/token", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(body : String) -> host_http::Reply {
+      let _ = refresh_calls.fetch_add(1)
+      if body.contains("refresh_token=kr_1") {
+        let resp = base_codec::json_stringify(base_codec::json_obj([
+          ("access_token", base_codec::json_str("ka_2")),
+          ("refresh_token", base_codec::json_str("kr_2")),
+          ("expires_in", base_codec::json_int(3600)),
+        ]))
+        host_http::Reply::{ status: 200, body: resp }
+      } else {
+        host_http::Reply::{ status: 400, body: "{\"error\":\"invalid_grant\"}" }
+      }
+    })
+  }))
+  routes.add("GET", "/coding/v1/usages", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let mut auth = ""
+    for h in req.head.headers {
+      if h.name == "authorization" || h.name == "Authorization" { auth = h.value }
+    }
+    let cur = quota_auths.lock()
+    cur.push(auth)
+    quota_auths.unlock()
+    if auth == "Bearer ka_2" {
+      let resp = "{\"usage\":{\"limit\":100,\"used\":25,\"resetTime\":\"2030-01-01T00:00:00Z\"},\"limits\":[{\"window\":{\"duration\":5,\"timeUnit\":\"TIME_UNIT_HOUR\"},\"detail\":{\"limit\":100,\"used\":25,\"resetTime\":\"2030-01-01T00:00:00Z\"}}]}"
+      host_http::Handler::Respond(host_http::Reply::{ status: 200, body: resp })
+    } else {
+      host_http::Handler::Respond(host_http::Reply::{ status: 401, body: "{\"error\":\"unauthorized\"}" })
+    }
+  }))
+  routes.add("GET", "/coding/v1/models", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let mut auth = ""
+    for h in req.head.headers {
+      if h.name == "authorization" || h.name == "Authorization" || h.name == "x-api-key" { auth = h.value }
+    }
+    if auth == "Bearer ka_2" || auth == "ka_2" {
+      host_http::Handler::Respond(host_http::Reply::{ status: 200, body: "{\"data\":[{\"id\":\"kimi-for-coding\"}]}" })
+    } else {
+      host_http::Handler::Respond(host_http::Reply::{ status: 401, body: "{\"error\":\"unauthorized\"}" })
+    }
+  }))
+  routes.add("GET", "/coding/v1/v1/models", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let mut auth = ""
+    for h in req.head.headers {
+      if h.name == "authorization" || h.name == "Authorization" || h.name == "x-api-key" { auth = h.value }
+    }
+    if auth == "Bearer ka_2" || auth == "ka_2" {
+      host_http::Handler::Respond(host_http::Reply::{ status: 200, body: "{\"data\":[{\"id\":\"kimi-for-coding\"}]}" })
+    } else {
+      host_http::Handler::Respond(host_http::Reply::{ status: 401, body: "{\"error\":\"unauthorized\"}" })
+    }
+  }))
+
+  let pub_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let pub_box = match pub_res { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let http_ready : Channel[Bool] = Channel::new(1)
+  let http_stop = host_runtime::CancelToken::new()
+
+  let write_kimi_file = fn(access : String, refresh : String, expires_at : Int64) -> Unit {
+    let doc = base_codec::json_stringify(base_codec::json_obj([
+      ("access", base_codec::json_str(access)),
+      ("refresh", base_codec::json_str(refresh)),
+      ("expiresAt", base_codec::json_int64(expires_at)),
+      ("lifeMs", base_codec::json_int64(3600000L)),
+      ("deviceId", base_codec::json_str("0123456789abcdef0123456789abcdef")),
+    ]))
+    rig_assert(station_sys::write_file_atomic(home + "/kimi-code.json", doc.to_bytes()), "write kimi-code.json")
+    rig_assert(station_sys::write_file_atomic(home + "/kimi-code.token", access.to_bytes()), "write kimi-code.token")
+  }
+
+  let base = "http://127.0.0.1:" + port.to_string()
+  w5_set_env("STILLFAIL_KIMI_AUTH_API", base)
+  w5_set_env("STILLFAIL_KIMI_API", base + "/coding/v1")
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_http::serve_routes(w, None, http_stop, listener, host_http::Door::Admin, pub_box, fn() -> String { "{}" }, http_ready, move routes)
+    })
+    let ok_ready = match http_ready.recv_timeout(5000L) { Ok(Some(true)) => true; _ => false }
+    rig_assert(ok_ready, "kimi mock server ready")
+
+    let prof = base_codec::json_obj([
+      ("id", base_codec::json_str("km1")),
+      ("home", base_codec::json_str("homes/km1")),
+      ("access", base_codec::json_obj([
+        ("kind", base_codec::json_str("api-provider")),
+        ("provider", base_codec::json_str("kimi-code")),
+        ("endpoint", base_codec::json_str(base + "/coding/v1")),
+        ("protocol", base_codec::json_str("openai")),
+        ("login", base_codec::json_bool(true)),
+      ])),
+    ])
+    let check_stop = host_runtime::CancelToken::new()
+
+    // 1. Near-expiry Kimi login refreshes via live HTTP POST /api/oauth/token -> ka_2 / kr_2.
+    write_kimi_file("ka_1", "kr_1", now + 30000L)
+    let r1 = host_sessions::check_profile_full(w, check_stop, dir, prof, true)
+    rig_assert(w5_json_str(r1, "state") == "ok", "kimi check_profile_full state=ok, got " + base_codec::json_stringify(r1))
+    rig_assert(refresh_calls.load() == 1, "expected 1 kimi refresh call, got " + refresh_calls.load().to_string())
+    let tok_after = match station_sys::read_file_strict(home + "/kimi-code.token") { Ok(b) => b.to_string().trim(); Err(e) => panic(e) }
+    rig_assert(tok_after == "ka_2", "kimi-code.token rotated to ka_2, got " + tok_after)
+
+    // 2. Live HTTP check_quota_full reads ka_2 and parses /coding/v1/usages -> state:"ok" with usedPercent:25 window.
+    let q1 = host_sessions::check_quota_full(w, check_stop, dir, prof)
+    let q_str = base_codec::json_stringify(q1)
+    rig_assert(w5_json_str(q1, "state") == "ok" && q_str.contains("\"usedPercent\":25"), "kimi live quota ok with usedPercent=25: " + q_str)
+
+    // 3. Revoked refresh token (invalid_grant 400) -> check_profile_full returns state:"login".
+    write_kimi_file("ka_expired", "kr_revoked", now - 1000L)
+    let r2 = host_sessions::check_profile_full(w, check_stop, dir, prof, true)
+    rig_assert(w5_json_str(r2, "state") == "login", "revoked kimi refresh returns state=login, got " + base_codec::json_stringify(r2))
+    rig_assert(refresh_calls.load() == 2, "expected 2 kimi refresh calls")
+
+    // 4. profiles-service parity: unmatched runtime-less subscription calls top-level check_quota_full -> state:"unsupported" (never codex).
+    let orphan_sub = base_codec::json_obj([
+      ("id", base_codec::json_str("orphan")),
+      ("home", base_codec::json_str("homes/orphan")),
+      ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+    ])
+    let q_orphan = host_sessions::check_quota_full(w, check_stop, dir, orphan_sub)
+    rig_assert(w5_json_str(q_orphan, "state") == "unsupported", "runtime-less subscription quota must be unsupported: " + base_codec::json_stringify(q_orphan))
+
+    host_runtime::cancel(http_stop)
+    pub_box.stop()
+  })
+  w5_unset_env("STILLFAIL_KIMI_AUTH_API")
+  w5_unset_env("STILLFAIL_KIMI_API")
+
+  let qauths = quota_auths.lock()
+  let qjoined = qauths.join(",")
+  quota_auths.unlock()
+  rig_assert(qjoined == "Bearer ka_2", "kimi /usages saw refreshed Bearer ka_2: " + qjoined)
+
+  let _ = station_sys::unlink(home + "/kimi-code.json")
+  let _ = station_sys::unlink(home + "/kimi-code.token")
+  let _ = station_sys::rmdir(home)
+  let _ = station_sys::rmdir(dir + "/homes")
+  let _ = station_sys::rmdir(dir)
+}

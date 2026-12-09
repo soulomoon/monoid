@@ -12,7 +12,7 @@ import { log } from "../ops/log.ts";
 import { setStationCloud } from "../ops/i18n.ts";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { type Entry, type LockResetReceipt, type LockState, apply, asEntry, bodyHash, canonical, entryHash, fold, genesis, lockChain, lockResetMessage, parseLockResetReceipt, roster4Moved, sayWord, state4, state4Moved, wsTag } from "../../../shared/lock.ts";
+import { type Entry, type LockResetReceipt, type LockState, apply, asEntry, bodyHash, canonical, entryHash, fold, genesis, linearState, lockChain, lockResetMessage, parseLockResetReceipt, roster4Moved, sayWord, state4, state4Moved, wsTag } from "../../../shared/lock.ts";
 import { loadKey } from "./key.ts";
 import { type BodyRefused, LockBodies } from "./lock-bodies.ts";
 import { type Kept, type LogRules, type OffChain, hashOf, keep, rechoose } from "../../../shared/log-keep.ts";
@@ -222,6 +222,9 @@ export const bodiesPath = (data: string, ws: string) => join(meshDir(data), "loc
 /// What a device is told where a workspace's chain moved to its people's logs and this station has not the root's log
 /// or its `open` in force yet (Cloud `locked`'s `waiting`): nobody is let in until a trusted device or another station
 /// of the workspace brings them, the next one that does mending it.
+/// Why a station answers another's lock write with nothing taken where the lock is the control plane's to keep level
+/// (`Cloud.cloudLevel`).
+export const CLOUD_LEVEL = "this workspace's lock is kept level through the control plane: nothing of it is taken from another station";
 export const NOT_GIVEN = "this station has not yet been given this workspace's settings by a trusted device: connect from a device of the workspace's owner, or wait for another of its stations to bring them";
 
 /// The person logs of each Cloud (mesh/person-chains.ts), made on first use: a Cloud made without its constructor, as
@@ -279,6 +282,26 @@ export function deviceKeysOf(cloud: Cloud): PreRegDeviceKeys {
   return d;
 }
 
+/// A word that changes whenever what state `st` (`on`: how it is in force) says does: its settings, members, bindings,
+/// devices (each with every key it signs with) and stations.
+function wordOf(on: string, st: LockState): string {
+  const deviceSummaries = [
+    ...[...st.devices.values()].map((d) => [d, [...(st.signKeys?.get(d.id) ?? [])].sort()] as const),
+    ...(st.extraDevices?.map((e) => [e.device, [...e.signKeys].sort()] as const) ?? []),
+  ]
+    .map(([d, sks]) => [d.id, d.sub, d.kind, d.sign_key ?? null, sks, d.own, d.exp ?? null] as const)
+    .sort((a, b) => {
+      const ka = canonical(a);
+      const kb = canonical(b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+  return createHash("sha256").update(canonical({
+    on, origins: st.origins, rp_id: st.rp_id, cloud_keys: st.cloud_keys ?? null,
+    members: [...st.members].sort(([a], [b]) => (a < b ? -1 : 1)), persons: [...st.persons].sort(([a], [b]) => (a < b ? -1 : 1)),
+    devices: deviceSummaries, stations: [...st.stations.keys()].sort(),
+  })).digest("hex");
+}
+
 /// A workspace's state where its chain moved, as made last (Cloud `forceOf`): of which kept lock, which logs and
 /// bodies, good from `from` until `until` by this station's clock (a web device counting or run out between).
 type InForce = {
@@ -294,6 +317,11 @@ type InForce = {
   /// the root's log took it out, which a core from before `ROOT_OUT_FROM_BUILD` reads as nothing.
   rootIn: boolean;
 };
+
+/// A workspace's state where its chain did not move and binds members to their own logs (`persons`), as made last
+/// (Cloud `linearOf`): each bound member's devices as their log says them (shared/lock.ts `linearState`), good from
+/// `from` until `until` by this station's clock (a web page of a bound log counting or run out between).
+type Linear = { lock: KeptLock; ver: number; from: number; until: number; out: { state: LockState }; needs: Set<string>; word: string };
 
 /// A pinned lock as kept: its active chain (`entries`, from its genesis), the entries the rules take that are off it
 /// (`aside`), and the state of the chain (null: its file is broken, nobody is admitted).
@@ -650,6 +678,8 @@ export class Cloud {
   private lockBodies = new Map<string, LockBodies>();
   /// Each moved workspace's state as made last, by its id, and the word of each as last told.
   private inForce = new Map<string, InForce>();
+  /// Each workspace's state whose chain did not move and binds members to their own logs, as made last, by its id.
+  private linears = new Map<string, Linear>();
   private toldWords = new Map<string, string>();
   /// Counts each change of the person logs kept.
   private personsVer = 0;
@@ -789,6 +819,41 @@ export class Cloud {
     return locks.get(ws!) ?? null;
   }
 
+  /// Whether `ws`'s lock is kept level through the control plane alone, never between the stations (mesh/lock-sync.ts,
+  /// mesh/person-sync.ts): a chain kept here, pinned or turned off, that did not move, on still.fail's own plane, whose
+  /// CAS orders every entry of it and whose presence socket brings them and the logs it binds its members by
+  /// (cloud/presence.ts, cloud/person-sync.ts). A station of it neither asks another station for the lock, a person's
+  /// log or a body there nor takes one from it: what a station passed on directly was never held to the cloud's order
+  /// (a station added past its plan's cap, a fork). Not where its chain moved (its logs and bodies are only the
+  /// stations' to keep level, for as long as moved workspaces are read), where the plane offered a moved chain this
+  /// station has yet to pin (mesh/moved-pin.ts), where no chain is kept, nor on another control plane.
+  /// `off` false (the persons' logs and the bodies): only where the chain is pinned. A workspace whose lock was turned
+  /// off is one without safe mode again, where its people's own logs are the stations' to keep level as in any such
+  /// workspace (the plane brings only logs a station keeps already, or a pinned chain binds).
+  cloudLevel(ws: string | null, off = true): boolean {
+    if (this.provider() !== "stillfail") return false;
+    if (!this.isHome(ws) && this.movedOffered?.has(ws!) === true) return false;
+    const kept = this.lockOf(ws) ?? (off ? this.lockOff(ws) : null);
+    return kept !== null && kept.entries.length > 0 && !kept.entries.some((e) => e.kind === "moved");
+  }
+
+  /// The logs the pinned chains the control plane keeps level (`cloudLevel`) bind their members by, as the rules read
+  /// the bindings (`linearOf`, what `needs` names), each with its person and workspace: the ones a station may take
+  /// whole from the control plane though it keeps none of them yet (cloud/person-sync.ts), as nothing else brings a
+  /// station the log of a member whose devices never reach it. The chain's own entry commits to that genesis, signed by
+  /// a device the chain lets bind it, so the plane chooses nothing: it can only give that log or withhold it.
+  boundNeeded(): { sub: string; genesis: string; workspace: string }[] {
+    const out: { sub: string; genesis: string; workspace: string }[] = [];
+    for (const m of this.memberships()) {
+      const ws = m.home ? null : m.workspace;
+      if (!this.cloudLevel(ws, false)) continue;
+      const l = this.lockOf(ws);
+      const persons = l === null ? undefined : this.linearOf(ws, l)?.out.state?.persons;
+      for (const [sub, genesis] of persons ?? []) out.push({ sub, genesis, workspace: m.workspace });
+    }
+    return out;
+  }
+
   /// The lock in force in `ws` (the home one when none is named): null when none is pinned (or it was turned off). A
   /// broken lock file is in force and admits nobody (`state` null). Where its chain moved (`moved {root}` on the active
   /// chain, whichever branch the fork choice leaves there: on another, the folded chain is the state again), the state
@@ -800,7 +865,7 @@ export class Cloud {
     const l = this.lockOf(ws);
     if (l === null || l.state?.disabled) return null;
     const root = l.state?.moved;
-    if (root === undefined) return l;
+    if (root === undefined) return this.linearOf(ws ?? null, l)?.out ?? l;
     const f = this.forceOf(ws ?? null, l, root);
     return f.on === "off" ? null : f.out;
   }
@@ -913,7 +978,8 @@ export class Cloud {
   needs(ws: string | null): ReadonlySet<string> {
     const l = this.lockOf(ws);
     const root = l?.state?.disabled ? undefined : l?.state?.moved;
-    if (l === null || root === undefined) return new Set();
+    if (l === null) return new Set();
+    if (root === undefined) return this.linearOf(ws, l)?.needs ?? new Set();
     return this.forceOf(ws, l, root).needs;
   }
 
@@ -1008,10 +1074,10 @@ export class Cloud {
   logsOf(ws: string | null): string[] {
     const l = this.lockOf(ws);
     if (l === null || l.state === null) return [];
-    const needed = this.needs(ws);
+    const needed = l.state.moved === undefined ? new Set<string>() : this.needs(ws);
     if (needed.size > 0) return [...needed];
     const id = this.idOf(ws);
-    const bound = new Set(l.state.persons.values());
+    const bound = new Set(l.state.persons?.values() ?? []);
     return personChainsOf(this).every().filter(([g, es]) => {
       if (bound.has(g)) return true;
       const t = wsTag(id, g);
@@ -1040,7 +1106,8 @@ export class Cloud {
   forceWord(ws: string | null): string {
     const l = this.lockOf(ws);
     const root = l?.state?.disabled ? undefined : l?.state?.moved;
-    if (l === null || root === undefined) return "";
+    if (l === null) return "";
+    if (root === undefined) return this.linearOf(ws, l)?.word ?? "";
     return this.forceOf(ws, l, root).word;
   }
 
@@ -1060,18 +1127,60 @@ export class Cloud {
     let told = false, home = false;
     const locks: [string | null, KeptLock | null][] = [[null, this.lock], ...[...(this.joinedLocks ?? new Map())].map(([ws, l]) => [ws, l] as [string | null, KeptLock | null])];
     for (const [ws, l] of locks) {
-      const root = l?.state?.disabled ? undefined : l?.state?.moved;
-      if (l === null || l === undefined || root === undefined) continue;
+      if (l === null || l === undefined || l.state === null || l.state.disabled) continue;
+      const root = l.state.moved;
       const id = this.idOf(ws);
-      const f = this.forceOf(ws, l, root);
-      const word = `${f.on}:${f.word}`;
+      let word: string;
+      if (root === undefined) {
+        // (one that did not move: its bound members' logs say their devices, `linearOf`, never stations or gateways;
+        // for listenerless instances (CLI/tests), drop the cached word and defer linearOf until read or a listener
+        // attaches; production stations attach `cloud.listen` at startup and still notify via `tell()` without `refilter()`)
+        if (this.listeners.size === 0) {
+          this.toldWords.delete(id);
+          continue;
+        }
+        const lin = this.linearOf(ws, l);
+        if (lin === null) continue;
+        word = `linear:${lin.word}`;
+      } else {
+        const f = this.forceOf(ws, l, root);
+        word = `${f.on}:${f.word}`;
+      }
       if (this.toldWords.get(id) === word) continue;
       this.toldWords.set(id, word);
       told = true;
-      if (ws === null) home = true;
+      if (ws === null && root !== undefined) home = true;
     }
     if (home) this.refilter();
     else if (told) this.tell();
+  }
+
+  /// `ws`'s state where its chain `l` did not move and binds members to their own logs (`persons`): each bound member's
+  /// app devices as their log kept here says them now, the chain's copies of them dropped (one they took off their log
+  /// is out of every workspace that binds them at once, with nothing written on its chain), and the web pages their log
+  /// approves counting here as after a move, beside the chain's own web pages of theirs, which stay by their entries
+  /// until removed or run out; a member whose log is not kept here let in by no app device of theirs until it comes
+  /// (`needs` names every log a member is bound by: what person-sync.ts and the mesh's person-sync bring). Made again when the chain or a log
+  /// kept changed, or this station's clock passed a bound web page's `at - SKEW` or `exp`, as `forceOf`. Null where it
+  /// binds nobody (the chain's state is the state then).
+  private linearOf(ws: string | null, l: KeptLock): Linear | null {
+    const st = l.state;
+    if (st === null || st.disabled || st.moved !== undefined || !st.persons?.size) return null;
+    const id = this.idOf(ws);
+    const now = nowSecs();
+    const ver = this.personsVer ?? 0;
+    const linears = (this.linears ??= new Map());
+    const was = linears.get(id);
+    if (was !== undefined && was.lock === l && was.ver === ver && now >= was.from && now < was.until) return was;
+    const r = linearState(st, l.entries, personChainsOf(this).every().map(([, es]) => es), now);
+    const word = wordOf("linear", r.state);
+    sayWord(r.state, word);
+    // (the logs members still in the list stand bound by, as the rules read the bindings: a removed member's, or one a
+    // binding a device off their log signed names, is not asked for)
+    const needs = new Set(r.state.persons.values());
+    const made: Linear = { lock: l, ver, from: r.from, until: r.until, out: { state: r.state }, needs, word };
+    linears.set(id, made);
+    return made;
   }
 
   /// `ws`'s state where its chain `l` moved to the log of genesis `root`: made again when the chain, a log kept or a
@@ -1091,21 +1200,7 @@ export class Cloud {
     const s = state4Moved(id, l.entries, logs.map(([, es]) => es), kept, now);
     const out = s.on === "on" || s.on === "off" ? { state: s.state } : { state: state4(id, root, [], [], now).state, waiting: true as const };
     const st = out.state;
-    const deviceSummaries = [
-      ...[...st.devices.values()].map((d) => [d, [...(st.signKeys?.get(d.id) ?? [])].sort()] as const),
-      ...(st.extraDevices?.map((e) => [e.device, [...e.signKeys].sort()] as const) ?? []),
-    ]
-      .map(([d, sks]) => [d.id, d.sub, d.kind, d.sign_key ?? null, sks, d.own, d.exp ?? null] as const)
-      .sort((a, b) => {
-        const ka = canonical(a);
-        const kb = canonical(b);
-        return ka < kb ? -1 : ka > kb ? 1 : 0;
-      });
-    const word = createHash("sha256").update(canonical({
-      on: s.on, origins: st.origins, rp_id: st.rp_id, cloud_keys: st.cloud_keys ?? null,
-      members: [...st.members].sort(([a], [b]) => (a < b ? -1 : 1)), persons: [...st.persons].sort(([a], [b]) => (a < b ? -1 : 1)),
-      devices: deviceSummaries, stations: [...st.stations.keys()].sort(),
-    })).digest("hex");
+    const word = wordOf(s.on, st);
     sayWord(st, word);
     // (what the state is made of: the root's log, each one a member is bound by, each holding a statement of this
     // workspace)

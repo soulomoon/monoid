@@ -29,7 +29,7 @@ import { CLAUDE_TOKEN_MARGIN_MS, machineClaudeToken, type Env, type MachineToken
 import { fileCredentialsSoon, takeBack, takeBackMissing } from "./no-keychain.ts";
 import { type Events, type Replayed, OwnProcessDriver, OwnProcessSession } from "./own-process.ts";
 import { accessKind, expandRoute, isMachine, keyFile, profileEnv, profileFast, profileModel, takesFast } from "./profiles.ts";
-import { runnerBinary, type RunnerInfo } from "./runner.ts";
+import { runnerBinarySoon, type RunnerInfo } from "./runner.ts";
 import { withShellCommand } from "../ops/shell-path.ts";
 import type { AgentsHost } from "./mb-agents.ts";
 import { TOOL_SERVERS, cleanEnv, unreachable, uuid, type BackgroundTask, type OpenOptions, type Profile } from "./runtime.ts";
@@ -473,7 +473,7 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
     if (tui) {
       // First-run appearance selection is for a person at a terminal. The TUI still requires a trusted workspace for hooks.
       env.IS_DEMO = "1";
-      await this.start(session, options, process.execPath, [TUI_BRIDGE, TUI_NODE, runnerBinary(), this.command, ...args], await withShellCommand(this.command, env) as Record<string, string>);
+      await this.start(session, options, process.execPath, [TUI_BRIDGE, TUI_NODE, await runnerBinarySoon(), this.command, ...args], await withShellCommand(this.command, env) as Record<string, string>);
     } else {
       await this.start(session, options, this.command, args, env);
     }

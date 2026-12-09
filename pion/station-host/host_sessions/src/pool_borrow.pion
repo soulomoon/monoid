@@ -1,0 +1,169 @@
+import "base_codec"
+import "station_drivers"
+
+// Session account-pool borrow/return rules (`station/src/sessions/pool.ts:195-196` `fitsModel`,
+// `station/src/sessions/accounts.ts:418-427` `poolFor` / `keptPool`):
+// - A session bound to `listed` (`sessions.profiles`) uses its own subset whenever at least one
+//   enabled, workspace-allowed member of `listed` satisfies `fits_model(candidates, p, model)`.
+// - When NO enabled member of `listed` fits `model`, the session borrows from `candidates` (keeping
+//   `sessions.profiles` unchanged) and returns to `listed` once an enabled member fits again.
+// - A profile that explicitly disables `model` (or disables every model when `model` is none) never
+//   takes the `strict = false` fallback.
+
+fn profile_refuses_model(p : station_drivers::Profile, runtime : String, model : Option[String]) -> Bool {
+  match model {
+    Some(m) if m != "" => station_drivers::profile_model_disabled_for(p, runtime, m)
+    _ => {
+      if p.disabled_models.length() == 0 { return false }
+      match p.model {
+        Some(pm) if pm != "" && !station_drivers::profile_model_disabled_for(p, runtime, pm) => return false
+        _ => ()
+      }
+      for m in p.models {
+        if !station_drivers::profile_model_disabled_for(p, runtime, m) { return false }
+      }
+      true
+    }
+  }
+}
+
+fn any_candidate_serves_model(candidates : Array[station_drivers::Profile], model : Option[String]) -> Bool {
+  for c in candidates {
+    if station_drivers::profile_serves_model(c, model) { return true }
+  }
+  false
+}
+
+/// Exact equivalent of Node `pool.ts:195-196` `fitsModel`:
+/// `!refusesModel(p, model) && (serves(p, model) || !candidates.some(c => serves(c, model)))`.
+fn fits_model(candidates : Array[station_drivers::Profile], p : station_drivers::Profile, runtime : String, model : Option[String]) -> Bool {
+  if profile_refuses_model(p, runtime, model) { return false }
+  if station_drivers::profile_serves_model(p, model) { return true }
+  !any_candidate_serves_model(candidates, model)
+}
+
+fn workspace_runtime_candidates(
+  w : Option[World],
+  cfg : base_codec::Json,
+  data : String,
+  runtime : String,
+  ws : Option[String],
+  home : Option[String],
+) -> Array[station_drivers::Profile] {
+  let out : Array[station_drivers::Profile] = []
+  let raw = match prop(cfg, "profiles") { Arr(v) => v; _ => return out }
+  for entry in raw {
+    let id = field(entry, "id")
+    if id == "" { continue }
+    let prof = match failover_profile_config(w, cfg, data, id, runtime) { Ok(p) => p; Err(_) => continue }
+    if !profile_allowed_in(entry, prof, ws, home) || !failover_borrowed_serves(w, cfg, data, id, ws, home) { continue }
+    out.push(prof)
+  }
+  out
+}
+
+/// Returns `(effective_listed, strict)` for `poolFor`:
+/// - `effective_listed` is `listed` while any member of `listed` fits `model` in `candidates`, else `[]` (borrow).
+/// - `strict` is true when at least one candidate serves `model`, else false (allow non-refusing fallback).
+fn resolve_pool_scope(
+  w : Option[World],
+  cfg : base_codec::Json,
+  data : String,
+  runtime : String,
+  model : Option[String],
+  listed : Array[String],
+  ws : Option[String],
+  home : Option[String],
+) -> (Array[String], Bool) {
+  let candidates = workspace_runtime_candidates(w, cfg, data, runtime, ws, home)
+  let strict = any_candidate_serves_model(candidates, model)
+  if listed.length() == 0 { return ([], strict) }
+  for p in candidates {
+    if has_name(listed, p.id) && fits_model(candidates, p, runtime, model) {
+      return (listed, strict)
+    }
+  }
+  ([], strict)
+}
+
+/// While borrowing outside `listed`, returns the session to `listed` once an enabled member fits `model`.
+fn session_cheap_to_leave(db : sql_db::Db, key : String, now_ms : Int64) -> Bool {
+  match station_store::compact_recently_compacted(db, key) {
+    Ok(true) => return true
+    _ => ()
+  }
+  let raw_calls = match station_store::last_contexts(db, key, 200) {
+    Ok(xs) => xs
+    Err(_) => return false
+  }
+  let calls : Array[station_drivers::ContextCall] = []
+  for item in raw_calls {
+    calls.push(station_drivers::ContextCall::{
+      turn: optional(field(item, "turn")),
+      profile: optional(field(item, "profile")),
+      model: optional(field(item, "model")),
+      context: station_store::json_i64(prop(item, "context")),
+    })
+  }
+  let points : Map[String, Int64] = Map::new()
+  // 7-day compaction points window (`station/src/sessions/accounts.ts:44` `COMPACTIONS_OVER_MS`).
+  let since = now_ms - 7L * 86400000L
+  match station_store::compaction_points(db, since) {
+    Ok(xs) => {
+      for pair in xs {
+        if pair.0 != "" && pair.1 > 0L { points.set(pair.0, pair.1) }
+      }
+    }
+    Err(_) => ()
+  }
+  station_drivers::cheap_to_leave(calls, points)
+}
+
+fn maybe_return_to_pool(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  cfg : base_codec::Json,
+  home : Option[String],
+  now_ms : Int64,
+  row : Map[String, base_codec::Json],
+  key : String,
+  rt : String,
+  prof_id : String,
+  model : Option[String],
+  listed : Array[String],
+  ws : Option[String],
+) -> Option[String] {
+  if listed.length() == 0 || has_name(listed, prof_id) { return None }
+  let (eff_listed, strict) = resolve_pool_scope(w_opt, cfg, owner.data, rt, model, listed, ws, home)
+  if eff_listed.length() == 0 { return None }
+  let cur_billed = match failover_profile_config(w_opt, cfg, owner.data, prof_id, rt) {
+    Ok(p) => station_drivers::billed_per_use(p)
+    Err(_) => false
+  }
+  let has_existing_ctx = text_column(row, "runtime_session_id") != ""
+  match select_profile_with_config(w_opt, db, owner, cfg, home, now_ms, rt, model, ws, eff_listed, [], strict) {
+    Ok(back) if back.id != prof_id => {
+      let upgrading_to_paid = cur_billed && !station_drivers::billed_per_use(back)
+      if has_existing_ctx && !upgrading_to_paid && !session_cheap_to_leave(db, key, now_ms) {
+        return None
+      }
+      let changed = db.run(
+        "UPDATE sessions SET profile=?1, runtime_session_id=NULL WHERE key=?2 AND profile=?3 AND profile_pinned=0 AND archived_at IS NULL",
+        [base_codec::json_str(back.id), base_codec::json_str(key), base_codec::json_str(prof_id)],
+      )
+      match changed {
+        Ok(1) => {
+          row.set("profile", base_codec::json_str(back.id))
+          row.set("runtime_session_id", base_codec::json_null())
+          match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+          owner.borrow.release_slot(key)
+          told_session(owner, key)
+          Some(back.id)
+        }
+        _ => None
+      }
+    }
+    _ => None
+  }
+}

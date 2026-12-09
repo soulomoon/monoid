@@ -1,0 +1,635 @@
+// Single-reactor, pure-Pion loopback CONNECT proxy server for Antigravity CLI (`agy`) subscriptions.
+//
+// Built directly on `host_runtime::Reactor`, `host_runtime::Mailbox`, `host_runtime::keep_from_children`,
+// `host_runtime::shutdown_write`, `net::WriteQueue`, `http1::parse_request_with_limits`, and
+// `host_native::lookup_all_timeout`. Zero TLS termination, zero CA generation, zero payload mutation.
+// Connection lifecycle and tunnel I/O live beside this file in `agy_proxy_tunnel.pion`.
+
+import "crypto"
+import "host_runtime"
+import "net"
+import "station_common"
+import "station_sys"
+
+extern "C" fn host_tcp_dial_ip_nb(ip : Ptr, port : Int) -> Int
+extern "C" fn host_tcp_so_error(fd : Int) -> Int
+extern "C" fn host_tcp_peer_ip(fd : Int, out : Ptr, cap : Int) -> Int
+extern "C" fn host_tcp_listen_v6_loopback(out_port : Ptr) -> Int
+extern "C" fn host_tcp_reset_close(fd : Int) -> Unit
+
+let PROXY_HIGH_WATER : Int = 65536
+let PROXY_LOW_WATER : Int = 32768
+let PROXY_MAX_CONCURRENT_DNS : Int = 16
+let PROXY_REJECT_FLUSH_MS : Int64 = 2000L
+
+/// Thread-safe clock source: monotonic/wall in production, or manually advanced in deterministic tests.
+pub struct AgyProxyClock {
+  use_fake : Bool
+  now : Mutex[Int64]
+}
+
+pub fn AgyProxyClock::real() -> AgyProxyClock {
+  AgyProxyClock::{ use_fake: false, now: Mutex::new(0L) }
+}
+
+pub fn AgyProxyClock::fake(start_ms : Int64 = 1000000L) -> AgyProxyClock {
+  AgyProxyClock::{ use_fake: true, now: Mutex::new(start_ms) }
+}
+
+pub fn AgyProxyClock::now_ms(self : AgyProxyClock) -> Int64 {
+  if !self.use_fake {
+    return clock_monotonic_us() / 1000L
+  }
+  let v = self.now.lock()
+  self.now.unlock()
+  v
+}
+
+pub fn AgyProxyClock::wall_ms(self : AgyProxyClock, w : World) -> Int64 {
+  if !self.use_fake {
+    return clock_now_ms(w)
+  }
+  self.now_ms()
+}
+
+pub fn AgyProxyClock::advance(self : AgyProxyClock, delta_ms : Int64) -> Int64 {
+  let cur = self.now.lock()
+  let next = cur + delta_ms
+  self.now.set(next)
+  self.now.unlock()
+  next
+}
+
+pub struct AgyProxyConfig {
+  pub state_dir : String
+  pub monitored_targets : Array[String]
+  pub levels : Array[Int64]
+  pub jitter_ratio : Double
+  pub max_stall_ms : Int64
+  pub dial_timeout_ms : Int64
+  pub headers_timeout_ms : Int64
+  pub max_connections : Int
+  pub max_pending_connections : Int
+  pub min_success_flights : Int
+  pub min_success_client_bytes : Int
+  pub min_success_upstream_bytes : Int
+  pub auth_user : String
+  pub auth_pass : String
+  pub clock : AgyProxyClock
+  pub fixed_rand : Option[Double]
+  pub lookup_overrides : Option[Array[(String, Array[String])]]
+  pub signal_sink : Option[Mutex[Array[AgyProxySignal]]]
+}
+
+pub fn agy_proxy_random_hex(num_bytes : Int) -> Result[String, String] {
+  let raw = station_sys::random_bytes(num_bytes)?
+  Ok(crypto::bytes_to_hex(raw))
+}
+
+fn agy_proxy_crypto_rand_unit() -> Double {
+  match station_sys::random_bytes(4) {
+    Ok(b) if b.length() == 4 => {
+      let b0 = (b[0].to_int() & 255).to_int64()
+      let b1 = (b[1].to_int() & 255).to_int64()
+      let b2 = (b[2].to_int() & 255).to_int64()
+      let b3 = (b[3].to_int() & 255).to_int64()
+      let v = (b0 << 24L) | (b1 << 16L) | (b2 << 8L) | b3
+      v.to_double() / 4294967296.0
+    }
+    _ => 0.5
+  }
+}
+
+pub fn AgyProxyConfig::production(state_dir : String) -> Result[AgyProxyConfig, String] {
+  let pass = agy_proxy_random_hex(24)?
+  Ok(AgyProxyConfig::{
+    state_dir: state_dir,
+    monitored_targets: [AGY_PROXY_MONITORED_TARGET],
+    levels: agy_proxy_default_levels(),
+    jitter_ratio: AGY_PROXY_JITTER_RATIO,
+    max_stall_ms: AGY_PROXY_MAX_STALL_MS,
+    dial_timeout_ms: AGY_PROXY_CONNECT_DIAL_TIMEOUT_MS,
+    headers_timeout_ms: AGY_PROXY_HEADERS_TIMEOUT_MS,
+    max_connections: AGY_PROXY_MAX_CONNECTIONS,
+    max_pending_connections: AGY_PROXY_MAX_PENDING_CONNECTIONS,
+    min_success_flights: AGY_PROXY_MIN_SUCCESS_FLIGHTS,
+    min_success_client_bytes: AGY_PROXY_MIN_SUCCESS_CLIENT_BYTES,
+    min_success_upstream_bytes: AGY_PROXY_MIN_SUCCESS_UPSTREAM_BYTES,
+    auth_user: "p",
+    auth_pass: pass,
+    clock: AgyProxyClock::real(),
+    fixed_rand: None,
+    lookup_overrides: None,
+    signal_sink: None,
+  })
+}
+
+enum ProxySource {
+  Listener
+  Inbox
+  Client(Int)
+  Upstream(Int)
+}
+
+enum ProxyMsg {
+  DnsDone(Int, Result[String, String])
+  Sync(Channel[Unit])
+}
+
+enum ConnStage {
+  ReadingHeaders
+  Resolving
+  Dialing
+  Tunneling
+  ClosingWrite
+}
+
+struct ProxyHalf {
+  fd : Int
+  wq : net::WriteQueue
+  mut paused : Bool
+  mut eof : Bool
+  mut finished : Bool
+}
+
+fn ProxyHalf::new(fd : Int) -> ProxyHalf {
+  ProxyHalf::{ fd: fd, wq: net::write_queue_new(), paused: false, eof: false, finished: false }
+}
+
+fn ProxyHalf::pending(self : ProxyHalf) -> Int {
+  net::wq_pending(self.wq)
+}
+
+fn ProxyHalf::enqueue(self : ProxyHalf, data : String) -> Bool {
+  if data.length() == 0 { return true }
+  net::wq_push(self.wq, data)
+  if self.pending() >= PROXY_HIGH_WATER { self.paused = true }
+  true
+}
+
+fn ProxyHalf::drain(self : ProxyHalf, w : World) -> Bool {
+  if net::wq_flush(w, self.fd, self.wq) < 0 { return false }
+  if self.pending() <= PROXY_LOW_WATER { self.paused = false }
+  true
+}
+
+struct ProxyConn {
+  id : Int
+  mut stage : ConnStage
+  client : ProxyHalf
+  mut upstream : Option[ProxyHalf]
+  mut header_buf : String
+  mut pipelined_head : String
+  mut target_host : String
+  mut target_port : Int
+  mut target_canonical : String
+  mut dial_ips : Array[String]
+  mut dial_idx : Int
+  mut deadline_ms : Option[Int64]
+  mut tracker : Option[AgyTunnelTracker]
+}
+
+fn proxy_peer_ip(fd : Int) -> Option[String] {
+  let buf = ptr_alloc(128L)
+  let n = host_tcp_peer_ip(fd, buf, 128)
+  let out = if n > 0 { Some(bytes_from_ptr(buf, n).to_string()) } else { None }
+  ptr_free(buf)
+  out
+}
+
+/// Binds an ephemeral `[::1]:0` loopback listener (`IPV6_V6ONLY`) and returns `(fd, port)`.
+pub fn agy_proxy_listen_v6_loopback() -> Result[(Int, Int), String] {
+  let p = ptr_alloc(4L)
+  ptr_write_i32(p, 0L, 0)
+  let fd = host_tcp_listen_v6_loopback(p)
+  let port = ptr_read_i32(p, 0L)
+  ptr_free(p)
+  if fd < 0 || port <= 0 {
+    return Err("ipv6 loopback listen failed")
+  }
+  Ok((fd, port))
+}
+
+/// Closes a TCP socket with `SO_LINGER {1, 0}` to send an immediate RST (used by backpressure tests).
+pub fn agy_proxy_reset_close(fd : Int) -> Unit {
+  host_tcp_reset_close(fd)
+}
+
+pub fn agy_proxy_write_signal(state_dir : String, sig : AgyProxySignal) -> Bool {
+  if state_dir == "" { return false }
+  let _ = station_sys::mkdir_p(state_dir)
+  let _ = station_sys::chmod(state_dir, 448)
+  let path = state_dir + "/" + AGY_PROXY_RESET_FILE
+  station_sys::write_file_atomic(path, sig.to_json_line().to_bytes(), mode=384)
+}
+
+fn lookup_from_overrides(overrides : Array[(String, Array[String])], host : String) -> Option[Array[String]] {
+  let low = station_common::ascii_lower(host)
+  for pair in overrides {
+    if station_common::ascii_lower(pair.0) == low { return Some(pair.1) }
+  }
+  None
+}
+
+fn is_monitored_target(targets : Array[String], canonical : String) -> Bool {
+  let low = station_common::ascii_lower(canonical)
+  for t in targets {
+    if station_common::ascii_lower(t) == low { return true }
+  }
+  false
+}
+
+/// Live handle to a running loopback CONNECT proxy server.
+pub struct AgyProxyHandle {
+  pub port : Int
+  pub auth_user : String
+  pub auth_pass : String
+  pub proxy_url : String
+  stop_token : host_runtime::CancelToken
+  inbox : host_runtime::Mailbox[ProxyMsg]
+  done_ch : Channel[Unit]
+  resets_atomic : AtomicInt
+  pending_atomic : AtomicInt
+  armed_stalls_atomic : AtomicInt
+  active_conns_atomic : AtomicInt
+  paused_halves_atomic : AtomicInt
+}
+
+pub fn AgyProxyHandle::resets(self : AgyProxyHandle) -> Int {
+  self.resets_atomic.load()
+}
+
+pub fn AgyProxyHandle::pending_connections(self : AgyProxyHandle) -> Int {
+  self.pending_atomic.load()
+}
+
+pub fn AgyProxyHandle::armed_stalls(self : AgyProxyHandle) -> Int {
+  self.armed_stalls_atomic.load()
+}
+
+pub fn AgyProxyHandle::active_connections(self : AgyProxyHandle) -> Int {
+  self.active_conns_atomic.load()
+}
+
+pub fn AgyProxyHandle::paused_halves(self : AgyProxyHandle) -> Int {
+  self.paused_halves_atomic.load()
+}
+
+/// Wakes the proxy reactor and waits until it completes a full event/deadline tick.
+pub fn AgyProxyHandle::sync(self : AgyProxyHandle) -> Unit {
+  let ack : Channel[Unit] = Channel::new(1)
+  if self.inbox.send(ProxyMsg::Sync(ack)) {
+    let _ = ack.recv()
+  }
+}
+
+pub fn AgyProxyHandle::close(self : AgyProxyHandle, w : World) -> Unit {
+  host_runtime::cancel(self.stop_token)
+  self.inbox.stop()
+  let _ = self.done_ch.recv()
+  self.inbox.release(w)
+}
+
+struct ProxyServerState {
+  w : World
+  cfg : AgyProxyConfig
+  own_port : Int
+  expected_auth : String
+  reactor : host_runtime::Reactor[ProxySource]
+  inbox : host_runtime::Mailbox[ProxyMsg]
+  backoff : AgyStreamBackoff
+  conns : Map[Int, ProxyConn]
+  mut next_conn_id : Int
+  mut signal_seq : Int
+  dns_inflight : AtomicInt
+  resets_atomic : AtomicInt
+  pending_atomic : AtomicInt
+  armed_stalls_atomic : AtomicInt
+  active_conns_atomic : AtomicInt
+  paused_halves_atomic : AtomicInt
+}
+
+fn ProxyServerState::emit_signal(self : ProxyServerState, event : String, level : Int) -> Unit {
+  self.signal_seq = self.signal_seq + 1
+  let sig = AgyProxySignal::{
+    seq: self.signal_seq,
+    event: event,
+    level: level,
+    at: self.cfg.clock.wall_ms(self.w),
+  }
+  let _ = agy_proxy_write_signal(self.cfg.state_dir, sig)
+  match self.cfg.signal_sink {
+    Some(mu) => {
+      let arr = mu.lock()
+      arr.push(sig)
+      mu.set(arr)
+      mu.unlock()
+    }
+    None => ()
+  }
+}
+
+fn ProxyServerState::sync_counters(self : ProxyServerState) -> Unit {
+  let mut pending = 0
+  let mut armed = 0
+  let mut paused = 0
+  for id in self.conns.keys() {
+    match self.conns.get(id) {
+      Some(c) => {
+        if c.stage is ReadingHeaders { pending = pending + 1 }
+        if c.client.paused { paused = paused + 1 }
+        match c.upstream {
+          Some(u) if u.paused => paused = paused + 1
+          _ => ()
+        }
+        match c.tracker {
+          Some(tr) if tr.stall_deadline_ms().is_some() => armed = armed + 1
+          _ => ()
+        }
+      }
+      None => ()
+    }
+  }
+  self.resets_atomic.store(self.backoff.resets())
+  self.pending_atomic.store(pending)
+  self.armed_stalls_atomic.store(armed)
+  self.active_conns_atomic.store(self.conns.length())
+  self.paused_halves_atomic.store(paused)
+}
+
+fn ProxyServerState::drop_conn(self : ProxyServerState, id : Int) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  let _ = self.conns.remove(id)
+  match c.tracker {
+    Some(tr) => tr.on_close(self.backoff)
+    None => ()
+  }
+  self.reactor.remove(self.w, c.client.fd)
+  tcp_close(self.w, c.client.fd)
+  match c.upstream {
+    Some(up) => {
+      self.reactor.remove(self.w, up.fd)
+      tcp_close(self.w, up.fd)
+    }
+    None => ()
+  }
+  self.sync_counters()
+}
+
+fn ProxyServerState::reject_client(self : ProxyServerState, id : Int, raw_response : String) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  match c.upstream {
+    Some(up) => {
+      self.reactor.remove(self.w, up.fd)
+      tcp_close(self.w, up.fd)
+      c.upstream = None
+    }
+    None => ()
+  }
+  c.stage = ConnStage::ClosingWrite
+  c.deadline_ms = Some(self.cfg.clock.now_ms() + PROXY_REJECT_FLUSH_MS)
+  let _ = c.client.enqueue(raw_response)
+  if !c.client.drain(self.w) || c.client.pending() == 0 {
+    self.drop_conn(id)
+  } else {
+    let _ = self.reactor.interest(self.w, c.client.fd, false, true)
+    self.sync_counters()
+  }
+}
+
+fn ProxyServerState::send_connect_rejection(
+  self : ProxyServerState,
+  id : Int,
+  status_line : String,
+  extra_headers : String = "",
+) -> Unit {
+  let resp = "HTTP/1.1 " + status_line + "\r\n" + extra_headers + "Connection: close\r\n\r\n"
+  self.reject_client(id, resp)
+}
+
+fn ProxyServerState::send_http_error(self : ProxyServerState, id : Int, status_line : String, message : String) -> Unit {
+  let body = message + "\n"
+  let resp = "HTTP/1.1 " + status_line + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " +
+  body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+  self.reject_client(id, resp)
+}
+
+fn run_proxy_server_loop(
+  w : World,
+  lfd : Int,
+  own_port : Int,
+  cfg : AgyProxyConfig,
+  stop_token : host_runtime::CancelToken,
+  inbox : host_runtime::Mailbox[ProxyMsg],
+  ready_ch : Channel[Result[Unit, String]],
+  resets_atomic : AtomicInt,
+  pending_atomic : AtomicInt,
+  armed_stalls_atomic : AtomicInt,
+  active_conns_atomic : AtomicInt,
+  paused_halves_atomic : AtomicInt,
+) -> Unit {
+  let reactor_res : Result[host_runtime::Reactor[ProxySource], String] = host_runtime::Reactor::open(w, stop_token)
+  let reactor = match reactor_res {
+    Ok(r) => r
+    Err(e) => {
+      tcp_close(w, lfd)
+      let _ = ready_ch.send(Err("proxy reactor open failed: " + e))
+      return
+    }
+  }
+  if !reactor.add(w, lfd, ProxySource::Listener, net::EV_READ) ||
+  !reactor.add(w, inbox.fd, ProxySource::Inbox, net::EV_READ) {
+    reactor.close(w)
+    tcp_close(w, lfd)
+    let _ = ready_ch.send(Err("proxy reactor failed to register listener/inbox"))
+    return
+  }
+  let rand_fn : () -> Double = match cfg.fixed_rand {
+    Some(v) => fn() -> Double { v }
+    None => agy_proxy_crypto_rand_unit
+  }
+  let backoff = AgyStreamBackoff::new(
+    levels=cfg.levels,
+    jitter_ratio=cfg.jitter_ratio,
+    max_stall_ms=cfg.max_stall_ms,
+    rand_unit=rand_fn,
+  )
+  let st = ProxyServerState::{
+    w: w,
+    cfg: cfg,
+    own_port: own_port,
+    expected_auth: agy_proxy_basic_auth(cfg.auth_user, cfg.auth_pass),
+    reactor: reactor,
+    inbox: inbox,
+    backoff: backoff,
+    conns: Map::new(),
+    next_conn_id: 1,
+    signal_seq: 0,
+    dns_inflight: AtomicInt::new(0),
+    resets_atomic: resets_atomic,
+    pending_atomic: pending_atomic,
+    armed_stalls_atomic: armed_stalls_atomic,
+    active_conns_atomic: active_conns_atomic,
+    paused_halves_atomic: paused_halves_atomic,
+  }
+  // Report readiness only after the listener and mailbox are registered in the reactor.
+  let _ = ready_ch.send(Ok(()))
+  scope(w, fn(s : Scope) -> Unit {
+    while !host_runtime::cancelled(stop_token) {
+      let wait_ms = st.process_deadlines()
+      let batch = match st.reactor.wait(w, wait_ms) {
+        Ok(b) => b
+        Err(_) => break
+      }
+      let mut stop_now = false
+      let mut pending_syncs : Array[Channel[Unit]] = []
+      for ev in batch {
+        match ev {
+          Cancelled => { stop_now = true; break }
+          Timeout => ()
+          Source(ProxySource::Listener, _) => st.handle_accept(lfd)
+          Source(ProxySource::Inbox, _) => {
+            while true {
+              match st.inbox.receive() {
+                None => break
+                Some(ProxyMsg::DnsDone(cid, res)) => {
+                  let unpacked : Result[Array[String], String] = match res {
+                    Ok(joined) => {
+                      let ips : Array[String] = []
+                      for line in joined.split("\n") {
+                        if line != "" { ips.push(line) }
+                      }
+                      Ok(ips)
+                    }
+                    Err(e) => Err(e)
+                  }
+                  st.handle_dns_result(cid, unpacked)
+                }
+                Some(ProxyMsg::Sync(ack)) => pending_syncs.push(ack)
+              }
+            }
+          }
+          Source(ProxySource::Client(cid), mask) => {
+            match st.conns.get(cid) {
+              None => ()
+              Some(c) => match c.stage {
+                ReadingHeaders => st.handle_header_read(s, cid, mask)
+                Resolving | Dialing => st.handle_pending_client_read(cid, mask)
+                Tunneling => st.handle_tunnel_io(cid, true, mask)
+                ClosingWrite => {
+                  if (mask & net::EV_ERR) != 0 || !c.client.drain(w) || c.client.pending() == 0 { st.drop_conn(cid) }
+                }
+              }
+            }
+          }
+          Source(ProxySource::Upstream(cid), mask) => {
+            match st.conns.get(cid) {
+              None => ()
+              Some(c) => match c.stage {
+                Dialing => st.finish_dial_connected(cid)
+                Tunneling => st.handle_tunnel_io(cid, false, mask)
+                _ => ()
+              }
+            }
+          }
+        }
+      }
+      if stop_now { break }
+      let _ = st.process_deadlines()
+      for ack in pending_syncs { let _ = ack.send(()) }
+    }
+    let all_ids : Array[Int] = []
+    for id in st.conns.keys() { all_ids.push(id) }
+    for id in all_ids { st.drop_conn(id) }
+  })
+  st.reactor.remove(w, lfd)
+  st.reactor.remove(w, inbox.fd)
+  st.reactor.close(w)
+  tcp_close(w, lfd)
+}
+
+/// Starts a loopback CONNECT proxy bound exclusively to `127.0.0.1:0` on a background thread owned by `s`.
+/// Publishes the proxy handle only after reactor setup is acknowledged.
+pub fn agy_proxy_start(w : World, s : Scope, cfg : AgyProxyConfig) -> Result[AgyProxyHandle, String] {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("failed to bind loopback proxy listener") }
+  if !host_runtime::keep_from_children(lfd) || !tcp_set_nonblock(w, lfd, true) {
+    tcp_close(w, lfd)
+    return Err("failed to configure loopback proxy listener")
+  }
+  let port = tcp_local_port(w, lfd)
+  if port <= 0 {
+    tcp_close(w, lfd)
+    return Err("failed to read loopback proxy port")
+  }
+  let stop_token = host_runtime::CancelToken::new()
+  let inbox_res : Result[host_runtime::Mailbox[ProxyMsg], String] = host_runtime::Mailbox::new(256)
+  let inbox = match inbox_res {
+    Ok(m) => m
+    Err(e) => {
+      tcp_close(w, lfd)
+      return Err(e)
+    }
+  }
+  let ready_ch : Channel[Result[Unit, String]] = Channel::new(1)
+  let done_ch : Channel[Unit] = Channel::new(1)
+  let resets_atomic = AtomicInt::new(0)
+  let pending_atomic = AtomicInt::new(0)
+  let armed_stalls_atomic = AtomicInt::new(0)
+  let active_conns_atomic = AtomicInt::new(0)
+  let paused_halves_atomic = AtomicInt::new(0)
+  let user = cfg.auth_user
+  let pass = cfg.auth_pass
+  let url = "http://" + user + ":" + pass + "@127.0.0.1:" + port.to_string()
+  spawn(s, fn() -> Unit {
+    run_proxy_server_loop(
+      w,
+      lfd,
+      port,
+      move cfg,
+      stop_token,
+      inbox,
+      ready_ch,
+      resets_atomic,
+      pending_atomic,
+      armed_stalls_atomic,
+      active_conns_atomic,
+      paused_halves_atomic,
+    )
+    let _ = done_ch.send(())
+  })
+  match ready_ch.recv() {
+    Some(Ok(())) => Ok(AgyProxyHandle::{
+      port: port,
+      auth_user: user,
+      auth_pass: pass,
+      proxy_url: url,
+      stop_token: stop_token,
+      inbox: inbox,
+      done_ch: done_ch,
+      resets_atomic: resets_atomic,
+      pending_atomic: pending_atomic,
+      armed_stalls_atomic: armed_stalls_atomic,
+      active_conns_atomic: active_conns_atomic,
+      paused_halves_atomic: paused_halves_atomic,
+    })
+    Some(Err(e)) => {
+      inbox.stop()
+      let _ = done_ch.recv()
+      inbox.release(w)
+      Err(e)
+    }
+    None => {
+      inbox.stop()
+      let _ = done_ch.recv()
+      inbox.release(w)
+      Err("proxy reactor exited before ready")
+    }
+  }
+}

@@ -9,16 +9,14 @@ in the station updates the golden by itself rather than failing it."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import mcp, node_routes, part_b, pion_routes, rpcs, stubs
-from .common import pion_prod_files, read_text, rel, walk_files
-from .part_c import route_status
+from . import mcp, node_routes, part_b, pion_routes, rpcs, selftest_goldens, selftest_rpcs, stubs
 from .regex_paths import expand
-from .report import format_summary
 
 
 def _check(cond: bool, what: str, failures: list[str]) -> None:
@@ -48,7 +46,7 @@ def fixtures(failures: list[str]) -> int:
     _check(res.get("share.status") == "covered", f"share.status with an arm is covered, got {res}", failures)
     _check(res.get("share.slotClaim") == "missing", f"share.slotClaim behind a bare share. prefix is missing, got {res}", failures)
     _check(res.get("rig.log") == "missing", f"rig.log only sent (json_str) is missing, got {res}", failures)
-    n += 3
+    n += 3 + selftest_rpcs.rpcs_fixtures(failures)
 
     # Part E: JSON-quoted schema keys.
     tools = mcp.node_tools_of([("station/src/tools/x.ts", 'export const X = {\n  name: "chat_post",\n  inputSchema: {\n    "type": "object",\n    "properties": {\n'
@@ -98,7 +96,51 @@ fn call_devices(name : String, args : Json) -> Option[Json] {
     _check("session_send" not in side["arms"], "a name test that only sets a flag is no dispatch", failures)
     _check({"station_list", "device_list", "device_use", "phone_use"} <= set(side["arms"]), f"arms and predicate branches dispatch: {sorted(side['arms'])}", failures)
     _check("phone_use" in side["hidden"] and "phone_use" not in side["exposed"], "a hidden tool is hidden, not exposed", failures)
-    n += 4
+    _check(mcp._headless_stub('text_result("screen control unavailable on headless host", true)'), "recognizes the legacy headless screen reply", failures)
+    _check(mcp._headless_stub('let _ = args\ntext_result("This station is not a Mac; macOS Helper permissions do not apply.", false)'), "recognizes the unconditional legacy permissions reply", failures)
+    _check(not mcp._headless_stub('if os != "darwin" { return text_result("This station is not a Mac; macOS Helper permissions do not apply.", false) }\nhelper.report()'), "runtime platform refusal precedes a live permissions handler", failures)
+    # Pool/actor/codecgen reachability stays per-tool, package/receiver-scoped, and requires real consumption.
+    st_body = 'if self.name == "relays" { return relays_tool(params) }\nif self.name == "feedback_reply" { return feedback_reply_tool(params) }\n'
+    _check("relays_tool" in mcp._station_tool_branch(st_body, "relays") and "feedback_reply_tool" not in mcp._station_tool_branch(st_body, "relays"),
+           "StationTool::run branch extraction isolates per-tool dispatch", failures)
+    fake_hidx = {
+        "free_by_pkg": {
+            ("host_sessions", "relays_tool"): [("host_sessions", "", "relays_tool", 'let _ = field(p, "node")', [("p", "Json")])],
+            ("host_sessions", "handle_browser_json"): [("host_sessions", "", "handle_browser_json", 'self.browser.try_send(BrowserCmd::HandleBrowser(raw, ch))', [("raw", "String")])],
+            ("host_sessions", "handle_browser_tool"): [("host_sessions", "", "handle_browser_tool", 'let _ = req.engine\nlet _ = other.tab', [("req", "BrowserToolRequest"), ("other", "OtherObj")])],
+        },
+        "meth_by_pkg": {},
+        "meth_global": {},
+        "qidx": {
+            "StationTool::run": ("host_sessions", "StationTool", 'let params = base_codec::json_parse(self.args)\n' + st_body, [("self", "StationTool")]),
+            "BrowserCall::run": ("host_sessions", "BrowserCall", 'handle_browser_json(self.raw)', [("self", "BrowserCall")]),
+            "RemoteCtx::tool_k": ("host_sessions", "RemoteCtx", 'if tool == "station_task" { let _ = field(args, "screen") }\nlet _ = field(args, "path")', [("self", "RemoteCtx"), ("args", "Json")]),
+        },
+        "struct_fields": {},
+        "enum_variants": {},
+        "pool_arms": {},
+        "actor_arms": {("BrowserCmd", "HandleBrowser"): [("host_sessions", "HandleBrowser(raw, ch)", 'let r = BrowserToolRequest::from_json(raw)\nhandle_browser_tool(r)')]},
+        "codec_fields": {"BrowserToolRequest": {"engine", "tab"}},
+    }
+    h_rel, p_rel = mcp._reach("relays", ['let call = StationTool::{args: coerced}\nwaits.submit(Tool(call))'], fake_hidx)
+    _check("node" in p_rel, f"WaitPool Tool(call) reaches relays_tool via actual-to-formal taint, got {p_rel}", failures)
+    _h_empty, p_empty = mcp._reach("relays", ['relays_tool(base_codec::json_obj([]))'], fake_hidx)
+    _check("node" not in p_empty, f"passing empty json to relays_tool must not prove node, got {p_empty}", failures)
+    h_unsub, _ = mcp._reach("relays", ['let _unused = Tool(call)'], fake_hidx)
+    _check('"node"' not in h_unsub, "unsubmitted Tool(call) local binding does not reach relays_tool", failures)
+    h_fb, p_fb = mcp._reach("feedback_reply", ['let call = StationTool::{args: coerced}\nwaits.submit(Tool(call))'], fake_hidx)
+    _check("node" not in p_fb, "WaitPool Tool(call) does not leak relays params into feedback_reply", failures)
+    _h_br, dec_br = mcp._reach("browser", ['let x = BrowserCall::{raw: args}\nconnect_pool.submit(BrowserCall(x))'], fake_hidx)
+    _check("engine" in dec_br and "tab" not in dec_br, f"codecgen proof requires receiver-bound decoded-type .field access (not arbitrary other.tab), got {dec_br}", failures)
+    _h_sf, p_sf = mcp._reach("station_file", ['h.remote.tool("station_file", args)'], fake_hidx)
+    _check("path" in p_sf and "screen" not in p_sf, f"RemoteCtx::tool_k slicing isolates station_task params from station_file, got {p_sf}", failures)
+    # Explicit read-only reader list rejects write helpers (`with_field`) and non-input objects (`request`/`spec_obj`).
+    wf_reads = mcp._reads_from_inputs(
+        'spec_obj = with_field(spec_obj, "screen", jbool(true))\nlet _ = with_field(args, "screen", jbool(true))\nlet _ = field(request, "path")',
+        {"args"},
+    )
+    _check("screen" not in wf_reads and "path" not in wf_reads, f"with_field and non-input reads must not prove params, got {wf_reads}", failures)
+    n += 15
 
     # Part D: a method a library only turns into an enum variant nobody matches on is not served; `terminal_hub.pion`
     # is no hub protocol file.
@@ -116,7 +158,32 @@ fn call_devices(name : String, args : Json) -> Option[Json] {
 
     # A mount's evidence holds however its caller is spaced.
     _check(bool(pion_routes._loose("path.slice(6,path.length())").search("path.slice( 6, path.length() )")), "mount evidence ignores spacing", failures)
-    n += 1
+    # Part C: early-return chains do not truncate later methods; `Some(None)` is async-accepted (not a refusal),
+    # whereas `None` is a refusal; `let x = if route == ...` extracts routes; unwired device bridge is ignored.
+    early_src = (
+        'fn member_early(ask : host_mesh::MemberAsk, path : String) -> Option[Option[host_http::Reply]] {\n'
+        '  if ask.method == "GET" && path == "/overview" { answer(); return Some(None) }\n'
+        '  if ask.method == "GET" && path == "/nope" { return None }\n'
+        + "".join(f'  if ask.method == "POST" && path == "/p{i}" {{ return Some(Some(reply(200, "{{}}"))) }}\n' for i in range(8))
+        + '  if ask.method == "POST" && path == "/after-many" { return Some(Some(reply(200, "{}"))) }\n'
+        '  None\n}\n'
+    )
+    early_routes, _ = pion_routes.member_routes_of([("pion/station-host/host_sessions/src/early.pion", early_src)], [])
+    early_keys = {r["canonical"] for r in early_routes}
+    _check("GET /overview" in early_keys, f"Some(None) async route is accepted, got {early_keys}", failures)
+    _check("GET /nope" not in early_keys, f"None refusal is rejected, got {early_keys}", failures)
+    _check("POST /after-many" in early_keys, f"early-return chain preserves later POST routes, got {early_keys}", failures)
+    let_if_src = (
+        'pub fn changed_read(route : String) -> Route {\n'
+        '  let list = if route == "/admin/api/changed/chats" { "chats" } else { return Route::Not }\n'
+        '  Route::Read(list, base_codec::json_obj([]))\n}\n'
+    )
+    let_if_routes, _ = pion_routes.member_routes_of(
+        [("pion/station/packages/reader_serve/src/proto.pion", let_if_src)],
+        [{"fn": "changed_read", "file": "pion/station/packages/reader_serve/src/proto.pion", "prefix": "", "methods": frozenset({"POST"}), "strip": "/admin/api"}],
+    )
+    _check({r["canonical"] for r in let_if_routes} == {"POST /changed/chats"}, f"let-if extracts route and drops Route::Not else, got {let_if_routes}", failures)
+    n += 5
 
     # Part B: naming a binary or importing the reader is not running it; resolving and spawning it is.
     res_b = {"mbStationBinary": "station", "pionBinary": "reader"}
@@ -213,7 +280,28 @@ fn profile(ask : host_mesh::MemberAsk, path : String) -> Option[host_http::Reply
     _check(not ml_str, f"Pion #| multiline string literal is not a stub: {ml_str}", failures)
     raw_ref = stubs.scan_stubs_of([("x.pion", 'fn f() -> Result[Unit, String] {\n  Err(\n    #|not implemented\n  )\n}\n')])["findings"]
     _check(len(raw_ref) == 1 and raw_ref[0]["kind"] == "not_implemented", f"Err(#|not implemented) is still caught as stub: {raw_ref}", failures)
-    n += 14
+    # 501 equality/inequality checks (inspecting upstream status codes) are not stubs; real 501 responses still are.
+    cmp_501 = stubs.scan_stubs_of([
+        ("x.pion",
+         'fn classify(status : Int) -> Bool {\n'
+         '  if status < 400 || status == 401 || status == 501 { return false }\n'
+         '  if status != 501 && 501 == status && 501 != status { return true }\n'
+         '  true\n'
+         '}\n'),
+    ])["findings"]
+    _check(not cmp_501, f"status == 501 / != 501 comparisons are not stubs: {cmp_501}", failures)
+    for src_501 in (
+        'fn f() -> Reply { said(501, "nope") }\n',
+        'fn f() -> Reply { reply(501, "{}") }\n',
+        'fn f() -> Reply { host_http::Reply::{ status: 501, body: "" } }\n',
+        'fn f() -> Unit { finish_plain(501, "nope") }\n',
+        'fn f() -> Result[Unit, (Int, String)] { Err((501, "nope")) }\n',
+        'fn f(s : Int) -> Reply { if s == 501 { return reply(501, "{}") }; reply(200, "{}") }\n',
+    ):
+        hit_501 = stubs.scan_stubs_of([("x.pion", src_501)])["findings"]
+        _check(len(hit_501) == 1 and hit_501[0]["kind"] == "http_501" and hit_501[0]["tier"] == "stub",
+               f"real 501 response is caught as stub: {src_501!r} -> {hit_501}", failures)
+    n += 21
 
     # Part B: ledger validation catches duplicates, missing node_test, ghost/docstring/regex/markdown pion_ref, bad rows, nested dirs, and >800 lines.
     with tempfile.TemporaryDirectory() as td:
@@ -370,150 +458,262 @@ fn profile(ask : host_mesh::MemberAsk, path : String) -> Option[host_http::Reply
         _check(not part_b.validate_ledgers(tmp, {"station/test/a.test.ts"}, [led_g4], pion_covered_node_tests=set())["errors"],
                "ledger accepts station/side/pion-scale-gate.test.ts as Pion evidence", failures)
         n += 27
-    return n
 
+    # Part B: optional blackbox-suites.json manifest overlay validation and merge semantics.
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "station" / "test").mkdir(parents=True)
+        (tmp / "pion" / "t").mkdir(parents=True)
+        e2e_bb = tmp / "pion" / "station-host" / "tests" / "e2e"
+        e2e_bb.mkdir(parents=True)
+        (tmp / "pion" / "station-host" / "e2e").mkdir(parents=True)
+        for nm in ("p.test.ts", "dg.test.ts", "keep_partial.test.ts", "pn.test.ts", "ce.test.ts", "no.test.ts", "unm.test.ts"):
+            (tmp / "station" / "test" / nm).write_text('test("x", () => {});\n', encoding="utf-8")
+        (tmp / "pion" / "t" / "real_test.pion").write_text('test "real case" { () }\n', encoding="utf-8")
+        suite_rel = "pion/station-host/tests/e2e/blackbox-http-demo.test.ts"
+        (tmp / suite_rel).write_text(
+            'import { test } from "node:test";\n'
+            'const skip = false;\n'
+            '// test("commented only", () => {});\n'
+            'const fake = \'test("string only", () => {})\';\n'
+            'test.skip("skipped case", () => {});\n'
+            'test("bb: upgrade partial", { skip }, async () => {});\n'
+            'test("bb: upgrade deferred", { skip }, async () => {});\n'
+            'test("bb: still partial", { skip }, async () => {});\n'
+            'test("bb: extra evidence", { skip }, async () => {});\n'
+            'test("bb: unmapped via suite_name", { skip }, async () => {});\n',
+            encoding="utf-8",
+        )
+        (e2e_bb / "not-blackbox.test.ts").write_text('test("other", () => {});\n', encoding="utf-8")
+        (tmp / "pion" / "station-host" / "e2e" / "blackbox-http-orphan.test.ts").write_text('test("orphan", () => {});\n', encoding="utf-8")
 
-def goldens(repo: Path, report: dict[str, Any], failures: list[str]) -> int:
-    a, b, c, d, e, f = (report[k] for k in ("part_a_station_src", "part_b_station_tests", "part_c_http_routes", "part_d_peer_and_hub_rpcs", "part_e_mcp_tools", "part_f_stubs_and_501"))
-    n = 0
-    # E: the 23 tools whose JSON schemas once read as having no parameters.
-    for name in ("chat_post", "chat_state", "session_send", "slack_api", "chat_read", "station_use", "login"):
-        row = mcp.tool_row(e, name)
-        _check(row is not None and len(row["params"]) > 0, f"{name} has its parameters read, got {row and row['params']}", failures)
-        n += 1
-    cp = mcp.tool_row(e, "chat_post")
-    _check(cp is not None and {"to", "text", "kind", "card"} <= set(cp["params"]), "chat_post's schema reads to/text/kind/card", failures)
-    _check(e["tools_without_properties"] == [], f"every Node tool's schema has properties read: {e['tools_without_properties']}", failures)
-    n += 2
+        base_led = tmp / "pion" / "station-host" / "scripts" / "parity_audit_lib" / "test_coverage_base.json"
+        base_led.parent.mkdir(parents=True)
+        base_led.write_text(json.dumps([
+            {"ts_file": "station/test/p.test.ts", "status": "partial", "pion_tests": [{"file": "pion/t/real_test.pion", "test": "real case"}]},
+            {"ts_file": "station/test/dg.test.ts", "status": "deferred_gap", "pion_tests": []},
+            {"ts_file": "station/test/keep_partial.test.ts", "status": "partial", "pion_tests": []},
+            {"ts_file": "station/test/pn.test.ts", "status": "ported_new", "pion_tests": [{"file": "pion/t/real_test.pion", "test": "real case"}]},
+            {"ts_file": "station/test/ce.test.ts", "status": "covered_existing", "pion_tests": [{"file": "pion/t/real_test.pion", "test": "real case"}]},
+            {"ts_file": "station/test/no.test.ts", "status": "node_only", "pion_tests": []},
+        ]), encoding="utf-8")
+        valid_set = {f"station/test/{nm}" for nm in ("p.test.ts", "dg.test.ts", "keep_partial.test.ts", "pn.test.ts", "ce.test.ts", "no.test.ts", "unm.test.ts")}
+        mf_dir = tmp / "pion" / "station-host" / "e2e"
 
-    # E: a tool `tools/list` lists that `tools/call` does not answer is never covered (by a plain search of the call arms).
-    mcp_txt = "\n".join(read_text(p) for p in walk_files(repo / "pion" / "station-host" / "host_sessions" / "src", (".pion",)) if "mcp" in p.name and not p.name.endswith("_test.pion"))
-    if re.search(r'decl\.name\s*==\s*"relays"', mcp_txt) and not re.search(r'"relays"\s*(?:=>|\|)', mcp_txt):
-        row = mcp.tool_row(e, "relays")
-        _check(row is not None and row["status"] == "exposed_not_dispatched", f"relays is exposed_not_dispatched, got {row and row['status']}", failures)
-        n += 1
-    for row in e["tools"]:
-        if row["status"] == "covered" and not (row["exposed_in_mcp_list"] or row["hidden_on_purpose"]):
-            failures.append(f"tool {row['name']} covered while neither listed nor hidden")
-        if row["status"] == "covered" and (row["ignored_params"] or row["params_named_only_elsewhere"]):
-            failures.append(f"tool {row['name']} covered with parameters not shown taken up")
+        # 1. Empty manifest: zero errors and unchanged baseline.
+        mf_empty = mf_dir / "blackbox-suites-empty.json"
+        mf_empty.write_text(json.dumps({"schema_version": 1, "suites": []}), encoding="utf-8")
+        v0 = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_empty)
+        _check(v0["errors"] == [] and v0["by_status"]["ported_new"] == 1 and v0["by_status"]["partial"] == 2,
+               f"empty blackbox manifest preserves baseline: {v0}", failures)
+
+        # 2. Valid overlay (at canonical path): upgrades partial & deferred_gap, appends partial evidence,
+        #    preserves ported_new/covered_existing/node_only, adds unmapped via suite_name.
+        mf_ok = mf_dir / "blackbox-suites.json"
+        mf_ok.write_text(json.dumps({"schema_version": 1, "suites": [
+            {"ts_file": "station/test/p.test.ts", "suite_file": suite_rel, "test_names": ["bb: upgrade partial"], "status": "ported_new"},
+            {"ts_file": "dg.test.ts", "suite_file": suite_rel, "test_names": ["bb: upgrade deferred"], "status": "ported_new"},
+            {"ts_file": "station/test/keep_partial.test.ts", "suite_file": suite_rel, "test_names": ["bb: still partial"], "status": "partial", "missing_assertions": ["disconnect cancel"]},
+            {"ts_file": "station/test/pn.test.ts", "suite_file": suite_rel, "test_names": ["bb: extra evidence"], "status": "ported_new"},
+            {"ts_file": "station/test/ce.test.ts", "suite_file": suite_rel, "test_names": ["bb: extra evidence"], "status": "ported_new"},
+            {"ts_file": "station/test/no.test.ts", "suite_file": suite_rel, "test_names": ["bb: extra evidence"], "status": "ported_new"},
+            {"ts_file": "station/test/unm.test.ts", "suite_file": suite_rel, "suite_name": "bb: unmapped via suite_name", "status": "ported_new"},
+        ]}), encoding="utf-8")
+        v_ok = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_ok)
+        et = v_ok["entries_by_test"]
+        _check(v_ok["errors"] == [], f"valid blackbox manifest has zero errors: {v_ok['errors']}", failures)
+        _check(et["station/test/p.test.ts"]["status"] == "ported_new" and suite_rel in et["station/test/p.test.ts"].get("blackbox_suites", []),
+               f"manifest upgrades partial -> ported_new: {et['station/test/p.test.ts']}", failures)
+        _check(et["station/test/dg.test.ts"]["status"] == "ported_new" and v_ok["blackbox_manifest"]["upgraded"] == 2,
+               f"manifest upgrades deferred_gap -> ported_new: {v_ok}", failures)
+        _check(et["station/test/keep_partial.test.ts"]["status"] == "partial"
+               and suite_rel in et["station/test/keep_partial.test.ts"].get("blackbox_suites", [])
+               and et["station/test/keep_partial.test.ts"].get("missing_assertions") == ["disconnect cancel"],
+               f"manifest partial appends suite_file and keeps missing_assertions: {et['station/test/keep_partial.test.ts']}", failures)
+        _check(et["station/test/pn.test.ts"]["status"] == "ported_new"
+               and et["station/test/ce.test.ts"]["status"] == "covered_existing"
+               and et["station/test/no.test.ts"]["status"] == "node_only"
+               and suite_rel in et["station/test/pn.test.ts"].get("blackbox_suites", []),
+               f"manifest preserves ported_new/covered_existing/node_only with extra evidence: {et}", failures)
+        _check(et["station/test/unm.test.ts"]["status"] == "ported_new" and v_ok["by_status"]["ported_new"] == 4,
+               f"manifest adds unmapped entry via suite_name and updates by_status: {v_ok['by_status']}", failures)
+
+        # End-to-end audit_station_tests reflects canonical blackbox-suites.json in burndown.
+        rep_b = part_b.audit_station_tests(tmp)
+        _check(rep_b["ledger"]["errors"] == [] and rep_b["burndown"]["ported_new"]["count"] == 4
+               and rep_b["burndown"]["partial"]["count"] == 1 and rep_b["burndown"]["deferred_gap"]["count"] == 0,
+               f"audit_station_tests reflects blackbox manifest in burndown: {rep_b['burndown']}", failures)
+
+        # 3. Downgrade conflict rejected without downgrading preserved statuses.
+        mf_down = mf_dir / "blackbox-suites-down.json"
+        mf_down.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/pn.test.ts", "suite_file": suite_rel, "test_names": ["bb: extra evidence"], "status": "partial", "missing_assertions": ["x"]},
+            {"ts_file": "station/test/ce.test.ts", "suite_file": suite_rel, "test_names": ["bb: extra evidence"], "status": "partial", "missing_assertions": ["x"]},
+            {"ts_file": "station/test/no.test.ts", "suite_file": suite_rel, "test_names": ["bb: extra evidence"], "status": "partial", "missing_assertions": ["x"]},
+        ]}), encoding="utf-8")
+        v_down = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_down)
+        _check(len(v_down["errors"]) == 2 and all("cannot downgrade" in e for e in v_down["errors"])
+               and v_down["entries_by_test"]["station/test/pn.test.ts"]["status"] == "ported_new"
+               and suite_rel in v_down["entries_by_test"]["station/test/pn.test.ts"].get("blackbox_suites", [])
+               and v_down["entries_by_test"]["station/test/ce.test.ts"]["status"] == "covered_existing"
+               and v_down["entries_by_test"]["station/test/no.test.ts"]["status"] == "node_only",
+               f"manifest keeps ported_new additive and rejects downgrade of ce/no: {v_down}", failures)
+
+        # 4. Negative cases: duplicate ts_file, missing ts_file, missing suite_file, non-runner suite_file, traversal,
+        #    ghost/commented/string/skipped test_name, partial missing missing_assertions.
+        mf_bad = mf_dir / "blackbox-suites-bad.json"
+        mf_bad.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/p.test.ts", "suite_file": suite_rel, "test_names": ["bb: upgrade partial"], "status": "ported_new"},
+            {"ts_file": "p.test.ts", "suite_file": suite_rel, "test_names": ["bb: upgrade partial"], "status": "ported_new"},
+            {"ts_file": "station/test/ghost.test.ts", "suite_file": suite_rel, "test_names": ["bb: upgrade partial"], "status": "ported_new"},
+            {"ts_file": "station/test/dg.test.ts", "suite_file": "pion/station-host/tests/e2e/blackbox-http-missing.test.ts", "test_names": ["x"], "status": "ported_new"},
+            {"ts_file": "station/test/keep_partial.test.ts", "suite_file": "pion/station-host/tests/e2e/not-blackbox.test.ts", "test_names": ["other"], "status": "ported_new"},
+            {"ts_file": "station/test/pn.test.ts", "suite_file": "pion/station-host/e2e/blackbox-http-orphan.test.ts", "test_names": ["orphan"], "status": "ported_new"},
+            {"ts_file": "station/test/ce.test.ts", "suite_file": "pion/station-host/tests/e2e/../e2e/blackbox-http-demo.test.ts", "test_names": ["bb: extra evidence"], "status": "ported_new"},
+            {"ts_file": "station/test/no.test.ts", "suite_file": suite_rel, "test_names": ["commented only", "string only", "skipped case", "nonexistent"], "status": "ported_new"},
+            {"ts_file": "station/test/unm.test.ts", "suite_file": suite_rel, "test_names": ["bb: unmapped via suite_name"], "status": "partial"},
+        ]}), encoding="utf-8")
+        v_bad = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_bad)
+        bad_txt = "\n".join(v_bad["errors"])
+        _check("duplicate ts_file" in bad_txt, f"manifest catches duplicate ts_file: {v_bad['errors']}", failures)
+        _check("does not exist in station/test" in bad_txt, f"manifest catches missing ts_file: {v_bad['errors']}", failures)
+        _check("missing suite_file" in bad_txt, f"manifest catches missing suite_file: {v_bad['errors']}", failures)
+        _check(any("not-blackbox.test.ts" in e and "not executed by run-node-http-blackbox.mjs" in e for e in v_bad["errors"]),
+               f"manifest rejects non-blackbox filename in tests/e2e: {v_bad['errors']}", failures)
+        _check(any("blackbox-http-orphan.test.ts" in e and "not executed by run-node-http-blackbox.mjs" in e for e in v_bad["errors"]),
+               f"manifest rejects orphan suite outside tests/e2e: {v_bad['errors']}", failures)
+        _check("non-canonical suite_file" in bad_txt, f"manifest catches .. traversal in suite_file: {v_bad['errors']}", failures)
+        _check(all(f"missing test {nm!r}" in bad_txt for nm in ("commented only", "string only", "skipped case", "nonexistent")),
+               f"manifest rejects commented/string/skipped/missing test_names: {v_bad['errors']}", failures)
+        _check("missing_assertions" in bad_txt, f"manifest rejects partial without missing_assertions: {v_bad['errors']}", failures)
+        _check(v_bad["entries_by_test"]["station/test/dg.test.ts"]["status"] == "deferred_gap"
+               and v_bad["entries_by_test"]["station/test/keep_partial.test.ts"]["status"] == "partial",
+               f"failed manifest rows never upgrade status: {v_bad['entries_by_test']}", failures)
+
+        # 5. Invalid status, ported_new with non-empty missing_assertions, missing suite_name/test_names.
+        mf_bad2 = mf_dir / "blackbox-suites-bad2.json"
+        mf_bad2.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/p.test.ts", "suite_file": suite_rel, "test_names": ["bb: upgrade partial"], "status": "covered_existing"},
+            {"ts_file": "station/test/dg.test.ts", "suite_file": suite_rel, "test_names": ["bb: upgrade deferred"], "status": "ported_new", "missing_assertions": ["leftover"]},
+            {"ts_file": "station/test/unm.test.ts", "suite_file": suite_rel, "status": "ported_new"},
+        ]}), encoding="utf-8")
+        v_bad2 = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_bad2)
+        bad2_txt = "\n".join(v_bad2["errors"])
+        _check("invalid status" in bad2_txt, f"manifest rejects non-allowed status: {v_bad2['errors']}", failures)
+        _check("cannot have non-empty missing_assertions" in bad2_txt, f"manifest rejects ported_new with missing_assertions: {v_bad2['errors']}", failures)
+        _check("must declare suite_name and/or test_names" in bad2_txt, f"manifest rejects missing suite_name/test_names: {v_bad2['errors']}", failures)
+
+        # 6. Symlink suite_file pointing back to station/test must be rejected and never upgrade status.
+        sym_suite = e2e_bb / "blackbox-http-symlink.test.ts"
+        os.symlink(tmp / "station" / "test" / "dg.test.ts", sym_suite)
+        mf_sym = mf_dir / "blackbox-suites-sym.json"
+        mf_sym.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/dg.test.ts", "suite_file": "pion/station-host/tests/e2e/blackbox-http-symlink.test.ts", "test_names": ["x"], "status": "ported_new"},
+        ]}), encoding="utf-8")
+        v_sym = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_sym)
+        _check(any("symlinked suite_file" in e for e in v_sym["errors"])
+               and v_sym["entries_by_test"]["station/test/dg.test.ts"]["status"] == "deferred_gap",
+               f"manifest rejects symlinked suite_file back to station/test: {v_sym}", failures)
+
+        # 7. Auto-classified covered_existing test (not in any test_coverage_*.json) is protected from downgrade.
+        (tmp / "station" / "test" / "auto_cov.test.ts").write_text(
+            'const bin = process.env.STILLFAIL_MB_STATION_BIN;\nspawn(bin!, ["run"]);\n',
+            encoding="utf-8",
+        )
+        valid_with_auto = valid_set | {"station/test/auto_cov.test.ts"}
+        mf_auto_down = mf_dir / "blackbox-suites-auto-down.json"
+        mf_auto_down.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/auto_cov.test.ts", "suite_file": suite_rel, "test_names": ["bb: extra evidence"], "status": "partial", "missing_assertions": ["x"]},
+        ]}), encoding="utf-8")
+        v_auto_down = part_b.validate_ledgers(
+            tmp, valid_with_auto, [base_led], blackbox_manifest=mf_auto_down,
+            auto_preserved_statuses={"station/test/auto_cov.test.ts": "covered_existing"},
+        )
+        _check(any("cannot downgrade auto-classified status 'covered_existing'" in e for e in v_auto_down["errors"])
+               and "station/test/auto_cov.test.ts" not in v_auto_down["entries_by_test"],
+               f"manifest rejects downgrading auto-classified covered_existing: {v_auto_down}", failures)
+        mf_auto_ok = mf_dir / "blackbox-suites-auto-ok.json"
+        mf_auto_ok.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/auto_cov.test.ts", "suite_file": suite_rel, "test_names": ["bb: extra evidence"], "status": "ported_new"},
+        ]}), encoding="utf-8")
+        v_auto_ok = part_b.validate_ledgers(
+            tmp, valid_with_auto, [base_led], blackbox_manifest=mf_auto_ok,
+            auto_preserved_statuses={"station/test/auto_cov.test.ts": "covered_existing"},
+        )
+        _check(v_auto_ok["errors"] == []
+               and v_auto_ok["entries_by_test"]["station/test/auto_cov.test.ts"]["status"] == "covered_existing"
+               and suite_rel in v_auto_ok["entries_by_test"]["station/test/auto_cov.test.ts"]["blackbox_suites"],
+               f"manifest preserves auto-classified covered_existing with extra evidence: {v_auto_ok}", failures)
+
+        # 8. Partial blackbox overlay must never silently erase base ledger missing_assertions,
+        #    and ported_new entries must not project stale residual missing_assertions.
+        base_ma_led = tmp / "pion" / "station-host" / "scripts" / "parity_audit_lib" / "test_coverage_base_ma.json"
+        base_ma_led.write_text(json.dumps([
+            {"ts_file": "station/test/keep_partial.test.ts", "status": "partial", "pion_tests": [],
+             "missing_assertions": ["base gap A", "shared gap"]},
+            {"ts_file": "station/test/pn.test.ts", "status": "ported_new",
+             "pion_tests": [{"file": "pion/t/real_test.pion", "test": "real case"}],
+             "missing_assertions": ["stale residual gap"]},
+        ]), encoding="utf-8")
+        mf_merge = mf_dir / "blackbox-suites-merge.json"
+        mf_merge.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/keep_partial.test.ts", "suite_file": suite_rel,
+             "test_names": ["bb: still partial"], "status": "partial",
+             "missing_assertions": ["shared gap", "blackbox gap B"]},
+        ]}), encoding="utf-8")
+        v_merge = part_b.validate_ledgers(tmp, valid_set, [base_ma_led], blackbox_manifest=mf_merge)
+        _check(v_merge["errors"] == []
+               and v_merge["entries_by_test"]["station/test/keep_partial.test.ts"]["missing_assertions"] == ["base gap A", "shared gap", "blackbox gap B"]
+               and "missing_assertions" not in v_merge["entries_by_test"]["station/test/pn.test.ts"],
+               f"partial blackbox overlay preserves base missing_assertions union and omits stale ported_new missing_assertions: {v_merge}", failures)
+        mf_resolve = mf_dir / "blackbox-suites-resolve.json"
+        mf_resolve.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/keep_partial.test.ts", "suite_file": suite_rel,
+             "test_names": ["bb: still partial"], "status": "partial",
+             "resolved_missing_assertions": ["base gap A"],
+             "missing_assertions": ["blackbox gap B"]},
+        ]}), encoding="utf-8")
+        v_resolve = part_b.validate_ledgers(tmp, valid_set, [base_ma_led], blackbox_manifest=mf_resolve)
+        _check(v_resolve["errors"] == []
+               and v_resolve["entries_by_test"]["station/test/keep_partial.test.ts"]["missing_assertions"] == ["shared gap", "blackbox gap B"],
+               f"partial blackbox overlay removes only explicitly resolved base missing_assertions: {v_resolve}", failures)
+        mf_resolve_bad = mf_dir / "blackbox-suites-resolve-bad.json"
+        mf_resolve_bad.write_text(json.dumps({"suites": [
+            {"ts_file": "station/test/keep_partial.test.ts", "suite_file": suite_rel,
+             "test_names": ["bb: still partial"], "status": "partial",
+             "resolved_missing_assertions": ["nonexistent base gap"],
+             "missing_assertions": ["blackbox gap B"]},
+        ]}), encoding="utf-8")
+        v_resolve_bad = part_b.validate_ledgers(tmp, valid_set, [base_ma_led], blackbox_manifest=mf_resolve_bad)
+        _check(any("absent from base ledger" in e for e in v_resolve_bad["errors"])
+               and v_resolve_bad["entries_by_test"]["station/test/keep_partial.test.ts"]["missing_assertions"] == ["base gap A", "shared gap"],
+               f"unknown resolved_missing_assertions rejected without erasing base missing_assertions: {v_resolve_bad}", failures)
+        n += 27
+
+    file = "pion/station-host/host_sessions/src/mounted_fixture.pion"
+    mounted = '''fn decide(action : String) -> host_http::Reply {
+  if denied() { return said(403,"no") }
+  match action {
+    "fill" | "self" => decide_now(action)
+    "removed" => said(404,"no")
+    _ => said(404,"no")
+  }
+}
+'''
+    routes, _ = pion_routes.member_routes_of([(file, mounted)], [{
+        "fn": "decide", "file": file, "prefix": "", "strip": "", "methods": frozenset({"POST"}),
+        "segments": (("browser", "sign-ins"), 4, "action"),
+    }])
+    got = {r["canonical"] for r in routes}
+    _check(got == {"POST /browser/sign-ins/:p/fill", "POST /browser/sign-ins/:p/self"},
+           f"mount names only handled actions, got {got}", failures)
     n += 1
-
-    # C: a vault route no Pion vault code answers is missing (by a plain search of host_vault, apart from the parser).
-    vault_txt = "\n".join(read_text(p) for p in walk_files(repo / "pion" / "station-host" / "host_vault" / "src", (".pion",)) if not p.name.endswith("_test.pion"))
-    if '"/uses"' not in vault_txt and '"uses"' not in vault_txt:
-        _check(route_status(c, "GET", "/vault/uses") == "missing", f"GET /vault/uses is missing, got {route_status(c, 'GET', '/vault/uses')}", failures)
-        n += 1
-    for meth, path in (("POST", "/sessions/:p/stop"), ("POST", "/sessions/:p/cancel-retry"), ("PUT", "/threads/:p/closed-card"), ("PUT", "/threads/:p/dismissed")):
-        _check(route_status(c, meth, path) is not None, f"Node route {meth} {path} is extracted (alternation expanded)", failures)
-        n += 1
-    _check(not any(re.search(r"[(|)\[\]]", x["path"]) for x in c["routes"]), "no Node route keeps regex syntax in its path", failures)
-    door_set = {x["door"] for x in c["routes"]}
-    _check({"member", "agents", "loopback", "status_socket"} <= door_set, f"every door is read, got {door_set}", failures)
-    for want in (("agents", "POST", "/jobs/notify"), ("agents", "POST", "/jobs/screen"), ("agents", "*", "/mcp"), ("member", "GET", "/mesh/leaf")):
-        _check(route_status(c, want[1], want[2], want[0]) is not None, f"Node {want} is extracted", failures)
-    n += 6
-    for x in c["routes"]:
-        for h in x["pion_handlers"] + x["local_admin_handlers"]:
-            p = repo / h["file"]
-            ok = p.is_file() and h["line"] <= len(read_text(p).splitlines())
-            if not ok:
-                failures.append(f"route {x['canonical']} cites {h['file']}:{h['line']}, which is not a line of a file")
-    n += 1
-    for x in c["routes"]:
-        if x["door"] != "member" and any(h["door"] != x["door"] for h in x["pion_handlers"]):
-            failures.append(f"{x['door']} {x['canonical']} matched by another door's route: {x['pion_handlers']}")
-    _check(route_status(c, "POST", "/batch") is not None, "Node's POST /batch (admin.ts) is extracted", failures)
-    n += 2
-    listeners = set(node_routes.listener_files(repo))
-    unclassified = sorted(listeners - set(node_routes.DOORS) - set(node_routes.NOT_ROUTED))
-    _check(not unclassified, f"every Node listener file is a door or says why not: {unclassified}", failures)
-    n += 1
-
-    # D: a request covered only where Pion dispatches it; the client file that sends rig.log is never its evidence.
-    log = next((x for x in d["rpcs"] if x["method"] == "rig.log"), None)
-    _check(log is not None and "pion/station-host/host_sessions/src/member_rigs.pion" not in log["pion_handlers"],
-           f"rig.log's evidence is never the member_rigs.pion request it sends: {log}", failures)
-    if log is not None and log["status"] == "covered":
-        for h in log["pion_handlers"]:
-            _check(re.search(r'(?:==\s*"rig\.log"|"rig\.log"\s*(?:=>|\|))', read_text(repo / h)) is not None, f"rig.log handler {h} dispatches on it", failures)
-    for m in ("fs.list", "fs.read", "fs.stat", "fs.write", "runtime.probe", "decision.ask", "stats.index", "topic.open", "topic.patch", "space.create", "space.members"):
-        _check(any(x["method"] == m for x in d["rpcs"]), f"station protocol method {m} is audited, not filtered", failures)
-    n += 13
-    pion_txt = {rel(repo, p): read_text(p) for p in pion_prod_files(repo)}
-    for x in d["rpcs"]:
-        if x["status"] == "covered" and x["kind"] not in ("hub_frame_out",):
-            q = re.escape(x["method"])
-            if not any(re.search(r'(?:==\s*"' + q + r'"|"' + q + r'"\s*(?:=>|\|)|serve\(|SERVED)', pion_txt.get(h, "")) for h in x["pion_handlers"]):
-                failures.append(f"rpc {x['method']} covered without a dispatch in {x['pion_handlers']}")
-    n += 1
-
-    # D: a hub frame of another role is set apart; the station's own requests and their answers never are.
-    role = {x["method"]: x["status"] for x in d["rpcs"] if x["kind"].startswith("hub_frame")}
-    for m in ("wake.pending", "wake.fail", "client.stations", "client.stations.ok", "client.life"):
-        _check(role.get(m) == "other_role", f"hub frame {m} is another role's, got {role.get(m)}", failures)
-    for m in ("sleep.req", "sleep.ok", "sleep.rejected", "fanout.ask", "fanout.ask.ok", "state.put", "state.put.ok", "wake.task", "inbox.ack", "reply"):
-        _check(role.get(m) not in (None, "other_role"), f"hub frame {m} is the station's, got {role.get(m)}", failures)
-    n += 15
-
-    # D: a method a library only parses is missing while the host matches on nothing it is turned into.
-    host_txt = "\n".join(pion_txt[k] for k in pion_txt if k.startswith("pion/station-host/"))
-    cmft = next((x["status"] for x in d["rpcs"] if x["method"] == "cmft.dispatch"), None)
-    if "CmftDispatch" not in host_txt:
-        _check(cmft == "missing", "cmft.dispatch, parsed but never consumed, is missing", failures)
-    else:
-        _check(cmft == "covered", f"cmft.dispatch, which the host consumes, is covered, got {cmft}", failures)
-    n += 1
-
-    # B: the tests that once passed for Pion's by naming it, or by starting the reader while testing Node's logic.
-    for row in b["tests"]:
-        if row["sub_status"] == "runs_pion_reader_bin" and not set(row["imports"]) <= part_b.READER_SIDE:
-            failures.append(f"{row['path']} counted on Pion while it tests Node's {row['imports']}")
-    n += 1
-    for name in ("hub-codex-bad-request.test.ts", "station-bundle.test.ts", "w10-0-station-pion-guards.test.ts", "agy-machine.test.ts"):
-        row = part_b.test_row(b, name)
-        _check(row is not None and row["sub_status"] not in ("already_runs_pion_bin", "runs_pion_reader_bin", "covered_in_pion_e2e"),
-               f"{name} is not covered on Pion, got {row and row['sub_status']}", failures)
-        n += 1
-    for row in b["tests"]:
-        if row["pion_status"] == "ALREADY_COVERED_ON_PION" and set(row["imports"]) <= {"read", "store"} and row["sub_status"] != "runs_pion_reader_bin" and row["sub_status"] != "already_runs_pion_bin" and row["sub_status"] != "covered_in_pion_e2e":
-            failures.append(f"{row['path']} covered on Pion by importing Node's read/store alone")
-    n += 1
-
-    # A: a module with routes, requests or tools not carried is never covered.
-    flagged = {x["path"].split("/")[2] for x in a["files"] if x["not_carried"] and x["path"].count("/") >= 3}
-    for x in a["files"]:
-        if x["status"] == "covered" and x["subdir"] in flagged:
-            failures.append(f"{x['path']} covered while its module has items not carried")
-    for sub, chk in a["map_check"].items():
-        _check(not chk["absent"], f"every counterpart named for {sub} exists: {chk['absent']}", failures)
-    n += 2
-
-    # F: all three Pion roots scanned; the known dirsync stub in pion/station/packages is found.
-    _check(f["scanned_roots"] == ["pion/station-host", "pion/station-main/packages", "pion/station/packages"], "Part F scans all three Pion roots", failures)
-    stub_lines = [(rel(repo, p), i) for p in pion_prod_files(repo, ("pion/station/packages",)) for i, ln in enumerate(read_text(p).splitlines(), 1) if "not implemented" in ln and not ln.strip().startswith("//")]
-    for fl in stub_lines:
-        _check(any((x["file"], x["line"]) == fl for x in f["findings"]), f"Part F finds the stub at {fl[0]}:{fl[1]}", failures)
-    n += 2
-
-    # Sums and serialization.
-    _check(b["ledger"]["errors"] == [], f"Part B test coverage ledgers have zero errors: {b['ledger']['errors'][:5]}", failures)
-    _check(sum(v["count"] for v in b["burndown"].values()) == b["total_tests"], "Part B burndown sums", failures)
-    _check(sum(a["status_counts"].values()) == a["total_files"] == len(a["files"]), "Part A sums", failures)
-    _check(sum(b["by_pion_status"].values()) == b["total_tests"] == len(b["tests"]), "Part B sums", failures)
-    _check(c["covered_count"] + c["stub_501_count"] + c["missing_count"] == c["total_node_routes"] == len(c["routes"]), "Part C sums", failures)
-    _check(d["covered_count"] + d["missing_count"] == d["total_node_rpcs"] == len(d["rpcs"]) - len(d.get("other_role", [])), "Part D sums", failures)
-    _check(sum(e[f"{k}_count"] for k in mcp.STATUSES) == e["total_node_tools"], "Part E sums", failures)
-    _check(f["total_findings"] == len(f["findings"]) == sum(f["by_tier"].values()), "Part F sums", failures)
-    _check(json.dumps(report, sort_keys=True) == json.dumps(json.loads(json.dumps(report)), sort_keys=True), "report round-trips as JSON", failures)
-    _check("## A." in format_summary(report) and "## F." in format_summary(report), "summary renders", failures)
-    n += 10
     return n
 
 
 def run_self_test(repo: Path, report: dict[str, Any]) -> int:
     failures: list[str] = []
-    n = fixtures(failures) + goldens(repo, report, failures)
+    n = fixtures(failures) + selftest_goldens.goldens(repo, report, failures)
     if failures:
         print("parity_audit self-test FAILED:")
         for x in failures:

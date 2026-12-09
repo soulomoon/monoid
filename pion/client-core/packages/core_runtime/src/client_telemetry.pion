@@ -1,0 +1,311 @@
+// The native session takes completed client spans and sends OTLP JSON as its mounted account.
+import "base_codec"
+import "effect"
+import "mesh"
+import "protocol"
+import "shell"
+import "sync"
+
+let TRACE_EXPORT_MS : Int64 = 3000L
+let TRACE_RETRY_MAX_MS : Int64 = 60000L
+let TRACE_EXPORT_BYTES : Int = 524288
+
+struct ClientTelemetry {
+  mut generation : Int64
+  mut due : Option[Int64]
+  mut retry : Int64
+  mut unsent : Array[base_codec::Json]
+  mut sending : Option[effect::Fiber[Unit]]
+}
+
+fn ClientTelemetry::new() -> ClientTelemetry {
+  ClientTelemetry::{ generation: 0L, due: None, retry: 0L, unsent: [], sending: None }
+}
+
+fn ClientTelemetry::clear(t : ClientTelemetry, generation : Int64) -> Unit {
+  let sending = t.sending
+  t.sending = None
+  t.generation = generation
+  t.due = None
+  t.retry = 0L
+  t.unsent = []
+  match sending {
+    Some(f) => f.interrupt()
+    None => ()
+  }
+}
+
+fn otlp_attribute(key : String, j : base_codec::Json) -> base_codec::Json {
+  let value = match j {
+    base_codec::Json::Str(_) => ("stringValue", j)
+    base_codec::Json::Bool(_) => ("boolValue", j)
+    base_codec::Json::Num(n, _) if n.floor() != n => ("doubleValue", j)
+    base_codec::Json::Num(n, _) => ("intValue", base_codec::json_str(n.to_int64().to_string()))
+    _ => ("stringValue", base_codec::json_str(base_codec::json_stringify(j)))
+  }
+  base_codec::json_obj([("key", base_codec::json_str(key)), ("value", base_codec::json_obj([value]))])
+}
+
+fn otlp_span(span : base_codec::Json) -> base_codec::Json {
+  let fields = match span { base_codec::Json::Obj(fields) => fields; _ => [] }
+  let kept : Array[(String, base_codec::Json)] = []
+  let attrs : Array[base_codec::Json] = []
+  let mut code = base_codec::json_int(1)
+  for pair in fields {
+    match pair.0 {
+      "attrs" => match pair.1 {
+        base_codec::Json::Obj(xs) => {
+          for a in xs { attrs.push(otlp_attribute(a.0, a.1)) }
+        }
+        _ => ()
+      }
+      "status_code" => code = pair.1
+      _ => kept.push(pair)
+    }
+  }
+  kept.push(("attributes", base_codec::json_arr(attrs)))
+  kept.push(("status", base_codec::json_obj([("code", code)])))
+  base_codec::json_obj(kept)
+}
+
+fn client_otlp_batch(sess : RuntimeSession, spans : Array[base_codec::Json]) -> (Bytes, Int) {
+  let web = sess.core.device_app == "web"
+  let attrs = [otlp_attribute("service.name", base_codec::json_str(if web { "stillfail-web" } else { "stillfail-native" }))]
+  let os = if web { "browser" } else { sess.core.device_os }
+  if os != "" {
+    attrs.push(otlp_attribute("os.type", base_codec::json_str(os)))
+  }
+  if sess.core.device_build != "" {
+    attrs.push(otlp_attribute("service.version", base_codec::json_str(sess.core.device_build)))
+  }
+  let resource = base_codec::json_stringify(base_codec::json_obj([("attributes", base_codec::json_arr(attrs))]))
+  let prefix = "{\"resourceSpans\":[{\"resource\":" + resource +
+  ",\"scopeSpans\":[{\"scope\":{\"name\":\"stillfail-core\"},\"spans\":["
+  let suffix = "]}]}]}"
+  let body = StringBuilder::new()
+  body.write_string(prefix)
+  let mut used = prefix.to_bytes().length() + suffix.length()
+  let mut count = 0
+  for span in spans {
+    if count >= sync::CLIENT_SPANS_MOST {
+      break
+    }
+    let wire = base_codec::json_stringify(otlp_span(span))
+    let size = wire.to_bytes().length() + (if count == 0 { 0 } else { 1 })
+    if used + size > TRACE_EXPORT_BYTES {
+      break
+    }
+    if count > 0 {
+      body.write_string(",")
+    }
+    body.write_string(wire)
+    used += size
+    count += 1
+  }
+  body.write_string(suffix)
+  (body.to_string().to_bytes(), count)
+}
+
+fn ClientTelemetry::advance(t : ClientTelemetry, count : Int) -> Unit {
+  let left : Array[base_codec::Json] = []
+  for i in count..<t.unsent.length() {
+    left.push(t.unsent[i])
+  }
+  t.unsent = left
+}
+
+fn export_client_traces(
+  sess : RuntimeSession, origin : String, auth : sync::CloudOpAuth, current : () -> Bool,
+  body : Bytes, count : Int,
+) -> Unit {
+  let t = sess.telemetry
+  t.sending = Some(sess.sh.rt.fork_quiet_named("client-telemetry", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let finish = fn(retry : Bool) -> Unit {
+      if current() {
+        t.sending = None
+        if retry {
+          let wait = if t.retry == 0L { TRACE_EXPORT_MS * 2L } else { t.retry * 2L }
+          t.retry = if wait > TRACE_RETRY_MAX_MS { TRACE_RETRY_MAX_MS } else { wait }
+          t.due = Some(sess.sh.rt.now() + t.retry)
+        } else {
+          t.advance(count)
+          t.retry = 0L
+          t.due = if t.unsent.length() == 0 { None } else { Some(sess.sh.rt.now()) }
+        }
+      }
+      done(effect::Exit::Succeeded(()))
+    }
+    if !current() {
+      finish(false)
+      return
+    }
+    let ready : effect::Deferred[Result[String, protocol::CoreError]] = effect::Deferred::new()
+    (auth.token_k)(fn(token) { let _ = ready.succeed(token) })
+    ready.wait_k(fn(token) {
+      if !current() {
+        finish(false)
+        return
+      }
+      match token {
+        effect::Exit::Succeeded(Ok(access)) => {
+          let headers = [("authorization", "Bearer " + access), ("content-type", "application/json")]
+          match sync::cloud_channel_header() { Some(h) => headers.push(h); None => () }
+          let mut telemetry_origin = origin
+          while telemetry_origin.length() > 0 && telemetry_origin[telemetry_origin.length() - 1] == 47 {
+            telemetry_origin = telemetry_origin.slice(0, telemetry_origin.length() - 1)
+          }
+          let target_origin = match telemetry_origin {
+            "https://app.still.fail" | "https://app.youdid.wtf" | "https://ember.3720.org" => "https://app.monoid.build"
+            _ => origin
+          }
+          sess.sh.fetch_k("POST", sync::join_base_url(target_origin, "/v1/telemetry/traces"), headers, Some(body), fn(reply : effect::Exit[shell::FetchResponse]) -> Unit {
+            match reply {
+              effect::Exit::Succeeded(r) => {
+                let refused = r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429
+                finish(!refused && (r.status < 200 || r.status >= 300))
+              }
+              effect::Exit::Failed(_) => finish(true)
+              effect::Exit::Interrupted => finish(false)
+            }
+          })
+        }
+        effect::Exit::Succeeded(Err(e)) => finish(e.code != "signed_out")
+        effect::Exit::Failed(_) => finish(true)
+        effect::Exit::Interrupted => finish(false)
+      }
+    })
+  }))
+}
+
+fn client_telemetry_turn(sess : RuntimeSession, next : Option[Int64]) -> Option[Int64] {
+  let next = client_startup_trace_turn(sess, next)
+  let t = sess.telemetry
+  let gen = sess.core.client_trace_generation()
+  if t.generation != gen {
+    t.clear(gen)
+  }
+  if sess.stopped || sess.comma.is_some() || sess.core.client_reporting() != Some(true) || t.sending.is_some() ||
+  sess.core.membership.is_unauthenticated() || sess.core.membership.is_session_invalidated() {
+    return next
+  }
+  let sub = sess.core.membership.effective_sub()
+  if sub == "" || (sess.core.client_span_count() == 0 && t.unsent.length() == 0) {
+    return next
+  }
+  let now = sess.sh.rt.now()
+  let due = t.due.unwrap_or(now + TRACE_EXPORT_MS)
+  t.due = Some(due)
+  // Once backing off, a full queue must still respect the retry deadline.
+  if now >= due || (t.retry == 0L && sess.core.client_span_count() >= sync::CLIENT_SPANS_MOST) {
+    let session = sess.session_gen
+    let current = fn() -> Bool {
+      !sess.stopped && sess.session_gen == session && sess.core.client_trace_generation() == gen &&
+      sess.core.client_reporting() == Some(true) && sess.core.membership.effective_sub() == sub
+    }
+    let (origin, _, auth) = match runtime_cloud_auth(sess, sub, fence=Some(current)) {
+      Some(a) => a
+      None => {
+        let later = now + TRACE_EXPORT_MS
+        t.due = Some(later)
+        return Some(if later < next.unwrap_or(later) { later } else { next.unwrap_or(later) })
+      }
+    }
+    // Finish this queue before taking another one. While retrying, admit new spans up to one
+    // additional core buffer, then leave further completions with the core.
+    if t.unsent.length() < sync::CLIENT_SPANS_MOST {
+      for span in sess.core.take_client_spans() {
+        t.unsent.push(span)
+      }
+    }
+    let (body, count) = client_otlp_batch(sess, t.unsent)
+    if count == 0 {
+      // A single span larger than the Cloud limit cannot be sent in any batch.
+      t.advance(1)
+      t.retry = 0L
+      let more = t.unsent.length() > 0 || sess.core.client_span_count() > 0
+      t.due = if more { Some(now) } else { None }
+      return if more { Some(now) } else { next }
+    }
+    t.due = None
+    export_client_traces(sess, origin, auth, current, body, count)
+    return Some(now)
+  }
+  Some(if due < next.unwrap_or(due) { due } else { next.unwrap_or(due) })
+}
+
+// Startup ends when the local key and lock reads complete, or at the bounded reporting deadline.
+struct ClientStartupTrace {
+  span : mesh::Span
+  began : Int64
+  /// The mounted account's read. Cold startup opens only that account's database.
+  mut own_lock_read : Bool
+  mut signer_read : Bool
+  mut box_read : Bool
+}
+
+let START_TRACE_MS : Int64 = 30000L
+
+fn ClientStartupTrace::read(t : ClientStartupTrace, what : String, now : Int64) -> Unit {
+  match what {
+    "signer_ms" => t.signer_read = true
+    "box_ms" => t.box_read = true
+    _ => t.own_lock_read = true
+  }
+  (t.span.own_fn)(what, mesh::SpanValue::Int(now - t.began))
+}
+
+fn begin_client_startup_trace(sess : RuntimeSession, began : Int64, steps : Array[(String, Int64)]) -> Unit {
+  let span = sess.core.client_start_trace("core.start", began)
+  for step in steps { (span.own_fn)(step.0, mesh::SpanValue::Int(step.1)) }
+  (span.own_fn)("accounts", mesh::SpanValue::Int(sess.accounts.length().to_int64()))
+  sess.startup_trace = Some(ClientStartupTrace::{ span, began, own_lock_read: false, signer_read: false, box_read: false })
+}
+
+fn client_startup_read(sess : RuntimeSession, what : String) -> Unit {
+  match sess.startup_trace {
+    Some(t) => t.read(what, sess.sh.rt.now())
+    None => ()
+  }
+}
+
+fn client_startup_trace_turn(sess : RuntimeSession, next : Option[Int64]) -> Option[Int64] {
+  let trace = match sess.startup_trace { Some(t) => t; None => return next }
+  let now = sess.sh.rt.now()
+  let due = trace.began + START_TRACE_MS
+  let read = trace.own_lock_read && trace.signer_read && trace.box_read
+  if read || now >= due {
+    sess.startup_trace = None
+    (trace.span.own_fn)("own_lock_read", mesh::SpanValue::Flag(read))
+    (trace.span.own_fn)("start_ms", mesh::SpanValue::Int(now - trace.began))
+    (trace.span.end_fn)()
+    return next
+  }
+  Some(if due < next.unwrap_or(due) { due } else { next.unwrap_or(due) })
+}
+
+fn client_startup_step(sess : RuntimeSession, key : String, spent : Int64) -> Unit {
+  match sess.startup_trace {
+    Some(t) => (t.span.own_fn)(key, mesh::SpanValue::Int(spent))
+    None => ()
+  }
+}
+
+struct ChatOpeningTrace {
+  span : mesh::Span
+  generation : Int64
+  mut computes : Int64
+  mut work_ms : Int64
+}
+
+fn chat_open_trace_finish(trace : Option[ChatOpeningTrace], failed : Bool, cancelled : Bool = false) -> Unit {
+  match trace {
+    Some(t) => {
+      (t.span.own_fn)("computes", mesh::SpanValue::Int(t.computes))
+      (t.span.own_fn)("work_ms", mesh::SpanValue::Int(t.work_ms))
+      if failed { (t.span.fail_fn)() }
+      if cancelled { (t.span.own_fn)("cancelled", mesh::SpanValue::Flag(true)) }
+      (t.span.end_fn)()
+    }
+    None => ()
+  }
+}

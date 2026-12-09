@@ -1,0 +1,154 @@
+// Parity tests for `station/test/ops-files-rename.test.ts:143-187,281-297`:
+// `patch_upkeep_state_with` transient lock retry + temp cleanup on persistent failure,
+// and `update_config_with` real-filesystem rename-failure temp cleanup.
+
+import "base_codec"
+import "host_shim"
+import "station_ops"
+import "station_sys"
+
+fn ofr_mem_fs(
+  store : Map[String, Bytes],
+  rename_fn : (String, String) -> Result[Unit, station_ops::FsErr],
+) -> station_ops::OpsFs {
+  station_ops::OpsFs::{
+    read_bytes: fn(p : String) -> Result[Bytes, station_ops::FsErr] {
+      match store.get(p) { Some(b) => Ok(b); None => Err(station_ops::FsErr::NotFound) }
+    },
+    write_bytes: fn(p : String, b : Bytes, _mode : Int) -> Result[Unit, station_ops::FsErr] {
+      store.set(p, b)
+      Ok(())
+    },
+    stat: fn(_p : String) -> Result[station_ops::FileMeta, station_ops::FsErr] { Err(station_ops::FsErr::NotFound) },
+    lstat: fn(_p : String) -> Result[station_ops::FileMeta, station_ops::FsErr] { Err(station_ops::FsErr::NotFound) },
+    readlink: fn(_p : String) -> Result[String, station_ops::FsErr] { Err(station_ops::FsErr::NotFound) },
+    realpath: fn(p : String) -> Result[String, station_ops::FsErr] { Ok(p) },
+    mkdir_p: fn(_p : String) -> Result[Unit, station_ops::FsErr] { Ok(()) },
+    rename: rename_fn,
+    remove: fn(p : String) -> Result[Unit, station_ops::FsErr] {
+      let _ = store.remove(p)
+      Ok(())
+    },
+    truncate: fn(_p : String, _n : Int64) -> Result[Unit, station_ops::FsErr] { Ok(()) },
+    readdir: fn(_p : String) -> Result[Array[String], station_ops::FsErr] { Ok([]) },
+    rotate_in_place_native: None,
+  }
+}
+
+test "parity(ops-files-rename): patch_upkeep_state_with retries transient EACCES/EPERM and cleans temp file on persistent failure" {
+  let store : Map[String, Bytes] = Map::new()
+  let path = "/tmp/upkeep-state-test/upkeep-state.json"
+  let mut calls = 0
+  let waits : Array[Int] = []
+  let fs_transient = ofr_mem_fs(store, fn(from : String, to : String) -> Result[Unit, station_ops::FsErr] {
+    calls += 1
+    if calls == 1 { return Err(station_ops::FsErr::PermissionDenied("EACCES")) }
+    if calls == 2 { return Err(station_ops::FsErr::PermissionDenied("EPERM")) }
+    match store.get(from) {
+      Some(b) => {
+        store.set(to, b)
+        let _ = store.remove(from)
+        Ok(())
+      }
+      None => Err(station_ops::FsErr::NotFound)
+    }
+  })
+
+  let ok_res = patch_upkeep_state_with(
+    fs_transient,
+    path,
+    "lastOrphanRoomsAt",
+    base_codec::json_int64(5L),
+    100,
+    1,
+    wait=fn(ms : Int) -> Unit { waits.push(ms) },
+  )
+  debug_assert(ok_res is Ok(_), "transient EACCES/EPERM retry must succeed")
+  debug_assert(waits.length() == 2 && waits[0] == 20 && waits[1] == 40, "expected backoff waits [20, 40]")
+  debug_assert(store.length() == 1 && store.contains(path), "only upkeep-state.json remains after retry")
+
+  // Persistent EPERM: fails, cleans temp file, leaves prior upkeep-state.json untouched.
+  let fs_fail = ofr_mem_fs(store, fn(_from : String, _to : String) -> Result[Unit, station_ops::FsErr] {
+    Err(station_ops::FsErr::PermissionDenied("EPERM"))
+  })
+  let fail_res = patch_upkeep_state_with(
+    fs_fail,
+    path,
+    "lastOrphanRoomsAt",
+    base_codec::json_int64(6L),
+    100,
+    2,
+    wait=fn(_ms : Int) -> Unit { () },
+  )
+  debug_assert(fail_res.is_err(), "persistent EPERM must fail")
+  debug_assert(store.length() == 1 && store.contains(path), "temp file removed on persistent rename failure")
+  let kept = match store.get(path) { Some(b) => b.to_string(); None => "" }
+  debug_assert(kept.contains("5") && !kept.contains("6"), "prior upkeep-state.json preserved")
+}
+
+test "parity(ops-files-rename): update_config_with leaves zero temp files when real-filesystem rename fails" {
+  let dir = "/tmp/sf-ofr-cfg-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_mode(dir, 448) is Ok, "mkdir " + dir)
+  // Place a directory at config.json so atomic rename onto config.json fails on real filesystem.
+  let cfg_dir = dir + "/config.json"
+  debug_assert(station_sys::mkdir_mode(cfg_dir, 448) is Ok, "mkdir blocking config.json dir")
+
+  let res = update_config_with(
+    dir,
+    fn(_p : String) -> Option[Result[String, String]] { Some(Ok("{\"kept\":true}")) },
+    fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+      base_codec::json_obj_set(fields, "changed", base_codec::json_bool(true))
+      Ok(true)
+    },
+  )
+  debug_assert(res.is_err(), "rename onto directory must fail")
+  let entries = station_sys::read_dir(dir).unwrap_or([])
+  for name in entries {
+    debug_assert(name == "config.json", "no temp files left behind on rename failure, saw: " + name)
+  }
+
+  let _ = station_sys::rmdir(cfg_dir)
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(ops-files-rename): patch_upkeep_state_with fails closed on 0200 EACCES without overwriting and rename fails fast on ENOENT" {
+  let dir = "/tmp/sf-ofr-0200-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_mode(dir, 448) is Ok, "mkdir " + dir)
+  let path = dir + "/upkeep-state.json"
+  debug_assert(station_sys::write_file_atomic(path, "{\"preserve\":42}".to_bytes(), 384), "seed upkeep-state.json")
+
+  let disk_fs = upkeep_disk_fs()
+  // Non-ENOENT rename failure (missing source) must not be misclassified as EPERM and must run 0 backoff waits.
+  let waits : Array[Int] = []
+  let r_enoent = station_ops::rename_retrying(
+    disk_fs,
+    dir + "/does-not-exist.tmp",
+    path,
+    fn(ms : Int) -> Unit { waits.push(ms) },
+  )
+  debug_assert(r_enoent is Err(station_ops::FsErr::NotFound), "missing rename source must return NotFound")
+  debug_assert(waits.length() == 0, "permanent ENOENT rename error must not retry lock backoff")
+
+  // Real non-root 0200 EACCES probe: patch_upkeep_state_with must fail closed and preserve {"preserve":42}.
+  if station_sys::os_name() != "win32" && station_sys::geteuid() != 0 {
+    debug_assert(station_sys::chmod(path, 128), "chmod 0200")
+    let r_eacces = patch_upkeep_state_with(
+      disk_fs,
+      path,
+      "lastArchiveUpkeepAt",
+      base_codec::json_int64(7L),
+      host_shim::pid(),
+      1,
+    )
+    debug_assert(r_eacces.is_err(), "0200 unreadable upkeep-state.json must fail closed")
+    debug_assert(station_sys::chmod(path, 384), "restore 0600")
+    let after = match station_sys::read_file_strict(path) {
+      Ok(b) => b.to_string()
+      Err(_) => panic("read restored upkeep-state.json")
+    }
+    debug_assert(after == "{\"preserve\":42}", "0200 read failure must preserve original state, got: " + after)
+  }
+
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::rmdir(dir)
+}

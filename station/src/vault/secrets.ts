@@ -13,6 +13,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { Clock } from "effect";
 import { devicesFor, memberWithEmail, membersWithEmail, type LockState } from "../../../shared/lock.ts";
 import type { To } from "../api/events.ts";
 import { UNDECIDED, threadAddress } from "../agents/instructions.ts";
@@ -23,6 +24,7 @@ import { foreground } from "../store/backfill.ts";
 import type { CardOutcomeSaver } from "../store/card-outbox.ts";
 import { type Json, STILLFAIL_SURFACE, type SessionThread } from "../store/store.ts";
 import { CARD_OCCUPIED, cardPlace, recordPostedCard } from "../sessions/card-place.ts";
+import type { WaitingCard } from "../sessions/system-cards.ts";
 import type { Hub } from "../sessions/hub.ts";
 import { INTERNAL_CONNECT } from "../sessions/internal.ts";
 import { ensureConversationChat } from "../sessions/lifecycle.ts";
@@ -31,7 +33,7 @@ import { hold } from "../updates/holds.ts";
 import { stateOf } from "../browser/signins.ts";
 import { ABOUT_MOST, type BoxCert, type BrowseAnswer, type CrossListing, type Deny, type Grant, type Item, type Kind, type Listing, type Mode, type Request, type Save, type Scope, type Sealed, type Vault, SCOPES, TAG, allows, certOk, certOwners, listingOk, saveContext, seal, signedOk, signersOf } from "./crypto.ts";
 import { type Carried, type Held, Keeper, accountOf, hostAllowed, valueOf } from "./keeper.ts";
-import { FILE_MOST, KINDS, MODES, PLAIN, type PlainItem, type PlainStore, plainOk } from "./plain.ts";
+import { FILE_MOST, KINDS, MODES, PLAIN, type PlainItem, type PlainStore, OPEN_REFUSED, openToWorkspace, plainOk } from "./plain.ts";
 import { Proxy, placeholder } from "../secret-run/proxy.ts";
 import { CAPTURE_MS, Incoming, RUN_MS, baseEnv } from "./incoming.ts";
 import { ACCOUNT_VAR, type Captured, type Ran, SECRET_VAR, capture, runWith } from "./run.ts";
@@ -47,6 +49,20 @@ const EXPIRED_GRANT_BATCH = 32;
 type SavedGrant = { request: Request; grant: Omit<Grant, "secret">; uses: number; until?: number };
 type RestoreRow = { ws: string; id: string; body: string };
 type ExpiredGrant = { row: RestoreRow; saved: SavedGrant; now: number };
+
+/// A waiting request's `at` in SQL: a number, else 0.
+const DEADLINE_AT = (body: string) => `CASE WHEN json_valid(${body}) AND json_type(${body}, '$.at') IN ('integer', 'real')
+    THEN json_extract(${body}, '$.at') ELSE 0 END`;
+/// The waiting requests made at or before a time, earliest first, a page after a place (at, ws, id).
+const DEADLINE_DUE = `SELECT ws, id FROM vault_pending_deadline INDEXED BY vault_pending_deadline_at
+  WHERE at <= ?1 AND (at, ws, id) > (?2, ?3, ?4) ORDER BY at, ws, id LIMIT ?5`;
+const DEADLINE_SEED_PAGE = "SELECT session, ws, id FROM vault_pending_session_v5 WHERE (session, ws, id) > (?, ?, ?) ORDER BY session, ws, id LIMIT ?";
+const DEADLINE_SEED = `INSERT OR IGNORE INTO vault_pending_deadline
+  SELECT ws, id, ${DEADLINE_AT("body")} FROM vault_requests WHERE ws = ? AND id = ? AND status = 'pending'`;
+const DEADLINE_PAGE = 64;
+/// Why a waiting request was let go, as its agent is told.
+const DAY_OUT = "Nobody decided it within a day; ask again only if it is still needed.";
+const LOST_SAVE = "What it asked to keep was lost as the station restarted; ask again only if it is still needed.";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS vault_requests (
@@ -93,6 +109,25 @@ CREATE TABLE IF NOT EXISTS vault_cross_listings (
   PRIMARY KEY (ws, session, item)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS vault_cross_listings_session ON vault_cross_listings (session, ws, item);
+-- When each waiting request was made (its at, a malformed one as 0: let go at once, as #requestLive does), kept by
+-- the writes themselves: the earliest is when the next is let go (#armDeadline), with no walk of the requests' history.
+CREATE TABLE IF NOT EXISTS vault_pending_deadline (
+  ws TEXT NOT NULL, id TEXT NOT NULL, at NOT NULL, PRIMARY KEY (ws, id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS vault_pending_deadline_at ON vault_pending_deadline (at, ws, id);
+-- (filled once from the waiting requests the session lookup knows, as the triggers came)
+CREATE TABLE IF NOT EXISTS vault_pending_deadline_seeded (id INTEGER PRIMARY KEY CHECK (id = 1));
+CREATE TRIGGER IF NOT EXISTS vault_pending_deadline_add AFTER INSERT ON vault_requests WHEN NEW.status = 'pending' BEGIN
+  INSERT OR REPLACE INTO vault_pending_deadline VALUES (NEW.ws, NEW.id, ${DEADLINE_AT("NEW.body")});
+END;
+CREATE TRIGGER IF NOT EXISTS vault_pending_deadline_change AFTER UPDATE ON vault_requests
+  WHEN OLD.ws IS NOT NEW.ws OR OLD.id IS NOT NEW.id OR OLD.status IS NOT NEW.status OR OLD.body IS NOT NEW.body BEGIN
+  DELETE FROM vault_pending_deadline WHERE ws = OLD.ws AND id = OLD.id;
+  INSERT OR REPLACE INTO vault_pending_deadline SELECT NEW.ws, NEW.id, ${DEADLINE_AT("NEW.body")} WHERE NEW.status = 'pending';
+END;
+CREATE TRIGGER IF NOT EXISTS vault_pending_deadline_drop AFTER DELETE ON vault_requests BEGIN
+  DELETE FROM vault_pending_deadline WHERE ws = OLD.ws AND id = OLD.id;
+END;
 `;
 
 /// A card option's label and detail (`station.vault.card.*`), said in the station's language as the card is posted. A
@@ -164,6 +199,8 @@ export type SecretsDeps = {
   lock(ws: string | null): LockState | null;
   /// Milliseconds.
   now(): number;
+  /// The clock a waiting request's deadline is kept by (the live one where none; a test's, with `now` read from it).
+  clock?: Clock.Clock;
   /// The proxy (a test's own, trusting its hosts).
   proxy?: Proxy;
   /// Another station of the workspace by its name or id: its id and name; null for this station. Throws why not.
@@ -298,6 +335,11 @@ export class Secrets {
   /// The commands other stations send to run here (vault/incoming.ts).
   readonly #runs: Incoming;
   readonly #unsubStores: (() => void)[] = [];
+  /// The earliest waiting request's deadline (unix seconds) armed, and how to call it off.
+  readonly #deadlines: Fibers;
+  #deadlineAt: number | null = null;
+  #deadlineStop: (() => void) | null = null;
+  #expiring = false;
 
   constructor(d: SecretsDeps) {
     this.#d = d;
@@ -305,6 +347,8 @@ export class Secrets {
     if (d.backfill?.previousGone !== undefined) void d.backfill.previousGone.then(() => { this.#previousExited = true; }, () => {});
     d.db.exec(SCHEMA);
     initializePendingIndex(d.db);
+    this.#deadlines = new Fibers("vault deadlines", d.clock);
+    this.#seedDeadlines();
     this.#uses = new UseIndex(d.db, d.backfill);
     const ended = (session: string) => this.#ended(session);
     // Other connections can use, renew, or remove the same plain grant. A use or renewal must never recreate an
@@ -463,6 +507,116 @@ export class Secrets {
         this.#expireSession(c.key);
       }
     });
+    // A card whose request is not here, or no longer waits, closed (sessions/system-cards.ts); once the station has
+    // taken up what the process before left, those past their deadline let go quietly, then the next armed.
+    d.hub.systemCards?.holds("vault", (card) => this.#cardWaits(card));
+    if (d.hub.systemCards) d.hub.systemCards.onStart(() => this.#expireDue());
+    else this.#armDeadline();
+  }
+
+  /// The waiting requests made before their deadlines were kept (vault_pending_deadline), put in it once.
+  #seedDeadlines() {
+    const db = this.#d.db;
+    if (db.prepare("SELECT 1 FROM vault_pending_deadline_seeded WHERE id = 1").get() !== undefined) return;
+    const add = db.prepare(DEADLINE_SEED), page = db.prepare(DEADLINE_SEED_PAGE);
+    let after: [string, string, string] = ["", "", ""];
+    for (;;) {
+      const rows = page.all(...after, DEADLINE_PAGE) as { session: string; ws: string; id: string }[];
+      for (const row of rows) add.run(row.ws, row.id);
+      if (rows.length < DEADLINE_PAGE) break;
+      const last = rows.at(-1)!;
+      after = [last.session, last.ws, last.id];
+    }
+    db.prepare("INSERT OR IGNORE INTO vault_pending_deadline_seeded (id) VALUES (1)").run();
+  }
+
+  /// The timer set to the earliest waiting request's deadline (none waiting: none). `again`: a pass just left one due
+  /// (it changed under it, or failed): tried again a minute on, not at once.
+  #armDeadline(again = false) {
+    if (this.#restoreClosed || this.#expiring || this.#d.hub.systemCards?.started === false) return;
+    const row = this.#d.db.prepare("SELECT at FROM vault_pending_deadline INDEXED BY vault_pending_deadline_at ORDER BY at, ws, id LIMIT 1").get() as { at: number } | undefined;
+    const due = row === undefined ? null : Number(row.at) + PENDING_SECS;
+    if (due === this.#deadlineAt && this.#deadlineStop !== null && !again) return;
+    this.#deadlineStop?.();
+    this.#deadlineStop = null;
+    this.#deadlineAt = due;
+    if (due === null || !Number.isFinite(due)) return;
+    const ms = Math.max(due * 1000 - this.#d.now(), again ? 60_000 : 0);
+    // timer: a deadline (a waiting request's 24 h)
+    this.#deadlineStop = this.#deadlines.after(ms, () => {
+      this.#deadlineStop = null;
+      this.#deadlineAt = null;
+      this.#expireDue();
+    });
+  }
+
+  /// Each request past its deadline let go as a read would let it go, its agent told; then the next deadline armed.
+  #expireDue() {
+    if (this.#restoreClosed) return;
+    const now = Math.floor(this.#d.now() / 1000);
+    let left = false;
+    this.#expiring = true;
+    try {
+      let after: [number, string, string] = [-Number.MAX_VALUE, "", ""];
+      for (;;) {
+        const rows = this.#d.db.prepare(DEADLINE_DUE).all(now - PENDING_SECS, ...after, DEADLINE_PAGE) as { ws: string; id: string }[];
+        for (const { ws, id } of rows) {
+          try {
+            const k = this.#kept(ws, id);
+            if (k === null || k.request.status !== "pending") {
+              this.#d.db.prepare("DELETE FROM vault_pending_deadline WHERE ws = ? AND id = ?").run(ws, id);
+              continue;
+            }
+            const at = k.request.at;
+            // (its body's last "at" said otherwise than the first, which SQL reads: the deadline its own)
+            if (typeof at === "number" && at + PENDING_SECS > now) {
+              this.#d.db.prepare("UPDATE vault_pending_deadline SET at = ? WHERE ws = ? AND id = ?").run(at, ws, id);
+              continue;
+            }
+            if (!this.#letGo(k.request)) left = true;
+          } catch (error) {
+            left = true;
+            log.warn("vault", "a request past its deadline could not be let go", { request: id, error: (error as Error).message });
+          }
+        }
+        if (rows.length < DEADLINE_PAGE) break;
+        const last = this.#d.db.prepare("SELECT at FROM vault_pending_deadline WHERE ws = ? AND id = ?").get(rows.at(-1)!.ws, rows.at(-1)!.id) as { at: number } | undefined;
+        if (last === undefined) { after = [-Number.MAX_VALUE, "", ""]; continue; }
+        after = [Number(last.at), rows.at(-1)!.ws, rows.at(-1)!.id];
+      }
+    } finally {
+      this.#expiring = false;
+    }
+    this.#armDeadline(left);
+  }
+
+  /// A waiting request let go (its day out, or its chat ended), its agent told as nothing else tells it; whether it
+  /// was (another connection may have decided it first).
+  #letGo(r: Request, why = DAY_OUT): boolean {
+    if (!this.#settle(r, "expired")) return false;
+    // (as the station starts, quietly for one past its day: SystemCards.start; one lost within it is its agent's to hear)
+    if (this.#ended(r.session) || (this.#d.hub.systemCards?.quiet && why === DAY_OUT)) return true;
+    try {
+      this.#d.hub.notify(r.session, `${this.#saidDecided({ ...r, status: "expired" })} ${why}`);
+    } catch {
+      // The session is gone: nobody to tell.
+    }
+    return true;
+  }
+
+  /// Whether a vault card's request still waits here, as the vault itself would keep its card: the request here and
+  /// waiting, not past its deadline (one that is, let go now: its card closed by it, its agent told).
+  #cardWaits(card: WaitingCard): boolean {
+    const id = card.request.id;
+    if (id === "") return false;
+    const ws = this.#d.hub.store.getSession(card.author)?.ws ?? this.#d.home();
+    const k = ws === null ? null : this.#kept(ws, id);
+    if (k === null || k.request.status !== "pending") return false;
+    if (this.#requestLive(k.request, Math.floor(this.#d.now() / 1000))) return true;
+    const now = Math.floor(this.#d.now() / 1000);
+    if (this.#letGo(k.request, typeof k.request.at === "number" && k.request.at + PENDING_SECS > now ? LOST_SAVE : DAY_OUT)) return true;
+    const current = this.#kept(k.request.ws, id)?.request;
+    return current?.status === "pending" && this.#requestLive(current, Math.floor(this.#d.now() / 1000));
   }
 
   #expireSession(session: string): void {
@@ -651,10 +805,12 @@ export class Secrets {
 
   async close(): Promise<void> {
     this.#restoreClosed = true;
+    this.#deadlineStop?.();
+    this.#deadlineStop = null;
     this.#restorePending.clear();
     this.#reboxPending.clear();
     for (const off of this.#unsubStores.splice(0)) off();
-    await Promise.all([this.#uses.close(), this.#restoreFibers?.close(), this.#reboxFibers?.close()]);
+    await Promise.all([this.#uses.close(), this.#restoreFibers?.close(), this.#reboxFibers?.close(), this.#deadlines.close()]);
   }
 
   #scopeSave(id: string, ws: string, owner: string) {
@@ -874,6 +1030,11 @@ export class Secrets {
       this.#told(k.request);
     }
     for (const id of resolved) this.#unscopedSaves.delete(id);
+    // (what the process before made meanwhile has its deadline too; a save whose secret did not come no longer waits)
+    this.#expiring = true;
+    try { this.#d.hub.systemCards?.settle(["vault"]); }
+    finally { this.#expiring = false; }
+    this.#armDeadline();
   }
 
   /// Tells `f` of each request made or decided (the members' event streams).
@@ -908,7 +1069,7 @@ export class Secrets {
     if (lost !== undefined) this.#trackPending(r.ws, r.id, r, r.status === "pending");
   }
 
-  #save(k: Kept) { this.#write(k); this.#trackSaved(k); }
+  #save(k: Kept) { this.#write(k); this.#trackSaved(k); this.#armDeadline(); }
 
   #audit(r: Request, kind: string, detail: string) {
     this.#d.db.prepare("INSERT INTO vault_audit (ws, at, request, vault, item, session, kind, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(r.ws, Math.floor(this.#d.now() / 1000), r.id, r.vault, r.item, r.session, kind, detail);
@@ -1725,6 +1886,7 @@ export class Secrets {
     const snapshot = this.#d.plain.itemSnapshot(ws, k.request.item);
     const prev = snapshot?.value ?? null;
     if (prev === null || prev.deleted || prev.listing === undefined) return "the item is gone, or not one agents may ask for";
+    if (openToWorkspace(prev)) return OPEN_REFUSED;
     const want = k.request.describe;
     const { about: _, ...listing } = prev.listing;
     const next: PlainItem = { ...prev, version: prev.version + 1, name: want.name, notes: want.about, listing: { ...listing, name: want.name, ...(want.about ? { about: want.about } : {}) }, at: Math.floor(this.#d.now() / 1000) };
@@ -1832,6 +1994,7 @@ export class Secrets {
     const snapshot = this.#d.plain.itemSnapshot(ws, k.request.item);
     const prev = snapshot?.value ?? null;
     if (prev === null || prev.deleted) return "the item is gone already";
+    if (openToWorkspace(prev)) return OPEN_REFUSED;
     const next: PlainItem = { ws, id: prev.id, owner: prev.owner, version: prev.version + 1, kind: prev.kind, name: "", fields: {}, notes: "", at: Math.floor(this.#d.now() / 1000), deleted: true };
     const why = plainOk(prev, next, prev.owner);
     if (why !== null) return why;
@@ -2523,27 +2686,30 @@ export class Secrets {
     // The agent is told in its session: no tool call waits for it.
     // (one the agent withdrew itself: it knows, from secret_cancel's answer)
     if (status !== "expired" && status !== "withdrawn") {
-      const l = k.request.browse !== undefined ? undefined : this.#listingOf(r);
       try {
-        this.#d.hub.notify(
-          r.session,
-          k.request.save
-            ? this.#saidSave(k.request)
-            : k.request.browse !== undefined
-              ? this.#saidBrowse(k.request, browseItems)
-              : k.request.describe
-                ? this.#saidDescribe(k.request)
-                : k.request.remove
-                  ? this.#saidRemove(k.request)
-                  : l
-                    ? this.#said(k.request, l)
-                    : `The request ${r.id} was ${status}.`,
-        );
+        this.#d.hub.notify(r.session, this.#saidDecided(k.request, browseItems));
       } catch {
         // The session is gone: nobody to tell.
       }
     }
+    this.#armDeadline();
     return true;
+  }
+
+  /// What an agent is told of its request decided (`r` as it is now).
+  #saidDecided(r: Request, browseItems?: CrossListing[]): string {
+    const l = r.browse !== undefined ? undefined : this.#listingOf(r);
+    return r.save
+      ? this.#saidSave(r)
+      : r.browse !== undefined
+        ? this.#saidBrowse(r, browseItems)
+        : r.describe
+          ? this.#saidDescribe(r)
+          : r.remove
+            ? this.#saidRemove(r)
+            : l
+              ? this.#said(r, l)
+              : `The request ${r.id} was ${r.status}.`;
   }
 
   #decisionChanged(r: Request): string {

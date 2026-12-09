@@ -30,8 +30,9 @@ import {
   byBytes, cardOf, entryColumns, jsonList, letterEntry, letterMessage, mergeEntries, mergeProposalOutcome, normalizeProject, normalizeTags, optionsCard, parseThreadTags, parsed, proposalOf, stored, takeChars, toEntry, toJob, toMembership,
   LAST_MESSAGE, LEGACY_LAST_MESSAGE, LEGACY_MESSAGES_BEFORE, MESSAGES_BEFORE, MESSAGE_PAGE_ENTRIES, isLetter, liveShare, shareLive, toChatShare, toMessage, toOpened, toSession, toSessionThread, toThread, toTurnSummary, JOBS_RUNNING, JOBS_UP, JOB_AT_PORT, LAST_JOBS_OF, LIVE_ON_PROFILE, LIVE_PROFILE_OF_SESSION, LIVE_WITNESSES_ON_PROFILES, SESSION_JOBS, CARD_BEFORE, OPTIONS_BEFORE, SESSION_OF_RUNTIME, PEOPLE_AT,
 } from "./rows.ts";
-import { SCHEMA, SCHEMA_VERSION, safeUploadName, addArchiveColumns, addConvColumn, addProjectColumns, addDeferredFileColumns, addEditIndex, repairMergedEditLookup, addRuntimeSessionRuntime, hasRuntimeOrderIndex, addCardOutcomes, addListState, addLetters, addPendingCards, addPendingSystemCards, addSessionTurns, addSessionWork, addTellIndexes, addThreadIndexes, addUsageCompactions, addAutoTitleColumns, addThreadLinksColumn, addClientColumn, addLetterColumn, addQueueColumns, addSizeColumn, addSmallJobColumn, addJobRanAtColumn, addUsageColumns, addUsageTotals, addWaitWatchColumn, addWatchColumn, addWorkspaceColumns, addOpenerTitle, addLedColumn, addLeftColumn, addShareThreadColumn, renameOwnChats } from "./schema.ts";
-import { OWNED_WS_SQL, activeConversationMembers, birthThreadsOf, conversationOf, membersOf, reanchorOnDeleteInTx, repairConversations, settleConversationInTx } from "./conversations.ts";
+import { SCHEMA, SCHEMA_VERSION, safeUploadName, addArchiveColumns, addConvColumn, addProjectColumns, addDeferredFileColumns, addEditIndex, repairMergedEditLookup, addRuntimeSessionRuntime, hasRuntimeOrderIndex, addCardOutcomes, addListState, addLetters, addPendingCards, addPendingSystemCards, addSessionTurns, addSessionWork, addTellIndexes, addThreadIndexes, addUsageCompactions, addAutoTitleColumns, addThreadLinksColumn, addDefaultHidden, addClientColumn, addLetterColumn, addQueueColumns, addSizeColumn, addSmallJobColumn, addJobRanAtColumn, addUsageColumns, addUsageTotals, addWaitWatchColumn, addWatchColumn, addWorkspaceColumns, addOpenerTitle, addLedColumn, addLeftColumn, addShareThreadColumn, renameOwnChats } from "./schema.ts";
+import { type CloudConversation, type CloudEvictPlan, type CloudReceipt, type CloudRow, addCloudArchive, cloudConversation, cloudEvictInTx, cloudEvictedSession, cloudEvictedThreads, cloudObjectHeld, cloudObjectPut, cloudReceipts, cloudRestoreInTx, putCloudReceipt, transcriptReferencedOutside } from "./cloud-archive.ts";
+import { OWNED_WS_SQL, activeConversationMembers, birthExternalThreadOf, birthThreadsOf, conversationOf, membersOf, reanchorOnDeleteInTx, repairConversations, settleConversationInTx } from "./conversations.ts";
 import { installUsageCompactions, usageCompactionsReady } from "./usage-compactions.ts";
 import { installPeopleSinceIndex } from "./legacy-people-since.ts";
 import { ARCHIVE_POLICY, LEGACY_ARCHIVE_POLICY, hasLegacyArchivePolicy, installArchivePolicyIndex } from "./archive-policy-index.ts";
@@ -43,10 +44,11 @@ import * as usage from "./usage.ts";
 import { timed } from "./timed.ts";
 import * as handover from "./handover.ts";
 import { installIncrementalUsageTotals, usageTotalsComplete } from "./usage-totals-source.ts";
-import { HOUR_MS, hourWindows, installProfileHours, PACE_HOURS, QUOTA_HOURS_FOR_PROFILE_READ, QUOTA_HOURS_READ, quotaHourOf, sortQuotaHoursIfNeeded, SPEED_QUARTER_HOURS, SPEED_QUARTERS_READ, speedQuarterOf, SPEND_HOURS_READ, spendHourOf, type QuotaHour, type SpeedQuarter, type SpendHour } from "./profile-hours.ts";
+import { type CacheBucket, inSnapshot, readCacheBuckets, HOUR_MS, hourWindows, installProfileHours, PACE_HOURS, QUOTA_HOURS_FOR_PROFILE_READ, QUOTA_HOURS_READ, quotaHourOf, sortQuotaHoursIfNeeded, SPEED_QUARTER_HOURS, SPEED_QUARTERS_READ, speedQuarterOf, SPEND_HOURS_READ, spendHourOf, type QuotaHour, type SpeedQuarter, type SpendHour } from "./profile-hours.ts";
 import { installUsageSpan } from "./usage-span.ts";
 import { installUsageChatStats } from "./usage-chat-stats.ts";
 import { installUsage15m, installUsage15mGen, moveUsage15m } from "./usage-15m.ts";
+import { installUsageCache, moveUsageCache } from "./usage-cache.ts";
 import { compactRecentlyCompacted, hasCompactUsage, savedCompactContext } from "./usage-compact.ts";
 import { DELETE_EXPIRED_REMOTE_RUNS, installRemoteRuns } from "./remote-runs.ts";
 import { HAS_ACTIVE_WATCH, HAS_SESSION_ACTIVE_WATCH, HAS_ACTIVE_WATCH_BEFORE_UPGRADE, HAS_SESSION_ACTIVE_WATCH_BEFORE_UPGRADE, installActiveWatches } from "./watch-jobs.ts";
@@ -485,7 +487,7 @@ export const LAST_KNOWN = `SELECT MAX(n) AS n FROM (${lastRead("n")} UNION ALL S
 // These marks are keyed by viewer first. For a large table seek once per viewer instead of scanning everybody's other
 // chats. On a small table a scan can be cheaper, especially when most viewers have one mark. A rowid span bounds the
 // number of rows without counting them; the viewer probes are capped so choosing a plan does not scan a long history.
-function deleteViewerMarks(table: "reads" | "dismissed" | "kept_chats" | "hidden_chats" | "muted_chats" | "pins", key: "thread" | "session") {
+function deleteViewerMarks(table: "reads" | "dismissed" | "kept_chats" | "hidden_chats" | "shown_chats" | "muted_chats" | "pins", key: "thread" | "session") {
   const choice = `WITH RECURSIVE few(viewer, count) AS (
     SELECT (SELECT viewer FROM ${table} ORDER BY viewer LIMIT 1), 1
     UNION ALL SELECT (SELECT viewer FROM ${table} WHERE viewer > v.viewer ORDER BY viewer LIMIT 1), v.count + 1
@@ -512,6 +514,7 @@ export const READ_MARKS = deleteViewerMarks("reads", "thread");
 const DISMISSED_MARKS = deleteViewerMarks("dismissed", "thread");
 const KEPT_MARKS = deleteViewerMarks("kept_chats", "thread");
 const HIDDEN_MARKS = deleteViewerMarks("hidden_chats", "thread");
+const SHOWN_MARKS = deleteViewerMarks("shown_chats", "thread");
 const MUTED_MARKS = deleteViewerMarks("muted_chats", "thread");
 const PIN_MARKS = deleteViewerMarks("pins", "session");
 export const DELETE_READS_OF_THREAD = READ_MARKS.indexed;
@@ -807,6 +810,10 @@ const optFlag = (b: boolean | null | undefined): number | null => (b === null ||
 /// A guarded message could not start its transaction because another connection is writing. Nothing was written.
 export class MessageWriteBusy extends Error {}
 
+/// The system cards waiting (pending_system_cards, by its key), with their post (store `waitingSystemCards`).
+export const WAITING_SYSTEM_CARDS = `SELECT s.thread, s.n, e.ts, e.author, e.at, e.card FROM pending_system_cards s
+  JOIN entries e ON e.thread = s.thread AND e.n = s.n AND e.kind = 'message' AND e.author_kind = 'agent'`;
+
 export class Store {
   readonly db: DatabaseSync;
   readonly backfillPriority: SharedArrayBuffer;
@@ -839,6 +846,7 @@ export class Store {
   /// Hand-written title changes in this process, for requests that must not overwrite a later rename.
   #titleRevisions = new Map<number, number>();
   #hasPasswordRequests: boolean;
+  #profileStatusFlushers = new Set<() => void>();
 
   /// Its time: what the rows say things happened at (a TestClock in tests).
   readonly clock: Clock.Clock;
@@ -911,6 +919,7 @@ export class Store {
       addClientColumn(db);
       addAutoTitleColumns(db);
       addThreadLinksColumn(db);
+      addDefaultHidden(db);
       addWatchColumn(db);
       installActiveWatches(db);
       installOtherActiveJobs(db);
@@ -932,6 +941,7 @@ export class Store {
       addShareThreadColumn(db);
       addProjectColumns(db);
       addDeferredFileColumns(db);
+      addCloudArchive(db);
       addUsageColumns(db);
       installUsageSpan(db);
       addUsageTotals(db);
@@ -939,6 +949,7 @@ export class Store {
       installUsageCompactions(db);
       installUsage15m(db, clock.currentTimeMillisUnsafe());
       installUsage15mGen(db);
+      installUsageCache(db, clock.currentTimeMillisUnsafe());
       installProfileHours(db);
       installIncrementalUsageTotals(db);
       usage.installUsageCounter(db, clock.currentTimeMillisUnsafe());
@@ -1002,9 +1013,26 @@ export class Store {
   }
 
   /// Closes the database (and removes an in-memory store's archive): the Rust's drop.
+  /// Flushes any coalesced profile status writes first; if flushing fails, throws and leaves the connection open so
+  /// queued writes are not silently dropped and closing can be retried once the failure clears.
   close(): void {
+    this.#flushProfileStatus();
     this.db.close();
     if (this.#temp !== null) rmSync(this.#temp, { recursive: true, force: true }); // sync: a test's store in memory only
+  }
+
+  /// Registers a flusher invoked before reading `profile_status` / `profile_quota_hours` or closing the store so
+  /// coalesced writes stay linearizable for direct store readers. Returns an unregister function.
+  onBeforeProfileStatusRead(flush: () => void): () => void {
+    this.#profileStatusFlushers.add(flush);
+    return () => {
+      this.#profileStatusFlushers.delete(flush);
+    };
+  }
+
+  #flushProfileStatus(): void {
+    if (this.#profileStatusFlushers.size === 0 || this.db.isTransaction) return;
+    for (const flush of [...this.#profileStatusFlushers]) flush();
   }
 
   /// Hears what changes from now on; the function returned stops it.
@@ -1353,6 +1381,7 @@ export class Store {
       this.#wsOf.clear();
       // The calls of the sessions gone before them were `from`'s as well: the whole workspace's go.
       moveUsage15m(this.db, from ?? "", to ?? "");
+      moveUsageCache(this.db, from ?? "", to ?? "");
       for (const key of keys) changes.push({ type: "session", key });
       if (keys.length > 0 && from !== to) this.#sessionWorkspaceChanged();
     });
@@ -2629,6 +2658,120 @@ export class Store {
     return this.#one(TRANSCRIPT_IN_USE, id, runtime, except) !== undefined;
   }
 
+  /// Whether a session other than those of `keys` goes on with this transcript (a whole conversation let go together:
+  /// cloud-archive.ts `transcriptReferencedOutside`).
+  transcriptReferencedOutside(runtime: string, id: string, keys: ReadonlySet<string>): boolean {
+    return transcriptReferencedOutside(this.db, runtime, id, keys);
+  }
+
+  /// A conversation as its cloud archive sees it (store/cloud-archive.ts).
+  cloudConversation(anchor: string): CloudConversation {
+    return cloudConversation(this.db, anchor);
+  }
+
+  cloudReceipts(anchor: string): CloudReceipt[] {
+    return cloudReceipts(this.db, anchor);
+  }
+
+  /// A receipt written if conversation `receipt.conversationKey`, read again in the same transaction, passes `still`.
+  putCloudReceiptIf(receipt: CloudReceipt, still: (now: CloudConversation) => boolean): boolean {
+    return this.#tx(() => {
+      if (!still(cloudConversation(this.db, receipt.conversationKey))) return false;
+      putCloudReceipt(this.db, receipt);
+      return true;
+    });
+  }
+
+  /// A receipt that no longer holds what is on the disk (a transcript packed since): sealed again next round.
+  cloudReceiptStale(anchor: string, target: string): void {
+    this.db.prepare("UPDATE cloud_archives SET has_transcripts = 0 WHERE conversation_key = ? AND target_id = ? AND evicted_at IS NULL").run(anchor, target);
+  }
+
+  /// A conversation's receipts marked as read again (brought back for a while: its eviction waits).
+  touchCloudArchive(anchor: string, at: number): void {
+    this.db.prepare("UPDATE cloud_archives SET touched_at = ?2 WHERE conversation_key = ?1").run(anchor, at);
+  }
+
+  /// A conversation wholly brought back: its receipts say it is on the disk again (each kept for a later eviction), read
+  /// at `at` (its eviction waits a while from then).
+  cloudBack(anchor: string, at: number): void {
+    this.db.prepare("UPDATE cloud_archives SET evicted_at = NULL, touched_at = ?2 WHERE conversation_key = ?1").run(anchor, at);
+  }
+
+  /// Objects of a target the station took to be there that are not: never counted as uploaded again.
+  cloudObjectsGone(target: string, keys: readonly string[]): void {
+    const drop = this.db.prepare("DELETE FROM cloud_archive_objects WHERE target_id = ? AND key = ?");
+    for (const k of keys) drop.run(target, k);
+  }
+
+  /// How many conversations let go to the cloud would have no archive left to read them back from without the targets
+  /// `gone` (removed, or pointed elsewhere).
+  cloudStranded(gone: readonly string[]): number {
+    if (gone.length === 0) return 0;
+    const r = this.#one(`SELECT COUNT(DISTINCT c.conversation_key) AS n FROM cloud_archives c INDEXED BY cloud_archives_evicted
+      WHERE c.evicted_at IS NOT NULL AND c.target_id IN (SELECT value FROM json_each(?1))
+        AND NOT EXISTS (SELECT 1 FROM cloud_archives o WHERE o.conversation_key = c.conversation_key AND o.evicted_at IS NOT NULL
+          AND o.target_id NOT IN (SELECT value FROM json_each(?1)))`, JSON.stringify(gone));
+    return Number(r?.n ?? 0);
+  }
+
+  /// The workspaces of conversations let go to the cloud with no receipt here (a station restored from a copy): where
+  /// their archives are looked for, "" for the home one (bounded by the workspaces a station is in).
+  cloudUnreceiptedWs(): string[] {
+    return this.#all(`SELECT DISTINCT COALESCE(s.ws, '') AS ws FROM sessions s INDEXED BY sessions_cloud_evicted WHERE s.cloud_evicted_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM cloud_archives c WHERE c.conversation_key = COALESCE(NULLIF(s.conv, ''), s.key)) LIMIT 64`)
+      .map((r) => String(r.ws));
+  }
+
+  cloudObjectHeld(target: string, key: string): number | null {
+    return cloudObjectHeld(this.db, target, key);
+  }
+
+  cloudObjectPut(target: string, key: string, sha256: string, size: number): void {
+    cloudObjectPut(this.db, target, key, sha256, size, this.now());
+  }
+
+  cloudEvictedThreads(ids: readonly number[]): number[] {
+    return cloudEvictedThreads(this.db, ids);
+  }
+
+  cloudEvictedSession(key: string): boolean {
+    return cloudEvictedSession(this.db, key);
+  }
+
+  /// A conversation's chat and turns let go for its cloud archive, as `plan` checked it (false: it changed).
+  cloudEvict(plan: CloudEvictPlan): boolean {
+    return this.#with((changes) => {
+      const done = this.#tx(() => cloudEvictInTx(this.db, plan, this.now()));
+      if (done) {
+        for (const id of plan.threads) changes.push({ type: "thread", id, entries: [] });
+        for (const key of plan.members) changes.push({ type: "session", key });
+      }
+      return done;
+    });
+  }
+
+  /// Rows of a cloud archive put back (store/cloud-archive.ts `cloudRestoreInTx`), a batch in one transaction.
+  cloudRestoreRows(threads: readonly number[], rows: readonly CloudRow[]): number {
+    return this.#tx(() => cloudRestoreInTx(this.db, threads, rows));
+  }
+
+  /// The chat of `threads` is on the disk again.
+  cloudChatBack(threads: readonly number[]): void {
+    this.#with((changes) => {
+      this.#tx(() => this.db.prepare("UPDATE threads SET cloud_evicted_at = NULL WHERE id IN (SELECT value FROM json_each(?1))").run(JSON.stringify(threads)));
+      for (const id of threads) changes.push({ type: "thread", id, entries: [] });
+    });
+  }
+
+  /// The transcripts of `keys` are on the disk again.
+  cloudTranscriptsBack(keys: readonly string[]): void {
+    this.#with((changes) => {
+      this.#tx(() => this.db.prepare("UPDATE sessions SET cloud_evicted_at = NULL WHERE key IN (SELECT value FROM json_each(?1))").run(JSON.stringify(keys)));
+      for (const key of keys) changes.push({ type: "session", key });
+    });
+  }
+
   /// Whether any other session row (including archived ones) still references this transcript.
   transcriptReferenced(runtime: string, id: string, except: string): boolean {
     return this.#one(TRANSCRIPT_REFERENCED, id, runtime, except) !== undefined;
@@ -2910,6 +3053,7 @@ export class Store {
           this.#run("DELETE FROM card_choices WHERE thread = ?", thread);
           this.#deleteMarks(KEPT_MARKS, thread);
           this.#deleteMarks(HIDDEN_MARKS, thread);
+          this.#deleteMarks(SHOWN_MARKS, thread);
           this.#deleteMarks(MUTED_MARKS, thread);
           this.#run("DELETE FROM threads WHERE id = ?", thread);
         }
@@ -3137,9 +3281,15 @@ export class Store {
   }
   readonly #handed = new Map<string, HandedChat | null>();
 
-  /// The chats handed from here, by session after `after`, at most `limit`.
-  handedChats(after: string, limit: number): HandedChat[] {
-    return this.#all("SELECT * FROM handed_over WHERE session > ? ORDER BY session LIMIT ?", after, limit).map((r) => ({ session: r.session, station: r.station, ws: r.ws ?? null, thread: r.thread ?? null, there: r.there ?? null, at: r.at }));
+  /// A page of moves after `after`. Recovery omits the workspace to include unfinished handovers too.
+  handedChats(after: string, limit: number, workspace?: string | null): HandedChat[] {
+    const rows = workspace === undefined
+      ? this.#all("SELECT * FROM handed_over WHERE session > ? ORDER BY session LIMIT ?", after, limit)
+      : this.#all(`SELECT h.session, h.station, h.ws, h.thread, h.there, h.at
+          FROM handed_over h JOIN sessions s ON s.key = h.session
+          WHERE h.session > ? AND (h.ws IS NULL OR ? IS NULL OR h.ws = ?) AND s.ws LIKE 'handed:%'
+          ORDER BY h.session LIMIT ?`, after, workspace, workspace, limit);
+    return rows.map((r) => ({ session: r.session, station: r.station, ws: r.ws ?? null, thread: r.thread ?? null, there: r.there ?? null, at: r.at }));
   }
 
   /// What a chat handed here is told of it, once, as its next turn starts (`untoldMovedNote`): said anew where it came
@@ -3673,6 +3823,7 @@ export class Store {
           // bounds, a title over 4,000 units, is none, its text read instead)
           ...(m.notice !== undefined && validCode(asNotice(m.text, m.notice)) ? { noticeCode: asNotice(m.text, m.notice) } : {}),
           ...(m.proposal !== undefined ? { proposal: m.proposal } : {}),
+          ...(m.fromBot === true ? { fromBot: true } : {}),
         },
         changes,
         before,
@@ -4651,12 +4802,83 @@ export class Store {
     });
   }
 
-  /// A personal list mark: it does not affect the task, archive policy, or another viewer.
+  /// A personal list mark: it does not affect the task, archive policy, or another viewer. Shown again, a chat its
+  /// connect hid by default (`default_hidden`) is kept shown for this viewer alone (`shown_chats`).
   setChatHidden(viewer: string, thread: number, hidden: boolean): void {
     this.#with((changes) => {
-      if (hidden) this.#run("INSERT OR IGNORE INTO hidden_chats (viewer, thread) VALUES (?, ?)", viewer, thread);
-      else this.#run("DELETE FROM hidden_chats WHERE viewer = ? AND thread = ?", viewer, thread);
+      if (hidden) {
+        this.#run("INSERT OR IGNORE INTO hidden_chats (viewer, thread) VALUES (?, ?)", viewer, thread);
+        this.#run("DELETE FROM shown_chats WHERE viewer = ? AND thread = ?", viewer, thread);
+      } else {
+        this.#run("DELETE FROM hidden_chats WHERE viewer = ? AND thread = ?", viewer, thread);
+        this.#run("INSERT OR IGNORE INTO shown_chats (viewer, thread) SELECT ?, id FROM threads WHERE id = ? AND default_hidden = 1", viewer, thread);
+      }
       changes.push({ type: "hidden", viewer, thread, hidden });
+    });
+  }
+
+  /// Copies default_hidden, hidden_chats and shown_chats from a conversation's immutable external birth thread onto its new home chat thread.
+  carryHiddenFromOrigin(targetThread: number, anchor: string): void {
+    const origin = birthExternalThreadOf(this.db, anchor);
+    if (origin === null) return;
+    this.#with(() => {
+      if (origin.defaultHidden !== 0) {
+        this.#run("UPDATE threads SET default_hidden = 1 WHERE id = ?", targetThread);
+      }
+      this.#run("INSERT OR IGNORE INTO hidden_chats (viewer, thread) SELECT viewer, ? FROM hidden_chats WHERE thread = ?", targetThread, origin.id);
+      this.#run("INSERT OR IGNORE INTO shown_chats (viewer, thread) SELECT viewer, ? FROM shown_chats WHERE thread = ?", targetThread, origin.id);
+    });
+  }
+
+  /// Whether a chat is out of `viewer`'s list: hidden by them, or hidden by its connect and not shown by them.
+  chatHiddenFor(viewer: string, thread: number): boolean {
+    return (
+      this.#one(
+        `SELECT 1 AS h FROM threads t WHERE t.id = ?2 AND (EXISTS (SELECT 1 FROM hidden_chats WHERE viewer = ?1 AND thread = t.id)
+           OR (t.default_hidden = 1 AND NOT EXISTS (SELECT 1 FROM shown_chats WHERE viewer = ?1 AND thread = t.id)))`,
+        viewer, thread,
+      ) !== undefined
+    );
+  }
+
+  /// Whether a chat asks a person anything (a card waiting, a turn that ended asking): one its connect would hide stays
+  /// shown (sessions/hub.ts `hideNew`). Looked at only for a chat a few seconds old.
+  asksPerson(thread: number): boolean {
+    return (
+      this.#one(
+        `SELECT 1 AS a WHERE EXISTS (SELECT 1 FROM pending_cards WHERE thread = ?1) OR EXISTS (SELECT 1 FROM pending_system_cards WHERE thread = ?1)
+           OR EXISTS (SELECT 1 FROM thread_sessions ts JOIN turns t ON t.session_key = ts.session
+             WHERE ts.thread = ?1 AND t.declared IN ('block', 'need_help', 'need_human', 'need_decision'))`,
+        thread,
+      ) !== undefined
+    );
+  }
+
+  /// A new conversation of a connect that keeps it out of the lists (sessions/visibility.ts): hidden by default, unless
+  /// something already asks a person of it, which keeps it shown.
+  hideNew(thread: number): void {
+    if (this.asksPerson(thread)) return;
+    this.setDefaultHidden(thread, true);
+  }
+
+  /// A session's turn ended asking for a person: the chats of it its connect hid shown again for everyone, as it goes
+  /// into 待处理 (sessions/visibility.ts).
+  surfaceAsked(session: string): void {
+    this.#with((changes) => {
+      // (every chat of it, however many: only those still hidden by default are written)
+      const shown = this.#all("UPDATE threads SET default_hidden = 0 WHERE default_hidden = 1 AND id IN (SELECT thread FROM thread_sessions WHERE session = ?) RETURNING id", session);
+      for (const t of shown) changes.push({ type: "thread", id: t.id as number, entries: [] });
+    });
+  }
+
+  /// A chat its connect keeps out of the list by default, or lets back in (sessions/visibility.ts): every viewer's
+  /// list changes but for those who marked it themselves, told as its chat changed (`chat-changed`: a device reads its
+  /// marks of it again). Nothing when it already was so.
+  setDefaultHidden(thread: number, hidden: boolean): boolean {
+    return this.#with((changes) => {
+      const changed = this.#run("UPDATE threads SET default_hidden = ? WHERE id = ? AND default_hidden != ?", hidden ? 1 : 0, thread, hidden ? 1 : 0) > 0;
+      if (changed) changes.push({ type: "thread", id: thread, entries: [] });
+      return changed;
     });
   }
 
@@ -4753,6 +4975,24 @@ export class Store {
       "SELECT DISTINCT t.channel, t.thread_ts FROM thread_sessions s JOIN threads t ON t.id = s.thread JOIN sessions x ON x.key = s.session WHERE s.connect = ?1 AND (x.ws = ?2 OR (?3 AND x.ws IS NULL)) AND (t.channel > ?4 OR (t.channel = ?4 AND t.thread_ts > ?5)) ORDER BY t.channel, t.thread_ts LIMIT ?6",
       connect, ws, home ? 1 : 0, channel, threadTs, limit,
     ).map((r) => ({ channel: r.channel as string, threadTs: r.thread_ts as string }));
+  }
+
+  /// Whether `connect` already participates in `(channel, threadTs)` in workspace `ws` (indexed via `threads_at`).
+  hasConnectThread(connect: string, ws: string, home: boolean, channel: string, threadTs: string): boolean {
+    return (
+      this.#one(
+        `SELECT 1 FROM threads t INDEXED BY threads_at
+         JOIN thread_sessions s ON s.thread = t.id
+         JOIN sessions x ON x.key = s.session
+         WHERE t.channel = ?1 AND t.thread_ts = ?2 AND s.connect = ?3 AND (x.ws = ?4 OR (?5 AND x.ws IS NULL))
+         LIMIT 1`,
+        channel,
+        threadTs,
+        connect,
+        ws,
+        home ? 1 : 0,
+      ) !== undefined
+    );
   }
 
   /// Chats kept instead of offered for archiving. Null selects every viewer, for automatic archiving.
@@ -4941,6 +5181,29 @@ export class Store {
     this.#with((changes) => {
       this.#run("INSERT OR IGNORE INTO dismissed (viewer, thread, n, at) VALUES (?, ?, ?, ?)", viewer, thread, n, this.now());
       changes.push({ type: "dismissed", viewer, card: { thread, n } });
+    });
+  }
+
+  /// The system cards still waiting (pending_system_cards), a page at a time after (thread, n), of one chat or all:
+  /// their post's author, ts and card (sessions/system-cards.ts).
+  waitingSystemCards(after: [number, number], limit: number, thread: number | null = null): { thread: number; n: number; ts: string | null; author: string; at: number; card: unknown }[] {
+    const rows = thread === null
+      ? this.#all(`${WAITING_SYSTEM_CARDS} WHERE s.thread > ?1 OR (s.thread = ?1 AND s.n > ?2) ORDER BY s.thread, s.n LIMIT ?3`, after[0], after[1], limit)
+      : this.#all(`${WAITING_SYSTEM_CARDS} WHERE s.thread = ?1 AND s.n > ?2 ORDER BY s.n LIMIT ?3`, thread, thread === after[0] ? after[1] : -1, limit);
+    return rows.map((r) => {
+      let card: unknown = null;
+      try { card = typeof r.card === "string" ? JSON.parse(r.card) : null; } catch {}
+      return { thread: r.thread, n: r.n, ts: r.ts ?? null, author: r.author, at: Number(r.at) || 0, card };
+    });
+  }
+
+  /// Closes a system card whose request no longer waits on this station, as its agent would withdraw it: whether it
+  /// was still waiting (sessions/system-cards.ts).
+  closeStrandedCard(thread: number, n: number, agent: string): boolean {
+    return this.#with((changes) => {
+      const closed = this.#run("INSERT OR IGNORE INTO closed_cards (thread, n, viewer, at) VALUES (?, ?, ?, ?)", thread, n, agent, this.now()) > 0;
+      if (closed) changes.push({ type: "thread", id: thread, entries: [], closed: n });
+      return closed;
     });
   }
 
@@ -5596,6 +5859,7 @@ export class Store {
   // ── profile checks and quotas ──
 
   profileStatus(): Map<string, ProfileStatus> {
+    this.#flushProfileStatus();
     return new Map(
       this.#all("SELECT profile, check_json, quota_json FROM profile_status")
         .map((r): [string, ProfileStatus] => [r.profile, { check: parsed(r.check_json) ?? null, quota: parsed(r.quota_json) ?? null }])
@@ -5616,47 +5880,111 @@ export class Store {
   /// last reading of each hour, those PACE_HOURS before it let go in the same write. Returns the written hour row, or
   /// null when only `profile_status` was updated.
   setProfileQuota(profile: string, quota: Json): QuotaHour | null {
-    const at = checkedAt(quota);
-    const windows = typeof quota === "object" && quota !== null && quota.state === "ok" && at !== null && at > 0 ? hourWindows(quota) : [];
+    const row = profileQuotaHour(profile, quota);
     const status = () => this.#run(
       `INSERT INTO profile_status (profile, quota_json, quota_at) VALUES (?, ?, ?)
        ON CONFLICT (profile) DO UPDATE SET quota_json = excluded.quota_json, quota_at = excluded.quota_at`,
-      profile, JSON.stringify(quota), at,
+      profile, JSON.stringify(quota), checkedAt(quota),
     );
-    if (windows.length === 0 || at === null) {
+    if (row === null) {
       status();
       return null;
     }
     // One commit, not three: each autocommit is an fsync on the main thread.
-    const hour = Math.floor(at / HOUR_MS);
     this.#tx(() => {
       status();
-      this.#run(
-        `INSERT INTO profile_quota_hours (profile, hour, windows_json, at) VALUES (?, ?, ?, ?)
-         ON CONFLICT (profile, hour) DO UPDATE SET windows_json = excluded.windows_json, at = excluded.at`,
-        profile, hour, JSON.stringify(windows), at,
-      );
-      this.#run("DELETE FROM profile_quota_hours WHERE profile = ? AND hour < ?", profile, hour - PACE_HOURS);
+      this.#writeProfileQuotaHour(row);
     });
-    return { profile, hour, at, windows };
+    return row;
+  }
+
+  /// Keeps a batch of profile checks and/or quotas in a single transaction, coalescing background refresh waves so a
+  /// busy disk or WAL checkpoint does not amplify dozens of per-profile commits into multi-second main-thread stalls.
+  setProfileStatuses(writes: readonly ProfileStatusWrite[]): void {
+    if (writes.length === 0) return;
+    const hoursFor = (w: ProfileStatusWrite): readonly QuotaHour[] => {
+      if (w.quotaHours !== undefined) return w.quotaHours;
+      if (w.quota === undefined) return [];
+      const row = profileQuotaHour(w.profile, w.quota);
+      return row === null ? [] : [row];
+    };
+    const writeOne = (w: ProfileStatusWrite) => {
+      const hasCheck = w.check !== undefined;
+      const hasQuota = w.quota !== undefined;
+      if (hasCheck && hasQuota) {
+        this.#run(
+          `INSERT INTO profile_status (profile, check_json, checked_at, quota_json, quota_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (profile) DO UPDATE SET
+             check_json = excluded.check_json, checked_at = excluded.checked_at,
+             quota_json = excluded.quota_json, quota_at = excluded.quota_at`,
+          w.profile, JSON.stringify(w.check), checkedAt(w.check), JSON.stringify(w.quota), checkedAt(w.quota),
+        );
+      } else if (hasCheck) {
+        this.#run(
+          `INSERT INTO profile_status (profile, check_json, checked_at) VALUES (?, ?, ?)
+           ON CONFLICT (profile) DO UPDATE SET check_json = excluded.check_json, checked_at = excluded.checked_at`,
+          w.profile, JSON.stringify(w.check), checkedAt(w.check),
+        );
+      } else if (hasQuota) {
+        this.#run(
+          `INSERT INTO profile_status (profile, quota_json, quota_at) VALUES (?, ?, ?)
+           ON CONFLICT (profile) DO UPDATE SET quota_json = excluded.quota_json, quota_at = excluded.quota_at`,
+          w.profile, JSON.stringify(w.quota), checkedAt(w.quota),
+        );
+      }
+      for (const row of hoursFor(w)) this.#writeProfileQuotaHour(row);
+    };
+    if (writes.length === 1 && hoursFor(writes[0]!).length === 0) {
+      writeOne(writes[0]!);
+      return;
+    }
+    this.#tx(() => {
+      for (const w of writes) writeOne(w);
+    });
+  }
+
+  #writeProfileQuotaHour(row: QuotaHour): void {
+    this.#run(
+      `INSERT INTO profile_quota_hours (profile, hour, windows_json, at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (profile, hour) DO UPDATE SET windows_json = excluded.windows_json, at = excluded.at`,
+      row.profile, row.hour, JSON.stringify(row.windows), row.at,
+    );
+    this.#run("DELETE FROM profile_quota_hours WHERE profile = ? AND hour < ?", row.profile, row.hour - PACE_HOURS);
   }
 
   /// What the profiles' allowances said and their calls spent in each of the PACE_HOURS hours up to `nowHour` (GET
   /// /profiles/pace): the allowances' each profile's range of profile_quota_hours' key (profile, hour) from `from` on,
   /// the calls' each workspace's range of usage_15m's key (scope, quarter, ...) from `from * 4` (the hour's first
   /// quarter) on, by usage_scope_totals (profile-hours.ts), so a read takes those hours' rows alone.
-  profileHours(nowHour: number): { quotas: QuotaHour[]; spend: SpendHour[]; speed: SpeedQuarter[] } {
+  profileHours(nowHour: number): { quotas: QuotaHour[]; spend: SpendHour[]; speed: SpeedQuarter[]; cacheHours: CacheBucket[]; cacheQuarters: CacheBucket[] } {
+    this.#flushProfileStatus();
     const from = nowHour - PACE_HOURS;
-    return { quotas: this.profileQuotaHours(from), spend: this.profileSpendHours(from), speed: this.profileSpeedQuarters((nowHour - SPEED_QUARTER_HOURS) * 4) };
+    const quarters = (nowHour - SPEED_QUARTER_HOURS) * 4;
+    // (one snapshot: a step the reader's builder commits meanwhile is seen whole or not at all)
+    return inSnapshot(this.db, () => ({ quotas: this.profileQuotaHours(from), spend: this.profileSpendHours(from), speed: this.profileSpeedQuarters(quarters),
+      cacheHours: this.profileCacheHours(from), cacheQuarters: this.profileCacheQuarters(quarters) }));
+  }
+
+  /// The cache statistic from the hour `fromHour` on, by hour, profile, runtime, model and speed (CACHE_HOURS_READ, the
+  /// sessions noted made in memory: profile-hours.ts readCacheBuckets).
+  profileCacheHours(fromHour: number): CacheBucket[] {
+    return readCacheBuckets(this.db, true, fromHour * 4);
+  }
+
+  /// The cache statistic from the quarter `fromQuarter` on, by quarter (CACHE_QUARTERS_READ).
+  profileCacheQuarters(fromQuarter: number): CacheBucket[] {
+    return readCacheBuckets(this.db, false, fromQuarter);
   }
 
   /// Every profile's allowances' hours from `fromHour` on, by profile and hour.
   profileQuotaHours(fromHour: number): QuotaHour[] {
+    this.#flushProfileStatus();
     return sortQuotaHoursIfNeeded(this.#all(QUOTA_HOURS_READ, fromHour).map(quotaHourOf));
   }
 
   /// One profile's allowances' hours from `fromHour` on, by hour: what an allowance of it kept changed alone.
   profileQuotaHoursFor(profile: string, fromHour: number): QuotaHour[] {
+    this.#flushProfileStatus();
     return this.#all(QUOTA_HOURS_FOR_PROFILE_READ, profile, fromHour).map(quotaHourOf);
   }
 
@@ -6332,9 +6660,9 @@ export class Store {
   #insertEntry(e: EntryRow): void {
     const c = entryColumns(e);
     this.#run(
-      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, runtime, options, card, at, agent_identity, letter, change, notice, proposal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, runtime, options, card, at, agent_identity, letter, change, notice, proposal, from_bot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       c.thread, c.n, c.kind, c.target, c.ts, c.author_kind, c.author, c.text, c.attachments, c.quotes, c.declared, c.client, c.profile, c.runtime,
-      c.options, c.card, c.at, c.agent_identity, c.letter, c.change, c.notice, c.proposal,
+      c.options, c.card, c.at, c.agent_identity, c.letter, c.change, c.notice, c.proposal, c.from_bot,
     );
   }
 
@@ -7053,6 +7381,17 @@ function normalizeAcceptProposalFields(
     outRefs = clean.length > 0 ? clean : null;
   }
   return { finalName, dbNote, outNote, dbRefs, outRefs };
+}
+
+/// A batched write to `profile_status` (and `profile_quota_hours` when `quotaHours` or `quota` carries hour windows).
+export type ProfileStatusWrite = { profile: string; check?: Json; quota?: Json; quotaHours?: readonly QuotaHour[] };
+
+/// Computes the `profile_quota_hours` row that `setProfileQuota` / `setProfileStatuses` writes for `quota`, or null.
+export function profileQuotaHour(profile: string, quota: Json): QuotaHour | null {
+  const at = checkedAt(quota);
+  const windows = typeof quota === "object" && quota !== null && quota.state === "ok" && at !== null && at > 0 ? hourWindows(quota) : [];
+  if (windows.length === 0 || at === null) return null;
+  return { profile, hour: Math.floor(at / HOUR_MS), at, windows };
 }
 
 /// `value.get("checkedAt").and_then(Value::as_i64)`.

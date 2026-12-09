@@ -2,13 +2,15 @@ import "base_codec"
 import "host_connects"
 import "host_http"
 import "host_runtime"
+import "host_upkeep"
 import "station_common"
 import "station_tools"
 
 // A CMFT v2 session's own MCP servers (comma/cmft.ts `validateConnectSessionMcp`, `syncSessionServers`;
 // tools/managed-mcp-client.ts `RemoteMcpClient`): declared by Cue with each dispatch, only on the connect's own origin
-// (no stdio, no station key), a bearer token put in its `Authorization`; spoken to over Streamable HTTP on the wait
-// pool (`CmftMcpConn`, shared with its threads), never on the sessions actor, which only keeps what came of it.
+// (no stdio, no station key), a bearer token put in its `Authorization`; spoken to over Streamable HTTP or legacy
+// HTTP+SSE (`host_upkeep::SseMcp`) on the wait pool (`CmftMcpConn`, shared with its threads), never on the sessions
+// actor, which only keeps what came of it.
 
 let CMFT_MCP_PROTOCOL : String = "2025-06-18"
 let CMFT_MCP_HANDSHAKE_MS : Int = 30000
@@ -87,8 +89,7 @@ fn cmft_validate_session_mcp(servers : base_codec::Json, server_url : String) ->
     if !(entry is Obj(_)) { return Err("session_mcp." + name + ": must be an object") }
     if prop(entry, "enabled") is Bool(false) { continue }
     let kind = station_common::ascii_lower(field(entry, "type").trim())
-    if kind == "sse" { return Err("the SSE transport of MCP server " + name + " is not supported by this station: declare it as type \"http\"") }
-    if kind != "http" { return Err("session_mcp." + name + ": type must be \"http\"") }
+    if kind != "http" && kind != "sse" { return Err("session_mcp." + name + ": type must be \"http\" or \"sse\"") }
     let auth = station_common::ascii_lower(field(entry, "auth").trim())
     if auth == "station_ed25519" { return Err("session_mcp '" + name + "' over /v1/connect cannot use auth 'station_ed25519'") }
     if auth != "" && auth != "bearer" && auth != "none" { return Err("session_mcp." + name + ": unsupported auth '" + auth + "'") }
@@ -134,9 +135,12 @@ struct CmftMcpConn {
   url : String
   headers : Mutex[Array[(String, String)]]
   session_id : Mutex[String]
+  sse : Option[host_upkeep::SseMcp]
   next : AtomicInt
   stop : host_runtime::CancelToken
   station_stop : host_runtime::CancelToken
+  // Terminal drop/close latch: once set, old tools are withdrawn and late Handshake/Relist cannot revive this conn.
+  dead : AtomicInt
   // What the handshake came to (the tools' JSON, or why not), until the sessions actor takes it.
   outcome : Mutex[Option[Result[String, String]]]
   // The server said its tools changed (`notifications/tools/list_changed`): listed again.
@@ -145,8 +149,18 @@ struct CmftMcpConn {
 
 fn CmftMcpConn::new(spec : CmftMcpSpec, station_stop : host_runtime::CancelToken) -> CmftMcpConn {
   let stop = host_runtime::CancelToken::new()
-  if host_runtime::cancelled(station_stop) { host_runtime::cancel(stop) }
-  CmftMcpConn::{ name: spec.name, kind: spec.kind, url: spec.url, headers: Mutex::new(spec.headers), session_id: Mutex::new(""), next: AtomicInt::new(1), stop, station_stop, outcome: Mutex::new(None), changed: AtomicInt::new(0) }
+  let dead = AtomicInt::new(0)
+  if host_runtime::cancelled(station_stop) {
+    host_runtime::cancel(stop)
+    dead.store(1)
+  }
+  let sse = if spec.kind == "sse" { Some(host_upkeep::SseMcp::new(spec.name, spec.url, spec.headers, stop)) } else { None }
+  CmftMcpConn::{ name: spec.name, kind: spec.kind, url: spec.url, headers: Mutex::new(spec.headers), session_id: Mutex::new(""), sse, next: AtomicInt::new(1), stop, station_stop, dead, outcome: Mutex::new(None), changed: AtomicInt::new(0) }
+}
+
+fn CmftMcpConn::is_dead(self : CmftMcpConn) -> Bool {
+  if self.dead.load() != 0 || host_runtime::cancelled(self.stop) { return true }
+  match self.sse { Some(s) => s.is_closed(); None => false }
 }
 
 fn head_value(head : String, name : String) -> String {
@@ -225,8 +239,19 @@ fn CmftMcpConn::notify(self : CmftMcpConn, w : World, method : String) -> Unit {
   let _ = self.send(w, body, CMFT_MCP_HANDSHAKE_MS)
 }
 
+fn cmft_tools_json_of(tools : Array[host_upkeep::McpTool]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for t in tools { out.push(t.to_json()) }
+  base_codec::json_arr(out)
+}
+
 /// `listTools`: 16 pages at most, MOST_TOOLS_PER_SERVER tools, each `{name, description, inputSchema}`.
 fn CmftMcpConn::list_tools(self : CmftMcpConn, w : World) -> Result[base_codec::Json, String] {
+  if self.is_dead() { return Err("MCP server " + self.name + " is closed") }
+  match self.sse {
+    Some(s) => return match s.list_tools(w) { Ok(ts) => Ok(cmft_tools_json_of(ts)); Err(e) => Err(e) }
+    None => ()
+  }
   let all : Array[base_codec::Json] = []
   let mut cursor = ""
   for _ in 0..<16 {
@@ -248,7 +273,41 @@ fn CmftMcpConn::list_tools(self : CmftMcpConn, w : World) -> Result[base_codec::
 }
 
 /// `connect`: initialize, initialized, the tools.
-fn CmftMcpConn::handshake(self : CmftMcpConn, w : World) -> Result[base_codec::Json, String] {
+fn CmftMcpConn::handshake(self : CmftMcpConn, w : World, workers : Scope) -> Result[base_codec::Json, String] {
+  match self.sse {
+    Some(s) => {
+      let stream_id = match s.open_stream(w) {
+        Ok(id) => id
+        Err(e) => { s.close(); return Err(e) }
+      }
+      let endpoint_tx : Channel[Result[String, String]] = Channel::new(1)
+      let changed = self.changed
+      let outcome = self.outcome
+      let dead = self.dead
+      let conn_stop = self.stop
+      spawn(workers, fn() -> Unit {
+        s.pump_stream(
+          w,
+          stream_id,
+          endpoint_tx,
+          fn() -> Unit { changed.store(1); wake() },
+          fn(why : String) -> Unit {
+            dead.store(1)
+            host_runtime::cancel(conn_stop)
+            let _ = outcome.lock()
+            outcome.set(Some(Err(why)))
+            outcome.unlock()
+            wake()
+          },
+        )
+      })
+      return match s.finish_connect(w, endpoint_tx) {
+        Ok(ts) => if self.is_dead() { Err("SSE stream closed by server") } else { Ok(cmft_tools_json_of(ts)) }
+        Err(e) => { self.dead.store(1); Err(e) }
+      }
+    }
+    None => ()
+  }
   let _ = self.request(w, "initialize", base_codec::json_obj([
     ("protocolVersion", base_codec::json_str(CMFT_MCP_PROTOCOL)), ("capabilities", base_codec::json_obj([])),
     ("clientInfo", base_codec::json_obj([("name", base_codec::json_str("still.fail")), ("version", base_codec::json_str("0.0.0"))])),
@@ -259,6 +318,11 @@ fn CmftMcpConn::handshake(self : CmftMcpConn, w : World) -> Result[base_codec::J
 
 /// `callTool`, its reply bounded as every MCP server's (`truncateContent`).
 fn CmftMcpConn::call(self : CmftMcpConn, w : World, tool : String, args : base_codec::Json, meta : Option[base_codec::Json]) -> base_codec::Json {
+  if self.is_dead() { return text_result("MCP server " + self.name + " is closed", true) }
+  match self.sse {
+    Some(s) => return match s.call(w, tool, args, meta=meta) { Ok(v) => v; Err(e) => text_result(e, true) }
+    None => ()
+  }
   let params = [("name", base_codec::json_str(tool)), ("arguments", args)]
   match meta { Some(m) => params.push(("_meta", m)); None => () }
   match self.request(w, "tools/call", base_codec::json_obj(params), CMFT_MCP_CALL_MS) {
@@ -275,11 +339,13 @@ fn CmftMcpConn::call(self : CmftMcpConn, w : World, tool : String, args : base_c
   }
 }
 
-/// `close`: the session let go of (`DELETE` with its id), two seconds at most.
+/// `close`: the session let go of (`DELETE` with its id for HTTP, or stream close for SSE), two seconds at most.
 fn CmftMcpConn::close(self : CmftMcpConn, w : World) -> Unit {
   let sid = self.session_id.lock()
   self.session_id.unlock()
+  self.dead.store(1)
   host_runtime::cancel(self.stop)
+  match self.sse { Some(s) => s.close(); None => () }
   if self.kind != "http" || sid == "" || host_runtime::cancelled(self.station_stop) { return }
   let headers : Array[(String, String)] = []
   for h in self.headers.lock() { headers.push(h) }
@@ -311,12 +377,15 @@ struct CmftMcpJob {
   done : Option[host_http::Pending]
 }
 
-fn CmftMcpJob::run(self : CmftMcpJob, w : World) -> Unit {
+fn CmftMcpJob::run(self : CmftMcpJob, w : World, workers : Scope) -> Unit {
   match self.work {
     Handshake | Relist => {
-      let got = match (if self.work is Handshake { self.conn.handshake(w) } else { self.conn.list_tools(w) }) { Ok(t) => Ok(base_codec::json_stringify(t)); Err(e) => Err(e) }
+      let got = match (if self.work is Handshake { self.conn.handshake(w, workers) } else { self.conn.list_tools(w) }) { Ok(t) => Ok(base_codec::json_stringify(t)); Err(e) => Err(e) }
       let _ = self.conn.outcome.lock()
-      self.conn.outcome.set(Some(got))
+      // Never let a late Ok overwrite a terminal drop/close on this connection.
+      if !(got is Ok(_) && self.conn.is_dead()) {
+        self.conn.outcome.set(Some(got))
+      }
       self.conn.outcome.unlock()
       wake()
     }

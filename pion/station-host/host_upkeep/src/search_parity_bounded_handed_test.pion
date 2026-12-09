@@ -1,0 +1,567 @@
+// Wave 3 Search parity tests: bounded message batches & cancellation, handed-over exclusion,
+// workspace scope visit-count bound, 600-thread scope lifecycle & two-connection repair,
+// and core search runtime-preservation / archive / file-walk checks.
+// Covers:
+// - station/test/search-bounded.test.ts
+// - station/test/search-handed.test.ts
+// - station/test/search-workspace-scope.test.ts
+// - station/test/search-scope-lifecycle.test.ts
+// - station/test/search.test.ts
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_search"
+import "host_native"
+import "host_runtime"
+import "locate"
+import "sql_db"
+import "station_store"
+import "station_sys"
+import "upkeep_routes_wire"
+
+fn spbh_tmp(tag : String) -> String {
+  let root = station_sys::tmpdir()
+  let dir = root + "/sf-spbh-" + tag + "-" + station_sys::proc_ppid().to_string()
+  let _ = remove_tree_under_root(root, dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn spbh_cleanup(dir : String) -> Unit {
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+fn spbh_drain_scope(db : sql_db::Db, limit : Int = 64) -> Unit {
+  let mut turn = 0
+  let mut done = false
+  for _ in 0..<500 {
+    match builders_index::search_scope_step(db, turn, limit=limit) {
+      Ok((d, next_turn)) => {
+        turn = next_turn
+        if d { done = true; break }
+      }
+      Err(_) => panic("search_scope_step failed")
+    }
+  }
+  debug_assert(done, "search_scope_step did not finish")
+}
+
+fn spbh_hit_ints(groups : Array[base_codec::Json], key : String) -> Array[Int] {
+  let out : Array[Int] = []
+  for g in groups {
+    match base_codec::json_get(g, "hits") {
+      Some(Arr(hs)) => {
+        for h in hs {
+          match base_codec::json_get(h, key) {
+            Some(Num(n, _)) => out.push(n.to_int())
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  out.sort()
+  out
+}
+
+fn spbh_join_ints(xs : Array[Int]) -> String {
+  let parts : Array[String] = []
+  for x in xs { parts.push(x.to_string()) }
+  parts.join(",")
+}
+
+test "parity(search-bounded): Pages excerpt retention, ActiveQuery mid-stream cancel, SEARCH_NEXT_MESSAGES EXPLAIN, and cross-workspace merged body skip" {
+  let dir = spbh_tmp("bounded")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let asker = builders_search::Asker::{ workspace: "W2", home: false, scopes: ["write"] }
+
+  // 1. Pages keeps excerpts for top-2 out of 1000 documents without retaining all bodies.
+  let pages = builders_search::Pages::new(builders_search::terms("needle"), asker, 2, 0)
+  for i in 0..<1000 {
+    pages.add(builders_search::Doc::{
+      key: i.to_string(),
+      kind: "message",
+      ws: Some("W2"),
+      doc_scope: None,
+      title: "",
+      body: "needle " + i.to_string(),
+      at: Some(i.to_double()),
+      refs: [],
+    })
+  }
+  let pgroups : Array[base_codec::Json] = []
+  for raw in pages.result_raw() {
+    match base_codec::json_parse(raw) { Ok(j) => pgroups.push(j); Err(e) => panic(e) }
+  }
+  debug_assert(pgroups.length() == 1, "one group")
+  let pkeys = spd_hit_field(pgroups, "key")
+  let ptexts = spd_hit_field(pgroups, "text")
+  debug_assert(pkeys.join(",") == "999,998", "top-2 keys: " + pkeys.join(","))
+  debug_assert(ptexts.join(",") == "needle 999,needle 998", "top-2 excerpts: " + ptexts.join(","))
+
+  // 2. Real SQLite: other workspace W1 (1 msg) + own workspace W2 (1024 msgs).
+  let db = spd_open_mem()
+  spd_add_session(db, "other", Some("W1"))
+  spd_add_session(db, "own", Some("W2"))
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'ember','ember','other',1,'other'),(2,'ember','ember','own',1,'own')").is_ok(), "threads")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'other','ember',1),(2,'own','ember',1)").is_ok(), "members")
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1','message','person','a@x','needle hidden',1)", [])?
+        for i in 0..<1024 {
+          let _ = t.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(2,?1,?2,'message','person','a@x',?3,?1)", [base_codec::json_int(i + 1), base_codec::json_str(i.to_string()), base_codec::json_str("needle " + i.to_string())])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 1024 msgs",
+  )
+
+  // EXPLAIN QUERY PLAN on production SEARCH_NEXT_MESSAGES.
+  let plan = spd_plan(db, builders_search::search_next_messages_sql(), [base_codec::json_int(2), base_codec::json_int(512), base_codec::json_int(1024), base_codec::json_int(256)])
+  debug_assert(plan.contains("SEARCH entries USING COVERING INDEX entries_said (thread=? AND n>? AND n<?)"), "said plan: " + plan)
+  debug_assert(plan.contains("SEARCH entries USING INDEX entries_letters (thread=? AND n>? AND n<?)"), "letters plan: " + plan)
+  debug_assert(plan.contains("SEARCH m USING INDEX ") && plan.contains("(thread=? AND n=?)"), "merged row indexed lookup plan: " + plan)
+  debug_assert(!plan.contains("USE TEMP B-TREE FOR ORDER BY"), "no temp b-tree: " + plan)
+
+  // Real observer: other workspace's merged bodies are NEVER read; first yield reads <= 257 rows;
+  // later message inserted mid-search is excluded from in-flight scan.
+  let other_body_reads = [0]
+  let own_body_rows = [0]
+  db.set_query_observer(
+    Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+      if sql.contains("FROM merged") && params.length() > 0 {
+        let tid = match params[0] { Num(n, _) => n.to_int(); _ => -1 }
+        if tid == 1 { other_body_reads[0] = other_body_reads[0] + 1 }
+        if tid == 2 { own_body_rows[0] = own_body_rows[0] + rows }
+      }
+    }),
+  )
+  let client = builders_core::ShellClient::new()
+  let st = builders_search::ReadingStepper::new(dir, "/", Some(["message"]), asker, false, builders_search::terms("needle"), 2000, 0)
+  // Step until first message batch yields.
+  let mut yielded_with_rows = false
+  for _ in 0..<20 {
+    match st.step(db, client) {
+      builders_search::ReadStepResult::Yielded => {
+        if own_body_rows[0] > 0 { yielded_with_rows = true; break }
+      }
+      builders_search::ReadStepResult::Finished => break
+      builders_search::ReadStepResult::Failed(e) => panic("step: " + e)
+    }
+  }
+  debug_assert(yielded_with_rows, "yielded after first message batch")
+  debug_assert(other_body_reads[0] == 0, "other workspace merged bodies never read, got " + other_body_reads[0].to_string())
+  debug_assert(own_body_rows[0] <= 257, "first yield does not load whole chat: " + own_body_rows[0].to_string())
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(2,1025,'later','message','person','a@x','needle arrived later',2000)", []).is_ok(), "insert later")
+  for _ in 0..<200 {
+    match st.step(db, client) {
+      builders_search::ReadStepResult::Yielded => ()
+      builders_search::ReadStepResult::Finished => break
+      builders_search::ReadStepResult::Failed(e) => panic("drain: " + e)
+    }
+  }
+  db.set_query_observer(None)
+  debug_assert(other_body_reads[0] == 0, "other workspace still never read")
+  let all_raw = st.pages.result_raw().join(",")
+  debug_assert(!all_raw.contains("needle arrived later"), "growing chat does not extend in-flight search")
+  debug_assert(!all_raw.contains("needle hidden"), "other workspace excluded")
+
+  // 3. ActiveQuery mid-stream cancellation stops between batches (<= 257 rows read).
+  let cancel_rows = [0]
+  db.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+      if sql.contains("FROM merged") { cancel_rows[0] = cancel_rows[0] + rows }
+    }),
+  )
+  let told = base_codec::json_obj([
+    ("kinds", base_codec::json_arr([base_codec::json_str("message")])),
+    ("asker", base_codec::json_obj([("workspace", base_codec::json_str("W2")), ("home", base_codec::json_bool(false)), ("scopes", base_codec::json_arr([base_codec::json_str("write")]))])),
+  ])
+  let aq = builders_search::ActiveQuery::new(base_codec::json_int(11), dir, "/", told, builders_search::terms("needle"))
+  let finder = locate::Finder::new(client, "/")
+  let cancelled : Map[String, Bool] = Map::new()
+  for _ in 0..<10 {
+    match aq.step(db, client, finder, cancelled) {
+      builders_search::QueryStepResult::Yielded => {
+        if cancel_rows[0] > 0 { break }
+      }
+      _ => panic("expected yield before cancel")
+    }
+  }
+  cancelled.set(aq.key, true)
+  match aq.step(db, client, finder, cancelled) {
+    builders_search::QueryStepResult::Failed(e) => debug_assert(e.contains("the search took too long"), "cancel err: " + e)
+    _ => panic("expected cancel error")
+  }
+  aq.cleanup(client)
+  db.set_query_observer(None)
+  debug_assert(cancel_rows[0] > 0 && cancel_rows[0] <= 257, "cancelled after <= 257 rows, got " + cancel_rows[0].to_string())
+
+  db.close()
+  host_native::release_shell()
+  spbh_cleanup(dir)
+}
+
+test "parity(search-handed): run_local_search_with and HistorySessionSnapshot exclude handed_over sessions before and after scope/session-list prep, and hand-off clears came_from while keeping began_on" {
+  let dir = spbh_tmp("handed")
+  let db = spd_open_mem()
+  let items : Array[(Int, String, Option[String])] = [
+    (1, "kept", Some("w")),
+    (2, "gone", Some("w")),
+    (3, "kept-home", None),
+    (4, "gone-home", None),
+  ]
+  for item in items {
+    let (tid, key, ws) = item
+    spd_add_session(db, key, ws)
+    debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'ember','CHAT',?2,'needle',1,?2)", [base_codec::json_int(tid), base_codec::json_str(key)]).is_ok(), "thread " + key)
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [base_codec::json_int(tid), base_codec::json_str(key)]).is_ok(), "member " + key)
+    debug_assert(db.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES(?1,?2,'needle','run','/work',?1,'exited',1,'')", [base_codec::json_str("job-" + key), base_codec::json_str(key)]).is_ok(), "job " + key)
+  }
+  // Mark 'gone' and 'gone-home' as handed off through production handover_out::mark_sessions_handed + station_store::record_handed_over.
+  debug_assert(db.exec("UPDATE sessions SET came_from='a', began_on='a' WHERE key='gone'").is_ok(), "set came_from/began_on")
+  debug_assert(mark_sessions_handed(db, ["gone"], "w").is_ok(), "hand off gone via production mark_sessions_handed")
+  debug_assert(mark_sessions_handed(db, ["gone-home"], "home").is_ok(), "hand off gone-home via production mark_sessions_handed")
+  debug_assert(station_store::record_handed_over(db, station_store::HandedRecord::{ session: "gone", station: "b", ws: Some("w"), thread: Some(2L), there: Some(9L), at: 1L }).is_ok(), "rec gone")
+  debug_assert(station_store::record_handed_over(db, station_store::HandedRecord::{ session: "gone-home", station: "b", ws: None, thread: Some(4L), there: Some(10L), at: 1L }).is_ok(), "rec gone-home")
+
+  // Verify production mark_sessions_handed set ws='handed:w', cleared came_from, and preserved began_on.
+  match db.first("SELECT ws, came_from, began_on FROM sessions WHERE key='gone'", []) {
+    Ok(Some(r)) => {
+      debug_assert(match r.get("ws") { Some(Str("handed:w")) => true; _ => false }, "ws set to handed:w")
+      debug_assert(match r.get("came_from") { Some(Null) => true; _ => false }, "came_from cleared on handOff")
+      debug_assert(match r.get("began_on") { Some(Str("a")) => true; _ => false }, "began_on preserved on handOff")
+    }
+    _ => panic("gone row missing")
+  }
+
+  let stop = host_runtime::CancelToken::new()
+  let noop_read = fn(_p : String) -> Result[String, String] { Err("enoent") }
+  let noop_files = fn(_v : UpkeepViewer, _ws : Array[String], _l : Int, _t : host_runtime::CancelToken, _d : Int64) -> Result[Option[base_codec::Json], String] { Ok(None) }
+  let noop_log = fn(_m : String) -> Unit { () }
+
+  let check_all = fn(phase : String) -> Unit {
+    for is_home in [false, true] {
+      let viewer = UpkeepViewer::{ workspace: "w", home: is_home, scopes: ImmArray::from_array([]), email: "lin@example.com", lang: "en", manage: false }
+      let raw_chat = match run_local_search_with(db, dir, stop, viewer, "{\"query\":\"needle\",\"kinds\":[\"chat\"],\"limit\":50}", noop_read, noop_files, noop_log) { Ok(s) => s; Err(e) => panic(e) }
+      let raw_job = match run_local_search_with(db, dir, stop, viewer, "{\"query\":\"needle\",\"kinds\":[\"job\"],\"limit\":50}", noop_read, noop_files, noop_log) { Ok(s) => s; Err(e) => panic(e) }
+      let chat_groups = match base_codec::json_parse(raw_chat) { Ok(j) => match base_codec::json_get(j, "groups") { Some(Arr(xs)) => xs; _ => [] }; Err(e) => panic(e) }
+      let job_groups = match base_codec::json_parse(raw_job) { Ok(j) => match base_codec::json_get(j, "groups") { Some(Arr(xs)) => xs; _ => [] }; Err(e) => panic(e) }
+      let chat_ids = spbh_join_ints(spbh_hit_ints(chat_groups, "thread"))
+      let job_keys = spd_hit_field(job_groups, "key")
+      job_keys.sort()
+      let want_chats = if is_home { "1,3" } else { "1" }
+      let want_jobs = if is_home { "j:job-kept,j:job-kept-home" } else { "j:job-kept" }
+      debug_assert(chat_ids == want_chats, phase + " chats home=" + is_home.to_string() + " got=" + chat_ids)
+      debug_assert(job_keys.join(",") == want_jobs, phase + " jobs home=" + is_home.to_string() + " got=" + job_keys.join(","))
+
+      // HistorySessionSnapshot exclusion.
+      let asker = builders_search::Asker::{ workspace: "w", home: is_home, scopes: [] }
+      let snap = match builders_search::HistorySessionSnapshot::open(db, asker) { Ok(s) => s; Err(e) => panic(e) }
+      let hkeys : Array[String] = []
+      while !snap.is_done() {
+        let pg = match snap.next_page() { Ok(rs) => rs; Err(e) => panic(e) }
+        for r in pg {
+          match r.get("key") { Some(Str(k)) => hkeys.push(k); _ => () }
+        }
+      }
+      snap.close()
+      hkeys.sort()
+      let want_h = if is_home { "kept,kept-home" } else { "kept" }
+      debug_assert(hkeys.join(",") == want_h, phase + " histories home=" + is_home.to_string() + " got=" + hkeys.join(","))
+    }
+  }
+
+  check_all("unprepared")
+  spbh_drain_scope(db)
+  spd_audit_session_list(db)
+  check_all("prepared")
+
+  db.close()
+  spbh_cleanup(dir)
+}
+
+test "parity(search-workspace-scope): prepared search_scope_threads visits only visible chats out of 400 away chats" {
+  let dir = spbh_tmp("ws-scope")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = spd_open_mem()
+  spd_add_session(db, "away", Some("away"))
+  spd_add_session(db, "mine", Some("mine"))
+  spd_add_session(db, "old", None)
+  spd_add_session(db, "public", Some("*"))
+
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'ember','CHAT','own','needle',1,'away'),(2,'ember','CHAT','public-chat','needle',1,'public'),(3,'ember','CHAT','old-chat','needle',1,'away'),(4,'ember','CHAT','orphan','needle',1,'away'),(5,'ember','CHAT','unknown','needle',1,'away')", [])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'mine','ember',1),(2,'public','ember',1),(3,'old','ember',1),(5,'unknown-session','ember',1)", [])?
+        for i in 0..<400 {
+          let tid = 6 + i
+          let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'ember','CHAT',?2,'needle',1,'away')", [base_codec::json_int(tid), base_codec::json_str("away-" + i.to_string())])?
+          let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'away','ember',1)", [base_codec::json_int(tid)])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 405 threads",
+  )
+
+  spbh_drain_scope(db)
+  for is_home in [false, true] {
+    let visited : Map[Int, Bool] = Map::new()
+    db.set_query_observer(
+      Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+        if sql == "SELECT * FROM threads WHERE id = ?" && params.length() > 0 {
+          match params[0] { Num(n, _) => visited.set(n.to_int(), true); _ => () }
+        }
+      }),
+    )
+    let asker = builders_search::Asker::{ workspace: "mine", home: is_home, scopes: [] }
+    let groups = spd_run_reading(db, dir, Some(["chat"]), asker, false, builders_search::terms("needle"), 10, 0)
+    db.set_query_observer(None)
+    let hits = spbh_hit_ints(groups, "thread")
+    let want = if is_home { "1,2,3,4,5" } else { "1,2" }
+    debug_assert(spbh_join_ints(hits) == want, "home=" + is_home.to_string() + " hits=" + spbh_join_ints(hits))
+    let want_count = if is_home { 5 } else { 2 }
+    debug_assert(visited.length() == want_count, "visited " + visited.length().to_string() + " chats for " + want_count.to_string() + " visible chats")
+  }
+
+  db.close()
+  host_native::release_shell()
+  spbh_cleanup(dir)
+}
+
+test "parity(search-scope-lifecycle): 600-thread merge tie-order parity, two-connection snapshot visibility recheck, and old-writer replacements" {
+  let dir = spbh_tmp("scope-life")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+
+  // 1. 600 threads: prepared scope pages match unprepared baseline across home=false/true & offset=0,125,255,300.
+  let db1 = spd_open_mem()
+  spd_add_session(db1, "mine", Some("mine"))
+  spd_add_session(db1, "away", Some("away"))
+  spd_add_session(db1, "public", Some("*"))
+  debug_assert(
+    db1.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<600 {
+          let tid = i + 1
+          let rem = i % 4
+          let home_j = if rem == 0 { base_codec::json_str("mine") } else if rem == 1 { base_codec::json_str("public") } else if rem == 2 { base_codec::json_null() } else { base_codec::json_str("away") }
+          let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'ember','CHAT',?2,'needle',1,?3)", [base_codec::json_int(tid), base_codec::json_str("page-" + i.to_string()), home_j])?
+          if rem == 0 {
+            let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'mine','ember',1),(?1,'public','ember',1)", [base_codec::json_int(tid)])?
+          } else if rem == 1 {
+            let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'public','ember',1)", [base_codec::json_int(tid)])?
+          } else if rem == 3 {
+            let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'away','ember',1)", [base_codec::json_int(tid)])?
+          }
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 600 threads",
+  )
+  // Capture baseline BEFORE preparing search_scope_meta.
+  let baselines : Array[String] = []
+  for is_home in [false, true] {
+    let asker = builders_search::Asker::{ workspace: "mine", home: is_home, scopes: [] }
+    for off in [0, 125, 255, 300] {
+      baselines.push(spd_groups_json(spd_run_reading(db1, dir, Some(["chat"]), asker, false, builders_search::terms("needle"), 80, off)))
+    }
+  }
+  spbh_drain_scope(db1)
+  let mut idx = 0
+  for is_home in [false, true] {
+    let asker = builders_search::Asker::{ workspace: "mine", home: is_home, scopes: [] }
+    for off in [0, 125, 255, 300] {
+      let actual = spd_groups_json(spd_run_reading(db1, dir, Some(["chat"]), asker, false, builders_search::terms("needle"), 80, off))
+      debug_assert(actual == baselines[idx], "600-thread tie order mismatch at idx=" + idx.to_string())
+      idx = idx + 1
+    }
+  }
+  db1.close()
+
+  // 2. Two-connection snapshot + mid-search session move rechecks visibility.
+  let path2 = dir + "/snap2.db"
+  let writer2 = match sql_db::Db::create(path2) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = writer2.exec("PRAGMA synchronous = OFF;")
+  debug_assert(station_store::init_schema(writer2, 1).is_ok(), "init writer2")
+  spd_add_session(writer2, "s", Some("mine"))
+  debug_assert(writer2.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'ember','CHAT','chat','needle',1,'s'); INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','ember',1)").is_ok(), "seed2")
+  spbh_drain_scope(writer2)
+  let reader2 = match sql_db::Db::attach(path2, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let moved2 = [false]
+  reader2.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+      if !moved2[0] && sql.starts_with("SELECT version, threads_done") {
+        moved2[0] = true
+        debug_assert(writer2.exec("UPDATE sessions SET ws='away' WHERE key='s'").is_ok(), "writer2 move")
+      }
+    }),
+  )
+  let mine = builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }
+  let res2 = spd_run_reading(reader2, dir, Some(["chat"]), mine, false, builders_search::terms("needle"), 10, 0)
+  reader2.set_query_observer(None)
+  debug_assert(moved2[0] && res2.length() == 0, "mid-search session move rechecked -> []")
+  reader2.close()
+  writer2.close()
+
+  // 3. Two-connection old-writer INSERT OR REPLACE & UPDATE OR REPLACE repaired under recursive_triggers OFF/ON.
+  for recursive in [false, true] {
+    let path3 = dir + "/old-writer-" + recursive.to_string() + ".db"
+    let w3 = match sql_db::Db::create(path3) { Ok(d) => d; Err(e) => panic(e.message) }
+    let _ = w3.exec("PRAGMA synchronous = OFF;")
+    debug_assert(station_store::init_schema(w3, 1).is_ok(), "init w3")
+    let old3 = match sql_db::Db::attach(path3, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(old3.exec(if recursive { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" }).is_ok(), "rec")
+    spd_add_session(w3, "a", Some("mine"))
+    spd_add_session(w3, "b", Some("away"))
+    debug_assert(w3.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'ember','CHAT','first','needle',1,'a'),(2,'ember','CHAT','second','needle',1,'b'); INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1),(2,'b','ember',1)").is_ok(), "seed3")
+    let rid = match old3.first("SELECT rowid AS n FROM thread_sessions WHERE thread=1 AND session='a'", []) {
+      Ok(Some(r)) => match r.get("n") { Some(Num(n, _)) => n.to_int(); _ => panic("rid") }
+      _ => panic("rid")
+    }
+    let mut turn3 = 0
+    for _ in 0..<3 {
+      match builders_index::search_scope_step(w3, turn3, limit=1) { Ok((_, nt)) => turn3 = nt; Err(_) => panic("step3") }
+    }
+    debug_assert(old3.run("INSERT OR REPLACE INTO thread_sessions(rowid,thread,session,connect,joined_at) VALUES(?1,2,'a','ember',1)", [base_codec::json_int(rid)]).is_ok(), "replace member")
+    debug_assert(old3.exec("UPDATE sessions SET ws='mine' WHERE key='b'").is_ok(), "move b")
+    spbh_drain_scope(w3, limit=1)
+    let r3 = match sql_db::Db::attach(path3, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let hits3a = spbh_join_ints(spbh_hit_ints(spd_run_reading(r3, dir, Some(["chat"]), mine, false, builders_search::terms("needle"), 10, 0), "thread"))
+    debug_assert(hits3a == "2", "after replace member + move b, thread 2 visible, got " + hits3a)
+    debug_assert(old3.exec("UPDATE OR REPLACE sessions SET token='b' WHERE key='a'").is_ok(), "evict b via unique token")
+    spbh_drain_scope(w3, limit=1)
+    let hits3b = spbh_join_ints(spbh_hit_ints(spd_run_reading(r3, dir, Some(["chat"]), mine, false, builders_search::terms("needle"), 10, 0), "thread"))
+    debug_assert(hits3b == "2", "after evict b, thread 2 still visible via a, got " + hits3b)
+    r3.close()
+    old3.close()
+    w3.close()
+  }
+
+  host_native::release_shell()
+  spbh_cleanup(dir)
+}
+
+test "parity(search): message runtime preservation after switch, edited/archived threadDocs, archive-only search, and local file walk" {
+  let dir = spbh_tmp("core")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = spd_open_mem()
+  let home = builders_search::Asker::{ workspace: "W1", home: true, scopes: ["write"] }
+
+  // 1. Message runtime preservation after chat switches claude -> codex.
+  spd_add_session(db, "k1", None)
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'ember','ember','k1',1,'k1'); INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'k1','ember',1)").is_ok(), "t1")
+  debug_assert(db.exec("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('k1','old-session','cc',1,'claude')").is_ok(), "ranIn")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,agent_identity) VALUES(1,1,'1','message','agent','k1','earlier needle',1,'{\"model\":\"opus\",\"effort\":null}')").is_ok(), "msg1")
+  debug_assert(db.exec("UPDATE sessions SET runtime='codex', model='gpt-5' WHERE key='k1'").is_ok(), "switch runtime")
+  let rt_groups = spd_run_reading(db, dir, Some(["message"]), home, false, builders_search::terms("earlier"), 5, 0)
+  let rt_json = spd_groups_json(rt_groups)
+  debug_assert(rt_json.contains("\"runtime\":\"claude\"") && rt_json.contains("\"model\":\"opus\""), "message keeps older runtime claude after switch: " + rt_json)
+
+  // 2. Edited message found as edited (old word gone); archive-only search filters to archived chats alone.
+  spd_add_session(db, "k2", None)
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(2,'ember','ember','k2',1,'k2'); INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'k2','ember',1)").is_ok(), "t2")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,ts,kind,target,author_kind,author,text,at) VALUES(1,2,'2','message',NULL,'person','a@x','DuckDB analysis',2),(1,3,'e2','edit',2,'person','a@x','ClickHouse analysis',3),(2,1,'1','message',NULL,'person','a@x','live needle here',2)").is_ok(), "seed edit & live")
+  debug_assert(spd_run_reading(db, dir, Some(["message"]), home, false, builders_search::terms("duckdb"), 5, 0).length() == 0, "old text before edit not found")
+  debug_assert(spd_groups_json(spd_run_reading(db, dir, Some(["message"]), home, false, builders_search::terms("clickhouse"), 5, 0)).contains("\"key\":\"m:1:2\""), "edited text found")
+  debug_assert(db.exec("UPDATE sessions SET archived_at=100 WHERE key='k1'").is_ok(), "archive k1")
+  let all_arch = spd_hit_field(spd_run_reading(db, dir, Some(["message"]), home, false, builders_search::terms("needle"), 10, 0), "key")
+  let only_arch = spd_hit_field(spd_run_reading(db, dir, Some(["message"]), home, true, builders_search::terms("needle"), 10, 0), "key")
+  debug_assert(all_arch.contains("m:1:1") && all_arch.contains("m:2:1"), "archived=false sees both: " + all_arch.join(","))
+  debug_assert(only_arch.length() == 1 && only_arch[0] == "m:1:1", "archived=true sees only archived k1: " + only_arch.join(","))
+
+  // 3. Skills, memory, and jobs found from station data directory.
+  debug_assert(station_sys::mkdir_p(dir + "/agent/skills/deploy"), "mkdir skills")
+  debug_assert(station_sys::write_file_atomic(dir + "/agent/MEMORY.md", "the willow has 32 GB\n".to_bytes()), "write memory")
+  debug_assert(station_sys::write_file_atomic(dir + "/agent/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: releases guide\n---\nrun release.sh\n".to_bytes()), "write skill")
+  debug_assert(db.exec("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('j1','k2','web preview','pnpm dev --port 5173','/w/k2','t','running',5,'')").is_ok(), "job j1")
+  debug_assert(spd_groups_json(spd_run_reading(db, dir, None, home, false, builders_search::terms("releases"), 5, 0)).contains("\"key\":\"k::deploy\""), "skill found")
+  debug_assert(spd_groups_json(spd_run_reading(db, dir, None, home, false, builders_search::terms("32 GB"), 5, 0)).contains("\"key\":\"k::\""), "memory found")
+  debug_assert(spd_groups_json(spd_run_reading(db, dir, None, home, false, builders_search::terms("5173"), 5, 0)).contains("\"key\":\"j:j1\""), "job found")
+
+  db.close()
+  host_native::release_shell()
+  spbh_cleanup(dir)
+}
+
+test "parity(search-bounded): 2,003-document Pages top-K pagination and 1,000-body eager excerpt retention" {
+  let asker = builders_search::Asker::{ workspace: "W2", home: false, scopes: ["write"] }
+
+  // 1. 2,003 documents with at = (i * 593) % 2003, limit=5, offset=3 (want=8).
+  let count = 2003
+  let pages = builders_search::Pages::new(["needle"], asker, 5, 3)
+  for i in 0..<count {
+    pages.add(builders_search::Doc::{
+      key: i.to_string(),
+      kind: "message",
+      ws: Some("W2"),
+      doc_scope: None,
+      title: "",
+      body: "needle",
+      at: Some(((i * 593) % count).to_double()),
+      refs: [],
+    })
+  }
+  let groups = pages.result_raw()
+  debug_assert(groups.length() == 1, "one message group")
+  let g = match base_codec::json_parse(groups[0]) { Ok(v) => v; Err(e) => panic("parse group: " + e) }
+  debug_assert(base_codec::json_get(g, "more") is Some(Bool(true)), "more=true for 2003 > 8")
+  let expected : Array[String] = []
+  for target in [1999, 1998, 1997, 1996, 1995] {
+    for i in 0..<count {
+      if (i * 593) % count == target {
+        expected.push(i.to_string())
+        break
+      }
+    }
+  }
+  match base_codec::json_get(g, "hits") {
+    Some(Arr(hits)) => {
+      debug_assert(hits.length() == 5, "5 hits returned")
+      for idx in 0..<5 {
+        let got_key = match base_codec::json_get(hits[idx], "key") { Some(Str(s)) => s; _ => "" }
+        debug_assert(got_key == expected[idx], "hit[" + idx.to_string() + "] expected " + expected[idx] + ", got " + got_key)
+      }
+    }
+    _ => panic("expected hits array")
+  }
+
+  // 2. 1,000 documents with limit=2: retains only top 2 eager excerpts ["999","needle 999"], ["998","needle 998"].
+  let pages2 = builders_search::Pages::new(["needle"], asker, 2, 0)
+  for i in 0..<1000 {
+    pages2.add(builders_search::Doc::{
+      key: i.to_string(),
+      kind: "message",
+      ws: Some("W2"),
+      doc_scope: None,
+      title: "",
+      body: "needle " + i.to_string(),
+      at: Some(i.to_double()),
+      refs: [],
+    })
+  }
+  let groups2 = pages2.result_raw()
+  debug_assert(groups2.length() == 1, "one message group for 1000 docs")
+  let g2 = match base_codec::json_parse(groups2[0]) { Ok(v) => v; Err(e) => panic("parse group2: " + e) }
+  match base_codec::json_get(g2, "hits") {
+    Some(Arr(hits)) => {
+      debug_assert(hits.length() == 2, "2 hits returned")
+      let k0 = match base_codec::json_get(hits[0], "key") { Some(Str(s)) => s; _ => "" }
+      let t0 = match base_codec::json_get(hits[0], "text") { Some(Str(s)) => s; _ => "" }
+      let k1 = match base_codec::json_get(hits[1], "key") { Some(Str(s)) => s; _ => "" }
+      let t1 = match base_codec::json_get(hits[1], "text") { Some(Str(s)) => s; _ => "" }
+      debug_assert(k0 == "999" && t0 == "needle 999", "hit 0: " + k0 + " " + t0)
+      debug_assert(k1 == "998" && t1 == "needle 998", "hit 1: " + k1 + " " + t1)
+    }
+    _ => panic("expected hits array for 1000 docs")
+  }
+}

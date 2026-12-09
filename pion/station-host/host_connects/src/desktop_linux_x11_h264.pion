@@ -1,0 +1,477 @@
+// Two-process Linux X11 H.264 pipeline (mirrors `station/src/screens/x11-h264.ts`):
+// Process 1 (`x11grab -> rawvideo yuv420p`) runs continuously on a background thread and retains
+// only the single newest raw picture + capture timestamp, dropping stale pictures under backpressure.
+// Process 2 (`rawvideo -> libx264 FLV`) encodes one live picture on demand when requested, so
+// backpressure recovery always delivers the current live screen without stale buffered frames.
+
+import "host_runtime"
+import "net"
+import "proc"
+
+let X11_H264_MAX_FLV_PACKET : Int = 16777216
+
+struct LinuxFlvParser {
+  mut buf : Bytes
+  mut header_done : Bool
+  mut description : Option[Bytes]
+}
+
+fn LinuxFlvParser::new() -> LinuxFlvParser {
+  LinuxFlvParser::{ buf: Bytes::new(0), header_done: false, description: None }
+}
+
+fn LinuxFlvParser::reset(self : LinuxFlvParser) -> Unit {
+  self.buf = Bytes::new(0)
+  self.header_done = false
+  self.description = None
+}
+
+fn LinuxFlvParser::push(self : LinuxFlvParser, chunk : Bytes) -> Result[Unit, String] {
+  if chunk.length() == 0 { return Ok(()) }
+  if self.buf.length() + chunk.length() > X11_H264_MAX_FLV_PACKET {
+    return Err("H.264 packet is too large")
+  }
+  self.buf = linux_x11_concat(self.buf, chunk)
+  Ok(())
+}
+
+fn LinuxFlvParser::take_frame(self : LinuxFlvParser) -> Result[Option[(Bool, Bytes, Option[Bytes])], String] {
+  if !self.header_done {
+    if self.buf.length() < 9 { return Ok(None) }
+    if self.buf[0].to_int() != 70 || self.buf[1].to_int() != 76 || self.buf[2].to_int() != 86 {
+      return Err("invalid H.264 stream header")
+    }
+    let offset = screen_u32(self.buf, 5).to_int()
+    if offset < 9 || offset > 1024 { return Err("invalid H.264 stream header") }
+    if self.buf.length() < offset + 4 { return Ok(None) }
+    self.buf = self.buf.slice(offset + 4, self.buf.length())
+    self.header_done = true
+  }
+  while self.buf.length() >= 11 {
+    let tag_type = self.buf[0].to_int() & 255
+    let len = ((self.buf[1].to_int() & 255) << 16) | ((self.buf[2].to_int() & 255) << 8) | (self.buf[3].to_int() & 255)
+    if len > X11_H264_MAX_FLV_PACKET { return Err("H.264 packet is too large") }
+    let total = 11 + len + 4
+    if self.buf.length() < total { return Ok(None) }
+    let payload = self.buf.slice(11, 11 + len)
+    self.buf = self.buf.slice(total, self.buf.length())
+    if tag_type != 9 || payload.length() < 5 || (payload[0].to_int() & 15) != 7 { continue }
+    let avc_type = payload[1].to_int() & 255
+    if avc_type == 0 {
+      self.description = Some(payload.slice(5, payload.length()))
+      continue
+    }
+    if avc_type != 1 { continue }
+    let is_key = ((payload[0].to_int() & 255) >> 4) == 1
+    return Ok(Some((is_key, payload.slice(5, payload.length()), self.description)))
+  }
+  Ok(None)
+}
+
+struct LinuxX11RawSlot {
+  mut latest : Option[(String, Int64)]
+  mut ended : Bool
+  mut err : String
+}
+
+fn linux_x11_capture_args(
+  pair : LinuxToolPair,
+  screen_w : Int,
+  screen_h : Int,
+  out_w : Int,
+  out_h : Int,
+  fps : Int,
+  display : String,
+) -> Array[String] {
+  [
+    pair.ffmpeg, "-nostdin", "-loglevel", "error", "-f", "x11grab", "-draw_mouse", "1",
+    "-framerate", fps.to_string(), "-video_size", screen_w.to_string() + "x" + screen_h.to_string(),
+    "-i", display, "-vf", "scale=" + out_w.to_string() + ":" + out_h.to_string() + ":flags=fast_bilinear",
+    "-pix_fmt", "yuv420p", "-threads", "1", "-f", "rawvideo", "pipe:1",
+  ]
+}
+
+fn linux_x11_encoder_args(
+  pair : LinuxToolPair,
+  out_w : Int,
+  out_h : Int,
+  fps : Int,
+  bitrate : Int,
+) -> Array[String] {
+  let maxrate = (bitrate.to_double() * 1.15 + 0.5).to_int()
+  let raw_buf = (bitrate.to_double() * 0.25 + 0.5).to_int()
+  let bufsize = if raw_buf < 100000 { 100000 } else { raw_buf }
+  let max_qp = if bitrate >= 3000000 { 38 } else if bitrate >= 1500000 { 42 } else { 48 }
+  [
+    pair.ffmpeg, "-hide_banner", "-loglevel", "error",
+    "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", out_w.to_string() + "x" + out_h.to_string(),
+    "-framerate", fps.to_string(), "-i", "pipe:0", "-an",
+    "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-profile:v", "baseline",
+    "-pix_fmt", "yuv420p", "-g", "999999",
+    "-b:v", bitrate.to_string(), "-maxrate", maxrate.to_string(), "-bufsize", bufsize.to_string(),
+    "-qmax", max_qp.to_string(), "-x264-params", "vbv-init=0.5:qpmax=" + max_qp.to_string() + ":qpmin=18:scenecut=0",
+    "-threads", "1", "-flvflags", "no_duration_filesize", "-flush_packets", "1", "-f", "flv", "pipe:1",
+  ]
+}
+
+fn linux_x11_pack_flv_frame(
+  out_w : Int,
+  out_h : Int,
+  is_key : Bool,
+  avcc_data : Bytes,
+  desc_opt : Option[Bytes],
+  sent_config : Bool,
+  ts_us : Int64,
+) -> Result[(Bytes, Bool), String] {
+  let mut pkt_out = Bytes::new(0)
+  let mut configured = sent_config
+  if !configured {
+    let desc = match desc_opt {
+      Some(d) if is_key && d.length() > 0 => d
+      _ => return Err("H.264 stream did not start with a key frame and configuration")
+    }
+    configured = true
+    let cfg_body = Bytes::new(8 + desc.length())
+    cfg_body[0] = (out_w >> 24).to_byte()
+    cfg_body[1] = ((out_w >> 16) & 255).to_byte()
+    cfg_body[2] = ((out_w >> 8) & 255).to_byte()
+    cfg_body[3] = (out_w & 255).to_byte()
+    cfg_body[4] = (out_h >> 24).to_byte()
+    cfg_body[5] = ((out_h >> 16) & 255).to_byte()
+    cfg_body[6] = ((out_h >> 8) & 255).to_byte()
+    cfg_body[7] = (out_h & 255).to_byte()
+    for i in 0..<desc.length() { cfg_body[8 + i] = desc[i] }
+    let ch = Bytes::new(5)
+    let cn = cfg_body.length()
+    ch[0] = 2.to_byte()
+    ch[1] = (cn >> 24).to_byte()
+    ch[2] = ((cn >> 16) & 255).to_byte()
+    ch[3] = ((cn >> 8) & 255).to_byte()
+    ch[4] = (cn & 255).to_byte()
+    pkt_out = linux_x11_concat(ch, cfg_body)
+  }
+  let sample = Bytes::new(9 + avcc_data.length())
+  sample[0] = (if is_key { 1 } else { 0 }).to_byte()
+  for i in 0..<8 {
+    sample[1 + i] = (((ts_us >> ((7 - i) * 8)) & 255L).to_int()).to_byte()
+  }
+  for i in 0..<avcc_data.length() { sample[9 + i] = avcc_data[i] }
+  let sh = Bytes::new(5)
+  let sn = sample.length()
+  sh[0] = 3.to_byte()
+  sh[1] = (sn >> 24).to_byte()
+  sh[2] = ((sn >> 16) & 255).to_byte()
+  sh[3] = ((sn >> 8) & 255).to_byte()
+  sh[4] = (sn & 255).to_byte()
+  Ok((linux_x11_concat(pkt_out, linux_x11_concat(sh, sample)), configured))
+}
+
+fn linux_x11_write_all_stdin(w : World, child : proc::Child, raw : Bytes) -> Result[Unit, String] {
+  let mut at = 0
+  let total = raw.length()
+  while at < total {
+    let slice = if at == 0 { raw } else { raw.slice(at, total) }
+    let n = proc::child_write_stdin(w, child, slice)?
+    if n <= 0 { return Err("H.264 encoder closed before taking a frame") }
+    at += n
+  }
+  Ok(())
+}
+
+fn linux_x11_capture_loop(
+  w : World,
+  cap_stop : host_runtime::CancelToken,
+  cap_args : Array[String],
+  cap_env : Array[(String, String)],
+  raw_size : Int,
+  slot : Mutex[LinuxX11RawSlot],
+) -> Unit {
+  let env_map : Map[String, String] = Map::new()
+  for kv in cap_env { env_map.set(kv.0, kv.1) }
+  let capture = match proc::child_spawn(w, cap_args, linux_desktop_options(env_map)) {
+    Ok(c) => c
+    Err(e) => {
+      let st = slot.lock()
+      st.ended = true
+      st.err = e
+      slot.unlock()
+      return
+    }
+  }
+  proc::child_close_stdin(w, capture)
+  let mut building = Bytes::new(raw_size)
+  let mut built = 0
+  let mut end_err = "X11 capture ended"
+  while !host_runtime::cancelled(cap_stop) {
+    // timer: continuously drain x11grab raw frames with cancellation checks so backpressure drops stale frames.
+    match proc::child_read_stdout_timeout(w, capture, 65536, 50) {
+      Ok(Data(chunk)) => {
+        let mut at = 0
+        let clen = chunk.length()
+        while at < clen {
+          let rem = raw_size - built
+          let take = if clen - at < rem { clen - at } else { rem }
+          for i in 0..<take { building[built + i] = chunk[at + i] }
+          built += take
+          at += take
+          if built == raw_size {
+            let done_frame = building.to_string()
+            let ts = clock_monotonic_us()
+            let st = slot.lock()
+            st.latest = Some((done_frame, ts))
+            slot.unlock()
+            building = Bytes::new(raw_size)
+            built = 0
+          }
+        }
+      }
+      Ok(Timeout) => ()
+      Ok(Eof) => { end_err = "X11 capture ended"; break }
+      Err(e) => { end_err = e; break }
+    }
+  }
+  let st = slot.lock()
+  st.ended = true
+  st.err = end_err
+  slot.unlock()
+  linux_x11_kill_child(w, capture)
+}
+
+fn linux_x11_take_raw(
+  w : World,
+  stop : host_runtime::CancelToken,
+  slot : Mutex[LinuxX11RawSlot],
+  until_us : Int64,
+) -> Result[Option[(Bytes, Int64)], String] {
+  while !host_runtime::cancelled(stop) {
+    let st = slot.lock()
+    let got = st.latest
+    if got.is_some() { st.latest = None }
+    let ended = st.ended
+    let err = st.err
+    slot.unlock()
+    if let Some((raw_str, ts)) = got { return Ok(Some((raw_str.to_bytes(), ts))) }
+    if ended { return Err(if err != "" { err } else { "X11 capture ended" }) }
+    let left = (until_us - clock_monotonic_us() + 999L) / 1000L
+    if left <= 0L { return Ok(None) }
+    let r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+    if let Ok(reactor) = r {
+      // timer: wait for next live x11grab raw frame from capture thread.
+      let _ = reactor.wait(w, if left < 10L { left.to_int() } else { 10 })
+      reactor.close(w)
+    }
+  }
+  Err("station stopping")
+}
+
+fn linux_x11_write_all_stdin_bounded(
+  w : World,
+  stop : host_runtime::CancelToken,
+  encoder : proc::Child,
+  raw : Bytes,
+  until_us : Int64,
+) -> Result[Unit, String] {
+  let tree = host_runtime::child_tree(encoder)
+  let done_tok = host_runtime::CancelToken::new()
+  let mut write_res : Result[Unit, String] = Ok(())
+  scope(w, fn(ws : Scope) -> Unit {
+    spawn(ws, fn() -> Unit {
+      let left = ((until_us - clock_monotonic_us() + 999L) / 1000L).to_int()
+      if left <= 0 || host_runtime::cancelled(stop) {
+        if !host_runtime::cancelled(done_tok) { tree.kill() }
+        return
+      }
+      let r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+      if let Ok(reactor) = r {
+        let done_fd = host_runtime::subscribe(done_tok)
+        if done_fd >= 0 {
+          let _ = reactor.add(w, done_fd, 1, net::EV_READ)
+          // timer: interrupt blocking encoder stdin write on probe/encode deadline or station stop.
+          let _ = reactor.wait(w, left)
+          host_runtime::unsubscribe(w, done_tok, done_fd)
+        }
+        reactor.close(w)
+      }
+      if !host_runtime::cancelled(done_tok) { tree.kill() }
+    })
+    write_res = linux_x11_write_all_stdin(w, encoder, raw)
+    host_runtime::cancel(done_tok)
+  })
+  write_res
+}
+
+fn linux_x11_encode_raw(
+  w : World,
+  stop : host_runtime::CancelToken,
+  encoder : proc::Child,
+  flv : LinuxFlvParser,
+  raw : Bytes,
+  ts_us : Int64,
+  out_w : Int,
+  out_h : Int,
+  sent_config : Bool,
+  until_us : Int64,
+) -> Result[(Bytes, Bool), String] {
+  linux_x11_write_all_stdin_bounded(w, stop, encoder, raw, until_us)?
+  while !host_runtime::cancelled(stop) {
+    if let Some((is_key, avcc_data, desc_opt)) = flv.take_frame()? {
+      return linux_x11_pack_flv_frame(out_w, out_h, is_key, avcc_data, desc_opt, sent_config, ts_us)
+    }
+    let left = (until_us - clock_monotonic_us() + 999L) / 1000L
+    if left <= 0L { return Err("X11 H.264 capture did not produce a frame") }
+    // timer: bounded wait for libx264 FLV packet output with cancellation.
+    match proc::child_read_stdout_timeout(w, encoder, 65536, if left < 50L { left.to_int() } else { 50 })? {
+      Data(bytes) => flv.push(bytes)?
+      Eof => return Err("H.264 encoder ended")
+      Timeout => ()
+    }
+  }
+  Err("station stopping")
+}
+
+/// Attempts to start the two-process X11 H.264 pipeline and probe its first IDR frame within 5s.
+/// Returns `Ok(Some(result))` when H.264 succeeded and `use(frames)` ran, or `Ok(None)` when
+/// H.264 startup/probe failed and JPEG fallback is allowed.
+fn[T] with_linux_x11_h264_frames(
+  w : World,
+  stop : host_runtime::CancelToken,
+  pair : LinuxToolPair,
+  screen_w : Int,
+  screen_h : Int,
+  out_w : Int,
+  out_h : Int,
+  fps : Int,
+  display : String,
+  options : DesktopVideoOptions,
+  assets : String,
+  words : host_upkeep::Words,
+  use : (DesktopFrames) -> Result[T, String],
+) -> Result[Option[T], String] {
+  let opts = linux_desktop_options(pair.env)
+  let raw_size = out_w * out_h * 3 / 2
+  let cap_args = linux_x11_capture_args(pair, screen_w, screen_h, out_w, out_h, fps, display)
+  let cap_env : Array[(String, String)] = []
+  for k in pair.env.keys() { cap_env.push((k, pair.env[k])) }
+  let raw_bps = if options.bitrate > 0 { options.bitrate } else { 1500000 }
+  let mut encoding_bps = if raw_bps < 300000 { 300000 } else if raw_bps > 60000000 { 60000000 } else { raw_bps }
+  let mut requested_bps = encoding_bps
+  let cap_stop = host_runtime::CancelToken::new()
+  let slot = Mutex::new(LinuxX11RawSlot::{ latest: None, ended: false, err: "" })
+  let mut outcome : Result[Option[T], String] = Ok(None)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      linux_x11_capture_loop(w, cap_stop, move cap_args, move cap_env, raw_size, slot)
+    })
+    let flv = LinuxFlvParser::new()
+    let mut sent_config = false
+    let mut last_ts = 0L
+    let mut encoder : Option[proc::Child] = None
+    let probe_until = clock_monotonic_us() + 5000000L
+    let probed : Result[Bytes, String] = (fn() -> Result[Bytes, String] {
+      let (first_raw, first_ts) = match linux_x11_take_raw(w, stop, slot, probe_until)? {
+        Some(pair_raw) => pair_raw
+        None => return Err("X11 H.264 capture did not produce a frame")
+      }
+      let enc_args = linux_x11_encoder_args(pair, out_w, out_h, fps, encoding_bps)
+      let enc = proc::child_spawn(w, enc_args, opts)?
+      encoder = Some(enc)
+      let ts = if first_ts > last_ts { first_ts } else { last_ts + 1L }
+      let (pkt, cfg) = linux_x11_encode_raw(w, stop, enc, flv, first_raw, ts, out_w, out_h, sent_config, probe_until)?
+      last_ts = ts
+      sent_config = cfg
+      Ok(pkt)
+    })()
+    if host_runtime::cancelled(stop) {
+      if let Some(enc) = encoder { encoder = None; linux_x11_kill_child(w, enc) }
+      host_runtime::cancel(cap_stop)
+      outcome = Err("station stopping")
+      return
+    }
+    let mut initial_avc : Option[Bytes] = match probed {
+      Ok(pkt) => Some(pkt)
+      Err(e) => {
+        if let Some(enc) = encoder { encoder = None; linux_x11_kill_child(w, enc) }
+        host_runtime::cancel(cap_stop)
+        outcome = if options.codecs.contains("jpeg") { Ok(None) } else { Err(e) }
+        return
+      }
+    }
+    let mut last_restart_us = clock_monotonic_us()
+    let mut restart_h264 = false
+    let mut picture_asked = false
+    let input_state = LinuxX11InputState::new()
+    let write = fn(text : String) -> Result[Unit, String] {
+      if host_runtime::cancelled(stop) { return Err("station stopping") }
+      let raw = text.to_bytes()
+      if raw.length() == 5 && (raw[0].to_int() & 255) == 1 && screen_u32(raw, 1).to_int() == 0 {
+        picture_asked = true
+        return Ok(())
+      }
+      let (want_key, new_rate) = linux_x11_handle_input(w, stop, pair.xdotool, pair.env, screen_w, screen_h, input_state, text)?
+      if let Some(bps) = new_rate { requested_bps = bps }
+      if want_key && initial_avc.is_none() { restart_h264 = true }
+      Ok(())
+    }
+    let read = fn(wait : Int) -> Result[Option[Bytes], String] {
+      if let Some(pkt) = initial_avc {
+        initial_avc = None
+        picture_asked = false
+        return Ok(Some(pkt))
+      }
+      if !picture_asked { return Ok(None) }
+      let until = clock_monotonic_us() + wait.to_int64() * 1000L
+      let (raw, raw_ts) = match linux_x11_take_raw(w, stop, slot, until)? {
+        Some(pair_raw) => pair_raw
+        None => return Ok(None)
+      }
+      picture_asked = false
+      let elapsed_us = clock_monotonic_us() - last_restart_us
+      let down = requested_bps.to_double() <= encoding_bps.to_double() * 0.65 && elapsed_us >= 4000000L
+      let up = requested_bps.to_double() >= encoding_bps.to_double() * 1.8 && elapsed_us >= 8000000L
+      if encoder.is_none() || restart_h264 || down || up {
+        restart_h264 = false
+        encoding_bps = requested_bps
+        last_restart_us = clock_monotonic_us()
+        flv.reset()
+        sent_config = false
+        if let Some(old) = encoder {
+          encoder = None
+          linux_x11_kill_child(w, old)
+        }
+        let enc_args = linux_x11_encoder_args(pair, out_w, out_h, fps, encoding_bps)
+        encoder = Some(proc::child_spawn(w, enc_args, opts)?)
+      }
+      let enc = match encoder {
+        Some(c) => c
+        None => return Err("H.264 encoder ended")
+      }
+      let ts = if raw_ts > last_ts { raw_ts } else { last_ts + 1L }
+      let enc_until = clock_monotonic_us() + 5000000L
+      let (pkt, cfg) = linux_x11_encode_raw(w, stop, enc, flv, raw, ts, out_w, out_h, sent_config, enc_until)?
+      last_ts = ts
+      sent_config = cfg
+      Ok(Some(pkt))
+    }
+    let frames = linux_desktop_pads(w, assets, pair.env, desktop_pipe(stop, LinuxNative, options, "h264", read, write, lang=words.lang))
+    frames.started = true
+    frames.x11_releaser = Some(linux_x11_releaser(pair.xdotool, pair.env, input_state))
+    frames.on_close = Some(fn() -> Unit {
+      input_state.release_all(w, pair.xdotool, pair.env)
+      host_runtime::cancel(cap_stop)
+      if let Some(enc) = encoder {
+        encoder = None
+        linux_x11_kill_child(w, enc)
+      }
+    })
+    let ans = use(frames)
+    frames.close()
+    host_runtime::cancel(cap_stop)
+    if let Some(enc) = encoder {
+      encoder = None
+      linux_x11_kill_child(w, enc)
+    }
+    outcome = match ans { Ok(v) => Ok(Some(v)); Err(e) => Err(e) }
+  })
+  outcome
+}

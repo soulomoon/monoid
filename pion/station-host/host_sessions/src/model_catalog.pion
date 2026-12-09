@@ -1,0 +1,250 @@
+import "base_codec"
+import "builders_core"
+import "host_connects"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_common"
+import "station_sessions"
+import "station_sys"
+
+// Model catalog ETag refresh, startup/refresh unpriced-session repricing,
+// and new-model profile recheck selection (station/src/models/module.ts,
+// station/src/usage/module.ts `repriceUsage`, station/src/accounts/index.ts `newModels`).
+
+fn reprice_unpriced_sessions(data : String) -> Array[String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(_) => return []
+  }
+  let sess_rows = match db.all("SELECT session FROM session_usage WHERE json_extract(usage, '$.unpricedCalls') > 0", []) {
+    Ok(rs) => rs
+    Err(_) => { db.close(); return [] }
+  }
+  if sess_rows.length() == 0 {
+    db.close()
+    return []
+  }
+  let state = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+  let repriced : Array[String] = []
+  for sr in sess_rows {
+    let key = text_column(sr, "session")
+    if key == "" { continue }
+    let ok = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      save_count(t, state, key, data=data)
+    }).is_ok()
+    if ok { repriced.push(key) }
+  }
+  db.close()
+  repriced
+}
+
+fn read_saved_catalog_models(data : String) -> Option[base_codec::Json] {
+  match station_sys::read_file_strict(data + "/model-catalog.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(j) => match base_codec::json_get(j, "models") {
+        Some(Obj(fs)) if fs.length() > 0 => Some(base_codec::json_obj(fs))
+        _ => None
+      }
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+fn reprice_saved_catalog_on_startup(data : String) -> Array[String] {
+  if read_saved_catalog_models(data).is_none() { return [] }
+  reprice_unpriced_sessions(data)
+}
+
+fn catalog_model_keys(models : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match models {
+    Obj(fs) => {
+      for pair in fs {
+        if pair.0 != "" { out.push(pair.0) }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn catalog_model_maker(models : base_codec::Json, model : String) -> String {
+  let direct = field(base_codec::json_get(models, model).unwrap_or(base_codec::json_null()), "maker")
+  if direct != "" { return direct }
+  let bare = station_sessions::base_model_key(model)
+  if bare != "" {
+    let by_bare = field(base_codec::json_get(models, bare).unwrap_or(base_codec::json_null()), "maker")
+    if by_bare != "" { return by_bare }
+    let (agy_base, agy_tier) = station_sessions::agy_base_model(bare)
+    if agy_tier.is_some() {
+      let by_agy = field(base_codec::json_get(models, agy_base).unwrap_or(base_codec::json_null()), "maker")
+      if by_agy != "" { return by_agy }
+    }
+  }
+  ""
+}
+
+/// Returns enabled profiles whose saved check found a model from the same maker as any newly added catalog key.
+fn catalog_new_model_profiles(db : sql_db::Db, data : String, added_keys : Array[String]) -> Array[(String, base_codec::Json)] {
+  if added_keys.length() == 0 { return [] }
+  let models = match read_saved_catalog_models(data) { Some(m) => m; None => return [] }
+  let makers : Map[String, Bool] = Map::new()
+  for k in added_keys {
+    let m = catalog_model_maker(models, k)
+    if m != "" { makers.set(m, true) }
+  }
+  if makers.length() == 0 { return [] }
+  let cfg = match station_sys::read_file_strict(data + "/config.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => j; Err(_) => base_codec::json_null() }
+    Err(_) => base_codec::json_null()
+  }
+  let statuses = statuses_kept(db)
+  let out : Array[(String, base_codec::Json)] = []
+  for p in values(prop(cfg, "profiles")) {
+    let id = field(p, "id")
+    if id == "" || prop(p, "enabled") is Bool(false) { continue }
+    let check = match statuses.get(id) { Some((chk, _)) => chk; None => base_codec::json_null() }
+    let mut matched = false
+    for m in string_items(prop(check, "models")) {
+      let mk = catalog_model_maker(models, m)
+      if mk != "" && makers.contains(mk) {
+        matched = true
+        break
+      }
+    }
+    if matched { out.push((id, p)) }
+  }
+  out
+}
+
+fn encode_uri_component(s : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let bs = s.to_bytes()
+  let sb = StringBuilder()
+  for i in 0..<bs.length() {
+    let b = bs[i].to_int() & 255
+    let unreserved =
+    (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41
+    if unreserved {
+      sb.write_byte(b as Byte)
+    } else {
+      sb.write_byte(37 as Byte)
+      sb.write_byte((hex.code_unit_at((b >> 4) & 15)) as Byte)
+      sb.write_byte((hex.code_unit_at(b & 15)) as Byte)
+    }
+  }
+  sb.to_string()
+}
+
+fn read_saved_catalog_etag(data : String) -> String {
+  match station_sys::read_file_strict(data + "/model-catalog.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(j) => station_common::json_str_field(j, "etag").unwrap_or("")
+      Err(_) => ""
+    }
+    Err(_) => ""
+  }
+}
+
+fn cloud_origin_from_disk(data : String) -> String {
+  match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(j) => {
+        let mut o = field(j, "origin").trim()
+        while o.ends_with("/") { o = o.slice(0, o.length() - 1) }
+        o
+      }
+      Err(_) => ""
+    }
+    Err(_) => ""
+  }
+}
+
+fn fetch_model_catalog_with_get(
+  data : String,
+  last_etag : String,
+  want_etag : Option[String],
+  http_get : (String, Array[(String, String)], Int) -> Result[(Int, String, String), String],
+  on_new_models : Option[(Array[String]) -> Unit] = None,
+  on_repriced : Option[(Array[String]) -> Unit] = None,
+) -> String {
+  match want_etag {
+    Some(v) if v != "" && v == last_etag => return last_etag
+    _ => ()
+  }
+  let origin = cloud_origin_from_disk(data)
+  if origin == "" { return last_etag }
+  let url = match want_etag {
+    Some(v) if v != "" => origin + "/v1/models?v=" + encode_uri_component(v)
+    _ => origin + "/v1/models"
+  }
+  let headers : Array[(String, String)] = [("user-agent", "stillfail-station")]
+  if last_etag != "" {
+    headers.push(("if-none-match", last_etag))
+  }
+  let (st, body, etag) = match http_get(url, headers, 8000) {
+    Ok(r) => r
+    Err(_) => return last_etag
+  }
+  // 304 Not Modified or non-200 keeps last_etag.
+  if st != 200 || body == "" { return last_etag }
+  if etag != "" && etag == last_etag { return last_etag }
+  match base_codec::json_parse(body) {
+    Ok(j) => {
+      let before_set : Map[String, Bool] = Map::new()
+      match read_saved_catalog_models(data) {
+        Some(prev) => { for k in catalog_model_keys(prev) { before_set.set(k, true) } }
+        None => ()
+      }
+      let models = base_codec::json_get(j, "models").unwrap_or(base_codec::json_obj([]))
+      let added : Array[String] = []
+      if before_set.length() > 0 {
+        for k in catalog_model_keys(models) {
+          if !before_set.contains(k) { added.push(k) }
+        }
+      }
+      let cat = base_codec::json_obj([
+        ("etag", base_codec::json_str(etag)),
+        ("models", models),
+      ])
+      if station_sys::write_file_atomic(data + "/model-catalog.json", (base_codec::json_stringify(cat) + "\n").to_bytes()) {
+        let repriced = reprice_unpriced_sessions(data)
+        if repriced.length() > 0 {
+          match on_repriced { Some(cb) => cb(repriced); None => () }
+        }
+        if added.length() > 0 {
+          match on_new_models { Some(cb) => cb(added); None => () }
+        }
+        return etag
+      }
+    }
+    Err(_) => ()
+  }
+  last_etag
+}
+
+fn fetch_model_catalog_once(
+  w : World,
+  data : String,
+  last_etag : String,
+  stop : host_runtime::CancelToken,
+  want_etag : Option[String] = None,
+  on_new_models : Option[(Array[String]) -> Unit] = None,
+  on_repriced : Option[(Array[String]) -> Unit] = None,
+) -> String {
+  fetch_model_catalog_with_get(
+    data,
+    last_etag,
+    want_etag,
+    fn(url : String, headers : Array[(String, String)], ms : Int) -> Result[(Int, String, String), String] {
+      host_connects::http_request_cancel(w, stop, "GET", url, headers, "", ms)
+    },
+    on_new_models=on_new_models,
+    on_repriced=on_repriced,
+  )
+}

@@ -1,6 +1,7 @@
 // What the agents spent (usage.rs `price`, `cost`): a model's key and prices, and a session's spending now, as its live
 // view and the context it is told show it. The usage page's reads (GET /usage, admin/views.rs `usage`) are the reader's
 // reader's; the TypeScript that answered them is the tests' (test/reference/usage.ts).
+import { AGY_CACHE_MS } from "../../../client/core-ts/src/cache-policy.ts";
 import { type UsageGroup } from "./store.ts";
 import { facts } from "../accounts/catalog.ts";
 import type { ContextCall } from "../store/usage.ts";
@@ -8,9 +9,12 @@ import { key as modelKey, splitAgyTier } from "../../../client/core-ts/src/shape
 
 // ── prices (usage.rs) ──
 
-/// A model's API prices, in dollars per million tokens. Writing to the cache costs 1.25× input for five minutes, 2× for
-/// an hour; fast mode doubles all of it.
-type Price = { input: number; output: number; cacheRead: number };
+/// A model's API prices, in dollars per million tokens. Writing to the cache costs what the catalog says (`cacheWrite`),
+/// else 1.25× input for five minutes; 2× input for an hour; fast mode doubles all of it.
+export type Price = { input: number; output: number; cacheRead: number; cacheWrite?: number };
+
+/// What a token written to the cache for five minutes costs (dollars per million).
+export const cacheWritePrice = (p: Price): number => p.cacheWrite ?? p.input * 1.25;
 
 /// Standard short-context API list prices, for a model the model catalog (accounts/catalog.ts) has no price for, or
 /// before it has said anything. Longer names first.
@@ -46,7 +50,10 @@ export { modelKey, splitAgyTier };
 /// in either.
 export function price(model: string): Price | null {
   const told = facts(model)?.cost;
-  if (told !== undefined) return { input: told.input, output: told.output, cacheRead: told.cacheRead ?? told.input };
+  if (told !== undefined) {
+    return { input: told.input, output: told.output, cacheRead: told.cacheRead ?? told.input,
+      ...(told.cacheWrite !== undefined && told.cacheWrite >= 0 ? { cacheWrite: told.cacheWrite } : {}) };
+  }
   const name = modelKey(model);
   const listed = (candidate: string) =>
     PRICES.find(([prefix]) => candidate === prefix || (candidate.startsWith(prefix) && candidate.slice(prefix.length).startsWith("[")))?.[1] ?? null;
@@ -63,7 +70,7 @@ export function cost(g: UsageGroup): number | null {
   if (g.model === null) return null;
   const p = price(g.model);
   if (p === null) return null;
-  const tokens = g.input * p.input + g.cacheWrite * p.input * 1.25 + g.cacheWriteLong * p.input * 2.0 + g.cacheRead * p.cacheRead + g.output * p.output;
+  const tokens = g.input * p.input + g.cacheWrite * cacheWritePrice(p) + g.cacheWriteLong * p.input * 2.0 + g.cacheRead * p.cacheRead + g.output * p.output;
   return (tokens / 1e6) * (g.fast ? 2.0 : 1.0);
 }
 
@@ -107,6 +114,8 @@ type SessionCalls = {
   conversationSince(session: string): number | null;
   savedCompactContext?(session: string): { model: string | null; contextWindow: number | null; lastCallAt: number;
     contextTokens?: number; cacheMs?: number; rereadCost?: number } | null;
+  /// The session's row, for the runtime it runs on now (store.ts `getSession`).
+  getSession?(session: string): { runtime: string } | null | undefined;
 };
 
 /// How long a prompt cache keeps what was written to it: five minutes, or an hour where it was asked to.
@@ -131,12 +140,28 @@ export function usageNow(s: SessionCalls, key: string): SessionUsage | null {
     if (last.context !== null) out.contextTokens = last.context;
     out.lastCallAt = last.at;
     // A read keeps it for as long again as it was written for: as the latest write asked.
-    const wrote = calls.findLast((c) => c.cacheWrite + c.cacheWriteLong > 0);
+    let wrote: ContextCall | undefined;
+    for (let i = calls.length - 1; i >= 0; i--) {
+      const c = calls[i]!;
+      // Older compact tails did not record runtime. A call can still vouch for its own write.
+      if (c !== last && (last.runtime === undefined || c.runtime !== last.runtime || c.model !== last.model || c.profile !== last.profile)) break;
+      if (c.cacheWrite + c.cacheWriteLong > 0) {
+        wrote = c;
+        break;
+      }
+    }
     if (wrote !== undefined) {
       const long = wrote.cacheWriteLong > 0;
       out.cacheMs = long ? CACHE_LONG_MS : CACHE_SHORT_MS;
       const p = last.model === null ? null : price(last.model);
-      if (p !== null && last.context !== null) out.rereadCost = ((last.context * p.input * (long ? 2.0 : 1.25)) / 1e6) * (last.fast ? 2.0 : 1.0);
+      if (p !== null && last.context !== null) out.rereadCost = ((last.context * (long ? p.input * 2.0 : cacheWritePrice(p))) / 1e6) * (last.fast ? 2.0 : 1.0);
+    }
+    if (wrote === undefined && last.runtime === "agy" && s.getSession?.(key)?.runtime === last.runtime) {
+      // Read again at the input's own price: Gemini writes no cache of its own to pay for.
+      out.cacheMs = AGY_CACHE_MS;
+      const p = last.model === null ? null : price(last.model);
+      if (p !== null && last.context !== null) out.rereadCost = ((last.context * p.input) / 1e6) * (last.fast ? 2.0 : 1.0);
+      else delete out.rereadCost;
     }
   }
   const saved = s.savedCompactContext?.(key) ?? null;

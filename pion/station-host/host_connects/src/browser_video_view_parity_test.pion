@@ -1,0 +1,478 @@
+// Parity tests for `station/test/browser-video-encode.test.ts` and `station/test/browser-view.test.ts`:
+// 1. Helper `frames.encode` protocol (`read_helper_picture` + `DesktopFrames`): config, IDR/P,
+//    static keyframe, resize (new avcC + IDR), chunked multi-read socket framing (2B/3B/8KB),
+//    zero-length unknown control messages (kind 99), and trailing packed frames.
+// 2. `H264FrameQueue`: MAX_QUEUED_FRAMES (4) latency bound, orphan P-frame drop, keyframe request,
+//    preserved config carry-over to recovery IDR, incoming-IDR truncation without extra ask, close.
+// 3. `browser_screencast_base`, `BrowserJpegQuality` (5s sustained congestion -> 72, 8s cooldown -> 82,
+//    smooth pacing min_interval_ms), and `chrome_capture_frames` H.264 vs JPEG fallback quality/rate.
+
+import "base_codec"
+import "host_runtime"
+
+fn bvv_packet(kind : Int, payload : Bytes) -> Bytes {
+  let n = payload.length()
+  let out = Bytes::new(5 + n)
+  out[0] = kind.to_byte()
+  out[1] = (n >> 24).to_byte()
+  out[2] = ((n >> 16) & 255).to_byte()
+  out[3] = ((n >> 8) & 255).to_byte()
+  out[4] = (n & 255).to_byte()
+  for i in 0..<n { out[5 + i] = payload[i] }
+  out
+}
+
+fn bvv_video_payload(key : Bool, ts : Int64, nal : Bytes) -> Bytes {
+  let out = Bytes::new(9 + nal.length())
+  out[0] = (if key { 1 } else { 0 }).to_byte()
+  let hi = (ts >> 32).to_int()
+  let lo = (ts & 4294967295L).to_int()
+  out[1] = ((hi >> 24) & 255).to_byte()
+  out[2] = ((hi >> 16) & 255).to_byte()
+  out[3] = ((hi >> 8) & 255).to_byte()
+  out[4] = (hi & 255).to_byte()
+  out[5] = ((lo >> 24) & 255).to_byte()
+  out[6] = ((lo >> 16) & 255).to_byte()
+  out[7] = ((lo >> 8) & 255).to_byte()
+  out[8] = (lo & 255).to_byte()
+  for i in 0..<nal.length() { out[9 + i] = nal[i] }
+  out
+}
+
+fn bvv_concat(parts : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for p in parts { total += p.length() }
+  let out = Bytes::new(total)
+  let mut pos = 0
+  for p in parts {
+    for i in 0..<p.length() { out[pos] = p[i]; pos += 1 }
+  }
+  out
+}
+
+fn bvv_frames_with_chunks(chunks : Array[Bytes]) -> DesktopFrames {
+  let mut idx = 0
+  DesktopFrames::{
+    wire: Helper,
+    read: fn(_ms : Int) -> Result[Option[Bytes], String] {
+      if idx >= chunks.length() { return Ok(Some(Bytes::new(0))) }
+      let c = chunks[idx]
+      idx += 1
+      Ok(Some(c))
+    },
+    write: fn(_s : String) -> Result[Unit, String] { Ok(()) },
+    stop: host_runtime::CancelToken::new(),
+    options: desktop_video_options(base_codec::json_obj([("codecs", base_codec::json_arr([base_codec::json_str("h264"), base_codec::json_str("jpeg")]))])),
+    header: Bytes::new(5),
+    buffer: Bytes::new(0),
+    at: 0,
+    pending: None,
+    filled: 0,
+    codec: "h264",
+    config: "",
+    width: 0,
+    height: 0,
+    started: false,
+    asked: false,
+    closed: false,
+    released: false,
+    last_jpeg: Bytes::new(0),
+    last_ts: 0L,
+    lang: station_ops::Lang::En,
+    audio: None,
+    clipboard: None,
+    cursor: DesktopCursor::new(false, false),
+    mic: None,
+    linux_mic: None,
+    pointer_lock: false,
+    viewport: DesktopViewport::new(),
+    pads: None,
+    linux_keys: Map::new(),
+    x11_releaser: None,
+    on_close: None,
+  }
+}
+
+fn bvv_fake_jpeg(width : Int, height : Int) -> Bytes {
+  let b = Bytes::new(20)
+  // SOI
+  b[0] = (0xff).to_byte(); b[1] = (0xd8).to_byte()
+  // SOF0 marker (0xff 0xc0), length 11, precision 8, height, width, 1 component
+  b[2] = (0xff).to_byte(); b[3] = (0xc0).to_byte()
+  b[4] = (0).to_byte(); b[5] = (11).to_byte()
+  b[6] = (8).to_byte()
+  b[7] = ((height >> 8) & 255).to_byte(); b[8] = (height & 255).to_byte()
+  b[9] = ((width >> 8) & 255).to_byte(); b[10] = (width & 255).to_byte()
+  b[11] = (1).to_byte(); b[12] = (1).to_byte(); b[13] = (0x11).to_byte(); b[14] = (0).to_byte()
+  // EOI
+  b[15] = (0xff).to_byte(); b[16] = (0xd9).to_byte()
+  b
+}
+
+test "parity(browser-video-encode): DesktopFrames + read_helper_picture handles chunked reads, empty control, resize, and trailing packed frames" {
+  let avcc1 = Bytes::new(11)
+  avcc1[0] = (1).to_byte(); avcc1[1] = (0x64).to_byte(); avcc1[2] = (0).to_byte(); avcc1[3] = (0x28).to_byte()
+  let avcc2 = Bytes::new(11)
+  avcc2[0] = (1).to_byte(); avcc2[1] = (0x64).to_byte(); avcc2[2] = (0).to_byte(); avcc2[3] = (0x2a).to_byte()
+  let cfg1 = base_codec::json_stringify(base_codec::json_obj([
+    ("codec", base_codec::json_str("h264")),
+    ("width", base_codec::json_int(1280)),
+    ("height", base_codec::json_int(720)),
+    ("avcc", base_codec::json_str(base_codec::base64_encode(avcc1))),
+  ])).to_bytes()
+  let cfg2 = base_codec::json_stringify(base_codec::json_obj([
+    ("codec", base_codec::json_str("h264")),
+    ("width", base_codec::json_int(1920)),
+    ("height", base_codec::json_int(1080)),
+    ("avcc", base_codec::json_str(base_codec::base64_encode(avcc2))),
+  ])).to_bytes()
+
+  // Build 40KB IDR + zero-length unknown kind=99 control + trailing P-frame + resize config + IDR.
+  let nal_big = Bytes::new(40000)
+  for i in 0..<40000 { nal_big[i] = (i & 255).to_byte() }
+  let tail_nal = Bytes::new(3)
+  tail_nal[0] = (7).to_byte(); tail_nal[1] = (8).to_byte(); tail_nal[2] = (9).to_byte()
+  let resize_nal = Bytes::new(4)
+  resize_nal[0] = (0x55).to_byte(); resize_nal[1] = (0x66).to_byte(); resize_nal[2] = (0x77).to_byte(); resize_nal[3] = (0x88).to_byte()
+
+  let wire = bvv_concat([
+    bvv_packet(2, cfg1),
+    bvv_packet(3, bvv_video_payload(true, 10000L, nal_big)),
+    bvv_packet(99, Bytes::new(0)),
+    bvv_packet(3, bvv_video_payload(false, 43000L, tail_nal)),
+    bvv_packet(2, cfg2),
+    bvv_packet(3, bvv_video_payload(true, 67000L, resize_nal)),
+  ])
+
+  // Split wire into 2B + 3B + 8192B chunks (mirrors browser-video-encode.test.ts:459-461).
+  let chunks : Array[Bytes] = [wire.slice(0, 2), wire.slice(2, 5)]
+  let mut at = 5
+  while at < wire.length() {
+    let end = if at + 8192 < wire.length() { at + 8192 } else { wire.length() }
+    chunks.push(wire.slice(at, end))
+    at = end
+  }
+
+  let frames = bvv_frames_with_chunks(chunks)
+  let f1 = match read_helper_picture(frames, 10000L) { Ok(v) => v; Err(e) => panic("f1: " + e) }
+  debug_assert(f1.config.contains("\"width\":1280") && f1.config.contains("\"height\":720"), "f1 config 1280x720")
+  let p1 = f1.payload.to_bytes()
+  debug_assert(p1[0].to_int() == 1 && p1.length() == 9 + 40000, "f1 IDR 40KB payload")
+  debug_assert(p1.slice(9, p1.length()) == nal_big, "f1 40KB NAL exact match")
+
+  // Zero-length kind=99 control frame is skipped cleanly; trailing P-frame arrives.
+  let f2 = match read_helper_picture(frames, 43000L) { Ok(v) => v; Err(e) => panic("f2: " + e) }
+  let p2 = f2.payload.to_bytes()
+  debug_assert(p2[0].to_int() == 0 && p2.slice(9, p2.length()) == tail_nal, "f2 P-frame trailing match")
+
+  // Resize updates config to 1920x1080 and emits new IDR.
+  let f3 = match read_helper_picture(frames, 67000L) { Ok(v) => v; Err(e) => panic("f3: " + e) }
+  debug_assert(f3.config.contains("\"width\":1920") && f3.config.contains("\"height\":1080"), "f3 resized config 1920x1080")
+  debug_assert(f3.payload.to_bytes()[0].to_int() == 1, "f3 resize IDR")
+}
+
+test "parity(browser-video-encode): H264FrameQueue bounds to 4, drops orphan P-frames, preserves config, truncates to newer IDR" {
+  debug_assert(MAX_QUEUED_FRAMES == 4, "MAX_QUEUED_FRAMES == 4")
+  let cfg = "{\"codec\":\"h264\",\"width\":1280,\"height\":720}"
+  let mut keyframe_asks = 0
+  let q = H264FrameQueue::new(fn() { keyframe_asks += 1 })
+
+  q.push(H264QueuedFrame::{ config: cfg, key: true, ts: 1L, data: "a".to_bytes() })
+  q.push(H264QueuedFrame::{ config: "", key: false, ts: 2L, data: "b".to_bytes() })
+  q.push(H264QueuedFrame::{ config: "", key: false, ts: 3L, data: "c".to_bytes() })
+  q.push(H264QueuedFrame::{ config: "", key: false, ts: 4L, data: "d".to_bytes() })
+  debug_assert(keyframe_asks == 0, "no keyframe ask within bound")
+
+  // Overflow with P-frame -> clears queue, asks keyframe once, drops orphan P-frame, preserves config onto recovery IDR.
+  q.push(H264QueuedFrame::{ config: "", key: false, ts: 5L, data: "e".to_bytes() })
+  debug_assert(keyframe_asks == 1, "overflow P-frame asks keyframe")
+  q.push(H264QueuedFrame::{ config: "", key: false, ts: 6L, data: "f".to_bytes() })
+  debug_assert(q.next().is_none(), "orphan P-frame dropped")
+
+  q.push(H264QueuedFrame::{ config: "", key: true, ts: 7L, data: "g".to_bytes() })
+  match q.next() {
+    Some(rec) => debug_assert(rec.key && rec.ts == 7L && rec.config == cfg, "recovery IDR carries preserved config")
+    None => panic("expected recovery IDR")
+  }
+
+  // Overflow with incoming IDR -> truncates without extra keyframe ask.
+  q.push(H264QueuedFrame::{ config: "", key: true, ts: 10L, data: "1".to_bytes() })
+  q.push(H264QueuedFrame::{ config: "", key: false, ts: 11L, data: "2".to_bytes() })
+  q.push(H264QueuedFrame::{ config: "", key: false, ts: 12L, data: "3".to_bytes() })
+  q.push(H264QueuedFrame::{ config: "", key: false, ts: 13L, data: "4".to_bytes() })
+  q.push(H264QueuedFrame::{ config: "", key: true, ts: 14L, data: "5".to_bytes() })
+  debug_assert(keyframe_asks == 1, "incoming IDR overflow asks no extra keyframe")
+  match q.next() {
+    Some(idr) => debug_assert(idr.key && idr.ts == 14L && idr.config == cfg, "latest IDR kept")
+    None => panic("expected latest IDR")
+  }
+  q.close()
+  debug_assert(q.next().is_none(), "closed queue yields None")
+
+  // Production wrapper `wrap_browser_h264_queue` (used by `browser_h264`):
+  // on forced keyframe, drops stale orphan P-frames and carries preserved config onto recovery IDR.
+  let mut wrap_key_asks = 0
+  let mut step = 0
+  let idr1 = bvv_video_payload(true, 1L, "e".to_bytes()).to_string()
+  let p_stale = bvv_video_payload(false, 2L, "p".to_bytes()).to_string()
+  let idr2 = bvv_video_payload(true, 3L, "r".to_bytes()).to_string()
+  let raw_cap = ScreenCapture::{
+    next: fn(_first : Bool, _force : Bool) -> Result[Option[ScreenVideo], String] {
+      step += 1
+      if step == 1 { Ok(Some(ScreenVideo::{ config: cfg, payload: idr1 })) }
+      else if step == 2 || step == 3 { Ok(Some(ScreenVideo::{ config: "", payload: p_stale })) }
+      else if step == 4 { Ok(Some(ScreenVideo::{ config: "", payload: idr2 })) }
+      else { Ok(None) }
+    },
+    input: fn(_a, _b, _c) { Ok(()) },
+    volume: None,
+    desktop: None,
+    browser_clip: None,
+    browser_mic: None,
+    browser_login: None,
+    browser_passkeys: None,
+    rate: None,
+    screen: "browser:wrap",
+    title: "wrap",
+    address: "https://example.com",
+    owner: "",
+    farview: false,
+  }
+  let wrapped = wrap_browser_h264_queue(raw_cap, fn() { wrap_key_asks += 1 })
+  match (wrapped.next)(true, false) {
+    Ok(Some(f)) => debug_assert(f.config == cfg && f.payload == idr1, "wrapped emits initial IDR")
+    _ => panic("expected initial IDR from wrap_browser_h264_queue")
+  }
+  match (wrapped.next)(false, true) {
+    Ok(Some(f)) => debug_assert(f.config == cfg && f.payload == idr2 && wrap_key_asks == 1 && step == 4, "wrapped drops stale P-frames and attaches preserved config to recovery IDR")
+    _ => panic("expected recovery IDR from wrap_browser_h264_queue")
+  }
+}
+
+test "parity(browser-view): screencast_base, BrowserJpegQuality 5s congestion / 8s cooldown, and chrome_capture_frames H.264 vs JPEG" {
+  // 1) screencastBase bounds & quality
+  let h264_auto = browser_screencast_base(3840, 2160, true)
+  debug_assert(h264_auto.max_width == 2560 && h264_auto.max_height == 1600 && h264_auto.quality == 88, "H.264 auto base")
+  let jpeg_auto = browser_screencast_base(3840, 2160, false)
+  debug_assert(jpeg_auto.max_width == 1280 && jpeg_auto.max_height == 900 && jpeg_auto.quality == 82, "JPEG auto base")
+
+  // 2) BrowserJpegQuality: <5s congestion does NOT step down; >=5s steps down once to 72; <8s cooldown does NOT flap; >=8s restores 82.
+  let jq = BrowserJpegQuality::new(JPEG_BASE_QUALITY)
+  let mut now = 10000L
+  debug_assert(!jq.rate(300000, now) && jq.quality == 82 && jq.min_interval_ms == 125L, "t=0 brief congestion keeps 82, 125ms interval")
+  now += 2000L
+  debug_assert(!jq.rate(300000, now) && jq.quality == 82, "t=2s still 82")
+  now += 2500L
+  debug_assert(!jq.rate(300000, now) && jq.quality == 82, "t=4.5s still 82")
+  now += 500L
+  debug_assert(jq.rate(300000, now) && jq.quality == 72, "t=5s steps down gently to 72")
+  now += 4000L
+  debug_assert(!jq.rate(2000000, now) && jq.quality == 72 && jq.min_interval_ms == 0L, "t=9s (<8s cooldown) does not flap")
+  now += 4000L
+  debug_assert(jq.rate(2000000, now) && jq.quality == 82, "t=13s (>=8s cooldown) restores 82")
+
+  // 3) chrome_capture_frames uses quality=88 and rate=None in H.264 mode, quality=82 and rate=Some in JPEG mode.
+  let jpg_b64 = base_codec::base64_encode(bvv_fake_jpeg(640, 480))
+  let captured_qualities : Array[Int] = []
+  let req = fn(method : String, params : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+    if method == "Page.getLayoutMetrics" {
+      return Ok(base_codec::json_obj([("cssVisualViewport", base_codec::json_obj([("clientWidth", base_codec::json_int(1280)), ("clientHeight", base_codec::json_int(900)), ("pageX", base_codec::json_int(0)), ("pageY", base_codec::json_int(0))]))]))
+    }
+    if method == "Runtime.evaluate" {
+      return Ok(base_codec::json_obj([("result", base_codec::json_obj([("value", base_codec::json_int(1))]))]))
+    }
+    if method == "Page.captureScreenshot" {
+      for kv in params {
+        if kv.0 == "quality" {
+          if let Num(n, _) = kv.1 { captured_qualities.push(n.to_int()) }
+        }
+      }
+      return Ok(base_codec::json_obj([("data", base_codec::json_str(jpg_b64))]))
+    }
+    Ok(base_codec::json_obj([]))
+  }
+  let src = BrowserViewOpen::{ ws: "", stop: host_runtime::CancelToken::new(), target: "T", title: "T", url: "https://example.com", owner: "", login_workspace: None, passkeys: None, frame_port: 0 }
+  let clip = chrome_clipboard(BrowserClipboard::new(), req)
+  let mic = chrome_mic_port(ChromeScreenMic::new("0000"), req, fn(_m, _p) { 1 })
+  let login = chrome_screen_login(ChromeScreenLogin::new(), req)
+  let pk = chrome_screen_passkeys(ChromeScreenPasskeys::new("0000"), false, fn(_r) { false }, req)
+  let doc = base_codec::json_obj([("maxWidth", base_codec::json_int(2560)), ("maxHeight", base_codec::json_int(1600))])
+  let mut h264_rate_none = false
+  debug_assert(chrome_capture_frames(req, src, "browser:T", doc, None, true, clip, mic, login, pk, fn(cap : ScreenCapture) -> Result[Unit, String] {
+    h264_rate_none = cap.rate.is_none()
+    let _ = (cap.next)(true, false)?
+    Ok(())
+  }).is_ok(), "chrome_capture_frames H.264 ok")
+  let mut jpeg_rate_some = false
+  debug_assert(chrome_capture_frames(req, src, "browser:T", doc, None, false, clip, mic, login, pk, fn(cap : ScreenCapture) -> Result[Unit, String] {
+    jpeg_rate_some = cap.rate.is_some()
+    let _ = (cap.next)(true, false)?
+    Ok(())
+  }).is_ok(), "chrome_capture_frames JPEG ok")
+  debug_assert(h264_rate_none && jpeg_rate_some, "H.264 leaves rate to encoder; JPEG binds quality rate")
+  debug_assert(captured_qualities.length() == 2 && captured_qualities[0] == 88 && captured_qualities[1] == 82, "H.264 quality=88, JPEG quality=82")
+
+  // 4) peek / original docs skip JPEG quality adaptation (rate == None).
+  let mut peek_rate_none = false
+  let mut orig_rate_none = false
+  let peek_doc = base_codec::json_obj([("peek", base_codec::json_bool(true))])
+  let orig_doc = base_codec::json_obj([("quality", base_codec::json_str("original"))])
+  debug_assert(chrome_capture_frames(req, src, "browser:T", peek_doc, None, false, clip, mic, login, pk, fn(cap : ScreenCapture) -> Result[Unit, String] {
+    peek_rate_none = cap.rate.is_none()
+    Ok(())
+  }).is_ok(), "peek ok")
+  debug_assert(chrome_capture_frames(req, src, "browser:T", orig_doc, None, false, clip, mic, login, pk, fn(cap : ScreenCapture) -> Result[Unit, String] {
+    orig_rate_none = cap.rate.is_none()
+    Ok(())
+  }).is_ok(), "original ok")
+  debug_assert(peek_rate_none && orig_rate_none, "peek and original skip JPEG rate adaptation")
+}
+
+test "parity(browser-view): ScreenViews browser_fit tokens survive overlapping reopens and clear on desktop switch; chrome_screen_input sends hover move before down" {
+  // 1) Fit slot overlap & desktop switch semantics (mirrors TabView FitSlot test)
+  let views = ScreenViews::new()
+  let t1 = views.claim_browser_fit("T1")
+  let t2 = views.claim_browser_fit("T1")
+  debug_assert(t2 > t1, "monotonic fit tokens")
+  debug_assert(!views.release_browser_fit("T1", t1), "stale view close must not clear newer orientation fit")
+  debug_assert(views.clear_browser_fit("T1"), "desktop switch clears active fit")
+  debug_assert(!views.release_browser_fit("T1", t2), "old view close does not double-clear after desktop switch")
+  debug_assert(!views.clear_browser_fit("T1"), "no active fit left to clear")
+
+  // 2) chrome_screen_input dispatches synthetic hover mouseMoved(button=none, buttons=0) before mousePressed on direct-touch down,
+  //    and skips duplicate hover move when pointer is already at that coordinate.
+  let events : Array[(String, Double, Double, String, Int)] = []
+  let req = fn(method : String, params : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+    if method == "Input.dispatchMouseEvent" {
+      let obj = base_codec::json_obj(params)
+      events.push((
+        tab_string(obj, "type"),
+        member_num(obj, "x").unwrap_or(-1.0),
+        member_num(obj, "y").unwrap_or(-1.0),
+        tab_string(obj, "button"),
+        station_common::json_int_field(obj, "buttons").unwrap_or(-1),
+      ))
+    }
+    Ok(base_codec::json_obj([]))
+  }
+  let p0 = match chrome_screen_input(req, base_codec::json_obj([
+    ("t", base_codec::json_str("pointer")), ("kind", base_codec::json_str("down")),
+    ("x", base_codec::json_num(0.2)), ("y", base_codec::json_num(0.4)),
+    ("button", base_codec::json_int(0)), ("buttons", base_codec::json_int(1)),
+  ]), 1000, 500, None) { Ok(p) => p; Err(e) => panic(e) }
+  let p1 = match chrome_screen_input(req, base_codec::json_obj([
+    ("t", base_codec::json_str("pointer")), ("kind", base_codec::json_str("move")),
+    ("x", base_codec::json_num(0.6)), ("y", base_codec::json_num(0.4)),
+    ("button", base_codec::json_int(0)), ("buttons", base_codec::json_int(1)),
+  ]), 1000, 500, p0) { Ok(p) => p; Err(e) => panic(e) }
+  let p2 = match chrome_screen_input(req, base_codec::json_obj([
+    ("t", base_codec::json_str("pointer")), ("kind", base_codec::json_str("up")),
+    ("x", base_codec::json_num(0.6)), ("y", base_codec::json_num(0.4)),
+    ("button", base_codec::json_int(0)), ("buttons", base_codec::json_int(0)),
+  ]), 1000, 500, p1) { Ok(p) => p; Err(e) => panic(e) }
+  let p3 = match chrome_screen_input(req, base_codec::json_obj([
+    ("t", base_codec::json_str("pointer")), ("kind", base_codec::json_str("move")),
+    ("x", base_codec::json_num(0.3)), ("y", base_codec::json_num(0.5)),
+    ("button", base_codec::json_int(-1)), ("buttons", base_codec::json_int(0)),
+  ]), 1000, 500, p2) { Ok(p) => p; Err(e) => panic(e) }
+  let _ = match chrome_screen_input(req, base_codec::json_obj([
+    ("t", base_codec::json_str("pointer")), ("kind", base_codec::json_str("down")),
+    ("x", base_codec::json_num(0.3)), ("y", base_codec::json_num(0.5)),
+    ("button", base_codec::json_int(0)), ("buttons", base_codec::json_int(1)),
+  ]), 1000, 500, p3) { Ok(p) => p; Err(e) => panic(e) }
+  debug_assert(events.length() == 6, "expected 6 mouse events, got " + events.length().to_string())
+  debug_assert(events[0] == ("mouseMoved", 200.0, 200.0, "none", 0), "synthetic hover before down")
+  debug_assert(events[1] == ("mousePressed", 200.0, 200.0, "left", 1), "down")
+  debug_assert(events[2] == ("mouseMoved", 600.0, 200.0, "left", 1), "drag move")
+  debug_assert(events[3] == ("mouseReleased", 600.0, 200.0, "left", 0), "up with buttons=0")
+  debug_assert(events[4] == ("mouseMoved", 300.0, 250.0, "none", 0), "explicit hover move")
+  debug_assert(events[5] == ("mousePressed", 300.0, 250.0, "left", 1), "down at same coords skips duplicate hover")
+}
+
+test "parity(browser): screencast_base quality/fit matrix, TabView.rate JPEG fallback constraints, and Target.targetCrashed filtering" {
+  // 1) screencast_base matrix (station/test/browser.test.ts:1548-1565)
+  let def_j = browser_screencast_base(2560, 1800, false)
+  debug_assert(def_j.max_width == 1280 && def_j.max_height == 900 && def_j.quality == 82, "default JPEG cap")
+  let smooth_j = browser_screencast_base(2560, 1800, false, quality="smooth")
+  debug_assert(smooth_j.max_width == 960 && smooth_j.max_height == 675 && smooth_j.quality == 70, "smooth JPEG cap")
+  for q in ["hd", "qhd", "original"] {
+    let b = browser_screencast_base(2560, 1440, false, quality=q)
+    debug_assert(b.max_width == 2560 && b.max_height == 1440 && b.quality == 82, q + " opens up bounds")
+  }
+  let phone = Some(BrowserViewFit::{ width: 390, height: 844, scale: 3.0 })
+  let fit_def = browser_screencast_base(2560, 1800, false, fit=phone)
+  debug_assert(fit_def.max_width == 780 && fit_def.max_height == 1688 && fit_def.quality == 82, "phone fit caps scale at 2x")
+  let fit_smooth = browser_screencast_base(2560, 1800, false, quality="smooth", fit=phone)
+  debug_assert(fit_smooth.max_width == 780 && fit_smooth.max_height == 1688 && fit_smooth.quality == 70, "phone fit smooth quality=70")
+  let h264_smooth = browser_screencast_base(2560, 1800, true, quality="smooth")
+  debug_assert(h264_smooth.max_width == 1280 && h264_smooth.max_height == 900 && h264_smooth.quality == 88, "H.264 smooth cap")
+
+  // 2) TabView.rate constraints for original, peek, qhd, and closed view (browser.test.ts:1567-1631)
+  let jpg_b64 = base_codec::base64_encode(bvv_fake_jpeg(640, 480))
+  let captured_q : Array[Int] = []
+  let req = fn(method : String, params : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+    if method == "Page.getLayoutMetrics" {
+      return Ok(base_codec::json_obj([("cssVisualViewport", base_codec::json_obj([("clientWidth", base_codec::json_int(1280)), ("clientHeight", base_codec::json_int(900)), ("pageX", base_codec::json_int(0)), ("pageY", base_codec::json_int(0))]))]))
+    }
+    if method == "Runtime.evaluate" {
+      return Ok(base_codec::json_obj([("result", base_codec::json_obj([("value", base_codec::json_int(1))]))]))
+    }
+    if method == "Page.captureScreenshot" {
+      for kv in params {
+        if kv.0 == "quality" {
+          if let Num(n, _) = kv.1 { captured_q.push(n.to_int()) }
+        }
+      }
+      return Ok(base_codec::json_obj([("data", base_codec::json_str(jpg_b64))]))
+    }
+    Ok(base_codec::json_obj([]))
+  }
+  let src = BrowserViewOpen::{ ws: "", stop: host_runtime::CancelToken::new(), target: "T", title: "T", url: "https://example.com", owner: "", login_workspace: None, passkeys: None, frame_port: 0 }
+  let clip = chrome_clipboard(BrowserClipboard::new(), req)
+  let mic = chrome_mic_port(ChromeScreenMic::new("0000"), req, fn(_m, _p) { 1 })
+  let login = chrome_screen_login(ChromeScreenLogin::new(), req)
+  let pk = chrome_screen_passkeys(ChromeScreenPasskeys::new("0000"), false, fn(_r) { false }, req)
+
+  let smooth_doc = base_codec::json_obj([("maxWidth", base_codec::json_int(2560)), ("maxHeight", base_codec::json_int(1800)), ("quality", base_codec::json_str("smooth"))])
+  let qhd_doc = base_codec::json_obj([("maxWidth", base_codec::json_int(2560)), ("maxHeight", base_codec::json_int(1440)), ("quality", base_codec::json_str("qhd"))])
+  let mut qhd_has_rate = false
+  debug_assert(chrome_capture_frames(req, src, "browser:T", smooth_doc, None, false, clip, mic, login, pk, fn(cap : ScreenCapture) -> Result[Unit, String] {
+    let _ = (cap.next)(true, false)?
+    Ok(())
+  }).is_ok(), "smooth capture ok")
+  debug_assert(chrome_capture_frames(req, src, "browser:T", qhd_doc, None, false, clip, mic, login, pk, fn(cap : ScreenCapture) -> Result[Unit, String] {
+    qhd_has_rate = cap.rate.is_some()
+    let _ = (cap.next)(true, false)?
+    Ok(())
+  }).is_ok(), "qhd capture ok")
+  debug_assert(qhd_has_rate, "qhd enables gentle JPEG rate adaptation")
+  debug_assert(captured_q.length() == 2 && captured_q[0] == 70 && captured_q[1] == 82, "smooth starts at q=70, qhd starts at q=82")
+
+  let jq_closed = BrowserJpegQuality::new(JPEG_BASE_QUALITY)
+  debug_assert(!jq_closed.rate(300000, 5000L), "start severe congestion")
+  jq_closed.close()
+  debug_assert(!jq_closed.rate(300000, 15000L) && jq_closed.quality == 82, "closed view ignores rate updates")
+
+  // 3) Target.targetCrashed forwarded only for owned tab targets, dropped for non-tab targets (browser.test.ts:1633-1646)
+  let gate = Gate::new("ctx-1", GateHooks::{
+    context_of: fn(_ : String) -> Option[String] { None },
+    on_opened: fn(_ : String) -> Unit { () },
+    on_used: fn(_ : String, _ : Option[String]) -> Unit { () },
+    on_act: fn(_ : String, _ : String) -> Option[String] { None },
+  })
+  let created = "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"A\",\"type\":\"page\",\"browserContextId\":\"ctx-1\",\"title\":\"x\",\"url\":\"https://example.com/\"}}}"
+  let p_created = gate.from_chrome(created)
+  debug_assert(p_created.down.length() == 1, "owned targetCreated forwarded")
+  let crashed_mine = "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"A\",\"status\":\"killed\",\"errorCode\":9}}"
+  let p_mine = gate.from_chrome(crashed_mine)
+  debug_assert(p_mine.down.length() == 1 && p_mine.down[0].contains("\"status\":\"killed\""), "owned tab targetCrashed forwarded with Chrome status")
+  let crashed_other = "{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"W\",\"status\":\"crashed\",\"errorCode\":11}}"
+  let p_other = gate.from_chrome(crashed_other)
+  debug_assert(p_other.down.length() == 0, "non-tab/foreign targetCrashed dropped")
+  // 4) ChromeTargetNotice::of parses Target.targetCrashed (never silently None)
+  let crashed_doc = match base_codec::json_parse(crashed_mine) { Ok(v) => v; Err(_) => panic("parse crashed_mine") }
+  match ChromeTargetNotice::of(crashed_doc) {
+    Some(ChromeTargetCrashed(tid, st)) => debug_assert(tid == "A" && st == "killed", "ChromeTargetNotice::of parses targetCrashed")
+    _ => panic("ChromeTargetNotice::of must not drop Target.targetCrashed")
+  }
+}

@@ -242,6 +242,70 @@ fn handed_off(w : World, data : String, here : String, m : ConnectMoving, tell :
   Ok(())
 }
 
+// A connect moved by hand with its pause/re-read/busy window matching Node workspace.ts `move`:
+// 1) mark busy (`connect_asking_begin`) so concurrent PUT/DELETE returns 409;
+// 2) pause the connect (`pause`);
+// 3) re-read the entry once stopped so edits made as it stopped go with it, while one deleted or turned off
+//    during pause is refused 409 without dialing the target;
+// 4) run `connect_move` with the post-pause fingerprint, always resuming and clearing busy on exit.
+pub fn connect_move_paused(
+  w : World,
+  data : String,
+  here : String,
+  home : String,
+  id : String,
+  to : String,
+  profiles : Map[String,String],
+  pause : () -> Result[Unit,String],
+  resume : () -> Unit,
+  ask : (base_codec::Json) -> Result[base_codec::Json,PeerFail],
+  tell : (String,base_codec::Json) -> Unit,
+  others : Array[String],
+) -> Result[Unit,(Int,String)] {
+  let before = match entry_of(w,data,id) { Ok(Some(e)) => e; Ok(None) => return Err((404,"unknown connect " + id)); Err(e) => return Err((500,e)) }
+  let was_enabled = !(base_codec::json_get(before,"enabled") is Some(Bool(false)))
+  if !connect_asking_begin(data,id) { return Err((409,"connect " + id + " is moving already")) }
+  match pause() {
+    Ok(_) => ()
+    Err(e) => {
+      resume()
+      connect_asking_end(data,id)
+      return Err((503,e))
+    }
+  }
+  let latest = match entry_of(w,data,id) {
+    Ok(Some(e)) => e
+    Ok(None) => {
+      resume()
+      connect_asking_end(data,id)
+      return Err((409,"connect " + id + " was changed as it was to move: move it again"))
+    }
+    Err(e) => {
+      resume()
+      connect_asking_end(data,id)
+      return Err((500,e))
+    }
+  }
+  // Only reject when turned off during pause (pre-disabled offline moves stay 200 per blackbox-http-connect-directory.test.ts:122,162).
+  let now_disabled = base_codec::json_get(latest,"enabled") is Some(Bool(false))
+  if was_enabled && now_disabled {
+    resume()
+    connect_asking_end(data,id)
+    return Err((409,"connect " + id + " was changed as it was to move: move it again"))
+  }
+  let print = entry_print(latest)
+  let moved = connect_move(w,data,here,home,id,to,profiles,Some(print),ask,tell,others)
+  resume()
+  connect_asking_end(data,id)
+  match moved {
+    Ok(_) => Ok(())
+    Err(e) => {
+      let status = if e.contains("changed since it was stopped") || e.contains("not settled yet") || e.contains("unknown connect") { 409 } else { 500 }
+      Err((status,e))
+    }
+  }
+}
+
 // How a station answers whether it holds a connect: it does, this very one (by its secret and workspace, `verified`); it
 // does not; it says it holds one of the id only (a station from before), never taken as this one.
 enum Held {
@@ -354,7 +418,13 @@ fn random_token() -> Result[String,String] { match new_share_id() { Ok(i) => Ok(
 fn fingerprint_of(entry : base_codec::Json) -> String {
   let kind = if jstr(entry,"kind") != "" { jstr(entry,"kind") } else { "slack" }
   let own = jget(entry,kind)
-  let secret = match kind { "feishu" => jstr(own,"appId"); "comma" => jstr(own,"token"); "group" => jstr(own,"key"); _ => jstr(own,"botToken") }
+  let secret = match kind {
+    "feishu" => jstr(own,"appId")
+    "comma" => jstr(own,"token")
+    "group" => jstr(own,"key")
+    "weixin" => jstr(own,"token")
+    _ => jstr(own,"botToken")
+  }
   if secret == "" { "" } else { crypto::sha256_hex((kind + "\n" + secret).to_bytes()) }
 }
 
@@ -479,7 +549,10 @@ fn has_profile(cfg : base_codec::Json, pid : String) -> Bool {
 // that workspace (`home`: the one a connect of none is of) and, where asked by it, by the same secret; `verified` says
 // it checked so (a station from before says `holds` alone, by the id).
 pub fn connect_holds(w : World, data : String, here : String, home : String, ws : String, request : base_codec::Json) -> Result[base_codec::Json,String] {
-  let id = local_of(jget(request,"connect"),here)
+  let known = jget(request,"connect")
+  // (a connect plugin's: none of config.json's, held as the directory says)
+  if jstr(known,"origin") == "plugin" { return Ok(base_codec::json_obj([("holds",base_codec::json_bool(plugin_connect_holder(data,ws,jstr(known,"id")) == here)),("verified",base_codec::json_bool(false))])) }
+  let id = local_of(known,here)
   if id == "" { return Err("no such connect") }
   let entry = entry_of(w,data,id)?
   let holds = match entry {
@@ -499,14 +572,10 @@ pub fn connect_here(w : World, data : String, here : String, item : String) -> B
   match entry_of(w,data,local_of(known_of(item,here),here)) { Ok(Some(_)) => true; _ => false }
 }
 
-// The logins a whole move of `ws` to `to` takes the hosts of (move/station.ts `used`), the one plan of the move page,
-// the retire preview and the move itself: this station's own that its chats run on (`used`) or its connects are bound
-// to, its own that run no runtime (a service's: Colab) serving `ws`, and those whose move to `to` is under way already
-// (taken up again); by profile id, with its name and the account item it is.
-pub fn whole_accounts(w : World, data : String, here : String, home : String, ws : String, to : String, used : Array[String]) -> Result[Array[(String,String,String)],String] {
-  let pending = hosts_pending(w,data,to,ws)?
+// Shared pure rule for the logins a whole move / plan includes beyond chat-used ones (move/station.ts `used`):
+// connect-bound profiles of `ws`, service profiles serving `ws`, and `pending` host moves.
+fn whole_account_entries(cfg : base_codec::Json, here : String, home : String, ws : String, used : Array[String], pending : Array[String]) -> Array[(String,String,String)] {
   let out : Array[(String,String,String)] = []
-  let cfg = read_json(w,data + "/config.json")?
   let profiles = match jget(cfg,"profiles") { Arr(ps) => ps; _ => [] }
   // (and the logins its connects are bound to: they go with them)
   let bound : Array[String] = []
@@ -526,7 +595,17 @@ pub fn whole_accounts(w : World, data : String, here : String, home : String, ws
     for o in out { let (id,_,_) = o; if id == pid { had = true } }
     if !had { out.push((pid,pid,"own:" + pid + "@" + here)) }
   }
-  Ok(out)
+  out
+}
+
+// The logins a whole move of `ws` to `to` takes the hosts of (move/station.ts `used`), the one plan of the move page,
+// the retire preview and the move itself: this station's own that its chats run on (`used`) or its connects are bound
+// to, its own that run no runtime (a service's: Colab) serving `ws`, and those whose move to `to` is under way already
+// (taken up again); by profile id, with its name and the account item it is.
+pub fn whole_accounts(w : World, data : String, here : String, home : String, ws : String, to : String, used : Array[String]) -> Result[Array[(String,String,String)],String] {
+  let pending = hosts_pending(w,data,to,ws)?
+  let cfg = read_json(w,data + "/config.json")?
+  Ok(whole_account_entries(cfg,here,home,ws,used,pending))
 }
 
 // A whole positive term, as JSON says it (at most 2^53 - 1: JavaScript's safe integers).

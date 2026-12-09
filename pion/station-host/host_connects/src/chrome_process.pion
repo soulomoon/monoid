@@ -1,6 +1,5 @@
 import "base_codec"
 import "host_runtime"
-import "proc"
 import "station_common"
 import "station_sys"
 
@@ -10,7 +9,10 @@ struct ChromeProcess {
   binary : String
   headless : Bool
   stop : host_runtime::CancelToken
-  exited : AtomicInt
+  pid : Int
+  started : Int64
+  profile : String
+  child : Option[station_sys::ChildProcess]
 }
 
 struct ChromeHost {
@@ -20,26 +22,52 @@ struct ChromeHost {
   login_tabs : Map[String,ChromeLoginTab]
   mut site_auth : Option[ChromeSiteAuthenticator]
   mut site_passkeys : Mutex[Map[String,Mutex[Map[String,String]]]]
+  mut target_watch : Option[ChromeTargetWatch]
+  known_targets : Map[String,Bool]
+  mut popup_seq : Int
+  mut last_use_kept : Int64
+  mut user_idle : Map[String,Int64]
   users : UserBrowserScreens
   stopping : host_runtime::CancelToken
 }
 
 fn ChromeHost::new(data : String, users : UserBrowserScreens, stopping : host_runtime::CancelToken) -> ChromeHost {
-  ChromeHost::{data,process:None,contexts:Map::new(),login_tabs:Map::new(),site_auth:None,site_passkeys:Mutex::new(Map::new()),users,stopping}
+  ChromeHost::{data,process:None,contexts:Map::new(),login_tabs:Map::new(),site_auth:None,site_passkeys:Mutex::new(Map::new()),target_watch:None,known_targets:Map::new(),popup_seq:0,last_use_kept:0L,user_idle:Map::new(),users,stopping}
 }
 
 fn ChromeHost::running(self : ChromeHost) -> Option[ChromeProcess] {
   match self.process {
-    Some(p) if p.exited.load() == 0 && !host_runtime::cancelled(p.stop) => Some(p)
-    _ => None
+    Some(p) if p.same_process() && !host_runtime::cancelled(p.stop) => Some(p)
+    Some(_) => { self.stop(); None }
+    None => None
   }
 }
 
 fn ChromeHost::stop(self : ChromeHost) -> Unit {
-  if let Some(process) = self.process { host_runtime::cancel(process.stop) }
+  self.release_process(false)
+}
+
+fn ChromeHost::release_process(self : ChromeHost, handover : Bool) -> Unit {
+  if let Some(process) = self.process {
+    host_runtime::cancel(process.stop)
+    match process.child {
+      Some(child) => {
+        if !handover { let _ = child.kill(9,true) }
+        let _ = child.close()
+      }
+      None if !handover && process.owns_profile() => {
+        let _ = station_sys::proc_kill(process.pid,9,true)
+        if process.owns_profile() { let _ = station_sys::proc_kill(process.pid,9,false) }
+      }
+      None => ()
+    }
+  }
   self.process = None
+  self.target_watch = None
+  self.known_targets.clear()
+  self.user_idle.clear()
   self.contexts.clear()
-  if let Some(auth) = self.site_auth { host_runtime::cancel(auth.stop) }
+  if let Some(auth) = self.site_auth { auth.cancel() }
   self.site_auth = None
   self.site_passkeys = Mutex::new(Map::new())
   for id in self.login_tabs.keys() {
@@ -48,7 +76,7 @@ fn ChromeHost::stop(self : ChromeHost) -> Unit {
     host_runtime::cancel(tab.stop)
   }
   self.login_tabs.clear()
-  self.users.sleep_all()
+  if !handover { self.users.sleep_all() }
 }
 
 fn chrome_browser_setting(data : String) -> base_codec::Json {
@@ -58,17 +86,55 @@ fn chrome_browser_setting(data : String) -> base_codec::Json {
   }
 }
 
-fn chrome_binary(w : World, config : base_codec::Json) -> Option[String] {
-  if let Some(binary) = station_common::json_str_field(config,"binary") {
-    if binary.trim() != "" && fs_exists(w,binary) { return Some(binary) }
+fn chrome_profile_path(data : String, os_name : String) -> String {
+  if os_name == "win32" {
+    let mut base = data
+    while base.length() > 3 && (base.ends_with("\\") || base.ends_with("/")) {
+      base = base.slice(0,base.length()-1)
+    }
+    if base.ends_with("\\") || base.ends_with("/") { base+"browser\\profile" } else { base+"\\browser\\profile" }
+  } else {
+    data+"/browser/profile"
   }
-  let home = env_get(w,"HOME").unwrap_or("")
-  let prefixes = match station_sys::os_name() {
+}
+
+fn win_join_path(root : String, rel : String) -> String {
+  let mut base = root
+  while base.length() > 3 && (base.ends_with("\\") || base.ends_with("/")) {
+    base = base.slice(0,base.length()-1)
+  }
+  if base.ends_with("\\") || base.ends_with("/") { base+rel } else { base+"\\"+rel }
+}
+
+fn chrome_binary_for(os_name : String, config : base_codec::Json, get_env : (String) -> Option[String], exists : (String) -> Bool) -> Option[String] {
+  if let Some(binary) = station_common::json_str_field(config,"binary") {
+    if binary.trim() != "" && exists(binary) { return Some(binary) }
+  }
+  if os_name == "win32" {
+    let roots : Array[String] = []
+    for pair in [("ProgramFiles","PROGRAMFILES"),("ProgramFiles(x86)","PROGRAMFILES(X86)"),("LOCALAPPDATA","LocalAppData")] {
+      let found_env = match get_env(pair.0) {
+        Some(v) if v.trim() != "" => Some(v.trim())
+        _ => match get_env(pair.1) { Some(v) if v.trim() != "" => Some(v.trim()); _ => None }
+      }
+      if let Some(dir) = found_env { if !roots.contains(dir) { roots.push(dir) } }
+    }
+    let rels = ["Google\\Chrome\\Application\\chrome.exe","Chromium\\Application\\chrome.exe","Microsoft\\Edge\\Application\\msedge.exe"]
+    for rel in rels {
+      for dir in roots {
+        let candidate = win_join_path(dir,rel)
+        if exists(candidate) { return Some(candidate) }
+      }
+    }
+    return None
+  }
+  let home = get_env("HOME").unwrap_or("")
+  let prefixes = match os_name {
     "darwin" => ["/Applications",home+"/Applications"]
     "linux" => ["/usr/bin","/usr/local/bin"]
     _ => []
   }
-  let names = if station_sys::os_name() == "darwin" {
+  let names = if os_name == "darwin" {
     ["Google Chrome.app/Contents/MacOS/Google Chrome","Chromium.app/Contents/MacOS/Chromium","Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
   } else {
     ["google-chrome","google-chrome-stable","chromium","chromium-browser","microsoft-edge"]
@@ -76,10 +142,14 @@ fn chrome_binary(w : World, config : base_codec::Json) -> Option[String] {
   for dir in prefixes {
     for name in names {
       let candidate = dir+"/"+name
-      if fs_exists(w,candidate) { return Some(candidate) }
+      if exists(candidate) { return Some(candidate) }
     }
   }
   None
+}
+
+fn chrome_binary(w : World, config : base_codec::Json) -> Option[String] {
+  chrome_binary_for(station_sys::os_name(),config,fn(k : String) -> Option[String] { env_get(w,k) },fn(p : String) -> Bool { fs_exists(w,p) })
 }
 
 fn chrome_port_file(raw : String) -> Option[(Int,String)] {
@@ -104,9 +174,9 @@ fn chrome_port_file(raw : String) -> Option[(Int,String)] {
   Some((n,path))
 }
 
-fn chrome_arguments(binary : String, profile : String, headless : Bool) -> Array[String] {
+fn chrome_arguments(profile : String, headless : Bool) -> Array[String] {
   let args = [
-    binary,"--user-data-dir="+profile,"--remote-debugging-port=0","--remote-debugging-address=127.0.0.1",
+    "--user-data-dir="+profile,"--remote-debugging-port=0","--remote-debugging-address=127.0.0.1",
     "--no-first-run","--no-default-browser-check","--hide-crash-restore-bubble",
     "--disable-blink-features=AutomationControlled","--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding","--disable-background-timer-throttling",
@@ -117,25 +187,13 @@ fn chrome_arguments(binary : String, profile : String, headless : Bool) -> Array
   args
 }
 
-fn run_chrome(w : World, args : Array[String], stop : host_runtime::CancelToken, stopping : host_runtime::CancelToken, exited : AtomicInt) -> Unit {
-  let _ = host_runtime::with_child(w,args,proc::spawn_options(),fn(child : proc::Child) -> Result[Unit,String] {
-    proc::child_close_stdin(w,child)
-    while !host_runtime::cancelled(stop) && !host_runtime::cancelled(stopping) {
-      if proc::child_try_wait(w,child)? is Some(_) { break }
-      // timer: drain the external Chrome process while watching its exit and cancellation.
-      let _ = proc::child_read_stdout_timeout(w,child,8192,100)
-      let _ = proc::child_read_stderr_timeout(w,child,8192,0)
-    }
-    Ok(())
-  })
-  host_runtime::cancel(stop)
-  exited.store(1)
-}
-
-fn ChromeHost::ensure(self : ChromeHost, w : World, s : Scope) -> Result[ChromeProcess,String] {
+fn ChromeHost::ensure(self : ChromeHost, w : World, _s : Scope) -> Result[ChromeProcess,String] {
   let stopping = self.stopping
   if host_runtime::cancelled(stopping) { return Err("connects actor stopped") }
-  if let Some(p) = self.running() { return Ok(p) }
+  if let Some(p) = self.running() {
+    self.note_use()
+    return Ok(p)
+  }
   self.stop()
   let config = chrome_browser_setting(self.data)
   let binary = match chrome_binary(w,config) { Some(b) => b; None => return Err("No Chrome browser is available on this station") }
@@ -144,25 +202,35 @@ fn ChromeHost::ensure(self : ChromeHost, w : World, s : Scope) -> Result[ChromeP
   if station_sys::ensure_dir_mode_under_nofollow(self.data,relative).is_err() { return Err("cannot create the station's browser profile") }
   let active_file = relative+"/DevToolsActivePort"
   let before = station_sys::read_file_under_nofollow_capped(self.data,active_file,4096L).unwrap_or(Bytes::new(0)).to_string()
-  let args = chrome_arguments(binary,self.data+"/"+relative,headless)
+  let profile = chrome_profile_path(self.data,station_sys::os_name())
+  let args = chrome_arguments(profile,headless)
   let stop = host_runtime::CancelToken::new()
-  let exited = AtomicInt::new(0)
   if host_runtime::cancelled(stopping) { return Err("connects actor stopped") }
-  spawn(s,fn() -> Unit { run_chrome(w,move args,stop,stopping,exited) })
+  let child = station_sys::proc_spawn(0L,station_sys::SpawnOptions::{program:binary,args,cwd:self.data,env:None,
+    new_pgid:true,strip_malloc_space_efficient:false,pipe_stdin:false,pipe_stdout:false,pipe_stderr:false})?
+  let pid = child.pid
+  let started = station_sys::proc_start_time_ms(pid).unwrap_or(0L)
   let until = clock_monotonic_us()+10000000L
-  while exited.load() == 0 && clock_monotonic_us() < until && !host_runtime::cancelled(stopping) {
+  let mut failure = "Chrome did not publish a usable DevTools port in time"
+  while host_proc_is_live(pid) == 1 && clock_monotonic_us() < until && !host_runtime::cancelled(stopping) {
     if let Ok(raw) = station_sys::read_file_under_nofollow_capped(self.data,active_file,4096L) {
       if raw.to_string() != before && (chrome_port_file(raw.to_string()) is Some((port,path))) {
         let host = "127.0.0.1:"+port.to_string()
-        let p = ChromeProcess::{ws:"ws://"+host+path,http:"http://"+host,binary,headless,stop,exited}
-        self.process = Some(p)
-        return Ok(p)
+        let p = ChromeProcess::{ws:"ws://"+host+path,http:"http://"+host,binary,headless,stop,pid,started,profile,child:Some(child)}
+        let now = hc_wall_ms()
+        match p.remember(w,self.data,port,now) {
+          Ok(_) => { self.process = Some(p); self.last_use_kept = now; return Ok(p) }
+          Err(e) => { failure = e; break }
+        }
       }
     }
     // timer: Chrome publishes the external DevTools endpoint after startup.
     let _ = sleep_ms(w,25)
   }
+  if host_proc_is_live(pid) != 1 { failure = "Chrome exited before publishing DevToolsActivePort" }
+  let _ = child.kill(9,true)
+  let _ = child.close()
   host_runtime::cancel(stop)
   if host_runtime::cancelled(stopping) { return Err("connects actor stopped") }
-  Err(if exited.load() != 0 { "Chrome exited before publishing DevToolsActivePort" } else { "Chrome did not publish DevToolsActivePort in time" })
+  Err(failure)
 }

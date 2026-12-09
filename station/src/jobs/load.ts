@@ -155,9 +155,9 @@ export function summary(load: Json): string {
 }
 
 /// `describe`'s answer for station_list {station}: as it came, its load said in a line too (`summary`), or that an
-/// older station says none.
+/// older station says none. A sandbox has no load to say (its machine is made for a task): as the whole list says it.
 export function detailed(described: Json): Json {
-  if (described === null || typeof described !== "object") return described;
+  if (described === null || typeof described !== "object" || described.kind === "sandbox") return described;
   if (!("load" in described)) return { ...described, load: OLDER };
   return { ...described, summary: summary(described.load) };
 }

@@ -6,17 +6,26 @@
  * what it says routed to AdbCore.says or the app, AdbCore.send / bound, and Pion's constants set once whichever of
  * invar_main and startAlone comes first, against a stand-in core_api.h core.
  *
+ *
+ * With -DSTILLFAIL_CORE_DUAL (and -Ipion/app/native) the same cases run over the dual-core build, the Pion core chosen
+ * by STILLFAIL_CORE_RUNTIME=pion, and then the cases of both cores: the engine chosen once a process (default Hermes on
+ * both channels, opt-in Pion, a crash's fallback), every call routed to it (startAlone, its adoption, AdbCore.send, the app's
+ * start/send/stop, screen calls, media, the data directory), the Pion core's boot_ready, health, fatal and hang told to
+ * core_mode_switch.c, and the settings' host_tell/host_detail.
+ *
  * Build & run (Linux / macOS, same flags as stillfail_reports_android_test.c):
  *   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
  *     -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
  *     pion/app/packages/stillfail_host/native/stillfail_host_android_test.c -lpthread -o /tmp/host_android_test
- *   /tmp/host_android_test */
+ *   /tmp/host_android_test
+ *   (the same with -DSTILLFAIL_CORE_DUAL -Ipion/app/native) */
 
 #define _GNU_SOURCE
 #define STILLFAIL_HOST_ANDROID_TEST
 #define STILLFAIL_HOST_ANDROID_SHELL_INIT_LOOKUP
 
 #include <assert.h>
+#include <errno.h>
 #include <jni.h>
 #include <pthread.h>
 #include <sched.h>
@@ -36,6 +45,9 @@ static host_shell_init_android_fn host_android_lookup_shell_init(void **out_hand
   return g_fake_shell_lookup_fn;
 }
 
+#ifdef STILLFAIL_CORE_DUAL
+#include "core_mode_switch.c"
+#endif
 #include "stillfail_host_android.c"
 
 /* Case 23: the core says `fatal` just before its start's AdbCore.bound true takes the lock (as its thread would there). */
@@ -57,6 +69,7 @@ typedef enum {
   FK_OBJ_STRING,
   FK_OBJ_BYTES,
   FK_CLS_ADB,
+  FK_CLS_INVAR_HOST,
 } fake_kind_t;
 
 typedef struct {
@@ -99,6 +112,12 @@ static jobject g_shell_init_ctx = NULL;
 
 static int g_mid_data_dir_tag;
 static int g_mid_context_tag;
+static int g_mid_build_tag;
+static int g_mid_resumed_tag;
+static const char *g_build_val = NULL; /* CoreHost.build() (NULL: null) */
+static int g_build_calls = 0;
+static jboolean g_resumed_val = JNI_TRUE; /* invar's Host.isResumed() */
+static int g_resumed_calls = 0;
 static int g_mid_get_bytes_tag;
 
 static fake_obj_t *fk_alloc(fake_kind_t kind, int is_global, const char *bytes, size_t len) {
@@ -348,6 +367,9 @@ static jclass JNICALL fk_find_class(JNIEnv *env, const char *name) {
   if (strcmp(name, "java/lang/String") == 0) {
     return (jclass)fk_alloc(FK_CLS_STRING, 0, NULL, 0);
   }
+  if (strcmp(name, "dev/invar/Host") == 0) {
+    return (jclass)fk_alloc(FK_CLS_INVAR_HOST, 0, NULL, 0);
+  }
   if (strcmp(name, "dev/mbui/AdbCore") == 0) {
     if (g_adb_missing) {
       g_exception_pending = 1;
@@ -368,7 +390,15 @@ static jmethodID JNICALL fk_get_static_mid(JNIEnv *env, jclass cls, const char *
     g_exception_pending = 1;
     return NULL;
   }
+  if (c && c->kind == FK_CLS_INVAR_HOST) {
+    if (strcmp(name, "isResumed") == 0 && strcmp(sig, "()Z") == 0) return (jmethodID)&g_mid_resumed_tag;
+    g_exception_pending = 1;
+    return NULL;
+  }
   assert(c && c->kind == FK_CLS_CORE_HOST);
+  if (strcmp(name, "build") == 0 && strcmp(sig, "()Ljava/lang/String;") == 0) {
+    return (jmethodID)&g_mid_build_tag;
+  }
   if (strcmp(name, "dataDir") == 0 && strcmp(sig, "()Ljava/lang/String;") == 0) {
     return (jmethodID)&g_mid_data_dir_tag;
   }
@@ -433,6 +463,11 @@ static jobject JNICALL fk_call_static_obj(JNIEnv *env, jclass cls, jmethodID mid
     }
     if (!g_data_dir_val) return NULL;
     return (jobject)fk_alloc(FK_OBJ_STRING, 0, g_data_dir_val, strlen(g_data_dir_val));
+  }
+  if (mid == (jmethodID)&g_mid_build_tag) {
+    g_build_calls++;
+    if (!g_build_val) return NULL;
+    return (jobject)fk_alloc(FK_OBJ_STRING, 0, g_build_val, strlen(g_build_val));
   }
   if (mid == (jmethodID)&g_mid_context_tag) {
     g_context_calls++;
@@ -564,9 +599,200 @@ static void JNICALL fk_call_static_void(JNIEnv *env, jclass cls, jmethodID mid, 
   }
 }
 
+static jboolean JNICALL fk_call_static_bool(JNIEnv *env, jclass cls, jmethodID mid, ...) {
+  (void)env;
+  assert(!g_exception_pending);
+  fake_obj_t *c = (fake_obj_t *)cls;
+  assert(c && c->kind == FK_CLS_INVAR_HOST && c->is_global);
+  assert(mid == (jmethodID)&g_mid_resumed_tag);
+  g_resumed_calls++;
+  return g_resumed_val;
+}
+
 static pthread_mutex_t g_race_jni_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static jstring fk_string(const char *s) { return (jstring)fk_alloc(FK_OBJ_STRING, 0, s, strlen(s)); }
+
+#ifdef STILLFAIL_CORE_DUAL
+static void reset_all(void);
+
+/* ---------- Stand-in Hermes core (android_core.c's hermes_* names), Reports, and the watchdog's clock ---------- */
+
+static int64_t g_dual_now = 0;
+static int64_t dual_clock(void) { return g_dual_now; }
+
+static int g_h_start_alone = 0, g_h_stop_alone = 0, g_h_running_calls = 0, g_h_adb_sends = 0;
+static int g_h_starts = 0, g_h_sends = 0, g_h_stops = 0, g_h_acks = 0, g_h_ack_waits = 0, g_h_inputs = 0;
+static int g_h_routes = 0, g_h_dirs = 0, g_h_up = 0;
+static host_core_message_fn g_h_fn = NULL;
+static int g_p_routes = 0, g_p_acks = 0, g_p_ack_waits = 0, g_p_inputs = 0;
+static int g_tells = 0;
+static char g_tell_last[64];
+
+static void dual_reset(void) {
+  g_dual_now = 0;
+  g_h_start_alone = g_h_stop_alone = g_h_running_calls = g_h_adb_sends = 0;
+  g_h_starts = g_h_sends = g_h_stops = g_h_acks = g_h_ack_waits = g_h_inputs = 0;
+  g_h_routes = g_h_dirs = g_h_up = 0;
+  g_h_fn = NULL;
+  g_p_routes = g_p_acks = g_p_ack_waits = g_p_inputs = 0;
+  g_tells = 0;
+  g_tell_last[0] = '\0';
+  unsetenv("MBUI_BETA");
+  /* (the cases from before: the Pion core, as the environment chose it, with nothing kept) */
+  assert(setenv("STILLFAIL_CORE_RUNTIME", "pion", 1) == 0);
+}
+
+jboolean hermes_android_start_alone(JNIEnv *env, jstring cloud, jboolean beta) {
+  (void)beta;
+  assert(env == &g_fake_env && cloud != NULL);
+  g_h_start_alone++;
+  g_h_up = 1;
+  return JNI_TRUE;
+}
+void hermes_android_stop_alone(void) {
+  g_h_stop_alone++;
+  g_h_up = 0;
+}
+jlong hermes_android_acquire_alone(JNIEnv *env, jstring cloud, jboolean beta) {
+  return hermes_android_start_alone(env, cloud, beta) ? 1 : 0;
+}
+void hermes_android_release_alone(jlong token) {
+  if (token > 0) hermes_android_stop_alone();
+}
+jboolean hermes_android_running(void) {
+  g_h_running_calls++;
+  return g_h_up ? JNI_TRUE : JNI_FALSE;
+}
+void hermes_android_adb_send(JNIEnv *env, jstring json) {
+  assert(env == &g_fake_env && json != NULL);
+  g_h_adb_sends++;
+}
+void hermes_mb_core_start(const char *data_dir, const char *cloud_origin, int beta, host_core_message_fn on_message,
+                          void *ctx) {
+  (void)data_dir;
+  (void)cloud_origin;
+  (void)beta;
+  (void)ctx;
+  g_h_starts++;
+  g_h_up = 1;
+  g_h_fn = on_message;
+}
+void hermes_mb_core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen) {
+  (void)json;
+  (void)len;
+  (void)bytes;
+  (void)blen;
+  g_h_sends++;
+}
+void hermes_mb_core_stop(void) {
+  g_h_stops++;
+  g_h_up = 0;
+  g_h_fn = NULL;
+}
+const char *hermes_mb_core_data_dir(void) {
+  g_h_dirs++;
+  return "/hermes/core";
+}
+int hermes_mb_core_screen_ack(double call, double ts) {
+  (void)call;
+  (void)ts;
+  return ++g_h_acks;
+}
+int hermes_mb_core_screen_ack_wait(double call, double ts, uint32_t wait_us) {
+  (void)call;
+  (void)ts;
+  (void)wait_us;
+  return ++g_h_ack_waits;
+}
+int hermes_mb_core_screen_input(double call, const uint8_t *json, size_t len) {
+  (void)call;
+  (void)json;
+  (void)len;
+  return ++g_h_inputs;
+}
+void hermes_mb_core_route_media(host_core_media_fn take) {
+  (void)take;
+  g_h_routes++;
+}
+/* the Pion core's own screen calls and media (core_pion.c's) */
+int mb_core_screen_ack(double call, double ts) {
+  (void)call;
+  (void)ts;
+  return ++g_p_acks;
+}
+int mb_core_screen_ack_wait(double call, double ts, uint32_t wait_us) {
+  (void)call;
+  (void)ts;
+  (void)wait_us;
+  return ++g_p_ack_waits;
+}
+int mb_core_screen_input(double call, const uint8_t *json, size_t len) {
+  (void)call;
+  (void)json;
+  (void)len;
+  return ++g_p_inputs;
+}
+void mb_core_route_media(host_core_media_fn take) {
+  (void)take;
+  g_p_routes++;
+}
+static int stand_in_media(uint64_t call, int kind, int key, uint64_t seq, uint64_t ts, const uint8_t *bytes, size_t len) {
+  (void)call;
+  (void)kind;
+  (void)key;
+  (void)seq;
+  (void)ts;
+  (void)bytes;
+  (void)len;
+  return 0;
+}
+/* stillfail_reports_android.c's: what the app tells dev.mbui.Reports */
+int64_t pion_sf_android_tell(const void *what, int64_t what_len, const void *a, int64_t a_len, const void *b,
+                             int64_t b_len, int64_t n, int64_t m) {
+  (void)a;
+  (void)a_len;
+  (void)b;
+  (void)b_len;
+  (void)n;
+  (void)m;
+  g_tells++;
+  size_t k = what_len < (int64_t)sizeof g_tell_last - 1 ? (size_t)what_len : sizeof g_tell_last - 1;
+  memcpy(g_tell_last, what, k);
+  g_tell_last[k] = '\0';
+  return 7;
+}
+
+static int64_t dual_tell(const char *what, int64_t n) {
+  return stillfail_host_android_dual_tell(what, (int64_t)strlen(what), "", 0, "", 0, n, 0);
+}
+
+/* What is kept in `dir`'s core_mode (asserted readable). */
+static core_mode_state dual_kept(const char *dir) {
+  core_mode_state st;
+  assert(core_mode_load(dir, &st) == 1);
+  return st;
+}
+
+/* A dual-core process from the start, the engine not chosen: its data directory `dir` (made), its build 8123. */
+static void dual_process(const char *dir, int beta_env) {
+  reset_all();
+  unsetenv("STILLFAIL_CORE_RUNTIME");
+  if (beta_env) assert(setenv("MBUI_BETA", "1", 1) == 0);
+  assert(mkdir(dir, 0700) == 0 || errno == EEXIST);
+  assert(setenv("MBUI_CORE_DATA", dir, 1) == 0);
+  g_build_val = "8123";
+}
+
+/* Opt a dual-core test directory into the Pion core (`want=pion`, optional `pending`). */
+static void dual_opt_in_pion(const char *dir, int pending) {
+  core_mode_state st;
+  core_mode_state_default(&st);
+  st.want = CORE_WANT_PION;
+  st.pending = pending;
+  assert(core_mode_store(dir, &st) == 0);
+}
+#endif
 
 /* ---------- Test harness helpers ---------- */
 
@@ -633,6 +859,13 @@ static void reset_all(void) {
   g_app_calls = 0;
   g_app_last[0] = '\0';
   g_app_ctx_seen = NULL;
+  g_build_val = NULL;
+  g_build_calls = 0;
+  g_resumed_val = JNI_TRUE;
+  g_resumed_calls = 0;
+#ifdef STILLFAIL_CORE_DUAL
+  dual_reset();
+#endif
 }
 
 static int dir_exists(const char *path) {
@@ -699,6 +932,10 @@ int main(void) {
   g_env_fns.NewByteArray = fk_new_byte_array;
   g_env_fns.SetByteArrayRegion = fk_set_byte_region;
   g_env_fns.CallStaticVoidMethod = fk_call_static_void;
+  g_env_fns.CallStaticBooleanMethod = fk_call_static_bool;
+#ifdef STILLFAIL_CORE_DUAL
+  core_mode_rt_test_clock(dual_clock);
+#endif
 
   char base_tpl[] = "/tmp/stillfail-host-android-test-XXXXXX";
   char *base = mkdtemp(base_tpl);
@@ -863,10 +1100,14 @@ int main(void) {
   assert(g_core_beta == 1);
   assert(g_adb_bound_val == JNI_TRUE);
   assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_TRUE);
+  /* Second concurrent holder (e.g. FCM overlapping AdbShare/Push): core stays up until both release. */
   assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud11, JNI_TRUE) == JNI_TRUE);
   assert(g_core_starts == 1);
   core_says("{\"id\":3,\"ok\":{}}", NULL, 0);
   assert(g_app_calls == 0 && g_says_calls == 0);
+  Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
+  assert(g_core_stops == 0 && g_adb_bound_val == JNI_TRUE);
+  assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_TRUE);
   Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
   assert(g_core_stops == 1 && g_adb_bound_val == JNI_FALSE);
   assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_FALSE);
@@ -1026,6 +1267,8 @@ int main(void) {
     assert(g_enter_mt_calls == 1 && g_init_consts_calls == 1 && g_attach_runtime_calls == 1);
     assert(g_entry_calls == 1 && g_order_bad == 0 && g_core_starts == 1);
     Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
+    assert(g_core_stops == 0);
+    Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
     assert(g_core_stops == 1);
   }
 
@@ -1117,12 +1360,295 @@ int main(void) {
   Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
   fk_delete_local_ref(&g_fake_env, cloud23);
 
+#ifdef STILLFAIL_CORE_DUAL
+  {
+    char dd[600];
+    /* D1. both stable (no MBUI_BETA) and beta (MBUI_BETA=1) default to Hermes when nothing is kept: every call goes to
+     *     Hermes, nothing of the Pion core's touched (no MT, no constants, no Keystore, no shell init), nothing written */
+    for (int beta_env = 0; beta_env <= 1; beta_env++) {
+      snprintf(dd, sizeof dd, "%s/dual-default-%d", base, beta_env);
+      dual_process(dd, beta_env);
+      jstring cloud_d1 = fk_string(beta_env ? "https://app.youdid.wtf" : "https://app.still.fail");
+      assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d1, beta_env ? JNI_TRUE : JNI_FALSE) == JNI_TRUE);
+      assert(g_h_start_alone == 1 && g_core_starts == 0 && g_build_calls == 1);
+      assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_TRUE && g_h_running_calls == 1);
+      jstring adb_d1 = fk_string("{\"id\":1000000001,\"call\":\"adb.list\"}");
+      Java_dev_mbui_AdbCore_send(&g_fake_env, NULL, adb_d1);
+      assert(g_h_adb_sends == 1 && g_send_tries == 0);
+      fk_delete_local_ref(&g_fake_env, adb_d1);
+      char *argv_d1[] = {"stillfail", NULL};
+      assert(invar_main(1, argv_d1) == 42);
+      assert(g_enter_mt_calls == 0 && g_init_consts_calls == 0 && g_attach_runtime_calls == 0 && g_entry_calls == 1);
+      stillfail_host_android_init();
+      assert(g_secure_use_calls == 0 && g_shell_init_calls == 0);
+      assert(stillfail_host_android_runs_pion() == 0);
+      assert(strcmp(stillfail_host_android_core_data_dir(), "/hermes/core") == 0 && g_h_dirs == 1);
+      stillfail_host_android_core_start("/hermes/core", beta_env ? "https://app.youdid.wtf" : "https://app.still.fail",
+                                        beta_env, app_on_message, &g_app_tag);
+      assert(g_h_starts == 1 && g_h_fn == app_on_message && g_core_starts == 0);
+      stillfail_host_android_core_send("{}", 2, NULL, 0);
+      assert(g_h_sends == 1 && g_send_tries == 0);
+      assert(stillfail_host_android_screen_ack(1, 2) == 1 && g_h_acks == 1 && g_p_acks == 0);
+      assert(stillfail_host_android_screen_ack_wait(1, 2, 3) == 1 && g_p_ack_waits == 0);
+      assert(stillfail_host_android_screen_input(1, (const uint8_t *)"{}", 2) == 1 && g_p_inputs == 0);
+      stillfail_host_android_route_media(stand_in_media);
+      assert(g_h_routes == 1 && g_p_routes == 0);
+      Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
+      assert(g_h_stop_alone == 1);
+      stillfail_host_android_core_stop();
+      assert(g_h_stops == 1 && g_core_stops == 0);
+      /* the settings: one row, off, Hermes running; boot_ready and the rest to Reports as before */
+      assert(dual_tell("core_mode_supported", 0) == 1);
+      assert(dual_tell("core_mode_status", 0) == CORE_MODE_SUPPORTED);
+      assert(dual_tell("boot_ready", 1) == 7 && g_tells == 1 && strcmp(g_tell_last, "boot_ready") == 0);
+      assert(dual_tell("hang_summary", 0) == 7 && g_tells == 2);
+      char *none = stillfail_host_android_dual_detail("core_mode_fallback", 18);
+      assert(none == NULL);
+      assert(stillfail_host_android_dual_detail("other", 5) == NULL);
+      {
+        struct stat st;
+        char f[700];
+        snprintf(f, sizeof f, "%s/core_mode", dd);
+        assert(stat(f, &st) != 0);
+      }
+      /* turned on: kept for the next start (this process stays Hermes's) */
+      assert(dual_tell("core_mode_set", 1) == 1);
+      assert(dual_tell("core_mode_status", 0) == (CORE_MODE_SUPPORTED | CORE_MODE_ON));
+      assert(dual_kept(dd).want == CORE_WANT_PION);
+      assert(g_h_starts == 1 && g_core_starts == 0);
+      fk_delete_local_ref(&g_fake_env, cloud_d1);
+    }
+
+    /* D2. opted in (`want=pion`): the Pion core chosen as the app starts (invar_main: MT and its constants first),
+     *     `pending` kept; the core started ahead taken by the app, its 8 s armed; boot_ready, then 10 s: healthy */
+    snprintf(dd, sizeof dd, "%s/dual-beta", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 0);
+    g_data_dir_val = dd;
+    char *argv_d2[] = {"stillfail", NULL};
+    assert(invar_main(1, argv_d2) == 42);
+    assert(g_enter_mt_calls == 1 && g_init_consts_calls == 1 && g_attach_runtime_calls == 1 && g_order_bad == 0);
+    assert(dual_kept(dd).pending == 1);
+    stillfail_host_android_init();
+    assert(g_secure_use_calls == 1 && g_shell_init_calls == 1);
+    assert(stillfail_host_android_runs_pion() == 1);
+    jstring cloud_d2 = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d2, JNI_TRUE) == JNI_TRUE);
+    assert(g_core_starts == 1 && g_h_start_alone == 0);
+    assert(strcmp(stillfail_host_android_core_data_dir(), dd) == 0 && g_h_dirs == 0);
+    stillfail_host_android_core_start(dd, "https://app.youdid.wtf", 1, app_on_message, &g_app_tag);
+    assert(g_core_starts == 1 && g_h_starts == 0 && g_sent_calls == 1); /* (adopted: client.syncAuth) */
+    stillfail_host_android_core_send("{}", 2, NULL, 0);
+    assert(g_sent_calls == 2 && g_h_sends == 0);
+    assert(stillfail_host_android_screen_ack(1, 2) == 1 && g_p_acks == 1 && g_h_acks == 0);
+    stillfail_host_android_route_media(stand_in_media);
+    assert(g_p_routes == 1 && g_h_routes == 0);
+    jstring adb_d2 = fk_string("{\"id\":1000000002}");
+    Java_dev_mbui_AdbCore_send(&g_fake_env, NULL, adb_d2);
+    assert(g_h_adb_sends == 0 && g_sent_calls == 3);
+    fk_delete_local_ref(&g_fake_env, adb_d2);
+    assert(dual_tell("core_mode_status", 0) == (CORE_MODE_SUPPORTED | CORE_MODE_ACTIVE_PION | CORE_MODE_ON));
+    g_dual_now = 2000;
+    assert(dual_tell("boot_ready", 1) == 7 && strcmp(g_tell_last, "boot_ready") == 0);
+    assert(core_mode_rt_tick(11999) == 12000 && dual_kept(dd).pending == 1);
+    assert(core_mode_rt_tick(12000) == -1);
+    assert(dual_kept(dd).pending == 0 && dual_kept(dd).fallback_ver[0] == '\0');
+    /* (healthy: a later fatal falls back no more) */
+    core_says("{\"fatal\":\"late\"}", NULL, 0);
+    assert(dual_kept(dd).fallback_ver[0] == '\0');
+    stillfail_host_android_core_stop();
+    assert(g_core_stops == 1 && g_h_stops == 0);
+    fk_delete_local_ref(&g_fake_env, cloud_d2);
+
+    /* D3. the last process's Pion core died before healthy (`pending` left): this one falls back to Hermes at once,
+     *     whichever asks first (a push's startAlone here), the person told once, then switched on again by hand */
+    snprintf(dd, sizeof dd, "%s/dual-crash", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 1);
+    jstring cloud_d3 = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d3, JNI_TRUE) == JNI_TRUE);
+    assert(g_h_start_alone == 1 && g_core_starts == 0);
+    core_mode_state st3 = dual_kept(dd);
+    assert(st3.pending == 0 && st3.fallback_reason == CORE_REASON_CRASH && strcmp(st3.fallback_ver, "8123") == 0);
+    char *argv_d3[] = {"stillfail", NULL};
+    assert(invar_main(1, argv_d3) == 42 && g_enter_mt_calls == 0);
+    stillfail_host_android_core_start("/hermes/core", "https://app.youdid.wtf", 1, app_on_message, &g_app_tag);
+    assert(g_h_starts == 1 && g_core_starts == 0);
+    assert(dual_tell("core_mode_status", 0) == (CORE_MODE_SUPPORTED | CORE_MODE_FELL_BACK | CORE_MODE_NOTICE));
+    char *why = stillfail_host_android_dual_detail("core_mode_fallback", 18);
+    assert(why && strcmp(why, "{\"reason\":\"crash\",\"build\":\"8123\"}") == 0);
+    free(why);
+    assert(dual_tell("core_mode_notice_seen", 0) == 1);
+    assert(dual_tell("core_mode_status", 0) == (CORE_MODE_SUPPORTED | CORE_MODE_FELL_BACK));
+    assert(dual_tell("core_mode_set", 1) == 1);
+    assert(dual_tell("core_mode_status", 0) == (CORE_MODE_SUPPORTED | CORE_MODE_ON));
+    assert(dual_kept(dd).fallback_ver[0] == '\0');
+    fk_delete_local_ref(&g_fake_env, cloud_d3);
+
+    /* D4. the Pion core says `fatal` before healthy: this build falls back (fatal) for the next start */
+    snprintf(dd, sizeof dd, "%s/dual-fatal", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 0);
+    g_data_dir_val = dd;
+    jstring cloud_d4 = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d4, JNI_TRUE) == JNI_TRUE);
+    assert(g_core_starts == 1);
+    core_says("{\"fatal\":\"the engine died\"}", NULL, 0);
+    core_mode_state st4 = dual_kept(dd);
+    assert(st4.fallback_reason == CORE_REASON_FATAL && st4.pending == 0 && strcmp(st4.fallback_ver, "8123") == 0);
+    assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_FALSE && g_h_running_calls == 0);
+    Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
+    assert(dual_kept(dd).fallback_reason == CORE_REASON_FATAL);
+    fk_delete_local_ref(&g_fake_env, cloud_d4);
+    dual_process(dd, 1);
+    jstring cloud_d4b = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d4b, JNI_TRUE) == JNI_TRUE);
+    assert(g_h_start_alone == 1 && g_core_starts == 0);
+    fk_delete_local_ref(&g_fake_env, cloud_d4b);
+
+    /* D5. the app's own start and no boot_ready: behind at 8 s (invar's Host.isResumed false), none of that time
+     *     counted; a hang only once 8 s in front all told */
+    snprintf(dd, sizeof dd, "%s/dual-hang", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 0);
+    g_data_dir_val = dd;
+    stillfail_host_android_init();
+    stillfail_host_android_core_start(dd, "https://app.youdid.wtf", 1, app_on_message, &g_app_tag);
+    assert(g_core_starts == 1 && dual_kept(dd).pending == 1);
+    g_resumed_val = JNI_FALSE;
+    assert(core_mode_rt_tick(8000) == 8000 + CORE_MODE_BEHIND_LOOK_MS && g_resumed_calls == 1);
+    g_resumed_val = JNI_TRUE;
+    assert(core_mode_rt_tick(12000) == 12000 + CORE_MODE_FRONT_LOOK_MS && g_resumed_calls == 2);
+    for (int64_t at = 13000; at < 20000; at += CORE_MODE_FRONT_LOOK_MS) assert(core_mode_rt_tick(at) == at + CORE_MODE_FRONT_LOOK_MS);
+    assert(dual_kept(dd).pending == 1 && dual_kept(dd).fallback_reason == CORE_REASON_NONE);
+    assert(core_mode_rt_tick(20000) == -1);
+    assert(dual_kept(dd).fallback_reason == CORE_REASON_HANG);
+    stillfail_host_android_core_stop();
+    assert(dual_kept(dd).fallback_reason == CORE_REASON_HANG);
+
+    /* D6. a push's Pion core stopped cleanly (no boot_ready, no hang armed): nothing falls back */
+    snprintf(dd, sizeof dd, "%s/dual-push", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 0);
+    g_data_dir_val = dd;
+    jstring cloud_d6 = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d6, JNI_TRUE) == JNI_TRUE);
+    assert(core_mode_rt_tick(60000) == -1);
+    Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
+    assert(g_core_stops == 1);
+    core_mode_state st6 = dual_kept(dd);
+    assert(st6.pending == 0 && st6.fallback_ver[0] == '\0');
+    fk_delete_local_ref(&g_fake_env, cloud_d6);
+
+    /* D7. no build to keep a fallback by (CoreHost.build() null): Hermes even when opted in, never untracked Pion */
+    snprintf(dd, sizeof dd, "%s/dual-nobuild", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 0);
+    g_build_val = NULL;
+    jstring cloud_d7 = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d7, JNI_TRUE) == JNI_TRUE);
+    assert(g_h_start_alone == 1 && g_core_starts == 0);
+    fk_delete_local_ref(&g_fake_env, cloud_d7);
+
+    /* D8. STILLFAIL_CORE_RUNTIME=ts: Hermes even over `want=pion`, nothing read or written as it is chosen; the
+     *     settings' switch still kept (its place found as the settings first ask) */
+    snprintf(dd, sizeof dd, "%s/dual-env", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 0);
+    assert(setenv("STILLFAIL_CORE_RUNTIME", "ts", 1) == 0);
+    jstring cloud_d8 = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d8, JNI_TRUE) == JNI_TRUE);
+    assert(g_h_start_alone == 1 && g_build_calls == 0);
+    assert(dual_kept(dd).pending == 0);
+    assert(dual_tell("core_mode_status", 0) == (CORE_MODE_SUPPORTED | CORE_MODE_FORCED | CORE_MODE_ON));
+    assert(g_build_calls == 1);
+    assert(dual_tell("core_mode_set", 0) == 1);
+    assert(dual_kept(dd).want == CORE_WANT_TS && g_build_calls == 1);
+    assert(dual_tell("core_mode_status", 0) == (CORE_MODE_SUPPORTED | CORE_MODE_FORCED));
+    fk_delete_local_ref(&g_fake_env, cloud_d8);
+
+    /* D9. Background-only startAlone (AdbShare/LiveWatch, no invar_main): answering a live AdbCore message clears
+     *     disk `pending` so OS background kill never misclassifies Pion as crashed, while later `fatal` still falls
+     *     back and later foreground adoption still re-arms `pending` + 8 s hang watchdog. */
+    snprintf(dd, sizeof dd, "%s/dual-bg-ready", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 0);
+    g_data_dir_val = dd;
+    jstring cloud_d9 = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d9, JNI_TRUE) == JNI_TRUE);
+    assert(dual_kept(dd).pending == 1);
+    core_says("{\"id\":1000000001,\"value\":{\"on\":true,\"known\":true}}", NULL, 0);
+    assert(dual_kept(dd).pending == 0 && dual_kept(dd).fallback_ver[0] == '\0');
+    fk_delete_local_ref(&g_fake_env, cloud_d9);
+    /* Simulate OS background kill without stopAlone: next process still chooses Pion. */
+    dual_process(dd, 1);
+    g_data_dir_val = dd;
+    jstring cloud_d9b = fk_string("https://app.youdid.wtf");
+    jlong tok_d9 = Java_dev_mbui_CoreHost_acquireAlone(&g_fake_env, NULL, cloud_d9b, JNI_TRUE);
+    assert(tok_d9 > 0 && g_core_starts == 1 && g_h_start_alone == 0);
+    core_says("{\"id\":1000000002,\"value\":{\"on\":true,\"known\":true}}", NULL, 0);
+    assert(dual_kept(dd).pending == 0);
+    /* Entering foreground `invar_main` re-records `pending=1` on disk before core adoption so a crash before
+     * `stillfail_host_android_core_start` still falls back to Hermes on the next launch. */
+    char *d9_argv[] = {"stillfail", NULL};
+    assert(invar_main(1, d9_argv) == 42);
+    assert(dual_kept(dd).pending == 1);
+    /* Late background AdbCore reply AND final background lease release after invar_main must NOT clear foreground
+     * pending before the foreground actually adopts the core. */
+    core_says("{\"id\":1000000003,\"value\":{\"on\":true}}", NULL, 0);
+    assert(dual_kept(dd).pending == 1);
+    Java_dev_mbui_CoreHost_releaseAlone(&g_fake_env, NULL, tok_d9);
+    assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_FALSE);
+    assert(dual_kept(dd).pending == 1);
+    fk_delete_local_ref(&g_fake_env, cloud_d9b);
+    /* Simulate process death before foreground core adoption: next process falls back to Hermes. */
+    dual_process(dd, 1);
+    g_data_dir_val = dd;
+    jstring cloud_d9c = fk_string("https://app.youdid.wtf");
+    assert(Java_dev_mbui_CoreHost_startAlone(&g_fake_env, NULL, cloud_d9c, JNI_TRUE) == JNI_TRUE);
+    assert(g_core_starts == 0 && g_h_start_alone == 1);
+    Java_dev_mbui_CoreHost_stopAlone(&g_fake_env, NULL);
+    fk_delete_local_ref(&g_fake_env, cloud_d9c);
+
+    /* D10. Generation-bound `acquireAlone`/`releaseAlone`: FCM borrowing a foreground engine (token=-1) or an old
+     *      background engine (token=gen1) never kills a later replacement background engine (gen2) after `fatal`. */
+    snprintf(dd, sizeof dd, "%s/dual-lease-gen", base);
+    dual_process(dd, 1);
+    dual_opt_in_pion(dd, 0);
+    g_data_dir_val = dd;
+    jstring cloud_d10 = fk_string("https://app.youdid.wtf");
+    /* Case A: FCM borrows foreground engine (-1), foreground dies (fatal), ADB starts replacement, FCM releases -1. */
+    stillfail_host_android_core_start(dd, "https://app.youdid.wtf", 1, app_on_message, &g_app_tag);
+    jlong fg_lease = Java_dev_mbui_CoreHost_acquireAlone(&g_fake_env, NULL, cloud_d10, JNI_TRUE);
+    assert(fg_lease == -1);
+    core_says("{\"fatal\":\"core stopped\"}", NULL, 0);
+    jlong adb_lease = Java_dev_mbui_CoreHost_acquireAlone(&g_fake_env, NULL, cloud_d10, JNI_TRUE);
+    assert(adb_lease > 0 && g_host_core_alone == 1);
+    Java_dev_mbui_CoreHost_releaseAlone(&g_fake_env, NULL, fg_lease);
+    assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_TRUE && g_host_core_alone == 1);
+    /* Case B: replacement dies (fatal), new engine starts with newer gen, old adb_lease release is a no-op. */
+    core_says("{\"fatal\":\"core stopped\"}", NULL, 0);
+    jlong adb_lease2 = Java_dev_mbui_CoreHost_acquireAlone(&g_fake_env, NULL, cloud_d10, JNI_TRUE);
+    assert(adb_lease2 > adb_lease && g_host_core_alone == 1);
+    Java_dev_mbui_CoreHost_releaseAlone(&g_fake_env, NULL, adb_lease);
+    assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_TRUE && g_host_core_alone == 1);
+    Java_dev_mbui_CoreHost_releaseAlone(&g_fake_env, NULL, adb_lease2);
+    assert(Java_dev_mbui_CoreHost_running(&g_fake_env, NULL) == JNI_FALSE && g_host_core_alone == 0);
+    fk_delete_local_ref(&g_fake_env, cloud_d10);
+  }
+#endif
+
   reset_all();
   /* Clean up temporary directories. */
   char rm_cmd[600];
   snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", base);
   (void)system(rm_cmd);
 
+#ifdef STILLFAIL_CORE_DUAL
+  unsetenv("STILLFAIL_CORE_RUNTIME");
+  printf("stillfail_host_android_test (STILLFAIL_CORE_DUAL): all 23 cases and 8 dual-core cases passed\n");
+#else
   printf("stillfail_host_android_test: all 23 cases passed\n");
+#endif
   return 0;
 }

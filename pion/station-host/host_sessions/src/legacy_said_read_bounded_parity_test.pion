@@ -1,0 +1,799 @@
+///| Parity tests for `station/test/legacy-said-read-bounded.test.ts`:
+///| - bounded sidebar read vm_steps for changed-away & ignored old keys (80 vs 800 + full-scan counterexample)
+///| - 0/63/64/65 pending dirty-key threshold
+///| - per-chat dirty drain isolation & abort-trigger rollback
+///| - global & per-chat dirty drain bounded vm_steps (80 vs 800 + full-scan counterexample) & 64-bit numeric key order
+///| - unrelated 64-bit edit entry safety
+///| - concurrent external writer modifying scanned boundary during said_step
+///| - WAL read snapshot isolation during dirty backlog
+///| - ReadIndexBuilder handover gate + sharedChats resume after folding dirty keys
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_requested"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn w6ls_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("legacy-said-read-bounded failed: " + msg)
+  }
+}
+
+fn w6ls_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn w6ls_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+fn w6ls_install_legacy_said(db : sql_db::Db) -> Unit {
+  w6ls_exec(
+    db,
+    "CREATE TABLE IF NOT EXISTS legacy_said_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,scanned INTEGER NOT NULL,cursor_thread INTEGER,cursor_n INTEGER,end_thread INTEGER,end_n INTEGER) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS legacy_said_build(thread INTEGER NOT NULL,n INTEGER NOT NULL,author_kind TEXT NOT NULL,author TEXT NOT NULL,PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS legacy_said_dirty(thread INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE VIEW IF NOT EXISTS legacy_said AS " +
+    "SELECT e.thread,e.n,e.author_kind,e.author FROM legacy_said_meta m CROSS JOIN entries e WHERE m.id=1 AND m.scanned=0 AND e.kind='message' AND e.letter IS NULL " +
+    "UNION ALL SELECT s.thread,s.n,s.author_kind,s.author FROM legacy_said_meta m CROSS JOIN legacy_said_build s WHERE m.id=1 AND m.scanned=1 AND NOT EXISTS (SELECT 1 FROM legacy_said_dirty d WHERE d.thread=s.thread AND d.n=s.n) " +
+    "UNION ALL SELECT d.thread,d.n,e.author_kind,e.author FROM legacy_said_meta m CROSS JOIN legacy_said_dirty d CROSS JOIN entries e ON e.thread=d.thread AND e.n=d.n WHERE m.id=1 AND m.scanned=1 AND e.kind='message' AND e.letter IS NULL;" +
+    "CREATE TRIGGER IF NOT EXISTS legacy_said_ins BEFORE INSERT ON entries BEGIN INSERT OR IGNORE INTO legacy_said_dirty(thread,n) VALUES(NEW.thread,NEW.n); END;" +
+    "CREATE TRIGGER IF NOT EXISTS legacy_said_upd AFTER UPDATE OF thread,n,kind,author_kind,author,letter ON entries BEGIN INSERT OR IGNORE INTO legacy_said_dirty(thread,n) VALUES(OLD.thread,OLD.n); INSERT OR IGNORE INTO legacy_said_dirty(thread,n) VALUES(NEW.thread,NEW.n); END;" +
+    "CREATE TRIGGER IF NOT EXISTS legacy_said_del AFTER DELETE ON entries BEGIN INSERT OR IGNORE INTO legacy_said_dirty(thread,n) VALUES(OLD.thread,OLD.n); END;",
+  )
+  let max_row = match db.first("SELECT thread, n FROM entries ORDER BY thread DESC, n DESC LIMIT 1", []) {
+    Ok(r) => r
+    Err(e) => panic("max entry: " + e.message)
+  }
+  match max_row {
+    Some(r) => {
+      let et = match r.get("thread") { Some(v) => v; None => base_codec::json_null() }
+      let en = match r.get("n") { Some(v) => v; None => base_codec::json_null() }
+      match db.run("INSERT OR REPLACE INTO legacy_said_meta VALUES(1,1,0,NULL,NULL,?1,?2)", [et, en]) {
+        Ok(_) => ()
+        Err(e) => panic("meta seed: " + e.message)
+      }
+    }
+    None => w6ls_exec(db, "INSERT OR REPLACE INTO legacy_said_meta VALUES(1,1,1,NULL,NULL,NULL,NULL);")
+  }
+}
+
+fn w6ls_prepare_legacy_said(db : sql_db::Db) -> Unit {
+  let mut steps = 0
+  let mut done = false
+  while !done {
+    steps += 1
+    w6ls_must(steps < 2000, "legacy said_step must converge")
+    match builders_legacy::said_step(db) {
+      Ok(d) => done = d
+      Err(e) => panic("said_step: " + step_err(e))
+    }
+  }
+}
+
+fn w6ls_is_said_pending(r : Result[base_codec::Json, readops_core::ReadError]) -> Bool {
+  match r {
+    Err(readops_core::ReadError::Refused(503, m)) => m.starts_with(readops_core::SAID_PENDING)
+    _ => false
+  }
+}
+
+fn w6ls_check_said(j : base_codec::Json, want_n : Int, want_kind : String, want_author : String, want_other : Int) -> Unit {
+  let n = match base_codec::json_get(j, "n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+  let ak = match base_codec::json_get(j, "authorKind") { Some(Str(s)) => s; _ => "" }
+  let au = match base_codec::json_get(j, "author") { Some(Str(s)) => s; _ => "" }
+  let ot = match base_codec::json_get(j, "other") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+  w6ls_must(
+    n == want_n && ak == want_kind && au == want_author && ot == want_other,
+    "expected said {n=" + want_n.to_string() + ",kind=" + want_kind + ",author=" + want_author + ",other=" + want_other.to_string() + "} got " + sql_db::stringify_json(j),
+  )
+}
+
+fn w6ls_temp_dir(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  w6ls_must(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn w6ls_rm_db(dir : String, path : String) -> Unit {
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(legacy-said-read-bounded): changed-away & ignored bounded vm_steps (80 vs 800 + full-scan counterexample) and 0/63/64/65 threshold" {
+  let scenarios : Array[String] = ["changed-away", "ignored"]
+  for scenario in scenarios {
+    let steps_by_size : Array[Int] = []
+    let full_scan_steps : Array[Int] = []
+    let sizes : Array[Int] = [80, 800]
+    for size in sizes {
+      let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+      let db = st.db
+      w6ls_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1);")
+      w6ls_exec(db, "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,1,'message','agent','worker','occupied',1);")
+      if scenario == "changed-away" {
+        match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          for n in 2..<(size + 2) {
+            let _ = t.run(
+              "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'message','agent','worker',?2,?1)",
+              [base_codec::json_int(n), base_codec::json_str("t-" + n.to_string())],
+            )?
+          }
+          Ok(())
+        }) {
+          Ok(_) => ()
+          Err(e) => panic("seed changed-away: " + e.message)
+        }
+      }
+      w6ls_install_legacy_said(db)
+      w6ls_exec(db, "DROP INDEX IF EXISTS entries_said;")
+      w6ls_must(station_store::install_said_state_index(db).is_ok(), "install_said_state_index")
+      w6ls_prepare_legacy_said(db)
+      if scenario == "changed-away" {
+        w6ls_exec(db, "UPDATE entries SET letter='letter' WHERE thread=1 AND n>1;")
+      } else {
+        match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          for n in 2..<(size + 2) {
+            let _ = t.run(
+              "INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'message','agent','worker','occupied',?1)",
+              [base_codec::json_int(n)],
+            )?
+          }
+          Ok(())
+        }) {
+          Ok(_) => ()
+          Err(e) => panic("seed ignored: " + e.message)
+        }
+      }
+      // Measure real production said_of vm_steps (must be non-zero and O(1) across 80 vs 800)
+      let mut prod_vm = 0
+      db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { prod_vm += vm }))
+      let r = readops_chats::said_of(db, true, sql_db::int64_to_json(1L))
+      db.set_query_observer(None)
+      w6ls_must(prod_vm > 0, "production said_of must record non-zero vm_steps")
+      steps_by_size.push(prod_vm)
+
+      // Full-scan counterexample: scanning all dirty rows scales linearly with 80 vs 800
+      let mut scan_vm = 0
+      db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { scan_vm += vm }))
+      let _ = db.all("SELECT d.thread, d.n FROM legacy_said_dirty d WHERE d.thread=1 AND d.n > 0", [])
+      db.set_query_observer(None)
+      full_scan_steps.push(scan_vm)
+
+      // Bounded said_step converges and returns exact {n:1, authorKind:"agent", author:"worker", other:1}
+      let final_said = match r {
+        Ok(j) => j
+        Err(readops_core::ReadError::Refused(503, m)) if m.starts_with(readops_core::SAID_PENDING) => {
+          let mut scan : Option[builders_requested::SaidScan] = None
+          let mut done = false
+          let mut iters = 0
+          while !done {
+            iters += 1
+            w6ls_must(iters < 100, "said_step converges for " + scenario)
+            match builders_requested::said_step(db, 1L, scan, fn() -> String { "tok-" + iters.to_string() }, fn() -> Bool { true }, limit=64) {
+              Ok((d, next)) => {
+                done = d
+                scan = next
+              }
+              Err(e) => panic("said_step: " + step_err(e))
+            }
+          }
+          match readops_chats::said_of(db, true, sql_db::int64_to_json(1L)) {
+            Ok(j) => j
+            Err(e) => panic("said_of after prepare: " + readops_core::read_error_message(e))
+          }
+        }
+        Err(e) => panic("unexpected said_of err: " + readops_core::read_error_message(e))
+      }
+      w6ls_check_said(final_said, 1, "agent", "worker", 1)
+      db.close()
+    }
+    // Production vm_steps stays bounded across 10x growth (80 -> 800), whereas full scan grows > 5x
+    w6ls_must(
+      steps_by_size[1] <= steps_by_size[0] * 2 + 200,
+      scenario + " production vm_steps unbounded: 80=" + steps_by_size[0].to_string() + " 800=" + steps_by_size[1].to_string(),
+    )
+    w6ls_must(
+      full_scan_steps[1] > full_scan_steps[0] * 5,
+      scenario + " full-scan counterexample must grow >5x: 80=" + full_scan_steps[0].to_string() + " 800=" + full_scan_steps[1].to_string(),
+    )
+  }
+
+  // 0, 63, 64, 65 pending dirty keys threshold
+  let pendings : Array[Int] = [0, 63, 64, 65]
+  for pending in pendings {
+    let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+    let db = st.db
+    w6ls_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','tp',1);")
+    w6ls_exec(
+      db,
+      "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,1,'message','agent','worker','occupied',1),(1,2,'message','person','alice','said',2);",
+    )
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 3..<132 {
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'edit','agent','worker',?2,?1)",
+          [base_codec::json_int(n), base_codec::json_str("edit-" + n.to_string())],
+        )?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed edits: " + e.message)
+    }
+    w6ls_install_legacy_said(db)
+    w6ls_exec(db, "DROP INDEX IF EXISTS entries_said;")
+    w6ls_must(station_store::install_said_state_index(db).is_ok(), "install_said_state_index")
+    w6ls_prepare_legacy_said(db)
+    if pending > 0 {
+      w6ls_exec(db, "UPDATE entries SET author='temporary' WHERE thread=1 AND n=1; UPDATE entries SET author='worker' WHERE thread=1 AND n=1;")
+    }
+    if pending > 1 {
+      match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<(pending - 1) {
+          let n = 132 + i
+          let _ = t.run(
+            "INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'message','agent','worker','occupied',?1)",
+            [base_codec::json_int(n)],
+          )?
+        }
+        Ok(())
+      }) {
+        Ok(_) => ()
+        Err(e) => panic("seed pending: " + e.message)
+      }
+    }
+    w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1", []) == pending, "dirty count == " + pending.to_string())
+    let res = readops_chats::said_of(db, true, sql_db::int64_to_json(1L))
+    if pending <= 64 {
+      match res {
+        Ok(j) => w6ls_check_said(j, 2, "person", "alice", 1)
+        Err(e) => panic("pending=" + pending.to_string() + " should succeed: " + readops_core::read_error_message(e))
+      }
+    } else {
+      w6ls_must(w6ls_is_said_pending(res), "pending=65 must throw SAID_PENDING")
+      let mut scan : Option[builders_requested::SaidScan] = None
+      let mut done = false
+      let mut iters = 0
+      while !done {
+        iters += 1
+        w6ls_must(iters <= 10, "said_step drains 65 dirty keys within 10 slices")
+        match builders_requested::said_step(db, 1L, scan, fn() -> String { "p65-" + iters.to_string() }, fn() -> Bool { true }, limit=64) {
+          Ok((d, next)) => {
+            done = d
+            scan = next
+          }
+          Err(e) => panic("said_step p65: " + step_err(e))
+        }
+      }
+      match readops_chats::said_of(db, true, sql_db::int64_to_json(1L)) {
+        Ok(j) => w6ls_check_said(j, 2, "person", "alice", 1)
+        Err(e) => panic("said_of after p65 prepare: " + readops_core::read_error_message(e))
+      }
+    }
+    db.close()
+  }
+}
+
+test "parity(legacy-said-read-bounded): dirty drain rollback, bounded vm_steps (80 vs 800), 64-bit key order, and unrelated 64-bit edits" {
+  // 1. Per-chat dirty drain rollback & isolation via builders_requested::said_step + builders_legacy::said_maintenance
+  let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  w6ls_exec(
+    db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','a',1),(2,'ember','CHAT','b',1);",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for tid in 1..<3 {
+      for n in 1..<81 {
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(?1,?2,'message','person','alice',?2)",
+          [base_codec::json_int(tid), base_codec::json_int(n)],
+        )?
+      }
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed drain: " + e.message)
+  }
+  w6ls_install_legacy_said(db)
+  w6ls_exec(db, "DROP INDEX IF EXISTS entries_said;")
+  w6ls_must(station_store::install_said_state_index(db).is_ok(), "install_said_state_index")
+  w6ls_prepare_legacy_said(db)
+  w6ls_exec(db, "UPDATE entries SET author='bob' WHERE thread IN (1,2);")
+  w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1", []) == 80, "thread 1 has 80 dirty")
+  w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=2", []) == 80, "thread 2 has 80 dirty")
+  w6ls_exec(
+    db,
+    "CREATE TRIGGER fail_said_drain BEFORE INSERT ON legacy_said_build WHEN NEW.thread=1 BEGIN SELECT RAISE(ABORT,'stop drain'); END;",
+  )
+  match builders_requested::said_step(db, 1L, None, fn() -> String { "rb-1" }, fn() -> Bool { true }, limit=64) {
+    Err(builders_core::StepError::Sql(e)) => w6ls_must(e.message.contains("stop drain"), "expected stop drain, got " + e.message)
+    _ => panic("expected abort trigger error")
+  }
+  w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1", []) == 80, "rollback kept thread 1 at 80")
+  w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=2", []) == 80, "thread 2 untouched at 80")
+  w6ls_exec(db, "DROP TRIGGER fail_said_drain;")
+  match builders_requested::said_step(db, 1L, None, fn() -> String { "rb-2" }, fn() -> Bool { true }, limit=64) {
+    Ok((false, _)) => ()
+    _ => panic("first 64-key drain slice should return done=false")
+  }
+  w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1", []) == 16, "thread 1 drained 64 -> 16")
+  w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=2", []) == 80, "thread 2 still 80")
+  // Remaining 16 dirty keys (<= 64) let said_step complete immediately without touching thread 2
+  match builders_requested::said_step(db, 1L, None, fn() -> String { "rb-3" }, fn() -> Bool { true }, limit=64) {
+    Ok(_) => ()
+    Err(e) => panic("second drain slice: " + step_err(e))
+  }
+  w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1", []) <= 16, "thread 1 dirty <= 16")
+  w6ls_must(w6ls_count(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=2", []) == 80, "thread 2 still isolated at 80")
+  db.close()
+
+  // 2. Bounded vm_steps for global dirty drain (builders_legacy::said_maintenance) across 80 vs 800 + full-scan counterexample
+  let drain_vm : Array[Int] = []
+  let scan_vm : Array[Int] = []
+  let sizes : Array[Int] = [80, 800]
+  for size in sizes {
+    let s2 = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+    let d2 = s2.db
+    w6ls_install_legacy_said(d2)
+    w6ls_exec(d2, "UPDATE legacy_said_meta SET scanned=1 WHERE id=1;")
+    match d2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(size + 1) {
+        let _ = t.run("INSERT INTO legacy_said_dirty(thread,n) VALUES(2,?1),(10,?1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed dirty: " + e.message)
+    }
+    let mut vm = 0
+    d2.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { vm += v }))
+    let done = match builders_legacy::said_maintenance(d2) { Ok(b) => b; Err(e) => panic("said_maintenance: " + step_err(e)) }
+    d2.set_query_observer(None)
+    w6ls_must(!done && vm > 0, "bounded said_maintenance must run one batch with vm_steps > 0")
+    drain_vm.push(vm)
+
+    let mut svm = 0
+    d2.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { svm += v }))
+    let _ = d2.all("SELECT thread, n FROM legacy_said_dirty WHERE n > 0", [])
+    d2.set_query_observer(None)
+    scan_vm.push(svm)
+    d2.close()
+  }
+  w6ls_must(
+    drain_vm[1] <= drain_vm[0] * 2 + 200,
+    "global dirty drain vm_steps must stay bounded: 80=" + drain_vm[0].to_string() + " 800=" + drain_vm[1].to_string(),
+  )
+  w6ls_must(
+    scan_vm[1] > scan_vm[0] * 5,
+    "full-scan counterexample must grow >5x: 80=" + scan_vm[0].to_string() + " 800=" + scan_vm[1].to_string(),
+  )
+
+  // 2b. Bounded vm_steps for per-chat dirty drain (builders_requested::said_step) across 80 vs 800 keys
+  // Isolates the legacy_said_dirty key-selection SELECT so ORDER BY d.n -> ORDER BY (d.n+0) fails loudly.
+  let chat_drain_vm : Array[Int] = []
+  let chat_pick_vm : Array[Int] = []
+  let chat_scan_vm : Array[Int] = []
+  for size in sizes {
+    let sc = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+    let dc = sc.db
+    w6ls_install_legacy_said(dc)
+    w6ls_exec(dc, "UPDATE legacy_said_meta SET scanned=1 WHERE id=1;")
+    match dc.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(size + 1) {
+        let _ = t.run("INSERT INTO legacy_said_dirty(thread,n) VALUES(2,?1),(10,?1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed per-chat dirty: " + e.message)
+    }
+    let mut cvm = 0
+    let mut pick_hits = 0
+    let mut pick_vm = 0
+    dc.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit {
+      cvm += v
+      if sql.contains("FROM legacy_said_dirty") && sql.contains("SELECT") {
+        pick_hits += 1
+        pick_vm += v
+      }
+    }))
+    let (cdone, _) = match builders_requested::said_step(dc, 2L, None, fn() -> String { "pc" }, fn() -> Bool { true }, limit=64) {
+      Ok(r) => r
+      Err(e) => panic("per-chat said_step: " + step_err(e))
+    }
+    dc.set_query_observer(None)
+    w6ls_must(!cdone && cvm > 0 && pick_hits > 0 && pick_vm > 0, "per-chat said_step must run one bounded batch with dirty key-selection query observed")
+    chat_drain_vm.push(cvm)
+    chat_pick_vm.push(pick_vm)
+
+    let mut csvm = 0
+    dc.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { csvm += v }))
+    let _ = dc.all("SELECT thread, n FROM legacy_said_dirty WHERE thread=2 ORDER BY (n+0) LIMIT 64", [])
+    dc.set_query_observer(None)
+    chat_scan_vm.push(csvm)
+    dc.close()
+  }
+  w6ls_must(
+    chat_pick_vm[1] <= chat_pick_vm[0] + 200,
+    "per-chat dirty key-selection vm_steps must stay O(1): 80=" + chat_pick_vm[0].to_string() + " 800=" + chat_pick_vm[1].to_string(),
+  )
+  w6ls_must(
+    chat_drain_vm[1] <= chat_drain_vm[0] * 2 + 200,
+    "per-chat dirty drain total vm_steps must stay bounded: 80=" + chat_drain_vm[0].to_string() + " 800=" + chat_drain_vm[1].to_string(),
+  )
+  w6ls_must(
+    chat_scan_vm[1] > chat_scan_vm[0] * 5,
+    "per-chat temp-sort counterexample must grow >5x: 80=" + chat_scan_vm[0].to_string() + " 800=" + chat_scan_vm[1].to_string(),
+  )
+
+  // 3. Numeric key order including 64-bit keys (2, 10, 100, 9007199254740993) for both per-chat & global drain
+  let s3 = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let d3 = s3.db
+  w6ls_install_legacy_said(d3)
+  w6ls_exec(d3, "UPDATE legacy_said_meta SET scanned=1 WHERE id=1;")
+  w6ls_exec(d3, "INSERT INTO legacy_said_dirty(thread,n) VALUES(2,2),(2,10),(2,100),(2,9007199254740993),(10,1);")
+  match d3.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<65 {
+      let _ = t.run("INSERT INTO legacy_said_dirty(thread,n) VALUES(2,?1)", [sql_db::int64_to_json(9007199254740993L + i.to_int64())])?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed extra dirty: " + e.message)
+  }
+  match builders_requested::said_step(d3, 2L, None, fn() -> String { "ord" }, fn() -> Bool { true }, limit=2) {
+    Ok(_) => ()
+    Err(e) => panic("said_step order: " + step_err(e))
+  }
+  let rem = match d3.all("SELECT CAST(thread AS TEXT) AS t, CAST(n AS TEXT) AS n FROM legacy_said_dirty WHERE (thread=2 AND n<=9007199254740993) OR thread=10 ORDER BY thread, n", []) {
+    Ok(rs) => rs
+    Err(e) => panic("rem: " + e.message)
+  }
+  w6ls_must(rem.length() == 3, "3 remaining sentinel dirty keys after per-chat drain of 2")
+  w6ls_must(text_column(rem[0], "t") == "2" && text_column(rem[0], "n") == "100", "per-chat first remaining is (2,100)")
+  w6ls_must(text_column(rem[1], "t") == "2" && text_column(rem[1], "n") == "9007199254740993", "per-chat second remaining is (2,9007199254740993)")
+  w6ls_must(text_column(rem[2], "t") == "10" && text_column(rem[2], "n") == "1", "per-chat third remaining is (10,1)")
+  d3.close()
+
+  // 3b. Global said_maintenance numeric key order including 64-bit keys (64 keys <= 72 drained, leaving 100 & 9007199254740993 & (10,1))
+  let s3g = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let d3g = s3g.db
+  w6ls_install_legacy_said(d3g)
+  w6ls_exec(d3g, "UPDATE legacy_said_meta SET scanned=1 WHERE id=1;")
+  w6ls_exec(d3g, "INSERT INTO legacy_said_dirty(thread,n) VALUES(2,2),(2,10),(2,100),(2,9007199254740993),(10,1);")
+  match d3g.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 11..<73 {
+      let _ = t.run("INSERT INTO legacy_said_dirty(thread,n) VALUES(2,?1)", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed global order: " + e.message)
+  }
+  match builders_legacy::said_maintenance(d3g) {
+    Ok(false) => ()
+    _ => panic("global said_maintenance batch must drain 64 of 67 keys and return false")
+  }
+  let grem = match d3g.all("SELECT CAST(thread AS TEXT) AS t, CAST(n AS TEXT) AS n FROM legacy_said_dirty ORDER BY thread, n", []) {
+    Ok(rs) => rs
+    Err(e) => panic("grem: " + e.message)
+  }
+  w6ls_must(grem.length() == 3, "global drain leaves exact 3 keys")
+  w6ls_must(text_column(grem[0], "t") == "2" && text_column(grem[0], "n") == "100", "global first remaining is (2,100)")
+  w6ls_must(text_column(grem[1], "t") == "2" && text_column(grem[1], "n") == "9007199254740993", "global second remaining is (2,9007199254740993)")
+  w6ls_must(text_column(grem[2], "t") == "10" && text_column(grem[2], "n") == "1", "global third remaining is (10,1)")
+  d3g.close()
+
+  // 4. Unrelated 64-bit edit entries do not break bounded sidebar probe
+  let s4 = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let d4 = s4.db
+  w6ls_exec(d4, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','big64',1);")
+  w6ls_exec(d4, "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,1,'message','agent','worker','occupied',1);")
+  match d4.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<70 {
+      let n64 = 9007199254741000L + i.to_int64()
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'edit','agent','worker',?2,1)",
+        [sql_db::int64_to_json(n64), base_codec::json_str("edit-" + i.to_string())],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed 64bit edits: " + e.message)
+  }
+  w6ls_install_legacy_said(d4)
+  w6ls_exec(d4, "DROP INDEX IF EXISTS entries_said;")
+  w6ls_must(station_store::install_said_state_index(d4).is_ok(), "install_said_state_index")
+  w6ls_prepare_legacy_said(d4)
+  match d4.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 2..<67 {
+      let _ = t.run(
+        "INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'message','agent','worker','occupied',1)",
+        [base_codec::json_int(n)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed ignored 65: " + e.message)
+  }
+  w6ls_must(w6ls_is_said_pending(readops_chats::said_of(d4, true, sql_db::int64_to_json(1L))), "65 dirty keys pending")
+  let mut scan4 : Option[builders_requested::SaidScan] = None
+  let mut done4 = false
+  while !done4 {
+    match builders_requested::said_step(d4, 1L, scan4, fn() -> String { "big64" }, fn() -> Bool { true }, limit=64) {
+      Ok((d, next)) => {
+        done4 = d
+        scan4 = next
+      }
+      Err(e) => panic("said_step big64: " + step_err(e))
+    }
+  }
+  match readops_chats::said_of(d4, true, sql_db::int64_to_json(1L)) {
+    Ok(j) => w6ls_check_said(j, 1, "agent", "worker", 1)
+    Err(e) => panic("said_of big64: " + readops_core::read_error_message(e))
+  }
+  d4.close()
+}
+
+test "parity(legacy-said-read-bounded): concurrent writer boundary change, WAL snapshot isolation, and ReadIndexBuilder handover resume" {
+  // 1. External writer modifies already-scanned boundary during said_step folding
+  let dir1 = w6ls_temp_dir("w6-said-writer")
+  let path1 = dir1 + "/stillfail.db"
+  let st1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic("open1: " + e.message) }
+  let db1 = st1.db
+  let old1 = match sql_db::Db::attach(path1) { Ok(d) => d; Err(e) => panic("attach1: " + e.message) }
+  w6ls_exec(db1, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','w1',1);")
+  w6ls_exec(db1, "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,1,'message','agent','worker','t1',1);")
+  match db1.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 2..<201 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'message','person','alice',?2,?1)",
+        [base_codec::json_int(n), base_codec::json_str("t" + n.to_string())],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed w1: " + e.message)
+  }
+  w6ls_install_legacy_said(db1)
+  w6ls_exec(db1, "DROP INDEX IF EXISTS entries_said;")
+  w6ls_must(station_store::install_said_state_index(db1).is_ok(), "install_said_state_index")
+  w6ls_prepare_legacy_said(db1)
+  w6ls_exec(db1, "UPDATE thread_state SET said_other_known=0 WHERE thread=1;")
+  let mut scan = match builders_requested::said_step(db1, 1L, None, fn() -> String { "w-init" }, fn() -> Bool { true }, limit=64) {
+    Ok((false, Some(sc))) => Some(sc)
+    _ => panic("initial said_step must return active scan")
+  }
+  scan = match builders_requested::said_step(db1, 1L, scan, fn() -> String { "w-1" }, fn() -> Bool { true }, limit=64) {
+    Ok((false, Some(sc))) => Some(sc)
+    _ => panic("first 64-row scan slice must continue")
+  }
+  w6ls_exec(old1, "UPDATE entries SET author='bob' WHERE thread=1 AND n=160;")
+  match old1.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 400..<500 {
+      let _ = t.run(
+        "INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'message','agent','worker','t1',?1)",
+        [base_codec::json_int(n)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("old1 dirty: " + e.message)
+  }
+  let mut changed = false
+  let mut done1 = false
+  let mut steps1 = 0
+  while !done1 {
+    steps1 += 1
+    w6ls_must(steps1 <= 30, "concurrent said_step must converge")
+    match builders_requested::said_step(
+      db1,
+      1L,
+      scan,
+      fn() -> String { "w-loop-" + steps1.to_string() },
+      fn() -> Bool {
+        if !changed {
+          w6ls_exec(old1, "UPDATE entries SET author='carol' WHERE thread=1 AND n=180;")
+          changed = true
+        }
+        true
+      },
+      limit=64,
+    ) {
+      Ok((d, next)) => {
+        done1 = d
+        scan = next
+      }
+      Err(e) => panic("said_step finish: " + step_err(e))
+    }
+  }
+  w6ls_must(changed, "concurrent writer callback ran")
+  match readops_chats::said_of(db1, true, sql_db::int64_to_json(1L)) {
+    Ok(j) => w6ls_check_said(j, 200, "person", "alice", 180)
+    Err(e) => panic("said_of w1: " + readops_core::read_error_message(e))
+  }
+  old1.close()
+  db1.close()
+  w6ls_rm_db(dir1, path1)
+
+  // 2. WAL read snapshot isolation when external writer creates dirty backlog
+  let dir2 = w6ls_temp_dir("w6-said-snap")
+  let path2 = dir2 + "/stillfail.db"
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("open2: " + e.message) }
+  let db2 = st2.db
+  let old2 = match sql_db::Db::attach(path2) { Ok(d) => d; Err(e) => panic("attach2: " + e.message) }
+  w6ls_exec(db2, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','snap',1);")
+  w6ls_exec(
+    db2,
+    "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,1,'message','agent','worker','t1',1),(1,2,'message','person','alice','t2',2);",
+  )
+  match db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 3..<72 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'edit','agent','worker',?2,?1)",
+        [base_codec::json_int(n), base_codec::json_str("t" + n.to_string())],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed snap: " + e.message)
+  }
+  w6ls_install_legacy_said(db2)
+  w6ls_exec(db2, "DROP INDEX IF EXISTS entries_said;")
+  w6ls_must(station_store::install_said_state_index(db2).is_ok(), "install_said_state_index")
+  w6ls_prepare_legacy_said(db2)
+  let snap2 = match sql_db::Db::attach(path2) { Ok(d) => d; Err(e) => panic("snap2: " + e.message) }
+  w6ls_exec(snap2, "BEGIN;")
+  match readops_chats::said_of(snap2, true, sql_db::int64_to_json(1L)) {
+    Ok(j) => w6ls_check_said(j, 2, "person", "alice", 1)
+    Err(e) => panic("snap before: " + readops_core::read_error_message(e))
+  }
+  match old2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 100..<170 {
+      let _ = t.run(
+        "INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,?1,'message','agent','worker','t1',?1)",
+        [base_codec::json_int(n)],
+      )?
+    }
+    let _ = t.exec("UPDATE entries SET author='bob' WHERE thread=1 AND n=2;")?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("old2 backlog: " + e.message)
+  }
+  // Open read transaction still sees original snapshot (`alice`), unaffected by external dirty backlog
+  match readops_chats::said_of(snap2, true, sql_db::int64_to_json(1L)) {
+    Ok(j) => w6ls_check_said(j, 2, "person", "alice", 1)
+    Err(e) => panic("snap during: " + readops_core::read_error_message(e))
+  }
+  w6ls_exec(snap2, "COMMIT;")
+  w6ls_must(w6ls_is_said_pending(readops_chats::said_of(snap2, true, sql_db::int64_to_json(1L))), "after COMMIT sees SAID_PENDING")
+  let mut scan2 : Option[builders_requested::SaidScan] = None
+  let mut done2 = false
+  while !done2 {
+    match builders_requested::said_step(db2, 1L, scan2, fn() -> String { "snap-d" }, fn() -> Bool { true }, limit=64) {
+      Ok((d, next)) => {
+        done2 = d
+        scan2 = next
+      }
+      Err(e) => panic("said_step snap: " + step_err(e))
+    }
+  }
+  match readops_chats::said_of(snap2, true, sql_db::int64_to_json(1L)) {
+    Ok(j) => w6ls_check_said(j, 2, "person", "bob", 1)
+    Err(e) => panic("snap after: " + readops_core::read_error_message(e))
+  }
+  snap2.close()
+  old2.close()
+  db2.close()
+  w6ls_rm_db(dir2, path2)
+
+  // 3. Handover wait/resume via production ReadIndexBuilder + answer_read_at_with_cancel(op="sharedChats")
+  let dir3 = w6ls_temp_dir("w6-said-handover")
+  let path3 = dir3 + "/stillfail.db"
+  let st3 = match station_store::Store::open(path3) { Ok(s) => s; Err(e) => panic("open3: " + e.message) }
+  let db3 = st3.db
+  w6ls_must(read_indexes(db3).is_ok(), "read_indexes")
+  w6ls_exec(
+    db3,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s','w','ember','thread','claude','cc','/w/s','s',1,1);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','said-request',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','ember',1);",
+  )
+  match db3.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<151 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,?1,'message','agent','worker',?1)",
+        [base_codec::json_int(n)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed ho: " + e.message)
+  }
+  w6ls_install_legacy_said(db3)
+  w6ls_exec(db3, "DROP INDEX IF EXISTS entries_said;")
+  w6ls_must(station_store::install_said_state_index(db3).is_ok(), "install_said_state_index")
+  w6ls_prepare_legacy_said(db3)
+  w6ls_exec(db3, "UPDATE entries SET letter='letter' WHERE thread=1 AND n>1;")
+  w6ls_must(w6ls_count(db3, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1", []) == 149, "149 dirty keys before handover")
+
+  let stop = host_runtime::CancelToken::new()
+  let viewer = base_codec::json_obj([
+    ("sub", base_codec::json_str("me")),
+    ("email", base_codec::json_str("me")),
+    ("name", base_codec::json_str("Me")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str("w")),
+    ("home", base_codec::json_bool(true)),
+    ("device", base_codec::json_str("d")),
+  ])
+  let b = ReadIndexBuilder::new(path3, stop, handover_open=false)
+  let cancel = host_runtime::CancelToken::new()
+  // Register said:1 waiter while handover is closed -> step_one must NOT touch dirty keys
+  let wch = match b.try_register_waiter(said_key(1L), cancel) {
+    Some(ch) => ch
+    None => panic("try_register_waiter(said:1) failed")
+  }
+  let ran_before = match b.step_one(db3) { Ok(v) => v; Err(_) => panic("step_one before handover") }
+  w6ls_must(!ran_before, "step_one must return false while handover_open=false")
+  w6ls_must(w6ls_count(db3, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1", []) == 149, "dirty keys untouched before handover release")
+  // Release handover -> bounded steps fold dirty keys and wake waiter
+  b.release_handover()
+  let mut iters = 0
+  while iters < 30 {
+    iters += 1
+    let did = match b.step_one(db3) { Ok(v) => v; Err(_) => panic("step_one after handover") }
+    if !did { break }
+  }
+  match wch.recv_timeout(100L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("said:1 waiter must be woken with Ok after release_handover")
+  }
+  if !host_shim::shell_active() {
+    let _ = host_shim::start(station_sys::tmpdir(), false)
+  }
+  let rep = answer_read_at_with_cancel(
+    db3,
+    dir3,
+    Map::new(),
+    "en",
+    "sharedChats",
+    [("viewer", viewer), ("sessions", base_codec::json_null()), ("threads", base_codec::json_null())],
+    1000L,
+    cancel,
+  )
+  w6ls_must(rep.status == 200, "sharedChats status 200, got " + rep.status.to_string() + " body=" + rep.body)
+  match readops_chats::said_of(db3, true, sql_db::int64_to_json(1L)) {
+    Ok(sj) => w6ls_check_said(sj, 1, "agent", "worker", 1)
+    Err(e) => panic("said_of after handover resume: " + readops_core::read_error_message(e))
+  }
+  w6ls_must(w6ls_count(db3, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1", []) <= 64, "dirty keys folded to <= 64")
+  b.stop()
+  db3.close()
+  w6ls_rm_db(dir3, path3)
+}

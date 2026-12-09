@@ -7,7 +7,7 @@ import { t } from "@stillfail/ui/i18n.ts";
 import { Button } from "@stillfail/ui/button.tsx";
 import { StandPage, type Illustration } from "@stillfail/ui/standPage.tsx";
 import { NAME } from "../channel.ts";
-import { begin, complete, deviceName, returnTo, SignInError } from "./signin.ts";
+import { begin, complete, deviceName, pendingReturn, returnTo, SignInError } from "./signin.ts";
 
 /** How long the sign-in's last step may take before the page offers a way out: it takes a second or two. */
 const SIGNING_IN_MS = 8000;
@@ -39,8 +39,10 @@ export function SignIn() {
   );
 }
 
-/** /auth/callback: the sign-in finished, then where it began. */
+/** /auth/callback: the sign-in finished, then where it began; one that failed or was called off tried again from
+ * there too (an invitation's link keeps its token: its page signs in again and comes back to it). */
 export function Callback() {
+  const [to] = useState(pendingReturn);
   const [error, setError] = useState<string | null>(null);
   const [slow, setSlow] = useState(false);
   useEffect(() => {
@@ -51,13 +53,13 @@ export function Callback() {
     return () => clearTimeout(timer);
   }, []);
   if (error !== null) {
-    return <Page title={t("web-login.failed")} lead={error}><Button variant="primary" onClick={() => void start("/")}>{t("web-login.again")}</Button></Page>;
+    return <Page title={t("web-login.failed")} lead={error}><Button variant="primary" onClick={() => void start(to)}>{t("web-login.again")}</Button></Page>;
   }
   if (!slow) return <Page title={t("web-login.signingIn")} />;
   return (
     <Page title={t("web-login.signingIn")} lead={t("web-login.slow")}>
       <Button variant="primary" onClick={() => location.reload()}>{t("web-login.reload")}</Button>
-      <Button onClick={() => location.replace("/")}>{t("web-login.again")}</Button>
+      <Button onClick={() => location.replace(to)}>{t("web-login.again")}</Button>
     </Page>
   );
 }

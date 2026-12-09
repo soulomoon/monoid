@@ -551,6 +551,10 @@ test("non-security mode PUT /vault/vaults: owner/admin creates & copies workspac
   } as never, []);
   assert.equal(safeRes.status, 400);
   assert.match(JSON.parse(String(safeRes.body)).error, /member carol is not in the lock/);
+  // (its code right after its words, the legacy code after it; the words as before)
+  const refused = JSON.parse(String(safeRes.body)) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(refused), ["error", "errorCode", "code"]);
+  assert.deepEqual(refused.errorCode, { key: "station.refused.vault.memberNotInLock" });
 });
 
 test("FB-85: non-security mode personalVaultLock scopes chains to the workspace so another workspace's account on the same device cannot overwrite the signer", async () => {

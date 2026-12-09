@@ -1,0 +1,406 @@
+import "base_codec"
+import "host_runtime"
+import "host_vault"
+import "sql_db"
+import "station_sys"
+
+fn w7_make_temp_dir(w : World, prefix : String) -> String {
+  let _ = w
+  let path = "/tmp/" + prefix + "_" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(path), "mkdir " + path)
+  path
+}
+
+fn w7_rm_temp_dir(w : World, path : String) -> Unit {
+  let stop = host_runtime::CancelToken::new()
+  let _ = host_vault::capture_command(w, "rm -rf '" + path + "'", "/tmp", [("PATH", "/usr/bin:/bin")], 5000L, stop)
+}
+
+fn w7_ed25519_openssh_pem(w : World, dir : String) -> String {
+  // Generate a real Ed25519 OpenSSH private key using ssh-keygen when available,
+  // or fall back to skipping only the ssh-add sub-check if ssh-add/ssh-keygen is absent.
+  let key_path = dir + "/id_ed25519"
+  let stop = host_runtime::CancelToken::new()
+  let got = host_vault::capture_command(
+    w,
+    "command -v ssh-keygen >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1 && ssh-keygen -q -t ed25519 -N '' -C 'test@ed' -f '" + key_path + "' >/dev/null 2>&1 && cat '" + key_path + "'",
+    dir,
+    [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+    10000L,
+    stop,
+  )
+  if got.code == Some(0) && got.out.contains("BEGIN OPENSSH PRIVATE KEY") {
+    got.out + "\n"
+  } else {
+    ""
+  }
+}
+
+fn keeper_exec_contract(w : World) -> Unit {
+  let dir = w7_make_temp_dir(w, "w7_keeper")
+  let db_path = dir + "/vault.db"
+  let db = need(sql_db::Db::create(db_path, wait_ms=2000), "create keeper db")
+  need(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  db.close()
+
+  let token = "ghp_wave7_secret_token_9876543210abcdef"
+  let stop = host_runtime::CancelToken::new()
+
+  need(host_vault::with_vault(w, db_path, fn(actor : host_vault::VaultActor) -> Unit {
+    let door = host_vault::VaultDoor::{ actor: actor, station: "st1", stop: stop, data: dir }
+    let empty_path_dir = w7_make_temp_dir(w, "w7_empty_path")
+
+    // 1. vault-keeper.test.ts:420-439: env mode hides raw & base64 secret, preserves exit code 3 and stderr
+    let env_secret = base_codec::json_obj([
+      ("kind", base_codec::json_str("token")),
+      ("name", base_codec::json_str("gh")),
+      ("fields", base_codec::json_obj([("value", base_codec::json_str(token))])),
+    ])
+    let env_grant = need(host_vault::RunGrant::incoming("r_env", "env", [], env_secret), "incoming env grant")
+    let ran_env = need(
+      door.execute(
+        w,
+        env_grant,
+        "printf \"%s\\n\" \"$GH_TOKEN\"; printf \"%s\" \"$STILLFAIL_SECRET\" | base64; echo done >&2; exit 3",
+        dir,
+        "GH_TOKEN",
+        60L,
+        [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+        host_vault::Keep::Sent(Mutex::new(clock_now_ms(w) / 1000L + 600L)),
+      ),
+      "execute env grant",
+    )
+    debug_assert(ran_env.code == Some(3), "env exit code 3")
+    debug_assert(!ran_env.output.contains(token), "env raw secret scrubbed: " + ran_env.output)
+    debug_assert(ran_env.output.contains("done"), "env stderr preserved: " + ran_env.output)
+    let parts = ran_env.output.split("[已隐藏]")
+    debug_assert(parts.length() - 1 >= 2, "env scrubbed both raw and base64 occurrences: " + ran_env.output)
+
+    // 2. vault-keeper.test.ts:465-485: empty PATH finds platform sh without leaking station env
+    let empty_env = [("PATH", empty_path_dir)]
+    let ran_empty = need(
+      door.execute(
+        w,
+        env_grant,
+        "printf \"%s:%s\\n\" \"$GH_TOKEN\" \"${HOME:-absent}\"; echo done >&2; exit 3",
+        empty_path_dir,
+        "GH_TOKEN",
+        60L,
+        empty_env,
+        host_vault::Keep::Sent(Mutex::new(clock_now_ms(w) / 1000L + 600L)),
+      ),
+      "execute env with empty PATH",
+    )
+    debug_assert(ran_empty.code == Some(3), "empty PATH exit code 3")
+    debug_assert(!ran_empty.output.contains(token), "empty PATH secret scrubbed")
+    debug_assert(ran_empty.output.contains("[已隐藏]:absent") && ran_empty.output.contains("done"), "empty PATH isolated env: " + ran_empty.output)
+
+    let cap_empty = host_vault::capture_command(
+      w,
+      "printf \"%s:%s\" kept-value \"${HOME:-absent}\"; echo said >&2",
+      empty_path_dir,
+      empty_env,
+      60000L,
+      stop,
+    )
+    debug_assert(cap_empty.code == Some(0), "capture empty PATH exit 0")
+    debug_assert(cap_empty.out == "kept-value:absent", "capture empty PATH out: " + cap_empty.out)
+    debug_assert(cap_empty.raw == "a2VwdC12YWx1ZTphYnNlbnQ=", "capture empty PATH raw base64: " + cap_empty.raw)
+    debug_assert(cap_empty.err.contains("said"), "capture empty PATH err: " + cap_empty.err)
+
+    // 3. vault-elsewhere.test.ts:166-169: failing capture scrubs captured stdout value from stderr
+    let cap_fail = host_vault::capture_command(
+      w,
+      "printf '" + token + "'; echo \"oops " + token + "\" >&2; exit 2",
+      dir,
+      [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+      120000L,
+      stop,
+    )
+    debug_assert(cap_fail.code == Some(2), "capture fail exit 2")
+    debug_assert(cap_fail.err.contains("oops [已隐藏]") && !cap_fail.err.contains(token), "capture fail scrubs stderr: " + cap_fail.err)
+
+    // 3b. P1-1 regression: >64 KiB stdout overflow discards BOTH stdout and stderr fail-closed (fixed diagnostic, zero stderr leak!)
+    let cap_overflow = host_vault::capture_command(
+      w,
+      "printf '%s\\n' '" + token + "'; head -c 70000 /dev/zero | tr '\\0' 'A'; echo \"leak " + token + " tail-secret\" >&2; exit 2",
+      dir,
+      [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+      120000L,
+      stop,
+    )
+    debug_assert(cap_overflow.too_long && cap_overflow.out == "" && cap_overflow.raw == "", "overflow clears out and raw")
+    debug_assert(cap_overflow.code == Some(2), "overflow preserves exit code 2")
+    debug_assert(cap_overflow.err == "command output exceeded 65536 bytes", "overflow returns fixed diagnostic only: " + cap_overflow.err)
+    debug_assert(!cap_overflow.err.contains(token) && !cap_overflow.err.contains("leak") && !cap_overflow.err.contains("tail-secret"), "overflow discards all child stderr")
+
+    // 3c. P1-2 regression: revoked capture prevents queued start AND aborts running child without delivering output
+    let marker = dir + "/should_not_exist"
+    let revoked_before = host_vault::capture_command(
+      w,
+      "touch '" + marker + "'; printf 'leaked'",
+      dir,
+      [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+      120000L,
+      stop,
+      active=fn() -> Bool { false },
+    )
+    debug_assert(revoked_before.code.is_none() && revoked_before.out == "" && revoked_before.raw == "", "pre-revoked capture never runs")
+    let check_marker = host_vault::capture_command(w, "test ! -e '" + marker + "'", dir, [("PATH", "/usr/bin:/bin")], 5000L, stop)
+    debug_assert(check_marker.code == Some(0), "pre-revoked capture did not touch marker file")
+
+    let held_until = Mutex::new(clock_now_ms(w) / 1000L + 600L)
+    let running_res : Channel[host_vault::Captured] = Channel::new(1)
+    let t_start = clock_monotonic_us()
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let got = host_vault::capture_command(
+          w,
+          "printf 'secret-before-revoke'; sleep 5",
+          dir,
+          [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+          120000L,
+          stop,
+          active=fn() -> Bool { host_vault::sent_grant_active(w, held_until) },
+        )
+        let _ = running_res.send(got)
+      })
+      sleep_ms(w, 80)
+      let _ = held_until.lock()
+      held_until.set(0L)
+      held_until.unlock()
+    })
+    let elapsed_ms = (clock_monotonic_us() - t_start) / 1000L
+    let aborted = match running_res.recv() { Some(r) => r; None => panic("missing aborted capture") }
+    debug_assert(elapsed_ms < 2500L, "revoked running capture aborted promptly: " + elapsed_ms.to_string() + "ms")
+    debug_assert(aborted.out == "" && aborted.raw == "" && aborted.code.is_none(), "revoked running capture delivers no secret")
+
+    // 4. vault-keeper.test.ts:398-418: ssh mode serves and signs with granted Ed25519 key (ssh-add -L & ssh-add -T)
+    let key_pem = w7_ed25519_openssh_pem(w, dir)
+    debug_assert(key_pem != "", "ssh-keygen and ssh-add must be available for SSH signing contract")
+    let ssh_secret = base_codec::json_obj([
+      ("kind", base_codec::json_str("ssh_key")),
+      ("name", base_codec::json_str("test-ed")),
+      ("fields", base_codec::json_obj([("private_key", base_codec::json_str(key_pem))])),
+    ])
+    let ssh_grant = need(host_vault::RunGrant::incoming("r_ssh", "ssh", [], ssh_secret), "incoming ssh grant")
+    let ran_ssh = need(
+      door.execute(
+        w,
+        ssh_grant,
+        "ssh-add -L > pub.key && cat pub.key && ssh-add -T pub.key",
+        dir,
+        "",
+        20L,
+        [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+        host_vault::Keep::Sent(Mutex::new(clock_now_ms(w) / 1000L + 600L)),
+      ),
+      "execute ssh grant",
+    )
+    debug_assert(ran_ssh.code == Some(0), "ssh-add -L & -T exit 0: " + ran_ssh.output)
+    debug_assert(ran_ssh.output.contains("ssh-ed25519 "), "ssh-add -L printed ed25519 pubkey: " + ran_ssh.output)
+
+    // 5. vault-elsewhere.test.ts:92-104: remote cwd + subdir execution with output scrubbing
+    let room_dir = dir + "/room"
+    let logs_dir = room_dir + "/logs"
+    let mk = host_vault::capture_command(w, "mkdir -p '" + logs_dir + "'", dir, [("PATH", "/usr/bin:/bin")], 5000L, stop)
+    debug_assert(mk.code == Some(0), "mkdir room/logs")
+    let ran_room = need(
+      door.execute(
+        w,
+        env_grant,
+        "pwd; echo \"token=$ROUTER_TOKEN\"",
+        room_dir,
+        "ROUTER_TOKEN",
+        60L,
+        [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+        host_vault::Keep::Sent(Mutex::new(clock_now_ms(w) / 1000L + 600L)),
+      ),
+      "execute remote room",
+    )
+    debug_assert(ran_room.code == Some(0) && ran_room.output.contains(room_dir) && ran_room.output.contains("token=[已隐藏]") && !ran_room.output.contains(token), "remote room scrubbed: " + ran_room.output)
+    let ran_sub = need(
+      door.execute(
+        w,
+        env_grant,
+        "pwd",
+        logs_dir,
+        "ROUTER_TOKEN",
+        60L,
+        [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+        host_vault::Keep::Sent(Mutex::new(clock_now_ms(w) / 1000L + 600L)),
+      ),
+      "execute remote subdir",
+    )
+    debug_assert(ran_sub.code == Some(0) && ran_sub.output.contains(logs_dir), "remote subdir cwd: " + ran_sub.output)
+    w7_rm_temp_dir(w, empty_path_dir)
+  }), "with_vault keeper_exec")
+  w7_rm_temp_dir(w, dir)
+}
+
+fn uses_revocation_contract(w : World) -> Unit {
+  let dir = w7_make_temp_dir(w, "w7_uses_rev")
+  let db_path = dir + "/uses.db"
+  let db = need(sql_db::Db::create(db_path, wait_ms=2000), "create uses db")
+  need(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  need(
+    db.exec(
+      "CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, title TEXT, conv TEXT, archived_at INTEGER);" +
+      "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, title TEXT, auto_title TEXT, home TEXT, hidden_by TEXT);" +
+      "CREATE INDEX threads_home ON threads(home);" +
+      "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, connect TEXT NOT NULL, joined_at INTEGER NOT NULL, left_at INTEGER, PRIMARY KEY(thread, session));" +
+      "CREATE INDEX thread_sessions_session ON thread_sessions(session);" +
+      "CREATE TABLE deliveries (thread INTEGER NOT NULL, n INTEGER NOT NULL, session TEXT NOT NULL, delivered_at INTEGER NOT NULL);" +
+      "CREATE INDEX deliveries_session ON deliveries(session, thread);" +
+      "CREATE TABLE latest_thread_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);" +
+      "INSERT INTO latest_thread_meta(id, version) VALUES(1, 1);" +
+      "CREATE TABLE latest_thread_scopes (session TEXT PRIMARY KEY, scan_after INTEGER, scan_end INTEGER, complete INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;" +
+      "CREATE TABLE latest_thread_rows (session TEXT NOT NULL, has_last INTEGER NOT NULL, last_delivery INTEGER NOT NULL, joined_at NOT NULL, member_rowid INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(session, has_last DESC, last_delivery DESC, joined_at DESC, member_rowid DESC)) WITHOUT ROWID;" +
+      "CREATE TABLE latest_thread_members (thread INTEGER NOT NULL, session TEXT NOT NULL, PRIMARY KEY(thread, session)) WITHOUT ROWID;" +
+      "CREATE TABLE vaults (ws TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws, id));" +
+      "CREATE TABLE vault_requests (ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws, id));",
+    ),
+    "uses ddl",
+  )
+  let _ = need(db.run("INSERT INTO sessions(key,ws,title,conv,archived_at) VALUES('s1','w','Fallback',NULL,NULL)", []), "s1")
+  let _ = need(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title,home,hidden_by) VALUES(1,'slack','C','t1','First Chat',NULL,NULL,NULL)", []), "t1")
+  let _ = need(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title,home,hidden_by) VALUES(2,'slack','C','t2','Latest Chat',NULL,NULL,NULL)", []), "t2")
+  let _ = need(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES(1,'s1','slack',10,NULL)", []), "ts1")
+  let _ = need(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES(2,'s1','slack',20,NULL)", []), "ts2")
+  let _ = need(db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'s1',10)", []), "d1")
+  let _ = need(db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,'s1',50)", []), "d2")
+  let _ = need(
+    db.run(
+      "INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r1','s1','granted',?1)",
+      [base_codec::json_str("{\"ws\":\"w\",\"id\":\"r1\",\"vault\":\"v1\",\"owner\":\"bob@x.com\",\"at\":100,\"item\":\"i1\",\"session\":\"s1\",\"mode\":\"env\",\"status\":\"granted\"}")],
+    ),
+    "r1",
+  )
+  let _ = need(
+    db.run(
+      "INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r_plain_use','s1','granted',?1)",
+      [base_codec::json_str("{\"ws\":\"w\",\"id\":\"r_plain_use\",\"vault\":\"plain\",\"owner\":\"bob@x.com\",\"at\":101,\"item\":\"i_plain\",\"session\":\"s1\",\"mode\":\"env\",\"status\":\"granted\"}")],
+    ),
+    "r_plain_use",
+  )
+  let _ = need(
+    db.run(
+      "INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r_live','s1','pending',?1)",
+      [base_codec::json_str("{\"ws\":\"w\",\"id\":\"r_live\",\"vault\":\"plain\",\"owner\":\"bob@x.com\",\"at\":9999999999,\"item\":\"i_plain\",\"session\":\"s1\",\"mode\":\"env\",\"status\":\"pending\"}")],
+    ),
+    "r_live",
+  )
+  let _ = need(
+    db.run(
+      "INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r_old','s1','pending',?1)",
+      [base_codec::json_str("{\"ws\":\"w\",\"id\":\"r_old\",\"vault\":\"plain\",\"owner\":\"bob@x.com\",\"at\":1,\"item\":\"i_plain\",\"session\":\"s1\",\"mode\":\"env\",\"status\":\"pending\"}")],
+    ),
+    "r_old",
+  )
+  db.close()
+
+  let stop = host_runtime::CancelToken::new()
+  need(host_vault::with_vault(w, db_path, fn(actor : host_vault::VaultActor) -> Unit {
+    let door = host_vault::VaultDoor::{ actor: actor, station: "st1", stop: stop, data: dir }
+    let bob = host_vault::Member::{ sub: "bob", email: "bob@x.com", workspace: "w", role: "member", device: "dev1", lock_base: None, lock_proof: None }
+
+    // Top-level production `VaultDoor::member` GET /requests: cancelled token returns 503 without settling overdue r_old
+    let cancelled_tok = host_runtime::CancelToken::new()
+    host_runtime::cancel(cancelled_tok)
+    let (st_c, body_c) = door.member(w, bob, "GET", "/requests", "", "", cancel=Some(cancelled_tok))
+    debug_assert(st_c == 503 && body_c.contains("read_cancelled"), "VaultDoor::member GET /requests cancel -> 503: " + st_c.to_string() + " " + body_c)
+    let chk_db = need(sql_db::Db::attach(db_path, wait_ms=2000), "chk db")
+    let r_old_row = match chk_db.first("SELECT status FROM vault_requests WHERE ws='w' AND id='r_old'", []) { Ok(Some(r)) => r; _ => panic("r_old missing") }
+    debug_assert(match r_old_row.get("status") { Some(Str(s)) => s == "pending"; _ => false }, "cancelled VaultDoor::member GET /requests must not settle r_old")
+    chk_db.close()
+
+    // Top-level production `VaultDoor::member` GET /requests: mid-preparation cancellation of a live token returns 503
+    let req_lock_db = need(sql_db::Db::attach(db_path, wait_ms=2000), "req lock db")
+    need(req_lock_db.exec("BEGIN IMMEDIATE"), "req begin immediate")
+    let mid_tok = host_runtime::CancelToken::new()
+    let mid_ch : Channel[(Int, String)] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = mid_ch.send(door.member(w, bob, "GET", "/requests", "", "", cancel=Some(mid_tok)))
+      })
+      sleep_ms(w, 40)
+      host_runtime::cancel(mid_tok)
+      need(req_lock_db.exec("COMMIT"), "req commit")
+    })
+    req_lock_db.close()
+    let (st_mid, body_mid) = match mid_ch.recv() { Some(r) => r; None => panic("no mid-prep requests reply") }
+    debug_assert(st_mid == 503 && body_mid.contains("read_cancelled"), "VaultDoor::member GET /requests mid-prep cancel -> 503: " + st_mid.to_string() + " " + body_mid)
+
+    // Top-level production `VaultDoor::member` GET /requests: live uncancelled token prepares & returns r_live
+    let live_tok = host_runtime::CancelToken::new()
+    let (st_req, body_req) = door.member(w, bob, "GET", "/requests", "", "", cancel=Some(live_tok))
+    debug_assert(st_req == 200 && body_req.contains("r_live") && !body_req.contains("r_old"), "VaultDoor::member GET /requests live -> 200 with r_live: " + st_req.to_string() + " " + body_req)
+
+    // Hold a WAL write lock so `write_indexes` pauses during `NeedsLatestThread` preparation,
+    // then revoke membership before releasing the write lock!
+    let lock_db = need(sql_db::Db::attach(db_path, wait_ms=2000), "lock db")
+    need(lock_db.exec("BEGIN IMMEDIATE"), "begin immediate")
+    let permitted = AtomicInt::new(1)
+    let checks = AtomicInt::new(0)
+    let res_ch : Channel[host_vault::VaultReply] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let r = actor.uses(
+          host_vault::UsesQuery::{ workspace: "w", email: "bob@x.com", vault: "v1", limit: 50 },
+          stop,
+          fn() -> Bool {
+            let _ = checks.fetch_add(1)
+            permitted.load() == 1
+          },
+        )
+        let _ = res_ch.send(r)
+      })
+      sleep_ms(w, 40)
+      permitted.store(0)
+      need(lock_db.exec("COMMIT"), "commit")
+    })
+    lock_db.close()
+    let reply = match res_ch.recv() { Some(r) => r; None => panic("no uses reply") }
+    debug_assert(reply.status == 200 && reply.body == "{\"uses\":[]}", "revoked member across prep window gets empty uses: " + reply.body)
+    debug_assert(checks.load() == 2, "member_allowed checked before and after prep: " + checks.load().to_string())
+
+    // Top-level production `VaultDoor::member` GET /uses:
+    // - encrypted vault without enrolled lock -> 200 {"uses":[]}
+    // - encrypted vault with enrolled station + bob membership -> 200 with r1 & "Latest Chat"
+    // - encrypted vault after revoking bob from vaults.members -> 200 {"uses":[]}
+    // - plain library -> 200 with prepared "Latest Chat"
+    let (st_v1, body_v1) = door.member(w, bob, "GET", "/uses", "vault=v1", "")
+    debug_assert(st_v1 == 200 && body_v1 == "{\"uses\":[]}", "VaultDoor::member GET /uses unlocked v1 -> empty: " + st_v1.to_string() + " " + body_v1)
+    debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir mesh")
+    let cloud_json = "{\"origin\":\"https://stillfail.test\",\"station\":\"st1\",\"workspace\":\"w\",\"workspace_name\":\"W\",\"name\":\"studio\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}"
+    debug_assert(station_sys::write_file_atomic(dir + "/mesh/cloud.json", cloud_json.to_bytes()), "write cloud.json")
+    let v_db = need(sql_db::Db::attach(db_path, wait_ms=2000), "vaults db")
+    let _ = need(
+      v_db.run(
+        "INSERT INTO vaults(ws,id,seq,body) VALUES('w','v1',1,?1)",
+        [base_codec::json_str("{\"id\":\"v1\",\"members\":[\"bob\"]}")],
+      ),
+      "insert v1 member bob",
+    )
+    let (st_v1_ok, body_v1_ok) = door.member(w, bob, "GET", "/uses", "vault=v1", "")
+    debug_assert(st_v1_ok == 200 && body_v1_ok.contains("\"item\":\"i1\"") && body_v1_ok.contains("Latest Chat"), "VaultDoor::member GET /uses enrolled v1 member -> i1 + Latest Chat: " + st_v1_ok.to_string() + " " + body_v1_ok)
+    let _ = need(
+      v_db.run(
+        "UPDATE vaults SET body=?1 WHERE ws='w' AND id='v1'",
+        [base_codec::json_str("{\"id\":\"v1\",\"members\":[]}")],
+      ),
+      "revoke v1 member bob",
+    )
+    v_db.close()
+    let (st_v1_rev, body_v1_rev) = door.member(w, bob, "GET", "/uses", "vault=v1", "")
+    debug_assert(st_v1_rev == 200 && body_v1_rev == "{\"uses\":[]}", "VaultDoor::member GET /uses revoked v1 member -> empty: " + st_v1_rev.to_string() + " " + body_v1_rev)
+    let (st_pl, body_pl) = door.member(w, bob, "GET", "/uses", "vault=plain", "")
+    debug_assert(st_pl == 200 && body_pl.contains("Latest Chat"), "VaultDoor::member GET /uses plain -> Latest Chat: " + st_pl.to_string() + " " + body_pl)
+  }), "with_vault uses_revocation")
+  w7_rm_temp_dir(w, dir)
+}
+
+fn wave7_vault_contracts(w : World) -> Unit {
+  keeper_exec_contract(w)
+  uses_revocation_contract(w)
+}

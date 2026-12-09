@@ -12,7 +12,6 @@ import { type AddressInfo, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSocket } from "node:dgram";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import { mbStationBinary } from "../../../../station/test/mb-harness.ts";
@@ -60,9 +59,16 @@ function toolsPath(): string {
 }
 
 /// An environment with no Node: a PATH of its own with only TOOLS, HOME and TMPDIR as given.
-const noNode = (more: Record<string, string> = {}) => ({ PATH: toolsPath(), HOME: process.env.HOME ?? tmpdir(), TMPDIR: tmpdir(), ...more });
+// (each job's stillfail-job: the station's stillfail-cli, `scripts/native.ts run cli` tells it this process alone)
+const noNode = (more: Record<string, string> = {}) => ({
+  PATH: toolsPath(),
+  HOME: process.env.HOME ?? tmpdir(),
+  TMPDIR: tmpdir(),
+  ...(process.env.STILLFAIL_CLI ? { STILLFAIL_CLI: process.env.STILLFAIL_CLI } : {}),
+  ...more,
+});
 
-type Launched = { child: ChildProcess; said: any[]; next: (what: string, ok: (m: any) => boolean) => Promise<any>; tell: (m: unknown) => void; ended: Promise<number | null>; err: () => string };
+type Launched = { child: ChildProcess; said: any[]; next: (what: string, ok: (m: any) => boolean) => Promise<any>; tell: (m: unknown) => void; ended: Promise<number | null>; err: () => string; meshPort: () => number | null };
 
 /// The program's `run` with the launcher's descriptors (ops/launcher.ts), its control channel the fourth's pipe.
 async function launch(data: string, app: string, env: Record<string, string> = {}): Promise<Launched> {
@@ -87,6 +93,11 @@ async function launch(data: string, app: string, env: Record<string, string> = {
   });
   let err = "";
   child.stderr!.on("data", (d) => (err += d));
+  const meshPort = (): number | null => {
+    let port: number | null = null;
+    for (const m of err.matchAll(/mesh listening[^\n]*?sockets=[^\n]*?127\.0\.0\.1:(\d+)/g)) port = Number(m[1]);
+    return port;
+  };
   const next = (what: string, ok: (m: any) => boolean) =>
     new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`never said: ${what}; said ${JSON.stringify(said)}; stderr ${err}`)), 15_000);
@@ -101,7 +112,7 @@ async function launch(data: string, app: string, env: Record<string, string> = {
     });
   const ended = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
   const channel = (child.stdio as readonly unknown[])[5] as import("node:net").Socket;
-  return { child, said, next, tell: (m) => channel.write(`${JSON.stringify(m)}\n`), ended, err: () => err };
+  return { child, said, next, tell: (m) => channel.write(`${JSON.stringify(m)}\n`), ended, err: () => err, meshPort };
 }
 
 function http(port: number, path: string, o: { method?: string; body?: string; headers?: Record<string, string> } = {}): Promise<{ status: number; body: string }> {
@@ -641,31 +652,25 @@ function stationId(data: string): string {
   return r.stdout.trim();
 }
 
-/// A UDP port free on 127.0.0.1 (a station's mesh bound there).
-const freeUdpPort = () => new Promise<number>((resolve) => {
-  const s = createSocket("udp4");
-  s.bind(0, "127.0.0.1", () => {
-    const port = s.address().port;
-    s.close(() => resolve(port));
-  });
-});
-
 test("a task another station refuses: its words told the agent as that station said them, over the mesh", { skip }, async () => {
   const [dataA, dataB] = [fresh("p53ra"), fresh("p53rb")];
   const app = fresh("app");
   const work = fresh("work");
   writeFileSync(join(app, "BUILD"), "9503\n");
   const [idA, idB] = [stationId(dataA), stationId(dataB)];
-  const [portA, portB] = [await freeUdpPort(), await freeUdpPort()];
-  const peers = [{ id: idA, name: "alpha", ips: [`127.0.0.1:${portA}`] }, { id: idB, name: "beta", ips: [`127.0.0.1:${portB}`] }];
-  for (const [data, id, name] of [[dataA, idA, "alpha"], [dataB, idB, "beta"]] as const) {
+  const writeCloud = (data: string, id: string, name: string, peers: { id: string; name: string; ips: string[] }[]) => {
     mkdirSync(join(data, "mesh"), { recursive: true });
     writeFileSync(join(data, "mesh", "cloud.json"), JSON.stringify({ origin: "http://127.0.0.1:9", station: id, workspace: "w1", workspace_name: "W", name, relay_url: "", relay_urls: [], grant_keys: null, peers, revocations: [] }));
-  }
-  const env = (port: number) => ({ STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_MESH_BIND_ADDR: `127.0.0.1:${port}` });
-  const [a, b] = [await launch(dataA, app, env(portA)), await launch(dataB, app, env(portB))];
-  await a.next("ready", (m) => m.ready === true);
+  };
+  const meshEnv = { STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" };
+  // Start beta on an OS-assigned :0 port first so alpha's cloud.json carries beta's real bound port (no UDP TOCTOU).
+  writeCloud(dataB, idB, "beta", [{ id: idA, name: "alpha", ips: [] }, { id: idB, name: "beta", ips: [] }]);
+  const b = await launch(dataB, app, meshEnv);
   await b.next("ready", (m) => m.ready === true);
+  const portB = await within("beta mesh listening", 20_000, () => b.meshPort());
+  writeCloud(dataA, idA, "alpha", [{ id: idA, name: "alpha", ips: [] }, { id: idB, name: "beta", ips: [`127.0.0.1:${portB}`] }]);
+  const a = await launch(dataA, app, meshEnv);
+  await a.next("ready", (m) => m.ready === true);
   const door = (await a.next("mcp", (m) => m.serving === "mcp")).port as number;
   const store = Store.open(join(dataA, "stillfail.db"), join(dataA, "archive"), { currentTimeMillisUnsafe: () => Date.now() } as never);
   try {
@@ -680,6 +685,161 @@ test("a task another station refuses: its words told the agent as that station s
     assert.equal(refused.error, true, refused.text);
     assert.match(refused.text, /task key already used with different inputs; choose a new key for new work/);
     assert.doesNotMatch(refused.text, /PeerRefused|mesh_door/);
+  } finally {
+    store.close();
+  }
+  for (const s of [a, b]) s.tell({ op: "stop" });
+  assert.equal(await a.ended, 0, a.err());
+  assert.equal(await b.ended, 0, b.err());
+});
+
+test("multi-station remote task lifecycle over live QUIC mesh: station_list, chunked file upload/download, failed re-prepare fence, git dir sync + dirty-tree resync + back bring-back, mirror release/clean, and task.stop", { skip }, async () => {
+  const [dataA, dataB] = [fresh("p53ma"), fresh("p53mb")];
+  const app = fresh("app");
+  const work = fresh("work");
+  writeFileSync(join(app, "BUILD"), "9504\n");
+  const [idA, idB] = [stationId(dataA), stationId(dataB)];
+  const writeCloud = (data: string, id: string, name: string, peers: { id: string; name: string; ips: string[] }[]) => {
+    mkdirSync(join(data, "mesh"), { recursive: true });
+    writeFileSync(join(data, "mesh", "cloud.json"), JSON.stringify({ origin: "http://127.0.0.1:9", station: id, workspace: "w1", workspace_name: "W", name, relay_url: "", relay_urls: [], grant_keys: null, peers, revocations: [] }));
+  };
+  const meshEnv = { STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" };
+  writeCloud(dataB, idB, "beta", [{ id: idA, name: "alpha", ips: [] }, { id: idB, name: "beta", ips: [] }]);
+  const b = await launch(dataB, app, meshEnv);
+  await b.next("ready", (m) => m.ready === true);
+  const portB = await within("beta mesh listening", 20_000, () => b.meshPort());
+  writeCloud(dataA, idA, "alpha", [{ id: idA, name: "alpha", ips: [] }, { id: idB, name: "beta", ips: [`127.0.0.1:${portB}`] }]);
+  const a = await launch(dataA, app, meshEnv);
+  await a.next("ready", (m) => m.ready === true);
+  const door = (await a.next("mcp", (m) => m.serving === "mcp")).port as number;
+  const store = Store.open(join(dataA, "stillfail.db"), join(dataA, "archive"), { currentTimeMillisUnsafe: () => Date.now() } as never);
+  try {
+    store.insertSession({ key: "s1", connect: "ember", runtime: "claude", profile: "cc", workspace: work, token: "t1", createdAt: Date.now(), lastActiveAt: Date.now() });
+
+    // 1. station_list sees both alpha (here) and beta over live QUIC mesh; single-station describe reports tasks & chunk size.
+    const listed = await within("station_list reaches beta", 30_000, async () => {
+      const r = JSON.parse((await tool(door, "t1", "station_list", {})).text);
+      const stB = (r.stations ?? []).find((s: any) => s.id === idB);
+      return stB && !stB.offline && !stB.unanswered ? r : null;
+    });
+    assert.ok(listed.stations.some((s: any) => s.id === idA && s.here === true), JSON.stringify(listed));
+    const descB = JSON.parse((await tool(door, "t1", "station_list", { station: "beta" })).text);
+    assert.equal(descB.tasks, true, JSON.stringify(descB));
+    assert.equal(descB.fileChunkBytes, 256 * 1024);
+
+    // 2. Named station addressing (case-insensitive), multi-chunk (>256 KiB) upload/download, idempotent start, and refusals.
+    const bigInput = "abc\n".repeat(100_000);
+    writeFileSync(join(work, "big-in.txt"), bigInput);
+    const prep = JSON.parse((await tool(door, "t1", "station_task", { station: "BETA", key: "k-chunk", action: "prepare", name: "upper", command: "tr a-z A-Z < in.txt > out.txt; echo ran >> count" })).text);
+    assert.deepEqual(prep, { key: "k-chunk", prepared: true });
+    const up = JSON.parse((await tool(door, "t1", "station_file", { station: "beta", key: "k-chunk", direction: "upload", path: "in.txt", local: "big-in.txt" })).text);
+    assert.deepEqual(up, { uploaded: join(work, "big-in.txt"), bytes: bigInput.length });
+    const started = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-chunk", action: "start" })).text);
+    assert.match(started.job.id, /^remote_[0-9a-f]+$/);
+    const done = await within("chunk task exited on beta", 30_000, async () => {
+      const g = JSON.parse((await tool(door, "t1", "station_task", { station: idB, key: "k-chunk", action: "get" })).text);
+      return g.job?.state === "exited" ? g : null;
+    });
+    assert.equal(done.job.exitCode, 0);
+    assert.equal(done.job.session, `remote:w1:${idA}:s1`);
+    const startedAgain = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-chunk", action: "start" })).text);
+    assert.equal(startedAgain.job.id, started.job.id, "idempotent task.start returns same job");
+    const down = JSON.parse((await tool(door, "t1", "station_file", { station: "beta", key: "k-chunk", direction: "download", path: "out.txt", local: "big-out.txt" })).text);
+    assert.deepEqual(down, { downloaded: join(work, "big-out.txt"), bytes: bigInput.length });
+    assert.equal(readFileSync(join(work, "big-out.txt"), "utf8"), bigInput.toUpperCase());
+    const downCount = JSON.parse((await tool(door, "t1", "station_file", { station: "beta", key: "k-chunk", direction: "download", path: "count", local: "count.txt" })).text);
+    assert.equal(downCount.bytes, 4);
+    assert.equal(readFileSync(join(work, "count.txt"), "utf8"), "ran\n");
+    const existsRefused = await tool(door, "t1", "station_file", { station: "beta", key: "k-chunk", direction: "download", path: "out.txt", local: "big-out.txt" });
+    assert.equal(existsRefused.error, true);
+    assert.match(existsRefused.text, /already exists/);
+    const outsideRefused = await tool(door, "t1", "station_file", { station: "beta", key: "k-chunk", direction: "download", path: "out.txt", local: "/elsewhere/out.txt" });
+    assert.equal(outsideRefused.error, true);
+    assert.match(outsideRefused.text, /inside this session workspace/);
+    const unprepUp = await tool(door, "t1", "station_file", { station: "beta", key: "unprepared", direction: "upload", path: "x.txt", local: "big-in.txt" });
+    assert.equal(unprepUp.error, true);
+    assert.match(unprepUp.text, /prepare/);
+
+    // 3. Failed re-prepare fences start until explicitly re-prepared with original inputs.
+    const fenceOrig = { station: "beta", key: "k-fence", action: "prepare", command: "echo original > fence.txt" };
+    assert.equal(JSON.parse((await tool(door, "t1", "station_task", fenceOrig)).text).prepared, true);
+    const badReprep = await tool(door, "t1", "station_task", { ...fenceOrig, command: "echo replacement > fence.txt" });
+    assert.equal(badReprep.error, true);
+    assert.match(badReprep.text, /different inputs/);
+    const fencedStart = await tool(door, "t1", "station_task", { station: "beta", key: "k-fence", action: "start" });
+    assert.equal(fencedStart.error, true);
+    assert.match(fencedStart.text, /the last prepare failed or is still in progress; prepare again before starting this key/);
+    assert.equal(JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-fence", action: "get" })).text).job, null);
+    assert.equal(JSON.parse((await tool(door, "t1", "station_task", fenceOrig)).text).prepared, true);
+    const fenceStarted = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-fence", action: "start" })).text);
+    const fenceDone = await within("fenced task exited after re-prepare", 30_000, async () => {
+      const g = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-fence", action: "get" })).text);
+      return g.job?.state === "exited" ? g : null;
+    });
+    assert.equal(fenceDone.job.id, fenceStarted.job.id);
+    assert.equal(fenceDone.job.exitCode, 0);
+
+    // 4. Git dir sync + back bring-back + dirty-tree resync on same mirror + mirror release & clean over live QUIC mesh.
+    const git = (cwd: string, ...args: string[]) => {
+      const r = spawnSync("git", ["-c", "user.email=lin@example.com", "-c", "user.name=lin", ...args], { cwd, encoding: "utf8" });
+      assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
+    };
+    const repo = fresh("git-repo");
+    git(repo, "init", "-q");
+    writeFileSync(join(repo, "tracked.txt"), "v1\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "init");
+    writeFileSync(join(repo, "extra.txt"), "u1\n");
+
+    assert.equal(JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-git1", action: "prepare", dir: repo, back: ["out1.txt"], command: "cat tracked.txt extra.txt > out1.txt" })).text).prepared, true);
+    await within("k-git1 synced and started", 30_000, async () => {
+      const r = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-git1", action: "start" })).text);
+      return r.syncing === true ? null : r;
+    });
+    const back1 = join(work, "station-back", "k-git1", "out1.txt");
+    await within("k-git1 back brought over QUIC", 30_000, () => (existsSync(back1) ? true : null));
+    assert.equal(readFileSync(back1, "utf8"), "v1\nu1\n");
+    const mirrors1 = await within("mirror released after k-git1", 30_000, async () => {
+      const m = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", action: "mirrors" })).text).mirrors;
+      return m.length === 1 && m[0].busy === false ? m : null;
+    });
+    assert.equal(mirrors1.length, 1);
+
+    // Dirty-tree resync on same mirror + second bring-back + clean.
+    writeFileSync(join(repo, "tracked.txt"), "v2-diff\n");
+    assert.equal(JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-git2", action: "prepare", dir: repo, back: ["out2.txt"], command: "cat tracked.txt > out2.txt" })).text).prepared, true);
+    await within("k-git2 dirty-tree resynced and started", 30_000, async () => {
+      const r = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-git2", action: "start" })).text);
+      return r.syncing === true ? null : r;
+    });
+    const back2 = join(work, "station-back", "k-git2", "out2.txt");
+    await within("k-git2 back brought over QUIC", 30_000, () => (existsSync(back2) ? true : null));
+    assert.equal(readFileSync(back2, "utf8"), "v2-diff\n");
+    const mirrors2 = await within("mirror released after k-git2", 30_000, async () => {
+      const m = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", action: "mirrors" })).text).mirrors;
+      return m.length === 1 && m[0].busy === false ? m : null;
+    });
+    assert.equal(mirrors2[0].name, mirrors1[0].name, "second sync reuses the existing mirror");
+    assert.equal(mirrors2[0].path, mirrors1[0].path);
+    const cleaned = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", action: "clean", mirror: mirrors2[0].name })).text);
+    assert.deepEqual(cleaned, { mirror: mirrors2[0].name, removed: true });
+    assert.deepEqual(JSON.parse((await tool(door, "t1", "station_task", { station: "beta", action: "mirrors" })).text).mirrors, []);
+    assert.equal(readFileSync(join(repo, "tracked.txt"), "utf8"), "v2-diff\n", "source repo untouched");
+
+    // 5. task.stop stops a running remote task on beta over live QUIC mesh.
+    assert.equal(JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-stop", action: "prepare", command: "sleep 60" })).text).prepared, true);
+    const running = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-stop", action: "start" })).text);
+    assert.equal(running.job.state, "running");
+    const stopRes = await tool(door, "t1", "station_task", { station: "beta", key: "k-stop", action: "stop" });
+    assert.equal(stopRes.error, false, stopRes.text);
+    const stopBody = JSON.parse(stopRes.text);
+    assert.equal(stopBody.key, "k-stop", stopRes.text);
+    assert.equal(stopBody.job?.id, running.job.id, stopRes.text);
+    const stopped = await within("k-stop stopped on beta", 15_000, async () => {
+      const g = JSON.parse((await tool(door, "t1", "station_task", { station: "beta", key: "k-stop", action: "get" })).text);
+      return g.job?.state === "stopped" ? g : null;
+    });
+    assert.equal(stopped.job.state, "stopped");
   } finally {
     store.close();
   }
@@ -749,7 +909,16 @@ test("a sandbox's task through the program's own bridge, skill_read and skill.re
     // ── a sandbox: listed, its task's directory copied there, run there by the far side's own Node, what it brings
     // back here; the station's side of the bridge being this program (`<…>/sandbox-bridge.mjs host '<json>'`) ──
     const listed = JSON.parse((await tool(door, "t1", "station_list")).text);
-    assert.ok(listed.stations.some((s: any) => s.id === "sandbox:box" && s.kind === "sandbox"), JSON.stringify(listed));
+    const box = listed.stations.find((s: any) => s.id === "sandbox:box" && s.kind === "sandbox");
+    assert.ok(box, JSON.stringify(listed));
+    // (asked for alone, by its name in any case or its id: the same, with no load)
+    for (const station of ["box", "BOX", "sandbox:box"]) {
+      const alone = await tool(door, "t1", "station_list", { station });
+      assert.equal(alone.error, false, alone.text);
+      assert.deepEqual(JSON.parse(alone.text), box);
+    }
+    assert.equal("load" in box, false);
+    assert.equal((await tool(door, "t1", "station_list", { station: "nowhere" })).text, "no station nowhere in this chat's workspace");
     const src = join(work, "src");
     mkdirSync(src);
     writeFileSync(join(src, "a.txt"), "from here\n");

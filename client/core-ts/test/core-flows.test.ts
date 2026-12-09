@@ -30,7 +30,7 @@ import { dbName, SOON_MS } from "../src/data.ts";
 import { PENDING_PREFIX } from "../src/views/local.ts";
 import { setCurrent, t } from "../src/i18n.ts";
 import { encode } from "../src/ops.ts";
-import { EXPORT_MS } from "../src/trace.ts";
+import { EXPORT_MS, Kind, service } from "../src/trace.ts";
 import { takeAll } from "./adb-personal-stub.ts";
 
 /// A draft as written, without the name the core gives it (its own test: draft-id.test.ts).
@@ -421,7 +421,7 @@ test("a_chat_opening_is_one_trace_its_requests_carry_and_ember_cloud_gets", asyn
   assert.ok(said.some((m) => m.id === 1 && "value" in m), JSON.stringify(said).slice(0, 500));
   // (but its agent's history brought whole behind every other read, the sync's: topics.ts `#wholeHistory`)
   assert.equal(host.requests.slice(before).filter((r) => !r.url.includes("/timeline?")).length, 0, "opening a chat asks nothing");
-  const reads = ["/events?running=1&views=1&rows=1&shared=1&overviewPatch=1&spare=1", "/overview", "/sessions", "/threads", "/chats?marks=1&own=1", "/jobs?chats=0"].map((p) => host.requests.find((r) => r.url === `https://stillfail.test/admin/api${p}`)!);
+  const reads = ["/events?running=1&views=1&rows=1&shared=1&overviewPatch=1&profilePatch=1&spare=1", "/overview", "/sessions", "/threads", "/chats?marks=1&own=1", "/jobs?chats=0"].map((p) => host.requests.find((r) => r.url === `https://stillfail.test/admin/api${p}`)!);
   const parents = reads.map((r) => header(r, "traceparent")!);
   const trace = parents[0].slice(3, 35);
   assert.ok(parents.every((p) => p.slice(3, 35) === trace && p.endsWith("-01")), JSON.stringify(parents));
@@ -459,6 +459,35 @@ test("a_chat_opening_is_one_trace_its_requests_carry_and_ember_cloud_gets", asyn
   // Nothing new: nothing more is sent.
   await host.time.pass(EXPORT_MS + 100);
   assert.equal(exports(host).length, 1);
+  core.close();
+});
+
+test("a_stations_first_round_is_said_once_over_with_what_each_kind_of_answer_cost", async () => {
+  const { host, core } = await started({ ...base(), "GET /memory": { global: "" } }, 1);
+  core.connect();
+  await host.settle();
+  await host.settle();
+  await host.time.pass(EXPORT_MS + 100);
+  const spans = exports(host).flatMap((r) => spansOf(r));
+  const rounds = spans.filter((s) => s.name === "station.first_round");
+  assert.equal(rounds.length, 1, JSON.stringify(spans.map((s) => s.name)));
+  const attrs = Object.fromEntries(rounds[0].attributes.map((a: J) => [a.key, Object.values(a.value)[0]]));
+  const n = (key: string) => Number(attrs[`stillfail.round.${key}`] ?? 0);
+  assert.equal(attrs["stillfail.resumed"], false);
+  assert.equal(attrs["stillfail.cut"], undefined);
+  // Read afresh: the station's lists, each once, and what each brought.
+  for (const kind of ["overview", "sessions", "threads", "marks", "jobs"]) {
+    assert.ok(n(`${kind}.requests`) >= 1, `${kind}: ${JSON.stringify(attrs)}`);
+    assert.ok(n(`${kind}.bytes`) > 0, `${kind}: ${JSON.stringify(attrs)}`);
+  }
+  assert.equal(n("unchanged"), 0);
+  const kinds = ["overview", "marks", "shared", "jobs", "sessions", "threads", "changed", "batch", "other"];
+  assert.equal(n("requests"), kinds.reduce((sum, k) => sum + n(`${k}.requests`), 0));
+  assert.equal(n("bytes"), kinds.reduce((sum, k) => sum + n(`${k}.bytes`), 0));
+  assert.equal(n("sent_bytes"), kinds.reduce((sum, k) => sum + n(`${k}.sent_bytes`), 0));
+  // The history's reads send what they ask for.
+  assert.ok(n("batch.requests") === 0 || n("batch.sent_bytes") > 0, JSON.stringify(attrs));
+  assert.ok(n("events_bytes") >= 0);
   core.close();
 });
 
@@ -1397,9 +1426,9 @@ test("the_configurations_used_most_keep_their_context_each_on_its_own", async ()
   core.inner.choose.used("ws/st", { ...opus, context: 300_000 });
   core.inner.choose.used("ws/st", { ...opus, context: null });
   // (one no longer offered: none of it)
-  core.inner.choose.used("ws/st", { ...opus, context: 400_000 });
-  core.inner.choose.used("ws/st", { ...opus, context: 400_000 });
-  core.inner.choose.used("ws/st", { ...opus, context: 400_000 });
+  core.inner.choose.used("ws/st", { ...opus, context: 450_000 });
+  core.inner.choose.used("ws/st", { ...opus, context: 450_000 });
+  core.inner.choose.used("ws/st", { ...opus, context: 450_000 });
   await host.settle();
   apply(host, values);
   assert.deepEqual(v(values, 1).combos.map((c: J) => [c.model, c.context ?? null, c.text]), [["claude-opus-5-5", 300_000, "CC · High · 300K"], ["claude-opus-5-5", null, "CC · High"]]);
@@ -1716,6 +1745,55 @@ test("a Comma connect's Workers get a model control of their own (connect-worker
   await ask(host, core, ui, 9, "pick.save", { station: "ws/st", of: "connect-worker:c1" });
   const back = host.requests.filter((r) => r.method === "PUT" && r.url.endsWith("/admin/api/connects/c1")).map((r) => JSON.parse(new TextDecoder().decode(r.body!)));
   assert.deepEqual(back, [{ workerBind: null }]);
+  core.close();
+});
+
+test("a connect's automatic run: its page says its decision models and runs, each tier picked (connect-tier:) and saved with the others", async () => {
+  const tiers = { low: { runtime: "codex", model: "gpt-6-astra", effort: "low" }, medium: { runtime: "claude", model: "claude-opus-5-5", effort: "medium" }, high: { runtime: "claude", model: "claude-opus-5-5", effort: "high" } };
+  const autoModels = [{ id: "jev-latest", name: "Jev" }];
+  const connect = (id: string, kind: string, extra: J) => ({ id, name: id, kind, mode: "multi-session", requireMention: true, enabled: true, bind: { runtime: "claude", model: "claude-opus-5-5", effort: "medium" }, connection: { state: "connected" }, slack: { appToken: "", botToken: "" }, sessions: 0, ...extra });
+  const { host, core } = await started({
+    ...base(),
+    "GET /overview": {
+      ...overview,
+      connectRuntimeChange: true,
+      connects: [
+        connect("on", "slack", { bind: { runtime: "claude", model: "claude-opus-5-5", effort: "medium", auto: { decisionModel: "jev-latest", tiers } }, autoModels }),
+        connect("off", "slack", { autoModels }),
+        connect("none", "slack", { autoModels: [] }),
+        connect("old", "slack", {}),
+        connect("cm", "comma", { workerBind: { runtime: "claude", auto: { decisionModel: "jev-latest", tiers } }, autoModels }),
+      ],
+      profiles: [profile("p2", "claude", ["claude-opus-5-5"], true, 80), profile("p3", "codex", ["gpt-6-astra"], true, 0)],
+    },
+    "PUT /connects/on": { ok: true },
+    "PUT /connects/cm": { ok: true },
+  });
+  const ui = core.connect();
+  const ids = ["on", "off", "none", "old", "cm"];
+  ids.forEach((id, i) => subscribe(core, ui, i + 1, { topic: "connect", scope: "ws", station: "ws/st", id }));
+  subscribe(core, ui, 10, { topic: "pick", station: "ws/st", of: "connect-tier:on:low" });
+  subscribe(core, ui, 11, { topic: "pick", station: "ws/st", of: "connect-tier:on:high" });
+  subscribe(core, ui, 12, { topic: "pick", station: "ws/st", of: "connect-worker-tier:cm:low" });
+  await host.settle();
+  const values = new Map();
+  apply(host, values);
+  assert.deepEqual(v(values, 1).auto, { models: [{ id: "jev-latest", name: "Jev" }], run: { decisionModel: "jev-latest", decisionName: "Jev" } });
+  assert.deepEqual(v(values, 2).auto, { models: [{ id: "jev-latest", name: "Jev" }] }, "offered, not on");
+  assert.equal(v(values, 3).auto, undefined, "no decision model and none on: not offered");
+  assert.equal(v(values, 4).auto, undefined, "a station from before: not offered");
+  assert.deepEqual(v(values, 5).auto.worker, { decisionModel: "jev-latest", decisionName: "Jev" });
+  assert.deepEqual([v(values, 10).value.runtime, v(values, 10).value.model, v(values, 10).value.effort], ["codex", "gpt-6-astra", "low"]);
+  assert.deepEqual([v(values, 11).value.runtime, v(values, 11).value.effort], ["claude", "high"]);
+  assert.equal(v(values, 12).value.runtime, "codex");
+  await ask(host, core, ui, 13, "pick.set", { station: "ws/st", of: "connect-tier:on:high", effort: "max" });
+  await ask(host, core, ui, 14, "pick.save", { station: "ws/st", of: "connect-tier:on:high" });
+  const put = host.requests.filter((r) => r.method === "PUT" && r.url.endsWith("/admin/api/connects/on")).map((r) => JSON.parse(new TextDecoder().decode(r.body!)));
+  assert.deepEqual(put, [{ bind: { auto: { decisionModel: "jev-latest", tiers: { high: { model: "claude-opus-5-5", effort: "max", profile: null, runtime: "claude" } } } } }]);
+  await ask(host, core, ui, 15, "pick.set", { station: "ws/st", of: "connect-worker-tier:cm:low", effort: "medium" });
+  await ask(host, core, ui, 16, "pick.save", { station: "ws/st", of: "connect-worker-tier:cm:low" });
+  const worker = host.requests.filter((r) => r.method === "PUT" && r.url.endsWith("/admin/api/connects/cm")).map((r) => JSON.parse(new TextDecoder().decode(r.body!)));
+  assert.deepEqual(worker, [{ workerBind: { auto: { decisionModel: "jev-latest", tiers: { low: { model: "gpt-6-astra", effort: "medium", profile: null, runtime: "codex" } } } } }]);
   core.close();
 });
 
@@ -3813,6 +3891,76 @@ test("connect_wizard_rechecks_a_scan_done_before_the_register_request_finishes",
   core.close();
 });
 
+test("connect_wizard_offers_weixin_qr_pin_verify_and_rebind", async () => {
+  const { host, core } = await choosing();
+  const withWeixin = (regs: J[], connects: J[] = []) => {
+    const at = { topic: "overview", station: "ws/st" };
+    core.inner.data.set(at, { ...(structuredClone(core.inner.store.get(at)) as J), weixin: true, weixinRegistrations: regs, connects });
+  };
+  const waiting = { id: "wx1", url: "https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=abc", expiresAt: 1_790_000_600_000, state: "waiting", error: null, botId: null, connectId: null, rebindConnectId: null };
+  const verifiedReg = { ...waiting, state: "done", botId: "bot_wx@im.bot", connectId: "wx-bot" };
+  const rebindWaiting = { id: "wx2", url: "https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=def", expiresAt: 1_790_000_600_000, state: "waiting", error: null, botId: null, connectId: null, rebindConnectId: "wx-bot" };
+  stationReplies(host, (req) => {
+    const path = req.url.replace("https://stillfail.test/admin/api", "");
+    if (req.method === "POST" && path === "/weixin/registrations") {
+      const body = req.body ? JSON.parse(typeof req.body === "string" ? req.body : new TextDecoder().decode(req.body)) : {};
+      const reg = body.rebindConnectId ? rebindWaiting : waiting;
+      return { id: reg.id, url: reg.url, expiresAt: reg.expiresAt, overview: { ...(structuredClone(core.inner.store.get({ topic: "overview", station: "ws/st" })) as J), weixin: true, weixinRegistrations: [reg] } };
+    }
+    if (req.method === "POST" && path === "/weixin/registrations/wx1/verify") {
+      return { id: "wx1", state: "done", overview: { ...(structuredClone(core.inner.store.get({ topic: "overview", station: "ws/st" })) as J), weixin: true, weixinRegistrations: [verifiedReg] } };
+    }
+    if (path === "/weixin/connects") return { id: "wx-bot" };
+    return undefined;
+  });
+  const ui = core.connect();
+  const topic = connectTopic("weixin");
+  const form = { station: "ws/st", form: "weixin" };
+  withWeixin([]);
+  await ask(host, core, ui, 1, "connect.flow.open", form);
+  const flow = core.inner.forms.connects;
+  let view = flow.value(topic);
+  assert.deepEqual([view.step, view.platforms], ["platform", ["slack", "weixin"]]);
+  flow.go(topic, ui, "weixinBind");
+  view = flow.value(topic);
+  assert.deepEqual([view.step, view.platform, view.back, view.number, view.total], ["weixinBind", "weixin", "platform", 2, 3]);
+  await ask(host, core, ui, 2, "pick.set", { station: "ws/st", of: "connect-new:weixin", model: "gpt-6-astra", runtime: "codex" });
+  await ask(host, core, ui, 3, "pick.save", { station: "ws/st", of: "connect-new:weixin" });
+  await ask(host, core, ui, 4, "connect.flow.register", form);
+  const regReq = stationPosted(host, "/weixin/registrations")[0];
+  assert.deepEqual([regReq.bind.runtime, regReq.bind.model, regReq.mode], ["codex", "gpt-6-astra", "multi-session"]);
+  view = flow.value(topic);
+  assert.equal(view.step, "weixinScan");
+  assert.equal(view.weixin.registration.id, "wx1");
+  assert.ok(view.weixin.qr && view.weixin.qr.size >= 21);
+  const shaped = present.decorate(topic, structuredClone(view), { now: 0, offsetMin: 0 });
+  assert.ok("ok" in conform("ConnectFlowView", shaped), JSON.stringify(conform("ConnectFlowView", shaped)));
+  // Transition to PIN verify state
+  withWeixin([{ ...waiting, state: "verify" }]);
+  await host.settle();
+  view = flow.value(topic);
+  assert.deepEqual([view.weixin.needsVerify, view.weixin.canVerify, view.weixin.qr ?? null], [true, false, null]);
+  await ask(host, core, ui, 5, "connect.flow.edit", { ...form, input: { weixin: { code: " 123456 " } } });
+  assert.equal(flow.value(topic).weixin.canVerify, true);
+  await ask(host, core, ui, 6, "connect.flow.verify", form);
+  await host.settle();
+  assert.deepEqual(stationPosted(host, "/weixin/registrations/wx1/verify")[0], { code: "123456" });
+  view = flow.value(topic);
+  assert.deepEqual([view.step, view.weixin.connect], ["done", "wx-bot"]);
+  // Rebind flow starts on weixinScan directly without needing model picker
+  const rebindTopic = connectTopic("weixin-rebind");
+  const rebindForm = { station: "ws/st", form: "weixin-rebind" };
+  await ask(host, core, ui, 7, "connect.flow.open", { ...rebindForm, input: { rebindWeixin: "wx-bot" } });
+  view = flow.value(rebindTopic);
+  assert.deepEqual([view.step, view.platform, view.back, view.number, view.total, view.weixin.rebind], ["weixinScan", "weixin", "close", 1, 1, "wx-bot"]);
+  await ask(host, core, ui, 8, "connect.flow.register", rebindForm);
+  assert.deepEqual(stationPosted(host, "/weixin/registrations")[1], { rebindConnectId: "wx-bot" });
+  withWeixin([{ ...rebindWaiting, state: "done", botId: "bot_wx2@im.bot", connectId: "wx-bot" }]);
+  await host.settle();
+  assert.deepEqual([flow.value(rebindTopic).step, flow.value(rebindTopic).weixin.connect], ["done", "wx-bot"]);
+  core.close();
+});
+
 test("connect_wizard_rechecks_a_finished_scan_when_the_model_becomes_available", async () => {
   const { core } = await choosing();
   withFeishu(core, []);
@@ -4221,6 +4369,35 @@ test("the_spans_a_core_sends_say_which_build_of_its_app_it_is_once_its_ui_has_sa
   const resource = JSON.parse(new TextDecoder().decode(sent[0].body!)).resourceSpans[0].resource.attributes as J[];
   assert.deepEqual(resource.find((a) => a.key === "service.version")?.value, { stringValue: "0.1.2420" });
   core.close();
+});
+
+test("the_spans_of_a_host_that_says_its_own_build_carry_it_from_the_first_and_a_build_its_ui_says_comes_first", async () => {
+  // (the web page's entry, hosts/web.ts `startWeb`: its app says no `client.device`)
+  service.version = "0.1.13599";
+  try {
+    const { host, core } = await started(base(), 1);
+    const versionOf = () => {
+      const sent = exports(host);
+      const resource = JSON.parse(new TextDecoder().decode(sent[sent.length - 1].body!)).resourceSpans[0].resource.attributes as J[];
+      return resource.find((a) => a.key === "service.version")?.value;
+    };
+    const ui = core.connect();
+    call(core, ui, 1, "client.reports", { on: true });
+    await host.settle();
+    await host.time.pass(EXPORT_MS + 100);
+    const first = exports(host).length;
+    assert.ok(first >= 1);
+    assert.deepEqual(versionOf(), { stringValue: "0.1.13599" });
+    call(core, ui, 2, "client.device", { app: "android", build: "0.1.2420" });
+    await host.settle();
+    core.inner.tracer.span("after", Kind.Internal).end();
+    await host.time.pass(EXPORT_MS + 100);
+    assert.ok(exports(host).length > first, `${exports(host).length} > ${first}`);
+    assert.deepEqual(versionOf(), { stringValue: "0.1.2420" });
+    core.close();
+  } finally {
+    service.version = "";
+  }
 });
 
 test("profile_fusion_is_asked_on_demand_and_legacy_tiered_agy_picks_resolve_to_base_models", async () => {
@@ -4643,6 +4820,64 @@ test("a start whose own lock is never read from the device is told at the deadli
     assert.equal(attrs["stillfail.own_lock_read"], false);
     assert.equal(attrs["stillfail.own_lock_ms"], undefined);
     assert.ok(Number(attrs["stillfail.start_ms"]) >= 30_000, JSON.stringify(attrs));
+  } finally {
+    core.close();
+  }
+});
+
+test("review R11 a live entry received before opening the chat retains its unread line", async () => {
+  const said = (n: number) => ({ thread: 7, n, kind: "message", ts: String(n), authorKind: "agent", author: "k1", text: "hello", at: n });
+  const { host, core, push } = await started({
+    ...base(),
+    "GET /threads": [threadView(7, 1, 1, 0)],
+    "GET /threads/7/entries?limit=50": { first: 1, last: 1, entries: [said(1)] },
+  });
+  try {
+    const ui = core.connect();
+    const values = new Map();
+    subscribe(core, ui, 1, { topic: "chat", station: "ws/st", thread: 7 });
+    await host.settle();
+    apply(host, values);
+    assert.equal(v(values, 1).messages.length, 1);
+    push("thread", { id: 7, entries: [said(2)] });
+    await host.time.pass(500, 10);
+    apply(host, values);
+    assert.equal(v(values, 1).unreadLine, 2, "before opening");
+    call(core, ui, 2, "client.focus", { visible: true, focused: true, chat: { station: "ws/st", thread: 7, end: false } });
+    await host.settle();
+    apply(host, values);
+    assert.equal(v(values, 1).unreadLine, 2, "after opening");
+  } finally {
+    core.close();
+  }
+});
+
+test("review R11 TS OAuth writes a prefs table containing only its pending row", async () => {
+  const { host, core } = await started(base());
+  try {
+    const { begin } = await import("../src/vault/oauth.ts");
+    await run(begin(core.inner, "ws", "fixture", "slack", "fail.still.android"));
+    await run(core.inner.data.device.close());
+    const serialized = host.storage.get("device/prefs");
+    assert.ok(serialized);
+    assert.deepEqual(Object.keys(JSON.parse(new TextDecoder().decode(serialized))), ["vaultOauth"]);
+  } finally {
+    core.close();
+  }
+});
+
+test("review R13 saving an ordinary setting can create a device row without a workspace", async () => {
+  const { host, core } = await started(base());
+  try {
+    const ui = core.connect();
+    call(core, ui, 1301, "prefs.set", { appearance: "dark" });
+    await host.settle();
+    await run(core.inner.data.device.close());
+    const raw = host.storage.get("device/prefs");
+    assert.ok(raw);
+    const row = JSON.parse(new TextDecoder().decode(raw)).device;
+    assert.equal(row.appearance, "dark");
+    assert.equal(row.workspace, undefined);
   } finally {
     core.close();
   }

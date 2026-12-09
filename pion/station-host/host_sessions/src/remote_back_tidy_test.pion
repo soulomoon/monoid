@@ -1,0 +1,166 @@
+import "builders_replica"
+import "host_shim"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn bt_scratch(name : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-sessions-bt-" + name + "-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(station_sys::mkdir_p(dir), "bt scratch made")
+  dir
+}
+
+fn bt_open_db(dir : String) -> sql_db::Db {
+  let st = match station_store::Store::open(dir + "/stillfail.db") {
+    Ok(s) => s
+    Err(e) => panic("open store failed: " + e.message)
+  }
+  st.db
+}
+
+test "remote parity (remote.test.ts:111,153): hourly back-tidied.json cleanup remains due across station restarts and remembers first cleanup on disk" {
+  let dir = bt_scratch("schedule")
+  let db = bt_open_db(dir)
+  let root = dir + "/remote"
+  let record = root + "/back-tidied.json"
+
+  // 1. Missing back-tidied.json: first cleanup is due immediately at now=0 and remembered on disk at completion time.
+  let waits = WaitPool::new(1, 4)
+  let first = BackTidyState::new(root)
+  debug_assert(first.delay(0L) == 0L, "missing record is due immediately")
+  debug_assert(first.tick(db, Some(waits), 0L, done_ms_override=0L), "first tick submits WaitPool job")
+  debug_assert(first.delay(0L) == -1L, "in-flight back tidy reports -1 delay")
+  let first_job = match waits.queue.try_recv() {
+    Ok(Some(Job::RemoteBackTidy(j))) => j
+    _ => panic("expected Job::RemoteBackTidy queued in WaitPool")
+  }
+  first_job.run()
+  debug_assert(back_tidy_read_file(record) == Some(0L), "first cleanup recorded 0 on disk")
+  debug_assert(first.delay(0L) == BACK_TIDY_MS, "next cleanup scheduled 1 hour later")
+
+  // 2. Interrupted sweep (stopped before run) must NOT overwrite back-tidied.json.
+  let _ = station_sys::unlink(record)
+  let stopped_state = BackTidyState::new(root)
+  debug_assert(stopped_state.tick(db, Some(waits), 1000L, done_ms_override=1500L), "tick queues job before stop")
+  stopped_state.stop()
+  let stopped_job = match waits.queue.try_recv() {
+    Ok(Some(Job::RemoteBackTidy(j))) => j
+    _ => panic("expected queued RemoteBackTidy job")
+  }
+  stopped_job.run()
+  debug_assert(back_tidy_read_file(record).is_none(), "interrupted sweep must not record completion")
+
+  // 3. Restarting every 20 minutes must not postpone the hourly cleanup (remote.test.ts:111).
+  //    Also verifies completion timestamp (start + 5s) is persisted and schedules +1h from completion.
+  debug_assert(back_tidy_write_file(record, 0L), "seed back-tidied.json=0")
+  let twenty_min = 1200000L
+  let s1 = BackTidyState::new(root)
+  debug_assert(s1.delay(twenty_min) == BACK_TIDY_MS - twenty_min, "20m elapsed: 40m remaining")
+  debug_assert(!s1.tick(db, Some(waits), twenty_min, done_ms_override=twenty_min), "20m elapsed: not due yet")
+  debug_assert(back_tidy_read_file(record) == Some(0L), "still 0 after 20m")
+
+  let s2 = BackTidyState::new(root)
+  debug_assert(s2.delay(2L * twenty_min) == twenty_min, "40m elapsed: 20m remaining")
+  debug_assert(!s2.tick(db, Some(waits), 2L * twenty_min, done_ms_override=2L * twenty_min), "40m elapsed: not due yet")
+  debug_assert(back_tidy_read_file(record) == Some(0L), "still 0 after 40m")
+
+  let s3 = BackTidyState::new(root)
+  let finish_ms = 3L * twenty_min + 5000L
+  debug_assert(s3.delay(3L * twenty_min) == 0L, "60m elapsed across restarts: due now")
+  debug_assert(s3.tick(db, Some(waits), 3L * twenty_min, done_ms_override=finish_ms), "60m elapsed: queues sweep")
+  let s3_job = match waits.queue.try_recv() {
+    Ok(Some(Job::RemoteBackTidy(j))) => j
+    _ => panic("expected s3 RemoteBackTidy job")
+  }
+  s3_job.run()
+  debug_assert(back_tidy_read_file(record) == Some(finish_ms), "recorded completion time on disk")
+  debug_assert(s3.delay(finish_ms) == BACK_TIDY_MS, "next sweep scheduled +1h from completion time")
+
+  // 4. Restarting 20 minutes after completed cleanup must not scan again immediately.
+  let s4 = BackTidyState::new(root)
+  debug_assert(s4.delay(finish_ms + twenty_min) == BACK_TIDY_MS - twenty_min, "20m after sweep: 40m remaining")
+  debug_assert(!s4.tick(db, Some(waits), finish_ms + twenty_min, done_ms_override=finish_ms + twenty_min), "restart after cleanup does not scan again immediately")
+
+  // 5. Full WaitPool backs off by BACK_TIDY_RETRY_MS (no 0ms busy-spin) and waits=None never runs synchronously.
+  let _ = station_sys::unlink(record)
+  let full_pool = WaitPool::new(1, 1)
+  let filler = BackTidyState::new(root)
+  debug_assert(filler.tick(db, Some(full_pool), 100L, done_ms_override=100L), "fill capacity-1 WaitPool")
+  let backed_off = BackTidyState::new(root)
+  debug_assert(!backed_off.tick(db, Some(full_pool), 100L, done_ms_override=100L), "full WaitPool rejects submit")
+  debug_assert(backed_off.delay(100L) == BACK_TIDY_RETRY_MS, "full WaitPool backs off instead of 0ms spin")
+  debug_assert(!backed_off.tick(db, Some(full_pool), 100L, done_ms_override=100L), "second tick during backoff does not resubmit")
+  let no_pool = BackTidyState::new(root)
+  debug_assert(!no_pool.tick(db, None, 100L, done_ms_override=100L), "waits=None skips sync walk and backs off")
+  debug_assert(no_pool.delay(100L) == BACK_TIDY_RETRY_MS, "waits=None backs off instead of 0ms spin")
+
+  let _ = db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "remote parity (remote.test.ts:174): station-back/<key> removed after 6h unchanged while newer files and dirs stay" {
+  let dir = bt_scratch("retention")
+  let db = bt_open_db(dir)
+  let root = dir + "/remote"
+  let home = dir + "/home"
+  let arch = dir + "/archived-home"
+  debug_assert(station_sys::mkdir_p(home) && station_sys::mkdir_p(arch), "workspaces made")
+
+  let now_ms = 1750000000000L
+  let hour_s = 3600.0
+  let now_s = now_ms.to_double() / 1000.0
+
+  // Insert live session (archived_at IS NULL) and archived session (archived_at = 2000) in real SQLite.
+  match db.exec(
+    "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_by, created_at, last_active_at, archived_at) VALUES ('s1', 'ds', 'ws', 'claude', 'cc', '" + home + "', 't1', 'lin', 1000, 1000, NULL), ('s2', 'ds', 'ws', 'claude', 'cc', '" + arch + "', 't2', 'lin', 1000, 1000, 2000)",
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert sessions failed: " + e.message)
+  }
+
+  let put = fn(base : String, key : String, hours_ago : Double, inner_hours : Option[Double]) -> Unit {
+    let kdir = base + "/station-back/" + key
+    let ldir = kdir + "/logs"
+    let file = ldir + "/a.log"
+    debug_assert(station_sys::mkdir_p(ldir), "mkdir " + ldir)
+    debug_assert(station_sys::write_file_atomic(file, "x".to_bytes()), "write " + file)
+    let at_s = now_s - hours_ago * hour_s
+    debug_assert(builders_replica::c_utimes(file, at_s) == 0, "utimes file")
+    debug_assert(builders_replica::c_utimes(ldir, at_s) == 0, "utimes ldir")
+    match inner_hours {
+      Some(ih) => {
+        let late = kdir + "/late.txt"
+        debug_assert(station_sys::write_file_atomic(late, "y".to_bytes()), "write " + late)
+        debug_assert(builders_replica::c_utimes(late, now_s - ih * hour_s) == 0, "utimes late")
+      }
+      None => ()
+    }
+    debug_assert(builders_replica::c_utimes(kdir, at_s) == 0, "utimes kdir")
+  }
+
+  put(home, "old", 7.0, None)
+  put(home, "new", 1.0, None)
+  put(home, "old-with-a-new-file", 7.0, Some(1.0))
+  put(arch, "archived-old", 7.0, None)
+
+  // Run through production BackTidyState::tick + WaitPool Job::RemoteBackTidy.
+  let waits = WaitPool::new(1, 4)
+  let bt = BackTidyState::new(root)
+  debug_assert(bt.tick(db, Some(waits), now_ms, done_ms_override=now_ms), "due back tidy queued")
+  let job = match waits.queue.try_recv() {
+    Ok(Some(Job::RemoteBackTidy(j))) => j
+    _ => panic("expected Job::RemoteBackTidy")
+  }
+  job.run()
+
+  debug_assert(station_sys::lstat_raw(home + "/station-back/old").is_none(), "7h-old dir removed")
+  debug_assert(station_sys::lstat_raw(home + "/station-back/new").is_some(), "1h-old dir kept")
+  debug_assert(station_sys::lstat_raw(home + "/station-back/old-with-a-new-file").is_some(), "old dir with 1h-old inner file kept")
+  debug_assert(station_sys::lstat_raw(arch + "/station-back/archived-old").is_some(), "archived session workspace untouched")
+  debug_assert(back_tidy_read_file(root + "/back-tidied.json") == Some(now_ms), "back-tidied.json recorded now_ms")
+
+  let _ = db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

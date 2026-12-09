@@ -13,6 +13,7 @@
 // enrollment, let go or replaced, which this does not touch). Never where it pins a lock of
 // that workspace already: one pinned is let go or replaced only by its own entry or on the machine (station/AGENTS.md).
 import { nowSecs } from "../ops/files.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 import type { Cloud } from "../cloud/state.ts";
 import { type Entry, admit, state4Moved } from "../../../shared/lock.ts";
 import { hashOf } from "../../../shared/log-keep.ts";
@@ -110,7 +111,7 @@ export function pinBrought(cloud: Cloud, w: string | null, ws: string, entries: 
   const now = nowSecs();
   const state = state4Moved(ws, entries, logs, bodies, now).state;
   admit(state, who, now);
-  if (state.members.get(who.sub)?.role !== "owner") throw new Error("the lock is brought by its owner");
+  if (state.members.get(who.sub)?.role !== "owner") throw new CodedRefusal("the lock is brought by its owner", { errorCode: code("station.refused.lock.ownerBrings") });
   if (!state.stations.has(me)) throw new Error("the lock does not name this station");
   keep(cloud, w, ws, entries, logs as unknown[][], bodies);
 }

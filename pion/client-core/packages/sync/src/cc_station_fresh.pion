@@ -1,0 +1,743 @@
+// Pure freshness state machine (`app.fresh` + `station.fresh`), 1:1 with `client/core-ts/src/station/fresh.ts`.
+// No polling: driven solely by visibility, wake, workspace focus, link-state, catching, and byte-heard transitions.
+import "base_codec"
+import "effect"
+
+pub let FRESH_AWAY_MS : Int64 = 3000L
+pub let FRESH_WATCH_MS : Int = 120000
+pub let FRESH_FREEZE_DRIFT_MS : Int64 = 5000L
+
+pub struct FreshLinkSnap {
+  in_scope : Bool
+  presumed_off : Bool
+  state : String
+  cause : Option[String]
+  catching : String // "none" | "checking" | "behind"
+  behind : Int
+  resumed : Option[Bool]
+  via : Option[String]
+}
+
+struct FreshTracked {
+  station : String
+  trigger : String
+  t0_mono : Int64
+  t0_wall : Int64
+  presumed_off : Bool
+  mut was_non_fresh : Bool
+  mut verified : Bool
+  mut online_ms : Option[Int64]
+  mut tallied_ms : Option[Int64]
+  mut fresh_ms : Option[Int64]
+  mut tries : Int
+  mut backoff_ms : Int64
+  mut seldom : Bool
+  mut resumed : Option[Bool]
+  mut behind : Int
+  mut via : Option[String]
+  mut cause : Option[String]
+  mut emitted : Bool
+}
+
+struct FreshActiveLook {
+  trigger : String
+  t0_mono : Int64
+  t0_wall : Int64
+  away_ms : Option[Int64]
+  mut verifying : Bool
+  mut online_ms : Option[Int64]
+  mut tallied_ms : Option[Int64]
+  mut network_changes : Int
+  mut retries : Int
+  mut regressions : Int
+  stations : Map[String, FreshTracked]
+  mut stations_off : Int
+}
+
+pub struct FreshEmitted {
+  pub name : String
+  pub attrs : Array[(String, base_codec::Json)]
+}
+
+struct FreshPendingWake {
+  away_ms : Int64
+  network : Bool
+  mono_ms : Int64
+  wall_ms : Int64
+}
+
+pub struct FreshWatch {
+  mut shown : Bool
+  mut cold_done : Bool
+  links : Map[String, FreshLinkSnap]
+  mut active : Option[FreshActiveLook]
+  mut pending_wake : Option[FreshPendingWake]
+  off_tracks : Map[String, FreshTracked]
+  opening : Map[String, Bool]
+  mut deadline : Option[effect::Fiber[Unit]]
+  out : Array[FreshEmitted]
+}
+
+pub fn FreshWatch::new() -> FreshWatch {
+  FreshWatch::{
+    shown: false,
+    cold_done: false,
+    links: Map::new(),
+    active: None,
+    pending_wake: None,
+    off_tracks: Map::new(),
+    opening: Map::new(),
+    deadline: None,
+    out: [],
+  }
+}
+
+pub fn fresh_link_state(state : String, catching : String) -> String {
+  if state != "online" {
+    return "down"
+  }
+  if catching == "checking" {
+    return "checking"
+  }
+  if catching == "behind" {
+    return "behind"
+  }
+  "fresh"
+}
+
+fn fresh_abs64(v : Int64) -> Int64 {
+  if v < 0L { -v } else { v }
+}
+
+fn fresh_nonneg(v : Int64) -> Int64 {
+  if v < 0L { 0L } else { v }
+}
+
+fn fresh_is_frozen(t0_mono : Int64, t0_wall : Int64, mono_ms : Int64, wall_ms : Int64, crossed : Bool) -> Bool {
+  if crossed {
+    return true
+  }
+  fresh_abs64((wall_ms - t0_wall) - (mono_ms - t0_mono)) > FRESH_FREEZE_DRIFT_MS
+}
+
+fn FreshWatch::make_tracked(
+  station : String,
+  trigger : String,
+  t0_mono : Int64,
+  t0_wall : Int64,
+  presumed_off : Bool,
+  snap : FreshLinkSnap,
+  verifying : Bool,
+) -> FreshTracked {
+  let f = fresh_link_state(snap.state, snap.catching)
+  FreshTracked::{
+    station,
+    trigger,
+    t0_mono,
+    t0_wall,
+    presumed_off,
+    was_non_fresh: f != "fresh",
+    verified: false,
+    online_ms: if !verifying && f != "down" { Some(0L) } else { None },
+    tallied_ms: if !verifying && (f == "behind" || f == "fresh") { Some(0L) } else { None },
+    fresh_ms: if !verifying && f == "fresh" { Some(0L) } else { None },
+    tries: 0,
+    backoff_ms: 0L,
+    seldom: false,
+    resumed: snap.resumed,
+    behind: snap.behind,
+    via: snap.via,
+    cause: snap.cause,
+    emitted: false,
+  }
+}
+
+fn FreshWatch::update_tracked(tr : FreshTracked, snap : FreshLinkSnap, mono_ms : Int64) -> Unit {
+  let elapsed = fresh_nonneg(mono_ms - tr.t0_mono)
+  let f = fresh_link_state(snap.state, snap.catching)
+  if snap.resumed.is_some() { tr.resumed = snap.resumed }
+  if snap.via.is_some() { tr.via = snap.via }
+  if snap.cause.is_some() { tr.cause = snap.cause }
+  if snap.behind > tr.behind { tr.behind = snap.behind }
+  if f != "down" && tr.online_ms.is_none() { tr.online_ms = Some(elapsed) }
+  if (f == "behind" || f == "fresh") && tr.tallied_ms.is_none() { tr.tallied_ms = Some(elapsed) }
+  if f == "fresh" && tr.fresh_ms.is_none() { tr.fresh_ms = Some(elapsed) }
+}
+
+fn FreshWatch::station_stage(self : FreshWatch, st : String) -> String {
+  let f = match self.links.get(st) {
+    Some(s) => fresh_link_state(s.state, s.catching)
+    None => "down"
+  }
+  if f == "down" { "connect" } else if f == "checking" { "tally" } else { "catch" }
+}
+
+fn FreshWatch::current_stage(self : FreshWatch, look : FreshActiveLook) -> String {
+  if look.verifying {
+    return "verify"
+  }
+  let mut has_down = false
+  let mut has_checking = false
+  for st in look.stations.keys() {
+    let f = match self.links.get(st) {
+      Some(s) => fresh_link_state(s.state, s.catching)
+      None => "down"
+    }
+    if f == "down" {
+      has_down = true
+    } else if f == "checking" {
+      has_checking = true
+    }
+  }
+  if has_down { "connect" } else if has_checking { "tally" } else { "catch" }
+}
+
+fn FreshWatch::emit_station(
+  self : FreshWatch,
+  tr : FreshTracked,
+  end : String,
+  mono_ms : Int64,
+  wall_ms : Int64,
+  crossed : Bool,
+) -> Unit {
+  if tr.emitted {
+    return
+  }
+  tr.emitted = true
+  let stale_ms = fresh_nonneg(mono_ms - tr.t0_mono)
+  let frozen = fresh_is_frozen(tr.t0_mono, tr.t0_wall, mono_ms, wall_ms, crossed)
+  let attrs : Array[(String, base_codec::Json)] = [
+    ("stillfail.station", base_codec::json_str(tr.station)),
+    ("stillfail.fresh.trigger", base_codec::json_str(tr.trigger)),
+    ("stillfail.fresh.end", base_codec::json_str(end)),
+    ("stillfail.fresh.stale_ms", base_codec::json_int64(stale_ms)),
+    ("stillfail.fresh.tries", base_codec::json_int(tr.tries)),
+    ("stillfail.fresh.backoff_ms", base_codec::json_int64(tr.backoff_ms)),
+    ("stillfail.fresh.behind", base_codec::json_int(tr.behind)),
+  ]
+  if end != "fresh" {
+    let stage = self.station_stage(tr.station)
+    attrs.push(("stillfail.fresh.stage", base_codec::json_str(stage)))
+    if stage == "connect" {
+      match tr.cause { Some(c) => attrs.push(("stillfail.fresh.cause", base_codec::json_str(c))); None => () }
+    }
+  }
+  match tr.online_ms { Some(v) => attrs.push(("stillfail.fresh.online_ms", base_codec::json_int64(v))); None => () }
+  match tr.tallied_ms { Some(v) => attrs.push(("stillfail.fresh.tallied_ms", base_codec::json_int64(v))); None => () }
+  if end == "fresh" {
+    let fm = match tr.fresh_ms { Some(v) => v; None => stale_ms }
+    attrs.push(("stillfail.fresh.fresh_ms", base_codec::json_int64(fm)))
+  }
+  if tr.seldom { attrs.push(("stillfail.fresh.seldom", base_codec::json_bool(true))) }
+  if tr.presumed_off { attrs.push(("stillfail.fresh.presumed_off", base_codec::json_bool(true))) }
+  match tr.resumed { Some(v) => attrs.push(("stillfail.fresh.resumed", base_codec::json_bool(v))); None => () }
+  match tr.via { Some(v) => attrs.push(("stillfail.fresh.via", base_codec::json_str(v))); None => () }
+  if frozen { attrs.push(("stillfail.fresh.frozen", base_codec::json_bool(true))) }
+  self.out.push(FreshEmitted::{ name: "station.fresh", attrs })
+}
+
+fn FreshWatch::finish_look(self : FreshWatch, outcome : String, mono_ms : Int64, wall_ms : Int64, crossed : Bool) -> Unit {
+  let look = match self.active { Some(l) => l; None => return }
+  self.active = None
+  self.cancel_deadline()
+  let stale_ms = fresh_nonneg(mono_ms - look.t0_mono)
+  let frozen = fresh_is_frozen(look.t0_mono, look.t0_wall, mono_ms, wall_ms, crossed)
+  let attrs : Array[(String, base_codec::Json)] = [
+    ("stillfail.fresh.trigger", base_codec::json_str(look.trigger)),
+    ("stillfail.fresh.outcome", base_codec::json_str(outcome)),
+    ("stillfail.fresh.stale_ms", base_codec::json_int64(stale_ms)),
+    ("stillfail.fresh.stations", base_codec::json_int(look.stations.length())),
+    ("stillfail.fresh.stations_off", base_codec::json_int(look.stations_off)),
+  ]
+  if outcome == "held" {
+    attrs.push(("stillfail.fresh.verified_ms", base_codec::json_int64(stale_ms)))
+  } else if outcome == "fresh" {
+    let om = match look.online_ms { Some(v) => v; None => stale_ms }
+    let tm = match look.tallied_ms { Some(v) => v; None => stale_ms }
+    attrs.push(("stillfail.fresh.online_ms", base_codec::json_int64(om)))
+    attrs.push(("stillfail.fresh.tallied_ms", base_codec::json_int64(tm)))
+    attrs.push(("stillfail.fresh.fresh_ms", base_codec::json_int64(stale_ms)))
+  } else {
+    attrs.push(("stillfail.fresh.stage", base_codec::json_str(self.current_stage(look))))
+    match look.online_ms { Some(v) => attrs.push(("stillfail.fresh.online_ms", base_codec::json_int64(v))); None => () }
+    match look.tallied_ms { Some(v) => attrs.push(("stillfail.fresh.tallied_ms", base_codec::json_int64(v))); None => () }
+  }
+  match look.away_ms { Some(v) => attrs.push(("stillfail.fresh.away_ms", base_codec::json_int64(v))); None => () }
+  if look.network_changes > 0 { attrs.push(("stillfail.fresh.network_changes", base_codec::json_int(look.network_changes))) }
+  if look.retries > 0 { attrs.push(("stillfail.fresh.retries", base_codec::json_int(look.retries))) }
+  if look.regressions > 0 { attrs.push(("stillfail.fresh.regressions", base_codec::json_int(look.regressions))) }
+  if frozen { attrs.push(("stillfail.fresh.frozen", base_codec::json_bool(true))) }
+  self.out.push(FreshEmitted::{ name: "app.fresh", attrs })
+
+  if outcome == "left" || outcome == "timeout" {
+    for st in look.stations.keys() {
+      match look.stations.get(st) {
+        Some(tr) if !tr.emitted && tr.was_non_fresh => self.emit_station(tr, outcome, mono_ms, wall_ms, crossed)
+        _ => ()
+      }
+    }
+  }
+}
+
+fn FreshWatch::finish_off_tracks(self : FreshWatch, end : String, mono_ms : Int64, wall_ms : Int64, crossed : Bool) -> Unit {
+  let keys : Array[String] = []
+  for st in self.off_tracks.keys() { keys.push(st) }
+  for st in keys {
+    match self.off_tracks.get(st) {
+      Some(tr) if !tr.emitted && (tr.tries > 0 || tr.seldom) => self.emit_station(tr, end, mono_ms, wall_ms, crossed)
+      _ => ()
+    }
+    self.off_tracks.remove(st)
+  }
+}
+
+fn FreshWatch::cancel_deadline(self : FreshWatch) -> Unit {
+  let d = self.deadline
+  self.deadline = None
+  match d { Some(f) => f.interrupt(); None => () }
+}
+
+fn FreshWatch::any_scope_non_fresh(self : FreshWatch) -> Bool {
+  for st in self.links.keys() {
+    match self.links.get(st) {
+      Some(s) if s.in_scope && !s.presumed_off && fresh_link_state(s.state, s.catching) != "fresh" => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn FreshWatch::start_look(self : FreshWatch, trigger : String, mono_ms : Int64, wall_ms : Int64, away_ms : Option[Int64]) -> Bool {
+  let active_list : Array[(String, FreshLinkSnap)] = []
+  let off_list : Array[(String, FreshLinkSnap)] = []
+  for st in self.links.keys() {
+    match self.links.get(st) {
+      Some(s) if s.in_scope => if s.presumed_off { off_list.push((st, s)) } else { active_list.push((st, s)) }
+      _ => ()
+    }
+  }
+  if active_list.length() == 0 {
+    return false
+  }
+  let mut all_fresh = true
+  for pair in active_list {
+    if fresh_link_state(pair.1.state, pair.1.catching) != "fresh" {
+      all_fresh = false
+      break
+    }
+  }
+  let verifying = all_fresh && (trigger == "foreground" || trigger == "network")
+  if all_fresh && !verifying {
+    return false
+  }
+  let stations : Map[String, FreshTracked] = Map::new()
+  for pair in active_list {
+    stations.set(pair.0, FreshWatch::make_tracked(pair.0, trigger, mono_ms, wall_ms, false, pair.1, verifying))
+  }
+  for pair in off_list {
+    if self.off_tracks.get(pair.0).is_none() {
+      self.off_tracks.set(pair.0, FreshWatch::make_tracked(pair.0, trigger, mono_ms, wall_ms, true, pair.1, false))
+    }
+  }
+  self.active = Some(FreshActiveLook::{
+    trigger,
+    t0_mono: mono_ms,
+    t0_wall: wall_ms,
+    away_ms,
+    verifying,
+    online_ms: None,
+    tallied_ms: None,
+    network_changes: 0,
+    retries: 0,
+    regressions: 0,
+    stations,
+    stations_off: off_list.length(),
+  })
+  true
+}
+
+fn FreshWatch::maybe_start_cold(self : FreshWatch, mono_ms : Int64, wall_ms : Int64) -> Bool {
+  if self.cold_done || !self.shown || self.active.is_some() {
+    return false
+  }
+  let mut has_active = false
+  let mut all_fresh = true
+  for st in self.links.keys() {
+    match self.links.get(st) {
+      Some(s) if s.in_scope && !s.presumed_off => {
+        has_active = true
+        if fresh_link_state(s.state, s.catching) != "fresh" { all_fresh = false }
+      }
+      _ => ()
+    }
+  }
+  if !has_active {
+    return false
+  }
+  self.cold_done = true
+  if all_fresh {
+    return false
+  }
+  self.start_look("cold", mono_ms, wall_ms, None)
+}
+
+fn FreshWatch::check_look_progress(self : FreshWatch, mono_ms : Int64, wall_ms : Int64) -> Unit {
+  let look = match self.active { Some(l) => l; None => return }
+  if look.verifying {
+    return
+  }
+  let elapsed = fresh_nonneg(mono_ms - look.t0_mono)
+  let mut all_online = true
+  let mut all_tallied = true
+  let mut all_fresh = true
+  for st in look.stations.keys() {
+    let f = match self.links.get(st) {
+      Some(s) => fresh_link_state(s.state, s.catching)
+      None => "down"
+    }
+    if f == "down" { all_online = false }
+    if f == "down" || f == "checking" { all_tallied = false }
+    if f != "fresh" { all_fresh = false }
+  }
+  if all_online && look.online_ms.is_none() { look.online_ms = Some(elapsed) }
+  if all_tallied && look.tallied_ms.is_none() { look.tallied_ms = Some(elapsed) }
+  if all_fresh { self.finish_look("fresh", mono_ms, wall_ms, false) }
+}
+
+pub fn FreshWatch::on_shown(self : FreshWatch, shown : Bool, mono_ms : Int64, wall_ms : Int64) -> Bool {
+  let was = self.shown
+  self.shown = shown
+  if shown && !was {
+    match self.pending_wake {
+      Some(pw) if self.cold_done && mono_ms - pw.mono_ms <= 2000L => {
+        self.pending_wake = None
+        let trigger = if pw.network { "network" } else { "foreground" }
+        let away_opt = if pw.away_ms > 0L { Some(pw.away_ms) } else { None }
+        return self.start_look(trigger, pw.mono_ms, pw.wall_ms, away_opt)
+      }
+      _ => self.pending_wake = None
+    }
+    return self.maybe_start_cold(mono_ms, wall_ms)
+  } else if !shown && was {
+    self.pending_wake = None
+    if self.active.is_some() { self.finish_look("left", mono_ms, wall_ms, false) }
+    self.finish_off_tracks("left", mono_ms, wall_ms, false)
+  }
+  false
+}
+
+pub fn FreshWatch::on_wake(self : FreshWatch, away_ms : Int64, network : Bool, retry : Bool, mono_ms : Int64, wall_ms : Int64) -> Bool {
+  if !self.shown {
+    if !retry && (network || away_ms >= FRESH_AWAY_MS) {
+      self.pending_wake = Some(FreshPendingWake::{ away_ms, network, mono_ms, wall_ms })
+    }
+    return false
+  }
+  match self.active {
+    Some(look) => {
+      if !retry && away_ms >= FRESH_AWAY_MS {
+        let left_mono = if mono_ms - away_ms > look.t0_mono { mono_ms - away_ms } else { look.t0_mono }
+        let left_wall = if wall_ms - away_ms > look.t0_wall { wall_ms - away_ms } else { look.t0_wall }
+        self.finish_look("left", left_mono, left_wall, true)
+        self.finish_off_tracks("left", left_mono, left_wall, true)
+      } else {
+        if network { look.network_changes += 1 }
+        if retry { look.retries += 1 }
+        return false
+      }
+    }
+    None => ()
+  }
+  if retry {
+    if self.any_scope_non_fresh() { return self.start_look("retry", mono_ms, wall_ms, None) }
+    return false
+  }
+  if !network && away_ms < FRESH_AWAY_MS {
+    return false
+  }
+  let trigger = if network { "network" } else { "foreground" }
+  let away_opt = if away_ms > 0L { Some(away_ms) } else { None }
+  self.start_look(trigger, mono_ms, wall_ms, away_opt)
+}
+
+pub fn FreshWatch::on_link(self : FreshWatch, station : String, snap : FreshLinkSnap, mono_ms : Int64, wall_ms : Int64) -> Bool {
+  let prev_fresh = match self.links.get(station) {
+    Some(p) => Some(fresh_link_state(p.state, p.catching))
+    None => None
+  }
+  self.links.set(station, snap)
+  let next_fresh = fresh_link_state(snap.state, snap.catching)
+
+  match self.off_tracks.get(station) {
+    Some(off_tr) if !off_tr.emitted => {
+      FreshWatch::update_tracked(off_tr, snap, mono_ms)
+      if next_fresh == "fresh" {
+        self.emit_station(off_tr, "fresh", mono_ms, wall_ms, false)
+        self.off_tracks.remove(station)
+      }
+    }
+    _ => ()
+  }
+
+  if !self.shown {
+    return false
+  }
+
+  match self.active {
+    None => {
+      if !self.cold_done && snap.in_scope && !snap.presumed_off {
+        return self.maybe_start_cold(mono_ms, wall_ms)
+      }
+      if snap.in_scope && !snap.presumed_off && prev_fresh == Some("fresh") && next_fresh != "fresh" {
+        return self.start_look("drop", mono_ms, wall_ms, None)
+      }
+      return false
+    }
+    Some(look) => {
+      match look.stations.get(station) {
+        None => {
+          if snap.in_scope && snap.presumed_off {
+            if self.off_tracks.get(station).is_none() {
+              self.off_tracks.set(station, FreshWatch::make_tracked(station, look.trigger, look.t0_mono, look.t0_wall, true, snap, false))
+              look.stations_off += 1
+            }
+          } else if snap.in_scope && !snap.presumed_off && next_fresh != "fresh" {
+            self.off_tracks.remove(station)
+            let added = FreshWatch::make_tracked(station, look.trigger, look.t0_mono, look.t0_wall, false, snap, false)
+            added.was_non_fresh = true
+            look.stations.set(station, added)
+            look.verifying = false
+          }
+          return false
+        }
+        Some(tr) => {
+          if !snap.in_scope {
+            look.stations.remove(station)
+            if tr.was_non_fresh && !tr.emitted {
+              self.emit_station(tr, "gone", mono_ms, wall_ms, false)
+            }
+            if look.stations.length() == 0 {
+              self.active = None
+              self.cancel_deadline()
+            } else {
+              self.check_look_progress(mono_ms, wall_ms)
+            }
+            return false
+          }
+          if snap.presumed_off {
+            look.stations.remove(station)
+            look.stations_off += 1
+            if self.off_tracks.get(station).is_none() {
+              self.off_tracks.set(station, FreshTracked::{
+                station: tr.station, trigger: tr.trigger, t0_mono: tr.t0_mono, t0_wall: tr.t0_wall,
+                presumed_off: true, was_non_fresh: tr.was_non_fresh, verified: tr.verified,
+                online_ms: tr.online_ms, tallied_ms: tr.tallied_ms, fresh_ms: tr.fresh_ms,
+                tries: tr.tries, backoff_ms: tr.backoff_ms, seldom: tr.seldom,
+                resumed: tr.resumed, behind: tr.behind, via: tr.via, cause: tr.cause, emitted: tr.emitted,
+              })
+            }
+            if look.stations.length() == 0 {
+              self.active = None
+              self.cancel_deadline()
+            } else {
+              self.check_look_progress(mono_ms, wall_ms)
+            }
+            return false
+          }
+          let was_online = tr.online_ms.is_some()
+          if next_fresh != "fresh" {
+            if look.verifying { look.verifying = false }
+            if was_online && next_fresh == "down" { look.regressions += 1 }
+            tr.was_non_fresh = true
+          }
+          FreshWatch::update_tracked(tr, snap, mono_ms)
+          if tr.was_non_fresh && next_fresh == "fresh" && !tr.emitted {
+            self.emit_station(tr, "fresh", mono_ms, wall_ms, false)
+          }
+          self.check_look_progress(mono_ms, wall_ms)
+          return false
+        }
+      }
+    }
+  }
+}
+
+pub fn FreshWatch::on_try(self : FreshWatch, station : String) -> Unit {
+  match self.active {
+    Some(look) => match look.stations.get(station) {
+      Some(tr) if !tr.emitted => { tr.tries += 1; return }
+      _ => ()
+    }
+    None => ()
+  }
+  match self.off_tracks.get(station) {
+    Some(tr) if !tr.emitted => tr.tries += 1
+    _ => ()
+  }
+}
+
+pub fn FreshWatch::on_backoff(self : FreshWatch, station : String, wait_ms : Int64, seldom : Bool) -> Unit {
+  let w = fresh_nonneg(wait_ms)
+  match self.active {
+    Some(look) => match look.stations.get(station) {
+      Some(tr) if !tr.emitted => {
+        tr.backoff_ms += w
+        if seldom { tr.seldom = true }
+        return
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  match self.off_tracks.get(station) {
+    Some(tr) if !tr.emitted => {
+      tr.backoff_ms += w
+      if seldom { tr.seldom = true }
+    }
+    _ => ()
+  }
+}
+
+pub fn FreshWatch::on_heard(self : FreshWatch, station : String, mono_ms : Int64, wall_ms : Int64) -> Unit {
+  let look = match self.active { Some(l) => l; None => return }
+  if !look.verifying {
+    return
+  }
+  match look.stations.get(station) {
+    Some(tr) => tr.verified = true
+    None => return
+  }
+  for st in look.stations.keys() {
+    match look.stations.get(st) {
+      Some(s) if !s.verified => return
+      _ => ()
+    }
+  }
+  self.finish_look("held", mono_ms, wall_ms, false)
+}
+
+pub fn FreshWatch::on_deadline(self : FreshWatch, mono_ms : Int64, wall_ms : Int64) -> Unit {
+  if self.active.is_some() { self.finish_look("timeout", mono_ms, wall_ms, false) }
+  self.finish_off_tracks("timeout", mono_ms, wall_ms, false)
+}
+
+pub fn FreshWatch::take_emitted(self : FreshWatch) -> Array[FreshEmitted] {
+  let out = self.out.copy()
+  self.out.clear()
+  out
+}
+
+pub fn FreshWatch::is_active(self : FreshWatch) -> Bool {
+  self.active.is_some()
+}
+
+pub fn FreshWatch::is_verifying(self : FreshWatch) -> Bool {
+  match self.active { Some(l) => l.verifying; None => false }
+}
+
+pub fn FreshWatch::are_active_stations_fresh(self : FreshWatch) -> Bool {
+  let mut any = false
+  for st in self.links.keys() {
+    match self.links.get(st) {
+      Some(s) if s.in_scope && !s.presumed_off => {
+        any = true
+        if fresh_link_state(s.state, s.catching) != "fresh" { return false }
+      }
+      _ => ()
+    }
+  }
+  any
+}
+
+pub fn FreshWatch::on_workspace_focus(self : FreshWatch, mono_ms : Int64, wall_ms : Int64) -> Bool {
+  if !self.shown || self.active.is_some() { return false }
+  if !self.cold_done { return self.maybe_start_cold(mono_ms, wall_ms) }
+  if self.any_scope_non_fresh() { return self.start_look("workspace", mono_ms, wall_ms, None) }
+  false
+}
+
+pub fn ClientCore::fresh_focus(self : ClientCore) -> Unit {
+  let keys : Array[String] = []
+  for st in self.client_reports.fresh.links.keys() { keys.push(st) }
+  for st in keys { self.fresh_link(st) }
+  let armed = self.client_reports.fresh.on_workspace_focus(self.rt.now(), self.fresh_wall_now())
+  self.fresh_flush_emitted(armed)
+}
+
+fn ClientCore::fresh_wall_now(self : ClientCore) -> Int64 {
+  self.client_reports.trace_now()
+}
+
+fn ClientCore::fresh_flush_emitted(self : ClientCore, armed : Bool) -> Unit {
+  let r = self.client_reports
+  if armed {
+    r.fresh.cancel_deadline()
+    let rt = self.rt
+    r.fresh.deadline = Some(rt.fork_quiet_named("station-fresh", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: the end of what is measured
+      effect::sleep_k(FRESH_WATCH_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+        if ex is effect::Exit::Succeeded(_) {
+          r.fresh.deadline = None
+          r.fresh.on_deadline(rt.now(), self.fresh_wall_now())
+          self.fresh_flush_emitted(false)
+        }
+        done(ex)
+      })
+    }))
+  }
+  for ev in r.fresh.take_emitted() {
+    r.record(ev.name, ev.attrs)
+  }
+}
+
+pub fn ClientCore::fresh_shown(self : ClientCore, shown : Bool) -> Unit {
+  let armed = self.client_reports.fresh.on_shown(shown, self.rt.now(), self.fresh_wall_now())
+  self.fresh_flush_emitted(armed)
+}
+
+pub fn ClientCore::fresh_wake(self : ClientCore, away_ms : Int64, network : Bool, retry : Bool) -> Unit {
+  let armed = self.client_reports.fresh.on_wake(away_ms, network, retry, self.rt.now(), self.fresh_wall_now())
+  self.fresh_flush_emitted(armed)
+}
+
+pub fn ClientCore::fresh_link(self : ClientCore, st : String, resumed : Option[Bool] = None, via : Option[String] = None) -> Unit {
+  let ev = self.station_events(st)
+  let state = match ev { Some(e) => e.link.state; None => "connecting" }
+  if state != "online" {
+    self.client_reports.fresh.opening.remove(st)
+  }
+  let cloud_off = state != "online" && self.station_cloud_says_offline(st)
+  let cause : Option[String] = match ev {
+    Some(e) => if e.link.lock { Some("lock") } else if cloud_off { Some("station") } else { None }
+    None => if cloud_off { Some("station") } else { None }
+  }
+  let presumed_off = state != "online" && (cloud_off || (match ev { Some(e) => e.link.lock || e.link.old.is_some(); None => false }))
+  let (catching, behind) = match self.history.links.get(st) {
+    Some(hl) => match hl.catching {
+      None => if state == "online" && self.client_reports.fresh.opening.contains(st) { ("checking", 0) } else { ("none", 0) }
+      Some(c) => if c.tallied { ("behind", c.behind.length()) } else { ("checking", 0) }
+    }
+    None => if state == "online" && self.client_reports.fresh.opening.contains(st) { ("checking", 0) } else { ("none", 0) }
+  }
+  let snap = FreshLinkSnap::{
+    in_scope: self.history_in_view(st),
+    presumed_off,
+    state,
+    cause,
+    catching,
+    behind,
+    resumed,
+    via,
+  }
+  let armed = self.client_reports.fresh.on_link(st, snap, self.rt.now(), self.fresh_wall_now())
+  self.fresh_flush_emitted(armed)
+}
+
+pub fn ClientCore::fresh_try(self : ClientCore, st : String) -> Unit {
+  self.client_reports.fresh.on_try(st)
+}
+
+pub fn ClientCore::fresh_heard(self : ClientCore, st : String) -> Unit {
+  self.client_reports.fresh.on_heard(st, self.rt.now(), self.fresh_wall_now())
+  self.fresh_flush_emitted(false)
+}

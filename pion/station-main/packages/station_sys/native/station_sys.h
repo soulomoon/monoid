@@ -171,6 +171,10 @@ int32_t sts_mkdir_exclusive(const char *path);
 int32_t sts_mkdir_mode(const char *path, int32_t mode);
 // Create a symbolic link at `link_path` pointing to `target` (`is_dir != 0` sets directory flag on Windows).
 int32_t sts_symlink(const char *target, const char *link_path, int32_t is_dir);
+// Create a symbolic link or Windows directory junction with classified error code.
+// kind: 0 = file symlink, 1 = dir symlink, 2 = directory junction (Windows mount point; POSIX falls back to symlink).
+// Returns: 0 on success, -2 ENOENT, -3 EACCES, -7 EEXIST, -9 link refused (Windows ERROR_PRIVILEGE_NOT_HELD only), -1 other.
+int32_t sts_symlink_err(const char *target, const char *link_path, int32_t kind);
 // Return 1 if `path` is a Windows directory symlink / junction (reparse point + directory,
 // without following the target so dangling directory symlinks return 1), 0 otherwise (always 0 on POSIX).
 int32_t sts_is_dir_symlink(const char *path);

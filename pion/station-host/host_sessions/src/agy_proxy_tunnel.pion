@@ -1,0 +1,510 @@
+// Connection lifecycle, CONNECT parsing, DNS/dial state machine, backpressure-safe tunneling,
+// and deadline sweeps for the pure-Pion Antigravity loopback CONNECT proxy (`agy_proxy_server.pion`).
+
+import "host_native"
+import "host_runtime"
+import "http1"
+import "net"
+
+fn ProxyServerState::update_tunnel_interest(self : ProxyServerState, c : ProxyConn) -> Bool {
+  let up = match c.upstream {
+    Some(u) => u
+    None => return false
+  }
+  let ok_c = self.reactor.interest(self.w, c.client.fd, !c.client.eof && !up.paused, c.client.pending() > 0)
+  let ok_u = self.reactor.interest(self.w, up.fd, !up.eof && !c.client.paused, up.pending() > 0)
+  ok_c && ok_u
+}
+
+fn ProxyServerState::start_next_dial(self : ProxyServerState, id : Int) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  match c.upstream {
+    Some(old_up) => {
+      self.reactor.remove(self.w, old_up.fd)
+      tcp_close(self.w, old_up.fd)
+      c.upstream = None
+    }
+    None => ()
+  }
+  while c.dial_idx < c.dial_ips.length() {
+    let ip = c.dial_ips[c.dial_idx]
+    c.dial_idx = c.dial_idx + 1
+    if agy_proxy_is_self_loop(ip, c.target_port, self.own_port) {
+      match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+      self.send_connect_rejection(id, "508 Loop Detected")
+      return
+    }
+    let ufd = host_tcp_dial_ip_nb(ip.as_cstr(), c.target_port)
+    if ufd >= 0 {
+      let _ = host_runtime::keep_from_children(ufd)
+      c.upstream = Some(ProxyHalf::new(ufd))
+      c.stage = ConnStage::Dialing
+      if !self.reactor.add(self.w, ufd, ProxySource::Upstream(id), net::EV_WRITE) {
+        tcp_close(self.w, ufd)
+        c.upstream = None
+        continue
+      }
+      // Keep watching client while dialing unless client already half-closed or filled its read buffer.
+      let watch_read = !c.client.eof && c.pipelined_head.length() < PROXY_HIGH_WATER
+      let _ = self.reactor.interest(self.w, c.client.fd, watch_read, false)
+      return
+    }
+  }
+  match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+  self.send_connect_rejection(id, "502 Bad Gateway")
+}
+
+fn ProxyServerState::finish_dial_connected(self : ProxyServerState, id : Int) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  let up = match c.upstream {
+    Some(u) => u
+    None => { self.drop_conn(id); return }
+  }
+  if host_tcp_so_error(up.fd) != 0 {
+    self.start_next_dial(id)
+    return
+  }
+  // Verify connected peer IP against our own listener port (blocks `/etc/hosts` or DNS alias self-loops).
+  match proxy_peer_ip(up.fd) {
+    Some(peer) if agy_proxy_is_self_loop(peer, c.target_port, self.own_port) => {
+      match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+      self.send_connect_rejection(id, "508 Loop Detected")
+      return
+    }
+    _ => ()
+  }
+  c.stage = ConnStage::Tunneling
+  c.deadline_ms = None
+  let _ = c.client.enqueue("HTTP/1.1 200 Connection Established\r\n\r\n")
+  if c.pipelined_head.length() > 0 {
+    let head = c.pipelined_head
+    c.pipelined_head = ""
+    let _ = up.enqueue(head)
+    match c.tracker {
+      Some(tr) => {
+        match tr.on_client_bytes(head.length(), self.cfg.clock.now_ms(), self.backoff) {
+          Some(rl) => self.emit_signal("retry", rl)
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  if !c.client.drain(self.w) {
+    self.drop_conn(id)
+    return
+  }
+  if !up.drain(self.w) {
+    match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+    self.drop_conn(id)
+    return
+  }
+  // Preserve an early client half-close recorded during Resolving/Dialing: flush saved bytes first,
+  // then propagate FIN to upstream once its write queue drains (matching handle_tunnel_io).
+  if c.client.eof && up.pending() == 0 && !up.finished {
+    let _ = host_runtime::shutdown_write(up.fd)
+    up.finished = true
+  }
+  if !self.update_tunnel_interest(c) {
+    self.drop_conn(id)
+    return
+  }
+  self.sync_counters()
+}
+
+fn ProxyServerState::begin_resolve(self : ProxyServerState, s : Scope, id : Int) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  c.stage = ConnStage::Resolving
+  c.deadline_ms = Some(self.cfg.clock.now_ms() + self.cfg.dial_timeout_ms)
+  let watch_read = !c.client.eof && c.pipelined_head.length() < PROXY_HIGH_WATER
+  let _ = self.reactor.interest(self.w, c.client.fd, watch_read, false)
+  self.sync_counters()
+  match self.cfg.lookup_overrides {
+    Some(ov) => {
+      let ips = match lookup_from_overrides(ov, c.target_host) {
+        Some(xs) => xs
+        None => [if agy_proxy_is_numeric_ip(c.target_host) { c.target_host } else { "127.0.0.1" }]
+      }
+      self.handle_dns_result(id, Ok(ips))
+      return
+    }
+    None => ()
+  }
+  if agy_proxy_is_numeric_ip(c.target_host) {
+    self.handle_dns_result(id, Ok([c.target_host]))
+    return
+  }
+  let cur_dns = self.dns_inflight.fetch_add(1)
+  if cur_dns >= PROXY_MAX_CONCURRENT_DNS {
+    let _ = self.dns_inflight.fetch_add(-1)
+    match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+    self.send_connect_rejection(id, "502 Bad Gateway")
+    return
+  }
+  let host = c.target_host
+  let timeout_i = self.cfg.dial_timeout_ms.to_int()
+  let inbox = self.inbox
+  let dns_inflight = self.dns_inflight
+  spawn(s, fn() -> Unit {
+    let res = host_native::lookup_all_timeout(host, if timeout_i > 0 { timeout_i } else { 5000 })
+    let _ = dns_inflight.fetch_add(-1)
+    let packed : Result[String, String] = match res {
+      Ok(ips) => Ok(ips.join("\n"))
+      Err(e) => Err(e)
+    }
+    let _ = inbox.try_send(ProxyMsg::DnsDone(id, packed))
+  })
+}
+
+fn ProxyServerState::handle_dns_result(self : ProxyServerState, id : Int, res : Result[Array[String], String]) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  if !(c.stage is Resolving) { return }
+  match res {
+    Ok(ips) if ips.length() > 0 => {
+      for ip in ips {
+        if agy_proxy_is_self_loop(ip, c.target_port, self.own_port) {
+          match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+          self.send_connect_rejection(id, "508 Loop Detected")
+          return
+        }
+      }
+      c.dial_ips = ips
+      c.dial_idx = 0
+      self.start_next_dial(id)
+    }
+    _ => {
+      match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+      self.send_connect_rejection(id, "502 Bad Gateway")
+    }
+  }
+}
+
+fn ProxyServerState::handle_accept(self : ProxyServerState, lfd : Int) -> Unit {
+  while true {
+    let cfd = tcp_accept_nb(self.w, lfd)
+    if cfd < 0 { break }
+    let _ = host_runtime::keep_from_children(cfd)
+    let mut pending = 0
+    for id in self.conns.keys() {
+      match self.conns.get(id) {
+        Some(c) if c.stage is ReadingHeaders => pending = pending + 1
+        _ => ()
+      }
+    }
+    if self.conns.length() >= self.cfg.max_connections || pending >= self.cfg.max_pending_connections {
+      tcp_close(self.w, cfd)
+      continue
+    }
+    let id = self.next_conn_id
+    self.next_conn_id = self.next_conn_id + 1
+    let conn = ProxyConn::{
+      id: id,
+      stage: ConnStage::ReadingHeaders,
+      client: ProxyHalf::new(cfd),
+      upstream: None,
+      header_buf: "",
+      pipelined_head: "",
+      target_host: "",
+      target_port: 0,
+      target_canonical: "",
+      dial_ips: [],
+      dial_idx: 0,
+      deadline_ms: Some(self.cfg.clock.now_ms() + self.cfg.headers_timeout_ms),
+      tracker: None,
+    }
+    if !self.reactor.add(self.w, cfd, ProxySource::Client(id), net::EV_READ) {
+      tcp_close(self.w, cfd)
+      continue
+    }
+    self.conns.set(id, conn)
+  }
+  self.sync_counters()
+}
+
+fn ProxyServerState::handle_header_read(self : ProxyServerState, s : Scope, id : Int, mask : Int) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  let cap = AGY_PROXY_MAX_HEADER_BYTES - c.header_buf.length() + 1
+  if cap <= 0 {
+    self.send_connect_rejection(id, "431 Request Header Fields Too Large")
+    return
+  }
+  let sb = StringBuilder::new()
+  let n = tcp_read_nb(self.w, c.client.fd, sb, cap)
+  if n == net::IO_AGAIN {
+    if (mask & net::EV_ERR) != 0 { self.drop_conn(id) }
+    return
+  }
+  if n <= 0 {
+    self.drop_conn(id)
+    return
+  }
+  c.header_buf = c.header_buf + sb.to_string()
+  let limits = http1::Limits::{
+    ..http1::Limits::default(),
+    max_header_bytes: AGY_PROXY_MAX_HEADER_BYTES.to_int64(),
+    max_headers: 64,
+    max_uri_bytes: 4096L,
+  }
+  match http1::parse_request_with_limits(c.header_buf.to_bytes(), limits) {
+    Ok(http1::ParseStatus::Partial) => {
+      if c.header_buf.length() >= AGY_PROXY_MAX_HEADER_BYTES {
+        self.send_connect_rejection(id, "431 Request Header Fields Too Large")
+      }
+    }
+    Err(http1::HttpError::HeaderTooLarge) | Err(http1::HttpError::TooManyHeaders) | Err(http1::HttpError::UriTooLarge) => {
+      self.send_connect_rejection(id, "431 Request Header Fields Too Large")
+    }
+    Err(_) => {
+      self.send_connect_rejection(id, "400 Bad Request")
+    }
+    Ok(http1::ParseStatus::Complete(req, consumed)) => {
+      if req.method != "CONNECT" {
+        self.send_http_error(id, "405 Method Not Allowed", "CONNECT method required")
+        return
+      }
+      if !agy_proxy_verify_auth(req.header("proxy-authorization"), self.expected_auth) {
+        self.send_connect_rejection(
+          id,
+          "407 Proxy Authentication Required",
+          "Proxy-Authenticate: Basic realm=\"agy-proxy\"\r\n",
+        )
+        return
+      }
+      let target = match agy_proxy_parse_connect_target(req.path) {
+        Some(t) => t
+        None => {
+          self.send_connect_rejection(id, "400 Bad Request")
+          return
+        }
+      }
+      if agy_proxy_is_self_loop(target.host, target.port, self.own_port) {
+        self.send_connect_rejection(id, "508 Loop Detected")
+        return
+      }
+      c.pipelined_head = if consumed < c.header_buf.length() {
+        c.header_buf.slice(consumed, c.header_buf.length())
+      } else {
+        ""
+      }
+      c.header_buf = ""
+      c.target_host = target.host
+      c.target_port = target.port
+      c.target_canonical = target.canonical
+      let monitored = is_monitored_target(self.cfg.monitored_targets, target.canonical)
+      c.tracker = Some(AgyTunnelTracker::new(
+        monitored,
+        min_success_flights=self.cfg.min_success_flights,
+        min_success_client_bytes=self.cfg.min_success_client_bytes,
+        min_success_upstream_bytes=self.cfg.min_success_upstream_bytes,
+      ))
+      self.begin_resolve(s, id)
+    }
+  }
+}
+
+fn ProxyServerState::handle_pending_client_read(self : ProxyServerState, id : Int, mask : Int) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  let mut read_ok = false
+  if !c.client.eof {
+    let room = PROXY_HIGH_WATER - c.pipelined_head.length()
+    if room <= 0 {
+      let _ = self.reactor.interest(self.w, c.client.fd, false, false)
+    } else {
+      let sb = StringBuilder::new()
+      let n = tcp_read_nb(self.w, c.client.fd, sb, room)
+      if n > 0 {
+        read_ok = true
+        c.pipelined_head = c.pipelined_head + sb.to_string()
+        if c.pipelined_head.length() >= PROXY_HIGH_WATER {
+          let _ = self.reactor.interest(self.w, c.client.fd, false, false)
+        }
+      } else if n == 0 {
+        // Record early client half-close without dropping buffered pipelined bytes: once upstream
+        // connects, finish_dial_connected forwards pipelined_head and propagates shutdown_write.
+        read_ok = true
+        c.client.eof = true
+        let _ = self.reactor.interest(self.w, c.client.fd, false, false)
+      } else if n != net::IO_AGAIN {
+        self.drop_conn(id)
+        return
+      }
+    }
+  }
+  if (mask & net::EV_ERR) != 0 && !read_ok {
+    self.drop_conn(id)
+  }
+}
+
+fn ProxyServerState::handle_tunnel_io(self : ProxyServerState, id : Int, is_client : Bool, mask : Int) -> Unit {
+  let c = match self.conns.get(id) {
+    Some(v) => v
+    None => return
+  }
+  let up = match c.upstream {
+    Some(u) => u
+    None => { self.drop_conn(id); return }
+  }
+  let (source, dest) = if is_client { (c.client, up) } else { (up, c.client) }
+  let mut read_ok = false
+  if (mask & (net::EV_READ | net::EV_ERR)) != 0 && !source.eof && !dest.paused {
+    let room = PROXY_HIGH_WATER - dest.pending()
+    if room > 0 {
+      let sb = StringBuilder::new()
+      let n = tcp_read_nb(self.w, source.fd, sb, room)
+      if n > 0 {
+        read_ok = true
+        let chunk = sb.to_string()
+        let _ = dest.enqueue(chunk)
+        match c.tracker {
+          Some(tr) => {
+            if is_client {
+              match tr.on_client_bytes(n, self.cfg.clock.now_ms(), self.backoff) {
+                Some(rl) => self.emit_signal("retry", rl)
+                None => ()
+              }
+            } else {
+              tr.on_upstream_bytes(n, self.backoff)
+            }
+          }
+          None => ()
+        }
+      } else if n == 0 {
+        read_ok = true
+        source.eof = true
+      } else if n != net::IO_AGAIN {
+        if !is_client {
+          match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+        }
+        self.drop_conn(id)
+        return
+      }
+    }
+  }
+  // Handle EV_ERR/EV_HUP unconditionally whenever no read progress was made (including while
+  // dest.paused or source.eof), preventing 100% CPU reactor busy-spin on errored sockets.
+  if (mask & net::EV_ERR) != 0 && !read_ok {
+    if !is_client {
+      match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+    }
+    self.drop_conn(id)
+    return
+  }
+  // Flush both halves and propagate half-close.
+  if !c.client.drain(self.w) {
+    self.drop_conn(id)
+    return
+  }
+  if !up.drain(self.w) {
+    match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+    self.drop_conn(id)
+    return
+  }
+  if c.client.eof && up.pending() == 0 && !up.finished {
+    let _ = host_runtime::shutdown_write(up.fd)
+    up.finished = true
+  }
+  if up.eof && c.client.pending() == 0 && !c.client.finished {
+    let _ = host_runtime::shutdown_write(c.client.fd)
+    c.client.finished = true
+  }
+  if c.client.finished && up.finished {
+    self.drop_conn(id)
+    return
+  }
+  if !self.update_tunnel_interest(c) {
+    self.drop_conn(id)
+    return
+  }
+  self.sync_counters()
+}
+
+fn ProxyServerState::process_deadlines(self : ProxyServerState) -> Int {
+  let now = self.cfg.clock.now_ms()
+  let expired_headers : Array[Int] = []
+  let expired_dials : Array[Int] = []
+  let expired_stalls : Array[Int] = []
+  let mut next_dl : Option[Int64] = None
+  for id in self.conns.keys() {
+    match self.conns.get(id) {
+      Some(c) => {
+        match c.stage {
+          ReadingHeaders | ClosingWrite => {
+            match c.deadline_ms {
+              Some(dl) if now >= dl => expired_headers.push(id)
+              Some(dl) => match next_dl { None => next_dl = Some(dl); Some(cur) if dl < cur => next_dl = Some(dl); _ => () }
+              None => ()
+            }
+          }
+          Resolving | Dialing => {
+            match c.deadline_ms {
+              Some(dl) if now >= dl => expired_dials.push(id)
+              Some(dl) => match next_dl { None => next_dl = Some(dl); Some(cur) if dl < cur => next_dl = Some(dl); _ => () }
+              None => ()
+            }
+          }
+          Tunneling => {
+            match c.tracker {
+              Some(tr) => match tr.stall_deadline_ms() {
+                Some(dl) if now >= dl => expired_stalls.push(id)
+                Some(dl) => match next_dl { None => next_dl = Some(dl); Some(cur) if dl < cur => next_dl = Some(dl); _ => () }
+                None => ()
+              }
+              None => ()
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  for id in expired_headers { self.drop_conn(id) }
+  for id in expired_dials {
+    match self.conns.get(id) {
+      Some(c) => match c.tracker { Some(tr) => tr.mark_upstream_error(); None => () }
+      None => ()
+    }
+    self.send_connect_rejection(id, "504 Gateway Timeout")
+  }
+  for id in expired_stalls {
+    match self.conns.get(id) {
+      Some(c) => match c.tracker {
+        Some(tr) => match tr.on_stall_expired(now, self.backoff) {
+          Some(rec) => {
+            if rec.should_notify { self.emit_signal("reset", rec.level) }
+            self.drop_conn(id)
+          }
+          None => ()
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  self.sync_counters()
+  if self.cfg.clock.use_fake { return -1 }
+  match next_dl {
+    None => -1
+    Some(dl) => {
+      let rem = dl - self.cfg.clock.now_ms()
+      if rem <= 0L { 1 } else if rem > 60000L { 60000 } else { rem.to_int() }
+    }
+  }
+}

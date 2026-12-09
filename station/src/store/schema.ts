@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS threads (
   project TEXT,
   project_locked INTEGER NOT NULL DEFAULT 0,
   tags TEXT,
+  default_hidden INTEGER NOT NULL DEFAULT 0,
   UNIQUE (surface, channel, thread_ts)
 );
 CREATE TABLE IF NOT EXISTS thread_sessions (
@@ -168,6 +169,7 @@ CREATE TABLE IF NOT EXISTS entries (
   options TEXT,
   card TEXT,
   proposal TEXT,
+  from_bot INTEGER,
   PRIMARY KEY (thread, n)
 );
 CREATE TABLE IF NOT EXISTS proposal_outcomes (
@@ -270,6 +272,13 @@ CREATE TABLE IF NOT EXISTS reads (
 );
 -- A viewer's personal list visibility; this is independent of the thread's archived state.
 CREATE TABLE IF NOT EXISTS hidden_chats (
+  viewer TEXT NOT NULL,
+  thread INTEGER NOT NULL,
+  PRIMARY KEY (viewer, thread)
+);
+-- A viewer's own showing of a chat its connect hid from the list by default (threads.default_hidden): its list
+-- visibility is theirs again (addDefaultHidden).
+CREATE TABLE IF NOT EXISTS shown_chats (
   viewer TEXT NOT NULL,
   thread INTEGER NOT NULL,
   PRIMARY KEY (viewer, thread)
@@ -674,7 +683,7 @@ export const MERGED = `CREATE VIEW merged AS
     CASE WHEN e.n IS NULL THEN m.text ELSE e.text END AS text,
     CASE WHEN e.n IS NULL THEN m.attachments ELSE e.attachments END AS attachments,
     CASE WHEN e.n IS NULL THEN m.quotes ELSE e.quotes END AS quotes,
-    m.declared, m.client, m.agent_identity, m.at AS created_at, e.at AS edited_at, m.letter
+    m.declared, m.client, m.agent_identity, m.at AS created_at, e.at AS edited_at, m.letter, m.from_bot
   FROM entries m
   LEFT JOIN entries e ON e.thread = m.thread
     AND e.n = (SELECT MAX(x.n) FROM entries x WHERE x.thread = m.thread AND x.target = m.n)
@@ -902,6 +911,22 @@ export function addAutoTitleColumns(db: DatabaseSync): void {
 export function addThreadLinksColumn(db: DatabaseSync): void {
   if (!has(db, "threads", "links")) db.exec("ALTER TABLE threads ADD COLUMN links TEXT");
 }
+
+/// A chat a connect hid from the list by default (`threads.default_hidden`, sessions/visibility.ts) and a viewer's own
+/// showing of one (`shown_chats`): hidden for a viewer who hid it (`hidden_chats`) or, by default, unless they showed it.
+export function addDefaultHidden(db: DatabaseSync): void {
+  if (!has(db, "threads", "default_hidden")) db.exec("ALTER TABLE threads ADD COLUMN default_hidden INTEGER NOT NULL DEFAULT 0");
+  db.exec(`CREATE TABLE IF NOT EXISTS shown_chats (viewer TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (viewer, thread));
+    ${DEFAULT_HIDDEN_ASKED}`);
+}
+
+/// A card posted in a chat its connect hid (a question, a login, an approval) shows it again for everyone, as it goes
+/// into 待处理: never a card no one sees in a list. A turn ending need_human does the same (store.ts `surfaceAsked`).
+/// Pion: station_store `schema.pion` (the same words).
+export const DEFAULT_HIDDEN_ASKED = `CREATE TRIGGER IF NOT EXISTS default_hidden_asked AFTER INSERT ON entries
+WHEN NEW.kind = 'message' AND (NEW.card IS NOT NULL OR NEW.options IS NOT NULL) BEGIN
+  UPDATE threads SET default_hidden = 0 WHERE id = NEW.thread AND default_hidden = 1;
+END;`;
 
 /// add_watch_column: the column watching jobs came with (jobs.watch).
 export function addWatchColumn(db: DatabaseSync): void {
@@ -1493,8 +1518,28 @@ WHEN NEW.kind = 'message' AND NEW.author_kind = 'person' AND (SELECT surface FRO
   DELETE FROM pending_cards WHERE thread = NEW.thread AND n < NEW.n;
 END;`;
 
-/// The system cards each chat waits on (store/card-kinds.ts: a login, a vault's secret, a phone, a rig, a sign-in),
-/// several at once, kept apart from PENDING_CARDS, which from here on keeps the conversational card each chat waits on:
+/// The system cards waiting in PENDING_CARDS taken into pending_system_cards, and the two triggers that tell a card's
+/// kind as it is posted: what a new kind of system card (a plugin install, 2026-12-07) changes in a database made
+/// before it, the table itself made already (`addPendingSystemCards`).
+const SYSTEM_CARD_KINDS_NOW = `
+INSERT OR IGNORE INTO pending_system_cards
+  SELECT p.thread, p.n FROM pending_cards p JOIN entries e ON e.thread = p.thread AND e.n = p.n
+  WHERE e.kind = 'message' AND ${systemCardSql("e.card")};
+DELETE FROM pending_cards WHERE EXISTS (SELECT 1 FROM pending_system_cards s WHERE s.thread = pending_cards.thread AND s.n = pending_cards.n);
+DROP TRIGGER IF EXISTS pending_system_cards_post;
+CREATE TRIGGER pending_system_cards_post AFTER INSERT ON entries
+WHEN NEW.kind = 'message' AND ${systemCardSql("NEW.card")} BEGIN
+  INSERT OR IGNORE INTO pending_system_cards VALUES (NEW.thread, NEW.n);
+END;
+DROP TRIGGER IF EXISTS pending_cards_post;
+CREATE TRIGGER pending_cards_post AFTER INSERT ON entries
+WHEN NEW.kind = 'message' AND (NEW.card IS NOT NULL OR NEW.options IS NOT NULL) AND NOT ${systemCardSql("NEW.card")} BEGIN
+  INSERT INTO pending_cards VALUES (NEW.thread, NEW.n) ON CONFLICT (thread) DO UPDATE SET n = excluded.n WHERE excluded.n > pending_cards.n;
+END;
+`;
+
+/// The system cards each chat waits on (store/card-kinds.ts: a login, a vault's secret, a phone, a rig, a sign-in, a
+/// plugin install), several at once, kept apart from PENDING_CARDS, which from here on keeps the conversational card each chat waits on:
 /// a system card is let go only as it is closed (its outcome, its withdrawal), a conversational one as a person's
 /// message reaches its agent (in a still.fail chat as it is written; in a platform's thread as it is handed to a
 /// session, `pending_cards_delivered`), and neither replaces the other. Those waiting as it is made are taken from
@@ -1505,24 +1550,12 @@ CREATE TABLE pending_system_cards (
   n INTEGER NOT NULL,
   PRIMARY KEY (thread, n)
 ) WITHOUT ROWID;
-INSERT OR IGNORE INTO pending_system_cards
-  SELECT p.thread, p.n FROM pending_cards p JOIN entries e ON e.thread = p.thread AND e.n = p.n
-  WHERE e.kind = 'message' AND ${systemCardSql("e.card")};
-DELETE FROM pending_cards WHERE EXISTS (SELECT 1 FROM pending_system_cards s WHERE s.thread = pending_cards.thread AND s.n = pending_cards.n);
-CREATE TRIGGER pending_system_cards_post AFTER INSERT ON entries
-WHEN NEW.kind = 'message' AND ${systemCardSql("NEW.card")} BEGIN
-  INSERT OR IGNORE INTO pending_system_cards VALUES (NEW.thread, NEW.n);
-END;
+${SYSTEM_CARD_KINDS_NOW}
 CREATE TRIGGER pending_system_cards_closed AFTER INSERT ON closed_cards BEGIN
   DELETE FROM pending_system_cards WHERE thread = NEW.thread AND n = NEW.n;
 END;
 CREATE TRIGGER pending_system_cards_gone AFTER DELETE ON threads BEGIN
   DELETE FROM pending_system_cards WHERE thread = OLD.id;
-END;
-DROP TRIGGER IF EXISTS pending_cards_post;
-CREATE TRIGGER pending_cards_post AFTER INSERT ON entries
-WHEN NEW.kind = 'message' AND (NEW.card IS NOT NULL OR NEW.options IS NOT NULL) AND NOT ${systemCardSql("NEW.card")} BEGIN
-  INSERT INTO pending_cards VALUES (NEW.thread, NEW.n) ON CONFLICT (thread) DO UPDATE SET n = excluded.n WHERE excluded.n > pending_cards.n;
 END;
 DROP TRIGGER IF EXISTS pending_cards_answered;
 ${PENDING_CARDS_ANSWERED}
@@ -1533,12 +1566,19 @@ END;
 `;
 
 /// The system cards kept apart (PENDING_SYSTEM_CARDS), from now on.
+/// A database whose triggers tell no plugin install card (`'$.plugin'`) has them made again, and its plugin cards waiting
+/// as conversational ones taken apart, in the same step (no `user_version`: a station from before reads it the same).
 export function addPendingSystemCards(db: DatabaseSync): void {
   const made = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_system_cards'").get() !== undefined;
-  if (made()) return;
+  const current = () => {
+    const sql = (name: string) => (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name) as { sql: string } | undefined)?.sql ?? "";
+    return sql("pending_system_cards_post").includes("'$.plugin'") && sql("pending_cards_post").includes("'$.plugin'");
+  };
+  if (made() && current()) return;
   db.exec("BEGIN IMMEDIATE");
   try {
     if (!made()) db.exec(PENDING_SYSTEM_CARDS);
+    else if (!current()) db.exec(SYSTEM_CARD_KINDS_NOW);
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -1688,6 +1728,13 @@ export function addProjectColumns(db: DatabaseSync): void {
   if (!has(db, "threads", "project_locked")) db.exec("ALTER TABLE threads ADD COLUMN project_locked INTEGER NOT NULL DEFAULT 0");
   if (!has(db, "threads", "tags")) db.exec("ALTER TABLE threads ADD COLUMN tags TEXT");
   if (!has(db, "entries", "proposal")) db.exec("ALTER TABLE entries ADD COLUMN proposal TEXT");
+  if (!has(db, "entries", "from_bot")) {
+    db.exec("ALTER TABLE entries ADD COLUMN from_bot INTEGER");
+    const mergedSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type='view' AND name='merged'").get() as { sql?: string } | undefined)?.sql ?? "";
+    if (mergedSql !== "" && !mergedSql.includes("from_bot")) {
+      db.exec(`DROP VIEW IF EXISTS merged; ${mergedSql.includes("legacy_edit_meta") ? mergedSql.replace("m.letter", "m.letter, m.from_bot") : MERGED}`);
+    }
+  }
   db.exec(`CREATE TABLE IF NOT EXISTS proposal_outcomes (
     thread INTEGER NOT NULL,
     n INTEGER NOT NULL,

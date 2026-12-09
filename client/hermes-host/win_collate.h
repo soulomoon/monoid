@@ -180,7 +180,7 @@ static char *win_collate_answer(const char *json, size_t len, const WCHAR *local
 }
 
 // The answer crossing into the engine DLL must not be freed by another module's CRT.
-static char *win_collate_shared_answer(const char *json, size_t len, const WCHAR *locale) {
+static inline char *win_collate_shared_answer(const char *json, size_t len, const WCHAR *locale) {
   char *answer = win_collate_answer(json, len, locale);
   if (!answer) return NULL;
   size_t size = strlen(answer) + 1;

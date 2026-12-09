@@ -1,0 +1,472 @@
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_sys"
+
+// Wave 7 Track 2 two- and three-station contract suite for `station/test/chat-handover-usage.test.ts`:
+// - Inline usage transfer with zero follow-up `handover.usage` requests.
+// - Legacy peer (no inline usage, `handover.usage` refused) leaves `usage-synced.json` absent;
+//   after peer upgrade, `sync_handed_usage` sends 500-row pages (1 + 3 = 4 requests for 3 + 1003 calls),
+//   writes `usage-synced.json`, sends 0 requests on subsequent sync/restart, and replays idempotently
+//   when `usage-synced.json` is removed.
+// - Watermark reset (`usage_again_for`) when a chat with key < watermark is handed without inline usage.
+// - Three-station A -> B -> C `forwardedTo` following via `handover.usage`.
+
+fn w7u_seed_chat(w : World, data : String, key : String, ts : String, call_count : Int, prefix : String) -> Result[Int64, String] {
+  let ws_dir = data + "/sessions/chat/" + key.replace(":", "_") + "/workspace"
+  if !fs_mkdir_p(w, ws_dir) { return Err("mkdir " + ws_dir) }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let res = match db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'stillfail','all','claude','cc',?2,?3,100,100)",
+      [base_codec::json_str(key), base_codec::json_str(ws_dir), base_codec::json_str("tok-" + key)],
+    )?
+    let _ = t.run(
+      "INSERT INTO threads(surface,channel,thread_ts,home,created_at) VALUES('chat','CHAT',?1,?2,100)",
+      [base_codec::json_str(ts), base_codec::json_str(key)],
+    )?
+    let tid = match t.first("SELECT id FROM threads WHERE home=?1", [base_codec::json_str(key)])? {
+      Some(r) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+      None => 0L
+    }
+    let _ = t.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'stillfail',100)",
+      [sql_db::int64_to_json(tid), base_codec::json_str(key)],
+    )?
+    let _ = t.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,1,'message',?2,'person','ada','hi',100)",
+      [sql_db::int64_to_json(tid), base_codec::json_str(ts)],
+    )?
+    for i in 0..<call_count {
+      let cid = prefix + "-" + i.to_string()
+      let _ = t.run(
+        "INSERT INTO usage(id,session,thread,runtime,profile,model,input,output,cache_read,cache_write,cache_write_long,calls,context,at) VALUES(?1,?2,?3,'claude','cc','claude-sonnet-4-5',10,2,0,0,0,1,100,?4)",
+        [base_codec::json_str(cid), base_codec::json_str(key), sql_db::int64_to_json(tid), base_codec::json_int(1000 + i)],
+      )?
+    }
+    let _ = t.run(
+      "INSERT INTO usage_files(path,session,offset) VALUES(?1,?2,70)",
+      [base_codec::json_str(data + "/transcripts/claude/" + prefix + ".jsonl"), base_codec::json_str(key)],
+    )?
+    let summary = "{\"modelCalls\":" + call_count.to_string() + ",\"inputTokens\":" + (call_count * 10).to_string() + ",\"outputTokens\":" + (call_count * 2).to_string() + ",\"contextTokens\":100}"
+    let _ = t.run(
+      "INSERT OR REPLACE INTO session_usage(session,usage) VALUES(?1,?2)",
+      [base_codec::json_str(key), base_codec::json_str(summary)],
+    )?
+    Ok(tid)
+  }) { Ok(v) => Ok(v); Err(e) => Err(e.message) }
+  db.close()
+  res
+}
+
+fn w7u_usage_count_and_input(data : String, key : String) -> Result[(Int, Int), String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let res = match db.first("SELECT COUNT(*) AS c, COALESCE(SUM(input),0) AS inp FROM usage WHERE session=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => {
+      let c = match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => 0 }
+      let inp = match sql_db::row_val(r, "inp") { Num(n, _) => n.to_int(); _ => 0 }
+      Ok((c, inp))
+    }
+    Ok(None) => Ok((0, 0))
+    Err(e) => Err(e.message)
+  }
+  db.close()
+  res
+}
+
+fn w7u_run_handover(
+  w : World,
+  from_dir : String,
+  from_id : String,
+  to_dir : String,
+  to_id : String,
+  to_name : String,
+  hid : String,
+  key : String,
+  strip_usage_cap : Bool,
+) -> Result[Unit, String] {
+  let ins = w7b_mk_ins(w, to_dir, to_id)
+  let o = host_upkeep::HandOut::{
+    data: from_dir,
+    here: from_id,
+    home: "w1",
+    id: hid,
+    to: to_id,
+    to_name: to_name,
+    ws: "w1",
+    keys: [key],
+    lang: host_upkeep::config_lang(w, from_dir),
+    stopped_for: "",
+    no_history: true,
+  }
+  let r = host_upkeep::hand_over(
+    w,
+    o,
+    w7b_mk_hooks(),
+    fn(req : base_codec::Json, bytes : Option[String]) -> Result[base_codec::Json, String] {
+      let ans = ins.answer_from(w, from_id, "w1", base_codec::json_stringify(req), bytes, flushing=Some(contract_noop_flush))?
+      if strip_usage_cap && (match base_codec::json_get(req, "method") { Some(Str("handover.begin")) => true; _ => false }) {
+        match ans {
+          Obj(fs) => {
+            let kept : Array[(String, base_codec::Json)] = []
+            for kv in fs { if kv.0 != "usage" { kept.push(kv) } }
+            return Ok(base_codec::json_obj(kept))
+          }
+          _ => ()
+        }
+      }
+      Ok(ans)
+    },
+    fn(req : base_codec::Json, f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      ins.answer_from(w, from_id, "w1", base_codec::json_stringify(req), None, spool=spooled(to_dir, f), flushing=Some(contract_noop_flush))
+    },
+  )
+  ins.release_all_update_holds()
+  r
+}
+
+fn w7_handover_usage_case(w : World, root : String) -> Result[Unit, String] {
+  let a = root + "/usage-a"
+  let b = root + "/usage-b"
+  let c = root + "/usage-c"
+  station_dir(w, a, false)?
+  station_dir(w, b, false)?
+  station_dir(w, c, false)?
+
+  // 1) Inline usage transfer: chat:u1 goes to B with usage=true -> sync_handed_usage sends 0 requests.
+  let _ = w7u_seed_chat(w, a, "chat:u1", "10.1", 3, "u1")?
+  w7u_run_handover(w, a, "A", b, "B", "beta", "h-u1", "chat:u1", false)?
+  let (b_u1_c, b_u1_inp) = w7u_usage_count_and_input(b, "chat:u1")?
+  debug_assert(b_u1_c == 3 && b_u1_inp == 30, "inline usage transferred to B: " + b_u1_c.to_string())
+
+  let mut inline_reqs = 0
+  host_upkeep::sync_handed_usage(w, a, "A", "w1", "B", fn(_to : String, _ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(_req : base_codec::Json) -> Result[base_codec::Json, String] {
+      inline_reqs = inline_reqs + 1
+      Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+    }
+  })
+  debug_assert(inline_reqs == 0, "inline-sent chat must not trigger handover.usage RPCs: " + inline_reqs.to_string())
+
+  // 2) Legacy peer on fresh pair: hand chat:u2 (3 calls) and chat:u3 (1003 calls) with usage stripped from handover.begin.
+  let a2 = root + "/usage-a2"
+  let b2 = root + "/usage-b2"
+  station_dir(w, a2, false)?
+  station_dir(w, b2, false)?
+  let _ = w7u_seed_chat(w, a2, "chat:u2", "11.1", 3, "u2")?
+  let _ = w7u_seed_chat(w, a2, "chat:u3", "12.1", 1003, "u3")?
+  w7u_run_handover(w, a2, "A", b2, "B", "beta", "h-u2", "chat:u2", true)?
+  w7u_run_handover(w, a2, "A", b2, "B", "beta", "h-u3", "chat:u3", true)?
+  let (b_u2_0, _) = w7u_usage_count_and_input(b2, "chat:u2")?
+  let (b_u3_0, _) = w7u_usage_count_and_input(b2, "chat:u3")?
+  debug_assert(b_u2_0 == 0 && b_u3_0 == 0, "legacy B received no inline usage")
+
+  let synced_path = a2 + "/replica/handover/usage-synced.json"
+  let mut refused_reqs = 0
+  host_upkeep::sync_handed_usage(w, a2, "A", "w1", "B", fn(_to : String, _ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(_req : base_codec::Json) -> Result[base_codec::Json, String] {
+      refused_reqs = refused_reqs + 1
+      Err("not begun: handover.begin first")
+    }
+  })
+  debug_assert(refused_reqs == 1, "refused peer stops on first chat")
+  debug_assert(!w7b_file_exists(synced_path), "usage-synced.json absent when peer refused before any chat completed")
+
+  // B upgrades: sync_handed_usage sends 1 page for chat:u2 + 3 pages (500+500+3) for chat:u3 = 4 requests.
+  let lang_b = host_upkeep::config_lang(w, b2)
+  let mut sent_reqs = 0
+  host_upkeep::sync_handed_usage(w, a2, "A", "w1", "B", fn(_to : String, ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+      sent_reqs = sent_reqs + 1
+      let (ans, _) = host_upkeep::handover_usage(w, b2, "w1", "A", ws, req, lang_b)?
+      Ok(ans)
+    }
+  })
+  debug_assert(sent_reqs == 4, "expected 1 + 3 = 4 paged handover.usage requests, got " + sent_reqs.to_string())
+  let (b_u2_c, b_u2_inp) = w7u_usage_count_and_input(b2, "chat:u2")?
+  let (b_u3_c, b_u3_inp) = w7u_usage_count_and_input(b2, "chat:u3")?
+  debug_assert(b_u2_c == 3 && b_u2_inp == 30, "chat:u2 synced: " + b_u2_c.to_string())
+  debug_assert(b_u3_c == 1003 && b_u3_inp == 10030, "chat:u3 1003 calls synced: " + b_u3_c.to_string())
+  debug_assert(fs_read(w, synced_path).unwrap_or("") == "{\"B\":\"chat:u3\"}", "usage-synced.json checkpointed at chat:u3")
+
+  // Re-sync after restart: 0 requests.
+  let mut again_reqs = 0
+  host_upkeep::sync_handed_usage(w, a2, "A", "w1", "B", fn(_to : String, ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+      again_reqs = again_reqs + 1
+      let (ans, _) = host_upkeep::handover_usage(w, b2, "w1", "A", ws, req, lang_b)?
+      Ok(ans)
+    }
+  })
+  debug_assert(again_reqs == 0, "checkpoint prevents duplicate sync after restart: " + again_reqs.to_string())
+
+  // Delete usage-synced.json -> idempotent replay, zero duplicates.
+  let _ = fs_remove(w, synced_path)
+  host_upkeep::sync_handed_usage(w, a2, "A", "w1", "B", fn(_to : String, ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+      let (ans, _) = host_upkeep::handover_usage(w, b2, "w1", "A", ws, req, lang_b)?
+      Ok(ans)
+    }
+  })
+  let (b_u3_replay, _) = w7u_usage_count_and_input(b2, "chat:u3")?
+  debug_assert(b_u3_replay == 1003, "idempotent replay after deleting usage-synced.json")
+
+  // 3) Watermark reset: seed usage-synced.json past chat:a0, hand chat:a0 without usage -> watermark cleared -> sync delivers chat:a0.
+  fs_write(w, synced_path, "{\"B\":\"chat:~\"}")?
+  let _ = w7u_seed_chat(w, a2, "chat:a0", "13.1", 2, "a0")?
+  w7u_run_handover(w, a2, "A", b2, "B", "beta", "h-a0", "chat:a0", true)?
+  debug_assert(fs_read(w, synced_path).unwrap_or("") == "{}", "usage_again_for cleared B watermark on non-usage handover")
+  host_upkeep::sync_handed_usage(w, a2, "A", "w1", "B", fn(_to : String, ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+      let (ans, _) = host_upkeep::handover_usage(w, b2, "w1", "A", ws, req, lang_b)?
+      Ok(ans)
+    }
+  })
+  let (b_a0_c, b_a0_inp) = w7u_usage_count_and_input(b2, "chat:a0")?
+  debug_assert(b_a0_c == 2 && b_a0_inp == 20, "chat:a0 delivered after watermark reset")
+
+  // 4) Three-station forwarding A -> B -> C.
+  let _ = w7u_seed_chat(w, a, "chat:f1", "14.1", 2, "f1")?
+  w7u_run_handover(w, a, "A", b, "B", "beta", "h-f1-ab", "chat:f1", true)?
+  w7u_run_handover(w, b, "B", c, "C", "gamma", "h-f1-bc", "chat:f1", false)?
+  let lang_b1 = host_upkeep::config_lang(w, b)
+  let lang_c = host_upkeep::config_lang(w, c)
+  let hops : Array[String] = []
+  host_upkeep::sync_handed_usage(w, a, "A", "w1", "B", fn(to : String, ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+      hops.push(to)
+      let (ans, _) = if to == "B" {
+        host_upkeep::handover_usage(w, b, "w1", "A", ws, req, lang_b1)?
+      } else {
+        host_upkeep::handover_usage(w, c, "w1", "A", ws, req, lang_c)?
+      }
+      Ok(ans)
+    }
+  })
+  debug_assert(hops.length() >= 2 && hops[hops.length() - 2] == "B" && hops[hops.length() - 1] == "C", "forwarded B -> C")
+  let (c_f1_c, c_f1_inp) = w7u_usage_count_and_input(c, "chat:f1")?
+  let (b_f1_c, _) = w7u_usage_count_and_input(b, "chat:f1")?
+  debug_assert(c_f1_c == 2 && c_f1_inp == 20, "C received forwarded chat:f1 calls")
+  debug_assert(b_f1_c == 0, "B did not store calls for chat already moved to C")
+
+  // 5) P1-1 regression: chat with ONLY session_usage and zero usage rows is still synced.
+  let a3 = root + "/usage-a3"
+  let b3 = root + "/usage-b3"
+  station_dir(w, a3, false)?
+  station_dir(w, b3, false)?
+  let _ = w7u_seed_chat(w, a3, "chat:s0", "15.1", 0, "s0")?
+  w7u_run_handover(w, a3, "A", b3, "B", "beta", "h-s0", "chat:s0", true)?
+  let lang_b3 = host_upkeep::config_lang(w, b3)
+  let mut s0_reqs = 0
+  host_upkeep::sync_handed_usage(w, a3, "A", "w1", "B", fn(_to : String, ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+      s0_reqs = s0_reqs + 1
+      let (ans, _) = host_upkeep::handover_usage(w, b3, "w1", "A", ws, req, lang_b3)?
+      Ok(ans)
+    }
+  })
+  debug_assert(s0_reqs == 1, "session_usage-only chat must trigger 1 handover.usage RPC, got " + s0_reqs.to_string())
+  match sql_db::Db::attach(b3 + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let has_su = db.first("SELECT usage FROM session_usage WHERE session='chat:s0'", []).unwrap_or(None).is_some()
+      db.close()
+      debug_assert(has_su, "B received session_usage for chat:s0 with 0 usage rows")
+    }
+    Err(e) => return Err(e.message)
+  }
+
+  // 6) P1-2 regression: lost final show(done:true) reply + settle_outs still resets watermark and delivers calls.
+  let synced_a3 = a3 + "/replica/handover/usage-synced.json"
+  fs_write(w, synced_a3, "{\"B\":\"chat:~\"}")?
+  let _ = w7u_seed_chat(w, a3, "chat:p1", "16.1", 2, "p1")?
+  let ins_p1 = w7b_mk_ins(w, b3, "B")
+  let o_p1 = host_upkeep::HandOut::{
+    data: a3, here: "A", home: "w1", id: "h-p1", to: "B", to_name: "beta", ws: "w1", keys: ["chat:p1"],
+    lang: host_upkeep::config_lang(w, a3), stopped_for: "", no_history: true,
+  }
+  let r_p1 = host_upkeep::hand_over(
+    w, o_p1, w7b_mk_hooks(),
+    fn(req : base_codec::Json, bytes : Option[String]) -> Result[base_codec::Json, String] {
+      let ans = ins_p1.answer_from(w, "A", "w1", base_codec::json_stringify(req), bytes, flushing=Some(contract_noop_flush))?
+      let m = match base_codec::json_get(req, "method") { Some(Str(s)) => s; _ => "" }
+      if m == "handover.begin" {
+        match ans {
+          Obj(fs) => {
+            let kept : Array[(String, base_codec::Json)] = []
+            for kv in fs { if kv.0 != "usage" { kept.push(kv) } }
+            return Ok(base_codec::json_obj(kept))
+          }
+          _ => ()
+        }
+      }
+      if m == "handover.show" && (base_codec::json_get(req, "done") is Some(Bool(true))) {
+        return Err("simulated dropped show(done) reply")
+      }
+      Ok(ans)
+    },
+    fn(req : base_codec::Json, f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      ins_p1.answer_from(w, "A", "w1", base_codec::json_stringify(req), None, spool=spooled(b3, f), flushing=Some(contract_noop_flush))
+    },
+  )
+  ins_p1.release_all_update_holds()
+  debug_assert(r_p1.is_err(), "hand_over must fail at show(done) when reply is dropped")
+  // Re-plant stale watermark to prove settle_outs(handover.held done:true) ALSO resets it.
+  fs_write(w, synced_a3, "{\"B\":\"chat:~\"}")?
+  host_upkeep::settle_outs(w, a3, "A", "B", w7b_mk_hooks(), fn(_to : String, _ws : String) -> ((base_codec::Json, Option[String]) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json, bytes : Option[String]) -> Result[base_codec::Json, String] {
+      ins_p1.answer_from(w, "A", "w1", base_codec::json_stringify(req), bytes, flushing=Some(contract_noop_flush))
+    }
+  })
+  host_upkeep::sync_handed_usage(w, a3, "A", "w1", "B", fn(_to : String, ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+      let (ans, _) = host_upkeep::handover_usage(w, b3, "w1", "A", ws, req, lang_b3)?
+      Ok(ans)
+    }
+  })
+  let (b3_p1_c, b3_p1_inp) = w7u_usage_count_and_input(b3, "chat:p1")?
+  debug_assert(b3_p1_c == 2 && b3_p1_inp == 20, "P1-2: chat:p1 calls delivered after dropped show(done) + settle_outs: " + b3_p1_c.to_string())
+
+  // 7) P1-3 regression: mid-sync handover without inline usage bumps reset generation so stale cursor is never written over it.
+  let a4 = root + "/usage-a4"
+  let b4 = root + "/usage-b4"
+  station_dir(w, a4, false)?
+  station_dir(w, b4, false)?
+  let _ = w7u_seed_chat(w, a4, "chat:m0", "17.1", 2, "m0")?
+  let _ = w7u_seed_chat(w, a4, "chat:m2", "18.1", 2, "m2")?
+  w7u_run_handover(w, a4, "A", b4, "B", "beta", "h-m2", "chat:m2", true)?
+  let lang_b4 = host_upkeep::config_lang(w, b4)
+  let mut handed_m0 = false
+  host_upkeep::sync_handed_usage(w, a4, "A", "w1", "B", fn(_to : String, ws : String) -> ((base_codec::Json) -> Result[base_codec::Json, String]) {
+    fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+      let (ans, _) = host_upkeep::handover_usage(w, b4, "w1", "A", ws, req, lang_b4)?
+      if !handed_m0 {
+        handed_m0 = true
+        let _ = w7u_run_handover(w, a4, "A", b4, "B", "beta", "h-m0", "chat:m0", true)
+      }
+      Ok(ans)
+    }
+  })
+  let (b4_m0_c, _) = w7u_usage_count_and_input(b4, "chat:m0")?
+  let (b4_m2_c, _) = w7u_usage_count_and_input(b4, "chat:m2")?
+  debug_assert(b4_m0_c == 2 && b4_m2_c == 2, "P1-3: mid-sync reset delivers earlier chat:m0 without being clobbered by chat:m2: " + b4_m0_c.to_string() + "/" + b4_m2_c.to_string())
+
+  // 8) chat-handover-usage:152-168: mid-handover counts-stage failure rollback restoring prior usage_files and session_usage while reverting only newly added call a-4.
+  let a5 = root + "/usage-a5"
+  let b5 = root + "/usage-b5"
+  station_dir(w, a5, false)?
+  station_dir(w, b5, false)?
+  let rb_key = "chat:rb1"
+  let tid_a5 = w7u_seed_chat(w, a5, rb_key, "19.1", 3, "a")?
+  w7u_run_handover(w, a5, "A", b5, "B", "beta", "h-rb-1", rb_key, false)?
+  // Record b-1, b-2 and two.jsonl on B, then hand back B -> A.
+  match sql_db::Db::attach(b5 + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let tid_b5 = match db.first("SELECT id FROM threads WHERE home=?1", [base_codec::json_str(rb_key)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+        _ => 0L
+      }
+      debug_assert(
+        db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          let _ = t.run("INSERT INTO usage(id,session,thread,runtime,profile,model,input,output,cache_read,cache_write,cache_write_long,calls,context,at) VALUES('b-1',?1,?2,'claude','cc','claude-sonnet-4-5',1000,100,0,0,0,1,4000,10000),('b-2',?1,?2,'claude','cc','claude-sonnet-4-5',2000,200,0,0,0,1,5000,11000)", [base_codec::json_str(rb_key), sql_db::int64_to_json(tid_b5)])?
+          let _ = t.run("INSERT INTO usage_files(path,session,offset) VALUES(?1,?2,400)", [base_codec::json_str(b5 + "/transcripts/claude/two.jsonl"), base_codec::json_str(rb_key)])?
+          let _ = t.run("INSERT INTO session_usage(session,usage) VALUES(?1,'{\"modelCalls\":5,\"inputTokens\":3030,\"outputTokens\":306,\"contextTokens\":5000}') ON CONFLICT(session) DO UPDATE SET usage=excluded.usage", [base_codec::json_str(rb_key)])?
+          Ok(())
+        }).is_ok(),
+        "seed B usage before return",
+      )
+      db.close()
+    }
+    Err(e) => return Err(e.message)
+  }
+  w7u_run_handover(w, b5, "B", a5, "A", "alpha", "h-rb-2", rb_key, false)?
+  // Record a-4 + updated usage_files offset (1200) + updated session_usage on A.
+  match sql_db::Db::attach(a5 + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      debug_assert(
+        db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          let _ = t.run("INSERT INTO usage(id,session,thread,runtime,profile,model,input,output,cache_read,cache_write,cache_write_long,calls,context,at) VALUES('a-4',?1,?2,'claude','cc','claude-sonnet-4-5',7,7,0,0,0,1,6000,20000)", [base_codec::json_str(rb_key), sql_db::int64_to_json(tid_a5)])?
+          let _ = t.run("INSERT INTO usage_files(path,session,offset) VALUES(?1,?2,1200) ON CONFLICT(path) DO UPDATE SET offset=excluded.offset", [base_codec::json_str(a5 + "/transcripts/claude/a.jsonl"), base_codec::json_str(rb_key)])?
+          let _ = t.run("INSERT INTO session_usage(session,usage) VALUES(?1,'{\"modelCalls\":6,\"inputTokens\":3037,\"outputTokens\":313,\"contextTokens\":6000}') ON CONFLICT(session) DO UPDATE SET usage=excluded.usage", [base_codec::json_str(rb_key)])?
+          Ok(())
+        }).is_ok(),
+        "seed A a-4 before failed trip",
+      )
+      db.close()
+    }
+    Err(e) => return Err(e.message)
+  }
+  let snap = fn(dir : String) -> Result[(String, String, String), String] {
+    let db = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+    let ids : Array[String] = []
+    match db.all("SELECT id FROM usage WHERE session=?1 ORDER BY id", [base_codec::json_str(rb_key)]) {
+      Ok(rs) => { for r in rs { match sql_db::row_val(r, "id") { Str(s) => ids.push(s); _ => () } } }
+      Err(e) => { db.close(); return Err(e.message) }
+    }
+    let files : Array[String] = []
+    match db.all("SELECT path, offset FROM usage_files WHERE session=?1 ORDER BY path", [base_codec::json_str(rb_key)]) {
+      Ok(rs) => {
+        for r in rs {
+          let p = match sql_db::row_val(r, "path") { Str(s) => s; _ => "" }
+          let o = match sql_db::row_val(r, "offset") { Num(n, _) => n.to_int64().to_string(); _ => "0" }
+          files.push(p + "=" + o)
+        }
+      }
+      Err(e) => { db.close(); return Err(e.message) }
+    }
+    let kept = match db.first("SELECT usage FROM session_usage WHERE session=?1", [base_codec::json_str(rb_key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "usage") { Str(s) => s; _ => "" }
+      _ => ""
+    }
+    db.close()
+    Ok((ids.join(","), files.join("|"), kept))
+  }
+  let (b5_calls_before, b5_files_before, b5_kept_before) = snap(b5)?
+  debug_assert(b5_calls_before == "a-0,a-1,a-2,b-1,b-2", "B prior 5 calls: " + b5_calls_before)
+  let ins_rb = w7b_mk_ins(w, b5, "B")
+  let o_rb = host_upkeep::HandOut::{
+    data: a5, here: "A", home: "w1", id: "h-rb-fail", to: "B", to_name: "beta", ws: "w1", keys: [rb_key],
+    lang: host_upkeep::config_lang(w, a5), stopped_for: "", no_history: false,
+  }
+  let mut saw_a4_in = false
+  let mut saw_file_changed = false
+  let r_rb = host_upkeep::hand_over(
+    w, o_rb, w7b_mk_hooks(),
+    fn(req : base_codec::Json, bytes : Option[String]) -> Result[base_codec::Json, String] {
+      let m = match base_codec::json_get(req, "method") { Some(Str(s)) => s; _ => "" }
+      if m == "handover.counts" {
+        let (mid_calls, mid_files, _) = snap(b5)?
+        saw_a4_in = mid_calls.contains("a-4")
+        saw_file_changed = mid_files != b5_files_before
+        return Err("injected counts-stage failure")
+      }
+      ins_rb.answer_from(w, "A", "w1", base_codec::json_stringify(req), bytes, flushing=Some(contract_noop_flush))
+    },
+    fn(req : base_codec::Json, f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      ins_rb.answer_from(w, "A", "w1", base_codec::json_stringify(req), None, spool=spooled(b5, f), flushing=Some(contract_noop_flush))
+    },
+  )
+  ins_rb.release_all_update_holds()
+  debug_assert(r_rb.is_err(), "counts-stage failure must fail handover")
+  debug_assert(saw_a4_in && saw_file_changed, "a-4 and updated usage_files offset went in before counts failure")
+  let (b5_calls_after, b5_files_after, b5_kept_after) = snap(b5)?
+  debug_assert(b5_calls_after == b5_calls_before, "B calls rolled back (only a-4 removed): " + b5_calls_after)
+  debug_assert(b5_files_after == b5_files_before, "B usage_files restored: " + b5_files_after)
+  debug_assert(b5_kept_after == b5_kept_before, "B session_usage restored: " + b5_kept_after)
+  let (a5_calls_after, _, _) = snap(a5)?
+  debug_assert(a5_calls_after == "a-0,a-1,a-2,a-4,b-1,b-2", "A keeps all 6 calls: " + a5_calls_after)
+  match sql_db::Db::attach(a5 + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let handed = db.first("SELECT station FROM handed_over WHERE session=?1", [base_codec::json_str(rb_key)]).unwrap_or(None)
+      db.close()
+      debug_assert(handed.is_none(), "A remains unhanded after counts-stage rollback")
+    }
+    Err(e) => return Err(e.message)
+  }
+  Ok(())
+}

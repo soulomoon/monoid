@@ -1,0 +1,380 @@
+// Offers the Android host's own daemon for an explicit share or a locally verified chat grant.
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+
+/// How one offer on a station's link ended: lost (tried again, after a pause), with the words of why where the station
+/// said them (`Lost`: its refusal), the link replaced (offered again at once), or refused for good (`Refused`: why).
+pub enum AdbOfferEnd {
+  Retry
+  Lost(String)
+  Replaced
+  Refused(String)
+}
+
+pub struct AdbLendHost {
+  pub transport : (String, () -> Bool) -> Option[StationTransport]
+  pub start : (ClientCore, String, String, base_codec::Json, effect::EffectScope, () -> Bool, (base_codec::Json) -> Unit) -> ((effect::Exit[AdbOfferEnd]) -> Unit) -> Unit
+}
+
+struct AdbOffer {
+  station : String
+  ports : base_codec::Json
+  cap : (String, Int64)
+  until : Int64
+  manual : Bool
+  lifetime : effect::EffectScope
+  /// The reverse tunnels the station opens to this lending's station: kept across the station offered anew (its ports
+  /// or pairing changed, `#share` of the same station, `again`), closed only as the lending stops or moves to another.
+  tunnels : effect::EffectScope
+  mut live : Bool
+  mut state : base_codec::Json
+}
+
+pub fn ClientCore::set_adb_lend_host(self : ClientCore, host : AdbLendHost) -> Unit {
+  self.adb.lend_host = Some(host)
+  self.adb_sync()
+}
+
+fn ClientCore::adb_manual_share(self : ClientCore, st : String, params : base_codec::Json) -> Result[Unit, protocol::CoreError] {
+  if !self.adb_lends() { return Err(self.adb_unsupported()) }
+  match self.write_refused(st) {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  let cap = match self.adb_cap(st) {
+    Some(c) => c
+    None => return Err(self.gate_err())
+  }
+  let minutes = match proto_int(params, "minutes") {
+    Some(m) if m >= 0 => if m < 1 { 1 } else if m > 480 { 480 } else { m }
+    _ => 60
+  }
+  let ports = adb_ports(params)
+  // (the same station offered anew: its time and its tunnels go on; another: both begin anew)
+  let (until, tunnels) = match self.adb.manual_offer {
+    Some(offer) if offer.station == st && self.adb_offer_valid(offer) => {
+      if base_codec::json_stringify(offer.ports) == base_codec::json_stringify(ports) { return Ok(()) }
+      (offer.until, Some(offer.tunnels))
+    }
+    _ => (self.rt.now() + minutes.to_int64() * 60000L, None)
+  }
+  self.adb_stop_manual(keep_tunnels=tunnels.is_some())
+  self.adb_end_grant_offer(st)
+  self.adb.problem = None
+  let offer = self.adb_open_offer(st, ports, cap, until, true, tunnels=tunnels)
+  self.adb.manual_offer = Some(offer)
+  Ok(())
+}
+
+/// The lending the app's switch made stopped: by a press (`why` none), or as the station refused it or its time ran
+/// out (`why`, said until the next lending). `keep_tunnels`: offered anew to the same station at once.
+fn ClientCore::adb_stop_manual(self : ClientCore, why : Option[String] = None, keep_tunnels : Bool = false) -> Unit {
+  match self.adb.manual_offer {
+    Some(offer) => {
+      self.adb.manual_offer = None
+      offer.live = false
+      offer.lifetime.close_now()
+      if !keep_tunnels {
+        offer.tunnels.close_now()
+      }
+    }
+    None => ()
+  }
+  self.adb.problem = why
+  self.adb.touched = true
+}
+
+fn ClientCore::adb_end_offers(self : ClientCore) -> Unit {
+  self.adb_stop_manual()
+  for st in self.adb.grant_offers.keys() {
+    self.adb_end_grant_offer(st)
+  }
+}
+
+fn ClientCore::adb_end_grant_offer(self : ClientCore, st : String, keep_tunnels : Bool = false) -> Unit {
+  match self.adb.grant_offers.get(st) {
+    Some(offer) => {
+      self.adb.grant_offers.remove(st)
+      offer.live = false
+      offer.lifetime.close_now()
+      if !keep_tunnels {
+        offer.tunnels.close_now()
+      }
+      self.adb.touched = true
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::adb_offer_valid(self : ClientCore, offer : AdbOffer) -> Bool {
+  if !offer.live || offer.lifetime.is_closed() || !self.adb_lends() || (offer.manual && self.rt.now() >= offer.until) ||
+  !self.adb_cap_valid(offer.station, offer.cap) || self.write_refused(offer.station).is_some() {
+    return false
+  }
+  if !offer.manual && (!self.adb.on || !self.adb_wanted().contains(offer.station)) { return false }
+  true
+}
+
+fn ClientCore::adb_reconcile_lends(self : ClientCore, wanted : Array[String]) -> Unit {
+  match self.adb.manual_offer {
+    Some(offer) if !self.adb_offer_valid(offer) => self.adb_stop_manual(why=self.adb_ended_why(offer))
+    _ => ()
+  }
+  let ports = match self.adb.ports {
+    Some(p) if self.adb_lends() && self.adb.on => Some(p)
+    _ => None
+  }
+  for st in self.adb.grant_offers.keys() {
+    match self.adb.grant_offers.get(st) {
+      Some(o) if ports.is_none() || !wanted.contains(st) || !self.adb_cap_valid(st, o.cap) || self.write_refused(st).is_some() => self.adb_end_grant_offer(st)
+      _ => ()
+    }
+  }
+  if ports is Some(p) {
+    let shape = base_codec::json_stringify(p)
+    for st in wanted {
+      match self.adb.manual_offer {
+        Some(o) if o.station == st => continue
+        _ => ()
+      }
+      // (its ports changed: offered anew, its tunnels kept, `#share` of the same station)
+      let tunnels = match self.adb.grant_offers.get(st) {
+        Some(o) if base_codec::json_stringify(o.ports) == shape => continue
+        Some(o) => Some(o.tunnels)
+        None => None
+      }
+      match self.adb_cap(st) {
+        Some(cap) if self.write_refused(st).is_none() => {
+          self.adb_end_grant_offer(st, keep_tunnels=tunnels.is_some())
+          self.adb.grant_offers.set(st, self.adb_open_offer(st, p, cap, 0L, false, tunnels=tunnels))
+        }
+        _ => self.adb_end_grant_offer(st)
+      }
+    }
+  }
+}
+
+fn ClientCore::adb_open_offer(self : ClientCore, station : String, ports : base_codec::Json, cap : (String, Int64), until : Int64, manual : Bool, tunnels : Option[effect::EffectScope] = None) -> AdbOffer {
+  let lifetime = self.rt.new_scope()
+  let tunnels = match tunnels {
+    Some(t) if !t.is_closed() => t
+    _ => self.rt.new_scope()
+  }
+  let offer = AdbOffer::{ station: station, ports: ports, cap: cap, until: until, manual: manual, lifetime: lifetime, tunnels: tunnels, live: true, state: base_codec::json_obj([]) }
+  self.adb.touched = true
+  let _ = lifetime.fork_quiet_named("adb:offer", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let host = match self.adb.lend_host {
+      Some(h) => h
+      None => { self.adb_close_offer(offer); done(effect::Exit::Succeeded(())); return }
+    }
+    let keep = (host.start)(self, station, self.lang, ports, tunnels, fn() -> Bool { self.adb_offer_valid(offer) }, fn(state : base_codec::Json) -> Unit {
+      if offer.live && !lifetime.is_closed() {
+        offer.state = state
+        self.adb.touched = true
+      }
+    })
+    self.adb_keep_offer_k(offer, keep, 1000, done)
+  })
+  if manual {
+    let _ = lifetime.fork_quiet_named("adb:share-deadline", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: the explicitly shared phone's deadline
+      effect::sleep_k((until - self.rt.now()).to_int(), fn(ex : effect::Exit[Unit]) -> Unit {
+        if ex is effect::Exit::Succeeded(_) && offer.live {
+          self.adb_stop_manual(why=Some(i18n::tr(self.lang, "core-misc.adb.expired")))
+          self.adb.touched = true
+        }
+        done(ex)
+      })
+    })
+  }
+  offer
+}
+
+// A paired daemon on the same port needs a new offer so the station retries its own connection (`again`): each lending
+// offered anew to its station, the tunnels it opened kept.
+fn ClientCore::adb_renew_offers(self : ClientCore) -> Unit {
+  match self.adb.manual_offer {
+    Some(o) if self.adb_offer_valid(o) => {
+      self.adb_stop_manual(keep_tunnels=true)
+      self.adb.manual_offer = Some(self.adb_open_offer(o.station, o.ports, o.cap, o.until, true, tunnels=Some(o.tunnels)))
+    }
+    Some(o) => self.adb_stop_manual(why=self.adb_ended_why(o))
+    // (none: nothing to offer again, why the last one ended still said)
+    None => ()
+  }
+  for st in self.adb.grant_offers.keys() {
+    match self.adb.grant_offers.get(st) {
+      Some(o) if self.adb_offer_valid(o) => {
+        self.adb_end_grant_offer(st, keep_tunnels=true)
+        self.adb.grant_offers.set(st, self.adb_open_offer(st, o.ports, o.cap, 0L, false, tunnels=Some(o.tunnels)))
+      }
+      _ => self.adb_end_grant_offer(st)
+    }
+  }
+  self.adb_sync()
+}
+
+/// Why a lending ended of itself, where it is said: the manual one's time run out (`#keep`'s `expired`).
+fn ClientCore::adb_ended_why(self : ClientCore, offer : AdbOffer) -> Option[String] {
+  if offer.manual && self.rt.now() >= offer.until {
+    Some(i18n::tr(self.lang, "core-misc.adb.expired"))
+  } else {
+    None
+  }
+}
+
+fn ClientCore::adb_close_offer(self : ClientCore, offer : AdbOffer, why : Option[String] = None) -> Unit {
+  // An old callback can run before its scope's close task starts.
+  if !offer.live { return }
+  if offer.manual { self.adb_stop_manual(why=why) } else { self.adb_end_grant_offer(offer.station) }
+}
+
+fn ClientCore::adb_keep_offer_k(
+  self : ClientCore, offer : AdbOffer, keep : ((effect::Exit[AdbOfferEnd]) -> Unit) -> Unit,
+  pause : Int, done : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if !self.adb_offer_valid(offer) {
+    self.adb_close_offer(offer, why=self.adb_ended_why(offer))
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  keep(fn(ex : effect::Exit[AdbOfferEnd]) -> Unit {
+    if !self.adb_offer_valid(offer) || ex is effect::Exit::Interrupted {
+      self.adb_close_offer(offer, why=self.adb_ended_why(offer))
+      done(effect::Exit::Succeeded(()))
+      return
+    }
+    // (refused for good: stopped, why said; `#keep`'s `refused`)
+    match ex {
+      effect::Exit::Succeeded(AdbOfferEnd::Refused(why)) => {
+        self.adb_close_offer(offer, why=Some(why))
+        done(effect::Exit::Succeeded(()))
+        return
+      }
+      _ => ()
+    }
+    let delay = if j_bool(offer.state, "offered") { 1000 } else { pause }
+    offer.state = with_field(offer.state, "offered", Some(base_codec::json_bool(false)))
+    // (lost with the station's words of why, `#keep`'s `lost`: said while it is tried again)
+    match ex {
+      effect::Exit::Succeeded(AdbOfferEnd::Lost(said)) => offer.state = with_field(offer.state, "message", Some(base_codec::json_str(said)))
+      _ => ()
+    }
+    self.adb.touched = true
+    if ex is effect::Exit::Succeeded(AdbOfferEnd::Replaced) {
+      self.adb_keep_offer_k(offer, keep, 1000, done)
+    } else {
+      // timer: retry a lost station offer, with bounded backoff.
+      effect::sleep_k(delay, fn(wake : effect::Exit[Unit]) -> Unit {
+        match wake {
+          effect::Exit::Succeeded(_) => self.adb_keep_offer_k(offer, keep, if delay < 16000 { delay * 2 } else { delay }, done)
+          _ => done(wake)
+        }
+      })
+    }
+  })
+}
+
+/// `adb.grant`: asked of the lending the app's switch made, wherever it is, else of the one named, else of the one a
+/// person has something to do for, of every account's (`#focus`): each asked by the core that lends it.
+fn ClientCore::adb_grant_lent_k(self : ClientCore, station : String, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+  let cores = self.adb_all_cores()
+  let by = match self.adb_manual_in(cores) {
+    Some((c, _)) => c
+    None => if station == "" {
+      match self.adb_focus_in(cores) {
+        Some((c, _)) => c
+        None => self
+      }
+    } else {
+      self
+    }
+  }
+  by.adb_grant_lent_here_k(station, k)
+}
+
+fn ClientCore::adb_grant_lent_here_k(self : ClientCore, station : String, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+  let offer = match self.adb.manual_offer {
+    Some(o) if self.adb_offer_valid(o) => Some(o)
+    _ => if station == "" { self.adb_focused_offer() } else { self.adb.grant_offers.get(station) }
+  }
+  match offer {
+    Some(o) if self.adb_offer_valid(o) => {
+      let may = fn() -> Bool { self.adb_offer_valid(o) }
+      let transport = match self.adb.lend_host { Some(host) => (host.transport)(o.station, may); None => None }
+      self.adb_ask_k(o.station, [("op", base_codec::json_str("grant"))], Some(o.cap), fn(r : Result[base_codec::Json, (protocol::CoreError, Bool)]) -> Unit {
+        match r { Ok(j) => k(Ok(j)); Err((e, _)) => k(Err(e)) }
+      }, may=may, transport=transport, lifetime=Some(o.lifetime))
+    }
+    _ => k(Err(invalid_params(i18n::tr(self.lang, "core-misc.adb.not_sharing"))))
+  }
+}
+
+/// The ports adbd's pairing is at (`#pairHere`): the app's, else those of a lending, of every account's
+/// (`[legacy, ...lends].map(ports)`).
+fn ClientCore::adb_pair_ports(self : ClientCore) -> base_codec::Json {
+  if self.adb.ports is Some(ports) { return ports }
+  match self.adb_focus_in(self.adb_all_cores()) {
+    Some((_, o)) => o.ports
+    None => base_codec::json_null()
+  }
+}
+
+fn ClientCore::adb_focused_offer(self : ClientCore) -> Option[AdbOffer] {
+  match self.adb_focus_in([self]) {
+    Some((_, o)) => Some(o)
+    None => None
+  }
+}
+
+fn adb_offer_fields(offer : AdbOffer) -> Array[(String, base_codec::Json)] {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("station", base_codec::json_str(offer.station)),
+    ("phase", base_codec::json_str(if j_bool(offer.state, "offered") { "offered" } else { "connecting" })),
+    ("tunnels", base_codec::json_int(proto_int(offer.state, "tunnels").unwrap_or(0))),
+  ]
+  for name in ["adb", "serial", "message", "refusedPort"] {
+    match base_codec::json_get(offer.state, name) {
+      Some(v) => fields.push((name, v))
+      None => ()
+    }
+  }
+  fields
+}
+
+fn ClientCore::adb_card_value(self : ClientCore, station : String) -> base_codec::Json {
+  if !self.adb_lends() { return adb_card_unlendable(self.lang) }
+  // (the lending the app's switch made is the device's one, whichever account's core holds it: `elsewhere` of another)
+  let offer = match self.adb.grant_offers.get(station) {
+    Some(o) if self.adb_offer_valid(o) => Some(o)
+    _ => match self.adb_manual_in(self.adb_all_cores()) { Some((_, o)) => Some(o); None => None }
+  }
+  let shares = match offer { Some(o) => o.station == station; None => false }
+  let line = match offer {
+    None => i18n::tr(self.lang, "core-views.adb.card.off")
+    Some(o) if !shares => i18n::tr(self.lang, "core-views.adb.card.elsewhere")
+    Some(o) if !j_bool(o.state, "offered") => i18n::tr(self.lang, "core-views.adb.card.connecting")
+    Some(o) => match adb_str(o.state, "adb") {
+      Some("connected") if o.manual => {
+        let remaining = o.until - self.rt.now()
+        let minutes = if remaining > 0L { remaining / 60000L } else { 0L }
+        i18n::tr(self.lang, "core-views.adb.card.connected", [("n", minutes.to_string())])
+      }
+      Some("connected") => i18n::tr(self.lang, "core-views.adb.card.shared")
+      Some("unpaired") => i18n::tr(self.lang, "core-views.adb.card.unpaired")
+      Some("off") => i18n::tr(self.lang, "core-views.adb.card.wireless_off")
+      Some("missing") => i18n::tr(self.lang, "core-views.adb.card.missing")
+      state => adb_str(o.state, "message").unwrap_or(
+        if state.is_none() || state == Some("connecting") { i18n::tr(self.lang, "core-views.adb.card.attaching") }
+        else { i18n::tr(self.lang, "core-views.adb.card.failed") })
+    }
+  }
+  base_codec::json_obj([
+    ("title", base_codec::json_str(i18n::tr(self.lang, "core-views.adb.card.title"))),
+    ("line", base_codec::json_str(line)),
+    ("sharing", base_codec::json_bool(shares)),
+    ("lendable", base_codec::json_bool(true)),
+  ])
+}

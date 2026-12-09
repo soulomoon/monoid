@@ -1,0 +1,405 @@
+import "base_codec"
+import "host_shim"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn cp_test_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-sessions-cp-" + tag + "-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir cp test dir")
+  dir
+}
+
+fn cp_test_db() -> sql_db::Db {
+  let db = match sql_db::Db::create("") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "install schema")
+  db
+}
+
+fn cp_assert_err(res : Result[base_codec::Json, String], expected : String, label : String) -> Unit {
+  match res {
+    Err(e) => debug_assert(e == expected, label + " (got: " + e + ")")
+    Ok(_) => panic(label + " (expected Err, got Ok)")
+  }
+}
+
+test "connect.bots stores peer bot ids, caps at 200, matches NOTICE_MARK, and rejects cross-workspace/rig/outside" {
+  let told : Mutex[Map[String, Array[String]]] = Mutex::new(Map::new())
+
+  // 1. Refusals: empty ws, allow_rig, outside, cross-workspace `as`.
+  let base_req = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.bots")),
+    ("bots", base_codec::json_arr([base_codec::json_str("B1"), base_codec::json_str("B2")])),
+  ])
+  cp_assert_err(handle_connect_bots(told, "peer-1", "", false, false, base_req), "not a station of this workspace", "reject empty ws")
+  cp_assert_err(handle_connect_bots(told, "peer-1", "ws_a", true, false, base_req), "not a station of this workspace", "reject allow_rig")
+  cp_assert_err(handle_connect_bots(told, "peer-1", "ws_a", false, true, base_req), "not a station of this workspace", "reject outside")
+  let bad_as = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.bots")),
+    ("as", base_codec::json_str("ws_other")),
+    ("bots", base_codec::json_arr([base_codec::json_str("B1")])),
+  ])
+  cp_assert_err(handle_connect_bots(told, "peer-1", "ws_a", false, false, bad_as), "not a station of this workspace", "reject cross-ws as")
+
+  // 2. Normal path: filters non-strings/empties, takes FIRST 200 BEFORE deduplicating (matching Node .filter().slice(0, 200)).
+  let many : Array[base_codec::Json] = [
+    base_codec::json_str(""),
+    base_codec::json_int(7),
+  ]
+  for _ in 0..<200 {
+    many.push(base_codec::json_str("B_DUP"))
+  }
+  many.push(base_codec::json_str("B_201"))
+  let ok_req = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.bots")),
+    ("bots", base_codec::json_arr(many)),
+  ])
+  match handle_connect_bots(told, "peer-1", "ws_a", false, false, ok_req) {
+    Ok(v) => debug_assert(prop(v, "ok") is Bool(true), "connect.bots returns ok: true")
+    Err(e) => panic("connect.bots failed: " + e)
+  }
+  let m = told.lock()
+  let stored = m.get("peer-1").unwrap_or([])
+  let count = stored.length()
+  told.unlock()
+  debug_assert(count == 1, "connect.bots slices 200 before dedup (200x B_DUP + B_201 -> 1)")
+  debug_assert(is_told_bot_notice(told, "B_DUP", "station notice" + NOTICE_MARK), "matches NOTICE_MARK from told bot")
+  debug_assert(!is_told_bot_notice(told, "B_201", "station notice" + NOTICE_MARK), "201st entry excluded by slice-before-dedup")
+  debug_assert(!is_told_bot_notice(told, "B_DUP", "regular person text"), "ignores non-notice text")
+  debug_assert(!is_told_bot_notice(told, "U_HUMAN", "station notice" + NOTICE_MARK), "ignores non-bot author")
+
+  // 3. Replacement semantics: subsequent update replaces previous set for peer-1.
+  let replace_req = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.bots")),
+    ("bots", base_codec::json_arr([base_codec::json_str("B_NEW")])),
+  ])
+  debug_assert(handle_connect_bots(told, "peer-1", "ws_a", false, false, replace_req).is_ok(), "replace peer bots")
+  debug_assert(!is_told_bot_notice(told, "B_DUP", "notice" + NOTICE_MARK), "old bot cleared on replace")
+  debug_assert(is_told_bot_notice(told, "B_NEW", "notice" + NOTICE_MARK), "new bot matched")
+}
+
+test "connect.route updates and clears connect_threads with strict workspace and thread validation" {
+  let data = cp_test_dir("route")
+  let db = cp_test_db()
+  let cfg = "{\"connects\":[{\"id\":\"sl-local\",\"kind\":\"slack\",\"workspace\":\"ws_a\",\"enabled\":true,\"bind\":{\"runtime\":\"claude\"}},{\"id\":\"sl-migrated@origin1\",\"kind\":\"slack\",\"workspace\":\"ws_a\",\"enabled\":true,\"bind\":{\"runtime\":\"claude\"}}]}"
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", cfg.to_bytes(), mode=384), "write config")
+
+  let local_connect = base_codec::json_obj([
+    ("id", base_codec::json_str("sl-local")),
+    ("origin", base_codec::json_str("st-here")),
+  ])
+  let migrated_connect = base_codec::json_obj([
+    ("id", base_codec::json_str("sl-migrated")),
+    ("origin", base_codec::json_str("origin1")),
+  ])
+
+  // 1. Route to peer station st-b.
+  let set_req = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.route")),
+    ("connect", local_connect),
+    ("channel", base_codec::json_str("C100")),
+    ("threadTs", base_codec::json_str("1700.1")),
+    ("station", base_codec::json_str("st-b")),
+  ])
+  match handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_a", false, false, set_req) {
+    Ok(v) => debug_assert(prop(v, "ok") is Bool(true), "connect.route set returns ok: true")
+    Err(e) => panic("connect.route set failed: " + e)
+  }
+  match db.first("SELECT station FROM connect_threads WHERE connect='sl-local' AND channel='C100' AND thread_ts='1700.1'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "station") == "st-b", "route persisted to st-b")
+    _ => panic("connect_threads row missing")
+  }
+
+  // 2. Update route to st-c.
+  let upd_req = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.route")),
+    ("connect", local_connect),
+    ("channel", base_codec::json_str("C100")),
+    ("threadTs", base_codec::json_str("1700.1")),
+    ("station", base_codec::json_str("st-c")),
+  ])
+  debug_assert(handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_a", false, false, upd_req).is_ok(), "update route")
+  match db.first("SELECT station FROM connect_threads WHERE connect='sl-local' AND channel='C100' AND thread_ts='1700.1'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "station") == "st-c", "route updated to st-c")
+    _ => panic("updated connect_threads row missing")
+  }
+
+  // 3. Clear route when station == here.
+  let back_here = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.route")),
+    ("connect", local_connect),
+    ("channel", base_codec::json_str("C100")),
+    ("threadTs", base_codec::json_str("1700.1")),
+    ("station", base_codec::json_str("st-here")),
+  ])
+  debug_assert(handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_a", false, false, back_here).is_ok(), "clear route via here")
+  match db.first("SELECT station FROM connect_threads WHERE connect='sl-local' AND channel='C100' AND thread_ts='1700.1'", []) {
+    Ok(None) => ()
+    _ => panic("route should be cleared when station == here")
+  }
+
+  // 4. Origin-qualified connect resolves via localOf, then clears with null station.
+  let mig_set = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.route")),
+    ("connect", migrated_connect),
+    ("channel", base_codec::json_str("C200")),
+    ("threadTs", base_codec::json_str("1700.2")),
+    ("station", base_codec::json_str("st-d")),
+  ])
+  debug_assert(handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_a", false, false, mig_set).is_ok(), "route migrated connect")
+  match db.first("SELECT station FROM connect_threads WHERE connect='sl-migrated@origin1' AND channel='C200' AND thread_ts='1700.2'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "station") == "st-d", "migrated route persisted")
+    _ => panic("migrated connect_threads row missing")
+  }
+  let mig_clear = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.route")),
+    ("connect", migrated_connect),
+    ("channel", base_codec::json_str("C200")),
+    ("threadTs", base_codec::json_str("1700.2")),
+    ("station", base_codec::json_null()),
+  ])
+  debug_assert(handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_a", false, false, mig_clear).is_ok(), "clear route via null")
+  match db.first("SELECT station FROM connect_threads WHERE connect='sl-migrated@origin1' AND channel='C200' AND thread_ts='1700.2'", []) {
+    Ok(None) => ()
+    _ => panic("route should be cleared when station is null")
+  }
+
+  // 5. Refusals: wrong workspace, unknown connect, allow_rig, outside, missing channel/threadTs.
+  cp_assert_err(handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_b", false, false, set_req), "no such connect", "reject cross-ws route")
+  cp_assert_err(handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_a", true, false, set_req), "no such connect", "reject allow_rig route")
+  cp_assert_err(handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_a", false, true, set_req), "no such connect", "reject outside route")
+  let bad_thread = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.route")),
+    ("connect", local_connect),
+    ("channel", base_codec::json_int(123)),
+    ("threadTs", base_codec::json_str("1700.1")),
+  ])
+  cp_assert_err(handle_connect_route_db(db, data, "st-here", Some("ws_home"), "peer-1", "ws_a", false, false, bad_thread), "no such thread", "reject non-string channel")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "connect.call validates workspace/connect ownership, server-issued upload ownership, and op dispatch" {
+  let data = cp_test_dir("call")
+  let uploads : Mutex[Map[String, ConnectUploadRecord]] = Mutex::new(Map::new())
+  let cfg = "{\"connects\":[{\"id\":\"sl-a\",\"kind\":\"slack\",\"workspace\":\"ws_a\",\"enabled\":true,\"bind\":{\"runtime\":\"claude\"}},{\"id\":\"sl-off\",\"kind\":\"slack\",\"workspace\":\"ws_a\",\"enabled\":false,\"bind\":{\"runtime\":\"claude\"}}]}"
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", cfg.to_bytes(), mode=384), "write config")
+  let conn_a = base_codec::json_obj([("id", base_codec::json_str("sl-a")), ("origin", base_codec::json_str("st-here"))])
+  let conn_off = base_codec::json_obj([("id", base_codec::json_str("sl-off")), ("origin", base_codec::json_str("st-here"))])
+  let conn_missing = base_codec::json_obj([("id", base_codec::json_str("sl-missing")), ("origin", base_codec::json_str("st-here"))])
+
+  // 1. Unknown, disabled, and cross-workspace connects are refused with exact Node message.
+  let ping_person = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.call")),
+    ("connect", conn_a),
+    ("op", base_codec::json_str("working")),
+    ("args", base_codec::json_arr([])),
+  ])
+  debug_assert(execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_other", None, None, uploads, ping_person).is_err(), "reject cross-ws connect.call")
+  let off_req = base_codec::json_obj([("method", base_codec::json_str("connect.call")), ("connect", conn_off), ("op", base_codec::json_str("working")), ("args", base_codec::json_arr([]))])
+  debug_assert(execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_a", None, None, uploads, off_req).is_err(), "reject disabled connect")
+  let miss_req = base_codec::json_obj([("method", base_codec::json_str("connect.call")), ("connect", conn_missing), ("op", base_codec::json_str("working")), ("args", base_codec::json_arr([]))])
+  debug_assert(execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_a", None, None, uploads, miss_req).is_err(), "reject unknown connect")
+
+  // 2. Upload stores bytes inside remote-connect-uploads with safe basename and records ownership; missing bytes refused.
+  let up_req = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.call")),
+    ("connect", conn_a),
+    ("op", base_codec::json_str("upload")),
+    ("args", base_codec::json_arr([base_codec::json_obj([("name", base_codec::json_str("../../evil.txt"))])])),
+  ])
+  match execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_a", None, None, uploads, up_req) {
+    Err(e) => debug_assert(e == "no file came", "upload without bytes refused: " + e)
+    Ok(_) => panic("upload without bytes must fail")
+  }
+  let mut staged_path = ""
+  match execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_a", Some("hello-bytes"), None, uploads, up_req) {
+    Ok(ans) => {
+      staged_path = field(prop(ans.json(), "result"), "path")
+      debug_assert(staged_path.starts_with(data + "/remote-connect-uploads/") && staged_path.ends_with("/evil.txt") && !staged_path.contains(".."), "safe upload path: " + staged_path)
+      match station_sys::read_file_strict(staged_path) {
+        Ok(b) => debug_assert(b.to_string() == "hello-bytes", "uploaded bytes persisted")
+        Err(_) => panic("could not read uploaded file")
+      }
+    }
+    Err(e) => panic("upload failed: " + e)
+  }
+
+  // 3. Another peer cannot claim peer-1's staged upload, and arbitrary paths under remote-connect-uploads are refused.
+  let steal_post = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.call")),
+    ("connect", conn_a),
+    ("op", base_codec::json_str("post")),
+    (
+      "args",
+      base_codec::json_arr([
+        base_codec::json_obj([("channel", base_codec::json_str("C1")), ("threadTs", base_codec::json_str("1.1"))]),
+        base_codec::json_str("hi"),
+        base_codec::json_arr([base_codec::json_obj([("path", base_codec::json_str(staged_path))])]),
+      ]),
+    ),
+  ])
+  match execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-2", "ws_a", None, None, uploads, steal_post) {
+    Err(e) => debug_assert(e == "that file did not come here", "other peer cannot claim staged upload: " + e)
+    Ok(_) => panic("cross-peer staged upload claim must fail")
+  }
+  let bad_file_post = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.call")),
+    ("connect", conn_a),
+    ("op", base_codec::json_str("post")),
+    (
+      "args",
+      base_codec::json_arr([
+        base_codec::json_obj([("channel", base_codec::json_str("C1")), ("threadTs", base_codec::json_str("1.1"))]),
+        base_codec::json_str("hi"),
+        base_codec::json_arr([base_codec::json_obj([("path", base_codec::json_str("/etc/passwd"))])]),
+      ]),
+    ),
+  ])
+  match execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_a", None, None, uploads, bad_file_post) {
+    Err(e) => debug_assert(e == "that file did not come here", "unapproved file path rejected: " + e)
+    Ok(_) => panic("unapproved file path must fail")
+  }
+  cleanup_stale_connect_uploads(data)
+  debug_assert(station_sys::read_file_strict(staged_path).is_err(), "startup cleanup removes stale remote-connect-uploads")
+
+  // 4. Known lightweight ops return {result: null}; unsupported optional ops and unknown ops return exact errors.
+  match execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_a", None, None, uploads, ping_person) {
+    Ok(ans) => debug_assert(prop(ans.json(), "result") is Null, "working returns null result")
+    Err(e) => panic("working failed: " + e)
+  }
+  let slack_places_op = base_codec::json_obj([("method", base_codec::json_str("connect.call")), ("connect", conn_a), ("op", base_codec::json_str("places")), ("args", base_codec::json_arr([]))])
+  match execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_a", None, None, uploads, slack_places_op) {
+    Err(e) => debug_assert(e == "world unavailable", "Slack places requires World: " + e)
+    Ok(_) => panic("Slack places without World must fail")
+  }
+  let bogus_op = base_codec::json_obj([("method", base_codec::json_str("connect.call")), ("connect", conn_a), ("op", base_codec::json_str("bogus")), ("args", base_codec::json_arr([]))])
+  match execute_connect_call(None, data, "st-here", Some("ws_home"), "peer-1", "ws_a", None, None, uploads, bogus_op) {
+    Err(e) => debug_assert(e == "no such call", "unknown op: " + e)
+    Ok(_) => panic("unknown op must fail")
+  }
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "connect.moved enforces workspace ownership before updating or deleting remote-connects.json" {
+  let data = cp_test_dir("moved-ws")
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("slack")),
+    ("workspace", base_codec::json_str("ws_a")),
+    ("team", base_codec::json_str("T1")),
+  ])
+  match remote_connect_learn(data, "sl@st1", "st1", described) {
+    Ok(_) => ()
+    Err(e) => panic("learn failed: " + e)
+  }
+  // Cross-workspace move and delete must both fail without mutating remote-connects.json.
+  match remote_connect_moved(data, "sl@st1", "ws_b", "st2", "st_here") {
+    Err(e) => debug_assert(e == "remote connect belongs to another workspace", "wrong move err: " + e)
+    Ok(_) => panic("cross-workspace connect.moved update must fail")
+  }
+  match remote_connect_moved(data, "sl@st1", "ws_b", "st_here", "st_here") {
+    Err(e) => debug_assert(e == "remote connect belongs to another workspace", "wrong delete err: " + e)
+    Ok(_) => panic("cross-workspace connect.moved delete must fail")
+  }
+  debug_assert(field(prop(remote_connects_kept(data), "sl@st1"), "station") == "st1", "cross-workspace move must leave entry intact")
+  // Same-workspace move updates station; move-to-here removes the entry.
+  match remote_connect_moved(data, "sl@st1", "ws_a", "st2", "st_here") {
+    Ok(_) => ()
+    Err(e) => panic("same-ws move failed: " + e)
+  }
+  debug_assert(field(prop(remote_connects_kept(data), "sl@st1"), "station") == "st2", "same-ws move must update station")
+  match remote_connect_moved(data, "sl@st1", "ws_a", "st_here", "st_here") {
+    Ok(_) => ()
+    Err(e) => panic("same-ws move-to-here failed: " + e)
+  }
+  debug_assert(base_codec::json_get(remote_connects_kept(data), "sl@st1").is_none(), "move-to-here must remove entry")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "routed connect inbound never falls back to Local when forwarding pools are full" {
+  let r_both_full = submit_routed_forward_with(fn() { false }, fn() { false })
+  let mut fell_back = false
+  match r_both_full {
+    Local => fell_back = true
+    Handled | ForwardFailed => ()
+  }
+  debug_assert(!fell_back && (r_both_full is ForwardFailed), "saturated pools on routed thread must return ForwardFailed, never Local")
+  let r_fallback = submit_routed_forward_with(fn() { false }, fn() { true })
+  debug_assert(r_fallback is Handled, "fallback pool accepts routed forward when connect_pool is full")
+  let r_primary = submit_routed_forward_with(fn() { true }, fn() { false })
+  debug_assert(r_primary is Handled, "primary connect_pool accepts routed forward")
+}
+
+test "all 7 final parity RPCs are registered in served_remote_methods without colliding with MOVE_SERVED" {
+  let served = served_remote_methods()
+  let required = [
+    "connect.bots",
+    "connect.call",
+    "connect.route",
+    "session.create.preset",
+    "session.create.preset.speed",
+    "session.list",
+    "skill.read",
+  ]
+  for m in required {
+    debug_assert(served.contains(m), "served_remote_methods must include " + m)
+    debug_assert(!MOVE_SERVED.contains(m), "MOVE_SERVED must not collide with " + m)
+  }
+}
+
+test "FEISHU_THREAD_GATES reclaims idle entries to zero and never evicts or splits an in-flight thread" {
+  // 1. Over 512 distinct threads: each reclaims on leave so table returns to 0 (no leak, no blind eviction).
+  for i in 0..<600 {
+    let k = "r20-idle-" + i.to_string()
+    let (g, t, cur) = feishu_thread_acquire(k)
+    debug_assert(t == 0L && cur == 0L, "fresh key gets ticket 0 immediately")
+    feishu_thread_leave(k, g, t)
+  }
+  let m0 = FEISHU_THREAD_GATES.lock()
+  let n0 = m0.length()
+  FEISHU_THREAD_GATES.unlock()
+  debug_assert(n0 == 0, "idle gates must reclaim to 0, got " + n0.to_string())
+
+  // 2. Active thread held while 600 other threads enter/leave + waiters join same active key:
+  //    active key is NEVER evicted or split, and waiters share the exact same gate in FIFO ticket order.
+  let hot = "r20-hot"
+  let (g0, t0, c0) = feishu_thread_acquire(hot)
+  debug_assert(t0 == 0L && c0 == 0L, "holder gets ticket 0")
+  for j in 0..<600 {
+    let k = "r20-churn-" + j.to_string()
+    let (gc, tc, _) = feishu_thread_acquire(k)
+    feishu_thread_leave(k, gc, tc)
+  }
+  let (g1, t1, c1) = feishu_thread_acquire(hot)
+  let (g2, t2, c2) = feishu_thread_acquire(hot)
+  let (g3, t3, c3) = feishu_thread_acquire(hot)
+  debug_assert(t1 == 1L && c1 == 0L, "waiter 1 joins existing gate with ticket 1, cur 0")
+  debug_assert(t2 == 2L && c2 == 0L, "waiter 2 joins existing gate with ticket 2, cur 0")
+  debug_assert(t3 == 3L && c3 == 0L, "waiter 3 joins existing gate with ticket 3, cur 0")
+
+  // Leaving while waiters remain advances cur without evicting the entry.
+  feishu_thread_leave(hot, g0, t0)
+  let a1 = g1.lock(); let cur_after_0 = a1[1]; g1.unlock()
+  debug_assert(cur_after_0 == 1L, "after t0 leaves, g1 sees cur=1 (same gate, no split)")
+  let m_mid = FEISHU_THREAD_GATES.lock(); let n_mid = m_mid.length(); FEISHU_THREAD_GATES.unlock()
+  debug_assert(n_mid == 1, "active gate stays in table while waiters remain, got " + n_mid.to_string())
+
+  feishu_thread_leave(hot, g1, t1)
+  feishu_thread_leave(hot, g2, t2)
+  let a3 = g3.lock(); let cur_after_2 = a3[1]; g3.unlock()
+  debug_assert(cur_after_2 == 3L, "after t2 leaves, g3 sees cur=3")
+
+  // Final waiter leaves -> arr[1] == arr[0] -> entry immediately reclaimed to 0.
+  feishu_thread_leave(hot, g3, t3)
+  let m1 = FEISHU_THREAD_GATES.lock()
+  let n1 = m1.length()
+  FEISHU_THREAD_GATES.unlock()
+  debug_assert(n1 == 0, "table empty after last waiter leaves, got " + n1.to_string())
+}

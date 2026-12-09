@@ -3,15 +3,21 @@
 // the station answers, /peer/<station>/<port>/… a web service on another station
 // of the workspace (mesh/peer-http.ts), and the parts' own (parts.ts `door`: /browser/…, the station's browser). Its socket is the launcher's (fd 3), so a handover has no gap: the old station
 // stops taking connections and finishes the calls it has; the new one takes the next.
+import { chmod, lstat, mkdir, rename, rm } from "node:fs/promises";
 import { type IncomingMessage, type Server, type ServerResponse, STATUS_CODES, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { dirname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import { log } from "../ops/log.ts";
 import { ownPorts } from "../ops/own.ts";
+import { platform } from "../platform/index.ts";
 import type { Tunnels } from "../mesh/peer-forward.ts";
 import type { McpEndpoint } from "./mcp.ts";
 import type { DoorRoute } from "../parts.ts";
 import { wall } from "../ops/fibers.ts";
+
+/// Monotonic suffix for per-open staging Unix socket paths before atomic rename into `<data>/run/mcp.sock`.
+let unixSocketSeq = 0;
 
 /// What /jobs/notify does with a job's words, or /jobs/screen with its command's ask: a status and a body (jobs.ts
 /// `notifyEndpoint`, `screenEndpoint`).
@@ -27,6 +33,8 @@ export type AgentsDoor = {
   url: string;
   /// Where it listens.
   port: number;
+  /// Where agents also reach `/mcp` over a private `0o600` Unix domain socket (`<data>/run/mcp.sock`), or null.
+  unixSocket: string | null;
   /// Stops taking connections; done once the calls it has are answered (or after `graceMs`).
   close(graceMs?: number): Promise<void>;
 };
@@ -44,6 +52,10 @@ export type PeerRoute = Tunnels & {
 
 /// Where programs reach the other stations' web services (`STILLFAIL_PEER_HTTP`), from the door's MCP URL.
 export const peerHttpBase = (mcpUrl: string) => mcpUrl.replace(/\/mcp$/, "/peer");
+/// Where the station serves `/mcp` on a private `0o600` Unix domain socket beside `status.sock` (`<data>/run/mcp.sock`).
+export const mcpSocket = (data: string) => join(data, "run", "mcp.sock");
+/// The `unix://` MCP URL for `mcpSocket(data)`, computed from the station's data directory alone.
+export const mcpUnixUrl = (data: string) => `unix://${mcpSocket(data)}`;
 
 /// The parts of a /peer/<station>/<port>/<path> URL; null when it is not one.
 export function peerTarget(url: string): PeerTarget | null {
@@ -100,18 +112,120 @@ function bodyOf(req: IncomingMessage, limit: number): Promise<Buffer | null> {
 /// Opens the door on the launcher's fd, or on `port` at 127.0.0.1 (0: any free one): with no launcher, or behind a
 /// launcher's entrance (`shown`, its port, is then the one agents are told: launcher.ts `ports`). `peers`: where /peer
 /// requests go, once there is a way (the mesh's). `parts`: the parts' routes (parts.ts `door`), as they are now.
-/// `screened`: what /jobs/screen does (none: not here).
+/// `screened`: what /jobs/screen does (none: not here). `unixSocket`: optional path (e.g., `<data>/run/mcp.sock`) for
+/// a station-owned `0o600` Unix domain socket serving ONLY `/mcp`.
 export function openAgentsDoor(
   at: { fd: number } | { port: number; shown?: number }, mcp: McpEndpoint, notified: Notified, peers: () => PeerRoute | null = () => null,
   parts: () => readonly DoorRoute[] = () => [], screened: Notified = () => ({ status: 404, body: { error: "no screen here" } }),
+  unixSocket?: string,
 ): Promise<AgentsDoor> {
   let busy = 0;
   let closing = false;
   let closed: Promise<void> | null = null;
   let idle: (() => void) | null = null;
+  let unixServer: Server | null = null;
+  let unixOwned: { path: string; ino: bigint; ctimeNs: bigint } | null = null;
   const active = new Set<{ res: ServerResponse; controller?: AbortController }>();
   // The ports it is reached on (the entrance's first): known once it listens, before any request.
   let ports: number[] = [];
+  const handleMcp = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    entry: { res: ServerResponse; controller?: AbortController },
+    send: (status: number, body: unknown) => void,
+  ) => {
+    const stop = new AbortController();
+    entry.controller = stop;
+    const disconnected = () => { if (!res.writableEnded) stop.abort(); };
+    res.once("close", disconnected);
+    try {
+      const body = (await bodyOf(req, Number.MAX_SAFE_INTEGER))!;
+      const reply = await mcp.handle(req.method ?? "GET", req.headers.authorization, body, stop.signal);
+      send(reply.status, reply.body);
+    } finally {
+      res.off("close", disconnected);
+    }
+  };
+  const makeUnixServer = (): Server => {
+    const s = createServer(async (req, res) => {
+      if (closing) {
+        res.writeHead(503, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error: "station is closing; retry on the new process" }));
+        return;
+      }
+      busy++;
+      const entry: { res: ServerResponse; controller?: AbortController } = { res };
+      active.add(entry);
+      const send = (status: number, body: unknown) => {
+        if (res.destroyed || res.headersSent) return;
+        const closeHeader = closing ? { connection: "close" } : {};
+        if (body === undefined) res.writeHead(status, closeHeader).end();
+        else res.writeHead(status, { "content-type": "application/json", ...closeHeader }).end(JSON.stringify(body));
+      };
+      try {
+        const path = new URL(req.url ?? "/", "http://agents").pathname;
+        if (path === "/mcp") {
+          await handleMcp(req, res, entry, send);
+        } else if (!res.headersSent && !res.destroyed) {
+          res.writeHead(404, { "content-type": "text/plain", ...(closing ? { connection: "close" } : {}) }).end();
+        }
+      } catch (error) {
+        log.warn("mcp", "a request to the agents' Unix MCP socket failed", { error: (error as Error).message });
+        if (!res.headersSent) send(500, { error: (error as Error).message });
+        else res.destroy();
+      } finally {
+        active.delete(entry);
+        if (--busy === 0) idle?.();
+      }
+    });
+    s.keepAliveTimeout = 65_000;
+    s.headersTimeout = 70_000;
+    s.requestTimeout = 0;
+    return s;
+  };
+  const openUnix = async (): Promise<void> => {
+    if (unixSocket === undefined || !platform.hasUnixSockets) return;
+    // Bound at a process-private path, tightened to 0o600, and atomically renamed into place so a successor station
+    // replaces `<data>/run/mcp.sock` without disturbing an old station draining active calls (as status.ts does).
+    const own = `${unixSocket}.${process.pid}.${++unixSocketSeq}`;
+    const candidate = makeUnixServer();
+    try {
+      await mkdir(dirname(unixSocket), { recursive: true, mode: 0o700 });
+      const prev = await lstat(unixSocket).catch(() => null);
+      if (prev !== null && !prev.isSocket()) {
+        throw new Error(`refusing to replace non-socket at ${unixSocket}`);
+      }
+      await rm(own, { force: true }).catch(() => {});
+      await new Promise<void>((res, rej) => {
+        candidate.once("error", rej);
+        candidate.listen({ path: own }, () => {
+          candidate.off("error", rej);
+          res();
+        });
+      });
+      candidate.on("error", (e) => log.error("mcp", "the agents' Unix MCP socket failed", { error: e.message }));
+      await chmod(own, 0o600);
+      const before = await lstat(own, { bigint: true });
+      await rename(own, unixSocket);
+      const after = await lstat(unixSocket, { bigint: true }).catch(() => null);
+      const ctimeNs = after !== null && after.ino === before.ino ? after.ctimeNs : before.ctimeNs;
+      unixServer = candidate;
+      unixOwned = { path: unixSocket, ino: before.ino, ctimeNs };
+      log.info("mcp", "agents' MCP Unix socket open", { path: unixSocket });
+    } catch (error) {
+      try { candidate.close(); } catch {}
+      await rm(own, { force: true }).catch(() => {});
+      log.warn("mcp", "the agents' Unix MCP socket is not had", { path: unixSocket, error: (error as Error).message });
+    }
+  };
+  const unlinkOwnUnix = async (): Promise<void> => {
+    const owned = unixOwned;
+    unixOwned = null;
+    if (owned === null) return;
+    const cur = await lstat(owned.path, { bigint: true }).catch(() => null);
+    if (cur !== null && cur.isSocket() && cur.ino === owned.ino && cur.ctimeNs === owned.ctimeNs) {
+      await rm(owned.path, { force: true }).catch(() => {});
+    }
+  };
   /// A /peer request's refusal before it goes anywhere, or where it goes.
   const peerOf = (req: IncomingMessage): [number, string] | [PeerRoute, PeerTarget] => {
     const why = notFromHere(req.headers, ports);
@@ -174,17 +288,7 @@ export function openAgentsDoor(
         const answer = body === null ? { status: 400, body: { error: "length limit exceeded" } } : await screened(req.headers.authorization, body);
         send(answer.status, answer.body);
       } else if (path === "/mcp") {
-        const stop = new AbortController();
-        entry.controller = stop;
-        const disconnected = () => { if (!res.writableEnded) stop.abort(); };
-        res.once("close", disconnected);
-        try {
-          const body = (await bodyOf(req, Number.MAX_SAFE_INTEGER))!;
-          const reply = await mcp.handle(req.method ?? "GET", req.headers.authorization, body, stop.signal);
-          send(reply.status, reply.body);
-        } finally {
-          res.off("close", disconnected);
-        }
+        await handleMcp(req, res, entry, send);
       } else if (!res.headersSent && !res.destroyed) {
         res.writeHead(404, { "content-type": "text/plain", ...(closing ? { connection: "close" } : {}) }).end();
       }
@@ -231,41 +335,49 @@ export function openAgentsDoor(
       const port = (server.address() as AddressInfo).port;
       ports = "shown" in at && at.shown !== undefined ? [at.shown, port] : [port];
       for (const p of ports) ownPorts.add(p);
-      resolve({
-        url: `http://127.0.0.1:${"shown" in at && at.shown !== undefined ? at.shown : port}/mcp`,
-        port,
-        close: (graceMs = 30_000) => {
-          if (closed !== null) return closed;
-          closing = true;
-          closed = new Promise<void>((done) => {
-            server.close();
-            if (busy === 0) {
-              server.closeAllConnections();
-              return done();
-            }
-            server.closeIdleConnections();
-            // How long the agents' calls under way are given: their time, the machine's.
-            const timer = wall.after(graceMs, () => {
-              log.warn("mcp", "agents' door closed with calls still in flight", { busy, graceMs });
-              for (const entry of active) {
-                entry.controller?.abort();
-                if (!entry.res.headersSent && !entry.res.destroyed) {
-                  entry.res.writeHead(503, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error: "station is closing; retry on the new process" }));
-                } else if (!entry.res.destroyed) {
-                  entry.res.destroy();
-                }
-              }
+      void openUnix().then(() => {
+        resolve({
+          url: `http://127.0.0.1:${"shown" in at && at.shown !== undefined ? at.shown : port}/mcp`,
+          port,
+          unixSocket: unixOwned?.path ?? null,
+          close: (graceMs = 30_000) => {
+            if (closed !== null) return closed;
+            closing = true;
+            closed = new Promise<void>((done) => {
+              const finish = () => {
+                server.closeAllConnections();
+                unixServer?.closeAllConnections();
+                void unlinkOwnUnix().finally(done);
+              };
+              server.close();
+              unixServer?.close();
+              if (busy === 0) return finish();
               server.closeIdleConnections();
-              done();
+              unixServer?.closeIdleConnections();
+              // How long the agents' calls under way are given: their time, the machine's.
+              const timer = wall.after(graceMs, () => {
+                idle = null;
+                log.warn("mcp", "agents' door closed with calls still in flight", { busy, graceMs });
+                for (const entry of active) {
+                  entry.controller?.abort();
+                  if (!entry.res.headersSent && !entry.res.destroyed) {
+                    entry.res.writeHead(503, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error: "station is closing; retry on the new process" }));
+                  } else if (!entry.res.destroyed) {
+                    entry.res.destroy();
+                  }
+                }
+                server.closeIdleConnections();
+                unixServer?.closeIdleConnections();
+                void unlinkOwnUnix().finally(done);
+              });
+              idle = () => {
+                timer();
+                finish();
+              };
             });
-            idle = () => {
-              timer();
-              server.closeAllConnections();
-              done();
-            };
-          });
-          return closed;
-        },
+            return closed;
+          },
+        });
       });
     });
     if ("fd" in at) server.listen({ fd: at.fd });

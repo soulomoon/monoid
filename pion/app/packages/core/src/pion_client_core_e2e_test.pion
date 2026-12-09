@@ -1,0 +1,995 @@
+// Real cross-layer sync wire gate: wires the real `pion/app/packages/core::Client` directly to a
+// real handshaked `pion/client-core/packages/sync::ClientCore::handle_wire` (zero wire mocks on
+// either side). Covers `Client`'s strict `conn`/`authGen`/`vaultGen` gate across `station.file`
+// (uncached & cached `file_kept`, viewer preview + `stillfail-bulk: 1` header), `station.poster`,
+// `station.file.part` streams + cancel, `drive.read` streams, `terminal.view` / `farview.view` /
+// `screen.view` + bound-view protected writes, `vault.open` (`is_protected_read_call` `vaultGen`
+// gate + mid-call lock fail-closed), `authGen` boundary fail-closed rejection, `prefs`, `draft.put`,
+// subscriptions (`keep`/`have` `same: true`, authGen boundary), and `Client::restarted()` conn
+// rollover. The compiled `core_runtime` entrypoint (`slot_routing` -> `admit_call` -> `emit_reply`,
+// including multi-account slots and real SQLite `file_kept`) is covered alongside this in
+// `pion/client-core/test/live-contract-cloud-station.test.mjs` and `live-contract-multi-account.mjs`.
+
+import "base_codec"
+import "codec"
+import "collections"
+import "effect"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+import "sync"
+
+let E2E_WS : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+let E2E_ST : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV/st1"
+
+fn e2e_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("pion app<->client-core e2e: " + msg)
+  }
+}
+
+fn e2e_bytes(seed : Int, n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = ((seed + i * 31) % 251).to_byte()
+  }
+  b
+}
+
+fn e2e_same_bytes(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn e2e_has_header(hs : Array[(String, String)], name : String, value : String) -> Bool {
+  for i in 0..<hs.length() {
+    if hs[i].0 == name && hs[i].1 == value {
+      return true
+    }
+  }
+  false
+}
+
+fn e2e_param_str(args : base_codec::Json, idx : Int) -> String {
+  match base_codec::json_get(args, "params") {
+    Some(base_codec::Json::Arr(ps)) if idx < ps.length() =>
+    match ps[idx] {
+      base_codec::Json::Str(s) => s
+      _ => ""
+    }
+    _ => ""
+  }
+}
+
+fn e2e_param_int64(args : base_codec::Json, idx : Int) -> Int64 {
+  match base_codec::json_get(args, "params") {
+    Some(base_codec::Json::Arr(ps)) if idx < ps.length() =>
+    match ps[idx] {
+      base_codec::Json::Num(n, repr) =>
+      match base_codec::parse_int64_str(repr) {
+        Some(v) => v
+        None => n.to_int64()
+      }
+      _ => 0L
+    }
+    _ => 0L
+  }
+}
+
+/// Minimal in-memory SQL + storage shell supporting `file_kept`, `workspace`, `prefs`, `draft`, and `account_doc`.
+struct E2eShell {
+  sh : shell::Shell
+  workspaces : Map[String, String]
+  file_kept : Map[String, (String, Int64, Int64, String)]
+  prefs : Map[String, String]
+  drafts : Map[String, String]
+  docs : Map[String, String]
+  kv : Map[String, Bytes]
+}
+
+fn E2eShell::new(rt : effect::Runtime) -> E2eShell {
+  let workspaces : Map[String, String] = Map::new()
+  let file_kept : Map[String, (String, Int64, Int64, String)] = Map::new()
+  let prefs : Map[String, String] = Map::new()
+  let drafts : Map[String, String] = Map::new()
+  let docs : Map[String, String] = Map::new()
+  let kv : Map[String, Bytes] = Map::new()
+  let mut now_ms = 1_700_000_000_000L
+  let asks = fn(op : String, args : base_codec::Json) -> shell::AskResult {
+    let ok = fn(j : base_codec::Json) -> shell::AskResult {
+      shell::AskResult::Ok(j)
+    }
+    if op == "sql.open" {
+      return ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+    }
+    if op == "sql.exec" || op == "sql.close" || op == "sql.flush" {
+      return ok(base_codec::json_obj([]))
+    }
+    if op == "sql.run" {
+      let q = match base_codec::json_get(args, "sql") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+      if q.contains("INTO workspace_pref") {
+        prefs.set(e2e_param_str(args, 0) + "\u{0}" + e2e_param_str(args, 1), e2e_param_str(args, 2))
+      } else if q.contains("INTO workspace") {
+        let id = e2e_param_str(args, 0)
+        let js = e2e_param_str(args, 1)
+        workspaces.set(id, js)
+      } else if q.contains("INTO file_kept") {
+        let key = e2e_param_str(args, 0) + "\u{0}" + e2e_param_str(args, 1) + "\u{0}" + e2e_param_str(args, 2) + "\u{0}" + e2e_param_str(args, 3)
+        file_kept.set(key, (e2e_param_str(args, 4), e2e_param_int64(args, 5), e2e_param_int64(args, 6), e2e_param_str(args, 7)))
+      } else if q.contains("UPDATE file_kept SET used") {
+        let key = e2e_param_str(args, 1) + "\u{0}" + e2e_param_str(args, 2) + "\u{0}" + e2e_param_str(args, 3) + "\u{0}" + e2e_param_str(args, 4)
+        match file_kept.get(key) {
+          Some((tp, sz, _, b64)) => file_kept.set(key, (tp, sz, e2e_param_int64(args, 0), b64))
+          None => ()
+        }
+      } else if q.contains("INTO pref") {
+        prefs.set(e2e_param_str(args, 0), e2e_param_str(args, 1))
+      } else if q.contains("INTO draft") {
+        drafts.set(e2e_param_str(args, 0), e2e_param_str(args, 1))
+      } else if q.contains("DELETE FROM draft") {
+        drafts.remove(e2e_param_str(args, 0))
+      } else if q.contains("INTO account_doc") {
+        docs.set(e2e_param_str(args, 0), e2e_param_str(args, 1))
+      }
+      return ok(base_codec::json_int(1))
+    }
+    if op == "sql.all" {
+      let q = match base_codec::json_get(args, "sql") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+      let rows : Array[base_codec::Json] = []
+      if q.contains("FROM file_kept") {
+        if q.contains("sum(size)") {
+          let mut total = 0L
+          for key in file_kept.keys() {
+            match file_kept.get(key) {
+              Some((_, sz, _, _)) => total += sz
+              None => ()
+            }
+          }
+          rows.push(base_codec::json_arr([base_codec::json_int64(total)]))
+        } else if q.contains("SELECT type, used, bytes FROM file_kept") {
+          let key = e2e_param_str(args, 0) + "\u{0}" + e2e_param_str(args, 1) + "\u{0}" + e2e_param_str(args, 2) + "\u{0}" + e2e_param_str(args, 3)
+          match file_kept.get(key) {
+            Some((tp, _, used, b64)) => rows.push(base_codec::json_arr([base_codec::json_str(tp), base_codec::json_int64(used), base_codec::json_str(b64)]))
+            None => ()
+          }
+        }
+      } else if q.contains("FROM workspace_pref") {
+        if q.contains("AND key = ?") {
+          match prefs.get(e2e_param_str(args, 0) + "\u{0}" + e2e_param_str(args, 1)) {
+            Some(v) => rows.push(base_codec::json_arr([base_codec::json_str(v)]))
+            None => ()
+          }
+        }
+      } else if q.contains("FROM workspace") {
+        if q.contains("WHERE id = ?") {
+          let id = e2e_param_str(args, 0)
+          match workspaces.get(id) {
+            Some(js) => rows.push(base_codec::json_arr([base_codec::json_str(id), base_codec::json_str(js), base_codec::json_int64(1000L)]))
+            None => ()
+          }
+        } else {
+          for id in workspaces.keys() {
+            match workspaces.get(id) {
+              Some(js) => rows.push(base_codec::json_arr([base_codec::json_str(id), base_codec::json_str(js), base_codec::json_int64(1000L)]))
+              None => ()
+            }
+          }
+        }
+      } else if q.contains("FROM pref") {
+        for key in prefs.keys() {
+          match prefs.get(key) {
+            Some(v) => rows.push(base_codec::json_arr([base_codec::json_str(key), base_codec::json_str(v)]))
+            None => ()
+          }
+        }
+      } else if q.contains("FROM draft") {
+        if q.contains("WHERE key = ?") {
+          let key = e2e_param_str(args, 0)
+          match drafts.get(key) {
+            Some(v) => rows.push(base_codec::json_arr([base_codec::json_str(v)]))
+            None => ()
+          }
+        }
+      } else if q.contains("FROM account_doc") {
+        let key = e2e_param_str(args, 0)
+        match docs.get(key) {
+          Some(v) => rows.push(base_codec::json_arr([base_codec::json_str(v)]))
+          None => ()
+        }
+      }
+      return ok(base_codec::json_arr(rows))
+    }
+    if op == "time.now" {
+      now_ms += 1L
+      return ok(base_codec::json_obj([("ms", base_codec::json_int64(now_ms))]))
+    }
+    ok(base_codec::json_obj([]))
+  }
+  let sh_ref : Array[Option[shell::Shell]] = [None]
+  let calls = fn(id : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Unit {
+    match sh_ref[0] {
+      Some(s) =>
+      if op == "storage.put" {
+        let key = match base_codec::json_get(args, "key") { Some(base_codec::Json::Str(k)) => k; _ => "" }
+        match bytes { Some(b) => kv.set(key, b); None => () }
+        s.answer(id, base_codec::json_obj([]))
+      } else if op == "storage.get" {
+        let key = match base_codec::json_get(args, "key") { Some(base_codec::Json::Str(k)) => k; _ => "" }
+        match kv.get(key) {
+          Some(b) => s.answer(id, base_codec::json_obj([("found", base_codec::json_bool(true))]), bytes=Some(b))
+          None => s.answer(id, base_codec::json_obj([("found", base_codec::json_bool(false))]))
+        }
+      } else if op == "storage.del" {
+        let key = match base_codec::json_get(args, "key") { Some(base_codec::Json::Str(k)) => k; _ => "" }
+        kv.remove(key)
+        s.answer(id, base_codec::json_obj([]))
+      } else {
+        s.answer(id, base_codec::json_obj([]))
+      }
+      None => ()
+    }
+  }
+  let sh = shell::Shell::stood_in(rt, calls, asks, fn(n : Int) -> Bytes { Bytes::new(n) })
+  sh_ref[0] = Some(sh)
+  E2eShell::{ sh, workspaces, file_kept, prefs, drafts, docs, kv }
+}
+
+struct E2eHttpReq {
+  method_ : String
+  path : String
+  headers : Array[(String, String)]
+  k : (effect::Exit[sync::HttpReply]) -> Unit
+}
+
+struct E2eStreamRead {
+  path : String
+  headers : Array[(String, String)]
+  on_head : (Int, Array[(String, String)]) -> Unit
+  on_piece : (Bytes) -> Unit
+  k : (effect::Exit[Unit]) -> Unit
+}
+
+struct E2eDuplex {
+  path : String
+  wrote : Array[Bytes]
+  takes : Array[(effect::Exit[Option[Bytes]]) -> Unit]
+  mut closed : Bool
+}
+
+fn E2eDuplex::give(self : E2eDuplex, chunk : Bytes) -> Unit {
+  match self.takes.pop() {
+    Some(rk) => rk(effect::Exit::Succeeded(Some(chunk)))
+    None => ()
+  }
+}
+
+struct E2eStation {
+  reqs : Array[E2eHttpReq]
+  reads : Array[E2eStreamRead]
+  opens : Array[E2eDuplex]
+  open_ks : Array[(effect::Exit[sync::StationDuplex]) -> Unit]
+}
+
+fn E2eStation::new() -> E2eStation {
+  E2eStation::{ reqs: [], reads: [], opens: [], open_ks: [] }
+}
+
+fn E2eStation::transport(self : E2eStation) -> sync::StationTransport {
+  sync::StationTransport::{
+    request_k: fn(m : String, p : String, h : Array[(String, String)], _b : Bytes, k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+      self.reqs.push(E2eHttpReq::{ method_: m, path: p, headers: h, k })
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    },
+  }
+}
+
+fn E2eStation::streams(self : E2eStation) -> sync::StationStreams {
+  sync::StationStreams::{
+    bulk_lanes: fn() -> Int { 1 },
+    read_k: fn(_m : String, path : String, h : Array[(String, String)], _b : Bytes, on_head : (Int, Array[(String, String)]) -> Unit, on_piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      self.reads.push(E2eStreamRead::{ path, headers: h, on_head, on_piece, k })
+    },
+    duplex_k: Some(fn(_m : String, path : String, _h : Array[(String, String)], _more : Array[(String, base_codec::Json)], k : (effect::Exit[sync::StationDuplex]) -> Unit) -> Unit {
+      self.opens.push(E2eDuplex::{ path, wrote: [], takes: [], closed: false })
+      self.open_ks.push(k)
+    }),
+    screen_k: None,
+  }
+}
+
+fn E2eStation::answer_open(self : E2eStation, idx : Int) -> E2eDuplex {
+  let d = self.opens[idx]
+  let k = self.open_ks[idx]
+  let sd = sync::StationDuplex::{
+    status: 200,
+    headers: [],
+    take_k: fn(rk : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+      if d.closed { rk(effect::Exit::Succeeded(None)) } else { d.takes.push(rk) }
+    },
+    write_k: fn(b : Bytes, wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      d.wrote.push(b)
+      wk(effect::Exit::Succeeded(()))
+    },
+    close: fn() -> Unit {
+      d.closed = true
+      for i in 0..<d.takes.length() {
+        (d.takes[i])(effect::Exit::Succeeded(None))
+      }
+      d.takes.clear()
+    },
+  }
+  k(effect::Exit::Succeeded(sd))
+  d
+}
+
+/// Real `pion/app/packages/core::Client` wired directly to a real handshaked `pion/client-core/packages/sync::ClientCore`.
+struct E2ePair {
+  rt : effect::Runtime
+  st : E2eStation
+  db : sql::Sql
+  mut core : sync::ClientCore
+  core_slot : Array[sync::ClientCore]
+  deliver : (String, Option[Bytes]) -> Unit
+  client : Client
+  raw_in : Array[String]
+}
+
+fn e2e_make_core(rt : effect::Runtime, db : sql::Sql, st : E2eStation, conn_seq : Int64) -> sync::ClientCore {
+  let core = sync::ClientCore::new(E2E_WS, E2E_ST, rt, db, st.transport(), fn() -> Unit {}, conn_seq=Some(conn_seq))
+  let _ = core.set_db_account_sub("u-e2e")
+  core.attach_station_transport(E2E_ST, st.transport(), workspace=E2E_WS, streams=Some(st.streams()))
+  core
+}
+
+fn E2ePair::new() -> E2ePair {
+  let rt = effect::Runtime::new()
+  let sh = E2eShell::new(rt)
+  let db = match sql::Sql::open(sh.sh, "e2e-acct") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("e2e: sql open failed")
+  }
+  let st = E2eStation::new()
+  let _ = store::upsert_workspace(db, E2E_WS, "{\"id\":\"" + E2E_WS + "\",\"name\":\"W\",\"rev\":1,\"members\":[],\"stations\":[{\"id\":\"st1\",\"name\":\"Tokyo\",\"online\":true}]}", confirmed=Some(1000L))
+  let core = e2e_make_core(rt, db, st, 7L)
+  let core_slot : Array[sync::ClientCore] = [core]
+  let raw_in : Array[String] = []
+  let client_slot : Array[Option[Client]] = [None]
+  let deliver = fn(json_text : String, payload : Option[Bytes]) -> Unit {
+    raw_in.push(json_text)
+    match client_slot[0] {
+      Some(c) =>
+      match codec::parse_json(json_text) {
+        Ok(parsed) => c.receive_json(parsed, bytes=payload)
+        Err(_) => panic("e2e: invalid json from client-core: " + json_text)
+      }
+      None => ()
+    }
+  }
+  let send_raw = fn(json_text : String, bytes : Option[Bytes]) -> Unit {
+    match core_slot[0].handle_wire(json_text, bytes=bytes) {
+      Some((reply_j, reply_b)) => deliver(reply_j, reply_b)
+      None => ()
+    }
+  }
+  let client = Client::new(
+    fn(s : String) -> Unit { send_raw(s, None) },
+    send_bytes=fn(s : String, b : Bytes) -> Unit { send_raw(s, Some(b)) },
+  )
+  client_slot[0] = Some(client)
+  core.set_wire_sink(deliver)
+  // Exact production startup sequence: Core emits `{id: 0, auth: {conn, ...}}`, Client receives it and becomes handshaked.
+  let _ = core.emit_auth_handshake()
+  e2e_must(client.conn_id() == 7L, "handshake conn_id must match: " + client.conn_id().to_string())
+  E2ePair::{ rt, st, db, core, core_slot, deliver, client, raw_in }
+}
+
+fn E2ePair::restart_core(self : E2ePair, new_conn : Int64) -> sync::ClientCore {
+  let core2 = e2e_make_core(self.rt, self.db, self.st, new_conn)
+  core2.set_wire_sink(self.deliver)
+  self.core = core2
+  self.core_slot[0] = core2
+  let _ = core2.emit_auth_handshake()
+  core2
+}
+
+fn e2e_obj(pairs : Array[(String, codec::Json)]) -> codec::Json {
+  codec::Json::Object(collections::ordered_map_from_array(pairs))
+}
+
+fn e2e_duplex_frame(kind : Byte, text : String) -> Bytes {
+  let body = text.to_bytes()
+  let n = body.length()
+  let out = Bytes::new(5 + n)
+  out[0] = kind
+  out[1] = ((n >> 24) & 0xff).to_byte()
+  out[2] = ((n >> 16) & 0xff).to_byte()
+  out[3] = ((n >> 8) & 0xff).to_byte()
+  out[4] = (n & 0xff).to_byte()
+  for i in 0..<n {
+    out[5 + i] = body[i]
+  }
+  out
+}
+
+fn e2e_err_code(err : codec::Json) -> String {
+  match err {
+    codec::Json::Object(m) =>
+    match collections::ordered_map_get_mapkey(m, "code") {
+      Some(codec::Json::String(s)) => s
+      _ => ""
+    }
+    _ => ""
+  }
+}
+
+test "E2E pion/app <-> pion/client-core: station.file thumbnails (uncached + file_kept cached), viewer preview + bulk, and station.poster pass real Client authGen gate" {
+  let p = E2ePair::new()
+  // 1. Exact chat_file call (`pion/app/packages/stillfail/src/main.pion:95-102`): stream_bytes("station.file", thumb=true, progress=true)
+  let progress1 : Array[codec::Json] = []
+  let done1 : Array[Result[(codec::Json, Option[Bytes]), codec::Json]] = []
+  let thumb_params = e2e_obj([
+    ("station", codec::Json::String(E2E_ST)),
+    ("key", codec::Json::String("chat:c-1")),
+    ("name", codec::Json::String("photo.png")),
+    ("thumb", codec::Json::True),
+    ("progress", codec::Json::True),
+  ])
+  let _ = p.client.stream_bytes("station.file", params=thumb_params, on_value=fn(v, _) { progress1.push(v) }, on_done=fn(r) { done1.push(r) })
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reads.length() == 1, "uncached thumb opened 1 station stream read, raw_in=" + p.raw_in.join(" | "))
+  e2e_must(!e2e_has_header(p.st.reads[0].headers, "stillfail-bulk", "1"), "thumb must not set bulk header")
+  let jpg = e2e_bytes(7, 512)
+  (p.st.reads[0].on_head)(200, [("content-type", "image/jpeg"), ("content-length", "512")])
+  (p.st.reads[0].on_piece)(jpg)
+  (p.st.reads[0].k)(effect::Exit::Succeeded(()))
+  let _ = p.rt.run_ready()
+  e2e_must(progress1.length() >= 1, "Client received progress frame(s) without auth_stale")
+  e2e_must(done1.length() == 1, "Client received final ok")
+  match done1[0] {
+    Ok((j, Some(b))) => {
+      e2e_must(j.stringify().contains("\"type\":\"image/jpeg\""), "thumb metadata: " + j.stringify())
+      e2e_must(e2e_same_bytes(b, jpg), "thumb bytes match exactly")
+    }
+    Ok((_, None)) => e2e_must(false, "thumb bytes missing")
+    Err(e) => e2e_must(false, "uncached thumb rejected by Client: " + e.stringify())
+  }
+  // 2. Second identical call hits SQLite `file_kept` synchronously (`held: true`) and passes Client authGen gate!
+  let done2 : Array[Result[(codec::Json, Option[Bytes]), codec::Json]] = []
+  let _ = p.client.stream_bytes("station.file", params=thumb_params, on_value=fn(_, _) {}, on_done=fn(r) { done2.push(r) })
+  e2e_must(p.st.reads.length() == 1, "cached thumb did not hit station")
+  e2e_must(done2.length() == 1, "cached thumb answered synchronously")
+  match done2[0] {
+    Ok((j, Some(b))) => {
+      e2e_must(j.stringify().contains("\"held\":true") && e2e_same_bytes(b, jpg), "cached thumb held+bytes: " + j.stringify())
+    }
+    Err(e) => e2e_must(false, "cached thumb rejected by Client: " + e.stringify())
+    _ => e2e_must(false, "cached thumb missing bytes")
+  }
+  // 3. Video poster (`station.poster` via `call_bytes`): uncached + cached `held: true`
+  let poster_params = e2e_obj([
+    ("station", codec::Json::String(E2E_ST)),
+    ("key", codec::Json::String("chat:c-1")),
+    ("name", codec::Json::String("clip.mp4")),
+  ])
+  let pd1 : Array[Result[(codec::Json, Option[Bytes]), codec::Json]] = []
+  let _ = p.client.call_bytes("station.poster", params=poster_params, on_done=fn(r) { pd1.push(r) })
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reqs.length() == 1, "poster sent request")
+  let poster_img = e2e_bytes(19, 128)
+  (p.st.reqs[0].k)(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "image/jpeg")], body: poster_img }))
+  let _ = p.rt.run_ready()
+  match pd1[0] {
+    Ok((_, Some(b))) => e2e_must(e2e_same_bytes(b, poster_img), "poster bytes match")
+    other => e2e_must(false, "poster failed: " + (match other { Err(e) => e.stringify(); _ => "no bytes" }))
+  }
+  // 4. Whole non-thumbnail file (`station.file`, thumb=false, progress=true): sends bulk header and delivers exact bytes!
+  let whole_params = e2e_obj([
+    ("station", codec::Json::String(E2E_ST)),
+    ("key", codec::Json::String("chat:c-1")),
+    ("name", codec::Json::String("big.png")),
+    ("progress", codec::Json::True),
+  ])
+  let wd : Array[Result[(codec::Json, Option[Bytes]), codec::Json]] = []
+  let _ = p.client.stream_bytes("station.file", params=whole_params, on_value=fn(_, _) {}, on_done=fn(r) { wd.push(r) })
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reads.length() == 2 && e2e_has_header(p.st.reads[1].headers, "stillfail-bulk", "1"), "whole file sets bulk header")
+  let full_png = e2e_bytes(41, 1024)
+  (p.st.reads[1].on_head)(200, [("content-type", "image/png"), ("content-length", "1024")])
+  (p.st.reads[1].on_piece)(full_png)
+  (p.st.reads[1].k)(effect::Exit::Succeeded(()))
+  let _ = p.rt.run_ready()
+  match wd[0] {
+    Ok((_, Some(b))) => e2e_must(e2e_same_bytes(b, full_png), "whole file bytes match")
+    Err(e) => e2e_must(false, "whole file rejected by Client: " + e.stringify())
+    _ => e2e_must(false, "whole file missing bytes")
+  }
+  // 5. Large-image viewer preview (`station.file`, keep=true, size=1000000, preview=true, progress=true):
+  // exercises `preview_part_k` (`stillfail-bulk: 1` header + `stillfail-preview` header + `preview: true` metadata).
+  let prev_params = e2e_obj([
+    ("station", codec::Json::String(E2E_ST)),
+    ("key", codec::Json::String("chat:c-1")),
+    ("name", codec::Json::String("huge.png")),
+    ("keep", codec::Json::True),
+    ("size", codec::Json::Number(1000000.0, Option::None)),
+    ("preview", codec::Json::True),
+    ("progress", codec::Json::True),
+  ])
+  let prev_prog : Array[codec::Json] = []
+  let prev_done : Array[Result[(codec::Json, Option[Bytes]), codec::Json]] = []
+  let _ = p.client.stream_bytes("station.file", params=prev_params, on_value=fn(v, _) { prev_prog.push(v) }, on_done=fn(r) { prev_done.push(r) })
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reads.length() == 3 && e2e_has_header(p.st.reads[2].headers, "stillfail-bulk", "1"), "viewer preview sets bulk header")
+  let prev_jpg = e2e_bytes(73, 256)
+  (p.st.reads[2].on_head)(200, [("content-type", "image/jpeg"), ("stillfail-total", "256"), ("stillfail-preview", "1")])
+  (p.st.reads[2].on_piece)(prev_jpg)
+  (p.st.reads[2].k)(effect::Exit::Succeeded(()))
+  let _ = p.rt.run_ready()
+  e2e_must(prev_done.length() == 1, "viewer preview answered")
+  match prev_done[0] {
+    Ok((j, Some(b))) => e2e_must(j.stringify().contains("\"preview\":true") && e2e_same_bytes(b, prev_jpg), "viewer preview metadata+bytes: " + j.stringify())
+    Err(e) => e2e_must(false, "viewer preview rejected by Client: " + e.stringify())
+    _ => e2e_must(false, "viewer preview missing bytes")
+  }
+}
+
+test "E2E pion/app <-> pion/client-core: station.file.part stream, terminal.view + terminal.input bound auth, and mid-call authGen bump fail-closed" {
+  let p = E2ePair::new()
+  // 1. Streaming file part (`station.file.part` with `stream: true`) + cancel
+  let chunks : Array[Bytes] = []
+  let part_done : Array[Result[(codec::Json, Option[Bytes]), codec::Json]] = []
+  let part_params = e2e_obj([
+    ("station", codec::Json::String(E2E_ST)),
+    ("key", codec::Json::String("chat:c-1")),
+    ("name", codec::Json::String("doc.pdf")),
+    ("offset", codec::Json::Number(0.0, Option::None)),
+    ("length", codec::Json::Number(100.0, Option::None)),
+    ("stream", codec::Json::True),
+  ])
+  let part_id = p.client.stream_bytes("station.file.part", params=part_params, on_value=fn(_, b) { match b { Some(x) => chunks.push(x); None => () } }, on_done=fn(r) { part_done.push(r) })
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reads.length() == 1, "station.file.part opened stream")
+  (p.st.reads[0].on_head)(200, [("content-type", "application/pdf"), ("stillfail-total", "100")])
+  let c1 = e2e_bytes(3, 40)
+  (p.st.reads[0].on_piece)(c1)
+  let _ = p.rt.run_ready()
+  e2e_must(chunks.length() == 1 && e2e_same_bytes(chunks[0], c1), "Client accepted streamed chunk with conn+authGen")
+  p.client.cancel(part_id)
+  let _ = p.rt.run_ready()
+  e2e_must(part_done.length() == 0, "Client::cancel suppresses late on_done")
+  e2e_must(p.core.peek_call_wire_gen(part_id.to_int64()).is_none(), "Core cleaned call_wire_gens after cancel")
+  e2e_must(p.raw_in[p.raw_in.length() - 1].contains("\"cancelled\""), "Core emitted cancelled error")
+  // 2. Drive file streaming (`drive.read` with `stream: true`) -> chunk + ok accepted by Client
+  let drive_chunks : Array[Bytes] = []
+  let drive_done : Array[Result[(codec::Json, Option[Bytes]), codec::Json]] = []
+  let _ = p.client.stream_bytes(
+    "drive.read",
+    params=e2e_obj([
+      ("station", codec::Json::String(E2E_ST)),
+      ("root", codec::Json::String("/d")),
+      ("path", codec::Json::String("notes/readme.txt")),
+      ("offset", codec::Json::Number(0.0, Option::None)),
+      ("length", codec::Json::Number(32.0, Option::None)),
+      ("stream", codec::Json::True),
+    ]),
+    on_value=fn(_, b) { match b { Some(x) => drive_chunks.push(x); None => () } },
+    on_done=fn(r) { drive_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reads.length() == 2, "drive.read opened stream")
+  let dchunk = e2e_bytes(55, 32)
+  (p.st.reads[1].on_head)(200, [("content-type", "text/plain"), ("stillfail-total", "32"), ("stillfail-mtime", "1700000")])
+  (p.st.reads[1].on_piece)(dchunk)
+  (p.st.reads[1].k)(effect::Exit::Succeeded(()))
+  let _ = p.rt.run_ready()
+  e2e_must(drive_chunks.length() == 1 && e2e_same_bytes(drive_chunks[0], dchunk), "drive.read chunk accepted by Client")
+  e2e_must(drive_done.length() == 1 && (match drive_done[0] { Ok(_) => true; Err(_) => false }), "drive.read ok accepted by Client")
+  // 3. Terminal view (`terminal.view`) + bound-view write (`terminal.input`) + `client.syncAuth` enforcement
+  match base_codec::json_parse("{\"terminals\":[{\"id\":\"t1\",\"by\":\"lin\",\"cwd\":\"/w\"}]}") {
+    base_codec::JsonParseResult::Ok(j) => p.core.station_memory_told(E2E_ST, "terminals", j)
+    _ => panic("json")
+  }
+  let sync_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call("client.syncAuth", on_done=fn(r) { sync_done.push(r) })
+  e2e_must(sync_done.length() == 1 && (match sync_done[0] { Ok(_) => true; Err(_) => false }), "client.syncAuth succeeded")
+  let term_vals : Array[codec::Json] = []
+  let term_done : Array[Result[codec::Json, codec::Json]] = []
+  let term_id = p.client.stream(
+    "terminal.view",
+    params=e2e_obj([
+      ("station", codec::Json::String(E2E_ST)),
+      ("terminal", codec::Json::String("t1")),
+      ("view", codec::Json::String("v-term-1")),
+      ("cols", codec::Json::Number(80.0, Option::None)),
+      ("rows", codec::Json::Number(24.0, Option::None)),
+    ]),
+    on_value=fn(v, _) { term_vals.push(v) },
+    on_done=fn(r) { term_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.opens.length() == 1, "terminal.view opened duplex, raw=" + p.raw_in[p.raw_in.length() - 1])
+  let d = p.st.answer_open(0)
+  let _ = p.rt.run_ready()
+  e2e_must(term_vals.length() >= 1, "terminal.view emitted opened progress accepted by Client")
+  // Station says this viewer has typing control (`types: true`); Client must receive the state progress frame!
+  let vals_before_state = term_vals.length()
+  d.give(e2e_duplex_frame(b'\x03', "{\"types\":true,\"typing\":\"lin\",\"looking\":[\"lin\"],\"cols\":80,\"rows\":24,\"cwd\":\"/w\"}"))
+  let _ = p.rt.run_ready()
+  e2e_must(term_vals.length() > vals_before_state, "terminal.view delivered state frame through Client::stream")
+  // Bound-view write: `terminal.input` must carry matching workspace authGen from `Client` and reach duplex!
+  let inp_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "terminal.input",
+    params=e2e_obj([("view", codec::Json::String("v-term-1")), ("text", codec::Json::String("ls\n"))]),
+    on_done=fn(r) { inp_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(inp_done.length() == 1 && (match inp_done[0] { Ok(_) => true; Err(_) => false }), "terminal.input accepted under enforced auth: " + p.raw_in[p.raw_in.length() - 1])
+  e2e_must(d.wrote.length() >= 1, "terminal.input wrote bytes to duplex")
+  p.client.cancel(term_id)
+  let _ = p.rt.run_ready()
+  // 4. Farview (`farview.view`) + bound-view write (`farview.send`)
+  match base_codec::json_parse("{\"screens\":[{\"id\":\"browser:fv_1\",\"title\":\"Browser\",\"kind\":\"browser\"},{\"id\":\"s1\",\"title\":\"Desk\",\"kind\":\"desktop\",\"clipboard\":[\"text\"]}]}") {
+    base_codec::JsonParseResult::Ok(j) => p.core.station_memory_told(E2E_ST, "screens", j)
+    _ => panic("json")
+  }
+  let fv_vals : Array[codec::Json] = []
+  let fv_id = p.client.stream(
+    "farview.view",
+    params=e2e_obj([
+      ("station", codec::Json::String(E2E_ST)),
+      ("screen", codec::Json::String("browser:fv_1")),
+      ("view", codec::Json::String("v-fv-1")),
+    ]),
+    on_value=fn(v, _) { fv_vals.push(v) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.opens.length() == 2, "farview.view opened duplex: " + p.raw_in[p.raw_in.length() - 1])
+  let fd = p.st.answer_open(1)
+  let _ = p.rt.run_ready()
+  let fv_send_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "farview.send",
+    params=e2e_obj([("view", codec::Json::String("v-fv-1"))]),
+    bytes=Some(e2e_bytes(1, 8)),
+    on_done=fn(r) { fv_send_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(fv_send_done.length() == 1 && (match fv_send_done[0] { Ok(_) => true; Err(_) => false }), "farview.send accepted under enforced auth: " + p.raw_in[p.raw_in.length() - 1])
+  e2e_must(fd.wrote.length() >= 1, "farview.send wrote bytes to duplex")
+  p.client.cancel(fv_id)
+  let _ = p.rt.run_ready()
+  // 5. Screen view (`screen.view`) + bound-view write (`screen.input`) under enforced `client.syncAuth`
+  let sc_vals : Array[codec::Json] = []
+  let sc_id = p.client.stream(
+    "screen.view",
+    params=e2e_obj([
+      ("station", codec::Json::String(E2E_ST)),
+      ("screen", codec::Json::String("s1")),
+      ("view", codec::Json::String("v-sc-1")),
+      ("maxWidth", codec::Json::Number(1280.0, Option::None)),
+      ("maxHeight", codec::Json::Number(720.0, Option::None)),
+      ("control", codec::Json::True),
+      ("quality", codec::Json::String("hd")),
+      ("fps", codec::Json::Number(60.0, Option::None)),
+    ]),
+    on_value=fn(v, _) { sc_vals.push(v) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.opens.length() == 3, "screen.view opened duplex")
+  let sd = p.st.answer_open(2)
+  let _ = p.rt.run_ready()
+  e2e_must(sc_vals.length() >= 1, "screen.view emitted state accepted by Client")
+  let sc_inp_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "screen.input",
+    params=e2e_obj([
+      ("view", codec::Json::String("v-sc-1")),
+      ("input", e2e_obj([("t", codec::Json::String("text")), ("text", codec::Json::String("hi"))])),
+    ]),
+    on_done=fn(r) { sc_inp_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(sc_inp_done.length() == 1 && (match sc_inp_done[0] { Ok(_) => true; Err(_) => false }), "screen.input accepted under enforced auth: " + p.raw_in[p.raw_in.length() - 1])
+  e2e_must(sd.wrote.length() >= 1, "screen.input wrote bytes to duplex")
+  p.client.cancel(sc_id)
+  let _ = p.rt.run_ready()
+  // 3. Mid-call workspace `authGen` bump: in-flight `station.file` MUST be rejected as `auth_stale` (fail-closed!)
+  let stale_done : Array[Result[(codec::Json, Option[Bytes]), codec::Json]] = []
+  let _ = p.client.stream_bytes(
+    "station.file",
+    params=e2e_obj([
+      ("station", codec::Json::String(E2E_ST)),
+      ("key", codec::Json::String("chat:c-9")),
+      ("name", codec::Json::String("secret.png")),
+      ("progress", codec::Json::True),
+    ]),
+    on_value=fn(_, _) {},
+    on_done=fn(r) { stale_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  let read_idx = p.st.reads.length() - 1
+  // Workspace authorization boundary advances -> Client receives `{id: 0, auth}` with bumped authGen!
+  let _ = p.core.auth.bump_workspace(E2E_WS)
+  let _ = p.core.emit_auth_handshake()
+  (p.st.reads[read_idx].on_head)(200, [("content-type", "image/png")])
+  (p.st.reads[read_idx].on_piece)(e2e_bytes(9, 64))
+  (p.st.reads[read_idx].k)(effect::Exit::Succeeded(()))
+  let _ = p.rt.run_ready()
+  e2e_must(stale_done.length() == 1, "stale call answered")
+  match stale_done[0] {
+    Err(e) => e2e_must(e2e_err_code(e) == "auth_stale", "post-bump reply must fail closed as auth_stale: " + e.stringify())
+    Ok(_) => e2e_must(false, "post-bump reply must NEVER be accepted as Ok")
+  }
+  // 4. Post-bump protected write (`draft.put`) via `Client` succeeds automatically with updated `authGen`!
+  let draft_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "draft.put",
+    params=e2e_obj([
+      ("key", codec::Json::String(E2E_ST + ":1")),
+      ("text", codec::Json::String("hello after bump")),
+    ]),
+    on_done=fn(r) { draft_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(draft_done.length() == 1 && (match draft_done[0] { Ok(_) => true; Err(_) => false }), "post-bump draft.put succeeded with fresh authGen")
+}
+
+test "E2E pion/app <-> pion/client-core: subscriptions (prefs delta, stations keep/have, authGen boundary) and vault.state/vault.lock" {
+  let p = E2ePair::new()
+  // 1. `prefs` subscription initial value + live `prefs.set` update
+  let prefs_sub = p.client.subscribe("prefs")
+  let _ = p.rt.run_ready()
+  e2e_must(prefs_sub.value is Some(_), "prefs initial value received")
+  let set_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "prefs.set",
+    params=e2e_obj([("language", codec::Json::String("en"))]),
+    on_done=fn(r) { set_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(set_done.length() == 1 && (match set_done[0] { Ok(_) => true; Err(_) => false }), "prefs.set accepted by handshaked Client: " + p.raw_in[p.raw_in.length() - 1])
+  match prefs_sub.value {
+    Some(v) => e2e_must(v.stringify().contains("\"language\":\"en\""), "prefs subscription updated to en: " + v.stringify())
+    None => e2e_must(false, "prefs value disappeared")
+  }
+  // 2. Device-global (`releases`) & workspace-scoped (`projects`) keep/have -> `same: true` round-trip
+  p.client.keep(fn(name, _) { if name == "releases" || name == "projects" { 4 } else { 0 } })
+  let rel_sub = p.client.subscribe("releases")
+  let _ = p.rt.run_ready()
+  e2e_must(rel_sub.value is Some(_), "releases initial value received")
+  p.client.unsubscribe(rel_sub)
+  let _ = p.rt.run_ready()
+  let before_rel = p.raw_in.length()
+  let rel_sub2 = p.client.subscribe("releases")
+  let _ = p.rt.run_ready()
+  e2e_must(rel_sub2.value is Some(_), "releases re-subscribed value present")
+  let mut saw_rel_same = false
+  for i in before_rel..<p.raw_in.length() {
+    if p.raw_in[i].contains("\"same\":true") {
+      saw_rel_same = true
+    }
+  }
+  e2e_must(saw_rel_same, "re-subscribed kept releases answered with same:true: " + p.raw_in[p.raw_in.length() - 1])
+  // 3. Workspace-scoped subscription (`projects`) -> initial value + keep/have `same: true` + workspace `authGen` boundary invalidation
+  let proj_params = collections::ordered_map_from_array([("scope", codec::Json::String(E2E_WS))])
+  let proj_sub = p.client.subscribe("projects", params=proj_params)
+  let _ = p.rt.run_ready()
+  e2e_must(proj_sub.value is Some(_), "projects initial value received: " + p.raw_in[p.raw_in.length() - 1])
+  p.client.unsubscribe(proj_sub)
+  let _ = p.rt.run_ready()
+  let before_proj = p.raw_in.length()
+  let proj_sub2 = p.client.subscribe("projects", params=proj_params)
+  let _ = p.rt.run_ready()
+  e2e_must(proj_sub2.value is Some(_), "projects re-subscribed value present")
+  let mut saw_proj_same = false
+  for i in before_proj..<p.raw_in.length() {
+    if p.raw_in[i].contains("\"same\":true") {
+      saw_proj_same = true
+    }
+  }
+  e2e_must(saw_proj_same, "re-subscribed kept projects answered with same:true: " + p.raw_in[p.raw_in.length() - 1])
+  p.client.unsubscribe(proj_sub2)
+  let _ = p.rt.run_ready()
+  // Workspace authGen boundary clears kept snapshots and forces fresh full Value under authGen=2!
+  let _ = p.core.auth.bump_workspace(E2E_WS)
+  let _ = p.core.emit_auth_handshake()
+  let _ = p.rt.run_ready()
+  e2e_must(p.client.auth_gen_of(workspace=E2E_WS) == 2, "Client observed bumped workspace authGen=2")
+  let before_post = p.raw_in.length()
+  let proj_sub3 = p.client.subscribe("projects", params=proj_params)
+  let _ = p.rt.run_ready()
+  e2e_must(proj_sub3.value is Some(_), "post-bump projects received fresh value under authGen=2")
+  let mut saw_post_val = false
+  for i in before_post..<p.raw_in.length() {
+    if p.raw_in[i].contains("\"value\":") && p.raw_in[i].contains("\"authGen\":2") {
+      saw_post_val = true
+    }
+  }
+  e2e_must(saw_post_val, "post-bump projects must emit full Value with authGen=2 (not stale same:true): " + p.raw_in[p.raw_in.length() - 1])
+  // 4. Protected vault read (`vault.open`, in `Client`'s `is_protected_read_call`) verifies strict `vaultGen` gate
+  // on `Ok` AND mid-call `vaultGen` bump fail-closed (`auth_stale`), plus `vaults` subscription & `vault.lock`.
+  let vault_params = collections::ordered_map_from_array([("workspace", codec::Json::String(E2E_WS))])
+  let vaults_sub = p.client.subscribe("vaults", params=vault_params)
+  let _ = p.rt.run_ready()
+  e2e_must(vaults_sub.value is Some(_), "vaults initial value received")
+  // Answer station `/vault/plain` read triggered by `vaults` subscription so plain item `p1` is listed.
+  for i in 0..<p.st.reqs.length() {
+    if p.st.reqs[i].path == "/vault/plain" {
+      (p.st.reqs[i].k)(effect::Exit::Succeeded(sync::HttpReply::{
+        status: 200,
+        headers: [("content-type", "application/json")],
+        body: "{\"items\":[{\"id\":\"p1\",\"version\":0,\"kind\":\"token\",\"name\":\"Old\",\"at\":1}]}".to_bytes(),
+      }))
+    } else if p.st.reqs[i].path.starts_with("/vault") {
+      (p.st.reqs[i].k)(effect::Exit::Succeeded(sync::HttpReply::{
+        status: 200,
+        headers: [("content-type", "application/json")],
+        body: "{}".to_bytes(),
+      }))
+    }
+  }
+  let _ = p.rt.run_ready()
+  let reqs_before_open = p.st.reqs.length()
+  let vo_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "vault.open",
+    params=e2e_obj([("workspace", codec::Json::String(E2E_WS)), ("item", codec::Json::String("p1"))]),
+    on_done=fn(r) { vo_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reqs.length() > reqs_before_open, "vault.open requested station /vault/plain/item")
+  (p.st.reqs[p.st.reqs.length() - 1].k)(effect::Exit::Succeeded(sync::HttpReply::{
+    status: 200,
+    headers: [("content-type", "application/json")],
+    body: "{\"item\":{\"id\":\"p1\",\"version\":0,\"kind\":\"token\",\"name\":\"Old\",\"fields\":{\"value\":\"demo-secret\"},\"notes\":\"\",\"at\":1}}".to_bytes(),
+  }))
+  let _ = p.rt.run_ready()
+  e2e_must(vo_done.length() == 1, "vault.open answered")
+  match vo_done[0] {
+    Ok(v) => e2e_must(v.stringify().contains("demo-secret"), "vault.open Ok passed Client strict vaultGen gate: " + v.stringify())
+    Err(e) => e2e_must(false, "vault.open rejected by Client: " + e.stringify())
+  }
+  // Mid-call vaultGen bump (via `vault.lock`): an in-flight `vault.open` MUST fail closed as `auth_stale`!
+  let reqs_before_stale_vo = p.st.reqs.length()
+  let vo_stale : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "vault.open",
+    params=e2e_obj([("workspace", codec::Json::String(E2E_WS)), ("item", codec::Json::String("p1"))]),
+    on_done=fn(r) { vo_stale.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reqs.length() > reqs_before_stale_vo, "second vault.open in flight")
+  let stale_req_idx = p.st.reqs.length() - 1
+  let vl_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call("vault.lock", params=e2e_obj([("workspace", codec::Json::String(E2E_WS))]), on_done=fn(r) { vl_done.push(r) })
+  let _ = p.rt.run_ready()
+  e2e_must(vl_done.length() == 1 && (match vl_done[0] { Ok(_) => true; Err(_) => false }), "vault.lock accepted by Client")
+  (p.st.reqs[stale_req_idx].k)(effect::Exit::Succeeded(sync::HttpReply::{
+    status: 200,
+    headers: [("content-type", "application/json")],
+    body: "{\"item\":{\"id\":\"p1\",\"version\":0,\"kind\":\"token\",\"name\":\"Old\",\"fields\":{\"value\":\"demo-secret\"},\"notes\":\"\",\"at\":1}}".to_bytes(),
+  }))
+  let _ = p.rt.run_ready()
+  e2e_must(vo_stale.length() == 1, "stale vault.open answered")
+  match vo_stale[0] {
+    Err(e) => e2e_must(e2e_err_code(e) == "auth_stale", "post-lock vault.open must fail closed as auth_stale: " + e.stringify())
+    Ok(_) => e2e_must(false, "post-lock vault.open must NEVER return plaintext Ok")
+  }
+  let vs_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call("vault.state", params=e2e_obj([("workspace", codec::Json::String(E2E_WS))]), on_done=fn(r) { vs_done.push(r) })
+  let _ = p.rt.run_ready()
+  e2e_must(vs_done.length() == 1 && (match vs_done[0] { Ok(_) => true; Err(_) => false }), "vault.state accepted by Client: " + p.raw_in[p.raw_in.length() - 1])
+}
+
+test "E2E pion/app <-> pion/client-core: Core restart (new conn) rejects old-conn late frames and re-establishes subs & calls cleanly" {
+  let p = E2ePair::new()
+  let proj_params = collections::ordered_map_from_array([("scope", codec::Json::String(E2E_WS))])
+  let proj_sub = p.client.subscribe("projects", params=proj_params)
+  let _ = p.rt.run_ready()
+  e2e_must(proj_sub.value is Some(_), "pre-restart projects value present")
+  // Simulate Core crash/restart: `Client::restarted()` clears non-device-global subs and waits for a new conn > 7.
+  p.client.restarted()
+  e2e_must(p.client.awaiting_auth_sync(), "Client enters awaiting_auth_sync after restart")
+  e2e_must(proj_sub.value is Option::None, "non-device-global sub cleared while awaiting new handshake")
+  // Stale old-conn frame (conn=7) MUST be ignored while awaiting new Core handshake!
+  let _ = p.core.emit_auth_handshake()
+  e2e_must(p.client.awaiting_auth_sync(), "same conn=7 handshake must NOT complete restart sync")
+  // Now spin up a strictly newer ClientCore (conn=8) on the SAME Client wire!
+  let _ = p.restart_core(8L)
+  let _ = p.rt.run_ready()
+  e2e_must(!p.client.awaiting_auth_sync() && p.client.conn_id() == 8L, "restarted Client synced to conn=8")
+  e2e_must(proj_sub.value is Some(_), "restarted Client automatically re-subscribed projects under conn=8")
+  // Post-restart call through Client must succeed with conn=8 + authGen=1!
+  let post_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "draft.put",
+    params=e2e_obj([("key", codec::Json::String(E2E_ST + ":2")), ("text", codec::Json::String("after restart"))]),
+    on_done=fn(r) { post_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(post_done.length() == 1 && (match post_done[0] { Ok(_) => true; Err(_) => false }), "post-restart draft.put succeeded under conn=8: " + p.raw_in[p.raw_in.length() - 1])
+}
+
+test "E2E pion/app <-> pion/client-core: board composer/draft keys (new:<ws>:board:<id>) and scheduling.policy survive workspace authGen bump without auth_stale" {
+  let p = E2ePair::new()
+  // Bump E2E_WS workspace authGen so global_auth_gen (1) != workspace authGen (2),
+  // proving both Client call_params_target and ClientCore call_auth_target resolve E2E_WS identically.
+  let _ = p.core.auth.bump_workspace(E2E_WS)
+  let _ = p.core.emit_auth_handshake()
+  let _ = p.rt.run_ready()
+
+  let board_key = "new:" + E2E_WS + ":board:card-42"
+
+  // 1. Board composer.text + composer.take with BOTH key and station (exact payload from board_node.pion / compose.pion).
+  let ct_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "composer.text",
+    params=e2e_obj([
+      ("key", codec::Json::String(board_key)),
+      ("station", codec::Json::String(E2E_ST)),
+      ("text", codec::Json::String("board task note")),
+    ]),
+    on_done=fn(r) { ct_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(ct_done.length() == 1 && (match ct_done[0] { Ok(_) => true; Err(_) => false }), "board composer.text must not fail auth_stale: " + p.raw_in[p.raw_in.length() - 1])
+
+  let take_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "composer.take",
+    params=e2e_obj([
+      ("key", codec::Json::String(board_key)),
+      ("station", codec::Json::String(E2E_ST)),
+    ]),
+    on_done=fn(r) { take_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(take_done.length() == 1 && (match take_done[0] { Ok(_) => true; Err(_) => false }), "board composer.take must not fail auth_stale: " + p.raw_in[p.raw_in.length() - 1])
+
+  // 2. Board draft.put + draft.get WITHOUT station param (Client derives workspace from key).
+  let dp_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "draft.put",
+    params=e2e_obj([("key", codec::Json::String(board_key)), ("text", codec::Json::String("board draft"))]),
+    on_done=fn(r) { dp_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(dp_done.length() == 1 && (match dp_done[0] { Ok(_) => true; Err(_) => false }), "board draft.put without station must not fail auth_stale: " + p.raw_in[p.raw_in.length() - 1])
+
+  let dg_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "draft.get",
+    params=e2e_obj([("key", codec::Json::String(board_key))]),
+    on_done=fn(r) { dg_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(dg_done.length() == 1 && (match dg_done[0] { Ok(v) => v.stringify().contains("board draft"); Err(_) => false }), "board draft.get must return saved draft without auth_stale")
+
+  // 3. scheduling.policy with stations:[E2E_ST] after workspace authGen bump (P1-19).
+  let reqs_before_sched = p.st.reqs.length()
+  let sp_done : Array[Result[codec::Json, codec::Json]] = []
+  let _ = p.client.call(
+    "scheduling.policy",
+    params=e2e_obj([("stations", codec::Json::Array([codec::Json::String(E2E_ST)]))]),
+    on_done=fn(r) { sp_done.push(r) },
+  )
+  let _ = p.rt.run_ready()
+  e2e_must(p.st.reqs.length() > reqs_before_sched, "scheduling.policy must pass authGen gate and hit station transport (not rejected auth_stale): " + p.raw_in[p.raw_in.length() - 1])
+  (p.st.reqs[p.st.reqs.length() - 1].k)(effect::Exit::Succeeded(sync::HttpReply::{
+    status: 200,
+    headers: [("content-type", "application/json")],
+    body: "{\"policy\":{\"mode\":\"off\"},\"version\":1}".to_bytes(),
+  }))
+  let _ = p.rt.run_ready()
+  e2e_must(sp_done.length() == 1 && (match sp_done[0] { Ok(_) => true; Err(_) => false }), "scheduling.policy must succeed end-to-end after workspace authGen bump: " + p.raw_in[p.raw_in.length() - 1])
+}

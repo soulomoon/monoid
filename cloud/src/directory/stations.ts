@@ -1,12 +1,11 @@
 import { ulid } from "ulid";
-import { RIGS_PER_WORKSPACE, STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
 import { b64url, digest, nowSeconds, pastedSecret } from "../auth";
 import { publicOrigins } from "../compat";
 import { langOf, type Lang } from "../i18n.ts";
 import { showsOf, type Shows } from "../noticeText";
 import type { ProvisionKeyView, Role, WorkspaceView } from "../types";
 import type { DirectoryDb, DirectoryHost } from "./db";
-import { ENROLLMENT_TTL_SEC, LIMITS, MANAGERS, REVOCATION_DAYS, cleanEmoji, cleanIcon, cleanName, fail, type PushDevice, type PushRegistration, type Row } from "./types";
+import { ENROLLMENT_TTL_SEC, LIMITS, LIST, MANAGERS, REVOCATION_DAYS, cleanEmoji, cleanIcon, cleanName, fail, type PushDevice, type PushRegistration, type Row } from "./types";
 
 /** A provisioning key's beginning, which only `/v1/provision/*` takes (api.ts). */
 export const PROVISION_KEY_PREFIX = "sfpk_";
@@ -78,13 +77,30 @@ export class DirectoryStations {
   // token an owner's 添加 station makes, of a whole station (never a rig: a rig is its person's, which no console
   // is). The key is the maker's say: it works while they still manage the workspace, and the station limit holds.
 
-  provisionKeys(sub: string, workspace: string): ProvisionKeyView[] {
-    this.#db.role(sub, workspace, MANAGERS);
+  /** Checks that `sub` manages `workspace`. On admin routes (`revealWorkspace`), an existing workspace where `sub` is not a member fails 403 instead of 404. */
+  #requireManager(sub: string, workspace: string, revealWorkspace: boolean): void {
+    const row = this.#db.one("SELECT role FROM members WHERE workspace = ? AND sub = ?", workspace, sub);
+    if (!row) {
+      if (revealWorkspace && this.#db.one("SELECT 1 AS x FROM workspaces WHERE id = ?", workspace)) fail(403, "forbidden");
+      fail(404, "workspace_not_found");
+    }
+    if (!MANAGERS.includes(row!.role as Role)) fail(403, "forbidden");
+  }
+
+  /** Checks that `sub`'s account still exists and is not blocked. */
+  #requireUnblockedUser(sub: string): void {
+    const row = this.#db.one("SELECT blocked FROM users WHERE sub = ?", sub);
+    if (!row || row.blocked !== null) fail(403, "forbidden");
+  }
+
+  provisionKeys(sub: string, workspace: string, revealWorkspace = false): ProvisionKeyView[] {
+    this.#requireManager(sub, workspace, revealWorkspace);
     return this.#db.rows(`SELECT ${PROVISION_COLUMNS} FROM provision_keys k WHERE k.workspace = ? ORDER BY k.created_at DESC, k.id DESC`, workspace).map(provisionView);
   }
 
-  async createProvisionKey(sub: string, workspace: string, name: unknown, days?: unknown): Promise<ProvisionKeyView & { key: string }> {
-    this.#db.role(sub, workspace, MANAGERS);
+  async createProvisionKey(sub: string, workspace: string, name: unknown, days?: unknown, revealWorkspace = false): Promise<ProvisionKeyView & { key: string }> {
+    this.#requireUnblockedUser(sub);
+    this.#requireManager(sub, workspace, revealWorkspace);
     const clean = cleanName(name) ?? fail(400, "invalid_name");
     const now = nowSeconds();
     let expiresAt: number | null = null;
@@ -92,33 +108,57 @@ export class DirectoryStations {
       if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 3650) fail(400, "invalid_days");
       expiresAt = now + (days as number) * 24 * 60 * 60;
     }
-    const active = this.#db.one("SELECT COUNT(*) AS n FROM provision_keys WHERE workspace = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)", workspace, now)!.n as number;
-    if (active >= PROVISION_KEYS_MAX) fail(409, "too_many_keys");
+    if (this.#activeProvisionKeys(workspace, now) >= PROVISION_KEYS_MAX) fail(409, "too_many_keys");
     const id = `pk_${ulid()}`;
     const key = `${PROVISION_KEY_PREFIX}${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
     const prefix = key.slice(0, 13);
     const keyHash = await digest(key);
-    // (its maker may have left while the hash was made)
-    this.#db.role(sub, workspace, MANAGERS);
-    this.#db.run("INSERT INTO provision_keys (id, workspace, name, prefix, key_hash, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, workspace, clean, prefix, keyHash, sub, now, expiresAt);
+    // (its maker may have been blocked, deleted, or demoted, or other keys been made, while the hash was made)
+    this.#db.ctx.storage.transactionSync(() => {
+      this.#requireUnblockedUser(sub);
+      this.#requireManager(sub, workspace, revealWorkspace);
+      if (this.#activeProvisionKeys(workspace, nowSeconds()) >= PROVISION_KEYS_MAX) fail(409, "too_many_keys");
+      this.#db.run("INSERT INTO provision_keys (id, workspace, name, prefix, key_hash, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, workspace, clean, prefix, keyHash, sub, now, expiresAt);
+    });
     return { id, workspace, name: clean, prefix, created_by: sub, created_at: now, expires_at: expiresAt, last_used_at: null, revoked_at: null, key };
   }
 
-  revokeProvisionKey(sub: string, workspace: string, keyId: unknown): { id: string; name: string; prefix: string; ok: true } {
-    this.#db.role(sub, workspace, MANAGERS);
-    const row = typeof keyId === "string" && keyId ? this.#db.one("SELECT id, name, prefix, revoked_at FROM provision_keys WHERE id = ? AND workspace = ?", keyId, workspace) : undefined;
-    if (!row) fail(404, "key_not_found");
-    if (row!.revoked_at === null) this.#db.run("UPDATE provision_keys SET revoked_at = ? WHERE id = ?", nowSeconds(), row!.id);
-    return { id: row!.id as string, name: row!.name as string, prefix: row!.prefix as string, ok: true };
+  #activeProvisionKeys(workspace: string, now: number): number {
+    return this.#db.one("SELECT COUNT(*) AS n FROM provision_keys WHERE workspace = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)", workspace, now)!.n as number;
   }
 
-  /** The working key of this hash: neither revoked nor expired, its workspace there, its maker managing it still. */
+  /** Revokes a key; `revoked` says whether this call did (false: it was already), which api.ts keeps out of its answer. With `auditBy`, writes the single audit row in the same SQLite transaction. */
+  revokeProvisionKey(sub: string, workspace: string, keyId: unknown, revealWorkspace = false, auditBy?: string): { id: string; name: string; prefix: string; revoked: boolean } {
+    const done = this.#db.ctx.storage.transactionSync(() => {
+      this.#requireManager(sub, workspace, revealWorkspace);
+      const row = typeof keyId === "string" && keyId ? this.#db.one("SELECT id, name, prefix, revoked_at FROM provision_keys WHERE id = ? AND workspace = ?", keyId, workspace) : undefined;
+      if (!row) fail(404, "key_not_found");
+      let revoked = false;
+      let written: { at: number; target: string; detail: string } | null = null;
+      if (row!.revoked_at === null) {
+        const updated = this.#db.rows("UPDATE provision_keys SET revoked_at = ? WHERE id = ? AND workspace = ? AND revoked_at IS NULL RETURNING id", nowSeconds(), row!.id, workspace);
+        revoked = updated.length > 0;
+        if (revoked && auditBy) {
+          const workspaceName = (this.#db.one("SELECT name FROM workspaces WHERE id = ?", workspace)?.name as string | undefined) ?? workspace;
+          written = this.#host.recordAuditRow(auditBy, "workspace.provision_key_revoke", workspaceName, [row!.prefix as string, row!.id as string, row!.name as string].join(" · "));
+        }
+      }
+      return { id: row!.id as string, name: row!.name as string, prefix: row!.prefix as string, revoked, written };
+    });
+    if (done.revoked && auditBy && done.written) {
+      this.#host.emitAudit(auditBy, "workspace.provision_key_revoke", done.written.target, done.written.detail, done.written.at);
+    }
+    return { id: done.id, name: done.name, prefix: done.prefix, revoked: done.revoked };
+  }
+
+  /** The working key of this hash: neither revoked nor expired, its workspace there, its maker managing it still and not blocked. */
   #provisionKey(keyHash: string): Row | null {
     const now = nowSeconds();
     const row = this.#db.one(
       `SELECT ${PROVISION_COLUMNS}, w.name AS workspace_name FROM provision_keys k JOIN workspaces w ON w.id = k.workspace
        JOIN members m ON m.workspace = k.workspace AND m.sub = k.created_by AND m.role IN ('owner', 'admin')
-       WHERE k.key_hash = ? AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?)`,
+       JOIN users u ON u.sub = k.created_by
+       WHERE k.key_hash = ? AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?) AND u.blocked IS NULL`,
       keyHash, now,
     );
     if (!row) return null;
@@ -143,12 +183,12 @@ export class DirectoryStations {
 
   #stationsFull(workspace: string): boolean {
     const stations = this.#db.one("SELECT COUNT(*) AS n FROM station_members WHERE workspace = ? AND rig IS NULL", workspace)!.n as number;
-    return stations >= STATIONS_PER_WORKSPACE;
+    return stations >= this.#host.stationCap(workspace);
   }
 
   #rigsFull(workspace: string): boolean {
     const rigs = this.#db.one("SELECT COUNT(*) AS n FROM station_members WHERE workspace = ? AND rig = 1", workspace)!.n as number;
-    return rigs >= RIGS_PER_WORKSPACE;
+    return rigs >= this.#host.rigCap(workspace);
   }
 
   /**
@@ -184,7 +224,13 @@ export class DirectoryStations {
     const sameKind = member && (existing?.rig === 1) === rig;
     if (!sameKind && (rig ? this.#rigsFull(workspace) : this.#stationsFull(workspace))) fail(429, rig ? "too_many_rigs" : "too_many_stations");
     const left = join ? [] : was.filter((w) => w !== workspace);
+    // A whole station whose identity this cloud never enrolled before, enrolled by one who claimed a referral: the
+    // claim counts (referrals.ts). Each identity is noted as enrolled for good, and the account as having begun.
+    let raised: string[] = [];
     this.#db.ctx.storage.transactionSync(() => {
+      const known = Boolean(this.#db.one("SELECT 1 AS x FROM enrolled_stations WHERE station = ?", station));
+      if (!known) this.#db.run("INSERT INTO enrolled_stations (station, at) VALUES (?, ?)", station, nowSeconds());
+      if (!rig) this.#db.run("UPDATE users SET first_station_at = COALESCE(first_station_at, ?) WHERE sub = ?", nowSeconds(), row!.created_by);
       this.#db.run("DELETE FROM enrollments WHERE token_hash = ?", hash);
       this.#db.run("INSERT INTO stations (id, last_seen, version) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET last_seen = excluded.last_seen, version = excluded.version", station, nowSeconds(), version);
       for (const other of left) this.#db.run("DELETE FROM station_members WHERE workspace = ? AND station = ?", other, station);
@@ -195,7 +241,12 @@ export class DirectoryStations {
           ON CONFLICT (workspace, station) DO UPDATE SET name = excluded.name, enrolled_at = excluded.enrolled_at, enrolled_by = excluded.enrolled_by, rig = excluded.rig`,
           workspace, station, row!.name, nowSeconds(), row!.created_by, rig ? 1 : null);
       }
+      if (!rig && was.length === 0 && !known) raised = this.#host.activateReferral(row!.created_by as string, station);
     });
+    if (raised.length > 0) {
+      this.#host.tell(raised, LIST);
+      this.#host.adminChanged("users", "workspaces");
+    }
     const w = this.#db.one("SELECT name FROM workspaces WHERE id = ?", workspace)!;
     const now = this.#db.memberships(station);
     const home = now[0]!;

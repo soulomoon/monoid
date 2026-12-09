@@ -1,0 +1,367 @@
+// Parity tests for:
+// - `station/test/old-turn-count-startup.test.ts`
+// - `station/test/messages-page-legacy-letters.test.ts`
+// - `station/test/notice-last-bounded.test.ts`
+// - `station/test/opened-chat-said.test.ts`
+
+import "base_codec"
+import "builders_legacy"
+import "builders_requested"
+import "builders_stateful"
+import "nodepath"
+import "readops_chats"
+import "readops_core"
+import "readops_views"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn tc_forget_counts(db : sql_db::Db) -> Unit {
+  debug_assert(
+    db.exec(
+      "DROP TRIGGER IF EXISTS session_turns_add; DROP TRIGGER IF EXISTS session_turns_drop;" +
+      "DROP TRIGGER IF EXISTS session_turns_before_insert; DROP TRIGGER IF EXISTS session_turns_move;" +
+      "DROP TABLE IF EXISTS session_turns_guard; DROP TABLE IF EXISTS session_turns;",
+    ).is_ok(),
+    "forget_counts",
+  )
+}
+
+fn tc_turns(ls : readops_views::Lists, key : String) -> Int64 {
+  match ls.stats.get(key) {
+    Some(row) => int_column(row, "turns")
+    None => -1L
+  }
+}
+
+fn tc_finish(db : sql_db::Db, session : String) -> Unit {
+  let mut scan : Option[builders_requested::TurnScan] = None
+  let mut tok_seq = 0
+  let make_tok = fn() -> String {
+    tok_seq = tok_seq + 1
+    "tok-" + tok_seq.to_string()
+  }
+  let may = fn() -> Bool { true }
+  let mut done = false
+  for _ in 0..<40 {
+    if !done {
+      match builders_requested::turn_counts_step(db, session, scan, make_tok, may, limit=64) {
+        Ok((d, next_scan)) => {
+          done = d
+          scan = next_scan
+        }
+        Err(_) => panic("turn_counts_step failed for " + session)
+      }
+    }
+  }
+  debug_assert(done, "turn_counts_step did not finish for " + session)
+}
+
+test "parity(old-turn-count-startup): 5000-turn zero-visit migration, 64 vs 65 boundary, workspace isolation, stale-slice invalidation, and boundary stability" {
+  // 1. Installing turn counts on a 5000-turn old station does not scan turns.
+  let db0 = bp_open_db()
+  debug_assert(
+    db0.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 0..<5000 {
+        let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES(?1,?2,'user',?3)", [base_codec::json_str("turn-" + n.to_string()), base_codec::json_str("session-" + (n % 5).to_string()), base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 5000 turns",
+  )
+  tc_forget_counts(db0)
+  let mut scanned_turns = false
+  db0.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if sql.contains("COUNT(*)") && sql.contains("FROM turns") { scanned_turns = true }
+  }))
+  debug_assert(station_store::init_schema(db0, 1).is_ok(), "re-init schema installs lazy turn counts")
+  db0.set_query_observer(None)
+  debug_assert(!scanned_turns, "installing turn counts must not scan 5000 old turns")
+  let _ = db0.close()
+
+  // 2. Short old sessions answer without writing; 64 vs 65 direct count boundary; workspace isolation.
+  let db = bp_open_db()
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.exec(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES" +
+        "('long','ember','thread','claude','cc','/w','long',1,1,'elsewhere')," +
+        "('short','ember','thread','claude','cc','/w','short',1,1,'mine')," +
+        "('other','ember','thread','claude','cc','/w','other',1,1,'mine');",
+      )?
+      for n in 0..<150 {
+        let _ = t.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'long','input',1)", [base_codec::json_int(n - 75), base_codec::json_str("old-" + n.to_string())])?
+      }
+      for n in 0..<5 {
+        let _ = t.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'short','input',?3)", [base_codec::json_int(n + 200), base_codec::json_str("short-" + n.to_string()), base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed fixture",
+  )
+  tc_forget_counts(db)
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "add_session_turns")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "install_session_binding_index")
+  debug_assert(station_store::install_session_counts(db).is_ok(), "install_session_counts")
+
+  // Workspace "mine" lists short (5) and other (0) without failing on elsewhere's long session!
+  let mine_lists = match readops_views::lists_of(db, ["short", "other"]) {
+    Ok(ls) => ls
+    Err(e) => panic("mine lists_of failed: " + readops_core::read_error_message(e))
+  }
+  debug_assert(tc_turns(mine_lists, "short") == 5L && tc_turns(mine_lists, "other") == 0L, "short=5, other=0")
+  let st_rows = match db.first("SELECT COUNT(*) AS n FROM session_turns", []) { Ok(Some(r)) => int_column(r, "n"); _ => -1L }
+  debug_assert(st_rows == 0L, "short old sessions do not write session_turns")
+
+  // Long session returns 503 turn count pending until prepared.
+  match readops_views::lists_of(db, ["long"]) {
+    Err(readops_core::ReadError::Refused(503, msg)) => debug_assert(msg.starts_with(readops_views::TURN_COUNT_PENDING), "503 pending: " + msg)
+    _ => panic("expected 503 turn count pending for long")
+  }
+
+  // 64 vs 65 direct count boundary on short.
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 5..<64 {
+        let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES(?1,'short','input',?2)", [base_codec::json_str("short-" + n.to_string()), base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "fill short to 64",
+  )
+  let s64 = match readops_views::lists_of(db, ["short"]) { Ok(ls) => ls; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(tc_turns(s64, "short") == 64L, "64 answers directly")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES('short-64','short','input',64)", []).is_ok(), "65th turn")
+  match readops_views::lists_of(db, ["short"]) {
+    Err(readops_core::ReadError::Refused(503, _)) => ()
+    _ => panic("65 turns must return 503 pending")
+  }
+  tc_finish(db, "short")
+  let s65 = match readops_views::lists_of(db, ["short"]) { Ok(ls) => ls; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(tc_turns(s65, "short") == 65L, "prepared short == 65")
+  let _ = db.close()
+
+  // 3. Stale-slice invalidation on concurrent connection + new turns past boundary preserve token.
+  let sep = peer_path_sep()
+  let dir = nodepath::join(sep, [station_sys::tmpdir(), "otc-stale-" + clock_monotonic_us().to_string()])
+  debug_assert(station_sys::mkdir_p(dir), "mkdir stale")
+  let path = nodepath::join(sep, [dir, "stillfail.db"])
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let other = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db1, 1).is_ok(), "init db1")
+  debug_assert(
+    db1.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('long','ember','thread','claude','cc','/w','long',1,1),('other','ember','thread','claude','cc','/w','other',1,1);")?
+      for n in 0..<150 {
+        let _ = t.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'long','input',1)", [base_codec::json_int(n - 75), base_codec::json_str("old-" + n.to_string())])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed stale",
+  )
+  tc_forget_counts(db1)
+  debug_assert(station_store::init_schema(db1, 1).is_ok(), "add_session_turns stale")
+  debug_assert(station_store::install_session_binding_index(db1).is_ok(), "install_session_binding_index stale")
+  debug_assert(station_store::install_session_counts(db1).is_ok(), "install_session_counts stale")
+  let mut seq = 0
+  let mk = fn() -> String { seq = seq + 1; "tk-" + seq.to_string() }
+  let may = fn() -> Bool { true }
+  let (_, scan1) = match builders_requested::turn_counts_step(db1, "long", None, mk, may, limit=64) { Ok(v) => v; Err(_) => panic("step1") }
+  let (_, scan2) = match builders_requested::turn_counts_step(db1, "long", scan1, mk, may, limit=64) { Ok(v) => v; Err(_) => panic("step2") }
+  debug_assert(scan2.is_some(), "scan2 active")
+  debug_assert(other.exec("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(-1000,'late-old','long','input',0); DELETE FROM turns WHERE id='old-80';").is_ok(), "concurrent mutation")
+  let (d_stale, scan_stale) = match builders_requested::turn_counts_step(db1, "long", scan2, mk, may, limit=64) { Ok(v) => v; Err(_) => panic("stale step") }
+  debug_assert(!d_stale && scan_stale.is_none(), "concurrent mutation resets stale scan to None")
+  tc_finish(db1, "long")
+  let l150 = match readops_views::lists_of(db1, ["long"]) { Ok(ls) => ls; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(tc_turns(l150, "long") == 150L, "recovered exact 150")
+  // Moving a turn between sessions via another connection invalidates long and keeps other exact.
+  debug_assert(other.exec("UPDATE turns SET session_key='other' WHERE id='old-1'").is_ok(), "move turn")
+  match readops_views::lists_of(db1, ["long"]) {
+    Err(readops_core::ReadError::Refused(503, _)) => ()
+    _ => panic("moving turn out of long invalidates its count")
+  }
+  let o1 = match readops_views::lists_of(db1, ["other"]) { Ok(ls) => ls; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(tc_turns(o1, "other") == 1L, "other now has 1 turn")
+  tc_finish(db1, "long")
+  let l149 = match readops_views::lists_of(db1, ["long"]) { Ok(ls) => ls; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(tc_turns(l149, "long") == 149L, "re-prepared long == 149")
+  let _ = other.close()
+  let _ = db1.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(messages-page-legacy-letters): legacy_said + missing entries_letters matrix, 64-bit key preservation, and dual-connection snapshot" {
+  let max_before = readops_core::as_integer(base_codec::json_str(readops_core::I64_MAX_STR))
+  for legacy in [false, true] {
+    for missing in [false, true] {
+      for size in [80, 800] {
+        let db = bp_open_db()
+        debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','m',1)").is_ok(), "thread")
+        debug_assert(
+          db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+            let _ = t.run("INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES(1,1,'message',NULL,'agent','worker','kept',1)", [])?
+            let lval = if missing { base_codec::json_null() } else { base_codec::json_str("old-letter") }
+            for n in 2..<(size + 2) {
+              let _ = t.run("INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','worker','other',?1)", [base_codec::json_int(n), lval])?
+            }
+            Ok(())
+          }).is_ok(),
+          "seed matrix",
+        )
+        if legacy {
+          lp_install_legacy_said(db)
+          debug_assert(db.exec("DROP INDEX entries_said").is_ok(), "drop entries_said")
+          let mut ready = false
+          for _ in 0..<40 {
+            if !ready {
+              match builders_legacy::said_step(db) { Ok(d) => ready = d; Err(_) => panic("said_step") }
+            }
+          }
+          debug_assert(ready, "said_step ready")
+        }
+        if missing {
+          debug_assert(db.exec("DROP INDEX entries_letters").is_ok(), "drop entries_letters")
+        }
+        match readops_core::messages_before(db, base_codec::json_int(1), max_before, Some(base_codec::json_int(1))) {
+          Err(readops_core::ReadError::Refused(503, msg)) => debug_assert(msg.contains("page letter lookup pending"), "503 pending: " + msg)
+          _ => panic("expected 503 page letter lookup pending")
+        }
+        let letters = builders_stateful::Letters::new(db)
+        let mut done = false
+        for _ in 0..<40 {
+          if !done {
+            match letters.step(1L, limit=64) { Ok(d) => done = d; Err(_) => panic("Letters::step") }
+          }
+        }
+        debug_assert(done, "Letters::step converged")
+        let got = match readops_core::messages_before(db, base_codec::json_int(1), max_before, Some(base_codec::json_int(1))) {
+          Ok(v) => v
+          Err(e) => panic("messages_before after prep failed: " + readops_core::read_error_message(e))
+        }
+        debug_assert(pn_texts(got) == ["kept"], "prepared page returns kept")
+        let _ = db.close()
+      }
+    }
+  }
+
+  // 64-bit key preservation (9007199254740993) for missing=false and missing=true.
+  for missing in [false, true] {
+    let db = bp_open_db()
+    debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','k64',1)").is_ok(), "thread")
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES(1,1,'message',NULL,'agent','worker','kept',1)", [])?
+        let lval = if missing { base_codec::json_null() } else { base_codec::json_str("letter") }
+        for n in 2..<82 {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','worker','other',?1)", [base_codec::json_int(n), lval])?
+        }
+        let _ = t.run("INSERT INTO entries(thread,n,kind,letter,author_kind,author,at) VALUES(1,9007199254740993,'edit',?1,'agent','worker',1)", [lval])?
+        Ok(())
+      }).is_ok(),
+      "seed 64-bit",
+    )
+    if missing { debug_assert(db.exec("DROP INDEX entries_letters").is_ok(), "drop") }
+    debug_assert(readops_core::messages_before(db, base_codec::json_int(1), max_before, Some(base_codec::json_int(1))).is_err(), "64-bit pending")
+    let letters = builders_stateful::Letters::new(db)
+    let mut done = false
+    for _ in 0..<20 {
+      if !done {
+        match letters.step(1L, limit=64) { Ok(d) => done = d; Err(_) => panic("step 64") }
+      }
+    }
+    let got = match readops_core::messages_before(db, base_codec::json_int(1), max_before, Some(base_codec::json_int(1))) { Ok(v) => v; Err(_) => panic("after 64") }
+    debug_assert(pn_texts(got) == ["kept"], "64-bit kept")
+    let _ = db.close()
+  }
+}
+
+test "parity(notice-last-bounded): 80 vs 800 vm_steps boundedness, time-only v1 guard upgrade, and empty guard" {
+  // 1. 80 vs 800 edits vm_steps invariance on pending refusal.
+  for scenario in ["non-message-letters", "missing-letter-index"] {
+    let vms : Array[Int] = []
+    for size in [80, 800] {
+      let db = bp_open_db()
+      debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','nlb',1)").is_ok(), "thread")
+      debug_assert(
+        db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,ts,at,letter) VALUES(1,1,'message',NULL,'agent','worker','message','t1',1,NULL)", [])?
+          let lval = if scenario == "non-message-letters" { base_codec::json_str("{}") } else { base_codec::json_null() }
+          for n in 2..<(size + 2) {
+            let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,ts,at,letter) VALUES(1,?1,'edit',1,'agent','worker',?2,?3,?1,?4)", [base_codec::json_int(n), base_codec::json_str("edit-" + n.to_string()), base_codec::json_str("t" + n.to_string()), lval])?
+          }
+          Ok(())
+        }).is_ok(),
+        "seed nlb",
+      )
+      if scenario == "missing-letter-index" {
+        debug_assert(db.exec("DROP INDEX entries_letters").is_ok(), "drop entries_letters")
+      }
+      let mut vm_total = 0
+      db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { vm_total = vm_total + vm }))
+      let refused = readops_chats::last_message(db, base_codec::json_int(1))
+      db.set_query_observer(None)
+      debug_assert(refused.is_err(), "expected 503 pending for " + scenario)
+      debug_assert(vm_total > 0, "non-zero vm_steps")
+      vms.push(vm_total)
+      let arch = builders_stateful::Archive::new(db)
+      let mut done = false
+      for _ in 0..<40 {
+        if !done {
+          match arch.step(1L, limit=64) { Ok(d) => done = d; Err(_) => panic("Archive::step") }
+        }
+      }
+      let got = match readops_chats::last_message(db, base_codec::json_int(1)) { Ok(v) => v; Err(_) => panic("after Archive::step") }
+      debug_assert(field(got, "text") == "edit-" + (size + 1).to_string(), "exact latest edit")
+      let _ = db.close()
+    }
+    debug_assert(vms[1] <= vms[0] + 256, scenario + " vm_steps bounded across 80 vs 800: " + vms[0].to_string() + " -> " + vms[1].to_string())
+  }
+
+  // 2. Time-only v1 guard (before_n=NULL) upgrades cleanly to include message key.
+  let dbv1 = bp_open_db()
+  debug_assert(dbv1.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','v1',1)").is_ok(), "thread")
+  debug_assert(
+    dbv1.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','worker','hello',1)", [])?
+      for n in 2..<90 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',1,'agent','worker','updated',?1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed v1",
+  )
+  debug_assert(dbv1.exec("DROP INDEX entries_letters").is_ok(), "drop")
+  let a1 = builders_stateful::Archive::new(dbv1)
+  let mut done1 = false
+  for _ in 0..<20 { if !done1 { match a1.step(1L, limit=64) { Ok(d) => done1 = d; Err(_) => panic("a1") } } }
+  debug_assert(dbv1.run("UPDATE archive_last_guard SET before_n=NULL WHERE thread=1", []).is_ok(), "simulate v1 time-only guard")
+  debug_assert(readops_chats::last_message(dbv1, base_codec::json_int(1)).is_err(), "v1 guard requires key upgrade")
+  let mut done2 = false
+  for _ in 0..<20 { if !done2 { match a1.step(1L, limit=64) { Ok(d) => done2 = d; Err(_) => panic("a2") } } }
+  let got_v1 = match readops_chats::last_message(dbv1, base_codec::json_int(1)) { Ok(v) => v; Err(_) => panic("after v1 upgrade") }
+  debug_assert(field(got_v1, "text") == "updated", "v1 upgraded guard returns updated")
+  let _ = dbv1.close()
+
+  // 3. Completed empty guard (100 edits, 0 messages) -> last_message returns Null.
+  let dbe = bp_open_db()
+  debug_assert(dbe.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','empty',1)").is_ok(), "thread")
+  debug_assert(
+    dbe.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<101 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,?1,'edit','agent','worker',?1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed empty",
+  )
+  let ae = builders_stateful::Archive::new(dbe)
+  let mut de = false
+  for _ in 0..<20 { if !de { match ae.step(1L, limit=64) { Ok(d) => de = d; Err(_) => panic("ae") } } }
+  match readops_chats::last_message(dbe, base_codec::json_int(1)) {
+    Ok(Null) => ()
+    _ => panic("empty guard must return Null")
+  }
+  let _ = dbe.close()
+}

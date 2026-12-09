@@ -126,6 +126,12 @@ export const SAID_PENDING = "sidebar said state pending: ";
 export const LEGACY_SAID_PENDING = "legacy said lookup pending";
 
 export const PAGE_LETTER_PENDING = "page letter lookup pending: ";
+/// A read of chats whose messages are in their cloud archive (threads.cloud_evicted_at): the threads, as JSON, brought
+/// back before it is read again (replica/cloud-archive.ts). The Pion reader's `readops_core::CLOUD_CHAT_PENDING`.
+export const CLOUD_CHAT_PENDING = "cloud archived chat pending: ";
+/// A read of sessions' histories whose transcripts are in their cloud archive (sessions.cloud_evicted_at): the session
+/// keys, as JSON. The Pion reader's `readops_core::CLOUD_TRANSCRIPTS_PENDING`.
+export const CLOUD_TRANSCRIPTS_PENDING = "cloud archived transcripts pending: ";
 
 /// The pending post's number for chat history. Its merged text is not needed to mark a card as pending.
 export function pendingCardNumber(s: Store, thread: number): number | null {

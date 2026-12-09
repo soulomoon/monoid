@@ -9,7 +9,7 @@ pub const MAX_ATTACHMENTS: usize = 256;
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 const DOMAIN: &[u8] = b"mesh-leaf-attachment/v1\0";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub scope: Scope,
     pub policy: [u8; 32],
@@ -37,15 +37,41 @@ impl Attachment {
     /// policy lane, and that its generation is current. A self-signature alone
     /// must never call this an admitted workspace attachment.
     pub fn verify_signature(&self) -> Result<(), &'static str> {
-        self.issuer.verify(self.scope,1)?;
-        self.leaf.verify(self.scope,1)?;
+        self.verify_signature_with_known(|_| false)
+    }
+    pub(crate) fn verify_signature_with_known(
+        &self,
+        binding_verified: impl Fn(&Binding) -> bool,
+    ) -> Result<(), &'static str> {
+        if binding_verified(&self.issuer) {
+            if self.issuer.scope != self.scope || self.issuer.generation == 0
+                || self.issuer.generation > MAX_SAFE || self.issuer.neighbor == self.issuer.endpoint
+            {
+                return Err("invalid leaf issuer binding");
+            }
+        } else {
+            self.issuer.verify(self.scope, 1)?;
+        }
+        if binding_verified(&self.leaf) {
+            if self.leaf.scope != self.scope || self.leaf.generation == 0
+                || self.leaf.generation > MAX_SAFE || self.leaf.neighbor == self.leaf.endpoint
+            {
+                return Err("invalid leaf binding");
+            }
+        } else {
+            self.leaf.verify(self.scope, 1)?;
+        }
         if !self.issuer.transit || self.leaf.transit || self.issuer.policy != self.policy || self.leaf.policy != self.policy
             || self.issuer.endpoint == self.leaf.endpoint || self.target == self.leaf.endpoint
             || self.id == [0;32] || self.expires_unix_ms > MAX_SAFE {
             return Err("invalid leaf attachment identity");
         }
-        PublicKey::from_bytes(&self.issuer.endpoint).map_err(|_|"invalid leaf issuer")?
-            .verify(&self.message(),&self.signature).map_err(|_|"invalid leaf attachment signature")
+        let issuer = PublicKey::from_bytes(&self.issuer.endpoint).map_err(|_| "invalid leaf issuer")?;
+        #[cfg(test)]
+        crate::identity::note_verify_call();
+        issuer
+            .verify(&self.message(), &self.signature)
+            .map_err(|_| "invalid leaf attachment signature")
     }
     pub fn live(&self, now_unix_ms: u64) -> Result<(), &'static str> {
         if self.expires_unix_ms <= now_unix_ms {
@@ -53,13 +79,16 @@ impl Attachment {
         }
         Ok(())
     }
-    pub fn issued_by(&self, station: &Binding, scope: Scope, policy: [u8;32], now_unix_ms: u64) -> Result<(), &'static str> {
-        self.verify_signature()?;
+    pub(crate) fn check_issuer(&self, station: &Binding, scope: Scope, policy: [u8;32], now_unix_ms: u64) -> Result<(), &'static str> {
         self.live(now_unix_ms)?;
         if self.scope != scope || self.policy != policy || self.issuer.endpoint != station.endpoint
             || self.issuer.neighbor != station.neighbor || self.issuer.generation != station.generation
             || self.issuer.policy != station.policy || !station.transit { return Err("leaf issuer is not admitted in this policy lane"); }
         Ok(())
+    }
+    pub fn issued_by(&self, station: &Binding, scope: Scope, policy: [u8;32], now_unix_ms: u64) -> Result<(), &'static str> {
+        self.verify_signature()?;
+        self.check_issuer(station, scope, policy, now_unix_ms)
     }
     /// Discovery carries a prefix plus target. The first hop of a leaf must be
     /// its issuing station; the complete route must retain that adjacency.

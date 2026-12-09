@@ -1,0 +1,281 @@
+// Node parity: `station/src/api/status.ts` (`WaitingTracker`).
+// Incremental O(1) cache of `WAITING_FOR_PEOPLE_SQL` for the local status socket:
+// seeds once on first read, then refreshes only sessions that changed via `WAITING_FOR_PERSON_OF_SQL` PK seeks,
+// re-seeding only when a truncated top-`limit` set shrinks below `limit`, loses more known slots than it gained
+// strictly above the truncation floor, or accumulates more than `WAITING_DIRTY_CAP` unread dirty keys.
+
+import "json"
+import "sqlite_ffi"
+import "station_store"
+
+let WAITING_DIRTY_CAP : Int = 64
+
+struct WaitingRow {
+  key : String
+  title : json::JsonValue
+  need : json::JsonValue
+  ended_at : Int64
+}
+
+struct WaitingTracker {
+  mut known : Option[Map[String, WaitingRow]]
+  mut truncated : Bool
+  mut floor_ended_at : Int64
+  mut last_since : Int64
+  mut last_limit : Int
+  dirty : Map[String, Bool]
+  removed : Map[String, Bool]
+}
+
+fn WaitingTracker::new() -> WaitingTracker {
+  WaitingTracker::{
+    known: None,
+    truncated: false,
+    floor_ended_at: 0L,
+    last_since: 0L,
+    last_limit: 0,
+    dirty: Map::new(),
+    removed: Map::new(),
+  }
+}
+
+fn WaitingTracker::reset(self : WaitingTracker) -> Unit {
+  self.known = None
+  self.truncated = false
+  self.floor_ended_at = 0L
+  self.dirty.clear()
+  self.removed.clear()
+}
+
+fn WaitingTracker::note_session(self : WaitingTracker, key : String) -> Unit {
+  if self.known is None {
+    return
+  }
+  let _ = self.removed.remove(key)
+  self.dirty.set(key, true)
+  if self.dirty.length() > WAITING_DIRTY_CAP {
+    self.reset()
+  }
+}
+
+fn WaitingTracker::note_session_removed(self : WaitingTracker, key : String) -> Unit {
+  match self.known {
+    None => ()
+    Some(known) => {
+      let _ = self.dirty.remove(key)
+      if known.contains(key) {
+        self.removed.set(key, true)
+      }
+    }
+  }
+}
+
+fn WaitingTracker::apply_changes(
+  self : WaitingTracker,
+  reset : Bool,
+  dirty : Array[String],
+  removed : Array[String],
+) -> Unit {
+  if reset {
+    self.reset()
+    return
+  }
+  for k in removed {
+    self.note_session_removed(k)
+  }
+  for k in dirty {
+    self.note_session(k)
+  }
+}
+
+fn query_waiting_all(db : sqlite_ffi::Db, since_ms : Int64, limit : Int) -> Array[WaitingRow] {
+  let out : Array[WaitingRow] = []
+  match db.prepare(station_store::WAITING_FOR_PEOPLE_SQL) {
+    Ok(s) => {
+      let _ = s.bind_int64(1, since_ms)
+      let _ = s.bind_int64(2, limit.to_int64())
+      while s.step() == sqlite_ffi::SQLITE_ROW {
+        let k = s.column_text(0)
+        let title = if s.column_type(1) == sqlite_ffi::COL_NULL {
+          json::JsonValue::JNull
+        } else {
+          json::JsonValue::JStr(s.column_text(1))
+        }
+        let need = if s.column_type(2) == sqlite_ffi::COL_NULL {
+          json::JsonValue::JNull
+        } else {
+          json::JsonValue::JStr(s.column_text(2))
+        }
+        let ended_at = s.column_int64(3)
+        out.push(WaitingRow::{ key: k, title, need, ended_at })
+      }
+      let _ = s.finalize()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+fn query_waiting_one(db : sqlite_ffi::Db, key : String, since_ms : Int64) -> Option[WaitingRow] {
+  match db.prepare(station_store::WAITING_FOR_PERSON_OF_SQL) {
+    Ok(s) => {
+      let _ = s.bind_text(1, key)
+      let _ = s.bind_int64(2, since_ms)
+      let res = if s.step() == sqlite_ffi::SQLITE_ROW {
+        let k = s.column_text(0)
+        let title = if s.column_type(1) == sqlite_ffi::COL_NULL {
+          json::JsonValue::JNull
+        } else {
+          json::JsonValue::JStr(s.column_text(1))
+        }
+        let need = if s.column_type(2) == sqlite_ffi::COL_NULL {
+          json::JsonValue::JNull
+        } else {
+          json::JsonValue::JStr(s.column_text(2))
+        }
+        let ended_at = s.column_int64(3)
+        Some(WaitingRow::{ key: k, title, need, ended_at })
+      } else {
+        None
+      }
+      let _ = s.finalize()
+      res
+    }
+    Err(_) => None
+  }
+}
+
+fn sort_waiting_desc(rows : Array[WaitingRow]) -> Unit {
+  let n = rows.length()
+  for i in 1..<n {
+    let cur = rows[i]
+    let mut j = i - 1
+    while j >= 0 && rows[j].ended_at < cur.ended_at {
+      rows[j + 1] = rows[j]
+      j = j - 1
+    }
+    rows[j + 1] = cur
+  }
+}
+
+fn WaitingTracker::read_with(
+  self : WaitingTracker,
+  all_fn : (Int64, Int) -> Array[WaitingRow],
+  one_fn : (String, Int64) -> Option[WaitingRow],
+  since_ms : Int64,
+  limit : Int,
+) -> Array[WaitingRow] {
+  if limit <= 0 {
+    return all_fn(since_ms, limit)
+  }
+  if self.known is Some(_) && (since_ms < self.last_since || (limit > self.last_limit && self.truncated)) {
+    self.reset()
+  }
+  match self.known {
+    None => {
+      let rows = all_fn(since_ms, limit + 1)
+      self.truncated = rows.length() > limit
+      let kept : Array[WaitingRow] = []
+      let map : Map[String, WaitingRow] = Map::new()
+      let take = if rows.length() < limit { rows.length() } else { limit }
+      for i in 0..<take {
+        let r = rows[i]
+        kept.push(r)
+        map.set(r.key, r)
+      }
+      self.known = Some(map)
+      self.floor_ended_at = if self.truncated && kept.length() > 0 { kept[kept.length() - 1].ended_at } else { 0L }
+      self.last_since = since_ms
+      self.last_limit = limit
+      self.dirty.clear()
+      self.removed.clear()
+      kept
+    }
+    Some(known) => {
+      let floor = self.floor_ended_at
+      let mut lost = 0
+      let mut gained_above_floor = 0
+
+      for k in self.removed.keys() {
+        if known.contains(k) {
+          let _ = known.remove(k)
+          lost = lost + 1
+        }
+      }
+      self.removed.clear()
+
+      for k in self.dirty.keys() {
+        let prev = known.get(k)
+        match one_fn(k, since_ms) {
+          Some(row) => {
+            match prev {
+              None => if row.ended_at > floor { gained_above_floor = gained_above_floor + 1 }
+              Some(p) => if row.ended_at < p.ended_at { lost = lost + 1 }
+            }
+            known.set(k, row)
+          }
+          None => {
+            if prev is Some(_) {
+              let _ = known.remove(k)
+              lost = lost + 1
+            }
+          }
+        }
+      }
+      self.dirty.clear()
+
+      let expired : Array[String] = []
+      for k in known.keys() {
+        if known[k].ended_at < since_ms {
+          expired.push(k)
+        }
+      }
+      for k in expired {
+        let _ = known.remove(k)
+        lost = lost + 1
+      }
+
+      if self.truncated && (known.length() < limit || lost > gained_above_floor) {
+        self.reset()
+        return self.read_with(all_fn, one_fn, since_ms, limit)
+      }
+
+      let sorted : Array[WaitingRow] = []
+      for k in known.keys() {
+        sorted.push(known[k])
+      }
+      sort_waiting_desc(sorted)
+
+      if sorted.length() > limit {
+        let kept : Array[WaitingRow] = []
+        let next_map : Map[String, WaitingRow] = Map::new()
+        for i in 0..<limit {
+          let r = sorted[i]
+          kept.push(r)
+          next_map.set(r.key, r)
+        }
+        self.known = Some(next_map)
+        self.truncated = true
+        self.floor_ended_at = kept[kept.length() - 1].ended_at
+        self.last_since = since_ms
+        self.last_limit = limit
+        return kept
+      }
+      if self.truncated && sorted.length() == limit && sorted.length() > 0 {
+        self.floor_ended_at = sorted[sorted.length() - 1].ended_at
+      }
+      self.last_since = since_ms
+      self.last_limit = limit
+      sorted
+    }
+  }
+}
+
+fn WaitingTracker::read(self : WaitingTracker, db : sqlite_ffi::Db, since_ms : Int64, limit : Int) -> Array[WaitingRow] {
+  self.read_with(
+    fn(s : Int64, lim : Int) -> Array[WaitingRow] { query_waiting_all(db, s, lim) },
+    fn(k : String, s : Int64) -> Option[WaitingRow] { query_waiting_one(db, k, s) },
+    since_ms,
+    limit,
+  )
+}

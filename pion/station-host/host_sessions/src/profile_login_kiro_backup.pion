@@ -1,0 +1,439 @@
+import "base_codec"
+import "host_upkeep"
+import "station_common"
+import "station_drivers"
+import "station_jobs"
+import "station_sys"
+
+// Kiro `.before-sign-in` fail-closed credential backup/restore, per-directory generation-ordered
+// finalize queue, Kiro menu/link parsers, macOS Kiro auth-home isolation, and Claude `--claudeai --email`
+// / ANSI OSC stripping helpers (`station/src/accounts/login.ts`).
+
+let KIRO_SIGN_IN_FILES : Array[String] = ["data.sqlite3", "data.sqlite3-wal", "data.sqlite3-shm"]
+
+struct KiroPendingFinalize {
+  gen : Int64
+  succeeded : Bool
+  created_mac_home : String
+}
+
+struct KiroDirBook {
+  active : Map[String, Int]
+  gen : Map[String, Int64]
+  pending : Map[String, KiroPendingFinalize]
+}
+
+// Serializes `.before-sign-in` mutations, active-login refcounts, and deferred async finalizers per Kiro
+// data dir so a late `FinalizeKiroAside` worker can NEVER unlink/overwrite a newer login's `data.sqlite3`.
+let KIRO_DIR_STATE : Mutex[KiroDirBook] = Mutex::new(KiroDirBook::{ active: Map::new(), gen: Map::new(), pending: Map::new() })
+
+fn kiro_dec_active_locked(book : KiroDirBook, data_dir : String) -> Unit {
+  let n = book.active.get(data_dir).unwrap_or(0) - 1
+  if n <= 0 { let _ = book.active.remove(data_dir) } else { book.active.set(data_dir, n) }
+}
+
+fn kiro_mark_active(data_dir : String) -> Unit {
+  let book = KIRO_DIR_STATE.lock()
+  book.active.set(data_dir, book.active.get(data_dir).unwrap_or(0) + 1)
+  KIRO_DIR_STATE.unlock()
+}
+
+fn kiro_unmark_active(data_dir : String) -> Unit {
+  let book = KIRO_DIR_STATE.lock()
+  kiro_dec_active_locked(book, data_dir)
+  KIRO_DIR_STATE.unlock()
+}
+
+fn kiro_is_active(data_dir : String) -> Bool {
+  let book = KIRO_DIR_STATE.lock()
+  let active = book.active.get(data_dir).unwrap_or(0) > 0 || book.pending.contains(data_dir)
+  KIRO_DIR_STATE.unlock()
+  active
+}
+
+fn kiro_finish_aside_inner(data_dir : String, succeeded : Bool, created_mac_home : String) -> Result[Unit, String] {
+  let res = kiro_finish_aside(data_dir, succeeded)
+  if created_mac_home != "" {
+    let has_db = match kiro_path_exists_strict(data_dir + "/" + KIRO_SIGN_IN_FILES[0]) { Ok(v) => v; Err(_) => true }
+    let has_held = match kiro_path_exists_strict(data_dir + "/" + kiro_aside_name(KIRO_SIGN_IN_FILES[0])) { Ok(v) => v; Err(_) => true }
+    if !has_db && !has_held {
+      let _ = (station_jobs::sys_fs().remove_dir_all)(created_mac_home)
+    }
+  }
+  res
+}
+
+// Drains any pending deferred finalize for `data_dir` synchronously (invalidating its generation so a late
+// worker becomes a no-op), increments active count BEFORE backing up existing Kiro DB files, and returns
+// the monotonic generation for this login attempt.
+fn kiro_begin_aside(data_dir : String) -> Result[Int64, String] {
+  let book = KIRO_DIR_STATE.lock()
+  match book.pending.get(data_dir) {
+    Some(pend) => {
+      let _ = book.pending.remove(data_dir)
+      let _ = kiro_finish_aside_inner(data_dir, pend.succeeded, pend.created_mac_home)
+      kiro_dec_active_locked(book, data_dir)
+    }
+    None => ()
+  }
+  let next_gen = book.gen.get(data_dir).unwrap_or(0L) + 1L
+  book.gen.set(data_dir, next_gen)
+  book.active.set(data_dir, book.active.get(data_dir).unwrap_or(0) + 1)
+  let res = kiro_set_aside(data_dir)
+  if res.is_err() { kiro_dec_active_locked(book, data_dir) }
+  KIRO_DIR_STATE.unlock()
+  match res { Ok(_) => Ok(next_gen); Err(e) => Err(e) }
+}
+
+// Registers an off-actor deferred finalize for `(data_dir, gen)`. Keeps `active` held until either the
+// worker runs `kiro_run_scheduled_finalize` or a newer `kiro_begin_aside` drains it synchronously.
+fn kiro_schedule_finalize(data_dir : String, gen : Int64, succeeded : Bool, created_mac_home : String) -> Bool {
+  let book = KIRO_DIR_STATE.lock()
+  let ok = if gen > 0L && book.gen.get(data_dir).unwrap_or(0L) == gen {
+    book.pending.set(data_dir, KiroPendingFinalize::{ gen: gen, succeeded: succeeded, created_mac_home: created_mac_home })
+    true
+  } else {
+    false
+  }
+  KIRO_DIR_STATE.unlock()
+  ok
+}
+
+fn kiro_is_pending_gen(data_dir : String, gen : Int64) -> Bool {
+  let book = KIRO_DIR_STATE.lock()
+  let still = match book.pending.get(data_dir) { Some(p) => p.gen == gen; None => false }
+  KIRO_DIR_STATE.unlock()
+  still
+}
+
+// Executes a deferred finalize ONLY if `(data_dir, gen)` is still the active pending finalize; returns
+// `false` (no-op) when a newer `kiro_begin_aside` already drained and superseded it.
+fn kiro_run_scheduled_finalize(data_dir : String, gen : Int64) -> Bool {
+  let book = KIRO_DIR_STATE.lock()
+  let ran = match book.pending.get(data_dir) {
+    Some(pend) if pend.gen == gen => {
+      let _ = book.pending.remove(data_dir)
+      let _ = kiro_finish_aside_inner(data_dir, pend.succeeded, pend.created_mac_home)
+      kiro_dec_active_locked(book, data_dir)
+      true
+    }
+    _ => false
+  }
+  KIRO_DIR_STATE.unlock()
+  ran
+}
+
+// Finalizes `.before-sign-in` synchronously and decrements active count under lock (no-op if superseded).
+fn kiro_finish_aside_and_unmark(data_dir : String, gen : Int64, succeeded : Bool, created_mac_home~ : String = "") -> Result[Unit, String] {
+  let book = KIRO_DIR_STATE.lock()
+  if gen > 0L && book.gen.get(data_dir).unwrap_or(0L) != gen {
+    KIRO_DIR_STATE.unlock()
+    return Ok(())
+  }
+  match book.pending.get(data_dir) {
+    Some(pend) if pend.gen == gen => { let _ = book.pending.remove(data_dir) }
+    _ => ()
+  }
+  let res = kiro_finish_aside_inner(data_dir, succeeded, created_mac_home)
+  kiro_dec_active_locked(book, data_dir)
+  KIRO_DIR_STATE.unlock()
+  res
+}
+
+// Restores a stranded Kiro `.before-sign-in` backup unless a Kiro sign-in (or pending finalize) for `home`
+// is currently active. Holds `KIRO_DIR_STATE` across the check and restore.
+fn kiro_restore_if_idle(home : String) -> Result[Unit, String] {
+  let data_dir = kiro_data_dir(home)
+  let book = KIRO_DIR_STATE.lock()
+  if book.active.get(data_dir).unwrap_or(0) > 0 || book.pending.contains(data_dir) {
+    KIRO_DIR_STATE.unlock()
+    return Ok(())
+  }
+  let res = kiro_put_back(data_dir)
+  KIRO_DIR_STATE.unlock()
+  res
+}
+
+// Prepares `<home>/kiro/mac-home` on macOS via `station_drivers::prepare_kiro_mac_auth_home_with`
+// so `kiro-cli login` never touches the user's global macOS Keychain/Application Support.
+// Returns `Ok(Some((auth_home, created_newly)))` on macOS, `Ok(None)` on other OSes.
+fn kiro_apply_mac_home(home : String, os_name : String) -> Result[Option[(String, Bool)], String] {
+  if !station_drivers::is_macos_os(os_name) { return Ok(None) }
+  let fs = kiro_mac_fs()
+  let afs = station_drivers::KiroMacAuthFs::{
+    mkdir_p: fs.mkdir_p,
+    readlink: fs.readlink,
+    is_symlink: fs.is_symlink,
+    is_dir: fs.is_dir,
+    exists: fs.lstat_exists,
+    unlink: fs.unlink,
+    remove_dir_all: fs.remove_dir_all,
+    rename: fs.rename,
+    symlink: fs.symlink,
+  }
+  let auth_home = station_drivers::kiro_mac_auth_home(home, "/")
+  let existed = station_sys::lstat_raw(auth_home).is_some()
+  if !station_drivers::prepare_kiro_mac_auth_home_with(afs, home, "/") {
+    return Err("failed to prepare Kiro macOS auth HOME: " + auth_home)
+  }
+  Ok(Some((auth_home, !existed)))
+}
+
+fn kiro_data_dir(home : String) -> String { home + "/kiro/data/kiro-cli" }
+fn kiro_aside_name(name : String) -> String { name + ".before-sign-in" }
+
+fn kiro_path_exists_strict(path : String) -> Result[Bool, String] {
+  match station_sys::lstat_raw_err(path) {
+    Ok(_) => Ok(true)
+    Err(-2) => Ok(false)
+    Err(code) => Err("cannot inspect " + path + " (errno " + code.to_string() + ")")
+  }
+}
+
+fn kiro_unlink_strict(path : String) -> Result[Unit, String] {
+  if !kiro_path_exists_strict(path)? { return Ok(()) }
+  if station_sys::unlink(path) { return Ok(()) }
+  if !kiro_path_exists_strict(path)? { return Ok(()) }
+  Err("cannot remove " + path)
+}
+
+fn kiro_rename_strict(src : String, dst : String) -> Result[Unit, String] {
+  if !kiro_path_exists_strict(src)? { return Ok(()) }
+  if station_sys::rename(src, dst) { return Ok(()) }
+  Err("cannot move " + src + " to " + dst)
+}
+
+// Puts a Kiro sign-in set aside back where it was, removing anything a failed/cancelled sign-in left.
+// Fails closed on any non-ENOENT filesystem error (`station/src/accounts/login.ts` `kiroPutBack`).
+fn kiro_put_back(data_dir : String) -> Result[Unit, String] {
+  let held = kiro_path_exists_strict(data_dir + "/" + kiro_aside_name(KIRO_SIGN_IN_FILES[0]))?
+  if !held { return Ok(()) }
+  for name in KIRO_SIGN_IN_FILES { kiro_unlink_strict(data_dir + "/" + name)? }
+  for name in KIRO_SIGN_IN_FILES { kiro_rename_strict(data_dir + "/" + kiro_aside_name(name), data_dir + "/" + name)? }
+  Ok(())
+}
+
+// Sets any existing Kiro sign-in aside under `.before-sign-in` before starting a new Kiro login.
+// Restores any stranded `.before-sign-in` backup first (`station/src/accounts/login.ts` `kiroSetAside`).
+fn kiro_set_aside(data_dir : String) -> Result[Unit, String] {
+  kiro_put_back(data_dir)?
+  for name in KIRO_SIGN_IN_FILES { kiro_rename_strict(data_dir + "/" + name, data_dir + "/" + kiro_aside_name(name))? }
+  Ok(())
+}
+
+// Removes the `.before-sign-in` backup after a new Kiro sign-in succeeds (`login.ts` `kiroDropAside`).
+fn kiro_drop_aside(data_dir : String) -> Result[Unit, String] {
+  for name in KIRO_SIGN_IN_FILES { kiro_unlink_strict(data_dir + "/" + kiro_aside_name(name))? }
+  Ok(())
+}
+
+fn kiro_finish_aside(data_dir : String, succeeded : Bool) -> Result[Unit, String] {
+  if succeeded && kiro_path_exists_strict(data_dir + "/" + KIRO_SIGN_IN_FILES[0])? {
+    kiro_drop_aside(data_dir)
+  } else {
+    kiro_put_back(data_dir)
+  }
+}
+
+fn kiro_access_method(access : String) -> Option[String] {
+  match access {
+    "kiro-builder-id" => Some("builder-id")
+    "kiro-google" => Some("google")
+    "kiro-github" => Some("github")
+    _ => None
+  }
+}
+
+fn kiro_method_down(method : String) -> Int {
+  match method { "google" => 1; "github" => 2; _ => 0 }
+}
+
+fn kiro_method_name(method : String) -> String {
+  match method { "google" => "Google"; "github" => "GitHub"; "builder-id" => "AWS Builder ID"; _ => "?" }
+}
+
+fn kiro_method_noted(home : String) -> String {
+  match station_sys::read_file_strict(home + "/kiro/account.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(j) => {
+        let m = field(j, "method")
+        if m == "google" || m == "github" || m == "builder-id" { m } else { "builder-id" }
+      }
+      Err(_) => "builder-id"
+    }
+    Err(_) => "builder-id"
+  }
+}
+
+fn kiro_note_account(home : String, email : String, method : String) -> Unit {
+  if email == "" && method == "" { return }
+  let dir = home + "/kiro"
+  let _ = station_sys::mkdir_p(dir)
+  let path = dir + "/account.json"
+  let fields : Array[(String, base_codec::Json)] = match station_sys::read_file_strict(path) {
+    Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(Obj(fs)) => fs; _ => [] }
+    Err(_) => []
+  }
+  if email != "" { base_codec::json_obj_set(fields, "email", base_codec::json_str(email)) }
+  if method != "" { base_codec::json_obj_set(fields, "method", base_codec::json_str(method)) }
+  let _ = host_upkeep::write_private(path, base_codec::json_stringify(base_codec::json_obj(fields)) + "\n")
+}
+
+// Which way `kiro-cli login` says it took (`Select login method · Use with Google`, `login.ts` `kiroChose`).
+fn kiro_chose(output : String) -> Option[String] {
+  let mut last : Option[String] = None
+  for raw_line in output.split("\n") {
+    let line = raw_line.replace("\r", "")
+    let idx = line.index_of("Select login method")
+    if idx < 0 { continue }
+    let rest = line.slice(idx, line.length())
+    let use_idx = rest.index_of("Use with ")
+    if use_idx < 0 { continue }
+    let tail = station_common::ascii_lower(rest.slice(use_idx + 9, rest.length()).trim())
+    if tail.contains("google") { last = Some("google") }
+    else if tail.contains("github") { last = Some("github") }
+    else if tail.contains("builder id") { last = Some("builder-id") }
+    else { last = Some("other") }
+  }
+  last
+}
+
+fn kiro_link_matches(method : String, url : String) -> Bool {
+  if !url.contains("device") { return false }
+  if method == "builder-id" { return url.contains("awsapps.com/") }
+  if !url.contains("kiro.dev/") { return false }
+  let lower = station_common::ascii_lower(url)
+  let needle1 = "?login_provider=" + method
+  let needle2 = "&login_provider=" + method
+  let idx = if lower.index_of(needle1) >= 0 { lower.index_of(needle1) } else { lower.index_of(needle2) }
+  if idx < 0 { return false }
+  let end = idx + needle1.length()
+  if end >= lower.length() { return true }
+  let next = lower.code_unit_at(end)
+  next == 38 || next == 35
+}
+
+fn kiro_linked(output : String) -> Option[String] {
+  let ends_space = output.length() > 0 && output.code_unit_at(output.length() - 1) <= 32
+  let words : Array[String] = []
+  let mut cur = StringBuilder::new()
+  for i in 0..<output.length() {
+    let c = output.code_unit_at(i)
+    if c <= 32 {
+      let w = cur.to_string()
+      if w != "" { words.push(w) }
+      cur = StringBuilder::new()
+    } else {
+      cur.write_string(output.slice(i, i + 1))
+    }
+  }
+  let tail = cur.to_string()
+  if tail != "" && ends_space { words.push(tail) }
+  for w in words {
+    let at = w.index_of("https://")
+    if at < 0 { continue }
+    let u = w.slice(at, w.length())
+    if (u.contains("awsapps.com/") || u.contains("kiro.dev/")) && u.contains("device") {
+      if kiro_link_matches("builder-id", u) { return Some("builder-id") }
+      if kiro_link_matches("google", u) { return Some("google") }
+      if kiro_link_matches("github", u) { return Some("github") }
+      return Some("other")
+    }
+  }
+  None
+}
+
+fn find_kiro_auth_url(output : String, method : String) -> Option[String] {
+  let mut i = 0
+  while i < output.length() {
+    let rest = output.slice(i, output.length())
+    let at = rest.index_of("https://")
+    if at < 0 { break }
+    let start = i + at
+    let mut end = start
+    while end < output.length() {
+      let c = output.code_unit_at(end)
+      if c <= 32 || c == 34 || c == 39 || c == 60 || c == 62 || c == 41 { break }
+      end += 1
+    }
+    let u = output.slice(start, end)
+    if kiro_link_matches(method, u) { return Some(u) }
+    i = end + 1
+  }
+  None
+}
+
+// Strips both ANSI CSI (`\x1b[...<letter>`) and OSC (`\x1b]...\x07` or `\x1b]...\x1b\\`) sequences.
+fn strip_ansi_full(s : String) -> String {
+  if !s.contains("\x1b") { return s }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 27 && i + 1 < s.length() {
+      let nxt = s.code_unit_at(i + 1)
+      if nxt == 91 {
+        i += 2
+        while i < s.length() {
+          let ch = s.code_unit_at(i)
+          i += 1
+          if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) { break }
+          if !((ch >= 48 && ch <= 57) || ch == 59 || ch == 63) { break }
+        }
+        continue
+      }
+      if nxt == 93 {
+        i += 2
+        while i < s.length() {
+          let ch = s.code_unit_at(i)
+          if ch == 7 { i += 1; break }
+          if ch == 27 && i + 1 < s.length() && s.code_unit_at(i + 1) == 92 { i += 2; break }
+          i += 1
+        }
+        continue
+      }
+    }
+    sb.write_string(s.slice(i, i + 1))
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn email_looks_valid(s : String) -> Bool {
+  let t = s.trim()
+  if t == "" || t.contains(" ") || t.contains("\t") || t.contains("\n") || t.contains("\r") { return false }
+  let at = t.index_of("@")
+  if at <= 0 || at >= t.length() - 2 { return false }
+  let domain = t.slice(at + 1, t.length())
+  if domain.contains("@") { return false }
+  let dot = domain.index_of(".")
+  dot > 0 && dot < domain.length() - 1
+}
+
+fn claude_email_for_profile(home : String, profile_name : String) -> String {
+  for fname in [".claude.json", "claude.json"] {
+    match station_sys::read_file_strict(home + "/" + fname) {
+      Ok(b) => match base_codec::json_parse(b.to_string()) {
+        Ok(j) => {
+          let e = field(prop(j, "oauthAccount"), "emailAddress").trim()
+          if email_looks_valid(e) { return e }
+        }
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+  let trimmed = profile_name.trim()
+  if email_looks_valid(trimmed) { trimmed } else { "" }
+}
+
+// Builds `(program, args)` for a Claude subscription sign-in (`login.ts:392`).
+fn claude_login_command(email : String) -> (String, Array[String]) {
+  let args : Array[String] = ["auth", "login", "--claudeai"]
+  let clean = email.trim()
+  if clean != "" && email_looks_valid(clean) {
+    args.push("--email")
+    args.push(clean)
+  }
+  ("claude", args)
+}

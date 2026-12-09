@@ -1,0 +1,101 @@
+import "base_codec"
+import "builders_core"
+import "host_runtime"
+import "sql_db"
+
+let SITE_SIGNIN_SAVE_SCHEMA : String =
+#|CREATE TABLE IF NOT EXISTS signin_save_lookup (ask TEXT PRIMARY KEY, session TEXT NOT NULL, save TEXT NOT NULL) WITHOUT ROWID;
+#|CREATE INDEX IF NOT EXISTS signin_save_by_request ON signin_save_lookup (session, save, ask);
+#|CREATE TABLE IF NOT EXISTS signin_save_progress (session TEXT PRIMARY KEY, status TEXT, row INTEGER, done INTEGER NOT NULL) WITHOUT ROWID;
+#|CREATE TABLE IF NOT EXISTS signin_save_pending (session TEXT NOT NULL, save TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY (session, save)) WITHOUT ROWID;
+#|CREATE TRIGGER IF NOT EXISTS signin_save_add AFTER INSERT ON signin_asks BEGIN
+#|  DELETE FROM signin_save_lookup WHERE ask = NEW.id AND (session IS NOT NEW.session OR save IS NOT json_extract(NEW.body, '$.save'));
+#|  INSERT INTO signin_save_lookup (ask, session, save) SELECT NEW.id, NEW.session, json_extract(NEW.body, '$.save')
+#|    WHERE json_type(NEW.body, '$.save') = 'text' AND NOT EXISTS (SELECT 1 FROM signin_save_lookup WHERE ask = NEW.id);
+#|END;
+#|CREATE TRIGGER IF NOT EXISTS signin_save_change AFTER UPDATE OF id, session, body ON signin_asks BEGIN
+#|  DELETE FROM signin_save_lookup WHERE ask = OLD.id AND OLD.id IS NOT NEW.id;
+#|  DELETE FROM signin_save_lookup WHERE ask = NEW.id AND (session IS NOT NEW.session OR save IS NOT json_extract(NEW.body, '$.save'));
+#|  INSERT INTO signin_save_lookup (ask, session, save) SELECT NEW.id, NEW.session, json_extract(NEW.body, '$.save')
+#|    WHERE json_type(NEW.body, '$.save') = 'text' AND NOT EXISTS (SELECT 1 FROM signin_save_lookup WHERE ask = NEW.id);
+#|END;
+#|CREATE TRIGGER IF NOT EXISTS signin_save_drop AFTER DELETE ON signin_asks BEGIN
+#|  DELETE FROM signin_save_lookup WHERE ask = OLD.id;
+#|END;
+
+pub fn install_site_signin_save_index(db : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+  db.exec(SITE_SIGNIN_SAVE_SCHEMA)
+}
+
+let SITE_SIGNIN_SAVE_LOOKUP : String =
+"SELECT a.id, a.body FROM signin_save_lookup l INDEXED BY signin_save_by_request JOIN signin_asks a ON a.id=l.ask " +
+"WHERE l.session=?1 AND l.save=?2 ORDER BY a.status, a.rowid LIMIT 1"
+
+fn signin_save_lookup(db : sql_db::Db, session : String, save : String) -> Result[Option[Map[String,base_codec::Json]],sql_db::SqlError] {
+  db.first(
+    SITE_SIGNIN_SAVE_LOOKUP,
+    [base_codec::json_str(session),base_codec::json_str(save)],
+  )
+}
+
+fn apply_pending_signin_save(db : sql_db::Db, now : Int64, args : Array[base_codec::Json], row : Option[Map[String,base_codec::Json]]) -> Result[Unit,sql_db::SqlError] {
+  db.tx(fn(tx : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+    if let Some(row) = row {
+      match base_codec::json_parse(text_column(row,"body")) {
+        Ok(Obj(fields)) => {
+          let status = match args[2] { Str(s) => s; _ => "" }
+          base_codec::json_obj_set(fields,"kept",base_codec::json_str(status))
+          let body = base_codec::json_obj(fields)
+          let _ = tx.run("UPDATE signin_asks SET body=?2 WHERE id=?1",[base_codec::json_str(text_column(row,"id")),base_codec::json_str(base_codec::json_stringify(body))])?
+          queue_signin_card_in_tx(tx,now,body,true)?
+        }
+        _ => return Err(sql_db::sql_error(1,"the saved sign-in could not be read"))
+      }
+    }
+    let _ = tx.run("DELETE FROM signin_save_pending WHERE session=?1 AND save=?2 AND status=?3",args)?
+    Ok(())
+  })
+}
+
+fn pending_signin_save(db : sql_db::Db, after : String) -> Result[Option[Map[String,base_codec::Json]],sql_db::SqlError] {
+  let next = db.first("SELECT session, save, status FROM signin_save_pending WHERE session>?1 ORDER BY session,save LIMIT 1",[base_codec::json_str(after)])?
+  if next.is_some() { return Ok(next) }
+  db.first("SELECT session, save, status FROM signin_save_pending ORDER BY session,save LIMIT 1",[])
+}
+
+fn next_pending_signin_save(w : World, db : sql_db::Db, box : host_runtime::Mailbox[Request], after : String) -> (Result[Bool,sql_db::SqlError],String) {
+  let pending = match pending_signin_save(db,after) {
+    Ok(Some(row)) => row
+    Ok(None) => return (Ok(false),"")
+    Err(e) => return (Err(e),after)
+  }
+  let session = text_column(pending,"session")
+  let save = text_column(pending,"save")
+  let status = text_column(pending,"status")
+  let apply = fn() -> Result[Bool,sql_db::SqlError] {
+    let mut row = signin_save_lookup(db,session,save)?
+    if row.is_none() {
+      match builders_core::signin_save_step(db,session) {
+        Ok(false) => return Ok(true)
+        Ok(true) => row = signin_save_lookup(db,session,save)?
+        Err(_) => return Err(sql_db::sql_error(1,"the sign-in index could not advance"))
+      }
+    }
+    let args = [base_codec::json_str(session),base_codec::json_str(save),base_codec::json_str(status)]
+    apply_pending_signin_save(db,clock_now_ms(w),args,row)?
+    wake_signin_outbox(Some(box))
+    Ok(true)
+  }
+  (apply(),session)
+}
+
+fn signin_save_decided(w : World, db : sql_db::Db, box : host_runtime::Mailbox[Request], workspace : String, session : String, request : String) -> Unit {
+  let sql = "INSERT INTO signin_save_pending(session,save,status) SELECT session,id,status FROM vault_requests WHERE ws=?1 AND session=?2 AND id=?3 AND status!='pending' AND json_valid(body) AND json_extract(body,'$.save.kind')='browser' " +
+  "ON CONFLICT(session,save) DO UPDATE SET status=excluded.status WHERE status IS NOT excluded.status"
+  let keys = [base_codec::json_str(workspace),base_codec::json_str(session),base_codec::json_str(request)]
+  match db.run(sql,keys) {
+    Ok(changed) if changed > 0 => wake_signin_outbox(Some(box))
+    Ok(_) => ()
+    Err(e) => io_eprintln(w,"could not keep the sign-in's vault decision: "+e.message)
+  }
+}

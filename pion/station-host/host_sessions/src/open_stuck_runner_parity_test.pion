@@ -1,0 +1,508 @@
+// Driver-side open-stuck parity tests for `station/test/open-stuck.test.ts`:
+// - AbortSignal (`WarmRunner.stop`) cancellation on 1st stop when `run.opening == true`
+// - Immediate warm-runner cancellation on stop during stuck warm (with pending -> stopped notice once;
+//   without pending -> silent)
+// - Stop after failed start keeps failed batch A when no new message arrived, but drops A+B when new message B arrived
+// - Real `acp_exchange` stuck-open abort via `stop_session_at` + late-open rejection + next-turn session/load resume
+//   and AgyDriver retry abort on `CancelToken`.
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn osr_make_warm(key : String, stamp : String) -> WarmRunner {
+  let wbox_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox = match wbox_r { Ok(m) => m; Err(e) => panic(e) }
+  WarmRunner::{
+    id: station_drivers::runner_id(station_drivers::RuntimeKind::Claude, key),
+    stamp: stamp,
+    signature: "sig",
+    box: wbox,
+    stop: host_runtime::CancelToken::new(),
+    leave: host_runtime::CancelToken::new(),
+    joined: Channel::new(1),
+    told: Channel::new(1),
+    idle_at: -1L,
+    no_local_tools: false,
+    lease: None,
+  }
+}
+
+fn osr_make_running(turn : String, opening : Bool) -> Running {
+  let ib_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let ib = match ib_r { Ok(m) => m; Err(e) => panic(e) }
+  Running::{
+    progress_post: false,
+    progress_seq: 0L,
+    pending: None,
+    tried: [],
+    profile: "cc",
+    prompt: "hello",
+    steerable: true,
+    input: ib,
+    unread: false,
+    unread_threads: Map::new(),
+    held: Map::new(),
+    next_held: 1,
+    stop: host_runtime::CancelToken::new(),
+    turn: turn,
+    thread_id: 1L,
+    trigger_ts: "1.1",
+    opening: opening,
+  }
+}
+
+fn osr_seed_db(dir : String) -> sql_db::Db {
+  let db = su_open_db(dir + "/stillfail.db")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES('s-open','ember','s-open','claude','cc',?1,'tok-1',1,1,'lin@example.com','ws-1')",
+      [base_codec::json_str(dir)],
+    ).is_ok(),
+    "insert session",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,title,created_by,created_at) VALUES(1,'chat','C1','1.1','s-open','Open Stuck','lin@example.com',1)",
+      [],
+    ).is_ok(),
+    "insert thread",
+  )
+  debug_assert(
+    db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-open','ember',1)", []).is_ok(),
+    "insert thread_sessions",
+  )
+  db
+}
+
+fn osr_insert_pending(db : sql_db::Db, n : Int, text : String) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,?1,?2,'message','person','lin@example.com',?3,1000)",
+      [base_codec::json_int(n), base_codec::json_str("1." + n.to_string()), base_codec::json_str(text)],
+    ).is_ok(),
+    "insert entry",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO deliveries(thread,n,session) VALUES(1,?1,'s-open')",
+      [base_codec::json_int(n)],
+    ).is_ok(),
+    "insert delivery",
+  )
+}
+
+fn osr_pending_count(db : sql_db::Db) -> Int {
+  match db.first("SELECT COUNT(*) AS c FROM deliveries WHERE session='s-open' AND delivered_at IS NULL", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(v, _) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+test "parity(open-stuck): stop aborts opening runner on 1st stop, cancels stuck warm, keeps failed A alone, and drops A+B when B arrives" {
+  let dir = station_sys::tmpdir() + "/sf-open-stuck-stop-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir dir")
+  let db = osr_seed_db(dir)
+  let jobs = station_jobs::JobManager::new(
+    dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  let owner = wt_test_owner(dir)
+  let notices : Array[Int] = [0]
+  let post = fn() -> Result[Unit, (Int, String)] {
+    notices[0] = notices[0] + 1
+    Ok(())
+  }
+
+  // 1) Active turn still opening (`opening: true`): 1st stop MUST cancel WarmRunner.stop immediately!
+  let run_open = osr_make_running("t-open", true)
+  let warm_open = osr_make_warm("s-open", "t-open")
+  owner.active.set("s-open", run_open)
+  owner.warm.set("s-open", warm_open)
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2000L, post).is_ok(), "stop opening turn")
+  debug_assert(host_runtime::cancelled(run_open.stop), "run.stop cancelled")
+  debug_assert(host_runtime::cancelled(warm_open.stop), "WarmRunner.stop cancelled immediately while opening")
+  let _ = owner.active.remove("s-open")
+  let _ = owner.warm.remove("s-open")
+  let _ = owner.stopping.remove("s-open")
+
+  // 2) Active turn already running (`opening: false`): 1st stop cancels run.stop only (graceful), 2nd cancels WarmRunner.stop.
+  let run_live = osr_make_running("t-live", false)
+  let warm_live = osr_make_warm("s-open", "t-live")
+  owner.active.set("s-open", run_live)
+  owner.warm.set("s-open", warm_live)
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2100L, post).is_ok(), "1st stop live turn")
+  debug_assert(host_runtime::cancelled(run_live.stop), "run.stop cancelled on 1st stop")
+  debug_assert(!host_runtime::cancelled(warm_live.stop), "WarmRunner.stop kept for graceful interrupt on 1st stop")
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2200L, post).is_ok(), "2nd stop live turn")
+  debug_assert(host_runtime::cancelled(warm_live.stop), "WarmRunner.stop cancelled on 2nd stop")
+  let _ = owner.active.remove("s-open")
+  let _ = owner.warm.remove("s-open")
+  let _ = owner.stopping.remove("s-open")
+
+  // 3) Stuck warm with pending message (`active: None`, `warm: Some`): cancels warm open, clears pending, posts stopped once.
+  osr_insert_pending(db, 1, "warm-hello")
+  debug_assert(osr_pending_count(db) == 1, "1 pending before stop")
+  let warm_stuck_p = osr_make_warm("s-open", "warm-1")
+  owner.warm.set("s-open", warm_stuck_p)
+  notices[0] = 0
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2300L, post).is_ok(), "stop stuck warm with pending")
+  debug_assert(host_runtime::cancelled(warm_stuck_p.stop), "stuck warm runner stop signal aborted immediately")
+  debug_assert(osr_pending_count(db) == 0, "pending message cleared on stop during stuck warm")
+  debug_assert(notices[0] == 1, "stopped notice posted once")
+  let _ = owner.warm.remove("s-open")
+
+  // 4) Stuck warm with nothing pending: cancels warm open immediately, stays silent (0 notices).
+  let warm_stuck_empty = osr_make_warm("s-open", "warm-2")
+  owner.warm.set("s-open", warm_stuck_empty)
+  notices[0] = 0
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2400L, post).is_ok(), "stop stuck warm without pending")
+  debug_assert(host_runtime::cancelled(warm_stuck_empty.stop), "idle/stuck warm runner stop signal aborted")
+  debug_assert(notices[0] == 0, "silent when stopping stuck warm with nothing pending")
+  let _ = owner.warm.remove("s-open")
+
+  // 5) Stop after a failed start with NO new message (batch A matches failed_input mark): keeps A for retry & stays silent.
+  osr_insert_pending(db, 2, "failed-batch-A")
+  let mark_a = match pending_newest_for(db, owner, "s-open") { Ok(Some(m)) => m; _ => panic("expected mark_a") }
+  owner.failed_input.set("s-open", mark_a)
+  notices[0] = 0
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2500L, post).is_ok(), "stop after failed start A alone")
+  debug_assert(osr_pending_count(db) == 1, "failed-start batch A preserved for retry")
+  debug_assert(owner.failed_input.get("s-open") == Some(mark_a), "failed_input marker preserved")
+  debug_assert(notices[0] == 0, "no stopped notice when keeping failed start for retry")
+
+  // 6) P1-3 regression (a): failed batch A -> user enqueues new message B -> stop BEFORE next delivery:
+  //    MUST drop pending (A+B), clear failed_input, and post stopped once so B is never kept or run later!
+  osr_insert_pending(db, 3, "new-message-B")
+  debug_assert(osr_pending_count(db) == 2, "A and B both pending before stop")
+  notices[0] = 0
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2600L, post).is_ok(), "stop after A failed and B arrived")
+  debug_assert(osr_pending_count(db) == 0, "new message B and failed batch A both dropped on stop")
+  debug_assert(!owner.failed_input.contains("s-open"), "failed_input cleared when dropping newer batch B")
+  debug_assert(notices[0] == 1, "stopped notice posted once when dropping new message B")
+
+  // 7) P1-3 regression (b): failed batch ends with a letter at `at=200`, then a new regular message B arrives
+  //    with `at=100 <= 200` (sorted BEFORE the trailing letter). Full pending signature changes -> stop MUST drop!
+  debug_assert(db.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'L1','agent','peer','letter-at-200',200,'{\"way\":\"in\"}')", []).is_ok(), "insert letter")
+  debug_assert(db.run("INSERT INTO letter_deliveries(session,thread,n) VALUES('s-open',1,1)", []).is_ok(), "insert letter_delivery")
+  let mark_letter = match pending_newest_for(db, owner, "s-open") { Ok(Some(m)) => m; _ => panic("expected mark_letter") }
+  owner.failed_input.set("s-open", mark_letter)
+  // Now insert a regular message with earlier timestamp `at=100 <= 200`!
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,4,'4','message','person','lin@example.com','earlier-msg-B',100)", []).is_ok(), "insert earlier msg B")
+  debug_assert(db.run("INSERT INTO deliveries(session,thread,n) VALUES('s-open',1,4)", []).is_ok(), "insert earlier delivery B")
+  notices[0] = 0
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2700L, post).is_ok(), "stop after letter + earlier msg B")
+  debug_assert(osr_pending_count(db) == 0, "earlier regular msg B before trailing letter MUST be dropped on stop")
+  let l_rem = match db.first("SELECT COUNT(*) AS c FROM letter_deliveries WHERE session='s-open' AND delivered_at IS NULL", []) {
+    Ok(Some(r)) => int_column(r, "c")
+    _ => -1L
+  }
+  debug_assert(l_rem == 0L, "trailing letter delivery also dropped on stop")
+  debug_assert(!owner.failed_input.contains("s-open"), "failed_input cleared after letter+B drop")
+  debug_assert(notices[0] == 1, "stopped notice posted once for letter+B drop")
+
+  // 8) P1-3 regression (c): session queued in `cap_queue` + `failed_input` matching pending -> `held` MUST be checked
+  //    BEFORE `stop_waiting_session` removes `s-open` from `cap_queue`, so pending IS dropped!
+  osr_insert_pending(db, 5, "cap-queued-msg")
+  let mark_cap = match pending_newest_for(db, owner, "s-open") { Ok(Some(m)) => m; _ => panic("expected mark_cap") }
+  owner.failed_input.set("s-open", mark_cap)
+  let cq = owner.failover.cap_queue.state.lock()
+  cq.order.push("s-open")
+  cq.queued.set("s-open", CapPausedInfo::{ profile_id: "cc", profile_name: "Sub A", active: 1, cap: 1, protection: false, newest: mark_cap })
+  owner.failover.cap_queue.state.unlock()
+  debug_assert(owner.failover.cap_queue.is_queued("s-open"), "cap_queue holds s-open before stop")
+  notices[0] = 0
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2850L, post).is_ok(), "stop cap-queued session")
+  debug_assert(osr_pending_count(db) == 0, "cap-queued session pending dropped because held checked before cap_queue.remove")
+  debug_assert(!owner.failover.cap_queue.is_queued("s-open"), "cap_queue cleared by stop")
+  debug_assert(notices[0] == 1, "stopped notice posted for cap-queued stop")
+
+  // 8b) P1 regression (`adopt_turn.pion:162`): `auto_resume_prompt_for` MUST record `newest: b.newest()`
+  //     (not `b.trigger_ts`), so when an auto-resume start fails and writes `failed_input`, a subsequent
+  //     `stop_session_at` preserves the pending message (`== 1`) instead of mistaking it for newer input!
+  osr_insert_pending(db, 7, "auto-resume-msg")
+  let (_, auto_pending) = auto_resume_prompt_for(db, owner, "s-open")
+  let auto_mark = match auto_pending {
+    Some(p) => p.newest
+    None => panic("expected auto_resume_prompt_for PendingInput")
+  }
+  owner.failed_input.set("s-open", auto_mark)
+  notices[0] = 0
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2875L, post).is_ok(), "stop after failed auto-resume")
+  debug_assert(osr_pending_count(db) == 1, "failed auto-resume pending message MUST be preserved on stop (== 1)")
+  debug_assert(notices[0] == 0, "silent when keeping failed auto-resume pending message")
+  let _ = owner.failed_input.remove("s-open")
+  debug_assert(stop_session_at(db, owner, "s-open", jobs, 2880L, post).is_ok(), "clear auto-resume pending before SQL error check")
+
+  // 9) P1-3 regression (d): DB read error in `pending_newest_for` MUST fail-closed (propagate Err 500)
+  //    instead of being swallowed as None and silently dropping failed-start A!
+  osr_insert_pending(db, 6, "fail-closed-A")
+  let mark_fc = match pending_newest_for(db, owner, "s-open") { Ok(Some(m)) => m; _ => panic("expected mark_fc") }
+  owner.failed_input.set("s-open", mark_fc)
+  // Drop `letter_deliveries` so `deliver_pending_prepare` fails with a real SQL error!
+  debug_assert(db.exec("DROP TABLE letter_deliveries;").is_ok(), "drop letter_deliveries to inject real SQL read error")
+  match stop_session_at(db, owner, "s-open", jobs, 2900L, post) {
+    Err((code, _)) => debug_assert(code == 500, "pending read error propagates HTTP 500 fail-closed")
+    Ok(_) => panic("pending_newest_for SQL error must NOT be swallowed")
+  }
+  debug_assert(osr_pending_count(db) == 1, "fail-closed error preserved pending A instead of silently dropping it")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(open-stuck): real acp_exchange stuck-open aborted by stop_session_at discards late process and next turn resumes original session" {
+  let tmp_root = if station_sys::os_name() == "win32" { station_sys::tmpdir() } else { "/tmp" }
+  let dir = tmp_root + "/sf-osr-" + host_shim::pid().to_string() + "-" + (clock_monotonic_us() % 1000000L).to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir dir")
+  let db = osr_seed_db(dir)
+  let jobs = station_jobs::JobManager::new(
+    dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  let owner = wt_test_owner(dir)
+  let spec = station_drivers::DriverLaunchSpec::{
+    runtime: station_drivers::RuntimeKind::Agy,
+    program: "/bin/false",
+    args: [],
+    cwd: dir,
+    env: [],
+    bridge_script: None,
+    mcp_config_json: None,
+    settings_json: None,
+    setup_json: None,
+    patch_yaml: None,
+    rules_dir: None,
+    opening_meta_json: None,
+    silent_subagents_enabled: false,
+    pty_mode: false,
+    no_local_tools: false,
+  }
+  let orig_sid = "11111111-1111-4111-8111-111111111111"
+  debug_assert(db.run("UPDATE sessions SET runtime_session_id=?1 WHERE key='s-open'", [base_codec::json_str(orig_sid)]).is_ok(), "seed runtime_session_id in SQLite")
+  let kd = kept_dir(dir, "agy")
+  let _ = station_sys::mkdir_p(kd)
+  let _ = station_sys::write_file_atomic(kd + "/" + orig_sid + ".jsonl", "{}\n".to_bytes())
+  let conv_dir = station_drivers::agy_gemini_dir(dir, "/") + "/antigravity-cli/conversations"
+  let _ = station_sys::mkdir_p(conv_dir)
+  let _ = station_sys::write_file_atomic(conv_dir + "/" + orig_sid + ".db", "x".to_bytes())
+  let make_input = fn(turn_id : String, turn_stop : host_runtime::CancelToken, resume_sid : String) -> RunnerInput {
+    let ib_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(16)
+    let ib = match ib_r { Ok(m) => m; Err(e) => panic(e) }
+    let ev_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+    let ev_box = match ev_r { Ok(m) => m; Err(e) => panic(e) }
+    let req_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(64)
+    let req_box = match req_r { Ok(m) => m; Err(e) => panic(e) }
+    RunnerInput::{
+      compact: false,
+      data: dir,
+      profile_home: dir,
+      mcp_url: "http://127.0.0.1:0/mcp",
+      credential: "tok",
+      model: "",
+      effort: "",
+      instructions: "",
+      skills_dir: None,
+      resume: resume_sid,
+      sessions: req_box,
+      inbox: ib,
+      events: ev_box,
+      key: "s-open",
+      turn: turn_id,
+      stop: turn_stop,
+    }
+  }
+
+  // 1) Stuck open with a REAL OS runner process: `acp_exchange` hangs on `initialize`, `stop_session_at` fires
+  //    during `run.opening == true` cancelling `WarmRunner.stop`; the late OS runner process (listening on its
+  //    real runner Unix socket) is then disposed by production `handle_warm_closed` + `trim_left_runners`
+  //    (`end_left_runner_hard` connects to the socket, sends `signal: KILL` + `done`, and confirms exit)!
+  let run_open = osr_make_running("t-stuck", true)
+  let warm_open = osr_make_warm("s-open", "t-stuck")
+  let runners = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(runners), "mkdir runners")
+  let sock_path = runners + "/" + warm_open.id + ".sock"
+  let py_runner = "import os, socket, sys, json\nsock_p = sys.argv[1]\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind(sock_p)\ns.listen(1)\nprint('listening', flush=True)\nconn, _ = s.accept()\nbuf = b''\nwhile b'\"done\"' not in buf and b'\"signal\"' not in buf:\n  chunk = conn.recv(4096)\n  if not chunk:\n    break\n  buf += chunk\nconn.sendall(b'{\"exited\":0}\\n')\nconn.close()\ns.close()\n"
+  let late_child = match station_sys::proc_spawn(
+    960201L,
+    station_sys::SpawnOptions::{
+      program: "python3",
+      args: ["-c", py_runner, sock_path],
+      env: None,
+      cwd: dir,
+      new_pgid: true,
+      strip_malloc_space_efficient: false,
+      pipe_stdin: false,
+      pipe_stdout: true,
+      pipe_stderr: false,
+    },
+  ) {
+    Ok(c) => c
+    Err(e) => panic("spawn late OS runner: " + e)
+  }
+  let late_pid = late_child.pid
+  debug_assert(late_pid > 0, "spawned real late OS runner pid")
+  let mut listen_ok = false
+  let mut listen_buf = ""
+  let listen_dl = host_shim::now_ms() + 5000L
+  while !listen_ok && host_shim::now_ms() < listen_dl {
+    match host_shim::wait(25L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == 960201L => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(bs)) => {
+            listen_buf = listen_buf + bs.to_string()
+            if listen_buf.contains("listening") { listen_ok = true }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(listen_ok, "late OS runner listening on Unix socket")
+  debug_assert(
+    station_sys::write_file_atomic(
+      runners + "/" + warm_open.id + ".json",
+      ("{\"runner\":" + late_pid.to_string() + ",\"pgid\":" + late_pid.to_string() + ",\"socket\":\"" + sock_path + "\"}").to_bytes(),
+    ),
+    "write runner pid metadata for late OS process",
+  )
+  owner.active.set("s-open", run_open)
+  owner.warm.set("s-open", warm_open)
+  let input1 = make_input("t-stuck", run_open.stop, orig_sid)
+  let reads1 : Array[Int] = [0]
+  let late_released : Array[Bool] = [false]
+  let io1 = AgentIo::{
+    pid: late_pid,
+    write: fn(_line : String) -> Result[Unit, String] { Ok(()) },
+    read: fn() -> Result[AgentOutput, String] {
+      reads1[0] = reads1[0] + 1
+      if reads1[0] == 1 {
+        // Trigger real production stop while opening is hung waiting for initialize!
+        debug_assert(stop_session_at(db, owner, "s-open", jobs, 3000L, fn() -> Result[Unit, (Int, String)] { Ok(()) }).is_ok(), "stop_session_at during open")
+        return Ok(Idle)
+      }
+      late_released[0] = true
+      Ok(Out("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"protocolVersion\":1}}\n".to_bytes()))
+    },
+    consumed: fn(_n : Int64) -> Unit {},
+  }
+  let p1 = AcpProcess::new(io1, spec, input1, AgyState::unwatched())
+  let res1 = acp_exchange(None, p1, spec, user_line("again"), input1, warm_open.stop)
+  match res1 {
+    Err(e) => debug_assert(e == "agent stopped", "stuck open aborted immediately on stop: " + e)
+    Ok(_) => panic("stuck open must fail on stop")
+  }
+  debug_assert(p1.session == "", "aborted stuck open never adopts a session")
+  debug_assert(!late_released[0], "acp_exchange exited before reading late response")
+  // Single production actor `WarmClosed` mailbox dispatch (`actor.pion` -> `dispatch_actor_owner_request`):
+  // sends `Request::WarmClosed` through `input1.sessions` and dispatches it (zero duplicate WarmClosed arms).
+  debug_assert(input1.sessions.send(Request::WarmClosed("s-open", warm_open.stamp, true)), "enqueue Request::WarmClosed on sessions mailbox")
+  match input1.sessions.receive() {
+    Some(req) => debug_assert(dispatch_actor_owner_request(owner, req), "actor WarmClosed dispatch handled")
+    None => panic("expected WarmClosed on sessions mailbox")
+  }
+  debug_assert(!owner.warm.contains("s-open"), "actor WarmClosed removed stuck warm runner from owner.warm")
+  let _ = host_reap_nohang(late_pid)
+  let _ = late_child.close()
+  debug_assert(wait_pid_exited(late_pid, 3000L).is_ok(), "production actor WarmClosed dispatch killed real late OS process")
+  debug_assert(!owner.left.contains(warm_open.id), "disposed late runner removed from owner.left")
+  let _ = owner.active.remove("s-open")
+  let _ = owner.stopping.remove("s-open")
+
+  // 2) CancelToken aborts `run_agy_spawn_retries` immediately (0 retries after abort).
+  let retry_stop = host_runtime::CancelToken::new()
+  let attempts : Array[Int] = [0]
+  let retries : Array[Int] = [0]
+  let (r_agy, _, _) = run_agy_spawn_retries(
+    spec,
+    dir,
+    "s-open",
+    WarmTurn::{ input: input1, prompt: "again", warm_only: false },
+    fn() -> Bool { host_runtime::cancelled(retry_stop) },
+    fn() -> Bool { false },
+    fn() -> String { "run-1" },
+    fn(_ms : Int) -> Bool { retries[0] = retries[0] + 1; true },
+    fn(_attempt : Int, _e : String, _wait_ms : Int, _s : station_drivers::DriverLaunchSpec, _ex : Bool) -> Unit {},
+    fn(_attempt : Int, t : WarmTurn, _s : station_drivers::DriverLaunchSpec, _can_retry : Bool) -> (WarmSessionResult, Bool) {
+      attempts[0] = attempts[0] + 1
+      host_runtime::cancel(retry_stop)
+      (WarmSessionResult::RetryOpen(AGY_NO_CATALOG_ERR, t), true)
+    },
+    fn() -> Option[String] { None },
+  )
+  debug_assert(attempts[0] == 1 && retries[0] == 0 && r_agy is Err(_), "CancelToken aborts AgyDriver retry loop")
+
+  // 3) Next message reads `runtime_session_id` back from SQLite (never hardcoded!) and resumes via `session/load`!
+  let db_resume = match db.first("SELECT runtime_session_id FROM sessions WHERE key='s-open'", []) {
+    Ok(Some(r)) => text_column(r, "runtime_session_id")
+    _ => panic("missing session row in SQLite")
+  }
+  debug_assert(db_resume == orig_sid, "SQLite preserved original runtime_session_id across aborted stuck open")
+  let sent2 : Array[String] = []
+  let reply_queue : Array[String] = []
+  let reply_idx : Array[Int] = [0]
+  let io2 = AgentIo::{
+    pid: 0,
+    write: fn(line : String) -> Result[Unit, String] {
+      sent2.push(line)
+      match base_codec::json_parse(line) {
+        Ok(frame) => {
+          let id = field(frame, "id")
+          let method = field(frame, "method")
+          if method == "initialize" {
+            reply_queue.push("{\"jsonrpc\":\"2.0\",\"id\":\"" + id + "\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}\n")
+          } else if method == "session/load" {
+            reply_queue.push("{\"jsonrpc\":\"2.0\",\"id\":\"" + id + "\",\"result\":{\"sessionId\":\"" + db_resume + "\",\"models\":{\"availableModels\":[{\"modelId\":\"gemini-4-neon\",\"name\":\"Neon\"}]}}}\n")
+          } else if method == "session/prompt" {
+            reply_queue.push("{\"jsonrpc\":\"2.0\",\"id\":\"" + id + "\",\"result\":{\"stopReason\":\"end_turn\"}}\n")
+          } else if id != "" {
+            reply_queue.push("{\"jsonrpc\":\"2.0\",\"id\":\"" + id + "\",\"result\":{}}\n")
+          }
+        }
+        Err(_) => ()
+      }
+      Ok(())
+    },
+    read: fn() -> Result[AgentOutput, String] {
+      let i = reply_idx[0]
+      if i < reply_queue.length() {
+        reply_idx[0] = i + 1
+        Ok(Out(reply_queue[i].to_bytes()))
+      } else {
+        Ok(Closed)
+      }
+    },
+    consumed: fn(_n : Int64) -> Unit {},
+  }
+  let input2 = make_input("t-next", host_runtime::CancelToken::new(), db_resume)
+  let p2 = AcpProcess::new(io2, spec, input2, AgyState::unwatched())
+  let res2 = acp_exchange(None, p2, spec, user_line("world"), input2, host_runtime::CancelToken::new())
+  debug_assert(res2.is_ok(), "next turn succeeds after aborted stuck open: " + match res2 { Ok(_) => "ok"; Err(e) => e })
+  debug_assert(p2.session == orig_sid, "next turn resumed original runtimeSessionId")
+  let mut loaded_orig = false
+  let mut prompted_world = false
+  for line in sent2 {
+    if line.contains("\"method\":\"session/load\"") && line.contains(orig_sid) { loaded_orig = true }
+    if line.contains("\"method\":\"session/prompt\"") && line.contains("world") { prompted_world = true }
+  }
+  debug_assert(loaded_orig, "next turn sent session/load for original runtimeSessionId")
+  debug_assert(prompted_world, "next turn delivered prompt world")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

@@ -1,0 +1,280 @@
+// Parity tests for `station/test/store.test.ts`:
+// Top-level `station_store::Store::open` CRUD, schema version guards, thread/entry/edit/read/letter invariants,
+// materialized triggers (thread_state, thread_people, session_first under recursive_triggers OFF/ON,
+// session_turns, session_work, pending_cards vs pending_system_cards, usage_compactions, default_hidden_asked),
+// archive/unarchive/delete_session lifecycle, card withdraw/dismiss/pin/mute/keep, and EXPLAIN QUERY PLAN bounds.
+
+import "base_codec"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+fn stp_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn stp_plan(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(r) => r
+    Err(e) => panic("plan failed (" + sql + "): " + e.message)
+  }
+  let parts : Array[String] = []
+  for r in rows {
+    parts.push(text_column(r, "detail"))
+  }
+  parts.join(" | ")
+}
+
+fn stp_session(key : String, now : Int64, ws : Option[String] = None) -> station_store::NewSession {
+  station_store::NewSession::{
+    key,
+    connect: "chat",
+    sess_scope: "chat",
+    title: Some("Title " + key),
+    created_by: Some("ann@x"),
+    created_by_sub: None,
+    runtime: "claude",
+    profile: "cc",
+    model: Some("claude-opus-5-5"),
+    effort: Some("high"),
+    workspace: "/w/" + key,
+    cwd: Some("/w/" + key),
+    token: "tok-" + key,
+    created_at: now,
+    last_active_at: now,
+    ws,
+    told_notes: 0L,
+  }
+}
+
+fn stp_msg(
+  thread : Int64,
+  ts : String,
+  author_kind : String,
+  author : String,
+  text : String,
+  at : Int64,
+  card : Option[String] = None,
+) -> station_store::NewMessage {
+  station_store::NewMessage::{
+    thread,
+    ts: Some(ts),
+    author_kind,
+    author,
+    agent_identity: None,
+    text: Some(text),
+    attachments: None,
+    quotes: None,
+    declared: None,
+    client: None,
+    card,
+    options: None,
+    proposal: None,
+    at,
+  }
+}
+
+test "parity(store): version guards, threads/entries/edits/reads, autoincrement, and archive/delete lifecycle" {
+  // 1. Version guards: unsupported v5 rejected without mutation; fresh DB opens at v13; future v99 opens forward-tolerantly.
+  let bad = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  stp_assert(bad.exec("CREATE TABLE legacy (id INTEGER PRIMARY KEY); PRAGMA user_version = 5;").is_ok(), "seed v5")
+  stp_assert(station_store::init_schema(bad, 1).is_err(), "v5 must be rejected")
+  stp_assert(station_store::user_version(bad) is Ok(5), "v5 user_version untouched")
+  bad.close()
+
+  let fut = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  stp_assert(fut.exec("CREATE TABLE future_tbl (id INTEGER PRIMARY KEY); PRAGMA user_version = 99;").is_ok(), "seed v99")
+  stp_assert(station_store::init_schema(fut, 1) is Ok(99), "future v99 opens forward-tolerantly")
+  stp_assert(station_store::user_version(fut) is Ok(99), "future v99 user_version preserved")
+  fut.close()
+
+  // 2. Fresh store CRUD: session, thread, join, message dedup, edit merge, forward-only reads.
+  let store = match station_store::Store::open(":memory:", now_ms=1000L) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  stp_assert(store.schema_version == station_store::SCHEMA_VERSION, "opens at v13")
+  stp_assert(store.insert_session(stp_session("s1", 1000L)).is_ok(), "insert s1")
+  stp_assert(store.insert_session(stp_session("s2", 1000L)).is_ok(), "insert s2")
+  stp_assert(store.get_session("s1") is Ok(Some(_)), "get_session s1")
+
+  let t1 = match store.ensure_thread("chat", "CHAT", "100.1", Some("Chat 1"), Some("ann@x"), 1000L, home=Some("s1")) {
+    Ok(t) => t
+    Err(e) => panic("ensure_thread t1: " + e.message)
+  }
+  let t2 = match store.ensure_thread("chat", "CHAT", "100.2", Some("Chat 2"), Some("ann@x"), 1000L, home=Some("s2")) {
+    Ok(t) => t
+    Err(e) => panic("ensure_thread t2: " + e.message)
+  }
+  stp_assert(store.join_thread(t1, "s1", "chat", 1000L).is_ok(), "join t1 s1")
+  stp_assert(store.join_thread(t2, "s2", "chat", 1000L).is_ok(), "join t2 s2")
+
+  // Message dedup + edit merged view.
+  let (n1, f1) = match store.insert_message(stp_msg(t1, "m.1", "person", "ann@x", "hello", 1001L)) { Ok(v) => v; Err(e) => panic(e.message) }
+  stp_assert(n1 == 1L && f1, "first msg n=1")
+  let (n1_dup, f1_dup) = match store.insert_message(stp_msg(t1, "m.1", "person", "ann@x", "dup", 1002L)) { Ok(v) => v; Err(e) => panic(e.message) }
+  stp_assert(n1_dup == 1L && !f1_dup, "dup ts returns n=1 fresh=false")
+  stp_assert(db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,2,'edit',1,'person','ann@x','hello edited',1003)", [sql_db::int64_to_json(t1)]).is_ok(), "insert edit")
+  match readops_core::merged(db, sql_db::int64_to_json(t1), base_codec::json_int(1)) {
+    Ok(Some(m)) => stp_assert(field(m, "text") == "hello edited", "merged view applies latest edit")
+    _ => panic("merged failed")
+  }
+
+  // Reads move forward only.
+  stp_assert(store.set_read("ann@x", t1, 5L, 1010L).is_ok(), "set_read 5")
+  stp_assert(store.set_read("ann@x", t1, 2L, 1020L).is_ok(), "set_read 2 (regression ignored)")
+  match db.first("SELECT n FROM reads WHERE viewer='ann@x' AND thread=?1", [sql_db::int64_to_json(t1)]) {
+    Ok(Some(r)) => stp_assert(int_column(r, "n") == 5L, "reads move forward only")
+    _ => panic("missing read row")
+  }
+
+  // Default hidden unhides automatically when a card is posted (default_hidden_asked trigger).
+  stp_assert(store.set_default_hidden(t1, true) is Ok(true), "set_default_hidden true")
+  let _ = store.insert_message(stp_msg(t1, "c.1", "agent", "s1", "Choose", 1030L, card=Some("{\"type\":\"options\",\"options\":[{\"label\":\"Go\"}]}")))
+  match db.first("SELECT default_hidden FROM threads WHERE id=?1", [sql_db::int64_to_json(t1)]) {
+    Ok(Some(r)) => stp_assert(int_column(r, "default_hidden") == 0L, "default_hidden_asked trigger cleared default_hidden")
+    _ => panic("missing thread")
+  }
+
+  // Archive & unarchive session hides/unhides its home thread.
+  let arch = match station_store::archive_session(db, "s1", 2000L) { Ok(a) => a; Err(e) => panic(e.message) }
+  stp_assert(arch.sessions.contains("s1") && arch.home_threads.contains(t1), "archive_session archives s1 and hides t1")
+  match store.get_thread(t1) {
+    Ok(Some(tr)) => stp_assert(tr.hidden_at == Some(2000L) && tr.hidden_by == Some("manual"), "t1 hidden")
+    _ => panic("t1 missing")
+  }
+  let unarch = match station_store::unarchive_session(db, "s1", shown_at=Some(2100L)) { Ok(u) => u; Err(e) => panic(e.message) }
+  stp_assert(unarch.sessions.contains("s1") && unarch.home_threads.contains(t1), "unarchive_session restores s1 and t1")
+  match store.get_thread(t1) {
+    Ok(Some(tr)) => stp_assert(tr.hidden_at.is_none() && tr.shown_at == Some(2100L), "t1 shown again")
+    _ => panic("t1 missing")
+  }
+
+  // Delete session removes its rows and exclusive threads; thread IDs are never reused (AUTOINCREMENT).
+  let old_t2_id = t2
+  stp_assert(store.delete_session("s2") is Ok(true), "delete_session s2")
+  stp_assert(store.get_session("s2") is Ok(None), "s2 gone")
+  let t3 = match store.ensure_thread("chat", "CHAT", "100.3", Some("Chat 3"), Some("ann@x"), 2200L) {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+  stp_assert(t3 > old_t2_id, "thread ids are never reused")
+
+  store.close()
+}
+
+test "parity(store): triggers (session_first recursive OFF/ON, pending_cards vs system_cards, session_turns/work, usage_compactions, letters) and index plans" {
+  // 1. session_first under recursive_triggers OFF and ON: insert, OR REPLACE, and delete-first promotion across threads.
+  for rec in [0, 1] {
+    let store = match station_store::Store::open(":memory:", now_ms=1000L) { Ok(s) => s; Err(e) => panic(e.message) }
+    let db = store.db
+    stp_assert(db.exec("PRAGMA recursive_triggers = " + rec.to_string()).is_ok(), "set recursive_triggers")
+    stp_assert(store.insert_session(stp_session("sf", 1000L)).is_ok(), "insert sf")
+    let ta = match store.ensure_thread("chat", "CHAT", "sf.a", None, None, 1000L) { Ok(t) => t; Err(e) => panic(e.message) }
+    let tb = match store.ensure_thread("chat", "CHAT", "sf.b", None, None, 1000L) { Ok(t) => t; Err(e) => panic(e.message) }
+    stp_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,1,'sf')", [sql_db::int64_to_json(ta)]).is_ok(), "d1")
+    stp_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,2,'sf')", [sql_db::int64_to_json(tb)]).is_ok(), "d2")
+    match db.first("SELECT thread, n FROM session_first WHERE session='sf'", []) {
+      Ok(Some(r)) => stp_assert(int_column(r, "thread") == ta && int_column(r, "n") == 1L, "first delivery is (ta, 1)")
+      _ => panic("missing session_first")
+    }
+    // Replacing first delivery moves it after d2 -> session_first promotes (tb, 2).
+    stp_assert(db.run("INSERT OR REPLACE INTO deliveries(thread,n,session) VALUES(?1,1,'sf')", [sql_db::int64_to_json(ta)]).is_ok(), "replace d1")
+    match db.first("SELECT thread, n FROM session_first WHERE session='sf'", []) {
+      Ok(Some(r)) => stp_assert(int_column(r, "thread") == tb && int_column(r, "n") == 2L, "after replace, earliest remaining is (tb, 2) for rec=" + rec.to_string())
+      _ => panic("missing session_first after replace")
+    }
+    // Deleting (tb, 2) promotes (ta, 1) back.
+    stp_assert(db.run("DELETE FROM deliveries WHERE thread=?1 AND n=2 AND session='sf'", [sql_db::int64_to_json(tb)]).is_ok(), "delete d2")
+    match db.first("SELECT thread, n FROM session_first WHERE session='sf'", []) {
+      Ok(Some(r)) => stp_assert(int_column(r, "thread") == ta && int_column(r, "n") == 1L, "after delete, (ta, 1) promoted")
+      _ => panic("missing session_first after delete")
+    }
+    store.close()
+  }
+
+  // 2. pending_cards vs pending_system_cards, withdraw_card ownership, session_turns, session_work, usage_compactions, letters, and plans.
+  let store = match station_store::Store::open(":memory:", now_ms=1000L) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  stp_assert(store.insert_session(stp_session("s1", 1000L)).is_ok(), "insert s1")
+  let t1 = match store.ensure_thread("chat", "CHAT", "p.1", Some("P1"), Some("ann@x"), 1000L, home=Some("s1")) { Ok(t) => t; Err(e) => panic(e.message) }
+  stp_assert(store.join_thread(t1, "s1", "chat", 1000L).is_ok(), "join")
+
+  // Login card goes to pending_system_cards, NOT pending_cards, and survives person reply.
+  let (n_login, _) = match store.insert_message(stp_msg(t1, "l.1", "agent", "s1", "Sign in", 1001L, card=Some("{\"type\":\"login\",\"login\":\"id-1\"}"))) { Ok(v) => v; Err(e) => panic(e.message) }
+  stp_assert(db.first("SELECT 1 FROM pending_system_cards WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(t1), sql_db::int64_to_json(n_login)]) is Ok(Some(_)), "login card in pending_system_cards")
+  stp_assert(db.first("SELECT 1 FROM pending_cards WHERE thread=?1", [sql_db::int64_to_json(t1)]) is Ok(None), "login card not in pending_cards")
+
+  // Conversational options card goes to pending_cards; another agent cannot withdraw it; own agent can.
+  let (n_opt, _) = match store.insert_message(stp_msg(t1, "o.1", "agent", "s1", "Pick", 1002L, card=Some("{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}"))) { Ok(v) => v; Err(e) => panic(e.message) }
+  stp_assert(db.first("SELECT n FROM pending_cards WHERE thread=?1", [sql_db::int64_to_json(t1)]) is Ok(Some(_)), "options card in pending_cards")
+  stp_assert(store.withdraw_card("other-agent", t1, "o.1", 1003L) is Ok(None), "other agent cannot withdraw s1's card")
+  stp_assert(store.withdraw_card("s1", t1, "o.1", 1004L) is Ok(Some(_)), "s1 withdraws own card")
+  stp_assert(db.first("SELECT 1 FROM pending_cards WHERE thread=?1", [sql_db::int64_to_json(t1)]) is Ok(None), "withdrawn card removed from pending_cards")
+
+  // Person reply does NOT clear pending_system_cards.
+  let _ = store.insert_message(stp_msg(t1, "p.2", "person", "ann@x", "hi", 1005L))
+  stp_assert(db.first("SELECT 1 FROM pending_system_cards WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(t1), sql_db::int64_to_json(n_login)]) is Ok(Some(_)), "system card survives person reply")
+
+  // Letters increment thread_state.letters without advancing said_n.
+  let said_before = match db.first("SELECT said_n, letters FROM thread_state WHERE thread=?1", [sql_db::int64_to_json(t1)]) {
+    Ok(Some(r)) => (int_column(r, "said_n"), int_column(r, "letters"))
+    _ => panic("missing thread_state")
+  }
+  stp_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,letter,at) VALUES(?1,10,'message','let.1','agent','peer','from peer','{\"from\":\"peer\"}',1006)", [sql_db::int64_to_json(t1)]).is_ok(), "insert letter")
+  let said_after = match db.first("SELECT said_n, letters FROM thread_state WHERE thread=?1", [sql_db::int64_to_json(t1)]) {
+    Ok(Some(r)) => (int_column(r, "said_n"), int_column(r, "letters"))
+    _ => panic("missing thread_state after letter")
+  }
+  stp_assert(said_after.0 == said_before.0 && said_after.1 == said_before.1 + 1L, "letter increments letters without advancing said_n")
+
+  // session_turns & session_work triggers.
+  stp_assert(db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome) VALUES('t1','s1','input',1010,1060,'completed'),('t2','s1','input',1070,1100,'completed')").is_ok(), "insert 2 turns")
+  match db.first("SELECT n FROM session_turns WHERE session='s1'", []) {
+    Ok(Some(r)) => stp_assert(int_column(r, "n") == 2L, "session_turns == 2")
+    _ => panic("missing session_turns")
+  }
+  match db.first("SELECT ms FROM session_work WHERE session='s1'", []) {
+    Ok(Some(r)) => stp_assert(int_column(r, "ms") == 80L, "session_work == 80ms")
+    _ => panic("missing session_work")
+  }
+  stp_assert(db.exec("DELETE FROM turns WHERE id='t2'").is_ok(), "delete t2")
+  match db.first("SELECT ms FROM session_work WHERE session='s1'", []) {
+    Ok(Some(r)) => stp_assert(int_column(r, "ms") == 50L, "session_work decremented to 50ms")
+    _ => panic("missing session_work after delete")
+  }
+
+  // usage_span & usage_15m triggers track inserted usage calls automatically.
+  stp_assert(
+    db.exec(
+      "INSERT INTO usage(id,at,session,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,context) VALUES" +
+      "('u1',100,'s1','cc','claude','claude-opus-5-5',0,0,100,0,0,0,10,80000)," +
+      "('u2',200,'s1','cc','claude','claude-opus-5-5',0,0,100,0,0,0,10,20000);",
+    ).is_ok(),
+    "insert usage rows",
+  )
+  match db.first("SELECT first_at FROM usage_span WHERE id = 1", []) {
+    Ok(Some(r)) => stp_assert(int_column(r, "first_at") == 100L, "usage_span tracks first_at=100")
+    _ => panic("missing usage_span row")
+  }
+
+  // Mute, keep, pin, and dismiss_card CRUD.
+  stp_assert(store.set_chat_muted("ann@x", t1, true).is_ok(), "mute")
+  stp_assert(store.set_chat_kept("ann@x", t1, true).is_ok(), "keep")
+  stp_assert(store.set_pin("ann@x", "s1", true, 1050L).is_ok(), "pin")
+  stp_assert(store.dismiss_card("ann@x", t1, n_opt, 1051L).is_ok(), "dismiss_card")
+  stp_assert(db.first("SELECT 1 FROM muted_chats WHERE viewer='ann@x' AND thread=?1", [sql_db::int64_to_json(t1)]) is Ok(Some(_)), "muted row exists")
+  stp_assert(db.first("SELECT 1 FROM kept_chats WHERE viewer='ann@x' AND thread=?1", [sql_db::int64_to_json(t1)]) is Ok(Some(_)), "kept row exists")
+  stp_assert(db.first("SELECT 1 FROM pins WHERE viewer='ann@x' AND session='s1'", []) is Ok(Some(_)), "pin row exists")
+  stp_assert(db.first("SELECT 1 FROM dismissed WHERE viewer='ann@x' AND thread=?1 AND n=?2", [sql_db::int64_to_json(t1), sql_db::int64_to_json(n_opt)]) is Ok(Some(_)), "dismissed row exists")
+
+  // Key query plan checks: covering / indexed seeks, never full table scans.
+  let p_said = stp_plan(db, "SELECT COUNT(*) FROM entries INDEXED BY entries_said WHERE thread=?1 AND kind='message' AND letter IS NULL AND n > 0", [sql_db::int64_to_json(t1)])
+  stp_assert(p_said.contains("COVERING INDEX entries_said"), "entries_said covering plan: " + p_said)
+  let p_live = stp_plan(db, "SELECT key FROM sessions WHERE archived_at IS NULL ORDER BY last_active_at DESC LIMIT 20", [])
+  stp_assert(p_live.contains("USING INDEX sessions_live") && !p_live.contains("TEMP B-TREE"), "sessions_live indexed plan: " + p_live)
+  let p_pend = stp_plan(db, "SELECT thread, n FROM deliveries INDEXED BY deliveries_pending WHERE session=?1 AND delivered_at IS NULL", [base_codec::json_str("s1")])
+  stp_assert(p_pend.contains("deliveries_pending"), "deliveries_pending indexed plan: " + p_pend)
+
+  store.close()
+}

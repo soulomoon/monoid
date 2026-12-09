@@ -5,6 +5,11 @@ import { after } from "node:test";
 import type { Entry as StationEntry, LockState } from "../../../shared/lock.ts";
 import { type HarnessClient, startHarness } from "./harness.ts";
 
+// The stand-in stations take a chain's new `moved` from a device, as scripts/e2e-local.sh's stations do: a station
+// refuses one `handover_disabled` otherwise (station/src/mesh/serve.ts `lockRoute`), and the worlds here that hand a
+// chain over are hosts made for tests (`handOverAuto`, `handOverByTests`), which stand for workspaces that moved before.
+process.env.STILLFAIL_ALLOW_MOVED_FOR_TESTS ??= "1";
+
 let shared: HarnessClient | null = null;
 
 export function lockHarness(): HarnessClient {

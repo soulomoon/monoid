@@ -27,6 +27,8 @@ export interface Env {
   /** Where the station's releases are read when the bucket has none of a file (releases.ts upstream): still.fail's
    * (https://app.still.fail/releases) for monoid's cloud, whose bucket holds its own apps' builds alone. */
   RELEASES_UPSTREAM?: string;
+  /** Additional comma-separated base64 Ed25519 release public keys (tests / dev clouds). */
+  STILLFAIL_RELEASE_KEYS?: string;
   /** In-memory cache TTL in seconds for changelog and release feeds on ServiceStatus (changelog.ts, status.ts). Unset: 300; "0" disables caching (for tests). */
   CHANGELOG_CACHE_SECONDS?: string;
   LOGINS: DurableObjectNamespace<LoginAttempt>;
@@ -60,9 +62,13 @@ export interface Env {
    * in (`beta` in the console); unset, there is none (index.ts).
    */
   BETA_ORIGIN?: string;
+  /** Additional HTTPS origins allowed to receive OAuth callbacks at `${origin}/oauth/callback` (comma-separated). Unset: none. */
+  OAUTH_EXTRA_ORIGINS?: string;
   /** This cloud's own relay; defaults to PUBLIC_ORIGIN (whose /relay is the relay: relay-worker.ts). The others are the
    * cloud's list (relay-registry.ts), its operator's, never a var. */
   RELAY_URL?: string;
+  L4ES_DEFAULT_URL?: string;
+  L4ES_ALLOWED_ORIGINS?: string;
   /** "globalping": the relays are probed from China's networks every half hour (probes.ts). */
   RELAY_PROBES?: string;
   /** How loaded the relays are, for the console (relay-load.ts). */
@@ -97,6 +103,12 @@ export interface Env {
    * member. Unset: they join as members, and a role given there stays. */
   OIDC_ROLE_CLAIM?: string;
   AUTH_SIGNING_KEY: string;
+  /**
+   * "1": a workspace lock's new `moved` entry is taken (src/directory/locks.ts `handover_disabled` otherwise). Only the
+   * tests' cloud says so (test/harness.ts `allowMoved`, test/dev.ts for scripts/e2e-local.sh's moved rounds); never a
+   * deployed cloud's var.
+   */
+  ALLOW_MOVED_FOR_TESTS?: string;
   ADMIN_TOKEN?: string;
   /**
    * Reads the console's bug reports, marks their status and replies to them, and nothing else (POST

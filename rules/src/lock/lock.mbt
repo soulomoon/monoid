@@ -105,6 +105,10 @@ pub let web_device_secs : Double = 2678400.0
 ///|
 let max_safe : Double = 9007199254740991.0
 
+///|
+/// The most origins a `settings` entry says.
+let max_settings_origins : Int = 16
+
 // ── what a JSON value is, as JS reads it ──────────────────────────────────────────────────────────────────────────
 
 ///|
@@ -340,10 +344,11 @@ pub fn signer(s : LockState, key : String, now : Double?) -> Signer? {
 
 ///|
 /// Whether a device or passkey of `sub` an entry signed by `by` puts in is the person's own: put in by an own one of
-/// theirs, or by an owner or admin while they have had none that signs (`was`: the same device as it stood).
+/// theirs, or by an owner or admin while they have had none that signs (`was`: the same device as it stood, the same
+/// person's with the same key: one moved to another person's name is never kept theirs).
 fn own_of(s : LockState, sub : String, by : Signer, was : Device?, key : String?) -> Bool {
   let kept = match was {
-    Some(w) => w.own && w.sign_key == key
+    Some(w) => w.own && w.sub == sub && w.sign_key == key
     None => false
   }
   @role.own_device(by.sub == sub, kept, role_named(by.role), s.signed.contains(sub))
@@ -683,6 +688,24 @@ fn step(prev : LockState, e : Json, now : Double?, c : &Crypto, in_place : Bool)
     "cloud_keys" => {
       need(@role.may(who, CloudKeys) && field(b, "keys") is Some(_), "only owners change the control plane's keys")
       out = { ..s, cloud_keys: field(b, "keys").unwrap() }
+    }
+    "settings" => {
+      // (the origins and passkeys' `rp_id` the lock checks signatures by, and with them the control plane's keys where
+      // it says them: an owner's, as the genesis's were; what a moved workspace's `open` says, said on its chain)
+      need(@role.may(who, CloudKeys), "only owners change the lock's settings")
+      let origins = arr(field(b, "origins"))
+      let ok = origins.length() >= 1 &&
+        origins.length() <= max_settings_origins &&
+        origins.iter().all(fn(o) { str(Some(o)) is Some(x) && x != "" })
+      guard ok && str(field(b, "rp_id")) is Some(rp_id) && rp_id != "" else {
+        raise Refused("settings are {origins, rp_id, cloud_keys?}")
+      }
+      out = {
+        ..s,
+        origins: origins.map(fn(o) { text_of(Some(o)).unwrap() }),
+        rp_id,
+        cloud_keys: field(b, "cloud_keys").unwrap_or(s.cloud_keys),
+      }
     }
     "disable" => {
       need(@role.may(who, Disable), "only owners turn the lock off")

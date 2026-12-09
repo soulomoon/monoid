@@ -399,3 +399,252 @@ test "comma-home-index & comma-stats: workspace paths isolated by sha256, attent
   debug_assert(live_old && live_away && removed_gone, "old day & unread station kept, missing in-window row tombstoned")
   db.close()
 }
+
+test "comma-held-reconnect: upgrading station under BEGIN IMMEDIATE lock, hold skips DELETE without trigger, and transactional prune floor rollback/commit" {
+  // 1. Upgrading index while old writer holds BEGIN IMMEDIATE lock: guard_prunes returns false, hold skips DELETE (no tombstone lost), and succeeds after unlock.
+  let root1 = scratch("comma-held-upgrade")
+  let path1 = root1 + "/comma-stats.db"
+  let db0 = match sql_db::Db::create(path1, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let init_s = match RevIndex::open(db0, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  let _ = match RevIndex::open(db0, "task_index") { Ok(i) => i; Err(e) => panic(e) }
+  let _ = match init_s.write([("tomb-k", "stats", "{\"a\":1}")], fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  let _ = match init_s.write([], fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  // Simulate pre-upgrade DB without prune triggers yet.
+  let _ = db0.exec("DROP TRIGGER IF EXISTS stats_index_pruned; DROP TRIGGER IF EXISTS task_index_pruned;")
+  db0.close()
+
+  let old = match sql_db::Db::attach(path1, wait_ms=20) { Ok(d) => d; Err(e) => panic(e.message) }
+  let next_db = match sql_db::Db::attach(path1, wait_ms=20) { Ok(d) => d; Err(e) => panic(e.message) }
+  let s_idx = match RevIndex::open(next_db, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  let t_idx = match RevIndex::open(next_db, "task_index") { Ok(i) => i; Err(e) => panic(e) }
+  let mut delete_attempts = 0
+  next_db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("DELETE FROM stats_index") { delete_attempts += 1 }
+  }))
+  let mut locked_tok = 0L
+  match old.tx(fn(ot : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    // Under BEGIN IMMEDIATE, guard_prunes() cannot install the trigger yet and must NOT mark guarded=true or run DELETE in hold().
+    let _ = ot.run("INSERT OR REPLACE INTO meta(key,value) VALUES('hold','1')", [])?
+    let sync_locked = IndexSync::new(s_idx)
+    locked_tok = sync_locked.token
+    debug_assert(!s_idx.guarded, "guard_prunes must stay guarded=false when blocked by BEGIN IMMEDIATE")
+    s_idx.hold(locked_tok, 2L)
+    debug_assert(!s_idx.guarded, "hold must keep guarded=false when trigger install fails")
+    debug_assert(delete_attempts == 0, "hold must skip DELETE when prune trigger is not installed")
+    Err(sql_db::SqlError::{ code: 0, message: "rollback" })
+  }) {
+    Err(e) => debug_assert(e.message == "rollback", "expected deliberate rollback, got: " + e.message)
+    Ok(_) => panic("expected deliberate rollback")
+  }
+  debug_assert(uc_i64(old, "SELECT COUNT(*) AS n FROM stats_index WHERE removed = 1") == 1L, "tombstone preserved while trigger missing")
+  // Once old writer releases lock, hold() installs trigger, deletes tombstone, and records pruned floor=2.
+  s_idx.hold(locked_tok, 2L)
+  s_idx.gone(locked_tok)
+  let sync_t = IndexSync::new(t_idx)
+  t_idx.gone(sync_t.token)
+  next_db.set_query_observer(None)
+  debug_assert(s_idx.guarded && t_idx.guarded, "guarded=true once triggers installed")
+  debug_assert(delete_attempts == 1, "hold executes DELETE once trigger is installed")
+  debug_assert(s_idx.pruned() == 2L, "pruned floor recorded after trigger-guarded DELETE")
+  debug_assert(uc_i64(old, "SELECT COUNT(*) AS n FROM stats_index WHERE removed = 1") == 0L, "tombstone pruned once guarded")
+  let trig_cnt = uc_i64(old, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name IN ('stats_index_pruned', 'task_index_pruned')")
+  debug_assert(trig_cnt == 2L, "both prune triggers installed after lock released")
+  next_db.close()
+  old.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root1)
+
+  // 2. Transactional prune floor rollback/commit across two connections survives reopen.
+  let root2 = scratch("comma-pruned-tx")
+  let path2 = root2 + "/stats.db"
+  let db2 = match sql_db::Db::create(path2, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let old2 = match sql_db::Db::attach(path2, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let idx2 = match RevIndex::open(db2, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  let tmp_s = IndexSync::new(idx2)
+  idx2.gone(tmp_s.token)
+  let _ = match idx2.write([("chat1", "task", "{\"creator\":\"p1\"}"), ("chat2", "task", "{\"creator\":\"p2\"}")], fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  let _ = match idx2.write([], fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  match old2.tx(fn(ot : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let del_r = ot.run("DELETE FROM stats_index WHERE removed = 1", [])?
+    debug_assert(del_r == 2, "rolled-back DELETE touched 2 tombstones")
+    Err(sql_db::SqlError::{ code: 0, message: "force rollback" })
+  }) {
+    Err(e) => debug_assert(e.message == "force rollback", "expected deliberate rollback, got: " + e.message)
+    Ok(_) => panic("expected deliberate rollback")
+  }
+  debug_assert(idx2.pruned() == 0L, "rolled back prune leaves floor at 0")
+  match old2.run("DELETE FROM stats_index WHERE removed = 1", []) {
+    Ok(r) => debug_assert(r == 2, "committed DELETE pruned 2 tombstones")
+    Err(e) => panic(e.message)
+  }
+  debug_assert(idx2.pruned() == 4L, "committed prune advances floor to 4")
+  old2.close()
+  db2.close()
+  let reopened = match sql_db::Db::attach(path2, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let idx2_re = match RevIndex::open(reopened, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  debug_assert(idx2_re.pruned() == 4L, "prune floor survives reopen")
+  reopened.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root2)
+}
+
+test "comma-stats-keys: multi-page (>205 sessions + 800-char key) reset and external handover write retained across apply" {
+  // 1. Multi-page reset with 205 sessions + 800-char session key produces unique NUL-free <=512B keys and matching tombstone.
+  let (db, idx) = ad_open("stats_index")
+  let rows_json : Array[base_codec::Json] = []
+  let long_sess = "long-" + ad_repeat("x", 800)
+  for i in 0..<205 {
+    rows_json.push(ad_json("{\"day\":\"2026-11-02\",\"session\":\"session-" + i.to_string() + "\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}"))
+  }
+  rows_json.push(ad_json("{\"day\":\"2026-11-02\",\"session\":\"" + long_sess + "\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}"))
+  let sr = StationRows::{ station: None, usage: Some(base_codec::json_obj([("rows", base_codec::json_arr(rows_json)), ("people", base_codec::json_obj([]))])), chats: [] }
+  let _ = match idx.write(comma_stats_rows_of(sr, "2026-11-01"), fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  let sync = IndexSync::new(idx)
+  let mut held = IndexHeld::{ epoch: Some("old"), through: 0L }
+  let remote : Map[String, String] = Map::new()
+  let mut pages = 0
+  let mut key_s1 = ""
+  while true {
+    let p = match ad_next(sync, idx, held, index_stats_wire) { Some(p) => p; None => break }
+    let is_reset = prop(p, "reset") is Bool(true)
+    debug_assert(is_reset == (pages == 0), "reset only on page 0")
+    if is_reset { remote.clear() }
+    for r in ad_rows(p) {
+      let k = field(r, "key")
+      debug_assert(!k.contains("\u{0}") && k.to_bytes().length() <= 512, "NUL-free <=512B wire key")
+      debug_assert(!remote.contains(k), "unique wire key")
+      let sname = field(prop(r, "row"), "session")
+      remote.set(k, sname)
+      if sname == "session-1" { key_s1 = k }
+    }
+    held = IndexHeld::{ epoch: Some(field(p, "epoch")), through: ad_num(p, "through") }
+    pages += 1
+  }
+  debug_assert(pages > 1 && remote.length() == 206 && key_s1 != "", "multi-page reset delivered all 206 sessions")
+  // Remove session-1 -> matching tombstone key emitted.
+  let rows_less : Array[base_codec::Json] = []
+  for i in 0..<205 {
+    if i == 1 { continue }
+    rows_less.push(ad_json("{\"day\":\"2026-11-02\",\"session\":\"session-" + i.to_string() + "\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}"))
+  }
+  rows_less.push(ad_json("{\"day\":\"2026-11-02\",\"session\":\"" + long_sess + "\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}"))
+  let sr2 = StationRows::{ station: None, usage: Some(base_codec::json_obj([("rows", base_codec::json_arr(rows_less)), ("people", base_codec::json_obj([]))])), chats: [] }
+  let _ = match idx.write(comma_stats_rows_of(sr2, "2026-11-01"), fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  let tomb_p = match ad_next(sync, idx, held, index_stats_wire) { Some(p) => p; None => panic("tombstone page") }
+  let trs = ad_rows(tomb_p)
+  debug_assert(trs.length() == 1 && field(trs[0], "key") == key_s1 && prop(trs[0], "removed") is Bool(true), "exact tombstone key for session-1")
+  idx.gone(sync.token)
+  db.close()
+
+  // 2. External handover write by another connection is sent and retained with 0 changes on subsequent apply.
+  let root = scratch("comma-stats-handover")
+  let path = root + "/comma-stats.db"
+  let db2 = match sql_db::Db::create(path, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let idx2 = match RevIndex::open(db2, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  let sr_a = StationRows::{ station: None, usage: Some(ad_json("{\"rows\":[{\"day\":\"2026-11-02\",\"session\":\"a\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}],\"people\":{}}")), chats: [] }
+  let _ = idx2.write(comma_stats_rows_of(sr_a, "2026-11-01"), fn(_j : base_codec::Json) -> Bool { true })
+  let sync2 = IndexSync::new(idx2)
+  let first = match ad_next(sync2, idx2, IndexHeld::{ epoch: None, through: 0L }, index_stats_wire) { Some(p) => p; None => panic("first") }
+  let older = match sql_db::Db::attach(path, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let sr_b = StationRows::{ station: None, usage: Some(ad_json("{\"rows\":[{\"day\":\"2026-11-02\",\"session\":\"b\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}],\"people\":{}}")), chats: [] }
+  let b_rows = comma_stats_rows_of(sr_b, "2026-11-01")
+  let next_rev = idx2.rev() + 1L
+  ad_put(older, "stats_index", b_rows[0].0, next_rev, b_rows[0].2)
+  ad_set_rev(older, "stats_index", next_rev)
+  older.close()
+  let nxt = match ad_next(sync2, idx2, IndexHeld::{ epoch: Some(field(first, "epoch")), through: ad_num(first, "through") }, index_stats_wire) { Some(p) => p; None => panic("nxt") }
+  let nrs = ad_rows(nxt)
+  debug_assert(nrs.length() == 1 && field(prop(nrs[0], "row"), "session") == "b" && field(nrs[0], "key") != field(ad_rows(first)[0], "key"), "external handover row sent with distinct key")
+  let sr_ab = StationRows::{ station: None, usage: Some(ad_json("{\"rows\":[{\"day\":\"2026-11-02\",\"session\":\"a\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5},{\"day\":\"2026-11-02\",\"session\":\"b\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}],\"people\":{}}")), chats: [] }
+  let chg = match idx2.write(comma_stats_rows_of(sr_ab, "2026-11-01"), fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  debug_assert(chg == 0, "subsequent apply retains external handover write with 0 changes")
+  idx2.gone(sync2.token)
+  db2.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "comma-held-reconnect: open existing index under BEGIN IMMEDIATE lock and single-snapshot floor+rows WAL interleaving" {
+  // 1. Opening existing stats_index & task_index while old writer holds write lock succeeds; guard_prunes defers until unlocked.
+  let root1 = scratch("comma-held-open-lock")
+  let path1 = root1 + "/comma-stats.db"
+  let prior = match sql_db::Db::create(path1, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = match RevIndex::open(prior, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  let _ = match RevIndex::open(prior, "task_index") { Ok(i) => i; Err(e) => panic(e) }
+  prior.close()
+
+  let old = match sql_db::Db::attach(path1, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let next = match sql_db::Db::attach(path1, wait_ms=20) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut opened_stats_opt : Option[RevIndex] = None
+  let mut opened_tasks_opt : Option[RevIndex] = None
+  match old.tx(fn(_ot : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let os = match RevIndex::open(next, "stats_index") { Ok(i) => i; Err(e) => panic("open stats under lock: " + e) }
+    let ot = match RevIndex::open(next, "task_index") { Ok(i) => i; Err(e) => panic("open tasks under lock: " + e) }
+    debug_assert(!os.guard_prunes(), "guard_prunes defers while old holds write lock")
+    opened_stats_opt = Some(os)
+    opened_tasks_opt = Some(ot)
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+  let os = match opened_stats_opt { Some(v) => v; None => panic("os") }
+  let ot = match opened_tasks_opt { Some(v) => v; None => panic("ot") }
+  let s1 = IndexSync::new(os)
+  let s2 = IndexSync::new(ot)
+  os.gone(s1.token)
+  ot.gone(s2.token)
+  let trig_n = match old.first("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name IN ('stats_index_pruned', 'task_index_pruned')", []) {
+    Ok(Some(r)) => json_int64_of(sql_db::row_val(r, "n"))
+    _ => 0L
+  }
+  debug_assert(trig_n == 2L, "both prune triggers installed after lock released")
+  next.close()
+  old.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root1)
+
+  // 2. Single-snapshot floor+rows interleaving: concurrent WAL prune inside reset_if does not hide tombstone from same read_next_page snapshot.
+  let root2 = scratch("comma-held-snapshot")
+  let path2 = root2 + "/stats.db"
+  let db = match sql_db::Db::create(path2, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.exec("PRAGMA journal_mode = WAL")
+  let other = match sql_db::Db::attach(path2, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let idx = match RevIndex::open(db, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  let _ = idx.guard_prunes()
+  let _ = match idx.write([("chat", "task", "{\"creator\":\"person1\"}")], fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  let ep = idx.epoch()
+  let _ = match idx.write([], fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  let mut visited = false
+  let np = match read_next_page(
+    idx,
+    IndexHeld::{ epoch: Some(ep), through: 1L },
+    index_stats_wire,
+    fn(_floor : Int64, _rev : Int64, _e : String) -> Bool {
+      if !visited {
+        visited = true
+        let _ = other.exec("DELETE FROM stats_index WHERE removed = 1")
+      }
+      false
+    },
+    INDEX_PAGE_ROWS,
+  ) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(visited, "concurrent WAL prune ran inside read snapshot")
+  let page_j = match np.page { Some(raw) => ad_json(raw); None => panic("expected page with tombstone") }
+  let rows = ad_rows(page_j)
+  debug_assert(rows.length() == 1 && prop(rows[0], "removed") is Bool(true), "snapshot still sees tombstone before concurrent prune")
+  debug_assert(idx.pruned() == 2L, "concurrent prune advanced pruned floor to 2")
+  other.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root2)
+
+  // 3. Oversized single-row stats.index page (>64 KiB) emits 1 row and leaves later row pending (comma-index-refusal).
+  let (db3, idx3) = ad_open("stats_index")
+  let agents : Array[base_codec::Json] = []
+  for i in 0..<1700 {
+    agents.push(base_codec::json_obj([("id", base_codec::json_str("agent-" + i.to_string())), ("model", base_codec::json_str("example-model"))]))
+  }
+  let big_chat = base_codec::json_stringify(base_codec::json_obj([("thread", base_codec::json_int(1)), ("title", base_codec::json_str("Crowded")), ("agents", base_codec::json_arr(agents))]))
+  let _ = match idx3.write([("1", "task", big_chat), ("2", "task", "{\"thread\":2,\"title\":\"Later\",\"agents\":[]}")], fn(_j : base_codec::Json) -> Bool { true }) { Ok(n) => n; Err(e) => panic(e) }
+  let sync3 = IndexSync::new(idx3)
+  let p3 = match ad_next(sync3, idx3, IndexHeld::{ epoch: None, through: 0L }, index_stats_wire) { Some(p) => p; None => panic("p3") }
+  let rows3 = ad_rows(p3)
+  debug_assert(rows3.length() == 1, "oversized single-row page sends 1 row")
+  debug_assert(base_codec::json_stringify(base_codec::json_arr(rows3)).to_bytes().length() > 65536, "single row exceeds 64 KiB")
+  debug_assert(ad_num(p3, "through") < idx3.rev(), "later row remains pending when oversized page is refused")
+  idx3.gone(sync3.token)
+  db3.close()
+}

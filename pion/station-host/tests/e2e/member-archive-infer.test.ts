@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { loadAddon, type Connection } from "../../../../station/src/mesh/endpoint.ts";
@@ -179,7 +179,16 @@ test("a chat archived and packed comes back whole as a member shows it again: it
     assert.equal(back.archived_at, null);
     assert.ok(back.shown_at !== null, "shown by hand: shown_at set");
     assert.equal(rows<{ h: number | null }>(data, "SELECT hidden_at AS h FROM threads WHERE id = ?", thread)[0]!.h, null, "its chat shown");
-    await given("the room restored", () => !existsSync(join(room, "workspace.tar.zst")) && !existsSync(join(room, "cold")) && existsSync(transcript), host.err, 30000);
+    await given(
+      "the room restored",
+      () =>
+        !existsSync(join(room, "workspace.tar.zst")) &&
+        !existsSync(join(room, "cold")) &&
+        existsSync(transcript) &&
+        !existsSync(join(data, "archive", "transcripts", `${key}.jsonl.zst`)),
+      host.err,
+      30000,
+    );
     assert.equal(readFileSync(join(workspace, "a.txt"), "utf8"), "alpha\n");
     assert.equal(readFileSync(join(workspace, "sub", "deep", "b.txt"), "utf8"), "beta\n");
     assert.equal(readFileSync(join(workspace, "link"), "utf8"), "alpha\n", "the link a link again");
@@ -196,21 +205,32 @@ test("a chat archived and packed comes back whole as a member shows it again: it
     await given("the stream told the chat changed", () => told.text.includes("event: chat-changed") && told.text.includes(`"thread":${thread}`), () => told.text.slice(-500));
 
     // Archived and shown again by its chat: answered with the chat.
-    assert.equal((await ask(conn, "POST", `/threads/${thread}/archive`)).status, 200);
+    const rearchived = await ask(conn, "POST", `/threads/${thread}/archive`);
+    assert.equal(rearchived.status, 200, rearchived.text);
     const again = await ask(conn, "DELETE", `/threads/${thread}/archive`);
     assert.equal(again.status, 200, again.text);
     assert.equal(again.json.id, thread, again.text);
     assert.equal(rows<{ a: number | null }>(data, "SELECT archived_at AS a FROM sessions WHERE key = ?", key)[0]!.a, null);
-    assert.equal((await ask(conn, "DELETE", `/threads/999999/archive`)).status, 404, "a chat not here");
+    const missing = await ask(conn, "DELETE", `/threads/999999/archive`);
+    assert.equal(missing.status, 404, `a chat not here: ${missing.text}`);
 
     // Archived by the station and packed: a message brings it back, and its turn waits for its files (hub.ts
     // `restoreArchive`): the agent starts in its whole tree.
     write(data, "UPDATE sessions SET archived_at = ?, archived_by = 'auto' WHERE key = ?", Date.now(), key);
     write(data, "UPDATE threads SET hidden_at = ?, hidden_by = 'auto' WHERE id = ?", Date.now(), thread);
     pack(data, key, workspace, [transcript]);
+    const endedBefore = rows<{ n: number }>(data, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ? AND ended_at IS NOT NULL", key)[0]!.n;
     const sent = await ask(conn, "POST", `/threads/${thread}/messages`, { text: "back again" });
     assert.equal(sent.status, 200, sent.text);
     await given("its agent ran in the restored room", () => existsSync(join(out, "started")) && readFileSync(join(out, "started"), "utf8").includes(sid), host.err, 30000);
+    await given(
+      "the restored turn ended before re-archiving",
+      () =>
+        rows<{ n: number }>(data, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ? AND ended_at IS NOT NULL", key)[0]!.n > endedBefore &&
+        rows<{ n: number }>(data, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ? AND ended_at IS NULL", key)[0]!.n === 0,
+      host.err,
+      30000,
+    );
     assert.equal(readFileSync(join(workspace, "a.txt"), "utf8"), "alpha\n");
     assert.ok(!existsSync(join(room, "cold")) && !existsSync(join(room, "workspace.tar.zst")));
     assert.equal(rows<{ a: number | null }>(data, "SELECT archived_at AS a FROM sessions WHERE key = ?", key)[0]!.a, null, "brought back by the message");
@@ -322,6 +342,243 @@ test("a chat's title and a selection's intent asked of a model run text-only for
     const runs = readFileSync(join(out, "helper-args"), "utf8").trim().split("\n").filter((l) => l.startsWith("-p "));
     assert.equal(runs.length, 3, runs.join("\n"));
     for (const r of runs) assert.ok(!existsSync(/--append-system-prompt-file (\S+)/.exec(r)![1]!), "instructions let go");
+  } finally {
+    await ep.close();
+    await host.stop();
+  }
+});
+
+test("member GET /events?live=<key> streams initial history, SessionUsage contract, incremental transcript appends, and transcript_lengths", { skip, timeout: 60000 }, async () => {
+  const s = station();
+  const { host, ep, conn } = await start(s);
+  const data = s.a.data;
+  try {
+    const made = await ask(conn, "POST", "/sessions", { runtime: "claude", profile: "p", title: "Live SSE chat" });
+    assert.equal(made.status, 200, made.text);
+    const key = made.json.key as string;
+    const workspace = realpathSync(rows<{ workspace: string }>(data, "SELECT workspace FROM sessions WHERE key = ?", key)[0]!.workspace);
+    const sid = randomUUID();
+    write(data, "UPDATE sessions SET runtime_session_id = ? WHERE key = ?", sid, key);
+    write(
+      data,
+      "INSERT INTO usage_totals(session,runtime,model,fast,calls,input,cache_read,cache_write,cache_write_long,output) VALUES(?, 'claude', 'claude-opus-5-5', 0, 2, 120, 30, 15, 0, 45)",
+      key,
+    );
+    const proj = join(data, "transcripts", "claude", claudeProject(workspace));
+    mkdirSync(proj, { recursive: true });
+    const transcript = join(proj, `${sid}.jsonl`);
+    const line1 = JSON.stringify({ type: "user", timestamp: "2026-12-08T10:00:00.000Z", message: { role: "user", content: "initial live prompt" } }) + "\n";
+    const line2 = JSON.stringify({ type: "assistant", timestamp: "2026-12-08T10:00:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "initial live history" }] } }) + "\n";
+    writeFileSync(transcript, line1 + line2);
+
+    const stream = await conn.openBi();
+    await writeLine(stream, { method: "GET", path: `/admin/api/events?noping=1&live=${encodeURIComponent(key)}&from=0&last=10`, headers: {} });
+    await stream.finish();
+    const reader = new LineReader(stream);
+    const head = await reader.line();
+    assert.equal(head.status, 200, JSON.stringify(head));
+    const events: Array<{ event: string; data: any }> = [];
+    let buf = "";
+    const parseBuf = () => {
+      for (;;) {
+        const idx = buf.indexOf("\n\n");
+        if (idx < 0) return;
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let ev = "";
+        let dataLine = "";
+        for (const l of block.split("\n")) {
+          if (l.startsWith("event: ")) ev = l.slice(7).trim();
+          else if (l.startsWith("data: ")) dataLine += l.slice(6);
+        }
+        if (ev && dataLine) {
+          try { events.push({ event: ev, data: JSON.parse(dataLine) }); } catch {}
+        }
+      }
+    };
+    void (async () => {
+      for (;;) {
+        const chunk = await reader.chunk().catch(() => null);
+        if (chunk === null) return;
+        buf += chunk.toString("utf8");
+        parseBuf();
+      }
+    })();
+
+    await given(
+      "initial live history delivered over SSE",
+      () => events.some((e) => e.event === "live" && e.data?.key === key && JSON.stringify(e.data).includes("initial live history")),
+      host.err,
+      15000,
+    );
+    await given(
+      "SessionUsage delivered with modelCalls/inputTokens/cachedTokens/outputTokens",
+      () => events.some((e) => {
+        if (e.event !== "live" || e.data?.key !== key) return false;
+        const u = e.data?.usage ?? (e.data?.type === "usage" ? e.data.usage : null);
+        return u && u.modelCalls === 2 && u.inputTokens === 165 && u.cachedTokens === 30 && u.outputTokens === 45;
+      }),
+      host.err,
+      10000,
+    );
+    await given(
+      "on_length persisted transcript_lengths row",
+      () => rows<{ n: number }>(data, "SELECT n FROM transcript_lengths WHERE session = ?", key).some((r) => r.n >= 2),
+      host.err,
+      10000,
+    );
+
+    const line3 = JSON.stringify({ type: "assistant", timestamp: "2026-12-08T10:00:05.000Z", message: { role: "assistant", content: [{ type: "text", text: "appended live delta" }] } }) + "\n";
+    appendFileSync(transcript, line3);
+    await given(
+      "incremental live delta delivered over SSE after transcript append",
+      () => events.some((e) => e.event === "live" && e.data?.key === key && JSON.stringify(e.data).includes("appended live delta")),
+      () => `events=${JSON.stringify(events)}\n${host.err()}`,
+      15000,
+    );
+  } finally {
+    await ep.close();
+    await host.stop();
+  }
+});
+
+test("member GET /events pairs per-key from/last, honors last=0, ignores spare open for idle replay, and pushes 0->1 SessionUsage updates", { skip, timeout: 60000 }, async () => {
+  const s = station();
+  const { host, ep, conn } = await start(s);
+  const data = s.a.data;
+  const openSse = async (path: string) => {
+    const stream = await conn.openBi();
+    await writeLine(stream, { method: "GET", path: "/admin/api" + path, headers: {} });
+    await stream.finish();
+    const reader = new LineReader(stream);
+    const head = await reader.line();
+    assert.equal(head.status, 200, JSON.stringify(head));
+    const events: Array<{ event: string; data: any }> = [];
+    let buf = "";
+    const parseBuf = () => {
+      for (;;) {
+        const idx = buf.indexOf("\n\n");
+        if (idx < 0) return;
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let ev = "";
+        let dataLine = "";
+        for (const l of block.split("\n")) {
+          if (l.startsWith("event: ")) ev = l.slice(7).trim();
+          else if (l.startsWith("data: ")) dataLine += l.slice(6);
+        }
+        if (ev && dataLine) {
+          try { events.push({ event: ev, data: JSON.parse(dataLine) }); } catch {}
+        }
+      }
+    };
+    void (async () => {
+      for (;;) {
+        const chunk = await reader.chunk().catch(() => null);
+        if (chunk === null) return;
+        buf += chunk.toString("utf8");
+        parseBuf();
+      }
+    })();
+    return { stream, events };
+  };
+  const makeSessionWithTranscript = async (title: string, lines: string[]) => {
+    const made = await ask(conn, "POST", "/sessions", { runtime: "claude", profile: "p", title });
+    assert.equal(made.status, 200, made.text);
+    const key = made.json.key as string;
+    const workspace = realpathSync(rows<{ workspace: string }>(data, "SELECT workspace FROM sessions WHERE key = ?", key)[0]!.workspace);
+    const sid = randomUUID();
+    write(data, "UPDATE sessions SET runtime_session_id = ? WHERE key = ?", sid, key);
+    const proj = join(data, "transcripts", "claude", claudeProject(workspace));
+    mkdirSync(proj, { recursive: true });
+    const transcript = join(proj, `${sid}.jsonl`);
+    writeFileSync(transcript, lines.join(""));
+    return { key, sid, transcript };
+  };
+  try {
+    const aLines = [
+      JSON.stringify({ type: "user", timestamp: "2026-12-08T10:00:00.000Z", message: { role: "user", content: "A-zero" } }) + "\n",
+      JSON.stringify({ type: "assistant", timestamp: "2026-12-08T10:00:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "A-one" }] } }) + "\n",
+    ];
+    const bLines = [
+      JSON.stringify({ type: "user", timestamp: "2026-12-08T10:00:00.000Z", message: { role: "user", content: "B-zero" } }) + "\n",
+      JSON.stringify({ type: "assistant", timestamp: "2026-12-08T10:00:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "B-one" }] } }) + "\n",
+    ];
+    const sessA = await makeSessionWithTranscript("Paired A", aLines);
+    const sessB = await makeSessionWithTranscript("Paired B", bLines);
+
+    // (a) Multi-key paired cursors: A(from=0,last=10) + B(from=1,last=1)
+    const multi = await openSse(
+      `/events?noping=1&live=${encodeURIComponent(sessA.key)}&from=0&last=10&live=${encodeURIComponent(sessB.key)}&from=1&last=1`,
+    );
+    await given(
+      "paired A and B timelines delivered",
+      () =>
+        multi.events.some((e) => e.event === "live" && e.data?.key === sessA.key && e.data?.type === "timeline") &&
+        multi.events.some((e) => e.event === "live" && e.data?.key === sessB.key && e.data?.type === "timeline"),
+      () => `multi=${JSON.stringify(multi.events)}\n${host.err()}`,
+      15000,
+    );
+    const aTl = multi.events.find((e) => e.event === "live" && e.data?.key === sessA.key && e.data?.type === "timeline")!.data;
+    const bTl = multi.events.find((e) => e.event === "live" && e.data?.key === sessB.key && e.data?.type === "timeline")!.data;
+    assert.equal(aTl.start, 0, JSON.stringify(aTl));
+    assert.equal(aTl.entries.length, 2, JSON.stringify(aTl));
+    assert.equal(bTl.start, 1, JSON.stringify(bTl));
+    assert.equal(bTl.entries.length, 1, JSON.stringify(bTl));
+    assert.ok(JSON.stringify(bTl.entries[0]).includes("B-one") && !JSON.stringify(bTl).includes("B-zero"), JSON.stringify(bTl));
+
+    // (b) last=0 means unbounded (returns all 2 entries from start=0)
+    const unbounded = await openSse(`/events?noping=1&live=${encodeURIComponent(sessB.key)}&from=0&last=0`);
+    await given(
+      "last=0 timeline delivered with all entries",
+      () => unbounded.events.some((e) => e.event === "live" && e.data?.key === sessB.key && e.data?.type === "timeline"),
+      () => `unbounded=${JSON.stringify(unbounded.events)}\n${host.err()}`,
+      15000,
+    );
+    const uTl = unbounded.events.find((e) => e.event === "live" && e.data?.key === sessB.key && e.data?.type === "timeline")!.data;
+    assert.equal(uTl.start, 0, JSON.stringify(uTl));
+    assert.equal(uTl.entries.length, 2, JSON.stringify(uTl));
+
+    // (c) running=1&spare=1&open=<idle> must NOT replay idle session timeline
+    const spare = await openSse(`/events?noping=1&running=1&spare=1&open=${encodeURIComponent(sessA.key)}`);
+    await given("spare stream opened", () => spare.events.some((e) => e.event === "made"), host.err, 10000);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(
+      spare.events.some((e) => e.event === "live" && e.data?.key === sessA.key && e.data?.type === "timeline"),
+      false,
+      `idle session in spare open must not replay timeline: ${JSON.stringify(spare.events)}`,
+    );
+
+    // (d) Empty session (0 calls): initial frame carries zero-value SessionUsage (non-null), then appending
+    //     a real Claude assistant record with input=7/output=9 pushes modelCalls=1 on the SAME open connection.
+    const sessU = await makeSessionWithTranscript("Zero to One Usage", [
+      JSON.stringify({ type: "user", timestamp: "2026-12-08T10:00:00.000Z", message: { role: "user", content: "count me" } }) + "\n",
+    ]);
+    const liveU = await openSse(`/events?noping=1&live=${encodeURIComponent(sessU.key)}&from=0&last=10`);
+    await given(
+      "initial frame carries zero-value SessionUsage",
+      () => liveU.events.some((e) => e.event === "live" && e.data?.key === sessU.key && e.data?.type === "timeline" && e.data?.usage?.modelCalls === 0 && e.data?.usage?.inputTokens === 0 && e.data?.usage?.outputTokens === 0),
+      () => `liveU=${JSON.stringify(liveU.events)}\n${host.err()}`,
+      15000,
+    );
+    const countedLine = JSON.stringify({
+      type: "assistant",
+      timestamp: new Date().toISOString(),
+      message: {
+        id: "msg_r5_usage_1",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        usage: { input_tokens: 7, output_tokens: 9 },
+        content: [{ type: "text", text: "counted reply" }],
+      },
+    }) + "\n";
+    appendFileSync(sessU.transcript, countedLine);
+    await given(
+      "same open SSE connection receives modelCalls=1 SessionUsage update after counter saves",
+      () => liveU.events.some((e) => e.event === "live" && e.data?.key === sessU.key && e.data?.usage?.modelCalls === 1 && e.data?.usage?.inputTokens === 7 && e.data?.usage?.outputTokens === 9),
+      () => `totals=${JSON.stringify(rows(data, "SELECT * FROM usage_totals WHERE session = ?", sessU.key))} files=${JSON.stringify(rows(data, "SELECT * FROM usage_files WHERE session = ?", sessU.key))} liveU=${JSON.stringify(liveU.events)}\n${host.err()}`,
+      8000,
+    );
   } finally {
     await ep.close();
     await host.stop();

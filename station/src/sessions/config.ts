@@ -4,13 +4,15 @@
 // its home made absolute and what parse_config derives added: name, runtimes, models, backgroundOnMessage.
 import { isAbsolute, join } from "node:path";
 import { afreshThreshold } from "../../../client/core-ts/src/cache-policy.ts";
+import { contextDefaultOf } from "./context-cap.ts";
 import { agyBaseModel } from "../agents/agy.ts";
 import { devinFusionBase, splitDevinFusion } from "../agents/devin.ts";
 import { runtimeKind, runtimeLabel, type Profile as RuntimeProfile } from "../agents/runtime.ts";
 import { profileRuntimes, profileService, type Runtime } from "../agents/profiles.ts";
 import { baseModelKey } from "../accounts/models.ts";
 import { modelKey } from "../read/usage.ts";
-import { tr, type Lang } from "../ops/i18n.ts";
+import type { Lang } from "../ops/i18n.ts";
+import { type NoticeCode, code, render } from "../ops/notice-code.ts";
 
 export type { Runtime };
 
@@ -36,6 +38,8 @@ export type Profile = RuntimeProfile & {
   claudeArtifacts?: boolean;
   /// An Antigravity CLI subscription's quota: false, asked of its CLI alone, never of Google's API beside it (absent: on).
   directQuota?: boolean;
+  /// An Antigravity CLI subscription's opt-in local proxy to cut stalled Google upstream streams early (absent/false: off).
+  agyFastReset?: boolean;
   /// A stopped profile keeps its credentials and models but cannot be chosen for work.
   enabled?: boolean;
   /// The workspaces kept from it (home or joined): every workspace the station is in runs on it but these.
@@ -46,15 +50,33 @@ export type Profile = RuntimeProfile & {
   newAccountProtection?: boolean;
   /// User-configured priority rank for API key profiles (non-negative integer, smaller = higher priority).
   priority?: number;
+  /// The most context a chat on it that chose none runs with, in tokens (context-cap.ts); absent: the model's whole window.
+  contextDefault?: number;
 };
 
 export type ConnectMode = "multi-session" | "single-session";
 
-/// What a connect's bot is on: Slack, Feishu (src/feishu; Lark too), Comma (src/comma: Comma's Tasks), or an IM server of
-/// AFK-surf/group (src/group: a member of it).
-export type ConnectKind = "slack" | "feishu" | "comma" | "group";
+/// What a connect's bot is on: Slack, Feishu (src/feishu; Lark too), Comma (src/comma: Comma's Tasks), an IM server of
+/// AFK-surf/group (src/group: a member of it), or personal WeChat via ClawBot/iLink (src/weixin).
+export type ConnectKind = "slack" | "feishu" | "comma" | "group" | "weixin";
 
-export type ConnectBind = { runtime: Runtime; profile?: string; profiles?: string[]; model?: string; effort?: string };
+export type ConnectBind = {
+  runtime: Runtime;
+  profile?: string;
+  profiles?: string[];
+  model?: string;
+  effort?: string;
+  /// Its new conversations' run chosen by how demanding their first message is (model-tiers.ts): its runtime, model,
+  /// effort and profile(s) above are `medium`'s, as a station or core from before reads them.
+  auto?: AutoBind;
+};
+
+/// How demanding a new conversation's work is (model-tiers.ts).
+export type Tier = "low" | "medium" | "high";
+export const TIERS: readonly Tier[] = ["low", "medium", "high"];
+
+/// A connect's automatic run as config.json keeps it: the decision model asked and each tier's run.
+export type AutoBind = { decisionModel: string; tiers: Record<Tier, ConnectBind> };
 
 export type Connect = {
   id: string;
@@ -70,9 +92,15 @@ export type Connect = {
   workerBind?: ConnectBind;
   /// The workspace it was added in, whose chats its sessions are; absent: the home one.
   workspace?: string;
+  /// Whether its new conversations show in the lists (visibility.ts): absent, `show`; `hide` keeps each out of them
+  /// (their 「已隐藏」 view) and `auto` asks a decision model of the first message. A Comma connect's Workers' alone.
+  defaultVisibility?: DefaultVisibility;
   /// One of another station whose chats run here (connects/remote.ts), not config.json's.
   remote?: true;
 };
+
+export type DefaultVisibility = "show" | "hide" | "auto";
+export const defaultVisibilityOf = (v: unknown): DefaultVisibility | undefined => (v === "hide" || v === "auto" ? v : undefined);
 
 /// decision.rs `DecisionRule`: the completion review after all_done, and the model it asks.
 export type DecisionRule = { enabled: boolean; model: string | null };
@@ -113,6 +141,9 @@ export type HubConfig = {
   afreshWhenCold: boolean;
   /// Estimated USD to reread a cold cache at which the station defaults to starting afresh.
   afreshAbove: number;
+  /// An Antigravity CLI chat's cache is taken to be over an hour after its last call (cache-policy.ts `AGY_CACHE_MS`);
+  /// off, its cache is never taken to be over (Gemini says nothing of it).
+  agyColdAfterHour: boolean;
 };
 
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
@@ -130,7 +161,7 @@ const machineName = (name: string | undefined) => name?.replace(/（本机）$| 
 /// config.json name (`found` and opt-in ones such as Devin Fusion combinations, accounts/index.ts `allowedModels`).
 /// A connect's `bind` (or a Comma connect's `workerBind`) as config.json has it: its runtime (Claude if none), model,
 /// effort and the profile(s) its sessions keep to.
-function connectBindOf(bind: any): ConnectBind {
+function connectBindOf(bind: any, withAuto = true): ConnectBind {
   const bindProfiles: string[] = Array.isArray(bind.profiles)
     ? [...new Set<string>(bind.profiles.filter((x: unknown): x is string => typeof x === "string" && x.trim() !== "").map((x: string) => x.trim()))]
     : [];
@@ -141,7 +172,23 @@ function connectBindOf(bind: any): ConnectBind {
     ...(bindProfiles.length > 0 ? { profiles: bindProfiles } : singleProfile !== undefined ? { profiles: [singleProfile] } : {}),
     model: nonEmpty(bind.model),
     effort: nonEmpty(bind.effort),
+    ...(withAuto ? autoBindOf(bind.auto) : {}),
   };
+}
+
+/// `bind.auto` as config.json has it: none unless it names its decision model and every tier's run.
+function autoBindOf(auto: any): { auto?: AutoBind } {
+  if (auto === null || typeof auto !== "object" || Array.isArray(auto)) return {};
+  const decisionModel = nonEmpty(auto.decisionModel);
+  const tiers = auto.tiers;
+  if (decisionModel === undefined || tiers === null || typeof tiers !== "object") return {};
+  const out = {} as Record<Tier, ConnectBind>;
+  for (const tier of TIERS) {
+    const t = tiers[tier];
+    if (t === null || typeof t !== "object" || Array.isArray(t) || runtimeKind(t.runtime) === undefined) return {};
+    out[tier] = connectBindOf(t, false);
+  }
+  return { auto: { decisionModel, tiers: out } };
 }
 
 export function hubConfig(
@@ -163,6 +210,8 @@ export function hubConfig(
     delete (base as any).maxConcurrentSessions;
     delete (base as any).priority;
     delete (base as any).disabledModels;
+    delete (base as any).contextDefault;
+    const contextDefault = contextDefaultOf(p.contextDefault);
     const maxConcurrentSessions =
       typeof p.maxConcurrentSessions === "number" && Number.isInteger(p.maxConcurrentSessions) && p.maxConcurrentSessions > 0
         ? p.maxConcurrentSessions
@@ -176,15 +225,27 @@ export function hubConfig(
     const service = profileService(base);
     if (allRuntimes[0] === undefined) delete base.runtime;
     const listed = allRuntimes.length > 0 ? found(String(p.id)) : null;
-    // A subscription's check lists what its account's tier runs now (Free or Pro): a model config.json names that the
-    // tier does not run (named before a downgrade) is left out, or the pool picks the account for it and its start
-    // fails. Only a check that listed models says so: an API key's or gateway's list, or none yet (not checked, or the
-    // check failed), says nothing of what it leaves out, so those still run every model named.
-    const subscription = p.access !== null && typeof p.access === "object" && p.access.kind === "subscription";
+    // A subscription's check lists what its account's tier runs now (Free or Pro), and a closed-catalog agy-only
+    // profile's check (e.g. Google Vertex AI via `agy acp`) lists the exact models available to that credential:
+    // a model config.json names that the check omits is left out, or the pool picks the account for it and its start
+    // fails. Only a check that listed models says so: other API keys' or gateways' lists, or none yet (not checked,
+    // or the check failed), say nothing of what they leave out, so those still run every model named.
+    const closedCatalog =
+      (p.access !== null && typeof p.access === "object" && p.access.kind === "subscription") ||
+      (allRuntimes.length === 1 && allRuntimes[0] === "agy");
+    const isAgy = allRuntimes.includes("agy");
+    const isDevin = allRuntimes.includes("devin");
     const allowedList = allowed(String(p.id));
-    const offered =
-      subscription && listed !== null && listed.length > 0 ? new Set((allowedList ?? listed).map(baseModelKey)) : null;
-    const named = offered === null ? models : models.filter((m) => offered.has(baseModelKey(m)));
+    const offeredSource = closedCatalog && listed !== null && listed.length > 0 ? (allowedList ?? listed) : null;
+    const offered = offeredSource !== null ? new Set(offeredSource.map(baseModelKey)) : null;
+    const offeredAgyBases = isAgy && offeredSource !== null ? new Set(offeredSource.map((m) => baseModelKey(agyBaseModel(m).model))) : null;
+    const isOffered = (m: string): boolean => {
+      if (offered === null) return true;
+      if (offered.has(baseModelKey(m))) return true;
+      if (offeredAgyBases !== null && offeredAgyBases.has(baseModelKey(agyBaseModel(m).model))) return true;
+      return false;
+    };
+    const named = offered === null ? models : models.filter(isOffered);
     const allOffered = new Map<string, string>();
     for (const m of named) {
       const k = modelKey(m);
@@ -207,8 +268,6 @@ export function hubConfig(
     }
     const disableableBases = new Set<string>();
     const disableableAgyBases = new Set<string>();
-    const isAgy = allRuntimes.includes("agy");
-    const isDevin = allRuntimes.includes("devin");
     for (const m of disableable.values()) {
       disableableBases.add(baseModelKey(m));
       if (isAgy) disableableAgyBases.add(baseModelKey(agyBaseModel(m).model));
@@ -260,7 +319,7 @@ export function hubConfig(
     // Its own default too: a session started without a model would otherwise ask the tier or a disabled model for it.
     const model = nonEmpty(p.model);
     const ownModel =
-      model !== undefined && ((offered !== null && !offered.has(baseModelKey(model))) || isDisabledEntry(model))
+      model !== undefined && (!isOffered(model) || isDisabledEntry(model))
         ? undefined
         : model;
     const runs: string[] = [];
@@ -285,11 +344,12 @@ export function hubConfig(
       ...(maxConcurrentSessions !== undefined ? { maxConcurrentSessions } : {}),
       ...(p.newAccountProtection === true && maxConcurrentSessions !== undefined ? { newAccountProtection: true } : {}),
       ...(priority !== undefined ? { priority } : {}),
+      ...(contextDefault !== null ? { contextDefault } : {}),
     };
   });
   const connects: Connect[] = (Array.isArray(raw?.connects) ? raw.connects : []).map((c: any): Connect => {
     const mode: ConnectMode = c.mode === "single-session" ? "single-session" : "multi-session";
-    const kind: ConnectKind = c.kind === "feishu" || c.kind === "comma" || c.kind === "group" ? c.kind : "slack";
+    const kind: ConnectKind = c.kind === "feishu" || c.kind === "comma" || c.kind === "group" || c.kind === "weixin" ? c.kind : "slack";
     const workerBind = kind === "comma" && c.workerBind !== null && typeof c.workerBind === "object" ? connectBindOf(c.workerBind) : undefined;
     return {
       id: c.id,
@@ -301,6 +361,7 @@ export function hubConfig(
       bind: connectBindOf(c.bind ?? {}),
       ...(workerBind !== undefined ? { workerBind } : {}),
       ...(nonEmpty(c.workspace) !== undefined ? { workspace: nonEmpty(c.workspace) } : {}),
+      ...(defaultVisibilityOf(c.defaultVisibility) !== undefined ? { defaultVisibility: defaultVisibilityOf(c.defaultVisibility) } : {}),
     };
   });
   const completion = raw?.automaticDecisions?.completion ?? {};
@@ -322,6 +383,7 @@ export function hubConfig(
     archivedWorkspaceMs: Math.trunc(Math.max(0, typeof raw?.archivedWorkspaceDays === "number" ? raw.archivedWorkspaceDays : 7) * 86_400_000),
     afreshWhenCold: raw?.afreshWhenCold === true,
     afreshAbove: afreshThreshold(raw?.afreshAbove),
+    agyColdAfterHour: raw?.agyColdAfterHour === true,
   };
 }
 
@@ -401,12 +463,15 @@ export const allowedIn = (profile: Profile, ws: string | null, home: string | nu
 /// Why no profile of `runtime` among `all` (those of the station that run it) serves a workspace's chats, said for
 /// what to do: each one on (`enabled`) a copy another station lends (share/index.ts), which serves only the workspaces
 /// its host is in, so no admin here can allow it; else one withheld from the workspace, for an admin to allow.
-export function noProfileHere(lang: Lang, runtime: Runtime, all: Profile[]): string {
+export const noProfileHere = (lang: Lang, runtime: Runtime, all: Profile[]): string => render(noProfileHereCode(runtime, all), lang);
+
+/// `noProfileHere` as the code it says: the same choice of key and words, so `render` of it is that text.
+export function noProfileHereCode(runtime: Runtime, all: Profile[]): NoticeCode {
   const on = all.filter((p) => p.enabled !== false);
   const lent = on.length > 0 && on.every((p) => (p.share as { borrowed?: unknown } | undefined)?.borrowed === true);
   return lent
-    ? tr(lang, "station.session.noProfileLent", { runtime: runtimeLabel(runtime), profiles: on.map((p) => p.name).join(", ") })
-    : tr(lang, "station.session.noProfileHere", { runtime: runtimeLabel(runtime) });
+    ? code("station.session.noProfileLent", { runtime: runtimeLabel(runtime), profiles: on.map((p) => p.name).join(", ") })
+    : code("station.session.noProfileHere", { runtime: runtimeLabel(runtime) });
 }
 
 /// The profiles a connect's sessions can run on: every profile of its runtime allowed in its workspace.

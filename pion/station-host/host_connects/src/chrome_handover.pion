@@ -1,0 +1,150 @@
+import "base_codec"
+import "host_runtime"
+import "station_common"
+import "station_sys"
+
+extern "C" fn host_proc_has_arg(pid : Int, wanted : Ptr) -> Int
+extern "C" fn host_proc_is_live(pid : Int) -> Int
+extern "C" fn host_win_cmdline_has_arg(cmdline : Ptr, wanted : Ptr) -> Int
+
+let CHROME_STATE : String = "browser/state.json"
+
+fn chrome_state(data : String) -> Array[(String,base_codec::Json)] {
+  if let Ok(raw) = station_sys::read_file_under_nofollow_capped(data,CHROME_STATE,65536L) {
+    if let Ok(Obj(fields)) = base_codec::json_parse(raw.to_string()) { return fields }
+  }
+  []
+}
+
+fn ChromeProcess::same_process(self : ChromeProcess) -> Bool {
+  if self.started <= 0L || host_proc_is_live(self.pid) != 1 { return false }
+  match station_sys::proc_start_time_ms(self.pid) {
+    Some(now) => now-self.started < 5000L && self.started-now < 5000L
+    None => false
+  }
+}
+
+fn ChromeProcess::owns_profile_with(self : ChromeProcess, os_name : String, has_arg : (Int,String) -> Bool) -> Bool {
+  if !self.same_process() { return false }
+  // Chromium can replace argv on Linux with one flattened process title.
+  // Its profile singleton still names the exact local browser PID.
+  if os_name == "linux" {
+    let host = station_sys::hostname()
+    let lock = station_sys::readlink(self.profile+"/SingletonLock")
+    return host != "" && lock == Some(host+"-"+self.pid.to_string())
+  }
+  let arg = "--user-data-dir="+self.profile
+  has_arg(self.pid,arg)
+}
+
+fn ChromeProcess::owns_profile(self : ChromeProcess) -> Bool {
+  self.owns_profile_with(station_sys::os_name(),fn(pid : Int, arg : String) -> Bool {
+    let found = host_proc_has_arg(pid,arg.as_cstr()) == 1
+    let _ = arg.length()
+    found
+  })
+}
+
+fn ChromeHost::find_inherited(self : ChromeHost, w : World) -> Result[Option[ChromeProcess],String] {
+  let doc = base_codec::json_obj(chrome_state(self.data))
+  let info = match base_codec::json_get(doc,"running") { Some(info) => info; None => return Ok(None) }
+  let pid = station_common::json_int_field(info,"pid").unwrap_or(0)
+  let started = station_common::json_int64_field(info,"started").unwrap_or(0L)
+  let port = station_common::json_int_field(info,"port").unwrap_or(0)
+  let ws = tab_string(info,"ws")
+  let host = "127.0.0.1:"+port.to_string()
+  let origin = "ws://"+host
+  if !ws.starts_with(origin+"/") || chrome_port_file(port.to_string()+"\n"+ws.slice(origin.length(),ws.length())).is_none() { return Ok(None) }
+  let p = ChromeProcess::{ws,http:"http://"+host,binary:tab_string(info,"binary"),headless:station_common::json_bool_field(info,"headless").unwrap_or(true),
+    stop:host_runtime::CancelToken::new(),pid,started,profile:chrome_profile_path(self.data,station_sys::os_name()),child:None}
+  if !p.owns_profile() { return Ok(None) }
+  if let Ok(raw) = station_sys::read_file_under_nofollow_capped(self.data,"browser/profile/DevToolsActivePort",4096L) {
+    if chrome_port_file(raw.to_string()) != Some((port,ws.slice(origin.length(),ws.length()))) { return Err("the station's previous Chrome changed its DevTools address") }
+  }
+  let version = chrome_cdp_call(w,p,"Browser.getVersion",base_codec::json_obj([]))?
+  if tab_string(version,"product") == "" || !p.owns_profile() { return Err("the station's previous Chrome could not be verified") }
+  Ok(Some(p))
+}
+
+fn keep_chrome_state(data : String, fields : Array[(String,base_codec::Json)]) -> Bool {
+  station_sys::write_atomic_under_nofollow(data,CHROME_STATE,(base_codec::json_stringify(base_codec::json_obj(fields))+"\n").to_bytes()).is_ok()
+}
+
+fn ChromeHost::note_use(self : ChromeHost) -> Unit {
+  let now = hc_wall_ms()
+  if now-self.last_use_kept < 60000L { return }
+  let process = match self.running() { Some(process) => process; None => return }
+  let fields = chrome_state(self.data)
+  let doc = base_codec::json_obj(fields)
+  let running = match base_codec::json_get(doc,"running") { Some(running) => running; None => return }
+  if tab_string(running,"ws") != process.ws || station_common::json_int_field(running,"pid") != Some(process.pid) { return }
+  let previous = station_common::json_int64_field(doc,"lastUse").unwrap_or(0L)
+  if previous >= now { self.last_use_kept = previous; return }
+  base_codec::json_obj_set(fields,"lastUse",base_codec::json_int64(now))
+  if keep_chrome_state(self.data,fields) { self.last_use_kept = now }
+}
+
+fn ChromeProcess::remember(self : ChromeProcess, w : World, data : String, port : Int, now : Int64) -> Result[Unit,String] {
+  let fields = chrome_state(data)
+  let version = chrome_cdp_call(w,self,"Browser.getVersion",base_codec::json_obj([]))?
+  let record = base_codec::json_obj([input_int("pid",self.pid),("started",base_codec::json_int64(self.started)),input_int("port",port),
+    input_word("ws",self.ws),input_word("binary",self.binary),("headless",base_codec::json_bool(self.headless)),input_word("userAgent",tab_string(version,"userAgent"))])
+  base_codec::json_obj_set(fields,"running",record)
+  base_codec::json_obj_set(fields,"port",base_codec::json_int(port))
+  // Node uses the shared last-use time to decide whether an inherited Chrome has gone idle.
+  base_codec::json_obj_set(fields,"lastUse",base_codec::json_int64(now))
+  if keep_chrome_state(data,fields) { Ok(()) } else { Err("could not keep the station browser's process identity") }
+}
+
+fn BrowserManager::resume_chrome(self : BrowserManager, w : World, children : Scope) -> Result[Unit,String] {
+  let chrome = match self.chrome.find_inherited(w)? { Some(chrome) => chrome; None => return Ok(()) }
+  self.chrome.process = Some(chrome)
+  let resumed = self.adopt_chrome(w,children,chrome)
+  if resumed.is_err() { self.chrome.stop() }
+  resumed
+}
+
+fn BrowserManager::adopt_chrome(self : BrowserManager, w : World, children : Scope, chrome : ChromeProcess) -> Result[Unit,String] {
+  let ledger = browser_grant_ledger(self.data_dir)?
+  let found = chrome_cdp_call(w,chrome,"Target.getBrowserContexts",base_codec::json_obj([]))?
+  let contexts = match base_codec::json_get(found,"browserContextIds") { Some(Arr(rows)) => rows; _ => return Err("Chrome did not return its contexts") }
+  let owned = ledger.inherited_contexts(chrome.ws)
+  for value in contexts {
+    let id = match value { Str(id) => id; _ => return Err("Chrome returned an invalid context") }
+    let sessions : Array[String] = []
+    for pair in owned { if pair.1 is Str(old) && old == id { sessions.push(pair.0) } }
+    if sessions.length() != 1 || !browser_live_session(self.data_dir,sessions[0]) {
+      let _ = chrome_cdp_call(w,chrome,"Target.disposeBrowserContext",base_codec::json_obj([input_word("browserContextId",id)]))?
+    } else {
+      self.chrome.contexts.set(sessions[0],id)
+      self.chrome.site_passkeys.lock().set(id,Mutex::new(Map::new()))
+      self.chrome.site_passkeys.unlock()
+    }
+  }
+  self.chrome.ensure_site_authenticator(w,children,chrome.ws)?
+  for session in self.chrome.contexts.keys() {
+    self.adopt_chrome_grants(w,children,chrome,session,self.chrome.contexts[session])?
+  }
+  self.chrome.users.adopt_targets(w,self.data_dir,chrome,contexts)
+}
+
+fn UserBrowserScreens::adopt_targets(self : UserBrowserScreens, w : World, data : String, chrome : ChromeProcess, contexts : Array[base_codec::Json]) -> Result[Unit,String] {
+  let raw = match station_sys::read_file_under_nofollow_capped(data,USER_TABS_PATH,16777216L) { Ok(raw) => raw; _ => return Ok(()) }
+  let doc = match base_codec::json_parse(raw.to_string()) { Ok(doc) => doc; _ => return Ok(()) }
+  let rows = match base_codec::json_get(doc,"tabs") { Some(Arr(rows)) => rows; _ => return Ok(()) }
+  let targets = chrome_targets(w,chrome)?
+  for row in rows {
+    let id = tab_string(row,"id")
+    let target = tab_string(row,"targetId")
+    if let Some(tab) = self.get(id) {
+      for info in targets {
+        if tab_string(info,"targetId") == target && tab_string(info,"type") == "page" &&
+        !contexts.contains(base_codec::json_str(tab_string(info,"browserContextId"))) {
+          self.put(UserBrowserTab::{..tab,target,title:tab_string(info,"title")})
+          break
+        }
+      }
+    }
+  }
+  Ok(())
+}

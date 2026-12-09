@@ -1,0 +1,696 @@
+// Adapter parity tests for Codex (`station/test/codex.test.ts`):
+// 1. Live subprocess `codex_actor_io` lifecycle with complete JSON frame parsing:
+//    initialize/initialized, thread/start + rollout path learning, unsolicited -32601 refusal,
+//    mid-turn `turn/steer` confirmed ONLY on RPC success, warm reuse, options change
+//    unsubscribe+resume, compaction, and `account/read` renewal.
+// 2. Production `is_steerable_runtime(Codex)` and all 3 steer timings (accepted -> Written,
+//    RPC error -> no Written, turn/completed race -> pending steer dropped with no Written).
+// 3. `codex_actor_with_spawn` spawn-failure cleanup: queued 2nd request & renewal both settled.
+// 4. `codex_infer_exchange` text-only MCP refusal: refuses when `mcpServerStatus/list` reports
+//    an enabled server with 0 `turn/start` sent; proceeds when all servers are disabled.
+// 5. 2-strike bare Bad Request recovery, `turn/interrupt` cancel, init failure, EOF teardown,
+//    and `build_codex_launch` / `runner_identity` Codex vars.
+
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "locate"
+import "pieces"
+import "station_drivers"
+import "station_sys"
+
+fn cx_make_turn(
+  home : String,
+  key : String,
+  turn_id : String,
+  resume : String,
+  options : String,
+  prompt : String,
+  compact : Bool,
+  sessions : host_runtime::Mailbox[Request],
+) -> (CodexTurn, host_runtime::Mailbox[String], host_runtime::CancelToken) {
+  let stop = host_runtime::CancelToken::new()
+  let in_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let inbox = match in_r { Ok(m) => m; Err(e) => panic(e) }
+  let ev_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let events = match ev_r { Ok(m) => m; Err(e) => panic(e) }
+  let input = RunnerInput::{
+    compact: compact,
+    resume: resume,
+    mcp_url: "http://127.0.0.1:4750/mcp",
+    credential: "",
+    profile_home: home,
+    model: "",
+    effort: "",
+    instructions: "",
+    skills_dir: None,
+    data: home,
+    key: key,
+    turn: turn_id,
+    inbox: inbox,
+    sessions: sessions,
+    events: events,
+    stop: stop,
+  }
+  (CodexTurn::{ input: input, options: options, prompt: prompt, stop: stop }, inbox, stop)
+}
+
+fn cx_wrap_frames(
+  raw_io : AgentIo,
+  before_read : () -> Bool,
+  on_frame : (base_codec::Json) -> Unit,
+) -> AgentIo {
+  let obs_parts = pieces::Pieces::new()
+  AgentIo::{
+    write: raw_io.write,
+    read: fn() -> Result[AgentOutput, String] {
+      if before_read() {
+        return Ok(Idle)
+      }
+      let out = (raw_io.read)()?
+      match out {
+        Out(bytes) => {
+          for raw in obs_parts.lines(bytes) {
+            match base_codec::json_parse(raw.to_string()) {
+              Ok(frame) => on_frame(frame)
+              Err(e) => panic("fake codex emitted invalid JSON frame: " + e)
+            }
+          }
+        }
+        _ => ()
+      }
+      Ok(out)
+    },
+    consumed: raw_io.consumed,
+    pid: raw_io.pid,
+  }
+}
+
+test "parity(codex): live codex_actor_io full lifecycle, rollout learning, steer, warm reuse, options change, compact, unsolicited -32601, and renew" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("codex-actor-full")
+  let home = dir + "/home"
+  let rollout_dir = home + "/sessions/2026/12"
+  let rollout_path = rollout_dir + "/rollout-thr-live-1.jsonl"
+  debug_assert(station_sys::mkdir_p(rollout_dir), "mkdir codex rollout dir")
+  debug_assert(station_sys::write_file_atomic(rollout_path, "{}\n".to_bytes()), "write rollout file")
+  let req_log = dir + "/codex-stdin.log"
+
+  let script =
+  "#!/bin/sh\n" +
+  "turn_seq=0\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + req_log + "'\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*)\n" +
+  "      printf '%s\\n' '{\"id\":1,\"result\":{\"userAgent\":\"fake-codex\"}}'\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"initialized\"'*)\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"thread/start\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"thread\\\":{\\\"id\\\":\\\"thr-live-1\\\",\\\"path\\\":\\\"" + rollout_path + "\\\"}}}\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"thread/unsubscribe\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{}}\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"thread/resume\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"thread\\\":{\\\"id\\\":\\\"thr-live-1\\\",\\\"path\\\":\\\"" + rollout_path + "\\\"}}}\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"turn/start\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      turn_seq=$((turn_seq + 1))\n" +
+  "      tid=\"t-srv-$turn_seq\"\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"turn\\\":{\\\"id\\\":\\\"$tid\\\"}}}\"\n" +
+  "      printf '%s\\n' \"{\\\"method\\\":\\\"turn/started\\\",\\\"params\\\":{\\\"threadId\\\":\\\"thr-live-1\\\",\\\"turn\\\":{\\\"id\\\":\\\"$tid\\\"}}}\"\n" +
+  "      if [ \"$turn_seq\" = \"1\" ]; then\n" +
+  "        printf '%s\\n' '{\"id\":99,\"method\":\"item/tool/call\",\"params\":{\"name\":\"unknown\"}}'\n" +
+  "      else\n" +
+  "        printf '%s\\n' \"{\\\"method\\\":\\\"turn/completed\\\",\\\"params\\\":{\\\"threadId\\\":\\\"thr-live-1\\\",\\\"turn\\\":{\\\"id\\\":\\\"$tid\\\",\\\"status\\\":\\\"completed\\\"}}}\"\n" +
+  "      fi\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"turn/steer\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{}}\"\n" +
+  "      printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-live-1\",\"turn\":{\"id\":\"t-srv-1\",\"status\":\"completed\"}}}'\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"thread/compact/start\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"turn\\\":{\\\"id\\\":\\\"t-cmp-1\\\"}}}\"\n" +
+  "      printf '%s\\n' '{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thr-live-1\",\"turn\":{\"id\":\"t-cmp-1\"}}}'\n" +
+  "      printf '%s\\n' '{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr-live-1\",\"turnId\":\"t-cmp-1\",\"item\":{\"type\":\"contextCompaction\"}}}'\n" +
+  "      printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-live-1\",\"turn\":{\"id\":\"t-cmp-1\",\"status\":\"completed\"}}}'\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"account/read\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"account\\\":{\\\"email\\\":\\\"lin@example.com\\\"}}}\"\n" +
+  "      ;;\n" +
+  "    *'\"jsonrpc\":\"2.0\"'*)\n" +
+  "      ;;\n" +
+  "    *)\n" +
+  "      printf '%s\\n' '{\"method\":\"unexpected/request\",\"params\":{}}'\n" +
+  "      exit 9\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let acct_stop = host_runtime::CancelToken::new()
+  let box_r : Result[host_runtime::Mailbox[CodexTurn], String] = host_runtime::Mailbox::new(16)
+  let acct_box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+  let account = AccountRunner::{ box: acct_box, stop: acct_stop, renew: Channel::new(4) }
+  let sess_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(64)
+  let sessions = match sess_r { Ok(m) => m; Err(e) => panic(e) }
+  let state = CodexState::{
+    profile: "p-cx",
+    sessions: sessions,
+    pending: Map::new(),
+    turns: Map::new(),
+    loaded: Map::new(),
+    refused: Map::new(),
+    next_id: 2,
+    ready: false,
+  }
+
+  let opts_a = "{\"model\":\"gpt-5.2-codex\",\"approvalPolicy\":\"never\"}"
+  let opts_b = "{\"model\":\"gpt-5.4\",\"approvalPolicy\":\"never\"}"
+  let (t1, inbox1, _) = cx_make_turn(home, "k-cx", "turn-1", "", opts_a, rdl_prompt_json("first prompt"), false, sessions)
+  let (t2, _, _) = cx_make_turn(home, "k-cx", "turn-2", "thr-live-1", opts_a, rdl_prompt_json("warm reuse"), false, sessions)
+  let (t3, _, _) = cx_make_turn(home, "k-cx", "turn-3", "thr-live-1", opts_b, rdl_prompt_json("new model"), false, sessions)
+  let (t4, _, _) = cx_make_turn(home, "k-cx", "turn-4", "thr-live-1", opts_b, rdl_prompt_json("/compact"), true, sessions)
+
+  let (cp, raw_io) = rdl_spawn_script_io(963001L, dir, "fake-codex-app.sh", script, acct_stop)
+  let mut sent_steer = false
+  let mut queued_t2 = false
+  let mut queued_t3 = false
+  let mut queued_t4 = false
+  let mut saw_cmp_done = false
+  let mut saw_renew_reply = false
+  let wrapped_io = cx_wrap_frames(
+    raw_io,
+    fn() -> Bool {
+      if saw_cmp_done && saw_renew_reply {
+        host_runtime::cancel(acct_stop)
+        return true
+      }
+      false
+    },
+    fn(frame : base_codec::Json) -> Unit {
+      let method = field(frame, "method")
+      if method == "unexpected/request" {
+        panic("fake codex received unexpected request")
+      }
+      let params = prop(frame, "params")
+      let tid = field(prop(params, "turn"), "id")
+      if method == "turn/started" && tid == "t-srv-1" && !sent_steer {
+        sent_steer = true
+        let _ = inbox1.send(rdl_prompt_json("mid-turn steer"))
+      } else if method == "turn/completed" {
+        if tid == "t-srv-1" && !queued_t2 {
+          queued_t2 = true
+          let _ = account.box.send(t2)
+        } else if tid == "t-srv-2" && !queued_t3 {
+          queued_t3 = true
+          let _ = account.box.send(t3)
+        } else if tid == "t-srv-3" && !queued_t4 {
+          queued_t4 = true
+          let _ = account.box.send(t4)
+          let _ = account.renew.send(1)
+        } else if tid == "t-cmp-1" {
+          saw_cmp_done = true
+        }
+      } else if method == "" && field(prop(prop(frame, "result"), "account"), "email") == "lin@example.com" {
+        saw_renew_reply = true
+      }
+    },
+  )
+
+  let res = codex_actor_with_spawn(fn(run : (AgentIo) -> Result[Unit, String]) -> Result[Unit, String] { run(wrapped_io) }, account, state, t1)
+  let _ = cp.close()
+  debug_assert(res.is_ok(), "codex_actor_io full lifecycle ok: " + match res { Ok(_) => "ok"; Err(e) => e })
+
+  let reqs = rdl_drain_requests(sessions)
+  let mut saw_rt_id = false
+  let mut written_count = 0
+  let mut ended_ok = 0
+  let mut saw_compacted = false
+  let mut saw_renewed_ok = false
+  for r in reqs {
+    match r {
+      Request::RuntimeId(k, _, tid) if k == "k-cx" && tid == "thr-live-1" => saw_rt_id = true
+      Request::Written(k, _) if k == "k-cx" => written_count = written_count + 1
+      Request::Compacted(k, t) if k == "k-cx" && t == "turn-4" => saw_compacted = true
+      Request::Renewed(p, why) if p == "p-cx" && why == "" => saw_renewed_ok = true
+      Request::Ended(k, _, None, _) if k == "k-cx" => ended_ok = ended_ok + 1
+      _ => ()
+    }
+  }
+  debug_assert(saw_rt_id, "learned RuntimeId thr-live-1")
+  debug_assert(written_count == 5, "expected 5 Written (4 turns + 1 accepted steer), got " + written_count.to_string())
+  debug_assert(ended_ok == 4, "expected 4 clean Ended turns, got " + ended_ok.to_string())
+  debug_assert(saw_compacted, "compaction emitted Request::Compacted")
+  debug_assert(saw_renewed_ok, "account/read emitted Request::Renewed(p-cx, \"\")")
+
+  let log_text = match station_sys::read_file_strict(req_log) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(log_text.contains("\"method\":\"initialize\""), "sent initialize")
+  debug_assert(log_text.contains("\"method\":\"initialized\""), "sent initialized")
+  debug_assert(log_text.contains("\"method\":\"thread/start\""), "sent thread/start")
+  debug_assert(log_text.contains("\"id\":99") && log_text.contains("-32601"), "refused unsolicited app-server request id=99 with -32601")
+  debug_assert(log_text.contains("\"method\":\"turn/steer\"") && log_text.contains("\"expectedTurnId\":\"t-srv-1\"") && log_text.contains("mid-turn steer"), "sent turn/steer with expectedTurnId")
+  debug_assert(log_text.contains("\"method\":\"thread/unsubscribe\""), "sent thread/unsubscribe on options change")
+  debug_assert(log_text.contains("\"method\":\"thread/resume\""), "sent thread/resume after unsubscribe")
+  debug_assert(log_text.contains("\"method\":\"thread/compact/start\""), "sent thread/compact/start")
+  debug_assert(log_text.contains("\"method\":\"account/read\"") && log_text.contains("\"refreshToken\":true"), "sent account/read refreshToken=true")
+
+  let snap = host_upkeep::snapshot_location_hints(
+    dir,
+    [("p-cx", home)],
+    [locate::Source::{ id: "thr-live-1", runtime: "codex", profile: Some("p-cx") }],
+  )
+  let snap_json = base_codec::json_stringify(snap.value)
+  debug_assert(snap_json.contains("rollout-thr-live-1.jsonl"), "remember_codex_rollout recorded rollout path: " + snap_json)
+  rl_rm_tree(dir)
+}
+
+test "parity(codex): production steer capability, steer confirmation timings (accepted, rejected, completed race), spawn-failure cleanup, and text-only MCP refusal" {
+  // 1. Production `is_steerable_runtime` enables Codex for normal turns and disables for compact.
+  debug_assert(is_steerable_runtime(station_drivers::RuntimeKind::Codex, "codex", false), "Codex must be steerable")
+  debug_assert(!is_steerable_runtime(station_drivers::RuntimeKind::Codex, "codex", true), "compact turn must not be steerable")
+
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("codex-steer-timings")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home), "mkdir steer home")
+
+  // 2. Steer timings on a live fake app-server:
+  //    - turn 1: turn/steer returns RPC error -> NO extra Request::Written (stays unacknowledged for next turn)
+  //    - turn 2: turn/completed arrives BEFORE turn/steer reply -> pending Steer dropped, late reply emits NO Written
+  //    - turn 3: turn/steer succeeds -> emits Request::Written!
+  let steer_script =
+  "#!/bin/sh\n" +
+  "tseq=0\n" +
+  "while IFS= read -r line; do\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*) printf '%s\\n' '{\"id\":1,\"result\":{}}' ;;\n" +
+  "    *'\"method\":\"thread/start\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"thread\\\":{\\\"id\\\":\\\"thr-st\\\"}}}\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"turn/start\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      tseq=$((tseq + 1))\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"turn\\\":{\\\"id\\\":\\\"ts-$tseq\\\"}}}\"\n" +
+  "      printf '%s\\n' \"{\\\"method\\\":\\\"turn/started\\\",\\\"params\\\":{\\\"threadId\\\":\\\"thr-st\\\",\\\"turn\\\":{\\\"id\\\":\\\"ts-$tseq\\\"}}}\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"turn/steer\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      if [ \"$tseq\" = \"1\" ]; then\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"error\\\":{\\\"code\\\":-32000,\\\"message\\\":\\\"turn not steerable\\\"}}\"\n" +
+  "        printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-st\",\"turn\":{\"id\":\"ts-1\",\"status\":\"completed\"}}}'\n" +
+  "      elif [ \"$tseq\" = \"2\" ]; then\n" +
+  "        printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-st\",\"turn\":{\"id\":\"ts-2\",\"status\":\"completed\"}}}'\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{}}\"\n" +
+  "      else\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{}}\"\n" +
+  "        printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-st\",\"turn\":{\"id\":\"ts-3\",\"status\":\"completed\"}}}'\n" +
+  "      fi\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let stop_s = host_runtime::CancelToken::new()
+  let box_s_r : Result[host_runtime::Mailbox[CodexTurn], String] = host_runtime::Mailbox::new(8)
+  let box_s = match box_s_r { Ok(m) => m; Err(e) => panic(e) }
+  let acct_s = AccountRunner::{ box: box_s, stop: stop_s, renew: Channel::new(2) }
+  let sess_s_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(64)
+  let sess_s = match sess_s_r { Ok(m) => m; Err(e) => panic(e) }
+  let st_s = CodexState::{ profile: "p-st", sessions: sess_s, pending: Map::new(), turns: Map::new(), loaded: Map::new(), refused: Map::new(), next_id: 2, ready: false }
+  let opts = "{\"model\":\"gpt-5.2-codex\"}"
+  let (st1, in1, _) = cx_make_turn(home, "k-st", "st-1", "", opts, rdl_prompt_json("m1"), false, sess_s)
+  let (st2, in2, _) = cx_make_turn(home, "k-st", "st-2", "thr-st", opts, rdl_prompt_json("m2"), false, sess_s)
+  let (st3, in3, _) = cx_make_turn(home, "k-st", "st-3", "thr-st", opts, rdl_prompt_json("m3"), false, sess_s)
+  let (cp_s, raw_s) = rdl_spawn_script_io(963010L, dir, "fake-codex-steer.sh", steer_script, stop_s)
+  let mut done_s = false
+  let wrapped_s = cx_wrap_frames(
+    raw_s,
+    fn() -> Bool { if done_s { host_runtime::cancel(stop_s); true } else { false } },
+    fn(frame : base_codec::Json) -> Unit {
+      let m = field(frame, "method")
+      let tid = field(prop(prop(frame, "params"), "turn"), "id")
+      if m == "turn/started" {
+        if tid == "ts-1" { let _ = in1.send(rdl_prompt_json("steer-reject")) }
+        else if tid == "ts-2" { let _ = in2.send(rdl_prompt_json("steer-race")) }
+        else if tid == "ts-3" { let _ = in3.send(rdl_prompt_json("steer-ok")) }
+      } else if m == "turn/completed" {
+        if tid == "ts-1" { let _ = acct_s.box.send(st2) }
+        else if tid == "ts-2" { let _ = acct_s.box.send(st3) }
+        else if tid == "ts-3" { done_s = true }
+      }
+    },
+  )
+  let res_s = codex_actor_with_spawn(fn(run : (AgentIo) -> Result[Unit, String]) -> Result[Unit, String] { run(wrapped_s) }, acct_s, st_s, st1)
+  let _ = cp_s.close()
+  debug_assert(res_s.is_ok(), "steer timings loop ok")
+  let mut w1 = 0
+  let mut w2 = 0
+  let mut w3 = 0
+  for r in rdl_drain_requests(sess_s) {
+    match r {
+      Request::Written("k-st", "st-1") => w1 = w1 + 1
+      Request::Written("k-st", "st-2") => w2 = w2 + 1
+      Request::Written("k-st", "st-3") => w3 = w3 + 1
+      _ => ()
+    }
+  }
+  debug_assert(w1 == 1, "rejected steer must emit 0 extra Written (only initial turn/start), got " + w1.to_string())
+  debug_assert(w2 == 1, "completed-race steer must emit 0 extra Written (only initial turn/start), got " + w2.to_string())
+  debug_assert(w3 == 2, "accepted steer must emit 1 extra Written (initial + steer), got " + w3.to_string())
+
+  // 3. Spawn failure cleanup settles concurrently queued 2nd request AND pending renewal.
+  let stop_f = host_runtime::CancelToken::new()
+  let box_f_r : Result[host_runtime::Mailbox[CodexTurn], String] = host_runtime::Mailbox::new(8)
+  let box_f = match box_f_r { Ok(m) => m; Err(e) => panic(e) }
+  let acct_f = AccountRunner::{ box: box_f, stop: stop_f, renew: Channel::new(4) }
+  let sess_f_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let sess_f = match sess_f_r { Ok(m) => m; Err(e) => panic(e) }
+  let st_f = CodexState::{ profile: "p-fail", sessions: sess_f, pending: Map::new(), turns: Map::new(), loaded: Map::new(), refused: Map::new(), next_id: 2, ready: false }
+  let (ft1, _, _) = cx_make_turn(home, "k-f1", "f-1", "", opts, rdl_prompt_json("first"), false, sess_f)
+  let (ft2, _, _) = cx_make_turn(home, "k-f2", "f-2", "", opts, rdl_prompt_json("second"), false, sess_f)
+  debug_assert(acct_f.box.send(ft2), "queue 2nd request before spawn fails")
+  let _ = acct_f.renew.send(1)
+  let spawn_res = codex_actor_with_spawn(fn(_run : (AgentIo) -> Result[Unit, String]) -> Result[Unit, String] { Err("enoent: missing codex") }, acct_f, st_f, ft1)
+  debug_assert(spawn_res.is_err(), "spawn failure returned Err")
+  let mut saw_f2_ended = false
+  let mut saw_f_renew_err = false
+  for r in rdl_drain_requests(sess_f) {
+    match r {
+      Request::Ended("k-f2", "f-2", Some(why), _) if why == "Codex app-server stopped" => saw_f2_ended = true
+      Request::Renewed("p-fail", why) if why == "Codex app-server stopped" => saw_f_renew_err = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_f2_ended, "spawn failure settled concurrently queued 2nd request")
+  debug_assert(saw_f_renew_err, "spawn failure settled concurrently queued renewal")
+
+  // 4. Text-only `codex_infer_exchange` paginates `mcpServerStatus/list` via `nextCursor`, retries
+  //    opening a new thread with discovered servers disabled, and refuses with 0 `turn/start` if
+  //    any server remains enabled after retry.
+  let mcp_log = dir + "/infer-mcp.log"
+  let mcp_script =
+  "#!/bin/sh\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + mcp_log + "'\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*) printf '%s\\n' '{\"id\":1,\"result\":{}}' ;;\n" +
+  "    *'\"method\":\"thread/start\"'*) printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"thread\\\":{\\\"id\\\":\\\"thr-to\\\"}}}\" ;;\n" +
+  "    *'\"method\":\"thread/unsubscribe\"'*) printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{}}\" ;;\n" +
+  "    *'\"method\":\"mcpServerStatus/list\"'*)\n" +
+  "      case \"$line\" in\n" +
+  "        *'\"cursor\":\"p2\"'*)\n" +
+  "          printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"data\\\":[{\\\"name\\\":\\\"unavoidable\\\",\\\"runtimeStatus\\\":\\\"connected\\\"}],\\\"nextCursor\\\":null}}\"\n" +
+  "          ;;\n" +
+  "        *)\n" +
+  "          printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"data\\\":[{\\\"name\\\":\\\"ok_disabled\\\",\\\"runtimeStatus\\\":\\\"disabled\\\"}],\\\"nextCursor\\\":\\\"p2\\\"}}\"\n" +
+  "          ;;\n" +
+  "      esac\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+  let stop_m = host_runtime::CancelToken::new()
+  let (cp_m, io_m) = rdl_spawn_script_io(963011L, dir, "fake-codex-mcp-exposed.sh", mcp_script, stop_m)
+  let infer_heard = Heard::{ said: "", text_id: "", used_tool: false, most: 4096, stop_at_tool: true }
+  let infer_res = codex_infer_exchange(io_m, stop_m, host_runtime::CancelToken::new(), [], "summarize", infer_heard, clock_monotonic_us() + 5000000L)
+  let _ = cp_m.close()
+  match infer_res {
+    Err(a) => debug_assert(a.message.contains("cannot open a text-only Codex session"), "refused persistent page-2 MCP tool: " + a.message)
+    Ok(s) => panic("expected text-only MCP refusal, got: " + s)
+  }
+  let mcp_log_text = match station_sys::read_file_strict(mcp_log) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(mcp_log_text.contains("\"cursor\":\"p2\""), "followed nextCursor pagination to page 2")
+  debug_assert(mcp_log_text.contains("\"unavoidable\":{\"enabled\":false}"), "retried thread/start disabling discovered server")
+  debug_assert(!mcp_log_text.contains("\"method\":\"turn/start\""), "0 turn/start sent when MCP tools remained exposed: " + mcp_log_text)
+
+  // 4b. Host-level `mcpServerStatus/list` (including empty-string `nextCursor: ""`) filters out
+  //     plugin servers and null-status `codex_apps`, disables configured host servers before the
+  //     first `thread/start`, then thread-level retry disables cwd-added `dir_srv` and completes!
+  let ok_log = dir + "/infer-mcp-ok.log"
+  let ok_script =
+  "#!/bin/sh\n" +
+  "tnum=0\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + ok_log + "'\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*) printf '%s\\n' '{\"id\":1,\"result\":{}}' ;;\n" +
+  "    *'\"method\":\"thread/start\"'*)\n" +
+  "      tnum=$((tnum + 1))\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"thread\\\":{\\\"id\\\":\\\"thr-d-$tnum\\\"}}}\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"thread/unsubscribe\"'*) printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{}}\" ;;\n" +
+  "    *'\"method\":\"mcpServerStatus/list\"'*)\n" +
+  "      if [ \"$tnum\" = \"0\" ]; then\n" +
+  "        case \"$line\" in\n" +
+  "          *'\"cursor\":\"\"'*)\n" +
+  "            printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"data\\\":[{\\\"name\\\":\\\"host_srv_2\\\",\\\"runtimeStatus\\\":\\\"connected\\\"}],\\\"nextCursor\\\":null}}\"\n" +
+  "            ;;\n" +
+  "          *)\n" +
+  "            printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"data\\\":[{\\\"name\\\":\\\"host_srv\\\",\\\"runtimeStatus\\\":\\\"connected\\\"},{\\\"name\\\":\\\"plugin_srv\\\",\\\"pluginId\\\":\\\"plug-1\\\",\\\"runtimeStatus\\\":\\\"connected\\\"},{\\\"name\\\":\\\"codex_apps\\\",\\\"runtimeStatus\\\":null}],\\\"nextCursor\\\":\\\"\\\"}}\"\n" +
+  "            ;;\n" +
+  "        esac\n" +
+  "      elif [ \"$tnum\" = \"1\" ]; then\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"data\\\":[{\\\"name\\\":\\\"dir_srv\\\",\\\"runtimeStatus\\\":\\\"connected\\\"}],\\\"nextCursor\\\":null}}\"\n" +
+  "      else\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"data\\\":[{\\\"name\\\":\\\"dir_srv\\\",\\\"runtimeStatus\\\":\\\"disabled\\\"}],\\\"nextCursor\\\":null}}\"\n" +
+  "      fi\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"turn/start\"'*)\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"turn\\\":{\\\"id\\\":\\\"t-ok-1\\\"}}}\"\n" +
+  "      printf '%s\\n' '{\"method\":\"item/started\",\"params\":{\"threadId\":\"thr-d-2\",\"turnId\":\"t-ok-1\",\"item\":{\"id\":\"m1\",\"type\":\"agentMessage\"}}}'\n" +
+  "      printf '%s\\n' '{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"thr-d-2\",\"turnId\":\"t-ok-1\",\"itemId\":\"m1\",\"delta\":\"clean summary\"}}'\n" +
+  "      printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-d-2\",\"turn\":{\"id\":\"t-ok-1\",\"status\":\"completed\"}}}'\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+  let stop_ok = host_runtime::CancelToken::new()
+  let (cp_ok, io_ok) = rdl_spawn_script_io(963012L, dir, "fake-codex-mcp-disableable.sh", ok_script, stop_ok)
+  let ok_heard = Heard::{ said: "", text_id: "", used_tool: false, most: 4096, stop_at_tool: true }
+  let ok_res = codex_infer_exchange(io_ok, stop_ok, host_runtime::CancelToken::new(), [], "summarize", ok_heard, clock_monotonic_us() + 5000000L)
+  let _ = cp_ok.close()
+  match ok_res {
+    Ok(s) => debug_assert(s == "clean summary", "disableable MCP server completed after retry: " + s)
+    Err(a) => panic("expected clean summary after disabling dir_srv, got: " + a.message)
+  }
+  let ok_log_text = match station_sys::read_file_strict(ok_log) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(ok_log_text.contains("\"cursor\":\"\""), "empty-string nextCursor continued host MCP pagination")
+  debug_assert(ok_log_text.contains("\"host_srv\":{\"enabled\":false}") && ok_log_text.contains("\"host_srv_2\":{\"enabled\":false}"), "host-level configured servers disabled before first thread/start")
+  debug_assert(!ok_log_text.contains("\"plugin_srv\":{\"enabled\":false}") && !ok_log_text.contains("\"codex_apps\":{\"enabled\":false}"), "plugin and null-status codex_apps excluded from disable map")
+  debug_assert(ok_log_text.contains("\"dir_srv\":{\"enabled\":false}") && ok_log_text.contains("\"method\":\"turn/start\""), "reopened thread disabling dir_srv then ran turn/start")
+
+  rl_rm_tree(dir)
+}
+
+test "parity(codex): live codex_actor_io 2-strike bare Bad Request recovery, turn/interrupt cancel, init failure, and EOF teardown" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("codex-actor-recovery")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home), "mkdir codex recovery home")
+  let req_log = dir + "/recovery-stdin.log"
+
+  let script =
+  "#!/bin/sh\n" +
+  "tseq=0\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + req_log + "'\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*) printf '%s\\n' '{\"id\":1,\"result\":{}}' ;;\n" +
+  "    *'\"method\":\"thread/start\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      if [ \"$tseq\" = \"0\" ]; then\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"thread\\\":{\\\"id\\\":\\\"thr-bad\\\"}}}\"\n" +
+  "      else\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"thread\\\":{\\\"id\\\":\\\"thr-fresh\\\"}}}\"\n" +
+  "      fi\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"thread/unsubscribe\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{}}\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"thread/resume\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"thread\\\":{\\\"id\\\":\\\"thr-bad\\\"}}}\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"turn/start\"'*)\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "      tseq=$((tseq + 1))\n" +
+  "      if [ \"$tseq\" = \"1\" ] || [ \"$tseq\" = \"2\" ]; then\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"turn\\\":{\\\"id\\\":\\\"t-bad-$tseq\\\"}}}\"\n" +
+  "        printf '%s\\n' \"{\\\"method\\\":\\\"turn/completed\\\",\\\"params\\\":{\\\"threadId\\\":\\\"thr-bad\\\",\\\"turn\\\":{\\\"id\\\":\\\"t-bad-$tseq\\\",\\\"status\\\":\\\"failed\\\",\\\"error\\\":{\\\"message\\\":\\\"{\\\\\\\"detail\\\\\\\":\\\\\\\"Bad Request\\\\\\\"}\\\"}}}}\"\n" +
+  "      elif [ \"$tseq\" = \"3\" ]; then\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"turn\\\":{\\\"id\\\":\\\"t-fresh-3\\\"}}}\"\n" +
+  "        printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-fresh\",\"turn\":{\"id\":\"t-fresh-3\",\"status\":\"completed\"}}}'\n" +
+  "      elif [ \"$tseq\" = \"4\" ]; then\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"turn\\\":{\\\"id\\\":\\\"t-cancel-4\\\"}}}\"\n" +
+  "        printf '%s\\n' '{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thr-fresh\",\"turn\":{\"id\":\"t-cancel-4\"}}}'\n" +
+  "      elif [ \"$tseq\" = \"5\" ]; then\n" +
+  "        printf '%s\\n' \"{\\\"id\\\":$id,\\\"result\\\":{\\\"turn\\\":{\\\"id\\\":\\\"t-eof-5\\\"}}}\"\n" +
+  "        exit 0\n" +
+  "      fi\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"turn/interrupt\"'*)\n" +
+  "      printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-fresh\",\"turn\":{\"id\":\"t-cancel-4\",\"status\":\"completed\"}}}'\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let acct_stop = host_runtime::CancelToken::new()
+  let box_r : Result[host_runtime::Mailbox[CodexTurn], String] = host_runtime::Mailbox::new(16)
+  let acct_box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+  let account = AccountRunner::{ box: acct_box, stop: acct_stop, renew: Channel::new(4) }
+  let sess_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(64)
+  let sessions = match sess_r { Ok(m) => m; Err(e) => panic(e) }
+  let state = CodexState::{
+    profile: "p-rec",
+    sessions: sessions,
+    pending: Map::new(),
+    turns: Map::new(),
+    loaded: Map::new(),
+    refused: Map::new(),
+    next_id: 2,
+    ready: false,
+  }
+
+  let opts = "{\"model\":\"gpt-5.2-codex\"}"
+  let (t1, _, _) = cx_make_turn(home, "k-rec", "r-1", "", opts, rdl_prompt_json("try 1"), false, sessions)
+  let (t2, _, _) = cx_make_turn(home, "k-rec", "r-2", "thr-bad", opts, rdl_prompt_json("try 2"), false, sessions)
+  let (t3, _, _) = cx_make_turn(home, "k-rec", "r-3", "thr-bad", opts, rdl_prompt_json("try 3"), false, sessions)
+  let (t4, _, stop4) = cx_make_turn(home, "k-rec", "r-4", "thr-fresh", opts, rdl_prompt_json("cancel me"), false, sessions)
+  let (t5, _, _) = cx_make_turn(home, "k-rec", "r-5", "thr-fresh", opts, rdl_prompt_json("eof me"), false, sessions)
+
+  let (cp, raw_io) = rdl_spawn_script_io(963002L, dir, "fake-codex-rec.sh", script, acct_stop)
+  let mut q2 = false
+  let mut q3 = false
+  let mut q4 = false
+  let mut did_cancel = false
+  let mut q5 = false
+  let wrapped_io = cx_wrap_frames(
+    raw_io,
+    fn() -> Bool { false },
+    fn(frame : base_codec::Json) -> Unit {
+      let m = field(frame, "method")
+      let tid = field(prop(prop(frame, "params"), "turn"), "id")
+      if m == "turn/completed" {
+        if tid == "t-bad-1" && !q2 {
+          q2 = true
+          let _ = account.box.send(t2)
+        } else if tid == "t-bad-2" && !q3 {
+          q3 = true
+          let _ = account.box.send(t3)
+        } else if tid == "t-fresh-3" && !q4 {
+          q4 = true
+          let _ = account.box.send(t4)
+        } else if tid == "t-cancel-4" && !q5 {
+          q5 = true
+          let _ = account.box.send(t5)
+          let _ = account.renew.send(1)
+        }
+      } else if m == "turn/started" && tid == "t-cancel-4" && !did_cancel {
+        did_cancel = true
+        host_runtime::cancel(stop4)
+      }
+    },
+  )
+
+  let res = codex_actor_with_spawn(fn(run : (AgentIo) -> Result[Unit, String]) -> Result[Unit, String] { run(wrapped_io) }, account, state, t1)
+  let _ = cp.close()
+  match res {
+    Err(e) => debug_assert(e == "Codex app-server disconnected", "EOF returns disconnected: " + e)
+    Ok(_) => panic("expected Codex app-server disconnected on EOF")
+  }
+
+  let reqs = rdl_drain_requests(sessions)
+  let mut saw_fresh_notice = false
+  let mut saw_fresh_ok = false
+  let mut saw_cancel_stopped = false
+  let mut saw_eof_stopped = false
+  let mut saw_renew_stopped = false
+  for r in reqs {
+    match r {
+      Request::Notice(k, t, msg) if k == "k-rec" && t == "r-3" && msg.contains("started afresh") => saw_fresh_notice = true
+      Request::Ended(k, t, None, _) if k == "k-rec" && t == "r-3" => saw_fresh_ok = true
+      Request::Ended(k, t, Some(why), _) if k == "k-rec" && t == "r-4" && why == "agent stopped" => saw_cancel_stopped = true
+      Request::Ended(k, t, Some(why), _) if k == "k-rec" && t == "r-5" && why == "Codex app-server stopped" => saw_eof_stopped = true
+      Request::Renewed(p, why) if p == "p-rec" && why == "Codex app-server stopped" => saw_renew_stopped = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_fresh_notice, "2nd bare Bad Request strike emitted fresh-context Notice")
+  debug_assert(saw_fresh_ok, "fresh thread turn r-3 completed cleanly")
+  debug_assert(saw_cancel_stopped, "cancelled turn r-4 ended with agent stopped")
+  debug_assert(saw_eof_stopped, "EOF failed in-flight turn r-5 with Codex app-server stopped")
+  debug_assert(saw_renew_stopped, "EOF failed pending renewal with Codex app-server stopped")
+
+  let log_text = match station_sys::read_file_strict(req_log) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(log_text.contains("This is a new conversation. Read session_history with chat k-rec"), "fresh turn prepended session_history preface")
+  debug_assert(log_text.contains("\"method\":\"turn/interrupt\"") && log_text.contains("\"turnId\":\"t-cancel-4\""), "cancelled turn sent turn/interrupt with turnId")
+
+  let init_err_script = "#!/bin/sh\nIFS= read -r _line\nprintf '%s\\n' '{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"bad init\"}}'\n"
+  let stop_ie = host_runtime::CancelToken::new()
+  let box_ie_r : Result[host_runtime::Mailbox[CodexTurn], String] = host_runtime::Mailbox::new(4)
+  let acct_ie = AccountRunner::{ box: match box_ie_r { Ok(m) => m; Err(e) => panic(e) }, stop: stop_ie, renew: Channel::new(2) }
+  let sess_ie_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let sess_ie = match sess_ie_r { Ok(m) => m; Err(e) => panic(e) }
+  let state_ie = CodexState::{ profile: "p-ie", sessions: sess_ie, pending: Map::new(), turns: Map::new(), loaded: Map::new(), refused: Map::new(), next_id: 2, ready: false }
+  let (t_ie, _, _) = cx_make_turn(home, "k-ie", "ie-1", "", opts, rdl_prompt_json("hi"), false, sess_ie)
+  let (cp_ie, io_ie) = rdl_spawn_script_io(963003L, dir, "fake-codex-init-err.sh", init_err_script, stop_ie)
+  let res_ie = codex_actor_with_spawn(fn(run : (AgentIo) -> Result[Unit, String]) -> Result[Unit, String] { run(io_ie) }, acct_ie, state_ie, t_ie)
+  let _ = cp_ie.close()
+  match res_ie {
+    Err(e) => debug_assert(e == "Codex initialization failed", "init error returns Codex initialization failed: " + e)
+    Ok(_) => panic("expected Codex initialization failed")
+  }
+  rl_rm_tree(dir)
+}
+
+test "parity(codex): build_codex_launch text-only isolation, context window cap, env precedence, and runner adoption identity" {
+  let prof = station_drivers::Profile::{
+    ..station_drivers::Profile::default("cx-env", Some(station_drivers::RuntimeKind::Codex), "/tmp/cx-home"),
+    env: [("SHARED_VAR", "from-profile")],
+  }
+  let base_opts = station_drivers::OpenOptions::{
+    ..station_drivers::OpenOptions::new(
+      "k-cx-opts",
+      prof,
+      "/tmp/cx-cwd",
+      "http://127.0.0.1:4750/mcp",
+      "tok-cx",
+      "/tmp/cx-assets",
+      fn(_ : String) -> Bool { true },
+      fn() -> String { "66666666-6666-4666-8666-666666666666" },
+    ),
+    agent_env: [("SHARED_VAR", "from-agent"), ("AGENT_ONLY", "1")],
+    context: Some(200000),
+    text_only: true,
+  }
+  let spec = match station_drivers::build_codex_launch(base_opts) {
+    Ok(s) => s
+    Err(e) => panic("build_codex_launch: " + e)
+  }
+  debug_assert(station_drivers::env_get(spec.env, "SHARED_VAR") == Some("from-profile"), "profile.env wins over agent_env")
+  debug_assert(station_drivers::env_get(spec.env, "AGENT_ONLY") == Some("1"), "agent_env propagated")
+  let joined = spec.args.join(" ")
+  debug_assert(joined.contains("app-server"), "codex launches app-server")
+  let thread_cfg = match spec.mcp_config_json { Some(s) => s; None => "" }
+  debug_assert(thread_cfg.contains("\"model_auto_compact_token_limit\":200000"), "context cap propagated to Codex thread config: " + thread_cfg)
+  debug_assert(thread_cfg.contains("\"sandbox\":\"read-only\""), "textOnly sets read-only sandbox: " + thread_cfg)
+  debug_assert(thread_cfg.contains("\"features.shell_tool\":false") && thread_cfg.contains("\"features.plugins\":false") && thread_cfg.contains("\"features.apps\":false"), "textOnly disables shell, plugins, and apps: " + thread_cfg)
+  debug_assert(thread_cfg.contains("\"mcp_servers\":{}") && !thread_cfg.contains("\"stillfail\""), "textOnly omits stillfail MCP server: " + thread_cfg)
+
+  let d1 = identity_digest(spec, "sig-1")
+  let spec2 = match station_drivers::build_codex_launch(base_opts) { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(identity_digest(spec2, "sig-1") == d1, "identical Codex launch produces matching runner adoption digest")
+  let changed_opts = station_drivers::OpenOptions::{ ..base_opts, profile: station_drivers::Profile::{ ..prof, home: "/tmp/cx-home-other" } }
+  let spec3 = match station_drivers::build_codex_launch(changed_opts) { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(identity_digest(spec3, "sig-1") != d1, "changed CODEX_HOME invalidates runner adoption digest")
+}

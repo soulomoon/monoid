@@ -419,6 +419,7 @@ fn send(
     let mut iovec: libc::iovec = unsafe { mem::zeroed() };
     let mut cmsgs = cmsg::Aligned([0u8; cmsg::LEN]);
     let dst_addr = socket2::SockAddr::from(transmit.destination);
+    let mut trying_einval_fallback = false;
     prepare_msg(
         transmit,
         &dst_addr,
@@ -434,6 +435,9 @@ fn send(
         let n = unsafe { libc::sendmsg(io.as_raw_fd(), &msg_hdr, 0) };
 
         if n >= 0 {
+            if trying_einval_fallback {
+                state.set_sendmsg_einval();
+            }
             return Ok(());
         }
 
@@ -441,7 +445,12 @@ fn send(
         match e.kind() {
             // Retry the transmission
             io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => return Err(e),
+            io::ErrorKind::WouldBlock => {
+                if trying_einval_fallback {
+                    state.set_sendmsg_einval();
+                }
+                return Err(e);
+            }
             _ => {
                 // Some network adapters and drivers do not support GSO. Unfortunately, Linux
                 // offers no easy way for us to detect this short of an EIO or sometimes EINVAL
@@ -458,10 +467,15 @@ fn send(
                     }
                 }
 
-                // Some arguments to `sendmsg` are not supported. Switch to
-                // fallback mode and retry if we haven't already.
-                if e.raw_os_error() == Some(libc::EINVAL) && !state.sendmsg_einval() {
-                    state.set_sendmsg_einval();
+                // stillfail: only latch `sendmsg_einval` once retrying without the `IP_TOS` cmsg
+                // succeeds or returns `WouldBlock`. On Linux, an invalid destination such as port 0
+                // or a route/source mismatch (seen on Mainline DHT sockets) also returns `EINVAL`
+                // and must not disable `IP_TOS` DSCP marking for later datagrams on the socket.
+                if e.raw_os_error() == Some(libc::EINVAL)
+                    && !state.sendmsg_einval()
+                    && !trying_einval_fallback
+                {
+                    trying_einval_fallback = true;
                     prepare_msg(
                         transmit,
                         &dst_addr,
@@ -469,7 +483,7 @@ fn send(
                         &mut iovec,
                         &mut cmsgs,
                         encode_src_ip,
-                        state.sendmsg_einval(),
+                        true,
                         dscp,
                     );
                     continue;

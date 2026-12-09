@@ -21,6 +21,7 @@ struct Stand {
 fn Stand::new() -> Stand {
   let asked : Array[Asked] = []
   let holder : Array[Stand] = []
+  let in_transaction = [false]
   let sh = shell::Shell::stood_in(
     effect::Runtime::new(),
     fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
@@ -39,7 +40,13 @@ fn Stand::new() -> Stand {
       if fail_fn(sql) {
         return shell::AskResult::Err(shell::ShellError::{ message: "SQLITE_ERROR: " + sql })
       }
-      if op == "sql.open" || op == "sql.attach" {
+      if op == "sql.exec" {
+        if sql == "BEGIN IMMEDIATE" { in_transaction[0] = true }
+        if sql == "COMMIT" || sql == "ROLLBACK" { in_transaction[0] = false }
+      }
+      if op == "sql.inTransaction" {
+        shell::AskResult::Ok(base_codec::json_bool(in_transaction[0]))
+      } else if op == "sql.open" || op == "sql.attach" {
         shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(7))]))
       } else if op == "sql.run" {
         shell::AskResult::Ok(base_codec::json_int(1))
@@ -294,5 +301,177 @@ test "a read-only handle sends no exec or run, a burst on it neither, and reads 
   let _ = unwrap_sql(db.exec("DELETE FROM t"))
   if !sql_strs_eq(stand.statements(), ["PRAGMA user_version", "DELETE FROM t"]) {
     panic("writable again: " + stand.statements().join(" | "))
+  }
+}
+
+test "soon: a write inside a caller's Burst shares its transaction" {
+  let stand = Stand::new()
+  let db = unwrap_sql(Sql::open(stand.shell, "acct"))
+  let burst = Burst::new(db)
+  let _ = unwrap_sql(burst.in_tx(fn(b : Burst) -> SqlResult[Int] {
+    let _ = unwrap_sql(b.run("INSERT outer row"))
+    db.run_soon("INSERT deferred row", [], fn(_mark_due : () -> Unit) -> (() -> Unit) {
+      panic("the outer transaction owns the commit")
+    })
+  }))
+  if !sql_strs_eq(stand.statements(), ["BEGIN IMMEDIATE", "INSERT outer row", "INSERT deferred row", "COMMIT"]) {
+    panic("both writes belong to the caller's transaction")
+  }
+}
+
+test "soon: a failing write or commit rolls back and leaves the next batch usable" {
+  let stand = Stand::new()
+  let db = unwrap_sql(Sql::open(stand.shell, "acct"))
+  let cancelled = [0]
+  let schedule = fn(_mark_due : () -> Unit) -> (() -> Unit) {
+    fn() -> Unit { cancelled[0] += 1 }
+  }
+  stand.fails = fn(stmt : String) -> Bool { stmt == "INSERT broken" }
+  let _ = unwrap_sql(db.run_soon("INSERT first", [], schedule))
+  match db.run("INSERT broken") {
+    SqlResult::Err(_) => ()
+    SqlResult::Ok(_) => panic("the statement error must reach the caller")
+  }
+  if db.soon_rollback_count() != 1L || unwrap_sql(db.in_transaction()) {
+    panic("the pending batch must roll back on statement failure")
+  }
+  stand.fails = fn(stmt : String) -> Bool { stmt == "COMMIT" }
+  let _ = unwrap_sql(db.run_soon("INSERT second", [], schedule))
+  match db.flush_soon() {
+    SqlResult::Err(_) => ()
+    SqlResult::Ok(_) => panic("the commit error must reach the caller")
+  }
+  if db.soon_rollback_count() != 2L || unwrap_sql(db.in_transaction()) || cancelled[0] != 2 {
+    panic("both failed batches must retire their transactions and timers")
+  }
+  stand.fails = fn(_stmt : String) -> Bool { false }
+  let _ = unwrap_sql(db.run_soon("INSERT third", [], schedule))
+  let _ = unwrap_sql(db.flush_soon())
+  if unwrap_sql(db.in_transaction()) || !sql_strs_eq(stand.statements(), [
+    "BEGIN IMMEDIATE", "INSERT first", "INSERT broken", "ROLLBACK",
+    "BEGIN IMMEDIATE", "INSERT second", "COMMIT", "ROLLBACK",
+    "BEGIN IMMEDIATE", "INSERT third", "COMMIT",
+  ]) {
+    panic("only the third batch commits")
+  }
+}
+
+test "soon: read-only and close commit before changing the handle" {
+  let stand = Stand::new()
+  let db = unwrap_sql(Sql::open(stand.shell, "acct"))
+  let schedule = fn(_mark_due : () -> Unit) -> (() -> Unit) { fn() -> Unit {} }
+  let _ = unwrap_sql(db.run_soon("INSERT before read-only", [], schedule))
+  db.set_read_only(true)
+  if !db.is_read_only() || unwrap_sql(db.in_transaction()) {
+    panic("the handle becomes read-only after its batch commits")
+  }
+  db.set_read_only(false)
+  let _ = unwrap_sql(db.run_soon("INSERT before close", [], schedule))
+  db.close()
+  if !sql_strs_eq(stand.statements(), [
+    "BEGIN IMMEDIATE", "INSERT before read-only", "COMMIT",
+    "BEGIN IMMEDIATE", "INSERT before close", "COMMIT",
+  ]) || stand.asked[stand.asked.length() - 1].op != "sql.close" {
+    panic("closing sends the commit before closing the handle")
+  }
+}
+
+test "soon: a write inside a rolled-back Burst advances the loss count" {
+  let stand = Stand::new()
+  let db = unwrap_sql(Sql::open(stand.shell, "acct"))
+  let burst = Burst::new(db)
+  let _ = unwrap_sql(burst.run("INSERT outer row"))
+  let _ = unwrap_sql(db.run_soon("INSERT deferred row", [], fn(_mark_due : () -> Unit) -> (() -> Unit) {
+    panic("the outer transaction owns the commit")
+  }))
+  burst.rollback()
+  if db.soon_rollback_count() != 1L || unwrap_sql(db.in_transaction()) || !sql_strs_eq(stand.statements(), [
+    "BEGIN IMMEDIATE", "INSERT outer row", "INSERT deferred row", "ROLLBACK",
+  ]) {
+    panic("the outer rollback retires both writes and signals the lost batch")
+  }
+}
+
+test "observe_writes sees exec, run, and Burst writes in order and skips read-only" {
+  let stand = Stand::new()
+  let db = unwrap_sql(Sql::open(stand.shell, "acct"))
+  let seen : Array[String] = []
+  db.observe_writes(fn(stmt : String) -> Unit { seen.push(stmt) })
+  let _ = unwrap_sql(db.exec("CREATE TABLE t (x INT)"))
+  let _ = unwrap_sql(db.run("INSERT INTO t VALUES (?)", params=[base_codec::json_int(1)]))
+  let _ = unwrap_sql(Burst::new(db).in_tx(fn(b : Burst) -> SqlResult[Unit] {
+    match b.run("UPDATE t SET x = 2") {
+      SqlResult::Ok(_) => SqlResult::Ok(())
+      SqlResult::Err(e) => SqlResult::Err(e)
+    }
+  }))
+  db.set_read_only(true)
+  let _ = unwrap_sql(db.run("DELETE FROM t"))
+  db.close()
+  if !sql_strs_eq(seen, [
+    "CREATE TABLE t (x INT)",
+    "INSERT INTO t VALUES (?)",
+    "BEGIN IMMEDIATE",
+    "UPDATE t SET x = 2",
+    "COMMIT",
+  ]) {
+    panic("unexpected observed writes")
+  }
+}
+
+test "table_generation isolates single-table DML, skips BEGIN/COMMIT, and fails open on ROLLBACK/DDL/multi-stmt" {
+  let stand = Stand::new()
+  let db = unwrap_sql(Sql::open(stand.shell, "acct"))
+  let a0 = db.table_generation("alpha")
+  let b0 = db.table_generation("beta")
+  // BEGIN IMMEDIATE and COMMIT do not advance table generations.
+  let _ = unwrap_sql(db.exec("BEGIN IMMEDIATE"))
+  if db.table_generation("alpha") != a0 || db.table_generation("beta") != b0 {
+    panic("BEGIN must not bump table generations")
+  }
+  let _ = unwrap_sql(db.run("INSERT OR REPLACE INTO alpha (k) VALUES (?)", params=[base_codec::json_int(1)]))
+  let a1 = db.table_generation("alpha")
+  if a1 <= a0 || db.table_generation("beta") != b0 {
+    panic("INSERT INTO alpha must bump only alpha")
+  }
+  let _ = unwrap_sql(db.exec("COMMIT"))
+  if db.table_generation("alpha") != a1 || db.table_generation("beta") != b0 {
+    panic("COMMIT must not bump table generations")
+  }
+  // UPDATE beta bumps only beta.
+  let _ = unwrap_sql(db.run("UPDATE beta SET x = 1 WHERE id = ?", params=[base_codec::json_int(2)]))
+  let b1 = db.table_generation("beta")
+  if db.table_generation("alpha") != a1 || b1 <= b0 {
+    panic("UPDATE beta must bump only beta")
+  }
+  // Quoted table name fails open across all tables.
+  let _ = unwrap_sql(db.run("INSERT INTO \"alpha\" (k) VALUES (?)", params=[base_codec::json_int(3)]))
+  let aq = db.table_generation("alpha")
+  let bq = db.table_generation("beta")
+  if aq <= a1 || bq <= b1 {
+    panic("quoted table name must fail open across all tables")
+  }
+  // ROLLBACK, DDL, and multi-statement SQL fail open across all tables.
+  let _ = unwrap_sql(db.exec("ROLLBACK"))
+  let a2 = db.table_generation("alpha")
+  let b2 = db.table_generation("beta")
+  if a2 <= aq || b2 <= bq {
+    panic("ROLLBACK must bump all tables")
+  }
+  let _ = unwrap_sql(db.exec("INSERT INTO alpha VALUES (1); DELETE FROM beta"))
+  if db.table_generation("alpha") <= a2 || db.table_generation("beta") <= b2 {
+    panic("multi-statement SQL must fail open across all tables")
+  }
+  db.row_caches.set("k", (1L, Map::new()))
+  let before_ro = db.table_generation("alpha")
+  db.set_read_only(true)
+  db.set_read_only(false)
+  if db.table_generation("alpha") <= before_ro || db.row_caches.length() != 0 {
+    panic("read-only toggle must bump table_generation and clear row_caches")
+  }
+  db.row_caches.set("k", (1L, Map::new()))
+  db.close()
+  if db.row_caches.length() != 0 {
+    panic("close() must clear row_caches")
   }
 }

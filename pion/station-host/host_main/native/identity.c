@@ -4,8 +4,10 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,14 +118,66 @@ int host_hardlink(const char *src, const char *dst) {
   free(wdst);
   return ok ? 0 : -1;
 }
+
+// Atomically publish a private file with owner-only DACL set BEFORE rename.
+// Never unlinks or modifies `path` on write failure.
+static volatile LONG g_priv_write_seq = 0;
+int host_write_private_atomic(const char *path, const char *data, int32_t len) {
+  if (!path || len < 0) return -1;
+  wchar_t *wdst = identity_wide(path);
+  if (!wdst) return -1;
+  LONG seq = InterlockedIncrement(&g_priv_write_seq);
+  size_t plen = strlen(path);
+  char *tmp = (char *)malloc(plen + 48);
+  if (!tmp) { free(wdst); return -1; }
+  snprintf(tmp, plen + 48, "%s.tmp.%lu.%ld", path, (unsigned long)GetCurrentProcessId(), (long)seq);
+  wchar_t *wtmp = identity_wide(tmp);
+  free(tmp);
+  if (!wtmp) { free(wdst); return -1; }
+  void *sd = host_owner_only_security();
+  if (!sd) { free(wtmp); free(wdst); return -1; }
+  SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE };
+  HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  LocalFree(sd);
+  if (h == INVALID_HANDLE_VALUE) { free(wtmp); free(wdst); return -1; }
+  int ok = 1;
+  int32_t off = 0;
+  while (off < len) {
+    DWORD wrote = 0;
+    if (!WriteFile(h, data + off, (DWORD)(len - off), &wrote, NULL) || wrote == 0) { ok = 0; break; }
+    off += (int32_t)wrote;
+  }
+  if (ok && !FlushFileBuffers(h)) ok = 0;
+  CloseHandle(h);
+  if (ok) {
+    if (!MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ok = 0;
+  }
+  if (!ok) DeleteFileW(wtmp);
+  free(wtmp);
+  free(wdst);
+  return ok ? 0 : -1;
+}
+
+int host_clear_watch(int fd) {
+  char events[4096];
+  for (;;) {
+    int n = recv((SOCKET)(uintptr_t)fd, events, (int)sizeof events, 0);
+    if (n > 0) continue;
+    if (n == 0) return -1;
+    if (WSAGetLastError() == WSAEWOULDBLOCK) return 0;
+    return -1;
+  }
+}
 #else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef __APPLE__
+#include <sys/inotify.h>
 #include <sys/random.h>
 #endif
 #include <sys/stat.h>
@@ -166,5 +220,57 @@ int host_seed(const char *dir, unsigned char seed[32]) {
 
 int host_hardlink(const char *src, const char *dst) {
   return link(src, dst) == 0 ? 0 : -1;
+}
+
+// Atomically publish a private file with 0600 mode enforced BEFORE rename.
+// Never unlinks or modifies `path` on write failure.
+static unsigned long g_priv_write_seq = 0;
+int host_write_private_atomic(const char *path, const char *data, int32_t len) {
+  if (!path || len < 0) return -1;
+  unsigned long seq = __atomic_add_fetch(&g_priv_write_seq, 1UL, __ATOMIC_RELAXED);
+  char *tmp = NULL;
+  if (asprintf(&tmp, "%s.tmp.%ld.%lu", path, (long)getpid(), seq) < 0 || !tmp) return -1;
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) { free(tmp); return -1; }
+  int ok = (fchmod(fd, 0600) == 0);
+  int32_t off = 0;
+  while (ok && off < len) {
+    ssize_t n = write(fd, data + off, (size_t)(len - off));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ok = 0;
+      break;
+    }
+    if (n == 0) { ok = 0; break; }
+    off += (int32_t)n;
+  }
+  if (close(fd) != 0) ok = 0;
+  if (ok && rename(tmp, path) != 0) ok = 0;
+  if (!ok) unlink(tmp);
+  free(tmp);
+  return ok ? 0 : -1;
+}
+
+int host_clear_watch(int fd) {
+  char events[4096] __attribute__((aligned(8)));
+  for (;;) {
+    ssize_t n = read(fd, events, sizeof events);
+    if (n > 0) {
+#ifndef __APPLE__
+      ssize_t off = 0;
+      while (off + (ssize_t)sizeof(struct inotify_event) <= n) {
+        struct inotify_event ev;
+        memcpy(&ev, events + off, sizeof ev);
+        if (ev.mask & (IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF)) return -1;
+        off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev.len;
+      }
+#endif
+      continue;
+    }
+    if (n == 0) return -1;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    return -1;
+  }
 }
 #endif

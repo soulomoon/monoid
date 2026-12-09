@@ -23,7 +23,9 @@ export type StationSoftware = { station: string; name: string; online: boolean; 
 /// (`failed`, what it said), shown till it is done. One that updates itself (自动更新 on) is omitted unless stale, as
 /// is one that cannot be updated from here (the desktop app's own station, a clone), or a non-stale version let be
 /// (不再提醒此版本); one away is none while nothing goes on (it cannot be updated till it is back), one away as it
-/// updates (its handover) kept. `offered` counts what waits for a press (those offered or failed): the app's key shows
+/// updates (its handover) kept. `canAuto`: its 自动更新 can be turned on from the dialog (`software.auto` {on: true}):
+/// up, saying it is off (a station that says nothing of it, or one stale with it on, not), and not overridden locally
+/// (the station refuses it then). `offered` counts what waits for a press (those offered or failed): the app's key shows
 /// while any is listed, its words say these.
 export function stationUpdates(stations: StationSoftware[], nowMs = 0): J {
   const items: J[] = [];
@@ -56,6 +58,7 @@ export function stationUpdates(stations: StationSoftware[], nowMs = 0): J {
       ...(stale ? { stale: true } : {}),
       ...(state === "updating" && typeof percent === "number" ? { percent: Math.max(0, Math.min(100, Math.round(percent))) } : {}),
       canUpdate: s.online && state !== "updating",
+      canAuto: s.online && get(u, "auto") === false && get(u, "overridden") !== true,
     });
   }
   const offered = items.filter((i) => i.state !== "updating").length;

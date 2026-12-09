@@ -18,6 +18,7 @@ test("what keeps a conversation when resuming it fails: the station's words, the
   assert.equal(isNonSessionOpenError(new Error("connection failed")), true);
   assert.equal(isNonSessionOpenError(new Error("Antigravity CLI could not load its model catalog: connection failed")), true);
   assert.equal(isNonSessionOpenError(new Error("Authentication required")), true);
+  assert.equal(isNonSessionOpenError(new Error('Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": oauth2: "invalid_grant" "Bad Request"')), true);
   assert.equal(isNonSessionOpenError(new ModelUnsupportedError("agy session/set_model: Unknown model ID: claude-opus-5-5", "agy-1")), true);
   assert.equal(isNonSessionOpenError(Object.assign(new Error("agy"), { missing: true })), true);
   assert.equal(isNonSessionOpenError(new Error("no such session")), false);

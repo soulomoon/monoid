@@ -20,6 +20,10 @@
 // by field beside what the owner's phone was sent (`PHONE_STATIONS`).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { clientMetrics } from "../src/views/admin-client-metrics.ts";
+import { pluginValue, pluginsValue, readOf } from "../src/plugins-view.ts";
+import { diffKeyed, specOf } from "../src/collections.ts";
+import { WS, answerOf, entryOf, manifestOf, registryOf } from "./plugins-fixture.ts";
 import { holdLanguage } from "../src/i18n.ts";
 import type { Ty } from "../src/conform.ts";
 import { shapeOf } from "../src/present.ts";
@@ -78,7 +82,6 @@ const OVER_DELTA: Record<string, number> = {
   "chatThings q/thing": 16,
   "driveBrowse phone/file": 16,
   "driveBrowse columns/file": 16,
-  "archive/down": 16,
   "notices/card": 16,
   "longJobs/job": 16,
   "resources/sample": 8,
@@ -99,6 +102,7 @@ const NOT_MEASURED: Record<string, string> = {
   slackApp: RAW, jobs: RAW, machineLogins: RAW, machineLogin: RAW, machineLoginScreen: RAW, archivedRows: RAW, stationUsage: RAW, stationResources: RAW,
   stationSearch: RAW, profilePace: RAW, stationRates: RAW, stationWorkload: RAW,
   slackTokens: FORM, connectFlow: FORM, decisionForm: FORM, policyForm: FORM, agentEnvForm: FORM, profileFlow: FORM, lockDraft: FORM,
+  lockLive: "one boolean, that a page deciding of the lock is shown (views/lock.ts)",
   adbCard: "four fields, its line a word of the core's or the phone's message (adb.ts card)", releases: "one number (core.ts `told`)",
   fonts: "the fonts of a fixed catalogue, by id (font-files.ts, fonts.ids, SHARE_LOOKS_FILES)", drivePlace: "three fields (DrivePlace)",
   filesTabs: "twelve tabs at most, each of one or two panes (drive-browse.ts MOST_TABS)",
@@ -107,12 +111,18 @@ const NOT_MEASURED: Record<string, string> = {
   notify: UNBOUNDED, prefs: UNBOUNDED, doing: UNBOUNDED, adbShare: UNBOUNDED, rigs: UNBOUNDED, downloads: UNBOUNDED, driveTransfers: UNBOUNDED, lockPrompts: UNBOUNDED,
   admin: "still.fail's operators' console, not the app's", adminList: "still.fail's operators' console, not the app's", adminItem: "still.fail's operators' console, not the app's",
   adminHubLoad: "operator console only, one range with fixed chart buckets",
+  adminClientMetrics: "operator console only, capped dimensions and one fixed range, measured below",
   adminOverview: "still.fail's operators' console, not the app's", adminRelays: "still.fail's operators' console, not the app's",
   screenCard: "eight fields of one screen (screens.ts screenCard)", terminalCard: "six fields of one terminal (terminals.ts terminalCard)", imageNear: "the two pictures beside one, at most (placed.ts near)",
   stationDiag: "fourteen fields of one offline station's local diagnostics, capped at 2 hops, 8 addresses and 12 ways (< 2 KB: views/views.ts stationDiagView)",
+  chatWatch: "fourteen fixed scalar fields of one watched chat, no lists or maps (< 1 KB: views/views.ts #chatWatch)",
   shareIn: "30 chats (share-in.ts LISTED) and the workspace's stations, 64 at most (client/limits.ts STATIONS_PER_WORKSPACE)",
   chatFeedback: UNBOUNDED,
   preset: "one preset whole, as the `presets` topic weighed sends each: its name, instructions and folders held to preset-records.ts NAME_MAX, INSTRUCTIONS_MAX, DIRS_MAX",
+  hub: "one HubView of fixed fields, its net a StationNet of 30 samples at most (station/hub-shown.ts HUB_KEPT); null where the workspace has no Hub, as the fixture's has none",
+  hubNet: "the core's own sampling of the Hub link the `hub` view is made of (station/hub-shown.ts), 30 samples at most",
+  plugins: "a page of a station's plugins, 64 rows of fixed fields at most, each word held to its bytes (plugins-view.ts PAGE_SIZE), measured below",
+  plugin: "one plugin's fixed fields, 32 grants at most within an 8 KB budget of their parameters (plugins-view.ts), measured below",
   passwords: "third-party password manager state and pending requests for one workspace (betaOnly experimental; views/passwords.ts)",
 };
 
@@ -198,7 +208,7 @@ const EMPTY: Record<string, Record<string, string>> = {
   // (asked for its last line alone, a job's row: no lines, jobs.ts log)
   "jobLog line": { lines: ASKED_SO },
   // (a single-session connect's session, and the one weighed is many sessions')
-  "connect": { allowlist: "the fixture weighs a Station connector, which has no Hub routing allowlist", "connect.group.relays": "the page weighed is a Slack connect's (c-slack-1), which has no group server", "connect.bind.profiles": STATE, "sessions[].profiles": STATE, "bound.profiles": STATE, "bound.efforts": STATE, "bound.time": STATE, "bound.watch.names": STATE },
+  "connect": { allowlist: "the fixture weighs a Station connector, which has no Hub routing allowlist", targets: "the page weighed is a connect of a station up: only a down station's connect says where it may be taken over to", "connect.group.relays": "the page weighed is a Slack connect's (c-slack-1), which has no group server", "connect.bind.profiles": STATE, "sessions[].profiles": STATE, "bound.profiles": STATE, "bound.efforts": STATE, "bound.time": STATE, "bound.watch.names": STATE },
   "newChat": { "pick.value.profiles": STATE },
   // (a new chat's pick names no account's allowance, choose.ts `#now` quiet; the model it takes with nothing chosen,
   // Fable, runs on one runtime and takes no Devin sidekick; borrow: a model only another station has, picked)
@@ -209,6 +219,8 @@ const EMPTY: Record<string, Record<string, string>> = {
   "chat compact six pages": chatEmpty(false, true),
   // (a summary says whether there are jobs, jobs.ts)
   "chatJobs summary": { jobs: ASKED_SO },
+  // (external messages heard in other threads appear when an agent's transcript has inbound non-bot elsewhere entries)
+  "chatOutline": { "days[].elsewhere": STATE },
   // (its account unable to run, the disk filling, its context cut mid-turn)
   "agentCard": { attention: STATE },
   // (prices are fetched separately via { prices: true } on the prices page)
@@ -886,4 +898,72 @@ test("every topic of the core is measured or says why not", () => {
   }
   for (const name of [...asked, ...Object.keys(NOT_MEASURED)]) if (!(name in TOPICS)) faults.push(`${name}: no topic of the core`);
   assert.deepEqual(faults, []);
+});
+
+
+test("a full client metrics week fits in the topic budget", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const bins = (value: number) => Array<number>(168).fill(value);
+  const rows = (size: number, label: string, p50?: number, sync?: boolean) => Array.from({ length: size }, (_, i) => ({
+    name: i === 0 ? "other" : `${i}${label}`, samples: max, p50,
+    ...(sync ? { sync_n: max, sync_fail: max, sync_p95: 120_001 } : {}),
+  }));
+  const week = {
+    start: 1_790_000_000, step: 3600, empty: false,
+    series: {
+      first_page: bins(20_001), chat_open: bins(20_001), chat_send: bins(20_001), mesh_connect: bins(20_001),
+      first_page_ready: bins(120_001), back_contact: bins(120_001), back_unreached_30s: bins(max),
+      mesh_speed: bins(100_000_001), hang_windows: bins(max),
+    },
+    dims: {
+      platform: rows(7, "unknown", undefined, true), version: rows(11, "a".repeat(30), undefined, true), error_source: rows(8, "watchdog_hang"),
+      via: rows(13, "a".repeat(62), 100_000_001), network: rows(13, "𠮷".repeat(62), 100_000_001, true),
+    },
+  };
+  const value = clientMetrics({ week }, "week", 0);
+  const bytes = Buffer.byteLength(JSON.stringify({ kind: "sub", id: 1, ok: value }));
+  assert.ok(bytes < 28 * 1024, `${bytes} bytes`);
+  if (process.env.TOPIC_BYTES_PRINT === "1") console.log(`adminClientMetrics: ${bytes} bytes`);
+});
+
+test("a station's plugins fit their bars: a page of 128, one turned off, a plugin whose manifest is 64 KiB", () => {
+  const viewer = { locked: true, canWrite: true, canSign: true };
+  const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify({ kind: "sub", id: 1, ok: v }));
+  // (each at its widest: a name of 64 bytes of quotes, the station's words of why at their longest, its sidebar
+  // applets as many and as long as a row names)
+  const view = (k: number) => ({ slot: "sidebar_applet", id: `v${k}${"x".repeat(62)}`, title: `t${k}` });
+  const wide = (i: number, enabled = true) =>
+    entryOf(i, { id: `dev.example.${"x".repeat(44)}${String(i).padStart(3, "0")}`, enabled, manifest: manifestOf("x", { name: '"'.repeat(64), views: [0, 1, 2, 3].map(view) }), grants: [0, 1, 2, 3].map((k) => ["ui.view", ["sidebar_applet", `t${k}`]]) });
+  const all = Array.from({ length: 128 }, (_, i) => wide(i));
+  const why = "\u0001".repeat(4096);
+  const states = Object.fromEntries(all.map((e) => [e.id, ["needs_reapproval", why] as [string, string]]));
+  const read = readOf(answerOf(registryOf(all), { states }), WS)!;
+  for (const page of [0, 1]) {
+    const n = bytes(pluginsValue("st1", read, viewer, page));
+    assert.ok(n <= BAR_KB * 1024, `plugins page ${page}: ${n} bytes`);
+  }
+  // (one turned off: that row's patch alone)
+  const off = all.map((e, i) => (i === 5 ? wide(i, false) : e));
+  const next = readOf(answerOf(registryOf(off, 4), { states }), WS)!;
+  const ops = diffKeyed(pluginsValue("st1", read, viewer, 0), pluginsValue("st1", next, viewer, 0), specOf({ topic: "plugins" }));
+  const delta = Buffer.byteLength(JSON.stringify({ kind: "sub", id: 1, d: ops }));
+  assert.ok(delta <= DELTA_BAR_KB * 1024, `plugins delta: ${delta} bytes`);
+  // (every row of a page changed at once, by changes made elsewhere between two reads: the store sends the page whole
+  // where that is lighter than the ops (collections.ts `heavier`), and the page whole is held to its bar)
+  const allOff = all.map((e, i) => wide(i, false));
+  const flipped = readOf(answerOf(registryOf(allOff, 5), { states }), WS)!;
+  const page = pluginsValue("st1", flipped, viewer, 0);
+  const many = diffKeyed(pluginsValue("st1", read, viewer, 0), page, specOf({ topic: "plugins" }));
+  assert.ok(bytes(page) <= BAR_KB * 1024, `plugins page flipped: ${bytes(page)} bytes`);
+  if (process.env.TOPIC_BYTES_PRINT === "1") console.log(`plugins: 64 rows flipped, ops ${Buffer.byteLength(JSON.stringify(many))}, page ${bytes(page)} bytes`);
+  // (a manifest of 64 KiB, its grants as long as it can ask for)
+  const grants: [string, string[]][] = Array.from({ length: 60 }, (_, i) => ["net.http", Array.from({ length: 3 }, (_, j) => `https://h${i}-${j}.example.com/${'"'.repeat(300)}`)]);
+  const big = entryOf(1, { manifest: manifestOf("dev.example.big", { summary: '"'.repeat(280), pad: 65536 - 400 }), grants });
+  const one = readOf(answerOf(registryOf([big]), { states: { [big.id]: ["invalid", why] }, quarantined: { [big.id]: ["\u0001".repeat(256), 3, 1] } }), WS)!;
+  const v = pluginValue("st1", one, viewer, big.id)!;
+  const n = bytes(v);
+  assert.ok(n <= BAR_KB * 1024, `plugin: ${n} bytes`);
+  assert.equal(v.permissionsTotal, 60);
+  assert.equal((v.permissions as unknown[]).length, 32);
+  if (process.env.TOPIC_BYTES_PRINT === "1") console.log(`plugins: page ${bytes(pluginsValue("st1", read, viewer, 0))}, delta ${delta}, plugin ${n} bytes`);
 });

@@ -1,0 +1,513 @@
+// Parity tests for `station/test/cold-compat.test.ts`:
+// 1. Workspace tar+zstd archive round-trip (sources, 300KB file, 3 MiB random.bin, 0751/0444/0750 modes,
+//    non-ASCII uploads/截图 1.png, long paths, empty file/dir, relative/long/dangling symlinks, hard links),
+//    direct `tar.file` extraction from `workspace.tar.zst`, and overlay preservation.
+// 2. Git worktree `upkeep_lock_marker` + `workspace-locks.json` surviving `git worktree prune --expire now`
+//    and clean unlock preserving uncommitted edits.
+// 3. Production `pack_transcript_file` + `restore_transcript_body` for both 30,000-line and 900,000-line
+//    UTF-8 transcripts (multi-frame seekable zstd, byte-for-byte restore, 0600 mode).
+// 4. Bidirectional cross-engine interop with external Rust `archive-rs` binary when `ARCHIVE_RS` is set
+//    (Rust->Pion and Pion->Rust for workspace pack/file/restore, git worktree lock/unlock, and 30k/900k transcripts).
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "host_runtime"
+import "host_shim"
+import "station_sys"
+
+let CC_EID_SEQ : AtomicInt = AtomicInt::new(71000)
+
+fn cc_tmp(tag : String) -> String {
+  let base = station_sys::tmpdir() + "/cold-compat-" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(base), "mkdir " + base)
+  real(base).unwrap_or(base)
+}
+
+fn cc_write_bytes(path : String, data : Bytes) -> Unit {
+  debug_assert(station_sys::mkdir_p(parent_of(path)), "mkdir parent of " + path)
+  match fs_write_atomic_bytes(path, data) {
+    Ok(_) => ()
+    Err(e) => panic("write " + path + ": " + e)
+  }
+}
+
+fn cc_read_bytes(path : String) -> Bytes {
+  match station_sys::file_open_ro(path) {
+    Ok(f) => {
+      let b = match f.pread(0L, f.size) { Ok(v) => v; Err(e) => panic("pread " + path + ": " + e.to_string()) }
+      let _ = f.close()
+      b
+    }
+    Err(e) => panic("open " + path + ": " + e.to_string())
+  }
+}
+
+fn cc_concat_bytes(chunks : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for c in chunks { total += c.length() }
+  let out = Bytes::new(total)
+  let mut pos = 0
+  for c in chunks {
+    for i in 0..<c.length() {
+      out[pos] = c[i]
+      pos += 1
+    }
+  }
+  out
+}
+
+fn cc_run_bytes(argv : Array[String], cwd : String) -> (Int, Bytes) {
+  let rest : Array[String] = []
+  for i in 1..<argv.length() { rest.push(argv[i]) }
+  let eid = CC_EID_SEQ.fetch_add(1).to_int64()
+  let child = match station_sys::proc_spawn(eid, station_sys::SpawnOptions::{
+    program: argv[0],
+    args: rest,
+    env: None,
+    cwd: cwd,
+    new_pgid: false,
+    strip_malloc_space_efficient: true,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }) {
+    Ok(c) => c
+    Err(e) => panic("spawn " + argv[0] + ": " + e)
+  }
+  let chunks : Array[Bytes] = []
+  let mut code = -1
+  let mut exited = false
+  let mut out_eof = false
+  let mut err_eof = false
+  let mut tries = 0
+  // Wait for both ProcExit and pipe EOFs: station_sys runs waitpid and stdout/stderr readers on
+  // separate threads, so ProcExit can arrive before the final ProcStdout chunk on fast commands.
+  while !(exited && out_eof && err_eof) && tries < 6000 {
+    tries += 1
+    match host_shim::wait(50L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == eid => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(b)) => chunks.push(b)
+          Some(station_sys::SysEvent::ProcStdoutEof) => out_eof = true
+          Some(station_sys::SysEvent::ProcStderrEof) => err_eof = true
+          Some(station_sys::SysEvent::ProcExit(c)) => { code = c.code; exited = true }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  let _ = child.close()
+  debug_assert(exited && out_eof && err_eof, "process finished: " + argv[0])
+  (code, cc_concat_bytes(chunks))
+}
+
+fn cc_run(argv : Array[String], cwd : String) -> (Int, String) {
+  let (code, b) = cc_run_bytes(argv, cwd)
+  (code, b.to_string())
+}
+
+fn cc_repeat(s : String, n : Int) -> String {
+  let b = StringBuilder()
+  for _ in 0..<n { b.write_string(s) }
+  b.to_string()
+}
+
+fn cc_png_bytes() -> Bytes {
+  let b = Bytes::new(8)
+  b[0] = (0x89).to_byte()
+  b[1] = (0x50).to_byte()
+  b[2] = (0x4e).to_byte()
+  b[3] = (0x47).to_byte()
+  b[4] = (0).to_byte()
+  b[5] = (1).to_byte()
+  b[6] = (2).to_byte()
+  b[7] = (3).to_byte()
+  b
+}
+
+fn cc_random_bytes(n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    let v = ((i.to_int64() * 2654435761L) >> 24) & 255L
+    b[i] = v.to_int().to_byte()
+  }
+  b
+}
+
+fn cc_fill_workspace(ws : String, png_bytes : Bytes, long_rel : String) -> Unit {
+  cc_write_bytes(ws + "/project/src/main.rs", "fn main() {}\n".to_bytes())
+  cc_write_bytes(ws + "/project/uncommitted.rs", cc_repeat("x", 300000).to_bytes())
+  cc_write_bytes(ws + "/script.sh", "#!/bin/sh\ntrue\n".to_bytes())
+  debug_assert(station_sys::chmod(ws + "/script.sh", 489), "chmod 0751 script.sh")
+  cc_write_bytes(ws + "/readonly.txt", "ro".to_bytes())
+  debug_assert(station_sys::chmod(ws + "/readonly.txt", 292), "chmod 0444 readonly.txt")
+  cc_write_bytes(ws + "/uploads/截图 1.png", png_bytes)
+  cc_write_bytes(ws + "/" + long_rel, "deep and long".to_bytes())
+  cc_write_bytes(ws + "/empty", Bytes::new(0))
+  debug_assert(station_sys::mkdir_p(ws + "/an/empty/dir"), "mkdir empty dir")
+  debug_assert(station_sys::chmod(ws + "/an", 488), "chmod 0750 an")
+  cc_write_bytes(ws + "/random.bin", cc_random_bytes(3 * 1024 * 1024))
+  debug_assert(station_sys::symlink("project/uncommitted.rs", ws + "/link"), "rel symlink")
+  debug_assert(station_sys::symlink(cc_repeat("far/", 40) + "target", ws + "/long-link"), "long symlink")
+  debug_assert(station_sys::symlink("/nonexistent/absolute", ws + "/dangling"), "dangling symlink")
+  cc_write_bytes(ws + "/a", "hard linked".to_bytes())
+  debug_assert(hard_link(ws + "/a", ws + "/b") == 0, "hard_link a -> b")
+}
+
+fn cc_verify_restored_workspace(ws : String, png_bytes : Bytes, long_rel : String) -> Unit {
+  debug_assert(cc_read_bytes(ws + "/project/src/main.rs").to_string() == "fn main() {}\n", "main.rs content")
+  debug_assert(cc_read_bytes(ws + "/project/uncommitted.rs").length() == 300000, "300KB file preserved")
+  debug_assert(cc_read_bytes(ws + "/uploads/截图 1.png") == png_bytes, "non-ASCII PNG preserved")
+  debug_assert(cc_read_bytes(ws + "/" + long_rel).to_string() == "deep and long", "long non-ASCII path preserved")
+  debug_assert(cc_read_bytes(ws + "/empty").length() == 0, "empty file preserved")
+  debug_assert(cc_read_bytes(ws + "/random.bin") == cc_random_bytes(3 * 1024 * 1024), "3 MiB random.bin preserved")
+  debug_assert(station_sys::readlink(ws + "/link") == Some("project/uncommitted.rs"), "relative symlink preserved")
+  debug_assert(station_sys::readlink(ws + "/long-link") == Some(cc_repeat("far/", 40) + "target"), "long symlink preserved")
+  debug_assert(station_sys::readlink(ws + "/dangling") == Some("/nonexistent/absolute"), "dangling symlink preserved")
+  debug_assert(cc_read_bytes(ws + "/a").to_string() == "hard linked" && cc_read_bytes(ws + "/b").to_string() == "hard linked", "hardlink content preserved")
+  match lstat_fields(ws + "/script.sh") {
+    Some(f) => debug_assert((mode_of(f) & 511) == 489, "script.sh keeps 0751 mode")
+    None => panic("missing script.sh")
+  }
+  match lstat_fields(ws + "/readonly.txt") {
+    Some(f) => debug_assert((mode_of(f) & 511) == 292, "readonly.txt keeps 0444 mode")
+    None => panic("missing readonly.txt")
+  }
+  match lstat_fields(ws + "/an") {
+    Some(f) => debug_assert((mode_of(f) & 511) == 488, "an dir keeps 0750 mode")
+    None => panic("missing an dir")
+  }
+}
+
+fn cc_archive_rs_bin() -> Option[String] {
+  match station_sys::env_get("ARCHIVE_RS") {
+    Some(p) if p != "" && stat(p).kind == 2 => Some(p)
+    _ => None
+  }
+}
+
+fn cc_build_transcript(lines : Int) -> String {
+  let b = StringBuilder()
+  for i in 0..<lines {
+    b.write_string("{\"type\":\"user\",\"n\":")
+    b.write_string(i.to_string())
+    b.write_string(",\"text\":\"第")
+    b.write_string(i.to_string())
+    b.write_string("行\"}\n")
+  }
+  b.to_string()
+}
+
+fn cc_restore_transcript_via_body(path : String, cwd : String) -> Result[Unit, String] {
+  restore_transcript_body(path, fn(source : String, temp : String) -> Result[Unit, String] {
+    let (rc, _) = cc_run(["zstd", "-q", "-d", "-f", "-o", temp, "--", source], cwd)
+    if rc == 0 { Ok(()) } else { Err("zstd -q -d failed with code " + rc.to_string()) }
+  })
+}
+
+fn cc_test_transcript_pair(packer : String, restorer : String, lines : Int, rust_bin : Option[String]) -> Unit {
+  let t = host_runtime::CancelToken::new()
+  let root = cc_tmp("tr-" + packer + "-" + restorer + "-" + lines.to_string())
+  let data = root + "/data"
+  let path = data + "/projects/x/abc.jsonl"
+  let zst_path = path + ".zst"
+  let text = cc_build_transcript(lines)
+  cc_write_bytes(path, text.to_bytes())
+
+  if packer == "Rust" {
+    let bin = match rust_bin { Some(b) => b; None => panic("missing rust_bin") }
+    debug_assert(cc_run([bin, "pack-file", path], root).0 == 0, "rust pack-file exit 0")
+  } else {
+    match pack_transcript_file(t, data, path, fn() -> Bool { true }) {
+      Ok(true) => ()
+      Ok(false) => panic("pack_transcript_file returned false")
+      Err(e) => panic("pack_transcript_file failed: " + e)
+    }
+  }
+  debug_assert(stat(path).kind == 0 && stat(zst_path).kind == 2, "only .jsonl.zst remains")
+
+  if restorer == "Rust" {
+    let bin = match rust_bin { Some(b) => b; None => panic("missing rust_bin") }
+    debug_assert(cc_run([bin, "restore-file", path], root).0 == 0, "rust restore-file exit 0")
+  } else {
+    match cc_restore_transcript_via_body(path, root) {
+      Ok(_) => ()
+      Err(e) => panic("restore_transcript_body failed: " + e)
+    }
+  }
+  debug_assert(stat(zst_path).kind == 0 && stat(path).kind == 2, ".jsonl restored and .zst removed")
+  debug_assert(cc_read_bytes(path).to_string() == text, "restored transcript matches byte-for-byte (" + lines.to_string() + " lines)")
+  match lstat_fields(path) {
+    Some(f) => debug_assert((mode_of(f) & 511) == 384, "restored transcript has 0600 mode")
+    None => panic("missing restored transcript")
+  }
+  cold_test_rm_rf(root)
+}
+
+fn cc_pack_production(tok : host_runtime::CancelToken, data : String, ws : String, room : String) -> Result[Unit, String] {
+  let cmd = fn(argv : Array[String], _timeout_ms : Int) -> Result[String, String] {
+    let (rc, out) = cc_run(argv, room)
+    if rc == 0 { Ok(out) } else { Err("cmd failed rc=" + rc.to_string() + ": " + out) }
+  }
+  pack_workspace_body(
+    tok,
+    data,
+    ws,
+    fn() -> Bool { true },
+    cmd,
+    fn(w : String) -> Result[Unit, String] {
+      let (rc_all, out_all) = cc_run(["find", w, "-print0"], room)
+      let (rc_xdev, out_xdev) = cc_run(["find", w, "-xdev", "-print0"], room)
+      if rc_all != 0 || rc_xdev != 0 { return Err("cannot inspect workspace mounts") }
+      if out_all != out_xdev { return Err("workspace contains a mount point") }
+      Ok(())
+    },
+    fn(w : String) -> Result[String, String] { cmd(["find", w, "-xdev", "-print0"], 60000) },
+    fn(trusted : String, w : String, rm : String, tmp : String) -> Result[Unit, String] {
+      let vdir = rm + "/workspace.verify"
+      let _ = remove_tree_under_root(trusted, vdir)
+      if !station_sys::mkdir_p(vdir) { return Err("cannot create verify dir") }
+      let (urc, uout) = cc_run(tar_zstd_argv(["--no-same-owner", "-p", "-C", vdir, "-xf", tmp]), rm)
+      let res = if urc == 0 {
+        let (rc, out) = cc_run(["diff", "-rq", "--no-dereference", w, vdir], rm)
+        if rc == 0 { Ok(()) } else { Err("verify diff failed: " + out) }
+      } else {
+        Err("verify unpack failed rc=" + urc.to_string() + ": " + uout)
+      }
+      let _ = remove_tree_under_root(trusted, vdir)
+      res
+    },
+    fn(from : String, to : String) -> Int { if station_sys::rename(from, to) { 0 } else { 2 } },
+    fn(r : String, target : String) -> Result[Unit, String] { remove_tree_under_root(r, target) },
+  )
+}
+
+fn cc_restore_production(tok : host_runtime::CancelToken, data : String, room : String) -> Result[Unit, String] {
+  restore_workspace_body(
+    tok,
+    data,
+    room,
+    [room],
+    fn(arch : String, stg : String) -> Result[Array[(String, String)], String] {
+      let (rc, out) = cc_run(tar_zstd_argv(["--no-same-owner", "-p", "-C", stg, "-xf", arch]), room)
+      if rc == 0 { Ok([]) } else { Err("tar unpack failed rc=" + rc.to_string() + ": " + out) }
+    },
+    fn(from : String, to : String) -> Bool { station_sys::rename(from, to) },
+    fn(r : String, target : String) -> Result[Unit, String] { remove_tree_under_root(r, target) },
+    fn(target : String, at : String, stand_ins : station_ops::StandIns) -> Result[station_ops::Made, station_ops::LinkErr] {
+      station_ops::link_os(target, at, stand_ins)
+    },
+  )
+}
+
+test "parity(cold-compat): workspace tar+zstd round-trip, direct tar.file read, and overlay preservation" {
+  if station_sys::os_name() == "win32" { return }
+  let root = cc_tmp("ws")
+  let data = root + "/data"
+  let room = data + "/sessions/chat/c-compat"
+  let ws = room + "/workspace"
+  let archive = room + "/workspace.tar.zst"
+  debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+  let png_bytes = cc_png_bytes()
+  let long_rel = cc_repeat("long-", 20) + "/" + cc_repeat("名字", 20) + ".md"
+  cc_fill_workspace(ws, png_bytes, long_rel)
+
+  let tok = host_runtime::CancelToken::new()
+  debug_assert(cc_pack_production(tok, data, ws, room).is_ok(), "production pack_workspace_body ok")
+  debug_assert(stat(archive).kind == 2 && room_cold(room), "workspace.tar.zst marks room cold")
+
+  let shell_dir = data + "/shell"
+  debug_assert(station_sys::mkdir_p(shell_dir) && host_native::acquire_shell(shell_dir), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  let zst_chk = client.shell_call_wait("zstd.check", base_codec::json_obj([("path", base_codec::json_str(archive))]), None)
+  debug_assert(zst_chk.is_ok(), "zstd.check archive ok")
+
+  let extracted_png = room + "/extracted.png"
+  let ok_extract = client.shell_call_wait(
+    "tar.file",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(archive)),
+      ("wanted", base_codec::json_arr([base_codec::json_str("uploads"), base_codec::json_str("截图 1.png")])),
+      ("out", base_codec::json_str(extracted_png)),
+    ]),
+    None,
+  )
+  let missing_extract = client.shell_call_wait(
+    "tar.file",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(archive)),
+      ("wanted", base_codec::json_arr([base_codec::json_str("uploads"), base_codec::json_str("missing")])),
+      ("out", base_codec::json_str(room + "/missing.out")),
+    ]),
+    None,
+  )
+  debug_assert(ok_extract.is_ok(), "tar.file extracts non-ASCII uploads/截图 1.png")
+  debug_assert(cc_read_bytes(extracted_png) == png_bytes, "extracted PNG bytes match exactly")
+  match missing_extract {
+    Ok((Some(v), _)) => {
+      debug_assert(base_codec::json_get(v, "found") is Some(Bool(false)), "tar.file missing entry must return found=false")
+      debug_assert(stat(room + "/missing.out").kind == 0, "missing entry must not create output file")
+    }
+    Ok((None, _)) => panic("tar.file missing entry must return JSON {found:false}")
+    Err(e) => panic("tar.file missing entry must return Ok({found:false}), got Err: " + e.message)
+  }
+  host_native::release_shell()
+
+  cc_write_bytes(ws + "/uploads/new.txt", "new while archived".to_bytes())
+  debug_assert(cc_restore_production(tok, data, room).is_ok(), "production restore_workspace_body ok")
+  debug_assert(stat(archive).kind == 0 && stat(room + "/workspace.restoring").kind == 0, "restore cleaned archive & staging")
+  cc_verify_restored_workspace(ws, png_bytes, long_rel)
+  debug_assert(cc_read_bytes(ws + "/uploads/new.txt").to_string() == "new while archived", "overlay preserved")
+  let _ = station_sys::chmod(ws + "/readonly.txt", 420)
+  cold_test_rm_rf(root)
+}
+
+test "parity(cold-compat): git worktree lock survives prune and unlocks cleanly with uncommitted edit intact" {
+  if station_sys::os_name() == "win32" { return }
+  let root = cc_tmp("gitwt")
+  let data = root + "/data"
+  let repo = data + "/repos/proj"
+  let room = data + "/sessions/chat/gitwt"
+  let ws = room + "/workspace"
+  let worktree = ws + "/project"
+  debug_assert(station_sys::mkdir_p(repo) && station_sys::mkdir_p(ws), "mkdir repo/ws")
+
+  debug_assert(cc_run(["git", "-C", repo, "init", "-q"], root).0 == 0, "git init")
+  cc_write_bytes(repo + "/source.rs", "committed".to_bytes())
+  debug_assert(cc_run(["git", "-C", repo, "add", "."], root).0 == 0, "git add")
+  debug_assert(cc_run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "initial"], root).0 == 0, "git commit")
+  debug_assert(cc_run(["git", "-C", repo, "worktree", "add", "--detach", worktree], root).0 == 0, "git worktree add")
+  cc_write_bytes(worktree + "/source.rs", "uncommitted edit".to_bytes())
+
+  let dot_git = cc_read_bytes(worktree + "/.git").to_string().trim()
+  debug_assert(dot_git.starts_with("gitdir: "), "worktree .git has gitdir pointer")
+  let gitdir = dot_git.slice(8, dot_git.length())
+  let locked_path = gitdir + "/locked"
+  let marker = "still.fail archived workspace: " + room + "\n"
+  let tok = host_runtime::CancelToken::new()
+  debug_assert(cc_pack_production(tok, data, ws, room).is_ok(), "production pack_workspace_body locks worktree")
+  debug_assert(stat(locked_path).kind == 2 && stat(room + "/workspace-locks.json").kind == 2, "locked file & workspace-locks.json created by pack")
+
+  debug_assert(cc_run(["git", "-C", repo, "worktree", "prune", "--expire", "now"], root).0 == 0, "git worktree prune")
+  debug_assert(stat(locked_path).kind == 2, "locked worktree survived prune")
+  debug_assert(cc_read_bytes(locked_path).to_string() == marker, "marker matches room")
+
+  debug_assert(cc_restore_production(tok, data, room).is_ok(), "production restore_workspace_body unlocks worktree")
+  debug_assert(stat(locked_path).kind == 0 && stat(room + "/workspace-locks.json").kind == 0, "restore removed locked & workspace-locks.json")
+  let (rc_st, st_out) = cc_run(["git", "-C", worktree, "status", "--porcelain"], root)
+  debug_assert(rc_st == 0 && st_out.contains("source.rs"), "uncommitted source.rs intact after unlock")
+  cold_test_rm_rf(root)
+}
+
+test "parity(cold-compat): production pack_transcript_file/restore_transcript_body 30k and 900k lines with 0600 mode" {
+  if station_sys::os_name() == "win32" { return }
+  cc_test_transcript_pair("Pion", "Pion", 30000, None)
+  cc_test_transcript_pair("Pion", "Pion", 900000, None)
+}
+
+test "parity(cold-compat): bidirectional Rust archive-rs interop (workspace, git worktree, 30k & 900k transcripts)" {
+  if station_sys::os_name() == "win32" { return }
+  let rust_bin = match cc_archive_rs_bin() {
+    Some(p) => p
+    None => return
+  }
+  // 1) Workspace Rust -> Pion (production restore_workspace_body + unpack_archive_shell) and Pion -> Rust (production pack_workspace_body + archive-rs file/restore).
+  let png_bytes = cc_png_bytes()
+  let long_rel = cc_repeat("long-", 20) + "/" + cc_repeat("名字", 20) + ".md"
+  {
+    let root = cc_tmp("rs2pion-ws")
+    let data = root + "/data"
+    let room = data + "/sessions/chat/rs2pion-ws"
+    let ws = room + "/workspace"
+    debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+    cc_fill_workspace(ws, png_bytes, long_rel)
+    debug_assert(cc_run([rust_bin, "pack", room], room).0 == 0, "rust pack workspace")
+    let archive = room + "/workspace.tar.zst"
+    debug_assert(stat(archive).kind == 2 && room_cold(room), "rust created workspace.tar.zst")
+    let shell_dir = data + "/shell"
+    debug_assert(station_sys::mkdir_p(shell_dir) && host_native::acquire_shell(shell_dir), "acquire_shell")
+    let client = builders_core::ShellClient::new()
+    let extracted = room + "/extracted.png"
+    let ok = client.shell_call_wait(
+      "tar.file",
+      base_codec::json_obj([
+        ("path", base_codec::json_str(archive)),
+        ("wanted", base_codec::json_arr([base_codec::json_str("uploads"), base_codec::json_str("截图 1.png")])),
+        ("out", base_codec::json_str(extracted)),
+      ]),
+      None,
+    )
+    host_native::release_shell()
+    debug_assert(ok.is_ok() && cc_read_bytes(extracted) == png_bytes, "Pion tar.file reads Rust workspace.tar.zst")
+    cc_write_bytes(ws + "/uploads/new.txt", "new while archived".to_bytes())
+    let tok = host_runtime::CancelToken::new()
+    let restored_res = cc_restore_production(tok, data, room)
+    debug_assert(restored_res.is_ok(), "Pion production restore_workspace_body unpacks Rust archive")
+    debug_assert(stat(archive).kind == 0 && stat(room + "/workspace.restoring").kind == 0, "Pion restore removed archive and staging")
+    cc_verify_restored_workspace(ws, png_bytes, long_rel)
+    debug_assert(cc_read_bytes(ws + "/uploads/new.txt").to_string() == "new while archived", "overlay preserved")
+    let _ = station_sys::chmod(ws + "/readonly.txt", 420)
+    cold_test_rm_rf(root)
+  }
+  {
+    let root = cc_tmp("pion2rs-ws")
+    let data = root + "/data"
+    let room = data + "/sessions/chat/pion2rs-ws"
+    let ws = room + "/workspace"
+    let archive = room + "/workspace.tar.zst"
+    debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+    cc_fill_workspace(ws, png_bytes, long_rel)
+    let tok = host_runtime::CancelToken::new()
+    let packed_res = cc_pack_production(tok, data, ws, room)
+    debug_assert(packed_res.is_ok(), "Pion production pack_workspace_body packs workspace")
+    debug_assert(stat(archive).kind == 2 && stat(room + "/workspace.retiring").kind == 0, "Pion pack published archive and cleaned retiring")
+    let (rc_f, got_png) = cc_run_bytes([rust_bin, "file", room, "uploads/截图 1.png"], room)
+    debug_assert(rc_f == 0 && got_png == png_bytes, "Rust file reads Pion workspace.tar.zst")
+    let (rc_m, _) = cc_run_bytes([rust_bin, "file", room, "uploads/missing"], room)
+    debug_assert(rc_m == 3, "Rust file returns 3 on missing entry")
+    cc_write_bytes(ws + "/uploads/new.txt", "new while archived".to_bytes())
+    debug_assert(cc_run([rust_bin, "restore", room], room).0 == 0, "Rust restore unpacks Pion workspace.tar.zst")
+    debug_assert(stat(archive).kind == 0, "Rust restore removes archive")
+    cc_verify_restored_workspace(ws, png_bytes, long_rel)
+    debug_assert(cc_read_bytes(ws + "/uploads/new.txt").to_string() == "new while archived", "Rust restore preserves overlay")
+    let _ = station_sys::chmod(ws + "/readonly.txt", 420)
+    cold_test_rm_rf(root)
+  }
+  // 2) Git worktree lock/prune/unlock Pion -> Rust via real production pack_workspace_body.
+  {
+    let root = cc_tmp("pion2rs-wt")
+    let data = root + "/data"
+    let repo = data + "/repos/proj"
+    let room = data + "/sessions/chat/pion2rs-wt"
+    let ws = room + "/workspace"
+    let worktree = ws + "/project"
+    debug_assert(station_sys::mkdir_p(repo) && station_sys::mkdir_p(ws), "mkdir wt")
+    debug_assert(cc_run(["git", "-C", repo, "init", "-q"], root).0 == 0, "git init")
+    cc_write_bytes(repo + "/source.rs", "committed".to_bytes())
+    debug_assert(cc_run(["git", "-C", repo, "add", "."], root).0 == 0, "git add")
+    debug_assert(cc_run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "initial"], root).0 == 0, "git commit")
+    debug_assert(cc_run(["git", "-C", repo, "worktree", "add", "--detach", worktree], root).0 == 0, "git worktree add")
+    cc_write_bytes(worktree + "/source.rs", "uncommitted edit".to_bytes())
+    let dot_git = cc_read_bytes(worktree + "/.git").to_string().trim()
+    let gitdir = dot_git.slice(8, dot_git.length())
+    let locked_path = gitdir + "/locked"
+    let tok = host_runtime::CancelToken::new()
+    let packed_wt = cc_pack_production(tok, data, ws, room)
+    debug_assert(packed_wt.is_ok(), "Pion production pack_workspace_body locks and packs worktree")
+    debug_assert(stat(locked_path).kind == 2 && stat(room + "/workspace-locks.json").kind == 2, "Pion pack wrote worktree lock and workspace-locks.json")
+    debug_assert(cc_run(["git", "-C", repo, "worktree", "prune", "--expire", "now"], root).0 == 0, "prune")
+    debug_assert(stat(locked_path).kind == 2, "locked survived prune")
+    debug_assert(cc_run([rust_bin, "restore", room], room).0 == 0, "Rust restore unlocks Pion worktree")
+    debug_assert(stat(locked_path).kind == 0 && stat(room + "/workspace-locks.json").kind == 0, "Rust removed lock and locks.json")
+    let (rc_st, st_out) = cc_run(["git", "-C", worktree, "status", "--porcelain"], root)
+    debug_assert(rc_st == 0 && st_out.contains("source.rs"), "uncommitted edit intact")
+    cold_test_rm_rf(root)
+  }
+  // 3) 30k and 900k transcripts bidirectional Rust <-> Pion.
+  cc_test_transcript_pair("Rust", "Pion", 30000, Some(rust_bin))
+  cc_test_transcript_pair("Pion", "Rust", 30000, Some(rust_bin))
+  cc_test_transcript_pair("Rust", "Pion", 900000, Some(rust_bin))
+  cc_test_transcript_pair("Pion", "Rust", 900000, Some(rust_bin))
+}

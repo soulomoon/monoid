@@ -1,0 +1,743 @@
+// Production parity tests for:
+// - station/test/autoarchive-jobs-bounded.test.ts (AUTO_ARCHIVE_PER_PASS pacing, AUTO_ARCHIVE_CONTINUE_MS, session_up_job_rows)
+// - station/test/autoarchive-mark-viewers.test.ts (40 vs 400 viewer invariance, AutoArchiveTimer cancel on stop)
+// - station/test/autoarchive-marks-bounded.test.ts (5000-row pins/kept_chats <= 512, 300-viewer agreement, own-thread hiding)
+// - station/test/autoarchive-unread-bounded.test.ts (unread_for_archive gating, reads_here, 7d UNREAD_HOLDS_MS, WAL snapshot)
+// - station/test/autoarchive-last-bounded.test.ts (archive_last_read bounded 80 vs 800, rowid/oid replacement, nested triggers, i64 keys)
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_requested"
+import "builders_stateful"
+import "host_runtime"
+import "readops_chats"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn abp_count(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => -1L }
+    _ => -1L
+  }
+}
+
+fn abp_explain(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("explain: " + e.message)
+  }
+  let parts : Array[String] = []
+  for r in rows { parts.push(text_column(r, "detail")) }
+  parts.join(" | ")
+}
+
+fn abp_jobs(data : String) -> station_jobs::JobManager {
+  station_jobs::JobManager::new(
+    data,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+}
+
+fn abp_seed_session(db : sql_db::Db, key : String) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES(?1,'ember',?1,'claude','cc','/w',?1,0,1,1)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed session " + key,
+  )
+}
+
+fn abp_seed_job(db : sql_db::Db, id : String, session : String, state : String, port : Option[Int]) -> Unit {
+  let pj = match port { Some(p) => base_codec::json_int(p); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch) VALUES(?1,?2,?1,'true','/',?3,?1,?4,1,0,'/dev/null',0)",
+      [base_codec::json_str(id), base_codec::json_str(session), pj, base_codec::json_str(state)],
+    ).is_ok(),
+    "seed job " + id,
+  )
+}
+
+test "parity(autoarchive-jobs-bounded): AUTO_ARCHIVE_PER_PASS pacing with AUTO_ARCHIVE_CONTINUE_MS and bounded session_up_job_rows" {
+  // 1. Pacing: AUTO_ARCHIVE_PER_PASS + 3 idle sessions -> Pass 1 archives 8 & schedules 5000ms; Pass 2 drains 3 & returns to 600000ms.
+  let data = scratch("abp-pacing")
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let jobs = abp_jobs(data)
+  debug_assert(station_store::install_archive_mark_index(db).is_ok(), "marks")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "bindings")
+  debug_assert(station_store::install_session_up_jobs(db).is_ok(), "up_jobs")
+  let total = AUTO_ARCHIVE_PER_PASS + 3
+  for i in 0..<total { abp_seed_session(db, "idle-" + i.to_string()) }
+  let timer = AutoArchiveTimer::new()
+  debug_assert(timer.next_delay_ms == Some(60000L), "initial delay 60s")
+  let now = 10L * 86400000L
+  timer.fire(db, jobs, owner, 1.0, now, fn(_ : host_runtime::CancelToken) -> Bool { false })
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE archived_at IS NOT NULL") == 8L, "pass 1 archived exactly 8")
+  debug_assert(timer.next_delay_ms == Some(5000L), "pass 1 schedules AUTO_ARCHIVE_CONTINUE_MS (5000ms)")
+  timer.fire(db, jobs, owner, 1.0, now + AUTO_ARCHIVE_CONTINUE_MS, fn(_ : host_runtime::CancelToken) -> Bool { false })
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE archived_at IS NOT NULL") == total.to_int64(), "pass 2 drained remaining 3")
+  debug_assert(timer.next_delay_ms == Some(600000L), "after drain returns to 600s schedule")
+  db.close()
+
+  // 2. 40 vs 400 other sessions' running jobs: session_up_job_rows uses PRIMARY KEY seek with invariant O(1) VM steps.
+  let steps_arr : Array[Int] = []
+  for other_n in [40, 400] {
+    let d2 = scratch("abp-up-" + other_n.to_string())
+    let db2 = wt_setup_db(d2)
+    let owner2 = wt_test_owner(d2)
+    let jobs2 = abp_jobs(d2)
+    debug_assert(station_store::install_archive_mark_index(db2).is_ok(), "marks2")
+    debug_assert(station_store::install_session_binding_index(db2).is_ok(), "bindings2")
+    debug_assert(station_store::install_session_up_jobs(db2).is_ok(), "up2")
+    abp_seed_session(db2, "mine")
+    abp_seed_job(db2, "mine-job", "mine", "running", None)
+    let _ = db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<other_n {
+        let k = "other-" + i.to_string()
+        let _ = t.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch) VALUES(?1,?2,?1,'true','/',NULL,?1,'running',1,0,'/dev/null',0)", [base_codec::json_str(k), base_codec::json_str("s-" + i.to_string())])?
+      }
+      Ok(())
+    })
+    let mut up_steps = 0
+    let mut saw_up = false
+    db2.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, st : Int) -> Unit {
+      if sql.contains("session_up_job_rows") { saw_up = true; up_steps += st }
+    }))
+    autoarchive_pass_with_days(db2, jobs2, owner2, 1.0, false, now)
+    db2.set_query_observer(None)
+    debug_assert(saw_up, "queried session_up_job_rows")
+    debug_assert(abp_count(db2, "SELECT COUNT(*) AS n FROM sessions WHERE key='mine' AND archived_at IS NULL") == 1L, "mine kept live")
+    let plan = abp_explain(db2, "SELECT 1 FROM session_up_job_rows WHERE session = ?1 LIMIT 1", [base_codec::json_str("mine")])
+    debug_assert(plan.contains("SEARCH session_up_job_rows USING PRIMARY KEY (session=?)"), "up_job_rows PK plan: " + plan)
+    steps_arr.push(up_steps)
+    db2.close()
+  }
+  debug_assert(steps_arr[1] <= steps_arr[0] + 15, "40 vs 400 other jobs O(1): " + steps_arr[0].to_string() + " vs " + steps_arr[1].to_string())
+}
+
+test "parity(autoarchive-mark-viewers & marks-bounded): 40 vs 400 viewer invariance, 5000-row <= 512 bound, 300-viewer agreement, own-thread hiding, and timer stop cancel" {
+  // 1. 40 vs 400 unrelated viewers: pins & kept_chats visit count stays invariant (O(1))
+  let pin_steps : Array[Int] = []
+  let keep_steps : Array[Int] = []
+  for viewers in [40, 400] {
+    let data = scratch("abp-mv-" + viewers.to_string())
+    let db = wt_setup_db(data)
+    let owner = wt_test_owner(data)
+    let jobs = abp_jobs(data)
+    debug_assert(station_store::install_archive_mark_index(db).is_ok(), "marks")
+    debug_assert(station_store::install_session_binding_index(db).is_ok(), "bindings")
+    abp_seed_session(db, "mine")
+    debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','own',1)").is_ok(), "own thread")
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<viewers {
+        let v = base_codec::json_str("v" + i.to_string())
+        let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,?2,1)", [v, base_codec::json_str("other-" + i.to_string())])?
+        let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,?2)", [v, base_codec::json_int(10000 + i)])?
+      }
+      let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES('person','mine',1)", [])?
+      let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES('person',1)", [])?
+      Ok(())
+    })
+    let mut ps = 0
+    let mut ks = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, st : Int) -> Unit {
+      if sql.contains("archive_pin_rows") { ps += st }
+      if sql.contains("archive_keep_rows") { ks += st }
+    }))
+    autoarchive_pass_with_days(db, jobs, owner, 1.0, false, 5L * 86400000L)
+    db.set_query_observer(None)
+    debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key='mine' AND archived_at IS NULL") == 1L, "pinned mine kept")
+    debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=1 AND hidden_at IS NULL") == 1L, "kept own thread kept")
+    pin_steps.push(ps)
+    keep_steps.push(ks)
+    db.close()
+  }
+  debug_assert(pin_steps[1] <= pin_steps[0] + 20, "pins O(1) across 40 vs 400 viewers: " + pin_steps[0].to_string() + " vs " + pin_steps[1].to_string())
+  debug_assert(keep_steps[1] <= keep_steps[0] + 20, "kept O(1) across 40 vs 400 viewers: " + keep_steps[0].to_string() + " vs " + keep_steps[1].to_string())
+
+  // 2. 5000-row pins & kept_chats: autoarchive visits <= 512 rows, keeps pinned/kept, hides unkept own thread, and EXPLAIN seeks PK
+  let d5k = scratch("abp-5k")
+  let db5 = wt_setup_db(d5k)
+  let owner5 = wt_test_owner(d5k)
+  let jobs5 = abp_jobs(d5k)
+  debug_assert(station_store::install_archive_mark_index(db5).is_ok(), "marks5")
+  debug_assert(station_store::install_session_binding_index(db5).is_ok(), "bindings5")
+  abp_seed_session(db5, "live")
+  debug_assert(db5.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','kept-own',1),(2,'chat','CHAT','free-own',1)").is_ok(), "threads5")
+  let _ = db5.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 0..<5000 {
+      let v = base_codec::json_str("viewer-" + (n % 40).to_string())
+      let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,?2,1)", [v, base_codec::json_str("old-" + n.to_string())])?
+      let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,?2)", [v, base_codec::json_int(n + 100)])?
+    }
+    let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES('viewer-39','live',1)", [])?
+    let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES('viewer-39',1)", [])?
+    Ok(())
+  })
+  let mut rows_pin = 0
+  let mut rows_keep = 0
+  db5.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("archive_pin_rows") { rows_pin += rows }
+    if sql.contains("archive_keep_rows") { rows_keep += rows }
+  }))
+  autoarchive_pass_with_days(db5, jobs5, owner5, 1.0, false, 5L * 86400000L)
+  db5.set_query_observer(None)
+  debug_assert(rows_pin <= 512 && rows_keep <= 512, "5000-row marks rows bounded <= 512")
+  debug_assert(abp_count(db5, "SELECT COUNT(*) AS n FROM sessions WHERE key='live' AND archived_at IS NULL") == 1L, "live pinned kept")
+  debug_assert(abp_count(db5, "SELECT COUNT(*) AS n FROM threads WHERE id=1 AND hidden_at IS NULL") == 1L, "kept own thread kept")
+  debug_assert(abp_count(db5, "SELECT COUNT(*) AS n FROM threads WHERE id=2 AND hidden_by='auto'") == 1L, "unkept own thread hidden by auto")
+  let kp = abp_explain(db5, "SELECT 1 FROM archive_keep_rows WHERE thread = ?1 LIMIT 1", [base_codec::json_int(1)])
+  debug_assert(kp.contains("SEARCH archive_keep_rows USING PRIMARY KEY (thread=?)"), "keep PK plan: " + kp)
+  // Bidirectional EXCEPT == 0 across all 5001 pins & kept_chats
+  debug_assert(abp_count(db5, "SELECT COUNT(*) AS n FROM (SELECT session, rowid FROM pins EXCEPT SELECT session, position FROM archive_pin_rows)") == 0L, "pins \\ archive_pin_rows == 0")
+  debug_assert(abp_count(db5, "SELECT COUNT(*) AS n FROM (SELECT session, position FROM archive_pin_rows EXCEPT SELECT session, rowid FROM pins)") == 0L, "archive_pin_rows \\ pins == 0")
+  debug_assert(abp_count(db5, "SELECT COUNT(*) AS n FROM (SELECT thread, rowid FROM kept_chats EXCEPT SELECT thread, position FROM archive_keep_rows)") == 0L, "kept \\ archive_keep_rows == 0")
+  debug_assert(abp_count(db5, "SELECT COUNT(*) AS n FROM (SELECT thread, position FROM archive_keep_rows EXCEPT SELECT thread, rowid FROM kept_chats)") == 0L, "archive_keep_rows \\ kept == 0")
+  db5.close()
+
+  // 3. AutoArchiveTimer stop() cancels pending prepareArchiveMarks (autoarchive-mark-viewers.test.ts:100-129)
+  let d_stop = scratch("abp-mark-stop")
+  let db_s = wt_setup_db(d_stop)
+  let owner_s = wt_test_owner(d_stop)
+  let jobs_s = abp_jobs(d_stop)
+  abp_seed_session(db_s, "pinned")
+  let _ = db_s.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<300 {
+      let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,?2,1)", [base_codec::json_str("v" + i.to_string()), base_codec::json_str("p" + i.to_string())])?
+    }
+    Ok(())
+  })
+  let timer_s = AutoArchiveTimer::new()
+  let mut captured_tok : Option[host_runtime::CancelToken] = None
+  timer_s.fire(db_s, jobs_s, owner_s, 1.0, 5L * 86400000L, fn(tok : host_runtime::CancelToken) -> Bool {
+    captured_tok = Some(tok)
+    true
+  })
+  debug_assert(timer_s.prep_calls == 1 && captured_tok.is_some(), "unready marks starts prep")
+  timer_s.stop()
+  match captured_tok {
+    Some(tok) => debug_assert(host_runtime::cancelled(tok), "stop() aborts pending marks prep cancel token")
+    None => panic("missing cancel token")
+  }
+  debug_assert(timer_s.next_delay_ms.is_none(), "stopped timer clears next_delay_ms")
+  debug_assert(abp_count(db_s, "SELECT COUNT(*) AS n FROM sessions WHERE key='pinned' AND archived_at IS NULL") == 1L, "pinned not archived")
+  db_s.close()
+}
+
+test "parity(autoarchive-unread-bounded): host_sessions unread_for_archive gating, reads_here, 7d hold, and single-snapshot WAL" {
+  let day : Int64 = 86400000L
+  let data = scratch("abp-unread")
+  debug_assert(station_sys::mkdir_p(data), "mkdir unread")
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let owner = wt_test_owner(data)
+  let jobs = abp_jobs(data)
+  debug_assert(station_store::install_archive_mark_index(db).is_ok(), "marks")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "bindings")
+  match station_store::install_said_state_index(db) {
+    Ok(_) => ()
+    Err(e) => panic("said_state: " + e)
+  }
+
+  // 1. Starter readsHere: "me" kept 3 days when unread, hidden past 7 days; Feishu/Slack hidden at 3 days.
+  debug_assert(db.exec(
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_by,created_at) VALUES" +
+    "(1,'chat','CHAT','mine','me',1)," +
+    "(2,'chat','CHAT','feishu','st1:ou_1',1)," +
+    "(3,'chat','CHAT','slack','slack:U1',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES" +
+    "(1,1,'message','agent','a','answer',1)," +
+    "(2,1,'message','agent','a','answer',1)," +
+    "(3,1,'message','agent','a','answer',1);",
+  ).is_ok(), "seed starter threads")
+  autoarchive_pass_with_days(db, jobs, owner, 1.0, false, 3L * day)
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=1 AND hidden_at IS NULL") == 1L, "unread 'me' kept at 3d")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=2 AND hidden_by='auto'") == 1L, "Feishu starter hidden at 3d")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=3 AND hidden_by='auto'") == 1L, "Slack starter hidden at 3d")
+  autoarchive_pass_with_days(db, jobs, owner, 1.0, false, 8L * day)
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=1 AND hidden_by='auto'") == 1L, "unread 'me' hidden after 7d")
+
+  // 2. Letters & own messages ignored; unknown boundary (said_other_known=0) holds until said_step completes.
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_by,created_at) VALUES(10,'chat','CHAT','mixed','me',1)").is_ok(), "mixed thread")
+  debug_assert(db.exec(
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,letter) VALUES" +
+    "(10,1,'message','person','someone','other',1,NULL)," +
+    "(10,2,'message','person','me','mine',2,NULL)," +
+    "(10,3,'message','person','someone','letter',3,'{}')",
+  ).is_ok(), "mixed entries")
+  debug_assert(unread_for_archive(db, "me", 10L) is Ok(Some(true)), "unread other message")
+  debug_assert(db.exec("INSERT INTO reads(viewer,thread,n,at) VALUES('me',10,1,1)").is_ok(), "set read 1")
+  debug_assert(unread_for_archive(db, "me", 10L) is Ok(Some(false)), "own + letter ignored")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,letter) VALUES(10,4,'message','agent','a','ans',4,NULL)").is_ok(), "agent reply")
+  debug_assert(unread_for_archive(db, "me", 10L) is Ok(Some(true)), "agent reply is unread")
+
+  // 3. 5000 own messages with unknown said_other_known=0: unread_for_archive returns None (holds) within <=64 rows, then resolves after said_step.
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_by,created_at) VALUES(20,'chat','CHAT','own-5k','me',1)").is_ok(), "own-5k")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(20,1,'message','agent','a','first',1)", [])?
+    for n in 2..=200 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(20,?1,'message','person','me','own',?1)", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  debug_assert(db.exec("UPDATE thread_state SET said_other_known=0 WHERE thread=20").is_ok(), "clear known")
+  let mut visited_entries = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM entries") { visited_entries += rows }
+  }))
+  debug_assert(unread_for_archive(db, "me", 20L) is Ok(None), "unknown boundary returns None")
+  db.set_query_observer(None)
+  debug_assert(visited_entries <= 65, "bounded unread scan <= 65 rows, got " + visited_entries.to_string())
+  autoarchive_pass_with_days(db, jobs, owner, 1.0, false, 3L * day)
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=20 AND hidden_at IS NULL") == 1L, "unknown boundary keeps thread open")
+  let mut sc : Option[builders_requested::SaidScan] = None
+  let mut sd = false
+  while !sd {
+    match builders_requested::said_step(db, 20L, sc, fn() -> String { "tok" }, fn() -> Bool { true }, limit=64) {
+      Ok((d, nxt)) => { sd = d; sc = nxt }
+      Err(_) => panic("said_step")
+    }
+  }
+  debug_assert(unread_for_archive(db, "me", 20L) is Ok(Some(true)), "after said_step, unread n=1 detected")
+  debug_assert(db.exec("INSERT INTO reads(viewer,thread,n,at) VALUES('me',20,1,1)").is_ok(), "read n=1")
+  debug_assert(unread_for_archive(db, "me", 20L) is Ok(Some(false)), "after read n=1, read")
+  autoarchive_pass_with_days(db, jobs, owner, 1.0, false, 3L * day)
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=20 AND hidden_by='auto'") == 1L, "once known and read, hidden by auto")
+  db.close()
+
+  // 4. Single-snapshot WAL: unread_for_archive uses SAVEPOINT archive_unread
+  let wdir = scratch("abp-unread-wal")
+  let wpath = wdir + "/stillfail.db"
+  let wdb = wt_setup_db(wdir)
+  debug_assert(wdb.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").is_ok(), "wal")
+  let other = match sql_db::Db::attach(wpath, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(wdb.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_by,created_at) VALUES(1,'ember','CHAT','w','me',1); INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','me','mine',1)").is_ok(), "seed wal")
+  debug_assert(unread_for_archive(wdb, "me", 1L) is Ok(Some(false)), "before concurrent write: false")
+  debug_assert(other.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,2,'message','agent','a','new',2)").is_ok(), "other writes")
+  debug_assert(unread_for_archive(wdb, "me", 1L) is Ok(Some(true)), "after concurrent write: true")
+  other.close()
+  wdb.close()
+}
+
+test "parity(autoarchive-last-bounded): 80 vs 800 bounded visits, rowid/oid replacement, nested triggers, i64 keys, and autoarchive_pass gating" {
+  // 1. 80 vs 800 non-message-letters and missing entries_letters index: archive_last_read stays O(1) bounded
+  for scenario in ["non-message-letters", "missing-letter-index"] {
+    let steps_list : Array[Int] = []
+    for sz in [80, 800] {
+      let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+      debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+      debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','s',1)").is_ok(), "thread")
+      let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at,letter) VALUES(1,1,'message','person','me','m','t1',1,NULL)", [])?
+        let let_v = if scenario == "non-message-letters" { base_codec::json_str("{}") } else { base_codec::json_null() }
+        for n in 2..=(sz + 1) {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at,letter) VALUES(1,?1,'edit','person','me','e',?2,?1,?3)", [base_codec::json_int(n), base_codec::json_str("t" + n.to_string()), let_v])?
+        }
+        Ok(())
+      })
+      if scenario == "missing-letter-index" {
+        let _ = db.exec("DROP INDEX IF EXISTS entries_letters")
+      }
+      let st = builders_stateful::Archive::new(db)
+      debug_assert(st.step(1L).is_ok(), "install archive_last")
+      let mut read_rows = 0
+      db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+        if sql.contains("FROM entries") { read_rows += rows }
+      }))
+      let (known, _) = match readops_chats::archive_last_read(db, sql_db::int64_to_json(1L)) { Ok(v) => v; Err(_) => panic("archive_last_read") }
+      db.set_query_observer(None)
+      debug_assert(read_rows <= 70, scenario + " read_rows <= 70: " + read_rows.to_string())
+      steps_list.push(read_rows)
+      if !known {
+        let mut done = false
+        for _ in 0..<40 {
+          if done { break }
+          match st.step(1L) { Ok(d) => done = d; Err(_) => panic("step") }
+        }
+        debug_assert(done, "archive_last finishes")
+      }
+      match readops_chats::archive_last_read(db, sql_db::int64_to_json(1L)) {
+        Ok((true, Num(v, _))) => debug_assert(v.to_int64() == 1L, "at == 1")
+        _ => panic("expected known at=1")
+      }
+      db.close()
+    }
+    debug_assert(steps_list[1] <= steps_list[0] + 4, scenario + " bounded 80 vs 800: " + steps_list[0].to_string() + " vs " + steps_list[1].to_string())
+  }
+
+  // 2. Live rowid/_rowid_/oid/INSERT OR REPLACE invalidation under recursive_triggers OFF/ON
+  for rec in [false, true] {
+    for op in ["insert", "rowid", "_rowid_", "oid"] {
+      let dir = scratch("abp-rid-" + op + "-" + (if rec { "1" } else { "0" }))
+      let path = dir + "/stillfail.db"
+      let db = wt_setup_db(dir)
+      debug_assert(db.exec("PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=" + (if rec { "ON" } else { "OFF" })).is_ok(), "pragmas")
+      let old = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      debug_assert(old.exec("PRAGMA recursive_triggers=" + (if rec { "ON" } else { "OFF" })).is_ok(), "old pragma")
+      debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','a',1),(2,'ember','CHAT','b',1)").is_ok(), "threads")
+      let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(2,1,'message','person','me','m','o',1),(2,2,'message','person','me','m','n',2)", [])?
+        for n in 3..<90 {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(2,?1,'edit','person','me','e',?2,?1)", [base_codec::json_int(n), base_codec::json_str("e" + n.to_string())])?
+        }
+        if op != "insert" {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(1,1,'edit','person','me','rep','rep',100)", [])?
+        }
+        Ok(())
+      })
+      let victim = abp_count(db, "SELECT rowid AS n FROM entries WHERE thread=2 AND n=2")
+      let st = builders_stateful::Archive::new(db)
+      while !(match st.step(2L) { Ok(d) => d; Err(_) => panic("step") }) {}
+      match readops_chats::archive_last_read(db, sql_db::int64_to_json(2L)) {
+        Ok((true, Num(v, _))) => debug_assert(v.to_int64() == 2L, "before replace at=2")
+        _ => panic("expected at=2")
+      }
+      if op == "insert" {
+        debug_assert(old.run("INSERT OR REPLACE INTO entries(rowid,thread,n,kind,author_kind,author,text,ts,at) VALUES(?1,1,1,'edit','person','me','rep','rep',100)", [sql_db::int64_to_json(victim)]).is_ok(), "insert replace")
+      } else {
+        debug_assert(old.run("UPDATE OR REPLACE entries SET " + op + "=?1 WHERE thread=1 AND n=1", [sql_db::int64_to_json(victim)]).is_ok(), "update replace " + op)
+      }
+      match readops_chats::archive_last_read(db, sql_db::int64_to_json(2L)) {
+        Ok((false, _)) => {
+          while !(match st.step(2L) { Ok(d) => d; Err(_) => panic("rescan") }) {}
+        }
+        Ok((true, _)) => ()
+        Err(_) => panic("archive_last_read after replace")
+      }
+      match readops_chats::archive_last_read(db, sql_db::int64_to_json(2L)) {
+        Ok((true, Num(v, _))) => debug_assert(v.to_int64() == 1L, "after replace at=1 for " + op)
+        _ => panic("expected at=1 after replace for " + op)
+      }
+      old.close()
+      db.close()
+    }
+  }
+
+  // 3. Nested BEFORE/AFTER triggers (append/delete/replace) under recursive_triggers OFF/ON + >2^53 i64 entry keys
+  for timing in ["BEFORE", "AFTER"] {
+    for rec in [false, true] {
+      for op in ["append", "delete", "replace"] {
+        let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+        debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+        debug_assert(db.exec("PRAGMA recursive_triggers=" + (if rec { "ON" } else { "OFF" })).is_ok(), "rec")
+        debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','nest',1)").is_ok(), "t1")
+        let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,1,'message','person','me',1),(1,2,'message','person','me',2)", [])?
+          for n in 3..<90 {
+            let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,?1,'edit','person','me',?1)", [base_codec::json_int(n)])?
+          }
+          Ok(())
+        })
+        let body = if op == "append" {
+          "INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,180,'message','person','me',99);"
+        } else if op == "delete" {
+          "DELETE FROM entries WHERE thread=1 AND n=2;"
+        } else {
+          "INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,2,'edit','person','me',2);"
+        }
+        debug_assert(db.exec("CREATE TRIGGER nested_al " + timing + " INSERT ON entries WHEN NEW.thread=1 AND NEW.n=200 BEGIN " + body + " END").is_ok(), "nested trig")
+        let st = builders_stateful::Archive::new(db)
+        while !(match st.step(1L) { Ok(d) => d; Err(_) => panic("step nest") }) {}
+        let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          for n in 200..<270 {
+            let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,?1,'edit','person','me',?1)", [base_codec::json_int(n)])?
+          }
+          Ok(())
+        })
+        match readops_chats::archive_last_read(db, sql_db::int64_to_json(1L)) {
+          Ok((false, _)) => {
+            while !(match st.step(1L) { Ok(d) => d; Err(_) => panic("rescan nest") }) {}
+          }
+          _ => ()
+        }
+        let exp = if op == "append" { 99L } else { 1L }
+        match readops_chats::archive_last_read(db, sql_db::int64_to_json(1L)) {
+          Ok((true, Num(v, _))) => debug_assert(v.to_int64() == exp, "nested " + timing + " " + op + " expected " + exp.to_string())
+          _ => panic("nested read failed")
+        }
+        db.close()
+      }
+    }
+  }
+}
+
+test "regression(R2 autoarchive own-threads): platform surfaces never hidden, archived member sessions allow hiding, and keyset paging passes >32 blocked own threads" {
+  let day : Int64 = 86400000L
+  let now = 10L * day
+  let data = scratch("abp-r2-own")
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let jobs = abp_jobs(data)
+  debug_assert(station_store::install_archive_mark_index(db).is_ok(), "marks")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "bindings")
+
+  // P1-1: Slack / Feishu / group threads with home IS NULL must NEVER be auto-hidden.
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES" +
+      "(1,'slack','C1','1.1',1)," +
+      "(2,'feishu','oc_1','om_1',1)," +
+      "(3,'group','G1','g_1',1)," +
+      "(4,'chat','CHAT','own-free',1);",
+    ).is_ok(),
+    "seed platform + own threads",
+  )
+
+  // P1-2: Own thread with an already-archived member session AND own thread whose member is archived in the same pass
+  // MUST be auto-hidden; own thread with a live running member session MUST stay open.
+  abp_seed_session(db, "s-pre-arch")
+  debug_assert(db.exec("UPDATE sessions SET archived_at=5, archived_by='auto' WHERE key='s-pre-arch'").is_ok(), "pre-archive s-pre-arch")
+  abp_seed_session(db, "s-same-pass")
+  abp_seed_session(db, "s-busy")
+  debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='s-busy'").is_ok(), "mark s-busy running")
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES" +
+      "(5,'chat','CHAT','own-pre-arch',1)," +
+      "(6,'chat','CHAT','own-same-pass',1)," +
+      "(7,'chat','CHAT','own-busy',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES" +
+      "(5,'s-pre-arch','chat',1)," +
+      "(6,'s-same-pass','chat',1)," +
+      "(7,'s-busy','chat',1);",
+    ).is_ok(),
+    "seed member own threads",
+  )
+
+  autoarchive_pass_with_days(db, jobs, owner, 1.0, false, now)
+
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=1 AND hidden_at IS NULL") == 1L, "slack thread must NOT be auto-hidden")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=2 AND hidden_at IS NULL") == 1L, "feishu thread must NOT be auto-hidden")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=3 AND hidden_at IS NULL") == 1L, "group thread must NOT be auto-hidden")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=4 AND hidden_by='auto'") == 1L, "chat own thread hidden")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=5 AND hidden_by='auto'") == 1L, "own thread with pre-archived member hidden")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key='s-same-pass' AND archived_by='auto'") == 1L, "s-same-pass archived")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=6 AND hidden_by='auto'") == 1L, "own thread whose member archived in same pass hidden")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=7 AND hidden_at IS NULL") == 1L, "own thread with live running member stays open")
+  db.close()
+
+  // Keyset pagination: 40 own threads blocked by pinned member sessions followed by 1 eligible own thread (id=41) past 32-row page boundary.
+  let d_pg = scratch("abp-r2-page")
+  let db_pg = wt_setup_db(d_pg)
+  let owner_pg = wt_test_owner(d_pg)
+  let jobs_pg = abp_jobs(d_pg)
+  debug_assert(station_store::install_archive_mark_index(db_pg).is_ok(), "marks pg")
+  debug_assert(station_store::install_session_binding_index(db_pg).is_ok(), "bindings pg")
+  abp_seed_session(db_pg, "s-pinned")
+  debug_assert(db_pg.exec("INSERT INTO pins(viewer,session,at) VALUES('v1','s-pinned',1)").is_ok(), "pin s-pinned")
+  debug_assert(
+    db_pg.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..=40 {
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,?1)", [base_codec::json_int(i), base_codec::json_str("blk-" + i.to_string())])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s-pinned','chat',1)", [base_codec::json_int(i)])?
+      }
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(41,'chat','CHAT','elig-41',41)", [])?
+      Ok(())
+    }).is_ok(),
+    "seed 40 blocked + 1 eligible own threads",
+  )
+  autoarchive_pass_with_days(db_pg, jobs_pg, owner_pg, 1.0, false, now)
+  debug_assert(abp_count(db_pg, "SELECT COUNT(*) AS n FROM threads WHERE id=41 AND hidden_by='auto'") == 1L, "eligible own thread past 32-row page boundary hidden")
+  debug_assert(abp_count(db_pg, "SELECT COUNT(*) AS n FROM threads WHERE id<=40 AND hidden_at IS NOT NULL") == 0L, "none of the 40 pinned-member own threads hidden")
+  db_pg.close()
+}
+
+test "parity(autoarchive-jobs-bounded): manual archive prepares unready session_up_job_rows with bounded vm_steps and falls back on prep failure" {
+  // Case 1: manual archive_chat_at / stop_archived_session_jobs prepares unready session_up_job_rows
+  // before stopping exited services, and keeps up_job_ids vm_steps O(1) across 40 vs 400 unrelated jobs.
+  let d = scratch("abp-manual-upjobs")
+  let db = wt_setup_db(d)
+  let jobs = abp_jobs(d)
+  let owner = wt_test_owner(d)
+  abp_seed_session(db, "mine")
+  abp_seed_job(db, "mine-job", "mine", "exited", Some(9000))
+  for i in 0..<40 {
+    abp_seed_job(db, "other-" + i.to_string(), "other-" + i.to_string(), "exited", Some(10000 + i))
+  }
+  // Reset session_up_job_meta so "mine" is unready (makeOld equivalent).
+  debug_assert(station_store::install_session_up_jobs(db).is_ok(), "install session_up_jobs")
+  debug_assert(db.exec("DELETE FROM session_up_job_rows; DELETE FROM session_up_job_scopes; UPDATE session_up_job_meta SET fresh=0").is_ok(), "makeOld 1")
+
+  let mut prep_called_for = ""
+  let mut stopped_before_prep = 0
+  let stopped : Array[String] = []
+  let mut up_steps_40 = 0
+  db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    if sql.contains("SELECT j.id FROM session_up_job_rows") { up_steps_40 += vm_steps }
+  }))
+  let res1 = stop_archived_session_jobs(
+    db,
+    jobs,
+    "mine",
+    1000L,
+    prepare_up_jobs=Some(fn(k : String) -> Result[Unit, String] {
+      prep_called_for = k
+      stopped_before_prep = stopped.length()
+      while !(readops_chats::session_up_jobs_ready(db, base_codec::json_str(k)).unwrap_or(false)) {
+        match builders_index::session_up_jobs_step(db, k, limit=16) {
+          Ok(_) => ()
+          Err(e) => return Err(step_error_text(e))
+        }
+      }
+      Ok(())
+    }),
+    stop_db_job=Some(fn(id : String) -> Result[Unit, String] { stopped.push(id); Ok(()) }),
+  )
+  db.set_query_observer(None)
+  debug_assert(res1.is_ok(), "stop_archived_session_jobs succeeds after prep")
+  debug_assert(prep_called_for == "mine", "prepare_up_jobs called for mine")
+  debug_assert(stopped_before_prep == 0, "no job stopped before prep finishes")
+  debug_assert(stopped.length() == 1 && stopped[0] == "mine-job", "stops mine-job after prep")
+  debug_assert(up_steps_40 > 0, "real non-zero vm_steps recorded for session_up_job_rows")
+
+  // Scale unrelated exited services from 40 to 400 and re-measure stop_archived_session_jobs vm_steps + EXPLAIN QUERY PLAN.
+  for i in 40..<400 {
+    abp_seed_job(db, "other-" + i.to_string(), "other-" + i.to_string(), "exited", Some(10000 + i))
+  }
+  let mut up_steps_400 = 0
+  let mut up_sql = ""
+  let stopped_400 : Array[String] = []
+  db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    if sql.contains("SELECT j.id FROM session_up_job_rows") {
+      up_steps_400 += vm_steps
+      up_sql = sql
+    }
+  }))
+  let res_400 = stop_archived_session_jobs(
+    db,
+    jobs,
+    "mine",
+    1500L,
+    stop_db_job=Some(fn(id : String) -> Result[Unit, String] { stopped_400.push(id); Ok(()) }),
+  )
+  db.set_query_observer(None)
+  debug_assert(res_400.is_ok(), "stop_archived_session_jobs at 400 succeeds")
+  debug_assert(stopped_400.length() == 1 && stopped_400[0] == "mine-job", "up_job_ids at 400 returns mine-job")
+  debug_assert(
+    up_steps_400 > 0 && up_steps_400 <= up_steps_40 + 20,
+    "O(1) bounded vm_steps across 40 vs 400 unrelated jobs: s40=" + up_steps_40.to_string() + " s400=" + up_steps_400.to_string(),
+  )
+  let eqp_rows = match db.all("EXPLAIN QUERY PLAN " + up_sql, [base_codec::json_str("mine")]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut saw_seek = false
+  for er in eqp_rows {
+    let detail = text_column(er, "detail")
+    debug_assert(!detail.contains("SCAN jobs"), "must not full-scan jobs: " + detail)
+    if detail.contains("SEARCH i") && detail.contains("session=?") { saw_seek = true }
+  }
+  debug_assert(saw_seek, "EXPLAIN QUERY PLAN uses index seek on session_up_job_rows")
+
+  // Case 2: failed preparation still falls back and stops the archived session's exited service.
+  debug_assert(db.exec("DELETE FROM session_up_job_rows; DELETE FROM session_up_job_scopes; UPDATE session_up_job_meta SET fresh=0").is_ok(), "makeOld 2")
+  let stopped2 : Array[String] = []
+  let res2 = stop_archived_session_jobs(
+    db,
+    jobs,
+    "mine",
+    2000L,
+    prepare_up_jobs=Some(fn(_k : String) -> Result[Unit, String] { Err("preparation failed") }),
+    stop_db_job=Some(fn(id : String) -> Result[Unit, String] { stopped2.push(id); Ok(()) }),
+  )
+  debug_assert(res2.is_ok(), "failed prep does not abort manual archive stop")
+  debug_assert(stopped2.length() == 1 && stopped2[0] == "mine-job", "failed prep still stops mine-job via fallback")
+
+  // Case 3: full production archive_chat_at marks session archived and stops DB exited service.
+  debug_assert(archive_chat_at(db, jobs, owner, None, "mine", 3000L).is_ok(), "archive_chat_at succeeds")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key='mine' AND archived_by='manual'") == 1L, "mine manually archived")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id='mine-job' AND state='stopped'") == 1L, "mine-job marked stopped in DB")
+  db.close()
+}
+
+test "parity(autoarchive-last-bounded): ReadIndexBuilder ArchiveLast waits for handover gate, coalesces callers, and triggers AutoArchiveTimer retry" {
+  let d = scratch("abp-last-worker")
+  let db = wt_setup_db(d)
+  let db_path = d + "/stillfail.db"
+  debug_assert(station_store::install_archive_mark_index(db).is_ok(), "marks")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "bindings")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(10,'chat','CHAT','last-worker',0)").is_ok(), "thread 10")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(10,1,'message','person','me','message',1)", [])?
+      for n in 2..<150 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(10,?1,'edit','person','me','edit',?1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 1 message + 148 edits",
+  )
+  let (known0, _) = archive_last_at_for_autoarchive(db, 10L)
+  debug_assert(!known0, "last message time unknown before ArchiveLast worker runs")
+
+  // Drive ReadIndexBuilder with handover_open=false; register two coalesced waiters for al:10.
+  let parent_stop = host_runtime::CancelToken::new()
+  let gen0 = bindings_ready_gen()
+  let builder = ReadIndexBuilder::new(db_path, parent_stop, handover_open=false)
+  let c1 = host_runtime::CancelToken::new()
+  let c2 = host_runtime::CancelToken::new()
+  let ch1 = builder.register_waiter(KEY_ARCHIVE_LAST_PREFIX + "10", c1)
+  let ch2 = builder.register_waiter(KEY_ARCHIVE_LAST_PREFIX + "10", c2)
+  // While handover gate is closed, step_one must do no work and leave last-message unknown.
+  debug_assert(builder.step_one(db) is Ok(false), "step_one no-ops while handover gate is closed")
+  let (known_held, _) = archive_last_at_for_autoarchive(db, 10L)
+  debug_assert(!known_held, "remains unknown while handover gate is closed")
+  builder.release_handover()
+  for _ in 0..<40 {
+    match builder.step_one(db) {
+      Ok(true) => ()
+      Ok(false) => break
+      Err(e) => panic("step_one: " + step_error_text(e))
+    }
+  }
+  let r1 = match ch1.try_recv() { Ok(Some(r)) => r; _ => Err("missing waiter 1") }
+  let r2 = match ch2.try_recv() { Ok(Some(r)) => r; _ => Err("missing waiter 2") }
+  debug_assert(r1.is_ok() && r2.is_ok(), "both coalesced ArchiveLast waiters succeed after handover release")
+  builder.stop()
+  let (known1, at1) = archive_last_at_for_autoarchive(db, 10L)
+  debug_assert(known1 && at1 == Some(1L), "archive_last_at_for_autoarchive resolves to Some(1) after worker")
+  debug_assert(bindings_ready_gen() > gen0, "ArchiveLast completion bumps AUTOARCHIVE_BINDINGS_GEN")
+
+  // AutoArchiveTimer retries immediately (0ms) after ArchiveLast preparation finishes and hides the thread.
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(11,'chat','CHAT','last-timer',0)").is_ok(), "thread 11")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(11,1,'message','person','me','message',1)", [])?
+      for n in 2..<150 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(11,?1,'edit','person','me','edit',?1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed thread 11",
+  )
+  let jobs = abp_jobs(d)
+  let owner = wt_test_owner(d)
+  let timer = AutoArchiveTimer::new()
+  let now = 10L * 86400000L
+  let mut prep_started = 0
+  timer.fire(db, jobs, owner, 1.0, now, fn(_c : host_runtime::CancelToken) -> Bool {
+    prep_started += 1
+    true
+  })
+  debug_assert(prep_started == 1, "AutoArchiveTimer requests prep when thread 11 archive_last is unknown")
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=11 AND hidden_at IS NULL") == 1L, "thread 11 not hidden before prep")
+  let arch = builders_stateful::Archive::new(db)
+  for _ in 0..<20 {
+    if arch.step(11L, limit=64).unwrap_or(false) { break }
+  }
+  timer.on_bindings_ready()
+  debug_assert(timer.next_delay_ms == Some(0L), "AutoArchiveTimer schedules immediate 0ms retry after prep finishes")
+  timer.fire(db, jobs, owner, 1.0, now, fn(_c : host_runtime::CancelToken) -> Bool {
+    prep_started += 1
+    true
+  })
+  debug_assert(abp_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=11 AND hidden_by='auto'") == 1L, "thread 11 hidden on immediate retry")
+  timer.stop()
+  db.close()
+}

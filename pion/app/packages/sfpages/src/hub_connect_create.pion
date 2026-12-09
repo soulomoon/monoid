@@ -1,4 +1,5 @@
-import "mbt_compat"
+import "codec"
+import "collections"
 import "settings"
 import "sf"
 import "sfbase"
@@ -23,7 +24,7 @@ fn hub_kind_name(kind : String) -> String {
   }
 }
 
-fn hub_make_credentials(kind : String, app : String, secret : String) -> mbt_compat::MbtJson {
+fn hub_make_credentials(kind : String, app : String, secret : String) -> codec::Json {
   if kind == "slack" {
     let fields = [("appToken", settings::str(app))]
     if secret != "" { fields.push(("botToken", settings::str(secret))) }
@@ -43,11 +44,11 @@ fn hub_credential_fields(v : view::View, kind : String, app : ui::Field, secret 
   }
 }
 
-fn hub_edit_dialog(core : settings::Core, here : settings::Here, item : Option[mbt_compat::MbtJson]) -> Unit {
+fn hub_edit_dialog(core : settings::Core, here : settings::Here, item : Option[codec::Json]) -> Unit {
   let connect = settings::field(item, "connect")
   let kind = settings::text(connect, "kind")
   let id = settings::text(connect, "id")
-  let revision = settings::field(item, "revision").unwrap_or(mbt_compat::MbtJson::Null)
+  let revision = settings::field(item, "revision").unwrap_or(codec::Json::Null)
   let app = ui::Field::new()
   let secret = ui::Field::new()
   let name = ui::Field::new()
@@ -60,12 +61,19 @@ fn hub_edit_dialog(core : settings::Core, here : settings::Here, item : Option[m
     ]
     if app.text() != "" { fields.push(("credentials", hub_make_credentials(kind, app.text(), secret.text()))) }
     hub_params(here.workspace, id, [("revision", revision), ("config", settings::obj(fields))])
-  }, fn() { (app.text() == "") == (secret.text() == "") }, fn(v) {
+  }, fn() {
+    // (Slack's app token may be changed alone: an app signed in by OAuth keeps its bot token; the others' two together)
+    if kind == "slack" { secret.text() == "" || app.text() != "" } else { (app.text() == "") == (secret.text() == "") }
+  }, fn(v) {
     hub_input(v, name, sf::t("web-pages.connect.hub.name"))
     sf::switch_row_node(v, fn() { sf::t("web-pages.connect.hub.single") }, fn() { single.get() }, fn(on) { single.set(on) })
     hub_credential_fields(v, kind, app, secret, false)
   }, fn(_) {})
 }
+
+/// A Feishu scan the Hub still waits on (`station/src/feishu/register.ts` `RegistrationState`): asked again; done,
+/// denied, expired, failed or cancelled are not.
+fn hub_scan_waits(state : String) -> Bool { state == "" || state == "waiting" }
 
 fn hub_new_dialog(core : settings::Core, here : settings::Here) -> Unit {
   let kind = signals::signal("slack")
@@ -79,10 +87,12 @@ fn hub_new_dialog(core : settings::Core, here : settings::Here) -> Unit {
   let secret = ui::Field::new()
   let name = ui::Field::new()
   let config_token = ui::Field::new()
-  let slack : signals::Signal[Option[mbt_compat::MbtJson]] = signals::signal(None)
+  let slack : signals::Signal[Option[codec::Json]] = signals::signal(None)
   let slack_team = signals::signal("")
   let installed_app = signals::signal("")
-  let registration : signals::Signal[Option[mbt_compat::MbtJson]] = signals::signal(None)
+  let registration : signals::Signal[Option[codec::Json]] = signals::signal(None)
+  let poll_gen = signals::signal(0)
+  let polling = signals::signal(false)
   let reg_id = fn() { settings::text(registration.get(), "id") }
   let reg_state = fn() { settings::text(registration.get(), "state") }
   let config = fn() {
@@ -93,7 +103,7 @@ fn hub_new_dialog(core : settings::Core, here : settings::Here) -> Unit {
     fields.push(("enabled", hub_bool(true)))
     fields
   }
-  let send = fn(op : String, args : mbt_compat::MbtJson, then : (mbt_compat::MbtJson) -> Unit) {
+  let send = fn(op : String, args : codec::Json, then : (codec::Json) -> Unit) {
     busy.set(true)
     error.set("")
     (core.call)(op, args, fn(r) {
@@ -101,7 +111,7 @@ fn hub_new_dialog(core : settings::Core, here : settings::Here) -> Unit {
       match r { Ok(value) => then(value); Err(e) => error.set(settings::error_text(e)) }
     })
   }
-  let admin = fn(action : String, args : mbt_compat::MbtJson, then : (mbt_compat::MbtJson) -> Unit) {
+  let admin = fn(action : String, args : codec::Json, then : (codec::Json) -> Unit) {
     send("connect.hubAdmin", hub_params(here.workspace, "", [
       ("kind", settings::str(kind.get())), ("action", settings::str(action)), ("params", args),
     ]), then)
@@ -152,6 +162,69 @@ fn hub_new_dialog(core : settings::Core, here : settings::Here) -> Unit {
             }, disabled=fn() { busy.get() }) |> ignore
           })
           p.show(fn() { reg_id() != "" }, fn(b) {
+            // (asked again of the Hub a few seconds after each answer while the scan still waits, so the person need
+            // not press 检查扫码结果; Feishu tells the Hub nothing by itself. The button stays for at once. Only the
+            // latest answer's ask goes out (`poll_gen`), quietly: the dialog's buttons are not held for it; `poll_tick`
+            // re-arms the timer even when the Hub returns the same waiting payload or hits a transient error)
+            let poll_tick : signals::Signal[Int] = signals::signal(0, same=fn(a, b) { a == b })
+            let err_streak : signals::Ref[Int] = signals::ref_new(0)
+            let last_reg : signals::Ref[String] = signals::ref_new("")
+            b.reacts(fn() { (registration.get(), poll_tick.get()) }, fn(pair) {
+              let r = pair.0
+              poll_gen.set(poll_gen.untracked() + 1)
+              if r is Some(_) && hub_scan_waits(settings::text(r, "state")) && settings::text(r, "error") == "" {
+                let at = settings::text(r, "id")
+                if at != last_reg.v {
+                  last_reg.v = at
+                  err_streak.v = 0
+                }
+                let gen = poll_gen.untracked()
+                let mut delay = hub_scan_poll_ms
+                let mut step = 0
+                while step < err_streak.v && delay < 30000.0 {
+                  delay = delay * 2.0
+                  step = step + 1
+                }
+                if delay > 30000.0 {
+                  delay = 30000.0
+                }
+                b.at_moment(b.logic_at() + delay, fn() {
+                  if reg_id() != at || poll_gen.untracked() != gen {
+                    return
+                  }
+                  if busy.untracked() || polling.untracked() {
+                    poll_tick.set(poll_tick.untracked() + 1)
+                    return
+                  }
+                  polling.set(true)
+                  (core.call)("connect.hubAdmin", hub_params(here.workspace, "", [
+                    ("kind", settings::str(kind.untracked())), ("action", settings::str("register.status")),
+                    ("params", settings::obj([("id", settings::str(at))])),
+                  ]), fn(res) {
+                    polling.set(false)
+                    if reg_id() != at || poll_gen.untracked() != gen {
+                      return
+                    }
+                    match res {
+                      Ok(result) => {
+                        err_streak.v = 0
+                        registration.set(Some(result))
+                        if hub_scan_waits(settings::text(Some(result), "state")) && settings::text(Some(result), "error") == "" {
+                          poll_tick.set(poll_tick.untracked() + 1)
+                        }
+                      }
+                      Err(_) => {
+                        if err_streak.v < 4 {
+                          err_streak.v = err_streak.v + 1
+                        }
+                        poll_tick.set(poll_tick.untracked() + 1)
+                      }
+                    }
+                  })
+                }, loc="src/sfpages/hub_connect_create.pion@stillfail")
+                |> ignore
+              }
+            })
             b.show(fn() { settings::field(registration.get(), "qr").is_some() }, fn(q) {
               sf::qr_code_node(q, fn() { settings::field(registration.get(), "qr") }, nc_qr_size, fn() { sf::t("web-pages.connect.feishu.qr") })
             })
@@ -200,18 +273,18 @@ fn hub_new_dialog(core : settings::Core, here : settings::Here) -> Unit {
 }
 
 fn hub_slack_setup_node(
-  v : view::View, core : settings::Core, slack : signals::Signal[Option[mbt_compat::MbtJson]], team : signals::Signal[String],
+  v : view::View, core : settings::Core, slack : signals::Signal[Option[codec::Json]], team : signals::Signal[String],
   app_id : signals::Signal[String], token : ui::Field, name : ui::Field, app_token : ui::Field, busy : signals::Signal[Bool],
-  admin : (String, mbt_compat::MbtJson, (mbt_compat::MbtJson) -> Unit) -> Unit, refresh : () -> Unit,
+  admin : (String, codec::Json, (codec::Json) -> Unit) -> Unit, refresh : () -> Unit,
 ) -> Unit {
   let teams = fn() {
-    mbt_compat::arr_filter_map(settings::items(slack.get(), "slackTeams"), fn(row) {
+    collections::arr_filter_map(settings::items(slack.get(), "slackTeams"), fn(row) {
       let id = settings::text(Some(row), "teamId")
       if id == "" { None } else { Some((id, settings::text(Some(row), "name"))) }
     })
   }
   let apps = fn() { settings::items(slack.get(), "slackApps") }
-  let selected = fn() -> Option[mbt_compat::MbtJson] {
+  let selected = fn() -> Option[codec::Json] {
     for a in apps() {
       if settings::text(Some(a), "appId") == app_id.get() { return Some(a) }
     }
@@ -219,10 +292,14 @@ fn hub_slack_setup_node(
   }
   let install = fn() { settings::text(selected(), "install") }
   let app_token_link = fn() { settings::text(settings::field(selected(), "links"), "appToken") }
+  // (three steps, each under its heading: the configuration token, the app made and installed, its app token)
+  hub_step_head(v, sf::t("web-pages.connect.hub.slackStep1"), sf::t("web-pages.connect.hub.slackStep1Note"))
+  sf::button_node(v, fn() { sf::t("web-pages.slackApp.openApps") }, fn() { (core.open_link)("https://api.slack.com/apps") }, tone=.Ghost) |> ignore
   hub_input(v, token, sf::t("web-pages.slackApp.step3"), secret=true)
   sf::button_node(v, fn() { sf::t("web-pages.connect.hub.addToken") }, fn() {
     admin("addConfigToken", settings::obj([("refreshToken", settings::str(token.text()))]), fn(_) { token.set(""); refresh() })
   }, disabled=fn() { token.text() == "" || busy.get() }) |> ignore
+  hub_step_head(v, sf::t("web-pages.connect.hub.slackStep2"), "")
   sf::field_node(v, fn() { sf::t("web-pages.connect.hub.slackTeam") }, fn(f) {
     sf::select_node(f, fn() { team.get() }, teams, fn(s) { team.set(s) }, label=fn() { sf::t("web-pages.connect.hub.slackTeam") })
   })
@@ -238,7 +315,7 @@ fn hub_slack_setup_node(
     })
   }, disabled=fn() { team.get() == "" || busy.get() }) |> ignore
   sf::field_node(v, fn() { sf::t("web-pages.connect.hub.slackApp") }, fn(f) {
-    sf::select_node(f, fn() { app_id.get() }, fn() { mbt_compat::arr_map(apps(), fn(a) {
+    sf::select_node(f, fn() { app_id.get() }, fn() { collections::arr_map(apps(), fn(a) {
       (settings::text(Some(a), "appId"), settings::text(Some(a), "name"))
     }) }, fn(id) { app_id.set(id) }, label=fn() { sf::t("web-pages.connect.hub.slackApp") })
   })
@@ -256,5 +333,15 @@ fn hub_slack_setup_node(
     }, disabled=fn() { name.text() == "" || busy.get() }) |> ignore
   })
   sf::button_node(v, fn() { sf::t("web-pages.connect.hub.checkInstall") }, refresh, disabled=fn() { busy.get() }) |> ignore
+  hub_step_head(v, sf::t("web-pages.connect.hub.slackStep3"), sf::t("web-pages.connect.hub.slackStep3Note"))
   hub_input(v, app_token, sf::t("web-pages.connect.hub.appToken"), secret=true)
+}
+
+///|
+/// A step's heading of the Slack app's setting up, and what it asks for under it (none: "").
+fn hub_step_head(v : view::View, title : String, note : String) -> Unit {
+  sf::words_node(v, fn() { title }, fn() { hub_step_title }, loc="src/sfpages/hub_connect_create.pion@stillfail") |> ignore
+  if note != "" {
+    sf::words_node(v, fn() { note }, fn() { pf_muted }, loc="src/sfpages/hub_connect_create.pion@stillfail") |> ignore
+  }
 }

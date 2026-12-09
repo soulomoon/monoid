@@ -1,0 +1,191 @@
+// Production wiring parity test for `station/test/replica-pace.test.ts`:
+// Verifies S3Backup peer RTT recording/sampling feeds real RttSamples into Pace LEDBAT backoff
+// and unreached peers clear stale RTT samples.
+
+import "base_codec"
+import "host_mesh"
+import "station_replica"
+
+test "parity(replica-pace): S3Backup peer RTT samples isolate conn vs hello keys and drive real Pace LEDBAT backoff" {
+  let history = CopyHistory::load("/tmp/rp-pace-test")
+  let plane = host_mesh::PlaneInbox::new()
+  let s3 = S3Backup::{
+    pending: Mutex::new([]),
+    running: Mutex::new([host_runtime::CancelToken::new()]),
+    status: Mutex::new(Map::new()),
+    rtts: Mutex::new(Map::new()),
+    plane: Some(plane),
+    wake: Channel::new(1),
+    woken: AtomicInt::new(0),
+    closed: AtomicInt::new(0),
+    history: history,
+  }
+  debug_assert(s3.sample_rtts().length() == 0, "initially no peer RTTs")
+
+  // Connection-layer selected-path RTT extraction (matching Node peer.ts:665 `paths.find(p => p.selected)?.rttMs`).
+  let paths_json = match base_codec::json_parse("{\"paths\":[{\"selected\":false,\"rttMs\":99.0},{\"selected\":true,\"rttMs\":14.5}]}") {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+  debug_assert(host_mesh::selected_path_rtt_ms(paths_json) == Some(14.5), "selected_path_rtt_ms picks selected path")
+
+  // Connection-layer (`conn:<peer>`) and app-layer `replica.hello` (`hello:<peer>`) stay in isolated Pace namespaces:
+  // when `conn:peer-a` (20ms) appears and then closes, `hello:peer-a` (100ms) MUST NOT suffer cross-semantic false backoff!
+  s3.record_peer_rtt("peer-a", 100.0)
+  plane.record_peer_rtt("peer-a", 20.0)
+  let s1 = s3.sample_rtts()
+  debug_assert(s1.length() == 2, "conn:<peer> and hello:<peer> emitted in isolated namespaces")
+  let mut saw_conn = false
+  let mut saw_hello = false
+  for sample in s1 {
+    if sample.key == "conn:peer-a" && sample.ms == 20.0 { saw_conn = true }
+    if sample.key == "hello:peer-a" && sample.ms == 100.0 { saw_hello = true }
+  }
+  debug_assert(saw_conn && saw_hello, "conn:peer-a=20ms and hello:peer-a=100ms kept distinct")
+
+  let pace = station_replica::Pace::new()
+  let ceiling = station_replica::bytes_per_second(8.0)
+  let r_both = pace.rate(ceiling, 1000.0, s3.sample_rtts())
+  debug_assert(r_both > 0.0 && r_both < ceiling, "with real peer RTT samples, Pace enters LEDBAT control below ceiling")
+
+  // Close connection -> conn:peer-a disappears, leaving only hello:peer-a at 100ms.
+  // Because namespaces are isolated, hello:peer-a compares against its own 100ms base (delay == 0ms),
+  // so Pace ramps UP instead of falsely backing off to pace_floor!
+  plane.forget_peer_rtt("peer-a")
+  let r_after_close = pace.rate(ceiling, 2000.0, s3.sample_rtts())
+  debug_assert(
+    r_after_close > r_both,
+    "closing conn:peer-a must NOT trigger cross-semantic false backoff against hello:peer-a (r_both=" +
+    r_both.to_string() + " r_after_close=" + r_after_close.to_string() + ")",
+  )
+
+  // Real congestion on conn:peer-a (20ms -> 140ms) still triggers genuine LEDBAT backoff!
+  plane.record_peer_rtt("peer-a", 140.0)
+  let r_high = pace.rate(ceiling, 3000.0, s3.sample_rtts())
+  debug_assert(r_high < r_after_close, "elevated connection-layer peer RTT triggers LEDBAT backoff")
+
+  // Forgetting unreachable peer on both layers clears all samples and restores unpaced ceiling.
+  plane.forget_peer_rtt("peer-a")
+  s3.forget_peer_rtt("peer-a")
+  debug_assert(s3.sample_rtts().length() == 0, "unreached peer RTT forgotten")
+  let r_clear = pace.rate(ceiling, 5000.0, s3.sample_rtts())
+  debug_assert(r_clear == ceiling, "with no peer RTT samples, rate returns to ceiling")
+}
+
+test "parity(replica-pace): S3Backup::sync top-level wires self.sample_rtts() into s3_pace during real upload" {
+  let dir = station_sys::tmpdir() + "/rp-sync-pace-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir rp-sync-pace")
+  let history = CopyHistory::load(dir)
+  let plane = host_mesh::PlaneInbox::new()
+  plane.record_peer_rtt("peer-conn", 18.0)
+  let s3 = S3Backup::{
+    pending: Mutex::new([]),
+    running: Mutex::new([host_runtime::CancelToken::new()]),
+    status: Mutex::new(Map::new()),
+    rtts: Mutex::new(Map::new()),
+    plane: Some(plane),
+    wake: Channel::new(1),
+    woken: AtomicInt::new(0),
+    closed: AtomicInt::new(0),
+    history: history,
+  }
+  s3.record_peer_rtt("peer-live", 25.0)
+  let stop = host_runtime::CancelToken::new()
+  let exports : Channel[ExportAsk] = Channel::new(1)
+  let head = station_replica::Head::{
+    v: 1,
+    origin: "st-a",
+    workspace: "ws1",
+    gen: "1",
+    name: "A",
+    data_dir: dir,
+    made: 1000L,
+    to: 0L,
+    batches: [],
+    files: Map::new(),
+    transcript_files: None,
+    transcript_manifest: None,
+    partial: false,
+    chats: 0,
+    messages: 0,
+    bytes: 0L,
+    runs: [],
+  }
+  let target = station_replica::NormalizedS3Target::{
+    id: "t1",
+    name: "test-s3",
+    endpoint: "http://127.0.0.1:9",
+    bucket: "bkt",
+    region: "us-east-1",
+    prefix: "pfx",
+    access_key_id: "ak",
+    secret_access_key: "sk",
+    encryption_key: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    force_path_style: true,
+    include_transcripts: false,
+  }
+  let state = S3Keeping::{ identity: "id1", known: None, done: "", tries: 0, again: -1L, to: 0L, at: None, reason: "" }
+  let pace = station_replica::Pace::new()
+  let stub_send = fn(method : String, url : String, _headers : Map[String, String], _body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    if method == "GET" && url.contains("list-type=2") {
+      Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".to_bytes() })
+    } else if method == "GET" {
+      Ok(station_replica::S3HttpResponse::{ status: 404, headers: Map::new(), body: Bytes::new(0) })
+    } else {
+      Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: Bytes::new(0) })
+    }
+  }
+  s3.sync(None, dir, exports, stop, head, target, state, "slot1", 8.0, pace, send=Some(stub_send))
+  // Verify S3Backup::sync wired self.sample_rtts() into s3_pace -> Pace recorded both isolated conn: and hello: RTT bases!
+  debug_assert(pace.bases.contains("conn:peer-conn"), "S3Backup::sync must pass PlaneInbox conn:<peer> RTTs to s3_pace")
+  debug_assert(pace.bases.contains("hello:peer-live"), "S3Backup::sync must pass self.sample_rtts() hello:<peer> RTTs to s3_pace")
+  let _ = upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000)
+}
+
+test "parity(replica-chat-builder): ChatReads::emit_telemetry_if_due throttles by STILLFAIL_TELEMETRY_MS and emits readers engine summary" {
+  debug_assert(parse_telemetry_window_ms(None) == 600000L, "default STILLFAIL_TELEMETRY_MS is 600_000ms")
+  debug_assert(parse_telemetry_window_ms(Some("200")) == 1000L, "STILLFAIL_TELEMETRY_MS clamps to >= 1000ms")
+  debug_assert(parse_telemetry_window_ms(Some("15000")) == 15000L, "STILLFAIL_TELEMETRY_MS parses valid ms")
+  debug_assert(parse_telemetry_window_ms(Some("bogus")) == 600000L, "invalid STILLFAIL_TELEMETRY_MS falls back to default")
+
+  let dir = station_sys::tmpdir() + "/rcb-tel-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir rcb-tel")
+  debug_assert(station_sys::write_file_atomic(dir + "/mesh/cloud.json", "{\"provider\":\"stillfail\",\"station\":\"st-loop\",\"origin\":\"http://127.0.0.1:4318\"}".to_bytes()), "write cloud.json")
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", "{\"telemetry\":{\"logs\":true}}".to_bytes()), "write config")
+  let captured : Array[String] = []
+  let h = new_log_export_handle(dir, "1.0.0", "/home/test", "linux", "x64", "pion", "station")
+  set_station_log(Some(h))
+  refresh_station_log_config(dir)
+  let reads = ChatReads::new()
+  reads.init_telemetry_window(10000L)
+  reads.record_spawn()
+  reads.record_op(20L, true)
+  reads.record_spawn()
+  reads.record_op(40L, true)
+  reads.record_spawn()
+  reads.record_op(90L, false)
+  // Before 10s window expires (t=15000ms < 20000ms): must NOT flush or clear counters.
+  debug_assert(!reads.emit_telemetry_if_due(15000L, window_ms=10000L), "must not emit before window_ms elapses")
+  // At window boundary (t=20000ms == 10000 + 10000): emits readers / engine summary and resets window.
+  debug_assert(reads.emit_telemetry_if_due(20000L, window_ms=10000L), "emits readers engine summary when window elapses")
+  // Empty next window at t=30000ms emits nothing.
+  debug_assert(!reads.emit_telemetry_if_due(30000L, window_ms=10000L), "empty window emits nothing after reset")
+  debug_assert(
+    drain_handle_with(h, fn() -> Int64 { 20000L }, 0L, fn(body : String, _now : Int64, _tms : Int) -> LogSendResult {
+      captured.push(body)
+      LogSendResult::Sent
+    }),
+    "drain_handle_with delivered readers engine summary batch",
+  )
+  set_station_log(None)
+  let joined = captured.join("\n")
+  debug_assert(joined.contains("engine summary"), "OTel log batch contains 'engine summary'")
+  debug_assert(joined.contains("readers"), "OTel log batch targets 'readers'")
+  debug_assert(joined.contains("replica-chat"), "OTel log batch tags mode=replica-chat")
+  debug_assert(joined.contains("windowSec"), "OTel log batch contains windowSec")
+  debug_assert(joined.contains("p50Ms"), "OTel log batch contains p50Ms")
+  debug_assert(joined.contains("p95Ms"), "OTel log batch contains p95Ms")
+  debug_assert(joined.contains("maxMs"), "OTel log batch contains maxMs")
+  debug_assert(joined.contains("avgMs"), "OTel log batch contains avgMs")
+  let _ = upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000)
+}

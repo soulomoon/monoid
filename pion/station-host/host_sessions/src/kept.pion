@@ -16,7 +16,7 @@ struct KeptTranscript {
   runtime : String
   mut sid : String
   // The session's protocol state as parse_acp reads it, whose kept lines are written here.
-  session : parse_acp::Session
+  mut session : parse_acp::Session
 }
 
 fn KeptTranscript::new(home : String, runtime : String) -> KeptTranscript {
@@ -97,14 +97,20 @@ fn KeptTranscript::keep(self : KeptTranscript, line : String) -> Unit {
 }
 
 // The kept lines among parse_acp's events, written in order; `answered` told of a prompt's answer where it comes
-// among them (its usage kept before the turn's end, as acp.ts `took` keeps it).
-fn KeptTranscript::write_events(self : KeptTranscript, events : Array[js_json::JValue], answered : () -> Unit = fn() -> Unit {}) -> Unit {
+// among them (its usage kept before the turn's end, as acp.ts `took` keeps it); `on_live` told of each live step's
+// `event` JSON so live subscribers and text-only helpers (`infer_run.pion`) hear ACP output.
+fn KeptTranscript::write_events(self : KeptTranscript, events : Array[js_json::JValue], answered : () -> Unit = fn() -> Unit {}, on_live : (String) -> Unit = fn(_ : String) -> Unit {}, on_tools_lost : (String) -> Unit = fn(_ : String) -> Unit {}) -> Unit {
   for ev in events {
     let typ = match js_json::jval_at(Some(ev),"type") { Some(js_json::JValue::Str(t)) => js_json::text(t); _ => "" }
     if typ == "kept" {
       match js_json::jval_at(Some(ev),"line") { Some(line) => self.keep(js_json::stringify(line)); None => () }
+    } else if typ == "live" {
+      match js_json::jval_at(Some(ev),"event") { Some(event) => on_live(js_json::stringify(event)); None => () }
     } else if typ == "answered" {
       answered()
+    } else if typ == "toolsLost" {
+      let why = match js_json::jval_at(Some(ev),"why") { Some(js_json::JValue::Str(w)) => js_json::text(w); _ => "" }
+      on_tools_lost(why)
     }
   }
 }
@@ -123,23 +129,23 @@ fn KeptTranscript::named(self : KeptTranscript, sid : String, cwd : String, bega
 }
 
 // A prompt given to it as `owner` (acp.ts `prompt`): the person's words kept.
-fn KeptTranscript::prompted(self : KeptTranscript, owner : String, text : String) -> Unit {
-  self.write_events(self.session.prompted(js_json::utf16_units(owner),js_json::utf16_units(text)))
+fn KeptTranscript::prompted(self : KeptTranscript, owner : String, text : String, on_live~ : (String) -> Unit = fn(_ : String) -> Unit {}) -> Unit {
+  self.write_events(self.session.prompted(js_json::utf16_units(owner),js_json::utf16_units(text)),on_live=on_live)
 }
 
 // A line its process said, its kept lines written (`answered` as for `write_events`).
-fn KeptTranscript::heard(self : KeptTranscript, raw : String, answered : () -> Unit) -> Unit {
+fn KeptTranscript::heard(self : KeptTranscript, raw : String, answered : () -> Unit, on_live~ : (String) -> Unit = fn(_ : String) -> Unit {}, on_tools_lost~ : (String) -> Unit = fn(_ : String) -> Unit {}) -> Unit {
   match js_json::parse(raw) {
-    Ok(message) => self.write_events(self.session.line(message,fn() -> Double { host_shim::wall_ms().to_double() }).events,answered=answered)
+    Ok(message) => self.write_events(self.session.line(message,fn() -> Double { host_shim::wall_ms().to_double() }).events,answered=answered,on_live=on_live,on_tools_lost=on_tools_lost)
     Err(_) => ()
   }
 }
 
 // Its process went away, or the turn was given up, while a turn ran (acp.ts `cutShort`): what was being said kept,
 // then the turn's end, cancelled when it was asked to stop.
-fn KeptTranscript::cut_short(self : KeptTranscript, stopped : Bool, why : String) -> Unit {
+fn KeptTranscript::cut_short(self : KeptTranscript, stopped : Bool, why : String, on_live~ : (String) -> Unit = fn(_ : String) -> Unit {}) -> Unit {
   if !self.session.turn.busy { return }
-  self.write_events(self.session.cut_short())
+  self.write_events(self.session.cut_short(),on_live=on_live)
   self.session.turn.busy = false
   let end = if stopped { base_codec::json_obj([("type",base_codec::json_str("end")),("status",base_codec::json_str("cancelled"))]) } else {
     let message = if why.trim() == "" { "process exited" } else { why.trim() }
@@ -164,4 +170,68 @@ fn KeptTranscript::usage(self : KeptTranscript, prompt : String, answer : base_c
   let run = if colon >= 0 { prompt.slice(colon+1,prompt.length()) } else { prompt }
   let line = base_codec::json_obj([("type",base_codec::json_str("usage")),("run",base_codec::json_str(run)),("model",if model == "" { base_codec::json_null() } else { base_codec::json_str(model) }),("usage",usage),("calls",base_codec::json_int(1)),("context",base_codec::json_int(context)),("window",base_codec::json_int(window))])
   self.keep(base_codec::json_stringify(line))
+}
+
+let KEPT_TAIL_BYTES : Int64 = 1048576L
+
+// The last line of `kind` kept of `self.sid` since its last turn's end (`acp.ts` `KeptTranscript.lastOfTurn`):
+// `Ok(None)` when none exists (or ENOENT) in the file's last 1 MiB or before an `end` line; fails closed (`Err`) on
+// symlink, permission, or I/O errors using a single `O_NOFOLLOW` read-only handle.
+fn KeptTranscript::last_of_turn(self : KeptTranscript, kind : String) -> Result[Option[base_codec::Json], String] {
+  if self.home == "" || self.runtime == "" || !kept_sid_valid(self.sid) { return Ok(None) }
+  let dir = kept_dir(self.home, self.runtime)
+  let root = match station_sys::realpath_err(dir) {
+    Ok(r) => r
+    Err(-2) => return Ok(None)
+    Err(code) => return Err("cannot resolve transcripts directory (" + code.to_string() + ")")
+  }
+  let ro = match station_sys::file_open_ro_under_nofollow(root, self.sid + ".jsonl") {
+    Ok(f) => f
+    Err(-2) => return Ok(None)
+    Err(code) => return Err("cannot open transcript (" + code.to_string() + ")")
+  }
+  if ro.size <= 0L {
+    let _ = ro.close()
+    return Ok(None)
+  }
+  let from = if ro.size > KEPT_TAIL_BYTES { ro.size - KEPT_TAIL_BYTES } else { 0L }
+  let want = ro.size - from
+  let buf = StringBuilder::new()
+  let mut off = from
+  let mut left = want
+  while left > 0L {
+    let chunk_len = if left > 65536L { 65536L } else { left }
+    match ro.pread(off, chunk_len) {
+      Ok(b) => {
+        if b.length() == 0 { break }
+        buf.write_string(b.to_string())
+        off = off + b.length().to_int64()
+        left = left - b.length().to_int64()
+      }
+      Err(code) => {
+        let _ = ro.close()
+        return Err("cannot read transcript (" + code.to_string() + ")")
+      }
+    }
+  }
+  let _ = ro.close()
+  let raw = buf.to_string()
+  let lines = raw.split("\n")
+  let start_idx = if from > 0L && lines.length() > 0 { 1 } else { 0 }
+  let mut i = lines.length() - 1
+  while i >= start_idx {
+    let trimmed = lines[i].trim()
+    if trimmed != "" {
+      match base_codec::json_parse(trimmed) {
+        Ok(line) => {
+          let t = field(line, "type")
+          if t == "end" { return Ok(None) }
+          if t == kind { return Ok(Some(line)) }
+        }
+        Err(_) => ()
+      }
+    }
+    i = i - 1
+  }
+  Ok(None)
 }

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { chromeHandoverBefore, chromeHandoverAfter, closeFixtureChrome } from "../chrome_handover_fixture.mjs";
 import { Station, Twins, addon, alive, binary, children, closers, commandOf, controlPlane, events, fakeClaude, fresh, httpGet, mcp, meshNative, readJson, script, settled, skip, stationBinary, turn, until, withTimeout, type Made } from "./cross-engine-harness.ts";
 
 test("a mesh bind reported during a failed dial supplies the next dial's port", async () => {
@@ -133,6 +134,46 @@ test("a handover by the launcher: Node → Pion → Pion → Node, the session a
     throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
   } finally {
     await twins.stop();
+  }
+});
+
+const chromeHandoverBinary = process.env.STILLFAIL_TEST_CHROME_HANDOVER;
+test("a live Chrome keeps its process, tab and scoped cookie from Pion to Node and back", {
+  skip: skip || (!chromeHandoverBinary && "no Chrome given in STILLFAIL_TEST_CHROME_HANDOVER"),
+  timeout: 180_000,
+}, async () => {
+  const twins = new Twins();
+  let before: Awaited<ReturnType<typeof chromeHandoverBefore>> | undefined;
+  try {
+    await twins.start([]);
+    const station = await twins.station("pion", { later: true });
+    twins.stations.push(station);
+    const configPath = join(station.data, "config.json");
+    const config = readJson(configPath);
+    writeFileSync(configPath, JSON.stringify({ ...config, browser: { binary: chromeHandoverBinary } }));
+    twins.env = { PATH: station.bin + ":" + (process.env.PATH ?? ""), STILLFAIL_LOCAL_ADMIN: "1" };
+    await twins.launch(station);
+    const origin = async (pid: number) => {
+      // The harness interleaves the launcher's stdout and stderr. A timestamp
+      // can begin immediately after the port if its newline is in a later chunk.
+      const serving = new RegExp("Node " + pid + " serves mcp on port (\\d{1,5})(?=\\r?\\n|\\d{4}-\\d{2}-\\d{2}T)");
+      const port = await until("the current agents door", () => station.logs().match(serving)?.[1], station.tail);
+      return "http://127.0.0.1:" + port;
+    };
+    before = await chromeHandoverBefore(await origin(station.takenOver()[0]!), station.data, "cc");
+    for (const kind of ["node", "pion"] as const) {
+      const seen = station.takenOver().length;
+      const previous = station.takenOver().at(-1)!;
+      Twins.layOut(station.app, kind);
+      station.child.kill("SIGUSR2");
+      const pid = await until(kind + " takes over", () => station.takenOver()[seen], station.tail, 60_000, station.exited);
+      await until("old engine has left", () => !alive(previous), station.tail, 30_000, station.exited);
+      assert.match(commandOf(pid), kind === "node" ? /main\.js/ : /stillfail-station-pion/);
+      await chromeHandoverAfter(await origin(pid), station.data, before);
+    }
+  } finally {
+    try { await closeFixtureChrome(before); }
+    finally { await twins.stop(); }
   }
 });
 

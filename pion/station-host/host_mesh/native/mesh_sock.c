@@ -280,6 +280,60 @@ void mesh_wait_writable(int fd, int ms) {
 int mesh_io_thread_self(void) { return 0; }
 void mesh_io_cancel(int thread) { (void)thread; }
 void mesh_io_thread_close(int thread) { (void)thread; }
+
+// Non-blocking fd-verified regular-file write (zero stat->open TOCTOU on FIFOs/special files).
+// Returns 0 on success (*out_size set), -2 ENOENT, -3 EACCES/EPERM, -5 non-regular/FIFO, -1 other IO error.
+int mesh_write_regular_file(
+    const char *path,
+    const char *data,
+    int64_t len,
+    int mode,
+    int append,
+    int64_t *out_size) {
+  if (out_size) *out_size = 0;
+  if (!path || len < 0) return -1;
+  int flags = O_WRONLY | O_CREAT | O_NONBLOCK | (append ? O_APPEND : 0);
+  int fd = open(path, flags, (mode_t)mode);
+  if (fd < 0) {
+    int e = errno;
+    if (e == ENOENT) return -2;
+    if (e == EACCES || e == EPERM) return -3;
+    if (e == ENXIO || e == EISDIR) return -5;
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return -5;
+  }
+  if (!append) {
+    if (ftruncate(fd, 0) != 0) {
+      close(fd);
+      return -1;
+    }
+  }
+  int64_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, data + off, (size_t)(len - off));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return -1;
+    }
+    if (n == 0) {
+      close(fd);
+      return -1;
+    }
+    off += (int64_t)n;
+  }
+  if (fstat(fd, &st) != 0) {
+    close(fd);
+    return -1;
+  }
+  if (out_size) *out_size = (int64_t)st.st_size;
+  close(fd);
+  return 0;
+}
 #else
 // Windows: sockets are Winsock's (pion_rt.c's descriptors are SOCKETs); files are CRT descriptors over handles opened
 // here (_open_osfhandle), each step of a relative path walked from the trusted base with every directory on the way
@@ -619,5 +673,127 @@ void mesh_io_cancel(int thread) {
 
 void mesh_io_thread_close(int thread) {
   if (thread != 0) CloseHandle((HANDLE)(intptr_t)thread);
+}
+
+int mesh_write_regular_file(
+    const char *path,
+    const char *data,
+    int64_t len,
+    int mode,
+    int append,
+    int64_t *out_size) {
+  (void)mode;
+  if (out_size) *out_size = 0;
+  if (!path || len < 0) return -1;
+  wchar_t *w = mesh_wide(path, strlen(path));
+  if (!w) return -1;
+  DWORD access = append ? FILE_APPEND_DATA : GENERIC_WRITE;
+  HANDLE h = CreateFileW(
+      w,
+      access,
+      FILE_SHARE_READ | FILE_SHARE_WRITE,
+      NULL,
+      OPEN_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL,
+      NULL);
+  free(w);
+  if (h == INVALID_HANDLE_VALUE) {
+    DWORD e = GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return -2;
+    if (e == ERROR_ACCESS_DENIED) return -3;
+    return -1;
+  }
+  if (GetFileType(h) != FILE_TYPE_DISK) {
+    CloseHandle(h);
+    return -5;
+  }
+  if (!append) {
+    if (!SetEndOfFile(h)) {
+      CloseHandle(h);
+      return -1;
+    }
+  }
+  int64_t off = 0;
+  while (off < len) {
+    DWORD chunk = (len - off > 0x7fffffff) ? 0x7fffffff : (DWORD)(len - off);
+    DWORD written = 0;
+    if (!WriteFile(h, data + off, chunk, &written, NULL) || written == 0) {
+      CloseHandle(h);
+      return -1;
+    }
+    off += (int64_t)written;
+  }
+  LARGE_INTEGER sz;
+  if (!GetFileSizeEx(h, &sz)) {
+    CloseHandle(h);
+    return -1;
+  }
+  if (out_size) *out_size = (int64_t)sz.QuadPart;
+  CloseHandle(h);
+  return 0;
+}
+#endif
+
+// List active OS IPv4 interfaces (`<name>|<addr>|<netmask>|<internal>\n`) for LAN/tailnet discovery.
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+int mesh_list_ipv4_interfaces(char *out, int out_cap) {
+  if (!out || out_cap <= 0) return -1;
+  out[0] = '\0';
+  struct ifaddrs *first = NULL;
+  if (getifaddrs(&first) != 0) return 0;
+  int pos = 0;
+  for (struct ifaddrs *it = first; it; it = it->ifa_next) {
+    if (!it->ifa_name || !it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+    if ((it->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
+    char ip[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN] = "";
+    if (!inet_ntop(AF_INET, &((struct sockaddr_in *)it->ifa_addr)->sin_addr, ip, sizeof ip)) continue;
+    if (it->ifa_netmask && it->ifa_netmask->sa_family == AF_INET && !inet_ntop(AF_INET, &((struct sockaddr_in *)it->ifa_netmask)->sin_addr, mask, sizeof mask)) mask[0] = '\0';
+    int n = snprintf(out + pos, (size_t)(out_cap - pos), "%s|%s|%s|%d\n", it->ifa_name, ip, mask, (it->ifa_flags & IFF_LOOPBACK) ? 1 : 0);
+    if (n < 0 || pos + n >= out_cap) break;
+    pos += n;
+  }
+  freeifaddrs(first);
+  return pos;
+}
+#else
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+int mesh_list_ipv4_interfaces(char *out, int out_cap) {
+  if (!out || out_cap <= 0) return -1;
+  out[0] = '\0';
+  ULONG sz = 16384;
+  IP_ADAPTER_ADDRESSES *buf = (IP_ADAPTER_ADDRESSES *)malloc(sz);
+  if (!buf) return 0;
+  ULONG rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, buf, &sz);
+  if (rc == ERROR_BUFFER_OVERFLOW) {
+    free(buf);
+    if (!(buf = (IP_ADAPTER_ADDRESSES *)malloc(sz))) return 0;
+    rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, buf, &sz);
+  }
+  int pos = 0;
+  for (IP_ADAPTER_ADDRESSES *ad = (rc == NO_ERROR ? buf : NULL); ad; ad = ad->Next) {
+    if (ad->OperStatus != IfOperStatusUp || !ad->FriendlyName) continue;
+    int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, ad->FriendlyName, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) continue;
+    char *name = (char *)malloc((size_t)need);
+    if (!name) continue;
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, ad->FriendlyName, -1, name, need, NULL, NULL) <= 0) { free(name); continue; }
+    int internal = (ad->IfType == IF_TYPE_SOFTWARE_LOOPBACK) ? 1 : 0;
+    for (IP_ADAPTER_UNICAST_ADDRESS *ua = ad->FirstUnicastAddress; ua; ua = ua->Next) {
+      if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+      char ip[INET_ADDRSTRLEN];
+      if (!inet_ntop(AF_INET, &((struct sockaddr_in *)ua->Address.lpSockaddr)->sin_addr, ip, sizeof ip)) continue;
+      int n = snprintf(out + pos, (size_t)(out_cap - pos), "%s|%s||%d\n", name, ip, internal);
+      if (n < 0 || pos + n >= out_cap) break;
+      pos += n;
+    }
+    free(name);
+  }
+  free(buf);
+  return pos;
 }
 #endif

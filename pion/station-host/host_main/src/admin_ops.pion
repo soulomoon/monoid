@@ -94,16 +94,36 @@ fn read_load_avg(w : World) -> (Double, Array[Double]) {
   }
 }
 
-fn host_sample_json(w : World, data : String, gpus : base_codec::Json) -> base_codec::Json {
-  let hostname = fs_read(w, "/proc/sys/kernel/hostname").unwrap_or("localhost").trim()
+fn plane_cpu_busy_share(load : base_codec::Json) -> Option[Double] {
+  match base_codec::json_get(load, "cpuBusy") {
+    Some(busy) if busy is Obj(_) => match base_codec::json_get(busy, "share") {
+      Some(Num(share, _)) if share.is_finite() => {
+        let clamped = if share < 0.0 { 0.0 } else if share > 1.0 { 1.0 } else { share }
+        Some((clamped * 100.0 + 0.5).to_int64().to_double() / 100.0)
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn host_sample_body(
+  now : Int64,
+  data : String,
+  hostname : String,
+  cpu_model : String,
+  load1 : Double,
+  load_avg : Array[Double],
+  gpus : base_codec::Json,
+  egress : Option[host_upkeep::Egress] = None,
+  cpu_busy : Option[Double] = None,
+) -> base_codec::Json {
   let (cpus, mem_total, mem_used, swap_used, uptime) = machine_info()
-  let cpu_model = read_cpu_model(w)
-  let (load1, load_avg) = read_load_avg(w)
   let (disk_free, disk_total) = host_upkeep::disk_space(data).unwrap_or((0L, 0L))
   let rss = host_rss_bytes()
-  let now = clock_now_ms(w)
   let load_arr = [base_codec::json_num(load_avg[0]), base_codec::json_num(load_avg[1]), base_codec::json_num(load_avg[2])]
-  base_codec::json_obj([
+  let cpu_busy_json = match cpu_busy { Some(v) => base_codec::json_num(v); None => base_codec::json_null() }
+  let info = base_codec::json_obj([
     ("hostname", base_codec::json_str(hostname)),
     ("os", base_codec::json_str(station_sys::os_name())),
     ("arch", base_codec::json_str(station_sys::arch_name())),
@@ -111,6 +131,7 @@ fn host_sample_json(w : World, data : String, gpus : base_codec::Json) -> base_c
     ("cpuModel", base_codec::json_str(cpu_model)),
     ("load", base_codec::json_num(load1)),
     ("loadAvg", base_codec::json_arr(load_arr)),
+    ("cpuBusy", cpu_busy_json),
     ("uptimeSec", base_codec::json_int64(uptime)),
     ("memTotalBytes", base_codec::json_int64(mem_total)),
     ("memUsedBytes", base_codec::json_int64(mem_used)),
@@ -121,15 +142,85 @@ fn host_sample_json(w : World, data : String, gpus : base_codec::Json) -> base_c
     ("stationRssBytes", base_codec::json_int64(rss)),
     ("emberRssBytes", base_codec::json_int64(rss)),
     ("checkedAt", base_codec::json_int64(now)),
-    ("gpus", gpus),
   ])
+  host_upkeep::host_sample_attach(info, gpus, egress)
 }
 
-fn register_host_routes(w : World, routes : host_http::Routes, data : String, local_admin : Bool, parts : Bool, resources : host_upkeep::ProcessWatchHandle, plane : host_mesh::PlaneInbox) -> Unit {
+fn host_sample_json(
+  w : World,
+  data : String,
+  gpus : base_codec::Json,
+  egress : Option[host_upkeep::Egress] = None,
+  cpu_busy : Option[Double] = None,
+) -> base_codec::Json {
+  let hostname = fs_read(w, "/proc/sys/kernel/hostname").unwrap_or("localhost").trim()
+  let cpu_model = read_cpu_model(w)
+  let (load1, load_avg) = read_load_avg(w)
+  host_sample_body(clock_now_ms(w), data, hostname, cpu_model, load1, load_avg, gpus, egress=egress, cpu_busy=cpu_busy)
+}
+
+fn attach_plane_cpu_busy(info : base_codec::Json, cpu_busy : Option[Double]) -> base_codec::Json {
+  match (info, cpu_busy) {
+    (Obj(kvs), Some(v)) => {
+      let fields : Array[(String, base_codec::Json)] = []
+      for kv in kvs {
+        let (k, old) = kv
+        if k != "cpuBusy" {
+          fields.push((k, old))
+        }
+      }
+      fields.push(("cpuBusy", base_codec::json_num(v)))
+      base_codec::json_obj(fields)
+    }
+    _ => info
+  }
+}
+
+fn host_sample_cached(
+  now : Int64,
+  spawn_bg : (() -> Unit) -> Unit,
+  info_read : () -> base_codec::Json,
+  plane_load : base_codec::Json,
+  cache : host_upkeep::HostSampleCache,
+  egress : host_upkeep::EgressLook,
+  info_wait_ms : Int64 = host_upkeep::INFO_WAIT_MS,
+) -> base_codec::Json {
+  if egress.start_if_due(now) {
+    spawn_bg(fn() -> Unit { egress.run_started() })
+  }
+  let info_step = cache.begin_info(now)
+  match info_step {
+    WaitCold(_, true) | WaitWithStale(_, _, true) => {
+      spawn_bg(fn() -> Unit { cache.finish_info(now, base_codec::json_stringify(info_read())) })
+    }
+    _ => ()
+  }
+  // `plane.host_load()` is already populated off-thread by `run_host_load`; attach its live
+  // `gpus` and `cpuBusy` directly so an early request before the first GPU/CPU probe never
+  // negative-caches `null` for `SAMPLE_FRESH_MS` (10 s).
+  let info = attach_plane_cpu_busy(cache.await_info(info_step, wait_ms=info_wait_ms), plane_cpu_busy_share(plane_load))
+  let gpus = base_codec::json_get(plane_load, "gpus").unwrap_or(base_codec::json_null())
+  host_upkeep::host_sample_attach(info, gpus, egress.now())
+}
+
+fn register_host_routes(w : World, s : Scope, routes : host_http::Routes, data : String, local_admin : Bool, parts : Bool, resources : host_upkeep::ProcessWatchHandle, plane : host_mesh::PlaneInbox) -> Unit {
   if local_admin {
+    let egress = host_upkeep::EgressLook::default_cloudflare()
+    let cache = host_upkeep::HostSampleCache::new(host_upkeep::GpuSampleCache::new())
     routes.get("/admin-api/host", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
-      let gpus = base_codec::json_get(plane.host_load(), "gpus").unwrap_or(base_codec::json_null())
-      host_http::Handler::Respond(host_http::Reply::{status:200,body:base_codec::json_stringify(host_sample_json(w, data, gpus))})
+      let now = clock_now_ms(w)
+      let load = plane.host_load()
+      let body = host_sample_cached(
+        now,
+        fn(job : () -> Unit) -> Unit { spawn(s, job) },
+        fn() -> base_codec::Json {
+          host_sample_json(w, data, base_codec::json_null(), egress=None)
+        },
+        load,
+        cache,
+        egress,
+      )
+      host_http::Handler::Respond(host_http::Reply::{status:200,body:base_codec::json_stringify(body)})
     }))
   }
   if parts {

@@ -298,7 +298,7 @@ export const READS = {
 } as const;
 
 /// The small tables read whole as the exporter starts, a page at a time by rowid.
-export const SMALL = ["sessions", "threads", "thread_sessions", "runtime_sessions", "closed_cards", "entry_proposals", "proposal_outcomes", "deferred_files", "reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed", "pins", "opened_chats"] as const;
+export const SMALL = ["sessions", "threads", "thread_sessions", "runtime_sessions", "closed_cards", "entry_proposals", "proposal_outcomes", "deferred_files", "reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed", "pins", "opened_chats", "shown_chats"] as const;
 export const pageOf = (table: string) => `SELECT rowid AS _rowid, * FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`;
 /// A viewer's marks of one thread (or pins of one session): the table's viewers one by one (a few), each its row by key.
 export const marksOf = (table: string, column: string) => `WITH RECURSIVE viewers(viewer) AS (
@@ -308,7 +308,7 @@ export const marksOf = (table: string, column: string) => `WITH RECURSIVE viewer
 export const byKey = (table: string, cols: readonly string[]) => `SELECT * FROM ${table} WHERE ${cols.map((c) => `${c} = ?`).join(" AND ")}`;
 
 /// The marks a viewer keeps of a thread, and of a session.
-const THREAD_MARKS = ["reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed"];
+const THREAD_MARKS = ["reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed", "shown_chats"];
 
 const digest = (row: Row) => createHash("sha1").update(JSON.stringify(row)).digest("hex").slice(0, 16);
 const strip = (row: Row): Row => {

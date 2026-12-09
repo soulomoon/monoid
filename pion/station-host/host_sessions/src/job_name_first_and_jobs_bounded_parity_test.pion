@@ -1,0 +1,322 @@
+///| Parity tests for:
+///| - `station/test/job-name-first-bounded.test.ts`: live `answer_read_at_with_cancel(op="openJobs")`
+///|   auto-prepares `JOB_NAME_FIRST_PENDING` via `bring_on` -> `builders_index::job_name_first_step`,
+///|   plus real `Db::set_query_observer` bounded `vm_steps` across 40/400/4000 peers with full-scan counterexample.
+///| - `station/test/jobs.test.ts`: `JobManager::handle_screen` FIFO screen queuing & auth/validation,
+///|   bounded `vm_steps` for service port lookup & running-limit checks (+ full-scan counterexample),
+///|   and 90-day `remote_runs` retention via `station_store::note_remote_run`.
+
+import "base_codec"
+import "builders_index"
+import "host_runtime"
+import "host_shim"
+import "readops_views"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn jnf_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("job-name-first/jobs parity failed: " + msg)
+  }
+}
+
+fn jnf_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn jnf_seed_peers(db : sql_db::Db, count : Int) -> Int64 {
+  jnf_must(read_indexes(db).is_ok(), "read_indexes")
+  jnf_exec(
+    db,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by) VALUES('a','A','chat','thread','claude','cc','/w','a',1,1,'ann@x');" +
+    "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES('job-a','a','job','true','/',NULL,'job-a','running',NULL,NULL,1,NULL,0,'/dev/null',0);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'chat','CHAT','shared','Shared','ann@x',1,'a');" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','chat',0);",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<count {
+      let key = "peer-" + i.to_string()
+      let _ = t.run(
+        "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by) VALUES(?1,'B','chat','thread','claude','cc','/w',?1,1,1,'ann@x')",
+        [base_codec::json_str(key)],
+      )?
+      let _ = t.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'chat',?2)",
+        [base_codec::json_str(key), base_codec::json_int(i + 1)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed peers: " + e.message)
+  }
+  1L
+}
+
+test "parity(job-name-first-bounded): answer_read_at auto-prepares JOB_NAME_FIRST_PENDING and bounds vm_steps across 40/400/4000 peers" {
+  let viewer = base_codec::json_obj([
+    ("sub", base_codec::json_str("ann@x")),
+    ("email", base_codec::json_str("ann@x")),
+    ("name", base_codec::json_str("Ann")),
+    ("role", base_codec::json_str("member")),
+    ("workspace", base_codec::json_str("A")),
+    ("home", base_codec::json_bool(false)),
+    ("device", base_codec::json_str("dev")),
+  ])
+
+  // 1. Live answer_read_at_with_cancel(op="openJobs") auto-waits/prepares >64 peers via bring_on
+  let dir = station_sys::tmpdir() + "/jnf-reader-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  jnf_must(station_sys::mkdir_p(dir), "mkdir_p")
+  let path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  let _ = jnf_seed_peers(db, 100)
+  if !host_shim::shell_active() {
+    let _ = host_shim::start(station_sys::tmpdir(), false)
+  }
+  let rep = answer_read_at_with_cancel(
+    db,
+    dir,
+    Map::new(),
+    "en",
+    "openJobs",
+    [("viewer", viewer), ("lang", base_codec::json_str("en"))],
+    1000L,
+    host_runtime::CancelToken::new(),
+  )
+  jnf_must(rep.status == 200, "openJobs via bring_on must return 200, got " + rep.status.to_string() + " body=" + rep.body)
+  let parsed = match base_codec::json_parse(rep.body) { Ok(j) => j; Err(e) => panic("parse: " + e) }
+  match parsed {
+    Arr(items) => {
+      jnf_must(items.length() == 1, "expected 1 open job")
+      let chat = prop(items[0], "chat")
+      jnf_must(field(chat, "id") == "a", "chat.id == a")
+      jnf_must(field(chat, "title") == "Shared", "chat.title == Shared")
+      jnf_must(prop(chat, "archived") is Bool(false), "chat.archived == false")
+    }
+    _ => panic("expected array body: " + rep.body)
+  }
+  let ready = match db.first("SELECT ready FROM job_name_first WHERE owner='a' AND thread=1", []) {
+    Ok(Some(r)) => match r.get("ready") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  jnf_must(ready == 1, "job_name_first.ready must be 1 after auto-prepare")
+  db.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+
+  // 2. Bounded vm_steps across 40/400/4000 peers + full-scan counterexample
+  let prod_vms : Array[Int] = []
+  let scan_vms : Array[Int] = []
+  let counts : Array[Int] = [40, 400, 4000]
+  for cnt in counts {
+    let sm = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open mem: " + e.message) }
+    let d = sm.db
+    let _ = jnf_seed_peers(d, cnt)
+    if cnt > 64 {
+      let mut done = false
+      let mut steps = 0
+      while !done {
+        steps += 1
+        jnf_must(steps < 1000, "job_name_first_step must converge within 1000 batches")
+        done = match builders_index::job_name_first_step(d, "a", 1L, limit=64) { Ok(b) => b; Err(e) => panic("step: " + step_err(e)) }
+      }
+    }
+    let mut vm = 0
+    d.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { vm += v }))
+    let rep_c = answer_read_at_with_cancel(
+      d,
+      station_sys::tmpdir(),
+      Map::new(),
+      "en",
+      "openJobs",
+      [("viewer", viewer), ("lang", base_codec::json_str("en"))],
+      1000L,
+      host_runtime::CancelToken::new(),
+    )
+    d.set_query_observer(None)
+    jnf_must(rep_c.status == 200 && vm > 0, "openJobs cnt=" + cnt.to_string() + " returned 200 with vm_steps > 0")
+    prod_vms.push(vm)
+
+    let mut svm = 0
+    d.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { svm += v }))
+    let _ = d.all("SELECT thread, session FROM thread_sessions WHERE thread=1 ORDER BY joined_at, rowid", [])
+    d.set_query_observer(None)
+    scan_vms.push(svm)
+    d.close()
+  }
+  jnf_must(
+    prod_vms[2] <= prod_vms[1] * 2 + 200,
+    "open_jobs vm_steps must stay O(1) from 400 to 4000 peers: 400=" + prod_vms[1].to_string() + " 4000=" + prod_vms[2].to_string(),
+  )
+  jnf_must(
+    scan_vms[2] > scan_vms[1] * 5,
+    "full-scan counterexample must grow >5x from 400 to 4000 peers: 400=" + scan_vms[1].to_string() + " 4000=" + scan_vms[2].to_string(),
+  )
+}
+
+test "parity(jobs): handle_screen FIFO queuing, bounded port/running-limit vm_steps, and 90-day remote_runs retention" {
+  // 1. JobManager::handle_screen FIFO queuing + auth + validation
+  let scr_dir = station_sys::tmpdir() + "/jnf-scr-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let _ = station_sys::mkdir_p(scr_dir)
+  let jm = station_jobs::JobManager::new(
+    scr_dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "",
+    fn(_s : String, _t : String) -> Unit {},
+    fn(_j : station_jobs::JobRecord) -> Unit {},
+  )
+  let add_job = fn(id : String, tok : String) -> Unit {
+    let rec = station_jobs::JobRecord::{
+      id: id,
+      session: "s1",
+      name: id,
+      command: "true",
+      cwd: scr_dir,
+      port: None,
+      token: tok,
+      state: station_jobs::JobState::Running,
+      pgid: None,
+      start_time_ms: None,
+      exit_code: None,
+      started_at: 1000L,
+      ran_at: None,
+      ended_at: None,
+      restarts: 0,
+      log_path: scr_dir + "/jobs/logs/" + id + ".log",
+      watch: false,
+      screen: false,
+      queued: false,
+      small: false,
+      notices: [],
+      next_restart_at: None,
+      stop_deadline_at: None,
+    }
+    jm.jobs.set(id, rec)
+    jm.job_ids.push(id)
+    jm.token_to_job.set(tok, id)
+  }
+  add_job("j1", "tok1")
+  add_job("j2", "tok2")
+
+  let p1 = host_shim::pid().to_string()
+  let p2 = "1"
+  // Unknown token -> 400; malformed body -> 400
+  let unauth = jm.handle_screen("Bearer wrong", "take " + p1, 1000L)
+  jnf_must(unauth.status == 400 && field(unauth.body, "error") == "unknown job token", "unknown token must return 400 unknown job token")
+  let bad = jm.handle_screen("Bearer tok1", "bogus", 1000L)
+  jnf_must(bad.status == 400, "invalid verb must return 400")
+
+  // First job takes screen -> granted; second job waits at place 1; after first gives back -> second granted
+  let r1 = jm.handle_screen("Bearer tok1", "take " + p1, 1000L)
+  jnf_must(r1.status == 200 && field(r1.body, "screen") == "yours", "first take granted: " + sql_db::stringify_json(r1.body))
+  let r2 = jm.handle_screen("Bearer tok2", "take " + p2, 1010L)
+  let p2_place = match prop(r2.body, "place") { Num(v, _) => v.to_int(); _ => -1 }
+  jnf_must(r2.status == 200 && field(r2.body, "screen") == "waiting" && p2_place == 1, "second take waits at place 1: " + sql_db::stringify_json(r2.body))
+  let g1 = jm.handle_screen("Bearer tok1", "give " + p1, 1020L)
+  jnf_must(g1.status == 200 && field(g1.body, "screen") == "given", "first give succeeds")
+  let r2b = jm.handle_screen("Bearer tok2", "take " + p2, 1030L)
+  jnf_must(r2b.status == 200 && field(r2b.body, "screen") == "yours", "second take granted after give")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(scr_dir)
+
+  // 2. Bounded vm_steps for service port lookup & running-limit checks across 40 vs 400 jobs + full-scan counterexample
+  let port_vms : Array[Int] = []
+  let limit_vms : Array[Int] = []
+  let scan_vms : Array[Int] = []
+  let sizes : Array[Int] = [40, 400]
+  for sz in sizes {
+    let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+    let db = st.db
+    jnf_must(read_indexes(db).is_ok(), "read_indexes")
+    jnf_exec(
+      db,
+      "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','w','chat','thread','claude','cc','/w','s1',1,1);",
+    )
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<sz {
+        let jid = "hist-" + i.to_string()
+        let _ = t.run(
+          "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES(?1,'s1',?1,'true','/',?2,?1,'exited',NULL,0,1,2,0,'/dev/null',0)",
+          [base_codec::json_str(jid), base_codec::json_int(4000 + i)],
+        )?
+        let act = "act-" + i.to_string()
+        let _ = t.run(
+          "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES(?1,'other',?1,'true','/',?2,?1,'running',NULL,NULL,1,NULL,0,'/dev/null',0)",
+          [base_codec::json_str(act), base_codec::json_int(5000 + i)],
+        )?
+      }
+      let _ = t.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES('svc-9000','s1','svc','true','/',9000,'tok-9000','running',NULL,NULL,1,NULL,0,'/dev/null',0)",
+        [],
+      )?
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed jobs: " + e.message)
+    }
+    let mut pvm = 0
+    db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { pvm += v }))
+    let found_port = match db.first("SELECT id FROM jobs WHERE port=?1 AND state IN ('running','restarting') LIMIT 1", [base_codec::json_int(9000)]) {
+      Ok(Some(r)) => text_column(r, "id")
+      _ => ""
+    }
+    db.set_query_observer(None)
+    jnf_must(found_port == "svc-9000" && pvm > 0, "port lookup found svc-9000 with vm_steps > 0")
+    port_vms.push(pvm)
+
+    let mut lvm = 0
+    db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { lvm += v }))
+    let up_rows = match db.all(station_store::RUNNING_JOBS_AT_LEAST_SQL, [base_codec::json_str("s1"), base_codec::json_int(20)]) {
+      Ok(rs) => rs
+      Err(e) => panic("RUNNING_JOBS_AT_LEAST_SQL: " + e.message)
+    }
+    db.set_query_observer(None)
+    jnf_must(up_rows.length() == 1 && lvm > 0, "RUNNING_JOBS_AT_LEAST_SQL count == 1 with vm_steps > 0")
+    limit_vms.push(lvm)
+
+    let mut svm = 0
+    db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { svm += v }))
+    let _ = db.all("SELECT id FROM jobs WHERE command='true'", [])
+    db.set_query_observer(None)
+    scan_vms.push(svm)
+    db.close()
+  }
+  jnf_must(port_vms[1] <= port_vms[0] * 2 + 100, "port lookup vm_steps bounded: 40=" + port_vms[0].to_string() + " 400=" + port_vms[1].to_string())
+  jnf_must(limit_vms[1] <= limit_vms[0] * 2 + 100, "running-limit vm_steps bounded: 40=" + limit_vms[0].to_string() + " 400=" + limit_vms[1].to_string())
+  jnf_must(scan_vms[1] > scan_vms[0] * 5, "full-scan counterexample must grow >5x")
+
+  // 3. 90-day remote_runs retention via station_store::note_remote_run
+  let sr = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open rr: " + e.message) }
+  let dr = sr.db
+  jnf_must(station_store::install_remote_runs(dr).is_ok(), "install_remote_runs")
+  let t0 = 1_700_000_000_000L
+  let day_ms = 24L * 60L * 60L * 1000L
+  jnf_must(station_store::note_remote_run(dr, "rem-old", t0, "remote:ws1:k1").is_ok(), "note old remote run")
+  // 89 days later: rem-old still retained
+  jnf_must(station_store::note_remote_run(dr, "rem-mid", t0 + 89L * day_ms, "remote:ws1:k2").is_ok(), "note mid remote run")
+  let keep_old = match dr.first("SELECT COUNT(*) AS n FROM remote_runs WHERE job='rem-old'", []) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  jnf_must(keep_old == 1, "remote_run kept within 90 days")
+  // 91 days later: rem-old pruned, rem-mid and rem-new retained
+  jnf_must(station_store::note_remote_run(dr, "rem-new", t0 + 91L * day_ms, "remote:ws1:k3").is_ok(), "note new remote run")
+  let pruned_old = match dr.first("SELECT COUNT(*) AS n FROM remote_runs WHERE job='rem-old'", []) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  let kept_two = match dr.first("SELECT COUNT(*) AS n FROM remote_runs WHERE job IN ('rem-mid','rem-new')", []) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  jnf_must(pruned_old == 0 && kept_two == 2, "remote_run pruned after 90 days while newer runs stay")
+  dr.close()
+}

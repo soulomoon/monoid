@@ -21,11 +21,140 @@ struct NoticeReportJob {
   thread_ts : String
   entry_n : Int64
   entry_at : Int64
+  entry_at_num : Double
   entry_text : String
   viewer : host_mesh::Viewer
   lang : host_upkeep::Words
   updates : Option[host_upkeep::UpdatesDoor]
   ask : host_mesh::MemberAsk
+}
+
+struct FailedTurnFound {
+  session_key : String
+  connect : String
+  runtime : String
+  profile : String
+  model : String
+  ws : String
+  has_turn : Bool
+  turn_kind : String
+  turn_detail : String
+  turn_started : Int64
+  turn_ended : Int64
+}
+
+let FAILED_TURN_NEAR_SQL : String =
+"SELECT kind, detail, started_at, ended_at, ABS(ended_at - ?4) AS off " +
+"FROM turns INDEXED BY turns_by_end " +
+"WHERE session_key=?1 AND ended_at>=?2 AND ended_at<=?3 AND outcome='failed' " +
+"ORDER BY off ASC, started_at ASC, rowid ASC LIMIT 1"
+
+fn is_safe_js_int(d : Double) -> Bool {
+  d == d && d >= -9007199254740991.0 && d <= 9007199254740991.0 && d == d.floor()
+}
+
+fn abs_double(d : Double) -> Double {
+  if d < 0.0 { -d } else { d }
+}
+
+// Nearest failed turn to a failure notice in `thread_id` at timestamp `at` (`station/src/feedback/notice.ts` `failedTurnOf`,
+// `station/src/store/store.ts` `FAILED_TURN_NEAR`). Uses `INDEXED BY turns_by_end` when `at`, `at - 600_000`, and `at + 5_000`
+// are safe integers; falls back to per-session ordered scan for non-integer notice timestamps; propagates all SQL errors.
+fn failed_turn_of(db : sql_db::Db, thread_id : Int64, at : Double) -> Result[Option[FailedTurnFound], String] {
+  let sess_rows = match db.all(
+    "SELECT s.key, s.connect, s.runtime, s.profile, s.model, s.ws " +
+    "FROM thread_sessions ts JOIN sessions s ON s.key=ts.session " +
+    "WHERE ts.thread=?1 ORDER BY ts.joined_at ASC, ts.rowid ASC",
+    [sql_db::int64_to_json(thread_id)],
+  ) {
+    Ok(rows) => rows
+    Err(e) => return Err(e.message)
+  }
+  if sess_rows.length() == 0 { return Ok(None) }
+  let from_d = at - 600000.0
+  let to_d = at + 5000.0
+  let bounded = is_safe_js_int(at) && is_safe_js_int(from_d) && is_safe_js_int(to_d)
+  let mut best : Option[(FailedTurnFound, Double)] = None
+  for sr in sess_rows {
+    let skey = text_column(sr, "key")
+    let sconn = text_column(sr, "connect")
+    let srt = text_column(sr, "runtime")
+    let sprof = text_column(sr, "profile")
+    let smodel = text_column(sr, "model")
+    let sws = text_column(sr, "ws")
+    let turn_rows = if bounded {
+      match db.first(
+        FAILED_TURN_NEAR_SQL,
+        [
+          base_codec::json_str(skey),
+          sql_db::int64_to_json(from_d.to_int64()),
+          sql_db::int64_to_json(to_d.to_int64()),
+          sql_db::int64_to_json(at.to_int64()),
+        ],
+      ) {
+        Ok(Some(r)) => [r]
+        Ok(None) => []
+        Err(e) => return Err(e.message)
+      }
+    } else {
+      match db.all(
+        "SELECT kind, detail, started_at, ended_at, outcome FROM turns WHERE session_key=?1 ORDER BY started_at ASC, rowid ASC",
+        [base_codec::json_str(skey)],
+      ) {
+        Ok(rows) => rows
+        Err(e) => return Err(e.message)
+      }
+    }
+    for tr in turn_rows {
+      if !bounded && text_column(tr, "outcome") != "failed" { continue }
+      let ended_d = match sql_db::row_val(tr, "ended_at") { Num(d, _) => d; _ => continue }
+      let off = at - ended_d
+      if off < -5000.0 || off > 600000.0 { continue }
+      let dist = abs_double(off)
+      let take = match best {
+        None => true
+        Some((_, best_dist)) => dist < best_dist
+      }
+      if take {
+        let started_i = match sql_db::row_val(tr, "started_at") { Num(d, _) => d.to_int64(); _ => 0L }
+        best = Some((
+          FailedTurnFound::{
+            session_key: skey,
+            connect: sconn,
+            runtime: srt,
+            profile: sprof,
+            model: smodel,
+            ws: sws,
+            has_turn: true,
+            turn_kind: text_column(tr, "kind"),
+            turn_detail: text_column(tr, "detail"),
+            turn_started: started_i,
+            turn_ended: ended_d.to_int64(),
+          },
+          dist,
+        ))
+      }
+    }
+  }
+  match best {
+    Some((found, _)) => Ok(Some(found))
+    None => {
+      let first = sess_rows[0]
+      Ok(Some(FailedTurnFound::{
+        session_key: text_column(first, "key"),
+        connect: text_column(first, "connect"),
+        runtime: text_column(first, "runtime"),
+        profile: text_column(first, "profile"),
+        model: text_column(first, "model"),
+        ws: text_column(first, "ws"),
+        has_turn: false,
+        turn_kind: "",
+        turn_detail: "",
+        turn_started: 0L,
+        turn_ended: 0L,
+      }))
+    }
+  }
 }
 
 fn is_report_path(path : String) -> Bool {
@@ -122,52 +251,7 @@ fn parse_iso_utc_ms(token : String) -> Int64 {
 }
 
 fn scrub_home_path(line : String, home : String) -> String {
-  let mut out = if home != "" && home != "/" { line.replace(home, "~") } else { line }
-  // Scrub Windows `X:\Users\<name>` / `X:/Users/<name>` / `X:\\Users\\<name>` segments first (Node `ops/telemetry.ts:31`).
-  for sep in ["\\\\", "\\", "/"] {
-    let needle = ":" + sep + "Users" + sep
-    let mut start = 0
-    while true {
-      let rest = out.slice(start, out.length())
-      let at = rest.index_of(needle)
-      if at < 0 { break }
-      let abs = start + at
-      if abs == 0 { start = abs + 1; continue }
-      let drv = out[abs - 1]
-      if !((drv >= 65 && drv <= 90) || (drv >= 97 && drv <= 122)) { start = abs + 1; continue }
-      let after = abs + needle.length()
-      let mut end = after
-      while end < out.length() {
-        let ch = out[end]
-        if ch == 92 || ch == 47 || ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 58 || ch == 39 || ch == 34 || ch == 40 || ch == 41 { break }
-        end += 1
-      }
-      if end == after { start = after; continue }
-      out = out.slice(0, abs - 1) + "~" + out.slice(end, out.length())
-      start = abs
-    }
-  }
-  // Also scrub POSIX `/Users/<name>/` and `/home/<name>/` segments (matching Node `scrubPaths`).
-  for prefix in ["/Users/", "/home/"] {
-    let mut start = 0
-    while true {
-      let rest = out.slice(start, out.length())
-      let at = rest.index_of(prefix)
-      if at < 0 { break }
-      let abs = start + at
-      let after = abs + prefix.length()
-      let mut end = after
-      while end < out.length() {
-        let ch = out[end]
-        if ch == 47 || ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 58 || ch == 39 || ch == 34 || ch == 40 || ch == 41 { break }
-        end += 1
-      }
-      if end == after { start = after; continue }
-      out = out.slice(0, abs) + "~" + out.slice(end, out.length())
-      start = abs + 1
-    }
-  }
-  out
+  host_upkeep::scrub_paths(line, home)
 }
 
 fn report_log_tail(data : String, from_ms : Int64, to_ms : Int64, names : Array[String], runtime : String, home : String) -> String {
@@ -213,11 +297,14 @@ fn report_log_tail(data : String, from_ms : Int64, to_ms : Int64, names : Array[
   out.join("\n")
 }
 
-fn NoticeReportJob::run(self : NoticeReportJob, w : World) -> Unit {
-  if host_runtime::cancelled(self.stop) {
-    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
-    return
-  }
+fn NoticeReportJob::build_report(
+  self : NoticeReportJob,
+  ver : String,
+  sw_fields : Array[(String, base_codec::Json)],
+  sw_parts : Array[String],
+  env_names : Array[String],
+  cloud : base_codec::Json,
+) -> Result[base_codec::Json, String] {
   let text = strip_warning_prefix(self.entry_text)
   let mut sess_key = ""
   let mut sess_connect = ""
@@ -230,87 +317,54 @@ fn NoticeReportJob::run(self : NoticeReportJob, w : World) -> Unit {
   let mut turn_started = 0L
   let mut turn_ended = 0L
   let rt_sessions : Array[String] = []
-  match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=2000) {
-    Ok(db) => {
-      let from = self.entry_at - 600000L
-      let to = self.entry_at + 5000L
-      let best = db.first(
-        "SELECT s.key, s.connect, s.runtime, s.profile, s.model, s.ws, t.kind, t.detail, t.started_at, t.ended_at, ABS(?2 - t.ended_at) AS off " +
-        "FROM thread_sessions ts JOIN sessions s ON s.key=ts.session " +
-        "JOIN turns t ON t.session_key=s.key " +
-        "WHERE ts.thread=?1 AND t.outcome='failed' AND t.ended_at IS NOT NULL AND t.ended_at>=?3 AND t.ended_at<=?4 " +
-        "ORDER BY off ASC LIMIT 1",
-        [sql_db::int64_to_json(self.thread_id), sql_db::int64_to_json(self.entry_at), sql_db::int64_to_json(from), sql_db::int64_to_json(to)],
-      )
-      match best {
-        Ok(Some(r)) => {
-          sess_key = text_column(r, "key")
-          sess_connect = text_column(r, "connect")
-          sess_runtime = text_column(r, "runtime")
-          sess_profile = text_column(r, "profile")
-          sess_model = text_column(r, "model")
-          sess_ws = text_column(r, "ws")
-          turn_kind = text_column(r, "kind")
-          turn_detail = text_column(r, "detail")
-          turn_started = match sql_db::row_val(r, "started_at") { Num(d, _) => d.to_int64(); _ => 0L }
-          turn_ended = match sql_db::row_val(r, "ended_at") { Num(d, _) => d.to_int64(); _ => 0L }
-        }
-        _ => match db.first(
-          "SELECT s.key, s.connect, s.runtime, s.profile, s.model, s.ws FROM thread_sessions ts JOIN sessions s ON s.key=ts.session WHERE ts.thread=?1 LIMIT 1",
-          [sql_db::int64_to_json(self.thread_id)],
-        ) {
-          Ok(Some(r)) => {
-            sess_key = text_column(r, "key")
-            sess_connect = text_column(r, "connect")
-            sess_runtime = text_column(r, "runtime")
-            sess_profile = text_column(r, "profile")
-            sess_model = text_column(r, "model")
-            sess_ws = text_column(r, "ws")
-          }
-          _ => ()
-        }
-      }
-      if sess_key != "" {
-        match db.all("SELECT id FROM runtime_sessions WHERE session_key=?1", [base_codec::json_str(sess_key)]) {
-          Ok(rows) => { for r in rows { let id = text_column(r, "id"); if id != "" { rt_sessions.push(id) } } }
-          Err(_) => ()
-        }
-      }
-      db.close()
-    }
-    Err(_) => ()
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
   }
+  let found_res = failed_turn_of(db, self.thread_id, self.entry_at_num)
+  let found = match found_res {
+    Ok(f) => f
+    Err(e) => {
+      db.close()
+      return Err(e)
+    }
+  }
+  match found {
+    Some(f) => {
+      sess_key = f.session_key
+      sess_connect = f.connect
+      sess_runtime = f.runtime
+      sess_profile = f.profile
+      sess_model = f.model
+      sess_ws = f.ws
+      if f.has_turn {
+        turn_kind = f.turn_kind
+        turn_detail = f.turn_detail
+        turn_started = f.turn_started
+        turn_ended = f.turn_ended
+      }
+    }
+    None => ()
+  }
+  if sess_key != "" {
+    match db.all("SELECT id FROM runtime_sessions WHERE session_key=?1", [base_codec::json_str(sess_key)]) {
+      Ok(rows) => { for r in rows { let id = text_column(r, "id"); if id != "" { rt_sessions.push(id) } } }
+      Err(e) => {
+        db.close()
+        return Err(e.message)
+      }
+    }
+  }
+  db.close()
   let said_text = if turn_detail != "" { turn_detail } else { text }
   let raw_title = first_nonempty_line(said_text)
   let title = if raw_title == "" { "failure notice" } else { first_chars(raw_title, 200) }
   let key_seed = "notice\n" + sess_key + "\n" + self.thread_id.to_string() + "\n" + self.entry_n.to_string()
   let report_key = crypto::sha256_hex(key_seed.to_bytes()).slice(0, 32)
-  let ver = current_station_version(w, self.data)
-  let sw_fields : Array[(String, base_codec::Json)] = []
-  let sw_parts : Array[String] = []
-  match self.updates {
-    Some(u) => {
-      match u.view(w, self.data, "en") {
-        Arr(vs) => {
-          for v in vs {
-            let vid = field(v, "id")
-            let vver = field(v, "version")
-            if vid != "" && vver != "" && prop(v, "installed") is Bool(true) {
-              sw_fields.push((vid, base_codec::json_str(vver)))
-              sw_parts.push(vid + " " + vver)
-            }
-          }
-        }
-        _ => ()
-      }
-    }
-    None => ()
-  }
   if sw_fields.length() == 0 {
     sw_fields.push(("station", base_codec::json_str(ver)))
     sw_parts.push("station " + ver)
   }
-  let env_names = report_env_names(w, self.data)
   let env_json : Array[base_codec::Json] = []
   for en in env_names { env_json.push(base_codec::json_str(en)) }
   let body_lines : Array[String] = [
@@ -334,7 +388,6 @@ fn NoticeReportJob::run(self : NoticeReportJob, w : World) -> Unit {
   }
   body_lines.push("**Versions**: " + sw_parts.join(", "))
   body_lines.push("**Variables set for agents** (names only): " + (if env_names.length() > 0 { env_names.join(", ") } else { "none" }))
-  let cloud = match disk_json(w, self.data + "/mesh/cloud.json") { Ok(c) => c; Err(_) => base_codec::json_null() }
   let eff_ws = if sess_ws != "" { sess_ws } else { field(cloud, "workspace") }
   let ctx_fields : Array[(String, base_codec::Json)] = [
     ("notice", base_codec::json_obj([("thread", sql_db::int64_to_json(self.thread_id)), ("n", sql_db::int64_to_json(self.entry_n))])),
@@ -368,14 +421,53 @@ fn NoticeReportJob::run(self : NoticeReportJob, w : World) -> Unit {
   ]
   if sess_ws != "" { out_fields.push(("workspace", base_codec::json_str(sess_ws))) }
   if sess_key != "" {
-    let log_names : Array[String] = [sess_key, "profile=" + sess_profile]
+    let log_names : Array[String] = [sess_key]
+    if sess_profile != "" { log_names.push("profile=" + sess_profile) }
     for rs in rt_sessions { log_names.push(rs) }
     let log_from = (if turn_started > 0L { turn_started } else { self.entry_at - REPORT_NO_TURN_MS }) - REPORT_BEFORE_MS
     let log_to = self.entry_at + REPORT_AFTER_MS
     let logs = report_log_tail(self.data, log_from, log_to, log_names, sess_runtime, station_sys::homedir())
     if logs != "" { out_fields.push(("logs", base_codec::json_str(logs))) }
   }
-  match signed_cloud_post(w, self.stop, self.data, "/v1/feedback", "stillfail-station-feedback-v1", base_codec::json_obj(out_fields)) {
+  Ok(base_codec::json_obj(out_fields))
+}
+
+fn NoticeReportJob::run(self : NoticeReportJob, w : World) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  let ver = current_station_version(w, self.data)
+  let sw_fields : Array[(String, base_codec::Json)] = []
+  let sw_parts : Array[String] = []
+  match self.updates {
+    Some(u) => {
+      match u.view(w, self.data, "en") {
+        Arr(vs) => {
+          for v in vs {
+            let vid = field(v, "id")
+            let vver = field(v, "version")
+            if vid != "" && vver != "" && prop(v, "installed") is Bool(true) {
+              sw_fields.push((vid, base_codec::json_str(vver)))
+              sw_parts.push(vid + " " + vver)
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  let env_names = report_env_names(w, self.data)
+  let cloud = match disk_json(w, self.data + "/mesh/cloud.json") { Ok(c) => c; Err(_) => base_codec::json_null() }
+  let report_json = match self.build_report(ver, sw_fields, sw_parts, env_names, cloud) {
+    Ok(j) => j
+    Err(e) => {
+      self.ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+      return
+    }
+  }
+  match signed_cloud_post(w, self.stop, self.data, "/v1/feedback", "stillfail-station-feedback-v1", report_json) {
     Err(e) => {
       let msg = self.lang.tr("station.feedback.notSent", [("error", e)])
       self.ask.answer(502, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(msg))])))
@@ -397,20 +489,20 @@ fn NoticeReportJob::run(self : NoticeReportJob, w : World) -> Unit {
 }
 
 fn member_thread_report(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, raw_id : String, updates : Option[host_upkeep::UpdatesDoor] = None) -> Option[host_http::Reply] {
-  if !reader_serve::digits(raw_id) { return Some(said(404, "unknown thread " + raw_id)) }
-  let tid = match sql_db::parse_int64_strict(raw_id) { Some(n) => n; None => return Some(said(404, "unknown thread " + raw_id)) }
+  if !reader_serve::digits(raw_id) { return Some(coded(404, "unknown thread " + raw_id, "station.refused.chat.gone")) }
+  let tid = match sql_db::parse_int64_strict(raw_id) { Some(n) => n; None => return Some(coded(404, "unknown thread " + raw_id, "station.refused.chat.gone")) }
   let thread = match db.first("SELECT id, channel, thread_ts FROM threads WHERE id=?1", [sql_db::int64_to_json(tid)]) {
     Ok(Some(r)) => r
-    Ok(None) => return Some(said(404, "unknown thread " + raw_id))
+    Ok(None) => return Some(coded(404, "unknown thread " + raw_id, "station.refused.chat.gone"))
     Err(e) => return Some(said(500, e.message))
   }
   let words = member_words(w, owner.data, ask.headers)
   let body = if ask.body == "" { base_codec::json_obj([]) } else {
-    match base_codec::json_parse(ask.body) { Ok(j) => j; Err(_) => return Some(said(400, "invalid JSON")) }
+    match base_codec::json_parse(ask.body) { Ok(j) => j; Err(_) => return Some(generic(400, "invalid JSON")) }
   }
   let n = match prop(body, "n") {
     Num(d, _) if d >= 1.0 && d <= 9007199254740991.0 && d.to_int64().to_double() == d => d.to_int64()
-    _ => return Some(said(400, words.tr("station.admin.badN", [])))
+    _ => return Some(said_coded(words, 400, "station.admin.badN"))
   }
   let entry = match db.first("SELECT n, at, author_kind, text FROM entries WHERE thread=?1 AND n=?2 LIMIT 1", [sql_db::int64_to_json(tid), sql_db::int64_to_json(n)]) {
     Ok(Some(r)) => r
@@ -421,7 +513,8 @@ fn member_thread_report(w : World, db : sql_db::Db, owner : TurnOwner, pool : Wa
   if text_column(entry, "author_kind") != "station" || !etext.starts_with("⚠️") {
     return Some(said(404, words.tr("station.feedback.notAFailure", [])))
   }
-  let eat = match sql_db::row_val(entry, "at") { Num(d, _) => d.to_int64(); _ => 0L }
+  let eat_num = match sql_db::row_val(entry, "at") { Num(d, _) => d; _ => 0.0 }
+  let eat = eat_num.to_int64()
   let job = NoticeReportJob::{
     stop: owner.stop,
     data: owner.data,
@@ -430,6 +523,7 @@ fn member_thread_report(w : World, db : sql_db::Db, owner : TurnOwner, pool : Wa
     thread_ts: text_column(thread, "thread_ts"),
     entry_n: n,
     entry_at: eat,
+    entry_at_num: eat_num,
     entry_text: etext,
     viewer: ask.viewer,
     lang: words,

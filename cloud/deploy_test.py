@@ -76,4 +76,29 @@ class WebJsonAccount(unittest.TestCase):
         sleep.assert_not_called()
 
 
+
+class StatusPage(unittest.TestCase):
+    # monoid.build/status is still.fail's page made monoid's: its mark, its name in its words, the API it asks.
+    def test_another_cloud_has_its_own_status_page(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(deploy, 'REPO', Path(root)):
+            out = deploy.status_site('monoid')
+            page = (out / 'status.html').read_text()
+        self.assertEqual(out, Path(root) / 'dist' / 'cloud-status')
+        self.assertIn('<a class="brand" href="/">monoid</a>', page)
+        self.assertIn('https://app.monoid.build/v1/status', page)
+        self.assertIn('<title>状态 · monoid</title>', page)
+        self.assertIn('"Status · monoid"', page)
+        self.assertIn('连不上 monoid cloud', page)
+        self.assertNotIn('app.still.fail', page)
+        self.assertNotRegex(page, r'(?<![\w.-])still\.fail(?![\w-])|still<i>')
+
+    def test_still_fail_deploys_its_page_as_it_is(self):
+        self.assertEqual(deploy.status_site(''), Path(deploy.__file__).resolve().parent / 'status')
+
+    def test_monoid_cloud_allows_pool_oauth_callback_origin(self):
+        template = deploy.read_template('wrangler.jsonc')
+        self.assertNotIn('OAUTH_EXTRA_ORIGINS', template.get('vars', {}))
+        monoid_cfg = deploy.for_cloud(json.loads(json.dumps(template)), 'monoid')
+        self.assertEqual(monoid_cfg['vars'].get('OAUTH_EXTRA_ORIGINS'), 'https://pool.monoid.build')
+
 if __name__ == '__main__': unittest.main()

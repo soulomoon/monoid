@@ -1,0 +1,254 @@
+// Production parity tests for station/test/bus.test.ts:
+// - Exact method vs prefix (`share.`) vs fallback (`""`) sink routing in `select_sink`/`dispatch_peer_request`
+// - Outside admission refusal before outside handler registration (`outside_admits(..., served=false)`)
+// - Waiting for peer reply until answered vs timeout (`wait_peer_reply`)
+
+import "base_codec"
+import "host_runtime"
+import "station_cloud"
+import "station_sys"
+
+fn bus_sink(methods : Array[String], q : PeerQueue) -> Sink {
+  Sink::{
+    methods: methods,
+    spooled: [],
+    spool_dir: "",
+    gate: None,
+    describe: base_codec::json_obj([]),
+    queue: q,
+    wake: 0L,
+  }
+}
+
+test "parity(bus): exact method beats prefix beats fallback, and outside refuses before registration" {
+  let inbox = PlaneInbox::new()
+  let q_search = PeerQueue::new()
+  let q_share = PeerQueue::new()
+  let q_other = PeerQueue::new()
+  let sinks = [
+    bus_sink(["search.query"], q_search),
+    bus_sink(["share."], q_share),
+    bus_sink([""], q_other),
+  ]
+
+  let r1 = PeerRequest::local("w", "p", "{\"method\":\"search.query\",\"query\":\"q\"}", inbox)
+  debug_assert(dispatch_peer_request(sinks, "search.query", move r1) is DispatchPeer::Queued, "search.query queued")
+  match q_search.try_take() {
+    Some(got) => debug_assert(got.peer == "p" && got.workspace == "w" && got.method() == "search.query", "exact match routed to search sink")
+    None => panic("expected search.query in q_search")
+  }
+
+  let r2 = PeerRequest::local("w", "p", "{\"method\":\"share.list\"}", inbox)
+  debug_assert(dispatch_peer_request(sinks, "share.list", move r2) is DispatchPeer::Queued, "share.list queued")
+  match q_share.try_take() {
+    Some(got) => debug_assert(got.method() == "share.list", "prefix match routed to share sink")
+    None => panic("expected share.list in q_share")
+  }
+
+  let r3 = PeerRequest::local("w", "p", "{\"method\":\"task.start\"}", inbox)
+  debug_assert(dispatch_peer_request(sinks, "task.start", move r3) is DispatchPeer::Queued, "task.start queued")
+  match q_other.try_take() {
+    Some(got) => debug_assert(got.method() == "task.start", "fallback routed to otherwise sink")
+    None => panic("expected task.start in q_other")
+  }
+
+  // Without fallback sink, unregistered method is Unsupported.
+  let narrow = [bus_sink(["search.query"], q_search), bus_sink(["share."], q_share)]
+  let r4 = PeerRequest::local("w", "p", "{\"method\":\"task.start\"}", inbox)
+  debug_assert(dispatch_peer_request(narrow, "task.start", move r4) is DispatchPeer::Unsupported, "unregistered method refused without fallback")
+
+  // Outside requests are refused when served == false (no outside handler registered yet).
+  let fs = MemFs::{ files: Map::new() }
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  debug_assert(!outside_admits(store, "self", false, "w", "p", "xshare.read", false, 100L), "outside must refuse before handler registration")
+}
+
+test "parity(bus): ask waits for transport answer and times out cleanly when transport is absent" {
+  let stop = host_runtime::CancelToken::new()
+  let q = ReplyQueue::new(1)
+  let reply = Reply::{ queue: q, token: 7L, wake: 0L }
+  let expected = PeerAnswer::of(base_codec::json_obj([("station", base_codec::json_str("st")), ("workspace", base_codec::json_str("w")), ("method", base_codec::json_str("describe"))]), None)
+  reply.tell(Ok(expected))
+  match wait_peer_reply(stop, q, 200L) {
+    Ok(ans) => {
+      let j = ans.json()
+      debug_assert(station_common::json_str_field(j, "station") == Some("st"), "station echoed")
+      debug_assert(station_common::json_str_field(j, "workspace") == Some("w"), "workspace echoed")
+      debug_assert(station_common::json_str_field(j, "method") == Some("describe"), "method echoed")
+    }
+    Err(e) => panic("expected queued reply, got: " + e)
+  }
+
+  // Without transport/answer, wait_peer_reply times out cleanly.
+  let empty_q = ReplyQueue::new(1)
+  match wait_peer_reply(stop, empty_q, 15L) {
+    Err(e) => debug_assert(e.contains("timed out"), "timeout error expected, got: " + e)
+    Ok(_) => panic("expected timeout when no transport answers")
+  }
+}
+
+fn bus_ck(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+test "parity(bus): plugin.* is routed to the plugins' sink alone and never let in from a rig or as a rig's notice" {
+  let inbox = PlaneInbox::new()
+  let q_plugins = PeerQueue::new()
+  let q_share = PeerQueue::new()
+  let q_other = PeerQueue::new()
+  let sinks = [bus_sink(["plugin."], q_plugins), bus_sink(["share."], q_share), bus_sink([""], q_other)]
+  for m in ["plugin.registry.head", "plugin.registry.get", "plugin.registry.offer", "plugin.blob.get"] {
+    let r = PeerRequest::local("w", "p", "{\"method\":\"" + m + "\"}", inbox)
+    bus_ck(dispatch_peer_request(sinks, m, move r) is DispatchPeer::Queued, m + " queued")
+    match q_plugins.try_take() {
+      Some(got) => bus_ck(got.method() == m && !got.allow_rig && !got.outside && !got.bootstrap_peer, m + " to the plugins' sink as a full station's")
+      None => panic("expected " + m + " in the plugins' sink")
+    }
+    bus_ck(q_other.try_take().is_none() && q_share.try_take().is_none(), m + " reached no other sink")
+    bus_ck(!is_rig_allowed_rpc_method(m), m + " is not a rig's method")
+    bus_ck(!is_rig_outbound_notify(m), m + " is not a rig's notice")
+    bus_ck(!bootstrap_person_method(m), m + " is not a bootstrap's")
+  }
+  // without the plugins' sink a plugin request is unsupported, never another part's
+  let narrow = [bus_sink(["share."], q_share)]
+  let r = PeerRequest::local("w", "p", "{\"method\":\"plugin.blob.get\"}", inbox)
+  bus_ck(dispatch_peer_request(narrow, "plugin.blob.get", move r) is DispatchPeer::Unsupported, "unsupported without the plugins")
+}
+
+test "parity(bus): plugin.* keeps the stations level by itself: it takes the syncs' own exchanges, never a person's" {
+  for m in ["plugin.registry.head", "plugin.registry.get", "plugin.registry.offer", "plugin.blob.get"] {
+    bus_ck(background_peer_method(m) && !priority_peer_method(m), m + " is a sync's")
+  }
+  bus_ck(!background_peer_method("login.call"), "a person's request is not")
+}
+
+fn bus_count_connects(p : Plane, peer : String, method : String) -> Int {
+  let mut n = 0
+  for id in p.net.active.keys() {
+    match p.net.active.get(id) {
+      Some(q) if q.peer == peer && q.method == method && (q.stage is Step::Connect) => n = n + 1
+      _ => ()
+    }
+  }
+  for k in p.net.pool.dialing.keys() {
+    match p.net.pool.dialing.get(k) {
+      Some(dial) => {
+        for i in 0..<dial.waiters.length() {
+          let q = dial.waiters[i]
+          if i == 0 && dial.call_id != 0L && p.net.active.contains(dial.call_id) { continue }
+          if q.peer == peer && q.method == method && (q.stage is Step::Connect) { n = n + 1 }
+        }
+      }
+      None => ()
+    }
+  }
+  n
+}
+
+test "parity(bus): ask before transport attach waits for attach and times out with not ready" {
+  let peer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let root = spool_scratch("bus-preattach")
+  let p = stream_test_plane(root, peer, true)
+  p.net.bus.wait_ms = 50L
+
+  let q = ReplyQueue::new(1)
+  let reply = Reply::{ queue: q, token: 1L, wake: 0L }
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("describe")),
+    ("workspace", base_codec::json_str("w1")),
+  ])
+  let secs = 1800000000L
+  p.ask(Some("w1"), peer, req, None, None, reply, 1000L, secs)
+  bus_ck(p.net.endpoint < 0L, "detached before bind")
+  bus_ck(p.net.bus.pending.length() == 1, "ask queued while detached")
+  bus_ck(bus_count_connects(p, peer, "describe") == 0, "no dial before attach")
+  match q.try_recv() {
+    Err(_) => ()
+    Ok(_) => panic("pre-attach ask must wait instead of failing immediately")
+  }
+
+  // Bind completes -> attaches endpoint 11 and flushes queued ask.
+  p.mesh_tick_bind(BindEnv::of(None, None, None, None), 1000L, secs)
+  let b1 = p.net.binding
+  bus_ck(b1 != 0L, "bind issued")
+  bus_ck(
+    p.peer_completed(
+      host_shim::ShellDone::{ id: b1, error: "", json: "{\"id\":11,\"sockets\":[]}", bytes: None },
+      1010L,
+      secs,
+    ),
+    "bind completion handled",
+  )
+  bus_ck(p.net.endpoint == 11L && p.inbox.on_mesh(), "attached to endpoint 11")
+  bus_ck(p.net.bus.pending.length() == 0, "queued ask flushed on attach")
+  bus_ck(bus_count_connects(p, peer, "describe") == 1, "queued ask dialed over endpoint 11")
+
+  // Unattached bus times out queued ask with "not ready" once wait_ms elapses.
+  let p2 = stream_test_plane(spool_scratch("bus-timeout"), peer, true)
+  p2.net.bus.wait_ms = 50L
+  let q2 = ReplyQueue::new(1)
+  p2.ask(Some("w1"), peer, req, None, None, Reply::{ queue: q2, token: 2L, wake: 0L }, 1000L, secs)
+  p2.waiting_tick(1049L)
+  bus_ck(p2.net.bus.pending.length() == 1, "still waiting before deadline")
+  p2.waiting_tick(1050L)
+  bus_ck(p2.net.bus.pending.length() == 0, "expired at deadline")
+  match q2.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Err(e) => bus_ck(e.contains("not ready"), "expected not ready error, got: " + e)
+      Ok(_) => panic("expected timeout error")
+    }
+    _ => panic("expected reply after deadline")
+  }
+}
+
+test "parity(bus): detach releases only its own transport identity and re-queues asks" {
+  let peer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let p = stream_test_plane(spool_scratch("bus-detach"), peer, true)
+  p.net.bus.wait_ms = 50L
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("describe")),
+    ("workspace", base_codec::json_str("w1")),
+  ])
+  let secs = 1800000000L
+
+  // Attach first transport (handle 11).
+  p.attach_transport(11L, 1000L, secs)
+  bus_ck(p.net.endpoint == 11L && p.inbox.on_mesh(), "first transport attached")
+
+  // Detach first transport -> off the mesh.
+  bus_ck(p.detach_transport(11L), "detach own transport succeeds")
+  bus_ck(p.net.endpoint == -1L && !p.inbox.on_mesh(), "off the mesh after detach")
+
+  // Ask while detached -> queued until second transport (handle 22) attaches.
+  let q1 = ReplyQueue::new(1)
+  p.ask(Some("w1"), peer, req, None, None, Reply::{ queue: q1, token: 10L, wake: 0L }, 2000L, secs)
+  bus_ck(p.net.bus.pending.length() == 1 && bus_count_connects(p, peer, "describe") == 0, "queued while detached")
+
+  p.attach_transport(22L, 2010L, secs)
+  bus_ck(p.net.endpoint == 22L && p.inbox.on_mesh(), "second transport attached")
+  bus_ck(p.net.bus.pending.length() == 0 && bus_count_connects(p, peer, "describe") == 1, "queued ask went via second transport")
+
+  // Late detach of first transport (11) must NOT remove second transport (22).
+  bus_ck(!p.detach_transport(11L), "stale detach of first transport ignored")
+  bus_ck(p.net.endpoint == 22L && p.inbox.on_mesh(), "second transport remains attached")
+
+  let q2 = ReplyQueue::new(1)
+  p.ask(Some("w1"), peer, req, None, None, Reply::{ queue: q2, token: 11L, wake: 0L }, 2020L, secs)
+  bus_ck(bus_count_connects(p, peer, "describe") == 2, "subsequent ask still uses second transport")
+
+  // Detach second transport (22) -> subsequent ask waits and times out with "not ready".
+  bus_ck(p.detach_transport(22L), "detach second transport succeeds")
+  bus_ck(p.net.endpoint == -1L && !p.inbox.on_mesh(), "detached after second transport gone")
+  let q3 = ReplyQueue::new(1)
+  p.ask(Some("w1"), peer, req, None, None, Reply::{ queue: q3, token: 12L, wake: 0L }, 3000L, secs)
+  p.waiting_tick(3050L)
+  match q3.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Err(e) => bus_ck(e.contains("not ready"), "expected not ready after detach, got: " + e)
+      Ok(_) => panic("expected timeout error after detach")
+    }
+    _ => panic("expected timeout reply after detach")
+  }
+}

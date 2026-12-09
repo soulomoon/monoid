@@ -1,0 +1,140 @@
+// Parity tests for `station/test/multi-workspace.test.ts` (CLI enroll/join/--stay, stays_in,
+// pre-multi-workspace 404 refusal, idempotent re-join, and state-frame removal of joined workspace).
+
+import "base_codec"
+import "station_cloud"
+import "station_ops"
+
+test "parity(multi-workspace): enroll, --stay join/enroll routing, stays_in, idempotent rejoin, and state-frame removal" {
+  let mem = MemFs::new()
+  let asked : Array[String] = []
+  let mut allow_join = true
+  let http_fn = fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+    asked.push(req.url)
+    if req.url.ends_with("/v1/stations/enroll") {
+      return Ok(CliHttpResponse::{
+        status: 200,
+        body: "{\"workspace\":\"ws1\",\"workspace_name\":\"Team\",\"name\":\"studio\",\"relay_urls\":[]}".to_bytes(),
+        headers: [],
+      })
+    }
+    if req.url.ends_with("/v1/stations/join") {
+      if !allow_join {
+        return Ok(CliHttpResponse::{ status: 404, body: "not found".to_bytes(), headers: [] })
+      }
+      return Ok(CliHttpResponse::{
+        status: 200,
+        body: "{\"workspace\":\"w2\",\"workspace_name\":\"Team w2\",\"name\":\"studio\"}".to_bytes(),
+        headers: [],
+      })
+    }
+    Err("unexpected url: " + req.url)
+  }
+  let now = 1_790_000_000_000L
+  let ports = make_test_ports(mem, http_fn, fn() -> Int64 { now })
+  let i18n = station_ops::I18nState::new()
+  let env : Map[String, String] = Map::new()
+  let data = "/tmp/mw-cli-1"
+
+  // 1) Empty directory: stays_in is false; enroll --stay enrolls into ws1.
+  if stays_in(data, ports) { panic("empty dir must not stay in") }
+  let r1 = run_enroll_command(["enroll", "https://cloud.test", "tok-1", "--stay"], data, env, i18n, false, ports)
+  if r1.exit_code != 0 { panic("initial enroll failed: " + r1.stderr) }
+  if !stays_in(data, ports) { panic("enrolled station must report stays_in=true") }
+
+  // 2) Already enrolled: --stay routes to /v1/stations/join, preserving home ws1 and adding joined w2.
+  asked.clear()
+  let r2 = run_enroll_command(["enroll", "https://cloud.test", "join-w2", "--stay"], data, env, i18n, false, ports)
+  if r2.exit_code != 0 { panic("join via --stay failed: " + r2.stderr) }
+  let mut saw_join = false
+  let mut saw_enroll = false
+  for u in asked {
+    if u.ends_with("/v1/stations/join") { saw_join = true }
+    if u.ends_with("/v1/stations/enroll") { saw_enroll = true }
+  }
+  if !saw_join || saw_enroll { panic("--stay on enrolled station must call /v1/stations/join only") }
+
+  let store = station_cloud::CloudStore::open(data, ports.cloud_fs)
+  let ms = store.memberships(now.to_double() / 1000.0)
+  if ms.length() != 2 || ms[0].workspace != "ws1" || !ms[0].home || ms[1].workspace != "w2" || ms[1].home {
+    panic("expected memberships [ws1(home), w2(joined)]")
+  }
+  if store.home() != Some("ws1") { panic("home workspace must remain ws1") }
+
+  // 3) Joining w2 again is idempotent (still 1 joined entry).
+  let r3 = run_enroll_command(["enroll", "https://cloud.test", "join-w2", "--join"], data, env, i18n, false, ports)
+  if r3.exit_code != 0 { panic("idempotent rejoin failed: " + r3.stderr) }
+  let _ = store.reload()
+  if store.memberships(now.to_double() / 1000.0).length() != 2 {
+    panic("rejoining w2 must not duplicate membership")
+  }
+
+  // 4) Control plane state frame removing w2 (`joined: []`) drops joined while keeping home ws1 (removed == false).
+  let st_frame = match base_codec::json_parse("{\"type\":\"state\",\"workspace\":\"ws1\",\"workspace_name\":\"Team\",\"name\":\"studio\",\"peers\":[],\"joined\":[]}") {
+    Ok(j) => j
+    Err(e) => panic(e)
+  }
+  let _ = station_cloud::apply_frame(store, st_frame, now / 1000L)
+  if store.memberships(now.to_double() / 1000.0).length() != 1 {
+    panic("expected only home ws1 after plane dropped joined")
+  }
+  if store.removed() { panic("dropping joined workspace must not mark home station removed") }
+  let state_file = station_cloud::state_path(data)
+  let after_drop = match (ports.cloud_fs.read_text)(state_file) {
+    Ok(Some(raw)) => raw
+    _ => panic("missing cloud.json after drop")
+  }
+  match base_codec::json_parse(after_drop) {
+    Ok(j) => match base_codec::json_get(j, "joined") {
+      None => ()
+      Some(base_codec::Json::Arr(xs)) if xs.length() == 0 => ()
+      _ => panic("joined should be absent or empty in cloud.json after removal: " + after_drop)
+    }
+    Err(e) => panic(e)
+  }
+
+  // 5) Control plane from before multi-workspace (404 on /v1/stations/join) refuses cleanly without modifying cloud.json or calling /v1/stations/enroll.
+  allow_join = false
+  asked.clear()
+  let before_raw = after_drop
+  let r4 = run_enroll_command(["enroll", "https://cloud.test", "join-w3", "--stay"], data, env, i18n, false, ports)
+  if r4.exit_code == 0 || !r4.stderr.contains("cannot add a station to more than one workspace yet; nothing changed") {
+    panic("expected 404 multi-workspace refusal, got code=" + r4.exit_code.to_string() + " err=" + r4.stderr)
+  }
+  let after_raw = match (ports.cloud_fs.read_text)(state_file) { Ok(Some(s)) => s; _ => panic("missing cloud.json") }
+  if after_raw != before_raw { panic("404 join must not modify cloud.json") }
+  for u in asked {
+    if u.ends_with("/v1/stations/enroll") { panic("404 join must never fall back to /v1/stations/enroll") }
+  }
+
+  // 6) Station marked removed_at: stays_in returns false so --stay enrolls fresh.
+  let removed_json = match base_codec::json_parse(before_raw) {
+    Ok(base_codec::Json::Obj(fs)) => {
+      let next = fs.copy()
+      base_codec::json_obj_set(next, "removed_at", base_codec::json_int64(1_790_000_000L))
+      base_codec::json_stringify(base_codec::json_obj(next))
+    }
+    _ => panic("parse cloud.json")
+  }
+  let _ = (ports.cloud_fs.write_private_text)(state_file, removed_json)
+  if stays_in(data, ports) { panic("removed station must report stays_in=false") }
+
+  // 7) Non-ENOENT cloud.json read error fails closed on --stay / --join BEFORE making any HTTP request.
+  asked.clear()
+  let bad_fs = station_cloud::CloudFs::{
+    ..ports.cloud_fs,
+    read_text: fn(_path : String) -> Result[Option[String], String] { Err("permission denied reading cloud.json") },
+  }
+  let bad_ports = CliPorts::{ ..ports, cloud_fs: bad_fs }
+  let r_stay_err = run_enroll_command(["enroll", "https://cloud.test", "tok-bad", "--stay"], data, env, i18n, false, bad_ports)
+  if r_stay_err.exit_code == 0 || !r_stay_err.stderr.contains("permission denied") {
+    panic("expected fail-closed non-ENOENT error on --stay, got code=" + r_stay_err.exit_code.to_string() + " err=" + r_stay_err.stderr)
+  }
+  if asked.length() != 0 {
+    panic("non-ENOENT cloud.json read error must make 0 HTTP calls, got " + asked.length().to_string())
+  }
+  let r_join_err = run_enroll_command(["enroll", "https://cloud.test", "tok-bad", "--join"], data, env, i18n, false, bad_ports)
+  if r_join_err.exit_code == 0 || asked.length() != 0 {
+    panic("expected fail-closed non-ENOENT error on --join with 0 HTTP calls")
+  }
+}

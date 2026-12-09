@@ -24,7 +24,10 @@ import {
 } from "./collection.ts";
 import type { SharedSidecar } from "../chat-row.ts";
 import { KEPT } from "./kept.ts";
-import { type SchemaSnapshot, ensureMoved, ensureSharedSidecar } from "./schema.ts";
+import { type SchemaSnapshot, ensureMoved, ensureSharedSidecar, ensureSyncTag } from "./schema.ts";
+import type { SyncTagRecord } from "./docs.ts";
+
+export type SharedSyncTags = { shared?: SyncTagRecord | null; marks?: SyncTagRecord | null };
 
 /// Per-station identity, language, mark-capability, and verified build no-route metadata paired with `shared_sidecar`.
 export type SharedMeta = { me: string; selves: string[]; lang: string; hiddenKnown: boolean; mutedKnown: boolean; noRouteBuild: string | null };
@@ -83,6 +86,7 @@ export class ChatsStore {
   openSharedSidecar(snapshot?: SchemaSnapshot): void {
     try {
       ensureSharedSidecar(this.#env.sql, snapshot);
+      ensureSyncTag(this.#env.sql, snapshot);
       this.#sharedSidecarMade = true;
     } catch {
       // No room to make it: shared chats fall back to whole reads.
@@ -99,6 +103,7 @@ export class ChatsStore {
       this.#env.run("DELETE FROM shared_sidecar WHERE station = ?", [station]);
       this.#env.run("DELETE FROM shared_meta WHERE station = ?", [station]);
       this.#env.run("DELETE FROM shared_mark WHERE station = ?", [station]);
+      this.#env.run("DELETE FROM sync_tag WHERE station = ?", [station]);
     }
   }
 
@@ -258,11 +263,234 @@ export class ChatsStore {
     });
   }
 
+  /// Applies one page of a station's paginated archive (`GET /chats?archived=1&page=…`) incrementally in O(page_size)
+  /// instead of rescanning and reserialising every archived row on every page. Returns the last `ord` assigned on this
+  /// page (to pass as `prevOrd` to the next page).
+  mergeArchivedPage(
+    station: string,
+    pageRows: J[],
+    opts: {
+      seen: ReadonlySet<string>;
+      prevOrd: number | null;
+      upperBound: number | null;
+      lowerBound: number | null;
+      clearBefore: boolean;
+      done: boolean;
+      confirmed: number | null;
+    },
+  ): number | null {
+    let lastOrd = opts.prevOrd;
+    this.#env.write(() => {
+      const a = 1;
+      const list = "archived" as const;
+      let changed = false;
+      if (opts.clearBefore) {
+        for (const r of this.#env.sql.all("SELECT id, ord, json, unread FROM chat WHERE station = ? AND archived = 1 ORDER BY ord", [station])) {
+          changed = true;
+          const id = String(r[0]);
+          this.#deleteChatRow(station, a, id, this.#chatRow(station, a, id, r[2], r[3]), r[1] as number);
+        }
+      }
+      const items: [string, J][] = [];
+      const pageSeen = new Set<string>();
+      glanced.chatRowsWalked += pageRows.length;
+      for (const row of pageRows) {
+        const id = idText(get(row, "id"));
+        if (id === null || pageSeen.has(id) || this.#movedAway(station, row)) continue;
+        pageSeen.add(id);
+        items.push([id, row]);
+      }
+      const stored = new Map<string, SqlRow>();
+      if (items.length > 0) {
+        const ids = items.map(([id]) => id);
+        for (const r of this.#env.sql.all(
+          "SELECT c.id, c.ord, c.json, c.unread FROM json_each(?) AS k CROSS JOIN chat AS c WHERE c.station = ? AND c.archived = 1 AND c.id = k.value",
+          [JSON.stringify(ids), station],
+        )) {
+          stored.set(String(r[0]), r);
+        }
+      }
+      let at: number[] = [];
+      if (items.length > 0) {
+        const existingOrds = items.map(([id]) => {
+          const r = stored.get(id);
+          if (r === undefined) return null;
+          const o = r[1] as number;
+          return opts.prevOrd !== null && o <= opts.prevOrd ? null : o;
+        });
+        const findNextTail = (after: number): number | null => {
+          for (const r of this.#env.sql.all(
+            "SELECT id, ord FROM chat WHERE station = ? AND archived = 1 AND ord > ? ORDER BY ord LIMIT ?",
+            [station, after, pageSeen.size + 1],
+          )) {
+            if (!pageSeen.has(String(r[0]))) {
+              const o = r[1] as number;
+              return typeof o === "number" && Number.isFinite(o) ? o : null;
+            }
+          }
+          return null;
+        };
+        const fitsBounds = (vals: number[], lo: number | null, hi: number | null): boolean => {
+          if (lo !== null && !(vals[0]! > lo)) return false;
+          if (hi !== null && !(vals[vals.length - 1]! < hi)) return false;
+          for (let i = 1; i < vals.length; i++) if (!(vals[i]! > vals[i - 1]!)) return false;
+          return true;
+        };
+        let nextTail: number | null = null;
+        if (opts.prevOrd !== null) {
+          if (existingOrds.every((x) => x === null)) {
+            nextTail = findNextTail(opts.prevOrd);
+            if (nextTail !== null) {
+              const span = nextTail - opts.prevOrd;
+              at = items.map((_, i) => opts.prevOrd! + (span * (i + 1)) / (items.length + 1));
+            } else {
+              at = items.map((_, i) => opts.prevOrd! + i + 1);
+            }
+          } else {
+            const placed = placesFor([opts.prevOrd, ...existingOrds]);
+            at = placed[0] === opts.prevOrd ? placed.slice(1) : items.map((_, i) => opts.prevOrd! + i + 1);
+            if (existingOrds[existingOrds.length - 1] === null || at[at.length - 1] !== existingOrds[existingOrds.length - 1]) {
+              let anchor = opts.prevOrd;
+              for (let i = items.length - 1; i >= 0; i--) {
+                if (existingOrds[i] !== null && at[i] === existingOrds[i]) {
+                  anchor = existingOrds[i]!;
+                  break;
+                }
+              }
+              nextTail = findNextTail(anchor);
+              if (nextTail !== null && !(at[at.length - 1]! < nextTail)) {
+                const bounded = placesFor([opts.prevOrd, ...existingOrds, nextTail]);
+                if (bounded[0] === opts.prevOrd && bounded[bounded.length - 1] === nextTail) {
+                  at = bounded.slice(1, -1);
+                }
+              }
+            }
+          }
+        } else if (existingOrds.every((x) => x === null)) {
+          const minOrd = this.#env.sql.all(
+            "SELECT min(ord) FROM chat WHERE station = ? AND archived = 1",
+            [station],
+          )[0]?.[0] as number | null | undefined;
+          at = typeof minOrd === "number" && Number.isFinite(minOrd)
+            ? items.map((_, i) => minOrd - (items.length - i))
+            : items.map((_, i) => i);
+        } else {
+          at = placesFor(existingOrds);
+          if (existingOrds[existingOrds.length - 1] === null || at[at.length - 1] !== existingOrds[existingOrds.length - 1]) {
+            let anchor: number | null = null;
+            for (let i = items.length - 1; i >= 0; i--) {
+              if (existingOrds[i] !== null && at[i] === existingOrds[i]) {
+                anchor = existingOrds[i]!;
+                break;
+              }
+            }
+            if (anchor !== null) {
+              nextTail = findNextTail(anchor);
+              if (nextTail !== null && !(at[at.length - 1]! < nextTail)) {
+                const bounded = placesFor([...existingOrds, nextTail]);
+                if (bounded[bounded.length - 1] === nextTail) {
+                  at = bounded.slice(0, -1);
+                }
+              }
+            }
+          }
+        }
+        // Only if floating-point precision between `prevOrd` and `nextTail` is exhausted (50+ nested bisections in one gap),
+        // fall back to sequential spacing and shift the untouched tail forward so cross-page ordering never interleaves.
+        if (!fitsBounds(at, opts.prevOrd, nextTail)) {
+          const base = opts.prevOrd !== null ? opts.prevOrd + 1 : 0;
+          at = items.map((_, i) => base + i);
+          if (nextTail !== null && !(at[at.length - 1]! < nextTail)) {
+            const shift = at[at.length - 1]! - nextTail + 1;
+            for (const r of this.#env.sql.all(
+              "SELECT id, ord, json, unread FROM chat WHERE station = ? AND archived = 1 AND ord >= ? ORDER BY ord DESC",
+              [station, nextTail],
+            )) {
+              const id = String(r[0]);
+              if (pageSeen.has(id)) continue;
+              const oldOrd = r[1] as number;
+              const rec = this.#chatRow(station, a, id, r[2], r[3]);
+              this.#placeChatRow(station, a, id, rec, rec, oldOrd + shift, oldOrd);
+            }
+          }
+        }
+        const held = this.#chatsHeld.get(K(list, station));
+        items.forEach(([id, row], i) => {
+          const c = this.#chatCols(row);
+          const r = stored.get(id);
+          const ord = at[i]!;
+          if (r !== undefined && r[2] === c.json && r[3] === c.unread) {
+            if ((r[1] as number) !== ord) {
+              this.#placeChatRow(station, a, id, row, this.#chatRow(station, a, id, r[2], r[3]), ord, r[1] as number);
+            } else {
+              const h = held?.get(id);
+              if (h !== undefined) h.row = row;
+            }
+            return;
+          }
+          changed = true;
+          this.#putChatRow(
+            station,
+            a,
+            id,
+            row,
+            ord,
+            r === undefined ? undefined : this.#chatRow(station, a, id, r[2], r[3]),
+            r === undefined ? undefined : (r[1] as number),
+            c,
+          );
+        });
+        lastOrd = at[at.length - 1]!;
+      }
+      // Delete rows missing from the covered window (or the whole station archive at sweep end), reading JSON only for rows actually deleted.
+      let goneKeys: [string, number][] = [];
+      if (opts.done) {
+        for (const r of this.#env.sql.all("SELECT id, ord FROM chat WHERE station = ? AND archived = 1 ORDER BY ord", [station])) {
+          const id = String(r[0]);
+          if (!opts.seen.has(id)) goneKeys.push([id, r[1] as number]);
+        }
+      } else if (opts.lowerBound !== null && Number.isFinite(opts.lowerBound)) {
+        const rowsInWindow = opts.upperBound !== null && Number.isFinite(opts.upperBound)
+          ? this.#env.sql.all(
+              "SELECT id, ord FROM chat WHERE station = ? AND archived = 1 AND archived_mark = 1 AND archived_at > ? AND archived_at <= ?",
+              [station, opts.lowerBound, opts.upperBound],
+            )
+          : this.#env.sql.all(
+              "SELECT id, ord FROM chat WHERE station = ? AND archived = 1 AND archived_mark = 1 AND archived_at > ?",
+              [station, opts.lowerBound],
+            );
+        for (const r of rowsInWindow) {
+          const id = String(r[0]);
+          if (!opts.seen.has(id)) goneKeys.push([id, r[1] as number]);
+        }
+        if (goneKeys.length > 1) goneKeys.sort(([, x], [, y]) => x - y);
+      }
+      if (goneKeys.length > 0) {
+        const goneById = new Map<string, SqlRow>();
+        for (const r of this.#env.sql.all(
+          "SELECT c.id, c.ord, c.json, c.unread FROM json_each(?) AS k CROSS JOIN chat AS c WHERE c.station = ? AND c.archived = 1 AND c.id = k.value",
+          [JSON.stringify(goneKeys.map(([id]) => id)), station],
+        )) {
+          goneById.set(String(r[0]), r);
+        }
+        for (const [id, ord] of goneKeys) {
+          const r = goneById.get(id);
+          if (r === undefined) continue;
+          changed = true;
+          this.#deleteChatRow(station, a, id, this.#chatRow(station, a, id, r[2], r[3]), ord);
+        }
+      }
+      this.#env.markListed(station, list, opts.confirmed, changed);
+    });
+    return lastOrd;
+  }
+
   #deleteChatRow(station: string, archived: number, id: string, before: J | undefined, ordBefore: number): void {
     const kept = this.#env.kept.writing("chat", [station, id]);
     this.#env.run("DELETE FROM chat WHERE station = ? AND archived = ? AND id = ?", [station, archived, id]);
     if (archived === 0 && this.#sharedSidecarMade) {
       this.#env.run("DELETE FROM shared_sidecar WHERE station = ? AND id = ?", [station, id]);
+      this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = 'shared'", [station]);
     }
     this.#chatsHeld.get(K(archived ? "archived" : "chats", station))?.delete(id);
     this.#env.cache.delete(K("chat", station, archived, id));
@@ -491,6 +719,11 @@ export class ChatsStore {
     return this.chatFound(CHAT_READS.thread, { station, thread })[0]?.record;
   }
 
+  /// The sidebar rows of an external connect's thread (before it has a still.fail chat thread).
+  chatsOfOriginThread(station: string, thread: number): J[] {
+    return this.chatFound(CHAT_READS.originThread, { station, thread }).map((r) => r.record);
+  }
+
   /// The sidebar rows a thread's or an agent's session's changes touch: the thread's chat's; the rows the session is
   /// among the agents of (its own, and the chats it takes part in).
   chatsOf(station: string, of: { thread: number } | { session: string }): J[] {
@@ -643,6 +876,28 @@ export class ChatsStore {
     });
   }
 
+  sharedMarksSnapshot(station: string): {
+    reads: Map<number, number>;
+    pins: Map<string, number>;
+    kept: Set<number>;
+    hidden: Set<number>;
+    muted: Set<number>;
+    dismissed: Set<string>;
+  } {
+    return this.#readSharedMarks(station);
+  }
+
+  #writeSyncTagsInTx(station: string, tags?: SharedSyncTags): void {
+    if (!this.#sharedSidecarMade || !tags) return;
+    const putOrDel = (kind: "shared" | "marks", rec: SyncTagRecord | null | undefined) => {
+      if (rec === undefined) return;
+      if (rec === null) this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = ?", [station, kind]);
+      else this.#env.run("INSERT OR REPLACE INTO sync_tag (station, kind, etag, scope) VALUES (?, ?, ?, ?)", [station, kind, rec.etag, rec.scope]);
+    };
+    putOrDel("shared", tags.shared);
+    putOrDel("marks", tags.marks);
+  }
+
   #readSharedMarks(station: string): {
     reads: Map<number, number>;
     pins: Map<string, number>;
@@ -765,7 +1020,10 @@ export class ChatsStore {
   sharedDigests(station: string): Map<string, string> {
     const out = new Map<string, string>();
     if (!this.#sharedSidecarMade) return out;
-    for (const r of this.#env.sql.all("SELECT id, digest FROM shared_sidecar WHERE station = ?", [station])) {
+    for (const r of this.#env.sql.all(
+      "SELECT s.id, s.digest FROM shared_sidecar AS s WHERE s.station = ? AND EXISTS (SELECT 1 FROM chat AS c WHERE c.station = s.station AND c.archived = 0 AND c.id = s.id)",
+      [station],
+    )) {
       out.set(String(r[0]), String(r[1]));
     }
     return out;
@@ -780,7 +1038,10 @@ export class ChatsStore {
   sharedSidecars(station: string): Map<string, SharedSidecar> {
     const out = new Map<string, SharedSidecar>();
     if (!this.#sharedSidecarMade) return out;
-    for (const r of this.#env.sql.all("SELECT id, digest, said, named, quoted_only, local_admin FROM shared_sidecar WHERE station = ?", [station])) {
+    for (const r of this.#env.sql.all(
+      "SELECT s.id, s.digest, s.said, s.named, s.quoted_only, s.local_admin FROM shared_sidecar AS s WHERE s.station = ? AND EXISTS (SELECT 1 FROM chat AS c WHERE c.station = s.station AND c.archived = 0 AND c.id = s.id)",
+      [station],
+    )) {
       out.set(String(r[0]), this.#parseSidecar(r.slice(1)));
     }
     return out;
@@ -792,12 +1053,13 @@ export class ChatsStore {
       this.#env.run("DELETE FROM shared_sidecar WHERE station = ?", [station]);
       this.#env.run("DELETE FROM shared_meta WHERE station = ?", [station]);
       this.#env.run("DELETE FROM shared_mark WHERE station = ?", [station]);
+      this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind IN ('shared', 'marks')", [station]);
     });
   }
 
   /// Atomically writes the whole shared chat list along with its minimal sidecars, keyed viewer marks, and viewer/lang
   /// metadata in one transaction.
-  setSharedChats(station: string, rows: J[], confirmed: number | null, places: readonly number[], sidecars: ReadonlyMap<string, SharedSidecar>, marks: SharedMarksSnapshot, meta: SharedMeta): void {
+  setSharedChats(station: string, rows: J[], confirmed: number | null, places: readonly number[], sidecars: ReadonlyMap<string, SharedSidecar>, marks: SharedMarksSnapshot, meta: SharedMeta, tags?: SharedSyncTags): void {
     this.#env.write(() => {
       this.setChats(station, false, rows, confirmed, places);
       if (!this.#sharedSidecarMade) return;
@@ -815,6 +1077,7 @@ export class ChatsStore {
       }
       this.#replaceSharedMarks(station, marks);
       this.#putSharedMeta(station, meta);
+      this.#writeSyncTagsInTx(station, tags);
     });
   }
 
@@ -829,6 +1092,7 @@ export class ChatsStore {
       }
       this.putChat(station, row, place);
       if (sidecar !== null) this.#putSidecarRow(station, id, sidecar);
+      if (this.#sharedSidecarMade) this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = 'shared'", [station]);
     });
   }
 
@@ -892,6 +1156,8 @@ export class ChatsStore {
           }
         }
       }
+      if (updates.length > 0 || drops.length > 0) this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = 'shared'", [station]);
+      if (markUpdates.length > 0 || scopedMarks !== null) this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = 'marks'", [station]);
     });
   }
 
@@ -910,6 +1176,7 @@ export class ChatsStore {
     confirmed: number | null,
     meta: SharedMeta,
     extraReproject?: { ids?: Iterable<string>; threads?: Iterable<number> },
+    tags?: SharedSyncTags,
   ): void {
     this.#env.write(() => {
       let anyChanged = false;
@@ -978,9 +1245,10 @@ export class ChatsStore {
           const picked = new Set<string>();
           for (const id of diff.ids) if (!touched.has(id)) picked.add(id);
           if (diff.threads.size > 0) {
+            const threadList = JSON.stringify([...diff.threads]);
             for (const r of this.#env.sql.all(
-              "SELECT c.id FROM json_each(?) AS k CROSS JOIN chat AS c WHERE c.station = ? AND c.archived = 0 AND c.thread = k.value",
-              [JSON.stringify([...diff.threads]), station],
+              "SELECT c.id FROM json_each(?) AS k CROSS JOIN chat AS c WHERE c.station = ? AND c.archived = 0 AND c.thread = k.value UNION SELECT c.id FROM json_each(?) AS k CROSS JOIN chat AS c INDEXED BY chat_origin_thread WHERE c.station = ? AND c.archived = 0 AND c.thread IS NULL AND c.origin_thread = k.value",
+              [threadList, station, threadList, station],
             )) {
               const id = String(r[0]);
               if (!touched.has(id)) picked.add(id);
@@ -1018,6 +1286,7 @@ export class ChatsStore {
         }
       }
       this.#putSharedMeta(station, meta);
+      this.#writeSyncTagsInTx(station, tags);
       this.#env.markListed(station, "chats", confirmed, anyChanged);
     });
   }

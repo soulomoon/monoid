@@ -1,0 +1,174 @@
+import "base_codec"
+import "form"
+import "host_http"
+import "host_mesh"
+import "host_plugins"
+import "sql_db"
+import "station_rules_bridge"
+
+// POST /scheduling/place: where the workspace's scheduler puts a new chat a member's core is about to make
+// (client/core-ts/src/choose-place.ts, pion/client-core cc_choose_place.pion), the one answer both cores take. Any
+// member of the workspace asks it (a read: members.pion `reads_posted`). The workspace is the viewer's, and the policy
+// and the world are never the body's: the workspace's kept policy, over its stations as they say they are now and
+// this station's accounts. With no policy kept or one that is `off`, answered at once and no station is asked;
+// otherwise the stations are listed through the plane and pion/sched decides on the wait pool, never on this actor
+// (503 where the pool is full or the stations cannot be listed). A policy that cannot be read is a 500, never none.
+// In shadow the member's core makes the chat where it was to be made (choose-place.ts): on the station it asked, this
+// one, which is kept beside where the policy would have put it (scheduling_observe.pion).
+
+let SCHED_PLACE_BODY_MOST : Int = 65536
+
+// What of a member's request pion/sched takes: what names the chat to place, never what would loosen the policy
+// for it (tolerations, a station or account named or left out) nor who asked (the viewer, `requester`).
+let SCHED_PLACE_FIELDS : Array[String] = ["key","source","connectId","presetId","project","channel","runtime","model"]
+
+// Whether workspace `ws` keeps a scheduling policy in force (members' overviews say it: `schedulingEnforced`, so a
+// new chat by automatic assignment is asked of a station though none took itself on the allowlist). One that cannot be
+// read says nothing: the page then waits on the allowlist as before, and a placement asked refuses it (500).
+fn sched_in_force(db : sql_db::Db, ws : String) -> Bool {
+  match sched_policy_read(db,ws) { Ok(p) => p.enforced() is Some(_); Err(_) => false }
+}
+
+// What the asking turned into: answered now, or to be decided over the workspace's stations under `kept`.
+enum SchedPlaceAsked {
+  PlaceNow(host_http::Reply)
+  PlaceDecide(SchedPolicy,base_codec::Json)
+}
+
+fn sched_place_kept(p : SchedPolicy, mode : String, more : Array[(String,base_codec::Json)]) -> host_http::Reply {
+  let fields : Array[(String,base_codec::Json)] = [("ok",base_codec::json_bool(true)),("mode",base_codec::json_str(mode)),("epoch",base_codec::json_int64(p.epoch)),("policyHash",base_codec::json_str(p.hash))]
+  for kv in more { fields.push(kv) }
+  sched_reply(200,fields)
+}
+
+// `{request: {kind?, runtime?, model?, stickyStation?, …}}` as pion/sched's chat placement for `v`: `kind` "chat"
+// (or none) is `chat_placement`, the only kind a member places here; `stickyStation` is its `prefer.stickyStation`.
+fn sched_place_request(body : base_codec::Json, v : host_mesh::Viewer) -> Result[base_codec::Json,String] {
+  let asked = match prop(body,"request") { Obj(_) => prop(body,"request"); Null => base_codec::json_obj([]); _ => return Err("expected {request}") }
+  match prop(asked,"kind") {
+    Null | Str("chat") | Str("chat_placement") => ()
+    _ => return Err("only a chat is placed here: request.kind is \"chat\"")
+  }
+  let out : Array[(String,base_codec::Json)] = [("kind",base_codec::json_str("chat_placement")),("requester",base_codec::json_str(v.email))]
+  for f in SCHED_PLACE_FIELDS {
+    match prop(asked,f) { Str(s) if s != "" => out.push((f,base_codec::json_str(s))); _ => () }
+  }
+  match prop(asked,"stickyStation") {
+    Str(s) if s != "" => out.push(("prefer",base_codec::json_obj([("stickyStation",base_codec::json_str(s))])))
+    _ => ()
+  }
+  Ok(base_codec::json_obj(out))
+}
+
+// What `v` asked, decided as far as it can be on the actor: refused, `off` at once, or to be decided.
+fn sched_place_asked(db : sql_db::Db, v : host_mesh::Viewer, body_text : String) -> SchedPlaceAsked {
+  if !sched_member(v) { return PlaceNow(said(403,"the scheduler belongs to a workspace")) }
+  if body_text.to_bytes().length() > SCHED_PLACE_BODY_MOST { return PlaceNow(said(413,"request too large")) }
+  let body = match base_codec::json_parse(body_text) { Ok(Obj(f)) => base_codec::json_obj(f); _ => return PlaceNow(said(400,"invalid JSON")) }
+  let request = match sched_place_request(body,v) { Ok(r) => r; Err(e) => return PlaceNow(said(400,e)) }
+  let kept = match sched_policy_read(db,v.workspace) { Ok(p) => p; Err(e) => return PlaceNow(said(500,e)) }
+  if kept.epoch <= 0L { return PlaceNow(sched_place_kept(kept,"off",[])) }
+  let mode = field(kept.policy(),"mode")
+  if mode == "off" { return PlaceNow(sched_place_kept(kept,"off",[])) }
+  if mode != "shadow" && mode != "enforce" { return PlaceNow(said(500,"the scheduling policy kept cannot be read")) }
+  PlaceDecide(kept,request)
+}
+
+// The decision over `world` (on the wait pool), with the workspace's schedule plugins and their live signals where
+// loaded: `{ok, mode, epoch, policyHash, decision}`, decision as sched_core gives it (`action`, `selected.targetId`,
+// `selected.accountId`, `why`); sched_core's refusal a 400.
+fn sched_place_answer(kept : SchedPolicy, world : base_codec::Json, request : base_codec::Json, now_ms : Int64, plugins~ : Option[host_plugins::SchedPlugins] = None) -> host_http::Reply {
+  let policy = kept.policy()
+  let given : Array[(String,form::Json)] = [
+    ("policy",station_rules_bridge::base_to_form(policy)),("world",station_rules_bridge::base_to_form(world)),("nowMs",station_rules_bridge::base_to_form(base_codec::json_int64(now_ms))),
+  ]
+  let out = sched_decide_with_plugins(plugins,true,given,request)
+  if !(prop(out,"ok") is Bool(true)) {
+    return sched_reply(400,[("ok",base_codec::json_bool(false)),("error",prop(out,"error")),("errors",prop(out,"errors"))])
+  }
+  sched_place_kept(kept,field(policy,"mode"),[("decision",prop(out,"decision"))])
+}
+
+fn Remoting::sched_place(self : Remoting, w : World, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk) -> SettingsRouted {
+  let (kept,request) = match sched_place_asked(self.db,ask.viewer,ask.body) {
+    PlaceNow(r) => return SettingsAnswered(r)
+    PlaceDecide(p,r) => (p,r)
+  }
+  let ws = ask.viewer.workspace
+  self.station_directory(Some(ws),fn(rows : Result[Array[base_codec::Json],String]) -> Unit {
+    match rows {
+      Err(e) => { let r = sched_reply(503,[("ok",base_codec::json_bool(false)),("error",base_codec::json_str("the workspace's stations could not be listed: " + e))]); ask.answer(r.status,"application/json",r.body) }
+      Ok(rs) => {
+        if !pool.has_room() { ask.answer(503,"application/json",said(503,"the station is busy; try again shortly").body); return }
+        // (what the world is projected of, as /scheduling/explain's: the stations' rows and this station's accounts with
+        // their sessions now, read on the actor that keeps them; projected and decided on the pool, as text)
+        let input = sched_live_input(w,self.db,owner,ws,rs)
+        let mut here = ""
+        for row in rs { if prop(row,"here") is Bool(true) { here = field(row,"id") } }
+        if here == "" { here = sched_here(owner.data).0 }
+        let job = SchedPlaceJob::{ask:ask,plugins:self.plugins,ws:ws,kept:kept,input:base_codec::json_stringify(input),request:base_codec::json_stringify(request),now_ms:owner.wall_ms(w),shadow:self.sched.shadow,here:here}
+        if !pool.submit(SchedPlace(job)) { ask.answer(503,"application/json",said(503,"the station is busy; try again shortly").body) }
+      }
+    }
+  })
+  SettingsLater
+}
+
+// A placement on the wait pool, everything it needs as text (nothing of the actor's crosses to its thread): the world
+// projected there (`sched_projected`, pion/sched's `project_world_json`) and decided over, with the workspace's
+// schedule plugins loaded on that thread for it alone.
+struct SchedPlaceJob {
+  ask : host_mesh::MemberAsk
+  plugins : Option[host_plugins::PluginTools]
+  ws : String
+  kept : SchedPolicy
+  input : String
+  request : String
+  now_ms : Int64
+  shadow : SchedShadow
+  // This station's id: where a chat asked of it in shadow is made.
+  here : String
+}
+
+fn SchedPlaceJob::run(self : SchedPlaceJob, w : World, cache : host_plugins::CompiledSchedCache) -> Unit {
+  let j = fn(text : String) -> base_codec::Json { match base_codec::json_parse(text) { Ok(v) => v; Err(_) => base_codec::json_null() } }
+  let request = j(self.request)
+  // (a member's question where a chat would go, answered: no chat placed by it, so what the plugins do in it is said in
+  // the answer alone)
+  let plugins = sched_plugins_load(w,self.plugins,self.ws,cache)
+  self.run_with(request,plugins)
+  sched_plugins_done(w,plugins)
+}
+
+// The placement with the plugins loaded for it (none: pion/sched alone), answered. In force, decided over the
+// stations with the chats placed just before that their word does not count yet, and a chat given a station now held
+// there itself (scheduling_observe.pion `ChatHolds`), under its workspace's lock so placements asked together each see
+// the one before; in shadow, kept beside where the chat is made (this station) once decided.
+fn SchedPlaceJob::run_with(self : SchedPlaceJob, request : base_codec::Json, plugins : Option[host_plugins::SchedPlugins]) -> Unit {
+  let j = fn(text : String) -> base_codec::Json { match base_codec::json_parse(text) { Ok(v) => v; Err(_) => base_codec::json_null() } }
+  let mode = field(self.kept.policy(),"mode")
+  let input = j(self.input)
+  let key = field(request,"key")
+  // (with the asker's fair share of the workspace's work where the policy holds people to one: scheduling_fair_share.pion)
+  let world = fn(given : base_codec::Json) -> base_codec::Json { sched_fair_world(sched_projected(given,runtime=field(request,"runtime")),self.kept.policy(),input,self.ws,request) }
+  let r = if mode == "enforce" {
+    let book = self.shadow.chats_of(self.ws)
+    let chats = book.lock()
+    let r = sched_place_answer(self.kept,world(chats.held_input(key,input,self.now_ms)),request,self.now_ms,plugins~)
+    let decision = prop(j(r.body),"decision")
+    if r.status == 200 && field(decision,"action") == "admit_now" {
+      chats.hold(key,field(prop(decision,"selected"),"targetId"),field(prop(decision,"selected"),"accountId"),input,self.now_ms)
+    }
+    book.unlock()
+    r
+  } else {
+    let judged = world(input)
+    let r = sched_place_answer(self.kept,judged,request,self.now_ms,plugins~)
+    if r.status == 200 && mode == "shadow" {
+      let decision = prop(j(r.body),"decision")
+      self.shadow.record(self.ask.viewer.workspace,self.kept.mark(),"chat",self.now_ms,self.here,field(prop(decision,"selected"),"targetId"),sched_shadow_reason(decision),judged=Some((sched_live_world(judged,match plugins { Some(p) => p.soft; None => [] }),request)))
+    }
+    r
+  }
+  self.ask.answer(r.status,"application/json",r.body)
+}

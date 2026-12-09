@@ -178,6 +178,9 @@ export function overviewComparableMemo(value: unknown, prevDisk: DiskBucket | nu
       return rest;
     });
   }
+  if (Array.isArray(src.profiles)) {
+    out.profiles = src.profiles.map((item) => normalizeProfileComparable(item));
+  }
   const copies = src.copies;
   if (copies !== null && typeof copies === "object" && !Array.isArray(copies)) {
     const c = copies as Record<string, unknown>;
@@ -228,17 +231,172 @@ export function changedKeysFromMemos(prev: OverviewMemo, next: OverviewMemo): st
   return changed.sort();
 }
 
+type NormalizedProfiles = {
+  json: string | undefined;
+  ids: string[] | null;
+  norms: string[] | null;
+  vis: string[] | null;
+  stamps: (readonly number[] | null)[] | null;
+};
+
+function profileVisibilitySignature(p: unknown): string {
+  if (p === null || typeof p !== "object" || Array.isArray(p)) return "";
+  const rec = p as Record<string, unknown>;
+  const acc = rec.access !== null && typeof rec.access === "object" && !Array.isArray(rec.access) ? (rec.access as Record<string, unknown>) : null;
+  return JSON.stringify([
+    rec.runtime ?? null,
+    rec.runtimes ?? null,
+    rec.service ?? null,
+    acc?.kind ?? null,
+    acc?.service ?? null,
+    acc?.provider ?? null,
+  ]);
+}
+
+const QUOTA_RESET_BUCKET_MS = 60_000;
+
+function normalizeQuotaResetStamp(v: unknown, stampsOut?: number[]): unknown {
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return v;
+  stampsOut?.push(v);
+  return `m:${Math.max(1, Math.round(v / QUOTA_RESET_BUCKET_MS))}`;
+}
+
+function normalizeQuotaWindows(v: unknown, stampsOut?: number[]): unknown {
+  if (!Array.isArray(v)) return v;
+  return v.map((w) => {
+    if (w === null || typeof w !== "object" || Array.isArray(w) || !Object.hasOwn(w, "resetsAt")) return w;
+    const rec = w as Record<string, unknown>;
+    const norm = normalizeQuotaResetStamp(rec.resetsAt, stampsOut);
+    return norm === rec.resetsAt ? w : { ...rec, resetsAt: norm };
+  });
+}
+
+function normalizeQuotaResets(v: unknown, stampsOut?: number[]): unknown {
+  if (!Array.isArray(v)) return v;
+  return v.map((r) => {
+    if (r === null || typeof r !== "object" || Array.isArray(r) || !Array.isArray((r as Record<string, unknown>).expiries)) return r;
+    const rec = r as Record<string, unknown>;
+    return { ...rec, expiries: (rec.expiries as unknown[]).map((e) => normalizeQuotaResetStamp(e, stampsOut)) };
+  });
+}
+
+function normalizeQuotaComparableFields(quota: Record<string, unknown>, stampsOut?: number[]): Record<string, unknown> {
+  let copy: Record<string, unknown> | null = null;
+  if (Array.isArray(quota.windows)) {
+    copy ??= { ...quota };
+    copy.windows = normalizeQuotaWindows(quota.windows, stampsOut);
+  }
+  if (Array.isArray(quota.scoped)) {
+    copy ??= { ...quota };
+    copy.scoped = normalizeQuotaWindows(quota.scoped, stampsOut);
+  }
+  if (Array.isArray(quota.resetExpiries)) {
+    copy ??= { ...quota };
+    copy.resetExpiries = quota.resetExpiries.map((e) => normalizeQuotaResetStamp(e, stampsOut));
+  }
+  if (Array.isArray(quota.resets)) {
+    copy ??= { ...quota };
+    copy.resets = normalizeQuotaResets(quota.resets, stampsOut);
+  }
+  return copy ?? quota;
+}
+
+/// Whether two profiles' raw reset/expiry timestamps differ while at least one side sits within +/-60s of `now`
+/// (preserving exact expiry-boundary transitions across `now` without causing unchanged timestamps to flip across the boundary).
+function profileStampsDifferNearNow(a: readonly number[] | null | undefined, b: readonly number[] | null | undefined, now: number): boolean {
+  if (a === b) return false;
+  if (!a || !b || a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x !== y && (Math.abs(x - now) <= QUOTA_RESET_BUCKET_MS || Math.abs(y - now) <= QUOTA_RESET_BUCKET_MS)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function profileStampsExactEqual(
+  a: readonly (readonly number[] | null)[] | null,
+  b: readonly (readonly number[] | null)[] | null,
+): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (!x || !y || x.length !== y.length) return false;
+    for (let j = 0; j < x.length; j++) if (x[j] !== y[j]) return false;
+  }
+  return true;
+}
+
+function profilesStampsDifferNearNow(
+  a: readonly (readonly number[] | null)[] | null,
+  b: readonly (readonly number[] | null)[] | null,
+  now: number,
+): boolean {
+  if (a === b) return false;
+  if (a === null || b === null || a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    if (profileStampsDifferNearNow(a[i], b[i], now)) return true;
+  }
+  return false;
+}
+
+function normalizeProfileComparable(p: unknown, stampsOut?: number[]): unknown {
+  if (p === null || typeof p !== "object" || Array.isArray(p)) return p;
+  const rec = p as Record<string, unknown>;
+  let copy: Record<string, unknown> | null = null;
+  const check = rec.check;
+  let checkAt: number | undefined;
+  if (check !== null && typeof check === "object" && !Array.isArray(check) && Object.hasOwn(check, "checkedAt")) {
+    const { checkedAt, ...rest } = check as Record<string, unknown>;
+    if (typeof checkedAt === "number") checkAt = checkedAt;
+    copy ??= { ...rec };
+    copy.check = rest;
+  }
+  const quota = rec.quota;
+  let quotaAt: number | undefined;
+  if (quota !== null && typeof quota === "object" && !Array.isArray(quota)) {
+    const qRec = quota as Record<string, unknown>;
+    const normalized = normalizeQuotaComparableFields(qRec, stampsOut);
+    if (Object.hasOwn(qRec, "checkedAt")) {
+      const { checkedAt, ...rest } = normalized;
+      copy ??= { ...rec };
+      if (typeof checkedAt === "number") {
+        quotaAt = checkedAt;
+        // Hour-bucket `quota.checkedAt` so same-hour polls stay silent while hour crossings emit once to refresh `profilePace`.
+        copy.quota = { ...rest, checkedAt: Math.floor(checkedAt / 3_600_000) };
+      } else {
+        copy.quota = rest;
+      }
+    } else if (normalized !== qRec) {
+      copy ??= { ...rec };
+      copy.quota = normalized;
+    }
+  }
+  if (checkAt !== undefined && quotaAt !== undefined) {
+    copy ??= { ...rec };
+    // Preserve `present.ts` plan precedence flip (`quota.checkedAt > check.checkedAt`) without churning on every tick.
+    copy.__quotaNewer = quotaAt > checkAt;
+  }
+  return copy ?? p;
+}
+
 /// Per-flush shared serialization caches: objects shared across viewers in one `Events.flush()` round are serialized
-/// once instead of once per viewer/device, and normalized views (`disk`, `processes`, `copies`) are reused as well.
+/// once instead of once per viewer/device, and normalized views (`disk`, `processes`, `copies`, `profiles`) are reused as well.
 type OverviewJsonCache = {
   raw: WeakMap<object, string>;
   normProcs: WeakMap<object, string>;
   normCopies: WeakMap<object, string>;
+  normProfiles: WeakMap<object, NormalizedProfiles>;
   normDisk: WeakMap<object, Map<string, { disk: DiskBucket | null; json: string | undefined }>>;
 };
 
 function newOverviewJsonCache(): OverviewJsonCache {
-  return { raw: new WeakMap(), normProcs: new WeakMap(), normCopies: new WeakMap(), normDisk: new WeakMap() };
+  return { raw: new WeakMap(), normProcs: new WeakMap(), normCopies: new WeakMap(), normProfiles: new WeakMap(), normDisk: new WeakMap() };
 }
 
 function stringifyCached(val: unknown, cache?: WeakMap<object, string>): string | undefined {
@@ -321,6 +479,41 @@ function normalizeCopiesComparable(copies: unknown, cache?: OverviewJsonCache): 
   return json;
 }
 
+function normalizeProfilesComparable(profiles: unknown, cache?: OverviewJsonCache): NormalizedProfiles {
+  if (!Array.isArray(profiles)) {
+    return { json: stringifyCached(profiles, cache?.raw), ids: null, norms: null, vis: null, stamps: null };
+  }
+  if (cache?.normProfiles.has(profiles)) return cache.normProfiles.get(profiles)!;
+  const ids: string[] = [];
+  const seenIds = new Set<string>();
+  const norms: string[] = [];
+  const vis: string[] = [];
+  const stamps: (readonly number[] | null)[] = [];
+  let valid = profiles.length > 0;
+  for (const item of profiles) {
+    const itemStamps: number[] = [];
+    const normJson = JSON.stringify(normalizeProfileComparable(item, itemStamps)) ?? "null";
+    norms.push(normJson);
+    stamps.push(itemStamps.length > 0 ? itemStamps : null);
+    if (valid) {
+      if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+        const id = (item as Record<string, unknown>).id;
+        if (typeof id === "string" && id !== "" && !seenIds.has(id)) {
+          seenIds.add(id);
+          ids.push(id);
+          vis.push(profileVisibilitySignature(item));
+          continue;
+        }
+      }
+      valid = false;
+    }
+  }
+  const json = `[${norms.join(",")}]`;
+  const res: NormalizedProfiles = valid ? { json, ids, norms, vis, stamps } : { json, ids: null, norms: null, vis: null, stamps };
+  if (cache !== undefined) cache.normProfiles.set(profiles, res);
+  return res;
+}
+
 /// Lightweight comparable memo kept per device in memory: stores each top-level key's serialized value (shared by
 /// reference across devices in a flush round) instead of pinning a flat ~160 KB string per device in V8 old space.
 type OverviewKeyMemo = {
@@ -329,6 +522,10 @@ type OverviewKeyMemo = {
   whole: string | null;
   disk: DiskBucket | null;
   hasMachine: boolean;
+  profileIds: string[] | null;
+  profileNorms: string[] | null;
+  profileVis: string[] | null;
+  profileStamps: (readonly number[] | null)[] | null;
   at: number;
 };
 
@@ -338,17 +535,21 @@ const OVERVIEW_REFRESH_KEYS = ["machine", "disk", "processes", "copies"] as cons
 
 function buildOverviewKeyMemo(value: unknown, prevDisk: DiskBucket | null, cache: OverviewJsonCache, at: number): OverviewKeyMemo {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return { keyValues: null, order: [], whole: JSON.stringify(value), disk: null, hasMachine: false, at };
+    return { keyValues: null, order: [], whole: JSON.stringify(value), disk: null, hasMachine: false, profileIds: null, profileNorms: null, profileVis: null, profileStamps: null, at };
   }
   const src = value as Record<string, unknown>;
   if (typeof src.toJSON === "function") {
     const memo = overviewComparableMemo(value, prevDisk);
-    return { keyValues: null, order: [], whole: memo.text, disk: memo.disk, hasMachine: false, at };
+    return { keyValues: null, order: [], whole: memo.text, disk: memo.disk, hasMachine: false, profileIds: null, profileNorms: null, profileVis: null, profileStamps: null, at };
   }
   const keyValues = new Map<string, string>();
   const order: string[] = [];
   let told: DiskBucket | null = null;
   let hasMachine = false;
+  let profileIds: string[] | null = null;
+  let profileNorms: string[] | null = null;
+  let profileVis: string[] | null = null;
+  let profileStamps: (readonly number[] | null)[] | null = null;
   for (const key of Object.keys(src)) {
     if (key === "machine") {
       if (src.machine !== undefined && stringifyCached(src.machine, cache.raw) !== undefined) hasMachine = true;
@@ -363,6 +564,13 @@ function buildOverviewKeyMemo(value: unknown, prevDisk: DiskBucket | null, cache
       serialized = normalizeProcessesComparable(src.processes, cache);
     } else if (key === "copies") {
       serialized = normalizeCopiesComparable(src.copies, cache);
+    } else if (key === "profiles") {
+      const p = normalizeProfilesComparable(src.profiles, cache);
+      serialized = p.json;
+      profileIds = p.ids;
+      profileNorms = p.norms;
+      profileVis = p.vis;
+      profileStamps = p.stamps;
     } else {
       serialized = stringifyCached(src[key], cache.raw);
     }
@@ -370,7 +578,7 @@ function buildOverviewKeyMemo(value: unknown, prevDisk: DiskBucket | null, cache
     keyValues.set(key, serialized);
     order.push(key);
   }
-  return { keyValues, order, whole: null, disk: told, hasMachine, at };
+  return { keyValues, order, whole: null, disk: told, hasMachine, profileIds, profileNorms, profileVis, profileStamps, at };
 }
 
 function memoToText(memo: OverviewKeyMemo): string {
@@ -380,20 +588,25 @@ function memoToText(memo: OverviewKeyMemo): string {
   return `{${parts.join(",")}}`;
 }
 
-function memosEqual(a: OverviewKeyMemo, b: OverviewKeyMemo): boolean {
+function memosEqual(a: OverviewKeyMemo, b: OverviewKeyMemo, now: number): boolean {
   if (a.keyValues === null || b.keyValues === null) return memoToText(a) === memoToText(b);
   if (a.order.length !== b.order.length) return false;
   for (let i = 0; i < a.order.length; i++) {
     const key = a.order[i]!;
     if (key !== b.order[i] || a.keyValues.get(key) !== b.keyValues.get(key)) return false;
   }
+  if (a.keyValues.has("profiles") && profilesStampsDifferNearNow(a.profileStamps, b.profileStamps, now)) return false;
   return true;
 }
 
-function changedKeysFromKeyMemos(prev: OverviewKeyMemo, next: OverviewKeyMemo): string[] {
+function changedKeysFromKeyMemos(prev: OverviewKeyMemo, next: OverviewKeyMemo, now: number): string[] {
   if (prev.keyValues === null || next.keyValues === null) return overviewChangedKeys(memoToText(prev), memoToText(next));
   const changed: string[] = [];
-  for (const [key, val] of prev.keyValues) if (next.keyValues.get(key) !== val) changed.push(key);
+  for (const [key, val] of prev.keyValues) {
+    if (next.keyValues.get(key) !== val || (key === "profiles" && profilesStampsDifferNearNow(prev.profileStamps, next.profileStamps, now))) {
+      changed.push(key);
+    }
+  }
   for (const key of next.keyValues.keys()) if (!prev.keyValues.has(key)) changed.push(key);
   return changed.sort();
 }
@@ -408,7 +621,7 @@ export function serializeRawOverview(value: unknown, memo?: OverviewKeyMemo, cac
   const kv = memo?.keyValues ?? null;
   for (const key of Object.keys(src)) {
     let serialized: string | undefined;
-    if (kv !== null && key !== "machine" && key !== "disk" && key !== "processes" && key !== "copies") {
+    if (kv !== null && key !== "machine" && key !== "disk" && key !== "processes" && key !== "copies" && key !== "profiles") {
       serialized = kv.get(key);
     } else {
       serialized = stringifyCached(src[key], cache?.raw);
@@ -429,6 +642,8 @@ export function serializeOverviewPatch(
   nextMemo: OverviewKeyMemo,
   changedKeys: readonly string[],
   cache?: OverviewJsonCache,
+  profilePatch = false,
+  now = nextMemo.at,
 ): string | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const src = value as Record<string, unknown>;
@@ -443,10 +658,54 @@ export function serializeOverviewPatch(
   for (const key of OVERVIEW_REFRESH_KEYS) {
     if (Object.hasOwn(src, key) && src[key] !== undefined) setKeySet.add(key);
   }
+  let profilesPatchJson: string | null = null;
+  if (
+    profilePatch &&
+    setKeySet.has("profiles") &&
+    Array.isArray(src.profiles) &&
+    prevMemo.profileIds !== null &&
+    nextMemo.profileIds !== null &&
+    prevMemo.profileNorms !== null &&
+    nextMemo.profileNorms !== null &&
+    prevMemo.profileVis !== null &&
+    nextMemo.profileVis !== null &&
+    prevMemo.profileIds.length === nextMemo.profileIds.length &&
+    src.profiles.length === nextMemo.profileIds.length
+  ) {
+    let idsMatch = true;
+    for (let i = 0; i < prevMemo.profileIds.length; i++) {
+      if (prevMemo.profileIds[i] !== nextMemo.profileIds[i]) {
+        idsMatch = false;
+        break;
+      }
+    }
+    if (idsMatch) {
+      const changedProfiles: string[] = [];
+      let visibilityStable = true;
+      for (let i = 0; i < nextMemo.profileIds.length; i++) {
+        if (
+          prevMemo.profileNorms[i] !== nextMemo.profileNorms[i] ||
+          profileStampsDifferNearNow(prevMemo.profileStamps?.[i], nextMemo.profileStamps?.[i], now)
+        ) {
+          // If a profile's runtime/service/access visibility signature changed, fall back to full `set.profiles` so
+          // runtime-compat projection can cleanly remove profiles that became unsupported for older clients.
+          if (prevMemo.profileVis[i] !== nextMemo.profileVis[i]) {
+            visibilityStable = false;
+            break;
+          }
+          changedProfiles.push(stringifyCached(src.profiles[i], cache?.raw) ?? "null");
+        }
+      }
+      if (visibilityStable && changedProfiles.length > 0 && changedProfiles.length < nextMemo.profileIds.length) {
+        setKeySet.delete("profiles");
+        profilesPatchJson = `{"set":[${changedProfiles.join(",")}]}`;
+      }
+    }
+  }
   const setParts: string[] = [];
   for (const key of [...setKeySet].sort()) {
     let serialized: string | undefined;
-    if (key === "machine" || key === "disk" || key === "processes" || key === "copies") {
+    if (key === "machine" || key === "disk" || key === "processes" || key === "copies" || key === "profiles") {
       serialized = stringifyCached(src[key], cache?.raw);
     } else {
       serialized = nextMemo.keyValues.get(key);
@@ -454,16 +713,33 @@ export function serializeOverviewPatch(
     if (serialized === undefined) continue;
     setParts.push(`${JSON.stringify(key)}:${serialized}`);
   }
-  if (setParts.length === 0 && delKeys.length === 0) return null;
+  if (setParts.length === 0 && delKeys.length === 0 && profilesPatchJson === null) return null;
   const parts: string[] = [];
   if (setParts.length > 0) parts.push(`"set":{${setParts.join(",")}}`);
   if (delKeys.length > 0) parts.push(`"del":${JSON.stringify(delKeys)}`);
+  if (profilesPatchJson !== null) parts.push(`"profilesPatch":${profilesPatchJson}`);
   return `{${parts.join(",")}}`;
 }
 
-/// Merges two consecutive top-level `overview-patch` JSON payloads (`{"set":{...},"del":[...]}`) into a single patch
-/// equivalent to applying `prevJson` followed by `nextJson`: a later `set` overrides an earlier `set` and removes the
-/// key from `del`; a later `del` removes the key from `set` and adds it to `del`.
+function readProfilesPatchSet(raw: unknown): [string, unknown][] | null {
+  if (raw === undefined) return [];
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const set = (raw as { set?: unknown }).set;
+  if (!Array.isArray(set)) return null;
+  const out: [string, unknown][] = [];
+  for (const item of set) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return null;
+    const id = (item as Record<string, unknown>).id;
+    if (typeof id !== "string" || id === "") return null;
+    out.push([id, item]);
+  }
+  return out;
+}
+
+/// Merges two consecutive top-level `overview-patch` JSON payloads (`{"set":{...},"del":[...],"profilesPatch":{...}}`)
+/// into a single patch equivalent to applying `prevJson` followed by `nextJson`: a later `set` overrides an earlier
+/// `set` and removes the key from `del`; a later `del` removes the key from `set` and adds it to `del`; consecutive
+/// `profilesPatch.set` items merge by `id` (or fold into an earlier `set.profiles` array).
 export function mergeOverviewPatchJson(prevJson: string, nextJson: string): string | null {
   let prev: unknown;
   let next: unknown;
@@ -474,20 +750,26 @@ export function mergeOverviewPatchJson(prevJson: string, nextJson: string): stri
     return null;
   }
   if (prev === null || typeof prev !== "object" || Array.isArray(prev) || next === null || typeof next !== "object" || Array.isArray(next)) return null;
-  const p = prev as { set?: unknown; del?: unknown };
-  const n = next as { set?: unknown; del?: unknown };
+  const p = prev as { set?: unknown; del?: unknown; profilesPatch?: unknown };
+  const n = next as { set?: unknown; del?: unknown; profilesPatch?: unknown };
+  const prevProfileItems = readProfilesPatchSet(p.profilesPatch);
+  const nextProfileItems = readProfilesPatchSet(n.profilesPatch);
+  if (prevProfileItems === null || nextProfileItems === null) return null;
   const setMap = new Map<string, unknown>();
   const delSet = new Set<string>();
+  const profilesPatchMap = new Map<string, unknown>();
   if (p.set !== undefined && p.set !== null && typeof p.set === "object" && !Array.isArray(p.set)) {
     for (const [k, v] of Object.entries(p.set as Record<string, unknown>)) setMap.set(k, v);
   }
   if (Array.isArray(p.del)) {
     for (const k of p.del) if (typeof k === "string") delSet.add(k);
   }
+  for (const [id, item] of prevProfileItems) profilesPatchMap.set(id, item);
   if (n.set !== undefined && n.set !== null && typeof n.set === "object" && !Array.isArray(n.set)) {
     for (const [k, v] of Object.entries(n.set as Record<string, unknown>)) {
       setMap.set(k, v);
       delSet.delete(k);
+      if (k === "profiles") profilesPatchMap.clear();
     }
   }
   if (Array.isArray(n.del)) {
@@ -495,15 +777,34 @@ export function mergeOverviewPatchJson(prevJson: string, nextJson: string): stri
       if (typeof k === "string") {
         setMap.delete(k);
         delSet.add(k);
+        if (k === "profiles") profilesPatchMap.clear();
       }
+    }
+  }
+  if (nextProfileItems.length > 0) {
+    if (delSet.has("profiles")) return null;
+    if (setMap.has("profiles")) {
+      const base = setMap.get("profiles");
+      if (!Array.isArray(base)) return null;
+      const arr = [...base];
+      for (const [id, item] of nextProfileItems) {
+        const idx = arr.findIndex((x) => x !== null && typeof x === "object" && !Array.isArray(x) && (x as Record<string, unknown>).id === id);
+        if (idx < 0) return null;
+        arr[idx] = item;
+      }
+      setMap.set("profiles", arr);
+      profilesPatchMap.clear();
+    } else {
+      for (const [id, item] of nextProfileItems) profilesPatchMap.set(id, item);
     }
   }
   const setKeys = [...setMap.keys()].sort();
   const delKeys = [...delSet].sort();
-  if (setKeys.length === 0 && delKeys.length === 0) return null;
+  if (setKeys.length === 0 && delKeys.length === 0 && profilesPatchMap.size === 0) return null;
   const parts: string[] = [];
   if (setKeys.length > 0) parts.push(`"set":{${setKeys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(setMap.get(k))}`).join(",")}}`);
   if (delKeys.length > 0) parts.push(`"del":${JSON.stringify(delKeys)}`);
+  if (profilesPatchMap.size > 0) parts.push(`"profilesPatch":{"set":${JSON.stringify([...profilesPatchMap.values()])}}`);
   return `{${parts.join(",")}}`;
 }
 
@@ -532,6 +833,8 @@ export const RESUMED = "stillfail-resumed";
 /// With RESUMED: where the log was as the stream joined (`<run>.<n>`). What it tells up to it is told again, what came
 /// while the client was not here; after it, as it happens (the client's app moves only what happens as it is watched).
 export const HEAD = "stillfail-head";
+/// With RESUMED: the stream emits a zero-cursor `event: replay-end` once synchronous replay finishes.
+export const REPLAY_END = "stillfail-replay-end";
 /// A stream's answer when it was asked `running=1` and is told what every session at work its viewer sees does, as it
 /// does it, without asking for any (`live` events, from where each stood as it was opened; nothing of before): the
 /// client then follows no session by name, and reads what it lacks of a transcript as it reads anything it lacks.
@@ -670,7 +973,7 @@ export type HubEventStream = {
   send(ids: number[], text: string): void;
 };
 
-type EventOptions = { noping?: boolean; signal?: AbortSignal; hub?: HubEventStream };
+type EventOptions = { noping?: boolean; signal?: AbortSignal; hub?: HubEventStream; profilePatch?: boolean };
 
 type Client = {
   id: number;
@@ -685,6 +988,8 @@ type Client = {
   spare: Set<string> | null;
   /// Opted into top-level `overview-patch` deltas after a baseline (`overviewPatch=1`).
   overviewPatch: boolean;
+  /// Opted into per-profile `profilesPatch.set` deltas inside `overview-patch` (`profilePatch=1`).
+  profilePatch: boolean;
   /// What is told of those it is told as they are now meanwhile, until it is (`heldNow`): then, after it.
   heldWaits?: Map<string, unknown[]>;
   send(event: string, data: unknown): void;
@@ -1225,6 +1530,7 @@ export class Events {
       running: follows,
       spare: spared,
       overviewPatch,
+      profilePatch: overviewPatch && options.profilePatch === true,
       // Its own (a session's steps, a log, a host sample, `missed`): not of the log, and without an id (event-log.ts).
       send: (event, data) => push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
       raw: push,
@@ -1303,7 +1609,10 @@ export class Events {
     this.lingering?.();
     this.lingering = null;
     // In the same turn as it joins: what was told since is told again, and what is told from now comes as to the rest.
-    if (resumes) for (const told of this.log.after(since!)) if (this.reaches(client, told.to)) client.raw(told.text);
+    if (resumes) {
+      for (const told of this.log.after(since!)) if (this.reaches(client, told.to)) client.raw(told.text);
+      client.send("replay-end", {});
+    }
     const head = resumes ? this.log.at() : null;
     // Coming back: their overview as it is now, against what their device's streams were told of it last. Theirs alone:
     // every device's made again at each device that came back held the main thread for seconds on a station of many devices.
@@ -1369,7 +1678,7 @@ export class Events {
     };
     return {
       status: 200,
-      headers: { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no", ...(head !== null ? { [RESUMED]: "1", [HEAD]: head } : {}), ...(follows ? { [FOLLOWS]: "running", ...(this.deps.heldNow !== undefined ? { [LIVE_RATES]: "1" } : {}), ...(spared !== null ? { [SPARED]: "1" } : {}) } : {}) },
+      headers: { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no", ...(head !== null ? { [RESUMED]: "1", [HEAD]: head, [REPLAY_END]: "1" } : {}), ...(follows ? { [FOLLOWS]: "running", ...(this.deps.heldNow !== undefined ? { [LIVE_RATES]: "1" } : {}), ...(spared !== null ? { [SPARED]: "1" } : {}) } : {}) },
       body,
     };
   }
@@ -1588,42 +1897,99 @@ export class Events {
     for (const item of items) {
       // Guard against an afresh (`!resumes`) stream opening during an async batch yield and clearing `overviewMemo`.
       const memoUnchanged = this.overviewMemo.get(item.ok) === item.prevMemo;
-      this.overviewMemo.set(item.ok, item.nextMemo);
-      this.overviewTold.delete(item.ok);
       const to: To = { viewer: item.vk, device: item.device };
       const missedSet = item.missed !== undefined && item.missed.length > 0 ? new Set(item.missed) : null;
       const canPatch = memoUnchanged && item.prevMemo !== undefined && item.changedKeys !== null;
-      const patchClients: Client[] = [];
+      const profilePatchClients: Client[] = [];
+      const plainPatchClients: Client[] = [];
       const fullClients: Client[] = [];
       for (const c of this.clients) {
         if (!isFor(to, c, this.deps)) continue;
         // Only streams with an unconsumed *full* overview queued stay on full overview (replacing it); streams with a
         // queued `overview-patch` merge consecutive patches instead of amplifying healthy bursts to full snapshots.
-        if (canPatch && c.overviewPatch && !(missedSet?.has(c)) && !c.hasPendingFullOverview()) patchClients.push(c);
-        else fullClients.push(c);
-      }
-      pushed++;
-      let devicePatched = false;
-      if (patchClients.length > 0) {
-        const patchJson = serializeOverviewPatch(item.value, item.prevMemo!, item.nextMemo, item.changedKeys!, cache);
-        if (patchJson !== null) {
-          let group = patchGroups.get(patchJson);
-          if (group === undefined) patchGroups.set(patchJson, (group = []));
-          group.push({ ok: item.ok, clients: patchClients });
-          bytes += Buffer.byteLength(patchJson);
-          devicePatched = true;
+        if (canPatch && c.overviewPatch && !(missedSet?.has(c)) && !c.hasPendingFullOverview()) {
+          if (c.profilePatch) profilePatchClients.push(c);
+          else plainPatchClients.push(c);
         } else {
-          for (const c of patchClients) fullClients.push(c);
+          fullClients.push(c);
         }
       }
+      // When a device has both full-overview and overview-patch streams and raw profile reset stamps drifted on an
+      // otherwise non-profiles update, include `profiles` in the patch too so every stream on this device stays on one
+      // identical baseline without breaking opted-in streams' `overview-patch` delivery.
+      const patchChangedKeys =
+        fullClients.length > 0 &&
+        canPatch &&
+        item.prevMemo !== undefined &&
+        !item.changedKeys!.includes("profiles") &&
+        !profileStampsExactEqual(item.prevMemo.profileStamps, item.nextMemo.profileStamps)
+          ? [...item.changedKeys!, "profiles"]
+          : item.changedKeys;
+      pushed++;
+      let devicePatched = false;
+      let sentPartialProfiles = false;
+      let sentFullProfiles = false;
+      const emittedPatchJsons = new Set<string>();
+      const queuePatch = (clients: Client[], allowProfilePatch: boolean) => {
+        if (clients.length === 0) return;
+        const patchJson = serializeOverviewPatch(item.value, item.prevMemo!, item.nextMemo, patchChangedKeys!, cache, allowProfilePatch, roundNow);
+        if (patchJson !== null) {
+          if (allowProfilePatch && patchJson.includes('"profilesPatch":')) sentPartialProfiles = true;
+          else if (patchChangedKeys!.includes("profiles")) sentFullProfiles = true;
+          let group = patchGroups.get(patchJson);
+          if (group === undefined) patchGroups.set(patchJson, (group = []));
+          group.push({ ok: item.ok, clients });
+          if (!emittedPatchJsons.has(patchJson)) {
+            emittedPatchJsons.add(patchJson);
+            bytes += Buffer.byteLength(patchJson);
+          }
+          devicePatched = true;
+        } else {
+          for (const c of clients) fullClients.push(c);
+        }
+      };
+      // Keep one consistent per-device profile baseline: only use partial `profilesPatch` when every stream on this
+      // device receives it (mixed `profilePatch=1` + `profilePatch=0`/full streams on one device share full `set.profiles`).
+      const allowDeviceProfilePatch = plainPatchClients.length === 0 && fullClients.length === 0;
+      queuePatch(profilePatchClients, allowDeviceProfilePatch);
+      queuePatch(plainPatchClients, false);
       if (devicePatched) patched++;
       if (fullClients.length > 0) {
+        sentFullProfiles = true;
         const rawJson = serializeRawOverview(item.value, item.nextMemo, cache);
         let group = fullGroups.get(rawJson);
         if (group === undefined) fullGroups.set(rawJson, (group = []));
         group.push({ ok: item.ok, clients: fullClients });
         bytes += Buffer.byteLength(rawJson);
       }
+      // Update memo profileStamps according to what was actually sent: partial `profilesPatch` keeps old stamps for
+      // untouched profiles; non-profiles patches keep old stamps; full `set.profiles` / full `overview` advances all.
+      let storedMemo = item.nextMemo;
+      if (canPatch && item.prevMemo !== undefined) {
+        if (
+          sentPartialProfiles &&
+          item.prevMemo.profileIds !== null &&
+          item.nextMemo.profileIds !== null &&
+          item.prevMemo.profileNorms !== null &&
+          item.nextMemo.profileNorms !== null &&
+          item.prevMemo.profileStamps !== null &&
+          item.nextMemo.profileStamps !== null &&
+          item.prevMemo.profileIds.length === item.nextMemo.profileIds.length &&
+          item.prevMemo.profileIds.every((id, idx) => id === item.nextMemo.profileIds![idx])
+        ) {
+          const mergedStamps = item.nextMemo.profileStamps.map((st, idx) =>
+            item.prevMemo!.profileNorms![idx] !== item.nextMemo.profileNorms![idx] ||
+            profileStampsDifferNearNow(item.prevMemo!.profileStamps![idx], st, roundNow)
+              ? st
+              : item.prevMemo!.profileStamps![idx]!,
+          );
+          storedMemo = { ...item.nextMemo, profileStamps: mergedStamps };
+        } else if (!sentPartialProfiles && !sentFullProfiles) {
+          storedMemo = { ...item.nextMemo, profileStamps: item.prevMemo.profileStamps };
+        }
+      }
+      this.overviewMemo.set(item.ok, storedMemo);
+      this.overviewTold.delete(item.ok);
       if (!devicePatched && fullClients.length === 0) emptyDevices.push(item.ok);
     }
     for (const [patchJson, group] of patchGroups) {
@@ -1941,13 +2307,13 @@ export class Events {
               let unchanged = false;
               let nextText: string | undefined;
               if (prevMemo !== undefined) {
-                unchanged = memosEqual(prevMemo, next);
+                unchanged = memosEqual(prevMemo, next, now);
               } else if (prevText !== undefined) {
                 nextText = memoToText(next);
                 unchanged = prevText === nextText;
               }
               if (unchanged) {
-                this.overviewMemo.set(ok, next);
+                this.overviewMemo.set(ok, prevMemo !== undefined ? { ...next, profileStamps: prevMemo.profileStamps } : next);
                 this.overviewTold.delete(ok);
                 this.clearOverviewCountsLater(ok);
                 suppressed++;
@@ -1971,7 +2337,7 @@ export class Events {
               let deviceChangedKeys: string[] | null = null;
               if (prevMemo === undefined && prevText === undefined) initial++;
               else {
-                deviceChangedKeys = prevMemo !== undefined ? changedKeysFromKeyMemos(prevMemo, next) : overviewChangedKeys(prevText!, nextText ?? memoToText(next));
+                deviceChangedKeys = prevMemo !== undefined ? changedKeysFromKeyMemos(prevMemo, next, now) : overviewChangedKeys(prevText!, nextText ?? memoToText(next));
               }
               if (
                 deviceChangedKeys !== null &&

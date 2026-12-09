@@ -9,6 +9,7 @@ import type { Call } from "../core/calls.ts";
 import { AGY_FILE_INPUT_NAME, isThreadCommand, makeAgyFileInputName } from "../agy-file-input.ts";
 import * as chatTabs from "../chat-tabs.ts";
 import * as decisions from "../decisions.ts";
+import { FAILED_SHOWN_MS } from "../doing.ts";
 import { CoreError, asCoreError } from "../error.ts";
 import * as looks from "../looks.ts";
 import { t } from "../i18n.ts";
@@ -21,7 +22,8 @@ import { ofAddress } from "../workspace.ts";
 import { MOVED } from "../station/requests.ts";
 import type { SendTraceHandle } from "../station/send-trace.ts";
 import { arr as arrU, get as getU, hex, isObject, utf8 } from "../util.ts";
-import { PENDING_PREFIX, sentAs } from "./local.ts";
+import { keptCode } from "../notice-code.ts";
+import { PENDING_PREFIX, sentAs, type Change } from "./local.ts";
 import type { Views } from "./views.ts";
 import type { AccountDb } from "../db/account.ts";
 
@@ -77,6 +79,8 @@ export class ViewCalls {
   readonly #resumed = new WeakSet<AccountDb>();
   readonly #views: Views;
   readonly #deliveries = new Map<string, Deferred.Deferred<unknown, CoreError>>();
+  /// The archives held for their stations (local.ts `held`) being asked of them now (`#archiveAgain`), by change id.
+  readonly #archivingNow = new Set<number>();
   readonly #tails = new Map<string, Deferred.Deferred<unknown, CoreError>>();
   readonly #writes = new Map<string, Deferred.Deferred<unknown, CoreError>>();
   readonly #profileModels = new Map<string, ProfileModelsSlot>();
@@ -274,7 +278,7 @@ export class ViewCalls {
       let restoring = false;
       const result = yield* Effect.result(Effect.gen({ self: this }, function* () {
         // Its station down: not tried (each try waits for a station that is not there), sent once it is reached.
-        if (!this.#inner.stations.reachable(station) || this.#inner.stations.down(station)) return yield* Effect.fail(new CoreError("mesh", t("core-misc.call.waitingStation")));
+        if ((!this.#inner.stations.reachable(station) || this.#inner.stations.down(station)) && !this.#inner.stations.sleeping(station)) return yield* Effect.fail(new CoreError("mesh", t("core-misc.call.waitingStation")));
         if (entry.uploads?.length) {
           const files = yield* this.#inner.composers.uploaded(station, entry.uploads, retry);
           // The user may discard the queued message while its uploads are running.
@@ -340,7 +344,7 @@ export class ViewCalls {
       // A 400 is the station refusing the message as it is (a file it does not have: one that went up to another
       // station): sent again, it would be refused again.
       // Not reached (no answer at all): sent again once its station is (`stationBack`).
-      this.#local.outboxState(station, thread, id, result.failure.message, !restoring && result.failure.status === 400, result.failure.status === undefined && unreachedCode(result.failure));
+      this.#local.outboxState(station, thread, id, result.failure.message, !restoring && result.failure.status === 400, result.failure.status === undefined && unreachedCode(result.failure), keptCode(result.failure));
       trace?.failed();
       return yield* Effect.fail(result.failure);
     });
@@ -361,7 +365,7 @@ export class ViewCalls {
     if (tried === null) return;
     const [station, ask] = tried;
     // Its station down as it was asked for: asked once it is reached again (`stationBack`).
-    if (!this.#inner.stations.reachable(station) || this.#inner.stations.down(station)) {
+    if ((!this.#inner.stations.reachable(station) || this.#inner.stations.down(station)) && !this.#inner.stations.sleeping(station)) {
       this.#local.pendingFailed(key, t("core-misc.call.waitingStation"), true);
       this.#failPendingTraces(`p:${key}`);
       return;
@@ -383,7 +387,7 @@ export class ViewCalls {
         if (made._tag === "Failure") {
           // The station may have made the chat before its connection went away. It recognizes this request by its
           // client key, so the first message can continue to that same chat when the station comes back.
-          this.#local.pendingFailed(key, made.failure.message, made.failure.status === undefined && unreachedCode(made.failure));
+          this.#local.pendingFailed(key, made.failure.message, made.failure.status === undefined && unreachedCode(made.failure), keptCode(made.failure));
           this.#failPendingTraces(`p:${key}`);
           return;
         }
@@ -428,7 +432,7 @@ export class ViewCalls {
             if (this.#local.firstTry(now.station, key)) this.makeFirst(now.station, key);
             return;
           }
-          this.#local.firstFailed(station, key, made.failure.message);
+          this.#local.firstFailed(station, key, made.failure.message, keptCode(made.failure));
           this.#failPendingTraces(`f:${station}\u0000${key}`);
           return;
         }
@@ -450,6 +454,38 @@ export class ViewCalls {
       this.#local.outboxState(station, thread, id, null);
       this.#inner.runner.fork(Effect.ignore(this.deliver(station, thread, id, null, true), { log: "Unhandled", message: "message delivered" }));
     }
+    // and the chats archived here while it was not (or before the core last stopped) are archived of it
+    this.#sendHeld(station);
+  }
+
+  /// The archives held for `station` (local.ts `held`) asked of it, each once at a time (`#archivingNow`).
+  #sendHeld(station: string): void {
+    for (const change of this.#local.held(station)) {
+      if (!this.#archivingNow.has(change.id)) this.#inner.runner.fork(Effect.ignore(this.#archiveAgain(change), { log: "Unhandled", message: "chat archived" }));
+    }
+  }
+
+  /// An archive held for its station, asked of it now it is reached (`stationBack`): under way and failed as a call is
+  /// (`doing`), as nobody waits on it. Done: settled as an archive is. Refused: its row back, and why. Not reached again:
+  /// held still.
+  #archiveAgain(change: Change): Effect.Effect<void, CoreError> {
+    const inner = this.#inner;
+    const { id, station, thread, session } = change;
+    return Effect.gen({ self: this }, function* () {
+      const params = thread === null ? { station, session, archived: true } : { station, thread, session, archived: true };
+      const op = yield* request("chat.archive", params);
+      this.#archivingNow.add(id);
+      const doing = inner.doing.start("chat.archive", params, inner.host.nowMs());
+      const r = yield* Effect.result(this.#archiveInOrder(station, thread, session, inner.stations.perform(op, null))).pipe(
+        Effect.ensuring(Effect.sync(() => this.#archivingNow.delete(id))),
+      );
+      if (r._tag === "Failure" && r.failure.status === undefined && unreachedCode(r.failure)) return inner.doing.end(doing);
+      this.#local.changed(id, r._tag === "Success", inner.data.rowsRev(station));
+      if (r._tag === "Success") return inner.doing.end(doing);
+      inner.doing.fail(doing, r.failure.message);
+      yield* Effect.sleep(FAILED_SHOWN_MS); // timer: deadline of a failure shown, as a call's (core.ts)
+      inner.doing.end(doing);
+    });
   }
 
   /// What was on its way when the core last stopped goes on: messages sent and not answered, chats asked for.
@@ -472,6 +508,9 @@ export class ViewCalls {
         if (m.state === "sending" && (m.seq === undefined || m.seq === null)) this.#inner.runner.fork(Effect.ignore(this.deliver(station, thread, String(m.id), null), { log: "Unhandled", message: "message delivered" }));
       }
     }
+    // Its archives held for stations whose links are up already (a database opened after they came up: their
+    // `stationBack` came before it) go now; those of the others as their links come up.
+    for (const station of this.#local.heldStationsFor(db)) if (this.#inner.stations.online(station)) this.#sendHeld(station);
     this.#local.clearOpenedFor(db);
   }
 
@@ -491,20 +530,46 @@ export class ViewCalls {
       const at = station.indexOf("/");
       return inner.cloudSync.ensureVerifiedOwner(at >= 0 ? station.slice(0, at) : station);
     };
-    const send = (station: string, thread: number, message: J, ctx: SpanContext | null, session?: string | null) => {
+    const postOutboxRefusedCodes = new Set([
+      "cancelled",
+      "auth_stale",
+      "closed",
+      "core_restarted",
+      "invalid_params",
+      "bad_params",
+      "unauthenticated",
+      "access_revoked",
+      "auth_confirm_pending",
+      "storage",
+      "storage_failed",
+      "sql_error",
+      "host",
+      "gone",
+      "bad_message",
+    ]);
+    const send = (station: string, thread: number, message: J, ctx: SpanContext | null, at: readonly [number, number] | undefined, session?: string | null) => {
       // Copied to the chat's Slack and Feishu threads ticked (`chat.cc`).
       const ccTo = views.ccTo(station, thread);
       if (ccTo.length > 0) message.cc = ccTo;
       const prepared = this.#asFile(station, message, this.#agyTarget(station, thread, session ?? null));
       const restore = this.#restoreTarget(station, thread);
       if (restore !== null) prepared.restore = restore;
-      const id = views.outboxAdd(station, thread, prepared);
+      let id: string;
+      try {
+        id = views.outboxAdd(station, thread, prepared);
+      } catch (e) {
+        if (typeof prepared.inlineUpload === "string") inner.composers.release([{ id: prepared.inlineUpload }]);
+        return Effect.fail(asCoreError(e));
+      }
+      if (at !== undefined) inner.callOutboxKept.add(`${at[0]}/${at[1]}`);
       const trace = inner.sendTrace.start(station, { thread, session: session ?? this.#sessionFor(station, thread) });
-      return this.deliver(station, thread, id, ctx, false, trace);
+      return this.deliver(station, thread, id, ctx, false, trace).pipe(
+        Effect.mapError((err) => (postOutboxRefusedCodes.has(err.code) ? new CoreError("outbox_kept", err.message) : err)),
+      );
     };
-    handlers.chatSend = (_inner, call, _p, _at, ctx) => {
+    handlers.chatSend = (_inner, call, _p, at, ctx) => {
       const c = call as Of<"chatSend">;
-      return Effect.andThen(parse(c.station), Effect.andThen(ready(c.station), Effect.suspend(() => send(c.station, c.thread, outgoing(inner, c.station, c.text, c.attachments, c.quotes, c.client, c.uploads), ctx))));
+      return Effect.andThen(parse(c.station), Effect.andThen(ready(c.station), Effect.suspend(() => send(c.station, c.thread, outgoing(inner, c.station, c.text, c.attachments, c.quotes, c.client, c.uploads), ctx, at))));
     };
     handlers.chatCc = (_inner, call) => {
       const c = call as Of<"chatCc">;
@@ -535,18 +600,24 @@ export class ViewCalls {
         ),
       );
     };
-    handlers.chatSendTo = (_inner, call, _p, _at, ctx) => {
+    handlers.chatSendTo = (_inner, call, _p, at, ctx) => {
       const c = call as Of<"chatSendTo">;
       return Effect.andThen(ready(c.station), Effect.suspend((): Effect.Effect<unknown, CoreError> => {
         const message = outgoing(inner, c.station, c.text, c.attachments, c.quotes, c.client, c.uploads);
         const restore = this.#restoreTarget(c.station, null, c.session);
         if (restore !== null) message.restore = restore;
         const pending = local.pendingThread(c.station, c.session);
-        if (typeof pending === "number") return send(c.station, pending, message, ctx, c.session);
+        if (typeof pending === "number") return send(c.station, pending, message, ctx, at, c.session);
         if (pending === null) {
           const failed = local.pendingFailedNow(c.session);
           const queued = this.#asFile(c.station, message, this.#agyTarget(c.station, null, c.session));
-          const id = local.pendingQueue(c.session, queued);
+          let id: string | null;
+          try {
+            id = local.pendingQueue(c.session, queued);
+          } catch (e) {
+            if (typeof queued.inlineUpload === "string") inner.composers.release([{ id: queued.inlineUpload }]);
+            return Effect.fail(asCoreError(e));
+          }
           if (id === null) {
             if (typeof queued.inlineUpload === "string") inner.composers.release([{ id: queued.inlineUpload }]);
             return Effect.fail(CoreError.invalid(t("core-misc.call.no_chat")));
@@ -558,9 +629,16 @@ export class ViewCalls {
         }
         if (c.session.startsWith(PENDING_PREFIX)) return Effect.fail(CoreError.invalid(t("core-misc.call.no_chat")));
         const bound = local.firstWaits(c.station, c.session) ? null : views.boundThread(c.station, c.session);
-        if (bound !== null) return send(c.station, bound, message, ctx, c.session);
+        if (bound !== null) return send(c.station, bound, message, ctx, at, c.session);
         const queued = this.#asFile(c.station, message, this.#agyTarget(c.station, null, c.session));
-        const [id, ask] = local.firstQueue(c.station, c.session, queued);
+        let id: string;
+        let ask: boolean;
+        try {
+          [id, ask] = local.firstQueue(c.station, c.session, queued);
+        } catch (e) {
+          if (typeof queued.inlineUpload === "string") inner.composers.release([{ id: queued.inlineUpload }]);
+          return Effect.fail(asCoreError(e));
+        }
         const trace = inner.sendTrace.start(c.station, { session: c.session, onEnd: () => { this.#pendingTraces.delete(id); } });
         if (trace !== null) this.#pendingTraces.set(id, { trace, queueKey: `f:${c.station}\u0000${c.session}` });
         if (ask) this.makeFirst(c.station, c.session);
@@ -616,10 +694,12 @@ export class ViewCalls {
         const pending = local.pendingThread(c.station, c.session);
         if (typeof pending === "number") return handlers.chatDiscard!(inner, { kind: "chatDiscard", station: c.station, thread: pending, id: c.id }, progress, at, ctx);
         else if (pending === null) {
-          local.pendingDiscard(c.session, c.id);
+          const uploads = local.pendingDiscard(c.session, c.id);
+          if (uploads.length > 0) inner.composers.release(uploads);
           this.#takeTrace(c.id)?.failed();
         } else if (local.firstWaits(c.station, c.session)) {
-          local.firstDiscard(c.station, c.session, c.id);
+          const uploads = local.firstDiscard(c.station, c.session, c.id);
+          if (uploads.length > 0) inner.composers.release(uploads);
           this.#takeTrace(c.id)?.failed();
         } else return Effect.fail(CoreError.invalid(t("core-misc.call.no_chat")));
         return Effect.succeed(null);
@@ -652,8 +732,21 @@ export class ViewCalls {
             return null;
           }
         }
+        // Taken out again before its archive was asked of its station (held: the station not reached): taken back here
+        // alone, the station never told.
+        if (!c.archived && local.unhold(station, thread, session, (id) => self.#archivingNow.has(id))) return null;
         const change = local.changing(station, thread, session, {}, c.archived);
+        // Archived while its station is not reached: held, its row out of the lists meanwhile (across restarts too), and
+        // asked of the station as it is reached again (`stationBack`); so too where asking it now did not reach it.
+        if (c.archived && !inner.stations.online(station)) {
+          local.hold(change);
+          return { waiting: true };
+        }
         const result = yield* Effect.result(self.#archiveInOrder(station, thread, session, handlers.op!(inner, { kind: "op", op }, progress, at, ctx)));
+        if (c.archived && result._tag === "Failure" && result.failure.status === undefined && unreachedCode(result.failure)) {
+          local.hold(change);
+          return { waiting: true };
+        }
         local.changed(change, result._tag === "Success", inner.data.rowsRev(station));
         if (!c.archived && result._tag === "Success") inner.stations.checkRestores(station, { change });
         return yield* settle(result);
@@ -697,10 +790,10 @@ export class ViewCalls {
         const answer = decisions.answer(card, c.option);
         if (answer === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.no_option")));
         const [text, quotes] = answer;
-        return yield* send(c.station, c.thread, outgoing(inner, c.station, text, [], quotes, null), ctx);
+        return yield* send(c.station, c.thread, outgoing(inner, c.station, text, [], quotes, null), ctx, at);
       });
     };
-    handlers.decisionReply = (_inner, call, _p, _at, ctx) => {
+    handlers.decisionReply = (_inner, call, _p, at, ctx) => {
       const c = call as Of<"decisionReply">;
       const self = this;
       return Effect.gen(function* () {
@@ -710,7 +803,7 @@ export class ViewCalls {
         const reply = decisions.reply(card, c.text, extras);
         if (reply === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.reply_in_chat")));
         const [text, quotes] = reply;
-        return yield* send(c.station, c.thread, outgoing(inner, c.station, text, c.attachments, [...quotes, ...arr(c.quotes)], null, c.uploads), ctx);
+        return yield* send(c.station, c.thread, outgoing(inner, c.station, text, c.attachments, [...quotes, ...arr(c.quotes)], null, c.uploads), ctx, at);
       });
     };
     handlers.decisionDismiss = (_inner, call, progress, at, ctx) => {

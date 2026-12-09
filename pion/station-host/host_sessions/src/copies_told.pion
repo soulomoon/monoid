@@ -10,12 +10,16 @@ import "sql_db"
 struct StoreWatch {
   db : sql_db::Db
   mut seen : Int64
+  legacy_said : Bool
 }
 
-fn StoreWatch::new(db : sql_db::Db) -> StoreWatch { StoreWatch::{db:db,seen:changes_of(db)} }
+fn StoreWatch::new(db : sql_db::Db) -> StoreWatch {
+  let legacy_said = match db.has_schema("view", "legacy_said") { Ok(b) => b; Err(_) => false }
+  StoreWatch::{ db: db, seen: changes_of(db), legacy_said: legacy_said }
+}
 
 fn changes_of(db : sql_db::Db) -> Int64 {
-  match db.first("SELECT total_changes() AS n",[]) { Ok(Some(r)) => match sql_db::row_val(r,"n") { Num(n,_) => n.to_int64(); _ => 0L }; _ => 0L }
+  db.total_changes()
 }
 
 // Something this actor wrote since it looked last: a pass of the copies a moment from now; true when it did.
@@ -27,24 +31,45 @@ fn StoreWatch::look(self : StoreWatch, copies : Option[host_upkeep::CopiesHandle
   true
 }
 
-// A chat's `ws` (empty: the home workspace) and its threads, read before it is deleted.
-fn removed_of(db : sql_db::Db, key : String) -> (String,Array[Int64]) {
-  let ws = match db.first("SELECT ws FROM sessions WHERE key=?1",[base_codec::json_str(key)]) { Ok(Some(r)) => match sql_db::row_val(r,"ws") { Str(s) => s; _ => "" }; _ => "" }
+// A chat's confirmed workspace (`None` = unknown/query failed; `Some("")` = confirmed home; `Some(ws)` = joined)
+// and its threads read before deletion.
+struct RemovedChat {
+  ws : Option[String]
+  threads : Array[Int64]
+  threads_known : Bool
+}
+
+fn removed_of(db : sql_db::Db, key : String) -> RemovedChat {
+  let ws = match db.first("SELECT ws FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r,"ws") {
+      Str(s) => Some(s)
+      Null => Some("")
+      _ => None
+    }
+    _ => None
+  }
   let threads : Array[Int64] = []
+  let mut threads_known = false
   match db.all("SELECT thread FROM thread_sessions WHERE session=?1",[base_codec::json_str(key)]) {
-    Ok(rows) => { for r in rows { match sql_db::row_val(r,"thread") { Num(n,_) => threads.push(n.to_int64()); _ => () } } }
+    Ok(rows) => {
+      threads_known = true
+      for r in rows { match sql_db::row_val(r,"thread") { Num(n,_) => threads.push(n.to_int64()); _ => () } }
+    }
     Err(_) => ()
   }
-  (ws,threads)
+  RemovedChat::{ ws: ws, threads: threads, threads_known: threads_known }
 }
 
 // The chat deleted (store.ts `deleteSession`: `sessionRemoved`, and `threadRemoved` for each thread gone with it).
-fn tell_removed(copies : Option[host_upkeep::CopiesHandle], db : sql_db::Db, key : String, gone : (String,Array[Int64])) -> Unit {
+fn tell_removed(copies : Option[host_upkeep::CopiesHandle], db : sql_db::Db, key : String, gone : RemovedChat) -> Unit {
   let c = match copies { Some(c) => c; None => return }
-  let (ws,threads) = gone
+  let ws = match gone.ws { Some(w) => w; None => { c.poke(); return } }
   let went : Array[Int64] = []
-  for t in threads {
-    match db.first("SELECT 1 AS x FROM threads WHERE id=?1",[sql_db::int64_to_json(t)]) { Ok(Some(_)) => (); _ => went.push(t) }
+  for t in gone.threads {
+    match db.first("SELECT 1 AS x FROM threads WHERE id=?1",[sql_db::int64_to_json(t)]) {
+      Ok(None) => went.push(t)
+      _ => ()
+    }
   }
   c.removed(key,ws,went)
 }
@@ -52,4 +77,42 @@ fn tell_removed(copies : Option[host_upkeep::CopiesHandle], db : sql_db::Db, key
 // A chat's row changed in place here (archived, its settings, its login): told as the store tells it (`session`).
 fn told_session(owner : TurnOwner, key : String) -> Unit {
   match owner.copies { Some(c) => c.session(key); None => () }
+  match owner.told {
+    Some(f) => f([base_codec::json_obj([("type", base_codec::json_str("session")), ("key", base_codec::json_str(key))])])
+    None => ()
+  }
+}
+
+// Notifies member SSE listeners when a local session (and any threads deleted with it) is removed.
+// Never falls back to `ws: null` (home workspace) when workspace ownership is unknown or a thread lookup fails;
+// instead emits `resync` so listeners fail closed and re-read their own authorized workspace.
+fn tell_removed_events(owner : TurnOwner, db : sql_db::Db, key : String, gone : RemovedChat) -> Unit {
+  match owner.told {
+    Some(cb) => tell_removed_events_to(cb, db, key, gone)
+    None => ()
+  }
+}
+
+fn tell_removed_events_to(f : (Array[base_codec::Json]) -> Unit, db : sql_db::Db, key : String, gone : RemovedChat) -> Unit {
+  let ws = match gone.ws {
+    Some(w) => w
+    None => {
+      f([base_codec::json_obj([("type", base_codec::json_str("resync"))])])
+      return
+    }
+  }
+  let ws_json = if ws != "" { base_codec::json_str(ws) } else { base_codec::json_null() }
+  let rows : Array[base_codec::Json] = [base_codec::json_obj([("type", base_codec::json_str("sessionRemoved")), ("key", base_codec::json_str(key)), ("ws", ws_json)])]
+  let mut need_resync = !gone.threads_known
+  for t in gone.threads {
+    match db.first("SELECT 1 AS x FROM threads WHERE id=?1", [sql_db::int64_to_json(t)]) {
+      Ok(Some(_)) => ()
+      Ok(None) => rows.push(base_codec::json_obj([("type", base_codec::json_str("threadRemoved")), ("id", sql_db::int64_to_json(t)), ("ws", ws_json)]))
+      Err(_) => need_resync = true
+    }
+  }
+  if need_resync {
+    rows.push(base_codec::json_obj([("type", base_codec::json_str("resync"))]))
+  }
+  f(rows)
 }

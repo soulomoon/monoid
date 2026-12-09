@@ -1,0 +1,696 @@
+// Wave 3 Replica parity tests (real SQLite + real builders_replica + libstillfail_shell):
+// - station/test/replica-chat-bounded.test.ts (full 4-test parity: bounds, ID prefix isolation, 20 huge sessions, oversized head.name + U+2028/U+2029)
+// - station/test/replica-export-bounded.test.ts (EXPLAIN QUERY PLAN on all export reads, <=12 rows per-message pass over 200 chats)
+// - station/test/replica-export.test.ts (export -> restore -> delete -> incremental -> head-write failure -> interrupted take_back -> blocked file resume)
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+let RW3_HOME : String = "ws-home"
+let RW3_OTHER : String = "ws-other"
+let RW3_ORIGIN : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn rw3_tmp(tag : String) -> (String, String) {
+  let parent = station_sys::tmpdir()
+  let dir = parent + "/sf-rw3-" + tag + "-" + station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  (parent, dir)
+}
+
+fn rw3_open_db(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("open db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn rw3_str_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+fn rw3_jobj(fields : Array[(String, js_json::JValue)]) -> js_json::JValue {
+  let out : Array[(Array[Int], js_json::JValue)] = []
+  for i in 0..<fields.length() {
+    out.push((js_json::utf16_units(fields[i].0), fields[i].1))
+  }
+  js_json::JValue::Obj(out)
+}
+
+fn rw3_jget(v : js_json::JValue, key : String) -> Option[js_json::JValue] {
+  match v {
+    js_json::JValue::Obj(fields) => {
+      for i in 0..<fields.length() {
+        if js_json::sanitize_str(fields[i].0) == key { return Some(fields[i].1) }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn rw3_exists(path : String) -> Bool {
+  station_sys::lstat_raw(path).is_some()
+}
+
+fn rw3_read_bytes(path : String) -> Bytes {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => b
+    Err(_) => panic("read_file_strict failed: " + path)
+  }
+}
+
+fn rw3_read_text(path : String) -> String {
+  rw3_read_bytes(path).to_string()
+}
+
+fn rw3_jstr(v : js_json::JValue, key : String) -> String {
+  match rw3_jget(v, key) {
+    Some(js_json::JValue::Str(u)) => js_json::sanitize_str(u)
+    _ => ""
+  }
+}
+
+fn rw3_jnum(v : js_json::JValue, key : String) -> Double {
+  match rw3_jget(v, key) {
+    Some(js_json::JValue::Num(d)) => d
+    _ => 0.0
+  }
+}
+
+fn rw3_jbool(v : js_json::JValue, key : String) -> Bool {
+  match rw3_jget(v, key) {
+    Some(js_json::JValue::Bool(b)) => b
+    _ => false
+  }
+}
+
+fn rw3_jarr(v : js_json::JValue, key : String) -> Array[js_json::JValue] {
+  match rw3_jget(v, key) {
+    Some(js_json::JValue::Arr(xs)) => xs
+    _ => []
+  }
+}
+
+fn rw3_nothing_told() -> js_json::JValue {
+  rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([])),
+    ("removedSessions", js_json::JValue::Arr([])),
+    ("removedThreads", js_json::JValue::Arr([])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+}
+
+fn rw3_places(wss : Array[(String, String)]) -> js_json::JValue {
+  let list : Array[js_json::JValue] = []
+  for i in 0..<wss.length() {
+    list.push(rw3_jobj([
+      ("workspace", js_json::JValue::Str(js_json::utf16_units(wss[i].0))),
+      ("name", js_json::JValue::Str(js_json::utf16_units(wss[i].1))),
+    ]))
+  }
+  rw3_jobj([
+    ("home", js_json::JValue::Str(js_json::utf16_units(RW3_HOME))),
+    ("workspaces", js_json::JValue::Arr(list)),
+  ])
+}
+
+fn rw3_drain(exp : builders_replica::Exporter, told : js_json::JValue) -> js_json::JValue {
+  let mut p = match exp.pass(told) {
+    Ok(v) => v
+    Err(e) => panic("export pass failed: " + e)
+  }
+  for _ in 0..<40 {
+    if !rw3_jbool(p, "more") { return p }
+    p = match exp.pass(rw3_nothing_told()) {
+      Ok(v) => v
+      Err(e) => panic("export drain pass failed: " + e)
+    }
+  }
+  p
+}
+
+fn rw3_insert_chat(db : sql_db::Db, data : String, key : String, ws : Option[String], messages : Int) -> Int64 {
+  let ws_j = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+  let work = data + "/sessions/chat/" + key + "/workspace"
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,created_at,last_active_at,ws) VALUES(?1,'chat','thread','claude','cc',?2,?3,?4,1,1,?5)",
+      [base_codec::json_str(key), base_codec::json_str(work), base_codec::json_str("t-" + key), base_codec::json_str("Chat " + key), ws_j],
+    ).is_ok(),
+    "insert session " + key,
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at) VALUES('chat','c',?1,?2,'p@x',1)",
+      [base_codec::json_str("t-" + key), base_codec::json_str("Chat " + key)],
+    ).is_ok(),
+    "insert thread " + key,
+  )
+  let tid_rows = match db.all("SELECT id FROM threads WHERE surface = 'chat' AND channel = 'c' AND thread_ts = ?1", [base_codec::json_str("t-" + key)]) {
+    Ok(rs) => rs
+    Err(e) => panic("select tid: " + e.message)
+  }
+  let tid = match tid_rows[0].get("id") {
+    Some(Num(d, _)) => d.to_int64()
+    _ => panic("missing tid")
+  }
+  debug_assert(
+    db.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'chat',1)",
+      [base_codec::json_int64(tid), base_codec::json_str(key)],
+    ).is_ok(),
+    "insert thread_sessions",
+  )
+  for i in 0..<messages {
+    let ts = key + "." + i.to_string()
+    let text = key + " says " + i.to_string()
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,?2,?3,'message','person','p@x',?4,'[]',?5)",
+        [base_codec::json_int64(tid), base_codec::json_int(i + 1), base_codec::json_str(ts), base_codec::json_str(text), base_codec::json_int(i + 1)],
+      ).is_ok(),
+      "insert entry",
+    )
+  }
+  tid
+}
+
+fn rw3_stdout_frame(chat_val : js_json::JValue) -> String {
+  "{\"chat\":" + js_json::stringify_line(chat_val) + "}\n"
+}
+
+test "w3 replica-chat-bounded: bounds, prefix isolation, 20 huge sessions, and oversized head.name + U+2028/U+2029" {
+  let (parent, data) = rw3_tmp("chatb")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  // 1. 400 messages (2/3 longer than 16384 bytes), station notices, 25 sessions (last left), plus another chat.
+  let big_tid = rw3_insert_chat(db, data, "chat:big", None, 0)
+  let long_tail = rw3_str_repeat("字", 6000)
+  debug_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let mut seq = 1
+      for i in 0..<400 {
+        let text = if i % 3 == 2 { "said " + i.to_string() } else { "long " + i.to_string() + " " + long_tail }
+        let ak = if i % 2 == 0 { "person" } else { "agent" }
+        let author = if i % 2 == 0 { "p@x" } else { "chat:big" }
+        debug_assert(
+          d.run(
+            "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,?2,?3,'message',?4,?5,?6,'[]',?7)",
+            [base_codec::json_int64(big_tid), base_codec::json_int(seq), base_codec::json_str("big." + i.to_string()), base_codec::json_str(ak), base_codec::json_str(author), base_codec::json_str(text), base_codec::json_int(seq)],
+          ).is_ok(),
+          "insert big entry",
+        )
+        seq += 1
+        if i % 50 == 0 {
+          debug_assert(
+            d.run(
+              "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,?2,?3,'message','station','station',?4,'[]',?5)",
+              [base_codec::json_int64(big_tid), base_codec::json_int(seq), base_codec::json_str("note." + i.to_string()), base_codec::json_str("notice " + i.to_string()), base_codec::json_int(seq)],
+            ).is_ok(),
+            "insert station notice",
+          )
+          seq += 1
+        }
+      }
+      for s in 0..<25 {
+        let key = "chat:extra" + s.to_string()
+        let left_j = if s == 24 { base_codec::json_int(999) } else { base_codec::json_null() }
+        debug_assert(
+          d.run(
+            "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'chat','thread','codex','cx','/w',?1,1,1)",
+            [base_codec::json_str(key)],
+          ).is_ok(),
+          "insert extra session",
+        )
+        debug_assert(
+          d.run(
+            "INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES(?1,?2,'chat',?3,?4)",
+            [base_codec::json_int64(big_tid), base_codec::json_str(key), base_codec::json_int(10 + s), left_j],
+          ).is_ok(),
+          "insert extra thread_session",
+        )
+      }
+      // Chats 2..12 for ID prefix isolation (1 beside 10, 11, 12).
+      for k in 2..<13 {
+        let _ = rw3_insert_chat(d, data, "chat:n" + k.to_string(), None, 3)
+      }
+      Ok(())
+    }).is_ok(),
+    "tx big chat",
+  )
+
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, replica, data, RW3_ORIGIN, fn() -> Double { 1700000000000.0 }) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "big")]))
+  let passed = rw3_drain(exp, rw3_nothing_told())
+  exp.close()
+  db.close()
+
+  let heads = match rw3_jget(passed, "heads") { Some(h) => h; None => panic("no heads") }
+  let home_head = match rw3_jget(heads, RW3_HOME) { Some(h) => h; None => panic("no home head") }
+  let gen = rw3_jstr(home_head, "gen")
+  let gen_dir = replica + "/own/" + RW3_HOME + "/" + gen
+  let work = replica + "/chat-read.db"
+
+  let read = match builders_replica::read_chat(client, "/", gen_dir, work, big_tid.to_double(), 200, 16384, 1048576) {
+    Ok(v) => v
+    Err(e) => panic("read_chat big: " + e)
+  }
+  debug_assert(rw3_jstr(read, "origin") == RW3_ORIGIN, "origin matches")
+  let entries = rw3_jarr(read, "entries")
+  debug_assert(entries.length() > 0 && entries.length() < 200, "bytes bound hit before 200 entries")
+  let frame = rw3_stdout_frame(read)
+  debug_assert(frame.to_bytes().length() <= 1048576, "stdout <= CHAT_BYTES")
+  let mut any_cut = false
+  let mut prev_n = -1.0
+  for i in 0..<entries.length() {
+    let e = entries[i]
+    debug_assert(rw3_jstr(e, "text").to_bytes().length() <= 16384, "entry text <= CHAT_TEXT")
+    debug_assert(rw3_jstr(e, "author_kind") != "station", "no station notice")
+    debug_assert(!rw3_jstr(e, "text").contains("chat:n2 says"), "no other chat text")
+    if rw3_jbool(e, "cut") { any_cut = true }
+    let n = rw3_jnum(e, "n")
+    debug_assert(n > prev_n, "entries oldest first")
+    prev_n = n
+  }
+  debug_assert(any_cut, "long text was cut")
+  debug_assert(rw3_jstr(entries[entries.length() - 1], "text").starts_with("long 399 "), "last message last")
+  debug_assert(rw3_jnum(read, "earlier").to_int() == 400 - entries.length(), "earlier count exact")
+  let sess = rw3_jarr(read, "sessions")
+  debug_assert(sess.length() == 20, "sessions capped at 20")
+  debug_assert(rw3_jstr(sess[0], "key") == "chat:extra23", "newest active session first (extra24 left)")
+  debug_assert(!rw3_exists(work), "scratch fold removed after read_chat")
+
+  // Absent chat returns thread: null, entries: []
+  let none_read = match builders_replica::read_chat(client, "/", gen_dir, work, 987654.0, 200, 16384, 1048576) {
+    Ok(v) => v
+    Err(e) => panic("read_chat absent: " + e)
+  }
+  debug_assert(match rw3_jget(none_read, "thread") { Some(js_json::JValue::Null) => true; _ => false }, "absent thread is null")
+  debug_assert(rw3_jarr(none_read, "entries").length() == 0, "absent entries empty")
+
+  // Prefix isolation: chat 10 and 11 only have their own entries and sessions.
+  for id in [10, 11] {
+    let r = match builders_replica::read_chat(client, "/", gen_dir, work, id.to_double(), 200, 16384, 1048576) {
+      Ok(v) => v
+      Err(e) => panic("read_chat id: " + e)
+    }
+    let es = rw3_jarr(r, "entries")
+    debug_assert(es.length() == 3, "prefix-isolated chat has exact 3 entries")
+    debug_assert(rw3_jarr(r, "sessions").length() == 1, "prefix-isolated chat has exact 1 session")
+  }
+
+  // 2. 20 huge sessions + oversized head.name (65536) + U+2028/U+2029 strictly fit 65536 stdout budget.
+  let (parent2, data2) = rw3_tmp("chatu")
+  let db2_path = data2 + "/stillfail.db"
+  let db2 = rw3_open_db(db2_path)
+  let tid2 = rw3_insert_chat(db2, data2, "chat:u0", None, 3)
+  let sep_chunk = rw3_str_repeat("\u{2028}\u{2029}", 160)
+  let model_str = rw3_str_repeat("m", 180)
+  let cwd_str = "/" + sep_chunk + rw3_str_repeat("x", 400)
+  let ws_str = "/" + sep_chunk + rw3_str_repeat("y", 400)
+  debug_assert(
+    db2.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for s in 0..<20 {
+        let pad = if s < 10 { "0" + s.to_string() } else { s.to_string() }
+        let key = "chat:sep-" + pad
+        debug_assert(
+          d.run(
+            "INSERT INTO sessions(key,connect,scope,runtime,profile,model,title,cwd,workspace,token,created_at,last_active_at) VALUES(?1,'chat','thread','codex','cx',?2,?3,?4,?5,?1,1,1)",
+            [base_codec::json_str(key), base_codec::json_str(model_str), base_codec::json_str(key + "-" + sep_chunk), base_codec::json_str(cwd_str), base_codec::json_str(ws_str)],
+          ).is_ok(),
+          "insert sep session",
+        )
+        debug_assert(
+          d.run(
+            "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'chat',?3)",
+            [base_codec::json_int64(tid2), base_codec::json_str(key), base_codec::json_int(10 + s)],
+          ).is_ok(),
+          "join sep session",
+        )
+      }
+      Ok(())
+    }).is_ok(),
+    "tx sep sessions",
+  )
+  let replica2 = data2 + "/replica"
+  let exp2 = match builders_replica::Exporter::new(client, "/", db2_path, replica2, data2, RW3_ORIGIN, fn() -> Double { 1700000000000.0 }) {
+    Ok(e) => e
+    Err(e) => panic("exp2: " + e)
+  }
+  exp2.set_places(rw3_places([(RW3_HOME, "u")]))
+  let passed2 = rw3_drain(exp2, rw3_nothing_told())
+  exp2.close()
+  db2.close()
+  let gen2 = rw3_jstr(match rw3_jget(match rw3_jget(passed2, "heads") { Some(h) => h; None => panic("h2") }, RW3_HOME) { Some(h) => h; None => panic("hh2") }, "gen")
+  let gen2_dir = replica2 + "/own/" + RW3_HOME + "/" + gen2
+  // Overwrite head.json name with 65536 'N's.
+  let head_path = gen2_dir + "/head.json"
+  let head_raw = rw3_read_text(head_path)
+  let head_j = match base_codec::json_parse(head_raw) { Ok(j) => j; Err(e) => panic("parse head: " + e) }
+  match head_j {
+    Obj(fields) => base_codec::json_obj_set(fields, "name", base_codec::json_str(rw3_str_repeat("N", 65536)))
+    _ => panic("head not obj")
+  }
+  debug_assert(station_sys::write_file_atomic(head_path, base_codec::json_stringify(head_j).to_bytes()), "write oversized head.json")
+
+  let work2 = replica2 + "/chat-read.db"
+  let budget = 65536
+  // (a) Present thread
+  let present = match builders_replica::read_chat(client, "/", gen2_dir, work2, tid2.to_double(), 200, 16384, budget) {
+    Ok(v) => v
+    Err(e) => panic("read_chat present: " + e)
+  }
+  let out_present = rw3_stdout_frame(present)
+  debug_assert(out_present.to_bytes().length() <= budget, "present stdout <= 65536, got " + out_present.to_bytes().length().to_string())
+  debug_assert(out_present.contains("\\u2028") && out_present.contains("\\u2029"), "line separators escaped")
+  debug_assert(rw3_jstr(present, "name").length() == 400, "present head.name bounded to 400")
+  let psess = rw3_jarr(present, "sessions")
+  debug_assert(psess.length() > 0 && psess.length() < 20, "present sessions trimmed within 65536")
+  debug_assert(rw3_jstr(psess[0], "key") == "chat:sep-19", "newest sep session kept first")
+  // (b) Absent thread with 65536-char head.name
+  let missing = match builders_replica::read_chat(client, "/", gen2_dir, work2, 987654.0, 200, 16384, budget) {
+    Ok(v) => v
+    Err(e) => panic("read_chat missing: " + e)
+  }
+  let out_missing = rw3_stdout_frame(missing)
+  debug_assert(out_missing.to_bytes().length() <= budget, "missing stdout <= 65536")
+  debug_assert(match rw3_jget(missing, "thread") { Some(js_json::JValue::Null) => true; _ => false }, "missing thread null")
+  debug_assert(rw3_jstr(missing, "name").length() == 400, "missing head.name bounded to 400")
+
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+  let _ = remove_tree_under_root(parent2, data2)
+}
+
+test "w3 replica-export-bounded: EQP index proof and <=12 row pass over 200 chats" {
+  let (parent, data) = rw3_tmp("expb")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  // 1. EXPLAIN QUERY PLAN on every export read statement against real station_store schema.
+  let small_tables = [
+    "sessions", "threads", "thread_sessions", "runtime_sessions", "closed_cards",
+    "entry_proposals", "proposal_outcomes", "deferred_files",
+    "reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed", "pins", "opened_chats", "shown_chats",
+  ]
+  let thread_marks = ["reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed", "shown_chats"]
+  let queries : Array[(String, String, Array[base_codec::Json])] = [
+    ("entriesPage", "SELECT rowid AS _rowid, * FROM entries WHERE thread = ? AND n > ? ORDER BY n LIMIT ?", [base_codec::json_int(1), base_codec::json_int(0), base_codec::json_int(10)]),
+    ("lettersPage", "SELECT rowid AS _rowid, * FROM letters WHERE thread = ? AND n > ? ORDER BY n LIMIT ?", [base_codec::json_int(1), base_codec::json_int(0), base_codec::json_int(10)]),
+    ("turnsPage", "SELECT rowid AS _rowid, * FROM turns WHERE rowid > ? ORDER BY rowid LIMIT ?", [base_codec::json_int(0), base_codec::json_int(10)]),
+    ("turnsEnded", "SELECT rowid AS _rowid, * FROM turns INDEXED BY turns_ended WHERE ended_at > ?1 OR (ended_at = ?1 AND rowid > ?2) ORDER BY ended_at, rowid LIMIT ?3", [base_codec::json_int(0), base_codec::json_int(0), base_codec::json_int(10)]),
+    ("sessionByKey", "SELECT * FROM sessions WHERE key = ?", [base_codec::json_str("s")]),
+    ("threadById", "SELECT * FROM threads WHERE id = ?", [base_codec::json_int(1)]),
+    ("threadSessions", "SELECT * FROM thread_sessions WHERE thread = ?", [base_codec::json_int(1)]),
+    ("sessionThreads", "SELECT * FROM thread_sessions WHERE session = ?", [base_codec::json_str("s")]),
+    ("runtimeSessions", "SELECT * FROM runtime_sessions WHERE session_key = ?", [base_codec::json_str("s")]),
+    ("sessionTurns", "SELECT rowid AS _rowid, * FROM turns WHERE session_key = ? ORDER BY started_at DESC LIMIT 2", [base_codec::json_str("s")]),
+    ("closedCards", "SELECT * FROM closed_cards WHERE thread = ?", [base_codec::json_int(1)]),
+    ("entryProposals", "SELECT * FROM entry_proposals WHERE thread = ?", [base_codec::json_int(1)]),
+    ("proposalOutcomes", "SELECT * FROM proposal_outcomes WHERE thread = ?", [base_codec::json_int(1)]),
+    ("deferredFiles", "SELECT * FROM deferred_files WHERE thread = ?", [base_codec::json_int(1)]),
+    ("openedChats", "SELECT * FROM opened_chats WHERE child_station = '' AND child = ?", [base_codec::json_str("s")]),
+    ("threadWs", "SELECT s.ws AS ws FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ?", [base_codec::json_int(1)]),
+  ]
+  for t in small_tables {
+    queries.push(("page of " + t, "SELECT rowid AS _rowid, * FROM " + t + " WHERE rowid > ? ORDER BY rowid LIMIT ?", [base_codec::json_int(0), base_codec::json_int(10)]))
+  }
+  for t in thread_marks {
+    queries.push((t + " of thread", "WITH RECURSIVE viewers(viewer) AS (SELECT (SELECT viewer FROM " + t + " ORDER BY viewer LIMIT 1) UNION ALL SELECT (SELECT viewer FROM " + t + " WHERE viewer > v.viewer ORDER BY viewer LIMIT 1) FROM viewers v WHERE v.viewer IS NOT NULL) SELECT m.* FROM viewers v CROSS JOIN " + t + " m ON m.viewer = v.viewer AND m.thread = ? WHERE v.viewer IS NOT NULL", [base_codec::json_int(1)]))
+  }
+  queries.push(("pins of session", "WITH RECURSIVE viewers(viewer) AS (SELECT (SELECT viewer FROM pins ORDER BY viewer LIMIT 1) UNION ALL SELECT (SELECT viewer FROM pins WHERE viewer > v.viewer ORDER BY viewer LIMIT 1) FROM viewers v WHERE v.viewer IS NOT NULL) SELECT m.* FROM viewers v CROSS JOIN pins m ON m.viewer = v.viewer AND m.session = ? WHERE v.viewer IS NOT NULL", [base_codec::json_str("s")]))
+  for q in queries {
+    let (name, sql, params) = q
+    let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+      Ok(rs) => rs
+      Err(e) => panic("EQP failed for " + name + ": " + e.message)
+    }
+    let mut has_search = false
+    for r in rows {
+      let d = match r.get("detail") { Some(Str(s)) => s; _ => "" }
+      if d.starts_with("SEARCH ") { has_search = true }
+      if d.starts_with("SCAN ") {
+        let ok_scan = d.starts_with("SCAN CONSTANT ROW") || d.starts_with("SCAN v") || (d.contains("USING COVERING INDEX sqlite_autoindex_") && sql.contains("ORDER BY viewer LIMIT 1"))
+        debug_assert(ok_scan, "unexpected full table SCAN in " + name + ": " + d)
+      }
+    }
+    debug_assert(has_search, "missing SEARCH in " + name)
+  }
+
+  // 2. 200 chats x 20 messages -> single-message incremental pass reads <= 12 rows; fresh reopen reads <= small*2 + 10.
+  let tids : Array[Int64] = []
+  debug_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<200 {
+        tids.push(rw3_insert_chat(d, data, "chat:" + i.to_string(), None, 20))
+      }
+      Ok(())
+    }).is_ok(),
+    "tx 200 chats",
+  )
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, replica, data, RW3_ORIGIN, fn() -> Double { 1.0 }) {
+    Ok(e) => e
+    Err(e) => panic("exp: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "x")]))
+  let _ = rw3_drain(exp, rw3_nothing_told())
+  // Insert 1 message on chat:7 and notify session + thread.
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,21,'new','message','person','p@x','hello','[]',21)",
+      [base_codec::json_int64(tids[7])],
+    ).is_ok(),
+    "insert 1 msg",
+  )
+  let told = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([js_json::JValue::Str(js_json::utf16_units("chat:7"))])),
+    ("threads", js_json::JValue::Arr([js_json::JValue::Num(tids[7].to_double())])),
+    ("removedSessions", js_json::JValue::Arr([])),
+    ("removedThreads", js_json::JValue::Arr([])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let after = match exp.pass(told) { Ok(v) => v; Err(e) => panic("after pass: " + e) }
+  debug_assert(rw3_jnum(after, "wrote").to_int() == 1, "wrote == 1")
+  let read_rows = rw3_jnum(after, "read").to_int()
+  debug_assert(read_rows <= 12, "per-message pass read " + read_rows.to_string() + " > 12 rows")
+  exp.close()
+
+  // Fresh reopen reads only small tables, never chat messages.
+  let mut small_count = 0
+  for t in small_tables {
+    match db.all("SELECT COUNT(*) AS n FROM " + t, []) {
+      Ok(rs) => match rs[0].get("n") { Some(Num(d, _)) => small_count += d.to_int(); _ => () }
+      Err(e) => panic("count " + t + ": " + e.message)
+    }
+  }
+  let again = match builders_replica::Exporter::new(client, "/", db_path, replica, data, RW3_ORIGIN, fn() -> Double { 1.0 }) {
+    Ok(e) => e
+    Err(e) => panic("again: " + e)
+  }
+  again.set_places(rw3_places([(RW3_HOME, "x")]))
+  let first = match again.pass(rw3_nothing_told()) { Ok(v) => v; Err(e) => panic("first: " + e) }
+  debug_assert(rw3_jnum(first, "wrote").to_int() == 0, "nothing changed on reopen")
+  let first_read = rw3_jnum(first, "read").to_int()
+  debug_assert(first_read <= small_count * 2 + 10, "reopen read " + first_read.to_string() + " > " + (small_count * 2 + 10).to_string())
+  again.close()
+
+  db.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "w3 replica-export: export, delete fold, incremental batch, head failure recovery, and take_back resume/refusal" {
+  let (parent, data) = rw3_tmp("expe2e")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  let t_a = rw3_insert_chat(db, data, "chat:a", None, 2)
+  let t_gone = rw3_insert_chat(db, data, "chat:gone", None, 2)
+  let _ = rw3_insert_chat(db, data, "chat:o", Some(RW3_OTHER), 2)
+  // Attachment on chat:a
+  let uploads = data + "/sessions/chat/chat:a/workspace/uploads"
+  debug_assert(station_sys::mkdir_p(uploads), "mkdir uploads")
+  let pic_path = uploads + "/pic.png"
+  debug_assert(station_sys::write_file_atomic(pic_path, "a picture".to_bytes()), "write pic.png")
+  let att_json = "[{\"name\":\"pic.png\",\"path\":\"" + pic_path + "\"}]"
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,3,'a.pic','message','person','p@x','see pic',?2,3)",
+      [base_codec::json_int64(t_a), base_codec::json_str(att_json)],
+    ).is_ok(),
+    "insert pic entry",
+  )
+
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, replica, data, RW3_ORIGIN, fn() -> Double { 1000.0 }) {
+    Ok(e) => e
+    Err(e) => panic("exp: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "laptop"), (RW3_OTHER, "laptop there")]))
+  let p1 = rw3_drain(exp, rw3_nothing_told())
+  let h1 = match rw3_jget(match rw3_jget(p1, "heads") { Some(h) => h; None => panic("h1") }, RW3_HOME) { Some(h) => h; None => panic("hh1") }
+  debug_assert(rw3_jnum(h1, "chats").to_int() == 2, "home has 2 chats initially")
+  // Nothing changed -> wrote == 0
+  let noop = match exp.pass(rw3_nothing_told()) { Ok(v) => v; Err(e) => panic("noop: " + e) }
+  debug_assert(rw3_jnum(noop, "wrote").to_int() == 0, "wrote == 0 when nothing changed")
+
+  // Delete chat:gone -> folded at once into 1 batch without chat:gone.
+  debug_assert(db.run("DELETE FROM entries WHERE thread = ?1", [base_codec::json_int64(t_gone)]).is_ok(), "del entries")
+  debug_assert(db.run("DELETE FROM thread_sessions WHERE thread = ?1", [base_codec::json_int64(t_gone)]).is_ok(), "del ts")
+  debug_assert(db.run("DELETE FROM threads WHERE id = ?1", [base_codec::json_int64(t_gone)]).is_ok(), "del thread")
+  debug_assert(db.run("DELETE FROM sessions WHERE key = 'chat:gone'", []).is_ok(), "del session")
+  let del_told = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([])),
+    ("removedSessions", js_json::JValue::Arr([rw3_jobj([("key", js_json::JValue::Str(js_json::utf16_units("chat:gone"))), ("ws", js_json::JValue::Null)])])),
+    ("removedThreads", js_json::JValue::Arr([rw3_jobj([("id", js_json::JValue::Num(t_gone.to_double())), ("ws", js_json::JValue::Null)])])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let p_del = rw3_drain(exp, del_told)
+  let h_del = match rw3_jget(match rw3_jget(p_del, "heads") { Some(h) => h; None => panic("hd") }, RW3_HOME) { Some(h) => h; None => panic("hhd") }
+  debug_assert(rw3_jarr(h_del, "batches").length() == 1, "folded into 1 batch after delete")
+  debug_assert(rw3_jnum(h_del, "chats").to_int() == 1, "1 home chat remains after delete")
+
+  // Incremental message + thread rename -> wrote == 1, to == before + 1.
+  let before_to = rw3_jnum(h_del, "to").to_int()
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,4,'later','message','person','p@x','one more','[]',4)", [base_codec::json_int64(t_a)]).is_ok(), "ins later")
+  debug_assert(db.run("UPDATE threads SET title = 'Renamed' WHERE id = ?1", [base_codec::json_int64(t_a)]).is_ok(), "rename thread")
+  let inc_told = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([js_json::JValue::Num(t_a.to_double())])),
+    ("removedSessions", js_json::JValue::Arr([])),
+    ("removedThreads", js_json::JValue::Arr([])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let p_inc = match exp.pass(inc_told) { Ok(v) => v; Err(e) => panic("p_inc: " + e) }
+  let h_inc = match rw3_jget(match rw3_jget(p_inc, "heads") { Some(h) => h; None => panic("hi") }, RW3_HOME) { Some(h) => h; None => panic("hhi") }
+  debug_assert(rw3_jnum(p_inc, "wrote").to_int() == 1, "incremental wrote == 1")
+  debug_assert(rw3_jnum(h_inc, "to").to_int() == before_to + 1, "to advanced by 1")
+
+  // Head-write failure recovery: block head.json with a directory -> pass returns Err -> unblock -> next pass recovers row.
+  let gen = rw3_jstr(h_inc, "gen")
+  let gen_dir = replica + "/own/" + RW3_HOME + "/" + gen
+  let head_file = gen_dir + "/head.json"
+  let head_kept = gen_dir + "/head.kept"
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,5,'lost?','message','person','p@x','said as pass failed','[]',5)", [base_codec::json_int64(t_a)]).is_ok(), "ins lost")
+  debug_assert(station_sys::rename(head_file, head_kept), "move head.json aside")
+  debug_assert(station_sys::mkdir_p(head_file), "block head.json with dir")
+  debug_assert(exp.pass(rw3_nothing_told()).is_err(), "pass fails when head.json blocked")
+  debug_assert(remove_tree_under_root(gen_dir, head_file).is_ok(), "remove blocking dir")
+  debug_assert(station_sys::rename(head_kept, head_file), "restore head.json")
+  let p_rec = rw3_drain(exp, rw3_nothing_told())
+  let h_rec = match rw3_jget(match rw3_jget(p_rec, "heads") { Some(h) => h; None => panic("hr") }, RW3_HOME) { Some(h) => h; None => panic("hhr") }
+  debug_assert(rw3_jnum(h_rec, "to").to_int() == before_to + 2, "recovered pass numbered on from prior head")
+
+  // Stage restore into a fresh station, first blocking uploads dir to test pending -> resume!
+  let files_obj = match rw3_jget(h_rec, "files") { Some(js_json::JValue::Obj(fs)) => fs; _ => panic("no files in head") }
+  let hashes : Array[String] = []
+  for i in 0..<files_obj.length() { hashes.push(js_json::sanitize_str(files_obj[i].0)) }
+  let src_map = match exp.sources(hashes) { Ok(v) => v; Err(e) => panic("sources: " + e) }
+  exp.close()
+  db.close()
+
+  let (parent_to, to) = rw3_tmp("expto")
+  let to_db_path = to + "/stillfail.db"
+  let to_db = rw3_open_db(to_db_path)
+  to_db.close()
+  let restore_copy = to + "/restore/copy"
+  let restore_gen_log = restore_copy + "/" + gen + "/log"
+  let restore_files = restore_copy + "/files"
+  debug_assert(station_sys::mkdir_p(restore_gen_log) && station_sys::mkdir_p(restore_files), "mkdir restore copy")
+  // Copy head.json, batches, and attachment files
+  let h_bytes = rw3_read_bytes(head_file)
+  debug_assert(station_sys::write_file_atomic(restore_copy + "/" + gen + "/head.json", h_bytes), "copy head")
+  let batches = rw3_jarr(h_rec, "batches")
+  for i in 0..<batches.length() {
+    let bn = match batches[i] { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => "" }
+    let bb = rw3_read_bytes(gen_dir + "/log/" + bn)
+    debug_assert(station_sys::write_file_atomic(restore_gen_log + "/" + bn, bb), "copy batch")
+  }
+  for h in hashes {
+    let sp = rw3_jstr(src_map, h)
+    let fb = rw3_read_bytes(sp)
+    debug_assert(station_sys::write_file_atomic(restore_files + "/" + h, fb), "copy file")
+  }
+  let ready_json = "{\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"" + gen + "\",\"name\":\"laptop\",\"from\":\"x\"}"
+  debug_assert(station_sys::write_file_atomic(to + "/restore/ready.json", ready_json.to_bytes()), "write ready.json")
+
+  // Block uploads directory with a regular file -> take_back puts rows in, sets pending=true, keeps restore/ready.json!
+  let to_uploads = to + "/sessions/chat/chat:a/workspace/uploads"
+  debug_assert(station_sys::mkdir_p(to + "/sessions/chat/chat:a/workspace"), "mkdir to ws")
+  debug_assert(station_sys::write_file_atomic(to_uploads, "in the way".to_bytes()), "block uploads")
+  let _ = match builders_replica::take_back(client, "/", to, to_db_path, 5.0) { Ok(v) => v; Err(e) => panic("take_back blocked: " + e) }
+  let pending_txt = rw3_read_text(to + "/replica/restored.json")
+  let pending_j = match base_codec::json_parse(pending_txt) { Ok(j) => j; Err(e) => panic("parse pending: " + e) }
+  debug_assert(jtrue(pending_j, "pending"), "blocked take_back marks pending=true")
+  debug_assert(jstr(pending_j, "reason") == "error", "blocked take_back reason=error")
+  debug_assert(rw3_exists(to + "/restore/ready.json"), "ready.json kept for retry")
+
+  // Unblock uploads and re-run take_back -> succeeds without refusing own chats, places pic.png, removes restore/!
+  debug_assert(station_sys::unlink(to_uploads), "remove blocker")
+  let _ = match builders_replica::take_back(client, "/", to, to_db_path, 6.0) { Ok(v) => v; Err(e) => panic("take_back resume: " + e) }
+  let done_txt = rw3_read_text(to + "/replica/restored.json")
+  let done_j = match base_codec::json_parse(done_txt) { Ok(j) => j; Err(e) => panic("parse done: " + e) }
+  debug_assert(!jtrue(done_j, "pending"), "resumed take_back pending=false")
+  debug_assert(match base_codec::json_get(done_j, "error") { Some(Null) => true; _ => false }, "resumed take_back error=null")
+  debug_assert(!rw3_exists(to + "/restore"), "restore dir removed after success")
+  debug_assert(rw3_read_text(to_uploads + "/pic.png") == "a picture", "attachment restored with exact contents")
+  let formerly_txt = rw3_read_text(to + "/replica/formerly.json")
+  debug_assert(formerly_txt.contains(RW3_ORIGIN), "formerly.json records origin")
+  // Verify restored DB has chat:a with recovered message and excludes chat:gone and chat:o
+  let check_db = rw3_open_db(to_db_path)
+  let r_rec = match check_db.all("SELECT COUNT(*) AS n FROM entries WHERE text = 'said as pass failed'", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(match r_rec[0].get("n") { Some(Num(d, _)) => d.to_int() == 1; _ => false }, "recovered row in restored DB")
+  let r_other = match check_db.all("SELECT COUNT(*) AS n FROM sessions WHERE key IN ('chat:gone','chat:o')", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(match r_other[0].get("n") { Some(Num(d, _)) => d.to_int() == 0; _ => false }, "deleted & other-ws chats absent")
+  check_db.close()
+
+  // Another restore into non-empty station -> refused with reason="notEmpty" and restore/ removed!
+  let restore2_gen = to + "/restore/copy/1-00000000/log"
+  debug_assert(station_sys::mkdir_p(restore2_gen), "mkdir restore2")
+  let h2_j = match base_codec::json_parse(h_bytes.to_string()) { Ok(j) => j; Err(e) => panic("parse h2: " + e) }
+  match h2_j { Obj(fs) => base_codec::json_obj_set(fs, "gen", base_codec::json_str("1-00000000")); _ => panic("h2 obj") }
+  debug_assert(station_sys::write_file_atomic(to + "/restore/copy/1-00000000/head.json", base_codec::json_stringify(h2_j).to_bytes()), "copy head2")
+  for i in 0..<batches.length() {
+    let bn = match batches[i] { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => "" }
+    let bb = rw3_read_bytes(gen_dir + "/log/" + bn)
+    debug_assert(station_sys::write_file_atomic(restore2_gen + "/" + bn, bb), "copy batch2")
+  }
+  let ready2 = "{\"origin\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"1-00000000\",\"name\":\"other\",\"from\":\"x\"}"
+  debug_assert(station_sys::write_file_atomic(to + "/restore/ready.json", ready2.to_bytes()), "write ready2")
+  let _ = match builders_replica::take_back(client, "/", to, to_db_path, 7.0) { Ok(v) => v; Err(e) => panic("take_back non-empty: " + e) }
+  let ref_txt = rw3_read_text(to + "/replica/restored.json")
+  let ref_j = match base_codec::json_parse(ref_txt) { Ok(j) => j; Err(e) => panic("parse ref: " + e) }
+  debug_assert(jstr(ref_j, "reason") == "notEmpty", "non-empty station refused with notEmpty")
+  debug_assert(!rw3_exists(to + "/restore"), "refused restore dir cleaned up")
+
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+  let _ = remove_tree_under_root(parent_to, to)
+}

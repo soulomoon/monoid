@@ -29,7 +29,7 @@ import { copilotDoor } from "../share/copilot-door.ts";
 import { CopilotDriver } from "../agents/copilot.ts";
 import { CodebuddyDriver } from "../agents/codebuddy.ts";
 import { KiroDriver } from "../agents/kiro.ts";
-import { Jobs, notifyEndpoint, screenEndpoint } from "../jobs/jobs.ts";
+import { Jobs, liveMachine, notifyEndpoint, screenEndpoint } from "../jobs/jobs.ts";
 import { candidates as modelsRun } from "./model-choice.ts";
 import { liveMemory } from "../jobs/memory.ts";
 import { WorkspaceWatch, workspaceWorking, type WorkspaceReading } from "../jobs/workspace-size.ts";
@@ -59,7 +59,7 @@ import { Computer, computerTools } from "../tools/computer.ts";
 import { archiveTools } from "../tools/archive.ts";
 import { chatTools } from "../tools/chat.ts";
 import { projectTools } from "../tools/projects.ts";
-import { type AgentsDoor, type PeerRoute, openAgentsDoor } from "../tools/http.ts";
+import { type AgentsDoor, type PeerRoute, mcpSocket, openAgentsDoor } from "../tools/http.ts";
 import { jobTools } from "../tools/jobs.ts";
 import { forwardTools } from "../tools/forward.ts";
 import { Forwards } from "../mesh/peer-forward.ts";
@@ -103,7 +103,7 @@ import { buildWorkspaceActivity } from "./workspace-activity-builder.ts";
 import { buildConversationBackfill } from "./conversation-backfill.ts";
 import { buildSessionCounts } from "./session-count-builder.ts";
 import { PostBlockBuilder } from "./post-block-builder.ts";
-import { roomOfSoon } from "./footprint.ts";
+import { closeFootprintProgram, peekFootprintProgram, roomOfSoon } from "./footprint.ts";
 import { InternalChat } from "./internal.ts";
 import { ARCHIVE_UPKEEP_STARTUP_GRACE_MS, expireArchived, nextArchiveUpkeepAt, relieveLowDiskFull, runArchiveUpkeepIfDue, startAutoArchiveTimer } from "./lifecycle.ts";
 import { fromPeer, sharedTitle, sender } from "./messages.ts";
@@ -321,7 +321,7 @@ export const AgentsLive = (control: Control) =>
       const copilot = new CopilotDriver({ data, lend: (p, rejected) => sharing!.lendCopilot(p, rejected) });
       const codebuddy = new CodebuddyDriver({ data });
       const hermes = new HermesDriver({ data });
-      const agy = new AgyDriver({ data, lent: { borrowed: (p) => borrowed(p), write: (p) => sharing!.lendAgy(p) } });
+      const agy = new AgyDriver({ data, upstreamProxy: true, lent: { borrowed: (p) => borrowed(p), write: (p) => sharing!.lendAgy(p) } });
       const kiro = new KiroDriver({ data, restoreSignIn: (home) => accounts.logins.restoreKiro(home) });
       // What the station before this one left, taken up (`start`): until then the codex app-servers its runners keep are
       // the sessions' that ran on them (agents/codex.ts `takenUp`).
@@ -450,12 +450,20 @@ export const AgentsLive = (control: Control) =>
       hub.hold("starting");
       // Background jobs and web services: their agents told through the hub; a service's link is its session's page
       // with its port.
+      let memoryHolding = () => false;
       const jobs = new Jobs({
         store,
         data,
         program: hub.program(),
         homeWorkspace: () => hub.wsOf(null),
         jobsEnds: (ids) => readers.jobsEnds(ids),
+        machine: {
+          ...liveMachine,
+          pressure: async () => {
+            const p = await liveMachine.pressure();
+            return (p === "normal" || p === null) && memoryHolding() ? "high" : p;
+          },
+        },
         notify: (session, text) => {
           try {
             hub.notify(session, text);
@@ -475,7 +483,7 @@ export const AgentsLive = (control: Control) =>
         data,
         store,
         jobs,
-        jobsEnds: (ids) => readers.jobsEnds(ids),
+        jobsEnds: (ids, interactive) => readers.jobsEnds(ids, undefined, { background: interactive !== true }),
         notify: (session, text) => hub.notify(session, text),
         places: hub.places,
         bus: meshBus,
@@ -532,6 +540,7 @@ export const AgentsLive = (control: Control) =>
       const memory = liveMemory({ data, store, jobs, notify: (session, text) => hub.notify(session, text),
         clock: hub.clock, runnerNames: (runners) => hub.runnerNameSessions(runners), directory: (dir) => hub.sessionInDirectory(dir),
         processJobs: hub.processJobLookup() });
+      memoryHolding = () => memory.holdingQueue();
       memory.start();
       yield* Effect.addFinalizer(() => Effect.promise(() => memory.close()));
       // Tasks of stations no longer in the workspace, or no longer allowed, stop: once the mesh is up, and as the roster
@@ -766,7 +775,7 @@ export const AgentsLive = (control: Control) =>
         },
         ask: (station, req) => remote.ask(station, req),
       });
-      remote.setMcp((peer, req) => managedMcp.handlePeer(peer, req as Record<string, unknown>));
+      remote.setMcp((peer, req, workspace) => managedMcp.handlePeer(peer, req as Record<string, unknown>, workspace));
       const mcpAsks = new ManagedMcpAsks({
         managedMcp,
         config,
@@ -843,6 +852,7 @@ export const AgentsLive = (control: Control) =>
       const colabFor = (workspace?: string) => colabAccountsFor(accounts.profiles(), workspace ?? null, homeWorkspace());
       const sandboxesFor = (workspace?: string) => effectiveSandboxes(config.raw(), colabFor(workspace).length);
       remote.setColabAccounts(colabFor);
+      remote.setColabQuota((id) => accounts.health(id).quota);
       remote.setSandboxes(sandboxesFor);
       jobs.setColabAccounts(colabFor);
       jobs.setSandboxes((name, workspace) => sandboxesFor(workspace).find((s) => s.name === name) ?? null);
@@ -955,8 +965,13 @@ export const AgentsLive = (control: Control) =>
       // The program that puts transcripts and workspaces away (sessions/packed-mb.ts), when one was made: let go under the
       // machine's pressure while nothing is asked of it, and ended with the agents (an ask under way failed, as at a
       // handover: the next process does it again).
-      readers.onTrim(() => packed.trimIdle() + (peekPackedProgram()?.trimIdle() ?? 0));
-      yield* Effect.addFinalizer(() => Effect.promise(() => peekPackedProgram()?.close() ?? Promise.resolve()));
+      readers.onTrim(() => packed.trimIdle() + (peekPackedProgram()?.trimIdle() ?? 0) + (peekFootprintProgram()?.trimIdle() ?? 0));
+      yield* Effect.addFinalizer(() => Effect.promise(async () => {
+        await Promise.all([
+          peekPackedProgram()?.close() ?? Promise.resolve(),
+          closeFootprintProgram(),
+        ]);
+      }));
       // Not asked of them before the process before has handed over: what it carries says where each reading stands.
       hub.live.handover = previous;
       // Where each checklist was read to, for the next process to read on from (not back, at each update), and where each
@@ -1211,20 +1226,23 @@ export const AgentsLive = (control: Control) =>
         }
         // Every session of before taken up: a model server none of them is on is kept warm from here, then ended.
         modelServers.settled();
+        // The system cards whose request no longer waits, closed quietly; then each part's deadlines (system-cards.ts).
+        hub.systemCards.start();
         // The launcher's socket; on its own, as the launcher's ports.rs would: the port config.json names; else the one
         // remembered (the agents left running know it), 4750 on the machine's own data directory, any free one.
         const named = config.raw()?.http?.port;
         const notified = (authorization: string | undefined, body: Buffer) => notifyEndpoint(jobs, authorization, body);
         const screened = (authorization: string | undefined, body: Buffer) => screenEndpoint(jobs, authorization, body);
-        if (control.mcpFd !== undefined) door = await openAgentsDoor({ fd: control.mcpFd }, mcp, notified, peerRoute, partRoutes, screened);
+        const unixMcp = platform.hasUnixSockets ? mcpSocket(data) : undefined;
+        if (control.mcpFd !== undefined) door = await openAgentsDoor({ fd: control.mcpFd }, mcp, notified, peerRoute, partRoutes, screened, unixMcp);
         // Behind the launcher's entrance (launcher.ts `ports`): any port here, its port the one agents are told.
-        else if (control.ports) door = await openAgentsDoor({ port: 0, shown: control.ports.mcp }, mcp, notified, peerRoute, partRoutes, screened);
+        else if (control.ports) door = await openAgentsDoor({ port: 0, shown: control.ports.mcp }, mcp, notified, peerRoute, partRoutes, screened, unixMcp);
         else {
           const remembered = rememberedMcpPort(data);
           const tries = portsToTry(named === undefined ? undefined : Number(named), remembered, 4750, ownData(data));
           for (const [i, port] of tries.entries()) {
             try {
-              door = await openAgentsDoor({ port }, mcp, notified, peerRoute, partRoutes, screened);
+              door = await openAgentsDoor({ port }, mcp, notified, peerRoute, partRoutes, screened, unixMcp);
               break;
             } catch (error) {
               // The one remembered is passed over whatever keeps it; the usual one only when it is taken.

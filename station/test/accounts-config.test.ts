@@ -7,6 +7,7 @@ import { needsKey, runtimesOf } from "../src/accounts/profiles.ts";
 import { accessEnv, billedPerUse, codexOverrides, dshRoute, OPENCODE, piRoute, profileEnv, profileRuntimes, vertexAccount, vertexKeyFile } from "../src/agents/profiles.ts";
 import { groupOf } from "../src/agents/providers.ts";
 import type { Profile } from "../src/agents/runtime.ts";
+import { agyCatalog } from "../src/agents/agy.ts";
 import { hubConfig, refusesModel, runs, spelling } from "../src/sessions/config.ts";
 import { fingerprint, resolvedModel } from "../src/sessions/decision.ts";
 import { fitsModel, pickProfile, serves } from "../src/sessions/pool.ts";
@@ -263,6 +264,43 @@ test("a subscription runs only what its tier's check lists of the models it name
   );
   assert.deepEqual(devin.profiles[0]!.named, ["fusion-gpt-6-sol-sidekick-swe-2-medium"]);
   assert.deepEqual(devin.profiles[0]!.models, ["fusion-gpt-6-sol-sidekick-swe-2-medium", "gpt-6-sol"]);
+
+  // Closed-catalog agy-only API providers (google-vertex) also drop stale config.json models omitted by live check.models,
+  // while keeping configured models when unchecked.
+  const sa = JSON.stringify({ type: "service_account", project_id: "p", client_email: "b@p.iam.gserviceaccount.com", private_key: "k" });
+  const vertexChecked = hubConfig(
+    {
+      profiles: [
+        { id: "vx", home: "homes/vx", access: { kind: "api-provider", provider: "google-vertex", key: sa }, model: "claude-opus-5-5", models: ["claude-opus-5-5", "gemini-4-neon"] },
+        { id: "vx-unchecked", home: "homes/vx2", access: { kind: "api-provider", provider: "google-vertex", key: sa }, models: ["claude-opus-5-5", "gemini-4-neon"] },
+      ],
+    },
+    "/data",
+    (id) => (id === "vx" ? ["gemini-4-neon", "gemini-4-hydrogen"] : null),
+  );
+  const vxById = Object.fromEntries(vertexChecked.profiles.map((p) => [p.id, p]));
+  assert.deepEqual(vxById.vx!.named, ["gemini-4-neon"]);
+  assert.deepEqual(vxById.vx!.models, ["gemini-4-neon", "gemini-4-hydrogen"]);
+  assert.equal(vxById.vx!.model, undefined);
+  assert.deepEqual(vxById["vx-unchecked"]!.models, ["claude-opus-5-5", "gemini-4-neon"]);
+
+  // Valid agy thinking-tier spellings (e.g. gemini-4-neon-high) stay in named and model when agyCatalog folds
+  // gemini-4-neon-low/high into base gemini-4-neon.
+  const folded = agyCatalog(["gemini-4-neon-low", "gemini-4-neon-high"]).models;
+  assert.deepEqual(folded, ["gemini-4-neon"]);
+  const vertexTiered = hubConfig(
+    {
+      profiles: [
+        { id: "vx-tier", home: "homes/vx-tier", access: { kind: "api-provider", provider: "google-vertex", key: sa }, model: "gemini-4-neon-high", models: ["claude-opus-5-5", "gemini-4-neon-high"] },
+      ],
+    },
+    "/data",
+    () => folded,
+  );
+  assert.deepEqual(vertexTiered.profiles[0]!.named, ["gemini-4-neon-high"]);
+  assert.equal(vertexTiered.profiles[0]!.model, "gemini-4-neon-high");
+  assert.equal(vertexTiered.profiles[0]!.models.includes("claude-opus-5-5"), false);
+  assert.equal(vertexTiered.profiles[0]!.models.includes("gemini-4-neon-high"), true);
 });
 
 test("disabledModels filters enabled models per profile without affecting sibling profiles", () => {

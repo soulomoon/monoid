@@ -1,0 +1,174 @@
+// Slack Socket Mode `events_api` `agent_session_stopped` classification and
+// conditional-ACK helper (only ACK after the stop handler confirms success).
+
+import "base_codec"
+
+fn slack_valid_event_ts(s : String) -> Bool {
+  let t = s.trim()
+  if t == "" { return false }
+  match base_codec::json_parse(t) {
+    Ok(Num(n, _)) => n > 0.0
+    _ => false
+  }
+}
+
+/// Extracts a valid `slack-stop` `ConnectInboundEvent` from a Slack Socket Mode
+/// `events_api` envelope when `event.type == "agent_session_stopped"`.
+/// Returns `None` if the event is not a valid stop event (caller may ACK & ignore).
+fn parse_slack_stop_envelope(
+  msg : base_codec::Json,
+  connect_id : String,
+  workspace : String,
+  team_id : String,
+  bind_runtime : String,
+  bind_profile : String,
+  ack : Channel[Bool],
+) -> Option[ConnectInboundEvent] {
+  let payload = base_codec::json_get(msg, "payload").unwrap_or(base_codec::json_null())
+  let ev = base_codec::json_get(payload, "event").unwrap_or(base_codec::json_null())
+  if j_str(ev, "type") != "agent_session_stopped" { return None }
+  let ch = j_str(ev, "channel")
+  let tts = j_str(ev, "thread_ts")
+  let ets = j_str(ev, "event_ts")
+  if ch == "" || tts == "" || !slack_valid_event_ts(ets) { return None }
+  let ev_team = j_str(payload, "team_id")
+  let tid = if ev_team != "" { ev_team } else { team_id }
+  let local_at = match slack_local_at_ms(connect_id, ets) {
+    Some(ms) => ms.to_string()
+    None => ""
+  }
+  Some(ConnectInboundEvent::{
+    kind: "slack-stop",
+    connect_id,
+    workspace,
+    surface: "slack:" + tid,
+    channel: ch,
+    thread_ts: tts,
+    message_ts: ets,
+    author: j_str(ev, "user"),
+    text: local_at,
+    attachments: None,
+    is_mention: false,
+    bind_runtime,
+    bind_profile,
+    explicit_runtime: "",
+    explicit_model: "",
+    ack: Some(ack),
+    files_json: "",
+    quoted: "",
+    from_bot: false,
+  })
+}
+
+/// Dispatches a parsed `slack-stop` event to `inbound` and waits for its confirmation
+/// before returning `true` (safe to ACK to Slack) or `false` (do NOT ACK so Slack retries).
+fn dispatch_slack_stop_and_wait(
+  inbound : Channel[ConnectInboundEvent],
+  ev : ConnectInboundEvent,
+  ack : Channel[Bool],
+  timeout_ms : Int64,
+) -> Bool {
+  if !inbound.send(move ev) { return false }
+  match ack.recv_timeout(timeout_ms) {
+    Ok(Some(true)) => true
+    _ => false
+  }
+}
+
+// ── Slack HTTP Date-header clock offset wiring (`slack.ts` `localAt`) ────────────────────────────
+
+let SLACK_CLOCK_OFFSETS : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+fn parse_dec_int(s : String) -> Option[Int] {
+  let t = s.trim()
+  if t == "" || t.length() > 9 { return None }
+  let mut v = 0
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    v = v * 10 + (c - 48)
+  }
+  Some(v)
+}
+
+fn month_num_of(mon : String) -> Option[Int] {
+  match mon {
+    "Jan" => Some(1); "Feb" => Some(2); "Mar" => Some(3); "Apr" => Some(4)
+    "May" => Some(5); "Jun" => Some(6); "Jul" => Some(7); "Aug" => Some(8)
+    "Sep" => Some(9); "Oct" => Some(10); "Nov" => Some(11); "Dec" => Some(12)
+    _ => None
+  }
+}
+
+/// Converts a civil UTC date `(year, month 1..12, day 1..31)` to days since 1970-01-01 (Howard Hinnant algorithm).
+fn days_from_civil(y0 : Int, m : Int, d : Int) -> Int64 {
+  let y = if m <= 2 { y0 - 1 } else { y0 }
+  let era = (if y >= 0 { y } else { y - 399 }) / 400
+  let yoe = y - era * 400
+  let mp = m + (if m > 2 { -3 } else { 9 })
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era.to_int64() * 146097L + doe.to_int64() - 719468L
+}
+
+/// Parses an RFC 7231 IMF-fixdate HTTP `Date` header value (e.g. `Tue, 14 Nov 2023 22:13:20 GMT`) to epoch ms.
+fn parse_http_date_ms(raw : String) -> Option[Int64] {
+  let s = raw.trim()
+  let comma = s.index_of(",")
+  let rest = if comma >= 0 { s.slice(comma + 1, s.length()).trim() } else { s }
+  let parts : Array[String] = []
+  for p in rest.split(" ") { if p != "" { parts.push(p) } }
+  if parts.length() < 4 { return None }
+  let day = match parse_dec_int(parts[0]) { Some(v) if v >= 1 && v <= 31 => v; _ => return None }
+  let mon = match month_num_of(parts[1]) { Some(v) => v; None => return None }
+  let year = match parse_dec_int(parts[2]) { Some(v) if v >= 1970 && v <= 9999 => v; _ => return None }
+  let hms = parts[3].split(":")
+  if hms.length() != 3 { return None }
+  let hh = match parse_dec_int(hms[0]) { Some(v) if v >= 0 && v <= 23 => v; _ => return None }
+  let mm = match parse_dec_int(hms[1]) { Some(v) if v >= 0 && v <= 59 => v; _ => return None }
+  let ss = match parse_dec_int(hms[2]) { Some(v) if v >= 0 && v <= 60 => v; _ => return None }
+  let days = days_from_civil(year, mon, day)
+  let secs = days * 86400L + hh.to_int64() * 3600L + mm.to_int64() * 60L + ss.to_int64()
+  Some(secs * 1000L)
+}
+
+fn extract_http_date_header(head : String) -> Option[String] {
+  for line in head.split("\n") {
+    let trimmed = line.replace("\r", "").trim()
+    let colon = trimmed.index_of(":")
+    if colon > 0 {
+      let name = trimmed.slice(0, colon).trim()
+      if name == "Date" || name == "date" || name == "DATE" {
+        let hdr_v = trimmed.slice(colon + 1, trimmed.length()).trim()
+        if hdr_v != "" { return Some(hdr_v) }
+      }
+    }
+  }
+  None
+}
+
+/// Records `local_now_ms - server_date_ms` for `connect_id` whenever a Slack HTTP response includes a valid `Date` header
+/// (accepts either a full HTTP header block containing `Date: ...` or a bare IMF-fixdate value).
+fn slack_record_http_date(connect_id : String, head : String, local_now_ms : Int64) -> Option[Int64] {
+  if connect_id == "" || head == "" { return None }
+  let date_val = match extract_http_date_header(head) { Some(v) => v; None => head }
+  let server_ms = match parse_http_date_ms(date_val) { Some(ms) => ms; None => return None }
+  let offset = local_now_ms - server_ms
+  let m = SLACK_CLOCK_OFFSETS.lock()
+  m.set(connect_id, offset)
+  SLACK_CLOCK_OFFSETS.unlock()
+  Some(offset)
+}
+
+/// Maps a Slack `event_ts` (seconds string) to station local epoch ms using the last observed Slack HTTP `Date` offset,
+/// or `None` when no `Date` header has been observed for `connect_id`.
+pub fn slack_stop_local_at_ms(connect_id : String, event_ts : String) -> Option[Int64] {
+  let m = SLACK_CLOCK_OFFSETS.lock()
+  let offset_opt = m.get(connect_id)
+  SLACK_CLOCK_OFFSETS.unlock()
+  let offset = match offset_opt { Some(v) => v; None => return None }
+  match base_codec::json_parse(event_ts.trim()) {
+    Ok(Num(sec, _)) if sec > 0.0 => Some((sec * 1000.0).to_int64() + offset)
+    _ => None
+  }
+}

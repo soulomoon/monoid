@@ -6,23 +6,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createSocket } from "node:dgram";
 import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Station, Twins, addon, closers, commandOf, controlPlane, fresh, mcp, readJson, skip, turn, until } from "./cross-engine-harness.ts";
-
-async function freeUdpPort(): Promise<number> {
-  for (let port = 20000 + Math.floor(Math.random() * 10000); ; port = 20000 + ((port - 20000 + 1) % 12000)) {
-    const socket = createSocket("udp4");
-    const bound = await new Promise<boolean>((r) => {
-      socket.once("error", () => r(false));
-      socket.bind(port, "127.0.0.1", () => r(true));
-    });
-    await new Promise<void>((r) => socket.close(() => r()));
-    if (bound) return port;
-  }
-}
+import { Station, Twins, addon, closers, commandOf, controlPlane, fresh, mcp, skip, turn, until } from "./cross-engine-harness.ts";
 
 const git = (dir: string, ...args: string[]) =>
   execFileSync("git", ["-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_TERMINAL_PROMPT: "0" }, stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -37,8 +24,7 @@ test("a Node station's repository, setting and a chat's job moved to a Pion one 
     twins.client = await addon!.bind({ secretKey: randomBytes(32), alpns: [Buffer.from("client/1")], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
     closers.push(() => void twins.client.close().catch(() => undefined));
     twins.scripts = fresh("scripts-items");
-    const [nodePort, pionPort] = [await freeUdpPort(), await freeUdpPort()];
-    twins.stations = [await twins.station("node", { port: nodePort, later: true }), await twins.station("pion", { port: pionPort, later: true })];
+    twins.stations = [await twins.station("node", { peer: true, later: true }), await twins.station("pion", { peer: true, later: true })];
     const [node, pion] = twins.stations as [Station, Station];
     setConfig(node, { agentEnv: { FOO: "from node", BAR: "only node has it" } });
     setConfig(pion, { agentEnv: { FOO: "pion's" } });
@@ -46,7 +32,7 @@ test("a Node station's repository, setting and a chat's job moved to a Pion one 
     const gitAt = ["/usr/bin/git", "/bin/git", "/usr/local/bin/git"].find((g) => existsSync(g))!;
     for (const s of twins.stations) if (!existsSync(join(s.bin, "git"))) symlinkSync(gitAt, join(s.bin, "git"));
     for (const s of twins.stations) await twins.launch(s);
-    for (const s of twins.stations) await until(`${s.kind}: online at the plane`, () => readJson(join(s.data, "run", "presence.json"))?.online === true, s.tail, 30_000);
+    await twins.wirePeers(twins.stations);
     assert.ok(commandOf(pion.takenOver().at(-1)!).includes("stillfail-station-pion"), `pion: ${commandOf(pion.takenOver().at(-1)!)}`);
     const both = () => `${node.tail()}\n--- pion ---\n${pion.tail()}`;
     const page = async () => (await node.ask("GET", `/move?to=${pion.id}`)).json;

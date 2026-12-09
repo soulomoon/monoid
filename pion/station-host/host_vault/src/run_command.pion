@@ -1,8 +1,10 @@
 import "base_codec"
 import "host_runtime"
+import "jscase"
 import "lock"
 import "proc"
 import "sql_db"
+import "station_common"
 import "station_sys"
 import "station_vault"
 
@@ -122,7 +124,7 @@ fn run_command(w : World, grant : RunGrant, command : String, cwd : String, env 
 }
 
 pub fn grant_error(e : GrantError) -> String {
-  match e { Refused(_,why) => why; Storage => "vault storage unavailable" }
+  match e { Refused(_,why) => why; Gone(_,why) => why; Storage => "vault storage unavailable" }
 }
 
 // A grant's command for the station it was granted on (`runOn`): what that station is asked (`vault.run`, its id,
@@ -159,7 +161,7 @@ pub enum Run {
 
 // secret_run: `command` with grant `id` (secrets.ts `run`), here in `cwd`; a grant for commands on another station
 // is claimed here and handed back to be sent there, `under` the session's directory there.
-pub fn VaultDoor::run(self : VaultDoor,w : World,caller : Caller,home : String,id : String,command : String,cwd : String,under : String,station : String,env : String,seconds : Int64,base : Array[(String,String)]) -> Result[Run,String] {
+pub fn VaultDoor::run(self : VaultDoor,w : World,caller : Caller,home : String,id : String,command : String,cwd : String,under : String,station : String,env : String,seconds : Int64,base : Array[(String,String)],stop : Option[host_runtime::CancelToken] = None) -> Result[Run,String] {
   if id == "" || command.trim() == "" || command.contains("\x00") { return Err("grant and command are required") }
   if env != "" && !station_vault::is_valid_env_name(env) { return Err("env must be a variable name") }
   let db = match sql_db::Db::attach(self.actor.path) { Ok(db) => db; Err(_) => return Err("vault storage unavailable") }
@@ -172,14 +174,14 @@ pub fn VaultDoor::run(self : VaultDoor,w : World,caller : Caller,home : String,i
     Err(e) => { db.close(); return Err(grant_error(e)) }
   }
   let claim = if local {
-    claim_plain(db,caller,home,id,mode,clock_now_ms(w)/1000L,plain)
+    self.actor.claim_plain_checked(db,caller,home,id,mode,clock_now_ms(w)/1000L,plain,stop=stop)
   } else {
     self.actor.claim_locked(caller,home,id,mode,clock_now_ms(w)/1000L)
   }
   db.close()
   let grant = match claim { Ok(g) => g; Err(e) => return Err(grant_error(e)) }
   let asked = station.trim()
-  if asked != "" && asked != grant.run_on && asked != grant.run_on_name {
+  if asked != "" && asked != grant.run_on && jscase::lower(asked) != jscase::lower(grant.run_on_name) {
     return Err(if grant.run_on != "" { "This grant is for commands on " + grant.run_on_name + ": run them there (station \"" + grant.run_on_name + "\", or none), or ask again." } else { "This grant is for commands on this station: to run them on " + asked + ", ask again with secret_use {station: \"" + asked + "\"}." })
   }
   let variable = if env == "" { grant.variable } else { env }
@@ -200,23 +202,42 @@ pub fn VaultDoor::run(self : VaultDoor,w : World,caller : Caller,home : String,i
 
 // Whether a grant sent to another station is still on, renewed by its use there (`vault.used`): until when.
 pub fn VaultDoor::used(self : VaultDoor,w : World,remote : Remote) -> Option[Int64] {
-  if self.active(w,remote.caller,remote.home,remote.grant) { Some(remote.grant.until) } else { None }
+  let now = clock_now_ms(w)/1000L
+  if remote.grant.locked {
+    let state = match vault_lock(w,self.data,self.station,remote.caller.workspace) { Some(st) => st; None => return None }
+    if !grant_device_active(state, remote.grant) { return None }
+    return self.actor.renew_locked(remote.caller,remote.home,remote.grant,now)
+  }
+  let plain = fn() -> Bool { plain_library(w,self.data,remote.caller.workspace) }
+  let db = match sql_db::Db::attach(self.actor.path) { Ok(d) => d; Err(_) => return None }
+  let until = renew_plain(db,remote.caller,remote.home,remote.grant,now,plain)
+  db.close()
+  until
 }
 
 // A grant's command run here with its secret given as its mode says, while `active` (incoming.ts `runWith`).
-pub fn VaultDoor::execute(self : VaultDoor,w : World,grant : RunGrant,command : String,cwd : String,variable : String,seconds : Int64,base : Array[(String,String)],keep : Keep) -> Result[Ran,String] {
-  if grant.mode == "env" {
+// Holds automatic station updates for the entire lifetime of the command (updates/holds.ts).
+pub fn VaultDoor::execute(self : VaultDoor,w : World,grant : RunGrant,command : String,cwd : String,variable : String,seconds : Int64,base : Array[(String,String)],keep : Keep,trust_file : String = "",used_hosts : Option[Channel[String]] = None) -> Result[Ran,String] {
+  let hold = host_runtime::UpdateHold::acquire()
+  let res = if grant.mode == "env" {
     let active = match keep {
       Sent(until) => fn() -> Bool { sent_grant_active(w, until) }
       Held(_, _) => fn() -> Bool { true }
     }
-    return execute_env(w,grant,command,cwd,variable,seconds,base,self.stop,active)
+    execute_env(w,grant,command,cwd,variable,seconds,base,self.stop,active)
+  } else {
+    let vars = command_env(grant,base)
+    let end = clock_monotonic_us() + seconds*1000000L
+    if grant.mode == "file" {
+      file_command(w,grant,command,cwd,variable,vars,end,self.stop)
+    } else if grant.mode == "ssh" || grant.mode == "proxy" {
+      self.socket_command(w,grant,command,cwd,variable,vars,end,keep,trust_file=trust_file,used_hosts=used_hosts)
+    } else {
+      Err("this grant cannot be used for a shell command")
+    }
   }
-  let vars = command_env(grant,base)
-  let end = clock_monotonic_us() + seconds*1000000L
-  if grant.mode == "file" { return file_command(w,grant,command,cwd,variable,vars,end,self.stop) }
-  if grant.mode == "ssh" || grant.mode == "proxy" { return self.socket_command(w,grant,command,cwd,variable,vars,end,keep) }
-  Err("this grant cannot be used for a shell command")
+  hold.release()
+  res
 }
 
 fn command_env(grant : RunGrant, base : Array[(String,String)]) -> Map[String,String] {
@@ -238,6 +259,140 @@ pub fn execute_env(w : World, grant : RunGrant, command : String, cwd : String, 
   vars.set("STILLFAIL_SECRET",grant.secret)
   if variable != "" { vars.set(variable,grant.secret) }
   run_command(w,grant,command,cwd,vars,clock_monotonic_us()+seconds*1000000L,stop,active=active)
+}
+
+// Output of a command run to capture a secret to keep (`secret-run/run.ts` `Captured` / `vault.capture`).
+pub struct Captured {
+  pub code : Option[Int]
+  pub signal : String
+  pub out : String
+  pub raw : String
+  pub err : String
+  pub timed_out : Bool
+  pub too_long : Bool
+}
+
+pub fn Captured::to_json(self : Captured) -> base_codec::Json {
+  base_codec::json_obj([
+    ("code", match self.code { Some(c) => base_codec::json_int(c); None => base_codec::json_null() }),
+    ("signal", if self.signal == "" { base_codec::json_null() } else { base_codec::json_str(self.signal) }),
+    ("out", base_codec::json_str(self.out)),
+    ("raw", base_codec::json_str(self.raw)),
+    ("err", base_codec::json_str(self.err)),
+    ("timedOut", base_codec::json_bool(self.timed_out)),
+    ("tooLong", base_codec::json_bool(self.too_long)),
+  ])
+}
+
+fn strip_trailing_eol(s : String) -> String {
+  let n = s.length()
+  if n >= 2 && s.code_unit_at(n - 2) == 13 && s.code_unit_at(n - 1) == 10 {
+    s.slice(0, n - 2)
+  } else if n >= 1 && s.code_unit_at(n - 1) == 10 {
+    s.slice(0, n - 1)
+  } else {
+    s
+  }
+}
+
+// Run a shell command with clean base env (`clear_env: true`) to capture its stdout as a secret value,
+// scrubbing any occurrence of the captured value from stderr (`secret-run/run.ts` `capture`, 120s max).
+// When stdout exceeds 64 KiB (`too_long`), both stdout and stderr are discarded fail-closed with a fixed diagnostic.
+pub fn capture_command(
+  w : World,
+  command : String,
+  cwd : String,
+  base : Array[(String, String)],
+  timeout_ms : Int64,
+  stop : host_runtime::CancelToken,
+  active : () -> Bool = fn() -> Bool { true },
+) -> Captured {
+  if host_runtime::cancelled(stop) || !active() {
+    return Captured::{ code: None, signal: "", out: "", raw: "", err: "not run: its capture was taken back", timed_out: false, too_long: false }
+  }
+  let vars : Map[String, String] = Map::new()
+  for pair in station_vault::filter_base_env(base) { let (k, v) = pair; vars.set(k, v) }
+  match nul_boundary_error(command, vars) {
+    Some(err) => return Captured::{ code: None, signal: "", out: "", raw: "", err: err, timed_out: false, too_long: false }
+    None => ()
+  }
+  let sh = match host_runtime::posix_shell(w, vars, station_sys::os_name() == "win32") {
+    Ok(v) => v
+    Err(why) => return Captured::{ code: None, signal: "", out: "", raw: "", err: why, timed_out: false, too_long: false }
+  }
+  let options = proc::SpawnOptions::{ ..proc::spawn_options(), env_set: vars, clear_env: true, cwd: cwd }
+  let out_bytes : Array[Byte] = []
+  let mut out_size = 0
+  let mut too_long = false
+  let err_cap = Capture::{ text: StringBuilder::new(), count: 0, cut: false }
+  let mut code : Option[Int] = None
+  let mut signal = ""
+  let mut timed_out = false
+  let clamped_ms = if timeout_ms < 1L { 1L } else if timeout_ms > 120000L { 120000L } else { timeout_ms }
+  let deadline = clock_monotonic_us() + clamped_ms * 1000L
+  if host_runtime::cancelled(stop) || !active() {
+    return Captured::{ code: None, signal: "", out: "", raw: "", err: "not run: its capture was taken back", timed_out: false, too_long: false }
+  }
+  let ran = host_runtime::with_child(w, [sh, "-c", command], options, fn(child : proc::Child) -> Result[Unit, String] {
+    proc::child_close_stdin(w, child)
+    let mut out_eof = false
+    let mut err_eof = false
+    while !host_runtime::cancelled(stop) && active() && clock_monotonic_us() < deadline {
+      if !out_eof {
+        match proc::child_read_stdout_timeout(w, child, 16384, if err_eof { 50 } else { 20 })? {
+          Data(b) => {
+            out_size = out_size + b.length()
+            if out_size > 65536 {
+              too_long = true
+            } else {
+              for i in 0..<b.length() { out_bytes.push(b[i]) }
+            }
+          }
+          Eof => out_eof = true
+          _ => ()
+        }
+      }
+      if !err_eof {
+        match proc::child_read_stderr_timeout(w, child, 16384, if out_eof { 50 } else { 0 })? {
+          Data(b) => err_cap.push(b)
+          Eof => err_eof = true
+          _ => ()
+        }
+      }
+      if out_eof && err_eof {
+        match proc::child_try_wait(w, child)? {
+          Some(Exited(c)) => { code = Some(c); break }
+          Some(Signaled(sig)) => { signal = signal_name(sig); break }
+          None => sleep_ms(w, 10)
+        }
+      }
+    }
+    timed_out = code.is_none() && signal == "" && !host_runtime::cancelled(stop) && active() && clock_monotonic_us() >= deadline
+    Ok(())
+  })
+  if ran is Err(e) {
+    return Captured::{ code: None, signal: "", out: "", raw: "", err: "could not run it: " + e, timed_out: false, too_long: false }
+  }
+  if host_runtime::cancelled(stop) || !active() {
+    return Captured::{ code: None, signal: "", out: "", raw: "", err: "not run: its capture was taken back", timed_out: false, too_long: false }
+  }
+  if too_long {
+    // Fail closed on >64 KiB overflow: discard both stdout and stderr so no tail secret can leak via stderr.
+    return Captured::{ code: code, signal: signal, out: "", raw: "", err: "command output exceeded 65536 bytes", timed_out: timed_out, too_long: true }
+  }
+  let joined = Bytes::new(out_bytes.length())
+  for i in 0..<out_bytes.length() { joined[i] = out_bytes[i] }
+  let captured_str = joined.to_string()
+  let out_val = strip_trailing_eol(captured_str)
+  let err_raw = err_cap.text.to_string()
+  let err_clean = if out_val == "" {
+    err_raw
+  } else {
+    let sc = station_vault::Scrubber::new([out_val])
+    sc.push(err_raw.to_bytes()).to_string() + sc.end().to_string()
+  }
+  let raw_b64 = base_codec::base64_encode(joined)
+  Captured::{ code: code, signal: signal, out: out_val, raw: raw_b64, err: err_clean, timed_out: timed_out, too_long: false }
 }
 
 fn read_mode(actor : VaultActor,db : sql_db::Db,caller : Caller,home : String,id : String,plain : Bool) -> Result[String,GrantError] {
@@ -271,15 +426,17 @@ fn grant_device_active(state : lock::LockState, grant : RunGrant) -> Bool {
   false
 }
 
-fn VaultDoor::active(self : VaultDoor,w : World,caller : Caller,home : String,grant : RunGrant) -> Bool {
-  let plain = fn() -> Bool { plain_library(w,self.data,caller.workspace) }
+fn VaultDoor::active(self : VaultDoor,w : World,caller : Caller,home : String,grant : RunGrant, at : Int64 = 0L, grant_ws : String = "") -> Bool {
+  let now = if at > 0L { at } else { clock_now_ms(w)/1000L }
+  let target_ws = if grant_ws != "" { grant_ws } else { caller.workspace }
+  let plain = fn() -> Bool { plain_library(w,self.data,target_ws) }
   if grant.locked {
     let state = match workspace_lock(w,self.data,self.station,caller.workspace) { Some(st) => st; None => return false }
     if !grant_device_active(state, grant) { return false }
-    return self.actor.locked_active(caller,home,grant,clock_now_ms(w)/1000L)
+    return self.actor.locked_active(caller,home,grant,now)
   }
   let db = match sql_db::Db::attach(self.actor.path) { Ok(d) => d; Err(_) => return false }
-  let ok = run_active(db,caller,home,grant,clock_now_ms(w)/1000L,plain)
+  let ok = run_active(db,caller,home,grant,now,plain,grant_ws=target_ws)
   db.close()
   ok
 }

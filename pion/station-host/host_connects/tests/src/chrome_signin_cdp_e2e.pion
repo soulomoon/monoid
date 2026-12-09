@@ -1,0 +1,272 @@
+import "base_codec"
+import "browser_proto"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "station_store"
+import "station_sys"
+
+// Live loopback CDP WebSocket E2E for `station/test/browser-security-boundaries.test.ts:416-491`:
+// Drives real `ConnectsHandle::fill_signin_page` through real `BrowserActor` -> `ChromeHost` ->
+// `SigninTabFor` -> `chrome_signin_fill` -> `chrome_signin_evaluate` -> `with_chrome_tab` over
+// loopback TCP WebSocket, verifying plaintext HTTP refusal, registrable subdomain + loopback
+// acceptance, isolated-world (`stillfail-signin`) atomic fill with 0 `Input.insertText`, and
+// navigation TOCTOU ("Execution context was destroyed.") abort without recreating the world.
+fn test_chrome_signin_cdp_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/chrome-signin-cdp"
+  if !station_sys::mkdir_p(data + "/browser") { return Err("mkdir " + data + "/browser") }
+  if fs_write(w, data + "/browser/contexts.json", "{\"ws\":\"\",\"contexts\":{}}\n").is_err() { return Err("write contexts.json failed") }
+  match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => {
+      let _ = st.db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,created_by) VALUES('chat:c-cdp','ember','chat:c-cdp','claude','cc','m',?1,'t-cdp',0,100,100,'pat@example.com')",
+        [base_codec::json_str(data + "/ws")],
+      )
+      st.close()
+    }
+    Err(e) => return Err("Store::open: " + e.message)
+  }
+
+  let state_path = data + "/cdp_state.json"
+  let log_path = data + "/cdp_log.jsonl"
+  let fake_chrome = data + "/fake_chrome.py"
+  let py =
+  "#!/usr/bin/env python3\n" +
+  "import base64, hashlib, json, os, socket, struct, sys, threading\n" +
+  "profile = ''\n" +
+  "for a in sys.argv[1:]:\n" +
+  "  if a.startswith('--user-data-dir='):\n" +
+  "    profile = a.split('=', 1)[1]\n" +
+  "state_path = " + base_codec::json_stringify(base_codec::json_str(state_path)) + "\n" +
+  "log_path = " + base_codec::json_stringify(base_codec::json_str(log_path)) + "\n" +
+  "lock = threading.Lock()\n" +
+  "def read_state():\n" +
+  "  try:\n" +
+  "    return json.loads(open(state_path).read())\n" +
+  "  except Exception:\n" +
+  "    return {'url': 'https://github.com/login', 'mode': 'ok', 'submitted': False}\n" +
+  "def write_state(st):\n" +
+  "  open(state_path, 'w').write(json.dumps(st))\n" +
+  "def log_call(meth, params):\n" +
+  "  with lock:\n" +
+  "    with open(log_path, 'a') as f:\n" +
+  "      f.write(json.dumps({'method': meth, 'worldName': params.get('worldName', '')}) + '\\n')\n" +
+  "def send_txt(c, obj):\n" +
+  "  b = json.dumps(obj).encode()\n" +
+  "  if len(b) < 126: hdr = bytes([0x81, len(b)])\n" +
+  "  elif len(b) < 65536: hdr = bytes([0x81, 126]) + struct.pack('!H', len(b))\n" +
+  "  else: hdr = bytes([0x81, 127]) + struct.pack('!Q', len(b))\n" +
+  "  c.sendall(hdr + b)\n" +
+  "def recv_txt(c):\n" +
+  "  def rx(n):\n" +
+  "    buf = b''\n" +
+  "    while len(buf) < n:\n" +
+  "      ch = c.recv(n - len(buf))\n" +
+  "      if not ch: return b''\n" +
+  "      buf += ch\n" +
+  "    return buf\n" +
+  "  while True:\n" +
+  "    h = rx(2)\n" +
+  "    if not h: return None\n" +
+  "    op = h[0] & 0x0f\n" +
+  "    ln = h[1] & 0x7f\n" +
+  "    if ln == 126: ln = struct.unpack('!H', rx(2))[0]\n" +
+  "    elif ln == 127: ln = struct.unpack('!Q', rx(8))[0]\n" +
+  "    m = rx(4) if (h[1] & 0x80) else b''\n" +
+  "    p = rx(ln)\n" +
+  "    if m: p = bytes(p[i] ^ m[i % 4] for i in range(ln))\n" +
+  "    if op == 8: return None\n" +
+  "    if op == 9:\n" +
+  "      c.sendall(bytes([0x8a, len(p)]) + p)\n" +
+  "      continue\n" +
+  "    return json.loads(p.decode())\n" +
+  "def handle(c):\n" +
+  "  try:\n" +
+  "    c.settimeout(10.0)\n" +
+  "    req = b''\n" +
+  "    while b'\\r\\n\\r\\n' not in req:\n" +
+  "      ch = c.recv(4096)\n" +
+  "      if not ch: return\n" +
+  "      req += ch\n" +
+  "    lines = req.decode('latin1').split('\\r\\n')\n" +
+  "    hdrs = {}\n" +
+  "    for l in lines[1:]:\n" +
+  "      if ':' in l:\n" +
+  "        k, v = l.split(':', 1)\n" +
+  "        hdrs[k.strip().lower()] = v.strip()\n" +
+  "    if 'sec-websocket-key' not in hdrs:\n" +
+  "      body = json.dumps({'webSocketDebuggerUrl': ws_url}).encode()\n" +
+  "      c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(body)).encode() + b'\\r\\n\\r\\n' + body)\n" +
+  "      return\n" +
+  "    acc = base64.b64encode(hashlib.sha1((hdrs['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()\n" +
+  "    c.sendall(('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + acc + '\\r\\n\\r\\n').encode())\n" +
+  "    while True:\n" +
+  "      msg = recv_txt(c)\n" +
+  "      if msg is None: break\n" +
+  "      mid = msg.get('id')\n" +
+  "      meth = msg.get('method', '')\n" +
+  "      params = msg.get('params') or {}\n" +
+  "      sid = msg.get('sessionId')\n" +
+  "      log_call(meth, params)\n" +
+  "      st = read_state()\n" +
+  "      cur_url = st['url']\n" +
+  "      reply = {'id': mid}\n" +
+  "      if sid: reply['sessionId'] = sid\n" +
+  "      if meth == 'Target.createBrowserContext':\n" +
+  "        reply['result'] = {'browserContextId': 'ctx-1'}\n" +
+  "      elif meth == 'Target.createTarget':\n" +
+  "        reply['result'] = {'targetId': 'T1'}\n" +
+  "      elif meth == 'Target.getTargets':\n" +
+  "        reply['result'] = {'targetInfos': [{'targetId': 'T1', 'type': 'page', 'title': 'Login', 'url': cur_url, 'browserContextId': 'ctx-1'}]}\n" +
+  "      elif meth == 'Target.attachToTarget':\n" +
+  "        reply['result'] = {'sessionId': 'S1'}\n" +
+  "      elif meth == 'Page.getFrameTree':\n" +
+  "        reply['result'] = {'frameTree': {'frame': {'id': 'F1', 'url': cur_url}}}\n" +
+  "      elif meth == 'Page.createIsolatedWorld':\n" +
+  "        reply['result'] = {'executionContextId': 11}\n" +
+  "      elif meth == 'Runtime.evaluate':\n" +
+  "        expr = params.get('expression', '')\n" +
+  "        if 'location.href' in expr:\n" +
+  "          if st.get('submitted'):\n" +
+  "            reply['result'] = {'result': {'value': {'url': cur_url + '/done', 'username': False, 'password': False, 'code': False, 'blocked': False}}}\n" +
+  "          else:\n" +
+  "            reply['result'] = {'result': {'value': {'url': cur_url, 'username': False, 'password': True, 'code': False, 'blocked': False}}}\n" +
+  "        elif 'location.origin !== expectedOrigin' in expr:\n" +
+  "          if st.get('mode') == 'toctou':\n" +
+  "            reply['error'] = {'code': -32000, 'message': 'Execution context was destroyed.'}\n" +
+  "          else:\n" +
+  "            reply['result'] = {'result': {'value': 'done'}}\n" +
+  "        elif 'requestSubmit' in expr:\n" +
+  "          st['submitted'] = True\n" +
+  "          write_state(st)\n" +
+  "          reply['result'] = {'result': {'value': True}}\n" +
+  "        else:\n" +
+  "          reply['result'] = {'result': {'value': True}}\n" +
+  "      else:\n" +
+  "        reply['result'] = {}\n" +
+  "      send_txt(c, reply)\n" +
+  "  except Exception:\n" +
+  "    pass\n" +
+  "  finally:\n" +
+  "    try: c.close()\n" +
+  "    except Exception: pass\n" +
+  "srv = socket.socket()\n" +
+  "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n" +
+  "srv.bind(('127.0.0.1', 0))\n" +
+  "srv.listen(32)\n" +
+  "port = srv.getsockname()[1]\n" +
+  "ws_path = '/devtools/browser/01234567-89ab-cdef-0123-456789abcdef'\n" +
+  "ws_url = f'ws://127.0.0.1:{port}{ws_path}'\n" +
+  "os.makedirs(profile, exist_ok=True)\n" +
+  "open(os.path.join(profile, 'DevToolsActivePort'), 'w').write(f'{port}\\n{ws_path}\\n')\n" +
+  "while True:\n" +
+  "  c, _ = srv.accept()\n" +
+  "  threading.Thread(target=handle, args=(c,), daemon=True).start()\n"
+
+  if fs_write(w, fake_chrome, py).is_err() { return Err("write fake_chrome.py failed") }
+  let _ = chmod(fake_chrome.as_cstr(), 493)
+  let cfg = base_codec::json_stringify(base_codec::json_obj([
+    ("browser", base_codec::json_obj([
+      ("engine", base_codec::json_str("chrome")),
+      ("binary", base_codec::json_str(fake_chrome)),
+    ])),
+  ]))
+  if fs_write(w, data + "/config.json", cfg).is_err() { return Err("write config.json failed") }
+
+  let set_state = fn(url : String, mode : String) -> Unit {
+    let s = base_codec::json_stringify(base_codec::json_obj([
+      ("url", base_codec::json_str(url)),
+      ("mode", base_codec::json_str(mode)),
+      ("submitted", base_codec::json_bool(false)),
+    ]))
+    let _ = fs_write(w, state_path, s)
+  }
+
+  set_state("http://example.com/login", "ok")
+  let mut err_msg : Option[String] = None
+  let mut ran = false
+  let wc_res = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    ran = true
+    let stop = host_runtime::CancelToken::new()
+    // Open Chrome context for chat:c-cdp via real browser tool so BrowserActor launches fake_chrome.py & registers ctx-1.
+    match h.chrome_open("chat:c-cdp") {
+      Ok(_) => ()
+      Err(e) => { err_msg = Some("chrome_open failed: " + e); return }
+    }
+
+    let vals = host_connects::SigninValues::{ username: "", password: "s3cr3t", code: "" }
+
+    // 1. Plaintext http://example.com/login -> rejected before typing ("elsewhere").
+    set_state("http://example.com/login", "ok")
+    match h.fill_signin_page(w, "chat:c-cdp", "T1", "example.com", "", vals, [].to_imm(), None, stop) {
+      Ok(r) => {
+        if r.state != "person" || r.why != "elsewhere" || r.used.length() != 0 {
+          err_msg = Some("expected plaintext http refused as person/elsewhere, got " + r.state + "/" + r.why)
+          return
+        }
+      }
+      Err(e) => { err_msg = Some("plaintext fill err: " + e); return }
+    }
+
+    // 2. Registrable subdomain https://a.github.io/login -> accepted and filled atomically!
+    set_state("https://a.github.io/login", "ok")
+    match h.fill_signin_page(w, "chat:c-cdp", "T1", "a.github.io", "", vals, [].to_imm(), None, stop) {
+      Ok(r) => {
+        if r.state != "left" || r.used.length() != 1 || r.used[0] != "password" {
+          err_msg = Some("expected a.github.io filled -> left, got " + r.state)
+          return
+        }
+      }
+      Err(e) => { err_msg = Some("a.github.io fill err: " + e); return }
+    }
+
+    // 3. Loopback http://127.0.0.1:3000/login -> accepted and filled atomically!
+    set_state("http://127.0.0.1:3000/login", "ok")
+    match h.fill_signin_page(w, "chat:c-cdp", "T1", "127.0.0.1", "", vals, [].to_imm(), None, stop) {
+      Ok(r) => {
+        if r.state != "left" || r.used.length() != 1 || r.used[0] != "password" {
+          err_msg = Some("expected loopback filled -> left, got " + r.state)
+          return
+        }
+      }
+      Err(e) => { err_msg = Some("loopback fill err: " + e); return }
+    }
+
+    // 4. Navigation TOCTOU: Runtime.evaluate throws "Execution context was destroyed." during type -> aborts with Err!
+    let log_before = fs_read(w, log_path).unwrap_or("")
+    set_state("https://github.com/login", "toctou")
+    match h.fill_signin_page(w, "chat:c-cdp", "T1", "github.com", "", vals, [].to_imm(), None, stop) {
+      Ok(r) => { err_msg = Some("TOCTOU must abort with Err, got Ok(" + r.state + ")"); return }
+      Err(e) => {
+        if !e.contains("Execution context was destroyed") {
+          err_msg = Some("TOCTOU error mismatch: " + e)
+          return
+        }
+      }
+    }
+    let log_after = fs_read(w, log_path).unwrap_or("")
+    if log_after.contains("Input.insertText") {
+      err_msg = Some("Chrome signin fill must never call Input.insertText")
+      return
+    }
+    if !log_after.contains("\"worldName\": \"stillfail-signin\"") && !log_after.contains("\"worldName\":\"stillfail-signin\"") {
+      err_msg = Some("Chrome signin fill must use stillfail-signin isolated world")
+      return
+    }
+    // During TOCTOU, exactly 2 Page.createIsolatedWorld calls occur (1 for inspect + 1 for the failed type), never a 3rd retry!
+    let delta = log_after.slice(log_before.length(), log_after.length())
+    let mut toctou_worlds = 0
+    for line in delta.split("\n") {
+      if line.contains("\"Page.createIsolatedWorld\"") { toctou_worlds += 1 }
+    }
+    if toctou_worlds != 2 {
+      err_msg = Some("expected exactly 2 isolated worlds during TOCTOU (inspect + failed type, no recreate retry), got " + toctou_worlds.to_string())
+      return
+    }
+  })
+
+  let _ = host_upkeep::remove_tree_under_root(base, data)
+  if let Err(e) = wc_res { return Err("with_connects failed: " + e) }
+  if !ran { return Err("with_connects did not invoke test closure") }
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}

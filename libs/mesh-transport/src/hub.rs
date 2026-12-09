@@ -72,6 +72,10 @@ impl Hub {
             .is_none_or(|child| child.transport.withdrawn(addr))
     }
 
+    pub fn contains_scope(&self, scope: Scope) -> bool {
+        self.state.lock().unwrap().children.contains_key(&scope)
+    }
+
     pub fn insert(&self, scope: Scope, transport: Arc<Transport>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         if state.children.contains_key(&scope) {

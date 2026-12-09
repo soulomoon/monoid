@@ -74,6 +74,31 @@ describe("ClientAuthTracker", () => {
       authGen: 1,
       vaultGen: 6,
     });
+    // Summary-only dependentVaultGens must NOT raise individual sibling vault gens in TS Core (auth-gen.ts:389).
+    assert.deepEqual(tracker.callAuth("vault.putItem", { workspace: "ws2", vault: "vNew" }), {
+      conn: 2,
+      workspace: "ws2",
+      authGen: 1,
+      vault: "vNew",
+      vaultGen: 1,
+    });
+    // Explicit whole-workspace vaultsAll snapshot (emitted by Pion Core) DOES raise individual vault floor in ws4
+    // without disturbing unaffected ws1/v1.
+    tracker.take({
+      conn: 2,
+      global: 1,
+      vaultGlobal: 1,
+      scopes: { ws1: 5 },
+      vaults: { "ws1/v1": 4, ws1: 4, ws4: 6 },
+      vaultsAll: { ws4: 6 },
+    });
+    assert.deepEqual(tracker.callAuth("vault.putItem", { workspace: "ws4", vault: "vNew" }), {
+      conn: 2,
+      workspace: "ws4",
+      authGen: 1,
+      vault: "vNew",
+      vaultGen: 6,
+    });
 
     tracker.take({ conn: 2, global: 1, workspace: "ws1", vault: "v2", vaultGen: 7, dependentWorkspaces: ["ws3"] });
     assert.deepEqual(tracker.callAuth("vault.putItem", { workspace: "ws1", vault: "v2" }), {

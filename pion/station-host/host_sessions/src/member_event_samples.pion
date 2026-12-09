@@ -1,10 +1,15 @@
 import "base_codec"
 import "host_connects"
 import "host_mesh"
+import "host_shim"
+import "host_upkeep"
 import "station_devices"
 import "station_jobs"
+import "station_sys"
 
 let HOST_SAMPLE_MS : Int64 = 10000L
+// (a stream opened before the host sampler's first machine: looked at again after this long)
+let HOST_FIRST_WAIT_MS : Int64 = 500L
 let LOG_CHECK_MS : Int64 = 2000L
 
 struct EventJob {
@@ -19,10 +24,11 @@ struct EventSamples {
   mut cpu : Option[station_jobs::CpuSample]
   mut logs_at : Int64
   login_views : Map[String, String]
+  session_ws : Map[String, base_codec::Json]
 }
 
 fn EventSamples::new() -> EventSamples {
-  EventSamples::{ host_at: 0L, host_body: "", cpu: None, logs_at: 0L, login_views: Map::new() }
+  EventSamples::{ host_at: 0L, host_body: "", cpu: None, logs_at: 0L, login_views: Map::new(), session_ws: Map::new() }
 }
 
 fn visible_job(events : MemberEvents, ask : host_mesh::MemberAsk, id : String) -> Bool {
@@ -67,6 +73,54 @@ fn MemberEvents::samples_delay(self : MemberEvents, now : Int64) -> Int64 {
   delay
 }
 
+// A `host=1` stream's sample as it is sent: the machine as the host sampler last made it (`host`, the `Host` both cores
+// read, made as GET /host makes it: host_sample_flight.pion `host_json_of`), with what only the host sampler finds
+// (host_load.pion: the machine's GPUs, which take a probe of their own, how short of memory it is by PSI, and what runs
+// here, turns among it, counted from the store, where this actor's job manager counts no turn) as it last said them in
+// `kept`, the plane's snapshot of it. One source for both: a member reads the GPUs, the pressure and the turns the
+// workspace's stations are told in `describe`. `pressure` is left out until the sampler knows it, and so are the turns:
+// with no sampler the stream says what it measured itself (`load`, the jobs among it) with no count of turns, never a 0
+// nobody counted. GPUs the `host` says itself (a recording's made-up one) are kept.
+fn host_event_body(host : base_codec::Json, load : base_codec::Json, kept : base_codec::Json, pressure : Option[String]) -> String {
+  let fields : Array[(String, base_codec::Json)] = match host { Obj(fs) => fs.copy(); _ => [] }
+  if base_codec::json_obj_get(fields, "gpus").is_none() { base_codec::json_obj_set(fields, "gpus", prop(kept, "gpus")) }
+  match prop(kept, "running") {
+    Obj(running) => base_codec::json_obj_set(fields, "running", base_codec::json_obj(running))
+    _ => match prop(load, "running") {
+      Obj(measured) => {
+        let known : Array[(String, base_codec::Json)] = []
+        for kv in measured { if kv.0 != "turns" { known.push(kv) } }
+        base_codec::json_obj_set(fields, "running", base_codec::json_obj(known))
+      }
+      _ => ()
+    }
+  }
+  match pressure { Some(p) => base_codec::json_obj_set(fields, "pressure", base_codec::json_str(p)); None => () }
+  "event: host\ndata: " + base_codec::json_stringify(base_codec::json_obj(fields)) + "\n\n"
+}
+
+// With no plane (no host sampler), the machine made here of what this actor reads without waiting (no elastic VM's
+// dom0 asked), its load measured here too.
+fn Remoting::host_here(self : Remoting, now : Int64) -> (base_codec::Json, base_codec::Json) {
+  let probe = station_jobs::live_sys_load_probe(fn() { self.jobs.running_counts() }, fn() { None })
+  let (load, cpu) = station_jobs::measure(probe, self.data, prev_cpu=self.events.samples.cpu)
+  self.events.samples.cpu = cpu
+  let recording = match self.w { Some(w) => env_get(w, "STILLFAIL_TEST_HOST") == Some("1"); None => false }
+  if recording { return (host_recording_json(now), load.to_json()) }
+  let stats = match base_codec::json_parse(station_sys::machine_stats_json()) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  let host = host_json_of(HostRead::{
+    host_name: host_name_now(),
+    stats,
+    mem_total: match base_codec::json_get(stats, "totalmem") { Some(Num(d, _)) if d >= 0.0 => d.to_int64(); _ => 0L },
+    cpu_busy: match load.cpu_busy { Some(b) => Some(host_round2(host_clamp01(b.share))); None => None },
+    data: self.data,
+    disk: host_upkeep::disk_space(self.data).unwrap_or((0L, 0L)),
+    rss: host_rss_now(),
+    checked_at: now,
+  })
+  (host, load.to_json())
+}
+
 fn Remoting::event_samples_opened(self : Remoting, token : Int64) -> Unit {
   let ev = self.events
   let c = match ev.clients.get(token) { Some(c) => c; None => return }
@@ -87,13 +141,20 @@ fn Remoting::event_samples_tick(self : Remoting, now : Int64) -> Unit {
     let targets : Array[Int64] = []
     for token in ev.clients.keys() { if ev.clients[token].host { targets.push(token) } }
     if targets.length() > 0 {
-      let previous = ev.samples.cpu
-      let probe = station_jobs::live_sys_load_probe(fn() { self.jobs.running_counts() }, fn() { None })
-      let (load, cpu) = station_jobs::measure(probe, self.data, prev_cpu=previous)
-      ev.samples.cpu = cpu
-      ev.samples.host_at = now + HOST_SAMPLE_MS
-      ev.samples.host_body = "event: host\ndata: " + base_codec::json_stringify(load.to_json()) + "\n\n"
-      ev.to_members(targets, ev.samples.host_body)
+      // (the host sampler's machine as it last made it, nothing measured here again; none yet: asked again shortly,
+      // nothing said a core cannot read)
+      let made : Option[(base_codec::Json, base_codec::Json)] = match self.plane {
+        Some(p) => match p.host_info() { Obj(fs) => Some((base_codec::Json::Obj(fs), base_codec::json_null())); _ => None }
+        None => Some(self.host_here(now))
+      }
+      match made {
+        Some((host, load)) => {
+          ev.samples.host_at = now + HOST_SAMPLE_MS
+          ev.samples.host_body = host_event_body(host, load, self.host_load(), self.host_pressure())
+          ev.to_members(targets, ev.samples.host_body)
+        }
+        None => ev.samples.host_at = now + HOST_FIRST_WAIT_MS
+      }
     }
   }
   if now >= ev.samples.logs_at {

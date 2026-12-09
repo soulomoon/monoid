@@ -31,7 +31,8 @@ const pion = `// The TypeScript core's answers to the same topics (\`client/core
 // \`isKnownTopic\`, \`DEVICE_GLOBAL_TOPICS\`): every topic of \`protocol.ts\` \`TOPICS\` and one it does not name, each with
 // the params they read. Written by \`node pion/app/scripts/gen-topic-policy-parity.mjs\`; never edit it.
 
-import "mbt_compat"
+import "codec"
+import "collections"
 
 fn tpp_must(ok : Bool, what : String) -> Unit {
   if !ok {
@@ -39,17 +40,17 @@ fn tpp_must(ok : Bool, what : String) -> Unit {
   }
 }
 
-fn tpp_parse(s : String) -> mbt_compat::MbtJson {
-  match mbt_compat::mbt_json_parse(s) {
+fn tpp_parse(s : String) -> codec::Json {
+  match codec::parse_json(s) {
     Ok(j) => j
     Err(e) => panic("bad JSON: " + e)
   }
 }
 
-fn tpp_field(j : mbt_compat::MbtJson, key : String) -> mbt_compat::MbtJson {
+fn tpp_field(j : codec::Json, key : String) -> codec::Json {
   match j {
-    mbt_compat::MbtJson::Object(o) =>
-    match mbt_compat::ordered_map_get_mapkey(o, key) {
+    codec::Json::Object(o) =>
+    match collections::ordered_map_get_mapkey(o, key) {
       Some(v) => v
       None => panic("no " + key)
     }
@@ -57,17 +58,17 @@ fn tpp_field(j : mbt_compat::MbtJson, key : String) -> mbt_compat::MbtJson {
   }
 }
 
-fn tpp_bool(j : mbt_compat::MbtJson, key : String) -> Bool {
+fn tpp_bool(j : codec::Json, key : String) -> Bool {
   match tpp_field(j, key) {
-    mbt_compat::MbtJson::True => true
-    mbt_compat::MbtJson::False => false
+    codec::Json::True => true
+    codec::Json::False => false
     _ => panic(key + " is no boolean")
   }
 }
 
-fn tpp_int(j : mbt_compat::MbtJson, key : String) -> Int {
+fn tpp_int(j : codec::Json, key : String) -> Int {
   match tpp_field(j, key) {
-    mbt_compat::MbtJson::Number(n, _) => n.to_int()
+    codec::Json::Number(n, _) => n.to_int()
     _ => panic(key + " is no number")
   }
 }
@@ -81,7 +82,7 @@ test "the app's topic policy says what topic-policy.ts says, on every topic" {
     let i = tpp_parse(v.0)
     let want = tpp_parse(v.1)
     let name = match tpp_field(i, "name") {
-      mbt_compat::MbtJson::String(n) => n
+      codec::Json::String(n) => n
       _ => panic("no name: " + v.0)
     }
     let params = tpp_field(i, "params")

@@ -13,8 +13,9 @@ const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typ
 /// The words of a key in the person's language (i18n.ts `t`).
 export type Say = (key: string, args?: Record<string, string>) => string;
 
-/// The parts of what can be done, in the list's order: this chat's, updates, the app's, settings' pages.
-export const GROUPS = ["chat", "update", "global", "settings"] as const;
+/// The parts of what can be done, in the list's order: this chat's, updates, the app's, the person's other workspaces
+/// (switched to), settings' pages.
+export const GROUPS = ["chat", "update", "global", "workspace", "settings"] as const;
 export type Group = (typeof GROUPS)[number];
 
 /// What a client can do now, as it offers it: by id; one the core does not name with its words (`label`, `group`,

@@ -1,0 +1,229 @@
+// Parity tests for:
+// - station/test/cc-index-builder.test.ts (ReadIndexBuilder handover gate, per-waiter cancellation, short-before-long SessionChat/Cc names_step, SQLITE_BUSY retry)
+// - station/test/feishu-quoted.test.ts (handle_connect_inbound_in_db quoted blockquote, deferred file attachment, already-present skip, once-per-conversation dedupe)
+
+import "base_codec"
+import "builders_requested"
+import "host_connects"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "parity(cc-index-builder): ReadIndexBuilder handover gate, per-waiter cancel, short-before-long SessionChat, and deleted-session cleanup" {
+  let dir = station_sys::tmpdir() + "/cc-idx-builder-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(station_store::install_cc_index(db).is_ok(), "install_cc_index")
+  debug_assert(station_store::install_session_chat_index(db).is_ok(), "install_session_chat_index")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('long','ember','thread','claude','cc','/w/long','long',1,1),('short','ember','thread','claude','cc','/w/short','short',1,1),('gone','ember','thread','claude','cc','/w/gone','gone',1,1)").is_ok(), "seed sessions")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 0..<257 {
+      let row = match t.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:one','C',?1,1) RETURNING id", [base_codec::json_str("long-" + n.to_string())])? { Some(r) => r; None => panic("insert thread") }
+      let tid = match sql_db::row_val(row, "id") { Num(v, _) => v.to_int64(); _ => panic("id") }
+      let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'long','slack',1)", [sql_db::int64_to_json(tid)])?
+    }
+    let srow = match t.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('ember','C','short-own',100) RETURNING id", [])? { Some(r) => r; None => panic("insert short thread") }
+    let stid = match sql_db::row_val(srow, "id") { Num(v, _) => v.to_int64(); _ => panic("id") }
+    let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'short','ember',1)", [sql_db::int64_to_json(stid)])?
+    Ok(())
+  })
+
+  // 1. Handover barrier: while handover_open == 0, next_work returns NoneWork so no indexing begins.
+  let stop = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, stop, false)
+  let c1 = host_runtime::CancelToken::new()
+  let c2 = host_runtime::CancelToken::new()
+  let ch_long = b.register_waiter(KEY_CHAT_PREFIX + "long", c1)
+  let ch_short_cancel = b.register_waiter(KEY_CHAT_PREFIX + "short", c2)
+  let ch_short_keep = b.register_waiter(KEY_CHAT_PREFIX + "short", host_runtime::CancelToken::new())
+  let ch_gone = b.register_waiter(KEY_CHAT_PREFIX + "gone", host_runtime::CancelToken::new())
+  // Cancel one waiter for 'short' while keeping another; delete 'gone' BEFORE handover opens.
+  host_runtime::cancel(c2)
+  debug_assert(b.wait_key(KEY_CHAT_PREFIX + "short", c2) is Err(_), "cancelled wait_key returns Err immediately")
+  debug_assert(db.exec("DELETE FROM sessions WHERE key='gone'").is_ok(), "delete gone before handover opens")
+  debug_assert(b.next_work() is NoneWork, "handover gate blocks SessionChat work before handover opens")
+  debug_assert(sch_count(db, "SELECT COUNT(*) AS n FROM session_chat_scopes", []) == 0, "zero scopes prepared while handover closed")
+
+  // 2. Open handover: cancelled waiter never gets Ok, kept waiter for 'short' finishes before 'long', and deleted 'gone' never regains a scope.
+  b.handover_open.store(1)
+  let cc = builders_requested::Cc::new()
+  let mut short_done = false
+  let mut long_done = false
+  let mut gone_done = false
+  let mut short_before_long = false
+  for _ in 0..<40 {
+    match b.step_one_with(db, cc) {
+      Ok(did) => if !did { break }
+      Err(_) => panic("step_one_with failed")
+    }
+    if !short_done {
+      match ch_short_keep.try_recv() {
+        Ok(Some(Ok(_))) => {
+          short_done = true
+          if !long_done { short_before_long = true }
+        }
+        _ => ()
+      }
+    }
+    if !long_done {
+      match ch_long.try_recv() {
+        Ok(Some(Ok(_))) => long_done = true
+        _ => ()
+      }
+    }
+    if !gone_done {
+      match ch_gone.try_recv() {
+        Ok(Some(_)) => gone_done = true
+        _ => ()
+      }
+    }
+    if short_done && long_done && gone_done { break }
+  }
+  debug_assert(short_done && long_done && gone_done, "short, long, and pre-handover-deleted gone waiters all settled")
+  debug_assert(short_before_long, "short session finished ahead of 257-thread long session")
+  match ch_short_cancel.try_recv() {
+    Ok(Some(Ok(_))) => panic("cancelled waiter must never receive Ok")
+    _ => ()
+  }
+  debug_assert(sch_count(db, "SELECT COUNT(*) AS n FROM session_chat_scopes WHERE session='gone'", []) == 0, "session deleted before handover never gains a session_chat_scopes row")
+
+  st.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(feishu-quoted): handle_connect_inbound_in_db quoted blockquote, deferred file, already-present skip, and once-per-conversation dedupe" {
+  let dir = station_sys::tmpdir() + "/fs-quoted-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  let cfg_json = "{\"connects\":[{\"id\":\"fs\",\"kind\":\"feishu\",\"mode\":\"multi-session\",\"bind\":{\"runtime\":\"claude\",\"profile\":\"cc\"}}],\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_json.to_bytes()), "write config.json")
+
+  // 1. First message quoting om_t prepends blockquote and records entries.quotes='om_t'.
+  let ev1 = host_connects::ConnectInboundEvent::{
+    connect_id: "fs",
+    kind: "feishu",
+    surface: "feishu:fs",
+    channel: "oc_g",
+    thread_ts: "om_q",
+    message_ts: "om_q",
+    author: "ou_alice",
+    text: "看看这个",
+    is_mention: true,
+    files_json: "",
+    attachments: None,
+    workspace: "",
+    bind_runtime: "claude",
+    bind_profile: "cc",
+    ack: None,
+    explicit_runtime: "",
+    explicit_model: "",
+    quoted: "",
+    from_bot: false,
+  }
+  debug_assert(
+    handle_connect_inbound_in_db(
+      db,
+      dir,
+      None,
+      1000L,
+      ev1,
+      quoted="om_t",
+      quoted_text="部署失败了\n日志在群公告里",
+      quoted_files_json="[{\"id\":\"img_k\",\"name\":\"img_k.png\",\"size\":128}]",
+    ) is Ok(true),
+    "ev1 handled",
+  )
+  let row1 = match db.first("SELECT text, quotes FROM entries WHERE ts='om_q'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing om_q entry")
+  }
+  let txt1 = text_column(row1, "text")
+  debug_assert(txt1.contains("> 部署失败了") && txt1.contains("> 日志在群公告里") && txt1.contains("看看这个"), "blockquote prepended: " + txt1)
+  debug_assert(text_column(row1, "quotes") == "om_t", "quotes column stores om_t")
+  debug_assert(sch_count(db, "SELECT COUNT(*) AS n FROM deferred_files WHERE file_id='img_k'", []) == 1, "quoted deferred file recorded once")
+
+  // 2. Second message in same conversation quoting the same om_t does NOT repeat blockquote or deferred file.
+  let ev2 = host_connects::ConnectInboundEvent::{
+    connect_id: "fs",
+    kind: "feishu",
+    surface: "feishu:fs",
+    channel: "oc_g",
+    thread_ts: "om_q",
+    message_ts: "om_r",
+    author: "ou_alice",
+    text: "再补一句",
+    is_mention: false,
+    files_json: "",
+    attachments: None,
+    workspace: "",
+    bind_runtime: "claude",
+    bind_profile: "cc",
+    ack: None,
+    explicit_runtime: "",
+    explicit_model: "",
+    quoted: "",
+    from_bot: false,
+  }
+  debug_assert(
+    handle_connect_inbound_in_db(
+      db,
+      dir,
+      None,
+      2000L,
+      ev2,
+      quoted="om_t",
+      quoted_text="部署失败了\n日志在群公告里",
+      quoted_files_json="[{\"id\":\"img_k\",\"name\":\"img_k.png\",\"size\":128}]",
+    ) is Ok(true),
+    "ev2 handled",
+  )
+  let row2 = match db.first("SELECT text FROM entries WHERE ts='om_r'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing om_r entry")
+  }
+  debug_assert(text_column(row2, "text") == "再补一句", "duplicate quote in same conversation omitted: " + text_column(row2, "text"))
+  debug_assert(sch_count(db, "SELECT COUNT(*) AS n FROM deferred_files WHERE file_id='img_k'", []) == 1, "quoted deferred file not duplicated")
+
+  // 3. Quoting a message already present in the conversation (om_q) is not repeated.
+  let ev3 = host_connects::ConnectInboundEvent::{
+    connect_id: "fs",
+    kind: "feishu",
+    surface: "feishu:fs",
+    channel: "oc_g",
+    thread_ts: "om_q",
+    message_ts: "om_s",
+    author: "ou_alice",
+    text: "就是这条",
+    is_mention: true,
+    files_json: "",
+    attachments: None,
+    workspace: "",
+    bind_runtime: "claude",
+    bind_profile: "cc",
+    ack: None,
+    explicit_runtime: "",
+    explicit_model: "",
+    quoted: "",
+    from_bot: false,
+  }
+  debug_assert(
+    handle_connect_inbound_in_db(db, dir, None, 3000L, ev3, quoted="om_q", quoted_text="看看这个") is Ok(true),
+    "ev3 handled",
+  )
+  let row3 = match db.first("SELECT text FROM entries WHERE ts='om_s'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing om_s entry")
+  }
+  debug_assert(text_column(row3, "text") == "就是这条", "already-present message quote not repeated")
+
+  st.close()
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::rmdir(dir)
+}

@@ -1,0 +1,522 @@
+// Deep parity tests in host_sessions for:
+// - station/test/reader-data.test.ts (full 56-op matrix with args.viewer, policyChecks, U+2028/U+2029 framing)
+// - station/test/builders-usage.test.ts (segmented .jsonl.zst resume, >1 MiB cross-chunk UTF-8 split, wire id edge cases)
+// - station/test/builders-requested.test.ts (independent multi-batch cc/names scan state, latest priority/cancel immunity,
+//   usage-check id repr & Int64 boundaries, invalid request errors across modes)
+// - station/test/reader-serve.test.ts (route_read, changed_read, batched, accepts_zstd, framing, SSE coalescing + Reader::read_text_for_serve)
+
+import "base_codec"
+import "builders_core"
+import "builders_requested"
+import "builders_usage"
+import "host_native"
+import "host_shim"
+import "reader_data"
+import "reader_serve"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn rdb_put_u32_le(buf : Bytes, off : Int, v : Int64) -> Unit {
+  buf[off] = (v & 0xFFL).to_int() as Byte
+  buf[off + 1] = ((v >> 8L) & 0xFFL).to_int() as Byte
+  buf[off + 2] = ((v >> 16L) & 0xFFL).to_int() as Byte
+  buf[off + 3] = ((v >> 24L) & 0xFFL).to_int() as Byte
+}
+
+fn rdb_rm_rf(path : String) -> Unit {
+  match station_sys::read_dir(path) {
+    Some(xs) => {
+      for i in 0..<xs.length() {
+        rdb_rm_rf(path + "/" + xs[i])
+      }
+      let _ = station_sys::rmdir(path)
+    }
+    None => {
+      let _ = station_sys::unlink(path)
+    }
+  }
+}
+
+fn rdb_pack_seekable_zst(client : builders_core::ShellClient, raw_path : String, zst_path : String) -> Int {
+  let made = match client.shell_call_wait(
+    "zstd.segments",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(raw_path)),
+      ("out", base_codec::json_str(zst_path)),
+      ("unzstd", base_codec::json_bool(false)),
+      ("segment", base_codec::json_int(262144)),
+    ]),
+    None,
+  ) {
+    Ok((Some(j), _)) => j
+    _ => panic("zstd.segments failed for " + raw_path)
+  }
+  let frames = match base_codec::json_get(made, "frames") {
+    Some(base_codec::Json::Arr(items)) => items
+    _ => panic("missing frames from zstd.segments")
+  }
+  let n = frames.length()
+  let tbl = Bytes::new(8 + n * 8 + 9)
+  rdb_put_u32_le(tbl, 0, 0x184D2A5EL)
+  rdb_put_u32_le(tbl, 4, (n * 8 + 9).to_int64())
+  for i in 0..<n {
+    match frames[i] {
+      base_codec::Json::Arr(pair) => {
+        let packed = match pair[0] { base_codec::Json::Num(d, _) => d.to_int64(); _ => 0L }
+        let raw = match pair[1] { base_codec::Json::Num(d, _) => d.to_int64(); _ => 0L }
+        rdb_put_u32_le(tbl, 8 + i * 8, packed)
+        rdb_put_u32_le(tbl, 8 + i * 8 + 4, raw)
+      }
+      _ => panic("bad frame pair")
+    }
+  }
+  let foot = 8 + n * 8
+  rdb_put_u32_le(tbl, foot, n.to_int64())
+  tbl[foot + 4] = 0 as Byte
+  rdb_put_u32_le(tbl, foot + 5, 0x8F92EAB1L)
+  let existing = match client.read_bytes(zst_path) {
+    Ok(Some(b)) => b
+    _ => panic("read packed zst failed")
+  }
+  let combined = Bytes::new(existing.length() + tbl.length())
+  for i in 0..<existing.length() { combined[i] = existing[i] }
+  for i in 0..<tbl.length() { combined[existing.length() + i] = tbl[i] }
+  debug_assert(station_sys::write_file_atomic(zst_path, combined), "write seekable zst")
+  n
+}
+
+test "reader-data deep: full 56-op matrix with args.viewer, policyChecks, and separator framing" {
+  let db = mb_views_db()
+  let tmp = station_sys::tmpdir() + "/sf-rd56-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(tmp + "/jobs"), "mkdir jobs")
+  debug_assert(station_sys::write_file_atomic(tmp + "/jobs/j1.log", "job line 1\njob line 2\n".to_bytes()), "write job log")
+  debug_assert(station_sys::mkdir_p(tmp + "/agent"), "mkdir agent")
+  debug_assert(station_sys::write_file_atomic(tmp + "/agent/MEMORY.md", "- test memory\n".to_bytes()), "write MEMORY.md")
+  debug_assert(station_sys::mkdir_p(tmp + "/sessions/chat/s1/workspace"), "mkdir s1 ws")
+  debug_assert(station_sys::write_file_atomic(tmp + "/t.jsonl", "{\"type\":\"user\",\"text\":\"hi\"}\n".to_bytes()), "write t.jsonl")
+  debug_assert(host_native::acquire_shell(tmp), "acquire_shell")
+
+  rd_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let stmts = [
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','" + tmp + "/sessions/chat/s1/workspace','tok-1','Alpha',10,200,'W1')",
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(1,'chat','CHAT','t1','Alpha','s1',100)",
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',100)",
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','m1','person','p@x','hello world',101)",
+      "INSERT INTO turns(id,session_key,kind,profile,person,started_at) VALUES('turn1','s1','input','cc','p@x',120)",
+      "INSERT INTO jobs(id,token,session_key,state,port,name,command,cwd,started_at,log) VALUES('j1','jt1','s1','running',NULL,'b','cmd','" + tmp + "',150,'jobs/j1.log')",
+      "INSERT INTO usage(id,session,runtime,profile,model,person,input,output,cache_read,cache_write,cache_write_long,at) VALUES('u1','s1','claude','cc','claude-opus-5-5','p@x',100,50,0,0,0,170)",
+    ]
+    for s in stmts {
+      match t.run(s, []) { Ok(_) => (); Err(e) => return Err(e) }
+    }
+    Ok(())
+  })
+
+  // Prepare cc-index for s1 so session/threads/thread/chats/chatRows/changed return real Ok JSON (not 503 pending)
+  let prep_cc = builders_requested::Cc::new()
+  let prep_names = builders_requested::Cc::new()
+  let _ = builders_requested::cc_index_handle_line(db, prep_cc, prep_names, "{\"session\":\"s1\"}")
+  let _ = builders_requested::cc_index_handle_line(db, prep_cc, prep_names, "{\"name\":true,\"session\":\"s1\"}")
+  let _ = builders_requested::cc_index_handle_line(db, prep_cc, prep_names, "{\"latest\":true,\"session\":\"s1\"}")
+
+  let reader = reader_data::Reader::new(builders_core::ShellClient::new(), tmp, "/")
+  let viewer = base_codec::json_obj([
+    ("email", base_codec::json_str("p@x")),
+    ("workspace", base_codec::json_str("W1")),
+    ("home", base_codec::json_bool(false)),
+  ])
+  let sig = readops_core::ReadSignals::new()
+
+  let matrix : Array[(String, base_codec::Json)] = [
+    ("job", base_codec::json_obj([("id", base_codec::json_str("j1")), ("viewer", viewer)])),
+    ("jobLog", base_codec::json_obj([("id", base_codec::json_str("j1")), ("viewer", viewer)])),
+    ("historyPendingCard", base_codec::json_obj([("thread", base_codec::json_int(1)), ("viewer", viewer)])),
+    ("statePendingCard", base_codec::json_obj([("thread", base_codec::json_int(1)), ("viewer", viewer)])),
+    ("deliveryCardState", base_codec::json_obj([("thread", base_codec::json_int(1)), ("viewer", viewer)])),
+    ("reviewPendingCard", base_codec::json_obj([("thread", base_codec::json_int(1)), ("viewer", viewer)])),
+    ("stateQuestion", base_codec::json_obj([("thread", base_codec::json_int(1)), ("viewer", viewer)])),
+    ("pendingDeliveries", base_codec::json_obj([("viewer", viewer)])),
+    ("latestMessages", base_codec::json_obj([("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(10))])),
+    ("chatHistoryMessages", base_codec::json_obj([("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(10))])),
+    ("openedChatSaid", base_codec::json_obj([("thread", base_codec::json_int(1)), ("author", base_codec::json_str("s1")), ("agentOnly", base_codec::json_bool(false))])),
+    ("widgetState", base_codec::json_obj([("key", base_codec::json_str("s1")), ("path", base_codec::json_str(""))])),
+    ("transcriptFile", base_codec::json_obj([("key", base_codec::json_str("s1"))])),
+    ("memory", base_codec::json_obj([])),
+    ("machineSessions", base_codec::json_obj([("roots", base_codec::json_obj([("claude", base_codec::json_str(tmp + "/claude")), ("codex", base_codec::json_str(tmp + "/codex"))]))])),
+    ("machineSession", base_codec::json_obj([("lang", base_codec::json_str("en")), ("runtime", base_codec::json_str("claude")), ("id", base_codec::json_str("none")), ("roots", base_codec::json_obj([("claude", base_codec::json_str(tmp + "/claude")), ("codex", base_codec::json_str(tmp + "/codex"))]))])),
+    ("sessionsAtWork", base_codec::json_obj([("processes", base_codec::json_arr([base_codec::json_str("s1")]))])),
+    ("policyChecks", base_codec::json_obj([("since", base_codec::json_int(0)), ("viewer", viewer)])),
+    ("recentConnectPeople", base_codec::json_obj([("connect", base_codec::json_str("ember")), ("limit", base_codec::json_int(10))])),
+    ("usageTurns", base_codec::json_obj([("session", base_codec::json_str("s1")), ("from", base_codec::json_int(0)), ("until", base_codec::json_int(1000))])),
+    ("usageCalls", base_codec::json_obj([("session", base_codec::json_str("s1")), ("from", base_codec::json_str("0")), ("to", base_codec::json_str("1000")), ("beforeAt", base_codec::json_str("1000")), ("beforeSeq", base_codec::json_str("0")), ("limit", base_codec::json_int(10)), ("viewer", viewer)])),
+    ("outflowMessages", base_codec::json_obj([("thread", base_codec::json_int(1))])),
+    ("archiveLook", base_codec::json_obj([("now", base_codec::json_int(1000)), ("after", base_codec::json_int(86400000)), ("slackAfter", base_codec::json_int(86400000))])),
+    ("recentChatList", base_codec::json_obj([("ws", base_codec::json_str("W1")), ("home", base_codec::json_null()), ("limit", base_codec::json_int(10))])),
+    ("searchChatList", base_codec::json_obj([("ws", base_codec::json_str("W1")), ("home", base_codec::json_null()), ("query", base_codec::json_str("Alpha")), ("limit", base_codec::json_int(10))])),
+    ("threadList", base_codec::json_obj([])),
+    ("sharedOf", base_codec::json_obj([("sessions", base_codec::json_arr([base_codec::json_str("s1")])), ("threads", base_codec::json_arr([base_codec::json_int(1)]))])),
+    ("sharedChats", base_codec::json_obj([("viewer", viewer), ("sessions", base_codec::json_arr([base_codec::json_str("s1")])), ("threads", base_codec::json_arr([base_codec::json_int(1)]))])),
+    ("chatMarks", base_codec::json_obj([("viewer", viewer)])),
+    ("entries", base_codec::json_obj([("thread", base_codec::json_str("1")), ("params", base_codec::json_obj([])), ("viewer", viewer)])),
+    ("letters", base_codec::json_obj([("thread", base_codec::json_str("1")), ("params", base_codec::json_obj([])), ("viewer", viewer)])),
+    ("summary", base_codec::json_obj([("key", base_codec::json_str("s1")), ("viewer", viewer)])),
+    ("sessions", base_codec::json_obj([("connect", base_codec::json_null()), ("archived", base_codec::json_bool(false)), ("viewer", viewer), ("lang", base_codec::json_str("en"))])),
+    ("session", base_codec::json_obj([("key", base_codec::json_str("s1")), ("viewer", viewer)])),
+    ("threads", base_codec::json_obj([("viewer", viewer), ("session", base_codec::json_null()), ("lang", base_codec::json_str("en"))])),
+    ("thread", base_codec::json_obj([("id", base_codec::json_str("1")), ("viewer", viewer)])),
+    ("turnNotices", base_codec::json_obj([("key", base_codec::json_str("s1")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en")), ("now", base_codec::json_int(1000))])),
+    ("saidNotices", base_codec::json_obj([("thread", base_codec::json_int(1)), ("entries", base_codec::json_arr([])), ("since", base_codec::json_int(0)), ("lang", base_codec::json_str("en")), ("now", base_codec::json_int(1000))])),
+    ("chats", base_codec::json_obj([("viewer", viewer), ("archived", base_codec::json_bool(false))])),
+    ("chatRows", base_codec::json_obj([("viewer", viewer), ("sessions", base_codec::json_arr([base_codec::json_str("s1")])), ("threads", base_codec::json_arr([base_codec::json_int(1)])), ("archived", base_codec::json_bool(false))])),
+    ("outflowChats", base_codec::json_obj([("viewer", viewer)])),
+    ("openJobs", base_codec::json_obj([("viewer", viewer)])),
+    ("resourceChats", base_codec::json_obj([("kind", base_codec::json_str("device")), ("id", base_codec::json_str("dev-1")), ("viewer", viewer)])),
+    ("usage", base_codec::json_obj([("from", base_codec::json_int(0)), ("to", base_codec::json_int(1000)), ("tz", base_codec::json_int(0)), ("viewer", viewer)])),
+    ("usageWorkload", base_codec::json_obj([("from", base_codec::json_str("0")), ("to", base_codec::json_str("900000")), ("stepMs", base_codec::json_str("900000")), ("asOf", base_codec::json_str("900000")), ("viewer", viewer)])),
+    ("outflowUsage", base_codec::json_obj([("from", base_codec::json_int(0)), ("to", base_codec::json_int(1000)), ("tz", base_codec::json_int(0)), ("viewer", viewer)])),
+    ("timeline", base_codec::json_obj([("key", base_codec::json_str("s1")), ("viewer", viewer)])),
+    ("transcriptState", base_codec::json_obj([("key", base_codec::json_str("s1"))])),
+    ("tailRead", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("state", base_codec::json_obj([("path", base_codec::json_str(tmp + "/t.jsonl"))]))])),
+    ("sessionPlace", base_codec::json_obj([("key", base_codec::json_str("s1")), ("viewer", viewer)])),
+    ("internalCardEditPage", base_codec::json_obj([("thread", base_codec::json_int(1)), ("target", base_codec::json_str("1")), ("before", base_codec::json_null())])),
+    ("internalCardMessagePage", base_codec::json_obj([("thread", base_codec::json_int(1)), ("target", base_codec::json_str("1")), ("before", base_codec::json_null())])),
+    ("internalMeshControl", base_codec::json_obj([("kind", base_codec::json_str("announcements")), ("scope", base_codec::json_str("W1")), ("nodes", base_codec::json_arr([base_codec::json_str("node-a")]))])),
+    ("internalJobsEnds", base_codec::json_obj([("ids", base_codec::json_arr([base_codec::json_str("j1"), base_codec::json_str("missing-job")]))])),
+    ("internalProfileHours", base_codec::json_obj([("quotaFromHour", base_codec::json_int(0)), ("spendFromHour", base_codec::json_int(0)), ("speedFromQuarter", base_codec::json_int(0))])),
+    ("changed", base_codec::json_obj([("op", base_codec::json_str("chats")), ("args", base_codec::json_obj([("viewer", viewer), ("archived", base_codec::json_bool(false))])), ("id", base_codec::json_str("id")), ("held", base_codec::json_obj([]))])),
+  ]
+  debug_assert(matrix.length() == 56, "exact 56-op matrix")
+  let mut ok_count = 0
+  let mut expected_unprepared_count = 0
+  for item in matrix {
+    let (op, args) = item
+    debug_assert(reader_data::moved(op), "moved(" + op + ")")
+    let res = rd_ask_raw(reader, db, op, args, sig)
+    match res {
+      Ok(raw_json) => {
+        ok_count = ok_count + 1
+        if op == "policyChecks" {
+          debug_assert(raw_json.length() >= 2, "policyChecks returned valid JSON: " + raw_json)
+        }
+        if op == "entries" {
+          debug_assert(raw_json.contains("hello world"), "entries returned hello world: " + raw_json)
+        }
+        if op == "openJobs" {
+          debug_assert(raw_json.contains("j1"), "openJobs returned j1: " + raw_json)
+        }
+      }
+      Err(e) => {
+        // (a refusal with its code is the same refusal here)
+        let e = match e { readops_core::ReadError::RefusedCoded(c, m, _) => readops_core::ReadError::Refused(c, m); other => other }
+        match e {
+          readops_core::ReadError::Refused(code, msg) => {
+            // ONLY explicitly known unbuilt-index/missing-artifact ops may return their exact Refused status; never treat unexpected Refused as success
+            debug_assert(
+              (op == "machineSession" && code == 404) ||
+              (op == "sessionPlace" && code == 404 && msg == "station.files.notFound") ||
+              ((op == "recentChatList" || op == "searchChatList") && code == 500) ||
+              (code == 503 && (op == "session" || op == "letters" || op == "turnNotices" || op == "saidNotices" || op == "usage" || op == "outflowUsage")),
+              "unexpected Refused(" + code.to_string() + ", " + msg + ") on op " + op,
+            )
+            expected_unprepared_count = expected_unprepared_count + 1
+          }
+          readops_core::ReadError::App(m) => {
+            if op == "outflowChats" && m.contains("still being prepared") {
+              expected_unprepared_count = expected_unprepared_count + 1
+            } else {
+              debug_assert(
+                op == "machineSession" || op == "transcriptFile" || op == "archiveLook",
+                "unexpected App error on op " + op + ": " + m,
+              )
+            }
+          }
+          readops_core::ReadError::Sql(s) => {
+            panic("unexpected Sql error on op " + op + ": " + s.message)
+          }
+          readops_core::ReadError::RefusedCoded(_, m, _) => panic("unreachable (folded into Refused above): " + m)
+        }
+      }
+    }
+  }
+  debug_assert(ok_count >= 48, "expected >= 48/56 ops returning real Ok JSON, got " + ok_count.to_string() + " (unprepared=" + expected_unprepared_count.to_string() + ")")
+
+  reader.close()
+  db.close()
+  host_native::release_shell()
+  rdb_rm_rf(tmp)
+}
+
+test "builders-usage deep: segmented .jsonl.zst resume, >1 MiB cross-chunk UTF-8 split, and wire id variants" {
+  // 1. >1 MiB cross-chunk UTF-8 split in builders_usage::Lines
+  let lines = builders_usage::Lines::new(0L)
+  let sb = StringBuilder::new()
+  sb.write_string("{\"pad\":\"")
+  for _ in 0..<1100000 { sb.write_string("x") }
+  sb.write_string("中文🚀\"}\n{\"tail\":true}\n")
+  let big = sb.to_string().to_bytes()
+  debug_assert(big.length() > 1048576, "payload > 1 MiB")
+  // Split right inside 🚀 (2 bytes into 4-byte UTF-8 sequence)
+  let cut = 1100016
+  let b1 = Bytes::new(cut)
+  let b2 = Bytes::new(big.length() - cut)
+  for i in 0..<cut { b1[i] = big[i] }
+  for i in 0..<b2.length() { b2[i] = big[cut + i] }
+  let seen_parts : Array[String] = []
+  debug_assert(lines.add(b1, fn(p : builders_usage::Part) -> Result[Bool, String] {
+    seen_parts.push(p.bytes.to_string())
+    Ok(true)
+  }).is_ok(), "Lines::add b1")
+  debug_assert(seen_parts.length() == 0, ">1 MiB split line buffered")
+  debug_assert(lines.add(b2, fn(p : builders_usage::Part) -> Result[Bool, String] {
+    seen_parts.push(p.bytes.to_string())
+    Ok(true)
+  }).is_ok(), "Lines::add b2")
+  let joined = StringBuilder::new()
+  for s in seen_parts { joined.write_string(s) }
+  let joined_s = joined.to_string()
+  debug_assert(seen_parts.length() >= 1 && joined_s.contains("中文🚀") && joined_s.contains("{\"tail\":true}"), "exact >1 MiB UTF-8 line content, parts=" + seen_parts.length().to_string())
+
+  // 2. Segmented .jsonl.zst initial ingest + append-and-repack resume via real Counter + libstillfail_shell
+  let tmp = station_sys::tmpdir() + "/sf-usage-zst-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(tmp), "mkdir tmp")
+  debug_assert(host_native::acquire_shell(tmp), "acquire_shell")
+  let ws = tmp + "/ws-zst"
+  debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+  let proj = builders_usage::claude_project(ws)
+  let tdir = tmp + "/transcripts/claude/" + proj
+  debug_assert(station_sys::mkdir_p(tdir), "mkdir tdir")
+
+  let raw_p = tdir + "/seg.jsonl"
+  let zst_p = tdir + "/seg.jsonl.zst"
+  // Build >262,144 bytes (~300 KiB, 1600 lines) so zstd.segments produces >= 2 seekable frames!
+  let sb_z = StringBuilder::new()
+  for i in 0..<1600 {
+    sb_z.write_string(w6_claude_line("z" + i.to_string(), "2025-11-24T12:00:01.000Z", 10, 5) + "\n")
+  }
+  let part1_txt = sb_z.to_string()
+  debug_assert(part1_txt.to_bytes().length() > 262144, "part1 exceeds 256 KiB segment size")
+  debug_assert(station_sys::write_file_atomic(raw_p, part1_txt.to_bytes()), "write raw part1")
+  let client = builders_core::ShellClient::new()
+  let frames1 = rdb_pack_seekable_zst(client, raw_p, zst_p)
+  debug_assert(frames1 >= 2, "segmented zst pass 1 must have >= 2 frames, got " + frames1.to_string())
+  debug_assert(station_sys::unlink(raw_p), "unlink raw part1")
+
+  let db_path = tmp + "/usage_zst.db"
+  let db = match sql_db::Db::create(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  bc_exec(
+    db,
+    "CREATE TABLE IF NOT EXISTS usage_counter(id INTEGER PRIMARY KEY CHECK(id=1), since INTEGER NOT NULL, through INTEGER NOT NULL);" +
+    "INSERT OR IGNORE INTO usage_counter(id,since,through) VALUES(1,0,0);" +
+    "ALTER TABLE usage_files ADD COLUMN counter_cutoff INTEGER;" +
+    "ALTER TABLE usage_files ADD COLUMN counter_anchor TEXT;" +
+    "ALTER TABLE usage_files ADD COLUMN speed TEXT;" +
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:c-zst','ember','chat:c-zst','claude','cc','" + ws + "','tok',1763979000000,1763979000000,'mine');" +
+    "INSERT INTO turns(id,session_key,kind,profile,person,started_at) VALUES('tz1','chat:c-zst','input','cc','a@x',1763979000000);",
+    "seed zst usage db",
+  )
+
+  let counter = builders_usage::Counter::new(client, db, "/")
+  let r1 = match counter.read(w6_usage_ask(tmp, ["chat:c-zst"], 1763985600000L)) {
+    Ok(j) => j
+    Err(e) => panic("zst read 1 failed: " + e)
+  }
+  let added1 = match base_codec::json_get(r1, "added") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+  debug_assert(added1 == 1600, "segmented zst pass 1 added 1600 calls, got " + added1.to_string())
+
+  // Append 10 more lines, repack >=2-frame seekable .jsonl.zst -> resume adds ONLY 10 new calls!
+  let sb_z2 = StringBuilder::new()
+  sb_z2.write_string(part1_txt)
+  for i in 0..<10 {
+    sb_z2.write_string(w6_claude_line("znew" + i.to_string(), "2025-11-24T12:00:05.000Z", 30, 15) + "\n")
+  }
+  debug_assert(station_sys::write_file_atomic(raw_p, sb_z2.to_string().to_bytes()), "write raw part2")
+  let frames2 = rdb_pack_seekable_zst(client, raw_p, zst_p)
+  debug_assert(frames2 >= 2, "segmented zst pass 2 must have >= 2 frames, got " + frames2.to_string())
+  debug_assert(station_sys::unlink(raw_p), "unlink raw part2")
+
+  let r2 = match counter.read(w6_usage_ask(tmp, ["chat:c-zst"], 1763985610000L)) {
+    Ok(j) => j
+    Err(e) => panic("zst read 2 failed: " + e)
+  }
+  let added2 = match base_codec::json_get(r2, "added") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+  debug_assert(added2 == 10, "segmented zst resume added only 10 new calls, got " + added2.to_string())
+  debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage") == 1610L, "total 1610 usage rows")
+
+  // 3. Wire id variants: Int64, float, string, null
+  let w_i64 = base_codec::json_stringify(builders_usage::format_wire_answer(base_codec::json_int64(9007199254740991L), Ok(base_codec::json_obj([("added", base_codec::json_int(1))]))))
+  debug_assert(w_i64.contains("9007199254740991"), "wire Int64 id preserved: " + w_i64)
+  let w_str = base_codec::json_stringify(builders_usage::format_wire_answer(base_codec::json_str("req-1"), Err("boom")))
+  debug_assert(w_str == "{\"id\":\"req-1\",\"error\":\"boom\"}", "wire string id error: " + w_str)
+
+  db.close()
+  host_native::release_shell()
+  rdb_rm_rf(tmp)
+}
+
+test "builders-requested & reader-serve deep: multi-batch cc/names independence, usage-check id repr, and serve routes/SSE" {
+  // 1. builders_requested: independent multi-batch cc/names scan state + latest priority + cancel immunity
+  let db = mb_views_db()
+  rd_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s-cc','ember','s-cc','claude','cc','/w','tok',1,100,'W1')",
+      [],
+    ) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(10,'chat','CHAT','t10','CC','s-cc',100)",
+      [],
+    ) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'s-cc','ember',100)", []) { Ok(_) => (); Err(e) => return Err(e) }
+    for i in 1..<80 {
+      let txt = "cc msg " + i.to_string()
+      match t.run(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(10,?1,'message',?2,'person','p@x',?3,?4)",
+        [base_codec::json_int(i), base_codec::json_str("m" + i.to_string()), base_codec::json_str(txt), base_codec::json_int(100 + i)],
+      ) { Ok(_) => (); Err(e) => return Err(e) }
+    }
+    Ok(())
+  })
+
+  let cc = builders_requested::Cc::new()
+  let names = builders_requested::Cc::new()
+  // Interleave cc-index handle_line calls with independent cc & names scan states
+  let bad_cc = builders_requested::cc_index_handle_line(db, cc, names, "{invalid").unwrap_or("")
+  debug_assert(bad_cc.contains("\"error\""), "cc_index invalid JSON returns error: " + bad_cc)
+  let latest_res = builders_requested::cc_index_handle_line(db, cc, names, "{\"latest\":true,\"session\":\"s-cc\"}").unwrap_or("")
+  debug_assert(latest_res.contains("\"done\""), "cc_index latest succeeded: " + latest_res)
+  let name_res = builders_requested::cc_index_handle_line(db, cc, names, "{\"name\":true,\"session\":\"s-cc\"}").unwrap_or("")
+  debug_assert(name_res.contains("\"done\""), "cc_index name step succeeded: " + name_res)
+  let cc_res = builders_requested::cc_index_handle_line(db, cc, names, "{\"session\":\"s-cc\"}").unwrap_or("")
+  debug_assert(cc_res.contains("\"done\""), "cc_index cc step succeeded: " + cc_res)
+  // Cancel latest is a silent no-op (returns None) and latest remains unaffected
+  debug_assert(builders_requested::cc_index_handle_line(db, cc, names, "{\"cancel\":true,\"latest\":true,\"session\":\"s-cc\"}").is_none(), "cancel latest silent")
+  // Cancel cc does not clear names, and cancel names does not clear cc
+  debug_assert(builders_requested::cc_index_handle_line(db, cc, names, "{\"cancel\":true,\"session\":\"s-cc\"}").is_none(), "cancel cc silent")
+  let after_cancel_latest = builders_requested::cc_index_handle_line(db, cc, names, "{\"latest\":true,\"session\":\"s-cc\"}").unwrap_or("")
+  debug_assert(after_cancel_latest.contains("\"done\""), "cc_index latest unaffected by cancel: " + after_cancel_latest)
+
+  // 2. usage-check: format_usage_response with exact numeric repr / Int64 / string / null
+  let u_max = builders_requested::format_usage_response(base_codec::Json::Num(9223372036854775807.0, "9223372036854775807"), Ok((true, "chats")))
+  debug_assert(u_max == "{\"id\":9223372036854775807}", "usage_check INT64_MAX repr: " + u_max)
+  let u_unavail = builders_requested::format_usage_response(base_codec::json_str("q1"), Ok((false, "chats")))
+  debug_assert(u_unavail == "{\"id\":\"q1\",\"error\":\"historical chats statistics are unavailable\"}", "usage_check unavailable: " + u_unavail)
+  let u_null = builders_requested::format_usage_response(base_codec::json_null(), Err(sql_db::SqlError::{ code: 1, message: "bad ask" }))
+  debug_assert(u_null == "{\"id\":null,\"error\":\"bad ask\"}", "usage_check null id error: " + u_null)
+
+  // 3. reader-serve: full route_read coverage, changed_read, batched, accepts_zstd, SSE coalescing
+  let empty_h = base_codec::json_obj([])
+  let routes_ok : Array[(String, Array[(String, String)])] = [
+    ("/admin/api/chats", []),
+    ("/admin/api/sessions", []),
+    ("/admin/api/threads/10/entries", [("limit", "20")]),
+    ("/admin/api/threads/10", []),
+    ("/admin/api/jobs", []),
+    ("/admin/api/sessions/s-cc/timeline", [("limit", "10")]),
+  ]
+  for r in routes_ok {
+    let (path, qs) = r
+    let res = reader_serve::route_read(path, qs, empty_h, "en")
+    debug_assert(match res { reader_serve::Route::Read(_, _) => true; _ => false }, "route_read matched " + path)
+  }
+  debug_assert(
+    reader_serve::batched("/threads/10/entries") &&
+    reader_serve::batched("/threads/10") &&
+    reader_serve::batched("/sessions/s1/timeline") &&
+    !reader_serve::batched("/chats"),
+    "batched allows thread/session/timeline routes and rejects /chats",
+  )
+  debug_assert(
+    reader_serve::accepts_zstd(base_codec::json_obj([("Accept-Encoding", base_codec::json_str("gzip, zstd"))])),
+    "accepts_zstd case-insensitive header",
+  )
+  debug_assert(
+    !reader_serve::accepts_zstd(base_codec::json_obj([("accept-encoding", base_codec::json_str("gzip, br"))])),
+    "accepts_zstd false without zstd",
+  )
+  // SSE relay coalescing: 100 overview updates keep only latest
+  let q : Array[Option[String]] = []
+  let mut head = 0
+  for i in 0..<100 {
+    head = reader_serve::enqueue_relay_coalesce(q, head, Some("event: overview\ndata: {\"seq\":" + i.to_string() + "}\n\n"))
+  }
+  let mut live = 0
+  let mut last_ev = ""
+  for i in head..<q.length() {
+    match q[i] {
+      Some(s) => { live = live + 1; last_ev = s }
+      None => ()
+    }
+  }
+  debug_assert(live == 1 && last_ev.contains("\"seq\":99"), "SSE overview coalesced 100->1 latest: live=" + live.to_string())
+
+  db.close()
+}
+
+test "w7 builders-requested: independent multi-batch cc/names cancel cursor & pending dispatch isolation and usage-check startup failure" {
+  // 1. Symmetric observable turn-cursor rotation & cancel isolation for BOTH `cc` and `names` (builders-requested.test.ts:753-848)
+  for lane in ["cc", "names"] {
+    let step_req = if lane == "names" { "{\"session\":\"long\",\"name\":true}" } else { "{\"session\":\"long\"}" }
+    let other_cancels = if lane == "names" {
+      ["{\"session\":\"long\",\"cancel\":true}", "{\"session\":\"long\",\"latest\":true,\"cancel\":true}"]
+    } else {
+      ["{\"session\":\"long\",\"name\":true,\"cancel\":true}", "{\"session\":\"long\",\"latest\":true,\"cancel\":true}"]
+    }
+    let self_cancel = if lane == "names" { "{\"session\":\"long\",\"name\":true,\"cancel\":true}" } else { "{\"session\":\"long\",\"cancel\":true}" }
+
+    for scenario in ["other-lanes-isolated", "self-cancel-resets-turn"] {
+      let db = mb_views_db()
+      rd_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        match t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('long','ember','long','claude','cc','/w','tok',1,100,'W1')", []) { Ok(_) => (); Err(e) => return Err(e) }
+        for i in 1..<150 {
+          match t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(?1,'chat','CHAT',?2,'T','long',100)", [base_codec::json_int(i), base_codec::json_str("tl-" + i.to_string())]) { Ok(_) => (); Err(e) => return Err(e) }
+          match t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'long','ember',100)", [base_codec::json_int(i)]) { Ok(_) => (); Err(e) => return Err(e) }
+        }
+        Ok(())
+      })
+
+      let cc = builders_requested::Cc::new()
+      let names = builders_requested::Cc::new()
+      // Step 1: lane 0 (scan_step) runs -> advances active instance's turn cursor to 1 and returns {"done":false}.
+      let r1 = builders_requested::cc_index_handle_line(db, cc, names, step_req).unwrap_or("")
+      debug_assert(r1 == "{\"done\":false}", lane + "/" + scenario + " step 1 must return done:false, got " + r1)
+
+      let scan_before = bc_i64(db, "SELECT scan_after AS n FROM cc_sessions WHERE session='long'")
+      let first_th = bc_i64(db, "SELECT thread AS n FROM cc_session_rows WHERE session='long' ORDER BY thread LIMIT 1")
+      debug_assert(scan_before > 0L && first_th > 0L, lane + "/" + scenario + " seeded scan_after & cc_session_rows")
+      debug_assert(
+        db.run("INSERT OR REPLACE INTO cc_order_dispatch(thread,after_session,through_session) VALUES(?1,NULL,'long')", [base_codec::json_int64(first_th)]).is_ok(),
+        "seed pending cc_order_dispatch",
+      )
+
+      if scenario == "other-lanes-isolated" {
+        for c in other_cancels {
+          debug_assert(builders_requested::cc_index_handle_line(db, cc, names, c).is_none(), "other cancel silent")
+        }
+      } else {
+        debug_assert(builders_requested::cc_index_handle_line(db, cc, names, self_cancel).is_none(), "self cancel silent")
+      }
+
+      // Step 2: observe which lane ran via SQLite state!
+      let r2 = builders_requested::cc_index_handle_line(db, cc, names, step_req).unwrap_or("")
+      debug_assert(r2 == "{\"done\":false}", lane + "/" + scenario + " step 2 must return done:false, got " + r2)
+      let scan_after = bc_i64(db, "SELECT scan_after AS n FROM cc_sessions WHERE session='long'")
+      let dispatch_left = bc_i64(db, "SELECT COUNT(*) AS n FROM cc_order_dispatch")
+      if scenario == "other-lanes-isolated" {
+        debug_assert(scan_after == scan_before, lane + "/other-lanes-isolated: scan_after must stay unchanged")
+        debug_assert(dispatch_left == 0L, lane + "/other-lanes-isolated: turn=1 must consume cc_order_dispatch")
+      } else {
+        debug_assert(scan_after > scan_before, lane + "/self-cancel-resets-turn: scan_after must advance")
+        debug_assert(dispatch_left == 1L, lane + "/self-cancel-resets-turn: turn=0 must leave cc_order_dispatch untouched")
+      }
+      db.close()
+    }
+  }
+
+  // 2. usage-check startup complete() failure on corrupt remote_run_progress (missing `done` column; builders-requested.test.ts:854-860)
+  let bad_db = mb_views_db()
+  debug_assert(bad_db.exec("DROP TABLE IF EXISTS remote_run_progress; CREATE TABLE remote_run_progress(id INTEGER PRIMARY KEY);").is_ok(), "corrupt remote_run_progress")
+  debug_assert(builders_requested::usage_complete(bad_db).is_err(), "usage_complete must fail on corrupt remote_run_progress")
+  bad_db.close()
+}

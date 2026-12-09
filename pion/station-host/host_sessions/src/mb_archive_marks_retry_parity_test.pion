@@ -1,0 +1,104 @@
+// Parity test for `station/test/mb-archive-marks.test.ts:99-113`:
+// `ReadIndexBuilder` automatic retry recovery for `ArchiveMarks` after transient `SQLITE_BUSY`
+// interruption without dropping `KEY_ARCHIVE_MARKS` from pending or losing/duplicating rows.
+
+import "base_codec"
+import "builders_requested"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "parity(mb-archive-marks): ReadIndexBuilder retains KEY_ARCHIVE_MARKS on SQLITE_BUSY and resumes from persisted cursor" {
+  let dir = "/tmp/sf-mb-archive-marks-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let _ = station_sys::mkdir_mode(dir, 448)
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  if station_store::init_schema(db).is_err() { panic("init_schema failed") }
+
+  // Seed 100 pins and 100 kept_chats (>64 batch size) before installing archive_mark_index so backfill takes >1 step.
+  for i in 0..<100 {
+    let sk = "c-" + i.to_string()
+    let ts = (1000 + i).to_int64()
+    ami_run(db, "INSERT INTO pins (viewer, session, at) VALUES (?1, ?2, ?3)", [
+      base_codec::json_str("v1"),
+      base_codec::json_str(sk),
+      base_codec::json_int64(ts),
+    ])
+    ami_run(db, "INSERT INTO kept_chats (viewer, thread) VALUES (?1, ?2)", [
+      base_codec::json_str("v1"),
+      base_codec::json_int64((i + 1).to_int64()),
+    ])
+  }
+
+  let stop = host_runtime::CancelToken::new()
+  let rib = ReadIndexBuilder::new(db_path, stop, handover_open=true)
+  rib.enqueue_keys([KEY_ARCHIVE_MARKS])
+  let cc = builders_requested::Cc::new()
+
+  // First step runs 1 batch (64 rows) -> Ok(true), still has remaining rows (not ready yet).
+  let step1 = rib.run_work_with(db, ReadIndexWork::ArchiveMarks, cc)
+  if step1.is_err() { panic("first archive_marks batch should succeed") }
+  if readops_chats::archive_marks_ready(db) is Ok(true) { panic("must not be ready after single 64-row batch of 200 rows") }
+
+  // Hold a write transaction on a second connection via sql_db::Db::tx so the next batch hits transient SQLITE_BUSY.
+  let locker = match sql_db::Db::attach(db_path, wait_ms=1) {
+    Ok(d) => d
+    Err(e) => panic("attach locker: " + e.message)
+  }
+  let busy_db = match sql_db::Db::attach(db_path, wait_ms=1) {
+    Ok(d) => d
+    Err(e) => panic("attach busy_db: " + e.message)
+  }
+  let mut saw_busy = false
+  let _ = locker.tx(fn(_d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match rib.run_work_with(busy_db, ReadIndexWork::ArchiveMarks, cc) {
+      Err(e) => {
+        if is_step_busy(e) { saw_busy = true }
+      }
+      Ok(_) => ()
+    }
+    Ok(())
+  })
+  locker.close()
+  busy_db.close()
+  if !saw_busy { panic("expected SQLITE_BUSY error while locker holds tx") }
+
+  // KEY_ARCHIVE_MARKS must still be queued (not dropped by the transient busy failure).
+  match rib.next_work() {
+    ReadIndexWork::ArchiveMarks => ()
+    _ => panic("KEY_ARCHIVE_MARKS must remain pending after transient SQLITE_BUSY")
+  }
+
+  // Fresh ReadIndexBuilder (simulating restart after interruption) finishes remaining rows cleanly from persisted cursor.
+  let rib2 = ReadIndexBuilder::new(db_path, stop, handover_open=true)
+  rib2.enqueue_keys([KEY_ARCHIVE_MARKS])
+  let mut steps = 0
+  while steps < 20 {
+    steps += 1
+    match rib2.next_work() {
+      ReadIndexWork::ArchiveMarks => {
+        if rib2.run_work_with(db, ReadIndexWork::ArchiveMarks, cc).is_err() {
+          panic("retry step failed")
+        }
+      }
+      ReadIndexWork::NoneWork => break
+      _ => break
+    }
+  }
+  if !(readops_chats::archive_marks_ready(db) is Ok(true)) {
+    panic("archive_marks_ready must be true after retry recovery")
+  }
+  ami_check_exact(db, "after busy retry recovery")
+
+  db.close()
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::rmdir(dir)
+}

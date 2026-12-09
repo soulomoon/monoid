@@ -481,3 +481,157 @@ test("a refresh or a session's logout its account's object failed (moved, restar
     await h.close();
   }
 });
+
+test("idempotent account, directory and socket DO calls retry once on transient loss, never on overload or application refusals", async () => {
+  const h = await harness();
+  try {
+    const owner = await h.login("retry-owner");
+    const outsider = await h.login("retry-outsider");
+    const wsRes = await h.fetch("/v1/workspaces", { method: "POST", headers: auth(owner.access_token), body: JSON.stringify({ name: "Retry WS" }) });
+    assert.equal(wsRes.status, 200);
+    const { id: ws } = (await wsRes.json()) as { id: string };
+    const enrollRes = await h.fetch(`/v1/workspaces/${ws}/enrollments`, { method: "POST", headers: auth(owner.access_token), body: JSON.stringify({ name: "Retry Station" }) });
+    assert.equal(enrollRes.status, 200);
+    const { token: enrollToken } = (await enrollRes.json()) as { token: string };
+
+    const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const stationId = Buffer.from((await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer).toString("hex");
+    const sign = async (msg: string) => Buffer.from(await crypto.subtle.sign("Ed25519", pair.privateKey, new TextEncoder().encode(msg))).toString("hex");
+    const enrolled = await h.fetch("/v1/stations/enroll", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: enrollToken, station: stationId, signature: await sign(`stillfail-station-enroll-v1:${h.origin}:${enrollToken}:${stationId}`) }),
+    });
+    assert.equal(enrolled.status, 200);
+
+    const account = await h.object("ACCOUNTS", owner.subject);
+    const dir = await h.object("DIRECTORY", "primary");
+    const stationObj = await h.object("STATIONS", stationId);
+    const deviceKey = "aa".repeat(32);
+
+    // 1. Account.live (`liveOf`) retries once on transient loss, never on overload or past 1 retry.
+    await account.lose(1);
+    assert.equal((await h.fetch("/v1/me", { headers: auth(owner.access_token) })).status, 200);
+    assert.equal(await account.askedSince(), 2);
+    for (const [times, overloaded, asked] of [[1, true, 1], [2, false, 2]] as const) {
+      await account.lose(times, overloaded);
+      assert.equal((await h.fetch("/v1/me", { headers: auth(owner.access_token) })).status, 500);
+      assert.equal(await account.askedSince(), asked);
+    }
+    await account.lose(0);
+
+    // 2. GET /v1/workspaces/:id retries once on transient Directory loss; skips overload and 403/404 refusals.
+    await dir.loseRead(1);
+    assert.equal((await h.fetch(`/v1/workspaces/${ws}`, { headers: auth(owner.access_token) })).status, 200);
+    assert.equal(await dir.readAskedSince(), 2);
+    for (const [times, overloaded, asked] of [[1, true, 1], [2, false, 2]] as const) {
+      await dir.loseRead(times, overloaded);
+      assert.equal((await h.fetch(`/v1/workspaces/${ws}`, { headers: auth(owner.access_token) })).status, 500);
+      assert.equal(await dir.readAskedSince(), asked);
+    }
+    await dir.loseRead(0);
+    assert.equal((await h.fetch(`/v1/workspaces/${ws}`, { headers: auth(outsider.access_token) })).status, 404);
+    assert.equal(await dir.readAskedSince(), 1, "404 outsider refusal must not retry");
+    await dir.loseRead(0);
+    assert.equal((await h.fetch(`/v1/workspaces/${ulid()}`, { headers: auth(owner.access_token) })).status, 404);
+    assert.equal(await dir.readAskedSince(), 1, "404 workspace_not_found refusal must not retry");
+
+    // 3. POST /v1/workspaces/:id/credential retries once on transient Directory loss; skips overload and 404 refusals.
+    await dir.loseRead(1);
+    const cred = await h.fetch(`/v1/workspaces/${ws}/credential`, { method: "POST", headers: auth(owner.access_token), body: JSON.stringify({ device: deviceKey, kind: "app" }) });
+    assert.equal(cred.status, 200);
+    const credBody = (await cred.json()) as { credential?: string; relay_token?: string };
+    assert.ok(credBody.credential && credBody.relay_token);
+    assert.equal(await dir.readAskedSince(), 2);
+    await dir.loseRead(1, true);
+    assert.equal((await h.fetch(`/v1/workspaces/${ws}/credential`, { method: "POST", headers: auth(owner.access_token), body: JSON.stringify({ device: deviceKey, kind: "app" }) })).status, 500);
+    assert.equal(await dir.readAskedSince(), 1);
+    await dir.loseRead(0);
+    assert.equal((await h.fetch(`/v1/workspaces/${ws}/credential`, { method: "POST", headers: auth(outsider.access_token), body: JSON.stringify({ device: deviceKey, kind: "app" }) })).status, 404);
+    assert.equal(await dir.readAskedSince(), 1, "404 credential refusal must not retry");
+
+    // 4. GET /v1/me/personal-lock retries once on transient Account loss; skips overload.
+    await account.losePersonLock(1);
+    assert.equal((await h.fetch("/v1/me/personal-lock", { headers: auth(owner.access_token) })).status, 200);
+    assert.equal(await account.personLockAskedSince(), 2);
+    await account.losePersonLock(1, true);
+    assert.equal((await h.fetch("/v1/me/personal-lock", { headers: auth(owner.access_token) })).status, 500);
+    assert.equal(await account.personLockAskedSince(), 1);
+    await account.losePersonLock(0);
+
+    // 5. GET /v1/events retries once on transient Account DO WebSocket upgrade loss; skips overload.
+    await account.loseEvents(1);
+    const ev = await h.fetch("/v1/events", { headers: { upgrade: "websocket", "sec-websocket-protocol": `stillfail-events, stillfail-token.${owner.access_token}` } });
+    assert.equal(ev.status, 101);
+    assert.equal(await account.eventsAskedSince(), 2);
+    ev.webSocket!.accept();
+    ev.webSocket!.close(1000);
+    await account.loseEvents(1, true);
+    assert.equal((await h.fetch("/v1/events", { headers: { upgrade: "websocket", "sec-websocket-protocol": `stillfail-events, stillfail-token.${owner.access_token}` } })).status, 500);
+    assert.equal(await account.eventsAskedSince(), 1);
+    await account.loseEvents(0);
+
+    // 6. GET /v1/stations/connect retries once on transient Station DO WebSocket upgrade loss; skips overload.
+    const ts = h.now();
+    const connectHeaders = { upgrade: "websocket", "x-stillfail-station": stationId, "x-stillfail-ts": String(ts), "x-stillfail-signature": await sign(`stillfail-station-connect-v1:${h.origin}:${stationId}:${ts}`) };
+    await stationObj.loseConnect(1);
+    const st = await h.fetch("/v1/stations/connect", { headers: connectHeaders });
+    assert.equal(st.status, 101);
+    assert.equal(await stationObj.connectAskedSince(), 2);
+    st.webSocket!.accept();
+    st.webSocket!.close(1000);
+    await stationObj.loseConnect(1, true);
+    assert.equal((await h.fetch("/v1/stations/connect", { headers: connectHeaders })).status, 500);
+    assert.equal(await stationObj.connectAskedSince(), 1);
+    await stationObj.loseConnect(0);
+
+    // 7. Deterministic program errors (e.g. TypeError on RPC method mismatch) never retry.
+    await dir.loseReadTypeError(1);
+    assert.equal((await h.fetch(`/v1/workspaces/${ws}`, { headers: auth(owner.access_token) })).status, 500);
+    assert.equal(await dir.readAskedSince(), 1, "deterministic TypeError must not retry");
+    await dir.loseRead(0);
+
+    // 8. Late reply loss after Account.live charges slot 120/120: retry succeeds without double-charging; next independent request gets 429.
+    const liveQuotaUser = await h.login("live-quota-retry");
+    const liveClaims = decodeJwt(liveQuotaUser.access_token) as any;
+    const liveAccount = await h.object("ACCOUNTS", liveQuotaUser.subject);
+    await liveAccount.spendQuota(liveClaims, 119);
+    await liveAccount.lose(1, false, true);
+    assert.equal((await h.fetch("/v1/me", { headers: auth(liveQuotaUser.access_token) })).status, 200, "120th request succeeds on late-reply retry");
+    assert.equal(await liveAccount.askedSince(), 2);
+    await liveAccount.lose(0);
+    assert.equal((await h.fetch("/v1/me", { headers: auth(liveQuotaUser.access_token) })).status, 429, "121st independent request is rate-limited");
+
+    // 9. /v1/events failure in Directory.seen AFTER Account.charge consumes slot 120/120: retry succeeds without double-charging; next independent request gets 429.
+    const evQuotaUser = await h.login("events-quota-retry");
+    const evClaims = decodeJwt(evQuotaUser.access_token) as any;
+    const evAccount = await h.object("ACCOUNTS", evQuotaUser.subject);
+    await evAccount.spendQuota(evClaims, 119);
+    await evAccount.loseEvents(0);
+    await evAccount.loseOpened(1);
+    const evRetry = await h.fetch("/v1/events", { headers: { upgrade: "websocket", "sec-websocket-protocol": `stillfail-events, stillfail-token.${evQuotaUser.access_token}` } });
+    assert.equal(evRetry.status, 101, "120th events upgrade succeeds when Directory.seen drops once after charge");
+    assert.equal(await evAccount.eventsAskedSince(), 2);
+    assert.equal(await evAccount.openedAskedSince(), 2);
+    evRetry.webSocket!.accept();
+    evRetry.webSocket!.close(1000);
+    await evAccount.loseOpened(0);
+    assert.equal((await h.fetch("/v1/me", { headers: auth(evQuotaUser.access_token) })).status, 429, "121st independent request after events retry is rate-limited");
+
+    // 10. Cross-minute boundary retry: request charges slot 120/120 in minute M, clock rolls into minute M+1 before retry;
+    //     retry succeeds without consuming a slot in minute M+1, all 120 new independent requests in M+1 succeed, 121st gets 429.
+    const crossUser = await h.login("cross-minute-quota-retry");
+    const crossClaims = decodeJwt(crossUser.access_token) as any;
+    const crossAccount = await h.object("ACCOUNTS", crossUser.subject);
+    assert.equal(await crossAccount.spendQuota(crossClaims, 119), 119);
+    await crossAccount.lose(1, false, true, 60_000);
+    assert.equal((await h.fetch("/v1/me", { headers: auth(crossUser.access_token) })).status, 200, "cross-minute retry succeeds");
+    assert.equal(await crossAccount.askedSince(), 2);
+    await crossAccount.lose(0);
+    assert.equal(await crossAccount.spendQuota(crossClaims, 119), 119, "first 119 new independent requests in M+1 succeed");
+    assert.equal((await h.fetch("/v1/me", { headers: auth(crossUser.access_token) })).status, 200, "120th new independent request in M+1 succeeds");
+    assert.equal((await h.fetch("/v1/me", { headers: auth(crossUser.access_token) })).status, 429, "121st new independent request in M+1 is rate-limited");
+  } finally {
+    await h.close();
+  }
+});

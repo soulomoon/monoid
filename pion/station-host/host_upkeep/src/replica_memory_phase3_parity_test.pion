@@ -1,0 +1,302 @@
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "station_ops"
+import "station_replica"
+import "station_sys"
+
+// Phase 3 Track ReplicaMemory parity tests in host_upkeep:
+// - replica-pace.test.ts: exact Pace burst wait count, LEDBAT backoff/recovery, and s3_request_timeout_ms
+// - replica-handoff.test.ts: ChatReads LRU 4-entry eviction, cache hit, incomplete gen skip, and busy queue cap
+// - replica-low-disk.test.ts: disk_low_now recovery clearing pause and notifying peers via h.said
+// - memory-watch.test.ts: fresh ask after long idle gap rebuilding baseline sample (FIRST_MS)
+// - memory-sync-history.test.ts: production Memory::save(ws) 0600 atomic persistence and reload ancestry
+
+fn rmp3_head(to : Int64, made : Int64, gen : String, batches : Array[String]) -> Bytes {
+  let h = station_replica::Head::{
+    v: 1,
+    origin: CP_ORIGIN,
+    workspace: "ws1",
+    gen: gen,
+    name: "alpha",
+    data_dir: "/d",
+    made: made,
+    to: to,
+    batches: batches,
+    files: Map::new(),
+    transcript_files: None,
+    transcript_manifest: None,
+    partial: false,
+    chats: 1,
+    messages: 2,
+    bytes: 100L,
+    runs: [],
+  }
+  station_replica::head_to_bytes(h)
+}
+
+fn rmp3_handle(base : String) -> CopiesHandle {
+  let history = CopyHistory::load(base)
+  let s3 = S3Backup::{
+    pending: Mutex::new([]),
+    running: Mutex::new([host_runtime::CancelToken::new()]),
+    status: Mutex::new(Map::new()),
+    rtts: Mutex::new(Map::new()),
+    plane: None,
+    wake: Channel::new(1),
+    woken: AtomicInt::new(0),
+    closed: AtomicInt::new(0),
+    history: history,
+  }
+  CopiesHandle::{
+    s3: s3,
+    wake: Channel::new(1),
+    woken: AtomicInt::new(0),
+    said: Mutex::new([]),
+    replies: Mutex::new([]),
+    stop: AtomicInt::new(0),
+    stop_token: host_runtime::CancelToken::new(),
+    disk_low: AtomicInt::new(0),
+    peers: host_mesh::PeerQueue::new(),
+    answers: host_mesh::ReplyQueue::new(16),
+    roster_latch: host_mesh::RosterLatch::new(),
+    roster_dirty: AtomicInt::new(0),
+    chats: ChatReads::new(),
+    history: history,
+    restarts: Channel::new(1), writes: kept_write_gate_new(),
+  }
+}
+
+test "phase3 replica-pace: exact Pace burst wait count, LEDBAT backoff/recovery, and s3_request_timeout_ms" {
+  // Exact burst wait count matching replica-pace.test.ts:165:
+  // SLICE = 65536, body = SLICE * 5 + 7 (6 slices), rate = 1_000_000 B/s, BURST_MS = 250ms ->
+  // floor((250 * 1_000_000) / 1000 / 65536) = 3 free burst slices -> exact 6 - 3 = 3 waits!
+  let slice = 65536
+  let body_len = slice * 5 + 7
+  let pace = station_replica::Pace::new()
+  let mut waits = 0
+  let mut rem = body_len
+  while rem > 0 {
+    let chunk = if rem > slice { slice } else { rem }
+    let wms = pace.take_wait_ms(chunk, 1000000.0, 0.0, [])
+    if wms > 0.0 {
+      waits = waits + 1
+    }
+    rem = rem - chunk
+  }
+  let expected_waits = 6 - ((station_replica::pace_burst_ms * 1000000.0) / 1000.0 / slice.to_double()).to_int()
+  debug_assert(expected_waits == 3, "expected burst wait formula == 3")
+  debug_assert(waits == expected_waits, "exact Pace burst wait count == 3")
+
+  // LEDBAT backoff when peer queuing delay exceeds pace_target_ms (60 ms), down to pace_floor.
+  let p2 = station_replica::Pace::new()
+  let ceil = 1000000.0
+  let r0 = p2.rate(ceil, 0.0, [station_replica::RttSample::{ key: "peer-a", ms: 20.0 }])
+  debug_assert(r0 > station_replica::pace_floor && r0 < ceil, "initial rate starts below ceiling")
+  // High RTT spike (+100ms queuing delay > 60ms target) after adjust interval backs off by pace_down.
+  let r1 = p2.rate(ceil, 300.0, [station_replica::RttSample::{ key: "peer-a", ms: 120.0 }])
+  debug_assert(r1 < r0, "LEDBAT backs off when queuing delay > target")
+  // Clean RTT recovers upward after next adjust interval.
+  let r2 = p2.rate(ceil, 600.0, [station_replica::RttSample::{ key: "peer-a", ms: 20.0 }])
+  debug_assert(r2 > r1, "LEDBAT recovers when queuing delay <= target")
+
+  // s3_request_timeout_ms scales PUT with payload size and keeps GET/DELETE fixed at 30_000 ms.
+  debug_assert(s3_request_timeout_ms("GET", 1048576) == 30000, "GET fixed 30s timeout")
+  debug_assert(s3_request_timeout_ms("DELETE", 1048576) == 30000, "DELETE fixed 30s timeout")
+  debug_assert(s3_request_timeout_ms("PUT", 0) == 30000, "empty PUT 30s timeout")
+  debug_assert(s3_request_timeout_ms("PUT", 16000) == 31000, "PUT adds 1ms per 16 bytes")
+}
+
+test "phase3 replica-handoff: ChatReads LRU 4-entry eviction, cache hit, incomplete gen skip, and busy cap" {
+  let (parent, root) = cp3_tmp_dir("handoff-extra")
+  let gen1 = "mx6n7cah-11111111"
+  let gen2 = "mx6n7cai-22222222"
+
+  // gen1 is whole (batch1 present); gen2 is incomplete (head references batch2 which is missing).
+  cp3_put_batch(root, gen1, CP_BATCH1, "b1".to_bytes())
+  cp3_put_head(root, gen1, rmp3_head(10L, 100L, gen1, [CP_BATCH1]))
+  cp3_put_head(root, gen2, rmp3_head(20L, 200L, gen2, [CP_BATCH2]))
+
+  // newest_kept skips incomplete gen2 and selects whole gen1.
+  match newest_kept(root, "ws1", CP_ORIGIN) {
+    Ok((g, hd)) => debug_assert(g == gen1 && hd.to == 10L && hd.made == 100L, "skips incomplete gen2, picks whole gen1")
+    Err(_) => debug_assert(false, "expected whole gen1")
+  }
+
+  let reads = ChatReads::new()
+  // Invalid workspace / origin -> NoCopy.
+  debug_assert(reads.read_here(root, "bad/ws", CP_ORIGIN, 1L) is HandoffReading::NoCopy, "invalid ws -> NoCopy")
+  debug_assert(reads.read_here(root, "ws1", "not-a-station", 1L) is HandoffReading::NoCopy, "invalid origin -> NoCopy")
+
+  // ChatReads LRU cache retains at most CHATS_KEPT (4) entries and evicts oldest on 5th.
+  reads.keep("k1", "{\"c\":1}")
+  reads.keep("k2", "{\"c\":2}")
+  reads.keep("k3", "{\"c\":3}")
+  reads.keep("k4", "{\"c\":4}")
+  reads.keep("k5", "{\"c\":5}")
+  debug_assert(reads.kept("k1").is_none(), "oldest key k1 evicted past CHATS_KEPT=4")
+  debug_assert(reads.kept("k2") == Some("{\"c\":2}"), "k2 retained")
+  debug_assert(reads.kept("k5") == Some("{\"c\":5}"), "k5 retained")
+
+  // Cache hit in read_here returns Copy(cached) without touching worker queue.
+  let (_, hd1) = match newest_kept(root, "ws1", CP_ORIGIN) { Ok(v) => v; Err(_) => panic("expected gen1") }
+  let cached_key = chat_key("ws1", CP_ORIGIN, gen1, hd1, 42L)
+  reads.keep(cached_key, "{\"thread\":{\"id\":42}}")
+  match reads.read_here(root, "ws1", CP_ORIGIN, 42L) {
+    HandoffReading::Copy(s) => debug_assert(s == "{\"thread\":{\"id\":42}}", "read_here hits cache")
+    _ => debug_assert(false, "expected Copy from cache")
+  }
+
+  // Queue saturation at CHAT_READS_WAITING (3) returns Unreached("busy ...") and restores waiting counter.
+  reads.waiting.store(CHAT_READS_WAITING)
+  match reads.read_here(root, "ws1", CP_ORIGIN, 99L) {
+    HandoffReading::Unreached(why) => debug_assert(why.contains("busy"), "saturated queue returns busy Unreached")
+    _ => debug_assert(false, "expected busy Unreached")
+  }
+  debug_assert(reads.waiting.load() == CHAT_READS_WAITING, "waiting counter restored after busy refusal")
+
+  let _ = remove_tree_under_root(parent, root)
+}
+
+test "phase3 replica-low-disk: disk_low_now recovery clears pause and notifies peers via CopiesHandle" {
+  let (parent, base) = cp3_tmp_dir("lowdisk-recover")
+  let h = rmp3_handle(base)
+  let missing = base + "/no-such-dir"
+
+  // Start paused (disk_low == 1): unreadable path stays paused (fail-closed) without waking peers.
+  h.disk_low.store(1)
+  debug_assert(disk_low_now(missing, h), "unreadable path holds pause")
+  debug_assert(h.disk_low.load() == 1, "disk_low remains 1")
+  debug_assert(h.woken.load() == 0, "no spurious wake while unchanged")
+
+  // Probe real tmpdir: disk_space must succeed on Linux/macOS (never silently pass on None).
+  match disk_space(base) {
+    Some((free, total)) => {
+      let tier = station_ops::disk_tier(free, total)
+      let expected_paused = station_ops::next_disk_low_paused(true, tier)
+      let got_paused = disk_low_now(base, h)
+      debug_assert(got_paused == expected_paused, "disk_low_now matches next_disk_low_paused(true, tier)")
+      let items = h.said.lock()
+      let len = items.length()
+      h.said.unlock()
+      if !expected_paused {
+        debug_assert(h.disk_low.load() == 0, "disk_low cleared on Ok recovery")
+        debug_assert(h.woken.load() == 1, "recovery wakes copies loop")
+        debug_assert(len == 1, "recovery enqueued peer hello notification")
+      } else {
+        debug_assert(h.disk_low.load() == 1, "disk_low stays paused when disk is not Ok")
+        debug_assert(h.woken.load() == 0, "no wake when pause remains active")
+        debug_assert(len == 0, "no peer hello queued when pause remains active")
+      }
+    }
+    None => debug_assert(false, "disk_space(tmpdir) must succeed and not silently skip")
+  }
+
+  let _ = remove_tree_under_root(parent, base)
+}
+
+test "phase3 memory-watch: fresh ask within 3*LOOK_MS reuses baseline; past 3*LOOK_MS rebuilds over FIRST_MS" {
+  let lp = WatchLoop::new()
+  let looks = AtomicInt::new(0)
+  let mut cur_now = 0L
+  let look = fn() -> Unit {
+    let _ = looks.fetch_add(1)
+    lp.watch.look(cur_now, [], Map::new(), Map::new(), [], [], None)
+  }
+
+  // 1. Cold ask at t=0: last_at is None -> waits FIRST_MS for second sample.
+  cur_now = 0L
+  let c1 : Channel[host_http::Reply] = Channel::new(1)
+  lp.asked(ask_of(c1), cur_now, look)
+  debug_assert(looks.load() == 1 && told(c1) == 0 && lp.due == FIRST_MS, "cold ask waits FIRST_MS")
+  cur_now = FIRST_MS
+  lp.due_now(cur_now, look)
+  debug_assert(looks.load() == 2 && told(c1) == 200, "second sample answers 200")
+
+  // 2. Idle stop at FIRST_MS + WANTED_MS: clears due timer while updating last_at.
+  let t_idle1 = FIRST_MS + WANTED_MS
+  cur_now = t_idle1
+  lp.due_now(cur_now, look)
+  debug_assert(looks.load() == 3 && lp.due == -1L, "idle1 clears due timer")
+
+  // 3. Positive side: ask within 3 * LOOK_MS hits ProcessWatch::fresh == true and answers 200 immediately.
+  let t_warm = t_idle1 + 2L * LOOK_MS
+  cur_now = t_warm
+  let c2 : Channel[host_http::Reply] = Channel::new(1)
+  lp.asked(ask_of(c2), cur_now, look)
+  debug_assert(looks.load() == 4, "warm ask takes 1 look")
+  debug_assert(told(c2) == 200, "warm ask within 3*LOOK_MS answers 200 immediately")
+  debug_assert(lp.due == t_warm + LOOK_MS, "warm ask schedules LOOK_MS")
+
+  // 4. Idle stop again at t_warm + WANTED_MS: clears due timer while updating last_at.
+  let t_idle2 = t_warm + WANTED_MS
+  cur_now = t_idle2
+  lp.due_now(cur_now, look)
+  debug_assert(looks.load() == 5 && lp.due == -1L, "idle2 clears due timer")
+
+  // 5. Negative side: ask past 3 * LOOK_MS hits ProcessWatch::fresh == false and MUST rebuild over FIRST_MS.
+  let t_stale = t_idle2 + 3L * LOOK_MS + 1L
+  cur_now = t_stale
+  let c3 : Channel[host_http::Reply] = Channel::new(1)
+  lp.asked(ask_of(c3), cur_now, look)
+  debug_assert(looks.load() == 6, "stale ask takes new baseline look")
+  debug_assert(told(c3) == 0, "stale ask past 3*LOOK_MS must NOT answer immediately from stale baseline")
+  debug_assert(lp.due == t_stale + FIRST_MS, "stale ask re-arms FIRST_MS")
+
+  cur_now = t_stale + FIRST_MS
+  lp.due_now(cur_now, look)
+  debug_assert(looks.load() == 7 && told(c3) == 200, "stale ask answered 200 after rebuilt pair")
+}
+
+test "phase3 memory-sync-history: production Memory::save writes 0600 state file and reloads ancestry intact" {
+  let (parent, data) = cp3_tmp_dir("mem-save")
+  let st_a = mp_hex("a", 64)
+  let st_b = mp_hex("b", 64)
+  let body = "# skill restored from backup\n".to_bytes()
+  let h1 = crypto::sha256_hex(body)
+  let r_del = mp_make_rec("", 200L, st_a, [h1], 0L, 420, false)
+  let r_restored = mp_make_rec(h1, 300L, st_b, rec_after(r_del, [h1]), body.length().to_int64(), 420, false)
+
+  let prog = MemoryProgram::new("/nonexistent", data + "/shell")
+  let mem = Memory::{
+    data: data,
+    program: prog,
+    ask_program: fn(_op : String, _args : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] { Err("unused") },
+    kept: Map::new(),
+    mended_clean: Map::new(),
+    dirty: Map::new(),
+    projects_changed: [],
+  }
+  let kept = Kept::{ clock: 300L, files: Map::new(), dir: Some("") }
+  kept.files.set("skills/restored/SKILL.md", r_restored)
+  mem.kept.set("ws-hist", kept)
+
+  // Real production Memory::save writes <data>/share/memory/ws-hist.json atomically with mode 0600.
+  mem.save("ws-hist")
+  let saved_path = data + "/share/memory/ws-hist.json"
+  match mem_stat(saved_path) {
+    Some(st) => {
+      debug_assert(st.kind == "file", "saved state is regular file")
+      if station_sys::os_name() != "windows" {
+        debug_assert(private_mode(st.mode), "saved state file is owner-only 0600")
+      }
+    }
+    None => debug_assert(false, "saved state file must exist")
+  }
+
+  // Reload from disk via kept_of and verify full metadata + ancestry survival.
+  let raw = match station_sys::read_file_strict(saved_path) { Ok(b) => b.to_string(); Err(_) => panic("read saved state failed") }
+  let loaded = kept_of(match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => panic("parse saved state: " + e) })
+  debug_assert(loaded.clock == 300L && loaded.dir == Some(""), "clock and dir survived Memory::save")
+  match loaded.files.get("skills/restored/SKILL.md") {
+    Some(r) => {
+      debug_assert(r.hash == h1 && r.at == 300L && r.by == st_b && r.size == body.length().to_int64() && r.mode == 420 && !r.origin, "all Rec fields survived Memory::save")
+      debug_assert(rec_descends(r, r_del) && !rec_descends(r_del, r), "reloaded record still beats tombstone")
+    }
+    None => debug_assert(false, "restored skill missing after Memory::save reload")
+  }
+
+  let _ = remove_tree_under_root(parent, data)
+}

@@ -187,6 +187,10 @@ function device(who: { sub: string; email: string; name: string }, stations: Rig
     store: {
       authGen: new AuthGenTracker(),
       get: (t: { topic: string; station?: string }) => (t.topic === "presets" ? lists.get(t.station!) : undefined),
+      select(this: { get: (t: { topic: string; station?: string }) => unknown }, t: { topic: string; station?: string }, pick: (v: unknown) => unknown) {
+        const v = this.get(t);
+        return pick(v === undefined ? undefined : { ok: v });
+      },
       value: (t: { topic: string; scope?: string }) =>
         t.topic === "stations" ? { ok: stations.map((s) => ({ id: s.id, name: s.id.toUpperCase(), station: s.address, online: up.has(s.address) })) } : t.topic === "overview" ? { ok: lists.get(`overview`) } : undefined,
       inUse: () => false,

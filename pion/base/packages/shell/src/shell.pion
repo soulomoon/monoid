@@ -56,6 +56,9 @@ pub fn claim_tab(_name : String, on_state : (TabState) -> Unit) -> TabClaim {
 pub struct Shell {
   pub rt : effect::Runtime
   waiting : Map[Int64, effect::Deferred[Answer]]
+  orphaned : Map[Int64, String]
+  relay_access_by_endpoint : Map[Int64, RelayAccessSnapshot]
+  mut request_wakes : Option[RequestWakes]
   mut observer : Option[(Int64, String, base_codec::Json) -> Option[(effect::Exit[Answer]) -> Unit]]
   mut next : Int64
   calls_fn : (Int64, String, base_codec::Json, Option[Bytes]) -> Unit
@@ -76,6 +79,9 @@ pub fn Shell::stood_in(
   Shell::{
     rt: rt,
     waiting: Map::new(),
+    orphaned: Map::new(),
+    relay_access_by_endpoint: Map::new(),
+    request_wakes: None,
     observer: None,
     next: 0.to_int64(),
     calls_fn: calls,
@@ -97,6 +103,9 @@ pub fn Shell::with_hooks(
   Shell::{
     rt: rt,
     waiting: Map::new(),
+    orphaned: Map::new(),
+    relay_access_by_endpoint: Map::new(),
+    request_wakes: None,
     observer: None,
     next: base,
     calls_fn: calls,
@@ -107,6 +116,14 @@ pub fn Shell::with_hooks(
 }
 
 pub fn Shell::answer(self : Shell, id : Int64, json : base_codec::Json, bytes : Option[Bytes] = None) -> Unit {
+  match self.orphaned.get(id) {
+    Some(op) => {
+      self.orphaned.remove(id)
+      self.discard_open(op, json)
+      return
+    }
+    None => ()
+  }
   match self.waiting.get(id) {
     Some(done) => {
       self.waiting.remove(id)
@@ -141,24 +158,105 @@ pub fn Shell::call_k(
   bytes : Option[Bytes] = None,
   called : (Int64) -> Unit = fn(_ : Int64) -> Unit {},
 ) -> Unit {
+  match self.request_wakes {
+    Some(wakes) if op == "fetch" || op == "stream.open" || op == "stream.read" || op == "ws.open" => {
+      self.waking_call_k(wakes, op, args, bytes, called, k)
+    }
+    _ => self.call_raw_k(op, args, k, bytes, called)
+  }
+}
+
+fn Shell::call_raw_k(
+  self : Shell,
+  op : String,
+  args : base_codec::Json,
+  k : (effect::Exit[Answer]) -> Unit,
+  bytes : Option[Bytes],
+  called : (Int64) -> Unit,
+) -> Unit {
   self.next += 1.to_int64()
   let id = self.next
   called(id)
   let done : effect::Deferred[Answer] = effect::Deferred::new()
   self.waiting.set(id, done)
+  let sent = if op == "fetch" {
+    let header = match self.request_wakes { Some(wakes) => wakes.hedge_header; None => REQUEST_HEDGE_HEADER }
+    strip_request_hedges(args, header)
+  } else { args }
   let f = self.calls_fn
-  let seen = match self.observer { Some(watch) => watch(id, op, args); None => None }
-  f(id, op, args, bytes)
-  match seen {
-    None => done.wait_k(k)
-    Some(settled) => done.wait_k(fn(ex : effect::Exit[Answer]) -> Unit {
-      settled(ex)
-      k(ex)
-    })
+  let seen = match self.observer { Some(watch) => watch(id, op, sent); None => None }
+  f(id, op, sent, bytes)
+  let waking = self.request_wakes.is_some() && (op == "fetch" || op == "stream.open" || op == "stream.read" || op == "ws.open")
+  let releases_handle = (waking && (op == "stream.open" || op == "ws.open")) || op == "iroh.bind" || op == "conn.openBi" || op == "conn.openUni" || op == "conn.acceptBi"
+  let changes_relay_access = relay_access_changed(op)
+  let reads_relay_access = op == "iroh.relayStatus"
+  if !releases_handle && !changes_relay_access && !reads_relay_access && !waking && seen.is_none() {
+    done.wait_k(k)
+    return
   }
+  done.wait_k(fn(ex : effect::Exit[Answer]) -> Unit {
+    if changes_relay_access { self.clear_relay_access(args) }
+    match ex {
+      effect::Exit::Succeeded(ans) if reads_relay_access => {
+        if field_opt_int64(args, "id") is Some(endpoint) && ans.json is base_codec::Json::Arr(rows) {
+          let _ = self.remember_relay_access(endpoint, rows)
+        }
+      }
+      effect::Exit::Interrupted if releases_handle => {
+        match done.poll() {
+          Some(effect::Exit::Succeeded(ans)) => self.discard_open(op, ans.json)
+          None => {
+            self.waiting.remove(id)
+            self.orphaned.set(id, op)
+            if waking { self.give_up(id) }
+          }
+          _ => ()
+        }
+      }
+      effect::Exit::Interrupted if waking => {
+        self.waiting.remove(id)
+        self.give_up(id)
+      }
+      _ => ()
+    }
+    match seen { Some(settled) => settled(ex); None => () }
+    k(ex)
+  })
+}
+
+/// Submit `ws.send` synchronously to the shell and return its completion Deferred, so callers can
+/// check cancellation/link state and hand the frame to the shell in one indivisible scheduling step.
+pub fn Shell::start_ws_send_bytes(self : Shell, id : Int64, data : Bytes) -> effect::Deferred[Answer] {
+  self.next += 1.to_int64()
+  let cid = self.next
+  let done : effect::Deferred[Answer] = effect::Deferred::new()
+  self.waiting.set(cid, done)
+  let args = base_codec::json_obj([("id", base_codec::json_int64(id))])
+  let f = self.calls_fn
+  let seen = match self.observer { Some(watch) => watch(cid, "ws.send", args); None => None }
+  f(cid, "ws.send", args, Some(data))
+  match seen {
+    Some(settled) => {
+      let _ = self.rt.fork_quiet_named("shell-ws-send-obs", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        done.wait_k(fn(ex : effect::Exit[Answer]) -> Unit {
+          settled(ex)
+          k(effect::Exit::Succeeded(()))
+        })
+      })
+    }
+    None => ()
+  }
+  done
 }
 
 pub fn Shell::tell(self : Shell, op : String, args : base_codec::Json, bytes : Option[Bytes] = None) -> Unit {
+  if op == "stream.close" {
+    match (self.request_wakes, field_opt_int64(args, "id")) {
+      (Some(wakes), Some(id)) => wakes.heard.remove(id)
+      _ => ()
+    }
+  }
+  if relay_access_changed(op) { self.clear_relay_access(args) }
   self.next += 1.to_int64()
   let f = self.calls_fn
   f(self.next, op, args, bytes)
@@ -173,23 +271,40 @@ pub fn Shell::give_up(self : Shell, id : Int64) -> Unit {
   let _ = self.ask("fetch.cancel", base_codec::json_obj([("id", base_codec::json_int64(id))]))
 }
 
-pub fn Shell::settle(self : Shell, id : Int64, kind : Int, text : String, bytes : Bytes) -> Unit {
-  match self.waiting.get(id) {
-    None => ()
-    Some(done) => {
-      self.waiting.remove(id)
-      if kind == 2 {
-        let _ = done.fail(effect::EffectError::Custom(text))
-        return
-      }
-      let json = match base_codec::json_parse(text) {
-        base_codec::JsonParseResult::Ok(j) => j
-        base_codec::JsonParseResult::Err(_) => base_codec::json_null()
-      }
-      let opt_bytes : Option[Bytes] = if kind == 1 { Some(bytes) } else { None }
-      let _ = done.succeed(Answer::{ json: json, bytes: opt_bytes })
-    }
+fn Shell::discard_open(self : Shell, op : String, json : base_codec::Json) -> Unit {
+  guard field_opt_int64(json, "id") is Some(id) else { return }
+  if op == "iroh.bind" {
+    self.iroh_close(id)
+  } else if op == "stream.open" {
+    self.stream_close(id)
+  } else if op == "ws.open" {
+    self.ws_close(id)
+  } else {
+    self.tell("istream.reset", base_codec::json_obj([
+      ("id", base_codec::json_int64(id)),
+      ("code", base_codec::json_int(0)),
+    ]))
   }
+}
+
+pub fn Shell::settle(self : Shell, id : Int64, kind : Int, text : String, bytes : Bytes) -> Unit {
+  if kind == 2 {
+    self.orphaned.remove(id)
+    match self.waiting.get(id) {
+      Some(done) => {
+        self.waiting.remove(id)
+        let _ = done.fail(effect::EffectError::Custom(text))
+      }
+      None => ()
+    }
+    return
+  }
+  if self.waiting.get(id).is_none() && self.orphaned.get(id).is_none() { return }
+  let json = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => base_codec::json_null()
+  }
+  self.answer(id, json, bytes=if kind == 1 { Some(bytes) } else { None })
 }
 
 fn read_le_i64(b : Bytes, at : Int, n : Int) -> Int64 {
@@ -202,12 +317,9 @@ fn read_le_i64(b : Bytes, at : Int, n : Int) -> Int64 {
   out
 }
 
+/// `b`'s bytes as they are (no UTF-8 check or replacement), copied at once.
 fn bytes_to_utf8_str(b : Bytes) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<b.length() {
-    sb.write_byte(b[i])
-  }
-  sb.to_string()
+  b.to_string()
 }
 
 /// Unpack one framed C-bridge answer `[id:u64_le][kind:u8][text_len:u32_le][text][bytes]`.

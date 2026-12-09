@@ -7,11 +7,10 @@
 // this device keeps it). And the `connects` topic (`present`'s `connects_view.pion`).
 
 import "base_codec"
+import "effect"
 import "present"
 import "protocol"
-
-/// The most spans held for the host to take: the oldest let go past it.
-let CLIENT_SPANS_MOST : Int = 64
+import "shell"
 
 /// A line said within this of the same one is not said again (`execute.ts`'s minute).
 let CLIENT_ERROR_AGAIN_MS : Int64 = 60000L
@@ -19,30 +18,53 @@ let CLIENT_ERROR_AGAIN_MS : Int64 = 60000L
 /// What this device was told of reporting (`inner.reporting`: None until the app says it) and what it made of it.
 struct ClientReports {
   mut on : Option[Bool]
+  shell : shell::Shell
+  mut generation : Int64
+  mut random_fallback : Int64
+  mut current : Option[ClientSpan]
+  calls : Map[Int64, ClientSpan]
+  file_spans : Map[String, Bool]
+  span_paths : Map[String, Option[String]]
+  station_traces : Map[String, StationOpeningTrace]
+  mut enabled : Bool
+  mut refresh_unanswered : Option[Int64]
   reported : Map[String, Int64]
   mut bar_switches : Int
   spans : Array[base_codec::Json]
+  sends : Map[Int, ChatSendTrace]
+  send_targets : Map[String, Int]
+  clock : effect::Runtime
+  mut trace_clock : Option[() -> Int64]
+  mut send_seq : Int
+  backs : Map[String, StationBackTrace]
+  fresh : FreshWatch
+  /// Each station's first round under way (`station_first_round.pion`).
+  first_rounds : Map[String, OpenFirstRound]
   /// When this core took its first step (`inner.startedAt`): a first page says how long after it it was shown.
   started_at : Int64
 }
 
-fn ClientReports::new(started_at : Int64) -> ClientReports {
-  ClientReports::{ on: None, reported: Map::new(), bar_switches: 0, spans: [], started_at }
+fn ClientReports::new(clock : effect::Runtime, sh : shell::Shell) -> ClientReports {
+  ClientReports::{ on: None, shell: sh, generation: 0L, random_fallback: 0L, current: None, calls: Map::new(), file_spans: Map::new(), span_paths: Map::new(), station_traces: Map::new(), enabled: false, refresh_unanswered: None, reported: Map::new(), bar_switches: 0, spans: [], sends: Map::new(), send_targets: Map::new(), clock, trace_clock: None, send_seq: 0, backs: Map::new(), fresh: FreshWatch::new(), first_rounds: Map::new(), started_at: clock.now() }
 }
 
 fn ClientCore::client_span(self : ClientCore, name : String, attrs : Array[(String, base_codec::Json)]) -> Unit {
-  let r = self.client_reports
-  r.spans.push(base_codec::json_obj([("name", base_codec::json_str(name)), ("attrs", base_codec::json_obj(attrs))]))
-  while r.spans.length() > CLIENT_SPANS_MOST {
-    let rest = r.spans.copy()
-    r.spans.clear()
-    for i in 1..<rest.length() {
-      r.spans.push(rest[i])
-    }
-  }
+  self.client_reports.record(name, attrs)
 }
 
-/// The spans what the UI said made since last asked (`{name, attrs}`), taken.
+fn ClientReports::record(r : ClientReports, name : String, attrs : Array[(String, base_codec::Json)], status_code : Int = 1) -> Unit {
+  if r.on == Some(false) {
+    return
+  }
+  let span = r.start_span(name, if name.starts_with("GET ") || name.starts_with("POST ") { 3 } else { 1 })
+  for attr in attrs {
+    span.put(attr.0, attr.1)
+  }
+  span.failed = status_code == 2
+  r.end_span(span)
+}
+
+/// Completed client spans since last asked, taken by the host for OTLP export.
 pub fn ClientCore::take_client_spans(self : ClientCore) -> Array[base_codec::Json] {
   let out = self.client_reports.spans.copy()
   self.client_reports.spans.clear()
@@ -66,11 +88,16 @@ fn ClientCore::call_client_reports(self : ClientCore, id : Int64, params : base_
   }
   self.client_reports.on = Some(param_bool(p, "on"))
   if !param_bool(p, "on") {
-    self.client_reports.spans.clear()
-    // (what was counted is dropped: `useCounts.setOn(false)`)
-    self.use_counts.clear()
+    self.stop_client_reporting()
   }
   Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([]), None))
+}
+
+pub fn ClientCore::stop_client_reporting(self : ClientCore) -> Unit {
+  self.client_reports.on = Some(false)
+  self.clear_client_spans()
+  self.client_reports.cancel_station_traces()
+  self.use_counts.clear()
 }
 
 /// `client.error {source, message}`.
@@ -92,12 +119,12 @@ fn ClientCore::call_client_error(self : ClientCore, id : Int64, params : base_co
   }
   if again {
     self.client_reports.reported.set(key, now)
-    self.client_span("client.error", [
+    self.client_reports.record("client.error", [
       ("stillfail.source", base_codec::json_str(source)),
       ("stillfail.message", base_codec::json_str(message)),
       ("error.type", base_codec::json_str("client")),
       ("exception.message", base_codec::json_str(message)),
-    ])
+    ], status_code=2)
   }
   answer
 }
@@ -155,10 +182,13 @@ fn ClientCore::call_client_metric(self : ClientCore, id : Int64, params : base_c
     // (from the core's own first step to now, `stillfail.since_core_ms`, after the page's own attributes; the first
     // page's, what it shows come after it was let in, a chat opened: `execute.ts` `clientMetric`)
     let attrs_now = with_attrs([("stillfail.duration_ms", rounded)])
+    if kind == "chat_open" {
+      attrs_now.push(("stillfail.fresh_at_open", base_codec::json_bool(self.client_reports.fresh.are_active_stations_fresh())))
+    }
     attrs_now.push(("stillfail.since_core_ms", base_codec::json_int64(self.rt.now() - self.client_reports.started_at)))
     let name = if kind == "first_page" { "app.first_page" } else if kind == "first_page_ready" { "app.first_page_ready" } else { "ui.chat_open" }
     self.client_span(name, attrs_now)
-  } else if count("stalls") > 0.0 || count("hangs") >= 3.0 {
+  } else if count("stalls") > 0.0 || count("hangs") >= 3.0 || count("gpu_dropped") >= 3.0 || count("gpu_over_8") >= 5.0 {
     self.client_span("ui.hang_summary", with_attrs([("stillfail.duration_ms", rounded)]))
   }
   answer
@@ -349,7 +379,7 @@ fn ClientCore::evaluate_connects_topic(self : ClientCore, id : Int64, topic : pr
     let overview = self.overview_part(s.address, "connects")
     // (why its overview could not be read, where none is: told in the person's words)
     let refused = match (overview, self.station_events(s.address)) {
-      (None, Some(ev)) => match ev.overview_refused { Some((status, body)) => Some(station_http_error(self.lang, status, body).message); None => None }
+      (None, Some(ev)) => match ev.overview_refused { Some((status, body)) => Some(station_http_error(self.lang, status, body, origin=self.cloud_origin).message); None => None }
       _ => None
     }
     stations.push(present::ConnectsStation::{ station: s.address, name: s.name, online: s.online, overview, refused })
@@ -361,7 +391,7 @@ fn ClientCore::evaluate_connects_topic(self : ClientCore, id : Int64, topic : pr
   }
   let mine = match topic.param("mine") { Some(base_codec::Json::Bool(b)) => b; _ => false }
   let held = present::connects_view(stations, me, members, mine, self.station_clock())
-  Some(protocol::CoreEvent::Value(id, self.with_hub_connects(ws, held, mine), None))
+  Some(protocol::CoreEvent::Value(id, self.with_offline_connects(ws, infos, self.with_hub_connects(ws, held, mine), mine), None))
 }
 
 /// A file of the draft `key` by its id, among those taken to be sent too (`#state(key)`'s `files` and `taken.files`).

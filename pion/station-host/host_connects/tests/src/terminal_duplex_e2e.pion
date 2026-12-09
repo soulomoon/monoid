@@ -1,0 +1,171 @@
+import "connects_proto"
+import "host_connects"
+import "host_runtime"
+import "net"
+import "terminals_proto"
+
+// ── 1. End-to-End Duplex Terminal Test: 403 Read-Only + 400ms Async PTY Push + Idle Cancel ──
+
+fn test_terminal_duplex_async_and_cancel(w : World, base : String) -> Result[Unit, String] {
+  let mut err_msg : Option[String] = None
+  let _ = host_connects::with_connects(w, base + "/actor", "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    h.register_channel("sl-actor", connects_proto::ConnectKind::Slack, true, "xoxb-actor", "")
+    debug_assert(h.apply_socket_event("sl-actor", host_connects::SocketEvent::Opened("U_ACT")), "opened")
+    debug_assert(!h.apply_socket_event("sl-actor", host_connects::SocketEvent::AuthFailed("invalid_auth")), "invalid_auth")
+
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+
+    // (A) Read-only trusted TerminalViewer MUST be rejected immediately with 403
+    scope(w, fn(s : Scope) -> Unit {
+      let ro_tok = host_runtime::CancelToken::new()
+      let h_ro = h.clone()
+      spawn(s, fn() -> Unit {
+        let srv_fd = tcp_accept(w, listener)
+        if srv_fd >= 0 {
+          let ro_viewer = host_connects::TerminalViewer::{ name: "bob", email: "bob@example.com", workspace: "ws-1", read_only: true }
+          let _ = (move h_ro).serve_terminal_duplex(w, srv_fd, ro_viewer, "/bin/sh", ro_tok, 2000)
+          tcp_close(w, srv_fd)
+        }
+      })
+      let fd_ro = tcp_connect(w, "127.0.0.1", port)
+      if fd_ro < 0 { err_msg = Some("connect ro failed"); return }
+      let ro_resp = tcp_read(w, fd_ro, 4096)
+      tcp_close(w, fd_ro)
+      if !ro_resp.contains("403") {
+        err_msg = Some("expected 403 for read-only viewer, got: " + ro_resp)
+      }
+    })
+    if err_msg.is_some() { tcp_close(w, listener); return }
+
+    // (B) Writable viewer sends `sleep 0.4; printf '%s%s\n' ASYNC _MARK\n` (echo does NOT contain
+    // contiguous `ASYNC_MARK`) and sends ZERO further bytes while reading for 2s -> MUST receive ASYNC_MARK!
+    scope(w, fn(s : Scope) -> Unit {
+      let rw_tok = host_runtime::CancelToken::new()
+      let h_rw = h.clone()
+      spawn(s, fn() -> Unit {
+        let srv_fd = tcp_accept(w, listener)
+        if srv_fd >= 0 {
+          let rw_viewer = host_connects::TerminalViewer::{ name: "alice", email: "alice@example.com", workspace: "ws-1", read_only: false }
+          let _ = (move h_rw).serve_terminal_duplex(w, srv_fd, rw_viewer, "/bin/sh", rw_tok, 3000)
+          tcp_close(w, srv_fd)
+        }
+      })
+      let fd_rw = tcp_connect(w, "127.0.0.1", port)
+      if fd_rw < 0 { err_msg = Some("connect rw failed"); host_runtime::cancel(rw_tok); return }
+      let head = terminals_proto::TerminalHead::{
+        terminal: terminals_proto::TerminalHeadInner::{
+          cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: Some("/tmp"), chat: None,
+        },
+      }
+      let _ = tcp_write(w, fd_rw, head.to_json() + "\n")
+      let _ = tcp_set_nonblock(w, fd_rw, true)
+
+      let cli_tok = host_runtime::CancelToken::new()
+      let cli_opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, cli_tok)
+      let cli_reactor = match cli_opened {
+        Ok(r) => r
+        Err(_) => { tcp_close(w, fd_rw); host_runtime::cancel(rw_tok); return }
+      }
+      if !cli_reactor.add(w, fd_rw, 1, net::EV_READ) {
+        err_msg = Some("cli_reactor.add failed")
+        cli_reactor.close(w)
+        tcp_close(w, fd_rw)
+        host_runtime::cancel(rw_tok)
+        return
+      }
+      let mut rx = ""
+      let mut saw_200 = false
+      let mut saw_80 = false
+      let mut saw_120 = false
+      let mut saw_async = false
+      let mut sent_cmd = false
+      let mut rounds = 0
+      while rounds < 25 && (!saw_120 || !saw_async) {
+        rounds = rounds + 1
+        let batch = match cli_reactor.wait(w, 150) {
+          Ok(xs) => xs
+          Err(_) => break
+        }
+        for ev in batch {
+          match ev {
+            host_runtime::Ready::Source(_, _) => {
+              let sb = StringBuilder()
+              let n = tcp_read_nb(w, fd_rw, sb, 16384)
+              if n > 0 { rx = rx + sb.to_string() }
+            }
+            _ => ()
+          }
+        }
+        if !saw_200 {
+          let nl = rx.index_of("\n")
+          if nl >= 0 {
+            let line = rx.slice(0, nl)
+            rx = rx.slice(nl + 1, rx.length())
+            saw_200 = line.contains("\"status\":200")
+          }
+        }
+        if saw_200 {
+          while true {
+            match host_connects::decode_terminal_frame(rx) {
+              Ok(Some((kind, payload, rest))) => {
+                rx = rest
+                if kind == host_connects::TERM_KIND_STATE {
+                  if payload.contains("\"cols\":80") { saw_80 = true }
+                  if payload.contains("\"cols\":120") { saw_120 = true }
+                } else if kind == host_connects::TERM_KIND_OUT {
+                  if payload.contains("ASYNC_MARK") { saw_async = true }
+                }
+              }
+              _ => break
+            }
+          }
+        }
+        if saw_80 && !sent_cmd {
+          sent_cmd = true
+          let rsz = terminals_proto::TerminalSize::{ cols: 120, rows: 40 }
+          let payload = host_connects::encode_terminal_frame(host_connects::TERM_KIND_RESIZE, rsz.to_json()) +
+          host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "sleep 0.4; printf '%s%s\\n' ASYNC _MARK\n")
+          let _ = tcp_write(w, fd_rw, payload)
+        }
+      }
+      cli_reactor.close(w)
+      tcp_close(w, fd_rw)
+      host_runtime::cancel(rw_tok)
+      if !saw_200 || !saw_80 || !saw_120 || !saw_async {
+        err_msg = Some("async PTY duplex failed: 200=" + saw_200.to_string() + " s80=" + saw_80.to_string() + " s120=" + saw_120.to_string() + " async=" + saw_async.to_string())
+      }
+    })
+    if err_msg.is_some() { tcp_close(w, listener); return }
+
+    // (C) Idle client connects and sends ZERO bytes -> cancel() MUST exit serve_terminal_duplex immediately!
+    let idle_exited_ok = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      let idle_tok = host_runtime::CancelToken::new()
+      let accepted : Channel[Bool] = Channel::new(1)
+      let h_idle = h.clone()
+      spawn(s, fn() -> Unit {
+        let srv_fd = tcp_accept(w, listener)
+        let _ = accepted.send(srv_fd >= 0)
+        if srv_fd >= 0 {
+          let rw_viewer = host_connects::TerminalViewer::{ name: "alice", email: "alice@example.com", workspace: "ws-1", read_only: false }
+          let res = (move h_idle).serve_terminal_duplex(w, srv_fd, rw_viewer, "/bin/sh", idle_tok, 10000)
+          if res.is_ok() { idle_exited_ok.store(1) }
+          tcp_close(w, srv_fd)
+        }
+      })
+      let fd_idle = tcp_connect(w, "127.0.0.1", port)
+      if fd_idle < 0 { err_msg = Some("connect idle failed"); host_runtime::cancel(idle_tok); return }
+      let _ = accepted.recv()
+      host_runtime::cancel(idle_tok)
+      tcp_close(w, fd_idle)
+    })
+    if idle_exited_ok.load() != 1 {
+      err_msg = Some("idle client did not exit cleanly on cancel")
+    }
+
+    tcp_close(w, listener)
+  })
+  match err_msg { Some(m) => Err(m); None => Ok(()) }
+}

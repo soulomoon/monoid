@@ -195,3 +195,146 @@ test "ShellClient async shell_call_wait preserves interleaved stdin frames, igno
   expect_sc(beside("C:\\a\\b", "shell") == "C:\\a\\shell", "beside win")
   expect_sc(beside("b", "shell") == "shell", "beside bare")
 }
+
+test "has_surrogate_escape skips non-surrogate \\uXXXX fast path while catching all surrogate ranges" {
+  // Non-surrogate escapes (NUL from git -z, ANSI \u001b, CJK, BMP boundaries \ud7ff/\ue000) skip scanner
+  expect_sc(!has_surrogate_escape("{\"value\":\"a\\u0000b\\u001b\\u4e2d\\ud7ff\\ue000\\uD7FF\\uE000\"}"), "non-surrogates")
+  // Surrogate range boundaries (both cases) and escaped literal \\uD800 enter strict scanner
+  expect_sc(has_surrogate_escape("{\"value\":\"\\ud800\"}"), "low boundary lower")
+  expect_sc(has_surrogate_escape("{\"value\":\"\\uD800\"}"), "low boundary upper")
+  expect_sc(has_surrogate_escape("{\"value\":\"\\udfff\"}"), "high boundary lower")
+  expect_sc(has_surrogate_escape("{\"value\":\"\\uDFFF\"}"), "high boundary upper")
+  expect_sc(has_surrogate_escape("{\"value\":\"\\udc00\"}"), "low surrogate")
+  expect_sc(has_surrogate_escape("{\"value\":\"\\\\uD800\"}"), "escaped literal enters scanner safely")
+  // Escaped literal \\uD800 still parses as literal "\uD800"
+  match parse_shell_sync_answer("{\"value\":\"\\\\uD800\"}") {
+    Ok(base_codec::Json::Str(s)) => expect_sc(s == "\\uD800", "literal backslash uD800: " + s)
+    _ => panic("expected Ok(Str) for escaped literal")
+  }
+  // Uppercase lone surrogates are still strictly rejected
+  for bad in ["{\"value\":\"\\uD800\"}", "{\"value\":\"\\uDFFF\"}", "{\"value\":\"\\uDC00\"}"] {
+    match parse_shell_sync_answer(bad) {
+      Err(e) => expect_sc(e.message.starts_with("the shell's answer is not JSON:"), "bad surrogate err: " + e.message)
+      Ok(_) => panic("expected rejection for " + bad)
+    }
+  }
+  // Large \u0000-delimited payload (like git ls-tree -z / ls-files -z) parses cleanly on fast path
+  let sb = StringBuilder::new()
+  sb.write_string("{\"value\":\"")
+  for i in 0..<10000 {
+    sb.write_string("dir/sub/file_")
+    sb.write_string(i.to_string())
+    sb.write_string(".pion\\u0000")
+  }
+  sb.write_string("\"}")
+  let big = sb.to_string()
+  expect_sc(!has_surrogate_escape(big), "large NUL-escaped payload bypasses scanner")
+  match parse_shell_sync_answer(big) {
+    Ok(base_codec::Json::Str(s)) => expect_sc(s.contains("file_9999.pion"), "large payload decoded")
+    _ => panic("expected Ok(Str) for large NUL-escaped payload")
+  }
+}
+
+fn done_of(id : Int64, json : String) -> host_shim::HostEvent {
+  host_shim::HostEvent::ShellDone(host_shim::ShellDone::{ id: id, error: "", json: json, bytes: None })
+}
+
+fn events_from(events : Array[host_shim::HostEvent]) -> () -> Option[host_shim::HostEvent] {
+  let mut idx = 0
+  fn() -> Option[host_shim::HostEvent] {
+    if idx < events.length() {
+      let ev = events[idx]
+      idx = idx + 1
+      Some(ev)
+    } else {
+      None
+    }
+  }
+}
+
+test "ShellClient::holding keeps every event not its own for the loop, in order, and calls from its own id band" {
+  let held = HeldEvents::new()
+  let client = ShellClient::holding(held)
+  // The mux counts up from 1 and host_mesh's side lane is negative: the first holding id is far above both.
+  expect_sc(client.next_id == HELD_CALL_IDS_FROM, "holding client starts at HELD_CALL_IDS_FROM")
+  expect_sc(HELD_CALL_IDS_FROM > 1000000000000000000.to_int64(), "held ids far above any mux id")
+  let own = client.next_id + 1.to_int64()
+  let foreign = 1.to_int64()
+  let wait_ev = events_from([
+    host_shim::HostEvent::StdinData("{\"id\":1}\n".to_bytes()),
+    done_of(foreign, "{\"conn\":7}"),
+    host_shim::HostEvent::Sys(5.to_int64(), "sys".to_bytes()),
+    host_shim::HostEvent::StdinEof,
+    done_of(own, "{\"ok\":true}"),
+    done_of(2.to_int64(), "{}"),
+  ])
+  match client.shell_call_wait_with(own, wait_ev) {
+    Ok((Some(j), None)) => {
+      match json_get_last(j, "ok") {
+        Some(base_codec::Json::Bool(true)) => ()
+        _ => panic("expected own answer ok:true")
+      }
+    }
+    _ => panic("expected own answer")
+  }
+  match held.pop() {
+    Some(host_shim::HostEvent::StdinData(b)) => expect_sc(b.length() == 9, "stdin chunk held first")
+    _ => panic("expected held stdin first")
+  }
+  match held.pop() {
+    Some(host_shim::HostEvent::ShellDone(d)) => {
+      expect_sc(d.id == foreign && d.json == "{\"conn\":7}", "foreign completion held whole")
+    }
+    _ => panic("expected held foreign completion second")
+  }
+  match held.pop() {
+    Some(host_shim::HostEvent::Sys(id, _)) => expect_sc(id == 5.to_int64(), "sys held third")
+    _ => panic("expected held sys third")
+  }
+  match held.pop() {
+    Some(host_shim::HostEvent::StdinEof) => ()
+    _ => panic("expected held stdin EOF fourth")
+  }
+  expect_sc(held.is_empty(), "nothing after the own answer was taken")
+  match held.pop() {
+    None => ()
+    Some(_) => panic("held must be empty")
+  }
+  // Nothing went to the client's own queue.
+  expect_sc(!client.queue.has_lines(), "holding client queue has no lines")
+  expect_sc(!client.stdin_eof(), "holding client queue saw no EOF")
+}
+
+test "ShellClient::new and from_queue keep stdin in their own queue and drop a foreign completion" {
+  let client = ShellClient::new()
+  expect_sc(client.next_id == 0.to_int64(), "plain client ids start at 0 as before")
+  let wait_ev = events_from([
+    host_shim::HostEvent::StdinData("{\"id\":1}\n".to_bytes()),
+    done_of(9.to_int64(), "{}"),
+    host_shim::HostEvent::Sys(5.to_int64(), "sys".to_bytes()),
+    host_shim::HostEvent::StdinEof,
+    done_of(1.to_int64(), "{\"ok\":true}"),
+  ])
+  match client.shell_call_wait_with(1.to_int64(), wait_ev) {
+    Ok(_) => ()
+    Err(e) => panic("expected own answer: " + e.message)
+  }
+  match client.queue.pop_line() {
+    Some(l) => expect_sc(l == "{\"id\":1}", "stdin line buffered: " + l)
+    None => panic("expected buffered stdin line")
+  }
+  expect_sc(client.stdin_eof(), "EOF recorded in own queue")
+  let q = LineQueue::new()
+  let client2 = ShellClient::from_queue(q)
+  match client2.shell_call_wait_with(1.to_int64(), events_from([
+    host_shim::HostEvent::StdinData("x\n".to_bytes()),
+    done_of(1.to_int64(), "{}"),
+  ])) {
+    Ok(_) => ()
+    Err(e) => panic("expected own answer: " + e.message)
+  }
+  match q.pop_line() {
+    Some(l) => expect_sc(l == "x", "from_queue client fills the given queue")
+    None => panic("expected line in the given queue")
+  }
+}

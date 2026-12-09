@@ -158,6 +158,9 @@ function seedOptionalTablesForStation(db, ws, st, tag, otherSt = null) {
   db.prepare(
     "INSERT OR REPLACE INTO shared_meta (station, me, selves, lang, hidden_known, muted_known, no_route_build) VALUES (?, ?, ?, ?, ?, ?, ?)",
   ).run(st, "alice@still.fail", "[]", "zh", 0, 0, null);
+  db.prepare(
+    "INSERT OR REPLACE INTO sync_tag (station, kind, etag, scope) VALUES (?, ?, ?, ?)",
+  ).run(st, "shared", `"tag-${tag}"`, "v1");
   // Seed workspace-level new-chat draft (`new:<ws>` -> station=ws, chat='new').
   db.prepare("INSERT OR REPLACE INTO draft (station, chat, json) VALUES (?, ?, ?)").run(
     ws,
@@ -294,6 +297,7 @@ test("Slice 2B real node:sqlite TS DDL: drop_workspace_sql_plan deletes every dr
       "shared_sidecar",
       "shared_meta",
       "shared_mark",
+      "sync_tag",
     ];
     const plan = await rpc.call("membership.dropSqlPlan", {
       workspace: "ws_drop",
@@ -322,7 +326,7 @@ test("Slice 2B real node:sqlite TS DDL: drop_workspace_sql_plan deletes every dr
       "slack_app", "list", "chat", "session", "thread", "thread_member",
       "entry", "transcript", "job", "outbox", "pending", "first",
       "changing", "draft", "said",
-      "file_kept", "md_kept", "log_use", "slack_said", "slack_who", "shared_sidecar", "shared_meta", "shared_mark",
+      "file_kept", "md_kept", "log_use", "slack_said", "slack_who", "shared_sidecar", "shared_meta", "shared_mark", "sync_tag",
     ];
     for (const tbl of perStationTables) {
       const remDrop = db.prepare(`SELECT count(*) AS c FROM ${tbl} WHERE station IN (?, ?)`).get("ws_drop/st-1", "st-drop-only").c;

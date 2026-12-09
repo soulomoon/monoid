@@ -1,0 +1,681 @@
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "host_native"
+import "host_runtime"
+import "readops_core"
+import "readops_local"
+import "readops_usage"
+import "readops_views"
+import "sql_db"
+import "station_store"
+
+fn usr_call(id : String, at : Double, input : Double, output : Double) -> builders_usage::Call {
+  builders_usage::Call::{
+    id: id, at: at, model: Some("m"), subagent: false, fast: false, input: input,
+    cache_read: 0.0, cache_write: 0.0, cache_write_long: 0.0, output: output, calls: 1.0,
+    context: Some(100.0), window: Some(1000.0), gen_ms: 0.0,
+  }
+}
+
+// Parity tests for:
+// - station/test/usage-since-statistics.test.ts (temp trigger no-rewrite, query observer proving usage never read, external writer insert/delete)
+// - station/test/usage-history.test.ts (card_outcomes_incomplete, workspace isolation, 2000-row card_outcomes seek)
+// - station/test/usage-no-historical-fill.test.ts (incomplete progress untouched, saved session_usage without scanning usage, partial context index)
+// - station/test/usage-remote-summary-ready.test.ts (remote_runs_since pending without reading remote_runs, usage_page omits remoteRuns, outflow_usage ignores remote_run_*, cancel token)
+// - station/test/usage-retire.test.ts (bounded 256-row PK batch retirement, busy writer-yield retry, interrupt/resume across reopen)
+
+fn usr_page(
+  db : sql_db::Db,
+  from : Int64,
+  to : Int64,
+  tz : Int64,
+  ws : Option[String],
+  home : Bool,
+  history : Bool,
+) -> base_codec::Json {
+  let viewer = match ws {
+    None => base_codec::json_null()
+    Some(w) => base_codec::json_obj([("workspace", base_codec::json_str(w)), ("home", base_codec::json_bool(home))])
+  }
+  let ask = base_codec::json_obj([
+    ("lang", base_codec::json_str("en")),
+    ("args", base_codec::json_obj([
+      ("lang", base_codec::json_str("en")),
+      ("from", sql_db::int64_to_json(from)),
+      ("to", sql_db::int64_to_json(to)),
+      ("tz", sql_db::int64_to_json(tz)),
+      ("reading", base_codec::json_bool(false)),
+      ("history", base_codec::json_bool(history)),
+      ("viewer", viewer),
+    ])),
+  ])
+  let dir = uc_tmp_dir("usr-page")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let state = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+  let res = readops_usage::usage_page_json_str(db, state, dir, ask)
+  host_native::release_shell()
+  uc_rm_rf(dir)
+  let raw = match res {
+    Ok(s) => s
+    Err(e) => panic(read_err(e))
+  }
+  match base_codec::json_parse(raw) {
+    Ok(j) => j
+    Err(e) => panic("json_parse: " + e)
+  }
+}
+
+test "usage-since-statistics: usage_span avoids rewrite on later call, usage_since never reads usage, and external writer is visible" {
+  let db = ucp_open(":memory:")
+  match db.exec("CREATE TEMP TABLE span_hits(n INTEGER); CREATE TEMP TRIGGER track_usage_span AFTER UPDATE ON usage_span BEGIN INSERT INTO span_hits VALUES(1); END;") {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  let check_since = fn(want : Option[Int64], label : String) -> Unit {
+    let mut usage_reads = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+      if uc_sql_reads_table(sql, "usage") {
+        usage_reads += 1
+      }
+    }))
+    let page = usr_page(db, 0L, 900000L, 0L, None, true, false)
+    db.set_query_observer(None)
+    debug_assert(usage_reads == 0, label + ": usage_since must not read usage table (reads=" + usage_reads.to_string() + ")")
+    match want {
+      None => debug_assert(prop(page, "since") is Null, label + ": expected since=null")
+      Some(v) => debug_assert(ad_num(page, "since") == v, label + ": expected since=" + v.to_string())
+    }
+  }
+  check_since(None, "empty")
+  let put = fn(id : String, at : Int64) -> Unit {
+    match db.run(
+      "INSERT OR REPLACE INTO usage(id,at,session,runtime,input,cache_read,cache_write,cache_write_long,output) VALUES(?1,?2,'a','claude',1,0,0,0,0)",
+      [base_codec::json_str(id), sql_db::int64_to_json(at)],
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+  }
+  put("a", 100L)
+  let after_first = uc_i64(db, "SELECT COUNT(*) AS n FROM span_hits")
+  debug_assert(after_first == 1L, "first insert updates usage_span once")
+  put("b", 200L)
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM span_hits") == after_first, "later call does not rewrite unchanged usage_span")
+  check_since(Some(100L), "after a=100,b=200")
+  put("a", 300L)
+  check_since(Some(200L), "after replace a->300")
+  put("c", 200L)
+  let _ = db.run("DELETE FROM usage WHERE id = 'b'", [])
+  check_since(Some(200L), "after delete b with c=200")
+  let _ = db.run("UPDATE usage SET at = 500 WHERE id = 'c'", [])
+  check_since(Some(300L), "after update c->500")
+  put("d", -10L)
+  check_since(Some(-10L), "after negative d=-10")
+  let _ = db.run("DELETE FROM usage WHERE id IN ('d','a','c')", [])
+  check_since(None, "after deleting all")
+  db.close()
+
+  // Older DB upgrade + external older writer insert/delete visibility on file DB.
+  let dir = uc_tmp_dir("usage-since-ext")
+  let path = dir + "/stillfail.db"
+  let db1 = ucp_open(path)
+  let _ = db1.run("INSERT INTO usage(id,at,session,runtime,input,cache_read,cache_write,cache_write_long,output) VALUES('old',123,'a','claude',1,0,0,0,0)", [])
+  let _ = db1.exec("DROP TRIGGER IF EXISTS usage_span_add; DROP TRIGGER IF EXISTS usage_span_drop; DROP TRIGGER IF EXISTS usage_span_move; DROP TABLE IF EXISTS usage_span;")
+  db1.close()
+
+  let db2 = ucp_open(path)
+  debug_assert(uc_plan(db2, "SELECT MIN(at) FROM usage INDEXED BY usage_at").contains("SEARCH usage USING COVERING INDEX usage_at"), "covering index plan")
+  debug_assert(uc_i64(db2, "SELECT first_at AS n FROM usage_span WHERE id = 1") == 123L, "seeded first_at=123")
+  let older = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = older.run("INSERT INTO usage(id,at,session,runtime,input,cache_read,cache_write,cache_write_long,output) VALUES('late',12,'a','claude',1,0,0,0,0)", [])
+  debug_assert(ad_num(usr_page(db2, 0L, 900000L, 0L, None, true, false), "since") == 12L, "external writer insert visible as 12")
+  let _ = older.run("DELETE FROM usage WHERE id = 'late'", [])
+  debug_assert(ad_num(usr_page(db2, 0L, 900000L, 0L, None, true, false), "since") == 123L, "external writer delete visible as 123")
+  older.close()
+  db2.close()
+  uc_rm_rf(dir)
+}
+
+test "usage-history: card_outcomes_incomplete, workspace isolation across places/cards/picked/archived, and 2000-row other-ws isolation" {
+  // 1. card_outcomes_incomplete leaves usage and chat totals visible while omitting cards/picked.
+  let db1 = ucp_open(":memory:")
+  uc_ins_session(db1, "a", Some("workspace-a"))
+  let t1 = uc_open_thread(db1, "chat", "CHAT", "chat")
+  uc_join(db1, t1, "a")
+  let c1 = builders_usage::Call::{
+    id: "call", at: 60000.0, model: Some("m"), subagent: false, fast: false, input: 2.0,
+    cache_read: 0.0, cache_write: 0.0, cache_write_long: 0.0, output: 1.0, calls: 1.0,
+    context: None, window: None, gen_ms: 0.0,
+  }
+  let _ = ucp_record(db1, "a", 1.0, "m", [(c1, builders_usage::For::{ turn: base_codec::json_null(), thread: sql_db::int64_to_json(t1), person: base_codec::json_null(), profile: base_codec::json_str("cc") })])
+  match db1.exec("CREATE TABLE card_outcomes_incomplete (id INTEGER PRIMARY KEY)") { Ok(_) => (); Err(e) => panic(e.message) }
+  let res1 = usr_page(db1, 0L, 180000L, 0L, None, true, true)
+  let h1 = prop(res1, "history")
+  debug_assert(prop(h1, "cardsIncomplete") is Bool(true), "cardsIncomplete=true")
+  debug_assert(base_codec::json_get(h1, "cards").is_none(), "cards omitted when incomplete")
+  debug_assert(base_codec::json_get(h1, "picked").is_none(), "picked omitted when incomplete")
+  debug_assert(ad_num(prop(h1, "places"), "chat") == 1L, "places.chat == 1")
+  let days1 = match base_codec::json_get(h1, "days") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(days1.length() == 1 && ad_num(days1[0], "tokens") == 3L, "days[0].tokens == 3")
+  db1.close()
+
+  // 2. Workspace isolation across places, cards, picked, archived + 2000 other-ws cards do not affect workspace-a reads.
+  let db2 = ucp_open(":memory:")
+  uc_ins_session(db2, "a", Some("workspace-a"))
+  uc_ins_session(db2, "b", Some("workspace-b"))
+  let mk_thread = fn(surface : String, id : String, members : Array[String], picked : Bool) -> Int64 {
+    let tid = uc_open_thread(db2, surface, id, id)
+    for m in members { uc_join(db2, tid, m) }
+    let _ = db2.run(
+      "INSERT INTO card_outcomes(thread,n,author,labels,answered,said) VALUES(?1,1,'agent','[]',1,?2)",
+      [sql_db::int64_to_json(tid), base_codec::json_int(if picked { 1 } else { 0 })],
+    )
+    tid
+  }
+  let _ = mk_thread("slack:a", "a", ["a"], true)
+  let tb = mk_thread("feishu:b", "b", ["b"], false)
+  let _ = mk_thread("slack:shared", "shared", ["a", "b"], true)
+  let _ = mk_thread("chat", "orphan", [], false)
+  let _ = db2.run("UPDATE threads SET hidden_at = 1 WHERE id = ?1", [sql_db::int64_to_json(tb)])
+
+  let ha = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("workspace-a"), true), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  debug_assert(ad_num(prop(ha, "places"), "slack") == 2L && ad_num(prop(ha, "places"), "chat") == 1L, "ws-a places")
+  debug_assert(ad_num(ha, "cards") == 3L && ad_num(ha, "picked") == 2L && ad_num(ha, "archived") == 0L, "ws-a cards/picked/archived")
+
+  let hb = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("workspace-b"), false), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  debug_assert(ad_num(prop(hb, "places"), "feishu") == 1L && ad_num(prop(hb, "places"), "slack") == 1L, "ws-b places")
+  debug_assert(ad_num(hb, "cards") == 2L && ad_num(hb, "picked") == 1L && ad_num(hb, "archived") == 1L, "ws-b cards/picked/archived")
+
+  let hall = match readops_usage::usage_history(db2, 0L, None, None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  debug_assert(ad_num(hall, "cards") == 4L && ad_num(hall, "picked") == 2L && ad_num(hall, "archived") == 1L, "all cards/picked/archived")
+
+  // Insert 2000 card_outcomes in workspace-b and verify workspace-a usage_history reads bounded rows and never scans card_outcomes.
+  match db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 2..<2002 {
+      match t.run("INSERT INTO card_outcomes(thread,n,author,labels,answered,said) VALUES(?1,?2,'agent','[]',1,0)", [sql_db::int64_to_json(tb), base_codec::json_int(n)]) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+
+  let mut card_table_reads = 0
+  let mut total_rows_examined = 0
+  db2.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if uc_sql_reads_table(sql, "card_outcomes") { card_table_reads += 1 }
+    total_rows_examined += rows
+  }))
+  let ha2 = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("workspace-a"), true), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  db2.set_query_observer(None)
+  debug_assert(ad_num(ha2, "cards") == 3L && ad_num(ha2, "picked") == 2L, "ws-a totals unchanged after 2000 ws-b cards")
+  debug_assert(card_table_reads == 0 && total_rows_examined < 50, "ws-a history uses maintained totals without scanning 2000 ws-b cards")
+  db2.close()
+}
+
+test "usage-no-historical-fill: incomplete progress stays unmodified, saved session_usage avoids scanning usage, partial context index returns []" {
+  // 1. Incomplete usage_chat_progress / remote_run_progress / usage_15m_meta stay untouched on read.
+  let db = ucp_open(":memory:")
+  uc_ins_session(db, "old", None)
+  let _ = ucp_record(db, "old", 1.0, "m", [(ucp_call("old-call", 1.0, "m", Some(1.0), output=1.0), ucp_for())])
+  let _ = db.exec("UPDATE usage_chat_progress SET stage = 0, done = 0; UPDATE remote_run_progress SET after_seq = NULL, done = 0; UPDATE usage SET rollup_counted = 0; UPDATE usage_15m_meta SET since = 1000;")
+  let before_chat = uc_str(db, "SELECT stage || ':' || done AS s FROM usage_chat_progress WHERE id = 1")
+  let before_rem = uc_str(db, "SELECT COALESCE(after_seq,-1) || ':' || done AS s FROM remote_run_progress WHERE id = 1")
+  let before_15m = uc_i64(db, "SELECT since AS n FROM usage_15m_meta WHERE id = 1")
+
+  let page_nf = usr_page(db, 0L, 900000L, 0L, None, true, true)
+  debug_assert(match base_codec::json_get(page_nf, "rows") { Some(Arr(_)) => true; _ => false }, "usage_page returned rows")
+  debug_assert(base_codec::json_get(page_nf, "remoteRuns").is_none(), "usage_page omits remoteRuns while pending")
+  debug_assert(uc_str(db, "SELECT stage || ':' || done AS s FROM usage_chat_progress WHERE id = 1") == before_chat, "usage_chat_progress untouched")
+  debug_assert(uc_str(db, "SELECT COALESCE(after_seq,-1) || ':' || done AS s FROM remote_run_progress WHERE id = 1") == before_rem, "remote_run_progress untouched")
+  debug_assert(uc_i64(db, "SELECT since AS n FROM usage_15m_meta WHERE id = 1") == before_15m, "usage_15m_meta untouched")
+  debug_assert(uc_i64(db, "SELECT rollup_counted AS n FROM usage WHERE id = 'old-call'") == 0L, "old call stays rollup_counted=0")
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM usage") == 1L, "original call intact")
+
+  // 2. Saved session_usage summary is read without scanning usage or usage_main_calls.
+  let rstate = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+  let _ = db.run("UPDATE usage SET rollup_counted = 1 WHERE id = 'old-call'", [])
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "old") }) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  let mut scanned_usage = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if uc_sql_reads_table(sql, "usage") || uc_sql_reads_table(sql, "usage_main_calls") {
+      scanned_usage += 1
+    }
+  }))
+  let detail = admin_session_detail_reply(db, "old")
+  db.set_query_observer(None)
+  debug_assert(detail.status == 200 && detail.body.contains("\"modelCalls\":1"), "saved session_usage returned: " + detail.body)
+  debug_assert(scanned_usage == 0, "admin_session_detail_reply did not scan usage/usage_main_calls")
+
+  // 2b. Install SQL observer BEFORE UsageCounter::new() and sweep_once to prove startup does not enumerate sessions;
+  //     at the exact instant mark_flushed notifies readers, read session_usage and assert outputTokens=9 is already persisted;
+  //     and verify a finished statistics batch (usage_maintenance_loop) does not recompute unchanged session_usage.
+  let _ = db.run("UPDATE usage SET output = 9 WHERE id = 'old-call'", [])
+  let mut session_enumerations = 0
+  let mut notified_at_flush = 0
+  let mut notified_saw_output_9 = false
+  let mut notified_body = ""
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    let low = jscase::lower(sql)
+    if low.contains("select key from sessions") {
+      session_enumerations += 1
+    }
+  }))
+  let uc_nf = UsageCounter::new()
+  let b_counter = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  let _ = match uc_nf.sweep_once(
+    db,
+    b_counter,
+    rstate,
+    "",
+    1L,
+    100L,
+    [],
+    ["old"],
+    false,
+    [("old", 1L)],
+    fn(_m : String) -> Unit { () },
+    on_notify=Some(fn() -> Unit {
+      notified_at_flush += 1
+      let snap = admin_session_detail_reply(db, "old")
+      notified_body = snap.body
+      if snap.status == 200 && snap.body.contains("\"outputTokens\":9") {
+        notified_saw_output_9 = true
+      }
+    }),
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("sweep_once failed: " + e)
+  }
+  db.set_query_observer(None)
+  debug_assert(uc_nf.flushed_at("old") == 1L, "sweep_once flushed after persisting")
+  debug_assert(notified_at_flush == 1, "mark_flushed notified reader exactly once")
+  debug_assert(notified_saw_output_9, "output=9 must be persisted BEFORE mark_flushed notifies readers: " + notified_body)
+  debug_assert(session_enumerations == 0, "UsageCounter startup and sweep must not enumerate all sessions")
+  // Finished statistics batch (usage_maintenance_loop completing usage_chat_progress) never writes session_usage.
+  let mut session_usage_writes = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    let low = jscase::lower(sql)
+    if low.contains("session_usage") && (low.contains("insert") || low.contains("update") || low.contains("replace")) {
+      session_usage_writes += 1
+    }
+    if low.contains("select key from sessions") {
+      session_enumerations += 1
+    }
+  }))
+  let tok_nf = host_runtime::CancelToken::new()
+  let mut maint_ready_nf = 0
+  usage_maintenance_loop(db, tok_nf, fn() -> Unit { () }, fn() -> Unit { maint_ready_nf += 1 })
+  db.set_query_observer(None)
+  debug_assert(session_usage_writes == 0, "finished statistics batch must not recompute unchanged session_usage")
+  debug_assert(session_enumerations == 0, "maintenance must not enumerate all sessions for session_usage")
+  debug_assert(maint_ready_nf >= 1, "usage_maintenance_loop completed chat stats batch")
+
+  // 3. Partially built old context index (no compact context) returns [] from last_contexts without scanning usage.
+  let db_ctx = ucp_open(":memory:")
+  let _ = db_ctx.exec("UPDATE usage_compaction_backfill SET done = 0 WHERE id = 1")
+  let mut ctx_usage_reads = 0
+  db_ctx.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if uc_sql_reads_table(sql, "usage") { ctx_usage_reads += 1 }
+  }))
+  let ctxs = match station_store::last_contexts(db_ctx, "old", 5) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  db_ctx.set_query_observer(None)
+  debug_assert(ctxs.length() == 0, "partial context index returns []")
+  debug_assert(ctx_usage_reads == 0, "partial context index never scans usage")
+  db_ctx.close()
+  db.close()
+}
+
+test "usage-remote-summary-ready: remote_runs_since errors pending without reading remote_runs, usage_page omits remoteRuns, outflow_usage skips remote tables" {
+  let db = ucp_open(":memory:")
+  let _ = db.run("INSERT INTO remote_runs(job,at,session) VALUES('old',10,'remote:workspace-a:station:chat')", [])
+  let _ = db.run("UPDATE remote_run_progress SET done = 0 WHERE id = 1", [])
+
+  let mut bad_reads = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if uc_sql_reads_table(sql, "remote_runs") || uc_sql_reads_table(sql, "usage") {
+      bad_reads += 1
+    }
+  }))
+  let rr = readops_usage::remote_runs_since(db, 0L, 9223372036854775807L, 0L, uc_viewer(Some("workspace-a"), false))
+  let page = usr_page(db, 0L, 900000L, 0L, Some("workspace-a"), false, true)
+  db.set_query_observer(None)
+  debug_assert(bad_reads == 0, "must not read remote_runs or usage when remote_run_progress.done=0")
+  match rr {
+    Err(readops_core::ReadError::App(m)) => debug_assert(m == readops_usage::REMOTE_RUNS_PENDING, "expected pending error, got: " + m)
+    _ => panic("expected REMOTE_RUNS_PENDING error")
+  }
+  debug_assert(base_codec::json_get(page, "remoteRuns").is_none(), "usage_page omits remoteRuns when pending")
+  debug_assert(base_codec::json_get(prop(page, "history"), "remoteRuns").is_none(), "history omits remoteRuns when pending")
+  let rows = match base_codec::json_get(page, "rows") { Some(Arr(xs)) => xs; _ => panic("expected rows array") }
+  debug_assert(rows.length() == 0, "independent usage rows remain readable")
+
+  // outflow_usage never reads remote_run_progress, remote_run_lookup, or remote_runs.
+  let mut outflow_remote_reads = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if uc_sql_reads_table(sql, "remote_run_progress") || uc_sql_reads_table(sql, "remote_run_lookup") || uc_sql_reads_table(sql, "remote_runs") {
+      outflow_remote_reads += 1
+    }
+  }))
+  let out_ask = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("from", base_codec::json_int(0)),
+      ("to", base_codec::json_int(100)),
+      ("tz", base_codec::json_int(0)),
+      ("ws", base_codec::json_obj([("workspace", base_codec::json_str("A")), ("home", base_codec::json_bool(false))])),
+    ])),
+  ])
+  let out_res = match readops_usage::outflow_usage(db, readops_core::ReaderState::new(builders_core::ShellClient::new(), "/"), "/tmp", out_ask) {
+    Ok(j) => j
+    Err(e) => panic(read_err(e))
+  }
+  db.set_query_observer(None)
+  debug_assert(outflow_remote_reads == 0, "outflow_usage never reads remote_run_* tables")
+  debug_assert(match base_codec::json_get(out_res, "rows") { Some(Arr(xs)) => xs.length() == 0; _ => false }, "outflow_usage returns empty rows")
+
+  // 3. remote_runs_ready respects handover gate and returns Err("station stopping") on cancel without mutating DB.
+  let prev_ho = legacy_edits_handover_ready()
+  set_legacy_edits_handover_ready(false)
+  let stop_tok = host_runtime::CancelToken::new()
+  let mut waits = 0
+  let cancel_res = remote_runs_ready(db, stop_tok, fn() -> Unit {
+    waits += 1
+    host_runtime::cancel(stop_tok)
+  })
+  set_legacy_edits_handover_ready(prev_ho)
+  debug_assert(cancel_res == Err("station stopping"), "cancelled remote_runs_ready rejects handover waiters with station stopping")
+  debug_assert(waits == 1, "remote_runs_ready waited on handover gate before cancel")
+  debug_assert(uc_i64(db, "SELECT done AS n FROM remote_run_progress WHERE id = 1") == 0L, "cancelled backfill left progress untouched")
+
+  // 4. Ready remote summary (builders_requested::usage_remote_ready) does not wait on unrelated chat statistics even under a write lock.
+  let ind_dir = scratch("usage-remote-independent")
+  let ind_path = ind_dir + "/stillfail.db"
+  let ind_db = ucp_open(ind_path)
+  let _ = ind_db.run("UPDATE usage_chat_progress SET done = 0 WHERE id = 1", [])
+  let lock_db = match sql_db::Db::attach(ind_path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(lock_db.exec("BEGIN IMMEDIATE").is_ok(), "hold write lock so chat backfill cannot take a write permit")
+  let read_db = match sql_db::Db::attach(ind_path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(
+    match builders_requested::usage_remote_ready(read_db) { Ok(true) => true; _ => false },
+    "ready remote summary succeeds without waiting on chat stats or write permit",
+  )
+  debug_assert(uc_i64(read_db, "SELECT done AS n FROM usage_chat_progress WHERE id = 1") == 0L, "chat progress stays 0")
+  let _ = lock_db.exec("ROLLBACK")
+  read_db.close()
+  lock_db.close()
+  ind_db.close()
+
+  // 5. Incomplete remote summary does not try to backfill a missing remote_run_lookup table.
+  let miss_path = ind_dir + "/missing-lookup.db"
+  let miss_db = ucp_open(miss_path)
+  let _ = miss_db.run("INSERT INTO remote_runs(job, at, session) VALUES ('a', 10, 'remote:A:station:a')", [])
+  let _ = miss_db.run("UPDATE remote_run_progress SET done = 0 WHERE id = 1", [])
+  let _ = miss_db.exec("DROP TABLE remote_run_lookup")
+  debug_assert(match builders_requested::usage_remote_ready(miss_db) { Ok(false) => true; _ => false }, "missing lookup returns not-ready (1)")
+  debug_assert(match builders_requested::usage_remote_ready(miss_db) { Ok(false) => true; _ => false }, "missing lookup returns not-ready (2)")
+  let has_lookup = match miss_db.first("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_run_lookup'", []) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  debug_assert(!has_lookup, "usage_remote_ready must never backfill or recreate remote_run_lookup")
+  let ok_tok = host_runtime::CancelToken::new()
+  match remote_runs_backfill_loop(miss_db, ok_tok, fn() -> Unit { () }) {
+    Err(msg) => debug_assert(msg.contains("remote") && msg.contains("unavailable"), "remote_runs_backfill_loop returns unavailable on missing remote_run_lookup: " + msg)
+    Ok(_) => panic("expected unavailable error on dropped remote_run_lookup")
+  }
+  let has_lookup2 = match miss_db.first("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_run_lookup'", []) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  debug_assert(!has_lookup2, "remote_runs_ready must not recreate dropped remote_run_lookup")
+  miss_db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(ind_dir)
+  db.close()
+}
+
+test "usage-visibility-read: seen_by via open_jobs seeks only named sessions out of 2000+ with EXPLAIN QUERY PLAN and pre-ws fallback" {
+  let db = ucp_open(":memory:")
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<2000 {
+      match t.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'chat','s','claude','cc','/w',?1,1,1,'elsewhere')",
+        [base_codec::json_str("other-" + i.to_string())],
+      ) { Ok(_) => (); Err(e) => return Err(e) }
+    }
+    let _ = match t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('mine','chat','s','claude','cc','/w','mine',1,1,'mine'),('legacy','chat','s','claude','cc','/w','legacy',1,1,NULL),('unrequested','chat','s','claude','cc','/w','unreq',1,1,NULL)", []) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let _ = match t.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,pgid,started_at,log,watch) VALUES('j1','mine','n1','c','/w','t1','running',1,1,'/l',0),('j2','legacy','n2','c','/w','t2','running',2,2,'/l',0),('j3','gone','n3','c','/w','t3','running',3,3,'/l',0)", []) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+
+  let mut seen_sql = ""
+  let mut seen_params : Array[base_codec::Json] = []
+  let mut seen_rows = 0
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM sessions") && sql.contains("json_each") {
+      seen_sql = sql
+      seen_params = params
+      seen_rows += rows
+    }
+  }))
+  let ask_home = base_codec::json_obj([
+    ("args", base_codec::json_obj([("chats", base_codec::json_bool(false)), ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(true))]))])),
+  ])
+  let res_home = match readops_views::open_jobs(db, ur_client(), "/tmp", "/", readops_core::ReadSignals::new(), ask_home) {
+    Ok(j) => j
+    Err(e) => panic(read_err(e))
+  }
+  db.set_query_observer(None)
+  debug_assert(seen_rows == 2, "seen_by read exactly 2 session rows out of 2003 (got " + seen_rows.to_string() + ")")
+  debug_assert(seen_sql != "", "captured seen_by SQL")
+  let plan = uc_plan(db, seen_sql, seen_params)
+  debug_assert(plan.contains("SEARCH sessions USING INDEX") || plan.contains("SEARCH sessions USING COVERING INDEX"), "seen_by uses index seek: " + plan)
+  let home_jobs = match res_home { Arr(xs) => xs; _ => [] }
+  debug_assert(home_jobs.length() == 3, "home viewer sees mine + legacy + gone (3 jobs)")
+
+  let ask_away = base_codec::json_obj([
+    ("args", base_codec::json_obj([("chats", base_codec::json_bool(false)), ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(false))]))])),
+  ])
+  let res_away = match readops_views::open_jobs(db, ur_client(), "/tmp", "/", readops_core::ReadSignals::new(), ask_away) {
+    Ok(j) => j
+    Err(e) => panic(read_err(e))
+  }
+  let away_jobs = match res_away { Arr(xs) => xs; _ => [] }
+  debug_assert(away_jobs.length() == 1 && field(away_jobs[0], "session") == "mine", "non-home viewer sees only mine")
+
+  // Pre-workspace schema fallback: sessions without ws column treats rows as home workspace.
+  let db_old = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  match db_old.exec(
+    "CREATE TABLE sessions (key TEXT PRIMARY KEY, title TEXT);" +
+    "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, title TEXT, home TEXT, created_at INTEGER, hidden_at INTEGER);" +
+    "CREATE TABLE thread_sessions (thread INTEGER, session TEXT, connect TEXT, joined_at INTEGER);" +
+    "CREATE TABLE jobs (id TEXT PRIMARY KEY, session_key TEXT, name TEXT, command TEXT, cwd TEXT, port INTEGER, token TEXT, state TEXT, pgid INTEGER, exit_code INTEGER, started_at INTEGER, ended_at INTEGER, restarts INTEGER DEFAULT 0, log TEXT, watch INTEGER DEFAULT 0);" +
+    "CREATE TABLE job_notices (job_id TEXT, at INTEGER, text TEXT);" +
+    "INSERT INTO sessions VALUES ('old', 'Old');" +
+    "INSERT INTO jobs(id,session_key,name,command,cwd,token,state,pgid,started_at,log,watch) VALUES('jold','old','n','c','/w','t','running',1,1,'/l',0);",
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+  let res_old = match readops_views::open_jobs(db_old, ur_client(), "/tmp", "/", readops_core::ReadSignals::new(), ask_home) {
+    Ok(j) => j
+    Err(e) => panic(read_err(e))
+  }
+  let old_jobs = match res_old { Arr(xs) => xs; _ => [] }
+  debug_assert(old_jobs.length() == 1 && field(old_jobs[0], "session") == "old", "pre-ws schema fallback sees old session as home")
+  db_old.close()
+  db.close()
+}
+
+test "usage-retire: bounded 256-row PK batch drop, busy writer-yield, and interrupt/resume across reopen" {
+  let add_legacy = fn(db : sql_db::Db) -> Unit {
+    match db.exec(
+      "CREATE TABLE usage_detail (session TEXT NOT NULL, bucket INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (session, bucket)) WITHOUT ROWID;" +
+      "CREATE TABLE usage_detail_lookup (session TEXT PRIMARY KEY) WITHOUT ROWID;" +
+      "CREATE TABLE usage_compact_total (scope TEXT PRIMARY KEY, calls INTEGER);" +
+      "CREATE TABLE usage_history (scope TEXT NOT NULL, quarter INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (scope, quarter)) WITHOUT ROWID;" +
+      "CREATE TRIGGER usage_detail_add AFTER INSERT ON usage BEGIN INSERT INTO usage_detail VALUES (NEW.session, NEW.rowid, NEW.calls); INSERT OR IGNORE INTO usage_detail_lookup VALUES (NEW.session); END;" +
+      "CREATE TRIGGER usage_history_add AFTER INSERT ON usage BEGIN INSERT INTO usage_history VALUES ('', NEW.at / 900000, NEW.calls) ON CONFLICT DO UPDATE SET calls = calls + excluded.calls; END;",
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+  }
+  let has_table = fn(db : sql_db::Db, name : String) -> Bool {
+    uc_i64(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?1", [base_codec::json_str(name)]) == 1L
+  }
+
+  // 1. Bounded 256-row PK batch deletion & nothing freed while writers still run.
+  let db = ucp_open(":memory:")
+  uc_ins_session(db, "a", Some("A"))
+  add_legacy(db)
+  let calls : Array[(builders_usage::Call, builders_usage::For)] = []
+  for i in 0..<300 {
+    calls.push((usr_call("call-" + i.to_string(), (1700000000000L + i.to_int64() * 60000L).to_double(), 1.0, 1.0), ucp_for()))
+  }
+  let _ = ucp_record(db, "a", 300.0, "m", calls)
+  debug_assert(match builders_core::usage_retire_drop_step(db, batch=256) { Ok(true) => true; _ => false }, "nothing freed while triggers still run")
+  debug_assert(has_table(db, "usage_detail"), "usage_detail still present before stop_usage_indexes")
+
+  debug_assert(station_store::stop_usage_indexes(db).is_ok(), "stop_usage_indexes")
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name = 'usage_detail_add'") == 0L, "legacy trigger dropped")
+  while has_table(db, "usage_compact_total") {
+    let _ = match builders_core::usage_retire_drop_step(db, batch=256) { Ok(b) => b; Err(_) => panic("drop compact_total") }
+  }
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM usage_detail") == 300L, "300 rows before first batch")
+  debug_assert(match builders_core::usage_retire_drop_step(db, batch=256) { Ok(false) => true; _ => false }, "first batch deletes 256 and returns false")
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM usage_detail") == 44L, "300 - 256 = 44 rows remaining")
+  debug_assert(has_table(db, "usage_detail"), "table remains until empty")
+  while has_table(db, "usage_detail") {
+    let _ = match builders_core::usage_retire_drop_step(db, batch=256) { Ok(b) => b; Err(_) => panic("drop usage_detail") }
+  }
+  ucp_retire_all(db)
+  for name in ["usage_detail", "usage_detail_lookup", "usage_compact_total", "usage_history", "usage_main_calls"] {
+    debug_assert(!has_table(db, name), name + " retired")
+  }
+  let _ = ucp_record(db, "a", 301.0, "m", [(usr_call("after", 1700020000000.0, 3.0, 1.0), ucp_for())])
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM usage") == 301L, "original usage rows preserved")
+  db.close()
+
+  // 2. Writer-yield busy handling & interrupt/resume across reopen on file DB.
+  let dir = uc_tmp_dir("usage-retire-resume")
+  let path = dir + "/station.db"
+  let db2 = ucp_open(path)
+  uc_ins_session(db2, "a", Some("A"))
+  add_legacy(db2)
+  let _ = ucp_record(db2, "a", 1.0, "m", [(usr_call("old", 1700000000000.0, 2.0, 1.0), ucp_for())])
+  let blocker = match sql_db::Db::attach(path, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db2.exec("PRAGMA busy_timeout = 0")
+  match blocker.tx(fn(_bt : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    // While another writer holds the lock, stop_usage_indexes returns SQLITE_BUSY rather than corrupting.
+    match station_store::stop_usage_indexes(db2) {
+      Err(e) => debug_assert(sql_db::is_busy(e), "expected SQLITE_BUSY while blocker holds write lock")
+      Ok(_) => panic("expected busy while blocker holds write lock")
+    }
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+  blocker.close()
+  let _ = db2.exec("PRAGMA busy_timeout = 5000")
+  debug_assert(station_store::stop_usage_indexes(db2).is_ok(), "stop_usage_indexes succeeds after lock released")
+  let _ = ucp_record(db2, "a", 2.0, "m", [(usr_call("after-stop", 1700000060000.0, 4.0, 1.0), ucp_for())])
+  debug_assert(has_table(db2, "usage_detail"), "usage_detail still present before background cleanup")
+  db2.close()
+
+  // Reopen, resume retirement to completion, reopen again: old tables never come back.
+  let db3 = ucp_open(path)
+  ucp_retire_all(db3)
+  for name in ["usage_detail", "usage_detail_lookup", "usage_history", "usage_main_calls"] {
+    debug_assert(!has_table(db3, name), name + " removed after resume")
+  }
+  db3.close()
+  let db4 = ucp_open(path)
+  let _ = ucp_record(db4, "a", 3.0, "m", [(usr_call("after-reopen", 1700000120000.0, 5.0, 1.0), ucp_for())])
+  for name in ["usage_detail", "usage_main_calls", "usage_history"] {
+    debug_assert(!has_table(db4, name), name + " not recreated on reopen")
+  }
+  let tot = match usage_of_session(db4, "a") { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(tot.length() == 1 && tot[0].calls == 3.0 && tot[0].input == 11.0, "totals preserved across retirement and reopen")
+  db4.close()
+  uc_rm_rf(dir)
+}
+
+test "usage-retire: empty station silence, handover lock busy_timeout preservation, PK batch EXPLAIN, and cancel" {
+  // 1. Empty fresh station with compact usage already installed: usage_maintenance_loop does not spuriously fire on_ready.
+  let db0 = ucp_open(":memory:")
+  let tok0 = host_runtime::CancelToken::new()
+  usage_maintenance_loop(db0, tok0, fn() -> Unit { () }, fn() -> Unit { () }, now_ms=1000L)
+  let mut ready_second = 0
+  usage_maintenance_loop(db0, tok0, fn() -> Unit { () }, fn() -> Unit { ready_second += 1 }, now_ms=1000L)
+  debug_assert(ready_second == 0, "clean station with nothing to retire or fill does not notify pages")
+  debug_assert(uc_i64(db0, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'usage_contexts'") == 1L, "usage_contexts kept")
+  db0.close()
+
+  // 2. EXPLAIN QUERY PLAN on 256-row PK batch deletion of usage_detail proves SEARCH usage_detail USING PRIMARY KEY.
+  let db1 = ucp_open(":memory:")
+  uc_ins_session(db1, "a", Some("A"))
+  let _ = db1.exec(
+    "CREATE TABLE usage_detail (session TEXT NOT NULL, bucket INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (session, bucket)) WITHOUT ROWID;" +
+    "CREATE TRIGGER usage_detail_add AFTER INSERT ON usage BEGIN INSERT INTO usage_detail VALUES (NEW.session, NEW.rowid, NEW.calls); END;",
+  )
+  let _ = ucp_record(db1, "a", 1.0, "m", [(usr_call("c1", 1700000000000.0, 1.0, 1.0), ucp_for())])
+  debug_assert(station_store::stop_usage_indexes(db1).is_ok(), "stop_usage_indexes")
+  let captured_del : Array[String] = []
+  db1.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("DELETE FROM \"usage_detail\"") || sql.contains("DELETE FROM usage_detail") {
+      captured_del.push(sql)
+    }
+  }))
+  let _ = builders_core::usage_retire_drop_step(db1, batch=256)
+  db1.set_query_observer(None)
+  debug_assert(captured_del.length() >= 1, "captured usage_detail batch delete SQL")
+  // Recreate usage_detail to inspect EXPLAIN QUERY PLAN on the exact captured SQL.
+  let _ = db1.exec("CREATE TABLE IF NOT EXISTS usage_detail (session TEXT NOT NULL, bucket INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (session, bucket)) WITHOUT ROWID;")
+  let plan_rows = match db1.all("EXPLAIN QUERY PLAN " + captured_del[0], [base_codec::json_int(256)]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let mut plan_str = ""
+  for r in plan_rows { plan_str = plan_str + " | " + text_column(r, "detail") }
+  debug_assert(plan_str.contains("SEARCH usage_detail USING PRIMARY KEY"), "batch delete uses PK seek: " + plan_str)
+  db1.close()
+
+  // 3. Handover lock yields via on_busy, preserves PRAGMA busy_timeout, and CancelToken stops cleanly.
+  let dir = uc_tmp_dir("usage-retire-maint")
+  let path = dir + "/station.db"
+  let db2 = ucp_open(path)
+  uc_ins_session(db2, "a", Some("A"))
+  let _ = db2.exec(
+    "CREATE TABLE usage_detail (session TEXT NOT NULL, bucket INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (session, bucket)) WITHOUT ROWID;" +
+    "CREATE TRIGGER usage_detail_add AFTER INSERT ON usage BEGIN INSERT INTO usage_detail VALUES (NEW.session, NEW.rowid, NEW.calls); END;",
+  )
+  let _ = ucp_record(db2, "a", 1.0, "m", [(usr_call("old", 1700000000000.0, 2.0, 1.0), ucp_for())])
+  let _ = db2.exec("PRAGMA busy_timeout = 0")
+  let blocker = match sql_db::Db::attach(path, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut busy_count = 0
+  let cancel_tok = host_runtime::CancelToken::new()
+  match blocker.tx(fn(_bt : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    usage_maintenance_loop(
+      db2,
+      cancel_tok,
+      fn() -> Unit {
+        busy_count += 1
+        if busy_count >= 2 { host_runtime::cancel(cancel_tok) }
+      },
+      fn() -> Unit { () },
+      now_ms=1000L,
+    )
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+  blocker.close()
+  debug_assert(busy_count >= 2, "yielded on busy during handover")
+  debug_assert(uc_i64(db2, "PRAGMA busy_timeout") == 0L, "busy_timeout preserved")
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'usage_detail_add'") == 1L, "trigger still intact while locked")
+
+  let _ = db2.exec("PRAGMA busy_timeout = 5000")
+  let run_tok = host_runtime::CancelToken::new()
+  usage_maintenance_loop(db2, run_tok, fn() -> Unit { () }, fn() -> Unit { () }, now_ms=1000L)
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'usage_detail_add'") == 0L, "trigger dropped after handover release")
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'usage_detail'") == 0L, "usage_detail dropped")
+  db2.close()
+  uc_rm_rf(dir)
+}

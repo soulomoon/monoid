@@ -1,6 +1,7 @@
 #!/bin/sh
-# Link the pure-Pion still.fail UI (`STILLFAIL_CORE=ts`, `packages/stillfail_host_ts`, or `STILLFAIL_CORE=pion`,
-# `packages/stillfail_host`) into an app's program or Android JNI library: what
+# Link the pure-Pion still.fail UI (`STILLFAIL_CORE=ts`, `packages/stillfail_host_ts`, `STILLFAIL_CORE=pion`,
+# `packages/stillfail_host`, or Android's `STILLFAIL_CORE=dual`, `packages/stillfail_host_dual`) into an app's program
+# or Android JNI library: what
 # `scripts/{mac-app,ios,linux,win,android-pion}.sh` run. It builds the
 # static library (`build-stillfail.sh`), holds `STILLFAIL_CORE=ts` to the symbol gate (`check-ui-ts-symbols.sh`),
 # builds Pion's runtime for the target and links the three with the system libraries the native code takes and the
@@ -19,11 +20,13 @@
 #   sh pion/app/scripts/link-stillfail.sh <macos|ios-sim|ios|linux|windows|android> <out_program> [core link args...]
 #
 # android links a JNI library (`libinvar_android.so`: invar's `dev.invar.Native` loads it) for arm64-v8a, whole: the
-# library, Pion's runtime, the core's parts given (`android_core.c` + `-lstillfail_hermes` for `ts`, or
-# `-lstillfail_shell` for `pion`), with `-Bsymbolic` (QBE addresses Pion's globals PC-relatively) and `--no-undefined`.
+# library, Pion's runtime, the core's parts given (`android_core.c` + `-lstillfail_hermes` for `ts`,
+# `-lstillfail_shell` for `pion`, both with `android_core.c` built `-DSTILLFAIL_CORE_DUAL` for `dual`), with
+# `-Bsymbolic` (QBE addresses Pion's globals PC-relatively) and `--no-undefined`.
 #
 # Environment:
-#   STILLFAIL_CORE     ts (default, matching link-stillfail-ts.sh) or pion (pure-Pion client core, zero Hermes)
+#   STILLFAIL_CORE     ts (default, matching link-stillfail-ts.sh), pion (pure-Pion client core, zero Hermes) or dual
+#                      (Android alone: both cores, one chosen a process)
 #   PIONC              pionc (as build-stillfail.sh)
 #   STILLFAIL_UI_LIB   the static library already built for this platform (default: built in STILLFAIL_UI_WORK)
 #   STILLFAIL_UI_WORK  where the static library and the runtime are built (default: beside the program; an app bundle's
@@ -62,8 +65,14 @@ case "$STILLFAIL_CORE" in
     LIB_TAG=""
     CORE_DESC="pion/client-core (STILLFAIL_UI=pion, STILLFAIL_CORE=pion)"
     ;;
+  dual)
+    HOST_PKG="$APP_DIR/packages/stillfail_host_dual"
+    LIB_TAG="_ui_dual"
+    CORE_DESC="both pion/client-core and its core_api.h core in Hermes (STILLFAIL_UI=pion, STILLFAIL_CORE=dual)"
+    [ "$PLATFORM" = android ] || { echo "link-stillfail.sh: STILLFAIL_CORE=dual is Android's alone, not $PLATFORM's" >&2; exit 2; }
+    ;;
   *)
-    echo "link-stillfail.sh: STILLFAIL_CORE must be ts or pion, not $STILLFAIL_CORE" >&2
+    echo "link-stillfail.sh: STILLFAIL_CORE must be ts, pion or dual, not $STILLFAIL_CORE" >&2
     exit 2
     ;;
 esac
@@ -366,7 +375,7 @@ case "$PLATFORM" in
     ;;
   android)
     # (over the Pion core: core_runtime's initializer named as stillfail_host_android.c calls it, core-init-sym.sh)
-    if [ "$STILLFAIL_CORE" = pion ]; then
+    if [ "$STILLFAIL_CORE" != ts ]; then
       set -- "$@" "$(sh "$SCRIPT_DIR/core-init-sym.sh" "$NM" "$LIB")"
     fi
     # The JNI library whole (invar's android_host.c's Java_dev_invar_* are reached only from Java), bound to its own
@@ -375,10 +384,11 @@ case "$PLATFORM" in
     $CC_CMD -shared -o "$OUT" -Wl,-soname,"$(basename "$OUT")" -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--gc-sections \
       -Wl,--whole-archive "$LIB" -Wl,--no-whole-archive "$RT" "$@"
     "$NM" -D --defined-only "$OUT" | awk '{print $NF}' > "$WORK/dynsym.txt"
-    # (over the Pion core, CoreHost's and AdbCore's natives too: a push's core, the core started ahead, 共享调试's own
-    # client; android_core.c registers its own)
+    # (over the Pion core, and both, CoreHost's and AdbCore's natives too: a push's core, the core started ahead,
+    # 共享调试's own client; android_core.c alone registers its own)
     jni="JNI_OnLoad Java_dev_invar_Native_start invar_main"
-    [ "$STILLFAIL_CORE" != pion ] || jni="$jni Java_dev_mbui_CoreHost_startAlone Java_dev_mbui_CoreHost_stopAlone \
+    [ "$STILLFAIL_CORE" = ts ] || jni="$jni Java_dev_mbui_CoreHost_startAlone Java_dev_mbui_CoreHost_stopAlone \
+Java_dev_mbui_CoreHost_acquireAlone Java_dev_mbui_CoreHost_releaseAlone \
 Java_dev_mbui_CoreHost_running Java_dev_mbui_AdbCore_send"
     for sym in $jni; do
       grep -qx "$sym" "$WORK/dynsym.txt" || { echo "link-stillfail.sh: $OUT does not export $sym" >&2; exit 1; }

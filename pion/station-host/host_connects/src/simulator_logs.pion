@@ -1,0 +1,172 @@
+import "base_codec"
+import "host_runtime"
+import "net"
+import "proc"
+import "wire"
+
+let LOGS_HELD : Int = 2000
+let LOGS_SENT : Int = 500
+let LOG_IDLE_US : Int64 = 600000000L
+let LOG_PREDICATE : String = "processImagePath CONTAINS \"/Containers/Bundle/Application/\" AND (senderImagePath CONTAINS \"/Containers/Bundle/Application/\" OR senderImagePath ENDSWITH \"/Foundation\" OR messageType == error OR messageType == fault)"
+
+struct SimulatorLogLine {
+  at : String
+  level : String
+  app : String
+  text : String
+}
+
+struct SimulatorLogState {
+  next : Int64
+  until : Int64
+  following : Bool
+}
+
+struct SimulatorLogFeed {
+  udid : String
+  state : Mutex[SimulatorLogState]
+  lines : Mutex[Array[SimulatorLogLine]]
+  stop : host_runtime::CancelToken
+}
+
+pub enum SimulatorWork {
+  FollowLogs(SimulatorLogFeed)
+  Record(SimulatorRecording)
+}
+
+pub struct SimulatorDebug {
+  feeds : Mutex[Map[String,SimulatorLogFeed]]
+  recordings : Mutex[Map[String,SimulatorRecording]]
+  pub work : host_runtime::Mailbox[SimulatorWork]
+}
+
+pub fn SimulatorDebug::new() -> Result[SimulatorDebug,String] {
+  let work : host_runtime::Mailbox[SimulatorWork] = host_runtime::Mailbox::new(32)?
+  Ok(SimulatorDebug::{feeds:Mutex::new(Map::new()),recordings:Mutex::new(Map::new()),work})
+}
+
+pub fn SimulatorDebug::clone(self : SimulatorDebug) -> SimulatorDebug {
+  SimulatorDebug::{feeds:self.feeds,recordings:self.recordings,work:self.work}
+}
+
+fn SimulatorDebug::forget_logs(self : SimulatorDebug, udid : String) -> Unit {
+  let book = self.feeds.lock()
+  if let Some(feed) = book.get(udid) {
+    book.remove(udid)
+    host_runtime::cancel(feed.stop)
+  }
+  self.feeds.unlock()
+}
+
+fn SimulatorDebug::read(self : SimulatorDebug, udid : String, after : Int64) -> Result[String,String] {
+  let book = self.feeds.lock()
+  let feed = match book.get(udid) {
+    Some(feed) => feed
+    None => {
+      let feed = SimulatorLogFeed::{udid,state:Mutex::new(SimulatorLogState::{next:0L,until:0L,following:false}),lines:Mutex::new([]),stop:host_runtime::CancelToken::new()}
+      book.set(udid,feed)
+      feed
+    }
+  }
+  self.feeds.unlock()
+  let held = feed.state.lock()
+  if !held.following && !self.work.try_send(FollowLogs(feed)) { feed.state.unlock(); return Err("the simulator log reader is busy") }
+  feed.state.set(SimulatorLogState::{..held,until:clock_monotonic_us()+LOG_IDLE_US,following:true})
+  feed.state.unlock()
+  Ok(feed.page(after))
+}
+
+fn SimulatorLogFeed::page(self : SimulatorLogFeed, after : Int64) -> String {
+  let held = self.state.lock()
+  let next = held.next
+  let ring = self.lines.lock()
+  let available = if ring.length() < LOGS_SENT { ring.length() } else { LOGS_SENT }
+  let earliest = next-available.to_int64()
+  let first = if after > earliest { after } else { earliest }
+  let lines : Array[base_codec::Json] = []
+  for seq in first..<next {
+    let line = ring[(seq%LOGS_HELD.to_int64()).to_int()]
+    lines.push(base_codec::json_obj([("seq",base_codec::json_int64(seq)),input_word("at",line.at),input_word("level",line.level),input_word("app",line.app),input_word("text",line.text)]))
+  }
+  self.lines.unlock()
+  self.state.unlock()
+  base_codec::json_stringify(base_codec::json_obj([("next",base_codec::json_int64(next)),("lines",base_codec::json_arr(lines))]))
+}
+
+fn SimulatorDebug::run(self : SimulatorDebug, w : World, stop : host_runtime::CancelToken) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  let reactor = match opened { Ok(r) => r; Err(_) => { self.work.stop(); return } }
+  if !reactor.add(w,self.work.fd,0,net::EV_READ) { self.work.stop(); reactor.close(w); return }
+  let worker_stop = host_runtime::CancelToken::new()
+  scope(w,fn(children : Scope) -> Unit {
+    while !host_runtime::cancelled(stop) {
+      let events = match reactor.wait(w,-1) { Ok(events) => events; Err(_) => break }
+      for event in events {
+        if host_runtime::cancelled(stop) { break }
+        if event is Source(_,_) {
+          match self.work.receive() {
+            Some(FollowLogs(feed)) => spawn(children,fn() -> Unit { follow_simulator_logs(w,worker_stop,feed) })
+            Some(Record(job)) => spawn(children,fn() -> Unit { run_simulator_recording(w,worker_stop,job) })
+            None => ()
+          }
+        }
+      }
+    }
+    self.work.stop()
+    host_runtime::cancel(worker_stop)
+  })
+  reactor.close(w)
+  self.drop_recordings()
+}
+
+fn decode_simulator_log(line : String) -> Option[SimulatorLogLine] {
+  if line.length() > 16384 { return None }
+  let doc = match base_codec::json_parse(line) { Ok(doc) => doc; Err(_) => return None }
+  let image = tab_string(doc,"processImagePath")
+  if !image.contains("/Containers/Bundle/Application/") { return None }
+  let text = match base_codec::json_get(doc,"eventMessage") { Some(Str(value)) => value; _ => return None }
+  Some(SimulatorLogLine::{at:tab_string(doc,"timestamp"),level:tab_string(doc,"messageType"),app:drive_base_name(image),text})
+}
+
+fn SimulatorLogFeed::record(self : SimulatorLogFeed, line : String) -> Unit {
+  if let Some(decoded) = decode_simulator_log(line) {
+    let held = self.state.lock()
+    let ring = self.lines.lock()
+    if ring.length() < LOGS_HELD { ring.push(decoded) }
+    else { ring[(held.next%LOGS_HELD.to_int64()).to_int()] = decoded }
+    self.state.set(SimulatorLogState::{..held,next:held.next+1L})
+    self.lines.unlock()
+    self.state.unlock()
+  }
+}
+
+fn follow_simulator_logs(w : World, stop : host_runtime::CancelToken, feed : SimulatorLogFeed) -> Unit {
+  if host_runtime::cancelled(stop) || host_runtime::cancelled(feed.stop) { return }
+  let argv = [SIMCTL,"spawn",feed.udid,"log","stream","--style","ndjson","--level","debug","--predicate",LOG_PREDICATE]
+  let options = proc::SpawnOptions::{cwd:"",env_set:Map::new(),env_unset:[],clear_env:false}
+  let _ = host_runtime::with_child(w,argv,options,fn(child : proc::Child) -> Result[Unit,String] {
+    proc::child_close_stdin(w,child)
+    let carry = wire::Carry::new()
+    while !host_runtime::cancelled(stop) && !host_runtime::cancelled(feed.stop) {
+      let held = feed.state.lock()
+      let expired = held.until <= clock_monotonic_us()
+      feed.state.unlock()
+      if expired { break }
+      // timer: watch the simulator log process for its idle deadline and cancellation.
+      match proc::child_read_stdout_timeout(w,child,16384,100)? {
+        Data(bytes) => {
+          carry.push(bytes)
+          while carry.line() is Some(line) { feed.record(line) }
+          if carry.length() > 16384 { break }
+        }
+        Eof => break
+        Timeout => ()
+      }
+      let _ = proc::child_read_stderr_timeout(w,child,4096,0)
+    }
+    Ok(())
+  })
+  let held = feed.state.lock()
+  feed.state.set(SimulatorLogState::{..held,following:false})
+  feed.state.unlock()
+}

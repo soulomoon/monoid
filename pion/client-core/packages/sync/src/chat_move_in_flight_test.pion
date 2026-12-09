@@ -1,0 +1,382 @@
+// A chat moved while one of its messages is under way at its source (`move_chat_work`, `answer_moved_send`): its files
+// still going up there, its POST out while the source station is let go of, or the chat moving on again before that
+// POST is answered. The lane it goes on in is never left held: the message lands once where the chat is, the next one
+// after it.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "store"
+
+/// What a station holds back until answered by hand: its message POSTs, or its file parts.
+struct MifHeld {
+  posts : Array[(String, (effect::Exit[HttpReply]) -> Unit)]
+  parts : Array[(effect::Exit[HttpReply]) -> Unit]
+}
+
+fn mif_held() -> MifHeld {
+  MifHeld::{ posts: [], parts: [] }
+}
+
+/// `st`'s routes, its POSTs to `thread` held (`hold_posts`) and its file parts held (`hold_parts`); a file part let
+/// through is taken whole; a POST to a thread handed on answers `409 moved` (`moved_to`).
+fn mif_transport(st : ChaosStation, held : MifHeld, hold_posts : Bool, hold_parts : Bool, moved : Array[(Int, String)]) -> StationTransport {
+  let inner = chaos_pages_transport(st)
+  StationTransport::{
+    request_k: fn(m : String, path : String, h : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      if m == "POST" && path.starts_with("/uploads/parts?") {
+        if hold_parts {
+          held.parts.push(k)
+          return
+        }
+        let name = match chaos_find(path, "name=") {
+          Some(i) => { let r = path.slice(i + 5, path.length()); r.slice(0, match chaos_find(r, "&") { Some(j) => j; None => r.length() }) }
+          None => "x"
+        }
+        let size = chaos_query_int(path, "size").unwrap_or(body.length())
+        chaos_reply(st, 5, chaos_ok("{\"have\":" + size.to_string() + ",\"file\":{\"name\":\"" + name + "\",\"path\":\"/u/" + name + "\",\"size\":" + size.to_string() + "}}"), k)
+        return
+      }
+      if m == "POST" && path.ends_with("/messages") {
+        let th = match base_codec::parse_int64_str(path.slice(9, path.length() - 9)) { Some(v) => v.to_int(); None => 0 }
+        for mv in moved {
+          if mv.0 == th {
+            chaos_reply(st, 5, effect::Exit::Succeeded(HttpReply::{ status: 409, headers: [], body: ("{\"error\":\"moved\",\"moved\":" + mv.1 + "}").to_bytes() }), k)
+            return
+          }
+        }
+        if hold_posts {
+          let ck = match base_codec::json_parse(bytes_to_str(body)) { base_codec::JsonParseResult::Ok(j) => j_str(j, "clientKey"); _ => "" }
+          held.posts.push((ck, k))
+          return
+        }
+      }
+      (inner.request_k)(m, path, h, body, k)
+    },
+    stream_k: inner.stream_k,
+  }
+}
+
+/// A core on stations `s1`, `s2` and `s3` of one workspace, each on its own transport and stream.
+fn mif_core(rt : effect::Runtime, name : String, links : Array[(String, StationTransport, ChaosStation)]) -> ClientCore {
+  let sim_db = B6c2aSql::new(rt)
+  let rng = effect::Rng::new(17)
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    sim_db.answer_fn,
+    fn(n : Int) -> Bytes {
+      let b = Bytes::new(n)
+      for i in 0..<n { b[i] = rng.below(256).to_byte() }
+      b
+    },
+  )
+  let db = match sql::Sql::open(sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let core = ClientCore::new("ws", "ws/s1", rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  let ws_json = "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"s1\",\"name\":\"studio\",\"online\":true},{\"id\":\"s2\",\"name\":\"lab\",\"online\":true},{\"id\":\"s3\",\"name\":\"den\",\"online\":true}]}"
+  let _ = store::upsert_workspace(db, "ws", ws_json, confirmed=Some(1000L))
+  core.set_wire_sink(fn(_j : String, _b : Option[Bytes]) -> Unit {})
+  let kept = KeptSim::new(rt)
+  core.drive_kept = kept.drive_kept(rt)
+  for l in links {
+    core.attach_station_transport(l.0, l.1, workspace="ws", event_stream=Some(chaos_pages_stream(l.2, 0)))
+  }
+  core
+}
+
+fn mif_station(rt : effect::Runtime, seed : Int) -> ChaosStation {
+  let st = chaos_new(rt, seed)
+  st.ws = "ws"
+  st.max_reply_ms = 40
+  st.p_drop = 0
+  st.p_lost = 0
+  st.p_500 = 0
+  st
+}
+
+/// The chat handed from `from` (its `thread`) to `to` (its `there`): what `from` wrote of it copied there, told on
+/// `from`'s stream.
+fn mif_hand_over(from : ChaosStation, thread : Int, to : ChaosStation, there : Int, row : String) -> Unit {
+  for e in from.entries.get(thread).unwrap_or([]) {
+    let _ = chaos_persist(to, there, e.1)
+  }
+  let eid = from.next_eid
+  from.next_eid += 1
+  match from.chunk {
+    Some(cb) => cb(("id: ev-" + eid.to_string() + "\nevent: chat-moved\ndata: " + row + "\n\n").to_bytes())
+    None => ()
+  }
+}
+
+fn mif_send(core : ClientCore, id : Int, ck : String, uploads : String) -> Unit {
+  let _ = core.handle_wire("{\"id\":" + id.to_string() + ",\"call\":\"chat.send\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"text\":\"m " + ck + "\",\"clientKey\":\"" + ck + "\"" + uploads + "}}")
+}
+
+fn mif_landed(st : ChaosStation, th : Int) -> String {
+  let got : Array[String] = []
+  for e in st.entries.get(th).unwrap_or([]) { if e.1.length() > 0 { got.push(e.1) } }
+  got.join(",")
+}
+
+fn mif_outbox(core : ClientCore) -> String {
+  let q : Array[String] = []
+  for m in core.local_outbox.queued_messages { q.push(m.client_key + "@" + m.station + "/" + m.thread.to_string() + " " + m.state) }
+  q.join("; ")
+}
+
+let MIF_S1_TO_S2 : String = "{\"session\":\"chat\",\"station\":\"s2\",\"thread\":7,\"there\":42}"
+let MIF_S2_TO_S3 : String = "{\"session\":\"chat\",\"station\":\"s3\",\"thread\":42,\"there\":77}"
+
+test "chat move in flight: a message whose file is still going up at the source as the chat moves goes up and lands at the destination" {
+  let rt = effect::Runtime::new_seeded(11)
+  let s1 = mif_station(rt, 101)
+  let s2 = mif_station(rt, 102)
+  let s3 = mif_station(rt, 103)
+  let held1 = mif_held()
+  let held2 = mif_held()
+  let moved1 : Array[(Int, String)] = []
+  let core = mif_core(rt, "mif-upload", [
+    ("ws/s1", mif_transport(s1, held1, false, true, moved1), s1),
+    ("ws/s2", mif_transport(s2, held2, false, false, []), s2),
+    ("ws/s3", mif_transport(s3, mif_held(), false, false, []), s3),
+  ])
+  core.start()
+  chaos_pages_pump(core, rt, 500)
+  let key = "ws/s1:c7"
+  let bytes = "DATA-f1"
+  let _ = core.handle_wire("{\"id\":1,\"call\":\"composer.add\",\"params\":{\"key\":\"" + key + "\",\"station\":\"ws/s1\",\"files\":[{\"id\":\"f1\",\"name\":\"f1.png\",\"size\":" + bytes.length().to_string() + ",\"blob\":{\"hostBytes\":[0," + bytes.length().to_string() + "]}}]}}", bytes=Some(bytes.to_bytes()))
+  chaos_pages_pump(core, rt, 50)
+  let taken = match core.handle_wire("{\"id\":2,\"call\":\"composer.take\",\"params\":{\"key\":\"" + key + "\",\"station\":\"ws/s1\"}}") {
+    Some((t, _)) => match base_codec::json_parse(t) { base_codec::JsonParseResult::Ok(j) => base_codec::json_get(j, "ok").unwrap_or(base_codec::Json::Null); _ => base_codec::Json::Null }
+    None => base_codec::Json::Null
+  }
+  let uploads = match base_codec::json_get(taken, "uploads") { Some(u) => base_codec::json_stringify(u); None => "[]" }
+  if !uploads.contains("f1") { panic("fixture: the file goes with the message as still going up: " + base_codec::json_stringify(taken)) }
+  mif_send(core, 3, "ck-a", ",\"uploads\":" + uploads)
+  chaos_pages_pump(core, rt, 200)
+  if held1.parts.length() == 0 { panic("fixture: its file part held at the source") }
+  if s1.entries.get(7).unwrap_or([]).length() != 0 { panic("fixture: nothing written at the source yet") }
+  // the chat moves while its file is still going up at the source
+  moved1.push((7, MIF_S1_TO_S2))
+  mif_hand_over(s1, 7, s2, 42, MIF_S1_TO_S2)
+  chaos_pages_pump(core, rt, 3000)
+  // the source's part answered late: nothing more of it
+  for k in held1.parts { k(chaos_ok("{\"have\":7,\"file\":{\"name\":\"f1.png\",\"path\":\"/u/f1.png\",\"size\":7}}")) }
+  chaos_pages_pump(core, rt, 3000)
+  mif_send(core, 4, "ck-b", "")
+  chaos_pages_pump(core, rt, 3000)
+  let landed = mif_landed(s2, 42)
+  if landed != "ck-a,ck-b" { panic("the destination has " + landed + "; outbox " + mif_outbox(core)) }
+  if mif_landed(s1, 7) != "" { panic("written at the source too: " + mif_landed(s1, 7)) }
+  if core.local_outbox.in_flight_thread_count() != 0 { panic("a lane left held: " + core.local_outbox.in_flight_thread_count().to_string()) }
+}
+
+test "chat move in flight: the source let go of while its POST is out, the destination's lane is freed by its answer" {
+  let rt = effect::Runtime::new_seeded(12)
+  let s1 = mif_station(rt, 201)
+  let s2 = mif_station(rt, 202)
+  let s3 = mif_station(rt, 203)
+  let held1 = mif_held()
+  let moved1 : Array[(Int, String)] = []
+  let core = mif_core(rt, "mif-clear", [
+    ("ws/s1", mif_transport(s1, held1, true, false, moved1), s1),
+    ("ws/s2", mif_transport(s2, mif_held(), false, false, []), s2),
+    ("ws/s3", mif_transport(s3, mif_held(), false, false, []), s3),
+  ])
+  core.start()
+  chaos_pages_pump(core, rt, 500)
+  mif_send(core, 1, "ck-a", "")
+  chaos_pages_pump(core, rt, 200)
+  if held1.posts.length() != 1 { panic("fixture: ck-a out at the source") }
+  moved1.push((7, MIF_S1_TO_S2))
+  mif_hand_over(s1, 7, s2, 42, MIF_S1_TO_S2)
+  chaos_pages_pump(core, rt, 500)
+  mif_send(core, 2, "ck-b", "")
+  chaos_pages_pump(core, rt, 500)
+  if mif_landed(s2, 42) != "" { panic("sent there before the source's try is answered: " + mif_landed(s2, 42)) }
+  // the source station let go of (its epoch moved on); then its POST's answer comes: failed
+  core.local_outbox.clear_station("ws/s1")
+  let (_, k) = held1.posts[0]
+  k(effect::Exit::Failed(effect::EffectError::Custom("link closed")))
+  chaos_pages_pump(core, rt, 3000)
+  let landed = mif_landed(s2, 42)
+  if landed != "ck-a,ck-b" { panic("the destination has " + landed + "; outbox " + mif_outbox(core)) }
+  if core.local_outbox.in_flight_thread_count() != 0 { panic("a lane left held: " + core.local_outbox.in_flight_thread_count().to_string()) }
+}
+
+/// `answered`: the source wrote it and said so (acknowledged where the chat is now), else its try failed (sent there).
+fn mif_moved_twice(answered : Bool) -> Unit {
+  let rt = effect::Runtime::new_seeded(13)
+  let s1 = mif_station(rt, 301)
+  let s2 = mif_station(rt, 302)
+  let s3 = mif_station(rt, 303)
+  let held1 = mif_held()
+  let held2 = mif_held()
+  let moved1 : Array[(Int, String)] = []
+  let moved2 : Array[(Int, String)] = []
+  let core = mif_core(rt, "mif-twice-" + answered.to_string(), [
+    ("ws/s1", mif_transport(s1, held1, true, false, moved1), s1),
+    ("ws/s2", mif_transport(s2, held2, false, false, moved2), s2),
+    ("ws/s3", mif_transport(s3, mif_held(), false, false, []), s3),
+  ])
+  core.start()
+  chaos_pages_pump(core, rt, 500)
+  mif_send(core, 1, "ck-a", "")
+  chaos_pages_pump(core, rt, 200)
+  if held1.posts.length() != 1 { panic("fixture: ck-a out at the source") }
+  if answered {
+    // (written at the source before the chat moved: carried on with it)
+    let _ = chaos_persist(s1, 7, "ck-a")
+  }
+  moved1.push((7, MIF_S1_TO_S2))
+  mif_hand_over(s1, 7, s2, 42, MIF_S1_TO_S2)
+  chaos_pages_pump(core, rt, 500)
+  mif_send(core, 2, "ck-b", "")
+  chaos_pages_pump(core, rt, 500)
+  // on again, from s2 to s3, before the source's try is answered
+  moved2.push((42, MIF_S2_TO_S3))
+  mif_hand_over(s2, 42, s3, 77, MIF_S2_TO_S3)
+  chaos_pages_pump(core, rt, 500)
+  if mif_landed(s3, 77) != (if answered { "ck-a" } else { "" }) { panic("sent on before the source's try is answered: " + mif_landed(s3, 77)) }
+  let (_, k) = held1.posts[0]
+  if answered {
+    k(chaos_ok("{\"n\":1}"))
+  } else {
+    k(effect::Exit::Failed(effect::EffectError::Custom("timeout")))
+  }
+  chaos_pages_pump(core, rt, 3000)
+  let _ = core.handle_wire("{\"id\":9,\"subscribe\":{\"topic\":\"chat\",\"station\":\"ws/s3\",\"thread\":77}}")
+  chaos_pages_pump(core, rt, 3000)
+  let landed = mif_landed(s3, 77)
+  if landed != "ck-a,ck-b" { panic("the last station has " + landed + "; outbox " + mif_outbox(core)) }
+  if core.local_outbox.in_flight_thread_count() != 0 { panic("a lane left held: " + core.local_outbox.in_flight_thread_count().to_string()) }
+  if core.local_outbox.queued_messages.length() != 0 { panic("left in the outbox: " + mif_outbox(core)) }
+}
+
+test "chat move in flight: moved on again before the source's POST is answered, its failure sends it where the chat is now" {
+  mif_moved_twice(false)
+}
+
+test "chat move in flight: moved on again before the source's POST is answered, its acknowledgement holds where the chat is now" {
+  mif_moved_twice(true)
+}
+
+/// The account mounted again (as `account.switch` away and back does): every station's epoch moved on, the same
+/// stations attached again.
+fn mif_mount_again(core : ClientCore, rt : effect::Runtime, links : Array[(String, StationTransport, ChaosStation)]) -> Unit {
+  let db = core.db
+  let mem = B6c2aSql::new(rt)
+  let mem_db = match sql::Sql::open(mem.sh, ":memory:-mif") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("mem open")
+  }
+  core.switch_to_unauthenticated_db(mem_db)
+  match core.switch_account_db(db, "u-alice", emit_auth_boundary=false) {
+    Ok(_) => ()
+    Err(e) => panic("switch back: " + e)
+  }
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=10L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  core.rebind_default_station("ws/s1", "ws")
+  for l in links {
+    chaos_drop_stream(l.2)
+    core.attach_station_transport(l.0, l.1, workspace="ws", event_stream=Some(chaos_pages_stream(l.2, 0)))
+  }
+  let _ = core.auth.bump_all()
+  core.start()
+}
+
+test "chat move in flight: an old POST's answer after an account round trip leaves the re-send's lane held through a move" {
+  let rt = effect::Runtime::new_seeded(14)
+  let s1 = mif_station(rt, 401)
+  let s2 = mif_station(rt, 402)
+  let s3 = mif_station(rt, 403)
+  let held1 = mif_held()
+  let moved1 : Array[(Int, String)] = []
+  let links = [
+    ("ws/s1", mif_transport(s1, held1, true, false, moved1), s1),
+    ("ws/s2", mif_transport(s2, mif_held(), false, false, []), s2),
+    ("ws/s3", mif_transport(s3, mif_held(), false, false, []), s3),
+  ]
+  let core = mif_core(rt, "mif-round-trip", links)
+  core.start()
+  chaos_pages_pump(core, rt, 500)
+  mif_send(core, 1, "ck-a", "")
+  chaos_pages_pump(core, rt, 200)
+  if held1.posts.length() != 1 { panic("fixture: ck-a out at the source") }
+  mif_mount_again(core, rt, links)
+  chaos_pages_pump(core, rt, 3000)
+  if held1.posts.length() != 2 { panic("fixture: ck-a sent again under the new epoch: " + held1.posts.length().to_string()) }
+  // the first try's answer comes now, then the chat moves while the second is out
+  let (_, k0) = held1.posts[0]
+  k0(effect::Exit::Failed(effect::EffectError::Custom("link closed")))
+  chaos_pages_pump(core, rt, 100)
+  moved1.push((7, MIF_S1_TO_S2))
+  mif_hand_over(s1, 7, s2, 42, MIF_S1_TO_S2)
+  chaos_pages_pump(core, rt, 1000)
+  if mif_landed(s2, 42) != "" { panic("sent at the destination while the second try is out: " + mif_landed(s2, 42)) }
+  let (_, k1) = held1.posts[1]
+  k1(effect::Exit::Failed(effect::EffectError::Custom("timeout")))
+  chaos_pages_pump(core, rt, 3000)
+  if mif_landed(s2, 42) != "ck-a" { panic("the destination has " + mif_landed(s2, 42) + "; outbox " + mif_outbox(core)) }
+  if core.local_outbox.in_flight_thread_count() != 0 { panic("a lane left held") }
+}
+
+test "chat move in flight: moved away and back before its POST is answered, the answer is taken where it went out" {
+  let rt = effect::Runtime::new_seeded(15)
+  let s1 = mif_station(rt, 501)
+  let s2 = mif_station(rt, 502)
+  let s3 = mif_station(rt, 503)
+  let held1 = mif_held()
+  let moved1 : Array[(Int, String)] = []
+  let moved2 : Array[(Int, String)] = []
+  let core = mif_core(rt, "mif-back", [
+    ("ws/s1", mif_transport(s1, held1, true, false, moved1), s1),
+    ("ws/s2", mif_transport(s2, mif_held(), false, false, moved2), s2),
+    ("ws/s3", mif_transport(s3, mif_held(), false, false, []), s3),
+  ])
+  core.start()
+  chaos_pages_pump(core, rt, 500)
+  mif_send(core, 1, "ck-a", "")
+  chaos_pages_pump(core, rt, 200)
+  if held1.posts.length() != 1 { panic("fixture: ck-a out at the source") }
+  mif_hand_over(s1, 7, s2, 42, MIF_S1_TO_S2)
+  chaos_pages_pump(core, rt, 500)
+  // (back again: the source says the chat is its own once more, and the station it went to says where it went)
+  let eid = s1.next_eid
+  s1.next_eid += 1
+  match s1.chunk {
+    Some(cb) => cb(("id: ev-" + eid.to_string() + "\nevent: chat-moved\ndata: {\"session\":\"chat\",\"station\":null}\n\n").to_bytes())
+    None => ()
+  }
+  chaos_pages_pump(core, rt, 200)
+  let back = "{\"session\":\"chat\",\"station\":\"s1\",\"thread\":42,\"there\":7}"
+  mif_hand_over(s2, 42, s1, 7, back)
+  chaos_pages_pump(core, rt, 500)
+  let mut at = ""
+  for m in core.local_outbox.queued_messages { if m.client_key == "ck-a" { at = m.station + "/" + m.thread.to_string() } }
+  if at != "ws/s1/7" { panic("fixture: ck-a back at the source, is at " + at + "; outbox " + mif_outbox(core)) }
+  // the POST that went out from here is answered: written
+  let _ = chaos_persist(s1, 7, "ck-a")
+  let (_, k) = held1.posts[0]
+  k(chaos_ok("{\"n\":1}"))
+  chaos_pages_pump(core, rt, 3000)
+  if core.local_outbox.moved_flights.length() != 0 { panic("a flight left after its answer: " + core.local_outbox.moved_flights.length().to_string()) }
+  if core.local_outbox.in_flight_thread_count() != 0 { panic("a lane left held") }
+  mif_send(core, 2, "ck-b", "")
+  chaos_pages_pump(core, rt, 200)
+  // (the next one goes out on the lane its answer freed)
+  if held1.posts.length() != 2 || held1.posts[1].0 != "ck-b" { panic("ck-b not sent after ck-a's answer: " + held1.posts.length().to_string()) }
+  let n = chaos_persist(s1, 7, "ck-b")
+  let (_, kb) = held1.posts[1]
+  kb(chaos_ok("{\"n\":" + n.to_string() + "}"))
+  chaos_pages_pump(core, rt, 3000)
+  if mif_landed(s1, 7) != "ck-a,ck-b" { panic("the source has " + mif_landed(s1, 7) + "; outbox " + mif_outbox(core)) }
+}

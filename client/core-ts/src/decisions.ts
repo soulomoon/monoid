@@ -123,6 +123,9 @@ export function cardShown(card: J): J {
   // An agent's request for a rig of the workspace: which, why, for how long, and once its person decided, how.
   const rig = rigAsk(get(card, "rig"));
   if (rig !== null) v.rigAsk = rig;
+  // An agent's ask to install a plugin, or to have one approved again: which, and once decided, how.
+  const plugin = pluginAsk(get(card, "plugin"));
+  if (plugin !== null) v.pluginAsk = plugin;
   if (kind(card) === "options") v.options = optionsShown(get(card, "options"), card);
   else if (kind(card) === "text") {
     const p = trimmed(get(card, "placeholder"));
@@ -138,7 +141,7 @@ export function cardShown(card: J): J {
 }
 
 /// A card's fields that stand for an ask living beyond its post (inMessages: one card on screen for each).
-const LIVE_ASK_FIELDS = ["login", "station", "vault", "vaultAsk", "passwordAsk", "signinAsk", "phoneAsk", "rigAsk"];
+const LIVE_ASK_FIELDS = ["login", "station", "vault", "vaultAsk", "passwordAsk", "signinAsk", "phoneAsk", "rigAsk", "pluginAsk"];
 
 /// Which ask living beyond its post a shown card is (cardShown's), or null: the same one twice is one ask.
 function liveAsk(s: J): string | null {
@@ -148,6 +151,7 @@ function liveAsk(s: J): string | null {
   if (s.signinAsk !== undefined) return `signin ${s.signinAsk.id}`;
   if (s.phoneAsk !== undefined) return `phone ${s.phoneAsk.request}`;
   if (s.rigAsk !== undefined) return `rig ${s.rigAsk.request}`;
+  if (s.pluginAsk !== undefined) return `plugin ${s.pluginAsk.request}`;
   return null;
 }
 
@@ -172,9 +176,22 @@ function passwordAsk(v: J): J | null {
   if (kind !== null) out.kind = kind;
   const command = trimmed(get(v, "command"));
   if (command !== null) out.command = command;
+  const timeoutKind = get(get(v, "timeout"), "kind");
+  const timeoutSeconds = get(get(v, "timeout"), "seconds");
+  if ((timeoutKind === "idle" || timeoutKind === "fixed") && typeof timeoutSeconds === "number") {
+    out.timeoutKind = timeoutKind;
+    out.timeoutSeconds = timeoutSeconds;
+  }
   const outcome = get(v, "outcome");
   const status = trimmed(get(outcome, "status"));
   if (status !== null) out.status = status;
+  const scope = trimmed(get(outcome, "scope"));
+  if (scope !== null) out.scope = scope;
+  const approved = get(outcome, "timeout");
+  if ((get(approved, "kind") === "idle" || get(approved, "kind") === "fixed") && typeof get(approved, "seconds") === "number") {
+    out.approvedTimeoutKind = get(approved, "kind");
+    out.approvedTimeoutSeconds = get(approved, "seconds");
+  }
   const matched = get(outcome, "matched");
   const provider = trimmed(get(matched, "provider")) ?? trimmed(get(outcome, "provider"));
   if (provider !== null) out.provider = provider;
@@ -309,6 +326,8 @@ function rigAsk(v: J): J | null {
     out.device = device;
     out.deviceName = text("deviceName");
   }
+  const targetStation = trimmed(get(v, "targetStation"));
+  if (targetStation !== null) out.station = targetStation;
   if (typeof get(outcome, "delivered") === "boolean") out.delivered = get(outcome, "delivered");
   if (typeof get(outcome, "until") === "number") out.until = get(outcome, "until");
   const granted = get(outcome, "timeout");
@@ -317,6 +336,40 @@ function rigAsk(v: J): J | null {
     out.grantedSeconds = seconds(granted);
   }
   return out;
+}
+
+/// How a plugin ask ended (pion/station-host host_plugins `plugin_asks.status` but `pending`).
+const PLUGIN_ASK_ENDS = ["approved", "rejected", "expired", "withdrawn"];
+
+/// UTF-8 bytes of `s`.
+const bytesOf = (s: string): number => new TextEncoder().encode(s).length;
+
+/// An agent's ask to install a plugin as its card says it (pion/station-host host_plugins `asks_store.pion`
+/// `ask_card`): its id, workspace, kind, plugin, version, name and module's size, and once it ended, how (its
+/// `outcome.status`, else its own `status`). Nothing of what the plugin may do: a device reads that of the manifest
+/// (`plugin.inspectAsk`). Null where it names no ask, or names one at more bytes than any ask has; a name longer than
+/// the card's 64 bytes is left empty.
+function pluginAsk(v: J): J | null {
+  const request = trimmed(get(v, "request"));
+  const pluginId = str(get(v, "pluginId")) ?? "";
+  const version = str(get(v, "version")) ?? "";
+  const ws = str(get(v, "ws")) ?? "";
+  if (request === null || bytesOf(request) > 64 || pluginId === "" || bytesOf(pluginId) > 64 || bytesOf(version) > 64 || bytesOf(ws) > 128) return null;
+  const name = str(get(v, "name")) ?? "";
+  const size = get(v, "wasmSize");
+  const out: J = {
+    request, ws, kind: get(v, "kind") === "reapprove" ? "reapprove" : "install", pluginId, version,
+    name: bytesOf(name) > 64 ? "" : name, wasmSize: typeof size === "number" && Number.isSafeInteger(size) && size >= 0 && size <= 4194304 ? size : 0,
+  };
+  const status = trimmed(get(get(v, "outcome"), "status")) ?? trimmed(get(v, "status"));
+  if (status !== null && PLUGIN_ASK_ENDS.includes(status)) out.status = status;
+  return out;
+}
+
+/// Whom a card asks by name (its assignee; an agent's need, the person its station says it answered): none where it
+/// names no one, never whoever started its chat (`decider`'s fallback).
+export function named(card: J): string | null {
+  return trimmed(get(card, "assignee"));
 }
 
 /// Who decides a card: its assignee, else whoever started its chat.
@@ -441,16 +494,44 @@ export function withLetGo(row: J): J {
   return v;
 }
 
-/// A row's mark, the most urgent first: an agent failed; it waits for the viewer (a card or need they decide, not let
-/// go: forViewer; an agent needing someone where its station says not what); at work, or asking someone else (a
-/// colleague decides it, or the agent leading it: at work for the viewer, chat-stage.ts boardStageOf); something
-/// unread. Without a viewer (`me` undefined), a card waiting waits for whoever looks.
+/// Whether the viewer started a chat (a row that does not say who started it, or no viewer: whether they take part in
+/// it). (chat-stage.ts says it again: what a failure is told to.)
+export function startedBy(row: J, me: J): boolean {
+  const creator = get(row, "creator");
+  const who = typeof creator === "string" ? creator : (str(get(creator, "email")) || str(get(creator, "id")) || null);
+  return me === null || me === undefined || who === null ? get(row, "mine") === true : present.isViewer(me, who, []);
+}
+
+/// What a row asks of its viewer, the one rule the sidebar's mark (`tone`, presentRow) and the bell's 待处理
+/// (views/marks.ts rowMade, the workspace's mark) both read, so neither shows what the other does not:
+/// - `wait`: a card or need they decide, not let go (forViewer). An agent asking with no card or need its station
+///   names (an orphan `block`, e.g. an external-connect thread with no still.fail chat thread) waits for no one the
+///   viewer can answer here and is not running: neither `wait` nor `busy` (null).
+/// - `alert`: it went wrong in a chat they take part in and started (chat-stage.ts failedForViewer); another's failure
+///   is not theirs to see to (one they take part in is read or unread as any other).
+/// - `busy` (the sidebar's alone; the bell counts nothing of it): its agents at work, or a colleague/leader deciding
+///   an open card or need (`undecided(row).length > 0`).
+/// - `done`: unread, of a chat they take part in (`mine`): one of someone else's read by no one is not theirs to read.
+/// `state` is its agents' (present.rowState), before a let-go ask is taken off it. With `asks` false what it asks is
+/// left out, as though let go (the bell's after an answer from here; the `chat.tone` column, made with no viewer).
+export function attention(row: J, me: J, state: string | null = present.rowState(arr(get(row, "agents"))), asks = true): "alert" | "wait" | "busy" | "done" | null {
+  if (asks && forViewer(row, me) !== null) return "wait";
+  const mine = get(row, "mine") === true;
+  if (state === "failed" && mine && startedBy(row, me)) return "alert";
+  if (state === "block") return asks && undecided(row).length > 0 ? "busy" : null;
+  if (state === "run" || (asks && undecided(row).length > 0)) return "busy";
+  return mine && get(row, "unread") === true ? "done" : null;
+}
+
+/// A row's mark (attention's) for a viewer. Without one (`me` undefined: a chat an agent opened, as its opener's info
+/// shows it), the most urgent first: an agent failed; a card waits for whoever looks, or an agent asks; at work;
+/// something unread.
 export function tone(row: J, me?: J): string | null {
-  const state = str(get(row, "state"));
+  const state = str(get(row, "state")) ?? null;
+  if (me !== undefined) return attention(row, me, state);
   if (state === "failed") return "alert";
-  const asks = me === undefined ? waits(row) || (state === "block" && !letGo(row)) : forViewer(row, me) !== null || (state === "block" && asked(row) === null && !led(row));
-  if (asks) return "wait";
-  if (state === "run" || (me !== undefined && undecided(row).length > 0)) return "busy";
+  if (waits(row) || (state === "block" && !letGo(row))) return "wait";
+  if (state === "run") return "busy";
   return get(row, "unread") === true ? "done" : null;
 }
 
@@ -467,10 +548,12 @@ export function presentRow(row: J, me?: J): J {
   if (!isObject(row)) return row;
   const card = ofRow(row);
   const { card: _card, decision: _decision, ...out } = row as J;
+  const state = str(out.state) ?? null;
   // Let go by the viewer: its agent asking is not its state for them (no mark, no 要你帮忙).
-  if (out.state === "block" && letGo(row)) delete out.state;
+  if (state === "block" && letGo(row)) delete out.state;
   if (card !== null) out.decision = shown(card);
-  const t0 = tone(me === undefined ? out : { ...out, card: row.card, decision: row.decision }, me);
+  // (its mark of its agents' state as it was: one let go asks nothing, nor is it unread under an agent still asking)
+  const t0 = me === undefined ? tone(out) : attention({ ...out, card: row.card, decision: row.decision }, me, state);
   if (t0 !== null) out.tone = t0;
   return out;
 }

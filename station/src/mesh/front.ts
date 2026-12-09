@@ -646,6 +646,8 @@ class FrontEndpoint implements Endpoint {
         ...(options.congestion ? { congestion: options.congestion } : {}),
         ...(options.dscp !== undefined ? { dscp: options.dscp } : {}),
         ...(options.relayToken ? { relayToken: options.relayToken } : {}),
+        ...(options.backupKeepAliveMs !== undefined ? { backupKeepAliveMs: options.backupKeepAliveMs } : {}),
+        ...(options.backupIdleMs !== undefined ? { backupIdleMs: options.backupIdleMs } : {}),
       },
     };
     const { front, said } = await FrontEndpoint.#link(socket, bind);

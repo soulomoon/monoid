@@ -19,12 +19,18 @@ typedef int64_t (*pion_stillfail_tell_fn)(
     int64_t n,
     int64_t m);
 
+typedef char *(*pion_stillfail_detail_fn)(
+    const void *what,
+    int64_t what_len);
+
 #ifndef _MSC_VER
 static _Atomic int64_t g_core_linked = 0;
 static _Atomic uintptr_t g_tell_fn = 0;
+static _Atomic uintptr_t g_detail_fn = 0;
 #else
 static volatile int64_t g_core_linked = 0;
 static volatile uintptr_t g_tell_fn = 0;
+static volatile uintptr_t g_detail_fn = 0;
 #endif
 
 void pion_stillfail_set_core_linked(int64_t linked) {
@@ -40,6 +46,14 @@ void pion_stillfail_set_tell_fn(pion_stillfail_tell_fn fn) {
     atomic_store_explicit(&g_tell_fn, (uintptr_t)fn, memory_order_release);
 #else
     g_tell_fn = (uintptr_t)fn;
+#endif
+}
+
+void pion_stillfail_set_detail_fn(pion_stillfail_detail_fn fn) {
+#ifndef _MSC_VER
+    atomic_store_explicit(&g_detail_fn, (uintptr_t)fn, memory_order_release);
+#else
+    g_detail_fn = (uintptr_t)fn;
 #endif
 }
 
@@ -69,4 +83,16 @@ int64_t pion_stillfail_tell(
         return fn(what, what_len, a, a_len, b, b_len, n, m);
     }
     return 0;
+}
+
+char *pion_stillfail_detail(const void *what, int64_t what_len) {
+#ifndef _MSC_VER
+    pion_stillfail_detail_fn fn = (pion_stillfail_detail_fn)atomic_load_explicit(&g_detail_fn, memory_order_acquire);
+#else
+    pion_stillfail_detail_fn fn = (pion_stillfail_detail_fn)g_detail_fn;
+#endif
+    if (fn != NULL) {
+        return fn(what, what_len);
+    }
+    return NULL;
 }

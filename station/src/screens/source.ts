@@ -75,7 +75,7 @@ export function gamepadReleased(index: number): Gamepad {
 /// `chroma: "444"`: the viewer asked its pictures sharp to the pixel (画质 原画 with text sharp): a source that encodes
 /// full-chroma video (this Mac's desktop, HEVC Main 4:4:4 where the encoder has it) does; the others as without it.
 /// `agent`: opened for an agent's computer-use tool (never uses Windows' privileged screen service).
-export type ViewOptions = { maxWidth: number; maxHeight: number; codecs: Codec[]; peek?: boolean; agent?: boolean; bitrate?: number; fps?: number; fit?: ViewFit; audio?: boolean; opus?: boolean; gamut?: "p3"; passkeys?: boolean; chroma?: "444"; quality?: "smooth" | "hd" | "qhd" | "uhd" | "original"; gamepadMouse?: boolean };
+export type ViewOptions = { maxWidth: number; maxHeight: number; codecs: Codec[]; control?: boolean; peek?: boolean; agent?: boolean; bitrate?: number; fps?: number; fit?: ViewFit; audio?: boolean; opus?: boolean; gamut?: "p3"; passkeys?: boolean; chroma?: "444"; quality?: "smooth" | "hd" | "qhd" | "uhd" | "original"; gamepadMouse?: boolean };
 export type ViewFit = { width: number; height: number; scale: number };
 
 /// The codec a source that makes `own` (best first) sends a view: the first of them the view takes; for a preview
@@ -306,6 +306,12 @@ export function resolutionOf(told: any): ScreenResolution | null {
   return { width: told.width, height: told.height, modes: told.modes.map((m: any) => ({ width: m.width, height: m.height })) };
 }
 
+/// The privacy curtain on a machine a person drives from afar (still.fail Helper's Curtain.swift): its displays black
+/// to whoever sits at it, its keyboard and mouse held, its speakers silent, the view capturing the desktop under it.
+/// `reason`, said with it down: `escape` (the Mac's Esc twice), `ended` (its helper's last view), `refused` (asked up, its
+/// helper would not: an app taking secure input, no output it could silence…).
+export type ScreenCurtain = { on: boolean; reason?: "escape" | "ended" | "refused" };
+
 /// Whether a source can be seen and driven now, for one that may not be (the desktop: macOS's grants, a machine it is
 /// not supported on). `app` and `path`: what a person turns on in System Settings for it; `asking`: a window on the
 /// machine asks for it now.
@@ -371,9 +377,23 @@ export interface ScreenSource {
   setVolume?(level: number): Promise<ScreenVolume>;
   /// Its display's resolution (null when it is not had now); none: a source whose resolution is not changed.
   resolution?(): Promise<ScreenResolution | null>;
-  /// Sets its display's resolution to one of its modes, and says it as `resolution` does; until its last view ends,
-  /// after which it is put back as it was before the first change.
-  setResolution?(width: number, height: number): Promise<ScreenResolution>;
+  /// Sets its display's resolution to one of its modes (at `hz`, 60 or 120, where it has it), and says it as
+  /// `resolution` does; until its last view ends, after which it is put back as it was before the first change.
+  setResolution?(width: number, height: number, hz?: number): Promise<ScreenResolution>;
+  /// Its privacy curtain (null where it has none now: a helper from before it); none: a source with no curtain.
+  curtain?(): Promise<ScreenCurtain | null>;
+  /// Puts its privacy curtain up (held by `owner`, the view that asked) or takes it away as the person driving asks,
+  /// and says it as `curtain` does; it goes by itself as its last view ends and as the station stops (the screen
+  /// locked first), and the machine's own person may take it away (`watchCurtain`).
+  setCurtain?(on: boolean, owner: object): Promise<ScreenCurtain>;
+  /// Takes it away, the screen locked first, where `owner` holds it (its view only watches now, or ended); never one
+  /// another view put up since. Where `heir`, asked in turn with the curtain's other changes, names a view (the same
+  /// person's next view of it, opened in its place as 画质 or 帧率 changes), the hold goes to it instead: nothing taken
+  /// away, nothing locked.
+  dropCurtain?(owner: object, heir?: () => object | null): void;
+  /// Hears the curtain going down (by itself, `reason`: the machine's Esc twice, its last view's end; or taken away by a
+  /// view, its own or as it ends), so every view driving it says so; the returned function stops it.
+  watchCurtain?(listener: (curtain: ScreenCurtain) => void): () => void;
   /// Its apps' accessibility trees (screens/ui.ts): one agent-desktop command run with `args` where its apps are (the
   /// desktop's: still.fail Helper on macOS, the station on Windows), its JSON envelope; none: no trees.
   ui?(args: string[]): Promise<unknown>;

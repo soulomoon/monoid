@@ -133,6 +133,7 @@ test("a workspace keeps 20 working provisioning keys at most; a revoked or expir
     assert.equal((await withKey(h, live.key, "GET", "/v1/provision/verify")).status, 200);
     assert.equal((await alice("DELETE", `/v1/workspaces/${ws}`)).status, 200);
     assert.equal((await withKey(h, live.key, "GET", "/v1/provision/verify")).status, 401);
+    await h.setMoving(true);
     const exported = (await (await h.fetch("/v1/admin/move/export", { method: "POST", headers: { authorization: `Bearer ${h.adminToken}` } })).json()) as any;
     assert.equal(exported.directory.provision_keys.length, 0, "no row of the workspace's keys is left");
   } finally {
@@ -259,6 +260,7 @@ test("a workspace's provisioning keys move with it into another cloud", async ()
     const { alice, ws } = await setUp(from);
     const made = (await (await alice("POST", `/v1/workspaces/${ws}/provision-keys`, { name: "Fleet" })).json()) as any;
     const admin = (h: Harness) => ({ authorization: `Bearer ${h.adminToken}` });
+    await from.setMoving(true);
     const exported = (await (await from.fetch("/v1/admin/move/export", { method: "POST", headers: admin(from) })).json()) as any;
     assert.deepEqual(exported.directory.provision_keys.map((k: any) => [k.id, k.workspace, k.name]), [[made.id, ws, "Fleet"]]);
     const written = await into.fetch("/v1/admin/move/import", { method: "POST", headers: { ...admin(into), "content-type": "application/json" }, body: JSON.stringify(exported) });

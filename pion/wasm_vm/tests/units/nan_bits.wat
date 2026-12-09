@@ -1,0 +1,16 @@
+;; The bits of NaNs that float ops compute: arithmetic answers the canonical NaN, abs/neg/copysign move only the sign.
+(module
+  (func (export "f64_div") (param f64 f64) (result i64)
+    (i64.reinterpret_f64 (f64.div (local.get 0) (local.get 1))))
+  (func (export "f32_div") (param f32 f32) (result i32)
+    (i32.reinterpret_f32 (f32.div (local.get 0) (local.get 1))))
+  (func (export "f64_sqrt") (param f64) (result i64)
+    (i64.reinterpret_f64 (f64.sqrt (local.get 0))))
+  (func (export "f64_neg") (param f64) (result i64)
+    (i64.reinterpret_f64 (f64.neg (local.get 0))))
+  (func (export "f64_promote") (param f32) (result i64)
+    (i64.reinterpret_f64 (f64.promote_f32 (local.get 0))))
+  (func (export "f32_demote") (param f64) (result i32)
+    (i32.reinterpret_f32 (f32.demote_f64 (local.get 0))))
+  (func (export "f64_add") (param f64 f64) (result i64)
+    (i64.reinterpret_f64 (f64.add (local.get 0) (local.get 1)))))

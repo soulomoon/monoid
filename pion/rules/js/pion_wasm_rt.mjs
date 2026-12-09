@@ -9,7 +9,7 @@
 //   PionMap     (32B):    len:i64@0, cap:i64@8, val_is_obj:i32@16, key_is_int:i32@20, entries_ptr:i64@24
 //   PionMapEntry(32B):    key:i64@0, hash:u64@8, val:i64@16, state:u8@24
 
-export const PION_WASM_RT_ABI = 2;
+export const PION_WASM_RT_ABI = 4;
 
 const TAG_STRING  = 1;
 const TAG_BYTES   = 2;
@@ -183,6 +183,610 @@ function hashInt64(k, seed1, seed2) {
   return h === 0n ? 1n : h;
 }
 
+function parseWasmNameSection(bytes) {
+  const names = new Map();
+  if (!bytes || bytes.byteLength < 8) return names;
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (buf[0] !== 0x00 || buf[1] !== 0x61 || buf[2] !== 0x73 || buf[3] !== 0x6d) return names;
+  let pos = 8;
+  const len = buf.length;
+  function readU32(limit) {
+    let res = 0;
+    let shift = 0;
+    while (pos < limit) {
+      const b = buf[pos++];
+      if (shift === 28 && (b & 0xf0) !== 0) return -1;
+      res |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return res >>> 0;
+      shift += 7;
+      if (shift > 28) return -1;
+    }
+    return -1;
+  }
+  while (pos < len) {
+    const secId = buf[pos++];
+    const secLen = readU32(len);
+    if (secLen < 0 || secLen > len - pos) break;
+    const secEnd = pos + secLen;
+    if (secId === 0) {
+      const nameLen = readU32(secEnd);
+      if (nameLen >= 0 && nameLen <= secEnd - pos) {
+        const secName = textDecoder.decode(buf.subarray(pos, pos + nameLen));
+        pos += nameLen;
+        if (secName === "name") {
+          while (pos < secEnd) {
+            const subId = buf[pos++];
+            const subLen = readU32(secEnd);
+            if (subLen < 0 || subLen > secEnd - pos) break;
+            const subEnd = pos + subLen;
+            if (subId === 1) {
+              const count = readU32(subEnd);
+              if (count < 0) break;
+              for (let i = 0; i < count && pos < subEnd; i++) {
+                const fnIdx = readU32(subEnd);
+                const fnNameLen = readU32(subEnd);
+                if (fnIdx < 0 || fnNameLen < 0 || fnNameLen > subEnd - pos) break;
+                const fnName = textDecoder.decode(buf.subarray(pos, pos + fnNameLen));
+                pos += fnNameLen;
+                names.set(fnIdx, fnName);
+              }
+            }
+            pos = subEnd;
+          }
+        }
+      }
+    }
+    pos = secEnd;
+  }
+  return names;
+}
+
+function writeFileAtomicExclusive(fs, destPath, content, label) {
+  let tmpPath = "";
+  let fd = -1;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 32; attempt++) {
+    tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}.${attempt}`;
+    try {
+      fd = fs.openSync(tmpPath, "wx", 0o600);
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (!e || e.code !== "EEXIST") break;
+    }
+  }
+  if (fd < 0) {
+    if (typeof process !== "undefined" && process.stderr) {
+      process.stderr.write(`pion_prof: failed to create temp file for ${label} (${destPath}): ${lastErr ? lastErr.message : "unknown"}\n`);
+    }
+    return false;
+  }
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+    fs.closeSync(fd);
+    fd = -1;
+    fs.renameSync(tmpPath, destPath);
+    return true;
+  } catch (e) {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try { fs.unlinkSync(tmpPath); } catch {}
+    if (typeof process !== "undefined" && process.stderr) {
+      process.stderr.write(`pion_prof: failed to write ${label} (${destPath}): ${e ? e.message : "unknown"}\n`);
+    }
+    return false;
+  }
+}
+
+const PROF_LIVE_MAX = 500000;
+
+function createWasmProfiler(options, isNode, nodeFs) {
+  const env = isNode && typeof process !== "undefined" && process.env ? process.env : null;
+  const outPath = options.profOut || (env && env.PION_PROF_OUT ? env.PION_PROF_OUT : "");
+  if (!outPath) return null;
+
+  const parseIntOr = (v, dflt) => {
+    if (v === undefined || v === null || v === "") return dflt;
+    const n = Number.parseInt(String(v), 10);
+    return Number.isFinite(n) ? n : dflt;
+  };
+  const modes = options.profModes !== undefined
+    ? (options.profModes | 0)
+    : parseIntOr(env && env.PION_PROF_MODES, 2);
+  const explicitBuildModes = options.profBuildModes !== undefined
+    ? (options.profBuildModes | 0)
+    : (env && env.PION_PROF_BUILD_MODES !== undefined && env.PION_PROF_BUILD_MODES !== ""
+      ? parseIntOr(env.PION_PROF_BUILD_MODES, 0)
+      : null);
+  const buildModes = explicitBuildModes !== null ? explicitBuildModes : 0;
+  const cpuWinOut = env && env.PION_PROF_CPU_OUT ? env.PION_PROF_CPU_OUT : "";
+  const cpuWinInterval = Math.max(100, parseIntOr(env && env.PION_PROF_CPU_INTERVAL, 1000));
+  const sampleRate = Math.max(
+    1,
+    options.profSampleRate !== undefined
+      ? (options.profSampleRate | 0)
+      : parseIntOr(env && env.PION_PROF_SAMPLE_RATE, 64),
+  );
+  const retained = options.profRetained !== undefined
+    ? Boolean(options.profRetained)
+    : Boolean(env && env.PION_PROF_RETAINED === "1");
+  const inheritEnv = env && env.PION_PROF_INHERIT === "1";
+
+  if (env && !inheritEnv && !options.profOut) {
+    delete env.PION_PROF_OUT;
+    delete env.PION_PROF_MODES;
+    delete env.PION_PROF_BUILD_MODES;
+    delete env.PION_PROF_SAMPLE_RATE;
+    delete env.PION_PROF_RETAINED;
+    delete env.PION_PROF_HZ;
+    delete env.PION_PROF_INHERIT;
+    delete env.PION_PROF_CPU_OUT;
+    delete env.PION_PROF_CPU_INTERVAL;
+  }
+
+  const wasmFuncNames = parseWasmNameSection(options.wasmBytes);
+  const dropSymCache = new Map();
+
+  const nowMsFn = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+  const state = {
+    outPath,
+    modes,
+    buildModes,
+    hasExplicitBuildModes: explicitBuildModes !== null,
+    cpuWinOut,
+    cpuWinInterval,
+    cpuSession: null,
+    cpuProfile: null,
+    sampleRate,
+    retained,
+    paused: false,
+    flushed: false,
+    inHook: false,
+    wallAccumMs: 0,
+    cpuAccumUs: 0,
+    wallStartMs: nowMsFn(),
+    cpuStart: isNode && typeof process.cpuUsage === "function" ? process.cpuUsage() : null,
+    reservedBytes: 0,
+    peakReservedBytes: 0,
+    backingAllocBytes: 0,
+    backingAllocCount: 0,
+    backingFreeBytes: 0,
+    backingInuseBytes: 0,
+    allocSeq: 0,
+    rcSeq: 0,
+    backingSeq: 0,
+    droppedAlloc: 0,
+    droppedRc: 0,
+    retainedTruncated: 0,
+    tagStats: new Map(),
+    typeStats: new Map(),
+    allocStacks: new Map(),
+    rcStacks: new Map(),
+    backingStacks: new Map(),
+    liveMap: retained ? new Map() : null,
+  };
+
+  function getTagStat(tag) {
+    let st = state.tagStats.get(tag);
+    if (!st) {
+      st = {
+        alloc_count: 0, alloc_bytes: 0,
+        free_count: 0, free_bytes: 0,
+        inuse_count: 0, inuse_bytes: 0,
+        rc_inc: 0, rc_dec: 0,
+        rc_atomic_inc: 0, rc_atomic_dec: 0,
+        rc_destroy: 0, rc_immortal: 0,
+      };
+      state.tagStats.set(tag, st);
+    }
+    return st;
+  }
+
+  function resolveDropSym(dropIdx, exportsObj) {
+    if (!dropIdx) return "0";
+    let cached = dropSymCache.get(dropIdx);
+    if (cached !== undefined) return cached;
+    let sym;
+    if ((dropIdx & 0x80000000) !== 0) {
+      sym = "sym:pion_drop_slots_" + (dropIdx & 0x7fffffff);
+    } else if (exportsObj && exportsObj.__indirect_function_table) {
+      const fn = exportsObj.__indirect_function_table.get(dropIdx);
+      if (fn && fn.name !== undefined && fn.name !== "") {
+        const fnIdx = Number(fn.name);
+        if (Number.isInteger(fnIdx) && wasmFuncNames.has(fnIdx)) {
+          sym = "sym:" + wasmFuncNames.get(fnIdx);
+        } else {
+          sym = "sym:wasm-function[" + fn.name + "]";
+        }
+      } else {
+        sym = "sym:table_" + dropIdx;
+      }
+    } else {
+      sym = "sym:table_" + dropIdx;
+    }
+    dropSymCache.set(dropIdx, sym);
+    return sym;
+  }
+
+  function getTypeStat(tag, dropSym) {
+    const key = tag + "\0" + dropSym;
+    let st = state.typeStats.get(key);
+    if (!st) {
+      st = {
+        tag, dropSym,
+        alloc_count: 0, alloc_bytes: 0,
+        free_count: 0, free_bytes: 0,
+        inuse_count: 0, inuse_bytes: 0,
+      };
+      state.typeStats.set(key, st);
+    }
+    return st;
+  }
+
+  function captureStack(extraPrefix) {
+    const frames = [];
+    if (extraPrefix) frames.push("sym:" + extraPrefix);
+    const prevLimit = Error.stackTraceLimit;
+    const prevPrepare = Error.prepareStackTrace;
+    let sites = null;
+    try {
+      Error.stackTraceLimit = 48;
+      Error.prepareStackTrace = (_err, st) => st;
+      const holder = {};
+      Error.captureStackTrace(holder);
+      sites = holder.stack;
+    } finally {
+      Error.prepareStackTrace = prevPrepare;
+      Error.stackTraceLimit = prevLimit;
+    }
+    if (Array.isArray(sites)) {
+      for (let i = 0; i < sites.length; i++) {
+        const site = sites[i];
+        const fileName = (typeof site.getFileName === "function" ? site.getFileName() : "") || "";
+        const fnName = (typeof site.getFunctionName === "function" ? site.getFunctionName() : "") || "";
+        let isWasm = fileName.startsWith("wasm://") || fnName.includes("wasm-function[");
+        let siteStr = "";
+        if (!isWasm && typeof site.isWasm === "function") {
+          try { isWasm = Boolean(site.isWasm()); } catch {}
+        }
+        if (isWasm) {
+          let m = fnName.match(/wasm-function\[(\d+)\]/);
+          if (!m) {
+            siteStr = String(site);
+            m = siteStr.match(/wasm-function\[(\d+)\]/);
+          }
+          if (m) {
+            const fnIdx = Number.parseInt(m[1], 10);
+            const resolved = wasmFuncNames.get(fnIdx);
+            frames.push("sym:" + (resolved || ("wasm-function[" + fnIdx + "]")));
+          } else if (fnName.length > 0) {
+            const clean = fnName.startsWith("$") ? fnName.slice(1) : fnName;
+            frames.push("sym:" + clean);
+          }
+        }
+      }
+    }
+    if (frames.length === 0) frames.push("sym:unknown");
+    return frames.join(",");
+  }
+
+  function startCpuWindow() {
+    if (!state.cpuWinOut || state.cpuSession || !isNode) return;
+    const inspector = options.inspector || getBuiltin("node:inspector");
+    if (!inspector || typeof inspector.Session !== "function") return;
+    try {
+      const sess = new inspector.Session();
+      sess.connect();
+      sess.post("Profiler.enable");
+      sess.post("Profiler.setSamplingInterval", { interval: state.cpuWinInterval });
+      sess.post("Profiler.start");
+      state.cpuSession = sess;
+    } catch {
+      state.cpuSession = null;
+    }
+  }
+
+  function stopCpuWindow() {
+    if (!state.cpuSession) return;
+    const sess = state.cpuSession;
+    state.cpuSession = null;
+    try {
+      sess.post("Profiler.stop", (err, res) => {
+        if (!err && res && res.profile) {
+          state.cpuProfile = res.profile;
+        }
+      });
+    } catch {}
+    try { sess.disconnect(); } catch {}
+  }
+
+  return {
+    state,
+    setBuildModes(bm) {
+      if (!state.hasExplicitBuildModes) {
+        state.buildModes = bm | 0;
+      }
+    },
+    updateReserved(bytes) {
+      if (bytes > 0) {
+        state.reservedBytes = bytes;
+        if (bytes > state.peakReservedBytes) state.peakReservedBytes = bytes;
+      }
+    },
+    pause() {
+      if (!state.paused) {
+        const dt = nowMsFn() - state.wallStartMs;
+        if (dt > 0) state.wallAccumMs += dt;
+        if (state.cpuStart && isNode && typeof process.cpuUsage === "function") {
+          const u = process.cpuUsage(state.cpuStart);
+          const dc = u.user + u.system;
+          if (dc > 0) state.cpuAccumUs += dc;
+        }
+        stopCpuWindow();
+        state.paused = true;
+      }
+    },
+    resume() {
+      if (state.paused && !state.flushed) {
+        state.wallStartMs = nowMsFn();
+        state.cpuStart = isNode && typeof process.cpuUsage === "function" ? process.cpuUsage() : null;
+        state.paused = false;
+        startCpuWindow();
+      }
+    },
+    reset() {
+      stopCpuWindow();
+      state.cpuProfile = null;
+      state.wallAccumMs = 0;
+      state.cpuAccumUs = 0;
+      state.wallStartMs = nowMsFn();
+      state.cpuStart = isNode && typeof process.cpuUsage === "function" ? process.cpuUsage() : null;
+      state.peakReservedBytes = state.reservedBytes;
+      state.backingAllocBytes = 0;
+      state.backingAllocCount = 0;
+      state.backingFreeBytes = 0;
+      state.backingInuseBytes = 0;
+      state.allocSeq = 0;
+      state.rcSeq = 0;
+      state.backingSeq = 0;
+      state.droppedAlloc = 0;
+      state.droppedRc = 0;
+      state.retainedTruncated = 0;
+      state.tagStats.clear();
+      state.typeStats.clear();
+      state.allocStacks.clear();
+      state.rcStacks.clear();
+      state.backingStacks.clear();
+      if (state.liveMap) state.liveMap.clear();
+      if (!state.paused) startCpuWindow();
+    },
+    onManagedAlloc(hdr, allocSz, tag, dropIdx, exportsObj) {
+      if (state.paused || state.inHook || (state.modes & 2) === 0) return;
+      state.inHook = true;
+      try {
+        const ts = getTagStat(tag);
+        ts.alloc_count += 1;
+        ts.alloc_bytes += allocSz;
+        ts.inuse_count += 1;
+        ts.inuse_bytes += allocSz;
+
+        const dropSym = resolveDropSym(dropIdx, exportsObj);
+        const tys = getTypeStat(tag, dropSym);
+        tys.alloc_count += 1;
+        tys.alloc_bytes += allocSz;
+        tys.inuse_count += 1;
+        tys.inuse_bytes += allocSz;
+
+        const seq = state.allocSeq++;
+        const takeSample = (seq % state.sampleRate) === 0;
+        let frames = null;
+        if (takeSample) {
+          frames = captureStack(null);
+          const sk = tag + "\0" + frames;
+          let se = state.allocStacks.get(sk);
+          if (!se) {
+            se = { tag, frames, count: 0, bytes: 0 };
+            state.allocStacks.set(sk, se);
+          }
+          se.count += state.sampleRate;
+          se.bytes += allocSz * state.sampleRate;
+        }
+        if (state.liveMap) {
+          if (state.liveMap.size < PROF_LIVE_MAX) {
+            if (frames === null) frames = captureStack(null);
+            state.liveMap.set(hdr, { tag, bytes: allocSz, frames });
+          } else {
+            state.retainedTruncated = 1;
+          }
+        }
+      } finally {
+        state.inHook = false;
+      }
+    },
+    onManagedRetire(hdr, allocSz, tag, dropIdx, exportsObj) {
+      if (state.inHook) return;
+      if (state.liveMap && (state.modes & 2) !== 0) {
+        state.liveMap.delete(hdr);
+      }
+      if (state.paused) return;
+      state.inHook = true;
+      try {
+        const ts = getTagStat(tag);
+        if ((state.modes & 4) !== 0) {
+          ts.rc_destroy += 1;
+        }
+        if ((state.modes & 2) !== 0) {
+          ts.free_count += 1;
+          ts.free_bytes += allocSz;
+          ts.inuse_count -= 1;
+          ts.inuse_bytes -= allocSz;
+
+          const dropSym = resolveDropSym(dropIdx, exportsObj);
+          const tys = getTypeStat(tag, dropSym);
+          tys.free_count += 1;
+          tys.free_bytes += allocSz;
+          tys.inuse_count -= 1;
+          tys.inuse_bytes -= allocSz;
+        }
+      } finally {
+        state.inHook = false;
+      }
+    },
+    onBackingAlloc(allocSz, backingTag) {
+      if (state.paused || state.inHook || (state.modes & 2) === 0) return;
+      state.inHook = true;
+      try {
+        state.backingAllocCount += 1;
+        state.backingAllocBytes += allocSz;
+        state.backingInuseBytes += allocSz;
+        const seq = state.backingSeq++;
+        if ((seq % state.sampleRate) === 0) {
+          const frames = captureStack(backingTag);
+          let se = state.backingStacks.get(frames);
+          if (!se) {
+            se = { frames, count: 0, bytes: 0 };
+            state.backingStacks.set(frames, se);
+          }
+          se.count += state.sampleRate;
+          se.bytes += allocSz * state.sampleRate;
+        }
+      } finally {
+        state.inHook = false;
+      }
+    },
+    onBackingFree(allocSz) {
+      if (state.paused || state.inHook || (state.modes & 2) === 0) return;
+      state.backingFreeBytes += allocSz;
+      state.backingInuseBytes -= allocSz;
+    },
+    onRc(tag, isInc, isAtomic, isImmortal) {
+      if (state.paused || state.inHook || (state.modes & 4) === 0) return;
+      state.inHook = true;
+      try {
+        const ts = getTagStat(tag);
+        if (isImmortal) {
+          ts.rc_immortal += 1;
+          return;
+        }
+        if (isInc) {
+          if (isAtomic) ts.rc_atomic_inc += 1;
+          else ts.rc_inc += 1;
+        } else {
+          if (isAtomic) ts.rc_atomic_dec += 1;
+          else ts.rc_dec += 1;
+        }
+        const seq = state.rcSeq++;
+        if ((seq % state.sampleRate) === 0) {
+          const frames = captureStack(null);
+          const sk = tag + "\0" + frames;
+          let se = state.rcStacks.get(sk);
+          if (!se) {
+            se = { tag, frames, count: 0 };
+            state.rcStacks.set(sk, se);
+          }
+          se.count += state.sampleRate;
+        }
+      } finally {
+        state.inHook = false;
+      }
+    },
+    flush(memoryBytes) {
+      if (state.flushed) return;
+      state.flushed = true;
+      stopCpuWindow();
+      const fs = nodeFs || getBuiltin("node:fs");
+      if (!fs) return;
+      if (memoryBytes > 0) {
+        state.reservedBytes = memoryBytes;
+        if (memoryBytes > state.peakReservedBytes) state.peakReservedBytes = memoryBytes;
+      }
+      if (!state.paused) {
+        const dt = nowMsFn() - state.wallStartMs;
+        if (dt > 0) state.wallAccumMs += dt;
+        if (state.cpuStart && isNode && typeof process.cpuUsage === "function") {
+          const u = process.cpuUsage(state.cpuStart);
+          const dc = u.user + u.system;
+          if (dc > 0) state.cpuAccumUs += dc;
+        }
+        state.paused = true;
+      }
+      const wallUs = Math.max(0, Math.round(state.wallAccumMs * 1000));
+      const cpuUs = (state.cpuStart && isNode && typeof process.cpuUsage === "function")
+        ? Math.max(0, Math.round(state.cpuAccumUs))
+        : wallUs;
+      let peakRssKb = 0;
+      if (isNode && typeof process.resourceUsage === "function") {
+        peakRssKb = Math.max(0, Math.round(process.resourceUsage().maxRSS));
+      } else if (isNode && typeof process.memoryUsage === "function") {
+        peakRssKb = Math.max(0, Math.round(process.memoryUsage().rss / 1024));
+      }
+
+      const lines = [];
+      lines.push("PIONPROF 1");
+      lines.push(
+        `META target=wasm32 modes=${state.modes} build_modes=${state.buildModes} ` +
+        `cpu_stack_mode=full sample_rate=${state.sampleRate} hz=0 retained=${state.retained ? 1 : 0} ` +
+        `wall_us=${wallUs} cpu_us=${cpuUs} peak_rss_kb=${peakRssKb} ` +
+        `dropped_cpu=0 dropped_alloc=${state.droppedAlloc} dropped_rc=${state.droppedRc} ` +
+        `retained_truncated=${state.retainedTruncated}`,
+      );
+      lines.push(
+        `META reserved_bytes=${state.reservedBytes} peak_reserved_bytes=${state.peakReservedBytes} ` +
+        `backing_alloc_bytes=${state.backingAllocBytes} backing_alloc_count=${state.backingAllocCount} ` +
+        `backing_free_bytes=${state.backingFreeBytes} backing_inuse_bytes=${Math.max(0, state.backingInuseBytes)}`,
+      );
+
+      const tagIds = Array.from(state.tagStats.keys()).sort((a, b) => a - b);
+      for (const tid of tagIds) {
+        const t = state.tagStats.get(tid);
+        lines.push(
+          `TAG ${tid} ${t.alloc_count} ${t.alloc_bytes} ${t.free_count} ${t.free_bytes} ` +
+          `${Math.max(0, t.inuse_count)} ${Math.max(0, t.inuse_bytes)} ` +
+          `${t.rc_inc} ${t.rc_dec} ${t.rc_atomic_inc} ${t.rc_atomic_dec} ${t.rc_destroy} ${t.rc_immortal}`,
+        );
+      }
+      for (const ty of state.typeStats.values()) {
+        lines.push(
+          `TYPE ${ty.tag} ${ty.dropSym} ${ty.alloc_count} ${ty.alloc_bytes} ` +
+          `${ty.free_count} ${ty.free_bytes} ${Math.max(0, ty.inuse_count)} ${Math.max(0, ty.inuse_bytes)}`,
+        );
+      }
+      for (const se of state.allocStacks.values()) {
+        lines.push(`STACK alloc ${se.tag} ${se.count} ${se.bytes} ${se.frames}`);
+      }
+      for (const se of state.rcStacks.values()) {
+        lines.push(`STACK rc ${se.tag} ${se.count} 0 ${se.frames}`);
+      }
+      for (const se of state.backingStacks.values()) {
+        lines.push(`STACK backing 0 ${se.count} ${se.bytes} ${se.frames}`);
+      }
+      if (state.liveMap && state.liveMap.size > 0) {
+        const inuseAgg = new Map();
+        for (const item of state.liveMap.values()) {
+          const k = item.tag + "\0" + item.frames;
+          let agg = inuseAgg.get(k);
+          if (!agg) {
+            agg = { tag: item.tag, frames: item.frames, count: 0, bytes: 0 };
+            inuseAgg.set(k, agg);
+          }
+          agg.count += 1;
+          agg.bytes += item.bytes;
+        }
+        for (const agg of inuseAgg.values()) {
+          lines.push(`STACK inuse ${agg.tag} ${agg.count} ${agg.bytes} ${agg.frames}`);
+        }
+      }
+
+      const content = lines.join("\n") + "\n";
+      writeFileAtomicExclusive(fs, state.outPath, content, "raw profile");
+      if (state.cpuWinOut && state.cpuProfile) {
+        writeFileAtomicExclusive(fs, state.cpuWinOut, JSON.stringify(state.cpuProfile), "cpu profile");
+      }
+    },
+  };
+}
+
 export function createPionRuntime(options = {}) {
   let memory = options.memory || null;
   let exportsObj = options.exports || null;
@@ -194,6 +798,7 @@ export function createPionRuntime(options = {}) {
   let heapPtr = 0;
   let heapEnd = 0;
   let slabCtl = 0;
+  let hasSharedLargeFree = false;
   let hashSeed = 0n;
   let hashSeed2 = 0n;
   let freeLists = null;
@@ -208,6 +813,7 @@ export function createPionRuntime(options = {}) {
   let nodeCrypto = options.crypto || null;
   const nodeCp = options.child_process || null;
   const cliArgs = Array.isArray(options.args) ? options.args.map(String) : [];
+  const prof = createWasmProfiler(options, isNode, nodeFs);
 
   const printFn = options.print || (isNode
     ? (s) => process.stdout.write(s)
@@ -262,6 +868,11 @@ export function createPionRuntime(options = {}) {
         `Sync runtime/pion_wasm_rt*.mjs with the pionc version that built this .wasm.`
       );
     }
+    if (prof) {
+      const bm = exp.__pion_prof_build_modes;
+      const modBm = typeof bm === "number" ? bm : (bm && typeof bm.value === "number" ? bm.value : 0);
+      prof.setBuildModes(modBm);
+    }
     if (isNode && typeof process !== "undefined" && process.env && process.env.PION_HASH_SEED !== undefined && process.env.PION_HASH_SEED !== "") {
       hashSeed = BigInt.asUintN(64, BigInt(process.env.PION_HASH_SEED));
       hashSeed2 = splitmix64(hashSeed ^ 0x9e3779b97f4a7c15n);
@@ -275,12 +886,15 @@ export function createPionRuntime(options = {}) {
       hashSeed2 = splitmix64(hashSeed ^ 0x9e3779b97f4a7c15n);
     }
     if (slabCtl > 0) {
-      u8.fill(0, slabCtl, slabCtl + 96);
+      hasSharedLargeFree = slabCtl + 288 <= heapBase;
+      u8.fill(0, slabCtl, slabCtl + (hasSharedLargeFree ? 288 : 96));
       dv.setUint32(slabCtl + 36, heapPtr >>> 0, true);
       dv.setUint32(slabCtl + 40, heapEnd >>> 0, true);
       dv.setUint32(slabCtl + 44, heapBase >>> 0, true);
       dv.setBigUint64(slabCtl + 64, hashSeed, true);
       dv.setBigUint64(slabCtl + 72, hashSeed2, true);
+    } else {
+      hasSharedLargeFree = false;
     }
     if (freeLists) {
       for (let i = 0; i < freeLists.length; i++) {
@@ -290,6 +904,7 @@ export function createPionRuntime(options = {}) {
     largeFree.clear();
     rcDeferQueue.length = 0;
     jsDropDepth = 0;
+    if (prof && memory) prof.updateReserved(memory.buffer.byteLength);
   }
 
   function sizeClassIndex(totalSize) {
@@ -316,40 +931,102 @@ export function createPionRuntime(options = {}) {
   }
 
   // Raw allocation: stores 8-byte block header (size:u32 @ base, magic:u32 @ base+4) at ptr - 8.
-  function rawAlloc(size) {
+  function rawAlloc(size, isManaged = false, backingTag = null) {
     if (!Number.isFinite(size) || size < 0 || size > 0x7FFFFFE8) {
       pionDie("allocation size exceeds wasm32 limit");
     }
     syncViews();
     const need = Math.ceil(size / 8) * 8 + 8;
     const cls = sizeClassIndex(need);
-    if (cls >= 0) {
-      if (slabCtl > 0 && cls < 9) {
-        const slotOff = slabCtl + cls * 4;
-        const head = dv.getUint32(slotOff, true);
-        if (head !== 0) {
-          const next = dv.getUint32(head + 8, true);
-          dv.setUint32(slotOff, next, true);
-          const allocSz = FREE_CLASSES[cls];
-          dv.setUint32(head, allocSz, true);
-          dv.setUint32(head + 4, ALLOC_MAGIC, true);
-          return head + 8;
-        }
-      } else if (freeLists && freeLists[cls] && freeLists[cls].length > 0) {
-        const base = freeLists[cls].pop();
+    if (cls >= 0 && cls < 9 && slabCtl > 0) {
+      const slotOff = slabCtl + cls * 4;
+      const head = dv.getUint32(slotOff, true);
+      if (head !== 0) {
+        const next = dv.getUint32(head + 8, true);
+        dv.setUint32(slotOff, next, true);
         const allocSz = FREE_CLASSES[cls];
-        dv.setUint32(base, allocSz, true);
-        dv.setUint32(base + 4, ALLOC_MAGIC, true);
-        return base + 8;
+        dv.setUint32(head, allocSz, true);
+        dv.setUint32(head + 4, ALLOC_MAGIC, true);
+        if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+        return head + 8;
       }
+    } else if (cls >= 0 && !hasSharedLargeFree && freeLists && freeLists[cls] && freeLists[cls].length > 0) {
+      const base = freeLists[cls].pop();
+      const allocSz = FREE_CLASSES[cls];
+      dv.setUint32(base, allocSz, true);
+      dv.setUint32(base + 4, ALLOC_MAGIC, true);
+      if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+      return base + 8;
     }
-    const allocSz = cls >= 0 ? FREE_CLASSES[cls] : roundLargeSize(need);
-    if (cls < 0) {
+    const isHuge = need > 196624 && hasSharedLargeFree;
+    const allocSz = isHuge
+      ? (((need + 4095) & ~4095) >>> 0)
+      : (need > 512 && hasSharedLargeFree
+          ? (() => {
+              const target = need - 16;
+              let p = 512;
+              while (p < target && p < 0x80000000) p *= 2;
+              const tq = (p >>> 1) + (p >>> 2);
+              return (target <= tq ? tq : p) + 16;
+            })()
+          : (cls >= 0 ? FREE_CLASSES[cls] : roundLargeSize(need)));
+    if (isHuge) {
+      let prev = 0;
+      let cur = dv.getUint32(slabCtl + 276, true);
+      let bestPrev = 0;
+      let bestCur = 0;
+      let bestSz = 0xFFFFFFFF;
+      while (cur !== 0) {
+        const blkSz = dv.getUint32(cur, true);
+        if (blkSz >= allocSz && blkSz < bestSz) {
+          bestPrev = prev;
+          bestCur = cur;
+          bestSz = blkSz;
+          if (blkSz === allocSz) break;
+        }
+        prev = cur;
+        cur = dv.getUint32(cur + 8, true);
+      }
+      if (bestCur !== 0) {
+        const rem = (bestSz - allocSz) >>> 0;
+        if (rem >= 200704) {
+          dv.setUint32(bestCur, rem, true);
+          const allocBase = (bestCur + rem) >>> 0;
+          dv.setUint32(allocBase, allocSz, true);
+          dv.setUint32(allocBase + 4, ALLOC_MAGIC, true);
+          if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+          return allocBase + 8;
+        }
+        const nextPtr = dv.getUint32(bestCur + 8, true);
+        if (bestPrev !== 0) {
+          dv.setUint32(bestPrev + 8, nextPtr, true);
+        } else {
+          dv.setUint32(slabCtl + 276, nextPtr, true);
+        }
+        dv.setUint32(bestCur, bestSz, true);
+        dv.setUint32(bestCur + 4, ALLOC_MAGIC, true);
+        if (prof && !isManaged) prof.onBackingAlloc(bestSz, backingTag);
+        return bestCur + 8;
+      }
+    } else if (need > 512 && hasSharedLargeFree) {
+      const clsPay = (allocSz - 16) >>> 0;
+      const msb = 31 - Math.clz32(clsPay);
+      const bucket = ((msb - 9) << 1) | ((clsPay >>> (msb - 1)) & 1);
+      const slotOff = slabCtl + 96 + (bucket << 2);
+      const cur = dv.getUint32(slotOff, true);
+      if (cur !== 0) {
+        dv.setUint32(slotOff, dv.getUint32(cur + 8, true), true);
+        dv.setUint32(cur + 4, ALLOC_MAGIC, true);
+        if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+        return cur + 8;
+      }
+    } else if (cls < 0) {
       const bucket = largeFree.get(allocSz);
       if (bucket && bucket.length > 0) {
         const base = bucket.pop();
         dv.setUint32(base, allocSz, true);
         dv.setUint32(base + 4, ALLOC_MAGIC, true);
+        if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
         return base + 8;
       }
     }
@@ -359,27 +1036,34 @@ export function createPionRuntime(options = {}) {
       const missing = hp + allocSz - heapEnd;
       const curPages = heapEnd >>> 16;
       const minGrow = Math.ceil(missing / PAGE_SIZE);
-      const expGrow = Math.min(curPages >>> 1, 512);
-      const maxAllowed = Math.max(0, 65535 - curPages);
-      const targetGrow = Math.max(16, minGrow, expGrow);
-      const growPages = minGrow > maxAllowed ? minGrow : Math.min(maxAllowed, targetGrow);
+      let growPages;
+      if (isHuge) {
+        growPages = minGrow;
+      } else {
+        const expGrow = Math.min(curPages >>> 1, 32);
+        const maxAllowed = Math.max(0, 65535 - curPages);
+        const targetGrow = Math.max(16, minGrow, expGrow);
+        growPages = minGrow > maxAllowed ? minGrow : Math.min(maxAllowed, targetGrow);
+      }
       memory.grow(growPages);
       syncViews();
+      if (prof) prof.updateReserved(memory.buffer.byteLength);
     }
     const base = hp;
     setHeapPtr(hp + allocSz);
     dv.setUint32(base, allocSz, true);
     dv.setUint32(base + 4, ALLOC_MAGIC, true);
+    if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
     return base + 8;
   }
 
-  function rawAllocZero(size) {
-    const p = rawAlloc(size);
+  function rawAllocZero(size, isManaged = false, backingTag = null) {
+    const p = rawAlloc(size, isManaged, backingTag);
     u8.fill(0, p, p + size);
     return p;
   }
 
-  function rawFree(ptr) {
+  function rawFree(ptr, isManaged = false) {
     if (!ptr) return;
     syncViews();
     const hp = getHeapPtr();
@@ -391,23 +1075,92 @@ export function createPionRuntime(options = {}) {
     const allocSz = dv.getUint32(base, true);
     if (allocSz < 16 || base + allocSz > hp) return;
     dv.setUint32(base + 4, FREE_MAGIC, true);
+    if (prof && !isManaged) prof.onBackingFree(allocSz);
+    if (hasSharedLargeFree && allocSz >= 200704 && (allocSz & 4095) === 0) {
+      let mBase = base >>> 0;
+      let mSz = allocSz >>> 0;
+      let pprev = 0;
+      let prev = 0;
+      let cur = dv.getUint32(slabCtl + 276, true);
+      while (cur !== 0 && cur < mBase) {
+        pprev = prev;
+        prev = cur;
+        cur = dv.getUint32(cur + 8, true);
+      }
+      let mergedPrev = false;
+      if (prev !== 0) {
+        const prevSz = dv.getUint32(prev, true);
+        if (((prev + prevSz) >>> 0) === mBase) {
+          mBase = prev;
+          mSz = (prevSz + mSz) >>> 0;
+          mergedPrev = true;
+        }
+      }
+      if (cur !== 0 && ((mBase + mSz) >>> 0) === cur) {
+        mSz = (mSz + dv.getUint32(cur, true)) >>> 0;
+        cur = dv.getUint32(cur + 8, true);
+      }
+      if (((mBase + mSz) >>> 0) === hp) {
+        setHeapPtr(mBase);
+        if (mergedPrev) {
+          if (pprev !== 0) dv.setUint32(pprev + 8, cur, true);
+          else dv.setUint32(slabCtl + 276, cur, true);
+        } else if (prev !== 0) {
+          dv.setUint32(prev + 8, cur, true);
+        } else {
+          dv.setUint32(slabCtl + 276, cur, true);
+        }
+        return;
+      }
+      dv.setUint32(mBase, mSz, true);
+      dv.setUint32(mBase + 8, cur, true);
+      if (!mergedPrev) {
+        if (prev !== 0) dv.setUint32(prev + 8, mBase, true);
+        else dv.setUint32(slabCtl + 276, mBase, true);
+      }
+      return;
+    }
     if (base + allocSz === hp) {
-      setHeapPtr(base);
+      let newHp = base >>> 0;
+      if (hasSharedLargeFree) {
+        let cur = dv.getUint32(slabCtl + 276, true);
+        if (cur !== 0) {
+          let prev = 0;
+          while (true) {
+            const nxt = dv.getUint32(cur + 8, true);
+            if (nxt === 0) break;
+            prev = cur;
+            cur = nxt;
+          }
+          if (((cur + dv.getUint32(cur, true)) >>> 0) === newHp) {
+            newHp = cur;
+            if (prev !== 0) dv.setUint32(prev + 8, 0, true);
+            else dv.setUint32(slabCtl + 276, 0, true);
+          }
+        }
+      }
+      setHeapPtr(newHp);
       return;
     }
     const cls = getFreeClassIdx(allocSz);
-    if (cls !== undefined) {
-      if (slabCtl > 0 && cls < 9) {
-        const slotOff = slabCtl + cls * 4;
-        const head = dv.getUint32(slotOff, true);
-        dv.setUint32(base + 8, head, true);
-        dv.setUint32(slotOff, base >>> 0, true);
-      } else {
-        if (!freeLists) freeLists = new Array(FREE_CLASSES.length);
-        let fl = freeLists[cls];
-        if (!fl) fl = freeLists[cls] = [];
-        fl.push(base);
-      }
+    if (cls !== undefined && cls < 9 && slabCtl > 0) {
+      const slotOff = slabCtl + cls * 4;
+      const head = dv.getUint32(slotOff, true);
+      dv.setUint32(base + 8, head, true);
+      dv.setUint32(slotOff, base >>> 0, true);
+    } else if (hasSharedLargeFree && allocSz >= 528) {
+      const clsPay = (allocSz - 16) >>> 0;
+      const msb = 31 - Math.clz32(clsPay);
+      const bucket = ((msb - 9) << 1) | ((clsPay >>> (msb - 1)) & 1);
+      const slotOff = slabCtl + 96 + (bucket << 2);
+      const head = dv.getUint32(slotOff, true);
+      dv.setUint32(base + 8, head, true);
+      dv.setUint32(slotOff, base >>> 0, true);
+    } else if (cls !== undefined) {
+      if (!freeLists) freeLists = new Array(FREE_CLASSES.length);
+      let fl = freeLists[cls];
+      if (!fl) fl = freeLists[cls] = [];
+      fl.push(base);
     } else {
       let bucket = largeFree.get(allocSz);
       if (!bucket) {
@@ -433,25 +1186,31 @@ export function createPionRuntime(options = {}) {
 
   function pion_alloc(payloadSize, typeTag, dropFn) {
     const sz = payloadSize >>> 0;
-    const hdr = rawAllocZero(HEADER_SIZE + sz);
+    const hdr = rawAllocZero(HEADER_SIZE + sz, true);
+    const tag = typeTag & 0xffff;
+    const df = BigInt(dropFn || 0n);
     dv.setUint32(hdr + 0, 1, true);          // owner_tid = 1
     dv.setUint32(hdr + 4, 1, true);          // local_rc = 1
     dv.setUint32(hdr + 8, 0, true);          // shared_rc = 0
-    dv.setUint16(hdr + 12, typeTag & 0xffff, true);
+    dv.setUint16(hdr + 12, tag, true);
     dv.setUint16(hdr + 14, 0, true);         // flags = 0
-    dv.setBigInt64(hdr + 16, BigInt(dropFn || 0n), true);
+    dv.setBigInt64(hdr + 16, df, true);
+    if (prof) prof.onManagedAlloc(hdr, dv.getUint32(hdr - 8, true), tag, Number(df), exportsObj);
     return pBig(hdr + HEADER_SIZE);
   }
 
   function pion_alloc_uninit(payloadSize, typeTag, dropFn) {
     const sz = payloadSize >>> 0;
-    const hdr = rawAlloc(HEADER_SIZE + sz);
+    const hdr = rawAlloc(HEADER_SIZE + sz, true);
+    const tag = typeTag & 0xffff;
+    const df = BigInt(dropFn || 0n);
     dv.setUint32(hdr + 0, 1, true);
     dv.setUint32(hdr + 4, 1, true);
     dv.setUint32(hdr + 8, 0, true);
-    dv.setUint16(hdr + 12, typeTag & 0xffff, true);
+    dv.setUint16(hdr + 12, tag, true);
     dv.setUint16(hdr + 14, 0, true);
-    dv.setBigInt64(hdr + 16, BigInt(dropFn || 0n), true);
+    dv.setBigInt64(hdr + 16, df, true);
+    if (prof) prof.onManagedAlloc(hdr, dv.getUint32(hdr - 8, true), tag, Number(df), exportsObj);
     return pBig(hdr + HEADER_SIZE);
   }
 
@@ -461,8 +1220,12 @@ export function createPionRuntime(options = {}) {
     syncViews();
     const hdr = p - HEADER_SIZE;
     const flags = dv.getUint16(hdr + 14, true);
-    if ((flags & FLAG_IMMORTAL) !== 0) return;
+    if ((flags & FLAG_IMMORTAL) !== 0) {
+      if (prof) prof.onRc(dv.getUint16(hdr + 12, true), true, false, true);
+      return;
+    }
     const tid = dv.getUint32(hdr + 0, true);
+    if (prof) prof.onRc(dv.getUint16(hdr + 12, true), true, tid === 0, false);
     if (tid === 0) {
       dv.setUint32(hdr + 8, (dv.getUint32(hdr + 8, true) + 1) >>> 0, true);
     } else {
@@ -485,7 +1248,9 @@ export function createPionRuntime(options = {}) {
     syncViews();
     const hdr = p - HEADER_SIZE;
     const dropIdx = Number(dv.getBigInt64(hdr + 16, true));
+    const origDropIdx = dropIdx;
     const tag = dv.getUint16(hdr + 12, true);
+    const allocSz = prof ? dv.getUint32(hdr - 8, true) : 0;
     if (dropIdx !== 0) {
       dv.setBigInt64(hdr + 16, 0n, true);
       if ((dropIdx & 0x80000000) !== 0) {
@@ -546,15 +1311,29 @@ export function createPionRuntime(options = {}) {
         if (v !== 0n) pion_rc_dec(v);
       }
     } else if (tag === TAG_CHANNEL) {
-      const ch = channels.get(p);
-      if (ch) {
-        if (ch.elemIsObj) {
-          for (const v of ch.queue) pion_rc_dec(v);
+      const bufPtr = dv.getUint32(p + 16, true);
+      if (bufPtr !== 0) {
+        const elemIsObj = dv.getInt32(p + 12, true);
+        if (elemIsObj) {
+          const len = dv.getUint32(p + 0, true);
+          const bufCap = dv.getUint32(p + 4, true);
+          const head = dv.getUint32(p + 8, true);
+          if (bufCap > 0) {
+            const mask = bufCap - 1;
+            for (let i = 0; i < len; i++) {
+              syncViews();
+              const v = dv.getBigInt64(bufPtr + (((head + i) & mask) << 3), true);
+              if (v !== 0n) pion_rc_dec(v);
+            }
+          }
         }
-        channels.delete(p);
+        syncViews();
+        dv.setUint32(p + 16, 0, true);
+        rawFree(bufPtr);
       }
     }
-    rawFree(hdr);
+    if (prof) prof.onManagedRetire(hdr, allocSz, tag, origDropIdx, exportsObj);
+    rawFree(hdr, true);
   }
 
   function pion_rc_dec_drain() {
@@ -605,8 +1384,12 @@ export function createPionRuntime(options = {}) {
     syncViews();
     const hdr = p - HEADER_SIZE;
     const flags = dv.getUint16(hdr + 14, true);
-    if ((flags & FLAG_IMMORTAL) !== 0) return;
+    if ((flags & FLAG_IMMORTAL) !== 0) {
+      if (prof) prof.onRc(dv.getUint16(hdr + 12, true), false, false, true);
+      return;
+    }
     const tid = dv.getUint32(hdr + 0, true);
+    if (prof) prof.onRc(dv.getUint16(hdr + 12, true), false, tid === 0, false);
     let rc;
     if (tid === 0) {
       rc = (dv.getUint32(hdr + 8, true) - 1) >>> 0;
@@ -853,25 +1636,33 @@ export function createPionRuntime(options = {}) {
   }
 
   function pion_str_to_int(s, okOut) {
-    const txt = readPionStr(s).trim();
+    const ps = pNum(s);
     const okP = pNum(okOut);
     syncViews();
-    if (!/^[+-]?\d+$/.test(txt)) {
-      if (okP) dv.setInt32(okP, 0, true);
-      return 0n;
-    }
-    try {
-      const v = BigInt(txt);
-      if (v < -9223372036854775808n || v > 9223372036854775807n) {
-        if (okP) dv.setInt32(okP, 0, true);
-        return 0n;
+    const len = ps ? Number(dv.getBigInt64(ps, true)) : 0;
+    if (len > 0) {
+      const base = ps + 8;
+      const c0 = u8[base];
+      const i0 = (c0 === 43 || c0 === 45) ? 1 : 0;
+      if (i0 < len) {
+        let valid = true;
+        for (let k = i0; k < len; k++) {
+          const b = u8[base + k];
+          if (b < 48 || b > 57) { valid = false; break; }
+        }
+        if (valid) {
+          let txt = c0 === 45 ? "-" : "";
+          for (let k = i0; k < len; k++) txt += String.fromCharCode(u8[base + k]);
+          const v = BigInt(txt);
+          if (v >= -9223372036854775808n && v <= 9223372036854775807n) {
+            if (okP) dv.setInt32(okP, 1, true);
+            return v;
+          }
+        }
       }
-      if (okP) dv.setInt32(okP, 1, true);
-      return v;
-    } catch {
-      if (okP) dv.setInt32(okP, 0, true);
-      return 0n;
     }
+    if (okP) dv.setInt32(okP, 0, true);
+    return 0n;
   }
 
   function pion_str_to_double(s, okOut) {
@@ -1099,6 +1890,26 @@ export function createPionRuntime(options = {}) {
     if (n > 0 && dst && src) u8.copyWithin(dst, src + off, src + off + n);
   }
 
+  function pion_bytes_blit(srcData, srcLen, srcOff, dstObj, dstOff, len) {
+    const sl = BigInt(srcLen), so = BigInt(srcOff), doff = BigInt(dstOff), n = BigInt(len);
+    if (n < 0n || so < 0n || so > sl || n > sl - so) {
+      pion_panic_oob(so < 0n ? so : (n < 0n ? n : so + n), sl);
+    }
+    const pd = pNum(dstObj);
+    syncViews();
+    const dl = pd ? dv.getBigInt64(pd, true) : 0n;
+    if (!pd || doff < 0n || doff > dl || n > dl - doff) {
+      pion_panic_oob(doff < 0n ? doff : doff + n, dl);
+    }
+    if (dv.getBigInt64(pd + 8, true) < 0n) pionDie("cannot mutate read-only mmap Bytes");
+    const ni = Number(n);
+    if (ni > 0) {
+      const dst = Number(dv.getBigInt64(pd + 16, true));
+      const src = pNum(srcData);
+      u8.copyWithin(dst + Number(doff), src + Number(so), src + Number(so) + ni);
+    }
+  }
+
   // --- StringBuilder ---
   function pion_strbuf_new(cap) {
     const c = Math.max(Number(cap), 32);
@@ -1119,7 +1930,7 @@ export function createPionRuntime(options = {}) {
     if (len + extra <= cap) return;
     let newCap = Math.max(cap * 2, len + extra + 32);
     const oldDp = Number(dv.getBigInt64(p + 16, true));
-    const newDp = rawAlloc(newCap);
+    const newDp = rawAlloc(newCap, false, "pion_strbuf_grow");
     syncViews();
     if (len > 0 && oldDp) u8.copyWithin(newDp, oldDp, oldDp + len);
     if (oldDp) rawFree(oldDp);
@@ -1216,6 +2027,51 @@ export function createPionRuntime(options = {}) {
     return obj;
   }
 
+  function pion_strbuf_to_bytes(sb) {
+    const p = pNum(sb);
+    if (!p) return pion_bytes_new(0n);
+    syncViews();
+    const len = Number(dv.getBigInt64(p, true));
+    const dp = Number(dv.getBigInt64(p + 16, true));
+    const out = pion_bytes_new(BigInt(len));
+    syncViews();
+    if (len > 0 && dp) {
+      const dst = Number(dv.getBigInt64(pNum(out) + 16, true));
+      u8.copyWithin(dst, dp, dp + len);
+    }
+    return out;
+  }
+
+  function pion_strbuf_take_bytes(sb) {
+    const p = pNum(sb);
+    if (!p) return pion_bytes_new(0n);
+    syncViews();
+    const len = Number(dv.getBigInt64(p, true));
+    if (len <= 0) {
+      dv.setBigInt64(p, 0n, true);
+      return pion_bytes_new(0n);
+    }
+    const out = pion_strbuf_to_bytes(sb);
+    syncViews();
+    dv.setBigInt64(p, 0n, true);
+    return out;
+  }
+
+  function pion_strbuf_push_buf(sb, other) {
+    const p = pNum(sb), po = pNum(other);
+    if (!p || !po) return;
+    syncViews();
+    const n = Number(dv.getBigInt64(po, true));
+    if (n <= 0) return;
+    const oldLen = Number(dv.getBigInt64(p, true));
+    strbufEnsure(p, n);
+    syncViews();
+    const dstDp = Number(dv.getBigInt64(p + 16, true));
+    const srcDp = Number(dv.getBigInt64(po + 16, true));
+    if (srcDp) u8.copyWithin(dstDp + oldLen, srcDp, srcDp + n);
+    dv.setBigInt64(p, BigInt(oldLen + n), true);
+  }
+
   // --- Array ---
   function arrStride(p) {
     const s = dv.getInt32(p + 20, true);
@@ -1286,7 +2142,7 @@ export function createPionRuntime(options = {}) {
     const len = Number(dv.getBigInt64(p + 0, true));
     const esz = arrStride(p);
     const oldDp = Number(dv.getBigInt64(p + 24, true));
-    const newDp = rawAlloc(newCap * esz);
+    const newDp = rawAlloc(newCap * esz, false, "pion_arr_grow");
     syncViews();
     if (len > 0 && oldDp) u8.copyWithin(newDp, oldDp, oldDp + len * esz);
     if (oldDp) rawFree(oldDp);
@@ -1427,15 +2283,48 @@ export function createPionRuntime(options = {}) {
     return out;
   }
 
-  function pion_arr_clear(a) {
+  function pion_arr_extend(dst, src) {
+    const pd = pNum(dst);
+    const ps = pNum(src);
+    syncViews();
+    const slen = Number(dv.getBigInt64(ps, true));
+    if (slen <= 0) return;
+    const dlen = Number(dv.getBigInt64(pd, true));
+    const newLen = dlen + slen;
+    if (newLen > 2147483631) pion_panic_oob(BigInt(newLen), 2147483631n);
+    arrEnsure(pd, newLen);
+    syncViews();
+    const stride = dv.getInt32(pd + 20, true);
+    const elemIsObj = dv.getInt32(pd + 16, true);
+    const esz = stride || 8;
+    const ddp = Number(dv.getBigInt64(pd + 24, true));
+    const sdp = Number(dv.getBigInt64(ps + 24, true));
+    const destOff = ddp + dlen * esz;
+    u8.copyWithin(destOff, sdp, sdp + slen * esz);
+    arrRcAll(destOff, slen, elemIsObj, stride, true);
+    syncViews();
+    dv.setBigInt64(pd, BigInt(newLen), true);
+  }
+
+  function pion_arr_truncate(a, newLen) {
     const p = pNum(a);
     syncViews();
     const len = Number(dv.getBigInt64(p, true));
+    let n = Number(newLen);
+    if (n < 0) n = 0;
+    if (n >= len) return;
     const elemIsObj = dv.getInt32(p + 16, true);
     const stride = dv.getInt32(p + 20, true);
     const dp = Number(dv.getBigInt64(p + 24, true));
-    arrRcAll(dp, len, elemIsObj, stride, false);
-    dv.setBigInt64(p, 0n, true);
+    if (elemIsObj) {
+      const esz = arrStride(p);
+      arrRcAll(dp + n * esz, len - n, elemIsObj, stride, false);
+    }
+    dv.setBigInt64(p, BigInt(n), true);
+  }
+
+  function pion_arr_clear(a) {
+    pion_arr_truncate(a, 0n);
   }
 
   function pion_arr_reverse(a) {
@@ -1510,8 +2399,8 @@ export function createPionRuntime(options = {}) {
   }
 
   // --- Hash Map (32B PionMapEntry: key@0, hash@8, val@16, state@24) ---
-  function mapAllocEntries(cap) {
-    return rawAllocZero(cap * 32);
+  function mapAllocEntries(cap, backingTag = null) {
+    return rawAllocZero(cap * 32, false, backingTag);
   }
 
   function pion_map_new_common(valIsObj, keyIsInt) {
@@ -1554,7 +2443,7 @@ export function createPionRuntime(options = {}) {
     const oldCap = Number(dv.getBigInt64(p + 8, true));
     const oldEntries = Number(dv.getBigInt64(p + 24, true));
     const newCap = oldCap < 16 ? 16 : oldCap * 2;
-    const newEntries = mapAllocEntries(newCap);
+    const newEntries = mapAllocEntries(newCap, "pion_map_grow");
     syncViews();
     const mask = newCap - 1;
     for (let i = 0; i < oldCap; i++) {
@@ -1774,7 +2663,9 @@ export function createPionRuntime(options = {}) {
   }
 
   // --- Single-threaded Concurrency Stubs ---
-  const channels = new Map();
+  // Linear-memory PionChannel (32B payload @ p, TAG_CHANNEL=8):
+  //   p+0: len(u32), p+4: buf_cap(u32, pow2), p+8: head(u32), p+12: elem_is_obj(i32),
+  //   p+16: buf_ptr(u32, i64[buf_cap] ring), p+20: closed(i32), p+24: limit_cap(i64)
 
   function pion_scope_begin() { return pion_alloc(8, TAG_SCOPE, 0n); }
   function pion_scope_spawn(_scope, fnIdx, env) {
@@ -1787,31 +2678,149 @@ export function createPionRuntime(options = {}) {
   function pion_scope_end(scope) { pion_rc_dec(scope); }
 
   function pion_chan_new(cap, elemIsObj) {
-    const obj = pion_alloc(16, TAG_CHANNEL, 0n);
-    channels.set(pNum(obj), { cap: Number(cap), elemIsObj: elemIsObj | 0, queue: [], closed: false });
+    const obj = pion_alloc(32, TAG_CHANNEL, 0n);
+    const p = pNum(obj);
+    syncViews();
+    dv.setInt32(p + 12, elemIsObj | 0, true);
+    dv.setBigInt64(p + 24, BigInt(cap), true);
     return obj;
   }
   function pion_chan_send(ch, val) {
-    const c = channels.get(pNum(ch));
-    if (!c || c.closed) return 0;
-    if (c.elemIsObj && val !== 0n) pion_rc_inc(val);
-    c.queue.push(BigInt(val));
+    const p = pNum(ch);
+    if (!p) return 0;
+    syncViews();
+    if (dv.getInt32(p + 20, true) !== 0) return 0;
+    const elemIsObj = dv.getInt32(p + 12, true);
+    const len = dv.getUint32(p + 0, true);
+    let bufCap = dv.getUint32(p + 4, true);
+    let head = dv.getUint32(p + 8, true);
+    let bufPtr = dv.getUint32(p + 16, true);
+    if (len >= bufCap) {
+      const newCap = bufCap === 0 ? 8 : bufCap * 2;
+      const newBuf = rawAlloc(newCap * 8, false, "pion_chan_grow");
+      syncViews();
+      if (len > 0 && bufPtr !== 0) {
+        const mask = bufCap - 1;
+        for (let i = 0; i < len; i++) {
+          dv.setBigInt64(newBuf + (i << 3), dv.getBigInt64(bufPtr + (((head + i) & mask) << 3), true), true);
+        }
+        rawFree(bufPtr);
+        syncViews();
+      }
+      bufPtr = newBuf;
+      bufCap = newCap;
+      head = 0;
+      dv.setUint32(p + 4, bufCap >>> 0, true);
+      dv.setUint32(p + 8, 0, true);
+      dv.setUint32(p + 16, bufPtr >>> 0, true);
+    }
+    if (elemIsObj && val !== 0n) {
+      pion_rc_inc(val);
+      syncViews();
+    }
+    const tail = (head + len) & (bufCap - 1);
+    dv.setBigInt64(bufPtr + (tail << 3), BigInt(val), true);
+    dv.setUint32(p + 0, (len + 1) >>> 0, true);
     return 1;
   }
   function pion_chan_recv(ch, outValPtr) {
-    const c = channels.get(pNum(ch));
+    const p = pNum(ch);
     const op = pNum(outValPtr);
-    if (!c || c.queue.length === 0) {
-      if (op) { syncViews(); dv.setBigInt64(op, 0n, true); }
+    syncViews();
+    const len = p ? dv.getUint32(p + 0, true) : 0;
+    if (!p || len === 0) {
+      if (op) dv.setBigInt64(op, 0n, true);
       return 0;
     }
-    const v = c.queue.shift();
-    if (op) { syncViews(); dv.setBigInt64(op, v, true); }
+    const bufCap = dv.getUint32(p + 4, true);
+    const head = dv.getUint32(p + 8, true);
+    const bufPtr = dv.getUint32(p + 16, true);
+    const v = dv.getBigInt64(bufPtr + (head << 3), true);
+    dv.setUint32(p + 8, ((head + 1) & (bufCap - 1)) >>> 0, true);
+    dv.setUint32(p + 0, (len - 1) >>> 0, true);
+    if (op) dv.setBigInt64(op, v, true);
     return 1;
   }
+  let wasmSleepBuf = null;
+  function pion_wasm_wait_ms(msBig) {
+    if (typeof SharedArrayBuffer !== "function" || typeof Atomics !== "object" || typeof Atomics.wait !== "function") {
+      pionDie("Channel::recv_timeout with positive timeout requires synchronous Atomics.wait (use try_recv() or run in a Worker/Node)");
+    }
+    if (!wasmSleepBuf) wasmSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    let rem = msBig;
+    while (rem > 0n) {
+      const chunk = rem > 2147483647n ? 2147483647 : Number(rem);
+      try {
+        Atomics.wait(wasmSleepBuf, 0, 0, chunk);
+      } catch (_) {
+        pionDie("Channel::recv_timeout with positive timeout requires synchronous Atomics.wait (disallowed on this host thread; use try_recv() or run in a Worker)");
+      }
+      rem -= BigInt(chunk);
+    }
+  }
+  function pion_chan_recv_timeout(ch, timeoutMs, outValPtr) {
+    const p = pNum(ch);
+    const op = pNum(outValPtr);
+    syncViews();
+    const len = p ? dv.getUint32(p + 0, true) : 0;
+    if (!p || len === 0) {
+      if (op) dv.setBigInt64(op, 0n, true);
+      if (!p || dv.getInt32(p + 20, true) !== 0) return 0;
+      const ms = BigInt(timeoutMs);
+      if (ms > 0n) pion_wasm_wait_ms(ms);
+      return -1;
+    }
+    const bufCap = dv.getUint32(p + 4, true);
+    const head = dv.getUint32(p + 8, true);
+    const bufPtr = dv.getUint32(p + 16, true);
+    const v = dv.getBigInt64(bufPtr + (head << 3), true);
+    dv.setUint32(p + 8, ((head + 1) & (bufCap - 1)) >>> 0, true);
+    dv.setUint32(p + 0, (len - 1) >>> 0, true);
+    if (op) dv.setBigInt64(op, v, true);
+    return 1;
+  }
+  // Channel::try_drain(dst, max): n > 0 moved, 0 open & empty (or max <= 0), -1 closed & empty.
+  // Ring references transfer to dst; flat val-struct arrays copy the boxed fields (+1 per RC field) and drop the box.
+  function pion_chan_try_drain(ch, a, maxN) {
+    const p = pNum(ch);
+    const mx = BigInt(maxN);
+    syncViews();
+    if (!p || mx <= 0n) return 0;
+    const len = dv.getUint32(p + 0, true);
+    if (len === 0) return dv.getInt32(p + 20, true) !== 0 ? -1 : 0;
+    const n = mx < BigInt(len) ? Number(mx) : len;
+    const ap = pNum(a);
+    for (let i = 0; i < n; i++) {
+      syncViews();
+      const bufCap = dv.getUint32(p + 4, true);
+      const head = dv.getUint32(p + 8, true);
+      const v = dv.getBigInt64(dv.getUint32(p + 16, true) + (head << 3), true);
+      dv.setUint32(p + 8, ((head + 1) & (bufCap - 1)) >>> 0, true);
+      dv.setUint32(p + 0, (len - 1 - i) >>> 0, true);
+      const stride = dv.getInt32(ap + 20, true);
+      if (stride < 16) {
+        pion_arr_push_owned(a, v);
+        continue;
+      }
+      const l = Number(dv.getBigInt64(ap, true));
+      arrEnsure(ap, l + 1);
+      syncViews();
+      const ep = Number(dv.getBigInt64(ap + 24, true)) + l * stride;
+      const sp = pNum(v);
+      const mask = dv.getInt32(ap + 16, true);
+      u8.copyWithin(ep, sp, sp + stride);
+      dv.setBigInt64(ap, BigInt(l + 1), true);
+      for (let k = 0; k < stride >> 3; k++) {
+        const f = dv.getBigInt64(ep + k * 8, true);
+        if (((mask >> k) & 1) && f !== 0n) pion_rc_inc(f);
+      }
+      pion_rc_dec(v);
+    }
+    return n;
+  }
   function pion_chan_close(ch) {
-    const c = channels.get(pNum(ch));
-    if (c) c.closed = true;
+    const p = pNum(ch);
+    if (p) { syncViews(); dv.setInt32(p + 20, 1, true); }
   }
 
   function pion_mutex_new(initVal, valIsObj) {
@@ -1958,6 +2967,55 @@ export function createPionRuntime(options = {}) {
       return makePionStr("");
     }
   }
+  function isTrueEnoent(p, e) {
+    if (!e || e.code !== "ENOENT") return false;
+    if (typeof process === "undefined" || process.platform !== "win32") return true;
+    let cur = p.replace(/[\\/]+$/, "");
+    while (true) {
+      const idx = Math.max(cur.lastIndexOf("/"), cur.lastIndexOf("\\"));
+      if (idx <= 0 || (idx === 2 && cur[1] === ":")) return true;
+      cur = cur.slice(0, idx);
+      try {
+        return nodeFs.statSync(cur).isDirectory();
+      } catch (se) {
+        if (!se || se.code !== "ENOENT") return false;
+      }
+    }
+  }
+  function pion_world_fs_read_strict(_w, pathStr, asBytes, statusOut) {
+    const sp = pNum(statusOut);
+    const setSt = (v) => { if (sp) { syncViews(); dv.setInt32(sp, v, true); } };
+    if (!nodeFs) { setSt(-1); return makePionStr("fs unavailable"); }
+    const p = readPionStr(pathStr);
+    if (!p || p.indexOf("\0") >= 0) { setSt(-1); return makePionStr("invalid path"); }
+    let fd = -1;
+    try {
+      const flags = nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NONBLOCK || 0);
+      fd = nodeFs.openSync(p, flags);
+      const st = nodeFs.fstatSync(fd);
+      if (!st.isFile()) {
+        setSt(-1);
+        return makePionStr(st.isDirectory() ? "is a directory" : "not a regular file");
+      }
+      const data = nodeFs.readFileSync(fd);
+      setSt(1);
+      if (asBytes) {
+        const b = pion_bytes_new(BigInt(data.length));
+        const pb = pNum(b);
+        syncViews();
+        const dp = Number(dv.getBigInt64(pb + 16, true));
+        u8.set(data, dp);
+        return b;
+      }
+      return makePionStrFromBytes(data);
+    } catch (e) {
+      if (isTrueEnoent(p, e)) { setSt(0); return 0n; }
+      setSt(-1);
+      return makePionStr((e && (e.message || e.code)) || "fs_read_if_exists failed");
+    } finally {
+      if (fd >= 0) { try { nodeFs.closeSync(fd); } catch {} }
+    }
+  }
   function pion_world_fs_write(_w, pathStr, contentStr) {
     if (!nodeFs) return 0;
     try {
@@ -2025,6 +3083,22 @@ export function createPionRuntime(options = {}) {
     if (!nodeFs) return 0;
     try { nodeFs.rmSync(readPionStr(pathStr), { recursive: true, force: true }); return 1; } catch { return 0; }
   }
+  function pion_world_fs_remove_strict(_w, pathStr, statusOut) {
+    const sp = pNum(statusOut);
+    const setSt = (v) => { if (sp) { syncViews(); dv.setInt32(sp, v, true); } };
+    if (!nodeFs) { setSt(-1); return makePionStr("fs unavailable"); }
+    const p = readPionStr(pathStr);
+    if (!p || p.indexOf("\0") >= 0) { setSt(-1); return makePionStr("invalid path"); }
+    try {
+      nodeFs.unlinkSync(p);
+      setSt(1);
+      return 0n;
+    } catch (e) {
+      if (isTrueEnoent(p, e)) { setSt(0); return 0n; }
+      setSt(-1);
+      return makePionStr((e && (e.message || e.code)) || "fs_remove_if_exists failed");
+    }
+  }
   function pion_world_fs_rename(_w, oldP, newP) {
     if (!nodeFs) return 0;
     try { nodeFs.renameSync(readPionStr(oldP), readPionStr(newP)); return 1; } catch { return 0; }
@@ -2087,7 +3161,7 @@ export function createPionRuntime(options = {}) {
   // --- Raw Pointer FFI ---
   function pion_ptr_alloc(bytes) { return pBig(rawAllocZero(Number(bytes))); }
   function pion_ptr_free(p) { rawFree(pNum(p)); }
-  function pion_ptr_offset(p, off) { return BigInt.asIntN(64, BigInt(p) + BigInt(off)); }
+  function pion_ptr_offset(p, off) { const bp = BigInt(p); return bp === 0n ? 0n : BigInt.asIntN(64, bp + BigInt(off)); }
   function pion_ptr_read_ptr(p, off) { syncViews(); return dv.getBigInt64(pNum(p) + Number(off), true); }
   function pion_ptr_write_ptr(p, off, v) { syncViews(); dv.setBigInt64(pNum(p) + Number(off), BigInt(v), true); }
   function pion_ptr_read_u8(p, off) { syncViews(); return u8[pNum(p) + Number(off)]; }
@@ -2171,9 +3245,10 @@ export function createPionRuntime(options = {}) {
 
   const imports = {
     pion_rt: {
-      __pion_rt_abi_v2: () => {},
+      __pion_rt_abi_v4: () => {},
       pion_cur_tid, pion_alloc, pion_alloc_uninit,
       pion_rc_inc, pion_rc_dec, pion_rc_dec_slow, pion_rc_freeze, pion_rc_immortalize,
+      pion_rt_trim: () => {},
       pion_panic, pion_panic_oob, pion_debug_assert,
 
       // Math & C libm functions emitted directly by qbe.pion
@@ -2214,16 +3289,17 @@ export function createPionRuntime(options = {}) {
 
       // Bytes
       pion_bytes_new, pion_bytes_len, pion_bytes_get, pion_bytes_set,
-      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_copy_to_ptr,
+      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_copy_to_ptr, pion_bytes_blit,
 
       // StringBuilder
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte,
       pion_strbuf_push_char, pion_strbuf_push_int, pion_strbuf_reset, pion_strbuf_to_str,
+      pion_strbuf_to_bytes, pion_strbuf_take_bytes, pion_strbuf_push_buf,
 
       // Array
       pion_arr_new, pion_arr_len, pion_arr_push, pion_arr_push_owned, pion_arr_push_flat_grow,
-      pion_arr_get, pion_arr_set, pion_arr_pop, pion_arr_copy,
-      pion_arr_clear, pion_arr_reverse, pion_arr_join,
+      pion_arr_get, pion_arr_set, pion_arr_pop, pion_arr_copy, pion_arr_extend,
+      pion_arr_clear, pion_arr_truncate, pion_arr_reverse, pion_arr_join,
       pion_arr_sort_int, pion_arr_sort_str,
       pion_simd_i8_dot, pion_simd_i8_mv, pion_simd_f32,
 
@@ -2234,7 +3310,12 @@ export function createPionRuntime(options = {}) {
 
       // Concurrency
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
-      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_close,
+      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,
+      pion_tcp_shutdown_write: () => -1,
+      pion_poll_wakeup_open: () => -1n,
+      pion_poll_wakeup_signal: () => 0,
+      pion_poll_wakeup_drain: () => -1,
+      pion_poll_wakeup_close: () => {},
       pion_mutex_new, pion_mutex_lock, pion_mutex_set, pion_mutex_set_and_unlock, pion_mutex_unlock,
       pion_atomic_new, pion_atomic_load, pion_atomic_store, pion_atomic_fetch_add,
 
@@ -2243,10 +3324,10 @@ export function createPionRuntime(options = {}) {
       pion_world_print, pion_world_println, pion_world_eprintln,
       pion_world_read_line, pion_world_clock_ms, pion_world_env_get,
       pion_clock_monotonic_us, pion_fs_mmap_ro, pion_fs_write_atomic_bytes,
-      pion_world_fs_read, pion_world_fs_write, pion_world_fs_read_bytes,
+      pion_world_fs_read, pion_world_fs_read_strict, pion_world_fs_write, pion_world_fs_read_bytes,
       pion_world_fs_write_bytes, pion_world_fs_append, pion_world_fs_mtime_ms,
       pion_world_fs_exists, pion_world_fs_is_dir, pion_world_fs_mkdir_p,
-      pion_world_fs_list_dir, pion_world_fs_remove, pion_world_fs_rename,
+      pion_world_fs_list_dir, pion_world_fs_remove, pion_world_fs_remove_strict, pion_world_fs_rename,
       pion_world_fs_size, pion_world_fs_lstat, pion_world_fs_readlink,
       pion_world_fs_symlink, pion_world_fs_chmod, pion_world_fs_read_range_nofollow,
       pion_world_exec, pion_world_exec_capture, pion_world_exec_capture_bytes,
@@ -2259,14 +3340,27 @@ export function createPionRuntime(options = {}) {
       pion_ptr_read_i32, pion_ptr_write_i32,
       pion_ptr_read_i64, pion_ptr_write_i64,
       pion_cstr_to_str,
+
+      // Standard libc no-op stubs
+      fflush: () => 0,
+
+      // Profiler window control (optional imports, zero impact on unprofiled modules)
+      pion_prof_pause: () => { if (prof) prof.pause(); },
+      pion_prof_resume: () => { if (prof) prof.resume(); },
+      pion_prof_reset: () => { if (prof) prof.reset(); },
     },
   };
 
   if (exportsObj) bindExports(exportsObj);
 
+  function flushProfile() {
+    if (prof) prof.flush(memory ? memory.buffer.byteLength : 0);
+  }
+
   return {
     imports,
     bindExports,
+    flushProfile,
     getStdout: () => stdoutChunks.join(""),
     getStderr: () => stderrChunks.join(""),
   };
@@ -2275,7 +3369,7 @@ export function createPionRuntime(options = {}) {
 const SYNC_INSTANTIATE_LIMIT = 8 * 1024 * 1024;
 
 export function runWasmBytesSync(wasmBytes, args = [], options = {}) {
-  const rt = createPionRuntime({ ...options, args });
+  const rt = createPionRuntime({ ...options, args, wasmBytes });
   const mod = new WebAssembly.Module(wasmBytes);
   const instance = new WebAssembly.Instance(mod, rt.imports);
   rt.bindExports(instance.exports);
@@ -2283,7 +3377,12 @@ export function runWasmBytesSync(wasmBytes, args = [], options = {}) {
   if (typeof mainFn !== "function") {
     throw new Error("Wasm module does not export main()");
   }
-  const rc = mainFn(args.length | 0, 0n);
+  let rc;
+  try {
+    rc = mainFn(args.length | 0, 0n);
+  } finally {
+    rt.flushProfile();
+  }
   return { exitCode: typeof rc === "number" ? rc : 0, runtime: rt, instance };
 }
 
@@ -2291,14 +3390,19 @@ export async function runWasmBytes(wasmBytes, args = [], options = {}) {
   if (IS_NODE_ENV && wasmBytes && wasmBytes.byteLength <= SYNC_INSTANTIATE_LIMIT) {
     return runWasmBytesSync(wasmBytes, args, options);
   }
-  const rt = createPionRuntime({ ...options, args });
+  const rt = createPionRuntime({ ...options, args, wasmBytes });
   const { instance } = await WebAssembly.instantiate(wasmBytes, rt.imports);
   rt.bindExports(instance.exports);
   const mainFn = instance.exports.main || instance.exports._start || instance.exports.pion_main;
   if (typeof mainFn !== "function") {
     throw new Error("Wasm module does not export main()");
   }
-  const rc = mainFn(args.length | 0, 0n);
+  let rc;
+  try {
+    rc = mainFn(args.length | 0, 0n);
+  } finally {
+    rt.flushProfile();
+  }
   return { exitCode: typeof rc === "number" ? rc : 0, runtime: rt, instance };
 }
 
@@ -2309,7 +3413,13 @@ export async function runWasmFile(wasmPath, args = [], options = {}) {
     return runWasmBytes(wasmBytes, args, { fs, ...options });
   }
   const crypto = options.crypto || (await import("node:crypto"));
-  return runWasmBytes(wasmBytes, args, { fs, crypto, ...options });
+  let inspector = options.inspector || null;
+  if (!inspector && IS_NODE_ENV && process.env && process.env.PION_PROF_CPU_OUT) {
+    try {
+      inspector = await import("node:inspector");
+    } catch {}
+  }
+  return runWasmBytes(wasmBytes, args, { fs, crypto, inspector, ...options });
 }
 
 // CLI Runner: `node runtime/pion_wasm_rt.mjs <app.wasm> [args...]`

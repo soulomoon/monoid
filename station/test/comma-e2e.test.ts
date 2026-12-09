@@ -143,9 +143,9 @@ test("a station in Comma: enrolled, online, a member admitted, a viewer read-onl
   const viewer = await viewerDevice.connect(addr, ALPN);
   assert.equal((await member(viewer, credential(viewerDevice.id(), "viewer"))).ok, true);
   assert.equal((await ask(viewer, "GET", "/admin/api/tools/access"))[0], 200);
-  assert.deepEqual(await ask(viewer, "POST", "/admin/api/sessions", { runtime: "claude" }), [403, { error: "read-only members cannot change this station" }]);
-  assert.deepEqual(await ask(viewer, "PUT", "/admin/api/tools/access", { access: "full" }), [403, { error: "read-only members cannot change this station" }]);
-  for (const path of ["views/end", "views/v1/end", "views/v1/watch"]) assert.deepEqual(await ask(viewer, "POST", `/admin/api/screens/desktop/${path}`, {}), [403, { error: "read-only members cannot change this station" }]);
+  assert.deepEqual(await ask(viewer, "POST", "/admin/api/sessions", { runtime: "claude" }), [403, { error: "read-only members cannot change this station", errorCode: { key: "station.refused.readOnly" } }]);
+  assert.deepEqual(await ask(viewer, "PUT", "/admin/api/tools/access", { access: "full" }), [403, { error: "read-only members cannot change this station", errorCode: { key: "station.refused.readOnly" } }]);
+  for (const path of ["views/end", "views/v1/end", "views/v1/watch"]) assert.deepEqual(await ask(viewer, "POST", `/admin/api/screens/desktop/${path}`, {}), [403, { error: "read-only members cannot change this station", errorCode: { key: "station.refused.readOnly" } }]);
   // The drive: a viewer lists and reads what is shared, and changes nothing of it; a member does.
   const shared = realpathSync(mkdtempSync(join(tmpdir(), "comma-drive-")));
   t.after(() => rmSync(shared, { recursive: true, force: true }));
@@ -154,9 +154,9 @@ test("a station in Comma: enrolled, online, a member admitted, a viewer read-onl
   const listed = await ask(viewer, "GET", `/admin/api/drive/list?root=${encodeURIComponent(shared)}&path=`);
   assert.deepEqual([listed[0], listed[1].entries.map((e: any) => e.name)], [200, ["a.txt"]]);
   for (const [path, body] of [["/admin/api/drive/mkdir", { root: shared, path: "made" }], ["/admin/api/drive/remove", { root: shared, path: "a.txt" }], ["/admin/api/drive/rename", { root: shared, from: "a.txt", to: "b.txt" }]] as const) {
-    assert.deepEqual(await ask(viewer, "POST", path, body), [403, { error: "read-only members cannot change this station" }], path);
+    assert.deepEqual(await ask(viewer, "POST", path, body), [403, { error: "read-only members cannot change this station", errorCode: { key: "station.refused.readOnly" } }], path);
   }
-  assert.deepEqual(await ask(viewer, "PUT", "/admin/api/drive/roots", { roots: [] }), [403, { error: "read-only members cannot change this station" }]);
+  assert.deepEqual(await ask(viewer, "PUT", "/admin/api/drive/roots", { roots: [] }), [403, { error: "read-only members cannot change this station", errorCode: { key: "station.refused.readOnly" } }]);
   assert.deepEqual(readFileSync(join(shared, "a.txt"), "utf8"), "hi");
   assert.equal((await ask(owner, "POST", "/admin/api/drive/mkdir", { root: shared, path: "made" }))[0], 200);
   // Nor through a preview's socket, whose page may send anything.

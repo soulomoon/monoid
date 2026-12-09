@@ -87,7 +87,7 @@ test("the memory kept level between two stations: edits, merges, a person's edit
     const now = readFileSync(join(a.data, "agent", "MEMORY.md"), "utf8");
     const stale = await adminCall(toA, "PUT", "/memory", { "content-type": "application/json" }, json({ path: "MEMORY.md", text: "# overwritten\n", baseHash: sha("# something else\n") }));
     assert.equal(stale.status, 409, stale.body);
-    assert.deepEqual(JSON.parse(stale.body), { error: "the file changed since it was read" });
+    assert.deepEqual(JSON.parse(stale.body), { error: "the file changed since it was read", errorCode: { key: "station.refused.memory.changed" } });
     const bad = await adminCall(toA, "PUT", "/memory", { "content-type": "application/json" }, json({ path: "skills/stillfail-chats/SKILL.md", text: "x" }));
     assert.equal(bad.status, 400, bad.body);
     const missing = await adminCall(toA, "PUT", "/memory", { "content-type": "application/json" }, json({ path: "skills/nope/SKILL.md", text: "x" }));

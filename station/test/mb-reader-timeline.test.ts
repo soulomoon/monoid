@@ -318,3 +318,67 @@ test("timeline enriches external chat_post and slack_api calls with entries.agen
     rmSync(data, { recursive: true, force: true });
   }
 });
+
+test("timeline unwraps agy 1.5.26+ MCP Tool chat_post in brief=1 and enriches agent_identity", { skip: binary === null ? "the reader is not built here" : false }, async () => {
+  const data = mkdtempSync(join(tmpdir(), "mb-reader-timeline-agy1526-"));
+  const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
+  writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [{ id: "own", home: "homes/own" }] }));
+  const key = "s-agy-feishu";
+  store.insertSession({ key, connect: "feishu-1", runtime: "agy", model: "gemini-4-neon", effort: "high", profile: "own", workspace: "/w/agy", token: key, createdAt: 1, lastActiveAt: 1, ws: null } as Parameters<Store["insertSession"]>[0]);
+  store.setRuntimeSessionId(key, "agy-1");
+  store.ranIn(key, "agy-1", "own");
+  const feishuThread = store.openThread("feishu:feishu-1", "oc_demo2", "om_root2", "Demo", "lin@example.com");
+  store.joinThread(feishuThread.id, key, "feishu-1");
+
+  const neonId = { model: "gemini-4-neon", effort: "high", runtime: "agy" };
+  const t1 = Date.parse("2026-12-08T05:10:00Z");
+  const longReply = `Feishu reply body ${"x".repeat(900)}`;
+  store.db.prepare(
+    "INSERT INTO entries (thread, n, kind, ts, author_kind, author, agent_identity, text, at) VALUES (?, 1, 'message', 'om_reply1', 'agent', ?, ?, ?, ?)",
+  ).run(feishuThread.id, key, JSON.stringify(neonId), longReply, t1 + 200);
+
+  const agyPath = join(data, "transcripts", "agy", "agy-1.jsonl");
+  put(agyPath, [
+    `${JSON.stringify({
+      type: "tool",
+      time: t1,
+      id: "call_1",
+      name: "MCP Tool chat_post",
+      status: "completed",
+      args: { ServerName: "stillfail", ToolName: "chat_post", Arguments: { to: "oc_demo2/om_root2", text: longReply } },
+      result: "Posted to oc_demo2/om_root2.",
+    })}\n`,
+    `${JSON.stringify({
+      type: "tool",
+      time: t1 + 1000,
+      id: "call_2",
+      name: "MCP Tool list_issues",
+      status: "completed",
+      args: { ServerName: "linear", ToolName: "list_issues", Arguments: { team: "ENG" } },
+      result: "[]",
+    })}\n`,
+  ].join(""));
+
+  const w = readersOf(data, null);
+  const p = readersOf(data, binary);
+  try {
+    for (const params of [{ before: "50", limit: "50" }, { before: "50", limit: "50", brief: "1" }]) {
+      const worker = JSON.parse(await w.read("timeline", { key, ...params }, "zh"));
+      const prog = JSON.parse(await p.read("timeline", { key, ...params }, "zh"));
+      assert.deepEqual(prog, worker, `agy 1.5.26 timeline parity ${JSON.stringify(params)}`);
+    }
+    const briefPage = JSON.parse(await p.read("timeline", { key, before: "50", limit: "50", brief: "1" }, "zh"));
+    const calls = briefPage.entries.filter((e: any) => e.kind === "tool_call");
+    assert.equal(calls[0]?.tool, "mcp__stillfail__chat_post");
+    assert.equal(calls[0]?.brief, undefined, "long chat_post is kept whole after unwrapping");
+    assert.deepEqual(JSON.parse(calls[0]?.text), { to: "oc_demo2/om_root2", text: longReply });
+    assert.deepEqual(calls[0]?.agentIdentity, neonId, "unwrapped Feishu post gets agentIdentity");
+    assert.equal(calls[1]?.tool, "mcp__linear__list_issues");
+    assert.deepEqual(JSON.parse(calls[1]?.text), { team: "ENG" });
+  } finally {
+    w.close();
+    p.close();
+    store.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});

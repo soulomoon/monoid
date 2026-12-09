@@ -2,6 +2,8 @@ import "base_codec"
 import "host_mesh"
 import "host_upkeep"
 import "sql_db"
+import "station_ops"
+import "station_store"
 
 let OPENER_MOVED_HOPS : Int = 4
 
@@ -50,44 +52,123 @@ fn local_opener_move(db : sql_db::Db, parent : String, home : String, workspace 
   match row { Some(r) => Ok(optional(text_column(r,"station"))); None => Ok(None) }
 }
 
-fn Remoting::tell_opener(self : Remoting, turn : String, child : String, state : String, words : String) -> Unit {
-  let cloud = self.cloud_state()
-  let home = field(cloud,"workspace")
+fn tell_opener_flow(
+  db : sql_db::Db,
+  home : String,
+  own : String,
+  link : String,
+  child : String,
+  state : String,
+  words : String,
+  on_local : (OpenerNotice, String) -> Unit,
+  on_remote : (OpenerNotice, String, Int) -> Unit,
+  on_not_told : (String) -> Unit,
+) -> Unit {
   let args = [base_codec::json_str(child),base_codec::json_str(home)]
-  let row = match self.db.first("SELECT o.parent,o.parent_station,o.led,COALESCE(s.ws,?2) ws,COALESCE(NULLIF(t.title,''),NULLIF(t.auto_title,''),NULLIF(s.title,''),s.key) title FROM opened_chats o JOIN sessions s ON s.key=o.child LEFT JOIN threads t ON t.home=s.key WHERE o.child_station='' AND o.child=?1 AND (o.led IS NULL OR o.led!=0) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key) ORDER BY t.id DESC LIMIT 1",args) {
+  let row = match db.first("SELECT o.parent,o.parent_station,o.led,COALESCE(s.ws,?2) ws,COALESCE(NULLIF(t.title,''),NULLIF(t.auto_title,''),NULLIF(s.title,''),s.key) title FROM opened_chats o JOIN sessions s ON s.key=o.child LEFT JOIN threads t ON t.home=s.key WHERE o.child_station='' AND o.child=?1 AND (o.led IS NULL OR o.led!=0) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key) ORDER BY t.id DESC LIMIT 1",args) {
     Ok(Some(r)) => r
     Ok(None) => return
-    Err(e) => { self.opener_not_told(turn,child,e.message); return }
+    Err(e) => { on_not_told(e.message); return }
   }
   let ws = text_column(row,"ws")
   let parent = text_column(row,"parent")
-  let notice = OpenerNotice::{child:child,parent:parent,workspace:ws,own:field(cloud,"station"),title:text_column(row,"title"),link:peer_chat_link(cloud,ws,child),state:state,words:words,led:sql_db::row_val(row,"led") is Num(n,_) && n==1.0}
+  let notice = OpenerNotice::{child:child,parent:parent,workspace:ws,own:own,title:text_column(row,"title"),link:link,state:state,words:words,led:sql_db::row_val(row,"led") is Num(n,_) && n==1.0}
   let station = text_column(row,"parent_station")
   if station != "" {
-    self.tell_opener_on(turn,notice,station,0)
+    on_remote(notice,station,0)
     return
   }
-  match local_opener_move(self.db,parent,home,ws) {
-    Ok(Some(moved)) => self.follow_opener(turn,notice,station,moved,0)
-    Ok(None) => self.tell_local_opener(turn,notice,home)
-    Err(e) => self.opener_not_told(turn,child,e.message)
+  match local_opener_move(db,parent,home,ws) {
+    Ok(Some(moved)) => step_follow_opener(db,notice,home,station,moved,0,on_local,on_remote,on_not_told)
+    Ok(None) => on_local(notice,home)
+    Err(e) => on_not_told(e.message)
   }
+}
+
+fn deliver_local_opener(
+  db : sql_db::Db,
+  note : OpenerNotice,
+  home : String,
+  on_notify : (String, String) -> Unit,
+  on_not_told : (String) -> Unit,
+) -> Unit {
+  let args = [base_codec::json_str(note.parent),base_codec::json_str(home),base_codec::json_str(note.workspace)]
+  match db.first("SELECT 1 FROM sessions s WHERE s.key=?1 AND COALESCE(s.ws,?2)=?3 AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key)",args) {
+    Ok(Some(_)) => ()
+    Ok(None) => { on_not_told("the opener is no longer in this workspace"); return }
+    Err(e) => { on_not_told(e.message); return }
+  }
+  let _ = db.run("UPDATE opened_chats SET state=?1 WHERE child_station='' AND child=?2",[base_codec::json_str(note.state),base_codec::json_str(note.child)])
+  on_notify(note.parent,opener_notice_text(note.title,note.link,note.state,note.words,note.led))
+}
+
+fn step_follow_opener(
+  db : sql_db::Db,
+  note : OpenerNotice,
+  home : String,
+  was : String,
+  moved : String,
+  hops : Int,
+  on_local : (OpenerNotice, String) -> Unit,
+  on_remote : (OpenerNotice, String, Int) -> Unit,
+  on_not_told : (String) -> Unit,
+) -> Unit {
+  let here = moved == note.own
+  // A slow answer cannot overwrite a newer change of leader.
+  let changed = match db.run("UPDATE opened_chats SET parent_station=?1 WHERE child_station='' AND child=?2 AND parent=?3 AND parent_station=?4 AND (led IS NULL OR led!=0)",[
+    base_codec::json_str(if here { "" } else { moved }),base_codec::json_str(note.child),base_codec::json_str(note.parent),base_codec::json_str(was),
+  ]) {
+    Ok(n) => n
+    Err(e) => { on_not_told(e.message); return }
+  }
+  if changed == 0 { return }
+  if here { on_local(note,home) }
+  else { on_remote(note,moved,hops) }
+}
+
+fn opener_remote_check(note : OpenerNotice, hops : Int) -> Option[String] {
+  if hops >= OPENER_MOVED_HOPS { return Some("the opener moved through more than four stations") }
+  if note.workspace == "" || note.workspace == "*" { return Some("workspace membership required") }
+  None
+}
+
+fn Remoting::tell_opener(self : Remoting, turn : String, child : String, state : String, words : String) -> Unit {
+  let cloud = self.cloud_state()
+  let home = field(cloud,"workspace")
+  let own = field(cloud,"station")
+  let ws_hint = match self.db.first("SELECT COALESCE(ws,?2) ws FROM sessions WHERE key=?1",[base_codec::json_str(child),base_codec::json_str(home)]) {
+    Ok(Some(r)) => text_column(r,"ws")
+    _ => home
+  }
+  tell_opener_flow(
+    self.db,
+    home,
+    own,
+    peer_chat_link(cloud,ws_hint,child),
+    child,
+    state,
+    words,
+    fn(n : OpenerNotice, h : String) -> Unit { self.tell_local_opener(turn,n,h) },
+    fn(n : OpenerNotice, st : String, hops : Int) -> Unit { self.tell_opener_on(turn,n,st,hops) },
+    fn(err : String) -> Unit { self.opener_not_told(turn,child,err) },
+  )
 }
 
 fn Remoting::tell_local_opener(self : Remoting, turn : String, note : OpenerNotice, home : String) -> Unit {
-  let args = [base_codec::json_str(note.parent),base_codec::json_str(home),base_codec::json_str(note.workspace)]
-  match self.db.first("SELECT 1 FROM sessions s WHERE s.key=?1 AND COALESCE(s.ws,?2)=?3 AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key)",args) {
-    Ok(Some(_)) => ()
-    Ok(None) => { self.opener_not_told(turn,note.child,"the opener is no longer in this workspace"); return }
-    Err(e) => { self.opener_not_told(turn,note.child,e.message); return }
-  }
-  let _ = self.db.run("UPDATE opened_chats SET state=?1 WHERE child_station='' AND child=?2",[base_codec::json_str(note.state),base_codec::json_str(note.child)])
-  self.notify(note.parent,opener_notice_text(note.title,note.link,note.state,note.words,note.led))
+  deliver_local_opener(
+    self.db,
+    note,
+    home,
+    fn(parent : String, text : String) -> Unit { self.notify(parent,text) },
+    fn(err : String) -> Unit { self.opener_not_told(turn,note.child,err) },
+  )
 }
 
 fn Remoting::tell_opener_on(self : Remoting, turn : String, note : OpenerNotice, station : String, hops : Int) -> Unit {
-  if hops >= OPENER_MOVED_HOPS { self.opener_not_told(turn,note.child,"the opener moved through more than four stations"); return }
-  if note.workspace == "" || note.workspace == "*" { self.opener_not_told(turn,note.child,"workspace membership required"); return }
+  match opener_remote_check(note,hops) {
+    Some(err) => { self.opener_not_told(turn,note.child,err); return }
+    None => ()
+  }
   let plane = match self.plane { Some(p) => p; None => { self.opener_not_told(turn,note.child,"this station is not on the mesh"); return } }
   let request = base_codec::json_obj([
     ("method",base_codec::json_str("session.notice")),("session",base_codec::json_str(note.child)),("to",base_codec::json_str(note.parent)),
@@ -106,23 +187,29 @@ fn Remoting::tell_opener_on(self : Remoting, turn : String, note : OpenerNotice,
 }
 
 fn Remoting::follow_opener(self : Remoting, turn : String, note : OpenerNotice, was : String, moved : String, hops : Int) -> Unit {
-  let here = moved == note.own
-  // A slow answer cannot overwrite a newer change of leader.
-  let changed = match self.db.run("UPDATE opened_chats SET parent_station=?1 WHERE child_station='' AND child=?2 AND parent=?3 AND parent_station=?4 AND (led IS NULL OR led!=0)",[
-    base_codec::json_str(if here { "" } else { moved }),base_codec::json_str(note.child),base_codec::json_str(note.parent),base_codec::json_str(was),
-  ]) {
-    Ok(n) => n
-    Err(e) => { self.opener_not_told(turn,note.child,e.message); return }
-  }
-  if changed == 0 { return }
-  if here { self.tell_local_opener(turn,note,field(self.cloud_state(),"workspace")) }
-  else { self.tell_opener_on(turn,note,moved,hops) }
+  step_follow_opener(
+    self.db,
+    note,
+    field(self.cloud_state(),"workspace"),
+    was,
+    moved,
+    hops,
+    fn(n : OpenerNotice, h : String) -> Unit { self.tell_local_opener(turn,n,h) },
+    fn(n : OpenerNotice, st : String, hs : Int) -> Unit { self.tell_opener_on(turn,n,st,hs) },
+    fn(err : String) -> Unit { self.opener_not_told(turn,note.child,err) },
+  )
+}
+
+fn opener_not_told_payload(words : host_upkeep::Words, error : String) -> (String, station_store::EntryNotice) {
+  let text = words.tr("station.session.openerNotTold",[("error",error)])
+  let code = station_ops::notice_code("station.session.openerNotTold", args=[("error", station_ops::notice_reason_of(error, None))])
+  (text, station_store::EntryNotice::coded(code))
 }
 
 fn Remoting::opener_not_told(self : Remoting, turn : String, child : String, error : String) -> Unit {
-  io_eprintln(self.w,"the opener of "+child+" was not told: "+error)
-  let text = host_upkeep::config_lang(self.w,self.data).tr("station.session.openerNotTold",[("error",error)])
-  let _ = turn_notice(self.w,self.db,child,turn,text,bind_retry=false)
+  io_eprintln(self.world(),"the opener of "+child+" was not told: "+error)
+  let (text, notice) = opener_not_told_payload(host_upkeep::config_lang(self.world(),self.data), error)
+  let _ = turn_notice(self.world(),self.db,child,turn,text,bind_retry=false,notice=Some(notice))
 }
 
 fn chat_named(surface : String, title : String, link : Option[String]) -> String {

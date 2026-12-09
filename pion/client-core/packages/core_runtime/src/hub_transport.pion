@@ -1,6 +1,5 @@
 import "base_codec"
 import "effect"
-import "mesh"
 import "protocol"
 import "sync"
 
@@ -10,7 +9,7 @@ fn hub_client_pool(sess : RuntimeSession) -> sync::HubClientPool {
     None => {
       let account = sess.core.db_account_sub.unwrap_or("")
       let pool = sync::HubClientPool::new(sess.sh, fn(
-        hash : String, link_current : () -> Bool, k : (effect::Exit[base_codec::Json]) -> Unit,
+        hash : String, link_current : () -> Bool, on_abort : (() -> Unit) -> Unit, k : (effect::Exit[base_codec::Json]) -> Unit,
       ) -> Unit {
         let gen = sess.session_gen
         let current = fn() -> Bool {
@@ -19,7 +18,7 @@ fn hub_client_pool(sess : RuntimeSession) -> sync::HubClientPool {
         let (origin, _, auth) = match runtime_cloud_auth(sess, account, fence=Some(current)) {
           Some(values) => values
           None => {
-            k(effect::Exit::Failed(effect::EffectError::Custom("hub_unavailable")))
+            k(effect::Exit::Failed(effect::EffectError::Custom(sync::HUB_TOKEN_REFUSED)))
             return
           }
         }
@@ -31,22 +30,32 @@ fn hub_client_pool(sess : RuntimeSession) -> sync::HubClientPool {
             } else {
               match result {
                 Ok(reply) if reply.status == 200 => k(effect::Exit::Succeeded(reply.body))
+                Ok(reply) if reply.status == 401 || reply.status == 403 || reply.status == 404 =>
+                k(effect::Exit::Failed(effect::EffectError::Custom(sync::HUB_TOKEN_REFUSED)))
+                Err(err) if err.code == "signed_out" || err.code == "unauthorized" || err.code == "forbidden" || err.code == "not_found" =>
+                k(effect::Exit::Failed(effect::EffectError::Custom(sync::HUB_TOKEN_REFUSED)))
                 _ => k(effect::Exit::Failed(effect::EffectError::Custom("hub_unavailable")))
               }
             }
-          }, may_send=current)
+          }, may_send=current, timeout_ms=Some(sync::HUB_TOKEN_MS.to_int64()), on_abort=Some(on_abort))
       })
       pool.set_connector_changed(fn(ws : String, available : Bool) -> Unit {
         if !sess.stopped && sess.core.db_account_sub == Some(account) {
           sess.core.hub_connector_changed(ws, available)
         }
       })
-      pool.configure(sess.core.hub_routes())
+      pool.configure(linked_hub_routes(sess))
       sess.hub_pool = Some(pool)
+      sess.core.local_outbox.station_sleeping = fn(st : String) -> Bool {
+        let parts = st.split("/")
+        parts.length() == 2 && pool.station_sleeping(parts[0], parts[1])
+      }
       sess.core.set_hub_connector_pool(Some(pool), fn() -> Unit {
         if !sess.stopped {
           emit_topic_refresh(sess, "connects")
           emit_topic_refresh(sess, "connect")
+          emit_topic_refresh(sess, "hub")
+          emit_topic_refresh(sess, "hubNet")
         }
       })
       pool
@@ -54,29 +63,65 @@ fn hub_client_pool(sess : RuntimeSession) -> sync::HubClientPool {
   }
 }
 
-fn clear_hub_pool(sess : RuntimeSession) -> Unit {
+fn take_hub_pool(sess : RuntimeSession) -> Option[sync::HubClientPool] {
   let pool = sess.hub_pool
   sess.hub_pool = None
+  sess.core.local_outbox.station_sleeping = fn(_ : String) -> Bool { false }
   sess.core.set_hub_connector_pool(None, fn() {})
-  match pool {
-    Some(value) => value.close()
-    None => ()
+  if pool is Some(value) {
+    value.set_connector_changed(fn(_ : String, _ : Bool) -> Unit {})
   }
+  pool
 }
 
-fn reconcile_hub_routes(sess : RuntimeSession) -> Unit {
+fn clear_hub_pool(sess : RuntimeSession) -> Unit {
+  if take_hub_pool(sess) is Some(pool) { pool.close() }
+}
+
+fn linked_hub_routes(sess : RuntimeSession, owners : Option[Map[String, String]] = None) -> Map[String, String] {
+  let all_routes = sess.core.hub_routes()
+  let linked = sess.core.linked_workspaces()
+  // (a workspace's Hub sockets are its owner's alone among the accounts signed in here, and only for linked workspaces)
+  let owned : Option[Map[String, Bool]] = if slots_multi(sess) {
+    Some(slot_owned_workspaces(sess, owners=owners))
+  } else {
+    None
+  }
+  let routes : Map[String, String] = Map::new()
+  for ws in all_routes.keys() {
+    if !linked.contains(ws) {
+      continue
+    }
+    match owned {
+      Some(mine) if !mine.contains(ws) => continue
+      _ => ()
+    }
+    routes.set(ws, all_routes.get(ws).unwrap_or(""))
+  }
+  routes
+}
+
+fn reconcile_hub_routes(sess : RuntimeSession, owners : Option[Map[String, String]] = None) -> Unit {
   // Every Hub socket needs a cloud grant. A runtime without a cloud origin serves its cached views alone.
   if sess.cloud.is_none() && sess.origin == "" {
     return
   }
-  let routes = sess.core.hub_routes()
+  let routes = linked_hub_routes(sess, owners=owners)
   if routes.length() == 0 && sess.hub_pool.is_none() {
     return
   }
   let pool = hub_client_pool(sess)
   pool.configure(routes)
+  sess.core.hub_routes_moved()
   for ws in routes.keys() {
-    pool.probe_connectors(ws)
+    pool.probe_connectors(ws, auth_gen=sess.core.auth.workspace_auth_gen(ws))
+  }
+}
+
+fn refresh_hub_workspace(sess : RuntimeSession, ws : String) -> Unit {
+  reconcile_hub_routes(sess)
+  if sess.hub_pool is Some(pool) {
+    sess.core.hub_connector_changed(ws, pool.connectors_available(ws))
   }
 }
 
@@ -96,18 +141,16 @@ fn wrap_hub_station(
     && sess.core.hub_workspace_allowed(workspace)
   }
   sync::HubWrappedStation::new(hub_client_pool(sess), workspace, station, eligible, fn(fresh : Bool, k : (effect::Exit[String]) -> Unit) -> Unit {
-    // Use the account's device credential for the same endpoint identity as iroh.
+    // The account's device credential for the same identity as iroh, read of the device's base key alone: a Hub
+    // route never brings the mesh up (no endpoint bound, no relay dialled).
     let gen = sess.session_gen
-    sm.get_k(fn(ex : effect::Exit[mesh::Mesh]) -> Unit {
+    sm.identity_k(fn(ex : effect::Exit[sync::StationIdentity]) -> Unit {
       if !eligible() || sess.session_gen != gen {
         k(effect::Exit::Interrupted)
         return
       }
       match ex {
-        effect::Exit::Succeeded(m) => {
-          let device = m.device_id()
-          get_cred(device, fresh, sync::endpoint_claim(m, workspace, device), k)
-        }
+        effect::Exit::Succeeded(id) => get_cred(id.device_id, fresh, sync::identity_claim(id, workspace), k)
         effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
         effect::Exit::Interrupted => k(effect::Exit::Interrupted)
       }
@@ -116,5 +159,16 @@ fn wrap_hub_station(
   mesh_way=Some(fn() -> Option[(Option[String], Option[String])] { ctrl.way() }),
   mesh_net=Some(fn() -> Option[base_codec::Json] { ctrl.net() }),
   mesh_warm_k=Some(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.warm_p2p_k(k) }),
-  mesh_measure_k=Some(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.measure_k(k) }))
+  mesh_measure_k=Some(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.measure_k(k) }),
+  mesh_on_demand=Some(fn(on : Bool) -> Unit { ctrl.set_on_demand(on) }),
+  mesh_standby=Some(fn() -> Bool { ctrl.standby() }),
+  mesh_hold_k=Some(fn(reason : String, body : ((effect::Exit[Unit]) -> Unit) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctrl.with_hold_k(reason, body, k)
+  }),
+  mesh_wrote_k=Some(fn(method_name : String, path : String, headers : Array[(String, String)], body : Bytes, wrote : (Int) -> Unit, k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+    ctrl.request_wrote_k(method_name, path, headers, body, wrote, k)
+  }),
+  trace_fence=fn(headers) { ctrl.trace_fence(headers) },
+  on_path=Some(fn(headers, path) { sess.core.note_request_path(headers, path) }),
+  lang=fn() -> String { sess.core.lang })
 }

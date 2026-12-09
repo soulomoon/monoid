@@ -60,6 +60,7 @@ final class AdbCore {
     private static final class Topic {
         final Follow follow;
         Object value;
+        boolean hasValue;
 
         Topic(Follow follow) {
             this.follow = follow;
@@ -84,12 +85,22 @@ final class AdbCore {
 
     /** `topic` followed until `unfollow` with the id this gives. */
     static long follow(String topic, Follow follow) {
+        try {
+            return follow(new JSONObject().put("topic", topic), follow);
+        } catch (Throwable e) {
+            Host.log("adb core: " + e);
+            return -1;
+        }
+    }
+
+    /** Parameterized `subscribe` query (e.g. `{topic, station, session}`) followed until `unfollow`. */
+    static long follow(JSONObject subscribe, Follow follow) {
         long id = next.getAndIncrement();
         topics.put(id, new Topic(follow));
         try {
             JSONObject m = new JSONObject();
             m.put("id", id);
-            m.put("subscribe", new JSONObject().put("topic", topic));
+            m.put("subscribe", subscribe);
             sent(m.toString());
         } catch (Throwable e) {
             topics.remove(id);
@@ -202,11 +213,14 @@ final class AdbCore {
         if (t == null) return;
         if (m.has("value")) {
             t.value = m.opt("value");
+            t.hasValue = true;
         } else if (m.has("delta")) {
+            if (!t.hasValue) return;
             JSONArray ops = m.optJSONArray("delta");
             if (ops != null) for (int i = 0; i < ops.length(); i++) t.value = apply(t.value, ops.optJSONObject(i));
         } else if (m.has("error")) {
             t.value = null;
+            t.hasValue = false;
         } else {
             return;
         }
@@ -246,14 +260,22 @@ final class AdbCore {
         try {
             if (op.has("set")) {
                 if (at instanceof JSONObject) ((JSONObject) at).put(String.valueOf(last), op.opt("set"));
-                else if (at instanceof JSONArray) ((JSONArray) at).put(((Number) last).intValue(), op.opt("set"));
+                else if (at instanceof JSONArray && last instanceof Number) {
+                    int idx = ((Number) last).intValue();
+                    JSONArray a = (JSONArray) at;
+                    if (idx >= 0 && idx < a.length()) a.put(idx, op.opt("set"));
+                }
             } else if (op.has("append")) {
                 Object arr = step(at, last);
                 JSONArray more = op.optJSONArray("append");
                 if (arr instanceof JSONArray) for (int i = 0; more != null && i < more.length(); i++) ((JSONArray) arr).put(more.opt(i));
             } else if (op.has("remove")) {
                 if (at instanceof JSONObject) ((JSONObject) at).remove(String.valueOf(last));
-                else if (at instanceof JSONArray) ((JSONArray) at).remove(((Number) last).intValue());
+                else if (at instanceof JSONArray && last instanceof Number) {
+                    int idx = ((Number) last).intValue();
+                    JSONArray a = (JSONArray) at;
+                    if (idx >= 0 && idx < a.length()) a.remove(idx);
+                }
             }
         } catch (Exception e) {
             Host.log("adb core: a delta not applied: " + e);

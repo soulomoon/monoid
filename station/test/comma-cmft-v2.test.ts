@@ -1442,3 +1442,121 @@ test("CmftConnectRuntime.hostIsolated: an mcp_only session is host-isolated and 
     await r.close();
   }
 });
+
+test("CmftConnectRuntime: handover hydrates pending-delivery session_mcp, resolves async tools/list, and reopens stale actor when failed MCP recovers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cmft-handover-mcp-"));
+  const store = Store.open(join(dir, "stillfail.db"));
+  const restarted: string[] = [];
+  let connectCount = 0;
+  let shouldFail = false;
+  let connectDelayMs = 30;
+  const fakeHub: any = {
+    config: () => ({
+      connects: [{ id: "comma-h1", kind: "comma", enabled: true, bind: { runtime: "claude", model: "claude-opus-5-5", profiles: ["A"] } }],
+      profiles: [acct("A", true, ["claude-opus-5-5"])],
+    }),
+    workspaces: () => ["ws-h1"],
+    projectsOn: () => [],
+    deliver: () => {},
+    unarchiveSession: () => {},
+    notifySessionChanged: async (key: string, restart = true) => {
+      if (restart) restarted.push(key);
+    },
+    live: { addHeldListener: () => () => {} },
+  };
+  const makeClient = (_name: string, _cfg: any) => ({
+    connect: async () => {
+      connectCount += 1;
+      if (connectDelayMs > 0) await new Promise((r) => setTimeout(r, connectDelayMs)); // timer: simulate slow MCP handshake in test
+      if (shouldFail) throw new Error("upstream 503");
+      return [{ name: "cft_tool_call", description: "Invoke CFT operation", inputSchema: { type: "object" } }];
+    },
+    listTools: async () => [{ name: "cft_tool_call", description: "Invoke CFT operation", inputSchema: { type: "object" } }],
+    callTool: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+    updateHeaders: () => {},
+    close: async () => {},
+  });
+
+  const makeRt = () =>
+    new CmftConnectRuntime({
+      hub: fakeHub,
+      store,
+      dataDir: dir,
+      sendNotification: () => true,
+      connectServerUrl: (id) => (id === "comma-h1" ? "https://comma.example" : null),
+      makeClient,
+    });
+
+  // 1. Initial dispatch persists session_mcp_json and leaves a pending delivery with running=0.
+  const rt1 = makeRt();
+  try {
+    const res = await rt1.dispatch("comma-h1", "https://comma.example", "ws-h1", {
+      id: "cft_h1_1",
+      thread_key: "cmft:router:proj-h1",
+      text: "hello",
+      outbound_mode: "mcp_only",
+      context_rev: 1,
+      system_instructions: "You are Router.",
+      session_mcp: {
+        cft: { type: "http", url: "https://comma.example/v1/comma/stations/mcp", auth: "bearer", token: "tok-1" },
+      },
+    });
+    const chatKey = res.chat_key;
+    assert.equal(store.getSession(chatKey)?.running, false);
+    await rt1.close();
+
+    // 2. Simulate station handover: fresh runtime starts while session has running=0 and a pending delivery.
+    // Immediate resolveSessionToolsFor (tools/list) must await the in-flight handshake and return cft__cft_tool_call.
+    const countBefore = connectCount;
+    const rt2 = makeRt();
+    try {
+      rt2.start();
+      const snap = await rt2.resolveSessionToolsFor(chatKey);
+      assert.ok(connectCount > countBefore, "handover hydrated session_mcp for pending delivery");
+      assert.ok(snap.tools.some((t) => t.name === "cft__cft_tool_call"), "first tools/list after handover includes cft__* tools");
+      assert.equal(restarted.length, 0, "happy-path hydration does not spuriously reopen actor");
+    } finally {
+      await rt2.close();
+    }
+
+    // 3. Simulate station restart where initial handshake fails -> tools/list sees 0 tools -> next dispatch (even omitting session_mcp) retries and reopens stale actor.
+    shouldFail = true;
+    connectDelayMs = 5;
+    const rt3 = makeRt();
+    try {
+      const emptySnap = await rt3.resolveSessionToolsFor(chatKey);
+      assert.equal(emptySnap.tools.length, 0, "failed handshake fails open with 0 session tools");
+      assert.equal(restarted.length, 0);
+
+      // Upstream recovers; next dispatch omits session_mcp (null) and must still retry the failed server and reopen the stale actor.
+      shouldFail = false;
+      await rt3.dispatch("comma-h1", "https://comma.example", "ws-h1", {
+        id: "cft_h1_2",
+        thread_key: "cmft:router:proj-h1",
+        text: "still there?",
+        outbound_mode: "mcp_only",
+        context_rev: 1,
+        system_instructions: "You are Router.",
+      });
+      assert.deepEqual(restarted, [chatKey], "recovering from empty tools/list reopens stale actor once");
+      const recoveredSnap = await rt3.resolveSessionToolsFor(chatKey);
+      assert.ok(recoveredSnap.tools.some((t) => t.name === "cft__cft_tool_call"), "recovered session serves cft__* tools");
+
+      // Follow-up dispatch with already-healthy server must not spuriously reopen again.
+      await rt3.dispatch("comma-h1", "https://comma.example", "ws-h1", {
+        id: "cft_h1_3",
+        thread_key: "cmft:router:proj-h1",
+        text: "ping",
+        outbound_mode: "mcp_only",
+        context_rev: 1,
+        system_instructions: "You are Router.",
+      });
+      assert.deepEqual(restarted, [chatKey], "healthy follow-up dispatch does not reopen again");
+    } finally {
+      await rt3.close();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

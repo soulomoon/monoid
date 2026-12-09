@@ -1,0 +1,576 @@
+import "base_codec"
+import "builders_legacy"
+import "host_http"
+import "host_runtime"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+// Independent regression parity tests for Track Parity-Memory-ProgramWatch-ProcessWatch:
+// 1. MemoryProgram::ask non-string error handling & malformed frame isolation (memory-builder.test.ts:166)
+// 2. memory_watch bounded exponential backoff retry on ENOSPC & clean cancel (memory-follow.test.ts:126)
+// 3. process_watch SIGSTOP restart recovery (memory-watch.test.ts:687), kernel OOM attribution
+//    (memory-watch.test.ts:745,753,786), and bounded runner_name_sessions production wiring
+//    (memory-runners-bounded.test.ts).
+
+fn mpwp_insert_session(db : sql_db::Db, key : String, token : String, last_active : Int64, archived : Option[Int64]) -> Unit {
+  let arch_j = match archived { Some(a) => base_codec::json_int64(a); None => base_codec::json_null() }
+  match db.run(
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at) VALUES(?1, 'connected', 'thread', 'claude', 'default', '.', ?2, 0, ?3, ?4)",
+    [base_codec::json_str(key), base_codec::json_str(token), base_codec::json_int64(last_active), arch_j],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert session failed: " + e.message)
+  }
+}
+
+test "memory_program: non-string error fields reject as malformed error while keeping worker usable" {
+  // 1. Direct answer classification across all JSON value kinds.
+  let parse = fn(s : String) -> base_codec::Json {
+    match base_codec::json_parse(s) { Ok(j) => j; Err(e) => panic("parse: " + e) }
+  }
+  match memory_program_answer(parse("{\"id\":1,\"ok\":true}")) {
+    Ok(v) => debug_assert(base_codec::json_get(v, "ok") is Some(Bool(true)), "missing error succeeds")
+    Err(e) => panic("expected Ok, got Err: " + e)
+  }
+  match memory_program_answer(parse("{\"id\":1,\"error\":\"disk full\"}")) {
+    Err(e) => debug_assert(e == "disk full", "string error preserves message")
+    Ok(_) => panic("string error must fail")
+  }
+  for bad in [
+    "{\"id\":1,\"error\":12345}",
+    "{\"id\":1,\"error\":true}",
+    "{\"id\":1,\"error\":{\"code\":7}}",
+    "{\"id\":1,\"error\":[1,2]}",
+    "{\"id\":1,\"error\":null}",
+  ] {
+    match memory_program_answer(parse(bad)) {
+      Err(e) => debug_assert(e.contains("malformed error"), "non-string error must report malformed error: " + e)
+      Ok(_) => panic("non-string error must not succeed: " + bad)
+    }
+  }
+
+  // 2. Production stdio line-framing path (`memory_program_take_reply`): isolates malformed JSON,
+  //    non-object frames, unmatched ids, rejects non-string error, and leaves subsequent frames intact.
+  let stream = (
+    "not-json\n" +
+    "null\n" +
+    "[1,2]\n" +
+    "{\"id\":null,\"ok\":false}\n" +
+    "{\"id\":99999,\"ok\":false}\n" +
+    "{\"id\":1,\"ok\":true}\n" +
+    "{\"id\":2,\"error\":12345}\n" +
+    "{\"id\":3,\"tags\":[\"ok\"]}\n"
+  ).to_bytes()
+  let (rest1, r1) = memory_program_take_reply(stream, 1)
+  match r1 {
+    Some(Ok(v)) => debug_assert(base_codec::json_get(v, "ok") is Some(Bool(true)), "isolated malformed frames before id=1")
+    _ => panic("expected Ok for id=1")
+  }
+  let (rest2, r2) = memory_program_take_reply(rest1, 2)
+  match r2 {
+    Some(Err(e)) => debug_assert(e.contains("malformed error"), "id=2 numeric error rejected: " + e)
+    _ => panic("expected malformed error Err for id=2")
+  }
+  let (rest3, r3) = memory_program_take_reply(rest2, 3)
+  match r3 {
+    Some(Ok(v)) => debug_assert(base_codec::json_stringify(v).contains("\"ok\""), "subsequent id=3 succeeds after malformed error")
+    _ => panic("expected Ok for id=3")
+  }
+  debug_assert(rest3.length() == 0, "all complete frames consumed")
+}
+
+test "memory_watch: ENOSPC triggers bounded exponential backoff, preserves watches, and cancels cleanly" {
+  // 1. FollowBackoff doubles from 5000 ms to 600000 ms cap and resets on recovery.
+  let b = FollowBackoff::new()
+  debug_assert(!b.pending() && b.timeout_ms(0L) == -1 && !b.is_due(0L), "initial backoff inactive")
+  let expected : Array[Int64] = [5000L, 10000L, 20000L, 40000L, 80000L, 160000L, 320000L, 600000L, 600000L]
+  let mut now = 1000L
+  for exp in expected {
+    let wait = b.on_fail(now)
+    debug_assert(wait == exp, "backoff step expected " + exp.to_string() + ", got " + wait.to_string())
+    debug_assert(b.pending() && !b.is_due(now + exp - 1L) && b.is_due(now + exp), "due boundary exact")
+    debug_assert(b.timeout_ms(now) == exp.to_int(), "timeout_ms matches remaining wait")
+    now = now + exp
+  }
+  b.on_ok()
+  debug_assert(!b.pending() && b.timeout_ms(now) == -1, "on_ok clears backoff")
+  debug_assert(b.on_fail(now) == 5000L, "fresh failure after recovery restarts at 5000 ms")
+
+  // 2. refollow_dirs stops on watch failure (ENOSPC), keeps existing watches, and recovers once slots free.
+  let (parent, root) = cp3_tmp_dir("mem-watch-enospc")
+  debug_assert(station_sys::mkdir_p(root + "/skills/alpha"), "mkdir alpha")
+  debug_assert(station_sys::mkdir_p(root + "/skills/beta"), "mkdir beta")
+  let watched : Map[String, Int] = Map::new()
+  let identity : Map[String, String] = Map::new()
+  let mut limit = 2
+  let mut opened = 0
+  let mut next_fd = 100
+  let closed_fds : Array[Int] = []
+  let ok1 = refollow_dirs(
+    root,
+    watched,
+    identity,
+    fn(_path : String) -> Int {
+      if opened >= limit { return -1 }
+      opened = opened + 1
+      next_fd = next_fd + 1
+      next_fd
+    },
+    fn(_fd : Int, _rel : String) -> Bool { true },
+    fn(_fd : Int) -> Unit { () },
+    fn(fd : Int) -> Unit { closed_fds.push(fd) },
+  )
+  debug_assert(!ok1.ok && !ok1.over, "watch failure under ENOSPC returns ok=false to arm backoff")
+  debug_assert(watched.length() == 2, "existing 2 watches preserved on partial failure")
+  debug_assert(closed_fds.length() == 0, "no existing watch dropped when scan cut short")
+
+  // Once ENOSPC clears, retry watches all remaining directories cleanly.
+  limit = 10
+  let ok2 = refollow_dirs(
+    root,
+    watched,
+    identity,
+    fn(_path : String) -> Int {
+      opened = opened + 1
+      next_fd = next_fd + 1
+      next_fd
+    },
+    fn(_fd : Int, _rel : String) -> Bool { true },
+    fn(_fd : Int) -> Unit { () },
+    fn(fd : Int) -> Unit { closed_fds.push(fd) },
+  )
+  debug_assert(ok2.ok && !ok2.over, "recovery refollow succeeds")
+  debug_assert(watched.length() == 4, "all 4 dirs (root, skills, alpha, beta) watched")
+
+  // Removing a directory cleanly prunes its watch.
+  let _ = remove_tree_under_root(parent, root + "/skills/beta")
+  let ok3 = refollow_dirs(
+    root,
+    watched,
+    identity,
+    fn(_path : String) -> Int { next_fd = next_fd + 1; next_fd },
+    fn(_fd : Int, _rel : String) -> Bool { true },
+    fn(_fd : Int) -> Unit { () },
+    fn(fd : Int) -> Unit { closed_fds.push(fd) },
+  )
+  debug_assert(ok3.ok && !ok3.over && watched.length() == 3 && closed_fds.length() == 1, "removed dir unwatched cleanly")
+
+  // 3. CancelToken state transitions cleanly for watch shutdown.
+  let stop = host_runtime::CancelToken::new()
+  debug_assert(!host_runtime::cancelled(stop), "token initially active")
+  host_runtime::cancel(stop)
+  debug_assert(host_runtime::cancelled(stop), "token cancelled cleanly")
+  let _ = remove_tree_under_root(parent, root)
+}
+
+test "process_watch: SIGSTOP restart recovery runs immediately on startup via drive_process_watch without page asks" {
+  let (parent, root) = cp3_tmp_dir("pw-paused")
+  let file = root + "/paused-commands.json"
+
+  // 1. Valid PID filtering & immediate startup execution in drive_process_watch (no h.want() page ask needed).
+  debug_assert(station_sys::write_file_atomic(file, "[777, 1, 0, -4, 3.5, \"x\", 888]".to_bytes()), "write paused file")
+  let events : Array[String] = []
+  let h = ProcessWatchHandle::new(4)
+  h.stop()
+  let lp = WatchLoop::new()
+  drive_process_watch(
+    h,
+    lp,
+    fn() -> Int64 { 1000L },
+    fn() -> Unit { events.push("look") },
+    on_start=fn() -> Unit {
+      match resume_paused_before(file, fn(pid : Int, sig : Int) -> Unit {
+        events.push(sig.to_string() + ":" + pid.to_string())
+      }) {
+        Ok(_) => events.push("resumed")
+        Err(_) => events.push("err")
+      }
+    },
+  )
+  debug_assert(events.length() == 3, "expected 3 startup events without any page look, got " + events.length().to_string())
+  debug_assert(events[0] == SIG_CONT.to_string() + ":777", "SIGCONT 777 on startup")
+  debug_assert(events[1] == SIG_CONT.to_string() + ":888", "SIGCONT 888 on startup, skipping 1/0/-4/3.5/x")
+  debug_assert(events[2] == "resumed", "resumed immediately on start")
+  debug_assert(station_sys::read_file_strict(file).is_err(), "paused-commands.json removed immediately on startup")
+
+  // 2. Corrupt paused-commands.json returns Err, still unlinks file, and watch startup continues cleanly.
+  debug_assert(station_sys::write_file_atomic(file, "{corrupt".to_bytes()), "write corrupt paused")
+  let h2 = ProcessWatchHandle::new(4)
+  h2.stop()
+  let mut saw_err = false
+  let mut sampled = 0
+  drive_process_watch(
+    h2,
+    WatchLoop::new(),
+    fn() -> Int64 { 1000L },
+    fn() -> Unit { () },
+    on_start=fn() -> Unit {
+      match resume_paused_before(file, fn(_pid : Int, _sig : Int) -> Unit { () }) {
+        Ok(_) => ()
+        Err(_) => saw_err = true
+      }
+    },
+    oom_sample=Some(fn() -> Unit { sampled = sampled + 1 }),
+  )
+  debug_assert(saw_err && sampled == 1, "corrupt paused file does not block startup OOM sample")
+  debug_assert(station_sys::read_file_strict(file).is_err(), "corrupt paused file still unlinked")
+  let _ = remove_tree_under_root(parent, root)
+}
+
+test "process_watch: kernel OOM kmsg parsing, freshness gate, remote job routing, and end-to-end ProcessWatchHandle wiring" {
+  // 1. kmsg_kill parsing (memory-watch.test.ts:745).
+  match kmsg_kill("3,8812,52194958134,-;Out of memory: Killed process 1190811 (chromium) total-vm:1518404136kB, anon-rss:122600kB") {
+    Some(k) => debug_assert(k.usec == 52194958134L && k.pid == 1190811 && k.name == "chromium", "standard OOM kill parsed")
+    None => panic("expected OOM kill")
+  }
+  match kmsg_kill("3,9001,77000000,-;Memory cgroup out of memory: Killed process 42 (cargo build) total-vm:10kB") {
+    Some(k) => debug_assert(k.usec == 77000000L && k.pid == 42 && k.name == "cargo build", "cgroup OOM kill with space in name parsed")
+    None => panic("expected cgroup OOM kill")
+  }
+  debug_assert(kmsg_kill("6,8813,52194958200,-;oom-kill:constraint=CONSTRAINT_NONE,task=chromium,pid=1190811").is_none(), "oom-kill summary ignored")
+  debug_assert(kmsg_kill("6,1,1,-;Linux version 6.12").is_none(), "unrelated kmsg ignored")
+
+  // 2. End-to-end wiring via ProcessWatchHandle + drive_process_watch (background oom_sample -> push_oom_kill -> chores -> next_oom_notice).
+  let (parent, root) = cp3_tmp_dir("pw-oom-e2e")
+  let st = match station_store::Store::open(root + "/stillfail.db") { Ok(s) => s; Err(e) => panic("open db: " + e.message) }
+  let db = st.db
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, log, state, pgid, port, started_at) VALUES('job_1', 's1', 'build', 'cargo', '.', 'tok-job-1', '/tmp/j1.log', 'running', 30, NULL, 1000)", [])?
+    let _ = t.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, log, state, pgid, port, started_at) VALUES('svc_2', 'remote:ws:st:s9', 'web', 'node', '.', 'tok-svc-2', '/tmp/j2.log', 'running', 40, 8080, 1000)", [])?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed jobs: " + e.message)
+  }
+  // Verify load_running_jobs populates exact Job and Service (with port) labels.
+  let (loaded_jobs, jobs_info) = match load_running_jobs(db) {
+    Ok(v) => v
+    Err(e) => panic("load_running_jobs: " + e.message)
+  }
+  debug_assert(loaded_jobs.length() == 2, "2 running jobs loaded")
+  debug_assert(jobs_info.get(30) == Some(("job_1", "Job \"build\" (job_1)")), "Job label exact")
+  debug_assert(jobs_info.get(40) == Some(("svc_2", "Service \"web\" (svc_2, port 8080)")), "Service label with port exact")
+
+  let table1 = [
+    WatchedProc::{ pid: 20, ppid: 1, pgid: 20, bytes: 1024L, command: "stillfail-runner" },
+    WatchedProc::{ pid: 21, ppid: 20, pgid: 20, bytes: 500000L, command: "claude" },
+    WatchedProc::{ pid: 22, ppid: 21, pgid: 22, bytes: 100000L, command: "/bin/sh" },
+    WatchedProc::{ pid: 23, ppid: 22, pgid: 22, bytes: 4000000L, command: "/usr/lib/chromium/chromium" },
+    WatchedProc::{ pid: 30, ppid: 1, pgid: 30, bytes: 100000L, command: "sh" },
+    WatchedProc::{ pid: 31, ppid: 30, pgid: 30, bytes: 2000000L, command: "cargo" },
+    WatchedProc::{ pid: 40, ppid: 1, pgid: 40, bytes: 100000L, command: "node" },
+    WatchedProc::{ pid: 88, ppid: 1, pgid: 88, bytes: 500000L, command: "stray-tool" },
+    WatchedProc::{ pid: 99, ppid: 1, pgid: 99, bytes: 500000L, command: "unrelated" },
+  ]
+  let whose1 = whose_of(table1, loaded_jobs, [RunnerSeen::{ runner: 20, pid: 21, session: Some("s2") }], [10], [], Map::new())
+  // Stray chat-owned process NOT under an `own` runner and NOT in `jobs_info` must not enter `oom_seen` (N8 guard).
+  whose1.set(88, Whose::{ key: "chat:s2", kind: "chat", session: Some("s2") })
+  let own1 : Map[Int, Bool] = Map::new()
+  own1.set(20, true)
+  own1.set(21, true)
+  let gib16 = 16L * 1073741824L
+  let gib2 = 2L * 1073741824L
+
+  let h = ProcessWatchHandle::new(16)
+  let lp = WatchLoop::new()
+  h.push_oom_kill(KmsgKill::{ usec: 1L, pid: 23, name: "chromium" })
+  h.push_oom_kill(KmsgKill::{ usec: 2L, pid: 31, name: "cargo" })
+  h.push_oom_kill(KmsgKill::{ usec: 3L, pid: 40, name: "node" })
+  h.push_oom_kill(KmsgKill::{ usec: 4L, pid: 999, name: "Xorg" })
+  let mut oom_samples = 0
+  let mut mem_reads = 0
+  let warns : Array[String] = []
+  drive_process_watch(
+    h,
+    lp,
+    fn() -> Int64 { 5000L },
+    fn() -> Unit { () },
+    chores=fn() -> Unit {
+      production_chores(
+        h,
+        lp.watch,
+        5000L,
+        fn(_ : Array[Int]) -> Option[String] { None },
+        fn() -> (Option[Int64], Int64) { mem_reads = mem_reads + 1; (Some(gib2), gib16) },
+        fn(m : String) -> Unit { warns.push(m) },
+      )
+      h.stop()
+    },
+    oom_sample=Some(fn() -> Unit {
+      oom_samples = oom_samples + 1
+      lp.watch.record_oom_snapshot(5000L, table1, whose1, own1, jobs_info)
+    }),
+  )
+  debug_assert(oom_samples == 1, "background oom_sample ran without any /resources page open")
+  debug_assert(mem_reads == 1, "read_mem called once for non-empty OOM batch")
+  debug_assert(warns.length() == 0, "no warnings on normal OOM enqueue")
+  // N8 guard: stray chat-owned process not under an `own` runner and not in `jobs_info` is excluded from `oom_seen`.
+  debug_assert(lp.watch.oom_seen.get(88).is_none(), "stray chat process outside runner/job must not enter oom_seen")
+  // P2-4 guard: calling production_chores with empty OOM queue does not read /proc/meminfo.
+  production_chores(
+    h,
+    lp.watch,
+    5000L,
+    fn(_ : Array[Int]) -> Option[String] { None },
+    fn() -> (Option[Int64], Int64) { mem_reads = mem_reads + 1; (Some(gib2), gib16) },
+    fn(m : String) -> Unit { warns.push(m) },
+  )
+  debug_assert(mem_reads == 1, "read_mem must not be called when OOM queue is empty")
+  // Verify oom_notices received s2, s1, and remote:ws:st:s9 (routed to host_sessions single writer), and NOT unknown 999.
+  match h.oom_notices.try_recv() {
+    Ok(Some((jid, sess, text))) => {
+      debug_assert(jid.is_none(), "command kill has no job_id")
+      debug_assert(sess == "s2", "chromium attributed to s2")
+      debug_assert(text.contains("the kernel killed chromium (pid 23), a process of your command chromium (pid 22). The machine had 2.0 GiB free of 16.0 GiB just after."), "exact OOM notice text: " + text)
+    }
+    _ => panic("expected s2 OOM notice")
+  }
+  match h.oom_notices.try_recv() {
+    Ok(Some((jid, sess, text))) => {
+      debug_assert(jid == Some("job_1"), "cargo attributed to job_1")
+      debug_assert(sess == "s1", "cargo attributed to s1")
+      debug_assert(text.contains("killed cargo (pid 31), a process of your Job \"build\" (job_1)"), "job OOM notice text: " + text)
+    }
+    _ => panic("expected s1 OOM notice")
+  }
+  match h.oom_notices.try_recv() {
+    Ok(Some((jid, sess, text))) => {
+      debug_assert(jid == Some("svc_2"), "node attributed to svc_2")
+      debug_assert(sess == "remote:ws:st:s9", "node attributed to remote:ws:st:s9")
+      debug_assert(text.contains("killed node (pid 40), a process of your Service \"web\" (svc_2, port 8080)"), "remote service OOM notice text: " + text)
+    }
+    _ => panic("expected remote:ws:st:s9 OOM notice")
+  }
+  debug_assert(h.oom_notices.try_recv() is Ok(None), "unknown PID 999 must not emit notice")
+  // Verify host_upkeep did NOT directly write SQLite job_notices (single-writer rule: host_sessions persists it).
+  match station_store::list_job_notices(db, "svc_2") {
+    Ok(ns) => debug_assert(ns.length() == 0, "host_upkeep must not directly write SQLite job_notices")
+    Err(e) => panic("list_job_notices: " + e.message)
+  }
+  db.close()
+
+  // 3. Stale snapshot (> OOM_FRESH_MS old) must refuse attribution to prevent PID-reuse misattribution.
+  debug_assert(
+    lp.watch.attribute_kernel_kill(KmsgKill::{ usec: 5L, pid: 23, name: "chromium" }, 5000L + OOM_FRESH_MS + 1L, fn(_ : Array[Int]) -> Option[String] { None }, Some(gib2), gib16).is_none(),
+    "stale OOM snapshot past OOM_FRESH_MS must not attribute",
+  )
+
+  // 4. Kill heard after a look that no longer saw pid 52 still attributes via oom_seen_before + surviving sibling pid 53 (memory-watch.test.ts:786).
+  let table_a = [
+    WatchedProc::{ pid: 50, ppid: 1, pgid: 50, bytes: 1024L, command: "stillfail-runner" },
+    WatchedProc::{ pid: 51, ppid: 50, pgid: 50, bytes: 500000L, command: "codex" },
+    WatchedProc::{ pid: 52, ppid: 51, pgid: 52, bytes: 100000L, command: "/bin/sh" },
+    WatchedProc::{ pid: 53, ppid: 52, pgid: 52, bytes: 400000L, command: "node" },
+  ]
+  let whose_a = whose_of(table_a, [], [RunnerSeen::{ runner: 50, pid: 51, session: None }], [10], [], Map::new())
+  let own_a : Map[Int, Bool] = Map::new()
+  own_a.set(50, true)
+  own_a.set(51, true)
+  let pw2 = ProcessWatch::new()
+  pw2.record_oom_snapshot(1000L, table_a, whose_a, own_a, Map::new())
+  // Look 2: pid 52 is gone.
+  let table_b = [table_a[0], table_a[1], table_a[3]]
+  let whose_b = whose_of(table_b, [], [RunnerSeen::{ runner: 50, pid: 51, session: None }], [10], [], Map::new())
+  pw2.record_oom_snapshot(2000L, table_b, whose_b, own_a, Map::new())
+  let asked_pids : Array[Int] = []
+  match pw2.attribute_kernel_kill(
+    KmsgKill::{ usec: 6L, pid: 52, name: "sh" },
+    3000L,
+    fn(alive : Array[Int]) -> Option[String] {
+      for p in alive { asked_pids.push(p) }
+      Some("s3")
+    },
+    None,
+    gib16,
+  ) {
+    Some((_, sess, text)) => {
+      debug_assert(sess == "s3", "resolved via surviving sibling")
+      debug_assert(text.contains("killed sh (pid 52)"), "notice names killed sh: " + text)
+      debug_assert(asked_pids.length() == 1 && asked_pids[0] == 53, "asked surviving sibling pid 53 only")
+    }
+    None => panic("expected previous-look attribution")
+  }
+  let _ = remove_tree_under_root(parent, root)
+}
+
+test "process_watch: runner_name_sessions bounded index wiring across 40/400 sessions, collisions, and dirty fallback" {
+  // 1. Bounded indexed lookup across 40 and 400 unrelated sessions + EXPLAIN QUERY PLAN uses sandbox_name_lookup.
+  for unrelated in [40, 400] {
+    let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+    let db = st.db
+    let target_key = "chat:c-1234567890abcdef1234567890"
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      mpwp_insert_session(t, target_key, "target", 10L, None)
+      for i in 0..<unrelated {
+        mpwp_insert_session(t, "other:" + i.to_string(), "tok-" + i.to_string(), 1L, None)
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed tx failed: " + e.message)
+    }
+    // Before sandbox index is prepared, runner_name_sessions returns Ok(None) and resolve_runner_sessions falls back.
+    let rid = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, target_key)
+    let rparts = runner_parts_of([rid])
+    match runner_name_sessions(db, rparts) {
+      Ok(None) => ()
+      Ok(Some(_)) => panic("expected None before sandbox_name index enabled")
+      Err(e) => panic("runner_name_sessions err: " + e.message)
+    }
+    match resolve_runner_sessions(db, [rid]) {
+      Ok(m) => debug_assert(m.get(rid) == Some(target_key), "fallback resolves target_key")
+      Err(e) => panic("resolve fallback err: " + e.message)
+    }
+
+    // Enable and settle sandbox_name index.
+    debug_assert(builders_legacy::sandbox_enable(db).is_ok(), "sandbox_enable ok")
+    let mut steps = 0
+    while steps < 64 {
+      match builders_legacy::sandbox_step(db, limit=64) {
+        Ok(true) => break
+        Ok(false) => steps = steps + 1
+        Err(_) => panic("sandbox_step failed")
+      }
+    }
+    // EXPLAIN QUERY PLAN must use sandbox_name_lookup index (no full-table SCAN sessions).
+    let plan_rows = match db.all("EXPLAIN QUERY PLAN " + RUNNER_SESSION_CANDIDATES_SQL, [base_codec::json_str(builders_legacy::sandbox_name(builders_legacy::key_part(target_key)))]) {
+      Ok(r) => r
+      Err(e) => panic("explain: " + e.message)
+    }
+    let mut plan = ""
+    for r in plan_rows {
+      match r.get("detail") { Some(base_codec::Json::Str(s)) => plan = plan + s + "\n"; _ => () }
+    }
+    debug_assert(plan.contains("sandbox_name_lookup") && !plan.contains("SCAN sessions"), "indexed plan: " + plan)
+
+    match runner_name_sessions(db, rparts) {
+      Ok(Some(m)) => debug_assert(m.get(rid) == Some(target_key), "indexed runner_name_sessions resolves target")
+      Ok(None) => panic("expected indexed Some")
+      Err(e) => panic("indexed err: " + e.message)
+    }
+    db.close()
+  }
+
+  // 2. Colliding key_part ordering, shortened sandbox_name collision rejection, dirty overlay, and >64 dirty fallback.
+  let st2 = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic("open2: " + e.message) }
+  let db2 = st2.db
+  let first = "odd:name"
+  let second = builders_legacy::key_part(first)
+  let other = "someone-else"
+  debug_assert(builders_legacy::key_part(first) == builders_legacy::key_part(second), "colliding key_part")
+  mpwp_insert_session(db2, first, "first", 8L, None)
+  mpwp_insert_session(db2, second, "second", 5L, None)
+  mpwp_insert_session(db2, other, "other", -1L, None)
+  debug_assert(builders_legacy::sandbox_enable(db2).is_ok(), "sandbox_enable2")
+  debug_assert(builders_legacy::sandbox_step(db2, limit=64).is_ok(), "sandbox_step2")
+  // Force a shortened sandbox_name collision on `other` (whose key_part != key_part(first)).
+  match db2.run("UPDATE sandbox_name_rows SET name = ?1 WHERE session = ?2", [base_codec::json_str(builders_legacy::sandbox_name(builders_legacy::key_part(first))), base_codec::json_str(other)]) {
+    Ok(_) => ()
+    Err(e) => panic("force collision: " + e.message)
+  }
+  let cid = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, first)
+  let cparts = runner_parts_of([cid])
+  // Live, lower last_active_at wins (`second` at 5 beats `first` at 8; `other` at -1 rejected by key_part mismatch).
+  match runner_name_sessions(db2, cparts) {
+    Ok(Some(m)) => debug_assert(m.get(cid) == Some(second), "second wins over first and mismatched other")
+    _ => panic("expected Some(second)")
+  }
+  // Deleting `second` immediately reflects via dirty overlay before sandbox_step runs.
+  match db2.run("DELETE FROM sessions WHERE key = ?1", [base_codec::json_str(second)]) {
+    Ok(_) => ()
+    Err(e) => panic("delete second: " + e.message)
+  }
+  match runner_name_sessions(db2, cparts) {
+    Ok(Some(m)) => debug_assert(m.get(cid) == Some(first), "dirty delete overlay falls through to first")
+    _ => panic("expected Some(first)")
+  }
+  // >64 dirty rows returns Ok(None) from runner_name_sessions, while resolve_runner_sessions still answers via fallback.
+  match db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<65 {
+      mpwp_insert_session(t, "burst-" + i.to_string(), "btok-" + i.to_string(), 1L, None)
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("burst tx: " + e.message)
+  }
+  match runner_name_sessions(db2, cparts) {
+    Ok(None) => ()
+    Ok(Some(_)) => panic("expected None when dirty > 64")
+    Err(e) => panic("dirty > 64 err: " + e.message)
+  }
+  match resolve_runner_sessions(db2, [cid]) {
+    Ok(m) => debug_assert(m.get(cid) == Some(first), "resolve_runner_sessions falls back cleanly when dirty > 64")
+    Err(e) => panic("resolve >64 err: " + e.message)
+  }
+  db2.close()
+}
+
+test "process_watch: periodic oom_sample reschedule (N9), production hooks (N3/N4/N5), kmsg fresh-record backoff (P2-2), and fail-open oom_notices (P2-3)" {
+  // 1. N9: fake clock advancing across >= 2 OOM_WATCH_MS (10s) cycles repeatedly reschedules oom_sample.
+  let lp = WatchLoop::new()
+  lp.oom_due = 0L
+  let mut ticks = 0
+  let sample = Some(fn() -> Unit { ticks = ticks + 1 })
+  lp.oom_due_now(0L, sample)
+  debug_assert(ticks == 1 && lp.oom_due == OOM_WATCH_MS && lp.next_due() == OOM_WATCH_MS, "cycle 1 scheduled +10s")
+  // Before next due: must not fire.
+  lp.oom_due_now(OOM_WATCH_MS - 1L, sample)
+  debug_assert(ticks == 1 && lp.oom_due == OOM_WATCH_MS, "no early fire before OOM_WATCH_MS")
+  // Cycle 2 and cycle 3:
+  lp.oom_due_now(OOM_WATCH_MS, sample)
+  debug_assert(ticks == 2 && lp.oom_due == OOM_WATCH_MS * 2L, "cycle 2 rescheduled +10s")
+  lp.oom_due_now(OOM_WATCH_MS * 2L, sample)
+  debug_assert(ticks == 3 && lp.oom_due == OOM_WATCH_MS * 3L, "cycle 3 rescheduled +10s")
+
+  // 2. N3 + P1-5: production_oom_sample_option enables periodic memory-pressure & OOM sampling on all platforms.
+  debug_assert(production_oom_sample_option("linux", fn() -> Unit { () }).is_some(), "linux enables periodic sample")
+  debug_assert(production_oom_sample_option("darwin", fn() -> Unit { () }).is_some(), "darwin enables periodic memory-pressure sample")
+
+  // 3. N5: production_on_start resumes persisted paused commands via SIGCONT and removes paused-commands.json.
+  let (parent, root) = cp3_tmp_dir("prod-on-start")
+  let paused_file = root + "/paused-commands.json"
+  debug_assert(station_sys::write_file_atomic(paused_file, "[4242]".to_bytes()), "write paused-commands.json")
+  let resumed : Array[(Int, Int)] = []
+  let start_warns : Array[String] = []
+  production_on_start(
+    paused_file,
+    fn(pid : Int, sig : Int) -> Unit { resumed.push((pid, sig)) },
+    fn(m : String) -> Unit { start_warns.push(m) },
+  )
+  debug_assert(resumed.length() == 1 && resumed[0].0 == 4242 && resumed[0].1 == SIG_CONT, "production_on_start sends SIGCONT to saved PID")
+  debug_assert(station_sys::read_file_strict(paused_file).is_err(), "production_on_start unlinks paused-commands.json")
+  debug_assert(start_warns.length() == 0, "no warnings on valid paused-commands.json")
+  let _ = remove_tree_under_root(parent, root)
+
+  // 4. P2-2: kmsg_is_fresh_record ignores replayed ring-buffer records (<= heard_to) so backoff cap is preserved.
+  let old_line = "6,100,50000,-;Out of memory: Killed process 10 (foo)"
+  let eq_line = "6,101,60000,-;normal kernel log"
+  let new_line = "6,102,60001,-;normal kernel log"
+  debug_assert(!kmsg_is_fresh_record(old_line, 60000L), "usec < heard_to is not fresh")
+  debug_assert(!kmsg_is_fresh_record(eq_line, 60000L), "usec == heard_to is not fresh")
+  debug_assert(kmsg_is_fresh_record(new_line, 60000L), "usec > heard_to is fresh")
+  debug_assert(!kmsg_is_fresh_record("malformed", 0L), "malformed kmsg line is not fresh")
+  // Reopening and replaying only stale records (fresh_records == 0) increments quick past cap 5.
+  let mut q = 0
+  for _ in 0..<6 { q = kmsg_next_quick(q, 0) }
+  debug_assert(q == 6, "6 quick restarts without fresh records exceeds cap 5")
+  debug_assert(kmsg_next_quick(4, 1) == 0, "fresh record resets quick backoff counter to 0")
+
+  // 5. P2-3: deliver_oom_attribution is fail-open (never blocks when oom_notices is full or closed).
+  let h_full = ProcessWatchHandle::new(8)
+  let drop_warns : Array[String] = []
+  for i in 0..<64 {
+    deliver_oom_attribution(h_full, None, "s-" + i.to_string(), "msg", on_warn=fn(m : String) -> Unit { drop_warns.push(m) })
+  }
+  debug_assert(drop_warns.length() == 0, "first 64 notices enqueue cleanly")
+  // 65th notice must not block; it drops with warning.
+  deliver_oom_attribution(h_full, None, "s-overflow", "msg", on_warn=fn(m : String) -> Unit { drop_warns.push(m) })
+  debug_assert(drop_warns.length() == 1 && drop_warns[0].contains("s-overflow"), "full oom_notices drops fail-open with warning")
+  // Closed channel also drops fail-open without blocking.
+  h_full.stop()
+  deliver_oom_attribution(h_full, Some("svc_2"), "remote:ws:st:s9", "msg", on_warn=fn(m : String) -> Unit { drop_warns.push(m) })
+  debug_assert(drop_warns.length() == 2 && drop_warns[1].contains("remote:ws:st:s9"), "closed oom_notices drops fail-open with warning")
+}

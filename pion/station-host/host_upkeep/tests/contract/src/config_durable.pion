@@ -1,0 +1,257 @@
+import "base_codec"
+import "host_upkeep"
+import "station_sys"
+
+// Parity contract for `station/test/config-durable.test.ts`:
+// host_upkeep::update_config serializes concurrent writers under upkeep_config_lock(),
+// writes atomically (0600) before returning, preserves both concurrent edits on disk,
+// runs on_fail strictly inside the lock on error, and refuses corrupt non-object JSON.
+fn config_durable_case(w : World, root : String) -> Result[Unit, String] {
+  let path = root + "/config.json"
+  fs_write(w, path, "{\"connects\":[]}\n")?
+
+  // 1. Concurrent edits from two threads: one appends connects:[{id:"taken"}], the other sets language:"en".
+  //    Both must survive on disk (no lost update).
+  let errs : Channel[String] = Channel::new(4)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let r = host_upkeep::update_config(w, root, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        let next = base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("taken"))])])
+        let mut found = false
+        for i in 0..<fields.length() {
+          if fields[i].0 == "connects" {
+            fields[i] = ("connects", next)
+            found = true
+          }
+        }
+        if !found { fields.push(("connects", next)) }
+        Ok(true)
+      })
+      match r { Ok(_) => (); Err(e) => { let _ = errs.send("t1: " + e) } }
+    })
+    spawn(s, fn() -> Unit {
+      let r = host_upkeep::update_config(w, root, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        let mut found = false
+        for i in 0..<fields.length() {
+          if fields[i].0 == "language" {
+            fields[i] = ("language", base_codec::json_str("en"))
+            found = true
+          }
+        }
+        if !found { fields.push(("language", base_codec::json_str("en"))) }
+        Ok(true)
+      })
+      match r { Ok(_) => (); Err(e) => { let _ = errs.send("t2: " + e) } }
+    })
+  })
+  match errs.try_recv() {
+    Ok(Some(e)) => return Err(e)
+    _ => ()
+  }
+  let raw = fs_read(w, path)?
+  let parsed = match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(e) => return Err("reparse config.json: " + e)
+  }
+  let lang = match base_codec::json_get(parsed, "language") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+  let connects_json = match base_codec::json_get(parsed, "connects") {
+    Some(v) => base_codec::json_stringify(v)
+    None => ""
+  }
+  if lang != "en" || connects_json != "[{\"id\":\"taken\"}]" {
+    return Err("lost concurrent edit: lang=" + lang + " connects=" + connects_json)
+  }
+
+  // 2. Ok(false) leaves existing config.json bytes untouched even if callback mutated fields,
+  //    and on a missing config.json does not create the file; Err(...) leaves disk unchanged and runs on_fail.
+  let before_noop = fs_read(w, path)?
+  let noop = host_upkeep::update_config(w, root, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    fields.push(("sentinel_noop", base_codec::json_bool(true)))
+    Ok(false)
+  })
+  if noop.is_err() { return Err("Ok(false) failed") }
+  if fs_read(w, path)? != before_noop {
+    return Err("Ok(false) must not write sentinel_noop to existing config.json")
+  }
+  let empty_dir = root + "/empty-noop"
+  if !fs_mkdir_p(w, empty_dir) { return Err("mkdir empty_dir failed") }
+  let noop_missing = host_upkeep::update_config(w, empty_dir, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    fields.push(("sentinel_noop", base_codec::json_bool(true)))
+    Ok(false)
+  })
+  if noop_missing.is_err() { return Err("Ok(false) on missing config failed") }
+  if fs_exists(w, empty_dir + "/config.json") {
+    return Err("Ok(false) must not create config.json when absent")
+  }
+  let rolled = AtomicInt::new(0)
+  let failed = host_upkeep::update_config(
+    w,
+    root,
+    fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+      fields.push(("dirty", base_codec::json_bool(true)))
+      Err("boom")
+    },
+    on_fail=Some(fn() -> Unit { let _ = rolled.fetch_add(1) }),
+  )
+  if failed.is_ok() || rolled.load() != 1 {
+    return Err("failed update must return Err and invoke on_fail once")
+  }
+  let after_fail = fs_read(w, path)?
+  if after_fail.contains("dirty") {
+    return Err("failed update must not write dirty fields to disk")
+  }
+
+  // 3. Corrupt non-object config.json is refused and never overwritten.
+  let bad_dir = root + "/bad"
+  if !fs_mkdir_p(w, bad_dir) { return Err("mkdir bad_dir failed") }
+  fs_write(w, bad_dir + "/config.json", "[]")?
+  let bad_rolled = AtomicInt::new(0)
+  let bad = host_upkeep::update_config(
+    w,
+    bad_dir,
+    fn(_fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] { Ok(true) },
+    on_fail=Some(fn() -> Unit { let _ = bad_rolled.fetch_add(1) }),
+  )
+  if bad.is_ok() || bad_rolled.load() != 1 {
+    return Err("non-object config.json must fail and invoke on_fail")
+  }
+  if fs_read(w, bad_dir + "/config.json")? != "[]" {
+    return Err("corrupt config.json was overwritten")
+  }
+
+  // 4. Pre-commit visibility barrier: while a durable edit is in-flight before commit,
+  //    readers on disk still observe the pre-commit snapshot (connects:[]), never partial state.
+  let vis_dir = root + "/vis"
+  if !fs_mkdir_p(w, vis_dir) { return Err("mkdir vis_dir failed") }
+  let vis_path = vis_dir + "/config.json"
+  fs_write(w, vis_path, "{\"connects\":[]}\n")?
+  let entered : Channel[Bool] = Channel::new(1)
+  let proceed : Channel[Bool] = Channel::new(1)
+  let vis_err : Channel[String] = Channel::new(4)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let r = host_upkeep::update_config(w, vis_dir, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        fields.push(("in_flight", base_codec::json_bool(true)))
+        let _ = entered.send(true)
+        let _ = proceed.recv()
+        Ok(true)
+      })
+      match r { Ok(_) => (); Err(e) => { let _ = vis_err.send("vis t1: " + e) } }
+    })
+    let _ = entered.recv()
+    match fs_read(w, vis_path) {
+      Ok(during) => if during.contains("in_flight") { let _ = vis_err.send("pre-commit edit leaked to disk before commit") }
+      Err(e) => { let _ = vis_err.send("vis read: " + e) }
+    }
+    let _ = proceed.send(true)
+  })
+  match vis_err.try_recv() {
+    Ok(Some(e)) => return Err(e)
+    _ => ()
+  }
+  if !fs_read(w, vis_path)?.contains("in_flight") {
+    return Err("post-commit edit missing on disk")
+  }
+
+  // 5. Proving on_fail runs strictly before upkeep_config_unlock() under lock contention.
+  let lock_entered : Channel[Bool] = Channel::new(1)
+  let lock_release : Channel[Bool] = Channel::new(1)
+  let on_fail_done = AtomicInt::new(0)
+  let saw_before_unlock = AtomicInt::new(0)
+  let lock_err : Channel[String] = Channel::new(4)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_upkeep::update_config(
+        w,
+        vis_dir,
+        fn(_fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+          let _ = lock_entered.send(true)
+          let _ = lock_release.recv()
+          Err("force-fail")
+        },
+        on_fail=Some(fn() -> Unit {
+          let _ = on_fail_done.fetch_add(1)
+        }),
+      )
+    })
+    let _ = lock_entered.recv()
+    spawn(s, fn() -> Unit {
+      let r = host_upkeep::update_config(w, vis_dir, fn(_fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        if on_fail_done.load() == 1 { let _ = saw_before_unlock.fetch_add(1) }
+        Ok(false)
+      })
+      match r { Ok(_) => (); Err(e) => { let _ = lock_err.send("lock t2: " + e) } }
+    })
+    let _ = lock_release.send(true)
+  })
+  match lock_err.try_recv() {
+    Ok(Some(e)) => return Err(e)
+    _ => ()
+  }
+  if on_fail_done.load() != 1 || saw_before_unlock.load() != 1 {
+    return Err("on_fail must execute strictly before upkeep_config_unlock()")
+  }
+
+  // 6. Unix 0600 permission check on written config.json.
+  if station_sys::os_name() != "win32" {
+    match station_sys::lstat_raw(vis_path) {
+      Some(st_raw) => {
+        let parts = st_raw.split("|")
+        if parts.length() < 7 || parts[6] != "384" {
+          return Err("config.json mode expected 0600 (384), got " + st_raw)
+        }
+      }
+      None => return Err("lstat_raw failed on config.json")
+    }
+  }
+
+  // 7. Concurrent multi-thread write_private race (20 simultaneous writers to one file):
+  //    every writer succeeds, final file is one of the 20 payloads whole, zero .tmp leftovers, 0600 mode.
+  let race_dir = root + "/priv-race"
+  if !fs_mkdir_p(w, race_dir) { return Err("mkdir race_dir failed") }
+  let race_file = race_dir + "/token"
+  let sb_pad = StringBuilder::new()
+  for _ in 0..<4096 { sb_pad.write_string("x") }
+  let pad = sb_pad.to_string()
+  let payloads : Array[String] = []
+  for i in 0..<20 {
+    payloads.push("{\"n\":" + i.to_string() + ",\"pad\":\"" + pad + "\"}")
+  }
+  let race_errs : Channel[String] = Channel::new(24)
+  scope(w, fn(s : Scope) -> Unit {
+    for i in 0..<20 {
+      let body = payloads[i]
+      spawn(s, fn() -> Unit {
+        match host_upkeep::write_private(race_file, body) {
+          Ok(_) => ()
+          Err(e) => { let _ = race_errs.send("writer " + i.to_string() + ": " + e) }
+        }
+      })
+    }
+  })
+  match race_errs.try_recv() {
+    Ok(Some(e)) => return Err("concurrent write_private failed: " + e)
+    _ => ()
+  }
+  let landed = fs_read(w, race_file)?
+  if !payloads.contains(landed) {
+    return Err("concurrent write_private final file did not match any complete payload")
+  }
+  let race_entries = station_sys::read_dir(race_dir).unwrap_or([])
+  if race_entries.length() != 1 || race_entries[0] != "token" {
+    return Err("concurrent write_private left temp files behind")
+  }
+  if station_sys::os_name() != "win32" {
+    match station_sys::lstat_raw(race_file) {
+      Some(st_raw) => {
+        let parts = st_raw.split("|")
+        if parts.length() < 7 || parts[6] != "384" { return Err("race token mode not 0600: " + st_raw) }
+      }
+      None => return Err("race lstat_raw failed")
+    }
+  }
+  Ok(())
+}

@@ -23,6 +23,7 @@ import { chmod, lstat, mkdir, open, readFile, readdir, readlink, realpath, rm, s
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { cloneFile } from "../ops/clone.ts";
 import { renameRetrying, type RenameRetry } from "../ops/files.ts";
+import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { clean, inside, segments } from "../ops/paths.ts";
 import { walkBounded } from "../ops/walk.ts";
@@ -31,6 +32,21 @@ import { platform } from "../platform/index.ts";
 import { PackAborted, type PackedProgram, packedProgram, runPackedOnce } from "./packed-mb.ts";
 
 export type ArchiveProgramOpts = { program?: PackedProgram };
+export type PackFileOpts = ArchiveProgramOpts & {
+  changedBackoffMs?: readonly number[];
+  sleep?: (ms: number) => Promise<void>;
+  onBeforeUnlink?: (attempt: number) => void | Promise<void>;
+};
+
+/// Short waits before re-packing a transcript that changed mid-pack (e.g. a shared Codex app-server flushing a trailing
+/// rollout line right after `thread/unsubscribe`, or a stray process exiting on SIGTERM).
+export const TRANSCRIPT_CHANGED_BACKOFF_MS = [100, 300] as const;
+
+/// Whether `error` came from `packed` refusing to replace a transcript whose bytes changed while it was being archived.
+export const isTranscriptChangedError = (error: unknown): boolean =>
+  error instanceof Error &&
+  (error.message.startsWith("transcript changed while archiving") ||
+    error.message === "transcript shortened while archiving");
 
 // ── paths ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -177,30 +193,76 @@ async function ownerWritable(path: string): Promise<void> {
 
 // ── transcripts ────────────────────────────────────────────────────────────────────────────────────────────────────
 
+const lstatBigIntOrNull = async (path: string) => {
+  try {
+    return await lstat(path, { bigint: true });
+  } catch {
+    return null;
+  }
+};
+
+type FileStatSnapshot = NonNullable<Awaited<ReturnType<typeof lstatBigIntOrNull>>>;
+
+const sameFileStat = (a: FileStatSnapshot | null, b: FileStatSnapshot | null): boolean =>
+  a !== null &&
+  b !== null &&
+  a.isFile() &&
+  b.isFile() &&
+  a.dev === b.dev &&
+  a.ino === b.ino &&
+  a.size === b.size &&
+  a.mtimeNs === b.mtimeNs &&
+  a.ctimeNs === b.ctimeNs;
+
 /// Compress a transcript in place, leaving its filename discoverable as <original>.zst. Retry after a crash safely: an
 /// original still there always wins over the old compressed copy.
-export const packFile = (path: string, opts?: ArchiveProgramOpts) => packFileIf(path, () => true, opts);
+export const packFile = (path: string, opts?: PackFileOpts) => packFileIf(path, () => true, opts);
 
-export async function packFileIf(path: string, ready: () => boolean, opts?: ArchiveProgramOpts): Promise<void> {
+export async function packFileIf(path: string, ready: () => boolean, opts?: PackFileOpts): Promise<void> {
   const release = await fileLock(withExtension(path, "jsonl.archive-lock"));
   try {
     const program = opts?.program ?? packedProgram();
-    if (!(await lstatOrNull(path))?.isFile()) {
-      // Only the copy left: read through whole, its checksums verified.
-      if (await exists(packed(path))) await program.ask("check", { path: packed(path) });
-      return;
-    }
-    const dest = packed(path);
-    const temp = withExtension(dest, "zst.writing");
-    try {
-      // In segments into `temp`, read back and found to be the transcript still, byte for byte.
-      await program.ask("pack", { path, temp });
+    const backoff = opts?.changedBackoffMs ?? TRANSCRIPT_CHANGED_BACKOFF_MS;
+    const sleep = opts?.sleep ?? wall.sleep;
+    const changedErr = () => new Error(`transcript changed while archiving ${path}`);
+    for (let attempt = 0; ; attempt++) {
       if (!ready()) return;
-      await renameRetrying(temp, dest);
-      await syncDir(dirname(dest));
-      await unlink(path);
-    } finally {
-      await rm(temp, { force: true });
+      const before = await lstatBigIntOrNull(path);
+      if (!before?.isFile()) {
+        // Only the copy left: read through whole, its checksums verified.
+        if (await exists(packed(path))) await program.ask("check", { path: packed(path) });
+        return;
+      }
+      const dest = packed(path);
+      const temp = withExtension(dest, "zst.writing");
+      let retry = false;
+      try {
+        // In segments into `temp`, read back and found to be the transcript still, byte for byte.
+        await program.ask("pack", { path, temp });
+        if (!ready()) return;
+        if (!sameFileStat(before, await lstatBigIntOrNull(path))) throw changedErr();
+        await renameRetrying(temp, dest);
+        await syncDir(dirname(dest));
+        await opts?.onBeforeUnlink?.(attempt);
+        if (!ready()) {
+          await rm(dest, { force: true });
+          return;
+        }
+        if (!sameFileStat(before, await lstatBigIntOrNull(path))) {
+          await rm(dest, { force: true });
+          throw changedErr();
+        }
+        await unlink(path);
+        return;
+      } catch (error) {
+        if (!isTranscriptChangedError(error)) throw error;
+        if (!ready()) return;
+        if (attempt >= backoff.length) throw error;
+        retry = true;
+      } finally {
+        await rm(temp, { force: true });
+      }
+      if (retry) await sleep(backoff[attempt]!);
     }
   } finally {
     release();

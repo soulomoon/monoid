@@ -1,0 +1,173 @@
+// Parity tests for `station/test/overview-decisions-dedup.test.ts:60-234`:
+// Deterministic concurrent in-flight policy check coalescing across managers, scope isolation
+// (members vs managers, workspace vs workspace, home vs joined), failure propagation, stamp
+// invalidation without waiting on stale flight, and 5s process groupMemory dedup.
+
+import "base_codec"
+
+test "parity(overview-decisions-dedup): concurrent managers coalesce in-flight policy checks, isolate scopes/members, propagate errors, and invalidate on stamp change" {
+  let dedup = DecisionsDedup::new()
+  let mut calls = 0
+
+  // 1. Four concurrent managers of w1 (home=false) share ONE in-flight computation; each gets an independent copy.
+  let k_w1 = overview_decisions_key("/d", true, false, "w1")
+  let tok1 = match dedup.begin(k_w1, "s1", 1000000L) {
+    DedupStart::Lead(t) => { calls += 1; t }
+    _ => panic("manager 1 must lead")
+  }
+  let waiters : Array[Channel[Result[String, String]]] = []
+  for _ in 0..<3 {
+    match dedup.begin(k_w1, "s1", 1000000L) {
+      DedupStart::Wait(ch) => waiters.push(ch)
+      _ => panic("managers 2..4 must coalesce onto in-flight leader")
+    }
+  }
+  debug_assert(calls == 1, "4 concurrent managers share 1 reading")
+  dedup.finish(k_w1, tok1, "s1", 1000000L, Ok("{\"policy\":{\"checked\":4},\"canEditPolicy\":true}"))
+  let got : Array[base_codec::Json] = []
+  for ch in waiters {
+    match ch.recv() {
+      Some(Ok(raw)) => match dedup_parse_json(raw) { Ok(j) => got.push(j); Err(e) => panic(e) }
+      _ => panic("waiter expected Ok")
+    }
+  }
+  debug_assert(got.length() == 3, "all 3 waiters woken")
+  for j in got {
+    debug_assert(match prop(prop(j, "policy"), "checked") { Num(n, _) => n.to_int() == 4; _ => false }, "checked == 4")
+    debug_assert(prop(j, "canEditPolicy") is Bool(true), "canEditPolicy == true")
+  }
+  // Mutating got[0] does not affect got[1] or subsequent cached reads.
+  match got[0] { Obj(fs) => base_codec::json_obj_set(fs, "mutated", base_codec::json_bool(true)); _ => panic("obj") }
+  debug_assert(prop(got[1], "mutated") is Null, "each waiter gets an independent copy")
+  let cached = match dedup.get_or_compute(k_w1, "s1", 1010000L, fn() -> Result[base_codec::Json, String] {
+    calls += 1
+    Ok(base_codec::json_obj([]))
+  }) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(calls == 1, "cached hit within 60s makes 0 new calls")
+  debug_assert(prop(cached, "mutated") is Null, "cached copy unaffected by caller mutation")
+
+  // 2. Scope isolation: w1(home=false), w2(home=false), w1(home=true), and member(manages=false) stay distinct.
+  let k_w2 = overview_decisions_key("/d", true, false, "w2")
+  let k_w1_home = overview_decisions_key("/d", true, true, "w1")
+  let k_w1_member = overview_decisions_key("/d", false, false, "w1")
+  debug_assert(k_w1 != k_w2 && k_w1 != k_w1_home && k_w1 != k_w1_member, "all scope keys distinct")
+  let _ = dedup.get_or_compute(k_w2, "s1", 1010000L, fn() -> Result[base_codec::Json, String] {
+    calls += 1
+    Ok(base_codec::json_obj([("checked", base_codec::json_int(2))]))
+  })
+  let _ = dedup.get_or_compute(k_w1_home, "s1", 1010000L, fn() -> Result[base_codec::Json, String] {
+    calls += 1
+    Ok(base_codec::json_obj([("checked", base_codec::json_int(3))]))
+  })
+  debug_assert(calls == 3, "distinct scopes each compute once")
+
+  // 3. Failure propagation: an in-flight failure fails all waiters, and the next call computes anew.
+  let k_fail = overview_decisions_key("/d", true, false, "w-fail")
+  let mut fail_calls = 0
+  let f_tok = match dedup.begin(k_fail, "s1", 1000000L) {
+    DedupStart::Lead(t) => { fail_calls += 1; t }
+    _ => panic("fail leader")
+  }
+  let f_waiter = match dedup.begin(k_fail, "s1", 1000000L) {
+    DedupStart::Wait(ch) => ch
+    _ => panic("fail waiter")
+  }
+  dedup.finish(k_fail, f_tok, "s1", 1000000L, Err("reader gone"))
+  debug_assert(match f_waiter.recv() { Some(Err(e)) => e == "reader gone"; _ => false }, "waiter received failure")
+  debug_assert(fail_calls == 1, "only 1 failed call")
+  let recovered = dedup.get_or_compute(k_fail, "s1", 1000000L, fn() -> Result[base_codec::Json, String] {
+    fail_calls += 1
+    Ok(base_codec::json_obj([("checked", base_codec::json_int(7))]))
+  })
+  debug_assert(fail_calls == 2, "next call after error computed anew")
+  debug_assert(match recovered { Ok(j) => match prop(j, "checked") { Num(n, _) => n.to_int() == 7; _ => false }; Err(_) => false }, "recovered checked=7")
+
+  // 4. Stamp change while in-flight: newer stamp does NOT wait on stale flight and caches the newer result.
+  let k_st = overview_decisions_key("/d", true, false, "w-stamp")
+  let mut st_calls = 0
+  let t_old = match dedup.begin(k_st, "stamp-1", 1000000L) {
+    DedupStart::Lead(t) => { st_calls += 1; t }
+    _ => panic("old stamp leader")
+  }
+  let t_new = match dedup.begin(k_st, "stamp-2", 1000000L) {
+    DedupStart::Lead(t) => { st_calls += 1; t }
+    _ => panic("new stamp must NOT wait on stale stamp-1")
+  }
+  dedup.finish(k_st, t_new, "stamp-2", 1000000L, Ok("{\"checked\":2}"))
+  // Stale stamp-1 finishes later: must NOT overwrite stamp-2 in cache.
+  dedup.finish(k_st, t_old, "stamp-1", 1000000L, Ok("{\"checked\":1}"))
+  let r3 = dedup.get_or_compute(k_st, "stamp-2", 1001000L, fn() -> Result[base_codec::Json, String] {
+    st_calls += 1
+    Ok(base_codec::json_obj([]))
+  })
+  debug_assert(st_calls == 2, "stamp-2 stayed cached after stale stamp-1 finished")
+  debug_assert(match r3 { Ok(j) => match prop(j, "checked") { Num(n, _) => n.to_int() == 2; _ => false }; _ => false }, "r3 got 2")
+}
+
+test "parity(overview-decisions-dedup): 5s process groupMemory dedup coalesces concurrent measurements and refreshes after 5000ms" {
+  let mem = ProcessMemoryDedup::new()
+  let mut measured = 0
+
+  // Wave 1: 3 concurrent callers at t=1_000_000 share 1 measurement.
+  let tok1 = match mem.begin("/d", "7", 1000000L) {
+    DedupStart::Lead(t) => { measured += 1; t }
+    _ => panic("mem leader 1")
+  }
+  let w1a = match mem.begin("/d", "7", 1000000L) { DedupStart::Wait(ch) => ch; _ => panic("w1a") }
+  let w1b = match mem.begin("/d", "7", 1000000L) { DedupStart::Wait(ch) => ch; _ => panic("w1b") }
+  mem.finish("/d", tok1, "7", 1000000L, Ok("7=2048"))
+  for ch in [w1a, w1b] {
+    match ch.recv() {
+      Some(Ok(raw)) => debug_assert((decode_memory_map(raw).get(7).unwrap_or(0L) + 512L) / 1024L == 2L, "rssMb == 2")
+      _ => panic("expected Ok wave 1")
+    }
+  }
+  debug_assert(measured == 1, "3 concurrent callers measured once")
+
+  // Within 5000ms: kept (still 1 measurement).
+  let within = mem.get_or_measure("/d", [7], 1004999L, fn(_ : Array[Int]) -> Result[Map[Int, Int64], String] {
+    measured += 1
+    Ok(Map::new())
+  })
+  debug_assert(measured == 1, "within 5s kept")
+  debug_assert(match within { Ok(m) => m.get(7) == Some(2048L); Err(_) => false }, "kept 2048")
+
+  // At +5000ms: expired, measured again once for 2 concurrent callers.
+  let tok2 = match mem.begin("/d", "7", 1005000L) {
+    DedupStart::Lead(t) => { measured += 1; t }
+    _ => panic("mem leader 2 after 5000ms")
+  }
+  let w2 = match mem.begin("/d", "7", 1005000L) { DedupStart::Wait(ch) => ch; _ => panic("w2") }
+  mem.finish("/d", tok2, "7", 1005000L, Ok("7=4096"))
+  match w2.recv() {
+    Some(Ok(raw)) => debug_assert((decode_memory_map(raw).get(7).unwrap_or(0L) + 512L) / 1024L == 4L, "rssMb == 4")
+    _ => panic("expected Ok wave 2")
+  }
+  debug_assert(measured == 2, "second wave measured once (total 2)")
+}
+
+test "parity(overview-decisions-dedup): overview_decisions_stamp tracks real decision_checks, archive_policy, and decisionModels on SQLite" {
+  let dir = station_sys::tmpdir() + "/sf-ov-stamp-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\"}]}".to_bytes()), "cfg1")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let s0 = overview_decisions_stamp(db, dir, None)
+  debug_assert(s0.starts_with("0:0|0:0:0|"), "initial empty stamp: " + s0)
+  // Inserting into real `decision_checks` table MUST change stamp.
+  debug_assert(db.run("INSERT INTO decision_checks(id, session, created_at, result) VALUES(1, 's1', 1700000000000, 'keep')", []).is_ok(), "ins check")
+  let s1 = overview_decisions_stamp(db, dir, None)
+  debug_assert(s1 != s0 && s1.starts_with("1:1700000000000|"), "decision_checks changed stamp: " + s1)
+  // Inserting into real `archive_policy` table MUST change stamp (and respect ws scoping).
+  debug_assert(db.run("INSERT INTO archive_policy(id, at, policy, author, summary, ws) VALUES(1, 1700000001000, 'strict', 'ada@example.com', 'init', NULL)", []).is_ok(), "ins pol")
+  let s2 = overview_decisions_stamp(db, dir, None)
+  debug_assert(s2 != s1 && s2.contains("|1:1700000001000:1|"), "archive_policy changed home stamp: " + s2)
+  let s2_ws = overview_decisions_stamp(db, dir, Some("ws-other"))
+  debug_assert(s2_ws.contains("|0:0:0|"), "other ws archive_policy stays isolated: " + s2_ws)
+  // Changing config profiles (`decisionModels`) MUST change stamp.
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\"},{\"id\":\"cx\",\"runtime\":\"codex\"}]}".to_bytes()), "cfg2")
+  let s3 = overview_decisions_stamp(db, dir, None)
+  debug_assert(s3 != s2, "decisionModels config change updated stamp")
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { log } from "../ops/log.ts";
 import { BYTES, NoLink, Refused, bytesOf, type PeerCall, type Rtt } from "./bus.ts";
 import { AskRefused, HubError, type HubClient } from "./hub-client.ts";
-import { HUB_PEER, STREAM_ONLY_METHODS, TELL_METHODS } from "./hub-protocol.ts";
+import { HUB_PEER, STREAM_ONLY_METHODS, TELL_METHODS, WAKE_METHODS, isReplyTooLarge } from "./hub-protocol.ts";
 
 type Json = any;
 type Extras = { rtts?: () => Rtt[]; connected?: (key: string) => boolean; close?: () => void; arrived?: (conn: any) => void };
@@ -28,11 +28,11 @@ export type HubRouting = {
   mirror?: PeerCall;
 };
 
-/// Whether `request` goes by iroh whatever the hub: bytes with it, a file asked whole, a method of streams.
+/// Whether `request` goes by iroh whatever the hub: bytes with it, a file asked whole, `replica.*`, a method of streams.
 export function irohOnly(station: string, request: Json): boolean {
   if (station === "" || request === null || typeof request !== "object") return true;
   const method = typeof request.method === "string" ? request.method : "";
-  return method === "peers" || bytesOf(request) !== null || request.whole === true || STREAM_ONLY_METHODS.has(method) || (request as any)[BYTES] !== undefined;
+  return method === "peers" || method.startsWith("replica.") || bytesOf(request) !== null || request.whole === true || STREAM_ONLY_METHODS.has(method) || (request as any)[BYTES] !== undefined;
 }
 
 /// `iroh` with every request to the workspace's stations it can carry going through `hub` instead.
@@ -55,7 +55,7 @@ export function wrapPeerCallWithHub<C extends PeerCall & Extras>(hub: HubClient,
     const body = { ...request, ...(typeof request?.workspace === "string" || workspace === null ? {} : { workspace }) };
     try {
       viaHub.asked++;
-      return await hub.ask(ws, station, body, { wake: !TELL_METHODS.has(method) });
+      return await hub.ask(ws, station, body, { wake: WAKE_METHODS.has(method) });
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
       switch (e.code) {
@@ -84,6 +84,12 @@ export function wrapPeerCallWithHub<C extends PeerCall & Extras>(hub: HubClient,
         case "hub_down":
           if (routing.fallback) return byIroh(station, workspace, request);
           throw new NoLink(e.message);
+        case "error":
+          if (isReplyTooLarge(e.message)) {
+            if (routing.fallback) return byIroh(station, workspace, request);
+            throw new NoLink(e.message);
+          }
+          break;
       }
       throw new Error(e.message);
     }

@@ -93,7 +93,7 @@ fn exchange_child(w : World, spec : station_drivers::DriverLaunchSpec, home : St
     }
   }
   let stop = host_runtime::CancelToken::new()
-  let input = RunnerInput::{compact:false,resume:"",mcp_url:"",credential:"",profile_home:home,model:model,effort:effort,instructions:instructions,data:data,key:key,turn:key,inbox:inbox,sessions:sessions,events:events,stop:stop}
+  let input = RunnerInput::{compact:false,resume:"",mcp_url:"",credential:"",profile_home:home,model:model,effort:effort,instructions:instructions,skills_dir:None,data:data,key:key,turn:key,inbox:inbox,sessions:sessions,events:events,stop:stop}
   let finished = AtomicInt::new(0)
   let timed = AtomicInt::new(0)
   let told : Channel[(String,String,Bool)] = Channel::new(1)
@@ -128,78 +128,318 @@ fn exchange_child(w : World, spec : station_drivers::DriverLaunchSpec, home : St
   ended(heard,outcome,timed.load() != 0)
 }
 
+enum CodexInferStep {
+  Init
+  HostMcpPage
+  OpenThread
+  McpPage
+  UnsubscribeRetry
+  TurnStart
+}
+
+struct CodexMcpEntry {
+  name : String
+  runtime_status : String
+  has_runtime_status : Bool
+  has_plugin_id : Bool
+}
+
+fn codex_mcp_inventory_page(result : base_codec::Json, out : Array[CodexMcpEntry]) -> Result[Option[String], String] {
+  match prop(result, "data") {
+    Arr(items) => {
+      for item in items {
+        let name = match prop(item, "name") {
+          Str(s) if s != "" => s
+          _ => return Err("invalid MCP inventory")
+        }
+        let rs_val = prop(item, "runtimeStatus")
+        let has_rs = !(rs_val is Null)
+        let rs = match rs_val { Str(s) => s; _ => "" }
+        let has_plugin = match prop(item, "pluginId") {
+          Str(s) => s != ""
+          Null => false
+          _ => true
+        }
+        out.push(CodexMcpEntry::{ name: name, runtime_status: rs, has_runtime_status: has_rs, has_plugin_id: has_plugin })
+      }
+      let next = match prop(result, "nextCursor") {
+        Str(s) => Some(s)
+        _ => None
+      }
+      Ok(next)
+    }
+    _ => Err("invalid MCP inventory")
+  }
+}
+
+fn codex_disable_servers_in_options(
+  options : Array[(String, base_codec::Json)],
+  servers : Array[CodexMcpEntry],
+) -> Array[(String, base_codec::Json)] {
+  if servers.length() == 0 {
+    return options
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  let mut saw_cfg = false
+  for pair in options {
+    if pair.0 == "config" {
+      saw_cfg = true
+      let cfg_fields : Array[(String, base_codec::Json)] = match pair.1 {
+        Obj(fs) => fs
+        _ => []
+      }
+      let next_cfg : Array[(String, base_codec::Json)] = []
+      let mut saw_mcp = false
+      for cp in cfg_fields {
+        if cp.0 == "mcp_servers" {
+          saw_mcp = true
+          let existing : Array[(String, base_codec::Json)] = match cp.1 {
+            Obj(ms) => ms
+            _ => []
+          }
+          let merged : Array[(String, base_codec::Json)] = []
+          for ep in existing { merged.push(ep) }
+          for s in servers {
+            base_codec::json_obj_set(merged, s.name, base_codec::json_obj([("enabled", base_codec::json_bool(false))]))
+          }
+          next_cfg.push(("mcp_servers", base_codec::json_obj(merged)))
+        } else {
+          next_cfg.push(cp)
+        }
+      }
+      if !saw_mcp {
+        let added : Array[(String, base_codec::Json)] = []
+        for s in servers {
+          base_codec::json_obj_set(added, s.name, base_codec::json_obj([("enabled", base_codec::json_bool(false))]))
+        }
+        next_cfg.push(("mcp_servers", base_codec::json_obj(added)))
+      }
+      out.push(("config", base_codec::json_obj(next_cfg)))
+    } else {
+      out.push(pair)
+    }
+  }
+  if !saw_cfg {
+    let added : Array[(String, base_codec::Json)] = []
+    for s in servers {
+      base_codec::json_obj_set(added, s.name, base_codec::json_obj([("enabled", base_codec::json_bool(false))]))
+    }
+    out.push(("config", base_codec::json_obj([("mcp_servers", base_codec::json_obj(added))])))
+  }
+  out
+}
+
+fn codex_infer_exchange(
+  io : AgentIo,
+  station : host_runtime::CancelToken,
+  stop : host_runtime::CancelToken,
+  options : Array[(String, base_codec::Json)],
+  text : String,
+  heard : Heard,
+  deadline_us : Int64,
+) -> Result[String, Attempt] {
+  let mut next_id = 2
+  let mut pending_id = 1
+  let mut pending_step = CodexInferStep::Init
+  let mut cur_options = options
+  let mut thread_id = ""
+  let mut retried_disable = false
+  let mut inv_servers : Array[CodexMcpEntry] = []
+  let send = fn(method : String, params : base_codec::Json, step : CodexInferStep) -> Result[Unit, String] {
+    let id = next_id
+    next_id = id + 1
+    pending_id = id
+    pending_step = step
+    (io.write)(CodexRequest::{ id: Some(id), method: method, params: params }.to_json() + "\n")
+  }
+  let send_inv_page = fn(tid : Option[String], cursor : Option[String], step : CodexInferStep) -> Result[Unit, String] {
+    let fields : Array[(String, base_codec::Json)] = []
+    match tid {
+      Some(t) => fields.push(("threadId", base_codec::json_str(t)))
+      None => ()
+    }
+    fields.push(("cursor", match cursor { Some(c) => base_codec::json_str(c); None => base_codec::json_null() }))
+    fields.push(("detail", base_codec::json_str("toolsAndAuthOnly")))
+    send("mcpServerStatus/list", base_codec::json_obj(fields), step)
+  }
+  match (io.write)(CodexRequest::{ id: Some(1), method: "initialize", params: base_codec::json_obj([("clientInfo", base_codec::json_obj([("name", base_codec::json_str("stillfail")), ("version", base_codec::json_str("1"))]))]) }.to_json() + "\n") {
+    Ok(_) => ()
+    Err(e) => return Err(attempt_elsewhere("open", e))
+  }
+  let parts = pieces::Pieces::new()
+  let live = parse_codex::Live::new()
+  while true {
+    if clock_monotonic_us() > deadline_us || host_runtime::cancelled(station) {
+      return Err(attempt_timeout())
+    }
+    if host_runtime::cancelled(stop) {
+      return Err(attempt_failed("used_tool", "helper attempted to call a tool"))
+    }
+    let bytes = match (io.read)() {
+      Ok(Out(b)) => b
+      Ok(ErrorStream(_)) => continue
+      Ok(Idle) => continue
+      Ok(Closed) => return Err(attempt_elsewhere("closed", "Codex app-server disconnected"))
+      Err(e) => return Err(attempt_elsewhere("open", e))
+    }
+    for raw in parts.lines(bytes) {
+      if raw.length() > 1048576 {
+        return Err(attempt_failed("other", "oversized Codex reply"))
+      }
+      let frame = match base_codec::json_parse(raw.to_string()) { Ok(f) => f; Err(_) => continue }
+      let method = field(frame, "method")
+      let id = match prop(frame, "id") { Num(n, _) => n.to_int(); _ => -1 }
+      if method != "" && id >= 0 {
+        let failure = RpcFailure::{ jsonrpc: "2.0", id: prop(frame, "id"), error: RpcError::{ code: -32601, message: "unsupported app-server request" } }
+        match (io.write)(failure.to_json() + "\n") { Ok(_) => (); Err(e) => return Err(attempt_elsewhere("open", e)) }
+        continue
+      }
+      if method == "" {
+        if id != pending_id { continue }
+        if !matches_null(prop(frame, "error")) {
+          if pending_step is CodexInferStep::HostMcpPage {
+            return Err(attempt_failed("mcp_exposed", "cannot open a text-only Codex session"))
+          }
+          if (pending_step is CodexInferStep::McpPage || pending_step is CodexInferStep::UnsubscribeRetry) && thread_id != "" {
+            let _ = send("thread/unsubscribe", base_codec::json_obj([("threadId", base_codec::json_str(thread_id))]), CodexInferStep::UnsubscribeRetry)
+            return Err(attempt_failed("mcp_exposed", "cannot open a text-only Codex session"))
+          }
+          return Err(attempt_elsewhere("open", field(prop(frame, "error"), "message")))
+        }
+        match pending_step {
+          CodexInferStep::Init => {
+            match (io.write)(CodexRequest::{ id: None, method: "initialized", params: base_codec::json_obj([]) }.to_json() + "\n") {
+              Ok(_) => ()
+              Err(e) => return Err(attempt_elsewhere("open", e))
+            }
+            inv_servers = []
+            match send_inv_page(None, None, CodexInferStep::HostMcpPage) {
+              Ok(_) => ()
+              Err(e) => return Err(attempt_elsewhere("open", e))
+            }
+          }
+          CodexInferStep::HostMcpPage => {
+            match codex_mcp_inventory_page(prop(frame, "result"), inv_servers) {
+              Err(_) => return Err(attempt_failed("mcp_exposed", "cannot open a text-only Codex session"))
+              Ok(Some(cursor)) => {
+                match send_inv_page(None, Some(cursor), CodexInferStep::HostMcpPage) {
+                  Ok(_) => ()
+                  Err(e) => return Err(attempt_elsewhere("open", e))
+                }
+              }
+              Ok(None) => {
+                let configured : Array[CodexMcpEntry] = []
+                for s in inv_servers {
+                  if !s.has_plugin_id && (s.name != "codex_apps" || s.has_runtime_status) {
+                    configured.push(s)
+                  }
+                }
+                cur_options = codex_disable_servers_in_options(cur_options, configured)
+                match send("thread/start", base_codec::json_obj(cur_options), CodexInferStep::OpenThread) {
+                  Ok(_) => ()
+                  Err(e) => return Err(attempt_elsewhere("open", e))
+                }
+              }
+            }
+          }
+          CodexInferStep::OpenThread => {
+            let tid = field(prop(prop(frame, "result"), "thread"), "id")
+            if tid == "" { return Err(attempt_elsewhere("open", "Codex could not open its thread")) }
+            thread_id = tid
+            inv_servers = []
+            match send_inv_page(Some(tid), None, CodexInferStep::McpPage) {
+              Ok(_) => ()
+              Err(e) => return Err(attempt_elsewhere("open", e))
+            }
+          }
+          CodexInferStep::McpPage => {
+            match codex_mcp_inventory_page(prop(frame, "result"), inv_servers) {
+              Err(_) => {
+                let _ = send("thread/unsubscribe", base_codec::json_obj([("threadId", base_codec::json_str(thread_id))]), CodexInferStep::UnsubscribeRetry)
+                return Err(attempt_failed("mcp_exposed", "cannot open a text-only Codex session"))
+              }
+              Ok(Some(cursor)) => {
+                match send_inv_page(Some(thread_id), Some(cursor), CodexInferStep::McpPage) {
+                  Ok(_) => ()
+                  Err(e) => return Err(attempt_elsewhere("open", e))
+                }
+              }
+              Ok(None) => {
+                let mut any_enabled = false
+                for s in inv_servers {
+                  if s.runtime_status != "disabled" { any_enabled = true; break }
+                }
+                if any_enabled {
+                  if !retried_disable {
+                    retried_disable = true
+                    cur_options = codex_disable_servers_in_options(cur_options, inv_servers)
+                    match send("thread/unsubscribe", base_codec::json_obj([("threadId", base_codec::json_str(thread_id))]), CodexInferStep::UnsubscribeRetry) {
+                      Ok(_) => ()
+                      Err(e) => return Err(attempt_elsewhere("open", e))
+                    }
+                  } else {
+                    let _ = send("thread/unsubscribe", base_codec::json_obj([("threadId", base_codec::json_str(thread_id))]), CodexInferStep::UnsubscribeRetry)
+                    return Err(attempt_failed("mcp_exposed", "cannot open a text-only Codex session"))
+                  }
+                } else {
+                  let input = base_codec::json_arr([base_codec::json_obj([("type", base_codec::json_str("text")), ("text", base_codec::json_str(text))])])
+                  match send("turn/start", base_codec::json_obj([("threadId", base_codec::json_str(thread_id)), ("input", input)]), CodexInferStep::TurnStart) {
+                    Ok(_) => ()
+                    Err(e) => return Err(attempt_elsewhere("open", e))
+                  }
+                }
+              }
+            }
+          }
+          CodexInferStep::UnsubscribeRetry => {
+            match send("thread/start", base_codec::json_obj(cur_options), CodexInferStep::OpenThread) {
+              Ok(_) => ()
+              Err(e) => return Err(attempt_elsewhere("open", e))
+            }
+          }
+          CodexInferStep::TurnStart => ()
+        }
+        continue
+      }
+      let params = match js_json::parse(base_codec::json_stringify(prop(frame, "params"))) { Ok(p) => p; Err(_) => continue }
+      for ev in parse_codex::events(live, method, params) {
+        let e = match base_codec::json_parse(js_json::stringify(ev)) { Ok(j) => j; Err(_) => continue }
+        match field(e, "type") {
+          "live" => heard.step(prop(e, "event"), stop)
+          "turnEnded" => {
+            let o = prop(e, "outcome")
+            return match field(o, "kind") {
+              "completed" => ended(heard, Ok(()), false)
+              "failed" => Err(attempt_failed(field(o, "reason"), field(o, "message")))
+              other => Err(Attempt::{ reason: other, message: "turn ended " + other, retryable: false, skip: false, timeout: false })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  Err(attempt_elsewhere("closed", "Codex app-server closed"))
+}
+
 // A Codex app-server of the exchange's own (codex.ts: a thread started with the text-only settings, one turn on it), its
 // notifications heard as the Codex driver tells them (parse_codex `events`).
 fn exchange_codex(w : World, spec : station_drivers::DriverLaunchSpec, text : String, heard : Heard, deadline_us : Int64, station : host_runtime::CancelToken) -> Result[String,Attempt] {
   let argv = [spec.program]
   for a in spec.args { argv.push(a) }
-  let env : Map[String,String] = Map::new()
-  for pair in spec.env { let (k,v) = pair; env.set(k,v) }
+  let env : Map[String, String] = Map::new()
+  for pair in spec.env {
+    let (k, v) = pair
+    env.set(k, v)
+  }
   let stop = host_runtime::CancelToken::new()
   let options = match base_codec::json_parse(spec.mcp_config_json.unwrap_or("{}")) { Ok(Obj(fields)) => fields; _ => [] }
-  let mut answer : Result[String,Attempt] = Err(attempt_elsewhere("closed","Codex app-server closed"))
-  let ran = host_runtime::with_child(w,argv,proc::SpawnOptions::{..proc::spawn_options(),cwd:spec.cwd,env_set:env,clear_env:true},fn(child : proc::Child) -> Result[Unit,String] {
-    let send = fn(id : Int, method : String, params : base_codec::Json) -> Result[Unit,String] {
-      write_line(w,child,CodexRequest::{id:Some(id),method:method,params:params}.to_json()+"\n")
-    }
-    send(1,"initialize",base_codec::json_obj([("clientInfo",base_codec::json_obj([("name",base_codec::json_str("stillfail")),("version",base_codec::json_str("1"))]))]))?
-    let parts = pieces::Pieces::new()
-    let live = parse_codex::Live::new()
-    while true {
-      if clock_monotonic_us() > deadline_us || host_runtime::cancelled(station) { answer = Err(attempt_timeout()); return Ok(()) }
-      if host_runtime::cancelled(stop) { answer = Err(attempt_failed("used_tool","helper attempted to call a tool")); return Ok(()) }
-      let _ = proc::child_read_stderr_timeout(w,child,65536,0)?
-      let bytes = match proc::child_read_stdout_timeout(w,child,16384,50)? {
-        Data(b) => b
-        Timeout => continue
-        Eof => { answer = Err(attempt_elsewhere("closed","Codex app-server disconnected")); return Ok(()) }
-      }
-      for raw in parts.lines(bytes) {
-        if raw.length() > 1048576 { answer = Err(attempt_failed("other","oversized Codex reply")); return Ok(()) }
-        let frame = match base_codec::json_parse(raw.to_string()) { Ok(f) => f; Err(_) => continue }
-        let method = field(frame,"method")
-        let id = match prop(frame,"id") { Num(n,_) => n.to_int(); _ => -1 }
-        if method != "" && id >= 0 {
-          // (the helper has no tools: whatever the app-server asks of it is refused)
-          let failure = RpcFailure::{jsonrpc:"2.0",id:prop(frame,"id"),error:RpcError::{code:-32601,message:"unsupported app-server request"}}
-          write_line(w,child,failure.to_json()+"\n")?
-          continue
-        }
-        if method == "" {
-          if !matches_null(prop(frame,"error")) { answer = Err(attempt_elsewhere("open",field(prop(frame,"error"),"message"))); return Ok(()) }
-          if id == 1 {
-            write_line(w,child,CodexRequest::{id:None,method:"initialized",params:base_codec::json_obj([])}.to_json()+"\n")?
-            send(2,"thread/start",base_codec::json_obj(options))?
-          } else if id == 2 {
-            let tid = field(prop(prop(frame,"result"),"thread"),"id")
-            if tid == "" { answer = Err(attempt_elsewhere("open","Codex could not open its thread")); return Ok(()) }
-            let input = base_codec::json_arr([base_codec::json_obj([("type",base_codec::json_str("text")),("text",base_codec::json_str(text))])])
-            send(3,"turn/start",base_codec::json_obj([("threadId",base_codec::json_str(tid)),("input",input)]))?
-          }
-          continue
-        }
-        let params = match js_json::parse(base_codec::json_stringify(prop(frame,"params"))) { Ok(p) => p; Err(_) => continue }
-        for ev in parse_codex::events(live,method,params) {
-          let e = match base_codec::json_parse(js_json::stringify(ev)) { Ok(j) => j; Err(_) => continue }
-          match field(e,"type") {
-            "live" => heard.step(prop(e,"event"),stop)
-            "turnEnded" => {
-              let o = prop(e,"outcome")
-              answer = match field(o,"kind") {
-                "completed" => ended(heard,Ok(()),false)
-                "failed" => Err(attempt_failed(field(o,"reason"),field(o,"message")))
-                other => Err(Attempt::{reason:other,message:"turn ended " + other,retryable:false,skip:false,timeout:false})
-              }
-              return Ok(())
-            }
-            _ => ()
-          }
-        }
-      }
-    }
+  let mut answer : Result[String, Attempt] = Err(attempt_elsewhere("closed", "Codex app-server closed"))
+  let ran = host_runtime::with_child(w, argv, proc::SpawnOptions::{ ..proc::spawn_options(), cwd: spec.cwd, env_set: env, clear_env: true }, fn(child : proc::Child) -> Result[Unit, String] {
+    answer = codex_infer_exchange(child_io(w, child, 50, station), station, stop, options, text, heard, deadline_us)
     Ok(())
   })
-  match ran { Err(e) if answer.is_err() => match answer { Err(a) if a.reason == "closed" => Err(attempt_elsewhere("open",e)); _ => answer }; _ => answer }
+  match ran { Err(e) if answer.is_err() => match answer { Err(a) if a.reason == "closed" => Err(attempt_elsewhere("open", e)); _ => answer }; _ => answer }
 }
 
 // A keyed profile's chat completion (title-completion.ts `completeTitle`): the profile's own endpoint and key, no tools,

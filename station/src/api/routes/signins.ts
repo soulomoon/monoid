@@ -8,7 +8,8 @@
 import { FARVIEW_UNSUPPORTED, type SignIns } from "../../vault/signin.ts";
 import { loginRuleOf } from "../../browser/login-match.ts";
 import type { Route } from "../admin.ts";
-import { type Answer, type Request, json } from "../request.ts";
+import { type Answer, type Request, json, refusalFields } from "../request.ts";
+import { signinRefusalCode } from "../../vault/refusal-codes.ts";
 
 function body(r: Request): any {
   try {
@@ -22,7 +23,7 @@ function body(r: Request): any {
 const answered = (why: string | null): Answer =>
   why === null
     ? json(200, JSON.stringify({ ok: true }))
-    : json(409, JSON.stringify({ error: why, code: why === FARVIEW_UNSUPPORTED ? "signin_farview_unsupported" : "signin_refused" }));
+    : json(409, JSON.stringify(refusalFields(why, signinRefusalCode(why), { code: why === FARVIEW_UNSUPPORTED ? "signin_farview_unsupported" : "signin_refused" })));
 
 export const routes = (signIns: SignIns): Route[] => {
   const id = (r: Request) => decodeURIComponent(r.path.split("/")[3] ?? "");

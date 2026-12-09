@@ -1,0 +1,753 @@
+import "base_codec"
+import "host_runtime"
+import "http"
+
+// Extended Slack and Feishu surface operations used by `connect.call`
+// (Node `station/src/slack/surface.ts` and `station/src/feishu/surface.ts`).
+
+let SLACK_SURFACE_RETRIES : Int = 5
+
+fn slack_surface_retry_after_ms(head : String) -> Int {
+  for raw_line in head.split("\n") {
+    let line = raw_line.trim()
+    let colon = line.index_of(":")
+    if colon > 0 && http::ascii_lower(line.slice(0, colon).trim()) == "retry-after" {
+      let said = line.slice(colon + 1, line.length()).trim()
+      if said.length() == 0 { return 1000 }
+      let mut all_digits = true
+      for i in 0..<said.length() {
+        let c = said.code_unit_at(i)
+        if c < 48 || c > 57 { all_digits = false; break }
+      }
+      if !all_digits { return 1000 }
+      match base_codec::parse_int64_str(said) {
+        Some(secs) if secs >= 0L => {
+          let capped = if secs > 300L { 300L } else { secs }
+          return (capped * 1000L).to_int()
+        }
+        _ => return 1000
+      }
+    }
+  }
+  1000
+}
+
+fn slack_surface_sleep_cancellable(w : World, stop : Option[host_runtime::CancelToken], ms : Int) -> Bool {
+  match stop {
+    Some(tok) => {
+      if host_runtime::cancelled(tok) { return false }
+      if ms <= 0 { return true }
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, tok)
+      match opened {
+        Ok(poll) => {
+          let ok = poll.wait(w, ms).is_ok() && !host_runtime::cancelled(tok)
+          poll.close(w)
+          ok
+        }
+        Err(_) => {
+          sleep_ms(w, ms)
+          !host_runtime::cancelled(tok)
+        }
+      }
+    }
+    None => {
+      if ms > 0 { sleep_ms(w, ms) }
+      true
+    }
+  }
+}
+
+fn slack_surface_429_wait_step(attempt : Int, head : String, wait_fn : (Int) -> Bool) -> Result[Bool, String] {
+  if attempt >= SLACK_SURFACE_RETRIES { return Ok(false) }
+  let wait_ms = slack_surface_retry_after_ms(head)
+  if !wait_fn(wait_ms) { return Err("Slack request cancelled") }
+  Ok(true)
+}
+
+fn slack_post_form(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  method : String,
+  params : Array[(String, base_codec::Json)],
+  stop : Option[host_runtime::CancelToken] = None,
+) -> Result[base_codec::Json, String] {
+  let cfg = find_connect_cfg(w, data, "slack", connect_id, want_ws, home_ws)?
+  if cfg.slack_bot_token == "" { return Err("Slack connect has no bot token") }
+  let url = slack_base_url(w) + "/" + method
+  let body = form_encode_json(base_codec::json_obj(params))
+  let req_headers = [
+    ("Authorization", "Bearer " + cfg.slack_bot_token),
+    ("Content-Type", "application/x-www-form-urlencoded"),
+  ]
+  let mut attempt = 0
+  let mut status = 0
+  let mut resp = ""
+  while true {
+    match stop { Some(tok) if host_runtime::cancelled(tok) => return Err("Slack " + method + " cancelled"); _ => () }
+    let (st, text, head) = match match stop {
+      Some(tok) => http_request_head_cancel(w, tok, "POST", url, req_headers, body, 15000)
+      None => http_request_head("POST", url, req_headers, body, 15000)
+    } {
+      Ok(r) => r
+      Err(e) => return Err("Slack " + method + " failed: " + e)
+    }
+    if st == 429 {
+      let should_retry = slack_surface_429_wait_step(attempt, head, fn(ms : Int) -> Bool { slack_surface_sleep_cancellable(w, stop, ms) })?
+      if should_retry { attempt = attempt + 1; continue }
+    }
+    status = st
+    resp = text
+    break
+  }
+  if status < 200 || status >= 300 {
+    return Err("Slack " + method + " returned HTTP " + status.to_string())
+  }
+  match base_codec::json_parse(resp) {
+    Ok(j) => {
+      if !j_bool(j, "ok", false) {
+        return Err("Slack " + method + " failed: " + j_str(j, "error"))
+      }
+      Ok(j)
+    }
+    Err(_) => Err("invalid Slack " + method + " response")
+  }
+}
+
+/// Phase 1 of Slack attachment post (Node `slack/surface.ts:464-470,979-991`):
+/// uploads all staged files BEFORE `chat.postMessage` so an upload failure never sends duplicate text,
+/// auto-zipping Slack Connect blocked extensions when `channel` is externally shared.
+pub fn slack_upload_external(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  files : Array[(String, String, Int64)],
+  channel : String = "",
+) -> Result[Array[(String, String)], String] {
+  slack_upload_external_impl(w, data, connect_id, want_ws, home_ws, channel, files)
+}
+
+/// Phase 2 of Slack attachment post (`files.completeUploadExternal`, Node `slack/surface.ts:510-530`).
+pub fn slack_complete_external(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  channel : String,
+  thread_ts : String,
+  uploaded : Array[(String, String)],
+) -> Result[String, String] {
+  if uploaded.length() == 0 { return Ok("") }
+  let list : Array[base_codec::Json] = []
+  for item in uploaded {
+    let (file_id, name) = item
+    list.push(base_codec::json_obj([("id", base_codec::json_str(file_id)), ("title", base_codec::json_str(name))]))
+  }
+  let complete_params : Array[(String, base_codec::Json)] = [
+    ("files", base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(list)))),
+    ("channel_id", base_codec::json_str(channel)),
+  ]
+  if thread_ts != "" {
+    complete_params.push(("thread_ts", base_codec::json_str(thread_ts)))
+  }
+  let shared = slack_post_form(w, data, connect_id, want_ws, home_ws, "files.completeUploadExternal", complete_params)?
+  Ok(j_str(shared, "ts"))
+}
+
+fn slack_edit_message_with(
+  channel : String,
+  ts : String,
+  text : String,
+  blocks : Option[base_codec::Json],
+  post_form : (Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String],
+) -> Result[Bool, String] {
+  let make_params = fn(t : String) -> Array[(String, base_codec::Json)] {
+    let params : Array[(String, base_codec::Json)] = [
+      ("channel", base_codec::json_str(channel)),
+      ("ts", base_codec::json_str(ts)),
+      ("text", base_codec::json_str(t)),
+    ]
+    match blocks {
+      Some(b) => {
+        params.push(("blocks", b))
+        params.push(("unfurl_links", base_codec::json_str("false")))
+      }
+      None => ()
+    }
+    params
+  }
+  let has_blocks = match blocks { Some(Arr(xs)) => xs.length() > 0; _ => false }
+  let first = slack_update_text(text, SLACK_UPDATE_TEXT_BYTES)
+  match post_form(make_params(first)) {
+    Ok(_) => Ok(true)
+    Err(e) if has_blocks && e.contains("msg_too_long") => {
+      let shorter = slack_update_text(text, SLACK_UPDATE_TEXT_FALLBACK_BYTES)
+      if shorter == first { return Err(e) }
+      let _ = post_form(make_params(shorter))?
+      Ok(true)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+/// Edits a Slack message in place (`chat.update`), matching Node `station/src/slack/surface.ts:871-882`.
+pub fn slack_edit_message(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  channel : String,
+  ts : String,
+  text : String,
+  blocks : Option[base_codec::Json] = None,
+  stop : Option[host_runtime::CancelToken] = None,
+) -> Result[Bool, String] {
+  slack_edit_message_with(channel, ts, text, blocks, fn(params : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+    slack_post_form(w, data, connect_id, want_ws, home_ws, "chat.update", params, stop=stop)
+  })
+}
+
+fn parse_slack_ts_double(s : String) -> Option[Double] {
+  let t = s.trim()
+  if t == "" { return None }
+  match base_codec::json_parse(t) {
+    Ok(Num(n, _)) => Some(n)
+    _ => None
+  }
+}
+
+/// Reads thread replies from Slack (`conversations.replies`), paginating to exhaustion,
+/// preserving `files` and `fromBot` (matching `bot_id` or `bot_user_id`), filtering strictly `ts < before`,
+/// and returning the last `limit` messages (Node `slack/surface.ts:1157-1186`).
+pub fn slack_thread_history(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  bot_user_id : String,
+  channel : String,
+  thread_ts : String,
+  before : String,
+  limit : Int,
+) -> Result[base_codec::Json, String] {
+  let lim = if limit <= 0 { 50 } else { limit }
+  let (resolved_bot_user, resolved_bot_id) = if bot_user_id != "" {
+    (bot_user_id, "")
+  } else {
+    slack_auth_ids(w, data, connect_id, want_ws, home_ws)
+  }
+  let all : Array[base_codec::Json] = []
+  let mut cursor = ""
+  while true {
+    let params : Array[(String, base_codec::Json)] = [
+      ("channel", base_codec::json_str(channel)),
+      ("ts", base_codec::json_str(thread_ts)),
+      ("limit", base_codec::json_str("200")),
+    ]
+    if cursor != "" { params.push(("cursor", base_codec::json_str(cursor))) }
+    let res = slack_post_form(w, data, connect_id, want_ws, home_ws, "conversations.replies", params)?
+    match base_codec::json_get(res, "messages") {
+      Some(Arr(msgs)) => {
+        for m in msgs {
+          let ts = j_str(m, "ts")
+          let m_user = j_str(m, "user")
+          let m_bot = j_str(m, "bot_id")
+          let is_own = (resolved_bot_id != "" && m_bot == resolved_bot_id) || (resolved_bot_user != "" && m_user == resolved_bot_user)
+          let by = if m_user != "" { m_user } else { m_bot }
+          let user = if is_own && resolved_bot_user != "" { resolved_bot_user } else if by != "" { by } else { "unknown" }
+          let from_bot = m_bot != "" || (resolved_bot_user != "" && user == resolved_bot_user)
+          let files = slack_message_files(m)
+          let fields : Array[(String, base_codec::Json)] = [
+            ("ts", base_codec::json_str(ts)),
+            ("user", base_codec::json_str(user)),
+            ("text", base_codec::json_str(slack_message_text(m))),
+            ("fromBot", base_codec::json_bool(from_bot)),
+          ]
+          if files.length() > 0 { fields.push(("files", base_codec::json_arr(files))) }
+          all.push(base_codec::json_obj(fields))
+        }
+      }
+      _ => ()
+    }
+    let meta = base_codec::json_get(res, "response_metadata").unwrap_or(base_codec::json_null())
+    let next = j_str(meta, "next_cursor")
+    if next == "" { break }
+    cursor = next
+  }
+  let until_opt = parse_slack_ts_double(before)
+  let earlier : Array[base_codec::Json] = []
+  for m in all {
+    match until_opt {
+      Some(until) => {
+        let mv = parse_slack_ts_double(j_str(m, "ts")).unwrap_or(0.0)
+        if mv < until { earlier.push(m) }
+      }
+      None => earlier.push(m)
+    }
+  }
+  let start = if earlier.length() > lim { earlier.length() - lim } else { 0 }
+  let sliced : Array[base_codec::Json] = []
+  for i in start..<earlier.length() { sliced.push(earlier[i]) }
+  Ok(base_codec::json_arr(sliced))
+}
+
+/// Looks up a Slack user ID by email (`users.lookupByEmail`, Node `slack/surface.ts` `userOf`).
+pub fn slack_user_of(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  email : String,
+) -> Option[String] {
+  let clean = http::ascii_lower(email.trim())
+  if clean == "" { return None }
+  let res = match slack_post_form(w, data, connect_id, want_ws, home_ws, "users.lookupByEmail", [
+    ("email", base_codec::json_str(clean)),
+  ]) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let user = base_codec::json_get(res, "user").unwrap_or(base_codec::json_null())
+  let uid = j_str(user, "id")
+  if uid != "" { Some(uid) } else { None }
+}
+
+/// Fetches a Slack user (`users.info`) for `person`/`userName`/`userEmail`.
+pub fn slack_user_info(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  user : String,
+) -> Result[base_codec::Json, String] {
+  let res = slack_post_form(w, data, connect_id, want_ws, home_ws, "users.info", [
+    ("user", base_codec::json_str(user)),
+  ])?
+  Ok(base_codec::json_get(res, "user").unwrap_or(base_codec::json_null()))
+}
+
+/// Fetches a Slack channel (`conversations.info`) for `channel`/`channelName`.
+pub fn slack_channel_info(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  channel : String,
+) -> Result[base_codec::Json, String] {
+  let res = slack_post_form(w, data, connect_id, want_ws, home_ws, "conversations.info", [
+    ("channel", base_codec::json_str(channel)),
+  ])?
+  Ok(base_codec::json_get(res, "channel").unwrap_or(base_codec::json_null()))
+}
+
+/// Parses and validates a Feishu JSON response (`station/src/feishu/web.ts:108-120`):
+/// checks both HTTP status and JSON business `code === 0` (even when HTTP is 200).
+fn feishu_check_json_response(st : Int, resp : String, label : String) -> Result[base_codec::Json, String] {
+  let parsed = if resp.trim() == "" {
+    base_codec::json_obj([])
+  } else {
+    match base_codec::json_parse(resp) {
+      Ok(j) => j
+      Err(_) => return Err(label + " invalid JSON (HTTP " + st.to_string() + ")")
+    }
+  }
+  let code = match base_codec::json_get(parsed, "code") {
+    Some(Num(n, _)) => n.to_int()
+    _ => if st >= 200 && st < 300 { 0 } else { st }
+  }
+  if code != 0 {
+    let msg = { let m = j_str(parsed, "msg"); if m != "" { m } else { "HTTP " + st.to_string() } }
+    return Err(label + " failed (code " + code.to_string() + "): " + msg)
+  }
+  Ok(parsed)
+}
+
+let FEISHU_EMAIL_CACHE : Mutex[Map[String, String]] = Mutex::new(Map::new())
+
+/// Resolves an email address to a Feishu `open_id` via `contact/v3/users/batch_get_id`
+/// (Node `station/src/feishu/surface.ts:519-534`), caching positive lookups per `(base, app_id, email)`.
+fn feishu_resolve_open_id(base : String, app_id : String, tok : String, target : String) -> Result[String, String] {
+  if target.starts_with("ou_") { return Ok(target) }
+  let email = http::ascii_lower(target.trim())
+  if email == "" { return Err("no Feishu user found for empty email") }
+  let cache_key = base + "\n" + app_id + "\n" + email
+  let cached : Option[String] = {
+    let g = FEISHU_EMAIL_CACHE.lock()
+    let v = g.get(cache_key)
+    FEISHU_EMAIL_CACHE.unlock()
+    v
+  }
+  match cached {
+    Some(uid) if uid != "" => return Ok(uid)
+    _ => ()
+  }
+  let hdrs = [("Authorization", "Bearer " + tok), ("Content-Type", "application/json; charset=utf-8")]
+  let body = base_codec::json_stringify(base_codec::json_obj([("emails", base_codec::json_arr([base_codec::json_str(email)]))]))
+  let (st, resp, _) = match http_request("POST", base + "/open-apis/contact/v3/users/batch_get_id?user_id_type=open_id", hdrs, body, 15000) {
+    Ok(r) => r
+    Err(_) => return Err("cannot look up Feishu user by email " + email + " (enable contact:user.id:readonly or pass their ou_ open_id directly)")
+  }
+  let parsed = feishu_check_json_response(st, resp, "cannot look up Feishu user by email " + email)?
+  let d = base_codec::json_get(parsed, "data").unwrap_or(base_codec::json_null())
+  match base_codec::json_get(d, "user_list") {
+    Some(Arr(users)) => {
+      for u in users {
+        if http::ascii_lower(j_str(u, "email")) == email {
+          let uid = j_str(u, "user_id")
+          if uid != "" {
+            let g = FEISHU_EMAIL_CACHE.lock()
+            g.set(cache_key, uid)
+            FEISHU_EMAIL_CACHE.unlock()
+            return Ok(uid)
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  Err("no Feishu user found for email " + email)
+}
+
+/// Looks up a Feishu user `open_id` by email (`userOf`, Node `feishu/surface.ts`).
+pub fn feishu_user_of(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  email : String,
+) -> Option[String] {
+  let cfg = match find_connect_cfg(w, data, "feishu", connect_id, want_ws, home_ws) {
+    Ok(c) => c
+    Err(_) => return None
+  }
+  if cfg.feishu_app_id == "" || cfg.feishu_app_secret == "" { return None }
+  let base = feishu_base_url(w, cfg.feishu_domain)
+  let email_key = http::ascii_lower(email.trim())
+  if email_key != "" {
+    let cache_key = base + "\n" + cfg.feishu_app_id + "\n" + email_key
+    let cached : Option[String] = {
+      let g = FEISHU_EMAIL_CACHE.lock()
+      let v = g.get(cache_key)
+      FEISHU_EMAIL_CACHE.unlock()
+      v
+    }
+    match cached {
+      Some(uid) if uid != "" => return Some(uid)
+      _ => ()
+    }
+  }
+  let tok = match feishu_tenant_token(base, cfg.feishu_app_id, cfg.feishu_app_secret) {
+    Ok(t) => t
+    Err(_) => return None
+  }
+  match feishu_resolve_open_id(base, cfg.feishu_app_id, tok, email) {
+    Ok(uid) if uid != "" => Some(uid)
+    _ => None
+  }
+}
+
+/// Begins a Feishu conversation (`station/src/feishu/surface.ts:546-605`):
+/// resolves email -> `open_id`, reuses existing flat DM thread root when `directThreads=false`,
+/// checks both HTTP status and Feishu JSON business `code === 0`, and returns `(channel, thread_ts, message_id, joined)`.
+pub fn feishu_begin_message(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  target : String,
+  text : String,
+  files : Array[String],
+  card : Option[base_codec::Json],
+) -> Result[(String, String, String, Bool), String] {
+  let cfg = find_connect_cfg(w, data, "feishu", connect_id, want_ws, home_ws)?
+  if cfg.feishu_app_id == "" || cfg.feishu_app_secret == "" {
+    return Err("Feishu connect missing app credentials")
+  }
+  let direct = !target.starts_with("oc_")
+  if direct && card.is_some() && !cfg.feishu_direct_threads {
+    return Err("cannot attach an interactive card when messaging a Feishu user by open_id/email while directThreads is off (their reply goes to their own DM session); ask in plain text or turn on directThreads")
+  }
+  let base = feishu_base_url(w, cfg.feishu_domain)
+  let tok = feishu_tenant_token(base, cfg.feishu_app_id, cfg.feishu_app_secret)?
+  let receive_id = if direct { feishu_resolve_open_id(base, cfg.feishu_app_id, tok, target)? } else { target }
+  let auth = "Authorization: Bearer " + tok
+  let uploaded : Array[(String, String, String)] = []
+  for fpath in files {
+    uploaded.push(feishu_upload_attachment(base, auth, fpath)?)
+  }
+  let hdrs = [
+    ("Authorization", "Bearer " + tok),
+    ("Content-Type", "application/json; charset=utf-8"),
+  ]
+  let id_type = if direct { "open_id" } else { "chat_id" }
+  let post_url = base + "/open-apis/im/v1/messages?receive_id_type=" + id_type
+  let sends : Array[(String, String)] = match card {
+    Some(c) => [("interactive", build_feishu_card_json(text, c, ""))]
+    None => {
+      let posts = feishu_text_posts(text)
+      let out : Array[(String, String)] = []
+      for p in posts { out.push(("post", p)) }
+      out
+    }
+  }
+  let mut first_type = ""
+  let mut first_content = ""
+  let mut rest_sends_start = 1
+  let mut rest_upload_start = 0
+  if sends.length() > 0 {
+    first_type = sends[0].0
+    first_content = sends[0].1
+  } else if uploaded.length() > 0 {
+    let (key, mtype, key_field) = uploaded[0]
+    first_type = mtype
+    first_content = base_codec::json_stringify(base_codec::json_obj([(key_field, base_codec::json_str(key))]))
+    rest_sends_start = 0
+    rest_upload_start = 1
+  } else {
+    return Err("nothing to post")
+  }
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("receive_id", base_codec::json_str(receive_id)),
+    ("msg_type", base_codec::json_str(first_type)),
+    ("content", base_codec::json_str(first_content)),
+  ]))
+  let (st, resp, _) = match http_request("POST", post_url, hdrs, body, 15000) {
+    Ok(r) => r
+    Err(_) => return Err("Feishu post failed")
+  }
+  let parsed = feishu_check_json_response(st, resp, "Feishu post")?
+  let d = base_codec::json_get(parsed, "data").unwrap_or(base_codec::json_null())
+  let msg_id = j_str(d, "message_id")
+  if msg_id == "" { return Err("Feishu post missing message_id") }
+  let mut chat_id = if direct { j_str(d, "chat_id") } else { target }
+  if direct && chat_id == "" {
+    let (gst, gresp, _) = match http_request("GET", base + "/open-apis/im/v1/messages/" + msg_id, [("Authorization", "Bearer " + tok)], "", 15000) {
+      Ok(r) => r
+      Err(_) => return Err("Feishu message lookup failed")
+    }
+    let gj = feishu_check_json_response(gst, gresp, "Feishu message lookup")?
+    let items = base_codec::json_get(base_codec::json_get(gj, "data").unwrap_or(base_codec::json_null()), "items").unwrap_or(base_codec::json_arr([]))
+    match items {
+      Arr(xs) if xs.length() > 0 => chat_id = j_str(xs[0], "chat_id")
+      _ => ()
+    }
+  }
+  if chat_id == "" { return Err("feishu gave no chat_id") }
+  let (thread_ts, joined) = if direct {
+    if cfg.feishu_direct_threads {
+      let _ = feishu_threads_heard_topic(data, connect_id, msg_id, msg_id)
+      (msg_id, true)
+    } else {
+      let cur = feishu_threads_current(data, connect_id, chat_id)
+      let root = match cur {
+        Some(c) if c != "" => c
+        _ => {
+          let _ = feishu_threads_begin(data, connect_id, chat_id, msg_id)
+          msg_id
+        }
+      }
+      (root, false)
+    }
+  } else {
+    let topic = j_str(d, "thread_id")
+    if topic != "" {
+      let _ = feishu_threads_heard_topic(data, connect_id, topic, msg_id)
+      (topic, false)
+    } else {
+      if cfg.feishu_threads {
+        let _ = feishu_threads_heard_topic(data, connect_id, msg_id, msg_id)
+      } else {
+        let _ = feishu_threads_begin(data, connect_id, chat_id, msg_id)
+      }
+      (msg_id, false)
+    }
+  }
+  match card {
+    Some(c) if !direct || cfg.feishu_direct_threads => {
+      let updated_card = build_feishu_card_json(text, c, thread_ts)
+      let patch_body = base_codec::json_stringify(base_codec::json_obj([("content", base_codec::json_str(updated_card))]))
+      let (pst, presp, _) = match http_request("PATCH", base + "/open-apis/im/v1/messages/" + msg_id, hdrs, patch_body, 15000) {
+        Ok(r) => r
+        Err(_) => return Err("Feishu card patch failed")
+      }
+      let _ = feishu_check_json_response(pst, presp, "Feishu card patch")?
+    }
+    _ => ()
+  }
+  let follow_url = if direct && cfg.feishu_direct_threads {
+    base + "/open-apis/im/v1/messages/" + msg_id + "/reply"
+  } else {
+    base + "/open-apis/im/v1/messages?receive_id_type=chat_id"
+  }
+  for i in rest_sends_start..<sends.length() {
+    let (mtype, content_str) = sends[i]
+    let ffields : Array[(String, base_codec::Json)] = [
+      ("msg_type", base_codec::json_str(mtype)),
+      ("content", base_codec::json_str(content_str)),
+    ]
+    if !(direct && cfg.feishu_direct_threads) {
+      ffields.push(("receive_id", base_codec::json_str(chat_id)))
+    }
+    let (fst, fresp, _) = match http_request("POST", follow_url, hdrs, base_codec::json_stringify(base_codec::json_obj(ffields)), 15000) {
+      Ok(r) => r
+      Err(_) => return Err("Feishu post failed")
+    }
+    let _ = feishu_check_json_response(fst, fresp, "Feishu post")?
+  }
+  for i in rest_upload_start..<uploaded.length() {
+    let (key, mtype, key_field) = uploaded[i]
+    let fcontent = base_codec::json_stringify(base_codec::json_obj([(key_field, base_codec::json_str(key))]))
+    let ffields : Array[(String, base_codec::Json)] = [
+      ("msg_type", base_codec::json_str(mtype)),
+      ("content", base_codec::json_str(fcontent)),
+    ]
+    if !(direct && cfg.feishu_direct_threads) {
+      ffields.push(("receive_id", base_codec::json_str(chat_id)))
+    }
+    let (fst, fresp, _) = match http_request("POST", follow_url, hdrs, base_codec::json_stringify(base_codec::json_obj(ffields)), 15000) {
+      Ok(r) => r
+      Err(_) => return Err("Feishu file message failed")
+    }
+    let _ = feishu_check_json_response(fst, fresp, "Feishu file message")?
+  }
+  Ok((chat_id, thread_ts, msg_id, joined))
+}
+
+/// Reads Feishu thread history (`station/src/feishu/surface.ts:761-786`), stopping at `before`
+/// and returning the last `limit` messages.
+pub fn feishu_thread_history(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  thread_ts : String,
+  before : String,
+  limit : Int,
+) -> Result[base_codec::Json, String] {
+  let cfg = find_connect_cfg(w, data, "feishu", connect_id, want_ws, home_ws)?
+  if cfg.feishu_app_id == "" || cfg.feishu_app_secret == "" {
+    return Err("Feishu connect missing app credentials")
+  }
+  let base = feishu_base_url(w, cfg.feishu_domain)
+  let tok = feishu_tenant_token(base, cfg.feishu_app_id, cfg.feishu_app_secret)?
+  let hdrs = [("Authorization", "Bearer " + tok)]
+  let mut container = thread_ts
+  if !container.starts_with("omt_") {
+    let (gst, gresp, _) = match http_request("GET", base + "/open-apis/im/v1/messages/" + container, hdrs, "", 15000) {
+      Ok(r) => r
+      Err(_) => return Err("Feishu message lookup failed")
+    }
+    if gst < 200 || gst >= 300 { return Ok(base_codec::json_arr([])) }
+    container = match base_codec::json_parse(gresp) {
+      Ok(gj) => {
+        let items = base_codec::json_get(base_codec::json_get(gj, "data").unwrap_or(base_codec::json_null()), "items").unwrap_or(base_codec::json_arr([]))
+        match items {
+          Arr(xs) if xs.length() > 0 => j_str(xs[0], "thread_id")
+          _ => ""
+        }
+      }
+      Err(_) => ""
+    }
+    if container == "" { return Ok(base_codec::json_arr([])) }
+  }
+  let lim = if limit <= 0 { 50 } else { limit }
+  let all : Array[base_codec::Json] = []
+  let mut token = ""
+  while true {
+    let mut url = base + "/open-apis/im/v1/messages?container_id_type=thread&container_id=" + url_encode_form_part(container) + "&sort_type=ByCreateTimeAsc&page_size=50"
+    if token != "" { url = url + "&page_token=" + url_encode_form_part(token) }
+    let (st, resp, _) = match http_request("GET", url, hdrs, "", 15000) {
+      Ok(r) => r
+      Err(_) => return Err("Feishu history request failed")
+    }
+    let parsed = feishu_check_json_response(st, resp, "Feishu history")?
+    let d = base_codec::json_get(parsed, "data").unwrap_or(base_codec::json_null())
+    let mut stopped = false
+    match base_codec::json_get(d, "items") {
+      Some(Arr(items)) => {
+        for item in items {
+          let mid = j_str(item, "message_id")
+          if before != "" && mid == before {
+            stopped = true
+            break
+          }
+          let sender = base_codec::json_get(item, "sender").unwrap_or(base_codec::json_null())
+          let from_bot = j_str(sender, "sender_type") == "app"
+          let user = j_str(sender, "id")
+          let mtype = j_str(item, "msg_type")
+          let body_str = j_str(base_codec::json_get(item, "body").unwrap_or(base_codec::json_null()), "content")
+          let files : Array[base_codec::Json] = []
+          let text = if mtype == "image" {
+            match base_codec::json_parse(body_str) {
+              Ok(bj) => {
+                let ikey = j_str(bj, "image_key")
+                if ikey != "" {
+                  files.push(base_codec::json_obj([
+                    ("id", base_codec::json_str(ikey)),
+                    ("name", base_codec::json_str("image.png")),
+                    ("size", base_codec::json_int(0)),
+                    ("url", base_codec::json_str("feishu:image:" + mid + ":" + ikey)),
+                  ]))
+                }
+              }
+              Err(_) => ()
+            }
+            ""
+          } else if mtype == "file" || mtype == "media" || mtype == "audio" {
+            match base_codec::json_parse(body_str) {
+              Ok(bj) => {
+                let fkey = j_str(bj, "file_key")
+                let fname = { let n = j_str(bj, "file_name"); if n != "" { n } else { "file" } }
+                if fkey != "" {
+                  files.push(base_codec::json_obj([
+                    ("id", base_codec::json_str(fkey)),
+                    ("name", base_codec::json_str(fname)),
+                    ("size", base_codec::json_int(0)),
+                    ("url", base_codec::json_str("feishu:file:" + mid + ":" + fkey)),
+                  ]))
+                }
+              }
+              Err(_) => ()
+            }
+            ""
+          } else {
+            for img in feishu_extract_post_images(body_str, mid) { files.push(img) }
+            feishu_extract_body_text(body_str)
+          }
+          let fields : Array[(String, base_codec::Json)] = [
+            ("ts", base_codec::json_str(mid)),
+            ("user", base_codec::json_str(user)),
+            ("text", base_codec::json_str(text)),
+            ("fromBot", base_codec::json_bool(from_bot)),
+          ]
+          if files.length() > 0 {
+            fields.push(("files", base_codec::json_arr(files)))
+          }
+          all.push(base_codec::json_obj(fields))
+        }
+      }
+      _ => ()
+    }
+    if stopped { break }
+    let next = j_str(d, "page_token")
+    if !j_bool(d, "has_more", false) || next == "" { break }
+    token = next
+  }
+  let start = if all.length() > lim { all.length() - lim } else { 0 }
+  let sliced : Array[base_codec::Json] = []
+  for i in start..<all.length() { sliced.push(all[i]) }
+  Ok(base_codec::json_arr(sliced))
+}

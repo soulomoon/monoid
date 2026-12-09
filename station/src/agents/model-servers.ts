@@ -5,7 +5,7 @@
 // crash, takes it up with its sessions. Who uses it is never counted here: the hub says it from its sessions' processes
 // (`users`), so a session that crashed or was taken up cannot leave a count behind.
 import { randomBytes } from "node:crypto";
-import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -51,14 +51,17 @@ const said = (w: Words, lang: Lang = stationLang()) => tr(lang, w.key, w.args);
 /// `w` as a code (ops/notice-code.ts), what a `Said` of it is made of.
 const coded = (w: Words) => code(w.key, w.args as Record<string, NoticeArg>);
 
+export type ServerCommand = { program: string; args: string[]; env: Record<string, string> };
+
 /// A server the station knows how to start: nothing of it is anyone's to configure.
 export type Recipe = {
   id: string;
   name: string;
   /// Why it cannot run on this machine (not installed, not this kind of machine), null when it can.
   missing(): Promise<Words | null>;
-  /// How the station starts one of its own; none for one it never starts (LM Studio: its server is its app's).
-  command?(port: number): { program: string; args: string[]; env: Record<string, string> };
+  /// How the station starts one of its own; none (or null) when it cannot start one (LM Studio: its server is its
+  /// app's; Splash: no model installed yet).
+  command?(port: number, model?: string): ServerCommand | null | Promise<ServerCommand | null>;
   /// Where it says it is up (default `/health`).
   health?: string;
   /// One a person runs themselves on this machine, where it runs now: the port it answers at, checked to be this
@@ -75,7 +78,9 @@ export type Machine = {
   probe?: (url: string) => Promise<{ ok: boolean; text: string } | null>;
   exists?: (path: string) => Promise<boolean>;
   read?: (path: string) => Promise<string | null>;
+  readdir?: (path: string) => Promise<string[]>;
   home?: string;
+  env?: Record<string, string | undefined>;
   /// Where a program is looked for: PATH's directories and Homebrew's fixed places.
   dirs?: string[];
 };
@@ -84,7 +89,9 @@ const machineOf = (m: Machine) => ({
   probe: m.probe ?? probeAt,
   exists: m.exists ?? ((path: string) => access(path).then(() => true, () => false)),
   read: m.read ?? ((path: string) => readFile(path, "utf8").catch(() => null)),
+  readdir: m.readdir ?? ((path: string) => readdir(path).catch(() => [])),
   home: m.home ?? homedir(),
+  env: m.env ?? process.env,
   dirs: m.dirs ?? [...(process.env.PATH ?? "").split(":").filter((d) => d !== ""), "/opt/homebrew/bin", "/usr/local/bin"],
 });
 
@@ -187,6 +194,111 @@ export function lmStudio(machine: Machine = {}): Recipe {
       } catch {
         return null;
       }
+    },
+  };
+}
+
+export const SPLASH_APP = "/Applications/Splash.app";
+
+function isSplashStatus(text: string): boolean {
+  try {
+    const j = JSON.parse(text);
+    return j !== null && typeof j === "object" && typeof j.schema_version === "number" && j.transport !== null && typeof j.transport === "object" && j.capabilities !== null && typeof j.capabilities === "object";
+  } catch {
+    return false;
+  }
+}
+
+function expandHome(path: string, home: string): string {
+  return path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
+}
+
+/// Splash on Apple silicon Macs: used where a person runs it (Splash.app or `splash serve`), else started by the
+/// station over an installed model with `--offline --idle-release 5m --no-webui`. Ready is `/ready` (200 only once the
+/// engine finishes warming up).
+export function splash(machine: Machine = {}, app: string = SPLASH_APP, host: { os: string; arch: string } = { os: platform.os, arch: process.arch }): Recipe {
+  const m = machineOf(machine);
+  const support = join(m.home, "Library", "Application Support", "Splash");
+  const runtimeDir = join(support, "runtime");
+  let found: { program: string; prefix: string[] } | null = null;
+
+  const launcher = async (): Promise<{ program: string; prefix: string[] } | null> => {
+    const bin = await programIn("splash", m.dirs, m.exists);
+    if (bin !== null) return { program: bin, prefix: [] };
+    const py = join(app, "Contents", "Resources", "splash", "python", "bin", "python3");
+    const script = join(app, "Contents", "Resources", "splash", "install", "launcher.py");
+    if ((await m.exists(py)) && (await m.exists(script))) return { program: py, prefix: ["-s", "-u", script] };
+    return null;
+  };
+
+  const external = async (): Promise<number | null> => {
+    const ports: number[] = [];
+    const seen = new Set<number>();
+    const addPort = (p: number) => {
+      if (Number.isInteger(p) && p > 0 && p < 65536 && !seen.has(p)) {
+        seen.add(p);
+        ports.push(p);
+      }
+    };
+    for (const name of (await m.readdir(runtimeDir)).sort()) {
+      const match = /^serve-(\d+)\.json$/.exec(name);
+      if (!match) continue;
+      const text = await m.read(join(runtimeDir, name));
+      if (text === null) continue;
+      try {
+        const rec = JSON.parse(text);
+        if (rec?.phase !== "ready") continue;
+        if (typeof rec.host === "string" && rec.host !== "127.0.0.1" && rec.host !== "localhost") continue;
+        addPort(typeof rec.port === "number" ? rec.port : Number(match[1]));
+      } catch {}
+    }
+    addPort(8_000);
+    for (const port of ports) {
+      const ready = await m.probe(`${address(port)}/ready`);
+      if (ready === null || !ready.ok) continue;
+      const status = await m.probe(`${address(port)}/status`);
+      if (status !== null && status.ok && isSplashStatus(status.text)) return port;
+    }
+    return null;
+  };
+
+  const installedModels = async (): Promise<string[]> => {
+    const raw = m.env.SPLASH_DATA_DIR?.trim();
+    const splashDir = raw && (raw.startsWith("/") || raw === "~" || raw.startsWith("~/")) ? expandHome(raw, m.home) : support;
+    const modelsDir = join(splashDir, "models");
+    const out: string[] = [];
+    for (const owner of (await m.readdir(modelsDir)).sort()) {
+      if (owner.startsWith(".")) continue;
+      for (const repo of (await m.readdir(join(modelsDir, owner))).sort()) {
+        if (repo.startsWith(".")) continue;
+        if (await m.exists(join(modelsDir, owner, repo, "model.json"))) out.push(`${owner}/${repo}`);
+      }
+    }
+    return out;
+  };
+
+  return {
+    id: "splash",
+    name: "Splash",
+    health: "/ready",
+    closed: { key: "station.modelServer.noModels.splash", args: { name: "Splash" } },
+    external,
+    async missing() {
+      if (host.os !== "macos" || host.arch !== "arm64") return { key: "station.modelServer.macOnly", args: { name: "Splash" } };
+      found = await launcher();
+      return found !== null || (await external()) !== null ? null : { key: "station.modelServer.notInstalled", args: { name: "Splash" } };
+    },
+    async command(port, model) {
+      const run = found ?? (await launcher());
+      if (run === null) return null;
+      const models = await installedModels();
+      const chosen = model !== undefined && models.includes(model) ? model : models[0];
+      if (chosen === undefined) return null;
+      return {
+        program: run.program,
+        args: [...run.prefix, "serve", "--model", chosen, "--host", "127.0.0.1", "--port", String(port), "--offline", "--idle-release", "5m", "--no-webui"],
+        env: { PYTHONDONTWRITEBYTECODE: "1" },
+      };
     },
   };
 }
@@ -300,7 +412,7 @@ export class ModelServers {
   constructor(deps: ModelServersDeps) {
     this.deps = deps;
     this.time = new Fibers("model-servers", deps.clock);
-    for (const recipe of deps.recipes ?? [portato(), ollama(), llamaCpp(), lmStudio()]) {
+    for (const recipe of deps.recipes ?? [portato(), ollama(), llamaCpp(), lmStudio(), splash()]) {
       this.entries.set(recipe.id, { recipe, state: "cold", process: null, external: false, port: null, error: null, starting: null, idleOff: null, spares: [], pressedUntil: 0, reading: 0, unplaced: false, told: "cold", restarts: 0, restartOff: null, runs: false, looked: null });
     }
   }
@@ -313,7 +425,7 @@ export class ModelServers {
 
   /// Server `id`'s address for a session opening on it, started first where it is not running; fails with why, for
   /// people (`Said`), where it cannot be. Every call while one start is going on waits for that start.
-  ensure(id: string): Promise<string> {
+  ensure(id: string, model?: string): Promise<string> {
     const e = this.entries.get(id);
     if (!e) return Promise.reject(new Error(`unknown model server ${id}`));
     if (this.closed) return Promise.reject(new Error("the station is stopping"));
@@ -330,18 +442,18 @@ export class ModelServers {
       if (e.state === "up" && e.port !== null) return address(e.port);
       // (one being ended is waited for, never joined: a session given its address would be cut off as it goes)
       if (e.state === "stopping" && !(await this.finishEnd(e))) throw new Said(coded(e.error ?? this.notEnded(e)));
-      return this.start(e);
+      return this.start(e, model);
     });
   }
 
   /// `work` on server `id`'s address, started first where it is not running, for what a person asked of it (adding an
   /// account on it, pressing its check): it counts as used until `work` is over, so it is not ended under it.
-  async use<A>(id: string, work: (address: string) => Promise<A>): Promise<A> {
+  async use<A>(id: string, work: (address: string) => Promise<A>, model?: string): Promise<A> {
     const e = this.entries.get(id);
     if (!e) throw new Error(`unknown model server ${id}`);
     e.reading++;
     try {
-      return await work(await this.ensure(id));
+      return await work(await this.ensure(id, model));
     } finally {
       e.reading--;
       this.look(e);
@@ -552,7 +664,7 @@ export class ModelServers {
     throw new Said(coded(error));
   }
 
-  private async start(e: Entry): Promise<string> {
+  private async start(e: Entry, model?: string): Promise<string> {
     const recipe = e.recipe;
     const missing = await recipe.missing();
     if (missing !== null) return this.failed(e, missing);
@@ -578,7 +690,9 @@ export class ModelServers {
     let port: number;
     try {
       port = await this.portFor(e);
-      const starting = (this.deps.start ?? ((r, p) => startServer(this.deps.data, r, p)))(recipe, port);
+      const cmd = await recipe.command(port, model);
+      if (cmd === null) return this.failed(e, recipe.closed ?? { key: "station.modelServer.notInstalled", args: { name: recipe.name } });
+      const starting = (this.deps.start ?? ((r, p) => startServer(this.deps.data, r, p, undefined, cmd)))(recipe, port);
       // timer: a deadline (a runner that never says it started)
       const late = this.time.sleep(Math.max(0, deadline - this.time.now())).then(() => null);
       process = await Promise.race([starting, late]);
@@ -832,9 +946,11 @@ const serverEnv = (recipe: Record<string, string>): Record<string, string> => ({
 
 /// Starts a server's runner. Its port is kept by its id before it is started, so a station started after a crash at
 /// any moment finds it; where that cannot be written, none is started. `spawn`: a test's own.
-export async function startServer(data: string, recipe: Recipe, port: number, spawn?: (id: string) => Promise<RunnerInfo>): Promise<ServerProcess> {
+export async function startServer(data: string, recipe: Recipe, port: number, spawn?: (id: string) => Promise<RunnerInfo>, resolved?: ServerCommand): Promise<ServerProcess> {
   if (recipe.command === undefined) throw new Error(`${recipe.name} is not the station's to start`);
-  const { program, args, env } = recipe.command(port);
+  const cmd = resolved ?? (await recipe.command(port));
+  if (cmd === null) throw new Error(`${recipe.name} has no model to serve`);
+  const { program, args, env } = cmd;
   const dir = modelRunnersDir(data);
   await mkdir(dir, { recursive: true });
   const id = `${runnerPrefix(recipe)}${randomBytes(4).toString("hex")}`;
@@ -901,7 +1017,7 @@ export function portOf(info: { id: string; args: string[] }, kept: Record<string
 
 /// What a person is told where a server has no model: how to get one, in that server's own way.
 export const noModelsKey = (id: string): string =>
-  id === "ollama-local" ? "station.modelServer.noModels.ollama" : id === "llama-cpp" ? "station.modelServer.noModels.llamaCpp" : id === "lmstudio" ? "station.modelServer.noModels.lmStudio" : "station.modelServer.noModels";
+  id === "ollama-local" ? "station.modelServer.noModels.ollama" : id === "llama-cpp" ? "station.modelServer.noModels.llamaCpp" : id === "lmstudio" ? "station.modelServer.noModels.lmStudio" : id === "splash" ? "station.modelServer.noModels.splash" : "station.modelServer.noModels";
 
 /// The most of a server's errors kept to say why it went.
 const ERRORS_KEPT = 2_000;

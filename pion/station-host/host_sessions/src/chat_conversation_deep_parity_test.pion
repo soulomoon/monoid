@@ -1,0 +1,659 @@
+// Deep parity tests for chat & conversation lifecycle, recent-chat index install/reader,
+// share index uncertain/dirty fallback, conversation archive notifications,
+// multi-agent botName prompt formatting, and production thread join paths:
+// - station/test/chat-list-index.test.ts (re-install skips tx, unread page Unprepared, busy tx-start)
+// - station/test/conversation-review-fixes.test.ts (Review #1 production join bounds, born/share boundary, duplicate join no-settle, in-process session-backfill)
+// - station/test/conversation-archive.test.ts (manual archive_chat_at & autoarchive_pass threads/leaders/sessions notifications)
+// - station/test/conversation-extra.test.ts (lines 28-83 Step 6 botName prompt formatting with live botUserId & zero per-turn disk I/O)
+// - station/test/chat-share-index.test.ts (lines 125-132, 234)
+// - station/test/chat-list-index-reader.test.ts (line 149 full-page deep JSON equality against independently built expected pages)
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_recent"
+import "host_connects"
+import "host_http"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn cc_deep_tmp_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/cc-deep-" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn cc_deep_rm_dir(dir : String) -> Unit {
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+fn cc_deep_conv_of(db : sql_db::Db, key : String) -> String {
+  match sql_db::conversation_of(db, key) {
+    Ok(v) => v
+    Err(e) => panic("conversation_of(" + key + "): " + e.message)
+  }
+}
+
+test "parity(chat-list-index): re-install skips transaction, unread page is Unprepared, and busy tx-start leaves index uninstalled" {
+  let db = conv_db()
+  mk_sess(db, "s1", "ember", 1L, sc="all")
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','old','Old',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1);",
+    ).is_ok(),
+    "seed thread so global index starts unprepared",
+  )
+  debug_assert(builders_recent::install_global(db).is_ok(), "install_global succeeds")
+
+  // 1. Re-calling install_global when already installed must NOT start a transaction (TS:26-28).
+  let mut started_tx = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    let u = sql.trim()
+    if u.starts_with("BEGIN") || u.starts_with("COMMIT") || u.starts_with("SAVEPOINT") {
+      started_tx = true
+    }
+  }))
+  debug_assert(builders_recent::install_global(db).is_ok(), "re-install succeeds without tx")
+  db.set_query_observer(None)
+  debug_assert(!started_tx, "already-installed install_global must not start a transaction")
+
+  // 2. Installed but unprepared global index returns None (TS:29).
+  match builders_recent::page(db, None, None, 5) {
+    Ok(None) => ()
+    Ok(Some(_)) => panic("unprepared global index must return None")
+    Err(_) => panic("unexpected error reading unprepared global index")
+  }
+  db.close()
+
+  // 3. Transaction-start failure (busy lock from another connection) leaves index uninstalled.
+  let dir = cc_deep_tmp_dir("install-busy")
+  let path = dir + "/stillfail.db"
+  let c1 = br_open_file_db(path, true)
+  let c2 = match sql_db::Db::attach(path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => { c1.close(); cc_deep_rm_dir(dir); panic("attach c2: " + e.message) }
+  }
+  debug_assert(c1.exec("BEGIN IMMEDIATE").is_ok(), "c1 acquires write lock")
+  let busy_res = builders_recent::install_global(c2)
+  debug_assert(c1.exec("ROLLBACK").is_ok(), "c1 releases write lock")
+  debug_assert(busy_res.is_err(), "install_global must fail when transaction start is blocked")
+  debug_assert(builders_recent::installed(c2, "global") is Ok(false), "failed tx-start must leave global index uninstalled")
+  c2.close()
+  c1.close()
+  cc_deep_rm_dir(dir)
+}
+
+test "parity(conversation-review-fixes): production join paths keep Review #1 hot-path bounds, detect born across shares, skip settle on duplicate join, and dispatch session-backfill" {
+  let db = conv_db()
+  mk_sess(db, "single-1", "cl", 100L, sc="all")
+  mk_sess(db, "cl:C1:10.1", "cl", 100L, sc="thread")
+  mk_sess(db, "gpt:C1:10.1", "gpt", 200L, sc="thread")
+  mk_sess(db, "s3:C1:10.1", "b3", 300L, sc="thread")
+  mk_sess(db, "s4:C1:10.1", "b4", 400L, sc="thread")
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','10.1',100),(2,'slack:T1','C2','99.9',100);" +
+      "INSERT INTO turns(id,session_key,kind,thread,started_at,ended_at) VALUES('turn-s4','s4:C1:10.1','input',2,350,360);",
+    ).is_ok(),
+    "seed threads and s4 prior turn",
+  )
+
+  // 1. Inside an outer transaction, production join_chat (member_threads.pion) and station_store::join_thread
+  //    (used by connects_live, comma_live, relay, group_live, chats, cmft_dispatch) take the hot path:
+  //    <=3 SQL calls for scope=all, <=4 for non-birth scope=thread, and 0 nested BEGIN/SAVEPOINT.
+  let mut calls_all = 0
+  let mut calls_non_birth = 0
+  let mut nested_tx_sql = false
+  let mut phase = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    let u = sql.trim()
+    if phase == 1 || phase == 2 {
+      if u.starts_with("BEGIN") || u.starts_with("SAVEPOINT") { nested_tx_sql = true }
+    }
+    if phase == 1 { calls_all += 1 }
+    if phase == 2 { calls_non_birth += 1 }
+  }))
+  let outer_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    phase = 1
+    let joined_all = join_chat(t, 1L, "single-1", 100L)?
+    debug_assert(joined_all, "first join_chat returns true")
+    phase = 0
+    let dup_all = join_chat(t, 1L, "single-1", 101L)?
+    debug_assert(!dup_all, "duplicate active join_chat returns false")
+
+    phase = 2
+    let joined_nb = station_store::join_thread(t, 2L, "cl:C1:10.1", "cl", 100L)?
+    debug_assert(joined_nb, "non-birth thread join returns true")
+    phase = 0
+
+    // Birth-thread join of both thread-scoped sessions inside outer tx settles sessions.conv atomically.
+    let _ = station_store::join_thread(t, 1L, "cl:C1:10.1", "cl", 100L)?
+    let _ = station_store::join_thread(t, 1L, "gpt:C1:10.1", "gpt", 200L)?
+    Ok(())
+  })
+  db.set_query_observer(None)
+  debug_assert(outer_res.is_ok(), "outer tx production joins succeeded")
+  debug_assert(!nested_tx_sql, "hot-path joins must execute 0 nested BEGIN/SAVEPOINT")
+  debug_assert(calls_all <= 3, "scope=all join_chat must do <=3 SQL calls, got " + calls_all.to_string())
+  debug_assert(calls_non_birth <= 4, "non-birth join_thread must do <=4 SQL calls, got " + calls_non_birth.to_string())
+  debug_assert(cc_deep_conv_of(db, "gpt:C1:10.1") == "cl:C1:10.1", "birth-thread production join settled conv")
+
+  // 2. Share boundary with automatic born detection (Node store.ts:3378-3384):
+  //    s1's conversation is shared; newly born s3 (no prior membership/turn/share) merges into s1,
+  //    while non-born s4 (already has a turn) does NOT merge across the share boundary.
+  debug_assert(
+    db.exec(
+      "INSERT INTO chat_shares(session,shared,write,by,at) VALUES('cl:C1:10.1','[{\"workspace\":\"other\",\"name\":\"Other\",\"used\":250}]',0,'ada@example.com',250);",
+    ).is_ok(),
+    "seed chat_shares on cl:C1:10.1",
+  )
+  debug_assert(station_store::join_thread(db, 1L, "s3:C1:10.1", "b3", 300L) is Ok(true), "newly born s3 joins shared birth thread")
+  debug_assert(cc_deep_conv_of(db, "s3:C1:10.1") == "cl:C1:10.1", "newly born s3 must merge into shared s1 conversation")
+  debug_assert(station_store::join_thread(db, 1L, "s4:C1:10.1", "b4", 400L) is Ok(true), "non-born s4 joins shared birth thread")
+  debug_assert(cc_deep_conv_of(db, "s4:C1:10.1") == "s4:C1:10.1", "non-born s4 must not merge across share boundary")
+
+  // 3. Duplicate active birth-thread join (n == 0) must NOT invoke settle_conversation_in_tx.
+  let mut settled_on_dup = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("SET conv =") || sql.contains("WHERE conv =") {
+      settled_on_dup = true
+    }
+  }))
+  debug_assert(station_store::join_thread(db, 1L, "s3:C1:10.1", "b3", 450L) is Ok(false), "duplicate birth join returns false")
+  db.set_query_observer(None)
+  debug_assert(!settled_on_dup, "duplicate birth-thread join (n == 0) must not run settle_conversation_in_tx")
+  db.close()
+
+  // 3b. Two-connection WAL regression: duplicate active birth-thread join short-circuits read-only without
+  //     starting a write tx, so wait_ms=0 succeeds even while another connection holds BEGIN IMMEDIATE.
+  let dir_dup = cc_deep_tmp_dir("join-dup-ro")
+  let path_dup = dir_dup + "/stillfail.db"
+  let c1 = br_open_file_db(path_dup, true)
+  mk_sess(c1, "s3:C1:10.1", "b3", 300L, sc="thread")
+  debug_assert(c1.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','10.1',100);").is_ok(), "seed dup thread")
+  debug_assert(station_store::join_thread(c1, 1L, "s3:C1:10.1", "b3", 300L) is Ok(true), "initial birth join")
+  let c2 = match sql_db::Db::attach(path_dup, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => { c1.close(); cc_deep_rm_dir(dir_dup); panic("attach c2: " + e.message) }
+  }
+  debug_assert(c1.exec("BEGIN IMMEDIATE").is_ok(), "c1 holds write lock")
+  let dup_locked = station_store::join_thread(c2, 1L, "s3:C1:10.1", "b3", 450L)
+  debug_assert(c1.exec("ROLLBACK").is_ok(), "c1 releases write lock")
+  debug_assert(dup_locked is Ok(false), "zero-wait duplicate birth join must return Ok(false) under write lock")
+  c2.close()
+  c1.close()
+  cc_deep_rm_dir(dir_dup)
+
+  // 4. In-process session-backfill dispatcher (conversation-backfill kind) on file DB.
+  let dir = cc_deep_tmp_dir("conv-backfill")
+  let path = dir + "/stillfail.db"
+  let bdb = br_open_file_db(path, true)
+  mk_sess(bdb, "chat:app1", "ember", 100L, sc="all")
+  mk_sess(bdb, "cl:C1:1.1", "cl", 100L, sc="thread")
+  mk_sess(bdb, "cl:C2:2.2", "cl", 100L, sc="thread")
+  mk_sess(bdb, "gpt:C2:2.2", "gpt", 200L, sc="thread")
+  debug_assert(
+    bdb.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','1.1',100),(2,'slack:T1','C2','2.2',100);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'cl:C1:1.1','cl',100),(2,'cl:C2:2.2','cl',100),(2,'gpt:C2:2.2','gpt',200);",
+    ).is_ok(),
+    "seed legacy conv rows",
+  )
+  let cell = builders_legacy::LettersCell::new()
+  let ask = base_codec::json_obj([("kind", base_codec::json_str("conversation-backfill"))])
+  match builders_legacy::dispatch_session_backfill(bdb, cell, ask, 5000L) {
+    Ok(Some(done)) => debug_assert(done, "conversation-backfill dispatch converges in one step")
+    Ok(None) => panic("conversation-backfill kind must be recognized")
+    Err(_) => panic("conversation-backfill dispatch failed")
+  }
+  let todo_after = match bdb.all("SELECT key FROM sessions INDEXED BY sessions_conv_todo WHERE scope = 'thread' AND conv IS NULL", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  debug_assert(todo_after.length() == 0, "sessions_conv_todo must be empty after dispatch")
+  let app_conv = match bdb.first("SELECT conv FROM sessions WHERE key = 'chat:app1'", []) {
+    Ok(Some(r)) => sql_db::row_val(r, "conv")
+    _ => panic("chat:app1 row")
+  }
+  debug_assert(app_conv is Null, "app session stays conv=NULL")
+  debug_assert(cc_deep_conv_of(bdb, "cl:C1:1.1") == "cl:C1:1.1", "lone thread session gets conv=key")
+  debug_assert(cc_deep_conv_of(bdb, "gpt:C2:2.2") == "cl:C2:2.2", "pair settles to anchor")
+  bdb.close()
+  cc_deep_rm_dir(dir)
+}
+
+test "parity(conversation-archive): manual archive_chat_at and automatic autoarchive_pass notify all sessionThreads, opened_chats leaders, and sessions" {
+  let dir = cc_deep_tmp_dir("conv-arch")
+  let path = dir + "/stillfail.db"
+  let db = br_open_file_db(path, true)
+
+  mk_sess(db, "leader-1", "ember", 500L, sc="all", last_active=10L * 86400000L)
+  mk_sess(db, "b1:C1:100.1", "b1", 1000L, sc="thread", last_active=1000L)
+  mk_sess(db, "b2:C1:100.1", "b2", 2000L, sc="thread", last_active=2000L)
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'slack:T1','C1','100.1','T',1000),(2,'slack:T1','C2','100.9','Extra',1500);" +
+      "INSERT INTO opened_chats(parent,child,key,created_at,led,parent_station,child_station) VALUES('leader-1','b1:C1:100.1','k1',1000,1,'','');",
+    ).is_ok(),
+    "seed threads and leader",
+  )
+  debug_assert(station_store::join_thread(db, 1L, "b1:C1:100.1", "b1", 1000L).is_ok(), "join b1")
+  debug_assert(station_store::join_thread(db, 1L, "b2:C1:100.1", "b2", 2000L).is_ok(), "join b2")
+  debug_assert(station_store::join_thread(db, 2L, "b2:C1:100.1", "b2", 2100L).is_ok(), "join extra thread")
+  let (home_id, _) = match ensure_conversation_chat_in_db(db, "b1:C1:100.1", "ada@example.com", "", 2500L) {
+    Ok(v) => v
+    Err(e) => panic("ensure home: " + e.message)
+  }
+
+  let told_threads : Array[Int64] = []
+  let told_sessions : Array[String] = []
+  let events = MemberEvents::{
+    data: dir, db: db, log: host_http::EventLog::new("run-arch"),
+    clients: Map::new(), local_clients: Map::new(), next_local: 1L,
+    last_overview: None, overview_seq: 0L, live_now: Map::new(), handed: Map::new(),
+    listened: 0L, local_listened: false, next_ping: 0L, samples: EventSamples::new(),
+    told_overviews: Map::new(), status_sink: None, status_procs: None, last_rows_made_with: None,
+    shared: SharedEventsState::new(),
+  }
+  let capture_and_forward = fn(rows : Array[base_codec::Json]) -> Unit {
+    for r in rows {
+      let typ = field(r, "type")
+      if typ == "thread" {
+        match base_codec::json_get(r, "id") {
+          Some(Num(n, _)) => told_threads.push(n.to_int64())
+          _ => ()
+        }
+      } else if typ == "session" {
+        let k = field(r, "key")
+        if k != "" { told_sessions.push(k) }
+      }
+    }
+    events.changed(rows)
+  }
+  let owner = TurnOwner::{ ..wt_test_owner(dir), told: Some(capture_and_forward) }
+  let jobs = station_jobs::JobManager::new(
+    dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  let check_archive_notifications = fn(label : String) -> Unit {
+    debug_assert(told_threads.contains(1L) && told_threads.contains(2L) && told_threads.contains(home_id), label + " emits birth, extra, and home thread changes")
+    debug_assert(told_sessions.contains("leader-1"), label + " emits opened_chats leader session change")
+    debug_assert(told_sessions.contains("b1:C1:100.1") && told_sessions.contains("b2:C1:100.1"), label + " emits both member session changes")
+    let emitted_threads : Array[Int64] = []
+    match base_codec::json_get(events.log.kept_json(), "events") {
+      Some(Arr(items)) => {
+        for item in items {
+          let txt = field(item, "text")
+          let mut ev = ""
+          let mut raw = ""
+          for line in txt.split("\n") {
+            if line.starts_with("event: ") { ev = line.slice(7, line.length()).trim() }
+            if line.starts_with("data: ") { raw = line.slice(6, line.length()).trim() }
+          }
+          if ev == "chat-changed" {
+            match base_codec::json_parse(raw) {
+              Ok(d) => match base_codec::json_get(d, "thread") {
+                Some(Num(n, _)) => emitted_threads.push(n.to_int64())
+                _ => ()
+              }
+              Err(_) => ()
+            }
+          }
+        }
+      }
+      _ => panic("kept_json events array")
+    }
+    debug_assert(emitted_threads.contains(1L) && emitted_threads.contains(2L) && emitted_threads.contains(home_id), label + " MemberEvents emitted chat-changed for birth, extra, and home threads without blocking")
+  }
+
+  // 1. Manual archive via archive_chat_at emits all threads, leaders, and sessions and does not block MemberEvents::changed even before session_bindings is prepared.
+  debug_assert(archive_chat_at(db, jobs, owner, None, "b2:C1:100.1", 5000L).is_ok(), "manual archive_chat_at")
+  check_archive_notifications("manual archive")
+
+  // 2. Unarchive via host_upkeep::show_session, then verify autoarchive_pass_core also emits all threads, leaders, and sessions.
+  let shown = match host_upkeep::show_session(db, "b1:C1:100.1", 6000L) {
+    Ok(s) => s
+    Err(e) => panic("show_session: " + e.message)
+  }
+  debug_assert(shown.leaders.contains("leader-1"), "show_session returns leader")
+  debug_assert(shown.threads.contains(1L) && shown.threads.contains(2L) && shown.threads.contains(home_id), "show_session returns all threads")
+
+  // Clear shown_at so autoarchive considers the conversation idle past cutoff, then run autoarchive_pass_core.
+  debug_assert(station_store::install_archive_mark_index(db).is_ok(), "install archive marks")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "install session bindings")
+  debug_assert(builders_core::archive_marks_step(db, limit=256).is_ok(), "step archive marks")
+  debug_assert(builders_core::session_bindings_step(db, limit=256).is_ok(), "step session bindings")
+  debug_assert(db.run("UPDATE sessions SET shown_at = NULL WHERE key IN ('b1:C1:100.1','b2:C1:100.1')", []).is_ok(), "clear shown_at")
+  told_threads.clear()
+  told_sessions.clear()
+  events.log.clear()
+  let _ = autoarchive_pass_core(db, jobs, owner, 1.0, false, 10L * 86400000L, fn() -> Unit {})
+  check_archive_notifications("autoarchive")
+  db.close()
+  cc_deep_rm_dir(dir)
+}
+
+test "parity(conversation-extra): Step 6 multi-agent app chat uses cached connect botName + live botUserId without per-turn disk reads and falls back to another agent" {
+  let dir = cc_deep_tmp_dir("conv-extra-botname")
+  // Real production config.json shape (connect_config.pion:901-915):
+  // - cl has top-level display alias `name: "Team alias"` distinct from `slack.botName: "AlphaBot"`
+  // - alias_only has top-level `name: "Alias Only"` and NO platform botName (must fall back to runtime+model)
+  // - bare has neither name nor botName (must fall back to runtime+model, NOT connect id "bare")
+  let cfg = "{\"connects\":[" +
+  "{\"id\":\"cl\",\"name\":\"Team alias\",\"kind\":\"slack\",\"enabled\":true,\"slack\":{\"appToken\":\"xapp-1\",\"botToken\":\"xoxb-1\",\"team\":{\"id\":\"T1\",\"name\":\"Team\"},\"botName\":\"AlphaBot\"}}," +
+  "{\"id\":\"gpt\",\"kind\":\"slack\",\"enabled\":true,\"slack\":{\"appToken\":\"xapp-2\",\"botToken\":\"xoxb-2\",\"team\":{\"id\":\"T1\",\"name\":\"Team\"},\"botName\":\"BetaBot\"}}," +
+  "{\"id\":\"alias_only\",\"name\":\"Alias Only\",\"kind\":\"slack\",\"enabled\":true,\"slack\":{\"appToken\":\"xapp-3\",\"botToken\":\"xoxb-3\",\"team\":{\"id\":\"T1\",\"name\":\"Team\"}}}," +
+  "{\"id\":\"bare\",\"kind\":\"slack\",\"enabled\":true,\"slack\":{\"appToken\":\"xapp-4\",\"botToken\":\"xoxb-4\",\"team\":{\"id\":\"T1\",\"name\":\"Team\"}}}" +
+  "]}"
+  debug_assert(station_sys::write_file_mode(dir + "/config.json", cfg.to_bytes(), 384, false), "write config.json")
+
+  let owner = wt_test_owner(dir)
+  let live_ids : Map[String, String] = Map::new()
+  live_ids.set("cl", "UBOT")
+  live_ids.set("gpt", "UGPT")
+  live_ids.set("alias_only", "UALIAS")
+  live_ids.set("bare", "UBARE")
+  refresh_connect_bots_from(owner.connect_bots, host_connects::read_connects_config_path(dir), live_ids)
+  // Delete config.json before deliver_pending_prepare to prove zero per-turn disk reads.
+  let _ = (station_jobs::sys_fs().remove_file)(dir + "/config.json")
+
+  let db = conv_db()
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,created_at,last_active_at) VALUES" +
+      "('cl:C1:500.1','cl','thread','claude','cc','opus','/w/1','t1',100,100)," +
+      "('gpt:C1:500.1','gpt','thread','claude','cc','opus','/w/2','t2',200,200)," +
+      "('chat:app1','ember','all','claude','cc','opus','/w/3','t3',300,300)," +
+      "('chat:app2','ember','all','claude','cc','','/w/4','t4',400,400)," +
+      "('alias_only:C1:500.1','alias_only','thread','claude','cc','opus','/w/5','t5',500,500)," +
+      "('bare:C1:500.1','bare','thread','claude','cc','opus','/w/6','t6',600,600);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES" +
+      "(1,'slack:T1','C1','500.1','Slack',100)," +
+      "(2,'chat','CHAT','conv-500','AppChat',200)," +
+      "(3,'chat','CHAT','app-only','AppOnly',300);",
+    ).is_ok(),
+    "seed sessions and threads",
+  )
+  debug_assert(station_store::join_thread(db, 1L, "cl:C1:500.1", "cl", 100L).is_ok(), "join slack cl")
+  debug_assert(station_store::join_thread(db, 1L, "gpt:C1:500.1", "gpt", 200L).is_ok(), "join slack gpt")
+  debug_assert(station_store::join_thread(db, 2L, "cl:C1:500.1", "ember", 200L).is_ok(), "join app cl")
+  debug_assert(station_store::join_thread(db, 2L, "gpt:C1:500.1", "ember", 200L).is_ok(), "join app gpt")
+  debug_assert(station_store::join_thread(db, 3L, "chat:app1", "ember", 300L).is_ok(), "join app1")
+  debug_assert(station_store::join_thread(db, 3L, "chat:app2", "ember", 300L).is_ok(), "join app2")
+  debug_assert(station_store::join_thread(db, 3L, "alias_only:C1:500.1", "ember", 500L).is_ok(), "join alias_only")
+  debug_assert(station_store::join_thread(db, 3L, "bare:C1:500.1", "ember", 600L).is_ok(), "join bare")
+  debug_assert(station_store::join_thread(db, 3L, "gpt:C1:500.1", "ember", 300L).is_ok(), "join gpt in app3")
+
+  debug_assert(
+    db.exec(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES" +
+      "(2,1,'message','2.1','agent','cl:C1:500.1','hello from alpha',1000)," +
+      "(1,1,'message','500.2','agent','cl:C1:500.1','hello in slack',1001)," +
+      "(3,1,'message','3.1','agent','chat:app1','from app-born opus',1002)," +
+      "(3,2,'message','3.2','agent','chat:app2','from app-born plain',1003)," +
+      "(3,3,'message','3.3','agent','deleted-session-key','from missing session',1004)," +
+      "(3,4,'message','3.4','agent','alias_only:C1:500.1','from alias_only',1005)," +
+      "(3,5,'message','3.5','agent','bare:C1:500.1','from bare',1006);" +
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES" +
+      "(2,1,'gpt:C1:500.1',NULL)," +
+      "(1,1,'gpt:C1:500.1',NULL)," +
+      "(3,1,'gpt:C1:500.1',NULL)," +
+      "(3,2,'gpt:C1:500.1',NULL)," +
+      "(3,3,'gpt:C1:500.1',NULL)," +
+      "(3,4,'gpt:C1:500.1',NULL)," +
+      "(3,5,'gpt:C1:500.1',NULL);",
+    ).is_ok(),
+    "seed agent messages and deliveries",
+  )
+
+  let batches = match deliver_pending_prepare(db, owner, fn(_ : String, _ : host_runtime::CancelToken, _ : host_runtime::Mailbox[Request]) -> Unit {}) {
+    Ok(bs) => bs
+    Err(e) => panic("deliver_pending_prepare: " + e)
+  }
+  debug_assert(batches.length() == 1 && batches[0].messages.length() == 7, "7 formatted agent deliveries")
+  let m_app = batches[0].messages[0]
+  let m_slack = batches[0].messages[1]
+  let m_app_opus = batches[0].messages[2]
+  let m_app_plain = batches[0].messages[3]
+  let m_missing = batches[0].messages[4]
+  let m_alias_only = batches[0].messages[5]
+  let m_bare = batches[0].messages[6]
+  debug_assert(m_app.contains("from=\"AlphaBot\" bot") && !m_app.contains("Team alias") && !m_app.contains("from=\"Claude Code opus\""), "app chat uses platform botName, not display alias: " + m_app)
+  debug_assert(m_slack.contains("from=\"AlphaBot (<@UBOT>)\" bot") && !m_slack.contains("Team alias"), "external Slack thread uses platform botName + live botUserId: " + m_slack)
+  debug_assert(m_app_opus.contains("from=\"Claude Code opus\" bot"), "app-born agent falls back to runtime + model: " + m_app_opus)
+  debug_assert(m_app_plain.contains("from=\"Claude Code\" bot"), "app-born agent without model falls back to runtime label: " + m_app_plain)
+  debug_assert(m_missing.contains("from=\"another agent\" bot") && !m_missing.contains("deleted-session-key"), "missing session falls back to another agent: " + m_missing)
+  debug_assert(m_alias_only.contains("from=\"Claude Code opus\" bot") && !m_alias_only.contains("Alias Only"), "connect without platform botName falls back to runtime+model, not top-level alias: " + m_alias_only)
+  debug_assert(m_bare.contains("from=\"Claude Code opus\" bot") && !m_bare.contains("from=\"bare\""), "connect with neither name nor botName falls back to runtime+model, not connect id: " + m_bare)
+  db.close()
+  cc_deep_rm_dir(dir)
+}
+
+test "parity(chat-share-index): uncertain row falls back to full scan until deleted+drained, and due dirty overlay WAL snapshot" {
+  let dir = cc_deep_tmp_dir("share-uncertain")
+  let path = dir + "/stillfail.db"
+  let db = br_open_file_db(path, true)
+  let now = station_store::XSHARE_IDLE_MS + 50_000_000L
+
+  debug_assert(
+    db.run(
+      "INSERT INTO chat_shares(session,shared,write,by,at) VALUES('invalid','not json',0,'p',?1),('old','[{\"workspace\":\"one\"}]',0,'p','not-a-number')",
+      [sql_db::int64_to_json(now)],
+    ).is_ok(),
+    "seed unusual old share values",
+  )
+  debug_assert(builders_legacy::share_install(db).is_ok(), "install share index")
+  while true {
+    match builders_legacy::share_step(db, limit=64) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(_) => panic("share step")
+    }
+  }
+
+  // With uncertain row 'old', chat_shares must fall back to full scan (0 chat_share_targets queries).
+  let mut used_targets_uncertain = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("chat_share_targets") { used_targets_uncertain = true }
+  }))
+  let live1 = match station_store::chat_shares(db, now) { Ok(v) => v; Err(e) => panic(e.message) }
+  db.set_query_observer(None)
+  debug_assert(!used_targets_uncertain, "uncertain row must force full-scan fallback (liveChatShareRows null)")
+  debug_assert(live1.length() == 0, "no live shares when invalid/old-at=0")
+
+  // Delete 'old' and drain dirty -> indexed path (chat_share_targets) is restored!
+  debug_assert(db.run("DELETE FROM chat_shares WHERE session = 'old'", []).is_ok(), "delete old")
+  while true {
+    match builders_legacy::share_step(db, limit=64) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(_) => panic("share step after delete")
+    }
+  }
+  let mut used_targets_clean = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("chat_share_targets") { used_targets_clean = true }
+  }))
+  let live2 = match station_store::chat_shares(db, now) { Ok(v) => v; Err(e) => panic(e.message) }
+  db.set_query_observer(None)
+  debug_assert(used_targets_clean, "after deleting uncertain row, indexed chat_share_targets path is used")
+  debug_assert(live2.length() == 0, "invalid row still yields 0 live shares")
+
+  // Due dirty overlay under two-connection WAL snapshot (TS:233-237):
+  // dirty 'later' is included in SHARE_DUE_SQL overlay, while deadline filter rejects it.
+  let c2 = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let first_used = now - station_store::XSHARE_IDLE_MS - 100L
+  let first_json = "[{\"workspace\":\"one\",\"name\":\"one\",\"used\":" + first_used.to_string() + "}]"
+  let later_json = "[{\"workspace\":\"two\",\"name\":\"two\",\"used\":" + (now - 1L).to_string() + "}]"
+  debug_assert(
+    c2.run(
+      "INSERT INTO chat_shares(session,shared,write,by,at) VALUES('first',?1,0,'p',?2),('later',?3,0,'p',?2)",
+      [base_codec::json_str(first_json), sql_db::int64_to_json(now), base_codec::json_str(later_json)],
+    ).is_ok(),
+    "seed first and later",
+  )
+  while true {
+    match builders_legacy::share_step(db, limit=64) { Ok(true) => break; Ok(false) => (); Err(_) => panic("step") }
+  }
+  let later_json2 = "[{\"workspace\":\"two\",\"name\":\"two\",\"used\":" + (now - 2L).to_string() + "}]"
+  debug_assert(c2.run("UPDATE chat_shares SET shared = ?1 WHERE session = 'later'", [base_codec::json_str(later_json2)]).is_ok(), "dirty later")
+  let mut due_sql_rows = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("UNION SELECT session FROM chat_share_dirty") { due_sql_rows = rows }
+  }))
+  let (lapsed_keys, _) = match station_store::lapse_chat_shares(db, now - 200L, now) { Ok(v) => v; Err(e) => panic(e.message) }
+  db.set_query_observer(None)
+  debug_assert(due_sql_rows == 2, "SHARE_DUE_SQL dirty overlay includes both first and dirty later, got " + due_sql_rows.to_string())
+  debug_assert(lapsed_keys == ["first"], "deadline filter rejects dirty later and returns only first")
+  c2.close()
+  db.close()
+  cc_deep_rm_dir(dir)
+}
+
+fn cc_expected_thread_item(
+  id : Int64,
+  thread_ts : String,
+  title : String,
+  created_at : Int64,
+  home : Option[String],
+  sessions : Array[base_codec::Json],
+  last_msg : base_codec::Json,
+) -> base_codec::Json {
+  let home_j = match home { Some(h) => base_codec::json_str(h); None => base_codec::json_null() }
+  base_codec::json_obj([
+    ("thread", base_codec::json_obj([
+      ("id", sql_db::int64_to_json(id)),
+      ("surface", base_codec::json_str("chat")),
+      ("channel", base_codec::json_str("CHAT")),
+      ("threadTs", base_codec::json_str(thread_ts)),
+      ("title", base_codec::json_str(title)),
+      ("autoTitle", base_codec::json_null()),
+      ("createdBy", base_codec::json_null()),
+      ("createdAt", sql_db::int64_to_json(created_at)),
+      ("home", home_j),
+      ("hiddenAt", base_codec::json_null()),
+      ("hiddenBy", base_codec::json_null()),
+      ("shownAt", base_codec::json_null()),
+    ])),
+    ("sessions", base_codec::json_arr(sessions)),
+    ("lastMessage", last_msg),
+    ("firstText", base_codec::json_null()),
+  ])
+}
+
+fn cc_expected_membership(thread : Int64, session : String) -> base_codec::Json {
+  base_codec::json_obj([
+    ("thread", sql_db::int64_to_json(thread)),
+    ("session", base_codec::json_str(session)),
+    ("connect", base_codec::json_str("ember")),
+    ("joinedAt", sql_db::int64_to_json(1L)),
+    ("leftAt", base_codec::json_null()),
+  ])
+}
+
+fn cc_expected_session_summary(key : String, ws : String) -> base_codec::Json {
+  base_codec::json_obj([
+    ("key", base_codec::json_str(key)),
+    ("title", base_codec::json_null()),
+    ("archivedAt", base_codec::json_null()),
+    ("ws", base_codec::json_str(ws)),
+    ("runtime", base_codec::json_str("claude")),
+    ("model", base_codec::json_null()),
+    ("effort", base_codec::json_null()),
+    ("running", base_codec::json_bool(false)),
+    ("createdBy", base_codec::json_null()),
+  ])
+}
+
+test "parity(chat-list-index-reader): full-page deep JSON equality across global, workspace, and home against independently constructed expected pages" {
+  let db = conv_db()
+  mk_sess(db, "here", "ember", 1L, sc="all", ws=Some("here"))
+  mk_sess(db, "away", "ember", 1L, sc="all", ws=Some("away"))
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES" +
+      "(1,'chat','CHAT','named','Named',1,'here')," +
+      "(2,'chat','CHAT','shared','Shared',2,NULL)," +
+      "(3,'chat','CHAT','orphan','Orphan',3,NULL)," +
+      "(4,'chat','CHAT','away','Away',4,'away');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'here','ember',1),(2,'missing','ember',1);",
+    ).is_ok(),
+    "seed fixture",
+  )
+
+  let prep = match builders_recent::Preparation::new(db, limit=8) { Ok(p) => p; Err(_) => panic("prep") }
+  let _ = prep_all(prep, None, Some("home"), max_steps=64)
+  let _ = prep_all(prep, Some("here"), Some("home"), max_steps=64)
+  let _ = prep_all(prep, Some("home"), Some("home"), max_steps=64)
+
+  let t1_before = cc_expected_thread_item(1L, "named", "Named", 1L, Some("here"), [], base_codec::json_null())
+  let t2_before = cc_expected_thread_item(2L, "shared", "Shared", 2L, None, [cc_expected_membership(2L, "here"), cc_expected_membership(2L, "missing")], base_codec::json_null())
+  let t3_before = cc_expected_thread_item(3L, "orphan", "Orphan", 3L, None, [], base_codec::json_null())
+  let t4 = cc_expected_thread_item(4L, "away", "Away", 4L, Some("away"), [], base_codec::json_null())
+  let s_here = cc_expected_session_summary("here", "here")
+
+  let exp_before : Array[(base_codec::Json, String, base_codec::Json)] = [
+    (base_codec::json_null(), "before/global", base_codec::json_obj([("threads", base_codec::json_arr([t4, t3_before, t2_before, t1_before])), ("sessions", base_codec::json_arr([s_here])), ("total", base_codec::json_int(4))])),
+    (base_codec::json_str("here"), "before/here", base_codec::json_obj([("threads", base_codec::json_arr([t2_before, t1_before])), ("sessions", base_codec::json_arr([s_here])), ("total", base_codec::json_int(2))])),
+    (base_codec::json_str("home"), "before/home", base_codec::json_obj([("threads", base_codec::json_arr([t3_before, t2_before])), ("sessions", base_codec::json_arr([s_here])), ("total", base_codec::json_int(2))])),
+  ]
+  for sc in exp_before {
+    let args = [("ws", sc.0), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))]
+    let actual = base_codec::json_stringify(conv_read(db, "recentChatList", args))
+    let expected = base_codec::json_stringify(sc.2)
+    debug_assert(actual == expected, "deep JSON equality mismatch at " + sc.1 + ":\nactual=" + actual + "\nexpected=" + expected)
+  }
+
+  debug_assert(
+    db.exec(
+      "UPDATE threads SET home = 'away' WHERE id = 1;" +
+      "DELETE FROM thread_sessions WHERE thread = 2 AND session = 'missing';" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(3,1,'message','1.1','person','p','hello',100);" +
+      "INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(3,1,1,1,0);",
+    ).is_ok(),
+    "mutate fixture",
+  )
+  let _ = prep_all(prep, None, Some("home"), max_steps=64)
+  let _ = prep_all(prep, Some("here"), Some("home"), max_steps=64)
+  let _ = prep_all(prep, Some("home"), Some("home"), max_steps=64)
+
+  let t1_after = cc_expected_thread_item(1L, "named", "Named", 1L, Some("away"), [], base_codec::json_null())
+  let t2_after = cc_expected_thread_item(2L, "shared", "Shared", 2L, None, [cc_expected_membership(2L, "here")], base_codec::json_null())
+  let msg3 = base_codec::json_obj([
+    ("agentIdentity", base_codec::json_null()),
+    ("thread", sql_db::int64_to_json(3L)),
+    ("n", sql_db::int64_to_json(1L)),
+    ("ts", base_codec::json_str("1.1")),
+    ("authorKind", base_codec::json_str("person")),
+    ("author", base_codec::json_str("p")),
+    ("text", base_codec::json_str("hello")),
+    ("attachments", base_codec::json_arr([])),
+    ("quotes", base_codec::json_arr([])),
+    ("declared", base_codec::json_null()),
+    ("client", base_codec::json_null()),
+    ("createdAt", sql_db::int64_to_json(100L)),
+    ("editedAt", base_codec::json_null()),
+  ])
+  let t3_after = cc_expected_thread_item(3L, "orphan", "Orphan", 3L, None, [], msg3)
+
+  let exp_after : Array[(base_codec::Json, String, base_codec::Json)] = [
+    (base_codec::json_null(), "after/global", base_codec::json_obj([("threads", base_codec::json_arr([t3_after, t4, t2_after, t1_after])), ("sessions", base_codec::json_arr([s_here])), ("total", base_codec::json_int(4))])),
+    (base_codec::json_str("here"), "after/here", base_codec::json_obj([("threads", base_codec::json_arr([t2_after])), ("sessions", base_codec::json_arr([s_here])), ("total", base_codec::json_int(1))])),
+    (base_codec::json_str("home"), "after/home", base_codec::json_obj([("threads", base_codec::json_arr([t3_after])), ("sessions", base_codec::json_arr([])), ("total", base_codec::json_int(1))])),
+  ]
+  for sc in exp_after {
+    let args = [("ws", sc.0), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))]
+    let actual = base_codec::json_stringify(conv_read(db, "recentChatList", args))
+    let expected = base_codec::json_stringify(sc.2)
+    debug_assert(actual == expected, "deep JSON equality mismatch at " + sc.1 + ":\nactual=" + actual + "\nexpected=" + expected)
+  }
+  db.close()
+}

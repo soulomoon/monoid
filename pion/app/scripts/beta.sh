@@ -52,10 +52,16 @@ WORK=$A
 RELEASE_DIR=${RELEASE_DIR:-$C/release}
 # Which core the apps run (STILLFAIL_CORE): ts, the Hermes core's, what every feed has; pion, the Pion core's, made apart
 # (RELEASE_DIR's -pion beside it, each platform script's own out/*-pion) and put on no feed: publish refuses it, and
-# refuses an archive or installer of the other core than the one asked.
+# refuses an archive or installer of the other core than the one asked. Android's feeds carry both cores in one APK
+# (ANDROID_CORE: dual, android-pion.sh's STILLFAIL_CORE=dual, under ts; each process runs one, a beta's the Pion core
+# with Hermes to fall back to: pion/app/native/core_mode_switch.h); STILLFAIL_CORE=dual names that APK alone (build).
 CORE=${STILLFAIL_CORE:-ts}
-case $CORE in ts | pion) ;; *) echo "beta: STILLFAIL_CORE is ts or pion, not $CORE" >&2; exit 1 ;; esac
-[ "$CORE" = ts ] || RELEASE_DIR=${RELEASE_DIR%/}-pion
+case $CORE in ts | pion | dual) ;; *) echo "beta: STILLFAIL_CORE is ts, pion or dual, not $CORE" >&2; exit 1 ;; esac
+# (and what the APK is packed with: tools)
+case "$CORE:${1:-}" in dual:build | dual:tools | ts:* | pion:*) ;; *) echo "beta: STILLFAIL_CORE=dual is Android's alone (build, tools), not ${1:-nothing}" >&2; exit 1 ;; esac
+ANDROID_CORE=dual
+[ "$CORE" != pion ] || ANDROID_CORE=pion
+[ "$CORE" != pion ] || RELEASE_DIR=${RELEASE_DIR%/}-pion
 ORIGIN=${STILLFAIL_ORIGIN:-https://app.still.fail}
 mkdir -p "$C"
 now() { python3 -c 'import time;print(time.time())'; }
@@ -75,14 +81,16 @@ build_number() {
   fi
 }
 # What the app is made of: its code, what it is built with (the pure-Pion UI, pion/app and pion/ui, their invar pin and
-# the pionc they are built with; its platforms' files, the Android host's Java and resources among them:
+# the pionc they are built with; the Wasm VM its mini-programs run on, pion/wasm_vm's package; its platforms' files, the Android host's Java and resources among them:
 # pion/app/android/apk.json; the core and its Hermes host, client/, and what else of the checkout its bundle takes,
 # scripts/core.sh HBC_TREES; media's, vendor's crates), not their tests, docs, the scripts or CI (a push of those alone
 # is no new package: 2026-10-21). Not the four config files HBC_TREES ends with, on purpose (it says why): a change to one
 # alone is no new package, and goes out with the next, its core made anew.
 APP_SRC=(pion/app/packages pion/app/native pion/app/android pion/app/ios pion/app/windows pion/app/linux pion/app/macos
   pion/app/mbui.json pion/app/pion.toml pion/app/pion.lock pion/app/TOOLCHAIN pion/app/TOOLCHAIN_SEED
-  pion/ui/packages pion/ui/pion.toml pion/ui/pion.lock client libs/mesh-transport media vendor
+  pion/client-core pion/base pion/rules pion/sched
+  pion/ui/packages pion/ui/pion.toml pion/ui/pion.lock
+  pion/plugin_registry/packages/plugin_registry pion/plugin_sdk/packages/plugin_proto client libs/mesh-transport media vendor
   pion/updater/packages pion/updater/scripts/build.sh pion/updater/pion.toml pion/updater/pion.lock pion/base/packages/base_codec pion/station/TOOLCHAIN
   rules/js shared/release-keys.ts shared/moved-from.ts shared/station-busy.ts shared/tofu-form.ts shared/bitwarden-match.ts
   shared/hub-stream-frame.ts shared/hub-stream-routes.ts shared/hub-stream-zstd.ts web/public/avatars/index.json
@@ -213,13 +221,13 @@ build() {
   case $variant in stable|beta) syms=$RELEASE_DIR/android/app-$variant.syms.xz ;; esac
   local r=0
   env APP=stillfail VARIANT=$variant HBC_CACHE="${HBC_CACHE:-$C/hbc}" SF_SRC="$REPO" MBUI_BUILD=$n \
-    MBUI_SYMBOLS="$syms" bash "$WORK/scripts/android.sh" build 2>&1 | tee "$C/build.log" || r=$?
+    STILLFAIL_CORE=$ANDROID_CORE MBUI_SYMBOLS="$syms" bash "$WORK/scripts/android.sh" build 2>&1 | tee "$C/build.log" || r=$?
   [ -z "${ANDROID_DEBUG_KEYSTORE_B64:-}" ] || rm -rf "$ANDROID_USER_HOME"
   [ -z "$posthog" ] || rm -rf "$posthog"
   [ $r = 0 ] || exit $r
   apk=$WORK/out/pion-ui/android/app-$variant.apk
-  # (the core asked: the Hermes core's APK carries its core.hbc, the Pion core's none)
-  if [ "$CORE" = ts ]; then
+  # (the core asked: the Hermes core's APK, and the one carrying both, carries its core.hbc, the Pion core's none)
+  if [ "$ANDROID_CORE" != pion ]; then
     unzip -Z1 "$apk" | grep -qx 'assets/core.hbc' || { echo "beta: $apk carries no core.hbc: no APK of the Hermes core's" >&2; exit 1; }
   else
     ! unzip -Z1 "$apk" | grep -qx 'assets/core.hbc' || { echo "beta: $apk carries core.hbc: no APK of the Pion core's" >&2; exit 1; }
@@ -260,7 +268,13 @@ mac() {
   # (UNSIGNED=1, as scripts/release.sh's: trying it out, signed ad hoc; never put)
   grep -q '^codesign: Authority=' "$C/mac-sign.log" || [ -n "${UNSIGNED:-}" ] || { echo "beta: the app is not signed with an identity" >&2; exit 1; }
   cp "$zip" "$RELEASE_DIR/mac/app-$variant.zip"
-  summary "- macOS app ($variant) 0.1.$n: $(wc -c < "$zip" | tr -d ' ') bytes, $(grep '^codesign: Authority=' "$C/mac-sign.log" | head -1 | sed 's/^codesign: //'); built in $tb s, signed and zipped in $(secs $t0) s"
+  local dmg="${zip%.zip}.dmg"
+  local dmg_note=""
+  if [ -f "$dmg" ]; then
+    cp "$dmg" "$RELEASE_DIR/mac/app-$variant.dmg"
+    dmg_note=", dmg $(wc -c < "$dmg" | tr -d ' ') bytes"
+  fi
+  summary "- macOS app ($variant) 0.1.$n: $(wc -c < "$zip" | tr -d ' ') bytes${dmg_note}, $(grep '^codesign: Authority=' "$C/mac-sign.log" | head -1 | sed 's/^codesign: //'); built in $tb s, signed and packaged in $(secs $t0) s"
 }
 
 # The Windows app's installer as win.sh setup made it (windows/setup.c: the program, the engine's and the shell's DLLs

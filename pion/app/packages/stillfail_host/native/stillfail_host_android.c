@@ -13,8 +13,18 @@
  *   (`<files>/core`, compatible with existing installs and `core_secure_android.c`). Fails closed (returns NULL)
  *   if unavailable rather than falling back to unwritable `/tmp/stillfail-core`.
  *
- * Compiled only for Android (`packages/stillfail_host/pion.toml` `[link.android]`) and by
- * `stillfail_host_android_test.c` against a fake JavaVM; never compiled for `STILLFAIL_CORE=ts`. */
+ * Compiled only for Android (`packages/stillfail_host/pion.toml` `[link.android]`, and `packages/stillfail_host_dual`'s
+ * with `-DSTILLFAIL_CORE_DUAL`) and by `stillfail_host_android_test.c` against a fake JavaVM; never compiled for
+ * `STILLFAIL_CORE=ts`.
+ *
+ * `STILLFAIL_CORE_DUAL` (`STILLFAIL_CORE=dual`): the app carries both cores, the Pion core's `mb_core_*` and the
+ * Hermes one's `client/hermes-host/android_core.c` as `hermes_mb_core_*` / `hermes_android_*`. Which one a process runs
+ * is chosen once, by the first of `invar_main`, `CoreHost.startAlone` and the app's start
+ * (`pion/app/native/core_mode_switch.h`: the person's switch, the channel's default, a build that fell back), and every
+ * call of this file goes to that one: a push's core and the app's are always the same engine, one `.core.lock` owner.
+ * Over Hermes nothing of the Pion core's is touched (no Keystore binding, no shell DNS init, no MT mode: Hermes's
+ * `core_init` does its own). Over Pion, what happens to its core is told to `core_mode_switch.c` (started, `fatal`,
+ * stopped, the UI's `boot_ready`), which falls back to Hermes for the next start where it does not come up. */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -31,6 +41,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#ifdef STILLFAIL_CORE_DUAL
+#include "core_mode_switch.h"
+#endif
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -310,8 +324,17 @@ static void host_android_init_shell(JNIEnv *env, JavaVM *vm, jclass core_cls, jm
 static pthread_mutex_t g_host_init_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void host_android_init_locked(void);
+#ifdef STILLFAIL_CORE_DUAL
+static int host_android_beta_env(void);
+static core_engine host_android_engine(int beta);
+static void host_android_bind_front(JNIEnv *env);
+#endif
 
 void stillfail_host_android_init(void) {
+#ifdef STILLFAIL_CORE_DUAL
+  /* (over Hermes, its own core_init binds CoreHost, the shell's Context and AdbCore: none of the Pion core's here) */
+  if (host_android_engine(host_android_beta_env()) != CORE_ENGINE_PION) return;
+#endif
   pthread_mutex_lock(&g_host_init_lock);
   host_android_init_locked();
   pthread_mutex_unlock(&g_host_init_lock);
@@ -339,6 +362,9 @@ static void host_android_init_locked(void) {
 
   host_android_init_shell(env, vm, core_cls, context_mid);
   host_android_bind_adb(env);
+#ifdef STILLFAIL_CORE_DUAL
+  host_android_bind_front(env);
+#endif
 }
 
 static const char *host_android_cache_dir(char *dir) {
@@ -426,6 +452,34 @@ extern void mb_core_start(const char *data_dir, const char *cloud_origin, int be
 extern void mb_core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen);
 extern void mb_core_stop(void);
 
+#ifdef STILLFAIL_CORE_DUAL
+typedef int (*host_core_media_fn)(uint64_t call, int kind, int key, uint64_t seq, uint64_t ts, const uint8_t *bytes,
+                                  size_t len);
+extern int mb_core_screen_ack(double call, double ts);
+extern int mb_core_screen_ack_wait(double call, double ts, uint32_t wait_us);
+extern int mb_core_screen_input(double call, const uint8_t *json, size_t len);
+extern void mb_core_route_media(host_core_media_fn take);
+/* `client/hermes-host/android_core.c` built with `-DSTILLFAIL_CORE_DUAL`: the Hermes core under names of its own. */
+extern void hermes_mb_core_start(const char *data_dir, const char *cloud_origin, int beta,
+                                 host_core_message_fn on_message, void *ctx);
+extern void hermes_mb_core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen);
+extern void hermes_mb_core_stop(void);
+extern const char *hermes_mb_core_data_dir(void);
+extern int hermes_mb_core_screen_ack(double call, double ts);
+extern int hermes_mb_core_screen_ack_wait(double call, double ts, uint32_t wait_us);
+extern int hermes_mb_core_screen_input(double call, const uint8_t *json, size_t len);
+extern void hermes_mb_core_route_media(host_core_media_fn take);
+extern jboolean hermes_android_start_alone(JNIEnv *env, jstring cloud, jboolean beta);
+extern void hermes_android_stop_alone(void);
+extern jlong hermes_android_acquire_alone(JNIEnv *env, jstring cloud, jboolean beta);
+extern void hermes_android_release_alone(jlong token);
+extern jboolean hermes_android_running(void);
+extern void hermes_android_adb_send(JNIEnv *env, jstring json);
+
+/* Whether this process was chosen to run Hermes (undecided: not, the Pion path's own answers stand). */
+static int host_android_hermes(void) { return core_mode_rt_engine() == CORE_ENGINE_TS; }
+#endif
+
 static pthread_mutex_t g_host_pion_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_host_pion_ready = 0;
 
@@ -442,9 +496,20 @@ static void host_android_pion_core_ready(void) {
   pthread_mutex_unlock(&g_host_pion_lock);
 }
 
+static atomic_int g_host_invar_main_entered = 0;
+
 /* invar's android_host.c starts the app here (`Java_dev_invar_Native_start`, on its drawing thread). */
 int invar_main(int argc, char **argv) {
+  atomic_store_explicit(&g_host_invar_main_entered, 1, memory_order_release);
+#ifdef STILLFAIL_CORE_DUAL
+  /* (over Hermes, Pion stays single-threaded, as STILLFAIL_CORE=ts keeps it: only the UI's thread runs Pion) */
+  if (host_android_engine(host_android_beta_env()) == CORE_ENGINE_PION) {
+    core_mode_rt_foreground_enter();
+    host_android_pion_core_ready();
+  }
+#else
   host_android_pion_core_ready();
+#endif
   return stillfail_pion_main(argc, argv);
 }
 
@@ -453,7 +518,8 @@ int invar_main(int argc, char **argv) {
 
 static pthread_mutex_t g_host_core_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_host_core_running = 0;
-static int g_host_core_alone = 0; /* started for a push or ahead of the app (startAlone), no app's yet */
+static int g_host_core_alone = 0; /* background holder count for the current core generation */
+static uint64_t g_host_core_gen = 0; /* monotonic instance id incremented on each core start */
 static int g_host_core_beta = 0;
 static char *g_host_core_origin = NULL;
 static _Atomic(host_core_message_fn) g_host_core_app = NULL; /* the app's, once it took the core */
@@ -582,8 +648,19 @@ static void host_android_core_said(const char *json, size_t len, const uint8_t *
      * joined, before another is started; never stopped here, on its own thread) */
     atomic_store_explicit(&g_host_core_dead, 1, memory_order_release);
     host_android_adb_bound(JNI_FALSE);
+#ifdef STILLFAIL_CORE_DUAL
+    /* (before it was healthy: this build falls back to Hermes from the next start) */
+    core_mode_rt_fatal();
+#endif
   }
   if (host_android_java_said(json, len)) {
+#ifdef STILLFAIL_CORE_DUAL
+    if (!atomic_load_explicit(&g_host_core_dead, memory_order_acquire) &&
+        !atomic_load_explicit(&g_host_core_app, memory_order_acquire) &&
+        !atomic_load_explicit(&g_host_invar_main_entered, memory_order_acquire)) {
+      core_mode_rt_background_ready();
+    }
+#endif
     host_android_to_java(json, len, bytes, blen);
     return;
   }
@@ -613,6 +690,7 @@ static void host_android_core_start_locked(const char *dir, const char *origin, 
   free(g_host_core_origin);
   g_host_core_origin = kept;
   g_host_core_beta = beta;
+  g_host_core_gen++;
   g_host_core_running = 1;
   host_android_adb_bound(JNI_TRUE);
 }
@@ -626,6 +704,9 @@ static int host_android_core_live_locked(void) {
 static void host_android_core_stop_locked(void) {
   host_android_adb_bound(JNI_FALSE);
   mb_core_stop();
+#ifdef STILLFAIL_CORE_DUAL
+  core_mode_rt_stopped();
+#endif
   host_android_set_app(NULL, NULL);
   atomic_store_explicit(&g_host_core_dead, 0, memory_order_release);
   g_host_core_running = 0;
@@ -639,6 +720,12 @@ static void host_android_core_stop_locked(void) {
 void stillfail_host_android_core_start(const char *data_dir, const char *cloud_origin, int beta,
                                        host_core_message_fn on_message, void *ctx) {
   if (!cloud_origin) cloud_origin = "";
+#ifdef STILLFAIL_CORE_DUAL
+  if (host_android_engine(beta) != CORE_ENGINE_PION) {
+    hermes_mb_core_start(data_dir, cloud_origin, beta, on_message, ctx);
+    return;
+  }
+#endif
   host_android_pion_core_ready();
   pthread_mutex_lock(&g_host_core_lock);
   if (g_host_core_running && !atomic_load_explicit(&g_host_core_app, memory_order_acquire) &&
@@ -662,47 +749,120 @@ void stillfail_host_android_core_start(const char *data_dir, const char *cloud_o
     static const char sync_auth[] = "{\"id\":0,\"call\":\"client.syncAuth\",\"params\":{}}";
     mb_core_send(sync_auth, sizeof sync_auth - 1, NULL, 0);
   }
+#ifdef STILLFAIL_CORE_DUAL
+  /* (the app's own: it says boot_ready, or its 8 s are a hang) */
+  if (host_android_core_live_locked()) core_mode_rt_pion_started(1);
+#endif
   pthread_mutex_unlock(&g_host_core_lock);
 }
 
 /* The app's `mb_core_stop`. */
 void stillfail_host_android_core_stop(void) {
+#ifdef STILLFAIL_CORE_DUAL
+  if (host_android_hermes()) {
+    hermes_mb_core_stop();
+    return;
+  }
+#endif
   pthread_mutex_lock(&g_host_core_lock);
   if (g_host_core_running) host_android_core_stop_locked();
   pthread_mutex_unlock(&g_host_core_lock);
 }
 
-/* A push's core (dev.mbui.Push, on FCM's thread; StillfailApp.startAhead): the one running, else one started here
- * with no app's client yet (its files where the app keeps them, still.fail cloud at `cloud`). True when one runs. */
-JNIEXPORT jboolean JNICALL Java_dev_mbui_CoreHost_startAlone(JNIEnv *env, jclass cls, jstring cloud, jboolean beta) {
-  (void)cls;
+/* Acquire a background lease on the core:
+ *   0  -> no live core (start failed)
+ *  -1  -> foreground app already owns the live core (do not release/decrement any later background core)
+ *  >0  -> monotonic core generation token whose background holder count was incremented */
+static jlong host_android_acquire_alone_impl(JNIEnv *env, jstring cloud, jboolean beta) {
+#ifdef STILLFAIL_CORE_DUAL
+  if (host_android_engine(beta ? 1 : 0) != CORE_ENGINE_PION) return hermes_android_acquire_alone(env, cloud, beta);
+#endif
   host_android_pion_core_ready();
   stillfail_host_android_init();
   host_android_bind_adb(env);
   pthread_mutex_lock(&g_host_core_lock);
   /* (one that died, whoever started it, stopped and its thread joined before another is started) */
   if (g_host_core_running && !host_android_core_live_locked()) host_android_core_stop_locked();
+  jlong token = 0;
   if (!g_host_core_running) {
     const char *dir = stillfail_host_android_data_dir();
     char *origin = host_android_utf8(env, cloud);
     if (dir && origin) {
       host_android_core_start_locked(dir, origin, beta ? 1 : 0);
-      g_host_core_alone = g_host_core_running;
+      if (host_android_core_live_locked()) {
+        g_host_core_alone = 1;
+        token = (jlong)g_host_core_gen;
+#ifdef STILLFAIL_CORE_DUAL
+        core_mode_rt_pion_started(0);
+#endif
+      } else if (g_host_core_running) {
+        host_android_core_stop_locked();
+      }
     }
     free(origin);
+  } else if (host_android_core_live_locked()) {
+    if (!atomic_load_explicit(&g_host_core_app, memory_order_acquire)) {
+      g_host_core_alone++;
+      token = (jlong)g_host_core_gen;
+    } else {
+      token = -1;
+    }
   }
-  jboolean running = host_android_core_live_locked() ? JNI_TRUE : JNI_FALSE;
   pthread_mutex_unlock(&g_host_core_lock);
-  return running;
+  return token;
 }
 
-/* The push handled: the core started for it stopped, unless the app has taken it. */
+static void host_android_release_alone_impl(jlong token) {
+  if (token <= 0) return;
+#ifdef STILLFAIL_CORE_DUAL
+  if (host_android_hermes()) {
+    hermes_android_release_alone(token);
+    return;
+  }
+#endif
+  pthread_mutex_lock(&g_host_core_lock);
+  if (g_host_core_running && g_host_core_alone > 0 && !atomic_load_explicit(&g_host_core_app, memory_order_acquire) &&
+      g_host_core_gen == (uint64_t)token) {
+    g_host_core_alone--;
+    if (g_host_core_alone == 0) host_android_core_stop_locked();
+  }
+  pthread_mutex_unlock(&g_host_core_lock);
+}
+
+JNIEXPORT jlong JNICALL Java_dev_mbui_CoreHost_acquireAlone(JNIEnv *env, jclass cls, jstring cloud, jboolean beta) {
+  (void)cls;
+  return host_android_acquire_alone_impl(env, cloud, beta);
+}
+
+JNIEXPORT void JNICALL Java_dev_mbui_CoreHost_releaseAlone(JNIEnv *env, jclass cls, jlong token) {
+  (void)env;
+  (void)cls;
+  host_android_release_alone_impl(token);
+}
+
+/* A push's core (dev.mbui.Push, on FCM's thread; StillfailApp.startAhead): the one running, else one started here
+ * with no app's client yet (its files where the app keeps them, still.fail cloud at `cloud`). True when one runs. */
+JNIEXPORT jboolean JNICALL Java_dev_mbui_CoreHost_startAlone(JNIEnv *env, jclass cls, jstring cloud, jboolean beta) {
+  (void)cls;
+  return host_android_acquire_alone_impl(env, cloud, beta) != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+/* The push handled: release one background holder; stop the core only when the last holder leaves and no app adopted it. */
 JNIEXPORT void JNICALL Java_dev_mbui_CoreHost_stopAlone(JNIEnv *env, jclass cls) {
   (void)env;
   (void)cls;
+#ifdef STILLFAIL_CORE_DUAL
+  if (host_android_hermes()) {
+    hermes_android_stop_alone();
+    return;
+  }
+#endif
   pthread_mutex_lock(&g_host_core_lock);
   /* (alone only until the app takes it: its start clears it) */
-  if (g_host_core_running && g_host_core_alone) host_android_core_stop_locked();
+  if (g_host_core_running && g_host_core_alone > 0 && !atomic_load_explicit(&g_host_core_app, memory_order_acquire)) {
+    g_host_core_alone--;
+    if (g_host_core_alone == 0) host_android_core_stop_locked();
+  }
   pthread_mutex_unlock(&g_host_core_lock);
 }
 
@@ -710,6 +870,9 @@ JNIEXPORT void JNICALL Java_dev_mbui_CoreHost_stopAlone(JNIEnv *env, jclass cls)
 JNIEXPORT jboolean JNICALL Java_dev_mbui_CoreHost_running(JNIEnv *env, jclass cls) {
   (void)env;
   (void)cls;
+#ifdef STILLFAIL_CORE_DUAL
+  if (host_android_hermes()) return hermes_android_running();
+#endif
   pthread_mutex_lock(&g_host_core_lock);
   jboolean running = host_android_core_live_locked() ? JNI_TRUE : JNI_FALSE;
   pthread_mutex_unlock(&g_host_core_lock);
@@ -721,6 +884,12 @@ JNIEXPORT jboolean JNICALL Java_dev_mbui_CoreHost_running(JNIEnv *env, jclass cl
 JNIEXPORT void JNICALL Java_dev_mbui_AdbCore_send(JNIEnv *env, jclass cls, jstring json) {
   (void)cls;
   if (!json) return;
+#ifdef STILLFAIL_CORE_DUAL
+  if (host_android_hermes()) {
+    hermes_android_adb_send(env, json);
+    return;
+  }
+#endif
   char *s = host_android_utf8(env, json);
   if (!s) return;
   /* (queued under the lock a stop and a start take: to the core that runs as it is looked at, never to the next) */
@@ -729,6 +898,173 @@ JNIEXPORT void JNICALL Java_dev_mbui_AdbCore_send(JNIEnv *env, jclass cls, jstri
   pthread_mutex_unlock(&g_host_core_lock);
   free(s);
 }
+
+#ifdef STILLFAIL_CORE_DUAL
+/* ── Which core this process runs, and what the app asks of whichever it is ── */
+
+static int host_android_beta_env(void) {
+  const char *b = getenv("MBUI_BETA");
+  return b && strcmp(b, "1") == 0;
+}
+
+/* This build's number (`CoreHost.build()`, the APK's versionCode), malloc'd; NULL where it cannot be read. */
+static char *host_android_build(void) {
+  JNIEnv *env = host_android_env(NULL);
+  if (!env) return NULL;
+  jclass cls = host_android_ensure_core_host(env, NULL, NULL);
+  if (!cls) return NULL;
+  jmethodID mid = (*env)->GetStaticMethodID(env, cls, "build", "()Ljava/lang/String;");
+  if (host_android_cleared(env) || !mid) return NULL;
+  jstring s = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid);
+  if (host_android_cleared(env) || !s) {
+    if (s) (*env)->DeleteLocalRef(env, s);
+    return NULL;
+  }
+  char *out = host_android_utf8(env, s);
+  (*env)->DeleteLocalRef(env, s);
+  return out;
+}
+
+/* The engine this process runs: chosen as it is first asked (`beta`: the channel's, as the asker knows it: MBUI_BETA,
+ * or startAlone's), the first choice kept for the process. STILLFAIL_CORE_RUNTIME (ts, pion) chooses with nothing read. */
+static core_engine host_android_engine(int beta) {
+  int e = core_mode_rt_engine();
+  if (e >= 0) return (core_engine)e;
+  const char *over = getenv("STILLFAIL_CORE_RUNTIME");
+  if (over && (strcmp(over, "ts") == 0 || strcmp(over, "pion") == 0)) return core_mode_rt_choose(NULL, NULL, beta, over);
+  const char *dir = stillfail_host_android_data_dir();
+  char *build = host_android_build();
+  core_engine chosen = core_mode_rt_choose(dir, build, beta, over);
+  free(build);
+  if (chosen == CORE_ENGINE_TS) HOST_ANDROID_LOGW("core: this process runs the Hermes core");
+  return chosen;
+}
+
+/* invar's `Host.isResumed()`, found once from a thread the app's classes are found on: whether the app is in front, for
+ * the watchdog's thread (a hang is counted only then). Not found: always. */
+static jclass g_host_invar_cls = NULL;
+static jmethodID g_host_resumed_mid = NULL;
+
+static int host_android_front(void) {
+  pthread_mutex_lock(&g_host_lock);
+  jclass cls = g_host_invar_cls;
+  jmethodID mid = g_host_resumed_mid;
+  pthread_mutex_unlock(&g_host_lock);
+  if (!cls || !mid) return 1;
+  JNIEnv *env = host_android_env(NULL);
+  if (!env) return 1;
+  jboolean on = (*env)->CallStaticBooleanMethod(env, cls, mid);
+  if (host_android_cleared(env)) return 1;
+  return on ? 1 : 0;
+}
+
+static void host_android_bind_front(JNIEnv *env) {
+  pthread_mutex_lock(&g_host_lock);
+  int done = g_host_invar_cls != NULL;
+  pthread_mutex_unlock(&g_host_lock);
+  if (done || !env) return;
+  jclass local = (*env)->FindClass(env, "dev/invar/Host");
+  if (host_android_cleared(env) || !local) {
+    if (local) (*env)->DeleteLocalRef(env, local);
+    return;
+  }
+  jmethodID mid = (*env)->GetStaticMethodID(env, local, "isResumed", "()Z");
+  if (host_android_cleared(env) || !mid) {
+    (*env)->DeleteLocalRef(env, local);
+    return;
+  }
+  jclass global = (jclass)host_android_global(env, local);
+  if (!global) return;
+  pthread_mutex_lock(&g_host_lock);
+  if (g_host_invar_cls) {
+    pthread_mutex_unlock(&g_host_lock);
+    (*env)->DeleteGlobalRef(env, global);
+    return;
+  }
+  g_host_invar_cls = global;
+  g_host_resumed_mid = mid;
+  pthread_mutex_unlock(&g_host_lock);
+  core_mode_rt_front(host_android_front);
+}
+
+/* Whether this process runs the Pion core (chosen now where it was not yet). */
+int stillfail_host_android_runs_pion(void) { return host_android_engine(host_android_beta_env()) == CORE_ENGINE_PION; }
+
+/* The app's `core_api.h` calls (`stillfail_host_glue.c` binds them), to the engine this process runs. */
+const char *stillfail_host_android_core_data_dir(void) {
+  if (host_android_engine(host_android_beta_env()) != CORE_ENGINE_PION) return hermes_mb_core_data_dir();
+  return stillfail_host_android_data_dir();
+}
+
+void stillfail_host_android_core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen) {
+  if (host_android_hermes()) hermes_mb_core_send(json, len, bytes, blen);
+  else mb_core_send(json, len, bytes, blen);
+}
+
+int stillfail_host_android_screen_ack(double call, double ts) {
+  return host_android_hermes() ? hermes_mb_core_screen_ack(call, ts) : mb_core_screen_ack(call, ts);
+}
+
+int stillfail_host_android_screen_ack_wait(double call, double ts, uint32_t wait_us) {
+  return host_android_hermes() ? hermes_mb_core_screen_ack_wait(call, ts, wait_us) : mb_core_screen_ack_wait(call, ts, wait_us);
+}
+
+int stillfail_host_android_screen_input(double call, const uint8_t *json, size_t len) {
+  return host_android_hermes() ? hermes_mb_core_screen_input(call, json, len) : mb_core_screen_input(call, json, len);
+}
+
+void stillfail_host_android_route_media(host_core_media_fn take) {
+  if (host_android_engine(host_android_beta_env()) != CORE_ENGINE_PION) hermes_mb_core_route_media(take);
+  else mb_core_route_media(take);
+}
+
+/* `stillfail_reports_android.c`: the app's `host_tell` on Android. */
+extern int64_t pion_sf_android_tell(const void *what, int64_t what_len, const void *a, int64_t a_len, const void *b,
+                                    int64_t b_len, int64_t n, int64_t m);
+
+static int host_android_is(const void *what, int64_t len, const char *word) {
+  size_t n = strlen(word);
+  return what && len == (int64_t)n && memcmp(what, word, n) == 0;
+}
+
+/* The app's `host_tell` (`stillfail_host_glue.c` sets it): the core's switch answered here (`core_mode_*`), the UI's
+ * `boot_ready` heard here too, everything else (and `boot_ready`) to `dev.mbui.Reports` as before. */
+/* (STILLFAIL_CORE_RUNTIME chose with nothing read: where the switch is kept found now, from the UI's thread, so the
+ * settings' switch still keeps the next start's choice) */
+static void host_android_core_mode_place(void) {
+  if (!core_mode_rt_needs_place()) return;
+  const char *dir = stillfail_host_android_data_dir();
+  char *build = host_android_build();
+  core_mode_rt_place(dir, build);
+  free(build);
+}
+
+int64_t stillfail_host_android_dual_tell(const void *what, int64_t what_len, const void *a, int64_t a_len, const void *b,
+                                         int64_t b_len, int64_t n, int64_t m) {
+  if (what_len > 10 && memcmp(what, "core_mode_", 10) == 0) host_android_core_mode_place();
+  if (host_android_is(what, what_len, "boot_ready")) {
+    core_mode_rt_boot_ready();
+  } else if (host_android_is(what, what_len, "core_mode_supported")) {
+    return 1;
+  } else if (host_android_is(what, what_len, "core_mode_status")) {
+    return core_mode_rt_status();
+  } else if (host_android_is(what, what_len, "core_mode_set")) {
+    return core_mode_rt_set(n != 0) == 0 ? 1 : 0;
+  } else if (host_android_is(what, what_len, "core_mode_notice_seen")) {
+    core_mode_rt_notice_seen();
+    return 1;
+  }
+  return pion_sf_android_tell(what, what_len, a, a_len, b, b_len, n, m);
+}
+
+/* The app's `host_detail`: this build's fallback to Hermes (`core_mode_fallback`, JSON), malloc'd; NULL none. */
+char *stillfail_host_android_dual_detail(const void *what, int64_t what_len) {
+  if (!host_android_is(what, what_len, "core_mode_fallback")) return NULL;
+  host_android_core_mode_place();
+  char buf[192];
+  return core_mode_rt_fallback(buf, sizeof buf) > 0 ? strdup(buf) : NULL;
+}
+#endif
 
 #ifdef STILLFAIL_HOST_ANDROID_TEST
 static void stillfail_host_android_test_reset(JNIEnv *env) {
@@ -756,6 +1092,8 @@ static void stillfail_host_android_test_reset(JNIEnv *env) {
   pthread_mutex_lock(&g_host_core_lock);
   g_host_core_running = 0;
   g_host_core_alone = 0;
+  g_host_core_gen = 0;
+  atomic_store_explicit(&g_host_invar_main_entered, 0, memory_order_release);
   g_host_core_beta = 0;
   free(g_host_core_origin);
   g_host_core_origin = NULL;
@@ -765,5 +1103,13 @@ static void stillfail_host_android_test_reset(JNIEnv *env) {
   pthread_mutex_lock(&g_host_pion_lock);
   g_host_pion_ready = 0;
   pthread_mutex_unlock(&g_host_pion_lock);
+#ifdef STILLFAIL_CORE_DUAL
+  pthread_mutex_lock(&g_host_lock);
+  if (env && g_host_invar_cls) (*env)->DeleteGlobalRef(env, g_host_invar_cls);
+  g_host_invar_cls = NULL;
+  g_host_resumed_mid = NULL;
+  pthread_mutex_unlock(&g_host_lock);
+  core_mode_rt_reset();
+#endif
 }
 #endif

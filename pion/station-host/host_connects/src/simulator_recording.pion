@@ -1,0 +1,177 @@
+import "base_codec"
+import "host_runtime"
+import "proc"
+import "station_sys"
+
+let RECORD_LIMIT_US : Int64 = 600000000L
+let RECORD_START_US : Int64 = 5000000L
+let RECORD_FINISH_US : Int64 = 15000000L
+
+pub struct SimulatorRecording {
+  pub udid : String
+  pub folder : String
+  pub name : String
+  pub panel : String
+  pub turn : Int
+  pub ready : Channel[Result[Unit,String]]
+  pub ended : Channel[Result[Unit,String]]
+  pub done : Channel[Unit]
+  pub stop : AtomicInt
+  pub started : AtomicInt
+  pub claimed : AtomicInt
+  pub finished : AtomicInt
+  discard : host_runtime::CancelToken
+}
+
+fn SimulatorRecording::remove_file(self : SimulatorRecording) -> Unit {
+  let _ = hc_path_unlink((self.folder+"/"+self.name).as_cstr())
+  let _ = hc_path_rmdir(self.folder.as_cstr())
+}
+
+pub fn SimulatorDebug::drop_recordings(self : SimulatorDebug) -> Unit {
+  let recordings = self.recordings.lock()
+  for id in recordings.keys() { recordings[id].remove_file() }
+  recordings.clear()
+  self.recordings.unlock()
+}
+
+fn SimulatorDebug::forget_recording(self : SimulatorDebug, udid : String) -> Unit {
+  let recordings = self.recordings.lock()
+  if let Some(job) = recordings.get(udid) {
+    recordings.remove(udid)
+    host_runtime::cancel(job.discard)
+    if job.finished.load() != 0 { job.remove_file() }
+  }
+  self.recordings.unlock()
+}
+
+pub fn SimulatorDebug::recording(self : SimulatorDebug, udid : String) -> Bool {
+  let recordings = self.recordings.lock()
+  let result = match recordings.get(udid) {
+    Some(job) => job.claimed.load() == 0
+    None => false
+  }
+  self.recordings.unlock()
+  result
+}
+
+fn new_simulator_recording(home : String, udid : String, panel : String, turn : Int) -> Result[SimulatorRecording,String] {
+  if home == "" { return Err("the station has no home for simulator recordings") }
+  let relative = ".cache/stillfail/sim-recordings"
+  if station_sys::ensure_dir_mode_under_nofollow(home,relative).is_err() { return Err("could not create the simulator recording cache") }
+  let token = station_sys::random_hex(12)?
+  let folder = home+"/"+relative+"/"+udid.slice(0,8)+"-"+token
+  if !station_sys::mkdir_exclusive(folder) { return Err("could not create the simulator recording folder") }
+  Ok(SimulatorRecording::{udid,folder,name:udid.slice(0,8)+"-"+token+".mp4",panel,turn,
+    ready:Channel::new(1),ended:Channel::new(1),done:Channel::new(1),stop:AtomicInt::new(0),started:AtomicInt::new(0),claimed:AtomicInt::new(0),
+    finished:AtomicInt::new(0),discard:host_runtime::CancelToken::new()})
+}
+
+pub fn SimulatorDebug::start_recording_on(self : SimulatorDebug, home : String, device : SimulatorScreen, panel : String, turn : Int, after_enqueue : () -> Unit) -> Result[String,String] {
+  if self.recording(device.udid) { return Ok("{}") }
+  let job = new_simulator_recording(home,device.udid,panel,turn)?
+  let mut recordings = self.recordings.lock()
+  if let Some(old) = recordings.get(device.udid) {
+    if old.claimed.load() == 0 { self.recordings.unlock(); job.remove_file(); return Ok("{}") }
+    if old.finished.load() == 0 {
+      self.recordings.unlock()
+      match old.done.recv_timeout(RECORD_FINISH_US/1000L) {
+        Ok(Some(_)) => old.finished.store(1)
+        _ => { job.remove_file(); return Err("the last recording is still finishing") }
+      }
+      recordings = self.recordings.lock()
+    }
+    if let Some(cur) = recordings.get(device.udid) {
+      if cur.claimed.load() == 0 { self.recordings.unlock(); job.remove_file(); return Ok("{}") }
+      cur.remove_file()
+      recordings.remove(device.udid)
+    }
+  }
+  if !self.work.try_send(Record(job)) { self.recordings.unlock(); job.remove_file(); return Err("the simulator recorder is busy") }
+  recordings.set(device.udid,job)
+  self.recordings.unlock()
+  after_enqueue()
+  match job.ready.recv_timeout(6000L) {
+    Ok(Some(Ok(_))) => Ok("{}")
+    Ok(Some(Err(e))) => { self.forget_recording(device.udid); Err(e) }
+    _ => { self.forget_recording(device.udid); Err("the simulator recorder did not start") }
+  }
+}
+
+fn SimulatorDebug::start_recording(self : SimulatorDebug, home : String, device : SimulatorScreen, panel : String, turn : Int) -> Result[String,String] {
+  self.start_recording_on(home,device,panel,turn,fn() -> Unit {})
+}
+
+pub fn SimulatorDebug::stop_recording(self : SimulatorDebug, udid : String) -> Result[String,String] {
+  let recordings = self.recordings.lock()
+  let existing = recordings.get(udid)
+  let job = match existing {
+    Some(job) if job.claimed.load() == 0 => job
+    _ => { self.recordings.unlock(); return Ok("{}") }
+  }
+  job.claimed.store(1)
+  job.stop.store(1)
+  self.recordings.unlock()
+  match job.ended.recv_timeout(20000L) {
+    Ok(Some(Ok(_))) if !host_runtime::cancelled(job.discard) =>
+    Ok(base_codec::json_stringify(base_codec::json_obj([input_word("root",job.folder),input_word("path",job.name)])))
+    Ok(Some(Err(e))) => Err(e)
+    _ => Err("the simulator recorder did not finish")
+  }
+}
+
+fn simulator_recording_argv(job : SimulatorRecording) -> (Array[String], String) {
+  let argv = [SIMCTL,"io",job.udid,"recordVideo","--codec=h264"]
+  if job.panel == "inner" { argv.push("--display=3") }
+  if job.panel == "cover" { argv.push("--display=1") }
+  let path = job.folder+"/"+job.name
+  argv.push("--force")
+  argv.push(path)
+  (argv,path)
+}
+
+fn run_simulator_recording(w : World, station_stop : host_runtime::CancelToken, job : SimulatorRecording) -> Unit {
+  let (argv,path) = simulator_recording_argv(job)
+  let options = proc::SpawnOptions::{cwd:"",env_set:Map::new(),env_unset:[],clear_env:false}
+  let outcome = if host_runtime::cancelled(station_stop) || host_runtime::cancelled(job.discard) { Err("the simulator recording was cancelled") }
+  else { host_runtime::with_child(w,argv,options,fn(child : proc::Child) -> Result[Unit,String] { follow_simulator_recording(w,station_stop,job,child,path) }) }
+  let result = match outcome { Ok(_) => finish_simulator_movie(path,job.turn); Err(e) => Err(e) }
+  if job.started.load() == 0 { let _ = job.ready.send(result) }
+  job.finished.store(1)
+  if host_runtime::cancelled(job.discard) || host_runtime::cancelled(station_stop) || result.is_err() { job.remove_file() }
+  let _ = job.ended.send(result)
+  let _ = job.done.send(())
+}
+
+fn follow_simulator_recording(w : World, station_stop : host_runtime::CancelToken, job : SimulatorRecording, child : proc::Child, path : String) -> Result[Unit,String] {
+  proc::child_close_stdin(w,child)
+  let began = clock_monotonic_us()
+  let mut ready = false
+  let mut deadline = 0L
+  // timer: keep the recorder responsive to its lifetime, stop request and cancellation as it drains native output.
+  while !host_runtime::cancelled(station_stop) && !host_runtime::cancelled(job.discard) {
+    if proc::child_try_wait(w,child)? is Some(_) {
+      if ready { return Ok(()) }
+      return Err("simctl exited before starting the simulator recording")
+    }
+    let now = clock_monotonic_us()
+    if deadline == 0L && (job.stop.load() != 0 || now-began >= RECORD_LIMIT_US) {
+      // Only this worker reaps the child, so its PID still belongs to this process.
+      let _ = station_sys::proc_kill(child.pid,station_sys::SIG_INT,false)
+      deadline = now+RECORD_FINISH_US
+    }
+    if deadline > 0L && now >= deadline { return Err("simctl did not finish the simulator recording") }
+    let out = proc::child_read_stdout_timeout(w,child,4096,100)?
+    let err = proc::child_read_stderr_timeout(w,child,4096,0)?
+    if !ready && (recording_started(out) || recording_started(err) || (now-began >= RECORD_START_US && fs_exists(w,path))) {
+      ready = true
+      job.started.store(1)
+      let _ = job.ready.send(Ok(()))
+    }
+  }
+  Err("the simulator recording was cancelled")
+}
+
+fn recording_started(read : proc::ReadChunk) -> Bool {
+  match read { Data(bytes) => bytes.to_string().contains("Recording started"); _ => false }
+}

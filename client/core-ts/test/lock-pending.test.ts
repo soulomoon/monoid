@@ -27,16 +27,18 @@ const SLACK_MS = 200;
 /// A station of the lock as station/src/mesh/serve.ts answers it: `silent`, asked, it never answers; `lateUntil`, till
 /// then what it is asked is held, and answered then; `refuse`, what is brought not on its head is refused (409);
 /// `rules`, what is brought is refused in these words (409), as the lock's rules refuse it there; `readsSilent`, what it
-/// is asked to read never answered, what it is brought taken; `onTake`, told each entry it takes.
+/// is asked to read never answered, what it is brought taken; `onTake`, told each entry it takes; `offFirst`, a
+/// `disable` brought is one it took first another way (the cloud's push): it keeps no lock and refuses it brought again.
 function station(first: Entry, now: () => number) {
   const chain: Entry[] = [first];
-  const say = { silent: false, lateUntil: 0, rules: null as string | null, readsSilent: false, onTake: null as ((e: Entry) => void) | null };
+  const say = { silent: false, lateUntil: 0, rules: null as string | null, readsSilent: false, onTake: null as ((e: Entry) => void) | null, offFirst: false, off: false };
   const head = (): Head => ({ seq: chain.length - 1, hash: entryHash(chain.at(-1)!), genesis: entryHash(chain[0]!) });
   const answer = (method: string, path: string, body: unknown): Effect.Effect<unknown, CoreError> => {
     if (say.silent) return Effect.never;
     if (now() < say.lateUntil) return Effect.andThen(Effect.sleep(say.lateUntil - now()), Effect.suspend(() => answer(method, path, body)));
     const serves = { takes: ["person"], serves: ["person", "devices", "told"] };
     if (say.readsSilent && method === "GET") return Effect.never;
+    if (method === "GET" && (path === "/lock" || path.startsWith("/lock?after=")) && say.off) return Effect.succeed({ head: null, ...serves });
     if (method === "GET" && (path === "/lock" || path.startsWith("/lock?after="))) {
       const after = path === "/lock" ? -1 : Number(path.split("=")[1]);
       return Effect.succeed({ head: head(), entries: chain.filter((e) => e.seq > after), ...serves });
@@ -45,6 +47,10 @@ function station(first: Entry, now: () => number) {
       if (say.rules !== null) return Effect.fail(new CoreError("lock_refused", say.rules, 409));
       const es = (body as { entries: Entry[] }).entries;
       const last = es.at(-1)!;
+      if (say.off || (say.offFirst && last.kind === "disable")) {
+        say.off = true;
+        return Effect.fail(new CoreError("lock_refused", "this lock was turned off by its owner here; it is not taken again", 409));
+      }
       if (last.seq < chain.length) return entryHash(chain[last.seq]!) === entryHash(last) ? Effect.succeed({ taken: 0, head: head() }) : Effect.fail(new CoreError("lock_refused", "another entry is at its place", 409));
       for (const e of es) {
         if (e.seq !== chain.length || e.prev !== entryHash(chain.at(-1)!)) continue;
@@ -306,6 +312,27 @@ test("the lock turned off with its station up: taken (the station lets the lock 
   assert.equal(a.ok.pending, undefined, JSON.stringify(a.ok));
   assert.equal(pendingHeld(s.inner, "ws").length, 0);
   assert.equal(held(s.inner, "ws")!.entries.at(-1)!.kind, "disable");
+});
+
+test("the lock turned off, its station having let it go by the cloud's push before it was brought: taken, not refused", async () => {
+  const s = await setUp();
+  // (its lock read before: the station known to keep it, whose refusal would otherwise count, `#refusedBy`)
+  await s.told();
+  s.st.say.offFirst = true;
+  const a = await s.timed("lock.disable", {});
+  assert.equal(a.error, undefined, JSON.stringify(a.error));
+  // (committed at the cloud, the station keeping none: what is held here may be let go of with it)
+  assert.equal(s.r.cloud.chains.get("ws")!.at(-1)!.kind, "disable");
+  assert.equal(s.st.say.off, true, "the station let the lock go and refused it brought again");
+});
+
+test("the lock turned off, refused by its station that keeps the lock still: refused in its words, not taken", async () => {
+  const s = await setUp();
+  await s.told();
+  // (it refuses what is brought, keeping its lock: a refusal of the rules', its head none the less)
+  s.st.say.rules = "not on its head";
+  const a = await s.timed("lock.disable", {});
+  assert.equal(a.error?.code, "lock_refused", JSON.stringify(a));
 });
 
 test("the lock's one station gone for good, taken out of the workspace: device removal, station removal, and disable all commit linearly via cloud CAS", async () => {

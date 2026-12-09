@@ -594,7 +594,10 @@ test("bridgeIroh_wires_relay_control_ops_to_shell_and_refreshes_access_cache", a
   const iroh = bridgeIroh(fakeBridge, () => 0);
   const runner = new Runner();
   try {
-    const ep = await runner.run(iroh.bind({ secretKey: new Uint8Array(32), relayUrls: ["https://r1.test/"], lookup: false, relayOnly: false }));
+    const ep = await runner.run(iroh.bind({ secretKey: new Uint8Array(32), relayUrls: ["https://r1.test/"], lookup: false, relayOnly: false, backupKeepAliveMs: 5000, backupIdleMs: 15000 }));
+    const bindCall = calls.find((c) => c.op === "iroh.bind");
+    assert.equal(bindCall?.arg.backupKeepAliveMs, 5000);
+    assert.equal(bindCall?.arg.backupIdleMs, 15000);
     const conn = await runner.run(ep.connect({ id: "peer", relays: [], ips: [] }, new Uint8Array(), []));
     assert.equal(conn.paths()[0]!.relay, "https://e1.test/");
     assert.equal(relayStatusCalls, 1);

@@ -8,7 +8,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, u
 import { dirname, join } from "node:path";
 import { mock, test, type TestContext } from "node:test";
 import { DISK_LOW_BYTES } from "../src/ops/disk.ts";
-import { packWorkspaceIf, packed, workspaceArchive, workspaceFile } from "../src/sessions/archive.ts";
+import { packFileIf, packWorkspaceIf, packed, workspaceArchive, workspaceFile } from "../src/sessions/archive.ts";
+import { packedProgram, type PackedProgram } from "../src/sessions/packed-mb.ts";
 import { BUSY_RETRY_EXPIRY_MARGIN_MS, ColdRooms, LEFT_PACK_AFTER_MS, LEFT_TMP_AFTER_MS, MAX_PACK_WORKSPACE_BYTES, WORKSPACE_BUSY_BACKOFF_MS } from "../src/sessions/cold.ts";
 import { wall } from "../src/ops/fibers.ts";
 import { sessionKey } from "../src/sessions/hub.ts";
@@ -765,6 +766,85 @@ test("a workspace that waited on a lock and has grown too large to pack is marke
   assert.ok(existsSync(join(room, "cold")));
   unlinkSync(join(room, "cold"));
   assert.equal(await cold.needsPack(key), true, "its wait went with the cold mark");
+});
+
+test("a transcript that keeps changing while packing defers cold without failing cleanArchive, packs siblings, and packs once settled", async (t) => {
+  const real = packedProgram();
+  let changing = true;
+  let packCalls = 0;
+  const fakePacked = {
+    ask: async (op: string, params: Record<string, unknown>) => {
+      if (op === "pack" && changing && !(params.path as string).includes("subagents")) {
+        packCalls++;
+        throw new Error(`transcript changed while archiving ${params.path as string}`);
+      }
+      return real.ask(op, params);
+    },
+  } as unknown as PackedProgram;
+  const { r, cold, key, transcript, room, clock } = await archivedHere(t, {
+    packed: fakePacked,
+    packFile: (path, ready, opts) => packFileIf(path, ready, { ...opts, sleep: async () => {} }),
+  });
+  const sub = join(dirname(transcript), r.session(key).runtimeSessionId!, "subagents", "a1.jsonl");
+  mkdirSync(dirname(sub), { recursive: true });
+  writeFileSync(sub, '{"type":"user","message":{"content":"sub"}}\n');
+
+  await finishArchive(r, key);
+  assert.ok(packCalls >= 1);
+  assert.ok(existsSync(transcript) && !existsSync(packed(transcript)), "changing transcript kept unpacked");
+  assert.ok(!existsSync(sub) && existsSync(packed(sub)), "unaffected sibling transcript still packed");
+  assert.ok(!existsSync(join(room, "cold")), "no cold mark while transcript was not packed");
+  assert.equal(await cold.needsPack(key), false, "backed off until retry window");
+  clock.now += WORKSPACE_BUSY_BACKOFF_MS[0];
+  assert.equal(await cold.needsPack(key), true, "eligible again once backoff elapses");
+  changing = false;
+  await cold.pack(key);
+  assert.ok(!existsSync(transcript) && existsSync(packed(transcript)), "transcript packed once settled");
+  assert.ok(existsSync(join(room, "cold")), "cold mark written once settled");
+  assert.equal(await cold.needsPack(key), false);
+});
+
+test("a transcript that stays changing through every wait is marked cold unpacked, and simultaneous workspace+transcript busy only bumps backoff once", async (t) => {
+  const real = packedProgram();
+  const fakePacked = {
+    ask: async (op: string, params: Record<string, unknown>) => {
+      if (op === "pack") throw new Error(`transcript changed while archiving ${params.path as string}`);
+      return real.ask(op, params);
+    },
+  } as unknown as PackedProgram;
+  // Simultaneous workspace + transcript busy: backoff increments once per pack(), not twice.
+  {
+    const { cold, key, room, clock } = await archivedHere(t, {
+      packed: fakePacked,
+      packWorkspace: heldPacking("EPERM", () => true),
+      packFile: (path, ready, opts) => packFileIf(path, ready, { ...opts, sleep: async () => {} }),
+    });
+    await cold.pack(key);
+    assert.ok(!existsSync(join(room, "cold")));
+    assert.equal(await cold.needsPack(key), false);
+    clock.now += WORKSPACE_BUSY_BACKOFF_MS[0] - 1;
+    assert.equal(await cold.needsPack(key), false);
+    clock.now += 1;
+    assert.equal(await cold.needsPack(key), true, "backoff used first slot only, not double-incremented");
+    mock.restoreAll();
+  }
+  // Exhausting all waits marks cold unpacked so backfill does not loop forever.
+  const { cold, key, transcript, room, clock } = await archivedHere(t, {
+    packed: fakePacked,
+    packFile: (path, ready, opts) => packFileIf(path, ready, { ...opts, sleep: async () => {} }),
+  });
+  for (const wait of WORKSPACE_BUSY_BACKOFF_MS) {
+    assert.equal(await cold.needsPack(key), true);
+    await cold.pack(key);
+    assert.ok(!existsSync(join(room, "cold")), "deferred while waits remain");
+    assert.equal(await cold.needsPack(key), false);
+    clock.now += wait;
+  }
+  assert.equal(await cold.needsPack(key), true);
+  await cold.pack(key);
+  assert.ok(existsSync(join(room, "cold")), "marked cold unpacked once waits spent");
+  assert.ok(existsSync(transcript) && !existsSync(packed(transcript)));
+  assert.equal(await cold.needsPack(key), false);
 });
 
 /// Session `key` gone on from runtime session `left` to `current` (another account, sessions/afresh.ts), each with its

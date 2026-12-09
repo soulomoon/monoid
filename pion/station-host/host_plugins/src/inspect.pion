@@ -1,0 +1,169 @@
+// What `GET /plugins` says of each installed plugin here beside its state, for every member of the workspace to see
+// why it does or does not run: all from one reckoning (the registry and `local-state.json` read once, the head
+// checked once), no module read. It is answered on the syncing thread holding the workspace, so a plugin's KV store
+// is looked at by `lstat` alone but for a small one, read whole only to say whether it is damaged.
+//
+// - `id`, `state`, `why`: `Reckoning::states`, as `plugin_states` says them.
+// - `effectiveCaps`, `tools`, `hookEvents`: what the effective manifest (`proto::effective_manifest`, declared and
+//   granted) holds: its grants' keys (`proto::grant_key`), its tools' and its hook events' names; a grant the workspace
+//   left out is in none of them. An entry whose manifest or grants cannot be read has none.
+// - `apiIssues`: each surface of the effective manifest this station runs and cannot run at the API version the
+//   manifest says (`api_issues`: `path`, `code`, `message`); `[]` where every one runs, or none can be read.
+// - `secretRefs`: the keys of the secrets the manifest declares, never a value (the station holds none here: the
+//   vault gives one for a request alone).
+// - `kvBytes`: the plugin's KV file's size on disk (0: none yet); its keys and values are never said. A store that is
+//   no regular file, or larger than `kv_load` reads, is `kvCorrupt` with `kvError`; one of `KV_PEEK_MOST` bytes at
+//   most, within `KV_PEEK_BUDGET` for the whole answer, is read and said `kvCorrupt` when `kv_load` would refuse it.
+//   A larger one is not read (its damage is said by the call that loads it).
+// - `quarantined`, `trapCount`, `lastTrap`: this station's `local-state.json` as it is now: a quarantine's trap
+//   count, reason and time, else the traps it keeps (the window is applied as the next trap is recorded) and the
+//   latest one's time (`reason` null: `local-state.json` keeps none for a trap that did not quarantine; nor which
+//   module trapped).
+
+import "base_codec"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_sys"
+
+// A KV store read whole to be checked, at most; and all of them for one answer.
+let KV_PEEK_MOST : Int64 = 65536L
+let KV_PEEK_BUDGET : Int64 = 262144L
+
+fn strs(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs {
+    out.push(base_codec::json_str(x))
+  }
+  base_codec::json_arr(out)
+}
+
+// The effective manifest's grant keys, tools and hook events, and the declared secrets' keys (all empty for an entry
+// whose manifest or grants cannot be read).
+fn granted_view(e : reg::InstalledPlugin) -> (Array[String], Array[String], Array[String], Array[String], base_codec::Json) {
+  let none = base_codec::json_arr([])
+  let m = match proto::parse_manifest(e.manifest_json) {
+    Ok(m) => m
+    Err(_) => return ([], [], [], [], none)
+  }
+  let secrets : Array[String] = []
+  for s in m.capabilities.secrets {
+    secrets.push(s.key)
+  }
+  let eff = match proto::effective_of_grants(m, e.granted_caps) {
+    Ok(eff) => eff
+    Err(_) => return ([], [], [], secrets, none)
+  }
+  let caps : Array[String] = []
+  for p in proto::permissions(eff) {
+    let k = proto::grant_key(p.key, p.params)
+    if !caps.contains(k) {
+      caps.push(k)
+    }
+  }
+  let tools : Array[String] = []
+  for t in eff.contributes.tools {
+    tools.push(t.name)
+  }
+  (caps, tools, eff.contributes.hook_events, secrets, api_issues_json(eff))
+}
+
+fn kv_fields(bytes : Int64, why : Option[String]) -> Array[(String, base_codec::Json)] {
+  [
+    ("kvBytes", base_codec::json_int64(bytes)),
+    ("kvCorrupt", base_codec::json_bool(why.is_some())),
+    ("kvError", match why {
+      Some(w) => base_codec::json_str(w)
+      None => base_codec::json_null()
+    }),
+  ]
+}
+
+// Plugin `id`'s KV store as `lstat` sees it, read only when small and `budget` (what is left of the answer's) allows:
+// its fields and the bytes read.
+fn kv_diag(data : String, ws : String, id : String, budget : Int64) -> (Array[(String, base_codec::Json)], Int64) {
+  let unreadable = Some("the plugin's store cannot be read")
+  let path = match kv_path(data, ws, id) {
+    Some(p) => p
+    None => return (kv_fields(0L, unreadable), 0L)
+  }
+  let raw = match station_sys::lstat_raw_err(path) {
+    Ok(raw) => raw
+    Err(-2) => return (kv_fields(0L, None), 0L)
+    Err(_) => return (kv_fields(0L, unreadable), 0L)
+  }
+  let parts = raw.split("|")
+  let size = if parts.length() > 1 { base_codec::parse_int64_str(parts[1]).unwrap_or(-1L) } else { -1L }
+  if parts[0] != "file" || size < 0L {
+    return (kv_fields(0L, unreadable), 0L)
+  }
+  if size > KV_FILE_MOST {
+    return (kv_fields(size, unreadable), 0L)
+  }
+  if size > KV_PEEK_MOST || size > budget {
+    return (kv_fields(size, None), 0L)
+  }
+  match station_sys::read_file_strict_capped(path, KV_PEEK_MOST) {
+    Ok(b) => {
+      let read = b.length().to_int64()
+      match kv_parse(b) {
+        Ok(_) => (kv_fields(read, None), read)
+        Err(why) => (kv_fields(read, Some(why)), read)
+      }
+    }
+    // (gone or grown since: as the store was)
+    Err(station_sys::StrictReadErr::NotFound) => (kv_fields(0L, None), 0L)
+    Err(station_sys::StrictReadErr::TooLarge) => (kv_fields(size, None), 0L)
+    Err(_) => (kv_fields(size, unreadable), 0L)
+  }
+}
+
+fn trap_fields(st : reg::LocalState, id : String) -> Array[(String, base_codec::Json)] {
+  let p = reg::local_of(st, id)
+  let (count, last) = match p.quarantined {
+    Some(q) => (q.trap_count, base_codec::json_obj([("reason", base_codec::json_str(q.reason)), ("atMs", base_codec::json_int64(q.at_ms))]))
+    None =>
+    if p.traps.length() == 0 {
+      (0L, base_codec::json_null())
+    } else {
+      // (`parse_local` takes the traps in any order)
+      let mut latest = p.traps[0]
+      for t in p.traps {
+        if t > latest {
+          latest = t
+        }
+      }
+      (p.traps.length().to_int64(), base_codec::json_obj([("reason", base_codec::json_null()), ("atMs", base_codec::json_int64(latest))]))
+    }
+  }
+  [("quarantined", base_codec::json_bool(p.quarantined.is_some())), ("trapCount", base_codec::json_int64(count)), ("lastTrap", last)]
+}
+
+/// Each installed plugin's diagnostics in the reckoning `rk`, in the registry's order.
+pub fn inspect_reckoned(data : String, rk : Reckoning) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let states = rk.states()
+  let mut budget = KV_PEEK_BUDGET
+  for i, e in rk.registry.entries {
+    let (caps, tools, hooks, secrets, api) = granted_view(e)
+    let fields : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(states[i].0)),
+      ("state", base_codec::json_str(states[i].1)),
+      ("why", base_codec::json_str(states[i].2)),
+      ("effectiveCaps", strs(caps)),
+      ("tools", strs(tools)),
+      ("hookEvents", strs(hooks)),
+      ("secretRefs", strs(secrets)),
+      ("apiIssues", api),
+    ]
+    let (kv, read) = kv_diag(data, rk.ws, e.id, budget)
+    budget = budget - read
+    for f in kv {
+      fields.push(f)
+    }
+    for f in trap_fields(rk.local, e.id) {
+      fields.push(f)
+    }
+    out.push(base_codec::json_obj(fields))
+  }
+  out
+}

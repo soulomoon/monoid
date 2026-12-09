@@ -258,8 +258,10 @@ export class PersonChains {
   #evalTake(genesis: string, sub: string, brought: unknown[], ws: string | null, fork: boolean, uncapped: boolean) {
     const had = this.#kept.get(genesis);
     // (a new chain past the cap: refused, unless room was granted, which it uses as it is kept; judged once the rules
-    // took it, so what does not hold is told so)
-    const past = had === undefined && !uncapped && !this.#needed(genesis) && !(ws !== null && (this.needs(ws).has(genesis) || this.boundIn(ws, genesis, sub))) && this.#countable(sub).length >= CHAINS_A_PERSON;
+    // took it, so what does not hold is told so. Short-circuit on `#keptCountFor(sub) >= CHAINS_A_PERSON` first:
+    // `#countable(sub)` is a subset of `sub`'s kept chains, so checking the upper bound avoids calling `needs(ws)` /
+    // `linearOf` on every normal take below the cap.)
+    const past = had === undefined && !uncapped && this.#keptCountFor(sub) >= CHAINS_A_PERSON && !this.#needed(genesis) && !(ws !== null && (this.needs(ws).has(genesis) || this.boundIn(ws, genesis, sub))) && this.#countable(sub).length >= CHAINS_A_PERSON;
     const was: Kept = { entries: had ?? [], aside: this.#aside.get(genesis) ?? [] };
     const all = entriesOf(brought) ?? brought.map(asEntry).filter((e): e is Entry => e !== null);
     const { line, stop } = fork ? { line: all, stop: null } : this.#onHead(genesis, all);
@@ -447,6 +449,13 @@ export class PersonChains {
   /// `needs`), which it would wait for again: such a log is never counted against `CHAINS_A_PERSON`.
   #needed(genesis: string): boolean {
     return [...(this.#heard.get(genesis) ?? [])].some((w) => this.needs(w).has(genesis));
+  }
+
+  /// Upper bound on `#countable(sub).length`: total chains currently kept for `sub`.
+  #keptCountFor(sub: string): number {
+    let n = 0;
+    for (const es of this.#kept.values()) if (subOf(es) === sub) n++;
+    return n;
   }
 
   /// The chains of `sub`'s kept that count against `CHAINS_A_PERSON`.

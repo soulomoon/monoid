@@ -1,0 +1,157 @@
+import "app_core"
+import "codec"
+import "collections"
+import "core"
+import "surfaces"
+import "tty"
+import "tui_host"
+
+extern "C" fn c_wait_core(fd : Int, timeout_ms : Int) -> Int = "monoid_tui_wait_core"
+extern "C" fn c_process_id() -> Int = "monoid_tui_process_id"
+extern "C" fn c_version() -> Ptr = "monoid_tui_version"
+extern "C" fn c_read_pipe() -> Int = "monoid_tui_read_pipe"
+extern "C" fn c_buffer() -> Ptr = "monoid_tui_buffer"
+extern "C" fn c_free_buffer() -> Unit = "monoid_tui_free_buffer"
+extern "C" fn c_edit(text : Ptr, len : Int) -> Int = "monoid_tui_edit"
+extern "C" fn c_open_link(text : Ptr, len : Int) -> Int = "monoid_tui_open_link"
+extern "C" fn c_iterm() -> Int = "monoid_tui_iterm"
+extern "C" fn c_prompt(text : Ptr, len : Int) -> Int = "monoid_tui_prompt"
+extern "C" fn c_file_read(text : Ptr, len : Int) -> Int = "monoid_tui_file_read"
+extern "C" fn c_file_create(text : Ptr, len : Int) -> Int = "monoid_tui_file_create"
+extern "C" fn c_file_write(fd : Int, bytes : Ptr, len : Int) -> Int = "monoid_tui_file_write"
+extern "C" fn c_file_finish(fd : Int, keep : Int) -> Int = "monoid_tui_file_finish"
+
+fn object(fields : Array[(String, codec::Json)]) -> codec::Json { codec::Json::Object(collections::ordered_map_from_array(fields)) }
+
+fn take_buffer(n : Int) -> String {
+  let text = if n > 0 { bytes_from_ptr(c_buffer(), n).to_string() } else { "" }
+  c_free_buffer()
+  text
+}
+
+fn Host::restore_modes(self : Host) -> Unit {
+  if !tty::open() {
+    self.failed = true
+    return
+  }
+  let ok = if self.app.options.inline { tty::activate_inline(self.kitty, self.grapheme) }
+  else { tty::activate(self.kitty, self.grapheme) }
+  if !ok { self.failed = true }
+  self.mouse_on = true
+  self.sync_mouse()
+  self.invalidate = true
+}
+
+fn Host::edit(self : Host, owner : Int, ticket : String, text : String) -> Unit {
+  tty::restore()
+  let size = c_edit(str_data_ptr(text), text.length())
+  let edited = take_buffer(size)
+  self.restore_modes()
+  if size >= 0 { self.enqueue(self.app.edit_done(owner, ticket, edited)) }
+  else { self.app.workbench.status("Editor did not save. Check $VISUAL or $EDITOR and try again.") }
+}
+
+fn Host::prompt(self : Host, prompt : String) -> String {
+  tty::restore()
+  let path = take_buffer(c_prompt(str_data_ptr(prompt), prompt.length()))
+  self.restore_modes()
+  path
+}
+
+fn Host::choose_upload(self : Host, owner : Int, params : codec::Json) -> Unit {
+  if self.app.options.demo { return }
+  let path = self.prompt("Local file to upload (empty to cancel): ")
+  if path == "" { return }
+  let size = c_file_read(str_data_ptr(path), path.length())
+  if size < 0 {
+    self.app.workbench.status("Cannot read the local file. Choose a regular file up to 4 MiB.")
+    return
+  }
+  let contents = if size > 0 { bytes_from_ptr(c_buffer(), size) } else { Bytes::new(0) }
+  c_free_buffer()
+  let parts = path.split("/")
+  self.enqueue(self.app.upload(owner, params, parts[parts.length() - 1], contents))
+}
+
+fn Host::upload_part(self : Host, upload : app_core::Upload) -> Unit {
+  let (params, bytes) = upload.part()
+  core::call("drive.upload.part", params=params, bytes=Some(bytes), on_done=fn(result) {
+    match result {
+      Err(error) => self.app.upload_result(upload, wire_error(error))
+      Ok(reply) => match upload.advance(reply) {
+        Ok(true) => self.app.upload_result(upload, "")
+        Ok(false) => self.enqueue([app_core::HostEffect::Upload(upload)])
+        Err(error) => self.app.upload_result(upload, error)
+      }
+    }
+  })
+}
+
+fn Host::save_exit_draft(self : Host, params : codec::Json) -> Unit {
+  let mut saved : Option[String] = None
+  core::call("draft.put", params=params, on_done=fn(result) {
+    saved = Some(match result { Ok(_) => ""; Err(error) => wire_error(error) })
+  })
+  // Core stop discards queued sends. Wait for the local draft write before
+  // closing the wake pipe, even if the terminal itself is already gone.
+  let deadline = tty::now_ms() + 2000L
+  while saved is None {
+    let _ = tui_host::drain(256)
+    if saved is Some(_) { break }
+    let left = deadline - tty::now_ms()
+    if left <= 0L || c_wait_core(tui_host::wake_fd(), left.to_int()) < 0 { break }
+  }
+  let error = saved.unwrap_or("Core did not confirm the draft write before shutdown.")
+  if error != "" { self.draft_error = "Could not save the draft. " + error }
+}
+
+fn Host::save_download(self : Host, id : String) -> Unit {
+  if self.app.options.demo { return }
+  let path = self.prompt("Save download to a new local path (empty to cancel): ")
+  if path == "" { return }
+  let fd = c_file_create(str_data_ptr(path), path.length())
+  if fd == -2 { self.app.download_status("Another download is already in progress."); return }
+  if fd < 0 { self.app.download_status("Cannot create the file. Choose a new writable path."); return }
+  self.download_part(id, path, fd, 0L)
+}
+
+fn Host::download_part(self : Host, id : String, path : String, fd : Int, offset : Int64) -> Unit {
+  let params = object([
+    ("id", codec::Json::String(id)), ("offset", surfaces::num64(offset)), ("length", surfaces::num64(app_core::transfer_part_size.to_int64())),
+  ])
+  core::call_bytes("download.read", params=params, on_done=fn(result) {
+    if result is Ok((answer, payload)) {
+      let bytes = payload.unwrap_or(Bytes::new(0))
+      if c_file_write(fd, bytes_data_ptr(bytes), bytes.length()) == 0 {
+        let value = answer
+        match app_core::download_finished(value, offset, bytes.length()) {
+          Ok(true) => {
+            if c_file_finish(fd, 1) != 0 {
+              self.app.download_status("Cannot finish writing the download. Choose a writable path and try again.")
+              return
+            }
+            core::call("download.done", params=object([
+              ("id", codec::Json::String(id)), ("at", codec::Json::String(path)),
+            ]))
+            self.app.download_status("Saved " + path)
+            return
+          }
+          Ok(false) => {
+            self.download_part(id, path, fd, offset + bytes.length().to_int64())
+            return
+          }
+          Err(error) => {
+            let _ = c_file_finish(fd, 0)
+            self.app.download_status(error)
+            return
+          }
+        }
+      }
+    }
+    let _ = c_file_finish(fd, 0)
+    self.app.download_status("Download could not be saved. Check the connection and local path.")
+  })
+}
+
+extern "C" fn c_capture_diagnostics() -> Int = "monoid_tui_capture_diagnostics"
+extern "C" fn c_restore_diagnostics() -> Unit = "monoid_tui_restore_diagnostics"

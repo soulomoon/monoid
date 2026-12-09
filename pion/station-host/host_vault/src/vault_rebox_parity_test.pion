@@ -1,0 +1,613 @@
+import "base_codec"
+import "builders_vault"
+import "crypto"
+import "host_runtime"
+import "sql_db"
+
+fn rb_ok_exec(res : Result[Unit, sql_db::SqlError], label : String) -> Unit {
+  match res {
+    Ok(_) => ()
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn rb_ok_run(res : Result[Int, sql_db::SqlError], label : String) -> Int {
+  match res {
+    Ok(n) => n
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn rb_is_complete(db : sql_db::Db) -> Bool {
+  match rebox_index_complete(db) {
+    Ok(b) => b
+    Err(e) => panic("rebox_index_complete: " + e.message)
+  }
+}
+
+fn rb_step_backfill(db : sql_db::Db, limit : Int) -> Bool {
+  match builders_vault::backfill_rebox(db, limit=limit) {
+    Ok(done) => done
+    Err(Sql(e)) => panic("backfill_rebox: " + e.message)
+    Err(App(m)) => panic("backfill_rebox: " + m)
+  }
+}
+
+fn rb_assert_no_row(db : sql_db::Db, sql : String, label : String) -> Unit {
+  match db.first(sql, []) {
+    Ok(None) => ()
+    Ok(Some(_)) => panic(label + ": expected no row")
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn rb_make_requests_table(db : sql_db::Db) -> Unit {
+  rb_ok_exec(
+    db.exec(
+      "CREATE TABLE vault_requests (ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, thread INTEGER, card_ts TEXT, PRIMARY KEY (ws, id));",
+    ),
+    "create vault_requests",
+  )
+}
+
+fn rb_put(db : sql_db::Db, ws : String, id : String, status : String, body : String = "{}") -> Unit {
+  let _ = rb_ok_run(
+    db.run(
+      "INSERT INTO vault_requests (ws,id,session,status,body) VALUES (?,?,'s',?,?)",
+      [text(ws), text(id), text(status), text(body)],
+    ),
+    "insert vault_request " + ws + "/" + id,
+  )
+}
+
+fn rb_box_body(ws : String, id : String, status : String, box_val : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("ws", text(ws)),
+      ("id", text(id)),
+      ("session", text("s")),
+      ("vault", text("v1")),
+      ("at", base_codec::json_int(0)),
+      ("item", text("i")),
+      ("mode", text("env")),
+      ("status", text(status)),
+      ("box", text(box_val)),
+    ]),
+  )
+}
+
+fn rb_new_actor(path : String) -> VaultActor {
+  let opened : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
+  let reads = match opened {
+    Ok(b) => b
+    Err(e) => panic("mailbox: " + e)
+  }
+  VaultActor::{
+    reads,
+    path,
+    stop: host_runtime::CancelToken::new(),
+    held: Mutex::new(Map::new()),
+    unsaved: Mutex::new(Map::new()),
+    browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new(),
+  }
+}
+
+fn rb_close_actor(actor : VaultActor) -> Unit {
+  host_runtime::cancel(actor.stop)
+  actor.reads.stop()
+}
+
+fn rb_body_box(db : sql_db::Db, ws : String, id : String) -> String {
+  let row = match db.first("SELECT body FROM vault_requests WHERE ws=? AND id=?", [text(ws), text(id)]) {
+    Ok(Some(r)) => r
+    Ok(None) => panic("missing request " + ws + "/" + id)
+    Err(e) => panic(e.message)
+  }
+  let body = match base_codec::json_parse(row_text(row, "body")) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  field(body, "box")
+}
+
+fn rb_pairs(rec : PendingRecovery) -> Array[String] {
+  let out : Array[String] = []
+  for row in rec.rows {
+    out.push(row.ws + ":" + row.id)
+  }
+  out
+}
+
+fn rb_explain_text(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("explain: " + e.message)
+  }
+  let mut text_out = ""
+  for row in rows {
+    text_out = text_out + row_text(row, "detail") + "\n"
+  }
+  text_out
+}
+
+fn rb_total_changes(db : sql_db::Db) -> Int {
+  match db.first("SELECT total_changes() AS n", []) {
+    Ok(Some(row)) => sql_db::row_int(row, "n")
+    Ok(None) => panic("total_changes missing")
+    Err(e) => panic(e.message)
+  }
+}
+
+fn rb_measure_rebox_vm(others : Int) -> Int {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_ok_exec(ensure_vault_use_index_schema(db), "schema")
+  rb_ok_exec(
+    db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      rb_put(tx, "w", "waiting", "pending", body=rb_box_body("w", "waiting", "pending", "old-box"))
+      for i in 0..<others {
+        let id = "done-" + i.to_string()
+        rb_put(tx, "w", id, "denied", body=rb_box_body("w", id, "denied", "old-box"))
+      }
+      Ok(())
+    }),
+    "seed decided history",
+  )
+  let _ = rb_ok_run(db.run("DELETE FROM vault_rebox_lookup", []), "clear lookup")
+  let _ = rb_ok_run(db.run("UPDATE vault_rebox_backfill SET after_ws=NULL, after_id=NULL, done=0 WHERE id=1", []), "reset backfill")
+  while !rb_step_backfill(db, 32) {}
+  debug_assert(rb_is_complete(db), "rebox index complete")
+
+  // Verify EXPLAIN QUERY PLAN: PK SEARCH on vault_requests, zero SCAN vault_requests, zero TEMP B-TREE
+  let plan = rb_explain_text(db, REBOX_READY_SQL, [])
+  debug_assert(plan.contains("SEARCH r USING INDEX sqlite_autoindex_vault_requests_1"), plan)
+  debug_assert(!plan.contains("SCAN r") && !plan.contains("SCAN vault_requests"), plan)
+  debug_assert(!plan.contains("TEMP B-TREE"), plan)
+
+  let traced_ready : Array[Bool] = [false]
+  let traced_legacy : Array[Bool] = [false]
+  let ready_vm : Array[Int] = [0]
+  db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    if sql == REBOX_READY_SQL {
+      traced_ready[0] = true
+      ready_vm[0] = vm_steps
+    } else if sql == REBOX_LEGACY_SQL {
+      traced_legacy[0] = true
+    }
+  }))
+  let actor = rb_new_actor("")
+  let reboxed = match actor.rebox_pending_in(db, 1000L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(traced_ready[0] && !traced_legacy[0], "must use REBOX_READY_SQL, never legacy scan")
+  debug_assert(reboxed.length() == 1 && reboxed[0].id == "waiting", "one pending box reboxed")
+  let new_box = rb_body_box(db, "w", "waiting")
+  debug_assert(new_box != "old-box" && new_box.starts_with("x25519:"), "box updated to fresh x25519 key")
+  let held = actor.held.lock()
+  let held_pub = match held.get(held_key("w", "waiting")) {
+    Some(Pending(priv_str, _)) => match crypto::x25519_public_key(priv_str.to_bytes()) {
+      Ok(b) => "x25519:" + crypto::bytes_to_hex(b)
+      Err(_) => panic("x25519 public key failed")
+    }
+    _ => panic("missing held pending key")
+  }
+  actor.held.unlock()
+  debug_assert(held_pub == new_box, "held private key matches DB public box")
+  rb_close_actor(actor)
+  db.close()
+  ready_vm[0]
+}
+
+test "parity(vault-reboxed-bounded): recovering pending boxes does not read decided history once ready and targets exact deciders" {
+  let vm40 = rb_measure_rebox_vm(40)
+  let vm400 = rb_measure_rebox_vm(400)
+  debug_assert(vm40 > 0 && vm40 == vm400, "REBOX_READY_SQL VM steps must be O(1) across 40 vs 400 decided rows")
+
+  // Verify exact tells(r) event routing for all 4 categories:
+  // 1) ordinary locked vault -> {workspace, vault}
+  // 2) plain with owner -> {workspace, email} (preserving exact owner casing)
+  // 3) save with owner -> {workspace, email}
+  // 4) missing owner (plain/save/browse/cross) or empty vault -> 0 events (NEVER broadcast {workspace})
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_ok_exec(ensure_vault_use_index_schema(db), "schema")
+  rb_put(db, "w", "r_vault", "pending", body="{\"ws\":\"w\",\"id\":\"r_vault\",\"vault\":\"v1\",\"status\":\"pending\",\"box\":\"old\"}")
+  rb_put(db, "w", "r_plain", "pending", body="{\"ws\":\"w\",\"id\":\"r_plain\",\"vault\":\"plain\",\"owner\":\"Alice@Example.Test\",\"status\":\"pending\",\"box\":\"old\"}")
+  rb_put(db, "w", "r_save", "pending", body="{\"ws\":\"w\",\"id\":\"r_save\",\"vault\":\"v1\",\"owner\":\"Bob@Example.Test\",\"save\":{\"kind\":\"token\"},\"status\":\"pending\",\"box\":\"old\"}")
+  rb_put(db, "w", "r_no_owner_save", "pending", body="{\"ws\":\"w\",\"id\":\"r_no_owner_save\",\"vault\":\"v1\",\"save\":{\"kind\":\"token\"},\"status\":\"pending\",\"box\":\"old\"}")
+  rb_put(db, "w", "r_no_owner_plain", "pending", body="{\"ws\":\"w\",\"id\":\"r_no_owner_plain\",\"vault\":\"plain\",\"status\":\"pending\",\"box\":\"old\"}")
+  rb_put(db, "w", "r_no_owner_browse", "pending", body="{\"ws\":\"w\",\"id\":\"r_no_owner_browse\",\"vault\":\"v1\",\"browse\":null,\"status\":\"pending\",\"box\":\"old\"}")
+  rb_put(db, "w", "r_empty_vault", "pending", body="{\"ws\":\"w\",\"id\":\"r_empty_vault\",\"vault\":\"\",\"status\":\"pending\",\"box\":\"old\"}")
+
+  let actor = rb_new_actor("")
+  let reboxed = match actor.rebox_pending_in(db, 1000L) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(reboxed.length() == 7, "all 7 boxed rows reboxed")
+  let events = actor.take_browser_changes()
+  debug_assert(events.length() == 3, "only vault/plain/save with valid target emit events; ownerless/empty-vault emit 0")
+  let by_key : Map[String, VaultTold] = Map::new()
+  for ev in events {
+    debug_assert(ev.name == "vault-request", "event name")
+    by_key.set(ev.key, ev)
+  }
+  match by_key.get("vault-request\x00r_vault") {
+    Some(ev) => debug_assert(base_codec::json_stringify(ev.to) == "{\"workspace\":\"w\",\"vault\":\"v1\"}", "vault target: " + base_codec::json_stringify(ev.to))
+    None => panic("missing r_vault event")
+  }
+  match by_key.get("vault-request\x00r_plain") {
+    Some(ev) => debug_assert(base_codec::json_stringify(ev.to) == "{\"workspace\":\"w\",\"email\":\"Alice@Example.Test\"}", "plain target: " + base_codec::json_stringify(ev.to))
+    None => panic("missing r_plain event")
+  }
+  match by_key.get("vault-request\x00r_save") {
+    Some(ev) => debug_assert(base_codec::json_stringify(ev.to) == "{\"workspace\":\"w\",\"email\":\"Bob@Example.Test\"}", "save target: " + base_codec::json_stringify(ev.to))
+    None => panic("missing r_save event")
+  }
+  debug_assert(!by_key.contains("vault-request\x00r_no_owner_save"), "ownerless save must emit 0 events")
+  debug_assert(!by_key.contains("vault-request\x00r_no_owner_plain"), "ownerless plain must emit 0 events")
+  debug_assert(!by_key.contains("vault-request\x00r_no_owner_browse"), "ownerless browse (even null) must emit 0 events")
+  debug_assert(!by_key.contains("vault-request\x00r_empty_vault"), "empty vault must emit 0 events")
+  rb_close_actor(actor)
+  db.close()
+}
+
+test "parity(vault-reboxed-bounded): old database recovers waiting box via legacy path while index is preparing" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_make_requests_table(db)
+  rb_put(db, "w", "waiting", "pending", body=rb_box_body("w", "waiting", "pending", "old"))
+  rb_ok_exec(ensure_vault_use_index_schema(db), "schema on existing db")
+  debug_assert(!rb_is_complete(db), "existing db starts with done=0")
+
+  let used_legacy : Array[Bool] = [false]
+  db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql == REBOX_LEGACY_SQL { used_legacy[0] = true }
+  }))
+  let actor = rb_new_actor("")
+  let reboxed = match actor.rebox_pending_in(db, 1000L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(used_legacy[0], "legacy SQL used before backfill finishes")
+  debug_assert(reboxed.length() == 1 && reboxed[0].id == "waiting", "waiting box recovered")
+  debug_assert(rb_body_box(db, "w", "waiting") != "old", "box updated")
+  rb_close_actor(actor)
+  db.close()
+}
+
+test "parity(vault-reboxed-bounded): recovering boxes preserves 64-bit rowid order across workspaces, WAL snapshot isolation, CAS safety, and row error isolation" {
+  // 1. Exact 64-bit signed rowid order (> 2^53) across workspaces
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_ok_exec(ensure_vault_use_index_schema(db), "schema")
+  let _ = rb_ok_run(
+    db.run(
+      "INSERT INTO vault_requests(rowid,ws,id,session,status,body) VALUES(9007199254740993,'b','first','s','pending',?)",
+      [text(rb_box_body("b", "first", "pending", "old"))],
+    ),
+    "insert first",
+  )
+  let _ = rb_ok_run(
+    db.run(
+      "INSERT INTO vault_requests(rowid,ws,id,session,status,body) VALUES(9007199254740994,'a','second','s','pending',?)",
+      [text(rb_box_body("a", "second", "pending", "old"))],
+    ),
+    "insert second",
+  )
+  // Also insert a corrupt-JSON pending row between/after to verify per-row error isolation
+  rb_put(db, "c", "corrupt", "pending", body="{not-json")
+  rb_put(db, "d", "third", "pending", body=rb_box_body("d", "third", "pending", "old"))
+  let actor = rb_new_actor("")
+  let ordered = match actor.rebox_pending_in(db, 1000L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  debug_assert(
+    ordered.length() == 3 &&
+    ordered[0].ws == "b" &&
+    ordered[0].id == "first" &&
+    ordered[1].ws == "a" &&
+    ordered[1].id == "second" &&
+    ordered[2].ws == "d" &&
+    ordered[2].id == "third",
+    "exact >2^53 rowid order preserved and corrupt row did not block remaining rows",
+  )
+  rb_close_actor(actor)
+  db.close()
+
+  // 2. Single WAL snapshot + CAS guard against concurrent body write (prevents DB/held key mismatch)
+  let (dir, path) = p3_wal_dir("rebox_snap")
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_ok_exec(db1.exec("PRAGMA journal_mode=WAL"), "wal")
+  rb_ok_exec(ensure_vault_use_index_schema(db1), "schema")
+  let writer = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_put(db1, "a", "first", "pending", body=rb_box_body("a", "first", "pending", "old"))
+  rb_put(db1, "b", "second", "pending", body=rb_box_body("b", "second", "pending", "old"))
+
+  let wrote_snap : Array[Bool] = [false]
+  let wrote_cas : Array[Bool] = [false]
+  let raced_body = rb_box_body("b", "second", "pending", "x25519:concurrent-save-pubkey")
+  db1.set_query_observer(Some(fn(sql : String, args : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if !wrote_snap[0] && sql == "SELECT done FROM vault_rebox_backfill WHERE id = 1" {
+      wrote_snap[0] = true
+      rb_put(writer, "b", "later", "pending", body=rb_box_body("b", "later", "pending", "old"))
+    }
+    if !wrote_cas[0] && sql == "SELECT body FROM vault_requests WHERE ws = ? AND id = ? AND status = 'pending'" && args.length() == 2 {
+      match args[1] {
+        Str("second") => {
+          wrote_cas[0] = true
+          let _ = rb_ok_run(
+            writer.run("UPDATE vault_requests SET body=? WHERE ws='b' AND id='second'", [text(raced_body)]),
+            "concurrent body update",
+          )
+        }
+        _ => ()
+      }
+    }
+  }))
+  let actor2 = rb_new_actor(path)
+  let snap_reboxed = match actor2.rebox_pending_in(db1, 1000L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  db1.set_query_observer(None)
+  debug_assert(wrote_snap[0] && wrote_cas[0], "both concurrent snapshot and CAS writers ran")
+  debug_assert(snap_reboxed.length() == 1 && snap_reboxed[0].id == "first", "only uncontested first row reboxed")
+  debug_assert(rb_body_box(db1, "b", "later") == "old", "later row outside snapshot untouched")
+  debug_assert(rb_body_box(db1, "b", "second") == "x25519:concurrent-save-pubkey", "CAS preserved concurrent writer pubkey")
+  let held2 = actor2.held.lock()
+  let leaked_second = held2.contains(held_key("b", "second"))
+  actor2.held.unlock()
+  debug_assert(!leaked_second, "failed CAS did not pollute actor.held with mismatched private key")
+  rb_close_actor(actor2)
+  writer.close()
+  db1.close()
+  p3_wal_cleanup(dir, path)
+}
+
+test "parity(vault-rebox-index): bounded resumable batches, rollback, body-only no-op, recursive triggers 0/1, VACUUM renumbering" {
+  // 1. Bounded resumable batches while writes on both sides remain current
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_make_requests_table(db)
+  for i in 0..<6 {
+    rb_put(db, "w", "r" + i.to_string(), if i % 2 == 1 { "granted" } else { "pending" })
+  }
+  rb_ok_exec(ensure_vault_use_index_schema(db), "init schema")
+  debug_assert(!rb_is_complete(db), "not complete yet")
+  debug_assert(!rb_step_backfill(db, 2), "bounded batch 1")
+  let _ = rb_ok_run(db.run("UPDATE vault_requests SET status='denied' WHERE ws='w' AND id='r0'", []), "deny r0")
+  let _ = rb_ok_run(db.run("UPDATE vault_requests SET status='pending' WHERE ws='w' AND id='r1'", []), "pending r1")
+  let _ = rb_ok_run(db.run("UPDATE vault_requests SET ws='a', id='moved' WHERE ws='w' AND id='r4'", []), "move r4")
+  let _ = rb_ok_run(db.run("DELETE FROM vault_requests WHERE ws='w' AND id='r2'", []), "delete r2")
+  rb_put(db, "z", "new", "pending")
+  // Restarting schema preparation preserves cursor and entries
+  rb_ok_exec(ensure_vault_use_index_schema(db), "re-init preserves cursor")
+  debug_assert(!rb_is_complete(db), "still incomplete after re-init")
+  while !rb_step_backfill(db, 2) {}
+  debug_assert(rb_is_complete(db), "complete")
+  let rec = match pending_for_recovery(db) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(rec.used_ready_index && rb_pairs(rec) == ["w:r1", "a:moved", "z:new"], "exact pending set after mixed mutations")
+  db.close()
+
+  // 2. Failed batch rolls cursor and entries back together
+  let db_rb = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_make_requests_table(db_rb)
+  rb_put(db_rb, "w", "r1", "pending")
+  rb_put(db_rb, "w", "r2", "pending")
+  rb_ok_exec(ensure_vault_use_index_schema(db_rb), "init")
+  rb_ok_exec(db_rb.exec("CREATE TRIGGER fail_rebox BEFORE INSERT ON vault_rebox_lookup WHEN NEW.id='r2' BEGIN SELECT RAISE(ABORT, 'test failure'); END"), "fail trigger")
+  debug_assert(builders_vault::backfill_rebox(db_rb, limit=2).is_err(), "batch fails on r2")
+  debug_assert(!rb_is_complete(db_rb), "not complete after rollback")
+  rb_assert_no_row(db_rb, "SELECT 1 FROM vault_rebox_lookup", "lookup rolled back")
+  let st = match db_rb.first("SELECT after_ws, after_id FROM vault_rebox_backfill WHERE id=1", []) {
+    Ok(Some(r)) => r
+    _ => panic("backfill row")
+  }
+  debug_assert(sql_db::is_json_null(sql_db::row_val(st, "after_ws")) && sql_db::is_json_null(sql_db::row_val(st, "after_id")), "cursor rolled back")
+  rb_ok_exec(db_rb.exec("DROP TRIGGER fail_rebox"), "drop trigger")
+  while !rb_step_backfill(db_rb, 2) {}
+  let rec_rb = match pending_for_recovery(db_rb) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(rb_pairs(rec_rb) == ["w:r1", "w:r2"], "recovered after retry")
+  db_rb.close()
+
+  // 3. Body-only update does not rewrite lookup (total_changes delta == 1)
+  let db_new = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_make_requests_table(db_new)
+  rb_ok_exec(ensure_vault_use_index_schema(db_new), "init empty")
+  debug_assert(rb_is_complete(db_new), "empty db complete immediately")
+  rb_put(db_new, "w", "r", "pending")
+  let before_changes = rb_total_changes(db_new)
+  let _ = rb_ok_run(db_new.run("UPDATE vault_requests SET body='new box' WHERE ws='w' AND id='r'", []), "body update")
+  debug_assert(rb_total_changes(db_new) - before_changes == 1, "body-only update does not fire lookup trigger")
+  debug_assert(rb_pairs(match pending_for_recovery(db_new) { Ok(r) => r; Err(e) => panic(e.message) }) == ["w:r"], "still pending")
+  let _ = rb_ok_run(db_new.run("UPDATE vault_requests SET status='granted' WHERE ws='w' AND id='r'", []), "grant")
+  debug_assert(rb_pairs(match pending_for_recovery(db_new) { Ok(r) => r; Err(e) => panic(e.message) }) == [], "removed on grant")
+  let _ = rb_ok_run(db_new.run("UPDATE vault_requests SET status='pending' WHERE ws='w' AND id='r'", []), "re-pending")
+  let _ = rb_ok_run(db_new.run("DELETE FROM vault_requests WHERE ws='w' AND id='r'", []), "delete")
+  debug_assert(rb_pairs(match pending_for_recovery(db_new) { Ok(r) => r; Err(e) => panic(e.message) }) == [], "removed on delete")
+  db_new.close()
+
+  // 4. INSERT OR REPLACE removes pending row under both recursive_triggers=0 and recursive_triggers=1
+  for rec_flag in [0, 1] {
+    let db_rt = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+    rb_make_requests_table(db_rt)
+    rb_ok_exec(db_rt.exec("PRAGMA recursive_triggers=" + rec_flag.to_string()), "pragma recursive_triggers")
+    rb_ok_exec(ensure_vault_use_index_schema(db_rt), "init")
+    rb_put(db_rt, "w", "r", "pending")
+    let _ = rb_ok_run(db_rt.run("INSERT OR REPLACE INTO vault_requests (ws,id,session,status,body) VALUES ('w','r','s','denied','{}')", []), "replace")
+    debug_assert(rb_pairs(match pending_for_recovery(db_rt) { Ok(r) => r; Err(e) => panic(e.message) }) == [], "replaced removed from recovery")
+    let cnt = match db_rt.first("SELECT COUNT(*) AS n FROM vault_rebox_lookup", []) { Ok(Some(r)) => sql_db::row_int(r, "n"); _ => -1 }
+    debug_assert(cnt == 0, "lookup empty after replace")
+    db_rt.close()
+  }
+
+  // 5. Rowid renumbering and VACUUM preserve recovered boxes and their exact order
+  let (vdir, vpath) = p3_wal_dir("rebox_vacuum")
+  let db_v = match sql_db::Db::create(vpath) { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_make_requests_table(db_v)
+  rb_ok_exec(ensure_vault_use_index_schema(db_v), "init")
+  rb_put(db_v, "a", "discard", "pending")
+  rb_put(db_v, "b", "first", "pending")
+  rb_put(db_v, "a", "second", "pending")
+  let _ = rb_ok_run(db_v.run("DELETE FROM vault_requests WHERE id='discard'", []), "delete discard")
+  let before_rid = match db_v.first("SELECT CAST(rowid AS TEXT) AS r FROM vault_requests WHERE id='first'", []) {
+    Ok(Some(r)) => row_text(r, "r")
+    _ => panic("before rowid")
+  }
+  rb_ok_exec(db_v.exec("UPDATE vault_requests SET rowid=rowid+100"), "renumber rowid")
+  rb_ok_exec(db_v.exec("VACUUM"), "vacuum")
+  let after_rid = match db_v.first("SELECT CAST(rowid AS TEXT) AS r FROM vault_requests WHERE id='first'", []) {
+    Ok(Some(r)) => row_text(r, "r")
+    _ => panic("after rowid")
+  }
+  debug_assert(after_rid != before_rid, "rowid changed by renumber + VACUUM")
+  let rec_v = match pending_for_recovery(db_v) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(rec_v.used_ready_index && rb_pairs(rec_v) == ["b:first", "a:second"], "VACUUM preserves pending set and order")
+  db_v.close()
+  p3_wal_cleanup(vdir, vpath)
+}
+
+test "parity(vault-rebox-index): previous connection prepared writes and post-handover recovery preparation" {
+  // 1. Previous connection prepared writes before trigger installation keep lookup current
+  let (pdir, ppath) = p3_wal_dir("rebox_prev_writer")
+  let db = match sql_db::Db::create(ppath) { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_ok_exec(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  rb_make_requests_table(db)
+  let prev = match sql_db::Db::attach(ppath) { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_put(db, "w", "old", "pending")
+  let add_sql = "INSERT INTO vault_requests (ws,id,session,status,body) VALUES (?,?,'s','pending','{}')"
+  let decide_sql = "UPDATE vault_requests SET status='denied' WHERE ws=? AND id=?"
+  let _ = rb_ok_run(prev.run(add_sql, [text("w"), text("prime")]), "prime add")
+  let _ = rb_ok_run(prev.run(decide_sql, [text("w"), text("prime")]), "prime decide")
+  rb_ok_exec(ensure_vault_use_index_schema(db), "install triggers after prev prepared")
+  let _ = rb_ok_run(prev.run(add_sql, [text("w"), text("new")]), "prev add")
+  let _ = rb_ok_run(prev.run(decide_sql, [text("w"), text("old")]), "prev decide")
+  while !rb_step_backfill(db, 1) {}
+  let rec = match pending_for_recovery(db) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(rec.used_ready_index && rb_pairs(rec) == ["w:new"], "previous connection prepared writes converged")
+  prev.close()
+  db.close()
+  p3_wal_cleanup(pdir, ppath)
+
+  // 2. Post-handover recovery preparation includes previous process's writes and publishes events
+  let (wdir, wpath) = p3_wal_dir("rebox_worker")
+  let setup = match sql_db::Db::create(wpath) { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_ok_exec(setup.exec("PRAGMA journal_mode=WAL"), "wal")
+  rb_ok_exec(setup.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)"), "sessions")
+  rb_make_requests_table(setup)
+  rb_ok_exec(
+    setup.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      rb_put(tx, "w", "old", "pending", body=rb_box_body("w", "old", "pending", "old-box"))
+      for i in 0..<40 {
+        rb_put(tx, "w", "history-" + i.to_string(), "denied", body=rb_box_body("w", "history-" + i.to_string(), "denied", "old-box"))
+      }
+      Ok(())
+    }),
+    "seed worker db",
+  )
+  rb_ok_exec(ensure_vault_use_index_schema(setup), "schema before handover")
+  debug_assert(!rb_is_complete(setup), "not complete before handover finishes")
+
+  let new_db = match sql_db::Db::attach(wpath, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_ok_exec(
+    setup.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      rb_put(tx, "w", "during-handover", "pending", body=rb_box_body("w", "during-handover", "pending", "old-box"))
+      debug_assert(!rb_is_complete(new_db), "still incomplete while handover write lock held")
+      match builders_vault::backfill_rebox(new_db, limit=16) {
+        Err(Sql(e)) if sql_db::is_busy(e) => ()
+        _ => panic("expected busy while previous process holds write lock")
+      }
+      Ok(())
+    }),
+    "previous process handover tx",
+  )
+  setup.close()
+
+  while !rb_step_backfill(new_db, 16) {}
+  debug_assert(rb_is_complete(new_db), "backfill completes after handover")
+  let actor = rb_new_actor(wpath)
+  let recovered = match actor.rebox_pending_in(new_db, 1000L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  debug_assert(recovered.length() == 2 && recovered[0].id == "old" && recovered[1].id == "during-handover", "both old and handover pending requests reboxed in order")
+  let rec_w = match pending_for_recovery(new_db) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(rec_w.used_ready_index && rb_pairs(rec_w) == ["w:old", "w:during-handover"], "ready index contains both pending requests")
+  debug_assert(rb_body_box(new_db, "w", "old").starts_with("x25519:"), "old reboxed")
+  debug_assert(rb_body_box(new_db, "w", "during-handover").starts_with("x25519:"), "handover request reboxed")
+  let events = actor.take_browser_changes()
+  debug_assert(events.length() == 2, "two vault-request events published for reboxed requests")
+  rb_close_actor(actor)
+  new_db.close()
+  p3_wal_cleanup(wdir, wpath)
+}
+
+test "parity(vault-reboxed-bounded): 40 vs 400 carried-save lookup visits 1 pending row and longer-fault retry recovers" {
+  let carried_save_plan_and_count = fn(others : Int) -> (Int, Int) {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    rb_make_requests_table(db)
+    let pending_body = "{\"ws\":\"w\",\"id\":\"waiting\",\"session\":\"s\",\"vault\":\"plain\",\"owner\":\"alice@example.test\",\"at\":0,\"item\":\"i\",\"mode\":\"env\",\"status\":\"pending\",\"box\":\"\",\"save\":{\"typed\":false}}"
+    rb_put(db, "w", "waiting", "pending", body=pending_body)
+    for i in 0..<others {
+      let b = "{\"ws\":\"w\",\"id\":\"done-" + i.to_string() + "\",\"session\":\"s\",\"vault\":\"plain\",\"owner\":\"alice@example.test\",\"at\":0,\"item\":\"i\",\"mode\":\"env\",\"status\":\"denied\",\"box\":\"\",\"save\":{\"typed\":false}}"
+      rb_put(db, "w", "done-" + i.to_string(), "denied", body=b)
+    }
+    rb_ok_exec(ensure_vault_use_index_schema(db), "ensure schema")
+    while !rb_step_backfill(db, 64) {}
+    debug_assert(rb_is_complete(db), "rebox index ready")
+    let eqp = match db.all("EXPLAIN QUERY PLAN " + REBOX_READY_SQL, []) { Ok(r) => r; Err(e) => panic(e.message) }
+    for r in eqp {
+      let detail = row_text(r, "detail")
+      debug_assert(!detail.contains("SCAN vault_requests"), "must not scan vault_requests: " + detail)
+    }
+    let actor = rb_new_actor(":memory:")
+    actor.mark_previous_gone()
+    let payload = match base_codec::json_parse("{\"keeper\":{\"boxes\":[],\"held\":[]},\"unsaved\":[[\"waiting\",{\"value\":\"sample\"}]]}") {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    let no_lock = fn(_ws : String) -> Option[lock::LockState] { None }
+    actor.carry_json(payload, no_lock, 1000L)
+    let mut observed_queries = 0
+    let mut observed_vm_steps = 0
+    db.set_query_observer(Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      observed_queries += 1
+      observed_vm_steps += vm_steps
+    }))
+    let _ = actor.reconcile_carried_saves_in_db(db, no_lock)
+    db.set_query_observer(None)
+    let rec = match pending_for_recovery(db) { Ok(r) => r; Err(e) => panic(e.message) }
+    debug_assert(rec.used_ready_index && rec.rows.length() == 1, "ready index visits exactly 1 pending row")
+    let carried_out = actor.carried_json().unwrap_or(base_codec::json_null())
+    let carried_s = base_codec::json_stringify(carried_out)
+    debug_assert(carried_s.contains("alice@example.test"), "unscoped carried save resolved owner: " + carried_s)
+    rb_close_actor(actor)
+    db.close()
+    (observed_queries, observed_vm_steps)
+  }
+  let (q40, s40) = carried_save_plan_and_count(40)
+  let (q400, s400) = carried_save_plan_and_count(400)
+  debug_assert(q40 > 0 && q40 == q400 && s40 > 0 && s400 <= s40 + 40, "40 vs 400 carried-save reconcile is O(1) vm_steps (" + s40.to_string() + " vs " + s400.to_string() + ")")
+
+  // Longer-fault recovery: simulate 3 consecutive transient misses before the late-written request lands on attempt 4.
+  let db2 = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  rb_make_requests_table(db2)
+  let actor2 = rb_new_actor(":memory:")
+  actor2.mark_previous_gone()
+  let payload2 = match base_codec::json_parse("{\"keeper\":{\"boxes\":[],\"held\":[]},\"unsaved\":[[\"late-4\",{\"value\":\"recovered-secret\"}]]}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let no_lock2 = fn(_ws : String) -> Option[lock::LockState] { None }
+  actor2.carry_json(payload2, no_lock2, 1000L)
+  let mut retries = 0
+  let _ = actor2.reconcile_carried_saves_with_retry(db2, no_lock2, fn(attempt : Int) -> Unit {
+    retries += 1
+    if attempt == 3 {
+      let body = "{\"ws\":\"w\",\"id\":\"late-4\",\"session\":\"s\",\"vault\":\"plain\",\"owner\":\"bob@example.test\",\"at\":0,\"item\":\"i\",\"mode\":\"env\",\"status\":\"pending\",\"box\":\"\",\"save\":{\"typed\":false}}"
+      rb_put(db2, "w", "late-4", "pending", body=body)
+    }
+  }, max_attempts=5)
+  debug_assert(retries == 3, "longer-fault recovery retried 3 times and stopped on attempt 4")
+  let out2 = base_codec::json_stringify(actor2.carried_json().unwrap_or(base_codec::json_null()))
+  debug_assert(out2.contains("bob@example.test"), "late-written save recovered owner: " + out2)
+  rb_close_actor(actor2)
+  db2.close()
+}

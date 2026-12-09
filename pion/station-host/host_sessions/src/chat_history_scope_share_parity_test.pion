@@ -1,0 +1,505 @@
+// Parity tests for:
+// - station/test/chat-history-cards-bounded.test.ts
+// - station/test/chat-history-pending-card.test.ts
+// - station/test/chat-history-reader.test.ts
+// - station/test/chat-row-scope-read.test.ts
+// - station/test/chat-share-index.test.ts
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_requested"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+test "parity(chat-history-cards-bounded): thread_lines card pending/no-longer-pending labels and observer bounded query across 80 intervening edits" {
+  let db = history_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1)", []).is_ok(), "thread")
+  let seed_ok = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,options) VALUES(1,1,'message','1.1','agent','worker','first',1,NULL,'[{\"label\":\"First\"}]')",
+      [],
+    )?
+    for n in 2..<82 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'edit','agent','worker',?2,?1)",
+        [base_codec::json_int(n), base_codec::json_str("other-" + n.to_string())],
+      )?
+    }
+    let _ = t.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,options) VALUES(1,82,'message','82.1','agent','worker','second',82,'{\"type\":\"options\",\"options\":[{\"label\":\"Second\"}]}',NULL)",
+      [],
+    )?
+    Ok(())
+  })
+  debug_assert(seed_ok.is_ok(), "seed 80 edits")
+  while true {
+    match builders_core::card_posts_step(db, 1L, limit=128) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(_) => panic("card_posts_step")
+    }
+  }
+  let mut max_entry_rows = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM entries") && rows > max_entry_rows { max_entry_rows = rows }
+  }))
+  let full = match thread_lines(db, base_codec::json_int(1), "", "CHAT/1.1", base_codec::json_int(2)) {
+    Ok(s) => s
+    Err(e) => panic("thread_lines full: " + e.message)
+  }
+  let earlier = match thread_lines(db, base_codec::json_int(1), "82.1", "CHAT/1.1", base_codec::json_int(2)) {
+    Ok(s) => s
+    Err(e) => panic("thread_lines earlier: " + e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(full.contains("first") && full.contains("Answer card: no longer pending (First)"), "first card: " + full)
+  debug_assert(full.contains("second") && full.contains("Answer card: pending (Second)"), "second card: " + full)
+  debug_assert(earlier.contains("first") && earlier.contains("Answer card: no longer pending (First)"), "earlier card: " + earlier)
+  debug_assert(!earlier.contains("second") && !earlier.contains("Second"), "earlier excludes second")
+  debug_assert(max_entry_rows <= 2, "must read <=2 entries between messages, got " + max_entry_rows.to_string())
+  db.close()
+}
+
+test "parity(chat-history-pending-card): cardless page skips pending lookup, two-conn snapshot isolation, and unprepared legacy_edit_meta scanned==0" {
+  // 1. Cardless page does not call pending_card_number (zero card_posts / closed_cards queries).
+  let db = history_db()
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"Pick\"}]}"
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES" +
+      "(1,1,'message','1.1','agent','worker','older','" + card + "',1)," +
+      "(1,2,'message','2.1','agent','worker','current','" + card + "',2)," +
+      "(1,3,'message','3.1','agent','worker','without card',NULL,3);",
+    ).is_ok(),
+    "seed",
+  )
+  let mut card_status_queries = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("closed_cards") || sql.contains("card_posts") { card_status_queries += 1 }
+  }))
+  let page1 = match thread_lines(db, base_codec::json_int(1), "", "CHAT/1.1", base_codec::json_int(1)) {
+    Ok(s) => s
+    Err(e) => panic(e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(page1.contains("without card"), "cardless page text")
+  debug_assert(card_status_queries == 0, "cardless page must skip pending card lookup, got " + card_status_queries.to_string())
+
+  // 2. Pending card number does not query merged view when legacy_edit_meta.scanned == 0.
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'chat','CHAT','old-edits',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(2,1,'message','1.1','agent','worker','ask','" + card + "',1);" +
+      "DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;",
+    ).is_ok(),
+    "old edits setup",
+  )
+  let seed_edits = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 2..<152 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(2,?1,'edit',1,'agent','worker','edit',2)",
+        [base_codec::json_int(n)],
+      )?
+    }
+    let _ = t.run(
+      "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(2,9007199254740993,'edit',1,'agent','worker','edit',2)",
+      [],
+    )?
+    Ok(())
+  })
+  debug_assert(seed_edits.is_ok(), "seed 151 edits")
+  debug_assert(station_store::install_legacy_edits(db).is_ok(), "install_legacy_edits")
+  let mut saw_merged = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("merged") { saw_merged = true }
+  }))
+  let pnum = readops_core::pending_card_number(db, base_codec::json_int(2))
+  db.set_query_observer(None)
+  debug_assert(pnum is Ok(Num(n, _)) && n == 1.0, "pending card n=1")
+  debug_assert(!saw_merged, "pending_card_number must not query merged")
+  debug_assert(
+    match db.first("SELECT scanned FROM legacy_edit_meta WHERE id=1", []) {
+      Ok(Some(r)) => sql_db::row_int(r, "scanned") == 0
+      _ => false
+    },
+    "legacy_edit_meta.scanned stays 0",
+  )
+  db.close()
+
+  // 3. Two-connection WAL snapshot isolation: concurrent person answer does not split card lookup and answer check.
+  let dir = ltb_tmp_dir("history-card-snap")
+  let path = dir + "/stillfail.db"
+  let db_r = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db_r, 1).is_ok(), "schema")
+  debug_assert(station_store::install_card_post_index(db_r).is_ok(), "card_post")
+  debug_assert(
+    db_r.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,1,'message','1.1','agent','worker','ask','" + card + "',1);",
+    ).is_ok(),
+    "seed snap",
+  )
+  let writer = match sql_db::Db::attach(path, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut mutated = false
+  db_r.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if !mutated && (sql.contains("FROM entries") || sql.contains("FROM card_posts")) {
+      mutated = true
+      let _ = writer.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','2.1','person','p','yes',2)", [])
+    }
+  }))
+  let snap1 = db_r.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[base_codec::Json, readops_core::ReadError] {
+    readops_core::pending_card_number(db_r, base_codec::json_int(1))
+  })
+  db_r.set_query_observer(None)
+  debug_assert(mutated, "writer ran mid-snapshot")
+  debug_assert(snap1 is Ok(Num(n, _)) && n == 1.0, "first snapshot sees card n=1")
+  debug_assert(readops_core::pending_card_number(db_r, base_codec::json_int(1)) is Ok(Null), "next read sees answered null")
+  writer.close()
+  db_r.close()
+  ltb_rm_dir(dir)
+}
+
+test "parity(chat-history-reader): before=unknown refusal and two-connection boundary-page snapshot isolation" {
+  let dir = ltb_tmp_dir("history-reader-snap")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "schema")
+  debug_assert(station_store::install_said_state_index(db).is_ok(), "said_state")
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES" +
+      "(1,1,'message','1.1','agent','worker','message-1',1)," +
+      "(1,2,'message','2.1','agent','worker','message-2',2)," +
+      "(1,3,'message','3.1','agent','worker','message-3',3);",
+    ).is_ok(),
+    "seed",
+  )
+
+  // Unknown before ts refuses with "no message unknown in CHAT/1.1".
+  match thread_lines(db, base_codec::json_int(1), "unknown", "CHAT/1.1", base_codec::json_int(2)) {
+    Err(e) => debug_assert(e.message.contains("no message unknown"), "unknown err: " + e.message)
+    Ok(v) => panic("expected unknown error, got: " + v)
+  }
+
+  // Two-connection snapshot isolation between boundary lookup and page read.
+  let writer = match sql_db::Db::attach(path, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut changed = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if !changed && sql.contains("FROM entries") {
+      changed = true
+      let _ = writer.run("UPDATE entries SET kind='edit' WHERE thread=1 AND n=2", [])
+    }
+  }))
+  let args = base_codec::json_obj([("thread", base_codec::json_int(1)), ("before", base_codec::json_str("3.1")), ("limit", base_codec::json_int(2))])
+  let snap_page = db.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[base_codec::Json, readops_core::ReadError] {
+    readops_core::chat_history_messages(db, args)
+  })
+  db.set_query_observer(None)
+  debug_assert(changed, "writer mutated mid-snapshot")
+  match snap_page {
+    Ok(Arr(xs)) => debug_assert(xs.length() == 2 && field(xs[0], "text") == "message-1" && field(xs[1], "text") == "message-2", "snapshot saw 2 messages")
+    _ => panic("expected 2 messages in snapshot")
+  }
+  match readops_core::chat_history_messages(db, args) {
+    Ok(Arr(xs)) => debug_assert(xs.length() == 1 && field(xs[0], "text") == "message-1", "after snapshot sees 1 message")
+    _ => panic("expected 1 message after snapshot")
+  }
+  writer.close()
+  db.close()
+  ltb_rm_dir(dir)
+}
+
+test "parity(chat-row-scope-read): observer-bounded marks/shares/openers, openJobs 300-chat scope, archived zero-existence oracle, foreign/handed Slack origin, and 200-msg said_other_known=0" {
+  let db = conv_db()
+  mk_sess(db, "k", "chat", 10L, sc="all")
+  mk_sess(db, "old", "chat", 5L, sc="all")
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'chat','CHAT','1.1','Target',10,'k'),(2,'chat','CHAT','2.1','Old',5,'old');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'k','chat',10),(2,'old','chat',5);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.2','person','ada@x.com','hello',100);" +
+      "INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(1,1,1,1,0);" +
+      "INSERT INTO chat_shares(session,shared,write,by,at,thread) VALUES('k','[{\"workspace\":\"w2\",\"name\":\"W2\",\"used\":9000}]',0,'ada@x.com',9000,1);" +
+      "INSERT INTO opened_chats(child_station,child,parent_station,parent,key,created_at) VALUES('','k','','p','o',1);" +
+      "INSERT INTO dismissed(viewer,thread,n,at) VALUES('ada@x.com',1,1,100);" +
+      "INSERT INTO kept_chats(viewer,thread) VALUES('ada@x.com',1);" +
+      "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,1,'ada@x.com',0);" +
+      "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log) VALUES" +
+      "('j1','k','j1','sleep 9','/',NULL,'j1','running',3,'/dev/null')," +
+      "('j2','old','j2','sleep 9','/',8080,'j2','exited',2,'/dev/null');",
+    ).is_ok(),
+    "seed primary",
+  )
+  debug_assert(station_store::archive_session(db, "old", 20L).is_ok(), "archive old")
+
+  // Seed 300 unrelated chats, shares, openers, dismissed, kept_chats, closed_cards, exited jobs in one tx.
+  let seed_many = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<300 {
+      let sk = "s" + i.to_string()
+      let tid = (i + 10).to_int64()
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'chat','all','claude','cc',?2,?1,1,1)", [base_codec::json_str(sk), base_codec::json_str("/w/" + sk)])?
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,1)", [sql_db::int64_to_json(tid), base_codec::json_str("3." + i.to_string())])?
+      let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'chat',1)", [sql_db::int64_to_json(tid), base_codec::json_str(sk)])?
+      let _ = t.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES(?1,'[{\"workspace\":\"w2\",\"name\":\"W2\",\"used\":9000}]',0,'ada@x.com',9000)", [base_codec::json_str(sk)])?
+      let _ = t.run("INSERT INTO opened_chats(child_station,child,parent_station,parent,key,created_at) VALUES('',?1,'','p2',?2,1)", [base_codec::json_str("c" + i.to_string()), base_codec::json_str("o" + i.to_string())])?
+      let _ = t.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES('ada@x.com',?1,1,100)", [sql_db::int64_to_json(tid)])?
+      let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES('ada@x.com',?1)", [sql_db::int64_to_json(tid)])?
+      let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,1,'ada@x.com',100)", [sql_db::int64_to_json(tid)])?
+      let _ = t.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES(?1,?2,?1,'sleep 9','/',?1,'exited',1,'/dev/null')", [base_codec::json_str("x" + i.to_string()), base_codec::json_str(sk)])?
+    }
+    Ok(())
+  })
+  debug_assert(seed_many.is_ok(), "seed 300")
+  let cc = builders_requested::Cc::new()
+  while true { match cc.step(db, "k", existing=true, limit=64) { Ok(true) => break; Ok(false) => (); Err(_) => panic("cc") } }
+
+  let viewer = base_codec::json_obj([("email", base_codec::json_str("ada@x.com")), ("workspace", base_codec::json_null())])
+  let mut mark_rows = 0
+  let mut share_rows = 0
+  let mut opener_rows = 0
+  let mut job_rows = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM dismissed") || sql.contains("FROM kept_chats") || sql.contains("FROM closed_cards") { mark_rows += rows }
+    if sql.contains("FROM chat_shares") { share_rows += rows }
+    if sql.contains("FROM opened_chats") { opener_rows += rows }
+    if sql.contains("FROM jobs") { job_rows += rows }
+  }))
+  let sc_obj = base_codec::json_obj([("sessions", base_codec::json_arr([base_codec::json_str("k")])), ("threads", base_codec::json_arr([base_codec::json_int(1)]))])
+  let _ = conv_read(db, "chatMarks", [("viewer", viewer), ("scope", sc_obj)], now=10000L)
+  let _ = conv_read(db, "chatRows", [("viewer", viewer), ("sessions", base_codec::json_arr([base_codec::json_str("k")])), ("threads", base_codec::json_arr([base_codec::json_int(1)]))], now=10000L)
+  let ojobs = conv_read(db, "openJobs", [("viewer", viewer)], now=10000L)
+  db.set_query_observer(None)
+
+  debug_assert(mark_rows <= 5, "scoped marks touched only scoped rows, got " + mark_rows.to_string())
+  debug_assert(share_rows <= 5, "scoped chat_shares touched only scoped rows, got " + share_rows.to_string())
+  debug_assert(opener_rows <= 5, "scoped opened_chats touched only scoped rows, got " + opener_rows.to_string())
+  debug_assert(job_rows <= 10, "openJobs touched <10 job rows across 302 jobs, got " + job_rows.to_string())
+  let jlist = match ojobs { Arr(xs) => xs; _ => values(prop(ojobs, "jobs")) }
+  debug_assert(jlist.length() == 2, "openJobs returns j1 (running) and j2 (exited port service), got " + jlist.length().to_string())
+
+  // Scoped archived chatRows: omitted when archived=false, returned when archived=true.
+  let active_old = conv_read(db, "chatRows", [("viewer", viewer), ("sessions", base_codec::json_arr([base_codec::json_str("old")])), ("threads", base_codec::json_arr([]))], now=10000L)
+  debug_assert(values(prop(active_old, "rows")).length() == 0, "archived omitted when archived=false")
+  let arch_old = conv_read(db, "chatRows", [("viewer", viewer), ("sessions", base_codec::json_arr([base_codec::json_str("old")])), ("threads", base_codec::json_arr([])), ("archived", base_codec::json_bool(true))], now=10000L)
+  debug_assert(values(prop(arch_old, "rows")).length() == 1 && field(values(prop(arch_old, "rows"))[0], "id") == "old", "archived returned when archived=true")
+
+  // Cross-workspace zero existence oracle.
+  mk_sess(db, "wsb-old", "chat", 5L, sc="all", ws=Some("ws-b"))
+  let wsb_t = conv_mk_thread(db, "chat", "CHAT", "9.1", None, None, 5L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'wsb-old','chat',5)", [sql_db::int64_to_json(wsb_t)]).is_ok(), "join wsb")
+  debug_assert(station_store::archive_session(db, "wsb-old", 20L).is_ok(), "archive wsb-old")
+  let wsa_viewer = base_codec::json_obj([("email", base_codec::json_str("ada@x.com")), ("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(false))])
+  let r_unauth_t = conv_read(db, "chatRows", [("viewer", wsa_viewer), ("sessions", base_codec::json_arr([])), ("threads", base_codec::json_arr([sql_db::int64_to_json(wsb_t)])), ("archived", base_codec::json_bool(true))], now=10000L)
+  debug_assert(values(prop(r_unauth_t, "rows")).length() == 0 && values(prop(r_unauth_t, "scope")).length() == 0, "foreign thread leaks nothing")
+  let r_unauth_s = conv_read(db, "chatRows", [("viewer", wsa_viewer), ("sessions", base_codec::json_arr([base_codec::json_str("wsb-old")])), ("threads", base_codec::json_arr([])), ("archived", base_codec::json_bool(true))], now=10000L)
+  let r_missing_s = conv_read(db, "chatRows", [("viewer", wsa_viewer), ("sessions", base_codec::json_arr([base_codec::json_str("deleted-key")])), ("threads", base_codec::json_arr([])), ("archived", base_codec::json_bool(true))], now=10000L)
+  debug_assert(values(prop(r_unauth_s, "rows")).length() == 0 && values(prop(r_missing_s, "rows")).length() == 0, "zero existence oracle")
+
+  // Long migrated archived thread (>64 consecutive same-author messages with said_other_known=0) resolves without error.
+  let seed_200 = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1,'message','2.1','agent','old','earlier agent reply',1)", [])?
+    for m in 2..<202 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,?1,'message',?2,'person','ada@x.com',?3,?1)", [base_codec::json_int(m), base_codec::json_str("2." + m.to_string()), base_codec::json_str("person follow-up " + m.to_string())])?
+    }
+    let _ = t.run("INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters,said_other_known,said_other_n) VALUES(2,201,201,201,0,0,NULL)", [])?
+    Ok(())
+  })
+  debug_assert(seed_200.is_ok(), "seed 200 messages")
+  let long_arch = conv_read(db, "chatRows", [("viewer", viewer), ("sessions", base_codec::json_arr([base_codec::json_str("old")])), ("threads", base_codec::json_arr([])), ("archived", base_codec::json_bool(true))], now=10000L)
+  let la_rows = values(prop(long_arch, "rows"))
+  debug_assert(la_rows.length() == 1 && field(prop(la_rows[0], "last"), "text") == "person follow-up 201", "long archived resolved")
+  db.close()
+}
+
+test "parity(chat-share-index): recursive OFF/ON replacements, rowid replacement, >64 dirty fallback, 150-step fuzz, unusual values, and failed batch rollback" {
+  let idle = station_store::XSHARE_IDLE_MS
+  let now = 100000000L
+  let mk_json = fn(ws : String, used : Int64) -> String {
+    "[{\"workspace\":\"" + ws + "\",\"name\":\"" + ws + "\",\"used\":" + used.to_string() + "}]"
+  }
+  let drain_shares = fn(db : sql_db::Db) -> Unit {
+    for _ in 0..<200 {
+      match builders_legacy::share_step(db, limit=3) {
+        Ok(true) => break
+        Ok(false) => ()
+        Err(_) => panic("share_step failed")
+      }
+    }
+  }
+
+  // 1. Recursive OFF and ON: replacements, updates, deletes, rowid replacement, >64 dirty fallback.
+  for rec in [false, true] {
+    let db = conv_db()
+    debug_assert(db.exec(if rec { "PRAGMA recursive_triggers = ON" } else { "PRAGMA recursive_triggers = OFF" }).is_ok(), "pragma")
+    debug_assert(
+      db.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES('a',?1,0,'a',?3),('b',?2,0,'a',?3)", [base_codec::json_str(mk_json("one", now - idle - 100L)), base_codec::json_str(mk_json("two", now - 1000L)), sql_db::int64_to_json(now)]).is_ok(),
+      "seed",
+    )
+    debug_assert(builders_legacy::share_install(db).is_ok(), "install")
+    drain_shares(db)
+    match station_store::chat_shares(db, now) {
+      Ok(live) => debug_assert(live.length() == 1 && live[0].0 == "b", "initial live=[b]")
+      Err(e) => panic(e.message)
+    }
+    // Replace, update, delete while index is live.
+    debug_assert(db.run("INSERT OR REPLACE INTO chat_shares(session,shared,write,by,at) VALUES('b',?1,0,'a',?2)", [base_codec::json_str(mk_json("one", now - 100L)), sql_db::int64_to_json(now)]).is_ok(), "replace b")
+    debug_assert(db.run("UPDATE chat_shares SET shared=?1 WHERE session='a'", [base_codec::json_str(mk_json("two", now - idle - 10L))]).is_ok(), "update a")
+    debug_assert(db.run("DELETE FROM chat_shares WHERE session='a'", []).is_ok(), "del a")
+    drain_shares(db)
+    match station_store::chat_shares(db, now) {
+      Ok(live) => debug_assert(live.length() == 1 && live[0].0 == "b" && live[0].1.with("one"), "after replace/del live=[b:one]")
+      Err(e) => panic(e.message)
+    }
+    // Rowid replacement.
+    let rid = match db.first("SELECT rowid FROM chat_shares WHERE session='b'", []) { Ok(Some(r)) => br_i64(sql_db::row_val(r, "rowid")); _ => panic("rid") }
+    debug_assert(db.run("INSERT OR REPLACE INTO chat_shares(rowid,session,shared,write,by,at) VALUES(?1,'replaced-rowid',?2,0,'a',?3)", [sql_db::int64_to_json(rid), base_codec::json_str(mk_json("three", now - 50L)), sql_db::int64_to_json(now)]).is_ok(), "rowid replace")
+    drain_shares(db)
+    match station_store::chat_shares(db, now) {
+      Ok(live) => debug_assert(live.length() == 1 && live[0].0 == "replaced-rowid", "rowid replaced")
+      Err(e) => panic(e.message)
+    }
+    // >64 dirty rows still return exact results via fallback, then drain cleanly.
+    let ins65 = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<65 {
+        let _ = t.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES(?1,?2,0,'a',?3)", [base_codec::json_str("dirty-" + i.to_string()), base_codec::json_str(mk_json("one", now - 1L)), sql_db::int64_to_json(now)])?
+      }
+      Ok(())
+    })
+    debug_assert(ins65.is_ok(), "ins65")
+    match station_store::chat_shares(db, now) {
+      Ok(live) => debug_assert(live.length() == 66, "fallback sees all 66 live")
+      Err(e) => panic(e.message)
+    }
+    drain_shares(db)
+    match station_store::chat_shares(db, now) {
+      Ok(live) => debug_assert(live.length() == 66, "drained sees all 66 live")
+      Err(e) => panic(e.message)
+    }
+    db.close()
+  }
+
+  // 2. Failed batch rolls back chat_share_targets and cursor atomically, then retry succeeds.
+  let db_rb = conv_db()
+  debug_assert(
+    db_rb.exec(
+      "INSERT INTO chat_shares(session,shared,write,by,at) VALUES('s0','[{\"workspace\":\"one\",\"used\":1}]',0,'a',1),('s1','[{\"workspace\":\"one\",\"used\":2}]',0,'a',2),('s2','[{\"workspace\":\"one\",\"used\":3}]',0,'a',3);",
+    ).is_ok(),
+    "seed rb",
+  )
+  debug_assert(builders_legacy::share_install(db_rb).is_ok(), "install rb")
+  debug_assert(db_rb.exec("CREATE TRIGGER fail_share BEFORE INSERT ON chat_share_targets BEGIN SELECT RAISE(ABORT, 'fail'); END").is_ok(), "trigger")
+  debug_assert(builders_legacy::share_step(db_rb, limit=2) is Err(_), "step fails under trigger")
+  debug_assert(br_count(db_rb, "SELECT COUNT(*) AS n FROM chat_share_targets") == 0, "0 targets after rollback")
+  debug_assert(
+    match db_rb.first("SELECT cursor FROM chat_share_index_meta WHERE id=1", []) {
+      Ok(Some(r)) => sql_db::is_json_null(sql_db::row_val(r, "cursor"))
+      _ => false
+    },
+    "cursor rolled back to NULL",
+  )
+  debug_assert(db_rb.exec("DROP TRIGGER fail_share").is_ok(), "drop trigger")
+  drain_shares(db_rb)
+  debug_assert(br_count(db_rb, "SELECT COUNT(*) AS n FROM chat_share_targets") == 3, "3 targets after retry")
+
+  // 3. Unusual old share values (invalid JSON / non-numeric used) mark chat_share_uncertain, fall back safely, and recover once 'old' is deleted (TS:125-132).
+  debug_assert(db_rb.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES('invalid','not json',0,'a',?1),('old','[{\"workspace\":\"one\"}]',0,'a','not-a-number')", [sql_db::int64_to_json(now)]).is_ok(), "unusual")
+  drain_shares(db_rb)
+  debug_assert(br_count(db_rb, "SELECT COUNT(*) AS n FROM chat_share_uncertain WHERE session='old'") == 1, "old marked uncertain")
+  debug_assert(station_store::chat_shares(db_rb, now).is_ok(), "unusual values fall back safely")
+  debug_assert(db_rb.run("DELETE FROM chat_shares WHERE session='old'", []).is_ok(), "delete old")
+  drain_shares(db_rb)
+  debug_assert(br_count(db_rb, "SELECT COUNT(*) AS n FROM chat_share_uncertain") == 0, "uncertain cleared after deleting old")
+  debug_assert(station_store::chat_shares(db_rb, now).is_ok(), "indexed share lookup restored after deleting old")
+  db_rb.close()
+}
+
+test "parity(chat-share-index): two-connection WAL single-snapshot read for live, due, and lapsed share queries" {
+  let idle = station_store::XSHARE_IDLE_MS
+  let now = 10_000L + idle
+  let mk_json = fn(ws : String, used : Int64) -> String {
+    "[{\"workspace\":\"" + ws + "\",\"used\":" + used.to_string() + "}]"
+  }
+  let dir = br_tmp_dir("share-snap")
+  let path = dir + "/store.db"
+  let db = br_open_file_db(path, true)
+  let old = br_open_file_db(path, false)
+  debug_assert(old.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES('first',?1,0,'a',?2)", [base_codec::json_str(mk_json("one", now - idle - 100L)), sql_db::int64_to_json(now)]).is_ok(), "seed first")
+  let drain = fn(d : sql_db::Db) -> Unit {
+    for _ in 0..<40 {
+      match builders_legacy::share_step(d, limit=3) {
+        Ok(true) => break
+        Ok(false) => ()
+        Err(e) => panic("share_step failed")
+      }
+    }
+  }
+  debug_assert(builders_legacy::share_install(db).is_ok(), "install")
+  drain(db)
+
+  // 1) Concurrent insert during chat_shares() must not leak into the active read snapshot.
+  let mut changed1 = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("chat_share_index_meta") && !changed1 {
+      changed1 = true
+      let _ = old.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES('later',?1,0,'a',?2)", [base_codec::json_str(mk_json("two", now - 1L)), sql_db::int64_to_json(now)])
+    }
+  }))
+  match station_store::chat_shares(db, now) {
+    Ok(live) => debug_assert(live.length() == 0, "snapshot before concurrent insert sees 0 live")
+    Err(e) => panic(e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(changed1, "observer fired concurrent insert")
+  match station_store::chat_shares(db, now) {
+    Ok(live) => debug_assert(live.length() == 1 && live[0].0 == "later", "next read sees later")
+    Err(e) => panic(e.message)
+  }
+
+  // 2) Concurrent update during lapse_chat_shares() keeps snapshot consistent.
+  let mut changed2 = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("chat_share_index_meta") && !changed2 {
+      changed2 = true
+      let _ = old.run("UPDATE chat_shares SET shared=?1 WHERE session='first'", [base_codec::json_str(mk_json("three", now - 10L))])
+    }
+  }))
+  let due_before = match station_store::lapse_chat_shares(db, now - 200L, now) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(changed2, "observer fired concurrent update")
+  debug_assert(due_before.0 == ["first"], "snapshot before update sees exact due=['first']")
+  let due_after = match station_store::lapse_chat_shares(db, now - 200L, now) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(due_after.0.length() == 0, "next read sees exact due=[] after first updated to live")
+
+  // Drain index, then test concurrent lapse during lapsed_share_workspaces().
+  drain(db)
+  let mut changed3 = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("chat_share_index_meta") && !changed3 {
+      changed3 = true
+      let _ = old.run("UPDATE chat_shares SET shared=?1 WHERE session='first'", [base_codec::json_str(mk_json("one", now - idle - 1L))])
+    }
+  }))
+  match station_store::lapsed_share_workspaces(db, Some(["one", "three"]), now) {
+    Ok(lapsed) => debug_assert(lapsed.length() == 0, "snapshot before lapse sees 0 lapsed")
+    Err(e) => panic(e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(changed3, "observer fired concurrent lapse")
+  match station_store::lapsed_share_workspaces(db, Some(["one", "three"]), now) {
+    Ok(lapsed) => debug_assert(lapsed.length() == 1 && lapsed[0] == "one", "next read sees one lapsed")
+    Err(e) => panic(e.message)
+  }
+  old.close()
+  db.close()
+  br_rm_dir(dir)
+}

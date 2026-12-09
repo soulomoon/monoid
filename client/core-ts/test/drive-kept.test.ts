@@ -294,7 +294,7 @@ test("a part streamed to a player stops as the player lets go of it, or its page
 
 test("past their bound the least lately read go, never the one just read nor one being written", async () => {
   const host = new FakeHost();
-  const kept = new DriveKept(host, { file: 10, played: 100, chat: Number.POSITIVE_INFINITY, sent: 100, outbox: Number.POSITIVE_INFINITY });
+  const kept = new DriveKept(host, { file: 10, played: 100, chat: Number.POSITIVE_INFINITY, sent: 100, outbox: Number.POSITIVE_INFINITY, plugin: 100 });
   const run = <A>(e: Effect.Effect<A>) => Effect.runPromise(e);
   const ids = ["one", "two", "three"].map((n) => keptId(ST, ROOT, n));
   for (const id of ids) {
@@ -320,7 +320,7 @@ test("past their bound the least lately read go, never the one just read nor one
 
 test("a file kept whole is kept on under another name, its bytes where they are; one kept in part is not", async () => {
   const host = new FakeHost();
-  const kept = new DriveKept(host, { file: 10, played: 100, chat: Number.POSITIVE_INFINITY, sent: 100, outbox: Number.POSITIVE_INFINITY });
+  const kept = new DriveKept(host, { file: 10, played: 100, chat: Number.POSITIVE_INFINITY, sent: 100, outbox: Number.POSITIVE_INFINITY, plugin: 100 });
   const run = <A>(e: Effect.Effect<A>) => Effect.runPromise(e);
   const [going, sent] = [outboxKeptId("clip"), sentKeptId(ST, "clip.mp4")];
   await run(kept.keep(going, "outbox", 0, 8, "video/mp4", 0, bytesOf(4)));
@@ -335,7 +335,7 @@ test("a file kept whole is kept on under another name, its bytes where they are;
 
 test("what is left of those kept in part: the first of each not kept, the most lately read first, but one whose rest its kind has no room for", async () => {
   const host = new FakeHost();
-  const kept = new DriveKept(host, { file: 10, played: 100, chat: Number.POSITIVE_INFINITY, sent: 100, outbox: Number.POSITIVE_INFINITY });
+  const kept = new DriveKept(host, { file: 10, played: 100, chat: Number.POSITIVE_INFINITY, sent: 100, outbox: Number.POSITIVE_INFINITY, plugin: 100 });
   const run = <A>(e: Effect.Effect<A>) => Effect.runPromise(e);
   const [film, song, big, whole] = ["film", "song", "big", "whole"].map((n) => keptId(ST, ROOT, n));
   // its start and a part further on: what is between first
@@ -585,7 +585,7 @@ test("what each file's parts take is kept as they are put, fail, move and go, co
     };
     return wrapped;
   };
-  const most = { file: 30, played: 1000, chat: Number.POSITIVE_INFINITY, sent: 1000, outbox: Number.POSITIVE_INFINITY };
+  const most = { file: 30, played: 1000, chat: Number.POSITIVE_INFINITY, sent: 1000, outbox: Number.POSITIVE_INFINITY, plugin: 1000 };
   let kept = new DriveKept(host, most);
   const run = <A>(e: Effect.Effect<A>) => Effect.runPromise(e);
   const sql = () => host.sqls.get("drive-kept")!;

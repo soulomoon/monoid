@@ -11,7 +11,7 @@ export interface OperationParams {
   "mcpServers.reload": { name?: string | null | undefined };
   "search.setPersonal": { personal: boolean };
   "network.setCongestion": { congestion: string };
-  "copies.setSettings": { mode?: string | null | undefined; stations?: string[] | null | undefined; acceptOthers?: boolean | null | undefined; uploadMbps?: number | null | undefined; s3?: unknown };
+  "copies.setSettings": { mode?: string | null | undefined; stations?: string[] | null | undefined; acceptOthers?: boolean | null | undefined; uploadMbps?: number | null | undefined; evictArchivedAfterDays?: number | null | undefined; s3?: unknown };
   "copies.testS3": { id?: string | null | undefined; endpoint?: string | null | undefined; region?: string | null | undefined; bucket?: string | null | undefined; prefix?: string | null | undefined; forcePathStyle?: boolean | null | undefined; accessKeyId?: string | null | undefined; secretAccessKey?: string | null | undefined; encryptionKey?: string | null | undefined };
   "copies.restore": { origin: string; gen: string; fromStation?: string | null | undefined; fromS3?: string | null | undefined };
   "copies.history": { limit?: number | null | undefined };
@@ -27,7 +27,7 @@ export interface OperationParams {
   "station.switchToMonoid": {  };
   "station.resumeInterrupted": { keys?: string[] | null | undefined };
   "station.dismissInterrupted": { keys?: string[] | null | undefined };
-  "context.setAfresh": { afreshWhenCold?: boolean | null | undefined; afreshAbove?: number | null | undefined };
+  "context.setAfresh": { afreshWhenCold?: boolean | null | undefined; afreshAbove?: number | null | undefined; agyColdAfterHour?: boolean | null | undefined };
   "diagnostics.setLogs": { logs: boolean };
   "elevation.set": { on: boolean };
   "screenService.set": { on: boolean };
@@ -43,7 +43,7 @@ export interface OperationParams {
   "chat.mute": { muted: boolean; thread: number };
   "chat.rename": { session?: string | null | undefined; title?: string | null | undefined; thread?: number | null | undefined };
   "chat.regenerateTitle": { thread: number };
-  "chat.selectionIntent": { thread: number; selection: string; messageTs?: string | null | undefined; author?: string | null | undefined };
+  "chat.selectionIntent": { thread: number; selection: string; messageTs?: string | null | undefined; author?: string | null | undefined; model?: string | null | undefined; runtime?: string | null | undefined };
   "chat.pin": { pinned?: boolean | null | undefined; session: string };
   "chat.relayPlaces": { thread: number };
   "chat.relay": { thread: number; connect?: string | null | undefined; channel?: string | null | undefined; link?: string | null | undefined; note?: string | null | undefined; join?: boolean | null | undefined };
@@ -80,6 +80,8 @@ export interface OperationParams {
   "connect.delete": { id: string };
   "connect.reconnect": { id: string };
   "connect.move": { id: string; to: string };
+  "connect.takeover": { id: string; origin: string; kind: string; credentials: unknown; confirmRotate?: boolean | null | undefined; bind?: unknown };
+  "connect.drain": { to: string };
   "connect.hubUpsert": { workspace: string; id?: string | null | undefined; revision?: number | null | undefined; config: unknown };
   "connect.hubDelete": { workspace: string; id: string; revision: number };
   "connect.hubVerify": { workspace: string; id: string };
@@ -95,6 +97,10 @@ export interface OperationParams {
   "feishu.verify": { appId: string; appSecret: string; domain?: string | null | undefined };
   "feishu.createConnect": { feishu: unknown; bind?: unknown; mode?: string | null | undefined; requireMention?: boolean | null | undefined; owner?: unknown };
   "feishu.putSecret": { id: string; appSecret: string };
+  "weixin.register": { rebindConnectId?: string | null | undefined; baseUrl?: string | null | undefined; routeTag?: string | null | undefined; botName?: string | null | undefined; bind?: unknown; mode?: string | null | undefined; requireMention?: boolean | null | undefined };
+  "weixin.verify": { id: string; code: string };
+  "weixin.cancelRegistration": { id: string };
+  "weixin.createConnect": { weixin: unknown; bind?: unknown; mode?: string | null | undefined; requireMention?: boolean | null | undefined; owner?: unknown };
   "comma.createConnect": { line: string; bind?: unknown };
   "group.createConnect": { group: unknown; bind?: unknown; mode?: string | null | undefined; requireMention?: boolean | null | undefined; owner?: unknown };
   "slack.verify": { connect?: string | null | undefined; install?: string | null | undefined; appToken?: string | null | undefined; botToken?: string | null | undefined };
@@ -189,6 +195,8 @@ export interface OperationParams {
   "gitIdentity.delete": { email?: string | null | undefined };
   "workspace.create": { name?: string | null | undefined; invite_code?: string | null | undefined };
   "workspace.rename": { workspace: string; name?: string | null | undefined; emoji?: string | null | undefined; icon?: string | null | undefined };
+  "workspace.setL4es": { workspace: string; url?: string | null | undefined; wakeToken: string };
+  "workspace.deleteL4es": { workspace: string };
   "workspace.setRelays": { workspace: string; relays?: string[] | null | undefined };
   "workspace.setWay": { workspace: string; way: string; on: boolean };
   "workspace.delete": { workspace: string };
@@ -209,6 +217,8 @@ export interface OperationParams {
   "loginSession.revoke": { id: string };
   "account.setPicture": { picture: string };
   "account.removePicture": {  };
+  "account.referral": {  };
+  "account.claimReferral": { code: string };
   "admin.me": {  };
   "admin.createCode": { note?: string | null | undefined; days?: number | null | undefined; beta?: boolean | null | undefined };
   "admin.revokeCode": { code: string };
@@ -229,15 +239,14 @@ export interface OperationParams {
   "admin.relayTokenRevoke": { id: string };
   "admin.relayPut": { url: string; name: string; target?: string | null | undefined };
   "admin.relayRemove": { url: string };
-  "admin.createKey": { name: string; days?: number | null | undefined };
+  "admin.createKey": { name: string; days?: number | null | undefined; scopes?: string[] | null | undefined };
   "admin.revokeKey": { id: string };
   "admin.hubSet": { url?: string | null | undefined; mode?: string | null | undefined };
   "admin.hubRotateKey": {  };
-  "admin.hubRotateReportToken": {  };
   "admin.workspaceSetHub": { workspace: string; enabled: boolean };
 }
 
-export const UNTRACKED_OPERATIONS = new Set(["admin.me", "chat.relayPeople", "chat.relayPlaces", "chat.skills", "chats.archived", "copies.history", "copies.retirePreview", "drive.folders", "file.peek", "gitIdentity.list", "job.get", "job.log", "link.preview", "login.drop", "machineSessions.list", "machineSessions.read", "memory.get", "profile.fusion", "screen.apps", "screen.chrome", "screen.logs", "screen.settings", "session.transcript", "session.warm", "signin.fill", "slack.createAppUrl", "slack.people", "tools.access", "widget.setState", "widget.state"]);
+export const UNTRACKED_OPERATIONS = new Set(["account.referral", "admin.me", "chat.relayPeople", "chat.relayPlaces", "chat.skills", "chats.archived", "copies.history", "copies.retirePreview", "drive.folders", "file.peek", "gitIdentity.list", "job.get", "job.log", "link.preview", "login.drop", "machineSessions.list", "machineSessions.read", "memory.get", "profile.fusion", "screen.apps", "screen.chrome", "screen.logs", "screen.settings", "session.transcript", "session.warm", "signin.fill", "slack.createAppUrl", "slack.people", "tools.access", "widget.setState", "widget.state"]);
 
 type Call = (name: string, params: Record<string, unknown>) => Promise<unknown>;
 
@@ -323,6 +332,8 @@ export function bindStationOperations(call: Call) {
     connectDelete: <T = unknown>(params: OperationParams["connect.delete"]) => call("connect.delete", params) as Promise<T>,
     connectReconnect: <T = unknown>(params: OperationParams["connect.reconnect"]) => call("connect.reconnect", params) as Promise<T>,
     connectMove: <T = unknown>(params: OperationParams["connect.move"]) => call("connect.move", params) as Promise<T>,
+    connectTakeover: <T = unknown>(params: OperationParams["connect.takeover"]) => call("connect.takeover", params) as Promise<T>,
+    connectDrain: <T = unknown>(params: OperationParams["connect.drain"]) => call("connect.drain", params) as Promise<T>,
     connectHubUpsert: <T = unknown>(params: OperationParams["connect.hubUpsert"]) => call("connect.hubUpsert", params) as Promise<T>,
     connectHubDelete: <T = unknown>(params: OperationParams["connect.hubDelete"]) => call("connect.hubDelete", params) as Promise<T>,
     connectHubVerify: <T = unknown>(params: OperationParams["connect.hubVerify"]) => call("connect.hubVerify", params) as Promise<T>,
@@ -338,6 +349,10 @@ export function bindStationOperations(call: Call) {
     feishuVerify: <T = unknown>(params: OperationParams["feishu.verify"]) => call("feishu.verify", params) as Promise<T>,
     feishuCreateConnect: <T = unknown>(params: OperationParams["feishu.createConnect"]) => call("feishu.createConnect", params) as Promise<T>,
     feishuPutSecret: <T = unknown>(params: OperationParams["feishu.putSecret"]) => call("feishu.putSecret", params) as Promise<T>,
+    weixinRegister: <T = unknown>(params: OperationParams["weixin.register"] = {}) => call("weixin.register", params) as Promise<T>,
+    weixinVerify: <T = unknown>(params: OperationParams["weixin.verify"]) => call("weixin.verify", params) as Promise<T>,
+    weixinCancelRegistration: <T = unknown>(params: OperationParams["weixin.cancelRegistration"]) => call("weixin.cancelRegistration", params) as Promise<T>,
+    weixinCreateConnect: <T = unknown>(params: OperationParams["weixin.createConnect"]) => call("weixin.createConnect", params) as Promise<T>,
     commaCreateConnect: <T = unknown>(params: OperationParams["comma.createConnect"]) => call("comma.createConnect", params) as Promise<T>,
     groupCreateConnect: <T = unknown>(params: OperationParams["group.createConnect"]) => call("group.createConnect", params) as Promise<T>,
     slackVerify: <T = unknown>(params: OperationParams["slack.verify"] = {}) => call("slack.verify", params) as Promise<T>,
@@ -437,6 +452,8 @@ export function bindCloudOperations(call: Call) {
   return {
     workspaceCreate: <T = unknown>(params: OperationParams["workspace.create"] = {}) => call("workspace.create", params) as Promise<T>,
     workspaceRename: <T = unknown>(params: OperationParams["workspace.rename"]) => call("workspace.rename", params) as Promise<T>,
+    workspaceSetL4es: <T = unknown>(params: OperationParams["workspace.setL4es"]) => call("workspace.setL4es", params) as Promise<T>,
+    workspaceDeleteL4es: <T = unknown>(params: OperationParams["workspace.deleteL4es"]) => call("workspace.deleteL4es", params) as Promise<T>,
     workspaceSetRelays: <T = unknown>(params: OperationParams["workspace.setRelays"]) => call("workspace.setRelays", params) as Promise<T>,
     workspaceSetWay: <T = unknown>(params: OperationParams["workspace.setWay"]) => call("workspace.setWay", params) as Promise<T>,
     workspaceDelete: <T = unknown>(params: OperationParams["workspace.delete"]) => call("workspace.delete", params) as Promise<T>,
@@ -457,6 +474,8 @@ export function bindCloudOperations(call: Call) {
     loginSessionRevoke: <T = unknown>(params: OperationParams["loginSession.revoke"]) => call("loginSession.revoke", params) as Promise<T>,
     accountSetPicture: <T = unknown>(params: OperationParams["account.setPicture"]) => call("account.setPicture", params) as Promise<T>,
     accountRemovePicture: <T = unknown>(params: OperationParams["account.removePicture"] = {}) => call("account.removePicture", params) as Promise<T>,
+    accountReferral: <T = unknown>(params: OperationParams["account.referral"] = {}) => call("account.referral", params) as Promise<T>,
+    accountClaimReferral: <T = unknown>(params: OperationParams["account.claimReferral"]) => call("account.claimReferral", params) as Promise<T>,
     adminMe: <T = unknown>(params: OperationParams["admin.me"] = {}) => call("admin.me", params) as Promise<T>,
     adminCreateCode: <T = unknown>(params: OperationParams["admin.createCode"] = {}) => call("admin.createCode", params) as Promise<T>,
     adminRevokeCode: <T = unknown>(params: OperationParams["admin.revokeCode"]) => call("admin.revokeCode", params) as Promise<T>,
@@ -481,7 +500,6 @@ export function bindCloudOperations(call: Call) {
     adminRevokeKey: <T = unknown>(params: OperationParams["admin.revokeKey"]) => call("admin.revokeKey", params) as Promise<T>,
     adminHubSet: <T = unknown>(params: OperationParams["admin.hubSet"] = {}) => call("admin.hubSet", params) as Promise<T>,
     adminHubRotateKey: <T = unknown>(params: OperationParams["admin.hubRotateKey"] = {}) => call("admin.hubRotateKey", params) as Promise<T>,
-    adminHubRotateReportToken: <T = unknown>(params: OperationParams["admin.hubRotateReportToken"] = {}) => call("admin.hubRotateReportToken", params) as Promise<T>,
     adminWorkspaceSetHub: <T = unknown>(params: OperationParams["admin.workspaceSetHub"]) => call("admin.workspaceSetHub", params) as Promise<T>,
   };
 }

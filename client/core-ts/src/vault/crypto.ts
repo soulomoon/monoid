@@ -549,20 +549,50 @@ export function toWords(entropy: Uint8Array): string {
   return out.join(" ");
 }
 
-/// The 32 bytes 24 recovery words hold; throws when a word is not one, or they do not add up (their checksum).
-export function fromWords(words: string): Uint8Array {
-  const list = words.trim().split(/\s+/).map((w) => w.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32)));
-  if (list.length !== 24) throw new CoreError("vault_words", "the recovery words are 24");
+const WORD_BREAKS = /[,;\uFF0C\u3001\uFF1B]/g; // non-ui: matches what was typed, never shown
+const WORD_COUNT = /^[0-9]{1,2}[.):\uFF0E\uFF09\uFF1A]?/; // non-ui: matches what was typed, never shown
+
+/// The recovery words as a person may have written them down or pasted them: between any white space (a tab, a line's
+/// end of either kind, an ideographic space), commas and semicolons of either width taken as that too; a count
+/// before a word let go of (`1.`, `1)`, `01:`, their full-width forms, alone or joined to its word: a list copied from where it was kept; no
+/// recovery word has a digit); A–Z lowered. The app counts them the same way (pion/app `recovery_words_of`).
+export function wordsOf(words: string): string[] {
+  return words
+    .replace(WORD_BREAKS, " ")
+    .trim()
+    .split(/\s+/)
+    .map((w) => w.replace(WORD_COUNT, "").replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32)))
+    .filter((w) => w !== "");
+}
+
+/// What typed recovery words are: the 32 bytes they hold, or why they hold none (how many there are where not 24,
+/// the first that is not a recovery word, or that they do not add up: their checksum).
+export type WordsRead = { entropy: Uint8Array } | { count: number } | { stranger: string } | { sum: false };
+
+export function readWords(words: string): WordsRead {
+  const list = wordsOf(words);
+  if (list.length !== 24) return { count: list.length };
   const bits = new Uint8Array(33);
-  list.forEach((w, i) => {
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i]!;
     const n = wordlist.indexOf(w);
-    if (n < 0) throw new CoreError("vault_words", `“${w}” is not one of the recovery words`);
+    if (n < 0) return { stranger: w };
     for (let b = 0; b < 11; b++) {
       const at = i * 11 + b;
       if ((n >> (10 - b)) & 1) bits[at >> 3] = bits[at >> 3]! | (1 << (7 - (at & 7)));
     }
-  });
+  }
   const entropy = bits.subarray(0, 32);
-  if (sha256(entropy)[0] !== bits[32]) throw new CoreError("vault_words", "the recovery words do not add up: one is wrong or out of place");
-  return entropy.slice();
+  if (sha256(entropy)[0] !== bits[32]) return { sum: false };
+  return { entropy: entropy.slice() };
+}
+
+/// The 32 bytes 24 recovery words hold; throws when a word is not one, or they do not add up (their checksum). What a
+/// person typed is read with `readWords`, whose refusal is said in their language (views/vault.ts `recover`).
+export function fromWords(words: string): Uint8Array {
+  const read = readWords(words);
+  if ("entropy" in read) return read.entropy;
+  if ("count" in read) throw new CoreError("vault_words", "the recovery words are 24");
+  if ("stranger" in read) throw new CoreError("vault_words", `“${read.stranger}” is not one of the recovery words`);
+  throw new CoreError("vault_words", "the recovery words do not add up: one is wrong or out of place");
 }

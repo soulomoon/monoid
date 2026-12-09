@@ -1,0 +1,202 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn mk_test_member_events(dir : String, db : sql_db::Db) -> MemberEvents {
+  MemberEvents::{ data: dir, db: db, log: host_http::EventLog::new("run-1"), clients: Map::new(), local_clients: Map::new(), next_local: 1L, last_overview: None, overview_seq: 0L, live_now: Map::new(), handed: Map::new(), listened: 0L, local_listened: false, next_ping: 0L, samples: EventSamples::new(), told_overviews: Map::new(), status_sink: None, status_procs: None, last_rows_made_with: None, shared: SharedEventsState::new() }
+}
+
+// Parity tests for `station/test/preset-projects.test.ts:350-2289`:
+// - Hard crash-restart `appliedOpIds` persistence (R13 P1-1)
+// - Takeover `opKey` persistence across DB reopen + 409 mismatch (R7 Item 7)
+// - 65-pending-`opIds` lossless continuation matrix (R15 P1-3)
+// - Atomic `mark_rename_peers_resolved` rollback + mid-flight uncertain drop + peer `opId` replay (R13/R14)
+// - Unreadable `PROJECTS.jsonl` narrow-window 503 without mutating `preset_projects` (R15 P2-1)
+
+fn seed_rename_thread(db : sql_db::Db, ws : String, sess : String, project : String, now : Int64) -> Int64 {
+  match db.run(
+    "INSERT OR IGNORE INTO sessions (key, connect, scope, runtime, model, profile, workspace, ws, created_by, token, created_at, last_active_at) VALUES (?1, 'chat', 'thread', 'claude', 'claude-opus-4-6', 'cc', '/tmp', ?2, 'lin@example.com', ?3, ?4, ?4)",
+    [base_codec::json_str(sess), base_codec::json_str(ws), base_codec::json_str("tok-" + sess), sql_db::int64_to_json(now)],
+  ) { Ok(_) => (); Err(e) => panic("seed session: " + e.message) }
+  let _ = db.run(
+    "INSERT INTO threads (surface, channel, thread_ts, home, created_by, project, project_locked, created_at) VALUES ('chat', 'CHAT', ?1, ?2, 'lin@example.com', ?3, 0, ?4)",
+    [base_codec::json_str("ts-" + sess + "-" + now.to_string()), base_codec::json_str(sess), base_codec::json_str(project), sql_db::int64_to_json(now)],
+  )
+  let tid = match db.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => int_column(r, "id"); _ => 0L }
+  let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?1, ?2, 'chat', ?3)", [sql_db::int64_to_json(tid), base_codec::json_str(sess), sql_db::int64_to_json(now)])
+  tid
+}
+
+test "parity(preset-projects): crash-restart appliedOpIds persistence, takeover opKey, and 65-pending-opIds continuation matrix" {
+  let dir = scratch("preset-cont")
+  let home = dir + "/agent"
+  debug_assert(station_sys::mkdir_p(home), "mkdir")
+  let db_path = dir + "/stillfail.db"
+  let db = match station_store::Store::open(db_path) { Ok(s) => s.db; Err(e) => panic(e.message) }
+  let _ = db.exec("PRAGMA synchronous = OFF")
+  let ev = mk_test_member_events(dir, db)
+  let locks = KeyedLocks::new()
+  let ws = "ws-1"
+
+  // 1. R13 P1-1: Hard crash between atomic PROJECTS.jsonl rename (with opId) and mark_rename_info_state(0).
+  let _ = seed_rename_thread(db, ws, "s-crash-1", "CrashA", 100L)
+  let _ = update_project_info(home, "CrashA", Some(base_codec::json_str("original")), None, false, 100.0, None)
+  let crash_op_id = "op-crash-atomic-1"
+  let crash_op_key = "u1\u{0}rename\u{0}ik-r13-crash"
+  let _ = match commit_local_project_rename_atomic(db, ws, Some(ws), "rename", "CrashA", "CrashB", "CrashB", None, 200L, 200L, None, Some(crash_op_key), Some(crash_op_id), [], false, true) {
+    Ok(c) => c
+    Err(e) => panic(e.message)
+  }
+  let (_, moved_changed, _) = match rename_project_info(home, "CrashA", "CrashB", 200.0, true, Some(crash_op_id), None) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(moved_changed, "CrashA -> CrashB moved on disk")
+  // Public GET /projects/info must never expose appliedOpIds.
+  let (pub_j, _) = match projects_read_lenient(home) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(base_codec::json_get(prop(pub_j, "CrashB"), "appliedOpIds").is_none(), "public read strips appliedOpIds")
+
+  // Simulate hard restart: close DB and reopen fresh handle on same file & agentHome.
+  db.close()
+  let db2 = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db2.exec("PRAGMA synchronous = OFF")
+  let ev_before = match find_rename_by_op_key(db2, ws, crash_op_key) { Ok(Some(r)) => r; _ => panic("expected pending event") }
+  debug_assert(ev_before.pending_info_state == 1, "reopened DB still shows pending_info=1")
+  // Recreate CrashA with fresh note before retry.
+  let _ = seed_rename_thread(db2, ws, "s-crash-2", "CrashA", 300L)
+  let _ = update_project_info(home, "CrashA", Some(base_codec::json_str("fresh")), None, false, 300.0, None)
+  let retry_res = match rename_or_merge_project(db2, ev, locks, home, Some(ws), None, ws, "st-1", "rename", "CrashA", "CrashB", true, false, Some(crash_op_key), 310L) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(field(retry_res, "infoError") == "", "retry clears infoError")
+  let ev_after = match find_rename_by_op_key(db2, ws, crash_op_key) { Ok(Some(r)) => r; _ => panic("expected event") }
+  debug_assert(ev_after.pending_info_state == 0, "retry clears pending_info=0")
+  let doc_after = match projects_read_strict(home) { Ok(d) => d; Err(e) => panic(e) }
+  debug_assert(match doc_after.get("CrashA") { Some(e) => e.text("note") == Some("fresh"); None => false }, "recreated CrashA keeps fresh note")
+  debug_assert(match doc_after.get("CrashB") { Some(e) => e.text("note") == Some("original"); None => false }, "CrashB keeps original note")
+
+  // 2. R7 Item 7: Takeover opKey persistence across restart + 409 mismatch.
+  let _ = seed_rename_thread(db2, ws, "s-take-1", "TakeA", 400L)
+  let take_c = match commit_local_project_rename_atomic(db2, ws, Some(ws), "rename", "TakeA", "TakeB", "TakeB", None, 410L, 410L, None, Some("u1\u{0}rename\u{0}ik-take-1"), Some("op-take-1"), ["peer-1"], false, false) {
+    Ok(c) => c
+    Err(e) => panic(e.message)
+  }
+  // Second attempt with NEW takeover key attaches to unfinished event, then resolves peer-1.
+  let _ = rename_or_merge_project(db2, ev, locks, home, Some(ws), None, ws, "st-1", "rename", "TakeA", "TakeB", true, false, Some("u1\u{0}rename\u{0}ik-take-2"), 420L)
+  let _ = mark_rename_peers_resolved(db2, take_c.seq, ["peer-1"], false)
+  // Reopen fresh DB (simulates restart with empty memory cache).
+  db2.close()
+  let db3 = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db3.exec("PRAGMA synchronous = OFF")
+  let take_replay = rename_or_merge_project(db3, ev, locks, home, Some(ws), None, ws, "st-1", "rename", "TakeA", "TakeB", true, false, Some("u1\u{0}rename\u{0}ik-take-2"), 430L)
+  debug_assert(take_replay.is_ok(), "takeover key remains idempotent after restart")
+  let take_diff = rename_or_merge_project(db3, ev, locks, home, Some(ws), None, ws, "st-1", "rename", "TakeA", "TakeOther", true, false, Some("u1\u{0}rename\u{0}ik-take-2"), 440L)
+  match take_diff {
+    Err(e) => debug_assert(e.status == 409, "takeover key mismatch must return 409, got " + e.status.to_string())
+    Ok(_) => panic("takeover key mismatch must fail with 409")
+  }
+
+  // 3. R15 P1-3: 65 consecutive renames P65_0->...->P65_65 failing pending_info=0 mark keep all 65 opIds lossless.
+  let _ = seed_rename_thread(db3, ws, "s-65-0", "P65_0", 500L)
+  let _ = update_project_info(home, "P65_0", Some(base_codec::json_str("orig-65")), None, false, 500.0, None)
+  let _ = db3.exec("CREATE TRIGGER fail_r15_65 BEFORE UPDATE OF pending_info ON project_rename_events WHEN OLD.from_name LIKE 'P65_%' AND NEW.pending_info = 0 BEGIN SELECT RAISE(ABORT, 'injected 65 mark failure'); END;")
+  for i in 0..<65 {
+    let from_n = "P65_" + i.to_string()
+    let to_n = "P65_" + (i + 1).to_string()
+    let res = match rename_or_merge_project(db3, ev, locks, home, Some(ws), None, ws, "st-1", "rename", from_n, to_n, true, false, Some("u1\u{0}rename\u{0}ik-65-" + i.to_string()), 600L + i.to_int64()) {
+      Ok(v) => v
+      Err(e) => panic("65-step " + i.to_string() + ": " + e.message)
+    }
+    debug_assert(field(res, "infoError") != "", "injected pending_info failure must surface infoError at step " + i.to_string())
+  }
+  let _ = db3.exec("DROP TRIGGER fail_r15_65;")
+  let pend65 = match pending_rename_op_ids(db3, ws) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(pend65.length() == 65, "all 65 pending opIds must be tracked, got " + pend65.length().to_string())
+  let t_rebuilt = seed_rename_thread(db3, ws, "s-65-rebuilt", "P65_0", 800L)
+  let _ = update_project_info(home, "P65_0", Some(base_codec::json_str("fresh-65")), None, false, 800.0, Some(pend65))
+  let r65 = match rename_or_merge_project(db3, ev, locks, home, Some(ws), None, ws, "st-1", "rename", "P65_0", "P65_1", true, false, Some("u1\u{0}rename\u{0}ik-65-0"), 810L) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(field(r65, "infoError") == "", "65th-oldest retry clears infoError")
+  let proj_rebuilt = match db3.first("SELECT project FROM threads WHERE id = ?1", [sql_db::int64_to_json(t_rebuilt)]) { Ok(Some(r)) => text_column(r, "project"); _ => "" }
+  debug_assert(proj_rebuilt == "P65_0", "rebuilt P65_0 thread must stay P65_0")
+  let doc65 = match projects_read_strict(home) { Ok(d) => d; Err(e) => panic(e) }
+  debug_assert(match doc65.get("P65_0") { Some(e) => e.text("note") == Some("fresh-65"); None => false }, "65th-oldest pending opId must not be truncated")
+  debug_assert(match doc65.get("P65_65") { Some(e) => e.text("note") == Some("orig-65"); None => false }, "P65_65 must preserve orig-65")
+
+  db3.close()
+}
+
+test "parity(preset-projects): atomic mark_rename_peers_resolved rollback, uncertain drop vs offline merge, peer opId replay, and narrow-window 503" {
+  let dir = scratch("preset-peer")
+  let home = dir + "/agent"
+  debug_assert(station_sys::mkdir_p(home), "mkdir")
+  let db = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s.db; Err(e) => panic(e.message) }
+  let ev = mk_test_member_events(dir, db)
+  let locks = KeyedLocks::new()
+  let ws = "ws-1"
+
+  // 1. Atomic mark_rename_peers_resolved rollback & mid-flight uncertain drop vs offline on merge.
+  let c = match commit_local_project_rename_atomic(db, ws, Some(ws), "merge", "M1", "M2", "M2", None, 100L, 100L, None, None, Some("op-m1"), ["p-drop", "p-off"], false, false) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  let targets = [PeerStationInfo::{ id: "p-drop", name: "Drop", online: true }, PeerStationInfo::{ id: "p-off", name: "Off", online: true }]
+  let outcomes : Array[Option[Result[base_codec::Json, String]]] = [Some(Err("connection closed while peer offline")), Some(Err("peer offline"))]
+  let _ = db.exec("CREATE TRIGGER fail_peer_res BEFORE UPDATE OF pending_peers ON project_rename_events BEGIN SELECT RAISE(ABORT, 'injected peer resolve fail'); END;")
+  let peers_err : Array[base_codec::Json] = []
+  let resolved_err : Array[String] = []
+  let fail_res = settle_rename_peer_results(db, c.seq, "merge", targets, outcomes, peers_err, resolved_err)
+  debug_assert(fail_res.is_err(), "mark_rename_peers_resolved failure must propagate Err")
+  let _ = db.exec("DROP TRIGGER fail_peer_res;")
+  let after_rb = match get_project_rename_event(db, c.seq) { Ok(Some(r)) => r; _ => panic("missing event") }
+  debug_assert(after_rb.pending_peers.length() == 2, "failed mark_rename_peers_resolved must roll back pending_peers")
+
+  let peers_ok : Array[base_codec::Json] = []
+  let resolved_ok : Array[String] = []
+  let _ = match settle_rename_peer_results(db, c.seq, "merge", targets, outcomes, peers_ok, resolved_ok) { Ok(n) => n; Err(e) => panic(e.message) }
+  debug_assert(field(peers_ok[0], "status") == "error", "mid-flight connection closed must be status=error, not offline")
+  debug_assert(field(peers_ok[1], "status") == "offline", "plain offline must be status=offline")
+  let after_ok = match get_project_rename_event(db, c.seq) { Ok(Some(r)) => r; _ => panic("missing event") }
+  debug_assert(after_ok.pending_peers == ["p-drop"], "merge resolves offline peer but keeps mid-flight drop pending")
+
+  // 2. Peer classify_peer_rename dedup returns persisted local_updated=1 on replay (R13 P1-3a).
+  let _ = seed_rename_thread(db, ws, "s-peer-dup", "DupRemA", 200L)
+  let ren_obj = base_codec::json_obj([
+    ("from", base_codec::json_str("DupRemA")), ("to", base_codec::json_str("DupRemB")),
+    ("action", base_codec::json_str("rename")), ("opId", base_codec::json_str("op-dup-1")),
+    ("renamedAt", sql_db::int64_to_json(210L)), ("wallAt", sql_db::int64_to_json(210L)), ("originSeq", sql_db::int64_to_json(1L)),
+  ])
+  let first_p = match classify_peer_rename(db, ev, locks, Some(ws), ws, ren_obj, 210L) { Ok(v) => v; Err(e) => panic(e.message) }
+  let replay_p = match classify_peer_rename(db, ev, locks, Some(ws), ws, ren_obj, 220L) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(match prop(first_p, "updated") { Num(v, _) => v.to_int() == 1; _ => false }, "first peer rename updated=1")
+  debug_assert(match prop(replay_p, "updated") { Num(v, _) => v.to_int() == 1; _ => false }, "peer opId replay must still return persisted local_updated=1")
+
+  // 3. R15 P2-1: Unreadable PROJECTS.jsonl during narrow same-ms window returns 503 without mutating preset_projects.
+  let t503 = 9000L
+  let _ = seed_rename_thread(db, ws, "s-503", "Err503A", t503 - 10L)
+  debug_assert(rename_or_merge_project(db, ev, locks, home, Some(ws), None, ws, "st-1", "rename", "Err503A", "Err503Z", true, false, None, t503).is_ok(), "Err503A->Err503Z ok")
+  debug_assert(rename_or_merge_project(db, ev, locks, home, Some(ws), None, ws, "st-1", "rename", "Err503Z", "Err503B", true, false, None, t503).is_ok(), "Err503Z->Err503B ok")
+  let _ = update_project_info(home, "Err503Z", Some(base_codec::json_str("only-note")), None, false, (t503 + 10L).to_double(), None)
+  let pfile = projects_info_path(home)
+  let _ = station_sys::unlink(pfile)
+  debug_assert(station_sys::mkdir_p(pfile), "make PROJECTS.jsonl unreadable dir")
+  debug_assert(projects_read_strict(home).is_err(), "projects_read_strict must fail on dir")
+  let viewer = host_mesh::Viewer::{ sub: "u-503", email: "lin@example.com", name: "Lin", role: "member", workspace: ws, home: true, device: "d1", lock_base: None, lock_proof: None }
+  let body = "{\"presetProjects\":{\"p503\":{\"project\":\"Err503Z\",\"rev\":1,\"at\":9000}}}"
+  let r_fail = match preset_projects_route(db, ev, home, Some(ws), viewer, "PUT", body) { Some(r) => r; None => panic("expected route") }
+  debug_assert(r_fail.status == 503, "unreadable PROJECTS.jsonl in narrow window must return 503, got " + r_fail.status.to_string() + " body=" + r_fail.body)
+  let stored_503 = db.first("SELECT json FROM preset_projects WHERE workspace = ?1 AND sub = 'u-503'", [base_codec::json_str(ws)])
+  debug_assert(match stored_503 { Ok(None) => true; _ => false }, "503 must not persist or mutate preset_projects")
+  let _ = station_sys::rmdir(pfile)
+  let _ = update_project_info(home, "Err503Z", Some(base_codec::json_str("only-note")), None, false, (t503 + 10L).to_double(), None)
+  let r_ok = match preset_projects_route(db, ev, home, Some(ws), viewer, "PUT", body) { Some(r) => r; None => panic("expected route") }
+  debug_assert(r_ok.status == 200 && r_ok.body.contains("\"Err503Z\""), "retry after restoring PROJECTS.jsonl succeeds and preserves Err503Z: " + r_ok.body)
+
+  db.close()
+}

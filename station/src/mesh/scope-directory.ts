@@ -124,6 +124,8 @@ export class ScopeDirectory {
   #serial: Promise<void> = Promise.resolve();
   #closed = false;
   #authoritative = false;
+  #reconcileRequested = 0;
+  #reconcileCompleted = 0;
   #off: () => void;
   readonly changed: (scope: string) => void;
   readonly failed: (error: unknown) => void;
@@ -132,7 +134,10 @@ export class ScopeDirectory {
     this.#off = endpoint.meshListen?.((scopes) => {
       try { this.#addresses(scopes); }
       catch (error) { this.failed(error); }
-      if (this.#authoritative && scopes.some(({ scope }) => !this.#wanted.has(scope))) void this.reconcile().catch(this.failed);
+      if (this.#authoritative && scopes.some(({ scope }) => !this.#wanted.has(scope))) {
+        this.#reconcileRequested++;
+        void this.reconcile().catch(this.failed);
+      }
     }) ?? (() => {});
   }
   #addresses(scopes: MeshScopeView[]) {
@@ -158,6 +163,7 @@ export class ScopeDirectory {
     this.kept.retain(new Map([...next].map(([scope, r]) => [scope, r.nodes])));
     this.#wanted = next;
     this.#authoritative = true;
+    this.#reconcileRequested++;
     return this.reconcile();
   }
   policy(scope: string): { nodes: string[]; generations: Record<string, number>; relayUrls: string[]; globalRelays: MeshGlobalRelay[] } {
@@ -182,15 +188,12 @@ export class ScopeDirectory {
   take(scope: string, records: Announcement[]): Promise<void> {
     const r = this.#wanted.get(scope);
     if (!r || !Array.isArray(records) || records.length > 256) throw new Error("invalid mesh directory exchange");
-    // Validate the complete batch before keeping any part of it.
-    for (const record of records) {
-      const value = announcementOf(record, scope, r.nodes);
-      if (value.descriptor.binding.generation < (r.generations?.get(value.node) ?? 0)) throw new Error("stale mesh binding generation");
-    }
-    let changed = false;
-    for (const record of records) changed = this.kept.take(record, scope, r.nodes) || changed;
+    // Validate the complete batch before keeping any part of it and persist newer entries in one transaction.
+    const { changed, cacheUpdated } = this.kept.takeManyDetailed(records, scope, r.nodes, r.generations);
     if (changed) this.changed(scope);
-    return this.reconcile();
+    if (changed || cacheUpdated) this.#reconcileRequested++;
+    if (this.#reconcileCompleted < this.#reconcileRequested || !this.#applied.has(scope)) return this.reconcile();
+    return this.#serial.catch(() => {});
   }
   async exchange(scope: string, request: { give?: Announcement[]; want?: string[] }): Promise<{ versions: Record<string, number>; records: Announcement[] }> {
     const r = this.#wanted.get(scope);
@@ -215,6 +218,7 @@ export class ScopeDirectory {
   reconcile(): Promise<void> {
     const run = this.#serial.catch(() => {}).then(async () => {
       if (this.#closed || !this.endpoint.meshConfigure || !this.endpoint.meshRemove) return;
+      const target = this.#reconcileRequested;
       for (const scope of this.#known) if (!this.#wanted.has(scope)) {
         await this.endpoint.meshRemove(scope);
         this.#known.delete(scope); this.#applied.delete(scope);
@@ -237,6 +241,7 @@ export class ScopeDirectory {
         this.#applied.set(scope, word);
         if (!this.#closed && this.#wanted === wanted) this.#addresses([{ scope, descriptor }]);
       }
+      if (!this.#closed && this.#wanted === wanted) this.#reconcileCompleted = Math.max(this.#reconcileCompleted, target);
     });
     this.#serial = run;
     return run;

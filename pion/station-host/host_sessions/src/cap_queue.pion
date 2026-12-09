@@ -1,0 +1,374 @@
+// Per-TurnOwner FIFO queue for sessions paused by per-account `maxConcurrentSessions` caps
+// (1:1 port of `station/src/sessions/hub.ts` `drainCapQueue` + `actor.ts` `session_cap` queueing,
+// notice deduplication, slot-release wakeup, and `retryFailed` / direct-reply jump-the-queue).
+
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_ops"
+import "station_sessions"
+
+struct CapPausedInfo {
+  profile_id : String
+  profile_name : String
+  active : Int
+  cap : Int
+  protection : Bool
+  newest : String
+}
+
+struct CapQueueState {
+  order : Array[String]
+  queued : Map[String, CapPausedInfo]
+  forced : Map[String, Bool]
+}
+
+struct CapQueue {
+  state : Mutex[CapQueueState]
+}
+
+fn CapQueue::new() -> CapQueue {
+  CapQueue::{
+    state: Mutex::new(CapQueueState::{
+      order: [],
+      queued: Map::new(),
+      forced: Map::new(),
+    }),
+  }
+}
+
+fn CapQueue::is_queued(self : CapQueue, key : String) -> Bool {
+  let st = self.state.lock()
+  let yes = st.queued.contains(key)
+  self.state.unlock()
+  yes
+}
+
+fn CapQueue::queued_newest(self : CapQueue, key : String) -> Option[String] {
+  let st = self.state.lock()
+  let out = match st.queued.get(key) { Some(i) => Some(i.newest); None => None }
+  self.state.unlock()
+  out
+}
+
+fn CapQueue::len(self : CapQueue) -> Int {
+  let st = self.state.lock()
+  let n = st.order.length()
+  self.state.unlock()
+  n
+}
+
+fn CapQueue::is_forced(self : CapQueue, key : String) -> Bool {
+  let st = self.state.lock()
+  let yes = st.forced.get(key).unwrap_or(false)
+  self.state.unlock()
+  yes
+}
+
+fn CapQueue::take_forced(self : CapQueue, key : String) -> Bool {
+  let st = self.state.lock()
+  let yes = st.forced.get(key).unwrap_or(false)
+  if yes { let _ = st.forced.remove(key) }
+  self.state.unlock()
+  yes
+}
+
+fn CapQueue::remove(self : CapQueue, key : String) -> Bool {
+  let st = self.state.lock()
+  let existed = st.queued.contains(key)
+  let _ = st.queued.remove(key)
+  let _ = st.forced.remove(key)
+  if existed {
+    let next : Array[String] = []
+    for k in st.order {
+      if k != key { next.push(k) }
+    }
+    st.order.clear()
+    for k in next { st.order.push(k) }
+  }
+  self.state.unlock()
+  existed
+}
+
+/// Manual jump-the-queue (`retryFailed` or direct user reply): removes `key` from the FIFO queue
+/// and marks it to bypass the concurrency cap once on its next start.
+fn CapQueue::force_jump(self : CapQueue, key : String) -> Unit {
+  let st = self.state.lock()
+  let _ = st.queued.remove(key)
+  let next : Array[String] = []
+  for k in st.order {
+    if k != key { next.push(k) }
+  }
+  st.order.clear()
+  for k in next { st.order.push(k) }
+  st.forced.set(key, true)
+  self.state.unlock()
+}
+
+/// Formats the localized `accountCapPaused` / `accountCapProtectionPaused` notice text and code.
+fn cap_paused_notice_payload(words : host_upkeep::Words, info : CapPausedInfo) -> (String, base_codec::Json) {
+  let key = if info.protection { "station.notice.accountCapProtectionPaused" } else { "station.notice.accountCapPaused" }
+  let text = words.tr(key, [
+    ("profile", info.profile_name),
+    ("active", info.active.to_string()),
+    ("cap", info.cap.to_string()),
+  ])
+  let code = station_ops::notice_code(key, args=[
+    ("profile", base_codec::json_str(info.profile_name)),
+    ("active", base_codec::json_int(info.active)),
+    ("cap", base_codec::json_int(info.cap)),
+  ])
+  (text, code)
+}
+
+/// Enqueues `key` in FIFO order and records ONE `other: session_cap` failed turn + bound station
+/// notice in SQLite. Repeated kicks or additional notices while already queued return `false` and
+/// emit zero duplicate notices (`station/test/new-account-cap.test.ts:171-196,355-392`).
+fn CapQueue::enqueue_and_notice(
+  self : CapQueue,
+  db : sql_db::Db,
+  words : host_upkeep::Words,
+  key : String,
+  thread : Int64,
+  turn_id : String,
+  now_ms : Int64,
+  info : CapPausedInfo,
+) -> Result[Bool, String] {
+  {
+    let st = self.state.lock()
+    if st.queued.contains(key) {
+      self.state.unlock()
+      return Ok(false)
+    }
+    st.order.push(key)
+    st.queued.set(key, info)
+    self.state.unlock()
+  }
+  let (text, code) = cap_paused_notice_payload(words, info)
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO turns(id, session_key, thread, kind, outcome, detail, started_at, ended_at) VALUES(?1, ?2, ?3, 'input', 'failed', 'other: session_cap', ?4, ?4)",
+      [base_codec::json_str(turn_id), base_codec::json_str(key), sql_db::int64_to_json(thread), sql_db::int64_to_json(now_ms)],
+    )?
+    let msg = station_store::NewMessage::{
+      thread: thread, ts: None, author_kind: "station", author: "station",
+      agent_identity: None, text: Some(text), attachments: None, quotes: None,
+      declared: None, client: None, card: None, options: None, proposal: None, at: now_ms,
+    }
+    let (next_n, _) = station_store::insert_message_in_tx(t, msg, notice=Some(station_store::EntryNotice::coded(code)))?
+    let ts = station_store::format_message_ts(now_ms, next_n)
+    let _ = t.run(
+      "UPDATE turns SET about_thread=?1, about_n=?2, about_ts=?3 WHERE id=?4",
+      [sql_db::int64_to_json(thread), sql_db::int64_to_json(next_n), base_codec::json_str(ts), base_codec::json_str(turn_id)],
+    )?
+    Ok(())
+  })
+  match res {
+    Ok(_) => Ok(true)
+    Err(e) => {
+      let _ = self.remove(key)
+      Err(e.message)
+    }
+  }
+}
+
+/// Checks SQLite to see if `key`'s latest turn is still `outcome='failed' AND detail='other: session_cap'`.
+fn is_session_cap_paused_in_db(db : sql_db::Db, key : String) -> Bool {
+  match db.first("SELECT outcome, detail FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => station_sessions::is_cap_paused(optional(text_column(r, "outcome")), optional(text_column(r, "detail")))
+    _ => false
+  }
+}
+
+/// Returns the latest undelivered direct PERSON message timestamp for `key` (`""` if none).
+/// System notices (`notices_upto` / `author_kind='station'`) and agent letters never advance this,
+/// so a second notice or letter while queued never jumps the cap queue (`new-account-cap.test.ts:355`).
+fn cap_latest_person_msg(db : sql_db::Db, key : String) -> String {
+  match db.first(
+    "SELECT e.ts FROM deliveries d JOIN entries e ON e.thread=d.thread AND e.n=d.n WHERE d.session=?1 AND d.delivered_at IS NULL AND e.kind='message' AND e.author_kind='person' ORDER BY d.rowid DESC LIMIT 1",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(Some(r)) => text_column(r, "ts")
+    _ => ""
+  }
+}
+
+/// Aggregates concurrency cap, active count (local + remote across all profiles sharing `accountKey`),
+/// and `newAccountProtection` for `prof_id` — aligning with Node `accountMaxSessions` + `activeMap`.
+fn cap_account_state(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  cfg : base_codec::Json,
+  prof_id : String,
+  exclude_key : String,
+) -> Option[(station_drivers::Profile, String, Option[Int], Int, Bool, String)] {
+  let ps = match prop(cfg, "profiles") { Arr(xs) => xs; _ => return None }
+  let mut target_prof : Option[station_drivers::Profile] = None
+  let mut target_name = prof_id
+  for p in ps {
+    if field(p, "id") == prof_id {
+      let rt = field(p, "runtime")
+      match parse_profile_config(cfg, owner.data, prof_id, rt) {
+        Ok(pr) => {
+          target_prof = Some(pr)
+          if field(p, "name") != "" { target_name = field(p, "name") }
+        }
+        Err(_) => return None
+      }
+      break
+    }
+  }
+  let prof = match target_prof { Some(p) => p; None => return None }
+  let target_acc = resolve_account_key(db, prof)
+  let mut min_cap : Option[Int] = None
+  let mut active_total = 0
+  let mut protection = false
+  for p in ps {
+    let pid = field(p, "id")
+    if pid == "" { continue }
+    let rt = field(p, "runtime")
+    let pr = match parse_profile_config(cfg, owner.data, pid, rt) { Ok(v) => v; Err(_) => continue }
+    if resolve_account_key(db, pr) != target_acc { continue }
+    let local_cap = match prop(p, "maxConcurrentSessions") { Num(n, _) if n.to_int() > 0 => Some(n.to_int()); _ => None }
+    let rem_cap = match w_opt { Some(w) => owner.borrow.remote_cap(w, owner.data, pid); None => None }
+    for c_opt in [local_cap, rem_cap] {
+      match c_opt {
+        Some(c) if c > 0 => {
+          min_cap = match min_cap { Some(m) if m < c => Some(m); _ => Some(c) }
+        }
+        _ => ()
+      }
+    }
+    if prop(p, "newAccountProtection") is Bool(true) { protection = true }
+    for k in owner.active.keys() {
+      if k != exclude_key && owner.active[k].profile == pid { active_total += 1 }
+    }
+    match w_opt {
+      Some(w) => active_total += owner.borrow.remote_active(w, owner.data, pid)
+      None => ()
+    }
+  }
+  Some((prof, target_name, min_cap, active_total, protection, target_acc))
+}
+
+fn cap_words_from_cfg(cfg : base_codec::Json) -> host_upkeep::Words {
+  host_upkeep::Words::{ lang: station_ops::lang_of(optional(field(cfg, "language"))), product: station_ops::stillfail_product() }
+}
+
+fn cap_any_configured(w_opt : Option[World], owner : TurnOwner, cfg : base_codec::Json) -> Bool {
+  let ps = match prop(cfg, "profiles") { Arr(xs) => xs; _ => return false }
+  for p in ps {
+    match prop(p, "maxConcurrentSessions") { Num(n, _) if n.to_int() > 0 => return true; _ => () }
+    let pid = field(p, "id")
+    if pid != "" {
+      match w_opt {
+        Some(w) if owner.borrow.remote_cap(w, owner.data, pid).is_some() => return true
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+/// Top-level production concurrency-cap check called from `preturn_prepare_turn` (`pending_turns.pion`).
+/// Enforces account-level `maxConcurrentSessions` (local + remote across all profiles sharing `accountKey`),
+/// spills to uncapped non-billed backups when unpinned, never spills to billed-per-use, enqueues into
+/// `owner.failover.cap_queue` with a deduplicated notice, and honors manual jump-the-queue
+/// (`retryFailed` or a new direct person message, never system notices or agent letters).
+fn cap_check_and_enqueue(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  cfg : base_codec::Json,
+  home : Option[String],
+  row : Map[String, base_codec::Json],
+  key : String,
+  rt : String,
+  prof_id : String,
+  pinned : Bool,
+  now_ms : Int64,
+) -> Option[String] {
+  if !cap_any_configured(w_opt, owner, cfg) {
+    let _ = owner.failover.cap_queue.remove(key)
+    return Some(prof_id)
+  }
+  let person_ts = cap_latest_person_msg(db, key)
+  match owner.failover.cap_queue.queued_newest(key) {
+    Some(prev) if person_ts != "" && person_ts != prev => owner.failover.cap_queue.force_jump(key)
+    _ => ()
+  }
+  if owner.failover.cap_queue.take_forced(key) { return Some(prof_id) }
+  let (prof, prof_name, cap_opt, active, protection, _acc_key) = match cap_account_state(w_opt, db, owner, cfg, prof_id, key) {
+    Some(v) => v
+    None => { let _ = owner.failover.cap_queue.remove(key); return Some(prof_id) }
+  }
+  let cap = match cap_opt { Some(c) if c > 0 => c; _ => { let _ = owner.failover.cap_queue.remove(key); return Some(prof_id) } }
+  if station_drivers::billed_per_use(prof) { let _ = owner.failover.cap_queue.remove(key); return Some(prof_id) }
+  if !station_drivers::is_session_capped(prof, Some(cap), active) {
+    let _ = owner.failover.cap_queue.remove(key)
+    return Some(prof_id)
+  }
+  // Overflow to an uncapped non-billed profile when unpinned (never spilling to billed-per-use).
+  if !pinned {
+    let listed = parse_session_profiles(row)
+    match select_profile_with_config(w_opt, db, owner, cfg, home, now_ms, rt, optional(text_column(row, "model")), optional(text_column(row, "ws")), listed, [prof_id], false) {
+      Ok(next_p) if next_p.id != prof_id && !station_drivers::billed_per_use(next_p) => {
+        let next_ok = match cap_account_state(w_opt, db, owner, cfg, next_p.id, key) {
+          Some((np, _, nc, nact, _, _)) => !station_drivers::is_session_capped(np, nc, nact)
+          None => true
+        }
+        if next_ok {
+          let _ = owner.failover.cap_queue.remove(key)
+          let _ = db.run("UPDATE sessions SET profile=?1,runtime_session_id=NULL WHERE key=?2 AND profile=?3 AND profile_pinned=0 AND archived_at IS NULL", [base_codec::json_str(next_p.id), base_codec::json_str(key), base_codec::json_str(prof_id)])
+          row.set("profile", base_codec::json_str(next_p.id))
+          row.set("runtime_session_id", base_codec::json_null())
+          return Some(next_p.id)
+        }
+      }
+      _ => ()
+    }
+  }
+  let thread_id = match db.first("SELECT thread FROM thread_sessions WHERE session=?1 ORDER BY joined_at ASC LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => int_column(r, "thread")
+    _ => 0L
+  }
+  if thread_id > 0L {
+    let info = CapPausedInfo::{ profile_id: prof_id, profile_name: prof_name, active: active, cap: cap, protection: protection, newest: person_ts }
+    let _ = owner.failover.cap_queue.enqueue_and_notice(db, cap_words_from_cfg(cfg), key, thread_id, "cap:" + key + ":" + now_ms.to_string(), now_ms, info)
+  }
+  None
+}
+
+/// Top-level production FIFO ordering called at the start of `deliver_pending_with` (`pending_turns.pion`).
+/// Prioritizes FIFO-queued sessions ahead of newcomers without popping them prematurely (so downstream
+/// guards that skip a batch preserve its exact FIFO position); stale non-cap-paused entries are pruned.
+fn cap_order_batches(db : sql_db::Db, owner : TurnOwner, batches : Array[InputBatch]) -> Array[InputBatch] {
+  if owner.failover.cap_queue.len() == 0 { return batches }
+  let order : Array[String] = []
+  {
+    let st = owner.failover.cap_queue.state.lock()
+    for k in st.order { order.push(k) }
+    owner.failover.cap_queue.state.unlock()
+  }
+  let out : Array[InputBatch] = []
+  let added : Map[String, Bool] = Map::new()
+  for qk in order {
+    if !is_session_cap_paused_in_db(db, qk) {
+      let _ = owner.failover.cap_queue.remove(qk)
+      continue
+    }
+    for b in batches {
+      if text_column(b.session, "key") == qk {
+        out.push(b)
+        added.set(qk, true)
+        break
+      }
+    }
+  }
+  for b in batches {
+    if !added.contains(text_column(b.session, "key")) { out.push(b) }
+  }
+  out
+}

@@ -79,6 +79,7 @@ async function station() {
     put(join(t(rt), `${key}1.jsonl`), [
       line({ type: "user", time: 1_700_000_000_000, text: `deploy ${rt}` }),
       line({ type: "tool", time: 1_700_000_000_001, name: "mcp", id: "m1", args: { providerIdentifier: "srv", toolName: "deploy", args: { q: 1 } }, result: "{\"value\":{\"stdout\":\"deploy stdout\",\"stderr\":\"\"}}", status: "ok" }),
+      line({ type: "tool", time: 1_700_000_000_002, name: "MCP Tool chat_post", id: "m2", args: { Arguments: { to: "oc_g/om_1", text: "deploy feishu" }, ServerName: "stillfail", ToolName: "chat_post" }, result: "Posted to oc_g/om_1.", status: "completed" }),
       line({ type: "tool", name: "shell", args: { cmd: "deploy" }, result: { content: [{ text: { text: "deploy mcp text" } }, { text: "deploy plain" }] }, status: "error" }),
     ].join(""));
   }

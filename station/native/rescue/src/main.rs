@@ -16,6 +16,7 @@ mod lifecycle;
 mod mesh;
 mod ops;
 mod proto;
+mod spawn_gate;
 mod trust;
 mod winlog;
 
@@ -164,7 +165,7 @@ fn main() {
                 });
                 eprintln!("stillfail-rescue: {summary}; exec {}", restored_bin.display());
                 // Release single-instance lock before replacing/restarting into restored binary.
-                drop(lock_file);
+                identity::release_lock(lock_file);
                 relaunch_binary(&restored_bin, &args);
             }
             let (secret_key, rescue_id) = match identity::load_or_create_identity(&data) {
@@ -205,12 +206,20 @@ fn main() {
                 } else {
                     None
                 };
+                let dscp = match mesh::parse_dscp_env(std::env::var_os("STILLFAIL_MESH_DSCP").as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("stillfail-rescue: invalid STILLFAIL_MESH_DSCP: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 let (endpoint, relay_state) = match mesh::bind_endpoint(
                     mesh::MeshConfig {
                         secret_key,
                         bind_addr,
                         disable_relays: test_no_relays,
                         relay_token: identity::read_relay_token(&data),
+                        dscp,
                     },
                     &trust,
                 )
@@ -269,10 +278,10 @@ fn main() {
             if final_mode == mesh::ShutdownMode::ExecUpgrade {
                 let target_bin = lifecycle::current_bin_path(&data_for_relaunch);
                 eprintln!("stillfail-rescue: self-exec upgraded binary {}", target_bin.display());
-                drop(lock_file);
+                identity::release_lock(lock_file);
                 relaunch_binary(&target_bin, &args);
             }
-            drop(lock_file);
+            identity::release_lock(lock_file);
             let exit_code = exit_code_for_shutdown(final_mode);
             if exit_code != 0 {
                 eprintln!(
@@ -389,6 +398,7 @@ mod tests {
                 bind_addr: Some("127.0.0.1:0".parse().unwrap()),
                 disable_relays: true,
                 relay_token: None,
+                dscp: None,
             },
             &trust,
         )
@@ -417,6 +427,7 @@ mod tests {
                 bind_addr: Some("127.0.0.1:0".parse().unwrap()),
                 disable_relays: true,
                 relay_token: None,
+                dscp: None,
             },
             &trust,
         )

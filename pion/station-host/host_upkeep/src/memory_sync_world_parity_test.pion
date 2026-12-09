@@ -1,0 +1,709 @@
+import "base_codec"
+import "crypto"
+import "host_native"
+import "host_shim"
+import "memory"
+import "station_sys"
+
+// Wave 2 Memory multi-station sync parity tests driving REAL production `Memory`
+// (`Memory::look`, `Memory::placed`, `Memory::answer`, `Memory::take`, `Memory::apart`,
+// `Memory::mend`, `Memory::bring_on`, `Memory::heard_on`, `Memory::step_on`, `Memory::put_next_on`)
+// backed by real `memory::answer` (`pion/station/packages/memory`) and real `mesh/cloud.json`.
+// Covers:
+// 1. memory-sync.test.ts (convergence, offline merge, edit vs delete, apart skills, 0600 private files, 0600 MEMORY.md -> 0644, old peer before(), 3-station order invariance, IPC skip cache)
+// 2. memory-sync-history.test.ts (delete->recreate, undo->not overwritten, 12-skill backup restore + restart persistence)
+// 3. memory-sync-upgrade.test.ts (0.1.9133 duplicate aside mend + 0.1.9162 owner-only file restore)
+// 4. memory-home-switch.test.ts (joined workspace takeover preserving both workspaces + re-enroll aside isolation)
+// 5. memory-sync-random.test.ts (deterministic seeded random 2..5 station worlds with offline toggles -> convergence, zero line loss, unique apart skills, zero .conflict-, private files intact)
+
+struct MwStation {
+  id : String
+  name : String
+  data : String
+  home : String
+  mut mem : Memory
+  mut levels : Levels
+  mut up : Bool
+  mut old_peer : Bool
+  mut decide_calls : Int
+  mut asides_calls : Int
+}
+
+struct MemWorld {
+  parent : String
+  root : String
+  host : memory::MemoryHost
+  owns_shell : Bool
+  stations : Map[String, MwStation]
+  order : Array[String]
+}
+
+fn mw_repeat(s : String, n : Int) -> String {
+  let parts : Array[String] = []
+  for _i in 0..<n { parts.push(s) }
+  parts.join("")
+}
+
+fn mw_write_cloud(
+  data : String,
+  id : String,
+  name : String,
+  home_ws : String,
+  home_peers : Array[(String, String)],
+  joined : Array[(String, Array[(String, String)])],
+) -> Unit {
+  let mk_peers = fn(ps : Array[(String, String)]) -> base_codec::Json {
+    let arr : Array[base_codec::Json] = []
+    for p in ps {
+      arr.push(base_codec::json_obj([("id", base_codec::json_str(p.0)), ("name", base_codec::json_str(p.1))]))
+    }
+    base_codec::json_arr(arr)
+  }
+  let jarr : Array[base_codec::Json] = []
+  for j in joined {
+    jarr.push(base_codec::json_obj([
+      ("workspace", base_codec::json_str(j.0)),
+      ("workspace_name", base_codec::json_str(j.0)),
+      ("name", base_codec::json_str(name)),
+      ("peers", mk_peers(j.1)),
+      ("revocations", base_codec::json_arr([])),
+    ]))
+  }
+  let obj = base_codec::json_obj([
+    ("origin", base_codec::json_str("http://127.0.0.1:1")),
+    ("station", base_codec::json_str(id)),
+    ("name", base_codec::json_str(name)),
+    ("workspace", base_codec::json_str(home_ws)),
+    ("workspace_name", base_codec::json_str(home_ws)),
+    ("peers", mk_peers(home_peers)),
+    ("revocations", base_codec::json_arr([])),
+    ("joined", base_codec::json_arr(jarr)),
+  ])
+  let _ = station_sys::mkdir_p(data + "/mesh")
+  debug_assert(station_sys::write_file_mode(data + "/mesh/cloud.json", base_codec::json_stringify(obj).to_bytes(), mode=420), "write cloud.json")
+}
+
+fn mw_make_mem(host : memory::MemoryHost, data : String, st_ref : Array[MwStation]) -> Memory {
+  let prog = MemoryProgram::new("/nonexistent", data + "/share/memory")
+  Memory::{
+    data: data,
+    program: prog,
+    ask_program: fn(op : String, args : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+      if st_ref.length() > 0 {
+        if op == "decide" { st_ref[0].decide_calls = st_ref[0].decide_calls + 1 }
+        if op == "asides" { st_ref[0].asides_calls = st_ref[0].asides_calls + 1 }
+      }
+      let fields : Array[(String, base_codec::Json)] = [("id", base_codec::json_int(1)), ("op", base_codec::json_str(op))]
+      for kv in args { fields.push(kv) }
+      memory::answer(host, base_codec::json_obj(fields), "/")
+    },
+    kept: Map::new(),
+    mended_clean: Map::new(),
+    dirty: Map::new(),
+    projects_changed: [],
+  }
+}
+
+fn mw_new_levels() -> Levels {
+  Levels::{ runs: Map::new(), going: Map::new(), level_at: Map::new(), retries: Map::new(), settle: Map::new(), next: 0L }
+}
+
+fn mw_tmp_dir(tag : String) -> (String, String) {
+  if station_sys::os_name() == "linux" {
+    match mem_stat("/dev/shm") {
+      Some(st) if st.kind == "dir" => {
+        let dir = "/dev/shm/stillfail-mw-" + tag + "-" + station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+        if station_sys::mkdir_p(dir) {
+          return ("/dev/shm", dir)
+        }
+      }
+      _ => ()
+    }
+  }
+  cp3_tmp_dir(tag)
+}
+
+fn MemWorld::open(prefix : String) -> MemWorld {
+  let (parent, root) = mw_tmp_dir(prefix)
+  debug_assert(host_native::acquire_shell(root), "acquire_shell for MemWorld")
+  MemWorld::{ parent: parent, root: root, host: memory::MemoryHost::new(), owns_shell: true, stations: Map::new(), order: [] }
+}
+
+fn MemWorld::open_shared(prefix : String) -> MemWorld {
+  let (parent, root) = mw_tmp_dir(prefix)
+  MemWorld::{ parent: parent, root: root, host: memory::MemoryHost::new(), owns_shell: false, stations: Map::new(), order: [] }
+}
+
+fn MemWorld::add(
+  self : MemWorld,
+  id : String,
+  name : String,
+  home_ws : String,
+  home_peers : Array[(String, String)],
+  joined : Array[(String, Array[(String, String)])] = [],
+) -> MwStation {
+  let data = self.root + "/" + name
+  let home = data + "/agent"
+  debug_assert(station_sys::mkdir_p(home + "/skills"), "mkdir agent/skills")
+  mw_write_cloud(data, id, name, home_ws, home_peers, joined)
+  let box : Array[MwStation] = []
+  let mem = mw_make_mem(self.host, data, box)
+  let st = MwStation::{ id: id, name: name, data: data, home: home, mem: mem, levels: mw_new_levels(), up: true, old_peer: false, decide_calls: 0, asides_calls: 0 }
+  box.push(st)
+  self.stations.set(id, st)
+  self.order.push(id)
+  st
+}
+
+fn MemWorld::restart(self : MemWorld, id : String) -> Unit {
+  match self.stations.get(id) {
+    Some(st) => {
+      let box : Array[MwStation] = [st]
+      st.mem = mw_make_mem(self.host, st.data, box)
+      st.levels = mw_new_levels()
+    }
+    None => panic("unknown station for restart")
+  }
+}
+
+fn MemWorld::close(self : MemWorld) -> Unit {
+  if self.owns_shell { host_native::release_shell() }
+  let _ = remove_tree_under_root(self.parent, self.root)
+}
+
+// Drives one station's real production `Memory::look` + `Memory::bring_on` -> `Memory::heard_on` -> `Memory::step_on` -> `Memory::answer` loop across all its workspaces and peers.
+fn MemWorld::level_one(self : MemWorld, id : String) -> Unit {
+  let src = match self.stations.get(id) { Some(s) => s; None => panic("unknown station") }
+  if !src.up { return }
+  let store = src.mem.store()
+  let ms = store.full_memberships(host_shim::wall_ms().to_double() / 1000.0)
+  for m in ms {
+    let ws = m.workspace
+    match src.mem.look(ws) {
+      Ok(_) => ()
+      Err(e) => panic("look failed on " + src.name + " ws=" + ws + ": " + e)
+    }
+    let peers : Array[String] = []
+    for p in m.peers {
+      match base_codec::json_get(p, "id") {
+        Some(Str(pid)) if memory_hex64(pid) && pid != src.id => peers.push(pid)
+        _ => ()
+      }
+    }
+    for peer_id in peers {
+      let key = ws + "|" + peer_id
+      let _ = src.levels.retries.remove(key)
+      let queue : Array[(String, String, Int64, base_codec::Json)] = []
+      let send_req = fn(rws : String, rpeer : String, tok : Int64, req : base_codec::Json) -> Unit {
+        queue.push((rws, rpeer, tok, req))
+      }
+      src.mem.bring_on(src.levels, peer_id, ws, send_req)
+      let mut idx = 0
+      while idx < queue.length() {
+        let (rws, rpeer, tok, req) = queue[idx]
+        idx = idx + 1
+        let reply : Result[base_codec::Json, String] = match self.stations.get(rpeer) {
+          None => Err("peer unavailable")
+          Some(dst) if !dst.up => Err("peer unavailable")
+          Some(dst) if dst.old_peer => Err("unsupported peer method")
+          Some(dst) => {
+            let method = match base_codec::json_get(req, "method") { Some(Str(mm)) => mm; _ => "" }
+            dst.mem.answer(rws, method, req)
+          }
+        }
+        src.mem.heard_on(src.levels, tok, reply, false, send_req, fn() -> Unit { () })
+      }
+    }
+  }
+}
+
+fn MemWorld::level(self : MemWorld, ids : Array[String]) -> Unit {
+  for id in ids { self.level_one(id) }
+}
+
+fn mw_put(dir : String, rel : String, text : String, mode : Int = 420) -> Unit {
+  let full = dir + "/" + rel
+  let _ = station_sys::mkdir_p(dirname_of(full))
+  debug_assert(station_sys::write_file_mode(full, text.to_bytes(), mode=mode), "write " + full)
+  let _ = station_sys::chmod(full, mode)
+}
+
+fn mw_read(dir : String, rel : String) -> Option[String] {
+  match station_sys::read_file_strict(dir + "/" + rel) {
+    Ok(b) => Some(b.to_string())
+    Err(_) => None
+  }
+}
+
+fn mw_collect_shared(home : String) -> Array[(String, String)] {
+  let by_path : Map[String, String] = Map::new()
+  match mw_read(home, "MEMORY.md") {
+    Some(t) => by_path.set("MEMORY.md", t)
+    None => ()
+  }
+  let stack : Array[String] = ["skills"]
+  while stack.length() > 0 {
+    let rel = match stack.pop() { Some(x) => x; None => break }
+    let names = match station_sys::read_dir(home + "/" + rel) { Some(n) => n; None => continue }
+    names.sort()
+    for n in names {
+      let sub = rel + "/" + n
+      match mem_stat(home + "/" + sub) {
+        Some(st) if st.kind == "dir" => stack.push(sub)
+        Some(st) if st.kind == "file" && !private_mode(st.mode) => {
+          match mw_read(home, sub) { Some(t) => by_path.set(sub, t); None => () }
+        }
+        _ => ()
+      }
+    }
+  }
+  let keys = by_path.keys()
+  keys.sort()
+  let out : Array[(String, String)] = []
+  for k in keys {
+    match by_path.get(k) { Some(v) => out.push((k, v)); None => () }
+  }
+  out
+}
+
+fn mw_skills_in(dir : String) -> Array[String] {
+  let out : Array[String] = []
+  match station_sys::read_dir(dir + "/skills") {
+    Some(ns) => {
+      for n in ns {
+        if !n.starts_with("stillfail-") { out.push(n) }
+      }
+    }
+    None => ()
+  }
+  out.sort()
+  out
+}
+
+fn mw_body(text : String) -> String {
+  if !text.starts_with("---\n") { return text }
+  let rest = text.slice(4, text.length())
+  let lines = rest.split("\n")
+  let mut end_idx = -1
+  for i in 0..<lines.length() {
+    if lines[i] == "---" { end_idx = i; break }
+  }
+  if end_idx < 0 { return text }
+  let tail : Array[String] = []
+  for i in (end_idx + 1)..<lines.length() { tail.push(lines[i]) }
+  tail.join("\n")
+}
+
+fn mw_unmark(line : String) -> String {
+  // Strips `[station] ` tag after optional bullet prefix (`- `, `* `, etc.)
+  let mut prefix = ""
+  let mut rest = line
+  if rest.starts_with("- ") {
+    prefix = "- "
+    rest = rest.slice(2, rest.length())
+  }
+  if rest.starts_with("[") {
+    let mut close = -1
+    for i in 1..<rest.length() {
+      if rest.code_unit_at(i) == 93 { close = i; break }
+    }
+    if close > 0 && close + 1 < rest.length() && rest.code_unit_at(close + 1) == 32 {
+      return prefix + rest.slice(close + 2, rest.length())
+    }
+  }
+  line
+}
+
+test "wave2 memory-sync: multi-station convergence, offline merge, apart skills, 0600 rules, old peer skip, and IPC cache" {
+  let a_id = mp_hex("a", 64)
+  let b_id = mp_hex("b", 64)
+  let c_id = mp_hex("c", 64)
+  let peers = [(a_id, "station-a"), (b_id, "station-b"), (c_id, "station-c")]
+  let w = MemWorld::open("mw-sync")
+  let a = w.add(a_id, "station-a", "w", peers)
+  let b = w.add(b_id, "station-b", "w", peers)
+  let c = w.add(c_id, "station-c", "w", peers)
+
+  // 1. Pre-existing memories converge: shared line once, unique lines preserved, 0600 MEMORY.md promoted to 0644,
+  //    private 0600 key beside skill & builtin skill stay local, unrelated same-name skills kept apart.
+  mw_put(a.home, "MEMORY.md", "# Team\n- shared\n- only-a\n", mode=384) // 0600 MEMORY.md must still sync & become 0644!
+  mw_put(b.home, "MEMORY.md", "# Team\n- shared\n- only-b\n")
+  mw_put(a.home, "skills/stillfail-chats/SKILL.md", "---\nname: stillfail-chats\n---\nbuiltin\n")
+  mw_put(a.home, "skills/deploy/SKILL.md", "---\nname: deploy\ndescription: A deploy\n---\n" + mw_repeat("- deploy step A\n", 12))
+  mw_put(a.home, "skills/deploy/secret.key", "top-secret\n", mode=384)
+  mw_put(b.home, "skills/deploy/SKILL.md", "---\nname: deploy\ndescription: B local\n---\nonly b local\n")
+  mw_put(b.home, "skills/deploy/local.key", "b-secret\n", mode=384)
+
+  w.level([a_id, b_id, c_id, a_id, b_id, c_id])
+
+  let ma = mw_read(a.home, "MEMORY.md").unwrap_or("")
+  let mb = mw_read(b.home, "MEMORY.md").unwrap_or("")
+  let mc = mw_read(c.home, "MEMORY.md").unwrap_or("")
+  debug_assert(ma == mb && mb == mc, "all 3 stations converge to identical MEMORY.md")
+  debug_assert(ma.contains("- shared") && ma.contains("only-a") && ma.contains("only-b"), "no line lost in MEMORY.md")
+  match mem_stat(b.home + "/MEMORY.md") {
+    Some(st) => debug_assert(!private_mode(st.mode), "MEMORY.md written readable 0644 on peer")
+    None => panic("missing MEMORY.md on B")
+  }
+  debug_assert(mw_read(b.home, "skills/stillfail-chats/SKILL.md").is_none(), "builtin skill stays local")
+  debug_assert(mw_read(b.home, "skills/deploy/secret.key").is_none(), "0600 secret.key stays on A")
+  debug_assert(mw_read(a.home, "skills/deploy/local.key").is_none(), "0600 local.key stays on B")
+  // B's smaller unrelated deploy skill moved aside as deploy-station-b and its private local.key copied beside it.
+  debug_assert(mw_read(a.home, "skills/deploy-station-b/SKILL.md").is_some(), "smaller unrelated skill moved aside")
+  debug_assert(mw_read(b.home, "skills/deploy-station-b/local.key") == Some("b-secret\n"), "private file copied beside apart skill")
+
+  // 2. Offline concurrent edits to MEMORY.md merge keeping both lines; edit beside delete keeps the edit.
+  c.up = false
+  mw_put(a.home, "MEMORY.md", ma + "- offline-a\n")
+  mw_put(b.home, "MEMORY.md", mb + "- offline-b\n")
+  w.level([a_id, b_id, a_id])
+  c.up = true
+  w.level([c_id, a_id, b_id])
+  let merged_c = mw_read(c.home, "MEMORY.md").unwrap_or("")
+  debug_assert(merged_c.contains("- offline-a") && merged_c.contains("- offline-b"), "offline concurrent edits preserved")
+
+  // 3. Steady-state repeat sync skips decide IPC; clean skills (no aside skills) skip repeat asides IPC via mended_clean.
+  let dec_before = a.decide_calls
+  w.level([a_id, b_id, c_id])
+  debug_assert(a.decide_calls == dec_before, "steady state skips decide IPC")
+  let _ = remove_tree_under_root(w.parent, a.home + "/skills/deploy-station-b")
+  w.level([a_id, b_id, c_id])
+  let asd_clean_before = a.asides_calls
+  w.level([a_id, b_id, c_id])
+  debug_assert(a.asides_calls == asd_clean_before, "clean skills skip repeat asides IPC")
+
+  // 4. Old peer returning `unsupported peer method` is passed over without retry loop.
+  c.old_peer = true
+  mw_put(a.home, "MEMORY.md", merged_c + "- after-old\n")
+  w.level([a_id])
+  debug_assert(a.levels.retries.get("w|" + c_id).is_none(), "old peer passed over with no retry armed")
+
+  w.close()
+}
+
+test "wave2 memory-sync-history: delete->recreate, undo, and 12-skill backup restore + restart persistence" {
+  let a_id = mp_hex("a", 64)
+  let b_id = mp_hex("b", 64)
+  let c_id = mp_hex("c", 64)
+  let peers = [(a_id, "station-a"), (b_id, "station-b"), (c_id, "station-c")]
+  let w = MemWorld::open("mw-hist")
+  let a = w.add(a_id, "station-a", "w", peers)
+  let b = w.add(b_id, "station-b", "w", peers)
+  let c = w.add(c_id, "station-c", "w", peers)
+  let skill = "skills/notes/SKILL.md"
+  let text = "---\nname: notes\ndescription: notes\n---\n\nkeep notes\n"
+
+  // 1. Delete then recreate with identical content while C is offline: old deletion must not re-delete.
+  mw_put(a.home, skill, text)
+  w.level([a_id, b_id, c_id])
+  debug_assert(mw_read(c.home, skill) == Some(text), "C got notes skill")
+  let _ = remove_tree_under_root(w.parent, b.home + "/skills/notes")
+  w.level([b_id, a_id, c_id])
+  debug_assert(mw_read(a.home, skill).is_none() && mw_read(c.home, skill).is_none(), "deletion reached A and C")
+
+  c.up = false
+  mw_put(a.home, skill, text)
+  w.level([a_id, b_id])
+  debug_assert(mw_read(b.home, skill) == Some(text), "recreated skill reached B")
+  c.up = true
+  w.level([c_id, a_id, b_id, c_id, b_id, a_id])
+  debug_assert(mw_read(a.home, skill) == Some(text) && mw_read(b.home, skill) == Some(text) && mw_read(c.home, skill) == Some(text), "recreated skill survives old deletion in every order")
+
+  // 2. Edit undone back to previous version while C is offline: undone version stays everywhere.
+  mw_put(a.home, "MEMORY.md", "- one\n")
+  w.level([a_id, b_id, c_id])
+  mw_put(a.home, "MEMORY.md", "- two\n")
+  w.level([a_id, b_id, c_id])
+  c.up = false
+  mw_put(a.home, "MEMORY.md", "- one\n")
+  w.level([a_id, b_id])
+  c.up = true
+  w.level([c_id, a_id, b_id, c_id, b_id, a_id])
+  debug_assert(mw_read(a.home, "MEMORY.md") == Some("- one\n") && mw_read(c.home, "MEMORY.md") == Some("- one\n"), "undo not overwritten by C")
+
+  // 3. 12 skills deleted everywhere, restored from backup on C, reach A/B/C and survive restart.
+  for i in 0..<12 {
+    let n = "skill-" + i.to_string()
+    mw_put(a.home, "skills/" + n + "/SKILL.md", "---\nname: " + n + "\n---\n\n" + n + " body\n")
+  }
+  w.level([a_id, b_id, c_id])
+  for i in 0..<12 {
+    let _ = remove_tree_under_root(w.parent, b.home + "/skills/skill-" + i.to_string())
+  }
+  w.level([b_id, a_id, c_id])
+  debug_assert(mw_read(c.home, "skills/skill-0/SKILL.md").is_none(), "deleted everywhere")
+  for i in 0..<12 {
+    let n = "skill-" + i.to_string()
+    mw_put(c.home, "skills/" + n + "/SKILL.md", "---\nname: " + n + "\n---\n\n" + n + " body\n")
+  }
+  w.level([c_id, a_id, b_id, a_id, c_id, b_id])
+  for id in [a_id, b_id, c_id] { w.restart(id) }
+  w.level([a_id, b_id, c_id, a_id])
+  for i in 0..<12 {
+    let rel = "skills/skill-" + i.to_string() + "/SKILL.md"
+    debug_assert(mw_read(a.home, rel).is_some() && mw_read(b.home, rel).is_some() && mw_read(c.home, rel).is_some(), "restored skill survives restart: " + rel)
+  }
+  w.close()
+}
+
+test "wave2 memory-sync-upgrade: 3-station 0.1.9133 duplicate aside mend and 0.1.9162 private file restore" {
+  let ccvm_id = mp_hex("a", 64)
+  let mini_id = mp_hex("c", 64)
+  let mba_id = mp_hex("d", 64)
+  let peers = [(ccvm_id, "ccvm"), (mini_id, "Mini1"), (mba_id, "MBA")]
+  let w = MemWorld::open("mw-upg")
+  let ccvm = w.add(ccvm_id, "ccvm", "w", peers)
+  let mini = w.add(mini_id, "Mini1", "w", peers)
+  let mba = w.add(mba_id, "MBA", "w", peers)
+
+  let project = "---\nname: stillfail\ndescription: 项目记忆：still.fail\n---\n" + mw_repeat("- 项目的事。\n", 40)
+  let minis = "---\nname: stillfail\ndescription: 发布机\n---\n本机的发布配置在同目录 host。\n"
+  mw_put(ccvm.home, "skills/stillfail/SKILL.md", project)
+  mw_put(mini.home, "skills/stillfail/SKILL.md", minis)
+  mw_put(mini.home, "skills/stillfail/host", "mini\n", mode=384)
+  w.level([mba_id, mini_id, ccvm_id, mba_id, mini_id, ccvm_id])
+
+  // 1. Inject 0.1.9133 duplicate aside `stillfail-MBA` with Mini1 as author on all 3 stations and restart.
+  let twice = aside_skill(minis.to_bytes(), "stillfail-MBA", "MBA").to_string()
+  let h_twice = crypto::sha256_hex(twice.to_bytes())
+  for st in [ccvm, mini, mba] {
+    w.restart(st.id)
+    mw_put(st.home, "skills/stillfail-MBA/SKILL.md", twice)
+    let (k, _) = st.mem.state("w")
+    k.files.set("skills/stillfail-MBA/SKILL.md", Rec::{ hash: h_twice, at: 1L, by: mini_id, prev: [], size: twice.to_bytes().length().to_int64(), mode: 420, origin: true })
+    st.mem.save("w")
+    st.mem.keep_blob(h_twice, twice.to_bytes())
+  }
+  w.level([ccvm_id, mini_id, mba_id, ccvm_id, mini_id, mba_id])
+  for st in [ccvm, mini, mba] {
+    debug_assert(mw_read(st.home, "skills/stillfail-MBA/SKILL.md").is_none(), st.name + " deduplicated stillfail-MBA")
+    debug_assert(mw_read(st.home, "skills/stillfail-Mini1/SKILL.md").unwrap_or("").contains("本机的发布配置"), st.name + " kept stillfail-Mini1")
+    debug_assert(mw_read(st.home, "skills/stillfail/SKILL.md").unwrap_or("").contains("项目记忆"), st.name + " kept stillfail")
+  }
+
+  // 2. 0.1.9162 moved 0600 `host` into `stillfail-Mini1`: Memory::mend puts it back in `stillfail/host` without leaking to ccvm.
+  w.restart(mini_id)
+  let _ = station_sys::unlink(mini.home + "/skills/stillfail/host")
+  mw_put(mini.home, "skills/stillfail-Mini1/host", "mini\n", mode=384)
+  w.level([mini_id])
+  debug_assert(mw_read(mini.home, "skills/stillfail/host") == Some("mini\n"), "0.1.9162 host restored to stillfail/host")
+  debug_assert(mw_read(ccvm.home, "skills/stillfail/host").is_none(), "0600 host never leaks to ccvm")
+  w.close()
+}
+
+test "wave2 memory-home-switch: joined workspace takeover preserves both workspaces and re-enroll isolates old home aside" {
+  let s_id = mp_hex("a", 64)
+  let t_id = mp_hex("b", 64)
+  let u_id = mp_hex("c", 64)
+  let r1 = [(s_id, "station-s"), (u_id, "station-u")]
+  let r2 = [(s_id, "station-s"), (t_id, "station-t")]
+  let w = MemWorld::open("mw-home")
+  let s = w.add(s_id, "station-s", "ws-1", r1, joined=[("ws-2", r2)])
+  let t = w.add(t_id, "station-t", "ws-2", r2)
+  let u = w.add(u_id, "station-u", "ws-1", r1)
+
+  // 1. Joined workspace takeover: ws-1 has 3 skills, ws-2 has 30 skills.
+  mw_put(s.home, "MEMORY.md", "# ws-1\n- ws-1 rule\n")
+  for n in ["alpha", "beta", "gamma"] {
+    mw_put(s.home, "skills/" + n + "/SKILL.md", "---\nname: " + n + "\n---\nws-1 " + n + "\n")
+  }
+  mw_put(t.home, "MEMORY.md", "# ws-2\n- ws-2 rule\n")
+  for i in 0..<30 {
+    let n = "team-" + i.to_string()
+    mw_put(t.home, "skills/" + n + "/SKILL.md", "---\nname: " + n + "\n---\nws-2 " + n + "\n")
+  }
+  w.level([t_id, s_id, u_id, s_id])
+  debug_assert(mw_skills_in(s.home + "/workspaces/ws-2").length() == 30, "S joined ws-2 got all 30 skills")
+  debug_assert(mw_skills_in(u.home).length() == 3, "U got all 3 ws-1 skills")
+
+  // Switch S's home to ws-2, old home ws-1 becomes joined; restart S.
+  mw_write_cloud(s.data, s_id, "station-s", "ws-2", r2, [("ws-1", r1)])
+  w.restart(s_id)
+  w.level([s_id, t_id, u_id, s_id, t_id, u_id])
+
+  debug_assert(mw_skills_in(t.home).length() == 30 && mw_read(t.home, "MEMORY.md") == Some("# ws-2\n- ws-2 rule\n"), "T kept all ws-2 files")
+  debug_assert(mw_skills_in(s.home).length() == 30 && mw_read(s.home, "MEMORY.md") == Some("# ws-2\n- ws-2 rule\n"), "S home is now ws-2")
+  debug_assert(mw_skills_in(u.home).length() == 3 && mw_read(u.home, "MEMORY.md") == Some("# ws-1\n- ws-1 rule\n"), "U kept all ws-1 files")
+  debug_assert(mw_skills_in(s.home + "/workspaces/ws-1").length() == 3, "S workspaces/ws-1 holds old home files")
+
+  // Subsequent edit on S reaches T.
+  mw_put(s.home, "skills/team-0/SKILL.md", "---\nname: team-0\n---\nws-2 edited\n")
+  w.level([s_id])
+  debug_assert(mw_read(t.home, "skills/team-0/SKILL.md") == Some("---\nname: team-0\n---\nws-2 edited\n"), "post-switch edit reaches T")
+  w.close()
+
+  // 2. Re-enrolled in ws-2 alone with ws-1's files still in agent/: nothing leaks to ws-2 and ws-1 files kept aside.
+  let w2 = MemWorld::open("mw-home-re")
+  let s2 = w2.add(s_id, "station-s", "ws-1", [(s_id, "station-s")])
+  let t2 = w2.add(t_id, "station-t", "ws-2", r2)
+  mw_put(s2.home, "MEMORY.md", "# ws-1\n- ws-1 secret\n")
+  mw_put(s2.home, "skills/private/SKILL.md", "---\nname: private\n---\nws-1 private\n")
+  mw_put(t2.home, "MEMORY.md", "# ws-2\n- ws-2 rule\n")
+  mw_put(t2.home, "skills/shared/SKILL.md", "---\nname: shared\n---\nws-2 shared\n")
+  w2.level([s_id, t_id])
+
+  mw_write_cloud(s2.data, s_id, "station-s", "ws-2", r2, [])
+  w2.restart(s_id)
+  w2.level([s_id, t_id, s_id, t_id])
+  debug_assert(mw_skills_in(t2.home) == ["shared"], "nothing of ws-1 reaches T")
+  debug_assert(mw_read(t2.home, "MEMORY.md") == Some("# ws-2\n- ws-2 rule\n"), "T MEMORY.md untouched")
+  debug_assert(mw_skills_in(s2.home) == ["shared"], "S home now has ws-2 shared")
+  let aside_dirs = station_sys::read_dir(s2.data + "/share/memory/aside").unwrap_or([])
+  debug_assert(aside_dirs.length() >= 1, "ws-1 files kept aside on S")
+  w2.close()
+}
+
+test "wave2 memory-sync-random: 24 seeded random 2..5-station worlds converge with zero line loss and unique apart skills" {
+  let mut seed_state : Int64 = 123456789L
+  let next_rng = fn() -> Int {
+    seed_state = (seed_state * 1103515245L + 12345L) & 2147483647L
+    (seed_state >> 16).to_int()
+  }
+  let all_names = ["ccvm", "Studio", "Mini1", "MBA", "Windows"]
+
+  let (sh_parent, sh_root) = mw_tmp_dir("mw-rnd-shell")
+  debug_assert(host_native::acquire_shell(sh_root), "acquire_shell for memory-sync-random")
+
+  for seed in 1..<25 {
+    seed_state = (seed.to_int64() * 2654435761L) & 2147483647L
+    let n = 2 + (next_rng() % 4)
+    let peers : Array[(String, String)] = []
+    let ids : Array[String] = []
+    for i in 0..<n {
+      let ch = match i { 0 => "a"; 1 => "b"; 2 => "c"; 3 => "d"; _ => "e" }
+      let id = mp_hex(ch, 64)
+      peers.push((id, all_names[i]))
+      ids.push(id)
+    }
+    let w = MemWorld::open_shared("mw-rnd-" + seed.to_string())
+    let mem_lines : Map[String, Bool] = Map::new()
+    let proj_lines : Map[String, Bool] = Map::new()
+    let apart_bodies : Map[String, String] = Map::new()
+    let own_files : Array[(String, String)] = []
+
+    for i in 0..<n {
+      let st = w.add(ids[i], all_names[i], "w", peers)
+      let name = all_names[i]
+      if next_rng() % 5 == 0 {
+        mw_put(st.home, "MEMORY.md", "# still.fail memory\n")
+      } else {
+        let lines : Array[String] = ["# 全局记忆", ""]
+        for k in 0..<8 {
+          if next_rng() % 10 < 6 {
+            let l = if next_rng() % 6 == 0 { "- rule " + k.to_string() + " (as " + name + ")" } else { "- rule " + k.to_string() }
+            lines.push(l)
+            mem_lines.set(l, true)
+          }
+        }
+        let extra = "- only " + name + " " + seed.to_string()
+        lines.push(extra)
+        mem_lines.set(extra, true)
+        mw_put(st.home, "MEMORY.md", lines.join("\n") + "\n")
+      }
+      if next_rng() % 10 < 7 {
+        let pl : Array[String] = ["---", "name: proj", "description: proj", "---"]
+        for k in 0..<10 {
+          let l = "- proj fact " + k.to_string()
+          pl.push(l)
+          proj_lines.set(l, true)
+        }
+        let learnt = "- " + name + " learnt " + seed.to_string()
+        pl.push(learnt)
+        proj_lines.set(learnt, true)
+        mw_put(st.home, "skills/proj/SKILL.md", pl.join("\n") + "\n")
+      }
+      if next_rng() % 2 == 0 {
+        let b = name + " 的本机配置 " + seed.to_string() + "\n"
+        let text = "---\nname: conf\ndescription: " + name + "\n---\n" + b
+        apart_bodies.set(b, name)
+        mw_put(st.home, "skills/conf/SKILL.md", text)
+        if next_rng() % 2 == 0 {
+          mw_put(st.home, "skills/conf/host", name + "\n", mode=384)
+          own_files.push((ids[i], name + "\n"))
+        }
+      }
+    }
+
+    // Random offline toggles & sync order.
+    for _step in 0..<(3 * n) {
+      if next_rng() % 4 == 0 {
+        match w.stations.get(ids[next_rng() % n]) { Some(st) => st.up = !st.up; None => () }
+      }
+      w.level_one(ids[next_rng() % n])
+    }
+    for id in ids { match w.stations.get(id) { Some(st) => st.up = true; None => () } }
+
+    // Bring all online stations level until settled (<= 8 rounds).
+    let mut settled = false
+    let mut last_snap = ""
+    for _round in 0..<8 {
+      w.level(ids)
+      let parts : Array[String] = []
+      for id in ids {
+        let st = match w.stations.get(id) { Some(x) => x; None => panic("missing st") }
+        let sh = mw_collect_shared(st.home)
+        let mut s = id + ":"
+        for kv in sh { s = s + kv.0 + "=" + kv.1 + "|" }
+        parts.push(s)
+      }
+      let snap = parts.join("\n===\n")
+      if snap == last_snap { settled = true; break }
+      last_snap = snap
+    }
+    debug_assert(settled, "seed " + seed.to_string() + " settled within 8 rounds")
+
+    let st0 = match w.stations.get(ids[0]) { Some(x) => x; None => panic("st0") }
+    let first = mw_collect_shared(st0.home)
+    for i in 1..<n {
+      let sti = match w.stations.get(ids[i]) { Some(x) => x; None => panic("sti") }
+      let cur = mw_collect_shared(sti.home)
+      debug_assert(cur.length() == first.length(), "seed " + seed.to_string() + " same file count on " + sti.name)
+      for j in 0..<first.length() {
+        debug_assert(cur[j].0 == first[j].0 && cur[j].1 == first[j].1, "seed " + seed.to_string() + " byte-identical " + first[j].0)
+      }
+    }
+
+    // Verify zero line loss in MEMORY.md and skills/proj/SKILL.md, unique apart conf bodies, zero .conflict-, and private host intact.
+    let mem_set : Map[String, Bool] = Map::new()
+    let proj_set : Map[String, Bool] = Map::new()
+    let seen_bodies : Map[String, Bool] = Map::new()
+    let mut conf_count = 0
+    for kv in first {
+      debug_assert(!kv.0.contains(".conflict-"), "no unmerged conflict copy left: " + kv.0)
+      if kv.0 == "MEMORY.md" {
+        for l in kv.1.split("\n") { mem_set.set(mw_unmark(l), true) }
+      } else if kv.0 == "skills/proj/SKILL.md" {
+        for l in kv.1.split("\n") { proj_set.set(l, true) }
+      } else if kv.0.starts_with("skills/conf") && kv.0.ends_with("/SKILL.md") {
+        conf_count = conf_count + 1
+        let b = mw_body(kv.1)
+        debug_assert(!seen_bodies.contains(b), "duplicate conf body in seed " + seed.to_string())
+        seen_bodies.set(b, true)
+        let dir = kv.0.split("/")[1]
+        if dir != "conf" {
+          debug_assert(dir == "conf-" + apart_bodies.get(b).unwrap_or(""), "apart dir named for owner: " + dir)
+        }
+      }
+    }
+    for l in mem_lines.keys() { debug_assert(mem_set.contains(l), "seed " + seed.to_string() + " MEMORY.md lost: " + l) }
+    for l in proj_lines.keys() { debug_assert(proj_set.contains(l), "seed " + seed.to_string() + " proj lost: " + l) }
+    debug_assert(conf_count == apart_bodies.length() && seen_bodies.length() == apart_bodies.length(), "seed " + seed.to_string() + " all apart conf bodies present once")
+    for b in apart_bodies.keys() { debug_assert(seen_bodies.contains(b), "seed " + seed.to_string() + " missing expected conf body") }
+    for b in seen_bodies.keys() { debug_assert(apart_bodies.contains(b), "seed " + seed.to_string() + " unexpected extra conf body") }
+    let own_owners : Map[String, Bool] = Map::new()
+    for own in own_files {
+      own_owners.set(own.0, true)
+      let owner = match w.stations.get(own.0) { Some(x) => x; None => panic("owner") }
+      debug_assert(mw_read(owner.home, "skills/conf/host") == Some(own.1), "owner kept 0600 host")
+    }
+    for id in ids {
+      if !own_owners.contains(id) {
+        let other = match w.stations.get(id) { Some(x) => x; None => panic("other") }
+        debug_assert(mw_read(other.home, "skills/conf/host").is_none(), "seed " + seed.to_string() + " non-owner " + other.name + " must not have 0600 host")
+      }
+    }
+    w.close()
+  }
+  host_native::release_shell()
+  let _ = remove_tree_under_root(sh_parent, sh_root)
+}

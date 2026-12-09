@@ -1,0 +1,207 @@
+// Parity unit tests for `station/test/cc.test.ts:60-154,185-191` (cc_coded restAt,
+// cc_failed_notice, cc_who_display mention/fallback, cc_prepare_and_pick multi-pass
+// newly joined session re-preparation & failure handling, and apply_cc_done DB persistence).
+
+import "base_codec"
+import "host_connects"
+import "host_upkeep"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+test "parity(cc): cc_coded restAt, cc_who_display mention/fallback, and cc_failed_notice" {
+  let words_en = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let (text1, notice1) = cc_coded(words_en, "Ada Lovelace (ada@x.com)", "can you look at #42?")
+  debug_assert(text1 == "Ada Lovelace (ada@x.com) said on still.fail:\n\ncan you look at #42?", "en cc_coded text: " + text1)
+  debug_assert(field(notice1, "key") == "station.cc.said", "notice key")
+  debug_assert(field(prop(notice1, "args"), "who") == "Ada Lovelace (ada@x.com)", "notice who arg")
+  let want_rest = text1.length() - "can you look at #42?".length()
+  match prop(notice1, "restAt") {
+    Num(n, _) => debug_assert(n.to_int() == want_rest, "restAt matches head+2: " + n.to_int().to_string())
+    _ => panic("missing restAt")
+  }
+
+  // Empty text (files only): no restAt, head alone.
+  let (text_empty, notice_empty) = cc_coded(words_en, "Ada (ada@x.com)", "")
+  debug_assert(text_empty == "Ada (ada@x.com) said on still.fail:", "empty said text: " + text_empty)
+  debug_assert(base_codec::json_get(notice_empty, "restAt").is_none(), "empty said omits restAt")
+
+  // Mention formatting & fallbacks.
+  debug_assert(cc_who_display(Some("UADA"), "slack:T1", "Ada Lovelace", "ada@x.com") == "<@UADA>", "slack mention")
+  debug_assert(cc_who_display(Some("ou_ada"), "feishu:fs", "Ada Lovelace", "ada@x.com") == "<at id=ou_ada></at>", "feishu mention")
+  debug_assert(cc_who_display(None, "slack:T1", "Bo", "bo@x.com") == "Bo (bo@x.com)", "name + email fallback")
+  debug_assert(cc_who_display(None, "slack:T1", "bo@x.com", "bo@x.com") == "bo@x.com", "same name/email once")
+
+  // Failure notice formatting (Slack vs group nested key).
+  let (fail_txt, fail_notice) = cc_failed_notice(words_en, "Slack", "not_in_channel")
+  debug_assert(fail_txt == "Could not copy this to Slack: not_in_channel", "fail text: " + fail_txt)
+  debug_assert(field(fail_notice, "key") == "station.cc.failed", "fail key")
+  debug_assert(field(prop(fail_notice, "args"), "place") == "Slack", "fail place")
+  debug_assert(field(prop(fail_notice, "args"), "error") == "not_in_channel", "fail error")
+
+  let (_, group_notice) = cc_failed_notice(words_en, "group", "offline")
+  debug_assert(field(prop(prop(group_notice, "args"), "place"), "key") == "station.cc.group", "group place uses nested key")
+}
+
+test "parity(cc): cc_prepare_and_pick re-prepares newly joined sessions and propagates preparation error" {
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(station_store::install_cc_index(db).is_ok(), "install_cc_index")
+  debug_assert(db.exec(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) " +
+    "VALUES('s1','ember','thread','claude','cc','/w/1','t1',1,1),('s2','ember','thread','claude','cc','/w/2','t2',1,1)"
+  ).is_ok(), "seed sessions")
+  let chat_row = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('chat','CHAT','1700.1',1) RETURNING id", []) { Ok(Some(r)) => r; _ => panic("chat") }
+  let chat_id = match row_id(chat_row, "id") { Ok(v) => v; Err(_) => panic("chat id") }
+  let a_row = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','C1','1700.2',1) RETURNING id", []) { Ok(Some(r)) => r; _ => panic("a") }
+  let a_id = match row_id(a_row, "id") { Ok(v) => v; Err(_) => panic("a id") }
+  let b_row = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','C2','1700.3',1) RETURNING id", []) { Ok(Some(r)) => r; _ => panic("b") }
+  let b_id = match row_id(b_row, "id") { Ok(v) => v; Err(_) => panic("b id") }
+  let other_row = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','C9','1700.9',1) RETURNING id", []) { Ok(Some(r)) => r; _ => panic("other") }
+  let other_id = match row_id(other_row, "id") { Ok(v) => v; Err(_) => panic("other id") }
+
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','ember',1)", [sql_db::int64_to_json(chat_id)]).is_ok(), "join chat s1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','cl',1)", [sql_db::int64_to_json(a_id)]).is_ok(), "join a s1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s2','cl',1)", [sql_db::int64_to_json(b_id)]).is_ok(), "join b s2")
+
+  // Simulate s2 joining `chat_id` during the first preparation pass (cc.test.ts:122-140).
+  let calls : Array[String] = []
+  let dests = match cc_prepare_and_pick(db, chat_id, [a_id, b_id, other_id], fn(pending : Array[String]) -> Result[Unit, String] {
+    for sk in pending { calls.push(sk) }
+    cc_prepare_sessions_in_db(db, pending)?
+    if calls.length() == 1 {
+      let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s2','ember',2)", [sql_db::int64_to_json(chat_id)])
+    }
+    Ok(())
+  }) {
+    Ok(d) => d
+    Err(e) => panic("cc_prepare_and_pick failed: " + e)
+  }
+  debug_assert(calls.length() == 2 && calls[0] == "s1" && calls[1] == "s2", "prepared s1 then newly-joined s2")
+  debug_assert(dests.length() == 2, "picked a and b, left out unlinked other")
+  let got_ids = [dests[0].thread_id, dests[1].thread_id]
+  debug_assert(got_ids.contains(a_id) && got_ids.contains(b_id) && !got_ids.contains(other_id), "exact destination set")
+
+  // Preparation failure propagates Err (cc.test.ts:142-154).
+  debug_assert(db.exec("DELETE FROM cc_sessions").is_ok(), "clear cc_sessions")
+  let err_res = cc_prepare_and_pick(db, chat_id, [a_id], fn(_pending : Array[String]) -> Result[Unit, String] {
+    Err("preparation failed")
+  })
+  match err_res {
+    Err(msg) => debug_assert(msg == "preparation failed", "error message preserved: " + msg)
+    Ok(_) => panic("expected preparation failure")
+  }
+  st.close()
+}
+
+test "parity(cc): spoken destination outranks 20 newer empty destinations inside LIMIT 20" {
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(station_store::install_cc_index(db).is_ok(), "install_cc_index")
+  debug_assert(db.exec(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) " +
+    "VALUES('s1','ember','thread','claude','cc','/w/1','t1',1,1)"
+  ).is_ok(), "seed session")
+  let chat_row = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('chat','CHAT','1700.1',1) RETURNING id", []) { Ok(Some(r)) => r; _ => panic("chat") }
+  let chat_id = match row_id(chat_row, "id") { Ok(v) => v; Err(_) => panic("chat id") }
+  let spoken_row = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','C1','1700.2',1) RETURNING id", []) { Ok(Some(r)) => r; _ => panic("spoken") }
+  let spoken_id = match row_id(spoken_row, "id") { Ok(v) => v; Err(_) => panic("spoken id") }
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','ember',1)", [sql_db::int64_to_json(chat_id)]).is_ok(), "join chat")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','cl',1)", [sql_db::int64_to_json(spoken_id)]).is_ok(), "join spoken")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,1,'message','1700.2','person','u1','hello',10)", [sql_db::int64_to_json(spoken_id)]).is_ok(), "spoken entry")
+  for i in 0..<20 {
+    let ts = "1900." + i.to_string()
+    let at = 100L + i.to_int64()
+    let er = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','CEMPTY',?1,?2) RETURNING id", [base_codec::json_str(ts), sql_db::int64_to_json(at)]) { Ok(Some(r)) => r; _ => panic("empty") }
+    let eid = match row_id(er, "id") { Ok(v) => v; Err(_) => panic("eid") }
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','cl',?2)", [sql_db::int64_to_json(eid), sql_db::int64_to_json(at)]).is_ok(), "join empty")
+  }
+  let dests = match cc_prepare_and_pick(db, chat_id, [spoken_id], fn(pending : Array[String]) -> Result[Unit, String] { cc_prepare_sessions_in_db(db, pending) }) {
+    Ok(d) => d
+    Err(e) => panic("cc_prepare_and_pick failed: " + e)
+  }
+  debug_assert(dests.length() == 1 && dests[0].thread_id == spoken_id, "spoken destination must remain inside LIMIT 20 ahead of 20 newer empty threads")
+  st.close()
+}
+
+test "parity(feishu-quoted): cross-station connect.event forward carries quotedText and quotedFiles" {
+  let base = "/tmp/stillfail-test-fq-fwd-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir base")
+  let cfg = "{\"connects\":[{\"id\":\"fs\",\"kind\":\"feishu\",\"workspace\":\"ws1\",\"mode\":\"routed\",\"feishu\":{\"appId\":\"cli_f\",\"appSecret\":\"sec_f\",\"domain\":\"feishu\",\"botOpenId\":\"ou_bot\"},\"bind\":{\"runtime\":\"claude\",\"profile\":\"cc\"}}]}"
+  debug_assert(station_sys::write_file_atomic(base + "/config.json", cfg.to_bytes()), "write config")
+  let entry = match local_connect_entry(base, "fs") { Some(c) => c; None => panic("missing fs connect") }
+  let req = build_forward_connect_event(
+    "st-here",
+    "ws1",
+    entry,
+    "ou_bot",
+    host_connects::ConnectInboundEvent::{
+      connect_id: "fs",
+      kind: "feishu",
+      surface: "feishu:fs",
+      workspace: "ws1",
+      channel: "oc_rem",
+      thread_ts: "om_root",
+      message_ts: "om_reply",
+      author: "ou_u1",
+      text: "follow up",
+      is_mention: true,
+      files_json: "",
+      explicit_runtime: "",
+      explicit_model: "",
+      attachments: None,
+      bind_runtime: "",
+      bind_profile: "",
+      ack: None,
+      quoted: "",
+      from_bot: false,
+    },
+    quoted="om_parent_rem",
+    quoted_text="remote quoted body",
+    quoted_files_json="[{\"id\":\"img_1\",\"name\":\"pic.png\",\"mime\":\"image/png\",\"size\":12}]",
+  )
+  let msg = prop(prop(req, "event"), "message")
+  debug_assert(field(msg, "quoted") == "om_parent_rem", "forwarded quoted id")
+  debug_assert(field(msg, "quotedText") == "remote quoted body", "forwarded quotedText")
+  match prop(msg, "quotedFiles") {
+    Arr(xs) => debug_assert(xs.length() == 1, "forwarded quotedFiles")
+    _ => panic("missing quotedFiles on forwarded connect.event")
+  }
+}
+
+test "parity(feishu): group_notify_live dispatches local Feishu connect to remote_live callback" {
+  let base = "/tmp/stillfail-test-local-feishu-live-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir base")
+  let cfg = "{\"lang\":\"zh\",\"connects\":[{\"id\":\"fs_loc\",\"kind\":\"feishu\",\"workspace\":\"ws1\",\"feishu\":{\"appId\":\"cli_l\",\"appSecret\":\"sec_l\",\"domain\":\"feishu\"},\"bind\":{\"runtime\":\"claude\",\"profile\":\"cc\"}}]}"
+  debug_assert(station_sys::write_file_atomic(base + "/config.json", cfg.to_bytes()), "write config")
+  let st = match station_store::Store::open(base + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  debug_assert(st.db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,ws,token,created_at,last_active_at) VALUES('s_loc','fs_loc','thread','claude','cc','/w/l','ws1','tok',1,1)").is_ok(), "seed session")
+  let trow = match st.db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('feishu:fs_loc','oc_loc','om_root_loc',1) RETURNING id", []) { Ok(Some(r)) => r; _ => panic("thread") }
+  let tid = match row_id(trow, "id") { Ok(v) => v; Err(_) => panic("tid") }
+  debug_assert(st.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s_loc','fs_loc',1)", [sql_db::int64_to_json(tid)]).is_ok(), "join")
+
+  let seen : Array[String] = []
+  let gb = host_connects::GroupBridge::new()
+  let rl : Option[(String, String, String, String, String, Option[String], Option[String]) -> Unit] = Some(fn(cid : String, ws : String, space : String, tts : String, stxt : String, mts : Option[String], _page : Option[String]) -> Unit {
+    seen.push(cid + "|" + ws + "|" + space + "|" + tts + "|" + stxt + "|" + mts.unwrap_or(""))
+  })
+
+  group_notify_live(gb, st.db, "ws1", "s_loc", tid, "working", trigger_ts=Some("om_trig_loc"), data=base, remote_live=rl)
+  group_notify_live(gb, st.db, "ws1", "s_loc", tid, "step 2 local", data=base, remote_live=rl)
+  group_notify_live(gb, st.db, "ws1", "s_loc", tid, "", data=base, remote_live=rl)
+  debug_assert(seen.length() == 3, "expected 3 local Feishu group_notify_live dispatches, got " + seen.length().to_string())
+  debug_assert(seen[0] == "fs_loc|ws1|oc_loc|om_root_loc|working|om_trig_loc", "open dispatch: " + seen[0])
+  debug_assert(seen[1] == "fs_loc|ws1|oc_loc|om_root_loc|step 2 local|", "update dispatch: " + seen[1])
+  debug_assert(seen[2] == "fs_loc|ws1|oc_loc|om_root_loc||", "finish dispatch: " + seen[2])
+
+  // Verify FEISHU_WORK_GEN cleanup when drop_gen=true on empty finish
+  let wkey = "feishu-work:\nfs_loc\noc_loc\nom_root_loc"
+  let _ = feishu_work_stage_pending(wkey, "pending", "")
+  feishu_work_cancel_pending(wkey, drop_gen=true)
+  let gm = FEISHU_WORK_GEN.lock()
+  let leaked = gm.contains(wkey)
+  FEISHU_WORK_GEN.unlock()
+  debug_assert(!leaked, "FEISHU_WORK_GEN must be removed on drop_gen=true")
+  st.close()
+}

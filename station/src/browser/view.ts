@@ -552,6 +552,13 @@ export function hostOf(url: string): string {
 
 type Cast = { ack: number; data: Uint8Array; meta: any };
 
+/// Per-tab coordinator for `Emulation.setDeviceMetricsOverride` so overlapping stream reopens never race on clear.
+export type FitSlot = {
+  claim(): number;
+  releaseIfOwner(token: number): boolean;
+  clearActive(): boolean;
+};
+
 export type ViewParts = {
   /// The view's own connection, and its session on the tab.
   cdp: Cdp;
@@ -559,6 +566,8 @@ export type ViewParts = {
   targetId: string;
   /// Milliseconds, for telling a double click.
   now: () => number;
+  /// Per-tab device-metrics override ownership slot (optional in unit tests).
+  fitSlot?: FitSlot;
   /// The tab's viewport (CSS pixels), as the frames say it.
   sized?: (size: { width: number; height: number }) => void;
   used?: () => void;
@@ -601,6 +610,7 @@ export class TabView implements ScreenView {
   #ts = 0;
   #viewport = { width: 0, height: 0 };
   #buttons = 0;
+  #at: { x: number; y: number } | null = null;
   #click = { count: 0, at: -Infinity, x: 0, y: 0, button: "none" };
   /// The controllers' hook put in its pages (GAMEPAD_HOOK), once a controller first came.
   #padHook: Promise<void> | null = null;
@@ -611,6 +621,7 @@ export class TabView implements ScreenView {
   #peek = false;
   /// Laid out for the viewer's phone (ViewOptions.fit) until it ends.
   #fitted = false;
+  #fitToken = 0;
   /// Whether the driving viewer's host signs arbitrary-site passkeys (`ViewOptions.passkeys !== false`).
   #devicePasskeys = true;
   /// Active H.264 encoder when `!peek && codecs.includes("h264")` and an encoder backend is available; null -> JPEG.
@@ -659,15 +670,22 @@ export class TabView implements ScreenView {
     const fit = options.fit && !this.#peek ? options.fit : undefined;
     if (fit) {
       const scale = Math.min(fit.scale, FIT_SCALE_MOST);
+      this.#fitToken = this.#p.fitSlot ? this.#p.fitSlot.claim() : 1;
       await cdp.send("Emulation.setDeviceMetricsOverride", { width: fit.width, height: fit.height, deviceScaleFactor: scale, mobile: true }, session);
       this.#viewport = { width: fit.width, height: fit.height };
       this.#fitted = true;
-    } else if (!viewport) {
-      const v = viewportOf(await cdp.send("Page.getLayoutMetrics", {}, session).catch(() => null));
-      // The tab's size is its viewport's: told now, not only when a frame says another.
-      if (v) {
-        this.#viewport = v;
-        this.#p.sized?.(v);
+    } else {
+      const clearedFit = !this.#peek && options.control === true && (this.#p.fitSlot?.clearActive() ?? false);
+      if (clearedFit) {
+        await cdp.send("Emulation.clearDeviceMetricsOverride", {}, session).catch(() => {});
+      }
+      if (!viewport || clearedFit) {
+        const v = viewportOf(await cdp.send("Page.getLayoutMetrics", {}, session).catch(() => null));
+        // The tab's size is its viewport's: told now, not only when a frame says another.
+        if (v) {
+          this.#viewport = v;
+          this.#p.sized?.(v);
+        }
       }
     }
     if (!this.#peek && options.codecs.includes("h264")) {
@@ -802,12 +820,18 @@ export class TabView implements ScreenView {
       case "pointer": {
         const at = toViewport(event.x, event.y, this.#viewport);
         const before = this.#buttons;
-        this.#buttons = event.buttons;
         if (event.kind === "move") {
+          this.#buttons = event.buttons;
+          this.#at = at;
           await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...at, button: buttonOf(event.buttons), buttons: event.buttons }, session);
           return;
         }
         if (event.kind === "down") {
+          if (this.#at === null || this.#at.x !== at.x || this.#at.y !== at.y) {
+            await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...at, button: buttonOf(before), buttons: before }, session);
+          }
+          this.#at = at;
+          this.#buttons = event.buttons;
           const button = buttonOf(event.buttons & ~before) === "none" ? "left" : buttonOf(event.buttons & ~before);
           const now = this.#p.now();
           this.#lastHumanActionAt = now;
@@ -817,10 +841,14 @@ export class TabView implements ScreenView {
           await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at, button, buttons: event.buttons, clickCount: this.#click.count }, session);
           return;
         }
+        this.#at = at;
         this.#lastHumanActionAt = this.#p.now();
-        const released = buttonOf(before & ~event.buttons);
+        const releasedMask = before & ~event.buttons;
+        const released = buttonOf(releasedMask);
         const button = released === "none" ? this.#click.button : released;
-        await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at, button, buttons: event.buttons, clickCount: Math.max(1, this.#click.count) }, session);
+        const clearBit = releasedMask !== 0 ? releasedMask : button === "left" ? 1 : button === "right" ? 2 : button === "middle" ? 4 : 0;
+        this.#buttons = event.buttons & ~clearBit;
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at, button, buttons: this.#buttons, clickCount: Math.max(1, this.#click.count) }, session);
         return;
       }
       case "wheel": {
@@ -1215,8 +1243,10 @@ export class TabView implements ScreenView {
     // (its page's virtual tracks ended and its hook taken out, before its session goes)
     this.#micOff();
     void cdp.send("Page.stopScreencast", {}, session).catch(() => {});
-    // As it was laid out before (its session going takes it away too; said, for a Chrome that would keep it).
-    if (this.#fitted) void cdp.send("Emulation.clearDeviceMetricsOverride", {}, session).catch(() => {});
+    // As it was laid out before (only if no newer fitted view has taken over this tab's override).
+    if (this.#fitted && (!this.#p.fitSlot || this.#p.fitSlot.releaseIfOwner(this.#fitToken))) {
+      void cdp.send("Emulation.clearDeviceMetricsOverride", {}, session).catch(() => {});
+    }
     // Its controllers let go of in its pages, before its session goes (else navigator.getGamepads keeps them).
     for (const index of this.#padSlots) {
       const { t: _, ...state } = gamepadReleased(index);

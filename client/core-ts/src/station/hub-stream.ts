@@ -16,6 +16,7 @@ type Send = (frame: HubStreamFrame) => Effect.Effect<void, CoreError>;
 const SSE_BYTES = 8 * 1024 * 1024;
 const SSE_FRAMES = 1024;
 const WIN_STEP = HUB_STREAM_WINDOW / 2;
+const HUB_WIN_ACK_TIMEOUT_MS = 60_000;
 
 const resetCodes = [
   "cancelled", "station_offline", "client_gone", "auth_revoked", "workspace_locked",
@@ -26,6 +27,7 @@ export class HubTransfer {
   readonly id: number;
   readonly priority: number;
   readonly #send: Send;
+  readonly #fork: (effect: Effect.Effect<void>) => void;
   readonly head = Deferred.makeUnsafe<HubResMeta, CoreError>();
   readonly #body: Queue.Queue<Uint8Array | null, CoreError>;
   readonly #inbound: Queue.Queue<HubInbound>;
@@ -37,6 +39,7 @@ export class HubTransfer {
   #receiveCredit = HUB_STREAM_WINDOW;
   #received = 0;
   #consumed = 0;
+  #winFlushing = false;
   #queued = 0;
   #frames = 0;
   #gotHead = false;
@@ -47,10 +50,11 @@ export class HubTransfer {
   #made: SseParser | null;
   readonly ready = Deferred.makeUnsafe<void>();
 
-  constructor(id: number, sse: boolean, cold: boolean, send: Send, body: Queue.Queue<Uint8Array | null, CoreError>, inbound: Queue.Queue<HubInbound>) {
+  constructor(id: number, sse: boolean, cold: boolean, send: Send, body: Queue.Queue<Uint8Array | null, CoreError>, inbound: Queue.Queue<HubInbound>, fork: (effect: Effect.Effect<void>) => void) {
     this.id = id;
     this.priority = sse ? FLAG_SSE_PRIO : 0;
     this.#send = send;
+    this.#fork = fork;
     this.#body = body;
     this.#inbound = inbound;
     this.#made = cold ? new SseParser() : null;
@@ -77,12 +81,15 @@ export class HubTransfer {
     this.#wroteMore();
   }
 
+  /// Synchronously close this stream and return a best-effort `RST` send effect (used by non-blocking `drop()`).
+  beginReset(code: HubResetCode, reason: string): Effect.Effect<void> {
+    if (this.finished()) return Effect.void;
+    this.fail(new CoreError(resetCodes[code]!, reason || resetCodes[code]!));
+    return Effect.ignore(this.#send({ kind: "RST", id: this.id, flags: this.priority, code, reason }));
+  }
+
   reset(code: HubResetCode, reason: string): Effect.Effect<void> {
-    return Effect.suspend(() => {
-      if (this.finished()) return Effect.void;
-      this.fail(new CoreError(resetCodes[code]!, reason || resetCodes[code]!));
-      return Effect.ignore(this.#send({ kind: "RST", id: this.id, flags: this.priority, code, reason }));
-    });
+    return Effect.suspend(() => this.beginReset(code, reason));
   }
 
   abort(error: CoreError): Effect.Effect<void> {
@@ -230,24 +237,53 @@ export class HubTransfer {
     Deferred.doneUnsafe(wake, Effect.void);
   }
 
+  #flushWin(): void {
+    if (this.#winFlushing || this.#consumed <= 0 || this.priority !== 0 || this.#gotFin || this.#remoteEnded || this.#error !== null) return;
+    this.#winFlushing = true;
+    const self = this;
+    this.#fork(Effect.gen(function* () {
+      let shouldContinue = false;
+      try {
+        if (self.priority !== 0 || self.#gotFin || self.#remoteEnded || self.#error !== null || self.#consumed <= 0) return;
+        const credit = self.#consumed;
+        self.#consumed = 0;
+        self.#receiveCredit += credit;
+        const settled = yield* Effect.result(
+          self.#send({ kind: "WIN", id: self.id, flags: 0, credit }).pipe(
+            Effect.timeoutOption(HUB_WIN_ACK_TIMEOUT_MS), // timer: bound background WIN write ack
+          ),
+        );
+        if (settled._tag === "Failure") {
+          if (!self.#gotFin && !self.#remoteEnded && self.#error === null) {
+            self.fail(settled.failure);
+          }
+          return;
+        }
+        shouldContinue = true;
+      } finally {
+        self.#winFlushing = false;
+      }
+      if (shouldContinue && self.#consumed > 0 && !self.#gotFin && !self.#remoteEnded && self.#error === null) {
+        self.#flushWin();
+      }
+    }));
+  }
+
   reply(meta: HubResMeta): WireReply {
     const self = this;
     const take: Effect.Effect<Uint8Array | null, HostError> = Effect.suspend<Uint8Array | null, CoreError, never>(() => {
       if (self.#error !== null) return Effect.fail(self.#error);
       if (self.#gotFin && self.#frames === 0) return Effect.succeed(null);
       return Effect.raceFirst(Queue.take(self.#body), Deferred.await(self.#failed)).pipe(
-        Effect.tap((bytes) => {
-          if (bytes === null) return Effect.void;
+        Effect.tap((bytes) => Effect.sync(() => {
+          if (bytes === null) return;
           self.#queued -= bytes.length;
           self.#frames--;
-          if (self.priority !== 0 || self.#gotFin || self.#remoteEnded) return Effect.void;
+          if (self.priority !== 0 || self.#gotFin || self.#remoteEnded) return;
           self.#consumed += bytes.length;
-          if (self.#consumed < WIN_STEP) return Effect.void;
-          const credit = self.#consumed;
-          self.#consumed = 0;
-          self.#receiveCredit += credit;
-          return self.#send({ kind: "WIN", id: self.id, flags: 0, credit }).pipe(Effect.catchIf(() => self.#remoteEnded, () => Effect.void));
-        }),
+          if (self.#consumed < WIN_STEP) return;
+          self.#flushWin();
+        })),
       );
     });
     return { ...meta, via: "hub", relay: null, body: { take } };

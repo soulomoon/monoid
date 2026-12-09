@@ -1,0 +1,835 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_connects"
+import "station_jobs"
+import "station_sys"
+
+// Peer RPC handlers for `connect.bots`, `connect.route`, and `connect.call`
+// (Node `station/src/connects/workspace.ts` and `station/src/connects/remote.ts`).
+
+let REMOTE_CONNECT_UPLOADS_DIR : String = "remote-connect-uploads"
+let CONNECT_BOTS_MAX : Int = 200
+
+struct ConnectUploadRecord {
+  owner : String
+  dir : String
+  size : Int64
+}
+
+fn connect_upload_owner(workspace : String, local : String, peer : String) -> String {
+  workspace + "\n" + local + "\n" + peer
+}
+
+fn cleanup_stale_connect_uploads(data : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data + "/" + REMOTE_CONNECT_UPLOADS_DIR)
+}
+
+fn connect_effective_ws(entry : host_connects::LiveConnectConfig, home_ws : Option[String]) -> String {
+  if entry.workspace != "" { entry.workspace } else { home_ws.unwrap_or("") }
+}
+
+fn connect_is_routed(entry : host_connects::LiveConnectConfig) -> Bool {
+  (entry.kind == "slack" || entry.kind == "feishu" || entry.kind == "group" || entry.kind == "plugin") && entry.mode != "single-session"
+}
+
+fn connect_peer_ws(req : host_mesh::PeerRequest, request : base_codec::Json, err_msg : String) -> Result[String, String] {
+  if req.workspace == "" || req.allow_rig || req.outside || req.peer == "" {
+    return Err(err_msg)
+  }
+  match prop(request, "as") {
+    Null | Str("") => Ok(req.workspace)
+    Str(as_ws) if as_ws == req.workspace => Ok(req.workspace)
+    _ => Err(err_msg)
+  }
+}
+
+/// Handles `connect.bots` (Node `connects/workspace.ts:249-254`):
+/// filters non-empty strings, takes the FIRST 200 BEFORE deduplicating (matching Node `.filter(...).slice(0, 200)` + `new Set`),
+/// and replaces the peer's stored bot set.
+fn handle_connect_bots(
+  told_bots : Mutex[Map[String, Array[String]]],
+  peer : String,
+  workspace : String,
+  allow_rig : Bool,
+  outside : Bool,
+  request : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  if workspace == "" || allow_rig || outside || peer == "" {
+    return Err("not a station of this workspace")
+  }
+  match prop(request, "as") {
+    Null | Str("") => ()
+    Str(as_ws) if as_ws == workspace => ()
+    _ => return Err("not a station of this workspace")
+  }
+  let bots : Array[String] = []
+  let mut taken = 0
+  match prop(request, "bots") {
+    Arr(items) => {
+      for item in items {
+        match item {
+          Str(s) if s != "" => {
+            if taken >= CONNECT_BOTS_MAX { break }
+            taken = taken + 1
+            if !bots.contains(s) { bots.push(s) }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let m = told_bots.lock()
+  m.set(peer, bots)
+  told_bots.unlock()
+  Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+}
+
+/// Checks whether a message carrying `NOTICE_MARK` was posted by a bot reported via `connect.bots`
+/// (Node `sessions/hub.ts:2906-2911`).
+fn is_told_bot_notice(told_bots : Mutex[Map[String, Array[String]]], user : String, text : String) -> Bool {
+  if user == "" || !text.trim().ends_with(NOTICE_MARK) { return false }
+  let m = told_bots.lock()
+  let mut matched = false
+  for peer in m.keys() {
+    match m.get(peer) {
+      Some(bots) if bots.contains(user) => { matched = true; break }
+      _ => ()
+    }
+  }
+  told_bots.unlock()
+  matched
+}
+
+/// Persists or clears a thread's station route in `connect_threads` (Node `workspace.ts:268-271`).
+fn route_connect_thread_db(
+  db : sql_db::Db,
+  here : String,
+  local : String,
+  channel : String,
+  thread_ts : String,
+  station : Option[String],
+) -> Result[Unit, String] {
+  match station {
+    None => match db.run(
+      "DELETE FROM connect_threads WHERE connect=?1 AND channel=?2 AND thread_ts=?3",
+      [base_codec::json_str(local), base_codec::json_str(channel), base_codec::json_str(thread_ts)],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+    Some(st) if st == "" || st == here => match db.run(
+      "DELETE FROM connect_threads WHERE connect=?1 AND channel=?2 AND thread_ts=?3",
+      [base_codec::json_str(local), base_codec::json_str(channel), base_codec::json_str(thread_ts)],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+    Some(st) => match db.run(
+      "INSERT INTO connect_threads(connect, channel, thread_ts, station) VALUES(?1,?2,?3,?4) ON CONFLICT(connect, channel, thread_ts) DO UPDATE SET station=excluded.station",
+      [
+        base_codec::json_str(local),
+        base_codec::json_str(channel),
+        base_codec::json_str(thread_ts),
+        base_codec::json_str(st),
+      ],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+  }
+}
+
+/// Handles `connect.route` (Node `connects/workspace.ts:256-264`).
+fn handle_connect_route_db(
+  db : sql_db::Db,
+  data : String,
+  here : String,
+  home_ws : Option[String],
+  peer : String,
+  workspace : String,
+  allow_rig : Bool,
+  outside : Bool,
+  request : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  if workspace == "" || allow_rig || outside || peer == "" || here == "" {
+    return Err("no such connect")
+  }
+  match prop(request, "as") {
+    Null | Str("") => ()
+    Str(as_ws) if as_ws == workspace => ()
+    _ => return Err("no such connect")
+  }
+  let known = prop(request, "connect")
+  let (id, origin) = (field(known, "id"), field(known, "origin"))
+  if id == "" || origin == "" { return Err("no such connect") }
+  // (a connect plugin's threads, handed on with it: plugin_connect_peer.pion)
+  if origin == PLUGIN_ORIGIN { return plugin_routes_kept(db, data, here, peer, workspace, id, prop(request, "threads")) }
+  let local = connect_local_of(id, origin, here)
+  let entry = match local_connect_entry(data, local) {
+    Some(c) => c
+    None => return Err("no such connect")
+  }
+  if connect_effective_ws(entry, home_ws) != workspace {
+    return Err("no such connect")
+  }
+  let channel = match base_codec::json_get(request, "channel") {
+    Some(Str(s)) => s
+    _ => return Err("no such thread")
+  }
+  let thread_ts = match base_codec::json_get(request, "threadTs") {
+    Some(Str(s)) => s
+    _ => return Err("no such thread")
+  }
+  let station_opt = match base_codec::json_get(request, "station") {
+    Some(Str(s)) => Some(s)
+    _ => None
+  }
+  route_connect_thread_db(db, here, local, channel, thread_ts, station_opt)?
+  Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+}
+
+fn connect_upload_basename(raw : String) -> String {
+  let mut idx = -1
+  for i in 0..<raw.length() {
+    let ch = raw.code_unit_at(i)
+    if ch == 47 || ch == 92 { idx = i }
+  }
+  let name = if idx >= 0 { raw.slice(idx + 1, raw.length()) } else { raw }
+  if name == "" || name == "." || name == ".." { "file" } else { name }
+}
+
+/// Validates and claims server-issued upload records for `post`/`begin`, verifying exact ownership
+/// (`workspace`, `connect`, `peer`) so callers can never delete or reference unowned paths.
+fn claim_connect_upload_files(
+  uploads : Mutex[Map[String, ConnectUploadRecord]],
+  owner : String,
+  files_json : base_codec::Json,
+) -> Result[(Array[(String, String, Int64)], Array[String]), String] {
+  let items = values(files_json)
+  if items.length() == 0 { return Ok(([], [])) }
+  let m = uploads.lock()
+  let claimed : Array[(String, String, Int64)] = []
+  let dirs : Array[String] = []
+  let keys : Array[String] = []
+  for item in items {
+    let p = field(item, "path")
+    let rec = match m.get(p) {
+      Some(r) if r.owner == owner => r
+      _ => {
+        uploads.unlock()
+        return Err("that file did not come here")
+      }
+    }
+    let name = optional(field(item, "name")).unwrap_or(connect_upload_basename(p))
+    claimed.push((p, name, rec.size))
+    if !dirs.contains(rec.dir) { dirs.push(rec.dir) }
+    keys.push(p)
+  }
+  for k in keys { let _ = m.remove(k) }
+  uploads.unlock()
+  Ok((claimed, dirs))
+}
+
+fn cleanup_connect_upload_dirs(dirs : Array[String]) -> Unit {
+  for dir in dirs {
+    if dir != "" { let _ = (station_jobs::sys_fs().remove_dir_all)(dir) }
+  }
+}
+
+/// Atomically checks and records a thread route in `connect_threads` inside a single transaction,
+/// propagating any SQLite write error rather than silently succeeding.
+fn record_connect_call_route(
+  data : String,
+  here : String,
+  local : String,
+  channel : String,
+  thread_ts : String,
+  peer : String,
+  check_existing : Bool,
+) -> Result[Unit, String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err("could not persist connect route: " + e.message)
+  }
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    if check_existing {
+      if t.first(
+        "SELECT station FROM connect_threads WHERE connect=?1 AND channel=?2 AND thread_ts=?3 LIMIT 1",
+        [base_codec::json_str(local), base_codec::json_str(channel), base_codec::json_str(thread_ts)],
+      )?.is_some() {
+        return Ok(())
+      }
+      if t.first(
+        "SELECT 1 FROM threads t JOIN thread_sessions m ON m.thread=t.id WHERE t.channel=?1 AND t.thread_ts=?2 AND m.connect=?3 LIMIT 1",
+        [base_codec::json_str(channel), base_codec::json_str(thread_ts), base_codec::json_str(local)],
+      )?.is_some() {
+        return Ok(())
+      }
+    }
+    let _ = t.run(
+      "INSERT INTO connect_threads(connect, channel, thread_ts, station) VALUES(?1,?2,?3,?4) ON CONFLICT(connect, channel, thread_ts) DO UPDATE SET station=excluded.station",
+      [
+        base_codec::json_str(local),
+        base_codec::json_str(channel),
+        base_codec::json_str(thread_ts),
+        base_codec::json_str(peer),
+      ],
+    )?
+    Ok(())
+  })
+  db.close()
+  match res {
+    Ok(_) => Ok(())
+    Err(e) => Err("could not persist connect route: " + e.message)
+  }
+}
+
+/// Executes `connect.call` off the sessions actor (on the 8-worker `connect_pool`), matching Node
+/// `connects/remote.ts:447-524` + `connects/workspace.ts:205-241`.
+fn execute_connect_call(
+  w_opt : Option[World],
+  data : String,
+  here : String,
+  home_ws : Option[String],
+  peer : String,
+  workspace : String,
+  raw : Option[String],
+  spool : Option[host_mesh::Spooled],
+  uploads : Mutex[Map[String, ConnectUploadRecord]],
+  request : base_codec::Json,
+  groups : Option[host_connects::GroupBridge] = None,
+  stands : Option[Mutex[Map[String, String]]] = None,
+  stop : Option[host_runtime::CancelToken] = None,
+) -> Result[host_mesh::PeerAnswer, String] {
+  if workspace == "" || peer == "" || here == "" {
+    return Err("that connect does not run on this station")
+  }
+  let op = field(request, "op")
+  let known = prop(request, "connect")
+  let (id, origin) = (field(known, "id"), field(known, "origin"))
+  if id == "" || origin == "" { return Err("that connect does not run on this station") }
+  if origin == PLUGIN_ORIGIN { return plugin_connect_call(data, here, workspace, id, request) }
+  let local = connect_local_of(id, origin, here)
+  let entry = match local_connect_entry(data, local) {
+    Some(c) if c.enabled && connect_effective_ws(c, home_ws) == workspace => c
+    _ => return Err("that connect does not run on this station")
+  }
+  let home_str = home_ws.unwrap_or("")
+  let args = values(prop(request, "args"))
+  let uploads_root = data + "/" + REMOTE_CONNECT_UPLOADS_DIR
+  let owner = connect_upload_owner(workspace, local, peer)
+  match op {
+    "upload" => {
+      let fname = if args.length() > 0 { connect_upload_basename(field(args[0], "name")) } else { "file" }
+      let token = match station_sys::random_hex(16) { Ok(h) => h; Err(e) => return Err(e) }
+      let dir = uploads_root + "/" + token
+      if !station_sys::mkdir_p(dir) { return Err("could not store uploaded file") }
+      let path = dir + "/" + fname
+      let size = match spool {
+        Some(sp) => {
+          if sp.error != "" {
+            cleanup_connect_upload_dirs([dir])
+            return Err(sp.error)
+          }
+          if !station_sys::rename(sp.path, path) {
+            cleanup_connect_upload_dirs([dir])
+            return Err("could not move spooled upload")
+          }
+          match (station_jobs::sys_fs().stat)(path) {
+            Some(st) => st.size
+            None => 0L
+          }
+        }
+        None => match raw {
+          Some(b) => {
+            let bs = b.to_bytes()
+            if !station_sys::write_file_atomic(path, bs, mode=384) {
+              cleanup_connect_upload_dirs([dir])
+              return Err("could not write uploaded file")
+            }
+            bs.length().to_int64()
+          }
+          None => {
+            cleanup_connect_upload_dirs([dir])
+            return Err("no file came")
+          }
+        }
+      }
+      let m = uploads.lock()
+      m.set(path, ConnectUploadRecord::{ owner, dir, size })
+      uploads.unlock()
+      Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_obj([("path", base_codec::json_str(path))]))]), None))
+    }
+    "post" => {
+      let thread = if args.length() > 0 { args[0] } else { base_codec::json_null() }
+      let text = if args.length() > 1 { match args[1] { Str(s) => s; v => base_codec::json_stringify(v) } } else { "" }
+      let files_json = if args.length() > 2 { args[2] } else { base_codec::json_arr([]) }
+      let card_opt = if args.length() > 3 && args[3] is Obj(_) { Some(args[3]) } else { None }
+      let (kept, dirs) = claim_connect_upload_files(uploads, owner, files_json)?
+      let channel = field(thread, "channel")
+      let thread_ts = field(thread, "threadTs")
+      let explicit_reply = field(thread, "replyTo")
+      let kept_paths : Array[String] = []
+      for k in kept { kept_paths.push(k.0) }
+      let res = match (w_opt, entry.kind) {
+        (Some(w), "slack") => match slack_call_post(w, data, local, workspace, home_str, channel, thread_ts, text, kept, card_opt) {
+          Ok((first, last_ts, last_text, card_ts)) => {
+            slack_heard_mine(stands, local, channel, thread_ts, last_ts, last_text)
+            Ok(if card_ts != "" { card_ts } else { first })
+          }
+          Err(e) => Err(e)
+        }
+        (Some(w), "feishu") => {
+          let (reply_target, in_thread) = if explicit_reply != "" {
+            (Some(explicit_reply), true)
+          } else {
+            match host_connects::feishu_threads_topic_root(data, local, thread_ts) {
+              Some(root) if root != "" => (Some(root), true)
+              _ => (None, false)
+            }
+          }
+          host_connects::feishu_post_message(w, data, local, workspace, home_str, channel, reply_target, text, kept_paths, card_opt, reply_in_thread=in_thread, card_thread_ts=thread_ts)
+        }
+        (Some(w), "group") => group_call_post(w, groups, local, workspace, channel, thread_ts, text, kept, card_opt)
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+      cleanup_connect_upload_dirs(dirs)
+      let ts = res?
+      if entry.kind == "feishu" { feishu_mark_spoke(stands, local, channel, thread_ts) }
+      Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_str(ts))]), None))
+    }
+    "begin" => {
+      let target = if args.length() > 0 { match args[0] { Str(s) => s; v => base_codec::json_stringify(v) } } else { "" }
+      let text = if args.length() > 1 { match args[1] { Str(s) => s; v => base_codec::json_stringify(v) } } else { "" }
+      let title = if args.length() > 2 { field_or_str(args[2]) } else { "" }
+      let files_json = if args.length() > 3 { args[3] } else { base_codec::json_arr([]) }
+      let card_opt = if args.length() > 4 && args[4] is Obj(_) { Some(args[4]) } else { None }
+      let (kept, dirs) = claim_connect_upload_files(uploads, owner, files_json)?
+      let kept_paths : Array[String] = []
+      for k in kept { kept_paths.push(k.0) }
+      let res = match (w_opt, entry.kind) {
+        (Some(w), "slack") => match slack_call_post(w, data, local, workspace, home_str, target, "", text, kept, card_opt) {
+          Ok((ts, last_ts, last_text, card_ts)) => {
+            slack_heard_mine(stands, local, target, ts, last_ts, last_text)
+            Ok((target, ts, if card_ts != "" { card_ts } else { ts }, false))
+          }
+          Err(e) => Err(e)
+        }
+        (Some(w), "feishu") => host_connects::feishu_begin_message(w, data, local, workspace, home_str, target, text, kept_paths, card_opt)
+        (Some(w), "group") => group_call_begin(w, groups, local, workspace, target, text, title, kept, card_opt)
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+      cleanup_connect_upload_dirs(dirs)
+      let (ch, tts, ts, joined) = res?
+      if peer != "self" && peer != here && connect_is_routed(entry) && ch != "" && tts != "" {
+        record_connect_call_route(data, here, local, ch, tts, peer, false)?
+      }
+      let fields : Array[(String, base_codec::Json)] = [
+        ("thread", base_codec::json_obj([("channel", base_codec::json_str(ch)), ("threadTs", base_codec::json_str(tts))])),
+        ("ts", base_codec::json_str(ts)),
+      ]
+      if entry.kind == "feishu" { fields.push(("joined", base_codec::json_bool(joined))) }
+      Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_obj(fields))]), None))
+    }
+    "edit" => {
+      match stop { Some(tok) if host_runtime::cancelled(tok) => return Err("Slack chat.update cancelled"); _ => () }
+      let thread = if args.length() > 0 { args[0] } else { base_codec::json_null() }
+      let ts = if args.length() > 1 { field_or_str(args[1]) } else { "" }
+      let text = if args.length() > 2 { field_or_str(args[2]) } else { "" }
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") => {
+          if station_connects::split_for_slack(text, 3500).length() != 1 {
+            return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_bool(false))]), None))
+          }
+          let blocks = station_connects::slack_markdown_blocks(text)
+          // (where the thread stands, said under it, stays)
+          match slack_edited_mine(stands, local, field(thread, "channel"), field(thread, "threadTs"), ts, text) {
+            Some(line) => blocks.push(line)
+            None => ()
+          }
+          let ok = host_connects::slack_edit_message(w, data, local, workspace, home_str, field(thread, "channel"), ts, text, blocks=Some(base_codec::json_arr(blocks)), stop=stop)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_bool(ok))]), None))
+        }
+        (Some(w), "feishu") => {
+          let ok = host_connects::feishu_edit_message(w, data, local, workspace, home_str, ts, text)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_bool(ok))]), None))
+        }
+        (Some(w), "group") => {
+          let ok = group_call_edit(w, groups, local, workspace, field(thread, "channel"), field(thread, "threadTs"), ts, text)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_bool(ok))]), None))
+        }
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+    }
+    "cardEnded" => {
+      match stop { Some(tok) if host_runtime::cancelled(tok) => return Err("Slack chat.update cancelled"); _ => () }
+      let thread = if args.length() > 0 { args[0] } else { base_codec::json_null() }
+      let ts = if args.length() > 1 { field_or_str(args[1]) } else { "" }
+      let said = if args.length() > 2 { field_or_str(args[2]) } else { "" }
+      let card = if args.length() > 3 { args[3] } else { base_codec::json_null() }
+      let end_why = if args.length() > 4 { field(args[4], "why") } else { "" }
+      let end_by_ts = if args.length() > 4 { field(args[4], "byTs") } else { "" }
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") => {
+          let blocks = station_connects::slack_markdown_blocks(if said != "" { said } else { "…" })
+          let _ = host_connects::slack_edit_message(w, data, local, workspace, home_str, field(thread, "channel"), ts, if said != "" { said } else { "…" }, blocks=Some(base_codec::json_arr(blocks)), stop=stop)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_null())]), None))
+        }
+        (Some(w), "feishu") => {
+          host_connects::feishu_card_ended(w, data, local, workspace, home_str, ts, said, card, end_why, end_by_ts=end_by_ts)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_null())]), None))
+        }
+        (Some(_), "group") => {
+          match groups {
+            Some(g) => {
+              let sp = field(thread, "channel")
+              let _ = g.notify_card_ended(local, workspace, sp, host_connects::group_topic_of_thread(sp, field(thread, "threadTs")), ts)
+            }
+            None => ()
+          }
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_null())]), None))
+        }
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+    }
+    "history" => {
+      // Node remote.ts:410 sends `[thread, before, limit]` (also accept legacy 2-arg `[thread, limit]`).
+      let thread = if args.length() > 0 { args[0] } else { base_codec::json_null() }
+      let (before, limit) = if args.length() >= 3 {
+        (field_or_str(args[1]), match args[2] { Num(n, _) => n.to_int(); _ => 50 })
+      } else if args.length() == 2 {
+        match args[1] {
+          Num(n, _) => ("", n.to_int())
+          Str(b) => (b, 50)
+          _ => ("", 50)
+        }
+      } else {
+        ("", 50)
+      }
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") => {
+          let msgs = host_connects::slack_thread_history(w, data, local, workspace, home_str, "", field(thread, "channel"), field(thread, "threadTs"), before, limit)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", msgs)]), None))
+        }
+        (Some(w), "feishu") => {
+          let msgs = host_connects::feishu_thread_history(w, data, local, workspace, home_str, field(thread, "threadTs"), before, limit)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", msgs)]), None))
+        }
+        (Some(w), "group") => {
+          let msgs = group_call_history(w, groups, local, workspace, field(thread, "channel"), field(thread, "threadTs"), before, limit)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", msgs)]), None))
+        }
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+    }
+    "api" => {
+      let api_method = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+      let api_params = if args.length() > 1 && args[1] is Obj(_) { args[1] } else { base_codec::json_obj([]) }
+      let raw_resp = match (w_opt, entry.kind) {
+        (Some(w), "slack") => host_connects::slack_api_call(w, data, local, workspace, home_str, api_method, api_params)?
+        (Some(w), "feishu") => {
+          let (resp, head) = host_connects::feishu_api_call_with_head(w, data, local, workspace, home_str, api_method, api_params)?
+          let ct = host_connects::http_header_value(head, "content-type")
+          if ct != "" && !http::ascii_lower(ct).contains("json") {
+            let disp = host_connects::http_header_value(head, "content-disposition")
+            let ff : Array[(String, base_codec::Json)] = [("contentType", base_codec::json_str(ct))]
+            if disp != "" { ff.push(("disposition", base_codec::json_str(disp))) }
+            let result = base_codec::json_obj([("feishuFile", base_codec::json_obj(ff))])
+            return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", result)]), Some(resp.to_bytes())))
+          }
+          resp
+        }
+        (None, "slack") | (None, "feishu") => return Err("world unavailable")
+        _ => return Err("that connect has no such call")
+      }
+      let parsed = match base_codec::json_parse(raw_resp) {
+        Ok(v) => v
+        Err(_) => base_codec::json_str(raw_resp)
+      }
+      if entry.kind == "slack" && entry.mode != "single-session" && peer != "self" && peer != here && host_connects::is_slack_write_method(api_method) {
+        let named = field(api_params, "thread_ts")
+        let fresh = if api_method == "chat.postMessage" { field(parsed, "ts") } else { "" }
+        let ch = if fresh != "" && field(parsed, "channel") != "" { field(parsed, "channel") } else { optional(field(api_params, "channel")).unwrap_or(field(api_params, "channel_id")) }
+        let tts = if named != "" { named } else { fresh }
+        if ch != "" && tts != "" {
+          record_connect_call_route(data, here, local, ch, tts, peer, true)?
+        }
+      }
+      let files = if entry.kind == "slack" { host_connects::slack_answer_files(parsed) } else { [] }
+      let result = base_codec::json_obj([("answer", parsed), ("files", base_codec::json_arr(files))])
+      Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", result)]), None))
+    }
+    "download" => {
+      let url = if args.length() > 0 { field(args[0], "url") } else { "" }
+      let body_bytes = match (w_opt, entry.kind) {
+        (Some(w), "slack") => host_connects::slack_download_private(w, data, local, workspace, home_str, url)?.to_bytes()
+        (Some(w), "feishu") => host_connects::feishu_download_resource(w, data, local, workspace, home_str, url)?.to_bytes()
+        (Some(w), "group") => group_call_download(w, groups, local, workspace, url)?
+        (None, "slack") | (None, "feishu") | (None, "group") => return Err("world unavailable")
+        _ => return Err("that connect has no such call")
+      }
+      Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("size", base_codec::json_int(body_bytes.length()))]), Some(body_bytes)))
+    }
+    "person" | "userName" | "userEmail" => {
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") => {
+          let uid = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+          let u = host_connects::slack_user_info(w, data, local, workspace, home_str, uid)?
+          let prof = prop(u, "profile")
+          let name = optional(field(prof, "display_name")).unwrap_or(optional(field(prof, "real_name")).unwrap_or(field(u, "name")))
+          let email = field(prof, "email")
+          let res = if op == "userName" { nullable_text(name) } else if op == "userEmail" { nullable_text(email) } else if name == "" { base_codec::json_null() } else { base_codec::json_obj([("name", base_codec::json_str(name)), ("email", base_codec::json_str(email))]) }
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", res)]), None))
+        }
+        (Some(w), "feishu") => {
+          let uid = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+          let res = match host_connects::feishu_user_info(w, data, local, workspace, home_str, uid) {
+            Ok(u) => {
+              let name = field(u, "name")
+              let email = field(u, "email")
+              if op == "userName" { nullable_text(name) } else if op == "userEmail" { nullable_text(email) } else if name == "" && email == "" { base_codec::json_null() } else { base_codec::json_obj([("name", base_codec::json_str(name)), ("email", base_codec::json_str(email))]) }
+            }
+            Err(_) => base_codec::json_null()
+          }
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", res)]), None))
+        }
+        (Some(w), "group") => {
+          let uid = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+          let res = if op == "userEmail" {
+            base_codec::json_null()
+          } else {
+            let name = group_call_lookup_name(w, groups, local, false, uid)
+            if op == "userName" { nullable_text(name) } else if name == "" { base_codec::json_null() } else { base_codec::json_obj([("name", base_codec::json_str(name)), ("email", base_codec::json_str(""))]) }
+          }
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", res)]), None))
+        }
+        _ => Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_null())]), None))
+      }
+    }
+    "channel" | "channelName" => {
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") => {
+          let cid = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+          let ch = host_connects::slack_channel_info(w, data, local, workspace, home_str, cid)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", nullable_text(field(ch, "name")))]), None))
+        }
+        (Some(w), "feishu") => {
+          let cid = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+          let res = match host_connects::feishu_chat_info(w, data, local, workspace, home_str, cid) {
+            Ok(ch) => nullable_text(field(ch, "name"))
+            Err(_) => base_codec::json_null()
+          }
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", res)]), None))
+        }
+        (Some(w), "group") => {
+          let cid = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+          let name = group_call_lookup_name(w, groups, local, true, cid)
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", nullable_text(name))]), None))
+        }
+        _ => Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_null())]), None))
+      }
+    }
+    "working" => {
+      let thread = if args.length() > 0 { args[0] } else { base_codec::json_null() }
+      let mts = if args.length() > 1 { optional(field_or_str(args[1])) } else { None }
+      let status_text = if args.length() > 2 { field_or_str(args[2]) } else { "" }
+      let page_url = if args.length() > 3 { field_or_str(args[3]) } else { "" }
+      let ch = field(thread, "channel")
+      let tts = field(thread, "threadTs")
+      match (w_opt, entry.kind, groups) {
+        (Some(w), "slack", _) => {
+          let skey = "slack-work:\n" + local + "\n" + ch + "\n" + tts
+          stands_set(
+            stands,
+            skey,
+            host_connects::slack_call_working(
+              w,
+              data,
+              local,
+              workspace,
+              home_str,
+              ch,
+              tts,
+              mts,
+              status_text,
+              stands_get(stands, skey),
+            ),
+          )
+          // (it works again: where it stood is no longer so)
+          if status_text != "" && stands_get(stands, slack_stands_key(local, ch, tts)) != "" {
+            let _ = slack_call_stands_at(w, data, local, workspace, home_str, stands, ch, tts, base_codec::json_null())
+          }
+        }
+        (Some(w), "feishu", _) => feishu_working_dispatch(w, data, local, workspace, home_str, stands, ch, tts, mts, status_text, page_url)
+        (Some(_), "group", Some(bridge)) if ch != "" => {
+          let _ = bridge.send_outbound(local, host_connects::GroupOutboundCmd::Live(workspace, ch, host_connects::group_topic_of_thread(ch, tts), status_text, mts))
+        }
+        _ => ()
+      }
+      Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_null())]), None))
+    }
+    "standsAt" => {
+      let thread = if args.length() > 0 { args[0] } else { base_codec::json_null() }
+      let st_arg = if args.length() > 1 { args[1] } else { base_codec::json_null() }
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") => slack_call_stands_at(w, data, local, workspace, home_str, stands, field(thread, "channel"), field(thread, "threadTs"), st_arg)?
+        _ => ()
+      }
+      Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_null())]), None))
+    }
+    "userOf" => {
+      let email = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") | (Some(w), "feishu") | (Some(w), "group") => {
+          let via = match connect_relay_via(data, local, entry.kind, entry.feishu_domain) {
+            Some(v) => v
+            None => return Err("that connect does not run on this station")
+          }
+          let res = match relay_user_of(w, via, email) {
+            Some(uid) => base_codec::json_str(uid)
+            None => base_codec::json_null()
+          }
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", res)]), None))
+        }
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+    }
+    "places" => {
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") | (Some(w), "feishu") => {
+          let via = match connect_relay_via(data, local, entry.kind, entry.feishu_domain) {
+            Some(v) => v
+            None => return Err("that connect does not run on this station")
+          }
+          let gb = groups.unwrap_or(host_connects::GroupBridge::new())
+          let list = relay_places_of(w, gb, via)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_arr(list))]), None))
+        }
+        (Some(w), "group") => {
+          let gb = groups.unwrap_or(host_connects::GroupBridge::new())
+          let list = if gb.has_worker(local) {
+            match connect_relay_via(data, local, entry.kind, entry.feishu_domain) {
+              Some(via) => relay_places_of(w, gb, via)?
+              None => []
+            }
+          } else {
+            []
+          }
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_arr(list))]), None))
+        }
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+    }
+    "peopleIn" => {
+      let ch = if args.length() > 0 { field_or_str(args[0]) } else { "" }
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") | (Some(w), "feishu") => {
+          let via = match connect_relay_via(data, local, entry.kind, entry.feishu_domain) {
+            Some(v) => v
+            None => return Err("that connect does not run on this station")
+          }
+          let gb = groups.unwrap_or(host_connects::GroupBridge::new())
+          let list = relay_people_of(w, gb, via, ch)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_arr(list))]), None))
+        }
+        (Some(w), "group") => {
+          let gb = groups.unwrap_or(host_connects::GroupBridge::new())
+          let list = if gb.has_worker(local) {
+            match connect_relay_via(data, local, entry.kind, entry.feishu_domain) {
+              Some(via) => relay_people_of(w, gb, via, ch)?
+              None => []
+            }
+          } else {
+            []
+          }
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", base_codec::json_arr(list))]), None))
+        }
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+    }
+    "findNoticeInHistory" => {
+      let thread = if args.length() > 0 { args[0] } else { base_codec::json_null() }
+      let opts = if args.length() > 1 { args[1] } else { base_codec::json_obj([]) }
+      match (w_opt, entry.kind) {
+        (Some(w), "slack") => {
+          let found = host_connects::slack_find_notice_in_history(w, data, local, workspace, home_str, "", field(thread, "channel"), field(thread, "threadTs"), opts)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", found)]), None))
+        }
+        (Some(w), "feishu") => {
+          let found = host_connects::feishu_find_notice_in_history(w, data, local, workspace, home_str, field(thread, "channel"), field(thread, "threadTs"), opts)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", found)]), None))
+        }
+        (Some(w), "group") => {
+          let found = group_call_find_notice(w, groups, local, workspace, field(thread, "channel"), field(thread, "threadTs"), opts)?
+          Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("result", found)]), None))
+        }
+        (None, "slack") | (None, "feishu") | (None, "group") => Err("world unavailable")
+        _ => Err("that connect has no such call")
+      }
+    }
+    _ => Err("no such call")
+  }
+}
+
+fn field_or_str(v : base_codec::Json) -> String {
+  match v { Str(s) => s; _ => "" }
+}
+
+struct PeerConnectCall {
+  ask : host_mesh::PeerRequest
+  data : String
+  here : String
+  home : Option[String]
+  stop : host_runtime::CancelToken
+  uploads : Mutex[Map[String, ConnectUploadRecord]]
+  stands : Mutex[Map[String, String]]
+  groups : host_connects::GroupBridge
+}
+
+fn PeerConnectCall::run(self : PeerConnectCall, w : World) -> Unit {
+  if self.ask.is_cancelled() || host_runtime::cancelled(self.stop) {
+    self.ask.discard_spool()
+    return
+  }
+  let request = match base_codec::json_parse(self.ask.request) {
+    Ok(v) => v
+    Err(e) => { self.ask.discard_spool(); self.ask.answer(Err(e)); return }
+  }
+  let res = execute_connect_call(Some(w), self.data, self.here, self.home, self.ask.peer, self.ask.workspace, self.ask.raw, self.ask.spool, self.uploads, request, groups=Some(self.groups), stands=Some(self.stands), stop=Some(self.stop))
+  if field(request, "op") != "upload" || res.is_err() { self.ask.discard_spool() }
+  self.ask.answer(res)
+}
+
+fn Remoting::connect_bots(self : Remoting, req : host_mesh::PeerRequest, request : base_codec::Json) -> Unit {
+  reply_peer(req, handle_connect_bots(self.told_bots, req.peer, req.workspace, req.allow_rig, req.outside, request))
+}
+
+fn Remoting::connect_route(self : Remoting, w : World, req : host_mesh::PeerRequest, request : base_codec::Json) -> Unit {
+  let here = field(self.cloud_state(), "station")
+  reply_peer(req, handle_connect_route_db(self.db, self.data, here, home_workspace(w, self.data), req.peer, req.workspace, req.allow_rig, req.outside, request))
+}
+
+fn Remoting::connect_call(self : Remoting, w : World, owner : TurnOwner, connect_pool : WaitPool, req : host_mesh::PeerRequest, request : base_codec::Json) -> Unit {
+  let _ = match connect_peer_ws(req, request, "that connect does not run on this station") {
+    Ok(v) => v
+    Err(e) => { req.discard_spool(); req.answer(Err(e)); return }
+  }
+  let job = PeerConnectCall(PeerConnectCall::{ ask: req, data: self.data, here: field(self.cloud_state(), "station"), home: home_workspace(w, self.data), stop: owner.stop, uploads: self.connect_uploads, stands: self.connect_stands, groups: owner.group_bridge })
+  if !connect_pool.submit(job) {
+    req.discard_spool()
+    req.answer(Err("station is busy; retry shortly"))
+  }
+}

@@ -274,6 +274,96 @@ describe("Colab sandboxes' pool", () => {
     assert.deepEqual([...fake.held.keys()].sort(), [gone.vm, held.vm].sort());
     assert.deepEqual(Object.keys(state().vms), [held.vm]);
   });
+
+  test("reap retains expired local VM state and file when credentials are temporarily missing, then stops and cleans up once credentials return", () => {
+    const accts = makeAccounts("a");
+    const fake = fakeColab({ serverEndpoints: { a: [] } });
+    const vm = acquire(pool, "G4", "s-missing-cred", accts, fake.io);
+    const vmPath = join(pool, "vms", `${vm.vm}.json`);
+    mkdirSync(join(pool, "vms"), { recursive: true });
+    writeFileSync(vmPath, JSON.stringify({ [vm.vm]: { endpoint: "m-1" } }));
+    release(pool, vm.vm, fake.io);
+    fake.advance(KEEP_WARM_MS + 10);
+
+    // Round 1: credentials temporarily absent -> 0 stop calls, 0 false stopped, local VM file & state preserved.
+    assert.deepEqual(reap(pool, [], fake.io), []);
+    assert.equal(fake.calls.filter((c) => c.args[0] === "stop").length, 0);
+    assert.equal(existsSync(vmPath), true, "VM record file must be preserved while credentials are missing");
+    assert.equal(state().vms[vm.vm]?.state, "ready", "VM state must remain ready for next round retry");
+
+    // Round 2: credentials restored -> real stop invoked and local VM file/state cleaned up.
+    assert.deepEqual(reap(pool, accts, fake.io), [vm.vm]);
+    assert.equal(fake.calls.filter((c) => c.args[0] === "stop" && c.args[2] === vm.vm).length, 1);
+    assert.equal(existsSync(vmPath), false, "VM record file removed after confirmed stop");
+    assert.equal(state().vms[vm.vm], undefined, "VM removed from state after confirmed stop");
+  });
+
+  test("reap restores retryable state when stop throws ENOENT or returns non-zero, then stops on the next round", () => {
+    const accts = makeAccounts("a");
+    const fake = fakeColab({ serverEndpoints: { a: ["m-retry"] } });
+    const vm = acquire(pool, "G4", "s-stop-fail", accts, fake.io);
+    const vmPath = join(pool, "vms", `${vm.vm}.json`);
+    mkdirSync(join(pool, "vms"), { recursive: true });
+    writeFileSync(vmPath, JSON.stringify({ [vm.vm]: { endpoint: "m-retry" } }));
+    release(pool, vm.vm, fake.io);
+    fake.advance(KEEP_WARM_MS + 10);
+
+    // Round 1a: stop throws ENOENT (credentials disappeared after enumeration) -> state restored to ready, VM retained.
+    const origColab = fake.io.colab;
+    let mode: "throw" | "fail" | "ok" = "throw";
+    fake.io.colab = (account: Account, name: string | null, args: string[]) => {
+      if (args[0] === "stop" && mode === "throw") {
+        const err = Object.assign(new Error("ENOENT: colab-auth.json"), { code: "ENOENT" });
+        throw err;
+      }
+      if (args[0] === "stop" && mode === "fail") {
+        fake.calls.push({ account: account.id, vm: name, args });
+        return { code: 1, out: "DNS lookup failed: host not found" };
+      }
+      return origColab(account, name, args);
+    };
+    assert.deepEqual(reap(pool, accts, fake.io), []);
+    assert.equal(existsSync(vmPath), true, "VM record file preserved after ENOENT throw");
+    assert.equal(state().vms[vm.vm]?.state, "ready", "VM state restored to ready after ENOENT throw");
+
+    // Round 1b: stop returns non-zero transient error -> state restored to ready, VM retained.
+    mode = "fail";
+    assert.deepEqual(reap(pool, accts, fake.io), []);
+    assert.equal(existsSync(vmPath), true, "VM record file preserved after non-zero stop");
+    assert.equal(state().vms[vm.vm]?.state, "ready", "VM state restored to ready after non-zero stop");
+
+    // Round 2: stop succeeds -> VM stopped and local state/file cleaned up.
+    mode = "ok";
+    assert.deepEqual(reap(pool, accts, fake.io), [vm.vm]);
+    assert.equal(existsSync(vmPath), false, "VM record file removed after confirmed stop");
+    assert.equal(state().vms[vm.vm], undefined, "VM removed from state after confirmed stop");
+  });
+
+  test("reap retains dead-starting VM with vm file when account credentials are missing, then stops once credentials return", () => {
+    const accts = makeAccounts("a");
+    const fake = fakeColab({ serverEndpoints: { a: [] } });
+    const vm = "g4-deadcred";
+    const vmPath = join(pool, "vms", `${vm}.json`);
+    mkdirSync(join(pool, "vms"), { recursive: true });
+    writeFileSync(vmPath, JSON.stringify({ [vm]: { endpoint: "m-dead" } }));
+    writeFileSync(join(pool, "state.json"), JSON.stringify({
+      vms: { [vm]: { account: "a", gpu: "G4", state: "starting", holder: 99999999, chat: "s-dead", used: 0 } },
+      queue: [],
+      refused: {},
+    }));
+
+    // Round 1: credentials missing -> dead-starting VM with vmFile is NOT stopped or deleted.
+    assert.deepEqual(reap(pool, [], fake.io), []);
+    assert.equal(fake.calls.filter((c) => c.args[0] === "stop").length, 0);
+    assert.equal(existsSync(vmPath), true, "dead-starting VM file preserved while credentials are missing");
+    assert.equal(state().vms[vm]?.state, "starting", "dead-starting VM state preserved for retry");
+
+    // Round 2: credentials return -> dead-starting VM is stopped and cleaned up.
+    assert.deepEqual(reap(pool, accts, fake.io), [vm]);
+    assert.equal(fake.calls.filter((c) => c.args[0] === "stop" && c.args[2] === vm).length, 1);
+    assert.equal(existsSync(vmPath), false, "dead-starting VM file removed after confirmed stop");
+    assert.equal(state().vms[vm], undefined, "dead-starting VM removed from state after confirmed stop");
+  });
   test("a master connection's socket path stays short however long the pool's path, and differs by pool", () => {
     const longPool = join(pool, "x".repeat(160));
     const sock = controlPathOf(longPool, "a100-12345678");

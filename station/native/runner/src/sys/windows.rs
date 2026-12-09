@@ -29,26 +29,34 @@ use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, GetStdHandle, HPCON, ResizePseudoConsole, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE, SetStdHandle,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+    Thread32Next,
+};
 use windows_sys::Win32::System::IO::{CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus, OVERLAPPED};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, CreatePipe, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken, OpenThread, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, THREAD_SUSPEND_RESUME, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, THREAD_SUSPEND_RESUME, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::Signal;
+use crate::job_memory;
 use crate::shim::{self, Named, Runs};
 
 /// The exit code of an agent this runner ended (what a signal's death is elsewhere).
@@ -509,6 +517,8 @@ pub fn spawn(
 ) -> io::Result<(Proc, Agent, Option<Box<dyn Write + Send>>, Box<dyn Read + Send>, Box<dyn Read + Send>)> {
     keep_stdio();
     let job = new_job()?;
+    // An agent's own commands (its shell's) fenced as a job's are: most heavy work an agent does runs there.
+    limit_job(&job, 0)?;
     let (mut child, process) = start_in_job(&job, program, args, cwd, true)?;
     let pid = child.id() as i32;
     let stdin = child.stdin.take().map(|s| Box::new(s) as Box<dyn Write + Send>);
@@ -528,6 +538,8 @@ pub fn spawn_pty(
 ) -> io::Result<(Proc, Agent, Box<dyn Write + Send>, Box<dyn Read + Send>, PtyMaster)> {
     keep_stdio();
     let job = new_job()?;
+    // A terminal's commands fenced as a job's are (the Pion station's terminals: host_connects' connects_sys.c).
+    limit_job(&job, 0)?;
 
     let (mut in_read, mut in_write) = (null_mut(), null_mut());
     // SAFETY: non-inheritable anonymous pipes (`lpPipeAttributes` is null).
@@ -718,6 +730,135 @@ fn new_job() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(job as RawHandle) })
 }
 
+/// Sets `job`'s limits to `flags` and the memory fence (job_memory.rs), on what the machine has. Where the fence is
+/// refused (an older system, a job holding this one that will not have it) it is said on stderr and the job runs on
+/// `flags` alone: a job is never kept from starting for its fence.
+fn limit_job(job: &OwnedHandle, flags: JOB_OBJECT_LIMIT) -> io::Result<()> {
+    let set = |flags: JOB_OBJECT_LIMIT, memory: usize| -> io::Result<()> {
+        // SAFETY: our own job; the structure lives through the call.
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = flags;
+            limits.JobMemoryLimit = memory;
+            let raw = job.as_raw_handle() as HANDLE;
+            if SetInformationJobObject(raw, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    let env = std::env::var(job_memory::ENV).ok();
+    if let Some(bytes) = job_memory::limit(physical_memory(), env.as_deref()) {
+        match set(flags | JOB_OBJECT_LIMIT_JOB_MEMORY, usize::try_from(bytes).unwrap_or(usize::MAX)) {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!("stillfail-runner: the job's memory is not limited ({e}); it runs without the limit"),
+        }
+    }
+    if flags == 0 { Ok(()) } else { set(flags, 0) }
+}
+
+/// The machine's physical memory in bytes; 0 when the system does not say.
+fn physical_memory() -> u64 {
+    // SAFETY: a structure of ours, its length set as the API wants.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) == 0 { 0 } else { status.ullTotalPhys }
+    }
+}
+
+/// `stillfail-runner --ps`: every process the system lists, as one JSON array on stdout (`[{"pid","ppid","bytes",
+/// "command"}]`), for the station's watch over memory (platform/windows.ts `processTable`): `bytes` what it has
+/// committed (its private bytes, which is what runs out on Windows), its working set where that is not told, 0 for a
+/// process this user may not look into; `command` its executable's path, or its name where that is not told.
+pub fn print_processes() -> i32 {
+    let mut found = Vec::new();
+    // SAFETY: a snapshot and process handles of ours, closed after; the structures' sizes set as the API wants.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            eprintln!("stillfail-runner: the processes cannot be listed: {}", io::Error::last_os_error());
+            return 1;
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snapshot as RawHandle);
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut path = vec![0u16; 32768];
+        let mut more = Process32FirstW(snapshot.as_raw_handle() as HANDLE, &mut entry) != 0;
+        while more {
+            let name_len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let mut command = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+            let mut bytes = 0u64;
+            let pid = entry.th32ProcessID;
+            // (pid 0, the idle process, is never opened)
+            let mut process = if pid == 0 { null_mut() } else { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
+            if process.is_null() && pid != 0 {
+                process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            }
+            if !process.is_null() {
+                let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+                counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                let told = GetProcessMemoryInfo(process, (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(), counters.cb) != 0;
+                if told {
+                    bytes = if counters.PrivateUsage > 0 { counters.PrivateUsage } else { counters.WorkingSetSize } as u64;
+                }
+                let mut len = path.len() as u32;
+                if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) != 0 && len > 0 {
+                    command = String::from_utf16_lossy(&path[..len as usize]);
+                }
+                CloseHandle(process);
+            }
+            found.push(json!({ "pid": pid, "ppid": entry.th32ParentProcessID, "bytes": bytes, "command": command }));
+            more = Process32NextW(snapshot.as_raw_handle() as HANDLE, &mut entry) != 0;
+        }
+    }
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{}", Value::Array(found)).and_then(|_| stdout.flush()) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// `stillfail-runner --suspend <pid>…` / `--resume <pid>…`: every thread of each process held, or let go on, at once
+/// (ntdll's NtSuspendProcess, NtResumeProcess), as SIGSTOP and SIGCONT do elsewhere (jobs/memory.ts pausing a command
+/// under memory pressure: a unit's processes in one call). Each suspend counts: a process suspended twice goes on after
+/// two resumes. Every pid is tried, one failing or not there said on stderr; 1 when any failed. Never this process or
+/// pid 0.
+pub fn suspend(pids: &[u32], suspend: bool) -> i32 {
+    let name: &[u8] = if suspend { b"NtSuspendProcess\0" } else { b"NtResumeProcess\0" };
+    let ntdll = wide(OsStr::new("ntdll.dll"));
+    // SAFETY: ntdll is in every process; the function found has the signature ntdll gives it; the handles are ours.
+    unsafe {
+        let module = GetModuleHandleW(ntdll.as_ptr());
+        let Some(found) = (if module.is_null() { None } else { GetProcAddress(module, name.as_ptr()) }) else {
+            eprintln!("stillfail-runner: ntdll has no {}", String::from_utf8_lossy(&name[..name.len() - 1]));
+            return 1;
+        };
+        let call: unsafe extern "system" fn(HANDLE) -> i32 = std::mem::transmute(found);
+        let mut failed = false;
+        for &pid in pids {
+            if pid == 0 || pid == std::process::id() {
+                eprintln!("stillfail-runner: process {pid} is not one to suspend or resume");
+                failed = true;
+                continue;
+            }
+            let process = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+            if process.is_null() {
+                eprintln!("stillfail-runner: cannot open process {pid}: {}", io::Error::last_os_error());
+                failed = true;
+                continue;
+            }
+            let status = call(process);
+            CloseHandle(process);
+            if status < 0 {
+                eprintln!("stillfail-runner: process {pid} not {}: NTSTATUS {status:#x}", if suspend { "suspended" } else { "resumed" });
+                failed = true;
+            }
+        }
+        i32::from(failed)
+    }
+}
+
 /// Starts `program` in `job`: suspended, and resumed once in it, so nothing it starts escapes it. Its stdio piped, or
 /// this process's (inherited). With its handle, which stays good (its pid not reused) while kept.
 fn start_in_job(job: &OwnedHandle, program: &str, args: &[String], cwd: Option<&Path>, piped: bool) -> io::Result<(Child, OwnedHandle)> {
@@ -781,14 +922,10 @@ pub fn run_job(program: &str, args: &[String]) -> ! {
         std::process::exit(127)
     };
     let job = new_job().unwrap_or_else(|e| fail(e));
+    limit_job(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).unwrap_or_else(|e| fail(e));
     // SAFETY: our own job and port; the structures live through the calls.
     let port = unsafe {
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let raw = job.as_raw_handle() as HANDLE;
-        if SetInformationJobObject(raw, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32) == 0 {
-            fail(io::Error::last_os_error());
-        }
         // Told when no process of the job is left.
         let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1);
         if port.is_null() {
@@ -991,5 +1128,15 @@ impl Agent {
             return Err(last_error("signal"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn suspend_never_takes_the_runner_itself_or_pid_0() {
+        assert_eq!(super::suspend(&[std::process::id()], true), 1);
+        assert_eq!(super::suspend(&[0], true), 1);
+        assert_eq!(super::suspend(&[std::process::id()], false), 1);
     }
 }

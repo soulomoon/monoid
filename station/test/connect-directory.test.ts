@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { PeerBus, bytesOf, withBytes } from "../src/mesh/bus.ts";
 import { WorkspaceConnects, fingerprint } from "../src/connects/workspace.ts";
-import { ConnectDirectory, type ConnectClaim, claimHashOf, claimIn, compareClaims, nextClaimEpoch, sealed } from "../src/connects/directory.ts";
+import { ConnectDirectory, type ConnectClaim, claimHashOf, claimIn, claimOfEntry, compareClaims, nextClaimEpoch, sealed, shownClaim } from "../src/connects/directory.ts";
 import { connectEdits } from "../src/api/routes/connects.ts";
 import { ConfigFile } from "../src/ops/config.ts";
 import { hubConfig } from "../src/sessions/config.ts";
@@ -819,5 +819,36 @@ test("a takeover whose config.json is written but whose directory is not still t
   await s.connects.refreshDirectory();
   await s.connects.filesWritten();
   assert.equal(new ConnectDirectory(s.rig.dir).get("ws", { id: "cl", origin: H })?.holder, S, "on disk with the next change");
+  await close();
+});
+
+test("weixin connect directory claim matches Pion fingerprint vector, strips secrets, and refuses takeover", async () => {
+  const own = { token: "wx-secret-token", botId: "bot-1@im.bot", userId: "owner@im.wechat", bindingId: "wxreg_1", botName: "MyWeChat" };
+  const fp = fingerprint("weixin", own);
+  assert.equal(fp, "a37f1756b8d4297658fe4862061a7b4acdb1716783bfee483d3226f488aafea3");
+  const entry = { id: "wx1", kind: "weixin", mode: "multi-session", weixin: own, bind: { runtime: "claude" } };
+  const claim = claimOfEntry(entry, { id: "wx1", origin: H }, "ws", H, 1, fp);
+  assert.equal(claim.kind, "weixin");
+  assert.equal(claim.name, "MyWeChat");
+  assert.equal(claim.fingerprint, fp);
+  const rawClaim = JSON.stringify(claim);
+  for (const secret of ["wx-secret-token", "bot-1@im.bot", "owner@im.wechat", "wxreg_1"]) {
+    assert.equal(rawClaim.includes(secret), false, `claim must not contain ${secret}`);
+  }
+  const shown = shownClaim(claim, H);
+  assert.equal("fingerprint" in shown, false);
+  assert.equal("claimHash" in shown, false);
+  const rawShown = JSON.stringify(shown);
+  assert.equal(rawShown.includes(fp!), false);
+
+  const { h, s, t, close } = workspace();
+  h.rig.raw.connects.push(entry);
+  await fenced(h, s, t);
+  await quiet();
+  h.up = false;
+  await assert.rejects(
+    s.connects.takeover("ws", { id: "wx1", origin: H, kind: "weixin", credentials: own }, null),
+    (e: Json) => e.status === 400 && /not taken over yet/.test(e.message),
+  );
   await close();
 });

@@ -1,6 +1,7 @@
 import "host_runtime"
 import "sql_db"
 import "station_store"
+import "host_connects"
 import "host_http"
 import "base_codec"
 import "host_mesh"
@@ -24,9 +25,54 @@ fn workspace_over_text(path : String,size : Int64,limit : Int64,complete : Bool)
   "Your workspace on this station (" + path + ") uses " + (if complete { "" } else { "at least " }) + current + " GiB, above its " + whole + " GiB limit. Inspect it and clean what you are authorized to remove, or raise this workspace's limit with workspace_limit {limit_gib: <new whole GiB>}. The station will remind you hourly while it remains over the limit; it does not delete files or stop work for this."
 }
 
-fn measure_working(w : World,db : sql_db::Db,box : host_runtime::Mailbox[Request],limits : host_upkeep::WorkspaceWatch,now : Int64,stop : host_runtime::CancelToken) -> Result[Unit,String] {
+fn query_running_sessions(box : host_runtime::Mailbox[Request]) -> Array[String] {
+  let ch : Channel[String] = Channel::new(1)
+  if !box.send(Request::RunningSessions(ch)) { return [] }
+  wake()
+  let raw = ch.recv().unwrap_or("")
+  let out : Array[String] = []
+  for k in raw.split("\n") {
+    if k != "" { out.push(k) }
+  }
+  out
+}
+
+fn query_session_running(box : host_runtime::Mailbox[Request], key : String) -> Bool {
+  let ch : Channel[Bool] = Channel::new(1)
+  if !box.send(Request::IsSessionRunning(key, ch)) { return false }
+  wake()
+  ch.recv().unwrap_or(false)
+}
+
+fn measure_working(_w : World,data : String,db : sql_db::Db,box : host_runtime::Mailbox[Request],limits : host_upkeep::WorkspaceWatch,now : Int64,stop : host_runtime::CancelToken) -> Result[Unit,String] {
+  measure_working_with(
+    data,
+    db,
+    box,
+    limits,
+    now,
+    stop,
+    fn() -> Array[String] { query_running_sessions(box) },
+    fn(key : String) -> Bool { query_session_running(box, key) },
+  )
+}
+
+fn measure_working_db(data : String,db : sql_db::Db,box : host_runtime::Mailbox[Request],limits : host_upkeep::WorkspaceWatch,now : Int64,stop : host_runtime::CancelToken) -> Result[Unit,String] {
+  measure_working_with(data,db,box,limits,now,stop,fn() -> Array[String] { [] },fn(_ : String) -> Bool { false })
+}
+
+fn measure_working_with(
+  data : String,
+  db : sql_db::Db,
+  box : host_runtime::Mailbox[Request],
+  limits : host_upkeep::WorkspaceWatch,
+  now : Int64,
+  stop : host_runtime::CancelToken,
+  running_in_mem : () -> Array[String],
+  is_running_in_mem : (String) -> Bool,
+) -> Result[Unit,String] {
   let working = fn(session : String) -> Bool {
-    match db.first("SELECT 1 FROM sessions WHERE key=? AND running=1 AND archived_at IS NULL",[base_codec::json_str(session)]) { Ok(Some(_)) => true; _ => false }
+    match station_store::workspace_working(db,is_running_in_mem,session) { Ok(v) => v; Err(_) => false }
   }
   // (a station notice the sessions actor keeps for the agent alone, never an entry of its chat: the hub's `notify`)
   let tell = fn(session : String,path : String,size : Int64,limit : Int64,complete : Bool) -> Result[Unit,String] {
@@ -34,15 +80,208 @@ fn measure_working(w : World,db : sql_db::Db,box : host_runtime::Mailbox[Request
     wake()
     Ok(())
   }
-  let mut after = ""
-  while !host_runtime::cancelled(stop) {
-    let rows = match db.all("SELECT key,workspace FROM sessions WHERE running=1 AND archived_at IS NULL AND key>? ORDER BY key LIMIT 32",[base_codec::json_str(after)]) { Ok(rs) => rs; Err(e) => return Err(e.message) }
-    for row in rows {
-      if host_runtime::cancelled(stop) { return Ok(()) }
-      after = text_column(row,"key")
-      limits.consider(w,after,text_column(row,"workspace"),now,working,tell)?
-    }
-    if rows.length() < 32 { break }
+  let rows = match station_store::workspace_sessions_to_measure(db,running_in_mem()) { Ok(rs) => rs; Err(e) => return Err(e.message) }
+  for pair in rows {
+    if host_runtime::cancelled(stop) { return Ok(()) }
+    let (key,ws_path) = pair
+    // Canonical own-workspace check (`comma_files.pion:115` / `footprint.ts:17,32`):
+    // only `<data>/sessions/<connect>/<session>/workspace` is owned by the station.
+    if comma_session_room_of(data,ws_path).is_none() { continue }
+    // One undeliverable notice must not prevent other chats from being warned.
+    let _ = limits.consider_disk(key,ws_path,now,working,tell)
   }
   Ok(())
+}
+
+// Latest thread's connect for `session` (`station/src/store/store.ts:3489` `latestThread`):
+// selects the thread with the most recent delivery (`deliveries_session` index), falling back
+// to `joined_at DESC, rowid DESC` when no message has been delivered yet, and finally `row.connect`.
+fn session_latest_connect(db : sql_db::Db, key : String, fallback : String) -> String {
+  let sql = "SELECT ts.connect FROM thread_sessions ts WHERE ts.session=?1 ORDER BY (SELECT d.rowid FROM deliveries d INDEXED BY deliveries_session WHERE d.session=ts.session AND d.thread=ts.thread ORDER BY d.rowid DESC LIMIT 1) DESC, ts.joined_at DESC, ts.rowid DESC LIMIT 1"
+  match db.first(sql, [base_codec::json_str(key)]) {
+    Ok(Some(r)) => {
+      let via = text_column(r, "connect")
+      if via != "" { via } else { fallback }
+    }
+    _ => fallback
+  }
+}
+
+// Snapshot-once connect availability checker for workspace `ws` (`connects/workspace.ts:2048` / `remote.ts:662`):
+// takes ONE local connects overview snapshot + ONE `remote-connects.json` snapshot per rejoin pass so
+// registered remote connects of `ws` (e.g. `sl-1@origin1`) are recognized without per-session RPCs.
+fn rejoin_connect_online_checker(
+  data : String,
+  ws : String,
+  connects : Option[host_connects::ConnectsHandle],
+) -> (String) -> Bool {
+  let local_online : Map[String, Bool] = Map::new()
+  match connects {
+    Some(ch) => {
+      match base_codec::json_parse(ch.overviews_json()) {
+        Ok(root) => match prop(root, "connects") {
+          Arr(items) => {
+            for item in items {
+              let id = field(item, "id")
+              if id != "" && ((prop(item, "connected") is Bool(true)) || field(item, "status") == "connected") {
+                local_online.set(id, true)
+              }
+            }
+          }
+          _ => ()
+        }
+        Err(_) => ()
+      }
+    }
+    None => ()
+  }
+  let remote_kept = remote_connects_kept(data)
+  fn(via : String) -> Bool {
+    if via == "" || via == "ember" || via == "chat" { return true }
+    if local_online.get(via).unwrap_or(false) { return true }
+    match base_codec::json_get(remote_kept, via) {
+      Some(rec) if field(rec, "station") != "" => {
+        let rws = field(prop(rec, "described"), "workspace")
+        rws == ws
+      }
+      _ => false
+    }
+  }
+}
+
+// Settle any open turn for `key` via `end_cut_off_in_db` before resuming (`actor_run_lifecycle.pion:884`).
+fn settle_cut_off_open_turn_in_db(db : sql_db::Db, key : String, now_ms : Int64) -> Result[Option[String], String] {
+  let open_turn = match db.first("SELECT id FROM turns WHERE session_key=?1 AND ended_at IS NULL ORDER BY started_at DESC, rowid DESC LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => text_column(r, "id")
+    Ok(None) => ""
+    Err(e) => return Err(e.message)
+  }
+  if open_turn == "" {
+    return Ok(None)
+  }
+  match end_cut_off_in_db(db, key, open_turn, now_ms) {
+    Ok(true) => Ok(Some(open_turn))
+    Ok(false) => Ok(None)
+    Err(e) => Err(e.message)
+  }
+}
+
+// Rejoined-workspace recovery plan (`hub.ts:1167` `backIn`): reads active sessions of `ws` in one snapshot
+// via `station_store::returning_sessions_in_with` (ordered by `last_active_at DESC`) using `has_pending_db` inside
+// the same SAVEPOINT read snapshot, filtering out sessions whose latest thread's connect is offline (`hub.ts:2939`).
+// Returns `Ok(None)` when `workspace_activity` backfill is not yet complete so the caller awaits it.
+fn back_in_workspace_plan(
+  db : sql_db::Db,
+  ws : String,
+  is_connect_online : (String) -> Bool,
+) -> Result[Option[(Array[String], Array[String])], String] {
+  let rows = match station_store::returning_sessions_in_with(db, ws, station_store::has_pending_db) {
+    Ok(Some(rs)) => rs
+    Ok(None) => return Ok(None)
+    Err(e) => return Err(e.message)
+  }
+  let to_recover : Array[String] = []
+  let to_kick : Array[String] = []
+  for r in rows {
+    if !(sql_db::row_val(r, "archived_at") is Null) { continue }
+    let key = text_column(r, "key")
+    if key == "" { continue }
+    let via = session_latest_connect(db, key, text_column(r, "connect"))
+    if !is_connect_online(via) { continue }
+    let running = match sql_db::row_val(r, "running") { Num(d, _) => d != 0.0; _ => false }
+    if running {
+      to_recover.push(key)
+    } else {
+      to_kick.push(key)
+    }
+  }
+  Ok(Some((to_recover, to_kick)))
+}
+
+fn back_in_workspace_with(
+  db : sql_db::Db,
+  ws : String,
+  awaiting : Map[String, Bool],
+  is_member : (String) -> Bool,
+  is_connect_online : (String) -> Bool,
+  on_recover : (String) -> Unit,
+  on_kick : (String) -> Unit,
+) -> Result[Bool, String] {
+  if !is_member(ws) {
+    let _ = awaiting.remove(ws)
+    return Ok(false)
+  }
+  match back_in_workspace_plan(db, ws, is_connect_online)? {
+    None => {
+      if !awaiting.contains(ws) {
+        awaiting.set(ws, true)
+        enqueue_workspace_activity()
+      }
+      Ok(false)
+    }
+    Some((to_recover, to_kick)) => {
+      let _ = awaiting.remove(ws)
+      for key in to_recover { on_recover(key) }
+      for key in to_kick { on_kick(key) }
+      Ok(true)
+    }
+  }
+}
+
+fn handle_workspace_back(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  connects : Option[host_connects::ConnectsHandle],
+  awaiting : Map[String, Bool],
+  ws : String,
+) -> Unit {
+  let kicked_keys : Array[String] = []
+  let now_ms = clock_now_ms(w)
+  let check_online = rejoin_connect_online_checker(owner.data, ws, connects)
+  let res = back_in_workspace_with(
+    db,
+    ws,
+    awaiting,
+    fn(target : String) -> Bool {
+      match disk_json(w, owner.data + "/mesh/cloud.json") {
+        Ok(cloud) => full_member(cloud, Some(target))
+        Err(_) => false
+      }
+    },
+    check_online,
+    fn(key : String) -> Unit {
+      if owner.active.contains(key) || owner.rooms.held(key) || has_auth_recheck_waiter(owner, key) { return }
+      match settle_cut_off_open_turn_in_db(db, key, now_ms) {
+        Ok(Some(_)) => { let _ = engine.store("setRunning", [base_codec::json_str(key), base_codec::json_bool(false)]) }
+        Ok(None) => ()
+        Err(e) => { io_eprintln(w, "workspace backIn endCutOff (" + key + "): " + e); return }
+      }
+      let srow = match db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM handed_over WHERE session=key)", [base_codec::json_str(key)]) {
+        Ok(Some(r)) => r
+        _ => return
+      }
+      match db.first("SELECT thread FROM turns WHERE session_key=?1 AND thread IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1", [base_codec::json_str(key)]) {
+        Ok(Some(r)) => {
+          let tid = int_column(r, "thread")
+          if tid > 0L {
+            let _ = resume_turn(w, s, engine, db, owner, srow, key, tid, station_drivers::RESUME_AFTER_RESTART)
+          }
+        }
+        _ => { kicked_keys.push(key) }
+      }
+    },
+    fn(key : String) -> Unit {
+      if !kicked_keys.contains(key) { kicked_keys.push(key) }
+    },
+  )
+  match res {
+    Err(e) => io_eprintln(w, "workspace backIn (" + ws + "): " + e)
+    Ok(_) => ()
+  }
+  if kicked_keys.length() > 0 {
+    match deliver_pending(w, s, engine, db, owner, only_keys=Some(kicked_keys)) { Err(e) => io_eprintln(w, e); _ => () }
+  }
 }

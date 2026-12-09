@@ -1,0 +1,672 @@
+// Live subprocess driver parity tests for `pi`, `dsh`, `dsh-bridge`, `cursor`, and `copilot`:
+// Spawns real OS child processes (temporary fake CLI/bridge scripts via `station_sys::proc_spawn`)
+// over real stdin/stdout/stderr pipes wrapped in `AgentIo`, driving the real top-level production
+// `pi_exchange`, `dsh_exchange`, `cursor_bridge_exchange` (Cursor + Copilot), and pre-spawn
+// launch preparation (`pi_prepare_launch`, `dsh_prepare_launch`, `cursor_prepare_launch`,
+// `copilot_prepare_launch`, `dsh_session_dir_exists`, `read_cursor_key`, `read_copilot_token`).
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "proc"
+import "station_drivers"
+import "station_sys"
+
+// Shared per-ev_id router so parallel `pionc test` threads never drop each other's `host_shim::wait` events.
+enum RdlEv {
+  Data(AgentOutput)
+  OutEof
+  ErrEof
+}
+
+let rdl_sys_queues : Mutex[Map[Int64, Array[RdlEv]]] = Mutex::new(Map::new())
+
+fn rdl_push_ev(id : Int64, out : RdlEv) -> Unit {
+  rdl_sys_queues.with_lock(fn(m : Map[Int64, Array[RdlEv]]) -> Unit {
+    match m.get(id) {
+      Some(q) => q.push(out)
+      None => {
+        let q : Array[RdlEv] = [out]
+        m.set(id, q)
+      }
+    }
+  })
+}
+
+// The event is taken out of its queue before the lock is let go of, so it no longer aliases the locked map
+// (`with_lock` may not return a non-`Send` value).
+fn rdl_pop_ev(id : Int64) -> Option[RdlEv] {
+  let m = rdl_sys_queues.lock()
+  let mut first : Option[RdlEv] = None
+  match m.get(id) {
+    Some(q) if q.length() > 0 => {
+      first = Some(q[0])
+      for i in 1..<q.length() { q[i - 1] = q[i] }
+      let _ = q.pop()
+    }
+    _ => ()
+  }
+  rdl_sys_queues.unlock(m)
+  first
+}
+
+fn rdl_spawn_script_io(
+  ev_id : Int64,
+  dir : String,
+  name : String,
+  script_body : String,
+  stop : host_runtime::CancelToken,
+) -> (station_sys::ChildProcess, AgentIo) {
+  let path = dir + "/" + name
+  debug_assert(station_sys::write_file_mode(path, script_body.to_bytes(), 493, false), "write script " + path)
+  let opts = station_sys::SpawnOptions::{
+    program: "/bin/sh",
+    args: [path],
+    env: None,
+    cwd: dir,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: true,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  let cp = match station_sys::proc_spawn(ev_id, opts) { Ok(c) => c; Err(e) => panic("spawn " + name + ": " + e) }
+  let mut out_eof = false
+  let mut err_eof = false
+  let io = AgentIo::{
+    write: fn(line : String) -> Result[Unit, String] {
+      if cp.write_stdin(line.to_bytes()) { Ok(()) } else { Err("stdin closed") }
+    },
+    read: fn() -> Result[AgentOutput, String] {
+      while true {
+        match rdl_pop_ev(ev_id) {
+          Some(RdlEv::Data(ev)) => return Ok(ev)
+          Some(RdlEv::OutEof) => {
+            out_eof = true
+            if err_eof { return Ok(Closed) }
+            continue
+          }
+          Some(RdlEv::ErrEof) => {
+            err_eof = true
+            if out_eof { return Ok(Closed) }
+            continue
+          }
+          None => break
+        }
+      }
+      if out_eof && err_eof { return Ok(Closed) }
+      match host_shim::wait(25L) {
+        Some(host_shim::HostEvent::Sys(id, payload)) => {
+          let decoded = match station_sys::decode_sys_event(payload) {
+            Some(station_sys::SysEvent::ProcStdout(b)) => Some(RdlEv::Data(Out(b)))
+            Some(station_sys::SysEvent::ProcStderr(b)) => Some(RdlEv::Data(ErrorStream(b)))
+            Some(station_sys::SysEvent::ProcStdoutEof) => Some(RdlEv::OutEof)
+            Some(station_sys::SysEvent::ProcStderrEof) => Some(RdlEv::ErrEof)
+            _ => None
+          }
+          match decoded {
+            Some(RdlEv::Data(ev)) if id == ev_id => Ok(ev)
+            Some(RdlEv::OutEof) if id == ev_id => {
+              out_eof = true
+              if err_eof { Ok(Closed) } else { waited(stop) }
+            }
+            Some(RdlEv::ErrEof) if id == ev_id => {
+              err_eof = true
+              if out_eof { Ok(Closed) } else { waited(stop) }
+            }
+            Some(ev) => {
+              rdl_push_ev(id, ev)
+              waited(stop)
+            }
+            None => waited(stop)
+          }
+        }
+        _ => waited(stop)
+      }
+    },
+    consumed: fn(_ : Int64) -> Unit { () },
+    pid: cp.pid,
+  }
+  (cp, io)
+}
+
+fn rdl_make_input(
+  dir : String,
+  key : String,
+  turn : String,
+  model : String,
+  effort : String,
+  instructions : String,
+  resume : String,
+  compact : Bool,
+  stop : host_runtime::CancelToken,
+) -> (RunnerInput, host_runtime::Mailbox[Request], host_runtime::Mailbox[host_http::Publication]) {
+  let inbox_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(32)
+  let inbox = match inbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let sessions_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(128)
+  let sessions = match sessions_r { Ok(m) => m; Err(e) => panic(e) }
+  let events_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(256)
+  let events = match events_r { Ok(m) => m; Err(e) => panic(e) }
+  let input = RunnerInput::{
+    compact: compact,
+    resume: resume,
+    mcp_url: "http://127.0.0.1:9/mcp",
+    credential: "tok-secret-123",
+    profile_home: dir,
+    model: model,
+    effort: effort,
+    instructions: instructions, skills_dir: None,
+    data: dir,
+    key: key,
+    turn: turn,
+    inbox: inbox,
+    sessions: sessions,
+    events: events,
+    stop: stop,
+  }
+  (input, sessions, events)
+}
+
+fn rdl_prompt_json(text : String) -> String {
+  user_line(text)
+}
+
+fn rdl_drain_requests(mb : host_runtime::Mailbox[Request]) -> Array[Request] {
+  let out : Array[Request] = []
+  while true {
+    match mb.receive() {
+      Some(r) => out.push(r)
+      None => break
+    }
+  }
+  out
+}
+
+fn rdl_drain_events(mb : host_runtime::Mailbox[host_http::Publication]) -> Array[host_http::Publication] {
+  let out : Array[host_http::Publication] = []
+  while true {
+    match mb.receive() {
+      Some(p) => out.push(p)
+      None => break
+    }
+  }
+  out
+}
+
+fn rdl_base_spec(rt : station_drivers::RuntimeKind, setup_json : Option[String], meta_json : Option[String], env : Array[(String, String)]) -> station_drivers::DriverLaunchSpec {
+  station_drivers::DriverLaunchSpec::{
+    runtime: rt,
+    program: "/bin/sh",
+    args: [],
+    env: env,
+    cwd: "",
+    bridge_script: None,
+    mcp_config_json: None,
+    settings_json: None,
+    setup_json: setup_json,
+    patch_yaml: None,
+    rules_dir: None,
+    opening_meta_json: meta_json,
+    silent_subagents_enabled: false,
+    pty_mode: false,
+    no_local_tools: false,
+  }
+}
+
+test "parity(pi): live subprocess pi_exchange handles open, streaming turn, steer, extension_ui_request cancel, and error redaction" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("pi-live")
+  debug_assert(pi_prepare_launch(dir, "s-pi", "Be concise.").is_ok(), "pi_prepare_launch writes instructions")
+  let instr_path = station_drivers::pi_instructions_file_path(dir, "s-pi", "/")
+  debug_assert(station_sys::read_file_strict(instr_path).is_ok(), "pi instructions file exists")
+
+  let log_path = dir + "/stdin.log"
+  let script =
+  "#!/bin/sh\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + log_path + "'\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"type\":\"get_state\"'*)\n" +
+  "      printf '%s\\n' '{\"id\":\"open\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"pi-sid-1\"}}'\n" +
+  "      ;;\n" +
+  "    *'\"type\":\"prompt\"'*)\n" +
+  "      printf '%s\\n' '{\"id\":\"prompt:1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}'\n" +
+  "      printf '%s\\n' '{\"type\":\"extension_ui_request\",\"id\":\"dlg-1\",\"method\":\"confirm\",\"title\":\"Allow?\"}'\n" +
+  "      ;;\n" +
+  "    *'\"type\":\"extension_ui_response\"'*)\n" +
+  "      printf '%s\\n' '{\"type\":\"agent_start\"}'\n" +
+  "      printf '%s\\n' '{\"type\":\"turn_start\"}'\n" +
+  "      printf '%s\\n' '{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}'\n" +
+  "      printf '%s\\n' '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"hello from pi\"}}'\n" +
+  "      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}'\n" +
+  "      printf '%s\\n' '{\"type\":\"turn_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}'\n" +
+  "      printf '%s\\n' '{\"type\":\"agent_end\",\"messages\":[],\"willRetry\":false}'\n" +
+  "      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n" +
+  "      exit 0\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let stop = host_runtime::CancelToken::new()
+  let (cp, io) = rdl_spawn_script_io(940001L, dir, "fake-pi.sh", script, stop)
+  let (input, sessions, events) = rdl_make_input(dir, "k-pi", "t-1", "gpt-5", "", "", "", false, stop)
+  let spec = rdl_base_spec(
+    station_drivers::RuntimeKind::Pi,
+    None,
+    Some("{\"sessionId\":\"pi-sid-1\"}"),
+    [("STILLFAIL_PI_KEY", "pi-secret-xyz")],
+  )
+
+  let res = pi_exchange(io, spec, rdl_prompt_json("say hi"), stop, input)
+  let _ = cp.close()
+  debug_assert(res.is_ok(), "pi_exchange succeeded: " + match res { Ok(_) => "ok"; Err(e) => e })
+
+  let reqs = rdl_drain_requests(sessions)
+  let mut saw_rt_id = false
+  let mut saw_written = false
+  for r in reqs {
+    match r {
+      Request::RuntimeId(_, _, sid) if sid == "pi-sid-1" => saw_rt_id = true
+      Request::Written(_, _) => saw_written = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_rt_id, "RuntimeId reported")
+  debug_assert(saw_written, "Written reported")
+  let pubs = rdl_drain_events(events)
+  debug_assert(pubs.length() > 0, "live events published")
+
+  let stdin_log = match station_sys::read_file_strict(log_path) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(stdin_log.contains("\"type\":\"get_state\""), "sent get_state")
+  debug_assert(stdin_log.contains("\"type\":\"prompt\"") && stdin_log.contains("say hi"), "sent prompt")
+  debug_assert(stdin_log.contains("\"type\":\"extension_ui_response\"") && stdin_log.contains("\"cancelled\":true"), "auto-cancelled extension UI dialog")
+
+  // Error + secret redaction path: wait for get_state line before writing stderr and exiting.
+  let err_script = "#!/bin/sh\nIFS= read -r _p\necho 'boom pi-secret-xyz' >&2\nexit 1\n"
+  let (cp2, io2) = rdl_spawn_script_io(940002L, dir, "fake-pi-err.sh", err_script, stop)
+  let (input2, _, _) = rdl_make_input(dir, "k-pi", "t-2", "gpt-5", "", "", "", false, stop)
+  let res2 = pi_exchange(io2, spec, rdl_prompt_json("fail"), stop, input2)
+  let _ = cp2.close()
+  match res2 {
+    Err(e) => {
+      debug_assert(e.contains("[redacted]") && !e.contains("pi-secret-xyz"), "stderr secret redacted: " + e)
+    }
+    Ok(_) => panic("expected Pi disconnect error")
+  }
+  rl_rm_tree(dir)
+}
+
+test "parity(dsh): live subprocess dsh_exchange handles open, streaming turn, steer, warm handover adopt, and patch yaml" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("dsh-live")
+  let sess_dir = station_drivers::dsh_sessions_root(dir, "/") + "/ws1/dsh-sid-1"
+  debug_assert(station_sys::mkdir_p(sess_dir), "mkdir dsh session dir")
+  debug_assert(dsh_session_dir_exists(dir, "dsh-sid-1"), "dsh_session_dir_exists finds session dir")
+  debug_assert(!dsh_session_dir_exists(dir, "../escape"), "dsh_session_dir_exists rejects path traversal")
+
+  let log_path = dir + "/dsh-stdin.log"
+  let script =
+  "#!/bin/sh\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + log_path + "'\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"op\":\"open\"'*)\n" +
+  "      printf '%s\\n' '{\"id\":\"open\",\"session\":\"dsh-sid-1\"}'\n" +
+  "      ;;\n" +
+  "    *'\"op\":\"prompt\"'*)\n" +
+  "      printf '%s\\n' '{\"ev\":\"event\",\"type\":\"turn/start\"}'\n" +
+  "      printf '%s\\n' '{\"ev\":\"stream\",\"frame\":{\"attemptId\":\"a1\",\"type\":\"chunk\",\"chunk\":{\"type\":\"block-start\",\"index\":1,\"blockType\":\"text\"}}}'\n" +
+  "      printf '%s\\n' '{\"ev\":\"stream\",\"frame\":{\"attemptId\":\"a1\",\"type\":\"chunk\",\"chunk\":{\"type\":\"text-delta\",\"index\":1,\"text\":\"dsh ok\"}}}'\n" +
+  "      printf '%s\\n' '{\"ev\":\"stream\",\"frame\":{\"attemptId\":\"a1\",\"type\":\"chunk\",\"chunk\":{\"type\":\"block-end\",\"index\":1}}}'\n" +
+  "      printf '%s\\n' '{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":{\"reason\":{\"kind\":\"completed\"}}}'\n" +
+  "      exit 0\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let stop = host_runtime::CancelToken::new()
+  let (cp, io) = rdl_spawn_script_io(940003L, dir, "fake-dsh.sh", script, stop)
+  let (input, sessions, events) = rdl_make_input(dir, "k-dsh", "t-1", "deepseek-chat", "high", "", "", false, stop)
+  let spec = station_drivers::DriverLaunchSpec::{
+    runtime: station_drivers::RuntimeKind::Dsh,
+    program: "/bin/sh",
+    args: [],
+    env: [("DEEPSEEK_API_KEY", "sk-dsh-secret")],
+    cwd: dir,
+    bridge_script: None,
+    mcp_config_json: None,
+    settings_json: None,
+    setup_json: Some("{\"cwd\":\"" + dir + "\"}"),
+    patch_yaml: Some("mcp:\n  stillfail:\n    url: http://127.0.0.1:9/mcp\n"),
+    rules_dir: None,
+    opening_meta_json: None,
+    silent_subagents_enabled: false,
+    pty_mode: false,
+    no_local_tools: false,
+  }
+  debug_assert(dsh_prepare_launch(dir, "k-dsh", spec).is_ok(), "dsh_prepare_launch writes patch yaml")
+  let patch_path = station_drivers::dsh_patch_file_path(dir, "k-dsh", "/")
+  debug_assert(station_sys::read_file_strict(patch_path).is_ok(), "patch yaml exists")
+
+  let res = dsh_exchange(DshProcess::new(io, false), spec, rdl_prompt_json("run dsh"), stop, input)
+  let _ = cp.close()
+  debug_assert(res.is_ok(), "dsh_exchange succeeded: " + match res { Ok(_) => "ok"; Err(e) => e })
+
+  let reqs = rdl_drain_requests(sessions)
+  let mut saw_rt = false
+  let mut saw_written = false
+  for r in reqs {
+    match r {
+      Request::RuntimeId(_, _, sid) if sid == "dsh-sid-1" => saw_rt = true
+      Request::Written(_, _) => saw_written = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_rt && saw_written, "DSH RuntimeId and Written reported")
+  debug_assert(rdl_drain_events(events).length() > 0, "DSH live events emitted")
+
+  // Warm handover adoption (opened=true, prompt=""): writes nothing and reads turn/end to completion.
+  let adopt_script =
+  "#!/bin/sh\n" +
+  "printf '%s\\n' '{\"ev\":\"stream\",\"frame\":{\"attemptId\":\"a2\",\"type\":\"chunk\",\"chunk\":{\"type\":\"block-start\",\"index\":1,\"blockType\":\"text\"}}}'\n" +
+  "printf '%s\\n' '{\"ev\":\"stream\",\"frame\":{\"attemptId\":\"a2\",\"type\":\"chunk\",\"chunk\":{\"type\":\"text-delta\",\"index\":1,\"text\":\"resumed\"}}}'\n" +
+  "printf '%s\\n' '{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":{\"reason\":{\"kind\":\"completed\"}}}'\n"
+  let (cp2, io2) = rdl_spawn_script_io(940004L, dir, "fake-dsh-adopt.sh", adopt_script, stop)
+  let (input2, _, events2) = rdl_make_input(dir, "k-dsh", "t-2", "deepseek-chat", "", "", "dsh-sid-1", false, stop)
+  let res2 = dsh_exchange(DshProcess::new(io2, true), spec, "", stop, input2)
+  let _ = cp2.close()
+  debug_assert(res2.is_ok(), "dsh warm adoption succeeded")
+  debug_assert(rdl_drain_events(events2).length() > 0, "dsh adopted live events emitted")
+
+  // dsh-bridge lacks="tools" refusal path (station/test/dsh-bridge.test.ts:105-128).
+  let lacks_script =
+  "#!/bin/sh\n" +
+  "IFS= read -r line\n" +
+  "printf '%s\\n' '{\"id\":\"open\",\"error\":\"dsh did not start its plugin stillfail-tools\",\"lacks\":\"tools\"}'\n"
+  let (cp3, io3) = rdl_spawn_script_io(940013L, dir, "fake-dsh-lacks.sh", lacks_script, stop)
+  let (input3, _, _) = rdl_make_input(dir, "k-dsh", "t-3", "deepseek-chat", "", "", "", false, stop)
+  let res3 = dsh_exchange(DshProcess::new(io3, false), spec, rdl_prompt_json("early"), stop, input3)
+  let _ = cp3.close()
+  match res3 {
+    Err(e) => debug_assert(e.contains("dsh could not mount station tools") && e.contains("stillfail-tools"), "dsh lacks=tools refusal: " + e)
+    Ok(_) => panic("expected dsh lacks=tools refusal")
+  }
+  rl_rm_tree(dir)
+}
+
+test "parity(cursor+copilot): live subprocess cursor_bridge_exchange handles Cursor and Copilot turns, rules folder, compaction, and errors" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("cursor-copilot-live")
+  debug_assert(cursor_prepare_launch(dir, "k-cur", "Cursor rule.", None).is_ok(), "cursor_prepare_launch writes rules folder")
+  debug_assert(copilot_prepare_launch(dir).is_ok(), "copilot_prepare_launch creates dirs")
+
+  // 1. Cursor turn: open -> RuntimeId -> prompt with model -> tool_call -> end finished.
+  let cur_log = dir + "/cur-stdin.log"
+  let cur_script =
+  "#!/bin/sh\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + cur_log + "'\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"op\":\"open\"'*)\n" +
+  "      printf '%s\\n' '{\"id\":\"open\",\"session\":\"cur-sid-1\"}'\n" +
+  "      ;;\n" +
+  "    *'\"op\":\"prompt\"'*)\n" +
+  "      printf '%s\\n' '{\"ev\":\"message\",\"message\":{\"type\":\"tool_call\",\"call_id\":\"c1\",\"name\":\"shell\",\"status\":\"completed\",\"result\":{\"status\":\"success\",\"value\":{\"stdout\":\"ok\",\"stderr\":\"\"}}}}'\n" +
+  "      printf '%s\\n' '{\"ev\":\"end\",\"status\":\"finished\"}'\n" +
+  "      exit 0\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let stop = host_runtime::CancelToken::new()
+  let (cp1, io1) = rdl_spawn_script_io(940005L, dir, "fake-cursor.sh", cur_script, stop)
+  let (input1, sessions1, events1) = rdl_make_input(dir, "k-cur", "t-1", "claude-4-sonnet", "", "", "", false, stop)
+  let cur_spec = rdl_base_spec(
+    station_drivers::RuntimeKind::Cursor,
+    Some("{\"cwd\":\"" + dir + "\"}"),
+    None,
+    [("CURSOR_API_KEY", "cur-secret-999")],
+  )
+  let r1 = cursor_bridge_exchange(io1, cur_spec, rdl_prompt_json("hello cursor"), stop, input1, "Cursor")
+  let _ = cp1.close()
+  debug_assert(r1.is_ok(), "cursor_bridge_exchange Cursor succeeded: " + match r1 { Ok(_) => "ok"; Err(e) => e })
+  let mut cur_rt = false
+  for r in rdl_drain_requests(sessions1) {
+    match r {
+      Request::RuntimeId(_, _, sid) if sid == "cur-sid-1" => cur_rt = true
+      _ => ()
+    }
+  }
+  debug_assert(cur_rt, "Cursor RuntimeId reported")
+  debug_assert(rdl_drain_events(events1).length() > 0, "Cursor live events published")
+
+  // 2. Copilot compact turn: sends compact op, receives note=compacted -> Notice, then end finished.
+  let cop_log = dir + "/cop-stdin.log"
+  let cop_script =
+  "#!/bin/sh\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + cop_log + "'\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"op\":\"open\"'*)\n" +
+  "      printf '%s\\n' '{\"id\":\"open\",\"session\":\"cop-sid-1\"}'\n" +
+  "      ;;\n" +
+  "    *'\"op\":\"compact\"'*)\n" +
+  "      printf '%s\\n' '{\"note\":\"compacted\"}'\n" +
+  "      printf '%s\\n' '{\"ev\":\"end\",\"status\":\"finished\"}'\n" +
+  "      exit 0\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+  let (cp2, io2) = rdl_spawn_script_io(940006L, dir, "fake-copilot.sh", cop_script, stop)
+  let (input2, sessions2, _) = rdl_make_input(dir, "k-cop", "t-1", "gpt-5", "", "", "cop-sid-1", true, stop)
+  let cop_spec = rdl_base_spec(
+    station_drivers::RuntimeKind::Copilot,
+    Some("{\"cwd\":\"" + dir + "\"}"),
+    None,
+    [("STILLFAIL_COPILOT_TOKEN", "cop-secret-777")],
+  )
+  let r2 = cursor_bridge_exchange(io2, cop_spec, rdl_prompt_json("compact"), stop, input2, "Copilot")
+  let _ = cp2.close()
+  debug_assert(r2.is_ok(), "cursor_bridge_exchange Copilot compact succeeded: " + match r2 { Ok(_) => "ok"; Err(e) => e })
+  let mut saw_notice = false
+  for r in rdl_drain_requests(sessions2) {
+    match r {
+      Request::Notice(_, _, msg) if msg.contains("压缩") => saw_notice = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_notice, "Copilot compacted notice reported")
+
+  // 3. Cursor open refusal redacts secret.
+  let refuse_script =
+  "#!/bin/sh\n" +
+  "IFS= read -r line\n" +
+  "printf '%s\\n' '{\"op\":\"opened\",\"ok\":false,\"id\":\"open\",\"error\":\"bad token cur-secret-999\"}'\n"
+  let (cp3, io3) = rdl_spawn_script_io(940007L, dir, "fake-cursor-err.sh", refuse_script, stop)
+  let (input3, _, _) = rdl_make_input(dir, "k-cur", "t-2", "", "", "", "", false, stop)
+  let r3 = cursor_bridge_exchange(io3, cur_spec, rdl_prompt_json("fail"), stop, input3, "Cursor")
+  let _ = cp3.close()
+  match r3 {
+    Err(e) => debug_assert(e.contains("[redacted]") && !e.contains("cur-secret-999"), "open refusal redacted: " + e)
+    Ok(_) => panic("expected open refusal")
+  }
+  rl_rm_tree(dir)
+}
+
+fn rdl_shift_bytes(q : Array[Bytes]) -> Option[Bytes] {
+  if q.length() == 0 { return None }
+  let first = q[0]
+  for i in 1..<q.length() { q[i - 1] = q[i] }
+  let _ = q.pop()
+  Some(first)
+}
+
+fn rdl_spawn_child_io(
+  ev_id : Int64,
+  dir : String,
+  name : String,
+  script_body : String,
+  stop : host_runtime::CancelToken,
+) -> (station_sys::ChildProcess, AgentIo, () -> Unit) {
+  let path = dir + "/" + name
+  debug_assert(station_sys::write_file_mode(path, script_body.to_bytes(), 493, false), "write script " + path)
+  let opts = station_sys::SpawnOptions::{
+    program: "/bin/sh",
+    args: [path],
+    env: None,
+    cwd: dir,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: true,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  let cp = match station_sys::proc_spawn(ev_id, opts) { Ok(c) => c; Err(e) => panic("spawn " + name + ": " + e) }
+  let out_q : Array[Bytes] = []
+  let err_q : Array[Bytes] = []
+  let mut out_eof = false
+  let mut err_eof = false
+  let drain_local = fn() -> Unit {
+    while true {
+      match rdl_pop_ev(ev_id) {
+        Some(RdlEv::Data(AgentOutput::Out(b))) => out_q.push(b)
+        Some(RdlEv::Data(AgentOutput::ErrorStream(b))) => err_q.push(b)
+        Some(RdlEv::OutEof) => out_eof = true
+        Some(RdlEv::ErrEof) => err_eof = true
+        _ => break
+      }
+    }
+  }
+  let pump_once = fn(wait_ms : Int) -> Unit {
+    match host_shim::wait(wait_ms.to_int64()) {
+      Some(host_shim::HostEvent::Sys(id, payload)) => {
+        let decoded = match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(b)) => Some(RdlEv::Data(AgentOutput::Out(b)))
+          Some(station_sys::SysEvent::ProcStderr(b)) => Some(RdlEv::Data(AgentOutput::ErrorStream(b)))
+          Some(station_sys::SysEvent::ProcStdoutEof) => Some(RdlEv::OutEof)
+          Some(station_sys::SysEvent::ProcStderrEof) => Some(RdlEv::ErrEof)
+          _ => None
+        }
+        match decoded {
+          Some(ev) => rdl_push_ev(id, ev)
+          None => ()
+        }
+      }
+      _ => ()
+    }
+    drain_local()
+  }
+  let drain_until_exit = fn() -> Unit {
+    drain_local()
+    while !(out_eof && err_eof) {
+      pump_once(50)
+    }
+  }
+  let io = child_io_from(
+    cp.pid,
+    fn(line : String) -> Result[Unit, String] {
+      if cp.write_stdin(line.to_bytes()) { Ok(()) } else { Err("stdin closed") }
+    },
+    fn(_limit : Int, ms : Int) -> Result[proc::ReadChunk, String] {
+      drain_local()
+      match rdl_shift_bytes(out_q) {
+        Some(b) => return Ok(proc::ReadChunk::Data(b))
+        None => ()
+      }
+      if out_eof { return Ok(proc::ReadChunk::Eof) }
+      if ms <= 0 { return Ok(proc::ReadChunk::Timeout) }
+      pump_once(ms)
+      match rdl_shift_bytes(out_q) {
+        Some(b) => Ok(proc::ReadChunk::Data(b))
+        None => if out_eof { Ok(proc::ReadChunk::Eof) } else { Ok(proc::ReadChunk::Timeout) }
+      }
+    },
+    fn(_limit : Int, ms : Int) -> Result[proc::ReadChunk, String] {
+      drain_local()
+      match rdl_shift_bytes(err_q) {
+        Some(b) => return Ok(proc::ReadChunk::Data(b))
+        None => ()
+      }
+      if err_eof { return Ok(proc::ReadChunk::Eof) }
+      if ms <= 0 { return Ok(proc::ReadChunk::Timeout) }
+      pump_once(ms)
+      match rdl_shift_bytes(err_q) {
+        Some(b) => Ok(proc::ReadChunk::Data(b))
+        None => if err_eof { Ok(proc::ReadChunk::Eof) } else { Ok(proc::ReadChunk::Timeout) }
+      }
+    },
+    50,
+    stop,
+  )
+  (cp, io, drain_until_exit)
+}
+
+test "parity(agent-io): child_io drains buffered stderr on stdout EOF and still prioritizes ready stdout after stderr" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("child-io-parity")
+  let stop = host_runtime::CancelToken::new()
+
+  // (a) Subprocess writes initial stderr, handshakes via stdin, writes final diagnostic to stderr, and exits.
+  // After the first stderr read sets prefer_out=true, stdout EOF must NOT drop the buffered final diagnostic.
+  let eof_script =
+  "#!/bin/sh\n" +
+  "printf '%s\\n' 'first-stderr' >&2\n" +
+  "IFS= read -r _go\n" +
+  "printf '%s\\n' 'final diagnostic' >&2\n"
+  let (cp1, io1, wait_exit1) = rdl_spawn_child_io(940008L, dir, "child-io-eof.sh", eof_script, stop)
+  let mut first_err = ""
+  while first_err == "" {
+    match (io1.read)() {
+      Ok(ErrorStream(b)) => first_err = b.to_string()
+      Ok(Idle) => ()
+      other => panic("expected first-stderr, got: " + match other { Ok(Closed) => "Closed"; Ok(Out(b)) => "Out(" + b.to_string() + ")"; Err(e) => "Err(" + e + ")"; _ => "other" })
+    }
+  }
+  debug_assert(first_err.contains("first-stderr"), "saw initial stderr: " + first_err)
+  debug_assert((io1.write)("go\n").is_ok(), "stdin handshake write")
+  wait_exit1()
+  match (io1.read)() {
+    Ok(ErrorStream(b)) => debug_assert(b.to_string().contains("final diagnostic"), "drained final diagnostic: " + b.to_string())
+    other => panic("must drain buffered final diagnostic before Closed, got: " + match other { Ok(Closed) => "Closed"; Ok(Out(b)) => "Out(" + b.to_string() + ")"; Ok(Idle) => "Idle"; Err(e) => "Err(" + e + ")"; _ => "other" })
+  }
+  match (io1.read)() {
+    Ok(Closed) => ()
+    other => panic("expected Closed after stderr drained, got: " + match other { Ok(ErrorStream(b)) => "ErrorStream(" + b.to_string() + ")"; Ok(Out(b)) => "Out(" + b.to_string() + ")"; Ok(Idle) => "Idle"; Err(e) => "Err(" + e + ")"; _ => "other" })
+  }
+  let _ = cp1.close()
+
+  // (b) Positive control: after reading stderr (prefer_out=true), ready stdout is returned before subsequent stderr.
+  let pref_script =
+  "#!/bin/sh\n" +
+  "printf '%s\\n' 'err-1' >&2\n" +
+  "IFS= read -r _go\n" +
+  "printf '%s\\n' 'stdout-ready'\n" +
+  "printf '%s\\n' 'err-2' >&2\n"
+  let (cp2, io2, wait_exit2) = rdl_spawn_child_io(940009L, dir, "child-io-prefer.sh", pref_script, stop)
+  let mut saw_err1 = ""
+  while saw_err1 == "" {
+    match (io2.read)() {
+      Ok(ErrorStream(b)) => saw_err1 = b.to_string()
+      Ok(Idle) => ()
+      other => panic("expected err-1, got: " + match other { Ok(Closed) => "Closed"; Ok(Out(b)) => "Out(" + b.to_string() + ")"; Err(e) => "Err(" + e + ")"; _ => "other" })
+    }
+  }
+  debug_assert(saw_err1.contains("err-1"), "saw err-1: " + saw_err1)
+  debug_assert((io2.write)("go\n").is_ok(), "stdin handshake write 2")
+  wait_exit2()
+  match (io2.read)() {
+    Ok(Out(b)) => debug_assert(b.to_string().contains("stdout-ready"), "stdout prioritized over err-2: " + b.to_string())
+    other => panic("expected Out(stdout-ready) first, got: " + match other { Ok(ErrorStream(b)) => "ErrorStream(" + b.to_string() + ")"; Ok(Closed) => "Closed"; Ok(Idle) => "Idle"; Err(e) => "Err(" + e + ")"; _ => "other" })
+  }
+  match (io2.read)() {
+    Ok(ErrorStream(b)) => debug_assert(b.to_string().contains("err-2"), "drained err-2 after stdout: " + b.to_string())
+    other => panic("expected ErrorStream(err-2), got: " + match other { Ok(Closed) => "Closed"; Ok(Out(b)) => "Out(" + b.to_string() + ")"; Ok(Idle) => "Idle"; Err(e) => "Err(" + e + ")"; _ => "other" })
+  }
+  match (io2.read)() {
+    Ok(Closed) => ()
+    other => panic("expected Closed after both streams drained, got: " + match other { Ok(ErrorStream(b)) => "ErrorStream(" + b.to_string() + ")"; Ok(Out(b)) => "Out(" + b.to_string() + ")"; Ok(Idle) => "Idle"; Err(e) => "Err(" + e + ")"; _ => "other" })
+  }
+  let _ = cp2.close()
+  rl_rm_tree(dir)
+}

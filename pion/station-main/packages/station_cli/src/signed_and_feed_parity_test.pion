@@ -1,0 +1,550 @@
+import "base64"
+import "base_codec"
+import "crypto"
+import "flate"
+import "station_ops"
+
+fn sf_rep(ch : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(ch) }
+  sb.to_string()
+}
+
+fn sf_sign_payload(seed : Bytes, payload : base_codec::Json, outer_version : Option[String] = None) -> (base_codec::Json, String) {
+  let kp = match crypto::Ed25519KeyPair::from_seed(seed) {
+    Ok(k) => k
+    Err(_) => panic("Ed25519KeyPair::from_seed failed")
+  }
+  let key_b64 = base64::encode(kp.public_key())
+  let kid = match release_key_id(key_b64) {
+    Some(id) => id
+    None => panic("release_key_id failed")
+  }
+  let words = base_codec::json_stringify(payload).to_bytes()
+  let sig = match crypto::ed25519_sign(seed, words) {
+    Ok(s) => s
+    Err(_) => panic("ed25519_sign failed")
+  }
+  let fs : Array[(String, base_codec::Json)] = [
+    ("release", base_codec::json_str(base64::encode(words))),
+    ("signature", base_codec::json_str(base64::encode(sig))),
+    ("key", base_codec::json_str(kid)),
+  ]
+  match outer_version {
+    Some(v) => fs.push(("version", base_codec::json_str(v)))
+    None => ()
+  }
+  (base_codec::json_obj(fs), key_b64)
+}
+
+fn sf_build_obj(fields : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  base_codec::json_obj([
+    ("kind", base_codec::json_str("stillfail-station-release")),
+    ("version", base_codec::json_str("0.1.1310")),
+    ("build", base_codec::json_int64(1310L)),
+    ("commit", base_codec::json_str(sf_rep("c", 40))),
+    ("node", base_codec::json_str("24.21.0")),
+    ("builds", base_codec::json_obj([("linux-x64", base_codec::json_obj(fields))])),
+  ])
+}
+
+fn sf_make_simple_delta(old_bytes : Bytes, new_bytes : Bytes) -> Bytes {
+  let diff = Bytes::new(new_bytes.length())
+  for i in 0..<new_bytes.length() {
+    let ob = if i < old_bytes.length() { old_bytes[i].to_int() } else { 0 }
+    diff[i] = ((new_bytes[i].to_int() - ob) & 0xFF).to_byte()
+  }
+  let stream_arr : Array[Byte] = []
+  write_u64_le(stream_arr, new_bytes.length().to_int64())
+  write_u64_le(stream_arr, 0L)
+  write_u64_le(stream_arr, 0L)
+  for i in 0..<diff.length() { stream_arr.push(diff[i]) }
+  let raw_stream = arr_to_bytes(stream_arr)
+  let packed = flate::deflate_compress_default(raw_stream)
+
+  let delta_arr : Array[Byte] = []
+  let magic = "SFDELTA1".to_bytes()
+  for i in 0..<magic.length() { delta_arr.push(magic[i]) }
+  write_u32_le(delta_arr, 1L)
+  let fname = "bin.txt".to_bytes()
+  write_u16_le(delta_arr, fname.length())
+  for i in 0..<fname.length() { delta_arr.push(fname[i]) }
+  write_u32_le(delta_arr, 0L)
+  write_u64_le(delta_arr, old_bytes.length().to_int64())
+  let old_hash = crypto::sha256(old_bytes)
+  for i in 0..<32 { delta_arr.push(old_hash[i]) }
+  write_u32_le(delta_arr, 0L)
+  write_u64_le(delta_arr, new_bytes.length().to_int64())
+  write_u32_le(delta_arr, raw_stream.length().to_int64())
+  write_u32_le(delta_arr, packed.length().to_int64())
+  for i in 0..<packed.length() { delta_arr.push(packed[i]) }
+  write_u32_le(delta_arr, 0L)
+  write_u32_le(delta_arr, 0L)
+  arr_to_bytes(delta_arr)
+}
+
+test "parity(signed): 64-zero no-Node build, rawSha256/rawSize paired validation, placeholder keys, and channel downgrade matrix" {
+  let seed = deterministic_random_bytes("signed-parity", 32)
+  let sha_a = sf_rep("a", 64)
+  let sha_b = sf_rep("b", 64)
+  let sha_c = sf_rep("c", 64)
+  let zeros = sf_rep("0", 64)
+
+  // 1. Version 0.34.1310 accepted; mismatched build / major 1 / wrong kind / missing platform rejected.
+  let (f_minor, key_b64) = make_signed_feed(seed, "0.34.1310", 1310L, sha_a, 1L, sha_b)
+  let env = Map::new()
+  env.set("STILLFAIL_RELEASE_KEYS", " " + key_b64 + " , ")
+  let trusted = trusted_release_keys(env)
+  match verify_feed(f_minor, trusted) {
+    Ok(r) => {
+      assert_true(r.build == 1310L)
+      assert_true(expected_build(r, Some("plan9-mips")).is_err())
+    }
+    Err(e) => panic("0.34.1310 should verify: " + e)
+  }
+  let (f_bad_build, _) = make_signed_feed(seed, "0.34.1311", 1310L, sha_a, 1L, sha_b)
+  assert_true(verify_feed(f_bad_build, trusted).is_err())
+  let (f_bad_major, _) = make_signed_feed(seed, "1.34.1310", 1310L, sha_a, 1L, sha_b)
+  assert_true(verify_feed(f_bad_major, trusted).is_err())
+  let (f_wrong_kind, _) = sf_sign_payload(
+    seed,
+    base_codec::json_obj([
+      ("kind", base_codec::json_str("stillfail-desktop-win")),
+      ("version", base_codec::json_str("0.1.1310")),
+      ("build", base_codec::json_int64(1310L)),
+    ]),
+    Some("0.1.1310"),
+  )
+  assert_true(verify_feed(f_wrong_kind, trusted).is_err())
+
+  // 2. rawSha256 + rawSize paired validation.
+  let (f_raw, _) = make_signed_feed(seed, "0.1.1310", 1310L, sha_a, 1L, sha_b, raw_sha=Some(sha_c), raw_size=Some(4096L))
+  match verify_feed(f_raw, trusted) {
+    Ok(r) => match expected_build(r, Some("linux-x64")) {
+      Ok(b) => {
+        assert_true(b.raw_sha256 == Some(sha_c))
+        assert_true(b.raw_size == Some(4096L))
+      }
+      Err(e) => panic("expected_build raw: " + e)
+    }
+    Err(e) => panic("verify raw: " + e)
+  }
+  let bad_raw_cases : Array[Array[(String, base_codec::Json)]] = [
+    [("sha256", base_codec::json_str(sha_a)), ("size", base_codec::json_int64(1L)), ("nodeSha256", base_codec::json_str(sha_b)), ("rawSha256", base_codec::json_str("nope")), ("rawSize", base_codec::json_int64(1L))],
+    [("sha256", base_codec::json_str(sha_a)), ("size", base_codec::json_int64(1L)), ("nodeSha256", base_codec::json_str(sha_b)), ("rawSha256", base_codec::json_str(sha_c))],
+    [("sha256", base_codec::json_str(sha_a)), ("size", base_codec::json_int64(1L)), ("nodeSha256", base_codec::json_str(sha_b)), ("rawSize", base_codec::json_int64(1L))],
+    [("sha256", base_codec::json_str(sha_a)), ("size", base_codec::json_int64(1L)), ("nodeSha256", base_codec::json_str(sha_b)), ("rawSha256", base_codec::json_str(sha_c)), ("rawSize", base_codec::json_int64(-1L))],
+    [("sha256", base_codec::json_str(sha_a)), ("size", base_codec::json_int64(1L)), ("nodeSha256", base_codec::json_str(sha_b)), ("rawSha256", base_codec::json_str(sha_c)), ("rawSize", base_codec::json_str("1"))],
+    [("sha256", base_codec::json_str(sha_a)), ("size", base_codec::json_int64(1L)), ("nodeSha256", base_codec::json_str(sha_b)), ("rawSha256", base_codec::json_str(sf_rep("C", 64))), ("rawSize", base_codec::json_int64(1L))],
+  ]
+  for fields in bad_raw_cases {
+    let (bad_f, _) = sf_sign_payload(seed, sf_build_obj(fields), Some("0.1.1310"))
+    assert_true(verify_feed(bad_f, trusted).is_err())
+  }
+
+  // 3. 64-zero no-Node build, empty nodeSha256, omitted nodeSha256, and malformed nodeSha256 rejection.
+  let (f_zeros, _) = make_signed_feed(seed, "0.1.1310", 1310L, sha_a, 1L, zeros)
+  match verify_feed(f_zeros, trusted) {
+    Ok(r) => match expected_build(r, Some("linux-x64")) {
+      Ok(b) => assert_eq(b.node_sha256, zeros)
+      Err(e) => panic("expected_build zeros: " + e)
+    }
+    Err(e) => panic("verify zeros: " + e)
+  }
+  let (f_empty_node, _) = make_signed_feed(seed, "0.1.1310", 1310L, sha_a, 1L, "")
+  match verify_feed(f_empty_node, trusted) {
+    Ok(r) => match expected_build(r, Some("linux-x64")) {
+      Ok(b) => assert_eq(b.node_sha256, "")
+      Err(e) => panic("expected_build empty node: " + e)
+    }
+    Err(e) => panic("verify empty node: " + e)
+  }
+  let (f_no_node, _) = sf_sign_payload(
+    seed,
+    sf_build_obj([("sha256", base_codec::json_str(sha_a)), ("size", base_codec::json_int64(1L))]),
+    Some("0.1.1310"),
+  )
+  match verify_feed(f_no_node, trusted) {
+    Ok(r) => match expected_build(r, Some("linux-x64")) {
+      Ok(b) => assert_eq(b.node_sha256, "")
+      Err(e) => panic("expected_build omitted node: " + e)
+    }
+    Err(e) => panic("verify omitted node: " + e)
+  }
+  let bad_nodes : Array[base_codec::Json] = [
+    base_codec::json_str("nope"),
+    base_codec::json_str(sf_rep("0", 63)),
+    base_codec::json_str(sf_rep("A", 64)),
+    base_codec::json_int(1),
+  ]
+  for bn in bad_nodes {
+    let (f_bn, _) = sf_sign_payload(
+      seed,
+      sf_build_obj([("sha256", base_codec::json_str(sha_a)), ("size", base_codec::json_int64(1L)), ("nodeSha256", bn)]),
+      Some("0.1.1310"),
+    )
+    assert_true(verify_feed(f_bn, trusted).is_err())
+  }
+
+  // 4. Placeholder keys excluded from trusted_release_keys, built-in keys are 32-byte Ed25519 keys.
+  let default_trusted = trusted_release_keys(empty_env())
+  let mut real_count = 0
+  for k in RELEASE_KEYS {
+    if k.starts_with("__") {
+      match release_key_id(k) {
+        Some(kid) => assert_true(default_trusted.get(kid).is_none())
+        None => ()
+      }
+    } else {
+      real_count = real_count + 1
+      match base64::decode(k) {
+        Ok(raw) => assert_eq(raw.length(), 32)
+        Err(_) => panic("built-in RELEASE_KEY invalid base64")
+      }
+    }
+  }
+  assert_eq(default_trusted.length(), real_count)
+  let kid_added = match release_key_id(key_b64) { Some(id) => id; None => panic("kid") }
+  assert_true(trusted.get(kid_added) == Some(key_b64))
+
+  // 5. Channel downgrade matrix (`release_allowed`).
+  let (f1300, _) = make_signed_feed(seed, "0.1.1300", 1300L, sha_a, 1L, sha_b)
+  let r1300 = match verify_feed(f1300, trusted) { Ok(r) => r; Err(e) => panic(e) }
+  assert_true(release_allowed(r1300, Some(1290L), "beta", Some("beta")))
+  assert_true(release_allowed(r1300, Some(1300L), "stable", Some("stable")))
+  assert_true(!release_allowed(r1300, Some(1310L), "stable", Some("stable")))
+  assert_true(!release_allowed(r1300, Some(1310L), "beta", Some("beta")))
+  assert_true(!release_allowed(r1300, Some(1310L), "beta", Some("stable")))
+  assert_true(release_allowed(r1300, Some(1310L), "stable", Some("beta")))
+  assert_true(release_allowed(r1300, None, "stable", Some("stable")))
+}
+
+test "parity(release-feed-again): feed retries, 3-retry exhaustion, 403/404/500 refusal, and delta retry/rejection cleanup" {
+  // 1. Feed retries on broken / 503 / broken and succeeds on 4th try with FEED_AGAIN_MS pauses.
+  let mem = MemFs::new()
+  let asked1 : Array[String] = []
+  let waited1 : Array[Int64] = []
+  let ports1 = make_test_ports(
+    mem,
+    fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      asked1.push(req.url)
+      let n = asked1.length()
+      if n == 1 || n == 3 { return Err("fetch failed") }
+      if n == 2 { return Ok(CliHttpResponse::{ status: 503, headers: [], body: "no".to_bytes() }) }
+      ok_json_resp("{\"version\":\"0.1.9300\"}")
+    },
+    fn() -> Int64 { 1800000000000L },
+    sleep_ms_fn=fn(ms : Int64) -> Unit { waited1.push(ms) },
+  )
+  match fetch_feed_json("beta", "https://releases.test", ports1) {
+    Ok(j) => assert_eq(cli_json_str(base_codec::json_get(j, "version"), ""), "0.1.9300")
+    Err(e) => panic("expected feed retry success: " + e)
+  }
+  assert_eq(asked1.length(), 4)
+  assert_eq(asked1[0], "https://releases.test/releases/station-beta.json")
+  assert_eq(waited1.length(), 3)
+  assert_true(waited1[0] == FEED_AGAIN_MS[0] && waited1[1] == FEED_AGAIN_MS[1] && waited1[2] == FEED_AGAIN_MS[2])
+
+  // 2. 3-retry exhaustion preserves exact final error and never makes a 5th request.
+  let asked2 : Array[String] = []
+  let waited2 : Array[Int64] = []
+  let ports2 = make_test_ports(
+    mem,
+    fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      asked2.push(req.url)
+      let n = asked2.length()
+      if n == 1 || n == 4 { return Err("fetch failed") }
+      if n == 2 { return Ok(CliHttpResponse::{ status: 502, headers: [], body: "no".to_bytes() }) }
+      if n == 3 { return Ok(CliHttpResponse::{ status: 504, headers: [], body: "no".to_bytes() }) }
+      ok_json_resp("{\"version\":\"0.1.9300\"}")
+    },
+    fn() -> Int64 { 1800000000000L },
+    sleep_ms_fn=fn(ms : Int64) -> Unit { waited2.push(ms) },
+  )
+  match fetch_feed_json("beta", "https://releases.test", ports2) {
+    Err(e) => assert_true(e.contains("fetch failed"))
+    Ok(_) => panic("expected exhaustion error")
+  }
+  assert_eq(asked2.length(), 4)
+  assert_eq(waited2.length(), 3)
+
+  // 3. Non-retryable refusals (404, 403, 500) fail immediately with zero waits.
+  for status in [404, 403, 500] {
+    let asked_ref : Array[String] = []
+    let waited_ref : Array[Int64] = []
+    let ports_ref = make_test_ports(
+      mem,
+      fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+        asked_ref.push(req.url)
+        Ok(CliHttpResponse::{ status: status, headers: [], body: "no".to_bytes() })
+      },
+      fn() -> Int64 { 1800000000000L },
+      sleep_ms_fn=fn(ms : Int64) -> Unit { waited_ref.push(ms) },
+    )
+    match fetch_feed_json("stable", "https://releases.test", ports_ref) {
+      Err(e) => assert_true(e.contains("station.json: " + status.to_string()))
+      Ok(_) => panic("expected refusal")
+    }
+    assert_eq(asked_ref.length(), 1)
+    assert_eq(waited_ref.length(), 0)
+  }
+
+  // 3b. Without a way to wait (retry=false), a broken feed read fails at once (release-feed-again.test.ts:55-59).
+  let asked_nw : Array[String] = []
+  let waited_nw : Array[Int64] = []
+  let ports_nw = make_test_ports(
+    mem,
+    fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      asked_nw.push(req.url)
+      Err("fetch failed")
+    },
+    fn() -> Int64 { 1800000000000L },
+    sleep_ms_fn=fn(ms : Int64) -> Unit { waited_nw.push(ms) },
+  )
+  match fetch_feed_json("beta", "https://releases.test", ports_nw, retry=false) {
+    Err(e) => assert_true(e.contains("fetch failed"))
+    Ok(_) => panic("expected immediate failure without wait")
+  }
+  assert_eq(asked_nw.length(), 1)
+  assert_eq(waited_nw.length(), 0)
+
+  // 4. Delta download retries on broken / 503 / short truncation and succeeds cleanly.
+  let old_bytes = "hello world!".to_bytes()
+  let new_bytes = "hello pion!!".to_bytes()
+  let delta_bytes = sf_make_simple_delta(old_bytes, new_bytes)
+  let delta_sha = crypto::sha256_hex(delta_bytes)
+  let raw_sha = crypto::sha256_hex(new_bytes)
+  let delta_url = "https://releases.test/releases/station/next.delta"
+  let dummy_rel = SignedRelease::{ version: "0.1.1310", build: 1310L, commit: sf_rep("c", 40), node: "", builds: Map::new(), included: None }
+  let plan = UpdatePlan::{
+    release: dummy_rel,
+    script: "/app/bin/install.zh.sh",
+    env: [],
+    delta: Some(DeltaSpec::{
+      from: 1300L,
+      url: delta_url,
+      sha256: delta_sha,
+      size: delta_bytes.length().to_int64(),
+      raw_sha256: raw_sha,
+      raw_size: new_bytes.length().to_int64(),
+    }),
+  }
+
+  let mem_d = MemFs::new()
+  let _ = mem_d.put_file("/app/bin.txt", old_bytes)
+  let d_asked : Array[String] = []
+  let d_waited : Array[Int64] = []
+  let d_ports = make_test_ports(
+    mem_d,
+    fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      d_asked.push(req.url)
+      let n = d_asked.length()
+      if n == 1 { return Err("fetch failed") }
+      if n == 2 { return Ok(CliHttpResponse::{ status: 503, headers: [], body: "no".to_bytes() }) }
+      if n == 3 { return Ok(CliHttpResponse::{ status: 200, headers: [], body: delta_bytes.slice(0, delta_bytes.length() - 10) }) }
+      Ok(CliHttpResponse::{ status: 200, headers: [("content-length", delta_bytes.length().to_string())], body: delta_bytes })
+    },
+    fn() -> Int64 { 1800000000000L },
+    sleep_ms_fn=fn(ms : Int64) -> Unit { d_waited.push(ms) },
+  )
+  let handed = take_delta(plan, "/app", d_ports)
+  assert_eq(handed.length(), 2)
+  assert_eq(handed[0].0, "STILLFAIL_ARCHIVE")
+  assert_eq(handed[1].0, "STILLFAIL_RELEASE_SHA256")
+  assert_eq(handed[1].1, raw_sha)
+  assert_eq(d_asked.length(), 4)
+  assert_eq(d_waited.length(), 3)
+
+  // 5. Delta non-retryable failures (403, 404, 500, wrong content-length, oversized, bad sha256) fail in 1 try with 0 waits.
+  for kind in ["403", "404", "500", "cl", "long", "badsha"] {
+    let m2 = MemFs::new()
+    let _ = m2.put_file("/app/bin.txt", old_bytes)
+    let a2 : Array[String] = []
+    let w2 : Array[Int64] = []
+    let p2 = make_test_ports(
+      m2,
+      fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+        a2.push(req.url)
+        if kind == "403" { return Ok(CliHttpResponse::{ status: 403, headers: [], body: "no".to_bytes() }) }
+        if kind == "404" { return Ok(CliHttpResponse::{ status: 404, headers: [], body: "no".to_bytes() }) }
+        if kind == "500" { return Ok(CliHttpResponse::{ status: 500, headers: [], body: "no".to_bytes() }) }
+        if kind == "cl" { return Ok(CliHttpResponse::{ status: 200, headers: [("content-length", (delta_bytes.length() + 1).to_string())], body: delta_bytes }) }
+        if kind == "long" {
+          let extra = Bytes::new(delta_bytes.length() + 4)
+          for i in 0..<delta_bytes.length() { extra[i] = delta_bytes[i] }
+          return Ok(CliHttpResponse::{ status: 200, headers: [], body: extra })
+        }
+        let bad = Bytes::new(delta_bytes.length())
+        for i in 0..<delta_bytes.length() { bad[i] = delta_bytes[i] }
+        bad[0] = (0x41).to_byte()
+        Ok(CliHttpResponse::{ status: 200, headers: [], body: bad })
+      },
+      fn() -> Int64 { 1800000000000L },
+      sleep_ms_fn=fn(ms : Int64) -> Unit { w2.push(ms) },
+    )
+    let out2 = take_delta(plan, "/app", p2)
+    assert_eq(out2.length(), 0)
+    assert_eq(a2.length(), 1)
+    assert_eq(w2.length(), 0)
+  }
+
+  // 6. Delta broken every time exhausts all 4 attempts, waits 3 times, and leaves zero files in tmpdir.
+  let m3 = MemFs::new()
+  let _ = m3.put_file("/app/bin.txt", old_bytes)
+  let a3 : Array[String] = []
+  let w3 : Array[Int64] = []
+  let p3 = make_test_ports(
+    m3,
+    fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      a3.push(req.url)
+      let n = a3.length()
+      if n == 1 { return Err("broken") }
+      if n == 2 { return Ok(CliHttpResponse::{ status: 200, headers: [], body: delta_bytes.slice(0, 4) }) }
+      if n == 3 { return Ok(CliHttpResponse::{ status: 502, headers: [], body: "bad gw".to_bytes() }) }
+      Ok(CliHttpResponse::{ status: 504, headers: [], body: "timeout".to_bytes() })
+    },
+    fn() -> Int64 { 1800000000000L },
+    sleep_ms_fn=fn(ms : Int64) -> Unit { w3.push(ms) },
+  )
+  let out3 = take_delta(plan, "/app", p3)
+  assert_eq(out3.length(), 0)
+  assert_eq(a3.length(), 4)
+  assert_eq(w3.length(), 3)
+  let mut leftover = 0
+  for e in m3.entries {
+    if e.path.starts_with(p3.tmpdir + "/") { leftover = leftover + 1 }
+  }
+  assert_eq(leftover, 0)
+
+  // 7. Expired caller deadline and no-wait single-try mode (release-feed-again.test.ts:172-184).
+  let m4 = MemFs::new()
+  let _ = m4.put_file("/app/bin.txt", old_bytes)
+  let a4 : Array[String] = []
+  let w4 : Array[Int64] = []
+  let p4 = make_test_ports(
+    m4,
+    fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      a4.push(req.url)
+      Err("fetch failed")
+    },
+    fn() -> Int64 { 1800000000000L },
+    sleep_ms_fn=fn(ms : Int64) -> Unit { w4.push(ms) },
+  )
+  let out4 = take_delta(plan, "/app", p4, deadline_ms=Some(1800000000000L))
+  assert_eq(out4.length(), 0)
+  assert_eq(a4.length(), 1)
+  assert_eq(w4.length(), 0)
+  let a5 : Array[String] = []
+  let w5 : Array[Int64] = []
+  let p5 = make_test_ports(
+    m4,
+    fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      a5.push(req.url)
+      Err("fetch failed")
+    },
+    fn() -> Int64 { 1800000000000L },
+    sleep_ms_fn=fn(ms : Int64) -> Unit { w5.push(ms) },
+  )
+  let out5 = take_delta(plan, "/app", p5, retry=false)
+  assert_eq(out5.length(), 0)
+  assert_eq(a5.length(), 1)
+  assert_eq(w5.length(), 0)
+  let mut leftover4 = 0
+  for e in m4.entries {
+    if e.path.starts_with(p4.tmpdir + "/") { leftover4 = leftover4 + 1 }
+  }
+  assert_eq(leftover4, 0)
+
+  // 8. 500ms remaining budget + 1s backoff: HTTP timeout capped to 500ms, 1 attempt, 0 waits, 0 leftovers.
+  let m6 = MemFs::new()
+  let _ = m6.put_file("/app/bin.txt", old_bytes)
+  let a6 : Array[Option[Int64]] = []
+  let w6 : Array[Int64] = []
+  let mut clock6 = 1800000000000L
+  let p6 = make_test_ports(
+    m6,
+    fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      a6.push(req.timeout_ms)
+      Err("fetch failed")
+    },
+    fn() -> Int64 { clock6 },
+    sleep_ms_fn=fn(ms : Int64) -> Unit { clock6 = clock6 + ms; w6.push(ms) },
+  )
+  let out6 = take_delta(plan, "/app", p6, deadline_ms=Some(clock6 + 500L))
+  assert_eq(out6.length(), 0)
+  assert_eq(a6.length(), 1)
+  assert_true(a6[0] == Some(500L))
+  assert_eq(w6.length(), 0)
+  let mut leftover6 = 0
+  for e in m6.entries {
+    if e.path.starts_with(p6.tmpdir + "/") { leftover6 = leftover6 + 1 }
+  }
+  assert_eq(leftover6, 0)
+
+  // 9. Deadline expiring during HTTP download aborts before apply_delta_file and cleans up tmpdir.
+  let m7 = MemFs::new()
+  let _ = m7.put_file("/app/bin.txt", old_bytes)
+  let mut clock7 = 1800000000000L
+  let p7 = make_test_ports(
+    m7,
+    fn(_req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      clock7 = clock7 + 2000L
+      Ok(CliHttpResponse::{ status: 200, headers: [("content-length", delta_bytes.length().to_string())], body: delta_bytes })
+    },
+    fn() -> Int64 { clock7 },
+    sleep_ms_fn=fn(_ms : Int64) -> Unit { () },
+  )
+  let out7 = take_delta(plan, "/app", p7, deadline_ms=Some(clock7 + 1000L))
+  assert_eq(out7.length(), 0)
+  let mut leftover7 = 0
+  for e in m7.entries {
+    if e.path.starts_with(p7.tmpdir + "/") { leftover7 = leftover7 + 1 }
+  }
+  assert_eq(leftover7, 0)
+
+  // 10. Deadline expiring mid-apply_delta_file (while reading old file) skips archive write and cleans tmpdir.
+  let m8 = MemFs::new()
+  let _ = m8.put_file("/app/bin.txt", old_bytes)
+  let mut clock8 = 1800000000000L
+  let mut archive_writes8 = 0
+  let p8_base = make_test_ports(
+    m8,
+    fn(_req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      Ok(CliHttpResponse::{ status: 200, headers: [("content-length", delta_bytes.length().to_string())], body: delta_bytes })
+    },
+    fn() -> Int64 { clock8 },
+    sleep_ms_fn=fn(_ms : Int64) -> Unit { () },
+  )
+  let base_fs8 = p8_base.fs
+  let wrapped_fs8 = station_ops::OpsFs::{
+    read_bytes: fn(path : String) -> Result[Bytes, station_ops::FsErr] {
+      if path == "/app/bin.txt" { clock8 = clock8 + 2000L }
+      (base_fs8.read_bytes)(path)
+    },
+    write_bytes: fn(path : String, data : Bytes, mode : Int) -> Result[Unit, station_ops::FsErr] {
+      if path.ends_with("stillfail.tar.gz") || path.ends_with("stillfail.zip") {
+        archive_writes8 = archive_writes8 + 1
+      }
+      (base_fs8.write_bytes)(path, data, mode)
+    },
+    stat: base_fs8.stat,
+    lstat: base_fs8.lstat,
+    readlink: base_fs8.readlink,
+    realpath: base_fs8.realpath,
+    mkdir_p: base_fs8.mkdir_p,
+    rename: base_fs8.rename,
+    remove: base_fs8.remove,
+    truncate: base_fs8.truncate,
+    readdir: base_fs8.readdir,
+    rotate_in_place_native: base_fs8.rotate_in_place_native,
+  }
+  let p8 = CliPorts::{ ..p8_base, fs: wrapped_fs8 }
+  let out8 = take_delta(plan, "/app", p8, deadline_ms=Some(clock8 + 1000L))
+  assert_eq(out8.length(), 0)
+  assert_eq(archive_writes8, 0)
+  let mut leftover8 = 0
+  for e in m8.entries {
+    if e.path.starts_with(p8.tmpdir + "/") { leftover8 = leftover8 + 1 }
+  }
+  assert_eq(leftover8, 0)
+}

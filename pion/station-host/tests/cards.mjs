@@ -21,7 +21,7 @@ async function fixture(t) {
   const changes = watch(join(root, "run"), { signal: AbortSignal.timeout(5000) });
   let next = changes.next();
   const child = spawn(process.argv[2], ["run", "--data", root, "--app", root], {
-    env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1" }, stdio: "inherit",
+    env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_JOB_CGROUP: "0" }, stdio: "inherit",
   });
   const ended = once(child, "exit");
   let db;

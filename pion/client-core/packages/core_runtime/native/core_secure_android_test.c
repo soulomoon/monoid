@@ -619,6 +619,13 @@ int main(void) {
     pion_core_kept_read(41, at, (int64_t)sizeof at - 1, 9, 5);
     t = take_one(41);
     CHECK(t.kind == 2 && J.on_apps == apps + 1, "kept.read out of order refused here: %s", t.text);
+    static const char stage[] = "{\"name\":\"example.txt\",\"offset\":2}";
+    pion_core_kept_stage(56, stage, sizeof stage - 1, four, sizeof four);
+    CHECK(!strcmp(J.op, "kept.stage") && !strcmp(J.json, stage) && J.bytes_len == (jsize)sizeof four,
+          "kept.stage forwards its JSON and bytes: %s %s", J.op, J.json);
+    java_answers(J.host->handle, J.seq, "{\"path\":\"/stage/example.txt\",\"size\":6}", NULL, NULL, -1);
+    t = take_one(56);
+    CHECK(t.kind == 0 && strstr(t.text, "\"size\":6"), "kept.stage returns the app's file and size");
     pion_core_listen_open(42, KEY("127.0.0.1"), 8085);
     CHECK(!strcmp(J.op, "listen.open") && !strcmp(J.json, "{\"host\":\"127.0.0.1\",\"port\":8085}"), "listen.open: %s", J.json);
     java_answers(J.host->handle, J.seq, "{\"id\":3,\"port\":8085}", NULL, NULL, -1);

@@ -1,0 +1,588 @@
+// Wave 10 Track B live production E2E tests (`test_coverage_wave4_r.json`):
+// 1. `stats-reads.test.ts:380-390`: cross-station `peerRead` through live `host_sessions::run`
+//    (`Remoting::serve` + `Remoting::drain` + `run_comma_indexes` thread) for `outflow.read`
+//    (op dispatch, forged `args.ws` override, `home:false` isolation, missing ws, unknown op,
+//    and deterministic `home_before`/`ver_before` mid-read guard).
+
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_cloud"
+import "station_store"
+import "station_sys"
+
+fn w10b_await_serve(plane : host_mesh::PlaneInbox) -> Result[(host_mesh::PeerQueue, Int64), String] {
+  while true {
+    match plane.input.recv() {
+      Some(host_mesh::PlaneMessage::Serve(_, _, pq, wid, _, _, _)) => return Ok((pq, wid))
+      Some(_) => ()
+      None => return Err("plane closed before Serve")
+    }
+  }
+  Err("unreachable")
+}
+
+fn w10b_await_answer(plane : host_mesh::PlaneInbox) -> Result[Result[host_mesh::PeerAnswer, String], String] {
+  while true {
+    match plane.input.recv() {
+      Some(host_mesh::PlaneMessage::Answered(_, res, _)) => return Ok(res)
+      Some(_) => ()
+      None => return Err("plane closed before Answered")
+    }
+  }
+  Err("unreachable")
+}
+
+fn w10b_field(v : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(v, key) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+
+fn test_wave10b_stats_reads_remote_rpc(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w10b_stats_reads"
+  if !station_sys::mkdir_p(data + "/mesh") { return Err("mkdir data/mesh failed") }
+  if !station_sys::write_file_atomic(data + "/config.json", "{\"language\":\"en\"}".to_bytes()) {
+    return Err("write config.json failed")
+  }
+  if !station_sys::write_file_atomic(
+    data + "/mesh/cloud.json",
+    "{\"workspace\":\"ws-home\",\"station\":\"st-1\",\"homeGen\":1,\"joined\":[{\"workspace\":\"ws-joined\"}]}".to_bytes(),
+  ) {
+    return Err("write cloud.json failed")
+  }
+
+  let db = match sql_db::Db::create(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => return Err("create db: " + e.message)
+  }
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err("init_schema: " + e.message) }
+  }
+  let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('a', 'ember', 'all', 'claude', 'cc', '/w/a', 'a', 1, 1, 'lin@example.com', NULL)", [])?
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('b', 'ember', 'all', 'codex', 'cx', '/w/b', 'b', 1, 1, 'sam@example.com', 'ws-joined')", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (1, 'chat', 'CHAT', '100.1', 'Home Chat', 'lin@example.com', 10, 'a')", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (2, 'chat', 'CHAT', '100.2', 'Joined Chat', 'sam@example.com', 10, 'b')", [])?
+    let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 'a', 'ember', 1), (2, 'b', 'ember', 1)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (1, 1, '100.3', 'message', 'person', 'lin@example.com', 'hello home', 20)", [])?
+    let _ = t.run("INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u1', 86400001, 'a', NULL, 1, 'lin@example.com', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 100, 0, 0, 0, 5, 1)", [])?
+    let _ = t.run("INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u2', 86400002, 'b', NULL, 2, 'sam@example.com', 'cx', 'codex', 'gpt-6-astra', 0, 0, 50, 0, 0, 0, 10, 1)", [])?
+    Ok(())
+  })
+  db.close()
+  match seed_r { Ok(_) => (); Err(e) => return Err("seed: " + e.message) }
+
+  let admin_box = match w7b_pub_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let events_box = match w7b_pub_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let req_box = match w7b_req_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let plane = host_mesh::PlaneInbox::new()
+
+  let mut outcome : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c))
+    })
+
+    let (pq, pq_wid) = match w10b_await_serve(plane) {
+      Ok(v) => v
+      Err(e) => { outcome = Err(e); host_runtime::cancel(stop); host_sessions::wake(); return }
+    }
+    if ready.recv() != Some(true) {
+      outcome = Err("host_sessions::run not ready")
+      host_runtime::cancel(stop)
+      host_sessions::wake()
+      return
+    }
+
+    let send_rpc = fn(ws : String, body : String) -> Unit {
+      let _ = pq.try_put(host_mesh::PeerRequest::local(ws, "st-peer", body, plane))
+      w7b_wake_mesh(pq_wid)
+    }
+
+    // 1. outflowChats on ws-home with forged args.ws: transport ws-home overrides forged args.ws.
+    send_rpc("ws-home", "{\"method\":\"outflow.read\",\"op\":\"outflowChats\",\"args\":{\"since\":0,\"ws\":{\"workspace\":\"forged\",\"home\":false}}}")
+    match w10b_await_answer(plane) {
+      Ok(Ok(ans)) => {
+        let raw = match ans.raw { Some(b) => b; None => { outcome = Err("req1 missing raw bytes"); host_runtime::cancel(stop); host_sessions::wake(); return } }
+        let head = ans.json()
+        let size_ok = match base_codec::json_get(head, "size") {
+          Some(Num(n, _)) => n.to_int() == raw.to_bytes().length()
+          _ => false
+        }
+        if !size_ok { outcome = Err("req1 size mismatch"); host_runtime::cancel(stop); host_sessions::wake(); return }
+        match base_codec::json_parse(raw) {
+          Ok(parsed) => match base_codec::json_get(parsed, "chats") {
+            Some(Arr(cs)) if cs.length() == 1 && w10b_field(cs[0], "title") == "Home Chat" => ()
+            _ => { outcome = Err("req1 unexpected chats: " + raw); host_runtime::cancel(stop); host_sessions::wake(); return }
+          }
+          Err(e) => { outcome = Err("req1 parse: " + e); host_runtime::cancel(stop); host_sessions::wake(); return }
+        }
+      }
+      Ok(Err(e)) => { outcome = Err("req1 rpc err: " + e); host_runtime::cancel(stop); host_sessions::wake(); return }
+      Err(e) => { outcome = Err(e); host_runtime::cancel(stop); host_sessions::wake(); return }
+    }
+
+    // 2. outflowUsage on ws-joined (home: false): only ws-joined usage row returned.
+    send_rpc("ws-joined", "{\"method\":\"outflow.read\",\"op\":\"outflowUsage\",\"args\":{\"from\":0,\"to\":172800000,\"tz\":0}}")
+    match w10b_await_answer(plane) {
+      Ok(Ok(ans)) => {
+        let raw = match ans.raw { Some(b) => b; None => { outcome = Err("req2 missing raw bytes"); host_runtime::cancel(stop); host_sessions::wake(); return } }
+        match base_codec::json_parse(raw) {
+          Ok(parsed) => match base_codec::json_get(parsed, "rows") {
+            Some(Arr(rs)) if rs.length() == 1 && w10b_field(rs[0], "session") == "b" && w10b_field(rs[0], "person") == "sam@example.com" => ()
+            _ => { outcome = Err("req2 unexpected rows: " + raw); host_runtime::cancel(stop); host_sessions::wake(); return }
+          }
+          Err(e) => { outcome = Err("req2 parse: " + e); host_runtime::cancel(stop); host_sessions::wake(); return }
+        }
+      }
+      Ok(Err(e)) => { outcome = Err("req2 rpc err: " + e); host_runtime::cancel(stop); host_sessions::wake(); return }
+      Err(e) => { outcome = Err(e); host_runtime::cancel(stop); host_sessions::wake(); return }
+    }
+
+    // 3. Unknown op ("usage") refused with "no such read".
+    send_rpc("ws-home", "{\"method\":\"outflow.read\",\"op\":\"usage\",\"args\":{}}")
+    match w10b_await_answer(plane) {
+      Ok(Err(e)) if e.contains("no such read") => ()
+      Ok(other) => { outcome = Err("req3 expected no such read, got " + (match other { Ok(_) => "Ok"; Err(e) => e })); host_runtime::cancel(stop); host_sessions::wake(); return }
+      Err(e) => { outcome = Err(e); host_runtime::cancel(stop); host_sessions::wake(); return }
+    }
+
+    // 4. Empty workspace refused with "which workspace is not known".
+    send_rpc("", "{\"method\":\"outflow.read\",\"op\":\"outflowChats\",\"args\":{}}")
+    match w10b_await_answer(plane) {
+      Ok(Err(e)) if e.contains("workspace") => ()
+      Ok(other) => { outcome = Err("req4 expected workspace err, got " + (match other { Ok(_) => "Ok"; Err(e) => e })); host_runtime::cancel(stop); host_sessions::wake(); return }
+      Err(e) => { outcome = Err(e); host_runtime::cancel(stop); host_sessions::wake(); return }
+    }
+
+    // 5. outflowMessages dispatches via Remoting::serve -> peer_outflow_read_guarded -> handle_peer_outflow_read.
+    send_rpc("ws-home", "{\"method\":\"outflow.read\",\"op\":\"outflowMessages\",\"args\":{\"thread\":1,\"after\":0,\"limit\":100}}")
+    match w10b_await_answer(plane) {
+      Ok(Ok(ans)) => {
+        let raw = match ans.raw { Some(b) => b; None => { outcome = Err("req5 missing raw bytes"); host_runtime::cancel(stop); host_sessions::wake(); return } }
+        if !raw.contains("hello home") { outcome = Err("req5 missing message: " + raw); host_runtime::cancel(stop); host_sessions::wake(); return }
+      }
+      Ok(Err(e)) => { outcome = Err("req5 rpc err: " + e); host_runtime::cancel(stop); host_sessions::wake(); return }
+      Err(e) => { outcome = Err(e); host_runtime::cancel(stop); host_sessions::wake(); return }
+    }
+
+    // 6. Deterministic home_before / ver_before guard in Remoting::drain:
+    //    Drop outflow_chats table and hold a write lock on stillfail.db so run_comma_indexes blocks
+    //    on outflow_install while Remoting::serve has already recorded ver_before=1; use a barrier
+    //    RPC to confirm serve ran, then bump homeGen=3 in cloud.json and release the write lock.
+    let lock_entered : Channel[Bool] = Channel::new(1)
+    let lock_release : Channel[Bool] = Channel::new(1)
+    let data_lock = data
+    spawn(s, fn() -> Unit {
+      let lock_db = match sql_db::Db::attach(data_lock + "/stillfail.db", wait_ms=5000) {
+        Ok(d) => d
+        Err(_) => { let _ = lock_entered.send(false); return }
+      }
+      let _ = lock_db.exec("UPDATE outflow_chat_progress SET done = 0, cursor = NULL;")
+      let _ = lock_db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("UPDATE threads SET title = title WHERE id = 1", [])?
+        let _ = lock_entered.send(true)
+        let _ = lock_release.recv()
+        Ok(())
+      })
+      lock_db.close()
+    })
+    if lock_entered.recv() != Some(true) {
+      outcome = Err("lock_db failed to acquire write lock")
+      host_runtime::cancel(stop)
+      host_sessions::wake()
+      return
+    }
+
+    // Enqueue guarded outflowChats + synchronous unknown-op barrier in order.
+    let _ = pq.try_put(host_mesh::PeerRequest::local("ws-home", "st-peer", "{\"method\":\"outflow.read\",\"op\":\"outflowChats\",\"args\":{\"since\":0}}", plane))
+    let _ = pq.try_put(host_mesh::PeerRequest::local("ws-home", "st-peer", "{\"method\":\"outflow.read\",\"op\":\"usage\",\"args\":{}}", plane))
+    w7b_wake_mesh(pq_wid)
+    // Wait for the barrier's synchronous refusal: guarantees outflowChats was already queued with ver_before=1.
+    match w10b_await_answer(plane) {
+      Ok(Err(e)) if e.contains("no such read") => ()
+      _ => {
+        let _ = lock_release.send(true)
+        outcome = Err("req6 barrier did not answer no such read")
+        host_runtime::cancel(stop)
+        host_sessions::wake()
+        return
+      }
+    }
+    // Bump homeGen in cloud.json before releasing the write lock so Remoting::drain sees cur_ver != ver_before.
+    let _ = station_sys::write_file_atomic(
+      data + "/mesh/cloud.json",
+      "{\"workspace\":\"ws-home\",\"station\":\"st-1\",\"homeGen\":3}".to_bytes(),
+    )
+    let _ = lock_release.send(true)
+    match w10b_await_answer(plane) {
+      Ok(Err(e)) if e.contains("workspace changed") => ()
+      Ok(other) => { outcome = Err("req6 expected workspace changed, got " + (match other { Ok(_) => "Ok"; Err(e) => e })); host_runtime::cancel(stop); host_sessions::wake(); return }
+      Err(e) => { outcome = Err(e); host_runtime::cancel(stop); host_sessions::wake(); return }
+    }
+
+    host_runtime::cancel(stop)
+    host_sessions::wake()
+  })
+
+  outcome
+}
+
+fn test_wave10b_traces_mcp_http_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w10b_traces_mcp"
+  if !station_sys::mkdir_p(data + "/mesh") { return Err("mkdir traces data/mesh") }
+  // Write a 32-byte deterministic Ed25519 seed for signed telemetry POST.
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = ((i + 7) & 255) as Byte }
+  if !station_sys::write_file_atomic(data + "/mesh/secret.key", seed) { return Err("write secret.key") }
+  // Enable full (non-tail-only) traces so both quick ok and failing MCP tool calls export immediately on flush.
+  if !station_sys::write_file_atomic(data + "/config.json", "{\"language\":\"en\",\"telemetry\":{\"traces\":true}}".to_bytes()) {
+    return Err("write traces config.json")
+  }
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => return Err("create traces db: " + e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => { db.close(); return Err(e.message) } }
+  let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('sess-secret-key', 'ember', 'all', 'claude', 'cc', '/w/secret', 'tok-secret-mcp', 1, 1, 'lin@example.com', NULL)", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (1, 'chat', 'CHAT', '100.1', 'Trace Chat', 'lin@example.com', 10, 'sess-secret-key')", [])?
+    let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 'sess-secret-key', 'ember', 1)", [])?
+    Ok(())
+  })
+  db.close()
+  match seed_r { Ok(_) => (); Err(e) => return Err("seed traces db: " + e.message) }
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("traces fake cloud tcp_listen failed") }
+  let port = tcp_local_port(w, lfd)
+  let origin = "http://127.0.0.1:" + port.to_string()
+  if !station_sys::write_file_atomic(
+    data + "/mesh/cloud.json",
+    ("{\"origin\":\"" + origin + "\",\"station\":\"st-trace-1\",\"workspace\":\"ws-trace\"}").to_bytes(),
+  ) {
+    tcp_close(w, lfd)
+    return Err("write traces cloud.json")
+  }
+
+  let received_bodies : Mutex[Array[String]] = Mutex::new([])
+  let received_sig : Mutex[Array[String]] = Mutex::new([])
+  let got_otlp : Channel[Bool] = Channel::new(1)
+  let server_stop = AtomicInt::new(0)
+
+  let admin_box = match w7b_pub_box() { Ok(b) => b; Err(e) => { tcp_close(w, lfd); return Err(e) } }
+  let events_box = match w7b_pub_box() { Ok(b) => b; Err(e) => { tcp_close(w, lfd); return Err(e) } }
+  let req_box = match w7b_req_box() { Ok(b) => b; Err(e) => { tcp_close(w, lfd); return Err(e) } }
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+
+  let mut outcome : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while server_stop.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        if server_stop.load() != 0 { tcp_close(w, cfd); break }
+        let (method, target, head, body) = w7b_http_read(w, cfd)
+        if method == "POST" && target == "/v1/telemetry/traces" {
+          let g = received_bodies.lock()
+          g.push(body)
+          received_bodies.unlock()
+          let hs = received_sig.lock()
+          hs.push(head)
+          received_sig.unlock()
+          w7b_http_send(w, cfd, 200, "{\"ok\":true}")
+          let _ = got_otlp.send(true)
+        } else {
+          w7b_http_send(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c)
+    })
+
+    if ready.recv() != Some(true) {
+      outcome = Err("traces host_sessions::run not ready")
+      host_runtime::cancel(stop)
+      host_sessions::wake()
+      server_stop.store(1)
+      let _ = tcp_connect(w, "127.0.0.1", port)
+      tcp_close(w, lfd)
+      return
+    }
+
+    let call_mcp = fn(rpc_body : String) -> Result[host_http::Reply, String] {
+      let ch : Channel[host_http::Reply] = Channel::new(1)
+      let _ = req_box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer tok-secret-mcp", rpc_body), host_http::Pending::waiting(ch)))
+      host_sessions::wake()
+      match ch.recv() {
+        Some(rep) => Ok(rep)
+        None => Err("mcp no reply")
+      }
+    }
+
+    // 1. Succeeding MCP tool call (`job_list`) with secret text in extra args.
+    match call_mcp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"job_list\",\"arguments\":{\"note\":\"private body\"}}}") {
+      Ok(r) if r.status == 200 => ()
+      Ok(r) => { outcome = Err("mcp ok call status=" + r.status.to_string() + " body=" + r.body) }
+      Err(e) => { outcome = Err(e) }
+    }
+    // 2. Failing MCP tool call (`job_stop` on nonexistent id containing sensitive path/key).
+    match call_mcp("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"job_stop\",\"arguments\":{\"id\":\"/Users/secret/path/sk_live_123\"}}}") {
+      Ok(r) if r.status == 200 => ()
+      Ok(r) => { outcome = Err("mcp err call status=" + r.status.to_string() + " body=" + r.body) }
+      Err(e) => { outcome = Err(e) }
+    }
+
+    // Wait for the live 3s periodic `traces.flush_if_due()` while the station is running (NOT on shutdown)!
+    let _ = got_otlp.recv_timeout(6000L)
+    host_runtime::cancel(stop)
+    host_sessions::wake()
+    server_stop.store(1)
+    let wake_fd = tcp_connect(w, "127.0.0.1", port)
+    if wake_fd >= 0 { tcp_close(w, wake_fd) }
+    tcp_close(w, lfd)
+  })
+
+  match outcome { Err(e) => return Err(e); Ok(_) => () }
+  let g = received_bodies.lock()
+  let all = g.join("\n")
+  let n_posts = g.length()
+  received_bodies.unlock()
+  if n_posts < 1 { return Err("expected at least 1 OTLP HTTP POST to /v1/telemetry/traces, got 0") }
+  if !all.contains("\"stillfail-mesh\"") || !all.contains("\"st-trace-1\"") {
+    return Err("OTLP missing resource attributes: " + all)
+  }
+  if !all.contains("\"mcp.tool\"") || !all.contains("\"job_list\"") || !all.contains("\"job_stop\"") || !all.contains("\"claude\"") || !all.contains("\"error.type\"") {
+    return Err("OTLP missing mcp.tool span fields: " + all)
+  }
+  if all.contains("sess-secret-key") || all.contains("tok-secret-mcp") || all.contains("private body") || all.contains("sk_live_123") || all.contains("/Users/secret/path") {
+    return Err("OTLP leaked sensitive session/arg/path data: " + all)
+  }
+  Ok(())
+}
+
+fn test_wave10b_ways_live_plane_relays_add(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w10b_ways_plane"
+  if !station_sys::mkdir_p(data + "/mesh") { return Err("mkdir ways data/mesh") }
+  if !station_sys::write_file_atomic(data + "/config.json", "{\"language\":\"en\"}".to_bytes()) {
+    return Err("write ways config.json")
+  }
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = ((i + 19) & 255) as Byte }
+  if !station_sys::write_file_atomic(data + "/mesh/secret.key", seed) { return Err("write ways secret.key") }
+  let key = match station_cloud::StationKey::from_seed(seed) { Ok(k) => k; Err(e) => return Err("station key: " + e) }
+  let station_id = key.id
+  let ws = "01HZZZZZZZZZZZZZZZZZZZZZZZ"
+  let cloud_json = "{\"origin\":\"http://127.0.0.1:1\",\"station\":\"" + station_id + "\",\"workspace\":\"" + ws +
+  "\",\"workspaceName\":\"Team\",\"name\":\"st-ways\",\"relayUrl\":\"https://app.still.fail\",\"relayUrls\":[\"https://app.still.fail\"],\"peers\":[],\"revocations\":[]}"
+  if !station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()) {
+    return Err("write ways cloud.json")
+  }
+
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => return Err("create ways db: " + e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => { db.close(); return Err(e.message) } }
+  let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('s-ways', 'ember', 'all', 'claude', 'cc', '/w/ways', 'tok-ways-mcp', 1, 1, 'lin@example.com', NULL)", [])?
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (1, 'chat', 'CHAT', '100.1', 'Relay Chat', 'lin@example.com', 10, 's-ways')", [])?
+    let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 's-ways', 'ember', 1)", [])?
+    Ok(())
+  })
+  db.close()
+  match seed_r { Ok(_) => (); Err(e) => return Err("seed ways db: " + e.message) }
+
+  let ok_fd = tcp_listen(w, "127.0.0.1", 0)
+  if ok_fd < 0 { return Err("ways relay ok tcp_listen failed") }
+  let ok_port = tcp_local_port(w, ok_fd)
+  let bad_fd = tcp_listen(w, "127.0.0.1", 0)
+  if bad_fd < 0 { tcp_close(w, ok_fd); return Err("ways relay bad tcp_listen failed") }
+  let bad_port = tcp_local_port(w, bad_fd)
+  let ok_url = "http://127.0.0.1:" + ok_port.to_string()
+  let bad_url = "http://127.0.0.1:" + bad_port.to_string()
+
+  let pings = AtomicInt::new(0)
+  let relays = AtomicInt::new(0)
+  let srv_stop = AtomicInt::new(0)
+
+  let admin_box = match w7b_pub_box() { Ok(b) => b; Err(e) => { tcp_close(w, ok_fd); tcp_close(w, bad_fd); return Err(e) } }
+  let events_box = match w7b_pub_box() { Ok(b) => b; Err(e) => { tcp_close(w, ok_fd); tcp_close(w, bad_fd); return Err(e) } }
+  let req_box = match w7b_req_box() { Ok(b) => b; Err(e) => { tcp_close(w, ok_fd); tcp_close(w, bad_fd); return Err(e) } }
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let plane = host_mesh::PlaneInbox::new()
+
+  let mut outcome : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    // Fake valid iroh relay server: /ping -> 200 (twice), /relay -> 426.
+    spawn(s, fn() -> Unit {
+      while srv_stop.load() == 0 {
+        let cfd = tcp_accept(w, ok_fd)
+        if cfd < 0 { break }
+        if srv_stop.load() != 0 { tcp_close(w, cfd); break }
+        let (_, target, _, _) = w7b_http_read(w, cfd)
+        if target == "/ping" {
+          let _ = pings.fetch_add(1)
+          w7b_http_send(w, cfd, 200, "ok")
+        } else if target == "/relay" {
+          let _ = relays.fetch_add(1)
+          w7b_http_send(w, cfd, 426, "upgrade required")
+        } else {
+          w7b_http_send(w, cfd, 404, "not found")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    // Fake non-relay server: /ping -> 404.
+    spawn(s, fn() -> Unit {
+      while srv_stop.load() == 0 {
+        let cfd = tcp_accept(w, bad_fd)
+        if cfd < 0 { break }
+        if srv_stop.load() != 0 { tcp_close(w, cfd); break }
+        let _ = w7b_http_read(w, cfd)
+        w7b_http_send(w, cfd, 404, "not a relay")
+        tcp_close(w, cfd)
+      }
+    })
+
+    // Start live `Plane` thread (`host_mesh::run_presence`) + live `host_sessions::run`.
+    let data_p = data
+    let plane_p = plane
+    spawn(s, fn() -> Unit {
+      host_mesh::run_presence(w, data_p, "0.1.0", host_native::cloud_files(w), move key, plane_p)
+    })
+    let data_s = data
+    let plane_s = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_s, "", 0, admin_box, events_box, req_box, ready, stop, plane=Some(plane_s))
+    })
+
+    if ready.recv() != Some(true) {
+      outcome = Err("ways host_sessions::run not ready")
+    } else {
+      let call_relays = fn(id : Int, args_json : String) -> Result[String, String] {
+        let ch : Channel[host_http::Reply] = Channel::new(1)
+        let rpc = "{\"jsonrpc\":\"2.0\",\"id\":" + id.to_string() + ",\"method\":\"tools/call\",\"params\":{\"name\":\"relays\",\"arguments\":" + args_json + "}}"
+        let _ = req_box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer tok-ways-mcp", rpc), host_http::Pending::waiting(ch)))
+        host_sessions::wake()
+        match ch.recv() {
+          Some(rep) => Ok(rep.body)
+          None => Err("relays mcp no reply")
+        }
+      }
+
+      // 1. Live `relays` tool `action="add"` probes real HTTP relay (2x /ping + 1x /relay) & syncs through running Plane thread!
+      match call_relays(1, "{\"action\":\"add\",\"url\":\"" + ok_url + "/\"}") {
+        Ok(body) => {
+          if !body.contains(ok_url) || !body.contains("round_trip_ms") || body.contains("\"isError\":true") {
+            outcome = Err("relays add unexpected body: " + body)
+          }
+        }
+        Err(e) => outcome = Err(e)
+      }
+
+      // 2. Non-relay (404 /ping) refused with "not added:" and "404".
+      if outcome.is_ok() {
+        match call_relays(2, "{\"action\":\"add\",\"url\":\"" + bad_url + "\"}") {
+          Ok(body) => {
+            if !body.contains("not added:") || !body.contains("404") {
+              outcome = Err("relays bad add expected not added + 404, got: " + body)
+            }
+          }
+          Err(e) => outcome = Err(e)
+        }
+      }
+
+      // 3. `action="list"` reflects the added relay and `ways.json` on disk persists it.
+      if outcome.is_ok() {
+        match call_relays(3, "{\"action\":\"list\"}") {
+          Ok(body) => {
+            if !body.contains(ok_url) || body.contains(bad_url) {
+              outcome = Err("relays list mismatch: " + body)
+            }
+          }
+          Err(e) => outcome = Err(e)
+        }
+      }
+      if outcome.is_ok() {
+        match station_sys::read_file_strict(data + "/mesh/ways.json") {
+          Ok(b) => {
+            let txt = b.to_string()
+            if !txt.contains(ok_url) || txt.contains(bad_url) {
+              outcome = Err("ways.json mismatch: " + txt)
+            }
+          }
+          Err(_) => outcome = Err("read ways.json failed")
+        }
+      }
+
+      // 4. `action="remove"` removes it, and second remove returns "not removed".
+      if outcome.is_ok() {
+        match call_relays(4, "{\"action\":\"remove\",\"url\":\"" + ok_url + "\"}") {
+          Ok(body) => {
+            if !body.contains("removed") || body.contains("\"isError\":true") {
+              outcome = Err("relays remove unexpected: " + body)
+            }
+          }
+          Err(e) => outcome = Err(e)
+        }
+      }
+      if outcome.is_ok() {
+        match call_relays(5, "{\"action\":\"remove\",\"url\":\"" + ok_url + "\"}") {
+          Ok(body) => {
+            if !body.contains("not removed") {
+              outcome = Err("second relays remove expected not removed, got: " + body)
+            }
+          }
+          Err(e) => outcome = Err(e)
+        }
+      }
+    }
+
+    host_runtime::cancel(stop)
+    host_sessions::wake()
+    plane.stop(2000L)
+    srv_stop.store(1)
+    let w1 = tcp_connect(w, "127.0.0.1", ok_port)
+    if w1 >= 0 { tcp_close(w, w1) }
+    let w2 = tcp_connect(w, "127.0.0.1", bad_port)
+    if w2 >= 0 { tcp_close(w, w2) }
+    tcp_close(w, ok_fd)
+    tcp_close(w, bad_fd)
+  })
+
+  match outcome { Err(e) => return Err(e); Ok(_) => () }
+  if pings.load() != 2 || relays.load() < 1 {
+    return Err("expected 2 /ping + >=1 /relay probes, got pings=" + pings.load().to_string() + " relays=" + relays.load().to_string())
+  }
+  Ok(())
+}
+
+fn test_wave10b_r_all(w : World, base : String) -> Result[Unit, String] {
+  test_wave10b_stats_reads_remote_rpc(w, base)?
+  test_wave10b_traces_mcp_http_e2e(w, base)?
+  test_wave10b_ways_live_plane_relays_add(w, base)?
+  Ok(())
+}

@@ -1,0 +1,790 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_plugins"
+import "host_runtime"
+import "host_upkeep"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+// Outbound `connect.event` cross-station routing aligned with Node `station/src/connects/workspace.ts:121-129, 1053-1199`
+// and `shared/station-busy.ts`:
+// - non-blocking sessions actor (all mesh roster & describe RPCs run off-actor on `connect_pool`)
+// - per-(connect, channel, thread) serialization gate until route/pin settles
+// - gone-station cleanup & notice (`station.connect.stationGone`)
+// - away-station notice deduplication (`station.connect.stationAway`)
+// - concurrent 1.5 s `"describe"` load probing + ranking (`lessBusy`, memory ratio, inflight, RR cursor)
+// - post-write EOF / ambiguous-failure pinning (`may_have_taken_connect_error`)
+// - hard allowlist safety invariant (`decide_fresh_fallback`).
+
+let CPU_FULL_SHARE : Double = 0.9
+let LOAD_PER_CORE_FULL : Double = 1.5
+let CONNECT_DESCRIBE_METHOD : String = "describe"
+let CONNECT_DESCRIBE_TIMEOUT_MS : Int64 = 1500L
+
+let AWAY_TOLD : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+let INFLIGHT_DISPATCH : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+let RR_CURSOR : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+let THREAD_ROUTE_GATES : Mutex[Map[String, Array[PendingInboundItem]]] = Mutex::new(Map::new())
+let SETTLED_LOCAL_ITEMS : Mutex[Map[String, PendingInboundItem]] = Mutex::new(Map::new())
+
+fn take_settled_local_item(key : String) -> Option[PendingInboundItem] {
+  let mut out : Option[PendingInboundItem] = None
+  SETTLED_LOCAL_ITEMS.with_lock(fn(m : Map[String, PendingInboundItem]) -> Unit {
+    out = m.get(key)
+    let _ = m.remove(key)
+  })
+  out
+}
+
+struct GroupLocalInbound {
+  connect_id : String
+  cws : String
+  server : String
+  key_hex : String
+  space : String
+  topic : String
+  ts : String
+  author : String
+  text : String
+  addressed : Bool
+  files_j : String
+  quoted : String
+  q_text : String
+  q_files_j : String
+  brt : String
+  bprof : String
+}
+
+struct GroupLocalEdit {
+  connect_id : String
+  cws : String
+  server : String
+  key_hex : String
+  space : String
+  topic : String
+  ts : String
+  text : String
+}
+
+struct GroupLocalStop {
+  connect_id : String
+  cws : String
+  server : String
+  key_hex : String
+  space : String
+  topic : String
+  mts : String
+}
+
+struct SlackLoginCodeLocal {
+  ev : host_connects::ConnectInboundEvent
+  home : String
+  channel : String
+  thread : String
+  asked : String
+  user : String
+  code : String
+  ok_job : SlackPressJob
+  err_job : SlackPressJob
+}
+
+enum PendingInboundItem {
+  Direct(host_connects::ConnectInboundEvent, Option[(World, Bool) -> Unit])
+  SlackLoginCode(SlackLoginCodeLocal)
+  Group(GroupLocalInbound)
+  GroupEdit(GroupLocalEdit)
+  GroupStop(GroupLocalStop)
+}
+
+fn thread_route_key(connect_id : String, channel : String, thread_ts : String) -> String {
+  connect_id + "\u{0}" + channel + "\u{0}" + thread_ts
+}
+
+fn thread_route_is_active(key : String) -> Bool {
+  let mut active = false
+  THREAD_ROUTE_GATES.with_lock(fn(m : Map[String, Array[PendingInboundItem]]) -> Unit {
+    active = m.get(key).is_some()
+  })
+  active
+}
+
+/// Serializes inbound events per `(connect, channel, thread)` while an outbound route/pin is in flight
+/// (Node `workspace.ts:1053` `inTurn`). Returns `true` if the caller acquired the slot and must settle it;
+/// returns `false` if another route is already in flight (the item is queued in FIFO order for replay on settle).
+fn thread_route_try_enter(key : String, item : PendingInboundItem) -> Bool {
+  let mut acquired = false
+  THREAD_ROUTE_GATES.with_lock(fn(m : Map[String, Array[PendingInboundItem]]) -> Unit {
+    match m.get(key) {
+      Some(q) => q.push(item)
+      None => {
+        m.set(key, [])
+        acquired = true
+      }
+    }
+  })
+  acquired
+}
+
+fn thread_route_finish(key : String) -> Array[PendingInboundItem] {
+  let mut drained : Array[PendingInboundItem] = []
+  THREAD_ROUTE_GATES.with_lock(fn(m : Map[String, Array[PendingInboundItem]]) -> Unit {
+    match m.get(key) {
+      Some(q) => {
+        drained = q
+        let _ = m.remove(key)
+      }
+      None => ()
+    }
+  })
+  drained
+}
+
+fn build_connect_describe_request(ws : String) -> base_codec::Json {
+  base_codec::json_obj([
+    ("method", base_codec::json_str(CONNECT_DESCRIBE_METHOD)),
+    ("workspace", base_codec::json_str(ws)),
+  ])
+}
+
+struct StationBusy {
+  agents : Int
+  cpu : Option[Double]
+  load_per_core : Option[Double]
+}
+
+fn station_is_full(b : StationBusy) -> Bool {
+  let cpu_full = match b.cpu { Some(c) => c >= CPU_FULL_SHARE; None => false }
+  let load_full = match b.load_per_core { Some(l) => l >= LOAD_PER_CORE_FULL; None => false }
+  cpu_full || load_full
+}
+
+fn station_weight(b : StationBusy) -> Int {
+  let agents = if b.agents < 0 { 0 } else { b.agents }
+  let cpu = match b.cpu {
+    Some(c) => if c < 0.0 { 0.0 } else if c > 1.0 { 1.0 } else { c }
+    None => 0.0
+  }
+  agents + (cpu * 4.0 + 0.5).to_int()
+}
+
+fn station_less_busy(a : StationBusy, b : StationBusy) -> Int {
+  let fa = station_is_full(a)
+  let fb = station_is_full(b)
+  if fa != fb { return if fa { 1 } else { -1 } }
+  station_weight(a) - station_weight(b)
+}
+
+struct StationCandidate {
+  station : String
+  idx : Int
+  base_turns : Int
+  inflight : Int
+  mem_ratio : Double
+  cpu : Option[Double]
+  load_per_core : Option[Double]
+}
+
+/// Parses a `"describe"` payload into a load-balancing candidate (`workspace.ts:1133-1149`).
+fn parse_station_load_candidate(
+  station : String,
+  idx : Int,
+  described : base_codec::Json,
+  auto_mode : Bool,
+) -> Option[StationCandidate] {
+  if !is_obj(described) { return None }
+  if field(described, "mode") == "tasks" || prop(described, "sessions") is Bool(false) { return None }
+  if auto_mode && !(prop(described, "acceptAutoChats") is Bool(true)) { return None }
+  let load = prop(described, "load")
+  let base_turns = match base_codec::json_get(prop(load, "running"), "turns") {
+    Some(Num(d, _)) if d >= 0.0 => d.to_int()
+    _ => 0
+  }
+  let mem = prop(load, "memory")
+  let mem_ratio = match (base_codec::json_get(mem, "totalBytes"), base_codec::json_get(mem, "availableBytes")) {
+    (Some(Num(tot, _)), Some(Num(avail, _))) if tot > 0.0 && avail >= 0.0 => avail / tot
+    _ => -1.0
+  }
+  let cpu = match base_codec::json_get(prop(load, "cpuBusy"), "share") {
+    Some(Num(s, _)) => Some(s)
+    _ => None
+  }
+  let load_per_core = match (base_codec::json_get(load, "loadAvg"), base_codec::json_get(load, "cpus")) {
+    (Some(Arr(la)), Some(Num(cores, _))) if la.length() > 0 && cores > 0.0 => match la[0] {
+      Num(one, _) => Some(one / cores)
+      _ => None
+    }
+    _ => None
+  }
+  Some(StationCandidate::{
+    station,
+    idx,
+    base_turns,
+    inflight: 0,
+    mem_ratio,
+    cpu,
+    load_per_core,
+  })
+}
+
+fn candidate_cmp(a : StationCandidate, b : StationCandidate, pool_len : Int, cursor : Int) -> Int {
+  let ba = StationBusy::{ agents: a.base_turns + a.inflight, cpu: a.cpu, load_per_core: a.load_per_core }
+  let bb = StationBusy::{ agents: b.base_turns + b.inflight, cpu: b.cpu, load_per_core: b.load_per_core }
+  let by = station_less_busy(ba, bb)
+  if by != 0 { return by }
+  if a.mem_ratio != b.mem_ratio {
+    return if b.mem_ratio > a.mem_ratio { 1 } else { -1 }
+  }
+  if pool_len <= 0 { return a.idx - b.idx }
+  let da = (a.idx - cursor + pool_len) % pool_len
+  let db = (b.idx - cursor + pool_len) % pool_len
+  da - db
+}
+
+fn rank_station_candidates(candidates : Array[StationCandidate], pool_len : Int, cursor : Int) -> Array[StationCandidate] {
+  let out : Array[StationCandidate] = []
+  for c in candidates {
+    let mut at = out.length()
+    for i in 0..<out.length() {
+      if candidate_cmp(c, out[i], pool_len, cursor) < 0 { at = i; break }
+    }
+    let next : Array[StationCandidate] = []
+    for i in 0..<out.length() { if i == at { next.push(c) }; next.push(out[i]) }
+    if at == out.length() { next.push(c) }
+    out.clear()
+    for x in next { out.push(x) }
+  }
+  out
+}
+
+/// Whether a failed `connect.event` forward may already have reached and begun executing on the target station
+/// (`workspace.ts:125-129` `mayHaveTaken`, `peer_rpc_serve.pion:157,166,194,247`).
+/// Only explicit pre-write dial/offline/refusal errors return `false` so clean failover is allowed;
+/// read-phase disconnects (`"the other station's connection was gone: the request got no answer from it"`),
+/// post-write EOF (`"the other station answered nothing"`), timeouts, and any other unrecognized post-write
+/// transport failure fail closed (`true`) to pin without duplicate sessions.
+fn may_have_taken_connect_error(err : String) -> Bool {
+  let low = station_common::ascii_lower(err)
+  if low.contains("the request got no answer from it") || low.contains("connection was gone") || low.contains("the other station answered nothing") || low.contains("answered nothing") || low.contains("peer request timed out; execution may have happened") {
+    return true
+  }
+  if low == "peer request timed out" || low.contains("the other station did not answer: its connection timed out") || low.contains("peer transport busy") || low.contains("the station is busy") || low.contains("could not open stream before write") || low.contains("before write") || low.contains("the other station could not be reached") || low.contains("no link") || low.contains("no route") || low.contains("not connected") || low.contains("unavailable") || low.contains("offline") || low.contains("cancelled") || low.contains("dial") || low.contains("connect failed") || low.contains("unknown station") || low.contains("refused") || low.contains("no such connect") || low.contains("wrong workspace") {
+    return false
+  }
+  true
+}
+
+/// Typed `mayHaveTaken` (`station/src/connects/workspace.ts:125-129`):
+/// - `!rep.unreached` (`Declined`): remote peer structured refusals (including `"the station is busy; try again shortly"`
+///   and remote `"station stopping"` before execution) return `false` by type so failover proceeds cleanly; only relayed
+///   ambiguous timeouts or protocol/membership errors return `true`.
+/// - `rep.unreached`: `rep.stopped` (`mayHaveRun`) separates post-write drops/timeouts/local-stop (`true`) from
+///   pre-write dial/open/capacity/local-pre-send failures (`false`).
+fn may_have_taken_peer_reply(rep : host_mesh::PeerReply) -> Bool {
+  if !rep.unreached {
+    return match rep.result {
+      Err(e) => {
+        let low = station_common::ascii_lower(e)
+        low.starts_with("peer request timed out; execution may have happened") ||
+        low == "peer membership changed" ||
+        low == "invalid peer head" ||
+        low == "peer head too large" ||
+        low == "peer message too large"
+      }
+      Ok(_) => false
+    }
+  }
+  rep.stopped
+}
+
+fn connect_event_forbids_stopping_retry(request : base_codec::Json) -> Bool {
+  let ev_type = field(prop(request, "event"), "type")
+  ev_type == "loginCode" || ev_type == "slack-login-code"
+}
+
+fn ask_connect_event_with_stopping_retry_with(
+  stop : host_runtime::CancelToken,
+  request : base_codec::Json,
+  ask_fn : () -> host_mesh::PeerReply,
+) -> host_mesh::PeerReply {
+  let first = ask_fn()
+  if first.stopping && !connect_event_forbids_stopping_retry(request) && !host_runtime::cancelled(stop) {
+    return ask_fn()
+  }
+  first
+}
+
+/// Forward `connect.event` once, retrying once if the peer connection closed with `STOPPING` (handover)
+/// for non-`loginCode` events, matching `station/src/connects/workspace.ts:985-1000` and `workspace-connects.test.ts:1753`.
+fn ask_connect_event_with_stopping_retry(
+  plane : host_mesh::PlaneInbox,
+  stop : host_runtime::CancelToken,
+  ws : String,
+  dest : String,
+  request : base_codec::Json,
+) -> host_mesh::PeerReply {
+  ask_connect_event_with_stopping_retry_with(stop, request, fn() -> host_mesh::PeerReply {
+    plane.ask_cancel_reply(stop, Some(ws), dest, request, None)
+  })
+}
+
+fn connect_allowlist_of(entry : host_connects::LiveConnectConfig) -> Array[String] {
+  match entry.starts_on_stations {
+    Some(xs) if xs.length() > 0 => xs
+    _ => match entry.starts_on {
+      Some(s) if s != "" => [s]
+      _ => []
+    }
+  }
+}
+
+enum ExistingRouteAction {
+  KeepLocal
+  GoneDrop
+  GoneReopen
+  Forward(String)
+}
+
+/// Decides how an inbound event on an existing `connect_threads` row should be handled (`workspace.ts:1058-1079`).
+fn decide_existing_route_action(
+  target : String,
+  here : String,
+  ws_stations : Array[String],
+  is_message : Bool,
+  is_mention : Bool,
+) -> ExistingRouteAction {
+  if target == "" || target == here { return ExistingRouteAction::KeepLocal }
+  if target != station_mesh::HUB_PEER && ws_stations.length() > 0 && !ws_stations.contains(target) {
+    return if is_message && is_mention { ExistingRouteAction::GoneReopen } else { ExistingRouteAction::GoneDrop }
+  }
+  ExistingRouteAction::Forward(target)
+}
+
+enum FreshFallbackAction {
+  FallbackLocal
+  RefusePostAway
+}
+
+/// Hard allowlist safety invariant (`workspace.ts:1188-1197`):
+/// - In `autoMode`, NEVER fall back to `here`.
+/// - In manual multi-station allowlist mode, fall back to `here` ONLY if `here` is explicitly in `pool`.
+fn decide_fresh_fallback(auto_mode : Bool, pool : Array[String], here : String) -> FreshFallbackAction {
+  if !auto_mode && pool.contains(here) {
+    FreshFallbackAction::FallbackLocal
+  } else {
+    FreshFallbackAction::RefusePostAway
+  }
+}
+
+// A thread's away notice is told once by its workspace, connect, channel and thread: a connect id or channel alike in
+// two workspaces never stands for the other's.
+fn away_key_of(ws : String, connect_id : String, channel : String, thread_ts : String) -> String {
+  ws + "\u{0}" + connect_id + "\u{0}" + channel + "\u{0}" + thread_ts
+}
+
+fn away_told_clear(key : String) -> Unit {
+  AWAY_TOLD.with_lock(fn(m : Map[String, Bool]) -> Unit { let _ = m.remove(key) })
+}
+
+fn away_told_should_post(key : String, is_mention : Bool) -> Bool {
+  let mut should = false
+  AWAY_TOLD.with_lock(fn(m : Map[String, Bool]) -> Unit {
+    if is_mention || m.get(key) != Some(true) {
+      m.set(key, true)
+      should = true
+    }
+  })
+  should
+}
+
+fn inflight_get(connect_id : String, station : String) -> Int {
+  let k = connect_id + "\u{0}" + station
+  let mut n = 0
+  INFLIGHT_DISPATCH.with_lock(fn(m : Map[String, Int]) -> Unit { n = m.get(k).unwrap_or(0) })
+  n
+}
+
+fn inflight_add(connect_id : String, station : String, delta : Int) -> Unit {
+  let k = connect_id + "\u{0}" + station
+  INFLIGHT_DISPATCH.with_lock(fn(m : Map[String, Int]) -> Unit {
+    let next = m.get(k).unwrap_or(0) + delta
+    if next <= 0 { let _ = m.remove(k) } else { m.set(k, next) }
+  })
+}
+
+fn rr_cursor_get(connect_id : String, pool_len : Int) -> Int {
+  if pool_len <= 0 { return 0 }
+  let mut c = 0
+  RR_CURSOR.with_lock(fn(m : Map[String, Int]) -> Unit { c = m.get(connect_id).unwrap_or(0) })
+  c % pool_len
+}
+
+fn rr_cursor_set(connect_id : String, next : Int) -> Unit {
+  RR_CURSOR.with_lock(fn(m : Map[String, Int]) -> Unit { m.set(connect_id, next) })
+}
+
+fn station_display_name(plane : host_mesh::PlaneInbox, ws : String, station_id : String) -> String {
+  match base_codec::json_get(plane_answer(plane, true, ws), "stations") {
+    Some(Arr(rows)) => {
+      for r in rows {
+        if field(r, "id") == station_id && field(r, "name") != "" {
+          return field(r, "name")
+        }
+      }
+      station_id
+    }
+    _ => station_id
+  }
+}
+
+fn post_connect_route_notice(
+  w : World,
+  data : String,
+  home_ws : String,
+  ws : String,
+  connect_id : String,
+  kind : String,
+  channel : String,
+  thread_ts : String,
+  text : String,
+  groups : Option[host_connects::GroupBridge],
+) -> Unit {
+  if channel == "" || thread_ts == "" || text == "" { return }
+  let marked = "\u{200b}" + text
+  if kind == "slack" {
+    let _ = host_connects::slack_post_message(w, data, connect_id, ws, home_ws, channel, thread_ts, marked)
+  } else if kind == "feishu" {
+    let _ = host_connects::feishu_post_message(w, data, connect_id, ws, home_ws, channel, Some(thread_ts), marked, [], None)
+  } else if kind == "group" {
+    let _ = group_call_post(w, groups, connect_id, ws, channel, thread_ts, marked, [], None)
+  }
+}
+
+/// Concurrently probes all remote stations in `pool` using `"describe"` within a single 1.5 s deadline
+/// (`workspace.ts:104, 1131-1150`), reading `plane.host_load()` locally for `here`.
+fn probe_stations_concurrent(
+  w : World,
+  plane : host_mesh::PlaneInbox,
+  stop : host_runtime::CancelToken,
+  data : String,
+  ws : String,
+  here : String,
+  connect_id : String,
+  pool : Array[String],
+  auto_mode : Bool,
+) -> Array[StationCandidate] {
+  let described_by_idx = describe_stations_concurrent(w, plane, stop, data, ws, here, pool)
+  let probed : Array[StationCandidate] = []
+  for idx in 0..<pool.length() {
+    match described_by_idx.get(idx) {
+      Some(desc) => match parse_station_load_candidate(pool[idx], idx, desc, auto_mode) {
+        Some(c) => probed.push(StationCandidate::{ ..c, inflight: inflight_get(connect_id, pool[idx]) })
+        None => ()
+      }
+      None => ()
+    }
+  }
+  probed
+}
+
+/// This station as it would describe itself to another, of what routing a connect's chat reads: a full station taking
+/// sessions, whether it takes chats assigned automatically, and what the plane keeps of the host (its load, and its
+/// scheduling in workspace `ws` and memory pressure where it says them).
+fn own_described(plane : host_mesh::PlaneInbox, accepts : Bool, ws : String = "") -> base_codec::Json {
+  let own : Array[(String, base_codec::Json)] = [
+    ("mode", base_codec::json_str("full")),
+    ("sessions", base_codec::json_bool(true)),
+    ("acceptAutoChats", base_codec::json_bool(accepts)),
+    ("load", plane.host_load()),
+    ("os", base_codec::json_str(station_sys::os_name())),
+    ("arch", base_codec::json_str(station_sys::arch_name())),
+  ]
+  // (as its `describe` says it in the workspace: config.json's scheduling and that workspace's account summary)
+  match plane.host_scheduling_in(ws) { Obj(s) => own.push(("scheduling", base_codec::json_obj(s))); _ => () }
+  match plane.host_pressure() { Some(p) => own.push(("pressure", base_codec::json_str(p))); None => () }
+  base_codec::json_obj(own)
+}
+
+/// What each station of `pool` says of itself now, by its place in it (none for one that did not answer in time):
+/// the others' `describe`, and for `here` what the plane keeps of this station (its load, and what it says of its
+/// scheduling and memory pressure, as its own `describe` would).
+fn describe_stations_concurrent(
+  w : World,
+  plane : host_mesh::PlaneInbox,
+  stop : host_runtime::CancelToken,
+  data : String,
+  ws : String,
+  here : String,
+  pool : Array[String],
+) -> Map[Int, base_codec::Json] {
+  let describe_req = build_connect_describe_request(ws)
+  let cfg_accepts = prop(disk_json(w, data + "/config.json").unwrap_or(base_codec::json_null()), "acceptAutoChats") is Bool(true)
+  let described_by_idx : Map[Int, base_codec::Json] = Map::new()
+  let mut pending_remote = 0
+  let cap = if pool.length() > 0 { pool.length() } else { 1 }
+  let queue = host_mesh::ReplyQueue::new(cap)
+  for idx in 0..<pool.length() {
+    let st = pool[idx]
+    if st == here {
+      described_by_idx.set(idx, own_described(plane, cfg_accepts, ws=ws))
+    } else if !host_runtime::cancelled(stop) {
+      let _ = plane.ask_to(Some(ws), st, describe_req, None, host_mesh::Reply::{ queue, token: idx.to_int64(), wake: 0L })
+      pending_remote = pending_remote + 1
+    }
+  }
+  let deadline_ms = clock_monotonic_us() / 1000L + CONNECT_DESCRIBE_TIMEOUT_MS
+  while pending_remote > 0 && !host_runtime::cancelled(stop) {
+    let rem = deadline_ms - clock_monotonic_us() / 1000L
+    if rem <= 0L { break }
+    match queue.recv_timeout(rem) {
+      Ok(Some(r)) => {
+        pending_remote = pending_remote - 1
+        match r.result {
+          Ok(ans) => {
+            let said = ans.json()
+            described_by_idx.set(r.token.to_int(), said)
+            // (what it says of its scheduling kept for when it does not answer: connect_peer_sched.pion)
+            let at = r.token.to_int()
+            if at >= 0 && at < pool.length() { connect_said_keep(ws, pool[at], said) }
+          }
+          Err(_) => ()
+        }
+      }
+      _ => break
+    }
+  }
+  described_by_idx
+}
+
+/// Async WaitPool job for both existing-route forwarding (with off-actor gone-station check) and
+/// fresh-conversation outbound `connect.event` routing (single-station, multi-station, or `autoStation`).
+/// Always settles `route_key` via `Request::ConnectRouteSettled` so queued same-thread events replay in FIFO order.
+struct PeerConnectRouteJob {
+  plane : host_mesh::PlaneInbox
+  stop : host_runtime::CancelToken
+  box : host_runtime::Mailbox[Request]
+  data : String
+  home_ws : String
+  here : String
+  ws : String
+  connect_id : String
+  kind : String
+  existing_target : String
+  is_message : Bool
+  is_mention : Bool
+  auto_mode : Bool
+  raw_allow : Array[String]
+  route_key : String
+  // (the thread `existing_target` is kept under: a claimed user's own of a connect plugin, else the event's)
+  routed_ts : String
+  request : base_codec::Json
+  local_item : PendingInboundItem
+  ev : host_connects::ConnectInboundEvent
+  on_done : Option[(World, Bool) -> Unit]
+  groups : Option[host_connects::GroupBridge]
+  // The workspace's scheduling policy as kept when a fresh chat may be placed (none: `SchedPolicy::none`), and the
+  // runtime and model the chat is bound to ("": any), for connect_peer_sched.pion.
+  policy : SchedPolicy
+  runtime : String
+  model : String
+  // Why this station, where the policy placed the chat, did not begin it ("": not placed here yet): set as the job
+  // is run again for it (connect_peer_sched.pion), so the policy is asked with this station full or left out, and
+  // the chat is not handed to it a second time.
+  here_refused : String
+  // The station's plugins, whose schedule plugins and signals a placement by the policy reads (none: none here).
+  plugins : Option[host_plugins::PluginTools]
+}
+
+fn PeerConnectRouteJob::settle(
+  self : PeerConnectRouteJob,
+  pin : Option[(String, String, String, String)],
+  drop_old : Option[(String, String, String)],
+  deliver_local : Option[PendingInboundItem],
+) -> Unit {
+  match deliver_local {
+    Some(item) => SETTLED_LOCAL_ITEMS.with_lock(fn(m : Map[String, PendingInboundItem]) -> Unit { m.set(self.route_key, item) })
+    None => ()
+  }
+  let (cid, ch, tts, st, should_drop) = match (pin, drop_old) {
+    (Some((c, h, t, s)), _) => (c, h, t, s, false)
+    (None, Some((c, h, t))) => (c, h, t, "", true)
+    _ => ("", "", "", "", false)
+  }
+  if self.box.send(Request::ConnectRouteSettled(self.route_key, cid, ch, tts, st, should_drop)) {
+    wake()
+  } else {
+    let _ = take_settled_local_item(self.route_key)
+    let _ = take_settled_local_job(self.route_key)
+    let _ = thread_route_finish(self.route_key)
+  }
+}
+
+// A connect plugin's claimed user whose own chat's station left the workspace: that route alone let go and the message looked
+// at again, as the channel's own chat may run on another station still. False for any other.
+fn PeerConnectRouteJob::look_again(self : PeerConnectRouteJob) -> Bool {
+  if self.routed_ts == self.ev.thread_ts { return false }
+  let _ = thread_route_try_enter(self.route_key, self.local_item)
+  self.settle(None, Some((self.connect_id, self.ev.channel, self.routed_ts)), None)
+  true
+}
+
+fn PeerConnectRouteJob::run(self : PeerConnectRouteJob, w : World, cache : host_plugins::CompiledSchedCache) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    match self.on_done { Some(cb) => cb(w, false); None => () }
+    self.settle(None, None, None)
+    return
+  }
+  let ws_stations = stations_in(self.plane, self.ws)
+  let mut drop_old : Option[(String, String, String)] = None
+  if self.existing_target != "" {
+    let act = decide_existing_route_action(self.existing_target, self.here, ws_stations, self.is_message, self.is_mention)
+    match act {
+      Forward(dest) => {
+        let akey = away_key_of(self.ws, self.connect_id, self.ev.channel, self.ev.thread_ts)
+        let ok = if dest == station_mesh::HUB_PEER {
+          self.plane.connector_ask(self.stop, self.ws, "connect.call", self.request).is_ok()
+        } else {
+          match ask_connect_event_with_stopping_retry(self.plane, self.stop, self.ws, dest, self.request).result {
+            Ok(ans) => match prop(ans.json(), "delivered") { Bool(false) => false; _ => true }
+            Err(e) => {
+              io_eprintln(w, "connect.event forward to " + dest + " failed: " + e)
+              false
+            }
+          }
+        }
+        if ok {
+          away_told_clear(akey)
+        } else if self.is_message && away_told_should_post(akey, self.is_mention) {
+          let words = host_upkeep::config_lang(w, self.data)
+          let st_name = station_display_name(self.plane, self.ws, dest)
+          let notice = "⚠️ " + words.tr("station.connect.stationAway", [("station", st_name)])
+          post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.ev.channel, self.ev.thread_ts, notice, self.groups)
+        }
+        match self.on_done { Some(cb) => cb(w, ok); None => () }
+        self.settle(None, None, None)
+        return
+      }
+      GoneDrop | GoneReopen => {
+        away_told_clear(away_key_of(self.ws, self.connect_id, self.ev.channel, self.ev.thread_ts))
+        drop_old = Some((self.connect_id, self.ev.channel, self.routed_ts))
+        if self.is_message {
+          let words = host_upkeep::config_lang(w, self.data)
+          let st_name = station_display_name(self.plane, self.ws, self.existing_target)
+          let notice = "⚠️ " + words.tr("station.connect.stationGone", [("station", st_name)])
+          post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.ev.channel, self.ev.thread_ts, notice, self.groups)
+        }
+        if act is GoneReopen && self.look_again() { return }
+        if act is GoneDrop {
+          match self.on_done { Some(cb) => cb(w, false); None => () }
+          self.settle(None, drop_old, None)
+          return
+        }
+      }
+      KeepLocal => {
+        self.settle(None, None, Some(self.local_item))
+        return
+      }
+    }
+  }
+  // Fresh conversation routing (either brand-new thread or GoneReopen).
+  if !self.is_message || !self.is_mention || (!self.auto_mode && self.raw_allow.length() == 0) {
+    self.settle(None, drop_old, Some(self.local_item))
+    return
+  }
+  let full_ws = full_stations_in(self.plane, self.ws)
+  let raw_pool : Array[String] = []
+  let pool : Array[String] = []
+  if self.auto_mode {
+    for s in ws_stations { if s != "" && !raw_pool.contains(s) { raw_pool.push(s) } }
+    if !raw_pool.contains(self.here) { raw_pool.push(self.here) }
+    for s in raw_pool { if s == self.here || full_ws.contains(s) { pool.push(s) } }
+  } else {
+    for s in self.raw_allow { if s != "" && !raw_pool.contains(s) { raw_pool.push(s) } }
+    for s in raw_pool { if (s == self.here || ws_stations.contains(s)) && (s == self.here || full_ws.contains(s)) { pool.push(s) } }
+  }
+  // Where the workspace's scheduling policy is in force it places the chat among these stations (connect_peer_sched.pion);
+  // with none, or one that is off or only shadowed, everything below goes as before.
+  match self.policy.enforced() {
+    Some(policy) => { self.place_by_policy(w, policy, raw_pool, pool, drop_old, cache); return }
+    None => ()
+  }
+  // 1. Single-station manual allowlist (`workspace.ts:1110-1127`).
+  if !self.auto_mode && raw_pool.length() == 1 {
+    if pool.length() == 0 || pool[0] == self.here {
+      self.settle(None, drop_old, Some(self.local_item))
+      return
+    }
+    let want = pool[0]
+    let rep = ask_connect_event_with_stopping_retry(self.plane, self.stop, self.ws, want, self.request)
+    match rep.result {
+      Ok(_) => {
+        match self.on_done { Some(cb) => cb(w, true); None => () }
+        self.settle(Some((self.connect_id, self.ev.channel, self.ev.thread_ts, want)), None, None)
+      }
+      Err(e) => {
+        if may_have_taken_peer_reply(rep) {
+          io_eprintln(w, "connect.event fresh hand-off ambiguous; pinning to " + want + " without local fallback: " + e)
+          match self.on_done { Some(cb) => cb(w, false); None => () }
+          self.settle(Some((self.connect_id, self.ev.channel, self.ev.thread_ts, want)), None, None)
+        } else {
+          io_eprintln(w, "connect.event fresh hand-off to " + want + " failed; falling back locally: " + e)
+          self.settle(None, drop_old, Some(self.local_item))
+        }
+      }
+    }
+    return
+  }
+  // 2. Multi-station allowlist or `autoStation` (`workspace.ts:1131-1198`).
+  let probed = probe_stations_concurrent(w, self.plane, self.stop, self.data, self.ws, self.here, self.connect_id, pool, self.auto_mode)
+  let cursor = rr_cursor_get(self.connect_id, pool.length())
+  let ranked = rank_station_candidates(probed, pool.length(), cursor)
+  for cand in ranked {
+    if host_runtime::cancelled(self.stop) {
+      self.settle(None, drop_old, None)
+      return
+    }
+    inflight_add(self.connect_id, cand.station, 1)
+    if cand.station == self.here {
+      rr_cursor_set(self.connect_id, (cand.idx + 1) % pool.length())
+      inflight_add(self.connect_id, cand.station, -1)
+      self.settle(None, drop_old, Some(self.local_item))
+      return
+    }
+    let rep = ask_connect_event_with_stopping_retry(self.plane, self.stop, self.ws, cand.station, self.request)
+    match rep.result {
+      Ok(_) => {
+        rr_cursor_set(self.connect_id, (cand.idx + 1) % pool.length())
+        inflight_add(self.connect_id, cand.station, -1)
+        match self.on_done { Some(cb) => cb(w, true); None => () }
+        self.settle(Some((self.connect_id, self.ev.channel, self.ev.thread_ts, cand.station)), None, None)
+        return
+      }
+      Err(e) => {
+        let amb = may_have_taken_peer_reply(rep)
+        inflight_add(self.connect_id, cand.station, -1)
+        if amb {
+          rr_cursor_set(self.connect_id, (cand.idx + 1) % pool.length())
+          io_eprintln(w, "connect.event multi-station hand-off ambiguous; pinning to " + cand.station + ": " + e)
+          match self.on_done { Some(cb) => cb(w, false); None => () }
+          self.settle(Some((self.connect_id, self.ev.channel, self.ev.thread_ts, cand.station)), None, None)
+          return
+        }
+        io_eprintln(w, "connect.event candidate " + cand.station + " did not take fresh chat; trying next: " + e)
+      }
+    }
+  }
+  // Hard allowlist safety invariant (`workspace.ts:1188-1197`).
+  match decide_fresh_fallback(self.auto_mode, pool, self.here) {
+    FallbackLocal => self.settle(None, drop_old, Some(self.local_item))
+    RefusePostAway => {
+      let words = host_upkeep::config_lang(w, self.data)
+      let names : Array[String] = []
+      for s in raw_pool { names.push(station_display_name(self.plane, self.ws, s)) }
+      let notice = "⚠️ " + words.tr("station.connect.stationAway", [("station", names.join(words.tr("station.list.separator", [])))])
+      post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.ev.channel, self.ev.thread_ts, notice, self.groups)
+      match self.on_done { Some(cb) => cb(w, false); None => () }
+      self.settle(None, drop_old, None)
+    }
+  }
+}

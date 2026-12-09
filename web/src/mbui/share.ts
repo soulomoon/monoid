@@ -8,13 +8,34 @@
 /// apart), `title` what the app gave as its subject.
 export interface Shared { source: string; title: string | null; popup: boolean; ext?: string | undefined }
 
+/// What may follow a link said whole: a sentence's stops or closing marks, then the words' end or a character no link
+/// has (a space, a CJK character); never more of a link (`https://example.org/a` then `bc`, `/b` or `?q=1`).
+const LINK_ENDS = /^[.,;:!?'")\]}>]*(?:[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]|$)/u;
+/// What may not come just before a link said whole: what goes on a link before it (`…/web/2026/` of an archive's,
+/// `?next=` of a redirect's), so one inside another is not it; an opening bracket or quote may (`(https://…`).
+const LINK_BEFORE = /[A-Za-z0-9\-._~:/?#[\]@!$&*+,;=%]/u;
+
+/// Whether `text` already says the link `url` whole, never as part of a longer one (`https://example.org/a` is not
+/// said by `https://example.org/abc`, nor by `https://web.archive.org/web/2026/https://example.org/a`).
+export function linkSaid(text: string, url: string): boolean {
+  if (!url) return false;
+  for (let at = text.indexOf(url); at >= 0; at = text.indexOf(url, at + 1)) {
+    const end = at + url.length;
+    if (!LINK_ENDS.test(text.slice(end))) continue;
+    if (at === 0 || !LINK_BEFORE.test(text[at - 1]!)) return true;
+    // Square brackets mark a separate link only at a text boundary.
+    if (text[at - 1] === "[" && text[end] === "]" && (at === 1 || !LINK_BEFORE.test(text[at - 2]!))) return true;
+  }
+  return false;
+}
+
 /// What /share was given (`?url=&title=&text=&popup=1&ext=`): null when nothing.
 export function sharedOf(search: string): Shared | null {
   const q = new URLSearchParams(search);
   const field = (name: string) => q.get(name)?.trim() || null;
   const url = field("url"), text = field("text"), title = field("title");
   // A selection, or what an app says with its link (Android's text often has the link in it already): the link after it.
-  const source = url ? (text && !text.includes(url) ? `${text}\n${url}` : text ?? url) : text;
+  const source = url ? (text && !linkSaid(text, url) ? `${text}\n${url}` : text ?? url) : text;
   if (!source) return null;
   const ext = field("ext");
   return { source, title: title && title !== source ? title : null, popup: q.get("popup") === "1", ...(ext ? { ext } : {}) };
@@ -26,11 +47,18 @@ const POPUP_STAYS_MS = 1500;
 
 type ExtensionRuntime = { sendMessage(id: string, message: unknown, answer: (reply: unknown) => void): void; lastError?: unknown };
 
+/// Open a new tab if the browser allows it. Otherwise continue in the share window and leave it open.
+function openShareTab(url: string): boolean {
+  if (window.open(url, "_blank")) return true;
+  location.replace(url);
+  return false;
+}
+
 /// From the extension's window: the chat at `url` in the browser's still.fail tab, which the extension finds (or opens)
-/// and goes to, closing this window (apps/extension/background.js). With no extension to ask (or one that cannot), in
-/// a new tab, this window closing after.
+/// and goes to, closing this window (apps/extension/background.js). If the extension cannot open the chat, use
+/// a new tab or continue in this window.
 function openFromPopup(s: Shared, url: string): void {
-  const alone = () => { window.open(url, "_blank"); setTimeout(() => window.close(), POPUP_STAYS_MS); };
+  const alone = () => { if (openShareTab(url)) setTimeout(() => window.close(), POPUP_STAYS_MS); };
   const runtime = (globalThis as { chrome?: { runtime?: ExtensionRuntime } }).chrome?.runtime;
   if (!s.ext || !runtime?.sendMessage) return alone();
   try {
@@ -68,7 +96,7 @@ export function takeShare(post: (channel: string, json: string) => void, wrapOpe
         const q = new URLSearchParams(search);
         q.delete("popup");
         q.delete("ext");
-        window.open(`${location.origin}/share?${q}`, "_blank");
+        if (!openShareTab(`${location.origin}/share?${q}`)) return;
       }
       window.close();
     },

@@ -73,3 +73,23 @@ func theModeSetKeepsHiDPIThePixelsAndTheRateWhereItCan() {
   #expect(Resolution.chosen(all, now: now, width: 1024, height: 640) == nil)
   #expect(Resolution.chosen(all, now: now, width: 1000, height: 600) == nil)
 }
+
+@Test
+func theRateAskedIsTakenWhereTheSizeHasIt() {
+  let now = m(1, 1512, 982, scale: 2, hz: 60)
+  let all = [now, m(2, 1800, 1169, scale: 2, hz: 60), m(3, 1800, 1169, scale: 2, hz: 120), m(4, 1280, 800, scale: 2, hz: 60)]
+  #expect(Resolution.chosen(all, now: now, width: 1800, height: 1169, hz: 120)?.id == 3)
+  #expect(Resolution.chosen(all, now: now, width: 1800, height: 1169, hz: 60)?.id == 2)
+  #expect(Resolution.chosen(all, now: now, width: 1800, height: 1169)?.id == 2)
+  // None at that rate: as without it.
+  #expect(Resolution.chosen(all, now: now, width: 1280, height: 800, hz: 120)?.id == 4)
+  // A mode put back by its id keeps its own rate.
+  #expect(Resolution.chosen(all, now: now, width: 1800, height: 1169, modeID: 2, hz: 120)?.id == 2)
+}
+
+@Test
+func uprightModesAreStillNotOffered() {
+  // An upright phone's size is a display of the helper's own, never one of the physical display's offered modes.
+  let now = m(1, 1512, 982, scale: 2)
+  #expect(sizes(Resolution.offered([now, m(2, 390, 844, scale: 2), m(3, 700, 390, scale: 2)], now: now)) == [[1512, 982]])
+}

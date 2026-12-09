@@ -59,7 +59,7 @@ use ffi::Ctx;
 use fs_ops::TextReader;
 use iroh_ops::Kept;
 use istream::Halves;
-use net::{HttpResponse, Listener, SocketClose, SocketRead, SocketWrite, WsBounds, WsCloseGuard, WsFrame, http_client};
+use net::{HttpResponse, Listener, SocketClose, SocketRead, SocketWrite, WsBounds, WsCloseGuard, WsFrame, WsWrite, http_client};
 use screen_tap::Tell;
 use sql::{DbHandle, open_wait};
 use tls::tls_config;
@@ -101,9 +101,10 @@ pub(crate) enum Handle {
         incoming: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<WsFrame, String>>>>,
         incoming_bytes: Arc<std::sync::atomic::AtomicUsize>,
         incoming_space: Arc<tokio::sync::Notify>,
-        outgoing: tokio::sync::mpsc::Sender<WsFrame>,
+        outgoing: tokio::sync::mpsc::Sender<WsWrite>,
         outgoing_bytes: Arc<std::sync::atomic::AtomicUsize>,
         bounds: WsBounds,
+        duplex: bool,
         close: Arc<SocketClose>,
         _guard: Arc<WsCloseGuard>,
     },

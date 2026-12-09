@@ -1,0 +1,275 @@
+import "base_codec"
+import "grant_proto"
+import "sqlite_ffi"
+
+// Bounded phone-title membership & shown-request queries (1:1 with `station/src/adb/grants.ts:60-65,152-177`).
+// Inspect at most one more membership than there are sessions with shown titles; outer ORDER BY applies
+// only after the materialized LIMIT so large shared chats are never sorted in full.
+let TITLE_MEMBER_PROBE : String = "WITH candidates AS MATERIALIZED (SELECT session,joined_at,rowid AS member_rowid FROM thread_sessions WHERE thread=?1 LIMIT ?2) SELECT session FROM candidates ORDER BY joined_at,member_rowid"
+let TITLE_SHOWN_MEMBERS : String = "SELECT m.session FROM json_each(?2) j CROSS JOIN thread_sessions m ON m.thread=?1 AND m.session=j.value ORDER BY m.joined_at,m.rowid"
+let TITLE_ONE_MEMBER : String = "SELECT session FROM thread_sessions WHERE thread=?1 AND session=?2"
+let TITLE_SHOWN_REQUESTS : String = "SELECT r.body FROM json_each(?1) j CROSS JOIN adb_requests r ON r.id=j.value WHERE r.session=?2 AND r.status IN ('pending', 'granted') ORDER BY r.status,r.rowid"
+
+struct TitleQueryStats {
+  mut member_queries : Int
+  mut member_rows : Int
+  mut request_queries : Int
+  mut request_rows : Int
+  mut member_vm_steps : Int
+  mut request_vm_steps : Int
+  mut total_vm_steps : Int
+  request_sqls : Array[(String, String, String)]
+}
+
+fn TitleQueryStats::new() -> TitleQueryStats {
+  TitleQueryStats::{
+    member_queries: 0,
+    member_rows: 0,
+    request_queries: 0,
+    request_rows: 0,
+    member_vm_steps: 0,
+    request_vm_steps: 0,
+    total_vm_steps: 0,
+    request_sqls: [],
+  }
+}
+
+pub struct PhoneTitleTracker {
+  titles : Map[String, (String, Option[String])]
+  shown_by_session : Map[String, Array[String]]
+}
+
+pub fn PhoneTitleTracker::new() -> PhoneTitleTracker {
+  PhoneTitleTracker::{
+    titles: Map::new(),
+    shown_by_session: Map::new(),
+  }
+}
+
+fn str_arr_contains(arr : Array[String], v : String) -> Bool {
+  for s in arr {
+    if s == v { return true }
+  }
+  false
+}
+
+fn str_arr_json(arr : Array[String]) -> String {
+  let items : Array[base_codec::Json] = []
+  for s in arr {
+    items.push(base_codec::json_str(s))
+  }
+  base_codec::json_stringify(base_codec::json_arr(items))
+}
+
+pub fn PhoneTitleTracker::record_shown(
+  self : PhoneTitleTracker,
+  id : String,
+  session : String,
+  title : Option[String],
+) -> Unit {
+  match self.titles.get(id) {
+    Some((prev_session, _)) if prev_session != session => self.forget(id)
+    _ => ()
+  }
+  self.titles.set(id, (session, title))
+  match self.shown_by_session.get(session) {
+    Some(ids) => {
+      if !str_arr_contains(ids, id) {
+        ids.push(id)
+      }
+    }
+    None => {
+      self.shown_by_session.set(session, [id])
+    }
+  }
+}
+
+pub fn PhoneTitleTracker::forget(self : PhoneTitleTracker, id : String) -> Unit {
+  match self.titles.get(id) {
+    None => ()
+    Some((prev_session, _)) => {
+      self.titles.remove(id)
+      match self.shown_by_session.get(prev_session) {
+        Some(ids) => {
+          let kept : Array[String] = []
+          for item in ids {
+            if item != id { kept.push(item) }
+          }
+          if kept.length() == 0 {
+            self.shown_by_session.remove(prev_session)
+          } else {
+            self.shown_by_session.set(prev_session, kept)
+          }
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn PhoneTitleTracker::collect_title_changes(
+  self : PhoneTitleTracker,
+  db : sqlite_ffi::Db,
+  thread_id : Int64,
+  title_of : (grant_proto::PhoneRequestRecord) -> Option[String],
+  stats : Option[TitleQueryStats],
+) -> Array[grant_proto::PhoneRequestRecord] {
+  let changed : Array[grant_proto::PhoneRequestRecord] = []
+  if self.titles.length() == 0 { return changed }
+  let shown_sessions = self.shown_by_session.keys()
+  let count = shown_sessions.length()
+  if count == 0 { return changed }
+
+  let members : Array[String] = []
+  if count == 1 {
+    let only_session = shown_sessions[0]
+    match db.prepare(TITLE_ONE_MEMBER) {
+      Ok(stmt) => {
+        let _ = stmt.bind_int64(1, thread_id)
+        let _ = stmt.bind_text(2, only_session)
+        let rc = stmt.step()
+        let steps = stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, false)
+        if rc == sqlite_ffi::SQLITE_ROW {
+          members.push(stmt.column_text(0))
+          match stats {
+            Some(st) => { st.member_rows = st.member_rows + 1 }
+            None => ()
+          }
+        }
+        let _ = stmt.finalize()
+        match stats {
+          Some(st) => {
+            st.member_queries = st.member_queries + 1
+            st.member_vm_steps = st.member_vm_steps + steps
+            st.total_vm_steps = st.total_vm_steps + steps
+          }
+          None => ()
+        }
+      }
+      Err(_) => return changed
+    }
+  } else {
+    let candidates : Array[String] = []
+    match db.prepare(TITLE_MEMBER_PROBE) {
+      Ok(stmt) => {
+        let _ = stmt.bind_int64(1, thread_id)
+        let _ = stmt.bind_int64(2, (count + 1).to_int64())
+        while stmt.step() == sqlite_ffi::SQLITE_ROW {
+          candidates.push(stmt.column_text(0))
+        }
+        let steps = stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, false)
+        let _ = stmt.finalize()
+        match stats {
+          Some(st) => {
+            st.member_queries = st.member_queries + 1
+            st.member_rows = st.member_rows + candidates.length()
+            st.member_vm_steps = st.member_vm_steps + steps
+            st.total_vm_steps = st.total_vm_steps + steps
+          }
+          None => ()
+        }
+      }
+      Err(_) => return changed
+    }
+    if candidates.length() <= count {
+      for c in candidates { members.push(c) }
+    } else {
+      let sessions_json = str_arr_json(shown_sessions)
+      match db.prepare(TITLE_SHOWN_MEMBERS) {
+        Ok(stmt) => {
+          let _ = stmt.bind_int64(1, thread_id)
+          let _ = stmt.bind_text(2, sessions_json)
+          while stmt.step() == sqlite_ffi::SQLITE_ROW {
+            members.push(stmt.column_text(0))
+          }
+          let steps = stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, false)
+          let _ = stmt.finalize()
+          match stats {
+            Some(st) => {
+              st.member_queries = st.member_queries + 1
+              st.member_rows = st.member_rows + members.length()
+              st.member_vm_steps = st.member_vm_steps + steps
+              st.total_vm_steps = st.total_vm_steps + steps
+            }
+            None => ()
+          }
+        }
+        Err(_) => return changed
+      }
+    }
+  }
+
+  for session in members {
+    let shown_ids = match self.shown_by_session.get(session) {
+      Some(ids) if ids.length() > 0 => ids
+      _ => continue
+    }
+    let ids_json = str_arr_json(shown_ids)
+    let bodies : Array[String] = []
+    match db.prepare(TITLE_SHOWN_REQUESTS) {
+      Ok(stmt) => {
+        let _ = stmt.bind_text(1, ids_json)
+        let _ = stmt.bind_text(2, session)
+        while stmt.step() == sqlite_ffi::SQLITE_ROW {
+          bodies.push(stmt.column_text(0))
+        }
+        let steps = stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, false)
+        let _ = stmt.finalize()
+        match stats {
+          Some(st) => {
+            st.request_queries = st.request_queries + 1
+            st.request_rows = st.request_rows + bodies.length()
+            st.request_vm_steps = st.request_vm_steps + steps
+            st.total_vm_steps = st.total_vm_steps + steps
+            st.request_sqls.push((TITLE_SHOWN_REQUESTS, ids_json, session))
+          }
+          None => ()
+        }
+      }
+      Err(_) => continue
+    }
+    for body in bodies {
+      match grant_proto::PhoneRequestRecord::from_json(body) {
+        Ok(rec) => {
+          let next_title = title_of(rec)
+          match self.titles.get(rec.id) {
+            Some((_, prev_title)) if prev_title != next_title => {
+              self.record_shown(rec.id, rec.session, next_title)
+              changed.push(rec)
+            }
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  changed
+}
+
+fn notify_phone_title_changes(
+  store : DevicesStore,
+  event_subs : Array[DeviceEventsQueue],
+  thread_id : Int64,
+) -> Unit {
+  let changed = store.titles.collect_title_changes(
+    store.db,
+    thread_id,
+    fn(r : grant_proto::PhoneRequestRecord) -> Option[String] { store.grant_chat_title(r) },
+    None,
+  )
+  for rec in changed {
+    let ws = match store.session_workspace(rec.session) {
+      Ok(Some(w)) if w != "" => w
+      _ => store.home_workspace
+    }
+    let owner_lc = ascii_lower(rec.owner)
+    emit_device_event(event_subs, DeviceEvent::{
+      name: "adb-grant",
+      data_json: phone_request_shown_json(store, rec),
+      workspace: ws,
+      email: owner_lc,
+      key: "adb-grant\u{0}" + rec.id,
+    })
+  }
+}

@@ -9,17 +9,20 @@
 // - Vault sync (`/api/sync`), strictly personal items only (skips `organizationId != null` and `deletedDate != null`)
 // - Item matching by name and/or URI for kinds `token`, `login`, `ssh_key`.
 import { Effect } from "effect";
+import { sha256 } from "@noble/hashes/sha2.js";
 import type { HostOf } from "../host-of.ts";
 import { CoreError } from "../error.ts";
 import { encodeComponent } from "../accounts.ts";
-import { base64, fromUtf8, isObject, utf8 } from "../util.ts";
+import { base64, fromBase64, fromUtf8, isObject, utf8 } from "../util.ts";
 import { type Match, type UriRule, uriMatchOf } from "./site-match.ts";
 import {
   type KdfConfig,
   type SymmetricKey,
   decryptCipherKey,
   decryptEncString,
+  encryptEncString,
   normalizeEmail,
+  splitSymmetricKey,
 } from "./bitwarden-crypto.ts";
 
 export type BitwardenUrls = {
@@ -994,4 +997,199 @@ export function matchBitwardenItems(
   }
   scored.sort((a, b) => b.score - a.score || (a.item.name < b.item.name ? -1 : a.item.name > b.item.name ? 1 : 0));
   return scored.map((s) => s.item);
+}
+
+export type BitwardenCreateCipherInput = {
+  readonly name: string;
+  readonly kind: "token" | "login" | "ssh_key" | "note";
+  readonly folderId?: string | null;
+  readonly username?: string;
+  readonly password?: string;
+  readonly totp?: string;
+  readonly uri?: string;
+  readonly uris?: readonly string[];
+  readonly sshPrivateKey?: string;
+  readonly sshPublicKey?: string;
+  readonly notes?: string;
+  readonly customFields?: readonly { readonly name: string; readonly value: string; readonly hidden?: boolean }[];
+};
+
+/// Compute the OpenSSH SHA-256 fingerprint (`SHA256:<unpadded-b64>`) of an OpenSSH public key line,
+/// or `null` if the string does not contain a valid base64 key blob.
+export function sshKeyFingerprint(publicKey: string): string | null {
+  const parts = publicKey.trim().split(/\s+/);
+  if (parts.length < 2) return null;
+  const b64 = parts[1]!;
+  if (b64 === "") return null;
+  const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+  const raw = fromBase64(padded);
+  if (!raw || raw.length === 0) return null;
+  return `SHA256:${base64(sha256(raw)).replace(/=+$/, "")}`;
+}
+
+/// Build an encrypted personal Bitwarden cipher creation request body (`POST /api/ciphers`).
+/// Uses a fresh 64-byte per-item `cipherKey` wrapped under `userKey` (Bitwarden SDK 2023+ format).
+export function buildCreateCipherBody(
+  input: BitwardenCreateCipherInput,
+  userKey: SymmetricKey,
+  randomBytes: (buf: Uint8Array) => void,
+): Record<string, unknown> {
+  const nextIv = (): Uint8Array => {
+    const iv = new Uint8Array(16);
+    randomBytes(iv);
+    return iv;
+  };
+  const rawCipherKey = new Uint8Array(64);
+  randomBytes(rawCipherKey);
+  const itemKey = splitSymmetricKey(rawCipherKey);
+  const encKey = encryptEncString(rawCipherKey, userKey, nextIv());
+  const enc = (s: string): string => encryptEncString(utf8(s), itemKey, nextIv());
+
+  const cipherType = input.kind === "note" ? 2 : input.kind === "ssh_key" ? 5 : 1;
+  const fields = (input.customFields ?? [])
+    .filter((cf) => cf.name.trim() !== "")
+    .map((cf) => ({
+      name: enc(cf.name.trim()),
+      value: enc(cf.value),
+      type: cf.hidden ? 1 : 0,
+      linkedId: null,
+    }));
+
+  const body: Record<string, unknown> = {
+    type: cipherType,
+    organizationId: null,
+    folderId: input.folderId && input.folderId.trim() !== "" ? input.folderId.trim() : null,
+    name: enc(input.name),
+    notes: input.notes !== undefined && input.notes !== "" ? enc(input.notes) : null,
+    favorite: false,
+    reprompt: 0,
+    key: encKey,
+    ...(fields.length > 0 ? { fields } : {}),
+  };
+
+  if (cipherType === 1) {
+    const rawUris: string[] = [];
+    const pushUniqueUri = (raw: string | undefined) => {
+      if (!raw) return;
+      const u = raw.trim();
+      if (u !== "" && !rawUris.includes(u)) rawUris.push(u);
+    };
+    pushUniqueUri(input.uri);
+    if (input.uris) {
+      for (const u of input.uris) pushUniqueUri(u);
+    }
+    const uris = rawUris.map((u) => ({
+      uri: enc(u),
+      uriChecksum: enc(base64(sha256(utf8(u)))),
+      match: null,
+    }));
+    const totp = input.totp?.trim() ?? "";
+    body.login = {
+      username: input.username && input.username !== "" ? enc(input.username) : null,
+      password: input.password !== undefined && input.password !== "" ? enc(input.password) : null,
+      uris,
+      totp: totp !== "" ? enc(totp) : null,
+    };
+  } else if (cipherType === 2) {
+    body.secureNote = { type: 0 };
+  } else if (cipherType === 5) {
+    const pub = input.sshPublicKey?.trim() ?? "";
+    const fp = pub !== "" ? sshKeyFingerprint(pub) : null;
+    body.sshKey = {
+      privateKey: input.sshPrivateKey !== undefined && input.sshPrivateKey !== "" ? enc(input.sshPrivateKey) : null,
+      publicKey: pub !== "" ? enc(pub) : null,
+      keyFingerprint: fp !== null ? enc(fp) : null,
+    };
+  }
+  return body;
+}
+
+/// Create a new personal folder in Bitwarden (`POST /api/folders`).
+export function createFolder<M>(
+  host: HostOf<M>,
+  urls: BitwardenUrls,
+  accessToken: string,
+  userKey: SymmetricKey,
+  name: string,
+  randomBytes: (buf: Uint8Array) => void,
+): Effect.Effect<BitwardenFolder, CoreError> {
+  return Effect.gen(function* () {
+    const endpoint = `${urls.api}/folders`;
+    const iv = new Uint8Array(16);
+    randomBytes(iv);
+    const encName = encryptEncString(utf8(name), userKey, iv);
+    const res = yield* Effect.mapError(
+      host.fetch({
+        method: "POST",
+        url: endpoint,
+        headers: [
+          ["authorization", `Bearer ${accessToken}`],
+          ["content-type", "application/json"],
+          ["accept", "application/json"],
+        ],
+        body: utf8(JSON.stringify({ name: encName })),
+      }),
+      (e) => new CoreError("password_network", `Could not create Bitwarden folder: ${e.message}.`),
+    );
+    if (res.status === 401) {
+      return yield* Effect.fail(new CoreError("password_auth_expired", "Bitwarden session expired."));
+    }
+    if (res.status === 404) {
+      return yield* Effect.fail(endpointNotFound("POST", endpoint));
+    }
+    const body = parseJson(res.body);
+    if (res.status < 200 || res.status >= 300 || !isObject(body) || typeof body.id !== "string" || body.id === "") {
+      return yield* Effect.fail(new CoreError("password_save_failed", `Bitwarden folder creation failed (POST ${endpoint}, HTTP ${res.status}).`));
+    }
+    return { id: body.id, name };
+  });
+}
+
+/// Create a new personal encrypted cipher in Bitwarden (`POST /api/ciphers`).
+export function createCipher<M>(
+  host: HostOf<M>,
+  urls: BitwardenUrls,
+  accessToken: string,
+  userKey: SymmetricKey,
+  input: BitwardenCreateCipherInput,
+  randomBytes: (buf: Uint8Array) => void,
+): Effect.Effect<{ readonly id: string }, CoreError> {
+  return Effect.gen(function* () {
+    const endpoint = `${urls.api}/ciphers`;
+    const payload = buildCreateCipherBody(input, userKey, randomBytes);
+    const res = yield* Effect.mapError(
+      host.fetch({
+        method: "POST",
+        url: endpoint,
+        headers: [
+          ["authorization", `Bearer ${accessToken}`],
+          ["content-type", "application/json"],
+          ["accept", "application/json"],
+        ],
+        body: utf8(JSON.stringify(payload)),
+      }),
+      (e) => new CoreError("password_network", `Could not save Bitwarden item: ${e.message}.`),
+    );
+    if (res.status === 401) {
+      return yield* Effect.fail(new CoreError("password_auth_expired", "Bitwarden session expired."));
+    }
+    if (res.status === 404) {
+      return yield* Effect.fail(endpointNotFound("POST", endpoint));
+    }
+    const body = parseJson(res.body);
+    if (res.status < 200 || res.status >= 300 || !isObject(body) || typeof body.id !== "string" || body.id === "") {
+      const msg = isObject(body) && isObject(body.ErrorModel) && typeof body.ErrorModel.Message === "string"
+        ? body.ErrorModel.Message
+        : "";
+      return yield* Effect.fail(
+        new CoreError(
+          "password_save_failed",
+          msg !== ""
+            ? `Bitwarden save failed: ${msg}`
+            : `Bitwarden save failed (POST ${endpoint}, HTTP ${res.status}).`,
+        ),
+      );
+    }
+    return { id: body.id };
+  });
 }

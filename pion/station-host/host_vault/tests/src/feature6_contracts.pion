@@ -1,0 +1,343 @@
+// Feature-6 World-backed Vault contracts:
+// 1. vault-once-handover: multi-threaded `previousGone` handover barrier for restored one-use
+//    shell (`VaultDoor::run`) and browser (`VaultDoor::approved_browser_use`) plain grants
+//    (both `oldUsed = false` and `oldUsed = true`).
+// 2. vault-keeper: World-backed child-process execution in `env` mode (raw + base64 scrubbing,
+//    exit code 3, stderr preserved), empty-PATH isolation (no station env leak), and `ssh` mode
+//    (`ssh-add -L` & `ssh-add -T` with real Ed25519 key when ssh-keygen/ssh-add are available).
+
+import "base_codec"
+import "host_runtime"
+import "host_vault"
+import "sql_db"
+
+fn f6_init_once_db(path : String, mode : String, now : Int64) -> Unit {
+  let db = need(sql_db::Db::create(path, wait_ms=2000), "create once db")
+  need(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  need(db.exec(
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, ws TEXT, token TEXT, started_at INTEGER, archived_at INTEGER);" +
+    "CREATE TABLE IF NOT EXISTS vault_plain(ws TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_plain_lasts(ws TEXT NOT NULL, owner TEXT NOT NULL, lasts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(ws,owner));" +
+    "CREATE TABLE IF NOT EXISTS vault_requests(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, thread INTEGER, card_ts TEXT, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_grants(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_audit(ws TEXT NOT NULL, at INTEGER NOT NULL, request TEXT NOT NULL, vault TEXT NOT NULL, item TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);"
+  ), "once ddl")
+  need(db.exec("DELETE FROM sessions; DELETE FROM vault_plain; DELETE FROM vault_requests; DELETE FROM vault_grants;"), "clear")
+  let _ = need(db.run("INSERT INTO sessions(key,ws,token,started_at) VALUES('s1','w','tok-s1',?1)", [base_codec::json_int64(now)]), "ins sess")
+  let kind = if mode == "browser" { "browser" } else { "token" }
+  let fields = if mode == "browser" { "{\"cookies\":\"test-only\"}" } else { "{\"value\":\"tok-secret-once\"}" }
+  let hosts = if mode == "browser" { "[\"example.com\"]" } else { "[]" }
+  let item_body = "{\"ws\":\"w\",\"id\":\"i1\",\"owner\":\"p@example.com\",\"version\":0,\"kind\":\"" + kind + "\",\"name\":\"test\",\"fields\":" + fields + ",\"notes\":\"\",\"listing\":{\"name\":\"test\",\"kind\":\"" + kind + "\",\"modes\":[\"" + mode + "\"],\"hosts\":" + hosts + "},\"at\":" + now.to_string() + "}"
+  let _ = need(db.run("INSERT INTO vault_plain(ws,id,owner,body) VALUES('w','i1','p@example.com',?1)", [base_codec::json_str(item_body)]), "ins plain")
+  let req_body = "{\"id\":\"r1\",\"ws\":\"w\",\"vault\":\"plain\",\"item\":\"i1\",\"session\":\"s1\",\"chat\":\"chat\",\"owner\":\"p@example.com\",\"mode\":\"" + mode + "\",\"hosts\":" + hosts + ",\"reason\":\"test\",\"box\":\"\",\"at\":" + now.to_string() + ",\"status\":\"granted\"}"
+  let _ = need(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r1','s1','granted',?1)", [base_codec::json_str(req_body)]), "ins req")
+  let grant_body = "{\"request\":" + req_body + ",\"grant\":{\"v\":1,\"ws\":\"w\",\"request\":\"r1\",\"vault\":\"plain\",\"item\":\"i1\",\"mode\":\"" + mode + "\",\"hosts\":" + hosts + ",\"scope\":\"once\",\"exp\":" + (now + 3600L).to_string() + ",\"at\":" + now.to_string() + "},\"uses\":0}"
+  let _ = need(db.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w','r1','s1',?1)", [base_codec::json_str(grant_body)]), "ins grant")
+  db.close()
+}
+
+fn f6_read_uses(path : String) -> Int {
+  let db = connection(path)
+  let row = match need(db.first("SELECT body FROM vault_grants WHERE ws='w' AND id='r1'", []), "read grant") {
+    Some(r) => r
+    None => panic("grant row missing")
+  }
+  db.close()
+  let raw = match row.get("body") { Some(Str(s)) => s; _ => "" }
+  let doc = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => panic("parse grant") }
+  match base_codec::json_get(doc, "uses") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+}
+
+fn f6_mark_old_used(path : String) -> Unit {
+  let db = connection(path)
+  let _ = need(db.run("UPDATE vault_grants SET body=json_set(body,'$.uses',1) WHERE ws='w' AND id='r1'", []), "old station spend")
+  db.close()
+}
+
+fn f6_once_handover_contract(w : World, base_dir : String) -> Unit {
+  let now = clock_now_ms(w) / 1000L
+  let stop = host_runtime::CancelToken::new()
+  let c = host_vault::Caller::{ workspace: "w", token: "tok-s1" }
+
+  // 1. Shell one-use grant waits for previousGone (both oldUsed=false and oldUsed=true)
+  for old_used in [false, true] {
+    let tag = if old_used { "used" } else { "unused" }
+    let db_path = base_dir + "/once_env_" + tag + ".db"
+    f6_init_once_db(db_path, "env", now)
+    need(host_vault::with_vault(w, db_path, fn(actor : host_vault::VaultActor) -> Unit {
+      let door = host_vault::VaultDoor::{ actor: actor, station: "st1", stop: stop, data: base_dir }
+      let outcome : Channel[Bool] = Channel::new(1)
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let r = door.run(w, c, "w", "r1", "printf ok", base_dir, "", "", "TEST_TOKEN", 10L, [("PATH", "/usr/bin:/bin")])
+          let _ = outcome.send(r.is_ok())
+        })
+        // Give worker a moment to enter wait_previous_gone; uses MUST remain 0 while waiting!
+        sleep_ms(w, 60)
+        debug_assert(f6_read_uses(db_path) == 0, "shell once grant stays uses=0 before previousGone (" + tag + ")")
+        if old_used { f6_mark_old_used(db_path) }
+        door.finish_handover(w)
+        let ran = outcome.recv().unwrap_or(false)
+        debug_assert(ran == !old_used, "shell once grant after previousGone (" + tag + ")")
+        debug_assert(f6_read_uses(db_path) == 1, "shell once grant ends uses=1 (" + tag + ")")
+      })
+    }, previous_gone=false), "with_vault shell once " + tag)
+  }
+
+  // 2. Browser one-use grant waits for previousGone (both oldUsed=false and oldUsed=true)
+  for old_used in [false, true] {
+    let tag = if old_used { "used" } else { "unused" }
+    let db_path = base_dir + "/once_browser_" + tag + ".db"
+    f6_init_once_db(db_path, "browser", now)
+    need(host_vault::with_vault(w, db_path, fn(actor : host_vault::VaultActor) -> Unit {
+      let door = host_vault::VaultDoor::{ actor: actor, station: "st1", stop: stop, data: base_dir }
+      let outcome : Channel[Bool] = Channel::new(1)
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let r = door.approved_browser_use(w, "w", "r1", "s1")
+          let ok = match r { Ok(Some(_)) => true; _ => false }
+          let _ = outcome.send(ok)
+        })
+        sleep_ms(w, 60)
+        debug_assert(f6_read_uses(db_path) == 0, "browser once grant stays uses=0 before previousGone (" + tag + ")")
+        if old_used { f6_mark_old_used(db_path) }
+        door.finish_handover(w)
+        let got = outcome.recv().unwrap_or(false)
+        debug_assert(got == !old_used, "browser once grant after previousGone (" + tag + ")")
+        debug_assert(f6_read_uses(db_path) == 1, "browser once grant ends uses=1 (" + tag + ")")
+      })
+    }, previous_gone=false), "with_vault browser once " + tag)
+  }
+
+  // 3. Cancelling a caller's independent CancelToken while blocked inside wait_previous_gone wakes
+  //    immediately WITHOUT calling finish_handover, and leaves the one-use grant unconsumed (uses == 0)!
+  let cancel_db = base_dir + "/once_cancel.db"
+  f6_init_once_db(cancel_db, "env", now)
+  let req_stop = host_runtime::CancelToken::new()
+  need(host_vault::with_vault(w, cancel_db, fn(actor : host_vault::VaultActor) -> Unit {
+    let door = host_vault::VaultDoor::{ actor: actor, station: "st1", stop: stop, data: base_dir }
+    let done : Channel[Bool] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let r = door.run(w, c, "w", "r1", "printf ok", base_dir, "", "", "TEST_TOKEN", 10L, [("PATH", "/usr/bin:/bin")], stop=Some(req_stop))
+        let _ = done.send(r.is_ok())
+      })
+      sleep_ms(w, 40)
+      debug_assert(f6_read_uses(cancel_db) == 0, "still uses=0 before req_stop cancel")
+      host_runtime::cancel(req_stop)
+      // Must wake and return Err WITHOUT calling door.finish_handover(w)!
+      let ok = done.recv().unwrap_or(true)
+      debug_assert(!ok, "cancelled handover wait did not execute command")
+      debug_assert(f6_read_uses(cancel_db) == 0, "cancelled wait left once grant unconsumed (uses == 0)")
+    })
+    // Now finish_handover and verify a fresh non-cancelled caller can still consume the grant once.
+    door.finish_handover(w)
+    let after = door.run(w, c, "w", "r1", "printf ok", base_dir, "", "", "TEST_TOKEN", 10L, [("PATH", "/usr/bin:/bin")])
+    debug_assert(after.is_ok() && f6_read_uses(cancel_db) == 1, "fresh caller consumes unspent once grant after finish_handover")
+  }, previous_gone=false), "with_vault cancel wait")
+}
+
+fn f6_keeper_exec_contract(w : World, base_dir : String) -> Unit {
+  let db_path = base_dir + "/keeper_exec.db"
+  let db = need(sql_db::Db::create(db_path, wait_ms=2000), "create keeper db")
+  need(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  need(db.exec(
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, ws TEXT, token TEXT, started_at INTEGER, archived_at INTEGER);" +
+    "CREATE TABLE IF NOT EXISTS vault_requests(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, thread INTEGER, card_ts TEXT, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_grants(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));"
+  ), "keeper ddl")
+  db.close()
+
+  let token = "ghp_f6_secret_token_9876543210abcdef"
+  let stop = host_runtime::CancelToken::new()
+  let now = clock_now_ms(w) / 1000L
+
+  need(host_vault::with_vault(w, db_path, fn(actor : host_vault::VaultActor) -> Unit {
+    let door = host_vault::VaultDoor::{ actor: actor, station: "st1", stop: stop, data: base_dir }
+    let env_secret = base_codec::json_obj([
+      ("kind", base_codec::json_str("token")),
+      ("name", base_codec::json_str("gh")),
+      ("fields", base_codec::json_obj([("value", base_codec::json_str(token))])),
+    ])
+    let env_grant = need(host_vault::RunGrant::incoming("r_env", "env", [], env_secret), "incoming env grant")
+
+    // 1. Env mode hides raw & base64 secret, preserves exit code 3 and stderr
+    let ran_env = need(
+      door.execute(
+        w,
+        env_grant,
+        "printf \"%s\\n\" \"$GH_TOKEN\"; printf \"%s\" \"$STILLFAIL_SECRET\" | base64; echo done >&2; exit 3",
+        base_dir,
+        "GH_TOKEN",
+        60L,
+        [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+        host_vault::Keep::Sent(Mutex::new(now + 600L)),
+      ),
+      "execute env grant",
+    )
+    debug_assert(ran_env.code == Some(3), "env exit code 3")
+    debug_assert(!ran_env.output.contains(token), "env raw secret scrubbed")
+    debug_assert(ran_env.output.contains("done"), "env stderr preserved")
+    debug_assert(ran_env.output.split("[已隐藏]").length() - 1 >= 2, "env scrubbed raw and base64")
+
+    // 2. Empty PATH finds platform sh without leaking station environment
+    let empty_dir = base_dir + "/empty_path"
+    let _ = fs_mkdir_p(w, empty_dir)
+    let ran_empty = need(
+      door.execute(
+        w,
+        env_grant,
+        "printf \"%s:%s\\n\" \"$GH_TOKEN\" \"${HOME:-absent}\"; echo done >&2; exit 3",
+        empty_dir,
+        "GH_TOKEN",
+        60L,
+        [("PATH", empty_dir)],
+        host_vault::Keep::Sent(Mutex::new(now + 600L)),
+      ),
+      "execute env empty PATH",
+    )
+    debug_assert(ran_empty.code == Some(3), "empty PATH exit code 3")
+    debug_assert(!ran_empty.output.contains(token), "empty PATH secret scrubbed")
+    debug_assert(ran_empty.output.contains("[已隐藏]:absent") && ran_empty.output.contains("done"), "empty PATH isolated env")
+
+    // 3. SSH mode serves & signs with granted Ed25519 key (ssh-add -L & ssh-add -T) when ssh-keygen/ssh-add exist
+    let probe = need(
+      door.execute(
+        w,
+        env_grant,
+        "command -v ssh-keygen >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1 && ssh-keygen -q -t ed25519 -N '' -C 'test@ed' -f '" + base_dir + "/id_ed25519' >/dev/null 2>&1 && cat '" + base_dir + "/id_ed25519'",
+        base_dir,
+        "GH_TOKEN",
+        10L,
+        [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+        host_vault::Keep::Sent(Mutex::new(now + 600L)),
+      ),
+      "probe ssh-keygen",
+    )
+    if probe.code == Some(0) && probe.output.contains("BEGIN OPENSSH PRIVATE KEY") {
+      let ssh_secret = base_codec::json_obj([
+        ("kind", base_codec::json_str("ssh_key")),
+        ("name", base_codec::json_str("ed")),
+        ("fields", base_codec::json_obj([("private_key", base_codec::json_str(probe.output))])),
+      ])
+      let ssh_grant = need(host_vault::RunGrant::incoming("r_ssh", "ssh", [], ssh_secret), "incoming ssh grant")
+      let ran_ssh = need(
+        door.execute(
+          w,
+          ssh_grant,
+          "ssh-add -L > pub.key && cat pub.key && ssh-add -T pub.key",
+          base_dir,
+          "",
+          15L,
+          [("PATH", "/usr/bin:/bin:/usr/local/bin")],
+          host_vault::Keep::Sent(Mutex::new(now + 600L)),
+        ),
+        "execute ssh grant",
+      )
+      debug_assert(ran_ssh.code == Some(0), "ssh-add -L and -T exit 0: " + ran_ssh.output)
+      debug_assert(ran_ssh.output.contains("ssh-ed25519 "), "ssh-add -L printed ed25519 pubkey")
+    }
+
+    // 4. World-backed capture_command: filter_base_env strips station/model-account vars, empty PATH isolation,
+    //    non-zero stderr scrubbing, and >64 KiB fail-closed!
+    let cap_env = host_vault::capture_command(
+      w,
+      "printf 'S=%s|A=%s|P=%s' \"${STILLFAIL_SENTINEL_SECRET:-}\" \"${ANTHROPIC_API_KEY:-}\" \"${PATH:-}\"",
+      base_dir,
+      [("PATH", "/usr/bin:/bin"), ("STILLFAIL_SENTINEL_SECRET", "sentinel_station_val"), ("ANTHROPIC_API_KEY", "sentinel_model_val")],
+      10000L,
+      stop,
+    )
+    debug_assert(cap_env.code == Some(0) && cap_env.out == "S=|A=|P=/usr/bin:/bin", "capture_command strips station & model account env vars: " + cap_env.out)
+    let cap_empty = host_vault::capture_command(w, "printf '%s:%s' kept-value \"${HOME:-absent}\"; echo said >&2", empty_dir, [("PATH", empty_dir)], 10000L, stop)
+    debug_assert(cap_empty.code == Some(0) && cap_empty.out == "kept-value:absent" && cap_empty.err.contains("said"), "capture_command empty PATH")
+    let cap_fail = host_vault::capture_command(w, "printf '" + token + "'; echo \"oops " + token + "\" >&2; exit 2", base_dir, [("PATH", "/usr/bin:/bin")], 10000L, stop)
+    debug_assert(cap_fail.code == Some(2) && cap_fail.err.contains("oops [已隐藏]") && !cap_fail.err.contains(token), "capture_command scrubs stdout secret from stderr")
+    let cap_big = host_vault::capture_command(w, "head -c 70000 /dev/zero | tr '\\0' 'A'; echo leak >&2", base_dir, [("PATH", "/usr/bin:/bin")], 10000L, stop)
+    debug_assert(cap_big.too_long && cap_big.out == "" && !cap_big.err.contains("leak"), "capture_command >64 KiB fails closed and drops stderr")
+  }), "with_vault keeper exec")
+}
+
+fn f6_handover_freeze_contract(w : World, base_dir : String) -> Unit {
+  let now = clock_now_ms(w) / 1000L
+  let stop = host_runtime::CancelToken::new()
+  let db_path = base_dir + "/handover_freeze.db"
+  let db = need(sql_db::Db::create(db_path, wait_ms=2000), "create freeze db")
+  need(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  need(db.exec(
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, ws TEXT, token TEXT, started_at INTEGER, archived_at INTEGER, created_by TEXT);" +
+    "CREATE TABLE IF NOT EXISTS threads(id INTEGER PRIMARY KEY, surface TEXT, session TEXT);" +
+    "CREATE TABLE IF NOT EXISTS thread_sessions(thread INTEGER, session TEXT);" +
+    "CREATE TABLE IF NOT EXISTS entries(thread INTEGER, n INTEGER, at INTEGER, kind TEXT, author_kind TEXT, author TEXT);" +
+    "CREATE TABLE IF NOT EXISTS closed_cards(ws TEXT NOT NULL, thread INTEGER NOT NULL, card_ts TEXT NOT NULL, PRIMARY KEY(ws,thread,card_ts));" +
+    "CREATE TABLE IF NOT EXISTS card_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, ws TEXT NOT NULL, thread INTEGER NOT NULL, card_ts TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS vault_plain(ws TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_plain_lasts(ws TEXT NOT NULL, owner TEXT NOT NULL, lasts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(ws,owner));" +
+    "CREATE TABLE IF NOT EXISTS vault_requests(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, thread INTEGER, card_ts TEXT, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_grants(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_audit(ws TEXT NOT NULL, at INTEGER NOT NULL, request TEXT NOT NULL, vault TEXT NOT NULL, item TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);"
+  ), "freeze ddl")
+  let _ = need(db.run("INSERT INTO sessions(key,ws,token,started_at,created_by) VALUES('s1','w','tok-s1',?1,'alice@example.test')", [base_codec::json_int64(now)]), "ins sess")
+  db.close()
+
+  let caller = host_vault::Caller::{ workspace: "w", token: "tok-s1" }
+  let save_args = fn(name : String, value_str : String) -> base_codec::Json {
+    base_codec::json_obj([
+      ("kind", base_codec::json_str("token")),
+      ("name", base_codec::json_str(name)),
+      ("about", base_codec::json_str("synthetic token for handover freeze test")),
+      ("value", base_codec::json_str(value_str)),
+      ("modes", base_codec::json_arr([base_codec::json_str("env")])),
+      ("reason", base_codec::json_str("keep synthetic token")),
+    ])
+  }
+  let mut req1_id = ""
+  let mut snapshot : Option[base_codec::Json] = None
+
+  // 1. Outgoing actor: pre-snapshot save succeeds; carried_json() freezes; post-snapshot save & request_locked fail with 503 and leave DB untouched!
+  need(host_vault::with_vault(w, db_path, fn(actor1 : host_vault::VaultActor) -> Unit {
+    let door1 = host_vault::VaultDoor::{ actor: actor1, station: "st1", stop: stop, data: base_dir }
+    let card1 = need(door1.save(w, caller, "w", save_args("PreSave", "tok_pre_snapshot")), "pre-snapshot plain save")
+    req1_id = card1.request_id
+    snapshot = actor1.carried_json()
+    debug_assert(snapshot.is_some(), "carried_json exported pre-snapshot save")
+
+    // Post-snapshot plain save MUST fail with handover freeze and MUST NOT insert a vault_requests row!
+    let post = door1.save(w, caller, "w", save_args("PostSave", "tok_post_snapshot"))
+    debug_assert(post.is_err(), "post-snapshot VaultDoor::save must be refused")
+
+    // Post-snapshot request_locked MUST also be refused on the same freeze boundary!
+    let q = host_vault::UseRequest::{ id: "r_post_req", item: "i1", mode: "env", hosts: [], reason: "x", command: "pwd", timeout: ("idle", 3600) }
+    debug_assert(actor1.request_locked(caller, "w", "v1", q, now, fn(_ : String, _ : String, _ : String) -> Bool { true }).is_err(), "post-snapshot request_locked must be refused")
+  }), "with_vault outgoing freeze")
+
+  // Verify DB has ONLY the pre-snapshot request row (zero row leaked from refused post-snapshot save).
+  let check_db = connection(db_path)
+  let cnt_row = match need(check_db.first("SELECT COUNT(*) AS n FROM vault_requests WHERE ws='w'", []), "count reqs") {
+    Some(r) => r
+    None => panic("count row missing")
+  }
+  let cnt = match cnt_row.get("n") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+  debug_assert(cnt == 1, "post-snapshot refused save wrote zero vault_requests rows")
+  check_db.close()
+
+  // 2. Successor actor imports snapshot and approves pre-snapshot save via POST /plain/saves -> 200!
+  let snap = match snapshot { Some(j) => j; None => panic("missing snapshot") }
+  need(host_vault::with_vault(w, db_path, fn(actor2 : host_vault::VaultActor) -> Unit {
+    let door2 = host_vault::VaultDoor::{ actor: actor2, station: "st1", stop: stop, data: base_dir }
+    door2.carry_handover(w, snap)
+    door2.finish_handover(w)
+    let member = host_vault::Member::{
+      sub: "alice", email: "alice@example.test", workspace: "w", role: "owner", device: "dev1", lock_base: None, lock_proof: None,
+    }
+    let (status, body) = door2.member(w, member, "POST", "/plain/saves", "", "{\"request\":\"" + req1_id + "\"}")
+    debug_assert(status == 200, "successor POST /plain/saves returned 200 (got " + status.to_string() + ": " + body + ")")
+  }, previous_gone=false), "with_vault successor approve")
+}
+
+fn feature6_contract(w : World, base_dir : String) -> Unit {
+  let _ = fs_mkdir_p(w, base_dir)
+  f6_once_handover_contract(w, base_dir)
+  f6_keeper_exec_contract(w, base_dir)
+  f6_handover_freeze_contract(w, base_dir)
+}

@@ -4,6 +4,7 @@
 // and forwarding screen/media callbacks directly in pure C without touching the Pion heap.
 
 #include "core_former_file.h"
+#include "core_worker_slot.h"
 
 #ifdef _MSC_VER
 #include "win_pthread.h" // pion/base/packages/shell/native: no <pthread.h> or clock_gettime in the MSVC runtime
@@ -18,6 +19,9 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -623,12 +627,48 @@ void pion_core_log_warn(const char *msg, int64_t len) {
     }
 }
 
+#ifdef __APPLE__
+extern int mb_perf_on(void) __attribute__((weak_import));
+extern void mb_perf_note(const char *text) __attribute__((weak_import));
+#endif
+
+int32_t pion_core_perf_on(void) {
+#ifdef __APPLE__
+    return mb_perf_on != NULL && mb_perf_note != NULL && mb_perf_on();
+#else
+    return 0;
+#endif
+}
+
+void pion_core_perf_note(const char *line, int64_t len) {
+#ifdef __APPLE__
+    char text[4096];
+    if (line == NULL || len <= 0 || len >= (int64_t)sizeof(text) || !pion_core_perf_on()) {
+        return;
+    }
+    memcpy(text, line, (size_t)len);
+    text[len] = '\0';
+    mb_perf_note(text);
+#else
+    (void)line;
+    (void)len;
+#endif
+}
+
 int64_t pion_core_wall_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         return 0;
     }
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+int32_t pion_core_dscp_supported(void) {
+#if defined(__linux__) || defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 int32_t pion_core_utc_offset_min(int64_t ms) {
@@ -840,3 +880,18 @@ void mb_core_attach_pion_runtime(void) {
     mb_core_register_screen_ack_wait(bridge_on_screen_ack_wait, NULL);
     mb_core_register_wake(bridge_on_wake, NULL);
 }
+
+// ── E2E driver host hooks ──
+// Production builds always return fixed safe constants (zero STILLFAIL_E2E_* env reads).
+// E2E builds compile this unit with -DPION_CORE_E2E_HOOKS and link core_secure_e2e.c.
+#ifndef PION_CORE_E2E_HOOKS
+int32_t pion_core_e2e_device_mode(void) { return 0; }
+int32_t pion_core_e2e_handover_auto(void) { return 0; }
+int32_t pion_core_e2e_handover_by_tests(void) { return 0; }
+int32_t pion_core_e2e_trace_requests(void) { return 0; }
+int32_t pion_core_e2e_use_mesh(void) { return 0; }
+void pion_core_e2e_emit_trace_line(const char *line, int64_t len) {
+    (void)line;
+    (void)len;
+}
+#endif

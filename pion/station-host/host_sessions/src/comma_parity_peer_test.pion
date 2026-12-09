@@ -54,6 +54,44 @@ test "comma-peer-incomplete: incomplete usage/chats/cursors are refused, legacy 
     Ok(if op == "outflowUsage" { "{\"rows\":[{\"day\":\"2026-11-08\",\"session\":\"s\",\"person\":null,\"account\":null,\"runtime\":\"claude\",\"model\":null,\"calls\":1}]}" } else { "{\"chats\":[]}" })
   }, Some("away"), 1000L, 2000L, true)
   debug_assert(nulls.is_ok(), "null person/account/model accepted")
+
+  // Full build-apply integration: incomplete peer preserves previous rows & task title; incomplete local fails;
+  // later complete peer answer tombstones previously held rows.
+  let idb = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  let local_ok = fn(op : String, _args : base_codec::Json) -> Result[String, String] {
+    Ok(if op == "outflowUsage" { "{\"rows\":[],\"people\":{}}" } else { "{\"chats\":[],\"more\":false}" })
+  }
+  let peer_init = match comma_station_rows(fn(op : String, _args : base_codec::Json) -> Result[String, String] {
+    Ok(if op == "outflowUsage" { ok_usage } else { ok_chats })
+  }, Some("away"), 1000L, 2000L, true) { Ok(sr) => sr; Err(e) => panic(e) }
+  let (sc0, tc0) = match comma_apply_rows(idb, [peer_init], [], "2026-11-01", true) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(sc0 == 2 && tc0 == 1, "initial peer apply wrote 2 stats (usage+chat) + 1 task row")
+  let task_title = fn(k : String) -> String {
+    match idb.first("SELECT json FROM task_index WHERE key = ?1 AND removed = 0 AND rev > 0", [base_codec::json_str(k)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "json") { Str(s) => match base_codec::json_parse(s) { Ok(j) => field(j, "title"); Err(_) => "" }; _ => "" }
+      _ => ""
+    }
+  }
+  debug_assert(task_title("7@away") == "kept", "peer task title present")
+
+  // Incomplete peer answer marks away unread -> apply changes (0, 0) and preserves taskTitle("7@away").
+  let mine_ok = match comma_station_rows(local_ok, None, 1000L, 2000L, true) { Ok(sr) => sr; Err(e) => panic(e) }
+  let (sc_inc, tc_inc) = match comma_apply_rows(idb, [mine_ok], ["away"], "2026-11-01", true) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(sc_inc == 0 && tc_inc == 0, "incomplete peer must not tombstone held rows")
+  debug_assert(task_title("7@away") == "kept", "peer task title preserved on incomplete read")
+
+  // Incomplete local answer fails the build instead of reading as empty.
+  let local_bad = comma_station_rows(fn(op : String, _args : base_codec::Json) -> Result[String, String] {
+    Ok(if op == "outflowUsage" { ok_usage } else { "{\"chats\":null}" })
+  }, None, 1000L, 2000L, true)
+  debug_assert(local_bad.is_err(), "incomplete local answer fails build")
+
+  // Later complete peer answer (empty usage + chats) tombstones previously held rows.
+  let peer_empty = match comma_station_rows(local_ok, Some("away"), 1000L, 2000L, true) { Ok(sr) => sr; Err(e) => panic(e) }
+  let (sc_done, tc_done) = match comma_apply_rows(idb, [mine_ok, peer_empty], [], "2026-11-01", true) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(sc_done == 1 && tc_done == 1, "complete empty peer answer removes held rows")
+  debug_assert(task_title("7@away") == "", "peer task title removed after complete empty answer")
+  idb.close()
 }
 
 test "comma-router-once: idempotent key, closeCard silent close, reply-action delivery, and expectedCardSeq CAS" {
@@ -147,7 +185,17 @@ test "comma-status-count: task.status pending counts only readable pending messa
   let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(2,1,'message','person','u','unjoined',5)", [])
   let _ = db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,?1,NULL)", [base_codec::json_str(key)])
 
+  // Observe SQL executed by comma_pending_count to prove message/letter body columns are never read.
+  let mut touched_body_col = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    let low = station_common::ascii_lower(sql)
+    for col in [".text", ".attachments", ".quotes", ".agent_identity", ".target", ".letter"] {
+      if low.contains(col) { touched_body_col = true }
+    }
+  }))
   debug_assert(comma_pending_count(db, key) == 2, "expected pending=2 (1 message + 1 letter)")
+  db.set_query_observer(None)
+  debug_assert(!touched_body_col, "comma_pending_count must never read message or letter body columns")
 
   // Mark both delivered -> pending becomes 0.
   let _ = db.run("UPDATE deliveries SET delivered_at = 20 WHERE thread = 1 AND n = 1 AND session = ?1", [base_codec::json_str(key)])
@@ -163,4 +211,182 @@ test "comma-status-count: task.status pending counts only readable pending messa
 
   db.close()
   let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "comma: workspace_meta caps 120 stations to 100 while preserving self and omitting empty marks" {
+  let peers : Array[base_codec::Json] = []
+  for i in 0..<120 {
+    peers.push(base_codec::json_obj([
+      ("id", base_codec::json_str("peer-" + i.to_string())),
+      ("name", base_codec::json_str("Peer " + i.to_string())),
+    ]))
+  }
+  // Duplicate peer id and blank peer id must be deduplicated/skipped.
+  peers.push(base_codec::json_obj([("id", base_codec::json_str("peer-0")), ("name", base_codec::json_str("Dup"))]))
+  peers.push(base_codec::json_obj([("id", base_codec::json_str("   ")), ("name", base_codec::json_str("Blank"))]))
+  let cloud = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-home")),
+    ("workspace_name", base_codec::json_str("Home WS")),
+    ("workspace_emoji", base_codec::json_str("   ")),
+    ("workspace_icon", base_codec::json_str("")),
+    ("station", base_codec::json_str("self-st")),
+    ("name", base_codec::json_str("My Box")),
+    ("peers", base_codec::json_arr(peers)),
+  ])
+  let meta = match comma_workspace_meta_from_cloud(cloud, "", "fallback") { Some(m) => m; None => panic("expected meta") }
+  debug_assert(field(meta, "id") == "ws-home" && field(meta, "name") == "Home WS" && field(meta, "station") == "My Box", "meta header")
+  debug_assert(base_codec::json_get(meta, "emoji").is_none() && base_codec::json_get(meta, "icon").is_none(), "empty emoji/icon omitted")
+  let sts = match base_codec::json_get(meta, "stations") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(sts.length() == 100, "120 stations capped to 100")
+  let mut saw_self = false
+  for st in sts {
+    if field(st, "id") == "self-st" && field(st, "name") == "My Box" { saw_self = true }
+  }
+  debug_assert(saw_self, "self station preserved within 100 cap")
+}
+
+test "comma-task-page: older peer raw pages followed past edits, 8-page edit bound, invalid cursors, and rollback refusal" {
+  // 1. Older peer raw pages (no messagesOnly in reply) are followed past edits with [after=1,limit=5], then [after=6,limit=100].
+  let reqs : Array[(Int64, Int)] = []
+  let ch1 : Channel[Result[String, String]] = Channel::new(1)
+  forward_peer_outflow_page_with(
+    fn(cur : Int64, lim : Int, cb : (Result[String, String]) -> Unit) -> Unit {
+      reqs.push((cur, lim))
+      if cur == 1L {
+        cb(Ok("{\"messages\":[{\"n\":2,\"kind\":\"edit\",\"text\":\"e2\"},{\"n\":3,\"kind\":\"edit\",\"text\":\"e3\"},{\"n\":4,\"kind\":\"edit\",\"text\":\"e4\"},{\"n\":5,\"kind\":\"edit\",\"text\":\"e5\"},{\"n\":6,\"kind\":\"edit\",\"text\":\"e6\"}],\"more\":true,\"last\":8}"))
+      } else {
+        cb(Ok("{\"messages\":[{\"n\":7,\"kind\":\"edit\",\"text\":\"e7\"},{\"n\":8,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"next\",\"at\":8}],\"more\":false,\"last\":8}"))
+      }
+    },
+    1L,
+    1L,
+    5,
+    1,
+    [],
+    ch1,
+  )
+  let r1 = match ch1.recv() { Some(Ok(s)) => s; Some(Err(e)) => panic(e); None => panic("no reply") }
+  let j1 = match base_codec::json_parse(r1) { Ok(j) => j; Err(e) => panic(e) }
+  let m1 = match base_codec::json_get(j1, "messages") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(m1.length() == 1 && field(m1[0], "text") == "next", "followed past edits to message 8")
+  debug_assert(match base_codec::json_get(j1, "through") { Some(Num(d, _)) => d.to_int() == 8; _ => false }, "through==8")
+  debug_assert(reqs.length() == 2 && reqs[0] == (1L, 5) && reqs[1] == (6L, 100), "exact page args [1,5] then [6,100]")
+
+  // 2. Older peer with endless edit run is refused after 8 pages with "needs an update".
+  let mut calls2 = 0
+  let ch2 : Channel[Result[String, String]] = Channel::new(1)
+  forward_peer_outflow_page_with(
+    fn(cur : Int64, lim : Int, cb : (Result[String, String]) -> Unit) -> Unit {
+      calls2 = calls2 + 1
+      let arr : Array[base_codec::Json] = []
+      for i in 0..<lim {
+        arr.push(base_codec::json_obj([("n", base_codec::json_num((cur + i.to_int64() + 1L).to_double())), ("kind", base_codec::json_str("edit"))]))
+      }
+      cb(Ok(base_codec::json_stringify(base_codec::json_obj([("messages", base_codec::json_arr(arr)), ("more", base_codec::json_bool(true)), ("last", base_codec::json_int(10000))]))))
+    },
+    1L,
+    0L,
+    1,
+    1,
+    [],
+    ch2,
+  )
+  match ch2.recv() {
+    Some(Err(e)) => debug_assert(e.contains("needs an update"), "expected needs an update, got: " + e)
+    _ => panic("endless edit run must be rejected")
+  }
+  debug_assert(calls2 == 8, "must stop at exactly 8 pages, got: " + calls2.to_string())
+
+  // 3. All 7 repeated/invalid cursor replies are refused.
+  let bad_replies : Array[String] = [
+    "{\"messages\":[],\"more\":true,\"last\":3}",
+    "{\"messages\":[{\"n\":1,\"kind\":\"edit\"},{\"n\":1,\"kind\":\"edit\"}],\"more\":true,\"last\":3}",
+    "{\"messages\":[{\"n\":1,\"kind\":\"edit\"}],\"more\":false,\"last\":0}",
+    "{\"messages\":[{\"n\":1,\"kind\":\"edit\"}],\"messagesOnly\":true,\"more\":false,\"last\":1}",
+    "{\"messages\":[],\"more\":\"yes\",\"last\":3}",
+    "{\"messages\":[],\"messagesOnly\":true,\"more\":true,\"last\":3}",
+    "{\"messages\":[],\"messagesOnly\":true,\"last\":3}",
+  ]
+  for bad in bad_replies {
+    let ch : Channel[Result[String, String]] = Channel::new(1)
+    forward_peer_outflow_page_with(fn(_cur : Int64, _lim : Int, cb : (Result[String, String]) -> Unit) -> Unit { cb(Ok(bad)) }, 1L, 0L, 2, 1, [], ch)
+    match ch.recv() {
+      Some(Err(e)) => debug_assert(e.contains("message cursor does not continue") || e.contains("message answer is incomplete"), "unexpected err for " + bad + ": " + e)
+      _ => panic("expected refusal for " + bad)
+    }
+  }
+
+  // 4. Older peer rolling history back between pages is refused on page 2.
+  let mut calls4 = 0
+  let ch4 : Channel[Result[String, String]] = Channel::new(1)
+  forward_peer_outflow_page_with(
+    fn(_cur : Int64, _lim : Int, cb : (Result[String, String]) -> Unit) -> Unit {
+      calls4 = calls4 + 1
+      if calls4 == 1 {
+        cb(Ok("{\"messages\":[{\"n\":1,\"kind\":\"message\",\"text\":\"old\"},{\"n\":2,\"kind\":\"edit\"}],\"more\":true,\"last\":3}"))
+      } else {
+        cb(Ok("{\"messages\":[],\"more\":false,\"last\":0}"))
+      }
+    },
+    1L,
+    0L,
+    2,
+    1,
+    [],
+    ch4,
+  )
+  match ch4.recv() {
+    Some(Err(e)) => debug_assert(e.contains("message answer is incomplete"), "expected incomplete on rollback, got: " + e)
+    _ => panic("rollback between pages must be refused")
+  }
+  debug_assert(calls4 == 2, "rollback detected on page 2")
+
+  // 5. Real peer RPC handler `handle_peer_outflow_read` preserves edits & omits `messagesOnly` for legacy callers,
+  // while skipping edits & setting `messagesOnly: true` when requested (Node comma-task-page.test.ts:44-46,74-78).
+  let root5 = station_sys::tmpdir() + "/stillfail-comma-task-page-rpc-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(root5 + "/mesh")
+  let _ = station_sys::write_file_atomic(
+    root5 + "/mesh/cloud.json",
+    "{\"workspace\":\"ws_home\",\"station\":\"st1\",\"peers\":[],\"revocations\":[],\"joined\":[]}".to_bytes(),
+  )
+  let db5 = match sql_db::Db::create(":memory:", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db5, 1) { Ok(_) => (); Err(e) => panic(e.message) }
+  debug_assert(db5.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','A chat','ann@x','claude','cc','/w','tok',1,1,NULL)", []).is_ok(), "insert session")
+  debug_assert(db5.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'ember','CHAT','100.1','A chat','ann@x',1,'s1')", []).is_ok(), "insert thread")
+  debug_assert(db5.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1)", []).is_ok(), "insert join")
+  let _ = db5.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,1,'message',NULL,'person','ann@x','first',1)", [])
+  for n in 2..<8 {
+    let _ = db5.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',1,'person','ann@x',?2,?1)", [base_codec::json_int(n), base_codec::json_str("edit-" + n.to_string())])
+  }
+  let _ = db5.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,8,'message',NULL,'person','ann@x','next',8)", [])
+
+  let legacy_req = base_codec::json_obj([
+    ("op", base_codec::json_str("outflowMessages")),
+    ("args", base_codec::json_obj([("thread", base_codec::json_int(1)), ("after", base_codec::json_int(1)), ("limit", base_codec::json_int(5))])),
+  ])
+  let (_, leg_bytes) = match handle_peer_outflow_read(db5, root5, "ws_home", legacy_req) { Ok(v) => v; Err(e) => panic(e) }
+  let leg_str = match leg_bytes { Some(b) => b.to_string(); None => "" }
+  let leg_j = match base_codec::json_parse(leg_str) { Ok(j) => j; Err(e) => panic(e) }
+  let leg_msgs = match base_codec::json_get(leg_j, "messages") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(leg_msgs.length() == 5, "legacy peer RPC must return 5 edit entries")
+  for m in leg_msgs { debug_assert(field(m, "kind") == "edit", "legacy peer RPC must preserve kind=edit") }
+  debug_assert(match base_codec::json_get(leg_j, "more") { Some(Bool(true)) => true; _ => false }, "legacy peer RPC more=true")
+  debug_assert(base_codec::json_get(leg_j, "messagesOnly").is_none(), "legacy peer RPC must omit messagesOnly")
+
+  let new_req = base_codec::json_obj([
+    ("op", base_codec::json_str("outflowMessages")),
+    ("args", base_codec::json_obj([("thread", base_codec::json_int(1)), ("after", base_codec::json_int(1)), ("limit", base_codec::json_int(5)), ("messagesOnly", base_codec::json_bool(true))])),
+  ])
+  let (_, new_bytes) = match handle_peer_outflow_read(db5, root5, "ws_home", new_req) { Ok(v) => v; Err(e) => panic(e) }
+  let new_str = match new_bytes { Some(b) => b.to_string(); None => "" }
+  let new_j = match base_codec::json_parse(new_str) { Ok(j) => j; Err(e) => panic(e) }
+  let new_msgs = match base_codec::json_get(new_j, "messages") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(new_msgs.length() == 1 && field(new_msgs[0], "text") == "next", "messagesOnly=true peer RPC must skip edits")
+  debug_assert(match base_codec::json_get(new_j, "messagesOnly") { Some(Bool(true)) => true; _ => false }, "messagesOnly=true peer RPC must echo messagesOnly=true")
+
+  let (_, cross_bytes) = match handle_peer_outflow_read(db5, root5, "ws_other", new_req) { Ok(v) => v; Err(e) => panic(e) }
+  let cross_str = match cross_bytes { Some(b) => b.to_string(); None => "" }
+  debug_assert(cross_str == "null", "cross-workspace peer RPC must return null")
+  db5.close()
+  let _ = station_sys::unlink(root5 + "/mesh/cloud.json")
 }

@@ -1,0 +1,1152 @@
+// Which account's slot answers what the app asks (`account_slots.pion`), 1:1 with how `client/core-ts` reads every
+// topic and call of a workspace from its owner's database and cloud (`workspaces.owner`, `cloud.ts`
+// `recomputeOwners`, `routing.ts`): an account's own topic or call (`account`, `sub`) by that account's slot; a
+// workspace's or a station's (`workspace`, `scope`, `station`, a topic of the workspace in view) by its owner's slot,
+// the first account in sign-in order whose `/v1/me` names it; one with no owner known while an account has not
+// answered yet waits (`Waiting`), the accounts not open yet opened at once for it (`onNeedDeferred`), and is
+// refused only once every account answered and none reaches it (`workspaceError`: `core-misc.account.no_access`).
+// What is the device's (its preferences, attention, keys, a wake) is told to every slot, answered by the primary.
+// Every slot's core shares the primary's generations (`ClientCore::new`'s `shared_auth`: one connection, one `authGen`
+// space). A workspace moving to another account (its earlier owner signed out or left it) moves its subscriptions to
+// the new owner's slot under its `authGen` advanced once (`bump_workspace`), and its stations' links and Hub sockets
+// go with it.
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "sql"
+import "store"
+import "sync"
+
+/// Where a request goes.
+enum SlotRoute {
+  /// To that slot.
+  To(RuntimeSession)
+  /// Its workspace's owner not known yet: waiting for the accounts' `/v1/me`.
+  Wait
+  /// Every account answered and none reaches its workspace.
+  NoAccess
+}
+
+/// The workspace in view (`prefs.workspace`), for a topic of it that names none.
+fn slots_focus_workspace(dev : RuntimeSession) -> String {
+  match dev.prefs.get("workspace") {
+    Some(base_codec::Json::Str(w)) => w
+    _ => dev.core.workspace
+  }
+}
+
+/// Station address `st`'s workspace (`workspace.ts` `ofAddress`).
+fn address_workspace(st : String) -> String {
+  let at = st.index_of("/")
+  if at >= 0 { st.slice(0, at) } else { st }
+}
+
+/// The owner of workspace `ws` among the accounts signed in here, as `recomputeOwners` decides it.
+fn slots_owner_of(dev : RuntimeSession, ws : String) -> Option[String] {
+  // (as last decided, every account's `/v1/me` read once a change, not again for each page: `slots_changed`)
+  match dev.slots.owners_seen.get(ws) {
+    Some(sub) => if slot_of(dev, sub).is_some() { return Some(sub) }
+    None => ()
+  }
+  // (read once a workspace in a round of routing, however many pages of it the round routes)
+  if dev.slots.owner_memo_depth > 0 {
+    match dev.slots.owner_memo.get(ws) {
+      Some(sub) => return if sub.length() > 0 { Some(sub) } else { None }
+      None => ()
+    }
+  }
+  let (owners, _) = compute_runtime_workspace_owners(dev, wanted=Some(ws))
+  let owner = owners.get(ws)
+  if dev.slots.owner_memo_depth > 0 {
+    dev.slots.owner_memo.set(ws, owner.unwrap_or(""))
+  }
+  owner
+}
+
+/// A round of routing begins: each workspace's owner read at most once in it (`slots_owner_of`), until the outermost
+/// round ends (`owner_memo_end`).
+fn owner_memo_begin(dev : RuntimeSession) -> Unit {
+  dev.slots.owner_memo_depth += 1
+}
+
+fn owner_memo_end(dev : RuntimeSession) -> Unit {
+  dev.slots.owner_memo_depth -= 1
+  if dev.slots.owner_memo_depth <= 0 {
+    dev.slots.owner_memo_depth = 0
+    dev.slots.owner_memo.clear()
+  }
+}
+
+/// Where what is asked of workspace `ws` goes. `owned`: by its owner whether or not another account runs (a
+/// subscription its account's slot let go of, taken up again: refused once no account left reaches it).
+fn route_workspace(dev : RuntimeSession, ws : String, owned : Bool = false, refused : Bool = true) -> SlotRoute {
+  if ws.length() == 0 {
+    return SlotRoute::To(dev)
+  }
+  if !owned && !slots_multi(dev) {
+    // (one account running: its own, but one no account reaches once each answered is refused all the same,
+    // `cloudSync.workspaceError` read whatever the accounts' number)
+    return if refused && slots_unreached(dev, ws) { SlotRoute::NoAccess } else { SlotRoute::To(dev) }
+  }
+  match slots_owner_of(dev, ws) {
+    Some(sub) =>
+    match slot_of(dev, sub) {
+      Some(s) => SlotRoute::To(s)
+      None => {
+        // (its owner's slot not open yet: opened now, what asked waiting for it)
+        open_account_slot_k(dev, sub, fn(_ : Option[RuntimeSession]) -> Unit { slots_changed(dev) })
+        if slot_of(dev, sub) is Some(s) { SlotRoute::To(s) } else { SlotRoute::Wait }
+      }
+    }
+    // (every account answered and none reaches it: refused where its page reads the workspace's own, else the
+    // primary's to say as one account running says it, `route_topic`)
+    None => if slots_settled(dev) {
+      if refused { SlotRoute::NoAccess } else { SlotRoute::To(dev) }
+    } else {
+      open_deferred_slots(dev)
+      SlotRoute::Wait
+    }
+  }
+}
+
+/// Where a call of workspace `ws` goes: its owner's slot once locally mounted, `Wait` only while a deferred/opening
+/// local account slot has not finished its local mount attempt (bounded by disk, never waiting on network `/v1/me`),
+/// else `NoAccess` (dispatched immediately to the primary so offline actions never stall).
+fn route_call_workspace(dev : RuntimeSession, ws : String) -> SlotRoute {
+  if ws.length() == 0 || !slots_multi(dev) {
+    return SlotRoute::To(dev)
+  }
+  match slots_owner_of(dev, ws) {
+    Some(sub) =>
+    match slot_of(dev, sub) {
+      Some(s) => SlotRoute::To(s)
+      None => if dev.slots.failed.contains(sub) {
+        SlotRoute::To(dev)
+      } else {
+        open_account_slot_k(dev, sub, fn(_ : Option[RuntimeSession]) -> Unit { slots_changed(dev) })
+        if slot_of(dev, sub) is Some(s) { SlotRoute::To(s) } else if dev.slots.failed.contains(sub) { SlotRoute::To(dev) } else { SlotRoute::Wait }
+      }
+    }
+    None => if slots_mounted(dev) {
+      SlotRoute::NoAccess
+    } else {
+      open_deferred_slots(dev)
+      if slots_mounted(dev) {
+        match slots_owner_of(dev, ws) {
+          Some(sub) => match slot_of(dev, sub) { Some(s) => SlotRoute::To(s); None => SlotRoute::NoAccess }
+          None => SlotRoute::NoAccess
+        }
+      } else {
+        SlotRoute::Wait
+      }
+    }
+  }
+}
+
+/// Where what is asked of account `sub` goes: its slot, `Wait` while a signed-in deferred slot mounts locally, else
+/// the primary (which says it is not signed in).
+fn route_account(dev : RuntimeSession, sub : String) -> SlotRoute {
+  match slot_of(dev, sub) {
+    Some(s) => SlotRoute::To(s)
+    None => if slots_multi(dev) && account_info_of(dev, sub).is_some() && !dev.slots.failed.contains(sub) {
+      open_account_slot_k(dev, sub, fn(_ : Option[RuntimeSession]) -> Unit { slots_changed(dev) })
+      if slot_of(dev, sub) is Some(s) { SlotRoute::To(s) } else if dev.slots.failed.contains(sub) { SlotRoute::To(dev) } else { SlotRoute::Wait }
+    } else {
+      SlotRoute::To(dev)
+    }
+  }
+}
+
+/// Where subscription `topic` goes (`owned`: as `route_workspace`'s).
+fn route_topic(dev : RuntimeSession, topic : protocol::Topic, owned : Bool = false) -> SlotRoute {
+  if !owned && !slots_multi(dev) {
+    // (one account running answers all, but a page of a workspace no account reaches is refused as several running
+    // refuse it: `route_workspace`)
+    return match protocol::topic_scope_of(topic) {
+      protocol::TopicScope::Workspace(ws) | protocol::TopicScope::VaultWorkspace(ws) | protocol::TopicScope::Vault(ws, _) =>
+      route_workspace(dev, ws, refused=refuses_unreached(topic.name))
+      _ => SlotRoute::To(dev)
+    }
+  }
+  match protocol::topic_scope_of(topic) {
+    protocol::TopicScope::Account(sub) =>
+    match slot_of(dev, sub) {
+      Some(s) => SlotRoute::To(s)
+      // (signed in here, its slot not open yet: opened now, the page waiting for it; else the primary says it is not
+      // signed in)
+      None => if account_info_of(dev, sub).is_some() && !dev.slots.failed.contains(sub) {
+        open_account_slot_k(dev, sub, fn(_ : Option[RuntimeSession]) -> Unit {})
+        if slot_of(dev, sub) is Some(s) { SlotRoute::To(s) } else { SlotRoute::Wait }
+      } else {
+        SlotRoute::To(dev)
+      }
+    }
+    protocol::TopicScope::Workspace(ws) | protocol::TopicScope::VaultWorkspace(ws) | protocol::TopicScope::Vault(ws, _) =>
+    route_workspace(dev, ws, owned~, refused=refuses_unreached(topic.name))
+    // (a topic of a workspace never names none on the wire: `parse_client_message` asks each its `workspace`, `scope`
+    // or `station`, so one naming none is the device's or the accounts' together, the primary's to answer; a composer
+    // is of the workspace its key names, as `call_auth_target` reads its calls)
+    protocol::TopicScope::Device => SlotRoute::To(dev)
+    protocol::TopicScope::Global =>
+    match topic.param("key") {
+      Some(base_codec::Json::Str(key)) if topic.name == "composer" =>
+      match sync::composer_key_workspace(key) {
+        Some(ws) => route_workspace(dev, ws, owned~, refused=false)
+        None => SlotRoute::To(dev)
+      }
+      _ => SlotRoute::To(dev)
+    }
+  }
+}
+
+/// Where call `name` with `params` goes, by what it is asked of as `cc_call_auth.pion` reads it (`call_auth_target`,
+/// Where call `name` with `params` goes (`ClientCore::call_workspace`): an account's own call by that account's slot;
+/// one bound to an open view or socket by the slot that opened it; a workspace's by its owner's slot. While a signed-in
+/// deferred slot is still opening locally, returns `Wait` so the call queues until local mount completes; once every
+/// local slot has mounted (or failed), unknown workspaces return `NoAccess` and fall back to the primary immediately
+/// without waiting on the network. The device's own calls always go to the primary.
+fn route_call(dev : RuntimeSession, name : String, params : base_codec::Json) -> SlotRoute {
+  // (the device's own calls, whatever workspace they name (`prefs.set`'s `workspace`), by the primary and told to the
+  // others: `tell_other_slots`)
+  if !slots_multi(dev) || is_device_call(name) || name == "client.wake" || name == "cloud.sync" && opt_str_param(params, "workspace").is_none() {
+    return SlotRoute::To(dev)
+  }
+  // (an account signed out or deleted with no slot open: the primary signs it out, never a slot opened for it first)
+  if name == "auth.signOut" || name == "auth.deleteAccount" {
+    let sub = opt_str_param(params, "account").unwrap_or("")
+    return match slot_of(dev, sub) {
+      Some(s) => SlotRoute::To(s)
+      None => {
+        strs_remove(dev.slots.deferred, sub)
+        dev.slots.failed.remove(sub)
+        SlotRoute::To(dev)
+      }
+    }
+  }
+  match opt_str_param(params, "account") {
+    Some(a) => if a.length() > 0 { return route_account(dev, a) }
+    None => ()
+  }
+  // (an account's own lock, of this phone's adb's page: `adb.personal*`'s `sub`)
+  match opt_str_param(params, "sub") {
+    Some(a) => if a.length() > 0 && (name.starts_with("auth.") || name.starts_with("adb.personal")) { return route_account(dev, a) }
+    None => ()
+  }
+  match dev.core.holds_call_view(name, params) {
+    Some(_) => {
+      for s in all_slots(dev) {
+        if !s.stopped && s.core.holds_call_view(name, params) == Some(true) {
+          return SlotRoute::To(s)
+        }
+      }
+      return SlotRoute::To(dev)
+    }
+    None => ()
+  }
+  let ws = dev.core.call_workspace(name, params).unwrap_or("")
+  if ws.length() == 0 {
+    return SlotRoute::To(dev)
+  }
+  route_call_workspace(dev, ws)
+}
+
+/// The calls of the device that every slot's core is told (its preferences, attention, keys, notices of a wake, what
+/// it notifies, the files kept stopped, its adb's switch, ports and the lending the switch made stopped, its one try to
+/// join a lock face to face given up: `cc_adb_slots.pion`), answered by the primary's.
+fn is_device_call(name : String) -> Bool {
+  name == "client.focus" || name == "client.attend" || name == "prefs.set" || name == "client.device" ||
+  name == "client.reports" || name == "keys.set" || name == "notify.set" || name == "notify.permission" ||
+  name == "fill.stopAll" || name == "adb.on" || name == "adb.ports" || name == "adb.stop" || name == "adb.personalCancel"
+}
+
+/// One message from the app, handed to the slot that answers it.
+fn route_request(dev : RuntimeSession, raw : base_codec::Json, req : protocol::CoreRequest) -> Unit {
+  match req {
+    protocol::CoreRequest::Subscribe(id, topic, keyed, from_id, have, gen) => {
+      // (what `id` held before let go of first, wherever it was: `store.ts` `subscribe`'s `unsubscribe(client, id)`)
+      slots_let_go(dev, id)
+      match route_topic(dev, topic) {
+        SlotRoute::To(s) => {
+          note_held(dev, id, s, topic, keyed)
+          deliver_request(s, raw, protocol::CoreRequest::Subscribe(id, topic, keyed, from_id, have, gen))
+          // (one of every account's held: each other slot holds it too, `slot_peers.pion`)
+          if aggregate_index(topic).is_some() && slots_multi(dev) {
+            sync_shadow_subs(dev)
+          }
+        }
+        SlotRoute::Wait => {
+          let gen_ok = dev.core.sub_gen_ok(topic, gen)
+          dev.slots.waiting.push(WaitingSub::{ id, topic, keyed, have: if gen_ok { have } else { None }, from_id: if gen_ok { from_id } else { None }, refused: false })
+          let (j, b) = dev.core.encode_sub_event(topic, protocol::CoreEvent::Waiting(id))
+          emit_wire(j, payload=b)
+          let _ = drain_and_emit(dev)
+        }
+        SlotRoute::NoAccess => {
+          dev.slots.waiting.push(WaitingSub::{ id, topic, keyed, have: None, from_id: None, refused: true })
+          let (j, b) = dev.core.encode_sub_event(topic, refusal_event(dev, topic, id))
+          emit_wire(j, payload=b)
+        }
+      }
+    }
+    protocol::CoreRequest::Unsubscribe(id, _, keep) => {
+      if take_waiting(dev, id).is_some() {
+        if keep {
+          emit_reply_unsubscribed(dev, id)
+        }
+        return
+      }
+      let s = held_slot(dev, id)
+      let aggregate = match dev.slots.held.get(id) {
+        Some(h) => aggregate_index(h.topic).is_some()
+        None => false
+      }
+      dev.slots.held.remove(id)
+      deliver_request(s, raw, req)
+      if aggregate {
+        sync_shadow_subs(dev)
+      }
+    }
+    protocol::CoreRequest::Cancel(id, _) => {
+      if take_waiting_call(dev, id).is_some() {
+        let (j, b) = protocol::encode_sub_event_with_auth(
+          protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "cancelled", message: "cancelled" }),
+          protocol::WireOutGen::{ conn: dev.core.auth.conn_seq(), auth_gen: Some(dev.core.auth.global_gen()), vault_gen: None },
+        )
+        emit_wire(j, payload=b)
+        return
+      }
+      let s = match dev.slots.calls.get(id) {
+        Some(sub) => {
+          dev.slots.calls.remove(id)
+          match slot_of(dev, sub) { Some(x) => x; None => dev }
+        }
+        None => {
+          let mut target = dev
+          for other in dev.slots.others {
+            if other.core.has_open_call(id) {
+              target = other
+              break
+            }
+          }
+          target
+        }
+      }
+      deliver_request(s, raw, req)
+    }
+    protocol::CoreRequest::Call(id, name, params, _) => {
+      match route_call(dev, name, params) {
+        SlotRoute::To(s) => dispatch_routed_call(dev, s, id, name, params, raw, req)
+        SlotRoute::Wait => {
+          dev.slots.waiting_calls.push(WaitingCall::{ id, name, params, raw, req })
+          let _ = drain_and_emit(dev)
+        }
+        SlotRoute::NoAccess => dispatch_routed_call(dev, dev, id, name, params, raw, req)
+      }
+    }
+  }
+}
+
+fn dispatch_routed_call(
+  dev : RuntimeSession,
+  s : RuntimeSession,
+  id : Int64,
+  name : String,
+  params : base_codec::Json,
+  raw : base_codec::Json,
+  req : protocol::CoreRequest,
+) -> Unit {
+  // Admit auth + call_wire_gen once at ingress before any cross-slot fan-out (`tell_other_slots`),
+  // so a rejected call never mutates any other slot's state.
+  if !admit_call(s, raw, id, name, params) {
+    return
+  }
+  if !physical_equal(s, dev) {
+    note_call(dev, id, slot_sub(s))
+  }
+  // (a device call told to the other slots first: what the primary answers, and the topics it says again, made of
+  // every slot as it stands after it)
+  let told_first = physical_equal(s, dev) && slots_multi(dev) && is_device_call(name)
+  if told_first {
+    shadow_hold()
+    tell_other_slots(dev, name, params, req)
+  }
+  deliver_request(s, raw, req)
+  if told_first {
+    shadow_release(dev)
+  }
+  if is_told_call(name) {
+    // (said again to a slot opened after it: `replay_device_calls`)
+    record_told_call(dev, name, params)
+  }
+  if physical_equal(s, dev) && slots_multi(dev) && !told_first {
+    tell_other_slots(dev, name, params, req)
+  }
+}
+
+fn take_waiting_call(dev : RuntimeSession, id : Int64) -> Option[WaitingCall] {
+  let mut found : Option[WaitingCall] = None
+  let kept : Array[WaitingCall] = []
+  for w in dev.slots.waiting_calls {
+    if w.id == id && found.is_none() { found = Some(w) } else { kept.push(w) }
+  }
+  if found.is_some() {
+    dev.slots.waiting_calls.clear()
+    for w in kept {
+      dev.slots.waiting_calls.push(w)
+    }
+  }
+  found
+}
+
+fn no_access_error(dev : RuntimeSession) -> protocol::CoreError {
+  protocol::CoreError::{ code: "not_found", message: i18n::tr(sess_lang(dev), "core-misc.account.no_access") }
+}
+
+fn emit_reply_unsubscribed(dev : RuntimeSession, id : Int64) -> Unit {
+  let (j, b) = protocol::encode_sub_event_with_auth(
+    protocol::CoreEvent::Unsubscribed(id, None),
+    protocol::WireOutGen::{ conn: dev.core.auth.conn_seq(), auth_gen: None, vault_gen: None },
+  )
+  emit_wire(j, payload=b)
+}
+
+fn note_held(dev : RuntimeSession, id : Int64, s : RuntimeSession, topic : protocol::Topic, keyed : Bool) -> Unit {
+  dev.slots.held.set(id, HeldSub::{ slot: slot_sub(s), topic, keyed })
+}
+
+fn forget_finished_call(dev : RuntimeSession, id : Int64) -> Unit {
+  if dev.slots.calls.contains(id) {
+    dev.slots.calls.remove(id)
+  }
+}
+
+fn note_call(dev : RuntimeSession, id : Int64, sub : String) -> Unit {
+  dev.slots.calls.set(id, sub)
+  dev.slots.call_order.push(id)
+  if dev.slots.call_order.length() > CALLS_KEPT {
+    let live : Array[Int64] = []
+    for cid in dev.slots.call_order {
+      if dev.slots.calls.contains(cid) {
+        live.push(cid)
+      }
+    }
+    dev.slots.call_order.clear()
+    let mut excess = if live.length() > CALLS_KEPT { live.length() - CALLS_KEPT } else { 0 }
+    for cid in live {
+      let live_open = match dev.slots.calls.get(cid) {
+        Some(owner) =>
+        match slot_of(dev, owner) {
+          Some(s) => s.core.has_open_call(cid)
+          None => false
+        }
+        None => false
+      }
+      if excess > 0 && !live_open {
+        dev.slots.calls.remove(cid)
+        excess -= 1
+      } else {
+        dev.slots.call_order.push(cid)
+      }
+    }
+  }
+}
+
+/// The slot that holds subscription `id` (the primary where none is known: one it answered before any other ran).
+fn held_slot(dev : RuntimeSession, id : Int64) -> RuntimeSession {
+  match dev.slots.held.get(id) {
+    Some(h) => if h.slot.length() == 0 { dev } else {
+      match slot_of(dev, h.slot) { Some(s) => s; None => dev }
+    }
+    None => dev
+  }
+}
+
+fn take_waiting(dev : RuntimeSession, id : Int64) -> Option[WaitingSub] {
+  let mut found : Option[WaitingSub] = None
+  let kept : Array[WaitingSub] = []
+  for w in dev.slots.waiting {
+    if w.id == id && found.is_none() { found = Some(w) } else { kept.push(w) }
+  }
+  if found.is_some() {
+    dev.slots.waiting.clear()
+    for w in kept {
+      dev.slots.waiting.push(w)
+    }
+  }
+  found
+}
+
+/// What subscription `id` held let go of, saying nothing, wherever it was (a slot, or waiting for its owner).
+/// Subscription `id` let go of by whichever slot answers it (the one its record names, and any other holding it still:
+/// a record named for an account the primary since moved off), saying nothing.
+fn release_held_everywhere(dev : RuntimeSession, id : Int64) -> Unit {
+  let named = held_slot(dev, id)
+  release_sub_id(named, id)
+  for s in all_slots(dev) {
+    if !physical_equal(s, named) && is_held_by(s, id) {
+      release_sub_id(s, id)
+    }
+  }
+}
+
+/// Subscription `id`, waiting or refused, held by no slot: one still answering it let go of, saying nothing.
+fn release_waiting_everywhere(dev : RuntimeSession, id : Int64) -> Unit {
+  for s in all_slots(dev) {
+    if is_held_by(s, id) {
+      release_sub_id(s, id)
+    }
+  }
+}
+
+fn slots_let_go(dev : RuntimeSession, id : Int64) -> Unit {
+  let _ = take_waiting(dev, id)
+  match dev.slots.held.get(id) {
+    Some(_) => {
+      let s = held_slot(dev, id)
+      dev.slots.held.remove(id)
+      release_sub_id(s, id)
+    }
+    None => ()
+  }
+}
+
+/// A device call the primary answered told to every other slot's core too, its answer said by the primary's alone.
+fn tell_other_slots(dev : RuntimeSession, name : String, params : base_codec::Json, req : protocol::CoreRequest) -> Unit {
+  let others : Array[RuntimeSession] = []
+  for s in all_slots(dev) {
+    if !physical_equal(s, dev) && !s.stopped {
+      others.push(s)
+    }
+  }
+  if name == "client.wake" {
+    let wake = wake_of(dev.sh.rt.now(), params)
+    for s in others {
+      runtime_wake(s, wake, device=false)
+    }
+    let _ = drain_and_emit(dev)
+    return
+  }
+  if name == "cloud.sync" && opt_str_param(params, "workspace").is_none() {
+    for s in others {
+      match s.cloud {
+        Some(cs) => cs.trigger_me_reconcile()
+        None => ()
+      }
+    }
+    return
+  }
+  if !is_device_call(name) {
+    return
+  }
+  for s in others {
+    match req {
+      protocol::CoreRequest::Call(_, n, p, b) => {
+        if n == "prefs.set" {
+          match opt_str_param(p, "workspace") {
+            Some(ws) if ws.length() > 0 && !slot_owns_workspace(s.db, ws) => {
+              match strip_workspace_param(p) {
+                Some(stripped) => dispatch_to_core(s, protocol::CoreRequest::Call(TOLD_ID, n, stripped, b), quiet=true)
+                None => ()
+              }
+            }
+            _ => dispatch_to_core(s, protocol::CoreRequest::Call(TOLD_ID, n, p, b), quiet=true)
+          }
+        } else {
+          dispatch_to_core(s, protocol::CoreRequest::Call(TOLD_ID, n, p, b), quiet=true)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn slot_owns_workspace(db : sql::Sql, ws : String) -> Bool {
+  if ws.length() == 0 { return false }
+  match store::list_workspaces(db) {
+    sql::SqlResult::Ok(rs) => {
+      for i in 0..<rs.length() {
+        if rs[i].id == ws { return true }
+      }
+      false
+    }
+    sql::SqlResult::Err(_) => false
+  }
+}
+
+fn strip_workspace_param(params : base_codec::Json) -> Option[base_codec::Json] {
+  match params {
+    base_codec::Json::Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      let mut has_non_fill = false
+      for i in 0..<fs.length() {
+        let (k, v) = fs[i]
+        if k == "workspace" { continue }
+        if k != "fill" { has_non_fill = true }
+        out.push((k, v))
+      }
+      if has_non_fill { Some(base_codec::json_obj(out)) } else { None }
+    }
+    _ => None
+  }
+}
+
+/// The device calls said again to a slot opened after them (`replay_device_calls`), the last of each by name and window,
+/// in this order: what the device is first (`adb.on` lends only on a phone that said it is one).
+let TOLD_CALLS : Array[String] = [
+  "client.device", "client.reports", "client.attend", "client.focus", "notify.permission", "adb.on", "adb.ports",
+]
+
+fn told_window_key(params : base_codec::Json) -> String {
+  match base_codec::json_get(params, "window") {
+    Some(base_codec::Json::Num(n, _)) => {
+      let v = n.to_int64()
+      if v == 0L { "" } else { v.to_string() }
+    }
+    Some(base_codec::Json::Str(w)) => if w == "0" { "" } else { w }
+    _ => ""
+  }
+}
+
+fn told_chat_matches(chat : base_codec::Json, left : base_codec::Json) -> Bool {
+  let cs = match base_codec::json_get(chat, "station") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+  let ls = match base_codec::json_get(left, "station") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+  if cs.length() == 0 || cs != ls {
+    return false
+  }
+  let ct = match base_codec::json_get(chat, "thread") { Some(base_codec::Json::Num(n, _)) => Some(n.to_int64()); _ => None }
+  let lt = match base_codec::json_get(left, "thread") { Some(base_codec::Json::Num(n, _)) => Some(n.to_int64()); _ => None }
+  if ct.is_some() && ct == lt {
+    return true
+  }
+  let c_sess = match base_codec::json_get(chat, "session") { Some(base_codec::Json::Str(s)) if s.length() > 0 => Some(s); _ => None }
+  let l_sess = match base_codec::json_get(left, "session") { Some(base_codec::Json::Str(s)) if s.length() > 0 => Some(s); _ => None }
+  c_sess.is_some() && c_sess == l_sess
+}
+
+fn merge_told_focus(prev : base_codec::Json, next : base_codec::Json) -> base_codec::Json {
+  let merged : Array[(String, base_codec::Json)] = match prev {
+    base_codec::Json::Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for f in fs {
+        if f.0 != "left" && f.0 != "closed" {
+          out.push(f)
+        }
+      }
+      out
+    }
+    _ => []
+  }
+  let set_key = fn(k : String, v : base_codec::Json) -> Unit {
+    for i in 0..<merged.length() {
+      if merged[i].0 == k {
+        merged[i] = (k, v)
+        return
+      }
+    }
+    merged.push((k, v))
+  }
+  let drop_key = fn(k : String) -> Unit {
+    let kept : Array[(String, base_codec::Json)] = []
+    for f in merged {
+      if f.0 != k {
+        kept.push(f)
+      }
+    }
+    merged.clear()
+    for f in kept {
+      merged.push(f)
+    }
+  }
+  match base_codec::json_get(next, "left") {
+    Some(left) => {
+      let mut prev_chat : Option[base_codec::Json] = None
+      for f in merged {
+        if f.0 == "chat" {
+          prev_chat = Some(f.1)
+          break
+        }
+      }
+      match prev_chat {
+        Some(chat) if told_chat_matches(chat, left) => {
+          drop_key("chat")
+          drop_key("thread")
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  match next {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        if f.0 == "left" || f.0 == "closed" {
+          continue
+        }
+        if f.0 == "chat" {
+          match f.1 {
+            base_codec::Json::Null => {
+              drop_key("chat")
+              drop_key("thread")
+            }
+            _ => {
+              drop_key("thread")
+              set_key("chat", f.1)
+            }
+          }
+        } else {
+          set_key(f.0, f.1)
+        }
+      }
+    }
+    _ => ()
+  }
+  base_codec::json_obj(merged)
+}
+
+fn record_told_call(dev : RuntimeSession, name : String, params : base_codec::Json) -> Unit {
+  let window = told_window_key(params)
+  let key = name + "\u{0}" + window
+  if name == "client.focus" {
+    match base_codec::json_get(params, "closed") {
+      Some(base_codec::Json::Bool(true)) => {
+        dev.slots.told.remove(key)
+        return
+      }
+      _ => ()
+    }
+    let next = match dev.slots.told.get(key) {
+      Some((_, prev)) => merge_told_focus(prev, params)
+      None => params
+    }
+    dev.slots.told.set(key, (name, next))
+    return
+  }
+  dev.slots.told.set(key, (name, params))
+}
+
+fn is_told_call(name : String) -> Bool {
+  TOLD_CALLS.contains(name)
+}
+
+/// The id a device call is told to the other slots' cores under: what they answer to it is never said.
+let TOLD_ID : Int64 = -1L
+
+// ── the owners moving ──
+
+/// What the slots are changed (one opened, one let go of) or an account's `/v1/me` came: each workspace's owner decided
+/// again, a workspace moved to another account taking its subscriptions, links and Hub sockets with it, the
+/// subscriptions waiting for an owner taken up, and the accounts' `workspaces` told again.
+fn slots_changed(sess : RuntimeSession) -> Unit {
+  // (one read of each workspace's owner for the whole round, `slots_owner_of`)
+  let memo_dev = slot_dev(sess)
+  owner_memo_begin(memo_dev)
+  slots_changed_now(sess)
+  owner_memo_end(memo_dev)
+}
+
+fn slots_changed_now(sess : RuntimeSession) -> Unit {
+  let dev = slot_dev(sess)
+  // (two accounts down to one still decide again what the one left owns: its workspaces it shared it links now)
+  if dev.stopped || dev.slots.reowning {
+    return
+  }
+  slots_shape_said(dev)
+  if !slots_multi(dev) && dev.slots.waiting.length() == 0 && dev.slots.waiting_calls.length() == 0 && dev.slots.owners_seen.keys().length() == 0 {
+    refuse_unreached_held(dev)
+    return
+  }
+  dev.slots.reowning = true
+  let (owners, _) = compute_runtime_workspace_owners(dev)
+  // (a workspace whose owner was known and is another now, or none: moved)
+  let moved : Array[String] = []
+  let mut found = false
+  for ws in owners.keys() {
+    let now = owners.get(ws).unwrap_or("")
+    match dev.slots.owners_seen.get(ws) {
+      Some(was) => if was != now { moved.push(ws) }
+      None => found = true
+    }
+    dev.slots.owners_seen.set(ws, now)
+  }
+  for ws in dev.slots.owners_seen.keys() {
+    if owners.get(ws).is_none() {
+      moved.push(ws)
+      dev.slots.owners_seen.remove(ws)
+    }
+  }
+  // (one held by a slot not its owner's, asked while one account ran alone before its owner's slot opened, or of a
+  // workspace none reaches once every account answered: moved, to its owner or refused, as any whose owner moved)
+  let settled = slots_settled(dev)
+  for id in dev.slots.held.keys() {
+    match dev.slots.held.get(id) {
+      Some(h) => {
+        let ws = held_workspace(h)
+        if ws.length() == 0 || moved.contains(ws) {
+          continue
+        }
+        match owners.get(ws) {
+          Some(o) => if h.slot != o { moved.push(ws) }
+          None => if settled && refuses_unreached(h.topic.name) { moved.push(ws) }
+        }
+      }
+      None => ()
+    }
+  }
+  // (each subscription of a moved workspace let go of where it was, saying nothing, before its generation moves)
+  let moving : Array[(Int64, HeldSub)] = []
+  for id in dev.slots.held.keys() {
+    match dev.slots.held.get(id) {
+      Some(h) => if moved.contains(held_workspace(h)) {
+        release_held_everywhere(dev, id)
+        dev.slots.held.remove(id)
+        moving.push((id, h))
+      }
+      None => ()
+    }
+  }
+  // (never back: what goes out of it from now goes under a generation past every one said of it)
+  for ws in moved {
+    let _ = dev.core.auth.bump_workspace(ws)
+  }
+  for m in moving {
+    let (id, h) = m
+    dev.slots.waiting.push(WaitingSub::{ id, topic: h.topic, keyed: h.keyed, have: None, from_id: None, refused: false })
+  }
+  take_up_waiting(dev)
+  if moved.length() > 0 {
+    // (the stations of a workspace linked by its owner alone: let go of by the one it left, linked by the one it came to)
+    for s in all_slots(dev) {
+      if !s.stopped && s.core.db_account_sub.is_some() {
+        let _ = reconcile_station_autodial(s)
+      }
+    }
+  }
+  dev.slots.reowning = false
+  // (each station's grants of this phone its workspace owner's alone: who lends to it as the owners are known now)
+  if found || moved.length() > 0 {
+    for s in all_slots(dev) {
+      if !s.stopped && s.core.db_account_sub.is_some() {
+        s.core.adb_owners_moved()
+      }
+    }
+  }
+  sync_shadow_subs(dev)
+  emit_topic_refresh(dev, "workspaces")
+  // (what every account's says again as a slot opened or went, or a workspace's owner moved: one let go of with no
+  // workspace of its own takes its calls, waits and prompts with it; one unchanged says nothing, its value the same)
+  for name in AGGREGATE_TOPICS {
+    emit_topic_refresh(dev, name)
+  }
+  emit_topic_refresh(dev, "adbShare")
+}
+
+/// The pages of a workspace refused `not_found` once every account answered and none reaches it, as `client/core-ts`
+/// refuses them: those it makes of the workspace's own view (`cloudSync.workspaceError` through `#stationsOr`). A job's
+/// card and a station's sign-ins are refused by the primary as a station not on the list refuses them. A watched chat says it is watched no more (`refusal_event`); every other page of
+/// it is the primary's to answer as one account running answers it (a value of its own, or nothing yet). Held to what
+/// the TypeScript core answers for each topic by `unreached_topics_test.pion` over
+/// `pion/client-core/test/fixtures/unreached-topics.json`.
+let UNREACHED_NOT_FOUND : Array[String] = [
+  "agentRates", "archive", "chatRow", "chatSearch", "chats", "connect", "connectCandidates", "connects", "fleet",
+  "longJobs", "modelCache", "profile", "profiles", "profilesOverview",
+  "project", "projects", "resources", "search", "settings", "station", "stationPart", "stationUpdates", "stations",
+  "tags", "usage", "usageWorkload", "workspace",
+]
+
+fn refuses_unreached(name : String) -> Bool {
+  name == "chatWatch" || UNREACHED_NOT_FOUND.contains(name)
+}
+
+/// What subscription `id` to `topic` is told as no account reaches its workspace: refused `not_found`, but a watched
+/// chat, which says it is watched no more (`sync::chat_watch_refused`).
+fn refusal_event(dev : RuntimeSession, topic : protocol::Topic, id : Int64) -> protocol::CoreEvent {
+  if topic.name == "chatWatch" {
+    protocol::CoreEvent::Value(id, sync::chat_watch_refused(), None)
+  } else {
+    protocol::CoreEvent::Err(id, no_access_error(dev))
+  }
+}
+
+/// Whether every account signed in here answered and none reaches workspace `ws` (`workspaceError`'s `not_found`).
+/// (Signed out, none is: `workspaceError` with no account.)
+fn slots_unreached(dev : RuntimeSession, ws : String) -> Bool {
+  slots_settled(dev) && slots_owner_of(dev, ws).is_none()
+}
+
+/// One account running: each subscription it holds of a workspace no account reaches, now that every account answered,
+/// refused (asked before the accounts' `/v1/me` came, it was taken by the one running), kept waiting to be taken up
+/// again should one reach it (`take_up_waiting`), as `workspaceError` is read again as `mes` changes.
+fn refuse_unreached_held(dev : RuntimeSession) -> Unit {
+  // (one read of each workspace's owner for the whole round, `slots_owner_of`)
+  let memo_dev = slot_dev(dev)
+  owner_memo_begin(memo_dev)
+  refuse_unreached_held_now(dev)
+  owner_memo_end(memo_dev)
+}
+
+fn refuse_unreached_held_now(dev : RuntimeSession) -> Unit {
+  if !slots_settled(dev) {
+    return
+  }
+  let ids : Array[Int64] = []
+  // (each workspace's owner read once, however many pages of it are held)
+  let unreached : Map[String, Bool] = Map::new()
+  for id in dev.slots.held.keys() {
+    match dev.slots.held.get(id) {
+      Some(h) => {
+        let ws = held_workspace(h)
+        if ws.length() > 0 && refuses_unreached(h.topic.name) {
+          let none = match unreached.get(ws) {
+            Some(b) => b
+            None => {
+              let b = slots_owner_of(dev, ws).is_none()
+              unreached.set(ws, b)
+              b
+            }
+          }
+          if none {
+            ids.push(id)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if ids.length() == 0 {
+    return
+  }
+  dev.slots.reowning = true
+  for id in ids {
+    match dev.slots.held.get(id) {
+      Some(h) => {
+        release_held_everywhere(dev, id)
+        dev.slots.held.remove(id)
+        dev.slots.waiting.push(WaitingSub::{ id, topic: h.topic, keyed: h.keyed, have: None, from_id: None, refused: false })
+      }
+      None => ()
+    }
+  }
+  take_up_waiting(dev)
+  dev.slots.reowning = false
+}
+
+/// The accounts signed in here changed (signed in, out, switched): what is held of a workspace none reaches refused,
+/// what was refused or waited taken up again where it is reached now, or refused where none is left to wait for.
+fn slots_accounts_moved(sess : RuntimeSession) -> Unit {
+  let dev = slot_dev(sess)
+  if dev.stopped || dev.slots.reowning {
+    return
+  }
+  slots_shape_said(dev)
+  // (what was held under an account no slot runs now, the primary moved off it, is the primary's: said so, never
+  // taken for the slot that account opens in next)
+  for id in dev.slots.held.keys() {
+    match dev.slots.held.get(id) {
+      Some(h) => if h.slot.length() > 0 && slot_of(dev, h.slot).is_none() {
+        dev.slots.held.set(id, HeldSub::{ ..h, slot: slot_sub(dev) })
+      }
+      None => ()
+    }
+  }
+  refuse_unreached_held(dev)
+  if !dev.slots.reowning {
+    dev.slots.reowning = true
+    take_up_waiting(dev)
+    dev.slots.reowning = false
+  }
+}
+
+/// An authorization boundary moved on: each subscription waiting for its workspace's owner that it covers, refused
+/// before, said again under it (`take_up_waiting` refuses it anew, or hands it to an owner known now), as the store
+/// says every topic again after its boundary (`store.ts` `#onAuthBoundary`).
+fn retell_waiting_after_boundary(sess : RuntimeSession, ev : sync::AuthBoundaryEvent) -> Unit {
+  let dev = slot_dev(sess)
+  if dev.stopped || dev.slots.waiting.length() == 0 {
+    return
+  }
+  let mut any = false
+  for w in dev.slots.waiting {
+    if w.refused && sess.core.auth.matches_topic(w.topic, ev) {
+      w.refused = false
+      any = true
+    }
+  }
+  // (a boundary the owners moving make: said again as that ends, `slots_changed`)
+  if any && !dev.slots.reowning {
+    dev.slots.reowning = true
+    take_up_waiting(dev)
+    dev.slots.reowning = false
+  }
+}
+
+/// The workspace a held subscription is of (`""`: none).
+fn held_workspace(h : HeldSub) -> String {
+  match protocol::topic_scope_of(h.topic) {
+    protocol::TopicScope::Workspace(w) | protocol::TopicScope::VaultWorkspace(w) | protocol::TopicScope::Vault(w, _) => w
+    _ => match h.topic.param("key") {
+      Some(base_codec::Json::Str(key)) if h.topic.name == "composer" => sync::composer_key_workspace(key).unwrap_or("")
+      _ => ""
+    }
+  }
+}
+
+/// The subscriptions waiting for their workspace's owner taken up by its slot as one is known (with what they were
+/// asked with), refused once every account answered and none reaches it.
+fn take_up_waiting(dev : RuntimeSession) -> Unit {
+  // (one read of each workspace's owner for the whole round, `slots_owner_of`)
+  let memo_dev = slot_dev(dev)
+  owner_memo_begin(memo_dev)
+  take_up_waiting_now(dev)
+  owner_memo_end(memo_dev)
+}
+
+fn take_up_waiting_now(dev : RuntimeSession) -> Unit {
+  if dev.slots.waiting.length() > 0 {
+    let all : Array[WaitingSub] = []
+    for w in dev.slots.waiting {
+      all.push(w)
+    }
+    dev.slots.waiting.clear()
+    // (one account left running: taken up as a fresh subscription to it goes, `route_topic`)
+    let owned = slots_multi(dev)
+    for w in all {
+      match route_topic(dev, w.topic, owned~) {
+        SlotRoute::To(s) => {
+          note_held(dev, w.id, s, w.topic, w.keyed)
+          deliver_subscribe(s, w.id, w.topic, w.keyed, w.have, w.from_id)
+        }
+        SlotRoute::Wait => {
+          release_waiting_everywhere(dev, w.id)
+          dev.slots.waiting.push(w)
+        }
+        SlotRoute::NoAccess => {
+          // (none answers it while it waits or is refused: a slot still holding it from before let go of it)
+          release_waiting_everywhere(dev, w.id)
+          if !w.refused {
+            w.refused = true
+            let (j, b) = dev.core.encode_sub_event(w.topic, refusal_event(dev, w.topic, w.id))
+            emit_wire(j, payload=b)
+          }
+          dev.slots.waiting.push(w)
+        }
+      }
+    }
+  }
+  if dev.slots.waiting_calls.length() > 0 {
+    let pending : Array[WaitingCall] = []
+    for wc in dev.slots.waiting_calls {
+      pending.push(wc)
+    }
+    dev.slots.waiting_calls.clear()
+    for wc in pending {
+      match route_call(dev, wc.name, wc.params) {
+        SlotRoute::To(s) => dispatch_routed_call(dev, s, wc.id, wc.name, wc.params, wc.raw, wc.req)
+        SlotRoute::Wait => dev.slots.waiting_calls.push(wc)
+        SlotRoute::NoAccess => dispatch_routed_call(dev, dev, wc.id, wc.name, wc.params, wc.raw, wc.req)
+      }
+    }
+  }
+}
+
+/// Subscribe `id` to `topic` on slot `s` as the app's message would (what it was asked with taken where it was asked
+/// under what holds there).
+fn deliver_subscribe(s : RuntimeSession, id : Int64, topic : protocol::Topic, keyed : Bool, have : Option[String], from_id : Option[Int64]) -> Unit {
+  if runtime_subscribe(s, id, topic, keyed, have, from_id) {
+    return
+  }
+  dispatch_to_core(s, protocol::CoreRequest::Subscribe(id, topic, keyed, from_id, have, protocol::SubGen::none()))
+}
+
+// ── `workspaces`: every account's ──
+
+/// The `workspaces` value the primary's core made, with each other account's entry as its own slot's core makes it
+/// (`cloud.ts` `workspacesValue`: one entry an account in sign-in order, its workspaces, those it owns, whether its
+/// `/v1/me` came this run), an account not running yet as signed in with nothing read.
+fn merge_workspaces(dev : RuntimeSession, own : base_codec::Json) -> base_codec::Json {
+  let primary_entries = match own {
+    base_codec::Json::Arr(xs) => xs
+    _ => return own
+  }
+  let (owners, _) = compute_runtime_workspace_owners(dev)
+  let out : Array[base_codec::Json] = []
+  for a in dev.accounts {
+    let entry = match slot_of(dev, a.sub) {
+      Some(s) => {
+        let from = if physical_equal(s, dev) { Some(own) } else { s.core.own_workspaces_value() }
+        match from {
+          Some(v) => entry_of(v, a.sub)
+          None => None
+        }
+      }
+      None => None
+    }
+    let base = match entry {
+      Some(e) => e
+      // (not running yet, or its core signed out of it: as signed in with nothing read this run)
+      None => base_codec::json_obj([
+        ("account", match entry_of(base_codec::json_arr(primary_entries), a.sub) {
+          Some(e) => base_codec::json_get(e, "account").unwrap_or(account_view_json(a))
+          None => account_view_json(a)
+        }),
+        ("workspaces", base_codec::json_arr([])),
+        ("invitations", base_codec::json_arr([])),
+        ("loaded", base_codec::json_bool(false)),
+      ])
+    }
+    let owned : Array[base_codec::Json] = []
+    let ids = owners.keys()
+    ids.sort()
+    for ws in ids {
+      if owners.get(ws) == Some(a.sub) {
+        owned.push(base_codec::json_str(ws))
+      }
+    }
+    out.push(json_with(base, "ownedWorkspaces", base_codec::json_arr(owned)))
+  }
+  base_codec::json_arr(out)
+}
+
+fn entry_of(v : base_codec::Json, sub : String) -> Option[base_codec::Json] {
+  match v {
+    base_codec::Json::Arr(xs) => {
+      for x in xs {
+        match base_codec::json_get(x, "account") {
+          Some(acct) => match base_codec::json_get(acct, "sub") {
+            Some(base_codec::Json::Str(s)) => if s == sub { return Some(x) }
+            _ => ()
+          }
+          None => ()
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+/// `obj` with `key` set to `v` after its other fields (a new object).
+fn json_with(obj : base_codec::Json, key : String, v : base_codec::Json) -> base_codec::Json {
+  match obj {
+    base_codec::Json::Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for f in fs {
+        if f.0 != key {
+          out.push(f)
+        }
+      }
+      out.push((key, v))
+      base_codec::json_obj(out)
+    }
+    _ => obj
+  }
+}
+
+/// The primary's core told to put every other account's entry in its `workspaces` (`merge_workspaces`) while more
+/// than one account runs.
+fn wire_workspaces_merge(dev : RuntimeSession) -> Unit {
+  dev.core.set_workspaces_merge(Some(fn(own : base_codec::Json) -> base_codec::Json {
+    let d = slot_dev(dev)
+    if slots_multi(d) { merge_workspaces(d, own) } else { own }
+  }))
+}

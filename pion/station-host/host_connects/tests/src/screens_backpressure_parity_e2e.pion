@@ -1,0 +1,259 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "net"
+
+// Live socketpair E2E parity tests for `screen_stream_loop` backpressure & bidirectional capture/write:
+// - Queue capacity boundary EOF: 255 / 256 / 257 / 300 non-coalescable frames + clean FIN,
+//   and 257 complete frames + trailing truncated header -> delivers all 257 then errors.
+// - Sustained 400 non-coalescable actions + slow backend -> strict FIFO + video advances + bounded raw buffer.
+// - Reverse bidirectional barrier: full client socket send buffer blocks writer thread while
+//   frame 2 capture starts immediately without waiting for client write completion.
+
+fn test_screen_stream_boundary_eof_and_backpressure_e2e(w : World) -> Result[Unit, String] {
+  let words = host_upkeep::config_lang(w, ".")
+  let cfg = "{\"codec\":\"h264\",\"width\":1280,\"height\":720}"
+  let first = host_connects::ScreenVideo::{ config: cfg, payload: spe_video_payload(1000L, true, 64) }
+
+  // 1. Capacity boundary EOF: 255, 256, 257, 300 non-coalescable frames + clean FIN must deliver ALL frames and Ok(()).
+  for total in [255, 256, 257, 300] {
+    let (fd, peer) = host_runtime::socketpair(true)?
+    let stop = host_runtime::CancelToken::new()
+    let reactor : host_runtime::Reactor[Int] = host_runtime::Reactor::open(w, stop)?
+    if !reactor.add(w, fd, 0, net::EV_READ) {
+      spe_close_pair(w, reactor, fd, peer)
+      return Err("reactor.add failed (boundary eof)")
+    }
+    let views = host_connects::ScreenViews::new()
+    let view = views.join("desktop", host_connects::ScreenReader::{ name: "Lin", device: "d1", client: "", app: "", self_id: "" }, true, false, 1L)
+    let got : Array[String] = []
+    let pipe = host_connects::ScreenCapture::from_backend(
+      "desktop", "host",
+      fn(_f : Bool, _k : Bool) -> Result[Option[host_connects::ScreenVideo], String] { Ok(None) },
+      fn(_m : base_codec::Json, _l : base_codec::Json, portal : base_codec::Json) -> Result[Unit, String] {
+        let s = base_codec::json_stringify(portal)
+        if s.contains("\"t\":\"wheel\"") { got.push(s) }
+        Ok(())
+      },
+    )
+    let mut res : Result[Unit, String] = Ok(())
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let sb = StringBuilder::new()
+        for i in 1..<(total + 1) {
+          sb.write_string(host_connects::screen_packet(16, "{\"t\":\"wheel\",\"x\":0.5,\"y\":0.5,\"dx\":0,\"dy\":" + i.to_string() + "}"))
+        }
+        let _ = spe_write_all(w, peer, sb.to_string())
+        let _ = shutdown(peer, 1)
+      })
+      let link = host_connects::SocketStream::{ fd, reactor, stream: host_runtime::Stream::new(fd), stop, received: "", eof: false }
+      res = host_connects::screen_stream_loop(w, link, views, Some(view), pipe, first, 10, words)
+    })
+    spe_close_pair(w, reactor, fd, peer)
+    res?
+    if got.length() != total {
+      return Err("boundary EOF total=" + total.to_string() + ": delivered " + got.length().to_string())
+    }
+    for i in 0..<total {
+      if !got[i].contains("\"dy\":" + (i + 1).to_string()) {
+        return Err("boundary EOF total=" + total.to_string() + ": out of order at " + i.to_string())
+      }
+    }
+  }
+
+  // 2. 257 complete frames + trailing 3-byte truncated header + FIN -> delivers all 257 then errors.
+  {
+    let (fd, peer) = host_runtime::socketpair(true)?
+    let stop = host_runtime::CancelToken::new()
+    let reactor : host_runtime::Reactor[Int] = host_runtime::Reactor::open(w, stop)?
+    if !reactor.add(w, fd, 0, net::EV_READ) {
+      spe_close_pair(w, reactor, fd, peer)
+      return Err("reactor.add failed (257+trunc)")
+    }
+    let views = host_connects::ScreenViews::new()
+    let view = views.join("desktop", host_connects::ScreenReader::{ name: "Lin", device: "d1", client: "", app: "", self_id: "" }, true, false, 1L)
+    let got : Array[String] = []
+    let pipe = host_connects::ScreenCapture::from_backend(
+      "desktop", "host",
+      fn(_f : Bool, _k : Bool) -> Result[Option[host_connects::ScreenVideo], String] { Ok(None) },
+      fn(_m : base_codec::Json, _l : base_codec::Json, portal : base_codec::Json) -> Result[Unit, String] {
+        let s = base_codec::json_stringify(portal)
+        if s.contains("\"t\":\"wheel\"") { got.push(s) }
+        Ok(())
+      },
+    )
+    let mut res : Result[Unit, String] = Ok(())
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let sb = StringBuilder::new()
+        for i in 1..<258 {
+          sb.write_string(host_connects::screen_packet(16, "{\"t\":\"wheel\",\"x\":0.5,\"y\":0.5,\"dx\":0,\"dy\":" + i.to_string() + "}"))
+        }
+        let tail = Bytes::new(3)
+        tail[0] = (16).to_byte()
+        sb.write_string(tail.to_string())
+        let _ = spe_write_all(w, peer, sb.to_string())
+        let _ = shutdown(peer, 1)
+      })
+      let link = host_connects::SocketStream::{ fd, reactor, stream: host_runtime::Stream::new(fd), stop, received: "", eof: false }
+      res = host_connects::screen_stream_loop(w, link, views, Some(view), pipe, first, 10, words)
+    })
+    spe_close_pair(w, reactor, fd, peer)
+    if got.length() != 257 {
+      return Err("257+trunc: expected 257 complete prefix frames delivered, got " + got.length().to_string())
+    }
+    match res {
+      Err(e) if e.contains("inside a screen frame") => ()
+      Err(e) => return Err("257+trunc: unexpected error " + e)
+      Ok(_) => return Err("257+trunc: must report truncated trailing header")
+    }
+  }
+
+  // 3. Sustained 400 non-coalescable actions + slow backend -> strict FIFO, video advances, bounded raw buffer.
+  {
+    let (fd, peer) = host_runtime::socketpair(true)?
+    let stop = host_runtime::CancelToken::new()
+    let reactor : host_runtime::Reactor[Int] = host_runtime::Reactor::open(w, stop)?
+    if !reactor.add(w, fd, 0, net::EV_READ) {
+      spe_close_pair(w, reactor, fd, peer)
+      return Err("reactor.add failed (400 slow)")
+    }
+    let views = host_connects::ScreenViews::new()
+    let view = views.join("desktop", host_connects::ScreenReader::{ name: "Lin", device: "d1", client: "", app: "", self_id: "" }, true, false, 1L)
+    let got : Array[String] = []
+    let mut vid_seq = 1L
+    let pipe = host_connects::ScreenCapture::from_backend(
+      "desktop", "host",
+      fn(_f : Bool, _k : Bool) -> Result[Option[host_connects::ScreenVideo], String] {
+        vid_seq += 1L
+        Ok(Some(host_connects::ScreenVideo::{ config: cfg, payload: spe_video_payload(vid_seq * 1000L, false, 64) }))
+      },
+      fn(_m : base_codec::Json, _l : base_codec::Json, portal : base_codec::Json) -> Result[Unit, String] {
+        let s = base_codec::json_stringify(portal)
+        if s.contains("\"t\":\"wheel\"") { got.push(s) }
+        Ok(())
+      },
+    )
+    let mut res : Result[Unit, String] = Ok(())
+    let vid_count = AtomicInt::new(0)
+    let stream_done = AtomicInt::new(0)
+    let link = host_connects::SocketStream::{ fd, reactor, stream: host_runtime::Stream::new(fd), stop, received: "", eof: false }
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let cli_stop = host_runtime::CancelToken::new()
+        let opened_cr : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, cli_stop)
+        let cr = match opened_cr { Ok(r) => r; Err(_) => { let _ = shutdown(peer, 1); return } }
+        let _ = cr.add(w, peer, 0, net::EV_READ)
+        let sb = StringBuilder::new()
+        for i in 1..<401 {
+          sb.write_string(host_connects::screen_packet(16, "{\"t\":\"wheel\",\"x\":0.5,\"y\":0.5,\"dx\":0,\"dy\":" + i.to_string() + "}"))
+        }
+        let _ = spe_write_all(w, peer, sb.to_string())
+        let mut buf = ""
+        let deadline = clock_monotonic_us() + 5000000L
+        while vid_count.load() < 3 && clock_monotonic_us() < deadline {
+          let _ = cr.wait(w, 15)
+          let chunk = StringBuilder::new()
+          let n = tcp_read_nb(w, peer, chunk, 32768)
+          if n > 0 { buf = buf + chunk.to_string() }
+          while buf.length() >= 5 {
+            let hb = buf.slice(0, 5).to_bytes()
+            let kind = hb[0].to_int()
+            let len = spe_u32(hb, 1).to_int()
+            if buf.length() < 5 + len { break }
+            let payload = buf.slice(5, 5 + len)
+            buf = buf.slice(5 + len, buf.length())
+            if kind == 2 && len >= 9 {
+              let pb = payload.to_bytes()
+              let stamp = (spe_u32(pb, 1) << 32) | spe_u32(pb, 5)
+              let _ = vid_count.fetch_add(1)
+              let _ = spe_write_all(w, peer, spe_ack_packet(stamp))
+            }
+          }
+        }
+        cr.close(w)
+        let _ = shutdown(peer, 1)
+        spe_drain_peer_until_done(w, peer, stream_done)
+      })
+      res = host_connects::screen_stream_loop(w, link, views, Some(view), pipe, first, 10, words)
+      stream_done.store(1)
+    })
+    spe_close_pair(w, reactor, fd, peer)
+    res?
+    if vid_count.load() < 3 { return Err("400 slow: video starved (" + vid_count.load().to_string() + ")") }
+    if got.length() != 400 { return Err("400 slow: expected 400 wheel actions, got " + got.length().to_string()) }
+    for i in 0..<400 {
+      if !got[i].contains("\"dy\":" + (i + 1).to_string()) {
+        return Err("400 slow: out of order at " + i.to_string())
+      }
+    }
+  }
+
+  // 4. Reverse bidirectional barrier: fill fd's kernel send buffer before starting screen_stream_loop
+  //    so the writer thread blocks on client socket writability; hard-assert frame 2 capture starts
+  //    BEFORE the client reads a single byte from peer!
+  {
+    let (fd, peer) = host_runtime::socketpair(true)?
+    let stop = host_runtime::CancelToken::new()
+    let reactor : host_runtime::Reactor[Int] = host_runtime::Reactor::open(w, stop)?
+    if !reactor.add(w, fd, 0, net::EV_READ) {
+      spe_close_pair(w, reactor, fd, peer)
+      return Err("reactor.add failed (reverse barrier)")
+    }
+    // Fill fd's send buffer until IO_AGAIN so writer thread MUST block on EV_WRITE for `first`.
+    let fill_sb = StringBuilder::new()
+    for _ in 0..<1024 { fill_sb.write_string("0123456789abcdef0123456789abcdef") }
+    let fill_chunk = fill_sb.to_string()
+    let mut filled = 0
+    while filled < 4194304 {
+      let wrote = tcp_write_nb(w, fd, fill_chunk, 0)
+      if wrote > 0 { filled += wrote } else { break }
+    }
+    let frame2_started : Channel[Int] = Channel::new(1)
+    let views = host_connects::ScreenViews::new()
+    let view = views.join("desktop", host_connects::ScreenReader::{ name: "Lin", device: "d1", client: "", app: "", self_id: "" }, true, false, 1L)
+    let mut seq = 1L
+    let pipe = host_connects::ScreenCapture::from_backend(
+      "desktop", "host",
+      fn(_f : Bool, _k : Bool) -> Result[Option[host_connects::ScreenVideo], String] {
+        seq += 1L
+        if seq == 2L { let _ = frame2_started.send(1) }
+        Ok(Some(host_connects::ScreenVideo::{ config: cfg, payload: spe_video_payload(seq * 1000L, false, 64) }))
+      },
+      fn(_m : base_codec::Json, _l : base_codec::Json, _p : base_codec::Json) -> Result[Unit, String] { Ok(()) },
+    )
+    let mut res : Result[Unit, String] = Ok(())
+    let cli_err : Channel[String] = Channel::new(1)
+    let stream_done = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        // Do NOT read from `peer` yet! Frame 2 capture MUST start while `first` is blocked in writer thread!
+        match frame2_started.recv_timeout(2000L) {
+          Ok(Some(_)) => {
+            // Half-close write side and keep draining `peer` until `screen_stream_loop` finishes
+            // so the async writer thread never stalls on a full 8 KiB macOS socketpair buffer.
+            let _ = shutdown(peer, 1)
+            spe_drain_peer_until_done(w, peer, stream_done)
+            let _ = cli_err.send("")
+          }
+          _ => {
+            host_runtime::cancel(stop)
+            let _ = shutdown(peer, 1)
+            spe_drain_peer_until_done(w, peer, stream_done)
+            let _ = cli_err.send("blocked client write prevented frame 2 capture from starting")
+          }
+        }
+      })
+      let link = host_connects::SocketStream::{ fd, reactor, stream: host_runtime::Stream::new(fd), stop, received: "", eof: false }
+      res = host_connects::screen_stream_loop(w, link, views, Some(view), pipe, first, 15, words, fps=15)
+      stream_done.store(1)
+    })
+    spe_close_pair(w, reactor, fd, peer)
+    if let Ok(Some(e)) = cli_err.try_recv() {
+      if e != "" { return Err(e) }
+    }
+    res?
+  }
+  Ok(())
+}

@@ -1,0 +1,604 @@
+// Top-level production parity tests for Feature-2 Pillar 1 (Auth, Accounts & Failover):
+// - station/test/api-key-priority.test.ts:95-409 (402 strike debounce, note_turn_succeeded reset, 15m cooldown, overage credits priority/spent/notice ordering & restart persistence)
+// - station/test/codex-model-failover.test.ts:131-230 (switch_unsupported_plan, accountKey negative cache, stale vs converged check, unlisted custom model, pinned fail-fast, 10m TTL, failure_notice_coded)
+// - station/test/fb39-warm-auth-concurrency.test.ts (auth_failure_plan short-circuit on dead/pinned, unpinned healthy fallback, passive turn guard)
+// - station/test/multi-account.test.ts (subset non-leakage & cross-runtime spend)
+// - station/test/fb68-account-restricted.test.ts:251-345 (restricted blocked quota exclusion, immediate auth failover)
+// - station/test/multi-account.test.ts:29-43,97-221 (spend_profile_plan subset non-leakage, cross-runtime fallback, session_goes_on_with, session_refills_at)
+
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_ops"
+import "station_sessions"
+import "station_store"
+import "station_sys"
+
+fn fo_temp(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/fo-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir temp")
+  debug_assert(
+    station_sys::write_file_atomic(dir + "/mesh/cloud.json", "{\"workspace\":\"ws1\",\"station\":\"st1\"}".to_bytes(), 384),
+    "write cloud.json",
+  )
+  dir
+}
+
+fn fo_seed_session(db : sql_db::Db, key : String, rt : String, prof : String, pinned : Int, profiles_sql : String, model : String) -> Unit {
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,profile_pinned,profiles,model,workspace,token,created_at,last_active_at,ws) " +
+      "VALUES('" + key + "','ember','" + key + "','" + rt + "','" + prof + "'," + pinned.to_string() + "," + profiles_sql + ",'" + model + "','/w','tok-" + key + "',1,1,'ws1');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES((SELECT COALESCE(MAX(id),0)+1 FROM threads),'chat','CHAT','" + key + "','" + key + "',1);",
+    ).is_ok(),
+    "seed session " + key,
+  )
+}
+
+fn fo_set_status(db : sql_db::Db, prof : String, check_json : String, quota_json : String) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT OR REPLACE INTO profile_status(profile,check_json,checked_at,quota_json,quota_at) VALUES(?1,?2,1,?3,1)",
+      [base_codec::json_str(prof), base_codec::json_str(check_json), base_codec::json_str(quota_json)],
+    ).is_ok(),
+    "seed profile_status " + prof,
+  )
+}
+
+fn fo_notices(db : sql_db::Db, key : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let rows = match db.all(
+    "SELECT e.text, e.notice FROM entries e JOIN threads t ON t.id = e.thread WHERE t.home = ?1 ORDER BY e.n ASC",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("query notices: " + e.message)
+  }
+  for r in rows {
+    out.push((text_column(r, "text"), text_column(r, "notice")))
+  }
+  out
+}
+
+test "parity(api-key-priority): spend_profile_plan 402 strike debounce, note_turn_succeeded reset, failover, and 15m cooldown expiry" {
+  let dir = fo_temp("akp-402")
+  let mut now = 1000000L
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"or\",\"name\":\"OpenRouter\",\"runtime\":\"claude\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"openrouter\",\"key\":\"sk-or\"},\"home\":\"homes/or\",\"models\":[\"claude-sonnet-4\"],\"priority\":0}," +
+  "{\"id\":\"ant\",\"name\":\"Anthropic API\",\"runtime\":\"claude\",\"access\":{\"kind\":\"anthropic-api\",\"key\":\"sk-ant\"},\"home\":\"homes/ant\",\"models\":[\"claude-sonnet-4\"],\"priority\":1}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config")
+  let ok_chk = "{\"state\":\"ok\",\"checkedAt\":100}"
+  let unsup_q = "{\"state\":\"unsupported\",\"windows\":[],\"checkedAt\":100}"
+  fo_set_status(db, "or", ok_chk, unsup_q)
+  fo_set_status(db, "ant", ok_chk, unsup_q)
+  fo_seed_session(db, "s-402", "claude", "or", 0, "NULL", "claude-sonnet-4")
+
+  let err402 = "HTTP 402: This request requires more credits, or fewer max_tokens"
+
+  // Strike 1: 15s grace retry, stays on `or`, not spent.
+  debug_assert(spend_profile_plan(None, db, owner, "s-402", "or", err402, now) is CreditGraceRetry(15), "strike 1 -> 15s")
+  debug_assert(!owner.failover.is_spent("or", None, now), "or not spent on strike 1")
+
+  // Burst within 10s debounce window: stays at strike 1 (15s).
+  now += 3000L
+  debug_assert(spend_profile_plan(None, db, owner, "s-402", "or", err402, now) is CreditGraceRetry(15), "burst within 10s -> 15s")
+
+  // Strike 2 (>= 10s later): 30s grace retry, still not spent.
+  now += 15000L
+  debug_assert(spend_profile_plan(None, db, owner, "s-402", "or", err402, now) is CreditGraceRetry(30), "strike 2 -> 30s")
+  debug_assert(!owner.failover.is_spent("or", None, now), "or not spent on strike 2")
+
+  // Successful turn resets strike counter back to strike 1 (15s).
+  owner.failover.note_turn_succeeded("or")
+  now += 15000L
+  debug_assert(spend_profile_plan(None, db, owner, "s-402", "or", err402, now) is CreditGraceRetry(15), "reset -> 15s")
+
+  // Persistent exhaustion: strike 2 -> strike 3 -> failover to priority 1 (`ant`) and mark `or` spent.
+  now += 15000L
+  debug_assert(spend_profile_plan(None, db, owner, "s-402", "or", err402, now) is CreditGraceRetry(30), "strike 2 again -> 30s")
+  now += 30000L
+  match spend_profile_plan(None, db, owner, "s-402", "or", err402, now) {
+    Switched(from_l, to_l, rt, next_id) => {
+      debug_assert(from_l == "OpenRouter" && to_l == "Anthropic API" && rt == "claude" && next_id == "ant", "failover to ant")
+    }
+    _ => panic("expected Switched on 3rd strike")
+  }
+  debug_assert(owner.failover.is_spent("or", None, now), "or is in temporary cooldown")
+
+  // After 15m cooldown expires, `or` becomes usable and preferred again via `select_profile_at`.
+  now += 15L * 60000L + 1000L
+  debug_assert(!owner.failover.is_spent("or", None, now), "cooldown expired")
+  match select_profile_at(None, db, owner, "claude", Some("claude-sonnet-4"), Some("ws1"), [], [], true, now) {
+    Ok(p) => debug_assert(p.id == "or", "recovered priority 0 preferred again, got " + p.id)
+    Err(e) => panic("select_profile_at failed: " + e)
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(api-key-priority): overage subscription stays usable ahead of API key, stays spent on rate_limit, and posts overage notice once after switch across restarts" {
+  let dir = fo_temp("akp-overage")
+  let mut now = 1700000000000L
+  let db_path = dir + "/stillfail.db"
+  let store1 = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db1 = store1.db
+  let owner1 = wt_test_owner(dir)
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"cx-inc\",\"name\":\"inc@example.com\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cx-inc\",\"models\":[\"gpt-6.2-astra\"]}," +
+  "{\"id\":\"cx-over\",\"name\":\"over@example.com\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cx-over\",\"models\":[\"gpt-6.2-astra\"]}," +
+  "{\"id\":\"or-cx\",\"name\":\"OpenRouter\",\"runtime\":\"codex\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"openrouter\",\"key\":\"sk-or\"},\"home\":\"homes/or\",\"models\":[\"gpt-6.2-astra\"],\"priority\":0}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config")
+  let ok_chk = "{\"state\":\"ok\",\"checkedAt\":1000}"
+  let resets_at = now + 5L * 24L * 3600000L
+  let inc_q = "{\"state\":\"ok\",\"windows\":[{\"label\":\"weekly\",\"usedPercent\":20,\"resetsAt\":" + resets_at.to_string() + ",\"minutes\":10080}],\"checkedAt\":" + now.to_string() + "}"
+  let over_q = "{\"state\":\"ok\",\"windows\":[{\"label\":\"weekly\",\"usedPercent\":100,\"resetsAt\":" + resets_at.to_string() + ",\"minutes\":10080}],\"credits\":{\"hasCredits\":true,\"unlimited\":false,\"balance\":\"60822.8163200000\"},\"checkedAt\":" + now.to_string() + "}"
+  let api_q = "{\"state\":\"unsupported\",\"windows\":[],\"checkedAt\":" + now.to_string() + "}"
+  fo_set_status(db1, "cx-inc", ok_chk, inc_q)
+  fo_set_status(db1, "cx-over", ok_chk, over_q)
+  fo_set_status(db1, "or-cx", ok_chk, api_q)
+  fo_seed_session(db1, "s-over", "codex", "cx-inc", 0, "NULL", "gpt-6.2-astra")
+
+  // 1) Included subscription beats overage subscription.
+  match select_profile_at(None, db1, owner1, "codex", Some("gpt-6.2-astra"), Some("ws1"), [], [], true, now) {
+    Ok(p) => debug_assert(p.id == "cx-inc", "included beats overage, got " + p.id)
+    Err(e) => panic(e)
+  }
+
+  // 2) When cx-inc hits rate_limit, spend switches to cx-over (beating API key) and posts switch notice STRICTLY BEFORE overage notice.
+  now += 5000L
+  let inc_100 = "{\"state\":\"ok\",\"windows\":[{\"label\":\"weekly\",\"usedPercent\":100,\"resetsAt\":" + resets_at.to_string() + ",\"minutes\":10080}],\"checkedAt\":" + now.to_string() + "}"
+  fo_set_status(db1, "cx-inc", ok_chk, inc_100)
+  match spend_profile_plan(None, db1, owner1, "s-over", "cx-inc", "usage limit reached", now) {
+    Switched(_, _, _, next_id) => debug_assert(next_id == "cx-over", "switched to cx-over, got " + next_id)
+    _ => panic("expected Switched to cx-over")
+  }
+  let notices1 = fo_notices(db1, "s-over")
+  debug_assert(notices1.length() == 2, "expected 2 notices (switch + overage), got " + notices1.length().to_string())
+  debug_assert(notices1[0].1.contains("station.notice.runAccountChanged"), "first notice is runAccountChanged: " + notices1[0].1)
+  debug_assert(notices1[1].1.contains("station.notice.overageCredits") && notices1[1].1.contains("60,822.81"), "second notice is overageCredits with 60,822.81: " + notices1[1].1)
+
+  // 3) Restart (new TurnOwner over same SQLite DB): calling maybe_post_overage_notice again does NOT duplicate!
+  store1.close()
+  let store2 = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db2 = store2.db
+  let owner2 = wt_test_owner(dir)
+  now += 5000L
+  let h_over = candidate_health_at(db2, "cx-over", Some(owner2), now)
+  debug_assert(!maybe_post_overage_notice(None, db2, owner2, "s-over", "cx-over", "over@example.com", h_over.quota, now), "deduped across restart")
+  debug_assert(fo_notices(db2, "s-over").length() == 2, "still 2 notices after restart")
+
+  // 4) If cx-over itself fails with rate_limit, newer 100%+credits quota refresh does NOT clear spent; reset_allowance DOES!
+  let _ = spend_profile_plan(None, db2, owner2, "s-over", "cx-over", "usage limit reached", now)
+  now += 5000L
+  let over_q2 = "{\"state\":\"ok\",\"windows\":[{\"label\":\"weekly\",\"usedPercent\":100,\"resetsAt\":" + resets_at.to_string() + ",\"minutes\":10080}],\"credits\":{\"hasCredits\":true,\"unlimited\":false,\"balance\":\"60750.00\"},\"checkedAt\":" + now.to_string() + "}"
+  fo_set_status(db2, "cx-over", ok_chk, over_q2)
+  debug_assert(candidate_health_at(db2, "cx-over", Some(owner2), now).spent, "100%+credits refresh does not prematurely clear spent")
+  match select_profile_at(None, db2, owner2, "codex", Some("gpt-6.2-astra"), Some("ws1"), [], [], true, now) {
+    Ok(p) => debug_assert(p.id == "or-cx", "falls back to API key while cx-over spent, got " + p.id)
+    Err(e) => panic(e)
+  }
+
+  // 5) reset_allowance clears spent and overage notice epoch; crossing 100% mid-turn via on_quota_updated_at re-posts fresh notice!
+  owner2.failover.reset_allowance(db2, "cx-over")
+  debug_assert(!candidate_health_at(db2, "cx-over", Some(owner2), now).spent, "reset_allowance clears spent")
+  let new_resets = now + 7L * 24L * 3600000L
+  let over_q_fresh = "{\"state\":\"ok\",\"windows\":[{\"label\":\"weekly\",\"usedPercent\":100,\"resetsAt\":" + new_resets.to_string() + ",\"minutes\":10080}],\"credits\":{\"hasCredits\":true,\"unlimited\":false,\"balance\":\"59100.5000\"},\"checkedAt\":" + now.to_string() + "}"
+  fo_set_status(db2, "cx-over", ok_chk, over_q_fresh)
+  let box_res : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let dummy_box = match box_res { Ok(b) => b; Err(e) => panic(e) }
+  owner2.active.set("s-over", Running::{ progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cx-over", prompt: "", steerable: false, input: dummy_box, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0, stop: host_runtime::CancelToken::new(), turn: "t5", thread_id: 1L, trigger_ts: "", opening: false})
+  on_quota_updated_at(None, db2, owner2, "cx-over", now)
+  let notices2 = fo_notices(db2, "s-over")
+  debug_assert(notices2.length() == 4, "re-posted overage notice after reset + mid-turn cross, got " + notices2.length().to_string())
+  debug_assert(notices2[3].1.contains("59,100.5"), "fresh overage notice has 59,100.5: " + notices2[3].1)
+
+  store2.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(codex-model-failover): switch_unsupported_plan negative cache by accountKey, stale vs converged check, custom model, pinned fail-fast, 10m TTL, and failure_notice_coded" {
+  let dir = fo_temp("cmf")
+  let mut now = 1700000000000L
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let refreshed : Array[String] = []
+  owner.failover.on_refresh_models = Some(fn(id : String) -> Unit { refreshed.push(id) })
+
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"p-a1\",\"name\":\"Account A (1)\",\"runtime\":\"codex\",\"home\":\"homes/a1\",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"]}," +
+  "{\"id\":\"p-a2\",\"name\":\"Account A (2)\",\"runtime\":\"codex\",\"home\":\"homes/a2\",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"]}," +
+  "{\"id\":\"p-free\",\"name\":\"Free Filtered\",\"runtime\":\"codex\",\"home\":\"homes/free\",\"models\":[\"gpt-5.4\"]}," +
+  "{\"id\":\"p-pro\",\"name\":\"Pro Account\",\"runtime\":\"codex\",\"home\":\"homes/pro\",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"]}," +
+  "{\"id\":\"p-agy1\",\"name\":\"Agy 1\",\"runtime\":\"agy\",\"home\":\"homes/agy1\",\"models\":[\"gemini-4-neon\"]}," +
+  "{\"id\":\"p-agy2\",\"name\":\"Agy 2\",\"runtime\":\"agy\",\"home\":\"homes/agy2\",\"models\":[\"gemini-4-neon\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config")
+  let q_ok = "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":10}],\"checkedAt\":100}"
+  fo_set_status(db, "p-a1", "{\"state\":\"ok\",\"account\":\"acct-shared-a\",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"],\"checkedAt\":100}", q_ok)
+  fo_set_status(db, "p-a2", "{\"state\":\"ok\",\"account\":\"acct-shared-a\",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"],\"checkedAt\":100}", q_ok)
+  fo_set_status(db, "p-free", "{\"state\":\"ok\",\"account\":\"acct-free\",\"models\":[\"gpt-5.4\"],\"checkedAt\":100}", q_ok)
+  fo_set_status(db, "p-pro", "{\"state\":\"ok\",\"account\":\"acct-pro\",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"],\"checkedAt\":100}", q_ok)
+  fo_seed_session(db, "s-cmf", "codex", "p-a1", 0, "NULL", "gpt-6.2-astra")
+
+  // 1) Hop from p-a1 skips p-a2 (shared accountKey) and p-free (missing model), switches directly to p-pro, and triggers refresh!
+  match switch_unsupported_plan(None, db, owner, "s-cmf", "p-a1", [], now) {
+    Some((from_l, to_l)) => debug_assert(from_l == "Account A (1)" && to_l == "Pro Account", "expected A(1)->Pro, got " + from_l + "->" + to_l)
+    None => panic("expected switch to Pro Account")
+  }
+  debug_assert(refreshed.length() == 1 && refreshed[0] == "p-a1", "triggered async refresh for p-a1")
+
+  // 2) Negative cache stays active if newer check STILL lists gpt-6.2-astra, clears once newer check drops it.
+  now += 2000L
+  let stale_chk = Some(station_drivers::ProfileCheck::{ state: "ok", detail: "", models: ["gpt-6.2-astra", "gpt-5.4"], checked_at: now })
+  debug_assert(owner.failover.is_model_unsupported("acct-shared-a", "gpt-6.2-astra", stale_chk, now), "stale newer check keeps negative cache")
+  debug_assert(!owner.failover.is_model_unsupported("acct-shared-a", "gpt-5.4", stale_chk, now), "other model unaffected")
+  now += 5000L
+  let converged_chk = Some(station_drivers::ProfileCheck::{ state: "ok", detail: "", models: ["gpt-5.4"], checked_at: now })
+  debug_assert(!owner.failover.is_model_unsupported("acct-shared-a", "gpt-6.2-astra", converged_chk, now), "converged check clears negative cache")
+
+  // 3) Pinned profile fails fast, still refreshes and sets negative cache, expires fail-open after MODEL_UNSUPPORTED_FOR_MS.
+  fo_seed_session(db, "s-pin", "codex", "p-pro", 1, "NULL", "gpt-6.2-astra")
+  debug_assert(switch_unsupported_plan(None, db, owner, "s-pin", "p-pro", [], now).is_none(), "pinned fails fast")
+  debug_assert(refreshed.length() == 2 && refreshed[1] == "p-pro", "pinned still triggers refresh")
+  debug_assert(owner.failover.is_model_unsupported("acct-pro", "gpt-6.2-astra", None, now), "pinned recorded negative cache")
+  now += MODEL_UNSUPPORTED_FOR_MS + 1L
+  debug_assert(!owner.failover.is_model_unsupported("acct-pro", "gpt-6.2-astra", None, now), "10m TTL expires fail-open")
+
+  // 4) Unlisted custom model still fails over (strict=false when no profile lists it).
+  fo_seed_session(db, "s-custom", "codex", "p-free", 0, "NULL", "gpt-custom-preview")
+  debug_assert(switch_unsupported_plan(None, db, owner, "s-custom", "p-free", [], now).is_some(), "unlisted custom model fails over")
+
+  // 5) failure_notice_coded formats model_unsupported as station.notice.modelWhy (never auth expired).
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::product_of("") }
+  let msg = "The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account."
+  let (notice, code) = failure_notice_coded(words, "model_unsupported", msg)
+  debug_assert(notice.contains(msg) && !notice.contains("登录"), "model_unsupported notice preserves provider msg without auth expired: " + notice)
+  debug_assert(field(code, "key") == "station.notice.modelWhy" && prop(code, "failed") is Bool(true), "noticeCode key == station.notice.modelWhy")
+  debug_assert(station_ops::valid_code(code), "noticeCode valid")
+  let (auth_notice, auth_code) = failure_notice_coded(words, "auth", "token expired")
+  debug_assert(auth_notice.contains("登录"), "auth notice uses catalog words: " + auth_notice)
+  debug_assert(field(auth_code, "key") == "station.notice.auth" && prop(auth_code, "failed") is Bool(true), "noticeCode key == station.notice.auth")
+  debug_assert(station_ops::valid_code(auth_code), "auth noticeCode valid")
+
+  // 6) FB-121: bare "model_unsupported" (e.g. agy catalog omission) formats as cannotStartWhy + station.failure.modelUnsupported,
+  //    and switch_unsupported_plan fails fast when remaining accounts already have live check.models omitting the model.
+  let (unsup_text, unsup_entry) = failed_turn_notice_payload("model_unsupported", words=Some(words))
+  let unsup_raw = match unsup_entry.notice { Some(s) => s; None => panic("expected notice code") }
+  let unsup_code = match base_codec::json_parse(unsup_raw) { Ok(v) => v; Err(_) => panic("bad notice json: " + unsup_raw) }
+  debug_assert(unsup_text.contains("当前账号均不支持该模型"), "zh actionable modelUnsupported notice: " + unsup_text)
+  debug_assert(field(unsup_code, "key") == "station.notice.cannotStartWhy", "cannotStartWhy key")
+  debug_assert(field(prop(prop(unsup_code, "args"), "why"), "key") == "station.failure.modelUnsupported", "nested modelUnsupported key")
+  debug_assert(station_ops::valid_code(unsup_code), "modelUnsupported noticeCode valid")
+  // Seed live check.models on p-agy1 & p-agy2 omitting "gemini-4-argon" -> switch_unsupported_plan must fail fast (None).
+  fo_set_status(db, "p-agy1", "{\"state\":\"ok\",\"account\":\"acct-agy1\",\"models\":[\"gemini-4-neon\"],\"checkedAt\":" + now.to_string() + "}", q_ok)
+  fo_set_status(db, "p-agy2", "{\"state\":\"ok\",\"account\":\"acct-agy2\",\"models\":[\"gemini-4-neon\"],\"checkedAt\":" + now.to_string() + "}", q_ok)
+  fo_seed_session(db, "s-known-missing", "agy", "p-agy1", 0, "NULL", "gemini-4-argon")
+  debug_assert(
+    switch_unsupported_plan(None, db, owner, "s-known-missing", "p-agy1", [], now).is_none(),
+    "switch_unsupported_plan fails fast when agy candidate live check.models omits model",
+  )
+
+  // 7) D157: non-strict select_profile_with_config, pre-turn failover, session_refills_at_with_config, asked_model,
+  //    strict/across selection, and usable_profiles all share one live check.models catalog for agy profiles.
+  let vx_cfg = "{\"profiles\":[" +
+  "{\"id\":\"p-cc\",\"name\":\"Claude\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc\",\"models\":[\"claude-opus-5-5\"]}," +
+  "{\"id\":\"p-agy-sub\",\"name\":\"Agy Sub\",\"runtime\":\"agy\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/agy-sub\",\"models\":[\"claude-opus-5-5\",\"gemini-4-neon\"]}," +
+  "{\"id\":\"p-vx\",\"name\":\"Google Vertex AI\",\"runtime\":\"agy\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"google-vertex\",\"key\":\"{}\"},\"home\":\"homes/vx\",\"model\":\"claude-opus-5-5\",\"models\":[\"claude-opus-5-5\",\"gemini-4-neon\"]}," +
+  "{\"id\":\"p-vx-tier\",\"name\":\"Google Vertex Tier\",\"runtime\":\"agy\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"google-vertex\",\"key\":\"{}\"},\"home\":\"homes/vx-tier\",\"model\":\"gemini-4-neon-high\",\"models\":[\"claude-opus-5-5\",\"gemini-4-neon-high\"]}" +
+  "]}"
+  let vx_cfg_j = match base_codec::json_parse(vx_cfg) { Ok(v) => v; Err(e) => panic(e) }
+  let reset_at = now + 3600000L
+  let q_spent = "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":100,\"resetsAt\":" + reset_at.to_string() + "}],\"checkedAt\":" + now.to_string() + "}"
+  fo_set_status(db, "p-cc", "{\"state\":\"ok\",\"account\":\"acct-cc\",\"models\":[\"claude-opus-5-5\"],\"checkedAt\":" + now.to_string() + "}", q_spent)
+  fo_set_status(db, "p-agy-sub", "{\"state\":\"ok\",\"account\":\"acct-agy-sub\",\"models\":[\"claude-opus-5-5\",\"gemini-4-neon\"],\"checkedAt\":" + now.to_string() + "}", q_spent)
+  fo_set_status(db, "p-vx", "{\"state\":\"ok\",\"account\":\"acct-vx\",\"models\":[\"gemini-4-neon\",\"gemini-4-hydrogen\"],\"checkedAt\":" + now.to_string() + "}", "")
+  fo_set_status(db, "p-vx-tier", "{\"state\":\"ok\",\"account\":\"acct-vx-tier\",\"models\":[\"gemini-4-neon\"],\"checkedAt\":" + now.to_string() + "}", "")
+  debug_assert(
+    select_profile_with_config(None, db, owner, vx_cfg_j, None, now, "agy", Some("claude-opus-5-5"), None, [], [], false).is_err(),
+    "non-strict select_profile_with_config must skip agy Vertex AI whose ok check.models omits claude-opus-5-5",
+  )
+  debug_assert(
+    profile_needs_preturn_failover_with_config(db, owner, vx_cfg_j, now, "agy", "p-vx", Some("claude-opus-5-5")),
+    "pre-turn failover must detect agy profile whose live check.models omits the session model",
+  )
+  let refills = session_refills_at_with_config(
+    db,
+    vx_cfg_j,
+    Map::new(),
+    "p-cc",
+    "claude",
+    Some("claude-opus-5-5"),
+    now,
+    now,
+    fn(_ : String, _ : String) -> Bool { false },
+    owner=Some(owner),
+  )
+  debug_assert(
+    refills == reset_at,
+    "session_refills_at_with_config must wait for Claude reset rather than treating model-omitting Vertex AI as runnable now, got " + refills.to_string(),
+  )
+
+  // 8) D157 R2 P1: empty session model on p-vx (stale default claude-opus-5-5) clears RunnerInput.model via
+  //    asked_model_with_config and select_profile_with_config, while preserving valid thinking-tier default gemini-4-neon-high.
+  match select_profile_with_config(None, db, owner, vx_cfg_j, None, now, "agy", None, None, ["p-vx"], [], false) {
+    Ok(p) => debug_assert(p.id == "p-vx" && p.model.is_none(), "selected p-vx with empty session model clears stale default")
+    Err(e) => panic("expected p-vx selectable with empty session model: " + e)
+  }
+  let empty_vx_row : Map[String, base_codec::Json] = Map::new()
+  empty_vx_row.set("runtime", base_codec::json_str("agy"))
+  empty_vx_row.set("profile", base_codec::json_str("p-vx"))
+  empty_vx_row.set("model", base_codec::json_str(""))
+  debug_assert(
+    asked_model_with_config(vx_cfg_j, db, owner.data, empty_vx_row) == "",
+    "asked_model_with_config must not feed stale claude-opus-5-5 default into RunnerInput.model",
+  )
+  let empty_tier_row : Map[String, base_codec::Json] = Map::new()
+  empty_tier_row.set("runtime", base_codec::json_str("agy"))
+  empty_tier_row.set("profile", base_codec::json_str("p-vx-tier"))
+  empty_tier_row.set("model", base_codec::json_str(""))
+  debug_assert(
+    asked_model_with_config(vx_cfg_j, db, owner.data, empty_tier_row) == "gemini-4-neon-high",
+    "asked_model_with_config must preserve valid thinking-tier default gemini-4-neon-high when check.models folds to gemini-4-neon",
+  )
+
+  // 9) D157 R2 P2: a model present ONLY in live check.models (gemini-4-hydrogen, absent from config.json) is
+  //    consistently advertised by usable_profiles and accepted by strict select, across-runtime select, and refillsAt.
+  let usable = usable_profiles(db, owner, vx_cfg_j, Map::new(), Map::new(), now)
+  let mut vx_summary_has_h = false
+  let mut vx_summary_has_claude = false
+  for u in usable {
+    if u.prof.id == "p-vx" {
+      match u.models {
+        Some(ms) => {
+          vx_summary_has_h = ms.contains("gemini-4-hydrogen")
+          vx_summary_has_claude = ms.contains("claude-opus-5-5")
+        }
+        None => ()
+      }
+    }
+  }
+  debug_assert(vx_summary_has_h && !vx_summary_has_claude, "usable_profiles must advertise check-only gemini-4-hydrogen and omit stale claude-opus-5-5")
+  match select_profile_with_config(None, db, owner, vx_cfg_j, None, now, "agy", Some("gemini-4-hydrogen"), None, [], [], true) {
+    Ok(p) => debug_assert(p.id == "p-vx", "strict select_profile_with_config must pick p-vx for check-only gemini-4-hydrogen, got " + p.id)
+    Err(e) => panic("expected strict select_profile_with_config to accept check-only gemini-4-hydrogen: " + e)
+  }
+  match select_profile_across_with_config(None, db, owner, vx_cfg_j, None, now, "claude", Some("gemini-4-hydrogen"), None, [], [], true) {
+    Ok((rt, p)) => debug_assert(rt == "agy" && p.id == "p-vx", "select_profile_across_with_config must pick agy/p-vx for check-only gemini-4-hydrogen")
+    Err(e) => panic("expected select_profile_across_with_config to accept check-only gemini-4-hydrogen: " + e)
+  }
+  let refills_h = session_refills_at_with_config(
+    db,
+    vx_cfg_j,
+    Map::new(),
+    "p-cc",
+    "claude",
+    Some("gemini-4-hydrogen"),
+    now,
+    now,
+    fn(_ : String, _ : String) -> Bool { false },
+    owner=Some(owner),
+  )
+  debug_assert(
+    refills_h == now,
+    "session_refills_at_with_config must treat check-only gemini-4-hydrogen on p-vx as runnable now, got " + refills_h.to_string(),
+  )
+
+  // 10) D157 R3/R4 P1: Vertex profile with no config model/models whose sole live-offered model is in disabledModels
+  //     must be refused for empty-model sessions by strict select, non-strict select, usable_profiles, pre-turn
+  //     failover (switches when healthy replacement exists), and launch refusal (blocks runner when no replacement).
+  let dis_cfg = "{\"profiles\":[" +
+  "{\"id\":\"p-vx-dis\",\"name\":\"Vertex All Disabled\",\"runtime\":\"agy\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"google-vertex\",\"key\":\"{}\"},\"home\":\"homes/vx-dis\",\"disabledModels\":[\"gemini-4-neon\"]}" +
+  "]}"
+  let dis_cfg_j = match base_codec::json_parse(dis_cfg) { Ok(v) => v; Err(e) => panic(e) }
+  fo_set_status(db, "p-vx-dis", "{\"state\":\"ok\",\"account\":\"acct-vx-dis\",\"models\":[\"gemini-4-neon\"],\"checkedAt\":" + now.to_string() + "}", "")
+  debug_assert(
+    select_profile_with_config(None, db, owner, dis_cfg_j, None, now, "agy", None, None, [], [], true).is_err(),
+    "strict select_profile_with_config must refuse agy profile whose only live model is disabled",
+  )
+  debug_assert(
+    select_profile_with_config(None, db, owner, dis_cfg_j, None, now, "agy", None, None, [], [], false).is_err(),
+    "non-strict select_profile_with_config must refuse agy profile whose only live model is disabled",
+  )
+  debug_assert(
+    usable_profiles(db, owner, dis_cfg_j, Map::new(), Map::new(), now).length() == 0,
+    "usable_profiles must omit agy profile whose only live model is disabled",
+  )
+  debug_assert(
+    profile_needs_preturn_failover_with_config(db, owner, dis_cfg_j, now, "agy", "p-vx-dis", None),
+    "pre-turn failover must trigger when existing empty-model session sits on agy profile with all live models disabled",
+  )
+  // 10a) With a healthy replacement agy profile, maybe_failover_before_turn_with_config switches away from p-vx-dis.
+  let dis_swap_cfg = "{\"profiles\":[" +
+  "{\"id\":\"p-vx-dis\",\"name\":\"Vertex All Disabled\",\"runtime\":\"agy\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"google-vertex\",\"key\":\"{}\"},\"home\":\"homes/vx-dis\",\"disabledModels\":[\"gemini-4-neon\"]}," +
+  "{\"id\":\"p-agy-ok\",\"name\":\"Agy Healthy\",\"runtime\":\"agy\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/agy-ok\"}" +
+  "]}"
+  let dis_swap_cfg_j = match base_codec::json_parse(dis_swap_cfg) { Ok(v) => v; Err(e) => panic(e) }
+  fo_set_status(db, "p-agy-ok", "{\"state\":\"ok\",\"account\":\"acct-agy-ok\",\"models\":[\"gemini-4-neon\"],\"checkedAt\":" + now.to_string() + "}", q_ok)
+  fo_seed_session(db, "s-vx-dis-swap", "agy", "p-vx-dis", 0, "NULL", "")
+  let swap_row : Map[String, base_codec::Json] = Map::new()
+  swap_row.set("key", base_codec::json_str("s-vx-dis-swap"))
+  swap_row.set("runtime", base_codec::json_str("agy"))
+  swap_row.set("profile", base_codec::json_str("p-vx-dis"))
+  swap_row.set("model", base_codec::json_str(""))
+  let (swap_rt, swap_prof) = maybe_failover_before_turn_with_config(None, db, owner, dis_swap_cfg_j, None, now, swap_row, "s-vx-dis-swap", "agy", "p-vx-dis", false)
+  debug_assert(
+    swap_rt == "agy" && swap_prof == "p-agy-ok",
+    "maybe_failover_before_turn_with_config must switch empty-model session off all-disabled Vertex to p-agy-ok, got " + swap_rt + "/" + swap_prof,
+  )
+  // 10b) Without any replacement, maybe_failover_before_turn_with_config keeps p-vx-dis and plan() blocks runner startup
+  //      with an actionable refusal via agy_live_catalog_launch_refusal.
+  let no_swap_row : Map[String, base_codec::Json] = Map::new()
+  no_swap_row.set("key", base_codec::json_str("s-vx-dis-only"))
+  no_swap_row.set("runtime", base_codec::json_str("agy"))
+  no_swap_row.set("profile", base_codec::json_str("p-vx-dis"))
+  no_swap_row.set("model", base_codec::json_str(""))
+  let (stay_rt, stay_prof) = maybe_failover_before_turn_with_config(None, db, owner, dis_cfg_j, None, now, no_swap_row, "s-vx-dis-only", "agy", "p-vx-dis", false)
+  debug_assert(stay_rt == "agy" && stay_prof == "p-vx-dis", "without replacement returns original profile")
+  let dis_prof_raw = match parse_profile_config(dis_cfg_j, owner.data, "p-vx-dis", "agy") { Ok(p) => p; Err(e) => panic(e) }
+  match agy_live_catalog_launch_refusal(dis_prof_raw, "agy", candidate_health(db, "p-vx-dis").check, None, false) {
+    Some(why) => debug_assert(why.contains("has all models disabled") && why.contains("enable a model"), "actionable launch refusal: " + why)
+    None => panic("expected agy_live_catalog_launch_refusal to block runner startup when all live models are disabled")
+  }
+  // 10c) D157 R5 P2: unpinned existing session explicitly asking for claude-opus-5-5 on Vertex (check.models lists
+  //      only Gemini) with no healthy replacement is blocked before runner spawn with the model name, while Gemini
+  //      is still allowed to launch and pinned sessions keep the explicit escape hatch.
+  let vx_prof_raw = match parse_profile_config(vx_cfg_j, owner.data, "p-vx", "agy") { Ok(p) => p; Err(e) => panic(e) }
+  let vx_chk = candidate_health(db, "p-vx").check
+  match agy_live_catalog_launch_refusal(vx_prof_raw, "agy", vx_chk, Some("claude-opus-5-5"), false) {
+    Some(why) => debug_assert(why.contains("claude-opus-5-5"), "missing-model refusal names model: " + why)
+    None => panic("expected unpinned missing-model launch on Vertex to be refused before runner spawn")
+  }
+  debug_assert(
+    agy_live_catalog_launch_refusal(vx_prof_raw, "agy", vx_chk, Some("gemini-4-neon"), false).is_none(),
+    "available Gemini model on Vertex must still be allowed to launch",
+  )
+  debug_assert(
+    agy_live_catalog_launch_refusal(vx_prof_raw, "agy", vx_chk, Some("claude-opus-5-5"), true).is_none(),
+    "pinned Vertex session preserves explicit escape hatch (matches Node accounts.ts:661-670)",
+  )
+
+  // 11) D157 R3 P2: mixed runtime profile (pi + agy) where model only exists in live agy catalog and agy is disabled
+  //     must NOT count pi as runnable in session_refills_at_with_config.
+  let mix_cfg = "{\"disabledRuntimes\":[\"agy\"],\"profiles\":[" +
+  "{\"id\":\"p-cc\",\"name\":\"Claude\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc\",\"models\":[\"claude-opus-5-5\"]}," +
+  "{\"id\":\"p-mix\",\"name\":\"Mixed\",\"runtimes\":[\"pi\",\"agy\"],\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/mix\",\"models\":[\"gemini-4-neon\"]}" +
+  "]}"
+  let mix_cfg_j = match base_codec::json_parse(mix_cfg) { Ok(v) => v; Err(e) => panic(e) }
+  fo_set_status(db, "p-mix", "{\"state\":\"ok\",\"account\":\"acct-mix\",\"models\":[\"gemini-4-neon\",\"gemini-4-hydrogen\"],\"checkedAt\":" + now.to_string() + "}", "")
+  let refills_mix = session_refills_at_with_config(
+    db,
+    mix_cfg_j,
+    Map::new(),
+    "p-cc",
+    "claude",
+    Some("gemini-4-hydrogen"),
+    now,
+    now,
+    fn(_ : String, _ : String) -> Bool { false },
+    owner=Some(owner),
+  )
+  debug_assert(
+    refills_mix == reset_at,
+    "session_refills_at_with_config must not treat ineligible pi runtime on mixed profile as runnable now, got " + refills_mix.to_string(),
+  )
+
+  // 12) D157 R3 P2: open-catalog non-agy profile (Codex gateway) keeps baseline prof.model fallback under strict select
+  //     even when check.models lists other models.
+  let cx_cfg = "{\"profiles\":[" +
+  "{\"id\":\"p-cx-gw\",\"name\":\"Codex GW\",\"runtime\":\"codex\",\"access\":{\"kind\":\"openai-api\",\"key\":\"sk-test\"},\"home\":\"homes/cx-gw\",\"model\":\"my-custom-codex\",\"models\":[\"my-custom-codex\"]}" +
+  "]}"
+  let cx_cfg_j = match base_codec::json_parse(cx_cfg) { Ok(v) => v; Err(e) => panic(e) }
+  fo_set_status(db, "p-cx-gw", "{\"state\":\"ok\",\"account\":\"acct-cx-gw\",\"models\":[\"gpt-6.2-astra\"],\"checkedAt\":" + now.to_string() + "}", "")
+  match select_profile_with_config(None, db, owner, cx_cfg_j, None, now, "codex", Some("my-custom-codex"), None, [], [], true) {
+    Ok(p) => debug_assert(p.id == "p-cx-gw", "open-catalog Codex gateway keeps custom default model under strict select")
+    Err(e) => panic("expected open-catalog Codex gateway custom default model to pass strict select: " + e)
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(fb39 & fb68): auth_failure_plan short-circuits on dead/pinned, skips passive turns, and fails over unpinned + restricted" {
+  let dir = fo_temp("fb39-68")
+  let now = 1000000L
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"Claude 1\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"Claude 2\",\"runtime\":\"claude\",\"home\":\"homes/cc2\",\"models\":[\"opus\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config")
+  let ok_chk = "{\"state\":\"ok\",\"checkedAt\":100}"
+  let ok_q = "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":10}],\"checkedAt\":100}"
+  fo_set_status(db, "cc", ok_chk, ok_q)
+  fo_set_status(db, "cc2", ok_chk, ok_q)
+
+  let seen_reasons : Array[String] = []
+  owner.failover.on_recheck_profile = Some(fn(id : String, _force : Bool, reason : String) -> String {
+    seen_reasons.push(reason)
+    if id == "cc" {
+      fo_set_status(db, "cc", "{\"state\":\"login\",\"checkedAt\":200}", ok_q)
+      return "login"
+    }
+    "ok"
+  })
+
+  // 1) Passive turns (nudge, title, refill) never trigger auth_retry.
+  fo_seed_session(db, "s-passive", "claude", "cc", 0, "NULL", "opus")
+  debug_assert(auth_failure_plan(None, db, owner, "s-passive", "cc", "nudge", "401 unauthorized", now).is_none(), "nudge skips auth_retry")
+  debug_assert(auth_failure_plan(None, db, owner, "s-passive", "cc", "title", "401 unauthorized", now).is_none(), "title skips auth_retry")
+  debug_assert(auth_failure_plan(None, db, owner, "s-passive", "cc", "refill", "401 unauthorized", now).is_none(), "refill skips auth_retry")
+  debug_assert(seen_reasons.length() == 0, "no recheck on passive turns")
+
+  // 2) Pinned session short-circuits when recheck confirms login even though cc2 is healthy.
+  fo_seed_session(db, "s-pin-dead", "claude", "cc", 1, "NULL", "opus")
+  debug_assert(auth_failure_plan(None, db, owner, "s-pin-dead", "cc", "input", "token expired", now).is_none(), "pinned dead short-circuits")
+  debug_assert(seen_reasons.length() == 1 && seen_reasons[0] == "token expired", "recheck ran with failure msg")
+
+  // 3) Unpinned session switches to healthy cc2 when cc is confirmed login/restricted.
+  fo_seed_session(db, "s-unpin", "claude", "cc", 0, "NULL", "opus")
+  let restricted = "API Error: Your account can't receive replies from Claude right now. Anthropic Verification Portal"
+  debug_assert(auth_failure_plan(None, db, owner, "s-unpin", "cc", "input", restricted, now) == Some("cc2"), "unpinned switches to cc2")
+  debug_assert(seen_reasons[1] == restricted, "restricted reason passed to recheck")
+
+  // 4) Restricted (blocked) quota is excluded by select_profile_at.
+  fo_set_status(db, "cc", ok_chk, "{\"state\":\"blocked\",\"windows\":[],\"checkedAt\":300}")
+  match select_profile_at(None, db, owner, "claude", Some("opus"), Some("ws1"), [], [], true, now) {
+    Ok(p) => debug_assert(p.id == "cc2", "blocked quota excluded, got " + p.id)
+    Err(e) => panic(e)
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(multi-account): subset non-leakage and cross-runtime spend" {
+  let dir = fo_temp("ma-subset")
+  let now = 1000000L
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let ok_chk = "{\"state\":\"ok\",\"checkedAt\":100}"
+  let ok_q = "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":10,\"resetsAt\":9000000}],\"checkedAt\":100}"
+
+  // Multi-account subset non-leakage & cross-runtime fallback.
+  let cfg2 = "{\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"c1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc\",\"models\":[\"gemini-4-argon\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"c2\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc2\",\"models\":[\"gemini-4-argon\"]}," +
+  "{\"id\":\"cc3\",\"name\":\"c3\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc3\",\"models\":[\"gemini-4-argon\"]}," +
+  "{\"id\":\"cx\",\"name\":\"x1\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cx\",\"models\":[\"gemini-4-argon\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg2.to_bytes(), 384), "write cfg2")
+  fo_set_status(db, "cc", ok_chk, ok_q)
+  fo_set_status(db, "cc2", ok_chk, ok_q)
+  fo_set_status(db, "cc3", ok_chk, ok_q)
+  fo_set_status(db, "cx", ok_chk, ok_q)
+  fo_seed_session(db, "s-sub", "claude", "cc", 0, "'[\"cc\",\"cc2\"]'", "gemini-4-argon")
+  match spend_profile_plan(None, db, owner, "s-sub", "cc", "usage limit", now) {
+    Switched(_, _, rt, next_id) => debug_assert(rt == "claude" && next_id == "cc2", "subset rotates cc -> cc2")
+    _ => panic("expected cc -> cc2")
+  }
+  debug_assert(spend_profile_plan(None, db, owner, "s-sub", "cc2", "usage limit", now) is Exhausted, "subset never leaks to cc3 or cx")
+
+  // Unpinned full-pool session crosses to Codex when all Claude accounts are spent.
+  fo_seed_session(db, "s-cross", "claude", "cc3", 0, "NULL", "gemini-4-argon")
+  match spend_profile_plan(None, db, owner, "s-cross", "cc3", "usage limit", now) {
+    Switched(_, _, rt, next_id) => debug_assert(rt == "codex" && next_id == "cx", "cross-runtime to codex/cx, got " + rt + "/" + next_id)
+    _ => panic("expected cross-runtime switch to cx")
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

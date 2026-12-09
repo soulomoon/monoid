@@ -1,0 +1,245 @@
+import "base_codec"
+import "station_common"
+import "station_sys"
+
+// Screen file-manager reveal validation (`mesh/screens.ts` `parseReveal`/`revealAllowed`,
+// `drive/drive.ts` `dropFolder`) and unsent pointer move coalescing (`mesh/screens.ts` `#then`).
+
+/// Parses `{t: "reveal", path}` from a client input frame.
+fn screen_reveal_request(raw : String) -> Option[String] {
+  let doc = match base_codec::json_parse(raw) { Ok(d) => d; Err(_) => return None }
+  if station_common::json_str_field(doc, "t") != Some("reveal") { return None }
+  match station_common::json_str_field(doc, "path") {
+    Some(p) if p != "" && p.length() <= 4096 => Some(p)
+    _ => None
+  }
+}
+
+/// Resolves the user's home directory from platform environment variables.
+fn screen_home_dir_from(os : String, home : String, user_profile : String) -> String {
+  if os == "win32" {
+    if user_profile != "" { return user_profile }
+    return home
+  }
+  home
+}
+
+/// Resolves the user's home directory for screen file drops on the current platform.
+pub fn screen_home_dir(w : World) -> String {
+  screen_home_dir_from(
+    station_sys::os_name(),
+    env_get(w, "HOME").unwrap_or(""),
+    env_get(w, "USERPROFILE").unwrap_or(""),
+  )
+}
+
+/// Returns `<home>/Downloads` when it exists as a directory (stat-only, never readdir),
+/// `<home>` when `Downloads` does not exist (`ENOENT` = -2) or is not a directory,
+/// and `""` (fail-closed) when `stat` fails with any other I/O or permission error.
+fn screen_drop_folder_with(
+  home : String,
+  stat_fn : (String) -> Result[String, Int],
+  is_win : Bool = station_sys::os_name() == "win32",
+) -> String {
+  if home == "" { return "" }
+  let sep = if is_win { "\\" } else { "/" }
+  let downloads = if home.ends_with("/") || home.ends_with("\\") {
+    home + "Downloads"
+  } else {
+    home + sep + "Downloads"
+  }
+  match stat_fn(downloads) {
+    Ok(raw) if raw.starts_with("dir|") => downloads
+    Ok(_) => home
+    Err(-2) => home
+    Err(_) => ""
+  }
+}
+
+/// Returns `<home>/Downloads` when it exists as a directory, `<home>` on `ENOENT`/non-dir,
+/// or `""` fail-closed on other stat errors.
+pub fn screen_drop_folder(home : String) -> String {
+  screen_drop_folder_with(home, fn(p : String) -> Result[String, Int] { station_sys::stat_raw_err(p) })
+}
+
+fn screen_reveal_send(
+  reader : ScreenView,
+  folder : String,
+  target : String,
+  resolve : (String, String) -> Option[String],
+  send : (String) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  if reader.control.load() != 1 || reader.ended.load() != 0 { return Ok(()) }
+  match resolve(folder, target) {
+    Some(safe) => {
+      if reader.control.load() == 1 && reader.ended.load() == 0 {
+        send(safe)
+      } else {
+        Ok(())
+      }
+    }
+    None => Ok(())
+  }
+}
+
+fn reveal_has_ctrl(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0 && c < 32 { return true }
+  }
+  false
+}
+
+fn reveal_is_win_drive(p : String) -> Bool {
+  if p.length() < 3 { return false }
+  let c0 = p.code_unit_at(0)
+  let is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+  let c1 = p.code_unit_at(1)
+  let c2 = p.code_unit_at(2)
+  is_alpha && c1 == 58 && (c2 == 47 || c2 == 92)
+}
+
+fn reveal_norm_parts(p : String, is_win : Bool) -> Option[(String, Array[String])] {
+  let prefix = if is_win {
+    if !reveal_is_win_drive(p) { return None }
+    let d = p.slice(0, 1)
+    station_common::ascii_lower(d) + ":"
+  } else {
+    if !p.starts_with("/") { return None }
+    ""
+  }
+  let body = if is_win { p.slice(2, p.length()) } else { p }
+  let segs : Array[String] = []
+  let mut i = 0
+  let n = body.length()
+  while i < n {
+    while i < n && (body.code_unit_at(i) == 47 || (is_win && body.code_unit_at(i) == 92)) { i += 1 }
+    if i >= n { break }
+    let start = i
+    while i < n && body.code_unit_at(i) != 47 && !(is_win && body.code_unit_at(i) == 92) { i += 1 }
+    let seg = body.slice(start, i)
+    if seg == "." { continue }
+    if seg == ".." {
+      if segs.length() > 0 { let _ = segs.pop() }
+      continue
+    }
+    segs.push(if is_win { station_common::ascii_lower(seg) } else { seg })
+  }
+  Some((prefix, segs))
+}
+
+fn reveal_strictly_inside(root : String, candidate : String, is_win : Bool) -> Bool {
+  let (rp, rs) = match reveal_norm_parts(root, is_win) { Some(x) => x; None => return false }
+  let (cp, cs) = match reveal_norm_parts(candidate, is_win) { Some(x) => x; None => return false }
+  if rp != cp || cs.length() <= rs.length() { return false }
+  for i in 0..<rs.length() {
+    if rs[i] != cs[i] { return false }
+  }
+  true
+}
+
+/// Validates that `target` is lexically and canonically strictly inside `folder`, returning
+/// the canonical path or `None` if disallowed.
+pub fn screen_reveal_allowed(folder : String, target : String, is_win : Bool = station_sys::os_name() == "win32") -> Option[String] {
+  if folder == "" || target == "" { return None }
+  if reveal_has_ctrl(target) { return None }
+  if target.starts_with("\\\\") || target.starts_with("//") { return None }
+  if is_win && (target.contains("\"") || target.ends_with("\\")) { return None }
+  if !reveal_strictly_inside(folder, target, is_win) { return None }
+  let real_root = match station_sys::realpath(folder) { Some(r) => r; None => return None }
+  let real_target = match station_sys::realpath(target) { Some(r) => r; None => return None }
+  if !reveal_strictly_inside(real_root, real_target, is_win) { return None }
+  Some(real_target)
+}
+
+/// Returns `Some(buttons & 7)` when a `KIND=16` payload is a non-relative pointer `move`
+/// eligible for coalescing; `None` for clicks, drags with different buttons, relative moves,
+/// wheel, key, or other events.
+fn screen_coalescable_move_buttons(raw : String) -> Option[Int] {
+  let doc = match base_codec::json_parse(raw) { Ok(d) => d; Err(_) => return None }
+  if station_common::json_str_field(doc, "t") != Some("pointer") { return None }
+  if station_common::json_str_field(doc, "kind") != Some("move") { return None }
+  if station_common::json_bool_field(doc, "relative") == Some(true) { return None }
+  if member_num(doc, "x").is_none() || member_num(doc, "y").is_none() { return None }
+  Some(station_common::json_int_field(doc, "buttons").unwrap_or(0) & 7)
+}
+
+let SCREEN_INPUT_QUEUE_MAX_ITEMS : Int = 256
+let SCREEN_INPUT_QUEUE_MAX_BYTES : Int = 262144
+
+/// Pending backend action queue that preserves strict FIFO order across `kind == 16`
+/// inputs and `kind == 19/22/23` clipboard/mic frames while coalescing consecutive
+/// unsent non-relative pointer moves with the same button mask regardless of intervening
+/// ACKs (`kind == 17`) or keyframe requests (`kind == 18`). Compacts consumed prefixes
+/// and enforces bounded item/byte backpressure.
+struct ScreenInputQueue {
+  mut items : Array[(Int, String)]
+  mut head : Int
+  mut queued_bytes : Int
+  mut pending_buttons : Option[Int]
+}
+
+fn ScreenInputQueue::new() -> ScreenInputQueue {
+  ScreenInputQueue::{ items: [], head: 0, queued_bytes: 0, pending_buttons: None }
+}
+
+fn ScreenInputQueue::len(self : ScreenInputQueue) -> Int {
+  self.items.length() - self.head
+}
+
+fn ScreenInputQueue::at_limit(self : ScreenInputQueue) -> Bool {
+  self.len() >= SCREEN_INPUT_QUEUE_MAX_ITEMS || self.queued_bytes >= SCREEN_INPUT_QUEUE_MAX_BYTES
+}
+
+fn ScreenInputQueue::push(self : ScreenInputQueue, kind : Int, payload : String) -> Unit {
+  if kind == 16 {
+    match screen_coalescable_move_buttons(payload) {
+      Some(btns) => {
+        if self.pending_buttons == Some(btns) && self.items.length() > self.head {
+          let last = self.items.length() - 1
+          self.queued_bytes = self.queued_bytes - self.items[last].1.length() + payload.length()
+          self.items[last] = (16, payload)
+        } else {
+          self.pending_buttons = Some(btns)
+          self.queued_bytes += payload.length()
+          self.items.push((16, payload))
+        }
+        return
+      }
+      None => ()
+    }
+  }
+  self.pending_buttons = None
+  self.queued_bytes += payload.length()
+  self.items.push((kind, payload))
+}
+
+fn ScreenInputQueue::pop(self : ScreenInputQueue) -> Option[(Int, String)] {
+  if self.head >= self.items.length() {
+    self.items.clear()
+    self.head = 0
+    self.queued_bytes = 0
+    self.pending_buttons = None
+    return None
+  }
+  let item = self.items[self.head]
+  self.head += 1
+  self.queued_bytes -= item.1.length()
+  if self.queued_bytes < 0 { self.queued_bytes = 0 }
+  if self.head >= self.items.length() {
+    self.items.clear()
+    self.head = 0
+    self.queued_bytes = 0
+    self.pending_buttons = None
+  } else if self.head >= 32 && self.head * 2 >= self.items.length() {
+    let kept : Array[(Int, String)] = []
+    for i in self.head..<self.items.length() { kept.push(self.items[i]) }
+    self.items = kept
+    self.head = 0
+  }
+  Some(item)
+}
+
+fn ScreenInputQueue::has_pending(self : ScreenInputQueue) -> Bool {
+  self.head < self.items.length()
+}

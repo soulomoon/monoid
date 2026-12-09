@@ -194,6 +194,12 @@ export class ScreenHub implements Screens {
     this.#lookOnly(id, this.#viewOf(id, view));
   }
 
+  /// A view of `id` that gives up driving by itself (the Mac's person ended its curtain): it goes on only looking, its
+  /// device held from driving again by itself as one made to only look is.
+  letGo(id: string, w: Watcher): void {
+    this.#lookOnly(id, w);
+  }
+
   /// `w` goes on only looking, its device held from driving again by itself for WATCH_HELD_MS (unless `hold` is false:
   /// an agent stepping in while a view watched passively); `by`: who took it.
   #lookOnly(id: string, w: Watcher, by?: string, hold = true): void {
@@ -243,6 +249,15 @@ export class ScreenHub implements Screens {
     if (!taken) return { control: false, took: [], release: noop };
     for (const w of others) this.#lookOnly(id, w, by);
     return { control: true, took: [...new Set(others.map((w) => w.name))], ...claimTaken() };
+  }
+
+  /// Whether a view `device` was let drive `id` (`drive`) still may as it joins: none of that device's was made to only
+  /// look meanwhile (the Mac's Esc twice, taken over: its device held) and no other device's drives it now. Asked
+  /// with no wait before it joins, so a change while it opened (its source, its link) is never undone by it.
+  stillDrives(id: string, device: string): boolean {
+    const until = this.#held.get(`${device}\n${id}`);
+    if (until !== undefined && until > wall.now()) return false;
+    return ![...(this.#views.get(id)?.values() ?? [])].some((w) => w.control && !w.agent && w.device !== device);
   }
 
   /// Whether any person's view currently driving `id` explicitly asked to take control (`taken: true`).

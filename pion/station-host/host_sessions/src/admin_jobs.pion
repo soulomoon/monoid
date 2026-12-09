@@ -4,13 +4,13 @@ import "sql_db"
 import "station_jobs"
 import "station_sys"
 
-fn parse_stat_mtime(raw : String) -> Option[Int64] {
-  // station_sys::stat_raw returns "file|<size>|<mtime_ms>|<dev>|<ino>" (or similar)
-  let parts = raw.split("|")
-  if parts.length() >= 3 {
-    base_codec::parse_int64_str(parts[2])
-  } else {
-    None
+fn job_log_output_at(log_path : String) -> Option[Int64] {
+  match station_sys::stat_raw(log_path) {
+    Some(raw) => match station_jobs::parse_lstat_str(raw) {
+      Some(st) if st.size > 0L && st.mtime_ms >= 0L => Some(st.mtime_ms)
+      _ => None
+    }
+    None => None
   }
 }
 
@@ -22,12 +22,67 @@ fn admin_list_jobs(w : World, db : sql_db::Db, jobs : station_jobs::JobManager) 
   reply(200, base_codec::json_stringify(base_codec::json_arr(out)))
 }
 
-fn admin_get_job(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, id : String) -> host_http::Reply {
+struct AdminJobStatJob {
+  data_dir : String
+  job_id : String
+  session : String
+  port : Option[Int]
+  is_up : Bool
+  log_path : String
+  started_at : Int64
+  now_ms : Int64
+  base_json : String
+  done : host_http::Pending
+}
+
+fn AdminJobStatJob::run_with(self : AdminJobStatJob, probe : (Int) -> Bool) -> Unit {
+  let out_at = job_log_output_at(self.log_path)
+  let fields = match base_codec::json_parse(self.base_json) {
+    Ok(Obj(fs)) => fs
+    _ => []
+  }
+  match self.port {
+    Some(p) => {
+      let ready = self.is_up && probe(p)
+      base_codec::json_obj_set(fields, "ready", base_codec::json_bool(ready))
+      match station_sys::read_file_strict(self.data_dir + "/mesh/cloud.json") {
+        Ok(b) => match base_codec::json_parse(b.to_string()) {
+          Ok(_) => match sql_db::Db::attach(self.data_dir + "/stillfail.db") {
+            Ok(db) => {
+              match session_page_for(self.data_dir, db, self.session, self.now_ms.to_double() / 1000.0) {
+                Some(base) => base_codec::json_obj_set(fields, "link", base_codec::json_str(base + "?service=" + readops_core::encode_uri_component(self.job_id)))
+                None => base_codec::json_obj_set(fields, "link", base_codec::json_null())
+              }
+              db.close()
+            }
+            Err(_) => ()
+          }
+          Err(_) => ()
+        }
+        Err(_) => ()
+      }
+    }
+    None => ()
+  }
+  base_codec::json_obj_set(fields, "outputAt", match out_at { Some(ms) => base_codec::json_int64(ms); None => base_codec::json_null() })
+  let _ = self.done.send(reply(200, base_codec::json_stringify(base_codec::json_obj(fields))))
+}
+
+fn AdminJobStatJob::run(self : AdminJobStatJob, w : World) -> Unit {
+  self.run_with(fn(p : Int) -> Bool { probe_port_ready(w, p) })
+}
+
+fn admin_get_job_async(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, waits : WaitPool, id : String, done : host_http::Pending) -> Option[host_http::Reply] {
+  admin_get_job_async_at(clock_now_ms(w), db, jobs, waits, id, done)
+}
+
+fn admin_get_job_async_at(now_ms : Int64, db : sql_db::Db, jobs : station_jobs::JobManager, waits : WaitPool, id : String, done : host_http::Pending) -> Option[host_http::Reply] {
   let job = match jobs.get(id) {
     Some(j) => j
-    None => return reply(404, "{\"error\":\"unknown job\"}")
+    None => return Some(reply(404, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("unknown job"))]))))
   }
-  let v = job_view(w, db, jobs.data_dir, job)
+  // Build base JSON purely in memory + actor DB; offload stat_raw, cloud.json read, and port probe to WaitPool.
+  let v = job.to_json()
   let fields = match v { Obj(fs) => fs; _ => [] }
   let notices : Array[base_codec::Json] = []
   match db.all("SELECT at, text FROM job_notices WHERE job_id=? ORDER BY at DESC, rowid DESC LIMIT 50", [base_codec::json_str(id)]) {
@@ -44,23 +99,79 @@ fn admin_get_job(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, id
     Err(_) => ()
   }
   base_codec::json_obj_set(fields, "notices", base_codec::json_arr(notices))
-  let out_at = match station_sys::stat_raw(job.log_path) {
-    Some(raw) => parse_stat_mtime(raw).unwrap_or(job.started_at)
-    None => job.started_at
+  let stat_job = AdminJobStatJob::{
+    data_dir: jobs.data_dir,
+    job_id: job.id,
+    session: job.session,
+    port: job.port,
+    is_up: station_jobs::job_state_is_up(job.state),
+    log_path: job.log_path,
+    started_at: job.started_at,
+    now_ms: now_ms,
+    base_json: base_codec::json_stringify(base_codec::json_obj(fields)),
+    done: done,
   }
-  base_codec::json_obj_set(fields, "outputAt", base_codec::json_int64(out_at))
-  reply(200, base_codec::json_stringify(base_codec::json_obj(fields)))
+  if waits.submit(Job::AdminJobStat(stat_job)) {
+    return None
+  }
+  Some(reply(503, "{\"error\":\"station is busy\"}"))
 }
 
-fn admin_job_log(jobs : station_jobs::JobManager, id : String, lines : Int) -> host_http::Reply {
+fn admin_job_log_async(jobs : station_jobs::JobManager, waits : WaitPool, id : String, lines : Int, done : host_http::Pending) -> Option[host_http::Reply] {
+  let job = match jobs.get(id) {
+    Some(j) => j
+    None => return Some(reply(404, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("unknown job: " + id))]))))
+  }
   let n = if lines < 1 { 50 } else if lines > 1000 { 1000 } else { lines }
-  match jobs.log(id, n) {
-    Ok(text) => reply(200, base_codec::json_stringify(base_codec::json_obj([("text", base_codec::json_str(text))])))
-    Err(e) => reply(404, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+  if waits.submit(Job::JobLogRead(job.log_path, n, "", done)) {
+    return None
   }
+  Some(reply(503, "{\"error\":\"station is busy\"}"))
 }
 
-fn admin_list_chats(w : World, db : sql_db::Db, jobs : station_jobs::JobManager) -> host_http::Reply {
+struct AdminChatWatchStat {
+  chat_idx : Int
+  agent_idx : Int
+  log_paths : Array[String]
+  started_ats : Array[Int64]
+  base_at : Int64
+}
+
+struct AdminListChatsStatJob {
+  chats_json : String
+  watches : Array[AdminChatWatchStat]
+  done : host_http::Pending
+}
+
+fn AdminListChatsStatJob::run(self : AdminListChatsStatJob) -> Unit {
+  let chats = match base_codec::json_parse(self.chats_json) {
+    Ok(Arr(xs)) => xs
+    _ => {
+      let _ = self.done.send(reply(200, self.chats_json))
+      return
+    }
+  }
+  for item in self.watches {
+    let mut best = item.base_at
+    for i in 0..<item.log_paths.length() {
+      let fallback = if i < item.started_ats.length() { item.started_ats[i] } else { item.base_at }
+      let mtime = job_log_output_at(item.log_paths[i]).unwrap_or(fallback)
+      if mtime > best { best = mtime }
+    }
+    if item.chat_idx >= 0 && item.chat_idx < chats.length() {
+      match base_codec::json_get(chats[item.chat_idx], "agents") {
+        Some(Arr(agents)) if item.agent_idx >= 0 && item.agent_idx < agents.length() => match base_codec::json_get(agents[item.agent_idx], "watch") {
+          Some(Obj(wfields)) => base_codec::json_obj_set(wfields, "at", base_codec::json_int64(best))
+          _ => ()
+        }
+        _ => ()
+      }
+    }
+  }
+  let _ = self.done.send(reply(200, base_codec::json_stringify(base_codec::json_arr(chats))))
+}
+
+fn admin_list_chats_async(db : sql_db::Db, jobs : station_jobs::JobManager, waits : WaitPool, done : host_http::Pending) -> Option[host_http::Reply] {
   // Precompute active watch jobs per session
   let watch_by_sess : Map[String, Array[station_jobs::JobRecord]] = Map::new()
   for j in jobs.list() {
@@ -75,9 +186,10 @@ fn admin_list_chats(w : World, db : sql_db::Db, jobs : station_jobs::JobManager)
     [],
   ) {
     Ok(rs) => rs
-    Err(e) => return reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e.message))])))
+    Err(e) => return Some(reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e.message))]))))
   }
   let chats : Array[base_codec::Json] = []
+  let watches : Array[AdminChatWatchStat] = []
   for r in rows {
     let tid = match r.get("id") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
     let home = text_column(r, "home")
@@ -88,9 +200,11 @@ fn admin_list_chats(w : World, db : sql_db::Db, jobs : station_jobs::JobManager)
       Ok(ms) => ms
       Err(_) => []
     }
+    let chat_idx = chats.length()
     let agents : Array[base_codec::Json] = []
     for m in members {
       let skey = text_column(m, "key")
+      let agent_idx = agents.length()
       let afields : Array[(String, base_codec::Json)] = [
         ("key", base_codec::json_str(skey)),
         ("title", base_codec::json_str(text_column(m, "title"))),
@@ -101,17 +215,24 @@ fn admin_list_chats(w : World, db : sql_db::Db, jobs : station_jobs::JobManager)
       match watch_by_sess.get(skey) {
         Some(wjobs) if wjobs.length() > 0 => {
           let names : Array[base_codec::Json] = []
+          let log_paths : Array[String] = []
+          let started_ats : Array[Int64] = []
           let mut since = wjobs[0].started_at
           let mut at = wjobs[0].started_at
           for wj in wjobs {
             names.push(base_codec::json_str(wj.name))
             if wj.started_at < since { since = wj.started_at }
-            let mtime = match station_sys::stat_raw(wj.log_path) {
-              Some(raw) => parse_stat_mtime(raw).unwrap_or(wj.started_at)
-              None => wj.started_at
-            }
-            if mtime > at { at = mtime }
+            if wj.started_at > at { at = wj.started_at }
+            log_paths.push(wj.log_path)
+            started_ats.push(wj.started_at)
           }
+          watches.push(AdminChatWatchStat::{
+            chat_idx: chat_idx,
+            agent_idx: agent_idx,
+            log_paths: log_paths,
+            started_ats: started_ats,
+            base_at: at,
+          })
           afields.push(("watch", base_codec::json_obj([
             ("names", base_codec::json_arr(names)),
             ("since", base_codec::json_int64(since)),
@@ -122,7 +243,6 @@ fn admin_list_chats(w : World, db : sql_db::Db, jobs : station_jobs::JobManager)
       }
       agents.push(base_codec::json_obj(afields))
     }
-    let _ = w
     chats.push(base_codec::json_obj([
       ("id", base_codec::json_int64(tid)),
       ("surface", base_codec::json_str(text_column(r, "surface"))),
@@ -133,7 +253,14 @@ fn admin_list_chats(w : World, db : sql_db::Db, jobs : station_jobs::JobManager)
       ("agents", base_codec::json_arr(agents)),
     ]))
   }
-  reply(200, base_codec::json_stringify(base_codec::json_arr(chats)))
+  let encoded = base_codec::json_stringify(base_codec::json_arr(chats))
+  if watches.length() == 0 {
+    return Some(reply(200, encoded))
+  }
+  if waits.submit(Job::AdminListChatsStat(AdminListChatsStatJob::{ chats_json: encoded, watches: watches, done: done })) {
+    return None
+  }
+  Some(reply(503, "{\"error\":\"station is busy\"}"))
 }
 
 // `POST /admin-api/jobs/:id/stop` on the station's own door.
@@ -149,11 +276,77 @@ fn admin_stop_job(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, i
   }
 }
 
-// A job started on the station's own door, kept in the store as it starts.
-fn admin_start_job(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, sess : String, name : String, cmd : String, cwd : String, port : Option[Int], watch : Bool) -> host_http::Reply {
-  if owner.rooms.held(sess) || owner.rooms.held_path(cwd) {
-    return reply(409, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("workspace maintenance in progress"))])))
+fn stop_job_under_pressure_with(
+  now_ms : Int64,
+  on_warn : (String) -> Unit,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  remote_stop : Option[(String, (Result[base_codec::Json, String]) -> Unit) -> Unit],
+  id : String,
+) -> Unit {
+  if id == "" { return }
+  if id.starts_with("remote_") {
+    match remote_stop {
+      Some(stop_fn) => {
+        stop_fn(id, fn(res : Result[base_codec::Json, String]) -> Unit {
+          match res {
+            Ok(_) => ()
+            Err(e) => on_warn("memory: failed to stop remote job " + id + ": " + e)
+          }
+        })
+        return
+      }
+      None => on_warn("memory: remote job " + id + " stop fell back (hosts unavailable)")
+    }
   }
+  match jobs.stop(id, now_ms, true) {
+    Ok(j) => {
+      let exit_i64 = match j.exit_code { Some(c) => Some(c.to_int64()); None => None }
+      match station_store::update_job_state(db, j.id, "stopped", None, exit_i64, Some(now_ms), j.ran_at, Some(j.restarts.to_int64()), Some(j.token)) {
+        Ok(_) => ()
+        Err(e) => on_warn("memory: failed to persist stopped job " + j.id + ": " + e.message)
+      }
+    }
+    Err(e) => on_warn("memory: failed to stop job " + id + ": " + e)
+  }
+}
+
+/// Stops a job under critical memory pressure (full station and rig):
+/// - Remote tasks (`remote_*`) live under `hosts.jobs` (`JobsHost::stop` kills the real process group and updates state);
+/// - Local jobs live in `JobManager::active_by_job` (`jobs.stop(..., true)` kills the process group and updates SQLite).
+fn stop_job_under_pressure(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, remoting : Remoting, id : String) -> Unit {
+  let remote_stop : Option[(String, (Result[base_codec::Json, String]) -> Unit) -> Unit] = match remoting.hosts {
+    Some(hosts) => Some(fn(jid : String, cb : (Result[base_codec::Json, String]) -> Unit) -> Unit {
+      let _ = hosts.jobs.stop(jid, cb)
+    })
+    None => None
+  }
+  stop_job_under_pressure_with(clock_now_ms(w), fn(msg : String) -> Unit { io_eprintln(w, msg) }, db, jobs, remote_stop, id)
+}
+
+// A job started on the station's own door, kept in the store as it starts.
+fn validate_admin_job_start(db : sql_db::Db, owner : TurnOwner, sess : String, cwd : String, port : Option[Int]) -> Option[host_http::Reply] {
+  if owner.rooms.held(sess) || owner.rooms.held_path(cwd) {
+    return Some(reply(409, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("workspace maintenance in progress"))]))))
+  }
+  match port {
+    Some(n) if n < 1024 || n > 65535 => return Some(reply(400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("a service's port is 1024 or above"))]))))
+    Some(n) => match station_store::job_at_port(db, n) {
+      Ok(Some((cid, cname, cport))) => return Some(reply(400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("port " + n.to_string() + " is Service \"" + cname + "\" (" + cid + ", port " + cport.to_string() + ")'s already"))]))))
+      Ok(None) => ()
+      Err(e) => return Some(reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e.message))]))))
+    }
+    None => ()
+  }
+  match station_store::running_jobs_at_least(db, sess, 20) {
+    Ok(true) => return Some(reply(400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("this chat has 20 jobs already"))]))))
+    Ok(false) => ()
+    Err(e) => return Some(reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e.message))]))))
+  }
+  None
+}
+
+fn spawn_admin_job_start(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, sess : String, name : String, cmd : String, cwd : String, port : Option[Int], watch : Bool) -> host_http::Reply {
   let now = clock_now_ms(w)
   let req = station_jobs::JobStartRequest::{session:sess,name:name,command:cmd,cwd:cwd,port:port,watch:watch,id:None,queued:false,screen:false,small:false,pipe_stdio:false}
   match jobs.start(req, now) {
@@ -163,4 +356,23 @@ fn admin_start_job(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, 
     }
     Err(e) => reply(400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
   }
+}
+
+fn finish_admin_job_start(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, sess : String, name : String, cmd : String, cwd : String, port : Option[Int], watch : Bool) -> host_http::Reply {
+  match validate_admin_job_start(db, owner, sess, cwd, port) {
+    Some(err) => err
+    None => spawn_admin_job_start(w, db, jobs, sess, name, cmd, cwd, port, watch)
+  }
+}
+
+fn admin_start_job(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, schedule : JobSchedule, owner : TurnOwner, sess : String, name : String, cmd : String, cwd : String, port : Option[Int], watch : Bool, done : host_http::Pending) -> Option[host_http::Reply] {
+  match validate_admin_job_start(db, owner, sess, cwd, port) {
+    Some(err) => return Some(err)
+    None => ()
+  }
+  if jobs.fence_pending && !jobs.fence_resolved {
+    schedule.pending_starts.push(PendingJobStart::Admin(sess, name, cmd, cwd, port, watch, done))
+    return None
+  }
+  Some(spawn_admin_job_start(w, db, jobs, sess, name, cmd, cwd, port, watch))
 }

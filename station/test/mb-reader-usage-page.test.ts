@@ -78,9 +78,9 @@ async function compare(contexts: boolean) {
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const db = store.db;
   if (contexts) installCompactUsage(db);
-  const session = (key: string, ws: string | null, connect = "ember") =>
-    store.insertSession({ key, connect, runtime: "claude", profile: "cc", workspace: "/w", token: key, createdAt: 1, lastActiveAt: 1, ws } as Parameters<Store["insertSession"]>[0]);
-  session("a", "w");
+  const session = (key: string, ws: string | null, connect = "ember", createdBy: string | null = null) =>
+    store.insertSession({ key, connect, runtime: "claude", profile: "cc", workspace: "/w", token: key, createdAt: 1, lastActiveAt: 1, createdBy, ws } as Parameters<Store["insertSession"]>[0]);
+  session("a", "w", "ember", "p@x");
   session("b", null);
   session("c", "x");
   session("s", "w", "team");
@@ -94,7 +94,7 @@ async function compare(contexts: boolean) {
   store.insertMessage({ ...newMessage(slack, "1.1", "person", "U1", "<@U9> please   look\nat this"), at: 10 } as ReturnType<typeof newMessage>);
   const quiet = store.openThread("slack:T1", "C1", "1.2", null, null).id;
   store.joinThread(quiet, "s", "team");
-  const feishu = store.openThread("feishu:fs", "oc1", "m1", null, null).id;
+  const feishu = store.openThread("feishu:fs", "oc1", "m1", null, "q@x").id;
   store.joinThread(feishu, "f", "fs");
   // a chat of the home workspace's and of w's both (counted once for a viewer of both)
   const both = store.openThread("ember", "CHAT", "both", "Both", null).id;
@@ -128,6 +128,9 @@ async function compare(contexts: boolean) {
   call("s", 62_000, "claude-sonnet-5-5", { thread: quiet, person: "slack:team@st-old:U1", profile: "gone" });
   call("a", 2 * DAY + 600_000, "claude-opus-5-5", { thread: named, person: "p@x", profile: "7" });
   call("a", DAY - 60_000, "claude-opus-5-5", { thread: named, person: "p@x", profile: "blank" });
+  // automated turns: session `a` resolves via sessions.created_by (`p@x`), session `f` falls back to threads.created_by (`q@x`)
+  call("a", 65_000, "claude-opus-5-5", { thread: named, person: "system:auto" });
+  call("f", 205_000, "claude-haiku-4-5", { thread: feishu, person: "system:auto" });
   for (const [job, at, key] of [["j1", 1000, "remote:w:s:a"], ["j2", 2 * DAY, "remote:w:s:b"], ["j3", 70_000, "remote:x:s:c"], ["j4", -5, "remote:w:s:a"],
     ["j5", 30_500, "remote:w:s:a"], ["j6", 30_500, "remote:w:s:b"], ["j7", 40_000, "remote:w:s:a"], ["j8", DAY + 5, "remote:w:s:a"], ["j9", DAY - 1, "remote:w:s:a"]] as const)
     db.prepare("INSERT INTO remote_runs (job, at, session) VALUES (?, ?, ?)").run(job, at, key);
@@ -196,7 +199,7 @@ async function compare(contexts: boolean) {
     const said = JSON.stringify(first);
     // (of a store whose calls before the quarters are still to be taken in, the early ones are not there yet)
     if (contexts) for (const sign of ["\"title\":\"Named chat\"", "\"title\":\"please look\"", "general", "\"name\":\"Una\"", "\"name\":\"Pat\"", "\"remoteRuns\":[{", "\"count\":2", "\"places\":{", "\"cards\":", "\"beforeDay\":", "\"runtime\":\"grok\"", "\"runtime\":\"dsh\"", "\"runtime\":\"codex\"", "\"model\":\"told-model\"", "\"account\":",
-      "\"gone\":{\"name\":\"Moved Away\",\"runtime\":\"claude\"}", "\"7\":{\"name\":\"Seven\",\"runtime\":\"codex\"}", "\"slack:team@st-old:U1\":{\"id\":\"slack:team@st-old:U1\",\"name\":\"Una\",\"email\":\"una@x\""])
+      "\"gone\":{\"name\":\"Moved Away\",\"runtime\":\"claude\"}", "\"7\":{\"name\":\"Seven\",\"runtime\":\"codex\"}", "\"slack:team@st-old:U1\":{\"id\":\"slack:team@st-old:U1\",\"name\":\"Una\",\"email\":\"una@x\"", "\"owners\":{\"a\":\"p@x\",\"f\":\"q@x\"}"])
       assert.ok(said.includes(sign), sign);
   } finally {
     worker.close(); program.close();

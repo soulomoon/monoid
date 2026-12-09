@@ -11,6 +11,8 @@ import "transcript_io"
 pub let POOL_IDLE_MAX : Int = 2
 pub let POOL_EXTRA_IDLE_MS : Double = 30.0 * 60.0 * 1000.0
 pub let COMMIT_LEASE_MS : Double = 10.0 * 60.0 * 1000.0
+pub let SYNC_LEASE_MS : Double = 10.0 * 60.0 * 1000.0
+pub let SYNC_TOUCH_MS : Double = 60.0 * 1000.0
 pub let UPLOAD_LEASE_MS : Double = 30.0 * 60.0 * 1000.0
 pub let PREPARE_CLAIM_MS : Double = 10.0 * 60.0 * 1000.0
 pub let HANDOFF_SCAN_BUDGET : Int = 4096
@@ -265,6 +267,176 @@ pub fn RemoteCtx::write_slot_k(self : RemoteCtx, room : String, mirror : String,
   })
 }
 
+pub fn RemoteCtx::jobs_ends_map_k(
+  self : RemoteCtx,
+  ids : Array[String],
+  interactive : Bool,
+  k : (effect::Exit[Map[String, base_codec::Json]]) -> Unit,
+) -> Unit {
+  let unique : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<ids.length() {
+    let id = ids[i]
+    if id != "" && !seen.contains(id) {
+      seen.set(id, true)
+      unique.push(id)
+    }
+  }
+  let out : Map[String, base_codec::Json] = Map::new()
+  if unique.length() == 0 {
+    k(effect::Exit::Succeeded(out))
+    return
+  }
+  let mut offset = 0
+  sessions_core::iter_sync_k(
+    fn(sk : (effect::Exit[sessions_core::IterStep]) -> Unit) -> Unit {
+      if offset >= unique.length() {
+        sk(effect::Exit::Succeeded(sessions_core::IterStep::Stop))
+        return
+      }
+      let end = if offset + EXPIRE_BATCH_SIZE < unique.length() {
+        offset + EXPIRE_BATCH_SIZE
+      } else {
+        unique.length()
+      }
+      let chunk : Array[base_codec::Json] = []
+      for i in offset..<end {
+        chunk.push(sessions_core::jstr(unique[i]))
+      }
+      offset = end
+      let rpc_args : Array[base_codec::Json] = if interactive {
+        [base_codec::json_arr(chunk), sessions_core::jbool(true)]
+      } else {
+        [base_codec::json_arr(chunk)]
+      }
+      self.rstore_k("jobsEnds", rpc_args, fn(eex : effect::Exit[base_codec::Json]) -> Unit {
+        bind_k(eex, sk, fn(ends) {
+          match ends {
+            base_codec::Json::Obj(pairs) => {
+              for j in 0..<pairs.length() {
+                let (id, v) = pairs[j]
+                out.set(id, v)
+              }
+            }
+            _ => {
+              sk(effect::Exit::Failed(refusal("store.jobsEnds returned non-object")))
+              return
+            }
+          }
+          sk(effect::Exit::Succeeded(sessions_core::IterStep::Continue))
+        })
+      })
+    },
+    fn(lex : effect::Exit[Unit]) -> Unit {
+      bind_k(lex, k, fn(_) { k(effect::Exit::Succeeded(out)) })
+    },
+  )
+}
+
+pub fn job_end_or_null(ends : Map[String, base_codec::Json], id : String) -> base_codec::Json {
+  match ends.get(id) {
+    Some(v) => v
+    None => base_codec::json_null()
+  }
+}
+
+pub fn RemoteCtx::task_job_ids(self : RemoteCtx, tasks : Array[IncomingTask]) -> Array[String] {
+  let ids : Array[String] = []
+  for i in 0..<tasks.length() {
+    ids.push(self.job_of_task(tasks[i].dir))
+  }
+  ids
+}
+
+pub fn RemoteCtx::slot_busy_reason_with_k(
+  self : RemoteCtx,
+  workspace : String,
+  room_peer : String,
+  session : String,
+  mirror : String,
+  requester_key : String,
+  requester_dir : String,
+  now : Double,
+  for_prepare : Bool,
+  tasks : Array[IncomingTask],
+  ends : Map[String, base_codec::Json],
+  k : (effect::Exit[Option[String]]) -> Unit,
+) -> Unit {
+  let room = self.room(workspace, room_peer, session)
+  let tasks_by_key : Map[String, IncomingTask] = Map::new()
+  let mut reason : Option[String] = None
+  for i in 0..<tasks.length() {
+    let t = tasks[i]
+    let tk_key = sessions_core::text_of(t.meta, "key")
+    tasks_by_key.set(tk_key, t)
+    if reason is Some(_) || tk_key == requester_key || !json_equal(sessions_core::field_of(t.meta, "mirror"), sessions_core::jstr(mirror)) {
+      continue
+    }
+    let job = job_end_or_null(ends, self.job_of_task(t.dir))
+    if job_is_active(job) {
+      reason = Some("task " + tk_key + " is running in " + mirror + " on this station; wait for it or stop it")
+    } else {
+      let has_job = match job { base_codec::Json::Null => false; _ => true }
+      if has_job && sessions_core::truthy(sessions_core::field_of(t.meta, "safe")) && !sessions_core::truthy(sessions_core::field_of(t.meta, "collected")) {
+        reason = Some("task " + tk_key + " is still bringing back its results from " + mirror + "; wait for its completion notice")
+      }
+    }
+  }
+  if reason is Some(_) { k(effect::Exit::Succeeded(reason)); return }
+  let check_slot = fn() -> Unit {
+    self.read_slot_k(room, mirror, fn(sex) {
+      bind_k(sex, k, fn(slot_opt) {
+        let slot = match slot_opt { Some(s) => s; None => { k(effect::Exit::Succeeded(None)); return } }
+        let owner_key = sessions_core::text_of(slot, "ownerKey")
+        if owner_key == "" || owner_key == requester_key { k(effect::Exit::Succeeded(None)); return }
+        let ot = match tasks_by_key.get(owner_key) { Some(t) => t; None => { k(effect::Exit::Succeeded(None)); return } }
+        let job = job_end_or_null(ends, self.job_of_task(ot.dir))
+        let unstarted = match job { base_codec::Json::Null => true; _ => false }
+        if !unstarted { k(effect::Exit::Succeeded(None)); return }
+        let synced_at = (as_i64(sessions_core::field_of(slot, "syncedAt"))).unwrap_or(0.0)
+        if sessions_core::text_of(slot, "runnableSyncId") != "" && synced_at > 0.0 && now - synced_at < COMMIT_LEASE_MS {
+          k(effect::Exit::Succeeded(Some("task " + owner_key + " has synced " + mirror + " and is starting; wait for it"))); return
+        }
+        let upload_at = (as_i64(sessions_core::field_of(slot, "uploadAt"))).unwrap_or(0.0)
+        if upload_at > 0.0 && now - upload_at < UPLOAD_LEASE_MS {
+          k(effect::Exit::Succeeded(Some("task " + owner_key + " has uploaded inputs in " + mirror + "; wait for it or clean the mirror"))); return
+        }
+        if for_prepare {
+          let assigned_at = (as_i64(sessions_core::field_of(slot, "assignedAt"))).unwrap_or(0.0)
+          let owner_dir = sessions_core::text_of(slot, "ownerDir")
+          if owner_dir != requester_dir && assigned_at > 0.0 && now - assigned_at < PREPARE_CLAIM_MS {
+            k(effect::Exit::Succeeded(Some("task " + owner_key + " recently reserved " + mirror))); return
+          }
+        }
+        k(effect::Exit::Succeeded(None))
+      })
+    })
+  }
+  let syncing = self.rjoin([room, "sync", mirror])
+  self.there_k(syncing, fn(thx) {
+    bind_k(thx, k, fn(exists) {
+      if !exists { check_slot(); return }
+      self.read_json_k(self.rjoin([syncing, "state.json"]), fn(stex) {
+        let st = match stex {
+          effect::Exit::Interrupted => { k(effect::Exit::Interrupted); return }
+          effect::Exit::Succeeded(v) => v
+          effect::Exit::Failed(_) => base_codec::json_null()
+        }
+        let skey = sessions_core::text_of(st, "key")
+        if skey == requester_key { check_slot(); return }
+        self.syncing_recently_k(syncing, now, fn(rce) {
+          bind_k(rce, k, fn(recent) {
+            if recent {
+              let label = if skey != "" { skey } else { "another task" }
+              k(effect::Exit::Succeeded(Some("task " + label + " is syncing " + mirror + " on this station; wait for it to finish")))
+            } else { check_slot() }
+          })
+        })
+      })
+    })
+  })
+}
+
 pub fn RemoteCtx::slot_busy_reason_k(
   self : RemoteCtx,
   workspace : String,
@@ -277,88 +449,11 @@ pub fn RemoteCtx::slot_busy_reason_k(
   for_prepare : Bool,
   k : (effect::Exit[Option[String]]) -> Unit,
 ) -> Unit {
-  let room = self.room(workspace, room_peer, session)
   self.tasks_of_k(workspace, room_peer, session, fn(tex) {
     bind_k(tex, k, fn(tasks) {
-      let tasks_by_key : Map[String, IncomingTask] = Map::new()
-      let mut reason : Option[String] = None
-      for_each_k(tasks, fn(_i, t, tk) {
-        let tk_key = sessions_core::text_of(t.meta, "key")
-        tasks_by_key.set(tk_key, t)
-        if reason is Some(_) || tk_key == requester_key || !json_equal(sessions_core::field_of(t.meta, "mirror"), sessions_core::jstr(mirror)) {
-          tk(effect::Exit::Succeeded(())); return
-        }
-        self.rstore_k("getJob", [sessions_core::jstr(self.job_of_task(t.dir))], fn(jex) {
-          bind_k(jex, tk, fn(job) {
-            if job_is_active(job) {
-              reason = Some("task " + tk_key + " is running in " + mirror + " on this station; wait for it or stop it")
-            } else {
-              let has_job = match job { base_codec::Json::Null => false; _ => true }
-              if has_job && sessions_core::truthy(sessions_core::field_of(t.meta, "safe")) && !sessions_core::truthy(sessions_core::field_of(t.meta, "collected")) {
-                reason = Some("task " + tk_key + " is still bringing back its results from " + mirror + "; wait for its completion notice")
-              }
-            }
-            tk(effect::Exit::Succeeded(()))
-          })
-        })
-      }, fn(fex) {
-        bind_k(fex, k, fn(_) {
-          if reason is Some(_) { k(effect::Exit::Succeeded(reason)); return }
-          let check_slot = fn() -> Unit {
-            self.read_slot_k(room, mirror, fn(sex) {
-              bind_k(sex, k, fn(slot_opt) {
-                let slot = match slot_opt { Some(s) => s; None => { k(effect::Exit::Succeeded(None)); return } }
-                let owner_key = sessions_core::text_of(slot, "ownerKey")
-                if owner_key == "" || owner_key == requester_key { k(effect::Exit::Succeeded(None)); return }
-                let ot = match tasks_by_key.get(owner_key) { Some(t) => t; None => { k(effect::Exit::Succeeded(None)); return } }
-                self.rstore_k("getJob", [sessions_core::jstr(self.job_of_task(ot.dir))], fn(jex) {
-                  bind_k(jex, k, fn(job) {
-                    let unstarted = match job { base_codec::Json::Null => true; _ => false }
-                    if !unstarted { k(effect::Exit::Succeeded(None)); return }
-                    let synced_at = (as_i64(sessions_core::field_of(slot, "syncedAt"))).unwrap_or(0.0)
-                    if sessions_core::text_of(slot, "runnableSyncId") != "" && synced_at > 0.0 && now - synced_at < COMMIT_LEASE_MS {
-                      k(effect::Exit::Succeeded(Some("task " + owner_key + " has synced " + mirror + " and is starting; wait for it"))); return
-                    }
-                    let upload_at = (as_i64(sessions_core::field_of(slot, "uploadAt"))).unwrap_or(0.0)
-                    if upload_at > 0.0 && now - upload_at < UPLOAD_LEASE_MS {
-                      k(effect::Exit::Succeeded(Some("task " + owner_key + " has uploaded inputs in " + mirror + "; wait for it or clean the mirror"))); return
-                    }
-                    if for_prepare {
-                      let assigned_at = (as_i64(sessions_core::field_of(slot, "assignedAt"))).unwrap_or(0.0)
-                      let owner_dir = sessions_core::text_of(slot, "ownerDir")
-                      if owner_dir != requester_dir && assigned_at > 0.0 && now - assigned_at < PREPARE_CLAIM_MS {
-                        k(effect::Exit::Succeeded(Some("task " + owner_key + " recently reserved " + mirror))); return
-                      }
-                    }
-                    k(effect::Exit::Succeeded(None))
-                  })
-                })
-              })
-            })
-          }
-          let syncing = self.rjoin([room, "sync", mirror])
-          self.there_k(syncing, fn(thx) {
-            bind_k(thx, k, fn(exists) {
-              if !exists { check_slot(); return }
-              self.read_json_k(self.rjoin([syncing, "state.json"]), fn(stex) {
-                let st = match stex {
-                  effect::Exit::Interrupted => { k(effect::Exit::Interrupted); return }
-                  effect::Exit::Succeeded(v) => v
-                  effect::Exit::Failed(_) => base_codec::json_null()
-                }
-                let skey = sessions_core::text_of(st, "key")
-                if skey == requester_key { check_slot(); return }
-                self.syncing_recently_k(syncing, now, fn(rce) {
-                  bind_k(rce, k, fn(recent) {
-                    if recent {
-                      let label = if skey != "" { skey } else { "another task" }
-                      k(effect::Exit::Succeeded(Some("task " + label + " is syncing " + mirror + " on this station; wait for it to finish")))
-                    } else { check_slot() }
-                  })
-                })
-              })
-            })
-          })
+      self.jobs_ends_map_k(self.task_job_ids(tasks), true, fn(eex) {
+        bind_k(eex, k, fn(ends) {
+          self.slot_busy_reason_with_k(workspace, room_peer, session, mirror, requester_key, requester_dir, now, for_prepare, tasks, ends, k)
         })
       })
     })
@@ -376,22 +471,20 @@ pub fn RemoteCtx::room_has_exclusive_lease_k(
   let room = self.room(workspace, room_peer, session)
   self.tasks_of_k(workspace, room_peer, session, fn(tex) {
     bind_k(tex, k, fn(tasks) {
-      let tasks_by_key : Map[String, IncomingTask] = Map::new()
-      let mut busy = false
-      for_each_k(tasks, fn(_i, t, tk) {
-        tasks_by_key.set(sessions_core::text_of(t.meta, "key"), t)
-        if busy { tk(effect::Exit::Succeeded(())); return }
-        self.rstore_k("getJob", [sessions_core::jstr(self.job_of_task(t.dir))], fn(jex) {
-          bind_k(jex, tk, fn(job) {
+      self.jobs_ends_map_k(self.task_job_ids(tasks), false, fn(eex) {
+        bind_k(eex, k, fn(ends) {
+          let tasks_by_key : Map[String, IncomingTask] = Map::new()
+          let mut busy = false
+          for i in 0..<tasks.length() {
+            let t = tasks[i]
+            tasks_by_key.set(sessions_core::text_of(t.meta, "key"), t)
+            if busy { continue }
+            let job = job_end_or_null(ends, self.job_of_task(t.dir))
             let has_job = match job { base_codec::Json::Null => false; _ => true }
             if job_is_active(job) || (has_job && sessions_core::truthy(sessions_core::field_of(t.meta, "safe")) && !sessions_core::truthy(sessions_core::field_of(t.meta, "collected"))) {
               busy = true
             }
-            tk(effect::Exit::Succeeded(()))
-          })
-        })
-      }, fn(fex) {
-        bind_k(fex, k, fn(_) {
+          }
           if busy { k(effect::Exit::Succeeded(true)); return }
           self.readdir_names_k(self.rjoin([room, "sync"]), fn(srex) {
             bind_k(srex, k, fn(snames) {
@@ -417,20 +510,17 @@ pub fn RemoteCtx::room_has_exclusive_lease_k(
                             let owner_key = sessions_core::text_of(slot, "ownerKey")
                             if owner_key == "" { fk(effect::Exit::Succeeded(())); return }
                             let ot = match tasks_by_key.get(owner_key) { Some(t) => t; None => { fk(effect::Exit::Succeeded(())); return } }
-                            self.rstore_k("getJob", [sessions_core::jstr(self.job_of_task(ot.dir))], fn(jex) {
-                              bind_k(jex, fk, fn(job) {
-                                let unstarted = match job { base_codec::Json::Null => true; _ => false }
-                                if unstarted {
-                                  let synced_at = (as_i64(sessions_core::field_of(slot, "syncedAt"))).unwrap_or(0.0)
-                                  let upload_at = (as_i64(sessions_core::field_of(slot, "uploadAt"))).unwrap_or(0.0)
-                                  if (sessions_core::text_of(slot, "runnableSyncId") != "" && synced_at > 0.0 && now - synced_at < COMMIT_LEASE_MS) ||
-                                  (upload_at > 0.0 && now - upload_at < UPLOAD_LEASE_MS) {
-                                    busy = true
-                                  }
-                                }
-                                fk(effect::Exit::Succeeded(()))
-                              })
-                            })
+                            let job = job_end_or_null(ends, self.job_of_task(ot.dir))
+                            let unstarted = match job { base_codec::Json::Null => true; _ => false }
+                            if unstarted {
+                              let synced_at = (as_i64(sessions_core::field_of(slot, "syncedAt"))).unwrap_or(0.0)
+                              let upload_at = (as_i64(sessions_core::field_of(slot, "uploadAt"))).unwrap_or(0.0)
+                              if (sessions_core::text_of(slot, "runnableSyncId") != "" && synced_at > 0.0 && now - synced_at < COMMIT_LEASE_MS) ||
+                              (upload_at > 0.0 && now - upload_at < UPLOAD_LEASE_MS) {
+                                busy = true
+                              }
+                            }
+                            fk(effect::Exit::Succeeded(()))
                           })
                         })
                       }, fn(slfex) { bind_k(slfex, k, fn(_) { k(effect::Exit::Succeeded(busy)) }) })
@@ -665,119 +755,130 @@ pub fn RemoteCtx::select_pool_mirror_k(
                         bind_k(slfex, k, fn(_) {
                           let names = pool_members.keys()
                           sort_strings_js(names)
-                          // Priority 1: same-dir affinity within this pool (respecting active cross-dir prepare claims).
-                          let same_dir_names : Array[String] = []
-                          for i in 0..<names.length() {
-                            match pool_members.get(names[i]) {
-                              Some((mdir, _, _)) => if mdir == dir { same_dir_names.push(names[i]) }
-                              None => ()
+                          let load_ends_k = fn(cont : (Map[String, base_codec::Json]) -> Unit) -> Unit {
+                            if names.length() == 0 {
+                              cont(Map::new())
+                              return
                             }
-                          }
-                          let mut picked_p1 : Option[(String, Int)] = None
-                          for_each_k(same_dir_names, fn(_i, name, pk) {
-                            if picked_p1 is Some(_) { pk(effect::Exit::Succeeded(())); return }
-                            let slot = match pool_members.get(name) { Some((_, _, s)) => s; None => None }
-                            self.slot_busy_reason_k(workspace, room_peer, session, name, key, dir, now, true, fn(bex) {
-                              bind_k(bex, pk, fn(busy_opt) {
-                                match busy_opt {
-                                  None => {
-                                    let gen = slot_gen_of(slot) + 1
-                                    self.write_slot_k(room, name, make_slot_json(pool, gen, key, dir, now, None, None, None, None), fn(wex) {
-                                      bind_k(wex, pk, fn(_) { picked_p1 = Some((name, gen)); pk(effect::Exit::Succeeded(())) })
-                                    })
-                                  }
-                                  Some(_) => {
-                                    let sdir = match slot { Some(s) => sessions_core::text_of(s, "ownerDir"); None => "" }
-                                    if sdir == "" || sdir == dir { picked_p1 = Some((name, 0)) }
-                                    pk(effect::Exit::Succeeded(()))
-                                  }
-                                }
-                              })
+                            self.jobs_ends_map_k(self.task_job_ids(tasks), true, fn(eex) {
+                              bind_k(eex, k, fn(ends) { cont(ends) })
                             })
-                          }, fn(p1ex) {
-                            bind_k(p1ex, k, fn(_) {
-                              match picked_p1 {
-                                Some(res) => { k(effect::Exit::Succeeded(res)); return }
+                          }
+                          load_ends_k(fn(room_ends) {
+                            // Priority 1: same-dir affinity within this pool (respecting active cross-dir prepare claims).
+                            let same_dir_names : Array[String] = []
+                            for i in 0..<names.length() {
+                              match pool_members.get(names[i]) {
+                                Some((mdir, _, _)) => if mdir == dir { same_dir_names.push(names[i]) }
                                 None => ()
                               }
-                              // Priority 2: cleanest idle MRU slot in this pool from another dir.
-                              self.read_json_k(self.rjoin([room, "mirrors-used.json"]), fn(uex) {
-                                let used_rec = match uex {
-                                  effect::Exit::Interrupted => { k(effect::Exit::Interrupted); return }
-                                  effect::Exit::Succeeded(v) => v
-                                  effect::Exit::Failed(_) => base_codec::json_obj([])
-                                }
-                                let mut best_name : Option[String] = None
-                                let mut best_used = -1.0
-                                let mut best_slot : Option[base_codec::Json] = None
-                                for_each_k(names, fn(_i, name, nk) {
-                                  let (_, manifest, slot) = match pool_members.get(name) {
-                                    Some(info) => info
-                                    None => { nk(effect::Exit::Succeeded(())); return }
+                            }
+                            let mut picked_p1 : Option[(String, Int)] = None
+                            for_each_k(same_dir_names, fn(_i, name, pk) {
+                              if picked_p1 is Some(_) { pk(effect::Exit::Succeeded(())); return }
+                              let slot = match pool_members.get(name) { Some((_, _, s)) => s; None => None }
+                              self.slot_busy_reason_with_k(workspace, room_peer, session, name, key, dir, now, true, tasks, room_ends, fn(bex) {
+                                bind_k(bex, pk, fn(busy_opt) {
+                                  match busy_opt {
+                                    None => {
+                                      let gen = slot_gen_of(slot) + 1
+                                      self.write_slot_k(room, name, make_slot_json(pool, gen, key, dir, now, None, None, None, None), fn(wex) {
+                                        bind_k(wex, pk, fn(_) { picked_p1 = Some((name, gen)); pk(effect::Exit::Succeeded(())) })
+                                      })
+                                    }
+                                    Some(_) => {
+                                      let sdir = match slot { Some(s) => sessions_core::text_of(s, "ownerDir"); None => "" }
+                                      if sdir == "" || sdir == dir { picked_p1 = Some((name, 0)) }
+                                      pk(effect::Exit::Succeeded(()))
+                                    }
                                   }
-                                  self.slot_busy_reason_k(workspace, room_peer, session, name, key, dir, now, true, fn(bex) {
-                                    bind_k(bex, nk, fn(busy_opt) {
-                                      if busy_opt is Some(_) { nk(effect::Exit::Succeeded(())); return }
-                                      dirsync_mirror_handoff_clean_k(self.remote_host(), self.rjoin([work, name]), manifest, Map::new(), fn(cex) {
-                                        bind_k(cex, nk, fn(clean) {
-                                          if clean {
-                                            let u0 = (as_i64(sessions_core::field_of(used_rec, name))).unwrap_or(0.0)
-                                            let u1 = match slot {
-                                              Some(s) => {
-                                                let sa = (as_i64(sessions_core::field_of(s, "syncedAt"))).unwrap_or(0.0)
-                                                let aa = (as_i64(sessions_core::field_of(s, "assignedAt"))).unwrap_or(0.0)
-                                                if sa > aa { sa } else { aa }
+                                })
+                              })
+                            }, fn(p1ex) {
+                              bind_k(p1ex, k, fn(_) {
+                                match picked_p1 {
+                                  Some(res) => { k(effect::Exit::Succeeded(res)); return }
+                                  None => ()
+                                }
+                                // Priority 2: cleanest idle MRU slot in this pool from another dir.
+                                self.read_json_k(self.rjoin([room, "mirrors-used.json"]), fn(uex) {
+                                  let used_rec = match uex {
+                                    effect::Exit::Interrupted => { k(effect::Exit::Interrupted); return }
+                                    effect::Exit::Succeeded(v) => v
+                                    effect::Exit::Failed(_) => base_codec::json_obj([])
+                                  }
+                                  let mut best_name : Option[String] = None
+                                  let mut best_used = -1.0
+                                  let mut best_slot : Option[base_codec::Json] = None
+                                  for_each_k(names, fn(_i, name, nk) {
+                                    let (_, manifest, slot) = match pool_members.get(name) {
+                                      Some(info) => info
+                                      None => { nk(effect::Exit::Succeeded(())); return }
+                                    }
+                                    self.slot_busy_reason_with_k(workspace, room_peer, session, name, key, dir, now, true, tasks, room_ends, fn(bex) {
+                                      bind_k(bex, nk, fn(busy_opt) {
+                                        if busy_opt is Some(_) { nk(effect::Exit::Succeeded(())); return }
+                                        dirsync_mirror_handoff_clean_k(self.remote_host(), self.rjoin([work, name]), manifest, Map::new(), fn(cex) {
+                                          bind_k(cex, nk, fn(clean) {
+                                            if clean {
+                                              let u0 = (as_i64(sessions_core::field_of(used_rec, name))).unwrap_or(0.0)
+                                              let u1 = match slot {
+                                                Some(s) => {
+                                                  let sa = (as_i64(sessions_core::field_of(s, "syncedAt"))).unwrap_or(0.0)
+                                                  let aa = (as_i64(sessions_core::field_of(s, "assignedAt"))).unwrap_or(0.0)
+                                                  if sa > aa { sa } else { aa }
+                                                }
+                                                None => 0.0
                                               }
-                                              None => 0.0
+                                              let lu = if u0 > u1 { u0 } else { u1 }
+                                              if best_name is None || lu > best_used {
+                                                best_name = Some(name); best_used = lu; best_slot = slot
+                                              }
                                             }
-                                            let lu = if u0 > u1 { u0 } else { u1 }
-                                            if best_name is None || lu > best_used {
-                                              best_name = Some(name); best_used = lu; best_slot = slot
-                                            }
-                                          }
-                                          nk(effect::Exit::Succeeded(()))
+                                            nk(effect::Exit::Succeeded(()))
+                                          })
                                         })
                                       })
                                     })
-                                  })
-                                }, fn(p2ex) {
-                                  bind_k(p2ex, k, fn(_) {
-                                    match best_name {
-                                      Some(chosen) => {
-                                        let gen = slot_gen_of(best_slot) + 1
-                                        self.write_slot_k(room, chosen, make_slot_json(pool, gen, key, dir, now, None, None, None, None), fn(wex) {
-                                          bind_k(wex, k, fn(_) { k(effect::Exit::Succeeded((chosen, gen))) })
-                                        })
-                                      }
-                                      None => {
-                                        // Priority 3: allocate a fresh slot name safely.
-                                        let our_pool_lower : Map[String, Bool] = Map::new()
-                                        for i in 0..<names.length() { our_pool_lower.set(ascii_lower(names[i]), true) }
-                                        let slug = sanitize_pool_slug(pool_slug)
-                                        let slug_l = ascii_lower(slug)
-                                        let base = if !used_lower.contains(slug_l) || our_pool_lower.contains(slug_l) {
-                                          slug
-                                        } else {
-                                          slug + "-" + pool.slice(0, 6)
+                                  }, fn(p2ex) {
+                                    bind_k(p2ex, k, fn(_) {
+                                      match best_name {
+                                        Some(chosen) => {
+                                          let gen = slot_gen_of(best_slot) + 1
+                                          self.write_slot_k(room, chosen, make_slot_json(pool, gen, key, dir, now, None, None, None, None), fn(wex) {
+                                            bind_k(wex, k, fn(_) { k(effect::Exit::Succeeded((chosen, gen))) })
+                                          })
                                         }
-                                        let mut cand = base
-                                        if used_lower.contains(ascii_lower(cand)) {
-                                          let mut n = 2
-                                          while true {
-                                            let next = base + "-s" + n.to_string()
-                                            if !used_lower.contains(ascii_lower(next)) { cand = next; break }
-                                            n = n + 1
+                                        None => {
+                                          // Priority 3: allocate a fresh slot name safely.
+                                          let our_pool_lower : Map[String, Bool] = Map::new()
+                                          for i in 0..<names.length() { our_pool_lower.set(ascii_lower(names[i]), true) }
+                                          let slug = sanitize_pool_slug(pool_slug)
+                                          let slug_l = ascii_lower(slug)
+                                          let base = if !used_lower.contains(slug_l) || our_pool_lower.contains(slug_l) {
+                                            slug
+                                          } else {
+                                            slug + "-" + pool.slice(0, 6)
                                           }
-                                        }
-                                        self.file_path_k(work, cand, true, false, fn(fpex) {
-                                          bind_k(fpex, k, fn(_) {
-                                            self.write_slot_k(room, cand, make_slot_json(pool, 1, key, dir, now, None, None, None, None), fn(wex) {
-                                              bind_k(wex, k, fn(_) { k(effect::Exit::Succeeded((cand, 1))) })
+                                          let mut cand = base
+                                          if used_lower.contains(ascii_lower(cand)) {
+                                            let mut n = 2
+                                            while true {
+                                              let next = base + "-s" + n.to_string()
+                                              if !used_lower.contains(ascii_lower(next)) { cand = next; break }
+                                              n = n + 1
+                                            }
+                                          }
+                                          self.file_path_k(work, cand, true, false, fn(fpex) {
+                                            bind_k(fpex, k, fn(_) {
+                                              self.write_slot_k(room, cand, make_slot_json(pool, 1, key, dir, now, None, None, None, None), fn(wex) {
+                                                bind_k(wex, k, fn(_) { k(effect::Exit::Succeeded((cand, 1))) })
+                                              })
                                             })
                                           })
-                                        })
+                                        }
                                       }
-                                    }
+                                    })
                                   })
                                 })
                               })

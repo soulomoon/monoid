@@ -1,0 +1,308 @@
+import "base_codec"
+import "builders_vault"
+import "form"
+import "host_runtime"
+import "lock"
+import "sql_db"
+import "station_rules_bridge"
+import "station_vault"
+
+fn vsr_make_ws_lock(ws : String, alice_seed : Bytes, bob_seed : Bytes) -> (lock::LockState, String, String) {
+  let alice_dev = "1111111111111111111111111111111111111111111111111111111111111111"
+  let bob_dev = "2222222222222222222222222222222222222222222222222222222222222222"
+  let (st, alice_pub, _bob_pub) = cg_make_lock_two_members(ws, alice_dev, alice_seed, bob_dev, bob_seed)
+  (st, bob_dev, alice_pub)
+}
+
+fn vsr_apply_change(st : lock::LockState, alice_seed : Bytes, alice_pub : String, kind : String, body : form::Json) -> lock::LockState {
+  let lc = station_rules_bridge::lock_crypto()
+  let seq = st.seq + 1.0
+  let u = form::Json::Obj([
+    ("v", form::Json::Num(1.0)), ("ws", form::Json::Str(st.ws)), ("seq", form::Json::Num(seq)),
+    ("prev", form::Json::Str(st.head)), ("at", form::Json::Num(1001.0)), ("kind", form::Json::Str(kind)), ("body", body),
+  ])
+  let h = match station_rules_bridge::entry_hash(u) { Ok(v) => v; Err(e) => panic(e) }
+  let e = form::Json::Obj([
+    ("v", form::Json::Num(1.0)), ("ws", form::Json::Str(st.ws)), ("seq", form::Json::Num(seq)),
+    ("prev", form::Json::Str(st.head)), ("at", form::Json::Num(1001.0)), ("kind", form::Json::Str(kind)), ("body", body),
+    ("sig", form::Json::Obj([("key", form::Json::Str(alice_pub)), ("alg", form::Json::Str("Ed25519")), ("sig", form::Json::Str(cg_lock_sig_hex(alice_seed, h)))])),
+  ])
+  match lock::apply(st, e, Some(1001.0), lc) { Ok(s) => s; Err(_) => panic("apply " + kind + " failed") }
+}
+
+fn vsr_setup_db(ws : String, alice_seed : Bytes) -> (sql_db::Db, VaultDoor, host_runtime::Mailbox[Read]) {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)").is_ok(), "sessions")
+  let store = match station_vault::VaultStore::new(db) { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(ensure_vault_use_index_schema(db).is_ok(), "schema")
+  debug_assert(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1',?1,'t1','bob@x.com',NULL)", [text(ws)]).is_ok(), "s1")
+  let v1 = p_make_vault(ws, "v1", 0.0, "alice", "Team", ["alice", "bob"], 0.0, 1000.0, alice_seed)
+  debug_assert(store.put_vault(v1).is_ok(), "put_vault v1")
+  debug_assert(db.run(
+    "INSERT INTO vault_requests(ws,id,session,status,body) VALUES(?1,'r_priv','s1','pending',?2)",
+    [text(ws), text("{\"ws\":\"" + ws + "\",\"id\":\"r_priv\",\"vault\":\"v1\",\"session\":\"s1\",\"owner\":\"bob@x.com\",\"at\":1000,\"status\":\"pending\"}")],
+  ).is_ok(), "r_priv")
+  debug_assert(db.run(
+    "INSERT INTO vault_requests(ws,id,session,status,body) VALUES(?1,'r_old','s1','pending',?2)",
+    [text(ws), text("{\"ws\":\"" + ws + "\",\"id\":\"r_old\",\"vault\":\"plain\",\"session\":\"s1\",\"owner\":\"bob@x.com\",\"at\":1,\"status\":\"pending\"}")],
+  ).is_ok(), "r_old")
+  let opened_reads : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(8)
+  let reads = match opened_reads { Ok(b) => b; Err(e) => panic(e) }
+  let stop = host_runtime::CancelToken::new()
+  let actor = VaultActor::{ reads: reads, path: "", stop: stop, held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()), browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new() }
+  let door = VaultDoor::{ actor: actor, data: "", stop: stop, station: "st1" }
+  (db, door, reads)
+}
+
+test "parity(vault-save): GET /vault/requests checks member.remove, device.remove, member add, cancel, and security-mode transitions during preparation" {
+  let ws = "w_save_race"
+  let alice_seed = Bytes::new(32)
+  let bob_seed = Bytes::new(32)
+  for i in 0..<32 { alice_seed[i] = (i + 11) as Byte; bob_seed[i] = (i + 71) as Byte }
+  let (st_base, bob_dev, alice_pub) = vsr_make_ws_lock(ws, alice_seed, bob_seed)
+  let bob = Member::{ sub: "bob", email: "bob@x.com", workspace: ws, role: "member", device: bob_dev, lock_base: None, lock_proof: None }
+
+  // 1. Mid-preparation lock changes: member.remove -> 403, device.remove -> 403, member (add carol) -> 200
+  for kind in ["member.remove", "device.remove", "member"] {
+    let (db, door, _reads) = vsr_setup_db(ws, alice_seed)
+    let mut current : Option[lock::LockState] = Some(st_base)
+    let mut applied = false
+    let (status, body) = door.route_with(
+      db, bob, "GET", "/requests", [], "", 1002000L, ws,
+      fn() -> Bool { false },
+      fn(_ws : String) -> Option[lock::LockState] { current },
+      prepare_pending_fn=Some(fn(_pws : String, _locked : Bool, _tok : host_runtime::CancelToken) -> Result[Unit, String] {
+        if !applied {
+          applied = true
+          let change_body = if kind == "member.remove" {
+            form::Json::Obj([("sub", form::Json::Str("bob"))])
+          } else if kind == "device.remove" {
+            form::Json::Obj([("id", form::Json::Str(bob_dev))])
+          } else {
+            form::Json::Obj([("sub", form::Json::Str("carol")), ("email", form::Json::Str("carol@x.com")), ("role", form::Json::Str("member"))])
+          }
+          current = Some(vsr_apply_change(st_base, alice_seed, alice_pub, kind, change_body))
+        }
+        Ok(())
+      }),
+    )
+    if kind == "member" {
+      debug_assert(status == 200 && body.contains("r_priv"), "member add keeps 200 with r_priv: " + status.to_string() + " " + body)
+    } else {
+      debug_assert(status == 403 && body.contains("lock_unconfirmed"), kind + " must return 403 lock_unconfirmed: " + status.to_string() + " " + body)
+      debug_assert(body.contains("\"errorCode\":{\"key\":\"station.refused.vault.deviceNotAdmitted\"},\"code\":\"lock_unconfirmed\""), kind + " says the code right after its words: " + body)
+    }
+    db.close()
+  }
+
+  // 2. Cancelled pending-request read returns 503 read_cancelled and does NOT settle overdue requests
+  {
+    let (db, door, _reads) = vsr_setup_db(ws, alice_seed)
+    let cancel_tok = host_runtime::CancelToken::new()
+    let (status, body) = door.route_with(
+      db, bob, "GET", "/requests", [], "", 200000000L, ws,
+      fn() -> Bool { true },
+      fn(_ws : String) -> Option[lock::LockState] { None },
+      cancel=Some(cancel_tok),
+      prepare_pending_fn=Some(fn(_pws : String, _locked : Bool, tok : host_runtime::CancelToken) -> Result[Unit, String] {
+        host_runtime::cancel(tok)
+        Ok(())
+      }),
+    )
+    debug_assert(status == 503 && body.contains("read_cancelled"), "cancelled read returns 503 read_cancelled: " + status.to_string() + " " + body)
+    let row = match db.first("SELECT status FROM vault_requests WHERE ws=?1 AND id='r_old'", [text(ws)]) { Ok(Some(r)) => r; _ => panic("r_old missing") }
+    debug_assert(row_text(row, "status") == "pending", "cancelled read must not settle overdue r_old")
+    db.close()
+  }
+
+  // 3. Cancelling one caller's pending-request read leaves another caller's shared VaultReader preparation intact
+  {
+    let (db, _door, _reads) = vsr_setup_db(ws, alice_seed)
+    let state = VaultReader::new()
+    let stop = host_runtime::CancelToken::new()
+    let cancel_tok = host_runtime::CancelToken::new()
+    let live_tok = host_runtime::CancelToken::new()
+    let ch1 : Channel[VaultReply] = Channel::new(1)
+    let ch2 : Channel[VaultReply] = Channel::new(1)
+    let key = "pending:0:" + ws
+    let j1 = Read::{ query: UsesQuery::{ workspace: key, email: "", vault: "__pending_prep__", limit: 0 }, cancel: cancel_tok, result: ReplyTo::Direct(ch1) }
+    let j2 = Read::{ query: UsesQuery::{ workspace: key, email: "", vault: "__pending_prep__", limit: 0 }, cancel: live_tok, result: ReplyTo::Direct(ch2) }
+    debug_assert(state.on_read(db, j1, stop) == Some(key), "first caller starts shared pending prep")
+    debug_assert(state.on_read(db, j2, stop).is_none(), "second caller joins shared pending prep")
+    host_runtime::cancel(cancel_tok)
+    // Run bounded preparation batches to completion
+    let mut next_k : Option[String] = Some(key)
+    while true {
+      match next_k {
+        None => break
+        Some(k) => {
+          let ok = match builders_vault::backfill_pending_preparation(db, base_codec::json_str(ws), false, true) { Ok(_) => true; Err(_) => false }
+          next_k = state.on_prepare_done(db, PrepareDone::{ ws: k, retryable: ok }, stop)
+        }
+      }
+    }
+    let r1 = match ch1.recv() { Some(r) => r; None => panic("ch1") }
+    let r2 = match ch2.recv() { Some(r) => r; None => panic("ch2") }
+    debug_assert(r1.status == 503, "cancelled caller gets 503: " + r1.status.to_string())
+    debug_assert(r2.status == 200, "remaining caller gets 200: " + r2.status.to_string())
+    debug_assert(pending_prep_ready_in_db(db, ws, false), "shared pending prep converged despite first caller cancel")
+    db.close()
+  }
+
+  // 4. Security mode ends (Some -> None) during preparation -> 409 lock_changed, must not settle overdue requests
+  {
+    let (db, door, _reads) = vsr_setup_db(ws, alice_seed)
+    let mut current : Option[lock::LockState] = Some(st_base)
+    let (status, body) = door.route_with(
+      db, bob, "GET", "/requests", [], "", 200000000L, ws,
+      fn() -> Bool { true },
+      fn(_ws : String) -> Option[lock::LockState] { current },
+      prepare_pending_fn=Some(fn(_pws : String, _locked : Bool, _tok : host_runtime::CancelToken) -> Result[Unit, String] {
+        current = None
+        Ok(())
+      }),
+    )
+    debug_assert(status == 409 && body.contains("lock_changed"), "security mode end returns 409 lock_changed: " + status.to_string() + " " + body)
+    debug_assert(body.contains("\"errorCode\":{\"key\":\"station.refused.vault.lockChanged\"},\"code\":\"lock_changed\""), "lock_changed says its code right after its words: " + body)
+    let row = match db.first("SELECT status FROM vault_requests WHERE ws=?1 AND id='r_old'", [text(ws)]) { Ok(Some(r)) => r; _ => panic("r_old missing") }
+    debug_assert(row_text(row, "status") == "pending", "lock_changed must not read/settle pending requests")
+    db.close()
+  }
+
+  // 5. Security mode starts (None -> Some) during preparation -> prepares with locked=false then locked=true, returns 200
+  {
+    let (db, door, _reads) = vsr_setup_db(ws, alice_seed)
+    let mut current : Option[lock::LockState] = None
+    let scopes : Array[Bool] = []
+    let (status, body) = door.route_with(
+      db, bob, "GET", "/requests", [], "", 1002000L, ws,
+      fn() -> Bool { false },
+      fn(_ws : String) -> Option[lock::LockState] { current },
+      prepare_pending_fn=Some(fn(_pws : String, locked : Bool, _tok : host_runtime::CancelToken) -> Result[Unit, String] {
+        scopes.push(locked)
+        if scopes.length() == 1 { current = Some(st_base) }
+        Ok(())
+      }),
+    )
+    debug_assert(status == 200 && body.contains("r_priv"), "security mode start converges to 200: " + status.to_string() + " " + body)
+    debug_assert(scopes.length() == 2 && !scopes[0] && scopes[1], "prepare scopes must be [false, true]")
+    db.close()
+  }
+
+  // 6. P1-3 regression: device expires during preparation while a benign lock change lands -> live clock rejects 403!
+  {
+    let (db, door, _reads) = vsr_setup_db(ws, alice_seed)
+    let alice_dev = "1111111111111111111111111111111111111111111111111111111111111111"
+    let exp_dev = "3333333333333333333333333333333333333333333333333333333333333333"
+    let bob_pub = "ed25519:" + cg_ed_pub_hex(bob_seed)
+    let g_body = form::Json::Obj([
+      ("owner", form::Json::Str("alice")),
+      ("origins", form::Json::Arr([form::Json::Str("https://app.still.fail")])),
+      ("rp_id", form::Json::Str("app.still.fail")),
+      ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])),
+      ("members", form::Json::Arr([
+        form::Json::Obj([("sub", form::Json::Str("alice")), ("email", form::Json::Str("alice@x.com")), ("role", form::Json::Str("owner"))]),
+        form::Json::Obj([("sub", form::Json::Str("bob")), ("email", form::Json::Str("bob@x.com")), ("role", form::Json::Str("member"))]),
+      ])),
+      ("devices", form::Json::Arr([
+        form::Json::Obj([("id", form::Json::Str(alice_dev)), ("sub", form::Json::Str("alice")), ("kind", form::Json::Str("app")), ("label", form::Json::Str("alice")), ("sign_key", form::Json::Str(alice_pub))]),
+        form::Json::Obj([("id", form::Json::Str(exp_dev)), ("sub", form::Json::Str("bob")), ("kind", form::Json::Str("web")), ("label", form::Json::Str("expiring")), ("exp", form::Json::Num(1005.0))]),
+      ])),
+      ("passkeys", form::Json::Arr([])),
+      ("stations", form::Json::Arr([])),
+      ("gateways", form::Json::Arr([])),
+    ])
+    let g_u = form::Json::Obj([
+      ("v", form::Json::Num(1.0)), ("ws", form::Json::Str(ws)), ("seq", form::Json::Num(0.0)),
+      ("prev", form::Json::Null), ("at", form::Json::Num(1000.0)), ("kind", form::Json::Str("genesis")), ("body", g_body),
+    ])
+    let g_h = match station_rules_bridge::entry_hash(g_u) { Ok(v) => v; Err(e) => panic(e) }
+    let g_e = form::Json::Obj([
+      ("v", form::Json::Num(1.0)), ("ws", form::Json::Str(ws)), ("seq", form::Json::Num(0.0)),
+      ("prev", form::Json::Null), ("at", form::Json::Num(1000.0)), ("kind", form::Json::Str("genesis")), ("body", g_body),
+      ("sig", form::Json::Obj([("key", form::Json::Str(alice_pub)), ("alg", form::Json::Str("Ed25519")), ("sig", form::Json::Str(cg_lock_sig_hex(alice_seed, g_h)))])),
+    ])
+    let st_with_exp = match station_rules_bridge::genesis(g_e) { Ok(s) => s; Err(e) => panic(e) }
+    let bob_exp = Member::{ sub: "bob", email: "bob@x.com", workspace: ws, role: "member", device: exp_dev, lock_base: None, lock_proof: None }
+    let mut current : Option[lock::LockState] = Some(st_with_exp)
+    let mut clock_ms = 1002000L
+    let mut applied = false
+    let (status, body) = door.route_with(
+      db, bob_exp, "GET", "/requests", [], "", clock_ms, ws,
+      fn() -> Bool { false },
+      fn(_ws : String) -> Option[lock::LockState] { current },
+      prepare_pending_fn=Some(fn(_pws : String, _locked : Bool, _tok : host_runtime::CancelToken) -> Result[Unit, String] {
+        if !applied {
+          applied = true
+          // Clock advances past device exp (1005s -> 1006s) while a benign member add changes the lock!
+          clock_ms = 1006000L
+          current = Some(vsr_apply_change(
+            st_with_exp,
+            alice_seed,
+            alice_pub,
+            "member",
+            form::Json::Obj([("sub", form::Json::Str("carol")), ("email", form::Json::Str("carol@x.com")), ("role", form::Json::Str("member"))]),
+          ))
+        }
+        Ok(())
+      }),
+      now_ms_fn=Some(fn() -> Int64 { clock_ms }),
+    )
+    debug_assert(status == 403 && body.contains("lock_unconfirmed"), "device expiring mid-prep must fail lock::admit with live clock: " + status.to_string() + " " + body)
+    db.close()
+  }
+}
+
+test "parity(vault-keeper): Captured::to_json, strip_trailing_eol, and nul_boundary_error" {
+  debug_assert(strip_trailing_eol("abc\n") == "abc", "LF stripped")
+  debug_assert(strip_trailing_eol("abc\r\n") == "abc", "CRLF stripped")
+  debug_assert(strip_trailing_eol("abc") == "abc", "no eol unchanged")
+  let c = Captured::{ code: Some(2), signal: "", out: "val", raw: "dmFs", err: "oops [已隐藏]", timed_out: false, too_long: false }
+  let j = base_codec::json_stringify(c.to_json())
+  debug_assert(j.contains("\"code\":2") && j.contains("\"out\":\"val\"") && j.contains("\"raw\":\"dmFs\"") && j.contains("\"err\":\"oops [已隐藏]\"") && j.contains("\"tooLong\":false"), "Captured::to_json: " + j)
+  let m : Map[String, String] = Map::new()
+  m.set("OK", "v")
+  debug_assert(nul_boundary_error("echo hi", m).is_none(), "clean command accepted")
+  debug_assert(nul_boundary_error("echo\x00hi", m).is_some(), "NUL command refused")
+  m.set("BAD", "a\x00b")
+  debug_assert(nul_boundary_error("echo hi", m).is_some(), "NUL env value refused")
+}
+
+test "parity(vault-uses-title-bounded): VaultActor::uses and GET /vault/uses recheck member_allowed before and after preparation" {
+  let ws = "w_uses_rev_unit"
+  let alice_seed = Bytes::new(32)
+  let bob_seed = Bytes::new(32)
+  for i in 0..<32 { alice_seed[i] = (i + 3) as Byte; bob_seed[i] = (i + 53) as Byte }
+  let (st_base, bob_dev, _alice_pub) = vsr_make_ws_lock(ws, alice_seed, bob_seed)
+  let (db, door, _reads) = vsr_setup_db(ws, alice_seed)
+  // Negative control via production GET /vault/uses when viewer is not in vault members -> empty uses without reading
+  let stranger = Member::{ sub: "carol", email: "carol@x.com", workspace: ws, role: "member", device: bob_dev, lock_base: None, lock_proof: None }
+  let (st_denied, body_denied) = door.route_with(
+    db, stranger, "GET", "/uses", [("vault", "v1")], "", 1002000L, ws,
+    fn() -> Bool { false },
+    fn(_ws : String) -> Option[lock::LockState] { Some(st_base) },
+  )
+  debug_assert(st_denied == 200 && body_denied == "{\"uses\":[]}", "non-member GET /uses returns empty page: " + body_denied)
+  // Also when lock is None (security mode ended), GET /uses for encrypted vault returns empty page immediately
+  let bob = Member::{ sub: "bob", email: "bob@x.com", workspace: ws, role: "member", device: bob_dev, lock_base: None, lock_proof: None }
+  let (st_unlocked, body_unlocked) = door.route_with(
+    db, bob, "GET", "/uses", [("vault", "v1")], "", 1002000L, ws,
+    fn() -> Bool { true },
+    fn(_ws : String) -> Option[lock::LockState] { None },
+  )
+  debug_assert(st_unlocked == 200 && body_unlocked == "{\"uses\":[]}", "unlocked GET /uses for encrypted vault returns empty page: " + body_unlocked)
+  db.close()
+}
+
+test "refusal(vault-routes): a vault read with no security mode pinned answers needsLock, a member's route answer carries the code after the words" {
+  let ws = "w_needs_lock"
+  let alice_seed = Bytes::new(32)
+  let bob_seed = Bytes::new(32)
+  for i in 0..<32 { alice_seed[i] = (i + 11) as Byte; bob_seed[i] = (i + 71) as Byte }
+  let (_st_base, bob_dev, _alice_pub) = vsr_make_ws_lock(ws, alice_seed, bob_seed)
+  let (db, door, _reads) = vsr_setup_db(ws, alice_seed)
+  let bob = Member::{ sub: "bob", email: "bob@x.com", workspace: ws, role: "member", device: bob_dev, lock_base: None, lock_proof: None }
+  let (status, body) = door.route_with(db, bob, "GET", "/vaults", [], "", 1002000L, ws, fn() -> Bool { false }, fn(_ws : String) -> Option[lock::LockState] { None })
+  debug_assert(status == 409 && body == "{\"error\":\"the vault needs the workspace's security mode (its lock) pinned on this station\",\"errorCode\":{\"key\":\"station.refused.vault.needsLock\"},\"code\":\"vault_needs_lock\"}", "needs lock: " + status.to_string() + " " + body)
+  db.close()
+}

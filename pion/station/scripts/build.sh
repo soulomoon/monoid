@@ -234,5 +234,6 @@ fi
   "$work/carry_fs.o" \
   "$shell_lib" \
   "${libs[@]}"
+if [ "$target" = "darwin-arm64" ]; then strip "$out"; fi
 
 echo "$out"

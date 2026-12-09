@@ -151,7 +151,9 @@ const env = (dump: string) => ({
   STILLFAIL_MESH_NATIVE: native("mesh"),
   STILLFAIL_RUNNER: native("runner"),
   // (the host's reader is STILLFAIL_MB_READER: the launcher takes STILLFAIL_PION_READER for a mesh front's program)
-  ...(HOST !== "" ? { STILLFAIL_PION_READER: "", STILLFAIL_MB_READER: native("pion-reader") } : { STILLFAIL_PION_READER: native("pion-reader") }),
+  ...(HOST !== ""
+    ? { STILLFAIL_PION_READER: "", STILLFAIL_MB_READER: process.env.STILLFAIL_MB_READER?.trim() || native("pion-reader") }
+    : { STILLFAIL_PION_READER: process.env.STILLFAIL_PION_READER?.trim() || native("pion-reader") }),
   STILLFAIL_ANTHROPIC_API: `http://127.0.0.1:${ANTHROPIC_PORT}`,
   FAKE_DUMP: dump,
   // (what the fake tells a probe of a token login's allowance: 5 hours 3%, the week 12%)

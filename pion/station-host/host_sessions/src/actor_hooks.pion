@@ -1,0 +1,317 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "js_json"
+import "pieces"
+import "station_drivers"
+
+// Structured failure category propagated from runtime drivers (`runner.pion`, `bridge_common.pion`)
+// to `turns.pion::finish` so model failures persist `station.notice.modelWhy` via `EntryNotice::coded`.
+pub enum TurnFailKind {
+  Model
+  RateLimit
+  Overloaded
+  Auth
+  ModelUnsupported
+  Other
+}
+
+// Per-instance testability seam passed directly into `actor.pion::run(..., hooks=Some(...))`.
+// Zero global mutable state; production callers leave `hooks=None` and pay no overhead.
+pub struct ActorRunnerLaunch {
+  pub key : String
+  pub turn : String
+  pub runtime : String
+  pub compact : Bool
+  pub prompt : String
+  pub resume : String
+  pub credential : String
+  pub profile_home : String
+  pub stop : host_runtime::CancelToken
+  pub sessions : host_runtime::Mailbox[Request]
+  pub inbox : host_runtime::Mailbox[String]
+}
+
+pub struct ActorClock {
+  state : Mutex[Array[(Int64, Int64)]]
+}
+
+pub fn ActorClock::new(wall_ms : Int64, mono_ms : Int64) -> ActorClock {
+  ActorClock::{ state: Mutex::new([(wall_ms, mono_ms)]) }
+}
+
+pub fn ActorClock::now_wall(self : ActorClock) -> Int64 {
+  let st = self.state.lock()
+  let v = st[0].0
+  self.state.unlock()
+  v
+}
+
+pub fn ActorClock::now_mono(self : ActorClock) -> Int64 {
+  let st = self.state.lock()
+  let v = st[0].1
+  self.state.unlock()
+  v
+}
+
+pub fn ActorClock::advance(self : ActorClock, delta_ms : Int64) -> Unit {
+  let st = self.state.lock()
+  let cur = st[0]
+  st[0] = (cur.0 + delta_ms, cur.1 + delta_ms)
+  self.state.unlock()
+}
+
+pub struct ActorRunnerRequest {
+  pub launch : ActorRunnerLaunch
+  pub reply : Channel[Result[Unit, String]]
+}
+
+pub struct ActorHooks {
+  pub clock : Option[ActorClock]
+  pub runner_launches : Option[Channel[ActorRunnerRequest]]
+}
+
+fn hooks_wall_ms(w : World, hooks : Option[ActorHooks]) -> Int64 {
+  match hooks {
+    Some(h) => match h.clock {
+      Some(c) => c.now_wall()
+      None => clock_now_ms(w)
+    }
+    None => clock_now_ms(w)
+  }
+}
+
+fn hooks_mono_ms(hooks : Option[ActorHooks]) -> Int64 {
+  match hooks {
+    Some(h) => match h.clock {
+      Some(c) => c.now_mono()
+      None => clock_monotonic_us() / 1000L
+    }
+    None => clock_monotonic_us() / 1000L
+  }
+}
+
+fn TurnOwner::wall_ms(self : TurnOwner, w : World) -> Int64 {
+  hooks_wall_ms(w, self.hooks)
+}
+
+fn TurnOwner::wall_ms_opt(self : TurnOwner, w : Option[World]) -> Int64 {
+  match w {
+    Some(world) => self.wall_ms(world)
+    None => match self.hooks {
+      Some(h) => match h.clock {
+        Some(c) => c.now_wall()
+        None => host_shim::wall_ms()
+      }
+      None => host_shim::wall_ms()
+    }
+  }
+}
+
+fn TurnOwner::mono_ms(self : TurnOwner) -> Int64 {
+  hooks_mono_ms(self.hooks)
+}
+
+// Real driver-frame ingress helpers for `tests/hub_rig`, delegating directly to the production
+// Claude (`runner.pion`), Codex (`codex.pion`), and bridge (`bridge_common.pion`) parsers.
+
+pub fn drive_claude_stream_result(
+  w : World,
+  frame_json : String,
+  key : String,
+  turn : String,
+  compact : Bool,
+  sessions : host_runtime::Mailbox[Request],
+) -> Result[Unit, (TurnFailKind, String)] {
+  let inbox_res : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(1)
+  let dummy_inbox = match inbox_res {
+    Ok(m) => m
+    Err(e) => return Err((TurnFailKind::Other, e))
+  }
+  let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let dummy_events = match events_res {
+    Ok(m) => m
+    Err(e) => {
+      dummy_inbox.release(w)
+      return Err((TurnFailKind::Other, e))
+    }
+  }
+  let input = RunnerInput::{
+    compact: compact,
+    data: "",
+    profile_home: "",
+    mcp_url: "",
+    credential: "",
+    model: "",
+    effort: "",
+    instructions: "", skills_dir: None,
+    resume: "",
+    sessions: sessions,
+    inbox: dummy_inbox,
+    events: dummy_events,
+    key: key,
+    turn: turn,
+    stop: host_runtime::CancelToken::new(),
+  }
+  let line_bytes = (frame_json + "\n").to_bytes()
+  let mut sent = false
+  let fail_kind : Array[TurnFailKind] = [TurnFailKind::Other]
+  let res = stream_turn(
+    w,
+    "",
+    input,
+    ActiveCredential::{ token: None, known: false },
+    "",
+    fn(_line : String) -> Result[Unit, String] { Ok(()) },
+    fn() -> Result[AgentOutput, String] {
+      if !sent {
+        sent = true
+        Ok(AgentOutput::Out(line_bytes))
+      } else {
+        Ok(AgentOutput::Closed)
+      }
+    },
+    pieces::Pieces::new(),
+    fn(_n : Int64) -> Unit { () },
+    fail_kind=fail_kind,
+  )
+  dummy_inbox.release(w)
+  dummy_events.release(w)
+  match res {
+    Ok(_) => Ok(())
+    Err(msg) => Err((fail_kind[0], msg))
+  }
+}
+
+pub fn drive_claude_frame(
+  frame_json : String,
+  key : String,
+  turn : String,
+  compact : Bool,
+  sessions : host_runtime::Mailbox[Request],
+) -> Result[Bool, (TurnFailKind, String)] {
+  let frame = match base_codec::json_parse(frame_json) {
+    Ok(v) => v
+    Err(e) => return Err((TurnFailKind::Other, "invalid claude frame: " + e))
+  }
+  claude_handle_control_and_result(frame, key, turn, compact, sessions)
+}
+
+pub fn drive_codex_notification(
+  frame_json : String,
+  key : String,
+  turn : String,
+  thread_id : String,
+  turn_id : String,
+  sessions : host_runtime::Mailbox[Request],
+) -> Result[Option[String], String] {
+  let frame = match base_codec::json_parse(frame_json) {
+    Ok(v) => v
+    Err(e) => return Err("invalid codex frame: " + e)
+  }
+  codex_dispatch_single_frame_for_turn(frame, key, turn, thread_id, turn_id, sessions)
+}
+
+pub fn drive_bridge_events_json(
+  w : World,
+  events_json : String,
+  key : String,
+  turn : String,
+  sessions : host_runtime::Mailbox[Request],
+) -> Result[Option[(TurnFailKind, String)], String] {
+  let parsed = match js_json::parse(events_json) {
+    Ok(js_json::JValue::Arr(xs)) => xs
+    Ok(_) => return Err("bridge events must be a JSON array")
+    Err(e) => return Err("invalid bridge events json: " + e)
+  }
+  let inbox_res : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(1)
+  let dummy_inbox = match inbox_res {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(1)
+  let dummy_events = match events_res {
+    Ok(m) => m
+    Err(e) => {
+      dummy_inbox.release(w)
+      return Err(e)
+    }
+  }
+  let input = RunnerInput::{
+    compact: false,
+    data: "",
+    profile_home: "",
+    mcp_url: "",
+    credential: "",
+    model: "",
+    effort: "",
+    instructions: "", skills_dir: None,
+    resume: "",
+    sessions: sessions,
+    inbox: dummy_inbox,
+    events: dummy_events,
+    key: key,
+    turn: turn,
+    stop: host_runtime::CancelToken::new(),
+  }
+  let res = bridge_emit_events(input, parsed, [])
+  dummy_inbox.release(w)
+  dummy_events.release(w)
+  let outcome = res?
+  match outcome {
+    None => Ok(None)
+    Some(o) => {
+      let fail_kind : Array[TurnFailKind] = [TurnFailKind::Other]
+      match bridge_finish_outcome(o, "Bridge", [], fail_kind=fail_kind) {
+        Ok(_) => Ok(None)
+        Err(msg) => Ok(Some((fail_kind[0], msg)))
+      }
+    }
+  }
+}
+
+pub fn claim_title_for_test(thread : Int64, id : String) -> Int {
+  let _ = register_title_ask(thread, id)
+  title_revision(thread)
+}
+
+pub fn send_title_done(
+  box : host_runtime::Mailbox[Request],
+  thread : Int64,
+  title : String,
+  revision : Int,
+  id : String,
+  lang : String,
+  ws : String,
+) -> Result[host_http::Reply, String] {
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  let viewer = host_mesh::Viewer::{
+    sub: "u1",
+    email: "lin@example.com",
+    name: "Lin",
+    role: "owner",
+    workspace: ws,
+    device: "dev-1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+  let done = TitleDone::{
+    thread: thread,
+    title: title,
+    revision: revision,
+    id: id,
+    lang: lang,
+    viewer: viewer,
+    reply: ch,
+  }
+  if !box.send(Request::Titled(done)) {
+    return Err("failed to send Titled request")
+  }
+  wake()
+  match ch.recv_timeout(10000L) {
+    Ok(Some(rep)) => Ok(rep)
+    _ => Err("timeout waiting for Titled -> keep_title reply")
+  }
+}

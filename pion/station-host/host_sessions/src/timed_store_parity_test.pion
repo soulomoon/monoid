@@ -1,0 +1,210 @@
+// Real-SQLite parity tests for `station/test/timed.test.ts` exercising ordinary `station_store::Store`
+// business reads/writes (`create_session`, `get_session`, `get_thread`, `list_sessions`) and raw
+// `sql_db::Db` (`exec`, `run`, `all`, `first`) through the production `sql_db` timing hook and
+// process-wide `sql_db::take_query_window()` diagnostic consumer.
+
+import "base_codec"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn timed_test_open() -> station_store::Store {
+  match station_store::Store::open(":memory:") {
+    Ok(s) => s
+    Err(e) => panic("Store::open(:memory:) failed: " + e.message)
+  }
+}
+
+test "parity(timed): ordinary Store reads and writes time every SQL statement without bound-value leakage and skip quick calls" {
+  let store = timed_test_open()
+  let _ = store.tracker.take_stats()
+  let _ = sql_db::take_query_window()
+
+  let mut t : Int64 = 0L
+  let mut step : Int64 = station_store::SLOW_MS
+  store.db.set_timing_clock(Some(fn() -> Int64 {
+    let cur = t
+    t = t + step
+    cur
+  }))
+
+  // Ordinary business write + reads on real Store (no manual timed_* wrapper).
+  let created = store.insert_session(station_store::NewSession::{
+    key: "s-timed-1",
+    connect: "web",
+    sess_scope: "all",
+    title: Some("secret-title-words"),
+    created_by: Some("lin@example.com"),
+    created_by_sub: Some("sub-1"),
+    runtime: "claude",
+    profile: "default",
+    model: Some("sonnet"),
+    effort: Some("high"),
+    workspace: "/tmp/w",
+    cwd: None,
+    token: "secret-tok-value",
+    created_at: 1000L,
+    last_active_at: 1000L,
+    ws: None,
+    told_notes: 0L,
+  })
+  debug_assert(created.is_ok(), "insert_session ok")
+  let got = match store.get_session("s-timed-1") {
+    Ok(r) => r
+    Err(e) => panic("get_session failed: " + e.message)
+  }
+  debug_assert(got.is_some(), "get_session found row")
+  let th = store.get_thread(999L)
+  debug_assert(th.is_ok(), "get_thread ok")
+  let efforts = match store.efforts_used_by("lin@example.com", "claude", Some("sonnet"), 0L) {
+    Ok(rs) => rs
+    Err(e) => panic("efforts_used_by failed: " + e.message)
+  }
+  debug_assert(efforts.length() == 1, "efforts_used_by returned 1 row")
+
+  let stats = store.tracker.take_stats()
+  debug_assert(stats.count >= 4, "ordinary Store methods recorded in tracker")
+  debug_assert(stats.slow_count == stats.count, "all slow calls recorded")
+  debug_assert(stats.slow_events.length() >= 4, "slow_events populated")
+  let mut saw_get_session = false
+  let mut saw_get_thread = false
+  let mut saw_efforts = false
+  for ev in stats.slow_events {
+    if ev.by == "get_session" {
+      debug_assert(ev.rows == -1, "get_session (first/get) must omit row count (-1)")
+      saw_get_session = true
+    }
+    if ev.by == "get_thread" {
+      debug_assert(ev.rows == -1, "get_thread (first/get) must omit row count (-1)")
+      saw_get_thread = true
+    }
+    if ev.by == "efforts_used_by" {
+      debug_assert(ev.rows == 1, "efforts_used_by (all) records exact row count")
+      saw_efforts = true
+    }
+    debug_assert(!ev.sql.contains("secret-title-words") && !ev.sql.contains("secret-tok-value") && !ev.sql.contains("lin@example.com"), "bound parameter values never logged")
+  }
+  debug_assert(saw_get_session && saw_get_thread && saw_efforts, "ordinary business caller tags preserved and get/all rows distinguished")
+
+  // Process-wide diagnostic window also captured the slow queries and resets on take_query_window().
+  let win = sql_db::take_query_window()
+  debug_assert(win.count >= 4 && win.slow_count >= 4, "global query window recorded slow queries")
+  debug_assert(win.by.get("get_session").is_some() && win.by.get("efforts_used_by").is_some(), "global window buckets by business caller")
+  let empty_win = sql_db::take_query_window()
+  debug_assert(empty_win.count == 0 && empty_win.slow_count == 0 && empty_win.by.length() == 0, "take_query_window resets window")
+
+  // Foreground host_sessions writer (`attach_host_db`) feeds the global heartbeat query window,
+  // while an unhooked background `sql_db::Db::attach` stays isolated.
+  let tmp_dir = station_sys::tmpdir() + "/sf-fg-timed-" + host_shim::pid().to_string()
+  let _ = station_sys::mkdir_p(tmp_dir)
+  let db_path = tmp_dir + "/stillfail.db"
+  let _ = station_sys::unlink(db_path)
+  let seed = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  seed.close()
+  let _ = sql_db::take_query_window()
+
+  let fg_db = match attach_host_db(db_path) { Ok(d) => d; Err(e) => panic("attach_host_db: " + e.message) }
+  let mut fg_t = 0L
+  fg_db.set_timing_clock(Some(fn() -> Int64 { let cur = fg_t; fg_t = fg_t + station_store::SLOW_MS; cur }))
+  // Real production path (`chats.pion -> usual_effort -> efforts_used_by_db`) on foreground writer:
+  debug_assert(station_store::efforts_used_by_db(fg_db, false, "lin@example.com", "claude", Some("sonnet"), 0L).is_ok(), "fg_db efforts_used_by_db ok")
+  fg_db.close()
+  let fg_win = sql_db::take_query_window()
+  debug_assert(fg_win.count == 1 && fg_win.slow_count == 1 && fg_win.by.get("efforts_used_by").is_some(), "foreground attach_host_db feeds global heartbeat window under efforts_used_by")
+
+  let bg = match sql_db::Db::attach(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut bg_t = 0L
+  bg.set_timing_clock(Some(fn() -> Int64 { let cur = bg_t; bg_t = bg_t + station_store::SLOW_MS; cur }))
+  debug_assert(bg.all("SELECT key FROM sessions", []).is_ok(), "bg all ok")
+  bg.close()
+  let bg_win = sql_db::take_query_window()
+  debug_assert(bg_win.count == 0 && bg_win.slow_count == 0, "unhooked background Db does not pollute global window")
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(tmp_dir)
+
+  // Quick statements (< SLOW_MS, < WAITED_MS) produce zero slow events and zero wait buckets.
+  step = 1L
+  debug_assert(store.get_session("s-timed-1").is_ok(), "quick get_session ok")
+  let q_stats = store.tracker.take_stats()
+  debug_assert(q_stats.count == 1 && q_stats.slow_count == 0 && q_stats.slow_events.length() == 0 && q_stats.by.length() == 0, "quick call skipped from slow_events and by")
+  let _ = sql_db::take_query_window()
+  store.close()
+}
+
+test "parity(timed): failing slow exec and run statements (missing table and UNIQUE) are recorded and error propagates" {
+  let store = timed_test_open()
+  let mut t : Int64 = 0L
+  let mut step : Int64 = 0L
+  store.db.set_timing_clock(Some(fn() -> Int64 {
+    let cur = t
+    t = t + step
+    cur
+  }))
+
+  debug_assert(store.db.exec("CREATE TABLE u (a TEXT UNIQUE)").is_ok(), "create u")
+  debug_assert(store.db.run("INSERT INTO u (a) VALUES (?1)", [base_codec::json_str("x")]).is_ok(), "seed x")
+  let _ = store.tracker.take_stats()
+  let _ = sql_db::take_query_window()
+
+  step = station_store::SLOW_MS
+  // Slow UNIQUE violation via db.run.
+  let dup_res = store.db.run("INSERT INTO u (a) VALUES (?1)", [base_codec::json_str("x")])
+  debug_assert(dup_res.is_err(), "UNIQUE violation propagates")
+
+  // Slow missing-table failure via db.exec (matching station/test/timed.test.ts:52).
+  let exec_res = store.db.exec("SELECT * FROM no_such_table")
+  debug_assert(exec_res.is_err(), "db.exec missing table error propagates")
+
+  let stats = store.tracker.take_stats()
+  debug_assert(stats.slow_count == 2 && stats.slow_events.length() == 2, "both failing slow statements recorded")
+  debug_assert(stats.slow_events[0].by == "run" && stats.slow_events[0].rows == -1, "event 0 is run")
+  match stats.slow_events[0].failed {
+    Some(msg) => debug_assert(msg.contains("UNIQUE"), "UNIQUE failure captured: " + msg)
+    None => panic("expected failed error on UNIQUE")
+  }
+  debug_assert(stats.slow_events[1].by == "exec" && stats.slow_events[1].rows == -1 && stats.slow_events[1].sql == "SELECT * FROM no_such_table", "event 1 is exec")
+  match stats.slow_events[1].failed {
+    Some(msg) => debug_assert(msg.contains("no such table"), "exec missing table error captured: " + msg)
+    None => panic("expected failed error on exec missing table")
+  }
+  let _ = sql_db::take_query_window()
+  store.close()
+}
+
+test "parity(timed): WAITED_MS buckets accumulate by op in tracker and global window and reset cleanly" {
+  let store = timed_test_open()
+  let mut t : Int64 = 0L
+  let mut step : Int64 = 0L
+  store.db.set_timing_clock(Some(fn() -> Int64 {
+    let cur = t
+    t = t + step
+    cur
+  }))
+  debug_assert(store.db.exec("CREATE TABLE w (n INTEGER)").is_ok(), "create w")
+  let _ = store.tracker.take_stats()
+  let _ = sql_db::take_query_window()
+
+  step = 1L
+  debug_assert(store.db.all("SELECT n FROM w", []).is_ok(), "quick select")
+  step = station_store::WAITED_MS
+  debug_assert(store.db.all("SELECT n FROM w", []).is_ok(), "waited select 1")
+  debug_assert(store.db.all("SELECT n FROM w", []).is_ok(), "waited select 2")
+
+  let stats = store.tracker.take_stats()
+  debug_assert(stats.count == 3, "3 calls counted")
+  debug_assert(stats.total_ms == 1L + 2L * station_store::WAITED_MS, "total_ms matches")
+  debug_assert(stats.max_ms == station_store::WAITED_MS, "max_ms matches")
+  match stats.by.get("all") {
+    Some(b) => debug_assert(b.ms == 2L * station_store::WAITED_MS && b.calls == 2, "all bucket aggregated")
+    None => panic("all bucket missing")
+  }
+
+  let win = sql_db::take_query_window()
+  debug_assert(sql_db::format_longest_waits(win.by) == "all 40ms×2", "global window format_longest_waits")
+  let after = store.tracker.take_stats()
+  debug_assert(after.count == 0 && after.total_ms == 0L && after.by.length() == 0, "take_stats resets totals and by")
+  store.close()
+}

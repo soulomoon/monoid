@@ -1,0 +1,281 @@
+// Production parity tests for:
+// - station/test/actor-afresh-source.test.ts (O(1) runtime_session_source point lookup across 513 rows + subagent carry across 4 source modes)
+// - station/test/background-work-read.test.ts (awake check without deliveries/letter_deliveries reads, last_turn_of tie ordering, missing-session job fallback, restart recovery without pending count, and bounded autoarchive pending check across 2000 rows)
+
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn afb_temp_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-afb-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn afb_rm(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn afb_open_db(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("open db: " + e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  db
+}
+
+fn afb_seed_session(db : sql_db::Db, key : String, runtime : String, profile : String, rsid : Option[String]) -> Unit {
+  let rsid_j = match rsid { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,runtime_session_id,running,created_at,last_active_at) VALUES(?1,'cl',?1,?2,?3,'/w/' || ?1,?1,?4,0,1,1)",
+      [base_codec::json_str(key), base_codec::json_str(runtime), base_codec::json_str(profile), rsid_j],
+    ).is_ok(),
+    "seed session " + key,
+  )
+}
+
+fn afb_seed_deliveries(db : sql_db::Db, key : String, count : Int) -> Unit {
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(count + 1) {
+        let _ = t.run("INSERT INTO deliveries (thread, n, session) VALUES (999, ?1, ?2)", [base_codec::json_int(n), base_codec::json_str(key)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed deliveries",
+  )
+}
+
+test "parity(actor-afresh-source): switching accounts looks up only the runtime source it is leaving across 513 rows" {
+  let dir = afb_temp_dir("afresh-513")
+  let db = afb_open_db(dir + "/stillfail.db")
+  afb_seed_session(db, "s1", "claude", "cc", Some("old-512"))
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<513 {
+        let _ = t.run(
+          "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s1',?1,'cc',?2,'claude')",
+          [base_codec::json_str("old-" + i.to_string()), base_codec::json_int(i)],
+        )?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 513 runtime_sessions",
+  )
+  let mut runtime_rows_read = 0
+  let mut runtime_queries = 0
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], rows : Int, _steps : Int) -> Unit {
+    if sql.contains("runtime_sessions") {
+      runtime_queries += 1
+      runtime_rows_read += rows
+    }
+  }))
+  let note = starts_afresh_for(db, "s1", "old-512", "claude", "cc2", None)
+  db.set_query_observer(None)
+  debug_assert(note.is_some(), "profile switch cc -> cc2 must start afresh")
+  debug_assert(runtime_rows_read <= 2, "point lookup must read <= 2 runtime_sessions rows across 513 rows, got " + runtime_rows_read.to_string())
+  debug_assert(runtime_queries >= 1, "must have queried runtime_sessions")
+  db.close()
+  afb_rm(dir)
+}
+
+test "parity(background-work-read): awake check uses latest turns without reading deliveries or letter_deliveries" {
+  let dir = afb_temp_dir("bg-awake")
+  let db = afb_open_db(dir + "/stillfail.db")
+  let now = 1700000000000L
+  afb_seed_session(db, "waiting", "claude", "cc", None)
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('wait','waiting','input',?1,?1,'completed','waiting',600)",
+      [base_codec::json_int64(now)],
+    ).is_ok(),
+    "insert waiting turn",
+  )
+  afb_seed_deliveries(db, "waiting", 2000)
+  let mut touched_deliveries = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("deliveries") { touched_deliveries = true }
+  }))
+  let active = match awake_needs_hold_on_db(db, 0, fn() -> Array[station_jobs::JobRecord] { [] }, now) {
+    Ok(v) => v
+    Err(e) => panic("awake active: " + e.message)
+  }
+  let expired = match awake_needs_hold_on_db(db, 0, fn() -> Array[station_jobs::JobRecord] { [] }, now + 3600000L) {
+    Ok(v) => v
+    Err(e) => panic("awake expired: " + e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(!touched_deliveries, "awake check must never read deliveries or letter_deliveries")
+  debug_assert(active, "an unexpired wait keeps the machine awake")
+  debug_assert(!expired, "an expired wait does not keep the machine awake")
+  db.close()
+  afb_rm(dir)
+}
+
+test "parity(background-work-read): latest turns keep same-time ordering and missing-session jobs use job start time" {
+  let dir = afb_temp_dir("bg-turns-job")
+  let db = afb_open_db(dir + "/stillfail.db")
+  afb_seed_session(db, "s", "claude", "cc", None)
+  afb_seed_session(db, "empty", "claude", "cc", None)
+  debug_assert(
+    db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('first','s','input',1,2,'completed','final',NULL)", []).is_ok(),
+    "insert first turn",
+  )
+  debug_assert(
+    db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('second','s','input',1,3,'completed','waiting',10)", []).is_ok(),
+    "insert second turn with same started_at=1",
+  )
+  let turns = match last_turns_of(db, ["s", "empty", "missing", "s"]) { Ok(m) => m; Err(e) => panic("last_turns_of: " + e.message) }
+  let keys = turns.keys()
+  debug_assert(keys.length() == 2 && turns.contains("s") && turns.contains("empty"), "batch last_turns_of keys must be {s, empty}, got " + keys.join(","))
+  debug_assert(!turns.contains("missing"), "missing session must be absent from last_turns_of")
+  match turns.get("s") {
+    Some(Some(row)) => {
+      debug_assert(text_column(row, "id") == "second", "same-time tie must pick higher rowid")
+      debug_assert(text_column(row, "declared") == "waiting", "latest declared must be waiting")
+    }
+    _ => panic("expected Some(Some(row)) for s")
+  }
+  match turns.get("empty") {
+    Some(None) => ()
+    _ => panic("empty session must map to Some(None)")
+  }
+  let last_s = match readops_chats::last_turn_of(db, "s") { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(field(last_s, "id") == "second" && field(last_s, "declared") == "waiting", "single last_turn_of matches batch")
+
+  // A job whose session is missing from `sessions` uses its own start time, even if an old turn remains in `turns`.
+  let now = 1700000000000L
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('old','gone','input',?1,?2,'completed','final')",
+      [base_codec::json_int64(now - 20000000L), base_codec::json_int64(now - 19000000L)],
+    ).is_ok(),
+    "insert old orphan turn for missing session gone",
+  )
+  let job = stored_job(station_store::JobRecord::{
+    id: "job",
+    session_key: "gone",
+    name: "work",
+    command: "true",
+    cwd: "/",
+    port: None,
+    token: "job",
+    state: "running",
+    pgid: None,
+    exit_code: None,
+    started_at: now,
+    ended_at: None,
+    restarts: 0L,
+    log: "/dev/null",
+    watch: false,
+    queued: None,
+    screen: None,
+    size: None,
+    small: None,
+    ran_at: None,
+  })
+  let mut touched_deliveries = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("deliveries") { touched_deliveries = true }
+  }))
+  let holds = match awake_needs_hold_on_db(db, 0, fn() -> Array[station_jobs::JobRecord] { [job] }, now) {
+    Ok(v) => v
+    Err(e) => panic("awake missing-session job: " + e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(!touched_deliveries, "missing-session job awake check must not touch deliveries")
+  debug_assert(holds, "job whose session is missing must use its own started_at even with an old turn")
+  db.close()
+  afb_rm(dir)
+}
+
+test "parity(background-work-read): restart recovery and idle autoarchive avoid counting 2000 pending deliveries" {
+  let dir = afb_temp_dir("bg-recover-archive")
+  let db = afb_open_db(dir + "/stillfail.db")
+  let now = 1700000000000L
+  afb_seed_session(db, "waiting", "claude", "cc", None)
+  afb_seed_session(db, "refill", "claude", "cc", None)
+  afb_seed_session(db, "idle", "claude", "cc", None)
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('wait','waiting','input',?1,?1,'completed','waiting',600)",
+      [base_codec::json_int64(now)],
+    ).is_ok(),
+    "insert waiting turn",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail) VALUES('limited','refill','input',?1,?1,'failed','rate_limit:quota')",
+      [base_codec::json_int64(now)],
+    ).is_ok(),
+    "insert refill turn",
+  )
+  afb_seed_deliveries(db, "waiting", 2000)
+
+  // 1) Restart recovery reads latest turns without touching deliveries/letter_deliveries.
+  let owner = wt_test_owner(dir)
+  let mut recover_touched_deliveries = false
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("deliveries") { recover_touched_deliveries = true }
+  }))
+  restore_waiting_timers(db, owner, Map::new(), now, 1000L)
+  db.set_query_observer(None)
+  debug_assert(!recover_touched_deliveries, "restart recovery must not read deliveries or letter_deliveries")
+  debug_assert(owner.waiting.contains("waiting"), "waiting session timer must be restored")
+  debug_assert(owner.waiting.contains("refill"), "rate_limit refill session must be restored")
+
+  // 2) Idle autoarchive checks pending delivery in O(1) without scanning 2,000 rows.
+  afb_seed_deliveries(db, "idle", 2000)
+  debug_assert(db.run("INSERT INTO letter_deliveries(thread,n,session) VALUES(999,1,'idle')", []).is_ok(), "insert letter delivery")
+  let del_plan = abp_explain(db, "SELECT 1 FROM deliveries INDEXED BY deliveries_pending WHERE session = ?1 AND delivered_at IS NULL LIMIT 1", [base_codec::json_str("idle")])
+  let let_plan = abp_explain(db, "SELECT 1 FROM letter_deliveries INDEXED BY letter_deliveries_pending WHERE session = ?1 AND delivered_at IS NULL LIMIT 1", [base_codec::json_str("idle")])
+  debug_assert(del_plan.contains("deliveries_pending") && !del_plan.contains("SCAN "), "deliveries plan: " + del_plan)
+  debug_assert(let_plan.contains("letter_deliveries_pending") && !let_plan.contains("SCAN "), "letter_deliveries plan: " + let_plan)
+
+  let _ = station_store::install_archive_mark_index(db)
+  let _ = builders_core::archive_marks_step(db, limit=256)
+  let _ = station_store::install_session_binding_index(db)
+  let _ = builders_core::session_bindings_step(db, limit=256)
+  let jobs = abp_jobs(dir)
+  let later = now + 3L * 86400000L
+
+  let mut max_del_steps = 0
+  let mut del_rows = 0
+  db.set_query_observer(Some(fn(sql : String, p : Array[base_codec::Json], rows : Int, steps : Int) -> Unit {
+    if (sql.contains("FROM deliveries") || sql.contains("FROM letter_deliveries")) && p.length() > 0 && p[0] is Str("idle") {
+      del_rows += rows
+      if steps > max_del_steps { max_del_steps = steps }
+    }
+  }))
+  autoarchive_pass_with_hooks(db, jobs, owner, 1.0, false, later, fn() -> Unit {})
+  db.set_query_observer(None)
+  let arch1 = match db.first("SELECT archived_at FROM sessions WHERE key='idle'", []) { Ok(Some(r)) => sql_db::row_val(r, "archived_at"); _ => panic("select idle") }
+  debug_assert(arch1 is Null, "orphaned message delivery must prevent archiving")
+  debug_assert(del_rows == 1, "must examine only 1 pending delivery row out of 2000, got " + del_rows.to_string())
+  debug_assert(max_del_steps < 100, "pending check VM steps must be O(1), got " + max_del_steps.to_string())
+
+  // Clear deliveries -> orphaned letter_delivery still prevents archiving with 1 row examined.
+  debug_assert(db.run("DELETE FROM deliveries WHERE session='idle'", []).is_ok(), "delete deliveries")
+  del_rows = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _steps : Int) -> Unit {
+    if sql.contains("FROM letter_deliveries") { del_rows += rows }
+  }))
+  autoarchive_pass_with_hooks(db, jobs, owner, 1.0, false, later, fn() -> Unit {})
+  db.set_query_observer(None)
+  let arch2 = match db.first("SELECT archived_at FROM sessions WHERE key='idle'", []) { Ok(Some(r)) => sql_db::row_val(r, "archived_at"); _ => panic("select idle 2") }
+  debug_assert(arch2 is Null, "orphaned letter delivery must prevent archiving")
+  debug_assert(del_rows == 1, "must examine only 1 pending letter_delivery row, got " + del_rows.to_string())
+
+  // Clear letter_deliveries -> idle session is archived.
+  debug_assert(db.run("DELETE FROM letter_deliveries WHERE session='idle'", []).is_ok(), "delete letter_deliveries")
+  autoarchive_pass_with_hooks(db, jobs, owner, 1.0, false, later, fn() -> Unit {})
+  let arch3 = match db.first("SELECT archived_at FROM sessions WHERE key='idle'", []) { Ok(Some(r)) => sql_db::row_val(r, "archived_at"); _ => panic("select idle 3") }
+  debug_assert(!(arch3 is Null), "idle session must archive once pending deliveries and letters are gone")
+  db.close()
+  afb_rm(dir)
+}

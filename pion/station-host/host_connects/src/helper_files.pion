@@ -1,0 +1,856 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "http"
+import "station_common"
+import "station_sys"
+
+// Protected macOS folder proxy through still.fail Helper (station/src/helper/files.ts, station/src/drive/fs.ts).
+// Routes `files.*` operations for macOS privacy-protected folders (Documents, Desktop, Downloads, mounted disks)
+// over the Helper's authenticated socket with scope/protect enforcement, `restart` retry, grant state caching,
+// 2 s freshness window, and 30 s failure backoff.
+
+let HELPER_ACCESS_FRESH_MS : Int64 = 2000L
+let HELPER_FAILED_BACKOFF_MS : Int64 = 30000L
+let HELPER_MOUNTS_FRESH_MS : Int64 = 2000L
+let HELPER_VOLUME_FRESH_MS : Int64 = 2000L
+let HELPER_HOME_GRANTS : Array[(String, String)] = [
+  ("Documents", "documents"),
+  ("Desktop", "desktop"),
+  ("Downloads", "downloads"),
+]
+let HELPER_FOLDER_GRANTS : Array[String] = ["documents", "desktop", "downloads", "removable", "network"]
+
+fn helper_path_under_ci(path : String, top : String) -> Bool {
+  let lp = http::ascii_lower(path)
+  let lt = http::ascii_lower(top)
+  lp == lt || lp.starts_with(lt + "/")
+}
+
+/// Classifies `path` by name and known `mounts` without touching disk.
+/// Returns `Some((top, false))` for home grants or non-`/Volumes` mounts, `Some((top, true))` for `/Volumes/<disk>`,
+/// or `None` for unprotected/iCloud paths.
+fn protected_top_by_name(path : String, home : String, mounts : Array[String]) -> Option[(String, Bool)] {
+  if home != "" {
+    for pair in HELPER_HOME_GRANTS {
+      let top = drive_join(home, pair.0)
+      if helper_path_under_ci(path, top) { return Some((top, false)) }
+    }
+    for non_helper in ["Library/Mobile Documents", "Library/CloudStorage"] {
+      let top = drive_join(home, non_helper)
+      if helper_path_under_ci(path, top) { return None }
+    }
+  }
+  let lp = http::ascii_lower(path)
+  let mut best_mount = ""
+  for m in mounts {
+    if !lp.starts_with("/volumes/") && helper_path_under_ci(path, m) && m.length() > best_mount.length() {
+      best_mount = m
+    }
+  }
+  if best_mount != "" { return Some((best_mount, false)) }
+  if lp.starts_with("/volumes/") {
+    let rest = path.slice(9, path.length())
+    let slash = rest.index_of("/")
+    let disk = if slash < 0 { rest } else { rest.slice(0, slash) }
+    if disk != "" { return Some(("/Volumes/" + disk, true)) }
+  }
+  None
+}
+
+/// Returns the macOS protected top folder that `path` falls under (for Helper routing), or `None` when reached directly.
+fn protected_top_of(path : String, home : String, mounts : Array[String] = []) -> Option[String] {
+  match protected_top_by_name(path, home, mounts) {
+    None => None
+    Some((top, false)) => Some(top)
+    Some((top, true)) => match stat_nofollow(top) {
+      Ok(st) if !st.is_symlink => Some(top)
+      _ => None
+    }
+  }
+}
+
+struct HelperBackend {
+  request : (Array[(String, base_codec::Json)], Int) -> Result[base_codec::Json, HelperRefusal]
+  stream_read : (Array[(String, base_codec::Json)], Int, (Bytes) -> Result[Unit, HelperRefusal]) -> Result[(base_codec::Json, Int64), HelperRefusal]
+  stream_write : (Array[(String, base_codec::Json)], Bytes, Int64, Int) -> Result[(Int64, Bool), HelperRefusal]
+  restarted : (Int64) -> Result[Unit, String]
+  show_window : (String, base_codec::Json, Option[String], Bool) -> (String, base_codec::Json)
+  is_cancelled : () -> Bool
+  fetch_mounts : () -> Option[Array[String]]
+}
+
+struct HelperFiles {
+  helper : DesktopHelper
+  home : String
+  dirty : Option[Channel[Bool]]
+  changed_count : AtomicInt
+  grant_of : Mutex[Map[String, String]]
+  states : Mutex[Map[String, String]]
+  checked_at : Mutex[Map[String, Int64]]
+  failed_at : Mutex[Array[Int64]]
+  in_flight : Mutex[Map[String, Array[Channel[Unit]]]]
+  mounts : Mutex[Array[String]]
+  mounts_at : Mutex[Array[Int64]]
+  mounts_in_flight : Mutex[Map[String, Array[Channel[Unit]]]]
+  volumes_is : Mutex[Map[String, String]]
+  volumes_at : Mutex[Map[String, Int64]]
+  root_states : Mutex[Map[String, String]]
+}
+
+fn parse_mount_output(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  for line in raw.split("\n") {
+    let at = line.index_of(" on ")
+    if at < 0 { continue }
+    let with_options = line.slice(at + 4, line.length())
+    let end = with_options.index_of(" (")
+    if end < 0 { continue }
+    let path = with_options.slice(0, end)
+    if path == "" || path == "/" || path == "/dev" || path.starts_with("/System/Volumes/") || path.starts_with("/Volumes/") || out.contains(path) { continue }
+    out.push(path)
+  }
+  out
+}
+
+fn HelperFiles::new(
+  helper : DesktopHelper,
+  home : String,
+  dirty : Option[Channel[Bool]] = None,
+) -> HelperFiles {
+  let hf = HelperFiles::{
+    helper,
+    home,
+    dirty,
+    changed_count: AtomicInt::new(0),
+    grant_of: Mutex::new(Map::new()),
+    states: Mutex::new(Map::new()),
+    checked_at: Mutex::new(Map::new()),
+    failed_at: Mutex::new([-1000000000L]),
+    in_flight: Mutex::new(Map::new()),
+    mounts: Mutex::new([]),
+    mounts_at: Mutex::new([-1000000000L]),
+    mounts_in_flight: Mutex::new(Map::new()),
+    volumes_is: Mutex::new(Map::new()),
+    volumes_at: Mutex::new(Map::new()),
+    root_states: Mutex::new(Map::new()),
+  }
+  if let Some(status) = helper.cached_status() {
+    hf.sync_from_status(status, false)
+  }
+  hf
+}
+
+fn HelperFiles::mounts_snapshot(self : HelperFiles) -> Array[String] {
+  let m = self.mounts.lock()
+  let out : Array[String] = []
+  for p in m { out.push(p) }
+  self.mounts.unlock()
+  out
+}
+
+fn HelperFiles::set_mounts(self : HelperFiles, ms : Array[String]) -> Unit {
+  let now = self.now_ms()
+  let _ = self.mounts.lock()
+  self.mounts.set(ms)
+  self.mounts.unlock()
+  let at = self.mounts_at.lock()
+  at[0] = now
+  self.mounts_at.unlock()
+}
+
+fn fetch_platform_mounts(w : World, stop : host_runtime::CancelToken) -> Option[Array[String]] {
+  if station_sys::os_name() != "darwin" || host_runtime::cancelled(stop) { return Some([]) }
+  match host_upkeep::command(w, stop, ["/sbin/mount"], 1500) {
+    Ok(raw) => Some(parse_mount_output(raw))
+    Err(_) => None
+  }
+}
+
+/// Returns the cached mount table when within `HELPER_MOUNTS_FRESH_MS` (2 s) unless `force` is true; otherwise
+/// coalesces an off-actor refresh via `fetch` (preserving the prior snapshot on failure).
+fn HelperFiles::mounts_soon_with(
+  self : HelperFiles,
+  fetch : () -> Option[Array[String]],
+  force : Bool = false,
+) -> Array[String] {
+  let now = self.now_ms()
+  if !force {
+    let at = self.mounts_at.lock()
+    let fresh = now - at[0] <= HELPER_MOUNTS_FRESH_MS
+    self.mounts_at.unlock()
+    if fresh { return self.mounts_snapshot() }
+  }
+  let imap = self.mounts_in_flight.lock()
+  if !force {
+    let at2 = self.mounts_at.lock()
+    let fresh2 = self.now_ms() - at2[0] <= HELPER_MOUNTS_FRESH_MS
+    self.mounts_at.unlock()
+    if fresh2 {
+      self.mounts_in_flight.unlock()
+      return self.mounts_snapshot()
+    }
+  }
+  match imap.get("mounts") {
+    Some(chs) => {
+      let ch : Channel[Unit] = Channel::new(1)
+      chs.push(ch)
+      self.mounts_in_flight.unlock()
+      let _ = ch.recv()
+      return self.mounts_snapshot()
+    }
+    None => {
+      imap.set("mounts", [])
+      self.mounts_in_flight.unlock()
+    }
+  }
+  let res = fetch()
+  let done_at = self.now_ms()
+  let imap2 = self.mounts_in_flight.lock()
+  if let Some(ms) = res {
+    let _ = self.mounts.lock()
+    self.mounts.set(ms)
+    self.mounts.unlock()
+  }
+  let at3 = self.mounts_at.lock()
+  at3[0] = done_at
+  self.mounts_at.unlock()
+  let wake = imap2.get("mounts").unwrap_or([])
+  imap2.remove("mounts")
+  self.mounts_in_flight.unlock()
+  for ch in wake { let _ = ch.send(()) }
+  self.mounts_snapshot()
+}
+
+fn HelperFiles::mounts_soon(self : HelperFiles, w : World, stop : host_runtime::CancelToken) -> Array[String] {
+  self.mounts_soon_with(fn() -> Option[Array[String]] { fetch_platform_mounts(w, stop) })
+}
+
+/// Refreshes non-`/Volumes` mount points off-actor (coalesced with `mounts_soon`).
+fn HelperFiles::refresh_mounts(self : HelperFiles, w : World, stop : host_runtime::CancelToken) -> Unit {
+  if station_sys::os_name() != "darwin" || host_runtime::cancelled(stop) { return }
+  let _ = self.mounts_soon_with(fn() -> Option[Array[String]] { fetch_platform_mounts(w, stop) }, force=true)
+}
+
+fn HelperFiles::cached_root_state(self : HelperFiles, path : String) -> Option[String] {
+  let m = self.root_states.lock()
+  let v = m.get(path)
+  self.root_states.unlock()
+  v
+}
+
+fn HelperFiles::set_cached_root_state(self : HelperFiles, path : String, state : String) -> Unit {
+  let m = self.root_states.lock()
+  m.set(path, state)
+  self.root_states.unlock()
+}
+
+/// Non-blocking `/Volumes/<disk>` classification from cached state only (never calls `stat_nofollow` on actor).
+fn HelperFiles::volume_cached(self : HelperFiles, top : String) -> Option[String] {
+  let now = self.now_ms()
+  let vim = self.volumes_is.lock()
+  let vat = self.volumes_at.lock()
+  let is_opt = vim.get(top)
+  let fresh = match vat.get(top) { Some(at) => now - at <= HELPER_VOLUME_FRESH_MS; None => false }
+  self.volumes_at.unlock()
+  self.volumes_is.unlock()
+  if is_opt == Some("link") || (fresh && is_opt == Some("none")) { return None }
+  Some(top)
+}
+
+/// Off-actor `/Volumes/<disk>` classification with 2 s cache TTL (matches `station/src/drive/fs.ts` `lookVolume`).
+fn HelperFiles::volume_soon(self : HelperFiles, top : String) -> Option[String] {
+  let now = self.now_ms()
+  let vim = self.volumes_is.lock()
+  let vat = self.volumes_at.lock()
+  let cached = match (vim.get(top), vat.get(top)) {
+    (Some(v), Some(at)) if now - at <= HELPER_VOLUME_FRESH_MS => Some(v)
+    _ => None
+  }
+  self.volumes_at.unlock()
+  self.volumes_is.unlock()
+  let kind = match cached {
+    Some(v) => v
+    None => {
+      let v = match stat_nofollow(top) {
+        Ok(st) if st.is_symlink => "link"
+        Ok(_) => "disk"
+        Err(_) => "none"
+      }
+      let vim2 = self.volumes_is.lock()
+      let vat2 = self.volumes_at.lock()
+      vim2.set(top, v)
+      vat2.set(top, self.now_ms())
+      self.volumes_at.unlock()
+      self.volumes_is.unlock()
+      v
+    }
+  }
+  if kind == "disk" { Some(top) } else { None }
+}
+
+/// Actor-safe protected-folder classification using cached mounts and cached `/Volumes` state (zero disk I/O).
+fn HelperFiles::protected_top_cached(self : HelperFiles, path : String) -> Option[String] {
+  match protected_top_by_name(path, self.home, self.mounts_snapshot()) {
+    None => None
+    Some((top, false)) => Some(top)
+    Some((top, true)) => self.volume_cached(top)
+  }
+}
+
+/// Off-actor protected-folder classification using refreshed `mounts` and 2 s-cached `stat_nofollow` on `/Volumes`.
+fn HelperFiles::protected_top_soon(self : HelperFiles, path : String, mounts : Array[String]) -> Option[String] {
+  match protected_top_by_name(path, self.home, mounts) {
+    None => None
+    Some((top, false)) => Some(top)
+    Some((top, true)) => self.volume_soon(top)
+  }
+}
+
+fn HelperFiles::live_backend(self : HelperFiles, w : World, stop : host_runtime::CancelToken) -> HelperBackend {
+  let helper = self.helper
+  HelperBackend::{
+    request: fn(fields : Array[(String, base_codec::Json)], timeout : Int) -> Result[base_codec::Json, HelperRefusal] {
+      helper.request_rich(w, stop, fields, timeout=timeout)
+    },
+    stream_read: fn(fields : Array[(String, base_codec::Json)], timeout : Int, on_chunk : (Bytes) -> Result[Unit, HelperRefusal]) -> Result[(base_codec::Json, Int64), HelperRefusal] {
+      helper.stream_read(w, stop, fields, timeout, on_chunk)
+    },
+    stream_write: fn(fields : Array[(String, base_codec::Json)], data : Bytes, at_least : Int64, timeout : Int) -> Result[(Int64, Bool), HelperRefusal] {
+      helper.stream_write(w, stop, fields, data, at_least, timeout)
+    },
+    restarted: fn(pid : Int64) -> Result[Unit, String] {
+      helper.restarted(w, stop, pid)
+    },
+    show_window: fn(grant : String, words_json : base_codec::Json, path : Option[String], again : Bool) -> (String, base_codec::Json) {
+      helper.show_grant_window(w, stop, grant, words_json, path, again)
+    },
+    is_cancelled: fn() -> Bool { host_runtime::cancelled(stop) },
+    fetch_mounts: fn() -> Option[Array[String]] { fetch_platform_mounts(w, stop) },
+  }
+}
+
+fn HelperFiles::notify_changed(self : HelperFiles) -> Unit {
+  let _ = self.changed_count.fetch_add(1)
+  if let Some(ch) = self.dirty { let _ = ch.send(true) }
+}
+
+fn HelperFiles::now_ms(self : HelperFiles) -> Int64 {
+  self.helper.now_ms()
+}
+
+fn HelperFiles::home_grant(self : HelperFiles, top : String) -> Option[String] {
+  if self.home == "" { return None }
+  let lower = http::ascii_lower(top)
+  for pair in HELPER_HOME_GRANTS {
+    if lower == http::ascii_lower(drive_join(self.home, pair.0)) { return Some(pair.1) }
+  }
+  None
+}
+
+fn HelperFiles::known(self : HelperFiles, top : String) -> Option[(String, String)] {
+  let gmap = self.grant_of.lock()
+  let grant_opt = match gmap.get(top) { Some(g) => Some(g); None => self.home_grant(top) }
+  self.grant_of.unlock()
+  let smap = self.states.lock()
+  let out = match grant_opt {
+    Some(g) => match smap.get(g) { Some(s) => Some((g, s)); None => None }
+    None => None
+  }
+  self.states.unlock()
+  out
+}
+
+fn HelperFiles::sync_from_status(self : HelperFiles, status : base_codec::Json, notify : Bool) -> Unit {
+  let files = match base_codec::json_get(status, "files") { Some(f) => f; None => return }
+  let all = station_common::json_str_field(files, "all") == Some("granted")
+  let fa = self.failed_at.lock()
+  fa[0] = -1000000000L
+  self.failed_at.unlock()
+  let smap = self.states.lock()
+  let mut changed = false
+  for grant in HELPER_FOLDER_GRANTS {
+    let raw = if all { Some("granted") } else { station_common::json_str_field(files, grant) }
+    match raw {
+      Some(v) if v == "granted" || v == "denied" || v == "unknown" => {
+        if smap.get(grant) != Some(v) {
+          smap.set(grant, v)
+          changed = true
+        }
+      }
+      _ => ()
+    }
+  }
+  self.states.unlock()
+  if changed && notify { self.notify_changed() }
+}
+
+fn HelperFiles::on_grants_changed(self : HelperFiles) -> Array[String] {
+  let fa = self.failed_at.lock()
+  fa[0] = -1000000000L
+  self.failed_at.unlock()
+  let cmap = self.checked_at.lock()
+  for k in cmap.keys() { cmap.remove(k) }
+  self.checked_at.unlock()
+  let gmap = self.grant_of.lock()
+  let tops = gmap.keys()
+  self.grant_of.unlock()
+  tops
+}
+
+/// Refreshes folder grants for `tops` not yet known granted: deduplicates concurrent in-flight lookups,
+/// reuses lookups within `HELPER_ACCESS_FRESH_MS` (2 s), and backs off `HELPER_FAILED_BACKOFF_MS` (30 s) on error.
+fn HelperFiles::refresh_with(self : HelperFiles, backend : HelperBackend, tops : Array[String]) -> Unit {
+  let unique : Array[String] = []
+  for t in tops { if !unique.contains(t) { unique.push(t) } }
+  if unique.length() == 0 { return }
+  let now = self.now_ms()
+  let waiters : Array[Channel[Unit]] = []
+  let asking : Array[String] = []
+  let imap = self.in_flight.lock()
+  let gmap = self.grant_of.lock()
+  let smap = self.states.lock()
+  let cmap = self.checked_at.lock()
+  let fa = self.failed_at.lock()
+  for t in unique {
+    match imap.get(t) {
+      Some(chs) => {
+        let ch : Channel[Unit] = Channel::new(1)
+        chs.push(ch)
+        waiters.push(ch)
+        continue
+      }
+      None => ()
+    }
+    let grant_opt = match gmap.get(t) { Some(g) => Some(g); None => self.home_grant(t) }
+    let already_granted = match grant_opt {
+      Some(g) => smap.get(g) == Some("granted")
+      None => false
+    }
+    if already_granted { continue }
+    match cmap.get(t) {
+      Some(last) if now - last < HELPER_ACCESS_FRESH_MS => continue
+      _ => ()
+    }
+    asking.push(t)
+  }
+  let should_query = asking.length() > 0 && now - fa[0] >= HELPER_FAILED_BACKOFF_MS
+  if should_query {
+    for t in asking { imap.set(t, []) }
+  }
+  self.failed_at.unlock()
+  self.checked_at.unlock()
+  self.states.unlock()
+  self.grant_of.unlock()
+  self.in_flight.unlock()
+
+  if should_query {
+    let paths_json : Array[base_codec::Json] = []
+    for t in asking { paths_json.push(base_codec::json_str(t)) }
+    let req_fn = backend.request
+    let res = req_fn([("op", base_codec::json_str("files.access")), ("paths", base_codec::json_arr(paths_json))], 3000)
+    let at = self.now_ms()
+    let wake : Array[Channel[Unit]] = []
+    let mut changed = false
+    let imap2 = self.in_flight.lock()
+    let gmap2 = self.grant_of.lock()
+    let smap2 = self.states.lock()
+    let cmap2 = self.checked_at.lock()
+    let fa2 = self.failed_at.lock()
+    match res {
+      Ok(doc) => {
+        fa2[0] = -1000000000L
+        for t in asking { cmap2.set(t, at) }
+        for row in parse_files_access_rows(doc) {
+          let (p, g, s) = row
+          if g != "" {
+            gmap2.set(p, g)
+            cmap2.set(p, at)
+            if smap2.get(g) != Some(s) {
+              smap2.set(g, s)
+              changed = true
+            }
+          }
+        }
+      }
+      Err(_) => {
+        fa2[0] = at
+      }
+    }
+    for t in asking {
+      match imap2.get(t) {
+        Some(chs) => { for ch in chs { wake.push(ch) } }
+        None => ()
+      }
+      imap2.remove(t)
+    }
+    self.failed_at.unlock()
+    self.checked_at.unlock()
+    self.states.unlock()
+    self.grant_of.unlock()
+    self.in_flight.unlock()
+    for ch in wake { let _ = ch.send(()) }
+    if changed { self.notify_changed() }
+  }
+  for ch in waiters { let _ = ch.recv() }
+}
+
+fn HelperFiles::refresh(self : HelperFiles, w : World, stop : host_runtime::CancelToken, tops : Array[String]) -> Unit {
+  let _ = self.mounts_soon(w, stop)
+  self.refresh_with(self.live_backend(w, stop), tops)
+}
+
+fn HelperFiles::confirm(self : HelperFiles, path : String) -> Unit {
+  if path == "" { return }
+  let gmap = self.grant_of.lock()
+  let smap = self.states.lock()
+  let mut changed = false
+  for top in gmap.keys() {
+    if helper_path_under_ci(path, top) {
+      if let Some(g) = gmap.get(top) {
+        if smap.get(g) != Some("granted") {
+          smap.set(g, "granted")
+          changed = true
+        }
+      }
+    }
+  }
+  if self.home != "" {
+    for pair in HELPER_HOME_GRANTS {
+      let top = drive_join(self.home, pair.0)
+      if helper_path_under_ci(path, top) {
+        if smap.get(pair.1) != Some("granted") {
+          smap.set(pair.1, "granted")
+          changed = true
+        }
+      }
+    }
+  }
+  self.states.unlock()
+  self.grant_of.unlock()
+  if changed { self.notify_changed() }
+}
+
+fn HelperFiles::ask_with(self : HelperFiles, backend : HelperBackend, grant : String, top : String, words : host_upkeep::Words) -> String {
+  if top != "" && grant != "" {
+    let gmap = self.grant_of.lock()
+    gmap.set(top, grant)
+    self.grant_of.unlock()
+  }
+  let show_fn = backend.show_window
+  let (win, _) = show_fn(grant, files_words_json(words), if top != "" { Some(top) } else { None }, false)
+  win
+}
+
+fn HelperFiles::learn_refusal(self : HelperFiles, r : HelperRefusal) -> Unit {
+  if r.code != "grant" || r.grant == "" || r.state == "" { return }
+  if r.top != "" {
+    let gmap = self.grant_of.lock()
+    gmap.set(r.top, r.grant)
+    self.grant_of.unlock()
+  }
+  let smap = self.states.lock()
+  let changed = smap.get(r.grant) != Some(r.state)
+  if changed { smap.set(r.grant, r.state) }
+  self.states.unlock()
+  if changed { self.notify_changed() }
+}
+
+fn helper_json_str_arr(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs { out.push(base_codec::json_str(x)) }
+  base_codec::json_arr(out)
+}
+
+fn HelperFiles::request_op(
+  self : HelperFiles,
+  backend : HelperBackend,
+  op : String,
+  fields : Array[(String, base_codec::Json)],
+  roots : Array[String],
+  protect : Array[String],
+  confirm_path : String,
+  timeout : Int = 15000,
+) -> Result[base_codec::Json, HelperRefusal] {
+  let req_fn = backend.request
+  let restarted_fn = backend.restarted
+  let cancelled_fn = backend.is_cancelled
+  for attempt in 0..<2 {
+    if cancelled_fn() { return Err(helper_refusal("EIO", "station stopping")) }
+    let req : Array[(String, base_codec::Json)] = [("op", base_codec::json_str(op))]
+    for f in fields { req.push(f) }
+    req.push(("roots", helper_json_str_arr(roots)))
+    req.push(("protect", helper_json_str_arr(protect)))
+    match req_fn(req, timeout) {
+      Ok(doc) => {
+        self.confirm(confirm_path)
+        return Ok(doc)
+      }
+      Err(r) => {
+        if r.code == "restart" && attempt == 0 && r.pid > 0L {
+          if restarted_fn(r.pid).is_ok() { continue }
+        }
+        self.learn_refusal(r)
+        return Err(r)
+      }
+    }
+  }
+  Err(helper_refusal("EIO", "still.fail Helper did not answer"))
+}
+
+fn HelperFiles::stream_read_op(
+  self : HelperFiles,
+  backend : HelperBackend,
+  path : String,
+  offset : Int64,
+  length : Int64,
+  roots : Array[String],
+  protect : Array[String],
+  on_chunk : (Bytes) -> Result[Unit, HelperRefusal],
+) -> Result[(base_codec::Json, Int64), HelperRefusal] {
+  let read_fn = backend.stream_read
+  let restarted_fn = backend.restarted
+  let cancelled_fn = backend.is_cancelled
+  for attempt in 0..<2 {
+    if cancelled_fn() { return Err(helper_refusal("EIO", "station stopping")) }
+    let req : Array[(String, base_codec::Json)] = [
+      ("op", base_codec::json_str("files.read")),
+      ("path", base_codec::json_str(path)),
+      ("offset", base_codec::json_int64(offset)),
+      ("length", base_codec::json_int64(length)),
+      ("roots", helper_json_str_arr(roots)),
+      ("protect", helper_json_str_arr(protect)),
+    ]
+    match read_fn(req, 30000, on_chunk) {
+      Ok(res) => {
+        self.confirm(path)
+        return Ok(res)
+      }
+      Err(r) => {
+        if r.code == "restart" && attempt == 0 && r.pid > 0L {
+          if restarted_fn(r.pid).is_ok() { continue }
+        }
+        self.learn_refusal(r)
+        return Err(r)
+      }
+    }
+  }
+  Err(helper_refusal("EIO", "still.fail Helper did not answer"))
+}
+
+fn HelperFiles::stream_write_op(
+  self : HelperFiles,
+  backend : HelperBackend,
+  path : String,
+  offset : Int64,
+  data : Bytes,
+  create : Bool,
+  at_least : Int64,
+  truncate : Option[Int64],
+  sync : Bool,
+  roots : Array[String],
+  protect : Array[String],
+) -> Result[(Int64, Bool), HelperRefusal] {
+  let write_fn = backend.stream_write
+  let restarted_fn = backend.restarted
+  let cancelled_fn = backend.is_cancelled
+  for attempt in 0..<2 {
+    if cancelled_fn() { return Err(helper_refusal("EIO", "station stopping")) }
+    let req : Array[(String, base_codec::Json)] = [
+      ("op", base_codec::json_str("files.write")),
+      ("path", base_codec::json_str(path)),
+      ("offset", base_codec::json_int64(offset)),
+      ("length", base_codec::json_int(data.length())),
+      ("create", base_codec::json_bool(create)),
+      ("roots", helper_json_str_arr(roots)),
+      ("protect", helper_json_str_arr(protect)),
+    ]
+    match truncate { Some(t) => req.push(("truncate", base_codec::json_int64(t))); None => () }
+    if sync { req.push(("sync", base_codec::json_bool(true))) }
+    match write_fn(req, data, at_least, 30000) {
+      Ok(res) => {
+        self.confirm(path)
+        return Ok(res)
+      }
+      Err(r) => {
+        if r.code == "restart" && attempt == 0 && r.pid > 0L {
+          if restarted_fn(r.pid).is_ok() { continue }
+        }
+        self.learn_refusal(r)
+        return Err(r)
+      }
+    }
+  }
+  Err(helper_refusal("EIO", "still.fail Helper did not answer"))
+}
+
+fn helper_folder_words(grant : String, top : String, words : host_upkeep::Words) -> String {
+  match grant {
+    "documents" => words.tr("station.drive.place.Documents", [])
+    "desktop" => words.tr("station.drive.place.Desktop", [])
+    "downloads" => words.tr("station.drive.place.Downloads", [])
+    _ => {
+      let b = drive_base_name(top)
+      if b != "" { b } else { top }
+    }
+  }
+}
+
+fn HelperFiles::to_drive_err(
+  self : HelperFiles,
+  backend : HelperBackend,
+  err : HelperRefusal,
+  words : host_upkeep::Words,
+) -> DriveErr {
+  match err.code {
+    "outside" => d_err(403, "path_escape", "that path leads out of its root")
+    "protected" => d_err(403, "protected", "the station's own data is not part of its drive")
+    "grant" => {
+      let win = self.ask_with(backend, err.grant, err.top, words)
+      let key = if win == "up" { "station.drive.helperAsking" } else if win == "closed" { "station.drive.helperClosed" } else { "station.drive.helperNeeded" }
+      let folder = helper_folder_words(err.grant, err.top, words)
+      d_err(403, "permission", words.tr(key, [("folder", folder)]))
+    }
+    "ENOENT" => d_err(404, "not_found", "no such file or folder")
+    "EACCES" | "EPERM" => d_err(403, "permission", "the station may not do that here")
+    "EEXIST" | "ENOTEMPTY" => d_err(409, "exists", "there is already one by that name")
+    "EISDIR" => d_err(409, "is_a_directory", "that is a folder")
+    "ENOTDIR" => d_err(409, "not_a_directory", "that is not a folder")
+    "ENOSPC" => d_err(413, "too_large", "the station's disk is full")
+    _ => d_err(500, "io", err.message)
+  }
+}
+
+fn helper_stat_of(doc : base_codec::Json) -> StatInfo {
+  let is_dir = station_common::json_bool_field(doc, "dir").unwrap_or(false)
+  let is_link = station_common::json_bool_field(doc, "link").unwrap_or(false)
+  let size = if is_dir { 0L } else { station_common::json_int64_field(doc, "size").unwrap_or(0L) }
+  let mtime = match base_codec::json_get(doc, "mtime") {
+    Some(Num(n, _)) => n.to_int64()
+    _ => 0L
+  }
+  StatInfo::{ is_dir, is_symlink: is_link, size, mtime_ms: mtime }
+}
+
+fn HelperFiles::fs_real(self : HelperFiles, backend : HelperBackend, path : String, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[String, DriveErr] {
+  match self.request_op(backend, "files.real", [("path", base_codec::json_str(path))], roots, protect, path) {
+    Ok(doc) => Ok(station_common::json_str_field(doc, "path").unwrap_or(path))
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_stat(self : HelperFiles, backend : HelperBackend, path : String, follow : Bool, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[StatInfo, DriveErr] {
+  match self.request_op(backend, "files.stat", [("path", base_codec::json_str(path)), ("follow", base_codec::json_bool(follow))], roots, protect, path) {
+    Ok(doc) => Ok(helper_stat_of(doc))
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_list(self : HelperFiles, backend : HelperBackend, dir : String, most : Int, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[(Array[(String, Bool, String, Option[StatInfo])], Bool), DriveErr] {
+  match self.request_op(backend, "files.list", [("path", base_codec::json_str(dir)), ("most", base_codec::json_int(most))], roots, protect, dir) {
+    Ok(doc) => {
+      let out : Array[(String, Bool, String, Option[StatInfo])] = []
+      match base_codec::json_get(doc, "entries") {
+        Some(Arr(xs)) => {
+          for e in xs {
+            let name = station_common::json_str_field(e, "name").unwrap_or("")
+            if name == "" { continue }
+            let link = station_common::json_bool_field(e, "link").unwrap_or(false)
+            let real = station_common::json_str_field(e, "real").unwrap_or(drive_join(dir, name))
+            let gone = station_common::json_bool_field(e, "gone").unwrap_or(false)
+            let st_opt = if gone { None } else { Some(helper_stat_of(e)) }
+            out.push((name, link, real, st_opt))
+          }
+        }
+        _ => ()
+      }
+      let more = station_common::json_bool_field(doc, "more").unwrap_or(false)
+      Ok((out, more))
+    }
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_names(self : HelperFiles, backend : HelperBackend, dir : String, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[Array[String], DriveErr] {
+  match self.request_op(backend, "files.names", [("path", base_codec::json_str(dir))], roots, protect, dir) {
+    Ok(doc) => {
+      let out : Array[String] = []
+      match base_codec::json_get(doc, "names") {
+        Some(Arr(xs)) => { for x in xs { if x is Str(n) { out.push(n) } } }
+        _ => ()
+      }
+      Ok(out)
+    }
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_read(self : HelperFiles, backend : HelperBackend, path : String, offset : Int64, length : Int64, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[(Bytes, Int64, Int64), DriveErr] {
+  let chunks : Array[Bytes] = []
+  match self.stream_read_op(backend, path, offset, length, roots, protect, fn(chunk : Bytes) -> Result[Unit, HelperRefusal] {
+    chunks.push(chunk)
+    Ok(())
+  }) {
+    Ok((head, _)) => {
+      let size = station_common::json_int64_field(head, "size").unwrap_or(0L)
+      let mtime = match base_codec::json_get(head, "mtime") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+      Ok((station_common::bytes_concat_all(chunks), size, mtime))
+    }
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_write(
+  self : HelperFiles,
+  backend : HelperBackend,
+  path : String,
+  offset : Int64,
+  data : Bytes,
+  create : Bool,
+  at_least : Int64,
+  truncate : Option[Int64],
+  sync : Bool,
+  roots : Array[String],
+  protect : Array[String],
+  words : host_upkeep::Words,
+) -> Result[(Int64, Bool), DriveErr] {
+  match self.stream_write_op(backend, path, offset, data, create, at_least, truncate, sync, roots, protect) {
+    Ok(res) => Ok(res)
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_mkdir(self : HelperFiles, backend : HelperBackend, path : String, recursive : Bool, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[Unit, DriveErr] {
+  match self.request_op(backend, "files.mkdir", [("path", base_codec::json_str(path)), ("recursive", base_codec::json_bool(recursive))], roots, protect, path) {
+    Ok(_) => Ok(())
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_rename(self : HelperFiles, backend : HelperBackend, from : String, to : String, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[Unit, DriveErr] {
+  match self.request_op(backend, "files.rename", [("from", base_codec::json_str(from)), ("to", base_codec::json_str(to))], roots, protect, from) {
+    Ok(_) => Ok(())
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_remove(self : HelperFiles, backend : HelperBackend, path : String, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[Unit, DriveErr] {
+  match self.request_op(backend, "files.remove", [("path", base_codec::json_str(path))], roots, protect, path) {
+    Ok(_) => Ok(())
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_trash(self : HelperFiles, backend : HelperBackend, path : String, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[Option[String], DriveErr] {
+  match self.request_op(backend, "files.trash", [("path", base_codec::json_str(path))], roots, protect, path) {
+    Ok(doc) => Ok(station_common::json_str_field(doc, "to"))
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}
+
+fn HelperFiles::fs_unlink(self : HelperFiles, backend : HelperBackend, path : String, roots : Array[String], protect : Array[String], words : host_upkeep::Words) -> Result[Unit, DriveErr] {
+  match self.request_op(backend, "files.unlink", [("path", base_codec::json_str(path))], roots, protect, path) {
+    Ok(_) => Ok(())
+    Err(r) => Err(self.to_drive_err(backend, r, words))
+  }
+}

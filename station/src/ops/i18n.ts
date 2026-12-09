@@ -7,6 +7,11 @@ import zhTwStation from "../../../client/i18n/catalog/zh-TW/station.json" with {
 import enStation from "../../../client/i18n/catalog/en/station.json" with { type: "json" };
 import jaStation from "../../../client/i18n/catalog/ja/station.json" with { type: "json" };
 import koStation from "../../../client/i18n/catalog/ko/station.json" with { type: "json" };
+import zhRefused from "../../../client/i18n/catalog/zh/station.refused.json" with { type: "json" };
+import zhTwRefused from "../../../client/i18n/catalog/zh-TW/station.refused.json" with { type: "json" };
+import enRefused from "../../../client/i18n/catalog/en/station.refused.json" with { type: "json" };
+import jaRefused from "../../../client/i18n/catalog/ja/station.refused.json" with { type: "json" };
+import koRefused from "../../../client/i18n/catalog/ko/station.refused.json" with { type: "json" };
 import { branded, productOf, STILLFAIL, type Product } from "../../../client/i18n/brand.ts";
 import { type NoticeCode, render } from "./notice-code.ts";
 
@@ -15,11 +20,11 @@ export type Lang = (typeof LANGS)[number];
 type Words = Record<string, string | { one?: string; other: string }>;
 
 const CATALOG: Record<Lang, Words> = {
-  zh: zhStation,
-  "zh-TW": zhTwStation,
-  en: enStation,
-  ja: jaStation,
-  ko: koStation,
+  zh: { ...zhStation, ...zhRefused },
+  "zh-TW": { ...zhTwStation, ...zhTwRefused },
+  en: { ...enStation, ...enRefused },
+  ja: { ...jaStation, ...jaRefused },
+  ko: { ...koStation, ...koRefused },
 };
 
 export function isLang(v: unknown): v is Lang {

@@ -1,0 +1,168 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "host_runtime"
+import "host_upkeep"
+import "readops_core"
+import "sql_db"
+
+// Card-posts (`builders_core::card_posts_step`), search-scope (`builders_index::search_scope_step`),
+// and search session-list audit (`builders_index::session_list_step` + `session_list_audit`)
+// background scheduling & coalesced waiter preparation on `ReadIndexBuilder`.
+
+let KEY_CARD_POSTS_PREFIX : String = "cp:"
+let KEY_SEARCH_SCOPE : String = "\u{0}search_scope"
+let KEY_SESSION_LIST_AUDIT : String = "\u{0}session_list_audit"
+
+fn card_posts_key(thread : Int64) -> String {
+  KEY_CARD_POSTS_PREFIX + thread.to_string()
+}
+
+fn parse_card_posts_pending_threads(refused : String) -> Option[Array[Int64]] {
+  if !refused.starts_with(readops_core::CARD_POSTS_PENDING) { return None }
+  let tail = refused.slice(readops_core::CARD_POSTS_PENDING.length(), refused.length())
+  match base_codec::json_parse(tail) {
+    Ok(base_codec::Json::Arr(xs)) if xs.length() > 0 => {
+      let out : Array[Int64] = []
+      for x in xs {
+        match x {
+          base_codec::Json::Num(n, repr) => {
+            let i = if repr != "" {
+              match sql_db::parse_int64_strict(repr) {
+                Some(v) => v
+                None => return None
+              }
+            } else {
+              let v = n.to_int64()
+              if v.to_double() != n { return None }
+              v
+            }
+            out.push(i)
+          }
+          _ => return None
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+fn ReadIndexBuilder::enqueue_search_indexes(self : ReadIndexBuilder, scope_pending : Bool, list_pending : Bool) -> Unit {
+  let keys : Array[String] = []
+  if scope_pending { keys.push(KEY_SEARCH_SCOPE) }
+  if list_pending { keys.push(KEY_SESSION_LIST_AUDIT) }
+  if keys.length() > 0 {
+    self.enqueue_keys(keys)
+  }
+}
+
+fn register_search_index_enqueuer_for(builder : ReadIndexBuilder) -> Unit {
+  host_upkeep::set_search_index_enqueuer(Some(fn(db_path : String, scope_pending : Bool, list_pending : Bool) -> Bool {
+    if canonical_db_path(db_path) != canonical_db_path(builder.db_path) {
+      return false
+    }
+    builder.enqueue_search_indexes(scope_pending, list_pending)
+    true
+  }))
+}
+
+fn unregister_search_index_enqueuer_for(db_path : String) -> Unit {
+  match active_read_index_builder_for(db_path) {
+    Some(_) => ()
+    None => host_upkeep::set_search_index_enqueuer(None)
+  }
+}
+
+fn ReadIndexBuilder::step_search_scope(self : ReadIndexBuilder, db : sql_db::Db) -> Result[Bool, builders_core::StepError] {
+  let turn = self.search_scope_turn.load()
+  match builders_index::search_scope_step(db, turn, limit=64) {
+    Ok((done, next_turn)) => {
+      self.search_scope_turn.store(next_turn)
+      Ok(done)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn ReadIndexBuilder::step_session_list_audit(self : ReadIndexBuilder, db : sql_db::Db) -> Result[Bool, builders_core::StepError] {
+  match builders_index::session_list_step(db, limit=64) {
+    Ok(true) => builders_index::session_list_audit(db, limit=64)
+    Ok(false) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+fn ReadIndexBuilder::begin_fg_write(self : ReadIndexBuilder) -> Unit {
+  let _ = self.fg_writes.fetch_add(1)
+}
+
+fn ReadIndexBuilder::end_fg_write(self : ReadIndexBuilder) -> Unit {
+  if self.fg_writes.fetch_add(-1) <= 1 {
+    self.wake_now()
+  }
+}
+
+fn ReadIndexBuilder::is_bg_busy(self : ReadIndexBuilder) -> Bool {
+  self.bg_busy.load() != 0
+}
+
+fn ReadIndexBuilder::prepare_card_posts(
+  self : ReadIndexBuilder,
+  threads : Array[Int64],
+  cancel : host_runtime::CancelToken,
+) -> Result[Unit, String] {
+  if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+    return Err("station stopping")
+  }
+  if host_runtime::cancelled(cancel) {
+    return Err("read cancelled")
+  }
+  let keys : Array[String] = []
+  let seen : Map[Int64, Bool] = Map::new()
+  let chans : Array[Channel[Result[Unit, String]]] = []
+  for tid in threads {
+    if seen.contains(tid) { continue }
+    seen.set(tid, true)
+    let k = card_posts_key(tid)
+    match self.try_register_waiter(k, cancel) {
+      Some(ch) => {
+        keys.push(k)
+        chans.push(ch)
+      }
+      None => {
+        for prev in keys { self.prune_cancelled_key(prev) }
+        if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+          return Err("station stopping")
+        }
+        return Err("read cancelled")
+      }
+    }
+  }
+  for ch in chans {
+    let mut done = false
+    while !done {
+      if host_runtime::cancelled(cancel) {
+        for k in keys { self.prune_cancelled_key(k) }
+        return Err("read cancelled")
+      }
+      // timer: short poll slice to observe caller cancellation while awaiting card_posts builder channel
+      match ch.recv_timeout(10L) {
+        Ok(Some(Ok(_))) => done = true
+        Ok(Some(Err(e))) => {
+          for k in keys { self.prune_cancelled_key(k) }
+          return Err(e)
+        }
+        Ok(None) => {
+          for k in keys { self.prune_cancelled_key(k) }
+          if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+            return Err("station stopping")
+          }
+          return Err("read cancelled")
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  Ok(())
+}

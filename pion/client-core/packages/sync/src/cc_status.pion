@@ -118,6 +118,7 @@ pub fn Waited::idle_k(self : Waited, rt : effect::Runtime, ms : Int64, f : () ->
 /// A request under way (`Wait`): where, what, since when, the bytes of its answer.
 struct StatusWait {
   id : Int
+  workspace : String
   /// Its station as people know it (`#placeName`), "" for none.
   place : String
   what : String
@@ -127,25 +128,30 @@ struct StatusWait {
 
 /// The waits of the account mounted and the device's count (`status.ts` `Status`).
 struct Status {
-  waited : Waited
+  /// The device's count: this core's own, or every account's core's one where several run here (`share_waited`).
+  mut waited : Waited
+  mut waited_shared : Bool
   waits : Array[StatusWait]
+  /// Cloud `/v1/events` sockets down by account `sub` (`status.ts` `#sockets`).
+  downs_by_sub : Map[String, views::StatusDownSocket]
+  down_subs_order : Array[String]
   /// Bytes that came, and when (the rate over the last STATUS_RATE_WINDOW_MS).
-  received : Array[(Int64, Int64)]
+  received : Array[(Int64, Int64, String)]
   mut next : Int
   /// Moved on as the account is let go: what ends of an older one changes nothing.
   mut gen : Int
-  /// The moment what is said is looked at again (0 none), and its turn (an older timer does nothing).
+  /// The next change in the shown status, and the timer that wakes it.
   mut look_at : Int64
-  mut look_turn : Int
+  mut look : Option[effect::Fiber[Unit]]
 }
 
 fn Status::new() -> Status {
-  Status::{ waited: Waited::new(), waits: [], received: [], next: 0, gen: 0, look_at: 0L, look_turn: 0 }
+  Status::{ waited: Waited::new(), waited_shared: false, waits: [], downs_by_sub: Map::new(), down_subs_order: [], received: [], next: 0, gen: 0, look_at: 0L, look: None }
 }
 
 /// A wait under way (`Waiting`): it ends once, whichever way.
 pub struct StatusWaiting {
-  id : Int
+  wait : StatusWait
   gen : Int
   mut ended : Bool
 }
@@ -199,33 +205,255 @@ pub fn status_station_what(lang : String, method_name : String, path : String) -
   i18n::tr(lang, key, [])
 }
 
+/// What a still.fail cloud request does, in words (`status.ts` `cloudWhat`).
+pub fn status_cloud_what(lang : String, method_name : String, path : String) -> String {
+  let p = match path.index_of("?") {
+    i if i >= 0 => path.slice(0, i)
+    _ => path
+  }
+  let get = ascii_upper_status(method_name) == "GET"
+  let key = if p.ends_with("/credential") {
+    "core-logic.status.what.credential"
+  } else if !get {
+    "core-logic.status.what.write"
+  } else if p == "/v1/me" {
+    "core-logic.status.what.me"
+  } else if p.starts_with("/v1/workspaces/") {
+    "core-logic.status.what.workspace"
+  } else {
+    "core-logic.status.what.read"
+  }
+  i18n::tr(lang, key, [])
+}
+
+fn ascii_upper_status(s : String) -> String {
+  if ascii_lower(s) == "get" { "GET" } else { s }
+}
+
+/// A request to still.fail cloud starts (`cloud.ts` `#status.begin(CLOUD, cloudWhat(...))`): waited on, at the cloud
+/// as the product is named now, until it ends (`status_end`).
+pub fn ClientCore::status_cloud_begin(self : ClientCore, method_name : String, path : String) -> StatusWaiting {
+  self.status_begin("", method_name, path, what=Some(status_cloud_what(self.lang, method_name, path)), place=Some(self.brand_name_now() + " cloud"))
+}
+
+/// A request to still.fail cloud ended, `n` bytes of answer (`waiting.received`, `waiting.end`).
+pub fn ClientCore::status_cloud_end(self : ClientCore, w : StatusWaiting, n : Int64) -> Unit {
+  self.status_end(w, n)
+}
+
 /// The device's count of requests waited on now (what `cc_fill.pion` yields to).
 pub fn ClientCore::waited(self : ClientCore) -> Waited {
   self.status.waited
 }
 
-/// The waits as the `status` topic takes them (`status_waits`), each station said by its name.
-fn ClientCore::status_put_waits(self : ClientCore) -> Unit {
-  self.status_waits.clear()
-  for i in 0..<self.status.waits.length() {
-    let w = self.status.waits[i]
-    self.status_waits.push(views::StatusWaitEntry::{
-      place: if w.place.length() > 0 { Some(w.place) } else { None },
-      what: w.what,
-      connecting: false,
-      since_ms: w.since,
-      bytes: w.bytes,
-    })
+/// The device's count shared with another account's core signed in here (`status.ts` `Waited`: one a device), so what
+/// is brought only while nothing else is yields to every account's requests (the core whose count it is told it too:
+/// its account let go of then ends its own waits alone).
+pub fn ClientCore::share_waited(self : ClientCore, w : Waited) -> Unit {
+  self.status.waited_shared = true
+  if physical_equal(self.status.waited, w) {
+    return
   }
+  // (what this core counted so far carried over: nothing ends twice)
+  for _ in 0..<self.status.waits.length() {
+    w.begin()
+    self.status.waited.end(self.rt.now())
+  }
+  self.status.waited = w
+}
+
+/// Station waits are scoped by their address. An aggregate view distinguishes the workspaces in their names.
+fn ClientCore::status_waits_of(self : ClientCore, workspace : Option[String]) -> Array[views::StatusWaitEntry] {
+  let waits : Array[views::StatusWaitEntry] = []
+  let places = if workspace.is_none() { self.xshare_places() } else { [] }
+  for w in self.status.waits {
+    if workspace.is_some() && workspace != Some(w.workspace) {
+      continue
+    }
+    let place = if w.place.length() == 0 { None } else if places.length() > 1 && w.workspace.length() > 0 {
+      let name = match xshare_place(places, w.workspace) {
+        Some(p) => p.name
+        None => w.workspace
+      }
+      Some(w.place + " · " + name)
+    } else {
+      Some(w.place)
+    }
+    waits.push(views::StatusWaitEntry::{ place, what: w.what, connecting: false, since_ms: w.since, bytes: w.bytes })
+  }
+  waits
+}
+
+fn ClientCore::status_sync_downs(self : ClientCore) -> Unit {
+  self.status_downs.clear()
+  for sub in self.status.down_subs_order {
+    match self.status.downs_by_sub.get(sub) {
+      Some(d) => self.status_downs.push(d)
+      None => ()
+    }
+  }
+}
+
+fn ClientCore::resolve_socket_sub(self : ClientCore, sub : String) -> String {
+  if sub.length() > 0 {
+    sub
+  } else {
+    let eff = self.membership.effective_sub()
+    if eff.length() > 0 {
+      eff
+    } else {
+      match self.db_account_sub {
+        Some(s) if s.length() > 0 => s
+        _ => "_default"
+      }
+    }
+  }
+}
+
+/// Record that an account's `/v1/events` socket failed to open or dropped and will retry at `retry_at_ms` (`status.ts` `socketDown`).
+pub fn ClientCore::status_socket_down(
+  self : ClientCore,
+  message : String,
+  retry_at_ms : Int64,
+  sub : String = "",
+) -> Unit {
+  let key = self.resolve_socket_sub(sub)
+  let was = self.cloud_down()
+  let now = self.choose_now()
+  let (since_ms, tries) = match self.status.downs_by_sub.get(key) {
+    Some(prev) => (prev.since_ms, prev.tries + 1)
+    None => {
+      self.status.down_subs_order.push(key)
+      (now, 1)
+    }
+  }
+  self.status.downs_by_sub.set(key, views::StatusDownSocket::{
+    since_ms,
+    retry_at_ms,
+    message,
+    tries,
+  })
+  self.status_sync_downs()
+  self.status_changed()
+  self.status_look_again(now)
+  if !was {
+    self.recause_station_links()
+  }
+}
+
+/// Record that the account's `/v1/events` socket opened or is no longer wanted (`status.ts` `socketUp`).
+pub fn ClientCore::status_socket_up(self : ClientCore, sub : String = "") -> Unit {
+  if sub.length() == 0 {
+    if self.status_downs.length() == 0 && self.status.downs_by_sub.keys().length() == 0 {
+      return
+    }
+    self.status.downs_by_sub.clear()
+    self.status.down_subs_order.clear()
+    self.status_downs.clear()
+    self.status_changed()
+    self.recause_station_links()
+    return
+  }
+  if self.status.downs_by_sub.get(sub).is_none() {
+    return
+  }
+  self.status.downs_by_sub.remove(sub)
+  let kept : Array[String] = []
+  for s in self.status.down_subs_order {
+    if s != sub {
+      kept.push(s)
+    }
+  }
+  self.status.down_subs_order.clear()
+  for s in kept {
+    self.status.down_subs_order.push(s)
+  }
+  self.status_sync_downs()
+  self.status_changed()
+  self.recause_station_links()
+}
+
+/// Bind a `CloudSync` instance's `/v1/events` WebSocket status hooks directly to this `ClientCore`.
+pub fn ClientCore::bind_cloud_sync_status(self : ClientCore, cs : CloudSync) -> Unit {
+  cs.set_on_socket_down(
+    Some(fn(msg : String, retry_at : Int64) -> Unit {
+      let s = cs.bound_sub()
+      if s.length() > 0 {
+        self.status_socket_down(msg, retry_at, sub=s)
+      }
+    }),
+    on_up=Some(fn() -> Unit {
+      let s = cs.bound_sub()
+      if s.length() > 0 {
+        self.status_socket_up(sub=s)
+      }
+    }),
+  )
 }
 
 /// The `status` topic told again where it is shown.
 fn ClientCore::status_changed(self : ClientCore) -> Unit {
+  self.device_touch("status")
+  self.device_touch("connection")
   let out = self.refresh_topic_wire("status")
   for i in 0..<out.length() {
     let (j, b) = out[i]
     self.emit_wire_out(j, bytes=b)
   }
+  self.pill_status_changed()
+}
+
+fn ClientCore::status_downs_for_workspace(self : ClientCore, ws : String) -> Array[views::StatusDownSocket] {
+  if self.status.downs_by_sub.keys().length() == 0 {
+    return self.status_downs
+  }
+  if ws.length() == 0 {
+    return self.status_downs
+  }
+  if !self.can_read_workspace(ws) {
+    return []
+  }
+  let owner_opt = match self.workspace_owner_reader {
+    Some(f) => f(ws)
+    None => match self.kept_workspace_owner(ws) {
+      Some(o) if o.length() > 0 => Some(o)
+      _ => self.workspace_owner(ws)
+    }
+  }
+  let out : Array[views::StatusDownSocket] = []
+  for sub in self.status.down_subs_order {
+    if Some(sub) == owner_opt {
+      match self.status.downs_by_sub.get(sub) {
+        Some(d) => out.push(d)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+/// Project `status` scoped to `ws` (or all waits when `ws` is empty), arming `status_look_again` when needed.
+pub fn ClientCore::status_value_for_workspace(self : ClientCore, ws : String, now : Int64) -> base_codec::Json {
+  let workspace = if ws.length() == 0 { None } else { Some(ws) }
+  let (recent, window) = self.status_recent(now, workspace)
+  let notes = self.status_db_notes.copy()
+  match self.db.full_error {
+    Some(e) => notes.push(views::StatusDbNote::{ kind: "full", detail: Some(e) })
+    None => ()
+  }
+  let downs = self.status_downs_for_workspace(ws)
+  let j = views::project_status(
+    self.status_waits_of(workspace),
+    downs,
+    notes,
+    recent,
+    window,
+    now,
+    lang=self.lang,
+    cloud_origin=self.cloud_origin,
+  )
+  self.status_look_again(now)
+  j
 }
 
 /// A request to station `st` starts (`begin`, never `connecting`): counted until it ends; said as `what` says, else
@@ -238,21 +466,15 @@ fn ClientCore::status_begin(self : ClientCore, st : String, method_name : String
     Some(t) => t
     None => status_station_what(self.lang, method_name, path)
   }
-  let w = StatusWait::{ id: id, place: place.unwrap_or(self.station_display_name(st)), what: said, since: self.rt.now(), bytes: 0L }
+  let workspace = if st.length() == 0 { "" } else { self.membership.station_workspace(st, fallback_ws=self.workspace) }
+  let w = StatusWait::{ id, workspace, place: place.unwrap_or(self.station_display_name(st)), what: said, since: self.rt.now(), bytes: 0L }
   s.waits.push(w)
-  self.status_waits.push(views::StatusWaitEntry::{
-    place: if w.place.length() > 0 { Some(w.place) } else { None },
-    what: w.what,
-    connecting: false,
-    since_ms: w.since,
-    bytes: 0L,
-  })
   s.waited.begin()
   // (what reads the waits looks again when the first of them is slow: this one's moment, when it is the first)
   if s.waits.length() == 1 && self.status_downs.length() == 0 {
     self.status_changed()
   }
-  StatusWaiting::{ id: id, gen: s.gen, ended: false }
+  StatusWaiting::{ wait: w, gen: s.gen, ended: false }
 }
 
 /// It ended (answered, `n` bytes of answer, or stopped): once, and only for the account it began under.
@@ -260,21 +482,18 @@ fn ClientCore::status_end(self : ClientCore, w : StatusWaiting, n : Int64) -> Un
   if w.ended {
     return
   }
+  self.status_receive(w, n)
   w.ended = true
   let s = self.status
   if w.gen != s.gen {
     return
   }
   let now = self.rt.now()
-  if n > 0L {
-    s.received.push((now, n))
-    self.status_trim_received(now)
-  }
   let mut found : Option[StatusWait] = None
   let mut first = false
   let keep : Array[StatusWait] = []
   for i in 0..<s.waits.length() {
-    if s.waits[i].id == w.id {
+    if s.waits[i].id == w.wait.id {
       found = Some(s.waits[i])
       first = i == 0
     } else {
@@ -287,9 +506,10 @@ fn ClientCore::status_end(self : ClientCore, w : StatusWaiting, n : Int64) -> Un
   }
   match found {
     Some(f) => {
-      f.bytes += n
-      self.status_put_waits()
       s.waited.end(now)
+      if s.waits.length() == 0 && self.status_downs.length() == 0 {
+        s.cancel_look()
+      }
       // (shown, it goes; the first not shown yet, the next one's moment is the one looked again at)
       if now - f.since >= STATUS_SLOW_MS || (first && s.waits.length() > 0) {
         self.status_changed()
@@ -297,6 +517,20 @@ fn ClientCore::status_end(self : ClientCore, w : StatusWaiting, n : Int64) -> Un
     }
     None => ()
   }
+}
+
+fn ClientCore::status_receive(self : ClientCore, w : StatusWaiting, n : Int64) -> Unit {
+  let s = self.status
+  if n <= 0L || w.ended || w.gen != s.gen { return }
+  w.wait.bytes += n
+  let now = self.rt.now()
+  let last = s.received.length() - 1
+  if last >= 0 && s.received[last].0 == now && s.received[last].2 == w.wait.workspace {
+    s.received[last] = (now, s.received[last].1 + n, w.wait.workspace)
+  } else {
+    s.received.push((now, n, w.wait.workspace))
+  }
+  self.status_trim_received(now)
 }
 
 fn ClientCore::status_trim_received(self : ClientCore, now : Int64) -> Unit {
@@ -308,7 +542,7 @@ fn ClientCore::status_trim_received(self : ClientCore, now : Int64) -> Unit {
   if drop == 0 {
     return
   }
-  let keep : Array[(Int64, Int64)] = []
+  let keep : Array[(Int64, Int64, String)] = []
   for i in drop..<s.received.length() {
     keep.push(s.received[i])
   }
@@ -320,21 +554,21 @@ fn ClientCore::status_trim_received(self : ClientCore, now : Int64) -> Unit {
 
 /// The bytes that came over the last STATUS_RATE_WINDOW_MS, and the window they are counted over (`gather`'s `recent`,
 /// `window`).
-fn ClientCore::status_recent(self : ClientCore, now : Int64) -> (Int64, Int64) {
-  let s = self.status
+fn ClientCore::status_recent(self : ClientCore, now : Int64, workspace : Option[String]) -> (Int64, Int64) {
   self.status_trim_received(now)
-  if s.received.length() == 0 {
-    return (0L, STATUS_RATE_WINDOW_MS)
-  }
   let mut sum = 0L
-  for i in 0..<s.received.length() {
-    if now - s.received[i].0 <= STATUS_RATE_WINDOW_MS {
-      sum += s.received[i].1
+  let mut first = now
+  for entry in self.status.received {
+    let (at, bytes, ws) = entry
+    if workspace.is_none() || workspace == Some(ws) {
+      if sum == 0L { first = at }
+      sum += bytes
     }
   }
-  let span = now - s.received[0].0
-  let floor = if span > 1000L { span } else { 1000L }
-  (sum, if floor < STATUS_RATE_WINDOW_MS { floor } else { STATUS_RATE_WINDOW_MS })
+  if sum == 0L { return (0L, STATUS_RATE_WINDOW_MS) }
+  let span = now - first
+  let window = if span < 1000L { 1000L } else { span }
+  (sum, window)
 }
 
 /// The next moment what is said of the waits changes on its own, read again then (`#lookAgain`): a shown wait's next
@@ -365,32 +599,74 @@ fn ClientCore::status_look_again(self : ClientCore, now : Int64) -> Unit {
       next = sooner(first.since + (age / 1000L + 1L) * 1000L, next)
     }
   }
-  if next == 0L || (s.look_at == next && s.look_at > now) {
+  if next == s.look_at {
+    return
+  }
+  s.cancel_look()
+  if next == 0L {
     return
   }
   s.look_at = next
-  s.look_turn += 1
-  let turn = s.look_turn
-  let gen = s.gen
-  let wait = if next - now > 0L { next - now } else { 1L }
-  // timer: local sampling of what is shown (a wait's seconds while the status line shows it, `Moments`)
-  self.rt.after(wait.to_int(), fn() -> Unit {
-    if s.look_turn != turn || s.gen != gen {
-      return
-    }
-    s.look_at = 0L
-    self.status_changed()
-  })
+  let wait = (next - now).to_int()
+  s.look = Some(self.rt.fork_quiet_named("status-look", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: local sampling of the seconds in the displayed status
+    effect::sleep_k(wait, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => {
+          s.look = None
+          s.look_at = 0L
+          self.status_changed()
+        }
+        _ => ()
+      }
+      done(ex)
+    })
+  }))
+}
+
+fn ClientCore::status_hidden(self : ClientCore) -> Unit {
+  for sub in self.router.active_subs_snapshot() {
+    let topic = sub.1
+    if topic.name == "status" { return }
+  }
+  self.status.cancel_look()
+}
+
+fn Status::cancel_look(self : Status) -> Unit {
+  let timer = self.look
+  self.look = None
+  self.look_at = 0L
+  match timer {
+    Some(f) => f.interrupt()
+    None => ()
+  }
+}
+
+/// Whether still.fail cloud is currently unreachable (`status.ts` `cloudDown`: an account's `/v1/events` socket is down).
+pub fn ClientCore::cloud_down(self : ClientCore) -> Bool {
+  self.status_downs.length() > 0
 }
 
 /// The account's waits let go with it: none counted any more, what ends of them changes nothing.
 fn ClientCore::status_reset(self : ClientCore) -> Unit {
   let s = self.status
+  let own = s.waits.length()
   s.gen += 1
-  s.look_turn += 1
-  s.look_at = 0L
+  s.cancel_look()
   s.waits.clear()
+  s.downs_by_sub.clear()
+  s.down_subs_order.clear()
   s.received.clear()
+  if s.waited_shared {
+    // (the device's count shared with the other accounts' cores: this one's own waits alone ended, what waits on the
+    // count told as it comes to none)
+    let now = self.rt.now()
+    for _ in 0..<own {
+      s.waited.end(now)
+    }
+    self.status_downs.clear()
+    return
+  }
   let had = s.waited.n > 0
   s.waited.n = 0
   // (what waited on the account's waits waited with the account: let go, never told)
@@ -399,5 +675,5 @@ fn ClientCore::status_reset(self : ClientCore) -> Unit {
   if had {
     s.waited.ended_at = self.rt.now()
   }
-  self.status_waits.clear()
+  self.status_downs.clear()
 }

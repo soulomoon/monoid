@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -14,7 +15,7 @@ import { entryHash, type Entry } from "../../../../shared/lock.ts";
 import { key } from "../../../../station/test/lock-chains.ts";
 import { verifyHubPqSignature } from "../../../../station/src/mesh/hub-client.ts";
 import { hubHelloSignMessage } from "../../../../station/src/mesh/hub-protocol.ts";
-import { closers, given, http, launch, setupRetireHarness, skip, stationDir } from "./fault-replica-retire-harness.ts";
+import { closers, fresh, given, http, launch, setupRetireHarness, skip, stationDir } from "./fault-replica-retire-harness.ts";
 import { makeGrantKeysAndSigner } from "./member-door.ts";
 
 const { WebSocketServer } = createRequire(new URL("../../../../station/package.json", import.meta.url))("ws") as typeof import("ws");
@@ -27,7 +28,14 @@ test("Pion serves real member streams after cloud token and ML-DSA-87 proof", { 
     slack: { appToken: "xapp-fixture", botToken: "xoxb-" + id },
     hubTransfer: { token: "transfer-token-" + id, enabled: true, described: {} },
   }));
-  const station = stationDir({ language: "en", connects: pending });
+  const profiles = [{ id: "cc", name: "Claude", runtime: "claude", home: "homes/cc", access: { kind: "anthropic-api", key: "sk-ant-test" }, models: ["claude-opus-5-5"] }];
+  const driveRoot = fresh("hub-drive");
+  const station = stationDir({ language: "en", maxNudges: 0, profiles, connects: pending, drive: { roots: [driveRoot] } });
+  const fakeBin = mkdtempSync(join(tmpdir(), "stillfail-hub-claude-"));
+  const finishFlag = join(fakeBin, "finish");
+  writeFileSync(join(fakeBin, "claude"), `#!/bin/sh\nwhile [ ! -f "${finishFlag}" ]; do sleep 0.1; done\nexit 0\n`);
+  chmodSync(join(fakeBin, "claude"), 0o755);
+  closers.push(() => rmSync(fakeBin, { recursive: true, force: true }));
   const hubConnects = pending.map((c) => ({
     connectId: c.id, fingerprint: createHash("sha256").update("slack\n" + c.slack.botToken).digest("hex"),
     enabled: false, leaseHeld: false,
@@ -83,6 +91,8 @@ test("Pion serves real member streams after cloud token and ML-DSA-87 proof", { 
         } else if (f.type === "connect.list") {
           assert.equal(f.workspace, "w1");
           ws.send(JSON.stringify({ type: "connect.list.ok", id: f.id, connects: hubConnects }));
+        } else if (f.type === "connect.call") {
+          ws.send(JSON.stringify({ type: "connect.call.ok", id: f.id, result: f.method === "post" ? "100.99" : null }));
         } else if (f.type === "ping") ws.send(JSON.stringify({ type: "pong", id: f.id }));
       });
       ws.send(JSON.stringify({ type: "challenge", nonce }));
@@ -97,9 +107,9 @@ test("Pion serves real member streams after cloud token and ML-DSA-87 proof", { 
   mkdirSync(join(station.data, "mesh"), { recursive: true });
   writeFileSync(join(station.data, "mesh", "cloud.json"), JSON.stringify({ origin: `http://${authority}`, station: station.id, ...state }));
   const running = await launch(station.data, station.app, {
-    PATH: process.env.PATH!, STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0", STILLFAIL_SLACK_API: `http://${authority}/slack`,
+    PATH: `${fakeBin}:${process.env.PATH!}`, STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0", STILLFAIL_SLACK_API: `http://${authority}/slack`,
   });
-  const detail = () => `controls=${controls.map((f) => f.type)} frames=${frames.map((f) => f.kind)} requests=${JSON.stringify(tokenRequests)} ${running.err()}`;
+  const detail = () => `controls=${controls.map((f) => f.type)} frames=${frames.map((f) => `${f.kind}:${f.id}`)} requests=${JSON.stringify(tokenRequests)} ${running.err()}`;
   const hello = await given("Hub hello", () => controls.find((f) => f.type === "hello"), detail);
   const ws = await given("Hub socket", () => conn, detail);
   assert.deepEqual(hello.caps, ["streams-v1", "connectors"]);
@@ -129,11 +139,30 @@ test("Pion serves real member streams after cloud token and ML-DSA-87 proof", { 
   const duplicate = await given("connector fingerprint answer", () => controls.find((f) => f.type === "reply" && f.id === "connector-list"), detail);
   assert.deepEqual(duplicate.result, { has: false });
   const connector = { kind: "slack", workspace: "w1", team: "T-fixture", mode: "multi-session",
-    requireMention: true, bind: { runtime: "claude" }, has: ["post"], mention: ["<@", ">"] };
+    requireMention: true, bind: { runtime: "claude", profile: "cc" }, has: ["post", "edit", "working"], mention: ["<@", ">"] };
   control({ type: "inbox.msg", workspace: "w1", seq: 2, msgId: "connect:support:fixture", from: "hub",
     request: { type: "connect.event", connect: "support@hub", described: connector,
       event: { type: "message", message: { channel: "C-fixture", threadTs: "100.2", ts: "100.2", addressed: true, user: "U-fixture", text: "Hub fixture" } } } });
   await given("connector mailbox acknowledgement", () => controls.some((f) => f.type === "inbox.ack" && f.seq === 2), detail);
+  // R18 P1 + R20 P2: Hub connector advertising `working` receives `working` -> `post` -> `working("")` with non-empty `page_url` (`params[3]`).
+  await given("Hub received working start with page_url", () => controls.some((f) => f.type === "connect.call" && f.method === "working" && f.params?.[2] === "working" && typeof f.params?.[3] === "string" && f.params[3].includes(`/o/w1/${station.id}/`)), detail);
+  const hubSess = (() => {
+    const d = new DatabaseSync(join(station.data, "stillfail.db"), { readOnly: true });
+    try { return d.prepare("SELECT s.token FROM threads t JOIN thread_sessions m ON m.thread=t.id JOIN sessions s ON s.key=m.session WHERE t.channel='C-fixture'").get() as { token: string }; }
+    finally { d.close(); }
+  })();
+  await fetch(`http://127.0.0.1:${running.door}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${hubSess.token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "chat_post", arguments: { to: "C-fixture/100.2", text: "Hub reply", kind: "all_done", done: "replied" } } }),
+  });
+  writeFileSync(finishFlag, "1");
+  await given("Hub received working -> post -> working('') with page_url", () => {
+    const seq = controls.filter((f) => f.type === "connect.call" && f.connectId === "support").map((f) => [f.method, f.method === "working" ? f.params?.[2] : null, f.method === "working" ? f.params?.[3] : null]);
+    return seq.some(([m, s, p]) => m === "working" && s === "working" && typeof p === "string" && p.includes(`/o/w1/${station.id}/`)) &&
+      seq.some(([m]) => m === "post") &&
+      seq.some(([m, s, p]) => m === "working" && s === "" && typeof p === "string" && p.includes(`/o/w1/${station.id}/`));
+  }, detail);
   control({ type: "inbox.msg", workspace: "w1", seq: 3, msgId: "connect:malformed", from: "hub",
     request: { type: "connect.event", described: connector, event: { type: "message" } } });
   control({ type: "inbox.msg", workspace: "w1", seq: 4, msgId: "mailbox-after-malformed", from: peer, request: { method: "describe" } });
@@ -173,6 +202,34 @@ test("Pion serves real member streams after cloud token and ML-DSA-87 proof", { 
   open(3, "/admin/api/overview", false, "invalid");
   const h3 = await head(3);
   assert.ok(h3.kind === "RES" && h3.meta.status === 401 && h3.flags & FLAG_FIN);
+  // The one contract of a GET's OPEN the Pion client core is held to as well (pion/client-core/test/fixtures/hub-open.json):
+  // each case sent as written, only this run's stream, workspace, station, credential and drive root filled in.
+  const contract = JSON.parse(readFileSync(new URL("../../../client-core/test/fixtures/hub-open.json", import.meta.url), "utf8")) as {
+    cases: { name: string; method: string; path: string; headers: [string, string][]; sse: boolean; priority: number; fin: boolean; body: string;
+      expect_station_ok: boolean; expect_rst: number | null }[];
+  };
+  assert.ok(contract.cases.some((c) => !c.expect_station_ok) && contract.cases.some((c) => c.expect_station_ok));
+  for (const [i, c] of contract.cases.entries()) {
+    const id = 200 + i;
+    send({ id, kind: "OPEN", workspace: "w1", station: station.id, flags: (c.fin ? FLAG_FIN : 0) | c.priority,
+      meta: { method: c.method, path: c.path.replaceAll("<test_root>", encodeURIComponent(driveRoot)), headers: c.headers,
+        credential: signMemberJwt("w1", peer), sse: c.sse },
+      body: Buffer.from(c.body) });
+    const answer = await given("contract " + c.name, () => frames.find((f) => f.id === id && (f.kind === "RES" || f.kind === "RST")), detail);
+    if (!c.expect_station_ok) {
+      assert.ok(answer.kind === "RST" && answer.code === c.expect_rst && answer.flags === c.priority, `${c.name}: ${JSON.stringify(answer)}`);
+      continue;
+    }
+    assert.ok(answer.kind === "RES" && answer.meta.status >= 200 && answer.meta.status < 300 && (answer.flags & FLAG_SSE_PRIO) === c.priority,
+      `${c.name}: ${JSON.stringify(answer)} ${text(id)}`);
+    // (a watched folder says something only as it changes: changed until it does)
+    let poke = 0;
+    await given("contract data " + c.name, () => {
+      if (c.path.includes("<test_root>")) writeFileSync(join(driveRoot, "contract.txt"), String(poke++));
+      return /^(event|data): /m.test(text(id));
+    }, detail);
+    send({ id, kind: "RST", flags: c.priority, code: HUB_RESET.CANCEL, reason: "" });
+  }
   const page = "batch text ".repeat(2_200);
   const db = new DatabaseSync(join(station.data, "stillfail.db"), { timeout: 5000 });
   const thread = (() => {

@@ -161,6 +161,9 @@ function home(o: { protect?: "alice" | "carol" }) {
     grant_keys: { keys: [] }, peers: w.stations.map((s) => ({ id: s.hex })), revocations: [],
   });
   const s2 = new Cloud(data, false);
+  // (the control plane's lock head, as its state frame says a chain that moved before: only such a chain is pinned
+  // when brought, serve.ts `lockRoute`; one the plane never said is lock-cloud-level.test.ts's)
+  s2.planeLockHashes.set("", entryHash(w.moved));
   const logs = [w.alice, w.bob, w.carol].map((l) => l.entries);
   const bodies = [w.alice, w.bob, w.carol].flatMap((l) => [...l.bodies.values()]);
   const post = (sub: "alice" | "bob", role: string, said: unknown) => lockRoute(s2, "POST", [], Buffer.from(JSON.stringify(said)), viewerOf(sub, w[sub].app, role, WS) as never);

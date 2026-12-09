@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { DEAD_ZONE, MIC_SAMPLES, PAD_MS, PcmChunker, ScreenPeripherals, ScreenViews, padDue, padGone, padInput, resample } from "../web/src/mbui/screen-peripherals.ts";
+import test, { type TestContext } from "node:test";
+import { DEAD_ZONE, MIC_SAMPLES, PAD_MS, PcmChunker, ScreenPeripherals, ScreenViews, padDue, padGone, padInput, resample, type PadRead } from "../web/src/mbui/screen-peripherals.ts";
 
 const opened = (v: ScreenViews, id = 7, view = "mbui-1") => v.fromApp({ id, call: "screen.view", params: { station: "ws/st", screen: "desktop", view } });
 const state = (v: ScreenViews, s: Record<string, unknown>, id = 7) => v.fromCore({ id, value: { state: { phase: "live", control: true, ...s } } });
@@ -133,6 +133,89 @@ test("the pointer is held for the view whose app holds it, its controllers go to
   state(v, { control: false }, 1);
   state(v, { control: false }, 2);
   assert.equal(v.padView(), null);
+});
+
+const heldPad: PadRead = { index: 0, connected: true, mapping: "standard", buttons: [{ pressed: true, value: 1 }], axes: [] };
+
+function gamepadPage(t: TestContext) {
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 0;
+  let pads = [heldPad];
+  const globals = {
+    navigator: { getGamepads: () => pads },
+    requestAnimationFrame: (callback: FrameRequestCallback) => {
+      frames.set(++nextFrame, callback);
+      return nextFrame;
+    },
+    cancelAnimationFrame: (id: number) => { frames.delete(id); },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+  }
+  const inputs: Array<{ view: string; input: unknown }> = [];
+  const page = new ScreenPeripherals({
+    post: (message) => {
+      const m = message as { call: string; params: { view: string; input: unknown } };
+      if (m.call === "screen.input") inputs.push(m.params);
+    },
+    canvas: () => null,
+  });
+  return {
+    inputs, page, frames,
+    open: (id: number, view: string) => {
+      page.fromApp({ id, call: "screen.view", params: { view } });
+      page.fromCore({ id, value: { state: { phase: "live", control: true } } });
+    },
+    pointAt: (view: string) => {
+      page.fromApp({ id: 3, call: "screen.input", params: { view, input: { t: "pointer", kind: "move", x: 0.5, y: 0.5, buttons: 0 } } });
+    },
+    unplug: () => { pads = []; },
+    frame: (at: number) => {
+      const ready = [...frames.values()];
+      frames.clear();
+      for (const callback of ready) callback(at);
+    },
+  };
+}
+
+test("switching driven screens releases the controller and sends its held buttons to the new screen", (t) => {
+  const g = gamepadPage(t);
+  g.open(1, "a");
+  g.open(2, "b");
+  g.frame(0);
+  g.pointAt("a");
+  g.frame(1);
+  g.frame(2);
+  assert.deepEqual(g.inputs, [
+    { view: "b", input: padInput(heldPad) },
+    { view: "b", input: padGone(0) },
+    { view: "a", input: padInput(heldPad) },
+  ]);
+});
+
+test("unplugging while changing screens releases the last screen that received the controller", (t) => {
+  const g = gamepadPage(t);
+  g.open(1, "a");
+  g.open(2, "b");
+  g.frame(0);
+  g.pointAt("a");
+  g.unplug();
+  g.frame(1);
+  assert.deepEqual(g.inputs.at(-1), { view: "b", input: padGone(0) });
+});
+
+test("stopping releases the controller's screen before any pointer input", (t) => {
+  const g = gamepadPage(t);
+  g.open(1, "a");
+  g.frame(0);
+  g.page.stop();
+  assert.deepEqual(g.inputs.at(-1), { view: "a", input: padGone(0) });
+  assert.equal(g.frames.size, 0);
 });
 
 test("the core stopped or the page hidden: the views gone, the microphone let go of", () => {

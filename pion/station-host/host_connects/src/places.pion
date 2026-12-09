@@ -1,0 +1,723 @@
+// Protected-folder path resolution and staging (1:1 port of `station/src/ops/places.ts`):
+// On macOS, paths are walked link-by-link with `lstat` (`place_follow` / `place_walk`) without ever
+// stepping into macOS privacy-protected folders (Documents, Desktop, Downloads, mounted disks,
+// iCloud Drive / CloudStorage). Paths under the station's own data directory (`own`, e.g. `~/.stillfail`
+// symlinked onto a disk) are looked at directly. Protected directories and attached files route through
+// still.fail Helper (`files.stat`, `files.read`), or via an isolated forked child process (`hc_places_probe_*`,
+// using a private pipe + monotonic poll + SIGKILL + waitpid — never touching `host_shim::wait` or PATH `node`).
+
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "http"
+import "station_common"
+import "station_ops"
+import "station_sys"
+
+extern "C" fn hc_places_probe_dir(path : Ptr, timeout_ms : Int64, out : Ptr, out_cap : Int, out_pid : Ptr) -> Int
+extern "C" fn hc_places_probe_copy(from : Ptr, to : Ptr, most : Int64, timeout_ms : Int64, out : Ptr, out_cap : Int, out_pid : Ptr) -> Int
+extern "C" fn hc_places_probe_exec(cmd : Ptr, arg1 : Ptr, arg2 : Ptr, timeout_ms : Int64, out : Ptr, out_cap : Int, out_pid : Ptr) -> Int
+
+pub let PLACES_TIMEOUT_MS : Int64 = 5000L
+
+pub struct ProtectedPlace {
+  pub top : String
+  pub helper : Bool
+}
+
+pub enum PlaceLook {
+  LookOk(String)
+  LookGone
+  LookNotDir
+  LookDenied
+  LookProtected(String, String, Bool)
+}
+
+pub struct PlaceRefused {
+  pub reason : String
+  pub message : String
+  pub grant : String
+  pub window : String
+}
+
+pub struct PlaceAsker {
+  pub lang : String
+  pub agent : Bool
+  pub self_read : Bool
+}
+
+pub fn PlaceAsker::person(lang : String = "en") -> PlaceAsker {
+  PlaceAsker::{ lang, agent: false, self_read: false }
+}
+
+pub fn PlaceAsker::agent(self_read : Bool = false) -> PlaceAsker {
+  PlaceAsker::{ lang: "en", agent: true, self_read }
+}
+
+/// Helper adapter consumed by `Places`: routes `files.stat`, `permissions.show` (`ask`), and
+/// file staging (`stat_and_copy`) through `HelperFiles` or a test fake.
+pub struct PlaceHelperPort {
+  pub stat : (String, String) -> Result[Bool, HelperRefusal]
+  pub ask : (String, String) -> String
+  pub stat_and_copy : (String, String, String, Int64) -> Result[Unit, HelperRefusal]
+}
+
+fn HelperFiles::to_place_helper(
+  self : HelperFiles,
+  w : World,
+  stop : host_runtime::CancelToken,
+  words : host_upkeep::Words,
+) -> PlaceHelperPort {
+  let backend = self.live_backend(w, stop)
+  PlaceHelperPort::{
+    stat: fn(path : String, top : String) -> Result[Bool, HelperRefusal] {
+      match self.request_op(backend, "files.stat", [("path", base_codec::json_str(path)), ("follow", base_codec::json_bool(true))], [top], [], path) {
+        Ok(doc) => Ok(station_common::json_bool_field(doc, "dir").unwrap_or(false))
+        Err(r) => Err(r)
+      }
+    },
+    ask: fn(grant : String, top : String) -> String {
+      self.ask_with(backend, grant, top, words)
+    },
+    stat_and_copy: fn(src : String, top : String, dst : String, most : Int64) -> Result[Unit, HelperRefusal] {
+      let st_doc = self.request_op(backend, "files.stat", [("path", base_codec::json_str(src)), ("follow", base_codec::json_bool(true))], [top], [], src)?
+      if !(station_common::json_bool_field(st_doc, "file").unwrap_or(false)) {
+        return Err(helper_refusal("not_a_file", "not a file"))
+      }
+      let size = station_common::json_int64_field(st_doc, "size").unwrap_or(0L)
+      if size > most {
+        return Err(helper_refusal("too_large", "file too large"))
+      }
+      let chunks : Array[Bytes] = []
+      let _ = self.stream_read_op(backend, src, 0L, size, [top], [], fn(chunk : Bytes) -> Result[Unit, HelperRefusal] {
+        chunks.push(chunk)
+        Ok(())
+      })?
+      let all = station_common::bytes_concat_all(chunks)
+      if !station_sys::write_file_mode(dst, all, mode=420) {
+        return Err(helper_refusal("EIO", "cannot write staged attachment"))
+      }
+      Ok(())
+    },
+  }
+}
+
+/// Shared in-flight probe deduplication table (`Send`) so concurrent `Places::directory` calls
+/// for the same protected path share a single child probe.
+pub struct PlaceFlight {
+  looking : Mutex[Map[String, Array[Channel[Result[String, PlaceRefused]]]]]
+  pub probe_count : AtomicInt
+}
+
+pub fn PlaceFlight::new() -> PlaceFlight {
+  PlaceFlight::{ looking: Mutex::new(Map::new()), probe_count: AtomicInt::new(0) }
+}
+
+let STANDALONE_MOUNTS : Mutex[Array[String]] = Mutex::new([])
+let STANDALONE_MOUNTS_AT : Mutex[Array[Int64]] = Mutex::new([-1000000000L])
+let STANDALONE_MOUNTS_FLIGHT : Mutex[Map[String, Array[Channel[Unit]]]] = Mutex::new(Map::new())
+
+fn cached_mounts_soon(
+  mounts_slot : Mutex[Array[String]],
+  at_slot : Mutex[Array[Int64]],
+  flight_slot : Mutex[Map[String, Array[Channel[Unit]]]],
+  fetch : () -> Option[Array[String]],
+  force : Bool = false,
+) -> Array[String] {
+  let snap = fn() -> Array[String] {
+    let m = mounts_slot.lock()
+    let out = m.copy()
+    mounts_slot.unlock()
+    out
+  }
+  let now = clock_monotonic_us() / 1000L
+  if !force {
+    let at = at_slot.lock()
+    let fresh = now - at[0] <= HELPER_MOUNTS_FRESH_MS
+    at_slot.unlock()
+    if fresh { return snap() }
+  }
+  let imap = flight_slot.lock()
+  if !force {
+    let at2 = at_slot.lock()
+    let fresh2 = (clock_monotonic_us() / 1000L) - at2[0] <= HELPER_MOUNTS_FRESH_MS
+    at_slot.unlock()
+    if fresh2 {
+      flight_slot.unlock()
+      return snap()
+    }
+  }
+  match imap.get("mounts") {
+    Some(chs) => {
+      let ch : Channel[Unit] = Channel::new(1)
+      chs.push(ch)
+      flight_slot.unlock()
+      let _ = ch.recv()
+      return snap()
+    }
+    None => {
+      imap.set("mounts", [])
+      flight_slot.unlock()
+    }
+  }
+  let res = fetch()
+  let done_at = clock_monotonic_us() / 1000L
+  let imap2 = flight_slot.lock()
+  if let Some(ms) = res {
+    let _ = mounts_slot.lock()
+    mounts_slot.set(ms)
+    mounts_slot.unlock()
+  }
+  let at3 = at_slot.lock()
+  at3[0] = done_at
+  at_slot.unlock()
+  let wake = imap2.get("mounts").unwrap_or([])
+  imap2.remove("mounts")
+  flight_slot.unlock()
+  for ch in wake { let _ = ch.send(()) }
+  snap()
+}
+
+/// Refreshes non-`/Volumes` mount points with a 2 s TTL even when no `DriveHttpState` exists.
+pub fn platform_mounts_soon(w : World, stop : host_runtime::CancelToken) -> Array[String] {
+  if station_sys::os_name() != "darwin" { return [] }
+  cached_mounts_soon(STANDALONE_MOUNTS, STANDALONE_MOUNTS_AT, STANDALONE_MOUNTS_FLIGHT, fn() -> Option[Array[String]] { fetch_platform_mounts(w, stop) })
+}
+
+/// Builds a production `Places` wired to `DriveHttpState`'s live `HelperFiles`, fresh mount table (via `fetch`), and shared `PlaceFlight`.
+pub fn DriveHttpState::places_for_with_mounts_fetch(
+  self : DriveHttpState,
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  home : String,
+  fetch : () -> Option[Array[String]],
+  lang : String = "en",
+  force_mac : Bool = false,
+) -> Places {
+  let is_mac = force_mac || station_sys::os_name() == "darwin"
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some(lang)), product: station_ops::stillfail_product() }
+  let mounts = if is_mac { cached_mounts_soon(self.helper_mounts, self.helper_mounts_at, self.helper_mounts_in_flight, fetch) } else { [] }
+  match self.get_helper_files() {
+    Some(hf) => Places::new(is_mac, home, own=data, helper=Some(hf.to_place_helper(w, stop, words)), mounts=mounts, flight=Some(self.places_flight))
+    None => Places::new(is_mac, home, own=data, mounts=mounts, flight=Some(self.places_flight))
+  }
+}
+
+/// Builds a production `Places` wired to `DriveHttpState`'s live `HelperFiles`, fresh mount table, and shared `PlaceFlight`.
+pub fn DriveHttpState::places_for(
+  self : DriveHttpState,
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  home : String,
+  lang : String = "en",
+  force_mac : Bool = false,
+) -> Places {
+  self.places_for_with_mounts_fetch(w, stop, data, home, fn() -> Option[Array[String]] { fetch_platform_mounts(w, stop) }, lang=lang, force_mac=force_mac)
+}
+
+/// Whether `path` lies inside a macOS protected folder or non-`/Volumes` mount (without touching disk except `/Volumes` lstat).
+pub fn Places::protects(self : Places, path : String) -> Bool {
+  if !self.mac || self.of_own(path) { return false }
+  self.protected_at(path).is_some()
+}
+
+/// Classifies `path` against macOS privacy-protected folders (`station/src/drive/fs.ts` `protectedPlace`):
+/// - `~/Documents`, `~/Desktop`, `~/Downloads`, mounted disks -> `Some({ top, helper: true })`
+/// - `~/Library/Mobile Documents`, `~/Library/CloudStorage` -> `Some({ top, helper: false })`
+/// - `/Volumes/<disk>` -> when `check_vol` is true, checks `stat_nofollow` so symlinks (e.g. `Macintosh HD -> /`)
+///   and missing `/Volumes/<disk>` entries return `None`.
+pub fn protected_place(
+  path : String,
+  home : String,
+  mounts : Array[String] = [],
+  check_vol : Bool = false,
+) -> Option[ProtectedPlace] {
+  if home != "" {
+    for pair in HELPER_HOME_GRANTS {
+      let top = drive_join(home, pair.0)
+      if helper_path_under_ci(path, top) { return Some(ProtectedPlace::{ top, helper: true }) }
+    }
+    for non_helper in ["Library/Mobile Documents", "Library/CloudStorage"] {
+      let top = drive_join(home, non_helper)
+      if helper_path_under_ci(path, top) { return Some(ProtectedPlace::{ top, helper: false }) }
+    }
+  }
+  let lp = http::ascii_lower(path)
+  let mut best_mount = ""
+  for m in mounts {
+    if !lp.starts_with("/volumes/") && helper_path_under_ci(path, m) && m.length() > best_mount.length() {
+      best_mount = m
+    }
+  }
+  if best_mount != "" { return Some(ProtectedPlace::{ top: best_mount, helper: true }) }
+  if lp.starts_with("/volumes/") {
+    let rest = path.slice(9, path.length())
+    let slash = rest.index_of("/")
+    let disk = if slash < 0 { rest } else { rest.slice(0, slash) }
+    if disk != "" {
+      let top = "/Volumes/" + disk
+      if check_vol {
+        match stat_nofollow(top) {
+          Ok(st) if !st.is_symlink => return Some(ProtectedPlace::{ top, helper: true })
+          _ => return None
+        }
+      }
+      return Some(ProtectedPlace::{ top, helper: true })
+    }
+  }
+  None
+}
+
+fn place_parts(path : String) -> Array[String] {
+  let out : Array[String] = []
+  for p in path.split("/") {
+    if p != "" && p != "." { out.push(p) }
+  }
+  out
+}
+
+fn place_joined(parts : Array[String]) -> String {
+  if parts.length() == 0 { return "/" }
+  "/" + parts.join("/")
+}
+
+fn place_resolve_posix(path : String) -> String {
+  let abs = if path.starts_with("/") { path } else { drive_join(station_sys::getcwd().unwrap_or("/"), path) }
+  let stack : Array[String] = []
+  for part in place_parts(abs) {
+    if part == ".." {
+      if stack.length() > 0 { let _ = stack.pop() }
+    } else {
+      stack.push(part)
+    }
+  }
+  place_joined(stack)
+}
+
+fn place_parent_posix(path : String) -> String {
+  let p = place_resolve_posix(path)
+  let parts = place_parts(p)
+  if parts.length() == 0 { return "/" }
+  let _ = parts.pop()
+  place_joined(parts)
+}
+
+/// Walks `path` link-by-link with `stat_nofollow` + `readlink`, stopping immediately at any folder
+/// `locked` marks protected without ever touching anything inside it (`station/src/ops/places.ts` `follow`).
+pub fn place_follow(path : String, locked : (String) -> Option[ProtectedPlace]) -> PlaceLook {
+  let pending = place_parts(place_resolve_posix(path))
+  let mut done : Array[String] = []
+  let mut idx = 0
+  let mut hops = 0
+  while idx < pending.length() {
+    let name = pending[idx]
+    idx = idx + 1
+    if name == ".." {
+      if done.length() > 0 { let _ = done.pop() }
+      continue
+    }
+    let next : Array[String] = []
+    for d in done { next.push(d) }
+    next.push(name)
+    let at = place_joined(next)
+    if let Some(place) = locked(at) {
+      let full : Array[String] = []
+      for d in next { full.push(d) }
+      for k in idx..<pending.length() { full.push(pending[k]) }
+      return PlaceLook::LookProtected(place_joined(full), place.top, place.helper)
+    }
+    let is_link = match stat_nofollow(at) {
+      Ok(st) => st.is_symlink
+      Err(-2) | Err(-20) => return PlaceLook::LookGone
+      Err(_) => return PlaceLook::LookDenied
+    }
+    if !is_link {
+      done = next
+      continue
+    }
+    hops = hops + 1
+    if hops > 40 { return PlaceLook::LookDenied }
+    let target = match station_sys::readlink(at) {
+      Some(t) => t
+      None => return PlaceLook::LookDenied
+    }
+    if target.starts_with("/") { done = [] }
+    let rest : Array[String] = []
+    for tp in place_parts(target) { rest.push(tp) }
+    for k in idx..<pending.length() { rest.push(pending[k]) }
+    pending.clear()
+    for r in rest { pending.push(r) }
+    idx = 0
+  }
+  PlaceLook::LookOk(place_joined(done))
+}
+
+/// Walks `path` via `place_follow`; if outside protected folders, checks that the final path is a
+/// readable directory (`station/src/ops/places.ts` `walk`).
+pub fn place_walk(path : String, locked : (String) -> Option[ProtectedPlace]) -> PlaceLook {
+  let found = place_follow(path, locked)
+  let real = match found {
+    PlaceLook::LookOk(r) => r
+    other => return other
+  }
+  match stat_follow(real) {
+    Err(-2) | Err(-20) => return PlaceLook::LookGone
+    Err(_) => return PlaceLook::LookDenied
+    Ok(st) if !st.is_dir => return PlaceLook::LookNotDir
+    Ok(_) => ()
+  }
+  if read_dir_names(real).is_none() { PlaceLook::LookDenied } else { PlaceLook::LookOk(real) }
+}
+
+fn read_probe_buf(buf : Ptr, n : Int) -> String {
+  if n <= 0 { return "" }
+  let bs = Bytes::new(n)
+  for i in 0..<n { bs[i] = ptr_read_u8(buf, i.to_int64()).to_byte() }
+  bs.to_string()
+}
+
+fn places_probe_dir_isolated(
+  path : String,
+  timeout_ms : Int64,
+  override_cmd : Option[Array[String]],
+  started_pids : Mutex[Array[Int]],
+) -> Result[String, String] {
+  let out_cap = 4096
+  let out_buf = ptr_alloc(out_cap.to_int64())
+  let pid_ptr = ptr_alloc(4L)
+  ptr_write_i32(pid_ptr, 0L, 0)
+  let rc = match override_cmd {
+    Some(ov) if ov.length() > 0 => {
+      let c0 = ov[0]
+      let c1 = if ov.length() > 1 { ov[1] } else { "" }
+      let c2 = if ov.length() > 2 { ov[2] } else { "" }
+      let r = hc_places_probe_exec(c0.as_cstr(), c1.as_cstr(), c2.as_cstr(), timeout_ms, out_buf, out_cap, pid_ptr)
+      let _ = c0.length() + c1.length() + c2.length()
+      r
+    }
+    _ => {
+      let r = hc_places_probe_dir(path.as_cstr(), timeout_ms, out_buf, out_cap, pid_ptr)
+      let _ = path.length()
+      r
+    }
+  }
+  let pid = ptr_read_i32(pid_ptr, 0L)
+  let text = if rc > 0 { read_probe_buf(out_buf, rc) } else { "" }
+  ptr_free(out_buf)
+  ptr_free(pid_ptr)
+  if pid > 0 {
+    let pids = started_pids.lock()
+    pids.push(pid)
+    started_pids.unlock()
+  }
+  if rc == -2 { return Err("timeout") }
+  if rc < 0 { return Err("probe failed") }
+  Ok(text)
+}
+
+fn places_probe_copy_isolated(
+  from : String,
+  to : String,
+  most : Int64,
+  timeout_ms : Int64,
+  started_pids : Mutex[Array[Int]],
+) -> Result[String, String] {
+  let out_cap = 256
+  let out_buf = ptr_alloc(out_cap.to_int64())
+  let pid_ptr = ptr_alloc(4L)
+  ptr_write_i32(pid_ptr, 0L, 0)
+  let rc = hc_places_probe_copy(from.as_cstr(), to.as_cstr(), most, timeout_ms, out_buf, out_cap, pid_ptr)
+  let _ = from.length() + to.length()
+  let pid = ptr_read_i32(pid_ptr, 0L)
+  let text = if rc > 0 { read_probe_buf(out_buf, rc) } else { "" }
+  ptr_free(out_buf)
+  ptr_free(pid_ptr)
+  if pid > 0 {
+    let pids = started_pids.lock()
+    pids.push(pid)
+    started_pids.unlock()
+  }
+  if rc == -2 { return Err("timeout") }
+  if rc < 0 { return Err("probe failed") }
+  Ok(text)
+}
+
+fn places_machine_name() -> String {
+  let h = station_sys::hostname()
+  if h.ends_with(".local") { h.slice(0, h.length() - 6) } else { h }
+}
+
+fn places_words(asker : PlaceAsker) -> host_upkeep::Words {
+  let lang = if asker.agent { "en" } else { asker.lang }
+  host_upkeep::Words::{ lang: station_ops::lang_of(Some(lang)), product: station_ops::stillfail_product() }
+}
+
+fn places_refused(reason : String, path : String, asker : PlaceAsker, timeout_ms : Int64) -> PlaceRefused {
+  let w = places_words(asker)
+  let msg = match reason {
+    "denied" => w.tr("station.files.unreadableDir", [("cwd", path)])
+    "timeout" => {
+      let secs = ((timeout_ms + 999L) / 1000L).to_string()
+      w.tr("station.place.timeout", [("cwd", path), ("seconds", secs), ("machine", places_machine_name())])
+    }
+    "gone" => w.tr("station.place.gone", [("cwd", path)])
+    "not_a_directory" => w.tr("station.place.notDir", [("cwd", path)])
+    "not_a_file" => w.tr("station.place.notFile", [("cwd", path)])
+    "too_large" => w.tr("station.place.tooLarge", [("cwd", path)])
+    _ => "couldn't check " + path
+  }
+  PlaceRefused::{ reason, message: msg, grant: "", window: "" }
+}
+
+fn places_needs(grant : String, top : String, window : String, path : String, asker : PlaceAsker) -> PlaceRefused {
+  let w = places_words(asker)
+  let key = if window == "up" { "station.place.grant" } else if window == "closed" { "station.place.grantClosed" } else { "station.place.grantNone" }
+  let folder = w.tr("station.helper.window." + grant, [])
+  let base = w.tr(key, [("folder", folder), ("top", top), ("cwd", path), ("machine", places_machine_name())])
+  let msg = if asker.agent {
+    base + " Ask a person for it: call the permissions tool with request=" + grant + ", post what it says with chat_post kind=need_human and end your turn; try again once it is granted."
+  } else {
+    base
+  }
+  PlaceRefused::{ reason: "grant", message: msg, grant, window }
+}
+
+pub struct Places {
+  pub mac : Bool
+  pub home : String
+  real_home : String
+  pub own : String
+  pub helper : Option[PlaceHelperPort]
+  pub mounts : Array[String]
+  pub timeout_ms : Int64
+  pub probe_override : Option[Array[String]]
+  flight : PlaceFlight
+  pub started_pids : Mutex[Array[Int]]
+}
+
+pub fn Places::new(
+  mac : Bool,
+  home : String,
+  own : String = "",
+  helper : Option[PlaceHelperPort] = None,
+  mounts : Array[String] = [],
+  timeout_ms : Int64 = PLACES_TIMEOUT_MS,
+  probe_override : Option[Array[String]] = None,
+  flight : Option[PlaceFlight] = None,
+) -> Places {
+  let real_home = if home != "" {
+    match station_sys::realpath(home) {
+      Some(r) => r
+      None => place_resolve_posix(home)
+    }
+  } else {
+    ""
+  }
+  Places::{
+    mac,
+    home,
+    real_home,
+    own: if own != "" { place_resolve_posix(own) } else { "" },
+    helper,
+    mounts,
+    timeout_ms,
+    probe_override,
+    flight: match flight { Some(f) => f; None => PlaceFlight::new() },
+    started_pids: Mutex::new([]),
+  }
+}
+
+fn Places::protected_at(self : Places, path : String) -> Option[ProtectedPlace] {
+  match protected_place(path, self.home, mounts=self.mounts, check_vol=true) {
+    Some(p) => Some(p)
+    None => if self.real_home != "" && self.real_home != self.home {
+      protected_place(path, self.real_home, mounts=self.mounts, check_vol=true)
+    } else {
+      None
+    }
+  }
+}
+
+pub fn Places::of_own(self : Places, path : String) -> Bool {
+  if self.own == "" { return false }
+  let p = place_resolve_posix(path)
+  p == self.own || p.starts_with(self.own + "/")
+}
+
+fn helper_error_allows_child_fallback(code : String) -> Bool {
+  code == "EIO" || code == "unavailable" || code == "timeout"
+}
+
+fn Places::protected_dir(
+  self : Places,
+  at_path : String,
+  at_top : String,
+  at_helper : Bool,
+  dir : String,
+  asker : PlaceAsker,
+) -> Result[String, PlaceRefused] {
+  if at_helper && !asker.self_read {
+    if let Some(h) = self.helper {
+      match (h.stat)(at_path, at_top) {
+        Ok(true) => return Ok(at_path)
+        Ok(false) => return Err(places_refused("not_a_directory", dir, asker, self.timeout_ms))
+        Err(r) => {
+          if r.code == "grant" && r.grant != "" {
+            let top = if r.top != "" { r.top } else { at_top }
+            let win = (h.ask)(r.grant, top)
+            return Err(places_needs(r.grant, top, win, dir, asker))
+          }
+          if r.code == "ENOENT" || r.code == "ENOTDIR" { return Err(places_refused("gone", dir, asker, self.timeout_ms)) }
+          if !helper_error_allows_child_fallback(r.code) { return Err(places_refused("denied", dir, asker, self.timeout_ms)) }
+        }
+      }
+    }
+  }
+  let _ = self.flight.probe_count.fetch_add(1)
+  match places_probe_dir_isolated(at_path, self.timeout_ms, self.probe_override, self.started_pids) {
+    Err("timeout") => Err(places_refused("timeout", dir, asker, self.timeout_ms))
+    Err(e) => Err(PlaceRefused::{ reason: "error", message: "couldn't check " + dir + ": " + e, grant: "", window: "" })
+    Ok(raw) => {
+      if raw.starts_with("ok\n") { return Ok(raw.slice(3, raw.length())) }
+      if raw == "gone" { return Err(places_refused("gone", dir, asker, self.timeout_ms)) }
+      if raw == "not_a_directory" { return Err(places_refused("not_a_directory", dir, asker, self.timeout_ms)) }
+      if raw == "denied" { return Err(places_refused("denied", dir, asker, self.timeout_ms)) }
+      Err(PlaceRefused::{ reason: "error", message: "couldn't check " + dir + ": " + (if raw != "" { raw } else { "no answer" }), grant: "", window: "" })
+    }
+  }
+}
+
+/// Validates `dir` as a directory a chat, job, or task may use (`station/src/ops/places.ts` `Places.directory`).
+pub fn Places::directory(self : Places, dir : String, asker : PlaceAsker) -> Result[String, PlaceRefused] {
+  if !self.mac || self.of_own(dir) {
+    match stat_follow(dir) {
+      Err(-2) | Err(-20) => return Err(places_refused("gone", dir, asker, self.timeout_ms))
+      Err(_) => return Err(places_refused("denied", dir, asker, self.timeout_ms))
+      Ok(st) if !st.is_dir => return Err(places_refused("not_a_directory", dir, asker, self.timeout_ms))
+      Ok(_) => ()
+    }
+    if read_dir_names(dir).is_none() { return Err(places_refused("denied", dir, asker, self.timeout_ms)) }
+    return Ok(dir)
+  }
+  let look = place_walk(dir, fn(p : String) -> Option[ProtectedPlace] { self.protected_at(p) })
+  match look {
+    PlaceLook::LookOk(real) => Ok(real)
+    PlaceLook::LookGone => Err(places_refused("gone", dir, asker, self.timeout_ms))
+    PlaceLook::LookNotDir => Err(places_refused("not_a_directory", dir, asker, self.timeout_ms))
+    PlaceLook::LookDenied => Err(places_refused("denied", dir, asker, self.timeout_ms))
+    PlaceLook::LookProtected(at_path, at_top, at_helper) => {
+      let key = (if asker.self_read { "self" } else { "dir" }) + ":" + (if asker.agent { "agent" } else { asker.lang }) + ":" + at_path
+      let lmap = self.flight.looking.lock()
+      match lmap.get(key) {
+        Some(waiters) => {
+          let ch : Channel[Result[String, PlaceRefused]] = Channel::new(1)
+          waiters.push(ch)
+          self.flight.looking.unlock()
+          return match ch.recv() { Some(r) => r; None => Err(places_refused("error", dir, asker, self.timeout_ms)) }
+        }
+        None => {
+          lmap.set(key, [])
+          self.flight.looking.unlock()
+        }
+      }
+      let res = self.protected_dir(at_path, at_top, at_helper, dir, asker)
+      let lmap2 = self.flight.looking.lock()
+      let wake = lmap2.get(key).unwrap_or([])
+      lmap2.remove(key)
+      self.flight.looking.unlock()
+      for ch in wake { let _ = ch.send(res) }
+      res
+    }
+  }
+}
+
+/// Resolves whether `path` lies in a protected folder. Strictly distinguishes confirmed unprotected (`Ok(None)`)
+/// from non-ENOENT I/O failures (`Err(PlaceRefused)`) so unreadable paths fail closed.
+fn Places::file_where(self : Places, path : String, asker : PlaceAsker) -> Result[Option[(String, ProtectedPlace)], PlaceRefused] {
+  let mut cur = path
+  for _ in 0..<40 {
+    if let Some(named) = self.protected_at(cur) {
+      return Ok(Some((cur, named)))
+    }
+    let base = drive_base_name(cur)
+    let folder = place_follow(place_parent_posix(cur), fn(p : String) -> Option[ProtectedPlace] {
+      self.protected_at(p)
+    })
+    let folder_real = match folder {
+      PlaceLook::LookProtected(fp, top, helper) => return Ok(Some((drive_join(fp, base), ProtectedPlace::{ top, helper })))
+      PlaceLook::LookOk(real) => real
+      PlaceLook::LookGone => return Ok(None)
+      PlaceLook::LookNotDir => return Ok(None)
+      PlaceLook::LookDenied => return Err(places_refused("denied", path, asker, self.timeout_ms))
+    }
+    let own = drive_join(folder_real, base)
+    match stat_nofollow(own) {
+      Ok(st) if st.is_symlink => ()
+      Ok(_) => return Ok(None)
+      Err(-2) | Err(-20) => return Ok(None)
+      Err(_) => return Err(places_refused("denied", path, asker, self.timeout_ms))
+    }
+    let target = match station_sys::readlink(own) {
+      Some(t) => if t.starts_with("/") { place_resolve_posix(t) } else { place_resolve_posix(drive_join(folder_real, t)) }
+      None => return Err(places_refused("denied", path, asker, self.timeout_ms))
+    }
+    cur = target
+  }
+  Err(places_refused("denied", path, asker, self.timeout_ms))
+}
+
+/// Stages an attached file from a macOS protected folder into `<into>/.stillfail-staged-<hex>/<basename>`
+/// via still.fail Helper or an isolated child process; files confirmed outside protected folders or under `own`
+/// return `Ok(path)` directly; non-ENOENT I/O errors fail closed.
+pub fn Places::file(self : Places, path : String, into : String, asker : PlaceAsker, most : Int64) -> Result[String, PlaceRefused] {
+  if !self.mac || self.of_own(path) { return Ok(path) }
+  let (where_path, where_place) = match self.file_where(path, asker)? {
+    Some(w) => w
+    None => return Ok(path)
+  }
+  let suffix = station_sys::random_hex(8).unwrap_or(clock_monotonic_us().to_string())
+  let stage_dir = drive_join(into, ".stillfail-staged-" + suffix)
+  if !station_sys::mkdir_p(stage_dir) {
+    return Err(places_refused("denied", path, asker, self.timeout_ms))
+  }
+  let to = drive_join(stage_dir, drive_base_name(where_path))
+  let copied : Result[String, PlaceRefused] = if where_place.helper && !asker.self_read {
+    match self.helper {
+      Some(h) => match (h.stat_and_copy)(where_path, where_place.top, to, most) {
+        Ok(_) => Ok(to)
+        Err(r) => {
+          if r.code == "not_a_file" { Err(places_refused("not_a_file", path, asker, self.timeout_ms)) }
+          else if r.code == "too_large" { Err(places_refused("too_large", path, asker, self.timeout_ms)) }
+          else if r.code == "grant" && r.grant != "" {
+            let top = if r.top != "" { r.top } else { where_place.top }
+            Err(places_needs(r.grant, top, (h.ask)(r.grant, top), path, asker))
+          } else if r.code == "ENOENT" || r.code == "ENOTDIR" { Err(places_refused("gone", path, asker, self.timeout_ms)) }
+          else if !helper_error_allows_child_fallback(r.code) { Err(places_refused("denied", path, asker, self.timeout_ms)) }
+          else { self.copy_via_child(where_path, to, path, asker, most) }
+        }
+      }
+      None => self.copy_via_child(where_path, to, path, asker, most)
+    }
+  } else {
+    self.copy_via_child(where_path, to, path, asker, most)
+  }
+  if copied.is_err() { helper_rm_tree(stage_dir) }
+  copied
+}
+
+fn Places::copy_via_child(self : Places, where_path : String, to : String, path : String, asker : PlaceAsker, most : Int64) -> Result[String, PlaceRefused] {
+  match places_probe_copy_isolated(where_path, to, most, self.timeout_ms, self.started_pids) {
+    Err("timeout") => Err(places_refused("timeout", path, asker, self.timeout_ms))
+    Err(e) => Err(PlaceRefused::{ reason: "error", message: "couldn't check " + path + ": " + e, grant: "", window: "" })
+    Ok(raw) => {
+      if raw == "ok" { return Ok(to) }
+      if raw == "not_a_file" { return Err(places_refused("not_a_file", path, asker, self.timeout_ms)) }
+      if raw == "too_large" { return Err(places_refused("too_large", path, asker, self.timeout_ms)) }
+      if raw == "denied" { return Err(places_refused("denied", path, asker, self.timeout_ms)) }
+      if raw == "gone" { return Err(places_refused("gone", path, asker, self.timeout_ms)) }
+      Err(PlaceRefused::{ reason: "error", message: "couldn't check " + path + ": " + (if raw != "" { raw } else { "no answer" }), grant: "", window: "" })
+    }
+  }
+}

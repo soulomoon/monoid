@@ -1,6 +1,6 @@
 // Lightweight transcript hashing & segmented zstd seek-table reader shared across
 // `locate`, `builders_search`, `builders_usage`, and `builders_replica`.
-// Uses locked `crypto` (`crypto-v0.4.1`) and `builders_core::ShellClient` — never depends on
+// Uses locked `crypto` (`crypto-v0.8.0`) and `builders_core::ShellClient` — never depends on
 // `--builder packed` worker package.
 
 import "base_codec"
@@ -30,17 +30,17 @@ pub struct PackedFrame {
   pub size : Int64
 }
 
-/// SHA-1 hex digest of `s`'s UTF-8 bytes (via locked `crypto-v0.4.1`).
+/// SHA-1 hex digest of `s`'s UTF-8 bytes (via locked `crypto-v0.8.0`).
 pub fn sha1_utf8_hex(s : String) -> String {
   crypto::sha1_hex(js_json::utf8_bytes(s))
 }
 
-/// SHA-256 hex digest of `s`'s UTF-8 bytes (via locked `crypto-v0.4.1`).
+/// SHA-256 hex digest of `s`'s UTF-8 bytes (via locked `crypto-v0.8.0`).
 pub fn sha256_utf8_hex(s : String) -> String {
   crypto::sha256_hex(js_json::utf8_bytes(s))
 }
 
-/// SHA-256 hex digest of raw `Bytes` (via locked `crypto-v0.4.1`).
+/// SHA-256 hex digest of raw `Bytes` (via locked `crypto-v0.8.0`).
 pub fn sha256_bytes_hex(b : Bytes) -> String {
   crypto::sha256_hex(b)
 }
@@ -199,6 +199,179 @@ pub fn packed_written_size(
   Ok(Some(total))
 }
 
+let STREAM_CHUNK : Int64 = 65536L
+let STREAM_OUT_CHUNK : Int64 = 262144L
+let MAX_PIECE : Int = 1048576
+
+fn stream_frame_zstd(
+  client : builders_core::ShellClient,
+  path : String,
+  f : PackedFrame,
+  from : Int64,
+  end : Option[Int64],
+  check_size : Bool,
+  take : (Bytes) -> Result[Bool, String],
+) -> Result[Bool, String] {
+  if f.packed == 0.to_int64() {
+    if check_size && f.size != 0.to_int64() {
+      return Err("a put-away transcript frame has the wrong size")
+    }
+    return Ok(true)
+  }
+  if check_size && f.size < 0.to_int64() {
+    return Err("a put-away transcript frame has the wrong size")
+  }
+  let opened = match client.shell_call_wait("zstd.open", base_codec::json_obj([]), None) {
+    Ok((Some(j), _)) => j
+    Ok((None, _)) => return Err("no zstd stream")
+    Err(e) => return Err(e.message)
+  }
+  let id = match builders_core::json_get_last(opened, "id") {
+    Some(v) => v
+    None => return Err("no zstd stream id")
+  }
+  let close_stream = fn() -> Unit {
+    let _ = client.shell_call_wait("zstd.close", base_codec::json_obj([("id", id)]), None)
+  }
+  let mut pos = 0.to_int64()
+  let mut out_off = 0.to_int64()
+  let mut last_whole = false
+  let mut stopped = false
+  while pos < f.packed {
+    let rem = f.packed - pos
+    let n = if rem < STREAM_CHUNK { rem } else { STREAM_CHUNK }
+    let piece = match bytes_of(client, path, f.at + pos, Some(n), false, true) {
+      Ok(Some(b)) => b
+      Ok(None) => {
+        close_stream()
+        if check_size {
+          return Err("not there")
+        }
+        return Ok(true)
+      }
+      Err(e) => {
+        close_stream()
+        return Err(e)
+      }
+    }
+    if piece.length() == 0 {
+      break
+    }
+    pos = pos + piece.length().to_int64()
+    let mut next_input = piece
+    let mut draining = true
+    while draining {
+      let push_args = if check_size {
+        let left = if f.size > out_off { f.size - out_off } else { 0.to_int64() }
+        base_codec::json_obj([
+          ("id", id),
+          ("most", base_codec::json_int64(left)),
+          ("chunk", base_codec::json_int64(STREAM_OUT_CHUNK)),
+        ])
+      } else {
+        base_codec::json_obj([
+          ("id", id),
+          ("chunk", base_codec::json_int64(STREAM_OUT_CHUNK)),
+        ])
+      }
+      let push_res = client.shell_call_wait("zstd.push", push_args, Some(next_input))
+      next_input = Bytes::new(0)
+      let (meta_opt, out_opt) = match push_res {
+        Ok(pair) => pair
+        Err(e) => {
+          close_stream()
+          if check_size && e.message.contains("more than ") && e.message.contains(" bytes unpacked") {
+            return Err("a put-away transcript frame has the wrong size")
+          }
+          return Err(e.message)
+        }
+      }
+      let mut has_more = false
+      match meta_opt {
+        Some(j) => {
+          match builders_core::json_get_last(j, "whole") {
+            Some(base_codec::Json::Bool(w)) => last_whole = w
+            _ => ()
+          }
+          match builders_core::json_get_last(j, "more") {
+            Some(base_codec::Json::Bool(m)) => has_more = m
+            _ => ()
+          }
+        }
+        None => ()
+      }
+      if pos >= f.packed && !has_more && !last_whole {
+        close_stream()
+        return Err("a put-away transcript frame ended early")
+      }
+      match out_opt {
+        Some(b) if b.length() > 0 => {
+          let chunk_start = f.from + out_off
+          let chunk_len = b.length().to_int64()
+          out_off = out_off + chunk_len
+          if check_size && out_off > f.size {
+            close_stream()
+            return Err("a put-away transcript frame has the wrong size")
+          }
+          let lo64 = if from > chunk_start { from - chunk_start } else { 0.to_int64() }
+          let hi64 = match end {
+            Some(e) => {
+              let cap = e - chunk_start
+              if cap < chunk_len { cap } else { chunk_len }
+            }
+            None => chunk_len
+          }
+          if lo64 < hi64 {
+            let mut cur = lo64.to_int()
+            let lim = hi64.to_int()
+            while cur < lim {
+              let next_end = if cur + MAX_PIECE < lim { cur + MAX_PIECE } else { lim }
+              let slice = host_shim::slice_bytes_range(b, cur, next_end)
+              match take(slice) {
+                Ok(true) => cur = next_end
+                Ok(false) => {
+                  stopped = true
+                  break
+                }
+                Err(err) => {
+                  close_stream()
+                  return Err(err)
+                }
+              }
+            }
+          }
+          if stopped {
+            break
+          }
+          match end {
+            Some(e) if f.from + out_off >= e => {
+              stopped = true
+              break
+            }
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+      draining = has_more
+    }
+    if stopped {
+      break
+    }
+  }
+  close_stream()
+  if stopped {
+    return Ok(false)
+  }
+  if !last_whole {
+    return Err("a put-away transcript frame ended early")
+  }
+  if check_size && out_off != f.size {
+    return Err("a put-away transcript frame has the wrong size")
+  }
+  Ok(true)
+}
+
 /// Stream decompressed segments from `from` (up to `end` if `Some`), calling `take` for each slice
 /// until `take` returns `Ok(false)` (early stop) or all frames finish.
 /// Returns `Ok(false)` when the file has no seek table, `Ok(true)` when read via seek table,
@@ -243,41 +416,9 @@ pub fn packed_read_segments(
       }
       None => ()
     }
-    let bytes = match bytes_of(client, path, f.at, Some(f.packed), true, true) {
-      Ok(Some(b)) => b
-      Ok(None) => {
-        if check_size {
-          return Err("not there")
-        }
-        Bytes::new(0)
-      }
-      Err(e) => return Err(e)
-    }
-    if check_size && bytes.length().to_int64() != f.size {
-      return Err("a put-away transcript frame has the wrong size")
-    }
-    match end {
-      Some(e) => {
-        let a64 = if from - f.from > 0.to_int64() { from - f.from } else { 0.to_int64() }
-        let b_lim = bytes.length().to_int64()
-        let b64 = if e - f.from < b_lim { e - f.from } else { b_lim }
-        let slice = if a64 < b64 { host_shim::slice_bytes_range(bytes, a64.to_int(), b64.to_int()) } else { Bytes::new(0) }
-        match take(slice) {
-          Ok(true) => ()
-          Ok(false) => break
-          Err(err) => return Err(err)
-        }
-      }
-      None => {
-        let skip = if from > f.from { (from - f.from).to_int() } else { 0 }
-        if skip < bytes.length() {
-          match take(host_shim::slice_bytes_range(bytes, skip, bytes.length())) {
-            Ok(true) => ()
-            Ok(false) => break
-            Err(err) => return Err(err)
-          }
-        }
-      }
+    let keep_going = stream_frame_zstd(client, path, f, from, end, check_size, take)?
+    if !keep_going {
+      break
     }
   }
   Ok(true)

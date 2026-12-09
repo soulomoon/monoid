@@ -1,0 +1,626 @@
+import "base_codec"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+// Parity tests for `station/test/move-plan-bounded.test.ts`:
+// verifies `move_plan` (`chat_items` via `station_store::chat_sessions_page_of_ws` + batched `vault_grants`)
+// keeps SQL statement counts and VM steps bounded across 40 vs 400 unrelated workspaces/sessions,
+// accurately merges multi-page cursors (450 sessions across 3 pages interleaved over ''/home/handed:home),
+// isolates non-home workspaces (2-branch ws + handed:ws), and produces 0 full table `SCAN` in `EXPLAIN QUERY PLAN`.
+
+fn mpb_tmp_dir(tag : String) -> String {
+  let root = station_sys::tmpdir()
+  let suffix = station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  let dir = root + "/host-upkeep-mpb-" + tag + "-" + suffix
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp dir")
+  dir
+}
+
+fn mpb_create_base_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  match db.exec(
+    "CREATE TABLE IF NOT EXISTS vault_grants (ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_plain (ws TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vaults (ws TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id));",
+  ) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  db
+}
+
+fn mpb_setup_db(unrelated : Int) -> sql_db::Db {
+  let db = mpb_create_base_db()
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    // 10 target-workspace live sessions (5 legacy NULL ws, 5 explicit ws-home) + 2 handed + 1 archived + 1 coming + 1 retired.
+    for i in 0..<10 {
+      let key = "chat:target-" + (1000 + i).to_string()
+      let ws_val = if i < 5 { base_codec::json_null() } else { base_codec::json_str("ws-home") }
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, title) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/tmp/w', ?2, 1, 1, ?3, ?4)",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key), ws_val, base_codec::json_str("Target " + i.to_string())],
+      )?
+      if i % 2 == 0 {
+        let _ = t.run(
+          "INSERT INTO vault_grants (ws, id, session, body) VALUES ('ws-home', ?1, ?2, ?3)",
+          [
+            base_codec::json_str("g-" + i.to_string()),
+            base_codec::json_str(key),
+            base_codec::json_str("{\"request\":{\"owner\":\"lin@example.com\"}}"),
+          ],
+        )?
+      }
+    }
+    for i in 0..<2 {
+      let key = "chat:handed-" + i.to_string()
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/tmp/w', ?2, 1, 1, 'handed:ws-home')",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key)],
+      )?
+      let _ = t.run(
+        "INSERT INTO handed_over (session, station, ws, thread, there, at) VALUES (?1, 'st-b', 'ws-home', 1, 1, 1)",
+        [base_codec::json_str(key)],
+      )?
+    }
+    let _ = t.run(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, archived_at) VALUES ('chat:arch', 'chat', 'thread', 'claude', 'cc', '/tmp/w', 'tok-arch', 1, 1, 'ws-home', 99)",
+      [],
+    )?
+    let _ = t.run(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('chat:coming', 'chat', 'thread', 'claude', 'cc', '/tmp/w', 'tok-coming', 1, 1, 'coming:ws-home')",
+      [],
+    )?
+    let _ = t.run(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('chat:retired', 'chat', 'thread', 'claude', 'cc', '/tmp/w', 'tok-retired', 1, 1, 'retired:ws-home')",
+      [],
+    )?
+    for i in 0..<unrelated {
+      let key = "chat:other-" + (10000 + i).to_string()
+      let ws = "ws-other-" + (i % 5).to_string()
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/tmp/w', ?2, 1, 1, ?3)",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key), base_codec::json_str(ws)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  db
+}
+
+fn mpb_assert_no_table_scan(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(r) => r
+    Err(e) => panic("EXPLAIN failed for " + sql + ": " + e.message)
+  }
+  for r in rows {
+    let detail = match sql_db::row_val(r, "detail") {
+      Str(s) => s
+      _ => ""
+    }
+    for tbl in ["sessions", "handed_over", "vault_grants", "jobs"] {
+      if detail.starts_with("SCAN " + tbl) {
+        panic("unexpected full table scan (" + detail + ") in SQL: " + sql)
+      }
+    }
+  }
+}
+
+fn mpb_run_plan_observed(unrelated : Int) -> (Int, Int, Int) {
+  let dir = mpb_tmp_dir(unrelated.to_string())
+  let db = mpb_setup_db(unrelated)
+  let observed : Array[(String, Array[base_codec::Json])] = []
+  let mut stmts = 0
+  let mut total_steps = 0
+  let chats_by_profile : Map[String, Array[String]] = Map::new()
+  let stopped_map : Map[String, base_codec::Json] = Map::new()
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    stmts += 1
+    total_steps += vm_steps
+    observed.push((sql, params))
+  }))
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let used : Array[String] = []
+  let chats = match chat_items(
+    dir,
+    db,
+    lang,
+    "st-a",
+    "ws-home",
+    "ws-home",
+    "st-b",
+    "",
+    ("", ""),
+    stopped_map,
+    [],
+    [],
+    used,
+    chats_by_profile,
+    Map::new(),
+    Map::new(),
+    [],
+    fn(_k : String) -> String { "" },
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic("chat_items failed: " + e)
+  }
+  let jobs = match job_items(dir, db, "ws-home", "ws-home", "st-b") {
+    Ok(xs) => xs
+    Err(e) => panic("job_items failed: " + e)
+  }
+  let vaults = match vault_items(dir, db, "ws-home") {
+    Ok(xs) => xs
+    Err(e) => panic("vault_items failed: " + e)
+  }
+  db.set_query_observer(None)
+  let summary_j = summarize_move_modules(
+    [("chats", chats), ("jobs", jobs), ("vault", vaults)],
+    [],
+    "st-b",
+    "B",
+    false,
+    base_codec::json_null(),
+    base_codec::json_null(),
+  )
+  let chats_mod = jget(jget(jget(summary_j, "summary"), "modules"), "chats")
+  let here_n = match jget(chats_mod, "here") {
+    Num(n, _) => n.to_int()
+    _ => -1
+  }
+  let there_n = match jget(chats_mod, "there") {
+    Num(n, _) => n.to_int()
+    _ => -1
+  }
+  debug_assert(here_n == 11, "expected 11 target chats (10 live + 1 archived), got " + here_n.to_string())
+  debug_assert(there_n == 2, "expected 2 handed target chats, got " + there_n.to_string())
+  let mut vault_need_chats = 0
+  for c in chats {
+    match jget(c, "needs") {
+      Arr(ns) => {
+        for n in ns {
+          if n is Str("vault vault:lin@example.com@ws-home") { vault_need_chats += 1 }
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(vault_need_chats == 5, "expected 5 chats with batched vault grant need, got " + vault_need_chats.to_string())
+  for pair in observed {
+    let (sql, args) = pair
+    mpb_assert_no_table_scan(db, sql, args)
+  }
+  db.close()
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+  (stmts, total_steps, observed.length())
+}
+
+test "move-plan-bounded parity: chat_items stays bounded in SQL statements and VM steps across 40 vs 400 unrelated sessions with 0 table SCAN" {
+  let (stmts40, steps40, _) = mpb_run_plan_observed(40)
+  let (stmts400, steps400, _) = mpb_run_plan_observed(400)
+  debug_assert(stmts40 <= 16, "stmts40 <= 16, got " + stmts40.to_string())
+  debug_assert(stmts400 == stmts40, "statement count invariant across 10x unrelated sessions: " + stmts40.to_string() + " vs " + stmts400.to_string())
+  debug_assert(steps400 <= steps40 + 400, "VM steps bounded across 40 vs 400 unrelated sessions: " + steps40.to_string() + " vs " + steps400.to_string())
+}
+
+test "move-plan-bounded parity: 450 home sessions interleaved across 3 pages (NULL/home/handed:home) return exact sorted set with <= 16 stmts/page and 0 table SCAN" {
+  let db = mpb_create_base_db()
+  let expected : Array[String] = []
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<450 {
+      let key = "chat:h-" + (1000 + i).to_string()
+      expected.push(key)
+      let ws_val = if i % 3 == 0 {
+        base_codec::json_null()
+      } else if i % 3 == 1 {
+        base_codec::json_str("ws-home")
+      } else {
+        base_codec::json_str("handed:ws-home")
+      }
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/tmp/w', ?2, 1, 1, ?3)",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key), ws_val],
+      )?
+      if i % 3 == 2 {
+        let _ = t.run(
+          "INSERT INTO handed_over (session, station, ws, thread, there, at) VALUES (?1, 'st-b', 'ws-home', 1, 1, 1)",
+          [base_codec::json_str(key)],
+        )?
+      }
+    }
+    // 200 unrelated sessions in another workspace that must not leak or trigger extra pages.
+    for i in 0..<200 {
+      let key = "chat:other-" + (1000 + i).to_string()
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/tmp/w', ?2, 1, 1, 'ws-other')",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+
+  let observed : Array[(String, Array[base_codec::Json])] = []
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+    observed.push((sql, params))
+  }))
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let chats = match chat_items(
+    "/tmp",
+    db,
+    lang,
+    "st-a",
+    "ws-home",
+    "ws-home",
+    "st-b",
+    "",
+    ("", ""),
+    Map::new(),
+    [],
+    [],
+    [],
+    Map::new(),
+    Map::new(),
+    Map::new(),
+    [],
+    fn(_k : String) -> String { "" },
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic("chat_items failed: " + e)
+  }
+  db.set_query_observer(None)
+
+  debug_assert(chats.length() == 450, "expected 450 merged chats across 3 pages, got " + chats.length().to_string())
+  let mut here_n = 0
+  let mut there_n = 0
+  for i in 0..<450 {
+    let id = jstr(chats[i], "id")
+    debug_assert(id == expected[i], "ordered match at " + i.to_string() + ": got " + id + " want " + expected[i])
+    let st = jstr(chats[i], "state")
+    if st == "here" { here_n += 1 } else if st == "there" { there_n += 1 }
+  }
+  debug_assert(here_n == 300 && there_n == 150, "expected 300 here + 150 there, got " + here_n.to_string() + "/" + there_n.to_string())
+  // 450 items with PLAN_PAGE=200 -> 3 pages * 2 stmts/page (page query + batched vault_grants) = 6 statements (<= 16 * 3).
+  debug_assert(observed.length() <= 16 * 3, "multi-page statements bounded: " + observed.length().to_string())
+  for pair in observed {
+    let (sql, args) = pair
+    mpb_assert_no_table_scan(db, sql, args)
+  }
+  db.close()
+}
+
+test "move-plan-bounded parity: non-home workspace uses 2-branch pagination (ws + handed:ws) across pages without reading NULL/home or other ws" {
+  let db = mpb_create_base_db()
+  let expected : Array[String] = []
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<250 {
+      let key = "chat:j-" + (1000 + i).to_string()
+      expected.push(key)
+      let ws_val = if i % 2 == 0 { base_codec::json_str("ws-joined") } else { base_codec::json_str("handed:ws-joined") }
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/tmp/w', ?2, 1, 1, ?3)",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key), ws_val],
+      )?
+      if i % 2 == 1 {
+        let _ = t.run(
+          "INSERT INTO handed_over (session, station, ws, thread, there, at) VALUES (?1, 'st-b', 'ws-joined', 1, 1, 1)",
+          [base_codec::json_str(key)],
+        )?
+      }
+    }
+    // Noise in NULL (legacy home), explicit ws-home, and another workspace.
+    for i in 0..<150 {
+      let key = "chat:noise-" + (1000 + i).to_string()
+      let ws_val = if i < 50 {
+        base_codec::json_null()
+      } else if i < 100 {
+        base_codec::json_str("ws-home")
+      } else {
+        base_codec::json_str("ws-other")
+      }
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/tmp/w', ?2, 1, 1, ?3)",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key), ws_val],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+
+  let observed : Array[(String, Array[base_codec::Json])] = []
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+    observed.push((sql, params))
+  }))
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let chats = match chat_items(
+    "/tmp",
+    db,
+    lang,
+    "st-a",
+    "ws-home",
+    "ws-joined",
+    "st-b",
+    "",
+    ("", ""),
+    Map::new(),
+    [],
+    [],
+    [],
+    Map::new(),
+    Map::new(),
+    Map::new(),
+    [],
+    fn(_k : String) -> String { "" },
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic("chat_items(non-home) failed: " + e)
+  }
+  db.set_query_observer(None)
+
+  debug_assert(chats.length() == 250, "expected 250 non-home chats across 2 pages, got " + chats.length().to_string())
+  for i in 0..<250 {
+    let id = jstr(chats[i], "id")
+    debug_assert(id == expected[i], "non-home ordered match at " + i.to_string() + ": got " + id + " want " + expected[i])
+  }
+  debug_assert(observed.length() <= 16 * 2, "non-home 2-page statements bounded: " + observed.length().to_string())
+  for pair in observed {
+    let (sql, args) = pair
+    mpb_assert_no_table_scan(db, sql, args)
+  }
+  db.close()
+}
+
+// Parity test for move-plan-bounded.test.ts: verifies `job_items` batches its session workspace
+// lookup into 1 indexed SQL query (instead of N+1 `db.first`) with bounded `vm_steps` across
+// 30 vs 300 persisted jobs in `move/jobs.log`.
+
+fn move_bounded_tmp(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/pion-move-bounded-" + tag + "-" + random_hex(4)
+  let _ = station_sys::mkdir_p(dir)
+  dir
+}
+
+fn seed_jobs_log(dir : String, db : sql_db::Db, count : Int) -> Unit {
+  let _ = station_sys::mkdir_p(dir + "/move")
+  let lines : Array[String] = []
+  for i in 0..<count {
+    let mut num = i.to_string()
+    while num.length() < 4 { num = "0" + num }
+    let skey = "chat:c-" + num
+    let _ = match db.run(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'p', '/tmp/w', ?2, 1, 1, 'ws1')",
+      [base_codec::json_str(skey), base_codec::json_str("tok-" + num)],
+    ) {
+      Ok(_) => ()
+      Err(e) => panic(e.message)
+    }
+    let item_id = skey + "#job-" + num
+    let entry = base_codec::json_obj([
+      ("moved", base_codec::json_obj([
+        ("session", base_codec::json_str(skey)),
+        ("name", base_codec::json_str("job-" + num)),
+        ("command", base_codec::json_str("echo " + num)),
+      ])),
+      ("to", base_codec::json_str("st-b")),
+    ])
+    lines.push(base_codec::json_stringify(base_codec::json_obj([
+      ("k", base_codec::json_str(item_id)),
+      ("v", entry),
+    ])))
+  }
+  let _ = write_private(dir + "/move/jobs.log", lines.join("\n") + "\n")
+}
+
+test "move-plan-bounded parity: job_items batches session ws lookup into 1 indexed SQL query across 30 vs 300 jobs" {
+  let measure = fn(n : Int) -> (Int, Int, Int, Int) {
+    let dir = move_bounded_tmp("jobs-" + n.to_string())
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    seed_jobs_log(dir, db, n)
+
+    let mut stmt_count = 0
+    let mut sess_lookup_stmts = 0
+    let mut total_vm = 0
+    let mut saw_table_scan = false
+    db.set_query_observer(
+      Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+        stmt_count = stmt_count + 1
+        total_vm = total_vm + vm
+        if sql.contains("FROM sessions WHERE key IN") {
+          sess_lookup_stmts = sess_lookup_stmts + 1
+        }
+      }),
+    )
+    let items = match job_items(dir, db, "ws1", "ws1", "st-b") {
+      Ok(xs) => xs
+      Err(e) => panic(e)
+    }
+    db.set_query_observer(None)
+
+    // Verify EXPLAIN QUERY PLAN of the batched session lookup uses PRIMARY KEY SEARCH, never SCAN sessions.
+    let eqp_rows = match db.all(
+      "EXPLAIN QUERY PLAN SELECT key, ws FROM sessions WHERE key IN (SELECT value FROM json_each(?1))",
+      [base_codec::json_str("[\"chat:c-0000\"]")],
+    ) {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    for r in eqp_rows {
+      match sql_db::row_val(r, "detail") {
+        Str(d) if d.starts_with("SCAN sessions") => saw_table_scan = true
+        _ => ()
+      }
+    }
+    debug_assert(!saw_table_scan, "batched session lookup must use PRIMARY KEY index, not SCAN sessions")
+    let _ = station_sys::unlink(dir + "/move/jobs.log")
+    let _ = station_sys::rmdir(dir + "/move")
+    let _ = station_sys::rmdir(dir)
+    (items.length(), stmt_count, sess_lookup_stmts, total_vm)
+  }
+
+  let (len30, stmts30, lookup30, vm30) = measure(30)
+  let (len300, stmts300, lookup300, vm300) = measure(300)
+  debug_assert(len30 == 30 && len300 == 300, "all jobs returned: " + len30.to_string() + "/" + len300.to_string())
+  debug_assert(lookup30 == 1 && lookup300 == 1, "batched into exactly 1 session lookup query regardless of N: " + lookup30.to_string() + "/" + lookup300.to_string())
+  debug_assert(stmts30 == stmts300, "total SQL statement count invariant between 30 and 300 jobs: " + stmts30.to_string() + " vs " + stmts300.to_string())
+  debug_assert(vm30 > 0 && vm300 > 0 && vm300 < vm30 * 15, "vm_steps scales linearly with PK lookups, not quadratically: " + vm30.to_string() + " vs " + vm300.to_string())
+}
+
+test "move-plan-bounded parity: 300 and 2384 chats stay within <=16 stmts/page + 64 and <=2*N + 200 rows with 0 table SCAN" {
+  for n in [300, 2384] {
+    let db = mpb_create_base_db()
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<n {
+        let mut num = i.to_string()
+        while num.length() < 5 { num = "0" + num }
+        let key = "chat:c-" + num
+        let conn = if i % 2 == 0 { "cl" } else { "chat" }
+        let _ = t.run(
+          "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, title) VALUES (?1, ?2, 'thread', 'claude', 'cc', '/w', ?1, 1, 1, 'ws1', ?1)",
+          [base_codec::json_str(key), base_codec::json_str(conn)],
+        )?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic(e.message)
+    }
+
+    let mut stmts = 0
+    let mut rows_fetched = 0
+    let seen_sql : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(
+      Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, _steps : Int) -> Unit {
+        stmts = stmts + 1
+        rows_fetched = rows_fetched + rows
+        seen_sql.push((sql, params))
+      }),
+    )
+    let by_prof : Map[String, Array[String]] = Map::new()
+    let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+    let chats = match chat_items(
+      "/tmp",
+      db,
+      lang,
+      "st-a",
+      "ws1",
+      "ws1",
+      "st-b",
+      "",
+      ("", ""),
+      Map::new(),
+      [],
+      [],
+      [],
+      by_prof,
+      Map::new(),
+      Map::new(),
+      [],
+      fn(_k : String) -> String { "" },
+    ) {
+      Ok(xs) => xs
+      Err(e) => panic("chat_items failed: " + e)
+    }
+    // Also page connect sessions via sessions_of_connect (same bound as station/test/move-plan-bounded.test.ts)
+    let mut conn_total = 0
+    let mut after = ""
+    while true {
+      let ks = match station_store::sessions_of_connect(db, "cl", PLAN_PAGE, after=after) {
+        Ok(xs) => xs
+        Err(e) => panic("sessions_of_connect failed: " + e.message)
+      }
+      conn_total = conn_total + ks.length()
+      if ks.length() < PLAN_PAGE { break }
+      after = ks[ks.length() - 1]
+    }
+    db.set_query_observer(None)
+
+    debug_assert(chats.length() == n, "all " + n.to_string() + " chats returned")
+    debug_assert(conn_total == n / 2, "half chats belong to connect cl")
+    let pages = (n + PLAN_PAGE - 1) / PLAN_PAGE
+    let max_stmts = 16 * pages + 64
+    let max_rows = 2 * n + 200
+    debug_assert(stmts <= max_stmts, "stmts=" + stmts.to_string() + " exceeds " + max_stmts.to_string() + " for N=" + n.to_string())
+    debug_assert(rows_fetched <= max_rows, "rows=" + rows_fetched.to_string() + " exceeds " + max_rows.to_string() + " for N=" + n.to_string())
+    for pair in seen_sql {
+      let eqp = match db.all("EXPLAIN QUERY PLAN " + pair.0, pair.1) {
+        Ok(rs) => rs
+        Err(e) => panic("EQP failed: " + e.message)
+      }
+      for r in eqp {
+        match sql_db::row_val(r, "detail") {
+          Str(d) if d.starts_with("SCAN sessions") || d.starts_with("SCAN vault_grants") || d.starts_with("SCAN handed_over") =>
+          panic("forbidden table SCAN in move_plan for N=" + n.to_string() + ": " + d + " :: " + pair.0)
+          _ => ()
+        }
+      }
+    }
+    db.close()
+  }
+}
+
+test "move-plan-bounded parity: connect_items only adds deduplicated in-ws primary chat needs for routed connects" {
+  let db = mpb_create_base_db()
+  // Connects in ws1 (exact shape emitted by connects_in):
+  // - routed slack connect "sl" (routed=true)
+  // - non-routed single-session connect "team" (routed=false)
+  // - non-routed comma connect "cm" (routed=false)
+  let connects = [
+    base_codec::json_obj([("id", base_codec::json_str("sl")), ("name", base_codec::json_str("Slack")), ("kind", base_codec::json_str("slack")), ("routed", base_codec::json_bool(true))]),
+    base_codec::json_obj([("id", base_codec::json_str("team")), ("name", base_codec::json_str("Team")), ("kind", base_codec::json_str("slack")), ("routed", base_codec::json_bool(false))]),
+    base_codec::json_obj([("id", base_codec::json_str("cm")), ("name", base_codec::json_str("Comma")), ("kind", base_codec::json_str("comma")), ("routed", base_codec::json_bool(false))]),
+  ]
+  // Seed sessions:
+  // - sl:a and sl:b share home thread (home='sl:b', surface='chat') -> primary chat is 'sl:a' (deduplicated once!)
+  // - sl:000-other-ws is in ws2 and also joined thread 1 + has conv='sl:b' -> MUST NOT win over 'sl:a' in ws1!
+  // - sl:conv-b links to sl:conv-a purely via sessions.conv (no threads.home row) -> resolves & deduplicates to 'sl:conv-a'!
+  // - sl:other is in ws2 (different workspace) -> must NOT leak into ws1's sl@A needs!
+  // - team:all belongs to non-routed single-session connect "team" -> team@A must have ZERO chat needs!
+  // - cm:t1 belongs to non-routed comma connect "cm" -> cm@A must have ZERO chat needs!
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws,conv) VALUES('sl:a','sl','thread','claude','cc','/w','t1',0,1,1,'ws1',NULL),('sl:b','sl','thread','claude','cc','/w','t2',0,1,1,'ws1',NULL),('sl:000-other-ws','sl','thread','claude','cc','/w','t2x',0,1,1,'ws2','sl:b'),('sl:conv-a','sl','thread','claude','cc','/w','tca',0,1,1,'ws1',NULL),('sl:conv-b','sl','thread','claude','cc','/w','tcb',0,1,1,'ws1','sl:conv-a'),('sl:other','sl','thread','claude','cc','/w','t3',0,1,1,'ws2',NULL),('team:all','team','thread','claude','cc','/w','t4',0,1,1,'ws1',NULL),('cm:t1','cm','thread','claude','cc','/w','t5',0,1,1,'ws1',NULL)").is_ok(), "seed sessions")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'chat','CHAT','sl-home',1,'sl:b')").is_ok(), "seed thread")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'sl:000-other-ws','sl',0),(1,'sl:a','sl',1),(1,'sl:b','sl',2)").is_ok(), "seed thread_sessions")
+
+  let items = match connect_items_of(db, "A", "ws1", "ws1", "B", base_codec::json_null(), connects) {
+    Ok(xs) => xs
+    Err(e) => panic("connect_items_of failed: " + e)
+  }
+  let needs_by_id : Map[String, Array[String]] = Map::new()
+  for it in items {
+    let id = jstr(it, "id")
+    let ns : Array[String] = []
+    match jget(it, "needs") {
+      Arr(xs) => {
+        for x in xs {
+          match x {
+            Str(s) => ns.push(s)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    needs_by_id.set(id, ns)
+  }
+  let sl_needs = needs_by_id.get("sl@A").unwrap_or([])
+  debug_assert(sl_needs == ["chats sl:a", "chats sl:conv-a"], "routed slack connect resolves home-thread & conv-only primary chats and excludes cross-ws smaller key: got " + sl_needs.join(","))
+  let team_needs = needs_by_id.get("team@A").unwrap_or(["unexpected"])
+  debug_assert(team_needs.length() == 0, "non-routed single-session connect team@A must have 0 chat needs, got " + team_needs.join(","))
+  let cm_needs = needs_by_id.get("cm@A").unwrap_or(["unexpected"])
+  debug_assert(cm_needs.length() == 0, "non-routed comma connect cm@A must have 0 chat needs, got " + cm_needs.join(","))
+  db.close()
+}

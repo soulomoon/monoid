@@ -10,7 +10,7 @@
 //   one starting itself again (STILLFAIL_HELPER_TAKEOVER), which waits for the lock.
 //
 // Each connection to the socket is one request: a JSON line `{token, op, …}`, the token the station gave it at start.
-//   hello               → {ok, v: 1, pid, app, capabilities: ["screen", "files", "simulator", "ui"]}
+//   hello               → {ok, v: 1, pid, app, capabilities: ["screen", "files", "simulator", "ui", "resolution", "encode", "curtain"]}
 //   status              → {capture, control, display, responsible, files, live: {capture, control}, asking, asked}:
 //                         `live` what this very process may do (macOS gives a running process a new grant only once it
 //                         starts again); `files` the folder grants (Files.swift); `asked` what the window shows
@@ -27,6 +27,13 @@
 //   watch               → {ok}, then held open for as long as this process is (the station's supervision); a grant
 //                         changing while the window is up, and the window closing, are told on it as a line
 //                         {event: "grants"}
+//   resolution          {display?, width?, height?, modeID?, hz?}: the display's resolution read, or set (Resolution.swift;
+//                       `hz` 60 or 120 for a display of the helper's own, VirtualDisplay.swift)
+//   curtain             {on?, words?, owner?, lock?}: the privacy curtain (Curtain.swift) set (`owner`: who holds it, and
+//                       only theirs taken away; `lock`: the screen locked before it goes, kept up where it does not
+//                       lock), or read → {ok, on, owner} (`owner`: who holds it, null none) or {error, on}; its
+//                       going by itself (the Mac's Esc twice, the last view's end) told on `watch` as
+//                       {event: "curtain", on: false, reason: "escape" | "ended"}
 //   restart             → {ok}, then this app starts again (a grant to take effect)
 //   quit                → {ok}, then it ends
 // Capabilities to come (the camera) are ops of their own namespace in this one app, as `screen.*` and `files.*` are, so

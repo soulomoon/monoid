@@ -50,6 +50,9 @@ pub(all) struct Person {
   recovery_pubs : Map[String, String]
   /// Per-workspace-tag (`t`, 64-hex) prior personal-lock genesis hashes cryptographically superseded by this chain.
   recovery_succeeds : Map[String, Array[PersonSucceed]]
+  /// The web pages this log took off (`web.remove`) and has not put on again since, by id: a copy of one a workspace's
+  /// chain still names counts there no more (`linear.mbt`).
+  removed_webs : Map[String, Unit]
 }
 
 let person_recovery_pub_tag : String = "stillfail-person-recovery-pub/1"
@@ -155,6 +158,10 @@ fn person_step(was : Person?, e : Json, sub : String, c : &Crypto) -> Person rai
   let mut webs : Map[String, PersonWeb] = match was {
     None => Map([])
     Some(w) => w.webs
+  }
+  let mut removed_webs : Map[String, Unit] = match was {
+    None => Map([])
+    Some(w) => w.removed_webs
   }
   let mut recovery_pubs : Map[String, String] = match was {
     None => Map([])
@@ -292,10 +299,16 @@ fn person_step(was : Person?, e : Json, sub : String, c : &Crypto) -> Person rai
             webs = copy(webs)
             let id = text_of(field(b, "id")).unwrap()
             webs[id] = { id, label, at, exp }
+            if removed_webs.contains(id) {
+              removed_webs = copy(removed_webs)
+              removed_webs.remove(id)
+            }
           } else {
             guard only(["id"]) && is_id(field(b, "id")) else { raise Refused("a web device is taken off by its id") }
             webs = copy(webs)
             webs.remove(text_of(field(b, "id")).unwrap())
+            removed_webs = copy(removed_webs)
+            removed_webs[text_of(field(b, "id")).unwrap()] = ()
           }
         }
         _ => raise Refused("unknown entry kind " + kind)
@@ -305,8 +318,8 @@ fn person_step(was : Person?, e : Json, sub : String, c : &Crypto) -> Person rai
     raise Refused("signature invalid")
   }
   match was {
-    None => { sub, genesis: hash, head: hash, seq: 0.0, devices, webs, recovery_pubs, recovery_succeeds }
-    Some(w) => { sub, genesis: w.genesis, head: hash, seq: w.seq + 1.0, devices, webs, recovery_pubs, recovery_succeeds }
+    None => { sub, genesis: hash, head: hash, seq: 0.0, devices, webs, recovery_pubs, recovery_succeeds, removed_webs }
+    Some(w) => { sub, genesis: w.genesis, head: hash, seq: w.seq + 1.0, devices, webs, recovery_pubs, recovery_succeeds, removed_webs }
   }
 }
 

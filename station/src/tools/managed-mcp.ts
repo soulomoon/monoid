@@ -1,6 +1,7 @@
 // Station-managed third-party MCP servers lifecycle manager:
 // starts enabled servers after handover, reconnects with exponential backoff and circuit breaker on unexpected exits,
 // dynamically exposes discovered tools through the station's own `stillfail` MCP endpoint, and closes all servers on shutdown.
+import { createHash } from "node:crypto";
 import type { Clock } from "effect";
 import { Fibers, wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
@@ -11,6 +12,7 @@ import {
   type ManagedMcpServerConfig,
   type ManagedMcpServerView,
   type ManagedMcpStatus,
+  type RemoteMcpServerConfig,
   canonicalJson,
   exportedToolNames,
   managedMcpConfig,
@@ -25,6 +27,12 @@ const SHORT_CRASH_MS = 10_000;
 const PEER_LIST_TIMEOUT_MS = 2_000;
 
 export type ManagedMcpPeer = { id: string; name: string };
+
+export type DynamicMcpSpec = {
+  name: string;
+  workspace: string | null;
+  cfg: RemoteMcpServerConfig;
+};
 
 export type ManagedMcpDeps = {
   config: { raw(): unknown };
@@ -45,6 +53,7 @@ type ServerEntry = {
   name: string;
   configKey: string;
   cfg: ManagedMcpServerConfig;
+  workspace: string | null;
   status: ManagedMcpStatus;
   client: McpClient | null;
   tools: UpstreamTool[];
@@ -58,6 +67,7 @@ type ServerEntry = {
 type ExposedEntry = {
   server: string;
   originalName: string;
+  workspace: string | null;
   tool: Tool;
 };
 
@@ -65,6 +75,7 @@ export class ManagedMcp {
   private readonly deps: ManagedMcpDeps;
   private readonly fibers: Fibers;
   private readonly servers = new Map<string, ServerEntry>();
+  private readonly dynamicServers = new Map<string, DynamicMcpSpec>();
   private running = false;
   private closed = false;
   private exposedList: ExposedEntry[] = [];
@@ -132,12 +143,35 @@ export class ManagedMcp {
     this.exposedList = [];
   }
 
-  /// Reconciles running servers against current `config.json`.
+  /// Reconciles running servers against current `config.json` and active dynamic connect MCPs.
   /// Never restarts active agent sessions; chats discover updated tools on demand via `tools/list` or `station_tool`.
   async syncConfig(): Promise<void> {
     await this.enqueue(async () => {
-      const cfg = managedMcpConfig(this.deps.config.raw());
-      await this.reconcile(cfg);
+      await this.reconcile(this.effectiveEntries(this.deps.config.raw()));
+      this.rebuildExposed();
+      this.deps.onStatusChanged?.();
+    });
+  }
+
+  /// Registers or updates an ephemeral in-memory MCP server owned by an active connect (e.g. Comma `connected.mcp`).
+  /// Explicit `config.json` entries always take precedence on name collision; never persisted to `config.json`.
+  async setDynamicServer(sourceKey: string, spec: DynamicMcpSpec): Promise<void> {
+    if (this.closed) return;
+    await this.enqueue(async () => {
+      if (this.closed) return;
+      this.dynamicServers.set(sourceKey, spec);
+      await this.reconcile(this.effectiveEntries(this.deps.config.raw()));
+      this.rebuildExposed();
+      this.deps.onStatusChanged?.();
+    });
+  }
+
+  /// Removes an ephemeral connect-owned MCP server and tears down its upstream client immediately.
+  async clearDynamicServer(sourceKey: string): Promise<void> {
+    if (!this.dynamicServers.has(sourceKey)) return;
+    await this.enqueue(async () => {
+      if (!this.dynamicServers.delete(sourceKey)) return;
+      await this.reconcile(this.effectiveEntries(this.deps.config.raw()));
       this.rebuildExposed();
       this.deps.onStatusChanged?.();
     });
@@ -170,7 +204,7 @@ export class ManagedMcp {
           existing.error = null;
           tasks.push(this.restartEntry(existing));
         } else if (this.running) {
-          const created = this.makeEntry(n, serverCfg);
+          const created = this.makeEntry(n, serverCfg, null);
           this.servers.set(n, created);
           tasks.push(this.connectEntry(created));
         }
@@ -181,9 +215,10 @@ export class ManagedMcp {
     });
   }
 
-  /// Tools currently exposed to `McpEndpoint` (local + any cached peer shared tools).
+  /// Tools currently exposed to `McpEndpoint` (station-wide local tools only; workspace-scoped dynamic tools and
+  /// peer-shared tools are resolved per-workspace via `exposedFor`).
   exposed(): readonly Tool[] {
-    const local = this.exposedList.map((e) => e.tool);
+    const local = this.exposedList.filter((e) => e.workspace === null).map((e) => e.tool);
     if (this.peerExposed.size === 0) return local;
     const seen = new Set(local.map((t) => t.name));
     const out = [...local];
@@ -199,16 +234,22 @@ export class ManagedMcp {
   }
 
   /// Queries online peer stations in `workspace` for their shared (`shared: true`) MCP tools on demand,
-  /// combining them with local tools. Local servers always take precedence on server-name collision.
+  /// combining them with local tools visible in `workspace`. Local servers always take precedence on collision.
   async exposedFor(workspace: string | null | undefined): Promise<readonly Tool[]> {
-    const local = this.exposedList.map((e) => e.tool);
-    if (!workspace || !this.deps.peers || !this.deps.ask) return local;
-    const peers = this.deps.peers(workspace);
+    const ws = typeof workspace === "string" && workspace !== "" ? workspace : null;
+    const local = this.exposedList
+      .filter((e) => e.workspace === null || (ws !== null && e.workspace === ws))
+      .map((e) => e.tool);
+    if (!ws || !this.deps.peers || !this.deps.ask) return local;
+    const peers = this.deps.peers(ws);
     if (peers.length === 0) {
-      this.peerExposed.delete(workspace);
+      this.peerExposed.delete(ws);
       return local;
     }
-    const localServers = new Set(this.servers.keys());
+    const localServers = new Set<string>();
+    for (const [name, entry] of this.servers) {
+      if (entry.workspace === null || entry.workspace === ws) localServers.add(name);
+    }
     const fetched = await Promise.all(
       peers.map(async (peer) => {
         try {
@@ -278,17 +319,31 @@ export class ManagedMcp {
         }
       }
     }
-    this.peerExposed.set(workspace, remoteTools);
+    this.peerExposed.set(ws, remoteTools);
     return [...local, ...remoteTools];
   }
 
   /// Handles inbound mesh peer RPCs (`mcp.list` and `mcp.call`) from other stations in the same workspace.
-  async handlePeer(_peer: string, request: Record<string, unknown>): Promise<unknown> {
+  /// Workspace isolation is bound strictly to `authWorkspace` (verified by the mesh transport); a self-reported
+  /// `request.workspace` that disagrees with `authWorkspace` is rejected.
+  async handlePeer(_peer: string, request: Record<string, unknown>, authWorkspace?: string): Promise<unknown> {
+    const authedWs = typeof authWorkspace === "string" && authWorkspace !== "" ? authWorkspace : null;
+    const bodyWs = typeof request.workspace === "string" && request.workspace !== "" ? request.workspace : null;
+    if (authedWs !== null && bodyWs !== null && bodyWs !== authedWs) {
+      if (request?.method === "mcp.list") return { servers: [] };
+      if (request?.method === "mcp.call") {
+        return {
+          content: [{ type: "text", text: "MCP workspace mismatch with authenticated mesh peer." }],
+          isError: true,
+        };
+      }
+    }
+    const visibleInWs = (entry: ServerEntry): boolean => entry.workspace === null || (authedWs !== null && entry.workspace === authedWs);
     if (request?.method === "mcp.list") {
       const servers: { name: string; tools: UpstreamTool[] }[] = [];
       for (const name of [...this.servers.keys()].sort()) {
         const entry = this.servers.get(name)!;
-        if (entry.cfg.enabled !== false && entry.cfg.shared === true && entry.status === "ready" && entry.client) {
+        if (visibleInWs(entry) && entry.cfg.enabled !== false && entry.cfg.shared === true && entry.status === "ready" && entry.client) {
           servers.push({ name, tools: entry.tools });
         }
       }
@@ -301,7 +356,7 @@ export class ManagedMcp {
         ? (request.arguments as Record<string, unknown>)
         : {};
       const entry = this.servers.get(serverName);
-      if (!entry || entry.cfg.enabled === false || entry.cfg.shared !== true || entry.status !== "ready" || !entry.client) {
+      if (!entry || !visibleInWs(entry) || entry.cfg.enabled === false || entry.cfg.shared !== true || entry.status !== "ready" || !entry.client) {
         return {
           content: [{ type: "text", text: `MCP server ${serverName} is not shared or not ready on this station.` }],
           isError: true,
@@ -341,11 +396,33 @@ export class ManagedMcp {
     return next;
   }
 
-  private makeEntry(name: string, cfg: ManagedMcpServerConfig): ServerEntry {
+  private effectiveEntries(raw: unknown): Map<string, { cfg: ManagedMcpServerConfig; workspace: string | null }> {
+    const out = new Map<string, { cfg: ManagedMcpServerConfig; workspace: string | null }>();
+    const staticCfg = managedMcpConfig(raw);
+    for (const [name, cfg] of Object.entries(staticCfg)) {
+      out.set(name, { cfg, workspace: null });
+    }
+    const sortedDynamic = [...this.dynamicServers.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    for (const [sourceKey, spec] of sortedDynamic) {
+      // Explicit config.json entry always wins over dynamic connect-provided MCP of the same name.
+      if (spec.name in staticCfg) continue;
+      let resolvedName = spec.name;
+      if (out.has(resolvedName)) {
+        const tag = createHash("sha256").update(sourceKey).digest("hex").slice(0, 6);
+        const base = spec.name.slice(0, 57);
+        resolvedName = `${base}_${tag}`;
+      }
+      out.set(resolvedName, { cfg: spec.cfg, workspace: spec.workspace });
+    }
+    return out;
+  }
+
+  private makeEntry(name: string, cfg: ManagedMcpServerConfig, workspace: string | null): ServerEntry {
     return {
       name,
       configKey: canonicalJson(cfg),
       cfg,
+      workspace,
       status: cfg.enabled === false ? "disabled" : "stopped",
       client: null,
       tools: [],
@@ -357,29 +434,31 @@ export class ManagedMcp {
     };
   }
 
-  private async reconcile(cfg: ManagedMcpConfig): Promise<void> {
+  private async reconcile(cfg: Map<string, { cfg: ManagedMcpServerConfig; workspace: string | null }>): Promise<void> {
     const ops: Promise<void>[] = [];
 
     // Stop & remove deleted servers.
     for (const [name, entry] of [...this.servers.entries()]) {
-      if (!(name in cfg)) {
+      if (!cfg.has(name)) {
         this.servers.delete(name);
         ops.push(this.teardownEntry(entry));
       }
     }
 
     // Add or update configured servers.
-    for (const [name, serverCfg] of Object.entries(cfg)) {
+    for (const [name, target] of cfg.entries()) {
+      const serverCfg = target.cfg;
       const key = canonicalJson(serverCfg);
       const existing = this.servers.get(name);
       if (!existing) {
-        const entry = this.makeEntry(name, serverCfg);
+        const entry = this.makeEntry(name, serverCfg, target.workspace);
         this.servers.set(name, entry);
         if (this.running && serverCfg.enabled !== false) {
           ops.push(this.connectEntry(entry));
         }
         continue;
       }
+      existing.workspace = target.workspace;
       if (existing.configKey !== key) {
         existing.cfg = serverCfg;
         existing.configKey = key;
@@ -553,7 +632,7 @@ export class ManagedMcp {
           },
           content: (_session, args, signal): Promise<ToolReply> => this.callTool(serverName, origName, args, signal),
         };
-        list.push({ server: serverName, originalName: origName, tool });
+        list.push({ server: serverName, originalName: origName, workspace: entry.workspace, tool });
       }
     }
     this.exposedList = list;

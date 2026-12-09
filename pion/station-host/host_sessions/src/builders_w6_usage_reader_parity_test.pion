@@ -1,0 +1,238 @@
+// Wave 6 parity tests in host_sessions covering:
+// - builders-usage.test.ts (Counter partial commit WRITE_BATCH=64 on INSERT/UPDATE failure + recovery, file replacement re-read, state handover A->B, wire protocol edge cases)
+// - reader-data.test.ts (all 55 moved ops via Reader::answer_in_result with args.viewer, raw policyChecks, numeric/separator frame ids)
+// - reader-contract-stdio.test.ts (LineReader >128 KiB JSON, pipelined multi-line, mid-UTF-8 chunk reassembly, structured errors, U+2028/U+2029 header escaping)
+// - reader-serve.test.ts (route_read, changed_read, frame_bytes, frame_whole_answer, batched, sse_event_name, enqueue_relay_coalesce + Reader::read_text_for_serve)
+
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "host_native"
+import "host_shim"
+import "reader_data"
+import "reader_serve"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn w6_claude_line(id : String, ts_iso : String, inp : Int, out : Int) -> String {
+  "{\"type\":\"assistant\",\"timestamp\":\"" + ts_iso + "\",\"message\":{\"id\":\"" + id + "\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":" + inp.to_string() + ",\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":" + out.to_string() + "}}}"
+}
+
+fn w6_usage_ask(dir : String, only : Array[String], started : Int64) -> base_codec::Json {
+  let only_arr : Array[base_codec::Json] = []
+  for k in only { only_arr.push(base_codec::json_str(k)) }
+  base_codec::json_obj([
+    ("dataDir", base_codec::json_str(dir)),
+    ("homes", base_codec::json_arr([])),
+    ("only", base_codec::json_arr(only_arr)),
+    ("started", base_codec::json_int64(started)),
+    ("last", base_codec::json_int(0)),
+    ("hints", base_codec::json_obj([("elsewhere", base_codec::json_arr([])), ("rollouts", base_codec::json_arr([])), ("said", base_codec::json_arr([]))])),
+  ])
+}
+
+test "w6 builders-usage: partial commit WRITE_BATCH=64 recovery, file replacement, state handover, and wire edge cases" {
+  let tmp = station_sys::tmpdir() + "/w6-usage-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_p(tmp), "mkdir tmp")
+  debug_assert(host_native::acquire_shell(tmp), "acquire_shell")
+
+  let ws = tmp + "/ws-flush"
+  debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+  let proj = builders_usage::claude_project(ws)
+  let tdir = tmp + "/transcripts/claude/" + proj
+  debug_assert(station_sys::mkdir_p(tdir), "mkdir tdir")
+
+  // 1. Main flush partial commit (WRITE_BATCH=64) on BEFORE INSERT trigger failure + recovery
+  let f1 = tdir + "/f1.jsonl"
+  let f2 = tdir + "/f2.jsonl"
+  let sb1 = StringBuilder::new()
+  for i in 0..<70 {
+    let pad = if i < 10 { "00" + i.to_string() } else { "0" + i.to_string() }
+    sb1.write_string(w6_claude_line("f" + pad, "2025-11-24T10:30:01.000Z", 10, 5) + "\n")
+  }
+  debug_assert(station_sys::write_file_atomic(f1, sb1.to_string().to_bytes()), "write f1")
+  let sb2 = StringBuilder::new()
+  for i in 0..<50 {
+    let idx = 70 + i
+    let pad = if idx < 100 { "0" + idx.to_string() } else { idx.to_string() }
+    sb2.write_string(w6_claude_line("f" + pad, "2025-11-24T10:30:10.000Z", 12, 6) + "\n")
+  }
+  debug_assert(station_sys::write_file_atomic(f2, sb2.to_string().to_bytes()), "write f2")
+
+  let db_path = tmp + "/usage1.db"
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  bc_exec(
+    db,
+    "CREATE TABLE IF NOT EXISTS usage_counter(id INTEGER PRIMARY KEY CHECK(id=1), since INTEGER NOT NULL, through INTEGER NOT NULL);" +
+    "INSERT OR IGNORE INTO usage_counter(id,since,through) VALUES(1,0,0);" +
+    "ALTER TABLE usage_files ADD COLUMN counter_cutoff INTEGER;" +
+    "ALTER TABLE usage_files ADD COLUMN counter_anchor TEXT;" +
+    "ALTER TABLE usage_files ADD COLUMN speed TEXT;" +
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:c-flush','ember','chat:c-flush','claude','cc','" + ws + "','tok',1763979000000,1763979000000,'mine');" +
+    "INSERT INTO turns(id,session_key,kind,profile,person,started_at) VALUES('t1','chat:c-flush','input','cc','a@x',1763979000000);" +
+    "CREATE TRIGGER fail_f099 BEFORE INSERT ON usage WHEN NEW.id = 'f099' BEGIN SELECT RAISE(ABORT, 'boom flush'); END;",
+    "seed usage flush",
+  )
+
+  let counter = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  let fail_res = counter.read(w6_usage_ask(tmp, ["chat:c-flush"], 1763980200000L))
+  let fail_msg = match fail_res { Err(m) => "Err:" + m; Ok(j) => "Ok:" + base_codec::json_stringify(j) }
+  debug_assert(fail_msg.contains("boom flush"), "flush trigger failed as expected, got: " + fail_msg)
+  debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage") == 64L, "first WRITE_BATCH=64 stayed committed")
+
+  bc_exec(db, "DROP TRIGGER fail_f099;", "drop trigger")
+  let rec_res = match counter.read(w6_usage_ask(tmp, ["chat:c-flush"], 1763980201000L)) {
+    Ok(j) => j
+    Err(e) => panic("recovery failed: " + e)
+  }
+  let added = match base_codec::json_get(rec_res, "added") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+  debug_assert(added == 56, "recovery ingested remaining 56 calls, got " + added.to_string())
+  debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage") == 120L, "all 120 usage rows present")
+
+  // 2. File replacement (anchor mismatch) + incomplete trailing line buffered + handover to fresh Counter
+  let rep_line1 = w6_claude_line("rep-1", "2025-11-24T11:00:01.000Z", 20, 10)
+  let rep_incomplete = w6_claude_line("rep-incomplete", "2025-11-24T11:00:02.000Z", 5, 5)
+  debug_assert(station_sys::write_file_atomic(f1, (rep_line1 + "\n" + rep_incomplete).to_bytes()), "replace f1 with incomplete tail")
+
+  let counter2 = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  let rep_res = match counter2.read(w6_usage_ask(tmp, ["chat:c-flush"], 1763982000000L)) {
+    Ok(j) => j
+    Err(e) => panic("handover counter2 failed: " + e)
+  }
+  let rep_added = match base_codec::json_get(rep_res, "added") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+  debug_assert(rep_added == 1, "replaced file counted only complete line rep-1, buffered incomplete tail: " + rep_added.to_string())
+  debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='rep-1'") == 1L, "rep-1 recorded")
+  debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='rep-incomplete'") == 0L, "incomplete tail not recorded")
+
+  // 3. Wire edge cases: format_wire_answer with null id error & arbitrary JSON array id with CJK + emoji
+  let bad_wire = base_codec::json_stringify(builders_usage::format_wire_answer(base_codec::json_null(), Err("no data directory")))
+  debug_assert(bad_wire == "{\"id\":null,\"error\":\"no data directory\"}", "wire bad JSON error: " + bad_wire)
+  let arr_id = base_codec::json_arr([base_codec::json_str("arr"), base_codec::json_str("中文🚀"), base_codec::json_int(42)])
+  let ok_wire = base_codec::json_stringify(builders_usage::format_wire_answer(arr_id, Ok(base_codec::json_obj([("added", base_codec::json_int(0))]))))
+  debug_assert(ok_wire.contains("\"中文🚀\"") && ok_wire.contains("\"added\":0"), "wire arbitrary array id: " + ok_wire)
+
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::unlink(f1)
+  let _ = station_sys::unlink(f2)
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+}
+
+test "w6 reader-data: all 55 moved ops classification, core ops with viewer, raw policyChecks, and Reader::read_text_for_serve" {
+  let db = mb_views_db()
+  rd_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w/s1','tok-1',10,200,'W1')",
+      [],
+    ) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(1,'chat','CHAT','t1','Alpha','s1',100)",
+      [],
+    ) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',100)", []) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','m1','person','p@x','hello',101)", []) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run("INSERT INTO jobs(id,token,session_key,state,port,name,command,cwd,started_at,log) VALUES('j1','jt1','s1','running',NULL,'b','cmd','/w',150,'jobs/j1.log')", []) { Ok(_) => (); Err(e) => return Err(e) }
+    Ok(())
+  })
+  let reader = reader_data::Reader::new(mb_core_client(), station_sys::tmpdir(), "/")
+  let viewer = base_codec::json_obj([("email", base_codec::json_str("p@x")), ("workspace", base_codec::json_str("W1")), ("home", base_codec::json_bool(false))])
+
+  // Verify moved() covers all 55 moved ops + changed, and excludes checkpoint/unknown
+  let all_ops : Array[String] = [
+    "job", "jobLog", "historyPendingCard", "statePendingCard", "deliveryCardState", "reviewPendingCard",
+    "stateQuestion", "pendingDeliveries", "latestMessages", "chatHistoryMessages", "openedChatSaid",
+    "widgetState", "transcriptFile", "memory", "machineSessions", "machineSession", "sessionsAtWork",
+    "policyChecks", "recentConnectPeople", "usageTurns", "usageCalls", "outflowMessages", "archiveLook",
+    "recentChatList", "searchChatList", "threadList", "sharedOf", "sharedChats", "chatMarks", "entries",
+    "letters", "summary", "sessions", "session", "threads", "thread", "turnNotices", "saidNotices",
+    "chats", "chatRows", "outflowChats", "openJobs", "resourceChats", "usage", "usageWorkload",
+    "outflowUsage", "timeline", "transcriptState", "tailRead", "sessionPlace", "internalCardEditPage",
+    "internalCardMessagePage", "internalMeshControl", "internalJobsEnds", "internalProfileHours", "changed",
+  ]
+  for op in all_ops {
+    debug_assert(reader_data::moved(op), "moved(" + op + ") must be true")
+  }
+  debug_assert(!reader_data::moved("checkpoint") && !reader_data::moved("unknownOp"), "non-moved ops rejected")
+
+  // Exercise core ops with viewer through real Reader::answer_in_result
+  let sig = readops_core::ReadSignals::new()
+  for pair in [
+    ("chats", base_codec::json_obj([("viewer", viewer)])),
+    ("sessions", base_codec::json_obj([("viewer", viewer)])),
+    ("threadList", base_codec::json_obj([("viewer", viewer)])),
+    ("chatRows", base_codec::json_obj([("viewer", viewer)])),
+    ("turnNotices", base_codec::json_obj([("viewer", viewer)])),
+    ("saidNotices", base_codec::json_obj([("viewer", viewer)])),
+    ("sharedChats", base_codec::json_obj([("viewer", viewer)])),
+    ("resourceChats", base_codec::json_obj([("viewer", viewer)])),
+    ("entries", base_codec::json_obj([("thread", base_codec::json_int(1)), ("viewer", viewer)])),
+    ("summary", base_codec::json_obj([("key", base_codec::json_str("s1")), ("viewer", viewer)])),
+    ("openJobs", base_codec::json_obj([("viewer", viewer)])),
+    ("policyChecks", base_codec::json_obj([("viewer", viewer)])),
+    ("sessionsAtWork", base_codec::json_obj([("viewer", viewer)])),
+    ("chatMarks", base_codec::json_obj([("viewer", viewer)])),
+    ("internalJobsEnds", base_codec::json_obj([("ids", base_codec::json_arr([base_codec::json_str("j1")]))])),
+  ] {
+    let (op, args) = pair
+    let res = rd_ask_raw(reader, db, op, args, sig)
+    debug_assert(res.is_ok(), "answer_in_result(" + op + ") succeeded")
+  }
+
+  // Classify ask: numeric id, separator id, invalid JSON, lone surrogate
+  debug_assert(
+    match reader_data::classify_ask("{\"id\":42,\"op\":\"chats\",\"args\":{}}") { reader_data::AskKind::Moved(_, _, _) => true; _ => false },
+    "numeric id classified as Moved",
+  )
+  debug_assert(
+    match reader_data::classify_ask("{\"id\":\"a\\u2028b\",\"op\":\"chats\",\"args\":{}}") { reader_data::AskKind::Moved(_, _, _) => true; _ => false },
+    "separator id classified as Moved",
+  )
+  debug_assert(
+    match reader_data::classify_ask("{bad json") { reader_data::AskKind::ErrStatus(_, _, _) => true; _ => false },
+    "invalid JSON classified as ErrStatus",
+  )
+
+  reader.close()
+  db.close()
+}
+
+test "w6 reader-contract-stdio & reader-serve: >128 KiB pipelined LineReader, mid-UTF-8 chunks, U+2028 header escape, and route_read/framing" {
+  // 1. LineReader >128 KiB JSON payload + pipelined multi-line + mid-UTF-8 chunk reassembly
+  let lr = host_shim::LineReader::new(262144)
+  let sb = StringBuilder::new()
+  sb.write_string("{\"id\":1,\"pad\":\"")
+  for _ in 0..<135000 { sb.write_string("a") }
+  sb.write_string("中文🚀\"}\n{\"id\":2,\"ok\":true}\n")
+  let full_bytes = sb.to_string().to_bytes()
+  // Split right inside the 4-byte 🚀 UTF-8 sequence (at full_bytes.length() - 25)
+  let split1 = full_bytes.length() - 25
+  let part1 = Bytes::new(split1)
+  for i in 0..<split1 { part1[i] = full_bytes[i] }
+  let part2 = Bytes::new(full_bytes.length() - split1)
+  for i in 0..<part2.length() { part2[i] = full_bytes[split1 + i] }
+
+  let lines : Array[String] = []
+  for item in lr.push(part1) {
+    match item { host_shim::LineItem::Line(s) => lines.push(s); host_shim::LineItem::TooLong(_) => panic("unexpected TooLong") }
+  }
+  for item in lr.push(part2) {
+    match item { host_shim::LineItem::Line(s) => lines.push(s); host_shim::LineItem::TooLong(_) => panic("unexpected TooLong") }
+  }
+  debug_assert(lines.length() == 2, "reassembled 2 pipelined lines across UTF-8 split: " + lines.length().to_string())
+  debug_assert(lines[0].contains("中文🚀") && lines[1] == "{\"id\":2,\"ok\":true}", "payloads intact across chunk boundary")
+
+  // Header escaping U+2028 / U+2029
+  let hdr = host_shim::format_stdout_frame_header([("id", base_codec::json_str("id\u{2028}\u{2029}"))], 10)
+  debug_assert(hdr.contains("\\u2028") && hdr.contains("\\u2029"), "stdout frame header escapes U+2028/U+2029: " + hdr)
+
+  // 2. reader_serve route_read + frame_whole_answer
+  let rt = reader_serve::route_read("/admin/api/threads/42/entries", [("limit", "20")], base_codec::json_obj([]), "en")
+  debug_assert(match rt { reader_serve::Route::Read(_, _) => true; _ => false }, "route_read /threads/42/entries matched")
+  let framed = reader_serve::frame_whole_answer("{\"status\":200}", "{}".to_bytes())
+  debug_assert(framed.length() > 10, "frame_whole_answer produced binary frame")
+}

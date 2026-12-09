@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Effect, Exit, Scope } from "effect";
 import { TestClock } from "effect/testing";
-import { questionCard, textPosts, took } from "../src/feishu/cards.ts";
+import { answeredCard, endedCard, questionCard, textPosts, took } from "../src/feishu/cards.ts";
 import { CONTROL, DATA, Parts, decode, encode, header } from "../src/feishu/frame.ts";
 import { messageOf, resourceOf } from "../src/feishu/parse.ts";
 import { ADDONS, Registrations, encodeAddons } from "../src/feishu/register.ts";
@@ -81,6 +81,11 @@ test("cards: long text in several rich-text messages, mentions as md writes them
   assert.deepEqual([t.header.title.content, t.header.template], ["✍️ 需要你回答", "orange"]);
   assert.deepEqual(t.body.elements.map((e: Json) => e.content), ["写个名字", "<font color='grey'>直接回复作答 · 名字</font>"]);
   assert.equal(took(125_000, "zh"), "2 分 5 秒");
+  const ans = answeredCard("合并吗", "Ada", "合并", "zh");
+  assert.equal(ans.header.template, "green");
+  const end = endedCard("合并吗", "这张卡已关闭");
+  assert.equal(end.header.template, "grey");
+  assert.equal(end.header.title.content, "这张卡已关闭");
 });
 
 test("registration: the link carries what the app is to get; asked until its id and secret come; denied ends it", async () => {
@@ -633,7 +638,14 @@ test("surface: posts as rich text in the chat, files after them; a question's bu
     assert.deepEqual(e.type === "message" ? [e.message.threadTs, e.message.ts, e.message.text, e.message.user, e.message.addressed] : null, ["om_a", "card-ev-card", "合并", "ou_ada", true]);
     const answer = JSON.parse(Buffer.from(r.fake.ack(frame).data, "base64").toString());
     assert.equal(answer.toast.type, "success");
+    assert.equal(answer.card.data.header.template, "green");
     assert.equal(answer.card.data.body.elements.some((el: Json) => el.tag === "button"), false, "nothing to press any more");
+    // Even if the card wasn't tracked in memory (e.g. after a restart), pressing a button still returns the settled green card.
+    const unknownFrame = r.fake.event("card.action.trigger", { operator: { open_id: "ou_ada" }, action: { tag: "button", value: { sf: "answer", t: "om_a", l: "确认" } }, context: { open_message_id: "om_old_restart", open_chat_id: "oc_g" } }, "ev-card-restart");
+    await r.fake.until("acked restart", () => r.fake.ack(unknownFrame) !== undefined);
+    const restartAnswer = JSON.parse(Buffer.from(r.fake.ack(unknownFrame).data, "base64").toString());
+    assert.equal(restartAnswer.toast.type, "success");
+    assert.equal(restartAnswer.card.data.header.template, "green");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await r.close();
@@ -687,6 +699,7 @@ test("surface: a question that stops waiting otherwise says why, nothing left to
     const patched = r.fake.calls("PATCH", `/open-apis/im/v1/messages/${asked}`);
     assert.equal(patched.length, 1);
     const card = JSON.parse(patched[0]!.body.content);
+    assert.equal(card.header.template, "grey");
     assert.equal(card.body.elements.some((el: Json) => el.tag === "button"), false, "nothing to press any more");
     assert.match(JSON.stringify(card), /这张卡已关闭/);
     await r.surface.cardEnded(here, asked, "合并吗", options, { why: "withdrawn" });
@@ -695,6 +708,13 @@ test("surface: a question that stops waiting otherwise says why, nothing left to
     const pressed = await r.surface.post(here, "再合并吗", [], options);
     await r.surface.cardEnded(here, pressed, "再合并吗", options, { why: "message", by: "ou_ada", byTs: "card-ev-1" });
     assert.equal(r.fake.calls("PATCH", `/open-apis/im/v1/messages/${pressed}`).length, 0);
+    // A text question answered by a chat reply turns green.
+    const textCard = { type: "text", placeholder: "名字" };
+    const textAsked = await r.surface.post(here, "写个名字", [], textCard);
+    await r.surface.cardEnded(here, textAsked, "写个名字", textCard, { why: "message", by: "ou_ada", byTs: "om_reply" });
+    const textPatched = r.fake.calls("PATCH", `/open-apis/im/v1/messages/${textAsked}`);
+    assert.equal(textPatched.length, 1);
+    assert.equal(JSON.parse(textPatched[0]!.body.content).header.template, "green");
   } finally {
     await r.close();
   }

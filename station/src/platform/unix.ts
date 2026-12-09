@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { wall } from "../ops/fibers.ts";
 import type { Env, Found, Host, HostSample, Platform, ProcessInfo } from "./index.ts";
-import { holder, osCpuTicks } from "./processes.ts";
+import { holder, installJobCli, jobCliFound, osCpuTicks } from "./processes.ts";
 import { cmdlineUsesProfile, elasticMemory, fieldOrNull, firstWord, idleOfIoreg, isDom0MemAnswer, isPageSize, isMonoidStationVm, parseF64, parseLsof, parseAuxvPageSize, parseMounts, parseProcStat, parsePs, parseTopMem, parseU64, pressureOfAvailable, pressureOfLevel, pressureOfMemoryPsi, pressureOfSwap, pressureOfSwaplessAnon, procStatTicks, swapoutsOf, swapUsedOf, trim, worsePressure } from "./text.ts";
 
 const MACOS = process.platform === "darwin";
@@ -70,9 +70,9 @@ function background(): Background {
   return backgroundFound;
 }
 
-/// Whether /usr/bin/nice is here (Platform.lowered), looked for once.
-let niceFound: boolean | null = null;
-const niceThere = (): boolean => (niceFound ??= existsSync("/usr/bin/nice")); // sync: a stat, once for the process
+/// Path to `nice` (Platform.lowered), looked for once.
+let niceFound: string | null | undefined;
+const nicePath = (): string | null => (niceFound !== undefined ? niceFound : (niceFound = ["/usr/bin/nice", "/bin/nice"].find((p) => existsSync(p)) ?? null)); // sync: a stat or two, once for the process
 
 /// `program` with `args` under the wrapper `how`.
 export function backgroundedOn(how: Background, program: string, args: string[]): [string, string[]] {
@@ -593,13 +593,20 @@ export const unix: Platform = {
   posixShell: () => "/bin/sh",
   posixShellSoon: async () => "/bin/sh",
   grouped: (program, args) => [program, args],
-  lowered: (program, args, by) => (by === 0 || !niceThere() ? [program, args] : ["/usr/bin/nice", ["-n", String(by), program, ...args]]),
+  lowered: (program, args, by) => {
+    const nice = by === 0 ? null : nicePath();
+    return nice === null ? [program, args] : [nice, ["-n", String(by), program, ...args]];
+  },
   backgrounded: (program, args) => backgroundedOn(background(), program, args),
   flushing: (dir) => (MACOS ? ["sync", []] : ["sync", ["-f", dir]]),
   makeCommand(path, script) {
     writeFileSync(path, script);
     chmodSync(path, 0o755);
     return path;
+  },
+  installJobCommand(binDir) {
+    const cli = jobCliFound();
+    return cli === null ? null : installJobCli(binDir, cli, false);
   },
   async makeCommandSoon(path, script) {
     // (one there already as it is to be kept: a command running it may hold it)
@@ -836,7 +843,7 @@ export const unix: Platform = {
     } catch {
       return false;
     }
-    const shell = `( sh "$1"; echo $? > "$2/update.exit" ) > "$2/update.log" 2>&1 < /dev/null &`;
+    const shell = `( sh "$1"; s=$?; printf '%s\\n' "$s" > "$2/update.exit.writing.$$" && mv -f -- "$2/update.exit.writing.$$" "$2/update.exit" ) > "$2/update.log" 2>&1 < /dev/null &`;
     return new Promise<boolean>((resolve) => {
       const child = spawn("/bin/sh", ["-c", shell, "sh", copy, runDir], { env, stdio: "ignore", detached: true });
       child.on("error", () => resolve(false));

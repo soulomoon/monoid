@@ -1,0 +1,337 @@
+// Bounded card-before-latest-person, cardEndedByMessage, cardReplacedBy,
+// sessionThreadById, and pendingCardHeaderIfReady matching `station/src/store/store.ts`.
+
+import "base_codec"
+import "sql_db"
+
+/// An older card before the latest person has already ended. Keeps that person's own card
+/// at the boundary (the person who posted it does not answer it). Both card formats and the
+/// boundary are read in the same SQLite snapshot.
+pub let CARD_BEFORE_LATEST_PERSON_SQL : String =
+"WITH person(n) AS MATERIALIZED (" +
+"  SELECT COALESCE((SELECT n FROM entries WHERE thread = ?1 AND n < ?2 AND kind = 'message' AND author_kind = 'person'" +
+"    ORDER BY n DESC LIMIT 1), -9223372036854775808)" +
+")" +
+" SELECT MAX(n) AS n FROM (" +
+"  SELECT (SELECT MAX(n) FROM entries WHERE thread = ?1 AND n < ?2 AND n >= (SELECT n FROM person)" +
+"    AND kind = 'message' AND card IS NOT NULL) AS n" +
+"  UNION ALL" +
+"  SELECT (SELECT MAX(n) FROM entries WHERE thread = ?1 AND n < ?2 AND n >= (SELECT n FROM person)" +
+"    AND kind = 'message' AND options IS NOT NULL)" +
+")"
+
+pub struct CardEventRow {
+  pub thread : Int64
+  pub n : Int64
+  pub ts : String
+  pub author_kind : String
+  pub author : String
+  pub text : String
+  pub card : base_codec::Json
+}
+
+pub struct CardHeaderRow {
+  pub n : Int64
+  pub ts : String
+  pub card : base_codec::Json
+}
+
+pub enum PendingCardHeader {
+  Ready(Option[CardHeaderRow])
+  NotReady
+}
+
+pub struct SessionThreadRow {
+  pub thread : ThreadRow
+  pub connect : String
+  pub joined_at : Int64
+  pub left_at : Option[Int64]
+}
+
+fn store_reached_sql(thread : String, n : String) -> String {
+  "((SELECT surface FROM threads WHERE id = " + thread + ") = 'chat' OR EXISTS (SELECT 1 FROM deliveries d WHERE d.thread = " + thread + " AND d.n = " + n + "))"
+}
+
+fn store_answer_at_sql() -> String {
+  "SELECT 1 AS x FROM entries p WHERE p.thread = ?1 AND p.n = ?2 AND p.kind = 'message' AND p.author_kind = 'person' AND " + store_reached_sql("?1", "?2")
+}
+
+fn store_answer_after_sql() -> String {
+  "SELECT 1 AS x FROM entries p WHERE p.thread = ?1 AND p.kind = 'message' AND p.author_kind = 'person' AND p.n > ?2 AND " + store_reached_sql("?1", "p.n") + " LIMIT 1"
+}
+
+fn store_answer_between_sql() -> String {
+  "SELECT 1 AS x FROM entries p WHERE p.thread = ?1 AND p.kind = 'message' AND p.author_kind = 'person' AND p.n > ?2 AND p.n < ?3 AND " + store_reached_sql("?1", "p.n") + " LIMIT 1"
+}
+
+fn store_system_card_at_sql() -> String {
+  "SELECT 1 AS x FROM entries e WHERE e.thread = ?1 AND e.n = ?2 AND e.kind = 'message' AND " + system_card_sql("e.card")
+}
+
+fn store_conversation_card_before_sql() -> String {
+  "SELECT CAST(c.n AS TEXT) AS n FROM card_posts c JOIN entries e ON e.thread = c.thread AND e.n = c.n WHERE c.thread = ?1 AND c.n < ?2 AND NOT " + system_card_sql("e.card") + " ORDER BY c.n DESC LIMIT 1"
+}
+
+fn store_conversation_card_latest_sql() -> String {
+  "SELECT CAST(c.n AS TEXT) AS n FROM card_posts c JOIN entries e ON e.thread = c.thread AND e.n = c.n WHERE c.thread = ?1 AND NOT " + system_card_sql("e.card") + " ORDER BY c.n DESC LIMIT 1"
+}
+
+let STORE_SYSTEM_CARD_WAITING_SQL : String =
+"SELECT CAST(s.n AS TEXT) AS n FROM pending_system_cards s WHERE s.thread = ?1 AND NOT EXISTS (SELECT 1 FROM closed_cards c WHERE c.thread = s.thread AND c.n = s.n) ORDER BY s.n DESC LIMIT 1"
+
+let STORE_SYSTEM_CARD_KEPT_SQL : String =
+"SELECT 1 AS x FROM pending_system_cards WHERE thread = ?1 AND n = ?2"
+
+pub fn parse_card_of_raw(card : Option[String], options : Option[String]) -> Option[base_codec::Json] {
+  match card {
+    Some(s) => match base_codec::json_parse(s) {
+      Ok(c) => return Some(c)
+      Err(_) => ()
+    }
+    None => ()
+  }
+  match options {
+    Some(s) => match base_codec::json_parse(s) {
+      Ok(o) => Some(base_codec::json_obj([("type", base_codec::json_str("options")), ("options", o)]))
+      Err(_) => None
+    }
+    None => None
+  }
+}
+
+pub fn card_posts_ready_store(db : sql_db::Db, thread : Int64) -> Result[Bool, sql_db::SqlError] {
+  if !db.has_schema("table", "card_post_meta")? || !db.has_schema("table", "card_post_scopes")? {
+    return Ok(false)
+  }
+  if db.first("SELECT 1 FROM card_post_meta WHERE id = 1 AND version = 1", [])?.is_none() {
+    return Ok(false)
+  }
+  Ok(db.first("SELECT 1 FROM card_post_scopes WHERE thread = ?1 AND phase = 2", [sql_db::int64_to_json(thread)])?.is_some())
+}
+
+fn parse_n_opt(row : Option[Map[String, base_codec::Json]]) -> Option[Int64] {
+  match row {
+    Some(r) => match sql_db::row_val(r, "n") {
+      base_codec::Json::Str(s) => sql_db::parse_int64_strict(s)
+      base_codec::Json::Num(d, raw) => match sql_db::parse_int64_strict(raw) {
+        Some(v) => Some(v)
+        None => Some(d.to_int64())
+      }
+      _ => None
+    }
+    None => None
+  }
+}
+
+fn previous_card_before(db : sql_db::Db, thread : Int64, n : Int64) -> Result[Option[Int64], sql_db::SqlError] {
+  let tj = sql_db::int64_to_json(thread)
+  let nj = sql_db::int64_to_json(n)
+  if card_posts_ready_store(db, thread)? {
+    return Ok(parse_n_opt(db.first(store_conversation_card_before_sql(), [tj, nj])?))
+  }
+  let before = match parse_n_opt(db.first(CARD_BEFORE_LATEST_PERSON_SQL, [tj, nj])?) {
+    Some(v) => v
+    None => return Ok(None)
+  }
+  if db.first(store_system_card_at_sql(), [tj, sql_db::int64_to_json(before)])?.is_some() {
+    return Ok(None)
+  }
+  Ok(Some(before))
+}
+
+fn load_card_event_row(db : sql_db::Db, thread : Int64, asked : Int64) -> Result[Option[CardEventRow], sql_db::SqlError] {
+  let tj = sql_db::int64_to_json(thread)
+  let aj = sql_db::int64_to_json(asked)
+  let raw = match db.first("SELECT card, options FROM entries WHERE thread = ?1 AND n = ?2 AND kind = 'message'", [tj, aj])? {
+    Some(r) => r
+    None => return Ok(None)
+  }
+  let card = match parse_card_of_raw(row_str_opt(raw, "card"), row_str_opt(raw, "options")) {
+    Some(c) => c
+    None => return Ok(None)
+  }
+  let msg = match db.first("SELECT thread, n, ts, author_kind, author, text FROM merged WHERE thread = ?1 AND n = ?2", [tj, aj])? {
+    Some(r) => r
+    None => return Ok(None)
+  }
+  Ok(Some(CardEventRow::{
+    thread: row_i64(msg, "thread", thread),
+    n: row_i64(msg, "n", asked),
+    ts: row_str(msg, "ts", ""),
+    author_kind: row_str(msg, "author_kind", ""),
+    author: row_str(msg, "author", ""),
+    text: row_str(msg, "text", ""),
+    card: card,
+  }))
+}
+
+/// The card whose wait ended with the person's message at `(thread, n)` (`Store.cardEndedByMessage`).
+pub fn card_ended_by_message(db : sql_db::Db, thread : Int64, n : Int64) -> Result[Option[CardEventRow], sql_db::SqlError] {
+  let tj = sql_db::int64_to_json(thread)
+  let nj = sql_db::int64_to_json(n)
+  if db.first(store_answer_at_sql(), [tj, nj])?.is_none() {
+    return Ok(None)
+  }
+  let asked = match previous_card_before(db, thread, n)? {
+    Some(v) => v
+    None => return Ok(None)
+  }
+  let aj = sql_db::int64_to_json(asked)
+  if db.first(store_answer_between_sql(), [tj, aj, nj])?.is_some() {
+    return Ok(None)
+  }
+  if db.first("SELECT 1 FROM closed_cards WHERE thread = ?1 AND n = ?2", [tj, aj])?.is_some() {
+    return Ok(None)
+  }
+  load_card_event_row(db, thread, asked)
+}
+
+/// The card replaced by a new conversational card at `(thread, n)` (`Store.cardReplacedBy`).
+pub fn card_replaced_by(db : sql_db::Db, thread : Int64, n : Int64) -> Result[Option[CardEventRow], sql_db::SqlError] {
+  let tj = sql_db::int64_to_json(thread)
+  let nj = sql_db::int64_to_json(n)
+  if db.first("SELECT card FROM entries WHERE thread = ?1 AND n = ?2 AND kind = 'message' AND (card IS NOT NULL OR options IS NOT NULL)", [tj, nj])?.is_none() {
+    return Ok(None)
+  }
+  if db.first(store_system_card_at_sql(), [tj, nj])?.is_some() {
+    return Ok(None)
+  }
+  let asked = match previous_card_before(db, thread, n)? {
+    Some(v) => v
+    None => return Ok(None)
+  }
+  let aj = sql_db::int64_to_json(asked)
+  if db.first(store_answer_between_sql(), [tj, aj, nj])?.is_some() {
+    return Ok(None)
+  }
+  if db.first("SELECT 1 FROM closed_cards WHERE thread = ?1 AND n = ?2", [tj, aj])?.is_some() {
+    return Ok(None)
+  }
+  load_card_event_row(db, thread, asked)
+}
+
+pub fn Store::card_ended_by_message(self : Store, thread : Int64, n : Int64) -> Result[Option[CardEventRow], sql_db::SqlError] {
+  card_ended_by_message(self.db, thread, n)
+}
+
+pub fn Store::card_replaced_by(self : Store, thread : Int64, n : Int64) -> Result[Option[CardEventRow], sql_db::SqlError] {
+  card_replaced_by(self.db, thread, n)
+}
+
+/// Look up one `(session, thread)` membership without enumerating `session_threads`.
+pub fn session_thread_by_id(db : sql_db::Db, session : String, thread : Int64) -> Result[Option[SessionThreadRow], sql_db::SqlError] {
+  match db.first(
+    "SELECT t.*, ts.connect, ts.joined_at, ts.left_at FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session = ?1 AND ts.thread = ?2 LIMIT 1",
+    [base_codec::json_str(session), sql_db::int64_to_json(thread)],
+  )? {
+    Some(r) => Ok(Some(SessionThreadRow::{
+      thread: decode_thread_row(r),
+      connect: row_str(r, "connect", ""),
+      joined_at: row_i64(r, "joined_at", 0L),
+      left_at: row_i64_opt(r, "left_at"),
+    }))
+    None => Ok(None)
+  }
+}
+
+pub fn Store::session_thread_by_id(self : Store, session : String, thread : Int64) -> Result[Option[SessionThreadRow], sql_db::SqlError] {
+  session_thread_by_id(self.db, session, thread)
+}
+
+fn card_waits_store(db : sql_db::Db, thread : Int64, n : Int64) -> Result[Bool, sql_db::SqlError] {
+  let tj = sql_db::int64_to_json(thread)
+  let nj = sql_db::int64_to_json(n)
+  if db.first("SELECT 1 FROM closed_cards WHERE thread = ?1 AND n = ?2", [tj, nj])?.is_some() {
+    return Ok(false)
+  }
+  if db.first(store_system_card_at_sql(), [tj, nj])?.is_some() {
+    return Ok(db.first(STORE_SYSTEM_CARD_KEPT_SQL, [tj, nj])?.is_some())
+  }
+  Ok(db.first(store_answer_after_sql(), [tj, nj])?.is_none())
+}
+
+fn pending_card_number_store(db : sql_db::Db, thread : Int64) -> Result[Option[Int64], sql_db::SqlError] {
+  let tj = sql_db::int64_to_json(thread)
+  match parse_n_opt(db.first(STORE_SYSTEM_CARD_WAITING_SQL, [tj])?) {
+    Some(sys_n) => return Ok(Some(sys_n))
+    None => ()
+  }
+  let n_opt = if card_posts_ready_store(db, thread)? {
+    parse_n_opt(db.first(store_conversation_card_latest_sql(), [tj])?)
+  } else {
+    let a = parse_n_opt(db.first(
+      "SELECT n FROM entries WHERE thread = ?1 AND kind = 'message' AND card IS NOT NULL AND NOT " + system_card_sql("card") + " ORDER BY n DESC LIMIT 1",
+      [tj],
+    )?)
+    let b = parse_n_opt(db.first(
+      "SELECT n FROM entries WHERE thread = ?1 AND kind = 'message' AND options IS NOT NULL AND NOT " + system_card_sql("card") + " ORDER BY n DESC LIMIT 1",
+      [tj],
+    )?)
+    match (a, b) {
+      (Some(x), Some(y)) => Some(if x > y { x } else { y })
+      (Some(x), None) => Some(x)
+      (None, Some(y)) => Some(y)
+      (None, None) => None
+    }
+  }
+  match n_opt {
+    Some(n) => if card_waits_store(db, thread, n)? { Ok(Some(n)) } else { Ok(None) }
+    None => Ok(None)
+  }
+}
+
+/// Read the pending card header `(n, ts, card)` without touching the `merged` view.
+pub fn pending_card_header(db : sql_db::Db, thread : Int64) -> Result[Option[CardHeaderRow], sql_db::SqlError] {
+  let n = match pending_card_number_store(db, thread)? {
+    Some(v) => v
+    None => return Ok(None)
+  }
+  let row = match db.first(
+    "SELECT ts, card, options FROM entries WHERE thread = ?1 AND n = ?2 AND kind = 'message'",
+    [sql_db::int64_to_json(thread), sql_db::int64_to_json(n)],
+  )? {
+    Some(r) => r
+    None => return Ok(None)
+  }
+  match parse_card_of_raw(row_str_opt(row, "card"), row_str_opt(row, "options")) {
+    Some(card) => Ok(Some(CardHeaderRow::{ n: n, ts: row_str(row, "ts", ""), card: card }))
+    None => Ok(None)
+  }
+}
+
+/// Bounded pending card header lookup (`Store.pendingCardHeaderIfReady`):
+/// returns `PendingCardHeader::NotReady` when an old thread lacks `card_post_scopes`
+/// and has cards (or lacks the `entries_cards`/`entries_options` indexes).
+pub fn pending_card_header_if_ready(db : sql_db::Db, thread : Int64) -> Result[PendingCardHeader, sql_db::SqlError] {
+  db.savepoint_err(
+    "pending_card_header",
+    fn(t : sql_db::Db) -> Result[PendingCardHeader, sql_db::SqlError] {
+      if !card_posts_ready_store(t, thread)? {
+        let idx_count = match t.first(
+          "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'index' AND name IN ('entries_cards', 'entries_options')",
+          [],
+        )? {
+          Some(r) => row_i64(r, "n", 0L).to_int()
+          None => 0
+        }
+        let tj = sql_db::int64_to_json(thread)
+        if idx_count == 2 &&
+        t.first("SELECT 1 FROM entries INDEXED BY entries_cards WHERE thread = ?1 AND card IS NOT NULL LIMIT 1", [tj])?.is_none() &&
+        t.first("SELECT 1 FROM entries INDEXED BY entries_options WHERE thread = ?1 AND options IS NOT NULL LIMIT 1", [tj])?.is_none() {
+          return Ok(PendingCardHeader::Ready(None))
+        }
+        return Ok(PendingCardHeader::NotReady)
+      }
+      Ok(PendingCardHeader::Ready(pending_card_header(t, thread)?))
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+}
+
+pub fn Store::pending_card_header(self : Store, thread : Int64) -> Result[Option[CardHeaderRow], sql_db::SqlError] {
+  pending_card_header(self.db, thread)
+}
+
+pub fn Store::pending_card_header_if_ready(self : Store, thread : Int64) -> Result[PendingCardHeader, sql_db::SqlError] {
+  pending_card_header_if_ready(self.db, thread)
+}

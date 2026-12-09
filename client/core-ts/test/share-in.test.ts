@@ -2,9 +2,13 @@
 // last first, and into the composer of the one picked (a chat's, or a new chat's).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import type { Core } from "../src/core.ts";
+import { dbName } from "../src/data.ts";
+import { SqlError } from "../src/host.ts";
+import { NodeSql } from "../src/hosts/node-sql.ts";
 import { messageOf, siteOf, splitShared } from "../src/share-in.ts";
-import type { FakeHost } from "../src/testing.ts";
+import { flush, type FakeHost } from "../src/testing.ts";
 import { apply, call, subscribe, v } from "./helpers.ts";
 import { base, chatsOf, overview, started } from "./station-fixture.ts";
 
@@ -129,6 +133,94 @@ test("a_link_shared_goes_into_the_composer_of_the_chat_picked_and_that_chat_come
   core.close();
 });
 
+test("a share reply lets the window close with the draft already committed", async () => {
+  const { host, core } = await started(answers());
+  const account = dbName("s1");
+  const db = host.sqls.get(account)!.db;
+  const ui = core.connect();
+  const emit = host.emit.bind(host);
+  const url = "https://example.org/shared";
+  const replies: { committed: boolean; drafts: unknown[][] }[] = [];
+  host.emit = (client, message) => {
+    if (client === ui && "id" in message && message.id === 40 && "ok" in message) {
+      replies.push({
+        committed: !db.isTransaction,
+        drafts: host.rows(account, "SELECT json FROM draft WHERE station = ? AND chat = ?", ["ws/st", "k7"]),
+      });
+    }
+    emit(client, message);
+  };
+  try {
+    const before = host.time.now();
+    call(core, ui, 40, "shareIn.open", { scope: "ws", source: `Some notes\n${url}`, title: "Page", station: "ws/st", id: "k7" });
+    await flush();
+    assert.equal(host.time.now(), before);
+    const [replied] = replies;
+    assert.ok(replied);
+    assert.deepEqual(replied.drafts.map(([json]) => {
+      const { text, links } = JSON.parse(json as string);
+      return { text, links };
+    }), [{ text: "Some notes", links: [{ url, title: "Page", site: "example.org" }] }]);
+    assert.equal(replied.committed, true);
+  } finally { core.close(); }
+});
+
+const sharedUrl = "https://example.org/shared";
+const sharedParams = { scope: "ws", station: "ws/st", id: "k7", source: `Some notes\n${sharedUrl}`, title: "Page" };
+const storedDrafts = (host: FakeHost) => host.rows(dbName("s1"), "SELECT chat, json FROM draft ORDER BY chat").map(([chat, json]) => {
+  const { text, links } = JSON.parse(json as string);
+  return { chat, text, links };
+});
+const sharedDraft = (chat: string) => ({ chat, text: "Some notes", links: [{ url: sharedUrl, title: "Page", site: "example.org" }] });
+
+test("sharing to a locally created chat commits the draft under its original key", async () => {
+  const { host, core } = await started(answers());
+  const local = core.inner.views.local;
+  const original = local.pendingNew("ws/st", { runtime: "claude" });
+  local.pendingMade(original, "k7", 7);
+  try {
+    const opened = await ask(host, core, core.connect(), 40, "shareIn.open", sharedParams);
+    assert.equal(opened.key, "ws/st:k7");
+    assert.deepEqual(storedDrafts(host), [sharedDraft(original)]);
+  } finally { core.close(); }
+});
+
+test("retrying a share commits its draft after SQLite recovers", async (t) => {
+  const { host, core } = await started(answers());
+  const ui = core.connect();
+  const sql = host.sqls.get(dbName("s1"))!;
+  const exec = sql.exec.bind(sql);
+  core.inner.data.verifiedOf("ws/st")!.commitNow();
+  let blocked = true;
+  t.mock.method(sql, "exec", (query: string) => {
+    if (blocked && query === "BEGIN IMMEDIATE") throw new SqlError("database is locked", "busy");
+    return exec(query);
+  });
+  try {
+    await assert.rejects(ask(host, core, ui, 40, "shareIn.open", sharedParams), { code: "storage" });
+    assert.deepEqual(storedDrafts(host), []);
+    blocked = false;
+    await ask(host, core, ui, 41, "shareIn.open", sharedParams);
+    assert.deepEqual(storedDrafts(host), [sharedDraft("k7")]);
+  } finally {
+    blocked = false;
+    core.close();
+  }
+});
+
+test("a share cannot report success if its workspace uses an in-memory database fallback", async () => {
+  const { host, core } = await started(answers(), 0, undefined, ({ host }) => {
+    host.openDbHook = (name) => name === dbName("s1") ? new SqlError("unable to open database file", "other") : null;
+    host.memoryDb = () => new NodeSql(new DatabaseSync(":memory:"));
+  });
+  try {
+    const db = core.inner.data.verifiedOf("ws/st");
+    assert.ok(db, "the workspace can still be read in memory");
+    assert.equal(core.inner.data.isPersistentDb(db), false);
+    await assert.rejects(ask(host, core, core.connect(), 40, "shareIn.open", sharedParams), { code: "storage" });
+  } finally { core.close(); }
+});
+
 test("a_shared_things_link_goes_as_an_attachment_and_the_words_around_it_as_words", () => {
   assert.deepEqual(splitShared("https://youtu.be/x", "视频标题"), { link: { url: "https://youtu.be/x", title: "视频标题", site: "youtube.com" }, words: "" });
   // An app's "<title> <link>": its title.
@@ -174,4 +266,19 @@ test("a_shared_things_site_and_message", () => {
   assert.equal(siteOf("没有链接"), null);
   assert.equal(messageOf("https://a.com/x", "A 的标题", null), "A 的标题\nhttps://a.com/x");
   assert.equal(messageOf("A 的标题 https://a.com/x", "A 的标题", " 说一句 "), "说一句\n\nA 的标题 https://a.com/x");
+});
+
+test("a_shared_link_stops_before_cjk_and_fullwidth_punctuation_and_keeps_trailing_words", () => {
+  assert.deepEqual(splitShared("资料在 https://example.org/guide。明天讨论", null), {
+    link: { url: "https://example.org/guide", site: "example.org" },
+    words: "资料在 。明天讨论",
+  });
+  assert.deepEqual(splitShared("看这个（https://example.org/doc），再回复", "文档"), {
+    link: { url: "https://example.org/doc", title: "文档", site: "example.org" },
+    words: "看这个（），再回复",
+  });
+  assert.deepEqual(splitShared("参考「https://example.org/spec」和《说明》", null), {
+    link: { url: "https://example.org/spec", site: "example.org" },
+    words: "参考「」和《说明》",
+  });
 });

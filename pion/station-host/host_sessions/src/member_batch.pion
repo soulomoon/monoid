@@ -1,6 +1,7 @@
 import "base_codec"
 import "host_http"
 import "host_mesh"
+import "host_runtime"
 import "station_common"
 
 // The same scoped read routes as a single GET. A streaming batch reads its next line once the member transport
@@ -9,6 +10,7 @@ struct MemberBatch {
   ask : host_mesh::MemberAsk
   paths : Array[String]
   mut at : Int
+  cancel : host_runtime::CancelToken
 }
 
 fn member_batch_type(headers : String) -> String {
@@ -34,53 +36,95 @@ fn member_batch_path(path : String) -> Bool {
   parts[1] == "sessions" && (parts.length() == 3 || (parts.length() == 4 && parts[3] == "timeline"))
 }
 
-fn Remoting::batch_line(self : Remoting, w : World, names : Map[String, String], batch : MemberBatch, path_query : String) -> String {
+fn batch_line_at(db : sql_db::Db, data : String, names : Map[String, String], batch : MemberBatch, path_query : String, now_ms : Int64, moved_text : () -> String) -> String {
   let at = path_query.index_of("?")
   let path = if at < 0 { path_query } else { path_query.slice(0, at) }
   let query = if at < 0 { "" } else { path_query.slice(at + 1, path_query.length()) }
   let ask = host_mesh::member_batch_read(batch.ask, path_query)
-  let r = if !member_batch_path(path) { said(400,"not read in a batch: " + path) }
+  let raw_r = if !member_batch_path(path) { generic(400,"not read in a batch: " + path) }
   else {
-    match member_refused(w,self.data,self.db,ask) {
+    match unseen_path(db, ask.viewer, ask.method, path, moved_text) {
       Some(r) => r
-      None => member_read(w,self.db,self.data,names,ask,path,query).unwrap_or(said(404,"no route GET " + path))
+      None => member_read_view_at(db, data, names, ask.viewer, ask.headers, path, query, now_ms, cancel=Some(batch.cancel)).unwrap_or(no_route("GET",path,"no route GET " + path))
     }
   }
+  let r = runtime_compatible_reply(path_query, batch.ask.headers, "", raw_r)
   "{\"status\":" + r.status.to_string() + ",\"body\":" + r.body + "}"
 }
 
-fn Remoting::batch_open(self : Remoting, w : World, names : Map[String, String], ask : host_mesh::MemberAsk) -> Option[host_http::Reply] {
-  if ask.body.length() > 1000000 { return Some(said(413,"request too large")) }
+fn member_read_at(db : sql_db::Db, data : String, names : Map[String, String], ask : host_mesh::MemberAsk, path : String, query : String, now_ms : Int64, cancel : Option[host_runtime::CancelToken] = None, etag_out : Option[Array[String]] = None) -> Option[host_http::Reply] {
+  let changed = ask.method == "POST" && path.starts_with("/changed/")
+  if ask.method != "GET" && !changed { return None }
+  let tok = match cancel { Some(c) => c; None => host_runtime::CancelToken::any(ask.cancel, active_read_cancel()) }
+  member_read_view_at(db, data, names, ask.viewer, ask.headers, path, query, now_ms, changed=if changed { Some(ask.body) } else { None }, cancel=Some(tok), etag_out=etag_out)
+}
+
+fn batch_collect_pages(paths : Array[String], cancel : host_runtime::CancelToken, read_one : (String) -> String) -> host_http::Reply {
+  let lines : Array[String] = []
+  for path in paths {
+    if host_runtime::cancelled(cancel) { return generic(503, "read cancelled") }
+    lines.push(read_one(path))
+    if host_runtime::cancelled(cancel) { return generic(503, "read cancelled") }
+  }
+  reply(200, "{\"answers\":[" + lines.join(",") + "]}")
+}
+
+fn batch_open_at(batches : Map[Int64, MemberBatch], db : sql_db::Db, data : String, names : Map[String, String], ask : host_mesh::MemberAsk, now_ms : Int64, moved_text : () -> String) -> Option[host_http::Reply] {
+  if ask.body.length() > 1000000 { return Some(generic(413,"request too large")) }
   let paths : Array[String] = []
   match base_codec::json_get(ask.json(), "gets") {
     Some(Arr(gets)) if gets.length() <= 64 => {
-      for item in gets { match item { Str(path) => paths.push(path); _ => return Some(said(400,"gets: at most 64 paths to read")) } }
+      for item in gets { match item { Str(path) => paths.push(path); _ => return Some(generic(400,"gets: at most 64 paths to read")) } }
     }
-    _ => return Some(said(400,"gets: at most 64 paths to read"))
+    _ => return Some(generic(400,"gets: at most 64 paths to read"))
   }
-  let batch = MemberBatch::{ ask, paths, at: 0 }
+  let batch = MemberBatch::{ ask, paths, at: 0, cancel: host_runtime::CancelToken::any(ask.cancel, active_read_cancel()) }
+  if host_runtime::cancelled(batch.cancel) { return Some(generic(503, "read cancelled")) }
   let kind = member_batch_type(ask.headers)
   if kind == "" {
-    let lines : Array[String] = []
-    for path in paths { lines.push(self.batch_line(w, names, batch, path)) }
-    return Some(reply(200,"{\"answers\":[" + lines.join(",") + "]}"))
+    return Some(batch_collect_pages(paths, batch.cancel, fn(path : String) -> String {
+      batch_line_at(db, data, names, batch, path, now_ms, moved_text)
+    }))
   }
   if ask.stream(200,[("content-type",kind),("cache-control","no-store")],"") {
-    self.batches.set(ask.token(),batch)
-    if !ask.read_more() { let _ = self.batches.remove(ask.token()) }
+    batches.set(ask.token(),batch)
+    if !ask.read_more() { batch_gone(batches, ask.token()) }
   }
   None
 }
 
-fn Remoting::batch_next(self : Remoting, w : World, names : Map[String, String], token : Int64) -> Unit {
-  let batch = match self.batches.get(token) { Some(b) => b; None => return }
-  if batch.at >= batch.paths.length() {
-    let _ = batch.ask.more("",true)
-    let _ = self.batches.remove(token)
+fn batch_gone(batches : Map[Int64, MemberBatch], token : Int64) -> Unit {
+  match batches.get(token) {
+    Some(b) => {
+      host_runtime::cancel(b.cancel)
+      let _ = batches.remove(token)
+    }
+    None => ()
+  }
+}
+
+fn batch_next_at(batches : Map[Int64, MemberBatch], db : sql_db::Db, data : String, names : Map[String, String], token : Int64, now_ms : Int64, moved_text : () -> String) -> Unit {
+  let batch = match batches.get(token) { Some(b) => b; None => return }
+  if host_runtime::cancelled(batch.cancel) {
+    let _ = batches.remove(token)
     return
   }
-  let text = self.batch_line(w,names,batch,batch.paths[batch.at])
+  if batch.at >= batch.paths.length() {
+    let _ = batch.ask.more("",true)
+    let _ = batches.remove(token)
+    return
+  }
+  let text = batch_line_at(db, data, names, batch, batch.paths[batch.at], now_ms, moved_text)
+  if host_runtime::cancelled(batch.cancel) {
+    let _ = batches.remove(token)
+    return
+  }
   batch.at += 1
   let last = batch.at == batch.paths.length()
-  if !batch.ask.more(text + "\n",last) || last || !batch.ask.read_more() { let _ = self.batches.remove(token) }
+  if !batch.ask.more(text + "\n",last) || last || !batch.ask.read_more() { batch_gone(batches, token) }
+}
+
+fn Remoting::batch_open(self : Remoting, w : World, names : Map[String, String], ask : host_mesh::MemberAsk) -> Option[host_http::Reply] {
+  if READ_INDEXES_MADE.load() == 0 { match read_indexes(self.db) { Err(e) => io_eprintln(w, "the store's read indexes are not made yet: " + e); Ok(_) => () } }
+  batch_open_at(self.batches, self.db, self.data, names, ask, clock_now_ms(w), fn() -> String { host_upkeep::config_lang(w, self.data).tr("station.move.movedThere", []) })
 }

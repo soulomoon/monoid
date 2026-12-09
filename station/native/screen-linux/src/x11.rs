@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::os::fd::AsRawFd;
 use std::ptr;
 use x11rb::connection::Connection;
+use x11rb::errors::ConnectionError;
 use x11rb::protocol::damage::{self, ConnectionExt as DamageExt, ReportLevel};
 use x11rb::protocol::shm::{self, ConnectionExt as ShmExt};
 use x11rb::protocol::xfixes::{ConnectionExt as XfixesExt, CursorNotifyMask};
@@ -232,10 +233,10 @@ impl X11Capture {
     }
 
     /// Drain pending X11 events. Returns `(screen_damaged, cursor_changed)`.
-    pub fn poll_events(&self) -> (bool, bool) {
+    pub fn poll_events(&self) -> Result<(bool, bool), ConnectionError> {
         let mut damaged = false;
         let mut cursor_changed = false;
-        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+        while let Some(ev) = self.conn.poll_for_event()? {
             match ev {
                 Event::DamageNotify(_) => damaged = true,
                 Event::XfixesCursorNotify(_) => cursor_changed = true,
@@ -248,7 +249,7 @@ impl X11Capture {
                 let _ = self.conn.flush();
             }
         }
-        (damaged, cursor_changed)
+        Ok((damaged, cursor_changed))
     }
 
     /// Capture the full screen into `out_bgra` (`width * height * 4` BGRA8).

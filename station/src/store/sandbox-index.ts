@@ -46,24 +46,48 @@ export function runnerChoiceFromKeys(count: number): string {
 }
 export const SANDBOX_DIRTY_BATCH = "SELECT session FROM sandbox_name_dirty ORDER BY session LIMIT ?";
 
+const MISSING_META_TABLE = /no such table:\s*(?:main\.)?sandbox_name_meta\b/i;
+const isMissingMetaTable = (error: unknown): boolean => error instanceof Error && MISSING_META_TABLE.test(error.message);
+
+function readMeta(db: DatabaseSync): { version: number; enabled: number; phase: number } | null {
+  let meta: { version: number; enabled: number; phase: number } | undefined;
+  try {
+    meta = db.prepare("SELECT version, enabled, phase FROM sandbox_name_meta WHERE id = 1").get() as
+      { version: number; enabled: number; phase: number } | undefined;
+  } catch (error) {
+    if (isMissingMetaTable(error)) return null;
+    throw error;
+  }
+  if (meta?.version !== VERSION) throw new Error(`sandbox name index version ${meta?.version ?? "missing"} is incompatible with ${VERSION}`);
+  return meta;
+}
+
 export function sandboxIndexReady(db: DatabaseSync): boolean {
-  return db.prepare(`SELECT 1 FROM sandbox_name_meta WHERE id = 1 AND version = ? AND enabled = 1 AND phase = 2
-    AND NOT EXISTS (SELECT 1 FROM sandbox_name_dirty LIMIT 1)`).get(VERSION) !== undefined;
+  return sandboxIndexState(db)?.ready ?? false;
 }
 
 export function sandboxIndexEnabled(db: DatabaseSync): boolean {
-  if (!hasSandboxIndex(db)) return false;
-  const meta = db.prepare("SELECT version, enabled FROM sandbox_name_meta WHERE id = 1").get() as
-    { version: number; enabled: number } | undefined;
-  if (meta?.version !== VERSION) throw new Error(`sandbox name index version ${meta?.version ?? "missing"} is incompatible with ${VERSION}`);
-  return meta.enabled === 1;
+  const meta = readMeta(db);
+  return meta !== null && meta.enabled === 1;
 }
 
-/// A single read snapshot keeps the readiness check and every name lookup together with older writers.
+/// Checks enabled and ready state without scanning `sqlite_master` on every periodic memory/resource tick.
+export function sandboxIndexState(db: DatabaseSync): { enabled: boolean; ready: boolean } | null {
+  const meta = readMeta(db);
+  if (meta === null) return null;
+  if (meta.enabled !== 1) return { enabled: false, ready: false };
+  if (meta.phase !== 2) return { enabled: true, ready: false };
+  const dirty = db.prepare("SELECT 1 FROM sandbox_name_dirty LIMIT 1").get() !== undefined;
+  return { enabled: true, ready: !dirty };
+}
+
+/// Single-snapshot sandbox lookup combining version/enabled/ready check and name reads (no `sqlite_master` scan).
 export function sandboxSessions(db: DatabaseSync, names: readonly string[]): Map<string, string> | null {
   db.exec("BEGIN");
   try {
-    if (!sandboxIndexReady(db)) { db.exec("COMMIT"); return null; }
+    const meta = readMeta(db);
+    if (meta === null || meta.enabled !== 1 || meta.phase !== 2) { db.exec("COMMIT"); return null; }
+    if (db.prepare("SELECT 1 FROM sandbox_name_dirty LIMIT 1").get() !== undefined) { db.exec("COMMIT"); return null; }
     const lookup = db.prepare(SANDBOX_SESSION);
     const found = new Map<string, string>();
     for (const name of names) {
@@ -75,17 +99,15 @@ export function sandboxSessions(db: DatabaseSync, names: readonly string[]): Map
   } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
 }
 
-/// A runner uses the same session-key part as a sandbox. Verify it after the sandbox-name lookup: both names are
-/// shortened, so a collision in the sandbox name alone must not attribute a runner to another session.
-export function runnerNameSessions(db: DatabaseSync, runners: readonly { id: string; part: string }[]): Map<string, string> | null {
+/// Single-snapshot runner lookup combining version/enabled/phase check, bounded dirty overlay, and dirty status so
+/// periodic memory/resource checks need neither `sqlite_master` nor redundant pre/post `sandbox_name_meta` queries.
+export function readRunnerNameSessions(db: DatabaseSync, runners: readonly { id: string; part: string }[]): { sessions: Map<string, string> | null; dirty: boolean } {
   db.exec("BEGIN");
   try {
-    // Once historical preparation is complete, a small pending journal can be overlaid on the indexed names. This
-    // keeps one newly created session from making the next memory check reread every unrelated session.
-    const prepared = db.prepare("SELECT 1 FROM sandbox_name_meta WHERE id = 1 AND version = ? AND enabled = 1 AND phase = 2").get(VERSION);
-    if (prepared === undefined) { db.exec("COMMIT"); return null; }
+    const meta = readMeta(db);
+    if (meta === null || meta.enabled !== 1 || meta.phase !== 2) { db.exec("COMMIT"); return { sessions: null, dirty: false }; }
     const dirty = db.prepare(SANDBOX_DIRTY_BATCH).all(RUNNER_DIRTY_LIMIT + 1) as { session: string }[];
-    if (dirty.length > RUNNER_DIRTY_LIMIT) { db.exec("COMMIT"); return null; }
+    if (dirty.length > RUNNER_DIRTY_LIMIT) { db.exec("COMMIT"); return { sessions: null, dirty: true }; }
     const lookup = db.prepare(RUNNER_SESSION_CANDIDATES);
     const wanted = new Set(runners.map(({ part }) => part));
     const changed = new Map<string, string[]>();
@@ -110,21 +132,22 @@ export function runnerNameSessions(db: DatabaseSync, runners: readonly { id: str
       if (key !== undefined) found.set(id, key);
     }
     db.exec("COMMIT");
-    return found;
+    return { sessions: found, dirty: dirty.length > 0 };
   } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
 }
 
-/// Take up all sessions for the runner parts, with the current dirty journal and running Codex sessions from one
-/// snapshot. Null keeps the original immediate all-session read while the lookup is incomplete or unusually large.
-export function runnerTakeUpSessions(db: DatabaseSync, parts: readonly string[]): SessionRow[] | null {
+/// Single-snapshot takeup lookup combining version/enabled/phase check, bounded dirty overlay, and dirty status.
+export function readRunnerTakeUpSessions(db: DatabaseSync, parts: readonly string[]): { sessions: SessionRow[] | null; dirty: boolean } {
   db.exec("BEGIN");
   try {
     const keys = new Set<string>();
+    let hasDirty = false;
     if (parts.length !== 0) {
-      const prepared = db.prepare("SELECT 1 FROM sandbox_name_meta WHERE id = 1 AND version = ? AND enabled = 1 AND phase = 2").get(VERSION);
-      if (prepared === undefined) { db.exec("COMMIT"); return null; }
+      const meta = readMeta(db);
+      if (meta === null || meta.enabled !== 1 || meta.phase !== 2) { db.exec("COMMIT"); return { sessions: null, dirty: false }; }
       const dirty = db.prepare(SANDBOX_DIRTY_BATCH).all(RUNNER_DIRTY_LIMIT + 1) as { session: string }[];
-      if (dirty.length > RUNNER_DIRTY_LIMIT) { db.exec("COMMIT"); return null; }
+      if (dirty.length > RUNNER_DIRTY_LIMIT) { db.exec("COMMIT"); return { sessions: null, dirty: true }; }
+      hasDirty = dirty.length > 0;
       const wanted = new Set(parts);
       const lookup = db.prepare(RUNNER_TAKEUP_NAMES);
       for (const part of wanted) {
@@ -134,12 +157,23 @@ export function runnerTakeUpSessions(db: DatabaseSync, parts: readonly string[])
       }
       for (const { session } of dirty) if (wanted.has(keyPart(session))) keys.add(session);
     }
-    // SQLite's JSON reader does not preserve a NUL in a string. Do not lose an old key through that encoding.
     if (keys.size > RUNNER_TAKEUP_LIMIT || [...keys].some((key) => key.includes("\0"))) {
-      db.exec("COMMIT"); return null;
+      db.exec("COMMIT"); return { sessions: null, dirty: hasDirty };
     }
     const rows = db.prepare(RUNNER_TAKEUP_SESSIONS).all(JSON.stringify([...keys])) as Json[];
     db.exec("COMMIT");
-    return rows.map(toSession);
+    return { sessions: rows.map(toSession), dirty: hasDirty };
   } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+}
+
+/// A runner uses the same session-key part as a sandbox. Verify it after the sandbox-name lookup: both names are
+/// shortened, so a collision in the sandbox name alone must not attribute a runner to another session.
+export function runnerNameSessions(db: DatabaseSync, runners: readonly { id: string; part: string }[]): Map<string, string> | null {
+  return readRunnerNameSessions(db, runners).sessions;
+}
+
+/// Take up all sessions for the runner parts, with the current dirty journal and running Codex sessions from one
+/// snapshot. Null keeps the original immediate all-session read while the lookup is incomplete or unusually large.
+export function runnerTakeUpSessions(db: DatabaseSync, parts: readonly string[]): SessionRow[] | null {
+  return readRunnerTakeUpSessions(db, parts).sessions;
 }

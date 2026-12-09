@@ -1,0 +1,242 @@
+// `release_thread_slot` (local_outbox_upload.pion): a message's POST still unanswered from before an
+// account round trip (signed out to the `:memory:` database and the same account mounted again, as
+// `runtime_switch_to_unauth_memory_db` then `install_staged_account_db` do) answers after the same message was sent
+// again under the new epoch. Whatever order the answers come in, each thread's POSTs keep their order on the station,
+// every message lands once, and nothing is left in the outbox.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+
+struct ChaosHeldPosts {
+  // (method path, clientKey, its answer)
+  posts : Array[(String, String, (effect::Exit[HttpReply]) -> Unit)]
+  mut answered : Int
+}
+
+fn chaos_slot_transport(st : ChaosStation, held : ChaosHeldPosts) -> StationTransport {
+  let inner = chaos_pages_transport(st)
+  StationTransport::{
+    request_k: fn(m : String, path : String, h : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      if m == "POST" && path.ends_with("/messages") {
+        let ck = match base_codec::json_parse(bytes_to_str(body)) {
+          base_codec::JsonParseResult::Ok(j) => j_str(j, "clientKey")
+          _ => ""
+        }
+        held.posts.push((path, ck, k))
+        return
+      }
+      (inner.request_k)(m, path, h, body, k)
+    },
+    stream_k: inner.stream_k,
+  }
+}
+
+/// Answer held POST `i`: written (persisted) and acknowledged, or lost on the way (`ok` false: the station wrote it).
+fn chaos_slot_answer(st : ChaosStation, held : ChaosHeldPosts, i : Int, ok : Bool) -> Unit {
+  let (path, ck, k) = held.posts[i]
+  let th = match base_codec::parse_int64_str(path.slice(9, path.length() - 9)) { Some(v) => v.to_int(); None => 0 }
+  let n = chaos_persist(st, th, ck)
+  held.answered += 1
+  if ok {
+    k(chaos_ok("{\"n\":" + n.to_string() + "}"))
+  } else {
+    k(effect::Exit::Failed(effect::EffectError::Custom("timeout")))
+  }
+}
+
+fn chaos_slot_mount_again(core : ClientCore, db : sql::Sql, rt : effect::Runtime, seed : Int, tr : StationTransport, es : StationEventStream) -> Unit {
+  let mem = B6c2aSql::new(rt)
+  let mem_db = match sql::Sql::open(mem.sh, ":memory:-" + seed.to_string()) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("mem open")
+  }
+  core.switch_to_unauthenticated_db(mem_db)
+  match core.switch_account_db(db, "u-alice", emit_auth_boundary=false) {
+    Ok(_) => ()
+    Err(e) => panic("switch back: " + e)
+  }
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=10L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  core.rebind_default_station("ws/s1", "ws")
+  core.attach_station_transport("ws/s1", tr, workspace="ws", event_stream=Some(es))
+  let _ = core.auth.bump_all()
+  core.start()
+}
+
+fn chaos_slot_run(seed : Int) -> Option[String] {
+  // (the held POSTs answered already, by index)
+  let done : Map[Int, Bool] = Map::new()
+  let rt = effect::Runtime::new_seeded(seed)
+  let st = chaos_new(rt, seed * 31 + 5)
+  st.ws = "ws"
+  st.max_reply_ms = 40
+  let held = ChaosHeldPosts::{ posts: [], answered: 0 }
+  let rng = effect::Rng::new(seed * 13 + 1)
+  let tr = chaos_slot_transport(st, held)
+  let es = chaos_pages_stream(st, 0)
+  let core = chaos_new_setup_core(rt, seed, "chaos-slot-" + seed.to_string(), "ws/s1", tr, es)
+  let db = core.db
+  core.start()
+  chaos_pages_pump(core, rt, 300)
+  let sent : Array[String] = []
+  let send = fn(i : Int) -> Unit {
+    let ck = "ck-" + seed.to_string() + "-" + i.to_string()
+    let _ = core.handle_wire("{\"id\":" + (100 + i).to_string() + ",\"call\":\"chat.send\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"text\":\"m " + ck + "\",\"clientKey\":\"" + ck + "\"}}")
+    sent.push(ck)
+  }
+  send(0)
+  chaos_pages_pump(core, rt, 50)
+  if held.posts.length() != 1 {
+    return Some("first POST not in flight: " + held.posts.length().to_string())
+  }
+  // the account round trip while it is in flight; some messages queued before and after
+  if rng.below(2) == 0 { send(1) }
+  chaos_drop_stream(st)
+  let before_switch = held.posts.length()
+  chaos_slot_mount_again(core, db, rt, seed, tr, es)
+  chaos_pages_pump(core, rt, 3000)
+  for i in 2..<(2 + rng.below(3)) { send(i) }
+  chaos_pages_pump(core, rt, 200)
+  // answer what is held in a seeded order, the old POST among them, new ones as they come, until none is left
+  let mut rounds = 0
+  while held.answered < held.posts.length() && rounds < 200 {
+    rounds += 1
+    // pick any unanswered POST (each is answered at most once)
+    let pending : Array[Int] = []
+    for i in 0..<held.posts.length() {
+      if done.get(i).is_none() { pending.push(i) }
+    }
+    if pending.length() == 0 { break }
+    let i = pending[rng.below(pending.length())]
+    done.set(i, true)
+    chaos_slot_answer(st, held, i, rng.below(4) != 0)
+    chaos_pages_pump(core, rt, 50 + rng.below(300))
+    // a message's POST in flight while one sent before it is not yet the station's: the FIFO single flight broken
+    for j in before_switch..<held.posts.length() {
+      if done.get(j).is_none() {
+        let ck = held.posts[j].1
+        let mut at = 0
+        while at < sent.length() && sent[at] != ck { at += 1 }
+        for e in 0..<at {
+          if st.keys.get(sent[e]).is_none() {
+            return Some(ck + " POSTed while " + sent[e] + " (sent before it) is not on the station")
+          }
+        }
+      }
+    }
+  }
+  // heal: the person retries what shows failed
+  for _ in 0..<4 {
+    chaos_pages_pump(core, rt, 3000)
+    for m in core.local_outbox.queued_messages {
+      if m.state == "failed" && !m.final_failed {
+        let _ = core.handle_wire("{\"id\":900,\"call\":\"chat.retry\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"id\":\"" + m.client_key + "\"}}")
+      }
+    }
+    chaos_pages_pump(core, rt, 500)
+    for i in 0..<held.posts.length() {
+      if done.get(i).is_none() {
+        done.set(i, true)
+        chaos_slot_answer(st, held, i, true)
+        chaos_pages_pump(core, rt, 100)
+      }
+    }
+  }
+  chaos_pages_pump(core, rt, 5000)
+  let server = match st.entries.get(7) { Some(a) => a; None => [] }
+  for k in 0..<sent.length() {
+    let mut c = 0
+    for e in server { if e.1 == sent[k] { c += 1 } }
+    if c != 1 { return Some(sent[k] + " on the station " + c.to_string() + " times") }
+  }
+  let got : Array[String] = []
+  for e in server { if e.1.length() > 0 { got.push(e.1) } }
+  if got.join(",") != sent.join(",") {
+    return Some("order: sent " + sent.join(",") + " station has " + got.join(","))
+  }
+  for m in core.local_outbox.queued_messages {
+    return Some("outbox still holds " + m.client_key + " " + m.state)
+  }
+  match store::get_outbox(db, "ws/s1", 7) {
+    sql::SqlResult::Ok(Some(row)) => return Some("kept outbox row: " + row.json)
+    _ => ()
+  }
+  core.stop()
+  None
+}
+
+test "outbox account round trip: an old POST answering after an account round trip re-sent the same message (60 seeds)" {
+  effect::for_seeds(60, fn(seed : Int) -> Option[String] { chaos_slot_run(seed) })
+}
+
+/// The worst order, written out: the old POST fails unwritten after the same message went again, and the new POST
+/// fails too. The message is then neither in flight nor failed.
+test "outbox account round trip: old POST fails after the re-send, the re-send fails: what the message is left as" {
+  let rt = effect::Runtime::new_seeded(1)
+  let st = chaos_new(rt, 77)
+  st.ws = "ws"
+  st.max_reply_ms = 40
+  let held = ChaosHeldPosts::{ posts: [], answered: 0 }
+  let tr = chaos_slot_transport(st, held)
+  let es = chaos_pages_stream(st, 0)
+  let core = chaos_new_setup_core(rt, 1, "chaos-slot-worst", "ws/s1", tr, es)
+  let db = core.db
+  core.start()
+  chaos_pages_pump(core, rt, 300)
+  let _ = core.handle_wire("{\"id\":1,\"call\":\"chat.send\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"text\":\"m a\",\"clientKey\":\"ck-a\"}}")
+  chaos_pages_pump(core, rt, 50)
+  chaos_drop_stream(st)
+  chaos_slot_mount_again(core, db, rt, 1, tr, es)
+  chaos_pages_pump(core, rt, 3000)
+  if held.posts.length() != 2 { panic("expected the re-send in flight: " + held.posts.length().to_string()) }
+  // the old POST (#0) fails unwritten, then the re-send (#1) fails unwritten
+  let (_, _, k0) = held.posts[0]
+  k0(effect::Exit::Failed(effect::EffectError::Custom("link closed")))
+  chaos_pages_pump(core, rt, 100)
+  let (_, _, k1) = held.posts[1]
+  k1(effect::Exit::Failed(effect::EffectError::Custom("timeout")))
+  chaos_pages_pump(core, rt, 60000)
+  let mut state = "gone"
+  for m in core.local_outbox.queued_messages { if m.client_key == "ck-a" { state = m.state + " unreached=" + m.unreached.to_string() } }
+  let in_flight = core.local_outbox.in_flight_thread_count()
+  for i in 2..<held.posts.length() { chaos_slot_answer(st, held, i, true); chaos_pages_pump(core, rt, 200) }
+  chaos_pages_pump(core, rt, 3000)
+  let mut left = 0
+  for m in core.local_outbox.queued_messages { if m.client_key == "ck-a" { left += 1 } }
+  let mut on_station = 0
+  for e in st.entries.get(7).unwrap_or([]) { if e.1 == "ck-a" { on_station += 1 } }
+  if left != 0 || on_station != 1 { panic("REPORT: after both failures (stream up 60 s, no other send): ck-a state=" + state + ", threads in flight=" + in_flight.to_string() + ", POSTs made=" + held.posts.length().to_string() + ", kept row=" + (match store::get_outbox(db, "ws/s1", 7) { sql::SqlResult::Ok(Some(r)) => r.json; _ => "none" })) }
+  if held.posts.length() != 3 { panic("expected exactly one extra (idempotent) re-send, got POSTs " + held.posts.length().to_string()) }
+}
+
+/// The old POST's answer never frees the lane the same message holds again since: a send after it waits behind that
+/// try, nothing sent twice at once.
+test "outbox account round trip: an old POST's answer leaves the re-send's lane held" {
+  let rt = effect::Runtime::new_seeded(2)
+  let st = chaos_new(rt, 78)
+  st.ws = "ws"
+  st.max_reply_ms = 40
+  let held = ChaosHeldPosts::{ posts: [], answered: 0 }
+  let tr = chaos_slot_transport(st, held)
+  let es = chaos_pages_stream(st, 0)
+  let core = chaos_new_setup_core(rt, 2, "chaos-slot-held", "ws/s1", tr, es)
+  let db = core.db
+  core.start()
+  chaos_pages_pump(core, rt, 300)
+  let _ = core.handle_wire("{\"id\":1,\"call\":\"chat.send\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"text\":\"m a\",\"clientKey\":\"ck-a\"}}")
+  chaos_pages_pump(core, rt, 50)
+  chaos_drop_stream(st)
+  chaos_slot_mount_again(core, db, rt, 2, tr, es)
+  chaos_pages_pump(core, rt, 3000)
+  if held.posts.length() != 2 { panic("expected the re-send in flight: " + held.posts.length().to_string()) }
+  let (_, _, k0) = held.posts[0]
+  k0(effect::Exit::Failed(effect::EffectError::Custom("link closed")))
+  chaos_pages_pump(core, rt, 100)
+  let _ = core.handle_wire("{\"id\":2,\"call\":\"chat.send\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"text\":\"m b\",\"clientKey\":\"ck-b\"}}")
+  chaos_pages_pump(core, rt, 500)
+  let keys : Array[String] = []
+  for p in held.posts { keys.push(p.1) }
+  if keys.join(",") != "ck-a,ck-a" { panic("POSTs while the re-send is out: " + keys.join(",")) }
+}

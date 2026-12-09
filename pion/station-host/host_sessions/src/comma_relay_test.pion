@@ -1,4 +1,6 @@
 import "base_codec"
+import "host_connects"
+import "station_sys"
 
 test "a Task is handed only to another station of its workspace, and a relayed connect names its station" {
   let cloud = match base_codec::json_parse("{\"station\":\"st_me\",\"workspace\":\"ws_home\",\"peers\":[{\"id\":\"st_me\"},{\"id\":\"st_a\"}],\"joined\":[{\"workspace\":\"ws_j\",\"peers\":[{\"id\":\"st_b\"}]}]}") { Ok(j) => j; Err(_) => base_codec::json_null() }
@@ -10,4 +12,101 @@ test "a Task is handed only to another station of its workspace, and a relayed c
   debug_assert(!comma_station_in(base_codec::json_null(), "ws_home", "st_a"), "no roster")
   debug_assert(relayed_of("cm@st_r") == Some(("cm", "st_r")), "relayed id")
   debug_assert(relayed_of("cm").is_none() && relayed_of("@st").is_none() && relayed_of("cm@").is_none(), "not relayed")
+}
+
+test "comma-relay: unreachable target preserves local task.leave, formats task.status error, enforces answerBack refusal matrix, and persists relayed tasks across reload" {
+  // 1) Unreachable target station error wording & local task.leave preservation.
+  debug_assert(comma_relay_error_reply("task.leave", "not reachable") == Ok("{}"), "task.leave succeeds locally when target unreachable")
+  match comma_relay_error_reply("task.status", "not reachable") {
+    Err(msg) => debug_assert(msg.contains("did not answer") && msg.contains("not reachable"), "task.status error wording: " + msg)
+    Ok(_) => panic("expected task.status error")
+  }
+  match comma_relay_error_reply("task.put", "not reachable") {
+    Err(msg) => debug_assert(msg == "not reachable", "task.put forwards error")
+    Ok(_) => panic("expected task.put error")
+  }
+
+  // 2) Persisted comma-tasks.json reload restores relayed connect metadata (targetStation/relayStation/workspace).
+  let dir = lrm_tmp_dir("comma-relay-unit")
+  let path = dir + "/comma-tasks.json"
+  let start = host_connects::CommaTaskStart::{ requester: "u_ada", title: "Login fix", runtime: Some("claude"), model: None, memory: None, extra: [] }
+  let saved = match host_connects::comma_tasks_invited(path, "cm", "cnv_1", start, 0L, None, workspace="ws1", place=[("targetStation", base_codec::json_str("st_target"))]) {
+    Ok(r) => r
+    Err(e) => panic("comma_tasks_invited: " + e)
+  }
+  debug_assert(saved.extra_str("targetStation") == "st_target", "targetStation persisted")
+  let saved_target = match host_connects::comma_tasks_invited(path, "cm@st_relay", "cnv_1", start, 0L, None, workspace="ws1", place=[("relayStation", base_codec::json_str("st_relay"))]) {
+    Ok(r) => r
+    Err(e) => panic("comma_tasks_invited target: " + e)
+  }
+  debug_assert(saved_target.extra_str("relayStation") == "st_relay" && saved_target.workspace == "ws1", "relayStation + workspace persisted")
+
+  // 3) Per-method comma_task_back_authorize refusal matrix.
+  debug_assert(comma_task_back_authorize("task.post", Some("ws1"), "ws1", Some(saved), "st_target") is Ok(_), "task.post admitted")
+  debug_assert(comma_task_back_authorize("task.file", Some("ws1"), "ws1", Some(saved), "st_target") is Ok(_), "task.file admitted")
+  debug_assert(comma_task_back_authorize("task.invite", Some("ws1"), "ws1", Some(saved), "st_target") == Err("no such request"), "disallowed op refused")
+  debug_assert(comma_task_back_authorize("task.post", Some("ws2"), "ws1", Some(saved), "st_target") == Err("that connect is not of this workspace"), "wrong connect ws refused")
+  debug_assert(comma_task_back_authorize("task.post", None, "ws1", Some(saved), "st_target") == Err("that connect is not of this workspace"), "missing connect ws refused")
+  debug_assert(comma_task_back_authorize("task.post", Some("ws1"), "ws1", Some(saved), "st_other") == Err("no such Task runs on that station"), "wrong peer station refused")
+  debug_assert(comma_task_back_authorize("task.post", Some("ws1"), "ws1", None, "st_target") == Err("no such Task runs on that station"), "unknown task refused")
+
+  // Mark left -> comma_task_back_authorize refuses left task.
+  let _ = host_connects::comma_tasks_mark_left(path, "cm", "cnv_1")
+  let left_rec = host_connects::CommaTaskRecord::{ ..saved, left: true }
+  debug_assert(comma_task_back_authorize("task.post", Some("ws1"), "ws1", Some(left_rec), "st_target") == Err("no such Task runs on that station"), "left task refused")
+
+  // 3b) Target-side relayed.serve (`comma_task_authorize_op`) refusal matrix (comma-relay.test.ts:231-232).
+  debug_assert(comma_task_authorize_op("task.status", "ws1", [saved_target]) is Ok(_), "allowed op in same workspace admitted")
+  debug_assert(comma_task_authorize_op("task.read", "ws1", [saved_target]) == Err("no such request"), "target refuses task.read")
+  debug_assert(comma_task_authorize_op("task.status", "ws_other", [saved_target]) == Err("that connect's Tasks are of another workspace here"), "target refuses cross-workspace task.status")
+
+  // 4) Posted file range read helper roundtrip (what task.posted_file serves over relay).
+  let fpath = dir + "/attach.txt"
+  debug_assert(station_sys::write_file_atomic(fpath, "hello-relayed-file".to_bytes()), "write attachment")
+  match host_connects::read_range_path(fpath, 0L, COMMA_PART_BYTES) {
+    Ok((chunk, total, _)) => {
+      debug_assert(total == 18L && chunk.to_string() == "hello-relayed-file", "attachment chunk read")
+    }
+    Err(e) => panic("read_range_path: " + e.to_string())
+  }
+
+  // 5) Relayed inbound task.file multi-chunk download & adversarial error refusals.
+  let asked_offsets : Array[Int64] = []
+  let dest = dir + "/downloaded.txt"
+  let dl_ok = comma_relayed_download_file(
+    fn(ws : String, op : String, params : base_codec::Json) -> Result[base_codec::Json, String] {
+      debug_assert(ws == "ws1" && op == "task.file", "ws/op match")
+      debug_assert(field(params, "task") == "cnv_1" && field(params, "session") == "cm@st_relay:TASK:1", "task/session match")
+      let off = relay_count(params, "offset").unwrap_or(-1L)
+      asked_offsets.push(off)
+      if off == 0L {
+        Ok(base_codec::json_obj([("offset", base_codec::json_int(0)), ("data", base_codec::json_str(base_codec::base64_encode("hel".to_bytes())))]))
+      } else {
+        Ok(base_codec::json_obj([("offset", base_codec::json_int(3)), ("data", base_codec::json_str(base_codec::base64_encode("lo".to_bytes())))]))
+      }
+    },
+    "ws1", "cnv_1", "cm@st_relay:TASK:1", 2L, None, 0, 5L, dest,
+  )
+  debug_assert(dl_ok is Ok(_), "multi-chunk relayed task.file download succeeded")
+  debug_assert(asked_offsets == [0L, 3L], "requested sequential offsets")
+  match station_sys::read_file_strict(dest) {
+    Ok(bs) => debug_assert(bs.to_string() == "hello", "reassembled bytes match hello")
+    Err(_) => panic("downloaded file missing")
+  }
+  let dl_bad_off = comma_relayed_download_file(
+    fn(_ws : String, _op : String, _params : base_codec::Json) -> Result[base_codec::Json, String] {
+      Ok(base_codec::json_obj([("offset", base_codec::json_int(99)), ("data", base_codec::json_str(base_codec::base64_encode("hi".to_bytes())))]))
+    },
+    "ws1", "cnv_1", "cm@st_relay:TASK:1", 2L, None, 0, 2L, dir + "/bad.txt",
+  )
+  debug_assert(dl_bad_off is Err(_), "mismatched offset refused")
+  let dl_missing = comma_relayed_download_file(
+    fn(_ws : String, _op : String, _params : base_codec::Json) -> Result[base_codec::Json, String] {
+      Ok(base_codec::json_obj([("missing", base_codec::json_str("attachment expired"))]))
+    },
+    "ws1", "cnv_1", "cm@st_relay:TASK:1", 2L, None, 0, 2L, dir + "/missing.txt",
+  )
+  debug_assert(dl_missing == Err("attachment expired"), "missing attachment propagates error")
+
+  lrm_rm_dir(dir)
 }

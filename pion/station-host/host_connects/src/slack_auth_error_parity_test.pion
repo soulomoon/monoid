@@ -1,0 +1,284 @@
+import "base_codec"
+import "connects_proto"
+
+fn slack_test_http_post_head(
+  url : String,
+  headers : Array[(String, String)],
+  body : String,
+  timeout_ms : Int,
+) -> Result[(Int, String, String), String] {
+  let sb = StringBuilder()
+  for h in headers {
+    sb.write_string(h.0 + ": " + h.1 + "\n")
+  }
+  let st_ptr = ptr_alloc(4L)
+  let len_ptr = ptr_alloc(4L)
+  let head_ptr = ptr_alloc(16384L)
+  ptr_write_i32(st_ptr, 0L, 0)
+  ptr_write_i32(len_ptr, 0L, 0)
+  ptr_write_i32(head_ptr, 0L, 0)
+  let hdrs_str = sb.to_string()
+  let body_len = body.to_bytes().length()
+  let raw = hc_http_request_head(
+    "POST".as_cstr(),
+    url.as_cstr(),
+    hdrs_str.as_cstr(),
+    body.as_cstr(),
+    body_len,
+    timeout_ms,
+    -1,
+    st_ptr,
+    len_ptr,
+    head_ptr,
+    16384,
+  )
+  let status = ptr_read_i32(st_ptr, 0L)
+  let rlen = ptr_read_i32(len_ptr, 0L)
+  let head = cstr_to_string(head_ptr)
+  ptr_free(st_ptr)
+  ptr_free(len_ptr)
+  ptr_free(head_ptr)
+  if ptr_is_null(raw) { return Err("HTTP request failed") }
+  let text = if rlen > 0 { bytes_from_ptr(raw, rlen).to_string() } else { "" }
+  ptr_free(raw)
+  Ok((status, text, head))
+}
+
+test "parity(slack-routes): auth.test invalid_auth records exact error, stops reconnect, and notifies overview_dirty" {
+  let (ev_fatal, is_fatal) = slack_auth_test_failure_event("{\"ok\":false,\"error\":\"invalid_auth\"}")
+  debug_assert(is_fatal, "invalid_auth must be classified as fatal")
+  match ev_fatal {
+    SocketEvent::AuthFailed(msg) => debug_assert(msg == "slack auth.test: invalid_auth", "fatal msg: " + msg)
+    _ => panic("expected SocketEvent::AuthFailed")
+  }
+
+  let (ev_trans, is_fatal2) = slack_auth_test_failure_event("{\"ok\":false,\"error\":\"ratelimited\"}")
+  debug_assert(!is_fatal2, "ratelimited must not be fatal")
+  match ev_trans {
+    SocketEvent::TransientError(msg) => debug_assert(msg == "slack auth.test: ratelimited", "transient msg: " + msg)
+    _ => panic("expected SocketEvent::TransientError")
+  }
+
+  let rec = ChannelRecord::new(
+    "broken",
+    connects_proto::ConnectKind::Slack,
+    true,
+    "xoxb-broken",
+    "http://127.0.0.1",
+  )
+  let mut stopped = 0
+  let retry = rec.on_socket_event(ev_fatal, fn() -> Unit { stopped = stopped + 1 })
+  debug_assert(!retry, "fatal auth.test error must stop reconnect")
+  debug_assert(stopped == 1, "stop reconnect callback fired once")
+  debug_assert(rec.status is connects_proto::ConnectStatusKind::StoppedAuth, "status is StoppedAuth")
+  debug_assert(rec.last_error == Some("slack auth.test: invalid_auth"), "exact error preserved")
+  debug_assert(!rec.should_reconnect(), "should_reconnect is false after fatal auth")
+}
+
+test "parity(slack-routes): slack_apply_auth_failure updates ChannelRecord and signals on_change (overview_dirty)" {
+  let rec = ChannelRecord::new(
+    "broken",
+    connects_proto::ConnectKind::Slack,
+    true,
+    "xoxb-broken",
+    "http://127.0.0.1",
+  )
+  let on_change : Channel[Bool] = Channel::new(4)
+  let mut stopped = 0
+  let fatal = slack_apply_auth_failure(
+    fn(ev : SocketEvent) -> Bool { rec.on_socket_event(ev, fn() -> Unit { stopped = stopped + 1 }) },
+    "{\"ok\":false,\"error\":\"invalid_auth\"}",
+    on_change,
+  )
+  debug_assert(fatal, "invalid_auth returns fatal=true")
+  debug_assert(stopped == 1, "stop reconnect callback fired once")
+  let dirty = match on_change.try_recv() {
+    Ok(Some(v)) => v
+    _ => false
+  }
+  debug_assert(dirty, "fatal auth failure must notify on_change (overview_dirty)")
+  debug_assert(rec.status is connects_proto::ConnectStatusKind::StoppedAuth, "status is StoppedAuth")
+  debug_assert(rec.last_error == Some("slack auth.test: invalid_auth"), "exact error preserved")
+}
+
+test "parity(slack-routes): slack_auth_test_loop returns naturally after 1 invalid_auth over loopback HTTP" {
+  let dir = station_sys::tmpdir() + "/sf-slack-auth-loop-" + station_sys::random_hex(6).unwrap_or("0")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir fake slack dir")
+  let script_path = dir + "/fake_slack.py"
+  let port_path = dir + "/port.txt"
+  let pid_path = dir + "/pid.txt"
+  let obs_path = dir + "/calls.txt"
+  // Loopback fake Slack server:
+  // - Reads full HTTP request headers, then counts & writes calls.txt BEFORE sending HTTP response (no close race);
+  // - Call #1 replies `{"ok":false,"error":"invalid_auth"}`;
+  // - Call #2 replies `{"ok":true,...}` and exits so removing fatal `return None` fails deterministically at any backoff.
+  let py_script =
+  "import os, socket, sys, time\n" +
+  "port_f, pid_f, obs_f = sys.argv[1], sys.argv[2], sys.argv[3]\n" +
+  "srv = socket.socket()\n" +
+  "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n" +
+  "srv.settimeout(10.0)\n" +
+  "srv.bind(('127.0.0.1', 0))\n" +
+  "srv.listen(4)\n" +
+  "with open(pid_f + '.tmp', 'w') as f: f.write(str(os.getpid()))\n" +
+  "os.replace(pid_f + '.tmp', pid_f)\n" +
+  "with open(port_f + '.tmp', 'w') as f: f.write(str(srv.getsockname()[1]))\n" +
+  "os.replace(port_f + '.tmp', port_f)\n" +
+  "calls = 0\n" +
+  "for _ in range(2):\n" +
+  "  try:\n" +
+  "    c, _ = srv.accept()\n" +
+  "  except socket.timeout:\n" +
+  "    break\n" +
+  "  c.settimeout(5.0)\n" +
+  "  req = b''\n" +
+  "  while b'\\r\\n\\r\\n' not in req:\n" +
+  "    ch = c.recv(4096)\n" +
+  "    if not ch: break\n" +
+  "    req += ch\n" +
+  "  calls += 1\n" +
+  "  with open(obs_f + '.tmp', 'w') as f: f.write(str(calls))\n" +
+  "  os.replace(obs_f + '.tmp', obs_f)\n" +
+  "  if calls == 1:\n" +
+  "    body = b'{\"ok\":false,\"error\":\"invalid_auth\"}'\n" +
+  "  else:\n" +
+  "    body = b'{\"ok\":true,\"team_id\":\"T_RETRY\",\"team\":\"Retry\",\"user_id\":\"U_RETRY\",\"user\":\"bot\"}'\n" +
+  "  resp = b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(body)).encode() + b'\\r\\nConnection: close\\r\\n\\r\\n' + body\n" +
+  "  c.sendall(resp)\n" +
+  "  c.close()\n" +
+  "srv.close()\n"
+  debug_assert(station_sys::write_atomic_under_nofollow(dir, "fake_slack.py", py_script.to_bytes()).is_ok(), "write fake_slack.py")
+  let cmd = "python3 -u \"" + script_path + "\" \"" + port_path + "\" \"" + pid_path + "\" \"" + obs_path + "\" >/dev/null 2>&1 &"
+  let _ = system(cmd.as_cstr())
+
+  let mut port = ""
+  for _i in 0..<200 {
+    if let Ok(bs) = station_sys::read_file_strict(port_path) {
+      let s = bs.to_string().trim()
+      if s != "" { port = s; break }
+    }
+    let _ = usleep(10000)
+  }
+  debug_assert(port != "", "fake slack server wrote port")
+
+  let base = "http://127.0.0.1:" + port
+  let rec = ChannelRecord::new("broken", connects_proto::ConnectKind::Slack, true, "xoxb-broken", base)
+  let on_change : Channel[Bool] = Channel::new(4)
+  let stop = host_runtime::CancelToken::new()
+  let mut stopped = 0
+  let mut slept = 0
+
+  let res = slack_auth_test_loop(
+    "broken",
+    base,
+    "xoxb-broken",
+    500L,
+    stop,
+    on_change,
+    fn(ev : SocketEvent) -> Bool { rec.on_socket_event(ev, fn() -> Unit { stopped = stopped + 1 }) },
+    slack_test_http_post_head,
+    fn() -> Int64 { 0L },
+    fn(ms : Int64) -> Unit {
+      slept = slept + 1
+      let _ = usleep((ms * 1000L).to_int())
+    },
+  )
+
+  let calls_str = match station_sys::read_file_strict(obs_path) {
+    Ok(bs) => bs.to_string().trim()
+    Err(_) => ""
+  }
+
+  // Stop the fake Slack process by exact PID and clean up temp files before assertions.
+  if let Ok(pb) = station_sys::read_file_strict(pid_path) {
+    let pid_s = pb.to_string().trim()
+    if pid_s != "" {
+      let _ = system(("kill " + pid_s + " >/dev/null 2>&1 || true").as_cstr())
+    }
+  }
+  let _ = station_sys::unlink(script_path)
+  let _ = station_sys::unlink(port_path)
+  let _ = station_sys::unlink(pid_path)
+  let _ = station_sys::unlink(obs_path)
+  let _ = station_sys::rmdir(dir)
+
+  debug_assert(res is None, "fatal auth.test must return None (no retry to call #2)")
+  debug_assert(slept == 0, "fatal auth.test must not enter retry backoff sleep")
+  debug_assert(calls_str == "1", "expected exact 1 auth.test call, got: " + calls_str)
+  debug_assert(stopped == 1, "stop reconnect callback fired once")
+  let dirty = match on_change.try_recv() {
+    Ok(Some(v)) => v
+    _ => false
+  }
+  debug_assert(dirty, "fatal auth.test must notify on_change (overview_dirty)")
+  debug_assert(rec.status is connects_proto::ConnectStatusKind::StoppedAuth, "status is StoppedAuth")
+  debug_assert(rec.last_error == Some("slack auth.test: invalid_auth"), "exact error preserved")
+  debug_assert(!rec.should_reconnect(), "should_reconnect is false after fatal auth")
+}
+
+test "parity(slack-routes): slack_auth_test_loop preserves escalated backoff across transient auth retries for outer reconnect loop" {
+  let rec = ChannelRecord::new("retry-c", connects_proto::ConnectKind::Slack, true, "xoxb-r", "http://127.0.0.1")
+  let on_change : Channel[Bool] = Channel::new(8)
+  let stop = host_runtime::CancelToken::new()
+  let slept1 : Array[Int64] = []
+  let mut call1 = 0
+  let res1 = slack_auth_test_loop(
+    "retry-c",
+    "http://127.0.0.1",
+    "xoxb-r",
+    500L,
+    stop,
+    on_change,
+    fn(ev : SocketEvent) -> Bool { rec.on_socket_event(ev, fn() -> Unit {}) },
+    fn(_url : String, _hdrs : Array[(String, String)], _body : String, _timeout_ms : Int) -> Result[(Int, String, String), String] {
+      call1 = call1 + 1
+      if call1 <= 2 {
+        Ok((200, "{\"ok\":false,\"error\":\"ratelimited\"}", ""))
+      } else {
+        Ok((200, "{\"ok\":true,\"team_id\":\"T1\",\"team\":\"Team\",\"user_id\":\"U1\",\"user\":\"bot\"}", ""))
+      }
+    },
+    fn() -> Int64 { 0L },
+    fn(ms : Int64) -> Unit { slept1.push(ms) },
+  )
+  debug_assert(slept1.length() == 2 && slept1[0] == 500L && slept1[1] == 1000L, "two ratelimited attempts sleep 500ms then 1000ms")
+  let carried = match res1 {
+    Some((tid, tname, uid, uname, next_backoff)) => {
+      debug_assert(tid == "T1" && tname == "Team" && uid == "U1" && uname == "bot", "returned Slack identity")
+      debug_assert(next_backoff == 2000L, "backoff must carry forward as 2000L instead of resetting to 500L: " + next_backoff.to_string())
+      next_backoff
+    }
+    None => {
+      panic("expected Some after 3rd auth.test succeeded")
+      0L
+    }
+  }
+
+  // Simulate outer apps.connections.open failure re-entering slack_auth_test_loop with carried backoff=2000L.
+  let slept2 : Array[Int64] = []
+  let mut call2 = 0
+  let res2 = slack_auth_test_loop(
+    "retry-c",
+    "http://127.0.0.1",
+    "xoxb-r",
+    carried,
+    stop,
+    on_change,
+    fn(ev : SocketEvent) -> Bool { rec.on_socket_event(ev, fn() -> Unit {}) },
+    fn(_url : String, _hdrs : Array[(String, String)], _body : String, _timeout_ms : Int) -> Result[(Int, String, String), String] {
+      call2 = call2 + 1
+      if call2 == 1 {
+        Ok((200, "{\"ok\":false,\"error\":\"ratelimited\"}", ""))
+      } else {
+        Ok((200, "{\"ok\":true,\"team_id\":\"T1\",\"team\":\"Team\",\"user_id\":\"U1\",\"user\":\"bot\"}", ""))
+      }
+    },
+    fn() -> Int64 { 0L },
+    fn(ms : Int64) -> Unit { slept2.push(ms) },
+  )
+  debug_assert(slept2.length() == 1 && slept2[0] == 2000L, "carried backoff resumes at 2000ms")
+  match res2 {
+    Some((_, _, _, _, next_backoff)) => debug_assert(next_backoff == 4000L, "backoff doubles to 4000L")
+    None => panic("expected Some on second pass")
+  }
+}

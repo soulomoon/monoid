@@ -578,6 +578,8 @@ test("unmoved offline device (unadmitted): real two-Core PAKE E2E adopts new roo
     assert.equal(started.error, undefined, started.error?.message);
     assert.equal(started.ok?.started, true);
     assert.equal(held(c.rB.core.inner, "ws")?.head?.genesis, c.oldGenesis, "adoptNewRoot alone MUST NOT swap pin");
+    // (its try says which root it verifies: a page shows the code's steps as that verification only for this root)
+    assert.equal((await c.lockTopicB()).me?.pair?.adoptRoot, c.newGenesis, "the try names the root it verifies");
 
     // Wait for Device B to dial Device A and Device A to show its 6-digit PAKE code.
     let pairingA: any[] = [];

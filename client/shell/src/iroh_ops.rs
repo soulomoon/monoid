@@ -437,10 +437,16 @@ fn bytes_of(b: &'static [u8]) -> bytes::Bytes {
 }
 
 /// The DSCP (1 to 63) every iroh packet of this process is marked with from a bind on: a station's front's
-/// (`STILLFAIL_MESH_DSCP`; station/native/mesh/src/dscp.rs says why), never an app's, whose packets stay as they were.
+/// (`STILLFAIL_MESH_DSCP`; station/native/mesh/src/dscp.rs says why) or an app's (`meshDscp` pref).
+/// Omitting `dscp` leaves the current mark unchanged (secondary binds); passing `null` clears it back to `0`.
 /// One out of range, or on a system where packets cannot be marked, fails the bind: never silently unmarked.
 fn mark_with_dscp(dscp: Option<&Value>) -> Result<(), String> {
-    let Some(dscp) = dscp.filter(|v| !v.is_null()) else { return Ok(()) };
+    let Some(dscp) = dscp else { return Ok(()) };
+    if dscp.is_null() {
+        noq_udp::set_dscp(0);
+        iroh::set_relay_dscp(0);
+        return Ok(());
+    }
     let dscp = dscp.as_u64().and_then(|d| u8::try_from(d).ok()).filter(|d| (1..=63).contains(d)).ok_or_else(|| format!("the DSCP to mark the mesh's packets with must be 1 to 63, not {dscp}"))?;
     if !cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")) {
         return Err(format!("the mesh's packets cannot be marked with a DSCP ({dscp}) on this system"));
@@ -457,6 +463,12 @@ pub(crate) fn relay_config(url: &RelayUrl, entries: impl IntoIterator<Item = Rel
         Some(token) => config.with_auth_token(token),
         None => config,
     }
+}
+
+/// Milliseconds said in `a[key]`; none where it is not said (or null).
+fn ms_of(a: &Value, key: &str) -> Result<Option<u32>, String> {
+    let Some(ms) = a.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    ms.as_u64().and_then(|ms| u32::try_from(ms).ok()).map(Some).ok_or_else(|| format!("{key}: expected milliseconds, not {ms}"))
 }
 
 /// A relay token said in `a[key]`: a non-empty string, else none.
@@ -692,6 +704,8 @@ impl Inner {
         // (its mesh scopes' endpoints carry it too, handed on to their own keys)
         kept.mesh.set_relay_token(&key, relay_token.clone()).await;
         let congestion = a.get("congestion").and_then(Value::as_str).unwrap_or("bbr");
+        // Off unless said: every path keeps `transport`'s timing.
+        let backup_timing = mesh_transport::backup_timing::backup_timing(ms_of(a, "backupKeepAliveMs")?, ms_of(a, "backupIdleMs")?)?;
         // (made again for each try: a bind consumes it)
         let builder = || -> Result<iroh::endpoint::Builder, String> {
             let key = key.clone();
@@ -705,9 +719,14 @@ impl Inner {
                 .relay_mode(if relays.is_empty() { RelayMode::Disabled } else { RelayMode::Custom(relay_map.clone()) })
                 // Home on every relay at once, each path kept alive each second and given up after 3 s of silence: one
                 // connection to a station goes through every relay it is on, and on through another as one goes (the
-                // station's mesh addon: PATH_KEEP_ALIVE, PATH_IDLE).
+                // station's mesh addon: PATH_KEEP_ALIVE, PATH_IDLE). Every relay has its own home transport, so
+                // net_report's HTTPS `/ping` and captive-portal probes are redundant (matching `client/iroh-wasm`).
                 .home_on_every_relay()
+                .net_report_config(iroh::NetReportConfig::minimal())
                 .transport_config(transport(congestion)?);
+            if let Some((keep_alive, idle)) = backup_timing {
+                builder = builder.backup_path_timing(keep_alive, idle);
+            }
             if should_disable_portmapper(std::env::consts::OS) {
                 builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
             }
@@ -1038,10 +1057,23 @@ impl Inner {
             // where it is not but the endpoint is. The station's relays' watch asks it (station/src/mesh/relays.ts).
             "iroh.probeRelay" => {
                 let relay = relay_url(str_of(a, "url")?)?;
-                let Some((endpoint, kept, permit)) = self.endpoint_op(id_of(a)?)? else { return Err(ENDPOINT_CLOSED.into()) };
-                // (an endpoint of its own on the relay, given this endpoint's relay token handed on to it)
-                let token = kept.relay_token.lock().unwrap().clone();
-                let found = kept.guarded_with(permit, async move { Ok(keep::probe(&endpoint, &relay, token).await) }).await?;
+                let Some((endpoint, guard, permit)) = self.endpoint_op(id_of(a)?)? else { return Err(ENDPOINT_CLOSED.into()) };
+                // (an endpoint of its own on the relay, given this endpoint's relay entries and relay token handed on to it)
+                let kept = guard.clone();
+                let found = guard
+                    .guarded_with(permit, async move {
+                        let entries: Vec<RelayUrl> = kept
+                            .entries
+                            .lock()
+                            .await
+                            .iter()
+                            .filter(|(_, target)| target == &relay)
+                            .map(|(entry, _)| entry.clone())
+                            .collect();
+                        let token = kept.relay_token.lock().unwrap().clone();
+                        Ok(keep::probe(&endpoint, &relay, entries, token).await)
+                    })
+                    .await?;
                 let said = match found.stage() {
                     None => json!({ "ok": true }),
                     Some(stage) => json!({ "ok": false, "stage": stage }),
@@ -1128,13 +1160,32 @@ impl Inner {
                             }
                         }
                         drop(retired);
-                        // (each hold's keeper given the endpoint's relay token as it is then, handed on to it)
-                        let weak = Arc::downgrade(&kept);
-                        let token: keep::Token = Arc::new(move || weak.upgrade().and_then(|kept| kept.relay_token.lock().unwrap().clone()));
+                        // (each hold's keeper given the endpoint's relay entries and relay token as they are then)
+                        let weak_tok = Arc::downgrade(&kept);
+                        let token: keep::Token = Arc::new(move || weak_tok.upgrade().and_then(|kept| kept.relay_token.lock().unwrap().clone()));
+                        let weak_ent = Arc::downgrade(&kept);
+                        let entries: keep::Entries = Arc::new(move |relay| {
+                            let weak_ent = weak_ent.clone();
+                            let relay = relay.clone();
+                            Box::pin(async move {
+                                match weak_ent.upgrade() {
+                                    Some(kept) => kept
+                                        .entries
+                                        .lock()
+                                        .await
+                                        .iter()
+                                        .filter(|(_, target)| target == &relay)
+                                        .map(|(entry, _)| entry.clone())
+                                        .collect(),
+                                    None => Vec::new(),
+                                }
+                            })
+                        });
                         for relay in relays {
                             let endpoint = endpoint.clone();
+                            let entries = entries.clone();
                             let token = token.clone();
-                            keepers.entry(relay.to_string()).or_insert_with(|| tokio::spawn(keep::keep(endpoint, relay, token)));
+                            keepers.entry(relay.to_string()).or_insert_with(|| tokio::spawn(keep::keep(endpoint, relay, entries, token)));
                         }
                     }
                     // The controller of the connections made from now on.

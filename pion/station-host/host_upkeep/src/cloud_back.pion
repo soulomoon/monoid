@@ -1,0 +1,789 @@
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "locate"
+import "sql_db"
+import "station_common"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+// What a conversation's cloud archive holds brought back to the disk (station/src/replica/cloud-archive.ts `chats`,
+// `transcripts`, `bringBack`): the chat's rows put back in the store, the transcripts and the files sent in it back where
+// they were, each checked against the manifest the receipt names (its SHA-256 too). Either station may have sealed it and
+// let it go (`cloud_archive.pion`), so whatever reads a chat or a history held in the archive, or shows its conversation
+// again, asks this thread (`cloud_back_ask`), the one with the network.
+
+/// What is asked: the conversations of `threads` (their chats) and of `sessions` (their transcripts and files), or
+/// (`whole`) everything of the conversations of `sessions`.
+pub struct CloudBackAsk {
+  pub threads : Array[Int64]
+  pub sessions : Array[String]
+  pub whole : Bool
+  pub reply : Channel[Result[Unit, String]]
+}
+
+/// Direct attachment read ask (`GET /sessions/:key/files` fallback when evicted).
+struct CloudAttachmentAsk {
+  key : String
+  name : String
+  reply : Channel[Result[Option[String], String]]
+}
+
+/// What is asked of the archive's thread, pending upkeep kicks, active restores, and the thread's wake.
+let CLOUD_BACK_ASKS : Mutex[Array[CloudBackAsk]] = Mutex::new([])
+let CLOUD_ATT_ASKS : Mutex[Array[CloudAttachmentAsk]] = Mutex::new([])
+let CLOUD_ARCHIVE_KICKS : Mutex[Array[Int64]] = Mutex::new([])
+let CLOUD_RESTORING : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+let CLOUD_BACK_WAKE : Mutex[Array[Channel[Bool]]] = Mutex::new([])
+
+fn cloud_is_restoring(key : String) -> Bool {
+  let m = CLOUD_RESTORING.lock()
+  let v = m.contains(key)
+  CLOUD_RESTORING.unlock()
+  v
+}
+
+/// Asks the cloud archive thread to read an evicted attachment directly without writing to disk.
+pub fn cloud_attachment_ask(key : String, name : String, cancel : host_runtime::CancelToken) -> Result[Option[String], String] {
+  let reply : Channel[Result[Option[String], String]] = Channel::new(1)
+  let wakes = CLOUD_BACK_WAKE.lock()
+  let wake = if wakes.length() > 0 { Some(wakes[0]) } else { None }
+  let mut taken = false
+  match wake {
+    Some(_) => {
+      let asks = CLOUD_ATT_ASKS.lock()
+      if asks.length() < CLOUD_ASKS_MOST {
+        asks.push(CloudAttachmentAsk::{ key: key, name: name, reply: reply })
+        taken = true
+      }
+      CLOUD_ATT_ASKS.unlock()
+    }
+    None => ()
+  }
+  CLOUD_BACK_WAKE.unlock()
+  match wake {
+    Some(c) => if taken { let _ = c.send(true) } else { return Err("the cloud archive is busy: try again") }
+    None => return Err("this conversation is in its cloud archive, which this station does not read now")
+  }
+  while true {
+    if host_runtime::cancelled(cancel) { return Err("read cancelled") }
+    // timer: short poll slice to observe the asker's cancellation while the archive is read
+    match reply.recv_timeout(50L) {
+      Ok(Some(res)) => return res
+      Ok(None) => return Err("station stopping")
+      Err(_) => ()
+    }
+  }
+  Err("read cancelled")
+}
+
+/// Wakes the cloud archive thread for a bounded upkeep round without waiting on it (`cloud-archive.ts` `kick`).
+fn cloud_archive_kick(now : Int64) -> Unit {
+  let wakes = CLOUD_BACK_WAKE.lock()
+  let wake = if wakes.length() > 0 { Some(wakes[0]) } else { None }
+  match wake {
+    Some(_) => {
+      let kicks = CLOUD_ARCHIVE_KICKS.lock()
+      kicks.clear()
+      kicks.push(now)
+      CLOUD_ARCHIVE_KICKS.unlock()
+    }
+    None => ()
+  }
+  CLOUD_BACK_WAKE.unlock()
+  match wake {
+    Some(c) => { let _ = c.send(true) }
+    None => ()
+  }
+}
+
+/// Rows put back a batch at a time, as Node's `CLOUD_ROWS_PAGE`.
+let CLOUD_ROWS_PAGE : Int = 500
+/// What a manifest may be at most (`MANIFEST_MOST`).
+let CLOUD_MANIFEST_MOST : Int = 33554432
+/// A large object (a chat package, a file sent) read a range at a time: never one answer past the transport's bound or
+/// one request past its deadline, never the whole object held.
+let CLOUD_RANGE_BYTES : Int = 8388608
+/// A chat package's compressed piece decompressed at a time (its output well under `CLOUD_PUSH_MOST`).
+let CLOUD_CHAT_PIECE : Int = 16384
+/// Each zstd push's piece and output bound.
+let CLOUD_PIECE : Int = 1048576
+let CLOUD_PUSH_MOST : Int = 67108864
+/// The most asks waiting for the archive's thread.
+let CLOUD_ASKS_MOST : Int = 64
+
+/// Whether any of the conversations of `keys` is in its cloud archive (its sessions' or their threads' marks; a
+/// database before the columns: none).
+pub fn cloud_away(data : String, keys : Array[String]) -> Bool {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(_) => return false }
+  let list : Array[base_codec::Json] = []
+  for k in keys {
+    let a = sql_db::conversation_of(db, k).unwrap_or(k)
+    for m in conversation_members(db, a) { list.push(base_codec::json_str(m)) }
+  }
+  let ks = base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(list)))
+  let away = match db.first(
+    "SELECT 1 AS x FROM sessions WHERE key IN (SELECT value FROM json_each(?1)) AND cloud_evicted_at IS NOT NULL UNION ALL " +
+    "SELECT 1 AS x FROM thread_sessions ts INDEXED BY thread_sessions_session JOIN threads t ON t.id = ts.thread " +
+    "WHERE ts.session IN (SELECT value FROM json_each(?1)) AND t.cloud_evicted_at IS NOT NULL LIMIT 1",
+    [ks],
+  ) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  db.close()
+  away
+}
+
+/// Asks the cloud archive's thread for what `threads`' chats and `sessions`' transcripts need, and waits for it. Without
+/// that thread (a test, a rig), the read stays refused.
+pub fn cloud_back_ask(threads : Array[Int64], sessions : Array[String], whole : Bool, cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  let wakes = CLOUD_BACK_WAKE.lock()
+  let wake = if wakes.length() > 0 { Some(wakes[0]) } else { None }
+  let mut taken = false
+  match wake {
+    Some(_) => {
+      let asks = CLOUD_BACK_ASKS.lock()
+      if asks.length() < CLOUD_ASKS_MOST {
+        asks.push(CloudBackAsk::{ threads: threads, sessions: sessions, whole: whole, reply: reply })
+        taken = true
+      }
+      CLOUD_BACK_ASKS.unlock()
+    }
+    None => ()
+  }
+  CLOUD_BACK_WAKE.unlock()
+  match wake {
+    Some(c) => if taken { let _ = c.send(true) } else { return Err("the cloud archive is busy: try again") }
+    None => return Err("this conversation is in its cloud archive, which this station does not read now")
+  }
+  while true {
+    if host_runtime::cancelled(cancel) { return Err("read cancelled") }
+    // timer: short poll slice to observe the asker's cancellation while the archive is read
+    match reply.recv_timeout(50L) {
+      Ok(Some(res)) => return res
+      Ok(None) => return Err("station stopping")
+      Err(_) => ()
+    }
+  }
+  Err("read cancelled")
+}
+
+fn cloud_home_ws(w : World, data : String) -> Option[String] {
+  match read_json(w, data + "/mesh/cloud.json") {
+    Ok(j) => station_common::json_str_field(j, "workspace")
+    Err(_) => None
+  }
+}
+
+fn cloud_evicted_changes_json(threads : Array[Int64], sessions : Array[String]) -> String {
+  let rows : Array[base_codec::Json] = []
+  for tid in threads { rows.push(base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", sql_db::int64_to_json(tid))])) }
+  for k in sessions { rows.push(base_codec::json_obj([("type", base_codec::json_str("session")), ("key", base_codec::json_str(k))])) }
+  base_codec::json_stringify(base_codec::json_arr(rows))
+}
+
+fn ask_should_defer(
+  data : String,
+  threads : Array[Int64],
+  sessions : Array[String],
+  skip_anchor : String,
+  is_recovering : Bool,
+) -> Bool {
+  if skip_anchor == "" && !is_recovering { return false }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", 5000) {
+    Ok(d) => d
+    Err(_) => return skip_anchor != ""
+  }
+  let mut defer = false
+  let anchors : Array[String] = []
+  for t in threads {
+    match station_store::cloud_thread_anchor(db, t) {
+      Ok(Some(a)) => if !anchors.contains(a) { anchors.push(a) }
+      _ => ()
+    }
+  }
+  for k in sessions {
+    let a = sql_db::conversation_of(db, k).unwrap_or(k)
+    if !anchors.contains(a) { anchors.push(a) }
+  }
+  for a in anchors {
+    if skip_anchor != "" && a == skip_anchor { defer = true; break }
+    if is_recovering {
+      match station_store::cloud_receipts(db, a) {
+        Ok(rs) if rs.length() == 0 => { defer = true; break }
+        _ => ()
+      }
+    }
+  }
+  db.close()
+  defer
+}
+
+fn drain_cloud_asks(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  origin : String,
+  archive : CloudArchive,
+) -> Bool {
+  let skip_anchor = archive.active_anchor
+  let is_recovering = archive.recovering
+  let mut did = false
+  let asks = CLOUD_BACK_ASKS.lock()
+  let taken : Array[CloudBackAsk] = []
+  for ask in asks { taken.push(ask) }
+  asks.clear()
+  CLOUD_BACK_ASKS.unlock()
+  let deferred : Array[CloudBackAsk] = []
+  for ask in taken {
+    if ask_should_defer(data, ask.threads, ask.sessions, skip_anchor, is_recovering) {
+      deferred.push(ask)
+      continue
+    }
+    did = true
+    let _ = ask.reply.send(cloud_back_answer(w, stop, data, origin, ask, Some(archive)))
+  }
+  if deferred.length() > 0 {
+    let q = CLOUD_BACK_ASKS.lock()
+    for ask in deferred { q.push(ask) }
+    CLOUD_BACK_ASKS.unlock()
+  }
+  let aasks = CLOUD_ATT_ASKS.lock()
+  let ataken : Array[CloudAttachmentAsk] = []
+  for ask in aasks { ataken.push(ask) }
+  aasks.clear()
+  CLOUD_ATT_ASKS.unlock()
+  let adeferred : Array[CloudAttachmentAsk] = []
+  for ask in ataken {
+    if ask_should_defer(data, [], [ask.key], skip_anchor, is_recovering) {
+      adeferred.push(ask)
+      continue
+    }
+    did = true
+    let res = match sql_db::Db::attach(data + "/stillfail.db", 5000) {
+      Ok(db) => {
+        let r = match archive.attachment(db, ask.key, ask.name) {
+          Ok(Some(b)) => Ok(Some(b.to_string()))
+          Ok(None) => Ok(None)
+          Err(e) => Err(e)
+        }
+        db.close()
+        r
+      }
+      Err(e) => Err(e.message)
+    }
+    let _ = ask.reply.send(res)
+  }
+  if adeferred.length() > 0 {
+    let aq = CLOUD_ATT_ASKS.lock()
+    for ask in adeferred { aq.push(ask) }
+    CLOUD_ATT_ASKS.unlock()
+  }
+  did
+}
+
+/// The cloud archive's thread: answers `cloud_back_ask` / `cloud_attachment_ask` and runs kicked
+/// `CloudArchive::upkeep` rounds until `stop`, draining interactive asks between every upkeep step
+/// so reads, unarchive, and handover never wait behind a full upkeep round.
+pub fn run_cloud_back(
+  w : World,
+  data : String,
+  origin : String,
+  stop : host_runtime::CancelToken,
+  on_evicted : (String) -> Unit = fn(_ : String) -> Unit {},
+) -> Unit {
+  let wake : Channel[Bool] = Channel::new(CLOUD_ASKS_MOST)
+  let wakes = CLOUD_BACK_WAKE.lock()
+  wakes.clear()
+  wakes.push(wake)
+  CLOUD_BACK_WAKE.unlock()
+  let holder : Array[CloudArchive] = []
+  let archive = CloudArchive::new(CloudArchiveConfig::{
+    data: data,
+    origin: origin,
+    home: fn() -> Option[String] { cloud_home_ws(w, data) },
+    formerly: fn() -> Array[String] { formerly_of(data) },
+    backup: fn() -> station_replica::NormalizedBackupConfig {
+      station_replica::read_backup_config(read_json(w, data + "/config.json").unwrap_or(base_codec::json_null()))
+    },
+    now: fn() -> Int64 { clock_now_ms(w) },
+    send: fn(method : String, url : String, headers : Map[String, String], b : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+      s3_send(w, stop, method, url, headers, b)
+    },
+    pace: fn() -> Option[station_replica::S3Pace] {
+      let mbps = station_replica::read_backup_config(read_json(w, data + "/config.json").unwrap_or(base_codec::json_null())).upload_mbps
+      Some(s3_pace(Some(w), stop, upload_pace(), mbps, fn() -> Array[station_replica::RttSample] { upload_rtts() }))
+    },
+    config_held: fn(f : () -> Result[Bool, String]) -> Result[Bool, String] {
+      upkeep_config_lock()
+      let r = f()
+      upkeep_config_unlock()
+      r
+    },
+    // Serialized on this thread + tracks any active restore in CLOUD_RESTORING.
+    restoring: fn(k : String) -> Bool { cloud_is_restoring(k) },
+    profiles: fn() -> Array[(String, String)] { profile_homes_from_disk(data) },
+    locate_fn: fn(sources : Array[locate::Source], places : Array[String]) -> Result[Array[(String, String)], String] {
+      locate_sources_with_hints(data, profile_homes_from_disk(data), sources, places)
+    },
+    is_stopping: fn() -> Bool { host_runtime::cancelled(stop) },
+    yield_asks: fn() -> Unit {
+      if holder.length() > 0 && !host_runtime::cancelled(stop) {
+        let _ = drain_cloud_asks(w, stop, data, origin, holder[0])
+      }
+    },
+    on_evicted: fn(threads : Array[Int64], sessions : Array[String]) -> Unit {
+      on_evicted(cloud_evicted_changes_json(threads, sessions))
+    },
+    log_info: fn(msg : String) -> Unit { io_eprintln(w, msg) },
+    log_warn: fn(msg : String) -> Unit { io_eprintln(w, "WARN: " + msg) },
+    check_most: CLOUD_CHECK_MOST,
+    seal_most: CLOUD_SEAL_MOST,
+    evict_most: CLOUD_EVICT_MOST,
+  })
+  holder.push(archive)
+  while !host_runtime::cancelled(stop) {
+    if drain_cloud_asks(w, stop, data, origin, archive) { continue }
+    let kicks = CLOUD_ARCHIVE_KICKS.lock()
+    let kick_now = if kicks.length() > 0 { Some(kicks[0]) } else { None }
+    kicks.clear()
+    CLOUD_ARCHIVE_KICKS.unlock()
+    match kick_now {
+      Some(now) => {
+        match sql_db::Db::attach(data + "/stillfail.db", 5000) {
+          Ok(db) => {
+            match archive.upkeep(db, now) {
+              Ok(_) => ()
+              Err(e) => io_eprintln(w, "WARN: cloud-archive upkeep failed: " + e)
+            }
+            db.close()
+          }
+          Err(e) => io_eprintln(w, "WARN: cloud-archive upkeep db attach failed: " + e.message)
+        }
+        continue
+      }
+      None => ()
+    }
+    // timer: short slice to observe the station stopping between asks
+    match wake.recv_timeout(250L) {
+      Ok(None) => break
+      _ => ()
+    }
+  }
+  archive.stop()
+  let gone = CLOUD_BACK_WAKE.lock()
+  gone.clear()
+  CLOUD_BACK_WAKE.unlock()
+  let left = CLOUD_BACK_ASKS.lock()
+  for ask in left { let _ = ask.reply.send(Err("station stopping")) }
+  left.clear()
+  CLOUD_BACK_ASKS.unlock()
+  let aleft = CLOUD_ATT_ASKS.lock()
+  for ask in aleft { let _ = ask.reply.send(Err("station stopping")) }
+  aleft.clear()
+  CLOUD_ATT_ASKS.unlock()
+}
+
+fn cloud_back_answer(w : World, stop : host_runtime::CancelToken, data : String, origin : String, ask : CloudBackAsk, archive : Option[CloudArchive]) -> Result[Unit, String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", 5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let result = fn() -> Result[Unit, String] {
+    let chats : Array[String] = []
+    let others : Array[String] = []
+    for t in ask.threads {
+      match station_store::cloud_thread_anchor(db, t) {
+        Ok(Some(a)) => if !chats.contains(a) { chats.push(a) }
+        Ok(None) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+    for k in ask.sessions {
+      let a = match sql_db::conversation_of(db, k) { Ok(a) => a; Err(e) => return Err(e.message) }
+      if !others.contains(a) { others.push(a) }
+    }
+    match archive {
+      Some(arch) => {
+        for a in chats {
+          if (match station_store::cloud_receipts(db, a) { Ok(rs) => rs.length() == 0; Err(_) => false }) { let _ = arch.recover_receipts(db) }
+        }
+        for a in others {
+          if (match station_store::cloud_receipts(db, a) { Ok(rs) => rs.length() == 0; Err(_) => false }) { let _ = arch.recover_receipts(db) }
+        }
+      }
+      None => ()
+    }
+    let now = clock_now_ms(w)
+    let targets = station_replica::read_backup_config(read_json(w, data + "/config.json").unwrap_or(base_codec::json_null())).s3
+    let send = fn(method : String, url : String, headers : Map[String, String], b : Bytes) -> Result[station_replica::S3HttpResponse, String] { s3_send(w, stop, method, url, headers, b) }
+    for a in chats { cloud_bring_back(data, origin, db, targets, send, now, a, true, ask.whole)? }
+    for a in others { cloud_bring_back(data, origin, db, targets, send, now, a, ask.whole, true)? }
+    Ok(())
+  }()
+  db.close()
+  result
+}
+
+struct CloudSource {
+  client : station_replica::S3Client
+  key : Bytes
+  receipt : station_store::CloudEvictedReceipt
+  manifest : station_replica::CloudManifest
+  /// The station that sealed it (what its objects' frames are bound to).
+  origin : String
+}
+
+fn s3_error_text(e : station_replica::S3ErrorKind) -> String {
+  match e {
+    station_replica::S3ErrorKind::Offline => "the S3/R2 target is not reached"
+    station_replica::S3ErrorKind::Auth => "the S3/R2 target refused this station's credentials"
+    station_replica::S3ErrorKind::NotFound => "the cloud archive is not in the S3/R2 target"
+    station_replica::S3ErrorKind::HttpError(s, m) => "S3 " + s.to_string() + ": " + m
+    station_replica::S3ErrorKind::ProtocolError(m) => m
+  }
+}
+
+fn s3_get(client : station_replica::S3Client, key : String) -> Result[Bytes, String] {
+  match client.object_request("GET", key, Map::new(), Bytes::new(0)) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(s3_error_text(e))
+  }
+}
+
+fn s3_get_capped(client : station_replica::S3Client, key : String, max_bytes : Int) -> Result[Bytes, String] {
+  let b = s3_get(client, key)?
+  if b.length() > max_bytes { return Err("the cloud archive object exceeds its size bound") }
+  Ok(b)
+}
+
+fn unzstd_all(data : Bytes) -> Result[Bytes, String] {
+  let dec = zstd_dec_open()?
+  let parts : Array[Bytes] = []
+  let mut total = 0
+  let mut off = 0
+  let mut err = ""
+  while off < data.length() {
+    let step = if data.length() - off > CLOUD_PIECE { CLOUD_PIECE } else { data.length() - off }
+    match zstd_dec_push(dec, slice_bytes(data, off, step), CLOUD_PUSH_MOST) {
+      Ok((plain, _)) => {
+        parts.push(plain)
+        total = total + plain.length()
+      }
+      Err(e) => {
+        err = e
+        break
+      }
+    }
+    off = off + step
+  }
+  zstd_close(dec)
+  if err != "" { return Err(err) }
+  Ok(bytes_concat(parts, total))
+}
+
+/// Where conversation `anchor`'s archive is read from: the receipt of an archive it was let go to whose target is still
+/// configured here, and its manifest, checked.
+fn cloud_source(
+  origin : String,
+  db : sql_db::Db,
+  targets : Array[station_replica::NormalizedS3Target],
+  send : (String, String, Map[String, String], Bytes) -> Result[station_replica::S3HttpResponse, String],
+  now : Int64,
+  anchor : String,
+) -> Result[CloudSource, String] {
+  let receipts = match station_store::cloud_evicted_receipts(db, anchor) { Ok(r) => r; Err(e) => return Err(e.message) }
+  for r in receipts {
+    for t in targets {
+      if t.id != r.target_id { continue }
+      let client = station_replica::S3Client::new(t, fn() -> Int64 { now }, send)
+      let key = base_codec::hex_decode(t.encryption_key).unwrap_or(Bytes::new(0))
+      let enc = s3_get(client, r.manifest_key)?
+      if enc.length() > CLOUD_MANIFEST_MOST + 1048576 { return Err("the cloud archive's manifest is too large") }
+      // (the station that sealed it: one restored from a copy reads what the station it replaced sealed)
+      let sealer = if r.origin != "" { r.origin } else { origin }
+      let plain = station_replica::sfb1_open(key, station_replica::Sfb1Context::{ ws: r.ws, origin: sealer, logical_path: station_replica::cloud_manifest_logical(r.archive_id) }, enc)?
+      if crypto::sha256_hex(plain) != r.manifest_sha256 { return Err("the cloud archive's manifest is not the one sealed") }
+      let manifest = station_replica::parse_cloud_manifest(plain.to_string(), anchor, r.archive_id)?
+      return Ok(CloudSource::{ client: client, key: key, receipt: r, manifest: manifest, origin: sealer })
+    }
+  }
+  let named : Array[String] = []
+  for r in receipts { named.push(r.target_id) }
+  Err(
+    "this conversation is kept in its cloud archive on the S3/R2 target " + (if named.length() == 0 { "none" } else { named.join(", ") }) +
+    ", which is not configured on this station: add it again in the station's backup settings, with the same encryption key, to read it",
+  )
+}
+
+/// Conversation `anchor`'s chat (`chat`) and its transcripts and files (`files`) brought back, where they are in its
+/// cloud archive (read from `targets` by `send`); both, and it is wholly back.
+pub fn cloud_bring_back(
+  data : String,
+  origin : String,
+  db : sql_db::Db,
+  targets : Array[station_replica::NormalizedS3Target],
+  send : (String, String, Map[String, String], Bytes) -> Result[station_replica::S3HttpResponse, String],
+  now : Int64,
+  anchor : String,
+  chat : Bool,
+  files : Bool,
+  range_bytes~ : Int = CLOUD_RANGE_BYTES,
+) -> Result[Unit, String] {
+  let members = conversation_members(db, anchor)
+  let keys : Array[base_codec::Json] = []
+  for k in members { keys.push(base_codec::json_str(k)) }
+  let threads_of = match db.all(
+    "SELECT DISTINCT thread FROM thread_sessions INDEXED BY thread_sessions_session WHERE session IN (SELECT value FROM json_each(?1)) LIMIT 513",
+    [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(keys)))],
+  ) {
+    Ok(rows) => rows
+    Err(e) => return Err(e.message)
+  }
+  let all_threads : Array[Int64] = []
+  for r in threads_of {
+    match r.get("thread") {
+      Some(base_codec::Json::Num(n, _)) => all_threads.push(n.to_int64())
+      _ => ()
+    }
+  }
+  let evicted_threads = match station_store::cloud_evicted_threads(db, all_threads) { Ok(t) => t; Err(e) => return Err(e.message) }
+  let evicted_sessions = match station_store::cloud_evicted_sessions(db, members) { Ok(k) => k; Err(e) => return Err(e.message) }
+  // (nothing asked of it is away: its manifest is not read)
+  if !(chat && evicted_threads.length() > 0) && !(files && evicted_sessions.length() > 0) { return Ok(()) }
+  let m = CLOUD_RESTORING.lock()
+  for k in members { m.set(k, true) }
+  CLOUD_RESTORING.unlock()
+  let res = fn() -> Result[Unit, String] {
+    let src = cloud_source(origin, db, targets, send, now, anchor)?
+    if chat && evicted_threads.length() > 0 {
+      let ctx = station_replica::Sfb1Context::{ ws: src.receipt.ws, origin: src.origin, logical_path: station_replica::cloud_chat_logical(src.receipt.archive_id) }
+      // Read into a scratch file first, a range at a time through SFB1 and zstd, and checked against the manifest
+      // (cloud-archive.ts `#chatBack`): nothing goes into the store from a chat that is not the one sealed, and neither
+      // the package nor its rows are held whole.
+      let dir = data + "/replica"
+      let _ = station_sys::mkdir_p(dir)
+      let real_dir = match station_sys::realpath(dir) { Some(r) => r; None => return Err("cannot make " + dir) }
+      let name = "cloud-chat-back-" + station_sys::random_hex(6).unwrap_or("x") + ".jsonl"
+      let restored = fn() -> Result[Unit, String] {
+        cloud_chat_to(src, ctx, range_bytes, real_dir, name)?
+        let batch : Array[(String, base_codec::Json)] = []
+        let flush = fn() -> Result[Unit, String] {
+          if batch.length() == 0 { return Ok(()) }
+          match station_store::cloud_restore_rows(db, evicted_threads, batch) { Ok(_) => (); Err(e) => return Err(e.message) }
+          batch.clear()
+          Ok(())
+        }
+        cloud_lines_of(real_dir + "/" + name, fn(line : String) -> Result[Unit, String] {
+          if line == "" { return Ok(()) }
+          let row = match base_codec::json_parse(line) { Ok(j) => j; Err(e) => return Err("the cloud archive's chat is not JSON lines: " + e) }
+          let table = match base_codec::json_get(row, "t") { Some(base_codec::Json::Str(s)) => s; _ => return Ok(()) }
+          let r = match base_codec::json_get(row, "r") { Some(v) => v; None => return Ok(()) }
+          if !station_store::CLOUD_RESTORED_TABLES.contains(table) { return Ok(()) }
+          let wanted = if table == "turns" {
+            // (every turn of its sessions: one whose history came back first is out of the archive, its turns not yet)
+            match base_codec::json_get(r, "session_key") { Some(base_codec::Json::Str(k)) => members.contains(k); _ => false }
+          } else {
+            match base_codec::json_get(r, "thread") { Some(base_codec::Json::Num(n, _)) => evicted_threads.contains(n.to_int64()); _ => false }
+          }
+          if !wanted { return Ok(()) }
+          batch.push((table, r))
+          if batch.length() >= CLOUD_ROWS_PAGE { flush()? }
+          Ok(())
+        })?
+        flush()
+      }()
+      let _ = station_sys::unlink_under_nofollow(real_dir, name)
+      restored?
+      match station_store::cloud_chat_back(db, evicted_threads) { Ok(_) => (); Err(e) => return Err(e.message) }
+    }
+    if files && evicted_sessions.length() > 0 {
+      let real_data = match station_sys::realpath(data) { Some(r) => r; None => return Err("the station's data directory is not there") }
+      for t in src.manifest.transcripts {
+        if !evicted_sessions.contains(t.session) { continue }
+        cloud_file_back(src, real_data, t)?
+      }
+      for a in src.manifest.attachments {
+        if !evicted_sessions.contains(a.session) { continue }
+        let workspace = match db.first("SELECT workspace FROM sessions WHERE key = ?1", [base_codec::json_str(a.session)]) {
+          Ok(Some(r)) => match r.get("workspace") { Some(base_codec::Json::Str(s)) => s; _ => continue }
+          Ok(None) => continue
+          Err(e) => return Err(e.message)
+        }
+        let real_ws = match station_sys::realpath(workspace) { Some(p) => p; None => continue }
+        // (the files of a chat this station's own directory holds, never a person's own repository's)
+        if !real_ws.starts_with(real_data + "/") { continue }
+        let path = real_ws + "/uploads/" + a.name
+        if station_sys::lstat_raw(path) is Some(_) { continue }
+        let _ = station_sys::mkdir_p(real_ws + "/uploads")
+        cloud_blob_back(src, a, range_bytes, real_ws + "/uploads")?
+      }
+      match station_store::cloud_transcripts_back(db, evicted_sessions) { Ok(_) => (); Err(e) => return Err(e.message) }
+    }
+    // (wholly back once nothing of it is away any more, its chat and history read back apart)
+    let threads_left = match station_store::cloud_evicted_threads(db, all_threads) { Ok(t) => t.length(); Err(e) => return Err(e.message) }
+    let sessions_left = match station_store::cloud_evicted_sessions(db, members) { Ok(k) => k.length(); Err(e) => return Err(e.message) }
+    match station_store::cloud_touched(db, anchor, now, threads_left == 0 && sessions_left == 0) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+  }()
+  let m2 = CLOUD_RESTORING.lock()
+  for k in members { let _ = m2.remove(k) }
+  CLOUD_RESTORING.unlock()
+  res
+}
+
+/// Object `key` of `src` read a range at a time and opened as SFB1 bound to `ctx`, each plain piece given to `take`.
+fn cloud_ranges_opened(src : CloudSource, key : String, ctx : station_replica::Sfb1Context, range_bytes : Int, take : (Bytes) -> Result[Unit, String]) -> Result[Unit, String] {
+  let opener = station_replica::Sfb1StreamOpener::new(src.key, ctx)?
+  station_replica::s3_get_ranges(src.client, key, range_bytes, fn(enc : Bytes) -> Result[Unit, String] {
+    for plain in opener.push(enc)? { take(plain)? }
+    Ok(())
+  })?
+  opener.finish()
+}
+
+struct CloudOffset {
+  mut off : Int64
+}
+
+/// The chat package of `src` decompressed into `<dir>/<name>` as its ranges come, its SHA-256 checked to be the
+/// manifest's (else an error; the caller removes the file).
+fn cloud_chat_to(src : CloudSource, ctx : station_replica::Sfb1Context, range_bytes : Int, dir : String, name : String) -> Result[Unit, String] {
+  let out = match station_sys::create_excl_open_under_nofollow(dir, name) { Ok(h) => h; Err(rc) => return Err("cannot write " + dir + "/" + name + " (" + rc.to_string() + ")") }
+  let dec = match zstd_dec_open() {
+    Ok(d) => d
+    Err(e) => {
+      let _ = station_sys::file_rw_close(out)
+      return Err(e)
+    }
+  }
+  let whole = crypto::Sha256::new()
+  let at = CloudOffset::{ off: 0L }
+  let made = cloud_ranges_opened(src, src.manifest.chat_key, ctx, range_bytes, fn(comp : Bytes) -> Result[Unit, String] {
+    let mut off = 0
+    while off < comp.length() {
+      let step = if comp.length() - off > CLOUD_CHAT_PIECE { CLOUD_CHAT_PIECE } else { comp.length() - off }
+      let (plain, _) = zstd_dec_push(dec, slice_bytes(comp, off, step), CLOUD_PUSH_MOST)?
+      whole.update(plain)
+      match station_sys::file_pwrite(out, at.off, plain) { Ok(_) => (); Err(rc) => return Err("cannot write the chat (" + rc.to_string() + ")") }
+      at.off = at.off + plain.length().to_int64()
+      off = off + step
+    }
+    Ok(())
+  })
+  zstd_close(dec)
+  let closed = station_sys::file_rw_close(out)
+  made?
+  if !closed { return Err("cannot write the chat") }
+  if whole.finalize_hex() != src.manifest.chat_sha256 { return Err("the cloud archive's chat is not the one sealed") }
+  Ok(())
+}
+
+/// A file sent in the chat put back into `<dir>` (its `uploads/`) as its ranges come, written beside as a part, checked
+/// against its SHA-256 and only then put in place.
+fn cloud_blob_back(src : CloudSource, a : station_replica::CloudAttachment, range_bytes : Int, dir : String) -> Result[Unit, String] {
+  let part = ".part-cloud-" + station_sys::random_hex(4).unwrap_or("x") + "-" + a.name
+  let out = match station_sys::create_excl_open_under_nofollow(dir, part) { Ok(h) => h; Err(rc) => return Err("cannot write " + dir + "/" + a.name + " (" + rc.to_string() + ")") }
+  let whole = crypto::Sha256::new()
+  let at = CloudOffset::{ off: 0L }
+  let ctx = station_replica::Sfb1Context::{ ws: src.receipt.ws, origin: src.origin, logical_path: station_replica::cloud_blob_logical(a.sha256) }
+  let made = cloud_ranges_opened(src, a.key, ctx, range_bytes, fn(plain : Bytes) -> Result[Unit, String] {
+    whole.update(plain)
+    match station_sys::file_pwrite(out, at.off, plain) { Ok(_) => (); Err(rc) => return Err("cannot write " + dir + "/" + a.name + " (" + rc.to_string() + ")") }
+    at.off = at.off + plain.length().to_int64()
+    Ok(())
+  })
+  let closed = station_sys::file_rw_close(out)
+  let result = fn() -> Result[Unit, String] {
+    made?
+    if !closed { return Err("cannot write " + dir + "/" + a.name) }
+    if whole.finalize_hex() != a.sha256 { return Err("a file in the cloud archive is not the one sent") }
+    // (on the disk before it is named: a power cut never leaves an empty file taken for brought back)
+    if upkeep_sync((dir + "/" + part).as_cstr()) != 0 { return Err("cannot sync " + dir + "/" + a.name) }
+    if !station_sys::rename(dir + "/" + part, dir + "/" + a.name) { return Err("cannot put " + dir + "/" + a.name + " in place") }
+    Ok(())
+  }()
+  if result.is_err() { let _ = station_sys::unlink_under_nofollow(dir, part) }
+  result
+}
+
+/// Each line of file `path` given to `take`, read a megabyte at a time.
+fn cloud_lines_of(path : String, take : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  let f = match station_sys::file_open_ro(path) { Ok(x) => x; Err(rc) => return Err("cannot read " + path + " (" + rc.to_string() + ")") }
+  let result = fn() -> Result[Unit, String] {
+    let mut rest = Bytes::new(0)
+    let mut off = 0L
+    while true {
+      let piece = match f.pread(off, 1048576L) { Ok(p) => p; Err(rc) => return Err("cannot read " + path + " (" + rc.to_string() + ")") }
+      if piece.length() == 0 { break }
+      off = off + piece.length().to_int64()
+      let buf = if rest.length() == 0 { piece } else { bytes_concat([rest, piece], rest.length() + piece.length()) }
+      let mut start = 0
+      for i in 0..<buf.length() {
+        if (buf[i].to_int() & 255) == 10 {
+          take(slice_bytes(buf, start, i - start).to_string())?
+          start = i + 1
+        }
+      }
+      rest = slice_bytes(buf, start, buf.length() - start)
+    }
+    if rest.length() > 0 { take(rest.to_string())? }
+    Ok(())
+  }()
+  let _ = f.close()
+  result
+}
+
+/// A transcript put back where it was, piece by piece as the manifest names them, each checked; one there already
+/// (or its packed `.zst`, or the file it was packed from) is left as it is.
+fn cloud_file_back(src : CloudSource, real_data : String, t : station_replica::CloudTranscript) -> Result[Unit, String] {
+  let path = real_data + "/" + t.path
+  if station_sys::lstat_raw(path) is Some(_) { return Ok(()) }
+  if t.path.ends_with(".zst") && station_sys::lstat_raw(path.slice(0, path.length() - 4)) is Some(_) { return Ok(()) }
+  let names = path.split("/")
+  let parent : Array[String] = []
+  for i in 0..<(names.length() - 1) { parent.push(names[i]) }
+  let _ = station_sys::mkdir_p(parent.join("/"))
+  let part_rel = t.path + ".cloud.part"
+  let _ = station_sys::unlink_under_nofollow(real_data, part_rel)
+  let h = match station_sys::create_excl_open_under_nofollow(real_data, part_rel) {
+    Ok(h) => h
+    Err(rc) => return Err("cannot write " + path + " (" + rc.to_string() + ")")
+  }
+  let whole = crypto::Sha256::new()
+  let mut off = 0L
+  let mut err = ""
+  for c in t.chunks {
+    let ctx = station_replica::Sfb1Context::{ ws: src.receipt.ws, origin: src.origin, logical_path: station_replica::cloud_chunk_logical(c.sha256) }
+    let piece = match s3_get(src.client, c.key) {
+      Ok(enc) => match station_replica::sfb1_open(src.key, ctx, enc) {
+        Ok(comp) => match unzstd_all(comp) { Ok(p) => p; Err(e) => { err = e; break } }
+        Err(e) => { err = e; break }
+      }
+      Err(e) => { err = e; break }
+    }
+    if piece.length().to_int64() != c.raw_size || crypto::sha256_hex(piece) != c.sha256 {
+      err = "a transcript piece in the cloud archive is not the one sealed"
+      break
+    }
+    whole.update(piece)
+    match station_sys::file_pwrite(h, off, piece) { Ok(_) => (); Err(rc) => { err = "cannot write " + path + " (" + rc.to_string() + ")"; break } }
+    off = off + piece.length().to_int64()
+  }
+  let closed = station_sys::file_rw_close(h)
+  if err == "" && !closed { err = "cannot write " + path }
+  if err == "" && whole.finalize_hex() != t.sha256 { err = "a transcript in the cloud archive is not the one sealed" }
+  if err != "" {
+    let _ = station_sys::unlink_under_nofollow(real_data, part_rel)
+    return Err(err)
+  }
+  // (on the disk before it is named: a power cut never leaves an empty file taken for brought back)
+  if upkeep_sync((real_data + "/" + part_rel).as_cstr()) != 0 {
+    let _ = station_sys::unlink_under_nofollow(real_data, part_rel)
+    return Err("cannot sync " + path)
+  }
+  if !station_sys::rename(real_data + "/" + part_rel, path) { return Err("cannot put " + path + " in place") }
+  Ok(())
+}

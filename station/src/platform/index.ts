@@ -120,6 +120,9 @@ export type Platform = {
   /// `makeCommand` off the station's thread, each file written beside and renamed into place: a command that runs it
   /// meanwhile finds the one before or this one whole, never half of it. One already as it is to be is left alone.
   makeCommandSoon(path: string, script: string, noop?: boolean): Promise<string>;
+  /// Installs `stillfail-job` (the station's `stillfail-cli`, processes.ts `installJobCli`) into `binDir`: the path a
+  /// program is given for it, or null where the station has no `stillfail-cli` (a checkout that did not build it).
+  installJobCommand(binDir: string): string | null;
   /// An endpoint the secret-run ssh-agent listens on (`SSH_AUTH_SOCK`): a Unix socket in a fresh private temp
   /// directory on Unix (`cleanup` removes it), or a random Windows named pipe (`\\.\pipe\sf-ssh-…`, gone when closed).
   sshAgentEndpoint(): Promise<{ path: string; cleanup?: () => Promise<void> }>;
@@ -282,7 +285,8 @@ export type Platform = {
   /// where it is not read.
   inputIdleMs(): Promise<number | null>;
   /// Every process: its parent, group, program and memory in bytes (resident; its footprint on macOS when `exact`,
-  /// which takes longer to read but counts what is compressed or swapped out). None where it is not read (Windows).
+  /// which takes longer to read but counts what is compressed or swapped out; on Windows what each committed, read by
+  /// the runner, each process its own group). None when it cannot be read.
   processTable(exact: boolean): Promise<ProcessInfo[] | null>;
   /// The working directory of each of `pids` that says one.
   cwds(pids: number[]): Promise<Map<number, string>>;

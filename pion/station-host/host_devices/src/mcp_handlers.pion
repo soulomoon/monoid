@@ -55,19 +55,20 @@ fn parse_mcp_use_timeout(args : base_codec::Json) -> Result[(String, Int64), Str
   }
 }
 
-fn enrich_granted_phone_json(
-  store : DevicesStore,
-  rec : grant_proto::PhoneRequestRecord,
+fn enrich_granted_phone_json_from_shown(
+  shown : String,
   serial : String,
   adb_state : String,
   server_port : Int,
+  display_outcome : Option[PhoneDisplayOutcome] = None,
 ) -> String {
-  let shown = phone_request_shown_json(store, rec)
   match base_codec::json_parse(shown) {
     Ok(Obj(fs)) => {
       let next : Array[(String, base_codec::Json)] = []
       for p in fs {
-        if p.0 != "serial" && p.0 != "adb" && p.0 != "serverPort" && p.0 != "adbArgs" { next.push(p) }
+        if p.0 != "serial" && p.0 != "adb" && p.0 != "serverPort" && p.0 != "adbArgs" && p.0 != "display" && p.0 != "displayFailed" && p.0 != "reachedText" {
+          next.push(p)
+        }
       }
       next.push(("serial", base_codec::json_str(serial)))
       next.push(("adb", base_codec::json_str(adb_state)))
@@ -82,10 +83,43 @@ fn enrich_granted_phone_json(
       } else {
         next.push(("serverPort", base_codec::json_null()))
       }
+      match display_outcome {
+        Some(PhoneDisplayOutcome::Ready(d)) => {
+          next.push(("display", base_codec::json_obj([
+            ("id", base_codec::json_int(d.id)),
+            ("surface", base_codec::json_str(d.surface)),
+            ("width", base_codec::json_int(d.width)),
+            ("height", base_codec::json_int(d.height)),
+            ("density", base_codec::json_int(d.density)),
+          ])))
+        }
+        Some(PhoneDisplayOutcome::Failed(why)) => {
+          next.push(("displayFailed", base_codec::json_str(why)))
+        }
+        None => ()
+      }
+      let reached_phones : Array[ReachedPhone] = if serial != "" {
+        [ReachedPhone::{ serial: serial, adb: adb_state, device: "", message: "" }]
+      } else {
+        []
+      }
+      let reached_port : Option[Int] = if server_port > 0 { Some(server_port) } else { None }
+      next.push(("reachedText", base_codec::json_str(phone_use_reached(reached_phones, reached_port, None, display_outcome))))
       base_codec::json_stringify(base_codec::json_obj(next))
     }
     _ => shown
   }
+}
+
+fn enrich_granted_phone_json(
+  store : DevicesStore,
+  rec : grant_proto::PhoneRequestRecord,
+  serial : String,
+  adb_state : String,
+  server_port : Int,
+  display_outcome : Option[PhoneDisplayOutcome] = None,
+) -> String {
+  enrich_granted_phone_json_from_shown(phone_request_shown_json(store, rec), serial, adb_state, server_port, display_outcome=display_outcome)
 }
 
 fn handle_resolve_authorized_phone(
@@ -127,13 +161,130 @@ fn handle_resolve_authorized_phone(
   let _ = reply.send(Err("this chat holds no live grant for an online phone in workspace"))
 }
 
+fn handle_clear_grant_adb_server(
+  doors : Map[String, ActiveDoor],
+  grant_server_pids : Mutex[Map[String, Int]],
+  grant_servers : GrantServers,
+  phone_displays : PhoneDisplays,
+  gid : String,
+  cpid : Int,
+) -> Unit {
+  let spm = grant_server_pids.lock()
+  let pid_in_map = spm.get(gid) == Some(cpid)
+  if pid_in_map { let _ = spm.remove(gid) }
+  grant_server_pids.unlock()
+  let mut door_matched = false
+  match doors.get(gid) {
+    Some(d) if d.adb_server_pid == cpid => {
+      door_matched = true
+      match d.adb_door_token { Some(t) => host_runtime::cancel(t); None => () }
+      d.adb_door_token = None
+      d.adb_server_port = 0
+      d.adb_server_pid = 0
+    }
+    _ => ()
+  }
+  if door_matched || pid_in_map {
+    let _ = phone_displays.close(gid)
+    grant_servers.unregister_running(gid, cpid)
+  }
+}
+
+// Validates that grant `gid` is still live (Granted, non-expired, non-revoked, matching workspace)
+// and that the dedicated ADB server instance `(expected_port, expected_pid)` has NOT been replaced
+// while the off-actor display open was in flight.
+fn validate_display_open_still_current(
+  store : DevicesStore,
+  doors : Map[String, ActiveDoor],
+  gid : String,
+  workspace : String,
+  expected_port : Int,
+  expected_pid : Int,
+  now_ms : Int64,
+) -> Result[grant_proto::PhoneRequestRecord, String] {
+  let rec = match store.get_phone_request(gid) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err("phone grant ended while opening display")
+    Err(e) => return Err("grant check failed: " + e)
+  }
+  if !(rec.status is grant_proto::GrantStatus::Granted) {
+    return Err("phone grant is no longer granted")
+  }
+  if !is_phone_grant_live(rec, now_ms) {
+    return Err("phone grant expired while opening display")
+  }
+  if store.session_workspace(rec.session) != Ok(Some(workspace)) {
+    return Err("phone grant workspace mismatch")
+  }
+  match store.is_phone_grant_revoked(ascii_lower(rec.owner), rec.id, now_ms / 1000L) {
+    Ok(true) => return Err("phone grant revoked while opening display")
+    Err(e) => return Err("revoke check failed: " + e)
+    Ok(false) => ()
+  }
+  match doors.get(gid) {
+    Some(d) if !host_runtime::cancelled(d.token) && d.adb_server_port == expected_port && d.adb_server_pid == expected_pid => {
+      Ok(rec)
+    }
+    _ => Err("grant adb server changed while opening display")
+  }
+}
+
+fn handle_finish_display_open(
+  w : World,
+  s : Scope,
+  actor_token : host_runtime::CancelToken,
+  store : DevicesStore,
+  doors : Map[String, ActiveDoor],
+  phone_displays : PhoneDisplays,
+  gid : String,
+  workspace : String,
+  expected_port : Int,
+  expected_pid : Int,
+  res : Result[OpenedDisplayPayload, String],
+  serial : String,
+  adb_state : String,
+  now_ms : Int64,
+  reply : Channel[Result[String, String]],
+) -> Unit {
+  let waiters = match phone_displays.opening_waiters.get(gid) {
+    Some(ws) => {
+      let _ = phone_displays.opening_waiters.remove(gid)
+      ws
+    }
+    None => [reply]
+  }
+  let fresh_rec = match validate_display_open_still_current(store, doors, gid, workspace, expected_port, expected_pid, now_ms) {
+    Ok(r) => r
+    Err(why) => {
+      match res {
+        Ok(p) => cleanup_opened_payload_async(w, s, actor_token, p)
+        Err(_) => ()
+      }
+      for ch in waiters { let _ = ch.send(Err(why)) }
+      return
+    }
+  }
+  let outcome : PhoneDisplayOutcome = match res {
+    Ok(payload) => match phone_displays.install_opened(w, s, actor_token, payload) {
+      Ok(d) => PhoneDisplayOutcome::Ready(d)
+      Err(why) => PhoneDisplayOutcome::Failed(why)
+    }
+    Err(why) => PhoneDisplayOutcome::Failed(why)
+  }
+  let body = enrich_granted_phone_json(store, fresh_rec, serial, adb_state, expected_port, display_outcome=Some(outcome))
+  for ch in waiters { let _ = ch.send(Ok(body)) }
+}
+
 fn handle_ask_phone_grant_for_mcp(
   w : World,
   s : Scope,
   actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  actor_token : host_runtime::CancelToken,
   store : DevicesStore,
   doors : Map[String, ActiveDoor],
   grant_server_pids : Mutex[Map[String, Int]],
+  grant_servers : GrantServers,
+  phone_displays : PhoneDisplays,
   phones : Map[String, ActivePhone],
   event_subs : Array[DeviceEventsQueue],
   seq : Int64,
@@ -147,6 +298,11 @@ fn handle_ask_phone_grant_for_mcp(
 ) -> Unit {
   if workspace == "" {
     let _ = reply.send(Err("workspace is required"))
+    return
+  }
+  // (an external user through a plugin's connect is no member: never asked for a member's device)
+  if ascii_lower(requester.trim()).starts_with("plugin:") {
+    let _ = reply.send(Err("a chat begun outside the workspace through a plugin's connect uses no device"))
     return
   }
   let target = device.trim()
@@ -220,14 +376,16 @@ fn handle_ask_phone_grant_for_mcp(
                     adb_door_token: None,
                     token: dtok,
                     tunnel_tokens: [],
+                    internal_tokens: [],
                   }
                   doors.set(g.id, new_door)
                   let pk = own_str(ph.key)
+                  let pkg = own_str(ph.package_name)
                   let ws_s = own_str(workspace)
                   let sk = own_str(session)
                   let gid = own_str(g.id)
                   spawn(s, fn() -> Unit {
-                    run_reverse_grant_door_loop(w, lfd, pk, ws_s, sk, gid, "", actor_mailbox, dtok)
+                    run_reverse_grant_door_loop(w, lfd, pk, pkg, ws_s, sk, gid, "", actor_mailbox, dtok)
                   })
                   (p, 0, new_door)
                 }
@@ -238,11 +396,20 @@ fn handle_ask_phone_grant_for_mcp(
                 match find_adb_bin(w) {
                   Some(adb_bin) => {
                     match start_dedicated_grant_adb_server(w, s, adb_bin, g.id, workspace, serial, "", actor_mailbox, grant_server_pids, door_ref.token) {
-                      Some((sport, cpid, adb_tok)) => {
-                        door_ref.adb_server_port = sport
-                        door_ref.adb_server_pid = cpid
-                        door_ref.adb_door_token = Some(adb_tok)
-                        server_port = sport
+                      Some((sport, cpid, adb_tok, priv_dir)) => {
+                        match grant_servers.register_running(g.id, cpid, sport, Some(priv_dir)) {
+                          Ok(_) => {
+                            door_ref.adb_server_port = sport
+                            door_ref.adb_server_pid = cpid
+                            door_ref.adb_door_token = Some(adb_tok)
+                            server_port = sport
+                          }
+                          Err(reg_err) => {
+                            host_runtime::cancel(adb_tok)
+                            let _ = reply.send(Err("failed to record grant adb server: " + reg_err))
+                            return
+                          }
+                        }
                       }
                       None => ()
                     }
@@ -250,7 +417,62 @@ fn handle_ask_phone_grant_for_mcp(
                   None => ()
                 }
               }
-              let _ = reply.send(Ok(enrich_granted_phone_json(store, g, serial, ph.state.adb, server_port)))
+              if ph.state.adb == "connected" && server_port > 0 {
+                let chat_title = store.grant_chat_title(g).unwrap_or("")
+                match phone_displays.get_live(g.id, chat_title) {
+                  Some(existing_disp) => {
+                    let _ = reply.send(Ok(enrich_granted_phone_json(store, g, serial, ph.state.adb, server_port, display_outcome=Some(PhoneDisplayOutcome::Ready(existing_disp)))))
+                    return
+                  }
+                  None => {
+                    // Coalesce concurrent display opens for the same grant so only one scrcpy is launched.
+                    match phone_displays.opening_waiters.get(g.id) {
+                      Some(waiters) => {
+                        waiters.push(reply)
+                        return
+                      }
+                      None => phone_displays.opening_waiters.set(g.id, [reply])
+                    }
+                    // Run adb/scrcpy display setup OFF the serial DevicesActor thread so
+                    // `AdmitGrantDoorConn` on the grant door is processed concurrently (zero deadlock).
+                    let adb_bin_off = find_adb_bin(w).unwrap_or("")
+                    let jar_off = own_str(phone_displays.file_path)
+                    let gid_off = own_str(g.id)
+                    let ws_off = own_str(workspace)
+                    let owner_off = own_str(resolved_owner)
+                    let title_off = own_str(chat_title)
+                    let serial_off = own_str(serial)
+                    let adb_state_off = own_str(ph.state.adb)
+                    let sport_off = server_port
+                    let spid_off = door_ref.adb_server_pid
+                    spawn(s, fn() -> Unit {
+                      let res = open_display_off_actor(
+                        w,
+                        s,
+                        actor_token,
+                        adb_bin_off,
+                        jar_off,
+                        gid_off,
+                        ws_off,
+                        owner_off,
+                        title_off,
+                        sport_off,
+                        serial_off,
+                        at_ms,
+                      )
+                      if !actor_mailbox.send(DeviceCommand::FinishDisplayOpen(gid_off, ws_off, sport_off, spid_off, res, serial_off, adb_state_off, reply)) {
+                        match res {
+                          Ok(p) => cleanup_opened_payload(w, actor_token, p)
+                          Err(_) => ()
+                        }
+                        let _ = reply.send(Err("devices actor stopped"))
+                      }
+                    })
+                    return
+                  }
+                }
+              }
+              let _ = reply.send(Ok(enrich_granted_phone_json(store, g, serial, ph.state.adb, server_port, display_outcome=None)))
               return
             }
             Some(ph) => {
@@ -273,8 +495,13 @@ fn handle_ask_phone_grant_for_mcp(
   }
   // P1-1: Reuse existing pending request for `(session, resolved_owner)` instead of duplicating.
   match store.find_pending_phone_request(session, resolved_owner) {
+    // (one past its day let go here, and asked anew)
+    Ok(Some(due)) if expire_phone_if_due(store, due, at_ms, event_subs) => ()
     Ok(Some(existing_pending)) => {
-      let _ = reply.send(Ok(phone_request_shown_json(store, existing_pending)))
+      match store.can_reuse_pending_phone_request(existing_pending, false) {
+        Ok(_) => { let _ = reply.send(Ok(phone_request_shown_json(store, existing_pending))) }
+        Err(e) => { let _ = reply.send(Err(e)) }
+      }
       return
     }
     Err(e) => {
@@ -332,6 +559,7 @@ fn handle_ask_station_use_for_mcp(
   timeout_kind : String,
   timeout_secs : Int64,
   resolved : Option[(String, String, String, String)],
+  delegate : Option[DelegateTarget],
   reply : Channel[Result[String, String]],
 ) -> Unit {
   if workspace == "" || reason.trim() == "" {
@@ -358,9 +586,14 @@ fn handle_ask_station_use_for_mcp(
       let to = station_rig::Timeout::{ kind: tk, seconds: timeout_secs }
       let dev_id = match device { Some(d) if d != "" => Some(d); _ => None }
       let dev_t = match dev_id { Some(d) => Some(station_rig::DeviceTarget::{ id: d, name: d }); None => None }
+      let del_opt : Option[station_rig::DelegateAsk] = match delegate {
+        Some(d) => Some(station_rig::DelegateAsk::{ card_session: d.card_session, target_station: d.target_station, target_chat: d.target_chat, target_title: d.target_title, target_by: d.target_by })
+        None => None
+      }
+      let want_station = match delegate { Some(d) => d.target_station; None => None }
       // If a delivered Granted request exists locally, reconcile against live `rig.describe` so an
       // expired/ended grant on the rig never returns a dead grant instead of opening a fresh request.
-      let existing = rig_reqs.reqs.of(session, rid, dev_id)
+      let existing = rig_reqs.reqs.of(session, rid, dev_id, target_station=want_station)
       if existing.length() > 0 && (existing[0].status is station_rig::RequestStatus::Granted) && existing[0].delivered {
         let desc_rpc : Array[(String, base_codec::Json)] = [
           ("method", base_codec::json_str("rig.describe")),
@@ -373,7 +606,7 @@ fn handle_ask_station_use_for_mcp(
           Err(_) => ()
         }
       }
-      match rig_reqs.reqs.ask(session, target, workspace, reason.trim(), Some(to), dev_t) {
+      match rig_reqs.reqs.ask(session, target, workspace, reason.trim(), Some(to), dev_t, delegate=del_opt) {
         Ok(r) => {
           let _ = reply.send(Ok(base_codec::json_stringify(rig_req_host_json(r, rig_reqs.cards.get(r.id), store.station_id))))
         }

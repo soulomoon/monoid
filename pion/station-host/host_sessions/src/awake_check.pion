@@ -1,0 +1,185 @@
+// Awake work predicate (`station/src/ops/awake.ts` `working()`), split from `policy_awake.pion`
+// to keep both files under 800 lines.
+
+import "base_codec"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+let AWAKE_CHECK_EVERY_MS : Int64 = 20000L
+let AWAKE_LINGER_MS : Int64 = 60000L
+let AWAKE_JOB_SPAN_MS : Int64 = 7200000L
+
+let AWAKE_LAST_TURN_SQL : String = "SELECT s.key AS session_key, t.id, t.started_at, t.ended_at, t.outcome, t.detail, t.declared, t.wait_seconds FROM sessions s" +
+" LEFT JOIN turns t ON t.rowid = (SELECT rowid FROM turns INDEXED BY turns_by_session WHERE session_key = s.key ORDER BY started_at DESC, rowid DESC LIMIT 1)" +
+" WHERE s.key = ?1"
+
+/// Batch lookup of latest turn per session (`station/src/store/store.ts` `lastTurnsOf`):
+/// - Deduplicates input `keys` while preserving first-seen order;
+/// - Sessions present in `sessions` with at least one turn map to `Some(row)`;
+/// - Sessions present in `sessions` with no turns map to `None`;
+/// - Sessions absent from `sessions` are omitted from the returned map (even if orphan rows exist in `turns`).
+fn last_turns_of(
+  db : sql_db::Db,
+  keys : Array[String],
+) -> Result[Map[String, Option[Map[String, base_codec::Json]]], sql_db::SqlError] {
+  let out : Map[String, Option[Map[String, base_codec::Json]]] = Map::new()
+  let seen : Map[String, Bool] = Map::new()
+  for k in keys {
+    if seen.contains(k) { continue }
+    seen.set(k, true)
+    match db.first(AWAKE_LAST_TURN_SQL, [base_codec::json_str(k)])? {
+      Some(row) => {
+        if sql_db::is_json_null(sql_db::row_val(row, "id")) {
+          out.set(k, None)
+        } else {
+          out.set(k, Some(row))
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(out)
+}
+
+fn awake_any_running_db(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  match db.first("SELECT 1 FROM sessions INDEXED BY sessions_running WHERE running = 1 LIMIT 1", [])? {
+    Some(_) => Ok(true)
+    None => Ok(false)
+  }
+}
+
+fn awake_fallback_live_waiting(db : sql_db::Db, now_ms : Int64) -> Result[Bool, sql_db::SqlError] {
+  let rows = db.all(
+    "SELECT t.ended_at, t.wait_seconds FROM sessions s CROSS JOIN turns t ON t.rowid = (SELECT rowid FROM turns INDEXED BY turns_by_session WHERE session_key = s.key ORDER BY started_at DESC, rowid DESC LIMIT 1) WHERE s.archived_at IS NULL AND t.declared = 'waiting' AND t.ended_at IS NOT NULL",
+    [],
+  )?
+  for r in rows {
+    if station_store::awake_wait_row_active(
+      sql_db::row_val(r, "ended_at"),
+      sql_db::row_val(r, "wait_seconds"),
+      now_ms,
+      AWAKE_LINGER_MS,
+    ) {
+      return Ok(true)
+    }
+  }
+  Ok(false)
+}
+
+fn awake_job_turn_holds(
+  turn : Option[Map[String, base_codec::Json]],
+  fallback_started_at : Int64,
+  now_ms : Int64,
+) -> Bool {
+  match turn {
+    Some(row) => {
+      let declared_waiting = match sql_db::row_val(row, "declared") {
+        Str("waiting") => true
+        _ => false
+      }
+      let ended_v = sql_db::row_val(row, "ended_at")
+      if declared_waiting && !sql_db::is_json_null(ended_v) {
+        if station_store::awake_wait_row_active(ended_v, sql_db::row_val(row, "wait_seconds"), now_ms, AWAKE_LINGER_MS) {
+          return true
+        }
+      }
+      let since = if sql_db::is_json_null(sql_db::row_val(row, "started_at")) {
+        fallback_started_at
+      } else if sql_db::is_json_null(ended_v) {
+        now_ms
+      } else {
+        match ended_v {
+          Num(n, _) => n.to_int64()
+          _ => fallback_started_at
+        }
+      }
+      now_ms - since < AWAKE_JOB_SPAN_MS
+    }
+    None => now_ms - fallback_started_at < AWAKE_JOB_SPAN_MS
+  }
+}
+
+/// Core awake predicate aligned 1:1 with Node `station/src/ops/awake.ts` `working()`:
+/// 1. Any running turn (in-memory `active_count > 0` or `sessions_running` index) holds immediately.
+/// 2. Live waiting turns via `station_store::awake_wait` (`session_awake_deadlines` / `AWAKE_WAIT_STATUS_SQL`);
+///    an unexpired wait short-circuits before reading jobs.
+/// 3. Running jobs that are watched or port-less: batch-reads their sessions' latest turns via `last_turns_of`
+///    (missing sessions fall back to job `started_at`) and checks unexpired waits + 2-hour `AWAKE_JOB_SPAN_MS`.
+fn awake_needs_hold_on_db(
+  db : sql_db::Db,
+  active_count : Int,
+  get_jobs : () -> Array[station_jobs::JobRecord],
+  now_ms : Int64,
+) -> Result[Bool, sql_db::SqlError] {
+  if active_count > 0 { return Ok(true) }
+  if awake_any_running_db(db)? { return Ok(true) }
+  let waiting = station_store::awake_wait(db, now_ms, AWAKE_LINGER_MS)?
+  if waiting is Some(true) { return Ok(true) }
+  let active_jobs : Array[station_jobs::JobRecord] = []
+  for j in get_jobs() {
+    if (j.watch || j.port.is_none()) && station_jobs::job_state_is_up(j.state) {
+      active_jobs.push(j)
+    }
+  }
+  if waiting is None {
+    if awake_fallback_live_waiting(db, now_ms)? {
+      return Ok(true)
+    }
+  }
+  if active_jobs.length() == 0 { return Ok(false) }
+  let job_keys : Array[String] = []
+  for j in active_jobs { job_keys.push(j.session) }
+  let turns = last_turns_of(db, job_keys)?
+  for j in active_jobs {
+    let turn_opt = match turns.get(j.session) {
+      Some(t) => t
+      None => None
+    }
+    if awake_job_turn_holds(turn_opt, j.started_at, now_ms) {
+      return Ok(true)
+    }
+  }
+  Ok(false)
+}
+
+fn AwakeHolder::needs_hold_at_result(
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  now_ms : Int64,
+) -> Result[Bool, sql_db::SqlError] {
+  if owner.active.length() > 0 { return Ok(true) }
+  let db_path = owner.data + "/stillfail.db"
+  if station_sys::stat_raw(db_path).is_some() {
+    let db = sql_db::Db::attach(db_path, 50)?
+    let res = awake_needs_hold_on_db(db, owner.active.length(), fn() -> Array[station_jobs::JobRecord] { jobs.list() }, now_ms)
+    db.close()
+    return res
+  }
+  for j in jobs.list() {
+    if (j.watch || j.port.is_none()) && station_jobs::job_state_is_up(j.state) {
+      if now_ms - j.started_at < AWAKE_JOB_SPAN_MS {
+        return Ok(true)
+      }
+    }
+  }
+  Ok(false)
+}
+
+/// Production awake check predicate used by `AwakeHolder::sync`: reports SQL errors via `on_err`
+/// without swallowing them and fails closed (`false`) on error.
+fn awake_check_needs_hold(
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  now_ms : Int64,
+  on_err : (String) -> Unit,
+) -> Bool {
+  match AwakeHolder::needs_hold_at_result(jobs, owner, now_ms) {
+    Ok(v) => v
+    Err(e) => {
+      on_err(e.message)
+      false
+    }
+  }
+}

@@ -1,0 +1,528 @@
+import "base_codec"
+import "crypto"
+import "station_sys"
+
+// What the scheduler is told beyond what each station says of itself, and what it keeps of its own judgments:
+//
+// - The task CPU slots this station's queue holds and the tasks waiting there for them (`task_slots_held`), said in
+//   `describe.scheduling` (host_mesh `set_host_task_slots`) as the queue is read (jobs_ports.pion
+//   `remoteQueueJobs`), never on a timer.
+// - The tasks this station just placed that their station's own word does not count yet (`TaskHold`): each run held
+//   on its station `TASK_HOLD_MS` at most (the time a describe takes to come round), told to pion/sched as the row's
+//   `reservedCpuSlots` and `reservedMemGiB` less what the station's `busyCpuSlots` has grown by since (its word then
+//   counts them: never taken twice, never one let through: `sched_uncounted`, as for chats), so calls placed one after
+//   another do not all pick the one free slot. One task
+//   (session and key) is held once; a hold is let go of as its call fails or starts nothing yet (`syncing`), as it
+//   lands on this station (whose own queue says it at once), and as it is read past its time, by the decision's
+//   clock: no timer.
+// - What a policy in `shadow` would have done (`SchedShadow`): each placement it is judged for, counted, and the last
+//   `SHADOW_KEPT_MOST` it would have put elsewhere, by workspace and for the policy kept now alone (another epoch or
+//   hash starts the count again), said by GET /scheduling/policy as `shadowStats`.
+//   Station ids, a time and pion/sched's word alone: nothing of who asked or what they asked to run.
+// - Beside them the last `SHADOW_SAMPLES_MOST` placements judged, each as `stillfail-sched replay` reads a line
+//   (`sample`), said by GET /scheduling/replay-samples with the policy kept now: the world and the request with a
+//   person, an account, a request's key and a repository by a pseudonym alone (`pseudo`, SHA-256 under a salt of this
+//   process's: the same name the same pseudonym in every sample and the policy said with them, so a decision replays
+//   as it was made but for a weighted split's bucket), never an address or a profile id; a policy whose constraints
+//   read them says none (`sched_names_people`). One larger than `SHADOW_SAMPLE_BYTES_MOST` is not kept. Each is the
+//   world as decided, plugins' live signals on it (`sched_live_world`). Read by owners and admins alone.
+// - The chats POST /scheduling/place just put somewhere under a policy in force (`admit_now`) that their station's
+//   word does not count yet (`ChatHolds`, each workspace's under a lock of its own on `SchedShadow`, which the wait pool
+//   shares): each held `CHAT_HOLD_MS` at most on its station and on the account pion/sched gave it, if that has a cap
+//   (this station's, lent or its own, by id; another station's summary bucket by what tells it apart), told to
+//   pion/sched as the row's `inflightNewSessions` (on a station with a cap of sessions) and as sessions on that
+//   account up to its cap. What the word has grown by since a hold's own is taken off it and every hold as large
+//   (never counted twice, never one let through). A chat asked again by its key is held once and placed as if not held;
+//   one asked with no key each on its own. A placement reads the holds, is decided and holds its chat under its
+//   workspace's lock, so chats asked together never all take the last session; a hold is read past its time by the
+//   decision's clock: no timer.
+
+let TASK_HOLD_MS : Int64 = 15000L
+let TASK_HOLDS_MOST : Int = 256
+let SHADOW_KEPT_MOST : Int = 20
+let SHADOW_WORKSPACES_MOST : Int = 64
+let SHADOW_SAMPLES_MOST : Int = 20
+let SHADOW_SAMPLE_BYTES_MOST : Int = 32768
+let GIB : Double = 1073741824.0
+let CHAT_HOLD_MS : Int64 = 15000L
+let CHAT_HOLDS_MOST : Int = 256
+
+// Of the queue's line (jobs_ports.pion `remote_queue_jobs_json`'s rows): the task CPU slots what runs holds (a small
+// task none) and the tasks waiting for slots (neither a small one, which waits for no slot, nor one waiting for the
+// screen, which no slot would start).
+fn task_slots_held(rows : Array[base_codec::Json]) -> (Int,Int) {
+  let mut busy = 0
+  let mut queued = 0
+  for row in rows {
+    if prop(row,"small") is Bool(true) { continue }
+    // (none for a task that runs elsewhere, a sandbox's)
+    let cpus = match prop(row,"cpus") { Num(n,_) if n > 0.0 => n.to_int(); _ => 0 }
+    if prop(row,"queued") is Bool(true) {
+      if !(prop(row,"screen") is Bool(true)) && cpus > 0 { queued += 1 }
+    } else {
+      busy += cpus
+    }
+  }
+  (busy,queued)
+}
+
+pub struct TaskHold {
+  // The task's session and key.
+  id : String
+  station : String
+  cpus : Double
+  mem_gib : Double
+  // The slots its station said held as it was placed (`busyCpuSlots`, 0 for none said).
+  base_busy : Double
+  until_ms : Int64
+}
+
+// A task of `args` (session and key `id`) just placed on `station`, which said `base_busy` slots held then: held
+// there until `now_ms` + `TASK_HOLD_MS` by the slots it takes (a small one none) and the memory its ceiling asks
+// (`require.memoryMaxBytes`, in GiB), in place of any hold of the same task. Full, the oldest goes.
+fn SchedSync::hold_task(self : SchedSync, id : String, station : String, args : base_codec::Json, now_ms : Int64, base_busy : Double) -> Unit {
+  let require = prop(args,"require")
+  let cpus = if sched_task_small(args) { 0.0 } else { match prop(require,"cpus") { Num(n,_) => n; _ => 1.0 } }
+  let mem = match prop(require,"memoryMaxBytes") { Num(n,_) => n / GIB; _ => 0.0 }
+  self.release_task(id)
+  if station == "" || (cpus <= 0.0 && mem <= 0.0) { return }
+  let live : Array[TaskHold] = []
+  for h in self.holds { if h.until_ms > now_ms { live.push(h) } }
+  let kept : Array[TaskHold] = []
+  let from = if live.length() >= TASK_HOLDS_MOST { live.length() - TASK_HOLDS_MOST + 1 } else { 0 }
+  for i in from..<live.length() { kept.push(live[i]) }
+  kept.push(TaskHold::{id:id,station:station,cpus:cpus,mem_gib:mem,base_busy:base_busy,until_ms:now_ms + TASK_HOLD_MS})
+  self.holds = kept
+}
+
+// The task of session and key `id` holds nothing any more.
+fn SchedSync::release_task(self : SchedSync, id : String) -> Unit {
+  let kept : Array[TaskHold] = []
+  for h in self.holds { if h.id != id { kept.push(h) } }
+  self.holds = kept
+}
+
+// What the call that sent task `id` came to: a refusal, one that started nothing yet (`syncing`: it comes again) or
+// one that landed here (`local`: this station's own queue says it at once) holds nothing.
+fn SchedSync::task_answered(self : SchedSync, id : String, ok : Bool, syncing : Bool, local : Bool) -> Unit {
+  if !ok || syncing || local { self.release_task(id) }
+}
+
+// The stations' rows with what this station holds on each now (those past their time let go of): `reservedCpuSlots`
+// and `reservedMemGiB` beside what each says. For a small task (`small`), which takes no slot where it runs (admit
+// `pick`), the slots a station says (given, held, free or waited for) are no part of its row: a station that gives
+// none (`taskCpuSlots` 0) still runs it.
+fn SchedSync::held_rows(self : SchedSync, rows : Array[base_codec::Json], now_ms : Int64, small : Bool) -> Array[base_codec::Json] {
+  let live : Array[TaskHold] = []
+  for h in self.holds { if h.until_ms > now_ms { live.push(h) } }
+  self.holds = live
+  let out : Array[base_codec::Json] = []
+  for row in rows {
+    let fields : Array[(String,base_codec::Json)] = match row { Obj(given) => given.copy(); _ => { out.push(row); continue } }
+    let id = field(row,"id")
+    let mut cpus = 0.0
+    let mut mem = 0.0
+    let held : Array[(Double,Double)] = []
+    for h in live {
+      if h.station == id {
+        cpus = cpus + h.cpus
+        mem = mem + h.mem_gib
+        if h.cpus > 0.0 { held.push((h.base_busy,h.cpus)) }
+      }
+    }
+    // (what the station's word has counted since: taken off what is held, never below none; memory held no more
+    // once every slot it was held with is counted)
+    let said = match prop(prop(row,"scheduling"),"busyCpuSlots") { Num(n,_) => n; _ => 0.0 }
+    let held_cpus = sched_uncounted(held,said)
+    if cpus > 0.0 && held_cpus <= 0.0 { mem = 0.0 }
+    if small {
+      match prop(row,"scheduling") {
+        Obj(said) => {
+          let kept : Array[(String,base_codec::Json)] = []
+          for kv in said { if !["taskCpuSlots","busyCpuSlots","freeCpuSlots","queuedTasks"].contains(kv.0) { kept.push(kv) } }
+          base_codec::json_obj_set(fields,"scheduling",base_codec::json_obj(kept))
+        }
+        _ => ()
+      }
+    } else if held_cpus > 0.0 {
+      base_codec::json_obj_set(fields,"reservedCpuSlots",base_codec::json_num(held_cpus))
+    }
+    if mem > 0.0 { base_codec::json_obj_set(fields,"reservedMemGiB",base_codec::json_num(mem)) }
+    out.push(base_codec::json_obj(fields))
+  }
+  out
+}
+
+pub struct ShadowBook {
+  // The policy judged (`SchedPolicy::mark`): another starts the count again.
+  mut mark : String
+  mut evaluated : Int
+  mut diverged : Int
+  // The last ones it would have put elsewhere, oldest first, each as JSON text.
+  mut last : Array[String]
+  // The last placements judged, oldest first, each a replay line (`SchedShadow::sample`) with no policy.
+  mut samples : Array[String]
+}
+
+// Shared by the actor and the wait pool, whose placements record into it as they are decided (and hold their chats in
+// `chats`).
+pub struct SchedShadow {
+  books : Mutex[Map[String,ShadowBook]]
+  chats : Mutex[Map[String,Mutex[ChatHolds]]]
+  // What a sample's pseudonyms are made under (given, else drawn at random; none drawn: no sample is kept).
+  salt : String
+}
+
+fn SchedShadow::new(salt~ : String = "") -> SchedShadow {
+  let drawn = if salt != "" { salt } else { station_sys::random_hex(16).unwrap_or("") }
+  SchedShadow::{books:Mutex::new(Map::new()),chats:Mutex::new(Map::new()),salt:drawn}
+}
+
+// Workspace `ws`'s chats held, each workspace's under a lock of its own (past `SHADOW_WORKSPACES_MOST` of them, the
+// first kept goes).
+fn SchedShadow::chats_of(self : SchedShadow, ws : String) -> Mutex[ChatHolds] {
+  let all = self.chats.lock()
+  let found = match all.get(ws) {
+    Some(m) => m
+    None => {
+      if all.keys().length() >= SHADOW_WORKSPACES_MOST { let _ = all.remove(all.keys()[0]) }
+      let m = Mutex::new(ChatHolds::{holds:[],next_seq:0L})
+      all.set(ws,m)
+      m
+    }
+  }
+  self.chats.unlock()
+  found
+}
+
+pub struct ChatHold {
+  // The chat's `key` (`keyed`: the asker's, else a number of this station's own).
+  key : String
+  keyed : Bool
+  station : String
+  // The account it runs on with a cap (`acct:<id>`: one of the projection input's `accounts`; `sum:<station>:<what>`:
+  // a station's summary bucket by what tells it apart; "": none), and the sessions it and the station said then.
+  account : String
+  base_active : Int
+  base_account : Int
+  until_ms : Int64
+}
+
+pub struct ChatHolds {
+  mut holds : Array[ChatHold]
+  mut next_seq : Int64
+}
+
+fn chat_count(j : base_codec::Json) -> Int { match j { Num(n,_) if n > 0.0 => n.to_int(); _ => 0 } }
+
+// The sessions a station's row says it runs, as pion/sched reads them (`scheduling.activeSessions`, else its load's).
+fn chat_said_active(row : base_codec::Json) -> Int {
+  match prop(prop(row,"scheduling"),"activeSessions") { Num(_,_) => chat_count(prop(prop(row,"scheduling"),"activeSessions")); _ => chat_count(prop(prop(prop(row,"load"),"running"),"sessions")) }
+}
+
+// An account's health (`active`, `cap` its keys) or a summary bucket that takes holds: its sessions and cap where it
+// has a cap, its circuit is not open and its quota is not spent (a bucket: with a usable account).
+fn chat_capped(h : base_codec::Json, active : String, cap : String) -> Option[(Int,Int)] {
+  let most = chat_count(prop(h,cap))
+  let unusable = active == "activeSessions" && chat_count(prop(h,"usableCount")) <= 0
+  if most <= 0 || unusable || field(h,"circuit") == "open" || prop(h,"quotaExhausted") is Bool(true) { None } else { Some((chat_count(prop(h,active)),most)) }
+}
+
+// What tells a station's summary bucket apart: all it says but its counts.
+fn chat_bucket(station : String, b : base_codec::Json) -> String {
+  let kept : Array[(String,base_codec::Json)] = []
+  match b { Obj(f) => { for kv in f { if !["usableCount","maxConcurrent","activeSessions"].contains(kv.0) { kept.push(kv) } } }; _ => () }
+  "sum:" + station + ":" + base_codec::json_stringify(base_codec::json_obj(kept))
+}
+
+// Of what was held while its station or account said `held[i].0` (`held[i].1` of it each: a chat one session, a task
+// its slots), what the word now (`said`) cannot count yet: for each hold, it and those held over a word as large, less
+// what was said since its own, at the most (none below none). What grew on its own word before a hold (another's
+// work) is never taken for a hold made after it.
+fn sched_uncounted(held : Array[(Double,Double)], said : Double) -> Double {
+  let mut most = 0.0
+  for h in held {
+    let mut over = 0.0
+    for o in held { if o.0 >= h.0 { over = over + o.1 } }
+    let grown = if said > h.0 { said - h.0 } else { 0.0 }
+    if over - grown > most { most = over - grown }
+  }
+  most
+}
+
+// Whether a hold is the chat of `key` asked again, placed as if it were not held.
+fn ChatHold::asked(self : ChatHold, key : String) -> Bool { self.keyed && key != "" && self.key == key }
+
+// `h` (an account's health or a bucket) with the chats held on account `name` it does not count yet said on it, up to
+// its cap; None: nothing to say.
+fn ChatHolds::on_account(self : ChatHolds, h : base_codec::Json, name : String, key : String, active : String, cap : String) -> Option[base_codec::Json] {
+  let bases : Array[(Double,Double)] = []
+  for c in self.holds { if c.account == name && !c.asked(key) { bases.push((c.base_account.to_double(),1.0)) } }
+  let (now,most) = match chat_capped(h,active,cap) { Some(s) if bases.length() > 0 => s; _ => return None }
+  let more = sched_uncounted(bases,now.to_double()).to_int()
+  let add = if most - now < more { most - now } else { more }
+  let told : Array[(String,base_codec::Json)] = match h { Obj(f) if add > 0 => f.copy(); _ => return None }
+  base_codec::json_obj_set(told,active,base_codec::json_int(now + add))
+  Some(base_codec::json_obj(told))
+}
+
+// The projection's input `input` (`sched_live_input`'s, left as it is) with the chats held said on it, those past
+// `now_ms` let go of and chat `key`'s own left out.
+fn ChatHolds::held_input(self : ChatHolds, key : String, input : base_codec::Json, now_ms : Int64) -> base_codec::Json {
+  let live : Array[ChatHold] = []
+  for h in self.holds { if h.until_ms > now_ms { live.push(h) } }
+  self.holds = live
+  let fields : Array[(String,base_codec::Json)] = match input { Obj(f) => f.copy(); _ => return input }
+  let rows : Array[base_codec::Json] = []
+  for row in values(prop(input,"stations")) {
+    let id = field(row,"id")
+    let bases : Array[(Double,Double)] = []
+    for h in live { if h.station == id && !h.asked(key) { bases.push((h.base_active.to_double(),1.0)) } }
+    let said : Array[(String,base_codec::Json)] = match row { Obj(f) if bases.length() > 0 => f.copy(); _ => { rows.push(row); continue } }
+    // (as sessions in flight on a station with a cap of sessions alone: the only one that says them)
+    let more = if chat_count(prop(prop(row,"scheduling"),"maxSessions")) > 0 { sched_uncounted(bases,chat_said_active(row).to_double()).to_int() } else { 0 }
+    if more > 0 { base_codec::json_obj_set(said,"inflightNewSessions",base_codec::json_int(chat_count(prop(row,"inflightNewSessions")) + more)) }
+    match prop(row,"scheduling") {
+      Obj(f) if prop(prop(row,"scheduling"),"accountSummary") is Arr(_) => {
+        let buckets : Array[base_codec::Json] = []
+        for b in values(prop(prop(row,"scheduling"),"accountSummary")) { buckets.push(self.on_account(b,chat_bucket(id,b),key,"activeSessions","maxConcurrent").unwrap_or(b)) }
+        let sched = f.copy()
+        base_codec::json_obj_set(sched,"accountSummary",base_codec::json_arr(buckets))
+        base_codec::json_obj_set(said,"scheduling",base_codec::json_obj(sched))
+      }
+      _ => ()
+    }
+    rows.push(base_codec::json_obj(said))
+  }
+  base_codec::json_obj_set(fields,"stations",base_codec::json_arr(rows))
+  match prop(input,"accounts") {
+    Arr(given) => {
+      let accounts : Array[base_codec::Json] = []
+      for a in given {
+        let (health,told) = match (self.on_account(prop(a,"health"),"acct:" + field(a,"id"),key,"globalActiveSessions","maxConcurrentSessions"),a) {
+          (Some(h),Obj(f)) => (h,f.copy())
+          _ => { accounts.push(a); continue }
+        }
+        base_codec::json_obj_set(told,"health",health)
+        accounts.push(base_codec::json_obj(told))
+      }
+      base_codec::json_obj_set(fields,"accounts",base_codec::json_arr(accounts))
+    }
+    _ => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+// Chat `key` ("": one of its own) just placed on `station` with account `account` (pion/sched's `selected`), as
+// `input` (the projection's input before any hold) said they ran then: held until `now_ms` + `CHAT_HOLD_MS`, in place
+// of any hold of the same chat. Full, the oldest goes.
+fn ChatHolds::hold(self : ChatHolds, key : String, station : String, account : String, input : base_codec::Json, now_ms : Int64) -> Unit {
+  if station == "" { return }
+  if key == "" { self.next_seq += 1L }
+  let mut base = 0
+  let mut held = ""
+  let mut base_account = 0
+  for a in values(prop(input,"accounts")) {
+    match chat_capped(prop(a,"health"),"globalActiveSessions","maxConcurrentSessions") { Some((n,_)) if account != "" && field(a,"id") == account => { held = "acct:" + account; base_account = n }; _ => () }
+  }
+  for row in values(prop(input,"stations")) {
+    if field(row,"id") != station { continue }
+    base = chat_said_active(row)
+    let buckets = values(prop(prop(row,"scheduling"),"accountSummary"))
+    for k in 0..<buckets.length() {
+      match chat_capped(buckets[k],"activeSessions","maxConcurrent") { Some((n,_)) if held == "" && account == "summary:" + station + ":" + k.to_string() => { held = chat_bucket(station,buckets[k]); base_account = n }; _ => () }
+    }
+  }
+  let name = if key == "" { self.next_seq.to_string() } else { key }
+  let live : Array[ChatHold] = []
+  for h in self.holds { if h.until_ms > now_ms && !(h.keyed == (key != "") && h.key == name) { live.push(h) } }
+  let kept : Array[ChatHold] = []
+  let from = if live.length() >= CHAT_HOLDS_MOST { live.length() - CHAT_HOLDS_MOST + 1 } else { 0 }
+  for i in from..<live.length() { kept.push(live[i]) }
+  kept.push(ChatHold::{key:name,keyed:key != "",station:station,account:held,base_active:base,base_account:base_account,until_ms:now_ms + CHAT_HOLD_MS})
+  self.holds = kept
+}
+
+// One placement of `kind` ("chat" or "task") judged in workspace `ws` by its policy in shadow (`mark`): `actual` where it goes
+// (as it would with no policy), `shadow` where the policy would have put it ("": nowhere), `reason` pion/sched's word
+// for that; `judged` the world and the request it was judged over, kept as a sample.
+fn SchedShadow::record(self : SchedShadow, ws : String, mark : String, kind : String, at_ms : Int64, actual : String, shadow : String, reason : String, judged~ : Option[(base_codec::Json,base_codec::Json)] = None) -> Unit {
+  // (made before the lock: the others wait on it for nothing of this placement's)
+  let sample = match judged { Some((world,request)) => self.sample(world,request,at_ms,actual); None => "" }
+  let books = self.books.lock()
+  let book = match books.get(ws) {
+    Some(b) => b
+    None => {
+      if books.keys().length() >= SHADOW_WORKSPACES_MOST { books.clear() }
+      let b = ShadowBook::{mark:mark,evaluated:0,diverged:0,last:[],samples:[]}
+      books.set(ws,b)
+      b
+    }
+  }
+  if book.mark != mark { book.mark = mark; book.evaluated = 0; book.diverged = 0; book.last = []; book.samples = [] }
+  book.evaluated += 1
+  if sample != "" {
+    let from = if book.samples.length() >= SHADOW_SAMPLES_MOST { book.samples.length() - SHADOW_SAMPLES_MOST + 1 } else { 0 }
+    let kept : Array[String] = []
+    for i in from..<book.samples.length() { kept.push(book.samples[i]) }
+    kept.push(sample)
+    book.samples = kept
+  }
+  if actual != shadow {
+    book.diverged += 1
+    if book.last.length() >= SHADOW_KEPT_MOST {
+      let kept : Array[String] = []
+      for i in (book.last.length() - SHADOW_KEPT_MOST + 1)..<book.last.length() { kept.push(book.last[i]) }
+      book.last = kept
+    }
+    book.last.push(base_codec::json_stringify(base_codec::json_obj([
+      ("kind",base_codec::json_str(kind)),("atMs",base_codec::json_int64(at_ms)),("actualStation",base_codec::json_str(actual)),
+      ("shadowStation",base_codec::json_str(shadow)),("reason",base_codec::json_str(reason)),
+    ])))
+  }
+  self.books.unlock()
+}
+
+// `{evaluated, diverged, lastDivergences}` of workspace `ws` under the policy kept now (`mark`): none judged under it
+// (another, or none in shadow), all 0.
+fn SchedShadow::stats(self : SchedShadow, ws : String, mark : String) -> base_codec::Json {
+  let books = self.books.lock()
+  let (evaluated,diverged,last) = match books.get(ws) { Some(b) if b.mark == mark => (b.evaluated,b.diverged,b.last.copy()); _ => (0,0,[]) }
+  self.books.unlock()
+  let items : Array[base_codec::Json] = []
+  for t in last { match base_codec::json_parse(t) { Ok(v) => items.push(v); Err(_) => () } }
+  base_codec::json_obj([("evaluated",base_codec::json_int(evaluated)),("diverged",base_codec::json_int(diverged)),("lastDivergences",base_codec::json_arr(items))])
+}
+
+// The samples of workspace `ws` under the policy kept now (`mark`, `policy`), one replay line each with that policy
+// (`unnamed_policy`) first: "" for none judged under it, and for a policy one of whose constraints reads what a sample
+// says by pseudonym (`sched_names_people`): its literals would say a name the pseudonyms keep back.
+fn SchedShadow::replay_lines(self : SchedShadow, ws : String, mark : String, policy : base_codec::Json) -> String {
+  let books = self.books.lock()
+  let samples = match books.get(ws) { Some(b) if b.mark == mark => b.samples.copy(); _ => [] }
+  self.books.unlock()
+  if samples.length() == 0 || sched_names_people(policy) { return "" }
+  let head = "{\"policy\":" + base_codec::json_stringify(self.unnamed_policy(policy)) + ","
+  let out = StringBuilder::new()
+  for t in samples { out.write_string(head + t.slice(1,t.length()) + "\n") }
+  out.to_string()
+}
+
+// What a constraint may not read for its policy's samples to be said: a person, an account's or profile's id, the
+// request's key or the repository it would find cached (or `req`/`account` by index, which could be any of them).
+let SAMPLE_UNSAID : Array[String] = ["requester","profileId","currentAccountId","cacheRepo","req.key","req[","account.id","account["]
+
+// Whether a constraint of `policy` reads what a sample says by pseudonym alone (`SAMPLE_UNSAID`).
+fn sched_names_people(policy : base_codec::Json) -> Bool {
+  for r in values(prop(policy,"rules")) {
+    for t in values(prop(r,"tiers")) {
+      for c in values(prop(t,"constraints")) { match c { Str(e) => { for k in SAMPLE_UNSAID { if e.contains(k) { return true } } }; _ => () } }
+    }
+  }
+  false
+}
+
+// A person's or an account's name as a sample says it: the same name the same pseudonym in this process.
+fn SchedShadow::pseudo(self : SchedShadow, name : String) -> String {
+  "h-" + crypto::sha256_hex((self.salt + "\u{0}" + name).to_bytes()).slice(0,16)
+}
+
+// `j` with its string fields named in `keys` said by their pseudonyms.
+fn SchedShadow::renamed(self : SchedShadow, j : base_codec::Json, keys : Array[String]) -> base_codec::Json {
+  let fields : Array[(String,base_codec::Json)] = match j { Obj(f) => f.copy(); _ => return j }
+  for k in keys { match prop(j,k) { Str(s) if s != "" => base_codec::json_obj_set(fields,k,base_codec::json_str(self.pseudo(s))); _ => () } }
+  base_codec::json_obj(fields)
+}
+
+// Of `j`, the fields named in `keys` alone.
+fn sample_kept(j : base_codec::Json, keys : Array[String]) -> Array[(String,base_codec::Json)] {
+  let out : Array[(String,base_codec::Json)] = []
+  match j { Obj(f) => { for kv in f { if keys.contains(kv.0) { out.push(kv) } } }; _ => () }
+  out
+}
+
+// What of a request a sample says: the fields pion/sched reads of a chat or task (`sched_core::request_of`), `require`
+// and `prefer` too, the rest left out; who asked, its key, an account and a repository by pseudonym.
+fn SchedShadow::sample_request(self : SchedShadow, request : base_codec::Json) -> base_codec::Json {
+  let out = sample_kept(self.renamed(request,["requester","key","currentAccountId"]),["kind","key","source","connectId","presetId","project","channel","requester","runtime","model","taskClass","currentAccountId"])
+  match prop(request,"require") { Obj(_) => out.push(("require",base_codec::json_obj(sample_kept(prop(request,"require"),["os","arch","gpu","cpus","minMemGiB","minDiskGiB","labels","screen"])))); _ => () }
+  match prop(request,"prefer") { Obj(_) => out.push(("prefer",base_codec::json_obj(sample_kept(self.renamed(prop(request,"prefer"),["cacheRepo"]),["stickyStation","cacheRepo"])))); _ => () }
+  base_codec::json_obj(out)
+}
+
+// A placement judged, as a replay line with no policy (`{world, request, nowMs, actualTarget | actualAction}`): the
+// request as `sample_request` says it, every account but a station's summary bucket (whose id is made up of its
+// station's) and the repositories a station has cached by pseudonym, fair share's count by the requester's; "" where
+// it is larger than `SHADOW_SAMPLE_BYTES_MOST` or there is no salt. A weighted split hashes the key a request names
+// (`sched_core::request_split_key`), here a pseudonym: a sample replays a rule with no split as it was decided, and
+// one with a split by the same shares, not the bucket a name fell in.
+fn SchedShadow::sample(self : SchedShadow, world : base_codec::Json, request : base_codec::Json, at_ms : Int64, actual : String) -> String {
+  if self.salt == "" { return "" }
+  let fields : Array[(String,base_codec::Json)] = match world { Obj(f) => f.copy(); _ => return "" }
+  match prop(world,"accounts") {
+    Arr(given) => {
+      let accounts : Array[base_codec::Json] = []
+      for a in given { accounts.push(if prop(a,"summary") is Bool(true) { a } else { self.renamed(a,["id","profileId"]) }) }
+      base_codec::json_obj_set(fields,"accounts",base_codec::json_arr(accounts))
+    }
+    _ => ()
+  }
+  match prop(world,"targets") {
+    Arr(given) => {
+      let targets : Array[base_codec::Json] = []
+      for t in given {
+        let told : Array[(String,base_codec::Json)] = match (t,prop(t,"cacheRepos")) { (Obj(f),Arr(_)) => f.copy(); _ => { targets.push(t); continue } }
+        let repos : Array[base_codec::Json] = []
+        for r in values(prop(t,"cacheRepos")) { repos.push(match r { Str(x) => base_codec::json_str(self.pseudo(x)); _ => r }) }
+        base_codec::json_obj_set(told,"cacheRepos",base_codec::json_arr(repos))
+        targets.push(base_codec::json_obj(told))
+      }
+      base_codec::json_obj_set(fields,"targets",base_codec::json_arr(targets))
+    }
+    _ => ()
+  }
+  match prop(world,"fairShareUsage") {
+    Obj(usage) => {
+      let by : Array[(String,base_codec::Json)] = []
+      match prop(prop(world,"fairShareUsage"),"byRequester") { Obj(said) => { for kv in said { by.push((self.pseudo(kv.0),kv.1)) } }; _ => () }
+      let told = usage.copy()
+      base_codec::json_obj_set(told,"byRequester",base_codec::json_obj(by))
+      base_codec::json_obj_set(fields,"fairShareUsage",base_codec::json_obj(told))
+    }
+    _ => ()
+  }
+  let done = if actual != "" { ("actualTarget",base_codec::json_str(actual)) } else { ("actualAction",base_codec::json_str("reject")) }
+  let line = base_codec::json_stringify(base_codec::json_obj([
+    ("world",base_codec::json_obj(fields)),("request",self.sample_request(request)),("nowMs",base_codec::json_int64(at_ms)),done,
+  ]))
+  if line.to_bytes().length() > SHADOW_SAMPLE_BYTES_MOST { "" } else { line }
+}
+
+// The policy as its samples name people and accounts: `accountPolicies`' profile ids and a rule's `match.requester`
+// by their pseudonyms, so each reaches whom it reached.
+fn SchedShadow::unnamed_policy(self : SchedShadow, policy : base_codec::Json) -> base_codec::Json {
+  let fields : Array[(String,base_codec::Json)] = match policy { Obj(f) => f.copy(); _ => return policy }
+  let named : Array[base_codec::Json] = []
+  for a in values(prop(policy,"accountPolicies")) { named.push(self.renamed(a,["profileId"])) }
+  if prop(policy,"accountPolicies") is Arr(_) { base_codec::json_obj_set(fields,"accountPolicies",base_codec::json_arr(named)) }
+  let rules : Array[base_codec::Json] = []
+  for r in values(prop(policy,"rules")) {
+    let said = match prop(prop(r,"match"),"requester") {
+      Str(s) if s != "" => base_codec::json_str(self.pseudo(s))
+      Arr(xs) => { let out : Array[base_codec::Json] = []; for x in xs { out.push(match x { Str(s) if s != "" => base_codec::json_str(self.pseudo(s)); _ => x }) }; base_codec::json_arr(out) }
+      _ => { rules.push(r); continue }
+    }
+    let (rf,mf) = match (r,prop(r,"match")) { (Obj(a),Obj(b)) => (a.copy(),b.copy()); _ => { rules.push(r); continue } }
+    base_codec::json_obj_set(mf,"requester",said)
+    base_codec::json_obj_set(rf,"match",base_codec::json_obj(mf))
+    rules.push(base_codec::json_obj(rf))
+  }
+  if prop(policy,"rules") is Arr(_) { base_codec::json_obj_set(fields,"rules",base_codec::json_arr(rules)) }
+  base_codec::json_obj(fields)
+}
+
+// pion/sched's word for a placement as a shadow reason: its action, and why where it says (`reject:no_hardware`).
+fn sched_shadow_reason(decision : base_codec::Json) -> String {
+  let action = field(decision,"action")
+  match prop(decision,"why") { Str(w) if w != "" => action + ":" + w; _ => if action == "" { "refused" } else { action } }
+}

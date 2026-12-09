@@ -14,9 +14,16 @@ pub struct ConnectInboundEvent {
   pub message_ts : String
   pub author : String
   pub text : String
+  pub attachments : Option[String]
   pub is_mention : Bool
   pub bind_runtime : String
   pub bind_profile : String
+  pub explicit_runtime : String
+  pub explicit_model : String
+  pub ack : Option[Channel[Bool]]
+  pub files_json : String
+  pub quoted : String
+  pub from_bot : Bool
 }
 
 fn ws_read_once(handle : Int64, cancel_fd : Int, timeout_ms : Int) -> (Int, Bytes) {
@@ -58,53 +65,33 @@ fn sleep_cancellable(w : World, stop : host_runtime::CancelToken, ms : Int64) ->
   }
 }
 
-fn run_slack_worker(
-  w : World,
-  data : String,
-  cfg : LiveConnectConfig,
-  handle : ConnectsHandle,
-  inbound : Channel[ConnectInboundEvent],
-  on_change : Channel[Bool],
-  stop : host_runtime::CancelToken,
-) -> Unit {
+fn run_slack_worker(w : World, s : Scope, data : String, cfg : LiveConnectConfig, handle : ConnectsHandle, inbound : Channel[ConnectInboundEvent], on_change : Channel[Bool], stop : host_runtime::CancelToken) -> Unit {
   let base = slack_base_url(w)
   let mut backoff = 500L
   while !host_runtime::cancelled(stop) {
-    // 1. auth.test with botToken
-    let auth_res = http_request_cancel(
-      w,
+    // 1. auth.test with botToken (shares `backoff` with outer `apps.connections.open` / socket reconnect loop)
+    let (team_id, team_name, bot_uid, auth_user, next_backoff) = match slack_auth_test_loop(
+      cfg.id,
+      base,
+      cfg.slack_bot_token,
+      backoff,
       stop,
-      "POST",
-      base + "/auth.test",
-      [
-        ("Authorization", "Bearer " + cfg.slack_bot_token),
-        ("Content-Type", "application/x-www-form-urlencoded"),
-      ],
-      "",
-      15000,
-    )
-    if host_runtime::cancelled(stop) { break }
-    let (team_id, team_name, bot_uid, auth_user) = match auth_res {
-      Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
-        Ok(j) if j_bool(j, "ok", false) => (j_str(j, "team_id"), j_str(j, "team"), j_str(j, "user_id"), j_str(j, "user"))
-        _ => {
-          let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("auth.test failed"))
-          sleep_cancellable(w, stop, backoff)
-          backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
-          continue
-        }
-      }
-      _ => {
-        let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("auth.test unreachable"))
-        sleep_cancellable(w, stop, backoff)
-        backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
-        continue
-      }
+      on_change,
+      fn(ev : SocketEvent) -> Bool { handle.apply_socket_event(cfg.id, ev) },
+      fn(url : String, hdrs : Array[(String, String)], body : String, timeout_ms : Int) -> Result[(Int, String, String), String] {
+        http_request_head_cancel(w, stop, "POST", url, hdrs, body, timeout_ms)
+      },
+      fn() -> Int64 { clock_now_ms(w) },
+      fn(ms : Int64) -> Unit { sleep_cancellable(w, stop, ms) },
+    ) {
+      Some(ids) => ids
+      None => break
     }
+    backoff = next_backoff
     sync_slack_identity(w, stop, data, cfg.id, base, cfg.slack_bot_token, team_id, team_name, bot_uid, auth_user, on_change)
     if host_runtime::cancelled(stop) { break }
     // 2. apps.connections.open with appToken
-    let open_res = http_request_cancel(
+    let open_res = http_request_head_cancel(
       w,
       stop,
       "POST",
@@ -118,9 +105,12 @@ fn run_slack_worker(
     )
     if host_runtime::cancelled(stop) { break }
     let ws_url = match open_res {
-      Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
-        Ok(j) if j_bool(j, "ok", false) => j_str(j, "url")
-        _ => ""
+      Ok((st, body, head)) if st >= 200 && st < 300 => {
+        let _ = slack_record_http_date(cfg.id, head, clock_now_ms(w))
+        match base_codec::json_parse(body) {
+          Ok(j) if j_bool(j, "ok", false) => j_str(j, "url")
+          _ => ""
+        }
       }
       _ => ""
     }
@@ -138,105 +128,38 @@ fn run_slack_worker(
       continue
     }
     backoff = 500L
+    let bot_id = slack_bot_id_of(cfg.id)
     let cancel_fd = host_runtime::subscribe(stop)
-    while !host_runtime::cancelled(stop) {
-      let (op, data) = ws_read_once(ws, cancel_fd, 5000)
-      if op == -1 { continue }
-      if op < 0 || op == 8 { break }
-      if op != 1 { continue }
-      let text = data.to_string()
-      match base_codec::json_parse(text) {
-        Ok(msg) => {
-          let mtype = j_str(msg, "type")
-          if mtype == "hello" {
-            let _ = handle.apply_socket_event(cfg.id, SocketEvent::Opened(bot_uid))
-            let _ = on_change.send(true)
-          } else if mtype == "disconnect" {
-            break
-          } else if mtype == "interactive" {
-            // A card's button pressed (surface.ts): acknowledged at once (Slack waits 3 s), then handed on as the
-            // press it is (`slack-press`, its payload whole) for the sessions actor to take as the person's answer.
-            let eid = j_str(msg, "envelope_id")
-            if eid != "" {
-              let ack = base_codec::json_stringify(base_codec::json_obj([("envelope_id", base_codec::json_str(eid))]))
-              let _ = ws_write_bytes(ws, 1, ack.to_bytes())
-            }
-            let payload = base_codec::json_get(msg, "payload").unwrap_or(base_codec::json_null())
-            if j_str(payload, "type") == "block_actions" {
-              let ptid = j_str(base_codec::json_get(payload, "team").unwrap_or(base_codec::json_null()), "id")
-              let ev_item = ConnectInboundEvent::{
-                kind: "slack-press",
-                connect_id: cfg.id,
-                workspace: cfg.workspace,
-                surface: "slack:" + (if ptid != "" { ptid } else { team_id }),
-                channel: "",
-                thread_ts: "",
-                message_ts: "",
-                author: j_str(base_codec::json_get(payload, "user").unwrap_or(base_codec::json_null()), "id"),
-                text: base_codec::json_stringify(payload),
-                is_mention: true,
-                bind_runtime: cfg.bind_runtime,
-                bind_profile: cfg.bind_profile,
-              }
-              let _ = inbound.send(move ev_item)
-            }
-          } else if mtype == "events_api" {
-            let eid = j_str(msg, "envelope_id")
-            if eid != "" {
-              let ack = base_codec::json_stringify(base_codec::json_obj([("envelope_id", base_codec::json_str(eid))]))
-              let _ = ws_write_bytes(ws, 1, ack.to_bytes())
-            }
-            let payload = base_codec::json_get(msg, "payload").unwrap_or(base_codec::json_null())
-            let ev = base_codec::json_get(payload, "event").unwrap_or(base_codec::json_null())
-            let etype = j_str(ev, "type")
-            let subtype = j_str(ev, "subtype")
-            let ev_bot = j_str(ev, "bot_id")
-            let ev_user = j_str(ev, "user")
-            if (etype == "app_mention" || etype == "message") && subtype == "" && ev_bot == "" && ev_user != "" && ev_user != bot_uid {
-              let ch = j_str(ev, "channel")
-              let ts = j_str(ev, "ts")
-              let tts = j_str(ev, "thread_ts")
-              let root_ts = if tts != "" { tts } else { ts }
-              let ev_text = j_str(ev, "text")
-              let ev_team = j_str(payload, "team_id")
-              let tid = if ev_team != "" { ev_team } else { team_id }
-              let is_at = etype == "app_mention" || (bot_uid != "" && ev_text.contains("<@" + bot_uid + ">"))
-              let ev_item = ConnectInboundEvent::{
-                kind: "slack",
-                connect_id: cfg.id,
-                workspace: cfg.workspace,
-                surface: "slack:" + tid,
-                channel: ch,
-                thread_ts: root_ts,
-                message_ts: ts,
-                author: ev_user,
-                text: ev_text,
-                is_mention: is_at,
-                bind_runtime: cfg.bind_runtime,
-                bind_profile: cfg.bind_profile,
-              }
-              let _ = inbound.send(move ev_item)
-            } else if etype == "message" && subtype == "message_changed" {
-              // (a person's message changed on Slack: kept as its edit, never sent on to the agent; surface.ts)
-              let changed = base_codec::json_get(ev, "message").unwrap_or(base_codec::json_null())
-              let ts = j_str(changed, "ts")
-              if ts != "" && j_str(changed, "user") != bot_uid {
-                let tts = j_str(changed, "thread_ts")
-                let ev_team = j_str(payload, "team_id")
-                let edit = ConnectInboundEvent::{
-                  kind: "slack-edit", connect_id: cfg.id, workspace: cfg.workspace,
-                  surface: "slack:" + (if ev_team != "" { ev_team } else { team_id }), channel: j_str(ev, "channel"),
-                  thread_ts: if tts != "" { tts } else { ts }, message_ts: ts, author: j_str(changed, "user"), text: j_str(changed, "text"),
-                  is_mention: false, bind_runtime: cfg.bind_runtime, bind_profile: cfg.bind_profile,
-                }
-                let _ = inbound.send(move edit)
-              }
+    let writer = SlackWsWriter::new(ws)
+    let live = SlackSocketLiveness::new(clock_monotonic_us() / 1000L)
+    scope(w, fn(ws_scope : Scope) -> Unit {
+      let pool = SlackAsyncPool::start(w, ws_scope, stop, writer, base, data, cfg, team_id, bot_uid, bot_id, inbound)
+      while !host_runtime::cancelled(stop) {
+        let (op, frame) = slack_ws_read_live(writer, cancel_fd, stop, live)
+        if op != 1 { break }
+        let text = frame.to_string()
+        match base_codec::json_parse(text) {
+          Ok(msg) => {
+            let mtype = j_str(msg, "type")
+            if mtype == "hello" {
+              let _ = handle.apply_socket_event(cfg.id, SocketEvent::Opened(bot_uid))
+              slack_on_connect_opened(w, s, data, cfg.id, bot_uid, stop)
+              let _ = on_change.send(true)
+            } else if mtype == "disconnect" {
+              break
+            } else if mtype == "slash_commands" {
+              pool.submit_slash(text)
+            } else if mtype == "interactive" {
+              pool.submit_interactive(text)
+            } else if mtype == "events_api" {
+              pool.submit_event(msg, text)
             }
           }
+          Err(_) => ()
         }
-        Err(_) => ()
       }
-    }
+      pool.close()
+    })
     if cancel_fd >= 0 { host_runtime::unsubscribe(w, stop, cancel_fd) }
     hc_ws_close(ws)
     if !host_runtime::cancelled(stop) {
@@ -346,8 +269,7 @@ fn run_feishu_worker(
       match feishu_frame_decode(data) {
         Ok(frame) => {
           if frame.method == FEISHU_DATA {
-            let ack_bytes = feishu_frame_ack(frame)
-            let _ = ws_write_bytes(ws, 2, ack_bytes)
+            let mut ack_data : Option[String] = None
             if frame.payload.length() > 0 {
               match base_codec::json_parse(frame.payload.to_string()) {
                 Ok(env) => {
@@ -375,30 +297,22 @@ fn run_feishu_worker(
                           }, fallback)
                         } else { false }
                         let thread_ts = feishu_inbound_thread_ts(data_dir, cfg.id, parsed.chat_id, parsed.message_id, msg_thread_id, root_id, parsed.p2p, is_topic_group, cfg.feishu_threads, cfg.feishu_direct_threads, parsed.addressed, parsed.fresh)
-                        let tenant = j_str(hdr, "tenant_key")
-                        let surface = if tenant != "" { "feishu:" + tenant } else { "feishu" }
-                        let ev_item = ConnectInboundEvent::{
-                          kind: "feishu",
-                          connect_id: cfg.id,
-                          workspace: cfg.workspace,
-                          surface: surface,
-                          channel: parsed.chat_id,
-                          thread_ts: thread_ts,
-                          message_ts: parsed.message_id,
-                          author: if parsed.user != "" { parsed.user } else { "feishu-user" },
-                          text: parsed.text,
-                          is_mention: parsed.addressed,
-                          bind_runtime: cfg.bind_runtime,
-                          bind_profile: cfg.bind_profile,
+                        let ev_item = feishu_build_inbound_event(cfg, hdr, msg, parsed, thread_ts)
+                        match parsed.parent_id {
+                          Some(pid) if pid != "" => feishu_record_inbound_parent(cfg.id, parsed.message_id, pid)
+                          _ => ()
                         }
                         let _ = inbound.send(move ev_item)
                       }
                     }
+                  } else if j_str(hdr, "event_type") == "card.action.trigger" {
+                    ack_data = feishu_run_card_action(cfg, hdr, env, inbound)
                   }
                 }
                 Err(_) => ()
               }
             }
+            let _ = ws_write_bytes(ws, 2, feishu_frame_ack_data(frame, ack_data))
           }
         }
         Err(_) => ()
@@ -463,12 +377,30 @@ pub fn start_live_connects(
       let sup_hi = comma_host.unwrap_or(CommaHostInfo::default())
       spawn(s, fn() -> Unit {
         let mut seen_ver = sup_b.reconcile_ver.load()
+        let mut cfg_err_backoff = 100L
+        let mut cfg_err_logged = false
         scope(w, fn(inner : Scope) -> Unit {
           while !host_runtime::cancelled(stop) {
             let cur_ver = sup_b.reconcile_ver.load()
             if cur_ver != seen_ver {
+              let latest = match read_connects_config_path_strict(data) {
+                Ok(xs) => {
+                  cfg_err_backoff = 100L
+                  cfg_err_logged = false
+                  xs
+                }
+                Err(e) => {
+                  if !cfg_err_logged {
+                    io_eprintln(w, "comma supervisor: config.json unreadable; retrying: " + e)
+                    cfg_err_logged = true
+                  }
+                  // timer: backoff on persistent unreadable config.json
+                  sleep_cancellable(w, stop, cfg_err_backoff)
+                  cfg_err_backoff = if cfg_err_backoff * 2L <= 5000L { cfg_err_backoff * 2L } else { 5000L }
+                  continue
+                }
+              }
               seen_ver = cur_ver
-              let latest = read_connects_config(w, data)
               for c in latest {
                 if c.kind == "comma" && !c.enabled {
                   // P2-1: disabling a connect clears its 401/403 signature so re-enabling later can retry.
@@ -509,13 +441,31 @@ pub fn start_live_connects(
         // Start with seen_ver = -1 so initial connects are reconciled immediately on startup,
         // and track per-connect `(enabled, sig)` so unchanged connects keep their live state (P2-1).
         let mut seen_ver = -1
+        let mut cfg_err_backoff = 100L
+        let mut cfg_err_logged = false
         let seen_state : Map[String, String] = Map::new()
         scope(w, fn(inner : Scope) -> Unit {
           while !host_runtime::cancelled(stop) {
             let cur_ver = sup_gb.reconcile_ver.load()
             if cur_ver != seen_ver {
+              let latest = match read_connects_config_path_strict(data) {
+                Ok(xs) => {
+                  cfg_err_backoff = 100L
+                  cfg_err_logged = false
+                  xs
+                }
+                Err(e) => {
+                  if !cfg_err_logged {
+                    io_eprintln(w, "group supervisor: config.json unreadable; retrying: " + e)
+                    cfg_err_logged = true
+                  }
+                  // timer: backoff on persistent unreadable config.json
+                  sleep_cancellable(w, stop, cfg_err_backoff)
+                  cfg_err_backoff = if cfg_err_backoff * 2L <= 5000L { cfg_err_backoff * 2L } else { 5000L }
+                  continue
+                }
+              }
               seen_ver = cur_ver
-              let latest = read_connects_config(w, data)
               let present : Map[String, Bool] = Map::new()
               for c in latest {
                 if c.kind != "group" { continue }
@@ -578,17 +528,33 @@ pub fn start_live_connects(
   spawn(s, fn() -> Unit {
     let kept = move running
     let held = move paused
-    // (config.json read again: one gone from it stopped and no longer listed, one new started; those paused stay so)
+    // (config.json read again: one gone from it or whose identity/config changed stopped and restarted; those paused stay so)
     let reload = fn(wait_removed : Bool) -> Bool {
       let mut all_stopped = true
+      let parsed_cfgs = match read_connects_config_path_strict(data) {
+        Ok(xs) => xs
+        Err(e) => {
+          io_eprintln(w, "connects: config.json unreadable during reload; keeping running workers: " + e)
+          return false
+        }
+      }
       let now : Array[String] = []
-      for cfg in read_connects_config(w, data) { now.push(cfg.id) }
+      let fps : Map[String, String] = Map::new()
+      for cfg in parsed_cfgs {
+        now.push(cfg.id)
+        fps.set(cfg.id, connect_worker_fingerprint(data, cfg))
+      }
       for id in kept.keys() {
-        if !now.contains(id) {
+        let gone = !now.contains(id)
+        let changed = match (kept.get(id), fps.get(id)) {
+          (Some(wk), Some(cur_fp)) => !held.contains(id) && wk.fingerprint != cur_fp
+          _ => false
+        }
+        if gone || changed {
           match kept.get(id) {
             Some(wk) => {
               host_runtime::cancel(wk.stop)
-              if wait_removed {
+              if wait_removed || changed {
                 match wk.ended {
                   Some(ch) => match ch.recv_timeout(5000L) { Ok(Some(_)) => (); _ => { all_stopped = false } }
                   None => ()
@@ -598,12 +564,14 @@ pub fn start_live_connects(
             None => ()
           }
           let _ = kept.remove(id)
+          handle.unregister_channel(id)
         }
       }
       // (every one the registry lists that config.json no longer has let go, whether a worker ran it or not)
       for id in registered(handle) { if !now.contains(id) { handle.unregister_channel(id) } }
       // (Comma and Group connects are not among them: their supervisors alone start/reconcile them)
       run_connects(w, s, data, handle, inbound, on_change, kept, held, None)
+      slack_reconcile_upgrades(w, s, data, handle, stop)
       match group_bridge { Some(gb) => gb.reconcile_connects(); None => () }
       let _ = on_change.send(true)
       all_stopped
@@ -635,6 +603,7 @@ pub fn start_live_connects(
             }
             None => ()
           }
+          handle.unregister_channel(id)
           let _ = reload(false)
         }
         Some(Pause(ids, token)) => {
@@ -647,7 +616,7 @@ pub fn start_live_connects(
               Some(wk) => {
                 host_runtime::cancel(wk.stop)
                 match wk.ended { Some(ch) => match ch.recv_timeout(PAUSE_WAIT_MS) { Ok(Some(_)) => (); _ => all = false }; None => () }
-                kept.set(id, Worker::{stop:wk.stop,ended:None})
+                kept.set(id, Worker::{stop:wk.stop,ended:None,fingerprint:wk.fingerprint})
               }
               None => ()
             }
@@ -663,15 +632,31 @@ pub fn start_live_connects(
   })
 }
 
-// A connect's worker: what stops it and, one that runs, where its end is told.
+// A connect's worker: what stops it, where its end is told, and its config fingerprint for change detection.
 struct Worker {
   stop : host_runtime::CancelToken
   ended : Option[Channel[Bool]]
+  fingerprint : String
+}
+
+pub fn connect_worker_fingerprint(data : String, cfg : LiveConnectConfig) -> String {
+  let en = if cfg.enabled { "1" } else { "0" }
+  if cfg.kind == "weixin" {
+    let (in_scope, _) = comma_workspace_in_scope(data, cfg.workspace)
+    let sc = if in_scope { "1" } else { "0" }
+    "weixin|" + en + "|" + cfg.workspace + "|" + sc + "|" + cfg.weixin_bot_token + "|" + cfg.weixin_bot_id + "|" + cfg.weixin_user_id + "|" + cfg.weixin_binding_id + "|" + cfg.weixin_base_url + "|" + cfg.weixin_cdn_base_url + "|" + cfg.weixin_route_tag
+  } else if cfg.kind == "slack" {
+    "slack|" + en + "|" + cfg.workspace + "|" + cfg.slack_app_token + "|" + cfg.slack_bot_token
+  } else if cfg.kind == "feishu" {
+    "feishu|" + en + "|" + cfg.workspace + "|" + cfg.feishu_app_id + "|" + cfg.feishu_app_secret + "|" + cfg.feishu_domain
+  } else {
+    cfg.kind + "|" + en + "|" + cfg.workspace
+  }
 }
 
 // What tells the sessions actor a pause it asked for is done (`Pause`).
 fn drained_event(kind : String, token : String) -> ConnectInboundEvent {
-  ConnectInboundEvent::{kind:kind,connect_id:token,workspace:"",surface:"",channel:"",thread_ts:"",message_ts:"",author:"",text:"",is_mention:false,bind_runtime:"",bind_profile:""}
+  ConnectInboundEvent::{kind:kind,connect_id:token,workspace:"",surface:"",channel:"",thread_ts:"",message_ts:"",author:"",text:"",attachments:None,is_mention:false,bind_runtime:"",bind_profile:"",explicit_runtime: "", explicit_model: "", ack:None,files_json:"", quoted: "", from_bot: false }
 }
 
 // The connects the registry lists now, by id.
@@ -723,12 +708,15 @@ fn run_connects(
       "slack" => connects_proto::ConnectKind::Slack
       "feishu" => connects_proto::ConnectKind::Feishu
       "group" => connects_proto::ConnectKind::Group
+      "weixin" => connects_proto::ConnectKind::Weixin
       _ => connects_proto::ConnectKind::Comma
     }
     let tok = if cfg.kind == "slack" {
       cfg.slack_bot_token
     } else if cfg.kind == "comma" {
       cfg.comma_token
+    } else if cfg.kind == "weixin" {
+      cfg.weixin_bot_token
     } else {
       cfg.feishu_app_secret
     }
@@ -736,21 +724,32 @@ fn run_connects(
       slack_base_url(w)
     } else if cfg.kind == "comma" {
       cfg.comma_server
+    } else if cfg.kind == "weixin" {
+      if cfg.weixin_base_url != "" { cfg.weixin_base_url } else { station_connects::WEIXIN_DEFAULT_BASE_URL }
     } else {
       feishu_base_url(w, cfg.feishu_domain)
     }
     handle.register_channel(cfg.id, kind_enum, cfg.enabled, tok, base)
     let own = host_runtime::CancelToken::new()
+    let fp = connect_worker_fingerprint(data, cfg)
     let slack = cfg.enabled && cfg.kind == "slack" && cfg.slack_app_token != "" && cfg.slack_bot_token != ""
     let feishu = cfg.enabled && cfg.kind == "feishu" && cfg.feishu_app_id != "" && cfg.feishu_app_secret != ""
-    let ended : Option[Channel[Bool]] = if slack || feishu { Some(Channel::new(1)) } else { None }
-    running.set(cfg.id, Worker::{stop:own,ended:ended})
+    let (wx_in_scope, _) = if cfg.kind == "weixin" { comma_workspace_in_scope(data, cfg.workspace) } else { (false, "") }
+    let weixin = cfg.enabled && cfg.kind == "weixin" && cfg.weixin_bot_token != "" && cfg.weixin_bot_id != "" && wx_in_scope
+    let ended : Option[Channel[Bool]] = if slack || feishu || weixin { Some(Channel::new(1)) } else { None }
+    running.set(cfg.id, Worker::{stop:own,ended:ended,fingerprint:fp})
     match ended {
       Some(done) => {
         let h = handle.clone()
         let c = cfg
         spawn(s, fn() -> Unit {
-          if slack { run_slack_worker(w, data, move c, move h, inbound, on_change, own) } else { run_feishu_worker(w, data, move c, move h, inbound, on_change, own) }
+          if slack {
+            run_slack_worker(w, s, data, move c, move h, inbound, on_change, own)
+          } else if weixin {
+            run_weixin_worker(w, data, move c, move h, inbound, on_change, own)
+          } else {
+            run_feishu_worker(w, data, move c, move h, inbound, on_change, own)
+          }
           let _ = done.send(true)
         })
       }
@@ -783,4 +782,36 @@ struct CommaRun {
   bridge : Option[CommaBridge]
   host : Option[CommaHostInfo]
   stop : host_runtime::CancelToken
+}
+
+fn feishu_build_inbound_event(
+  cfg : LiveConnectConfig,
+  hdr : base_codec::Json,
+  msg : base_codec::Json,
+  parsed : station_connects::FeishuInbound,
+  thread_ts : String,
+) -> ConnectInboundEvent {
+  let tenant = j_str(hdr, "tenant_key")
+  let surface = if tenant != "" { "feishu:" + tenant } else { "feishu" }
+  ConnectInboundEvent::{
+    kind: "feishu",
+    connect_id: cfg.id,
+    workspace: cfg.workspace,
+    surface: surface,
+    channel: parsed.chat_id,
+    thread_ts: thread_ts,
+    message_ts: parsed.message_id,
+    author: if parsed.user != "" { parsed.user } else { "feishu-user" },
+    text: parsed.text,
+    attachments: None,
+    is_mention: parsed.addressed,
+    bind_runtime: cfg.bind_runtime,
+    bind_profile: cfg.bind_profile,
+    explicit_runtime: "",
+    explicit_model: "",
+    ack: None,
+    files_json: feishu_inbound_files_json(msg, parsed.message_id),
+    quoted: parsed.parent_id.unwrap_or(""),
+    from_bot: false,
+  }
 }

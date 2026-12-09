@@ -1,0 +1,796 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_mesh"
+import "host_native"
+import "host_shim"
+import "host_upkeep"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+// Live multi-thread & production CopiesHandle::start tests closing:
+// - station/test/replica-export-bounded.test.ts:84-93 (live Copies actor + 0 extra SQLite statements)
+// - station/test/replica-low-disk.test.ts:249-258 (live multi-peer Copies::level_all DISK_LOW failover)
+// - station/test/replica-stations.test.ts (live multi-station offline catch-up & keeper handover via Copies::level_all + take_back)
+// - station/test/replica-transcript.test.ts:859,899,1022 (live CopiesHandle::stop() ending hung/in-flight pass cleanly)
+// - station/test/replica-heap-bounded.test.ts:11-15,32-43 (12,000-message export -> whole fold -> restore under bounded RSS)
+
+let CL_HOME : String = "ws-live-home"
+let CL_ORIGIN : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+let CL_P1 : String = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+let CL_P2 : String = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+let CL_P3 : String = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+fn cl_jget(v : js_json::JValue, key : String) -> Option[js_json::JValue] {
+  match v {
+    js_json::JValue::Obj(entries) => {
+      let want = js_json::utf16_units(key)
+      for e in entries {
+        if e.0.length() == want.length() {
+          let mut eq = true
+          for i in 0..<want.length() { if e.0[i] != want[i] { eq = false; break } }
+          if eq { return Some(e.1) }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn cl_jstr(v : js_json::JValue, key : String) -> String {
+  match cl_jget(v, key) { Some(js_json::JValue::Str(u)) => js_json::text(u); _ => "" }
+}
+
+fn cl_jbool(v : js_json::JValue, key : String) -> Bool {
+  match cl_jget(v, key) { Some(js_json::JValue::Bool(b)) => b; _ => false }
+}
+
+fn cl_init_db(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic("init_schema: " + e.message) }
+  db
+}
+
+fn cl_insert_chat(db : sql_db::Db, data : String, key : String, msgs : Int) -> Int64 {
+  let ws_dir = data + "/sessions/" + key + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws_dir), "mkdir chat ws")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'chat','thread','claude','cc',?2,?1,1,1,NULL)",
+      [base_codec::json_str(key), base_codec::json_str(ws_dir)],
+    ).is_ok(),
+    "insert session",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(surface,channel,thread_ts,home,title,created_by,created_at) VALUES('chat','CHAT',?1,?2,?2,'p@x',1)",
+      [base_codec::json_str(key + ".ts"), base_codec::json_str(key)],
+    ).is_ok(),
+    "insert thread",
+  )
+  let tid = match db.first("SELECT last_insert_rowid() AS id", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => panic("bad tid") }
+    _ => panic("tid")
+  }
+  debug_assert(
+    db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'chat',1)", [sql_db::int64_to_json(tid), base_codec::json_str(key)]).is_ok(),
+    "join thread",
+  )
+  for i in 1..<(msgs + 1) {
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,ts,author_kind,author,kind,text,at) VALUES(?1,?2,?3,'person','p@x','message',?4,?2)",
+        [
+          sql_db::int64_to_json(tid),
+          sql_db::int64_to_json(i.to_int64()),
+          base_codec::json_str(key + "." + i.to_string()),
+          base_codec::json_str("msg " + key + " #" + i.to_string()),
+        ],
+      ).is_ok(),
+      "insert entry",
+    )
+  }
+  tid
+}
+
+fn cl_rosters_json(station : String, home : String, peers : Array[String]) -> base_codec::Json {
+  let st_arr : Array[base_codec::Json] = [base_codec::json_str(station)]
+  for p in peers { st_arr.push(base_codec::json_str(p)) }
+  base_codec::json_obj([
+    ("current", base_codec::json_bool(true)),
+    ("station", base_codec::json_str(station)),
+    ("home", base_codec::json_str(home)),
+    ("workspaces", base_codec::json_arr([
+      base_codec::json_obj([
+        ("workspace", base_codec::json_str(home)),
+        ("stations", base_codec::json_arr(st_arr)),
+      ]),
+    ])),
+  ])
+}
+
+fn cl_run_exporter_ok(exp : builders_replica::Exporter, ask : host_upkeep::ExportAsk) -> Bool {
+  let req = match js_json::parse(ask.line) { Ok(v) => v; Err(e) => { let _ = ask.reply.send(Err(e)); return false } }
+  let typ = cl_jstr(req, "type")
+  if typ == "places" {
+    exp.set_places(cl_jget(req, "places").unwrap_or(js_json::JValue::Null))
+    let _ = ask.reply.send(Ok("{\"ok\":true}"))
+    true
+  } else if typ == "pass" {
+    let told = cl_jget(req, "told").unwrap_or(js_json::JValue::Obj([]))
+    match exp.pass(told) {
+      Ok(res) => { let _ = ask.reply.send(Ok(js_json::stringify(res))); true }
+      Err(e) => { let _ = ask.reply.send(Err(e)); false }
+    }
+  } else if typ == "sources" {
+    let hashes : Array[String] = []
+    match cl_jget(req, "hashes") {
+      Some(js_json::JValue::Arr(xs)) => { for x in xs { match x { js_json::JValue::Str(u) => hashes.push(js_json::text(u)); _ => () } } }
+      _ => ()
+    }
+    match exp.sources(hashes) {
+      Ok(res) => { let _ = ask.reply.send(Ok(js_json::stringify(res))); true }
+      Err(e) => { let _ = ask.reply.send(Err(e)); false }
+    }
+  } else {
+    let _ = ask.reply.send(Ok("{\"ok\":true}"))
+    true
+  }
+}
+
+fn cl_run_exporter(exp : builders_replica::Exporter, ask : host_upkeep::ExportAsk) -> Unit {
+  let _ = cl_run_exporter_ok(exp, ask)
+}
+
+fn cl_is_pass(line : String) -> Bool {
+  match base_codec::json_parse(line) {
+    Ok(req) => match base_codec::json_get(req, "type") { Some(Str("pass")) => true; _ => false }
+    Err(_) => false
+  }
+}
+
+fn cl_pass_has_told(line : String, want_tid : Int64) -> Bool {
+  let req = match base_codec::json_parse(line) { Ok(v) => v; Err(_) => return false }
+  match base_codec::json_get(req, "type") {
+    Some(Str("pass")) => ()
+    _ => return false
+  }
+  let told = match base_codec::json_get(req, "told") { Some(v) => v; None => return false }
+  let mut has_session = false
+  match base_codec::json_get(told, "sessions") {
+    Some(Arr(xs)) => { for x in xs { match x { Str("chat:one") => has_session = true; _ => () } } }
+    _ => ()
+  }
+  let mut has_thread = false
+  match base_codec::json_get(told, "threads") {
+    Some(Arr(xs)) => { for x in xs { match x { Num(n, _) if n.to_int64() == want_tid => has_thread = true; _ => () } } }
+    _ => ()
+  }
+  let mut has_read = false
+  let mut has_pin = false
+  match base_codec::json_get(told, "marks") {
+    Some(Arr(ms)) => {
+      for m in ms {
+        let key = match base_codec::json_get(m, "key") { Some(k) => k; None => continue }
+        match base_codec::json_get(m, "table") {
+          Some(Str("reads")) => {
+            let v_ok = match base_codec::json_get(key, "viewer") { Some(Str("p@x")) => true; _ => false }
+            let t_ok = match base_codec::json_get(key, "thread") { Some(Num(n, _)) => n.to_int64() == want_tid; _ => false }
+            if v_ok && t_ok { has_read = true }
+          }
+          Some(Str("pins")) => {
+            let v_ok = match base_codec::json_get(key, "viewer") { Some(Str("p@x")) => true; _ => false }
+            let s_ok = match base_codec::json_get(key, "session") { Some(Str("chat:one")) => true; _ => false }
+            if v_ok && s_ok { has_pin = true }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  has_session && has_thread && has_read && has_pin
+}
+
+fn cl_stage_restore(src_gen_dir : String, dst_data : String, ws : String, origin : String, gen : String, head : station_replica::Head) -> Unit {
+  let restore = dst_data + "/restore"
+  let copy_gen = restore + "/copy/" + gen
+  let copy_log = copy_gen + "/log"
+  debug_assert(station_sys::mkdir_p(copy_log) && station_sys::mkdir_p(restore + "/copy/files"), "mkdir restore/copy/gen/log")
+  debug_assert(station_sys::write_file_atomic(copy_gen + "/head.json", station_replica::head_to_bytes(head)), "write restore head")
+  for b in head.batches {
+    let src_b = src_gen_dir + "/log/" + b
+    let dst_b = copy_log + "/" + b
+    let cloned = match station_sys::clone_file(src_b, dst_b, false) { Ok(_) => true; Err(_) => false }
+    if !cloned {
+      let bytes = match station_sys::read_file_strict(src_b) { Ok(v) => v; Err(_) => panic("read batch " + b) }
+      debug_assert(station_sys::write_file_atomic(dst_b, bytes), "write restore batch")
+    }
+  }
+  let ready = base_codec::json_obj([
+    ("origin", base_codec::json_str(origin)),
+    ("workspace", base_codec::json_str(ws)),
+    ("gen", base_codec::json_str(gen)),
+    ("home", base_codec::json_bool(true)),
+  ])
+  debug_assert(station_sys::write_file_atomic(restore + "/ready.json", base_codec::json_stringify(ready).to_bytes()), "write ready.json")
+}
+
+// 1. replica-export-bounded.test.ts:84-93: live CopiesHandle::start consuming store writes with 0 extra SQLite statements.
+fn test_export_bounded_live(w : World, root : String) -> Unit {
+  let mut without_calls = 0
+  let mut with_calls = 0
+  let mut told_exported = false
+  for wired in [false, true] {
+    let data = root + "/eb-" + (if wired { "on" } else { "off" })
+    debug_assert(station_sys::mkdir_p(data + "/replica"), "mkdir eb")
+    let db = cl_init_db(data + "/stillfail.db")
+    let plane = host_mesh::PlaneInbox::new()
+    let exports : Channel[host_upkeep::ExportAsk] = Channel::new(16)
+    let ready_ch : Channel[Bool] = Channel::new(1)
+    let told_done : Channel[Bool] = Channel::new(1)
+    let want_tid : AtomicInt = AtomicInt::new(0)
+    let mut calls = 0
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        while true {
+          match plane.input.recv() {
+            None => break
+            Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+              reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN, CL_HOME, []), None)))
+            }
+            Some(_) => ()
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let mut t_ms = 1000.0
+        let exp = match builders_replica::Exporter::new(
+          builders_core::ShellClient::new(), "/", data + "/stillfail.db", data + "/replica", data, CL_ORIGIN,
+          fn() -> Double { t_ms = t_ms + 1.0; t_ms },
+        ) { Ok(e) => e; Err(e) => panic("open exporter: " + e) }
+        let mut init_signaled = false
+        let mut told_signaled = false
+        while true {
+          match exports.recv() {
+            None => break
+            Some(ask) => {
+              let line = ask.line
+              let ok = cl_run_exporter_ok(exp, ask)
+              if wired && ok && cl_is_pass(line) {
+                if !init_signaled {
+                  init_signaled = true
+                  let _ = ready_ch.send(true)
+                } else if !told_signaled {
+                  let expected_tid = want_tid.load().to_int64()
+                  if expected_tid > 0L && cl_pass_has_told(line, expected_tid) {
+                    told_signaled = true
+                    let _ = told_done.send(true)
+                  }
+                }
+              }
+            }
+          }
+        }
+        exp.close()
+      })
+      let handle = host_upkeep::CopiesHandle::start(w, s, data, plane, exports)
+      if wired {
+        match ready_ch.recv_timeout(5000L) {
+          Ok(Some(true)) => ()
+          _ => panic("live Copies actor did not finish initial export pass")
+        }
+      }
+      db.set_query_observer(Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit { calls = calls + 1 }))
+      let tid = cl_insert_chat(db, data, "chat:one", 10)
+      want_tid.store(tid.to_int())
+      debug_assert(db.run("INSERT OR REPLACE INTO reads(viewer,thread,n,at) VALUES('p@x',?1,3,10)", [sql_db::int64_to_json(tid)]).is_ok(), "read")
+      debug_assert(db.run("INSERT OR REPLACE INTO pins(viewer,session,at) VALUES('p@x','chat:one',10)", []).is_ok(), "pin")
+      debug_assert(db.run("UPDATE threads SET title='Named' WHERE id=?1", [sql_db::int64_to_json(tid)]).is_ok(), "title")
+      debug_assert(db.run("INSERT INTO turns(id,session_key,kind,profile,person,thread,started_at) VALUES('turn-one','chat:one','message','cc','p@x',?1,10)", [sql_db::int64_to_json(tid)]).is_ok(), "turn start")
+      debug_assert(db.run("UPDATE turns SET outcome='completed',declared='all_done',ended_at=11 WHERE id='turn-one'", []).is_ok(), "turn end")
+      if wired {
+        handle.told("[{\"type\":\"session\",\"key\":\"chat:one\"},{\"type\":\"thread\",\"id\":" + tid.to_string() + "},{\"type\":\"read\",\"viewer\":\"p@x\",\"thread\":" + tid.to_string() + "},{\"type\":\"pins\",\"viewer\":\"p@x\",\"session\":\"chat:one\"}]")
+      }
+      db.set_query_observer(None)
+      if wired {
+        match told_done.recv_timeout(5000L) {
+          Ok(Some(true)) => told_exported = true
+          _ => ()
+        }
+      }
+      handle.stop()
+      exports.close()
+      plane.input.close()
+    })
+    db.close()
+    if wired { with_calls = calls } else { without_calls = calls }
+  }
+  debug_assert(without_calls > 0 && with_calls == without_calls, "identical SQLite statement count with live Copies actor")
+  debug_assert(told_exported, "live Copies actor consumed told() and exported chat:one + thread + reads + pins")
+}
+
+fn cl_serve_kept(root : String, ws : String, req_str : String, bytes : Option[Bytes], disk_low : Bool) -> Result[host_mesh::PeerAnswer, String] {
+  let req = match base_codec::json_parse(req_str) { Ok(v) => v; Err(_) => return Err("bad json") }
+  let method = match base_codec::json_get(req, "method") { Some(Str(s)) => s; _ => "" }
+  let origin = match base_codec::json_get(req, "origin") { Some(Str(s)) => s; _ => "" }
+  if method == "replica.hello" {
+    return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("formerly", base_codec::json_arr([])), ("acceptCopies", base_codec::json_bool(!disk_low))]), None))
+  }
+  if method == "replica.held" {
+    let held = host_upkeep::kept_held(root, ws, origin)
+    let gens : Array[base_codec::Json] = []
+    for g in held.gens {
+      let bs : Array[base_codec::Json] = []
+      for b in g.batches { bs.push(base_codec::json_str(b)) }
+      gens.push(base_codec::json_obj([
+        ("gen", base_codec::json_str(g.gen)),
+        ("head", match g.head { Some(h) => station_replica::head_to_json(h); None => base_codec::json_null() }),
+        ("batches", base_codec::json_arr(bs)),
+      ]))
+    }
+    let fs : Array[base_codec::Json] = []
+    for f in held.files { fs.push(base_codec::json_str(f)) }
+    let payload = base_codec::json_stringify(base_codec::json_obj([("gens", base_codec::json_arr(gens)), ("files", base_codec::json_arr(fs))])).to_bytes()
+    return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("size", base_codec::json_int(payload.length()))]), Some(payload)))
+  }
+  if method == "replica.put" {
+    if disk_low { return Err(host_upkeep::DISK_LOW_REFUSAL) }
+    let gen = match base_codec::json_get(req, "gen") { Some(Str(s)) => s; _ => "" }
+    let kind = match base_codec::json_get(req, "kind") { Some(Str(s)) => s; _ => "" }
+    let name = match base_codec::json_get(req, "name") { Some(Str(s)) => s; _ => "" }
+    let data = match bytes { Some(b) => b; None => "".to_bytes() }
+    match host_upkeep::kept_put(root, ws, origin, gen, kind, name, data) {
+      Ok(_) => return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None))
+      Err(e) => return Err(e)
+    }
+  }
+  if method == "replica.putFile" {
+    if disk_low { return Err(host_upkeep::DISK_LOW_REFUSAL) }
+    let hash = match base_codec::json_get(req, "hash") { Some(Str(s)) => s; _ => "" }
+    let data = match bytes { Some(b) => b; None => "".to_bytes() }
+    match host_upkeep::kept_put_file(root, ws, origin, hash, data) {
+      Ok(_) => return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None))
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None))
+}
+
+// 2. replica-low-disk.test.ts:249-258: live multi-peer Copies::level_all concurrent RPC failover on DISK_LOW_REFUSAL.
+fn test_low_disk_live_failover(w : World, root : String) -> Unit {
+  let data = root + "/ld-origin"
+  debug_assert(station_sys::mkdir_p(data + "/replica"), "mkdir ld")
+  let db = cl_init_db(data + "/stillfail.db")
+  let _ = cl_insert_chat(db, data, "chat:refusal-1", 2)
+
+  let chosen = station_replica::select_keeper_targets(CL_HOME, CL_ORIGIN, [CL_ORIGIN, CL_P1, CL_P2, CL_P3], "auto", [], Map::new(), Map::new())
+  let low_peer = chosen[0]
+  let mut backup_peer = ""
+  for p in [CL_P1, CL_P2, CL_P3] { if !chosen.contains(p) { backup_peer = p } }
+  debug_assert(backup_peer != "", "found stand-in backup peer")
+
+  let kd_p1 = root + "/ld-kept-p1"
+  let kd_p2 = root + "/ld-kept-p2"
+  let kd_p3 = root + "/ld-kept-p3"
+  debug_assert(station_sys::mkdir_p(kd_p1) && station_sys::mkdir_p(kd_p2) && station_sys::mkdir_p(kd_p3), "mkdir kept")
+  let backup_dir = if backup_peer == CL_P1 { kd_p1 } else if backup_peer == CL_P2 { kd_p2 } else { kd_p3 }
+
+  let low_put_refusals : AtomicInt = AtomicInt::new(0)
+  let hello_seen : AtomicInt = AtomicInt::new(0)
+  let disk_low_armed : AtomicInt = AtomicInt::new(0)
+  let plane = host_mesh::PlaneInbox::new()
+  let exports : Channel[host_upkeep::ExportAsk] = Channel::new(16)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        match plane.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN, CL_HOME, [CL_P1, CL_P2, CL_P3]), None)))
+          }
+          Some(host_mesh::PlaneMessage::Ask(ws, peer, req_str, raw_opt, _, reply)) => {
+            let is_low = peer == low_peer && disk_low_armed.load() != 0
+            let is_hello = req_str.contains("\"replica.hello\"")
+            if peer == low_peer && is_hello { let _ = hello_seen.fetch_add(1) }
+            let is_put = req_str.contains("\"replica.put\"")
+            if is_low && is_put { let _ = low_put_refusals.fetch_add(1) }
+            let kd = if peer == CL_P1 { kd_p1 } else if peer == CL_P2 { kd_p2 } else { kd_p3 }
+            let bytes = match raw_opt { Some(str_b) => Some(str_b.to_bytes()); None => None }
+            reply.tell(cl_serve_kept(kd, ws.unwrap_or(CL_HOME), req_str, bytes, is_low))
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let mut t_ms = 2000.0
+      let exp = match builders_replica::Exporter::new(
+        builders_core::ShellClient::new(), "/", data + "/stillfail.db", data + "/replica", data, CL_ORIGIN,
+        fn() -> Double { t_ms = t_ms + 1.0; t_ms },
+      ) { Ok(e) => e; Err(e) => panic("open exporter: " + e) }
+      while true {
+        match exports.recv() {
+          None => break
+          Some(ask) => cl_run_exporter(exp, ask)
+        }
+      }
+      exp.close()
+    })
+    let fake_clock = AtomicInt::new(1000)
+    let handle = host_upkeep::CopiesHandle::start(w, s, data, plane, exports, clock_ms=Some(fake_clock))
+    // Phase 1: wait for initial hello (acceptCopies=true) and initial leveling to both primary keepers to settle.
+    let low_dir = if low_peer == CL_P1 { kd_p1 } else if low_peer == CL_P2 { kd_p2 } else { kd_p3 }
+    let other_primary = chosen[1]
+    let other_dir = if other_primary == CL_P1 { kd_p1 } else if other_primary == CL_P2 { kd_p2 } else { kd_p3 }
+    let d0 = clock_monotonic_us() + 6000000L
+    while clock_monotonic_us() < d0 {
+      let lh = host_upkeep::kept_held(low_dir, CL_HOME, CL_ORIGIN)
+      let oh = host_upkeep::kept_held(other_dir, CL_HOME, CL_ORIGIN)
+      let low_ready = lh.gens.length() == 1 && (match lh.gens[0].head { Some(h) => h.to > 0L; None => false })
+      let other_ready = oh.gens.length() == 1 && (match oh.gens[0].head { Some(h) => h.to > 0L; None => false })
+      if hello_seen.load() >= 1 && low_ready && other_ready { break }
+      sleep_ms(w, 30)
+    }
+    debug_assert(hello_seen.load() >= 1 && host_upkeep::kept_held(low_dir, CL_HOME, CL_ORIGIN).gens.length() == 1, "low_peer initially healthy and leveled")
+    debug_assert(host_upkeep::kept_held(backup_dir, CL_HOME, CL_ORIGIN).gens.length() == 0, "backup_peer idle before failover")
+
+    // Phase 2: arm low-disk on low_peer WITHOUT sending a new hello (silentHello race).
+    // Next write MUST hit DISK_LOW_REFUSAL on replica.put and fail over immediately to backup_peer.
+    disk_low_armed.store(1)
+    let tid1 = cl_insert_chat(db, data, "chat:refusal-1b", 2)
+    handle.told("[{\"type\":\"session\",\"key\":\"chat:refusal-1b\"},{\"type\":\"thread\",\"id\":" + tid1.to_string() + "}]")
+    handle.advance_clock_ms(1000L)
+    let deadline = clock_monotonic_us() + 8000000L
+    while clock_monotonic_us() < deadline {
+      let held = host_upkeep::kept_held(backup_dir, CL_HOME, CL_ORIGIN)
+      if held.gens.length() == 1 && (match held.gens[0].head { Some(h) => h.to > 0L; None => false }) { break }
+      sleep_ms(w, 30)
+    }
+    debug_assert(low_put_refusals.load() >= 1, "DISK_LOW_REFUSAL actually fired on replica.put")
+    let h1 = host_upkeep::kept_held(backup_dir, CL_HOME, CL_ORIGIN)
+    debug_assert(h1.gens.length() == 1, "sender failed over to stand-in backup peer on DISK_LOW_REFUSAL")
+    let to1 = match h1.gens[0].head { Some(h) => h.to; None => 0L }
+    debug_assert(to1 > 0L, "backup peer holds head.to > 0")
+
+    // Phase 3: subsequent write must NOT retry low_peer.
+    let puts_before = low_put_refusals.load()
+    let tid2 = cl_insert_chat(db, data, "chat:refusal-2", 2)
+    handle.told("[{\"type\":\"session\",\"key\":\"chat:refusal-2\"},{\"type\":\"thread\",\"id\":" + tid2.to_string() + "}]")
+    handle.advance_clock_ms(1000L)
+    let deadline2 = clock_monotonic_us() + 5000000L
+    while clock_monotonic_us() < deadline2 {
+      let held = host_upkeep::kept_held(backup_dir, CL_HOME, CL_ORIGIN)
+      if held.gens.length() == 1 && (match held.gens[0].head { Some(h) => h.to > to1; None => false }) { break }
+      sleep_ms(w, 30)
+    }
+    let to2 = match host_upkeep::kept_held(backup_dir, CL_HOME, CL_ORIGIN).gens[0].head { Some(h) => h.to; None => 0L }
+    debug_assert(to2 > to1, "backup peer received second update")
+    debug_assert(low_put_refusals.load() == puts_before, "low-disk peer stays marked non-accepting and is not retried")
+
+    handle.stop()
+    exports.close()
+    plane.input.close()
+  })
+  db.close()
+}
+
+// 3. replica-stations.test.ts: live multi-station offline catch-up and keeper handover via Copies::level_all + take_back.
+fn test_stations_live_handover(w : World, root : String) -> Unit {
+  let data = root + "/st-origin"
+  let kept1 = root + "/st-kept-1"
+  let kept2 = root + "/st-kept-2"
+  debug_assert(station_sys::mkdir_p(data + "/replica") && station_sys::mkdir_p(kept1) && station_sys::mkdir_p(kept2), "mkdir st")
+  let db = cl_init_db(data + "/stillfail.db")
+  for i in 0..<5 { let _ = cl_insert_chat(db, data, "chat:day-" + i.to_string(), 4) }
+
+  let phase : AtomicInt = AtomicInt::new(0)
+  let offline_seen : AtomicInt = AtomicInt::new(0)
+  let k1_notified : AtomicInt = AtomicInt::new(0)
+  let k2_notified : AtomicInt = AtomicInt::new(0)
+  let offline_ch : Channel[Bool] = Channel::new(2)
+  let k1_done_ch : Channel[Bool] = Channel::new(2)
+  let k2_done_ch : Channel[Bool] = Channel::new(2)
+  let latch_ch : Channel[host_mesh::RosterLatch] = Channel::new(2)
+  let plane = host_mesh::PlaneInbox::new()
+  let exports : Channel[host_upkeep::ExportAsk] = Channel::new(16)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        match plane.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::WatchRostersLatch(latch)) => { let _ = latch_ch.send(latch) }
+          Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+            let peers = if phase.load() < 2 { [CL_P1] } else { [CL_P2] }
+            reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN, CL_HOME, peers), None)))
+          }
+          Some(host_mesh::PlaneMessage::Ask(ws, peer, req_str, raw_opt, _, reply)) => {
+            if phase.load() == 0 && peer == CL_P1 {
+              reply.tell_unreached("peer offline")
+              if offline_seen.fetch_add(1) == 0 { let _ = offline_ch.send(true) }
+              continue
+            }
+            let kd = if peer == CL_P1 { kept1 } else { kept2 }
+            let bytes = match raw_opt { Some(str_b) => Some(str_b.to_bytes()); None => None }
+            let res = cl_serve_kept(kd, ws.unwrap_or(CL_HOME), req_str, bytes, false)
+            reply.tell(res)
+            if peer == CL_P1 && k1_notified.load() == 0 {
+              let h = host_upkeep::kept_held(kept1, CL_HOME, CL_ORIGIN)
+              if h.gens.length() == 1 && (match h.gens[0].head { Some(hd) => hd.messages >= 23; None => false }) {
+                if k1_notified.fetch_add(1) == 0 { let _ = k1_done_ch.send(true) }
+              }
+            } else if peer == CL_P2 && k2_notified.load() == 0 {
+              let h = host_upkeep::kept_held(kept2, CL_HOME, CL_ORIGIN)
+              if h.gens.length() == 1 && (match h.gens[0].head { Some(hd) => hd.messages >= 25; None => false }) {
+                if k2_notified.fetch_add(1) == 0 { let _ = k2_done_ch.send(true) }
+              }
+            }
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let mut t_ms = 1700000000000.0
+      let exp = match builders_replica::Exporter::new(
+        builders_core::ShellClient::new(), "/", data + "/stillfail.db", data + "/replica", data, CL_ORIGIN,
+        fn() -> Double { t_ms = t_ms + 86400000.0; t_ms },
+      ) { Ok(e) => e; Err(e) => panic("open exporter: " + e) }
+      while true {
+        match exports.recv() {
+          None => break
+          Some(ask) => cl_run_exporter(exp, ask)
+        }
+      }
+      exp.close()
+    })
+    let test_clock = AtomicInt::new(100000)
+    let handle = host_upkeep::CopiesHandle::start(w, s, data, plane, exports, clock_ms=Some(test_clock))
+    let latch = match latch_ch.recv_timeout(4000L) { Ok(Some(l)) => l; _ => panic("expected WatchRostersLatch") }
+    // Wait deterministically for the initial pass to observe K1 offline (instead of blind sleep_ms).
+    let got_offline = match offline_ch.recv_timeout(6000L) { Ok(Some(true)) => true; _ => false }
+    debug_assert(got_offline, "initial export must observe K1 offline refusal before phase 1")
+    phase.store(1)
+    let tid_more = cl_insert_chat(db, data, "chat:after-offline", 3)
+    handle.told("[{\"type\":\"session\",\"key\":\"chat:after-offline\"},{\"type\":\"thread\",\"id\":" + tid_more.to_string() + "}]")
+    // Advance the test clock in FIFO order past GATHER_MS (1 s) and RETRY_MS (5 s) backoff.
+    handle.advance_clock_ms(5000L)
+    let got_k1 = match k1_done_ch.recv_timeout(6000L) { Ok(Some(true)) => true; _ => false }
+    debug_assert(got_k1, "K1 catch-up event must fire within 6 s after advancing past RETRY_MS")
+    let held1 = host_upkeep::kept_held(kept1, CL_HOME, CL_ORIGIN)
+    debug_assert(held1.gens.length() == 1 && (match held1.gens[0].head { Some(hd) => hd.messages == 23; None => false }), "K1 caught up 23 messages")
+
+    phase.store(2)
+    let tid_k2 = cl_insert_chat(db, data, "chat:handover-k2", 2)
+    handle.told("[{\"type\":\"session\",\"key\":\"chat:handover-k2\"},{\"type\":\"thread\",\"id\":" + tid_k2.to_string() + "}]")
+    handle.advance_clock_ms(1000L)
+    latch.notify()
+    let got_k2 = match k2_done_ch.recv_timeout(6000L) { Ok(Some(true)) => true; _ => false }
+    debug_assert(got_k2, "K2 handover event must fire within 6 s")
+    let held2 = host_upkeep::kept_held(kept2, CL_HOME, CL_ORIGIN)
+    let head2 = match held2.gens[0].head { Some(hd) => hd; None => panic("missing K2 head") }
+    debug_assert(head2.messages == 25, "K2 received all 25 messages on roster handover")
+
+    let dst = root + "/st-restored"
+    debug_assert(station_sys::mkdir_p(dst), "mkdir st-restored")
+    let dst_db = cl_init_db(dst + "/stillfail.db")
+    dst_db.close()
+    cl_stage_restore(kept2 + "/" + CL_HOME + "/" + CL_ORIGIN + "/" + held2.gens[0].gen, dst, CL_HOME, CL_ORIGIN, held2.gens[0].gen, head2)
+    let _ = match builders_replica::take_back(builders_core::ShellClient::new(), "/", dst, dst + "/stillfail.db", 1700500000000.0) {
+      Ok(Some(r)) => r
+      Ok(None) => panic("take_back returned None")
+      Err(e) => panic("restore from K2 failed: " + e)
+    }
+    let vdb = match sql_db::Db::attach(dst + "/stillfail.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let n_entries = match vdb.first("SELECT COUNT(*) AS n FROM entries", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => 0 }
+      _ => 0
+    }
+    vdb.close()
+    debug_assert(n_entries == 25, "lossless 25-message restore from new keeper K2")
+
+    handle.stop()
+    exports.close()
+    plane.input.close()
+  })
+  db.close()
+}
+
+// 4. replica-transcript.test.ts:859,899,968,1022: live Copies::run stop() ends hung/in-flight pass cleanly,
+// suppresses places resolve/reject race after stop without starting a pass, and ignores in-flight pass resolving after stop.
+fn test_transcript_stop_clean(w : World, root : String) -> Unit {
+  // 4a. Hung in-flight pass interrupted by stop(): exits promptly without deadlock, extra pass, or warning.
+  let data = root + "/tr-stop"
+  debug_assert(station_sys::mkdir_p(data + "/replica"), "mkdir tr")
+  cl_init_db(data + "/stillfail.db").close()
+
+  let plane = host_mesh::PlaneInbox::new()
+  let exports : Channel[host_upkeep::ExportAsk] = Channel::new(16)
+  let in_flight : Channel[Int] = Channel::new(1)
+  let pass_count : AtomicInt = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        match plane.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN, CL_HOME, []), None)))
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      while true {
+        match exports.recv() {
+          None => break
+          Some(ask) => {
+            if ask.line.contains("\"places\"") {
+              let _ = ask.reply.send(Ok("{\"ok\":true}"))
+            } else if ask.line.contains("\"pass\"") {
+              let n = pass_count.fetch_add(1) + 1
+              if n == 1 { let _ = in_flight.send(1) }
+            }
+          }
+        }
+      }
+    })
+    let handle = host_upkeep::CopiesHandle::start(w, s, data, plane, exports)
+    let got = in_flight.recv_timeout(4000L)
+    debug_assert(got == Ok(Some(1)), "in-flight pass started")
+    let t0 = clock_monotonic_us()
+    handle.stop()
+    let elapsed_ms = (clock_monotonic_us() - t0) / 1000L
+    debug_assert(elapsed_ms < 2000L, "CopiesHandle::stop exited promptly without deadlock")
+    exports.close()
+    plane.input.close()
+  })
+  debug_assert(pass_count.load() == 1, "no extra export pass started after stop")
+
+  // 4b. places() racing with stop() (both resolve and reject) MUST NOT invoke pass() or log warning (:968).
+  for reject_mode in [false, true] {
+    let d_race = root + "/tr-places-" + (if reject_mode { "rej" } else { "res" })
+    debug_assert(station_sys::mkdir_p(d_race + "/replica"), "mkdir tr race")
+    cl_init_db(d_race + "/stillfail.db").close()
+    let pl = host_mesh::PlaneInbox::new()
+    let ex : Channel[host_upkeep::ExportAsk] = Channel::new(16)
+    let held_places : Channel[Channel[Result[String, String]]] = Channel::new(1)
+    let race_passes : AtomicInt = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        while true {
+          match pl.input.recv() {
+            None => break
+            Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+              reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN, CL_HOME, []), None)))
+            }
+            Some(_) => ()
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        while true {
+          match ex.recv() {
+            None => break
+            Some(ask) => {
+              if ask.line.contains("\"places\"") { let _ = held_places.send(ask.reply) }
+              else if ask.line.contains("\"pass\"") { let _ = race_passes.fetch_add(1) }
+            }
+          }
+        }
+      })
+      let h = host_upkeep::CopiesHandle::start(w, s, d_race, pl, ex)
+      let p_rep = match held_places.recv_timeout(4000L) { Ok(Some(ch)) => ch; _ => panic("expected places ask") }
+      h.stop()
+      if reject_mode { let _ = p_rep.send(Err("the copies' thread is closed")) } else { let _ = p_rep.send(Ok("{\"ok\":true}")) }
+      ex.close()
+      pl.input.close()
+    })
+    debug_assert(race_passes.load() == 0, "places race with stop must not invoke pass()")
+  }
+
+  // 4c. In-flight pass resolving with Ok(non-empty heads, more:true) after stop() exits cleanly
+  // with 0 extra passes AND 0 post-stop level/peer asks (deleting copies_pass.pion:122 triggers level_all -> RED!).
+  let d_ok = root + "/tr-pass-ok"
+  debug_assert(station_sys::mkdir_p(d_ok + "/replica"), "mkdir tr ok")
+  cl_init_db(d_ok + "/stillfail.db").close()
+  let pl_ok = host_mesh::PlaneInbox::new()
+  let ex_ok : Channel[host_upkeep::ExportAsk] = Channel::new(16)
+  let held_pass : Channel[Channel[Result[String, String]]] = Channel::new(1)
+  let ok_passes : AtomicInt = AtomicInt::new(0)
+  let stopped_flag : AtomicInt = AtomicInt::new(0)
+  let post_stop_asks : AtomicInt = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        match pl_ok.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN, CL_HOME, ["st-k1"]), None)))
+          }
+          Some(host_mesh::PlaneMessage::Ask(_, _, req_str, _, _, reply)) => {
+            if req_str.contains("replica.hello") {
+              reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("acceptCopies", base_codec::json_bool(true))]), None)))
+            } else if stopped_flag.load() != 0 {
+              let _ = post_stop_asks.fetch_add(1)
+              reply.tell(Err("stopped"))
+            } else {
+              reply.tell(Err("unexpected pre-stop ask"))
+            }
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      while true {
+        match ex_ok.recv() {
+          None => break
+          Some(ask) => {
+            if ask.line.contains("\"places\"") { let _ = ask.reply.send(Ok("{\"ok\":true}")) }
+            else if ask.line.contains("\"pass\"") {
+              let n = ok_passes.fetch_add(1) + 1
+              if n == 1 { let _ = held_pass.send(ask.reply) }
+            }
+          }
+        }
+      }
+    })
+    let h = host_upkeep::CopiesHandle::start(w, s, d_ok, pl_ok, ex_ok)
+    let pass_rep = match held_pass.recv_timeout(4000L) { Ok(Some(ch)) => ch; _ => panic("expected pass ask") }
+    stopped_flag.store(1)
+    h.stop()
+    let stop_head = station_replica::Head::{
+      v: station_replica::replica_version,
+      origin: CL_ORIGIN,
+      workspace: CL_HOME,
+      gen: "1000-abcdef01",
+      name: "Home",
+      data_dir: "/d",
+      made: 1L,
+      to: 1L,
+      batches: ["0000000001-0000000001-abcdef01.ndjson.zst"],
+      files: Map::new(),
+      transcript_files: None,
+      transcript_manifest: None,
+      partial: false,
+      chats: 1,
+      messages: 1,
+      bytes: 10L,
+      runs: [],
+    }
+    let stop_head_json = station_replica::head_to_json(stop_head)
+    debug_assert(station_replica::as_head(stop_head_json).is_some(), "mock stop head must be accepted by as_head")
+    let non_empty_ok = base_codec::json_stringify(base_codec::json_obj([
+      ("heads", base_codec::json_obj([(CL_HOME, stop_head_json)])),
+      ("more", base_codec::json_bool(true)),
+    ]))
+    let _ = pass_rep.send(Ok(non_empty_ok))
+    sleep_ms(w, 80)
+    ex_ok.close()
+    pl_ok.input.close()
+  })
+  debug_assert(ok_passes.load() == 1, "in-flight pass resolving with more:true after stop must not schedule another pass")
+  debug_assert(post_stop_asks.load() == 0, "in-flight pass resolving with non-empty heads after stop must not level peers")
+}
+
+// 5. replica-heap-bounded.test.ts:11-15,32-43 runs as its own `copies-heap-bounded`
+// contract test (`copies_heap_bounded.pion`) so `copies-live` stays well within its 90s macOS budget.
+
+fn copies_live_all(w : World, root : String) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(root + "/shell")
+  let _ = host_native::acquire_shell(root + "/shell")
+  test_export_bounded_live(w, root)
+  test_low_disk_live_failover(w, root)
+  test_stations_live_handover(w, root)
+  test_transcript_stop_clean(w, root)
+  host_native::release_shell()
+  Ok(())
+}

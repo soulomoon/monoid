@@ -1,66 +1,190 @@
 import "builders_core"
 import "builders_index"
 import "builders_legacy"
+import "builders_requested"
+import "builders_stateful"
 import "host_runtime"
 import "readops_core"
 import "sql_db"
+import "station_store"
 
-// Background coalescing index builder for read signals (`prepareWorkspaceUpJobs`, `prepareUpJobs`) and
-// bounded `job_ends` backfill (`builders_legacy::job_ends_step`), matching Node `station/src/read/pool.ts:369`.
-// Startup `read_indexes` installs DDL only and member reads return immediately without waiting on write locks.
+// Background coalescing index builder for read signals (`prepareWorkspaceUpJobs`, `prepareUpJobs`),
+// session indexes (`session_bindings`, `session_list`, `session_chat`, `session_directory`),
+// sidebar said state (`read_index_said.pion`, `builders_requested::said_step`), workspace activity,
+// and bounded `job_ends` backfill (`builders_legacy::job_ends_step`), matching Node
+// `station/src/read/pool.ts`. Supports handover gating (`previous_gone`), waiter coalescing with
+// per-waiter cancellation (abandoned reads never start indexing), round-robin short-before-long
+// `SessionUp` / `Said` scheduling, non-retry incompatible-version error propagation, and SQLITE_BUSY retry backoff.
 
 let KEY_JOB_ENDS : String = "\u{0}job_ends"
+let KEY_JOB_ENDED_TIME : String = "\u{0}job_ended_time"
+let KEY_WORKSPACE_ACTIVITY : String = "\u{0}workspace_activity"
+let KEY_AWAKE_WAITS : String = "\u{0}awake_waits"
+let KEY_ARCHIVE_POLICY : String = "\u{0}archive_policy"
+let KEY_LEGACY_SAID : String = "\u{0}legacy_said"
+let KEY_LEGACY_LOGIN : String = "\u{0}legacy_login"
 let KEY_WORKSPACE_UP : String = "\u{0}workspace_up"
+let KEY_ARCHIVE_MARKS : String = "\u{0}archive_marks"
+let KEY_SESSION_BINDINGS : String = "\u{0}session_bindings"
+let KEY_SESSION_LIST : String = "\u{0}session_list"
+let KEY_SESSION_DIR : String = "\u{0}session_dir"
+let KEY_PROCESS_JOBS : String = "\u{0}process_jobs"
 let KEY_SESSION_PREFIX : String = "s:"
-let KEY_WOKEN : String = "\u{0}woken"
+let KEY_CHAT_PREFIX : String = "c:"
+let KEY_ARCHIVE_LAST_PREFIX : String = "al:"
+
+struct IndexWaiter {
+  cancel : host_runtime::CancelToken
+  done : Channel[Result[Unit, String]]
+}
 
 pub struct ReadIndexBuilder {
+  instance_id : Int
   db_path : String
+  // Lock order: pending -> bg_keys -> waiters -> session_up_queue -> said_queue -> said_cancelled -> fatal_error
   pending : Mutex[Map[String, Bool]]
+  bg_keys : Mutex[Map[String, Bool]]
+  waiters : Mutex[Map[String, Array[IndexWaiter]]]
+  session_up_queue : Mutex[Array[String]]
+  said_queue : Mutex[Array[String]]
+  said_cancelled : Mutex[Array[Int64]]
+  fatal_error : Mutex[Option[String]]
+  busy_retry_count : AtomicInt
+  said_token_seq : AtomicInt
+  search_scope_turn : AtomicInt
+  legacy_lookup_turn : AtomicInt
+  handover_open : AtomicInt
+  fg_writes : AtomicInt
+  bg_busy : AtomicInt
+  woken : AtomicInt
   wake : Channel[Bool]
   stop : host_runtime::CancelToken
   parent_stop : host_runtime::CancelToken
 }
 
 let READ_INDEX_BUILDER_SLOT : Mutex[Array[ReadIndexBuilder]] = Mutex::new([])
+let NEXT_READ_INDEX_BUILDER_ID : AtomicInt = AtomicInt::new(1)
+let AUTOARCHIVE_BINDINGS_GEN : AtomicInt = AtomicInt::new(0)
+let AUTOARCHIVE_BINDINGS_FAIL_GEN : AtomicInt = AtomicInt::new(0)
+
+pub fn bindings_ready_gen() -> Int {
+  AUTOARCHIVE_BINDINGS_GEN.load()
+}
+
+pub fn bindings_fail_gen() -> Int {
+  AUTOARCHIVE_BINDINGS_FAIL_GEN.load()
+}
 
 fn set_active_read_index_builder(next : Option[ReadIndexBuilder]) -> Unit {
   let cur = READ_INDEX_BUILDER_SLOT.lock()
   cur.clear()
   match next {
-    Some(b) => cur.push(b)
+    Some(b) => {
+      cur.push(b)
+      clear_archived_job_stops_stopped(b.db_path)
+    }
     None => ()
   }
   READ_INDEX_BUILDER_SLOT.unlock()
 }
 
-fn clear_active_read_index_builder(db_path : String) -> Unit {
+fn ReadIndexBuilder::clear_active_if_self(self : ReadIndexBuilder) -> Unit {
   let cur = READ_INDEX_BUILDER_SLOT.lock()
-  if cur.length() > 0 && cur[0].db_path == db_path {
+  if cur.length() > 0 && cur[0].instance_id == self.instance_id {
     cur.clear()
   }
   READ_INDEX_BUILDER_SLOT.unlock()
 }
 
-fn active_read_index_builder() -> Option[ReadIndexBuilder] {
+fn clear_active_read_index_builder(db_path : String) -> Unit {
+  let want = canonical_db_path(db_path)
+  let cur = READ_INDEX_BUILDER_SLOT.lock()
+  if cur.length() > 0 && cur[0].db_path == want {
+    cur.clear()
+  }
+  READ_INDEX_BUILDER_SLOT.unlock()
+}
+
+pub fn active_read_index_builder() -> Option[ReadIndexBuilder] {
   let cur = READ_INDEX_BUILDER_SLOT.lock()
   let out = if cur.length() > 0 { Some(cur[0]) } else { None }
   READ_INDEX_BUILDER_SLOT.unlock()
   out
 }
 
+fn active_read_index_builder_for(db_path : String) -> Option[ReadIndexBuilder] {
+  if db_path == "" { return None }
+  let want = canonical_db_path(db_path)
+  let cur = READ_INDEX_BUILDER_SLOT.lock()
+  let out = if cur.length() > 0 && cur[0].db_path == want {
+    Some(cur[0])
+  } else {
+    None
+  }
+  READ_INDEX_BUILDER_SLOT.unlock()
+  out
+}
+
+fn release_active_read_index_handover(db_path : String) -> Unit {
+  match active_read_index_builder_for(db_path) {
+    Some(b) if b.handover_open.load() == 0 => b.release_handover()
+    _ => ()
+  }
+}
+
+fn begin_active_fg_write(db_path : String) -> Option[ReadIndexBuilder] {
+  match active_read_index_builder_for(db_path) {
+    Some(b) => {
+      b.begin_fg_write()
+      Some(b)
+    }
+    None => None
+  }
+}
+
+fn end_active_fg_write(fg : Option[ReadIndexBuilder]) -> Unit {
+  match fg {
+    Some(b) => b.end_fg_write()
+    None => ()
+  }
+}
+
 pub fn ReadIndexBuilder::new(
   db_path : String,
   parent_stop : host_runtime::CancelToken,
+  handover_open : Bool = true,
 ) -> ReadIndexBuilder {
   let init : Map[String, Bool] = Map::new()
-  init.set(KEY_JOB_ENDS, true)
+  let bg : Map[String, Bool] = Map::new()
+  init.set(KEY_JOB_ENDS, false)
+  bg.set(KEY_JOB_ENDS, true)
   ReadIndexBuilder::{
-    db_path: db_path,
+    instance_id: NEXT_READ_INDEX_BUILDER_ID.fetch_add(1),
+    db_path: canonical_db_path(db_path),
     pending: Mutex::new(init),
+    bg_keys: Mutex::new(bg),
+    waiters: Mutex::new(Map::new()),
+    session_up_queue: Mutex::new([]),
+    said_queue: Mutex::new([]),
+    said_cancelled: Mutex::new([]),
+    fatal_error: Mutex::new(None),
+    busy_retry_count: AtomicInt::new(0),
+    said_token_seq: AtomicInt::new(0),
+    search_scope_turn: AtomicInt::new(0),
+    legacy_lookup_turn: AtomicInt::new(0),
+    handover_open: AtomicInt::new(if handover_open { 1 } else { 0 }),
+    fg_writes: AtomicInt::new(0),
+    bg_busy: AtomicInt::new(0),
+    woken: AtomicInt::new(0),
     wake: Channel::new(1),
     stop: host_runtime::CancelToken::new(),
     parent_stop: parent_stop,
+  }
+}
+
+fn ReadIndexBuilder::wake_now(self : ReadIndexBuilder) -> Unit {
+  if self.woken.fetch_add(1) == 0 {
+    let _ = self.wake.send(true)
   }
 }
 
@@ -68,18 +192,47 @@ fn ReadIndexBuilder::enqueue_keys(self : ReadIndexBuilder, keys : Array[String])
   if keys.length() == 0 {
     return
   }
-  let m = self.pending.lock()
+  let p = self.pending.lock()
+  let bg = self.bg_keys.lock()
+  let q = self.session_up_queue.lock()
+  let sq = self.said_queue.lock()
+  let sc = self.said_cancelled.lock()
   for k in keys {
-    m.set(k, true)
+    if !p.contains(k) {
+      p.set(k, false)
+      if is_rr_prefix_key(k) {
+        if !q.contains(k) { q.push(k) }
+      } else if k.starts_with(KEY_SAID_PREFIX) {
+        if !sq.contains(k) { sq.push(k) }
+      }
+    } else {
+      p.set(k, true)
+    }
+    if k.starts_with(KEY_SAID_PREFIX) {
+      match sql_db::parse_int64_strict(k.slice(KEY_SAID_PREFIX.length(), k.length())) {
+        Some(tid) => remove_int64_from(sc, tid)
+        None => ()
+      }
+    }
+    bg.set(k, true)
   }
-  let notify = !m.contains(KEY_WOKEN)
-  if notify {
-    m.set(KEY_WOKEN, true)
-  }
+  self.said_cancelled.unlock()
+  self.said_queue.unlock()
+  self.session_up_queue.unlock()
+  self.bg_keys.unlock()
   self.pending.unlock()
-  if notify {
-    let _ = self.wake.send(true)
-  }
+  self.wake_now()
+}
+
+/// Releases the handover gate so pending index preparations may write to SQLite.
+pub fn ReadIndexBuilder::release_handover(self : ReadIndexBuilder) -> Unit {
+  self.handover_open.store(1)
+  self.wake_now()
+}
+
+/// Total SQLITE_BUSY retries recorded by this builder.
+pub fn ReadIndexBuilder::busy_retries(self : ReadIndexBuilder) -> Int {
+  self.busy_retry_count.load()
 }
 
 pub fn ReadIndexBuilder::start(
@@ -88,113 +241,606 @@ pub fn ReadIndexBuilder::start(
   db_path : String,
   parent_stop : host_runtime::CancelToken,
 ) -> ReadIndexBuilder {
-  let b = ReadIndexBuilder::new(db_path, parent_stop)
-  set_active_read_index_builder(Some(b))
-  b.enqueue_keys([KEY_JOB_ENDS])
+  ReadIndexBuilder::start_with_gate(w, owners, db_path, parent_stop, true)
+}
+
+fn startup_preenqueue_keys() -> Array[String] {
+  [KEY_JOB_ENDS, KEY_JOB_ENDED_TIME, KEY_WORKSPACE_ACTIVITY, KEY_AWAKE_WAITS, KEY_ARCHIVE_POLICY, KEY_LEGACY_SAID, KEY_LEGACY_AGENT, KEY_LEGACY_LOGIN, KEY_LEGACY_EDITS, KEY_DECISION_TIME, KEY_DECISION_SESSION, KEY_CHAT_SHARE]
+}
+
+fn ReadIndexBuilder::activate(self : ReadIndexBuilder) -> Unit {
+  set_active_read_index_builder(Some(self))
+  register_search_index_enqueuer_for(self)
+  let _ = follow_latest_thread_requests(enqueue_latest_thread)
+  self.enqueue_keys(startup_preenqueue_keys())
+}
+
+pub fn ReadIndexBuilder::start_with_gate(
+  w : World,
+  owners : Scope,
+  db_path : String,
+  parent_stop : host_runtime::CancelToken,
+  handover_open : Bool,
+) -> ReadIndexBuilder {
+  let b = ReadIndexBuilder::new(db_path, parent_stop, handover_open=handover_open)
+  b.activate()
   spawn(owners, fn() -> Unit { b.run(w) })
   b
 }
 
 pub fn ReadIndexBuilder::stop(self : ReadIndexBuilder) -> Unit {
-  clear_active_read_index_builder(self.db_path)
+  self.clear_active_if_self()
+  unregister_search_index_enqueuer_for(self.db_path)
   host_runtime::cancel(self.stop)
+  let p = self.pending.lock()
+  let bg = self.bg_keys.lock()
+  let ws_map = self.waiters.lock()
+  let q = self.session_up_queue.lock()
+  let sq = self.said_queue.lock()
+  let sc = self.said_cancelled.lock()
+  p.clear()
+  bg.clear()
+  q.clear()
+  sq.clear()
+  sc.clear()
+  for k in ws_map.keys() {
+    match ws_map.get(k) {
+      Some(ws) => {
+        for waiter in ws {
+          let _ = waiter.done.send(Err("station stopping"))
+        }
+      }
+      None => ()
+    }
+  }
+  ws_map.clear()
+  self.said_cancelled.unlock()
+  self.said_queue.unlock()
+  self.session_up_queue.unlock()
+  self.waiters.unlock()
+  self.bg_keys.unlock()
+  self.pending.unlock()
   self.wake.close()
+  flush_archived_job_stops_on_stop(self.db_path)
 }
 
-pub fn enqueue_job_ends() -> Unit {
-  match active_read_index_builder() {
-    Some(b) => b.enqueue_keys([KEY_JOB_ENDS])
+/// Registers a coalesced waiter for `key` if neither `cancel` nor the builder is stopped.
+pub fn ReadIndexBuilder::try_register_waiter(
+  self : ReadIndexBuilder,
+  key : String,
+  cancel : host_runtime::CancelToken,
+) -> Option[Channel[Result[Unit, String]]] {
+  if host_runtime::cancelled(cancel) {
+    return None
+  }
+  let p = self.pending.lock()
+  let ws_map = self.waiters.lock()
+  let q = self.session_up_queue.lock()
+  let sq = self.said_queue.lock()
+  let sc = self.said_cancelled.lock()
+  let fatal = self.fatal_error.lock()
+  if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+    self.fatal_error.unlock()
+    self.said_cancelled.unlock()
+    self.said_queue.unlock()
+    self.session_up_queue.unlock()
+    self.waiters.unlock()
+    self.pending.unlock()
+    return None
+  }
+  match fatal {
+    Some(err_msg) => {
+      self.fatal_error.unlock()
+      self.said_cancelled.unlock()
+      self.said_queue.unlock()
+      self.session_up_queue.unlock()
+      self.waiters.unlock()
+      self.pending.unlock()
+      let ch : Channel[Result[Unit, String]] = Channel::new(1)
+      let _ = ch.send(Err(err_msg))
+      return Some(ch)
+    }
     None => ()
+  }
+  let ch : Channel[Result[Unit, String]] = Channel::new(1)
+  if !p.contains(key) {
+    p.set(key, false)
+    if is_rr_prefix_key(key) {
+      if !q.contains(key) { q.push(key) }
+    } else if key.starts_with(KEY_SAID_PREFIX) {
+      if !sq.contains(key) { sq.push(key) }
+    }
+  } else {
+    p.set(key, true)
+  }
+  if key.starts_with(KEY_SAID_PREFIX) {
+    match sql_db::parse_int64_strict(key.slice(KEY_SAID_PREFIX.length(), key.length())) {
+      Some(tid) => remove_int64_from(sc, tid)
+      None => ()
+    }
+  }
+  let list = ws_map.get(key).unwrap_or([])
+  list.push(IndexWaiter::{ cancel: cancel, done: ch })
+  ws_map.set(key, list)
+  self.fatal_error.unlock()
+  self.said_cancelled.unlock()
+  self.said_queue.unlock()
+  self.session_up_queue.unlock()
+  self.waiters.unlock()
+  self.pending.unlock()
+  self.wake_now()
+  Some(ch)
+}
+
+/// Registers a coalesced waiter for `key` and returns its result channel without blocking.
+pub fn ReadIndexBuilder::register_waiter(
+  self : ReadIndexBuilder,
+  key : String,
+  cancel : host_runtime::CancelToken,
+) -> Channel[Result[Unit, String]] {
+  match self.try_register_waiter(key, cancel) {
+    Some(ch) => ch
+    None => {
+      let ch : Channel[Result[Unit, String]] = Channel::new(1)
+      let msg = if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+        "station stopping"
+      } else {
+        "read cancelled"
+      }
+      let _ = ch.send(Err(msg))
+      ch
+    }
   }
 }
 
-pub fn enqueue_read_signals(signals : readops_core::ReadSignals) -> Unit {
-  let keys : Array[String] = []
-  if signals.prepare_workspace_up_jobs {
-    keys.push(KEY_WORKSPACE_UP)
+/// Coalesces a caller waiting on `key`. If `cancel` fires before completion, returns `Err("read cancelled")`.
+/// If all waiters for a non-background key cancel before work starts, the work is never executed.
+pub fn ReadIndexBuilder::wait_key(
+  self : ReadIndexBuilder,
+  key : String,
+  cancel : host_runtime::CancelToken,
+) -> Result[Unit, String] {
+  if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+    return Err("station stopping")
   }
-  match signals.prepare_up_jobs {
-    Some(session) => keys.push(KEY_SESSION_PREFIX + session)
+  if host_runtime::cancelled(cancel) {
+    return Err("read cancelled")
+  }
+  let ch = self.register_waiter(key, cancel)
+  while true {
+    if host_runtime::cancelled(cancel) {
+      self.prune_cancelled_key(key)
+      return Err("read cancelled")
+    }
+    // timer: short poll slice to observe caller cancellation while awaiting index builder channel
+    match ch.recv_timeout(10L) {
+      Ok(Some(res)) => return res
+      Ok(None) => {
+        if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+          return Err("station stopping")
+        }
+        return Err("read cancelled")
+      }
+      Err(_) => ()
+    }
+  }
+  Err("read cancelled")
+}
+
+fn ReadIndexBuilder::prune_cancelled_key(self : ReadIndexBuilder, key : String) -> Unit {
+  let mut need_wake = false
+  let p = self.pending.lock()
+  let bg = self.bg_keys.lock()
+  let ws_map = self.waiters.lock()
+  match ws_map.get(key) {
+    Some(ws) => {
+      let alive : Array[IndexWaiter] = []
+      for waiter in ws {
+        if !host_runtime::cancelled(waiter.cancel) {
+          alive.push(waiter)
+        }
+      }
+      if alive.length() == 0 {
+        let _ = ws_map.remove(key)
+        if !bg.contains(key) {
+          let _ = p.remove(key)
+          if self.drop_said_scan_for_key(key) {
+            need_wake = true
+          }
+        }
+      } else {
+        ws_map.set(key, alive)
+      }
+    }
     None => ()
   }
-  if keys.length() == 0 {
-    return
-  }
-  match active_read_index_builder() {
-    Some(b) => b.enqueue_keys(keys)
-    None => ()
+  self.waiters.unlock()
+  self.bg_keys.unlock()
+  self.pending.unlock()
+  if need_wake {
+    self.wake_now()
   }
 }
 
 enum ReadIndexWork {
   NoneWork
+  SessionList
+  ArchiveMarks
+  SessionBindings
   WorkspaceUp
   SessionUp(String)
+  ArchiveLast(Int64)
+  Said(Int64)
+  CardPosts(Int64)
+  SessionChat(String)
+  LatestThread(String)
+  SessionDir
+  ProcessJobs
   JobEnds
+  JobEndedTime
+  WorkspaceActivity
+  AwakeWaits
+  ArchivePolicy
+  LegacySaid
+  LegacyAgent
+  LegacyLogin
+  LegacyEdits
+  SearchScope
+  SessionListAudit
+  PageLetters(Int64)
+  ClosedCards(Int64)
+  PeopleSince(Int64)
+  RecentChat(String)
+  TurnCounts(String)
+  OutflowChats(String)
+  DecisionTime
+  DecisionSession
+  ChatShare
+}
+
+fn pick_rr_key(p : Map[String, Bool], q : Array[String], prefix : String) -> Option[String] {
+  let mut picked : Option[String] = None
+  let kept : Array[String] = []
+  for k in q {
+    if !p.contains(k) { continue }
+    if picked.is_none() && k.starts_with(prefix) {
+      picked = Some(k)
+    } else {
+      kept.push(k)
+    }
+  }
+  match picked {
+    Some(pk) => kept.push(pk)
+    None => ()
+  }
+  q.clear()
+  for k in kept { q.push(k) }
+  picked
 }
 
 fn ReadIndexBuilder::next_work(self : ReadIndexBuilder) -> ReadIndexWork {
-  let m = self.pending.lock()
-  let work = if m.contains(KEY_WORKSPACE_UP) {
-    ReadIndexWork::WorkspaceUp
-  } else {
-    let mut found : Option[String] = None
-    for k in m.keys() {
-      if k.starts_with(KEY_SESSION_PREFIX) {
-        found = Some(k.slice(KEY_SESSION_PREFIX.length(), k.length()))
-        break
+  let p = self.pending.lock()
+  let bg = self.bg_keys.lock()
+  let ws_map = self.waiters.lock()
+  let q = self.session_up_queue.lock()
+  let sq = self.said_queue.lock()
+  let keys : Array[String] = []
+  for k in ws_map.keys() { keys.push(k) }
+  for k in keys {
+    match ws_map.get(k) {
+      Some(ws) => {
+        let alive : Array[IndexWaiter] = []
+        for waiter in ws {
+          if !host_runtime::cancelled(waiter.cancel) {
+            alive.push(waiter)
+          }
+        }
+        if alive.length() == 0 {
+          let _ = ws_map.remove(k)
+          if !bg.contains(k) {
+            let _ = p.remove(k)
+            let _ = self.drop_said_scan_for_key(k)
+          }
+        } else {
+          ws_map.set(k, alive)
+        }
       }
-    }
-    match found {
-      Some(s) => ReadIndexWork::SessionUp(s)
-      None => if m.contains(KEY_JOB_ENDS) { ReadIndexWork::JobEnds } else { ReadIndexWork::NoneWork }
+      None => ()
     }
   }
+  if self.handover_open.load() == 0 {
+    self.said_queue.unlock()
+    self.session_up_queue.unlock()
+    self.waiters.unlock()
+    self.bg_keys.unlock()
+    self.pending.unlock()
+    return ReadIndexWork::NoneWork
+  }
+  let work = if p.contains(KEY_SESSION_LIST) {
+    ReadIndexWork::SessionList
+  } else if p.contains(KEY_ARCHIVE_MARKS) {
+    ReadIndexWork::ArchiveMarks
+  } else if p.contains(KEY_SESSION_BINDINGS) {
+    ReadIndexWork::SessionBindings
+  } else if p.contains(KEY_WORKSPACE_UP) {
+    ReadIndexWork::WorkspaceUp
+  } else {
+    match pick_rr_key(p, q, KEY_SESSION_PREFIX) {
+      Some(pk) => ReadIndexWork::SessionUp(pk.slice(KEY_SESSION_PREFIX.length(), pk.length()))
+      None => match pick_rr_key(p, sq, KEY_SAID_PREFIX) {
+        Some(pk) => match sql_db::parse_int64_strict(pk.slice(KEY_SAID_PREFIX.length(), pk.length())) {
+          Some(tid) => ReadIndexWork::Said(tid)
+          None => {
+            let _ = p.remove(pk)
+            ReadIndexWork::NoneWork
+          }
+        }
+        None => match pick_rr_key(p, q, KEY_CARD_POSTS_PREFIX) {
+          Some(pk) => match sql_db::parse_int64_strict(pk.slice(KEY_CARD_POSTS_PREFIX.length(), pk.length())) {
+            Some(tid) => ReadIndexWork::CardPosts(tid)
+            None => { let _ = p.remove(pk); ReadIndexWork::NoneWork }
+          }
+          None => match pick_rr_key(p, q, KEY_CHAT_PREFIX) {
+            Some(pk) => ReadIndexWork::SessionChat(pk.slice(KEY_CHAT_PREFIX.length(), pk.length()))
+            None => match pick_rr_key(p, q, KEY_LATEST_THREAD_PREFIX) {
+              Some(pk) => ReadIndexWork::LatestThread(pk.slice(KEY_LATEST_THREAD_PREFIX.length(), pk.length()))
+              None => match pick_rr_key(p, q, KEY_ARCHIVE_LAST_PREFIX) {
+                Some(pk) => match sql_db::parse_int64_strict(pk.slice(KEY_ARCHIVE_LAST_PREFIX.length(), pk.length())) {
+                  Some(tid) => ReadIndexWork::ArchiveLast(tid)
+                  None => { let _ = p.remove(pk); ReadIndexWork::NoneWork }
+                }
+                None => match pick_rr_key(p, q, KEY_PAGE_LETTERS_PREFIX) {
+                  Some(pk) => match sql_db::parse_int64_strict(pk.slice(KEY_PAGE_LETTERS_PREFIX.length(), pk.length())) {
+                    Some(tid) => ReadIndexWork::PageLetters(tid)
+                    None => { let _ = p.remove(pk); ReadIndexWork::NoneWork }
+                  }
+                  None => match pick_rr_key(p, q, KEY_CLOSED_CARDS_PREFIX) {
+                    Some(pk) => match sql_db::parse_int64_strict(pk.slice(KEY_CLOSED_CARDS_PREFIX.length(), pk.length())) {
+                      Some(tid) => ReadIndexWork::ClosedCards(tid)
+                      None => { let _ = p.remove(pk); ReadIndexWork::NoneWork }
+                    }
+                    None => match pick_rr_key(p, q, KEY_PEOPLE_SINCE_PREFIX) {
+                      Some(pk) => match sql_db::parse_int64_strict(pk.slice(KEY_PEOPLE_SINCE_PREFIX.length(), pk.length())) {
+                        Some(tid) => ReadIndexWork::PeopleSince(tid)
+                        None => { let _ = p.remove(pk); ReadIndexWork::NoneWork }
+                      }
+                      None => match pick_rr_key(p, q, KEY_RECENT_CHAT_PREFIX) {
+                        Some(pk) => ReadIndexWork::RecentChat(pk.slice(KEY_RECENT_CHAT_PREFIX.length(), pk.length()))
+                        None => match pick_rr_key(p, q, KEY_TURN_COUNTS_PREFIX) {
+                          Some(pk) => ReadIndexWork::TurnCounts(pk.slice(KEY_TURN_COUNTS_PREFIX.length(), pk.length()))
+                          None => match pick_rr_key(p, q, KEY_OUTFLOW_CHATS_PREFIX) {
+                            Some(pk) => ReadIndexWork::OutflowChats(pk.slice(KEY_OUTFLOW_CHATS_PREFIX.length(), pk.length()))
+                            None => if p.contains(KEY_DECISION_TIME) && ws_map.contains(KEY_DECISION_TIME) {
+                              ReadIndexWork::DecisionTime
+                            } else if p.contains(KEY_DECISION_SESSION) && ws_map.contains(KEY_DECISION_SESSION) {
+                              ReadIndexWork::DecisionSession
+                            } else if p.contains(KEY_CHAT_SHARE) && ws_map.contains(KEY_CHAT_SHARE) {
+                              ReadIndexWork::ChatShare
+                            } else if p.contains(KEY_LEGACY_SAID) && ws_map.contains(KEY_LEGACY_SAID) {
+                              ReadIndexWork::LegacySaid
+                            } else if p.contains(KEY_SESSION_DIR) {
+                              ReadIndexWork::SessionDir
+                            } else if p.contains(KEY_PROCESS_JOBS) {
+                              ReadIndexWork::ProcessJobs
+                            } else if self.fg_writes.load() > 0 {
+                              ReadIndexWork::NoneWork
+                            } else if p.contains(KEY_JOB_ENDS) {
+                              ReadIndexWork::JobEnds
+                            } else if p.contains(KEY_JOB_ENDED_TIME) {
+                              ReadIndexWork::JobEndedTime
+                            } else if p.contains(KEY_WORKSPACE_ACTIVITY) {
+                              ReadIndexWork::WorkspaceActivity
+                            } else if p.contains(KEY_AWAKE_WAITS) {
+                              ReadIndexWork::AwakeWaits
+                            } else if p.contains(KEY_ARCHIVE_POLICY) {
+                              ReadIndexWork::ArchivePolicy
+                            } else {
+                              match pick_legacy_lookup_work(p, self.legacy_lookup_turn) {
+                                ReadIndexWork::NoneWork => if p.contains(KEY_CHAT_SHARE) {
+                                  ReadIndexWork::ChatShare
+                                } else if p.contains(KEY_SEARCH_SCOPE) {
+                                  ReadIndexWork::SearchScope
+                                } else if p.contains(KEY_SESSION_LIST_AUDIT) {
+                                  ReadIndexWork::SessionListAudit
+                                } else {
+                                  ReadIndexWork::NoneWork
+                                }
+                                lw => lw
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  self.said_queue.unlock()
+  self.session_up_queue.unlock()
+  self.waiters.unlock()
+  self.bg_keys.unlock()
   self.pending.unlock()
   work
 }
 
 fn ReadIndexBuilder::finish_work(self : ReadIndexBuilder, work : ReadIndexWork) -> Unit {
-  let m = self.pending.lock()
-  match work {
-    WorkspaceUp => { let _ = m.remove(KEY_WORKSPACE_UP) }
-    SessionUp(s) => { let _ = m.remove(KEY_SESSION_PREFIX + s) }
-    JobEnds => { let _ = m.remove(KEY_JOB_ENDS) }
-    NoneWork => ()
-  }
-  self.pending.unlock()
+  self.finish_work_with(work, Ok(()))
 }
 
-fn is_step_busy(e : builders_core::StepError) -> Bool {
-  match e {
-    builders_core::StepError::Sql(sq) => sql_db::is_busy(sq)
-    _ => false
+fn ReadIndexBuilder::finish_work_with(self : ReadIndexBuilder, work : ReadIndexWork, result : Result[Unit, String]) -> Unit {
+  let k = work_key(work)
+  if k == "" { return }
+  let p = self.pending.lock()
+  let bg = self.bg_keys.lock()
+  let ws_map = self.waiters.lock()
+  let rerun = result.is_ok() && p.get(k).unwrap_or(false)
+  if rerun {
+    p.set(k, false)
+  } else {
+    let _ = p.remove(k)
+    let _ = bg.remove(k)
   }
+  let ws = ws_map.get(k).unwrap_or([])
+  let _ = ws_map.remove(k)
+  self.waiters.unlock()
+  self.bg_keys.unlock()
+  self.pending.unlock()
+  if rerun { self.wake_now() }
+  for waiter in ws {
+    let _ = waiter.done.send(result)
+  }
+  on_read_index_work_finished(self.db_path, work, result)
 }
 
 fn ReadIndexBuilder::step_one(self : ReadIndexBuilder, db : sql_db::Db) -> Result[Bool, builders_core::StepError] {
+  self.step_one_with(db, builders_requested::Cc::new(), on_err=None)
+}
+
+fn ReadIndexBuilder::step_one_with(
+  self : ReadIndexBuilder,
+  db : sql_db::Db,
+  cc : builders_requested::Cc,
+  said_scans : Option[Map[Int64, builders_requested::SaidScan]] = None,
+  turn_scans : Option[Map[String, builders_requested::TurnScan]] = None,
+  on_err : Option[(String, String) -> Unit] = None,
+) -> Result[Bool, builders_core::StepError] {
   let work = self.next_work()
+  self.run_work_with(db, work, cc, said_scans=said_scans, turn_scans=turn_scans, on_err=on_err)
+}
+
+fn ReadIndexBuilder::run_work_with(
+  self : ReadIndexBuilder,
+  db : sql_db::Db,
+  work : ReadIndexWork,
+  cc : builders_requested::Cc,
+  said_scans : Option[Map[Int64, builders_requested::SaidScan]] = None,
+  turn_scans : Option[Map[String, builders_requested::TurnScan]] = None,
+  on_err : Option[(String, String) -> Unit] = None,
+) -> Result[Bool, builders_core::StepError] {
+  let mut cleaned = false
+  if self.handover_open.load() != 0 {
+    match said_scans {
+      Some(scans) => cleaned = self.drain_cancelled_said(db, scans, on_err=on_err)?
+      None => ()
+    }
+  }
   match work {
-    NoneWork => return Ok(false)
+    NoneWork => return Ok(cleaned)
     _ => ()
   }
+  let is_bg_lane = match work {
+    JobEnds | JobEndedTime | WorkspaceActivity | AwakeWaits | ArchivePolicy | LegacySaid | LegacyAgent | LegacyLogin | LegacyEdits | DecisionTime | DecisionSession | ChatShare | SearchScope | SessionListAudit => true
+    _ => false
+  }
+  if is_bg_lane {
+    self.bg_busy.store(1)
+    if self.fg_writes.load() > 0 {
+      self.bg_busy.store(0)
+      return Ok(false)
+    }
+  }
+  self.begin_work_key(work_key(work))
   let stepped = match work {
-    WorkspaceUp => builders_index::workspace_up_jobs_step(db, limit=64)
-    SessionUp(s) => builders_index::session_up_jobs_step(db, s, limit=64)
+    SessionList => builders_index::session_list_step(db, limit=64)
+    ArchiveMarks => {
+      match station_store::install_archive_mark_index(db) {
+        Ok(_) => builders_core::archive_marks_step(db, limit=64)
+        Err(e) => Err(builders_core::StepError::Sql(e))
+      }
+    }
+    SessionBindings => builders_core::session_bindings_step(db, limit=64)
+    WorkspaceUp => {
+      match station_store::install_workspace_up_jobs(db) {
+        Ok(_) => builders_index::workspace_up_jobs_step(db, limit=64)
+        Err(e) => Err(builders_core::StepError::Sql(e))
+      }
+    }
+    SessionUp(s) => {
+      match station_store::install_session_up_jobs(db) {
+        Ok(_) => builders_index::session_up_jobs_step(db, s, limit=64)
+        Err(e) => Err(builders_core::StepError::Sql(e))
+      }
+    }
+    ArchiveLast(tid) => builders_stateful::Archive::new(db).step(tid, limit=64)
+    Said(tid) => self.step_said(db, tid, said_scans)
+    CardPosts(tid) => builders_core::card_posts_step(db, tid, limit=64)
+    SessionChat(s) => cc.names_step(db, s, existing=true, limit=64)
+    LatestThread(s) => step_latest_thread(db, s)
+    SessionDir => match builders_legacy::directory_install(db) {
+      Ok(_) => builders_legacy::directory_step(db, limit=64)
+      Err(e) => Err(e)
+    }
+    ProcessJobs => match builders_legacy::process_jobs_install(db) {
+      Ok(_) => builders_legacy::process_jobs_step(db, limit=64)
+      Err(e) => Err(e)
+    }
     JobEnds => builders_legacy::job_ends_step(db)
+    JobEndedTime => builders_legacy::job_ended_time_step(db)
+    WorkspaceActivity => {
+      match station_store::install_workspace_activity(db) {
+        Ok(_) => builders_legacy::activity_step(db, limit=64)
+        Err(e) => Err(builders_core::StepError::Sql(e))
+      }
+    }
+    AwakeWaits => {
+      match station_store::install_recover_waits(db) {
+        Ok(_) => match builders_legacy::recovery_step(db, limit=64) {
+          Ok(true) => builders_legacy::awake_step(db, limit=64)
+          Ok(false) => Ok(false)
+          Err(e) => Err(e)
+        }
+        Err(e) => Err(builders_core::StepError::Sql(e))
+      }
+    }
+    ArchivePolicy => {
+      match station_store::install_archive_policy_index(db) {
+        Ok(_) => builders_legacy::policy_step(db)
+        Err(e) => Err(builders_core::StepError::Sql(e))
+      }
+    }
+    LegacySaid => step_legacy_said(db)
+    LegacyAgent => step_legacy_agent(db)
+    LegacyLogin => step_legacy_login(db)
+    LegacyEdits => step_legacy_edits(db)
+    SearchScope => self.step_search_scope(db)
+    SessionListAudit => self.step_session_list_audit(db)
+    PageLetters(tid) => builders_stateful::Letters::new(db).step(tid, limit=64)
+    ClosedCards(tid) => builders_core::closed_cards_step(db, tid, limit=64)
+    PeopleSince(tid) => builders_core::people_since_step(db, tid, limit=64)
+    RecentChat(raw) => step_recent_chat_key(db, raw)
+    TurnCounts(s) => self.step_turn_counts(db, s, turn_scans)
+    OutflowChats(sc) => step_outflow_chats(db, sc)
+    DecisionTime => step_decision_time(db)
+    DecisionSession => step_decision_session(db)
+    ChatShare => step_chat_share(db)
     NoneWork => Ok(true)
+  }
+  if is_bg_lane {
+    self.bg_busy.store(0)
   }
   match stepped {
     Ok(true) => {
-      self.finish_work(work)
+      self.finish_work_with(work, Ok(()))
       Ok(true)
     }
     Ok(false) => Ok(true)
     Err(e) => {
       if is_step_busy(e) {
+        let _ = self.busy_retry_count.fetch_add(1)
         Err(e)
       } else {
-        self.finish_work(work)
+        let msg = step_error_text(e)
+        match on_err {
+          Some(log_err) => log_err(work_key(work), msg)
+          None => ()
+        }
+        self.finish_work_with(work, Err(msg))
         Ok(true)
       }
     }
@@ -202,54 +848,5 @@ fn ReadIndexBuilder::step_one(self : ReadIndexBuilder, db : sql_db::Db) -> Resul
 }
 
 fn ReadIndexBuilder::run(self : ReadIndexBuilder, w : World) -> Unit {
-  let mut db_opt : Option[sql_db::Db] = None
-  while !host_runtime::cancelled(self.stop) && !host_runtime::cancelled(self.parent_stop) {
-    match self.next_work() {
-      NoneWork => {
-        match self.wake.recv() {
-          Some(_) => {
-            let m = self.pending.lock()
-            let _ = m.remove(KEY_WOKEN)
-            self.pending.unlock()
-            continue
-          }
-          None => break
-        }
-      }
-      _ => ()
-    }
-    let db = match db_opt {
-      Some(d) => d
-      None => {
-        match sql_db::Db::attach(self.db_path, wait_ms=50) {
-          Ok(d) => {
-            db_opt = Some(d)
-            d
-          }
-          Err(e) => {
-            if sql_db::is_busy(e) {
-              // timer: SQLITE_BUSY retry backoff for background read-index builder
-              sleep_ms(w, 25)
-              continue
-            }
-            break
-          }
-        }
-      }
-    }
-    match self.step_one(db) {
-      Ok(_) => ()
-      Err(e) => {
-        if is_step_busy(e) {
-          // timer: SQLITE_BUSY retry backoff for background read-index builder
-          sleep_ms(w, 25)
-        }
-      }
-    }
-  }
-  match db_opt {
-    Some(d) => d.close()
-    None => ()
-  }
-  clear_active_read_index_builder(self.db_path)
+  self.run_worker_loop(Some(w), None)
 }

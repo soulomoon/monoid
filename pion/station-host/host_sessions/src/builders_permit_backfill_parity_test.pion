@@ -1,0 +1,264 @@
+// Production parity tests for:
+// - `station/test/backfill-priority.test.ts` (foreground write priority incl. failures, read-only usage coverage check without waiting for handover, stop-before-handover, handover gate holding backfills)
+// - `station/test/requested-builder-permit.test.ts` (ReadIndexBuilder TurnCounts / Said coalescing, cancellation, and clean release)
+// - `station/test/sandbox-name-builder.test.ts` (runner_takeup_sessions + builders_legacy sandbox_enable/disable/step busy contention, disable/repair/prune, and re-enable)
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_requested"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+fn bpb_tmp_db(tag : String) -> (String, String) {
+  let dir = lrm_tmp_dir(tag)
+  (dir, dir + "/stillfail.db")
+}
+
+fn bpb_open(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("create: " + e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn bpb_attach(path : String) -> sql_db::Db {
+  match sql_db::Db::attach(path, wait_ms=0) { Ok(d) => d; Err(e) => panic("attach: " + e.message) }
+}
+
+fn bpb_add_session(db : sql_db::Db, key : String, token : String) -> Unit {
+  lwg_run(
+    db,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'connected','thread','claude','default','.',?2,0,0)",
+    [base_codec::json_str(key), base_codec::json_str(token)],
+  )
+}
+
+test "parity(backfill-priority): run_member_fg_guarded marks writes pending until finish including failures and yields background lanes" {
+  let (dir, path) = bpb_tmp_db("bpb-fg")
+  let db = bpb_open(path)
+  let parent_stop = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent_stop, handover_open=true)
+  set_active_read_index_builder(Some(b))
+  b.enqueue_keys([KEY_JOB_ENDED_TIME])
+
+  // GET/HEAD do NOT mark foreground writes as pending.
+  let get_seen = run_member_fg_guarded(path, "GET", fn() -> Int { b.fg_writes.load() })
+  let head_seen = run_member_fg_guarded(path, "HEAD", fn() -> Int { b.fg_writes.load() })
+  debug_assert(get_seen == 0 && head_seen == 0, "GET/HEAD leave fg_writes at 0")
+
+  // Foreground write marks fg_writes = 1 while running, yielding background lanes (incl. JobEndedTime).
+  lwg_exec(db, "CREATE TABLE fg_probe (value INTEGER)")
+  lwg_exec(db, "CREATE UNIQUE INDEX fg_probe_once ON fg_probe (value) WHERE value = 2")
+  let mut saw_fg_in_write = 0
+  let mut bg_yielded = false
+  let mut run_work_yielded = false
+  let ok_write : Result[Unit, String] = run_member_fg_guarded(path, "POST", fn() -> Result[Unit, String] {
+    saw_fg_in_write = b.fg_writes.load()
+    bg_yielded = match b.next_work() { NoneWork => true; _ => false }
+    // Direct run_work_with on JobEndedTime must also yield when fg_writes > 0.
+    run_work_yielded = match b.run_work_with(db, ReadIndexWork::JobEndedTime, builders_requested::Cc::new()) {
+      Ok(false) => !b.is_bg_busy()
+      _ => false
+    }
+    lwg_exec(db, "INSERT INTO fg_probe VALUES (2)")
+    Ok(())
+  })
+  debug_assert(ok_write.is_ok(), "first write ok")
+  debug_assert(saw_fg_in_write == 1, "POST saw fg_writes == 1")
+  debug_assert(bg_yielded, "next_work yielded background lane during foreground write")
+  debug_assert(run_work_yielded, "run_work_with yielded JobEndedTime during foreground write")
+  debug_assert(b.fg_writes.load() == 0, "fg_writes cleared after write")
+
+  // Failing foreground write (UNIQUE violation) still clears fg_writes to 0.
+  let mut saw_fg_in_fail = 0
+  let fail_res = run_member_fg_guarded(path, "PUT", fn() -> Result[Unit, sql_db::SqlError] {
+    saw_fg_in_fail = b.fg_writes.load()
+    db.exec("INSERT INTO fg_probe VALUES (2)")
+  })
+  debug_assert(fail_res.is_err(), "duplicate UNIQUE insert must fail")
+  debug_assert(saw_fg_in_fail == 1, "PUT saw fg_writes == 1")
+  debug_assert(b.fg_writes.load() == 0, "fg_writes cleared after failing write")
+
+  // Nested foreground writes keep fg_writes > 0 until outermost exits.
+  let mut inner_depth = 0
+  let mut after_inner = 0
+  run_member_fg_guarded(path, "POST", fn() -> Unit {
+    run_member_fg_guarded(path, "DELETE", fn() -> Unit {
+      inner_depth = b.fg_writes.load()
+    })
+    after_inner = b.fg_writes.load()
+  })
+  debug_assert(inner_depth == 2 && after_inner == 1 && b.fg_writes.load() == 0, "nested fg_writes refcount")
+
+  // Once fg_writes == 0, background work resumes and completes.
+  let resumed = match b.next_work() { JobEnds | JobEndedTime => true; _ => false }
+  debug_assert(resumed, "background work resumes when fg_writes returns to 0")
+
+  b.stop()
+  db.close()
+  lrm_rm_dir(dir)
+}
+
+test "parity(backfill-priority): read-only usage coverage check answers before handover, stop settles waiters, and handover gates backfills" {
+  let (dir, path) = bpb_tmp_db("bpb-handover")
+  let db = bpb_open(path)
+  debug_assert(station_store::install_usage_chat_stats(db).is_ok(), "install_usage_chat_stats")
+  lwg_exec(db, "UPDATE usage_chat_progress SET done = 0")
+
+  // 1. Handover gate closed: background backfills do NOT run, but read-only usage_chats_ready answers immediately.
+  let stop1 = host_runtime::CancelToken::new()
+  let b1 = ReadIndexBuilder::new(path, stop1, handover_open=false)
+  debug_assert(match b1.next_work() { NoneWork => true; _ => false }, "backfills wait while handover_open == false")
+  debug_assert(b1.step_one(db) is Ok(false), "step_one does zero work before handover")
+  match builders_requested::usage_chats_ready(db, base_codec::json_null()) {
+    Ok(false) => ()
+    _ => panic("read-only usage_chats_ready must immediately report not ready before handover")
+  }
+
+  // 2. Stopping while handover is closed settles pending waiters with "station stopping" and later release_handover starts nothing.
+  let waiter_cancel = host_runtime::CancelToken::new()
+  let waiter_ch = b1.register_waiter(KEY_JOB_ENDS, waiter_cancel)
+  b1.stop()
+  match waiter_ch.recv() {
+    Some(Err(msg)) => debug_assert(msg == "station stopping", "expected station stopping, got: " + msg)
+    _ => panic("stopped builder must settle pending waiter with Err(station stopping)")
+  }
+  b1.release_handover()
+  debug_assert(match b1.next_work() { NoneWork => true; _ => false }, "stopped builder starts no work when handover later ends")
+
+  // 3. Releasing handover on a live builder allows queued backfills to execute.
+  let stop2 = host_runtime::CancelToken::new()
+  let b2 = ReadIndexBuilder::new(path, stop2, handover_open=false)
+  debug_assert(match b2.next_work() { NoneWork => true; _ => false }, "b2 waits before release_handover")
+  b2.release_handover()
+  debug_assert(match b2.next_work() { JobEnds => true; _ => false }, "b2 starts JobEnds once handover ends")
+  b2.stop()
+
+  db.close()
+  lrm_rm_dir(dir)
+}
+
+test "parity(requested-builder-permit): ReadIndexBuilder turn-counts and said coalescing, cancellation, and sequential completion" {
+  let (dir, path) = bpb_tmp_db("bpb-req")
+  let db = bpb_open(path)
+  bpb_add_session(db, "a", "tok-a")
+  bpb_add_session(db, "b", "tok-b")
+  bpb_add_session(db, "c", "tok-c")
+  lwg_run(db, "INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('t1','a','message',1,1),('t2','b','message',2,2),('t3','c','message',3,3)", [])
+
+  let parent_stop = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent_stop, handover_open=true)
+  let cc = builders_requested::Cc::new()
+  let turn_scans : Map[String, builders_requested::TurnScan] = Map::new()
+
+  let c_a = host_runtime::CancelToken::new()
+  let c_b = host_runtime::CancelToken::new()
+  let c_c = host_runtime::CancelToken::new()
+  let ch_a = b.register_waiter(turn_counts_key("a"), c_a)
+  let ch_b = b.register_waiter(turn_counts_key("b"), c_b)
+  // Step 'a' to completion, cancel 'b' before it starts, then register and complete 'c'.
+  let mut steps = 0
+  while steps < 16 {
+    steps += 1
+    match b.step_one_with(db, cc, turn_scans=Some(turn_scans)) {
+      Ok(true) => ()
+      Ok(false) => break
+      Err(e) => panic("step_one_with failed: " + step_error_text(e))
+    }
+    if steps == 1 {
+      host_runtime::cancel(c_b)
+      b.prune_cancelled_key(turn_counts_key("b"))
+    }
+  }
+  match ch_a.recv() {
+    Some(Ok(_)) => ()
+    _ => panic("turn_counts('a') must resolve Ok")
+  }
+  let ch_c = b.register_waiter(turn_counts_key("c"), c_c)
+  let mut steps2 = 0
+  while steps2 < 16 {
+    steps2 += 1
+    match b.step_one_with(db, cc, turn_scans=Some(turn_scans)) {
+      Ok(true) => ()
+      Ok(false) => break
+      Err(e) => panic("step_one_with c failed: " + step_error_text(e))
+    }
+  }
+  match ch_c.recv() {
+    Some(Ok(_)) => ()
+    _ => panic("turn_counts('c') must resolve Ok")
+  }
+  let _ = ch_b
+  debug_assert(lrm_count(db, "SELECT n FROM session_turns WHERE session='a'", []) == 1L, "session_turns a == 1")
+  debug_assert(lrm_count(db, "SELECT n FROM session_turns WHERE session='c'", []) == 1L, "session_turns c == 1")
+
+  b.stop()
+  db.close()
+  lrm_rm_dir(dir)
+}
+
+test "parity(sandbox-name-builder): runner_takeup_sessions with busy lock retry, disable/repair prune, and re-enable" {
+  let (dir, path) = bpb_tmp_db("bpb-sandbox")
+  let db = bpb_open(path)
+  let writer = bpb_attach(path)
+  bpb_add_session(db, "before", "tok-before")
+
+  // 1. Before sandbox_enable, runner_takeup_sessions falls back (Ok(None)) without creating sandbox_name_meta.
+  debug_assert(match runner_takeup_sessions(db, [builders_legacy::key_part("before")]) { Ok(None) => true; _ => false }, "fallback before install")
+  debug_assert(!(db.has_schema("table", "sandbox_name_meta").unwrap_or(true)), "meta not created before install")
+
+  // 2. Foreground writer holds BEGIN IMMEDIATE with uncommitted "held": sandbox_enable returns SQLITE_BUSY, then succeeds after COMMIT.
+  lwg_exec(writer, "BEGIN IMMEDIATE")
+  bpb_add_session(writer, "held", "tok-held")
+  let busy_conn = bpb_attach(path)
+  match builders_legacy::sandbox_enable(busy_conn) {
+    Err(builders_core::StepError::Sql(e)) => debug_assert(sql_db::is_busy(e), "expected SQLITE_BUSY under BEGIN IMMEDIATE")
+    _ => panic("sandbox_enable must return SQLITE_BUSY while foreground writer holds BEGIN IMMEDIATE")
+  }
+  lwg_exec(writer, "COMMIT")
+  debug_assert(builders_legacy::sandbox_enable(busy_conn).is_ok(), "sandbox_enable succeeds after COMMIT")
+  let mut done = false
+  let mut iters = 0
+  while !done && iters < 16 {
+    iters += 1
+    match builders_legacy::sandbox_step(busy_conn) {
+      Ok(d) => done = d
+      Err(e) => panic("sandbox_step: " + step_error_text(e))
+    }
+  }
+  debug_assert(done, "sandbox_step completed")
+  match runner_takeup_sessions(db, [builders_legacy::key_part("held")]) {
+    Ok(Some(rows)) => debug_assert(rows.length() == 1 && text_column(rows[0], "key") == "held", "resolved held via sandbox_name_rows")
+    _ => panic("runner_takeup_sessions must resolve held")
+  }
+
+  // 3. Disable during work -> runner_takeup_sessions falls back -> delete "before", add "later" -> re-enable repairs & prunes "before".
+  debug_assert(builders_legacy::sandbox_disable(busy_conn).is_ok(), "sandbox_disable ok")
+  debug_assert(match runner_takeup_sessions(db, [builders_legacy::key_part("before")]) { Ok(None) => true; _ => false }, "disabled falls back")
+  lwg_run(db, "DELETE FROM sessions WHERE key = ?1", [base_codec::json_str("before")])
+  bpb_add_session(db, "later", "tok-later")
+  debug_assert(builders_legacy::sandbox_enable(busy_conn).is_ok(), "re-enable ok")
+  done = false
+  iters = 0
+  while !done && iters < 16 {
+    iters += 1
+    match builders_legacy::sandbox_step(busy_conn) {
+      Ok(d) => done = d
+      Err(e) => panic("sandbox_step repair: " + step_error_text(e))
+    }
+  }
+  debug_assert(done, "repair completed")
+  match runner_takeup_sessions(db, [builders_legacy::key_part("before"), builders_legacy::key_part("later")]) {
+    Ok(Some(rows)) => {
+      debug_assert(rows.length() == 1 && text_column(rows[0], "key") == "later", "repaired index pruned before and added later")
+    }
+    _ => panic("runner_takeup_sessions after repair")
+  }
+  debug_assert(lrm_count(db, "SELECT enabled AS n FROM sandbox_name_meta WHERE id = 1", []) == 1L, "enabled == 1 after re-enable")
+
+  busy_conn.close()
+  writer.close()
+  db.close()
+  lrm_rm_dir(dir)
+}

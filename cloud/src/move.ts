@@ -9,6 +9,7 @@
 //   GET  /v1/admin/move/icons           the icons kept in the bucket, by name
 //   PUT  /v1/admin/move/icons/<name>    one put in this one's bucket
 //   POST /v1/admin/move/import          the export, in place of all this one has
+import { logAdminDenied } from "./admin";
 import { bearerToken, denied, digest, reply } from "./auth";
 import type { Env } from "./env";
 import { retryRead, unavailable } from "./releases";
@@ -25,12 +26,19 @@ const ICON_NAME = /^[0-9a-f]{32}\.(png|webp|jpeg|gif)$/;
 
 export async function moveApi(request: Request, env: Env, path: string): Promise<Response> {
   const supplied = bearerToken(request);
-  if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 43 || !supplied || (await digest(supplied)) !== (await digest(env.ADMIN_TOKEN))) return denied();
+  if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 43 || !supplied || (await digest(supplied)) !== (await digest(env.ADMIN_TOKEN))) {
+    logAdminDenied({ path, method: request.method, status: 401, reason: "invalid_admin_token" });
+    return denied();
+  }
   const directory = env.DIRECTORY.getByName("primary");
   if (path === "/v1/admin/move/export" && request.method === "POST") {
+    // Only while MOVING: both clouds deploy with MOVING first so nothing mutates mid-export.
+    if (!env.MOVING) return reply({ error: "not_moving" }, 409);
     const accounts: Moved["accounts"] = {};
     for (const sub of await directory.moveAccounts()) accounts[sub] = await env.ACCOUNTS.getByName(sub).moveExport();
-    return reply({ directory: await directory.moveExport(), accounts } satisfies Moved);
+    const exported = { directory: await directory.moveExport(), accounts } satisfies Moved;
+    await directory.recordAudit("admin-token", "move.export", "cloud", `accounts=${Object.keys(accounts).length}`).catch(() => undefined);
+    return reply(exported);
   }
   if (path === "/v1/admin/move/import" && request.method === "POST") {
     // Only while MOVING: a cloud in use is never written over.

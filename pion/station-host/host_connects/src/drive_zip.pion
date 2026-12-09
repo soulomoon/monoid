@@ -1,21 +1,19 @@
 import "base_codec"
+import "flate"
+import "host_runtime"
+import "station_sys"
 
 extern "C" fn hc_path_mkdir(path : Ptr, mode : Int) -> Int
 extern "C" fn hc_path_private_dir(path : Ptr) -> Int
 extern "C" fn hc_euid() -> Int64
 extern "C" fn hc_zip_dos_time(ms : Int64) -> Int64
+extern "C" fn hc_path_truncate(path : Ptr, size : Int64) -> Int
 
-// Pure-Pion PK ZIP (Store Method 0 + IEEE CRC32) with symlink & protected-dir confinement.
+// Pure-Pion 256 KiB chunked streaming PK ZIP (Deflate Method 8 via ZipDeflateStream when smaller,
+// else Store Method 0 + rolling IEEE CRC32) with symlink & protected-dir confinement.
 
 fn crc32_bytes(b : Bytes) -> UInt {
-  let mut crc : UInt = 0xFFFFFFFFU
-  for i in 0..<b.length() {
-    crc = crc ^ (b[i].to_int() & 0xFF).to_uint()
-    for _ in 0..<8 {
-      if (crc & 1U) != 0U { crc = (crc >> 1) ^ 0xEDB88320U } else { crc = crc >> 1 }
-    }
-  }
-  crc ^ 0xFFFFFFFFU
+  flate::crc32(b)
 }
 
 fn push_u16_le(out : Array[Byte], v : Int) -> Unit {
@@ -34,15 +32,26 @@ fn push_bytes(out : Array[Byte], b : Bytes) -> Unit {
   for i in 0..<b.length() { out.push(b[i]) }
 }
 
-// What a zip may hold (zip.ts): no zip64, so a few files' bytes read in all (here, made in memory: 64 MiB), at most
-// 65,535 entries, folders no deeper than 64.
+fn array_to_bytes(arr : Array[Byte]) -> Bytes {
+  let out = Bytes::new(arr.length())
+  for i in 0..<arr.length() { out[i] = arr[i] }
+  out
+}
+
+// What a zip may hold (`station/src/drive/zip.ts`): 256 KiB read chunks, no zip64, at most 64 MiB read,
+// at most 65,535 entries, folders no deeper than 64.
+let ZIP_CHUNK : Int64 = 262144L
 let ZIP_MOST : Int64 = 67108864L
 let ZIP_ENTRIES : Int = 65535
 let ZIP_DEPTH : Int = 64
 
-struct ZipEntry {
+struct ZipPlanEntry {
+  full : String
+  root : String
+  rel : String
   name : String
-  data : Bytes
+  is_dir : Bool
+  size : Int64
   mtime_ms : Int64
 }
 
@@ -68,17 +77,251 @@ fn zip_sorted(names : Array[String]) -> Array[String] {
   out
 }
 
-// What of `full` goes in the zip under `prefix` (zip.ts `zipFolder`): each folder an entry of its own (`name/`, empty
-// ones kept), each file whole (its bytes as many as it says it has, else the zip is refused, never cut short), within
-// `ZIP_MOST`; a link refused, never followed out of its root.
-fn collect_zip_files_safe(
+fn zip_default_write_at(path : String, offset : Int64, chunk : Bytes) -> Result[Unit, DriveErr] {
+  if chunk.length() == 0 { return Ok(()) }
+  let sz_p = ptr_alloc(8L)
+  let cs = chunk.to_string()
+  let rc = hc_path_write_at(path.as_cstr(), offset, cs.as_cstr(), chunk.length(), 0, sz_p)
+  ptr_free(sz_p)
+  if rc < 0 { return Err(d_err(500, "io", "cannot write zip")) }
+  Ok(())
+}
+
+// Incremental streaming ZIP writer: exclusively creates its sibling temp file (`O_CREAT | O_EXCL`, 0600)
+// before any data write so any subsequent partial/I/O failure always unlinks only the owned temp file
+// and leaves the destination untouched.
+struct ZipStreamWriter {
+  tmp_path : String
+  mut owned : Bool
+  mut offset : Int64
+  cd : Array[Byte]
+  mut count : Int
+  write_at_fn : (String, Int64, Bytes) -> Result[Unit, DriveErr]
+}
+
+fn ZipStreamWriter::open(
+  dest : String,
+  write_at_fn~ : (String, Int64, Bytes) -> Result[Unit, DriveErr] = zip_default_write_at,
+) -> Result[ZipStreamWriter, DriveErr] {
+  let tmp = dest + ".tmp." + random_hex_str(8)
+  let sz_p = ptr_alloc(8L)
+  let rc = hc_path_write_at(tmp.as_cstr(), 0L, "".as_cstr(), 0, 2, sz_p)
+  ptr_free(sz_p)
+  if rc < 0 { return Err(d_err(500, "io", "cannot create temporary zip file")) }
+  Ok(ZipStreamWriter::{ tmp_path: tmp, owned: true, offset: 0L, cd: [], count: 0, write_at_fn: write_at_fn })
+}
+
+fn ZipStreamWriter::write_at(self : ZipStreamWriter, offset : Int64, chunk : Bytes) -> Result[Unit, DriveErr] {
+  let wf = self.write_at_fn
+  wf(self.tmp_path, offset, chunk)
+}
+
+fn zip_local_header(method : Int, dos_time : Int, dos_date : Int, crc : UInt, packed_sz : UInt, uncomp_sz : UInt, nb : Bytes) -> Bytes {
+  let lh : Array[Byte] = []
+  push_u32_le(lh, 0x04034B50U)
+  push_u16_le(lh, 20)
+  push_u16_le(lh, 0x0800)
+  push_u16_le(lh, method)
+  push_u16_le(lh, dos_time)
+  push_u16_le(lh, dos_date)
+  push_u32_le(lh, crc)
+  push_u32_le(lh, packed_sz)
+  push_u32_le(lh, uncomp_sz)
+  push_u16_le(lh, nb.length())
+  push_u16_le(lh, 0)
+  push_bytes(lh, nb)
+  array_to_bytes(lh)
+}
+
+fn ZipStreamWriter::append_cd(
+  self : ZipStreamWriter,
+  folder : Bool,
+  method : Int,
+  dos_time : Int,
+  dos_date : Int,
+  crc : UInt,
+  packed_sz : UInt,
+  uncomp_sz : UInt,
+  local_off : UInt,
+  nb : Bytes,
+) -> Unit {
+  push_u32_le(self.cd, 0x02014B50U)
+  push_u16_le(self.cd, 0x031E)
+  push_u16_le(self.cd, 20)
+  push_u16_le(self.cd, 0x0800)
+  push_u16_le(self.cd, method)
+  push_u16_le(self.cd, dos_time)
+  push_u16_le(self.cd, dos_date)
+  push_u32_le(self.cd, crc)
+  push_u32_le(self.cd, packed_sz)
+  push_u32_le(self.cd, uncomp_sz)
+  push_u16_le(self.cd, nb.length())
+  push_u16_le(self.cd, 0)
+  push_u16_le(self.cd, 0)
+  push_u16_le(self.cd, 0)
+  push_u16_le(self.cd, 0)
+  push_u32_le(self.cd, if folder { 0x41ED0010U } else { 0x81A40000U })
+  push_u32_le(self.cd, local_off)
+  push_bytes(self.cd, nb)
+  self.count = self.count + 1
+}
+
+fn ZipStreamWriter::write_dir(self : ZipStreamWriter, name : String, mtime_ms : Int64) -> Result[Unit, DriveErr] {
+  if self.count >= ZIP_ENTRIES { return Err(zip_too_big()) }
+  let packed_dos = hc_zip_dos_time(mtime_ms)
+  let dos_time = (packed_dos & 0xFFFFL).to_int()
+  let dos_date = ((packed_dos >> 16) & 0xFFFFL).to_int()
+  let nb = name.to_bytes()
+  let off = self.offset
+  let hdr = zip_local_header(0, dos_time, dos_date, 0U, 0U, 0U, nb)
+  self.write_at(off, hdr)?
+  self.offset = off + hdr.length().to_int64()
+  self.append_cd(true, 0, dos_time, dos_date, 0U, 0U, 0U, off.to_int().to_uint(), nb)
+  Ok(())
+}
+
+// Streams one file in bounded 256 KiB chunks: enforces `budget` on every chunk as it arrives,
+// rolls CRC32, deflates incrementally to disk, and falls back to Store Method 0 (rewriting from
+// cached single chunk or re-streaming in 256 KiB chunks + truncating) if deflate did not shrink.
+fn ZipStreamWriter::write_file_stream(
+  self : ZipStreamWriter,
+  name : String,
+  mtime_ms : Int64,
+  budget : ZipBudget,
+  most : Int64,
+  read_chunks : ((Bytes) -> Result[Unit, DriveErr]) -> Result[Unit, DriveErr],
+) -> Result[Unit, DriveErr] {
+  if self.count >= ZIP_ENTRIES { return Err(zip_too_big()) }
+  let packed_dos = hc_zip_dos_time(mtime_ms)
+  let dos_time = (packed_dos & 0xFFFFL).to_int()
+  let dos_date = ((packed_dos >> 16) & 0xFFFFL).to_int()
+  let nb = name.to_bytes()
+  let entry_start = self.offset
+  let data_off = entry_start + 30L + nb.length().to_int64()
+  let before_read = budget.read
+  let mut crc : UInt = 0U
+  let mut uncomp : Int64 = 0L
+  let mut chunk_count = 0
+  let mut first_chunk : Option[Bytes] = None
+  let deflater = ZipDeflateStream::new()
+  let mut write_pos = data_off
+  let emit_deflated = fn(out_bytes : Bytes) -> Result[Unit, DriveErr] {
+    self.write_at(write_pos, out_bytes)?
+    write_pos = write_pos + out_bytes.length().to_int64()
+    Ok(())
+  }
+  read_chunks(fn(chunk : Bytes) -> Result[Unit, DriveErr] {
+    if chunk.length() == 0 { return Ok(()) }
+    budget.read = budget.read + chunk.length().to_int64()
+    if budget.read > most { return Err(zip_too_big()) }
+    crc = flate::crc32_update(crc, chunk)
+    if chunk_count == 0 { first_chunk = Some(chunk) } else { first_chunk = None }
+    chunk_count = chunk_count + 1
+    uncomp = uncomp + chunk.length().to_int64()
+    deflater.push(chunk, emit_deflated)
+  })?
+  let packed = if uncomp > 0L { deflater.finish(emit_deflated)? } else { 0L }
+  let mut method = 0
+  let mut final_packed = uncomp
+  if uncomp > 0L && packed < uncomp {
+    method = 8
+    final_packed = packed
+  } else {
+    method = 0
+    if uncomp > 0L {
+      match first_chunk {
+        Some(single) => self.write_at(data_off, single)?
+        None => {
+          budget.read = before_read
+          crc = 0U
+          uncomp = 0L
+          let mut raw_pos = data_off
+          read_chunks(fn(chunk : Bytes) -> Result[Unit, DriveErr] {
+            if chunk.length() == 0 { return Ok(()) }
+            budget.read = budget.read + chunk.length().to_int64()
+            if budget.read > most { return Err(zip_too_big()) }
+            crc = flate::crc32_update(crc, chunk)
+            self.write_at(raw_pos, chunk)?
+            raw_pos = raw_pos + chunk.length().to_int64()
+            uncomp = uncomp + chunk.length().to_int64()
+            Ok(())
+          })?
+        }
+      }
+    }
+    final_packed = uncomp
+    if hc_path_truncate(self.tmp_path.as_cstr(), data_off + final_packed) != 0 {
+      return Err(d_err(500, "io", "cannot truncate zip"))
+    }
+  }
+  let hdr = zip_local_header(method, dos_time, dos_date, crc, final_packed.to_int().to_uint(), uncomp.to_int().to_uint(), nb)
+  self.write_at(entry_start, hdr)?
+  self.offset = data_off + final_packed
+  self.append_cd(false, method, dos_time, dos_date, crc, final_packed.to_int().to_uint(), uncomp.to_int().to_uint(), entry_start.to_int().to_uint(), nb)
+  Ok(())
+}
+
+fn ZipStreamWriter::abort(self : ZipStreamWriter) -> Unit {
+  if self.owned {
+    let _ = hc_path_unlink(self.tmp_path.as_cstr())
+    self.owned = false
+  }
+}
+
+fn ZipStreamWriter::finish(self : ZipStreamWriter, dest : String) -> Result[Int64, DriveErr] {
+  let cd_off = self.offset.to_int().to_uint()
+  let cd_sz = self.cd.length().to_uint()
+  let tail : Array[Byte] = []
+  for b in self.cd { tail.push(b) }
+  push_u32_le(tail, 0x06054B50U)
+  push_u16_le(tail, 0)
+  push_u16_le(tail, 0)
+  push_u16_le(tail, self.count)
+  push_u16_le(tail, self.count)
+  push_u32_le(tail, cd_sz)
+  push_u32_le(tail, cd_off)
+  push_u16_le(tail, 0)
+  let tail_bytes = array_to_bytes(tail)
+  match self.write_at(self.offset, tail_bytes) {
+    Ok(_) => self.offset = self.offset + tail_bytes.length().to_int64()
+    Err(e) => {
+      self.abort()
+      return Err(e)
+    }
+  }
+  if hc_path_rename(self.tmp_path.as_cstr(), dest.as_cstr()) != 0 {
+    self.abort()
+    return Err(d_err(500, "io", "cannot write zip"))
+  }
+  self.owned = false
+  Ok(self.offset)
+}
+
+// Walks `full` collecting metadata only (ZERO file bytes) BEFORE creating any output directory or temp file,
+// preventing self-inclusion when `tmp` or `dest` lies inside `full`.
+fn zip_rel_under_root(real : String, root_real : String) -> Option[String] {
+  if root_real == "" || real.length() <= root_real.length() { return None }
+  if root_real == "/" {
+    return if real.starts_with("/") { Some(real.slice(1, real.length())) } else { None }
+  }
+  if root_real.ends_with("/") || root_real.ends_with("\\") {
+    return if real.starts_with(root_real) { Some(real.slice(root_real.length(), real.length())) } else { None }
+  }
+  if real.starts_with(root_real + "/") || real.starts_with(root_real + "\\") {
+    return Some(real.slice(root_real.length() + 1, real.length()))
+  }
+  None
+}
+
+fn plan_zip_files_safe(
   full : String,
   prefix : String,
   root_real : String,
   prot : Array[String],
-  acc : Array[ZipEntry],
+  out : Array[ZipPlanEntry],
   budget : ZipBudget = ZipBudget::{ read: 0L },
   depth : Int = 0,
+  most : Int64 = ZIP_MOST,
 ) -> Result[Unit, DriveErr] {
   let lst = match stat_nofollow(full) {
     Ok(s) => s
@@ -97,122 +340,140 @@ fn collect_zip_files_safe(
   if !path_within(real, root_real) {
     return Err(d_err(403, "path_escape", "path escapes root while zipping"))
   }
-  if acc.length() >= ZIP_ENTRIES || depth > ZIP_DEPTH { return Err(zip_too_big()) }
+  if out.length() >= ZIP_ENTRIES || depth > ZIP_DEPTH { return Err(zip_too_big()) }
   if lst.is_dir {
     let xs = match read_dir_names(full) {
       Some(entries) => entries
       None => return Err(d_err(500, "io_error", "cannot read directory while zipping"))
     }
-    acc.push(ZipEntry::{ name: prefix + "/", data: Bytes::new(0), mtime_ms: lst.mtime_ms })
+    out.push(ZipPlanEntry::{ full: full, root: root_real, rel: "", name: prefix + "/", is_dir: true, size: 0L, mtime_ms: lst.mtime_ms })
     for name in zip_sorted(xs) {
       if name.starts_with(".stillfail-up-") { continue }
-      collect_zip_files_safe(full + "/" + name, prefix + "/" + name, root_real, prot, acc, budget=budget, depth=depth + 1)?
+      plan_zip_files_safe(full + "/" + name, prefix + "/" + name, root_real, prot, out, budget=budget, depth=depth + 1, most=most)?
     }
   } else {
-    if budget.read + lst.size > ZIP_MOST { return Err(zip_too_big()) }
-    let (b, total, _) = match read_range_path(full, 0L, -1L) { Ok(r) => r; Err(_) => return Err(d_err(500, "io_error", "cannot read file while zipping")) }
-    // (one read gives all of a file within the zip's bounds: anything less is the file changing, never cut short)
-    if b.length().to_int64() != total || total != lst.size { return Err(d_err(409, "io_error", "a file changed while zipping: try again")) }
-    budget.read = budget.read + total
-    acc.push(ZipEntry::{ name: prefix, data: b, mtime_ms: lst.mtime_ms })
+    if budget.read + lst.size > most { return Err(zip_too_big()) }
+    budget.read = budget.read + lst.size
+    let rel = match zip_rel_under_root(real, root_real) {
+      Some(r) => r
+      None => return Err(d_err(403, "path_escape", "path escapes root while zipping"))
+    }
+    out.push(ZipPlanEntry::{ full: full, root: root_real, rel: rel, name: prefix, is_dir: false, size: lst.size, mtime_ms: lst.mtime_ms })
   }
   Ok(())
 }
 
-// A zip of `entries` stored as they are (method 0), names in UTF-8 (flag 0x0800), a folder's name ending in `/` with
-// the folder's attributes, and each entry's mtime encoded as clamped local DOS date/time (zip.ts).
-fn build_zip_bytes(entries : Array[ZipEntry]) -> Bytes {
-  let body : Array[Byte] = []
-  let central : Array[Byte] = []
-  for item in entries {
-    let name = item.name
-    let data = item.data
-    let packed_dos = hc_zip_dos_time(item.mtime_ms)
-    let dos_time = (packed_dos & 0xFFFFL).to_int()
-    let dos_date = ((packed_dos >> 16) & 0xFFFFL).to_int()
-    let nb = name.to_bytes()
-    let folder = name.ends_with("/")
-    let off = body.length().to_uint()
-    let crc = if data.length() == 0 { 0U } else { crc32_bytes(data) }
-    let sz = data.length().to_uint()
-    push_u32_le(body, 0x04034B50U)
-    push_u16_le(body, 20)
-    push_u16_le(body, 0x0800)
-    push_u16_le(body, 0)
-    push_u16_le(body, dos_time)
-    push_u16_le(body, dos_date)
-    push_u32_le(body, crc)
-    push_u32_le(body, sz)
-    push_u32_le(body, sz)
-    push_u16_le(body, nb.length())
-    push_u16_le(body, 0)
-    push_bytes(body, nb)
-    push_bytes(body, data)
-    push_u32_le(central, 0x02014B50U)
-    push_u16_le(central, 0x031E)
-    push_u16_le(central, 20)
-    push_u16_le(central, 0x0800)
-    push_u16_le(central, 0)
-    push_u16_le(central, dos_time)
-    push_u16_le(central, dos_date)
-    push_u32_le(central, crc)
-    push_u32_le(central, sz)
-    push_u32_le(central, sz)
-    push_u16_le(central, nb.length())
-    push_u16_le(central, 0)
-    push_u16_le(central, 0)
-    push_u16_le(central, 0)
-    push_u16_le(central, 0)
-    push_u32_le(central, if folder { 0x41ED0010U } else { 0x81A40000U })
-    push_u32_le(central, off)
-    push_bytes(central, nb)
+fn open_planned_file_direct(root : String, rel : String, expected_size : Int64) -> Result[station_sys::ReadOnlyFile, DriveErr] {
+  let ro = match station_sys::file_open_ro_under_nofollow(root, rel) {
+    Ok(f) => f
+    Err(-5) => return Err(d_err(403, "path_escape", "symlinks are not permitted inside zip archives"))
+    Err(-2) => return Err(d_err(404, "not_found", "path missing while zipping"))
+    Err(_) => return Err(d_err(500, "io_error", "cannot read file while zipping"))
   }
-  let cd_off = body.length().to_uint()
-  let cd_sz = central.length().to_uint()
-  for b in central { body.push(b) }
-  push_u32_le(body, 0x06054B50U)
-  push_u16_le(body, 0)
-  push_u16_le(body, 0)
-  push_u16_le(body, entries.length())
-  push_u16_le(body, entries.length())
-  push_u32_le(body, cd_sz)
-  push_u32_le(body, cd_off)
-  push_u16_le(body, 0)
-  let out = Bytes::new(body.length())
-  for i in 0..<body.length() { out[i] = body[i] }
-  out
+  if ro.size != expected_size {
+    let _ = ro.close()
+    return Err(d_err(409, "io_error", "a file changed while zipping: try again"))
+  }
+  Ok(ro)
+}
+
+fn stream_pinned_ro_file(
+  ro : station_sys::ReadOnlyFile,
+  expected_size : Int64,
+  on_chunk : (Bytes) -> Result[Unit, DriveErr],
+) -> Result[Unit, DriveErr] {
+  let mut off = 0L
+  let mut total_seen = 0L
+  while off < ro.size {
+    let rem = ro.size - off
+    let step = if rem < ZIP_CHUNK { rem } else { ZIP_CHUNK }
+    let b = match ro.pread(off, step) {
+      Ok(chunk) => chunk
+      Err(_) => return Err(d_err(500, "io_error", "cannot read file while zipping"))
+    }
+    if b.length() == 0 { break }
+    on_chunk(b)?
+    off = off + b.length().to_int64()
+    total_seen = total_seen + b.length().to_int64()
+  }
+  if total_seen != expected_size {
+    return Err(d_err(409, "io_error", "a file changed while zipping: try again"))
+  }
+  Ok(())
+}
+
+fn stream_planned_file_direct(
+  root : String,
+  rel : String,
+  expected_size : Int64,
+  on_chunk : (Bytes) -> Result[Unit, DriveErr],
+) -> Result[Unit, DriveErr] {
+  let ro = open_planned_file_direct(root, rel, expected_size)?
+  let res = stream_pinned_ro_file(ro, expected_size, on_chunk)
+  let _ = ro.close()
+  res
+}
+
+fn write_zip_plan_direct(plan : Array[ZipPlanEntry], dest : String, most : Int64 = ZIP_MOST) -> Result[Int64, DriveErr] {
+  let writer = ZipStreamWriter::open(dest)?
+  let budget = ZipBudget::{ read: 0L }
+  for entry in plan {
+    let step = if entry.is_dir {
+      writer.write_dir(entry.name, entry.mtime_ms)
+    } else {
+      // Open once with O_NOFOLLOW and reuse the same pinned handle across both DEFLATE and STORE fallback passes.
+      match open_planned_file_direct(entry.root, entry.rel, entry.size) {
+        Ok(ro) => {
+          let r = writer.write_file_stream(entry.name, entry.mtime_ms, budget, most, fn(on_chunk) {
+            stream_pinned_ro_file(ro, entry.size, on_chunk)
+          })
+          let _ = ro.close()
+          r
+        }
+        Err(e) => Err(e)
+      }
+    }
+    match step {
+      Ok(_) => ()
+      Err(e) => {
+        writer.abort()
+        return Err(e)
+      }
+    }
+  }
+  writer.finish(dest)
 }
 
 // How long a zip made for a download is kept (drive.ts `ZIPS_KEPT_MS`).
 let ZIPS_KEPT_MS : Int64 = 3600000L
 
-// A folder zipped to download (drive.ts `zip`): made in a folder of its own among the machine's temporary files, never
-// beside the folder (a file of the same name there stays as it was), read from there as any file of the drive is
-// (`root`, `path`); those made more than an hour ago let go as another is made. For a member who reaches every folder.
+// A folder zipped to download (drive.ts `zip`): planned BEFORE creating the output folder so even
+// a `tmp` inside the target folder never archives itself.
 fn drive_op_zip_with_prot(data : String, prot : Array[String], viewer : DriveViewer, root : String, rel : String, anywhere : Bool, tmp : String, now : Int64) -> Result[base_codec::Json, DriveErr] {
   if !anywhere { return Err(d_err(403, "permission", "a read-only member does not download folders")) }
   let (root_real, _, full) = resolve_drive_target_with_prot(data, prot, viewer, root, rel, anywhere, true)?
   match stat_follow(full) { Ok(st) if !st.is_dir => return Err(d_err(409, "not_a_directory", "that is a file")); _ => () }
   let name = drive_base_name(full) + ".zip"
-  // (this user's own folder among the temporary files, which are everyone's)
   let zips = tmp + "/stillfail-zips-" + hc_euid().to_string()
   zips_sweep(zips, now)
-  let files : Array[ZipEntry] = []
-  collect_zip_files_safe(full, drive_base_name(full), root_real, prot, files)?
-  let raw = build_zip_bytes(files)
+  let plan : Array[ZipPlanEntry] = []
+  plan_zip_files_safe(full, drive_base_name(full), root_real, prot, plan)?
   if !zips_private(zips) { return Err(d_err(500, "io", "the temporary files' zips folder is not this station's own")) }
   let dir = zips + "/" + random_hex_str(16)
   if hc_path_mkdir(dir.as_cstr(), 448) != 0 { return Err(d_err(500, "io", "cannot make a folder for the zip")) }
-  // (what goes after this is in the folder made here alone)
-  if !write_atomic_bytes(dir + "/" + name, raw) {
-    zips_drop(dir)
-    return Err(d_err(500, "io", "cannot write zip"))
+  let dest = dir + "/" + name
+  let total_sz = match write_zip_plan_direct(plan, dest) {
+    Ok(n) => n
+    Err(e) => {
+      zips_drop(dir)
+      return Err(e)
+    }
   }
   Ok(base_codec::json_obj([
     ("root", base_codec::json_str(dir)),
     ("path", base_codec::json_str(name)),
     ("name", base_codec::json_str(name)),
-    ("size", base_codec::json_int(raw.length())),
+    ("size", base_codec::json_int64(total_sz)),
   ]))
 }
 
@@ -239,9 +500,18 @@ fn zips_private(zips : String) -> Bool {
   hc_path_private_dir(zips.as_cstr()) == 1
 }
 
-pub fn drive_op_zip(w : World, data : String, viewer : DriveViewer, root : String, rel : String, anywhere : Bool) -> Result[base_codec::Json, DriveErr] {
+pub fn drive_op_zip(w : World, data : String, viewer : DriveViewer, root : String, rel : String, anywhere : Bool, helper_files : Option[HelperFiles] = None, stop : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> Result[base_codec::Json, DriveErr] {
   let tmp = if hc_is_windows() == 1 { terminal_temp_dir() } else { match env_get(w, "TMPDIR") { Some(t) if t.trim() != "" => { let t2 = t.trim(); if t2.ends_with("/") { t2.slice(0, t2.length() - 1) } else { t2 } }; _ => "/tmp" } }
-  drive_op_zip_with_prot(data, protected_dirs(w, data), viewer, root, rel, anywhere, tmp, clock_now_ms(w))
+  let prot = protected_dirs(w, data)
+  let now = clock_now_ms(w)
+  if let Some(hf) = helper_files {
+    let backend = hf.live_backend(w, stop)
+    let words = drive_words(w, data, viewer)
+    if let Some(place) = helper_place_for(backend, data, prot, viewer, root, rel, anywhere, hf, words)? {
+      return helper_drive_zip(backend, prot, anywhere, place, tmp, now, hf, words)
+    }
+  }
+  drive_op_zip_with_prot(data, prot, viewer, root, rel, anywhere, tmp, now)
 }
 
 fn drive_op_stage_with_prot(data : String, prot : Array[String], viewer : DriveViewer, root : String, rel : String, zip : Bool, anywhere : Bool, into : (String) -> Result[(String, String), String]) -> Result[base_codec::Json, DriveErr] {
@@ -255,20 +525,24 @@ fn drive_op_stage_with_prot(data : String, prot : Array[String], viewer : DriveV
     return Err(d_err(409, "is_a_directory", "that is a folder"))
   }
   let base = drive_base_name(full)
-  let raw = if st.is_dir {
-    let files : Array[ZipEntry] = []
-    collect_zip_files_safe(full, base, root_real, prot, files)?
-    build_zip_bytes(files)
-  } else {
-    // (whole, as many bytes as it says it has: one larger than a read goes as too big, never cut short)
-    if st.size > ZIP_MOST { return Err(zip_too_big()) }
-    match read_range_path(full, 0L, -1L) {
-      Ok((b, total, _)) if b.length().to_int64() == total => b
-      Ok(_) => return Err(d_err(409, "io_error", "the file changed while staging: try again"))
-      Err(_) => return Err(d_err(500, "io_error", "cannot read file to stage"))
-    }
+  if st.is_dir {
+    let plan : Array[ZipPlanEntry] = []
+    plan_zip_files_safe(full, base, root_real, prot, plan)?
+    let (shown, dest) = match into(base + ".zip") { Ok(p) => p; Err(e) => return Err(d_err(500, "io", e)) }
+    let total_sz = write_zip_plan_direct(plan, dest)?
+    return Ok(base_codec::json_obj([
+      ("name", base_codec::json_str(shown)),
+      ("path", base_codec::json_str(dest)),
+      ("size", base_codec::json_int64(total_sz)),
+    ]))
   }
-  let (shown, dest) = match into(if st.is_dir { base + ".zip" } else { base }) { Ok(p) => p; Err(e) => return Err(d_err(500, "io", e)) }
+  if st.size > ZIP_MOST { return Err(zip_too_big()) }
+  let raw = match read_range_path(full, 0L, -1L) {
+    Ok((b, total, _)) if b.length().to_int64() == total => b
+    Ok(_) => return Err(d_err(409, "io_error", "the file changed while staging: try again"))
+    Err(_) => return Err(d_err(500, "io_error", "cannot read file to stage"))
+  }
+  let (shown, dest) = match into(base) { Ok(p) => p; Err(e) => return Err(d_err(500, "io", e)) }
   if !write_atomic_bytes(dest, raw) {
     return Err(d_err(500, "io_error", "cannot write staged file"))
   }
@@ -277,23 +551,26 @@ fn drive_op_stage_with_prot(data : String, prot : Array[String], viewer : DriveV
     ("path", base_codec::json_str(dest)),
     ("size", base_codec::json_int(raw.length())),
   ]
-  if !st.is_dir {
-    match base_codec::media_facts_bytes(raw) {
-      Some(facts) => {
-        fields.push(("width", base_codec::json_int(facts.width)))
-        fields.push(("height", base_codec::json_int(facts.height)))
-        match facts.duration { Some(d) => fields.push(("duration", base_codec::json_int64(d))); None => () }
-        match facts.frames { Some(n) => fields.push(("frames", base_codec::json_int64(n))); None => () }
-      }
-      None => ()
+  match base_codec::media_facts_bytes(raw) {
+    Some(facts) => {
+      fields.push(("width", base_codec::json_int(facts.width)))
+      fields.push(("height", base_codec::json_int(facts.height)))
+      match facts.duration { Some(d) => fields.push(("duration", base_codec::json_int64(d))); None => () }
+      match facts.frames { Some(n) => fields.push(("frames", base_codec::json_int64(n))); None => () }
     }
+    None => ()
   }
   Ok(base_codec::json_obj(fields))
 }
 
-// A file of the drive, or a folder zipped, to send in a chat (drive.ts `stage`): put where the chat's own uploads wait
-// for their message, by `into` (the uploads' name and place, host_sessions `upload_place`), as an upload is, so the
-// message takes it as it takes one. Answered with the name shown, its path and size.
-pub fn drive_op_stage(w : World, data : String, viewer : DriveViewer, root : String, rel : String, zip : Bool, anywhere : Bool, into : (String) -> Result[(String, String), String]) -> Result[base_codec::Json, DriveErr] {
-  drive_op_stage_with_prot(data, protected_dirs(w, data), viewer, root, rel, zip, anywhere, into)
+pub fn drive_op_stage(w : World, data : String, viewer : DriveViewer, root : String, rel : String, zip : Bool, anywhere : Bool, into : (String) -> Result[(String, String), String], helper_files : Option[HelperFiles] = None, stop : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> Result[base_codec::Json, DriveErr] {
+  let prot = protected_dirs(w, data)
+  if let Some(hf) = helper_files {
+    let backend = hf.live_backend(w, stop)
+    let words = drive_words(w, data, viewer)
+    if let Some(place) = helper_place_for(backend, data, prot, viewer, root, rel, anywhere, hf, words)? {
+      return helper_drive_stage(backend, prot, zip, place, into, hf, words)
+    }
+  }
+  drive_op_stage_with_prot(data, prot, viewer, root, rel, zip, anywhere, into)
 }

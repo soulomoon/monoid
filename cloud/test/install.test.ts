@@ -15,10 +15,36 @@ test("the installer braces every variable that words follow, so no shell takes a
   assert.match(script, /程序：\$\{app\}（/);
 });
 
+test("joining from a shell whose PATH lacks ~/.local/bin says how to run the command and prints the line to add, literally", () => {
+  const script = installScript("https://app.monoid.build", "stable", "en");
+  const block = /\n(if \[ -n "\$token" \] \|\| \[ -n "\$token_file" \]; then\n  case ":\$PATH:" in[\s\S]*?\nfi)\n/.exec(script)?.[1];
+  assert.ok(block, "the PATH hint's block");
+  const home = mkdtempSync(join(tmpdir(), "path-hint-"));
+  try {
+    // A PATH with a space in it, as a Mac's often has: none of it may end up in what the person is told to add.
+    const run = (path: string, shell: string) => spawnSync("/bin/sh", ["-c", `token=t token_file= os=Linux product=monoid HOME='${home}' SHELL='${shell}'\nPATH='${path}'\n${block}`], { encoding: "utf8" });
+    const said = run(`/usr/bin:/bin:${home}/my tools/bin`, "/bin/zsh");
+    assert.equal(said.status, 0, said.stderr);
+    const lines = said.stdout.split("\n");
+    assert.match(lines[0]!, new RegExp(`${home}/\\.local/bin isn't on this terminal's PATH yet.*run ${home}/\\.local/bin/monoid for now.*to ~/\\.zshrc`));
+    assert.equal(lines[1], `    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc`);
+    assert.equal(run(`/usr/bin:/bin`, "/bin/bash").stdout.split("\n")[1], `    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`);
+    assert.equal(run(`/usr/bin:${home}/.local/bin:/bin`, "/bin/zsh").stdout, "", "nothing said where it is on PATH");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("without a token the installer only updates a station already in a workspace", () => {
   const script = installScript("https://ember.test");
-  assert.match(script, /if \[ -z "\$token" \] && \[ ! -f "\$cur\/mesh\/cloud.json" \]; then/);
-  assert.match(script, /if \[ -n "\$token" \]; then\n  echo "加入 workspace…"/);
+  assert.match(script, /if \[ -z "\$token" \] && \[ -z "\$token_file" \] && \[ ! -f "\$cur\/mesh\/cloud.json" \]; then/);
+  assert.match(script, /if \[ -n "\$token" \] \|\| \[ -n "\$token_file" \]; then\n  echo "加入 workspace…"/);
+});
+
+test("the installer passes only the enrollment file path to the station CLI", () => {
+  const script = installScript("https://ember.test");
+  assert.match(script, /set -- --token-file "\$token_file"/);
+  assert.doesNotMatch(script, /cat "\$token_file"/);
 });
 
 test("an update hands over to the new release only when the running station says it can and its service is unchanged", () => {
@@ -44,6 +70,10 @@ test("an update started inside the station restarts it in the background, and on
 
 test("the releases bucket serves the station's releases and the apps' builds, and nothing else", () => {
   assert.equal(releaseType("stillfail-station-linux-x64.tar.gz"), "application/gzip");
+  assert.equal(releaseType("stillfail-station-linux-x64.tar.xz"), "application/x-xz");
+  assert.equal(releaseType("beta/stillfail-station-darwin-arm64.tar.xz"), "application/x-xz");
+  assert.equal(sharedRelease("stillfail-station-darwin-arm64.tar.xz"), true);
+  assert.equal(sharedRelease("beta/stillfail-station-linux-arm64.tar.xz"), true);
   // The last release from before the rename, for installers from before it.
   assert.equal(releaseType("ember-station-linux-x64.tar.gz"), null);
   assert.equal(releaseType("other-station-linux-x64.tar.gz"), null);
@@ -54,6 +84,8 @@ test("the releases bucket serves the station's releases and the apps' builds, an
   assert.equal(releaseType("node/other.tar.gz"), null);
   assert.equal(releaseType("desktop/stillfail-mac.yml"), "text/yaml; charset=utf-8");
   assert.equal(releaseType("desktop/stillfail-0.1.1092-arm64-mac.zip"), "application/zip");
+  assert.equal(releaseType("desktop/stillfail-0.1.1092-arm64-mac.dmg"), "application/x-apple-diskimage");
+  assert.equal(releaseType("desktop/monoid-beta-0.1.1092-arm64-mac.dmg"), "application/x-apple-diskimage");
   assert.equal(releaseType("desktop/stillfail-0.1.1092-arm64-mac.zip.blockmap"), "application/octet-stream");
   // The Mac app's own updater's feeds (mbui's, in the Electron app's place), naming the zips above.
   assert.equal(releaseType("mac/latest.json"), "application/json");
@@ -331,7 +363,7 @@ test("the release says which channel it came from, for the station to go back fr
   try {
     const beta = m.run(["tok"], { STILLFAIL_CHANNEL: "beta" });
     assert.equal(beta.status, 0, beta.out);
-    assert.match(beta.said, /curl .*\/releases\/beta\/stillfail-station-darwin-arm64\.tar\.gz/);
+    assert.match(beta.said, /curl .*\/releases\/beta\/stillfail-station-darwin-arm64\.tar\.xz/);
     assert.equal(readFileSync(join(m.home, ".stillfail", "app", "CHANNEL"), "utf8"), "beta\n");
     // In a workspace now: updated without a token, on a channel it does not know (the stable one).
     mkdirSync(join(m.home, ".stillfail", "mesh"), { recursive: true });
@@ -559,12 +591,13 @@ printf 200
 `, { mode: 0o755 });
   };
   const pauses = { STILLFAIL_DOWNLOAD_PAUSES: "0 0 0" };
-  for (const [name, said, ok, tries] of [
-    ["broken twice", ["35", "35"], true, 3],
-    ["a gateway's 503, then broken", ["503", "35"], true, 3],
-    ["broken every time", ["35", "35", "35", "35"], false, 4],
-    ["not found", ["404"], false, 1],
-    ["a server's error", ["500"], false, 1],
+  for (const [name, said, ok, tries, agains] of [
+    ["broken twice", ["35", "35"], true, 3, 2],
+    ["a gateway's 503, then broken", ["503", "35"], true, 3, 2],
+    ["broken every time", ["35", "35", "35", "35"], false, 4, 3],
+    ["not found (.tar.xz falls back to .tar.gz)", ["404", "404"], false, 2, 0],
+    ["tar.xz 404 falls back to tar.gz", ["404"], true, 2, 0],
+    ["a server's error", ["500"], false, 1, 0],
   ] as const) {
     const m = machine();
     try {
@@ -572,7 +605,7 @@ printf 200
       const done = m.run(["tok"], pauses);
       assert.equal(done.status === 0, ok, `${name}: ${done.out}`);
       assert.equal(done.said.match(/^curl /gm)?.length, tries, `${name}: ${done.said}`);
-      assert.equal(done.out.match(/下载中断，0 秒后重试/g)?.length ?? 0, tries - 1, `${name}: ${done.out}`);
+      assert.equal(done.out.match(/下载中断，0 秒后重试/g)?.length ?? 0, agains, `${name}: ${done.out}`);
       assert.equal(existsSync(join(m.home, ".stillfail", "app", "VERSION")), ok, name);
     } finally {
       m.done();
@@ -2127,4 +2160,232 @@ test("nohup rollback waits for slow-exiting candidate holding flock(run/station.
     ms.done();
   }
 });
+
+test("install.sh download() uses parallel byte ranges, resumes mid-chunk disconnects, and restarts cleanly on ETag change", async (t) => {
+  const { createServer } = await import("node:http");
+  const { execFile } = await import("node:child_process");
+  const script = installScript("https://app.still.fail", "stable", "en");
+  const startIdx = script.indexOf("dl_size()");
+  const endIdx = script.indexOf("sha256_of()");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "download helpers found");
+  const dlBlock = script.slice(startIdx, endIdx);
+
+  const payloadV1 = Buffer.alloc(64 * 1024);
+  for (let i = 0; i < payloadV1.length; i++) payloadV1[i] = (i * 13 + (i >> 7)) & 255;
+  const payloadV2 = Buffer.alloc(64 * 1024);
+  for (let i = 0; i < payloadV2.length; i++) payloadV2[i] = ((i * 29 + 7) ^ (i >> 5)) & 255;
+
+  let activePayload = payloadV1;
+  let activeEtag: string | null = '"etag-v1"';
+  let dropOffsets = new Set<number>();
+  let flipAfterRequests = 0;
+  let requestCount = 0;
+  let totalBytesSent = 0;
+  const seenRanges: string[] = [];
+
+  const server = createServer((req, res) => {
+    requestCount++;
+    if (flipAfterRequests > 0 && requestCount === flipAfterRequests) {
+      activePayload = payloadV2;
+      activeEtag = activeEtag ? '"etag-v2"' : null;
+    }
+    const range = req.headers.range;
+    const ifRange = req.headers["if-range"];
+    if (range) seenRanges.push(`${range}|${ifRange ?? ""}`);
+    const baseHeaders: Record<string, string> = {
+      "content-type": "application/octet-stream",
+      "accept-ranges": "bytes",
+    };
+    if (activeEtag) baseHeaders.etag = activeEtag;
+    if (range && (!ifRange || (activeEtag !== null && ifRange === activeEtag))) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (m) {
+        const s = Number(m[1]);
+        const e = m[2] ? Math.min(Number(m[2]), activePayload.length - 1) : activePayload.length - 1;
+        if (s >= activePayload.length || s > e) {
+          res.writeHead(416, { "content-range": `bytes */${activePayload.length}` }).end();
+          return;
+        }
+        const slice = activePayload.subarray(s, e + 1);
+        res.writeHead(206, {
+          ...baseHeaders,
+          "content-range": `bytes ${s}-${e}/${activePayload.length}`,
+          "content-length": String(slice.length),
+        });
+        if (dropOffsets.has(s) && slice.length > 4096) {
+          dropOffsets.delete(s);
+          totalBytesSent += 4096;
+          res.write(slice.subarray(0, 4096), () => res.socket?.destroy());
+          return;
+        }
+        totalBytesSent += slice.length;
+        res.end(slice);
+        return;
+      }
+    }
+    res.writeHead(200, {
+      ...baseHeaders,
+      "content-length": String(activePayload.length),
+    });
+    if (dropOffsets.has(-1)) {
+      dropOffsets.delete(-1);
+      totalBytesSent += 8192;
+      res.write(activePayload.subarray(0, 8192), () => res.socket?.destroy());
+      return;
+    }
+    totalBytesSent += activePayload.length;
+    res.end(activePayload);
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/releases/test.tar.xz`;
+  const dir = mkdtempSync(join(tmpdir(), "dl-range-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runner = join(dir, "run.sh");
+  writeFileSync(runner, `#!/bin/sh\nset -eu\ntmp="${dir}/tmp"\nmkdir -p "$tmp"\n${dlBlock}\ndownload "$1" "$2" -fL --progress-bar\n`, { mode: 0o755 });
+
+  const runDl = (out: string, env: Record<string, string>) =>
+    new Promise<{ code: number; out: string }>((resolve) =>
+      execFile("sh", [runner, url, out], { env: { ...process.env, STILLFAIL_DOWNLOAD_PAUSES: "0 0 0", ...env }, timeout: 30_000 }, (e, stdout, stderr) =>
+        resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: stdout + stderr }),
+      ),
+    );
+
+  // 1. Parallel 4-chunk download with mid-chunk disconnects at chunks 1 (16384) and 2 (32768).
+  activePayload = payloadV1;
+  activeEtag = '"etag-v1"';
+  dropOffsets = new Set([16384, 32768]);
+  flipAfterRequests = 0;
+  requestCount = 0;
+  totalBytesSent = 0;
+  seenRanges.length = 0;
+  const out1 = join(dir, "out1.bin");
+  const r1 = await runDl(out1, { STILLFAIL_DOWNLOAD_JOBS: "4", STILLFAIL_DOWNLOAD_MIN_PARALLEL: "16384" });
+  assert.equal(r1.code, 0, r1.out);
+  assert.equal(sha256Of(out1), createHash("sha256").update(payloadV1).digest("hex"), "parallel assembled bytes match");
+  // Verify chunk 1 resumed at 16384+4096=20480 and chunk 2 at 32768+4096=36864 with If-Range.
+  assert.ok(seenRanges.some((x) => x.startsWith("bytes=20480-32767|\"etag-v1\"")), `expected resume at 20480: ${seenRanges.join(", ")}`);
+  assert.ok(seenRanges.some((x) => x.startsWith("bytes=36864-49151|\"etag-v1\"")), `expected resume at 36864: ${seenRanges.join(", ")}`);
+
+  // 2. ETag changes mid-download: If-Range mismatch triggers 200 and clean restart onto v2.
+  activePayload = payloadV1;
+  activeEtag = '"etag-v1"';
+  dropOffsets = new Set();
+  flipAfterRequests = 3;
+  requestCount = 0;
+  totalBytesSent = 0;
+  seenRanges.length = 0;
+  const out2 = join(dir, "out2.bin");
+  const r2 = await runDl(out2, { STILLFAIL_DOWNLOAD_JOBS: "4", STILLFAIL_DOWNLOAD_MIN_PARALLEL: "16384" });
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(sha256Of(out2), createHash("sha256").update(payloadV2).digest("hex"), "ETag change restarted cleanly to v2");
+
+  // 3. Single-stream resume when STILLFAIL_DOWNLOAD_JOBS=1 and initial 200 drops after 8192 bytes.
+  activePayload = payloadV1;
+  activeEtag = '"etag-v1"';
+  dropOffsets = new Set([-1]);
+  flipAfterRequests = 0;
+  requestCount = 0;
+  totalBytesSent = 0;
+  seenRanges.length = 0;
+  const out3 = join(dir, "out3.bin");
+  const r3 = await runDl(out3, { STILLFAIL_DOWNLOAD_JOBS: "1" });
+  assert.equal(r3.code, 0, r3.out);
+  assert.equal(sha256Of(out3), createHash("sha256").update(payloadV1).digest("hex"), "single-stream resumed bytes match");
+  assert.ok(seenRanges.some((x) => x.startsWith("bytes=8192-|\"etag-v1\"")), `expected single-stream resume at 8192: ${seenRanges.join(", ")}`);
+
+  // 4. Single-stream ETag change (probe gets v1, resume gets 200 v2 -> curl -C exits 33 -> restarts cleanly onto v2).
+  activePayload = payloadV1;
+  activeEtag = '"etag-v1"';
+  dropOffsets = new Set();
+  flipAfterRequests = 2;
+  requestCount = 0;
+  seenRanges.length = 0;
+  const out4 = join(dir, "out4.bin");
+  const r4 = await runDl(out4, { STILLFAIL_DOWNLOAD_JOBS: "4", STILLFAIL_DOWNLOAD_MIN_PARALLEL: "999999" });
+  assert.equal(r4.code, 0, r4.out);
+  assert.equal(sha256Of(out4), createHash("sha256").update(payloadV2).digest("hex"), "single-stream ETag change restarted cleanly to v2");
+
+  // 5. Missing ETag never splices byte 0 of v1 with remaining bytes of v2.
+  activePayload = payloadV1;
+  activeEtag = null;
+  dropOffsets = new Set();
+  flipAfterRequests = 2;
+  requestCount = 0;
+  seenRanges.length = 0;
+  const out5 = join(dir, "out5.bin");
+  const r5 = await runDl(out5, { STILLFAIL_DOWNLOAD_JOBS: "4", STILLFAIL_DOWNLOAD_MIN_PARALLEL: "16384" });
+  assert.equal(r5.code, 0, r5.out);
+  assert.equal(sha256Of(out5), createHash("sha256").update(payloadV2).digest("hex"), "missing ETag fetched complete v2 without splicing");
+});
+
+test("install.sh dl_size() stays numeric and silent when a segment vanishes mid-read", async (t) => {
+  const { execFile } = await import("node:child_process");
+  const script = installScript("https://app.still.fail", "beta", "zh");
+  const startIdx = script.indexOf("dl_size()");
+  const endIdx = script.indexOf("dl_retryable()");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "dl_size helper found");
+  const dlSizeFn = script.slice(startIdx, endIdx);
+
+  const dir = mkdtempSync(join(tmpdir(), "dl-size-toctou-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bigFile = join(dir, "big.bin");
+  writeFileSync(bigFile, Buffer.alloc(1_048_576));
+  const segFile = join(dir, "seg.1");
+  writeFileSync(segFile, "partial-segment");
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.BASH_ENV;
+  delete cleanEnv.ENV;
+  const runShell = (shell: string, body: string, args: string[]) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) =>
+      execFile(
+        shell,
+        [...(shell === "bash" ? ["--noprofile", "--norc"] : []), "-c", `set -eu\n${body}`, "_", ...args],
+        { env: cleanEnv, timeout: 10_000 },
+        (e, stdout, stderr) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, stdout, stderr }),
+      ),
+    );
+
+  // 1. POSIX sh: exact decimal size for >= 1 MiB file, 0 for missing path, and silent 0 when open() fails after [ -f ].
+  const shRes = await runShell(
+    "sh",
+    `${dlSizeFn}
+big=$(dl_size "$1")
+miss=$(dl_size "$2")
+dl_got=10
+dl_got=$((dl_got + $(dl_size "$2")))
+printf '%s %s %s\n' "$big" "$miss" "$dl_got"
+`,
+    [bigFile, join(dir, "missing.seg")],
+  );
+  assert.equal(shRes.code, 0, shRes.stderr);
+  assert.equal(shRes.stderr, "", "POSIX sh dl_size emitted no stderr");
+  assert.equal(shRes.stdout.trim(), "1048576 0 10");
+
+  // 2. Deterministic TOCTOU under bash: seg.1 is unlinked right after `[ -f "$1" ]` succeeds and before `< "$1"` opens it.
+  const bashRes = await runShell(
+    "bash",
+    `${dlSizeFn}
+f=$1
+[() {
+  if test "$1" = "-f" && test "$2" = "$f"; then
+    rm -f "$f"
+    return 0
+  fi
+  builtin [ "$@"
+}
+dl_got=42
+sz=$(dl_size "$f")
+dl_got=$((dl_got + \${sz:-0}))
+printf '%s %s\n' "$sz" "$dl_got"
+`,
+    [segFile],
+  );
+  assert.equal(bashRes.code, 0, bashRes.stderr);
+  assert.equal(bashRes.stderr, "", "vanished segment must not leak shell redirect errors");
+  assert.equal(bashRes.stdout.trim(), "0 42");
+  assert.equal(existsSync(segFile), false, "TOCTOU hook must have unlinked seg.1 mid-dl_size");
+});
+
 

@@ -130,8 +130,10 @@ fn ClientCore::apply_lock_chain_for_workspace(
 
   let c = self.verified_lock_crypto()
   let kept_hashes : Map[String, Bool] = Map::new()
+  let prev_active_hashes : Array[String] = []
   for i in 0..<cur_kept_entries.length() {
     let h = lock_entry_hash(cur_kept_entries[i], c)
+    prev_active_hashes.push(h)
     if h.length() > 0 {
       kept_hashes.set(h, true)
     }
@@ -178,7 +180,17 @@ fn ClientCore::apply_lock_chain_for_workspace(
             Err(msg) => return Err(msg)
           }
         }
-        return verify_workspace_lock(cur_kept_entries, root_hash, votes=lock::Votes::Roles, now=now, c=c)
+        return match verify_workspace_lock(cur_kept_entries, root_hash, votes=lock::Votes::Roles, now=now, c=c) {
+          Ok(v) => {
+            // (what `hold` forks at every hold tried again, the lock read again as it was: below)
+            self.moved_by_self_soon(target_ws)
+            self.bind_and_keep_person_soon(target_ws)
+            self.own_lock_soon(target_ws)
+            self.reconcile_lock_pending_on_hold(target_ws, v.chain.entries, v.chain.hashes, v.state.disabled, v.state.stations.length())
+            Ok(v)
+          }
+          Err(why) => Err(why)
+        }
       }
       None => {
         let msg = "no valid lock entries"
@@ -349,9 +361,15 @@ fn ClientCore::apply_lock_chain_for_workspace(
       // If SQLite fails, memory stays at the prior committed state so retrying the same head succeeds cleanly.
       // (a root put in place of another: what the TypeScript core keeps of the old one's safe mode let go of in the same
       // transaction, made again by it of the new, `keepSafe`; neither written where the other is not)
-      match self.persist_lock_state_for_workspace(target_ws, Some(v.state), Some(v.state.genesis), v.chain.entries, final_aside, cur_seen, cloud_only=next_cloud_only, drop_safe=swapping || moved_now || moved_before, kept=kept) {
+      match self.persist_lock_state_for_workspace(target_ws, Some(v.state), Some(v.state.genesis), v.chain.entries, final_aside, cur_seen, cloud_only=next_cloud_only, drop_safe=swapping || moved_now || moved_before, kept=kept, clear_pending=swapping) {
         Ok(_) => ()
         Err(msg) => return Err(msg)
+      }
+      if swapping {
+        if target_ws == self.workspace {
+          self.lock_pending.items.clear()
+        }
+        self.touch_lock_pending_topics(target_ws)
       }
       self.moved_install(target_ws, made)
 
@@ -413,14 +431,44 @@ fn ClientCore::apply_lock_chain_for_workspace(
           true
         }
         // (the exact move this holding made, and the entries it put on the chain: a write of one of them stands
-        // across it, `fence_broken`; one that took this device out of trust or into safe mode moves no write on)
+        // across it, `fence_broken`; one that took this device out of trust or into safe mode moves no write on.
+        // `person_only` requires the previous active chain to be a strict prefix of the new active chain and
+        // every appended suffix entry to have kind `"person"`, so any fork flip rejects stale write fences.)
         let newly : Array[String] = []
         for i in 0..<v.chain.hashes.length() {
           if kept_hashes.get(v.chain.hashes[i]).is_none() {
             newly.push(v.chain.hashes[i])
           }
         }
-        self.lock_auth_moved(target_ws, prev_safe, next_safe, prev_trusted, next_trusted, sec_changed, newly)
+        let mut strict_prefix = prev_active_hashes.length() > 0 && prev_active_hashes.length() < v.chain.hashes.length()
+        if strict_prefix {
+          for i in 0..<prev_active_hashes.length() {
+            if prev_active_hashes[i].length() == 0 || prev_active_hashes[i] != v.chain.hashes[i] {
+              strict_prefix = false
+              break
+            }
+          }
+        }
+        let mut suffix_all_person = strict_prefix
+        if suffix_all_person {
+          for i in prev_active_hashes.length()..<v.chain.hashes.length() {
+            if i < v.chain.entries.length() {
+              match form::json_field(Some(v.chain.entries[i]), "kind") {
+                Some(form::Json::Str(k)) => if k != "person" { suffix_all_person = false }
+                _ => suffix_all_person = false
+              }
+            } else {
+              suffix_all_person = false
+            }
+          }
+        }
+        let person_only = suffix_all_person && prev_safe == next_safe && prev_trusted == next_trusted
+        let roster = if strict_prefix && !moved_before && !moved_now {
+          vault_chain_roster_change(v.chain.entries, prev_active_hashes.length(), self.device_id)
+        } else {
+          None
+        }
+        self.lock_auth_moved(target_ws, prev_safe, next_safe, prev_trusted, next_trusted, sec_changed, newly, person_only=person_only, vault_roster=roster)
       }
       self.outbox.tell(CoreEvent::LockUpdated(
         target_ws,
@@ -437,6 +485,18 @@ fn ClientCore::apply_lock_chain_for_workspace(
         self.wake_paused_stations_on_lock_change(target_ws)
         // (a vault's version told before the lock that takes it came: held now)
         self.vault_come(target_ws)
+      } else {
+        // 1:1 `views/lock.ts` `hold`: even when the chain head did not change on a fresh read, what it forks at every
+        // hold is tried again now that stations, builds or the person's own lock may be ready: automatic handover, the
+        // person's binding (`bindPerson`, tried again whenever the lock is read: no timer of its own), their devices kept
+        // to it, and their own lock (`ownLockFor`)
+        self.moved_by_self_soon(target_ws)
+        self.bind_and_keep_person_soon(target_ws)
+        self.own_lock_soon(target_ws)
+      }
+      self.reconcile_lock_pending_on_hold(target_ws, v.chain.entries, v.chain.hashes, v.state.disabled, v.state.stations.length())
+      if !v.state.disabled && v.state.moved.is_none() {
+        self.replay_displaced_lock_acts(target_ws, v.state.genesis, final_aside)
       }
       Ok(v)
     }
@@ -675,7 +735,14 @@ fn ClientCore::lock_auth_moved(
   next_trusted : Bool,
   sec_changed : Bool,
   newly : Array[String],
+  person_only : Bool = false,
+  vault_roster : Option[VaultRosterChange] = None,
 ) -> Unit {
+  let same_trust = prev_safe == next_safe && prev_trusted && next_trusted
+  if !same_trust {
+    self.vault_wipe_keys(Some(ws))
+  }
+  let resume_vault = self.vault_roster_handoff(ws, vault_roster, same_trust && sec_changed)
   let enter_safe = (!prev_safe && next_safe) || (prev_trusted && !next_trusted)
   let exit_safe = (prev_safe && !next_safe) || (!prev_trusted && next_trusted)
   let next_ag = (self.auth.workspace_auth_gen(ws) + 1).to_int64()
@@ -694,11 +761,17 @@ fn ClientCore::lock_auth_moved(
   }
   let gen_from = self.auth.workspace_auth_gen(ws)
   if sec_changed {
-    let _ = self.auth.bump_workspace_and_vault(ws)
+    if same_trust && vault_roster.is_some() {
+      self.vault.handoff_ws = Some(ws)
+    }
+    let _ = self.auth.bump_workspace_and_vault(ws, dependent_workspaces=self.vault_dependents(ws))
   } else {
-    let _ = self.auth.bump_workspace(ws)
+    let _ = self.auth.bump_workspace(ws, dependent_workspaces=self.vault_dependents(ws))
   }
-  self.note_lock_gen_move(ws, gen_from, self.auth.workspace_auth_gen(ws), enter_safe, newly)
+  self.vault.handoff_ws = None
+  resume_vault()
+  self.vault_prune_keys()
+  self.note_lock_gen_move(ws, gen_from, self.auth.workspace_auth_gen(ws), enter_safe, newly, person_only=person_only)
   if enter_safe {
     self.pause_workspace_streams_if_unadmitted(ws)
     match self.on_credential_refresh {

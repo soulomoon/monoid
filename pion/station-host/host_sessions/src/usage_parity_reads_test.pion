@@ -1,5 +1,7 @@
 import "base_codec"
 import "builders_core"
+import "builders_legacy"
+import "builders_stateful"
 import "host_shim"
 import "readops_core"
 import "readops_local"
@@ -56,14 +58,101 @@ test "comma-task-page: outflow_messages messagesOnly skips edits and merges ordi
   debug_assert(raw_msgs.length() == 2 && field(raw_msgs[0], "kind") == "edit" && field(raw_msgs[1], "kind") == "edit", "raw mode returns edits")
   debug_assert(base_codec::json_get(raw, "messagesOnly").is_none(), "raw mode omits messagesOnly")
 
+  let mut ord_sql = ""
+  let mut ord_params : Array[base_codec::Json] = []
+  let mut let_sql = ""
+  let mut let_params : Array[base_codec::Json] = []
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("FROM entries") && sql.contains("letter IS NULL") {
+      ord_sql = sql
+      ord_params = params
+    }
+    if sql.contains("FROM entries") && sql.contains("letter IS NOT NULL") {
+      let_sql = sql
+      let_params = params
+    }
+  }))
   let p1 = ask(0, 2, true)
+  db.set_query_observer(None)
   let m1 = match base_codec::json_get(p1, "messages") { Some(Arr(xs)) => xs; _ => [] }
   debug_assert(m1.length() == 2 && ad_num(m1[0], "n") == 1L && field(m1[0], "text") == "ordinary" && ad_num(m1[1], "n") == 4L && field(m1[1], "text") == "letter", "messagesOnly merges ordinary+letter in order")
   debug_assert(prop(p1, "messagesOnly") is Bool(true) && prop(p1, "more") is Bool(true) && ad_num(p1, "last") == 5L, "messagesOnly metadata")
   let p2 = ask(4, 2, true)
   let m2 = match base_codec::json_get(p2, "messages") { Some(Arr(xs)) => xs; _ => [] }
   debug_assert(m2.length() == 1 && ad_num(m2[0], "n") == 5L && field(m2[0], "text") == "last", "second page gets n=5")
+  // Verify EXPLAIN QUERY PLAN on observer-captured production SQL uses entries_said and entries_letters indexes.
+  debug_assert(ord_sql != "" && let_sql != "", "captured production entries SQL")
+  let plan_ord = uc_plan(db, ord_sql, ord_params)
+  let plan_let = uc_plan(db, let_sql, let_params)
+  debug_assert(plan_ord.contains("entries_said"), "ordinary plan uses entries_said: " + plan_ord)
+  debug_assert(plan_let.contains("entries_letters"), "letter plan uses entries_letters: " + plan_let)
   db.close()
+
+  // Long letter edit tail (>64 edits) errors with page letter lookup pending until Letters::step completes.
+  let db2 = ur_db()
+  let _ = db2.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','A','ann@x','claude','cc','/w','a',1,1,NULL)", [])
+  let _ = db2.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'ember','CHAT','100.2','A chat','ann@x',1,'a')", [])
+  let _ = db2.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", [])
+  match db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..=66 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,?1,'edit',1,?2,'person','ann@x','e',?1)", [base_codec::json_int(n), base_codec::json_str(letter)])?
+    }
+    let _ = t.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,67,'message',NULL,?1,'person','ann@x','after edits',67)", [base_codec::json_str(letter)])?
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+  let ask2 = base_codec::json_obj([("thread", base_codec::json_int(1)), ("after", base_codec::json_int(0)), ("limit", base_codec::json_int(1)), ("messagesOnly", base_codec::json_bool(true))])
+  match readops_usage::outflow_messages(db2, ur_client(), "/tmp", "/", ask2) {
+    Err(e) => debug_assert(read_err(e).contains("page letter lookup pending"), "expected pending letter lookup: " + read_err(e))
+    Ok(_) => panic("expected page letter lookup pending for 66 letter edits")
+  }
+  let letters_b = builders_stateful::Letters::new(db2)
+  let mut lsteps = 0
+  while true {
+    lsteps += 1
+    debug_assert(lsteps < 20, "bounded letter steps")
+    match letters_b.step(1L, limit=64) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(_) => panic("letters_b.step failed")
+    }
+  }
+  let after_l = match readops_usage::outflow_messages(db2, ur_client(), "/tmp", "/", ask2) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  let lm = match base_codec::json_get(after_l, "messages") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(lm.length() == 1 && field(lm[0], "text") == "after edits", "prepared letter page resolves n=67")
+  db2.close()
+
+  // Legacy ordinary edit boundary: 64 edits succeed without legacy_said, 65 edits require legacy said backfill.
+  for edits in [64, 65] {
+    let db3 = ur_db()
+    let _ = db3.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','A','ann@x','claude','cc','/w','a',1,1,NULL)", [])
+    let _ = db3.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'ember','CHAT','100.3','A chat','ann@x',1,'a')", [])
+    let _ = db3.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", [])
+    match db3.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..=edits {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,?1,'edit',1,NULL,'person','ann@x','e',?1)", [base_codec::json_int(n)])?
+      }
+      let _ = t.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,?1,'message',NULL,NULL,'person','ann@x','kept',?1)", [base_codec::json_int(edits + 1)])?
+      Ok(())
+    }) { Ok(_) => (); Err(e) => panic(e.message) }
+    lp_install_legacy_said(db3)
+    let _ = db3.exec("DROP INDEX entries_said")
+    let res = readops_usage::outflow_messages(db3, ur_client(), "/tmp", "/", ask2)
+    if edits == 64 {
+      let j = match res { Ok(v) => v; Err(e) => panic("64 edits should succeed: " + read_err(e)) }
+      let ms = match base_codec::json_get(j, "messages") { Some(Arr(xs)) => xs; _ => [] }
+      debug_assert(ms.length() == 1 && field(ms[0], "text") == "kept", "64 edits returns kept")
+    } else {
+      match res {
+        Err(e) => debug_assert(read_err(e).contains("legacy said lookup pending"), "65 edits errors pending: " + read_err(e))
+        Ok(_) => panic("65 edits should require legacy said lookup")
+      }
+      lp_drain_said(db3)
+      let j2 = match readops_usage::outflow_messages(db3, ur_client(), "/tmp", "/", ask2) { Ok(v) => v; Err(e) => panic(read_err(e)) }
+      let ms2 = match base_codec::json_get(j2, "messages") { Some(Arr(xs)) => xs; _ => [] }
+      debug_assert(ms2.length() == 1 && field(ms2[0], "text") == "kept", "65 edits resolves after said_step")
+    }
+    db3.close()
+  }
 }
 
 test "usage-since-statistics & usage-visibility-read: usage_at covering index plan and home vs non-home visibility" {

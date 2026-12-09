@@ -4,6 +4,18 @@ import "host_runtime"
 struct ChromeSiteAuthenticator {
   stop : host_runtime::CancelToken
   live : AtomicInt
+  changes : host_runtime::Mailbox[SiteKeyChange]
+}
+
+enum SiteKeyEdit {
+  PutKeys(ImmArray[String])
+  TakeKeys(ImmArray[String])
+}
+
+struct SiteKeyChange {
+  context : String
+  edit : SiteKeyEdit
+  done : Channel[Result[ImmArray[String],String]]
 }
 
 struct SiteKeyTab {
@@ -24,7 +36,8 @@ fn ChromeHost::ensure_site_authenticator(self : ChromeHost, w : World, children 
   if let Some(auth) = self.site_auth {
     if auth.live.load() != 0 { return Ok(()) }
   }
-  let auth = ChromeSiteAuthenticator::{stop:host_runtime::CancelToken::new(),live:AtomicInt::new(1)}
+  let changes : host_runtime::Mailbox[SiteKeyChange] = host_runtime::Mailbox::new(16)?
+  let auth = ChromeSiteAuthenticator::{stop:host_runtime::CancelToken::new(),live:AtomicInt::new(1),changes}
   let ready : Channel[Result[Unit,String]] = Channel::new(1)
   let contexts = self.site_passkeys
   self.site_auth = Some(auth)
@@ -32,11 +45,32 @@ fn ChromeHost::ensure_site_authenticator(self : ChromeHost, w : World, children 
   match ready.recv_timeout(6500L) {
     Ok(Some(answer)) => answer
     _ => {
-      host_runtime::cancel(auth.stop)
+      auth.cancel()
       self.site_auth = None
       Err("Chrome's passkey listener did not start")
     }
   }
+}
+
+fn ChromeSiteAuthenticator::cancel(self : ChromeSiteAuthenticator) -> Unit {
+  host_runtime::cancel(self.stop)
+  self.changes.stop()
+}
+
+fn ChromeSiteAuthenticator::finish(self : ChromeSiteAuthenticator, w : World) -> Unit {
+  self.cancel()
+  while self.changes.try_recv() is Ok(Some(change)) {
+    let _ = change.done.send(Err("Chrome's passkey listener stopped"))
+  }
+  self.changes.release(w)
+  self.live.store(0)
+}
+
+fn ChromeHost::edit_keys(self : ChromeHost, context : String, edit : SiteKeyEdit) -> Result[ImmArray[String],String] {
+  let auth = match self.site_auth { Some(auth) => auth; None => return Err("Chrome's passkey listener is unavailable") }
+  let done : Channel[Result[ImmArray[String],String]] = Channel::new(1)
+  if !auth.changes.try_send(SiteKeyChange::{context,edit,done}) { return Err("Chrome's passkey listener is busy or stopping") }
+  done.recv().unwrap_or(Err("Chrome's passkey listener stopped"))
 }
 
 fn context_passkeys(contexts : Mutex[Map[String,Mutex[Map[String,String]]]], context : String) -> Option[Mutex[Map[String,String]]] {
@@ -54,6 +88,10 @@ fn ChromeHost::drop_site_context(self : ChromeHost, w : World, session : String)
     self.site_passkeys.unlock()
     if let Some(p) = self.running() {
       let _ = chrome_cdp_call(w,p,"Target.disposeBrowserContext",base_codec::json_obj([input_word("browserContextId",context)]))
+      if let Ok(ledger) = browser_grant_ledger(self.data) {
+        ledger.forget_chrome_context(session,p.ws)
+        let _ = ledger.save(self.data)
+      }
     }
   }
 }
@@ -167,7 +205,7 @@ fn share_site_key(socket : SiteKeySocket, tabs : Map[String,SiteKeyTab], keys : 
   for other in tabs.keys() {
     let tab = tabs[other]
     if other == sid || tab.context != context { continue }
-    chrome_install_passkey(fn(method : String, fields : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] {
+    let _ = install_chrome_passkey(fn(method : String, fields : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] {
       socket.ask(other,method,fields)
     },tab.auth,raw)
   }
@@ -176,9 +214,9 @@ fn share_site_key(socket : SiteKeySocket, tabs : Map[String,SiteKeyTab], keys : 
 fn run_site_keys(w : World, ws : String, contexts : Mutex[Map[String,Mutex[Map[String,String]]]], auth : ChromeSiteAuthenticator, ready : Channel[Result[Unit,String]]) -> Unit {
   let conn = hc_ws_connect(ws.as_cstr(),3000)
   let _ = ws.length()
-  if conn == 0L { auth.live.store(0); let _ = ready.send(Err("the browser's DevTools did not answer")); return }
+  if conn == 0L { auth.finish(w); let _ = ready.send(Err("the browser's DevTools did not answer")); return }
   let wake = host_runtime::subscribe(auth.stop)
-  if wake < 0 { hc_ws_close(conn); auth.live.store(0); let _ = ready.send(Err("the browser is stopping")); return }
+  if wake < 0 { hc_ws_close(conn); auth.finish(w); let _ = ready.send(Err("the browser is stopping")); return }
   let socket = SiteKeySocket::{conn,wake,next:1,events:[],overflow:false}
   let tabs : Map[String,SiteKeyTab] = Map::new()
   let filter = [base_codec::json_obj([input_word("type","page")]),base_codec::json_obj([("exclude",base_codec::json_bool(true))])]
@@ -191,8 +229,16 @@ fn run_site_keys(w : World, ws : String, contexts : Mutex[Map[String,Mutex[Map[S
         let pending = socket.events.copy()
         socket.events.clear()
         for doc in pending { site_key_event(socket,tabs,contexts,doc) }
+        if let Some(change) = auth.changes.receive() {
+          let _ = change.done.send(edit_site_keys(socket,tabs,contexts,change))
+          continue
+        }
         if socket.events.length() > 0 { continue }
-        let (op,bytes) = ws_read_once(conn,wake,0)
+        let (op,bytes) = ws_read_once(conn,auth.changes.fd,0)
+        if op == -2 && auth.changes.try_recv() is Ok(Some(change)) {
+          let _ = change.done.send(edit_site_keys(socket,tabs,contexts,change))
+          continue
+        }
         if op < 0 || op == 8 { break }
         if op == 1 && base_codec::json_parse(bytes.to_string()) is Ok(doc) { site_key_event(socket,tabs,contexts,doc) }
       }
@@ -202,5 +248,5 @@ fn run_site_keys(w : World, ws : String, contexts : Mutex[Map[String,Mutex[Map[S
   host_runtime::unsubscribe(w,auth.stop,wake)
   // Closing the sole auto-attach session releases any outstanding pauses.
   hc_ws_close(conn)
-  auth.live.store(0)
+  auth.finish(w)
 }

@@ -20,7 +20,6 @@ const { entryHash: stationHash, fold: stationFold } = await import("../../../sha
 const { MOVED_FROM_BUILD } = await import("../../../shared/moved-from.ts");
 const { Log, dev, ed, signed, viewerOf } = await import("../../../station/test/lock-moved-world.ts");
 const { key, signed: simSigned } = await import("../../../station/test/lock-world-sim.ts");
-const { HAND_OVER_FROM } = await import("../src/lock-handover.ts");
 const { entryHash, next } = await import("../src/lock.ts");
 const { httpError } = await import("../src/station/requests.ts");
 const { hex, utf8 } = await import("../src/util.ts");
@@ -37,7 +36,9 @@ type StationEntry = import("../../../shared/lock.ts").Entry;
 type CoreError = import("../src/error.ts").CoreError;
 
 const DAY = 86400;
-const T0 = HAND_OVER_FROM! + 30 * DAY;
+// (the date chains were handed over by themselves from while HAND_OVER_FROM was one: a host made for tests says
+// `handOverAuto` here, as no app's host hands one over now)
+const T0 = 1794614400 + 30 * DAY;
 const MINE = 7001;
 const seedOf = (n: number) => {
   const s = new Uint8Array(32);
@@ -94,6 +95,7 @@ async function setUp(o: Size) {
     host.advance(T0 * 1000 - host.nowMs());
     signIn(host);
     host.handOverByTests = false;
+    host.handOverAuto = true;
     now = Math.floor(host.nowMs() / 1000);
     host.storage.set(`personal-lock-${hex(utf8("s1"))}`, utf8(JSON.stringify(myLog)));
     host.storage.set("personal-signer-id", utf8(k.id));
@@ -332,7 +334,9 @@ test("(a), (c) a member's log one entry longer, and (a) the chain one entry long
       lockView(w.inner, "ws");
       lockView(w.inner, "ws");
       const entry = since(s).calls;
-      assert.ok((entry.fold_held_js ?? 0) <= 2, `(a) the chain checked once for the handover, once for the vaults: ${JSON.stringify(entry)}`);
+      // (and, its members bound to their own logs, once for the state in force read with those logs, src/lock-moved.ts
+      // `linearOf`, kept while it is the chain held)
+      assert.ok((entry.fold_held_js ?? 0) <= 3, `(a) the chain checked once for the handover, once for the vaults, once for the state in force: ${JSON.stringify(entry)}`);
       assert.equal(entry.state4_moved_js ?? 0, 1, `(a) the plan made once: ${JSON.stringify(entry)}`);
     }
     w.r.core.close();

@@ -33,7 +33,7 @@ CODE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # Error/refusal string patterns scanned only on lines that actually construct an error/refusal/reply.
 ERROR_CONSTRUCTOR = re.compile(
     r"\b(?:Err|refusal|said|said_json|reply|err_reply|parts_err|presets_error|finish_plain|reply_error|"
-    r"member_reply|make_quota|attempt_elsewhere|answer|send)\s*\("
+    r"member_reply|make_quota|attempt_elsewhere|answer|send|coded|coded_body|said_coded|generic|generic_body|no_route)\s*\("
 )
 LOG_CALL = re.compile(r"\b(?:io_eprintln|io_println|eprintln|println|log_\w+)\s*\(")
 
@@ -47,7 +47,7 @@ MSG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 _HTTP_503_CTOR = re.compile(
     r"(?:\b(?:Err|refusal|said|said_json|reply|err_reply|parts_err|presets_error|finish_plain|reply_error|"
-    r"member_reply)\s*\(\s*\(?|Reply::\{[^}]*status\s*:\s*)$"
+    r"member_reply|coded|generic)\s*\(\s*\(?|Reply::\{[^}]*status\s*:\s*)$"
 )
 _HTTP_503_MSG = re.compile(
     r'(?:"[^"]*(?:unavailable|not available|not supported|unsupported|not implemented|headless|not yet)[^"]*"'
@@ -125,6 +125,19 @@ def _enclosing_stmt(code_lines: list[str], idx: int) -> str:
     return "\n".join(reversed(parts))
 
 
+def _is_501_comparison(code_only: str, start: int, end: int) -> bool:
+    """Whether a `501` literal is only an equality/inequality check (e.g. `status == 501`, `501 != status`) rather than
+    constructing or returning an HTTP 501 response."""
+    before = code_only[:start].rstrip()
+    after = code_only[end:].lstrip()
+    return (
+        before.endswith("==")
+        or before.endswith("!=")
+        or after.startswith("==")
+        or after.startswith("!=")
+    )
+
+
 def tier_of(kind: str, guarded: bool = True) -> str:
     if kind in _STUB_KINDS:
         return "stub"
@@ -173,6 +186,8 @@ def scan_stubs_of(files: list[tuple[str, str]]) -> dict[str, Any]:
             if (kind == "http_501" and "501" not in code_only) or (kind == "not_implemented" and "not_implemented" not in code_only):
                 continue
             for m in pat.finditer(code_only):
+                if kind == "http_501" and _is_501_comparison(code_only, m.start(), m.end()):
+                    continue
                 hits.add((line_at(m.start()), kind))
 
         # 2. Refusal/error-message patterns (multiline-aware: checks enclosing call window, excludes pure log calls).

@@ -11,7 +11,9 @@
 // latest version held anywhere is brought to each station that lacks it (`spread`, `?copy=1`), as it is read or written
 // here. Where no station can take a write now (none in the workspace, none online, none holding vaults yet:
 // `localFallback`), it is kept here alone and brought to each as it is next read (`readStation`, `spreadAll`); a
-// station's refusal by the rules (a conflict, an invalid version) still fails the write.
+// station's refusal by the rules (a conflict, an invalid version) still fails the write. A new key (a vault keyed anew,
+// a member taken out, re-anchored) is never kept here alone where the workspace has a station: two devices would each
+// make one under the same epoch (`#rekey`).
 //
 // Topics:
 //   vaults {workspace}            the vaults this person is in, whether this device is set up, requests to approve
@@ -56,7 +58,7 @@
 //   oauthComplete {query}         what the browser came back with: their token written into `vault` (`{name}`)
 //   lock                          the unlocked keys forgotten now
 //   state                         the `vaults` topic's value, as a call
-import { Deferred, Effect, Option, Semaphore } from "effect";
+import { Deferred, Effect, Exit, Option, Semaphore } from "effect";
 import type { Inner } from "../core.ts";
 import { ulid } from "../accounts.ts";
 import { handlers, hooks } from "../core/execute.ts";
@@ -67,7 +69,7 @@ import { t } from "../i18n.ts";
 import { type Entry, Signer, canonical, entryHash } from "../lock.ts";
 import { keep } from "../lock-keep.ts";
 import { allFoldedDevices } from "../lock-moved.ts";
-import { OTHERS_MS, answersOf, askPerson, baseOf, tookOrRefused, deviceText, deviceVerifyCode, held as lockHeld, inForceOf, leftIn, lockSeen, movedHere, onBoundPerson, readSeen, reopenedIn, servesDeviceKeys, view as workspaceView, nameOf as workspaceName, KEYS_SHOWN, signerKnown, signerOf, signerShown, stateOf } from "./lock.ts";
+import { OTHERS_MS, answersOf, askPerson, baseOf, tookOrRefused, deviceText, deviceVerifyCode, held as lockHeld, inForceOf, leftIn, lockSeen, movedHere, onBoundPerson, readSeen, reopenedIn, servesDeviceKeys, servesDeviceKeysSaid, hubCarried, view as workspaceView, nameOf as workspaceName, KEYS_SHOWN, signerKnown, signerLoading, signerOf, signerShown, stateOf } from "./lock.ts";
 import { checkChain, crypto as personCrypto, personRules } from "../personal-lock.ts";
 import {
   type PreRegDeviceKey,
@@ -91,10 +93,10 @@ import type { AuthBoundary, Topic } from "../protocol.ts";
 import { StationAddr } from "../station/addr.ts";
 import { Priority } from "../sync/scheduler.ts";
 import type { SpanContext } from "../trace.ts";
-import { get, hex, isObject, sha256, utf8 } from "../util.ts";
+import { equal, fromUtf8, get, hex, isObject, sha256, utf8 } from "../util.ts";
 import {
   type BoxCert, type BrowseAnswer, type CrossListing, type Deny, type DiscoverableVault, type Grant, type Item, type JoinAsk, type JoinDismiss, type KeyAsk, type Listing, type Plain, type Request, type Save, type Scope, type Vault,
-  SCOPES, TAG, allows, askOk, askOwners, boxPublic, decrypt, encryptWith, fromWords, grantContext, itemContext, joinAskOk, joinDismissOk, keyContext, openSeal, recoveryNextKey, recoveryPair, recoverySignPair, recoveryWsTag, saveContext, rulesCrypto, sealWith, sign, signPersonRecoveryPub, signPersonSucceed, signedOk, toWords, trySealWith, usableBoxKey,
+  SCOPES, TAG, allows, askOk, askOwners, boxPublic, decrypt, encryptWith, fromWords, grantContext, itemContext, joinAskOk, joinDismissOk, keyContext, openSeal, readWords, recoveryNextKey, recoveryPair, recoverySignPair, recoveryWsTag, saveContext, rulesCrypto, sealWith, sign, signPersonRecoveryPub, signPersonSucceed, signedOk, toWords, trySealWith, usableBoxKey,
 } from "../vault/crypto.ts";
 // @ts-ignore: the MoonBit build's JS, untyped
 import * as rules from "../../../../rules/js/rules.js";
@@ -273,6 +275,23 @@ function hasUnfinishedReanchor(
 
 const MAX_OWN_STATION_CHAINS = 16;
 
+const PERSON_FOLD_CACHE_MAX = 256;
+const personFoldCache = new Map<string, J>();
+
+function personFoldCached(chain: readonly Entry[], sub: string): J {
+  const key = `${sub}\0${JSON.stringify(chain)}`;
+  const hit = personFoldCache.get(key);
+  if (hit !== undefined) {
+    personFoldCache.delete(key);
+    personFoldCache.set(key, hit);
+    return hit;
+  }
+  const out = timed("vault.personal", () => rules.person_fold_js(chain, sub, personCrypto)) as J;
+  if (personFoldCache.size >= PERSON_FOLD_CACHE_MAX) personFoldCache.delete(personFoldCache.keys().next().value!);
+  personFoldCache.set(key, out);
+  return out;
+}
+
 /// Merges station-supplied historical/alternate personal chains for `ownerSub` into `cur` (keyed by 64-hex genesis
 /// hash), verifying each chain locally via `rules.person_fold_js`, combining same-genesis forks with removal-aware
 /// `personRules` fork choice (never trusting longer forks over `device.remove`), and capping stored roots at
@@ -298,7 +317,7 @@ function mergeOwnStationChains(
     }
     if (!/^[0-9a-f]{64}$/.test(root)) continue;
     try {
-      const folded = timed("vault.personal", () => rules.person_fold_js(chain, ownerSub, personCrypto)) as J;
+      const folded = personFoldCached(chain, ownerSub);
       if (!isObject(folded) || "error" in folded) continue;
     } catch {
       continue;
@@ -307,7 +326,7 @@ function mergeOwnStationChains(
     if (prev === undefined) {
       next[root] = [...chain];
       changed = true;
-    } else {
+    } else if (!equal(prev, chain)) {
       try {
         const merged = keep({ entries: [...prev], aside: [] }, chain, personRules(ownerSub, root)).kept.entries;
         const same = merged.length === prev.length && merged.every((e, idx) => entryHash(e) === entryHash(prev[idx]!));
@@ -841,8 +860,8 @@ type Mem = {
   lastSignedBoxAt: Map<string, number>;
   /// Per-`(ws, device)` semaphore serializing durable `BoxCert.at` watermark reads, allocation, and persistence.
   boxAtLocks: Map<string, ReturnType<typeof Semaphore.makeUnsafe>>;
-  /// Per `<ws>/<station>` last uploaded pre-registration tuple fingerprint (`base|key|sign_key|box|label`).
-  preRegSent: Map<string, string>;
+  /// Serializes each account's updates to its persisted station registration records.
+  preRegSentLocks: Map<string, Semaphore.Semaphore>;
   /// Per `<ws>/<station>` stations that returned 404/405 for `/lock/device-keys` (older stations).
   preRegOld: Set<string>;
   /// Immutable snapshots created by `vault.setupPreview` and consumed by `vault.setup` (bounded, 10-min TTL).
@@ -870,7 +889,7 @@ const SETUP_SNAPSHOT_MAX = 16;
 const mems = new WeakMap<Inner, Mem>();
 const mem = (inner: Inner): Mem => {
   let m = mems.get(inner);
-  if (!m) mems.set(inner, (m = { keys: new Map(), checked: new Map(), box: undefined, giving: new Map(), refused: new Map(), certLocks: new Map(), askGen: new Map(), askFallback: new Set(), out: new Map(), boxInit: Semaphore.makeUnsafe(1), autoBoxing: new Set(), cameRead: new Set(), browseRead: new Set(), settledRequests: new Set(), dismissCursors: new Map(), cancelledCursors: new Map(), preRegging: new Set(), preRegBlocked: new Set(), preRegInFlight: new Map(), preRegGen: new Map(), preRegLastAt: new Map(), setupTurns: new Map(), recoveryStateLocks: new Map(), recoveryStateGen: new Map(), lastSignedBoxAt: new Map(), boxAtLocks: new Map(), preRegSent: new Map(), preRegOld: new Set(), setupSnapshots: new Map() }));
+  if (!m) mems.set(inner, (m = { keys: new Map(), checked: new Map(), box: undefined, giving: new Map(), refused: new Map(), certLocks: new Map(), askGen: new Map(), askFallback: new Set(), out: new Map(), boxInit: Semaphore.makeUnsafe(1), autoBoxing: new Set(), cameRead: new Set(), browseRead: new Set(), settledRequests: new Set(), dismissCursors: new Map(), cancelledCursors: new Map(), preRegging: new Set(), preRegBlocked: new Set(), preRegInFlight: new Map(), preRegGen: new Map(), preRegLastAt: new Map(), setupTurns: new Map(), recoveryStateLocks: new Map(), recoveryStateGen: new Map(), lastSignedBoxAt: new Map(), boxAtLocks: new Map(), preRegSentLocks: new Map(), preRegOld: new Set(), setupSnapshots: new Map() }));
   return m;
 };
 const setupTurn = (inner: Inner, sub: string): ReturnType<typeof Semaphore.makeUnsafe> => {
@@ -888,9 +907,20 @@ function markSettled(inner: Inner, id: string): void {
   if (s.size > SETTLED_KEEP) s.delete(s.values().next().value!);
 }
 
-const requestGone = (e: CoreError): boolean =>
+// (a station's refusal with a code is taken by its key, as its words are this device's own; without one, by its English)
+export const requestGone = (e: CoreError): boolean =>
   e.code === "vault_no_request"
-  || (e.code === "vault_refused" && (/^no such .*request\b/i.test(e.message) || /^the request is (?:granted|denied|expired|withdrawn)\b/i.test(e.message)));
+  || (e.code === "vault_refused" && (e.coded !== undefined ? ["station.refused.request.gone", "station.refused.request.granted", "station.refused.request.denied", "station.refused.request.expired", "station.refused.request.withdrawn"].includes(e.coded.key) : (/^no such .*request\b/i.test(e.message) || /^the request is (?:granted|denied|expired|withdrawn)\b/i.test(e.message))));
+
+/// The station refused to put a vault because a member's devices are not in its lock.
+export const memberNotInLock = (e: CoreError): boolean =>
+  e.code === "vault_invalid" && (e.coded !== undefined ? e.coded.key === "station.refused.vault.memberNotInLock" : e.message.includes("is not in the lock"));
+
+/// The station refused a vault's key because the device it names, or the signer, is not in the lock.
+export const rootMissingRefusal = (e: CoreError): boolean =>
+  e.code === "vault_invalid" && (e.coded !== undefined
+    ? (e.coded.key === "station.refused.vault.keyDeviceGone" || e.coded.key === "station.refused.vault.signerGone")
+    : (e.message.includes("not an app device in the lock") || e.message.includes("signed by one of its owner's devices in the lock")));
 
 const EMPTY: Held = { vaults: {}, at: {}, boxes: {}, requests: {}, asked: {}, refused: {}, on: {}, keeps: [], plain: {}, plainOn: [], uses: {}, hidden: {} };
 const arr = (v: unknown): J[] => (Array.isArray(v) ? v : []);
@@ -912,12 +942,17 @@ function held(inner: Inner, ws: string): Held {
 }
 
 /// The held record changed by `change` (on a copy), and what shows it told.
-function change(inner: Inner, ws: string, f: (h: Held) => void): void {
-  const h = structuredClone(held(inner, ws)) as Held;
+/// Skips persistence and invalidation when the record already exists and nothing changed.
+function change(inner: Inner, ws: string, f: (h: Held) => void): boolean {
+  const had = inner.data.record("vault", ws) !== undefined;
+  const was = held(inner, ws);
+  const h = structuredClone(was) as Held;
   f(h);
+  if (had && equal(was, h)) return false;
   inner.data.put("vault", ws, h);
   keepTook(inner, ws);
   changed(inner, ws);
+  return true;
 }
 
 function items(inner: Inner, ws: string, vault: string): Record<string, Item> {
@@ -925,11 +960,14 @@ function items(inner: Inner, ws: string, vault: string): Record<string, Item> {
   return isObject(v) ? (v as Record<string, Item>) : {};
 }
 
-function changeItems(inner: Inner, ws: string, vault: string, f: (items: Record<string, Item>) => void): void {
-  const all = structuredClone(items(inner, ws, vault)) as Record<string, Item>;
+function changeItems(inner: Inner, ws: string, vault: string, f: (items: Record<string, Item>) => void, notify = true): boolean {
+  const was = items(inner, ws, vault);
+  const all = structuredClone(was) as Record<string, Item>;
   f(all);
+  if (equal(was, all)) return false;
   inner.data.put("vaultItems", `${ws}/${vault}`, all);
-  changed(inner, ws);
+  if (notify) changed(inner, ws);
+  return true;
 }
 
 function changed(inner: Inner, ws: string): void {
@@ -958,6 +996,9 @@ function lockOf(inner: Inner, ws: string): Checked | CoreError {
   if (force.said === "off") return reopenedIn(inner, ws) ? new CoreError("vault_not_signer", t("core-misc.vault.notSigner")) : new CoreError("vault_needs_lock", t("core-misc.vault.needsLock"));
   // (moved: the state in force or, made of nothing the rules give, none that checks out; never the chain at the move)
   if (force.said !== "chain") return force.checked ?? new CoreError("vault_lock_invalid", "the workspace's lock does not check out: no state in force");
+  // (moved nowhere and binding members to their own logs: each bound member's devices as their log says them, as a
+  // station's vaults go by it, src/lock-moved.ts `linearOf`)
+  if (force.checked !== undefined) return force.checked;
   return chainChecked(inner, ws, entries, head);
 }
 
@@ -1065,9 +1106,23 @@ const personalLocks = new WeakMap<Inner, Map<string, { at: string; lock: Checked
 /// not in safe mode (`PersonalLock.loaded`). Till then that lock names none of their devices, and what is shown would say
 /// 未获此库授权 or 开启 of a vault this device holds the key to: the pages wait for it, the cards are answered as keyed
 /// (what is pressed reads the lock).
+/// A press is a decision the lock makes: where the workspace is given a Hub (its stations not read of the person's own
+/// lock for a stream opening any more), every station of the person's is read of it first, within the wait a call
+/// gives them (`asked`), as offline ones are not waited for; elsewhere, what the cloud said and no station was read for
+/// yet (`personalKnown` `unverified`) is (`PersonalLock.verifyHint`).
 function lockRead(inner: Inner, ws: string): Effect.Effect<void> {
-  if (!lockUnread(inner, ws)) return Effect.void;
-  return inner.adb.personal().whenLoaded(inner.workspaces.owner(ws)!);
+  const verify = Effect.suspend(() => {
+    const sub = inner.workspaces.owner(ws);
+    if (sub === null || safeMode(inner, ws)) return Effect.void;
+    const personal = inner.adb.personal();
+    if (inner.stations?.wire?.hubConfigured?.(ws) === true && typeof personal.asked === "function") {
+      return Effect.ignore(personal.refresh(sub, undefined, personal.asked()), { log: "Unhandled", message: "personal lock read for a press" });
+    }
+    if (personalKnown(inner, ws) !== "unverified") return Effect.void;
+    return personal.verifyHint(sub);
+  });
+  if (!lockUnread(inner, ws)) return verify;
+  return Effect.andThen(inner.adb.personal().whenLoaded(inner.workspaces.owner(ws)!), verify);
 }
 
 function lockUnread(inner: Inner, ws: string): boolean {
@@ -1130,10 +1185,13 @@ function mergeMemberChain(
 ): Entry[] | null {
   if (incoming.length === 0) return null;
   try {
-    const incOut = timed("vault.personal", () => rules.person_fold_js(incoming, sub, personCrypto)) as J;
+    const incOut = personFoldCached(incoming, sub);
     if ("error" in incOut) return null;
     if (!existing || existing.length === 0) return [...incoming];
-    const curOut = timed("vault.personal", () => rules.person_fold_js(existing, sub, personCrypto)) as J;
+    if (equal(existing, incoming) && (extraChains.length === 0 || extraChains.every((ex) => equal(ex, existing)))) {
+      return existing as Entry[];
+    }
+    const curOut = personFoldCached(existing, sub);
     if ("error" in curOut) return [...incoming];
     const curRoot = entryHash(existing[0]!);
     const incRoot = entryHash(incoming[0]!);
@@ -1375,12 +1433,25 @@ function personalChecked(
   };
 }
 
-/// Whether `ws`'s vault goes by its person's own lock that this device's person has not begun anywhere yet: 开启 begins
-/// it (`Vaults.setup`), and a secret to keep is turned down with no lock of theirs (`Vaults.deny`).
-function personalNone(inner: Inner, ws: string): boolean {
-  if (safeMode(inner, ws)) return false;
+/// What this device knows of the person's own lock that `ws`'s vault goes by (`PersonalLock.lockKnown`): `none`, begun
+/// nowhere that it heard of; `unverified`, the cloud said it is begun and no station was read for it yet; `known`, one
+/// pinned here or heard of their stations, or the workspace in safe mode (its own lock decides), or no account.
+/// `unverified` is neither of the others: nothing is begun or set up as if none were, nothing trusted or refused by it;
+/// a card is answered as one whose lock is not read yet (its press reads the stations first, `lockRead`).
+type PersonalKnown = "none" | "unverified" | "known";
+function personalKnown(inner: Inner, ws: string): PersonalKnown {
+  if (safeMode(inner, ws)) return "known";
   const sub = inner.workspaces.owner(ws);
-  return sub !== null && inner.adb.personal().standing(sub) === "none";
+  if (sub === null) return "known";
+  const personal = inner.adb.personal();
+  return typeof personal.lockKnown === "function" ? personal.lockKnown(sub) : personal.standing(sub) === "none" ? "none" : "known";
+}
+
+/// Whether `ws`'s vault goes by its person's own lock that this device's person has not begun anywhere yet, by all this
+/// device knows (`personalKnown` `none`, never `unverified`): 开启 begins it (`Vaults.setup`), and a secret to keep is
+/// turned down with no lock of theirs (`Vaults.deny`).
+function personalNone(inner: Inner, ws: string): boolean {
+  return personalKnown(inner, ws) === "none";
 }
 
 function checkedEntriesFor(lock: Checked, id: string): ExtraDevice[] {
@@ -1404,17 +1475,28 @@ function allCheckedEntries(lock: Checked): ExtraDevice[] {
   return out;
 }
 
+const certOwnersCache = new WeakMap<Checked, WeakMap<BoxCert, [readonly string[] | undefined, readonly string[] | undefined]>>();
+
 /// Every member `sub` whose device entry in `lock` authorizes a valid box certificate `cert`.
 function certOwners(lock: Checked, cert: BoxCert, ever = false): string[] {
-  if (rules.cert_ok_js(lock, cert, ever, rulesCrypto) !== null) return [];
+  let byCert = certOwnersCache.get(lock);
+  if (!byCert) certOwnersCache.set(lock, (byCert = new WeakMap()));
+  let pair = byCert.get(cert);
+  const slot = ever ? 1 : 0;
+  const hit = pair?.[slot];
+  if (hit !== undefined) return [...hit];
   const out: string[] = [];
-  for (const e of checkedEntriesFor(lock, cert.device)) {
-    if (e.device.kind !== "app" || !lock.members.has(e.device.sub)) continue;
-    if (!ever && !e.device.own) continue;
-    if (e.device.sign_key !== cert.sig.key && !(ever && e.signKeys.includes(cert.sig.key))) continue;
-    if (!out.includes(e.device.sub)) out.push(e.device.sub);
+  if (rules.cert_ok_js(lock, cert, ever, rulesCrypto) === null) {
+    for (const e of checkedEntriesFor(lock, cert.device)) {
+      if (e.device.kind !== "app" || !lock.members.has(e.device.sub)) continue;
+      if (!ever && !e.device.own) continue;
+      if (e.device.sign_key !== cert.sig.key && !(ever && e.signKeys.includes(cert.sig.key))) continue;
+      if (!out.includes(e.device.sub)) out.push(e.device.sub);
+    }
   }
-  return out;
+  if (!pair) byCert.set(cert, (pair = [undefined, undefined]));
+  pair[slot] = out;
+  return [...out];
 }
 
 /// Whether a certificate is of an app device in the lock that is its person's own (lock-check.ts Device `own`: one an
@@ -1458,9 +1540,12 @@ export const lastBoxAtAs = (ws: string, device: string, sub?: string): string =>
   return `vault-box-at-h-${hex(sha256(utf8(scope)))}`;
 };
 
-const isStorageKeyTooLong = (err: unknown): boolean => {
+/// Whether the host could not read `key` for its file name being too long: then nothing was ever kept under it. Windows
+/// says so of a name over 255 characters as `ERROR_INVALID_NAME` (123), in the system's language: only such a key's is
+/// taken so (on Linux 123 is `ENOMEDIUM`, a disk that cannot be read).
+const isStorageKeyTooLong = (err: unknown, key: string): boolean => {
   const msg = err instanceof Error ? `${err.message} ${err.cause ?? ""}` : String(err);
-  return /file name too long|filename or extension is too long|enametoolong|os error (36|63|206)\b/i.test(msg);
+  return /file name too long|filename or extension is too long|enametoolong|os error (36|63|206)\b/i.test(msg) || (key.length > 255 && /os error 123\b/i.test(msg));
 };
 
 const boxAtLock = (inner: Inner, ws: string, device: string, sub?: string): ReturnType<typeof Semaphore.makeUnsafe> => {
@@ -1493,7 +1578,7 @@ function allocateBoxCertAt(
           Effect.gen(function* () {
             const got = yield* Effect.result(inner.host.storageGet(key));
             if (got._tag === "Failure") {
-              if (legacy && isStorageKeyTooLong(got.failure)) return -1;
+              if (legacy && isStorageKeyTooLong(got.failure, key)) return -1;
               return yield* Effect.fail(asCoreError(got.failure));
             }
             const raw = got.success;
@@ -2149,12 +2234,15 @@ export function install(inner: Inner): void {
   hooks.signOutPreReg = clearAccountPreReg;
   hooks.beforeDeleteAccountPreReg = blockAccountPreReg;
   inner.stations.also.push({
-    read: (address) => readStation(inner, address),
+    read: (address) => Effect.onExit(readStation(inner, address), (exit) => rekeyOn(inner, address, exit)),
     resumed: (address) => {
       const ws = ofAddress(address);
-      return inner.data.record("vault", ws) !== undefined
-        ? Effect.andThen(backfillAsks(inner, address), backfillJoins(inner, address))
-        : readStation(inner, address);
+      return Effect.onExit(
+        inner.data.record("vault", ws) !== undefined
+          ? Effect.andThen(backfillAsks(inner, address), backfillJoins(inner, address))
+          : readStation(inner, address),
+        (exit) => rekeyOn(inner, address, exit),
+      );
     },
     event: (address, name, data) => heard(inner, address, name, data),
   });
@@ -2172,6 +2260,29 @@ export function install(inner: Inner): void {
       inner.startRead("box");
     }),
   );
+}
+
+/// A station's stream opened again (read or resumed), whatever its read came to but its link let go of (interrupted:
+/// the stream gone again, the core closed): a vault waiting to be keyed anew whose keying anew no station took while it
+/// was away (`#rekey` keeps no new key here alone where the workspace has a station) keyed anew now, in a turn of its
+/// own. Not on every read: a keying anew refused `vault_conflict` reads its station again, and would go round.
+function rekeyOn(inner: Inner, address: string, exit: Exit.Exit<unknown, unknown>): Effect.Effect<void> {
+  return Effect.sync(() => {
+    if (Exit.hasInterrupts(exit) || !able(inner)) return;
+    inner.runner.fork(Effect.ignore(new Vaults(inner, ofAddress(address), null).rekeyGone(), { log: "Unhandled", message: "vaults keyed anew" }));
+  });
+}
+
+/// Whether a new key of vault `id` may be kept here alone, no station taking it (`#rekey`): only where the workspace's
+/// view is read, says it is this workspace's and lists no station, and the vault is held on none here. A view not read,
+/// not naming this workspace or not of its shape is no workspace without stations (`memberships.ts` `stationsOf`; Pion `try_list_workspace_stations`):
+/// taken as one, two devices would each make a key of their own under the same epoch.
+function stationless(inner: Inner, ws: string, id: string): boolean {
+  const v = view(inner, ws);
+  if (!isObject(v) || !Array.isArray(v.stations) || v.stations.length > 0) return false;
+  if (v.id !== ws) return false;
+  const h = held(inner, ws);
+  return Object.keys(h.on[id] ?? {}).length === 0 && !h.at[id];
 }
 
 // ── what the stations hold ──
@@ -2196,13 +2307,19 @@ function readStationChecked(inner: Inner, address: string, opts?: { force?: bool
     const ws = ofAddress(address);
     const station = address.slice(ws.length + 1);
     // The plain library (a station from before keeps none: 404), whether security mode is on or not.
+    // Persist immediately so a mid-read failure on `/vault/items` or `/vault/boxes` does not drop `/vault/plain`
+    // (matching Pion's `vault_read_station_k`); `change()` short-circuits to 0 writes/flushes when unchanged.
     const plain = yield* Effect.result(ask(inner, address, "GET", "/vault/plain"));
     const plainItems = plain._tag === "Success" ? (arr(get(plain.success, "items")) as PlainRow[]) : null;
     if (plainItems !== null || (plain._tag === "Failure" && plain.failure.status === 404)) {
       change(inner, ws, (h) => {
         for (const [id, row] of Object.entries(h.plain)) if (row.station === station) delete h.plain[id];
         for (const i of plainItems ?? []) if (typeof i?.id === "string") h.plain[i.id] = { ...i, station };
-        h.plainOn = h.plainOn.filter((s) => s !== station).concat(plainItems !== null ? [station] : []);
+        if (plainItems !== null) {
+          if (!h.plainOn.includes(station)) h.plainOn.push(station);
+        } else if (h.plainOn.includes(station)) {
+          h.plainOn = h.plainOn.filter((s) => s !== station);
+        }
         const lasts = SCOPES.find((s) => s === get(plain._tag === "Success" ? plain.success : null, "lasts"));
         const at = get(plain._tag === "Success" ? plain.success : null, "lastsAt");
         if (lasts && typeof at === "number" && (h.plainLasts === undefined || h.plainLasts.at < at)) h.plainLasts = { lasts, at };
@@ -2214,6 +2331,7 @@ function readStationChecked(inner: Inner, address: string, opts?: { force?: bool
     const then = held(inner, ws);
     const vaults = yield* Effect.result(ask(inner, address, "GET", "/vault/vaults"));
     let list: Vault[] | null = null;
+    let refusedCode: string | null = null;
     let rawDiscoverable: unknown = undefined;
     let all: Item[] = [];
     let boxes: BoxCert[] = [];
@@ -2225,10 +2343,7 @@ function readStationChecked(inner: Inner, address: string, opts?: { force?: bool
     const incomingRoles: Record<string, string> = {};
     if (vaults._tag === "Failure") {
       const e = vaults.failure;
-      if (e.status !== undefined && e.status >= 400 && e.status < 500) change(inner, ws, (h) => {
-        h.refused[station] = e.code;
-        h.keeps = h.keeps.filter((s) => s !== station);
-      });
+      if (e.status !== undefined && e.status >= 400 && e.status < 500) refusedCode = e.code;
     } else {
       list = arr(get(vaults.success, "vaults")) as Vault[];
       rawDiscoverable = get(vaults.success, "discoverable");
@@ -2269,54 +2384,72 @@ function readStationChecked(inner: Inner, address: string, opts?: { force?: bool
         }
       }
     }
-    for (const v of [...(plainItems !== null ? [PLAIN] : []), ...(list ?? []).map((v) => v.id)]) yield* readUses(inner, address, v);
-    yield* readCrossUses(inner, address);
-    // Merge teammates' personal chains and roles before computing `fit`, so their BoxCerts and workspace vaults are
-    // verified on the very first station read. Prune cached entries outside this workspace when cloud members are known.
+    const fetchedUses = new Map<string, Use[]>();
+    for (const v of [...(plainItems !== null ? [PLAIN] : []), ...(list ?? []).map((v) => v.id)]) {
+      const uses = yield* fetchUses(inner, address, v);
+      if (uses !== null) fetchedUses.set(v, uses);
+    }
+    const fetchedCrossUses = yield* fetchCrossUses(inner, address);
+    // Merge refusal, uses, cross-uses, and teammates' personal chains/roles in one batched change before
+    // computing `fit`, so their BoxCerts and workspace vaults are verified on the very first station read while
+    // avoiding per-endpoint clones and redundant view flushes across multi-station reconnects.
     const cloudSubs = cloudMemberSubs(inner, ws);
     const ownerSubNow = inner.workspaces.owner(ws);
-    if (Object.keys(incomingChains).length > 0 || incomingOwnChains.length > 0 || Object.keys(incomingRoles).length > 0 || cloudSubs !== null) {
+    const hasChainOrRoleUpdate =
+      Object.keys(incomingChains).length > 0 || incomingOwnChains.length > 0 || Object.keys(incomingRoles).length > 0 || cloudSubs !== null;
+    if (refusedCode !== null || fetchedUses.size > 0 || (fetchedCrossUses !== null && (fetchedCrossUses.length > 0 || held(inner, ws).crossUses?.[station] !== undefined)) || hasChainOrRoleUpdate) {
       change(inner, ws, (h) => {
-        const vaultSubs = cloudSubs === null ? null : activeVaultSubs(h);
-        const allowed = (mSub: string) => cloudSubs === null || cloudSubs.has(mSub) || vaultSubs!.has(mSub);
-        if (Object.keys(incomingChains).length > 0 || (cloudSubs !== null && h.memberChains !== undefined)) {
-          const mergedBoxes = [...allBoxes(h), ...boxes];
-          const nextChains: Record<string, Entry[]> = {};
-          for (const [mSub, mChain] of Object.entries(h.memberChains ?? {})) {
-            if (allowed(mSub)) nextChains[mSub] = mChain;
-          }
-          for (const [mSub, mChain] of Object.entries(incomingChains)) {
-            if (!allowed(mSub)) continue;
-            const chosen = mergeMemberChain(nextChains[mSub], mChain, mSub, ws, h.vaults, mergedBoxes, incomingChainPaths[mSub]);
-            if (chosen !== null) nextChains[mSub] = chosen;
-          }
-          h.memberChains = nextChains;
+        if (refusedCode !== null) {
+          h.refused[station] = refusedCode;
+          h.keeps = h.keeps.filter((s) => s !== station);
         }
-        if (ownerSubNow !== null && incomingOwnChains.length > 0) {
-          const mergedOwn = mergeOwnStationChains(
-            h.ownStationChains,
-            incomingOwnChains,
-            ownerSubNow,
-            ws,
-            currentPersonalRoot(inner, ws, ownerSubNow),
-            [
-              ...Object.values(h.vaults),
-              ...(list ?? []),
-              ...Object.values(h.reanchorBefore ?? {}).flatMap((m) => Object.values(m)),
-              ...Object.values(h.before ?? {}).flatMap((m) => Object.values(m)),
-            ],
-          );
-          if (mergedOwn !== undefined) h.ownStationChains = mergedOwn;
+        for (const [v, uses] of fetchedUses) h.uses[`${station}/${v}`] = uses;
+        // (not read: what was last read of it stays)
+        if (fetchedCrossUses !== null && (fetchedCrossUses.length > 0 || h.crossUses?.[station] !== undefined)) {
+          h.crossUses = { ...(h.crossUses ?? {}), [station]: fetchedCrossUses };
         }
-        if (Object.keys(incomingRoles).length > 0 || (cloudSubs !== null && h.memberRoles !== undefined)) {
-          const nextRoles: Record<string, string> = {};
-          for (const [mSub, mRole] of Object.entries(h.memberRoles ?? {})) {
-            if (allowed(mSub)) nextRoles[mSub] = mRole;
+        if (hasChainOrRoleUpdate) {
+          const vaultSubs = cloudSubs === null ? null : activeVaultSubs(h);
+          const allowed = (mSub: string) => cloudSubs === null || cloudSubs.has(mSub) || vaultSubs!.has(mSub);
+          if (Object.keys(incomingChains).length > 0 || (cloudSubs !== null && h.memberChains !== undefined)) {
+            const mergedBoxes = [...allBoxes(h), ...boxes];
+            const nextChains: Record<string, Entry[]> = {};
+            for (const [mSub, mChain] of Object.entries(h.memberChains ?? {})) {
+              if (allowed(mSub)) nextChains[mSub] = mChain;
+            }
+            for (const [mSub, mChain] of Object.entries(incomingChains)) {
+              if (!allowed(mSub)) continue;
+              const chosen = mergeMemberChain(nextChains[mSub], mChain, mSub, ws, h.vaults, mergedBoxes, incomingChainPaths[mSub]);
+              if (chosen !== null) nextChains[mSub] = chosen;
+            }
+            h.memberChains = nextChains;
           }
-          for (const [mSub, mRole] of Object.entries(incomingRoles)) {
-            if (allowed(mSub)) nextRoles[mSub] = mRole;
+          if (ownerSubNow !== null && incomingOwnChains.length > 0) {
+            const mergedOwn = mergeOwnStationChains(
+              h.ownStationChains,
+              incomingOwnChains,
+              ownerSubNow,
+              ws,
+              currentPersonalRoot(inner, ws, ownerSubNow),
+              [
+                ...Object.values(h.vaults),
+                ...(list ?? []),
+                ...Object.values(h.reanchorBefore ?? {}).flatMap((m) => Object.values(m)),
+                ...Object.values(h.before ?? {}).flatMap((m) => Object.values(m)),
+              ],
+            );
+            if (mergedOwn !== undefined) h.ownStationChains = mergedOwn;
           }
-          h.memberRoles = nextRoles;
+          if (Object.keys(incomingRoles).length > 0 || (cloudSubs !== null && h.memberRoles !== undefined)) {
+            const nextRoles: Record<string, string> = {};
+            for (const [mSub, mRole] of Object.entries(h.memberRoles ?? {})) {
+              if (allowed(mSub)) nextRoles[mSub] = mRole;
+            }
+            for (const [mSub, mRole] of Object.entries(incomingRoles)) {
+              if (allowed(mSub)) nextRoles[mSub] = mRole;
+            }
+            h.memberRoles = nextRoles;
+          }
         }
       });
     }
@@ -2366,16 +2499,23 @@ function readStationChecked(inner: Inner, address: string, opts?: { force?: bool
       }
     });
     // Each item as the latest version any station holds (a copy behind its host's says nothing newer).
+    let itemsChanged = false;
     for (const v of list ?? []) {
       // (gone where the version held says so: one a station made up deletes nothing)
       if (held(inner, ws).vaults[v.id]?.deleted) {
-        inner.data.forgetRecord("vaultItems", `${ws}/${v.id}`);
+        if (inner.data.record("vaultItems", `${ws}/${v.id}`) !== undefined) {
+          inner.data.forgetRecord("vaultItems", `${ws}/${v.id}`);
+          itemsChanged = true;
+        }
         change(inner, ws, (h) => { if (h.asks) delete h.asks[v.id]; if (h.extraAsks) delete h.extraAsks[v.id]; });
-      } else changeItems(inner, ws, v.id, (held) => {
+      } else if (changeItems(inner, ws, v.id, (held) => {
         for (const i of all) if (i.vault === v.id && newer(i, held[i.id], fit)) held[i.id] = i;
-      });
+      }, false)) {
+        itemsChanged = true;
+      }
       settleBefore(inner, ws, v.id);
     }
+    if (itemsChanged) changed(inner, ws);
     // Those it lists no more: the latest versions it holds of them, as the versions held here show this person was in
     // them; one taking them out (or deleting it), checked, lets it go here.
     if (missing.length > 0) yield* askLatest(inner, address, missing);
@@ -3248,26 +3388,39 @@ function heard(inner: Inner, address: string, name: string, data: unknown): void
   }
 }
 
+function fetchUses(inner: Inner, address: string, vault: string): Effect.Effect<Use[] | null> {
+  return Effect.orElseSucceed(Effect.map(ask(inner, address, "GET", `/vault/uses?vault=${encodeURIComponent(vault)}`), (r) => arr(get(r, "uses")) as Use[]), () => null);
+}
+
+/// A station's cross-workspace uses: none where it is from before them (404), null where it could not be read or its
+/// answer is not a list (kept as last read, never taken as none).
+function fetchCrossUses(inner: Inner, address: string): Effect.Effect<CrossUse[] | null> {
+  return Effect.catch(
+    // (an answer not of the shape asked is not none either)
+    Effect.map(ask(inner, address, "GET", "/vault/cross-uses"), (r) => (Array.isArray(get(r, "uses")) ? (get(r, "uses") as CrossUse[]) : null)),
+    (e: CoreError) => Effect.succeed(e.status === 404 ? ([] as CrossUse[]) : null),
+  );
+}
+
 /// The uses of a vault's items (or the plain library's) a station keeps; one from before keeps none to say.
 function readUses(inner: Inner, address: string, vault: string): Effect.Effect<void> {
   const ws = ofAddress(address);
   const station = address.slice(ws.length + 1);
   return Effect.flatMap(
-    Effect.orElseSucceed(Effect.map(ask(inner, address, "GET", `/vault/uses?vault=${encodeURIComponent(vault)}`), (r) => arr(get(r, "uses")) as Use[]), () => null),
+    fetchUses(inner, address, vault),
     (uses) => Effect.sync(() => { if (uses !== null) change(inner, ws, (h) => void (h.uses[`${station}/${vault}`] = uses)); }),
   );
 }
 
-/// Cross-workspace personal secret uses recorded on `address`; old stations returning 404 silently yield [].
+/// Cross-workspace personal secret uses recorded on `address`; old stations returning 404 silently yield []. One that
+/// could not be read (a 5xx, not reached) leaves what was last read of it as it was.
 function readCrossUses(inner: Inner, address: string): Effect.Effect<void> {
   const ws = ofAddress(address);
   const station = address.slice(ws.length + 1);
   return Effect.flatMap(
-    Effect.orElseSucceed(
-      Effect.map(ask(inner, address, "GET", "/vault/cross-uses"), (r) => arr(get(r, "uses")) as CrossUse[]),
-      () => [] as CrossUse[],
-    ),
+    fetchCrossUses(inner, address),
     (uses) => Effect.sync(() => {
+      if (uses === null) return;
       change(inner, ws, (h) => {
         h.crossUses = { ...(h.crossUses ?? {}), [station]: uses };
       });
@@ -3302,7 +3455,9 @@ function readItems(inner: Inner, address: string, vault: string): Effect.Effect<
 function owner(inner: Inner): Owner {
   return {
     owns: (t: Topic) => t.topic === "vaults" || t.topic === "vaultItems" || t.topic === "vaultUses",
-    // Shown: the workspace's stations read again, what is held showing meanwhile.
+    // Shown: the workspace's stations read again, what is held showing meanwhile (by the way each is reached, the Hub's
+    // too). The person's own lock is read of them as the vault's page shows it (`lockLive`), never by `vaults` alone,
+    // which the settings' list shows in every frame of the app.
     start: (t: Topic) => {
       const ws = t.workspace as string;
       for (const s of stationsOf(inner, ws)) {
@@ -3370,6 +3525,7 @@ export type AskAnswer = {
   answer: "approve" | "setUp" | "elsewhere" | "notHere" | "noKey" | "empty";
   lasts?: Scope;
   saveTargets?: { id: string; name: string; workspace?: boolean }[];
+  savePlain?: boolean;
   browseWorkspaces?: number;
   browseItems?: number;
 };
@@ -3527,12 +3683,14 @@ const certHere = (lock: Checked, h: Held, device: string, sub?: string): BoxCert
 
 /// Whether an encrypted-vault request lacks a key on this device (cannot be approved, saved, renamed or deleted here):
 /// - plain requests never need an encrypted vault key;
-/// - save requests mirror `#keepSaved` (after `setUp` and `notHere`): when the viewer already owns an active trusted
-///   vault, neither `r.vault` nor any active member vault is keyed on this device;
+/// - save requests mirror `#keepSaved` (taking precedence over `setUp` and `notHere` so an unkeyed device is guided to
+///   authorize on the existing personal vault first, then falls back to `notHere` if the station has not re-sealed yet):
+///   when the viewer already owns an active trusted personal vault, neither `r.vault` nor any active personal vault is
+///   keyed on this device;
 /// - use / describe / remove requests: the target vault exists, is not deleted, and is not keyed on this device
 ///   (including when `self === null`);
-/// - when `r` has not synced yet: falls back to whether the viewer's active member vaults (or own vaults for `save`
-///   once `setUp`) exist here with none keyed.
+/// - when `r` has not synced yet: falls back to whether the viewer's active member vaults (or own personal vaults for
+///   `save`) exist here with none keyed.
 function vaultNoKey(
   lock: Checked,
   h: Held,
@@ -3541,7 +3699,6 @@ function vaultNoKey(
   box: string | null | undefined,
   r: Request | undefined,
   save: boolean,
-  isSetUp: () => boolean,
   activeMemberVaults: () => Vault[],
 ): boolean {
   const keyed = (v: Vault): boolean =>
@@ -3549,8 +3706,6 @@ function vaultNoKey(
   if (r !== undefined) {
     if (r.vault === PLAIN) return false;
     if (r.save !== undefined) {
-      if (!isSetUp()) return false;
-      if (notHere(r, self?.device ?? null, box ?? null)) return false;
       const memberVaults = activeMemberVaults();
       const personalVaults = self === null ? [] : memberVaults.filter((v) => v.scope !== "workspace" && v.owner === self.sub);
       if (self === null || personalVaults.length === 0) return false;
@@ -3564,7 +3719,7 @@ function vaultNoKey(
   const memberVaults = activeMemberVaults();
   if (!save) return memberVaults.length > 0 && !memberVaults.some(keyed);
   const personalVaults = self === null ? [] : memberVaults.filter((v) => v.scope !== "workspace" && v.owner === self.sub);
-  return isSetUp() && personalVaults.length > 0 && !personalVaults.some(keyed);
+  return personalVaults.length > 0 && !personalVaults.some(keyed);
 }
 
 export function askAnswers(inner: Inner, ws: string, asks: { request: string; save: boolean; browse?: boolean; crossWs?: string }[]): AskAnswer[] {
@@ -3579,8 +3734,10 @@ export function askAnswers(inner: Inner, ws: string, asks: { request: string; sa
         ? (h.plain[r.item]?.listing?.lasts ?? h.plainLasts?.lasts ?? "chat")
         : (items(inner, ws, r.vault)[r.item]?.listing?.lasts ?? h.vaults[r.vault]?.lasts ?? "chat");
   // (the lock not read from the device yet: answered as keyed here, its press waiting for it, `lockUnread`; one about
-  // another workspace's secrets by that one's)
-  const unread = lockUnread(inner, ws);
+  // another workspace's secrets by that one's. Likewise one the cloud said is begun that no station was read for yet,
+  // `unverified`: its press reads them, `lockRead`, never 开启 asked of a lock that may be begun elsewhere)
+  const known = personalKnown(inner, ws);
+  const unread = lockUnread(inner, ws) || known === "unverified";
   const self = lock instanceof CoreError ? null : me(lock, signerShown(inner));
   // (this device's box certificate the lock vouches for, its key the one kept here: as the `vaults` topic's setUp)
   let mineLoaded = false;
@@ -3619,7 +3776,7 @@ export function askAnswers(inner: Inner, ws: string, asks: { request: string; sa
   };
   let browseCache: BrowseCandidates | undefined;
   const candidatesOf = (): BrowseCandidates => (browseCache ??= browseCandidates(inner, ws));
-  const untrusted = lock instanceof CoreError || (self === null && !personalNone(inner, ws));
+  const untrusted = lock instanceof CoreError || (self === null && known === "known");
   return asks.map(({ request, save, browse, crossWs }): AskAnswer => {
     const r = h.requests[request];
     if (browse || r?.browse !== undefined) {
@@ -3661,26 +3818,36 @@ export function askAnswers(inner: Inner, ws: string, asks: { request: string; sa
       }
       return { answer: sourceNoKey ? "noKey" : "approve", lasts: lastsA() };
     }
-    if (unread) return save ? { answer: "approve" } : { answer: "approve", lasts: lastsOf(r) };
+    const savePlain =
+      save &&
+      r?.describe === undefined &&
+      r?.remove === undefined &&
+      (plain || r?.vault === PLAIN) &&
+      !r?.save?.typed;
+    if (unread) return save ? { answer: "approve", ...(savePlain ? { savePlain: true } : {}) } : { answer: "approve", lasts: lastsOf(r) };
     if (!plain && r?.vault !== PLAIN && untrusted) {
       return save ? { answer: "noKey" } : { answer: "noKey", lasts: lastsOf(r) };
     }
     const noKey = (): boolean =>
-      !plain && !(lock instanceof CoreError) && vaultNoKey(lock, h, self, mineOf(), boxShown(inner, mineOf()), r, save, isSetUp, activeMemberVaults);
+      !plain && !(lock instanceof CoreError) && vaultNoKey(lock, h, self, mineOf(), boxShown(inner, mineOf()), r, save, activeMemberVaults);
     if (save) {
       if (r?.describe !== undefined || r?.remove !== undefined) {
         return { answer: noKey() ? "noKey" : !plain && !isSetUp() ? "setUp" : "approve" };
       }
       const answer =
-        !plain && !isSetUp()
-          ? "setUp"
-          : notHere(r, self?.device ?? null, boxShown(inner, mineOf()) ?? null)
-            ? "notHere"
-            : noKey()
-              ? "noKey"
+        noKey()
+          ? "noKey"
+          : !plain && !isSetUp()
+            ? "setUp"
+            : notHere(r, self?.device ?? null, boxShown(inner, mineOf()) ?? null)
+              ? "notHere"
               : "approve";
       const saveTargets = answer === "approve" ? keyedTargets() : undefined;
-      return saveTargets !== undefined ? { answer, saveTargets } : { answer };
+      return {
+        answer,
+        ...(saveTargets !== undefined ? { saveTargets } : {}),
+        ...(savePlain ? { savePlain: true } : {}),
+      };
     }
     return { answer: noKey() ? "noKey" : "approve", lasts: lastsOf(r) };
   });
@@ -3755,25 +3922,36 @@ function autoBox(inner: Inner, ws: string): void {
 /// mode, the account's personal lock has not been created yet (`standing === "none"`), this device keeps app keys,
 /// AND at least one station in `ws` explicitly advertises `"device-keys"` in `GET /lock` `serves`.
 /// Strictly isolated from `#myKey` / `mayBeginQuietly` and never prompts the user.
-function preRegBox(inner: Inner, ws: string): void {
+/// `unread`: as the cloud said the person keeps no lock and their Hub's stations were not read (`noneSaid`): those of
+/// them the Hub carries that have not said what they serve this run are sent it too, none read first (one that does
+/// not serve it answers 404 or 405, kept so for `PREREG_RENEW_SECS`). Nothing where the cloud or a station said the person
+/// keeps a lock (`personalNone`).
+export function preRegBox(inner: Inner, ws: string, unread = false): void {
   const m = mem(inner);
   if (!able(inner) || safeMode(inner, ws) || m.preRegging.has(ws)) return;
   const sub = inner.workspaces.owner(ws);
   if (sub === null || m.preRegBlocked.has(sub)) return;
   const personal = inner.adb.personal();
-  if (!personal.loaded(sub) || personal.standing(sub) !== "none") return;
-  const stations = stationsOf(inner, ws).filter((s) => servesDeviceKeys(inner, ws, s.id) && !m.preRegOld.has(`${ws}/${s.id}`));
+  if (!personal.loaded(sub) || !personalNone(inner, ws)) return;
+  const stations = stationsOf(inner, ws).filter((s) => preRegMay(inner, ws, s.id, unread) && !m.preRegOld.has(`${ws}/${s.id}`));
   if (stations.length === 0) return;
   m.preRegging.add(ws);
   inner.runner.fork(
     Effect.ignore(
       Effect.ensuring(
-        new Vaults(inner, ws, null).preRegSetUp(),
+        new Vaults(inner, ws, null).preRegSetUp(unread),
         Effect.sync(() => void m.preRegging.delete(ws)),
       ),
       { log: "Unhandled", message: "vault pre-registration device keys" },
     ),
   );
+}
+
+/// Whether station `id` of `ws` is one to pre-register at: it said it serves `"device-keys"`; `unread`, also one the
+/// Hub carries that said nothing of it this run.
+function preRegMay(inner: Inner, ws: string, id: string, unread: boolean): boolean {
+  if (servesDeviceKeys(inner, ws, id)) return true;
+  return unread && !servesDeviceKeysSaid(inner, ws, id) && hubCarried(inner, new StationAddr(ws, id));
 }
 
 /// Block new pre-registration publishes for `sub` while `DELETE /v1/me` is in flight; returns a release callback to undo
@@ -3784,6 +3962,87 @@ export function blockAccountPreReg(inner: Inner, sub: string): () => void {
   return () => {
     m.preRegBlocked.delete(sub);
   };
+}
+
+export const PREREG_RENEW_SECS = 14 * 86400;
+/// What was sent a station (`fp`, when), or that it does not serve pre-registration (`old`: answered 404 or 405, `fp`
+/// empty), each standing `PREREG_RENEW_SECS` from `at`: neither sent nor asked again meanwhile, after a restart too.
+type PreRegSent = { fp: string; at: number; old?: true };
+
+function preRegStore(inner: Inner, sub: string) {
+  const key = `vault-prereg-sent-${hex(utf8(sub))}`;
+  const m = mem(inner);
+  let lock = m.preRegSentLocks.get(sub);
+  if (lock === undefined) m.preRegSentLocks.set(sub, (lock = Semaphore.makeUnsafe(1)));
+  const read = Effect.map(Effect.result(inner.host.storageGet(key)), (stored) => {
+    if (stored._tag === "Failure") return null;
+    const records = new Map<string, PreRegSent>();
+    let parsed: unknown;
+    try { parsed = stored.success === null ? null : JSON.parse(fromUtf8(stored.success)); }
+    catch { return records; }
+    if (isObject(parsed)) for (const [addr, entry] of Object.entries(parsed)) {
+      if (isObject(entry) && typeof entry.fp === "string" && typeof entry.at === "number" && Number.isSafeInteger(entry.at)) {
+        records.set(addr, entry.old === true ? { fp: "", at: entry.at, old: true } : { fp: entry.fp, at: entry.at });
+      }
+    }
+    return records;
+  });
+  const write = (records: Map<string, PreRegSent>) => Effect.ignore(
+    records.size === 0 ? inner.host.storageDelete(key) : inner.host.storageSet(key, utf8(JSON.stringify(Object.fromEntries(records)))),
+  );
+  return {
+    read,
+    remember: (addr: string, fp: string, valid: () => boolean) => lock.withPermits(1)(Effect.flatMap(read, (records) => {
+      if (records === null || !valid()) return Effect.void;
+      records.set(addr, { fp, at: nowS(inner) });
+      return write(records);
+    })),
+    rememberOld: (addr: string, valid: () => boolean) => lock.withPermits(1)(Effect.flatMap(read, (records) => {
+      if (records === null || !valid()) return Effect.void;
+      records.set(addr, { fp: "", at: nowS(inner), old: true });
+      return write(records);
+    })),
+    forget: (addr: string, valid: () => boolean) => lock.withPermits(1)(Effect.flatMap(read, (records) =>
+      records !== null && valid() && records.delete(addr) ? write(records) : Effect.void,
+    )),
+    clear: () => lock.withPermits(1)(Effect.tap(read, () => write(new Map()))),
+  };
+}
+
+function preRegFingerprint(base: string, key: string, signer: string, box: string, label: string): string {
+  return `${base}|${key}|${signer}|${box}|${label}`;
+}
+
+function preRegFresh(entry: PreRegSent | undefined, fp: string, now: number): boolean {
+  return entry?.old !== true && entry?.fp === fp && now >= entry.at && now - entry.at < PREREG_RENEW_SECS;
+}
+
+/// The stations kept as not serving pre-registration (`old`) within `PREREG_RENEW_SECS`.
+function preRegOldKept(sent: ReadonlyMap<string, PreRegSent> | null, now: number): string[] {
+  return [...(sent ?? [])].filter(([, e]) => e.old === true && now >= e.at && now - e.at < PREREG_RENEW_SECS).map(([addr]) => addr);
+}
+
+/// Public local metadata suffices to check the last registration without opening iroh or a sealed key.
+/// Null where what it goes by cannot be read now (this device's box key's public half): nothing is known either way,
+/// and nothing is sent for it (as Pion's `prereg_fresh_k`).
+export function currentPreRegs(inner: Inner, sub: string): Effect.Effect<ReadonlySet<string> | null> {
+  return Effect.gen(function* () {
+    const meta = inner.adb.personal().preRegMeta(sub);
+    if (meta === null || meta.claimed === true) return new Set<string>();
+    const sent = yield* preRegStore(inner, sub).read;
+    if (sent === null || sent.size === 0) return new Set<string>();
+    yield* signerLoading(inner) ?? Effect.void;
+    const signer = signerShown(inner);
+    if (signer === null) return new Set<string>();
+    const deviceId = yield* Effect.orElseSucceed(inner.deviceId(), () => null);
+    const pubRead = yield* Effect.result(inner.host.storageGet(BOX_PUB));
+    if (pubRead._tag === "Failure") return null;
+    const pub = pubRead.success;
+    if (pub === null || meta.base !== deviceId) return new Set<string>();
+    const label = truncateUtf8(prefs.deviceName(inner.data) ?? "", TOFU_LABEL_MAX);
+    const fp = preRegFingerprint(meta.base, meta.key, signer, fromUtf8(pub), label);
+    return new Set([...sent].filter(([, entry]) => preRegFresh(entry, fp, nowS(inner))).map(([addr]) => addr));
+  });
 }
 
 const preRegAtKey = (sub: string) => `vault-prereg-at-${hex(utf8(sub))}`;
@@ -3823,14 +4082,15 @@ export function clearAccountPreReg(inner: Inner, sub: string): void {
   m.preRegGen.set(sub, (m.preRegGen.get(sub) ?? 0) + 1);
   const personal = inner.adb.personal();
   const slot = personal.preRegMeta(sub);
-  const targets: string[] = [];
+  const capable = new Set<string>();
+  const owned = new Set<string>();
   if (slot === null || slot.claimed !== true) {
     for (const [ws, owner] of inner.workspaces.owned()) {
       if (owner !== sub) continue;
       for (const s of stationsOf(inner, ws)) {
         const addr = `${ws}/${s.id}`;
-        m.preRegSent.delete(addr);
-        if (servesDeviceKeys(inner, ws, s.id) && !m.preRegOld.has(addr)) targets.push(addr);
+        owned.add(addr);
+        if (servesDeviceKeys(inner, ws, s.id) && !m.preRegOld.has(addr)) capable.add(addr);
       }
     }
   }
@@ -3839,7 +4099,9 @@ export function clearAccountPreReg(inner: Inner, sub: string): void {
     Effect.ignore(
       Effect.ensuring(
         Effect.gen(function* () {
-          // Immediately clear local unclaimed pre-reg slot without waiting on the network (honors core rule 5).
+          // Clear both local records before station cleanup. The store serializes this after any write already begun.
+          const sent = yield* preRegStore(inner, sub).clear();
+          for (const addr of sent?.keys() ?? []) if (owned.has(addr)) capable.add(addr);
           yield* personal.clearUnclaimedPreReg(sub);
           // Wait for any in-flight PUT for `sub` to finish BEFORE sending DELETE (bounded by OTHERS_MS); even if a slow
           // future-skewed PUT arrives after DELETE, `{ at }` advances the station tombstone to reject `at <= revokedAt` with 409.
@@ -3852,10 +4114,10 @@ export function clearAccountPreReg(inner: Inner, sub: string): void {
             ); // timer: bounded wait for in-flight pre-reg PUT before sign-out DELETE
             yield* personal.clearUnclaimedPreReg(sub);
           }
-          if (targets.length > 0) {
+          if (capable.size > 0) {
             const delAt = yield* bumpPreRegLastAt(inner, sub, nowS(inner));
             const delAll = Effect.all(
-              targets.map((addr) => Effect.ignore(ask(inner, addr, "DELETE", "/lock/device-keys", { at: delAt }))),
+              [...capable].map((addr) => Effect.ignore(ask(inner, addr, "DELETE", "/lock/device-keys", { at: delAt }))),
               { concurrency: "unbounded" },
             );
             yield* Effect.ignore(Effect.timeoutOption(delAll, OTHERS_MS)); // timer: bounded background sign-out DELETE cleanup
@@ -3936,7 +4198,6 @@ function renewBoxKey(inner: Inner, dead: string | null): Effect.Effect<string, C
     priv.fill(0);
     yield* Effect.mapError(inner.host.storageSet(BOX_PUB, utf8(pub)), asCoreError);
     boxIs(inner, pub);
-    m.preRegSent.clear();
     lockSeen(inner).touch("self");
     inner.views?.vaultChanged(null);
     return pub;
@@ -4562,10 +4823,13 @@ export function vaultsView(inner: Inner, ws: string): J {
   }
   const vaults = Object.values(h.vaults)
     // (one waiting to be keyed anew too, where this device holds a key of it: readAs)
-    .filter((v) => sub !== null && v.members.includes(sub) && readAs(inner, ws, lock, v, self) !== null)
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : 1))
-    .map((v) => {
+    .flatMap((v) => {
+      if (v.deleted || sub === null || !v.members.includes(sub)) return [];
       const readLock = readAs(inner, ws, lock, v, self);
+      return readLock !== null ? [{ v, readLock }] : [];
+    })
+    .sort((a, b) => (a.v.name < b.v.name ? -1 : a.v.name > b.v.name ? 1 : a.v.id < b.v.id ? -1 : 1))
+    .map(({ v, readLock }) => {
       const keyed = new Map(v.keys.map((k) => [k.cert.device, k.cert.box]));
       const all = Object.values(items(inner, ws, v.id)).filter((i) => !i.deleted);
       const isWs = v.scope === "workspace";
@@ -4581,8 +4845,9 @@ export function vaultsView(inner: Inner, ws: string): J {
         }
         return lock.devices.get(cert.device)?.sub ?? readLock?.devices.get(cert.device)?.sub ?? stateOf(inner, ws).devices.get(cert.device)?.sub ?? "";
       };
+      const keySubs = v.keys.map((k) => keySubOf(k.cert));
       const authorizedDevices = v.keys
-        .map((k) => deviceRow(k.cert.device, keySubOf(k.cert), k.cert.at))
+        .map((k, idx) => deviceRow(k.cert.device, keySubs[idx]!, k.cert.at))
         .sort((a, b) => Number(b.current) - Number(a.current) || b.at - a.at || (a.device < b.device ? -1 : a.device > b.device ? 1 : 0));
       const pendingVouched = vouched.filter((c) => v.members.includes(c.sub) && keyed.get(c.device) !== c.box);
       const pendingDevices = pendingVouched
@@ -4590,8 +4855,9 @@ export function vaultsView(inner: Inner, ws: string): J {
         .sort((a, b) => b.at - a.at || (a.device < b.device ? -1 : a.device > b.device ? 1 : a.sub < b.sub ? -1 : a.sub > b.sub ? 1 : a.box < b.box ? -1 : a.box > b.box ? 1 : 0));
       const isKeyedHere = self !== null && mine !== undefined && mine.box === boxShown(inner, mine) && v.keys.some((k) => k.cert.device === self.device && k.cert.box === mine.box);
       const keyedMemberSubs = new Set<string>();
-      for (const k of v.keys) {
-        const devSub = keySubOf(k.cert);
+      for (let idx = 0; idx < v.keys.length; idx++) {
+        const k = v.keys[idx]!;
+        const devSub = keySubs[idx]!;
         if (self !== null && devSub === self.sub && k.cert.device === self.device && !isKeyedHere) continue;
         if (devSub) keyedMemberSubs.add(devSub);
       }
@@ -4766,7 +5032,7 @@ export function vaultsView(inner: Inner, ws: string): J {
       }
       const listing = items(inner, ws, r.vault)[r.item]?.listing;
       const isSave = r.save !== undefined || r.describe !== undefined || r.remove !== undefined;
-      const noKey = !plain && vaultNoKey(lock, h, self, mine, box, r, isSave, () => setUp, activeMemberVaults);
+      const noKey = !plain && vaultNoKey(lock, h, self, mine, box, r, isSave, activeMemberVaults);
       return {
         ...requestRow(r, r.save?.name ?? r.describe?.was.name ?? r.remove?.name ?? listing?.name ?? null, h.vaults[r.vault]?.name ?? personal, listing?.lasts ?? h.vaults[r.vault]?.lasts ?? "chat"),
         ...(notHere(r, self?.device ?? null, box ?? null) ? { notHere: true } : {}),
@@ -5149,8 +5415,9 @@ export class Vaults {
     this.#ctx = ctx;
   }
 
-  #station(station: string, method: string, path: string, body: unknown, guard?: () => boolean) {
-    return this.#inner.stations.requests.call(new StationAddr(this.ws, station), method, path, body, { ctx: this.#ctx, ...(guard ? { guard } : {}) });
+  /// `dial`: the person's setup or a write of theirs waits on it (requests.ts `P2P_DIAL`).
+  #station(station: string, method: string, path: string, body: unknown, guard?: () => boolean, dial = false) {
+    return this.#inner.stations.requests.call(new StationAddr(this.ws, station), method, path, body, { ctx: this.#ctx, ...(guard ? { guard } : {}), ...(dial ? { dial } : {}) });
   }
 
   #authCap(): AuthCapability {
@@ -5229,8 +5496,10 @@ export class Vaults {
       const v = held(inner, self.ws).vaults[id];
       const inHand = v !== undefined && unlocked(inner, self.ws, v);
       if (v !== undefined && !v.deleted && !trusted(lock, v) && canManage(lock, v, who.sub) && inHand && v.keys.some((k) => k.cert.device === who.device) && waitingAs(inner, self.ws, lock, v) !== null) {
-        // (a station that takes no write keys nothing anew: waited for a while, then refused as before, naming it)
-        yield* Effect.timeoutOption(self.#rekey(v.id, v.seq, cap), REKEY_WAIT_MS); // timer: a deadline
+        // (a station that takes no write, or none reached, keys nothing anew: waited for a while, whatever came of it,
+        // then refused as before, naming it, `vault_waiting`; as Pion's `vault_writable_k`)
+        yield* Effect.timeoutOption(Effect.ignore(self.#rekey(v.id, v.seq, cap)), REKEY_WAIT_MS); // timer: a deadline
+        yield* cap.assertValid();
       }
       return yield* self.#vault(lock, id);
     });
@@ -5657,7 +5926,18 @@ export class Vaults {
         yield* cap.assertValid();
         // Send the revoking vault version FIRST without blocking on `PUT /vault/boxes` (keeps the 1.5s foreground
         // rekey wait budget exclusively for revocation). Any pending `/vault/boxes` sync flushes asynchronously after.
-        const first = yield* Effect.result(self.#putVault(made(v.seq, v.epoch + 1), host, cap));
+        // Only a station's receipt of this very version makes the new key, never kept here alone (`localFallback`), but
+        // where the workspace surely has no station (`stationless`). Two devices with the key in hand key it anew at once
+        // as the lock comes; each alone would make a key of its own under the same epoch and write the items again under
+        // it, and a station back would take one device's version and the other's items, none of which then opens with
+        // its vault's key (the locks' end to end on real stations, 2026-12-07). Refused here, it is keyed anew as a
+        // station's stream opens again (`install`'s `read`, `resumed`), one device's version taken there and the other's
+        // refused (`vault_conflict`), read again of the station that refused it (`refusedBy`).
+        let refusedAt = host;
+        const first = yield* Effect.result(self.#putVault(made(v.seq, v.epoch + 1), host, cap, {
+          allowLocalFallback: stationless(inner, self.ws, v.id),
+          refusedBy: (s) => void (refusedAt = s),
+        }));
         let nv: Vault;
         if (first._tag === "Success") {
           nv = first.success;
@@ -5670,7 +5950,7 @@ export class Vaults {
           // chain moved, one the device this one just took out wrote, checked by the state just before that removal
           // (`takeBefore`), as a chain's prefix checks it. Either is keyed anew from as the lock comes. One that checks
           // against neither is not taken, and the vault waits, as on a chain not moved.
-          yield* Effect.ignore(readStation(inner, `${self.ws}/${host}`, { force: true }), { log: "Unhandled", message: "vault station read" });
+          yield* Effect.ignore(readStation(inner, `${self.ws}/${refusedAt}`, { force: true }), { log: "Unhandled", message: "vault station read" });
           const now = held(inner, self.ws).vaults[id];
           if ((now !== undefined && now.seq !== v.seq) || takeBefore(inner, self.ws, id)) {
             inner.runner.fork(Effect.ignore(self.rekeyGone(), { log: "Unhandled", message: "vaults keyed anew" }));
@@ -5848,12 +6128,13 @@ export class Vaults {
   /// `localFallback`), held here alone, no station said to hold it, so each is brought it as it can be (`spreadAll`,
   /// another online at once). A station's refusal by the rules fails it.
   /// Where another station holds the vault too, each is waited on `WRITE_TRY_MS` before the next is tried
-  /// (`writeHosts` order); only a station that cannot take it now passes it on, never one refusing it by the rules.
+  /// (`writeHosts` order); only a station that cannot take it now passes it on, never one refusing it by the rules
+  /// (`refusedBy` told which, as the write fails with its refusal).
   #putVault(
     next: Vault,
     station: string,
     cap: VaultCapability,
-    opts?: { query?: string; allowLocalFallback?: boolean },
+    opts?: { query?: string; allowLocalFallback?: boolean; refusedBy?: (station: string) => void },
   ): Effect.Effect<Vault, CoreError> {
     const self = this;
     return Effect.gen(function* () {
@@ -5883,7 +6164,10 @@ export class Vaults {
           return raw;
         }
         if (res.value.failure.code === "auth_stale") return yield* Effect.fail(res.value.failure);
-        if (!localFallback(res.value.failure)) return yield* Effect.fail(res.value.failure);
+        if (!localFallback(res.value.failure)) {
+          opts?.refusedBy?.(s);
+          return yield* Effect.fail(res.value.failure);
+        }
       }
       if (opts?.allowLocalFallback === false) {
         return yield* fail("vault_station_offline", t("core-misc.vault.removeOffline"));
@@ -5898,12 +6182,13 @@ export class Vaults {
 
   /// Silently publish this device's TOFU pre-registration descriptor (`PUT /lock/device-keys`) when the workspace is not
   /// in safe mode and the account has no personal lock yet (`standing === "none"`).
-  preRegSetUp(): Effect.Effect<void, CoreError> {
+  preRegSetUp(unread = false): Effect.Effect<void, CoreError> {
     const self = this;
     return this.#certifying()(Effect.suspend(() => {
       const inner = self.#inner;
       const m = mem(inner);
       const sub = inner.workspaces.owner(self.ws);
+      const myGen = sub === null ? 0 : m.preRegGen.get(sub) ?? 0;
       let inflight: Deferred.Deferred<void> | null = null;
       let set: Set<Deferred.Deferred<void>> | undefined;
       if (sub !== null) {
@@ -5920,13 +6205,18 @@ export class Vaults {
           if (!able(inner) || safeMode(inner, self.ws)) return;
           if (sub === null || m.preRegBlocked.has(sub)) return;
           const personal = inner.adb.personal();
-          if (!personal.loaded(sub) || personal.standing(sub) !== "none") return;
+          if (!personal.loaded(sub) || !personalNone(inner, self.ws)) return;
           // Never pre-register if a recovery certificate already exists for this user in the workspace.
           const curLock = lockOf(inner, self.ws);
           if (!(curLock instanceof CoreError) && certs(inner, self.ws, curLock).some((c) => c.sub === sub && typeof c.recovery === "string")) return;
           // Only create/upload pre-registration keys when at least one station explicitly advertises `"device-keys"` in
           // `GET /lock` `serves`: never generate `Signer` or `BOX_KEY` in the background on older stations or mock tests.
-          const eligible = stationsOf(inner, self.ws).filter((s) => servesDeviceKeys(inner, self.ws, s.id) && !m.preRegOld.has(`${self.ws}/${s.id}`));
+          const fresh = yield* currentPreRegs(inner, sub);
+          // (what it goes by not read: nothing known, nothing sent)
+          if (fresh === null) return;
+          // (the stations kept as not serving it, after a restart too)
+          for (const addr of preRegOldKept(yield* preRegStore(inner, sub).read, nowS(inner))) m.preRegOld.add(addr);
+          const eligible = stationsOf(inner, self.ws).filter((s) => preRegMay(inner, self.ws, s.id, unread) && !m.preRegOld.has(`${self.ws}/${s.id}`) && !fresh.has(`${self.ws}/${s.id}`));
           if (eligible.length === 0) return;
           const mesh = yield* inner.mesh();
           if (typeof mesh.sign !== "function") return;
@@ -5939,10 +6229,12 @@ export class Vaults {
           if (meta === null || m.preRegBlocked.has(sub)) return;
           const base = mesh.deviceId();
           if (meta.base !== base) return;
-          const myGen = m.preRegGen.get(sub) ?? 0;
           const label = truncateUtf8(prefs.deviceName(inner.data) ?? "", TOFU_LABEL_MAX);
-          const fp = `${base}|${meta.key}|${signer.id}|${box}|${label}`;
-          const targets = eligible.filter((s) => m.preRegSent.get(`${self.ws}/${s.id}`) !== fp);
+          const fp = preRegFingerprint(base, meta.key, signer.id, box, label);
+          const sentStore = preRegStore(inner, sub);
+          const sent = yield* sentStore.read;
+          const targets = eligible.filter((s) => !preRegFresh(sent?.get(`${self.ws}/${s.id}`), fp, nowS(inner)));
+          const valid = () => !m.preRegBlocked.has(sub) && (m.preRegGen.get(sub) ?? 0) === myGen && inner.store.authGen.workspaceAuthGen(self.ws) === authGen;
           if (targets.length === 0) return;
           const lastAt = Math.max(m.preRegLastAt.get(sub) ?? 0, yield* readPreRegLastAt(inner, sub));
           let at = yield* bumpPreRegLastAt(inner, sub, Math.max(nowS(inner), lastAt + 1));
@@ -5969,30 +6261,30 @@ export class Vaults {
           };
           let record = buildRecord(at);
           for (const s of targets) {
-            if (m.preRegBlocked.has(sub) || (m.preRegGen.get(sub) ?? 0) !== myGen || inner.store.authGen.workspaceAuthGen(self.ws) !== authGen) break;
+            if (!valid()) break;
             const addr = `${self.ws}/${s.id}`;
             let res = yield* Effect.result(self.#station(s.id, "PUT", "/lock/device-keys", record));
             if (res._tag === "Failure" && res.failure.status === 409 && res.failure.code === "prereg_revoked") {
+              yield* sentStore.forget(addr, valid);
               // Clock-lag recovery on genuine re-sign-in: read the station's tombstone timestamp and advance `at` once if within skew bounds.
-              const probed = yield* Effect.result(self.#station(s.id, "GET", "/lock/device-keys", null));
+              const probed = yield* Effect.result(self.#station(s.id, "GET", "/lock/device-keys", null, undefined, true));
               if (probed._tag === "Success") {
                 const revEntry = arr(get(probed.success, "revoked")).find((r) => str(get(r, "base")) === base);
                 const revAt = revEntry ? get(revEntry, "at") : undefined;
                 if (typeof revAt === "number" && Number.isSafeInteger(revAt) && revAt >= at && revAt + 1 <= nowS(inner) + TOFU_FUTURE_SKEW_SECS) {
                   at = yield* bumpPreRegLastAt(inner, sub, revAt + 1);
                   record = buildRecord(at);
-                  if (!m.preRegBlocked.has(sub) && (m.preRegGen.get(sub) ?? 0) === myGen && inner.store.authGen.workspaceAuthGen(self.ws) === authGen) {
+                  if (valid()) {
                     res = yield* Effect.result(self.#station(s.id, "PUT", "/lock/device-keys", record));
                   }
                 }
               }
             }
             if (res._tag === "Success") {
-              if ((m.preRegGen.get(sub) ?? 0) === myGen && !m.preRegBlocked.has(sub)) {
-                m.preRegSent.set(addr, fp);
-              }
+              yield* sentStore.remember(addr, fp, valid);
             } else if (res.failure.status === 404 || res.failure.status === 405) {
               m.preRegOld.add(addr);
+              yield* sentStore.rememberOld(addr, valid);
             } else if (res.failure.status === 409) {
               break;
             }
@@ -6043,7 +6335,7 @@ export class Vaults {
       const [results, seenNow] = yield* Effect.all([
         answersOf(
           inner,
-          stations.map((s) => self.#station(s.id, "GET", "/lock/device-keys", null).pipe(Effect.map((r) => ({ id: s.id, body: r })))),
+          stations.map((s) => self.#station(s.id, "GET", "/lock/device-keys", null, undefined, true).pipe(Effect.map((r) => ({ id: s.id, body: r })))),
           () => OTHERS_MS,
         ),
         readSeen(inner, self.ws),
@@ -6234,7 +6526,7 @@ export class Vaults {
           const checkNow = nowS(inner);
           const liveResults = yield* answersOf(
             inner,
-            stationsOf(inner, self.ws).map((s) => self.#station(s.id, "GET", "/lock/device-keys", null).pipe(Effect.map((r) => ({ id: s.id, body: r })))),
+            stationsOf(inner, self.ws).map((s) => self.#station(s.id, "GET", "/lock/device-keys", null, undefined, true).pipe(Effect.map((r) => ({ id: s.id, body: r })))),
             () => OTHERS_MS,
           );
           const liveByBase = new Map<string, PreRegDeviceKey[]>();
@@ -6506,7 +6798,7 @@ export class Vaults {
                   || walAfter.root !== sameWsWal.root
                   || walAfter.localRecoveryPub !== sameWsWal.localRecoveryPub
                 ) {
-                  return yield* fail("vault_not_found", t("core-misc.vault.notFound"));
+                  return yield* fail("vault_not_found", t("core-misc.vault.recoveryChanged"));
                 }
                 const savedPub = recoveryPair(savedEntropy).pub;
                 if (savedPub !== sameWsWal.localRecoveryPub) {
@@ -7093,7 +7385,7 @@ export class Vaults {
       const personal = inner.adb.personal();
       const keep = personal.tofuRecoveryKeep(sub, self.ws);
       if (keep === null) {
-        return yield* fail("vault_not_found", t("core-misc.vault.notFound"));
+        return yield* fail("vault_not_found", t("core-misc.vault.recoveryChanged"));
       }
       const loaded = yield* Effect.result(personal.loadTofuWalRecovery(sub, t("core-misc.vault.reason.turnOn"), keep.recoverySlot));
       if (loaded._tag === "Failure") {
@@ -7121,7 +7413,7 @@ export class Vaults {
           || keepAfter.localRecoveryPub !== keep.localRecoveryPub
           || keepAfter.recoverySlot !== keep.recoverySlot
         ) {
-          return yield* fail("vault_not_found", t("core-misc.vault.notFound"));
+          return yield* fail("vault_not_found", t("core-misc.vault.recoveryChanged"));
         }
         const pair = recoveryPair(savedEntropy);
         try {
@@ -7205,7 +7497,7 @@ export class Vaults {
             || keepFinal.localRecoveryPub !== keep.localRecoveryPub
             || keepFinal.recoverySlot !== keep.recoverySlot
           ) {
-            return yield* fail("vault_not_found", t("core-misc.vault.notFound"));
+            return yield* fail("vault_not_found", t("core-misc.vault.recoveryChanged"));
           }
           const revealedWords = toWords(savedEntropy);
           return unverified
@@ -7856,7 +8148,7 @@ export class Vaults {
       let v: Vault;
       if (put._tag === "Success") {
         v = put.success;
-      } else if (isWs && buildVault !== null && !safeMode(inner, self.ws) && put.failure.code === "vault_invalid" && put.failure.message.includes("is not in the lock")) {
+      } else if (isWs && buildVault !== null && !safeMode(inner, self.ws) && memberNotInLock(put.failure)) {
         if (opts?.members !== undefined) {
           return yield* fail("vault_invalid", t("core-misc.vault.memberNotOnStation"));
         }
@@ -7873,7 +8165,7 @@ export class Vaults {
         if (retryBuilt === null) return yield* fail("vault_invalid", t("core-misc.vault.notTrusted"));
         const retry = yield* Effect.result(self.#putVault(retryBuilt, on, vaultCap));
         if (retry._tag === "Failure") {
-          if (retry.failure.code === "vault_invalid" && retry.failure.message.includes("is not in the lock")) {
+          if (memberNotInLock(retry.failure)) {
             return yield* fail("vault_invalid", t("core-misc.vault.memberNotOnStation"));
           }
           return yield* Effect.fail(retry.failure);
@@ -8265,7 +8557,7 @@ export class Vaults {
             yield* Effect.ignore(readStation(inner, `${self.ws}/${host}`, { force: true }), { log: "Unhandled", message: "vault station read" });
             continue;
           }
-          if (!safeMode(inner, self.ws) && put.failure.code === "vault_invalid" && put.failure.message.includes("is not in the lock")) {
+          if (!safeMode(inner, self.ws) && memberNotInLock(put.failure)) {
             return yield* fail("vault_invalid", t("core-misc.vault.memberNotOnStation"));
           }
           return yield* Effect.fail(put.failure);
@@ -8335,7 +8627,7 @@ export class Vaults {
             yield* Effect.ignore(readStation(inner, `${self.ws}/${host}`, { force: true }), { log: "Unhandled", message: "vault station read" });
             continue;
           }
-          if (!safeMode(inner, self.ws) && put.failure.code === "vault_invalid" && put.failure.message.includes("is not in the lock")) {
+          if (!safeMode(inner, self.ws) && memberNotInLock(put.failure)) {
             return yield* fail("vault_invalid", t("core-misc.vault.memberNotOnStation"));
           }
           return yield* Effect.fail(put.failure);
@@ -8412,7 +8704,7 @@ export class Vaults {
             const next = sign({ ...rest, seq: v.seq + 1, members: nextMembers, keys, at: nextVaultAt(inner, v) }, TAG.vault, signer);
             const put = yield* Effect.result(self.#putVault(next, hostOf(inner, self.ws, v.id), cap));
             if (put._tag === "Failure") {
-              if (!safeMode(inner, self.ws) && put.failure.code === "vault_invalid" && put.failure.message.includes("is not in the lock")) {
+              if (!safeMode(inner, self.ws) && memberNotInLock(put.failure)) {
                 return yield* fail("vault_invalid", t("core-misc.vault.memberNotOnStation"));
               }
               return yield* Effect.fail(put.failure);
@@ -8445,7 +8737,7 @@ export class Vaults {
           );
           const put = yield* Effect.result(self.#putVault(next, hostOf(inner, self.ws, v.id), cap, { allowLocalFallback: false }));
           if (put._tag === "Failure") {
-            if (!safeMode(inner, self.ws) && put.failure.code === "vault_invalid" && put.failure.message.includes("is not in the lock")) {
+            if (!safeMode(inner, self.ws) && memberNotInLock(put.failure)) {
               return yield* fail("vault_invalid", t("core-misc.vault.memberNotOnStation"));
             }
             return yield* Effect.fail(put.failure);
@@ -8752,7 +9044,15 @@ export class Vaults {
     return Effect.gen(function* () {
       const inner = self.#inner;
       const startCap = self.#authCap();
-      const entropy = yield* Effect.try({ try: () => fromWords(words), catch: asCoreError });
+      // (what was typed, read as a person writes it down; why it is no recovery code said in their language)
+      const read = readWords(words);
+      if (!("entropy" in read)) {
+        return yield* Effect.fail(new CoreError("vault_words",
+          "count" in read ? t("core-misc.vault.words.count", { n: read.count })
+            : "stranger" in read ? t("core-misc.vault.words.unknown", { word: read.stranger })
+              : t("core-misc.vault.words.sum")));
+      }
+      const entropy = read.entropy;
       const { priv } = recoveryPair(entropy);
       const recSign = recoverySignPair(entropy);
       const recoveryPubNow = boxPublic(priv);
@@ -9068,6 +9368,7 @@ export class Vaults {
             }
           });
         };
+        let keyReadError: CoreError | null = null;
         for (const v of vaultsNow) {
           const reanchor = isUntrustedReanchorTarget(v);
           const waits = !reanchor && waitingAs(inner, self.ws, lock, v) !== null;
@@ -9095,7 +9396,10 @@ export class Vaults {
               const existingKey = yield* Effect.result(
                 self.#key(v, who, false, t("core-misc.vault.reason.turnOn"), false, undefined, startCap.vault(self.ws, v.id)),
               );
-              if (existingKey._tag === "Failure") continue;
+              if (existingKey._tag === "Failure") {
+                keyReadError ??= existingKey.failure;
+                continue;
+              }
               key = existingKey.success;
               rewrapRecovery = true;
             }
@@ -9113,7 +9417,10 @@ export class Vaults {
             const existingKey = yield* Effect.result(
               self.#key(v, who, false, t("core-misc.vault.reason.turnOn"), false, undefined, startCap.vault(self.ws, v.id)),
             );
-            if (existingKey._tag === "Failure") continue;
+            if (existingKey._tag === "Failure") {
+              keyReadError ??= existingKey.failure;
+              continue;
+            }
             key = existingKey.success;
             rewrapRecovery = true;
           }
@@ -9268,11 +9575,7 @@ export class Vaults {
             if (putRes._tag === "Success") {
               committed = putRes.success;
             } else if (
-              putRes.failure.code === "vault_invalid"
-              && (
-                putRes.failure.message.includes("not an app device in the lock")
-                || putRes.failure.message.includes("signed by one of its owner's devices in the lock")
-              )
+              rootMissingRefusal(putRes.failure)
             ) {
               rootMissing = true;
               continue;
@@ -9445,6 +9748,7 @@ export class Vaults {
           return yield* fail("vault_recovery_unverified", t("core-misc.vault.recoveryUnverified"));
         }
         if (waited !== null) return yield* Effect.fail(waitingError(inner, self.ws, waited));
+        if (keyReadError !== null) return yield* Effect.fail(keyReadError);
         return { recovered, others, ...(unrecoverableCount > 0 ? { unrecoverable: unrecoverableCount } : {}) };
       } finally {
         entropy.fill(0);
@@ -10210,4 +10514,107 @@ export class Vaults {
     this.#inner.views?.local.vaultDecided(id, outcome);
     this.#dropRequest(id);
   }
+
+  /// Unseal a pending `secret_save` request inside core so a client-side password manager plugin (e.g. Bitwarden) can
+  /// encrypt and store it without plaintext ever crossing the UI boundary.
+  unsealSaveRequest(id: string, typed?: unknown): Effect.Effect<SecretForExternalSave, CoreError> {
+    const self = this;
+    return Effect.gen(function* () {
+      const startCap = self.#authCap();
+      const wsCap = startCap.workspace(self.ws, { trackVaultGlobal: true, trackWsVault: true });
+      const { r } = yield* self.#request(id);
+      yield* wsCap.assertValid();
+      if (!r.save || r.save.oauth) return yield* Effect.fail(CoreError.invalid("not a save request"));
+      const s = r.save;
+      if (s.kind !== "token" && s.kind !== "login" && s.kind !== "ssh_key") {
+        return yield* fail("password_unsupported_kind", t("core-views.passwords.saveUnsupportedKind"));
+      }
+      if (s.typed) {
+        const given = typedFields(s, typed);
+        if (given === undefined) return yield* fail("vault_typed_empty", t("core-misc.vault.typedEmpty"));
+        if (given instanceof CoreError) return yield* Effect.fail(given);
+        return { kind: s.kind, name: s.name, fields: given, domains: s.hosts ?? [], notes: s.about ?? "", authCap: wsCap };
+      }
+      if (r.vault === PLAIN) return yield* fail("vault_no_key", t("core-misc.vault.notSealedHere"));
+      const { self: who } = yield* self.#ready();
+      const sealed = (r.sealed ?? []).find((x) => x.device === who.device);
+      if (sealed === undefined) return yield* fail("vault_no_key", t("core-misc.vault.notSealedHere"));
+      yield* wsCap.assertValid();
+      const priv = yield* self.#boxKey(t("core-misc.vault.reason.save", { name: s.name }));
+      yield* wsCap.assertValid();
+      if (boxPublic(priv) !== sealed.box) return yield* fail("vault_no_key", t("core-misc.vault.notSealedHere"));
+      const raw = yield* Effect.try({
+        try: () => JSON.parse(new TextDecoder().decode(openSeal(priv, sealed.secret, saveContext(self.ws, r.id)))) as unknown,
+        catch: asCoreError,
+      });
+      const fields: Record<string, string> = {};
+      if (isObject(raw)) {
+        for (const [k, v] of Object.entries(raw)) {
+          if (typeof v === "string") fields[k] = v;
+        }
+      }
+      if (s.kind === "ssh_key" && !fields.public_key && s.public_key) {
+        fields.public_key = s.public_key;
+      }
+      return { kind: s.kind, name: s.name, fields, domains: s.hosts ?? [], notes: s.about ?? "", authCap: wsCap };
+    });
+  }
+}
+
+export type SecretForExternalSave = {
+  readonly kind: Plain["kind"];
+  readonly name: string;
+  readonly fields: Record<string, string>;
+  readonly domains: readonly string[];
+  readonly notes: string;
+  /// Built-in vault authorization capability anchored before reading the source; re-checked before every external write.
+  readonly authCap: AuthScopeCapability;
+};
+
+/// Open an existing built-in vault item (encrypted or plain) or unseal a pending `secret_save` request inside core for
+/// a client-side password manager plugin (e.g. Bitwarden). Plaintext stays inside core and never crosses the UI.
+export function openForExternalSave(
+  inner: Inner,
+  ws: string,
+  source:
+    | { readonly item: string; readonly vault?: string }
+    | { readonly request: string; readonly typed?: unknown },
+  ctx: SpanContext | null,
+): Effect.Effect<SecretForExternalSave, CoreError> {
+  return Effect.gen(function* () {
+    const v = new Vaults(inner, ws, ctx);
+    if ("request" in source) {
+      return yield* v.unsealSaveRequest(source.request, source.typed);
+    }
+    const startCap = inner.store.authGen.capture();
+    const wsCap = startCap.workspace(ws, { trackVaultGlobal: true, trackWsVault: true });
+    const h = held(inner, ws);
+    const plainRow = h.plain[source.item];
+    if (plainRow && (source.vault === undefined || source.vault === PLAIN)) {
+      const opened = (yield* v.openPlain(source.item, source.vault)) as { plain: Plain };
+      yield* wsCap.assertValid();
+      const p = opened.plain;
+      return {
+        kind: p.kind,
+        name: p.name,
+        fields: p.fields,
+        domains: p.domains.length > 0 ? p.domains : (plainRow.listing?.hosts ?? []),
+        notes: p.notes !== "" ? p.notes : (plainRow.listing?.about ?? ""),
+        authCap: wsCap,
+      };
+    }
+    const opened = (yield* v.open(source.item, source.vault)) as { vault: string; plain: Plain };
+    const authCap = AuthCapability.all(wsCap, startCap.vault(ws, opened.vault));
+    yield* authCap.assertValid();
+    const p = opened.plain;
+    const listing = items(inner, ws, opened.vault)[source.item]?.listing;
+    return {
+      kind: p.kind,
+      name: p.name,
+      fields: p.fields,
+      domains: p.domains.length > 0 ? p.domains : (listing?.hosts ?? []),
+      notes: p.notes !== "" ? p.notes : (listing?.about ?? ""),
+      authCap,
+    };
+  });
 }

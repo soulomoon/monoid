@@ -1,0 +1,228 @@
+import "base_codec"
+import "host_sessions"
+import "host_upkeep"
+
+// Verifies that `host_sessions::probe_agy_proxy_version` (shared with `agy-upstream-proxy` CLI)
+// keeps its deadline in force until the child actually exits — even when a fake `agy` closes stdout
+// (and optionally stderr) and stays alive — kills & reaps the process tree on timeout, and falls back
+// to direct launch (`false`). Uses an in-process 0600 AF_UNIX listener and deterministic `AgyProxyClock::fake()`
+// with zero `python3` subprocesses and zero wall-clock sleeps.
+
+fn write_fake_agy(w : World, dir : String, body : String) -> Result[String, String] {
+  if !fs_mkdir_p(w, dir) { return Err("mkdir " + dir) }
+  let bin = dir + "/agy"
+  fs_write(w, bin, body)?
+  if chmod(bin.as_cstr(), 493) != 0 { return Err("chmod " + bin) }
+  Ok(bin)
+}
+
+fn verify_pid_reaped(w : World, pidfile : String, label : String) -> Result[Unit, String] {
+  let raw = fs_read(w, pidfile)?.trim()
+  let pid = atoi(raw.as_cstr())
+  if pid <= 1 { return Err(label + ": invalid pidfile content '" + raw + "'") }
+  if hc_pid_gone(pid) == 0 {
+    return Err(label + ": child pid " + pid.to_string() + " was not killed/reaped before probe returned")
+  }
+  Ok(())
+}
+
+pub fn test_agy_version_probe_deadline(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/agy-version-probe"
+  if !fs_mkdir_p(w, root) { return Err("mkdir agy-version-probe") }
+
+  // 1. Closes stdout & stderr after printing a verified version, then sleeps 30s:
+  //    driven by deterministic fake clock — once stdout & stderr hit EOF (proving child ran and
+  //    wrote its pidfile), advance fake clock past deadline; probe must immediately kill/reap and return false.
+  let hang_both_dir = root + "/hang-both"
+  let pid_both = root + "/hang-both.pid"
+  let _ = write_fake_agy(
+    w,
+    hang_both_dir,
+    "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" + pid_both + "\"\nprintf '1.5.20\\n'\nexec 1>&- 2>&-\nsleep 30\n",
+  )?
+  let clk1 = host_sessions::AgyProxyClock::fake(10000L)
+  let mut ticked1 = false
+  let ok_both = host_sessions::probe_agy_proxy_version_with_clock(
+    w,
+    [],
+    [("PATH", hang_both_dir + ":/usr/bin:/bin")],
+    timeout_ms=2000L,
+    clock=clk1,
+    on_poll=Some(fn(out_eof : Bool, err_eof : Bool) -> Unit {
+      if out_eof && err_eof && !ticked1 {
+        ticked1 = true
+        let _ = clk1.advance(2000L)
+      }
+    }),
+  )
+  if ok_both || !ticked1 {
+    return Err("hang-both shim must hit deterministic deadline and fall back to false")
+  }
+  verify_pid_reaped(w, pid_both, "hang-both")?
+
+  // 2. Closes stdout only (stderr stays open silently) and sleeps 30s:
+  //    once stdout hits EOF, advance fake clock past deadline; probe must kill/reap and return false.
+  let hang_stdout_dir = root + "/hang-stdout"
+  let pid_stdout = root + "/hang-stdout.pid"
+  let _ = write_fake_agy(
+    w,
+    hang_stdout_dir,
+    "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" + pid_stdout + "\"\nprintf '1.5.20\\n'\nexec 1>&-\nsleep 30\n",
+  )?
+  let clk2 = host_sessions::AgyProxyClock::fake(20000L)
+  let mut ticked2 = false
+  let ok_stdout = host_sessions::probe_agy_proxy_version_with_clock(
+    w,
+    [],
+    [("PATH", hang_stdout_dir + ":/usr/bin:/bin")],
+    timeout_ms=2000L,
+    clock=clk2,
+    on_poll=Some(fn(out_eof : Bool, _err_eof : Bool) -> Unit {
+      if out_eof && !ticked2 {
+        ticked2 = true
+        let _ = clk2.advance(2000L)
+      }
+    }),
+  )
+  if ok_stdout || !ticked2 {
+    return Err("hang-stdout shim must hit deterministic deadline and fall back to false")
+  }
+  verify_pid_reaped(w, pid_stdout, "hang-stdout")?
+
+  // 3. Verified version 1.5.20 exiting 0 -> true.
+  let ok_dir = root + "/ok-1520"
+  let _ = write_fake_agy(w, ok_dir, "#!/bin/sh\nprintf '1.5.20\\n'\n")?
+  if !host_sessions::probe_agy_proxy_version(w, [], [("PATH", ok_dir + ":/usr/bin:/bin")], timeout_ms=2000L) {
+    return Err("verified 1.5.20 shim must return true")
+  }
+
+  // 4. Unverified prerelease 1.5.20-rc.1 exiting 0 -> false.
+  let rc_dir = root + "/rc-1520"
+  let _ = write_fake_agy(w, rc_dir, "#!/bin/sh\nprintf '1.5.20-rc.1\\n'\n")?
+  if host_sessions::probe_agy_proxy_version(w, [], [("PATH", rc_dir + ":/usr/bin:/bin")], timeout_ms=2000L) {
+    return Err("prerelease 1.5.20-rc.1 shim must return false")
+  }
+
+  // 5. Verified version printed on stdout but non-zero exit -> false.
+  let fail_dir = root + "/fail-exit"
+  let _ = write_fake_agy(w, fail_dir, "#!/bin/sh\nprintf '1.5.20\\n'\nexit 1\n")?
+  if host_sessions::probe_agy_proxy_version(w, [], [("PATH", fail_dir + ":/usr/bin:/bin")], timeout_ms=2000L) {
+    return Err("non-zero exit shim must return false")
+  }
+
+  // 6. Per-profile agyFastReset launch gate (off by default -> on -> toggled off again) + zero Node dependency:
+  //    binds a live 0600 <data>/run/mcp.sock in-process (zero python3, zero sleep polling).
+  //    Keep the socket path well under macOS's 104-byte sockaddr_un.sun_path limit when TMPDIR is long.
+  let default_gate_data = root + "/gate-data"
+  let short_gate_tmp = (default_gate_data + "/run/mcp.sock").length() >= 96
+  let gate_data = if short_gate_tmp {
+    "/tmp/sf-agy-" + getpid().to_string() + "-" + clock_monotonic_us().to_string()
+  } else {
+    default_gate_data
+  }
+  let gate_res = test_agy_launch_gate(w, root, gate_data)
+  if short_gate_tmp {
+    let _ = host_upkeep::remove_tree_under_root("/tmp", gate_data)
+  }
+  gate_res
+}
+
+fn test_agy_launch_gate(w : World, root : String, gate_data : String) -> Result[Unit, String] {
+  let gate_assets = root + "/gate-assets"
+  let gate_bin = root + "/gate-bin"
+  let gate_tok_dir = gate_data + "/homes/ag/agy/.gemini/antigravity-cli"
+  if !fs_mkdir_p(w, gate_data + "/run") || !fs_mkdir_p(w, gate_assets) || !fs_mkdir_p(w, gate_tok_dir) {
+    return Err("mkdir gate dirs")
+  }
+  let proxy_stub = gate_assets + "/stillfail-station-pion"
+  fs_write(w, proxy_stub, "#!/bin/sh\nexit 0\n")?
+  if chmod(proxy_stub.as_cstr(), 493) != 0 { return Err("chmod stillfail-station-pion stub") }
+  fs_write(w, gate_tok_dir + "/antigravity-oauth-token", "{\"auth_method\":\"consumer\",\"token\":{\"access_token\":\"ya29.consumer\"}}")?
+  let marker = root + "/version-probed.marker"
+  let _ = write_fake_agy(
+    w,
+    gate_bin,
+    "#!/bin/sh\nprintf 'called\\n' > \"" + marker + "\"\nprintf '1.5.20\\n'\n",
+  )?
+  let sock_path = gate_data + "/run/mcp.sock"
+  let sock_fd = host_sessions::agy_listen_unix_socket_0600(sock_path)?
+  let close_sock = fn() -> Unit {
+    tcp_close(w, sock_fd)
+    let _ = fs_remove(w, sock_path)
+  }
+  let eff_path = gate_bin + ":/usr/bin:/bin"
+
+  let write_cfg = fn(extra : String) -> Result[Unit, String] {
+    fs_write(
+      w,
+      gate_data + "/config.json",
+      "{\"profiles\":[{\"id\":\"ag\",\"runtime\":\"agy\",\"home\":\"homes/ag\",\"access\":{\"kind\":\"subscription\"},\"env\":{\"PATH\":\"" + eff_path + "\"}" + extra + "}]}",
+    )
+  }
+
+  // (6a) Off by default (agyFastReset absent): must NOT enable proxy and must NOT invoke agy --version.
+  write_cfg("")?
+  let off_default = match host_sessions::agy_proxy_for_profile(w, gate_data, gate_assets, "ag") {
+    Ok(v) => v
+    Err(e) => { close_sock(); return Err("off_default failed: " + e) }
+  }
+  if off_default || fs_exists(w, marker) {
+    close_sock()
+    return Err("off_default must not enable proxy or probe agy --version")
+  }
+
+  // (6b) Turned on (agyFastReset: true): must probe agy --version and enable proxy with ZERO Node dependency.
+  write_cfg(",\"agyFastReset\":true")?
+  let turned_on = match host_sessions::agy_proxy_for_profile(w, gate_data, gate_assets, "ag") {
+    Ok(v) => v
+    Err(e) => { close_sock(); return Err("turned_on failed: " + e) }
+  }
+  if !turned_on || !fs_exists(w, marker) {
+    close_sock()
+    return Err("turned_on must probe agy --version and enable proxy")
+  }
+
+  // (6b2) Missing stillfail-station-pion binary (when STILLFAIL_STATION_PION is unset) fails open cleanly.
+  if env_get(w, "STILLFAIL_STATION_PION").unwrap_or("") == "" {
+    let _ = fs_remove(w, marker)
+    let empty_assets = root + "/gate-empty-assets"
+    let _ = fs_mkdir_p(w, empty_assets)
+    let missing_bin = match host_sessions::agy_proxy_for_profile(w, gate_data, empty_assets, "ag") {
+      Ok(v) => v
+      Err(e) => { close_sock(); return Err("missing_bin failed: " + e) }
+    }
+    if missing_bin || fs_exists(w, marker) {
+      close_sock()
+      return Err("missing stillfail-station-pion must fail open before probing agy --version")
+    }
+  }
+
+  // (6c) Toggled off again (agyFastReset: false): remove marker and confirm no proxy and no --version probe.
+  let _ = fs_remove(w, marker)
+  write_cfg(",\"agyFastReset\":false")?
+  let toggled_off = match host_sessions::agy_proxy_for_profile(w, gate_data, gate_assets, "ag") {
+    Ok(v) => v
+    Err(e) => { close_sock(); return Err("toggled_off failed: " + e) }
+  }
+  close_sock()
+  if toggled_off || fs_exists(w, marker) {
+    return Err("toggled_off must not enable proxy or probe agy --version")
+  }
+
+  // (6d) profile_view exposes agyFastReset on agy subscription (default false, true when set) and omits it on others.
+  let ag_default_j = match base_codec::json_parse("{\"id\":\"ag\",\"runtime\":\"agy\",\"home\":\"homes/ag\",\"access\":{\"kind\":\"subscription\"}}") { Ok(j) => j; Err(_) => return Err("parse ag_default") }
+  let ag_on_j = match base_codec::json_parse("{\"id\":\"ag\",\"runtime\":\"agy\",\"home\":\"homes/ag\",\"access\":{\"kind\":\"subscription\"},\"agyFastReset\":true}") { Ok(j) => j; Err(_) => return Err("parse ag_on") }
+  let cc_sub_j = match base_codec::json_parse("{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"access\":{\"kind\":\"subscription\"}}") { Ok(j) => j; Err(_) => return Err("parse cc_sub") }
+  let ag_key_j = match base_codec::json_parse("{\"id\":\"ak\",\"runtime\":\"agy\",\"home\":\"homes/ak\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"google\"}}") { Ok(j) => j; Err(_) => return Err("parse ag_key") }
+  let null_j = base_codec::json_null()
+  let v_off = host_sessions::profile_view(w, gate_data, ag_default_j, null_j, null_j, null_j, [], None, None)
+  let v_on = host_sessions::profile_view(w, gate_data, ag_on_j, null_j, null_j, null_j, [], None, None)
+  let v_cc = host_sessions::profile_view(w, gate_data, cc_sub_j, null_j, null_j, null_j, [], None, None)
+  let v_ak = host_sessions::profile_view(w, gate_data, ag_key_j, null_j, null_j, null_j, [], None, None)
+  if !(base_codec::json_get(v_off, "agyFastReset") is Some(Bool(false))) { return Err("profile_view agy sub default must be false") }
+  if !(base_codec::json_get(v_on, "agyFastReset") is Some(Bool(true))) { return Err("profile_view agy sub on must be true") }
+  if base_codec::json_get(v_cc, "agyFastReset").is_some() { return Err("profile_view claude sub must omit agyFastReset") }
+  if base_codec::json_get(v_ak, "agyFastReset").is_some() { return Err("profile_view non-subscription agy must omit agyFastReset") }
+
+  Ok(())
+}

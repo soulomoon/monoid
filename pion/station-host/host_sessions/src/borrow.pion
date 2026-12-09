@@ -25,6 +25,8 @@ struct Borrowing {
   homes : Channel[Bool]
   // Copies the share actor placed anew (their ids): what their host knows of the account is asked again.
   statuses : Channel[String]
+  // Async share events from Sharing actor (BorrowUnavailable, HostRecovered, HostStatusAsk), non-blocking.
+  share_events : host_upkeep::ShareEventQueue
   // Borrowed Copilot leases in flight, by lend_key(profile, ws).
   copilot_asking : Map[String,Channel[Result[host_upkeep::CopilotLease,String]]]
   // Borrowed concurrency slot claims in flight / ready / held / capped, by session key.
@@ -38,9 +40,13 @@ struct Borrowing {
 let SLOT_CAPPED_TTL_MS : Int64 = 30000L
 
 fn Borrowing::new(share : Option[host_upkeep::ShareHandle]) -> Borrowing {
-  let b = Borrowing::{share:share,replies:host_mesh::ReplyQueue::new(64),asked:Map::new(),next:0L,lent:Map::new(),lent_at:Map::new(),renewals:Channel::new(16),homes:Channel::new(64),statuses:Channel::new(64),copilot_asking:Map::new(),slot_asking:Map::new(),slot_ready:Map::new(),slot_held:Map::new(),slot_capped:Map::new()}
-  match share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::Sessions(b.renewals,b.homes,MESH_WAKE)); let _ = sh.send(host_upkeep::ShareMsg::Statuses(b.statuses)) }; None => () }
+  let b = Borrowing::{share:share,replies:host_mesh::ReplyQueue::new(64),asked:Map::new(),next:0L,lent:Map::new(),lent_at:Map::new(),renewals:Channel::new(16),homes:Channel::new(64),statuses:Channel::new(64),share_events:host_upkeep::ShareEventQueue::new(),copilot_asking:Map::new(),slot_asking:Map::new(),slot_ready:Map::new(),slot_held:Map::new(),slot_capped:Map::new()}
+  match share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::Sessions(b.renewals,b.homes,MESH_WAKE)); let _ = sh.send(host_upkeep::ShareMsg::Statuses(b.statuses)); let _ = sh.send(host_upkeep::ShareMsg::Events(b.share_events)) }; None => () }
   b
+}
+
+fn Borrowing::drain_events(self : Borrowing) -> Array[host_upkeep::ShareEvent] {
+  self.share_events.drain()
 }
 
 // Whether profile `id` is a copy of another station's subscription, whose login its host lends each process (a copy
@@ -160,6 +166,8 @@ fn Borrowing::release_slot(self : Borrowing, session : String) -> Unit {
 }
 
 fn Borrowing::sync_local_active(self : Borrowing, owner : TurnOwner) -> Unit {
+  // (a turn started or ended: what the station says of its accounts' sessions follows, account_summary.pion)
+  account_summary_due()
   match self.share {
     Some(sh) => {
       let counts : Map[String,Int] = Map::new()
@@ -188,6 +196,20 @@ fn Borrowing::remote_active(self : Borrowing, w : World, data : String, profile_
 
 fn Borrowing::remote_cap(self : Borrowing, w : World, data : String, profile_id : String) -> Option[Int] {
   match self.share { Some(sh) => sh.remote_cap(w, data, profile_id); None => None }
+}
+
+// The share's slots (the sessions other stations run on shared accounts, their hosts' caps, the hosts that cannot be
+// reached) read once, and whether any of it changed since last asked (account_summary.pion).
+fn Borrowing::slots_snapshot(self : Borrowing) -> Map[String,String] {
+  match self.share { Some(sh) => sh.slots_snapshot(); None => Map::new() }
+}
+
+fn Borrowing::slots_changed(self : Borrowing) -> Bool {
+  match self.share { Some(sh) => sh.take_slots_changed(); None => false }
+}
+
+fn Borrowing::is_host_unreachable(self : Borrowing, host : String) -> Bool {
+  match self.share { Some(sh) => sh.is_host_unreachable(host); None => false }
 }
 
 // The lent login a process on `profile` starts with (a Claude token; None for a Codex login, in its home, and for a
@@ -288,14 +310,69 @@ fn Borrowing::drain(self : Borrowing, w : World) -> Bool {
   any
 }
 
-// Renewals the share actor asked of the Codex running on each of this station's logins.
-fn Borrowing::renew(self : Borrowing, owner : TurnOwner) -> Unit {
+// Renewals the share actor asked of this station's logins (Codex via its running account, Claude via OAuth refresh off-actor).
+fn claude_lend_profile_dir_from_cfg(data : String, machine_dir : String, profile : String) -> Option[(String, Bool)] {
+  let raw = match station_sys::read_file_strict(data + "/config.json") { Ok(b) => b.to_string(); Err(_) => return None }
+  let cfg = match base_codec::json_parse(raw) { Ok(c) => c; Err(_) => return None }
+  let entries = match prop(cfg, "profiles") { Arr(e) => e; _ => return None }
+  for p in entries {
+    if field(p, "id") == profile {
+      if field(p, "runtime") != "claude" || is_borrowed(p) { return None }
+      let is_machine = prop(p, "machine") is Bool(true)
+      let cred_dir = if is_machine { machine_dir } else { home_of_profile(data, p) }
+      return Some((cred_dir, is_machine))
+    }
+  }
+  None
+}
+
+fn claude_lend_profile_dir(w : World, data : String, profile : String) -> Option[(String, Bool)] {
+  claude_lend_profile_dir_from_cfg(data, claude_machine_dir(w), profile)
+}
+
+fn spawn_claude_lend_renewal(
+  w : World,
+  s : Scope,
+  data : String,
+  stop : host_runtime::CancelToken,
+  claude_url : String,
+  profile : String,
+  rejected : String,
+  cred_dir : String,
+  is_machine : Bool,
+  share : Option[host_upkeep::ShareHandle],
+  out : Option[Channel[(String, String)]],
+) -> Unit {
+  spawn(s, fn() -> Unit {
+    let why = match claude_oauth_token_detailed(w, stop, claude_url, cred_dir, is_machine, rejected, "", data=data, margin=3600000L) {
+      Ok(_) => ""
+      Err(RenewRefused(_, msg)) => "401: " + msg
+      Err(RenewFailed(msg)) => msg
+    }
+    match share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::Renewed(profile, why)) }; None => () }
+    match out { Some(ch) => { let _ = ch.send((profile, why)) }; None => () }
+  })
+}
+
+fn split_renewal_item(raw : String) -> (String, String) {
+  let parts = raw.split("\n")
+  if parts.length() >= 2 { (parts[0], parts[1]) } else { (raw, "") }
+}
+
+fn Borrowing::renew(self : Borrowing, w : World, s : Scope, data : String, owner : TurnOwner) -> Unit {
   let share = match self.share { Some(sh) => sh; None => return }
+  let url = claude_token_url(w)
   while true {
     match self.renewals.try_recv() {
-      Ok(Some(profile)) => {
-        let why = match owner.accounts.get(profile) { Some(a) => if a.renew.send(1) { "" } else { "Codex is stopping" }; None => "no Codex runs on it here" }
-        if why != "" { let _ = share.send(host_upkeep::ShareMsg::Renewed(profile,why)) }
+      Ok(Some(raw)) => {
+        let (profile, rejected) = split_renewal_item(raw)
+        match claude_lend_profile_dir(w, data, profile) {
+          Some((cred_dir, is_machine)) => spawn_claude_lend_renewal(w, s, data, owner.stop, url, profile, rejected, cred_dir, is_machine, Some(share), None)
+          None => {
+            let why = match owner.accounts.get(profile) { Some(a) => if a.renew.send(1) { "" } else { "Codex is stopping" }; None => "no Codex runs on it here" }
+            if why != "" { let _ = share.send(host_upkeep::ShareMsg::Renewed(profile, why)) }
+          }
+        }
       }
       _ => break
     }

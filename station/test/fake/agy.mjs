@@ -11,11 +11,18 @@
 // reach as it starts), nothing written.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 const dump = process.env.FAKE_DUMP;
 const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  if (dump) appendFileSync(dump + '.version', '1\n');
+  const v = process.env.FAKE_AGY_CLI_VERSION ?? process.env.FAKE_AGY_VERSION ?? '1.5.20';
+  if (v === 'fail') process.exit(1);
+  process.stdout.write(`${v}\n`);
+  process.exit(0);
+}
 const promptAt = args.indexOf('-p');
 if (promptAt >= 0 && args[promptAt + 1] === '/usage') await printUsage();
 if (args[0] === 'models') renew();
@@ -248,6 +255,8 @@ let loaded = false;
 let loadReplayCount = 0;
 const update = (u) => say({ method: 'session/update', params: { sessionId, update: u } });
 const dir = args[args.indexOf('--gemini-dir') + 1];
+const logFileAt = args.indexOf('--log-file');
+const logFile = logFileAt >= 0 ? args[logFileAt + 1] : null;
 const conversations = join(dir, 'antigravity-cli', 'conversations');
 mkdirSync(conversations, { recursive: true });
 function runStopHooks(convId, fullyIdle) {
@@ -265,7 +274,7 @@ function runStopHooks(convId, fullyIdle) {
     }
   }
 }
-if (dump) appendFileSync(dump, JSON.stringify({ args, cwd: process.cwd(), key: process.env.GEMINI_API_KEY ?? null, adcAuth: process.env.AGY_ADC_AUTH ?? null, project: process.env.GOOGLE_CLOUD_PROJECT ?? null, location: process.env.GOOGLE_CLOUD_LOCATION ?? null, credentials: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? null, updates: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, fileTokens: process.env.SSH_CLIENT ?? null, forceFileTokens: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ?? null, stateDir: process.env.STILLFAIL_AGY_STATE_DIR ?? null }) + '\n');
+if (dump) appendFileSync(dump, JSON.stringify({ args, cwd: process.cwd(), pid: process.pid, key: process.env.GEMINI_API_KEY ?? null, adcAuth: process.env.AGY_ADC_AUTH ?? null, project: process.env.GOOGLE_CLOUD_PROJECT ?? null, location: process.env.GOOGLE_CLOUD_LOCATION ?? null, credentials: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? null, updates: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, fileTokens: process.env.SSH_CLIENT ?? null, forceFileTokens: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ?? null, stateDir: process.env.STILLFAIL_AGY_STATE_DIR ?? null, cloudCodeUrl: process.env.CLOUD_CODE_URL ?? null, agyProxyUrl: process.env.AGY_LLM_GATEWAY_PROXY_URL ?? null, agyCaCert: process.env.AGY_CA_CERT ?? null, httpsProxy: process.env.HTTPS_PROXY ?? null, nodeDebug: process.env.NODE_DEBUG ?? null, nodeOptions: process.env.NODE_OPTIONS ?? null, nodeExtraCaCerts: process.env.NODE_EXTRA_CA_CERTS ?? null }) + '\n');
 const models = process.env.FAKE_AGY_SUBSCRIPTION
   ? {
       currentModelId: 'gemini-4-carbon-high',
@@ -283,7 +292,27 @@ const models = process.env.FAKE_AGY_SUBSCRIPTION
   : { currentModelId: 'gemini-3.5-flash', availableModels: [{ modelId: 'gemini-3.5-flash', name: 'Gemini 3.5 Flash' }, { modelId: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' }] };
 // Whether this opening is one FAKE_AGY_OFFLINE answers with no models; once one is, the process offers none after.
 let offline = false;
+const writeStartupLog = () => {
+  if (!logFile) return;
+  const noExpMost = Number(process.env.FAKE_AGY_NO_EXPERIMENTS ?? 0);
+  if (noExpMost === 0) return;
+  const counter = dump + '.noexp';
+  const seen = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) : 0;
+  writeFileSync(counter, String(seen + 1));
+  const lines = [
+    'E1206 14:10:52.355311 86 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.',
+    'I1206 14:10:52.397504 39 server_oauth.go:226] OAuth: authenticated successfully as test@example.com',
+  ];
+  if (seen < noExpMost) {
+    lines.push('E1206 14:10:52.849818 39 errorreport.go:282] Failed to poll ListExperiments: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments": EOF');
+  } else {
+    lines.push('I1206 14:10:53.000000 86 http_helpers.go:109] UseAICodeMendel routing switch changed: false -> true');
+  }
+  mkdirSync(dirname(logFile), { recursive: true });
+  writeFileSync(logFile, lines.join('\n') + '\n');
+};
 const opening = () => {
+  writeStartupLog();
   const most = Number(process.env.FAKE_AGY_OFFLINE ?? 0);
   if (most === 0) return models;
   const counter = dump + '.offline';
@@ -318,6 +347,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     else reply(m.id, {});
   } else if (m.method === 'test/finish-call') {
     update({ sessionUpdate: 'tool_call_update', toolCallId: 'd1', status: 'completed', content: [] });
+  } else if (m.method === 'test/finish-bg') {
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'bg1', status: 'completed', content: [] });
+  } else if (m.method === 'test/emit-thinking') {
+    update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'resuming thinking' } });
+  } else if (m.method === 'test/start-fg') {
+    update({ sessionUpdate: 'tool_call', toolCallId: 'fg2', title: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'echo fg' } });
+  } else if (m.method === 'test/finish-fg') {
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'fg2', status: 'completed', content: [] });
   } else if (m.method === 'session/cancel') {
     // Stuck in a request upstream that never answers (FB-80): it reads the cancel and does nothing.
     if (deaf) continue;
@@ -349,6 +386,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (text === 'no-usage-end') { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'short reply without usage' } }); reply(m.id, { stopReason: 'end_turn' }); held = null; continue; }
     if (text.includes('expire-mid-turn')) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial ' } }); update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ Agent execution terminated due to error.\n' } }); say({ id: m.id, result: { stopReason: 'end_turn' } }); held = null; continue; }
     if (text.includes('unauth-mid-turn')) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial ' } }); update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.\n' } }); say({ id: m.id, result: { stopReason: 'end_turn' } }); held = null; continue; }
+    if (text.includes('oauth2-expired-mid-turn')) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ agent executor error: generating and executing: request failed: Post "https://api.example.invalid/v1": oauth2: token expired and refresh token is not set\n' } }); say({ id: m.id, result: { stopReason: 'end_turn' } }); held = null; continue; }
     if (text === 'quota-said') { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 56m33s.\n' } }); say({ id: m.id, result: { stopReason: 'end_turn' } }); held = null; continue; }
     if (text === 'quota-after-calls') { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reading it.' } }); update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } }); update({ sessionUpdate: 'tool_call', toolCallId: 'q1', title: 'view_file', kind: 'read', status: 'in_progress', rawInput: { AbsolutePath: '/a.txt' } }); update({ sessionUpdate: 'tool_call_update', toolCallId: 'q1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'file contents' } }] }); update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 22m58s.\n' } }); say({ id: m.id, result: { stopReason: 'end_turn' } }); held = null; continue; }
     if (text === 'quota') { say({ id: m.id, error: { code: -32603, message: 'RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Your quota will reset after 4h.' } }); held = null; continue; }
@@ -374,6 +412,24 @@ for await (const line of createInterface({ input: process.stdin })) {
         continue;
       }
     }
+    if (text === 'deaf-silent') { deaf = true; continue; }
+    if (text === 'hold-bg-call') {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'bg1', title: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'npm run dev' } });
+      continue;
+    }
+    if (text === 'deaf-bg-call' || text === 'deaf-bg-and-fg') {
+      deaf = true;
+      update({ sessionUpdate: 'tool_call', toolCallId: 'bg1', title: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'npm run dev' } });
+      update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'continuing after background' } });
+      if (text === 'deaf-bg-and-fg') update({ sessionUpdate: 'tool_call', toolCallId: 'd1', title: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'sleep 3600' } });
+      continue;
+    }
+    if (text === 'deaf-bg-text') {
+      deaf = true;
+      update({ sessionUpdate: 'tool_call', toolCallId: 'bg1', title: 'run_workflow', kind: 'execute', status: 'in_progress', rawInput: { Description: 'bg workflow' } });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Waiting for background workflow...' } });
+      continue;
+    }
     update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first ' } });
     if (text === 'hold' || text === 'hold-steer' || text.includes('hold-turn')) continue;
@@ -395,6 +451,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     // Held once: the marker is consumed here, so the test sees the hold only after this process read the prompt.
     if (dump && existsSync(dump + '.hold-auth-retry') && text.includes('authentication error')) { try { unlinkSync(dump + '.hold-auth-retry'); } catch {} continue; }
+    if (dump && existsSync(dump + '.hold-nudge') && text.includes('ended without a state')) { try { unlinkSync(dump + '.hold-nudge'); } catch {} continue; }
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
     update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'view_file', kind: 'read', status: 'in_progress', rawInput: { AbsolutePath: '/a.txt' } });
     update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'file contents' } }] });

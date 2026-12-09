@@ -148,3 +148,127 @@ test "browser.test.ts: ScreenInput coordinate clamping and wheel bounds" {
   debug_assert(port_input_flags(4) == 1048576, "meta flag")
   debug_assert(port_input_flags(8) == 131072, "shift flag")
 }
+
+test "browser.test.ts: chrome_port_file DevToolsActivePort edge cases, ChromeProcess::owns_profile_with SingletonLock/argv, and chrome_profile_path" {
+  // 1. DevToolsActivePort parser edge cases.
+  debug_assert(chrome_port_file("9222\n/devtools/browser/abc-123\n") == Some((9222, "/devtools/browser/abc-123")), "valid DevToolsActivePort")
+  debug_assert(chrome_port_file("0\n/devtools/browser/abc").is_none(), "port 0 rejected")
+  debug_assert(chrome_port_file("70000\n/devtools/browser/abc").is_none(), "port > 65535 rejected")
+  debug_assert(chrome_port_file("9222\n/not-devtools/abc").is_none(), "non-devtools path rejected")
+  debug_assert(chrome_port_file("9222\n").is_none(), "missing path rejected")
+  debug_assert(chrome_port_file("").is_none(), "empty file rejected")
+
+  // 2. chrome_profile_path POSIX & Windows normalization.
+  debug_assert(chrome_profile_path("/data/st", "linux") == "/data/st/browser/profile", "linux profile path")
+  debug_assert(chrome_profile_path("C:\\data\\st\\", "win32") == "C:\\data\\st\\browser\\profile", "win32 profile path")
+
+  // 3. ChromeProcess::owns_profile_with checks SingletonLock on Linux and --user-data-dir on darwin/win32.
+  let my_pid = host_proc_self_pid()
+  let my_start = station_sys::proc_start_time_ms(my_pid).unwrap_or(1L)
+  let dir = station_sys::tmpdir() + "/sf-cprof-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir cprof")
+  let proc = ChromeProcess::{
+    ws: "ws://127.0.0.1:9222/devtools/browser/x",
+    http: "http://127.0.0.1:9222",
+    binary: "/usr/bin/chromium",
+    headless: true,
+    stop: host_runtime::CancelToken::new(),
+    pid: my_pid,
+    started: my_start,
+    profile: dir,
+    child: None,
+  }
+  // Without SingletonLock symlink on linux, owns_profile_with returns false.
+  debug_assert(!proc.owns_profile_with("linux", fn(_p : Int, _a : String) { true }), "missing SingletonLock rejected on linux")
+  let host = station_sys::hostname()
+  if host != "" {
+    let lock_path = dir + "/SingletonLock"
+    debug_assert(station_sys::symlink(host + "-" + my_pid.to_string(), lock_path), "create matching SingletonLock")
+    debug_assert(proc.owns_profile_with("linux", fn(_p : Int, _a : String) { false }), "matching SingletonLock accepted on linux")
+    let _ = station_sys::unlink(lock_path)
+    debug_assert(station_sys::symlink(host + "-9999999", lock_path), "create mismatched SingletonLock")
+    debug_assert(!proc.owns_profile_with("linux", fn(_p : Int, _a : String) { true }), "mismatched PID SingletonLock rejected")
+    let _ = station_sys::unlink(lock_path)
+  }
+  // On darwin, checks exact --user-data-dir=<profile> argv.
+  debug_assert(proc.owns_profile_with("darwin", fn(p : Int, a : String) { p == my_pid && a == "--user-data-dir=" + dir }), "darwin checks --user-data-dir")
+  debug_assert(!proc.owns_profile_with("darwin", fn(_p : Int, _a : String) { false }), "darwin rejects missing --user-data-dir")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(browser-passkey & security-boundaries): ChromeScreenPasskeys emits 0 notifications on sync abort, rate-limits uvpa, enforces PSL/origin, and replies with contextId" {
+  let state = ChromeScreenPasskeys::new("own1")
+  let mut frame_url = "https://example.org/login"
+  let evals : Array[(Int, String)] = []
+  let cdp = fn(method : String, params : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+    let p = base_codec::json_obj(params)
+    match method {
+      "Page.enable" | "Runtime.addBinding" | "Runtime.enable" | "Runtime.removeBinding" | "Page.removeScriptToEvaluateOnNewDocument" => Ok(base_codec::json_obj([]))
+      "Page.addScriptToEvaluateOnNewDocument" => Ok(base_codec::json_obj([input_word("identifier", "pk-script-1")]))
+      "Page.getFrameTree" => Ok(base_codec::json_obj([("frameTree", base_codec::json_obj([("frame", base_codec::json_obj([input_word("id", "f1"), input_word("url", frame_url)]))]))]))
+      "Runtime.evaluate" => {
+        let ctx = match base_codec::json_get(p, "contextId") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+        evals.push((ctx, tab_string(p, "expression")))
+        Ok(base_codec::json_obj([]))
+      }
+      _ => Err("unexpected method: " + method)
+    }
+  }
+  let owns = fn(rp : String) -> Bool { rp == "owned.example.org" }
+  let port = chrome_screen_passkeys(state, true, owns, cdp)
+  (port.watch)(true)
+
+  // 1. Synchronous ask() + abort.abort() before delivery must emit 0 notifications (empty take).
+  let binding_ev = fn(ctx : Int, payload : String) -> base_codec::Json {
+    base_codec::json_obj([
+      input_word("sessionId", "sid-1"),
+      input_word("method", "Runtime.bindingCalled"),
+      ("params", base_codec::json_obj([
+        input_word("name", state.binding()),
+        input_int("executionContextId", ctx),
+        input_word("payload", payload),
+      ])),
+    ])
+  }
+  state.hear("sid-1", binding_ev(7, "{\"owner\":\"own1\",\"id\":\"r1\",\"rpId\":\"example.org\",\"challenge\":\"AQID\"}"))
+  state.hear("sid-1", binding_ev(7, "{\"owner\":\"own1\",\"id\":\"r1\",\"gone\":true}"))
+  debug_assert((port.take)(fn() { true }) == "", "sync ask+abort must emit 0 notifications to viewer")
+
+  // 2. uvpa ignores page-supplied host, enforces PSL + secure URL, replies with executionContextId, and rate-limits after 10/sec.
+  evals.clear()
+  frame_url = "https://sub.owned.example.org/login"
+  state.hear("sid-1", binding_ev(42, "{\"owner\":\"own1\",\"id\":\"u1\",\"uvpa\":true,\"host\":\"evil.test\"}"))
+  debug_assert((port.take)(fn() { true }) == "", "uvpa emits no viewer passkey prompt")
+  debug_assert(evals.length() == 1 && evals[0].0 == 42 && evals[0].1.contains("\"available\":true"), "uvpa resolves true on owned subdomain with exact contextId 42")
+
+  evals.clear()
+  frame_url = "http://owned.example.org/login"
+  state.hear("sid-1", binding_ev(43, "{\"owner\":\"own1\",\"id\":\"u2\",\"uvpa\":true}"))
+  let _ = (port.take)(fn() { true })
+  debug_assert(evals.length() == 1 && evals[0].0 == 43 && evals[0].1.contains("\"available\":false"), "uvpa resolves false on plaintext http")
+
+  // Exhaust 10/sec budget: 11th uvpa resolves available:false even on owned HTTPS origin.
+  frame_url = "https://owned.example.org/login"
+  evals.clear()
+  for i in 0..<11 {
+    state.hear("sid-1", binding_ev(50, "{\"owner\":\"own1\",\"id\":\"rl" + i.to_string() + "\",\"uvpa\":true}"))
+    let _ = (port.take)(fn() { true })
+  }
+  debug_assert(evals.length() == 11 && evals[10].1.contains("\"available\":false"), "uvpa rate-limits above 10/sec while resolving false")
+
+  // 3. Real assertion ask -> origin change before answer refuses with NotAllowedError.
+  frame_url = "https://example.org/login"
+  evals.clear()
+  state.hear("sid-1", binding_ev(9, "{\"owner\":\"own1\",\"id\":\"a1\",\"rpId\":\"example.org\",\"challenge\":\"AQID\"}"))
+  let pkt = (port.take)(fn() { true })
+  debug_assert(pkt.contains("\"rpId\":\"example.org\"") && pkt.contains("\"id\":\"a1\""), "viewer receives passkey prompt")
+  frame_url = "https://other.org/phish"
+  (port.answer)(base_codec::json_obj([
+    input_word("id", "a1"),
+    input_word("credential", "Y3JlZA"),
+    input_word("authenticatorData", "YXV0aA"),
+    input_word("signature", "c2ln"),
+  ]), fn() { true })
+  debug_assert(evals.length() == 1 && evals[0].0 == 9 && evals[0].1.contains("NotAllowedError"), "origin mismatch on answer refuses with NotAllowedError")
+  (port.watch)(false)
+}

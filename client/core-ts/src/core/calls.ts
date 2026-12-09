@@ -1,14 +1,17 @@
 // Named calls and their input validation; execution stays in the core (execute.ts).
 import { parseAdb, type AdbCall } from "../adb-parse.ts";
 import { parseRig, type RigCall } from "../rigs.ts";
+import { parsePlugin, type PluginCall } from "../plugin-parse.ts";
 import { parseDevice, type DeviceCall } from "../devices.ts";
 import { parseAsk, type Ask } from "../asks-parse.ts";
 import { parseAttend, type AttendCall } from "../attend-parse.ts";
 import { parseScreen, type ScreenCall } from "../screens.ts";
 import { parseTerminal, type TerminalCall } from "../terminals.ts";
 import { parseFarview, type FarviewCall } from "../farview.ts";
+import { parseScheduling, type SchedulingCall } from "../scheduling.ts";
 import type { FontsCall } from "../font-files.ts";
 import { parseComposer, type ComposerAct } from "../composer.ts";
+import { FileSource, isBlob } from "../file-source.ts";
 import { conform } from "../conform.ts";
 import type { KeepKind } from "../drive-kept.ts";
 import { CALLS as BROWSE_CALLS } from "../drive-browse.ts";
@@ -25,6 +28,7 @@ import { StationAddr } from "../station/addr.ts";
 import type { FindAt, FindHit } from "../chat-find.ts";
 import { readConnects, readPeople, type RelayConnect, type RelayPerson } from "../relay-pick.ts";
 import { fromBase64, get, isObject } from "../util.ts";
+import { parseUsageCsvParams } from "../views/usage-csv.ts";
 import { ofAddress } from "../workspace.ts";
 import { orEmpty, read } from "./params.ts";
 
@@ -90,7 +94,8 @@ export type Call =
   /// A chat's outline: the rest of the chat read onto the device; what it lists for words looked for.
   | { kind: "chatBring"; station: string; thread: number }
   | { kind: "chatOutlineFind"; station: string; thread: number; query: string; bring: boolean }
-  | { kind: "chatOutlineRows"; station: string; thread: number; seqs: number[] }
+  | { kind: "chatOutlineRows"; station: string; thread: number; seqs: number[]; keys?: string[] }
+  | { kind: "archiveFilters"; scope: string; q: string; limit: number; offset: number; version: string }
   /// What the viewer said in a chat, for its composer's history (views.ts `saidMine`): before `before`, up to `ceiling`.
   | { kind: "chatSaidMine"; station: string; thread: number; before: number | null; ceiling: number | null }
   | { kind: "historyOlder"; station: string; key: string }
@@ -106,7 +111,9 @@ export type Call =
   /// what lists it (`downloads`' `keeping`, a download) leads back there.
   /// `preview` (with `keep`): an image over PREVIEW_SMALL answered first as its station's preview for the whole-window
   /// viewer, `{ type, preview: true }`, where the image itself is not kept whole (station/calls.ts `preview`).
-  | { kind: "stationFile"; station: string; key: string; name: string; thumb: boolean; progress: boolean; keep: number | null; preview?: true; from?: unknown }
+  /// `previewOnly` (with `preview`): the preview alone; where its station makes none, refused `no_preview` rather than
+  /// the image itself read (one too big to read unasked, the viewer's 查看原图).
+  | { kind: "stationFile"; station: string; key: string; name: string; thumb: boolean; progress: boolean; keep: number | null; preview?: true; previewOnly?: true; from?: unknown }
   /// `quiet`: the core's own (fill.ts), in the background: not waited on, and nothing a viewer let go; `noHedge`: brought
   /// after all else, never asked twice at once (requests.ts NO_HEDGE).
   | { kind: "stationFilePart"; station: string; key: string; name: string; offset: number; length: number; progress: boolean; stream: boolean; keep: number | null; quiet?: boolean; noHedge?: boolean; lane?: number; from?: unknown }
@@ -119,13 +126,16 @@ export type Call =
   /// is (`mtime`, `size`; neither said, nothing kept).
   /// `quiet`: as a chat's file's part's.
   | { kind: "driveRead"; station: string; root: string; path: string; offset: number; length: number; progress: boolean; stream: boolean; keep: KeepKind | null; mtime: number | null; size: number | null; quiet?: boolean; noHedge?: boolean; lane?: number; from?: unknown }
-  | { kind: "driveUploadPart"; station: string; root: string; path: string; id: string; offset: number; total: number; replace: boolean; bytes: Uint8Array }
+  | { kind: "driveUploadPart"; station: string; root: string; path: string; id: string; offset: number; total: number; replace: boolean; bytes: Uint8Array | { from: Blob | FileSource; length: number } }
+  | { kind: "driveUploadRelease"; held: FileSource | null }
   | { kind: "driveRefresh"; station: string; root: string; path: string }
   /// A login's page to open: a loopback login's callback listened for here first, unless the
   /// station is this machine (`here`).
   | { kind: "machineLoginOpen"; station: string; id: string; here: boolean }
   | { kind: "drivePlace"; station: string; root: string; path: string; at: number; of: number | null }
   | { kind: "cacheUsage" }
+  /// Local read-only untruncated CSV export of usage data matching the current usage filter.
+  | { kind: "usageCsv"; scope: string; days: number; day?: string; only?: unknown; autoToOwner: boolean }
   /// The colours of code a client holds itself (highlight.ts): code in Markdown it read, a tool's, a file's.
   | { kind: "codeInk"; code: string; lang: string }
   /// Markdown a client holds itself read by the core (markdown.ts): a file's, a memory's.
@@ -188,6 +198,8 @@ export type Call =
   | { kind: "adb"; call: AdbCall }
   /// A workspace's rigs (rigs.ts): `rig.<name>`.
   | { kind: "rig"; call: RigCall }
+  /// A workspace's plugins on one station (views/plugins.ts): `plugin.<name>`.
+  | { kind: "plugin"; call: PluginCall }
   /// A workspace's devices (devices.ts): `device.<name>`.
   | { kind: "device"; call: DeviceCall }
   /// A station's screen seen and driven (screens.ts): `screen.view` and what goes on it.
@@ -196,6 +208,8 @@ export type Call =
   | { kind: "terminal"; call: TerminalCall }
   /// A chat's Farview tab in its own protocol (farview.ts): `farview.view` and what the app says on it.
   | { kind: "farview"; call: FarviewCall }
+  /// The workspace's scheduling policy read, and what it would decide asked, of its stations up (scheduling.ts).
+  | { kind: "scheduling"; call: SchedulingCall }
   /// The workspace lock (views/lock.ts): `lock.<name>` on a workspace, with what it takes.
   | { kind: "lock"; name: string; workspace: string; params: Record<string, unknown> }
   | { kind: "lockPrompt"; name: string; params: Record<string, unknown> }
@@ -211,10 +225,10 @@ export type Call =
   /// (views/presets.ts): on this device at once, carried to the workspace's stations after.
   | { kind: "presets"; name: "add" | "put" | "delete" | "copy" | "setProject"; station: string; scope?: string; params: Record<string, unknown> }
   /// Workspace project & tag classification and management calls (views/projects.ts).
-  | { kind: "projects"; name: "classify" | "resolveProposal" | "updateInfo" | "rename" | "merge"; scope: string; params: Record<string, unknown> }
+  | { kind: "projects"; name: "classify" | "resolveProposal" | "updateInfo" | "rename" | "merge" | "renameTag" | "deleteTag"; scope: string; params: Record<string, unknown> }
   /// The board's drafts of 待派发 in a workspace as it has them now (views/board-drafts.ts): kept on this device at once,
   /// carried to the workspace's stations after.
-  | { kind: "boardDrafts"; workspace: string; drafts: unknown }
+  | { kind: "boardDrafts"; workspace: string; drafts: unknown; merge?: boolean; remove?: unknown }
   /// How the person's agents are asked for progress, changed (views/progress.ts): `minutes`, `strength`, one or both.
   | { kind: "progress"; workspace: string; params: Record<string, unknown> }
   /// Workspace-wide shared settings changed by an owner/admin (views/workspace-settings.ts).
@@ -270,6 +284,8 @@ export function callStation(call: Call): string | null {
     }
     case "adb":
       return call.call.kind === "share" ? call.call.offer.station : null;
+    case "plugin":
+      return `${call.call.workspace}/${call.call.station}`;
     case "rig":
       return call.call.kind === "setMode" ? `${call.call.workspace}/${call.call.station}` : call.call.kind === "decide" ? call.call.station : null;
     case "screen":
@@ -277,6 +293,8 @@ export function callStation(call: Call): string | null {
     case "terminal":
     case "farview":
       return call.call.kind === "view" ? call.call.station : null;
+    case "scheduling":
+      return call.call.stations[0] ?? null;
     case "decisionForm":
     case "policyForm":
     case "agentEnvForm":
@@ -343,6 +361,8 @@ export function counts(call: Call, name: string): boolean {
       return call.call.kind === "pair" || call.call.kind === "grant";
     case "rig":
       return call.call.kind !== "log";
+    case "plugin":
+      return true;
     case "lock":
       return call.name !== "state" && call.name !== "toggle" && call.name !== "dismiss" && call.name !== "pair" && call.name !== "pairCode" && call.name !== "pairCancel";
     case "lockPrompt":
@@ -368,7 +388,7 @@ const FILE_OPEN_PART = 4 * 1024 * 1024;
 export const VAULT_CALLS = ["state", "lock", "setup", "setupPreview", "acceptTofu", "rejectTofu", "revealPendingRecovery", "confirmRecovery", "create", "delete", "addDevice", "setMembers", "addMember", "removeMember", "requestJoin", "cancelJoin", "dismissJoin", "ask", "hidePrompt", "prompts", "putItem", "deleteItem", "open", "recover", "approve", "deny", "setLasts", "migrate", "oauthBegin", "oauthComplete", "browseCandidates"];
 
 /// Built-in password manager plugin calls (views/passwords.ts).
-export const PASSWORD_CALLS = ["state", "setEnabled", "connect", "unlock", "lock", "sync", "setSettings", "disconnect", "approve", "deny", "signinFill"];
+export const PASSWORD_CALLS = ["state", "setEnabled", "connect", "unlock", "lock", "sync", "setSettings", "disconnect", "approve", "deny", "signinFill", "saveFromVault"];
 
 /// The workspace lock's calls (views/lock.ts).
 export const LOCK_CALLS = ["state", "open", "toggle", "dismiss", "pendingDismiss", "addStation", "joinStation", "renew", "removeDevice", "disable", "switchToMonoid", "pair", "pairCode", "pairCancel", "handOver", "confirmSigner", "restartOwn", "forgetOwn", "adoptNewRoot"];
@@ -400,8 +420,16 @@ const METRIC_ATTR_ALLOWLIST = new Set([
   "blocking",
   "moved_over_8",
   "moved_laid_over_8",
+  "gpu_frames",
+  "gpu_over_8",
+  "gpu_over_16",
+  "gpu_over_24",
   "gpu_dropped",
   "gpu_max_ms",
+  "layout",
+  "win_w",
+  "win_h",
+  "display_hz",
   "worst_page",
   "in_view_ms",
   "waited",
@@ -411,6 +439,12 @@ const METRIC_ATTR_ALLOWLIST = new Set([
   "wait_ws_ms",
   "waiting_seen",
   "cancelled",
+  "core_kind",
+  "core_decode_ms",
+  "worst_frame_ms",
+  "worst_tree_ms",
+  "worst_msgs_ms",
+  "worst_paint_ms",
 ]);
 
 function form(name: string, params: unknown, prefix: string, actions: string[]): { topic: Topic; action: string; patch: unknown } | null {
@@ -512,7 +546,13 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
   }
   if (name === "board.drafts") {
     const p = read(params, [["workspace", S, "req"]]);
-    return { kind: "boardDrafts", workspace: p.workspace as string, drafts: get(params, "drafts") };
+    const rawMerge = get(params, "merge");
+    if (rawMerge !== undefined && typeof rawMerge !== "boolean") {
+      throw CoreError.invalid(t("core-misc.params.invalid", { error: "merge" }));
+    }
+    const merge = rawMerge === true;
+    const remove = get(params, "remove");
+    return { kind: "boardDrafts", workspace: p.workspace as string, drafts: get(params, "drafts"), ...(merge ? { merge: true } : {}), ...(remove !== undefined ? { remove } : {}) };
   }
   if (name === "preset.add" || name === "preset.put" || name === "preset.delete" || name === "preset.copy") {
     const p = read(params, [["station", S, "req"]]);
@@ -548,6 +588,14 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
       throw CoreError.invalid(t("core-misc.params.missing", { field: "to" }));
     }
     return { kind: "projects", name: name === "project.rename" ? "rename" : "merge", scope: p.scope as string, params: isObject(params) ? (params as Record<string, unknown>) : {} };
+  }
+  if (name === "tag.rename" || name === "tag.delete") {
+    const p = read(params, [["scope", S, "req"], ["from", S, "req"]]);
+    const toVal = get(params, "to");
+    if (name === "tag.rename" && (typeof toVal !== "string" || toVal.trim() === "")) {
+      throw CoreError.invalid(t("core-misc.params.missing", { field: "to" }));
+    }
+    return { kind: "projects", name: name === "tag.rename" ? "renameTag" : "deleteTag", scope: p.scope as string, params: isObject(params) ? (params as Record<string, unknown>) : {} };
   }
   if (name === "workspace.setRelays" || name === "workspace.setWay") {
     const p = read(params, [["workspace", S, "req"]]);
@@ -900,11 +948,31 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
       const p = read(params, [
         ["station", S, "req"],
         ["thread", "u64", "req"],
-        ["seqs", "u64s", "req"],
+        ["seqs", "u64s", "opt"],
+        ["keys", "strings", "opt"],
       ]);
-      const seqs = p.seqs as number[];
-      if (seqs.length > OUTLINE_ROWS) throw CoreError.invalid(t("core-misc.params.invalid", { error: `invalid length ${seqs.length}, expected at most ${OUTLINE_ROWS} seqs` }));
-      return { kind: "chatOutlineRows", station: p.station as string, thread: p.thread as number, seqs };
+      if (p.seqs === null && p.keys === null) throw CoreError.invalid(t("core-misc.params.invalid", { error: "missing field `seqs` or `keys`" }));
+      const seqs = (p.seqs as number[] | null) ?? [];
+      const keys = (p.keys as string[] | null) ?? [];
+      if (seqs.length + keys.length > OUTLINE_ROWS) throw CoreError.invalid(t("core-misc.params.invalid", { error: `invalid length ${seqs.length + keys.length}, expected at most ${OUTLINE_ROWS} seqs` }));
+      return { kind: "chatOutlineRows", station: p.station as string, thread: p.thread as number, seqs, ...(keys.length > 0 ? { keys } : {}) };
+    }
+    case "archive.filters": {
+      const p = read(params, [
+        ["scope", S, "req"],
+        ["q", S, "opt"],
+        ["limit", "u64", "opt"],
+        ["offset", "u64", "opt"],
+        ["version", S, "opt"],
+      ]);
+      return {
+        kind: "archiveFilters",
+        scope: p.scope as string,
+        q: (p.q as string | null) ?? "",
+        limit: (p.limit as number | null) ?? 50,
+        offset: (p.offset as number | null) ?? 0,
+        version: (p.version as string | null) ?? "",
+      };
     }
     case "chat.said.mine": {
       const p = read(params, [
@@ -964,6 +1032,7 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
       return { kind: "choose", name, params: read(params, [["tui", "bool", "req"]]) };
     case "newChat.pick":
     case "newChat.create":
+    case "newChat.place":
     case "newChat.migrate":
     case "pick.set":
     case "pick.like":
@@ -972,7 +1041,7 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
     case "pick.repick":
     case "pick.borrow": {
       const p = orEmpty(params);
-      const needs = name === "newChat.pick" ? ["scope"] : name === "newChat.create" ? ["station"] : name.startsWith("pick.") ? ["station", "of"] : [];
+      const needs = name === "newChat.pick" ? ["scope"] : name === "newChat.create" ? ["station"] : name === "newChat.place" ? ["scope", "key"] : name.startsWith("pick.") ? ["station", "of"] : [];
       const missing = needs.find((f) => {
         const v = get(p, f);
         return typeof v !== "string" || v === "";
@@ -1248,11 +1317,12 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
         ["keep", "bool", "default"],
         ["size", "f64", "opt"],
         ["preview", "bool", "default"],
+        ["previewOnly", "bool", "default"],
       ]);
       const keep = p.keep && !p.thumb && p.size !== null ? (p.size as number) : null;
       return {
         kind: "stationFile", station: p.station as string, key: p.key as string, name: p.name as string, thumb: p.thumb as boolean, progress: p.progress as boolean,
-        keep, ...(p.preview && keep !== null ? { preview: true as const } : {}), ...fromOf(params),
+        keep, ...(p.preview && keep !== null ? { preview: true as const } : {}), ...(p.preview && p.previewOnly && keep !== null ? { previewOnly: true as const } : {}), ...fromOf(params),
       };
     }
     case "station.file.part": {
@@ -1302,11 +1372,23 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
         ["offset", "u64", "req"],
         ["total", "u64", "req"],
         ["replace", "bool", "default"],
+        ["length", "u64", "opt"],
       ]);
+      // A file the app's host holds (`blob: {hostFile, size, type}`, made a FileSource or the page's File by the host's
+      // bridge as `composer.add`'s are: hosts/bridge.ts, web/src/mbui/core.ts): the part read of it here, `length` of
+      // it from `offset`; else the part's bytes beside the call.
+      const from = (params as { blob?: unknown } | null)?.blob;
+      const held = from instanceof FileSource || isBlob(from) ? from : null;
+      if (held !== null && p.length === null) throw CoreError.invalid(t("core-misc.params.missing", { field: "length" }));
       return {
         kind: "driveUploadPart", station: p.station as string, root: p.root as string, path: p.path as string, id: p.id as string, offset: p.offset as number, total: p.total as number,
-        replace: p.replace as boolean, bytes: beside(bytes),
+        replace: p.replace as boolean, bytes: held !== null ? { from: held, length: p.length as number } : beside(bytes),
       };
+    }
+    // A file the app's host holds let go of there, its upload over (drive.upload.part's `blob`).
+    case "drive.upload.release": {
+      const from = (params as { blob?: unknown } | null)?.blob;
+      return { kind: "driveUploadRelease", held: from instanceof FileSource ? from : null };
     }
     // Where a file of a drive was left (a book's place, a video's time): kept on this device, its `drivePlace`.
     case "drive.place": {
@@ -1382,6 +1464,10 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
     }
     case "cache.usage":
       return { kind: "cacheUsage" };
+    case "usage.csv": {
+      const p = parseUsageCsvParams(params);
+      return { kind: "usageCsv", ...p };
+    }
     case "code.ink": {
       const p = read(params, [
         ["code", S, "req"],
@@ -1555,6 +1641,8 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
   if (adb) return { kind: "adb", call: adb };
   const rig = parseRig(name, p);
   if (rig) return { kind: "rig", call: rig };
+  const plugin = parsePlugin(name, p);
+  if (plugin) return { kind: "plugin", call: plugin };
   const device = parseDevice(name, p);
   if (device) return { kind: "device", call: device };
   const screen = parseScreen(name, p, bytes);
@@ -1563,6 +1651,8 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
   if (terminal) return { kind: "terminal", call: terminal };
   const farview = parseFarview(name, p, bytes);
   if (farview) return { kind: "farview", call: farview };
+  const scheduling = parseScheduling(name, p);
+  if (scheduling) return { kind: "scheduling", call: scheduling };
   const ask = parseAsk(name, p);
   if (ask) return { kind: "ask", ask };
   const op = ops.request(name, p);

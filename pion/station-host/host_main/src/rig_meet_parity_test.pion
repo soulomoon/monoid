@@ -1,0 +1,210 @@
+// Parity tests for `station/test/rig-bootstrap-admission.test.ts` (`RigMeetLoop` + `NOT_GIVEN` -> `enqueueRigAddRecovery`):
+// 1. Vouched rig answering `rig.describe` with `NOT_GIVEN` triggers `recovery_payload_fn` + `enqueue_recovery_fn`
+//    and returns `still_waiting = true`.
+// 2. Vouched rig answering `rig.describe` with `{ boot, rig: { proof: false } }` notifies heard AND triggers
+//    `healMissingProof` at most once per `ws\0rig\0boot` (P2-5).
+// 3. Already-described admitted rig is deduplicated via `RigMeetState.asked` across subsequent roster/backoff ticks (P2-4);
+//    removing the rig forgets it and its `proof_healed` keys.
+// 4. Unvouched rig in `rigsWaiting` stays waiting on `{ add: null }`, then vouches via `rig.proof` -> immediately describes.
+// 5. Real glue integration: `RigHostOp::DropRigAddIfMatches` + `drop_rig_add_if_matches_in_store` +
+//    `build_rig_add_recovery_payload_in_store` over real SQLite `stillfail.db` and `CloudStore`.
+import "base_codec"
+import "host_devices"
+import "host_mesh"
+import "sql_db"
+import "station_cloud"
+import "station_sys"
+
+test "parity(rig-bootstrap-admission): meet_workspace_rigs_with deduplicates asked, heals proof once per boot, and handles NOT_GIVEN recovery" {
+  let ws = "ws-meet"
+  let rig1 = "rig-unpinned-1"
+  let rig2 = "rig-waiting-2"
+  let state = RigMeetState::new()
+
+  // 1. Vouched rig in `rigs` refuses `rig.describe` with `NOT_GIVEN` -> builds recovery payload & enqueues recovery.
+  let roster1 = base_codec::json_obj([
+    ("locked", base_codec::json_bool(true)),
+    ("rigs", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str(rig1)), ("owner", base_codec::json_str("alice"))]),
+    ])),
+  ])
+  let enqueued : Array[(String, String, String)] = []
+  let heard : Array[(String, String, String)] = []
+  let mut describe_calls = 0
+  let still1 = meet_workspace_rigs_with(
+    state,
+    ws,
+    roster1,
+    fn(_rid : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+      match base_codec::json_get(req, "method") {
+        Some(base_codec::Json::Str("rig.describe")) => { describe_calls = describe_calls + 1; Err(host_mesh::RIG_NOT_GIVEN) }
+        _ => Err("unexpected")
+      }
+    },
+    fn(_w : String, _r : String, _o : String, _a : String) -> Bool { false },
+    fn(w : String, r : String, o : String) -> Option[String] {
+      if w == ws && r == rig1 && o == "alice" { Some("{\"signed\":{\"v\":1},\"pin\":{\"v\":1},\"chain\":[{}]}") } else { None }
+    },
+    fn(w : String, r : String, b : String) -> Bool { enqueued.push((w, r, b)); true },
+    fn(w : String, r : String, d : String) -> Unit { heard.push((w, r, d)) },
+  )
+  debug_assert(still1 && describe_calls == 1, "NOT_GIVEN on rig.describe keeps still_waiting=true")
+  debug_assert(enqueued.length() == 1 && enqueued[0].2.contains("\"pin\""), "enqueued recovery payload with pin+chain")
+
+  // 2. Rig pins lock and answers `rig.describe` with `boot: "b1"`, `proof: false` -> marks heard AND triggers healMissingProof once!
+  let still2 = meet_workspace_rigs_with(
+    state,
+    ws,
+    roster1,
+    fn(_rid : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+      describe_calls = describe_calls + 1
+      Ok(base_codec::json_obj([
+        ("boot", base_codec::json_str("b1")),
+        ("rig", base_codec::json_obj([("owner", base_codec::json_str("alice")), ("proof", base_codec::json_bool(false)), ("grants", base_codec::json_arr([]))])),
+      ]))
+    },
+    fn(_w : String, _r : String, _o : String, _a : String) -> Bool { false },
+    fn(_w : String, _r : String, _o : String) -> Option[String] { Some("{\"signed\":{\"v\":1}}") },
+    fn(w : String, r : String, b : String) -> Bool { enqueued.push((w, r, b)); true },
+    fn(w : String, r : String, d : String) -> Unit { heard.push((w, r, d)) },
+  )
+  debug_assert(!still2 && describe_calls == 2 && heard.length() == 1 && enqueued.length() == 2, "described rig heals missing proof once for b1")
+
+  // 3. P2-4: Calling `meet_workspace_rigs_with` again on the same roster MUST skip already-asked `rig1` (0 extra describe calls)!
+  let still3 = meet_workspace_rigs_with(
+    state,
+    ws,
+    roster1,
+    fn(_rid : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+      describe_calls = describe_calls + 1
+      Ok(base_codec::json_obj([]))
+    },
+    fn(_w : String, _r : String, _o : String, _a : String) -> Bool { false },
+    fn(_w : String, _r : String, _o : String) -> Option[String] { Some("{\"signed\":{\"v\":1}}") },
+    fn(w : String, r : String, b : String) -> Bool { enqueued.push((w, r, b)); true },
+    fn(w : String, r : String, d : String) -> Unit { heard.push((w, r, d)) },
+  )
+  debug_assert(!still3 && describe_calls == 2 && enqueued.length() == 2, "P2-4: already-asked admitted rig is deduplicated")
+
+  // 4. P2-5: Even if `rig1` is re-asked (e.g. `asked` cleared) with the SAME `boot: "b1"`, `proof_healed` prevents re-enqueueing!
+  let _ = state.asked.remove(rig_meet_key(ws, rig1))
+  let _ = meet_workspace_rigs_with(
+    state,
+    ws,
+    roster1,
+    fn(_rid : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+      describe_calls = describe_calls + 1
+      Ok(base_codec::json_obj([
+        ("boot", base_codec::json_str("b1")),
+        ("rig", base_codec::json_obj([("owner", base_codec::json_str("alice")), ("proof", base_codec::json_bool(false)), ("grants", base_codec::json_arr([]))])),
+      ]))
+    },
+    fn(_w : String, _r : String, _o : String, _a : String) -> Bool { false },
+    fn(_w : String, _r : String, _o : String) -> Option[String] { Some("{\"signed\":{\"v\":1}}") },
+    fn(w : String, r : String, b : String) -> Bool { enqueued.push((w, r, b)); true },
+    fn(w : String, r : String, d : String) -> Unit { heard.push((w, r, d)) },
+  )
+  debug_assert(describe_calls == 3 && enqueued.length() == 2, "P2-5: same ws\\0rig\\0boot must NOT re-enqueue proof heal")
+
+  // Removing `rig1` from roster forgets both `asked` and `proof_healed`.
+  let empty_roster = base_codec::json_obj([("locked", base_codec::json_bool(true)), ("rigs", base_codec::json_arr([]))])
+  let _ = meet_workspace_rigs_with(
+    state,
+    ws,
+    empty_roster,
+    fn(_rid : String, _req : base_codec::Json) -> Result[base_codec::Json, String] { Err("unexpected") },
+    fn(_w : String, _r : String, _o : String, _a : String) -> Bool { false },
+    fn(_w : String, _r : String, _o : String) -> Option[String] { None },
+    fn(_w : String, _r : String, _b : String) -> Bool { false },
+    fn(_w : String, _r : String, _d : String) -> Unit {},
+  )
+  debug_assert(!state.asked.contains(rig_meet_key(ws, rig1)) && !state.proof_healed.contains(ws + "\u{0}" + rig1 + "\u{0}b1"), "removed rig forgotten from asked and proof_healed")
+
+  // 5. Third station (`rigsWaiting`): initially `{ add: null }` -> still_waiting=true; after proof promotion -> vouches & describes!
+  let roster_wait = base_codec::json_obj([
+    ("locked", base_codec::json_bool(true)),
+    ("rigsWaiting", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str(rig2)), ("owner", base_codec::json_str("alice"))]),
+    ])),
+  ])
+  let still_w1 = meet_workspace_rigs_with(
+    state,
+    ws,
+    roster_wait,
+    fn(_rid : String, _req : base_codec::Json) -> Result[base_codec::Json, String] { Ok(base_codec::json_obj([("add", base_codec::json_null())])) },
+    fn(_w : String, _r : String, _o : String, _a : String) -> Bool { true },
+    fn(_w : String, _r : String, _o : String) -> Option[String] { None },
+    fn(_w : String, _r : String, _b : String) -> Bool { false },
+    fn(w : String, r : String, d : String) -> Unit { heard.push((w, r, d)) },
+  )
+  debug_assert(still_w1, "empty proof keeps rig2 in still_waiting")
+  let vouched_calls : Array[String] = []
+  let still_w2 = meet_workspace_rigs_with(
+    state,
+    ws,
+    roster_wait,
+    fn(_rid : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+      match base_codec::json_get(req, "method") {
+        Some(base_codec::Json::Str("rig.proof")) => Ok(base_codec::json_obj([("add", base_codec::json_obj([("v", base_codec::json_int(1))]))]))
+        Some(base_codec::Json::Str("rig.describe")) => Ok(base_codec::json_obj([
+          ("boot", base_codec::json_str("b2")),
+          ("rig", base_codec::json_obj([("owner", base_codec::json_str("alice")), ("proof", base_codec::json_bool(true)), ("grants", base_codec::json_arr([]))])),
+        ]))
+        _ => Err("unexpected")
+      }
+    },
+    fn(_w : String, r : String, _o : String, _a : String) -> Bool { vouched_calls.push(r); true },
+    fn(_w : String, _r : String, _o : String) -> Option[String] { None },
+    fn(_w : String, _r : String, _b : String) -> Bool { false },
+    fn(w : String, r : String, d : String) -> Unit { heard.push((w, r, d)) },
+  )
+  debug_assert(!still_w2 && vouched_calls == [rig2] && state.asked.contains(rig_meet_key(ws, rig2)), "rig2 vouched via rig.proof and immediately described")
+}
+
+test "parity(rig-bootstrap-admission): RigHostOp bridge glue drops pin-less rig_adds row and builds recovery payload on real SQLite" {
+  let dir = station_sys::tmpdir() + "/sf-rig-glue-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir glue dir")
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let signed_raw = "{\"body\":{\"rig\":\"rig-g1\",\"ws\":\"ws-g1\"},\"sig\":{\"key\":\"ed25519:aa\",\"sig\":\"bb\"}}"
+  debug_assert(db.exec("CREATE TABLE rig_adds (ws TEXT NOT NULL, rig TEXT NOT NULL, body TEXT NOT NULL, pin TEXT, PRIMARY KEY (ws, rig))").is_ok(), "ddl")
+  debug_assert(db.run("INSERT INTO rig_adds(ws, rig, body, pin) VALUES('ws-g1', 'rig-g1', ?1, NULL)", [base_codec::json_str(signed_raw)]).is_ok(), "seed rig_adds")
+  let _ = db.close()
+
+  let mem_fs = station_cloud::CloudFs::{
+    read_text: fn(_p : String) -> Result[Option[String], String] { Ok(None) },
+    write_private_text: fn(_p : String, _c : String) -> Result[Unit, String] { Err("ro") },
+    remove_file: fn(_p : String) -> Result[Unit, String] { Ok(()) },
+    rename_file: fn(_s : String, _d : String) -> Result[Unit, String] { Err("ro") },
+    mkdir_p: fn(_p : String) -> Result[Unit, String] { Ok(()) },
+    exists: fn(p : String) -> Bool { p == db_path },
+    with_lock: None,
+  }
+  let store = station_cloud::CloudStore::open(dir, mem_fs)
+
+  // 1. Recovery payload built from real SQLite `rig_adds`.
+  let payload = match host_mesh::build_rig_add_recovery_payload_in_store(store, "ws-g1", "rig-g1", "alice", 1700000000L) {
+    Ok(Some(s)) => s
+    _ => panic("expected recovery payload from real SQLite")
+  }
+  debug_assert(payload.contains("\"rig-g1\""), "recovery payload carries persisted signed body")
+
+  // 2. Real `RigHostOp::DropRigAddIfMatches` message handled against `host_mesh::drop_rig_add_if_matches_in_store` deletes row from SQLite!
+  let ch : Channel[host_devices::RigHostOp] = Channel::new(2)
+  let reply : Channel[Result[Bool, String]] = Channel::new(1)
+  debug_assert(ch.send(host_devices::RigHostOp::DropRigAddIfMatches("ws-g1", "rig-g1", signed_raw, reply)), "send DropRigAddIfMatches")
+  match ch.try_recv() {
+    Ok(Some(host_devices::RigHostOp::DropRigAddIfMatches(ws, rid, sraw, rep))) => {
+      let _ = rep.send(host_mesh::drop_rig_add_if_matches_in_store(store, ws, rid, sraw, 1700000000L))
+    }
+    _ => panic("expected DropRigAddIfMatches")
+  }
+  debug_assert(reply.recv() == Some(Ok(true)), "bridge glue dropped matching pin-less row from real SQLite")
+  debug_assert(
+    match host_mesh::build_rig_add_recovery_payload_in_store(store, "ws-g1", "rig-g1", "alice", 1700000000L) { Ok(None) => true; _ => false },
+    "rig_adds row is gone from SQLite after bridge drop",
+  )
+
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::rmdir(dir)
+}

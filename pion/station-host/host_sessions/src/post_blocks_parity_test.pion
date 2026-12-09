@@ -1,0 +1,492 @@
+// Parity tests for the 4 `post-*` suites:
+// - `station/test/post-blocks.test.ts`
+// - `station/test/post-after-bounded.test.ts`
+// - `station/test/post-after-batch.test.ts`
+// - `station/test/post-block-builder.test.ts`
+
+import "base_codec"
+import "builders_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn pb_rows_json(rows : Array[Map[String, base_codec::Json]]) -> String {
+  let sb = StringBuilder()
+  for r in rows {
+    sb.write_string(base_codec::json_stringify(sql_db::row_val(r, "thread")))
+    sb.write_string(":")
+    sb.write_string(text_column(r, "author"))
+    sb.write_string(":")
+    sb.write_string(base_codec::json_stringify(sql_db::row_val(r, "bucket")))
+    sb.write_string(";")
+  }
+  sb.to_string()
+}
+
+fn pb_oracle_blocks(db : sql_db::Db) -> String {
+  let sql =
+  "SELECT DISTINCT thread, author, (n / 64 - CASE WHEN n < 0 AND n % 64 != 0 THEN 1 ELSE 0 END) AS bucket " +
+  "FROM entries WHERE kind = 'message' AND author_kind = 'agent' ORDER BY thread, author, bucket"
+  let rows = match db.all(sql, []) { Ok(r) => r; Err(e) => panic(e.message) }
+  pb_rows_json(rows)
+}
+
+fn pb_actual_blocks(db : sql_db::Db) -> String {
+  let rows = match db.all("SELECT thread, author, bucket FROM post_blocks ORDER BY thread, author, bucket", []) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  pb_rows_json(rows)
+}
+
+fn pb_is_ready(db : sql_db::Db, thread : Int64, after : Int64) -> Bool {
+  match station_store::post_blocks_ready(db, thread, after) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+}
+
+fn pb_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn pb_drop_and_reinstall(db : sql_db::Db) -> Unit {
+  let _ = db.exec(
+    "DROP TRIGGER IF EXISTS post_blocks_before_insert;" +
+    "DROP TRIGGER IF EXISTS post_blocks_after_insert;" +
+    "DROP TRIGGER IF EXISTS post_blocks_before_update;" +
+    "DROP TRIGGER IF EXISTS post_blocks_after_update;" +
+    "DROP TRIGGER IF EXISTS post_blocks_after_delete;" +
+    "DROP TABLE IF EXISTS post_blocks;" +
+    "DROP TABLE IF EXISTS post_blocks_replaced;" +
+    "DROP TABLE IF EXISTS post_blocks_meta;" +
+    "DROP TABLE IF EXISTS post_blocks_coverage;",
+  )
+  debug_assert(station_store::install_post_blocks(db).is_ok(), "reinstall post_blocks")
+}
+
+fn pb_seed_old_thread(db : sql_db::Db, name : String) -> Int64 {
+  let tid = match db.first(
+    "INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('ember','CHAT',?1,1) RETURNING id",
+    [base_codec::json_str(name)],
+  ) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(d, _) => d.to_int64(); _ => 1L }
+    _ => panic("insert thread")
+  }
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..=200 {
+        let author = if n == 180 { "wanted" } else { "other" }
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(?1,?2,'message','agent',?3,?4,'hi',?2)",
+          [sql_db::int64_to_json(tid), base_codec::json_int(n), base_codec::json_str(author), base_codec::json_str("m" + n.to_string())],
+        )?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 200 entries",
+  )
+  tid
+}
+
+fn pb_step_all(db : sql_db::Db, thread : Int64, after : Int64) -> Int {
+  let mut steps = 0
+  while steps < 200 {
+    steps = steps + 1
+    match builders_core::post_blocks_step(db, thread, after) {
+      Ok(true) => return steps
+      Ok(false) => ()
+      Err(_) => panic("post_blocks_step failed")
+    }
+  }
+  panic("post_blocks_step did not converge")
+}
+
+test "parity(post-blocks): install without scan, suffix-only batching, recursive trigger parity, and concurrent WAL writer" {
+  // 1) Old populated DB: install_post_blocks sets fresh=0 without scanning; suffix-only batching covers only requested suffix.
+  let db = pb_open_mem()
+  let t1 = pb_seed_old_thread(db, "old-1")
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(99,'ember','CHAT','old-2',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(99,1,'message','agent','other-thread','other','hi',1)", [])
+  pb_drop_and_reinstall(db)
+
+  debug_assert(!pb_is_ready(db, t1, 0L), "old thread not ready")
+  debug_assert(pb_actual_blocks(db) == "", "install did not scan old entries")
+  let _ = pb_step_all(db, t1, 190L)
+  debug_assert(pb_is_ready(db, t1, 190L), "suffix >=190 ready")
+  debug_assert(!pb_is_ready(db, t1, 180L), "older suffix 180 still not ready")
+  debug_assert(!pb_is_ready(db, 99L, 0L), "other thread untouched")
+  let _ = pb_step_all(db, t1, 0L)
+  debug_assert(pb_is_ready(db, t1, 0L), "whole thread 1 ready")
+  db.close()
+
+  // 2) Recursive triggers OFF and ON: replacements, ignored conflicts, UPDATE OR REPLACE, negative buckets, DELETE.
+  for rec in [false, true] {
+    let rdb = pb_open_mem()
+    let _ = rdb.exec(if rec { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" })
+    let _ = rdb.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1),(2,'ember','CHAT','t2',1);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,1,'message','agent','A','first','',1);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,130,'message','agent','B','second','',2);" +
+      "INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,1,'message','agent','C','second','',3);",
+    )
+    debug_assert(pb_actual_blocks(rdb) == pb_oracle_blocks(rdb), "after INSERT OR REPLACE")
+    let _ = rdb.exec("INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,1,'message','agent','D','ignored','',4);")
+    debug_assert(pb_actual_blocks(rdb) == pb_oracle_blocks(rdb), "after INSERT OR IGNORE")
+    let _ = rdb.exec(
+      "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,2,'message','agent','A','third','',5);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,129,'message','agent','E','fourth','',6);" +
+      "UPDATE OR REPLACE entries SET n=129, ts='second', author='F' WHERE thread=1 AND n=2;" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(2,-1,'message','agent','A','neg1','',7);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(2,-64,'message','agent','A','neg64','',8);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(2,-65,'message','agent','A','neg65','',9);",
+    )
+    debug_assert(pb_actual_blocks(rdb) == pb_oracle_blocks(rdb), "after UPDATE OR REPLACE + negative n")
+    let _ = rdb.exec("DELETE FROM entries;")
+    debug_assert(pb_actual_blocks(rdb) == "", "after DELETE FROM entries")
+    rdb.close()
+  }
+
+  // 3) Concurrent WAL writer modifying old rows between steps reconciles to exact oracle.
+  let root = "/tmp/pb-wal-" + host_shim::pid().to_string() + "-" + host_upkeep::random_hex(4)
+  let _ = station_sys::mkdir_p(root)
+  let path = root + "/old.db"
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db1, 1).is_ok(), "init wal db")
+  let _ = db1.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','wal',1);")
+  debug_assert(
+    db1.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..=30 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,?1,'message','agent','old',?2,'',?1)", [base_codec::json_int(n), base_codec::json_str("m" + n.to_string())])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 30 wal rows",
+  )
+  pb_drop_and_reinstall(db1)
+  let db2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db2.run("UPDATE entries SET author = 'new' WHERE thread = 1 AND n = 30", [])
+  let _ = db2.run("DELETE FROM entries WHERE thread = 1 AND n = 29", [])
+  let _ = pb_step_all(db1, 1L, 0L)
+  debug_assert(pb_actual_blocks(db1) == pb_oracle_blocks(db1), "WAL concurrent writer reconciled")
+  db2.close()
+  db1.close()
+  clone_rm_rf(root)
+}
+
+fn pb_posts_after_one(db : sql_db::Db, author : String, thread : Int64, after : Int64) -> Option[String] {
+  match station_store::posts_after_in_snapshot(db, author, [station_store::PostPosition::{ thread: thread, n: after }]) {
+    Ok(station_store::PostAfterBatch::Ready(arr)) => if arr.length() > 0 { arr[0] } else { None }
+    _ => panic("expected Ready from posts_after_in_snapshot")
+  }
+}
+
+test "parity(post-after-bounded): indexed query plan, 5000-row lookup, negative n, and 400-step randomized trigger parity" {
+  let db = pb_open_mem()
+  let _ = db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','chat',1);")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..=5000 {
+        let ak = if n % 2 == 1 { "person" } else { "agent" }
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,?1,'message',?2,'someone-else',?3,'',?1)",
+          [base_codec::json_int(n), base_codec::json_str(ak), base_codec::json_str("m" + n.to_string())],
+        )?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 5000 entries",
+  )
+
+  // Observe the real production SQL issued by `posts_after_in_snapshot` and check its EXPLAIN QUERY PLAN.
+  let mut observed_sql = ""
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("WITH first(bucket)") && observed_sql == "" {
+      observed_sql = sql
+    }
+  }))
+  debug_assert(pb_posts_after_one(db, "wanted", 1L, 0L).is_none(), "absent wanted must return None")
+  db.set_query_observer(None)
+  debug_assert(observed_sql != "", "posts_after_in_snapshot must issue indexed post_blocks query")
+
+  let plan_rows = match db.all(
+    "EXPLAIN QUERY PLAN " + observed_sql,
+    [base_codec::json_int(1), base_codec::json_str("wanted"), base_codec::json_int(0), base_codec::json_int(0)],
+  ) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  let mut saw_range_seek = false
+  for r in plan_rows {
+    let det = text_column(r, "detail")
+    if det.contains("SCAN e") { panic("indexed post_after SQL must not SCAN entries: " + det) }
+    if det.contains("SEARCH e USING") && det.contains("thread=?") && det.contains("n>?") && det.contains("n<?") {
+      saw_range_seek = true
+    }
+  }
+  debug_assert(saw_range_seek, "indexed post_after SQL uses bounded range seek on entries")
+
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,5001,'message','agent','wanted','found','',5001)", [])
+  let _ = db.run("UPDATE entries SET author='wanted' WHERE thread=1 AND n=2", [])
+  debug_assert(pb_posts_after_one(db, "wanted", 1L, 2L) == Some("found"), "found 5001")
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,5100,'message','agent','wanted',NULL,'',5100)", [])
+  debug_assert(pb_posts_after_one(db, "wanted", 1L, 5001L).is_none(), "5100 with NULL ts returns None")
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,-65,'message','agent','wanted','negative-first','',-65)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,-1,'message','agent','wanted','negative-second','',-1)", [])
+  debug_assert(pb_posts_after_one(db, "wanted", 1L, -66L) == Some("negative-first"), "negative-first")
+  debug_assert(pb_posts_after_one(db, "wanted", 1L, -65L) == Some("negative-second"), "negative-second")
+  db.close()
+
+  for rec in [false, true] {
+    let rdb = pb_open_mem()
+    let _ = rdb.exec(if rec { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" })
+    let _ = rdb.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','one',1),(2,'ember','CHAT','two',1);")
+    let mut seed : Int64 = 126483L
+    let next_rand = fn(limit : Int64) -> Int64 {
+      seed = (seed * 1664525L + 1013904223L) & 4294967295L
+      (seed * limit) / 4294967296L
+    }
+    for _ in 0..<400 {
+      let tid = 1L + next_rand(2L)
+      let n = next_rand(340L) - 80L
+      if next_rand(5L) == 0L {
+        let _ = rdb.run("DELETE FROM entries WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(tid), sql_db::int64_to_json(n)])
+      } else {
+        let kind = if next_rand(5L) != 0L { "message" } else { "edit" }
+        let ak = if next_rand(4L) != 0L { "agent" } else { "person" }
+        let author = "s" + next_rand(3L).to_string()
+        let ts_val = if next_rand(4L) != 0L { base_codec::json_str("t" + next_rand(180L).to_string()) } else { base_codec::json_null() }
+        let _ = rdb.run(
+          "INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(?1,?2,?3,?4,?5,?6,'',?2)",
+          [sql_db::int64_to_json(tid), sql_db::int64_to_json(n), base_codec::json_str(kind), base_codec::json_str(ak), base_codec::json_str(author), ts_val],
+        )
+      }
+      for which in [1L, 2L] {
+        let after = next_rand(340L) - 80L
+        let author = "s" + next_rand(4L).to_string()
+        let oracle = match rdb.first(
+          "SELECT ts FROM entries WHERE thread=?1 AND n>?2 AND kind='message' AND author_kind='agent' AND author=?3 ORDER BY n LIMIT 1",
+          [sql_db::int64_to_json(which), sql_db::int64_to_json(after), base_codec::json_str(author)],
+        ) {
+          Ok(Some(orow)) => match sql_db::row_val(orow, "ts") { Str(s) => Some(s); _ => None }
+          Ok(None) => None
+          Err(e) => panic(e.message)
+        }
+        let got = pb_posts_after_one(rdb, author, which, after)
+        debug_assert(got == oracle, "randomized oracle mismatch")
+      }
+    }
+    rdb.close()
+  }
+}
+
+test "parity(post-after-batch): single-scan dedup, before=ts ordering, apart-letter skip, and cross-connection snapshot" {
+  let db = pb_open_mem()
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s','ember','s','claude','cc','/w/s','s',1,1,'ws1')", []).is_ok(), "insert session s")
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','one',1),(2,'ember','CHAT','two',1)", [])
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','ember',1),(2,'s','ember',1)", []).is_ok(), "insert thread_sessions")
+
+  let positions : Array[station_store::PostPosition] = []
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..=5100 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,?1,'message','person','other',?2,'hello',?1)", [base_codec::json_int(n), base_codec::json_str("m" + n.to_string())])?
+        if n <= 100 {
+          let _ = t.run("INSERT INTO deliveries(thread,n,session) VALUES(1,?1,'s')", [base_codec::json_int(n)])?
+          positions.push(station_store::PostPosition::{ thread: 1L, n: n.to_int64() })
+        }
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 5100 rows",
+  )
+  let mut searches = 0
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("WITH first(bucket)") {
+      searches = searches + 1
+    }
+  }))
+  let batch_res = station_store::posts_after_in_snapshot(db, "s", positions)
+  db.set_query_observer(None)
+  debug_assert(batch_res is Ok(station_store::PostAfterBatch::Ready(_)), "posts_after_in_snapshot ready")
+  debug_assert(searches == 1, "one search covers all 100 messages with no later post; got " + searches.to_string())
+  let batches = match pending_batches(db, InboxNotices::new()) { Ok(b) => b; Err(e) => panic(e.message) }
+  let joined = batches[0].messages.join("\n")
+  debug_assert(joined.contains("ts=\"m1\">") && joined.contains("ts=\"m100\">"), "formatted m1..m100")
+
+  let _ = db.exec("DELETE FROM deliveries; DELETE FROM entries;")
+  let _ = db.exec(
+    "INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES" +
+    "(1,1,'message','person','other','a1','hello',1)," +
+    "(1,2,'message','person','other','a2','hello',2)," +
+    "(1,3,'message','agent','s','p3','hello',3)," +
+    "(1,4,'message','person','other','a4','hello',4)," +
+    "(1,5,'message','agent','s',NULL,'hello',5)," +
+    "(1,6,'message','person','other','a6','hello',6)," +
+    "(1,7,'message','agent','s','p7','hello',7)," +
+    "(1,8,'message','person','other','a8','hello',8)," +
+    "(2,1,'message','person','other','b1','hello',1)," +
+    "(2,2,'message','agent','s','pb','hello',2);",
+  )
+  for pair in [(1, 6), (2, 1), (1, 1), (1, 4), (1, 2), (1, 8)] {
+    let _ = db.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,?2,'s')", [base_codec::json_int(pair.0), base_codec::json_int(pair.1)])
+  }
+  let b2 = match pending_batches(db, InboxNotices::new()) { Ok(b) => b; Err(e) => panic(e.message) }
+  let txt2 = b2[0].messages.join("\n")
+  for part in ["ts=\"a6\" before=\"p7\">", "ts=\"b1\" before=\"pb\">", "ts=\"a1\" before=\"p3\">", "ts=\"a4\">", "ts=\"a2\" before=\"p3\">", "ts=\"a8\">"] {
+    debug_assert(txt2.contains(part), "missing " + part + " in " + txt2)
+  }
+
+  let _ = db.exec("DELETE FROM deliveries; DELETE FROM entries;")
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,2,'message','agent','s','post','hi',2)", [])
+  let _ = db.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'letter','agent','other','hello',1,'{}')", [])
+  let _ = db.run("INSERT INTO letter_deliveries(thread,n,session) VALUES(1,1,'s')", [])
+  let b3 = match pending_batches(db, InboxNotices::new()) { Ok(b) => b; Err(e) => panic(e.message) }
+  debug_assert(b3[0].messages[0].contains("ts=\"letter\">") && !b3[0].messages[0].contains("before="), "apart letter has no before=")
+  db.close()
+
+  let root = "/tmp/pb-snap-" + host_shim::pid().to_string() + "-" + host_upkeep::random_hex(4)
+  let _ = station_sys::mkdir_p(root)
+  let path = root + "/stillfail.db"
+  let s1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(s1, 1).is_ok(), "init snap db")
+  let _ = s1.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','snap',1);")
+  let _ = s1.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,2,'message','agent','s','p2','',2)", [])
+  let s2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut wrote = false
+  s1.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("WITH first(bucket)") && !wrote {
+      wrote = true
+      let _ = s2.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(1,4,'message','agent','s','p4','',4)", [])
+    }
+  }))
+  let snap1 = s1.savepoint_swallow_err(
+    "pb_snap_test",
+    fn(t : sql_db::Db) -> Result[station_store::PostAfterBatch, sql_db::SqlError] {
+      station_store::posts_after_in_snapshot(t, "s", [station_store::PostPosition::{ thread: 1L, n: 1L }, station_store::PostPosition::{ thread: 1L, n: 3L }])
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  s1.set_query_observer(None)
+  debug_assert(wrote, "concurrent writer committed p4")
+  match snap1 {
+    Ok(station_store::PostAfterBatch::Ready(arr)) => debug_assert(arr.length() == 2 && arr[0] == Some("p2") && arr[1].is_none(), "snapshot isolated from p4")
+    _ => panic("expected Ready([p2, None])")
+  }
+  let snap2 = station_store::posts_after_in_snapshot(s1, "s", [station_store::PostPosition::{ thread: 1L, n: 3L }])
+  match snap2 {
+    Ok(station_store::PostAfterBatch::Ready(arr)) => debug_assert(arr.length() == 1 && arr[0] == Some("p4"), "subsequent read sees p4")
+    _ => panic("expected Ready([p4])")
+  }
+  s2.close()
+  s1.close()
+  clone_rm_rf(root)
+}
+
+test "parity(post-block-builder): fail-open v13 upgrade, background PostBlockCoordinator, end-of-thread fast path, and snapshot" {
+  let root = "/tmp/pb-builder-" + host_shim::pid().to_string() + "-" + host_upkeep::random_hex(4)
+  let _ = station_sys::mkdir_p(root)
+  let path = root + "/station.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init db")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('wanted','ember','s','claude','cc','/w/s','wanted',1,1,'ws1')", []).is_ok(), "insert session wanted")
+  let t1 = pb_seed_old_thread(db, "first")
+  let t2 = pb_seed_old_thread(db, "second")
+  let t3 = pb_seed_old_thread(db, "last")
+
+  // Simulate pre-upgrade v13 DB where post_blocks tables do not exist yet, with two consecutive person messages.
+  let _ = db.exec(
+    "DROP TRIGGER IF EXISTS post_blocks_before_insert;" +
+    "DROP TRIGGER IF EXISTS post_blocks_after_insert;" +
+    "DROP TRIGGER IF EXISTS post_blocks_before_update;" +
+    "DROP TRIGGER IF EXISTS post_blocks_after_update;" +
+    "DROP TRIGGER IF EXISTS post_blocks_after_delete;" +
+    "DROP TABLE IF EXISTS post_blocks;" +
+    "DROP TABLE IF EXISTS post_blocks_replaced;" +
+    "DROP TABLE IF EXISTS post_blocks_meta;" +
+    "DROP TABLE IF EXISTS post_blocks_coverage;",
+  )
+  for tid in [t1, t2, t3] {
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'wanted','ember',1)", [sql_db::int64_to_json(tid)]).is_ok(), "insert thread_session")
+  }
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(?1,201,'message','person','u','u201','first msg',201),(?1,202,'message','person','u','u202','second msg',202)", [sql_db::int64_to_json(t1)])
+  let _ = db.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,170,'wanted'),(?1,201,'wanted'),(?1,202,'wanted')", [sql_db::int64_to_json(t1)])
+
+  let prev_handover = legacy_edits_handover_ready()
+  set_legacy_edits_handover_ready(true)
+  let wake_ch : Channel[Bool] = Channel::new(4)
+  let stop = host_runtime::CancelToken::new()
+  let coord = PostBlockCoordinator::new(path, stop, on_ready=Some(wake_ch))
+  set_active_post_blocks_coordinator(Some(coord))
+
+  // Fail-open regression check: pre-upgrade v13 DB must deliver immediately (never deadlock) and queue background prep!
+  let (v13_batches, v13_unprepared) = match pending_batches_read(db, InboxNotices::new()) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(v13_batches.length() == 1 && !v13_unprepared, "pre-upgrade v13 DB must fail-open and deliver immediately")
+  let v13_txt = v13_batches[0].messages.join("\n")
+  debug_assert(v13_txt.contains("ts=\"u201\">") && v13_txt.contains("ts=\"u202\">"), "both consecutive person messages delivered")
+
+  // Background PostBlockCoordinator installs post_blocks and prepares the requested suffix on its own connection.
+  debug_assert(coord.process_pending_once(), "PostBlockCoordinator prepared queued suffix")
+  debug_assert(match wake_ch.try_recv() { Ok(Some(true)) => true; _ => false }, "PostBlockCoordinator woke actor once")
+  debug_assert(pb_is_ready(db, t1, 170L), "t1 suffix >=170 ready after coordinator run")
+  debug_assert(!pb_is_ready(db, t1, 100L), "t1 older suffix 100 remains unindexed")
+  debug_assert(!pb_is_ready(db, t3, 200L), "t3 remains unindexed")
+
+  // Once prepared, subsequent pending_batches_read populates before="m180" for n=170.
+  let (after_b, _) = match pending_batches_read(db, InboxNotices::new()) { Ok(v) => v; Err(e) => panic(e.message) }
+  let after_txt = after_b[0].messages.join("\n")
+  debug_assert(after_txt.contains("ts=\"m170\" before=\"m180\">"), "before= populated once coordinator finishes")
+
+  // End-of-thread fast path on unindexed t3 works without backfill.
+  let _ = db.exec("DELETE FROM deliveries;")
+  let _ = db.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,179,'wanted'),(?1,200,'wanted')", [sql_db::int64_to_json(t3)])
+  let fast_b = match pending_batches(db, InboxNotices::new()) { Ok(b) => b; Err(e) => panic(e.message) }
+  let fast_txt = fast_b[0].messages.join("\n")
+  debug_assert(fast_txt.contains("ts=\"m179\" before=\"m180\">") && fast_txt.contains("ts=\"m200\">"), "fast path formatted without backfill")
+  debug_assert(!pb_is_ready(db, t3, 179L), "no backfill performed for t3 fast path")
+
+  // Batch with missing t2 returns Unavailable([t2:170]) only (t1 is ready, t3:200 hits fast path).
+  let missing = match station_store::posts_after_in_snapshot(db, "wanted", [
+    station_store::PostPosition::{ thread: t1, n: 170L },
+    station_store::PostPosition::{ thread: t2, n: 170L },
+    station_store::PostPosition::{ thread: t3, n: 200L },
+  ]) {
+    Ok(station_store::PostAfterBatch::Unavailable(ms)) => ms
+    _ => panic("expected Unavailable for t2 only")
+  }
+  debug_assert(missing.length() == 1 && missing[0].thread == t2 && missing[0].n == 170L, "only t2:170 missing")
+
+  // Cross-connection WAL snapshot isolation for quick answers (using Db::set_query_observer, no test hooks).
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(?1,201,'message','agent','wanted','m201','',201)", [sql_db::int64_to_json(t3)])
+  let other = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut wrote = false
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("LIMIT 1") && sql.contains("entries") && !wrote {
+      wrote = true
+      let _ = other.run("INSERT INTO entries(thread,n,kind,author_kind,author,ts,text,at) VALUES(?1,202,'message','agent','wanted','m202','',202)", [sql_db::int64_to_json(t3)])
+    }
+  }))
+  let q1 = db.savepoint_swallow_err(
+    "pb_quick_snap",
+    fn(t : sql_db::Db) -> Result[station_store::PostAfterBatch, sql_db::SqlError] {
+      station_store::posts_after_in_snapshot(t, "wanted", [station_store::PostPosition::{ thread: t3, n: 179L }, station_store::PostPosition::{ thread: t3, n: 201L }])
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  db.set_query_observer(None)
+  debug_assert(wrote, "concurrent writer inserted m202")
+  match q1 {
+    Ok(station_store::PostAfterBatch::Ready(arr)) => debug_assert(arr.length() == 2 && arr[0] == Some("m180") && arr[1].is_none(), "quick answers shared one snapshot")
+    _ => panic("expected Ready([m180, None])")
+  }
+  set_active_post_blocks_coordinator(None)
+  set_legacy_edits_handover_ready(prev_handover)
+  other.close()
+  db.close()
+  clone_rm_rf(root)
+}

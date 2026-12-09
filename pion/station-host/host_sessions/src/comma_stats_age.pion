@@ -1,0 +1,459 @@
+import "base_codec"
+import "js_json"
+import "sql_db"
+
+// Conservative day index for Comma's stored statistics (`station/src/comma/stats-age.ts` +
+// `CommaStats.#applyBuild` in `station/src/comma/stats.ts`). Rebuilt in bounded batches under
+// `BEGIN IMMEDIATE`; triggers mark writes from any connection (including older stations during
+// handover) dirty, and `PRAGMA schema_version` invalidates the generation on VACUUM / rowid
+// renumbering.
+
+let STATS_AGE_STRING : Int = 1
+let STATS_AGE_OMIT : Int = 2
+let STATS_AGE_OTHER : Int = 3
+let STATS_AGE_LARGE_STRING : Int = 4
+let STATS_AGE_LARGE_OMIT : Int = 5
+let STATS_AGE_BATCH_BYTES : Int = 262144
+let STATS_AGE_MIN_OMITTED : Int = 256
+let STATS_AGE_LARGE_BYTES : Int = 1024
+let STATS_AGE_ACTIVE_REPAIR_TURNS : Int = 4
+
+let AGE_GENERATION_SQL : String = "(SELECT generation FROM comma_stats_age_progress WHERE id = 1)"
+
+let STATS_AGE_CANDIDATES : String = "SELECT s.rowid AS id, lower(hex(CAST(s.key AS BLOB))) AS k, s.json AS json" +
+" FROM stats_index s WHERE s.rowid IN (" +
+" SELECT a.id FROM comma_stats_age a INDEXED BY comma_stats_age_day" +
+" WHERE a.generation = " + AGE_GENERATION_SQL + " AND a.kind IN (0, 3)" +
+" UNION ALL" +
+" SELECT a.id FROM comma_stats_age a INDEXED BY comma_stats_age_day" +
+" WHERE a.generation = " + AGE_GENERATION_SQL + " AND a.kind IN (1, 4) AND a.day >= ?1" +
+" ) AND s.removed = 0 ORDER BY s.rowid"
+
+fn age_json_i64(v : base_codec::Json) -> Option[Int64] {
+  match v {
+    base_codec::Json::Num(d, repr) => {
+      if repr != "" {
+        sql_db::parse_int64_strict(repr)
+      } else {
+        Some(d.to_int64())
+      }
+    }
+    _ => None
+  }
+}
+
+// Fold the first 10 UTF-16 code units of `day` to ASCII bytes preserving relative order vs ISO dates
+// (`+`, `-`, digits are 43..57; <43 -> 33 `!`, >57 -> 126 `~`, padding 0 -> 33 `!`).
+fn stats_age_day_key_units(units : Array[Int]) -> String {
+  let buf = Bytes::new(10)
+  for i in 0..<10 {
+    let unit = if i < units.length() { units[i] } else { 0 }
+    let c = if unit < 43 { 33 } else if unit > 57 { 126 } else { unit }
+    buf[i] = c.to_byte()
+  }
+  buf.to_string()
+}
+
+fn stats_age_day_key(day : String) -> String {
+  stats_age_day_key_units(js_json::utf16_units(day))
+}
+
+fn is_day_key_u16(units : Array[Int]) -> Bool {
+  units.length() == 3 && units[0] == 100 && units[1] == 97 && units[2] == 121
+}
+
+// Classify a `stats_index.json` body with JS `JSON.parse(json).day` semantics (lossless UTF-16,
+// last duplicate key wins, lone surrogates preserved, `null.day` throws -> OTHER, primitive/array
+// `.day` is undefined -> OMIT).
+fn stats_age_classify(json : String, large : Bool) -> (Int, String) {
+  match js_json::parse(json) {
+    Ok(js_json::JValue::Obj(pairs)) => {
+      let mut found : Option[js_json::JValue] = None
+      for pair in pairs {
+        let (k, v) = pair
+        if is_day_key_u16(k) {
+          found = Some(v)
+        }
+      }
+      match found {
+        None => (if large { STATS_AGE_LARGE_OMIT } else { STATS_AGE_OMIT }, "")
+        Some(js_json::JValue::Str(units)) => {
+          (if large { STATS_AGE_LARGE_STRING } else { STATS_AGE_STRING }, stats_age_day_key_units(units))
+        }
+        Some(_) => (STATS_AGE_OTHER, "")
+      }
+    }
+    Ok(js_json::JValue::Null) => (STATS_AGE_OTHER, "")
+    Ok(_) => (if large { STATS_AGE_LARGE_OMIT } else { STATS_AGE_OMIT }, "")
+    Err(_) => (STATS_AGE_OTHER, "")
+  }
+}
+
+fn stats_age_schema_version(db : sql_db::Db) -> Result[Int64, String] {
+  match ix(db.first("PRAGMA schema_version", []))? {
+    Some(r) => Ok(age_json_i64(sql_db::row_val(r, "schema_version")).unwrap_or(0L))
+    None => Ok(0L)
+  }
+}
+
+fn stats_age_data_version(db : sql_db::Db) -> Result[Int64, String] {
+  match ix(db.first("PRAGMA data_version", []))? {
+    Some(r) => Ok(age_json_i64(sql_db::row_val(r, "data_version")).unwrap_or(0L))
+    None => Ok(0L)
+  }
+}
+
+fn stats_age_is_installed(db : sql_db::Db) -> Result[Bool, String] {
+  match ix(db.first("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'comma_stats_age_progress'", []))? {
+    Some(_) => Ok(true)
+    None => Ok(false)
+  }
+}
+
+fn install_stats_age(db : sql_db::Db) -> Result[Unit, String] {
+  if stats_age_is_installed(db)? {
+    return Ok(())
+  }
+  db.tx_err(fn(t : sql_db::Db) -> Result[Unit, String] {
+    if stats_age_is_installed(t)? {
+      return Ok(())
+    }
+    ix(t.exec("CREATE TABLE comma_stats_age (id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, kind INTEGER NOT NULL, day TEXT NOT NULL)"))?
+    ix(t.exec("CREATE INDEX comma_stats_age_day ON comma_stats_age (generation, kind, day, id)"))?
+    ix(t.exec("CREATE TABLE comma_stats_age_progress (id INTEGER PRIMARY KEY CHECK (id = 1), cursor INTEGER, last INTEGER, done INTEGER NOT NULL, generation INTEGER NOT NULL, schema_version INTEGER NOT NULL)"))?
+    ix(t.exec("INSERT INTO comma_stats_age_progress SELECT 1, NULL, MAX(rowid), MAX(rowid) IS NULL, 1, 0 FROM stats_index"))?
+    ix(t.exec("CREATE TRIGGER comma_stats_age_before_insert BEFORE INSERT ON stats_index BEGIN\n  UPDATE comma_stats_age SET generation = (SELECT generation FROM comma_stats_age_progress WHERE id = 1), kind = 0, day = '' WHERE id IN (SELECT rowid FROM stats_index WHERE key = NEW.key OR rowid = NEW.rowid);\nEND;"))?
+    ix(t.exec("CREATE TRIGGER comma_stats_age_insert AFTER INSERT ON stats_index BEGIN\n  INSERT INTO comma_stats_age (id, generation, kind, day) VALUES (NEW.rowid, (SELECT generation FROM comma_stats_age_progress WHERE id = 1), 0, '') ON CONFLICT (id) DO UPDATE SET generation = excluded.generation, kind = 0, day = '';\nEND;"))?
+    ix(t.exec("CREATE TRIGGER comma_stats_age_before_update BEFORE UPDATE OF rowid, _rowid_, oid, key, json ON stats_index BEGIN\n  UPDATE comma_stats_age SET generation = (SELECT generation FROM comma_stats_age_progress WHERE id = 1), kind = 0, day = '' WHERE id = OLD.rowid OR id IN (SELECT rowid FROM stats_index WHERE key = NEW.key OR rowid = NEW.rowid);\nEND;"))?
+    ix(t.exec("CREATE TRIGGER comma_stats_age_update AFTER UPDATE OF rowid, _rowid_, oid, key, json ON stats_index BEGIN\n  DELETE FROM comma_stats_age WHERE id = OLD.rowid AND OLD.rowid <> NEW.rowid;\n  INSERT INTO comma_stats_age (id, generation, kind, day) VALUES (NEW.rowid, (SELECT generation FROM comma_stats_age_progress WHERE id = 1), 0, '') ON CONFLICT (id) DO UPDATE SET generation = excluded.generation, kind = 0, day = '';\nEND;"))?
+    ix(t.exec("CREATE TRIGGER comma_stats_age_restore AFTER UPDATE OF removed ON stats_index WHEN OLD.removed <> 0 AND NEW.removed = 0 BEGIN\n  INSERT INTO comma_stats_age (id, generation, kind, day) VALUES (NEW.rowid, (SELECT generation FROM comma_stats_age_progress WHERE id = 1), 0, '') ON CONFLICT (id) DO UPDATE SET generation = excluded.generation, kind = 0, day = '';\nEND;"))?
+    ix(t.exec("CREATE TRIGGER comma_stats_age_delete AFTER DELETE ON stats_index BEGIN\n  DELETE FROM comma_stats_age WHERE id = OLD.rowid;\nEND;"))?
+    let schema_ver = stats_age_schema_version(t)?
+    let _ = ix(t.run("UPDATE comma_stats_age_progress SET schema_version = ?1 WHERE id = 1", [sql_db::int64_to_json(schema_ver)]))?
+    Ok(())
+  }, index_db_err)
+}
+
+fn stats_age_ready(db : sql_db::Db, max_dirty : Option[Int] = Some(64)) -> Result[Bool, String] {
+  let row = match ix(db.first("SELECT done, generation, schema_version FROM comma_stats_age_progress WHERE id = 1", []))? {
+    Some(r) => r
+    None => return Ok(false)
+  }
+  let done = age_json_i64(sql_db::row_val(row, "done")).unwrap_or(0L)
+  let gen = age_json_i64(sql_db::row_val(row, "generation")).unwrap_or(0L)
+  let saved_schema = age_json_i64(sql_db::row_val(row, "schema_version")).unwrap_or(-1L)
+  let schema_ver = stats_age_schema_version(db)?
+  if done != 1L || saved_schema != schema_ver {
+    return Ok(false)
+  }
+  match ix(db.first("SELECT 1 AS x FROM comma_stats_age INDEXED BY comma_stats_age_day WHERE generation < ?1 LIMIT 1", [sql_db::int64_to_json(gen)]))? {
+    Some(_) => return Ok(false)
+    None => ()
+  }
+  match max_dirty {
+    None => Ok(true)
+    Some(md) => {
+      let off = if md < 0 { 0 } else { md }
+      match ix(db.first("SELECT 1 AS x FROM comma_stats_age INDEXED BY comma_stats_age_day WHERE generation = ?1 AND kind = 0 LIMIT 1 OFFSET ?2", [sql_db::int64_to_json(gen), base_codec::json_int(off)]))? {
+        Some(_) => Ok(false)
+        None => Ok(true)
+      }
+    }
+  }
+}
+
+fn stats_age_step(db : sql_db::Db, limit : Int = 64) -> Result[(Int, Bool), String] {
+  if limit < 1 {
+    return Err("statistics age batch must be positive")
+  }
+  db.tx_err(fn(t : sql_db::Db) -> Result[(Int, Bool), String] {
+    let load_state = fn() -> Result[(Option[Int64], Option[Int64], Int64, Int64, Int64), String] {
+      match ix(t.first("SELECT cursor, last, done, generation, schema_version FROM comma_stats_age_progress WHERE id = 1", []))? {
+        Some(r) => {
+          let cursor = age_json_i64(sql_db::row_val(r, "cursor"))
+          let last = age_json_i64(sql_db::row_val(r, "last"))
+          let done = age_json_i64(sql_db::row_val(r, "done")).unwrap_or(0L)
+          let gen = age_json_i64(sql_db::row_val(r, "generation")).unwrap_or(1L)
+          let sv = age_json_i64(sql_db::row_val(r, "schema_version")).unwrap_or(0L)
+          Ok((cursor, last, done, gen, sv))
+        }
+        None => Err("comma_stats_age_progress is missing")
+      }
+    }
+    let mut state = load_state()?
+    let schema_ver = stats_age_schema_version(t)?
+    if state.4 != schema_ver {
+      let _ = ix(t.run("UPDATE comma_stats_age_progress SET cursor = NULL, last = (SELECT MAX(rowid) FROM stats_index), done = NOT EXISTS (SELECT 1 FROM stats_index), generation = generation + 1, schema_version = ?1 WHERE id = 1", [sql_db::int64_to_json(schema_ver)]))?
+      state = load_state()?
+    }
+    let (cursor, last, done_flag, gen, _) = state
+    let mut visited = 0
+    let mut bytes = 0
+    let classify_and_put = fn(id : Int64) -> Result[Unit, String] {
+      let row = match ix(t.first("SELECT (removed = 0) AS active, CASE WHEN removed = 0 THEN json ELSE NULL END AS json FROM stats_index WHERE rowid = ?1", [sql_db::int64_to_json(id)]))? {
+        Some(r) => r
+        None => return Ok(())
+      }
+      let active = age_json_i64(sql_db::row_val(row, "active")).unwrap_or(0L)
+      if active == 0L {
+        let _ = ix(t.run("INSERT INTO comma_stats_age (id, generation, kind, day) VALUES (?1, ?2, ?3, '') ON CONFLICT (id) DO UPDATE SET generation = excluded.generation, kind = excluded.kind, day = excluded.day", [sql_db::int64_to_json(id), sql_db::int64_to_json(gen), base_codec::json_int(STATS_AGE_OMIT)]))?
+        return Ok(())
+      }
+      let json_str = match sql_db::row_val(row, "json") { Str(s) => s; _ => "" }
+      let sz = json_str.to_bytes().length()
+      bytes = bytes + sz
+      let (kind, day_k) = stats_age_classify(json_str, sz >= STATS_AGE_LARGE_BYTES)
+      let _ = ix(t.run("INSERT INTO comma_stats_age (id, generation, kind, day) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO UPDATE SET generation = excluded.generation, kind = excluded.kind, day = excluded.day", [sql_db::int64_to_json(id), sql_db::int64_to_json(gen), base_codec::json_int(kind), base_codec::json_str(day_k)]))?
+      Ok(())
+    }
+    if done_flag == 0L {
+      let last_id = match last { Some(v) => v; None => 0L }
+      let rows = match cursor {
+        None => ix(t.all("SELECT rowid AS id FROM stats_index WHERE rowid <= ?1 ORDER BY rowid LIMIT ?2", [sql_db::int64_to_json(last_id), base_codec::json_int(limit)]))?
+        Some(cur) => ix(t.all("SELECT rowid AS id FROM stats_index WHERE rowid > ?1 AND rowid <= ?2 ORDER BY rowid LIMIT ?3", [sql_db::int64_to_json(cur), sql_db::int64_to_json(last_id), base_codec::json_int(limit)]))?
+      }
+      let mut last_visited = cursor
+      for r in rows {
+        if visited > 0 && bytes >= STATS_AGE_BATCH_BYTES {
+          break
+        }
+        let id = age_json_i64(sql_db::row_val(r, "id")).unwrap_or(0L)
+        classify_and_put(id)?
+        last_visited = Some(id)
+        visited = visited + 1
+      }
+      let next_done = if visited == rows.length() && rows.length() < limit { 1 } else { 0 }
+      let cur_param = match last_visited { Some(v) => sql_db::int64_to_json(v); None => base_codec::json_null() }
+      let _ = ix(t.run("UPDATE comma_stats_age_progress SET cursor = ?1, done = ?2 WHERE id = 1", [cur_param, base_codec::json_int(next_done)]))?
+    } else {
+      let half = limit / 2
+      let stale_lim = if half > 1 { half } else { 1 }
+      let stale_rows = ix(t.all("SELECT id FROM comma_stats_age INDEXED BY comma_stats_age_day WHERE generation < ?1 ORDER BY generation, kind, day, id LIMIT ?2", [sql_db::int64_to_json(gen), base_codec::json_int(stale_lim)]))?
+      for r in stale_rows {
+        let id = age_json_i64(sql_db::row_val(r, "id")).unwrap_or(0L)
+        let _ = ix(t.run("DELETE FROM comma_stats_age WHERE id = ?1", [sql_db::int64_to_json(id)]))?
+        visited = visited + 1
+      }
+      let rem = limit - visited
+      if rem > 0 {
+        let dirty_rows = ix(t.all("SELECT a.id AS id, s.rowid AS present FROM comma_stats_age a INDEXED BY comma_stats_age_day LEFT JOIN stats_index s ON s.rowid = a.id WHERE a.generation = ?1 AND a.kind = 0 ORDER BY a.day, a.id LIMIT ?2", [sql_db::int64_to_json(gen), base_codec::json_int(rem)]))?
+        for r in dirty_rows {
+          if visited > 0 && bytes >= STATS_AGE_BATCH_BYTES {
+            break
+          }
+          let id = age_json_i64(sql_db::row_val(r, "id")).unwrap_or(0L)
+          match age_json_i64(sql_db::row_val(r, "present")) {
+            None => {
+              let _ = ix(t.run("DELETE FROM comma_stats_age WHERE id = ?1", [sql_db::int64_to_json(id)]))?
+            }
+            Some(_) => classify_and_put(id)?
+          }
+          visited = visited + 1
+        }
+      }
+    }
+    let done = stats_age_ready(t, max_dirty=Some(0))?
+    Ok((visited, done))
+  }, index_db_err)
+}
+
+// Returns `(rowid, key_hex, json)` for all candidate rows that may satisfy `day >= from_day` or fail JSON.parse.
+fn stats_age_candidates(db : sql_db::Db, from_day : String) -> Result[Array[(Int64, String, String)], String] {
+  let day = stats_age_day_key(from_day)
+  let large = ix(db.first("SELECT 1 AS x FROM comma_stats_age INDEXED BY comma_stats_age_day WHERE generation = " + AGE_GENERATION_SQL + " AND kind = 5 UNION ALL SELECT 1 AS x FROM comma_stats_age INDEXED BY comma_stats_age_day WHERE generation = " + AGE_GENERATION_SQL + " AND kind = 4 AND day < ?1 LIMIT 1", [base_codec::json_str(day)]))?
+  let omitted = match large {
+    Some(_) => true
+    None => {
+      match ix(db.first("SELECT 1 AS x FROM comma_stats_age INDEXED BY comma_stats_age_day WHERE generation = " + AGE_GENERATION_SQL + " AND kind = 2 UNION ALL SELECT 1 AS x FROM comma_stats_age INDEXED BY comma_stats_age_day WHERE generation = " + AGE_GENERATION_SQL + " AND kind = 1 AND day < ?1 LIMIT 1 OFFSET ?2", [base_codec::json_str(day), base_codec::json_int(STATS_AGE_MIN_OMITTED - 1)]))? {
+        Some(_) => true
+        None => false
+      }
+    }
+  }
+  let rows = if !omitted {
+    ix(db.all("SELECT rowid AS id, lower(hex(CAST(key AS BLOB))) AS k, json FROM stats_index WHERE removed = 0 ORDER BY rowid", []))?
+  } else {
+    ix(db.all(STATS_AGE_CANDIDATES, [base_codec::json_str(day)]))?
+  }
+  let out : Array[(Int64, String, String)] = []
+  for r in rows {
+    let id = age_json_i64(sql_db::row_val(r, "id")).unwrap_or(0L)
+    let k = match sql_db::row_val(r, "k") { Str(s) => s; _ => "" }
+    let j = match sql_db::row_val(r, "json") { Str(s) => s; _ => "" }
+    out.push((id, k, j))
+  }
+  Ok(out)
+}
+
+fn is_busy_err_msg(msg : String) -> Bool {
+  msg.contains("database is locked") || msg.contains("database table is locked") || msg.contains("SQLITE_BUSY") || msg.contains("SQLITE_LOCKED") || msg.contains("busy")
+}
+
+fn js_obj_to_string(fs : Array[(String, base_codec::Json)]) -> Result[String, String] {
+  for kv in fs {
+    if kv.0 == "toString" {
+      return Err("Cannot convert object to primitive value")
+    }
+  }
+  Ok("[object Object]")
+}
+
+fn js_array_to_string(xs : Array[base_codec::Json]) -> Result[String, String] {
+  let sb = StringBuilder::new()
+  for i in 0..<xs.length() {
+    if i > 0 { sb.write_string(",") }
+    match xs[i] {
+      Str(s) => sb.write_string(s)
+      Num(n, repr) => sb.write_string(if repr != "" { repr } else { n.to_string() })
+      Bool(true) => sb.write_string("true")
+      Bool(false) => sb.write_string("false")
+      Null => ()
+      Arr(nested) => sb.write_string(js_array_to_string(nested)?)
+      Obj(fs) => sb.write_string(js_obj_to_string(fs)?)
+    }
+  }
+  Ok(sb.to_string())
+}
+
+fn stats_row_day_ge(row : base_codec::Json, from_day : String) -> Result[Bool, String] {
+  if row is Null {
+    return Err("Cannot read properties of null (reading 'day')")
+  }
+  match base_codec::json_get(row, "day") {
+    None => Ok(false)
+    Some(Str(d)) => Ok(d >= from_day)
+    Some(Arr(xs)) => Ok(js_array_to_string(xs)? >= from_day)
+    Some(Obj(fs)) => Ok(js_obj_to_string(fs)? >= from_day)
+    Some(_) => Ok(false)
+  }
+}
+
+// Bounded preparation + fair application (`CommaStats.#applyBuild` in `station/src/comma/stats.ts`):
+// prepares `comma_stats_age` in bounded steps, tracks `PRAGMA data_version` so a steady older writer
+// cannot starve a build (`ACTIVE_REPAIR_TURNS`), retries SQLITE_BUSY/LOCKED with backoff, checks
+// `valid()` before applying, and uses `stats_age_candidates` inside the write transaction.
+fn comma_prepare_and_apply_stats(
+  idb : sql_db::Db,
+  stats : RevIndex,
+  tasks : RevIndex,
+  stats_rows : Array[(String, String, String)],
+  task_rows : Array[(String, String, String)],
+  unread : Array[String],
+  from_day : String,
+  usage : Bool,
+  valid : () -> Bool,
+  yield_step : () -> Unit,
+  sleep_retry : (Int64) -> Unit,
+) -> Result[Option[(Int, Int)], String] {
+  let read_ok = fn(row : base_codec::Json) -> Bool { !unread.contains(field(row, "station")) }
+  let mut installed = false
+  let mut retry_ms : Int64 = 25L
+  let mut version : Option[Int64] = None
+  let mut active_turns = 0
+  while valid() {
+    let apply_once = fn(use_age : Bool, dirty_limit : Option[Int]) -> Result[Option[(Int, Int)], String] {
+      idb.tx_err(fn(t : sql_db::Db) -> Result[Option[(Int, Int)], String] {
+        if !valid() {
+          return Ok(None)
+        }
+        if use_age && !stats_age_ready(t, max_dirty=dirty_limit)? {
+          return Ok(None)
+        }
+        let sc = if usage {
+          let cands : Option[Array[(String, String)]] = if use_age {
+            let raw = stats_age_candidates(t, from_day)?
+            let pairs : Array[(String, String)] = []
+            for item in raw {
+              pairs.push((item.1, item.2))
+            }
+            Some(pairs)
+          } else {
+            None
+          }
+          stats.write(
+            stats_rows,
+            fn(_row : base_codec::Json) -> Bool { false },
+            candidates=cands,
+            drop_err=Some(fn(row : base_codec::Json) -> Result[Bool, String] {
+              let ge = stats_row_day_ge(row, from_day)?
+              Ok(ge && read_ok(row))
+            }),
+          )?
+        } else {
+          stats.write(stats_rows, fn(_row : base_codec::Json) -> Bool { false }, scan=false)?
+        }
+        let tc = tasks.write(task_rows, read_ok)?
+        Ok(Some((sc, tc)))
+      }, index_db_err)
+    }
+    let step_res : Result[Option[(Int, Int)], String] = if !usage {
+      apply_once(false, Some(0))
+    } else {
+      let mut res : Result[Option[(Int, Int)], String] = Ok(None)
+      let mut prep_err : Option[String] = None
+      if !installed {
+        match install_stats_age(idb) {
+          Ok(_) => installed = true
+          Err(e) => prep_err = Some(e)
+        }
+      }
+      match prep_err {
+        Some(e) => res = Err(e)
+        None => {
+          let ready_res : Result[Bool, String] = match stats_age_ready(idb, max_dirty=Some(0)) {
+            Ok(true) => Ok(true)
+            Ok(false) => match stats_age_step(idb, limit=64) { Ok((_, d)) => Ok(d); Err(e) => Err(e) }
+            Err(e) => Err(e)
+          }
+          match ready_res {
+            Err(e) => res = Err(e)
+            Ok(ready) => {
+              let mut dirty_limit : Option[Int] = Some(0)
+              if !ready {
+                match stats_age_ready(idb, max_dirty=None) {
+                  Ok(true) => {
+                    match stats_age_data_version(idb) {
+                      Ok(cur_v) => {
+                        active_turns = match version { Some(prev) if prev != cur_v => active_turns + 1; _ => 0 }
+                        version = Some(cur_v)
+                        if active_turns >= STATS_AGE_ACTIVE_REPAIR_TURNS {
+                          dirty_limit = None
+                        }
+                      }
+                      Err(e) => { res = Err(e) }
+                    }
+                  }
+                  Ok(false) => {
+                    version = None
+                    active_turns = 0
+                  }
+                  Err(e) => { res = Err(e) }
+                }
+              }
+              if res.is_ok() && valid() && (ready || dirty_limit.is_none()) {
+                res = apply_once(true, dirty_limit)
+              }
+            }
+          }
+        }
+      }
+      res
+    }
+    match step_res {
+      Ok(Some(counts)) => return Ok(Some(counts))
+      Ok(None) => {
+        retry_ms = 25L
+        yield_step()
+      }
+      Err(e) => {
+        if !is_busy_err_msg(e) {
+          return Err(e)
+        }
+        sleep_retry(retry_ms)
+        let doubled = retry_ms * 2L
+        retry_ms = if doubled > 2000L { 2000L } else { doubled }
+      }
+    }
+  }
+  Ok(None)
+}

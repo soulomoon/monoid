@@ -19,7 +19,7 @@ pub fn session_row(
         base_codec::Json::Str(s) => s
         other => sql_db::stringify_json(other)
       }
-      Err(refused(404, "unknown session " + kstr))
+      Err(refused_coded(404, "unknown session " + kstr, "station.refused.chat.gone"))
     }
     Err(e) => Err(e)
   }
@@ -87,17 +87,48 @@ pub fn source_of(
   }
 }
 
+fn query_runtime_session_rows(
+  db : sql_db::Db,
+  key : base_codec::Json,
+) -> Result[Array[Map[String, base_codec::Json]], ReadError] {
+  match db.all(
+    "SELECT r.id, COALESCE(r.runtime, s.original_runtime, s.runtime) AS runtime, r.profile FROM sessions s CROSS JOIN runtime_sessions r ON r.session_key = s.key WHERE s.key = ?1 ORDER BY r.at, r.rowid",
+    [key],
+  ) {
+    Ok(rs) => Ok(rs)
+    Err(e) if e.message.contains("no such column") => {
+      match db.all(
+        "SELECT r.id, COALESCE(r.runtime, s.runtime) AS runtime, r.profile FROM sessions s CROSS JOIN runtime_sessions r ON r.session_key = s.key WHERE s.key = ?1 ORDER BY r.at, r.rowid",
+        [key],
+      ) {
+        Ok(rs2) => Ok(rs2)
+        Err(e2) if e2.message.contains("no such column") => {
+          match db.all(
+            "SELECT r.id, s.runtime AS runtime, s.profile AS profile FROM sessions s CROSS JOIN runtime_sessions r ON r.session_key = s.key WHERE s.key = ?1 ORDER BY r.at, r.rowid",
+            [key],
+          ) {
+            Ok(rs3) => Ok(rs3)
+            Err(e3) if e3.message.contains("no such table") && e3.message.contains("runtime_sessions") => Ok([])
+            Err(e3) => Err(ReadError::Sql(e3))
+          }
+        }
+        Err(e2) if e2.message.contains("no such table") && e2.message.contains("runtime_sessions") => Ok([])
+        Err(e2) => Err(ReadError::Sql(e2))
+      }
+    }
+    Err(e) if e.message.contains("no such table") && e.message.contains("runtime_sessions") => Ok([])
+    Err(e) => Err(ReadError::Sql(e))
+  }
+}
+
 pub fn original_source(
   db : sql_db::Db,
   key : base_codec::Json,
   id : String,
 ) -> Result[Option[locate::Source], ReadError] {
-  let rows = match db.all(
-    "SELECT r.id, COALESCE(r.runtime, s.original_runtime, s.runtime) AS runtime, r.profile FROM sessions s CROSS JOIN runtime_sessions r ON r.session_key = s.key WHERE s.key = ? ORDER BY r.at, r.rowid",
-    [key],
-  ) {
+  let rows = match query_runtime_session_rows(db, key) {
     Ok(rs) => rs
-    Err(e) => return Err(ReadError::Sql(e))
+    Err(e) => return Err(e)
   }
   let target = base_codec::json_str(id)
   for i in 0..<rows.length() {
@@ -216,6 +247,7 @@ pub fn transcript_file(
     Ok(r) => r
     Err(e) => return Err(e)
   }
+  cloud_transcripts_pending(db, key)?
   let current = match field(row, "runtime_session_id") {
     base_codec::Json::Str(s) => s
     _ => return Ok(base_codec::json_obj([("path", base_codec::json_null())]))
@@ -255,12 +287,9 @@ pub fn runtime_session_sources(
   key : base_codec::Json,
   row : Map[String, base_codec::Json],
 ) -> Result[Array[locate::Source], ReadError] {
-  let rows = match db.all(
-    "SELECT r.id, COALESCE(r.runtime, s.original_runtime, s.runtime) AS runtime, r.profile FROM sessions s CROSS JOIN runtime_sessions r ON r.session_key = s.key WHERE s.key = ? ORDER BY r.at, r.rowid",
-    [key],
-  ) {
+  let rows = match query_runtime_session_rows(db, key) {
     Ok(rs) => rs
-    Err(e) => return Err(ReadError::Sql(e))
+    Err(e) => return Err(e)
   }
   let sources : Array[locate::Source] = []
   for i in 0..<rows.length() {
@@ -302,14 +331,114 @@ pub fn runtime_session_sources(
   Ok(out)
 }
 
+pub let RUNTIME_SESSION_SOURCE_SQL : String = "SELECT s.runtime_session_id AS current_id, s.runtime AS session_runtime, s.profile AS session_profile, r.id AS source_id, COALESCE(r.runtime, s.original_runtime, s.runtime) AS source_runtime, r.profile AS source_profile, EXISTS (SELECT 1 FROM runtime_sessions x WHERE x.session_key = s.key AND x.id >= CAST(?3 AS TEXT) AND x.id < CAST(?4 AS TEXT)) AS ambiguous FROM sessions s LEFT JOIN runtime_sessions r ON r.session_key = s.key AND r.id = ?2 WHERE s.key = ?1"
+
+fn runtime_source_id_safe(id : String) -> Bool {
+  let bs = id.to_bytes()
+  for i in 0..<bs.length() {
+    let b = bs[i].to_int() & 0xFF
+    if b == 0 { return false }
+    // U+FFFD in UTF-8 is EF BF BD
+    if b == 0xEF && i + 2 < bs.length() && (bs[i + 1].to_int() & 0xFF) == 0xBF && (bs[i + 2].to_int() & 0xFF) == 0xBD {
+      return false
+    }
+  }
+  true
+}
+
+/// store.ts `runtimeSessionSource`: O(1) point lookup on `PRIMARY KEY(session_key, id)` with
+/// NUL-prefix ambiguity check in one read snapshot; falls back to `runtime_session_sources`
+/// only when ambiguous, non-safe UTF-8/NUL, or on an older schema lacking `original_runtime`/`runtime`/`profile`.
+pub fn runtime_session_source(
+  db : sql_db::Db,
+  key : base_codec::Json,
+  id : String,
+) -> Result[Option[locate::Source], ReadError] {
+  let fallback = fn(sp : sql_db::Db) -> Result[Option[locate::Source], ReadError] {
+    let srow = match sp.first("SELECT * FROM sessions WHERE key = ?1", [key]) {
+      Ok(Some(r)) => r
+      Ok(None) => return Ok(None)
+      Err(e) => return Err(ReadError::Sql(e))
+    }
+    let rows = match query_runtime_session_rows(sp, key) {
+      Ok(rs) => rs
+      Err(e) => return Err(e)
+    }
+    let sources : Array[locate::Source] = []
+    for r in rows {
+      sources.push(source_of(field(r, "id"), field(r, "runtime"), field(r, "profile")))
+    }
+    match field(srow, "runtime_session_id") {
+      base_codec::Json::Str(cur) => {
+        let mut has_cur = false
+        for s in sources { if s.id == cur { has_cur = true; break } }
+        if !has_cur {
+          sources.push(source_of(base_codec::json_str(cur), field(srow, "runtime"), field(srow, "profile")))
+        }
+      }
+      _ => ()
+    }
+    for s in sources {
+      if s.id == id { return Ok(Some(s)) }
+    }
+    Ok(None)
+  }
+  db.savepoint_swallow_err(
+    "runtime_source_read",
+    fn(sp : sql_db::Db) -> Result[Option[locate::Source], ReadError] {
+      if !runtime_source_id_safe(id) {
+        return fallback(sp)
+      }
+      let lower = id + "\u{0000}"
+      let upper = id + "\u{0001}"
+      let row = match sp.first(
+        RUNTIME_SESSION_SOURCE_SQL,
+        [key, base_codec::json_str(id), base_codec::json_str(lower), base_codec::json_str(upper)],
+      ) {
+        Ok(Some(r)) => r
+        Ok(None) => return Ok(None)
+        Err(_) => return fallback(sp)
+      }
+      let ambiguous = match field(row, "ambiguous") {
+        base_codec::Json::Num(n, _) => n != 0.0
+        _ => false
+      }
+      if ambiguous {
+        return fallback(sp)
+      }
+      match field(row, "current_id") {
+        base_codec::Json::Null => ()
+        base_codec::Json::Str(cid) if runtime_source_id_safe(cid) => ()
+        _ => return fallback(sp)
+      }
+      match field(row, "source_id") {
+        base_codec::Json::Str(sid) => {
+          if sid != id { return fallback(sp) }
+          Ok(Some(source_of(base_codec::json_str(sid), field(row, "source_runtime"), field(row, "source_profile"))))
+        }
+        base_codec::Json::Null => {
+          match field(row, "current_id") {
+            base_codec::Json::Str(cid) if cid == id => {
+              Ok(Some(source_of(base_codec::json_str(id), field(row, "session_runtime"), field(row, "session_profile"))))
+            }
+            _ => Ok(None)
+          }
+        }
+        _ => fallback(sp)
+      }
+    },
+    fn(e : sql_db::SqlError) -> ReadError { ReadError::Sql(e) },
+  )
+}
+
 /// sessions.ts `transcriptsOf` for an already-loaded session row.
-pub fn transcripts_of_row(
+pub fn transcripts_of_row_with_current(
   db : sql_db::Db,
   state : ReaderState,
   data : String,
   key : base_codec::Json,
   row : Map[String, base_codec::Json],
-) -> Result[Option[(String, Array[(String, String)])], ReadError] {
+) -> Result[Option[(String, Array[(String, String)], Bool)], ReadError] {
   let runtime = match field(row, "runtime") {
     base_codec::Json::Str(r) => {
       if !locate::runtime_kind(r) {
@@ -335,8 +464,36 @@ pub fn transcripts_of_row(
     _ => [workspace]
   }
   let profs = profiles(state.client, data, state.sep)
-  let (paths, _) = state.finder.sources(data, profs, sources, places, anywhere=true)
-  Ok(Some((runtime, paths)))
+  let (paths, current) = state.finder.sources(data, profs, sources, places, anywhere=true)
+  Ok(Some((runtime, paths, current)))
+}
+
+pub fn transcripts_of_row(
+  db : sql_db::Db,
+  state : ReaderState,
+  data : String,
+  key : base_codec::Json,
+  row : Map[String, base_codec::Json],
+) -> Result[Option[(String, Array[(String, String)])], ReadError] {
+  match transcripts_of_row_with_current(db, state, data, key, row) {
+    Ok(Some((runtime, paths, _))) => Ok(Some((runtime, paths)))
+    Ok(None) => Ok(None)
+    Err(e) => Err(e)
+  }
+}
+
+/// sessions.ts `transcriptsOf` with `current` flag (whether the latest source transcript exists on disk).
+pub fn transcripts_of_with_current(
+  db : sql_db::Db,
+  state : ReaderState,
+  data : String,
+  key : base_codec::Json,
+) -> Result[Option[(String, Array[(String, String)], Bool)], ReadError] {
+  let row = match session_row(db, key) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  transcripts_of_row_with_current(db, state, data, key, row)
 }
 
 /// sessions.ts `transcriptsOf`: a session's transcripts, those of the runtime sessions it ran in before first;

@@ -4,11 +4,52 @@
 # logs, timed-out temp directories (including /tmp/sft-*), old Xcode/Homebrew caches, and Shutdown iOS Simulator
 # wallpaper caches. Shared versioned toolchains/checkouts/Hermes frameworks are not deleted from job-start upkeep so
 # concurrent runners sharing HOME can never lose a read-only dependency mid-job.
-# setup-mac runs it once an hour, or at each job start below 25 GiB free.
+# setup-mac runs it once an hour, or at most every 10 minutes below 25 GiB free.
 # Mini1 ran out of space in a burst of merges (ENOSPC, 44253499545 and 44252522547, 2026-11-18).
 #   upkeep.sh [checkout]      (default: the current directory; its scripts/native.ts trims the native cache)
 set -u
 checkout=${1:-.}
+
+# Single-flight non-blocking kernel file lock (`lockf` on Darwin, `flock` on Linux):
+# concurrent Mini1 runners starting on the same push skip immediately rather than running
+# duplicate prunes and `du -sm` scans simultaneously. The kernel releases the lock automatically
+# if the holder exits or is SIGKILLed, and never steals a live holder's lock regardless of age.
+upkeep_dir="$HOME/stillfail-ci"
+mkdir -p "$upkeep_dir" 2>/dev/null || true
+if [ "${UPKEEP_LOCKED:-0}" != 1 ]; then
+  upkeep_lock="${UPKEEP_LOCK_FILE:-$upkeep_dir/.upkeep.lock}"
+  mkdir -p "$(dirname "$upkeep_lock")" 2>/dev/null || true
+  if command -v lockf >/dev/null 2>&1; then
+    UPKEEP_LOCKED=1 lockf -s -k -t 0 "$upkeep_lock" sh "$0" "$@"
+    rc=$?
+  elif command -v flock >/dev/null 2>&1; then
+    UPKEEP_LOCKED=1 flock -n -E 75 "$upkeep_lock" sh "$0" "$@"
+    rc=$?
+  else
+    UPKEEP_LOCKED=1 sh "$0" "$@"
+    rc=$?
+  fi
+  if [ "$rc" -eq 75 ]; then
+    echo "upkeep: skipped (already running)"
+    exit 0
+  fi
+  exit "$rc"
+fi
+
+# Re-check the 10m (below 25 GiB) / 60m cadence inside the lock before touching the stamp so
+# two starters that both saw an expired stamp outside the lock never run duplicate prunes back-to-back.
+upkeep_stamp="${UPKEEP_STAMP:-$upkeep_dir/.upkeep}"
+if [ "${UPKEEP_FORCE:-0}" != 1 ]; then
+  pre_free_kb=${UPKEEP_FREE_KB:-$(df -Pk / | awk 'NR==2 {print $4}')}
+  cadence_min=60
+  [ "${pre_free_kb:-0}" -lt 26214400 ] && cadence_min=10
+  if [ -n "$(find "$upkeep_stamp" -mmin "-$cadence_min" 2>/dev/null)" ]; then
+    echo "upkeep: skipped (ran within ${cadence_min}m)"
+    exit 0
+  fi
+fi
+touch "$upkeep_stamp" 2>/dev/null || true
+
 echo "disk before upkeep: $(df -h / | awk 'NR==2 {print $4 " free of " $2}')"
 
 # Old Cargo targets (target-*, check-*, linux-*): no job reads them now.
@@ -29,21 +70,32 @@ find "$HOME/Library/Caches/stillfail-native" -mindepth 2 -maxdepth 2 -type d -na
 if [ -f "$checkout/scripts/native.ts" ]; then
   node="$(sh "$checkout/scripts/node-here.sh" 2>/dev/null)/node"
   if [ -x "$node" ]; then
-    STILLFAIL_NATIVE_CACHE_MAX_BYTES=${STILLFAIL_NATIVE_CACHE_MAX_BYTES:-5368709120} "$node" "$checkout/scripts/native.ts" trim || true
+    STILLFAIL_NATIVE_CACHE_MAX_BYTES=${STILLFAIL_NATIVE_CACHE_MAX_BYTES:-2147483648} "$node" "$checkout/scripts/native.ts" trim || true
   fi
 fi
 
-# Pion CAS (~/.cache/pion/cas): delegate exclusively to pionc's own lock- and pin-aware `cache prune`
-# (never delete files directly under cas/, which breaks index.tsv.lock flock coordination and live pins).
-pion_cas="$HOME/.cache/pion/cas"
-if [ -d "$pion_cas" ]; then
+# Pion cache (~/.cache/pion/{cas,git}): delegate exclusively to pionc's own lock- and pin-aware `cache prune`
+# with PION_CACHE_DIR unset so pionc prunes BOTH cas/ (incl. ssa_tmp) and the sibling git/ (incl. git/trash)
+# under their `.gc.lock` protocol; never directly unlink files under cas/ or git/.
+if [ -d "$HOME/.cache/pion" ]; then
   pionc_bin=""
   if [ -n "${UPKEEP_PIONC:-}" ] && [ -x "${UPKEEP_PIONC}" ]; then
     pionc_bin="$UPKEEP_PIONC"
   else
-    for pin_file in "$checkout/pion/station/TOOLCHAIN" "$checkout/pion/app/TOOLCHAIN"; do
-      [ -f "$pin_file" ] || continue
-      pin=$(tr -d ' \t\r\n' < "$pin_file" 2>/dev/null || true)
+    host_lock="$checkout/pion/station-host/pion.lock"
+    host_pin=""
+    if [ -f "$host_lock" ]; then
+      host_pin=$(awk '
+        /^\[\[package\]\]$/ { in_net = 0; next }
+        /^name = "net"$/ { in_net = 1; next }
+        in_net && /^rev = "[^"]*"$/ { r = substr($0, 8); sub(/"$/, "", r); print r; exit }
+      ' "$host_lock" 2>/dev/null || true)
+    fi
+    station_pin=""
+    [ -f "$checkout/pion/station/TOOLCHAIN" ] && station_pin=$(tr -d ' \t\r\n' < "$checkout/pion/station/TOOLCHAIN" 2>/dev/null || true)
+    app_pin=""
+    [ -f "$checkout/pion/app/TOOLCHAIN" ] && app_pin=$(tr -d ' \t\r\n' < "$checkout/pion/app/TOOLCHAIN" 2>/dev/null || true)
+    for pin in "$host_pin" "$station_pin" "$app_pin"; do
       [ -n "$pin" ] || continue
       for tc_root in "$HOME/.cache/pion-station-toolchain" "$HOME/.cache/pion-ui-toolchain-mac" "$HOME/.cache/pion-ui-toolchain"; do
         if [ -x "$tc_root/$pin/bin/pionc" ]; then
@@ -59,7 +111,10 @@ if [ -d "$pion_cas" ]; then
     fi
   fi
   if [ -n "$pionc_bin" ] && [ -x "$pionc_bin" ]; then
-    PION_CACHE_DIR="$pion_cas" PION_CACHE_MAX_MB="${UPKEEP_PION_CACHE_MAX_MB:-2048}" "$pionc_bin" cache prune >/dev/null 2>&1 || true
+    env -u PION_CACHE_DIR \
+      PION_CACHE_MAX_MB="${UPKEEP_PION_CACHE_MAX_MB:-1280}" \
+      PION_GIT_CACHE_MAX_MB="${UPKEEP_PION_GIT_CACHE_MAX_MB:-512}" \
+      "$pionc_bin" cache prune >/dev/null 2>&1 || true
   fi
 fi
 
@@ -142,8 +197,10 @@ if [ "${UPKEEP_SKIP_SIMCTL:-0}" != 1 ] && mkdir "$lock" 2>/dev/null; then
 fi
 
 echo "disk after upkeep: $(df -h / | awk 'NR==2 {print $4 " free of " $2}')"
-free_kb=$(df -Pk / | awk 'NR==2 {print $4}')
-if [ "${free_kb:-0}" -lt 26214400 ]; then
+free_kb=${UPKEEP_FREE_KB:-$(df -Pk / | awk 'NR==2 {print $4}')}
+diag_stamp="${UPKEEP_DIAG_STAMP:-$upkeep_dir/.upkeep-diag}"
+if [ "${UPKEEP_FORCE_DIAG:-0}" = 1 ] || { [ "${free_kb:-0}" -lt 26214400 ] && [ -z "$(find "$diag_stamp" -mmin -30 2>/dev/null)" ]; }; then
+  touch "$diag_stamp" 2>/dev/null || true
   summary=""
   for d in \
     "$HOME/stillfail-ci" \
@@ -162,5 +219,21 @@ if [ "${free_kb:-0}" -lt 26214400 ]; then
     mb=$(du -sm "$d" 2>/dev/null | awk '{print $1}')
     [ -n "$mb" ] && summary="${summary} ${d#"$HOME"/}=${mb}MB"
   done
-  [ -n "$summary" ] && echo "upkeep low-disk breakdown:${summary}"
+  if [ -n "$summary" ]; then echo "upkeep low-disk breakdown:${summary}"; fi
+  sub_summary=""
+  for d in "$HOME/stillfail-ci"/* "$HOME/.cache/pion"/*; do
+    [ -d "$d" ] || continue
+    mb=$(du -sm "$d" 2>/dev/null | awk '{print $1}')
+    [ -n "$mb" ] && [ "$mb" -ge 100 ] && sub_summary="${sub_summary} ${d#"$HOME"/}=${mb}MB"
+  done
+  if [ -n "$sub_summary" ]; then echo "upkeep low-disk subdirs:${sub_summary}"; fi
+  sccache_bin="${UPKEEP_SCCACHE:-/opt/homebrew/bin/sccache}"
+  sccache_running="${UPKEEP_SCCACHE_RUNNING:-}"
+  if [ -z "$sccache_running" ]; then
+    if pgrep -x sccache >/dev/null 2>&1; then sccache_running=1; else sccache_running=0; fi
+  fi
+  if [ -x "$sccache_bin" ] && [ "$sccache_running" = 1 ]; then
+    sc_max=$(SCCACHE_DIR="$upkeep_dir/sccache" "$sccache_bin" --show-stats 2>/dev/null | awk '/Max cache size/ {print $4, $5; exit}' || true)
+    [ -n "$sc_max" ] && echo "upkeep low-disk sccache: max=${sc_max}"
+  fi
 fi

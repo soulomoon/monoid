@@ -1,0 +1,206 @@
+import "base_codec"
+import "lock"
+import "mesh"
+import "sync"
+
+fn b6b2b_runtime_frame(id : Int) -> base_codec::Json {
+  let prefix = "{\"id\":" + id.to_string() + ","
+  for line in emitted_text().split("\n") {
+    if line.starts_with(prefix) {
+      match base_codec::json_parse(line) {
+        base_codec::JsonParseResult::Ok(j) => return j
+        _ => panic("invalid wire frame: " + line)
+      }
+    }
+  }
+  panic("no wire frame " + id.to_string())
+}
+
+fn b6b2b_runtime_switch(h : Harness, sess : RuntimeSession, id : Int, sub : String) -> Unit {
+  send(h, sess, "{\"id\":" + id.to_string() + ",\"call\":\"account.switch\",\"params\":{\"account\":\"" + sub + "\"}}")
+  reply_storage(h, sync::host_pending_purges_key_for_sub(sub), None)
+  reply_storage(h, sync::HOST_PENDING_PURGES_KEY, None)
+  reply_storage(h, sync::person_lock_storage_key(sub), None)
+  pr_must(base_codec::json_get(b6b2b_runtime_frame(id), "ok").is_some(), "the public switch completed")
+}
+
+fn b6b2b_runtime_browse(h : Harness, sess : RuntimeSession, id : Int, ws : String) -> base_codec::Json {
+  send(h, sess, "{\"id\":" + id.to_string() + ",\"call\":\"vault.browseCandidates\",\"params\":{\"workspace\":\"" + ws + "\"}}")
+  b6b2b_runtime_frame(id)
+}
+
+// The mounted part of lock-admits.test.ts:892 and :1325, and vault-cross-workspace.test.ts:574.
+test "b6b2b runtime: account switch drops an in-flight pairing credential and isolates vault browse" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  let accounts = [so_stored("u-a", "ref-a"), so_stored("u-b", "ref-b")]
+  let sessions : Map[String, String] = Map::new()
+  sessions.set("u-a", "s-a")
+  sessions.set("u-b", "s-b")
+  set_accounts_file(base_codec::json_stringify(sync::serialize_stored_accounts(accounts, sessions=Some(sessions))))
+  sync_mem_accounts_from_list(sess, accounts, sessions)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [])
+  let other = seed_of_hex(OTHER_SEED)
+  let genesis = lr_genesis(IT_WS1, other, sync::ed25519_key_id(other))
+  let root = match lock::entry_hash(genesis, sync::native_lock_crypto()) {
+    Ok(root) => root
+    Err(e) => panic(e)
+  }
+  match sess.core.apply_lock_chain([genesis], root, workspace=IT_WS1) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let mine = seed_of_hex("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40")
+  let my_id = base_codec::hex_encode(mesh::ed25519_sign(mine, Bytes::new(0)).0)
+  let _ = sess.core.set_device_identity(my_id, Some(sync::ed25519_key_id(mine)))
+  send(h, sess, "{\"id\":811,\"call\":\"lock.pair\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  pr_must(base_codec::json_get(b6b2b_runtime_frame(811), "ok").is_some(), "the active account starts pairing")
+  pr_answer_store_and_binds(h)
+  let old_credential_path = IT_ORIGIN + "/v1/workspaces/" + IT_WS1 + "/credential"
+  let old = match h.take_fetch(old_credential_path) {
+    Some(c) => c
+    None => panic("the old pairing did not request a credential")
+  }
+  pr_must(base_codec::json_get(b6b2b_runtime_browse(h, sess, 812, IT_WS1), "ok").is_some(), "the account can browse its own workspace")
+  b6b2b_runtime_switch(h, sess, 813, "u-b")
+  h.reply(old, 200, "{\"credential\":\"a.b.c\",\"issued_at\":1,\"expires_at\":4102444800,\"relay_url\":\"https://r1.example\"}")
+  h.rt.advance(sync::PAIR_REDIAL_MS + 1)
+  let _ = h.rt.run_ready()
+  pr_must(pr_connect_relays(h, RFC_PUB).length() == 0 && h.fetches_of(old_credential_path) == 0, "the old credential triggers neither a dial nor a retry after the switch")
+  read_me(h, sess)
+  match h.take_fetch(IT_ORIGIN + "/v1/me") {
+    Some(c) => h.reply(c, 200, me_json("u-b", [IT_WS2]))
+    None => panic("the new account did not request its workspaces")
+  }
+  answer_workspace(h, IT_WS2, [])
+  let hidden = b6b2b_runtime_browse(h, sess, 814, IT_WS1)
+  pr_must(base_codec::json_get(hidden, "error").is_some() && base_codec::json_get(hidden, "ok").is_none(), "another signed-in account's workspace cannot be browsed")
+  pr_must(base_codec::json_get(b6b2b_runtime_browse(h, sess, 815, IT_WS2), "ok").is_some(), "vault browse follows the new active account")
+
+  send(h, sess, "{\"id\":816,\"call\":\"lock.pairCode\",\"params\":{\"workspace\":\"" + IT_WS2 + "\",\"code\":\"123456\"}}")
+  pr_must(base_codec::json_get(b6b2b_runtime_frame(816), "error").is_some(), "no try from A is present under B")
+}
+
+// lock-admits.test.ts:1242. One runtime mounts the accounts in turn and uses its actual shared DeviceIdentity.
+test "b6b2b runtime: two sequential account mounts use one personal signing key for distinct locks" {
+  let h = Harness::new()
+  let sess = rp_session_none(h)
+  let identity = match sess.identity { Some(value) => value; None => panic("no DeviceIdentity") }
+  let keep = match identity.personal_keep { Some(value) => value; None => panic("no personal key store") }
+  // The native test host acknowledges secure.set. Supply its read fixture from the bytes it accepted.
+  identity.set_personal_keep(PersonalKeep::{
+    get_sealed: keep.get_sealed,
+    set_sealed: fn(key, bytes, k) -> Unit {
+      (keep.set_sealed)(key, bytes, fn(out) -> Unit {
+        if out is Ok(_) {
+          keep_sealed(key, bytes)
+        }
+        k(out)
+      })
+    },
+    get_plain: keep.get_plain,
+    set_plain: keep.set_plain,
+    delete_plain: keep.delete_plain,
+    ask: keep.ask,
+    get_sealed_many: keep.get_sealed_many,
+    delete_sealed: keep.delete_sealed,
+  })
+  let accounts = [so_stored("u-a", "ref-a"), so_stored("u-b", "ref-b")]
+  let sessions : Map[String, String] = Map::new()
+  sessions.set("u-a", "s-a")
+  sessions.set("u-b", "s-b")
+  set_accounts_file(base_codec::json_stringify(sync::serialize_stored_accounts(accounts, sessions=Some(sessions))))
+  sync_mem_accounts_from_list(sess, accounts, sessions)
+  let url = IT_ORIGIN + "/v1/me/personal-lock"
+  let signed : Array[String] = []
+  let roots : Array[String] = []
+  for sub in ["u-a", "u-b"] {
+    let first = sub == "u-a"
+    let id = if first { 821 } else { 823 }
+    if !first {
+      b6b2b_runtime_switch(h, sess, 822, sub)
+      read_me(h, sess)
+      match h.take_fetch(IT_ORIGIN + "/v1/me") {
+        Some(c) => h.reply(c, 200, me_json(sub, [IT_WS2]))
+        None => panic("the second account did not read its workspaces")
+      }
+      answer_workspace(h, IT_WS2, [])
+      while true {
+        match rcc_take(h, "GET", url) {
+          Some(c) => h.reply(c, 200, "{\"entries\":[]}")
+          None => break
+        }
+      }
+      pr_must(sess.core.person_lock_root() == "", "the second account starts without the first lock")
+    }
+    send(h, sess, "{\"id\":" + id.to_string() + ",\"call\":\"adb.personalOpen\",\"params\":{\"sub\":\"" + sub + "\"}}")
+    rp_kept_read(h, sess, sub)
+    rp_settle(h, sess)
+    let mut read = rcc_take(h, "GET", url)
+    if read.is_none() {
+      h.rt.advance(sync::LOCK_ASKED_MS + 1)
+      rp_settle(h, sess)
+      read = rcc_take(h, "GET", url)
+    }
+    let read = match read { Some(c) => c; None => panic("personal lock not read for " + sub) }
+    h.reply(read, 200, "{\"entries\":[]}")
+    rp_settle(h, sess)
+    while true {
+      match rcc_take(h, "GET", url) {
+        Some(c) => {
+          h.reply(c, 200, "{\"entries\":[]}")
+          rp_settle(h, sess)
+        }
+        None => break
+      }
+    }
+    pr_must(h.answer_storage("storage.set", PERSONAL_KEY_ID) == first, "the same device key is made only for the first account")
+    rp_settle(h, sess)
+    let hex = base_codec::hex_encode(sub.to_bytes())
+    let pending = "personal-lock-genesis-" + hex
+    for _ in 0..<10 {
+      if h.storage_set_text(pending).is_some() {
+        break
+      }
+      match rcc_take(h, "GET", url) {
+        Some(c) => h.reply(c, 200, "{\"entries\":[]}")
+        None => ()
+      }
+      h.rt.advance(100)
+      rp_settle(h, sess)
+    }
+    pr_must(rcc_take(h, "POST", url).is_none(), sub + ": the new genesis is durable before CAS")
+    pr_must(h.answer_storage("storage.set", pending), sub + ": the new genesis is written: " + emitted_text())
+    let post = match rcc_take(h, "POST", url) { Some(c) => c; None => panic("no CAS for " + sub) }
+    let body = match base_codec::json_parse(bytes_to_str(post.bytes.unwrap_or(Bytes::new(0)))) {
+      base_codec::JsonParseResult::Ok(obj) => obj
+      _ => panic("the CAS body is not JSON")
+    }
+    let genesis = match base_codec::json_get(body, "entries") {
+      Some(base_codec::Json::Arr(entries)) if entries.length() == 1 => entries[0]
+      _ => panic("the CAS must contain a single genesis")
+    }
+    let contents = base_codec::json_get(genesis, "body").unwrap_or(base_codec::json_null())
+    let device = base_codec::json_get(contents, "device").unwrap_or(base_codec::json_null())
+    let tag = match base_codec::json_get(genesis, "ws") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+    let author = match base_codec::json_get(contents, "sub") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+    pr_must(tag == "person:" + sub && author == sub, "each genesis is scoped to its account")
+    match base_codec::json_get(device, "key") {
+      Some(base_codec::Json::Str(key)) => signed.push(key)
+      _ => panic("no device key in genesis")
+    }
+    h.reply(post, 200, "{}")
+    h.rt.advance(sync::LOCK_ASKED_MS + 1)
+    rp_settle(h, sess)
+    pr_must(h.answer_storage("storage.set", sync::person_lock_storage_key(sub)), "the mounted account's lock is written")
+    let _ = h.answer_storage("storage.delete", pending)
+    let _ = drain_and_emit(sess)
+    pr_must(base_codec::json_get(b6b2b_runtime_frame(id), "ok").is_some() && sess.core.personal_standing() == "member", "each mounted account finishes on its own lock")
+    roots.push(sess.core.person_lock_root())
+  }
+  pr_must(roots[0] != "" && roots[1] != "" && roots[0] != roots[1], "the account roots are distinct")
+  pr_must(signed[0] == signed[1], "both account locks carry this device's one signing key")
+  keep_sealed("b6b2b-none", Bytes::new(0))
+}

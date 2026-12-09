@@ -1,0 +1,190 @@
+// Slack native `agent_session_stopped` (`kind == "slack-stop"`) handler in `host_sessions`,
+// with SQLite `slack_stops` cross-turn deduplication and explicit ACK signaling.
+
+import "base_codec"
+import "host_connects"
+import "sql_db"
+
+fn slack_stop_parse_ts(s : String) -> Double {
+  match base_codec::json_parse(s.trim()) {
+    Ok(Num(n, _)) => n
+    _ => 0.0
+  }
+}
+
+fn slack_stop_send_ack(ack : Option[Channel[Bool]], ok : Bool) -> Unit {
+  match ack {
+    Some(ch) => { let _ = ch.send(ok) }
+    None => ()
+  }
+}
+
+/// Settles `ack` synchronously only when forwarding did not enqueue (`ForwardFailed`);
+/// when `Handled` (queued in `connect_pool`/`waits`), defers ACK to `on_done` after peer RPC completes.
+fn slack_stop_settle_forward_route(route : ConnectInboundRoute, ack : Option[Channel[Bool]]) -> Unit {
+  match route {
+    ForwardFailed => slack_stop_send_ack(ack, false)
+    Handled | Local => ()
+  }
+}
+
+/// Evaluates a `connect.event` peer RPC response for `PeerConnectForward::run` `on_done`.
+fn peer_connect_forward_ok(ans : Result[base_codec::Json, String]) -> Bool {
+  match ans {
+    Ok(j) => {
+      let ok = match prop(j, "ok") { Bool(false) => false; _ => true }
+      let delivered = match prop(j, "delivered") { Bool(false) => false; _ => true }
+      ok && delivered
+    }
+    Err(_) => false
+  }
+}
+
+/// Applies a Slack `agent_session_stopped` event against matching local sessions in `db` / `owner`,
+/// enforcing cross-turn deduplication via `slack_stops` and returning `true` only when every targeted
+/// stop and dedup write succeeded (returning `false` suppresses the Slack ACK so Slack retries).
+fn apply_slack_stop_coords(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  connect_id : String,
+  surface : String,
+  channel : String,
+  thread_ts : String,
+  message_ts : String,
+  workspace : String,
+  home_ws : String,
+  stop_fn : (String) -> Bool,
+  local_at_override : Option[Int64] = None,
+) -> Bool {
+  let at = slack_stop_parse_ts(message_ts)
+  if at <= 0.0 { return true }
+  let scoped_surf = surface + "@" + (if workspace != "" { workspace } else { connect_id })
+  let matched : Array[(Int64, String)] = []
+  match db.all(
+    "SELECT DISTINCT t.id AS tid, m.session FROM thread_sessions m JOIN threads t ON t.id=m.thread JOIN sessions s ON s.key=m.session WHERE (t.surface=?1 OR t.surface=?2) AND t.channel=?3 AND t.thread_ts=?4 AND m.connect=?5 AND m.left_at IS NULL AND (?6='' OR COALESCE(s.ws,?7)=?6)",
+    [
+      base_codec::json_str(surface),
+      base_codec::json_str(scoped_surf),
+      base_codec::json_str(channel),
+      base_codec::json_str(thread_ts),
+      base_codec::json_str(connect_id),
+      base_codec::json_str(workspace),
+      base_codec::json_str(home_ws),
+    ],
+  ) {
+    Ok(rows) => {
+      for r in rows {
+        let tid_v = match sql_db::row_val(r, "tid") { Num(d, _) => d.to_int64(); _ => 0L }
+        let sk = text_column(r, "session")
+        if tid_v > 0L && sk != "" { matched.push((tid_v, sk)) }
+      }
+    }
+    Err(_) => return false
+  }
+  let mut all_ok = true
+  for pair in matched {
+    let (tid_v, sk) = pair
+    // Check prior recorded stop in `slack_stops` for cross-turn deduplication.
+    let prev : Option[(Double, String)] = match db.first(
+      "SELECT event_ts, turn_id FROM slack_stops WHERE session=?1 AND connect=?2 AND channel=?3 AND thread_ts=?4",
+      [base_codec::json_str(sk), base_codec::json_str(connect_id), base_codec::json_str(channel), base_codec::json_str(thread_ts)],
+    ) {
+      Ok(Some(r)) => Some((slack_stop_parse_ts(text_column(r, "event_ts")), text_column(r, "turn_id")))
+      Ok(None) => None
+      Err(_) => { all_ok = false; continue }
+    }
+    match prev {
+      Some((pts, _)) if pts > at => continue
+      Some((pts, prev_turn)) if pts == at => {
+        match owner.active.get(sk) {
+          Some(run) if run.thread_id == tid_v && prev_turn != "" && run.turn == prev_turn => {
+            // Only retry if the turn is NOT already stopping; a duplicate delivery while exiting
+            // must confirm without escalating `stop_session` to a second-stop warm-runner kill.
+            let already_stopping = match owner.stopping.get(sk) { Some(t) => t == run.turn; None => false }
+            if !already_stopping {
+              if !stop_fn(sk) { all_ok = false }
+            }
+          }
+          _ => ()
+        }
+        continue
+      }
+      _ => ()
+    }
+    let target_turn : Option[String] = match owner.active.get(sk) {
+      Some(run) if run.thread_id == tid_v => {
+        let first_ts = slack_stop_parse_ts(run.trigger_ts)
+        let local_at_opt = match local_at_override {
+          Some(ms) => Some(ms)
+          None => host_connects::slack_stop_local_at_ms(connect_id, message_ts)
+        }
+        let turn_started_ms : Int64 = match db.first("SELECT started_at FROM turns WHERE id=?1", [base_codec::json_str(run.turn)]) {
+          Ok(Some(r)) => match sql_db::row_val(r, "started_at") { Num(v, _) => v.to_int64(); _ => 0L }
+          _ => 0L
+        }
+        let ts_ok = first_ts <= 0.0 || at >= first_ts
+        let matches = ts_ok && match local_at_opt {
+          Some(local_ms) if turn_started_ms > 0L => local_ms >= turn_started_ms
+          _ => true
+        }
+        if matches { Some(run.turn) } else { None }
+      }
+      _ => None
+    }
+    match target_turn {
+      Some(turn_id) => {
+        // Persist stop record before/with interrupt; if interrupt fails, leave unacked so retry hits same turn_id.
+        let rec = db.run(
+          "INSERT INTO slack_stops (session, connect, channel, thread_ts, event_ts, turn_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (session, connect, channel, thread_ts) DO UPDATE SET event_ts=excluded.event_ts, turn_id=excluded.turn_id",
+          [base_codec::json_str(sk), base_codec::json_str(connect_id), base_codec::json_str(channel), base_codec::json_str(thread_ts), base_codec::json_str(message_ts), base_codec::json_str(turn_id)],
+        )
+        if rec.is_err() {
+          all_ok = false
+        } else if !stop_fn(sk) {
+          all_ok = false
+        }
+      }
+      None => {
+        let rec = db.run(
+          "INSERT INTO slack_stops (session, connect, channel, thread_ts, event_ts, turn_id) VALUES (?1, ?2, ?3, ?4, ?5, NULL) ON CONFLICT (session, connect, channel, thread_ts) DO UPDATE SET event_ts=excluded.event_ts, turn_id=NULL",
+          [base_codec::json_str(sk), base_codec::json_str(connect_id), base_codec::json_str(channel), base_codec::json_str(thread_ts), base_codec::json_str(message_ts)],
+        )
+        if rec.is_err() { all_ok = false }
+      }
+    }
+  }
+  all_ok
+}
+
+fn apply_slack_stop_in_db(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  ev : host_connects::ConnectInboundEvent,
+  home_ws : String,
+  stop_fn : (String) -> Bool,
+) -> Bool {
+  let lat = if ev.text.trim() != "" { base_codec::parse_int64_str(ev.text.trim()) } else { None }
+  apply_slack_stop_coords(db, owner, ev.connect_id, ev.surface, ev.channel, ev.thread_ts, ev.message_ts, ev.workspace, home_ws, stop_fn, local_at_override=lat)
+}
+
+/// Peer `connect.event` (`type == "stop"`) handler for Slack surfaces on the receiving station:
+/// reuses `slack_stops` deduplication and propagates stop/DB failure as `Err` so the sender withholds Slack ACK.
+fn handle_remote_slack_stop_reply(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  local : String,
+  surface : String,
+  channel : String,
+  thread_ts : String,
+  message_ts : String,
+  workspace : String,
+  home_ws : String,
+  stop_fn : (String) -> Bool,
+  local_at_override : Option[Int64] = None,
+) -> Result[base_codec::Json, String] {
+  if apply_slack_stop_coords(db, owner, local, surface, channel, thread_ts, message_ts, workspace, home_ws, stop_fn, local_at_override=local_at_override) {
+    Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+  } else {
+    Err("slack stop failed")
+  }
+}

@@ -1,0 +1,87 @@
+import "base_codec"
+import "crypto"
+import "form"
+import "host_runtime"
+import "sql_db"
+import "station_vault"
+
+test "an old vault database accepts its first browser grant request after upgrade" {
+  let db = match sql_db::Db::create(":memory:") { Ok(db) => db; Err(e) => panic(e.message) }
+  debug_assert(db.exec(schema()).is_ok(),"create the prior vault layout")
+  debug_assert(db.exec("DROP TABLE vault_renewals; DROP TABLE vault_audit;").is_ok(),"the old database lacks both browser tables")
+  debug_assert(ensure_vault_use_index_schema(db).is_ok(),"install the missing tables")
+  let listing = match base_codec::json_parse("{\"kind\":\"browser\",\"modes\":[\"browser\"],\"hosts\":[\"signin.example.test\"]}") {
+    Ok(listing) => listing
+    Err(e) => panic(e)
+  }
+  let item = Item::{listing,filename:"",username:"",owner:"",value:"",lasts:"",secret:base_codec::json_null()}
+  let request = UseRequest::{id:"first",item:"item",mode:"browser",hosts:[],reason:"test",command:"",timeout:("idle",3600)}
+  let saved = db.tx_err(fn(tx : sql_db::Db) -> Result[Unit,GrantError] {
+    insert_request(tx,"w1","s1","v1",item,request,"public-box",100L)
+  },storage)
+  debug_assert(saved.is_ok(),"the first encrypted browser request has a working renewal lookup")
+  debug_assert(db.first("SELECT 1 FROM vault_requests WHERE ws='w1' AND id='first'",[]) is Ok(Some(_)),"the request was kept")
+  db.close()
+}
+
+test "sealed browser renewal is readable by the vault member and consumed only with the matching state" {
+  let suffix = match entropy(6) { Ok(bytes) => base_codec::hex_encode(bytes); Err(e) => panic(e) }
+  let path = "/tmp/stillfail-browser-renewal-"+suffix+".db"
+  let db = match sql_db::Db::create(path) { Ok(db) => db; Err(e) => panic(e.message) }
+  debug_assert(db.exec(schema()).is_ok(),"open requested vault tables")
+  debug_assert(db.exec("CREATE TABLE sessions(key TEXT PRIMARY KEY,ws TEXT,token TEXT,created_by TEXT,archived_at INTEGER);").is_ok(),"create test chats")
+  debug_assert(db.exec("CREATE TABLE vault_boxes(ws TEXT,device TEXT,body TEXT);").is_ok(),"create box certs")
+  let station = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let owner = test_seed32(61)
+  let (st,_,device,signer) = test_make_signed_genesis("w1","sub_alice","alice@example.com",station,owner)
+  let private = test_seed32(75)
+  let public = match crypto::x25519_public_key(private) { Ok(key) => "x25519:"+crypto::bytes_to_hex(key); Err(e) => panic(e) }
+  let cert = test_sign_vault_record(form::Json::Obj([
+    ("v",form::Json::Num(1.0)),("ws",form::Json::Str("w1")),("device",form::Json::Str(device)),
+    ("box",form::Json::Str(public)),("at",form::Json::Num(100.0)),
+  ]),station_vault::TAG_BOX,owner)
+  debug_assert(db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w1',?,?)",[text(device),text(base_codec::json_stringify(cert))]).is_ok(),"keep the signed box cert")
+  debug_assert(db.exec("INSERT INTO sessions VALUES('s1','w1','tok1','alice@example.com',NULL);").is_ok(),"add the original chat")
+  debug_assert(db.exec("INSERT INTO vaults VALUES('w1','v1',1,'{\"members\":[\"sub_alice\"]}');").is_ok(),"add the vault")
+  debug_assert(db.exec("INSERT INTO vault_items VALUES('w1','v1','i1',1,'{\"listing\":{\"kind\":\"browser\",\"modes\":[\"browser\"],\"hosts\":[\"signin.example.test\"]}}');").is_ok(),"add the browser item")
+  let opened : Result[host_runtime::Mailbox[Read],String] = host_runtime::Mailbox::new(4)
+  let reads = match opened { Ok(box) => box; Err(e) => panic(e) }
+  let actor = VaultActor::{reads,path,stop:host_runtime::CancelToken::new(),held:Mutex::new(Map::new()),unsaved:Mutex::new(Map::new()),browser_changes:Mutex::new(Map::new()), handover: VaultHandover::new()}
+  let hosts = ["signin.example.test"].to_imm()
+  let leased = Lease::{vault:"v1",item:"i1",cross_ws:"",cross_owner:"",scope_name:"hour",session:"s1",mode:"browser",hosts,signer:"sub_alice",device,
+    sign_key:signer,filename:"",secret:"prior sign-in fixture",username:"",once:false,idle_sec:0L,run_on:"",run_on_name:"",at:0L,exp:0L}
+  actor.held.lock().set(held_key("w1","r1"),Held::Granted(leased,200L,1))
+  actor.held.unlock()
+  let caller = Caller::{token:"tok1",workspace:"w1"}
+  let grant = match actor.claim_locked(caller,"w1","r1","browser",199L) { Ok(grant) => grant; Err(e) => panic(grant_error(e)) }
+  let use = BrowserUse::{use:grant,caller,home:"w1",grant_ws:"w1"}
+  let fresh = "refreshed sign-in fixture"
+  debug_assert(actor.keep_sealed_browser_renewal(use,200L,fresh,st,200000L).is_ok(),"seal the expired browser state")
+  debug_assert(db.first("SELECT 1 FROM vault_audit WHERE ws='w1' AND at=200 AND request='r1' AND item='i1' AND vault='v1' AND session='s1' AND kind='renewal' AND detail=''",[]) is Ok(Some(_)),"audit the encrypted renewal without its value")
+  let kept = match renewal_row(db,"w1","i1") { Ok(Some(row)) => row; _ => panic("renewal row missing") }
+  debug_assert(!base_codec::json_stringify(kept).contains(fresh),"SQLite contains ciphertext only")
+  let sealed = match base_codec::json_get(kept,"sealed") { Some(Arr(rows)) => rows; _ => panic("no sealed state") }
+  debug_assert(sealed.length() == 1 && field(sealed[0],"device") == device,"only the current member's app was given the state")
+  let id = field(kept,"id")
+  let opened = match open_sealed_bytes(private,"stillfail-vault-save/1\x00w1\x00"+id,field(sealed[0],"secret")) {
+    Ok(plain) => plain.to_string()
+    Err(e) => panic(grant_error(e))
+  }
+  debug_assert(opened == "{\"cookies\":\"refreshed sign-in fixture\"}","the app's existing decryption context reads the updated cookies")
+  let q = UseRequest::{id:"r2",item:"i1",mode:"browser",hosts:[],reason:"test",command:"",timeout:("idle",3600)}
+  debug_assert(actor.request_locked(caller,"w1","v1",q,201L,fn(_ : String,_ : String,_ : String) -> Bool { true }).is_ok(),"the next request carries the update")
+  let row = match db.first("SELECT body FROM vault_requests WHERE ws='w1' AND id='r2'",[]) { Ok(Some(row)) => row; _ => panic("no next request") }
+  let request = match from_row(row,"body") { Ok(doc) => doc; Err(e) => panic(grant_error(e)) }
+  let carried = base_codec::json_get(request,"renewal").unwrap_or(base_codec::json_null())
+  debug_assert(field(carried,"id") == id && base_codec::json_get(carried,"digest").is_none(),"the card carries sealed state and no digest")
+  debug_assert(consume_browser_renewal(db,"w1","i1",request,"other sign-in").is_ok(),"old clients may approve with other state")
+  debug_assert(renewal_row(db,"w1","i1") is Ok(Some(_)),"different state leaves the update pending")
+  debug_assert(consume_browser_renewal(db,"w1","i1",request,fresh).is_ok() && renewal_row(db,"w1","i1") is Ok(None),"accepted renewal is consumed exactly once")
+  st.devices.remove(device)
+  debug_assert(actor.keep_sealed_browser_renewal(use,200L,fresh,st,201000L).is_ok() && renewal_row(db,"w1","i1") is Ok(None),"a removed signer cannot write back")
+  reads.stop()
+  db.close()
+  let _ = test_unlink(path.as_cstr())
+  let _ = test_unlink((path+"-wal").as_cstr())
+  let _ = test_unlink((path+"-shm").as_cstr())
+}

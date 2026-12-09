@@ -250,11 +250,37 @@ test("notices.ts's own cases notice the same in Pion, in every language", async 
     { station: st, now: 7, rows: [failed] },
     { station: st, now: 8, rows: [theirs] },
   ], "changes");
-  // not mine, and a Slack thread: nothing
+  // not mine: nothing; a Slack thread: what waits on them, not what it finished
   n += await agree([
     { station: st, now: 1, rows: [] },
     { station: st, now: 2, rows: [{ ...row("block", 2, true, agent), mine: false }, { ...row("block", 2, true, agent), id: "other", connect: "ds" }] },
+    { station: st, now: 3, rows: [{ ...row(null, 3, true, agent), id: "other", connect: "ds" }] },
   ], "not mine");
+  // not mine: only what names me, and while it keeps watch what asks or fails for me
+  const notMine = (r, extra = {}) => ({ ...r, mine: false, creator: { email: "bob@example.com" }, ...extra });
+  const askedMe = (seq, assignee) => ({ seq, options: [{ label: "A" }], message: { seq, text: "合吗？" }, ...(assignee ? { card: { type: "options", options: [], assignee } } : {}) });
+  const watched = (r) => ({ ...r, agents: r.agents.map((a) => ({ ...a, watch: { names: ["部署任务"] } })) });
+  const failedMine = notMine(row("failed", 9, true, ["ember", "ember"]), { creator: { email: EMAIL } });
+  failedMine.last.text = "⚠️ 跑挂了";
+  const failedWatched = watched({ ...failedMine, last: { ...failedMine.last, seq: 10 } });
+  n += await agree([
+    { station: st, now: 1, rows: [notMine(row(null, 2, true, agent))] },
+    { station: st, now: 2, rows: [notMine(row(null, 3, true, ["person", "alice@example.com"]))] },
+    { station: st, now: 3, rows: [notMine(row("block", 4, false, agent), { decision: askedMe(4) })] },
+    { station: st, now: 4, rows: [notMine(row("block", 5, false, agent), { decision: askedMe(5, EMAIL) })] },
+    { station: st, now: 5, rows: [notMine(row("block", 6, true, agent), { need: { seq: 6, decider: "bob@example.com", message: { seq: 6, text: "x" } } })] },
+    { station: st, now: 6, rows: [notMine(row("block", 7, true, agent), { need: { seq: 7, decider: EMAIL, message: { seq: 7, text: "x" } } })] },
+    { station: st, now: 7, rows: [watched(notMine(row("block", 8, false, agent), { decision: askedMe(8) }))] },
+    { station: st, now: 8, rows: [failedMine] },
+    { station: st, now: 9, rows: [failedWatched] },
+  ], "not mine, named or watched");
+  // watched, not mine, naming no one (no creator, no assignee, no decider): nothing told
+  n += await agree([
+    { station: st, now: 1, rows: [watched(notMine(row(null, 2, true, agent), { creator: null }))] },
+    { station: st, now: 2, rows: [watched(notMine(row(null, 3, false, agent), { creator: null, decision: askedMe(3) }))] },
+    { station: st, now: 3, rows: [watched(notMine(row("block", 4, true, agent), { creator: null, need: { seq: 4, message: { seq: 4, text: "x" } } }))] },
+    { station: st, now: 4, rows: [watched(notMine(row(null, 5, false, agent), { creator: null, decision: askedMe(5, EMAIL) }))] },
+  ], "watched, not mine, naming no one");
   // each workspace of its own; a station out of sync forgotten
   n += await agree([
     { station: "w1/st", now: 1, rows: [row("run", 3, true, agent)] },

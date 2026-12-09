@@ -11,7 +11,7 @@ import { enroll } from "../src/cli.ts";
 import { loadKey } from "../src/cloud/key.ts";
 import { makeControlPlane } from "../src/cloud/plane.ts";
 import { ROSTER_GRACE_MS, applyState, failureText, lapse } from "../src/cloud/presence.ts";
-import { COMMA, STILLFAIL, providerOf } from "../src/cloud/provider.ts";
+import { COMMA, STILLFAIL, providerOf, telemetryOrigin } from "../src/cloud/provider.ts";
 import { Cloud } from "../src/cloud/state.ts";
 import { verifyMember } from "../src/mesh/credential.ts";
 import { readOnlyMay } from "../src/api/admin.ts";
@@ -156,6 +156,16 @@ test("a cloud.json without a provider is still.fail cloud's; one naming another 
   assert.equal(providerOf("stillfail"), "stillfail");
   assert.equal(providerOf("comma"), "comma");
   assert.equal(providerOf("other"), "stillfail");
+});
+
+test("telemetryOrigin routes moved still.fail origins directly to monoid while preserving custom origins", () => {
+  assert.equal(telemetryOrigin("https://app.still.fail"), "https://app.monoid.build");
+  assert.equal(telemetryOrigin("https://app.still.fail/"), "https://app.monoid.build");
+  assert.equal(telemetryOrigin("https://app.youdid.wtf"), "https://app.monoid.build");
+  assert.equal(telemetryOrigin("https://ember.3720.org"), "https://app.monoid.build");
+  assert.equal(telemetryOrigin("https://app.monoid.build"), "https://app.monoid.build");
+  assert.equal(telemetryOrigin("http://127.0.0.1:8787"), "http://127.0.0.1:8787");
+  assert.equal(telemetryOrigin("https://cloud.selfhosted.example/"), "https://cloud.selfhosted.example");
 });
 
 test("each provider's credentials are taken only where it is the control plane", async () => {

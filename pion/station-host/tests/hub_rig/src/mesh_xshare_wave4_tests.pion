@@ -1,0 +1,338 @@
+import "base_codec"
+import "host_mesh"
+import "host_sessions"
+import "sql_db"
+
+// Wave 4 Mesh / Replica / XShare parity suites driven through real `host_sessions::run` (`actor.pion::run`)
+// and real `host_sessions::XshareHandle` (`run_xwork` + `letter_from_peer`).
+
+// 1. replica-handoff.test.ts (:293-314):
+// Real `actor.pion::run` handling of `Request::HandoffOpen` (`member_handoff.pion::handoff_open`):
+// - Creates a new chat/session/thread in real SQLite with the folded handoff message
+//   ("said while the first keeper was away") and delivers a real follow-up turn.
+// - Idempotent client key returns the exact same (session, thread) without duplicating the handoff entry.
+// - Unknown runtime returns 409 (`noProfile`) without opening a new chat.
+fn suite_replica_handoff_wave4(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+
+    let handoff_call = fn(body : base_codec::Json) -> base_codec::Json {
+      let back : Channel[String] = Channel::new(1)
+      rig_assert(rig.box.send(host_sessions::Request::HandoffOpen(base_codec::json_stringify(body), back)), "send HandoffOpen")
+      host_sessions::wake()
+      let raw = match back.recv_timeout(10000L) {
+        Ok(Some(v)) => v
+        _ => panic("timeout waiting for HandoffOpen reply")
+      }
+      match base_codec::json_parse(raw) {
+        Ok(j) => j
+        Err(e) => panic("HandoffOpen json parse: " + e + " raw=" + raw)
+      }
+    }
+
+    let req1 = base_codec::json_obj([
+      ("ws", base_codec::json_str("ws")),
+      ("by", base_codec::json_str("lin@example.com")),
+      ("lang", base_codec::json_str("en")),
+      ("title", base_codec::json_str("Recovered chat")),
+      ("text", base_codec::json_str("Prior context:\nsaid while the first keeper was away")),
+      ("key", base_codec::json_str("handoff-key-1")),
+      ("runtime", base_codec::json_str("claude")),
+      ("was", base_codec::json_arr([base_codec::json_obj([("runtime", base_codec::json_str("claude"))])])),
+    ])
+    let ans1 = handoff_call(req1)
+    let key1 = match base_codec::json_get(ans1, "session") { Some(Str(v)) => v; _ => "" }
+    let tid1 = match base_codec::json_get(ans1, "thread") {
+      Some(Num(n, _)) => n.to_int64().to_string()
+      Some(Str(v)) => v
+      _ => ""
+    }
+    rig_assert(key1 != "" && tid1 != "", "HandoffOpen returned session & thread: " + base_codec::json_stringify(ans1))
+
+    // Wait for the initial turn triggered by the handoff message and complete it.
+    let t1 = rig.wait_turn()
+    rig_assert(t1.key == key1, "handoff turn key matches")
+    rig_assert(t1.prompt.contains("said while the first keeper was away"), "handoff turn prompt carries folded history: " + t1.prompt)
+    t1.mark_written()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("all_done")),
+      ("done", base_codec::json_str("handoff acknowledged")),
+    ]))
+    t1.complete()
+    rig.wait_idle(key1)
+
+    // Verify SQLite entry persisted with the folded text.
+    let db1 = rig.db()
+    let entry_cnt1 = match db1.first("SELECT COUNT(*) AS c FROM entries WHERE thread=?1 AND author_kind='person'", [base_codec::json_str(tid1)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => 0 }
+      _ => 0
+    }
+    let first_text = match db1.first("SELECT text FROM entries WHERE thread=?1 AND author_kind='person' ORDER BY n ASC LIMIT 1", [base_codec::json_str(tid1)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    db1.close()
+    rig_assert(entry_cnt1 == 1, "expected 1 person entry, got " + entry_cnt1.to_string())
+    rig_assert(first_text.contains("said while the first keeper was away"), "stored entry has folded text: " + first_text)
+
+    // Retry with the same idempotency key: returns same (session, thread) without duplicating the entry or launching a duplicate turn.
+    let ans2 = handoff_call(req1)
+    let key2 = match base_codec::json_get(ans2, "session") { Some(Str(v)) => v; _ => "" }
+    let tid2 = match base_codec::json_get(ans2, "thread") {
+      Some(Num(n, _)) => n.to_int64().to_string()
+      Some(Str(v)) => v
+      _ => ""
+    }
+    rig_assert(key2 == key1 && tid2 == tid1, "idempotent retry returned same session/thread")
+    rig_assert(rig.try_wait_turn(timeout_ms=100L).is_none(), "idempotent retry does not re-post or start duplicate turn")
+
+    // Follow-up person message continues cleanly on the handed-off chat.
+    let mrep = rig.send_message(tid1, "continue after handoff")
+    rig_assert(mrep.status == 200, "follow-up message 200")
+    let t2 = rig.wait_turn()
+    rig_assert(t2.key == key1 && t2.prompt.contains("continue after handoff"), "follow-up turn delivered")
+    t2.mark_written()
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("all_done")),
+      ("done", base_codec::json_str("continued")),
+    ]))
+    t2.complete()
+    rig.wait_idle(key1)
+
+    // Unknown runtime is refused 409 without creating a new chat.
+    let bad_req = base_codec::json_obj([
+      ("ws", base_codec::json_str("ws")),
+      ("by", base_codec::json_str("lin@example.com")),
+      ("lang", base_codec::json_str("en")),
+      ("title", base_codec::json_str("Bad runtime")),
+      ("text", base_codec::json_str("nope")),
+      ("runtime", base_codec::json_str("nonexistent-runtime")),
+    ])
+    let bad_ans = handoff_call(bad_req)
+    let bad_status = match base_codec::json_get(bad_ans, "status") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+    rig_assert(bad_status == 409, "unknown runtime refused 409, got " + base_codec::json_stringify(bad_ans))
+
+    let db2 = rig.db()
+    let sess_cnt = match db2.first("SELECT COUNT(*) AS c FROM sessions", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => 0 }
+      _ => 0
+    }
+    db2.close()
+    rig_assert(sess_cnt == 1, "refused handoff opened no extra chat, sessions=" + sess_cnt.to_string())
+    rig.close()
+  })
+}
+
+// 2. xshare-hub.test.ts + xshare.test.ts + xshare-caller.test.ts:
+// Live production `XshareHandle::start` -> `XShares::run` -> `run_xwork` worker thread ->
+// `letter_from_peer` -> `Request::Moved("")` -> real `actor.pion::run` turn delivery!
+// Zero synthetic `xhub_exec_work` stub: proves the real worker & actor wake boundary end-to-end.
+fn suite_xshare_live_actor_wave4(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="xshare-live")
+
+    // Seed an initial person message + completed turn so the chat has real history.
+    rig_assert(rig.send_message(tid, "hello from home ws").status == 200, "seed msg 200")
+    let t0 = rig.wait_turn()
+    t0.mark_written()
+    let _ = rig.mcp_ok(t0.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("all_done")),
+      ("done", base_codec::json_str("seeded")),
+    ]))
+    t0.complete()
+    rig.wait_idle(key)
+
+    // Start a real PlaneInbox responder loop + real `XshareHandle::start(..., rig.box)`.
+    let plane = host_mesh::PlaneInbox::new()
+    let answered_ch : Channel[(Int64, Result[host_mesh::PeerAnswer, String], String)] = Channel::new(16)
+    let rosters_str = base_codec::json_stringify(base_codec::json_obj([
+      ("station", base_codec::json_str("st")),
+      ("home", base_codec::json_str("ws")),
+      ("current", base_codec::json_bool(true)),
+      ("origin", base_codec::json_str("https://ember.test")),
+      ("workspaces", base_codec::json_arr([
+        base_codec::json_obj([
+          ("id", base_codec::json_str("ws")),
+          ("name", base_codec::json_str("Home")),
+          ("stations", base_codec::json_arr([
+            base_codec::json_obj([("id", base_codec::json_str("st")), ("name", base_codec::json_str("Here"))]),
+          ])),
+        ]),
+      ])),
+    ]))
+
+    spawn(s, fn() -> Unit {
+      let rosters_doc = match base_codec::json_parse(rosters_str) { Ok(v) => v; Err(_) => base_codec::json_null() }
+      while true {
+        match plane.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Rosters(rep)) => {
+            rep.tell(Ok(host_mesh::PeerAnswer::of(rosters_doc, None)))
+          }
+          Some(host_mesh::PlaneMessage::Answered(id, res, bound)) => {
+            let _ = answered_ch.send((id, res, bound))
+          }
+          Some(_) => ()
+        }
+      }
+    })
+
+    let xh = host_sessions::XshareHandle::start(w, s, rig.data, plane, rig.box)
+    let viewer = host_sessions::XViewer::{ email: "lin@example.com", role: "owner", workspace: "ws", home: true }
+
+    // Share `key` (writable) with external workspace `w-ext` / station `st-ext` via real `XPage::XShareChat`.
+    let share_body = base_codec::json_stringify(base_codec::json_obj([
+      ("write", base_codec::json_bool(true)),
+      ("to", base_codec::json_arr([
+        base_codec::json_obj([
+          ("workspace", base_codec::json_str("w-ext")),
+          ("name", base_codec::json_str("Partner")),
+          ("stations", base_codec::json_arr([
+            base_codec::json_obj([("id", base_codec::json_str("st-ext")), ("name", base_codec::json_str("Ext"))]),
+          ])),
+        ]),
+      ])),
+    ]))
+    let (sh_st, sh_body) = xh.page(host_sessions::XPage::XShareChat(viewer, key, share_body))
+    rig_assert(sh_st == 200, "XShareChat 200, got " + sh_st.to_string() + " body=" + sh_body)
+
+    // 1) Outside `session.read` routed through real `XShares::run` -> `run_xwork` -> `read_thread_row`.
+    let read_req_json = base_codec::json_stringify(base_codec::json_obj([
+      ("method", base_codec::json_str("session.read")),
+      ("as", base_codec::json_str("w-ext")),
+      ("tool", base_codec::json_str("chat_read")),
+      ("args", base_codec::json_obj([
+        ("chat", base_codec::json_str("https://ember.test/o/ws/st/" + key)),
+      ])),
+    ]))
+    let read_req = host_mesh::PeerRequest::{
+      ..host_mesh::PeerRequest::local("ws", "st-ext", read_req_json, plane),
+      outside: true,
+    }
+    rig_assert(xh.send(host_sessions::XshareMsg::XPeer(read_req)), "send outside session.read")
+    let (_, read_res, read_bound) = match answered_ch.recv_timeout(10000L) {
+      Ok(Some(v)) => v
+      _ => panic("timeout waiting for outside session.read answer")
+    }
+    match read_res {
+      Ok(ans) => {
+        rig_assert(ans.result.contains("hello from home ws"), "session.read returned home chat content: " + ans.result)
+        rig_assert(read_bound == key, "outside_chat bound to shared key: " + read_bound)
+      }
+      Err(e) => panic("outside session.read failed: " + e)
+    }
+
+    // 2) Outside `session.message` routed through real `XShares::run` -> `run_xwork` -> `letter_from_peer`
+    //    -> `rig.box.send(Request::Moved(""))` -> real `actor.pion::run` delivers a live FakeTurn!
+    let ext_link = "https://ember.test/o/w-ext/st-ext/chat:ext-1"
+    let msg_req_json = base_codec::json_stringify(base_codec::json_obj([
+      ("method", base_codec::json_str("session.message")),
+      ("as", base_codec::json_str("w-ext")),
+      ("toWorkspace", base_codec::json_str("ws")),
+      ("to", base_codec::json_str(key)),
+      ("session", base_codec::json_str("chat:ext-1")),
+      ("from", base_codec::json_obj([
+        ("title", base_codec::json_str("Partner Bot")),
+        ("link", base_codec::json_str(ext_link)),
+      ])),
+      ("text", base_codec::json_str("cross-workspace ping from partner")),
+    ]))
+    let msg_req = host_mesh::PeerRequest::{
+      ..host_mesh::PeerRequest::local("ws", "st-ext", msg_req_json, plane),
+      outside: true,
+    }
+    rig_assert(xh.send(host_sessions::XshareMsg::XPeer(msg_req)), "send outside session.message")
+    let (_, msg_res, _) = match answered_ch.recv_timeout(10000L) {
+      Ok(Some(v)) => v
+      _ => panic("timeout waiting for outside session.message answer")
+    }
+    let want_addr = rig.thread_addr(tid)
+    match msg_res {
+      Ok(ans) => {
+        let parsed = match base_codec::json_parse(ans.result) {
+          Ok(v) => v
+          Err(e) => panic("outside session.message non-JSON reply: " + e + " raw=" + ans.result)
+        }
+        let got_thread = match base_codec::json_get(parsed, "thread") { Some(Str(v)) => v; _ => "" }
+        let got_title = match base_codec::json_get(parsed, "title") { Some(Str(v)) => v; _ => "" }
+        rig_assert(got_thread == want_addr, "session.message reply must return exact thread addr " + want_addr + ", got " + ans.result)
+        rig_assert(got_title == "xshare-live", "session.message reply must return exact title xshare-live, got " + ans.result)
+      }
+      Err(e) => panic("outside session.message failed: " + e)
+    }
+
+    // Real `actor.pion::run` MUST wake up via `Request::Moved("")` and start a live turn with the external letter,
+    // carrying sender title & link metadata!
+    let t_ext = rig.wait_turn()
+    rig_assert(t_ext.key == key, "woken turn key matches shared chat")
+    rig_assert(t_ext.prompt.contains("cross-workspace ping from partner"), "woken turn prompt contains external letter: " + t_ext.prompt)
+    rig_assert(t_ext.prompt.contains("Partner Bot"), "woken turn prompt carries sender title: " + t_ext.prompt)
+    rig_assert(t_ext.prompt.contains(ext_link), "woken turn prompt carries sender link: " + t_ext.prompt)
+    t_ext.mark_written()
+    let _ = rig.mcp_ok(t_ext.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(want_addr)),
+      ("text", base_codec::json_str("acknowledged partner ping")),
+      ("kind", base_codec::json_str("all_done")),
+      ("done", base_codec::json_str("handled external letter")),
+    ]))
+    t_ext.complete()
+    rig.wait_idle(key)
+
+    // Verify SQLite persisted the external letter author (`st-ext/chat:ext-1`), title (`Partner Bot`), link, and agent reply.
+    let db_xs = rig.db()
+    let lrow = match db_xs.first(
+      "SELECT author, letter FROM letters WHERE thread=?1 ORDER BY n DESC LIMIT 1",
+      [base_codec::json_str(tid)],
+    ) {
+      Ok(Some(r)) => r
+      _ => panic("missing inbound letter row in letters table")
+    }
+    let letter_author = match sql_db::row_val(lrow, "author") { Str(v) => v; _ => "" }
+    let letter_meta_raw = match sql_db::row_val(lrow, "letter") { Str(v) => v; _ => "" }
+    let letter_meta = match base_codec::json_parse(letter_meta_raw) {
+      Ok(v) => v
+      Err(e) => panic("invalid letters.letter json: " + e + " raw=" + letter_meta_raw)
+    }
+    let letter_way = match base_codec::json_get(letter_meta, "way") { Some(Str(v)) => v; _ => "" }
+    let letter_title = match base_codec::json_get(letter_meta, "title") { Some(Str(v)) => v; _ => "" }
+    let letter_link = match base_codec::json_get(letter_meta, "link") { Some(Str(v)) => v; _ => "" }
+    let reply_cnt = match db_xs.first(
+      "SELECT COUNT(*) AS c FROM entries WHERE thread=?1 AND text='acknowledged partner ping'",
+      [base_codec::json_str(tid)],
+    ) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => 0 }
+      _ => 0
+    }
+    db_xs.close()
+    rig_assert(letter_author == "st-ext/chat:ext-1", "external letter author persisted as st-ext/chat:ext-1, got " + letter_author)
+    rig_assert(letter_way == "in", "external letter way persisted as in, got " + letter_way)
+    rig_assert(letter_title == "Partner Bot", "external letter title persisted as Partner Bot, got " + letter_title)
+    rig_assert(letter_link == ext_link, "external letter link persisted as " + ext_link + ", got " + letter_link)
+    rig_assert(reply_cnt == 1, "agent reply persisted in shared thread")
+
+    // 3) Revoke share (`with: []`) -> subsequent outside `session.message` MUST be refused and MUST NOT wake actor!
+    let unshare_body = base_codec::json_stringify(base_codec::json_obj([
+      ("write", base_codec::json_bool(false)),
+      ("to", base_codec::json_arr([])),
+    ]))
+    let (un_st, _) = xh.page(host_sessions::XPage::XShareChat(viewer, key, unshare_body))
+    rig_assert(un_st == 200, "revoke share 200")
+
+    let blocked_req = host_mesh::PeerRequest::{
+      ..host_mesh::PeerRequest::local("ws", "st-ext", msg_req_json, plane),
+      outside: true,
+    }
+    rig_assert(xh.send(host_sessions::XshareMsg::XPeer(blocked_req)), "send post-revoke session.message")
+    let (_, blocked_res, _) = match answered_ch.recv_timeout(10000L) {
+      Ok(Some(v)) => v
+      _ => panic("timeout waiting for post-revoke refusal")
+    }
+    rig_assert(blocked_res is Err(_), "post-revoke session.message must be refused")
+    rig_assert(rig.try_wait_turn(timeout_ms=100L).is_none(), "revoked outside message must NOT wake actor")
+
+    xh.stop()
+    plane.input.close()
+    rig.close()
+  })
+}

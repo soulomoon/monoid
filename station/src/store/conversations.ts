@@ -410,6 +410,22 @@ export function birthThreadsOf(db: DatabaseSync, key: string): number[] {
   return rows.map((r) => r.id);
 }
 
+/// The immutable external birth thread of a `scope = 'thread'` session, if any (`surface != 'chat'`).
+/// Returns `null` for `scope != 'thread'` (multi-thread single-session bots) or sessions without a matching external birth thread.
+export function birthExternalThreadOf(db: DatabaseSync, key: string): { id: number; defaultHidden: number } | null {
+  const s = db.prepare("SELECT scope, ws FROM sessions WHERE key = ?").get(key) as { scope: string; ws: string | null } | undefined;
+  if (s === undefined || s.scope !== "thread" || !isOwnedWs(s.ws)) return null;
+  const parts = splitSessionThread(key);
+  if (parts === null) return null;
+  const row = db.prepare(
+    `SELECT t.id, t.default_hidden FROM threads t INDEXED BY threads_at
+       JOIN thread_sessions ts ON ts.thread = t.id AND ts.session = ?1
+       WHERE t.channel = ?2 AND t.thread_ts = ?3 AND t.surface != 'chat'
+       ORDER BY t.id ASC LIMIT 1`,
+  ).get(key, parts[0], parts[1]) as { id: number; default_hidden: number } | undefined;
+  return row === undefined ? null : { id: row.id, defaultHidden: row.default_hidden };
+}
+
 /// Members of conversation `anchor` that have not left their birth thread (`left_at IS NULL`);
 /// if all have left, falls back to `[fallbackSession]` so a chat is never created empty (§3.3).
 /// Each member's birth thread is checked in O(1) via `threads_at` + `thread_sessions` PK (`LIMIT 8`).

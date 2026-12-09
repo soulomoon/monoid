@@ -660,7 +660,8 @@ test("a station's stream come back: its person's lock asked once, not again for 
 });
 
 // A stream handed over from one still heard (`goesOn` `away: false`) is a stream of its own: what it tells again was
-// told before it opened, so a read sent before it does not hear it; nor does one still out, which may fail.
+// told before it opened, so a read sent before it does not hear it; nor does one still out, which may fail. (A `person`
+// event of a station recent enough to say its head: one of an older station told again is not read, `personToldRead`.)
 test("a person event told again on a stream handed over is read: neither a read from before it opened nor one still out that fails hears it", async () => {
   const { inner, atA, run, r } = await setUp();
   const part = lockPart(inner);
@@ -677,7 +678,7 @@ test("a person event told again on a stream handed over is read: neither a read 
   // A read sent before it opened: a person event it tells again is read.
   const persons = () => atA.filter((p) => p === "GET /lock/person").length;
   let before = persons();
-  part.event(at, "person", { genesis: "g", length: 1 }, undefined, true);
+  part.event(at, "person", { genesis: "g", length: 1, head: "h1" }, undefined, true);
   await run(Effect.sleep(1000));
   assert.equal(persons(), before + 1, "a read from before the stream opened does not hear what it tells again");
   // A read out since it opened that then fails: the event told meanwhile is read all the same.
@@ -699,7 +700,7 @@ test("a person event told again on a stream handed over is read: neither a read 
   inner.runner.fork(Effect.ignore(env.read(sub, at)));
   await r.host.time.pass(10, 5);
   assert.equal(persons(), before + 1, "out");
-  part.event(at, "person", { genesis: "g", length: 2 }, undefined, true);
+  part.event(at, "person", { genesis: "g", length: 2, head: "h2" }, undefined, true);
   await r.host.time.pass(10, 5);
   Deferred.doneUnsafe(failing, Effect.void);
   await run(Effect.sleep(OTHERS_MS + 1000));

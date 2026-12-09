@@ -1,0 +1,530 @@
+// Parity tests for policy-decisions-scope, process-jobs-index, projects-classification (need_human proposal refusal),
+// and projects-jsonl-and-sync (chmod 0600 PROJECTS.jsonl private-file refusal).
+
+import "base_codec"
+import "builders_legacy"
+import "host_shim"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+test "parity(policy-decisions-scope): 253-session workspace isolation and query observer exact row-count bounds" {
+  let db = si_open_store()
+  let _ = db.exec("CREATE INDEX IF NOT EXISTS decision_checks_lately ON decision_checks (created_at, id)")
+  let _ = db.exec("CREATE INDEX IF NOT EXISTS decision_checks_session ON decision_checks (session, id)")
+  let _ = db.exec("CREATE INDEX IF NOT EXISTS sessions_by_connect ON sessions (connect, ws, key)")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 0..<253 {
+      let key = "session-" + n.to_string()
+      let ws_val = if n < 2 { base_codec::json_str("mine") } else if n == 2 { base_codec::json_null() } else { base_codec::json_str("elsewhere") }
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','s','claude','cc','/work',?2,?3,?3,?4)",
+        [base_codec::json_str(key), base_codec::json_str("token-" + n.to_string()), base_codec::json_int(n), ws_val],
+      )?
+      let sel = if n % 2 == 1 { "landed" } else { "answered" }
+      let _ = t.run(
+        "INSERT INTO decision_checks(session,created_at,result) VALUES(?1,100,?2)",
+        [base_codec::json_str(key), base_codec::json_str("{\"result\":{\"selected\":\"" + sel + "\"}}")],
+      )?
+    }
+    let _ = t.run("UPDATE sessions SET archived_at = 10 WHERE key = 'session-1'", [])?
+    let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('session-0',90,'{\"result\":{\"selected\":\"dropped\"}}')", [])?
+    let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('session-0',10,'{\"result\":{\"selected\":\"old\"}}')", [])?
+    let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('deleted-session',95,'{\"result\":{\"selected\":\"answered\"}}')", [])?
+    Ok(())
+  })
+
+  let visited = [0]
+  let vm_total = [0]
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], rows : Int, vm : Int) -> Unit {
+    if sql.contains("decision_checks") && (sql.contains("MAX(id)") || sql.contains("d.created_at >= ?1")) {
+      visited[0] = visited[0] + rows
+      vm_total[0] = vm_total[0] + vm
+    }
+  }))
+
+  // 1. Joined workspace "mine" (home=false): LATEST_DECISIONS_SCOPED_SQL reads exactly 2 rows; dec_query_recent_and_summary counts 2.
+  visited[0] = 0
+  vm_total[0] = 0
+  let r_j = match db.all(readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(51), base_codec::json_str("mine"), base_codec::json_int(0)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let vm_250 = vm_total[0]
+  debug_assert(r_j.length() == 2 && visited[0] == 2 && vm_250 > 0, "joined workspace reads exactly 2 rows, got visited=" + visited[0].to_string())
+  let (_, by_opt_j, checked_j, _) = dec_query_recent_and_summary(db, Some(OverviewScope::{ ws: "mine", home: false }), 51L)
+  debug_assert(checked_j == 2 && by_opt_j.get("dropped").unwrap_or([]).length() == 1, "session-0 latest id wins")
+
+  // 2. Home workspace "mine" (home=true): reads exactly 4 decision rows (session-0, session-1, session-2, deleted-session).
+  visited[0] = 0
+  let r_h = match db.all(readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(52), base_codec::json_str("mine"), base_codec::json_int(1)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(r_h.length() == 4 && visited[0] == 4, "home workspace reads exactly 4 rows, got visited=" + visited[0].to_string())
+  let (_, _, checked_h, _) = dec_query_recent_and_summary(db, Some(OverviewScope::{ ws: "mine", home: true }), 52L)
+  debug_assert(checked_h == 4, "home checked == 4")
+
+  // 3. Absent workspace: reads 0 rows.
+  visited[0] = 0
+  let r_a = match db.all(readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(53), base_codec::json_str("absent"), base_codec::json_int(0)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(r_a.length() == 0 && visited[0] == 0, "absent workspace reads 0 rows")
+
+  // 4. Moving session-0 to elsewhere reduces joined workspace to 1 row (session-1).
+  debug_assert(db.run("UPDATE sessions SET ws = 'elsewhere' WHERE key = 'session-0'", []).is_ok(), "move session-0")
+  visited[0] = 0
+  vm_total[0] = 0
+  let r_m = match db.all(readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(54), base_codec::json_str("mine"), base_codec::json_int(0)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let vm_before_recent_foreign = vm_total[0]
+  debug_assert(r_m.length() == 1 && visited[0] == 1 && vm_before_recent_foreign > 0, "after move reads 1 row, got " + visited[0].to_string())
+
+  // 5. Real SQLite vm_steps check (Option A): adding 750 RECENT foreign decision_checks
+  //    in the SAME time window (created_at=90 >= since=54, ws='elsewhere') must NOT inflate
+  //    vm_steps of LATEST_DECISIONS_SCOPED_SQL (proves workspace-scoped lookup avoids scanning
+  //    or evaluating detail rows for foreign workspaces even within the active time window).
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 300..<1050 {
+      let key = "session-" + n.to_string()
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','s','claude','cc','/work',?2,?3,?3,'elsewhere')", [base_codec::json_str(key), base_codec::json_str("tok-" + n.to_string()), base_codec::json_int(n)])?
+      let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES(?1,90,'{\"result\":{\"selected\":\"foreign_recent\"}}')", [base_codec::json_str(key)])?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("insert recent foreign rows failed: " + e.message)
+  }
+  visited[0] = 0
+  vm_total[0] = 0
+  let r_m2 = match db.all(readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(54), base_codec::json_str("mine"), base_codec::json_int(0)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let vm_after_recent_foreign = vm_total[0]
+  // Bounded work: 750 extra recent foreign rows add at most trivial B-tree height overhead (< 64 steps),
+  // whereas scanning/evaluating foreign rows in the >= 54 window would add thousands of VM steps.
+  debug_assert(
+    r_m2.length() == 1 && visited[0] == 1 && vm_after_recent_foreign <= vm_before_recent_foreign + 64,
+    "recent foreign rows must not inflate vm_steps: before=" + vm_before_recent_foreign.to_string() + " after=" + vm_after_recent_foreign.to_string(),
+  )
+  // Also verify EXPLAIN QUERY PLAN matches TS lines 59-63: covering index + session lookup before detail PK lookup.
+  let eqp_rows = match db.all("EXPLAIN QUERY PLAN " + readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(54), base_codec::json_str("mine"), base_codec::json_int(0)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut has_covering = false
+  let mut session_idx = -1
+  let mut detail_idx = -1
+  for i in 0..<eqp_rows.length() {
+    let d = text_column(eqp_rows[i], "detail")
+    if d.contains("COVERING INDEX decision_checks_lately") { has_covering = true }
+    if session_idx < 0 && d.contains("SEARCH s USING") { session_idx = i }
+    if detail_idx < 0 && d.contains("SEARCH d USING INTEGER PRIMARY KEY") { detail_idx = i }
+  }
+  debug_assert(has_covering && session_idx >= 0 && detail_idx > session_idx, "EXPLAIN QUERY PLAN must filter sessions before detail PK lookup")
+
+  db.set_query_observer(None)
+  db.close()
+}
+
+test "parity(process-jobs-index): recursive_triggers ON/OFF, >2^53 rowids, VACUUM mid-backfill, and failed batch rollback" {
+  for rec_on in [false, true] {
+    let dir = station_sys::tmpdir() + "/pji-parity-" + (if rec_on { "on-" } else { "off-" }) + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+    debug_assert(station_sys::mkdir_p(dir), "mkdir")
+    let db_path = dir + "/test.db"
+    let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "schema")
+    debug_assert(db.exec(if rec_on { "PRAGMA recursive_triggers = ON" } else { "PRAGMA recursive_triggers = OFF" }).is_ok(), "pragma")
+    let _ = db.exec("DROP TABLE IF EXISTS process_job_meta; DROP TABLE IF EXISTS process_job_rows; DROP TABLE IF EXISTS process_job_replaced")
+    // Insert rows including a >2^53 rowid (9007199254740993) and normal rows.
+    debug_assert(db.exec(
+      "INSERT INTO jobs(rowid,id,token,session_key,state,pgid,name,command,cwd,port,started_at,log) VALUES" +
+      "(1,'j1','t1','s1','running',101,'n1','','',NULL,10,'')," +
+      "(2,'j2','t2','s1','exited',102,'n2','','',NULL,20,'')," +
+      "(3,'j3','t3','s1','running',103,'n3','','',8080,30,'')," +
+      "(9007199254740993,'jbig','tbig','s1','running',999,'nbig','','',NULL,40,'');"
+    ).is_ok(), "seed jobs with >2^53 rowid")
+    debug_assert(builders_legacy::process_jobs_install(db).is_ok(), "install")
+    // Step 1: advance 1 batch (limit=2)
+    match builders_legacy::process_jobs_step(db, limit=2) {
+      Ok(done1) => debug_assert(!done1, "first batch not complete yet")
+      Err(_) => panic("step1 failed")
+    }
+    // Failed batch rollback: install a temporary trigger that aborts INSERT into process_job_rows;
+    // verify process_jobs_step fails AND neither process_job_rows nor process_job_meta.cursor advances.
+    let before_rows = match db.first("SELECT COUNT(*) AS c FROM process_job_rows", []) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+    let before_cur = match db.first("SELECT cursor AS c FROM process_job_meta WHERE id=1", []) { Ok(Some(r)) => text_column(r, "c"); _ => "" }
+    debug_assert(db.exec("CREATE TRIGGER fail_pjr BEFORE UPDATE ON process_job_meta BEGIN SELECT RAISE(ABORT, 'injected'); END").is_ok(), "abort trigger")
+    match builders_legacy::process_jobs_step(db, limit=2) {
+      Ok(_) => panic("expected injected batch failure")
+      Err(_) => ()
+    }
+    debug_assert(db.exec("DROP TRIGGER fail_pjr").is_ok(), "drop abort trigger")
+    let after_fail_rows = match db.first("SELECT COUNT(*) AS c FROM process_job_rows", []) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+    let after_fail_cur = match db.first("SELECT cursor AS c FROM process_job_meta WHERE id=1", []) { Ok(Some(r)) => text_column(r, "c"); _ => "" }
+    debug_assert(after_fail_rows == before_rows && after_fail_cur == before_cur, "failed batch rolled back rows and cursor atomically")
+    // VACUUM mid-preparation (compacts rowids), then finish stepping to complete=1.
+    debug_assert(db.exec("VACUUM").is_ok(), "vacuum mid-backfill")
+    let mut done = false
+    for _ in 0..<20 {
+      if !done {
+        match builders_legacy::process_jobs_step(db, limit=2) {
+          Ok(d) => done = d
+          Err(_) => panic("step after vacuum failed")
+        }
+      }
+    }
+    debug_assert(done, "backfill completed after VACUUM")
+    // Verify list_process_jobs returns exact running+pgid set including jbig (>2^53 rowid).
+    let listed = match station_store::list_process_jobs(db) { Ok(xs) => xs; Err(e) => panic(e.message) }
+    let ids : Array[String] = []
+    for x in listed { ids.push(x.id) }
+    debug_assert(ids.contains("j1") && ids.contains("j3") && ids.contains("jbig") && !ids.contains("j2"), "exact running+pgid jobs after VACUUM & >2^53 rowid")
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  }
+}
+
+test "parity(projects-classification): need_human about pointing to a proposal entry is refused" {
+  let db = si_open_store()
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','chat','s','claude','cc','/w','t1',1,1,'ws1')", []).is_ok(), "session")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.0',1)", []).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','chat',1)", []).is_ok(), "join")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES('turn1','s1','input',10)", []).is_ok(), "turn")
+  // Entry 1: agent proposal entry (proposal column non-NULL).
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,proposal) VALUES(1,1,'100.000001','message','agent','s1','Propose Alpha',100,'{\"id\":\"p1\",\"name\":\"Alpha\"}')", []).is_ok(), "proposal entry")
+  // Entry 2: normal visible agent question (proposal column NULL).
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,proposal) VALUES(1,2,'100.000002','message','agent','s1','Should we deploy?',101,NULL)", []).is_ok(), "question entry")
+
+  let owner = wt_test_owner(station_sys::tmpdir() + "/p-proposal-test")
+  let bad_args = base_codec::json_obj([
+    ("kind", base_codec::json_str("need_human")),
+    ("need", base_codec::json_str("approve project")),
+    ("about", base_codec::json_str("100.000001")),
+  ])
+  let res_bad = post_state_at(db, owner, "s1", bad_args, false, 200L)
+  debug_assert(prop(res_bad, "isError") is Bool(true), "need_human about proposal entry must be refused")
+  let bad_txt = base_codec::json_stringify(res_bad)
+  debug_assert(bad_txt.contains("proposal"), "refusal mentions proposal: " + bad_txt)
+
+  let ok_args = base_codec::json_obj([
+    ("kind", base_codec::json_str("need_human")),
+    ("need", base_codec::json_str("confirm deploy")),
+    ("about", base_codec::json_str("100.000002")),
+  ])
+  let res_ok = post_state_at(db, owner, "s1", ok_args, false, 201L)
+  debug_assert(!(prop(res_ok, "isError") is Bool(true)), "need_human about normal question succeeds")
+  db.close()
+}
+
+test "parity(projects-jsonl-and-sync): chmod 0600 PROJECTS.jsonl is refused by read_public_under_nofollow" {
+  if station_sys::os_name() != "win32" {
+    let dir = station_sys::tmpdir() + "/pjsonl-0600-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+    debug_assert(station_sys::mkdir_p(dir), "mkdir")
+    let path = dir + "/PROJECTS.jsonl"
+    debug_assert(station_sys::write_file_mode(path, "{\"name\":\"Secret\"}\n".to_bytes(), mode=384), "write 0600 PROJECTS.jsonl")
+    match station_sys::read_public_under_nofollow(dir, "PROJECTS.jsonl", 0L, 524288L) {
+      None => ()
+      Some(_) => panic("0600 PROJECTS.jsonl must not be readable as public workspace file")
+    }
+    debug_assert(station_sys::chmod(path, 420), "chmod 0644")
+    match station_sys::read_public_under_nofollow(dir, "PROJECTS.jsonl", 0L, 524288L) {
+      Some((raw, _)) => debug_assert(raw.to_string().contains("Secret"), "0644 PROJECTS.jsonl readable")
+      None => panic("0644 PROJECTS.jsonl should be readable")
+    }
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  }
+}
+
+fn pji_raw_oracle(db : sql_db::Db) -> Array[(String, String, String, Option[Int64], Int64)] {
+  let rows = match db.all(
+    "SELECT id,session_key,name,port,pgid FROM jobs WHERE state='running' AND pgid IS NOT NULL ORDER BY started_at DESC,port,rowid",
+    [],
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  let out : Array[(String, String, String, Option[Int64], Int64)] = []
+  for r in rows {
+    let port : Option[Int64] = match sql_db::row_val(r, "port") {
+      Null => None
+      Num(v, _) => Some(v.to_int64())
+      _ => None
+    }
+    out.push((text_column(r, "id"), text_column(r, "session_key"), text_column(r, "name"), port, int_column(r, "pgid")))
+  }
+  out
+}
+
+fn pji_list_tuples(db : sql_db::Db) -> Array[(String, String, String, Option[Int64], Int64)] {
+  let jobs = match station_store::list_process_jobs(db) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  let out : Array[(String, String, String, Option[Int64], Int64)] = []
+  for j in jobs {
+    let port : Option[Int64] = match j.port { Some(p) => Some(p.to_int64()); None => None }
+    out.push((j.id, j.session_key, j.name, port, j.pgid.to_int64()))
+  }
+  out
+}
+
+fn pji_finish(db : sql_db::Db, lim : Int) -> Unit {
+  let mut done = false
+  for _ in 0..<100 {
+    if !done {
+      match builders_legacy::process_jobs_step(db, limit=lim) {
+        Ok(d) => done = d
+        Err(_) => panic("pji_finish step failed")
+      }
+    }
+  }
+  debug_assert(done, "pji_finish completed")
+}
+
+test "parity(process-jobs-index): 400-op PRNG tie oracle, rowid aliases, concurrent WAL writes, zero-write unrelated update, and NULL id" {
+  let add_sql = "INSERT OR REPLACE INTO jobs(rowid,id,token,session_key,state,pgid,name,command,cwd,port,started_at,log) VALUES(?1,?2,?3,?4,?5,?6,?7,'','',?8,?9,'')"
+  // 1. 400-op seeded PRNG fuzz (recursive_triggers OFF & ON) vs raw SQL oracle.
+  for rec_on in [false, true] {
+    let db = si_open_store()
+    debug_assert(db.exec(if rec_on { "PRAGMA recursive_triggers = ON" } else { "PRAGMA recursive_triggers = OFF" }).is_ok(), "pragma")
+    let _ = db.exec("DROP TABLE IF EXISTS process_job_meta; DROP TABLE IF EXISTS process_job_rows; DROP TABLE IF EXISTS process_job_replaced")
+    debug_assert(db.run(add_sql, [base_codec::json_int(1), base_codec::json_str("a"), base_codec::json_str("ta"), base_codec::json_str("one"), base_codec::json_str("running"), base_codec::json_int(101), base_codec::json_str("first"), base_codec::json_null(), base_codec::json_int(10)]).is_ok(), "seed a")
+    debug_assert(db.run(add_sql, [base_codec::json_int(2), base_codec::json_str("b"), base_codec::json_str("tb"), base_codec::json_str("two"), base_codec::json_str("running"), base_codec::json_int(202), base_codec::json_str("second"), base_codec::json_int(8000), base_codec::json_int(10)]).is_ok(), "seed b")
+    debug_assert(db.run(add_sql, [base_codec::json_int(3), base_codec::json_str("c"), base_codec::json_str("tc"), base_codec::json_str("other"), base_codec::json_str("running"), base_codec::json_null(), base_codec::json_str("queued"), base_codec::json_null(), base_codec::json_int(1)]).is_ok(), "seed c")
+    debug_assert(builders_legacy::process_jobs_install(db).is_ok(), "install")
+    pji_finish(db, 1)
+    debug_assert(pji_list_tuples(db) == pji_raw_oracle(db), "initial oracle match")
+
+    let mut seed : Int64 = 0x12345678L
+    let next_n = fn(n : Int) -> Int {
+      seed = (seed * 1664525L + 1013904223L) & 0xFFFFFFFFL
+      (seed % n.to_int64()).to_int()
+    }
+    let states = ["running", "exited", "stopped"]
+    for i in 0..<400 {
+      let row = next_n(25) - 5
+      let id = "j" + next_n(13).to_string()
+      let tok = "t" + next_n(11).to_string()
+      let sess = "s" + next_n(3).to_string()
+      let st = states[next_n(3)]
+      let pgid_j = if next_n(3) == 0 { base_codec::json_null() } else { base_codec::json_int(100 + next_n(30)) }
+      let port_j = if next_n(3) == 0 { base_codec::json_int(8000) } else { base_codec::json_null() }
+      let name = "name-" + i.to_string()
+      if i % 6 == 0 {
+        debug_assert(db.run("DELETE FROM jobs WHERE rowid=?1", [base_codec::json_int(row)]).is_ok(), "drop")
+      } else if i % 6 == 1 {
+        let target = next_n(25) - 5
+        debug_assert(db.run("UPDATE OR REPLACE jobs SET rowid=?1,id=?2,token=?3,session_key=?4,state=?5,pgid=?6,name=?7,port=?8,started_at=?9 WHERE rowid=?10", [base_codec::json_int(row), base_codec::json_str(id), base_codec::json_str(tok), base_codec::json_str(sess), base_codec::json_str(st), pgid_j, base_codec::json_str(name), port_j, base_codec::json_int(i), base_codec::json_int(target)]).is_ok(), "update or replace")
+      } else {
+        debug_assert(db.run(add_sql, [base_codec::json_int(row), base_codec::json_str(id), base_codec::json_str(tok), base_codec::json_str(sess), base_codec::json_str(st), pgid_j, base_codec::json_str(name), port_j, base_codec::json_int(i)]).is_ok(), "put")
+      }
+      debug_assert(pji_list_tuples(db) == pji_raw_oracle(db), "oracle mismatch at op " + i.to_string())
+    }
+    debug_assert(db.exec("INSERT OR IGNORE INTO jobs(rowid,id,token,session_key,state,pgid,name,command,cwd,port,started_at,log) VALUES(99,'a','unused','other','running',999,'','','',NULL,0,''); UPDATE jobs SET name='renamed' WHERE id='a';").is_ok(), "ignore + rename")
+    debug_assert(pji_list_tuples(db) == pji_raw_oracle(db), "post-ignore oracle match")
+    let _ = db.close()
+  }
+
+  // 2. rowid / _rowid_ / oid alias replacements (recursive_triggers OFF & ON).
+  for rec_on in [false, true] {
+    for alias in ["rowid", "_rowid_", "oid"] {
+      let db = si_open_store()
+      debug_assert(db.exec(if rec_on { "PRAGMA recursive_triggers = ON" } else { "PRAGMA recursive_triggers = OFF" }).is_ok(), "pragma")
+      let _ = db.exec("DROP TABLE IF EXISTS process_job_meta; DROP TABLE IF EXISTS process_job_rows; DROP TABLE IF EXISTS process_job_replaced")
+      debug_assert(db.run(add_sql, [base_codec::json_int(1), base_codec::json_str("a"), base_codec::json_str("ta"), base_codec::json_str("one"), base_codec::json_str("running"), base_codec::json_int(1), base_codec::json_str("a"), base_codec::json_null(), base_codec::json_int(1)]).is_ok(), "seed alias")
+      debug_assert(builders_legacy::process_jobs_install(db).is_ok(), "install alias")
+      pji_finish(db, 3)
+      debug_assert(db.exec("INSERT OR IGNORE INTO jobs(" + alias + ",id,token,session_key,state,pgid,name,command,cwd,port,started_at,log) VALUES(2,'a','unused','other','running',2,'ignored','','',NULL,2,''); UPDATE jobs SET name='renamed' WHERE id='a';").is_ok(), "ignore alias")
+      debug_assert(pji_list_tuples(db) == pji_raw_oracle(db), "alias ignore oracle")
+      debug_assert(db.exec("INSERT OR REPLACE INTO jobs(" + alias + ",id,token,session_key,state,pgid,name,command,cwd,port,started_at,log) VALUES(1,'b','tb','two','running',2,'replacement','','',NULL,2,'')").is_ok(), "replace alias")
+      let after = pji_list_tuples(db)
+      debug_assert(after == pji_raw_oracle(db) && after.length() == 1 && after[0].0 == "b", "alias replace -> b")
+      let _ = db.close()
+    }
+  }
+
+  // 3. Concurrent two-connection WAL writes during preparation (recursive_triggers OFF & ON).
+  for rec_on in [false, true] {
+    let dir = station_sys::tmpdir() + "/pji-wal-" + (if rec_on { "on-" } else { "off-" }) + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+    debug_assert(station_sys::mkdir_p(dir), "mkdir wal")
+    let path = dir + "/stillfail.db"
+    let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    let old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "schema")
+    debug_assert(old.exec(if rec_on { "PRAGMA recursive_triggers = ON" } else { "PRAGMA recursive_triggers = OFF" }).is_ok(), "pragma")
+    let _ = db.exec("DROP TABLE IF EXISTS process_job_meta; DROP TABLE IF EXISTS process_job_rows; DROP TABLE IF EXISTS process_job_replaced")
+    for i in 1..<9 {
+      let pg = if i % 2 == 1 { base_codec::json_int(i) } else { base_codec::json_null() }
+      let k = "old-" + i.to_string()
+      debug_assert(db.run(add_sql, [base_codec::json_int(i), base_codec::json_str(k), base_codec::json_str(k), base_codec::json_str("one"), base_codec::json_str("running"), pg, base_codec::json_str("old"), base_codec::json_null(), base_codec::json_int(i)]).is_ok(), "seed old")
+    }
+    debug_assert(builders_legacy::process_jobs_install(db).is_ok(), "install wal")
+    match builders_legacy::process_jobs_step(db, limit=2) { Ok(d) => debug_assert(!d, "partial step"); Err(_) => panic("step failed") }
+    debug_assert(old.exec("UPDATE jobs SET rowid=-10 WHERE id='old-7'; UPDATE jobs SET pgid=200 WHERE id='old-8'; DELETE FROM jobs WHERE id='old-1';").is_ok(), "concurrent mutations")
+    debug_assert(old.run(add_sql, [base_codec::json_int(1000), base_codec::json_str("new"), base_codec::json_str("new"), base_codec::json_str("two"), base_codec::json_str("running"), base_codec::json_int(1000), base_codec::json_str("new"), base_codec::json_null(), base_codec::json_int(10)]).is_ok(), "concurrent insert")
+    pji_finish(db, 2)
+    debug_assert(pji_list_tuples(db) == pji_raw_oracle(db), "post-concurrent oracle match")
+    debug_assert(old.exec("UPDATE jobs SET state='exited' WHERE id='old-3'").is_ok(), "exit old-3")
+    debug_assert(pji_list_tuples(db) == pji_raw_oracle(db), "post-exit oracle match")
+    let _ = old.close()
+    let _ = db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  }
+
+  // 4. Unrelated update on running job does not rewrite process_job_rows.
+  let udb = si_open_store()
+  let _ = udb.exec("DROP TABLE IF EXISTS process_job_meta; DROP TABLE IF EXISTS process_job_rows; DROP TABLE IF EXISTS process_job_replaced")
+  debug_assert(udb.run(add_sql, [base_codec::json_int(1), base_codec::json_str("a"), base_codec::json_str("a"), base_codec::json_str("one"), base_codec::json_str("running"), base_codec::json_int(1), base_codec::json_str("a"), base_codec::json_null(), base_codec::json_int(1)]).is_ok(), "seed udb")
+  debug_assert(builders_legacy::process_jobs_install(udb).is_ok(), "install udb")
+  pji_finish(udb, 3)
+  debug_assert(
+    udb.exec(
+      "CREATE TEMP TABLE process_job_writes (n INTEGER);" +
+      "CREATE TEMP TRIGGER process_job_added AFTER INSERT ON main.process_job_rows BEGIN INSERT INTO process_job_writes VALUES(1); END;" +
+      "CREATE TEMP TRIGGER process_job_removed AFTER DELETE ON main.process_job_rows BEGIN INSERT INTO process_job_writes VALUES(1); END;" +
+      "UPDATE jobs SET name='new', pgid=2 WHERE id='a';",
+    ).is_ok(),
+    "unrelated update",
+  )
+  let writes = match udb.first("SELECT COUNT(*) AS n FROM process_job_writes", []) { Ok(Some(r)) => int_column(r, "n"); _ => -1L }
+  debug_assert(writes == 0L, "unrelated update must not rewrite process_job_rows, got " + writes.to_string())
+  debug_assert(pji_list_tuples(udb) == pji_raw_oracle(udb), "post-unrelated oracle")
+  let _ = udb.close()
+
+  // 5. Readiness check and process groups share one WAL read snapshot (`process-jobs-index.test.ts:110-141`).
+  let sdir = station_sys::tmpdir() + "/pji-snap-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(sdir), "mkdir snap")
+  let spath = sdir + "/stillfail.db"
+  let sdb = match sql_db::Db::create(spath) { Ok(d) => d; Err(e) => panic(e.message) }
+  let old = match sql_db::Db::attach(spath) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(sdb, 1).is_ok(), "init snap")
+  let _ = sdb.exec("DROP TABLE IF EXISTS process_job_meta; DROP TABLE IF EXISTS process_job_rows; DROP TABLE IF EXISTS process_job_replaced")
+  debug_assert(sdb.run(add_sql, [base_codec::json_int(1), base_codec::json_str("first"), base_codec::json_str("first"), base_codec::json_str("one"), base_codec::json_str("running"), base_codec::json_int(1), base_codec::json_str("first"), base_codec::json_null(), base_codec::json_int(1)]).is_ok(), "seed first")
+  debug_assert(builders_legacy::process_jobs_install(sdb).is_ok(), "install snap")
+  pji_finish(sdb, 10)
+  let mut mutated = false
+  sdb.set_query_observer(Some(fn(sql : String, _ : Array[base_codec::Json], _ : Int, _ : Int) -> Unit {
+    if !mutated && sql.starts_with("SELECT version, complete FROM process_job_meta") {
+      mutated = true
+      debug_assert(old.exec("UPDATE jobs SET pgid = NULL WHERE id = 'first'").is_ok(), "old update first")
+      debug_assert(old.run(add_sql, [base_codec::json_int(2), base_codec::json_str("later"), base_codec::json_str("later"), base_codec::json_str("two"), base_codec::json_str("running"), base_codec::json_int(2), base_codec::json_str("later"), base_codec::json_null(), base_codec::json_int(2)]).is_ok(), "old insert later")
+    }
+  }))
+  let snap1 = match station_store::list_process_jobs(sdb) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  sdb.set_query_observer(None)
+  debug_assert(mutated, "observer fired on process_job_meta read")
+  debug_assert(snap1.length() == 1 && snap1[0].id == "first", "first call sees consistent snapshot [first]")
+  let snap2 = match station_store::list_process_jobs(sdb) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(snap2.length() == 1 && snap2[0].id == "later", "second call sees committed [later]")
+  let _ = old.close()
+  let _ = sdb.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(sdir)
+}
+
+// Mirrors `station/test/projects-classification.test.ts:667-760,965-978`:
+// reader emits project/projectLocked/tags/proposal, R4/R5 origin-lock isolation,
+// and dismiss with markCross:true preserves existing locked project.
+test "parity(projects-classification): reader project/projectLocked/tags/proposal, R4/R5 origin isolation, and dismiss markCross on locked chat" {
+  let db = si_open_store()
+  debug_assert(read_indexes(db).is_ok(), "install read indexes")
+  // Seed sessions & home threads: sNone (NULL), sCross (""), sNamed ("still.fail", locked=1),
+  // sOwn (home="Own" lock=0, origin="Origin" lock=1), sNullLocked (home=NULL lock=1, origin="Origin" lock=0).
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES" +
+      " ('sNone','chat','thread','claude','cc','/w/1','t1',10,10,'ws-1')," +
+      " ('sCross','chat','thread','claude','cc','/w/2','t2',20,20,'ws-1')," +
+      " ('sNamed','chat','thread','claude','cc','/w/3','t3',30,30,'ws-1')," +
+      " ('sOwn','chat','thread','claude','cc','/w/4','t4',40,40,'ws-1')," +
+      " ('sNullLocked','chat','thread','claude','cc','/w/5','t5',50,50,'ws-1');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,project,project_locked,tags,created_at) VALUES" +
+      " (1,'chat','CHAT','1.1','sNone',NULL,0,NULL,10)," +
+      " (2,'chat','CHAT','2.1','sCross','',0,'[\"misc\"]',20)," +
+      " (3,'chat','CHAT','3.1','sNamed','still.fail',1,'[\"backend\",\"pr1\"]',30)," +
+      " (4,'chat','CHAT','4.1','sOwn','Own',0,NULL,40)," +
+      " (5,'slack','C-R4','1700000001.000100',NULL,'Origin',1,NULL,41)," +
+      " (6,'chat','CHAT','5.1','sNullLocked',NULL,1,NULL,50)," +
+      " (7,'slack','C-R5','1700000002.000100',NULL,'Origin',0,NULL,51);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES" +
+      " (1,'sNone','chat',10),(2,'sCross','chat',20),(3,'sNamed','chat',30)," +
+      " (4,'sOwn','chat',40),(5,'sOwn','slack',41),(6,'sNullLocked','chat',50),(7,'sNullLocked','slack',51);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,proposal,at) VALUES" +
+      " (3,1,'message','3.2','agent','sNamed','propose','{\"id\":\"p1\",\"name\":\"new-proj\",\"status\":\"pending\",\"note\":\"New project note\",\"refs\":[\"https://github.com/AFK-surf/monoid\"]}',35);",
+    ).is_ok(),
+    "seed classification fixture",
+  )
+
+  let viewer = base_codec::json_obj([
+    ("sub", base_codec::json_str("u1")),
+    ("email", base_codec::json_str("ada@example.com")),
+    ("name", base_codec::json_str("Ada")),
+    ("role", base_codec::json_str("member")),
+    ("workspace", base_codec::json_str("ws-1")),
+    ("device", base_codec::json_str("d1")),
+  ])
+  let ask = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("viewer", viewer),
+      ("archived", base_codec::json_bool(false)),
+      ("words", base_codec::json_obj([])),
+    ])),
+  ])
+  let sh_dir = station_sys::tmpdir() + "/pc-sh-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(sh_dir), "mkdir sh_dir")
+  debug_assert(host_native::acquire_shell(sh_dir + "/shell"), "acquire_shell")
+  let chats_val = match readops_chats::viewer_chat_list(db, builders_core::ShellClient::new(), sh_dir, "/", ask) {
+    Ok(v) => v
+    Err(e) => {
+      host_native::release_shell()
+      panic("viewer_chat_list failed: " + readops_core::read_error_message(e))
+    }
+  }
+  host_native::release_shell()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(sh_dir)
+  let by_id : Map[String, base_codec::Json] = Map::new()
+  match chats_val {
+    Arr(xs) => {
+      for row in xs {
+        let cid = field(row, "id")
+        if cid != "" { by_id.set(cid, row) }
+      }
+    }
+    _ => panic("expected array from shared_chats")
+  }
+  // sNone: no project, no tags
+  let r_none = by_id.get("sNone").unwrap_or(base_codec::json_null())
+  debug_assert(base_codec::json_get(r_none, "project").is_none(), "sNone omits project")
+  debug_assert(base_codec::json_get(r_none, "tags").is_none(), "sNone omits tags")
+  // sCross: project == "", tags == ["misc"]
+  let r_cross = by_id.get("sCross").unwrap_or(base_codec::json_null())
+  debug_assert(field(r_cross, "project") == "", "sCross project empty string")
+  // sNamed: project == "still.fail", projectLocked == true
+  let r_named = by_id.get("sNamed").unwrap_or(base_codec::json_null())
+  debug_assert(field(r_named, "project") == "still.fail", "sNamed project")
+  debug_assert(prop(r_named, "projectLocked") is Bool(true), "sNamed projectLocked true")
+  // R4 Item 4: own unlocked thread ("Own") MUST NOT inherit projectLocked=true from locked Slack origin ("Origin").
+  let r_own = by_id.get("sOwn").unwrap_or(base_codec::json_null())
+  debug_assert(field(r_own, "project") == "Own", "R4 own project wins: " + base_codec::json_stringify(r_own))
+  debug_assert(!(prop(r_own, "projectLocked") is Bool(true)), "R4 unlocked own must not inherit projectLocked=true")
+  // R5 Item 6: own NULL+locked thread MUST NOT inherit "Origin" from unlocked Slack origin, and MUST emit projectLocked=true.
+  let r_null_locked = by_id.get("sNullLocked").unwrap_or(base_codec::json_null())
+  debug_assert(base_codec::json_get(r_null_locked, "project").is_none(), "R5 NULL+locked must not inherit origin project: " + base_codec::json_stringify(r_null_locked))
+  debug_assert(prop(r_null_locked, "projectLocked") is Bool(true), "R5 NULL+locked emits projectLocked=true")
+
+  // Dismissing a proposal with markCross=true on already classified & locked thread preserves project & project_locked=1.
+  let dismiss_res = match resolve_proposal_in_db(
+    db,
+    "3",
+    "1",
+    base_codec::json_int(3),
+    base_codec::json_int(1),
+    "dismiss",
+    None,
+    None,
+    None,
+    None,
+    true,
+    "ada@example.com",
+    100L,
+  ) {
+    Ok(v) => v
+    Err((_, e)) => panic("resolve_proposal_in_db dismiss failed: " + e)
+  }
+  debug_assert(field(dismiss_res.proposal, "status") == "dismissed", "proposal dismissed")
+  let t3 = match db.first("SELECT project, project_locked FROM threads WHERE id = 3", []) {
+    Ok(Some(r)) => r
+    _ => panic("thread 3 missing")
+  }
+  debug_assert(text_column(t3, "project") == "still.fail" && int_column(t3, "project_locked") == 1L, "markCross dismiss preserves locked project")
+  let _ = db.close()
+}

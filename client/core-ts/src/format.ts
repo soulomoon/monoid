@@ -413,15 +413,20 @@ export function plainText(text: string): string {
 export const splitWhitespace = titles.splitWhitespace;
 
 
-/// Where a Slack, Feishu, Comma or group thread is, in words (titles.ts placeName); null for a still.fail chat.
+/// Where a Slack, Feishu, WeChat, Comma or group thread is, in words (titles.ts placeName); null for a still.fail chat.
 export function placeName(surface: string, channel: string, channelName: string): string | null {
-  return titles.placeName(surface, channel, channelName, { directMessage: tr(current(), "core-views.direct_message"), feishu: tr(current(), "core-logic.format.thread.feishu") });
+  return titles.placeName(surface, channel, channelName, {
+    directMessage: tr(current(), "core-views.direct_message"),
+    feishu: tr(current(), "core-logic.format.thread.feishu"),
+    weixin: tr(current(), "core-logic.format.thread.weixin"),
+  });
 }
 
-/// The platform of a thread that is not a still.fail chat, by its surface (`feishu:…`, `comma:…`, `group:…`, else
-/// Slack's) or a Feishu chat's id: a Place's `surface`, the mark the app draws it with.
-export function placeKind(surface: string, channel: string): "feishu" | "comma" | "group" | "slack" {
+/// The platform of a thread that is not a still.fail chat, by its surface (`feishu:…`, `weixin:…`, `comma:…`, `group:…`, else
+/// Slack's) or a Feishu/WeChat chat's id: a Place's `surface`, the mark the app draws it with.
+export function placeKind(surface: string, channel: string): "feishu" | "weixin" | "comma" | "group" | "slack" {
   if (surface.startsWith("feishu:") || isFeishuChat(channel)) return "feishu";
+  if (surface.startsWith("weixin:") || isWeixinChat(channel)) return "weixin";
   if (surface.startsWith("comma:")) return "comma";
   if (surface.startsWith("group:")) return "group";
   return "slack";
@@ -454,13 +459,24 @@ export function threadName(threads: unknown[], channel: string, threadTs: string
 /// A Feishu chat's id (`oc_…`).
 export const isFeishuChat = titles.isFeishuChat;
 
-/// "C0OPS/1727.0001" → its channel and thread; a Feishu chat's "oc_…/om_…" (or a topic's "omt_…") too.
+/// A WeChat chat's id (`…@im.wechat` or `wxid_…`).
+export const isWeixinChat = titles.isWeixinChat;
+
+/// "C0OPS/1727.0001" → its channel and thread; a Feishu chat's "oc_…/om_…" or a WeChat chat's "…@im.wechat/…" too.
 export function splitThread(address: string): [string, string] | null {
   const slash = address.indexOf("/");
   if (slash < 0) return null;
   const channel = address.slice(0, slash);
   const ts = address.slice(slash + 1);
   if (isFeishuChat(channel)) return /^[A-Za-z0-9_-]+$/.test(ts) ? [channel, ts] : null;
+  if (isWeixinChat(channel)) {
+    if (ts === channel) return [channel, ts];
+    if (ts.startsWith(`${channel}.`)) {
+      const rest = ts.slice(channel.length + 1);
+      return /^[A-Za-z0-9._-]+$/.test(rest) ? [channel, ts] : null;
+    }
+    return !isWeixinChat(ts) && /^[A-Za-z0-9._-]+$/.test(ts) ? [channel, ts] : null;
+  }
   const dot = ts.indexOf(".");
   const valid = /^[A-Z0-9]+$/.test(channel) && dot > 0 && dot < ts.length - 1 && /^[0-9]+$/.test(ts.slice(0, dot)) && /^[0-9]+$/.test(ts.slice(dot + 1));
   return valid ? [channel, ts] : null;
@@ -516,6 +532,9 @@ export function place(threads: unknown[], address: string, offsetMin: number, wo
   if (isFeishuChat(channel) || surface?.startsWith("feishu:")) {
     const connect = surface?.startsWith("feishu:") ? workspaces.get(surface) : undefined;
     return { name: n, surface: "feishu", session, url: feishuChatUrl(connect?.url ?? feishuApplink(null), channel) };
+  }
+  if (isWeixinChat(channel) || surface?.startsWith("weixin:")) {
+    return { name: str(get(thread, "channelName")) || tr(current(), "core-logic.format.thread.weixin"), surface: "weixin", session };
   }
   // A Comma Task is in no channel (`TASK`) and opens in no Slack: Comma by name (placeName's) and mark (originOf's rule),
   // with validated web/app links when Comma gave them.
@@ -648,7 +667,7 @@ export function connection(state: unknown, kind?: string | null): [string, strin
     case "disabled":
       return [said("core-logic.format.connection.disabled"), "offline"];
     default:
-      return [said(kind === "feishu" ? "core-logic.format.connection.no_feishu" : kind === "comma" ? "core-logic.format.connection.no_comma" : kind === "group" ? "core-logic.format.connection.no_group" : "core-logic.format.connection.no_slack"), "offline"];
+      return [said(kind === "feishu" ? "core-logic.format.connection.no_feishu" : kind === "weixin" ? "core-logic.format.connection.no_weixin" : kind === "comma" ? "core-logic.format.connection.no_comma" : kind === "group" ? "core-logic.format.connection.no_group" : "core-logic.format.connection.no_slack"), "offline"];
   }
 }
 

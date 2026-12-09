@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { loadAddon } from "../../../../station/src/mesh/endpoint.ts";
+import { sfb1Open } from "../../../../station/src/replica/crypto.ts";
 import { adminRaw, makeGrantKeysAndSigner, openAdminConn } from "./member-door.ts";
 import { setupRetireHarness, skip, given, readJson, pair, chat, texts, closers } from "./fault-replica-retire-harness.ts";
 
@@ -20,13 +21,13 @@ setupRetireHarness();
 
 const json = (b: Buffer) => JSON.parse(b.toString("utf8"));
 
-/// alpha's copy kept under beta's data, its newest head of at least `chats` chats.
-const keptOn = (data: string, origin: string, chats: number) => {
+/// alpha's copy kept under beta's data, its newest head of at least `chats` chats and `messages` messages.
+const keptOn = (data: string, origin: string, chats: number, messages = 2) => {
   const kept = join(data, "replicas", "w1", origin);
   if (!existsSync(kept)) return null;
   for (const gen of readdirSync(kept)) {
     const h = readJson(join(kept, gen, "head.json"));
-    if (h !== null && h.chats >= chats) return h;
+    if (h !== null && h.chats >= chats && h.messages >= messages && Array.isArray(h.batches) && h.batches.length >= 1) return h;
   }
   return null;
 };
@@ -183,15 +184,23 @@ test("a lost station's copy brought from an S3 target, opened as its worker seal
   const [alpha, beta] = stations;
   const both = () => `alpha: ${alpha.err()}\nbeta: ${beta.err()}`;
   const one = await chat(alpha.door, store(a.data), "cc", "the chat kept in S3", both);
-  const tag = (s: string) => createHmac("sha256", Buffer.from(encryptionKey, "hex")).update(s).digest("hex").slice(0, 32);
-  const base = `pfx/${tag("ws:w1")}/${tag(`origin:${a.id}`)}/`;
+  const key = Buffer.from(encryptionKey, "hex");
+  const tag = (s: string) => createHmac("sha256", key).update(s).digest("hex").slice(0, 32);
+  const originTag = tag(`origin:${a.id}`);
+  const base = `pfx/${tag("ws:w1")}/${originTag}/`;
   const gen = await given("alpha's copy whole in S3", () => {
-    const heads = [...s3.objects.keys()].filter((k) => k.startsWith(base + "head/"));
-    const own = join(a.data, "replica", "own", "w1");
-    if (heads.length === 0 || !existsSync(own)) return null;
-    for (const g of readdirSync(own)) {
-      const h = readJson(join(own, g, "head.json"));
-      if (h?.chats >= 1 && heads.includes(`${base}head/${g}.enc`) && h.batches.every((x: string) => s3.objects.has(`${base}log/${g}/${x}.enc`))) return g;
+    for (const [k, enc] of s3.objects) {
+      if (!k.startsWith(base + "head/") || !k.endsWith(".enc")) continue;
+      const g = k.slice((base + "head/").length, -".enc".length);
+      const h = JSON.parse(sfb1Open(key, { ws: "w1", origin: originTag, logicalPath: `head/${g}` }, enc).toString("utf8"));
+      if (
+        h?.chats >= 1 &&
+        h?.messages >= 2 &&
+        !h.partial &&
+        Array.isArray(h.batches) &&
+        h.batches.length >= 1 &&
+        h.batches.every((x: string) => s3.objects.has(`${base}log/${g}/${x}.enc`))
+      ) return g;
     }
     return null;
   }, both, 90_000);

@@ -1,0 +1,553 @@
+// FB-66: live MCP heard-count tracking across real AgentsDoor/driver turns, 3-miss
+// tools-unreachable auto-retry / 5s backoff / failover, 1h `tools_out` pool pass-over
+// (2 profiles of a runtime pass the whole runtime over), paid-to-billed guard, and
+// 4h once-per-session `station.notice.toolsOutOfReach` notice (`station/src/sessions/accounts.ts`,
+// `station/src/sessions/hub.ts`, `sessions_actors/src/actor_run_turn.pion`).
+
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_drivers"
+import "station_ops"
+import "station_store"
+
+let TOOLS_OUT_FOR_MS : Int64 = 60L * 60000L
+let TOOLS_OUT_RUNTIME : Int = 2
+let TOOLS_OUT_TOLD_MS : Int64 = 4L * 60L * 60000L
+let TOOLS_RETRY_DELAY_MS : Int64 = 5000L
+
+struct PendingToolsRetry {
+  key : String
+  due_ms : Int64
+  thread_id : Int64
+  trigger_ts : String
+  pending : Option[PendingInput]
+}
+
+struct ToolsReachState {
+  // Per-session count of authenticated MCP `tools/list` and `tools/call` requests (`mcp.ts` `heardBy`).
+  heard : Map[String, Int]
+  // Per-process baseline recorded ONLY when a new process is opened (never overwritten on warm reuse):
+  // `session_key -> (runtime, heard_count_at_process_open)`.
+  proc_heard : Map[String, (String, Int)]
+  // Handed-over sessions whose snapshot explicitly marked `toolsUnheard: true`.
+  handed_unheard : Map[String, Bool]
+  // `(profile + "\0" + runtime) -> marked_at_ms` (passed over for `TOOLS_OUT_FOR_MS`).
+  tools_out : Map[String, Int64]
+  // `session_key -> last_told_at_ms` (`TOOLS_OUT_TOLD_MS` cooldown for pinned/no-fallback notice).
+  tools_out_told : Map[String, Int64]
+  // `session_key -> consecutive unheard restarts` (0 = 1st miss -> immediate restart, 1 = 2nd miss -> 5s backoff, 2 = 3rd miss -> failover).
+  restarts : Map[String, Int]
+  // Deferred 5s backoff retries (`session_key -> PendingToolsRetry`), fired by monotonic clock in `fire_due_waiting`.
+  retry_due : Map[String, PendingToolsRetry]
+}
+
+fn ToolsReachState::new() -> ToolsReachState {
+  ToolsReachState::{
+    heard: Map::new(),
+    proc_heard: Map::new(),
+    handed_unheard: Map::new(),
+    tools_out: Map::new(),
+    tools_out_told: Map::new(),
+    restarts: Map::new(),
+    retry_due: Map::new(),
+  }
+}
+
+fn ToolsReachState::note_mcp_heard(self : ToolsReachState, session : String) -> Unit {
+  if session == "" { return }
+  self.heard.set(session, self.heard.get(session).unwrap_or(0) + 1)
+}
+
+fn mcp_note_method_heard(owner : TurnOwner, session : String, method : String) -> Unit {
+  if method == "tools/list" || method == "tools/call" {
+    owner.failover.tools.note_mcp_heard(session)
+  }
+}
+
+fn ToolsReachState::heard_of(self : ToolsReachState, session : String) -> Int {
+  self.heard.get(session).unwrap_or(0)
+}
+
+fn ToolsReachState::note_process_opened(self : ToolsReachState, session : String, runtime : String) -> Unit {
+  if session == "" || runtime == "codex" {
+    let _ = self.proc_heard.remove(session)
+    return
+  }
+  self.proc_heard.set(session, (runtime, self.heard_of(session)))
+}
+
+fn ToolsReachState::note_warm_process_opened(self : ToolsReachState, session : String, runtime : String, adopted : Bool) -> Unit {
+  if adopted {
+    let was_unheard = self.handed_unheard.get(session).unwrap_or(false)
+    let _ = self.handed_unheard.remove(session)
+    if was_unheard {
+      self.note_process_opened(session, runtime)
+    } else {
+      let _ = self.proc_heard.remove(session)
+    }
+    return
+  }
+  self.note_process_opened(session, runtime)
+}
+
+fn ToolsReachState::clear_process_heard(self : ToolsReachState, session : String) -> Unit {
+  let _ = self.proc_heard.remove(session)
+}
+
+fn ToolsReachState::is_process_unheard(self : ToolsReachState, session : String) -> Bool {
+  match self.proc_heard.get(session) {
+    Some((rt, h)) => rt != "codex" && self.heard_of(session) == h
+    None => false
+  }
+}
+
+fn tools_out_key(profile : String, runtime : String) -> String {
+  profile + "\u{0000}" + runtime
+}
+
+fn ToolsReachState::mark_tools_out(self : ToolsReachState, profile : String, runtime : String, now_ms : Int64) -> Unit {
+  if profile == "" || runtime == "" { return }
+  self.tools_out.set(tools_out_key(profile, runtime), now_ms)
+}
+
+fn ToolsReachState::is_tools_out(self : ToolsReachState, profile : String, runtime : String, now_ms : Int64) -> Bool {
+  if self.tools_out.length() == 0 { return false }
+  let expired : Array[String] = []
+  let mut own = false
+  let mut of_runtime = 0
+  let suffix = "\u{0000}" + runtime
+  let target = tools_out_key(profile, runtime)
+  for mark in self.tools_out.keys() {
+    let at = self.tools_out[mark]
+    if now_ms - at > TOOLS_OUT_FOR_MS {
+      expired.push(mark)
+      continue
+    }
+    if mark.ends_with(suffix) {
+      of_runtime += 1
+      if mark == target { own = true }
+    }
+  }
+  for k in expired { let _ = self.tools_out.remove(k) }
+  own || of_runtime >= TOOLS_OUT_RUNTIME
+}
+
+fn ToolsReachState::tools_reached(self : ToolsReachState, profile : String, runtime : String) -> Unit {
+  if self.tools_out.length() == 0 || profile == "" || runtime == "" { return }
+  let _ = self.tools_out.remove(tools_out_key(profile, runtime))
+}
+
+fn ToolsReachState::reset_restarts(self : ToolsReachState, key : String) -> Unit {
+  let _ = self.restarts.remove(key)
+  let _ = self.retry_due.remove(key)
+}
+
+fn ToolsReachState::cancel_retry(self : ToolsReachState, key : String) -> Bool {
+  let had = self.retry_due.contains(key)
+  let _ = self.restarts.remove(key)
+  let _ = self.retry_due.remove(key)
+  had
+}
+
+fn ToolsReachState::next_retry_delay_ms(self : ToolsReachState, now_mono_ms : Int64, is_held~ : (String) -> Bool = fn(_ : String) -> Bool { false }) -> Int64 {
+  let mut best = -1L
+  for k in self.retry_due.keys() {
+    if is_held(k) { continue }
+    let due = self.retry_due[k].due_ms
+    let left = if due > now_mono_ms { due - now_mono_ms } else { 0L }
+    if best < 0L || left < best { best = left }
+  }
+  best
+}
+
+fn ToolsReachState::take_due_retries(self : ToolsReachState, now_mono_ms : Int64, is_held~ : (String) -> Bool = fn(_ : String) -> Bool { false }) -> Array[PendingToolsRetry] {
+  let ready : Array[PendingToolsRetry] = []
+  let drop : Array[String] = []
+  for k in self.retry_due.keys() {
+    if is_held(k) { continue }
+    let item = self.retry_due[k]
+    if item.due_ms <= now_mono_ms {
+      ready.push(item)
+      drop.push(k)
+    }
+  }
+  for k in drop { let _ = self.retry_due.remove(k) }
+  ready
+}
+
+enum ToolsUnheardOutcome {
+  ToolsHandled
+  ToolsGiveUp
+  ToolsNotUnheard
+}
+
+fn maybe_post_tools_out_notice(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  ran_on : String,
+  runtime : String,
+  now_ms : Int64,
+) -> Bool {
+  let expired : Array[String] = []
+  for k in owner.failover.tools.tools_out_told.keys() {
+    if now_ms - owner.failover.tools.tools_out_told[k] >= TOOLS_OUT_TOLD_MS {
+      expired.push(k)
+    }
+  }
+  for k in expired { let _ = owner.failover.tools.tools_out_told.remove(k) }
+  if owner.failover.tools.tools_out_told.contains(key) { return false }
+  owner.failover.tools.tools_out_told.set(key, now_ms)
+  let cfg = match failover_disk_json(w_opt, owner.data + "/config.json") { Ok(c) => c; Err(_) => base_codec::json_obj([]) }
+  let row = match db.first("SELECT profile FROM sessions WHERE key=?1", [base_codec::json_str(key)]) { Ok(Some(r)) => Some(r); _ => None }
+  let pid = match row { Some(r) => text_column(r, "profile"); None => ran_on }
+  let prof_label = profile_label_in_cfg(cfg, pid)
+  let rt_title = runtime_title_of(runtime)
+  let lang = failover_words(w_opt, owner.data)
+  let said = "⚠️ " + lang.tr("station.notice.toolsOutOfReach", [("runtime", rt_title), ("profile", prof_label)])
+  let code = station_ops::notice_code(
+    "station.notice.toolsOutOfReach",
+    args=[("runtime", base_codec::json_str(rt_title)), ("profile", base_codec::json_str(prof_label))],
+    failed=true,
+  )
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let thread = match session_notice_thread(t, key)? { Some(id) => id; None => return Ok(false) }
+    let msg = station_store::NewMessage::{
+      thread: thread,
+      ts: None,
+      author_kind: "station",
+      author: "station",
+      agent_identity: None,
+      text: Some(said),
+      attachments: None,
+      quotes: None,
+      declared: None,
+      client: None,
+      card: None,
+      options: None,
+      proposal: None,
+      at: now_ms,
+    }
+    let _ = station_store::insert_message_in_tx(t, msg, notice=Some(station_store::EntryNotice::coded(code)))?
+    Ok(true)
+  })
+  true
+}
+
+fn is_profile_paid_in_cfg(w_opt : Option[World], cfg : base_codec::Json, data : String, id : String, runtime : String) -> Bool {
+  match failover_profile_config(w_opt, cfg, data, id, runtime) {
+    Ok(p) => !station_drivers::billed_per_use(p)
+    Err(_) => false
+  }
+}
+
+fn tools_unreachable_switch(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  ran_on : String,
+  runtime : String,
+  now_ms : Int64,
+) -> Option[(String, String)] {
+  let row = match db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let left = if ran_on != "" { ran_on } else { text_column(row, "profile") }
+  owner.failover.tools.mark_tools_out(left, runtime, now_ms)
+  let cfg = match failover_disk_json(w_opt, owner.data + "/config.json") { Ok(c) => c; Err(_) => base_codec::json_obj([]) }
+  let cur_prof = text_column(row, "profile")
+  let cur_rt = text_column(row, "runtime")
+  if cur_prof != left || cur_rt != runtime {
+    return Some((profile_label_in_cfg(cfg, left), profile_label_in_cfg(cfg, cur_prof)))
+  }
+  let pinned = !(sql_db::row_val(row, "profile_pinned") is Num(n, _) && n == 0.0)
+  if pinned { return None }
+  let paid = is_profile_paid_in_cfg(w_opt, cfg, owner.data, left, runtime)
+  let home = failover_home_ws(w_opt, owner.data)
+  let ws = optional(text_column(row, "ws"))
+  let model = optional(text_column(row, "model"))
+  let listed = parse_session_profiles(row)
+  let (eff_listed, strict) = resolve_pool_scope(w_opt, cfg, owner.data, runtime, model, listed, ws, home)
+  let same_next = select_profile_with_config(w_opt, db, owner, cfg, home, now_ms, runtime, model, ws, eff_listed, [left], strict, only_paid=paid)
+  match same_next {
+    Ok(next_p) => {
+      match commit_account_switch_tx(db, owner, key, left, next_p.id, now_ms) {
+        Some(_) => {
+          owner.borrow.release_slot(key)
+          let from_l = profile_label_in_cfg(cfg, left)
+          let to_l = profile_label_in_cfg(cfg, next_p.id)
+          post_account_switch_notice(w_opt, db, owner.data, key, from_l, to_l, now_ms)
+          return Some((from_l, to_l))
+        }
+        None => return None
+      }
+    }
+    Err(_) => ()
+  }
+  if eff_listed.length() > 0 { return None }
+  match select_profile_across_with_config(w_opt, db, owner, cfg, home, now_ms, runtime, model, ws, [], [left], true, only_paid=paid) {
+    Ok((next_rt, next_p)) => {
+      match commit_account_switch_tx(db, owner, key, left, next_p.id, now_ms, next_runtime=Some(next_rt)) {
+        Some(_) => {
+          owner.borrow.release_slot(key)
+          let from_l = profile_label_in_cfg(cfg, left)
+          let to_l = profile_label_in_cfg(cfg, next_p.id)
+          post_account_switch_notice(w_opt, db, owner.data, key, from_l, to_l, now_ms)
+          Some((from_l, to_l))
+        }
+        None => None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn start_tools_resume_turn(
+  w_opt : Option[World],
+  s_opt : Option[Scope],
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  prev_turn : String,
+  thread_val : base_codec::Json,
+  thread_id : Int64,
+  trigger_ts : String,
+  pending : Option[PendingInput],
+  now_ms : Int64,
+  finish_prev : Bool,
+  on_start~ : Option[(Map[String, base_codec::Json], String, String, Array[String]) -> Result[Unit, String]] = None,
+) -> Bool {
+  let k = base_codec::json_str(key)
+  let srow = match db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=?1)", [k]) {
+    Ok(Some(r)) => r
+    _ => return false
+  }
+  let turn = match w_opt { Some(w) => new_id(w); None => "tools-retry-" + now_ms.to_string() + "-" + owner.failover.tools.restarts.get(key).unwrap_or(0).to_string() }
+  if turn == "" { return false }
+  if finish_prev {
+    match finish_with(w_opt, engine, db, key, prev_turn, None, now_ms, keep_running=true) {
+      Err(_) => return false
+      Ok(_) => ()
+    }
+  }
+  let by = base_codec::json_obj([("profile", sql_db::row_val(srow, "profile")), ("thread", thread_val)])
+  engine.app.gen().counters.now = now_ms.to_double()
+  match engine.store("startTurnFor", [base_codec::json_str(turn), k, base_codec::json_str("resume"), by]) {
+    Err(_) => {
+      let _ = engine.store("setRunning", [k, base_codec::json_bool(false)])
+      return false
+    }
+    Ok(_) => ()
+  }
+  let prompt = user_line(station_drivers::TOOLS_LOST)
+  let res = match on_start {
+    Some(cb) => cb(srow, turn, prompt, [])
+    None => match (w_opt, s_opt) {
+      (Some(w), Some(s)) => start_runner(w, s, engine, db, owner, srow, key, turn, prompt, false)
+      _ => Err("no runner context")
+    }
+  }
+  match res {
+    Ok(_) => {
+      if owner.active.contains(key) {
+        owner.active[key].thread_id = thread_id
+        owner.active[key].trigger_ts = trigger_ts
+        owner.active[key].pending = pending
+      }
+      true
+    }
+    Err(err) => {
+      let _ = finish_with(w_opt, engine, db, key, turn, Some(err), now_ms, comma_bridge=Some(owner.comma_bridge.clone()), group_bridge=Some(owner.group_bridge.clone()), data=owner.data, s_opt=s_opt, opener=owner.opener)
+      false
+    }
+  }
+}
+
+fn note_tools_turn_declared(db : sql_db::Db, owner : TurnOwner, key : String, run : Running) -> Unit {
+  let row = match db.first("SELECT declared FROM turns WHERE id=?1 AND session_key=?2", [base_codec::json_str(run.turn), base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    _ => return
+  }
+  let dec = text_column(row, "declared")
+  if dec == "all_done" || dec == "need_help" || dec == "need_human" || dec == "final" || dec == "block" {
+    let rt = match db.first("SELECT runtime FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(sr)) => text_column(sr, "runtime")
+      _ => ""
+    }
+    owner.failover.tools.tools_reached(run.profile, rt)
+    owner.failover.tools.reset_restarts(key)
+  }
+}
+
+fn post_no_result_notice(w_opt : Option[World], db : sql_db::Db, data : String, key : String, now_ms : Int64) -> Unit {
+  let lang = failover_words(w_opt, data)
+  let said = lang.tr("station.notice.noResult", [])
+  let code = station_ops::notice_code("station.notice.noResult", failed=true)
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let thread = match session_notice_thread(t, key)? { Some(id) => id; None => return Ok(false) }
+    let msg = station_store::NewMessage::{
+      thread: thread,
+      ts: None,
+      author_kind: "station",
+      author: "station",
+      agent_identity: None,
+      text: Some(said),
+      attachments: None,
+      quotes: None,
+      declared: None,
+      client: None,
+      card: None,
+      options: None,
+      proposal: None,
+      at: now_ms,
+    }
+    let _ = station_store::insert_message_in_tx(t, msg, notice=Some(station_store::EntryNotice::coded(code)))?
+    Ok(true)
+  })
+}
+
+fn give_up_tools_unreachable(w_opt : Option[World], db : sql_db::Db, owner : TurnOwner, key : String, turn : String, since : base_codec::Json, posted_out : Bool, now_ms : Int64) -> Unit {
+  let mut forwarded = false
+  match owner.nudging.get(key) {
+    Some(n) if n.answer.trim() != "" => {
+      let eff_since = if matches_null(n.since) { since } else { n.since }
+      let _ = fallback_reply(db, key, turn, n.answer, eff_since, now_ms)
+      forwarded = true
+    }
+    _ => ()
+  }
+  let _ = owner.nudging.remove(key)
+  if !forwarded && !posted_out {
+    post_no_result_notice(w_opt, db, owner.data, key, now_ms)
+  }
+}
+
+fn handle_tools_unheard_turn_end(
+  w_opt : Option[World],
+  s_opt : Option[Scope],
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  run : Running,
+  now_ms : Int64,
+  now_mono_ms : Int64,
+  on_start~ : Option[(Map[String, base_codec::Json], String, String, Array[String]) -> Result[Unit, String]] = None,
+) -> ToolsUnheardOutcome {
+  let id = base_codec::json_str(run.turn)
+  let k = base_codec::json_str(key)
+  let row = match db.first("SELECT kind,declared,started_at,thread FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL", [id, k]) {
+    Ok(Some(r)) => r
+    _ => return ToolsNotUnheard
+  }
+  if !owes_state(row, run.progress_post) {
+    note_tools_turn_declared(db, owner, key, run)
+    return ToolsNotUnheard
+  }
+  let (runtime, heard_at_open) = match owner.failover.tools.proc_heard.get(key) {
+    Some((rt, h)) => (rt, h)
+    None => return ToolsNotUnheard
+  }
+  if runtime == "codex" || owner.failover.tools.heard_of(key) != heard_at_open {
+    owner.failover.tools.reset_restarts(key)
+    return ToolsNotUnheard
+  }
+  if owner.rooms.held(key) || replied_since(db, key, sql_db::row_val(row, "thread"), sql_db::row_val(row, "started_at")) {
+    owner.failover.tools.reset_restarts(key)
+    return ToolsNotUnheard
+  }
+  // Cancel any warm runner without removing it from `owner.warm`, so `warm_start` waits for it to exit and spawns fresh.
+  owner.failover.tools.clear_process_heard(key)
+  match owner.warm.get(key) {
+    Some(r) => host_runtime::cancel(r.stop)
+    None => ()
+  }
+  let restarts = owner.failover.tools.restarts.get(key).unwrap_or(0)
+  if restarts == 0 {
+    owner.failover.tools.restarts.set(key, 1)
+    if start_tools_resume_turn(w_opt, s_opt, engine, db, owner, key, run.turn, sql_db::row_val(row, "thread"), run.thread_id, run.trigger_ts, run.pending, now_ms, true, on_start=on_start) {
+      return ToolsHandled
+    }
+    return ToolsGiveUp
+  }
+  if restarts == 1 {
+    owner.failover.tools.restarts.set(key, 2)
+    let _ = finish_with(w_opt, engine, db, key, run.turn, None, now_ms, keep_running=true)
+    owner.failover.tools.retry_due.set(key, PendingToolsRetry::{
+      key: key,
+      due_ms: now_mono_ms + TOOLS_RETRY_DELAY_MS,
+      thread_id: run.thread_id,
+      trigger_ts: run.trigger_ts,
+      pending: run.pending,
+    })
+    return ToolsHandled
+  }
+  owner.failover.tools.reset_restarts(key)
+  match tools_unreachable_switch(w_opt, db, owner, key, run.profile, runtime, now_ms) {
+    Some(_) => {
+      let _ = owner.nudging.remove(key)
+      if start_tools_resume_turn(w_opt, s_opt, engine, db, owner, key, run.turn, sql_db::row_val(row, "thread"), run.thread_id, run.trigger_ts, run.pending, now_ms, true, on_start=on_start) {
+        return ToolsHandled
+      }
+      ToolsGiveUp
+    }
+    None => {
+      let posted_out = maybe_post_tools_out_notice(w_opt, db, owner, key, run.profile, runtime, now_ms)
+      give_up_tools_unreachable(w_opt, db, owner, key, run.turn, sql_db::row_val(row, "started_at"), posted_out, now_ms)
+      ToolsGiveUp
+    }
+  }
+}
+
+fn fire_due_tools_retry_with(
+  w_opt : Option[World],
+  s_opt : Option[Scope],
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  now_ms : Int64,
+  now_mono_ms : Int64,
+  on_start~ : Option[(Map[String, base_codec::Json], String, String, Array[String]) -> Result[Unit, String]] = None,
+) -> Int {
+  let due = owner.failover.tools.take_due_retries(now_mono_ms, is_held=fn(k : String) -> Bool { owner.rooms.held(k) })
+  let mut fired = 0
+  for item in due {
+    if owner.active.contains(item.key) { continue }
+    let thread_val = if item.thread_id > 0L { sql_db::int64_to_json(item.thread_id) } else { base_codec::json_null() }
+    if start_tools_resume_turn(w_opt, s_opt, engine, db, owner, item.key, "", thread_val, item.thread_id, item.trigger_ts, item.pending, now_ms, false, on_start=on_start) {
+      fired += 1
+    }
+  }
+  fired
+}
+
+fn fire_due_tools_retry(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db, owner : TurnOwner, now_mono_ms : Int64) -> Unit {
+  let _ = fire_due_tools_retry_with(Some(w), Some(s), engine, db, owner, owner.wall_ms(w), now_mono_ms)
+}
+
+fn handle_undeclared_end(
+  w_opt : Option[World],
+  s_opt : Option[Scope],
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  run : Running,
+  now_ms : Int64,
+  now_mono_ms : Int64,
+  on_start~ : Option[(Map[String, base_codec::Json], String, String, Array[String]) -> Result[Unit, String]] = None,
+) -> Bool {
+  match handle_tools_unheard_turn_end(w_opt, s_opt, engine, db, owner, key, run, now_ms, now_mono_ms, on_start=on_start) {
+    ToolsHandled => true
+    ToolsGiveUp => false
+    ToolsNotUnheard => match (w_opt, s_opt) {
+      (Some(w), Some(s)) => nudge_undeclared(w, s, engine, db, owner, key, run)
+      _ => false
+    }
+  }
+}

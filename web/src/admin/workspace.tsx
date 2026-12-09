@@ -62,6 +62,11 @@ function WorkspaceShown({ account, id, close, w, bones = false }: { account: Acc
         {w.stationCount !== undefined && <><dt>Station</dt><dd>{w.stationCount}</dd></>}
         {w.rigCount !== undefined && <><dt>Rig</dt><dd>{w.rigCount}</dd></>}
       </dl>
+      {w.l4es && <dl className={css.kv}>
+        <dt>{t("web-pages.settings.l4es.title")}</dt><dd>{w.l4es.org_name}</dd>
+        <dt>{t("web-pages.settings.l4es.url")}</dt><dd className={shellCss.mono}>{w.l4es.url}</dd>
+        <dt>{t("web-pages.settings.l4es.prefix")}</dt><dd className={shellCss.mono}>{w.l4es.token_prefix}…</dd>
+      </dl>}
       {w.hubEnabled !== undefined && (
         <SwitchRow compact title={t("web-pages.admin.ws.hub")} description={t("web-pages.admin.ws.hubHint")} label={t("web-pages.admin.ws.hub")}
           checked={setHub.busy ? Boolean(setHub.arg) : w.hubEnabled} disabled={setHub.busy} onChange={(on) => setHub.run(on)} />
@@ -127,17 +132,17 @@ const emailsIn = (text: string) => text.split(/[\s,，;；]+/).filter(Boolean); 
 
 /** Whole numbers from 1 to the most the cloud takes (directory.ts LIMITS_MAX), or null. */
 const limit = (text: string, max: number): number | null => (/^[0-9]{1,4}$/.test(text.trim()) && Number(text) >= 1 && Number(text) <= max ? Number(text) : null);
-const MAX = { members: 1000 };
+const MAX = { members: 1000, stations: STATIONS_PER_WORKSPACE };
 
-function LimitFields({ members, setMembers, submit }: { members: string; setMembers(v: string): void; submit(): void }) {
+function LimitFields({ members, setMembers, stations, setStations, submit }: { members: string; setMembers(v: string): void; stations: string; setStations(v: string): void; submit(): void }) {
   const enter = (e: React.KeyboardEvent<HTMLElement>) => { if (e.key === "Enter" && !e.isComposing) submit(); };
   return (
     <>
       <Field label={t("web-pages.admin.ws.memberLimit")} htmlFor="limit-members" hint={t("web-pages.admin.ws.limitHint", { max: MAX.members })}>
         <TextInput id="limit-members" inputMode="numeric" value={members} onChange={(e) => setMembers(e.currentTarget.value)} onKeyDown={enter} />
       </Field>
-      <Field label={t("web-pages.admin.ws.stationLimit")} htmlFor="limit-stations" hint={t("web-pages.admin.ws.stationFixed", { n: STATIONS_PER_WORKSPACE })}>
-        <TextInput id="limit-stations" value={STATIONS_PER_WORKSPACE} readOnly />
+      <Field label={t("web-pages.admin.ws.stationLimit")} htmlFor="limit-stations" hint={t("web-pages.admin.ws.limitHint", { max: MAX.stations })}>
+        <TextInput id="limit-stations" inputMode="numeric" value={stations} onChange={(e) => setStations(e.currentTarget.value)} onKeyDown={enter} />
       </Field>
       <Field label={t("web-pages.admin.ws.rigLimit")} htmlFor="limit-rigs" hint={t("web-pages.admin.ws.rigFixed", { n: RIGS_PER_WORKSPACE })}>
         <TextInput id="limit-rigs" value={RIGS_PER_WORKSPACE} readOnly />
@@ -153,17 +158,19 @@ export function NewWorkspaceDialog({ account, search, onClose }: { account: Acco
   const [name, setName] = useState("");
   const [owners, setOwners] = useState("");
   const [members, setMembers] = useState("20");
+  const [stations, setStations] = useState(String(STATIONS_PER_WORKSPACE));
   const emails = emailsIn(owners);
   const cap = limit(members, MAX.members);
-  const create = useAction(() => admin.createWorkspace(account.sub, { name: name.trim(), owners: emails, members: cap!, stations: STATIONS_PER_WORKSPACE }), (made) => {
+  const stationCap = limit(stations, MAX.stations);
+  const create = useAction(() => admin.createWorkspace(account.sub, { name: name.trim(), owners: emails, members: cap!, stations: stationCap! }), (made) => {
     toast(t("web-pages.admin.ws.created"));
     navigate(`${PATH.workspaces}/${encodeURIComponent(made.id)}${search}`);
     onClose();
   });
-  const ready = name.trim() !== "" && emails.length > 0 && cap !== null && !create.busy;
+  const ready = name.trim() !== "" && emails.length > 0 && cap !== null && stationCap !== null && !create.busy;
   const submit = () => { if (ready) create.run(); };
   return (
-    <Dialog open onClose={onClose} title={t("web-pages.admin.ws.new")} description={t("web-pages.admin.ws.newLead", { stations: STATIONS_PER_WORKSPACE, rigs: RIGS_PER_WORKSPACE })}
+    <Dialog open onClose={onClose} title={t("web-pages.admin.ws.new")} description={t("web-pages.admin.ws.newLead", { rigs: RIGS_PER_WORKSPACE })}
       footer={<>
         <Button variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
         <Button variant="primary" busy={create.busy} disabled={!ready} onClick={submit}>{t("web-pages.admin.ws.create")}</Button>
@@ -176,7 +183,7 @@ export function NewWorkspaceDialog({ account, search, onClose }: { account: Acco
         <TextInput id="ws-owners" inputMode="email" autoComplete="off" spellcheck={false} value={owners} placeholder="name@example.com" onChange={(e) => setOwners(e.currentTarget.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && !e.isComposing) submit(); }} />
       </Field>
-      <LimitFields members={members} setMembers={setMembers} submit={submit} />
+      <LimitFields members={members} setMembers={setMembers} stations={stations} setStations={setStations} submit={submit} />
       {create.error && <ErrorLine>{create.error.message}</ErrorLine>}
     </Dialog>
   );
@@ -186,10 +193,13 @@ export function NewWorkspaceDialog({ account, search, onClose }: { account: Acco
 function LimitsDialog({ account, workspace, limits, custom, onClose }: { account: Account; workspace: string; limits: { members: number; stations: number | null }; custom: boolean; onClose(): void }) {
   const toast = useToast();
   const [members, setMembers] = useState(String(limits.members));
+  // (an older cloud said none: the console's default)
+  const [stations, setStations] = useState(String(limits.stations ?? STATIONS_PER_WORKSPACE));
   const cap = limit(members, MAX.members);
-  const save = useAction(() => admin.setLimits(account.sub, workspace, { members: cap!, stations: STATIONS_PER_WORKSPACE }), () => { toast(t("web-pages.admin.ws.limitsSaved")); onClose(); });
+  const stationCap = limit(stations, MAX.stations);
+  const save = useAction(() => admin.setLimits(account.sub, workspace, { members: cap!, stations: stationCap! }), () => { toast(t("web-pages.admin.ws.limitsSaved")); onClose(); });
   const reset = useAction(() => admin.setLimits(account.sub, workspace, { reset: true }), () => { toast(t("web-pages.admin.ws.limitsReset")); onClose(); });
-  const ready = cap !== null && !save.busy && !reset.busy;
+  const ready = cap !== null && stationCap !== null && !save.busy && !reset.busy;
   const submit = () => { if (ready) save.run(); };
   const error = save.error ?? reset.error;
   return (
@@ -198,7 +208,7 @@ function LimitsDialog({ account, workspace, limits, custom, onClose }: { account
         <Button variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
         <Button variant="primary" busy={save.busy} disabled={!ready} onClick={submit}>{t("common.save")}</Button>
       </>}>
-      <LimitFields members={members} setMembers={setMembers} submit={submit} />
+      <LimitFields members={members} setMembers={setMembers} stations={stations} setStations={setStations} submit={submit} />
       {/* (in the form, not the footer: the footer keeps its two, which fit a phone's width) */}
       {custom && (
         <div className={css.resetLimits}>

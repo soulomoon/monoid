@@ -43,7 +43,10 @@ outside Suisse Intl's `unicode-range` that are not CJK, kana, Hangul or full-wid
 
 ## The changelog
 
-The Changelog section names the newest stable release: the build puts its version, date and counts (and, on the
-Chinese page, its first three lines) from `docs/releases/0.1.<n>.md` over the template's (`latestRelease`,
-`withRelease` in build.mjs), reading origin/main's notes too, since a release's notes land on main after its commit.
-Only a stable release deploys monoid.build, so it changes with each one.
+The Changelog section names the newest stable release: the build puts its version, date, counts and first three lines
+from `docs/releases/0.1.<n>.md` over the template's (`latestRelease`, `withRelease` in build.mjs), reading origin/main's
+notes too, since a release's notes land on main after its commit. The notes are Chinese; the other pages take their
+lines from `docs/releases/0.1.<n>.highlights.json` (`{ "en": [three lines], "zh-TW": […], "ja": […], "ko": […] }`, the
+same three things the Chinese page shows), a language without its own taking English's, and show no lines when the
+release has none. Write it with the release's notes. Only a stable release deploys monoid.build, so it changes with
+each one.

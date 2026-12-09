@@ -1,0 +1,609 @@
+// Real-World integration E2E tests for Platform / Places / Drive / Elastic Memory / RunnerCopies parity:
+// 1. Concurrent off-actor `Places::directory` with shared `PlaceFlight`:
+//    - two concurrent calls for the same protected path share a single child probe (`probe_count == 1`);
+//    - a concurrent call for a normal dir finishes immediately without blocking and delivers exactly once.
+// 2. Cold-start `with_connects` + `follow_permissions(helper=None)` + unwarmed `drive_overview_json`:
+//    - with `config.json` unlinked and NO pre-warming before first overview, cold `drive_overview_json`
+//      triggers off-actor `run_drive_roots_refresher` -> signals `dirty` even with no Helper -> subsequent
+//      `drive_overview_json` returns exact `ok,ok,missing,not_a_directory,ok` and stops re-publishing.
+// 3. Live loopback TCP server for `host_sessions::fetch_dom0_mem_json_from`:
+//    - decodes multi-chunk `Transfer-Encoding: chunked` HTTP/1.1 200 responses;
+//    - enforces single total monotonic deadline across slow trickle reads (never resets per read).
+// 4. Real `host_sessions::start_runner_copies` + `host_sessions::runner_binary` launch path:
+//    - covers cold copy, hot cache hit, and off-actor missing-copy repair after external unlink.
+
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "net"
+import "station_store"
+import "station_sys"
+
+fn ppp_write_all(w : World, fd : Int, data : String, stop : host_runtime::CancelToken) -> Bool {
+  let mut off = 0
+  let n = data.length()
+  let r_opt : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let r = match r_opt {
+    Ok(x) => x
+    Err(_) => return false
+  }
+  if !r.add(w, fd, 0, net::EV_WRITE) {
+    r.close(w)
+    return false
+  }
+  while off < n && !host_runtime::cancelled(stop) {
+    let wrote = tcp_write_nb(w, fd, data, off)
+    if wrote > 0 {
+      off = off + wrote
+    } else if wrote == net::IO_AGAIN {
+      if r.wait(w, 1000).is_err() {
+        r.close(w)
+        return false
+      }
+    } else {
+      r.close(w)
+      return false
+    }
+  }
+  r.close(w)
+  off == n
+}
+
+fn ppp_test_places_concurrency_and_dedup(w : World, base : String) -> Result[Unit, String] {
+  if station_sys::os_name() == "win32" { return Ok(()) }
+  let root = base + "/places-conc-" + station_sys::random_hex(4).unwrap_or("0000")
+  let home = root + "/home"
+  let work_app = home + "/work/app"
+  let desk_proj = home + "/Desktop/proj"
+  if !station_sys::mkdir_p(work_app) || !station_sys::mkdir_p(desk_proj) {
+    return Err("places-conc: mkdir_p failed")
+  }
+  let shared_flight = host_connects::PlaceFlight::new()
+  let slow_started : Channel[Bool] = Channel::new(1)
+  let slow1_done : Channel[Bool] = Channel::new(2)
+  let slow2_done : Channel[Bool] = Channel::new(2)
+  let fast_done : Channel[Result[String, String]] = Channel::new(2)
+  let fast_elapsed_us = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    // Fiber 1 & Fiber 2: two concurrent calls for the SAME protected path sharing `shared_flight`.
+    let f1 = shared_flight
+    spawn(s, fn() -> Unit {
+      let places_slow = host_connects::Places::new(
+        true,
+        home,
+        timeout_ms=500L,
+        probe_override=Some(["/bin/sh", "-c", "sleep 2"]),
+        flight=Some(f1),
+      )
+      let _ = slow_started.send(true)
+      let _ = places_slow.directory(desk_proj, host_connects::PlaceAsker::agent(self_read=true))
+      let _ = slow1_done.send(true)
+    })
+    let _ = slow_started.recv()
+    // Give Fiber 1 a moment to enter `flight.looking`, then launch Fiber 2 (same path) & Fiber 3 (fast path).
+    let f2 = shared_flight
+    spawn(s, fn() -> Unit {
+      let places_slow2 = host_connects::Places::new(
+        true,
+        home,
+        timeout_ms=500L,
+        probe_override=Some(["/bin/sh", "-c", "sleep 2"]),
+        flight=Some(f2),
+      )
+      let _ = places_slow2.directory(desk_proj, host_connects::PlaceAsker::agent(self_read=true))
+      let _ = slow2_done.send(true)
+    })
+    spawn(s, fn() -> Unit {
+      let places_fast = host_connects::Places::new(false, home)
+      let t0 = clock_monotonic_us()
+      let res = match places_fast.directory(work_app, host_connects::PlaceAsker::person()) {
+        Ok(p) => Ok(p)
+        Err(e) => Err(e.reason + ":" + e.message)
+      }
+      fast_elapsed_us.store((clock_monotonic_us() - t0).to_int())
+      let _ = fast_done.send(res)
+    })
+  })
+
+  let got = match fast_done.try_recv() {
+    Ok(Some(Ok(p))) => p
+    Ok(Some(Err(e))) => return Err("places-conc: fast dir failed: " + e)
+    _ => return Err("places-conc: fast dir missing notification")
+  }
+  if !got.ends_with("/work/app") {
+    return Err("places-conc: unexpected fast dir path: " + got)
+  }
+  if fast_done.try_recv() is Ok(Some(_)) {
+    return Err("places-conc: fast dir notification delivered more than once")
+  }
+  if !(slow1_done.try_recv() is Ok(Some(true))) || !(slow2_done.try_recv() is Ok(Some(true))) {
+    return Err("places-conc: both concurrent same-path probes must finish")
+  }
+  if shared_flight.probe_count.load() != 1 {
+    return Err("places-conc: concurrent same-path calls must share 1 probe, got " + shared_flight.probe_count.load().to_string())
+  }
+  if fast_elapsed_us.load() >= 350000 {
+    return Err("places-conc: fast dir was blocked by slow probe (" + fast_elapsed_us.load().to_string() + "us)")
+  }
+  Ok(())
+}
+
+fn ppp_test_cold_drive_overview_unwarmed(w : World, base : String) -> Result[Unit, String] {
+  if station_sys::os_name() == "win32" { return Ok(()) }
+  let root = base + "/drive-cold-" + station_sys::random_hex(4).unwrap_or("0000")
+  let data = root + "/data"
+  let work_app = root + "/work/app"
+  let work = root + "/work"
+  let gone = root + "/gone"
+  let file = work + "/notes.txt"
+  let desktop = root + "/Desktop/proj"
+  if !station_sys::mkdir_p(data) || !station_sys::mkdir_p(work_app) || !station_sys::mkdir_p(desktop) {
+    return Err("drive-cold: mkdir_p failed")
+  }
+  if !station_sys::write_file_mode(file, "notes".to_bytes(), mode=420) {
+    return Err("drive-cold: write notes.txt failed")
+  }
+  // Start with NO config.json on disk so startup refresher warms nothing; then subscribe dirty with helper=None!
+  let cfg = base_codec::json_obj([
+    ("drive", base_codec::json_obj([
+      ("roots", base_codec::json_arr([
+        base_codec::json_str(work_app),
+        base_codec::json_str(work),
+        base_codec::json_str(gone),
+        base_codec::json_str(file),
+        base_codec::json_str(desktop),
+      ])),
+    ])),
+  ])
+  let err_slot : Mutex[Option[String]] = Mutex::new(None)
+  let run_res = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    let dirty : Channel[Bool] = Channel::new(8)
+    let stop_watch = host_runtime::CancelToken::new()
+    scope(w, fn(s : Scope) -> Unit {
+      // Attach dirty channel with helper=None (Linux/Windows path): must still notify on Drive root refresh!
+      h.follow_permissions(w, s, None, stop_watch, dirty)
+      let viewer = host_connects::DriveViewer::member("ws1", true, true, true, "lin@example.com", "en")
+      // Cold overview (unwarmed, zero config.json on disk): triggers off-actor refresher automatically.
+      let cold_ov = host_connects::drive_overview_json(w, data, viewer, drive_state=Some(h.drive), cfg=Some(cfg))
+      let cold_states : Array[String] = []
+      if let Some(base_codec::Json::Arr(xs)) = base_codec::json_get(cold_ov, "roots") {
+        for x in xs {
+          match base_codec::json_get(x, "state") {
+            Some(base_codec::Json::Str(st)) => cold_states.push(st)
+            _ => cold_states.push("")
+          }
+        }
+      }
+      if cold_states.length() != 5 || cold_states[2] == "ok" || cold_states[3] == "ok" {
+        let _ = err_slot.lock()
+        err_slot.set(Some("drive-cold: cold overview misreported uncached roots: " + cold_states.join(",")))
+        err_slot.unlock()
+      }
+      // Wait for off-actor refresher to publish dirty notification (event-driven, zero sleep_ms).
+      let notified = dirty.recv()
+      if notified != Some(true) {
+        let _ = err_slot.lock()
+        err_slot.set(Some("drive-cold: missing dirty notification when helper=None"))
+        err_slot.unlock()
+      }
+      // Warm overview now returns exact 5 states and does NOT re-trigger dirty once stable.
+      let warm_ov = host_connects::drive_overview_json(w, data, viewer, drive_state=Some(h.drive), cfg=Some(cfg))
+      let states : Array[String] = []
+      if let Some(base_codec::Json::Arr(xs)) = base_codec::json_get(warm_ov, "roots") {
+        for x in xs {
+          match base_codec::json_get(x, "state") {
+            Some(base_codec::Json::Str(st)) => states.push(st)
+            _ => states.push("")
+          }
+        }
+      }
+      if states.join(",") != "ok,ok,missing,not_a_directory,ok" {
+        let _ = err_slot.lock()
+        err_slot.set(Some("drive-cold: unexpected warm states=" + states.join(",")))
+        err_slot.unlock()
+      }
+      if dirty.try_recv() is Ok(Some(_)) {
+        let _ = err_slot.lock()
+        err_slot.set(Some("drive-cold: unexpected duplicate dirty notification after states stabilized"))
+        err_slot.unlock()
+      }
+      // Transition cached root `gone`: missing -> ok -> missing under the SAME subscription!
+      if station_sys::mkdir_p(gone) {
+        let _ = host_connects::drive_overview_json(w, data, viewer, drive_state=Some(h.drive), cfg=Some(cfg))
+        if dirty.recv() != Some(true) {
+          let _ = err_slot.lock()
+          err_slot.set(Some("drive-cold: missing dirty notification on missing -> ok"))
+          err_slot.unlock()
+        }
+        let ov_ok = host_connects::drive_overview_json(w, data, viewer, drive_state=Some(h.drive), cfg=Some(cfg))
+        let st_ok : Array[String] = []
+        if let Some(base_codec::Json::Arr(xs)) = base_codec::json_get(ov_ok, "roots") {
+          for x in xs {
+            match base_codec::json_get(x, "state") {
+              Some(base_codec::Json::Str(st)) => st_ok.push(st)
+              _ => st_ok.push("")
+            }
+          }
+        }
+        if st_ok.join(",") != "ok,ok,ok,not_a_directory,ok" {
+          let _ = err_slot.lock()
+          err_slot.set(Some("drive-cold: expected missing->ok transition, got " + st_ok.join(",")))
+          err_slot.unlock()
+        }
+        let _ = station_sys::rmdir(gone)
+        let _ = host_connects::drive_overview_json(w, data, viewer, drive_state=Some(h.drive), cfg=Some(cfg))
+        if dirty.recv() != Some(true) {
+          let _ = err_slot.lock()
+          err_slot.set(Some("drive-cold: missing dirty notification on ok -> missing"))
+          err_slot.unlock()
+        }
+        let ov_back = host_connects::drive_overview_json(w, data, viewer, drive_state=Some(h.drive), cfg=Some(cfg))
+        let st_back : Array[String] = []
+        if let Some(base_codec::Json::Arr(xs)) = base_codec::json_get(ov_back, "roots") {
+          for x in xs {
+            match base_codec::json_get(x, "state") {
+              Some(base_codec::Json::Str(st)) => st_back.push(st)
+              _ => st_back.push("")
+            }
+          }
+        }
+        if st_back.join(",") != "ok,ok,missing,not_a_directory,ok" {
+          let _ = err_slot.lock()
+          err_slot.set(Some("drive-cold: expected ok->missing transition, got " + st_back.join(",")))
+          err_slot.unlock()
+        }
+      }
+      // Multi-workspace concurrent overview: Viewer B's workspace roots must NEVER be dropped when queued right after Viewer A.
+      let ws_cfg = base_codec::json_obj([
+        ("drive", base_codec::json_obj([
+          ("roots", base_codec::json_arr([base_codec::json_str(work_app), base_codec::json_str(gone)])),
+          ("workspaces", base_codec::json_obj([
+            ("wsB", base_codec::json_arr([base_codec::json_str(desktop), base_codec::json_str(file)])),
+          ])),
+        ])),
+      ])
+      let viewer_b = host_connects::DriveViewer::member("wsB", false, true, false, "lin@example.com", "en")
+      let root_b_new = root + "/wsb-dir"
+      if station_sys::mkdir_p(root_b_new) {
+        let ws_cfg2 = base_codec::json_obj([
+          ("drive", base_codec::json_obj([
+            ("roots", base_codec::json_arr([base_codec::json_str(work_app), base_codec::json_str(gone)])),
+            ("workspaces", base_codec::json_obj([
+              ("wsB", base_codec::json_arr([base_codec::json_str(root_b_new), base_codec::json_str(file)])),
+            ])),
+          ])),
+        ])
+        let _ = host_connects::drive_overview_json(w, data, viewer, drive_state=Some(h.drive), cfg=Some(ws_cfg2))
+        let _ = host_connects::drive_overview_json(w, data, viewer_b, drive_state=Some(h.drive), cfg=Some(ws_cfg2))
+        if dirty.recv() != Some(true) {
+          let _ = err_slot.lock()
+          err_slot.set(Some("drive-cold: missing dirty for multi-workspace wsB root"))
+          err_slot.unlock()
+        }
+        let ov_b = host_connects::drive_overview_json(w, data, viewer_b, drive_state=Some(h.drive), cfg=Some(ws_cfg2))
+        let st_b : Array[String] = []
+        if let Some(base_codec::Json::Arr(xs)) = base_codec::json_get(ov_b, "roots") {
+          for x in xs {
+            match base_codec::json_get(x, "state") {
+              Some(base_codec::Json::Str(st)) => st_b.push(st)
+              _ => st_b.push("")
+            }
+          }
+        }
+        if st_b.join(",") != "ok,not_a_directory" {
+          let _ = err_slot.lock()
+          err_slot.set(Some("drive-cold: multi-workspace wsB roots dropped or wrong: " + st_b.join(",")))
+          err_slot.unlock()
+        }
+      }
+      let _ = ws_cfg
+      host_runtime::cancel(stop_watch)
+    })
+  })
+  if let Err(e) = run_res { return Err("drive-cold: with_connects failed: " + e) }
+  let failed = err_slot.lock()
+  err_slot.unlock()
+  match failed {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
+fn ppp_test_dom0_http_chunked_and_deadline(w : World) -> Result[Unit, String] {
+  // 1) Chunked HTTP/1.1 200 response decoded cleanly over real loopback TCP.
+  let lfd1 = tcp_listen(w, "127.0.0.1", 0)
+  if lfd1 < 0 { return Err("dom0-chunked: tcp_listen failed") }
+  let port1 = tcp_local_port(w, lfd1)
+  let stop1 = host_runtime::CancelToken::new()
+  let mut got_chunked : Option[base_codec::Json] = None
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, lfd1)
+      if cfd >= 0 {
+        let _ = tcp_set_nonblock(w, cfd, true)
+        let rr : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop1)
+        if rr is Ok(r) {
+          let _ = r.add(w, cfd, 0, net::EV_READ)
+          let _ = r.wait(w, 500)
+          let req_buf = StringBuilder::new()
+          let _ = tcp_read_nb(w, cfd, req_buf, 1024)
+          r.close(w)
+        }
+        let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+        "8\r\n{\"boot\":\r\n" +
+        "13\r\n2000,\"plugged\":500,\r\n" +
+        "b\r\n\"max\":8000}\r\n" +
+        "0\r\n\r\n"
+        let _ = ppp_write_all(w, cfd, resp, stop1)
+        tcp_close(w, cfd)
+      }
+    })
+    got_chunked = host_sessions::fetch_dom0_mem_json_from(w, "127.0.0.1", port1, stop1, budget_ms=1000L)
+  })
+  tcp_close(w, lfd1)
+  match got_chunked {
+    Some(j) => {
+      let ok_b = base_codec::json_get(j, "boot") is Some(Num(b, _)) && b.to_int64() == 2000L
+      let ok_p = base_codec::json_get(j, "plugged") is Some(Num(p, _)) && p.to_int64() == 500L
+      let ok_m = base_codec::json_get(j, "max") is Some(Num(m, _)) && m.to_int64() == 8000L
+      if !ok_b || !ok_p || !ok_m {
+        return Err("dom0-chunked: wrong parsed json: " + base_codec::json_stringify(j))
+      }
+    }
+    None => return Err("dom0-chunked: expected decoded chunked JSON")
+  }
+
+  // 2) Slow trickle server: 1 byte every 80 ms (each read < 250 ms, total 800 ms > 250 ms budget).
+  let lfd2 = tcp_listen(w, "127.0.0.1", 0)
+  if lfd2 < 0 { return Err("dom0-slow: tcp_listen failed") }
+  let port2 = tcp_local_port(w, lfd2)
+  let stop2 = host_runtime::CancelToken::new()
+  let stop_srv2 = host_runtime::CancelToken::new()
+  let mut got_slow : Option[base_codec::Json] = None
+  let mut elapsed_ms = 0L
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, lfd2)
+      if cfd >= 0 {
+        let _ = tcp_set_nonblock(w, cfd, true)
+        let _ = ppp_write_all(w, cfd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n", stop_srv2)
+        let r_opt : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop_srv2)
+        if let Ok(r) = r_opt {
+          for _ in 0..<12 {
+            if host_runtime::cancelled(stop_srv2) { break }
+            let _ = r.wait(w, 80)
+            if host_runtime::cancelled(stop_srv2) { break }
+            if !ppp_write_all(w, cfd, " ", stop_srv2) { break }
+          }
+          r.close(w)
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let t0 = clock_monotonic_us()
+    got_slow = host_sessions::fetch_dom0_mem_json_from(w, "127.0.0.1", port2, stop2, budget_ms=250L)
+    elapsed_ms = (clock_monotonic_us() - t0) / 1000L
+    host_runtime::cancel(stop_srv2)
+  })
+  tcp_close(w, lfd2)
+  if got_slow.is_some() { return Err("dom0-slow: slow trickle response should have timed out") }
+  if elapsed_ms > 600L { return Err("dom0-slow: total deadline not enforced, elapsed=" + elapsed_ms.to_string() + "ms") }
+  Ok(())
+}
+
+fn ppp_test_runner_copies_launch_path(w : World, base : String) -> Result[Unit, String] {
+  let saved_runner = env_get(w, "STILLFAIL_RUNNER")
+  let _ = unsetenv("STILLFAIL_RUNNER".as_cstr())
+  let root = base + "/runner-launch-" + station_sys::random_hex(4).unwrap_or("0000")
+  let data = root + "/data"
+  let assets = root + "/assets"
+  let cache = root + "/copies"
+  let src = assets + "/stillfail-runner.exe"
+  if !station_sys::mkdir_p(data) || !station_sys::mkdir_p(assets) {
+    return Err("runner-launch: mkdir_p failed")
+  }
+  if !station_sys::write_file_mode(src, "runner-v2-payload".to_bytes(), mode=493) {
+    return Err("runner-launch: write src failed")
+  }
+  let err_slot : Mutex[Option[String]] = Mutex::new(None)
+  scope(w, fn(s : Scope) -> Unit {
+    // Cold start with discovery paused (`discover_gate`): `runner_binary` returns None immediately without blocking,
+    // real `host_sessions::run` actor answers an unrelated request while discovery is paused,
+    // and releasing the gate completes discovery for both Found and Missing cases.
+    let ws_r8 = data + "/sessions/chat/r8-live/workspace"
+    let _ = station_sys::mkdir_p(ws_r8)
+    let _ = station_sys::mkdir_p(data + "/mesh")
+    let _ = station_sys::write_file_atomic(data + "/mesh/cloud.json", "{\"origin\":\"https://app.still.fail\",\"station\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"workspace\":\"ws1\",\"workspace_name\":\"Home\",\"name\":\"r8\",\"peers\":[],\"relay_urls\":[],\"revocations\":[]}".to_bytes())
+    let _ = station_sys::mkdir_p(data + "/homes/p-r10")
+    let _ = station_sys::write_file_atomic(data + "/config.json", "{\"profiles\":[{\"id\":\"p-r10\",\"runtime\":\"claude\",\"home\":\"homes/p-r10\",\"access\":{\"kind\":\"subscription\"}}],\"connects\":[]}".to_bytes())
+    match station_store::Store::open(data + "/stillfail.db") {
+      Ok(st) => {
+        let _ = st.db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:r8-live','ember','chat:r8-live','claude','p-r10',?1,'tok-r8',1,1,'ws1')", [base_codec::json_str(ws_r8)])
+        let _ = st.db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'chat','CHAT','r8-1',1,'chat:r8-live'),(2,'slack','C-R10','1700000000.000100',1,'chat:r8-live')", [])
+        let _ = st.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:r8-live','ember',1),(2,'chat:r8-live','slack-r10',1)", [])
+        st.close()
+      }
+      Err(e) => { let _ = err_slot.lock(); err_slot.set(Some("Store::open: " + e.message)); err_slot.unlock(); return }
+    }
+    let actor_stop = host_runtime::CancelToken::new()
+    let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+    let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+    let sess_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(16)
+    let admin_box = match admin_res { Ok(m) => m; Err(e) => { let _ = err_slot.lock(); err_slot.set(Some(e)); err_slot.unlock(); return } }
+    let events_box = match events_res { Ok(m) => m; Err(e) => { let _ = err_slot.lock(); err_slot.set(Some(e)); err_slot.unlock(); return } }
+    let sess_box = match sess_res { Ok(m) => m; Err(e) => { let _ = err_slot.lock(); err_slot.set(Some(e)); err_slot.unlock(); return } }
+    let sess_ready : Channel[Bool] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data, assets, 18999, admin_box, events_box, sess_box, sess_ready, actor_stop)
+    })
+    match sess_ready.recv_timeout(15000L) {
+      Ok(Some(true)) => ()
+      _ => { let _ = err_slot.lock(); err_slot.set(Some("runner-launch: host_sessions::run not ready")); err_slot.unlock(); host_runtime::cancel(actor_stop); return }
+    }
+    let _ = sess_box.send(host_sessions::Request::Serving)
+    host_sessions::wake()
+    // P2-2: POSIX (`is_win=false`) startup warms & caches runner discovery so hot lookups perform 0 disk probes.
+    let posix_assets = root + "/posix-assets"
+    let posix_bin = posix_assets + "/stillfail-runner"
+    let _ = station_sys::mkdir_p(posix_assets)
+    let _ = station_sys::write_file_mode(posix_bin, "posix-runner".to_bytes(), mode=493)
+    let _ = host_sessions::start_runner_copies(w, s, data, posix_assets, false)
+    let mut first_posix = ""
+    for _ in 0..<100 {
+      first_posix = host_sessions::runner_binary(w, posix_assets).unwrap_or("")
+      if first_posix == posix_bin { break }
+      sleep_ms(w, 20)
+    }
+    let _ = station_sys::unlink(posix_bin)
+    let second_posix = host_sessions::runner_binary(w, posix_assets).unwrap_or("")
+    if first_posix != posix_bin || second_posix != posix_bin {
+      let _ = err_slot.lock()
+      err_slot.set(Some("runner-launch: POSIX runner_binary cache miss first=" + first_posix + " second=" + second_posix))
+      err_slot.unlock()
+    }
+
+    // Missing runner binary on Windows: start with empty assets -> runner_binary returns None.
+    let empty_assets = root + "/no-runner-assets"
+    let _ = station_sys::mkdir_p(empty_assets)
+    let _ = host_sessions::start_runner_copies(w, s, data, empty_assets, true, cache_dir=cache + "-miss")
+    sleep_ms(w, 100)
+    if host_sessions::runner_binary(w, empty_assets).is_some() {
+      let _ = err_slot.lock()
+      err_slot.set(Some("runner-launch: missing runner must return None to preserve direct-launch fallback"))
+      err_slot.unlock()
+    }
+
+    // Windows runner discovery + concurrent copy & repair via production start_runner_copies (no test hooks).
+    let _ = host_sessions::start_runner_copies(w, s, data, assets, true, cache_dir=cache + "-gated")
+    for _ in 0..<100 {
+      if host_sessions::runner_binary(w, assets).is_some() { break }
+      sleep_ms(w, 20)
+    }
+    // Plain-text `chat_post` and `chat_state` MUST complete immediately on the sessions actor without blocking.
+    let post_ch : Channel[host_http::Reply] = Channel::new(1)
+    let post_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"chat_post\",\"arguments\":{\"to\":\"CHAT/r8-1\",\"text\":\"plain hello\"}}}"
+    let _ = sess_box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer tok-r8", post_body), host_http::Pending::waiting(post_ch)))
+    host_sessions::wake()
+    match post_ch.recv_timeout(5000L) {
+      Ok(Some(r)) if r.status == 200 && r.body.contains("Posted to CHAT/r8-1.") => ()
+      Ok(Some(r)) => { let _ = err_slot.lock(); err_slot.set(Some("runner-launch: plain chat_post status=" + r.status.to_string() + " body=" + r.body)); err_slot.unlock() }
+      _ => { let _ = err_slot.lock(); err_slot.set(Some("runner-launch: plain chat_post timed out")); err_slot.unlock() }
+    }
+    let state_ch : Channel[host_http::Reply] = Channel::new(1)
+    let state_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"chat_state\",\"arguments\":{\"kind\":\"all_done\",\"done\":\"ok\"}}}"
+    let _ = sess_box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer tok-r8", state_body), host_http::Pending::waiting(state_ch)))
+    host_sessions::wake()
+    match state_ch.recv_timeout(5000L) {
+      Ok(Some(r)) if r.status == 200 => ()
+      _ => { let _ = err_slot.lock(); err_slot.set(Some("runner-launch: chat_state failed or blocked")); err_slot.unlock() }
+    }
+    let ping_ch : Channel[Bool] = Channel::new(1)
+    let _ = sess_box.send(host_sessions::Request::IsSessionRunning("chat:r8-live", ping_ch))
+    host_sessions::wake()
+    match ping_ch.recv_timeout(5000L) {
+      Ok(Some(false)) => ()
+      _ => {
+        let _ = err_slot.lock()
+        err_slot.set(Some("runner-launch: sessions actor did not answer IsSessionRunning"))
+        err_slot.unlock()
+      }
+    }
+    host_runtime::cancel(actor_stop)
+    let raw1 = host_sessions::runner_binary(w, assets).unwrap_or("")
+    let raw2 = host_sessions::runner_binary(w, assets).unwrap_or("")
+    let c1 : Channel[String] = Channel::new(1)
+    let c2 : Channel[String] = Channel::new(1)
+    spawn(s, fn() -> Unit { let _ = c1.send(host_sessions::prepare_runner_binary(w, raw1)) })
+    spawn(s, fn() -> Unit { let _ = c2.send(host_sessions::prepare_runner_binary(w, raw2)) })
+    let first = c1.recv().unwrap_or("")
+    let second = c2.recv().unwrap_or("")
+    if first == "" || first == src || !first.starts_with(cache + "-gated/stillfail-runner-") || second != first {
+      let _ = err_slot.lock()
+      err_slot.set(Some("runner-launch: concurrent cold mismatch first=" + first + " second=" + second))
+      err_slot.unlock()
+    }
+    // Delete copy externally -> 2 concurrent fibers repair off-actor without colliding on .part!
+    if !station_sys::unlink(first) {
+      let _ = err_slot.lock()
+      err_slot.set(Some("runner-launch: unlink failed"))
+      err_slot.unlock()
+    }
+    let r1 : Channel[String] = Channel::new(1)
+    let r2 : Channel[String] = Channel::new(1)
+    spawn(s, fn() -> Unit { let _ = r1.send(host_sessions::prepare_runner_binary(w, raw1)) })
+    spawn(s, fn() -> Unit { let _ = r2.send(host_sessions::prepare_runner_binary(w, raw2)) })
+    let rep1 = r1.recv().unwrap_or("")
+    let rep2 = r2.recv().unwrap_or("")
+    let bytes = match station_sys::read_file_strict(rep1) {
+      Ok(b) => b.to_string()
+      Err(_) => ""
+    }
+    if rep1 != first || rep2 != first || bytes != "runner-v2-payload" {
+      let _ = err_slot.lock()
+      err_slot.set(Some("runner-launch: concurrent repair failed rep1=" + rep1 + " rep2=" + rep2 + " bytes=" + bytes))
+      err_slot.unlock()
+    }
+  })
+  match saved_runner {
+    Some(v) => { let _ = setenv("STILLFAIL_RUNNER".as_cstr(), v.as_cstr(), 1) }
+    None => ()
+  }
+  let failed = err_slot.lock()
+  err_slot.unlock()
+  match failed {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
+fn ppp_test_cold_mounts_without_helper(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/cold-mounts-" + station_sys::random_hex(4).unwrap_or("0000")
+  let data = root + "/data"
+  let nfs_mount = root + "/orbstack-nfs"
+  let secret = nfs_mount + "/disk-file.txt"
+  let into = root + "/uploads"
+  if !station_sys::mkdir_p(data) || !station_sys::mkdir_p(nfs_mount) || !station_sys::mkdir_p(into) {
+    return Err("cold-mounts: mkdir_p failed")
+  }
+  if !station_sys::write_file_atomic(secret, "from-nfs".to_bytes()) {
+    return Err("cold-mounts: write secret failed")
+  }
+  // Cold DriveHttpState with NO Helper and NO Drive pre-warming:
+  let drive = host_connects::DriveHttpState::open(data, 1000L)
+  let stop = host_runtime::CancelToken::new()
+  let mut fetch_calls = 0
+  let places = drive.places_for_with_mounts_fetch(w, stop, data, root + "/home", fn() -> Option[Array[String]] {
+    fetch_calls = fetch_calls + 1
+    Some([nfs_mount])
+  }, force_mac=true)
+  if fetch_calls != 1 {
+    return Err("cold-mounts: expected mounts_soon fetch on cold first call, got " + fetch_calls.to_string())
+  }
+  if !places.protects(secret) {
+    return Err("cold-mounts: non-/Volumes mount must be protected on first call without Helper")
+  }
+  match places.file(secret, into, host_connects::PlaceAsker::agent(), 1024L) {
+    Ok(staged) => {
+      if staged == secret || !staged.starts_with(into + "/.stillfail-staged-") {
+        return Err("cold-mounts: expected staged copy under uploads, got " + staged)
+      }
+      let got = match station_sys::read_file_strict(staged) { Ok(b) => b.to_string(); Err(_) => "" }
+      let _ = station_sys::unlink(staged)
+      if got != "from-nfs" { return Err("cold-mounts: wrong staged bytes: " + got) }
+    }
+    Err(e) => return Err("cold-mounts: Places::file failed: " + e.message)
+  }
+  Ok(())
+}
+
+fn test_platform_places_perms_e2e(w : World, base : String) -> Result[Unit, String] {
+  ppp_test_places_concurrency_and_dedup(w, base)?
+  ppp_test_cold_drive_overview_unwarmed(w, base)?
+  ppp_test_cold_mounts_without_helper(w, base)?
+  ppp_test_dom0_http_chunked_and_deadline(w)?
+  ppp_test_runner_copies_launch_path(w, base)?
+  Ok(())
+}

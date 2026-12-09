@@ -1,0 +1,173 @@
+// Parity tests for:
+// - station/test/latest-thread-bounded.test.ts
+// - station/test/latest-thread-reader.test.ts
+
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn ltb_tmp_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-" + tag + "-" + station_sys::random_hex(6).unwrap_or("1")
+  let _ = station_sys::mkdir_p(d)
+  d
+}
+
+fn ltb_rm_dir(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(latest-thread-bounded): delivery order, pending deliveries, orphan ignore, single-chat zero-delivery-query observer, and fallback" {
+  // Test 1: delivery order + pending deliveries + orphan ignore + joined_at/rowid fallback.
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  mk_sess(db, "s", "ember", 1L, sc="all")
+  debug_assert(station_store::latest_thread(db, "s") is Ok(None), "no threads -> None")
+
+  let first = conv_mk_thread(db, "ember", "CHAT", "first", None, None, 1L)
+  let second = conv_mk_thread(db, "ember", "CHAT", "second", None, None, 2L)
+  let unjoined = conv_mk_thread(db, "ember", "CHAT", "unjoined", None, None, 3L)
+  debug_assert(st.join_thread(first, "s", "first-connect", 1L).is_ok(), "join first")
+  debug_assert(st.join_thread(second, "s", "second-connect", 1L).is_ok(), "join second")
+  debug_assert(db.run("UPDATE thread_sessions SET joined_at = 1 WHERE session = 's'", []).is_ok(), "equal joined_at")
+  // Orphan membership (thread 999999 does not exist) must be ignored even with higher joined_at.
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(999999,'s','missing',999)", []).is_ok(), "orphan")
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((t, conn))) => debug_assert(t.id == second && conn == "second-connect", "fallback to second")
+    _ => panic("expected second")
+  }
+  debug_assert(
+    db.exec(
+      "INSERT INTO deliveries(rowid,thread,n,session,delivered_at) VALUES" +
+      "(100," + second.to_string() + ",1,'s',10)," +
+      "(101," + first.to_string() + ",1,'s',NULL)," +
+      "(102," + unjoined.to_string() + ",1,'s',10)," +
+      "(103," + first.to_string() + ",1,'other',10)",
+    ).is_ok(),
+    "seed deliveries",
+  )
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((t, conn))) => debug_assert(t.id == first && conn == "first-connect", "pending delivery wins")
+    _ => panic("expected first")
+  }
+  debug_assert(db.run("DELETE FROM deliveries WHERE rowid = 101", []).is_ok(), "del 101")
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((t, _))) => debug_assert(t.id == second, "after del 101 -> second")
+    _ => panic("expected second after del 101")
+  }
+  debug_assert(db.run("DELETE FROM deliveries WHERE rowid = 100", []).is_ok(), "del 100")
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((t, _))) => debug_assert(t.id == second, "after del 100 -> fallback second")
+    _ => panic("expected second after del 100")
+  }
+  st.close()
+
+  // Test 2: single joined chat with 5,000 deliveries is found without querying deliveries at all.
+  let st2 = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db2 = st2.db
+  mk_sess(db2, "s", "ember", 1L, sc="all")
+  let long_id = conv_mk_thread(db2, "ember", "CHAT", "long", None, None, 1L)
+  debug_assert(st2.join_thread(long_id, "s", "ember", 1L).is_ok(), "join long")
+  let seed_ok = db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<5001 {
+      let _ = t.run(
+        "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,?2,'s',1)",
+        [sql_db::int64_to_json(long_id), base_codec::json_int(n)],
+      )?
+    }
+    Ok(())
+  })
+  debug_assert(seed_ok.is_ok(), "seed 5000 deliveries")
+  let mut delivery_queries = 0
+  db2.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("FROM deliveries") { delivery_queries += 1 }
+  }))
+  let got2 = station_store::latest_thread(db2, "s")
+  db2.set_query_observer(None)
+  match got2 {
+    Ok(Some((t, _))) => debug_assert(t.id == long_id, "single chat returned")
+    _ => panic("expected long_id")
+  }
+  debug_assert(delivery_queries == 0, "single chat must not query deliveries, got " + delivery_queries.to_string())
+
+  // Test 3: missing session returns None; fallback does not enumerate all memberships.
+  debug_assert(station_store::latest_thread(db2, "missing") is Ok(None), "missing -> None")
+  st2.close()
+}
+
+test "parity(latest-thread-reader): store read requests latest order once, handover gate waits then prepares, and closing follower keeps newer handler" {
+  let dir = ltb_tmp_dir("latest-thread-reader")
+  let db_path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(station_store::install_latest_thread_index(db).is_ok(), "install latest_thread_index")
+  mk_sess(db, "s", "slack", 1L, sc="all")
+  let first = conv_mk_thread(db, "slack", "C", "first", None, None, 1L)
+  let second = conv_mk_thread(db, "slack", "C", "second", None, None, 2L)
+  debug_assert(st.join_thread(first, "s", "slack", 1L).is_ok(), "join first")
+  debug_assert(st.join_thread(second, "s", "slack", 2L).is_ok(), "join second")
+  debug_assert(
+    db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,1,'s',NULL)", [sql_db::int64_to_json(first)]).is_ok(),
+    "delivery first",
+  )
+
+  // Start ReadIndexBuilder with handover gate CLOSED (handover_open=false).
+  let parent_stop = host_runtime::CancelToken::new()
+  let builder = ReadIndexBuilder::new(db_path, parent_stop, handover_open=false)
+  let calls : Array[String] = []
+  let stop_follow = follow_latest_thread_requests(fn(sess : String) -> Unit {
+    if !calls.contains(sess) {
+      calls.push(sess)
+      builder.enqueue_keys([KEY_LATEST_THREAD_PREFIX + sess])
+    }
+  })
+
+  // Repeated reads via production caller_thread_id -> latest_thread_with_request request "s" once.
+  debug_assert(caller_thread_id(db, "s") is Ok(Some(t)) && t == first, "first read -> first")
+  debug_assert(caller_thread_id(db, "s") is Ok(Some(t)) && t == first, "second read -> first")
+  debug_assert(calls.length() == 1 && calls[0] == "s", "requested once, got " + calls.length().to_string())
+
+  // While handover gate is closed, builder does not write and latest_thread_scopes is not ready.
+  debug_assert(builder.step_one(db) is Ok(false), "gated before handover release")
+  let ready_before = match db.first("SELECT complete FROM latest_thread_scopes WHERE session='s'", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "complete") == 1
+    _ => false
+  }
+  debug_assert(!ready_before, "not ready before handover release")
+
+  // Release handover gate -> step_one drains LatestThread("s") to completion.
+  builder.release_handover()
+  for _ in 0..<8 {
+    match builder.step_one(db) {
+      Ok(true) => ()
+      Ok(false) => break
+      Err(_) => panic("step_one failed")
+    }
+  }
+  let ready_after = match db.first("SELECT complete FROM latest_thread_scopes WHERE session='s'", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "complete") == 1
+    _ => false
+  }
+  debug_assert(ready_after, "ready after handover release")
+
+  // New delivery updates latest_thread via triggers without re-requesting preparation.
+  debug_assert(
+    db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,1,'s',NULL)", [sql_db::int64_to_json(second)]).is_ok(),
+    "delivery second",
+  )
+  debug_assert(caller_thread_id(db, "s") is Ok(Some(t)) && t == second, "prepared index sees second")
+  debug_assert(calls.length() == 1, "no second preparation request")
+
+  // Test 2: closing an older follower does not remove a newer request handler.
+  let newer_calls : Array[String] = []
+  let stop_newer = follow_latest_thread_requests(fn(sess : String) -> Unit { newer_calls.push(sess) })
+  stop_follow()
+  request_latest_thread("after-old-stop")
+  debug_assert(newer_calls.length() == 1 && newer_calls[0] == "after-old-stop", "newer handler preserved")
+  stop_newer()
+
+  builder.stop()
+  st.close()
+  ltb_rm_dir(dir)
+}

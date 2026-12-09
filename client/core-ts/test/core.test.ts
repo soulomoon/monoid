@@ -752,6 +752,27 @@ test("workspace order survives a restart and a malformed patch leaves it intact"
   reopened.close();
 });
 
+test("workspaces in windows of their own survive a restart and a malformed patch leaves them intact", async () => {
+  const { host, core } = await stationCore();
+  const ui = core.connect();
+  const windows = ["w2"];
+  call(core, ui, 1, "prefs.set", { workspaceWindows: windows });
+  await host.settle();
+  call(core, ui, 2, "prefs.set", { workspaceWindows: "w1" });
+  await host.settle();
+  assert.ok(host.emitted.some(([, m]) => "id" in m && m.id === 2 && "error" in m));
+  await run(core.inner.data.written);
+  core.close();
+  const reopened = await Core.create(host, { clock: host.time.clock, sample: 0 });
+  const ui2 = reopened.connect();
+  subscribe(reopened, ui2, 3, { topic: "prefs" });
+  await host.settle();
+  const values = new Map();
+  apply(host, values);
+  assert.deepEqual(v(values, 3).workspaceWindows, windows);
+  reopened.close();
+});
+
 test("removed legacy shortcuts are kept per workspace on the device", async () => {
   const { host, core } = await stationCore();
   const ui = core.connect();
@@ -1030,21 +1051,30 @@ test("a_screen_s_picture_size_is_kept_on_the_device", async () => {
   apply(host, values);
   assert.equal(v(values, 1).screenQuality, undefined);
   // Bitrate ceiling (Mbps), 4:4:4 chroma and gamepad mouse emulation prefs
-  call(core, ui, 67, "prefs.set", { screenBitrate: 35, screenChroma444: "on", screenGamepadMouse: "on" });
+  call(core, ui, 67, "prefs.set", { screenBitrate: 35, screenChroma444: "on", screenGamepadMouse: "on", screenHoldMenu: "on", screenAutoFit: "on", screenBrowserDesktop: "on" });
   await host.settle();
   apply(host, values);
   assert.equal(v(values, 1).screenBitrate, 35);
   assert.equal(v(values, 1).screenChroma444, "on");
   assert.equal(v(values, 1).screenGamepadMouse, "on");
+  assert.equal(v(values, 1).screenHoldMenu, "on");
+  assert.equal(v(values, 1).screenAutoFit, "on");
+  assert.equal(v(values, 1).screenBrowserDesktop, "on");
   call(core, ui, 68, "prefs.set", { screenBitrate: 42 });
   await host.settle();
   assert.equal(host.takeEmitted().filter(([, m]) => "error" in m && m.id === 68).length, 1);
-  call(core, ui, 69, "prefs.set", { screenBitrate: null, screenChroma444: null, screenGamepadMouse: null });
+  call(core, ui, 6801, "prefs.set", { screenBrowserDesktop: "off" });
+  await host.settle();
+  assert.equal(host.takeEmitted().filter(([, m]) => "error" in m && m.id === 6801).length, 1);
+  call(core, ui, 69, "prefs.set", { screenBitrate: null, screenChroma444: null, screenGamepadMouse: null, screenHoldMenu: null, screenAutoFit: null, screenBrowserDesktop: null });
   await host.settle();
   apply(host, values);
   assert.equal(v(values, 1).screenBitrate, undefined);
   assert.equal(v(values, 1).screenChroma444, undefined);
   assert.equal(v(values, 1).screenGamepadMouse, undefined);
+  assert.equal(v(values, 1).screenHoldMenu, undefined);
+  assert.equal(v(values, 1).screenAutoFit, undefined);
+  assert.equal(v(values, 1).screenBrowserDesktop, undefined);
   // The 帧率: one of those offered, or none (自动); nothing else.
   call(core, ui, 70, "prefs.set", { screenFps: 30 });
   await host.settle();
@@ -1069,6 +1099,27 @@ test("a_screen_s_picture_size_is_kept_on_the_device", async () => {
   await host.settle();
   apply(host, values);
   assert.equal(v(values, 1).screenCodec, undefined);
+  // The model Poke asks: `<runtime> <model>`, a runtime of four, one space, a model of 1 to 200 ASCII characters that
+  // begins with a letter or digit; or none (the station chooses).
+  const goodPoke = ["claude claude-opus-5-5[1m]", "codex openai/gpt-6-astra", "dsh gpt-6:latest", `agy a${"m".repeat(199)}`];
+  for (const [i, pokeModel] of goodPoke.entries()) {
+    call(core, ui, 9101 + i, "prefs.set", { pokeModel });
+    await host.settle();
+    apply(host, values);
+    assert.equal(v(values, 1).pokeModel, pokeModel);
+  }
+  const badPoke = ["claude --foo", "claude -x", "claude a b", "claude \u6a21\u578bx", "claude a&b", 'claude a"b', `claude ${"m".repeat(201)}`, "claude ", "devin x", "claude  x", "claude", 7, true, {}];
+  for (const [i, pokeModel] of badPoke.entries()) {
+    call(core, ui, 9110 + i, "prefs.set", { pokeModel });
+    await host.settle();
+    assert.equal(host.takeEmitted().filter(([, m]) => "error" in m && m.id === 9110 + i).length, 1, JSON.stringify(pokeModel));
+  }
+  apply(host, values);
+  assert.equal(v(values, 1).pokeModel, goodPoke[3]);
+  call(core, ui, 9130, "prefs.set", { pokeModel: null });
+  await host.settle();
+  apply(host, values);
+  assert.equal(v(values, 1).pokeModel, undefined);
   // The mouse's buttons over it: off, or none (shown); nothing else.
   call(core, ui, 8, "prefs.set", { screenMouse: "off" });
   await host.settle();

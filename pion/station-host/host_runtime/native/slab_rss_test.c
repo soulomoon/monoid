@@ -63,8 +63,10 @@ int main(void) {
     for (batch = 0; batch < workers; ++batch)
         on_thread(allocate_batch);
     int64_t live = rss_bytes();
-    // The last worker frees those objects. Its exit must reclaim their slabs.
+    // The last worker frees those objects. Its exit hands their slabs to the shared pool without unmapping
+    // them (a thread's exit stays O(1)); pion_rt_trim() at this quiet point gives the free pages back.
     on_thread(release_batches);
+    pion_rt_trim();
     int64_t after = rss_bytes();
     if (before <= 0 || live <= 0 || after <= 0) {
         fputs("could not measure process RSS\n", stderr);

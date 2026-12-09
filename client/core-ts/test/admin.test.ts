@@ -525,6 +525,26 @@ test("audit_formats_key_create_and_revoke_entries", () => {
   ]);
 });
 
+test("audit_formats_workspace_provision_key_entries", () => {
+  const audit = {
+    audit: [
+      { id: "p3", created_at: NOW - 5, actor: "lin@example.com (key:Ops)", action: "workspace.provision_key_revoke", target: "Fleet", detail: "sfpk_11111111 · pk_1 · Elastic" },
+      { id: "p2", created_at: NOW - 10, actor: "lin@example.com (key:Ops)", action: "workspace.provision_key_create", target: "Fleet", detail: "sfpk_22222222 · pk_2 · never · Forever" },
+      { id: "p1", created_at: NOW - 20, actor: "lin@example.com (key:Ops)", action: "workspace.provision_key_create", target: "Fleet", detail: "sfpk_11111111 · pk_1 · days=30 · Elastic" },
+    ],
+  };
+  const v = list("audit", audit, "", "workspaces", null, null, NOW);
+  assert.equal(count(v, "workspaces"), 3);
+  assert.deepEqual(v.rows.map((r: J) => [r.title, r.line]), [
+    ["吊销配置密钥 · Fleet", "lin@example.com (key:Ops) · sfpk_11111111 · pk_1 · Elastic"],
+    ["生成配置密钥 · Fleet", "lin@example.com (key:Ops) · sfpk_22222222 · pk_2 · 永不过期 · Forever"],
+    ["生成配置密钥 · Fleet", "lin@example.com (key:Ops) · sfpk_11111111 · pk_1 · 30 天内有效 · Elastic"],
+  ]);
+  // Found by what it is called in words, and by its key's id.
+  assert.deepEqual(list("audit", audit, "配置密钥", null, null, null, NOW).rows.length, 3);
+  assert.deepEqual(list("audit", audit, "pk_2", null, null, null, NOW).rows.map((r: J) => r.title), ["生成配置密钥 · Fleet"]);
+});
+
 test("Hub load reads the account's on-demand list and formats the selected range", () => {
   const topic = { topic: "adminHubLoad", account: "a", range: "week" };
   assert.deepEqual(sources(topic), [{ topic: "admin", account: "a", list: "hub/load" }]);
@@ -559,11 +579,107 @@ test("Hub load reads the account's on-demand list and formats the selected range
   assert.equal((admin(topic, () => ({ ok: { at: null } }), NOW * 1000, 480) as J).ok.empty, true);
 });
 
-test("Hub report token rotation routes a bodyless POST to the operator's cloud", () => {
-  const call = request("admin.hubRotateReportToken", { account: "operator", report_token: "ignored" });
-  assert.equal(call?.method, "POST");
-  assert.equal(call.path, "/v1/admin/hub/rotate-report-token");
-  assert.equal(call.body, null);
-  assert.deepEqual(call.target, { cloud: "operator" });
-  assert.throws(() => request("admin.hubRotateReportToken", {}), CoreError);
+test("Client metrics reads only the operator list and projects the selected range", () => {
+  const topic = { topic: "adminClientMetrics", account: "a", range: "week" };
+  assert.deepEqual(sources(topic), [{ topic: "admin", account: "a", list: "client-metrics" }]);
+  const weekly = {
+    start: NOW, step: 3600, empty: false,
+    counts: {
+      hang_windows: 8, connect_attempts: 20, connect_failures: 3, station_reconnects: 7, send_live: 3, send_timeout: 11,
+      back_samples: 12, back_survived: 4, back_reopened_resumed: 5, back_reopened_afresh: 1, back_unreached_30s: 1, back_again: 1,
+    },
+    histograms: {
+      first_page: { samples: 5, p50: 50, p95: 100, p99: 100 },
+      first_page_ready: { samples: 5, p50: 80, p95: 220, p99: 400 },
+      back_contact: { samples: 10, p50: 180, p95: 900, p99: 2400 },
+      station_open: { samples: 9, p50: 140, p95: 450, p99: 800 },
+      chat_send: { samples: 3, p50: 1000, p95: 20_001, p99: 20_001 },
+      mesh_speed: { samples: 10, p50: 2_000_000, p95: 5_000_000, p99: 5_000_000 },
+    },
+    series: {
+      first_page: [50, null, 100], first_page_ready: [80, null, 220], back_contact: [180, null, 900],
+      station_open: [140, null, 450], back_unreached_30s: [0, null, 1], chat_send: [250, null, 20_001],
+    },
+    dims: {
+      via: [{ name: "relay-a.example.com", samples: 5, p50: 2_000_000 }, { name: "custom", samples: 2, p50: 1_000_000 }],
+      network: [{ name: "CN · Example Mobile", samples: 5, p50: 2_000_000, sync_n: 10, sync_fail: 1, sync_p95: 900 }],
+    },
+  };
+  const read = (account: string, list: string) => {
+    assert.equal(account, "a");
+    assert.equal(list, "client-metrics");
+    return { ok: { day: { empty: true }, week: weekly } };
+  };
+  const result = admin(topic, read, NOW * 1000, 480) as J;
+  assert.equal(result.ok.range, "week");
+  assert.deepEqual(result.ok.numbers.map((n: J) => n.value), ["220 ms", "900 ms", "90.9%", "1.9 MB/s"]);
+  assert.deepEqual(result.ok.sync.charts[0].series[1].values, [180, null, 900]);
+  assert.deepEqual(result.ok.sync.tables[0].rows[1].cells, ["10", "180 ms", "900 ms", "2,400 ms"]);
+  assert.deepEqual(result.ok.local.charts[0].series[0].values, [50, null, 100]);
+  assert.deepEqual(result.ok.local.tables[0].rows[2].cells, ["3", "1,000 ms", "> 20,000 ms"]);
+  const via = result.ok.network.tables.find((table: J) => table.id === "via");
+  assert.equal(via.columns.at(-1), "p50");
+  const net = result.ok.network.tables.find((table: J) => table.id === "network");
+  assert.deepEqual(net.rows, [
+    { label: "CN · Example Mobile", cells: ["5", "1.9 MB/s", "900 ms", "10.0%"] },
+  ]);
+  const connect = result.ok.network.tables.find((table: J) => table.id === "connectSamples");
+  assert.deepEqual(connect.rows.at(-1).cells, ["7"]);
+  assert.deepEqual(via.rows[0], { label: "relay-a.example.com", cells: ["5", "1.9 MB/s"] });
+  assert.equal((admin({ ...topic, range: "day" }, read, NOW * 1000, 480) as J).ok.empty, true);
+});
+
+test("Client metrics shows the first-round byte ledger, by whole rounds, with older rows read as 0", () => {
+  const topic = { topic: "adminClientMetrics", account: "a", range: "day" };
+  const viewOf = (counts: Record<string, number>) => {
+    const read = () => ({ ok: { day: { start: NOW, step: 600, empty: false, counts, histograms: {}, series: {}, dims: {} } } });
+    const result = admin(topic, read, NOW * 1000, 480) as J;
+    return result.ok.sync.tables.find((table: J) => table.id === "firstRound");
+  };
+  const ledger = viewOf({
+    round_samples: 5, round_resumed: 2, round_cut: 1, round_cut_bytes: 700,
+    round_bytes: 4 * 1024 * 1024, round_sent_bytes: 8 * 1024, round_resumed_bytes: 300 * 1024, round_events_bytes: 40 * 1024,
+    round_requests: 18, round_unchanged: 9,
+  });
+  assert.equal(ledger.columns.length, 3);
+  assert.deepEqual(ledger.rows.map((row: J) => row.cells), [
+    ["5", "–"],
+    ["2", "50.0%"],
+    ["1", "20.0%"],
+    ["4.0 MB", "1.0 MB"],
+    ["8.0 KB", "2.0 KB"],
+    ["300 KB", "150 KB"],
+    ["40 KB", "10 KB"],
+    ["700 B", "700 B"],
+    ["18", "4.5"],
+    ["9", "50.0%"],
+  ]);
+  // Rows from before first rounds were counted say none of them: every total reads 0, no average is made up.
+  const older = viewOf({ hangs: 3 });
+  assert.equal(older.rows.length, 10);
+  for (const row of older.rows) {
+    assert.equal(row.cells[1], "–", row.label);
+    assert.match(row.cells[0], /^0( B)?$/, row.label);
+  }
+});
+
+test("admin.createKey forwards optional scopes to /v1/admin/keys/scoped and keys list keeps scopes searchable", () => {
+  const withScopes = request("admin.createKey", { account: "a", name: "Provision", days: 30, scopes: ["read", "workspaces:provision"] });
+  assert.equal(withScopes?.method, "POST");
+  assert.equal(withScopes?.path, "/v1/admin/keys/scoped");
+  assert.deepEqual(withScopes?.body, { name: "Provision", days: 30, scopes: ["read", "workspaces:provision"] });
+  const withoutScopes = request("admin.createKey", { account: "a", name: "ReadOnly" });
+  assert.equal(withoutScopes?.method, "POST");
+  assert.equal(withoutScopes?.path, "/v1/admin/keys");
+  assert.deepEqual(withoutScopes?.body, { name: "ReadOnly" });
+  const keysData = {
+    keys: [
+      { id: "ak_1", name: "Fleet Ops", prefix: "sfa_12345678", scopes: ["read", "workspaces:provision"], created_by_email: "ops@example.test", created_at: NOW - 10, expires_at: null, last_used_at: null, revoked_at: null },
+      { id: "ak_2", name: "Viewer", prefix: "sfa_87654321", scopes: ["read"], created_by_email: "ops@example.test", created_at: NOW - 20, expires_at: null, last_used_at: null, revoked_at: null },
+    ],
+  };
+  const all = list("keys", keysData, "", null, null, null, NOW);
+  assert.deepEqual(all.rows[0].scopes, ["read", "workspaces:provision"]);
+  assert.deepEqual(all.rows[1].scopes, ["read"]);
+  assert.deepEqual(ids(list("keys", keysData, "workspaces:provision", null, null, null, NOW)), ["ak_1"]);
 });

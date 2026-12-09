@@ -21,6 +21,7 @@ void *stq_errmsg(int64_t db, int64_t *out_len);
 void *stq_errstr(int32_t rc, int64_t *out_len);
 int32_t stq_exec(int64_t db, const char *sql);
 int32_t stq_changes(int64_t db);
+int64_t stq_total_changes(int64_t db);
 int32_t stq_autocommit(int64_t db);
 int32_t stq_wal_checkpoint(int64_t db, int32_t mode, int32_t *out_log, int32_t *out_ckpt);
 int32_t stq_wal_checkpoint_hard(
@@ -37,6 +38,7 @@ int32_t stq_clear_bindings(int64_t stmt);
 int32_t stq_step(int64_t stmt);
 // Single-owner thread contract: caller must serialize all calls on the same db/stmt handle.
 int32_t stq_stmt_readonly(int64_t stmt);
+int32_t stq_stmt_status(int64_t stmt, int32_t op, int32_t reset);
 // Single-owner thread contract: caller must serialize all calls on the same db/stmt handle.
 int32_t stq_bind_parameter_count(int64_t stmt);
 

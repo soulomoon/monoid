@@ -1,0 +1,237 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+
+// The account a connect's new chat runs on where the workspace's scheduling policy is in force (`mode` "enforce"),
+// whichever station its message came through (its own connect's, or another station's `connect.event` handed here by
+// connect_peer_sched.pion): failover.pion `select_profile`'s among the accounts the chat keeps to, so the policy's own
+// pick (account_route_sched.pion), never the first account of its runtime, and never one outside those its connect
+// binds (`bind.profiles`, else its one `bind.profile`). Where that gives none the chat is not made here, never made
+// on an account nobody picked, and whoever placed it is told why: a pick that fails for sessions alone (it gives an
+// account once every account's sessions, and the station's own, are taken as none) says the station is full, one that
+// fails for the accounts' circuits besides says they are open, any other says it as it is. The station's own cap (config.json's `scheduling.maxSessions`, against the turns under way:
+// what it tells the other stations) is held here too, where a new chat is admitted, never in the pick itself, which
+// also serves the turns of sessions already here, nor for a session already here whose run changes (its tier).
+// The station that placed it (this one too, for a chat of its own connect: connect_peer_sched.pion) then asks the
+// policy again, with this one full, its accounts' circuits open, or left out. With no policy in force nothing is read and the run is as it was.
+
+// What a pick refused by the policy says first (account_route_sched.pion `sched_pick_account`).
+let SCHED_REFUSED : String = "the workspace's scheduling policy lets no account"
+
+// How a `connect.event` not taken for the policy is answered: words connect_peer_routing.pion
+// `may_have_taken_connect_error` reads as a chat never begun here.
+let CONNECT_REFUSED : String = "connect.event refused: "
+
+// What a refusal says where the chat would be picked an account but for the sessions under way: the station is full
+// for it, not unfit (connect_peer_sched.pion keeps it in the placement as full, so a rule's spillover on capacity
+// reads it; an account full and of another egress group, or outside the chat's binding, does not make it so).
+let CONNECT_FULL : String = "no account that may run it has a session free"
+
+// What a refusal says where the chat would be picked an account but for their circuits (circuit_breaker.pion): the
+// placing station read this one's summary before they opened, or sent another chat here to the same half-open account.
+// It is kept in the placement with them open, so a rule's spillover on circuit_open reads it.
+let CONNECT_CIRCUIT_OPEN : String = "every account that may run it has its circuit open"
+
+// The accounts a connect binds its chats to, for a message that names no runtime or model of its own (one that does
+// picks among every account serving it, as with no policy): its bind's, else the one its event carries.
+fn connect_bound(ev : host_connects::ConnectInboundEvent, bind : base_codec::Json) -> Array[String] {
+  if ev.explicit_runtime != "" || ev.explicit_model != "" { return [] }
+  let said = bound_of(bind)
+  if said.length() > 0 { said } else if ev.bind_profile != "" { [ev.bind_profile] } else { [] }
+}
+
+fn listed_of(profiles : base_codec::Json) -> Array[String] {
+  match profiles {
+    Str(text) => match base_codec::json_parse(text) { Ok(Arr(items)) => string_items(base_codec::json_arr(items)); _ => [] }
+    _ => []
+  }
+}
+
+// `run` on the account the policy picks for a new chat of workspace `ws` (as it is with none in force), or why the
+// chat is not made here. `bound`: the accounts its connect binds, which a run that keeps to none is kept to.
+// `new_chat`: false for a session already here that takes another run (its tier, model_tiers.pion), which the
+// station's own cap of sessions does not hold back.
+fn connect_account(w : Option[World], db : sql_db::Db, owner : TurnOwner, ws : Option[String], run : InboundRun, now_ms : Int64, bound : Array[String] = [], new_chat~ : Bool = true) -> Result[InboundRun, String] {
+  let of = match ws { Some(id) => id; None => failover_home_ws(w, owner.data).unwrap_or("") }
+  match sched_route_policy(db, of) { Ok(None) => return Ok(run); Ok(Some(_)) => (); Err(e) => return Err(e) }
+  let listed = listed_of(run.profiles)
+  let kept = if listed.length() == 0 && bound.length() > 0 { InboundRun::{ ..run, profiles: cmft_profiles_json(Some(bound)), pinned: bound.length() == 1 } } else { run }
+  let among = if listed.length() > 0 { listed } else { bound }
+  let cfg = failover_disk_json(w, owner.data + "/config.json")?
+  let home = failover_home_ws(w, owner.data)
+  let pick = fn(uncapped : Bool, unopened : Bool) -> Result[station_drivers::Profile, String] {
+    select_profile_with_config(w, db, owner, cfg, home, now_ms, kept.runtime, kept.model, ws, among, [], false, uncapped=uncapped, unopened=unopened)
+  }
+  let station_full = if new_chat { station_sessions_full(cfg, owner.active.length()) } else { None }
+  let why = match station_full {
+    Some(full) => full
+    None => match pick(false, false) {
+      Ok(p) => return Ok(InboundRun::{ ..kept, profile: p.id })
+      Err(e) => e
+    }
+  }
+  match pick(true, false) {
+    Ok(_) => Err(CONNECT_FULL + " (" + why + ")")
+    // (the station's own cap is read before its accounts, as pion/sched reads it)
+    Err(unfit) => if pick(true, true).is_err() { Err(unfit) } else { Err((if station_full.is_some() { CONNECT_FULL } else { CONNECT_CIRCUIT_OPEN }) + " (" + why + ")") }
+  }
+}
+
+// A new chat's run as the policy has it: `picked` as it is where none is in force (`usual`, what it runs on with no
+// pick, is then never read), else the policy's account for it, or the run it would have had and why it is refused.
+fn connect_run(w : Option[World], db : sql_db::Db, owner : TurnOwner, ws : Option[String], picked : Option[InboundRun], usual : () -> InboundRun, now_ms : Int64, bound : Array[String] = []) -> (Option[InboundRun], String) {
+  let of = match ws { Some(id) => id; None => failover_home_ws(w, owner.data).unwrap_or("") }
+  match sched_route_policy(db, of) { Ok(None) => return (picked, ""); _ => () }
+  let run = match picked { Some(r) => r; None => usual() }
+  match connect_account(w, db, owner, ws, run, now_ms, bound=bound) {
+    Ok(r) => (Some(r), "")
+    Err(e) => (Some(run), e)
+  }
+}
+
+// The thread of a connect Monoid Hub runs, as a notice is posted in it: through the Hub's connector (`connect.call`
+// `post`), by the connect's id as the Hub names it.
+struct HubThread {
+  plane : host_mesh::PlaneInbox
+  stop : host_runtime::CancelToken
+  connect : String
+  // (its thread's mark of a notice told (`away_key_of`), undone where the notice could not be posted)
+  away : String
+}
+
+// A message whose new chat the policy let no account of this station run, said in its thread in the connect's words
+// for a station that cannot take it (once a thread until it is mentioned again, as an away station is said). `hub`:
+// the thread is of a connect the Hub runs, and is told through it.
+struct ConnectRefusedJob {
+  data : String
+  home_ws : String
+  ws : String
+  connect_id : String
+  kind : String
+  channel : String
+  thread_ts : String
+  groups : Option[host_connects::GroupBridge]
+  hub : Option[HubThread]
+}
+
+fn ConnectRefusedJob::run(self : ConnectRefusedJob, w : World) -> Unit {
+  let (here, _) = sched_here(self.data)
+  let cloud = disk_json(w, self.data + "/mesh/cloud.json").unwrap_or(base_codec::json_null())
+  let words = host_upkeep::config_lang(w, self.data)
+  let notice = "⚠️ " + words.tr("station.connect.stationAway", [("station", local_device_station_name(cloud, here))])
+  match self.hub {
+    Some(hub) => {
+      let ask = fn(kind : String, request : base_codec::Json) -> Result[base_codec::Json, String] { hub.plane.connector_ask(hub.stop, self.ws, kind, request) }
+      match hub_refused_post(ask, hub.connect, self.channel, self.thread_ts, notice, away=hub.away) {
+        Ok(_) => ()
+        Err(e) => io_eprintln(w, "connect inbound: a chat refused here could not be told in its Hub thread: " + e)
+      }
+    }
+    None => post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.channel, self.thread_ts, notice, self.groups)
+  }
+}
+
+// The notice posted in a Hub connect's thread: the Hub's connector asked to post it there (`ask`: the plane's
+// `connector_ask`), marked as the station's own words as every route notice is. One not posted undoes its thread's
+// mark (`away`), so the thread is told on the next message.
+fn hub_refused_post(ask : (String, base_codec::Json) -> Result[base_codec::Json, String], connect : String, channel : String, thread_ts : String, notice : String, away~ : String = "") -> Result[base_codec::Json, String] {
+  let thread = base_codec::json_obj([("channel", base_codec::json_str(channel)), ("threadTs", base_codec::json_str(thread_ts))])
+  let args = base_codec::json_arr([thread, base_codec::json_str("\u{200b}" + notice), base_codec::json_arr([]), base_codec::json_null()])
+  let said = ask("connect.call", hub_surface_request(connect, "post", args))
+  if said is Err(_) && away != "" { away_told_clear(away) }
+  said
+}
+
+// What is told of a message Monoid Hub handed here whose new chat this station does not begin (`error`:
+// `connect.event refused: …`), read of the Hub's request alone (its connect as the Hub names it, the message's channel
+// and thread), never of a row here: none was kept. None where it is no such refusal or names no thread, or the thread
+// was told already and is not mentioned again.
+fn hub_refused_job(owner : TurnOwner, plane : Option[host_mesh::PlaneInbox], home : Option[String], ws : String, request : base_codec::Json, error : String) -> Option[ConnectRefusedJob] {
+  let wire = field(request, "connect")
+  let event = prop(request, "event")
+  if !error.starts_with(CONNECT_REFUSED) || field(event, "type") != "message" || !wire.ends_with("@hub") || wire.length() <= 4 { return None }
+  let message = prop(event, "message")
+  let channel = field(message, "channel")
+  let thread_ts = optional(field(message, "threadTs")).unwrap_or(field(message, "ts"))
+  if channel == "" || thread_ts == "" { return None }
+  let away = away_key_of(ws, wire, channel, thread_ts)
+  let hub = match plane { Some(p) => HubThread::{ plane: p, stop: owner.stop, connect: wire.slice(0, wire.length() - 4), away }; None => return None }
+  if !away_told_should_post(away, prop(message, "addressed") is Bool(true)) { return None }
+  Some(ConnectRefusedJob::{
+    data: owner.data, home_ws: home.unwrap_or(""), ws, connect_id: hub.connect, kind: field(prop(request, "described"), "kind"),
+    channel, thread_ts, groups: None, hub: Some(hub),
+  })
+}
+
+// A chat the Hub handed here and this station refused is told in its thread, on the pool: the Hub gave the event to
+// this station's mailbox and went on, so it hears no refusal and places the chat nowhere else; said nowhere, the
+// message would be lost without a word. None: nothing is to be told; else whether the pool took the job. One the pool
+// could not take has its thread's mark undone, and the Hub is to give the event again (never acknowledged untold).
+fn hub_refused_told(owner : TurnOwner, plane : Option[host_mesh::PlaneInbox], home : Option[String], ws : String, request : base_codec::Json, error : String) -> Option[Bool] {
+  let job = match hub_refused_job(owner, plane, home, ws, request, error) { Some(j) => j; None => return None }
+  let away = match job.hub { Some(h) => h.away; None => "" }
+  let given = match owner.cmft.pool { Some(pool) => pool.submit(Job::ConnectRefused(job)); None => false }
+  if !given { away_told_clear(away) }
+  Some(given)
+}
+
+// Tells the thread of `ev` that its chat was not begun here (`error`: connects_live.pion's, of a refused new chat).
+fn connect_refused_told(owner : TurnOwner, home : Option[String], ev : host_connects::ConnectInboundEvent, error : String) -> Unit {
+  if !error.starts_with(CONNECT_REFUSED) || (ev.kind != "slack" && ev.kind != "feishu" && ev.kind != "group") { return }
+  let home_ws = home.unwrap_or("")
+  let ws = if ev.workspace != "" { ev.workspace } else { home_ws }
+  if !away_told_should_post(away_key_of(ws, ev.connect_id, ev.channel, ev.thread_ts), ev.is_mention) { return }
+  let job = ConnectRefusedJob::{
+    data: owner.data, home_ws, ws, connect_id: ev.connect_id, kind: ev.kind,
+    channel: ev.channel, thread_ts: ev.thread_ts, groups: Some(owner.group_bridge), hub: None,
+  }
+  match owner.cmft.pool { Some(pool) => { let _ = pool.submit(Job::ConnectRefused(job)) }; None => () }
+}
+
+// A group connect's new chat as its connect binds it (`bind`: config.json's, null for none), with the runtime and
+// account it would run on and that account's model: the model and effort the connect binds come first, as for a
+// Slack or Feishu connect's chat (model_tiers.pion `inbound_run`), whether a policy is in force or not.
+fn group_run(bind : base_codec::Json, runtime : String, profile : String, model : Option[String]) -> InboundRun {
+  InboundRun::{
+    runtime, profile, profiles: base_codec::json_null(), pinned: false,
+    model: match optional(field(bind, "model")) { Some(m) => Some(m); None => model }, effort: prop(bind, "effort"),
+  }
+}
+
+// `connect_account` as a group connect's chat is made (group_live.pion): of its connect (`cfg`: config.json), its
+// workspace and the runtime, account and model it would run on with no policy; kept to the accounts its connect
+// binds, which the chat is then made with (its `profiles`, pinned where one). With no policy in force it is
+// `group_run` as it is.
+fn group_account(w : Option[World], db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, connect_id : String, ws : Option[String], runtime : String, profile : String, model : Option[String], now_ms : Int64) -> Result[InboundRun, String] {
+  let bind = local_connect_bind(cfg, connect_id).unwrap_or(base_codec::json_null())
+  connect_account(w, db, owner, ws, group_run(bind, runtime, profile, model), now_ms, bound=bound_of(bind))
+}
+
+fn connect_account_of(w : World, db : sql_db::Db, owner : TurnOwner) -> (String, Option[String], String, String, Option[String]) -> Result[InboundRun, String] {
+  fn(connect_id : String, ws : Option[String], runtime : String, profile : String, model : Option[String]) -> Result[InboundRun, String] {
+    group_account(Some(w), db, owner, disk_json(w, owner.data + "/config.json").unwrap_or(base_codec::json_null()), connect_id, ws, runtime, profile, model, owner.wall_ms(w))
+  }
+}
+
+// `connect_refused_told` for a group connect's own message.
+fn group_refused_told(owner : TurnOwner, home : Option[String], gl : GroupLocalInbound, error : String) -> Unit {
+  let (channel, thread_ts) = host_connects::group_thread_of(gl.space, gl.topic)
+  let home_ws = home.unwrap_or("")
+  let ws = if gl.cws != "" { gl.cws } else { home_ws }
+  if !error.starts_with(CONNECT_REFUSED) || !away_told_should_post(away_key_of(ws, gl.connect_id, channel, thread_ts), gl.addressed) { return }
+  let job = ConnectRefusedJob::{
+    data: owner.data, home_ws, ws, connect_id: gl.connect_id, kind: "group",
+    channel, thread_ts, groups: Some(owner.group_bridge), hub: None,
+  }
+  match owner.cmft.pool { Some(pool) => { let _ = pool.submit(Job::ConnectRefused(job)) }; None => () }
+}
+
+// `connect_bound` for a message of this station's own connect: an automatic run keeps to its tier's accounts, not the
+// connect's.
+fn connect_local_bound(cfg : base_codec::Json, ev : host_connects::ConnectInboundEvent, auto : Option[AutoRun]) -> Array[String] {
+  if auto.is_some() { return [] }
+  connect_bound(ev, local_connect_bind(cfg, ev.connect_id).unwrap_or(base_codec::json_null()))
+}

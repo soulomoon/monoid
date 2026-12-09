@@ -447,3 +447,16 @@ test("nothing_is_recorded_when_off_and_a_dropped_span_is_cancelled", async () =>
   await host.time.pass(EXPORT_MS + 20, 100);
   assert.deepEqual((exported(onBodies)[0].attributes as unknown[])[0], { key: "stillfail.cancelled", value: { boolValue: true } });
 });
+
+test("L4ES workspace operations send the token only in the binding body", () => {
+  const args = { account: "owner", workspace: "workspace", url: "https://sandbox.example.test", wakeToken: "sbx_wake_example" };
+  const set = request("workspace.setL4es", args);
+  assert.equal(set?.method, "PUT");
+  assert.equal(set?.path, "/v1/workspaces/workspace/l4es");
+  assert.deepEqual(set?.target, { cloud: "owner" });
+  assert.deepEqual(set?.body, { url: args.url, wake_token: args.wakeToken });
+  const del = request("workspace.deleteL4es", { account: args.account, workspace: args.workspace });
+  assert.equal(del?.method, "DELETE");
+  assert.equal(del?.path, set?.path);
+  assert.equal(del?.body, null);
+});

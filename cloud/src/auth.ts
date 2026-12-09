@@ -1,6 +1,6 @@
 import { createRemoteJWKSet, EncryptJWT, jwtDecrypt, jwtVerify, SignJWT } from "jose";
 import { appleConfigured } from "./apple";
-import { adminOrigins, betaOrigin, publicOrigins } from "./compat";
+import { adminOrigins, betaOrigin, extraOauthOrigins, publicOrigins } from "./compat";
 import type { Env } from "./env";
 import type { Role } from "./types";
 
@@ -105,12 +105,19 @@ const ANDROID_REDIRECT = /^(fail\.still\.android|build\.monoid\.android)(\.beta|
 
 /**
  * Where a login may return: the web app's own callback on one of its origins
- * (the test channel's included), the admin console's on one of its, the native
- * app's callback, or a loopback listener of a command-line client.
+ * (the test channel's included), the admin console's on one of its, an
+ * explicitly configured extra HTTPS OAuth origin (`OAUTH_EXTRA_ORIGINS` at
+ * `/oauth/callback`), the native app's callback, or a loopback listener of a
+ * command-line client.
  */
 export function validRedirect(env: Env, value: string): boolean {
   const beta = betaOrigin(env);
-  if ([...publicOrigins(env), ...adminOrigins(env), ...(beta ? [beta] : [])].some((origin) => value === `${origin}/auth/callback`) || APP_REDIRECTS.includes(value) || ANDROID_REDIRECT.test(value)) return true;
+  if (
+    [...publicOrigins(env), ...adminOrigins(env), ...(beta ? [beta] : [])].some((origin) => value === `${origin}/auth/callback`) ||
+    extraOauthOrigins(env).some((origin) => value === `${origin}/oauth/callback`) ||
+    APP_REDIRECTS.includes(value) ||
+    ANDROID_REDIRECT.test(value)
+  ) return true;
   try {
     const url = new URL(value);
     return url.protocol === "http:" && url.hostname === "127.0.0.1" && Number(url.port) > 0 && url.pathname === "/oauth/callback" && !url.username && !url.password && !url.search && !url.hash;
@@ -138,7 +145,7 @@ export function reply(body: unknown, status = 200, headers: HeadersInit = {}): R
 export const denied = () => reply({ error: "invalid_session" }, 401);
 export const limited = (seconds = 60) => reply({ error: "rate_limited" }, 429, { "retry-after": String(seconds) });
 
-export async function readText(request: Request, maximum = 8192): Promise<string> {
+export async function readText(request: Request | Response, maximum = 8192): Promise<string> {
   const reader = request.body?.getReader();
   if (!reader) throw new Error("body_required");
   const chunks: Uint8Array[] = [];

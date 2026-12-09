@@ -1,0 +1,230 @@
+// The cloud archive's tables and columns, as the Node station makes them (station/src/store/cloud-archive.ts
+// `CLOUD_ARCHIVE_DDL`, `addCloudArchive`): `threads.cloud_evicted_at` / `sessions.cloud_evicted_at` (when a
+// conversation's chat and transcripts left the disk for its cloud archive), `cloud_archives` (each target's receipt of a
+// sealed archive) and `cloud_archive_objects` (the objects a target holds already). Both stations open one database, so
+// either may have made them first; every statement is idempotent. And what reading a conversation back from its archive
+// writes (host_upkeep `cloud_back.pion`).
+
+import "base_codec"
+import "sql_db"
+
+pub let CLOUD_ARCHIVE_DDL : String = "CREATE TABLE IF NOT EXISTS cloud_archives (" +
+"  conversation_key TEXT NOT NULL, target_id TEXT NOT NULL, ws TEXT NOT NULL, archive_id TEXT NOT NULL," +
+"  manifest_key TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, max_archived_at INTEGER NOT NULL," +
+"  max_entry_n_json TEXT NOT NULL, has_chat INTEGER NOT NULL, has_transcripts INTEGER NOT NULL," +
+"  uploaded_at INTEGER NOT NULL, evicted_at INTEGER, touched_at INTEGER," +
+"  bytes_chat INTEGER NOT NULL DEFAULT 0, bytes_transcripts INTEGER NOT NULL DEFAULT 0," +
+"  bytes_uploads INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT ''," +
+"  PRIMARY KEY (conversation_key, target_id)" +
+");" +
+"CREATE INDEX IF NOT EXISTS cloud_archives_ws_evicted ON cloud_archives (ws, evicted_at);" +
+"CREATE INDEX IF NOT EXISTS cloud_archives_evicted ON cloud_archives (target_id, conversation_key) WHERE evicted_at IS NOT NULL;" +
+"CREATE TABLE IF NOT EXISTS cloud_archive_objects (" +
+"  target_id TEXT NOT NULL, key TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0," +
+"  uploaded_at INTEGER NOT NULL, PRIMARY KEY (target_id, key)" +
+") WITHOUT ROWID;" +
+"CREATE INDEX IF NOT EXISTS threads_cloud_evicted ON threads (id) WHERE cloud_evicted_at IS NOT NULL;" +
+"CREATE INDEX IF NOT EXISTS sessions_cloud_evicted ON sessions (key) WHERE cloud_evicted_at IS NOT NULL;"
+
+/// The cloud archive's columns and tables, made as the store opens (forward only).
+pub fn add_cloud_archive(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  add_column_if_missing(db, "threads", "cloud_evicted_at", "INTEGER")?
+  add_column_if_missing(db, "sessions", "cloud_evicted_at", "INTEGER")?
+  db.exec(CLOUD_ARCHIVE_DDL)?
+  add_column_if_missing(db, "cloud_archives", "origin", "TEXT NOT NULL DEFAULT ''")?
+  Ok(())
+}
+
+/// A receipt a conversation was let go to (`cloud_archives` with `evicted_at`), what reading it back needs.
+pub struct CloudEvictedReceipt {
+  pub target_id : String
+  pub ws : String
+  pub archive_id : String
+  pub manifest_key : String
+  pub manifest_sha256 : String
+  /// The station that sealed it (what its objects' frames are bound to); "" for one sealed there before it was kept.
+  pub origin : String
+}
+
+fn text_of(r : Map[String, base_codec::Json], k : String) -> String {
+  match r.get(k) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+/// Conversation `anchor`'s receipts of an archive it was let go to (bounded by its targets).
+pub fn cloud_evicted_receipts(db : sql_db::Db, anchor : String) -> Result[Array[CloudEvictedReceipt], sql_db::SqlError] {
+  let rows = db.all(
+    "SELECT target_id, ws, archive_id, manifest_key, manifest_sha256, origin FROM cloud_archives WHERE conversation_key = ?1 AND evicted_at IS NOT NULL LIMIT 64",
+    [base_codec::json_str(anchor)],
+  )?
+  let out : Array[CloudEvictedReceipt] = []
+  for r in rows {
+    out.push(
+      CloudEvictedReceipt::{
+        target_id: text_of(r, "target_id"),
+        ws: text_of(r, "ws"),
+        archive_id: text_of(r, "archive_id"),
+        manifest_key: text_of(r, "manifest_key"),
+        manifest_sha256: text_of(r, "manifest_sha256"),
+        origin: text_of(r, "origin"),
+      },
+    )
+  }
+  Ok(out)
+}
+
+/// Of `threads`, those whose chat is in the cloud archive.
+pub fn cloud_evicted_threads(db : sql_db::Db, threads : Array[Int64]) -> Result[Array[Int64], sql_db::SqlError] {
+  let ids : Array[base_codec::Json] = []
+  for t in threads { ids.push(sql_db::int64_to_json(t)) }
+  let rows = db.all(
+    "SELECT id FROM threads WHERE id IN (SELECT value FROM json_each(?1)) AND cloud_evicted_at IS NOT NULL",
+    [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ids)))],
+  )?
+  let out : Array[Int64] = []
+  for r in rows {
+    match r.get("id") {
+      Some(base_codec::Json::Num(n, _)) => out.push(n.to_int64())
+      _ => ()
+    }
+  }
+  Ok(out)
+}
+
+/// Of `keys`, the sessions whose transcripts are in the cloud archive.
+pub fn cloud_evicted_sessions(db : sql_db::Db, keys : Array[String]) -> Result[Array[String], sql_db::SqlError] {
+  let list : Array[base_codec::Json] = []
+  for k in keys { list.push(base_codec::json_str(k)) }
+  let rows = db.all(
+    "SELECT key FROM sessions WHERE key IN (SELECT value FROM json_each(?1)) AND cloud_evicted_at IS NOT NULL",
+    [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(list)))],
+  )?
+  let out : Array[String] = []
+  for r in rows { out.push(text_of(r, "key")) }
+  Ok(out)
+}
+
+/// The conversation thread `thread` is of (its first session's), if any.
+pub fn cloud_thread_anchor(db : sql_db::Db, thread : Int64) -> Result[Option[String], sql_db::SqlError] {
+  match db.first("SELECT session FROM thread_sessions WHERE thread = ?1 LIMIT 1", [sql_db::int64_to_json(thread)])? {
+    Some(r) => Ok(Some(sql_db::conversation_of(db, text_of(r, "session"))?))
+    None => Ok(None)
+  }
+}
+
+/// The tables a cloud archive writes back: what eviction let go (store/cloud-archive.ts `RESTORED_TABLES`).
+pub let CLOUD_RESTORED_TABLES : Array[String] = ["entries", "letters", "turns"]
+
+/// Rows of a cloud archive put back where they were (`INSERT OR IGNORE`), in one transaction, the cards waiting in
+/// `threads` left as they were (store/cloud-archive.ts `cloudRestoreInTx`).
+pub fn cloud_restore_rows(db : sql_db::Db, threads : Array[Int64], rows : Array[(String, base_codec::Json)]) -> Result[Int, sql_db::SqlError] {
+  let ids : Array[base_codec::Json] = []
+  for t in threads { ids.push(sql_db::int64_to_json(t)) }
+  let list = base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ids)))
+  db.tx(fn(t : sql_db::Db) -> Result[Int, sql_db::SqlError] {
+    let pending = t.all("SELECT thread, n FROM pending_cards WHERE thread IN (SELECT value FROM json_each(?1))", [list])?
+    let hidden = t.all("SELECT id, default_hidden FROM threads WHERE id IN (SELECT value FROM json_each(?1))", [list])?
+    let pending_system = t.all("SELECT thread, n FROM pending_system_cards WHERE thread IN (SELECT value FROM json_each(?1))", [list])?
+    let columns : Map[String, Array[String]] = Map::new()
+    let mut put = 0
+    for row in rows {
+      let (table, r) = row
+      if !CLOUD_RESTORED_TABLES.contains(table) { continue }
+      let have = match columns.get(table) {
+        Some(c) => c
+        None => {
+          let c = table_columns(t, table)?
+          columns.set(table, c)
+          c
+        }
+      }
+      let names : Array[String] = []
+      let values : Array[base_codec::Json] = []
+      match r {
+        base_codec::Json::Obj(fields) => {
+          for f in fields {
+            if have.contains(f.0) {
+              names.push(f.0)
+              values.push(f.1)
+            }
+          }
+        }
+        _ => ()
+      }
+      if names.length() == 0 { continue }
+      let marks : Array[String] = []
+      for _ in names { marks.push("?") }
+      put = put + t.run("INSERT OR IGNORE INTO " + table + " (" + names.join(", ") + ") VALUES (" + marks.join(", ") + ")", values)?
+    }
+    let _ = t.run("DELETE FROM pending_cards WHERE thread IN (SELECT value FROM json_each(?1))", [list])?
+    let _ = t.run("DELETE FROM pending_system_cards WHERE thread IN (SELECT value FROM json_each(?1))", [list])?
+    for p in pending {
+      let _ = t.run("INSERT OR IGNORE INTO pending_cards (thread, n) VALUES (?1, ?2)", [sql_db::row_val(p, "thread"), sql_db::row_val(p, "n")])?
+    }
+    for p in pending_system {
+      let _ = t.run("INSERT OR IGNORE INTO pending_system_cards (thread, n) VALUES (?1, ?2)", [sql_db::row_val(p, "thread"), sql_db::row_val(p, "n")])?
+    }
+    // (an old card put back asks nobody again: a chat a connect keeps out of the lists stays out, `default_hidden_asked`)
+    for h in hidden {
+      let _ = t.run(
+        "UPDATE threads SET default_hidden = ?2 WHERE id = ?1 AND default_hidden IS NOT ?2",
+        [sql_db::row_val(h, "id"), sql_db::row_val(h, "default_hidden")],
+      )?
+    }
+    Ok(put)
+  })
+}
+
+/// The chat of `threads` is on the disk again.
+pub fn cloud_chat_back(db : sql_db::Db, threads : Array[Int64]) -> Result[Unit, sql_db::SqlError] {
+  let ids : Array[base_codec::Json] = []
+  for t in threads { ids.push(sql_db::int64_to_json(t)) }
+  let _ = db.run(
+    "UPDATE threads SET cloud_evicted_at = NULL WHERE id IN (SELECT value FROM json_each(?1))",
+    [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ids)))],
+  )?
+  Ok(())
+}
+
+/// The transcripts of `keys` are on the disk again.
+pub fn cloud_transcripts_back(db : sql_db::Db, keys : Array[String]) -> Result[Unit, sql_db::SqlError] {
+  let list : Array[base_codec::Json] = []
+  for k in keys { list.push(base_codec::json_str(k)) }
+  let _ = db.run(
+    "UPDATE sessions SET cloud_evicted_at = NULL WHERE key IN (SELECT value FROM json_each(?1))",
+    [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(list)))],
+  )?
+  Ok(())
+}
+
+/// A conversation read back for a while (`touched_at`: its eviction waits), or wholly back (`evicted_at` let go).
+pub fn cloud_touched(db : sql_db::Db, anchor : String, at : Int64, wholly : Bool) -> Result[Unit, sql_db::SqlError] {
+  let sql = if wholly {
+    "UPDATE cloud_archives SET evicted_at = NULL, touched_at = ?2 WHERE conversation_key = ?1"
+  } else {
+    "UPDATE cloud_archives SET touched_at = ?2 WHERE conversation_key = ?1"
+  }
+  let _ = db.run(sql, [base_codec::json_str(anchor), sql_db::int64_to_json(at)])?
+  Ok(())
+}
+
+/// How many conversations let go to the cloud would have no archive left to read them back from without the targets
+/// `gone` (store.ts `cloudStranded`).
+pub fn cloud_stranded(db : sql_db::Db, gone : Array[String]) -> Result[Int, sql_db::SqlError] {
+  if gone.length() == 0 { return Ok(0) }
+  let list : Array[base_codec::Json] = []
+  for g in gone { list.push(base_codec::json_str(g)) }
+  let row = db.first(
+    "SELECT COUNT(DISTINCT c.conversation_key) AS n FROM cloud_archives c INDEXED BY cloud_archives_evicted " +
+    "WHERE c.evicted_at IS NOT NULL AND c.target_id IN (SELECT value FROM json_each(?1)) " +
+    "AND NOT EXISTS (SELECT 1 FROM cloud_archives o WHERE o.conversation_key = c.conversation_key AND o.evicted_at IS NOT NULL " +
+    "AND o.target_id NOT IN (SELECT value FROM json_each(?1)))",
+    [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(list)))],
+  )?
+  match row {
+    Some(r) => match r.get("n") { Some(base_codec::Json::Num(n, _)) => Ok(n.to_int()); _ => Ok(0) }
+    None => Ok(0)
+  }
+}

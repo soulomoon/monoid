@@ -145,7 +145,7 @@ export class Fill {
       const call = partOf(f);
       const station = call?.station ?? "";
       const state: KeepingState = going !== null || f.id === next ? (this.#yielding && !f.wanted ? "yielding" : "going")
-        : this.#away.has(station) || !this.#reached(station) ? "waiting"
+        : this.#away.has(station) || !this.#reached(station) || this.#cold(f, station) ? "waiting"
         : this.#yielding && out.length === 0 && !f.wanted ? "yielding"
         : "queued";
       const percent = f.size > 0 ? Math.floor((loaded / f.size) * 100) : 0;
@@ -255,6 +255,18 @@ export class Fill {
   #reached(station: string): boolean {
     const stations = this.#inner.stations;
     return stations.link(station) !== undefined && stations.reachable(station);
+  }
+
+  /// Whether bringing `f` would dial a P2P link no one waits on (`wire.coldP2p`): one not asked to load, of a station the
+  /// Hub carries with no P2P link up (its parts go on P2P alone). It waits for one up for something else (and goes on it,
+  /// keeping it up until it is done) or for the Hub to stop carrying the station; one asked to load dials as ever.
+  #cold(f: Unfinished, station: string): boolean {
+    if (f.wanted) return false;
+    const cold = this.#inner.stations.requests.wire.coldP2p;
+    if (cold === undefined) return false;
+    let at: StationAddr;
+    try { at = StationAddr.parse(station); } catch { return false; }
+    return cold.call(this.#inner.stations.requests.wire, at);
   }
 
   #yield(yielding: boolean): void {
@@ -441,7 +453,7 @@ export class Fill {
   /// Whether a part of it can be asked now: its station reached, it not waiting to be asked again.
   #ready(f: Unfinished): boolean {
     const call = partOf(f);
-    return call !== null && !this.#away.has(call.station) && this.#reached(call.station) && !this.#later.has(f.id);
+    return call !== null && !this.#away.has(call.station) && this.#reached(call.station) && !this.#cold(f, call.station) && !this.#later.has(f.id);
   }
 }
 

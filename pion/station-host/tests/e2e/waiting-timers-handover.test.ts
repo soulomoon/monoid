@@ -92,21 +92,24 @@ test("waiting timers: single-machine Pion wakeup once, message cancels wait (0 s
     ]);
     const singleBefore = turnsOf(s, sSingle.key).length;
     await turn(twins, [sCancel], "wait-cancel", [
-      ["post", mcp(1, "chat_post", { to: "$TO", text: "waiting to be cancelled", kind: "waiting", for: "cancel me", seconds: 3 })],
+      ["post", mcp(1, "chat_post", { to: "$TO", text: "waiting to be cancelled", kind: "waiting", for: "cancel me", seconds: 5 })],
     ]);
     const cancelAfterWait = turnsOf(s, sCancel.key).length;
-    // Start a 5s sentinel timer that outlives both sSingle (2s) and sCancel (3s).
-    await turn(twins, [sSentinel], "wait-sentinel", [
-      ["post", mcp(1, "chat_post", { to: "$TO", text: "sentinel waiting", kind: "waiting", for: "sentinel clock", seconds: 5 })],
-    ]);
-    const sentinelBefore = turnsOf(s, sSentinel.key).length;
 
-    // Immediately interrupt sCancel with a new user message before its 3s deadline expires.
+    // Immediately interrupt sCancel with a new user message before its 5s deadline expires
+    // (before starting the sentinel turn so cold-start latency on sSentinel cannot race sCancel's deadline).
     await turn(twins, [sCancel], "interrupt-msg", [
       ["post", mcp(1, "chat_post", { to: "$TO", text: "handled new message", kind: "all_done", done: "handled" })],
     ]);
 
-    // Wait for both sSingle (2s) and the 5s sentinel to wake and settle.
+    // Start a 6s sentinel timer after interrupting sCancel: when sSentinel wakes, both sSingle (2s)
+    // and sCancel's original 5s deadline have elapsed, proving sCancel emitted zero spurious wakeups.
+    await turn(twins, [sSentinel], "wait-sentinel", [
+      ["post", mcp(1, "chat_post", { to: "$TO", text: "sentinel waiting", kind: "waiting", for: "sentinel clock", seconds: 6 })],
+    ]);
+    const sentinelBefore = turnsOf(s, sSentinel.key).length;
+
+    // Wait for both sSingle (2s) and the 6s sentinel to wake and settle.
     await until("Pion single-machine waiting wakeup", () => turnsOf(s, sSingle.key).length > singleBefore, s.tail, 20_000, s.exited);
     await until("Pion single-machine wakeup settled", () => settled(s, sSingle.key), s.tail, 20_000, s.exited);
     await until("Pion sentinel waiting wakeup", () => turnsOf(s, sSentinel.key).length > sentinelBefore, s.tail, 20_000, s.exited);
@@ -125,7 +128,7 @@ test("waiting timers: single-machine Pion wakeup once, message cancels wait (0 s
     assert.equal(cancelTurns.length, 1, `only the interrupting message turn should exist: ${JSON.stringify(cancelTurns)}`);
     assert.equal(cancelTurns[0]!.kind, "message", `expected message turn only: ${JSON.stringify(cancelTurns)}`);
     assert.equal(
-      promptsContaining(s.out, "You said you were waiting on work you started (3 seconds)").length,
+      promptsContaining(s.out, "You said you were waiting on work you started (5 seconds)").length,
       0,
       "cancelled wait must never emit waitOver",
     );

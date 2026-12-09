@@ -3,7 +3,10 @@
 // signature locally (`PersonChains.takeDurable` -> `personChain`), extends only from the active head (`fork = false`, no
 // rollbacks or fork/aside injection), writes durably BEFORE publishing in-memory state/SSE/TOFU updates, and updates
 // ONLY personal chains whose genesis is already kept on this station (never importing an unseen genesis from untrusted
-// cloud presence or from another workspace's roster).
+// cloud presence or from another workspace's roster), with one exception: a log a pinned workspace chain that did not
+// move binds a member by (`Cloud.boundNeeded`). That chain's own device-signed entry names the genesis, so the plane
+// chooses nothing, and since stations no longer pass such a workspace's logs to each other (mesh/person-sync.ts,
+// `Cloud.cloudLevel`), nothing else brings a station the log of a member whose devices never reach it.
 import { type Entry, LockRefusal, asEntry, entryHash } from "../../../shared/lock.ts";
 import { CHAIN_MOST, subOf } from "../mesh/person-chains.ts";
 import { wall } from "../ops/fibers.ts";
@@ -156,8 +159,8 @@ export function sendPersonLockAsks(asks: readonly PersonLockAsk[], send: (frame:
 export function personLockAsksAll(s: CloudState): PersonLockAsk[] {
   if (s.memberships().length === 0) return [];
   const chains = personChainsOf(s);
-  const asks: PersonLockAsk[] = [];
-  const seen = new Set<string>();
+  const asks: PersonLockAsk[] = personLockAsksNeeded(s, null);
+  const seen = new Set<string>(asks.map((a) => `${a.sub}\0${a.root}`));
   for (const [genesis, chain] of chains.every()) {
     const sub = subOf(chain);
     if (sub === null || sub.length === 0 || sub.length > SUB_MAX || !HEX64.test(genesis) || chain.length === 0) continue;
@@ -169,12 +172,29 @@ export function personLockAsksAll(s: CloudState): PersonLockAsk[] {
   return asks;
 }
 
+/// `person_lock.get` asks for the logs pinned chains that did not move bind their members by which this station does
+/// not keep yet (`Cloud.boundNeeded`; `sub`: that person's alone), each asked whole (`after: -1`).
+export function personLockAsksNeeded(s: CloudState, sub: string | null): PersonLockAsk[] {
+  const chains = personChainsOf(s);
+  const asks: PersonLockAsk[] = [];
+  const seen = new Set<string>();
+  for (const n of s.boundNeeded?.() ?? []) {
+    if ((sub !== null && n.sub !== sub) || n.sub.length === 0 || n.sub.length > SUB_MAX || !HEX64.test(n.genesis) || seen.has(n.genesis) || chains.kept(n.genesis) !== null) continue;
+    seen.add(n.genesis);
+    asks.push({ sub: n.sub, root: n.genesis, genesis: n.genesis, after: -1 });
+  }
+  return asks;
+}
+
+/// What changes when the logs `personLockAsksNeeded` asks for do: a word a presence socket compares to ask again.
+export const neededWord = (s: CloudState): string => personLockAsksNeeded(s, null).map((a) => a.root).sort().join(",");
+
 /// `person_lock.get` asks to send for one `sub` after a stateless `{ type: "person_lock", sub }` wakeup hint.
 export function personLockAsksForSub(s: CloudState, sub: string): PersonLockAsk[] {
   if (sub.length === 0 || sub.length > SUB_MAX || s.memberships().length === 0) return [];
   const chains = personChainsOf(s);
-  const asks: PersonLockAsk[] = [];
-  const seen = new Set<string>();
+  const asks: PersonLockAsk[] = personLockAsksNeeded(s, sub);
+  const seen = new Set<string>(asks.map((a) => a.root));
   for (const [genesis, chain] of chains.of(sub)) {
     if (!HEX64.test(genesis) || chain.length === 0 || seen.has(genesis)) continue;
     seen.add(genesis);
@@ -237,13 +257,14 @@ export async function applyPersonLockFrame(
   }
   const chains = personChainsOf(s);
   const kept = chains.kept(genesis);
-  if (kept === null || subOf(kept) !== sub) {
-    // Untrusted cloud presence only updates already-kept personal chains; never imports unseen geneses.
-    return false;
-  }
+  // Untrusted cloud presence only updates already-kept personal chains; never imports unseen geneses, but the log a
+  // pinned chain that did not move binds this very person by, given whole from its genesis (`Cloud.boundNeeded`): heard
+  // in that workspace, checked by the rules as any chain brought is.
+  const bound = kept === null && valid[0]!.seq === 0 ? (s.boundNeeded?.() ?? []).find((n) => n.sub === sub && n.genesis === genesis) : undefined;
+  if (kept === null ? bound === undefined : subOf(kept) !== sub) return false;
   const retryToken = options?.retries?.tokenOf(sub, genesis) ?? null;
   try {
-    const res = await chains.takeDurable(genesis, sub, valid, null, options?.write);
+    const res = await chains.takeDurable(genesis, sub, valid, bound?.workspace ?? null, options?.write);
     if (res.took.on && retryToken !== null) options?.retries?.cancelRoot(sub, genesis, retryToken);
     return res.took.taken > 0;
   } catch (e) {

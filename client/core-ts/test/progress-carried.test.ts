@@ -131,3 +131,20 @@ test("a station from before and a read-only member's are owed nothing; what is n
   for (const s of [old, view]) await d.resumed(s);
   assert.equal(d.asked.length, at);
 });
+
+test("duringTurn is carried, validated, and survives an older station that strips unknown fields", async () => {
+  const fresh = rig("w1/fresh");
+  const d = device([fresh], { w1: "me" });
+  assert.equal(await d.set("w1", { duringTurn: "yes" }), "Failure");
+  assert.equal(await d.set("w1", { duringTurn: true }), "Success");
+  assert.equal(fresh.kept.get("me")?.duringTurn, true);
+
+  // Older station accepts PUT but returns the record stripped of `duringTurn` at the same rev/at.
+  const older = { minutes: 10, strength: "require" as const, rev: 100, at: 100 };
+  const newer = { minutes: 10, strength: "require" as const, duringTurn: true, rev: 100, at: 100 };
+  assert.equal(newerProgress(newer, older).duringTurn, true);
+  assert.equal(newerProgress(older, newer).duringTurn, true);
+
+  assert.equal(await d.set("w1", { duringTurn: false }), "Success");
+  assert.equal(fresh.kept.get("me")?.duringTurn, undefined);
+});

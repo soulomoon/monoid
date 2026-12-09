@@ -1,0 +1,251 @@
+import "base_codec"
+import "host_upkeep"
+import "station_common"
+import "station_ops"
+import "station_sys"
+
+test "the Helper overview reports ordered macOS permissions and includes Local Network only when known" {
+  let status = match base_codec::json_parse("{\"capture\":true,\"control\":true,\"files\":{\"documents\":\"denied\"},\"asking\":true,\"asked\":[\"control\",\"extra\"]}") {
+    Ok(status) => status
+    Err(e) => panic(e)
+  }
+  let local = helper_permission_json(status,"denied","stillfail-station")
+  let limited = helper_permission_json(status,"unknown","")
+  let grants = match base_codec::json_get(local,"grants") { Some(Arr(rows)) => rows; _ => [] }
+  debug_assert(grants.length() == 8,"all grant kinds")
+  debug_assert(base_codec::json_stringify(grants[0]) == "{\"grant\":\"capture\",\"state\":\"granted\"}","capture first")
+  debug_assert(base_codec::json_stringify(grants[2]) == "{\"grant\":\"documents\",\"state\":\"denied\"}","folder state")
+  debug_assert(base_codec::json_get(local,"screen") is Some(Bool(true)),"capture and control")
+  debug_assert(base_codec::json_get(local,"localNetworkName") is Some(Str("stillfail-station")),"LAN name")
+  debug_assert(base_codec::json_get(limited,"localNetworkName").is_none(),"no LAN name if unknown")
+  let asked = base_codec::json_get(local,"asking").unwrap_or(base_codec::json_arr([]))
+  debug_assert(base_codec::json_stringify(asked) == "[\"control\"]","only grants the Helper can ask for")
+}
+
+// Mirrors `station/test/permissions.test.ts:137-501`:
+// - HelperFiles seeding from HelperGrants snapshot with 0 files.access calls, /Volumes/Documents isolation,
+//   sync_from_status propagation (grant, revoke, Full Disk Access all=granted override), and failure-backoff reset.
+// - DesktopHelper::grants_fresh TTL boundary, negative clock delta, invalidate_grants, and record_grants_err.
+// - DesktopHelper::request_grant_with & show_grant_window_with: folders_enabled=false, unknown grant,
+//   localNetwork settings URL + AGAIN_MS cooldown + user_requested bypass + granted no-op,
+//   desktop zh words + asking dedup + closed cooldown vs user_requested re-show, screen=false,
+//   and removable/network disk /Volumes enumeration skipping symlinked Macintosh HD -> /.
+test "parity(permissions): HelperFiles seed/follow/backoff, grants_fresh TTL matrix, localNetwork, and disk prompts" {
+  if station_sys::os_name() == "win32" { return }
+  let base_raw = station_sys::tmpdir() + "/perm-parity-" + station_sys::random_hex(6).unwrap_or("000000")
+  let _ = station_sys::mkdir_p(base_raw)
+  let base = path_realpath_opt(base_raw).unwrap_or(base_raw)
+  let home = base + "/home"
+  let volumes = base + "/Volumes"
+  let data = base + "/data"
+  let _ = station_sys::mkdir_p(home)
+  let _ = station_sys::mkdir_p(volumes)
+  let _ = station_sys::mkdir_p(data)
+  debug_assert(test_symlink("/", volumes + "/Macintosh HD") == 0, "symlink Macintosh HD -> /")
+  let app = make_release_bundle_fs(base + "/release", "bin-v1", "<plist/>", "sig-v1")
+
+  // 1) HelperFiles seeds from HelperGrants cached status (0 files.access, changed_count=0),
+  //    does not confuse /Volumes/Documents with ~/Documents, and follows sync_from_status + all=granted.
+  let helper = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L))
+  let make_status = fn(cap : Bool, ctl : Bool, docs : String, desk : String, dl : String, all : String, up : Array[String]) -> base_codec::Json {
+    let asked_j : Array[base_codec::Json] = []
+    for g in up { asked_j.push(base_codec::json_str(g)) }
+    base_codec::json_obj([
+      ("capture", base_codec::json_bool(cap)),
+      ("control", base_codec::json_bool(ctl)),
+      ("files", base_codec::json_obj([
+        ("all", base_codec::json_str(all)),
+        ("documents", base_codec::json_str(docs)),
+        ("desktop", base_codec::json_str(desk)),
+        ("downloads", base_codec::json_str(dl)),
+        ("removable", base_codec::json_str("unknown")),
+        ("network", base_codec::json_str("unknown")),
+      ])),
+      ("asking", base_codec::json_bool(up.length() > 0)),
+      ("asked", base_codec::json_arr(asked_j)),
+    ])
+  }
+  let _ = helper.record_grants_ok(make_status(true, true, "granted", "unknown", "granted", "unknown", []))
+  let hf = HelperFiles::new(helper, home)
+  debug_assert(hf.changed_count.load() == 0, "seeding from cached status must not fire changed")
+  debug_assert(hf.known(home + "/Documents") == Some(("documents", "granted")), "seeded Documents granted")
+  debug_assert(hf.known(home + "/Desktop") == Some(("desktop", "unknown")), "seeded Desktop unknown")
+  debug_assert(hf.known(volumes + "/Documents").is_none(), "disk named Documents must not match ~/Documents")
+
+  hf.sync_from_status(make_status(true, true, "granted", "granted", "granted", "unknown", []), true)
+  debug_assert(hf.changed_count.load() == 1 && hf.known(home + "/Desktop") == Some(("desktop", "granted")), "Desktop granted propagated")
+  hf.sync_from_status(make_status(true, true, "granted", "granted", "denied", "unknown", []), true)
+  debug_assert(hf.changed_count.load() == 2 && hf.known(home + "/Downloads") == Some(("downloads", "denied")), "Downloads denied propagated")
+  hf.sync_from_status(make_status(true, true, "granted", "granted", "denied", "granted", []), true)
+  debug_assert(hf.changed_count.load() == 3 && hf.known(home + "/Downloads") == Some(("downloads", "granted")), "Full Disk Access all=granted overrides denied")
+
+  // 2) HelperFiles clears launch-failure 30s backoff once sync_from_status runs after recovery.
+  let h_fail = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L))
+  let hf_fail = HelperFiles::new(h_fail, home)
+  let rig_fail = FakeHelperRig::new(home, h_fail)
+  rig_fail.fail_all = true
+  let b_fail = rig_fail.backend()
+  hf_fail.refresh_with(b_fail, [home + "/Desktop"])
+  debug_assert(rig_fail.fail_attempts == 1, "first failed refresh attempted once")
+  h_fail.advance_test_now(5000L)
+  hf_fail.refresh_with(b_fail, [home + "/Desktop"])
+  debug_assert(rig_fail.fail_attempts == 1, "still inside 30s failure backoff at +5s")
+  rig_fail.fail_all = false
+  hf_fail.sync_from_status(make_status(true, true, "granted", "unknown", "granted", "unknown", []), true)
+  debug_assert(hf_fail.changed_count.load() == 1, "sync_from_status notified on recovery")
+  debug_assert(hf_fail.known(home + "/Documents") == Some(("documents", "granted")), "recovered Documents")
+  hf_fail.refresh_with(b_fail, [home + "/Desktop"])
+  debug_assert(rig_fail.count_op("files.access") == 1, "cleared backoff allows immediate files.access")
+
+  // 3) grants_fresh TTL matrix: pre-first-look, +29999ms, exact +30000ms boundary, negative clock jump,
+  //    invalidate_grants (keeps cached_status), record_grants_err (keeps cached_status, clears freshness).
+  let h_ttl = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L))
+  debug_assert(!h_ttl.grants_fresh(30000L), "not fresh before first look")
+  let st_init = make_status(true, true, "granted", "unknown", "granted", "unknown", [])
+  let _ = h_ttl.record_grants_ok(st_init)
+  debug_assert(h_ttl.grants_fresh(30000L), "fresh right after ok")
+  h_ttl.advance_test_now(29999L)
+  debug_assert(h_ttl.grants_fresh(30000L), "still fresh at 29999ms")
+  h_ttl.advance_test_now(1L)
+  debug_assert(!h_ttl.grants_fresh(30000L), "stale at exact 30000ms boundary")
+  let _ = h_ttl.record_grants_ok(st_init)
+  h_ttl.advance_test_now(-1L)
+  debug_assert(!h_ttl.grants_fresh(30000L), "negative clock delta treated as stale")
+  h_ttl.advance_test_now(1L)
+  debug_assert(h_ttl.grants_fresh(30000L), "restored after clock returns")
+  h_ttl.invalidate_grants()
+  debug_assert(!h_ttl.grants_fresh(30000L) && h_ttl.cached_status().is_some(), "invalidate clears freshness only")
+  let _ = h_ttl.record_grants_ok(st_init)
+  let _ = h_ttl.record_grants_err("LSOpenURLsWithRole() failed at 0x7a68c38ff0")
+  debug_assert(!h_ttl.grants_fresh(30000L) && h_ttl.cached_status().is_some(), "error clears freshness while keeping status")
+
+  // 4) request_grant_with + show_grant_window_with + volume_for_with matrix.
+  let h_nofold = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L), folders_enabled=false)
+  let words_zh = host_upkeep::Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::stillfail_product() }
+  let mut cur_cap = true
+  let mut cur_up : Array[String] = []
+  let mut cur_lan = "denied"
+  let opened_urls : Array[String] = []
+  let shown_reqs : Array[base_codec::Json] = []
+  let access_paths : Array[Array[String]] = []
+  let disks : Map[String, String] = Map::new()
+  let get_status = fn() -> Result[base_codec::Json, String] {
+    Ok(make_status(cur_cap, true, "granted", "unknown", "denied", "unknown", cur_up))
+  }
+  let do_ask = fn(h : DesktopHelper, grant : String, user_req : Bool) -> Result[HelperGrantOutcome, String] {
+    h.request_grant_with(
+      grant,
+      words_zh,
+      user_req,
+      get_status,
+      fn(g : String) -> Option[String] {
+        volume_for_with(volumes, [], g, fn(paths : Array[base_codec::Json]) -> Result[base_codec::Json, String] {
+          let ps : Array[String] = []
+          let rows : Array[base_codec::Json] = []
+          for p in paths {
+            if p is Str(s) {
+              ps.push(s)
+              match disks.get(s) {
+                Some(dg) => rows.push(base_codec::json_obj([("path", base_codec::json_str(s)), ("top", base_codec::json_str(s)), ("grant", base_codec::json_str(dg)), ("state", base_codec::json_str("unknown"))]))
+                None => rows.push(base_codec::json_obj([("path", base_codec::json_str(s)), ("grant", base_codec::json_null()), ("state", base_codec::json_str("granted"))]))
+              }
+            }
+          }
+          access_paths.push(ps)
+          Ok(base_codec::json_obj([("access", base_codec::json_arr(rows))]))
+        })
+      },
+      fn(g : String, wj : base_codec::Json, p : Option[String], u : Bool) -> (String, base_codec::Json) {
+        h.show_grant_window_with(
+          g,
+          wj,
+          p,
+          u,
+          get_status,
+          fn(fields : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+            shown_reqs.push(base_codec::json_obj(fields))
+            if !cur_up.contains(g) { cur_up.push(g) }
+            Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+          },
+          fn(_ : base_codec::Json) -> base_codec::Json { get_status().unwrap_or(base_codec::json_null()) },
+        )
+      },
+      fn(_ : base_codec::Json) -> String { cur_lan },
+      fn(url : String) -> Result[Unit, String] { opened_urls.push(url); Ok(()) },
+    )
+  }
+
+  // folders_enabled=false rejects desktop; unknown grant camera rejected.
+  debug_assert(do_ask(h_nofold, "desktop", true) is Err("station.permissions.unknown"), "folders=false rejects desktop")
+  debug_assert(do_ask(helper, "camera", true) is Err("station.permissions.unknown"), "unknown grant rejected")
+
+  // localNetwork: denied opens HELPER_LOCAL_NETWORK; user_requested re-opens; agent within AGAIN_MS returns closed; granted opens nothing.
+  let ln1 = match do_ask(helper, "localNetwork", true) { Ok(o) => o; Err(e) => panic("ln1: " + e) }
+  debug_assert(ln1.window == "up" && opened_urls.length() == 1 && opened_urls[0] == HELPER_LOCAL_NETWORK, "localNetwork opens settings")
+  let ln2 = match do_ask(helper, "localNetwork", true) { Ok(o) => o; Err(e) => panic("ln2: " + e) }
+  debug_assert(ln2.window == "up" && opened_urls.length() == 2, "person re-asking localNetwork opens again")
+  let ln_agent = match do_ask(helper, "localNetwork", false) { Ok(o) => o; Err(e) => panic("ln_agent: " + e) }
+  debug_assert(ln_agent.window == "closed" && opened_urls.length() == 2, "agent localNetwork within AGAIN_MS returns closed")
+  cur_lan = "granted"
+  helper.advance_test_now(HELPER_GRANTS_AGAIN_MS)
+  let ln_ok = match do_ask(helper, "localNetwork", true) { Ok(o) => o; Err(e) => panic("ln_ok: " + e) }
+  debug_assert(ln_ok.window == "granted" && opened_urls.length() == 2, "granted localNetwork opens nothing")
+
+  // desktop: shows zh words (including title), dedups while asking, shares AGAIN_MS cooldown with HelperFiles.ask_with,
+  // another grant (downloads) is not held back, person re-shows, granted shows nothing, after AGAIN_MS drive shows again.
+  let d1 = match do_ask(helper, "desktop", true) { Ok(o) => o; Err(e) => panic("d1: " + e) }
+  debug_assert(d1.window == "up" && desktop_screen_granted(d1.status) && shown_reqs.length() == 1, "desktop shown once")
+  let w1 = base_codec::json_get(shown_reqs[0], "words").unwrap_or(base_codec::json_null())
+  debug_assert(station_common::json_str_field(w1, "title") == Some("允许 still.fail 使用这台 Mac 的权限"), "zh title word")
+  debug_assert(station_common::json_str_field(w1, "desktop") == Some("桌面"), "zh desktop word")
+  debug_assert(station_common::json_str_field(w1, "capture") == Some("屏幕录制"), "zh capture word")
+  let d2 = match do_ask(helper, "desktop", true) { Ok(o) => o; Err(e) => panic("d2: " + e) }
+  debug_assert(d2.window == "up" && shown_reqs.length() == 1, "asking dedup prevents duplicate show")
+  // HelperFiles.ask_with shares the same DesktopHelper cooldown & asking state.
+  let shared_rig = FakeHelperRig::new(home, helper)
+  shared_rig.window_up = true
+  let shared_backend = shared_rig.backend()
+  debug_assert(hf.ask_with(shared_backend, "desktop", home + "/Desktop", words_zh) == "up" && shared_rig.shown_count == 0, "HelperFiles.ask_with dedups while window up")
+  cur_up = []
+  shared_rig.window_up = false
+  helper.advance_test_now(60000L)
+  debug_assert(hf.ask_with(shared_backend, "desktop", home + "/Desktop", words_zh) == "closed" && shared_rig.shown_count == 0, "HelperFiles.ask_with shares AGAIN_MS cooldown")
+  let d_closed = match do_ask(helper, "desktop", false) { Ok(o) => o; Err(e) => panic("d_closed: " + e) }
+  debug_assert(d_closed.window == "closed" && shown_reqs.length() == 1, "agent ask within AGAIN_MS returns closed")
+  let d_person = match do_ask(helper, "desktop", true) { Ok(o) => o; Err(e) => panic("d_person: " + e) }
+  debug_assert(d_person.window == "up" && shown_reqs.length() == 2, "person re-asking puts window up again")
+  cur_up = []
+  // Another grant (downloads) is not held back by desktop's cooldown.
+  let d_dl = match do_ask(helper, "downloads", true) { Ok(o) => o; Err(e) => panic("d_dl: " + e) }
+  debug_assert(d_dl.window == "up" && shown_reqs.length() == 3, "another grant (downloads) not held back")
+  cur_up = []
+  let d_doc = match do_ask(helper, "documents", true) { Ok(o) => o; Err(e) => panic("d_doc: " + e) }
+  debug_assert(d_doc.window == "granted" && shown_reqs.length() == 3, "already granted shows nothing")
+  helper.advance_test_now(HELPER_GRANTS_AGAIN_MS)
+  let d_again = match do_ask(helper, "desktop", false) { Ok(o) => o; Err(e) => panic("d_again: " + e) }
+  debug_assert(d_again.window == "up" && shown_reqs.length() == 4, "agent shows again after AGAIN_MS")
+  cur_up = []
+
+  // Screen not drivable (capture=false) reports screen=false.
+  cur_cap = false
+  let c1 = match do_ask(helper, "capture", true) { Ok(o) => o; Err(e) => panic("c1: " + e) }
+  debug_assert(c1.window == "up" && !desktop_screen_granted(c1.status), "capture=false reports screen=false")
+  cur_up = []
+
+  // Disk grants: no mounted disk -> noDisk / noNetworkDisk; mounted Backup dir (skipping symlink Macintosh HD -> /)
+  // queries files.access with ONLY [Backup] and passes paths: { removable: Backup } to permissions.show.
+  debug_assert(do_ask(helper, "removable", true) is Err("station.permissions.noDisk"), "no removable disk -> noDisk")
+  debug_assert(do_ask(helper, "network", true) is Err("station.permissions.noNetworkDisk"), "no network disk -> noNetworkDisk")
+  let backup = volumes + "/Backup"
+  let _ = station_sys::mkdir_p(backup)
+  disks.set(backup, "removable")
+  let r1 = match do_ask(helper, "removable", true) { Ok(o) => o; Err(e) => panic("r1: " + e) }
+  debug_assert(r1.window == "up", "removable disk window up")
+  let last_shown = shown_reqs[shown_reqs.length() - 1]
+  let paths_obj = base_codec::json_get(last_shown, "paths").unwrap_or(base_codec::json_null())
+  debug_assert(station_common::json_str_field(paths_obj, "removable") == Some(backup), "permissions.show carries removable disk path")
+  debug_assert(access_paths.length() >= 1 && access_paths[access_paths.length() - 1] == [backup], "files.access queried only [Backup], skipping Macintosh HD symlink")
+  debug_assert(do_ask(helper, "network", true) is Err("station.permissions.noNetworkDisk"), "network still rejected when only removable disk mounted")
+
+  helper_rm_tree(base)
+}

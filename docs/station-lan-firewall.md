@@ -42,8 +42,12 @@ existing relay and proxy still work. Restore the saved anchor if validation fail
 # Marking the mesh's packets (DSCP)
 
 Set `STILLFAIL_MESH_DSCP=<1–63>` (a Monoid Machine's station image sets `43`) to mark every iroh and Monoid Hub packet
-of the station with that DSCP: its QUIC datagrams, its connections to the relays (the TCP dial, its first SYN included,
-and the relays' UDP way), and its outbound WebSocket connection to Monoid Hub (the TCP dial, its first SYN included).
+of the station with that DSCP: its QUIC and Mainline DHT datagrams, its connections to the relays (the TCP dial, its
+first SYN included, and the relays' UDP way), and its outbound WebSocket connection to Monoid Hub (the TCP dial, its
+first SYN included). `stillfail-rescue` honors the same `STILLFAIL_MESH_DSCP` variable for its iroh QUIC and relay TCP
+traffic. Because `stillfail-rescue` runs as its own OS service (`stillfail-rescue.service` on Linux,
+`fail.still.rescue` on macOS), it does not inherit a `stillfail-station.service` drop-in, so configure
+`STILLFAIL_MESH_DSCP` in `stillfail-rescue`'s own service environment as well.
 A router that expects the mark can then send them their own way, e.g. a Monoid Machine's `edge` lets them past its proxy
 and clears the mark on the way out. Unset, nothing is marked. A value outside 1–63, or one on a system where packets
 cannot be marked (Linux and macOS can), fails the bind and refuses to open the Hub connection; it is never silently

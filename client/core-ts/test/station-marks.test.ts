@@ -1,7 +1,8 @@
 // The stations' names and marks read of the stations and changed on them (src/views/station-marks.ts): each station's
 // newest kept and laid over still.fail cloud's list; a change made on that station alone (refused, said so, while it
 // is not reached), written to the cloud too for apps from before; a picture put up in the cloud's store first; a
-// station from before (404) changed on the cloud alone.
+// station from before (404) changed on the cloud alone; one that only runs tasks (a rig), which no device links to and
+// which keeps no mark, changed on the cloud alone too.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
@@ -13,6 +14,7 @@ import { keptMarks, overlaid } from "../src/station-marks-kept.ts";
 
 const A = "aa".repeat(32);
 const B = "bb".repeat(32);
+const RIG = "dd".repeat(32);
 const PICTURE = "https://app.still.fail/v1/icons/0123456789abcdef0123456789abcdef.png";
 
 /// A device's core as far as the marks need it: its kept records, the workspace as the cloud lists it, what each station
@@ -23,7 +25,7 @@ function fakeInner(answers: Record<string, ((method: string, path: string, body:
   const also: { read: (address: string) => Effect.Effect<void, CoreError>; event: (address: string, name: string, data: unknown) => void }[] = [];
   const enqueued: Effect.Effect<unknown, unknown>[] = [];
   const forked: Effect.Effect<unknown, unknown>[] = [];
-  let workspace: unknown = { name: "Team", stations: [{ id: A, name: "studio", emoji: "🦊", online: true }, { id: B, name: "mini", icon: "glyph:server" }] };
+  let workspace: unknown = { name: "Team", stations: [{ id: A, name: "studio", emoji: "🦊", online: true }, { id: B, name: "mini", icon: "glyph:server" }], rigs: [{ id: RIG, name: "Build Rig", owner: "s1" }] };
   const inner = {
     provider: { kind: "stillfail" },
     data: {
@@ -150,6 +152,25 @@ test("a station from before keeps none: the cloud alone; a refusal of the statio
     assert.match((refused as { failure: CoreError }).failure.message, /owners and admins/);
     assert.equal(cloud.asked.length, 1, "the cloud not asked for one refused");
   } finally {
+    cloud.done();
+  }
+});
+
+test("a station that only runs tasks is renamed on the cloud alone, reached or not; the cloud's refusal said as it is", async () => {
+  const cloud = cloudSees();
+  const answering = cloudOp.run;
+  try {
+    const f = fakeInner({});
+    assert.equal((await rename(f.inner, { name: "Studio Rig" }, RIG))._tag, "Success");
+    assert.deepEqual(cloud.asked.map((op) => { const { method, path, body } = op as Record<string, unknown>; return { method, path, body }; }),
+      [{ method: "PATCH", path: `/v1/workspaces/ws/stations/${RIG}`, body: { name: "Studio Rig" } }], "what was given alone");
+    assert.deepEqual([f.asked, f.records.size, f.forked.length], [[], 0, 0], "no station asked, no mark kept, the cloud written once");
+    cloudOp.run = (() => Effect.fail(new CoreError("forbidden", "not yours", 403))) as typeof cloudOp.run;
+    const refused = await rename(f.inner, { name: "x" }, RIG);
+    assert.equal(refused._tag, "Failure");
+    assert.equal((refused as { failure: CoreError }).failure.code, "forbidden");
+  } finally {
+    cloudOp.run = answering;
     cloud.done();
   }
 });

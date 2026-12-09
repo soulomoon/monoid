@@ -26,6 +26,8 @@ public final class StillfailApp extends Application {
         BarTiming.start(this);
         // 共享调试's native calls for the app (adb.phone, adb.open, adb.switch, adb.start: AdbShare.java)
         AdbShare.install(this);
+        // Watched chat live notification (watch.state, watch.set, watch.texts: LiveWatch.java)
+        LiveWatch.install(this);
         // a video's player reading its parts of the core itself, past the app's (GL) thread (NativeViews.Direct)
         NativeViews.setDirect(AdbCore::read);
         // FCM's token for the app to register as the core says (Push.java; none where this package has no Firebase app),
@@ -89,8 +91,12 @@ public final class StillfailApp extends Application {
             Host.log("core ahead: " + (on ? "started" : "not started") + " in "
                     + (android.os.SystemClock.uptimeMillis() - t) + " ms, "
                     + (t - android.os.Process.getStartUptimeMillis()) + " ms after the process started");
-            // (共享调试's switch followed from now, the process started by whatever it was)
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> AdbShare.coreStarted(c.getApplicationContext()));
+            // (共享调试's switch and watched-chat live notification followed from now)
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                android.content.Context appCtx = c.getApplicationContext();
+                AdbShare.coreStarted(appCtx);
+                LiveWatch.coreStarted(appCtx);
+            });
         }, "core-ahead").start();
     }
 }

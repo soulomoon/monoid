@@ -1,0 +1,282 @@
+// Wave 3 Replica parity tests:
+// - station/test/replica-low-disk.test.ts (startup probe_disk and live serve_replica refusal while preserving copies)
+// - station/test/replica-manifest.test.ts (restore with transcriptManifest: normal, missing chunk count, corrupted manifest error; 10-min superseded manifest GC grace + restart orphan grace)
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "js_json"
+import "sql_db"
+import "station_ops"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn rw3_make_handle(data : String) -> CopiesHandle {
+  let history = CopyHistory::load(data)
+  let s3 = S3Backup::{
+    pending: Mutex::new([]), running: Mutex::new([host_runtime::CancelToken::new()]),
+    status: Mutex::new(Map::new()), rtts: Mutex::new(Map::new()), plane: None, wake: Channel::new(1), woken: AtomicInt::new(0), closed: AtomicInt::new(0), history: history,
+  }
+  CopiesHandle::{
+    s3: s3, wake: Channel::new(1), woken: AtomicInt::new(0), said: Mutex::new([]), replies: Mutex::new([]),
+    stop: AtomicInt::new(0), stop_token: host_runtime::CancelToken::new(), disk_low: AtomicInt::new(0),
+    peers: host_mesh::PeerQueue::new(), answers: host_mesh::ReplyQueue::new(16),
+    roster_latch: host_mesh::RosterLatch::new(), roster_dirty: AtomicInt::new(0),
+    chats: ChatReads::new(), history: history, restarts: Channel::new(1), writes: kept_write_gate_new(),
+  }
+}
+
+fn rw3_recv_answer(inbox : host_mesh::PlaneInbox) -> Result[host_mesh::PeerAnswer, String] {
+  match inbox.input.recv() {
+    Some(host_mesh::PlaneMessage::Answered(_, res, _)) => res
+    _ => panic("expected PlaneMessage::Answered")
+  }
+}
+
+test "w3 replica-low-disk: startup probe_disk and live serve_replica refusal preserving copies" {
+  let (parent, base) = rw3_tmp("ldisk")
+  let root = base + "/replicas"
+  let missing_data = base + "/no-such-data"
+  let h = rw3_make_handle(base)
+  let inbox = host_mesh::PlaneInbox::new()
+
+  // Seed an existing copy in `root` before low-disk pause.
+  let f1 = "existing-copy-file".to_bytes()
+  let h1 = crypto::sha256_hex(f1)
+  let b1 = "existing-batch".to_bytes()
+  let gen = "mx6n7cah-11223344"
+  let batch = "0000000001-0000000005-8da28525.ndjson.zst"
+  debug_assert(station_sys::mkdir_p(root + "/ws1/" + RW3_ORIGIN + "/" + gen + "/log"), "mkdir gen")
+  debug_assert(station_sys::mkdir_p(root + "/ws1/" + RW3_ORIGIN + "/files"), "mkdir files")
+  debug_assert(station_sys::write_file_atomic(root + "/ws1/" + RW3_ORIGIN + "/" + gen + "/log/" + batch, b1), "write batch")
+  debug_assert(station_sys::write_file_atomic(root + "/ws1/" + RW3_ORIGIN + "/files/" + h1, f1), "write file")
+  let f_map : Map[String, Int64] = Map::new()
+  f_map.set(h1, f1.length().to_int64())
+  let head_bytes = station_replica::head_to_bytes(station_replica::Head::{
+    v: 1, origin: RW3_ORIGIN, workspace: "ws1", gen: gen, name: "alpha", data_dir: "/d",
+    made: 5L, to: 5L, batches: [batch], files: f_map, transcript_files: None,
+    transcript_manifest: None, partial: false, chats: 1, messages: 1, bytes: 100L, runs: [],
+  })
+  debug_assert(station_sys::write_file_atomic(root + "/ws1/" + RW3_ORIGIN + "/" + gen + "/head.json", head_bytes), "write head")
+
+  // 1. Startup probe_disk arms disk_at immediately (even before periodic tick) and preserves fail-closed pause.
+  let c = Copies::{
+    data: missing_data, real: missing_data, plane: inbox, handle: h, stop: h.stop, exports: Channel::new(1),
+    here: RW3_ORIGIN, home: "ws1", known_rosters: true, of: Map::new(), workspaces: ["ws1"],
+    placed: "", said: "", places_due: false, places_at: -1L, places_tries: 0, disk_at: -1L,
+    backup: station_replica::read_backup_config(base_codec::json_null()),
+    told_sessions: [], told_threads: [], removed_sessions: [], removed_threads: [], marks: [],
+    want_transcripts: false, gather_at: -1L, transcripts_at: -1L, retry_at: -1L, export_tries: 0,
+    heads: Map::new(), keeping: Map::new(), levelling: 0, relevel: Map::new(),
+    accepts: Map::new(), old: Map::new(), online: Map::new(), hellos: Map::new(), next: 0L, hand_at: -1L, hand_tries: 0, hand_backoff: Map::new(), peer_zstd: Map::new(), clock_ms: None,
+  }
+  h.disk_low.store(1)
+  debug_assert(c.probe_disk(1000L), "startup probe_disk returns true when paused on unreadable path")
+  debug_assert(c.disk_at == 1000L + DISK_LOW_EVERY_MS, "startup probe_disk arms disk_at immediately")
+  debug_assert(!c.accepting(), "Copies::accepting() is false when disk_low == 1")
+
+  // 2. Live serve_replica under low disk:
+  //    (a) replica.hello answers acceptCopies: false
+  let hello_req = host_mesh::PeerRequest::local("ws1", RW3_ORIGIN, "{\"method\":\"replica.hello\",\"workspace\":\"ws1\",\"formerly\":[],\"acceptCopies\":true}", inbox)
+  serve_replica(missing_data, root, hello_req, h, fn() -> Int64 { 1000L })
+  match rw3_recv_answer(inbox) {
+    Ok(ans) => debug_assert(!jtrue(ans.json(), "acceptCopies"), "replica.hello announces acceptCopies: false")
+    Err(e) => panic("hello failed: " + e)
+  }
+  //    (b) replica.put is explicitly refused with DISK_LOW_REFUSAL
+  let put_req = host_mesh::PeerRequest::local("ws1", RW3_ORIGIN, "{\"method\":\"replica.put\",\"workspace\":\"ws1\",\"origin\":\"" + RW3_ORIGIN + "\",\"kind\":\"file\",\"name\":\"" + h1 + "\"}", inbox)
+  serve_replica(missing_data, root, put_req, h, fn() -> Int64 { 1000L })
+  match rw3_recv_answer(inbox) {
+    Err(e) => debug_assert(e == DISK_LOW_REFUSAL, "replica.put refused with exact DISK_LOW_REFUSAL, got: " + e)
+    Ok(_) => panic("expected replica.put to be refused under low disk")
+  }
+  //    (c) Existing copy in `root` remains completely intact (replica.held still reports gen + head + file)
+  let held_req = host_mesh::PeerRequest::local("ws1", RW3_ORIGIN, "{\"method\":\"replica.held\",\"workspace\":\"ws1\",\"origin\":\"" + RW3_ORIGIN + "\"}", inbox)
+  serve_replica(missing_data, root, held_req, h, fn() -> Int64 { 1000L })
+  match rw3_recv_answer(inbox) {
+    Ok(ans) => {
+      let body = match ans.bytes() { Some(b) => b.to_string(); None => "" }
+      debug_assert(body.contains(gen) && body.contains(h1), "existing copy intact after low-disk refusal")
+    }
+    Err(e) => panic("replica.held failed: " + e)
+  }
+
+  let _ = remove_tree_under_root(parent, base)
+}
+
+test "w3 replica-manifest: transcriptManifest restore (normal, missing chunk count, corrupt leaf) and 10-min GC grace across restart" {
+  let (parent, data) = rw3_tmp("manif")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  // Create a Codex chat with a rollout transcript file > 2048 bytes (splits into multiple 1024-byte chunks).
+  let _ = rw3_insert_chat(db, data, "chat:tr1", None, 2)
+  debug_assert(
+    db.run(
+      "UPDATE sessions SET runtime = 'codex', profile = 'cx', runtime_session_id = 'codex-tr-001' WHERE key = 'chat:tr1'",
+      [],
+    ).is_ok(),
+    "update session codex runtime_session_id",
+  )
+  let tr_dir = data + "/transcripts/codex/2026/11/25"
+  debug_assert(station_sys::mkdir_p(tr_dir), "mkdir transcripts")
+  let tr_path = tr_dir + "/rollout-2026-11-25-codex-tr-001.jsonl"
+  let tr_body = "{\"line\":1,\"pad\":\"" + rw3_str_repeat("a", 1500) + "\"}\n{\"line\":2,\"pad\":\"" + rw3_str_repeat("b", 1500) + "\"}\n"
+  debug_assert(station_sys::write_file_atomic(tr_path, tr_body.to_bytes()), "write transcript")
+  debug_assert(
+    db.run(
+      "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat:tr1','codex-tr-001','cx',1,'codex')",
+      [],
+    ).is_ok(),
+    "insert runtime_session",
+  )
+
+  let now_cell : Array[Double] = [1700000000000.0]
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, replica, data, RW3_ORIGIN, fn() -> Double { now_cell[0] }, chunk_bytes=1024, compact_heads=true) {
+    Ok(e) => e
+    Err(e) => panic("exp compact: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "src")]))
+  let told_tr = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([])),
+    ("removedSessions", js_json::JValue::Arr([])),
+    ("removedThreads", js_json::JValue::Arr([])),
+    ("marks", js_json::JValue::Arr([])),
+    ("transcripts", js_json::JValue::Bool(true)),
+  ])
+  let p1 = rw3_drain(exp, told_tr)
+  let h1 = match rw3_jget(match rw3_jget(p1, "heads") { Some(h) => h; None => panic("h1") }, RW3_HOME) { Some(h) => h; None => panic("hh1") }
+  let old_root = rw3_jstr(h1, "transcriptManifest")
+  debug_assert(old_root.length() == 64, "compact head emits 64-hex transcriptManifest")
+  let manifests_dir = replica + "/manifests"
+  debug_assert(rw3_exists(manifests_dir + "/" + old_root), "manifest root written")
+
+  // Load manifest leaves and chunk hashes to stage restore tests.
+  let loaded = match station_replica::load_transcript_manifest(old_root, fn(h : String, _most : Int) -> Result[Option[Bytes], String] {
+    match station_sys::read_file_strict(manifests_dir + "/" + h) {
+      Ok(b) => Ok(Some(b))
+      Err(_) => Ok(None)
+    }
+  }) {
+    Ok(v) => v
+    Err(e) => panic("load manifest: " + e)
+  }
+  let chunk_hashes = loaded.files.keys()
+  debug_assert(chunk_hashes.length() >= 2, "transcript split into >= 2 chunks")
+  let gen = rw3_jstr(h1, "gen")
+  let gen_dir = replica + "/own/" + RW3_HOME + "/" + gen
+  let batches = rw3_jarr(h1, "batches")
+  let src_map = match exp.sources(chunk_hashes) { Ok(v) => v; Err(e) => panic("chunk sources: " + e) }
+
+  // Helper to stage a restore copy into a fresh target dir and run take_back.
+  let stage_and_restore = fn(tag : String, drop_chunk : Option[String], corrupt_leaf : Option[String]) -> base_codec::Json {
+    let (pt, to) = rw3_tmp(tag)
+    let tdb = rw3_open_db(to + "/stillfail.db")
+    tdb.close()
+    let copy_dir = to + "/restore/copy"
+    let log_dir = copy_dir + "/" + gen + "/log"
+    let f_dir = copy_dir + "/files"
+    debug_assert(station_sys::mkdir_p(log_dir) && station_sys::mkdir_p(f_dir), "mkdir stage")
+    // Write compact head.json
+    debug_assert(station_sys::write_file_atomic(copy_dir + "/" + gen + "/head.json", js_json::stringify(h1).to_bytes()), "write compact head")
+    for i in 0..<batches.length() {
+      let bn = match batches[i] { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => "" }
+      debug_assert(station_sys::write_file_atomic(log_dir + "/" + bn, rw3_read_bytes(gen_dir + "/log/" + bn)), "copy batch")
+    }
+    // Copy manifest root and leaves
+    debug_assert(station_sys::write_file_atomic(f_dir + "/" + old_root, rw3_read_bytes(manifests_dir + "/" + old_root)), "copy root")
+    for lh in loaded.leaf_hashes {
+      let b = match corrupt_leaf {
+        Some(cl) if cl == lh => "corrupted-leaf-bytes".to_bytes()
+        _ => rw3_read_bytes(manifests_dir + "/" + lh)
+      }
+      debug_assert(station_sys::write_file_atomic(f_dir + "/" + lh, b), "copy leaf")
+    }
+    // Copy chunks (optionally dropping one)
+    for ch in chunk_hashes {
+      match drop_chunk {
+        Some(dc) if dc == ch => continue
+        _ => ()
+      }
+      let sp = rw3_jstr(src_map, ch)
+      debug_assert(station_sys::write_file_atomic(f_dir + "/" + ch, rw3_read_bytes(sp)), "copy chunk")
+    }
+    let ready = "{\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"" + gen + "\",\"name\":\"src\",\"from\":\"x\"}"
+    debug_assert(station_sys::write_file_atomic(to + "/restore/ready.json", ready.to_bytes()), "write ready")
+    let _ = match builders_replica::take_back(client, "/", to, to + "/stillfail.db", 20.0) { Ok(v) => v; Err(e) => panic("take_back " + tag + ": " + e) }
+    let out_j = match base_codec::json_parse(rw3_read_text(to + "/replica/restored.json")) { Ok(j) => j; Err(e) => panic(e) }
+    let _ = remove_tree_under_root(pt, to)
+    out_j
+  }
+
+  // (a) Normal restore: error=null, missing=0
+  let ok_res = stage_and_restore("man-ok", None, None)
+  debug_assert(match base_codec::json_get(ok_res, "error") { Some(Null) => true; _ => false }, "normal manifest restore error=null")
+  debug_assert(match base_codec::json_get(ok_res, "missing") { Some(Num(d, _)) => d.to_int() == 0; _ => false }, "normal manifest restore missing==0")
+
+  // (b) Missing single chunk: chat still restored (error=null), missing counted >= 1
+  let miss_res = stage_and_restore("man-miss", Some(chunk_hashes[0]), None)
+  debug_assert(match base_codec::json_get(miss_res, "error") { Some(Null) => true; _ => false }, "missing-chunk restore keeps chat (error=null)")
+  debug_assert(match base_codec::json_get(miss_res, "missing") { Some(Num(d, _)) => d.to_int() >= 1; _ => false }, "missing-chunk restore counts missing >= 1")
+
+  // (c) Corrupted manifest leaf: fails with error != null, reason == "error"
+  let bad_res = stage_and_restore("man-bad", None, Some(loaded.leaf_hashes[0]))
+  debug_assert(match base_codec::json_get(bad_res, "error") { Some(Str(_)) => true; _ => false }, "corrupted manifest leaf fails take_back")
+  debug_assert(jstr(bad_res, "reason") == "error", "corrupted manifest reason == error")
+
+  // 2. 10-minute superseded manifest GC grace period (600_000 ms) + restart orphan grace.
+  let grace_ms = 600000.0
+  // Modify transcript -> new manifest root supersedes old_root at `now`.
+  now_cell[0] = now_cell[0] + 60000.0
+  let tr_body2 = "{\"line\":3,\"pad\":\"" + rw3_str_repeat("z", 2000) + "\"}\n"
+  debug_assert(station_sys::write_file_atomic(tr_path, tr_body2.to_bytes()), "update transcript")
+  let p2 = rw3_drain(exp, told_tr)
+  let h2 = match rw3_jget(match rw3_jget(p2, "heads") { Some(h) => h; None => panic("h2") }, RW3_HOME) { Some(h) => h; None => panic("hh2") }
+  let new_root = rw3_jstr(h2, "transcriptManifest")
+  debug_assert(new_root != old_root && new_root.length() == 64, "new manifest root supersedes old_root")
+  debug_assert(rw3_exists(manifests_dir + "/" + old_root), "superseded old_root kept immediately")
+
+  // +9 min (< 10 min grace) -> old_root STILL kept!
+  now_cell[0] = now_cell[0] + grace_ms - 60000.0
+  let _ = rw3_drain(exp, told_tr)
+  debug_assert(rw3_exists(manifests_dir + "/" + old_root), "superseded old_root kept at +9 min")
+  debug_assert(rw3_exists(manifests_dir + "/" + new_root), "live new_root kept")
+
+  // +1 min (total 10 min past supersession) -> old_root GC'd, live new_root stays!
+  now_cell[0] = now_cell[0] + 60000.0
+  let _ = rw3_drain(exp, told_tr)
+  debug_assert(!rw3_exists(manifests_dir + "/" + old_root), "superseded old_root GC'd at +10 min")
+  debug_assert(rw3_exists(manifests_dir + "/" + new_root), "live new_root NEVER GC'd")
+  exp.close()
+
+  // Restart with fresh Exporter + planted orphan manifest -> gets full 10-min grace from first observation after restart!
+  let orphan = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+  debug_assert(station_sys::write_file_atomic(manifests_dir + "/" + orphan, "{}".to_bytes()), "plant orphan manifest")
+  let exp2 = match builders_replica::Exporter::new(client, "/", db_path, replica, data, RW3_ORIGIN, fn() -> Double { now_cell[0] }, chunk_bytes=1024, compact_heads=true) {
+    Ok(e) => e
+    Err(e) => panic("exp2: " + e)
+  }
+  exp2.set_places(rw3_places([(RW3_HOME, "src")]))
+  let _ = rw3_drain(exp2, told_tr)
+  debug_assert(rw3_exists(manifests_dir + "/" + orphan), "orphan kept on first pass after restart")
+  now_cell[0] = now_cell[0] + grace_ms - 60000.0
+  let _ = rw3_drain(exp2, told_tr)
+  debug_assert(rw3_exists(manifests_dir + "/" + orphan), "orphan still kept at +9 min after restart")
+  now_cell[0] = now_cell[0] + 60000.0
+  let _ = rw3_drain(exp2, told_tr)
+  debug_assert(!rw3_exists(manifests_dir + "/" + orphan), "orphan GC'd after full 10-min grace")
+  exp2.close()
+
+  db.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+}

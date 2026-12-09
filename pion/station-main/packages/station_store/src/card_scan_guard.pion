@@ -1,0 +1,340 @@
+// Bounded legacy-edit probes, `restate_guard`, and `card_scan_guard` triggers matching
+// `station/src/store/legacy-edits-read.ts`, `restate-guard.ts`, and `card-scan-guard.ts`.
+// All transactions go through `sql_db::Db::tx` / `Db::savepoint_err` (zero raw tx SQL).
+
+import "base_codec"
+import "sql_db"
+
+pub let LAST_MESSAGE_RECENT_EDIT_SQL : String =
+"WITH tail AS MATERIALIZED (" +
+"  SELECT n,target FROM entries WHERE thread=?1 ORDER BY n DESC LIMIT 65" +
+") SELECT (SELECT CAST(n AS TEXT) FROM tail WHERE target=CAST(?2 AS INTEGER) ORDER BY n DESC LIMIT 1) AS n," +
+"  (SELECT COUNT(*) FROM tail) AS count"
+
+pub let LAST_MESSAGE_OLD_EDITS_SQL : String =
+"WITH edits AS MATERIALIZED (" +
+"  SELECT x.n FROM entries x INDEXED BY entries_target WHERE x.thread=?1 AND x.target=CAST(?2 AS INTEGER)" +
+"    ORDER BY x.rowid DESC LIMIT 65" +
+") SELECT CAST(MAX(n) AS TEXT) AS n,COUNT(*) AS count FROM edits"
+
+pub let LAST_MESSAGE_WITH_EDIT_SQL : String =
+"SELECT m.thread,m.n,m.ts,m.author_kind,m.author," +
+"  CASE WHEN e.n IS NULL THEN m.text ELSE e.text END AS text," +
+"  CASE WHEN e.n IS NULL THEN m.attachments ELSE e.attachments END AS attachments," +
+"  CASE WHEN e.n IS NULL THEN m.quotes ELSE e.quotes END AS quotes," +
+"  m.declared,m.client,m.agent_identity,m.at AS created_at,e.at AS edited_at,m.letter" +
+" FROM entries m LEFT JOIN entries e ON e.thread=m.thread AND e.n=CAST(?3 AS INTEGER)" +
+" WHERE m.thread=?1 AND m.n=CAST(?2 AS INTEGER) AND m.kind='message'"
+
+pub enum BoundedProbe[T] {
+  Found(T)
+  NoMatch
+  Inconclusive
+}
+
+/// Whether `merged` view can be queried directly without risking an O(N) legacy edit scan.
+pub fn legacy_merged_read_ready(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  let view = match db.sqlite_master_sql("view", "merged")? {
+    Some(s) => s
+    None => ""
+  }
+  let legacy = view.contains("legacy_edit_meta")
+  if legacy && view.contains("INDEXED BY entries_target") {
+    if !db.has_old_edit_index()? {
+      return Ok(false)
+    }
+  }
+  if !legacy {
+    return db.has_schema("index", "entries_edits")
+  }
+  match db.first(
+    "SELECT scanned=1 AND NOT EXISTS (SELECT 1 FROM legacy_edit_dirty LIMIT 1 OFFSET 64) AS ready FROM legacy_edit_meta WHERE id=1",
+    [],
+  )? {
+    Some(r) => Ok(row_i64(r, "ready", 0L) == 1L)
+    None => Err(sql_db::sql_error(1, "legacy edit lookup metadata is missing"))
+  }
+}
+
+/// The latest edit targeting `(thread, n_str)`, `NoMatch` when none, or `Inconclusive`
+/// when old edits need preparation. Caller must hold a read snapshot.
+pub fn bounded_edit_key(db : sql_db::Db, thread : Int64, n_str : String) -> Result[BoundedProbe[String], sql_db::SqlError] {
+  let args = [sql_db::int64_to_json(thread), base_codec::json_str(n_str)]
+  let mut row = match db.first(LAST_MESSAGE_RECENT_EDIT_SQL, args)? {
+    Some(r) => r
+    None => return Ok(BoundedProbe::NoMatch)
+  }
+  let mut edit_n = row_str_opt(row, "n")
+  let mut count = row_i64(row, "count", 0L).to_int()
+  if edit_n.is_none() && count == 65 {
+    if db.has_schema("table", "legacy_edit_meta")? {
+      match db.first("SELECT scanned, old_index FROM legacy_edit_meta WHERE id=1", [])? {
+        Some(meta) => {
+          if row_i64(meta, "scanned", 0L) == 0L && row_i64(meta, "old_index", 0L) == 1L && db.has_old_edit_index()? {
+            match db.first(LAST_MESSAGE_OLD_EDITS_SQL, args)? {
+              Some(r2) => {
+                row = r2
+                edit_n = row_str_opt(row, "n")
+                count = row_i64(row, "count", 0L).to_int()
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    if count == 65 {
+      return Ok(BoundedProbe::Inconclusive)
+    }
+  }
+  match edit_n {
+    Some(v) => Ok(BoundedProbe::Found(v))
+    None => Ok(BoundedProbe::NoMatch)
+  }
+}
+
+/// Find the latest card-bearing edit without walking either the whole target history
+/// or all cards in a chat. A full 65-row page with no answer returns `Inconclusive`.
+pub fn bounded_card_edit(
+  db : sql_db::Db,
+  thread : Int64,
+  n_str : String,
+  native : Bool,
+) -> Result[BoundedProbe[String], sql_db::SqlError] {
+  let probe = fn(from_clause : String) -> Result[(Option[String], Int), sql_db::SqlError] {
+    let sql = "WITH candidates AS MATERIALIZED (" +
+    "SELECT n,kind,target,card FROM " + from_clause + " ORDER BY n DESC LIMIT 65" +
+    ") SELECT (SELECT card FROM candidates WHERE kind='edit' AND target=CAST(?2 AS INTEGER)" +
+    " AND card IS NOT NULL ORDER BY n DESC LIMIT 1) AS card,(SELECT COUNT(*) FROM candidates) AS count"
+    match db.first(sql, [sql_db::int64_to_json(thread), base_codec::json_str(n_str)])? {
+      Some(r) => Ok((row_str_opt(r, "card"), row_i64(r, "count", 0L).to_int()))
+      None => Ok((None, 0))
+    }
+  }
+  if native {
+    let (card_opt, count) = probe("entries INDEXED BY entries_edits WHERE thread=?1 AND target=CAST(?2 AS INTEGER)")?
+    match card_opt {
+      Some(c) => return Ok(BoundedProbe::Found(c))
+      None => if count < 65 { return Ok(BoundedProbe::NoMatch) }
+    }
+  }
+  let has_cards = db.has_schema("index", "entries_cards")?
+  let from_clause = if has_cards {
+    "entries INDEXED BY entries_cards WHERE thread=?1 AND card IS NOT NULL"
+  } else {
+    "entries WHERE thread=?1"
+  }
+  let (card_opt, count) = probe(from_clause)?
+  match card_opt {
+    Some(c) => Ok(BoundedProbe::Found(c))
+    None => if count < 65 { Ok(BoundedProbe::NoMatch) } else { Ok(BoundedProbe::Inconclusive) }
+  }
+}
+
+pub fn restate_guard_schema(db : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+  match db.first("PRAGMA schema_version", [])? {
+    Some(r) => Ok(row_i64(r, "schema_version", 0L))
+    None => Ok(0L)
+  }
+}
+
+let RESTATE_GUARD_MARK : String = "restate_guard_v1"
+let CARD_SCAN_GUARD_MARK : String = "card_scan_guard_v1"
+
+fn triggers_valid(
+  db : sql_db::Db,
+  names : Array[String],
+  thread_trigger : String,
+  mark : String,
+) -> Result[Bool, sql_db::SqlError] {
+  let quoted : Array[String] = []
+  for name in names { quoted.push("'" + name + "'") }
+  let rows = db.all(
+    "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger' AND name IN (" + quoted.join(",") + ")",
+    [],
+  )?
+  for name in names {
+    let expected_tbl = if name == thread_trigger { "threads" } else { "entries" }
+    let mut found = false
+    for r in rows {
+      if row_str(r, "name", "") == name && row_str(r, "tbl_name", "") == expected_tbl && row_str(r, "sql", "").contains(mark) {
+        found = true
+        break
+      }
+    }
+    if !found { return Ok(false) }
+  }
+  Ok(true)
+}
+
+fn restate_guard_installed(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  if !db.has_schema("table", "restate_guard_meta")? {
+    return Ok(false)
+  }
+  let ver = match db.first("SELECT version FROM restate_guard_meta WHERE id=1", [])? {
+    Some(r) => row_i64(r, "version", -1L).to_int()
+    None => -1
+  }
+  if ver != 1 {
+    return Err(sql_db::sql_error(1, "restate guard version " + ver.to_string() + " is incompatible with 1"))
+  }
+  if !db.has_schema("table", "restate_guard")? {
+    return Ok(false)
+  }
+  triggers_valid(
+    db,
+    ["restate_guard_add", "restate_guard_change", "restate_guard_drop", "restate_guard_thread_drop"],
+    "restate_guard_thread_drop",
+    RESTATE_GUARD_MARK,
+  )
+}
+
+/// Install `restate_guard` tables and triggers without scanning old entries.
+pub fn ensure_restate_guard(db : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+  let (schema, ready) = db.savepoint_err(
+    "restate_guard_schema",
+    fn(t : sql_db::Db) -> Result[(Int64, Bool), sql_db::SqlError] {
+      let s = restate_guard_schema(t)?
+      let ok = restate_guard_installed(t)?
+      Ok((s, ok))
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )?
+  if ready {
+    return Ok(schema)
+  }
+  with_write_tx(db, "restate_guard_install", fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    if !restate_guard_installed(t)? {
+      let t_add = "CREATE TRIGGER restate_guard_add BEFORE INSERT ON entries WHEN EXISTS (SELECT 1 FROM restate_guard WHERE thread=NEW.thread) OR EXISTS (SELECT 1 FROM entries e JOIN restate_guard g ON g.thread=e.thread WHERE e.rowid=NEW.rowid) BEGIN -- restate_guard_v1\n UPDATE restate_guard SET dirty=1 WHERE dirty=0 AND thread IN (NEW.thread,(SELECT e.thread FROM entries e WHERE e.rowid=NEW.rowid)); END;"
+      let t_chg = "CREATE TRIGGER restate_guard_change BEFORE UPDATE ON entries WHEN EXISTS (SELECT 1 FROM restate_guard WHERE thread IN (OLD.thread,NEW.thread)) OR EXISTS (SELECT 1 FROM entries e JOIN restate_guard g ON g.thread=e.thread WHERE e.rowid=NEW.rowid) BEGIN -- restate_guard_v1\n UPDATE restate_guard SET dirty=1 WHERE dirty=0 AND thread IN (OLD.thread,NEW.thread,(SELECT e.thread FROM entries e WHERE e.rowid=NEW.rowid)); END;"
+      let t_drp = "CREATE TRIGGER restate_guard_drop BEFORE DELETE ON entries WHEN EXISTS (SELECT 1 FROM restate_guard WHERE thread=OLD.thread) BEGIN -- restate_guard_v1\n UPDATE restate_guard SET dirty=1 WHERE dirty=0 AND thread=OLD.thread; END;"
+      let t_thr = "CREATE TRIGGER restate_guard_thread_drop AFTER DELETE ON threads BEGIN -- restate_guard_v1\n DELETE FROM restate_guard WHERE thread=OLD.id; END;"
+      t.exec(
+        "CREATE TABLE IF NOT EXISTS restate_guard_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL) WITHOUT ROWID;" +
+        "INSERT OR IGNORE INTO restate_guard_meta VALUES(1,1);" +
+        "CREATE TABLE IF NOT EXISTS restate_guard(thread INTEGER PRIMARY KEY,token TEXT NOT NULL,dirty INTEGER NOT NULL) WITHOUT ROWID;" +
+        "DROP TRIGGER IF EXISTS restate_guard_add;" +
+        "DROP TRIGGER IF EXISTS restate_guard_change;" +
+        "DROP TRIGGER IF EXISTS restate_guard_drop;" +
+        "DROP TRIGGER IF EXISTS restate_guard_thread_drop;" +
+        t_add +
+        t_chg +
+        t_drp +
+        t_thr,
+      )?
+    }
+    if !restate_guard_installed(t)? {
+      return Err(sql_db::sql_error(1, "restate guard installation did not finish"))
+    }
+    restate_guard_schema(t)
+  })
+}
+
+fn card_scan_guard_installed(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  if !db.has_schema("table", "card_scan_meta")? {
+    return Ok(false)
+  }
+  let ver = match db.first("SELECT version FROM card_scan_meta WHERE id=1", [])? {
+    Some(r) => row_i64(r, "version", -1L).to_int()
+    None => -1
+  }
+  if ver != 1 {
+    return Err(sql_db::sql_error(1, "card scan guard version " + ver.to_string() + " is incompatible with 1"))
+  }
+  if !db.has_schema("table", "card_scan_guard")? {
+    return Ok(false)
+  }
+  triggers_valid(
+    db,
+    ["card_scan_add", "card_scan_change", "card_scan_drop", "card_scan_thread_drop"],
+    "card_scan_thread_drop",
+    CARD_SCAN_GUARD_MARK,
+  )
+}
+
+fn card_scan_guarded_sql(side : String) -> String {
+  "EXISTS (SELECT 1 FROM card_scan_guard g WHERE g.thread=" + side + ".thread AND g.target IN (" + side + ".n," + side + ".target))"
+}
+
+fn card_scan_conflicts_sql() -> String {
+  "SELECT e.thread,e.n,e.target FROM entries e WHERE e.thread=NEW.thread AND e.n=NEW.n" +
+  " UNION SELECT e.thread,e.n,e.target FROM (SELECT 1 FROM card_scan_meta WHERE id=1 AND has_ts_index=1) present" +
+  " CROSS JOIN entries e WHERE NEW.ts IS NOT NULL AND e.thread=NEW.thread AND e.ts=NEW.ts" +
+  " UNION SELECT e.thread,e.n,e.target FROM entries e WHERE e.rowid=NEW.rowid"
+}
+
+fn card_scan_keys_sql(is_update : Bool) -> String {
+  let conflicts = card_scan_conflicts_sql()
+  let old_part = if is_update {
+    " UNION SELECT OLD.thread,OLD.n UNION SELECT OLD.thread,OLD.target WHERE OLD.target IS NOT NULL"
+  } else {
+    ""
+  }
+  "SELECT NEW.thread AS thread,NEW.n AS target" +
+  " UNION SELECT NEW.thread,NEW.target WHERE NEW.target IS NOT NULL" +
+  old_part +
+  " UNION SELECT e.thread,e.n FROM (" + conflicts + ") e" +
+  " UNION SELECT e.thread,e.target FROM (" + conflicts + ") e WHERE e.target IS NOT NULL"
+}
+
+fn card_scan_displaces_sql() -> String {
+  "EXISTS (SELECT 1 FROM entries e WHERE e.thread=NEW.thread AND e.n=NEW.n AND " + card_scan_guarded_sql("e") + ")" +
+  " OR EXISTS (SELECT 1 FROM (SELECT 1 FROM card_scan_meta WHERE id=1 AND has_ts_index=1) present" +
+  " CROSS JOIN entries e WHERE NEW.ts IS NOT NULL AND e.thread=NEW.thread AND e.ts=NEW.ts AND " + card_scan_guarded_sql("e") + ")" +
+  " OR EXISTS (SELECT 1 FROM entries e WHERE e.rowid=NEW.rowid AND " + card_scan_guarded_sql("e") + ")"
+}
+
+/// Install `card_scan_guard` tables and triggers without scanning old entries.
+pub fn ensure_card_scan_guard(db : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+  let (schema, ready) = db.savepoint_err(
+    "card_scan_schema",
+    fn(t : sql_db::Db) -> Result[(Int64, Bool), sql_db::SqlError] {
+      let s = restate_guard_schema(t)?
+      let ok = card_scan_guard_installed(t)?
+      Ok((s, ok))
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )?
+  if ready {
+    return Ok(schema)
+  }
+  let cur_schema = "(SELECT schema_version FROM pragma_schema_version)=(SELECT schema_version FROM card_scan_meta WHERE id=1)"
+  let displaces = card_scan_displaces_sql()
+  with_write_tx(db, "card_scan_guard_install", fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    if !card_scan_guard_installed(t)? {
+      let cs_add = "CREATE TRIGGER card_scan_add BEFORE INSERT ON entries WHEN EXISTS (SELECT 1 FROM card_scan_guard LIMIT 1) AND __SCH__ AND (__GN__ OR __DISP__) BEGIN -- card_scan_guard_v1\n UPDATE card_scan_guard SET dirty=1 WHERE dirty=0 AND (thread,target) IN (__KEYS__); END;"
+      .replace("__SCH__", cur_schema)
+      .replace("__GN__", card_scan_guarded_sql("NEW"))
+      .replace("__DISP__", displaces)
+      .replace("__KEYS__", card_scan_keys_sql(false))
+      let cs_chg = "CREATE TRIGGER card_scan_change BEFORE UPDATE ON entries WHEN EXISTS (SELECT 1 FROM card_scan_guard LIMIT 1) AND __SCH__ AND (__GO__ OR __GN__ OR __DISP__) BEGIN -- card_scan_guard_v1\n UPDATE card_scan_guard SET dirty=1 WHERE dirty=0 AND (thread,target) IN (__KEYS__); END;"
+      .replace("__SCH__", cur_schema)
+      .replace("__GO__", card_scan_guarded_sql("OLD"))
+      .replace("__GN__", card_scan_guarded_sql("NEW"))
+      .replace("__DISP__", displaces)
+      .replace("__KEYS__", card_scan_keys_sql(true))
+      let cs_drp = "CREATE TRIGGER card_scan_drop BEFORE DELETE ON entries WHEN __SCH__ AND __GO__ BEGIN -- card_scan_guard_v1\n UPDATE card_scan_guard SET dirty=1 WHERE thread=OLD.thread AND target IN (OLD.n,OLD.target) AND dirty=0; END;"
+      .replace("__SCH__", cur_schema)
+      .replace("__GO__", card_scan_guarded_sql("OLD"))
+      let cs_thr = "CREATE TRIGGER card_scan_thread_drop AFTER DELETE ON threads BEGIN -- card_scan_guard_v1\n DELETE FROM card_scan_guard WHERE thread=OLD.id; END;"
+      t.exec(
+        "CREATE TABLE IF NOT EXISTS card_scan_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,schema_version INTEGER NOT NULL,has_ts_index INTEGER NOT NULL) WITHOUT ROWID;" +
+        "INSERT OR IGNORE INTO card_scan_meta VALUES(1,1,0,0);" +
+        "CREATE TABLE IF NOT EXISTS card_scan_guard(thread INTEGER NOT NULL,target INTEGER NOT NULL,token TEXT NOT NULL,dirty INTEGER NOT NULL,PRIMARY KEY(thread,target)) WITHOUT ROWID;" +
+        "DROP TRIGGER IF EXISTS card_scan_add;" +
+        "DROP TRIGGER IF EXISTS card_scan_change;" +
+        "DROP TRIGGER IF EXISTS card_scan_drop;" +
+        "DROP TRIGGER IF EXISTS card_scan_thread_drop;" +
+        cs_add +
+        cs_chg +
+        cs_drp +
+        cs_thr,
+      )?
+    }
+    if !card_scan_guard_installed(t)? {
+      return Err(sql_db::sql_error(1, "card scan guard installation did not finish"))
+    }
+    restate_guard_schema(t)
+  })
+}

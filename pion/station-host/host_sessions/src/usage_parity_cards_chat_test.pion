@@ -1,0 +1,766 @@
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "readops_local"
+import "readops_usage"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+// Parity tests for:
+// - station/test/usage-card-index.test.ts
+// - station/test/usage-chat-backfill.test.ts
+// - station/test/usage-summary-statistics.test.ts
+
+fn uc_tmp_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-sessions-uc-" + tag + "-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir uc test dir")
+  dir
+}
+
+fn uc_rm_rf(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn uc_ok_bool(r : Result[Bool, sql_db::SqlError]) -> Bool {
+  match r { Ok(b) => b; Err(e) => panic(e.message) }
+}
+
+fn uc_replace_all(s : String, needle : String, repl : String) -> String {
+  let mut out = s
+  let nlen = needle.to_bytes().length()
+  while true {
+    let idx = out.index_of(needle)
+    if idx < 0 { break }
+    let total = out.to_bytes().length()
+    out = host_shim::str_slice_bytes(out, 0, idx) + repl + host_shim::str_slice_bytes(out, idx + nlen, total)
+  }
+  out
+}
+
+fn uc_open(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1000).is_ok(), "init_schema")
+  db
+}
+
+fn uc_i64(db : sql_db::Db, sql : String, params : Array[base_codec::Json] = []) -> Int64 {
+  match db.first(sql, params) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => 0L }
+    Ok(None) => 0L
+    Err(e) => panic(e.message)
+  }
+}
+
+fn uc_str(db : sql_db::Db, sql : String, params : Array[base_codec::Json] = []) -> String {
+  match db.first(sql, params) {
+    Ok(Some(r)) => text_column(r, "s")
+    Ok(None) => ""
+    Err(e) => panic(e.message)
+  }
+}
+
+fn uc_plan(db : sql_db::Db, sql : String, params : Array[base_codec::Json] = []) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut out = ""
+  for i in 0..<rows.length() {
+    if i > 0 { out = out + " | " }
+    out = out + text_column(rows[i], "detail")
+  }
+  out
+}
+
+fn uc_ins_session(db : sql_db::Db, key : String, ws : Option[String], tok : String = "") -> Unit {
+  let t = if tok == "" { key } else { tok }
+  let w = match ws { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  let _ = match db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES(?1,?1,'thread','claude','cc','/w/' || ?1,?2,?3,1,1)",
+    [base_codec::json_str(key), base_codec::json_str(t), w],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+}
+
+fn uc_open_thread(db : sql_db::Db, surface : String, ch : String, ts : String) -> Int64 {
+  let _ = match db.run(
+    "INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES(?1,?2,?3,1)",
+    [base_codec::json_str(surface), base_codec::json_str(ch), base_codec::json_str(ts)],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+  uc_i64(db, "SELECT id AS n FROM threads WHERE surface=?1 AND channel=?2 AND thread_ts=?3", [
+    base_codec::json_str(surface), base_codec::json_str(ch), base_codec::json_str(ts),
+  ])
+}
+
+fn uc_join(db : sql_db::Db, thread : Int64, sess : String) -> Unit {
+  let _ = match db.run(
+    "INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'connect',1)",
+    [sql_db::int64_to_json(thread), base_codec::json_str(sess)],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+}
+
+fn uc_drop_usage_chat(db : sql_db::Db) -> Unit {
+  let objs = match db.all(
+    "SELECT type, name FROM sqlite_master WHERE name LIKE 'usage_chat_%' AND type IN ('trigger', 'table') ORDER BY type DESC",
+    [],
+  ) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  for i in 0..<objs.length() {
+    let typ = text_column(objs[i], "type")
+    let name = text_column(objs[i], "name")
+    let kw = if typ == "trigger" { "TRIGGER" } else { "TABLE" }
+    let _ = match db.exec("DROP " + kw + " \"" + name + "\"") { Ok(_) => (); Err(e) => panic(e.message) }
+  }
+}
+
+fn uc_viewer(ws : Option[String], home : Bool) -> Option[readops_local::Viewer] {
+  match ws {
+    None => None
+    Some(w) => readops_local::viewer_of(Some(base_codec::json_obj([
+      ("workspace", base_codec::json_str(w)),
+      ("home", base_codec::json_bool(home)),
+    ])))
+  }
+}
+
+fn uc_expected_summary(db : sql_db::Db, ws : Option[String], home : Bool) -> (String, Int64, Int64, Int64) {
+  let vis_sql = match ws {
+    None => "SELECT id, surface, hidden_at FROM threads"
+    Some(_) if home =>
+    "SELECT t.id, t.surface, t.hidden_at FROM threads t WHERE NOT EXISTS (SELECT 1 FROM thread_sessions ts WHERE ts.thread = t.id) OR EXISTS (SELECT 1 FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = t.id AND (s.ws IS NULL OR s.ws = ?1))"
+    Some(_) =>
+    "SELECT t.id, t.surface, t.hidden_at FROM threads t WHERE EXISTS (SELECT 1 FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = t.id AND s.ws = ?1)"
+  }
+  let p = match ws { None => []; Some(w) => [base_codec::json_str(w)] }
+  let trows = match db.all(vis_sql, p) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let places : Map[String, Int64] = Map::new()
+  let mut archived = 0L
+  let visible_ids : Map[Int64, Bool] = Map::new()
+  for i in 0..<trows.length() {
+    let id = match sql_db::row_val(trows[i], "id") { Num(v, _) => v.to_int64(); _ => 0L }
+    visible_ids.set(id, true)
+    let surf = text_column(trows[i], "surface")
+    let colon = surf.index_of(":")
+    let place = if colon < 0 { surf } else { host_shim::str_slice_bytes(surf, 0, colon) }
+    places.set(place, places.get(place).unwrap_or(0L) + 1L)
+    match sql_db::row_val(trows[i], "hidden_at") { Null => (); _ => archived = archived + 1L }
+  }
+  let crows = match db.all(
+    "SELECT c.thread, c.said OR EXISTS (SELECT 1 FROM closed_cards x WHERE x.thread = c.thread AND x.n = c.n AND x.viewer != c.author) AS picked FROM card_outcomes c",
+    [],
+  ) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut cards = 0L
+  let mut picked = 0L
+  for i in 0..<crows.length() {
+    let th = match sql_db::row_val(crows[i], "thread") { Num(v, _) => v.to_int64(); _ => -999999L }
+    let include_card = match ws { None => true; Some(_) => visible_ids.contains(th) }
+    if include_card {
+      cards = cards + 1L
+      let pk = match sql_db::row_val(crows[i], "picked") { Num(v, _) => v != 0.0; _ => false }
+      if pk { picked = picked + 1L }
+    }
+  }
+  let keys : Array[String] = []
+  for k in places.keys() { keys.push(k) }
+  // Insertion sort keys
+  for i in 1..<keys.length() {
+    let cur = keys[i]
+    let mut j = i - 1
+    while j >= 0 && keys[j] > cur {
+      keys[j + 1] = keys[j]
+      j = j - 1
+    }
+    keys[j + 1] = cur
+  }
+  let mut ps = ""
+  for i in 0..<keys.length() {
+    if i > 0 { ps = ps + "," }
+    ps = ps + keys[i] + "=" + places.get(keys[i]).unwrap_or(0L).to_string()
+  }
+  (ps, archived, cards, picked)
+}
+
+fn uc_actual_summary(db : sql_db::Db, ws : Option[String], home : Bool) -> (String, Int64, Int64, Int64) {
+  let h = match readops_usage::usage_history(db, 0L, uc_viewer(ws, home), None) {
+    Ok(j) => j
+    Err(e) => panic(read_err(e))
+  }
+  debug_assert(base_codec::json_get(h, "chatsIncomplete").is_none(), "expected complete chat summary")
+  let archived = ad_num(h, "archived")
+  let cards = ad_num(h, "cards")
+  let picked = ad_num(h, "picked")
+  let pmap : Map[String, Int64] = Map::new()
+  match base_codec::json_get(h, "places") {
+    Some(Obj(fs)) => {
+      for i in 0..<fs.length() {
+        match fs[i].1 { Num(v, _) => pmap.set(fs[i].0, v.to_int64()); _ => () }
+      }
+    }
+    _ => ()
+  }
+  let keys : Array[String] = []
+  for k in pmap.keys() { keys.push(k) }
+  for i in 1..<keys.length() {
+    let cur = keys[i]
+    let mut j = i - 1
+    while j >= 0 && keys[j] > cur {
+      keys[j + 1] = keys[j]
+      j = j - 1
+    }
+    keys[j + 1] = cur
+  }
+  let mut ps = ""
+  for i in 0..<keys.length() {
+    if i > 0 { ps = ps + "," }
+    ps = ps + keys[i] + "=" + pmap.get(keys[i]).unwrap_or(0L).to_string()
+  }
+  (ps, archived, cards, picked)
+}
+
+test "usage-card-index: answering new cards seeks past old answered cards and upgrades legacy trigger" {
+  let dir = uc_tmp_dir("usage-card-scale")
+  let path = dir + "/stillfail.db"
+  let db = uc_open(path)
+  // Replace trigger with legacy unbounded form, close, reopen -> init_schema upgrades trigger in place.
+  let _ = match db.exec(
+    "DROP TRIGGER card_outcomes_answered;" +
+    " CREATE TRIGGER card_outcomes_answered AFTER INSERT ON entries WHEN NEW.kind = 'message' AND NEW.author_kind = 'person' BEGIN" +
+    " UPDATE card_outcomes SET answered = 1, said = NEW.text IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(labels) l WHERE l.value = trim(NEW.text))" +
+    " WHERE thread = NEW.thread AND n < NEW.n AND answered = 0; END;",
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+  db.close()
+
+  let db2 = uc_open(path)
+  let thread = uc_open_thread(db2, "chat", "CHAT", "scale")
+  let _ = db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<2001 {
+      let _ = t.run(
+        "INSERT INTO card_outcomes(thread,n,author,labels,answered,said) VALUES(?1,?2,'agent','[]',1,0)",
+        [sql_db::int64_to_json(thread), base_codec::json_int(n)],
+      )?
+    }
+    Ok(())
+  })
+  let ins_p = "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','person',?3,?4)"
+  let ins_c = "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(?1,?2,'message','agent','agent','pick',?3,?4)"
+  let _ = db2.run(ins_p, [sql_db::int64_to_json(thread), base_codec::json_int(2001), base_codec::json_str("before"), base_codec::json_int(2001)])
+  let _ = db2.run(ins_c, [sql_db::int64_to_json(thread), base_codec::json_int(2002), base_codec::json_int(2002), base_codec::json_str("{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}")])
+  let _ = db2.run(ins_c, [sql_db::int64_to_json(thread), base_codec::json_int(2003), base_codec::json_int(2003), base_codec::json_str("{\"type\":\"options\",\"options\":[{\"label\":\"no\"}]}")])
+  let _ = db2.run(ins_p, [sql_db::int64_to_json(thread), base_codec::json_int(2004), base_codec::json_str("yes"), base_codec::json_int(2004)])
+
+  let rows = match db2.all("SELECT n, answered, said FROM card_outcomes WHERE thread = ?1 AND n >= 2002 ORDER BY n", [sql_db::int64_to_json(thread)]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  debug_assert(rows.length() == 2, "2 new card outcomes")
+  debug_assert(ad_num(base_codec::json_obj([("n", sql_db::row_val(rows[0], "n"))]), "n") == 2002L, "n=2002")
+  debug_assert(match sql_db::row_val(rows[0], "answered") { Num(v, _) => v == 1.0; _ => false }, "2002 answered")
+  debug_assert(match sql_db::row_val(rows[0], "said") { Num(v, _) => v == 1.0; _ => false }, "2002 said=1")
+  debug_assert(match sql_db::row_val(rows[1], "answered") { Num(v, _) => v == 1.0; _ => false }, "2003 answered")
+  debug_assert(match sql_db::row_val(rows[1], "said") { Num(v, _) => v == 0.0; _ => false }, "2003 said=0")
+
+  let trig_sql = uc_str(db2, "SELECT sql AS s FROM sqlite_master WHERE type='trigger' AND name='card_outcomes_answered'")
+  debug_assert(trig_sql.contains("INDEXED BY entries_people_by_n"), "upgraded trigger uses entries_people_by_n")
+  let upd_start = trig_sql.index_of("UPDATE card_outcomes SET")
+  let upd_end = upd_start + trig_sql.slice(upd_start, trig_sql.length()).index_of(";")
+  let raw_upd = host_shim::str_slice_bytes(trig_sql, upd_start, upd_end)
+  let explain_sql = uc_replace_all(uc_replace_all(uc_replace_all(raw_upd, "NEW.thread", "?1"), "NEW.n", "?2"), "NEW.text", "?3")
+  let plan = uc_plan(db2, explain_sql, [sql_db::int64_to_json(thread), base_codec::json_int(2004), base_codec::json_str("yes")])
+  debug_assert(plan.contains("SEARCH card_outcomes USING PRIMARY KEY (thread=? AND n>? AND n<?)"), "PK range seek: " + plan)
+  debug_assert(plan.contains("entries_people_by_n"), "uses entries_people_by_n: " + plan)
+  db2.close()
+  uc_rm_rf(dir)
+}
+
+test "usage-card-index: decision cards kept as answered match ground truth, survive reopen, never scan entries, and drop on delete" {
+  let dir = uc_tmp_dir("usage-card-outcomes")
+  let path = dir + "/stillfail.db"
+  let db = uc_open(path)
+  let a = uc_open_thread(db, "chat", "CHAT", "a")
+  let b = uc_open_thread(db, "chat", "CHAT", "b")
+  let ins = fn(th : Int64, n : Int, ak : String, au : String, tx : String, card : Option[String], opts : Option[String]) -> Unit {
+    let cv = match card { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    let ov = match opts { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    let _ = match db.run(
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card,options) VALUES(?1,?2,'message',?3,?4,?5,?2,?6,?7)",
+      [sql_db::int64_to_json(th), base_codec::json_int(n), base_codec::json_str(ak), base_codec::json_str(au), base_codec::json_str(tx), cv, ov],
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+  }
+  // Tab + NBSP (\u{00a0}) + newline trimmed around label
+  ins(a, 1, "agent", "k1", "pick", Some("{\"type\":\"options\",\"options\":[{\"label\":\"yes\"},{\"label\":\" no \"}]}"), None)
+  ins(a, 2, "agent", "k1", "working", None, None)
+  ins(a, 3, "person", "p@x", "\t no\u{00a0}\n", None, None)
+  // Two cards before one answer: one matches, one does not; non-string & whitespace labels ignored
+  ins(a, 4, "agent", "k1", "first", Some("{\"type\":\"options\",\"options\":[{\"label\":\"go\"}]}"), None)
+  ins(a, 5, "agent", "k1", "second", Some("{\"type\":\"options\",\"options\":[{\"label\":\"stay\"},{\"label\":3},{\"label\":\"x\"},{\"label\":\"  \"}]}"), None)
+  ins(a, 6, "person", "p@x", "stay", None, None)
+  // Closed by person -> picked; closed by own agent -> not picked
+  ins(a, 7, "agent", "k1", "close me", Some("{\"type\":\"options\",\"options\":[{\"label\":\"ok\"}]}"), None)
+  ins(a, 8, "person", "p@x", "whatever", None, None)
+  ins(a, 9, "agent", "k1", "withdrawn", Some("{\"type\":\"options\",\"options\":[{\"label\":\"ok\"}]}"), None)
+  let _ = db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,7,'p@x',1)", [sql_db::int64_to_json(a)])
+  let _ = db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,9,'k1',1)", [sql_db::int64_to_json(a)])
+  // Legacy options; login card (excluded); non-array options (excluded); unanswered; malformed card JSON with valid legacy options
+  ins(b, 1, "agent", "k1", "old", None, Some("[{\"label\":\"a\"},\"b\"]"))
+  ins(b, 2, "agent", "k1", "login", Some("{\"type\":\"login\",\"login\":\"l1\"}"), None)
+  ins(b, 3, "agent", "k1", "odd", Some("{\"type\":\"options\",\"options\":\"none\"}"), None)
+  ins(b, 4, "person", "p@x", "a", None, None)
+  ins(b, 5, "agent", "k1", "open", Some("{\"type\":\"options\",\"options\":[{\"label\":\"later\"}]}"), None)
+  ins(b, 100, "agent", "k1", "broken", Some("{nope"), Some("[{\"label\":\"fix\"}]"))
+  ins(b, 101, "person", "p@x", "fix", None, None)
+
+  let count_sql = "SELECT COUNT(*) AS n FROM card_outcomes"
+  let picked_sql = "SELECT COUNT(*) AS n FROM card_outcomes c WHERE c.said != 0 OR EXISTS (SELECT 1 FROM closed_cards x WHERE x.thread = c.thread AND x.n = c.n AND x.viewer != c.author)"
+  debug_assert(uc_i64(db, count_sql) == 8L, "8 decision cards total")
+  debug_assert(uc_i64(db, picked_sql) == 5L, "5 picked")
+  // Per-card ground-truth verification (thread, n, author, answered, said, picked)
+  let detail_sql = "SELECT c.thread, c.n, c.author, c.answered, c.said, (c.said != 0 OR EXISTS (SELECT 1 FROM closed_cards x WHERE x.thread = c.thread AND x.n = c.n AND x.viewer != c.author)) AS picked FROM card_outcomes c ORDER BY c.thread, c.n"
+  let got_cards = match db.all(detail_sql, []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let fmt_cards = fn(rs : Array[Map[String, base_codec::Json]]) -> String {
+    let sb = StringBuilder::new()
+    for i in 0..<rs.length() {
+      if i > 0 { sb.write_string(";") }
+      let r = rs[i]
+      let n_of = fn(k : String) -> Int64 { match sql_db::row_val(r, k) { Num(d, _) => d.to_int64(); _ => 0L } }
+      sb.write_string(n_of("thread").to_string())
+      sb.write_string(":")
+      sb.write_string(n_of("n").to_string())
+      sb.write_string(":")
+      sb.write_string(text_column(r, "author"))
+      sb.write_string(":")
+      sb.write_string(n_of("answered").to_string())
+      sb.write_string(":")
+      sb.write_string(n_of("said").to_string())
+      sb.write_string(":")
+      sb.write_string(n_of("picked").to_string())
+    }
+    sb.to_string()
+  }
+  let want_cards = a.to_string() + ":1:k1:1:1:1;" + a.to_string() + ":4:k1:1:0:0;" + a.to_string() + ":5:k1:1:1:1;" + a.to_string() + ":7:k1:1:0:1;" + a.to_string() + ":9:k1:0:0:0;" + b.to_string() + ":1:k1:1:1:1;" + b.to_string() + ":5:k1:1:0:0;" + b.to_string() + ":100:k1:1:1:1"
+  debug_assert(fmt_cards(got_cards) == want_cards, "per-card attribution & picked mismatch: " + fmt_cards(got_cards))
+  db.close()
+
+  let db2 = uc_open(path)
+  debug_assert(uc_i64(db2, count_sql) == 8L && uc_i64(db2, picked_sql) == 5L, "survive reopen")
+  let plan = uc_plan(
+    db2,
+    "SELECT t.home AS home, c.said OR EXISTS (SELECT 1 FROM closed_cards x WHERE x.thread = c.thread AND x.n = c.n AND x.viewer != c.author) AS picked FROM card_outcomes c LEFT JOIN threads t ON t.id = c.thread",
+  )
+  debug_assert(!plan.contains("entries"), "card_outcomes read never touches entries: " + plan)
+  let _ = db2.run("DELETE FROM entries WHERE thread = ?1", [sql_db::int64_to_json(a)])
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM card_outcomes WHERE thread = ?1", [sql_db::int64_to_json(a)]) == 0L, "deleting entries drops card_outcomes")
+  db2.close()
+  uc_rm_rf(dir)
+}
+
+test "usage-chat-backfill: old chat totals fill in bounded resumable batches while writes and workspace moves continue" {
+  let dir = uc_tmp_dir("usage-chat-index")
+  let path = dir + "/stillfail.db"
+  let db = uc_open(path)
+  uc_ins_session(db, "a", Some("A"))
+  uc_ins_session(db, "b", Some("B"))
+  uc_ins_session(db, "home", None)
+  let ids : Array[Int64] = []
+  for i in 0..<48 {
+    let surf = if i % 2 == 1 { "slack:one" } else { "chat" }
+    let t = uc_open_thread(db, surf, i.to_string(), i.to_string())
+    ids.push(t)
+    if i % 4 != 0 { uc_join(db, t, if i % 2 == 1 { "a" } else { "b" }) }
+    if i % 5 == 0 { uc_join(db, t, "home") }
+    if i % 3 == 0 {
+      let _ = db.run(
+        "INSERT INTO card_outcomes(thread,n,author,labels,answered,said) VALUES(?1,1,'agent','[]',1,?2)",
+        [sql_db::int64_to_json(t), base_codec::json_int(i % 2)],
+      )
+    }
+  }
+  let _ = db.run("INSERT INTO card_outcomes(thread,n,author,labels,answered,said) VALUES(-1,1,'agent','[]',1,1)", [])
+  uc_drop_usage_chat(db)
+  debug_assert(station_store::install_usage_chat_stats(db).is_ok(), "install_usage_chat_stats")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db, None, false)), "incomplete after install on old data")
+
+  let h_inc = match readops_usage::usage_history(db, 0L, None, None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  debug_assert(prop(h_inc, "chatsIncomplete") is Bool(true), "usage_history marks chatsIncomplete=true")
+
+  let (d1, p1) = match station_store::backfill_usage_chat_stats(db, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(!d1 && p1 == 4, "first bounded batch processes 4")
+
+  // Concurrent writes on either side of cursor before reopen
+  let _ = db.run("UPDATE threads SET surface = 'feishu:changed', hidden_at = 1 WHERE id = ?1", [sql_db::int64_to_json(ids[1])])
+  let _ = db.run("UPDATE sessions SET ws = 'B' WHERE key = 'a'", [])
+  let _ = db.run("DELETE FROM thread_sessions WHERE thread = ?1 AND session = 'home'", [sql_db::int64_to_json(ids[5])])
+  uc_join(db, ids[2], "home")
+  let _ = db.run("DELETE FROM card_outcomes WHERE thread = ?1 AND n = 1", [sql_db::int64_to_json(ids[0])])
+  let _ = db.run("INSERT INTO card_outcomes(thread,n,author,labels,answered,said) VALUES(?1,2,'agent','[]',1,0)", [sql_db::int64_to_json(ids[2])])
+  let _ = db.run("INSERT INTO closed_cards VALUES(?1,2,'person',2)", [sql_db::int64_to_json(ids[2])])
+  let _ = db.run("INSERT OR REPLACE INTO card_outcomes VALUES(?1,1,'agent','[]',1,1)", [sql_db::int64_to_json(ids[3])])
+  db.close()
+
+  let db2 = uc_open(path)
+  let mut steps = 0
+  while true {
+    let (done, proc_n) = match station_store::backfill_usage_chat_stats(db2, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+    debug_assert(proc_n <= 4, "bounded batch <= 4")
+    steps = steps + 1
+    debug_assert(steps < 200, "converges")
+    if done { break }
+  }
+  let viewers : Array[(Option[String], Bool)] = [(None, false), (Some("A"), false), (Some("B"), false), (Some("B"), true)]
+  for i in 0..<viewers.length() {
+    let (ws, hm) = viewers[i]
+    debug_assert(uc_actual_summary(db2, ws, hm) == uc_expected_summary(db2, ws, hm), "viewer summary matches ground truth")
+  }
+  let plan = uc_plan(
+    db2,
+    "SELECT place, chats, archived, cards, picked FROM usage_chat_totals WHERE kind = ?1 AND ws = ?2",
+    [base_codec::json_int(2), base_codec::json_str("A")],
+  )
+  debug_assert(plan.contains("PRIMARY KEY (kind=? AND ws=?)"), "totals PK seek: " + plan)
+  db2.close()
+  uc_rm_rf(dir)
+}
+
+test "usage-chat-backfill: maintained chat totals agree with visible records across 160 randomized membership and card changes" {
+  let db = uc_open(":memory:")
+  let ws_opts : Array[Option[String]] = [Some("A"), Some("B"), None]
+  for i in 0..<6 { uc_ins_session(db, "s" + i.to_string(), ws_opts[i % 3]) }
+  let threads : Array[Int64] = []
+  for i in 0..<12 {
+    threads.push(uc_open_thread(db, if i % 2 == 1 { "slack:w" } else { "chat" }, i.to_string(), i.to_string()))
+  }
+  let mut seed = 173L
+  let next_rng = fn(n : Int) -> Int {
+    seed = (seed * 48271L) % 2147483647L
+    (seed % n.to_int64()).to_int()
+  }
+  let viewers : Array[(Option[String], Bool)] = [(None, false), (Some("A"), false), (Some("A"), true), (Some("B"), false), (Some("B"), true)]
+  for _ in 0..<160 {
+    let thread = threads[next_rng(threads.length())]
+    let sess = "s" + next_rng(6).to_string()
+    let n = 1 + next_rng(4)
+    let op = next_rng(10)
+    if op == 0 {
+      let _ = db.run("INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'connect',1)", [sql_db::int64_to_json(thread), base_codec::json_str(sess)])
+    } else if op == 1 {
+      let _ = db.run("DELETE FROM thread_sessions WHERE thread=?1 AND session=?2", [sql_db::int64_to_json(thread), base_codec::json_str(sess)])
+    } else if op == 2 {
+      let nw = match ws_opts[next_rng(3)] { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      let _ = db.run("UPDATE sessions SET ws=?1 WHERE key=?2", [nw, base_codec::json_str(sess)])
+    } else if op == 3 {
+      let hv = if next_rng(2) == 1 { base_codec::json_int(1) } else { base_codec::json_null() }
+      let _ = db.run("UPDATE threads SET hidden_at=?1 WHERE id=?2", [hv, sql_db::int64_to_json(thread)])
+    } else if op == 4 {
+      let _ = db.run("INSERT OR REPLACE INTO card_outcomes VALUES(?1,?2,'agent','[]',1,?3)", [sql_db::int64_to_json(thread), base_codec::json_int(n), base_codec::json_int(next_rng(2))])
+    } else if op == 5 {
+      let _ = db.run("DELETE FROM card_outcomes WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(thread), base_codec::json_int(n)])
+    } else if op == 6 {
+      let v = if next_rng(2) == 1 { "agent" } else { "person" }
+      let _ = db.run("INSERT OR REPLACE INTO closed_cards VALUES(?1,?2,?3,1)", [sql_db::int64_to_json(thread), base_codec::json_int(n), base_codec::json_str(v)])
+    } else if op == 7 {
+      let _ = db.run("INSERT OR REPLACE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'connect',1)", [sql_db::int64_to_json(thread), base_codec::json_str(sess)])
+    } else if op == 8 {
+      let s = if next_rng(2) == 1 { "slack:w" } else { "chat" }
+      let _ = db.run("UPDATE threads SET surface=?1 WHERE id=?2", [base_codec::json_str(s), sql_db::int64_to_json(thread)])
+    } else {
+      let _ = db.run("DELETE FROM closed_cards WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(thread), base_codec::json_int(n)])
+    }
+    while true {
+      let (done, _) = match station_store::backfill_usage_chat_stats(db, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+      if done { break }
+    }
+    for vi in 0..<viewers.length() {
+      let (ws, hm) = viewers[vi]
+      debug_assert(uc_actual_summary(db, ws, hm) == uc_expected_summary(db, ws, hm), "fuzz mismatch")
+    }
+  }
+  // Membership outliving its session -> home owns only once session exists with ws=NULL
+  let _ = db.run("INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'missing','connect',1)", [sql_db::int64_to_json(threads[0])])
+  for vi in 0..<viewers.length() {
+    let (ws, hm) = viewers[vi]
+    debug_assert(uc_actual_summary(db, ws, hm) == uc_expected_summary(db, ws, hm), "missing session before add")
+  }
+  uc_ins_session(db, "missing", None)
+  while true {
+    let (done, _) = match station_store::backfill_usage_chat_stats(db, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+    if done { break }
+  }
+  for vi in 0..<viewers.length() {
+    let (ws, hm) = viewers[vi]
+    debug_assert(uc_actual_summary(db, ws, hm) == uc_expected_summary(db, ws, hm), "missing session added")
+  }
+  let _ = db.run("DELETE FROM sessions WHERE key='missing'", [])
+  while true {
+    let (done, _) = match station_store::backfill_usage_chat_stats(db, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+    if done { break }
+  }
+  for vi in 0..<viewers.length() {
+    let (ws, hm) = viewers[vi]
+    debug_assert(uc_actual_summary(db, ws, hm) == uc_expected_summary(db, ws, hm), "missing session deleted")
+  }
+  db.close()
+}
+
+test "usage-chat-backfill: moving or replacing a session isolates unaffected workspaces and returned chats keep remembered cards" {
+  // 1. Foreground move does 0 updates to usage_chat_members; second move restarts cursor.
+  let db = uc_open(":memory:")
+  uc_ins_session(db, "s", Some("A"))
+  for i in 0..<80 {
+    let t = uc_open_thread(db, "chat", i.to_string(), i.to_string())
+    uc_join(db, t, "s")
+  }
+  let _ = db.exec(
+    "CREATE TEMP TABLE member_changes (n INTEGER NOT NULL); INSERT INTO member_changes VALUES (0);" +
+    " CREATE TEMP TRIGGER member_update AFTER UPDATE ON main.usage_chat_members BEGIN UPDATE member_changes SET n = n + 1; END;",
+  )
+  let _ = db.run("UPDATE sessions SET ws = 'B' WHERE key = 's'", [])
+  debug_assert(uc_i64(db, "SELECT n FROM member_changes") == 0L, "0 foreground member rewrites")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db, Some("B"), false)), "B not ready")
+  let (d1, p1) = match station_store::backfill_usage_chat_stats(db, limit=5) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(!d1 && p1 == 5, "5 processed")
+  let _ = db.run("UPDATE sessions SET ws = 'C' WHERE key = 's'", [])
+  while true {
+    let (done, proc_n) = match station_store::backfill_usage_chat_stats(db, limit=5) { Ok(v) => v; Err(e) => panic(e.message) }
+    debug_assert(proc_n <= 5, "bounded 5")
+    if done { break }
+  }
+  debug_assert(uc_actual_summary(db, Some("C"), false) == ("chat=80", 0L, 0L, 0L), "C has 80 chats")
+  debug_assert(uc_actual_summary(db, Some("B"), false) == ("", 0L, 0L, 0L), "B has 0 chats")
+  db.close()
+
+  // 2. Third workspace isolation + home move
+  let db2 = uc_open(":memory:")
+  for ws in ["A", "C"] {
+    uc_ins_session(db2, ws, Some(ws))
+    let t = uc_open_thread(db2, "chat", ws, ws)
+    uc_join(db2, t, ws)
+  }
+  let _ = db2.run("UPDATE sessions SET ws = 'B' WHERE key = 'A'", [])
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db2, Some("A"), false)), "A dirty")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db2, Some("B"), false)), "B dirty")
+  debug_assert(uc_ok_bool(station_store::usage_chat_stats_ready(db2, Some("C"), false)), "C ready")
+  debug_assert(uc_ok_bool(station_store::usage_chat_stats_ready(db2, Some("C"), true)), "C home ready")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db2, None, false)), "global dirty")
+  let _ = db2.run("UPDATE sessions SET ws = NULL WHERE key = 'A'", [])
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db2, Some("C"), true)), "C home dirty after move to NULL")
+  debug_assert(uc_ok_bool(station_store::usage_chat_stats_ready(db2, Some("C"), false)), "C non-home still ready")
+  while true {
+    let (done, _) = match station_store::backfill_usage_chat_stats(db2, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+    if done { break }
+  }
+  debug_assert(uc_actual_summary(db2, Some("C"), true) == ("chat=2", 0L, 0L, 0L), "C home sees both")
+  db2.close()
+
+  // 3. INSERT OR REPLACE by key and by unique token + returned chat
+  let db3 = uc_open(":memory:")
+  uc_ins_session(db3, "s", Some("A"), tok="shared")
+  let t3 = uc_open_thread(db3, "chat", "chat", "chat")
+  uc_join(db3, t3, "s")
+  let _ = db3.exec("INSERT OR REPLACE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s','s','thread','claude','cc','/w/s','shared',1,1,'B')")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db3, Some("A"), false)), "replace by key invalidates A")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db3, Some("B"), false)), "replace by key invalidates B")
+  while true {
+    let (done, _) = match station_store::backfill_usage_chat_stats(db3, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+    if done { break }
+  }
+  debug_assert(uc_actual_summary(db3, Some("A"), false) == ("", 0L, 0L, 0L) && uc_actual_summary(db3, Some("B"), false) == ("chat=1", 0L, 0L, 0L), "after replace by key")
+  let _ = db3.exec("INSERT OR REPLACE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('new','new','thread','claude','cc','/w/new','shared',1,1,'C')")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db3, Some("B"), false)), "replace by token invalidates evicted B")
+  debug_assert(uc_ok_bool(station_store::usage_chat_stats_ready(db3, Some("C"), false)), "C stays ready")
+  while true {
+    let (done, _) = match station_store::backfill_usage_chat_stats(db3, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+    if done { break }
+  }
+  debug_assert(uc_actual_summary(db3, Some("B"), false) == ("", 0L, 0L, 0L), "evicted B drained")
+  // Returned chat keeps cards & memberships remembered while absent
+  uc_ins_session(db3, "r", Some("R"))
+  let tr = uc_open_thread(db3, "chat", "ret", "ret")
+  uc_join(db3, tr, "r")
+  let _ = db3.run("INSERT INTO card_outcomes VALUES(?1,1,'agent','[]',1,1)", [sql_db::int64_to_json(tr)])
+  let _ = db3.run("DELETE FROM threads WHERE id = ?1", [sql_db::int64_to_json(tr)])
+  let _ = db3.run("INSERT OR IGNORE INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','ret','ret',1)", [sql_db::int64_to_json(tr)])
+  debug_assert(uc_actual_summary(db3, Some("R"), false) == ("chat=1", 0L, 1L, 1L), "returned chat keeps card & membership")
+  db3.close()
+}
+
+// Schema-, whitespace-, and SQL-comment-agnostic table read detector (catches `FROM /* c */ main . usage`, `-- comment\n`, etc.).
+fn uc_sql_reads_table(sql : String, table : String) -> Bool {
+  let low = station_common::ascii_lower(sql)
+  let sb = StringBuilder::new()
+  let bs = low.to_bytes()
+  let n = bs.length()
+  let mut i = 0
+  let mut prev_sp = false
+  let emit_sp = fn() -> Unit {
+    if !prev_sp {
+      sb.write_byte(32 as Byte)
+      prev_sp = true
+    }
+  }
+  while i < n {
+    let b = bs[i].to_int()
+    // Strip /* ... */ block comments
+    if b == 47 && i + 1 < n && bs[i + 1].to_int() == 42 {
+      i += 2
+      while i + 1 < n && !(bs[i].to_int() == 42 && bs[i + 1].to_int() == 47) { i += 1 }
+      i = if i + 1 < n { i + 2 } else { n }
+      emit_sp()
+      continue
+    }
+    // Strip -- ... \n line comments
+    if b == 45 && i + 1 < n && bs[i + 1].to_int() == 45 {
+      i += 2
+      while i < n && bs[i].to_int() != 10 { i += 1 }
+      emit_sp()
+      continue
+    }
+    if b == 34 || b == 96 || b == 91 || b == 93 {
+      i += 1
+      continue
+    }
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      emit_sp()
+    } else {
+      sb.write_byte(bs[i])
+      prev_sp = false
+    }
+    i += 1
+  }
+  let mut norm = sb.to_string()
+  norm = uc_replace_all(norm, " . ", ".")
+  norm = uc_replace_all(norm, " .", ".")
+  norm = uc_replace_all(norm, ". ", ".")
+  norm = uc_replace_all(norm, "main.", "")
+  // Split multi-statement SQL (`Db::exec`) while ignoring trigger DDL definitions (`CREATE TRIGGER ... END;`)
+  let check_stmt = fn(stmt : String) -> Bool {
+    let s = stmt.trim()
+    if s == "" || s.starts_with("create trigger") || s.starts_with("create temp trigger") || s.starts_with("create temporary trigger") {
+      return false
+    }
+    let sbytes = s.to_bytes()
+    let slen_s = sbytes.length()
+    let check = fn(prefix : String) -> Bool {
+      let needle = prefix + table
+      let nlen = needle.to_bytes().length()
+      let mut pos = 0
+      while pos + nlen <= slen_s {
+        let rem = host_shim::str_slice_bytes(s, pos, slen_s)
+        let rel = rem.index_of(needle)
+        if rel < 0 { return false }
+        let idx = pos + rel
+        let end = idx + nlen
+        let boundary = if end >= slen_s {
+          true
+        } else {
+          let ch = sbytes[end].to_int()
+          !(ch == 95 || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57))
+        }
+        if boundary { return true }
+        pos = idx + 1
+      }
+      false
+    }
+    check("from ") || check("join ")
+  }
+  let mut in_trigger = false
+  let nbytes = norm.to_bytes()
+  let slen = nbytes.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= slen {
+    if i == slen || nbytes[i].to_int() == 59 {
+      let part = host_shim::str_slice_bytes(norm, start, i).trim()
+      if part.starts_with("create trigger") || part.starts_with("create temp trigger") || part.starts_with("create temporary trigger") {
+        in_trigger = !(part == "end" || part.ends_with(" end"))
+      } else if in_trigger {
+        if part == "end" || part.ends_with(" end") { in_trigger = false }
+      } else if check_stmt(part) {
+        return true
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  false
+}
+
+test "usage-summary-statistics: usage_history reads chat and card totals from maintained statistics and joining one workspace does not rewrite other scopes" {
+  let db = uc_open(":memory:")
+  uc_ins_session(db, "a", Some("workspace-a"))
+  uc_ins_session(db, "b", Some("workspace-b"))
+  let mk = fn(surf : String, id : String, members : Array[String], picked : Bool) -> Int64 {
+    let t = uc_open_thread(db, surf, id, id)
+    for i in 0..<members.length() { uc_join(db, t, members[i]) }
+    let _ = db.run(
+      "INSERT INTO card_outcomes(thread,n,author,labels,answered,said) VALUES(?1,1,'agent','[]',1,?2)",
+      [sql_db::int64_to_json(t), base_codec::json_int(if picked { 1 } else { 0 })],
+    )
+    t
+  }
+  let _ = mk("slack:a", "a", ["a"], true)
+  let b = mk("feishu:b", "b", ["b"], false)
+  let shared = mk("slack:shared", "shared", ["a", "b"], true)
+  let _ = mk("chat", "orphan", [], false)
+  let _ = db.run("UPDATE threads SET hidden_at = 1 WHERE id = ?1", [sql_db::int64_to_json(b)])
+  let _ = db.run("INSERT OR REPLACE INTO card_outcomes VALUES(?1,1,'agent','[]',1,1)", [sql_db::int64_to_json(shared)])
+  let _ = db.run("INSERT OR REPLACE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'a','a',1)", [sql_db::int64_to_json(shared)])
+
+  // Paired-mutation guard: reading usage_history must NEVER query card_outcomes rows.
+  // Both a poisoned TEMP VIEW and an SQL observer ensure any `SELECT ... FROM card_outcomes` fails immediately.
+  let assert_summary_no_card_scan = fn(ws : Option[String], home : Bool, want : (String, Int64, Int64, Int64), label : String) -> Unit {
+    let mut card_scans = 0
+    let _ = db.exec("CREATE TEMP VIEW card_outcomes AS SELECT json('[') AS n")
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+      if uc_sql_reads_table(sql, "card_outcomes") { card_scans += 1 }
+    }))
+    let got = uc_actual_summary(db, ws, home)
+    db.set_query_observer(None)
+    let _ = db.exec("DROP VIEW temp.card_outcomes")
+    debug_assert(card_scans == 0, label + ": usage_history must not read card_outcomes (scans=" + card_scans.to_string() + ")")
+    debug_assert(got == want, label)
+  }
+  assert_summary_no_card_scan(Some("workspace-a"), true, ("chat=1,slack=2", 0L, 3L, 2L), "initial workspace-a home summary")
+
+  uc_ins_session(db, "a2", Some("workspace-a"))
+  uc_join(db, shared, "a2")
+  let _ = db.run("UPDATE sessions SET ws = 'workspace-b' WHERE key = 'a'", [])
+  while true {
+    let (done, _) = match station_store::backfill_usage_chat_stats(db, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+    if done { break }
+  }
+  let _ = db.run("UPDATE card_outcomes SET said = 0 WHERE thread = ?1", [sql_db::int64_to_json(shared)])
+  let _ = db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,1,'person',2)", [sql_db::int64_to_json(shared)])
+  let _ = db.run("UPDATE threads SET hidden_at = 3 WHERE id = ?1", [sql_db::int64_to_json(shared)])
+  assert_summary_no_card_scan(Some("workspace-a"), true, ("chat=1,slack=1", 1L, 2L, 1L), "after moving a and archiving shared")
+
+  let _ = db.run("UPDATE sessions SET ws = NULL WHERE key = 'a2'", [])
+  while true {
+    let (done, _) = match station_store::backfill_usage_chat_stats(db, limit=4) { Ok(v) => v; Err(e) => panic(e.message) }
+    if done { break }
+  }
+  let _ = db.run("UPDATE closed_cards SET viewer = 'agent' WHERE thread = ?1 AND n = 1", [sql_db::int64_to_json(shared)])
+  assert_summary_no_card_scan(Some("workspace-b"), true, ("chat=1,feishu=1,slack=2", 2L, 4L, 1L), "home+workspace overlap counted once")
+  db.close()
+
+  // Joining one workspace on an 80-workspace shared chat touches <= 2 scopes; same-ws second session touches 0; last removal touches 1.
+  let db2 = uc_open(":memory:")
+  let th = uc_open_thread(db2, "chat", "shared", "shared")
+  for i in 0..<80 {
+    let k = "s" + i.to_string()
+    uc_ins_session(db2, k, Some("workspace-" + i.to_string()))
+    uc_join(db2, th, k)
+  }
+  uc_ins_session(db2, "new", Some("new"))
+  let _ = db2.exec(
+    "CREATE TEMP TABLE scope_changes (n INTEGER NOT NULL); INSERT INTO scope_changes VALUES (0);" +
+    " CREATE TEMP TRIGGER scope_insert AFTER INSERT ON main.usage_chat_scopes BEGIN UPDATE scope_changes SET n = n + 1; END;" +
+    " CREATE TEMP TRIGGER scope_delete AFTER DELETE ON main.usage_chat_scopes BEGIN UPDATE scope_changes SET n = n + 1; END;",
+  )
+  uc_join(db2, th, "new")
+  debug_assert(uc_i64(db2, "SELECT n FROM scope_changes") <= 2L, "joining one workspace changed <= 2 scopes")
+  uc_ins_session(db2, "new2", Some("new"))
+  let _ = db2.exec("UPDATE scope_changes SET n = 0")
+  let _ = db2.run("INSERT OR REPLACE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'new2','new2',1)", [sql_db::int64_to_json(th)])
+  let _ = db2.run("DELETE FROM thread_sessions WHERE thread = ?1 AND session = 'new'", [sql_db::int64_to_json(th)])
+  debug_assert(uc_i64(db2, "SELECT n FROM scope_changes") == 0L, "second session in same workspace changed 0 scopes")
+  let _ = db2.run("DELETE FROM thread_sessions WHERE thread = ?1 AND session = 'new2'", [sql_db::int64_to_json(th)])
+  debug_assert(uc_i64(db2, "SELECT n FROM scope_changes") == 1L, "last session removal changed 1 scope")
+  db2.close()
+}

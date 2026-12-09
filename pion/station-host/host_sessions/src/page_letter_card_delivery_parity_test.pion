@@ -1,0 +1,446 @@
+// Parity tests for Cluster C:
+// - `station/test/page-letter-index.test.ts`
+// - `station/test/pending-card-header.test.ts`
+// - `station/test/pending-delivery-reader.test.ts`
+// - `station/test/platform-edit-legacy-bounded.test.ts`
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_stateful"
+import "host_connects"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn pl_finish(letters : builders_stateful::Letters, thread : Int64) -> Unit {
+  let mut i = 0
+  while i < 100 {
+    i = i + 1
+    match letters.step(thread, 64) {
+      Ok(true) => return
+      Ok(false) => ()
+      Err(_) => panic("Letters::step failed")
+    }
+  }
+  panic("Letters::step did not converge")
+}
+
+fn pl_keys(db : sql_db::Db, thread : Int64, before : String = "9223372036854775807", limit : Int = 100) -> Array[String] {
+  let tj = sql_db::int64_to_json(thread)
+  let token = match builders_stateful::letters_ready_token(db, tj) {
+    Ok(Some(tok)) => tok
+    _ => panic("page_letter scope not ready")
+  }
+  let rows = match db.all(
+    "SELECT CAST(p.n AS TEXT) AS n_text FROM (" +
+    " SELECT b.n FROM page_letter_rows b WHERE b.thread=?1 AND b.token=?2 AND b.n<CAST(?3 AS INTEGER)" +
+    "  AND NOT EXISTS (SELECT 1 FROM page_letter_dirty d WHERE d.thread=b.thread AND d.token=b.token AND d.n=b.n)" +
+    " UNION ALL" +
+    " SELECT e.n FROM page_letter_dirty d CROSS JOIN entries e ON e.thread=d.thread AND e.n=d.n" +
+    "  WHERE d.thread=?1 AND d.token=?2 AND d.n<CAST(?3 AS INTEGER) AND e.kind='message' AND e.letter IS NOT NULL" +
+    " ORDER BY n DESC LIMIT ?4" +
+    ") p ORDER BY p.n DESC",
+    [tj, base_codec::json_str(token), base_codec::json_str(before), base_codec::json_int(limit)],
+  ) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  let out : Array[String] = []
+  for r in rows { out.push(text_column(r, "n_text")) }
+  out
+}
+
+fn pl_join(xs : Array[String]) -> String { xs.join(",") }
+
+fn pl_drain_gc(letters : builders_stateful::Letters) -> Int {
+  let mut calls = 0
+  while calls < 30 {
+    calls = calls + 1
+    match letters.gc_step(64) {
+      Ok(true) => return calls
+      Ok(false) => ()
+      Err(_) => panic("Letters::gc_step failed")
+    }
+  }
+  panic("Letters::gc_step did not finish")
+}
+
+test "parity(page-letter-index): bounded batches, trigger reconciliation, 64-bit keys, backlog, and bounded GC" {
+  // 1) Bounded batches with and without entries_letters index + mid-scan writes to visited & unvisited keys.
+  for missing_idx in [false, true] {
+    let db = pb_open_mem()
+    let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','pl',1)", [])
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 1..=150 {
+          let kind = if n % 37 == 0 { "message" } else { "edit" }
+          let _ = t.run("INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,text,at) VALUES(1,?1,?2,'old-letter',NULL,'agent','worker','words',1)", [base_codec::json_int(n), base_codec::json_str(kind)])?
+        }
+        Ok(())
+      }).is_ok(),
+      "seed 150 letter entries",
+    )
+    if missing_idx { let _ = db.exec("DROP INDEX IF EXISTS entries_letters;") }
+    let letters = builders_stateful::Letters::new(db)
+    debug_assert(match builders_stateful::letters_ready_token(db, base_codec::json_int(1)) { Ok(None) => true; _ => false }, "not ready before step")
+    debug_assert(match letters.step(1L, 64) { Ok(false) => true; _ => false }, "first bounded batch is incomplete")
+    let _ = db.run("UPDATE entries SET kind='message' WHERE thread=1 AND n IN (2,120)", [])
+    pl_finish(letters, 1L)
+    let got_keys = pl_join(pl_keys(db, 1L))
+    debug_assert(got_keys == "148,120,111,74,37,2", "reconciled letter keys: got=" + got_keys)
+    debug_assert(pl_join(pl_keys(db, 1L, before="111", limit=2)) == "74,37", "bounded page before=111 limit=2")
+    db.close()
+  }
+
+  // 2) Old writes, INSERT OR IGNORE, INSERT OR REPLACE conflicts, nested trigger, rowid replacement, 64-bit keys, backlog, trigger drop + GC.
+  let db = pb_open_mem()
+  let _ = db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1),(2,'ember','CHAT','t2',1);")
+  let _ = db.exec(
+    "INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,text,at) VALUES" +
+    "(1,1,'message','letter','one','agent','worker','words',1)," +
+    "(1,2,'message','letter','two','agent','worker','words',1)," +
+    "(1,3,'edit','letter','three','agent','worker','words',1)," +
+    "(2,9,'message','letter','nine','agent','worker','words',1);",
+  )
+  let letters = builders_stateful::Letters::new(db)
+  pl_finish(letters, 1L)
+  pl_finish(letters, 2L)
+  let _ = db.exec(
+    "INSERT OR IGNORE INTO entries(thread,n,kind,letter,author_kind,author,at) VALUES(1,3,'message','letter','agent','worker',1);" +
+    "INSERT OR REPLACE INTO entries(thread,n,kind,letter,ts,author_kind,author,at) VALUES(1,4,'edit','letter','one','agent','worker',1);" +
+    "INSERT OR REPLACE INTO entries(thread,n,kind,letter,author_kind,author,at) VALUES(1,2,'message',NULL,'agent','worker',1);" +
+    "INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,at) VALUES(1,5,'message','letter','five','agent','worker',1);",
+  )
+  debug_assert(pl_join(pl_keys(db, 1L)) == "5", "conflict/ignore/replace reconciled to [5]")
+
+  // Rowid replacement across two threads + 64-bit keys.
+  let rid = match db.first("SELECT rowid AS id FROM entries WHERE thread=2 AND n=9", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(d, _) => d.to_int64(); _ => 0L }
+    _ => panic("rowid")
+  }
+  let _ = db.run("INSERT OR REPLACE INTO entries(rowid,thread,n,kind,letter,author_kind,author,at) VALUES(?1,1,11,'message','letter','agent','worker',1)", [sql_db::int64_to_json(rid)])
+  debug_assert(pl_join(pl_keys(db, 1L)) == "11,5" && pl_join(pl_keys(db, 2L)) == "", "rowid replacement updated both threads")
+  let _ = db.exec(
+    "INSERT INTO entries(thread,n,kind,letter,author_kind,author,at) VALUES" +
+    "(2,9007199254740993,'message','letter','agent','worker',1)," +
+    "(2,9007199254740995,'message','letter','agent','worker',1);",
+  )
+  debug_assert(pl_join(pl_keys(db, 2L)) == "9007199254740995,9007199254740993", "64-bit keys exact")
+  debug_assert(pl_join(pl_keys(db, 2L, before="9007199254740995")) == "9007199254740993", "64-bit before cursor")
+
+  // Large changed-key backlog (>64 inserts) invalidates ready token and reconciles via step.
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 100..=165 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,letter,author_kind,author,at) VALUES(2,?1,'message','letter','agent','worker',1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "insert 66 letter rows",
+  )
+  debug_assert(match builders_stateful::letters_ready_token(db, base_codec::json_int(2)) { Ok(None) => true; _ => false }, "backlog >64 invalidates ready")
+  pl_finish(letters, 2L)
+  debug_assert(pl_keys(db, 2L, limit=200).length() == 68, "all 68 keys reconciled")
+
+  // Trigger drop invalidates old scope and GC reclaims garbage rows in bounded batches.
+  let _ = db.exec("DROP TRIGGER page_letter_delete;")
+  let _ = db.run("DELETE FROM entries WHERE thread=2 AND n=100", [])
+  debug_assert(match builders_stateful::letters_ready_token(db, base_codec::json_int(2)) { Ok(None) => true; _ => false }, "dropped trigger invalidates")
+  pl_finish(letters, 2L)
+  debug_assert(pl_keys(db, 2L, limit=200).length() == 67, "rebuilt scope has 67 keys")
+  let _ = pl_drain_gc(letters)
+  let total_rows = match db.first("SELECT COUNT(*) AS n FROM page_letter_rows WHERE thread=2", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(total_rows == 67, "GC reclaimed stale scope rows")
+  db.close()
+}
+
+test "parity(pending-card-header): replacement rules, malformed JSON fallback, closed_cards, and single-snapshot WAL check" {
+  let db = pb_open_mem()
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','card-header',1)", [])
+  let put = fn(n : Int, kind : String, ts : Option[String], ak : String, card : Option[String], opts : Option[String], target : Option[Int]) -> Unit {
+    let ts_j = match ts { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    let card_j = match card { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    let opts_j = match opts { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    let tgt_j = match target { Some(v) => base_codec::json_int(v); None => base_codec::json_null() }
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,text,card,options,at) VALUES(1,?1,?2,?3,?4,?5,'author','words',?6,?7,?1)",
+        [base_codec::json_int(n), base_codec::json_str(kind), tgt_j, ts_j, base_codec::json_str(ak), card_j, opts_j],
+      ).is_ok(),
+      "insert card entry",
+    )
+  }
+  let header = fn() -> Option[station_store::CardHeaderRow] {
+    match station_store::pending_card_header(db, 1L) { Ok(v) => v; Err(e) => panic(e.message) }
+  }
+  debug_assert(header().is_none(), "empty thread has no pending card")
+  put(1, "message", Some("1.1"), "agent", Some("{\"type\":\"text\"}"), None, None)
+  match header() { Some(h) => debug_assert(h.n == 1L && h.ts == "1.1" && field(h.card, "type") == "text", "card 1"); None => panic("expected card 1") }
+  // Edit with card does not replace message 1's card header.
+  put(2, "edit", None, "agent", Some("{\"type\":\"options\"}"), None, Some(1))
+  match header() { Some(h) => debug_assert(h.n == 1L && h.ts == "1.1" && field(h.card, "type") == "text", "edit ignored"); None => panic("expected card 1") }
+  // Legacy options column becomes {type:"options", options:[...]}.
+  put(3, "message", Some("3.3"), "agent", None, Some("[{\"label\":\"yes\"}]"), None)
+  match header() { Some(h) => debug_assert(h.n == 3L && h.ts == "3.3" && field(h.card, "type") == "options", "options card 3"); None => panic("expected card 3") }
+  // Person message closes conversational card.
+  put(4, "message", Some("4.4"), "person", None, None, None)
+  debug_assert(header().is_none(), "person message closes card 3")
+  // NULL ts normalizes to "".
+  put(5, "message", None, "agent", Some("{\"type\":\"text\"}"), None, None)
+  match header() { Some(h) => debug_assert(h.n == 5L && h.ts == "" && field(h.card, "type") == "text", "null ts -> empty"); None => panic("expected card 5") }
+  // Malformed card + options JSON returns None, then updating options recovers it.
+  put(6, "message", Some("6.6"), "agent", Some("invalid"), Some("invalid"), None)
+  debug_assert(header().is_none(), "malformed JSON returns None")
+  let _ = db.run("UPDATE entries SET options='[{\"label\":\"old\"}]' WHERE thread=1 AND n=6", [])
+  match header() { Some(h) => debug_assert(h.n == 6L && h.ts == "6.6" && field(h.card, "type") == "options", "recovered card 6"); None => panic("expected card 6") }
+  // closed_cards closes card 6.
+  let _ = db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,6,'person',7)", [])
+  debug_assert(header().is_none(), "closed_cards closes card 6")
+  db.close()
+
+  // Bounded pending_card_header_if_ready on file-backed WAL DB sees consistent snapshot.
+  let root = "/tmp/pch-wal-" + host_shim::pid().to_string() + "-" + host_upkeep::random_hex(4)
+  let _ = station_sys::mkdir_p(root)
+  let path = root + "/stillfail.db"
+  let s1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(s1, 1).is_ok(), "init wal")
+  debug_assert(station_store::install_card_post_index(s1).is_ok(), "install card post index")
+  let _ = s1.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','hdr-snap',1)", [])
+  let _ = s1.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,1,'message','ask','agent','worker','ask','{\"type\":\"text\"}',1)", [])
+  match station_store::pending_card_header_if_ready(s1, 1L) {
+    Ok(station_store::PendingCardHeader::Ready(Some(h))) => debug_assert(h.n == 1L && h.ts == "ask", "ready card 1")
+    _ => panic("expected Ready(Some(1))")
+  }
+  let s2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = s2.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','answer','person','p','yes',2)", [])
+  match station_store::pending_card_header_if_ready(s1, 1L) {
+    Ok(station_store::PendingCardHeader::Ready(None)) => ()
+    _ => panic("expected Ready(None) after person answer")
+  }
+  s2.close()
+  s1.close()
+  clone_rm_rf(root)
+}
+
+test "parity(pending-delivery-reader): pending_deliveries order/edits/letters, edit-tail guard, snapshot, and pending_before" {
+  let db = pb_open_mem()
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('worker','ember','s','claude','cc','/w/s','worker',1,1,'ws1')", []).is_ok(), "session")
+  let _ = db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','1.1',1),(2,'ember','CHAT','2.1',1);")
+  let _ = db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'worker','ember',1),(2,'worker','ember',1);")
+  let _ = db.exec(
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES" +
+    "(1,1,'message','1.1','person','person','message-1',1)," +
+    "(1,2,'message','2.1','person','person','message-2',3)," +
+    "(1,3,'edit',NULL,'person','person','edited',4);" +
+    "UPDATE entries SET target=1 WHERE thread=1 AND n=3;" +
+    "INSERT INTO deliveries(thread,n,session) VALUES(1,1,'worker'),(1,2,'worker'),(1,999,'worker');" +
+    "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'letter.1','agent','other','letter',2,'{\"way\":\"in\",\"title\":\"other\",\"link\":null}');" +
+    "INSERT INTO letter_deliveries(thread,n,session) VALUES(1,1,'worker');",
+  )
+  let args = base_codec::json_obj([("key", base_codec::json_str("worker"))])
+  let items = match readops_core::pending_deliveries(db, args) {
+    Ok(Arr(xs)) => xs
+    _ => panic("pending_deliveries failed")
+  }
+  debug_assert(items.length() == 3, "3 pending deliveries (orphan 999 excluded)")
+  let t0 = match prop(items[0], "message") { m => field(m, "text") }
+  let t1 = match prop(items[1], "message") { m => field(m, "text") }
+  let t2 = match prop(items[2], "message") { m => field(m, "text") }
+  debug_assert(t0 == "edited" && t1 == "letter" && t2 == "message-2", "order/edits/letters: " + t0 + "," + t1 + "," + t2)
+
+  // Store::pending_before preserves delivery order, thread scope, orphan exclusion, and NULL ts -> "".
+  let st = match station_store::Store::open(":memory:", 1) { Ok(s) => s; Err(e) => panic(e.message) }
+  debug_assert(st.db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('worker','ember','s','claude','cc','/w/s','worker',1,1,'ws1')", []).is_ok(), "session")
+  let _ = st.db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','1.1',1),(2,'ember','CHAT','2.1',1);")
+  let _ = st.db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'worker','ember',1),(2,'worker','ember',1);")
+  let _ = st.db.exec(
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES" +
+    "(1,1,'message','1.1','person','p','m1',1)," +
+    "(1,2,'message',NULL,'person','p','m2',2)," +
+    "(1,3,'message','3.1','person','p','m3',3)," +
+    "(1,4,'message','4.1','person','p','m4',4)," +
+    "(2,1,'message','1.1','person','p','other',1);" +
+    "INSERT INTO deliveries(thread,n,session) VALUES(1,3,'worker'),(2,1,'worker'),(1,1,'worker'),(1,2,'worker'),(1,4,'worker'),(1,999,'worker');",
+  )
+  let before = match st.pending_before("worker", 1L, 4L) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(pl_join(before) == "3.1,1.1,", "pending_before order/scope/null-ts: " + pl_join(before))
+  st.close()
+  db.close()
+
+  // Old pending message with >150 unrelated edits and dropped entries_edits refuses synchronous scan.
+  let ldb = pb_open_mem()
+  debug_assert(ldb.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('worker','ember','s','claude','cc','/w/s','worker',1,1,'ws1')", []).is_ok(), "session")
+  let _ = ldb.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','old',1);")
+  let _ = ldb.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'worker','ember',1);")
+  let _ = ldb.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','message-1',1);")
+  let _ = ldb.exec("INSERT INTO deliveries(thread,n,session) VALUES(1,1,'worker');")
+  let _ = ldb.exec("DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;")
+  debug_assert(
+    ldb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 2..=151 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','other','edit',?1)", [base_codec::json_int(n), base_codec::json_int(n + 1000)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 150 unrelated edits",
+  )
+  debug_assert(station_store::install_legacy_edits(ldb).is_ok(), "install_legacy_edits")
+  match readops_core::pending_deliveries(ldb, args) {
+    Err(_) => ()
+    Ok(_) => panic("unprepared legacy edit tail must refuse synchronous scan")
+  }
+  let scanned = match ldb.first("SELECT scanned FROM legacy_edit_meta WHERE id=1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "scanned") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(scanned == 0, "legacy_edit_meta.scanned stays 0")
+  ldb.close()
+
+  // Cross-connection single-snapshot isolation for pending_batches_read.
+  let root = "/tmp/pdr-snap-" + host_shim::pid().to_string() + "-" + host_upkeep::random_hex(4)
+  let _ = station_sys::mkdir_p(root)
+  let path = root + "/stillfail.db"
+  let s1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(s1, 1).is_ok(), "init snap")
+  debug_assert(s1.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('worker','ember','s','claude','cc','/w/s','worker',1,1,'ws1')", []).is_ok(), "session")
+  let _ = s1.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','snap',1);")
+  let _ = s1.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'worker','ember',1);")
+  let _ = s1.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','message-1',1);")
+  let _ = s1.exec("INSERT INTO deliveries(thread,n,session) VALUES(1,1,'worker');")
+  let s2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut changed = false
+  let (b1, _) = match pending_batches_read(s1, InboxNotices::new(), on_said=Some(fn() -> Unit {
+    if !changed {
+      changed = true
+      let _ = s2.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,2,'edit',1,'person','p','edited later',2)", [])
+    }
+  })) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(changed && b1[0].messages[0].contains("message-1"), "first snapshot saw message-1")
+  let (b2, _) = match pending_batches_read(s1, InboxNotices::new()) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(b2[0].messages[0].contains("edited later"), "next snapshot sees edited later")
+  s2.close()
+  s1.close()
+  clone_rm_rf(root)
+}
+
+fn pe_event(ts : String, text : String) -> host_connects::ConnectInboundEvent {
+  host_connects::ConnectInboundEvent::{
+    kind: "changed",
+    connect_id: "cl",
+    workspace: "ws1",
+    surface: "slack:T1",
+    channel: "C1",
+    thread_ts: "old-thread",
+    message_ts: ts,
+    author: "p",
+    text: text,
+    is_mention: false,
+    bind_runtime: "claude",
+    bind_profile: "cc",
+    attachments: None,
+    explicit_runtime: "", explicit_model: "", ack: None,
+    files_json: "",
+    quoted: "",
+    from_bot: false,
+  }
+}
+
+test "parity(platform-edit-legacy-bounded): missing/short/recent fast path, attachment/quote preserve, LegacyPending, and dedup" {
+  let db = pb_open_mem()
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','cl','s','claude','cc','/w/s1','t1',1,1,'ws1')", []).is_ok(), "session")
+  let _ = db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','old-thread',1);")
+  let _ = db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','cl',1);")
+  let _ = db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','old-post','person','p','original',1);")
+  let _ = db.exec("DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;")
+  let att = "[{\"name\":\"file.txt\",\"path\":\"/file.txt\",\"size\":4}]"
+  let qt = "[{\"author\":\"p\",\"text\":\"quoted\",\"comment\":\"\"}]"
+  let _ = db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,attachments,quotes,at) VALUES(1,2,'edit',1,'person','p','previous',?1,?2,2)", [base_codec::json_str(att), base_codec::json_str(qt)])
+  for n in 3..=10 {
+    let _ = db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'person','p','other',?1)", [base_codec::json_int(n), base_codec::json_int(n + 10000)])
+  }
+  debug_assert(station_store::install_legacy_edits(db).is_ok(), "install_legacy_edits")
+
+  // 1) Missing message returns Done(false) without needing legacy prep.
+  debug_assert(match edit_inbound_if_ready_in_db(db, 100L, pe_event("missing", "x"), "ws1", "ws1") { Ok(EditInboundResult::Done(false)) => true; _ => false }, "missing message -> Done(false)")
+
+  // 2) Short chat (<=64 tail) records edit immediately AND preserves previous edit's attachments and quotes!
+  debug_assert(match edit_inbound_if_ready_in_db(db, 101L, pe_event("old-post", "updated"), "ws1", "ws1") { Ok(EditInboundResult::Done(true)) => true; _ => false }, "short chat edit succeeded")
+  let saved = match db.first("SELECT text, attachments, quotes FROM entries WHERE thread=1 AND target=1 ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => r
+    _ => panic("expected saved edit")
+  }
+  debug_assert(text_column(saved, "text") == "updated" && text_column(saved, "attachments") == att && text_column(saved, "quotes") == qt, "preserved attachments & quotes")
+
+  // 3) Duplicate edit with identical text is a no-op (Done(false)), no duplicate row inserted.
+  debug_assert(match edit_inbound_if_ready_in_db(db, 102L, pe_event("old-post", "updated"), "ws1", "ws1") { Ok(EditInboundResult::Done(false)) => true; _ => false }, "duplicate edit is no-op")
+
+  // 4) Unprepared >150-edit tail: `edit_inbound_in_db` queues on active LegacyEditsCoordinator and replays to DB once prepared (never dropped!).
+  let root = "/tmp/pe-legacy-" + host_shim::pid().to_string() + "-" + host_upkeep::random_hex(4)
+  let _ = station_sys::mkdir_p(root)
+  let db_path = root + "/stillfail.db"
+  let fdb = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(fdb, 1).is_ok(), "init file legacy db")
+  debug_assert(fdb.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','cl','s','claude','cc','/w/s1','t1',1,1,'ws1')", []).is_ok(), "session")
+  let _ = fdb.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','old-thread',1);")
+  let _ = fdb.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','cl',1);")
+  let _ = fdb.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','old-post','person','p','original',1);")
+  let _ = fdb.exec("DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;")
+  debug_assert(
+    fdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 2..=170 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'person','p','other',?1)", [base_codec::json_int(n), base_codec::json_int(n + 10000)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed >150 edits",
+  )
+  debug_assert(station_store::install_legacy_edits(fdb).is_ok(), "install_legacy_edits on file db")
+
+  let prev_handover = legacy_edits_handover_ready()
+  set_legacy_edits_handover_ready(true)
+  let wake_ch : Channel[Bool] = Channel::new(4)
+  let stop = host_runtime::CancelToken::new()
+  let coord = LegacyEditsCoordinator::new(db_path, stop, on_ready=Some(wake_ch))
+  set_active_legacy_edits_coordinator(Some(coord))
+  debug_assert(edit_inbound_in_db(fdb, 200L, pe_event("old-post", "latest"), "ws1", "ws1").is_ok(), "edit_inbound_in_db queued")
+  debug_assert(has_pending_platform_edits(), "deferred edit is queued for replay")
+  debug_assert(coord.step_once(), "LegacyEditsCoordinator prepared legacy edits")
+  debug_assert(match wake_ch.try_recv() { Ok(Some(true)) => true; _ => false }, "LegacyEditsCoordinator fired on_ready wake")
+  let replayed = replay_pending_platform_edits(fdb)
+  debug_assert(replayed == 1 && !has_pending_platform_edits(), "deferred edit replayed and drained")
+  let final_txt = match fdb.first("SELECT text FROM merged WHERE thread=1 AND n=1", []) {
+    Ok(Some(r)) => text_column(r, "text")
+    _ => ""
+  }
+  debug_assert(final_txt == "latest", "merged view persists queued edit after coordinator prep: " + final_txt)
+  set_active_legacy_edits_coordinator(None)
+  set_legacy_edits_handover_ready(prev_handover)
+  fdb.close()
+  clone_rm_rf(root)
+
+  // 5) No-coordinator fallback on unprepared legacy tail still persists the edit (never silently dropped).
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 12..=170 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'person','p','other',?1)", [base_codec::json_int(n), base_codec::json_int(n + 10000)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed >150 edits on mem db",
+  )
+  debug_assert(edit_inbound_in_db(db, 201L, pe_event("old-post", "fallback-latest"), "ws1", "ws1").is_ok(), "fallback edit_inbound_in_db succeeded")
+  let fb_txt = match db.first("SELECT text FROM merged WHERE thread=1 AND n=1", []) {
+    Ok(Some(r)) => text_column(r, "text")
+    _ => ""
+  }
+  debug_assert(fb_txt == "fallback-latest", "no-coordinator fallback persisted edit: " + fb_txt)
+  db.close()
+}

@@ -33,11 +33,56 @@ fn remote_colab_id(peer : String) -> Option[(String,String)] {
   if parts.length() != 3 || parts[1] == "" || parts[2] == "" { None } else { Some((parts[1],parts[2])) }
 }
 
+// Hundredths of a compute unit in a kept balance ("12.34 CU"), one below none as none; None: no such balance.
+fn colab_cents(balance : String) -> Option[Int64] {
+  if !balance.ends_with(" CU") { return None }
+  let said = balance.slice(0,balance.length()-3)
+  let below = said.starts_with("-")
+  let parts = (if below { said.slice(1,said.length()) } else { said }).split(".")
+  if parts.length() != 2 || parts[0].length() < 1 || parts[0].length() > 12 || parts[1].length() != 2 { return None }
+  let digits = parts[0]+parts[1]
+  let bytes = digits.to_bytes()
+  for i in 0..<bytes.length() { let c = bytes[i].to_int() & 255; if c < 48 || c > 57 { return None } }
+  if below { Some(0L) } else { base_codec::parse_int64_str(digits) }
+}
+
+// The compute units a pool's accounts have left together, of their allowances as last read (agents/sandbox.ts
+// `colabUnitsOf`): no account named, how many of them were read, and when the one read longest ago was. Null: none read.
+fn colab_units_of(quotas : Array[base_codec::Json]) -> base_codec::Json {
+  let mut cents = 0L
+  let mut read = 0
+  let mut at = 0L
+  for q in quotas {
+    let checked = match prop(q,"checkedAt") { Num(n,_) if n > 0.0 => n.to_int64(); _ => continue }
+    if field(q,"state") != "ok" { continue }
+    match colab_cents(field(prop(q,"credits"),"balance")) {
+      Some(n) => {
+        cents += n
+        at = if read == 0 || checked < at { checked } else { at }
+        read += 1
+      }
+      None => ()
+    }
+  }
+  if read == 0 { return base_codec::json_null() }
+  let rest = cents % 100L
+  let balance = (cents / 100L).to_string()+"."+(if rest < 10L { "0" } else { "" })+rest.to_string()+" CU"
+  base_codec::json_obj([("balance",base_codec::json_str(balance)),("accountsRead",base_codec::json_int(read)),("checkedAt",base_codec::json_int64(at))])
+}
+
+// What another station says its pool has left, as far as it is what `colab_units_of` says (`colabUnitsSaid`).
+fn colab_units_said(said : base_codec::Json) -> base_codec::Json {
+  match (colab_cents(field(said,"balance")),prop(said,"accountsRead"),prop(said,"checkedAt")) {
+    (Some(_),Num(n,_),Num(at,_)) if n >= 1.0 && at > 0.0 => base_codec::json_obj([("balance",prop(said,"balance")),("accountsRead",base_codec::json_int(n.to_int())),("checkedAt",base_codec::json_int64(at.to_int64()))])
+    _ => base_codec::json_null()
+  }
+}
+
 fn colab_row(box : base_codec::Json, host : String, host_name : String) -> base_codec::Json {
   let name = field(box,"name")
   let gpu = field(box,"gpu")
   let id = "sandbox:"+(if host == "" { "" } else { host+":" })+name
-  base_codec::json_obj([
+  let fields = [
     ("id",base_codec::json_str(id)),("name",base_codec::json_str(name)),
     ("kind",base_codec::json_str("sandbox")),("sandboxKind",base_codec::json_str("colab")),("gpu",base_codec::json_str(gpu)),
     ("accounts",prop(box,"accounts")),("host",nullable_text(host_name)),("hostId",nullable_text(host)),
@@ -45,7 +90,9 @@ fn colab_row(box : base_codec::Json, host : String, host_name : String) -> base_
     ("sync",base_codec::json_int(1)),("smallTasks",base_codec::json_int(1)),
     ("fileChunkBytes",base_codec::json_int(262144)),("maxFileBytes",base_codec::json_int64(1073741824L)),
     ("os",base_codec::json_str("linux")),("arch",base_codec::json_str("x86_64")),
-  ])
+  ]
+  match colab_units_said(prop(box,"computeUnits")) { Obj(units) => fields.push(("computeUnits",base_codec::json_obj(units))); _ => () }
+  base_codec::json_obj(fields)
 }
 
 fn Remoting::ask_colab(self : Remoting, ws : Option[String], host : String, name : String, request : base_codec::Json, bytes : Option[Bytes], done : (Result[host_mesh::PeerAnswer,String]) -> Unit) -> Unit {
@@ -55,7 +102,7 @@ fn Remoting::ask_colab(self : Remoting, ws : Option[String], host : String, name
     self.ask(Some(workspace),host,plain,None,fn(result : Result[host_mesh::PeerAnswer,String]) -> Unit {
       match result {
         Ok(answer) => match colab_name(values(prop(answer.json(),"sandboxes")),name) {
-          Some(box) => done(Ok(host_mesh::PeerAnswer::of(colab_row(box,host,host),None)))
+          Some(box) => done(Ok(host_mesh::PeerAnswer::of(colab_row(box,host,optional(field(answer.json(),"name")).unwrap_or(host)),None)))
           None => done(Err("Colab sandbox "+name+" is not available on station "+host))
         }
         Err(e) => done(Err(e))
@@ -68,11 +115,20 @@ fn Remoting::ask_colab(self : Remoting, ws : Option[String], host : String, name
   self.ask(Some(workspace),host,base_codec::json_obj(fields),bytes,done)
 }
 
-fn colab_command(w : World, data : String, assets : String, place : base_codec::Json, command : String, cwd : String, ports : Array[Int], lost_file : String) -> Result[String,String] {
+fn colab_command(data : String, assets : String, place : base_codec::Json, command : String, cwd : String, ports : Array[Int], lost_file : String) -> Result[String,String] {
   let ws = field(place,"workspace")
-  let home = home_workspace(w,data)
-  let cfg = disk_json(w,data+"/config.json")?
-  let profiles = usable_colab_profiles(w,data,cfg)
+  let home = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(j) if matches_null(prop(j, "removed_at")) => optional(field(j, "workspace"))
+      _ => None
+    }
+    Err(_) => None
+  }
+  let cfg = match station_sys::read_file_strict(data + "/config.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => j; Err(e) => return Err(e) }
+    Err(_) => return Err("cannot read config.json")
+  }
+  let profiles = usable_colab_profiles(data,cfg)
   let accounts : Array[host_upkeep::ColabAccount] = []
   for item in profiles {
     let (profile,auth) = item
@@ -95,8 +151,55 @@ fn colab_command(w : World, data : String, assets : String, place : base_codec::
     ("back",base_codec::json_arr(values(prop(place,"back")))),("bridge",base_codec::json_str(assets+"/sandbox-bridge.mjs")),
   ])
   let node = nodepath::join("/",[assets,"..",if station_sys::os_name() == "win32" { "node/node.exe" } else { "node/bin/node" }])
-  if !fs_exists(w,node) || !fs_exists(w,assets+"/colab-sandbox.mjs") { return Err("the station release's Colab worker is unavailable") }
+  if station_sys::stat_raw(node).is_none() || station_sys::stat_raw(assets+"/colab-sandbox.mjs").is_none() { return Err("the station release's Colab worker is unavailable") }
   let args : Array[String] = []
   for arg in [node,assets+"/colab-sandbox.mjs","run",base_codec::json_stringify(spec)] { args.push(sh_quote(arg)) }
   Ok(args.join(" "))
+}
+
+// Convert `PlaneInbox::rosters_to` JSON (`{current, workspaces: [{workspace, stations}]}`) into
+// the `(rosters, current)` arguments `#remote` `revoke` expects (`[{workspace, peers}]`, Bool).
+fn remote_revoke_rosters_json(rosters_doc : base_codec::Json) -> (base_codec::Json, Bool) {
+  let current = prop(rosters_doc, "current") is Bool(true)
+  let out : Array[base_codec::Json] = []
+  for item in values(prop(rosters_doc, "workspaces")) {
+    let ws = field(item, "workspace")
+    if ws == "" { continue }
+    let peers : Array[base_codec::Json] = []
+    for st in values(prop(item, "stations")) {
+      match st {
+        Str(id) if id != "" => peers.push(base_codec::json_str(id))
+        Obj(_) => {
+          let id = field(st, "id")
+          if id != "" { peers.push(base_codec::json_str(id)) }
+        }
+        _ => ()
+      }
+    }
+    out.push(base_codec::json_obj([
+      ("workspace", base_codec::json_str(ws)),
+      ("peers", base_codec::json_arr(peers)),
+    ]))
+  }
+  (base_codec::json_arr(out), current)
+}
+
+fn Remoting::revoke_from_rosters(self : Remoting) -> Unit {
+  let plane = match self.plane { Some(p) => p; None => return }
+  let _ = plane.rosters_to(self.pending(fn(r : Result[host_mesh::PeerAnswer, String]) -> Unit {
+    let doc = match r { Ok(a) => a.json(); Err(_) => return }
+    let hosts = match self.hosts { Some(h) => h; None => return }
+    let (rosters, current) = remote_revoke_rosters_json(doc)
+    let _ = hosts.actors.call_raw("#remote", "revoke", [rosters, base_codec::json_bool(current)], None, fn(_ : Result[base_codec::Json, String]) -> Unit { () })
+  }))
+}
+
+fn Remoting::close_session(self : Remoting, session : String) -> Unit {
+  if session == "" { return }
+  match self.hosts {
+    Some(hosts) => {
+      let _ = hosts.actors.call_raw("#remote", "closeSession", [base_codec::json_str(session), base_codec::json_int64(remote_now())], None, fn(_ : Result[base_codec::Json, String]) -> Unit { () })
+    }
+    None => ()
+  }
 }

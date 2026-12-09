@@ -1,0 +1,284 @@
+// Parity tests for `station/test/multi-account.test.ts` on real `host_sessions` production paths:
+// - `apply_session_change` (`configure.pion`) profile subset persistence, repick-within-subset preservation,
+//   single-profile pinning, and null full-pool reset;
+// - `connects_live` (`handle_connect_inbound_in_db`) `connect.bind.profiles` session creation;
+// - `select_profile` + `fallback_profile` (`failover.pion`) non-leaking subset rotation & spent isolation.
+
+import "base_codec"
+import "host_connects"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+fn ma_prof(id : String, rt : String, models : Array[String]) -> station_drivers::Profile {
+  station_drivers::Profile::{
+    ..station_drivers::Profile::default(id, station_drivers::runtime_kind_from_str(rt), "/tmp/" + id),
+    model: if models.length() > 0 { Some(models[0]) } else { None },
+    models: models,
+  }
+}
+
+fn ma_row(db : sql_db::Db, sql : String) -> Map[String, base_codec::Json] {
+  match db.first(sql, []) {
+    Ok(Some(r)) => r
+    _ => panic("missing row for: " + sql)
+  }
+}
+
+test "parity(multi-account): configure persists profile subset, preserves subset on repick, pins single profile, and resets on null" {
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,profile_pinned,profiles,model,workspace,token,created_at,last_active_at,ws) " +
+      "VALUES('s1','ember','s1','claude','cc',0,'[\"cc\",\"cc2\"]','opus','/w','tok1',1,1,'ws1')",
+    ).is_ok(),
+    "seed session s1",
+  )
+
+  let mut cc_spent = false
+  let mut cc2_spent = false
+  let pick = Picker::{
+    run: fn(rt : String, _model : Option[String], named : String) -> Result[station_drivers::Profile, sql_db::SqlError] {
+      if rt != "claude" { return Err(reject("wrong runtime")) }
+      if named == "cc" {
+        if cc_spent { return Err(reject("cc spent")) }
+        return Ok(ma_prof("cc", "claude", ["opus", "sonnet"]))
+      }
+      if named == "cc2" {
+        if cc2_spent { return Err(reject("cc2 spent")) }
+        return Ok(ma_prof("cc2", "claude", ["opus", "sonnet"]))
+      }
+      if named == "cc3" {
+        return Ok(ma_prof("cc3", "claude", ["opus", "sonnet"]))
+      }
+      if !cc_spent { return Ok(ma_prof("cc", "claude", ["opus", "sonnet"])) }
+      if !cc2_spent { return Ok(ma_prof("cc2", "claude", ["opus", "sonnet"])) }
+      Ok(ma_prof("cc3", "claude", ["opus", "sonnet"]))
+    },
+    repick_in: fn(_rt : String, _model : Option[String], _pool : Array[String]) -> Result[station_drivers::Profile, sql_db::SqlError] { Err(reject("fallback")) },
+    runtimes: fn(_model : String) -> Array[String] { ["claude"] },
+  }
+
+  // 1a) Repick ALONE on unpinned multi-account session preserves existing `profiles` subset and repicks within it.
+  cc2_spent = true
+  let _ = db.run("UPDATE sessions SET profile='cc2' WHERE key='s1'", [])
+  let change_repick_only = base_codec::json_obj([("repick", base_codec::json_bool(true))])
+  debug_assert(apply_session_change(db, "s1", change_repick_only, 90L, pick).is_ok(), "repick-only preserves subset")
+  let r0 = ma_row(db, "SELECT profile, profile_pinned, profiles FROM sessions WHERE key='s1'")
+  debug_assert(text_column(r0, "profile") == "cc", "repick-only picked cc within subset, got " + text_column(r0, "profile"))
+  debug_assert(text_column(r0, "profiles") == "[\"cc\",\"cc2\"]", "repick-only preserved profiles: " + text_column(r0, "profiles"))
+  debug_assert(station_store::json_i64(sql_db::row_val(r0, "profile_pinned")) == Some(0L), "repick-only stayed unpinned")
+
+  // 1b) Repick with explicit subset `["cc", "cc2"]` while cc2 is spent moves to cc AND preserves `profiles = ["cc","cc2"]`.
+  let _ = db.run("UPDATE sessions SET profile='cc2' WHERE key='s1'", [])
+  let change_repick = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([base_codec::json_str("cc"), base_codec::json_str("cc2")])),
+    ("repick", base_codec::json_bool(true)),
+  ])
+  debug_assert(apply_session_change(db, "s1", change_repick, 100L, pick).is_ok(), "repick within subset")
+  let r1 = ma_row(db, "SELECT profile, profile_pinned, profiles FROM sessions WHERE key='s1'")
+  debug_assert(text_column(r1, "profile") == "cc", "repicked cc")
+  debug_assert(text_column(r1, "profiles") == "[\"cc\",\"cc2\"]", "subset preserved on repick: " + text_column(r1, "profiles"))
+  debug_assert(station_store::json_i64(sql_db::row_val(r1, "profile_pinned")) == Some(0L), "unpinned")
+
+  // 1c) Explicit single-element `profiles: ["cc3"]` + `repick: true` pins cc3 cleanly (never cc or unpinned).
+  let change_single_repick = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([base_codec::json_str("cc3")])),
+    ("repick", base_codec::json_bool(true)),
+  ])
+  debug_assert(apply_session_change(db, "s1", change_single_repick, 150L, pick).is_ok(), "single-profile + repick")
+  let r1c = ma_row(db, "SELECT profile, profile_pinned, profiles FROM sessions WHERE key='s1'")
+  debug_assert(text_column(r1c, "profile") == "cc3", "single+repick must select cc3, got " + text_column(r1c, "profile"))
+  debug_assert(station_store::json_i64(sql_db::row_val(r1c, "profile_pinned")) == Some(1L), "single+repick must pin (profile_pinned=1)")
+  debug_assert(text_column(r1c, "profiles") == "[\"cc3\"]", "single+repick profiles=[\"cc3\"]: " + text_column(r1c, "profiles"))
+
+  // 2) Unchecking active account (keeping ["cc2", "cc3"] while on cc) moves immediately into ["cc2", "cc3"].
+  cc2_spent = false
+  let change_shift = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([base_codec::json_str("cc2"), base_codec::json_str("cc3")])),
+  ])
+  debug_assert(apply_session_change(db, "s1", change_shift, 200L, pick).is_ok(), "shift subset")
+  let r2 = ma_row(db, "SELECT profile, profile_pinned, profiles FROM sessions WHERE key='s1'")
+  let p2 = text_column(r2, "profile")
+  debug_assert(p2 == "cc2" || p2 == "cc3", "moved into [cc2, cc3], got " + p2)
+  debug_assert(text_column(r2, "profiles") == "[\"cc2\",\"cc3\"]", "profiles updated")
+
+  // 3) Narrowing to one account pins it.
+  let change_pin = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([base_codec::json_str("cc3")])),
+  ])
+  debug_assert(apply_session_change(db, "s1", change_pin, 300L, pick).is_ok(), "pin single profile")
+  let r3 = ma_row(db, "SELECT profile, profile_pinned, profiles FROM sessions WHERE key='s1'")
+  debug_assert(text_column(r3, "profile") == "cc3", "profile cc3")
+  debug_assert(station_store::json_i64(sql_db::row_val(r3, "profile_pinned")) == Some(1L), "profile_pinned == 1")
+  debug_assert(text_column(r3, "profiles") == "[\"cc3\"]", "profiles == [cc3]")
+
+  // 4) Passing profiles: null gives choice back to all eligible accounts (unpinned, profiles NULL).
+  let change_all = base_codec::json_obj([("profiles", base_codec::json_null())])
+  debug_assert(apply_session_change(db, "s1", change_all, 400L, pick).is_ok(), "reset profiles to null")
+  let r4 = ma_row(db, "SELECT profile_pinned, profiles FROM sessions WHERE key='s1'")
+  debug_assert(station_store::json_i64(sql_db::row_val(r4, "profile_pinned")) == Some(0L), "unpinned on null")
+  debug_assert(matches_null(sql_db::row_val(r4, "profiles")), "profiles NULL on full pool")
+
+  store.close()
+}
+
+fn ma_slack_ev(connect_id : String, thread_ts : String, bind_runtime : String) -> host_connects::ConnectInboundEvent {
+  host_connects::ConnectInboundEvent::{
+    connect_id: connect_id,
+    kind: "slack",
+    surface: "slack:T1",
+    workspace: "ws1",
+    channel: "C1",
+    thread_ts: thread_ts,
+    message_ts: thread_ts,
+    author: "U1",
+    text: "<@UBOT> hi",
+    is_mention: true,
+    bind_runtime: bind_runtime,
+    bind_profile: "",
+    attachments: None,
+    ack: None,
+    files_json: "",
+    explicit_runtime: "",
+    explicit_model: "",
+    quoted: "",
+    from_bot: false,
+  }
+}
+
+test "parity(multi-account): handle_connect_inbound local connect.bind.profiles honors normalized runtime and enabled intersection (hub.ts:3044-3057,3076)" {
+  let dir = station_sys::tmpdir() + "/ma-bind-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+
+  // Case 1: bind omits runtime while first station profile `cc` is codex; ev.bind_runtime is normalized "claude".
+  let cfg1 = "{\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"codex\",\"home\":\"homes/cc\"}," +
+  "{\"id\":\"cc2\",\"name\":\"second\",\"runtime\":\"claude\",\"home\":\"homes/cc2\"}," +
+  "{\"id\":\"cc3\",\"name\":\"third\",\"runtime\":\"claude\",\"home\":\"homes/cc3\"}" +
+  "],\"connects\":[{\"id\":\"cl\",\"kind\":\"slack\",\"bind\":{\"profiles\":[\"cc2\",\"cc3\"]}}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg1.to_bytes(), 384), "write cfg1")
+  debug_assert(handle_connect_inbound(None, db, owner, ma_slack_ev("cl", "100.1", "claude")), "case1 accepted")
+  let r1 = ma_row(db, "SELECT runtime, profile, profile_pinned, profiles FROM sessions WHERE key='cl:C1:100.1'")
+  debug_assert(text_column(r1, "runtime") == "claude", "case1 stays on claude, got " + text_column(r1, "runtime"))
+  let p1 = text_column(r1, "profile")
+  debug_assert(p1 == "cc2" || p1 == "cc3", "case1 picked from [cc2, cc3], got " + p1)
+  debug_assert(station_store::json_i64(sql_db::row_val(r1, "profile_pinned")) == Some(0L), "case1 unpinned")
+  debug_assert(text_column(r1, "profiles") == "[\"cc2\",\"cc3\"]", "case1 profiles: " + text_column(r1, "profiles"))
+
+  // Case 2: explicit claude with cc/cc2/cc3 all enabled -> picks from [cc2, cc3], unpinned, never picks cc.
+  let cfg2 = "{\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"second\",\"runtime\":\"claude\",\"home\":\"homes/cc2\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc3\",\"name\":\"third\",\"runtime\":\"claude\",\"home\":\"homes/cc3\",\"models\":[\"opus\"]}" +
+  "],\"connects\":[{\"id\":\"cl\",\"kind\":\"slack\",\"bind\":{\"runtime\":\"claude\",\"profiles\":[\"cc2\",\"cc3\"],\"model\":\"opus\"}}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg2.to_bytes(), 384), "write cfg2")
+  debug_assert(handle_connect_inbound(None, db, owner, ma_slack_ev("cl", "100.2", "claude")), "case2 accepted")
+  let r2 = ma_row(db, "SELECT runtime, profile, profile_pinned, profiles FROM sessions WHERE key='cl:C1:100.2'")
+  debug_assert(text_column(r2, "runtime") == "claude", "case2 runtime claude")
+  let p2 = text_column(r2, "profile")
+  debug_assert(p2 == "cc2" || p2 == "cc3", "case2 picked from [cc2, cc3], got " + p2)
+  debug_assert(station_store::json_i64(sql_db::row_val(r2, "profile_pinned")) == Some(0L), "case2 unpinned")
+  debug_assert(text_column(r2, "profiles") == "[\"cc2\",\"cc3\"]", "case2 profiles: " + text_column(r2, "profiles"))
+
+  // Case 3: cc2 disabled, only cc3 enabled in bound subset -> picks cc3, saves ["cc3"], profile_pinned=1.
+  let cfg3 = "{\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"second\",\"runtime\":\"claude\",\"home\":\"homes/cc2\",\"enabled\":false,\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc3\",\"name\":\"third\",\"runtime\":\"claude\",\"home\":\"homes/cc3\",\"models\":[\"opus\"]}" +
+  "],\"connects\":[{\"id\":\"cl\",\"kind\":\"slack\",\"bind\":{\"runtime\":\"claude\",\"profiles\":[\"cc2\",\"cc3\"],\"model\":\"opus\"}}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg3.to_bytes(), 384), "write cfg3")
+  debug_assert(handle_connect_inbound(None, db, owner, ma_slack_ev("cl", "100.3", "claude")), "case3 accepted")
+  let r3 = ma_row(db, "SELECT runtime, profile, profile_pinned, profiles FROM sessions WHERE key='cl:C1:100.3'")
+  debug_assert(text_column(r3, "runtime") == "claude", "case3 runtime claude")
+  debug_assert(text_column(r3, "profile") == "cc3", "case3 picks only enabled bound cc3, got " + text_column(r3, "profile"))
+  debug_assert(station_store::json_i64(sql_db::row_val(r3, "profile_pinned")) == Some(1L), "case3 pinned when boundFits.length == 1")
+  debug_assert(text_column(r3, "profiles") == "[\"cc3\"]", "case3 profiles narrowed to [cc3]: " + text_column(r3, "profiles"))
+
+  // Case 4: both cc2 and cc3 disabled -> falls back to enabled cc and clears invalid bound profiles (NULL, unpinned).
+  let cfg4 = "{\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"second\",\"runtime\":\"claude\",\"home\":\"homes/cc2\",\"enabled\":false,\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc3\",\"name\":\"third\",\"runtime\":\"claude\",\"home\":\"homes/cc3\",\"enabled\":false,\"models\":[\"opus\"]}" +
+  "],\"connects\":[{\"id\":\"cl\",\"kind\":\"slack\",\"bind\":{\"runtime\":\"claude\",\"profiles\":[\"cc2\",\"cc3\"],\"model\":\"opus\"}}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg4.to_bytes(), 384), "write cfg4")
+  debug_assert(handle_connect_inbound(None, db, owner, ma_slack_ev("cl", "100.4", "claude")), "case4 accepted")
+  let r4 = ma_row(db, "SELECT runtime, profile, profile_pinned, profiles FROM sessions WHERE key='cl:C1:100.4'")
+  debug_assert(text_column(r4, "runtime") == "claude", "case4 runtime claude")
+  debug_assert(text_column(r4, "profile") == "cc", "case4 falls back to enabled cc, got " + text_column(r4, "profile"))
+  debug_assert(station_store::json_i64(sql_db::row_val(r4, "profile_pinned")) == Some(0L), "case4 unpinned")
+  debug_assert(matches_null(sql_db::row_val(r4, "profiles")), "case4 clears invalid bound profiles to NULL")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(local-status): session rename, archive, and manual unarchive all invalidate StatusProcesses for WaitingTracker" {
+  let dir = station_sys::tmpdir() + "/ls-inv-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,title) VALUES('s1','ember','s1','claude','cc','/w','tok1',1,1,'ws1','Old');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1','s1',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1);",
+    ).is_ok(),
+    "seed s1",
+  )
+
+  let sp = StatusProcesses::new()
+  let ev = MemberEvents::{
+    data: dir,
+    db: db,
+    log: host_http::EventLog::new("run-inv"),
+    clients: Map::new(),
+    local_clients: Map::new(),
+    next_local: 1L,
+    last_overview: None,
+    overview_seq: 0L,
+    live_now: Map::new(),
+    handed: Map::new(),
+    listened: 0L,
+    local_listened: false,
+    next_ping: 0L,
+    samples: EventSamples::new(),
+    told_overviews: Map::new(),
+    status_sink: None,
+    status_procs: Some(sp),
+    last_rows_made_with: None,
+    shared: SharedEventsState::new(),
+  }
+  let owner = TurnOwner::{
+    ..wt_test_owner(dir),
+    told: Some(fn(rows : Array[base_codec::Json]) -> Unit { ev.changed(rows) }),
+  }
+
+  // 1) Rename via production `member_session_title` (POST /sessions/s1/title).
+  let title_body = match input_of("{\"title\":\"New Title\"}") { Some(v) => v; None => panic("bad json") }
+  let rename_reply = member_session_title(db, ev, "s1", title_body)
+  debug_assert(rename_reply.status == 200, "rename 200")
+  let (_, d1, _) = sp.drain_waiting_changes()
+  debug_assert(d1.contains("s1"), "rename must invalidate s1 in StatusProcesses")
+
+  // 2) Archive stopped session via production `archive_chat_at`.
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  debug_assert(archive_chat_at(db, jobs, owner, None, "s1", 2000L, home_ws="ws1").is_ok(), "archive_chat_at ok")
+  let (_, d2, _) = sp.drain_waiting_changes()
+  debug_assert(d2.contains("s1"), "archive_chat_at must invalidate s1 in StatusProcesses")
+
+  // 3) Manual unarchive via production `show_again` (`host_upkeep::show_session` + `told_session`).
+  let shown = match host_upkeep::show_session(db, "s1", 3000L) { Ok(v) => v; Err(e) => panic(e.message) }
+  for k in shown.sessions { told_session(owner, k) }
+  let (_, d3, _) = sp.drain_waiting_changes()
+  debug_assert(d3.contains("s1"), "manual unarchive must invalidate s1 in StatusProcesses")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

@@ -1,0 +1,221 @@
+///| Parity tests for station/test/remote-gone-sweep.test.ts.
+/// Exercises `RemoteCtx` `session.close`, `budget_k` failed-removal `<64hex>.gone-<8hex>` tombstone
+/// isolation (zero freed bytes, ignored by `rooms_k`/`budget_k` with no double-suffixing, swept
+/// without harming new live room), and cross-engine `<remote.root>/tombstones/*` draining.
+
+import "base_codec"
+import "effect"
+import "sessions_core"
+
+fn rgs_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("remote-gone-sweep parity failed: " + msg)
+  }
+}
+
+fn rgs_pump_all(
+  host : sessions_core::SessionHost,
+  gen : sessions_core::HubGen,
+  mem : sessions_core::MemHostTransport,
+  fs : MemFs,
+  cur : PumpCursor,
+  rpc_err : (String, Array[base_codec::Json]) -> Result[base_codec::Json, String],
+) -> Unit {
+  let mut rounds = 0
+  while rounds < 500 {
+    rounds = rounds + 1
+    host.tick()
+    let mut progressed = false
+    while cur.shell_cursor < mem.shell_calls.length() {
+      let call = mem.shell_calls[cur.shell_cursor]
+      cur.shell_cursor = cur.shell_cursor + 1
+      let (json, err) = fs.handle_shell(call)
+      host.dispatch_event(
+        host_shim::HostEvent::ShellDone(host_shim::ShellDone::{
+          id: call.id,
+          error: err,
+          json: json,
+          bytes: None,
+        }),
+      )
+      progressed = true
+    }
+    while cur.stdout_cursor < mem.stdout_lines.length() {
+      let line = mem.stdout_lines[cur.stdout_cursor]
+      cur.stdout_cursor = cur.stdout_cursor + 1
+      match sessions_core::parse_json_strict(line) {
+        Ok(msg) => {
+          match sessions_core::jget(msg, "rpc") {
+            Some(base_codec::Json::Num(id_f, _)) => {
+              let f = sessions_core::text_of(msg, "fn")
+              let args = match sessions_core::field_of(msg, "args") {
+                base_codec::Json::Arr(a) => a
+                _ => []
+              }
+              match rpc_err(f, args) {
+                Ok(v) => gen.handle_answer(host, id_f.to_int(), base_codec::json_obj([("value", v)]))
+                Err(emsg) => gen.handle_answer(host, id_f.to_int(), base_codec::json_obj([("error", sessions_core::jstr(emsg))]))
+              }
+              progressed = true
+            }
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if !progressed && host.rt.idle() {
+      break
+    }
+  }
+}
+
+test "remote-gone-sweep parity: failed removal tombstone ignored by budget, swept without harming live room, and tombstones/* drained" {
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let gen = sessions_core::HubGen::new(host, 1)
+  let state = RemoteState::new_with_fmt(test_fmt_num)
+  state.root = "/data/remote"
+  let fs = MemFs::new("/")
+  let cur = PumpCursor::new()
+  let dirsync = make_fake_dirsync(Map::new(), Map::new(), [])
+  let ctx = RemoteCtx::new(host, gen, "/", state, sessions_core::SessionDispatch::stub(), dirsync)
+
+  let now = 1_800_000_000_000.0
+  let old_seen = now - 3.0 * 86_400_000.0
+  let h = ctx.rhash(base_codec::json_arr([sessions_core::jstr("ws"), sessions_core::jstr("peer-a"), sessions_core::jstr("s-tomb")]))
+  let room_dir = "/data/remote/sessions/" + h
+  let tomb_name = h + ".gone-deadbeef"
+  let tomb_dir = "/data/remote/sessions/" + tomb_name
+  fs.add_file(room_dir + "/session.json", "{\"workspace\":\"ws\",\"station\":\"peer-a\",\"session\":\"s-tomb\",\"seen\":" + old_seen.to_int64().to_string() + "}")
+  fs.add_file(room_dir + "/work/big.bin", "payload")
+
+  let fail_next = [true]
+  let removed_paths : Array[String] = []
+  let rpc = fn(f : String, args : Array[base_codec::Json]) -> Result[base_codec::Json, String] {
+    if f == "node.diskLow" {
+      Ok(sessions_core::jbool(false))
+    } else if f == "store.jobsRunning" || f == "store.jobsUp" {
+      Ok(base_codec::json_arr([]))
+    } else if f == "node.roomInfo" {
+      let p = sessions_core::str_of(Some(args[0])).unwrap_or("")
+      if fs.files.contains(p + "/session.json") {
+        let is_live = p == room_dir && fs.files.contains(room_dir + "/work/live.txt")
+        let seen_at = if is_live { now } else { old_seen }
+        Ok(base_codec::json_obj([("bytes", sessions_core::jnum(2.0 * 1024.0 * 1024.0)), ("seenAt", sessions_core::jnum(seen_at))]))
+      } else {
+        Ok(base_codec::json_obj([("bytes", sessions_core::jnum(0.0))]))
+      }
+    } else if f == "node.closeRoom" {
+      let rdir = sessions_core::str_of(Some(args[0])).unwrap_or("")
+      let gone = rdir + ".gone-deadbeef"
+      let meta = fs.files.get(rdir + "/session.json").unwrap_or("{\"workspace\":\"ws\",\"station\":\"peer-a\",\"session\":\"s-tomb\"}")
+      fs.remove_path(rdir, true)
+      fs.add_file(gone + "/session.json", meta)
+      Ok(base_codec::json_obj([("room", sessions_core::jstr(gone))]))
+    } else if f == "node.removeTask" {
+      let p = sessions_core::str_of(Some(args[0])).unwrap_or("")
+      if fail_next[0] {
+        fail_next[0] = false
+        Err("EACCES: injected removal failure")
+      } else {
+        removed_paths.push(p)
+        fs.remove_path(p, true)
+        Ok(base_codec::json_null())
+      }
+    } else if f == "node.seenAt" {
+      let p = sessions_core::str_of(Some(args[0])).unwrap_or("")
+      if p == room_dir && fs.files.contains(room_dir + "/work/live.txt") {
+        Ok(sessions_core::jnum(now))
+      } else {
+        Ok(sessions_core::jnum(old_seen))
+      }
+    } else {
+      Ok(base_codec::json_null())
+    }
+  }
+
+  // 1. budget_k with injected removeTask failure: freed == 0, tombstone remains
+  let freed1 = [-1.0]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.budget_k(now, 1024.0, fn(ex : effect::Exit[Double]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(v) => freed1[0] = v
+        effect::Exit::Failed(e) => panic("budget1 failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("budget1 interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  rgs_pump_all(host, gen, mem, fs, cur, rpc)
+  rgs_must(freed1[0] == 0.0, "failed removal must not count as freed bytes, got " + freed1[0].to_string())
+  rgs_must(fs.files.contains(tomb_dir + "/session.json"), "tombstone still contains session.json")
+  rgs_must(is_gone_room(tomb_name), "is_gone_room recognizes <64hex>.gone-<8hex>")
+
+  // 2. Re-create fresh live room for the same session; budget_k ignores tombstone (no double-suffix!)
+  fs.add_file(room_dir + "/session.json", "{\"workspace\":\"ws\",\"station\":\"peer-a\",\"session\":\"s-tomb\",\"seen\":" + now.to_int64().to_string() + "}")
+  fs.add_file(room_dir + "/work/live.txt", "alive\n")
+  let freed2 = [-1.0]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.budget_k(now, 1024.0, fn(ex : effect::Exit[Double]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(v) => freed2[0] = v
+        effect::Exit::Failed(e) => panic("budget2 failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("budget2 interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  rgs_pump_all(host, gen, mem, fs, cur, rpc)
+  rgs_must(freed2[0] == 0.0, "recent live room stays and tombstone is not re-closed by budget")
+  let sess_children = fs.children_of("/data/remote/sessions")
+  for i in 0..<sess_children.length() {
+    rgs_must(!sess_children[i].contains(".gone-deadbeef.gone-"), "must not double-suffix tombstones: " + sess_children[i])
+  }
+
+  // 3. Cross-engine handover: seed <remote.root>/tombstones/.gone-monoid-1700000000000-1
+  let ce_tomb = "/data/remote/tombstones/.gone-monoid-1700000000000-1"
+  fs.add_file(ce_tomb + "/pkg/ro/artifact.txt", "leftover\n")
+
+  // 4. sweep_k cleans both the session tombstone and remote/tombstones/* while leaving live room untouched
+  let swept = [false]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.sweep_k(now, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => swept[0] = true
+        effect::Exit::Failed(e) => panic("sweep_k failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("sweep_k interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  rgs_pump_all(host, gen, mem, fs, cur, rpc)
+  rgs_must(swept[0], "sweep_k completed")
+  rgs_must(!fs.files.contains(tomb_dir + "/session.json"), "session tombstone removed by sweep_k")
+  rgs_must(!fs.files.contains(ce_tomb + "/pkg/ro/artifact.txt"), "cross-engine remote/tombstones/* drained by sweep_k")
+  rgs_must(fs.files.contains(room_dir + "/work/live.txt"), "live room untouched by tombstone sweep")
+
+  // 5. session.close RPC removes the live room cleanly
+  let closed = [false]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.remote_called_k(
+      "handle",
+      [
+        sessions_core::jstr("ws"),
+        sessions_core::jstr("peer-a"),
+        base_codec::json_obj([("method", sessions_core::jstr("session.close")), ("session", sessions_core::jstr("s-tomb"))]),
+      ],
+      fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(v) => closed[0] = sessions_core::truthy(sessions_core::field_of(v, "closed"))
+          effect::Exit::Failed(e) => panic("session.close failed: " + sessions_core::error_message(e))
+          effect::Exit::Interrupted => panic("session.close interrupted")
+        }
+        fk(effect::Exit::Succeeded(()))
+      },
+    )
+  })
+  rgs_pump_all(host, gen, mem, fs, cur, rpc)
+  rgs_must(closed[0], "session.close returned {closed: true}")
+  rgs_must(!fs.files.contains(room_dir + "/work/live.txt"), "session.close removed live room")
+}

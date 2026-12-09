@@ -1,0 +1,633 @@
+// Live multi-thread Scope + ReadIndexBuilder::start_with_gate parity suites for:
+// 1. legacy-store-live-retry:
+//    - legacy-closed-index-store (concurrent chatMarks cancel + mid-flight SQLITE_BUSY retry)
+//    - legacy-people-since-store (concurrent chatMarks cancel + mid-flight SQLITE_BUSY retry)
+//    - legacy-decision-time-store (startup_preenqueue_keys auto-registration without manual step + fallback read)
+//    - legacy-edits-store & legacy-said-store (mid-flight SQLITE_BUSY retry while wait_key completes)
+// 2. messages-page-legacy-live:
+//    - messages-page-legacy-edits (concurrent latestMessages handover/cancel + empty bypass)
+//    - messages-page-legacy-letters (concurrent latestMessages handover/cancel + empty bypass)
+//    - messages-page-legacy-said & messages-page-unprepared-said (concurrent latestMessages handover/cancel)
+// 3. notice-bounded-live:
+//    - notice-last-bounded (multi-chat batch turnNotices preserving edited text + single-caller cancel)
+//    - notice-legacy-edits-bounded (concurrent turnNotices sharing legacy-edits prep + single-caller cancel)
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "host_shim"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn lpn_live_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("lpn_live_exec: " + e.message + " sql=" + sql)
+  }
+}
+
+fn lpn_live_i64(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") {
+      Num(v, _) => v.to_int64()
+      _ => -1L
+    }
+    _ => -1L
+  }
+}
+
+fn lpn_live_scope_json() -> base_codec::Json {
+  base_codec::json_obj([
+    ("workspace", base_codec::json_str("w1")),
+    ("home", base_codec::json_bool(true)),
+  ])
+}
+
+fn lpn_live_viewer_json() -> base_codec::Json {
+  base_codec::json_obj([
+    ("sub", base_codec::json_str("u")),
+    ("email", base_codec::json_str("p@example.com")),
+    ("name", base_codec::json_str("P")),
+    ("role", base_codec::json_str("member")),
+    ("workspace", base_codec::json_str("w1")),
+    ("home", base_codec::json_bool(true)),
+    ("device", base_codec::json_str("d")),
+  ])
+}
+
+fn lpn_live_mark_scope_json() -> base_codec::Json {
+  base_codec::json_obj([
+    ("sessions", base_codec::json_arr([base_codec::json_str("s1")])),
+    ("threads", base_codec::json_arr([sql_db::int64_to_json(1L)])),
+  ])
+}
+
+fn lpn_wait_busy_retry(w : World, b : host_sessions::ReadIndexBuilder, before : Int) -> Int {
+  let mut waited = 0
+  while waited < 3000 {
+    let delta = b.busy_retries() - before
+    if delta >= 1 {
+      return delta
+    }
+    sleep_ms(w, 5)
+    waited = waited + 5
+  }
+  b.busy_retries() - before
+}
+
+// 1. legacy-store-live-retry
+fn suite_legacy_store_live_retry(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    if !host_shim::shell_active() {
+      let _ = host_shim::start(station_sys::tmpdir(), false)
+    }
+    // (a) legacy-closed-index-store: concurrent chatMarks cancel + mid-flight SQLITE_BUSY contention
+    {
+      let (dir, path, db) = wave3_fresh_db("live-closed")
+      lpn_live_exec(
+        db,
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,created_by) VALUES('s1','ember','s1','claude','cc','/w','s1',1,100,'w1','p@example.com');" +
+        "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at,created_by) VALUES(1,'chat','CHAT','t1','s1',1,'p@example.com');" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1);" +
+        "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('turn1','s1','input',1,200,'completed','all_done');" +
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(1,1,'message','agent','a','choose',1,'{\"type\":\"text\"}');" +
+        "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,1,'p@example.com',100);",
+      )
+      let _ = db.exec("BEGIN")
+      for n in 2..<201 {
+        let _ = db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,?1,'p@example.com',?2)", [base_codec::json_int(n), base_codec::json_int(n % 3)])
+      }
+      let _ = db.exec("COMMIT")
+      let _ = host_sessions::read_indexes(db)
+      lpn_live_exec(db, "DROP INDEX IF EXISTS closed_cards_thread_at;")
+
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let c_ab = host_runtime::CancelToken::new()
+      let c_kp = host_runtime::CancelToken::new()
+      let ch_ab : Channel[host_http::Reply] = Channel::new(1)
+      let ch_kp : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "chatMarks", [("viewer", lpn_live_viewer_json()), ("scope", lpn_live_mark_scope_json())], 500L, c_ab, bring_cancel=Some(c_ab))
+        rdb.close()
+        let _ = ch_ab.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "chatMarks", [("viewer", lpn_live_viewer_json()), ("scope", lpn_live_mark_scope_json())], 500L, c_kp, bring_cancel=Some(c_kp))
+        rdb.close()
+        let _ = ch_kp.send(rep)
+      })
+      host_runtime::cancel(c_ab)
+      let ab = match ch_ab.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("closed ab timeout") }
+      rig_assert(ab.status == 503 && ab.body.contains("read cancelled"), "closed cancelled: " + ab.body)
+
+      // Hold a real write lock until ReadIndexBuilder deterministically hits SQLITE_BUSY on cc:1.
+      let locker = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("locker: " + e.message) }
+      let before_cc = b.busy_retries()
+      lpn_live_exec(locker, "BEGIN IMMEDIATE;")
+      b.release_handover()
+      let busy_cc = lpn_wait_busy_retry(w, b, before_cc)
+      lpn_live_exec(locker, "COMMIT;")
+      locker.close()
+      rig_assert(busy_cc >= 1, "closed must observe SQLITE_BUSY retry >= 1, got " + busy_cc.to_string())
+
+      let kp = match ch_kp.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("closed kp timeout") }
+      rig_assert(kp.status == 200, "closed kept status=" + kp.status.to_string() + " body=" + kp.body)
+      rig_assert(lpn_live_i64(db, "SELECT complete AS n FROM legacy_closed_scopes WHERE thread=1") == 1L, "closed complete=1")
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (b) legacy-people-since-store: concurrent chatMarks cancel + mid-flight SQLITE_BUSY contention
+    {
+      let (dir, path, db) = wave3_fresh_db("live-people")
+      lpn_live_exec(
+        db,
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,created_by) VALUES('s1','ember','s1','claude','cc','/w','s1',1,100,'w1','p@example.com');" +
+        "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at,created_by) VALUES(1,'chat','CHAT','t1','s1',1,'p@example.com');" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1);" +
+        "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('turn1','s1','input',1,200,'completed','all_done');" +
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(1,1,'message','agent','a','choose',1,'{\"type\":\"text\"}');" +
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,2,'message','person','p@example.com','answer',100);",
+      )
+      let _ = db.exec("BEGIN")
+      for n in 3..<201 {
+        let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','person','p@example.com','old',?2)", [base_codec::json_int(n), base_codec::json_int(n % 3)])
+      }
+      let _ = db.exec("COMMIT")
+      let _ = host_sessions::read_indexes(db)
+      lpn_live_exec(db, "DROP INDEX IF EXISTS entries_people_since;")
+
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let c_ab = host_runtime::CancelToken::new()
+      let c_kp = host_runtime::CancelToken::new()
+      let ch_ab : Channel[host_http::Reply] = Channel::new(1)
+      let ch_kp : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "chatMarks", [("viewer", lpn_live_viewer_json()), ("scope", lpn_live_mark_scope_json())], 500L, c_ab, bring_cancel=Some(c_ab))
+        rdb.close()
+        let _ = ch_ab.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "chatMarks", [("viewer", lpn_live_viewer_json()), ("scope", lpn_live_mark_scope_json())], 500L, c_kp, bring_cancel=Some(c_kp))
+        rdb.close()
+        let _ = ch_kp.send(rep)
+      })
+      host_runtime::cancel(c_ab)
+      let ab = match ch_ab.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("people ab timeout") }
+      rig_assert(ab.status == 503 && ab.body.contains("read cancelled"), "people cancelled: " + ab.body)
+
+      let locker = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("locker: " + e.message) }
+      let before_ps = b.busy_retries()
+      lpn_live_exec(locker, "BEGIN IMMEDIATE;")
+      b.release_handover()
+      let busy_ps = lpn_wait_busy_retry(w, b, before_ps)
+      lpn_live_exec(locker, "COMMIT;")
+      locker.close()
+      rig_assert(busy_ps >= 1, "people must observe SQLITE_BUSY retry >= 1, got " + busy_ps.to_string())
+
+      let kp = match ch_kp.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("people kp timeout") }
+      rig_assert(kp.status == 200, "people kept status=" + kp.status.to_string() + " body=" + kp.body)
+      rig_assert(lpn_live_i64(db, "SELECT complete AS n FROM legacy_people_time_scopes WHERE thread=1") == 1L, "people complete=1")
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (c) legacy-decision-time-store: production startup_preenqueue_keys auto-registration without wait_key
+    {
+      let (dir, path, db) = wave3_fresh_db("live-dt-auto")
+      lpn_live_exec(db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','s1',1,1,'w1');")
+      let _ = db.exec("BEGIN")
+      for i in 1..<90 {
+        let _ = db.run("INSERT INTO decision_checks(id,session,created_at,result) VALUES(?1,'s1',?2,'{\"selected\":\"fast\"}')", [base_codec::json_int(i), base_codec::json_int(1000 + i)])
+      }
+      let _ = db.exec("COMMIT")
+      lpn_live_exec(
+        db,
+        "DROP INDEX IF EXISTS decision_checks_lately;" +
+        "CREATE TABLE legacy_decision_time_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,cursor INTEGER,end_id INTEGER,complete INTEGER NOT NULL) WITHOUT ROWID;" +
+        "CREATE TABLE legacy_decision_time(id INTEGER PRIMARY KEY,created_at INTEGER NOT NULL,session TEXT NOT NULL);" +
+        "CREATE INDEX legacy_decision_time_by_at ON legacy_decision_time(created_at,session);" +
+        "CREATE INDEX legacy_decision_time_at ON legacy_decision_time(created_at,session,id);" +
+        "INSERT INTO legacy_decision_time_meta VALUES(1,1,NULL,89,0);",
+      )
+      rig_assert(lpn_live_i64(db, "SELECT complete AS n FROM legacy_decision_time_meta WHERE id=1") == 0L, "dt complete=0 before handover")
+
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      rig_assert(lpn_live_i64(db, "SELECT complete AS n FROM legacy_decision_time_meta WHERE id=1") == 0L, "dt stays 0 while gated")
+      b.release_handover()
+      // Poll SQLite directly (do NOT call wait_key, which would enqueue KEY_DECISION_TIME itself).
+      let mut dt_waited = 0
+      while dt_waited < 3000 && lpn_live_i64(db, "SELECT complete AS n FROM legacy_decision_time_meta WHERE id=1") != 1L {
+        sleep_ms(w, 10)
+        dt_waited = dt_waited + 10
+      }
+      rig_assert(lpn_live_i64(db, "SELECT complete AS n FROM legacy_decision_time_meta WHERE id=1") == 1L, "startup preenqueue must complete legacy_decision_time without wait_key")
+      rig_assert(lpn_live_i64(db, "SELECT COUNT(*) AS n FROM legacy_decision_time") == 89L, "all 89 rows indexed")
+      // Verify non-null policy_checks_json_str result using the prepared legacy_decision_time index.
+      let pc_args = base_codec::json_obj([
+        ("viewer", lpn_live_viewer_json()),
+        ("since", sql_db::int64_to_json(1050L)),
+      ])
+      let pc = match readops_core::policy_checks_json_str(db, pc_args) {
+        Ok(j) => j
+        Err(e) => panic("policy_checks_json_str: " + readops_core::read_error_message(e))
+      }
+      rig_assert(pc != "null" && pc.contains("\"checked\":"), "policy_checks_json_str non-null: " + pc)
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (d) legacy-edits-store: deterministic SQLITE_BUSY retry >= 1 while wait_key completes
+    {
+      let (dir, path, db) = wave3_fresh_db("live-edits-busy")
+      lpn_live_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1);")
+      let _ = db.exec("BEGIN")
+      let _ = db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','orig',1)", [])
+      for n in 2..<160 {
+        let _ = db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','a','e',?1)", [base_codec::json_int(n), base_codec::json_int(n + 1000)])
+      }
+      let _ = db.exec("COMMIT")
+      // Drain startup pre-enqueue keys first so `\0legacy_edits` is the sole pending key under the write lock.
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, true)
+      let c_drain = host_runtime::CancelToken::new()
+      rig_assert(b.wait_key("\u{0}legacy_edits", c_drain).is_ok(), "drain prior startup keys before legacy_edits BUSY")
+
+      lpn_live_exec(db, "DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;")
+      rig_assert(station_store::install_legacy_edits(db, prefer_native=false).is_ok(), "install_legacy_edits")
+
+      let locker = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("locker: " + e.message) }
+      let before_ed = b.busy_retries()
+      lpn_live_exec(locker, "BEGIN IMMEDIATE;")
+      let c_ed = host_runtime::CancelToken::new()
+      let ch_ed = match b.try_register_waiter("\u{0}legacy_edits", c_ed) {
+        Some(ch) => ch
+        None => panic("register legacy_edits waiter")
+      }
+      let busy_ed = lpn_wait_busy_retry(w, b, before_ed)
+      lpn_live_exec(locker, "COMMIT;")
+      locker.close()
+      rig_assert(busy_ed >= 1, "legacy_edits must observe SQLITE_BUSY retry >= 1, got " + busy_ed.to_string())
+
+      let ed_res = match ch_ed.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("legacy_edits wait timeout") }
+      rig_assert(ed_res.is_ok(), "legacy_edits completes after BUSY contention")
+      rig_assert(lpn_live_i64(db, "SELECT scanned AS n FROM legacy_edit_meta WHERE id=1") == 1L, "legacy_edit_meta scanned=1")
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (e) legacy-said-store: deterministic SQLITE_BUSY retry >= 1 while wait_key completes
+    {
+      let (dir, path, db) = wave3_fresh_db("live-said-busy")
+      lpn_live_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1);")
+      let _ = db.exec("BEGIN")
+      for n in 1..<160 {
+        let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','person','p','m',?1)", [base_codec::json_int(n)])
+      }
+      let _ = db.exec("COMMIT")
+      // Drain startup pre-enqueue keys first so `\0legacy_said` is the sole pending key under the write lock.
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, true)
+      let c_drain = host_runtime::CancelToken::new()
+      rig_assert(b.wait_key("\u{0}legacy_said", c_drain).is_ok(), "drain prior startup keys before legacy_said BUSY")
+
+      lpn_live_exec(db, "DROP INDEX IF EXISTS entries_said;")
+      db.close()
+      let st = match station_store::Store::open(path) { Ok(st) => st; Err(e) => panic("reopen said: " + e.message) }
+      let db = st.db
+
+      let locker = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("locker: " + e.message) }
+      let before_sd = b.busy_retries()
+      lpn_live_exec(locker, "BEGIN IMMEDIATE;")
+      let c_sd = host_runtime::CancelToken::new()
+      let ch_sd = match b.try_register_waiter("\u{0}legacy_said", c_sd) {
+        Some(ch) => ch
+        None => panic("register legacy_said waiter")
+      }
+      let busy_sd = lpn_wait_busy_retry(w, b, before_sd)
+      lpn_live_exec(locker, "COMMIT;")
+      locker.close()
+      rig_assert(busy_sd >= 1, "legacy_said must observe SQLITE_BUSY retry >= 1, got " + busy_sd.to_string())
+
+      let sd_res = match ch_sd.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("legacy_said wait timeout") }
+      rig_assert(sd_res.is_ok(), "legacy_said completes after BUSY contention")
+      let said_sc = lpn_live_i64(db, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1")
+      let has_v = match db.has_schema("view", "legacy_said") { Ok(v) => v; Err(_) => false }
+      rig_assert(said_sc == 1L, "legacy_said_meta scanned=" + said_sc.to_string() + " has_view=" + has_v.to_string())
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+  })
+}
+
+// 2. messages-page-legacy-live
+fn suite_messages_page_legacy_live(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // (a) messages-page-legacy-edits: concurrent latestMessages handover/cancel + empty bypass
+    {
+      let (dir, path, db) = wave3_fresh_db("live-mp-edits")
+      lpn_live_exec(
+        db,
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1),(2,'ember','CHAT','empty',1);" +
+        "DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;" +
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES" +
+        "(1,1,'message',NULL,'agent','a','first',1),(1,2,'message',NULL,'agent','a','second',2),(1,3,'edit',1,'agent','a','first edited',3);",
+      )
+      let _ = db.exec("BEGIN")
+      for n in 4..<160 {
+        let _ = db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','a','other',?1)", [base_codec::json_int(n), base_codec::json_int(n + 1000)])
+      }
+      let _ = db.exec("COMMIT")
+      lpn_live_exec(db, "DROP VIEW IF EXISTS merged;")
+      rig_assert(station_store::install_legacy_edits(db, prefer_native=false).is_ok(), "install_legacy_edits")
+      rig_assert(station_store::init_schema(db, 1).is_ok(), "rebuild legacy merged view")
+
+      host_sessions::set_legacy_edits_handover_ready(false)
+      let parent = host_runtime::CancelToken::new()
+      let coord = host_sessions::LegacyEditsCoordinator::start(s, path, parent, false)
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let c_ab = host_runtime::CancelToken::new()
+      let c_kp = host_runtime::CancelToken::new()
+      let ch_ab : Channel[host_http::Reply] = Channel::new(1)
+      let ch_kp : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(2))], 500L, c_ab, bring_cancel=Some(c_ab))
+        rdb.close()
+        let _ = ch_ab.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(2))], 500L, c_kp, bring_cancel=Some(c_kp))
+        rdb.close()
+        let _ = ch_kp.send(rep)
+      })
+      // Empty thread answers [] immediately while handover is closed.
+      let empty = host_sessions::answer_read_at_with_cancel(db, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(2)), ("limit", base_codec::json_int(2))], 500L, host_runtime::CancelToken::new())
+      rig_assert(empty.status == 200 && empty.body == "[]", "empty thread returns []: " + empty.body)
+
+      host_runtime::cancel(c_ab)
+      let ab = match ch_ab.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("mp-edits ab timeout") }
+      rig_assert(ab.status == 503 && ab.body.contains("read cancelled"), "mp-edits cancelled: " + ab.body)
+
+      host_sessions::set_legacy_edits_handover_ready(true)
+      b.release_handover()
+      let kp = match ch_kp.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("mp-edits kp timeout") }
+      rig_assert(kp.status == 200 && kp.body.contains("first edited") && kp.body.contains("second"), "mp-edits kept: " + kp.body)
+      b.stop()
+      coord.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (b) messages-page-legacy-letters: concurrent latestMessages handover/cancel + empty bypass
+    {
+      let (dir, path, db) = wave3_fresh_db("live-mp-letters")
+      lpn_live_exec(
+        db,
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1),(2,'ember','CHAT','empty',1);" +
+        "INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES(1,1,'message',NULL,'agent','worker','kept',1);",
+      )
+      let _ = db.exec("BEGIN")
+      for n in 2..<160 {
+        let _ = db.run("INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES(1,?1,'edit','old-letter','agent','worker','other',?1)", [base_codec::json_int(n)])
+      }
+      let _ = db.exec("COMMIT")
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let c_ab = host_runtime::CancelToken::new()
+      let c_kp = host_runtime::CancelToken::new()
+      let ch_ab : Channel[host_http::Reply] = Channel::new(1)
+      let ch_kp : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(1))], 500L, c_ab, bring_cancel=Some(c_ab))
+        rdb.close()
+        let _ = ch_ab.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(1))], 500L, c_kp, bring_cancel=Some(c_kp))
+        rdb.close()
+        let _ = ch_kp.send(rep)
+      })
+      let empty = host_sessions::answer_read_at_with_cancel(db, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(2)), ("limit", base_codec::json_int(1))], 500L, host_runtime::CancelToken::new())
+      rig_assert(empty.status == 200 && empty.body == "[]", "letters empty thread: " + empty.body)
+
+      host_runtime::cancel(c_ab)
+      let ab = match ch_ab.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("mp-letters ab timeout") }
+      rig_assert(ab.status == 503 && ab.body.contains("read cancelled"), "mp-letters cancelled: " + ab.body)
+
+      b.release_handover()
+      let kp = match ch_kp.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("mp-letters kp timeout") }
+      rig_assert(kp.status == 200 && kp.body.contains("kept"), "mp-letters kept: " + kp.body)
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (c) messages-page-legacy-said & unprepared-said: concurrent latestMessages handover/cancel
+    {
+      let (dir, path, db) = wave3_fresh_db("live-mp-said")
+      lpn_live_exec(
+        db,
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1);" +
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','p','kept',1);",
+      )
+      let _ = db.exec("BEGIN")
+      for n in 2..<160 {
+        let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'edit','agent','a','other',?1)", [base_codec::json_int(n)])
+      }
+      let _ = db.exec("COMMIT")
+      lpn_live_exec(db, "DROP INDEX IF EXISTS entries_said;")
+      db.close()
+      let st = match station_store::Store::open(path) { Ok(st) => st; Err(e) => panic("reopen mp-said: " + e.message) }
+      let db = st.db
+
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let c_ab = host_runtime::CancelToken::new()
+      let c_kp = host_runtime::CancelToken::new()
+      let ch_ab : Channel[host_http::Reply] = Channel::new(1)
+      let ch_kp : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(1))], 500L, c_ab, bring_cancel=Some(c_ab))
+        rdb.close()
+        let _ = ch_ab.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(1))], 500L, c_kp, bring_cancel=Some(c_kp))
+        rdb.close()
+        let _ = ch_kp.send(rep)
+      })
+      host_runtime::cancel(c_ab)
+      let ab = match ch_ab.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("mp-said ab timeout") }
+      rig_assert(ab.status == 503 && ab.body.contains("read cancelled"), "mp-said cancelled: " + ab.body)
+
+      b.release_handover()
+      let kp = match ch_kp.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("mp-said kp timeout") }
+      rig_assert(kp.status == 200 && kp.body.contains("kept"), "mp-said kept: " + kp.body)
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+  })
+}
+
+// 3. notice-bounded-live
+fn suite_notice_bounded_live(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    if !host_shim::shell_active() {
+      let _ = host_shim::start(station_sys::tmpdir(), false)
+    }
+    // (a) notice-last-bounded: multi-chat batch turnNotices preserving edited text + single-caller cancel
+    {
+      let (dir, path, db) = wave3_fresh_db("live-notice-last")
+      lpn_live_exec(
+        db,
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,created_by) VALUES('s1','ember','s1','claude','cc','/w','s1',1,100,'w1','p@example.com');" +
+        "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at,created_by) VALUES(1,'chat','CHAT','t1','s1',1,'p@example.com'),(2,'chat','CHAT','t2','s1',1,'p@example.com');" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1),(2,'s1','ember',2);" +
+        "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('turn1','s1','input',1,200,'completed','all_done');" +
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES" +
+        "(1,1,'message','agent','s1','orig-1',1),(2,1,'message','agent','s1','orig-2',1);" +
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES" +
+        "(1,2,'edit',1,'agent','s1','edited-1',2),(2,2,'edit',1,'agent','s1','edited-2',2);",
+      )
+      let _ = db.exec("BEGIN")
+      for n in 3..<155 {
+        let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,?1,'edit','agent','s1',?1)", [base_codec::json_int(n)])
+        let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(2,?1,'edit','agent','s1',?1)", [base_codec::json_int(n)])
+      }
+      let _ = db.exec("COMMIT")
+      lpn_live_exec(db, "DROP INDEX IF EXISTS entries_letters;")
+
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let c_ab = host_runtime::CancelToken::new()
+      let c_kp = host_runtime::CancelToken::new()
+      let ch_ab : Channel[host_http::Reply] = Channel::new(1)
+      let ch_kp : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "turnNotices", [("key", base_codec::json_str("s1")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))], 500L, c_ab, bring_cancel=Some(c_ab))
+        rdb.close()
+        let _ = ch_ab.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "turnNotices", [("key", base_codec::json_str("s1")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))], 500L, c_kp, bring_cancel=Some(c_kp))
+        rdb.close()
+        let _ = ch_kp.send(rep)
+      })
+      host_runtime::cancel(c_ab)
+      let ab = match ch_ab.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("notice-last ab timeout") }
+      rig_assert(ab.status == 503 && ab.body.contains("read cancelled"), "notice-last cancelled: " + ab.body)
+
+      b.release_handover()
+      let kp = match ch_kp.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("notice-last kp timeout") }
+      rig_assert(kp.status == 200 && kp.body.contains("edited-1") && kp.body.contains("edited-2"), "notice-last kept both edited texts: " + kp.body)
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (b) notice-legacy-edits-bounded: two concurrent turnNotices sharing one legacy-edits prep + single-caller cancel
+    {
+      let (dir, path, db) = wave3_fresh_db("live-notice-edits")
+      lpn_live_exec(
+        db,
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,created_by) VALUES('s1','ember','s1','claude','cc','/w','s1',1,100,'w1','p@example.com');" +
+        "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at,created_by) VALUES(1,'chat','CHAT','t1','s1',1,'p@example.com');" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1);" +
+        "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('turn1','s1','input',1,200,'completed','all_done');" +
+        "DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;" +
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','s1','orig',1);" +
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,2,'edit',1,'agent','s1','edited-notice',2);",
+      )
+      let _ = db.exec("BEGIN")
+      for n in 3..<155 {
+        let _ = db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','s1','other',?1)", [base_codec::json_int(n), base_codec::json_int(n + 1000)])
+      }
+      let _ = db.exec("COMMIT")
+      lpn_live_exec(db, "DROP VIEW IF EXISTS merged;")
+      rig_assert(station_store::install_legacy_edits(db, prefer_native=false).is_ok(), "install_legacy_edits")
+      rig_assert(station_store::init_schema(db, 1).is_ok(), "rebuild legacy merged view")
+
+      host_sessions::set_legacy_edits_handover_ready(false)
+      let parent = host_runtime::CancelToken::new()
+      let coord = host_sessions::LegacyEditsCoordinator::start(s, path, parent, false)
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let c_ab = host_runtime::CancelToken::new()
+      let c_kp = host_runtime::CancelToken::new()
+      let ch_ab : Channel[host_http::Reply] = Channel::new(1)
+      let ch_kp : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "turnNotices", [("key", base_codec::json_str("s1")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))], 500L, c_ab, bring_cancel=Some(c_ab))
+        rdb.close()
+        let _ = ch_ab.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let rep = host_sessions::answer_read_at_with_cancel(rdb, dir, Map::new(), "en", "turnNotices", [("key", base_codec::json_str("s1")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))], 500L, c_kp, bring_cancel=Some(c_kp))
+        rdb.close()
+        let _ = ch_kp.send(rep)
+      })
+      host_runtime::cancel(c_ab)
+      let ab = match ch_ab.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("notice-edits ab timeout") }
+      rig_assert(ab.status == 503 && ab.body.contains("read cancelled"), "notice-edits cancelled: " + ab.body)
+
+      host_sessions::set_legacy_edits_handover_ready(true)
+      b.release_handover()
+      let kp = match ch_kp.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("notice-edits kp timeout") }
+      rig_assert(kp.status == 200 && kp.body.contains("edited-notice"), "notice-edits kept: " + kp.body)
+      b.stop()
+      coord.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (c) refusal-routes-chats: live production HTTP member routes return exact 404 + station.refused.chat.gone
+    {
+      let rig = HubTestRig::start(w, s)
+      let check_gone = fn(label : String, res : (Int, String)) -> Unit {
+        let (st, body) = res
+        rig_assert(st == 404, label + ": expected 404, got " + st.to_string() + " body=" + body)
+        let parsed = match base_codec::json_parse(body) { Ok(v) => v; Err(e) => panic(label + " invalid JSON: " + e) }
+        let err_str = match base_codec::json_get(parsed, "error") { Some(Str(v)) => v; _ => "" }
+        let code_key = match base_codec::json_get(parsed, "errorCode") {
+          Some(code_obj) => match base_codec::json_get(code_obj, "key") { Some(Str(k)) => k; _ => "" }
+          None => ""
+        }
+        rig_assert(err_str != "", label + ": missing error string in " + body)
+        rig_assert(code_key == "station.refused.chat.gone", label + ": expected station.refused.chat.gone, got " + body)
+      }
+      check_gone("DELETE /sessions/nope/archive", rig.member_delete("/sessions/nope/archive"))
+      check_gone("POST /sessions/nope/archive", rig.member_post("/sessions/nope/archive", "{}"))
+      check_gone("POST /sessions/nope/title", rig.member_post("/sessions/nope/title", "{\"title\":\"t\"}"))
+      check_gone("POST /threads/999/archive", rig.member_post("/threads/999/archive", "{}"))
+      check_gone("GET /threads/x/entries", rig.member_req("GET", "/threads/x/entries", ""))
+      check_gone("GET /threads/999/entries", rig.member_req("GET", "/threads/999/entries", ""))
+      rig.close()
+    }
+  })
+}

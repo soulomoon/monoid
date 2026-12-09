@@ -1,3 +1,8 @@
+import "base_codec"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+
 test "a generated title is one line of at most 30 characters, its quotes and closing full stops gone (titles.ts cleanTitle)" {
   debug_assert(clean_title(unquoted("\"Cats  and\tdogs.\"")) == "Cats and dogs", "spaces collapsed, quotes and stop gone")
   debug_assert(clean_title(unquoted("「猫和狗。」")) == "猫和狗", "CJK quotes and full stop")
@@ -12,4 +17,434 @@ test "a selection's intent read as Node reads it (selection-intent.ts parseInten
   debug_assert(parse_intent_answer("{\"intent\":\"i\"}") == Some(("","{\"intent\":\"i\"}")), "no reply: the words are the reply")
   debug_assert(parse_intent_answer("  plain answer ") == Some(("","plain answer")), "plain words")
   debug_assert(parse_intent_answer("   ") == None, "nothing")
+}
+
+fn ij_session_row(key : String, runtime : String, profile : String, model : String, archived : Bool = false) -> Map[String, base_codec::Json] {
+  let m : Map[String, base_codec::Json] = Map::new()
+  m.set("key", base_codec::json_str(key))
+  m.set("runtime", base_codec::json_str(runtime))
+  m.set("profile", base_codec::json_str(profile))
+  m.set("model", if model == "" { base_codec::json_null() } else { base_codec::json_str(model) })
+  m.set("ws", base_codec::json_str("w1"))
+  m.set("archived_at", if archived { base_codec::json_int(100) } else { base_codec::json_null() })
+  m
+}
+
+test "parity(regenerate-title): title_revision, retitled race, and title_candidate cross-runtime/completion fallback" {
+  // 1. title_revision increments on manual rename (retitled) even when writing the same name.
+  let tid = 990101L
+  let r0 = title_revision(tid)
+  retitled(tid)
+  debug_assert(title_revision(tid) == r0 + 1, "retitled increments revision")
+  retitled(tid)
+  debug_assert(title_revision(tid) == r0 + 2, "second rename increments revision")
+
+  // 2. title_candidate_in skips archived sessions, picks own runtime, api-provider completion, or cross-runtime fallback.
+  let db = lrm_open_mem()
+  let data = lrm_tmp_dir("regen-title")
+  let cfg_str =
+  "{\"profiles\":[" +
+  "{\"id\":\"p-codex\",\"name\":\"Codex\",\"home\":\"homes/p-codex\",\"runtimes\":[\"codex\"],\"models\":[\"gpt-6.2\"],\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"p-api\",\"name\":\"Ollama\",\"home\":\"homes/p-api\",\"runtimes\":[\"dsh\"],\"model\":\"sample\",\"models\":[\"sample\"],\"access\":{\"kind\":\"api-provider\",\"provider\":\"ollama\",\"endpoint\":\"http://127.0.0.1:11434/v1\"}}," +
+  "{\"id\":\"p-agy\",\"name\":\"AGY\",\"home\":\"homes/p-agy\",\"runtimes\":[\"agy\"],\"models\":[\"gemini-4-pro\",\"gemini-4-hydrogen\"],\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"p-disabled\",\"name\":\"Off\",\"home\":\"homes/p-disabled\",\"runtimes\":[\"claude\"],\"disabledModels\":[\"*\"],\"access\":{\"kind\":\"subscription\"}}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(j) => j; Err(_) => panic("cfg") }
+  let allow_all = fn(_ : String, _ : Option[String], _ : Option[String]) -> Bool { true }
+
+  let c1 = title_candidate_in(db, data, cfg, [ij_session_row("s-arch", "codex", "p-codex", "gpt-6.2", true), ij_session_row("s-live", "codex", "p-codex", "gpt-6.2", false)], Some("w1"), allow_all)
+  match c1 {
+    Some(cand) => debug_assert(cand.runtime == "codex" && cand.ip.p.id == "p-codex" && cand.model == Some("gpt-6.2"), "own codex runtime picked")
+    None => debug_assert(false, "expected codex candidate")
+  }
+
+  let c2 = title_candidate_in(db, data, cfg, [ij_session_row("s-dsh", "dsh", "p-api", "", false)], Some("w1"), allow_all)
+  match c2 {
+    Some(cand) => {
+      debug_assert(cand.runtime == "api" && cand.model == Some("sample"), "api completion picked")
+      match cand.completion {
+        Some(comp) => debug_assert(comp.endpoint == "http://127.0.0.1:11434/v1/chat/completions" && comp.model == "sample", "completion endpoint")
+        None => debug_assert(false, "expected Completion")
+      }
+    }
+    None => debug_assert(false, "expected api candidate")
+  }
+
+  let c3 = title_candidate_in(db, data, cfg, [ij_session_row("s-pi", "pi", "p-agy", "", false)], Some("w1"), allow_all)
+  match c3 {
+    Some(cand) => debug_assert(cand.runtime == "agy" && cand.model == Some("gemini-4-hydrogen"), "AGY cross-runtime picks hydrogen")
+    None => debug_assert(false, "expected agy candidate")
+  }
+
+  debug_assert(title_candidate_in(db, data, cfg, [ij_session_row("s-off", "claude", "p-disabled", "", false)], Some("w1"), allow_all) is None, "all-models-disabled skipped")
+
+  db.close()
+  lrm_rm_dir(data)
+}
+
+test "parity(selection-intent): pick_candidates_at filters disabled/exhausted/borrowed profiles and orders tiers with fallbacks" {
+  let db = lrm_open_mem()
+  let data = lrm_tmp_dir("sel-intent")
+  let cfg_str =
+  "{\"profiles\":[" +
+  "{\"id\":\"p-off\",\"name\":\"Off\",\"home\":\"homes/p-off\",\"enabled\":false,\"runtimes\":[\"claude\"],\"models\":[\"claude-haiku-4-5\"],\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"p-borrowed-other\",\"name\":\"BorrowedOther\",\"home\":\"homes/p-borrowed\",\"runtimes\":[\"claude\"],\"models\":[\"claude-haiku-4-5\"],\"share\":{\"id\":\"sh-1\",\"borrowed\":true,\"workspaces\":[\"w-other\"]},\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"p-billed\",\"name\":\"Billed\",\"home\":\"homes/p-billed\",\"runtimes\":[\"claude\"],\"models\":[\"claude-haiku-4-5\"],\"access\":{\"kind\":\"api-key\",\"key\":\"sk-ant-test\"}}," +
+  "{\"id\":\"p-sub-claude\",\"name\":\"SubClaude\",\"home\":\"homes/p-sub-claude\",\"runtimes\":[\"claude\"],\"models\":[\"claude-haiku-4-5\",\"claude-sonnet-4-6\"],\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"p-codex\",\"name\":\"SubCodex\",\"home\":\"homes/p-codex\",\"runtimes\":[\"codex\"],\"models\":[\"gpt-5.3-codex-mini\",\"gpt-6.2\"],\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"p-agy\",\"name\":\"SubAgy\",\"home\":\"homes/p-agy\",\"runtimes\":[\"agy\"],\"models\":[\"gemini-4-hydrogen\",\"gemini-4-pro\"],\"access\":{\"kind\":\"subscription\"}}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(j) => j; Err(_) => panic("cfg") }
+  let allow_all = fn(_ : String, _ : Option[String], _ : Option[String]) -> Bool { true }
+  let now = 1800000000000L
+
+  // 1. Tier ordering: subscription claude-haiku before billed claude-haiku, then codex-mini, then agy-hydrogen; disabled & wrong-ws borrowed excluded.
+  let cands = pick_candidates_at(db, data, cfg, [ij_session_row("s1", "codex", "p-codex", "gpt-6.2")], Some("w1"), now, allow_all)
+  let ids : Array[String] = []
+  for c in cands { ids.push(c.ip.p.id + ":" + c.runtime + ":" + c.model.unwrap_or("")) }
+  debug_assert(cands.length() >= 4, "at least 4 candidates across tiers")
+  debug_assert(cands[0].ip.p.id == "p-sub-claude" && cands[0].runtime == "claude", "subscription claude-haiku first")
+  debug_assert(cands[1].ip.p.id == "p-billed" && cands[1].runtime == "claude", "billed claude-haiku second")
+  debug_assert(cands[2].ip.p.id == "p-codex" && cands[2].runtime == "codex", "codex-mini third")
+  debug_assert(cands[3].ip.p.id == "p-agy" && cands[3].runtime == "agy", "agy-hydrogen fourth")
+  for id in ids {
+    debug_assert(!id.starts_with("p-off:"), "disabled profile excluded")
+    debug_assert(!id.starts_with("p-borrowed-other:"), "wrong-workspace borrowed profile excluded")
+  }
+
+  // 2. Exhausted/rate-limited profile (`p-sub-claude`) is skipped when quota window is 100% used.
+  let future_ms = now + 3600000L
+  debug_assert(
+    db.run(
+      "INSERT OR REPLACE INTO profile_status(profile, check_json, checked_at, quota_json, quota_at) VALUES('p-sub-claude', NULL, ?2, ?1, ?2)",
+      [
+        base_codec::json_str("{\"state\":\"ok\",\"windows\":[{\"label\":\"5h\",\"usedPercent\":100,\"resetsAt\":" + future_ms.to_string() + "}],\"checkedAt\":" + now.to_string() + "}"),
+        sql_db::int64_to_json(now),
+      ],
+    ).is_ok(),
+    "insert profile_status exhausted",
+  )
+  let cands2 = pick_candidates_at(db, data, cfg, [ij_session_row("s1", "codex", "p-codex", "gpt-6.2")], Some("w1"), now, allow_all)
+  debug_assert(cands2.length() >= 1 && cands2[0].ip.p.id != "p-sub-claude", "exhausted claude profile skipped for fallback")
+
+  // 3. AGY scoped quota: exhausting hydrogen skips agy-hydrogen but keeps non-exhausted models.
+  debug_assert(
+    db.run(
+      "INSERT OR REPLACE INTO profile_status(profile, check_json, checked_at, quota_json, quota_at) VALUES('p-agy', NULL, ?2, ?1, ?2)",
+      [
+        base_codec::json_str("{\"state\":\"ok\",\"windows\":[],\"scoped\":[{\"label\":\"hydrogen\",\"scope\":\"gemini-4-hydrogen\",\"usedPercent\":100,\"resetsAt\":" + future_ms.to_string() + "}],\"checkedAt\":" + now.to_string() + "}"),
+        sql_db::int64_to_json(now),
+      ],
+    ).is_ok(),
+    "insert profile_status agy scoped",
+  )
+  let cands3 = pick_candidates_at(db, data, cfg, [ij_session_row("s1", "agy", "p-agy", "gemini-4-pro")], Some("w1"), now, allow_all)
+  for c in cands3 {
+    debug_assert(!(c.ip.p.id == "p-agy" && c.model == Some("gemini-4-hydrogen")), "exhausted AGY scoped model excluded")
+  }
+
+  db.close()
+  lrm_rm_dir(data)
+}
+
+test "parity(regenerate-title): late rename/generation arbitration, failure preserving old title, and tool-call immediate abort" {
+  let db = lrm_open_mem()
+  let data = lrm_tmp_dir("sf-regen-arb")
+  debug_assert(db.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_at) VALUES(77, 'chat', 'CHAT', '77.1', 'manual', 1000)", []).is_ok(), "insert thread")
+
+  // 1. Later rename (even to same name via retitled) beats earlier pending generation (regenerate-title.test.ts:35-49).
+  let rev1 = title_revision(77L)
+  let _ = register_title_ask(77L, "req-1")
+  retitled(77L)
+  debug_assert(match apply_generated_title(db, 77L, "stale", rev1, "req-1") { Ok(false) => true; _ => false }, "retitled rejects earlier pending generation")
+  let t1 = match db.first("SELECT title, auto_title FROM threads WHERE id = 77", []) { Ok(Some(r)) => r; _ => panic("thread missing") }
+  debug_assert(text_column(t1, "title") == "manual" && text_column(t1, "auto_title") == "", "manual title preserved after stale reject")
+
+  // 2. Two overlapping generations: newer wins, older is rejected as changed (regenerate-title.test.ts:50-61).
+  let rev2 = title_revision(77L)
+  let _ = register_title_ask(77L, "req-old")
+  let _ = register_title_ask(77L, "req-new")
+  debug_assert(match apply_generated_title(db, 77L, "new", rev2, "req-new") { Ok(true) => true; _ => false }, "newer generation wins")
+  debug_assert(match apply_generated_title(db, 77L, "old", rev2, "req-old") { Ok(false) => true; _ => false }, "older generation rejected")
+  let t2 = match db.first("SELECT title, auto_title FROM threads WHERE id = 77", []) { Ok(Some(r)) => r; _ => panic("thread missing") }
+  debug_assert(text_column(t2, "title") == "" && text_column(t2, "auto_title") == "new", "auto_title is new and manual title cleared")
+
+  // 3. Failed generation releases its ask and leaves existing title untouched (regenerate-title.test.ts:64-78).
+  debug_assert(db.run("UPDATE threads SET title = 'manual', auto_title = NULL WHERE id = 77", []).is_ok(), "reset manual")
+  let _ = register_title_ask(77L, "req-fail")
+  release_title_ask(77L, "req-fail")
+  let t3 = match db.first("SELECT title FROM threads WHERE id = 77", []) { Ok(Some(r)) => r; _ => panic("thread missing") }
+  debug_assert(text_column(t3, "title") == "manual", "failed generation keeps manual title")
+
+  // 4. Tool call during title generation immediately cancels helper and fails with used_tool (regenerate-title.test.ts:162-183).
+  let heard = Heard::{ said: "", text_id: "", used_tool: false, most: 4096, stop_at_tool: true }
+  let stop = host_runtime::CancelToken::new()
+  let tool_ev = base_codec::json_obj([
+    ("kind", base_codec::json_str("start")),
+    ("id", base_codec::json_str("t1")),
+    ("step", base_codec::json_str("tool")),
+    ("tool", base_codec::json_str("run_command")),
+  ])
+  heard.step(tool_ev, stop)
+  debug_assert(heard.used_tool, "used_tool flagged")
+  debug_assert(host_runtime::cancelled(stop), "tool call immediately cancels title helper")
+  match ended(heard, Err("aborted"), false) {
+    Err(a) => debug_assert(a.reason == "used_tool", "ended reports used_tool")
+    Ok(_) => panic("expected Err(used_tool)")
+  }
+  db.close()
+  lrm_rm_dir(data)
+}
+
+test "parity(selection-intent): rate_limit failover to next healthy profile skipping unreachable borrowed profile" {
+  let db = lrm_open_mem()
+  let data = lrm_tmp_dir("sf-intent-failover")
+  let cfg_str =
+  "{\"profiles\":[" +
+  "{\"id\":\"c-down\",\"runtime\":\"claude\",\"home\":\"homes/cd\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"claude-haiku-5-5\"],\"share\":{\"borrowed\":true,\"host\":\"st-down\",\"id\":\"sh-1\"}}," +
+  "{\"id\":\"c1\",\"runtime\":\"claude\",\"home\":\"homes/c1\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"claude-haiku-5-5\"]}," +
+  "{\"id\":\"c2\",\"runtime\":\"claude\",\"home\":\"homes/c2\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"claude-haiku-5-5\"]}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(j) => j; Err(_) => panic("cfg") }
+  let now = 1760000000000L
+  let future_ms = now + 3600000L
+  for item in [
+    ("c-down", 10),
+    ("c1", 80),
+    ("c2", 20),
+  ] {
+    let (pid, used) = item
+    let check = "{\"state\":\"ok\",\"models\":[\"claude-haiku-5-5\"]}"
+    let quota = "{\"state\":\"ok\",\"windows\":[{\"label\":\"weekly\",\"usedPercent\":" + used.to_string() + ",\"resetsAt\":" + future_ms.to_string() + "}],\"checkedAt\":" + now.to_string() + "}"
+    debug_assert(
+      db.run(
+        "INSERT OR REPLACE INTO profile_status(profile, check_json, checked_at, quota_json, quota_at) VALUES(?1, ?2, ?4, ?3, ?4)",
+        [base_codec::json_str(pid), base_codec::json_str(check), base_codec::json_str(quota), sql_db::int64_to_json(now)],
+      ).is_ok(),
+      "insert status " + pid,
+    )
+  }
+  let row = ij_session_row("s1", "claude", "c1", "claude-haiku-5-5")
+  let borrowed_ok = fn(pid : String, _ws : Option[String], _h : Option[String]) -> Bool { pid != "c-down" }
+  let cands = pick_candidates_at(db, data, cfg, [row], Some("w1"), now, borrowed_ok)
+  debug_assert(cands.length() >= 2, "at least 2 healthy candidates")
+  debug_assert(cands[0].ip.p.id == "c1" && cands[1].ip.p.id == "c2", "c1 tried first then c2, c-down skipped")
+
+  let tried : Array[String] = []
+  let stop = host_runtime::CancelToken::new()
+  let res = run_intent_candidates(
+    cands,
+    stop,
+    fn() -> Int64 { 1000L },
+    50000000L,
+    fn(c : Candidate, _until : Int64) -> Result[String, Attempt] {
+      tried.push(c.ip.p.id)
+      if c.ip.p.id == "c1" {
+        Err(attempt_failed("rate_limit", "hit limit"))
+      } else {
+        Ok("自动切到第二个可用账号完成回复。")
+      }
+    },
+    fn(_c : Candidate, _a : Attempt) -> Unit { () },
+  )
+  match res {
+    Ok(ans) => {
+      debug_assert(tried.length() == 2 && tried[0] == "c1" && tried[1] == "c2", "failed over from c1 to c2")
+      debug_assert(field(ans, "reply") == "自动切到第二个可用账号完成回复。", "exact failover reply")
+    }
+    Err(e) => panic("expected failover success, got: " + e)
+  }
+  db.close()
+  lrm_rm_dir(data)
+}
+
+test "parity(selection-intent): a chosen model is tried first, its automatic equal kept apart, and the reply says effort and tier" {
+  debug_assert(chosen_model("codex", "gpt-6.2") == Some(("codex", "gpt-6.2")), "valid choice")
+  debug_assert(chosen_model("devin", "gpt-6.2") is None, "a runtime not of the four is ignored")
+  debug_assert(chosen_model("", "gpt-6.2") is None && chosen_model("codex", "") is None, "one of the two alone is ignored")
+  let long = StringBuilder()
+  for _ in 0..<200 { long.write_string("x") }
+  for m in ["claude-opus-5-5[1m]", "openai/gpt-6-astra", "gpt-6:latest", long.to_string()] {
+    debug_assert(chosen_model("claude", m) == Some(("claude", m)), "accepted: " + m)
+  }
+  long.write_string("x")
+  for m in ["--foo", "-x", "a b", "\u{6a21}\u{578b}x", "a\u{3000}b", "a&b", "a\"b", "a%b", long.to_string(), ""] {
+    debug_assert(chosen_model("claude", m) is None, "refused: " + m)
+  }
+
+  let db = lrm_open_mem()
+  let data = lrm_tmp_dir("sel-intent-chosen")
+  let cfg_str =
+  "{\"profiles\":[" +
+  "{\"id\":\"p-claude\",\"name\":\"SubClaude\",\"home\":\"homes/p-claude\",\"runtimes\":[\"claude\"],\"models\":[\"claude-haiku-4-5\",\"claude-sonnet-4-6\"],\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"p-codex\",\"name\":\"SubCodex\",\"home\":\"homes/p-codex\",\"runtimes\":[\"codex\"],\"models\":[\"gpt-5.3-codex-mini\",\"gpt-6.2\"],\"disabledModels\":[\"gpt-6.2\"],\"access\":{\"kind\":\"subscription\"}}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(j) => j; Err(_) => panic("cfg") }
+  let allow_all = fn(_ : String, _ : Option[String], _ : Option[String]) -> Bool { true }
+  let now = 1800000000000L
+  let rows = [ij_session_row("s1", "codex", "p-codex", "")]
+  let label = fn(c : Candidate) -> String { c.ip.p.id + ":" + c.runtime + ":" + c.model.unwrap_or("") + ":" + c.tier }
+
+  // 1. The chosen model first, an automatic candidate equal to it not tried again.
+  let chosen = pick_candidates_at(db, data, cfg, rows, Some("w1"), now, allow_all, chosen=chosen_model("codex", "gpt-5.3-codex-mini"))
+  debug_assert(label(chosen[0]) == "p-codex:codex:gpt-5.3-codex-mini:chosen", "chosen first: " + label(chosen[0]))
+  debug_assert(label(chosen[1]) == "p-claude:claude:claude-haiku-4-5:small", "then the automatic tiers")
+  // (its automatic equal stays, saying it is the chosen model, and is skipped once the chosen attempt was made)
+  let same : Array[Candidate] = []
+  for c in chosen { if c.ip.p.id == "p-codex" && c.model == Some("gpt-5.3-codex-mini") { same.push(c) } }
+  debug_assert(same.length() == 2 && same[0].chosen && !same[1].chosen && same[1].tier == "chosen", "automatic equal kept apart")
+
+  // 2. A chosen model no profile runs (turned off; no dsh profile) falls through to the automatic tiers.
+  for choice in [("codex", "gpt-6.2"), ("dsh", "deepseek-v4-flash")] {
+    let (rt, m) = choice
+    let auto = pick_candidates_at(db, data, cfg, rows, Some("w1"), now, allow_all, chosen=chosen_model(rt, m))
+    debug_assert(label(auto[0]) == "p-claude:claude:claude-haiku-4-5:small", "automatic first for " + rt)
+    for c in auto { debug_assert(c.tier != "chosen", "nothing chosen for " + rt) }
+  }
+
+  // 3. No small model: the fallback tier says so.
+  let plain_str = "{\"profiles\":[{\"id\":\"p-plain\",\"name\":\"Plain\",\"home\":\"homes/p-plain\",\"runtimes\":[\"claude\"],\"models\":[\"claude-sonnet-4-6\"],\"access\":{\"kind\":\"subscription\"}}]}"
+  let plain = match base_codec::json_parse(plain_str) { Ok(j) => j; Err(_) => panic("cfg") }
+  let fb = pick_candidates_at(db, data, plain, [ij_session_row("s2", "claude", "p-plain", "claude-sonnet-4-6")], Some("w1"), now, allow_all)
+  debug_assert(label(fb[0]) == "p-plain:claude:claude-sonnet-4-6:fallback", "fallback tier: " + label(fb[0]))
+
+  // 4. The reply says the effort the helper ran at and the tier.
+  let stop = host_runtime::CancelToken::new()
+  match run_intent_candidates(chosen, stop, fn() -> Int64 { 1000L }, 50000000L, fn(_c : Candidate, _u : Int64) -> Result[String, Attempt] { Ok("ok") }, fn(_c : Candidate, _a : Attempt) -> Unit { () }) {
+    Ok(ans) => debug_assert(field(ans, "model") == "gpt-5.3-codex-mini" && field(ans, "effort") == "low" && field(ans, "tier") == "chosen", "chosen reply")
+    Err(e) => panic("expected an answer, got: " + e)
+  }
+  match run_intent_candidates(fb, stop, fn() -> Int64 { 1000L }, 50000000L, fn(_c : Candidate, _u : Int64) -> Result[String, Attempt] { Ok("ok") }, fn(_c : Candidate, _a : Attempt) -> Unit { () }) {
+    Ok(ans) => debug_assert(field(ans, "effort") == "low" && field(ans, "tier") == "fallback", "fallback reply")
+    Err(e) => panic("expected an answer, got: " + e)
+  }
+  db.close()
+  lrm_rm_dir(data)
+}
+
+// Claude profiles running both Haiku and Opus, Poke asked for Opus; the chosen helper fails with `failure`, every
+// other answers. What was asked, in order, and the reply.
+fn ij_chosen_fails(ids : Array[String], failure : Attempt) -> (Array[String], base_codec::Json) {
+  let db = lrm_open_mem()
+  let data = lrm_tmp_dir("sel-intent-chosen-fails")
+  let entries : Array[String] = []
+  for id in ids {
+    entries.push("{\"id\":\"" + id + "\",\"runtime\":\"claude\",\"home\":\"homes/" + id + "\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"claude-haiku-5-5\",\"claude-opus-5-5\"]}")
+  }
+  let cfg = match base_codec::json_parse("{\"profiles\":[" + entries.join(",") + "]}") { Ok(j) => j; Err(_) => panic("cfg") }
+  let allow_all = fn(_ : String, _ : Option[String], _ : Option[String]) -> Bool { true }
+  let cands = pick_candidates_at(db, data, cfg, [ij_session_row("s1", "claude", ids[0], "")], Some("w1"), 1800000000000L, allow_all, chosen=chosen_model("claude", "claude-opus-5-5"))
+  let asked : Array[String] = []
+  let stop = host_runtime::CancelToken::new()
+  let res = run_intent_candidates(
+    cands,
+    stop,
+    fn() -> Int64 { 1000L },
+    50000000L,
+    fn(c : Candidate, _until : Int64) -> Result[String, Attempt] {
+      asked.push(c.ip.p.id + ":" + c.model.unwrap_or("") + ":" + c.tier)
+      if c.chosen { Err(failure) } else { Ok("A network endpoint.") }
+    },
+    fn(_c : Candidate, _a : Attempt) -> Unit { () },
+  )
+  db.close()
+  lrm_rm_dir(data)
+  match res { Ok(ans) => (asked, ans); Err(e) => panic("expected an answer, got: " + e) }
+}
+
+test "parity(selection-intent): a chosen model that fails for its model leaves Poke to the small tier" {
+  let (asked, ans) = ij_chosen_fails(["c1"], attempt_failed("model", "no such model"))
+  debug_assert(asked.length() == 2 && asked[0] == "c1:claude-opus-5-5:chosen" && asked[1] == "c1:claude-haiku-5-5:small", "chosen, then haiku: " + asked.join(","))
+  debug_assert(field(ans, "model") == "claude-haiku-5-5" && field(ans, "tier") == "small" && field(ans, "effort") == "low", "small reply")
+}
+
+test "parity(selection-intent): a chosen model is tried once whatever profiles run it, and a failure not retried still leaves the small tier" {
+  let (asked, ans) = ij_chosen_fails(["c1", "c2", "c3"], attempt_failed("network", "down"))
+  debug_assert(asked.length() == 2 && asked[0] == "c1:claude-opus-5-5:chosen" && asked[1] == "c1:claude-haiku-5-5:small", "one chosen attempt: " + asked.join(","))
+  debug_assert(field(ans, "tier") == "small", "small reply")
+}
+
+test "parity(selection-intent): a chosen model's failure that passes a profile over still leaves that profile's small tier" {
+  let (asked, ans) = ij_chosen_fails(["c1"], attempt_failed("exited", "exited 1"))
+  debug_assert(asked.length() == 2 && asked[1] == "c1:claude-haiku-5-5:small", "same profile's haiku: " + asked.join(","))
+  debug_assert(field(ans, "tier") == "small", "small reply")
+}
+
+fn ij_claude_cfg(entries : Array[(String, String)]) -> base_codec::Json {
+  let out : Array[String] = []
+  for e in entries {
+    let (id, models) = e
+    out.push("{\"id\":\"" + id + "\",\"runtime\":\"claude\",\"home\":\"homes/" + id + "\",\"access\":{\"kind\":\"subscription\"},\"models\":[" + models + "]}")
+  }
+  match base_codec::json_parse("{\"profiles\":[" + out.join(",") + "]}") { Ok(j) => j; Err(_) => panic("cfg") }
+}
+
+test "parity(selection-intent): a model no profile lists gets no chosen attempt, and the one that lists it gets it" {
+  let db = lrm_open_mem()
+  let data = lrm_tmp_dir("sel-intent-listed")
+  let allow_all = fn(_ : String, _ : Option[String], _ : Option[String]) -> Bool { true }
+  let now = 1800000000000L
+  let opus = chosen_model("claude", "claude-opus-5-5")
+  // (a) Opus on a profile that lists Haiku alone: no chosen candidate, Haiku answers as the small tier.
+  let only_haiku = pick_candidates_at(db, data, ij_claude_cfg([("a", "\"claude-haiku-5-5\"")]), [ij_session_row("s1", "claude", "a", "")], Some("w1"), now, allow_all, chosen=opus)
+  for c in only_haiku { debug_assert(!c.chosen && c.tier != "chosen", "nothing chosen: " + c.ip.p.id + ":" + c.model.unwrap_or("")) }
+  let stop = host_runtime::CancelToken::new()
+  match run_intent_candidates(only_haiku, stop, fn() -> Int64 { 1000L }, 50000000L, fn(_c : Candidate, _u : Int64) -> Result[String, Attempt] { Ok("ok") }, fn(_c : Candidate, _a : Attempt) -> Unit { () }) {
+    Ok(ans) => debug_assert(field(ans, "model") == "claude-haiku-5-5" && field(ans, "tier") == "small", "small reply")
+    Err(e) => panic("expected an answer, got: " + e)
+  }
+  // (b) The chat's own profile A lists Haiku alone, B lists Opus: the chosen attempt goes to B.
+  let cfg = ij_claude_cfg([("a", "\"claude-haiku-5-5\""), ("b", "\"claude-haiku-5-5\",\"claude-opus-5-5\"")])
+  let both = pick_candidates_at(db, data, cfg, [ij_session_row("s1", "claude", "a", "")], Some("w1"), now, allow_all, chosen=opus)
+  debug_assert(both[0].chosen && both[0].ip.p.id == "b" && both[0].model == Some("claude-opus-5-5"), "chosen on b")
+  db.close()
+  lrm_rm_dir(data)
+}
+
+// A chosen helper that stalls until the deadline it is given, on a clock the test moves; then Haiku answers.
+fn ij_chosen_stalls(past_request : Bool) -> (Array[Int64], Result[base_codec::Json, String]) {
+  let db = lrm_open_mem()
+  let data = lrm_tmp_dir("sel-intent-chosen-stalls")
+  let cfg = ij_claude_cfg([("c1", "\"claude-haiku-5-5\",\"claude-opus-5-5\"")])
+  let allow_all = fn(_ : String, _ : Option[String], _ : Option[String]) -> Bool { true }
+  let cands = pick_candidates_at(db, data, cfg, [ij_session_row("s1", "claude", "c1", "")], Some("w1"), 1800000000000L, allow_all, chosen=chosen_model("claude", "claude-opus-5-5"))
+  db.close()
+  lrm_rm_dir(data)
+  let start = 1000L
+  let deadline = start + INTENT_TIMEOUT_US
+  let now : Array[Int64] = [start]
+  let untils : Array[Int64] = []
+  let stop = host_runtime::CancelToken::new()
+  let res = run_intent_candidates(
+    cands,
+    stop,
+    fn() -> Int64 { now[0] },
+    deadline,
+    fn(c : Candidate, until : Int64) -> Result[String, Attempt] {
+      untils.push(until)
+      if c.chosen {
+        now[0] = if past_request { deadline + 1L } else { until }
+        Err(attempt_timeout())
+      } else {
+        Ok("A network endpoint.")
+      }
+    },
+    fn(_c : Candidate, _a : Attempt) -> Unit { () },
+  )
+  (untils, res)
+}
+
+test "parity(selection-intent): a chosen model that does not answer in its own time leaves the small tier the rest of the request's" {
+  let (untils, res) = ij_chosen_stalls(false)
+  debug_assert(untils.length() == 2 && untils[0] == 1000L + CHOSEN_TIMEOUT_US && untils[1] == 1000L + INTENT_TIMEOUT_US, "chosen given 15 s, then the request's deadline")
+  match res {
+    Ok(ans) => debug_assert(field(ans, "model") == "claude-haiku-5-5" && field(ans, "tier") == "small", "small reply")
+    Err(e) => panic("expected an answer, got: " + e)
+  }
+}
+
+test "parity(selection-intent): the request's own deadline still ends Poke with a timeout" {
+  let (untils, res) = ij_chosen_stalls(true)
+  debug_assert(untils.length() == 1, "nothing tried after the deadline")
+  debug_assert(match res { Err(e) => e == "timeout"; Ok(_) => false }, "timeout")
 }

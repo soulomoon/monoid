@@ -126,6 +126,7 @@ struct Download {
   mut rate : Int64
   flow : Flow
   /// Its go now: each `go` a new one, none (-1) once called off; what answers an older one is dropped.
+  mut next_lane : Int
   mut run : Int
   /// Its reads out now (stopped as it is called off).
   reads : Array[RangeRead]
@@ -261,11 +262,18 @@ fn ClientCore::download_shown(self : ClientCore, d : Download) -> base_codec::Js
   views::download_shown(download_row(d), lang=self.lang)
 }
 
-/// The `downloads` topic: this account's downloads, newest first; none of a station it may not read.
+/// The `downloads` topic: the downloads, newest first, every account's where more than one runs here
+/// (`downloads_of_all`); none of a station the account may not read.
 fn ClientCore::evaluate_downloads_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
   let _ = topic
+  let (rows, keeping) = self.downloads_of_all()
+  Some(protocol::CoreEvent::Value(id, views::project_downloads(rows, keeping, lang=self.lang), None))
+}
+
+/// This core's own account's downloads and files kept (none while signed out).
+fn ClientCore::own_downloads(self : ClientCore) -> (Array[views::DownloadRow], Array[base_codec::Json]) {
   if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
-    return Some(protocol::CoreEvent::Value(id, views::project_downloads([], [], lang=self.lang), None))
+    return ([], [])
   }
   let rows : Array[views::DownloadRow] = []
   let all = self.downloads.list()
@@ -274,7 +282,7 @@ fn ClientCore::evaluate_downloads_topic(self : ClientCore, id : Int64, topic : p
       rows.push(download_row(all[i]))
     }
   }
-  Some(protocol::CoreEvent::Value(id, views::project_downloads(rows, self.fill_shown(), lang=self.lang), None))
+  (rows, self.fill_shown())
 }
 
 /// The list told again where it is shown, by key (`#invalidate`: a keyed change of what changed).
@@ -377,7 +385,7 @@ fn ClientCore::download_fetch_all(self : ClientCore, d : Download, run : Int, k 
         Err(f) => k(Err(f))
         Ok(reply) => {
           if reply.status < 200 || reply.status >= 300 {
-            k(Err(file_fail(station_http_error(self.lang, reply.status, reply.body), reply.status)))
+            k(Err(file_fail(station_http_error(self.lang, reply.status, reply.body, origin=self.cloud_origin), reply.status)))
             return
           }
           let z = match base_codec::json_parse(bytes_to_str(reply.body)) {
@@ -460,6 +468,8 @@ fn ClientCore::download_fetch_file(self : ClientCore, d : Download, run : Int, z
       }
     }
     if d.kind == "chat" && d.size == 0L {
+      let epoch = self.account_epoch
+      let gen = self.station_gen(d.station)
       let read = self.download_received_part(
         fn(heard : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, kk : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
           self.file_part_k(d.station, d.key, d.file, 0L, DOWNLOAD_PART, kk, heard=heard, sink=Some(take), said=Some(said))
@@ -467,13 +477,14 @@ fn ClientCore::download_fetch_file(self : ClientCore, d : Download, run : Int, z
         fn(_ : Int64) -> Unit { () },
         // (cut short: what came kept, its size as the station says it)
         fn(head : PartHead, came : Bytes, done : () -> Unit) -> Unit {
-          if head.total < came.length().to_int64() || !self.download_current(d, run) {
+          if head.total < came.length().to_int64() || self.account_epoch != epoch || self.station_gen(d.station) != gen || !self.station_read_open(d.station) || !self.station_is_accounts(d.station) {
             done()
             return
           }
-          d.size = head.total
-          self.drive_kept.keep_k(fid, "chat", 0L, d.size, head.type_, 0L, came, fn() -> Unit {
+          // Cancelling stops the download, but its received bytes still belong to this file.
+          self.drive_kept.keep_k(fid, "chat", 0L, head.total, head.type_, 0L, came, fn() -> Unit {
             if self.download_current(d, run) {
+              d.size = head.total
               self.download_note(d)
             }
             done()
@@ -516,7 +527,23 @@ fn ClientCore::download_fetch_file(self : ClientCore, d : Download, run : Int, z
   })
 }
 
-/// What is not kept of it asked of its station, a part at a time, each kept as it comes; done once nothing is missing.
+/// One bounded group of ranges. The next group reads the cache and current lane count again.
+struct DownloadBatch {
+  d : Download
+  run : Int
+  zipped : Bool
+  fid : String
+  mtime : Int64
+  size : Int64
+  mut loaded : Int64
+  mut remaining : Int
+  mut settled : Bool
+  mut obsolete : Bool
+  mut writes : Int
+  mut after_writes : Option[() -> Unit]
+  done : (Result[Unit, FileFail]) -> Unit
+}
+
 fn ClientCore::download_parts(
   self : ClientCore,
   d : Download,
@@ -529,181 +556,193 @@ fn ClientCore::download_parts(
   if !self.download_current(d, run) {
     return
   }
-  let expected = d.size
-  let mut first_missing : Option[(Int64, Int64)] = None
-  let mut kept_done = 0L
-  let mut scan = 0L
-  while scan < expected {
-    // what is kept from here on, however it came: taken as it is, never asked again
-    let until = self.drive_kept.kept_until(fid, fmtime, expected, scan, expected)
-    if until > scan {
-      kept_done += until - scan
-      scan = until
-      continue
-    }
-    let next = self.drive_kept.next_kept(fid, fmtime, expected, scan, expected)
-    if first_missing.is_none() {
-      let length = if next - scan < DOWNLOAD_PART { next - scan } else { DOWNLOAD_PART }
-      first_missing = Some((scan, length))
-    }
-    scan = next
-  }
-  self.download_moved(d, kept_done)
-  let (at, length) = match first_missing {
-    Some(m) => m
-    None => {
-      k(Ok(()))
-      return
-    }
-  }
-  // (how much of the part came so far, told as it comes: `#came`, `inflight`)
-  let heard_n : Array[Int64] = [0L]
-  let heard = fn(n : Int64) -> Unit {
-    if !self.download_current(d, run) {
-      return
-    }
-    d.flow.came(self.rt.now(), n - heard_n[0])
-    heard_n[0] = n
-    self.download_moved(d, kept_done + n)
-  }
-  let came_part = fn(type_ : String, kind : String, mtime : Int64, size : Int64, bytes : Bytes) -> Unit {
-    self.drive_kept.keep_k(fid, kind, mtime, size, type_, at, bytes, fn() -> Unit {
-      if !self.download_current(d, run) {
-        return
-      }
-      d.flow.came(self.rt.now(), bytes.length().to_int64() - heard_n[0])
-      self.download_moved(d, kept_done + bytes.length().to_int64())
-      self.download_parts(d, run, zipped, fid, fmtime, k)
-    })
-  }
-  if d.kind == "chat" {
-    let read = self.download_received_part(
-      fn(h : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, kk : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
-        self.file_part_k(d.station, d.key, d.file, at, length, kk, heard=h, sink=Some(take), said=Some(said))
-      },
-      heard,
-      // (cut short: what came kept where it is of the file as the message said it)
-      fn(head : PartHead, came : Bytes, done : () -> Unit) -> Unit {
-        if head.total == expected && at + came.length().to_int64() <= expected && self.station_is_accounts(d.station) {
-          self.drive_kept.keep_k(fid, "chat", 0L, expected, head.type_, at, came, done)
-        } else {
-          done()
-        }
-      },
-      fn(rr : Result[(PartHead, Bytes), FileFail]) -> Unit {
-        let r : Result[PartGot, FileFail] = match rr { Ok((h, b)) => Ok(PartGot::{ head: h, bytes: b }); Err(f) => Err(f) }
-        if !self.download_current(d, run) {
-          return
-        }
-        d.reads.clear()
-        match r {
-          Err(f) =>
-          if at == 0L && f.error.code == "unsupported" && expected <= DOWNLOAD_WHOLE_MAX {
-            self.download_whole(d, run, fid, k)
-          } else {
-            k(Err(f))
-          }
-          Ok(ans) => {
-            // (the station says how big it is: what the message said may be short of it)
-            if ans.head.total != d.size {
-              d.size = ans.head.total
-            }
-            if ans.bytes.length() == 0 {
-              if at < d.size {
-                k(Err(file_fail(self.file_unreadable(), 0)))
-              } else {
-                self.download_parts(d, run, zipped, fid, fmtime, k)
-              }
-              return
-            }
-            came_part(ans.head.type_, "chat", 0L, d.size, ans.bytes)
-          }
-        }
-      },
-    )
-    d.reads.push(read)
+  let lanes = if d.size > DOWNLOAD_PART { self.bulk_lanes(d.station) } else { 1 }
+  let (have, missing) = missing_bulk_ranges(self.drive_kept, fid, fmtime, d.size, 0L, lanes)
+  self.download_moved(d, have)
+  if missing.length() == 0 {
+    k(Ok(()))
     return
   }
-  let (wroot, wpath) = match d.made {
-    Some(m) => if d.kind == "zip" { (m.root, m.path) } else { (d.root, d.path) }
-    None => (d.root, d.path)
+  let batch = DownloadBatch::{
+    d, run, zipped, fid, mtime: fmtime, size: d.size, loaded: have,
+    remaining: missing.length(), settled: false, obsolete: false, writes: 0, after_writes: None, done: k,
+  }
+  for range in missing {
+    let (at, length) = range
+    if batch.settled || !self.download_current(d, run) {
+      break
+    }
+    let lane = if lanes > 1 {
+      let next = d.next_lane
+      d.next_lane += 1
+      Some(next)
+    } else {
+      None
+    }
+    self.download_batch_part(batch, at, length, lane)
+  }
+}
+
+fn ClientCore::download_batch_part(self : ClientCore, batch : DownloadBatch, at : Int64, length : Int64, lane : Option[Int]) -> Unit {
+  let d = batch.d
+  let chat = d.kind == "chat"
+  let (root, path) = match d.made {
+    Some(m) if d.kind == "zip" => (m.root, m.path)
+    _ => (d.root, d.path)
+  }
+  let kind = if chat { "chat" } else { "file" }
+  let heard_n : Array[Int64] = [0L]
+  let epoch = self.account_epoch
+  let authgen = self.station_gen(d.station)
+  let may_keep = fn() -> Bool {
+    self.account_epoch == epoch && self.station_gen(d.station) == authgen &&
+    self.station_is_accounts(d.station) && self.station_read_open(d.station)
+  }
+  let heard = fn(n : Int64) -> Unit {
+    if !batch.settled && self.download_current(d, batch.run) {
+      let delta = n - heard_n[0]
+      heard_n[0] = n
+      batch.loaded += delta
+      d.flow.came(self.rt.now(), delta)
+      self.download_moved(d, batch.loaded)
+    }
   }
   let read = self.download_received_part(
-    fn(h : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, kk : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
-      self.drive_read_k(d.station, wroot, wpath, at, length, Some((fmtime, expected)), kk, heard=h, sink=Some(take), said=Some(said))
+    fn(h : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, k : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
+      if chat {
+        self.file_part_k(d.station, d.key, d.file, at, length, k, heard=h, sink=Some(take), said=Some(said), lane=lane)
+      } else {
+        self.drive_read_k(d.station, root, path, at, length, Some((batch.mtime, batch.size)), k, heard=h, sink=Some(take), said=Some(said), lane=lane)
+      }
     },
     heard,
-    // (cut short: what came kept where it is the file as its folder said it)
     fn(head : PartHead, came : Bytes, done : () -> Unit) -> Unit {
-      let same = match head.mtime { Some(m) => m == fmtime; None => true }
-      if head.total == expected && same && at + came.length().to_int64() <= expected && self.station_is_accounts(d.station) {
-        self.drive_kept.keep_k(fid, "file", fmtime, expected, head.type_, at, came, done)
+      let same = chat || head.mtime.unwrap_or(batch.mtime) == batch.mtime
+      if !batch.obsolete && same && head.total == batch.size && at + came.length().to_int64() <= batch.size && may_keep() {
+        self.download_keep_part(batch, kind, head.type_, at, came, done)
       } else {
         done()
       }
     },
-    fn(rr : Result[(PartHead, Bytes), FileFail]) -> Unit {
-      let r : Result[PartGot, FileFail] = match rr { Ok((h, b)) => Ok(PartGot::{ head: h, bytes: b }); Err(f) => Err(f) }
-      if !self.download_current(d, run) {
+    fn(result : Result[(PartHead, Bytes), FileFail]) -> Unit {
+      if batch.settled || !self.download_current(d, batch.run) {
         return
       }
-      d.reads.clear()
-      match r {
-        Err(f) =>
-        // the station lets a zip go after an hour: one gone by the time this goes on is made again
-        if d.kind == "zip" && !zipped && f.status == 404 {
-          self.drive_kept.forget_k(fid, fn() -> Unit {
-            if !self.download_current(d, run) {
-              return
-            }
-            d.made = None
-            self.download_note(d)
-            self.download_fetch_all(d, run, k)
-          })
-        } else {
-          k(Err(f))
+      match result {
+        Err(failure) => {
+          if chat && at == 0L && failure.error.code == "unsupported" && batch.size <= DOWNLOAD_WHOLE_MAX {
+            self.download_replace_batch(batch, fn() -> Unit {
+              self.download_whole(d, batch.run, batch.fid, batch.done)
+            })
+          } else if d.kind == "zip" && !batch.zipped && failure.status == 404 {
+            self.download_replace_batch(batch, fn() -> Unit {
+              self.drive_kept.forget_k(batch.fid, fn() -> Unit {
+                if self.download_current(d, batch.run) {
+                  d.made = None
+                  self.download_note(d)
+                  self.download_fetch_all(d, batch.run, batch.done)
+                }
+              })
+            })
+          } else {
+            batch.settled = true
+            download_stop_reads(d)
+            (batch.done)(Err(failure))
+          }
         }
-        Ok(ans) => {
-          // changed on the station since its folder was read (or the zip's first part): what it is now, from its start
-          let changed = match ans.head.mtime {
-            Some(m) => m != fmtime
-            None => false
-          }
-          if changed || ans.head.total != expected {
-            let restart = fn() -> Unit {
-              if !self.download_current(d, run) {
-                return
+        Ok((head, bytes)) => {
+          if head.total != batch.size || (!chat && head.mtime.unwrap_or(batch.mtime) != batch.mtime) {
+            self.download_batch_changed(batch, head, at, bytes)
+          } else if bytes.length() == 0 {
+            batch.settled = true
+            download_stop_reads(d)
+            (batch.done)(Err(file_fail(self.file_unreadable(), 0)))
+          } else {
+            heard(bytes.length().to_int64())
+            self.download_keep_part(batch, kind, head.type_, at, bytes, fn() -> Unit {
+              if !batch.settled && self.download_current(d, batch.run) {
+                batch.remaining -= 1
+                if batch.remaining == 0 {
+                  batch.settled = true
+                  d.reads.clear()
+                  self.download_parts(d, batch.run, batch.zipped, batch.fid, batch.mtime, batch.done)
+                }
               }
-              let now_mtime = ans.head.mtime.unwrap_or(0L)
-              match d.made {
-                Some(m) => if d.kind == "zip" { m.mtime = now_mtime } else { d.mtime = now_mtime }
-                None => d.mtime = now_mtime
-              }
-              d.size = ans.head.total
-              self.download_note(d)
-              self.download_fetch_all(d, run, k)
-            }
-            if fmtime != 0L || kept_done > 0L {
-              self.drive_kept.forget_k(fid, restart)
-            } else {
-              restart()
-            }
-            return
+            })
           }
-          if ans.bytes.length() == 0 {
-            if at < expected {
-              k(Err(file_fail(self.file_unreadable(), 0)))
-            } else {
-              self.download_parts(d, run, zipped, fid, fmtime, k)
-            }
-            return
-          }
-          came_part(ans.head.type_, "file", fmtime, expected, ans.bytes)
         }
       }
     },
   )
-  d.reads.push(read)
+  if !batch.settled && self.download_current(d, batch.run) {
+    d.reads.push(read)
+  } else {
+    read.cancel()
+  }
+}
+
+fn ClientCore::download_keep_part(self : ClientCore, batch : DownloadBatch, kind : String, type_ : String, at : Int64, bytes : Bytes, k : () -> Unit) -> Unit {
+  batch.writes += 1
+  self.drive_kept.keep_k(batch.fid, kind, batch.mtime, batch.size, type_, at, bytes, fn() -> Unit {
+    batch.writes -= 1
+    let after = batch.after_writes
+    if batch.writes == 0 {
+      batch.after_writes = None
+      match after {
+        Some(next) => next()
+        None => ()
+      }
+    }
+    k()
+  })
+}
+
+fn ClientCore::download_batch_changed(self : ClientCore, batch : DownloadBatch, head : PartHead, at : Int64, bytes : Bytes) -> Unit {
+  self.download_replace_batch(batch, fn() -> Unit { self.download_restart_changed(batch, head, at, bytes) })
+}
+
+/// Stop obsolete readers before waiting for writes that already started against the old file.
+fn ClientCore::download_replace_batch(self : ClientCore, batch : DownloadBatch, replace : () -> Unit) -> Unit {
+  batch.settled = true
+  batch.obsolete = true
+  download_stop_reads(batch.d)
+  let restart = fn() -> Unit {
+    if self.download_current(batch.d, batch.run) {
+      replace()
+    }
+  }
+  if batch.writes == 0 {
+    restart()
+  } else {
+    batch.after_writes = Some(restart)
+  }
+}
+
+fn ClientCore::download_restart_changed(self : ClientCore, batch : DownloadBatch, head : PartHead, at : Int64, bytes : Bytes) -> Unit {
+  let d = batch.d
+  d.size = head.total
+  if d.kind == "chat" {
+    self.download_note(d)
+    if bytes.length() == 0 && at < d.size {
+      (batch.done)(Err(file_fail(self.file_unreadable(), 0)))
+      return
+    }
+    self.drive_kept.keep_k(batch.fid, "chat", 0L, d.size, head.type_, at, bytes, fn() -> Unit {
+      self.download_parts(d, batch.run, batch.zipped, batch.fid, 0L, batch.done)
+    })
+    return
+  }
+  let now_mtime = head.mtime.unwrap_or(0L)
+  match d.made {
+    Some(m) if d.kind == "zip" => m.mtime = now_mtime
+    _ => d.mtime = now_mtime
+  }
+  self.download_note(d)
+  self.drive_kept.forget_k(batch.fid, fn() -> Unit {
+    if self.download_current(d, batch.run) {
+      self.download_fetch_all(d, batch.run, batch.done)
+    }
+  })
 }
 
 /// A part received as it comes (`downloads.ts` `receivedPart`): its pieces gathered (`heard` told how many came) and
@@ -960,6 +999,7 @@ pub fn ClientCore::downloads_resume(self : ClientCore) -> Unit {
       told_at: 0L,
       rate: 0L,
       flow: Flow::new(),
+      next_lane: 0,
       run: 0,
       reads: [],
     }

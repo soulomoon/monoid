@@ -516,3 +516,42 @@ test("zipFolder: the station's thread waits on no file, and nothing is deflated 
   }
   assert.ok(!readFileSync(new URL("../src/drive/zip.ts", import.meta.url), "utf8").includes("Sync("));
 });
+
+test("concurrent upload(replace=false) and rename to same target never overwrite winner", async () => {
+  const { root, drive } = place();
+
+  // 1) Two concurrent single-part uploads with replace=false to the exact same path:
+  //    one must succeed, one must fail with exists, and the winning payload must stay intact.
+  const u1 = drive.upload(root, "race.txt", "id-race-1", 0, 5, Buffer.from("FIRST"), false);
+  const u2 = drive.upload(root, "race.txt", "id-race-2", 0, 6, Buffer.from("SECOND"), false);
+  const upResults = await Promise.allSettled([u1, u2]);
+  const upOk = upResults.filter((r) => r.status === "fulfilled");
+  const upErr = upResults.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.equal(upOk.length, 1, "exactly one upload wins");
+  assert.equal(upErr.length, 1, "the second upload is rejected");
+  assert.ok(upErr[0]!.reason instanceof DriveError && upErr[0]!.reason.code === "exists");
+  const winnerContent = readFileSync(join(root, "race.txt"), "utf8");
+  assert.ok(winnerContent === "FIRST" || winnerContent === "SECOND");
+
+  // 2) Two concurrent renames from distinct sources to the exact same destination:
+  //    one wins, one fails with exists, destination has winner's bytes, loser source remains intact.
+  writeFileSync(join(root, "src-a.txt"), "ALPHA");
+  writeFileSync(join(root, "src-b.txt"), "BETA");
+  const r1 = drive.rename(root, "src-a.txt", "dst-race.txt");
+  const r2 = drive.rename(root, "src-b.txt", "dst-race.txt");
+  const renResults = await Promise.allSettled([r1, r2]);
+  const renOk = renResults.filter((r) => r.status === "fulfilled");
+  const renErr = renResults.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.equal(renOk.length, 1, "exactly one rename wins");
+  assert.equal(renErr.length, 1, "the second rename is rejected");
+  assert.ok(renErr[0]!.reason instanceof DriveError && renErr[0]!.reason.code === "exists");
+  const dstContent = readFileSync(join(root, "dst-race.txt"), "utf8");
+  if (dstContent === "ALPHA") {
+    assert.equal(existsSync(join(root, "src-a.txt")), false);
+    assert.equal(readFileSync(join(root, "src-b.txt"), "utf8"), "BETA");
+  } else {
+    assert.equal(dstContent, "BETA");
+    assert.equal(existsSync(join(root, "src-b.txt")), false);
+    assert.equal(readFileSync(join(root, "src-a.txt"), "utf8"), "ALPHA");
+  }
+});

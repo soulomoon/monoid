@@ -58,6 +58,7 @@ final class BarTiming {
 
     private static volatile Context context;
     private static volatile long lastUp;
+    private static volatile String coreKind = "";
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final Object lock = new Object();
     /** The places shown since the app started, and when each was last left (ns). */
@@ -83,11 +84,12 @@ final class BarTiming {
     }
 
     private static final class Switch {
-        final String from, to;
+        final String from, to, coreKind;
         final long tap, placed;
         final boolean touched, first;
         final Long awayMs;
         long built, frame;
+        Double decodeMs;
         boolean done;
         final LinkedHashMap<Integer, Topic> topics = new LinkedHashMap<>();
         /** The frames' times (ns, Choreographer's) from the tap until it is told: how the main thread kept up. */
@@ -103,9 +105,10 @@ final class BarTiming {
             }
         };
 
-        Switch(String from, String to, long tap, boolean touched, long placed, boolean first, Long awayMs) {
+        Switch(String from, String to, String coreKind, long tap, boolean touched, long placed, boolean first, Long awayMs) {
             this.from = from;
             this.to = to;
+            this.coreKind = coreKind;
             this.tap = tap;
             this.touched = touched;
             this.placed = placed;
@@ -139,6 +142,17 @@ final class BarTiming {
         if (e.getActionMasked() == MotionEvent.ACTION_UP) lastUp = e.getEventTime() * 1_000_000L;
     }
 
+    static void setCoreKind(String kind) {
+        coreKind = ("pion".equals(kind) || "ts".equals(kind)) ? kind : "";
+    }
+
+    static void setDecodeMs(double ms) {
+        if (ms < 0.0 || ms > 20_000_000.0) return;
+        synchronized (lock) {
+            if (on != null && !on.done) on.decodeMs = Math.round(ms * 100.0) / 100.0;
+        }
+    }
+
     /** A place's page put on the stack in place of {@code from}'s ("" none), at {@code now} (ns). */
     static void placed(String from, String to, long now) {
         Switch s;
@@ -152,7 +166,7 @@ final class BarTiming {
             long up = lastUp;
             boolean touched = up != 0L && now - up >= 0 && now - up <= TAP_MS * 1_000_000L;
             Long since = left.get(to);
-            s = new Switch(was, to, touched ? up : now, touched, now, seen.add(to), since != null ? (now - since) / 1_000_000L : null);
+            s = new Switch(was, to, coreKind, touched ? up : now, touched, now, seen.add(to), since != null ? (now - since) / 1_000_000L : null);
             on = s;
         }
         main.post(() -> Choreographer.getInstance().postFrameCallback(s.ticking));
@@ -237,6 +251,8 @@ final class BarTiming {
                 e.put("to", s.to);
                 e.put("first", s.first);
                 if (s.awayMs != null) e.put("away_ms", s.awayMs);
+                if (s.coreKind != null && !s.coreKind.isEmpty()) e.put("core_kind", s.coreKind);
+                if (s.decodeMs != null) e.put("core_decode_ms", s.decodeMs);
                 e.put("touched", s.touched);
                 put(e, "place_ms", ms(s.tap, s.placed));
                 // the end of the first frame's build that had the page (mbui builds a frame on its app thread, draws it on its GL thread),
@@ -265,7 +281,12 @@ final class BarTiming {
                     ts.put(j);
                 }
                 e.put("topics", ts);
-                android.util.Log.i(TAG, "bar_switch " + e);
+                String payload = e.toString();
+                android.util.Log.i(TAG, "bar_switch " + payload);
+                try {
+                    dev.invar.Native.post("native:bar.switch", payload);
+                } catch (Throwable ignored) {
+                }
                 send(at, e);
             } catch (Exception ignored) {
             }

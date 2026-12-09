@@ -1,0 +1,374 @@
+import "base_codec"
+import "host_shim"
+import "mesh_door"
+import "station_common"
+import "station_mesh"
+
+// Live per-peer disabled-relay policy held by the endpoint (`iroh.disabledRelays`, 1:1 with
+// `station/src/mesh/peer-relays.ts`): one set per peer station across all shared workspaces,
+// applied before any RPC or HTTP tunnel dial (so `iroh.connect` omits `disabledRelays` and
+// never overrides the live policy), updated in place when ways or rosters change without
+// closing healthy connections, and cleared when a peer leaves all rosters.
+// On a legacy endpoint without `iroh.disabledRelays`, falls back to per-dial `disabledRelays`.
+
+struct PeerDisabled {
+  relays : Array[String]
+  no_public : Bool
+}
+
+struct PeerRelayInflight {
+  key : String
+  deleting : Bool
+}
+
+enum PeerRelayWaiter {
+  WaitAsk(Exchange, Array[String], Array[String], Int64)
+  WaitTunnel(Tunnel, Array[String], Array[String])
+}
+
+struct PeerRelaysState {
+  mut supported : Bool
+  held : Map[String, String]
+  inflight : Map[String, PeerRelayInflight]
+  by_serial : Map[Int64, String]
+  waiters : Map[String, Array[PeerRelayWaiter]]
+  legacy_path_checks : Map[Int64, (Int64, String)]
+}
+
+fn PeerRelaysState::new() -> PeerRelaysState {
+  PeerRelaysState::{
+    supported: true,
+    held: Map::new(),
+    inflight: Map::new(),
+    by_serial: Map::new(),
+    waiters: Map::new(),
+    legacy_path_checks: Map::new(),
+  }
+}
+
+fn PeerRelaysState::reset(self : PeerRelaysState) -> Unit {
+  self.supported = true
+  self.held.clear()
+  self.inflight.clear()
+  self.by_serial.clear()
+  self.waiters.clear()
+  self.legacy_path_checks.clear()
+}
+
+/// Whether the connection's currently selected path goes through one of `disabled` relays (1:1 with `relays.ts` `goesThrough`).
+/// Accepts front `conn.seen` replies (`{"paths": [...]}`), shell `conn.paths` replies (`{"value": [...]}`), or raw arrays.
+fn selected_relay_goes_through(raw : base_codec::Json, disabled : Array[String]) -> Bool {
+  if disabled.length() == 0 { return false }
+  let arr = match raw {
+    Arr(xs) => xs
+    Obj(_) => match base_codec::json_get(raw, "paths") {
+      Some(Arr(xs)) => xs
+      _ => match base_codec::json_get(raw, "value") {
+        Some(Arr(xs)) => xs
+        _ => return false
+      }
+    }
+    _ => return false
+  }
+  for item in arr {
+    if !station_common::json_bool_field(item, "selected").unwrap_or(false) { continue }
+    let via = station_common::json_str_field(item, "relay").unwrap_or("")
+    if via == "" { return false }
+    let via_norm = station_mesh::same_url(via)
+    for u in disabled {
+      if station_mesh::same_url(u) == via_norm { return true }
+    }
+    return false
+  }
+  false
+}
+
+fn peer_disabled_key(d : Option[PeerDisabled]) -> String {
+  match d {
+    None => ""
+    Some(pd) => {
+      let norm : Array[String] = []
+      for u in pd.relays { norm.push(station_mesh::same_url(u)) }
+      norm.sort()
+      let sb = StringBuilder::new()
+      for i in 0..<norm.length() {
+        if i > 0 { sb.write_string(",") }
+        sb.write_string(norm[i])
+      }
+      sb.write_string("|")
+      sb.write_string(if pd.no_public { "1" } else { "0" })
+      sb.to_string()
+    }
+  }
+}
+
+fn peer_disabled_for(
+  roster : station_mesh::CloudRoster,
+  ways : station_mesh::WaysStore,
+  peer : String,
+) -> Option[PeerDisabled] {
+  let shared : Array[String] = []
+  for m in roster.memberships {
+    let mut found = false
+    for p in m.peers { if p.id == peer { found = true; break } }
+    if !found {
+      for r in m.rigs { if r.id == peer { found = true; break } }
+    }
+    if found { shared.push(m.workspace) }
+  }
+  if shared.length() == 0 { return None }
+  let relays = station_mesh::station_addr(roster, ways, peer, workspace=None).disabled_relays
+  let mut no_public = true
+  for ws in shared {
+    let view = ways.view(ws)
+    let off = ways.off_relays(ws)
+    if !station_common::str_array_contains(view.off, "ours") || off.length() == 0 {
+      no_public = false
+      break
+    }
+  }
+  Some(PeerDisabled::{ relays: relays, no_public: no_public })
+}
+
+fn peer_relays_unsupported_err(err : String) -> Bool {
+  err.contains("no operation") || err.contains("not a function") || err.contains("unknown op")
+}
+
+fn Plane::issue_peer_disabled(self : Plane, peer : String, policy : Option[PeerDisabled]) -> Unit {
+  if self.net.endpoint < 0L { return }
+  let relays = match policy { Some(pd) => pd.relays; None => [] }
+  let no_public = match policy { Some(pd) => pd.no_public; None => false }
+  let key = peer_disabled_key(policy)
+  let r_arr : Array[base_codec::Json] = []
+  for u in relays { r_arr.push(base_codec::json_str(u)) }
+  let args = base_codec::json_obj([
+    ("id", base_codec::json_int64(self.net.endpoint)),
+    ("peer", base_codec::json_str(peer)),
+    ("relays", base_codec::json_arr(r_arr)),
+    ("public", base_codec::json_bool(no_public)),
+  ])
+  let serial = self.issue(mesh_door::ShellEnvelope::{ op: "iroh.disabledRelays", args: args, bytes: None })
+  let pr = self.ways_sync.peer_relays
+  pr.inflight.set(peer, PeerRelayInflight::{ key: key, deleting: policy.is_none() })
+  pr.by_serial.set(serial, peer)
+}
+
+fn Plane::mesh_scope_for(self : Plane, workspace : String, peer : String) -> Option[String] {
+  if workspace == "" { return None }
+  match self.members.leaves.scopes.get(workspace) {
+    Some(snap) if snap.ready && snap.sid != "" && station_common::str_array_contains(snap.stations, peer) => Some(snap.sid)
+    _ => None
+  }
+}
+
+fn Plane::flush_peer_relay_waiters(self : Plane, peer : String, err : String, use_per_dial : Bool, now : Int64, secs : Int64) -> Unit {
+  let pr = self.ways_sync.peer_relays
+  let list = match pr.waiters.get(peer) { Some(xs) => xs; None => return }
+  let _ = pr.waiters.remove(peer)
+  for w in list {
+    match w {
+      WaitAsk(q, relays, ips, dial_id) => {
+        if q.pooled {
+          self.pool_dial_connect(q, relays, ips, use_per_dial, err, now, secs, dial_id=dial_id)
+        } else if err != "" {
+          self.end_unreached(q, err, now)
+        } else {
+          let off = if use_per_dial { self.dial_addr(q.workspace, peer, secs).disabled_relays } else { [] }
+          let mscope = self.mesh_scope_for(q.workspace, peer)
+          self.exchange(q, Connect, mesh_door::direct_iroh_connect(self.net.endpoint, peer, station_mesh::PEER_BYTES_ALPN, [station_mesh::PEER_ALPN], relays, ips=ips, disabled_relays=off, mesh_scope=mscope))
+        }
+      }
+      WaitTunnel(t, relays, ips) => {
+        if err != "" {
+          self.end_tunnel(t, err)
+        } else {
+          let off = if use_per_dial { self.dial_addr(t.workspace, peer, secs).disabled_relays } else { [] }
+          let mscope = self.mesh_scope_for(t.workspace, peer)
+          self.fwd_issue(Tunneling(t), mesh_door::direct_iroh_connect(self.net.endpoint, peer, station_mesh::PEER_HTTP_ALPN, [], relays, ips=ips, disabled_relays=off, mesh_scope=mscope))
+        }
+      }
+    }
+  }
+}
+
+fn peer_disabled_empty(d : Option[PeerDisabled]) -> Bool {
+  match d {
+    None => true
+    Some(pd) => pd.relays.length() == 0 && !pd.no_public
+  }
+}
+
+fn Plane::hold_peer_relays(self : Plane, peer : String, waiter : PeerRelayWaiter, secs : Int64) -> Unit {
+  let pr = self.ways_sync.peer_relays
+  if !pr.supported {
+    let xs = pr.waiters.get(peer).unwrap_or([])
+    xs.push(waiter)
+    pr.waiters.set(peer, xs)
+    self.flush_peer_relay_waiters(peer, "", true, 0L, secs)
+    return
+  }
+  let policy = peer_disabled_for(self.ways_roster(secs), self.effective_ways(secs), peer)
+  let key = peer_disabled_key(policy)
+  let already_held = match pr.held.get(peer) {
+    Some(was) => was == key
+    None => {
+      if peer_disabled_empty(policy) {
+        if policy.is_some() { pr.held.set(peer, key) }
+        true
+      } else {
+        false
+      }
+    }
+  }
+  if !pr.inflight.contains(peer) && already_held {
+    let xs = pr.waiters.get(peer).unwrap_or([])
+    xs.push(waiter)
+    pr.waiters.set(peer, xs)
+    self.flush_peer_relay_waiters(peer, "", false, 0L, secs)
+    return
+  }
+  let xs = pr.waiters.get(peer).unwrap_or([])
+  xs.push(waiter)
+  pr.waiters.set(peer, xs)
+  if !pr.inflight.contains(peer) {
+    self.issue_peer_disabled(peer, policy)
+  }
+}
+
+fn Plane::dial_peer_exchange(self : Plane, q : Exchange, relays : Array[String], ips : Array[String], secs : Int64, dial_id : Int64 = 0L) -> Unit {
+  self.hold_peer_relays(q.peer, PeerRelayWaiter::WaitAsk(q, relays, ips, dial_id), secs)
+}
+
+fn Plane::dial_peer_tunnel(self : Plane, t : Tunnel, relays : Array[String], ips : Array[String], secs : Int64) -> Unit {
+  self.hold_peer_relays(t.peer, PeerRelayWaiter::WaitTunnel(t, relays, ips), secs)
+}
+
+/// An inbound peer connection arrived: hold it to its disabled relays as dialed peers are.
+fn Plane::peer_relays_arrived(self : Plane, peer : String, secs : Int64) -> Unit {
+  let pr = self.ways_sync.peer_relays
+  if !pr.supported || self.net.endpoint < 0L || pr.inflight.contains(peer) { return }
+  let policy = peer_disabled_for(self.ways_roster(secs), self.effective_ways(secs), peer)
+  let key = peer_disabled_key(policy)
+  match pr.held.get(peer) {
+    Some(was) if was == key => return
+    None if peer_disabled_empty(policy) => {
+      if policy.is_some() { pr.held.set(peer, key) }
+      return
+    }
+    _ => ()
+  }
+  self.issue_peer_disabled(peer, policy)
+}
+
+/// Re-apply disabled relays to every held peer after a ways or roster change without closing healthy connections.
+/// Peers removed from all workspaces are released (empty set sent, removed from `held`).
+/// On a legacy endpoint without `iroh.disabledRelays`, closes active connections to peers whose relays were disabled
+/// so the next request redials with updated per-dial `disabledRelays`.
+fn Plane::sync_peer_relays(self : Plane, secs : Int64) -> Unit {
+  let pr = self.ways_sync.peer_relays
+  if self.net.endpoint < 0L { return }
+  let roster = self.ways_roster(secs)
+  let ways = self.effective_ways(secs)
+  if !pr.supported {
+    let checked : Map[Int64, Bool] = Map::new()
+    for id in self.net.active.keys() {
+      let q = match self.net.active.get(id) { Some(v) => v; None => continue }
+      if q.connection < 0L || checked.contains(q.connection) { continue }
+      checked.set(q.connection, true)
+      match peer_disabled_for(roster, ways, q.peer) {
+        Some(pd) if pd.relays.length() > 0 => {
+          let args = base_codec::json_obj([("id", base_codec::json_int64(q.connection))])
+          let serial = self.issue(mesh_door::ShellEnvelope::{ op: "conn.paths", args: args, bytes: None })
+          pr.legacy_path_checks.set(serial, (q.connection, q.peer))
+        }
+        _ => ()
+      }
+    }
+    for key in self.net.pool.conns.keys() {
+      let pc = match self.net.pool.conns.get(key) { Some(v) => v; None => continue }
+      if pc.conn < 0L || checked.contains(pc.conn) { continue }
+      checked.set(pc.conn, true)
+      match peer_disabled_for(roster, ways, pc.peer) {
+        Some(pd) if pd.relays.length() > 0 => {
+          let args = base_codec::json_obj([("id", base_codec::json_int64(pc.conn))])
+          let serial = self.issue(mesh_door::ShellEnvelope::{ op: "conn.paths", args: args, bytes: None })
+          pr.legacy_path_checks.set(serial, (pc.conn, pc.peer))
+        }
+        _ => ()
+      }
+    }
+    return
+  }
+  for peer in pr.held.keys() {
+    if pr.inflight.contains(peer) { continue }
+    let policy = peer_disabled_for(roster, ways, peer)
+    let key = peer_disabled_key(policy)
+    if pr.held.get(peer) == Some(key) { continue }
+    self.issue_peer_disabled(peer, policy)
+  }
+}
+
+/// Handle completion of an `iroh.disabledRelays` or legacy `conn.paths` call, else false.
+fn Plane::peer_relays_completed(self : Plane, d : host_shim::ShellDone, secs : Int64, now : Int64 = 0L) -> Bool {
+  let pr = self.ways_sync.peer_relays
+  match pr.legacy_path_checks.get(d.id) {
+    Some((conn_id, peer)) => {
+      let _ = pr.legacy_path_checks.remove(d.id)
+      // Re-evaluate current disabled relays so a relay re-enabled while the probe was in flight is never killed.
+      let current_disabled = match peer_disabled_for(self.ways_roster(secs), self.effective_ways(secs), peer) {
+        Some(pd) => pd.relays
+        None => []
+      }
+      if d.error == "" && selected_relay_goes_through(decoded(d.json), current_disabled) {
+        let matched : Array[Exchange] = []
+        let seen_conn : Map[Int64, Bool] = Map::new()
+        for aid in self.net.active.keys() {
+          match self.net.active.get(aid) {
+            Some(q) if q.connection == conn_id && !seen_conn.contains(q.call_id) => {
+              seen_conn.set(q.call_id, true)
+              matched.push(q)
+            }
+            _ => ()
+          }
+        }
+        for q in matched {
+          self.remove_active(q)
+          self.end_unreached(q, "relay disabled", now, stopped=true, relay_disabled=true, secs=secs)
+        }
+        if self.net.pool.by_conn.contains(conn_id) {
+          self.pool_evict_conn(conn_id, "its relay turned off", now=now, secs=secs)
+        }
+      }
+      return true
+    }
+    None => ()
+  }
+  let peer = match pr.by_serial.get(d.id) { Some(p) => p; None => return false }
+  let _ = pr.by_serial.remove(d.id)
+  let inflight = match pr.inflight.get(peer) { Some(i) => i; None => return true }
+  let _ = pr.inflight.remove(peer)
+  if d.error != "" {
+    if peer_relays_unsupported_err(d.error) {
+      pr.supported = false
+      pr.held.clear()
+      self.flush_peer_relay_waiters(peer, "", true, now, secs)
+    } else {
+      self.flush_peer_relay_waiters(peer, d.error, false, now, secs)
+    }
+    return true
+  }
+  if inflight.deleting {
+    let _ = pr.held.remove(peer)
+  } else {
+    pr.held.set(peer, inflight.key)
+  }
+  // Ways or roster may have changed while the policy call was in flight: re-apply before releasing waiters.
+  let latest = peer_disabled_for(self.ways_roster(secs), self.effective_ways(secs), peer)
+  let latest_key = peer_disabled_key(latest)
+  if latest_key != inflight.key {
+    self.issue_peer_disabled(peer, latest)
+    return true
+  }
+  self.flush_peer_relay_waiters(peer, "", false, now, secs)
+  true
+}

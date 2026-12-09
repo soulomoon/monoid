@@ -1,0 +1,369 @@
+import "base_codec"
+import "builders_core"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "readops_core"
+import "readops_local"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Coalesced writer for `transcript_lengths` (sessions/hub.ts `LENGTHS_GATHER_MS`, `noteLength`, `writeLengths`):
+// receives absolute transcript entry counts (`tail.length()` from `live.pion:2202` / `{"type":"length","n":...}`,
+// `GET /timeline`'s `end`, or authoritative on-disk chain length via off-actor `TranscriptLengthsReader`).
+// Each session's first length in this process is written at once; subsequent updates coalesce into a single
+// non-blocking multi-row `json_each` upsert every `LENGTHS_GATHER_MS` (exact 4 SQLite statements via `try_now_db`).
+// When another connection holds the SQLite write lock (`SQLITE_BUSY`), deferred entries not superseded by newer
+// updates are re-queued and retried on the next gather tick.
+
+let LENGTHS_GATHER_MS : Int64 = 5000L
+
+// Dedicated shell_call id for off-actor `TranscriptLengthsReader` (disjoint from `usage_shell_id`,
+// tar waiters `< -9000000000000000000L`, and `GROUP_SHELL_MIN = -8999999999999999999L`).
+let lengths_shell_id : Int64 = -9000000000000000000L
+
+fn transcript_path_sep() -> String {
+  if station_sys::os_name() == "win32" { "\\" } else { "/" }
+}
+
+struct TranscriptLengthsGatherer {
+  pending : Map[String, Int64]
+  written_once : Map[String, Bool]
+  counts : Map[String, Int64]
+  versions : Map[String, Int64]
+  reader : TranscriptLengthsReader
+  mut due_at : Option[Int64]
+  mut last_error : Option[String]
+}
+
+fn TranscriptLengthsGatherer::new(sep~ : String = transcript_path_sep()) -> TranscriptLengthsGatherer {
+  TranscriptLengthsGatherer::{
+    pending: Map::new(),
+    written_once: Map::new(),
+    counts: Map::new(),
+    versions: Map::new(),
+    reader: TranscriptLengthsReader::new(sep=sep),
+    due_at: None,
+    last_error: None,
+  }
+}
+
+fn TranscriptLengthsGatherer::request_refresh(self : TranscriptLengthsGatherer, session : String) -> Int64 {
+  self.reader.request(self, session)
+}
+
+fn TranscriptLengthsGatherer::bump_version(self : TranscriptLengthsGatherer, key : String) -> Int64 {
+  let next = self.versions.get(key).unwrap_or(0L) + 1L
+  self.versions.set(key, next)
+  next
+}
+
+fn write_transcript_lengths(db : sql_db::Db, pairs : Array[(String, Int64)], try_write : Bool) -> Result[Unit, sql_db::SqlError] {
+  if pairs.length() == 0 { return Ok(()) }
+  let arr : Array[base_codec::Json] = []
+  for pair in pairs {
+    arr.push(base_codec::json_arr([base_codec::json_str(pair.0), sql_db::int64_to_json(pair.1)]))
+  }
+  let payload = base_codec::json_stringify(base_codec::json_arr(arr))
+  let sql = "INSERT INTO transcript_lengths (session, n) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1) WHERE true ON CONFLICT(session) DO UPDATE SET n = excluded.n"
+  if try_write {
+    station_store::try_now_db(db, fn() -> Result[Unit, sql_db::SqlError] {
+      let _ = db.run(sql, [base_codec::json_str(payload)])?
+      Ok(())
+    })
+  } else {
+    let _ = db.run(sql, [base_codec::json_str(payload)])?
+    Ok(())
+  }
+}
+
+fn TranscriptLengthsGatherer::schedule(self : TranscriptLengthsGatherer, now_mono : Int64) -> Unit {
+  if self.due_at.is_none() {
+    self.due_at = Some(now_mono + LENGTHS_GATHER_MS)
+  }
+}
+
+fn TranscriptLengthsGatherer::report_write_error(self : TranscriptLengthsGatherer, w : Option[World], e : sql_db::SqlError) -> Unit {
+  let msg = "transcripts' lengths not written: " + e.message
+  self.last_error = Some(msg)
+  match w { Some(world) => io_eprintln(world, msg); None => () }
+}
+
+fn TranscriptLengthsGatherer::note_inner(self : TranscriptLengthsGatherer, db : sql_db::Db, key : String, n : Int64, now_mono : Int64, w~ : Option[World] = None) -> Unit {
+  let count = if n < 0L { 0L } else { n }
+  self.counts.set(key, count)
+  self.pending.set(key, count)
+  if !self.written_once.contains(key) {
+    self.written_once.set(key, true)
+    let _ = self.pending.remove(key)
+    match write_transcript_lengths(db, [(key, count)], true) {
+      Ok(_) => self.last_error = None
+      Err(e) if sql_db::is_busy(e) => {
+        if !self.pending.contains(key) { self.pending.set(key, count) }
+        self.schedule(now_mono)
+      }
+      Err(e) => self.report_write_error(w, e)
+    }
+    return
+  }
+  self.schedule(now_mono)
+}
+
+fn TranscriptLengthsGatherer::note(self : TranscriptLengthsGatherer, db : sql_db::Db, key : String, n : Int64, now_mono : Int64, w~ : Option[World] = None) -> Unit {
+  let _ = self.bump_version(key)
+  self.note_inner(db, key, n, now_mono, w=w)
+}
+
+/// Applies an off-actor `TranscriptLengthsReader` result if its monotonic `version` is still current
+/// (drops stale reads superseded by newer refreshes, `note()`, or `clear`).
+fn TranscriptLengthsGatherer::apply_read(self : TranscriptLengthsGatherer, db : sql_db::Db, key : String, version : Int64, n : Int64, now_mono : Int64, w~ : Option[World] = None) -> Bool {
+  if self.versions.get(key) != Some(version) { return false }
+  if self.counts.get(key) != Some(n) || !self.written_once.contains(key) {
+    self.note_inner(db, key, n, now_mono, w=w)
+  }
+  true
+}
+
+fn TranscriptLengthsGatherer::flush(self : TranscriptLengthsGatherer, db : sql_db::Db, now_mono : Int64, blocking~ : Bool = false, w~ : Option[World] = None) -> Unit {
+  self.due_at = None
+  if self.pending.length() == 0 { return }
+  let pairs : Array[(String, Int64)] = []
+  for k in self.pending.keys() {
+    match self.pending.get(k) { Some(n) => pairs.push((k, n)); None => () }
+  }
+  self.pending.clear()
+  match write_transcript_lengths(db, pairs, !blocking) {
+    Ok(_) => self.last_error = None
+    Err(e) if !blocking && sql_db::is_busy(e) => {
+      for pair in pairs {
+        if !self.pending.contains(pair.0) { self.pending.set(pair.0, pair.1) }
+      }
+      self.schedule(now_mono)
+    }
+    Err(e) => self.report_write_error(w, e)
+  }
+}
+
+fn TranscriptLengthsGatherer::tick(self : TranscriptLengthsGatherer, db : sql_db::Db, now_mono : Int64, w~ : Option[World] = None) -> Unit {
+  match self.due_at {
+    Some(at) if now_mono >= at => self.flush(db, now_mono, blocking=false, w=w)
+    _ => ()
+  }
+}
+
+fn TranscriptLengthsGatherer::delay(self : TranscriptLengthsGatherer, now_mono : Int64) -> Option[Int64] {
+  match self.due_at {
+    Some(at) => Some(if at > now_mono { at - now_mono } else { 0L })
+    None => None
+  }
+}
+
+fn TranscriptLengthsGatherer::note_live_payload(self : TranscriptLengthsGatherer, db : sql_db::Db, session : String, payload : String, now_mono : Int64, w~ : Option[World] = None) -> Bool {
+  if !payload.contains("\"length\"") { return false }
+  match base_codec::json_parse(payload) {
+    Ok(j) if field(j, "type") == "length" => {
+      match station_store::json_i64(prop(j, "n")) {
+        Some(n) => self.note(db, session, n, now_mono, w=w)
+        None => ()
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Whether a live step payload from `runner.pion` / `bridge_common.pion` carries a real
+/// `live_wire` step lifecycle event (`{"type":"step","event":{"kind":"start"|"end"|"finish",...}}`).
+fn is_live_step_refresh_payload(payload : String) -> Bool {
+  if !payload.contains("\"step\"") { return false }
+  match base_codec::json_parse(payload) {
+    Ok(j) if field(j, "type") == "step" => {
+      let k = field(prop(j, "event"), "kind")
+      k == "start" || k == "end" || k == "finish"
+    }
+    _ => false
+  }
+}
+
+/// Off-actor coalesced transcript chain length reader (mirrors `UsageCounter::serve`):
+/// owns its own SQLite attachment and a routed `ShellClient` using `lengths_shell_id` so it never
+/// blocks the sessions actor on disk I/O and never calls `host_shim::wait` on the actor's queue.
+struct TranscriptLengthsPending {
+  items : Map[String, Int64]
+  mut wake_pending : Bool
+}
+
+struct TranscriptLengthsReader {
+  pending : Mutex[TranscriptLengthsPending]
+  undelivered : Mutex[Map[String, (Int64, Int64)]]
+  wake : Channel[Bool]
+  done : Channel[UsageCompletion]
+  sep : String
+}
+
+fn TranscriptLengthsReader::new(sep~ : String = transcript_path_sep()) -> TranscriptLengthsReader {
+  TranscriptLengthsReader::{
+    pending: Mutex::new(TranscriptLengthsPending::{ items: Map::new(), wake_pending: false }),
+    undelivered: Mutex::new(Map::new()),
+    wake: Channel::new(1),
+    done: Channel::new(1),
+    sep: sep,
+  }
+}
+
+fn TranscriptLengthsReader::request(self : TranscriptLengthsReader, lengths : TranscriptLengthsGatherer, session : String) -> Int64 {
+  let ver = lengths.bump_version(session)
+  let p = self.pending.lock()
+  let notify = !p.wake_pending
+  if notify { p.wake_pending = true }
+  p.items.set(session, ver)
+  self.pending.unlock()
+  if notify { let _ = self.wake.send(true) }
+  ver
+}
+
+fn TranscriptLengthsReader::drain_pending(self : TranscriptLengthsReader, clear_wake~ : Bool = false) -> Array[(String, Int64)] {
+  let p = self.pending.lock()
+  let out : Array[(String, Int64)] = []
+  for k in p.items.keys() {
+    match p.items.get(k) { Some(v) => out.push((k, v)); None => () }
+    let _ = p.items.remove(k)
+  }
+  if clear_wake { p.wake_pending = false }
+  self.pending.unlock()
+  out
+}
+
+fn TranscriptLengthsReader::complete_shell(self : TranscriptLengthsReader, d : host_shim::ShellDone) -> Unit {
+  let _ = self.done.send(UsageCompletion::{
+    error: d.error,
+    json: d.json,
+    bytes: match d.bytes { Some(b) => Some(base_codec::base64_encode(b)); None => None },
+  })
+}
+
+fn TranscriptLengthsReader::close(self : TranscriptLengthsReader) -> Unit {
+  self.wake.close()
+  self.done.close()
+}
+
+fn TranscriptLengthsReader::routed_client(self : TranscriptLengthsReader, stop : host_runtime::CancelToken) -> builders_core::ShellClient {
+  builders_core::ShellClient::new(routed=Some(fn(op : String, raw : String, payload : Option[Bytes]) -> Result[host_shim::ShellDone, builders_core::ShellError] {
+    if host_runtime::cancelled(stop) { return Err(builders_core::shell_error("station stopping")) }
+    host_shim::shell_call(lengths_shell_id, op, raw, payload)
+    match self.done.recv() {
+      Some(d) => Ok(host_shim::ShellDone::{
+        id: lengths_shell_id,
+        error: d.error,
+        json: d.json,
+        bytes: match d.bytes { Some(b) => base_codec::base64_decode(b); None => None },
+      })
+      None => Err(builders_core::shell_error("station stopping"))
+    }
+  }))
+}
+
+fn TranscriptLengthsReader::record_undelivered(self : TranscriptLengthsReader, session : String, ver : Int64, n : Int64) -> Unit {
+  let m = self.undelivered.lock()
+  match m.get(session) {
+    Some((prev_ver, _)) if prev_ver > ver => ()
+    _ => m.set(session, (ver, n))
+  }
+  self.undelivered.unlock()
+}
+
+fn TranscriptLengthsReader::has_undelivered(self : TranscriptLengthsReader) -> Bool {
+  let m = self.undelivered.lock()
+  let has = m.length() > 0
+  self.undelivered.unlock()
+  has
+}
+
+fn TranscriptLengthsReader::flush_undelivered(self : TranscriptLengthsReader, box : host_runtime::Mailbox[Request]) -> Unit {
+  let m = self.undelivered.lock()
+  for session in m.keys() {
+    match m.get(session) {
+      Some((ver, n)) => {
+        if box.try_send(Request::TranscriptLengthRead(session, ver, n)) {
+          wake()
+          let _ = m.remove(session)
+        }
+      }
+      None => ()
+    }
+  }
+  self.undelivered.unlock()
+}
+
+/// Handover drain: apply any latest completed reads still waiting for mailbox space directly into `lengths` before flushing SQLite.
+fn TranscriptLengthsReader::drain_undelivered_into(self : TranscriptLengthsReader, lengths : TranscriptLengthsGatherer, db : sql_db::Db, now_mono : Int64) -> Unit {
+  let m = self.undelivered.lock()
+  let items : Array[(String, Int64, Int64)] = []
+  for session in m.keys() {
+    match m.get(session) {
+      Some((ver, n)) => items.push((session, ver, n))
+      None => ()
+    }
+    let _ = m.remove(session)
+  }
+  self.undelivered.unlock()
+  for it in items {
+    let _ = lengths.apply_read(db, it.0, it.1, it.2, now_mono)
+  }
+}
+
+fn TranscriptLengthsReader::serve(self : TranscriptLengthsReader, w : World, data : String, stop : host_runtime::CancelToken, box : host_runtime::Mailbox[Request]) -> Unit {
+  if data == "" { return }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => { io_eprintln(w, "transcript_lengths reader db attach: " + e.message); return }
+  }
+  let state = readops_core::ReaderState::new(self.routed_client(stop), self.sep)
+  while !host_runtime::cancelled(stop) {
+    let (awake, woke_from_chan) = if !self.has_undelivered() {
+      let ok = self.wake.recv().is_some()
+      (ok, ok)
+    } else {
+      match self.wake.recv_timeout(20L) {
+        Ok(None) => (false, false)
+        Ok(Some(_)) => (true, true)
+        Err(_) => (true, false)
+      }
+    }
+    if !awake || host_runtime::cancelled(stop) { break }
+    let batch = self.drain_pending(clear_wake=woke_from_chan)
+    for item in batch {
+      if host_runtime::cancelled(stop) { break }
+      let (session, ver) = item
+      match readops_local::session_transcript_length(db, state, data, session) {
+        Some(n) => self.record_undelivered(session, ver, n)
+        None => ()
+      }
+    }
+    self.flush_undelivered(box)
+  }
+  self.flush_undelivered(box)
+  db.close()
+}
+
+fn actor_trace_and_lengths_wait_ms(wait_ms : Int64, traces : host_mesh::Traces, lengths : TranscriptLengthsGatherer, now_mono : Int64) -> Int64 {
+  let mut best = wait_ms
+  let trace_ms = traces.next_flush_delay_ms()
+  if trace_ms >= 0L && (best < 0L || trace_ms < best) { best = trace_ms }
+  match lengths.delay(now_mono) {
+    Some(d) if best < 0L || d < best => best = d
+    _ => ()
+  }
+  best
+}
+
+fn telemetry_traces_cfg(w : World, data : String) -> Option[base_codec::Json] {
+  match base_codec::json_parse(fs_read(w, data + "/config.json").unwrap_or("")) {
+    Ok(doc) => match base_codec::json_get(doc, "telemetry") {
+      Some(t) => base_codec::json_get(t, "traces")
+      None => None
+    }
+    Err(_) => None
+  }
+}

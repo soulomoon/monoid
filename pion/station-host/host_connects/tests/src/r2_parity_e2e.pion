@@ -1,0 +1,708 @@
+import "base_codec"
+import "grant_proto"
+import "host_connects"
+import "host_devices"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn r2_send_cmd(
+  box : host_runtime::Mailbox[host_sessions::Request],
+  cmd : host_sessions::Command,
+) -> Channel[host_http::Reply] {
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  if !box.try_send(host_sessions::Request::Http(cmd, host_http::Pending::waiting(ch))) {
+    let _ = ch.send(host_http::Reply::{ status: 503, body: "mailbox full" })
+  } else {
+    host_sessions::wake()
+  }
+  ch
+}
+
+fn r2_wait_reply(ch : Channel[host_http::Reply], ms : Int64, label : String) -> Result[host_http::Reply, String] {
+  match ch.recv_timeout(ms) {
+    Ok(Some(r)) => Ok(r)
+    Ok(None) => Err(label + ": channel closed")
+    Err(_) => Err(label + ": timed out")
+  }
+}
+
+fn r2_mcp_body(id : Int, name : String, args : Array[(String, base_codec::Json)]) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("jsonrpc", base_codec::json_str("2.0")),
+    ("id", base_codec::json_int(id)),
+    ("method", base_codec::json_str("tools/call")),
+    ("params", base_codec::json_obj([
+      ("name", base_codec::json_str(name)),
+      ("arguments", base_codec::json_obj(args)),
+    ])),
+  ]))
+}
+
+// ── 1. cold-shutdown live `host_sessions::run` actor E2E ──
+// Exercises REAL `Command::DeleteSession`, `Request::Lease`, `Request::Release`,
+// `session_maintenance_for_box`, and actor shutdown settling in-flight archive & restore work.
+fn test_cold_shutdown_live_actor_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/cold-shutdown-live"
+  let room1 = data + "/sessions/chat/cs1"
+  let ws1 = room1 + "/workspace"
+  let room2 = data + "/sessions/chat/cs2"
+  let ws2 = room2 + "/workspace"
+  let room3 = data + "/sessions/chat/cs3"
+  let ws3 = room3 + "/workspace"
+  for d in [data + "/mesh", ws1, ws2, ws3] {
+    if !station_sys::mkdir_p(d) { return Err("mkdir " + d) }
+  }
+  let cloud_json = "{\"origin\":\"https://still.fail\",\"station\":\"st-cs\",\"workspace\":\"ws-cs\",\"workspaceName\":\"Team\",\"name\":\"cs\",\"token\":\"tok\",\"relayUrls\":[],\"peers\":[]}"
+  if !station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()) {
+    return Err("write cloud.json failed")
+  }
+  match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => {
+      let _ = st.db.run("CREATE TABLE IF NOT EXISTS signin_asks (id TEXT PRIMARY KEY, session TEXT, status TEXT, body TEXT)", [])
+      for item in [("chat:cs1", ws1, "t1"), ("chat:cs2", ws2, "t2"), ("chat:cs3", ws3, "t3")] {
+        match st.db.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,created_by) VALUES(?1,'ember',?1,'claude','cc','m',?2,?3,0,100,100,'pat@example.com')",
+          [base_codec::json_str(item.0), base_codec::json_str(item.1), base_codec::json_str(item.2)],
+        ) {
+          Ok(_) => ()
+          Err(e) => { st.close(); return Err("insert " + item.0 + ": " + e.message) }
+        }
+      }
+      st.close()
+    }
+    Err(e) => return Err("Store::open: " + e.message)
+  }
+
+  let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let admin = admin_res?
+  let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let events = events_res?
+  let req_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+  let req_box = req_res?
+  let ready : Channel[Bool] = Channel::new(1)
+  let sessions_exited : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let mut err_msg : Option[String] = None
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data, "", 0, admin, events, req_box, ready, stop)
+      let _ = sessions_exited.send(true)
+    })
+    match ready.recv_timeout(15000L) {
+      Ok(Some(true)) => ()
+      _ => { err_msg = Some("host_sessions::run did not become ready"); host_runtime::cancel(stop); return }
+    }
+
+    // (A) Active archive holds real Lease on chat:cs1 -> real DeleteSession defers, queued Lease is refused (packs == 1),
+    //     then Release wakes DeleteSession -> 200 and removes room1!
+    let lease1 : Channel[Bool] = Channel::new(1)
+    if !req_box.try_send(host_sessions::Request::Lease("chat:cs1", 100L, false, lease1)) {
+      err_msg = Some("send lease1 failed"); host_runtime::cancel(stop); return
+    }
+    host_sessions::wake()
+    if lease1.recv_timeout(5000L) != Ok(Some(true)) {
+      err_msg = Some("lease1 must succeed"); host_runtime::cancel(stop); return
+    }
+    let del1 = r2_send_cmd(req_box, host_sessions::Command::DeleteSession("chat:cs1"))
+    // Give actor a beat to process DeleteSession and park it on close_waiters.
+    match del1.recv_timeout(120L) {
+      Ok(Some(r)) => { err_msg = Some("DeleteSession must wait while archive lease held, got status=" + r.status.to_string()); host_runtime::cancel(stop); return }
+      Ok(None) => { err_msg = Some("del1 closed early"); host_runtime::cancel(stop); return }
+      Err(_) => ()
+    }
+    // Queued archive behind active one must be refused because closing is now set.
+    let lease1_queued : Channel[Bool] = Channel::new(1)
+    let _ = req_box.try_send(host_sessions::Request::Lease("chat:cs1", 100L, false, lease1_queued))
+    host_sessions::wake()
+    if lease1_queued.recv_timeout(5000L) != Ok(Some(false)) {
+      err_msg = Some("queued archive lease must be refused once DeleteSession began closing"); host_runtime::cancel(stop); return
+    }
+    if !station_sys::write_file_mode(ws1 + "/archive-writing", "archive".to_bytes(), 384, false) {
+      err_msg = Some("write archive-writing failed"); host_runtime::cancel(stop); return
+    }
+    let _ = req_box.try_send(host_sessions::Request::Release("chat:cs1"))
+    host_sessions::wake()
+    match r2_wait_reply(del1, 5000L, "DeleteSession cs1") {
+      Ok(r) if r.status == 200 => ()
+      Ok(r) => { err_msg = Some("DeleteSession cs1 expected 200, got " + r.status.to_string() + ": " + r.body); host_runtime::cancel(stop); return }
+      Err(e) => { err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if station_sys::lstat_raw(room1).is_some() {
+      err_msg = Some("room1 must be removed after DeleteSession 200"); host_runtime::cancel(stop); return
+    }
+
+    // (B) Failing archive releases lease via Release -> real DeleteSession still returns 200!
+    let fail_started : Channel[Bool] = Channel::new(1)
+    let fail_release : Channel[Bool] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let maint = host_sessions::session_maintenance_for_box(w, data, req_box)
+      let _ = (maint.with_idle)("chat:cs2", 100L, fn() -> Result[Unit, String] {
+        let _ = fail_started.send(true)
+        let _ = fail_release.recv_timeout(5000L)
+        Err("archive failed")
+      })
+    })
+    if fail_started.recv_timeout(5000L) != Ok(Some(true)) {
+      err_msg = Some("failing archive did not start"); host_runtime::cancel(stop); return
+    }
+    let del2 = r2_send_cmd(req_box, host_sessions::Command::DeleteSession("chat:cs2"))
+    let _ = fail_release.send(true)
+    match r2_wait_reply(del2, 5000L, "DeleteSession cs2") {
+      Ok(r) if r.status == 200 => ()
+      Ok(r) => { err_msg = Some("DeleteSession cs2 expected 200 after failing archive, got " + r.status.to_string() + ": " + r.body); host_runtime::cancel(stop); return }
+      Err(e) => { err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if station_sys::lstat_raw(room2).is_some() {
+      err_msg = Some("room2 must be removed after failing archive released"); host_runtime::cancel(stop); return
+    }
+
+    // (C) Real `host_sessions::run` shutdown MUST NOT return while an active archive lease is writing:
+    //     block archive on `arch_release`, cancel `stop`, prove `sessions_exited` stays blocked for 150ms,
+    //     then release archive -> writes file & releases -> `host_sessions::run` exits cleanly!
+    let arch_started : Channel[Bool] = Channel::new(1)
+    let arch_release : Channel[Bool] = Channel::new(1)
+    let arch_done : Channel[Bool] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let maint = host_sessions::session_maintenance_for_box(w, data, req_box)
+      let _ = (maint.with_idle)("chat:cs3", 100L, fn() -> Result[Unit, String] {
+        let _ = arch_started.send(true)
+        let _ = arch_release.recv_timeout(5000L)
+        let _ = station_sys::write_file_mode(ws3 + "/shutdown-archive", "archive".to_bytes(), 384, false)
+        let _ = arch_done.send(true)
+        Ok(())
+      })
+    })
+    if arch_started.recv_timeout(5000L) != Ok(Some(true)) {
+      err_msg = Some("shutdown archive did not start"); host_runtime::cancel(stop); return
+    }
+    host_runtime::cancel(stop)
+    match sessions_exited.recv_timeout(150L) {
+      Ok(Some(_)) => {
+        let _ = arch_release.send(true)
+        err_msg = Some("host_sessions::run returned early before in-flight archive finished writing")
+        return
+      }
+      _ => ()
+    }
+    let _ = arch_release.send(true)
+    if arch_done.recv_timeout(5000L) != Ok(Some(true)) {
+      err_msg = Some("shutdown archive did not finish writing")
+      return
+    }
+    if sessions_exited.recv_timeout(5000L) != Ok(Some(true)) {
+      err_msg = Some("host_sessions::run did not exit after archive released")
+    }
+  })
+
+  admin.release(w)
+  events.release(w)
+  req_box.release(w)
+  if let Some(e) = err_msg { return Err(e) }
+  // After scope (and host_sessions::run + in-flight archive) settled, removing data leaves no recreated directory.
+  if host_upkeep::remove_tree_under_root(base, data).is_err() {
+    return Err("failed to remove cold-shutdown data dir")
+  }
+  if station_sys::lstat_raw(data).is_some() {
+    return Err("data dir recreated after shutdown")
+  }
+
+  // (D) Real `settle_for_handover` inside `host_sessions::run`:
+  //     Pre-queue `Request::Release` and `Request::ReleaseStopped` in `req_box` (without `wake()`)
+  //     right before `cancel(stop)` so `settle_for_handover` (handover_file.pion:410) drains them.
+  //     If `settle_for_handover` swallows `Release` in `refuse_stopping`, `has_active_leases()` deadlocks!
+  let data_d = base + "/cold-shutdown-handover-drain"
+  let ws_d1 = data_d + "/sessions/chat/hd1/workspace"
+  let ws_d2 = data_d + "/sessions/chat/hd2/workspace"
+  for d in [data_d + "/mesh", ws_d1, ws_d2] {
+    if !station_sys::mkdir_p(d) { return Err("mkdir " + d) }
+  }
+  if !station_sys::write_file_atomic(data_d + "/mesh/cloud.json", cloud_json.to_bytes()) {
+    return Err("write cloud.json (D) failed")
+  }
+  match station_store::Store::open(data_d + "/stillfail.db") {
+    Ok(st) => {
+      let _ = st.db.run("CREATE TABLE IF NOT EXISTS signin_asks (id TEXT PRIMARY KEY, session TEXT, status TEXT, body TEXT)", [])
+      for item in [("chat:hd1", ws_d1, "td1"), ("chat:hd2", ws_d2, "td2")] {
+        let _ = st.db.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,created_by) VALUES(?1,'ember',?1,'claude','cc','m',?2,?3,0,100,100,'pat@example.com')",
+          [base_codec::json_str(item.0), base_codec::json_str(item.1), base_codec::json_str(item.2)],
+        )
+      }
+      st.close()
+    }
+    Err(e) => return Err("Store::open (D): " + e.message)
+  }
+  let admin_d_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let admin_d = admin_d_res?
+  let events_d_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let events_d = events_d_res?
+  let req_d_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+  let req_d = req_d_res?
+  let ready_d : Channel[Bool] = Channel::new(1)
+  let exited_d : Channel[Bool] = Channel::new(1)
+  let stop_d = host_runtime::CancelToken::new()
+  let mut err_d : Option[String] = None
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_d, "", 0, admin_d, events_d, req_d, ready_d, stop_d)
+      let _ = exited_d.send(true)
+    })
+    match ready_d.recv_timeout(15000L) {
+      Ok(Some(true)) => ()
+      _ => { err_d = Some("host_sessions::run (D) not ready"); host_runtime::cancel(stop_d); return }
+    }
+    // Acquire Lease on chat:hd1 and HoldStopped on chat:hd2.
+    let l_hd1 : Channel[Bool] = Channel::new(1)
+    let _ = req_d.try_send(host_sessions::Request::Lease("chat:hd1", 100L, false, l_hd1))
+    host_sessions::wake()
+    if l_hd1.recv_timeout(5000L) != Ok(Some(true)) {
+      err_d = Some("Lease chat:hd1 failed"); host_runtime::cancel(stop_d); return
+    }
+    let h_hd2 : Channel[Bool] = Channel::new(1)
+    let _ = req_d.try_send(host_sessions::Request::HoldStopped("chat:hd2", h_hd2))
+    host_sessions::wake()
+    if h_hd2.recv_timeout(5000L) != Ok(Some(true)) {
+      err_d = Some("HoldStopped chat:hd2 failed"); host_runtime::cancel(stop_d); return
+    }
+    // Queue Release + ReleaseStopped WITHOUT wake(), then immediately cancel(stop_d) so the actor exits
+    // its main loop and drains both messages inside real `settle_for_handover`.
+    let _ = req_d.try_send(host_sessions::Request::Release("chat:hd1"))
+    let _ = req_d.try_send(host_sessions::Request::ReleaseStopped("chat:hd2"))
+    host_runtime::cancel(stop_d)
+    match exited_d.recv_timeout(2000L) {
+      Ok(Some(true)) => ()
+      _ => {
+        // Unblock shutdown if mutated settle_for_handover swallowed Release so scope can join cleanly.
+        let _ = req_d.try_send(host_sessions::Request::Release("chat:hd1"))
+        let _ = req_d.try_send(host_sessions::Request::ReleaseStopped("chat:hd2"))
+        host_sessions::wake()
+        err_d = Some("settle_for_handover swallowed pre-queued Release/ReleaseStopped and deadlocked shutdown")
+      }
+    }
+  })
+  admin_d.release(w)
+  events_d.release(w)
+  req_d.release(w)
+  let _ = host_upkeep::remove_tree_under_root(base, data_d)
+  match err_d { Some(e) => Err(e); None => Ok(()) }
+}
+
+// ── 2. adb-grants live `host_sessions::run` + `host_devices::DevicesService` + `mcp_devices_connects.pion` E2E ──
+fn test_adb_grants_live_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/adb-grants-live"
+  let ws_a = data + "/sessions/chat/ag1/workspace"
+  let ws_b = data + "/sessions/chat/ag2/workspace"
+  for d in [data + "/mesh", ws_a, ws_b] {
+    if !station_sys::mkdir_p(d) { return Err("mkdir " + d) }
+  }
+  let cloud_json = "{\"origin\":\"https://still.fail\",\"station\":\"st-ag\",\"workspace\":\"ws-home\",\"workspaceName\":\"Team\",\"name\":\"ag\",\"token\":\"tok\",\"relayUrls\":[],\"peers\":[]}"
+  if !station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()) {
+    return Err("write cloud.json failed")
+  }
+  match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => {
+      let sqls = [
+        "CREATE TABLE IF NOT EXISTS signin_asks (id TEXT PRIMARY KEY, session TEXT, status TEXT, body TEXT)",
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,ws,token,running,created_at,last_active_at,created_by) VALUES('chat:ag1','ember','chat:ag1','claude','cc','m','" + ws_a + "','ws-orig','tok-ag1',0,100,100,'pat@example.com')",
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,ws,token,running,created_at,last_active_at,created_by) VALUES('chat:ag2','ember','chat:ag2','claude','cc','m','" + ws_b + "','ws-orig','tok-ag2',0,100,100,'pat@example.com')",
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(101,'stillfail','CHAT','101.0','Phone Chat 1',100)",
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(101,'chat:ag1','ember',100)",
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(102,'stillfail','CHAT','102.0','Phone Chat 2',100)",
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(102,'chat:ag2','ember',100)",
+      ]
+      for q in sqls {
+        match st.db.run(q, []) {
+          Ok(_) => ()
+          Err(e) => { st.close(); return Err("seed sql failed: " + e.message) }
+        }
+      }
+      st.close()
+    }
+    Err(e) => return Err("Store::open: " + e.message)
+  }
+
+  let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let admin = admin_res?
+  let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let events = events_res?
+  let req_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+  let req_box = req_res?
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let dev_stop = host_runtime::CancelToken::new()
+  let plane = host_mesh::PlaneInbox::new()
+  let mut err_msg : Option[String] = None
+
+  scope(w, fn(s : Scope) -> Unit {
+    let dev_svc = match host_devices::DevicesService::start(
+      w, s,
+      host_devices::DevicesConfig::{ db_path: data + "/stillfail.db", home_workspace: "ws-home", self_pid: getpid() },
+      dev_stop,
+    ) {
+      Ok(d) => d
+      Err(e) => { err_msg = Some("DevicesService::start: " + e); host_runtime::cancel(stop); return }
+    }
+    let ev_q = host_devices::DeviceEventsQueue::new()
+    dev_svc.subscribe_device_events(ev_q)
+
+    let dev_for_sessions = dev_svc.clone()
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data, "", 0, admin, events, req_box, ready, stop, plane=Some(plane_c), devices=Some(move dev_for_sessions))
+    })
+    match ready.recv_timeout(15000L) {
+      Ok(Some(true)) => ()
+      _ => { err_msg = Some("host_sessions::run did not become ready"); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let (mq_opt, _) = w7b_drain_plane_queues(w, plane)
+    let (mq, mq_wid) = match mq_opt {
+      Some(pair) => pair
+      None => { err_msg = Some("missing MemberQueue from plane"); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+
+    // (A) Real MCP `phone_use` ask -> creates pending request; second MCP `phone_use` MUST reuse same request id!
+    let r1 = match r2_wait_reply(
+      r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-ag1", r2_mcp_body(1, "phone_use", [("reason", base_codec::json_str("debug app"))]))),
+      10000L, "mcp phone_use 1",
+    ) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some(e); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    if r1.status != 200 || r1.body.contains("\"isError\":true") {
+      err_msg = Some("phone_use 1 failed: " + r1.status.to_string() + " " + r1.body)
+      dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    let r2 = match r2_wait_reply(
+      r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-ag1", r2_mcp_body(2, "phone_use", [("reason", base_codec::json_str("debug app again"))]))),
+      10000L, "mcp phone_use 2 reuse",
+    ) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some(e); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    if r2.status != 200 || r2.body.contains("\"isError\":true") {
+      err_msg = Some("phone_use 2 reuse failed: " + r2.status.to_string() + " " + r2.body)
+      dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    // Check SQLite has exactly 1 pending row for chat:ag1 (reused, not duplicated).
+    let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+      Ok(d) => d
+      Err(e) => { err_msg = Some("attach db: " + e.message); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let rows1 = db.all("SELECT id FROM adb_requests WHERE session='chat:ag1' AND status='pending'", []).unwrap_or([])
+    if rows1.length() != 1 {
+      err_msg = Some("expected 1 reused pending request for chat:ag1, got " + rows1.length().to_string())
+      db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+
+    // (B) Real MCP `phone_use { reask: true }` while own card is still open MUST reuse it 1 -> 1 (same id & ts, 0 closed)!
+    let r_reask = match r2_wait_reply(
+      r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-ag1", r2_mcp_body(3, "phone_use", [("reask", base_codec::json_bool(true)), ("reason", base_codec::json_str("reask ping"))]))),
+      10000L, "mcp phone_use reask",
+    ) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some(e); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    if r_reask.status != 200 || r_reask.body.contains("\"isError\":true") || !r_reask.body.contains("reask") {
+      err_msg = Some("phone_use reask failed: " + r_reask.body)
+      db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    let cards_101 = db.all("SELECT n FROM entries WHERE thread=101 AND card IS NOT NULL", []).unwrap_or([])
+    let closed_101 = db.all("SELECT n FROM closed_cards WHERE thread=101", []).unwrap_or([])
+    if cards_101.length() != 1 || closed_101.length() != 0 {
+      err_msg = Some("phone_use reask while own card open must keep 1 -> 1 cards and 0 closed, got cards=" + cards_101.length().to_string() + " closed=" + closed_101.length().to_string())
+      db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+
+    // (B2) 2-owner + 2-same-name-phone regression for `device_use { device, done: true }`:
+    //      seed a second pending request for kim@example.com in chat:ag1 ->
+    //      1) `device_use { device: "UnknownPhone", done: true }` (unregistered) MUST NOT release either owner (stays 2)!
+    //      2) Share 2 phones both named "Pixel 9" (serials ser-pat & ser-kim) ->
+    //         `device_use { device: "Pixel 9", done: true }` MUST refuse as ambiguous and keep BOTH pending (2 -> 2)!
+    //      3) `device_use { device: "ser-pat", done: true }` (unique serial) releases ONLY pat (leaves 1 for kim)!
+    //      4) `device_use { done: true }` releases remaining kim (pending == 0)!
+    let kim_req = grant_proto::PhoneRequestRecord::{
+      id: "pr-kim-ag1", session: "chat:ag1", chat: "Phone Chat 1", owner: "kim@example.com",
+      reason: "kim phone", at: 100L, status: grant_proto::GrantStatus::Pending,
+      grant_scope: None, exp: None, thread: Some(101L), card_ts: None, why: None,
+      last_used_at: None, signed: None, link: None, told_link: None,
+    }
+    match dev_svc.ask_phone_grant(kim_req) {
+      Ok(_) => ()
+      Err(e) => { err_msg = Some("seed kim pending: " + e); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let r_unknown_done = match r2_wait_reply(
+      r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-ag1", r2_mcp_body(4, "device_use", [("device", base_codec::json_str("UnknownPhone")), ("done", base_codec::json_bool(true))]))),
+      10000L, "mcp device_use unknown done",
+    ) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some(e); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let rows_after_unknown = db.all("SELECT id FROM adb_requests WHERE session='chat:ag1' AND status='pending'", []).unwrap_or([])
+    if !r_unknown_done.body.contains("\"isError\":true") || rows_after_unknown.length() != 2 {
+      err_msg = Some("unknown device_use done must refuse without releasing any owner, got pending=" + rows_after_unknown.length().to_string() + " body=" + r_unknown_done.body)
+      db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    // Share two same-name phones ("Pixel 9") owned by pat & kim with distinct serials (ser-pat, ser-kim).
+    let ph_ln = tcp_listen(w, "127.0.0.1", 0)
+    if ph_ln < 0 { err_msg = Some("tcp_listen phone share failed"); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    let ph_port = tcp_local_port(w, ph_ln)
+    let ph_c1 = tcp_connect(w, "127.0.0.1", ph_port)
+    let ph_s1 = tcp_accept(w, ph_ln)
+    let _ = tcp_write(w, ph_c1, "{\"op\":\"share\",\"serial\":\"ser-pat\",\"device\":\"Pixel 9\",\"android\":\"15\"}\n")
+    match dev_svc.share_phone(ph_s1, "k-pat", "pat@example.com", "Pat", "ws-orig", "127.0.0.1", 0) {
+      Ok(_) => ()
+      Err(e) => { err_msg = Some("share_phone pat failed: " + e); tcp_close(w, ph_c1); tcp_close(w, ph_ln); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let ph_c2 = tcp_connect(w, "127.0.0.1", ph_port)
+    let ph_s2 = tcp_accept(w, ph_ln)
+    let _ = tcp_write(w, ph_c2, "{\"op\":\"share\",\"serial\":\"ser-kim\",\"device\":\"Pixel 9\",\"android\":\"15\"}\n")
+    match dev_svc.share_phone(ph_s2, "k-kim", "kim@example.com", "Kim", "ws-orig", "127.0.0.1", 0) {
+      Ok(_) => ()
+      Err(e) => { err_msg = Some("share_phone kim failed: " + e); tcp_close(w, ph_c1); tcp_close(w, ph_c2); tcp_close(w, ph_ln); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+
+    let r_ambig = match r2_wait_reply(
+      r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-ag1", r2_mcp_body(5, "device_use", [("device", base_codec::json_str("Pixel 9")), ("done", base_codec::json_bool(true))]))),
+      10000L, "mcp device_use ambiguous done",
+    ) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some(e); tcp_close(w, ph_c1); tcp_close(w, ph_c2); tcp_close(w, ph_ln); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let rows_after_ambig = db.all("SELECT id FROM adb_requests WHERE session='chat:ag1' AND status='pending'", []).unwrap_or([])
+    if !r_ambig.body.contains("\"isError\":true") || !r_ambig.body.contains("Multiple devices") || rows_after_ambig.length() != 2 {
+      err_msg = Some("ambiguous same-name device_use done must refuse and keep 2 pending, got pending=" + rows_after_ambig.length().to_string() + " body=" + r_ambig.body)
+      tcp_close(w, ph_c1); tcp_close(w, ph_c2); tcp_close(w, ph_ln); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    // Read pat's unique serial from `list_phones_for_workspace_json` (as an agent does via `device_list`).
+    let mut pat_serial = ""
+    match base_codec::json_parse(dev_svc.list_phones_for_workspace_json("ws-orig")) {
+      Ok(Arr(phs)) => {
+        for ph in phs {
+          let em = match base_codec::json_get(ph, "owner") {
+            Some(o) => match base_codec::json_get(o, "email") { Some(Str(s)) => s; _ => "" }
+            None => ""
+          }
+          if em == "pat@example.com" {
+            pat_serial = match base_codec::json_get(ph, "serial") { Some(Str(s)) => s; _ => "" }
+          }
+        }
+      }
+      _ => ()
+    }
+    if pat_serial == "" {
+      err_msg = Some("could not find pat phone serial in list_phones_for_workspace_json")
+      tcp_close(w, ph_c1); tcp_close(w, ph_c2); tcp_close(w, ph_ln); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    let r_pat_done = match r2_wait_reply(
+      r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-ag1", r2_mcp_body(6, "device_use", [("device", base_codec::json_str(pat_serial)), ("done", base_codec::json_bool(true))]))),
+      10000L, "mcp device_use pat serial done",
+    ) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some(e); tcp_close(w, ph_c1); tcp_close(w, ph_c2); tcp_close(w, ph_ln); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let rows_after_pat = db.all("SELECT owner FROM adb_requests WHERE session='chat:ag1' AND status='pending'", []).unwrap_or([])
+    if r_pat_done.status != 200 || r_pat_done.body.contains("\"isError\":true") || rows_after_pat.length() != 1 {
+      err_msg = Some("unique serial ser-pat done must leave kim pending (1), got " + rows_after_pat.length().to_string() + " body=" + r_pat_done.body)
+      tcp_close(w, ph_c1); tcp_close(w, ph_c2); tcp_close(w, ph_ln); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    tcp_close(w, ph_c1); tcp_close(w, ph_c2); tcp_close(w, ph_ln)
+    let r_all_done = match r2_wait_reply(
+      r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-ag1", r2_mcp_body(7, "device_use", [("done", base_codec::json_bool(true))]))),
+      10000L, "mcp device_use all done",
+    ) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some(e); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let rows_after_done = db.all("SELECT id FROM adb_requests WHERE session='chat:ag1' AND status='pending'", []).unwrap_or([])
+    if r_all_done.status != 200 || r_all_done.body.contains("\"isError\":true") || rows_after_done.length() != 0 {
+      err_msg = Some("omitted-device done must clear remaining pending to 0, got " + rows_after_done.length().to_string() + " body=" + r_all_done.body)
+      db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+
+    // (C) Grant phone request on chat:ag2 (ws='ws-orig'), then DELETE session via real Command::DeleteSession ->
+    //     DevicesService MUST emit `adb-grant` ended event with workspace='ws-orig' even after session row is deleted!
+    let r3 = match r2_wait_reply(
+      r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-ag2", r2_mcp_body(4, "phone_use", [("reason", base_codec::json_str("inspect"))]))),
+      10000L, "mcp phone_use ag2",
+    ) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some(e); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    if r3.status != 200 || r3.body.contains("\"isError\":true") {
+      err_msg = Some("phone_use ag2 failed: " + r3.body)
+      db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    let ag2_id = match db.first("SELECT id FROM adb_requests WHERE session='chat:ag2' AND status='pending' LIMIT 1", []) {
+      Ok(Some(row)) => match sql_db::row_val(row, "id") { Str(s) => s; _ => "" }
+      _ => ""
+    }
+    if ag2_id == "" {
+      err_msg = Some("no pending adb_request for chat:ag2")
+      db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    match dev_svc.decide_phone_grant(grant_proto::PhoneDecideRequest::{
+      request_id: ag2_id,
+      email: "pat@example.com",
+      workspace: "ws-orig",
+      grant_scope: Some(grant_proto::GrantScope::Idle),
+      thread: Some(102L),
+      card_n: Some(1L),
+    }) {
+      Ok(rec) => {
+        if rec.last_used_at.is_none() {
+          err_msg = Some("idle grant must preserve ms last_used_at")
+          db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+        }
+      }
+      Err(e) => { err_msg = Some("decide ag2 failed: " + e); db.close(); dev_svc.stop(); host_runtime::cancel(stop); return }
+    }
+    let _ = ev_q.drain()
+    // Hold an active archive lease on chat:ag2, then send REAL member `DELETE /sessions/chat%3Aag2`:
+    // must wait for Release (NEVER return 409), return 200 {"ok":true}, AND deliver original workspace 'ws-orig' to DevicesService!
+    let ag2_lease : Channel[Bool] = Channel::new(1)
+    let _ = req_box.try_send(host_sessions::Request::Lease("chat:ag2", 100L, false, ag2_lease))
+    host_sessions::wake()
+    if ag2_lease.recv_timeout(5000L) != Ok(Some(true)) {
+      err_msg = Some("ag2 lease failed")
+      db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+    }
+    let viewer = host_mesh::Viewer::{ sub: "u1", email: "pat@example.com", name: "Pat", role: "owner", workspace: "ws-orig", device: "d1", home: true, lock_base: None, lock_proof: None }
+    let del_ask = host_mesh::MemberAsk::new(viewer, "DELETE", "/sessions/chat%3Aag2", "{\"stillfail-lang\":\"en\"}", "", 701L, plane)
+    let _ = mq.put(host_mesh::MemberNote::Asked(del_ask))
+    w7b_wake_mesh(mq_wid)
+    // Release lease after a short beat so member DELETE must park on close_waiters instead of returning 409.
+    let rx_hold : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+    match rx_hold { Ok(r) => { let _ = r.wait(w, 60); r.close(w) }; Err(_) => () }
+    let _ = req_box.try_send(host_sessions::Request::Release("chat:ag2"))
+    host_sessions::wake()
+    match w7b_await_member_told(w, plane, 701L) {
+      Some((st, b)) if st == 200 && b.contains("\"ok\":true") => ()
+      Some((st, b)) => {
+        err_msg = Some("member DELETE /sessions/chat:ag2 expected 200 ok, got " + st.to_string() + " " + b)
+        db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+      }
+      None => {
+        err_msg = Some("member DELETE /sessions/chat:ag2 timed out")
+        db.close(); dev_svc.stop(); host_runtime::cancel(stop); return
+      }
+    }
+    // Wait briefly for DevicesService actor to process SessionArchived(key, Some("ws-orig")).
+    let mut saw_orig_ws_ended = false
+    for _ in 0..<25 {
+      for ev in ev_q.drain() {
+        if ev.name == "adb-grant" && ev.workspace == "ws-orig" && ev.data_json.contains("\"status\":\"ended\"") && ev.data_json.contains(ag2_id) {
+          saw_orig_ws_ended = true
+        }
+      }
+      if saw_orig_ws_ended { break }
+      let rx : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+      match rx { Ok(r) => { let _ = r.wait(w, 20); r.close(w) }; Err(_) => () }
+    }
+    if !saw_orig_ws_ended {
+      err_msg = Some("DeleteSession did not deliver original workspace 'ws-orig' adb-grant ended event to DevicesService")
+    }
+    db.close()
+    dev_svc.stop()
+    host_runtime::cancel(stop)
+  })
+
+  admin.release(w)
+  events.release(w)
+  req_box.release(w)
+  let _ = host_upkeep::remove_tree_under_root(base, data)
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}
+
+// ── 3. browser-security-boundaries live `register_browser_door` + `BrowserActor` E2E ──
+fn test_browser_security_boundaries_live_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/browser-sec-live"
+  if !station_sys::mkdir_p(data) { return Err("mkdir " + data) }
+  match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => {
+      let _ = st.db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,archived_at) VALUES('CHAT/live','ember','CHAT/live','claude','cc','m',?1,'tl',0,100,100,NULL),('CHAT/archived','ember','CHAT/archived','claude','cc','m',?1,'ta',0,100,100,200)",
+        [base_codec::json_str(data)],
+      )
+      st.close()
+    }
+    Err(e) => return Err("Store::open: " + e.message)
+  }
+
+  let mut err_msg : Option[String] = None
+  let _ = host_connects::with_connects(w, data, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    // (A) Real BrowserActor rejects unknown & archived sessions with "no such chat session".
+    for bad in ["CHAT/unknown", "CHAT/archived"] {
+      let raw_req = base_codec::json_stringify(base_codec::json_obj([
+        ("session", base_codec::json_str(bad)),
+        ("action", base_codec::json_str("open")),
+      ]))
+      match connects.handle_browser_json(raw_req) {
+        Err(e) if e == "no such chat session" => ()
+        Err(e) => { err_msg = Some("BrowserActor expected 'no such chat session' for " + bad + ", got: " + e); return }
+        Ok(v) => { err_msg = Some("BrowserActor unexpectedly allowed " + bad + ": " + v); return }
+      }
+    }
+
+    // (B) Real `register_browser_door` served over real loopback `host_http::serve_routes`:
+    //     WebSocket upgrade for unknown & archived sessions MUST return HTTP 404 ("no such chat session")!
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let pub_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+    let pub_box = match pub_res { Ok(b) => b; Err(e) => { err_msg = Some(e); tcp_close(w, listener); return } }
+    let http_ready : Channel[Bool] = Channel::new(1)
+    let http_stop = host_runtime::CancelToken::new()
+    let routes = host_http::Routes::new()
+    host_connects::register_browser_door(routes, data, connects)
+
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_stop, listener, host_http::Door::Agents, pub_box, fn() -> String { "{}" }, http_ready, move routes)
+      })
+      let _ = http_ready.recv_timeout(5000L)
+
+      let send_ws = fn(path : String) -> Result[String, String] {
+        let fd = tcp_connect(w, "127.0.0.1", port)
+        if fd < 0 { return Err("tcp_connect failed") }
+        let req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        let _ = tcp_write(w, fd, req)
+        let resp = tcp_read(w, fd, 4096)
+        tcp_close(w, fd)
+        Ok(resp)
+      }
+
+      for bad_sess in ["CHAT/unknown", "CHAT/archived"] {
+        let path = "/browser/" + base_codec::base64url_encode(bad_sess.to_bytes())
+        match send_ws(path) {
+          Ok(resp) => {
+            if !resp.starts_with("HTTP/1.1 404") || !resp.contains("no such chat session") {
+              err_msg = Some("browserDoor expected HTTP/1.1 404 'no such chat session' for " + bad_sess + ", got: " + resp)
+            }
+          }
+          Err(e) => { err_msg = Some(e) }
+        }
+      }
+      host_runtime::cancel(http_stop)
+    })
+    pub_box.release(w)
+  })
+
+  let _ = host_upkeep::remove_tree_under_root(base, data)
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}
+
+fn test_r2_parity_e2e_all(w : World, base : String) -> Result[Unit, String] {
+  test_cold_shutdown_live_actor_e2e(w, base)?
+  test_adb_grants_live_e2e(w, base)?
+  test_browser_security_boundaries_live_e2e(w, base)?
+  test_chrome_signin_cdp_e2e(w, base)?
+  test_w12d_browser_parity_e2e_all(w, base)?
+  Ok(())
+}

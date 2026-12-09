@@ -1,0 +1,193 @@
+// Live subprocess driver parity tests for `claude` (`station/test/claude.test.ts`)
+// and `codex-model-failover` (`station/test/codex-model-failover.test.ts`):
+// - Spawns real OS child processes (temporary fake CLI scripts via `station_sys::proc_spawn`)
+//   driving real production `stream_turn_with` (Claude) and `codex_handle_notification` +
+//   `codex_turn_completed` (Codex app-server failover).
+
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "pieces"
+import "station_drivers"
+import "station_sys"
+
+test "parity(claude): live subprocess stream_turn_with handles init, status, rate_limit, live redaction, compact, result, oauth refresh, and stderr rate_limit_error" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("claude-live")
+  let log_path = dir + "/claude-stdin.log"
+  let token = "sk-ant-oat01-secret-token-xyz"
+  let script =
+  "#!/bin/sh\n" +
+  "IFS= read -r line\n" +
+  "printf '%s\\n' \"$line\" >> '" + log_path + "'\n" +
+  "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"model\":\"claude-opus-5-5\"}'\n" +
+  "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\"}'\n" +
+  "printf '%s\\n' '{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"utilization\":0.42}}'\n" +
+  "printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}}'\n" +
+  "printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"leaked " + token + " ok\"}}}'\n" +
+  "printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0}}'\n" +
+  "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"compact_boundary\"}'\n" +
+  "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"result\":\"final answer\"}'\n"
+
+  let stop = host_runtime::CancelToken::new()
+  let (cp, io) = rdl_spawn_script_io(960001L, dir, "fake-claude.sh", script, stop)
+  let (input, sessions, events) = rdl_make_input(dir, "k-cc", "t-1", "claude-opus-5-5", "", "", "", true, stop)
+  let cred = ActiveCredential::{ token: Some(token), known: true }
+  let res = stream_turn_with(None, rdl_prompt_json("hello claude"), input, cred, "fallback-uuid", io.write, io.read, pieces::Pieces::new(), io.consumed)
+  let _ = cp.close()
+  debug_assert(res.is_ok(), "Claude stream_turn_with succeeded: " + match res { Ok(_) => "ok"; Err(e) => e })
+
+  let reqs = rdl_drain_requests(sessions)
+  let mut saw_written = false
+  let mut saw_rt_id = false
+  let mut saw_read = false
+  let mut saw_usage = false
+  let mut saw_compact_notice = false
+  let want_hash = crypto::sha256_hex(token.to_bytes())
+  for r in reqs {
+    match r {
+      Request::Written(_, _) => saw_written = true
+      Request::RuntimeId(_, _, sid) if sid == "11111111-1111-4111-8111-111111111111" => saw_rt_id = true
+      Request::Read(_, _) => saw_read = true
+      Request::Usage(_, _, h, _) if h == want_hash => saw_usage = true
+      Request::Compacted(_, _) => saw_compact_notice = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_written, "Written reported")
+  debug_assert(saw_rt_id, "RuntimeId reported from init")
+  debug_assert(saw_read, "Read reported on status=requesting")
+  debug_assert(saw_usage, "Usage reported with sha256(token)")
+  debug_assert(saw_compact_notice, "compact_boundary emitted Request::Compacted")
+
+  let pubs = rdl_drain_events(events)
+  debug_assert(pubs.length() > 0, "live events published")
+  let mut saw_redacted = false
+  for pub_ev in pubs {
+    debug_assert(!pub_ev.data.contains(token), "OAuth token must be redacted from live events: " + pub_ev.data)
+    if pub_ev.data.contains("[redacted]") { saw_redacted = true }
+  }
+  debug_assert(saw_redacted, "live event actually contained redacted OAuth token")
+
+  // 2. OAuth refresh control_request when unrenewable -> replies refresh_failed and returns Failed to authenticate.
+  let refresh_log = dir + "/claude-refresh-stdin.log"
+  let refresh_script =
+  "#!/bin/sh\n" +
+  "IFS= read -r p\n" +
+  "printf '%s\\n' '{\"type\":\"control_request\",\"request_id\":\"req-1\",\"request\":{\"subtype\":\"oauth_token_refresh\"}}'\n" +
+  "IFS= read -r ans\n" +
+  "printf '%s\\n' \"$ans\" >> '" + refresh_log + "'\n" +
+  "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"cc-sid-2\",\"result\":\"ok\"}'\n"
+  let (cp2, io2) = rdl_spawn_script_io(960002L, dir, "fake-claude-refresh.sh", refresh_script, stop)
+  let (input2, _, _) = rdl_make_input(dir, "k-cc", "t-2", "", "", "", "", false, stop)
+  let res2 = stream_turn_with(None, rdl_prompt_json("refresh"), input2, cred, "fallback-uuid", io2.write, io2.read, pieces::Pieces::new(), io2.consumed)
+  let _ = cp2.close()
+  match res2 {
+    Err(e) => debug_assert(e == "Failed to authenticate", "unrenewable oauth refresh fails auth: " + e)
+    Ok(_) => panic("expected Failed to authenticate")
+  }
+  let rlog = match station_sys::read_file_strict(refresh_log) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(rlog.contains("\"request_id\":\"req-1\"") && rlog.contains("\"refresh_failed\""), "control_response sent refresh_failed")
+
+  // 3. Stderr rate_limit_error + unexpected EOF -> rate_limit_error failure (wait for prompt line before exiting).
+  let err_script = "#!/bin/sh\nIFS= read -r _p\necho 'API error: rate_limit_error' >&2\nexit 1\n"
+  let (cp3, io3) = rdl_spawn_script_io(960003L, dir, "fake-claude-rl.sh", err_script, stop)
+  let (input3, _, _) = rdl_make_input(dir, "k-cc", "t-3", "", "", "", "", false, stop)
+  let res3 = stream_turn_with(None, rdl_prompt_json("rl"), input3, cred, "fallback-uuid", io3.write, io3.read, pieces::Pieces::new(), io3.consumed)
+  let _ = cp3.close()
+  match res3 {
+    Err(e) => debug_assert(e.contains("rate_limit_error"), "stderr rate_limit_error classified: " + e)
+    Ok(_) => panic("expected rate_limit_error")
+  }
+
+  // 4. Result is_error:true returns result_failure detail; interrupt_request carries turn id.
+  let fail_script =
+  "#!/bin/sh\n" +
+  "IFS= read -r p\n" +
+  "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error\",\"is_error\":true,\"result\":\"credit balance is too low\"}'\n"
+  let (cp4, io4) = rdl_spawn_script_io(960004L, dir, "fake-claude-fail.sh", fail_script, stop)
+  let (input4, _, _) = rdl_make_input(dir, "k-cc", "t-4", "", "", "", "", false, stop)
+  let res4 = stream_turn_with(None, rdl_prompt_json("err"), input4, cred, "fallback-uuid", io4.write, io4.read, pieces::Pieces::new(), io4.consumed)
+  let _ = cp4.close()
+  match res4 {
+    Err(e) => debug_assert(e == "rate_limit", "credit balance error classified as rate_limit: " + e)
+    Ok(_) => panic("expected is_error failure")
+  }
+  debug_assert(interrupt_request("turn-99").contains("interrupt"), "interrupt_request builds control frame")
+  rl_rm_tree(dir)
+}
+
+test "parity(codex-model-failover): live subprocess codex app-server notification drives codex_handle_notification model_unsupported and compaction" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("codex-failover-live")
+  let script =
+  "#!/bin/sh\n" +
+  "printf '%s\\n' '{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr-1\",\"turnId\":\"turn-1\",\"item\":{\"type\":\"contextCompaction\"}}}'\n" +
+  "printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"failed\",\"error\":{\"message\":\"The gpt-5-bad model is not supported when using Codex with a ChatGPT account.\",\"codexErrorInfo\":\"other\"}}}}'\n"
+
+  let stop = host_runtime::CancelToken::new()
+  let (cp, io) = rdl_spawn_script_io(960005L, dir, "fake-codex.sh", script, stop)
+  let (input, sessions, _) = rdl_make_input(dir, "k-codex", "t-1", "gpt-5-bad", "", "", "", false, stop)
+  let turn = ThreadTurn::{
+    request: CodexTurn::{
+      input: input,
+      prompt: rdl_prompt_json("hi"),
+      options: "{}",
+      stop: stop,
+    },
+    thread_id: "thr-1",
+    turn_id: "turn-1",
+    fresh: false,
+    restarting: false,
+    cancel_at: 0L,
+    interrupt_sent: false,
+  }
+  let turns : Map[String, ThreadTurn] = Map::new()
+  turns.set("k-codex", turn)
+  let state = CodexState::{
+    profile: "p-codex",
+    sessions: sessions,
+    pending: Map::new(),
+    turns: turns,
+    loaded: Map::new(),
+    refused: Map::new(),
+    next_id: 1,
+    ready: true,
+  }
+
+  let parts = pieces::Pieces::new()
+  let deadline = host_shim::now_ms() + 5000L
+  while host_shim::now_ms() < deadline {
+    match (io.read)() {
+      Ok(Out(bytes)) => {
+        for line in parts.lines(bytes) {
+          match base_codec::json_parse(line.to_string()) {
+            Ok(frame) => { let _ = codex_handle_notification(state, frame) }
+            Err(_) => ()
+          }
+        }
+      }
+      Ok(Closed) => break
+      _ => ()
+    }
+  }
+  let _ = cp.close()
+
+  let reqs = rdl_drain_requests(sessions)
+  let mut saw_compacted = false
+  let mut saw_model_unsupported = false
+  for r in reqs {
+    match r {
+      Request::Compacted(k, t) if k == "k-codex" && t == "t-1" => saw_compacted = true
+      Request::Ended(k, t, Some(why), _) if k == "k-codex" && t == "t-1" && why.starts_with("model_unsupported:") && why.contains("gpt-5-bad") => {
+        saw_model_unsupported = true
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_compacted, "contextCompaction notification reported Compacted")
+  debug_assert(saw_model_unsupported, "codex_turn_completed classified model_unsupported preserving raw provider reason")
+  rl_rm_tree(dir)
+}

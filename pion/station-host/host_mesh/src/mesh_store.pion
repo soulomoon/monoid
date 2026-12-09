@@ -180,18 +180,20 @@ pub fn announcements(db : sql_db::Db, sid : String, allowed : Array[String]) -> 
   Ok(out)
 }
 
+fn announcement_keep_in_tx(t : sql_db::Db, sid : String, a : Announced, signed : SignedRecord) -> Result[Bool, String] {
+  let n = run_of(t,
+    "INSERT INTO mesh_announcements(scope, node, revision, body, signature) VALUES (?1, ?2, ?3, ?4, ?5) " +
+    "ON CONFLICT(scope, node) DO UPDATE SET revision=excluded.revision, body=excluded.body, signature=excluded.signature " +
+    "WHERE excluded.revision > mesh_announcements.revision",
+    [base_codec::json_str(sid), base_codec::json_str(a.node), sql_db::int64_to_json(a.revision), base_codec::json_str(signed.body), base_codec::json_str(signed.signature)],
+  )?
+  Ok(n == 1)
+}
+
 /// announcements.ts `take`: kept where newer than what is kept. Whether it changed.
 pub fn announcement_take(db : sql_db::Db, signed : SignedRecord, sid : String, allowed : Array[String], minimum_generation : Int64) -> Result[Bool, String] {
   let a = announcement_of(signed, sid, allowed, minimum_generation=minimum_generation)?
-  db.tx_err(fn(t : sql_db::Db) -> Result[Bool, String] {
-    let n = run_of(t,
-      "INSERT INTO mesh_announcements(scope, node, revision, body, signature) VALUES (?1, ?2, ?3, ?4, ?5) " +
-      "ON CONFLICT(scope, node) DO UPDATE SET revision=excluded.revision, body=excluded.body, signature=excluded.signature " +
-      "WHERE excluded.revision > mesh_announcements.revision",
-      [base_codec::json_str(sid), base_codec::json_str(a.node), sql_db::int64_to_json(a.revision), base_codec::json_str(signed.body), base_codec::json_str(signed.signature)],
-    )?
-    Ok(n == 1)
-  }, sql_said)
+  db.tx_err(fn(t : sql_db::Db) -> Result[Bool, String] { announcement_keep_in_tx(t, sid, a, signed) }, sql_said)
 }
 
 /// announcements.ts `publish`: this station's descriptor announced, at a new revision only where it changed.
@@ -221,4 +223,168 @@ pub fn announcement_publish(db : sql_db::Db, sid : String, node : String, descri
     )?
     Ok((signed, true))
   }, sql_said)
+}
+
+/// In-memory cache for `announcements.ts` `take`/`publish` short-circuiting so no-op updates
+/// never block on SQLite `BEGIN IMMEDIATE` locks while handover DB advances are still observed.
+struct AnnouncementCache {
+  entries : Map[String, (Int64, SignedRecord, String)]
+}
+
+fn AnnouncementCache::new() -> AnnouncementCache {
+  AnnouncementCache::{ entries: Map::new() }
+}
+
+fn cache_key(sid : String, node : String) -> String { sid + "\u{0}" + node }
+
+fn AnnouncementCache::retain_scopes(self : AnnouncementCache, live_scopes : Map[String, Array[String]]) -> Unit {
+  for k in self.entries.keys() {
+    let mut keep = false
+    match str_find_sub(k, "\u{0}") {
+      Some(sep) => {
+        let sid = k.slice(0, sep)
+        let node = k.slice(sep + 1, k.length())
+        match live_scopes.get(sid) {
+          Some(nodes) if nodes.contains(node) => keep = true
+          _ => ()
+        }
+      }
+      None => ()
+    }
+    if !keep { let _ = self.entries.remove(k) }
+  }
+}
+
+/// Hydrates cache from persisted records without overwriting a newer live announcement or repopulating removed scopes.
+fn AnnouncementCache::hydrate(self : AnnouncementCache, sid : String, records : Array[SignedRecord], live_scopes : Map[String, Array[String]]) -> Unit {
+  let allowed = match live_scopes.get(sid) { Some(xs) => xs; None => return }
+  for r in records {
+    match announcement_of(r, sid, allowed) {
+      Ok(a) => {
+        let k = cache_key(sid, a.node)
+        let cur_rev = match self.entries.get(k) { Some(e) => e.0; None => 0L }
+        if a.revision > cur_rev {
+          self.entries.set(k, (a.revision, r, base_codec::json_stringify(a.descriptor)))
+        }
+      }
+      Err(_) => ()
+    }
+  }
+}
+
+fn announcement_cache_sync_row(cache : AnnouncementCache, sid : String, node : String, row : Map[String, base_codec::Json]) -> Bool {
+  let kept = SignedRecord::{ body: text_of(row, "body"), signature: text_of(row, "signature") }
+  let db_rev = int_of(row, "revision")
+  match announcement_of(kept, sid, [node]) {
+    Ok(a) if a.revision == db_rev => {
+      let k = cache_key(sid, a.node)
+      let cur_rev = match cache.entries.get(k) { Some(e) => e.0; None => 0L }
+      if a.revision > cur_rev {
+        cache.entries.set(k, (a.revision, kept, base_codec::json_stringify(a.descriptor)))
+        return true
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+/// announcements.ts `takeManyDetailed` with cache + read-only WAL DB short-circuit and single batched write transaction:
+/// validates the entire batch once, deduplicates by node keeping highest revision, skips cache hits and read-only
+/// DB hits (warming cache without a write lock), and writes all genuinely newer records in one `BEGIN IMMEDIATE`.
+/// Returns `(changed, cache_updated)`.
+fn announcement_take_many_cached(
+  cache : AnnouncementCache,
+  db : sql_db::Db,
+  records : Array[SignedRecord],
+  sid : String,
+  allowed : Array[String],
+  minimum_generation : Int64,
+  min_generations~ : Option[Map[String, Int64]] = None,
+) -> Result[(Bool, Bool), String] {
+  if allowed.length() > 256 { return Err("too many mesh identities") }
+  if records.length() == 0 { return Ok((false, false)) }
+  let newest : Map[String, (Announced, SignedRecord)] = Map::new()
+  let order : Array[String] = []
+  for signed in records {
+    let a = announcement_of(signed, sid, allowed, minimum_generation=minimum_generation)?
+    match min_generations {
+      Some(gens) => if a.generation < gens.get(a.node).unwrap_or(0L) { return Err("stale mesh binding generation") }
+      None => ()
+    }
+    match newest.get(a.node) {
+      Some((prev, _)) => if a.revision > prev.revision { newest.set(a.node, (a, signed)) }
+      None => { newest.set(a.node, (a, signed)); order.push(a.node) }
+    }
+  }
+  let pending : Array[(Announced, SignedRecord)] = []
+  let mut cache_updated = false
+  for node in order {
+    let (a, signed) = match newest.get(node) { Some(v) => v; None => continue }
+    let k = cache_key(sid, node)
+    match cache.entries.get(k) {
+      Some((rev, _, _)) if rev >= a.revision => continue
+      _ => ()
+    }
+    // Read-only WAL SELECT avoids write locks on cold cache when DB already has >= revision, and warms cache.
+    match first_of(db, "SELECT revision, body, signature FROM mesh_announcements WHERE scope=?1 AND node=?2", [base_codec::json_str(sid), base_codec::json_str(node)]) {
+      Ok(Some(o)) if int_of(o, "revision") >= a.revision => {
+        if announcement_cache_sync_row(cache, sid, node, o) { cache_updated = true }
+        continue
+      }
+      _ => ()
+    }
+    pending.push((a, signed))
+  }
+  if pending.length() == 0 { return Ok((false, cache_updated)) }
+  let (written, raced) = db.tx_err(fn(t : sql_db::Db) -> Result[(Array[(Announced, SignedRecord)], Array[String]), String] {
+    let w : Array[(Announced, SignedRecord)] = []
+    let r : Array[String] = []
+    for item in pending {
+      let (a, signed) = item
+      if announcement_keep_in_tx(t, sid, a, signed)? { w.push((a, signed)) } else { r.push(a.node) }
+    }
+    Ok((w, r))
+  }, sql_said)?
+  for item in written {
+    let (a, signed) = item
+    cache.entries.set(cache_key(sid, a.node), (a.revision, signed, base_codec::json_stringify(a.descriptor)))
+    cache_updated = true
+  }
+  for node in raced {
+    match first_of(db, "SELECT revision, body, signature FROM mesh_announcements WHERE scope=?1 AND node=?2", [base_codec::json_str(sid), base_codec::json_str(node)]) {
+      Ok(Some(o)) => if announcement_cache_sync_row(cache, sid, node, o) { cache_updated = true }
+      _ => ()
+    }
+  }
+  Ok((written.length() > 0, cache_updated))
+}
+
+/// announcements.ts `take` with cache + read-only DB short-circuit.
+fn announcement_take_cached(cache : AnnouncementCache, db : sql_db::Db, signed : SignedRecord, sid : String, allowed : Array[String], minimum_generation : Int64) -> Result[Bool, String] {
+  let (changed, _) = announcement_take_many_cached(cache, db, [signed], sid, allowed, minimum_generation)?
+  Ok(changed)
+}
+
+/// announcements.ts `publish` with cache short-circuit: validates descriptor first, checks read-only DB revision
+/// (non-blocking under WAL BEGIN IMMEDIATE) and skips SQLite write when descriptor and revision are both current.
+fn announcement_publish_cached(cache : AnnouncementCache, db : sql_db::Db, sid : String, node : String, descriptor : base_codec::Json, seed : Bytes) -> Result[(SignedRecord, Bool), String] {
+  let _ = descriptor_of(descriptor, sid, node)?
+  let k = cache_key(sid, node)
+  let desc_str = base_codec::json_stringify(descriptor)
+  match cache.entries.get(k) {
+    Some((cached_rev, cached_rec, cached_desc)) if cached_desc == desc_str => {
+      // Read-only SELECT succeeds in WAL mode even while another connection holds BEGIN IMMEDIATE,
+      // while still detecting if a handover peer advanced the DB revision.
+      let db_rev = match first_of(db, "SELECT revision FROM mesh_announcements WHERE scope=?1 AND node=?2", [base_codec::json_str(sid), base_codec::json_str(node)]) {
+        Ok(Some(o)) => int_of(o, "revision")
+        _ => -1L
+      }
+      if db_rev == cached_rev { return Ok((cached_rec, false)) }
+    }
+    _ => ()
+  }
+  let (rec, changed) = announcement_publish(db, sid, node, descriptor, seed)?
+  cache.entries.set(k, (rec.number("revision"), rec, desc_str))
+  Ok((rec, changed))
 }

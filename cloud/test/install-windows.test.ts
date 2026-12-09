@@ -95,7 +95,7 @@ test("the Windows installer keeps its state in its own scope", () => {
 
 test("what the installer and the uninstaller stop is every program a Windows release runs from its directory, the Pion reader too", () => {
   // `$ours`: the processes of the release, by name, ended before its files are replaced or taken away; one left running
-  // holds its .exe open, and the swap or the removal fails.
+  // holds its .exe open, and the swap or the removal fails (stillfail-cli.exe too: `stillfail start` waits in it).
   const names = (script: string) => [...script.match(/\$ours = \{[^\n]*-and \$_\.Name -in ([^}]*) \}/)![1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
   const installer = names(windowsInstallScript("https://ember.test"));
   assert.deepEqual(installer, [
@@ -105,6 +105,7 @@ test("what the installer and the uninstaller stop is every program a Windows rel
     "stillfail-reader.exe",
     "stillfail-pion.exe",
     "stillfail-station-pion.exe",
+    "stillfail-cli.exe",
   ]);
   // bin/stillfail.ps1's `uninstall` stops the same plus stillfail-rescue.exe (pion/app/native/station_uninstall.h
   // carries it word for word, pion/app/native/station_uninstall_test.c holds them the same).
@@ -305,7 +306,9 @@ test("the Windows installer downloads only through Download, which tries again o
   // Every download is its: none left to Invoke-WebRequest once.
   assert.equal(script.replace(fn, "").match(/Invoke-WebRequest/g), null);
   assert.match(fn, /\$status -notin 502, 503, 504/);
-  assert.match(fn, /@\(1, 2, 4\)/);
+  assert.match(fn, /@\(1, 2, 4, 4, 8, 8, 10, 10\)/);
+  assert.match(fn, /If-Range/);
+  assert.match(fn, /RunspaceFactory/);
 });
 
 test("a Windows download broken on the way or by a gateway is tried again; a refusal, or one broken every time, fails", { skip: !powershell && "no PowerShell" }, async (t) => {
@@ -367,6 +370,112 @@ test("a Windows download broken on the way or by a gateway is tried again; a ref
   assert.equal(cut.again, 3, cut.out);
   assert.ok(asked.length >= 4, asked.join());
   assert.ok(!existsSync(join(dir, "got")), "nothing left of it");
+});
+
+test("Windows Download resumes mid-body 200/206 disconnects in parallel and single-stream modes and never splices without ETag", { skip: !powershell && "no PowerShell" }, async (t) => {
+  const { createServer } = await import("node:http");
+  const { createHash } = await import("node:crypto");
+  const { execFile } = await import("node:child_process");
+  const payloadV1 = Buffer.alloc(64 * 1024, 0x41);
+  for (let i = 0; i < payloadV1.length; i++) payloadV1[i] = (i * 13 + (i >> 7)) & 255;
+  const payloadV2 = Buffer.alloc(64 * 1024, 0x42);
+  let active = payloadV1;
+  let etag: string | null = '"win-v1"';
+  let dropAt = new Set<number>();
+  let ignoreRange = false;
+  let alwaysDrop200 = false;
+  let flipAt = 0;
+  let reqs = 0;
+  const seenRanges: string[] = [];
+  const server = createServer((req, res) => {
+    reqs++;
+    if (flipAt > 0 && reqs === flipAt) {
+      active = payloadV2;
+      etag = etag ? '"win-v2"' : null;
+    }
+    const range = req.headers.range;
+    const ifRange = req.headers["if-range"];
+    if (range) seenRanges.push(`${range}|${ifRange ?? ""}`);
+    const base: Record<string, string> = { "content-type": "application/octet-stream", "accept-ranges": "bytes" };
+    if (etag) base.etag = etag;
+    if (!ignoreRange && range && (!ifRange || (etag !== null && ifRange === etag))) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (m) {
+        const s = Number(m[1]);
+        const e = m[2] ? Math.min(Number(m[2]), active.length - 1) : active.length - 1;
+        const slice = active.subarray(s, e + 1);
+        res.writeHead(206, { ...base, "content-range": `bytes ${s}-${e}/${active.length}`, "content-length": String(slice.length) });
+        if (dropAt.has(s) && slice.length > 4096) {
+          dropAt.delete(s);
+          res.write(slice.subarray(0, 4096), () => res.socket?.destroy());
+          return;
+        }
+        res.end(slice);
+        return;
+      }
+    }
+    res.writeHead(200, { ...base, "content-length": String(active.length) });
+    if (alwaysDrop200 || dropAt.has(-1)) {
+      dropAt.delete(-1);
+      res.write(active.subarray(0, 8192), () => res.socket?.destroy());
+      return;
+    }
+    res.end(active);
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const dir = mkdtempSync(join(tmpdir(), "win-dl-range-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = windowsInstallScript("https://ember.test", "stable", "en");
+  const fn = script.match(/^function Download\(.*?^}$/ms)![0];
+  const psFile = join(dir, "run.ps1");
+  writeFileSync(psFile, "\ufeff" + `$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n${fn}\nDownload $env:TEST_URL $env:TEST_OUT\n`);
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/releases/x.zip`;
+  const runPs = (out: string, env: Record<string, string>) =>
+    new Promise<{ code: number; out: string }>((resolve) =>
+      execFile(powershell!, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", psFile], {
+        env: { ...process.env, TEST_URL: url, TEST_OUT: out, STILLFAIL_DOWNLOAD_PAUSES: "0 0 0", ...env }, timeout: 60_000,
+      }, (e, stdout, stderr) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: stdout + stderr })),
+    );
+  const sha = (buf: Buffer) => createHash("sha256").update(buf).digest("hex");
+
+  // 1. Parallel 4-chunk with mid-body 206 disconnects at chunk 1 (16384) and chunk 2 (32768).
+  active = payloadV1; etag = '"win-v1"'; dropAt = new Set([16384, 32768]); flipAt = 0; reqs = 0; seenRanges.length = 0;
+  const out1 = join(dir, "out1.bin");
+  const r1 = await runPs(out1, { STILLFAIL_DOWNLOAD_JOBS: "4", STILLFAIL_DOWNLOAD_MIN_PARALLEL: "16384" });
+  assert.equal(r1.code, 0, r1.out);
+  assert.equal(sha(readFileSync(out1)), sha(payloadV1));
+  assert.ok(seenRanges.some((x) => x.startsWith('bytes=20480-32767|"win-v1"')), seenRanges.join(", "));
+
+  // 2. Single-stream mid-body 200 disconnect (JOBS=1) resumes from byte 8192 with If-Range.
+  active = payloadV1; etag = '"win-v1"'; dropAt = new Set([-1]); flipAt = 0; reqs = 0; seenRanges.length = 0;
+  const out2 = join(dir, "out2.bin");
+  const r2 = await runPs(out2, { STILLFAIL_DOWNLOAD_JOBS: "1" });
+  assert.equal(r2.code, 0, r2.out);
+  assert.equal(sha(readFileSync(out2)), sha(payloadV1));
+  assert.ok(seenRanges.some((x) => x.startsWith('bytes=8192-|"win-v1"')), `expected JOBS=1 resume at 8192: ${seenRanges.join(", ")}`);
+
+  // 3. No ETag never splices byte 0 of v1 with bytes 1..N of v2.
+  active = payloadV1; etag = null; dropAt = new Set(); flipAt = 2; reqs = 0; seenRanges.length = 0;
+  const out3 = join(dir, "out3.bin");
+  const r3 = await runPs(out3, { STILLFAIL_DOWNLOAD_JOBS: "4", STILLFAIL_DOWNLOAD_MIN_PARALLEL: "16384" });
+  assert.equal(r3.code, 0, r3.out);
+  assert.equal(sha(readFileSync(out3)), sha(payloadV2));
+
+  // 4. Version switch from short v1 (8192) to longer v2 (65536) with disconnect at 8192 resumes v2 instead of returning truncated file.
+  active = Buffer.alloc(8192, 0x41); etag = '"win-short"'; dropAt = new Set([-1]); ignoreRange = false; alwaysDrop200 = false; flipAt = 2; reqs = 0; seenRanges.length = 0;
+  const out4 = join(dir, "out4.bin");
+  const r4 = await runPs(out4, { STILLFAIL_DOWNLOAD_JOBS: "4", STILLFAIL_DOWNLOAD_MIN_PARALLEL: "999999" });
+  assert.equal(r4.code, 0, r4.out);
+  assert.equal(sha(readFileSync(out4)), sha(payloadV2));
+  assert.ok(seenRanges.some((x) => x.startsWith('bytes=8192-|"win-v2"')), `expected v2 resume at 8192: ${seenRanges.join(", ")}`);
+
+  // 5. Server ignoring Range and repeating the same 8192-byte 200 prefix exhausts retry budget instead of looping forever.
+  active = payloadV1; etag = '"win-v1"'; dropAt = new Set(); ignoreRange = true; alwaysDrop200 = true; flipAt = 0; reqs = 0; seenRanges.length = 0;
+  const out5 = join(dir, "out5.bin");
+  const r5 = await runPs(out5, { STILLFAIL_DOWNLOAD_JOBS: "1", STILLFAIL_DOWNLOAD_PAUSES: "0 0" });
+  assert.notEqual(r5.code, 0, "repeating same prefix must stop");
+  assert.ok(reqs <= 6, `expected bounded attempts, got ${reqs}`);
 });
 
 test("a Windows release with no NODE_VERSION (the MoonBit station) gets no Node: no download, no node.exe, the old ones' cache taken away", () => {

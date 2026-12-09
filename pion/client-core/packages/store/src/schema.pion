@@ -101,6 +101,19 @@ fn said_upsert() -> String {
   "  at = coalesce(excluded.at, said.at)"
 }
 
+/// Covering partial index over people's messages in `entry` so `chatOutline` reads `(n, at, author)` without table lookups.
+pub fn sql_entry_person_index() -> String {
+  "CREATE INDEX IF NOT EXISTS entry_person ON entry (station, thread, n, json_extract(json, '$.at'), json_extract(json, '$.author'), json_extract(json, '$.fromBot'), json_extract(json, '$.kind'), json_extract(json, '$.authorKind')) WHERE json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.authorKind') = 'person'"
+}
+
+/// Whether an existing `entry_person` index DDL already covers `at`, `author`, and `fromBot`.
+pub fn sql_entry_person_current(ddl : String) -> Bool {
+  ddl.contains("json_extract(json, '$.at')") &&
+  ddl.contains("json_extract(json, '$.author')") &&
+  ddl.contains("json_extract(json, '$.fromBot')") &&
+  ddl.contains("json_extract(json, '$.authorKind')) WHERE")
+}
+
 /// DDL creating `said`, `entry_edit`, `entry_person`, and the `said_put` / `said_drop` triggers
 /// (schema.ts `ensureSaid`).
 pub fn sql_ensure_said_ddl() -> String {
@@ -110,7 +123,7 @@ pub fn sql_ensure_said_ddl() -> String {
   "  UNIQUE (station, thread, seq)\n" +
   ");\n" +
   "CREATE INDEX IF NOT EXISTS entry_edit ON entry (station, thread, json_extract(json, '$.target')) WHERE json_extract(json, '$.kind') = 'edit';\n" +
-  "CREATE INDEX IF NOT EXISTS entry_person ON entry (station, thread, n) WHERE json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.authorKind') = 'person';\n" +
+  sql_entry_person_index() + ";\n" +
   "CREATE TRIGGER IF NOT EXISTS said_put AFTER INSERT ON entry WHEN " + said_says("new") + "\n" +
   "BEGIN\n" +
   "  INSERT INTO said (station, thread, seq, n, at, text) VALUES (new.station, new.thread, " + said_seq("new") + ", new.n, " + said_at("new") + ", " + said_text("new") + ")\n" +
@@ -155,6 +168,11 @@ pub fn sql_ensure_md_kept() -> String {
 /// DDL for `moved` table (schema.ts `ensureMoved`).
 pub fn sql_ensure_moved() -> String {
   "CREATE TABLE IF NOT EXISTS moved (station TEXT NOT NULL, session TEXT NOT NULL, there_station TEXT NOT NULL, thread INTEGER, there INTEGER, at INTEGER, came INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (station, session)) WITHOUT ROWID"
+}
+
+/// DDL for `sync_tag` table (schema.ts `ensureSyncTag`).
+pub fn sql_ensure_sync_tag() -> String {
+  "CREATE TABLE IF NOT EXISTS sync_tag (station TEXT NOT NULL, kind TEXT NOT NULL, etag TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY (station, kind)) WITHOUT ROWID"
 }
 
 /// DDL for `shared_sidecar`, `shared_mark`, and `shared_meta` tables (1:1 with `schema.ts:570-596` `ensureSharedSidecar`).
@@ -207,7 +225,20 @@ pub fn ensure_moved(db : sql::Sql) -> sql::SqlResult[Unit] {
 }
 
 pub fn ensure_shared_sidecar(db : sql::Sql) -> sql::SqlResult[Unit] {
-  db.exec(sql_ensure_shared_sidecar())
+  match db.exec(sql_ensure_shared_sidecar()) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => ensure_sync_tag(db)
+  }
+}
+
+pub fn ensure_sync_tag(db : sql::Sql) -> sql::SqlResult[Unit] {
+  match db.exec(sql_ensure_sync_tag()) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => {
+      db.verified_tables.set("sync_tag", true)
+      sql::SqlResult::Ok(())
+    }
+  }
 }
 
 fn drop_said_index(db : sql::Sql) -> Unit {
@@ -232,14 +263,56 @@ fn drop_said_index(db : sql::Sql) -> Unit {
   }
 }
 
-/// Ensure `said` table, indexes, and triggers exist; backfill once if newly created.
+/// Best-effort in-place creation or upgrade of `entry_person` to the covering definition.
+/// On failure (e.g. full disk), the transaction rolls back cleanly so any legacy index remains intact and opening succeeds.
+pub fn upgrade_entry_person(db : sql::Sql) -> Unit {
+  let existing = match db.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'entry_person'") {
+    sql::SqlResult::Ok(rows) => if rows.length() > 0 { Some(sql::col_text(rows[0], 0)) } else { None }
+    sql::SqlResult::Err(_) => return
+  }
+  match existing {
+    Some(ddl) if sql_entry_person_current(ddl) => return
+    _ => ()
+  }
+  let burst = sql::Burst::new(db)
+  let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    if existing.is_some() {
+      match b.exec("DROP INDEX entry_person") {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    b.exec(sql_entry_person_index())
+  })
+}
+
+pub fn sql_said_station_at_index() -> String {
+  "CREATE INDEX IF NOT EXISTS said_station_at ON said(station, at DESC, seq DESC)"
+}
+
+pub fn sql_said_at_index() -> String {
+  "CREATE INDEX IF NOT EXISTS said_at ON said(at DESC, seq DESC)"
+}
+
+/// Ensure `said` table, indexes, and triggers exist; upgrade `entry_person` to covering index if stale; backfill once if newly created.
 pub fn ensure_said(db : sql::Sql) -> sql::SqlResult[Unit] {
   let had = match db.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'said'") {
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     sql::SqlResult::Ok(rows) => rows.length() > 0
   }
+  let drop_old_person = match db.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'entry_person'") {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) =>
+    rows.length() > 0 && !sql_entry_person_current(sql::col_text(rows[0], 0))
+  }
   let burst = sql::Burst::new(db)
   let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    if drop_old_person {
+      match b.exec("DROP INDEX entry_person") {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
     match b.exec(sql_ensure_said_ddl()) {
       sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
       sql::SqlResult::Ok(_) => ()
@@ -377,7 +450,7 @@ pub fn open_account_db(sh : shell::Shell, name : String, slack_read : Option[(In
   // (what agents said in Slack, made where missing and filled where made now: `SlackSaidStore.open`)
   let slack = if !writable {
     SlackTables::{ said: has_slack_said(db), who: has_slack_who(db) }
-  } else if names.contains("slack_said") && names.contains("slack_who") && names.contains("slack_said_user") && ss_slack_said_current(db) {
+  } else if names.contains("slack_said") && names.contains("slack_who") && names.contains("slack_said_user") && names.contains("slack_said_at") && ss_slack_said_current(db) {
     SlackTables::{ said: true, who: true }
   } else {
     open_slack(db, slack_read)

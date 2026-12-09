@@ -1,0 +1,267 @@
+// Wave 3 Search history parity tests: growing file & long-line budget stops,
+// 12-step pagination with original step numbers, dual-connection HistoryRuntimeSources
+// temp-table isolation, PRAGMA query_only fallback, and embedded-NUL source ids.
+// Covers:
+// - station/test/search-history-bounded.test.ts
+// - station/test/search-history-sources-snapshot.test.ts
+
+import "base_codec"
+import "builders_core"
+import "builders_search"
+import "host_native"
+import "host_shim"
+import "locate"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn sphl_tmp(tag : String) -> String {
+  let root = station_sys::tmpdir()
+  let dir = root + "/sf-sphl-" + tag + "-" + station_sys::proc_ppid().to_string()
+  let _ = remove_tree_under_root(root, dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn sphl_cleanup(dir : String) -> Unit {
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+fn sphl_repeat(ch : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(ch) }
+  sb.to_string()
+}
+
+fn sphl_source_sigs(items : Array[Option[locate::Source]]) -> Array[String] {
+  let out : Array[String] = []
+  for item in items {
+    match item {
+      Some(s) => out.push(s.id + "|" + s.profile.unwrap_or("<none>") + "|" + s.runtime)
+      None => ()
+    }
+  }
+  out
+}
+
+fn sphl_ref_source_sigs(db : sql_db::Db, key : String) -> Array[String] {
+  let srcs = match locate::history_sources(db, base_codec::json_str(key)) {
+    Ok(xs) => xs
+    Err(e) => panic("history_sources: " + e.message)
+  }
+  sphl_source_sigs(srcs)
+}
+
+fn sphl_drain_sources(rs : locate::HistoryRuntimeSources) -> Array[String] {
+  let out : Array[String] = []
+  while !rs.is_done() {
+    let pg = match rs.next_page() { Ok(xs) => xs; Err(e) => panic(e.message) }
+    for s in sphl_source_sigs(pg) { out.push(s) }
+  }
+  out
+}
+
+test "parity(search-history-bounded): 16 MiB growing file budget stop, 3 MiB long-line pre-parse stop, mid-file cancel, and 12-step offset=3 limit=2 pagination" {
+  let dir = sphl_tmp("hist-bounded")
+  let prof = dir + "/p"
+  debug_assert(station_sys::mkdir_p(prof + "/projects/-w-s"), "mkdir projects")
+  sph_write(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"home\":\"p\",\"runtime\":\"claude\"}]}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+
+  let db = sph_open_mem()
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,ws) VALUES('s','ember','t','claude','cc','/w/s','s',1,1,'rs1',NULL)").is_ok(), "seed session")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'ember','ember','s',1,'s'); INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','ember',1)").is_ok(), "seed thread")
+
+  let file = prof + "/projects/-w-s/rs1.jsonl"
+  let asker = builders_search::Asker::{ workspace: "W1", home: true, scopes: ["write"] }
+  let client = builders_core::ShellClient::new()
+  let finder = locate::Finder::new(client, "/")
+
+  // 1. 16 MiB growing file stops after first chunk read when budget expires -> hits:[], left:1, more:true, reads==1.
+  let chunk1m = sphl_repeat("a", 1048576)
+  let sb16 = StringBuilder::new()
+  for _ in 0..<16 { sb16.write_string(chunk1m) }
+  sph_write(file, sb16.to_string())
+
+  let t0 = Some(fn() -> Int64 { 0L })
+  let t2 = Some(fn() -> Int64 { 2L })
+  let mut reads1 = 0
+  let count1 = Some(fn() -> Unit { reads1 += 1 })
+  let st1 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, 0L, until_ms=Some(1L))
+  // Step 1: P12 session pause; Step 2: P11 first chunk read of 16 MiB file.
+  match builders_search::hist_step_prod(st1, db, client, finder, false, now_override=t0, on_text_read=count1) {
+    builders_search::HistStepResult::Yielded => ()
+    _ => panic("expected P12 yield")
+  }
+  match builders_search::hist_step_prod(st1, db, client, finder, false, now_override=t0, on_text_read=count1) {
+    builders_search::HistStepResult::Yielded => ()
+    _ => panic("expected P11 yield after first chunk")
+  }
+  // Expire budget right after first chunk -> stops immediately without reading rest of 16 MiB file.
+  match builders_search::hist_step_prod(st1, db, client, finder, false, now_override=t2, on_text_read=count1) {
+    builders_search::HistStepResult::Finished(Some(grp)) => {
+      debug_assert(grp.contains("\"hits\":[]") && grp.contains("\"more\":true") && grp.contains("\"left\":1"), "16 MiB budget stop: " + grp)
+    }
+    _ => panic("expected partial Finished(Some) on 16 MiB budget stop")
+  }
+  debug_assert(reads1 == 1, "16 MiB budget stop must perform exactly 1 text.next read, got " + reads1.to_string())
+
+  // Negative control: without budget expiry, a second P11 step performs a 2nd text.next read.
+  let mut reads_neg = 0
+  let count_neg = Some(fn() -> Unit { reads_neg += 1 })
+  let st_neg = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, 0L, until_ms=Some(10000L))
+  match builders_search::hist_step_prod(st_neg, db, client, finder, false, now_override=t0, on_text_read=count_neg) { builders_search::HistStepResult::Yielded => (); _ => panic("neg p12") }
+  match builders_search::hist_step_prod(st_neg, db, client, finder, false, now_override=t0, on_text_read=count_neg) { builders_search::HistStepResult::Yielded => (); _ => panic("neg p11-1") }
+  match builders_search::hist_step_prod(st_neg, db, client, finder, false, now_override=t0, on_text_read=count_neg) { builders_search::HistStepResult::Yielded => (); _ => panic("neg p11-2") }
+  debug_assert(reads_neg == 2, "negative control without expiry must perform 2 reads, got " + reads_neg.to_string())
+  let _ = builders_search::hist_step_prod(st_neg, db, client, finder, true, now_override=t0, on_text_read=count_neg)
+
+  // 2. Cancelled history search stops in current 16 MiB file with 'the search took too long', reads==1.
+  let mut reads2 = 0
+  let count2 = Some(fn() -> Unit { reads2 += 1 })
+  let st2 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, 0L, until_ms=Some(10000L))
+  match builders_search::hist_step_prod(st2, db, client, finder, false, now_override=t0, on_text_read=count2) { builders_search::HistStepResult::Yielded => (); _ => panic("c p12") }
+  match builders_search::hist_step_prod(st2, db, client, finder, false, now_override=t0, on_text_read=count2) { builders_search::HistStepResult::Yielded => (); _ => panic("c p11") }
+  match builders_search::hist_step_prod(st2, db, client, finder, true, now_override=t0, on_text_read=count2) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("the search took too long"), "cancel err: " + e)
+    _ => panic("expected cancel error in 16 MiB file")
+  }
+  debug_assert(reads2 == 1, "mid-file cancel must perform exactly 1 text.next read, got " + reads2.to_string())
+
+  // 3. 3 MiB long line with 'needle' stops before parse when budget expires -> hits:[], left:1, more:true, reads==1.
+  let long_text = "needle " + chunk1m + chunk1m + chunk1m
+  sph_write(file, "{\"type\":\"assistant\",\"timestamp\":\"2026-10-18T08:00:00Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"" + long_text + "\"}]}}\n")
+  let mut reads3 = 0
+  let count3 = Some(fn() -> Unit { reads3 += 1 })
+  let clock3 = Some(fn() -> Int64 { if reads3 > 0 { 2L } else { 0L } })
+  let st3 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, 0L, until_ms=Some(1L))
+  match builders_search::hist_step_prod(st3, db, client, finder, false, now_override=clock3, on_text_read=count3) { builders_search::HistStepResult::Yielded => (); _ => panic("l p12") }
+  // Step 2 reads the first chunk (reads3 becomes 1 -> clock3 immediately returns 2L > 1L) and stops before parsing the 3 MiB line.
+  match builders_search::hist_step_prod(st3, db, client, finder, false, now_override=clock3, on_text_read=count3) {
+    builders_search::HistStepResult::Finished(Some(grp)) => {
+      debug_assert(grp.contains("\"hits\":[]") && grp.contains("\"more\":true") && grp.contains("\"left\":1"), "3 MiB long line stop: " + grp)
+    }
+    _ => panic("expected partial Finished(Some) on 3 MiB long line")
+  }
+  debug_assert(reads3 == 1, "3 MiB long line stop must perform exactly 1 text.next read, got " + reads3.to_string())
+
+  // 4. 12-step history pagination offset=3 limit=2 returns original step numbers [8, 7], more:true, left:0.
+  let sb12 = StringBuilder::new()
+  for n in 0..<12 {
+    sb12.write_string("{\"type\":\"assistant\",\"timestamp\":\"2026-10-18T08:00:00Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"needle " + n.to_string() + "\"}]}}\n")
+  }
+  sph_write(file, sb12.to_string())
+  let (g12, _) = sph_run_hist(db, dir, ["needle"], asker, 2, 3)
+  let pairs12 = sph_parse_hit_pairs(g12)
+  debug_assert(pairs12.length() == 2 && pairs12[0].0 == 8 && pairs12[0].1 == "needle 8" && pairs12[1].0 == 7 && pairs12[1].1 == "needle 7", "12-step offset=3 limit=2 must return [8,7]")
+  let raw12 = g12.unwrap_or("")
+  let j12 = match base_codec::json_parse(raw12) { Ok(v) => v; Err(e) => panic("parse g12: " + e) }
+  debug_assert(match base_codec::json_get(j12, "more") { Some(Bool(true)) => true; _ => false }, "12-step more=true: " + raw12)
+  let left12 = match base_codec::json_get(j12, "left") {
+    None => 0
+    Some(Num(n, _)) => n.to_int()
+    _ => -1
+  }
+  debug_assert(left12 == 0, "12-step left===0: " + raw12)
+
+  // 5. Compressed .jsonl.zst history search (station/test/search.test.ts:243-246):
+  // compress a 3-line Claude transcript to .jsonl.zst, remove plain .jsonl, and verify newest-first hits.
+  let zst_lines =
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-10-18T08:00:00Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"先跑 pnpm run deploy\"}]}}\n" +
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-10-18T08:00:00Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"deploy 完了, \\\"quoted\\\" too\"}]}}\n" +
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-10-18T08:00:00Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"nothing here\"}]}}\n"
+  let zst_done = match client.shell_call_wait("zstd.compress", base_codec::json_obj([]), Some(zst_lines.to_bytes())) {
+    Ok(d) => d
+    Err(e) => panic("zstd.compress failed: " + e.message)
+  }
+  let zst_bytes = match zst_done.1 { Some(b) => b; None => panic("zstd.compress returned no bytes") }
+  debug_assert(station_sys::write_file_atomic(file + ".zst", zst_bytes), "write .jsonl.zst")
+  debug_assert(station_sys::unlink(file), "remove plain .jsonl")
+  let (gz, _) = sph_run_hist(db, dir, ["deploy"], asker, 5, 0)
+  let pz = sph_parse_hit_pairs(gz)
+  debug_assert(pz.length() == 2 && pz[0].0 == 1 && pz[1].0 == 0, "compressed .jsonl.zst must return [1, 0]")
+
+  db.close()
+  host_native::release_shell()
+  sphl_cleanup(dir)
+}
+
+test "parity(search-history-sources-snapshot): dual-connection temp-table isolation, query_only fallback, and embedded-NUL runtime source ids" {
+  let dir = sphl_tmp("src-snap")
+  let path = dir + "/stillfail.db"
+  let writer = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = writer.exec("PRAGMA synchronous = OFF;")
+  debug_assert(station_store::init_schema(writer, 1).is_ok(), "init writer")
+  debug_assert(writer.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('one','ember','t','claude','cc','/w','t',1,1,'mine')").is_ok(), "s1")
+  debug_assert(
+    writer.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<320 {
+          let prof_j = if i % 2 == 1 { base_codec::json_str("cc") } else { base_codec::json_null() }
+          let rt_j = if i % 2 == 1 { base_codec::json_str("claude") } else { base_codec::json_null() }
+          let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',?1,?2,?3,?4)", [base_codec::json_str("id-" + i.to_string()), prof_j, base_codec::json_int(i % 3), rt_j])?
+        }
+        let _ = t.run("UPDATE sessions SET runtime_session_id='id-200' WHERE key='one'", [])?
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 320 runtime_sessions",
+  )
+
+  let reader = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let expected_before = sphl_ref_source_sigs(reader, "one")
+  let first = match locate::HistoryRuntimeSources::open(reader, base_codec::json_str("one")) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(first.is_temp(), "320 rows uses temp table snapshot")
+  debug_assert(writer.exec("DELETE FROM runtime_sessions WHERE session_key='one' AND id='id-2'; UPDATE sessions SET runtime_session_id='id-300' WHERE key='one'").is_ok(), "concurrent delete & update")
+  let expected_after = sphl_ref_source_sigs(reader, "one")
+  let second = match locate::HistoryRuntimeSources::open(reader, base_codec::json_str("one")) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(second.is_temp() && sph_temp_count(reader, "history_runtime_snapshot_") == 2, "2 overlapping runtime snapshots")
+
+  debug_assert(sphl_drain_sources(first).join("\n") == expected_before.join("\n"), "first snapshot preserves pre-mutation order & current source")
+  debug_assert(sphl_drain_sources(second).join("\n") == expected_after.join("\n"), "second snapshot reflects post-mutation order & current source")
+  first.close()
+  second.close()
+  debug_assert(sph_temp_count(reader, "history_runtime_snapshot_") == 0, "0 temp tables after closing both")
+
+  // In-transaction open + PRAGMA query_only=ON fallback exact parity.
+  let tx_ok = reader.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> String { e.message },
+    fn() -> Result[Bool, String] {
+      let s_tx = match locate::HistoryRuntimeSources::open(reader, base_codec::json_str("one")) { Ok(r) => r; Err(e) => return Err(e.message) }
+      s_tx.close()
+      Ok(true)
+    },
+  )
+  debug_assert(tx_ok == Ok(true), "open inside deferred read tx succeeds")
+  debug_assert(reader.exec("PRAGMA query_only=ON").is_ok(), "query_only ON")
+  let fallback = match locate::HistoryRuntimeSources::open(reader, base_codec::json_str("one")) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(!fallback.is_temp(), "query_only uses direct fallback")
+  debug_assert(sphl_drain_sources(fallback).join("\n") == expected_after.join("\n"), "query_only fallback exact parity")
+  fallback.close()
+  reader.close()
+  writer.close()
+
+  // Embedded-NUL runtime source ids (140 rows 'part\0<i>', current='part') match original reader identity.
+  let db_nul = sph_open_mem()
+  debug_assert(db_nul.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,ws) VALUES('one','ember','t','claude','cc','/w','t',1,1,'part','mine')").is_ok(), "s nul")
+  debug_assert(
+    db_nul.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<140 {
+          let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','part'||char(0)||?1,'cc',?2,'claude')", [base_codec::json_str(i.to_string()), base_codec::json_int(i)])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 140 embedded-NUL sources",
+  )
+  let expected_nul = sphl_ref_source_sigs(db_nul, "one")
+  let snap_nul = match locate::HistoryRuntimeSources::open(db_nul, base_codec::json_str("one")) { Ok(r) => r; Err(e) => panic(e.message) }
+  let actual_nul = sphl_drain_sources(snap_nul)
+  snap_nul.close()
+  debug_assert(actual_nul.length() == expected_nul.length() && actual_nul.length() == 141 && actual_nul.join("\n") == expected_nul.join("\n"), "embedded-NUL 141 sources match original reader (got " + actual_nul.length().to_string() + " vs " + expected_nul.length().to_string() + ")")
+  db_nul.close()
+  sphl_cleanup(dir)
+}

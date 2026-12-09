@@ -11,15 +11,36 @@ use mesh_transport::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::Mutex;
+
+/// How long closing a scope's endpoint or runtime may wait on draining connections before moving on.
+const SCOPE_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long binding a scope's underlay or bootstrap endpoint may take before failing the configuration call.
+const SCOPE_BIND_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Scopes {
     pub hub: Arc<Hub>,
     scopes: Arc<Mutex<BTreeMap<Scope, Kept>>>,
+    /// Sealed to `true` under `self.scopes` by `clear()`, rejecting both in-flight and queued
+    /// `configure` / `configure_root` calls once the owning endpoint starts closing.
+    closed: AtomicBool,
+    /// Active in-flight `configure` / `configure_root` operations keyed by scope, released on drop
+    /// by `InFlightGuard`. `remove(scope)` drops any entry for `scope` without inserting one for
+    /// unknown scopes, keeping this map bounded by concurrent in-flight operations.
+    in_flight: Arc<std::sync::Mutex<BTreeMap<Scope, u64>>>,
+    next_op_id: AtomicU64,
     changed: tokio::sync::watch::Sender<u64>,
     subscriptions: std::sync::Mutex<BTreeMap<u64, Task>>,
     configure_lock:Mutex<()>,
+    relay_token_lock: Mutex<()>,
     bootstrap_opening:Arc<tokio::sync::Semaphore>,
     bootstrap_changes:Arc<tokio::sync::Notify>,
     /// The relay token of the endpoint these scopes are of (bound with, or the latest `insertRelay` brought): each
@@ -27,18 +48,48 @@ pub struct Scopes {
     relay_token: std::sync::Mutex<Option<String>>,
     #[cfg(test)]
     scopes_lock_wait: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    configure_lock_wait: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    test_bind_hook: std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    #[cfg(test)]
+    test_token_sync_hook: std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
 }
 struct Task(tokio::task::JoinHandle<()>);
 impl Drop for Task { fn drop(&mut self) { self.0.abort(); } }
+struct InFlightGuard {
+    map: Arc<std::sync::Mutex<BTreeMap<Scope, u64>>>,
+    scope: Scope,
+    id: u64,
+}
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap();
+        if map.get(&self.scope) == Some(&self.id) {
+            map.remove(&self.scope);
+        }
+    }
+}
 impl Default for Scopes {
     fn default() -> Self {
         Self { hub: Arc::new(Hub::default()), scopes: Arc::new(Mutex::new(BTreeMap::new())),
+            closed: AtomicBool::new(false),
+            in_flight: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            next_op_id: AtomicU64::new(0),
             changed: tokio::sync::watch::channel(0).0, subscriptions: std::sync::Mutex::new(BTreeMap::new()),
-            configure_lock:Mutex::new(()),bootstrap_opening:Arc::new(tokio::sync::Semaphore::new(4)),
+            configure_lock:Mutex::new(()),
+            relay_token_lock: Mutex::new(()),
+            bootstrap_opening:Arc::new(tokio::sync::Semaphore::new(4)),
             bootstrap_changes:Arc::new(tokio::sync::Notify::new()),
             relay_token: std::sync::Mutex::new(None),
             #[cfg(test)]
-            scopes_lock_wait: Arc::new(tokio::sync::Notify::new()) }
+            scopes_lock_wait: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            configure_lock_wait: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            test_bind_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_token_sync_hook: std::sync::Mutex::new(None) }
     }
 }
 struct Kept {
@@ -56,6 +107,47 @@ struct Kept {
     leaf_connections: BTreeMap<[u8;32], ([u8;32], [u8;32], Task)>,
 }
 struct Bootstrap { generation:u64, address:EndpointAddr, version:u64, _task:Task }
+
+/// Runs `work` in a detached task and waits up to `limit` for completion. Returning on deadline
+/// leaves the spawned task running to completion instead of dropping `work` mid-flight.
+async fn finish_detached_bounded<F>(work: F, limit: Duration) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        work.await;
+        let _ = tx.send(());
+    });
+    tokio::time::timeout(limit, rx).await.is_ok()
+}
+
+/// Closes `endpoint` in a detached task so a deadline stops waiting without dropping
+/// `iroh::Endpoint::close()` mid-drain (which would leave its socket actor unclosed).
+async fn close_endpoint_bounded(endpoint: Endpoint, limit: Duration) {
+    let _ = finish_detached_bounded(async move { endpoint.close().await; }, limit).await;
+}
+
+async fn close_bound_lane(endpoint: Endpoint, runtime: Runtime) {
+    let _ = tokio::join!(
+        close_endpoint_bounded(endpoint, SCOPE_CLOSE_TIMEOUT),
+        finish_detached_bounded(async move { runtime.close().await; }, SCOPE_CLOSE_TIMEOUT),
+    );
+}
+
+async fn close_kept(mut kept: Kept) {
+    kept.bootstraps.clear();
+    kept.leaf_connections.clear();
+    let bootstrap = kept.bootstrap_endpoint.take();
+    let _ = tokio::join!(
+        close_bound_lane(kept.endpoint, kept.runtime),
+        async move {
+            if let Some(endpoint) = bootstrap {
+                close_endpoint_bounded(endpoint, SCOPE_CLOSE_TIMEOUT).await;
+            }
+        },
+    );
+}
 #[derive(Deserialize)]
 struct GivenPeer {
     binding: Binding,
@@ -173,6 +265,22 @@ impl Scopes {
     pub(crate) fn scopes_lock_wait(&self) -> Arc<tokio::sync::Notify> {
         self.scopes_lock_wait.clone()
     }
+    fn register_in_flight(&self, scope: Scope) -> InFlightGuard {
+        let id = self.next_op_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.in_flight.lock().unwrap().insert(scope, id);
+        InFlightGuard { map: self.in_flight.clone(), scope, id }
+    }
+    fn is_in_flight(&self, guard: &InFlightGuard) -> bool {
+        self.in_flight.lock().unwrap().get(&guard.scope) == Some(&guard.id)
+    }
+    #[cfg(test)]
+    async fn hit_hook(hook: &std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>) {
+        let pair = hook.lock().unwrap().take();
+        if let Some((entered, release)) = pair {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
     /// The endpoint's relay token from now on (`root`: its key), on the relays of every scope's endpoints now and of
     /// those made after (a relay already connected presents it from its next dial).
     pub async fn set_relay_token(&self, root: &SecretKey, token: Option<String>) {
@@ -181,22 +289,39 @@ impl Scopes {
             if *held == token { return; }
             *held = token.clone();
         }
-        let scopes = self.scopes.lock().await;
-        // (the latest once in turn: a token given meanwhile, after this one, is the one put on)
-        let token = self.relay_token.lock().unwrap().clone();
-        for kept in scopes.values() {
-            for endpoint in std::iter::once(&kept.endpoint).chain(kept.bootstrap_endpoint.as_ref()) {
-                for relay in &kept.relays {
-                    endpoint.insert_relay(relay.clone(), Arc::new(scope_relay(relay, root, endpoint.secret_key(), token.as_deref()))).await;
+        let _apply = self.relay_token_lock.lock().await;
+        let (targets, token) = {
+            let scopes = self.scopes.lock().await;
+            // (the latest once in turn: a token given meanwhile, after this one, is the one put on)
+            let token = self.relay_token.lock().unwrap().clone();
+            let mut targets = Vec::new();
+            for kept in scopes.values() {
+                for endpoint in std::iter::once(&kept.endpoint).chain(kept.bootstrap_endpoint.as_ref()) {
+                    targets.push((endpoint.clone(), kept.relays.clone()));
                 }
+            }
+            (targets, token)
+        };
+        for (endpoint, relays) in targets {
+            for relay in &relays {
+                endpoint.insert_relay(relay.clone(), Arc::new(scope_relay(relay, root, endpoint.secret_key(), token.as_deref()))).await;
             }
         }
     }
-    /// The relays of a scope's endpoint under `own`, with the root endpoint's relay token (`scope_relay`).
-    fn relay_mode(&self, root: &SecretKey, own: &SecretKey, relays: &[RelayUrl]) -> RelayMode {
-        if relays.is_empty() { return RelayMode::Disabled; }
+    /// The relays of a scope's endpoint under `own`, with the root endpoint's relay token (`scope_relay`),
+    /// returning the token applied so a bind completed outside `self.scopes` can catch up if a newer token arrived.
+    fn relay_mode_with_token(&self, root: &SecretKey, own: &SecretKey, relays: &[RelayUrl]) -> (RelayMode, Option<String>) {
         let token = self.relay_token.lock().unwrap().clone();
-        RelayMode::Custom(RelayMap::from_iter(relays.iter().map(|relay| scope_relay(relay, root, own, token.as_deref()))))
+        if relays.is_empty() { return (RelayMode::Disabled, token); }
+        let mode = RelayMode::Custom(RelayMap::from_iter(relays.iter().map(|relay| scope_relay(relay, root, own, token.as_deref()))));
+        (mode, token)
+    }
+    async fn apply_relay_token(&self, root: &SecretKey, endpoint: &Endpoint, relays: &[RelayUrl], token: Option<&str>) {
+        #[cfg(test)]
+        Self::hit_hook(&self.test_token_sync_hook).await;
+        for relay in relays {
+            endpoint.insert_relay(relay.clone(), Arc::new(scope_relay(relay, root, endpoint.secret_key(), token))).await;
+        }
     }
     /// Called only with the station's admitted directory. A self-signed binding
     /// confirms identities; it does not grant workspace membership.
@@ -237,92 +362,145 @@ impl Scopes {
         if peers.iter().map(|p| p.node).collect::<BTreeSet<_>>().len() != peers.len() {
             return Err("duplicate mesh endpoint".into());
         }
-        let mut scopes = self.scopes.lock().await;
-        let generation=match scopes.get(&scope) {
-            Some(kept) if kept.binding.transit!=transit => kept.binding.generation.checked_add(1).ok_or("mesh generation exhausted")?,
-            Some(kept) => kept.binding.generation,
-            None => 1,
+        let (generation, old, guard) = {
+            let mut scopes = self.scopes.lock().await;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err("mesh scopes closed".into());
+            }
+            let generation = match scopes.get(&scope) {
+                Some(kept) if kept.binding.transit != transit => kept.binding.generation.checked_add(1).ok_or("mesh generation exhausted")?,
+                Some(kept) => kept.binding.generation,
+                None => 1,
+            };
+            let old = if scopes.get(&scope).is_some_and(|kept| kept.policy != policy) {
+                self.hub.remove(scope);
+                scopes.remove(&scope)
+            } else {
+                None
+            };
+            if let Some(kept) = scopes.get_mut(&scope) {
+                for peer in &mut peers { restrict_peer(peer, &relays)?; }
+                // A changed allowlist replaces the entire lane above. This branch
+                // only admits new addresses under its fixed existing policy.
+                let binding = if kept.binding.transit != transit {
+                    Binding::sign(key, scope, policy.digest(), generation, transit)
+                } else { kept.binding.clone() };
+                let private_peers = peers.clone();
+                for public in kept.public_peers.values_mut() {
+                    restrict_peer(public, &relays)?;
+                    peers.push(public.clone());
+                }
+                kept.runtime.directory_proven(peers, binding.clone()).await?;
+                kept.private_peers = private_peers;
+                identities.extend(kept.public_peers.values().map(|p| p.address.id));
+                kept.relays = relays;
+                if kept.binding.transit != transit {
+                    kept.binding = binding;
+                    self.changed.send_modify(|version| *version = version.wrapping_add(1));
+                }
+                return Ok(json!({"binding":kept.binding,"address":bounded_address(kept.endpoint.addr())}));
+            }
+            if scopes.len() >= 32 {
+                return Err("too many mesh scopes".into());
+            }
+            let guard = self.register_in_flight(scope);
+            (generation, old, guard)
         };
-        if scopes.get(&scope).is_some_and(|kept|kept.policy!=policy) {
-            self.hub.remove(scope);
-            let mut old=scopes.remove(&scope).unwrap();old.bootstraps.clear();
-            old.endpoint.close().await;
-            if let Some(endpoint)=old.bootstrap_endpoint.take() {endpoint.close().await;}
-            old.runtime.close().await;
+        if let Some(old) = old {
+            close_kept(old).await;
         }
-        if let Some(kept) = scopes.get_mut(&scope) {
-            for peer in &mut peers {restrict_peer(peer,&relays)?;}
-            // A changed allowlist replaces the entire lane above. This branch
-            // only admits new addresses under its fixed existing policy.
-            let binding = if kept.binding.transit != transit {
-                Binding::sign(key, scope, policy.digest(), generation, transit)
-            } else { kept.binding.clone() };
-            let private_peers=peers.clone();
-            for public in kept.public_peers.values_mut() {
-                restrict_peer(public,&relays)?;
-                peers.push(public.clone());
-            }
-            kept.runtime.directory_proven(peers, binding.clone()).await?;
-            kept.private_peers=private_peers;
-            identities.extend(kept.public_peers.values().map(|p|p.address.id));
-            kept.relays = relays;
-            if kept.binding.transit != transit {
-                kept.binding = binding;
-                self.changed.send_modify(|version| *version = version.wrapping_add(1));
-            }
-            return Ok(json!({"binding":kept.binding,"address":bounded_address(kept.endpoint.addr())}));
-        }
-        if scopes.len() >= 32 {
-            return Err("too many mesh scopes".into());
-        }
-        for peer in &mut peers {restrict_peer(peer,&relays)?;}
+        for peer in &mut peers { restrict_peer(peer, &relays)?; }
         let binding = Binding::sign(key, scope, policy.digest(), generation, transit);
         let own = neighbor_secret(key, scope, policy.digest());
-        let endpoint = Endpoint::builder(Minimal)
-            .relay_mode(self.relay_mode(key, &own, &relays))
-            .secret_key(own)
-            .alpns(vec![ALPN.to_vec()])
-            .relay_allowlist(relays.clone())
-            .bind()
-            .await
-            .map_err(|e| e.to_string())?;
-        let private_peers=peers.clone();
-        let runtime = Runtime::start_proven(endpoint.clone(), binding.clone(), peers, false)?;
-        if let Err(error) = self.hub.insert(scope, runtime.transport.clone()) {
-            runtime.close().await;
-            return Err(error.to_string());
-        }
+        let (relay_mode, mut token_used) = self.relay_mode_with_token(key, &own, &relays);
+        #[cfg(test)]
+        Self::hit_hook(&self.test_bind_hook).await;
+        let endpoint = tokio::time::timeout(
+            SCOPE_BIND_TIMEOUT,
+            Endpoint::builder(Minimal)
+                .relay_mode(relay_mode)
+                .secret_key(own)
+                .alpns(vec![ALPN.to_vec()])
+                .relay_allowlist(relays.clone())
+                .bind(),
+        )
+        .await
+        .map_err(|_| "mesh scope endpoint bind timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+        let private_peers = peers.clone();
+        let runtime = match Runtime::start_proven(endpoint.clone(), binding.clone(), peers, false) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                close_endpoint_bounded(endpoint, SCOPE_CLOSE_TIMEOUT).await;
+                return Err(error);
+            }
+        };
         let answer = json!({"binding":binding,"address":bounded_address(endpoint.addr())});
-        let mut addresses = endpoint.watch_addr().stream();
-        let changed = self.changed.clone();
-        let address_watch = Task(tokio::spawn(async move {
-            while addresses.next().await.is_some() { changed.send_modify(|version| *version = version.wrapping_add(1)); }
-        }));
-        scopes.insert(
-            scope,
-            Kept {
-                _address_watch: address_watch,
-                runtime,
-                endpoint,
-                binding,
-                policy,
-                relays,
-                bootstrap_endpoint:None,
-                private_peers,
-                public_peers:BTreeMap::new(),
-                bootstraps:BTreeMap::new(),
-                bootstrap_version:0,
-                leaf_connections:BTreeMap::new(),
-            },
-        );
-        self.changed.send_modify(|version| *version = version.wrapping_add(1));
-        Ok(answer)
+        loop {
+            let current = self.relay_token.lock().unwrap().clone();
+            if current != token_used {
+                self.apply_relay_token(key, &endpoint, &relays, current.as_deref()).await;
+                token_used = current;
+                continue;
+            }
+            let mut scopes = self.scopes.lock().await;
+            if self.closed.load(Ordering::SeqCst) || !self.is_in_flight(&guard) {
+                drop(scopes);
+                close_bound_lane(endpoint, runtime).await;
+                return Err("mesh scope removed or cleared".into());
+            }
+            if self.relay_token.lock().unwrap().clone() != token_used {
+                drop(scopes);
+                continue;
+            }
+            if scopes.contains_key(&scope) || scopes.len() >= 32 {
+                let reason = if scopes.contains_key(&scope) { "mesh scope already configured" } else { "too many mesh scopes" };
+                drop(scopes);
+                close_bound_lane(endpoint, runtime).await;
+                return Err(reason.into());
+            }
+            // Publish to Hub and `scopes` synchronously with zero `.await` between them so
+            // cancellation can never split the two tables.
+            if let Err(error) = self.hub.insert(scope, runtime.transport.clone()) {
+                drop(scopes);
+                close_bound_lane(endpoint, runtime).await;
+                return Err(error.to_string());
+            }
+            let mut addresses = endpoint.watch_addr().stream();
+            let changed = self.changed.clone();
+            let address_watch = Task(tokio::spawn(async move {
+                while addresses.next().await.is_some() { changed.send_modify(|version| *version = version.wrapping_add(1)); }
+            }));
+            scopes.insert(
+                scope,
+                Kept {
+                    _address_watch: address_watch,
+                    runtime,
+                    endpoint,
+                    binding,
+                    policy,
+                    relays,
+                    bootstrap_endpoint: None,
+                    private_peers,
+                    public_peers: BTreeMap::new(),
+                    bootstraps: BTreeMap::new(),
+                    bootstrap_version: 0,
+                    leaf_connections: BTreeMap::new(),
+                },
+            );
+            self.changed.send_modify(|version| *version = version.wrapping_add(1));
+            return Ok(answer);
+        }
     }
     /// The root endpoint authenticates bootstrap subscriptions. Their tasks and
     /// forwarding directories belong to the native scope, across Node handovers.
     pub async fn configure_root(&self, root:&Endpoint, value:&Value)->Result<Value,String> {
         use mesh_transport::global_registration::Registration;
+        if self.closed.load(Ordering::SeqCst) { return Err("mesh scopes closed".into()); }
+        #[cfg(test)]
+        self.configure_lock_wait.notify_waiters();
         let _configure=self.configure_lock.lock().await;
+        if self.closed.load(Ordering::SeqCst) { return Err("mesh scopes closed".into()); }
         let scope=scope(value)?;
         let globals:Vec<Registration>=serde_json::from_value(value.get("globalRelays").cloned().unwrap_or(json!([]))).map_err(|e|e.to_string())?;
         if globals.len()>32 {return Err("too many global mesh relays".into());}
@@ -336,20 +514,67 @@ impl Scopes {
             }
         }
         let answer=self.configure(root.secret_key(),value).await?;
-        let mut scopes=self.scopes.lock().await;
-        let kept=scopes.get_mut(&scope).ok_or("mesh scope removed")?;
-        kept.runtime.trusted_transit(globals.iter().map(|g|(*g.node.as_bytes(),g.generation)).collect()).await?;
-        let obsolete:Vec<_>=kept.bootstraps.iter().filter(|(id,b)|!globals.iter().any(|g|g.node==**id&&g.generation==b.generation)).map(|(id,_)|*id).collect();
-        for id in obsolete {
-            kept.bootstraps.remove(&id); // Abort the subscription before removing its admitted neighbor.
-            kept.public_peers.remove(&id);
-        }
-        kept.runtime.directory_proven(kept.private_peers.iter().cloned().chain(kept.public_peers.values().cloned()).collect(),kept.binding.clone()).await?;
-        if !globals.is_empty() && kept.bootstrap_endpoint.is_none() {
-            kept.bootstrap_endpoint=Some(Endpoint::builder(Minimal).secret_key(root.secret_key().clone())
-                .relay_allowlist(kept.relays.clone()).relay_mode(self.relay_mode(root.secret_key(),root.secret_key(),&kept.relays))
-                .bind().await.map_err(|e|e.to_string())?);
-        }
+        let need_bootstrap = {
+            let mut scopes = self.scopes.lock().await;
+            if self.closed.load(Ordering::SeqCst) { return Err("mesh scopes closed".into()); }
+            let kept = scopes.get_mut(&scope).ok_or("mesh scope removed")?;
+            kept.runtime.trusted_transit(globals.iter().map(|g| (*g.node.as_bytes(), g.generation)).collect()).await?;
+            let obsolete: Vec<_> = kept.bootstraps.iter().filter(|(id, b)| !globals.iter().any(|g| g.node == **id && g.generation == b.generation)).map(|(id, _)| *id).collect();
+            for id in obsolete {
+                kept.bootstraps.remove(&id); // Abort the subscription before removing its admitted neighbor.
+                kept.public_peers.remove(&id);
+            }
+            kept.runtime.directory_proven(kept.private_peers.iter().cloned().chain(kept.public_peers.values().cloned()).collect(), kept.binding.clone()).await?;
+            if !globals.is_empty() && kept.bootstrap_endpoint.is_none() {
+                Some((kept.relays.clone(), self.register_in_flight(scope)))
+            } else {
+                None
+            }
+        };
+        let mut scopes = if let Some((relays, guard)) = need_bootstrap {
+            let (relay_mode, mut token_used) = self.relay_mode_with_token(root.secret_key(), root.secret_key(), &relays);
+            let ep = tokio::time::timeout(
+                SCOPE_BIND_TIMEOUT,
+                Endpoint::builder(Minimal)
+                    .secret_key(root.secret_key().clone())
+                    .relay_allowlist(relays.clone())
+                    .relay_mode(relay_mode)
+                    .bind(),
+            )
+            .await
+            .map_err(|_| "mesh bootstrap endpoint bind timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+            loop {
+                let current = self.relay_token.lock().unwrap().clone();
+                if current != token_used {
+                    self.apply_relay_token(root.secret_key(), &ep, &relays, current.as_deref()).await;
+                    token_used = current;
+                    continue;
+                }
+                let mut scopes = self.scopes.lock().await;
+                if self.closed.load(Ordering::SeqCst) || !self.is_in_flight(&guard) || !scopes.contains_key(&scope) {
+                    drop(scopes);
+                    close_endpoint_bounded(ep, SCOPE_CLOSE_TIMEOUT).await;
+                    return Err("mesh scope removed".into());
+                }
+                if self.relay_token.lock().unwrap().clone() != token_used {
+                    drop(scopes);
+                    continue;
+                }
+                let kept = scopes.get_mut(&scope).unwrap();
+                if kept.bootstrap_endpoint.is_none() {
+                    kept.bootstrap_endpoint = Some(ep);
+                    break scopes;
+                }
+                drop(scopes);
+                close_endpoint_bounded(ep, SCOPE_CLOSE_TIMEOUT).await;
+                break self.scopes.lock().await;
+            }
+        } else {
+            self.scopes.lock().await
+        };
+        if self.closed.load(Ordering::SeqCst) { return Err("mesh scopes closed".into()); }
+        let kept = scopes.get_mut(&scope).ok_or("mesh scope removed")?;
         let opening=self.bootstrap_opening.clone();
         for global in globals {
             if let Some(bootstrap)=kept.bootstraps.get_mut(&global.node) {
@@ -423,25 +648,38 @@ impl Scopes {
     }
     pub async fn remove(&self, value: &Value) -> Result<(), String> {
         let scope = scope(value)?;
-        let mut scopes = self.scopes.lock().await;
-        self.hub.remove(scope);
-        if let Some(mut kept) = scopes.remove(&scope) {
-            kept.bootstraps.clear();
-            if let Some(endpoint)=kept.bootstrap_endpoint {endpoint.close().await;}
-            kept.runtime.close().await;
-            self.changed.send_modify(|version| *version = version.wrapping_add(1));
+        let removed = {
+            let mut scopes = self.scopes.lock().await;
+            self.in_flight.lock().unwrap().remove(&scope);
+            self.hub.remove(scope);
+            let removed = scopes.remove(&scope);
+            if removed.is_some() {
+                self.changed.send_modify(|version| *version = version.wrapping_add(1));
+            }
+            removed
+        };
+        if let Some(kept) = removed {
+            close_kept(kept).await;
         }
         Ok(())
     }
     pub async fn clear(&self) {
         self.subscriptions.lock().unwrap().clear();
-        let mut scopes = self.scopes.lock().await;
-        for (scope, mut kept) in std::mem::take(&mut *scopes) {
-            self.hub.remove(scope);
-            kept.bootstraps.clear();
-            if let Some(endpoint)=kept.bootstrap_endpoint {endpoint.close().await;}
-            kept.runtime.close().await;
+        let drained = {
+            let mut scopes = self.scopes.lock().await;
+            self.closed.store(true, Ordering::SeqCst);
+            self.in_flight.lock().unwrap().clear();
+            let drained = std::mem::take(&mut *scopes);
+            for &scope in drained.keys() {
+                self.hub.remove(scope);
+            }
+            drained
+        };
+        let mut closing = tokio::task::JoinSet::new();
+        for (_, kept) in drained {
+            closing.spawn(close_kept(kept));
         }
+        while closing.join_next().await.is_some() {}
     }
 }
 
@@ -640,6 +878,175 @@ mod tests {
         assert!(root.public().verify(&iroh_relay::delegate::message(own, said), &signature).is_ok());
         scopes.clear().await;
         later.clear().await;
+    }
+
+    #[tokio::test]
+    async fn remove_during_in_flight_configure_revokes_scope_from_table_and_hub() {
+        let scopes = Arc::new(Scopes::default());
+        let root = SecretKey::from([44; 32]);
+        let scope = [21; 32];
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *scopes.test_bind_hook.lock().unwrap() = Some((entered_tx, release_rx));
+        let cfg = json!({"scope": hex::encode(scope), "peers": []});
+        let scopes_bg = scopes.clone();
+        let root_bg = root.clone();
+        let task = tokio::spawn(async move { scopes_bg.configure(&root_bg, &cfg).await });
+        entered_rx.await.unwrap();
+        // `remove` runs while initial `configure` is binding outside `self.scopes`.
+        scopes.remove(&json!({"scope": hex::encode(scope)})).await.unwrap();
+        let _ = release_tx.send(());
+        assert!(task.await.unwrap().is_err(), "revoked in-flight configure must fail");
+        assert!(scopes.scopes.lock().await.is_empty());
+        assert!(!scopes.hub.contains_scope(scope));
+    }
+
+    #[tokio::test]
+    async fn remove_during_policy_replacement_revokes_scope_from_table_and_hub() {
+        let scopes = Arc::new(Scopes::default());
+        let root = SecretKey::from([45; 32]);
+        let scope = [22; 32];
+        // Install initial scope with no relays, then replace with a different policy (transit=false vs relayUrls).
+        scopes.configure(&root, &json!({"scope": hex::encode(scope), "peers": []})).await.unwrap();
+        assert!(scopes.hub.contains_scope(scope));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *scopes.test_bind_hook.lock().unwrap() = Some((entered_tx, release_rx));
+        let replace_cfg = json!({"scope": hex::encode(scope), "peers": [], "relayUrls": ["https://relay.invalid/"]});
+        let scopes_bg = scopes.clone();
+        let root_bg = root.clone();
+        let task = tokio::spawn(async move { scopes_bg.configure(&root_bg, &replace_cfg).await });
+        entered_rx.await.unwrap();
+        // Old scope was already removed from Hub and table; `remove` revokes the replacement too.
+        assert!(!scopes.hub.contains_scope(scope));
+        scopes.remove(&json!({"scope": hex::encode(scope)})).await.unwrap();
+        let _ = release_tx.send(());
+        assert!(task.await.unwrap().is_err(), "revoked policy replacement must fail");
+        assert!(scopes.scopes.lock().await.is_empty());
+        assert!(!scopes.hub.contains_scope(scope));
+    }
+
+    #[tokio::test]
+    async fn cancel_during_token_catchup_never_leaves_orphan_hub_child() {
+        let scopes = Arc::new(Scopes::default());
+        let root = SecretKey::from([46; 32]);
+        let scope = [23; 32];
+        let (bind_entered_tx, bind_entered_rx) = tokio::sync::oneshot::channel();
+        let (bind_release_tx, bind_release_rx) = tokio::sync::oneshot::channel();
+        let (tok_entered_tx, tok_entered_rx) = tokio::sync::oneshot::channel();
+        let (_tok_release_tx, tok_release_rx) = tokio::sync::oneshot::channel();
+        *scopes.test_bind_hook.lock().unwrap() = Some((bind_entered_tx, bind_release_rx));
+        *scopes.test_token_sync_hook.lock().unwrap() = Some((tok_entered_tx, tok_release_rx));
+        let cfg = json!({"scope": hex::encode(scope), "peers": []});
+        let scopes_bg = scopes.clone();
+        let root_bg = root.clone();
+        let task = tokio::spawn(async move { scopes_bg.configure(&root_bg, &cfg).await });
+        bind_entered_rx.await.unwrap();
+        // Change relay token while configure is outside `self.scopes` so it enters token catch-up.
+        scopes.set_relay_token(&root, Some("h.p.s".into())).await;
+        let _ = bind_release_tx.send(());
+        // Wait until configure reaches token catch-up, then abort it (modeling `guarded_with` cancel) and `clear()`.
+        tok_entered_rx.await.unwrap();
+        task.abort();
+        let _ = task.await;
+        scopes.clear().await;
+        assert!(scopes.scopes.lock().await.is_empty());
+        assert!(!scopes.hub.contains_scope(scope));
+    }
+
+    #[tokio::test]
+    async fn queued_configure_root_fails_after_clear_and_publishes_nothing() {
+        let scopes = Arc::new(Scopes::default());
+        let root_ep = Endpoint::builder(Minimal)
+            .secret_key(SecretKey::from([48; 32]))
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let scope_a = [24; 32];
+        let scope_b = [25; 32];
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *scopes.test_bind_hook.lock().unwrap() = Some((entered_tx, release_rx));
+        let cfg_a = json!({"scope": hex::encode(scope_a), "peers": []});
+        let cfg_b = json!({"scope": hex::encode(scope_b), "peers": []});
+        let scopes_a = scopes.clone();
+        let ep_a = root_ep.clone();
+        let task_a = tokio::spawn(async move { scopes_a.configure_root(&ep_a, &cfg_a).await });
+        entered_rx.await.unwrap();
+        // Queue B behind A on `configure_lock` before `clear()` runs.
+        let waiting_b = scopes.configure_lock_wait.notified();
+        tokio::pin!(waiting_b);
+        waiting_b.as_mut().enable();
+        let scopes_b = scopes.clone();
+        let ep_b = root_ep.clone();
+        let task_b = tokio::spawn(async move { scopes_b.configure_root(&ep_b, &cfg_b).await });
+        waiting_b.await;
+        // Let B reach `self.configure_lock.lock().await` before closing.
+        tokio::task::yield_now().await;
+        scopes.clear().await;
+        let _ = release_tx.send(());
+        assert!(task_a.await.unwrap().is_err(), "in-flight configure_root A must fail after clear");
+        assert!(task_b.await.unwrap().is_err(), "queued configure_root B must fail after clear");
+        assert!(scopes.scopes.lock().await.is_empty());
+        assert!(!scopes.hub.contains_scope(scope_a));
+        assert!(!scopes.hub.contains_scope(scope_b));
+        assert!(scopes.in_flight.lock().unwrap().is_empty());
+        root_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn removing_unknown_scopes_never_grows_in_flight_tracking() {
+        let scopes = Scopes::default();
+        for i in 0..64u8 {
+            let scope = [i; 32];
+            scopes.remove(&json!({"scope": hex::encode(scope)})).await.unwrap();
+        }
+        assert!(scopes.in_flight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn detached_close_returns_on_deadline_while_background_work_finishes() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel();
+        let completed = finish_detached_bounded(
+            async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                let _ = finished_tx.send(());
+            },
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(!completed, "caller must return on deadline before slow close finishes");
+        started_rx.await.unwrap();
+        assert!(finished_rx.try_recv().is_err(), "close work must still be blocked on barrier");
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("detached close task must finish after barrier release")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_endpoint_bounded_detaches_close_so_endpoint_still_finishes_closing() {
+        let ep = Endpoint::builder(Minimal)
+            .secret_key(SecretKey::from([47; 32]))
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        // Force immediate caller deadline expiration (0 ns): caller returns without dropping the close task.
+        close_endpoint_bounded(ep.clone(), Duration::ZERO).await;
+        // The detached task still drives `ep.close()` to completion.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ep.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached close task must finish closing endpoint");
     }
 
     #[tokio::test]

@@ -4,6 +4,28 @@ import "mesh_door"
 import "mesh_wire"
 import "station_common"
 
+enum MemberStep { Credentials; CredentialRead; CredentialWrite; CredentialStopped; NextAsk; AskRead(Int64); AskStopped(Int64); DiscardRead(Int64); AnswerWrite(Int64); AnswerEnd(Int64); ZstdWhole(Int64, Int, String, String); StreamZstdOpen(Int64); StreamZstdPush(Int64, Bool); StreamWrite(Int64); StreamEnd(Int64); DuplexRead(Int64); DuplexWrite(Int64); DuplexEnd(Int64); DuplexMedia(Int64,Channel[Bool]); DuplexPathsReply(Channel[String]); ReverseOpen(Int64); Closing }
+
+struct MemberCall {
+  conn : Int64
+  step : MemberStep
+}
+
+// Inbound stream being drained and discarded after an early reply (413 / build floor) so sequential senders do not
+// block on QUIC receive flow control and the shell releases the stream handle cleanly once both halves end.
+struct DiscardStream {
+  conn : Int64
+  mut bytes : Int64
+  mut read_done : Bool
+  mut reply_done : Bool
+  mut aborted : Bool
+}
+
+fn Plane::member_issue(self : Plane, conn : Int64, step : MemberStep, call : mesh_door::ShellEnvelope) -> Unit {
+  let id = self.issue(call)
+  self.members.calls.set(id,MemberCall::{conn:conn,step:step})
+}
+
 fn Plane::member_reply(self : Plane, door : Door, sid : Int64, status : Int, kind : String, body : String, zstd : Bool = false) -> Unit {
   // (the plane's own answer to a keyed write: member_once.pion)
   let key = stream_key(door.conn, sid)
@@ -26,12 +48,24 @@ fn Plane::member_reply(self : Plane, door : Door, sid : Int64, status : Int, kin
     self.member_issue(door.conn, ZstdWhole(sid, status, hdr_str, body), mesh_door::ShellEnvelope::{ op: "zstd.compress", args: args, bytes: Some(raw) })
     return
   }
+  // A whole uncompressed body says its length (`wire.ts` `send`): a chat's picture shows how far it has come by it.
+  if !headers_has_ci(headers, "content-length") && !headers_has_ci(headers, "content-encoding") {
+    base_codec::json_obj_set(headers, "content-length", base_codec::json_str(raw.length().to_string()))
+  }
   let head = mesh_wire::encode_line(base_codec::json_obj([("status", base_codec::json_int(status)), ("headers", base_codec::json_obj(headers))]))
   self.member_issue(door.conn, AnswerWrite(sid), mesh_door::direct_istream_write(sid, station_common::bytes_concat_all([head, raw])))
 }
 
 // An answer of the part that serves members' requests: its type, or the JSON text of its headers (`told_headers`).
 fn Plane::member_told(self : Plane, token : Int64, status : Int, kind : String, body : String) -> Unit {
+  match self.members.tool_asks.get(token) {
+    Some(ch) => {
+      let _ = self.members.tool_asks.remove(token)
+      let _ = ch.send((status, body))
+      return
+    }
+    None => ()
+  }
   match self.hub.members.get(token) {
     Some(id) => {
       self.hub_result(self.hub.streams[id], status, kind, body, true, true)
@@ -51,19 +85,83 @@ fn Plane::member_told(self : Plane, token : Int64, status : Int, kind : String, 
 fn Plane::members_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
   for conn in self.members.doors.keys() {
     let door = match self.members.doors.get(conn) { Some(d) => d; None => continue }
-    let actions = door.state.poll_deadlines(clock_now_ms_host(), fn() -> mesh_door::StreamGuardVerdict { self.member_gone(door, secs) })
+    let actions = door.state.poll_deadlines(
+      clock_now_ms_host(),
+      fn() -> mesh_door::StreamGuardVerdict { self.member_gone(door, secs) },
+      close_now_ms=Some(now),
+    )
     if actions.length() > 0 { self.member_actions(door, actions) }
   }
+  self.members.builds.tick(self.client.store, now, secs)
   for token in self.members.asked.keys() {
     let a = self.members.asked[token]
-    if a.deadline <= now { self.member_told(token, 504, "application/json", "{\"error\":\"the station did not answer in time; try again\"}") }
+    if a.deadline <= now {
+      host_runtime::cancel(a.cancel)
+      self.member_told(token, 504, "application/json", "{\"error\":\"the station did not answer in time; try again\"}")
+      self.emit_ask_gone(token, a.gone)
+    }
   }
 }
 
 fn clock_now_ms_host() -> Int64 { host_shim::wall_ms() }
 
+// Whether a member request only reads (serve.ts `readsOf`): abandoned when the device resets its stream.
+fn is_member_read(method : String, api : String) -> Bool {
+  if method == "GET" { return true }
+  if method != "POST" { return false }
+  let q = api.index_of("?")
+  let clean = if q >= 0 { api.slice(0, q) } else { api }
+  let mut start = 0
+  while start < clean.length() && clean.code_unit_at(start) == 47 {
+    start += 1
+  }
+  let rest = clean.slice(start, clean.length())
+  rest == "batch" || rest == "changed/chats" || rest == "changed/threads" || rest == "changed/sessions" || rest == "changed/shared"
+}
+
+// Hands an admitted member request to the sessions actor sink and watches `istream.stopped` on reads so per-stream
+// resets (`stream.reset(0)`) cancel the in-flight read without closing the parent connection (serve.ts `answerRequest`).
+fn Plane::member_dispatch_ask(self : Plane, door : Door, sid : Int64, viewer : Viewer, method : String, api : String, headers : String, body : String, want_zstd : Bool, now : Int64) -> Unit {
+  let (queue, wake) = match self.members.sink { Some(s) => s; None => { self.member_reply(door, sid, 503, "application/json", "{\"error\":\"the station is starting; try again shortly\",\"errorCode\":{\"key\":\"station.refused.station.starting\"}}"); return } }
+  if queue.full() { self.member_reply(door, sid, 503, "application/json", "{\"error\":\"the station is busy; try again shortly\"}"); return }
+  self.serial -= 1L
+  let token = self.serial
+  let cancel = host_runtime::CancelToken::new()
+  let gone = AtomicInt::new(0)
+  self.members.asked.set(token, MemberAsked::{ conn: door.conn, stream: sid, deadline: now + ASKED_MS, key: viewer_key(viewer), zstd: want_zstd, cancel: cancel, gone: gone })
+  let ask = MemberAsk::{ viewer: viewer, method: method, path: api, headers: headers, body: body, token: token, inbox: self.inbox, once: None, cancel: cancel, gone: gone }
+  let note = MemberNote::Asked(ask)
+  if queue.put(note) {
+    if wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
+    if is_member_read(method, api) {
+      self.member_issue(door.conn, AskStopped(token), mesh_door::direct_istream_stopped(sid))
+    }
+  } else {
+    host_runtime::cancel(cancel)
+    let _ = self.members.asked.remove(token)
+    self.member_reply(door, sid, 503, "application/json", "{\"error\":\"the station is stopping\"}")
+  }
+}
+
+// A device reset or stopped reading its request stream while the read was still in flight: cancel it, reset the
+// server-side stream handle so neither `Handle::IStream` nor front `f.socks` leaks until connection close, and release
+// the stream slot while keeping the parent connection open. Late completions after normal reply are clean no-ops.
+fn Plane::member_ask_stopped(self : Plane, door : Door, token : Int64) -> Unit {
+  match self.members.asked.get(token) {
+    Some(asked) => {
+      host_runtime::cancel(asked.cancel)
+      let _ = self.members.asked.remove(token)
+      let _ = self.issue(mesh_door::direct_istream_reset(asked.stream, 0))
+      door.state.finish_request_stream(asked.stream)
+      self.emit_ask_gone(token, asked.gone)
+    }
+    None => ()
+  }
+}
+
 // The cloud's state or a lock changed: each door's member as they are now, the gone ones closed (serve.ts `gone`).
 fn Plane::members_changed(self : Plane, secs : Int64) -> Unit {
+  for authority in self.members.authority { authority.notify() }
   self.hub_recheck(secs)
   self.rescue_trust_changed(clock_monotonic_us() / 1000L)
   for conn in self.members.doors.keys() {
@@ -76,6 +174,14 @@ fn Plane::members_changed(self : Plane, secs : Int64) -> Unit {
   }
   self.peer_duplex_check(secs)
   self.peer_exchanges_check(secs)
+  self.tell_plane_locks(secs)
+  self.ask_needed_person_locks(secs)
+  self.look_lock_events(secs)
+}
+
+/// `to` is notified each time a lock or the cloud's word on the members changes, beside every other part that watches.
+pub fn PlaneInbox::watch_member_authority(self : PlaneInbox, to : RosterLatch) -> Bool {
+  self.input.send(WatchMemberAuthority(to))
 }
 
 pub fn MemberAsk::read_more(self : MemberAsk) -> Bool {
@@ -85,4 +191,49 @@ pub fn MemberAsk::read_more(self : MemberAsk) -> Bool {
 // A batch page reads with the original member and headers, through the same scope checks as a single GET.
 pub fn member_batch_read(ask : MemberAsk, path : String) -> MemberAsk {
   MemberAsk::{ ..ask, method: "GET", path, body: "", once: None }
+}
+
+// Coalesce adjacent `WriteControl` byte chunks into a single `istream.write` envelope so a
+// pipelined burst of control-stream replies does not multiply shell IPC calls or stall `door.queue`.
+fn coalesce_write_actions(actions : Array[mesh_door::DoorAction]) -> Array[mesh_door::DoorAction] {
+  let out : Array[mesh_door::DoorAction] = []
+  let mut pending : Array[Bytes] = []
+  for a in actions {
+    match a {
+      WriteControl(b) => pending.push(b)
+      _ => {
+        if pending.length() > 0 {
+          let merged = if pending.length() == 1 { pending[0] } else { station_common::bytes_concat_all(pending) }
+          out.push(mesh_door::DoorAction::WriteControl(merged))
+          pending = []
+        }
+        out.push(a)
+      }
+    }
+  }
+  if pending.length() > 0 {
+    let merged = if pending.length() == 1 { pending[0] } else { station_common::bytes_concat_all(pending) }
+    out.push(mesh_door::DoorAction::WriteControl(merged))
+  }
+  out
+}
+
+// Finishes a control-stream write step: flushes any queued envelope, completes a pending close once
+// drained, or resumes the paused `CredentialRead` when an admitted door's write queue empties.
+fn Plane::member_after_control_write(self : Plane, door : Door) -> Unit {
+  door.writing = false
+  self.member_flush(door)
+  if door.writing || door.queue.length() > 0 {
+    return
+  }
+  if self.members.refusal_stopped.contains(door.conn) && door.state.is_pending_close() {
+    let actions = door.state.complete_pending_close()
+    if actions.length() > 0 {
+      self.member_actions(door, actions)
+    }
+    return
+  }
+  if !door.state.is_closed() && !door.state.is_pending_close() && self.members.doors.contains(door.conn) {
+    self.member_issue(door.conn, CredentialRead, mesh_door::direct_istream_read(door.control))
+  }
 }

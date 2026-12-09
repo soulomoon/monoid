@@ -73,6 +73,16 @@ final class CoreHost {
     /** The push handled: the core startAlone started stopped, unless the app has taken it. */
     static native void stopAlone();
 
+    /**
+     * Acquire a generation-bound background lease on the core: 0 on start failure, -1 if the foreground app already
+     * owns the live core (no background ref incremented), or a positive core generation token to pass to
+     * {@link #releaseAlone(long)}.
+     */
+    static native long acquireAlone(String cloud, boolean beta);
+
+    /** Release a lease acquired by {@link #acquireAlone(String, boolean)}; no-op for non-positive or stale tokens. */
+    static native void releaseAlone(long token);
+
     /** Whether a core runs in this process. */
     static native boolean running();
 
@@ -446,23 +456,43 @@ final class CoreHost {
             return before;
         }
         byte[] sealed = Files.readAllBytes(file.toPath());
-        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-        c.init(Cipher.DECRYPT_MODE, sealingKey(), new GCMParameterSpec(128, sealed, 0, 12));
-        c.updateAAD(key.getBytes(StandardCharsets.UTF_8));
-        return c.doFinal(sealed, 12, sealed.length - 12);
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, sealingKey(), new GCMParameterSpec(128, sealed, 0, 12));
+            c.updateAAD(key.getBytes(StandardCharsets.UTF_8));
+            return c.doFinal(sealed, 12, sealed.length - 12);
+        } catch (java.security.InvalidKeyException | java.security.ProviderException first) {
+            clearSealingKey();
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, sealingKey(), new GCMParameterSpec(128, sealed, 0, 12));
+            c.updateAAD(key.getBytes(StandardCharsets.UTF_8));
+            return c.doFinal(sealed, 12, sealed.length - 12);
+        }
     }
 
-    private void secureSetDevice(String key, byte[] bytes) throws Exception {
-        File file = new File(new File(dataDir, "secure"), hex(key.getBytes(StandardCharsets.UTF_8)));
+    private byte[] sealWithDeviceKey(String key, byte[] plain) throws Exception {
         Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
         c.init(Cipher.ENCRYPT_MODE, sealingKey());
         c.updateAAD(key.getBytes(StandardCharsets.UTF_8));
         byte[] iv = c.getIV();
-        byte[] out = c.doFinal(bytes != null ? bytes : new byte[0]);
-        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        byte[] out = c.doFinal(plain);
+        ByteArrayOutputStream all = new ByteArrayOutputStream(iv.length + out.length);
         all.write(iv);
         all.write(out);
-        keep(file, all.toByteArray());
+        return all.toByteArray();
+    }
+
+    private void secureSetDevice(String key, byte[] bytes) throws Exception {
+        File file = new File(new File(dataDir, "secure"), hex(key.getBytes(StandardCharsets.UTF_8)));
+        byte[] plain = bytes != null ? bytes : new byte[0];
+        byte[] sealed;
+        try {
+            sealed = sealWithDeviceKey(key, plain);
+        } catch (java.security.InvalidKeyException | java.security.ProviderException first) {
+            clearSealingKey();
+            sealed = sealWithDeviceKey(key, plain);
+        }
+        keep(file, sealed);
     }
 
     private Answer secure(String op, JSONObject a, byte[] bytes) throws Exception {
@@ -885,8 +915,18 @@ final class CoreHost {
         return make.make(false);
     }
 
+    private static final Object PERSON_KEY_LOCK = new Object();
+    private static final Object SEALING_KEY_LOCK = new Object();
+    private static final Object COLLATOR_LOCK = new Object();
+
     /** Ensures `PERSON` exists and is still valid; returns true when it had to be created anew. */
-    private static synchronized boolean personKeyEnsure() throws Exception {
+    private static boolean personKeyEnsure() throws Exception {
+        synchronized (PERSON_KEY_LOCK) {
+            return personKeyEnsureLocked();
+        }
+    }
+
+    private static boolean personKeyEnsureLocked() throws Exception {
         KeyStore ks = keystore();
         java.security.cert.Certificate cert = ks.getCertificate(PERSON);
         if (cert != null) {
@@ -909,7 +949,13 @@ final class CoreHost {
     }
 
     /** The person's key's public half: made the first time, and again when the one there can no longer be used. */
-    private static synchronized java.security.PublicKey personKey() throws Exception {
+    private static java.security.PublicKey personKey() throws Exception {
+        synchronized (PERSON_KEY_LOCK) {
+            return personKeyLocked();
+        }
+    }
+
+    private static java.security.PublicKey personKeyLocked() throws Exception {
         KeyStore ks = keystore();
         java.security.cert.Certificate cert = ks.getCertificate(PERSON);
         if (cert != null) {
@@ -1014,6 +1060,19 @@ final class CoreHost {
     }
 
     /**
+     * This build's number (the APK's versionCode), by which an app carrying both cores keeps which build fell back to
+     * Hermes (pion/app/native/core_mode_switch.h, read by stillfail_host_android.c); "" where it cannot be read.
+     */
+    static String build() {
+        try {
+            android.content.Context c = context();
+            return c == null ? "" : String.valueOf(c.getPackageManager().getPackageInfo(c.getPackageName(), 0).getLongVersionCode());
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
      * MBUI_SECURE_TEST=1 (src/coredemo): secure.set, secure.get, secure.delete and secure.get again of a value of its
      * own, through the very code that answers the core's calls, on their thread; what each answered is said in the log
      * (SECURE_TEST …, never the value). From the UI's thread: returns at once.
@@ -1079,19 +1138,68 @@ final class CoreHost {
         });
     }
 
-    private static synchronized SecretKey sealingKey() throws Exception {
-        KeyStore ks = keystore();
-        if (ks.getKey(ALIAS, null) instanceof SecretKey k) return k;
-        return inStrongBox(strong -> {
-            KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-            g.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .setIsStrongBoxBacked(strong)
-                    .build());
-            return g.generateKey();
-        });
+    private static volatile SecretKey cachedSealingKey;
+
+    private static void clearSealingKey() {
+        synchronized (SEALING_KEY_LOCK) {
+            cachedSealingKey = null;
+        }
+    }
+
+    private static SecretKey sealingKey() throws Exception {
+        SecretKey cached = cachedSealingKey;
+        if (cached != null) return cached;
+        synchronized (SEALING_KEY_LOCK) {
+            if (cachedSealingKey != null) return cachedSealingKey;
+            KeyStore ks = keystore();
+            if (ks.getKey(ALIAS, null) instanceof SecretKey k) {
+                cachedSealingKey = k;
+                return k;
+            }
+            SecretKey made = inStrongBox(strong -> {
+                KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                g.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .setIsStrongBoxBacked(strong)
+                        .build());
+                return g.generateKey();
+            });
+            cachedSealingKey = made;
+            return made;
+        }
+    }
+
+    private static final class CollatorEntry {
+        final String tag;
+        final android.icu.text.Collator collator;
+
+        CollatorEntry(String tag, android.icu.text.Collator collator) {
+            this.tag = tag;
+            this.collator = collator;
+        }
+    }
+
+    private static volatile CollatorEntry cachedCollator;
+
+    private static android.icu.text.Collator frozenCollator() {
+        android.icu.util.ULocale locale = android.icu.util.ULocale.getDefault();
+        String tag = locale.toLanguageTag();
+        CollatorEntry hit = cachedCollator;
+        if (hit != null && tag.equals(hit.tag)) return hit.collator;
+        synchronized (COLLATOR_LOCK) {
+            hit = cachedCollator;
+            if (hit != null && tag.equals(hit.tag)) return hit.collator;
+            android.icu.text.Collator c = android.icu.text.Collator.getInstance(locale);
+            c.setStrength(android.icu.text.Collator.PRIMARY);
+            if (c instanceof android.icu.text.RuleBasedCollator) {
+                ((android.icu.text.RuleBasedCollator) c).setNumericCollation(true);
+            }
+            c.freeze();
+            cachedCollator = new CollatorEntry(tag, c);
+            return c;
+        }
     }
 
     private static String hex(byte[] b) {
@@ -1122,9 +1230,7 @@ final class CoreHost {
                 s[i] = (String) v;
                 order[i] = i;
             }
-            android.icu.text.Collator c = android.icu.text.Collator.getInstance(android.icu.util.ULocale.getDefault());
-            c.setStrength(android.icu.text.Collator.PRIMARY);
-            if (c instanceof android.icu.text.RuleBasedCollator) ((android.icu.text.RuleBasedCollator) c).setNumericCollation(true);
+            android.icu.text.Collator c = frozenCollator();
             java.util.Arrays.sort(order, (x, y) -> c.compare(s[x], s[y]));
             int[] place = new int[n];
             for (int k = 0; k < n; k++) {
@@ -1148,8 +1254,17 @@ final class CoreHost {
         File files = StillfailApp.app.getFilesDir();
         File d = new File(files, "core");
         File before = new File(files, "stillfail-core");
-        if (!d.exists() && before.isDirectory()) {
-            Host.log("core: still.fail's Android app's files taken " + (before.renameTo(d) ? "as they are" : "FAILED"));
+        if (before.isDirectory()) {
+            String[] legacy = before.list();
+            if (legacy != null && legacy.length > 0) {
+                if (d.isDirectory()) {
+                    String[] cur = d.list();
+                    if (cur != null && cur.length == 0) d.delete();
+                }
+                if (!d.exists()) {
+                    Host.log("core: still.fail's Android app's files taken " + (before.renameTo(d) ? "as they are" : "FAILED"));
+                }
+            }
         }
         d.mkdirs();
         return d.getAbsolutePath();

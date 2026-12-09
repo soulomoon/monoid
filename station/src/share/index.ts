@@ -79,7 +79,7 @@ import { SKIPPED } from "./memory.ts";
 import { MemoryProgram, MemoryProgramStopped } from "./memory-mb.ts";
 import { allowedIn } from "../sessions/config.ts";
 import { type Lang, Said, isLang, stationLang, tr } from "../ops/i18n.ts";
-import { code } from "../ops/notice-code.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 
 type Json = any;
 
@@ -305,7 +305,7 @@ const keyed = (kind: unknown) => kind === "opencode-go" || kind === "anthropic-a
 /// A profile as another station gets it: what it is, its key when it has one, never where its files are or a login.
 export function portable(p: Json, moving = false): Json {
   const out: Json = {};
-  for (const k of ["name", "runtime", "access", "env", "model", "models", "disabledModels", "backgroundOnMessage", "claudeArtifacts", "fast", "enabled", "maxConcurrentSessions", "newAccountProtection", "directQuota", "priority"]) if (p[k] !== undefined) out[k] = structuredClone(p[k]);
+  for (const k of ["name", "runtime", "access", "env", "model", "models", "disabledModels", "backgroundOnMessage", "claudeArtifacts", "fast", "enabled", "maxConcurrentSessions", "newAccountProtection", "directQuota", "agyFastReset", "priority", "contextDefault"]) if (p[k] !== undefined) out[k] = structuredClone(p[k]);
   if (isObject(out.access) && !keyed(out.access.kind)) delete out.access.key;
   // A proxy is this machine's, not the profile's: the other station has its own way out, or none.
   if (isObject(out.env)) for (const k of Object.keys(out.env)) if (machineProxy(k)) delete out.env[k];
@@ -423,6 +423,12 @@ export class Sharing {
   private lentClaude = new Map<string, MachineToken>();
   private localSyncing: Promise<void> | null = null;
   private localAgain = false;
+  private suppressConfigReconcile = 0;
+  private reconcileSeq = 0;
+  private outboundChangeSeq = 0;
+  private hostChangeSeq = new Map<string, number>();
+  private peerFailedSeq = new Map<string, { reconcileSeq: number; changeSeq: number }>();
+  private hostFailedSeq = new Map<string, { reconcileSeq: number; changeSeq: number }>();
   private peerLanes = new Map<string, { run: Promise<void>; again: boolean }>();
   private hostLanes = new Map<string, { run: Promise<void>; again: boolean }>();
   private pendingPeers = new Set<string>();
@@ -632,6 +638,7 @@ export class Sharing {
     if (said === this.autoSaid) return;
     this.autoSaid = said;
     for (const peer of rosters.keys()) if (this.deps.itself?.(peer) !== true) this.autoUntold.add(peer);
+    this.outboundChangeSeq++;
     if (send) void this.tellAuto(rosters);
   }
 
@@ -663,12 +670,18 @@ export class Sharing {
   /// written through, so a request answered while the shares are brought in line changes the same one.
   private state: State | null = null;
   private stateFile: PrivateFile | null = null;
+  private lastWrittenState: string | null = null;
+  private writingState: string | null = null;
+  private stateWriteSeq = 0;
 
   private readState(): State {
     if (this.state) return this.state;
     try {
-      const s = JSON.parse(readFileSync(join(this.root, "state.json"), "utf8")); // sync: read once, before the station serves
+      const rawText = readFileSync(join(this.root, "state.json"), "utf8"); // sync: read once, before the station serves
+      const s = JSON.parse(rawText);
       this.state = { hosted: isObject(s.hosted) ? s.hosted : {}, borrowed: isObject(s.borrowed) ? s.borrowed : {}, moved: isObject(s.moved) ? s.moved : {}, taken: isObject(s.taken) ? s.taken : {}, ...(isObject(s.autoPeers) ? { autoPeers: s.autoPeers } : {}) };
+      const normalized = JSON.stringify(this.state, null, 2);
+      if (rawText === normalized) this.lastWrittenState = normalized;
     } catch {
       this.state = { hosted: {}, borrowed: {}, moved: {} };
     }
@@ -683,9 +696,43 @@ export class Sharing {
   }
 
   private writeState(_s: State = this.readState()): void {
+    const text = JSON.stringify(this.readState(), null, 2);
+    if ((this.writingState === null && text === this.lastWrittenState) || text === this.writingState) return;
     this.stateFile ??= new PrivateFile(join(this.root, "state.json"));
-    void this.stateFile.write(JSON.stringify(this.readState(), null, 2))
-      .catch((error) => log.warn("share", "the shares' state not written", { error: (error as Error).message }));
+    const seq = ++this.stateWriteSeq;
+    this.lastWrittenState = null;
+    this.writingState = text;
+    void this.stateFile.write(text)
+      .then(() => {
+        if (this.stateWriteSeq === seq) {
+          this.lastWrittenState = text;
+          this.writingState = null;
+        }
+      })
+      .catch((error) => {
+        if (this.stateWriteSeq === seq) {
+          this.writingState = null;
+          this.lastWrittenState = null;
+        }
+        log.warn("share", "the shares' state not written", { error: (error as Error).message });
+      });
+  }
+
+  private bumpHostChange(host: string): void {
+    this.hostChangeSeq.set(host, (this.hostChangeSeq.get(host) ?? 0) + 1);
+  }
+
+  /// Edits config.json on behalf of Sharing's own internal reconcile/placement work without synchronously re-triggering
+  /// Sharing's own `config.listen -> reconcile()` loop (other listeners still receive the change as before).
+  private async updateOwnConfig(edit: (raw: Json) => void): Promise<void> {
+    this.suppressConfigReconcile++;
+    let pending: Promise<unknown>;
+    try {
+      pending = this.deps.config.updateSoon(edit);
+    } finally {
+      this.suppressConfigReconcile--;
+    }
+    await pending;
   }
 
   private profiles(): Json[] {
@@ -742,7 +789,7 @@ export class Sharing {
       const key = name in shared ? null : await dirKey(join(skills, name));
       if (key !== null) free.set(key, name);
     }
-    await this.deps.config.updateSoon((raw) => {
+    await this.updateOwnConfig((raw) => {
       const to: Json = isObject(raw.sharedSkills) ? raw.sharedSkills : {};
       for (const [name, { id }] of gone) {
         const key = state.hosted[id]?.dir;
@@ -863,7 +910,10 @@ export class Sharing {
       state.hosted[id] = hosted;
     }
     // Written before anyone is told, so what they ask for is that version.
-    if (dirty) this.writeState(state);
+    if (dirty) {
+      this.outboundChangeSeq++;
+      this.writeState(state);
+    }
     return own;
   }
 
@@ -871,8 +921,13 @@ export class Sharing {
 
   start() {
     // (what it says of itself told as it changes: its `acceptAutoChats` in the config, its mode in the cloud's word)
-    this.stops.push(this.deps.cloud.listen(() => (this.notifyAutoChats(), this.reconcile())));
-    this.stops.push(this.deps.config.listen(() => (this.notifyAutoChats(), this.reconcile())));
+    this.stops.push(this.deps.cloud.listen(() => (this.outboundChangeSeq++, this.notifyAutoChats(), this.reconcile())));
+    this.stops.push(this.deps.config.listen(() => {
+      if (this.suppressConfigReconcile > 0) return;
+      this.outboundChangeSeq++;
+      this.notifyAutoChats();
+      this.reconcile();
+    }));
     this.notifyAutoChats();
     this.reconcile();
   }
@@ -908,8 +963,9 @@ export class Sharing {
   /// without network waits; outbound peer notifications and inbound host pulls each run on their own per-station lane so
   /// an unanswered peer never delays updates to or from reachable stations.
   reconcile(): Promise<void> {
+    const seq = ++this.reconcileSeq;
     const kicked = this.syncLocal()
-      .then(() => this.kickAllLanes())
+      .then(() => this.kickAllLanes(seq))
       .catch((e) => {
         log.warn("share", "bringing shares in line failed", { error: (e as Error).message });
       });
@@ -938,8 +994,10 @@ export class Sharing {
           await this.syncLocalOnce();
         } catch (e) {
           log.warn("share", "bringing local shares in line failed", { error: (e as Error).message });
+          this.scheduleRetry();
+          break;
         }
-      } while (this.localAgain);
+      } while (this.localAgain && !this.closed);
     }).finally(() => (this.localSyncing = null));
     return this.localSyncing;
   }
@@ -957,6 +1015,9 @@ export class Sharing {
         const station = key.slice(key.indexOf(":") + 1);
         if (!rosters.has(station)) this.pendingPeers.delete(key);
       }
+      for (const peer of [...this.peerFailedSeq.keys()]) if (!rosters.has(peer)) this.peerFailedSeq.delete(peer);
+      for (const host of [...this.hostFailedSeq.keys()]) if (!rosters.has(host)) this.hostFailedSeq.delete(host);
+      for (const host of [...this.hostChangeSeq.keys()]) if (!rosters.has(host)) this.hostChangeSeq.delete(host);
     }
     const own = await this.syncHosted(state);
     if (rosters !== null) {
@@ -999,7 +1060,7 @@ export class Sharing {
     this.deps.changed();
   }
 
-  private kickAllLanes() {
+  private kickAllLanes(seq: number) {
     if (this.closed || this.me() === null || this.deps.cloud.removed()) return;
     const rosters = this.rosters();
     const state = this.readState();
@@ -1010,7 +1071,11 @@ export class Sharing {
       for (const moved of Object.values(state.moved)) for (const p of moved.tell) peers.add(p);
       for (const p of this.autoUntold) peers.add(p);
       for (const peer of peers) {
-        if (!itself(peer) && rosters.has(peer)) this.kickOutboundPeer(peer);
+        if (!itself(peer) && rosters.has(peer)) {
+          const failed = this.peerFailedSeq.get(peer);
+          if (failed && failed.reconcileSeq >= seq && failed.changeSeq === this.outboundChangeSeq) continue;
+          this.kickOutboundPeer(peer);
+        }
       }
     }
     const hosts = new Set<string>();
@@ -1023,7 +1088,11 @@ export class Sharing {
     for (const host of this.unreachable.keys()) {
       if (!itself(host)) hosts.add(host);
     }
-    for (const host of hosts) this.kickBorrowedHost(host);
+    for (const host of hosts) {
+      const failed = this.hostFailedSeq.get(host);
+      if (failed && failed.reconcileSeq >= seq && failed.changeSeq === (this.hostChangeSeq.get(host) ?? 0)) continue;
+      this.kickBorrowedHost(host);
+    }
   }
 
   private kickOutboundPeer(peer: string) {
@@ -1037,10 +1106,22 @@ export class Sharing {
     lane.run = Promise.resolve().then(async () => {
       do {
         lane.again = false;
+        const seqBefore = this.outboundChangeSeq;
+        let res: { pending: boolean; progressed: boolean };
         try {
-          await this.runOutboundPeerOnce(peer);
+          res = await this.runOutboundPeerOnce(peer);
         } catch (e) {
           log.warn("share", "telling a station of shares failed", { peer: peer.slice(0, 8), error: (e as Error).message });
+          this.peerFailedSeq.set(peer, { reconcileSeq: this.reconcileSeq, changeSeq: seqBefore });
+          this.notePendingKey(`out:${peer}`, true);
+          if (this.outboundChangeSeq === seqBefore) break;
+          continue;
+        }
+        if (res.pending && !res.progressed) {
+          this.peerFailedSeq.set(peer, { reconcileSeq: this.reconcileSeq, changeSeq: seqBefore });
+          if (this.outboundChangeSeq === seqBefore) break;
+        } else {
+          this.peerFailedSeq.delete(peer);
         }
       } while (lane.again && !this.closed);
     }).finally(() => {
@@ -1060,10 +1141,22 @@ export class Sharing {
     lane.run = Promise.resolve().then(async () => {
       do {
         lane.again = false;
+        const seqBefore = this.hostChangeSeq.get(host) ?? 0;
+        let res: { pending: boolean; progressed: boolean };
         try {
-          await this.runBorrowedHostOnce(host);
+          res = await this.runBorrowedHostOnce(host);
         } catch (e) {
           log.warn("share", "bringing borrowed shares from a host in line failed", { host: host.slice(0, 8), error: (e as Error).message });
+          this.hostFailedSeq.set(host, { reconcileSeq: this.reconcileSeq, changeSeq: seqBefore });
+          this.notePendingKey(`in:${host}`, true);
+          if ((this.hostChangeSeq.get(host) ?? 0) === seqBefore) break;
+          continue;
+        }
+        if (res.pending && !res.progressed) {
+          this.hostFailedSeq.set(host, { reconcileSeq: this.reconcileSeq, changeSeq: seqBefore });
+          if ((this.hostChangeSeq.get(host) ?? 0) === seqBefore) break;
+        } else {
+          this.hostFailedSeq.delete(host);
         }
       } while (lane.again && !this.closed);
     }).finally(() => {
@@ -1082,31 +1175,36 @@ export class Sharing {
     }
   }
 
-  private async runOutboundPeerOnce(peer: string) {
+  private async runOutboundPeerOnce(peer: string): Promise<{ pending: boolean; progressed: boolean }> {
     if (this.localSyncing) await this.localSyncing;
-    if (this.closed || this.me() === null || this.deps.cloud.removed()) return;
-    if (this.deps.itself?.(peer) === true) return;
+    if (this.closed || this.me() === null || this.deps.cloud.removed()) return { pending: false, progressed: false };
+    if (this.deps.itself?.(peer) === true) return { pending: false, progressed: false };
     let rosters = this.rosters();
     if (rosters === null || !rosters.has(peer)) {
       this.notePendingKey(`out:${peer}`, false);
-      return;
+      return { pending: false, progressed: false };
     }
     let pending = false;
+    let progressed = false;
     if (this.autoUntold.has(peer)) {
       const self = this.autoSelf();
       if (self !== null) {
         try {
           await this.deps.ask(peer, null, { method: "share.autoChats", ...self });
           this.autoUntold.delete(peer);
+          progressed = true;
         } catch (e) {
-          if (e instanceof Refused) this.autoUntold.delete(peer);
-          else pending = true;
+          if (e instanceof Refused) {
+            this.autoUntold.delete(peer);
+            progressed = true;
+          } else pending = true;
         }
       }
     }
     if ([...this.shares().values()].some((x) => x.allowAuto === true) && !this.autoPeersChecked.has(peer)) {
       try {
         await this.describeAuto(peer, rosters.get(peer)?.[0] ?? null);
+        progressed = true;
         if (this.localSyncing) await this.localSyncing;
       } catch (e) {
         pending = true;
@@ -1116,7 +1214,7 @@ export class Sharing {
     rosters = this.rosters();
     if (rosters === null || !rosters.has(peer)) {
       this.notePendingKey(`out:${peer}`, false);
-      return;
+      return { pending: false, progressed };
     }
     const state = this.readState();
     const own = this.shares();
@@ -1124,6 +1222,7 @@ export class Sharing {
     const tell = async (ws: string | null, request: Json, hosted?: Hosted): Promise<Json | Error> => {
       try {
         const answer = (await this.deps.ask(peer, ws, request)) ?? {};
+        progressed = true;
         if (hosted) {
           miss(hosted, peer, answer.hidden === true ? "same-name" : null);
           dirty = true;
@@ -1206,20 +1305,22 @@ export class Sharing {
       this.deps.changed();
     }
     this.notePendingKey(`out:${peer}`, pending);
+    return { pending, progressed };
   }
 
-  private async runBorrowedHostOnce(host: string) {
+  private async runBorrowedHostOnce(host: string): Promise<{ pending: boolean; progressed: boolean }> {
     if (this.localSyncing) await this.localSyncing;
-    if (this.closed || this.me() === null || this.deps.cloud.removed()) return;
+    if (this.closed || this.me() === null || this.deps.cloud.removed()) return { pending: false, progressed: false };
     if (this.deps.itself?.(host) === true) {
       this.unreachable.delete(host);
       this.notePendingKey(`in:${host}`, false);
-      return;
+      return { pending: false, progressed: false };
     }
     const rosters = this.rosters();
     const state = this.readState();
     const wasUnreachable = this.unreachable.has(host);
     let pending = false;
+    let progressed = false;
     let hostTransportFailed = false;
     let skillFetched = false;
     let dirty = false;
@@ -1231,6 +1332,7 @@ export class Sharing {
         delete state.borrowed[id];
         await this.drop(id, had);
         dirty = true;
+        progressed = true;
         continue;
       }
       if (!had.stale && !had.pending && !had.profileUpdate && !had.resetPending?.length && this.checked.has(id)) continue;
@@ -1240,6 +1342,7 @@ export class Sharing {
             await this.deps.ask(had.host, this.askIn(had), { method: "share.quotaReset", id, key });
             had.resetPending = had.resetPending?.filter((p) => p !== key);
             this.writeState(state);
+            progressed = true;
           } catch (e) {
             pending = true;
             log.info("share", "an allowance reset could not be sent to its host", { id, host: had.host, by: whoSaid(e), error: (e as Error).message });
@@ -1249,6 +1352,7 @@ export class Sharing {
         if (had.pending && had.kind === "skill") {
           await this.sendSkillEdit(id, had);
           dirty = true;
+          progressed = true;
         }
         if (!had.stale && !had.profileUpdate) {
           const now = await this.deps.ask(had.host, this.askIn(had), { method: "share.version", id, ...(had.kind === "skill" ? { hidden: !(await this.skillLinked(id, had)) } : {}) });
@@ -1258,11 +1362,16 @@ export class Sharing {
             had.host = now.moved;
             had.stale = true;
             this.writeState(state);
+            this.bumpHostChange(now.moved);
             this.kickBorrowedHost(now.moved);
+            progressed = true;
             continue;
           } else if (now?.version === had.version) {
             if (had.kind === "profile") this.ensureHostSlotsSynced(had.host);
-            this.checked.add(id);
+            if (!this.checked.has(id)) {
+              this.checked.add(id);
+              progressed = true;
+            }
             continue;
           }
         }
@@ -1297,6 +1406,7 @@ export class Sharing {
           had.stale = false;
           this.writeState(state);
           dirty = true;
+          progressed = true;
         }
         if (firstProfile) {
           const profile = this.profiles().find((p) => p.share?.id === id && p.share?.borrowed === true);
@@ -1308,6 +1418,7 @@ export class Sharing {
           delete had.profileUpdate;
           this.writeState(state);
           dirty = true;
+          progressed = true;
         }
         this.checked.add(id);
       } catch (e) {
@@ -1318,6 +1429,7 @@ export class Sharing {
           await this.drop(id, had);
           this.writeState(state);
           dirty = true;
+          progressed = true;
           continue;
         }
         pending = true;
@@ -1340,11 +1452,15 @@ export class Sharing {
         }
       }
     }
-    if (wasUnreachable && !this.unreachable.has(host)) this.deps.recheck?.(host);
+    if (wasUnreachable && !this.unreachable.has(host)) {
+      progressed = true;
+      this.deps.recheck?.(host);
+    }
     if (dirty) this.writeState(state);
     if (skillFetched) await this.linkBorrowedSkills(state);
     if (dirty || skillFetched || (wasUnreachable && !this.unreachable.has(host))) this.deps.changed();
     this.notePendingKey(`in:${host}`, pending);
+    return { pending, progressed };
   }
 
   private scheduleRetry(): void {
@@ -1365,7 +1481,7 @@ export class Sharing {
     const given = isObject(got?.profile) ? got.profile : null;
     if (!given) throw new Error("the host sent no profile");
     this.borrowedCopilot.forget(id);
-    await this.deps.config.updateSoon((raw) => {
+    await this.updateOwnConfig((raw) => {
       const list: Json[] = Array.isArray(raw.profiles) ? raw.profiles : [];
       const at = list.findIndex((p) => isObject(p?.share) && p.share.id === id);
       // One kept from before (a station that handed it over keeps its id and home: its chats go on with it).
@@ -1415,7 +1531,7 @@ export class Sharing {
       for (const [session, held] of [...this.borrowedHeldSlots.entries()]) {
         if (held.shareId === id) this.releaseBorrowedSlot(session);
       }
-      await this.deps.config.updateSoon((raw) => {
+      await this.updateOwnConfig((raw) => {
         raw.profiles = (Array.isArray(raw.profiles) ? raw.profiles : []).filter((p: Json) => !(isObject(p?.share) && p.share.id === id && p.share.borrowed === true));
       });
       return;
@@ -1470,7 +1586,10 @@ export class Sharing {
             // Where links are refused, a junction will do: its target is the copy's own directory, which stays where it is.
             await link(target, at, { junction: true });
             // Its host hears it is shown here (it may have been told otherwise).
-            if (this.checked.delete(id)) this.kickBorrowedHost(had.host);
+            if (this.checked.delete(id)) {
+              this.bumpHostChange(had.host);
+              this.kickBorrowedHost(had.host);
+            }
           } else if (there === "other" || there.link !== target) continue;
         } catch (e) {
           // This copy's alone: the others are linked all the same.
@@ -1569,6 +1688,7 @@ export class Sharing {
         const had = state.borrowed[id];
         if (!had || this.watchers.get(key) !== watching || hash === had.hash) return;
         had.pending = true;
+        this.bumpHostChange(had.host);
         this.writeState(state);
         void this.reconcile();
       }, () => {});
@@ -1727,8 +1847,10 @@ export class Sharing {
     const had = state.borrowed[id];
     // From another station than the one it was had from: that one handed it over (its word on where may come later).
     if (had && had.host !== peer && request.gone !== true && typeof request.host !== "string") {
+      this.bumpHostChange(had.host);
       had.host = peer;
       had.stale = true;
+      this.bumpHostChange(peer);
     }
     // The new host's announcement may arrive before the old host's handover notice. A notice naming the host already
     // taken is a harmless retry, so the old host can stop sending it.
@@ -1739,13 +1861,16 @@ export class Sharing {
     let dropped: Promise<void> | null = null;
     if (request.gone === true) {
       if (had) {
+        this.bumpHostChange(had.host);
         delete state.borrowed[id];
         dropped = this.drop(id, had);
       }
     } else if (typeof request.host === "string") {
       if (had) {
+        this.bumpHostChange(had.host);
         had.host = request.host;
         had.stale = true;
+        this.bumpHostChange(request.host);
       }
     } else if (!had || had.version !== request.version) {
       const kind: ShareKind = request.kind === "skill" ? "skill" : "profile";
@@ -1759,6 +1884,7 @@ export class Sharing {
       if (request.allowAuto === true) now.allowAuto = true;
       else delete now.allowAuto;
       state.borrowed[id] = now;
+      this.bumpHostChange(peer);
     }
     this.writeState(state);
     if (dropped !== null) await dropped;
@@ -1825,6 +1951,7 @@ export class Sharing {
       hosted.hash = (await this.readSkill(dir)).hash;
       // The station that sent it has it (unless it conflicted); the others are told.
       if (!conflict) hosted.told[peer] = next;
+      this.outboundChangeSeq++;
     }
     this.writeState(state);
     log.info("share", conflict ? "a skill edit on an older copy kept beside it" : "a skill edit taken", { name, from: peer });
@@ -2690,6 +2817,7 @@ export class Sharing {
       const hosted = state.hosted[id];
       if (hosted) {
         hosted.version++;
+        this.outboundChangeSeq++;
         this.writeState(state);
       }
       void this.reconcile();
@@ -2707,6 +2835,7 @@ export class Sharing {
       const hosted = state.hosted[id];
       if (hosted) {
         hosted.version++;
+        this.outboundChangeSeq++;
         this.writeState(state);
       }
     }
@@ -2729,6 +2858,7 @@ export class Sharing {
       const had = state.borrowed[id];
       if (!had) return;
       had.resetPending = [...new Set([...(had.resetPending ?? []), key])];
+      this.bumpHostChange(had.host);
     } else {
       let hosted = state.hosted[id];
       if (!hosted) {
@@ -2739,6 +2869,7 @@ export class Sharing {
       hosted.resetKeys = [...(hosted.resetKeys ?? []), key].slice(-32);
       hosted.quotaRevision = (hosted.quotaRevision ?? 0) + 1;
       hosted.version++;
+      this.outboundChangeSeq++;
     }
     this.writeState(state);
     void this.reconcile();
@@ -2816,8 +2947,8 @@ export class Sharing {
     const had = this.sharedSkills()[name]?.id ?? null;
     if (on) {
       const dir = join(this.skillsDir(), name);
-      if ((await lstat(dir)).isSymbolicLink()) throw new Error("this skill is another station's");
-      if (!(await this.readSkill(dir)).hasSkillMd) throw new Error("no SKILL.md in that skill");
+      if ((await lstat(dir)).isSymbolicLink()) throw new CodedRefusal("this skill is another station's", { errorCode: code("station.refused.share.skillBorrowed") });
+      if (!(await this.readSkill(dir)).hasSkillMd) throw new CodedRefusal("no SKILL.md in that skill", { errorCode: code("station.refused.share.noSkillMd") });
     }
     await this.deps.config.updateSoon((raw) => {
       const skills: Json = isObject(raw.sharedSkills) ? raw.sharedSkills : {};
@@ -2909,6 +3040,7 @@ export class Sharing {
       // Fetched from the new host at once: the workspaces it shares it in are its to say now.
       if (keeps) after.borrowed[id] = { version: (was?.version ?? 0) + 1, hash: "", kind: "profile", name: String(p.name ?? p.id), host: to, allow, ...(auto ? { allowAuto: true } : {}), stale: true, quotaRevision: was?.quotaRevision ?? 0 };
       after.moved[id] = { to, tell: Object.keys(was?.told ?? {}) };
+      this.outboundChangeSeq++;
       this.writeState(after);
     } catch (e) {
       // (the share this move made, undone while the login is still here alone: as it was)

@@ -1,6 +1,7 @@
 import "base_codec"
 import "connects_proto"
 import "crypto"
+import "station_sys"
 
 test "group protocol helpers: code hash, mentions, thread keys, decision body, card words" {
   debug_assert(group_code_hash("abcd-efgh-2345-6789") == group_code_hash("ABCDEFGH23456789"), "code hash normalizes")
@@ -256,5 +257,123 @@ test "group link connect aborts immediately when cancelled before or during bind
   match link.connect("", None, cancel=Some(tok)) {
     Unreached(msg) => debug_assert(msg == "cancelled", "expected cancelled, got: " + msg)
     _ => debug_assert(false, "cancelled connect must return Unreached(cancelled)")
+  }
+}
+
+test "group secret store enforces entry cap, total byte cap, single-entry cap, cross-space isolation, i18n, and Unicode label" {
+  let st = GroupSecretStore::new()
+  // 1. Entry count cap: max_entries=2 evicts oldest FIFO.
+  debug_assert(st.put_bounded("sp_a", "s1", "aaaa".to_bytes(), 2, 16, 32), "put s1")
+  debug_assert(st.put_bounded("sp_a", "s2", "bbbb".to_bytes(), 2, 16, 32), "put s2")
+  debug_assert(st.put_bounded("sp_a", "s3", "cccc".to_bytes(), 2, 16, 32), "put s3 evicts s1")
+  debug_assert(st.take_in_space("sp_a", "s1").is_none(), "s1 evicted by entry cap")
+  debug_assert(st.total_bytes == 8 && st.order.length() == 2, "remaining s2+s3 = 8 bytes")
+
+  // 2. Total byte cap: max_total_bytes=10 evicts oldest until new entry fits.
+  debug_assert(st.put_bounded("sp_a", "s4", "dddddd".to_bytes(), 4, 16, 10), "put s4 (6 bytes) evicts s2 (4 bytes)")
+  debug_assert(st.take_in_space("sp_a", "s2").is_none(), "s2 evicted by total byte cap")
+  debug_assert(st.total_bytes == 10 && st.order.length() == 2, "remaining s3(4)+s4(6) = 10 bytes")
+
+  // 3. Single-entry cap: oversized entry rejected without evicting existing entries.
+  debug_assert(!st.put_bounded("sp_a", "huge", "0123456789abcdef0".to_bytes(), 4, 16, 32), "oversized entry refused")
+  debug_assert(st.order.length() == 2 && st.total_bytes == 10, "existing entries preserved")
+
+  // 4. Cross-space isolation: sp_b cannot take sp_a's secret, and secret stays intact for sp_a.
+  debug_assert(st.take_in_space("sp_b", "s3").is_none(), "cross-space take refused")
+  debug_assert(st.total_bytes == 10 && st.order.length() == 2, "cross-space refusal leaves entry intact")
+  match st.take_in_space("sp_a", "s3") {
+    Some(b) => debug_assert(b.to_string() == "cccc", "s3 content preserved for owning space")
+    None => debug_assert(false, "s3 must be present for owning space")
+  }
+  debug_assert(st.take_in_space("sp_a", "s3").is_none(), "s3 is one-shot")
+  debug_assert(st.total_bytes == 6 && st.order.length() == 1, "total_bytes decremented after take")
+
+  // 5. Global GROUP_SECRETS enforces GROUP_SECRETS_MAX_ENTRIES (256) with FIFO eviction.
+  let prefix = "evict-global-"
+  for i in 0..<(GROUP_SECRETS_MAX_ENTRIES + 5) {
+    debug_assert(group_secret_put("sp_g", prefix + i.to_string(), "v".to_bytes()), "global put succeeds")
+  }
+  for i in 0..<5 {
+    debug_assert(group_secret_take("sp_g", prefix + i.to_string()).is_none(), "oldest 5 evicted from GROUP_SECRETS")
+  }
+  for i in 5..<(GROUP_SECRETS_MAX_ENTRIES + 5) {
+    match group_secret_take("sp_g", prefix + i.to_string()) {
+      Some(b) => debug_assert(b.to_string() == "v", "newest entries retained")
+      None => debug_assert(false, "entry " + i.to_string() + " must be retained")
+    }
+  }
+
+  // 6. Localized i18n text honors station_lang() and preserves security constraint; safe_label counts Unicode code points.
+  let prev_lang = station_ops::station_lang()
+  let _ = station_ops::set_station_lang(Some("en"))
+  let msg_en = group_secret_received_text("API_KEY", "Ada")
+  debug_assert(msg_en.contains("Ada") && msg_en.contains("API_KEY") && msg_en.contains("never repeat it in the chat"), "en i18n security wording")
+  let _ = station_ops::set_station_lang(Some("zh"))
+  let msg_zh = group_secret_received_text("API_KEY", "Ada")
+  debug_assert(msg_zh.contains("Ada") && msg_zh.contains("API_KEY") && msg_zh.contains("绝不要在聊天里复述"), "zh i18n security wording")
+  let _ = station_ops::set_station_lang(Some(match prev_lang { En => "en"; Ja => "ja"; Ko => "ko"; ZhTw => "zh-TW"; Zh => "zh" }))
+  debug_assert(group_secret_safe_label("a\u{4E2D}\u{6587}-1.key") == "a__-1.key", "Unicode code points mapped 1:1 to _")
+}
+
+test "strict live connect lookups distinguish torn config.json writes from removed connects" {
+  let dir = "/tmp/stillfail-hc-torn-cfg-" + (clock_monotonic_us() % 100000000L).to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir tmp/mesh")
+  debug_assert(station_sys::write_file_atomic(dir + "/mesh/cloud.json", "{\"workspace\":\"ws-home\",\"removed_at\":null}".to_bytes()), "write cloud.json")
+
+  // 1. Missing config.json -> Ok(None) (not an error; connect genuinely absent).
+  debug_assert(find_live_comma_cfg_strict(dir, "cm") is Ok(None), "missing config.json -> comma Ok(None)")
+  debug_assert(find_live_group_cfg_strict(dir, "gp") is Ok(None), "missing config.json -> group Ok(None)")
+  debug_assert(!group_cfg_matches(dir, "gp", "any-sig"), "missing config.json -> group_cfg_matches false")
+
+  // 2. Valid config.json with both connects -> Ok(Some(_)), exact signature match, and check_live_in_scope true.
+  let valid_cfg = "{\"connects\":[{\"id\":\"cm\",\"kind\":\"comma\",\"enabled\":true,\"comma\":{\"server\":\"http://127.0.0.1:9\",\"token\":\"t\"}},{\"id\":\"gp\",\"kind\":\"group\",\"enabled\":true,\"group\":{\"server\":\"http://127.0.0.1:10\",\"key\":\"0000000000000000000000000000000000000000000000000000000000000001\"}}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", valid_cfg.to_bytes()), "write valid config.json")
+  let cm_cfg = match find_live_comma_cfg_strict(dir, "cm") {
+    Ok(Some(c)) => c
+    _ => panic("expected valid comma cfg")
+  }
+  let gp_cfg = match find_live_group_cfg_strict(dir, "gp") {
+    Ok(Some(c)) => c
+    _ => panic("expected valid group cfg")
+  }
+  let gp_sig = group_scope_signature(dir, gp_cfg)
+  debug_assert(group_cfg_matches(dir, "gp", gp_sig), "valid config.json -> group_cfg_matches true")
+  debug_assert(check_live_in_scope(dir, cm_cfg, "ws-home"), "valid config.json -> check_live_in_scope true")
+
+  // 3. Transient torn/truncated config.json (e.g. non-atomic writeFileSync mid-write) -> Err(_),
+  //    keeping live group workers and Comma in-scope checks alive while workspace membership still holds.
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", "{\"connects\":[{\"id\":\"cm\"".to_bytes()), "write torn config.json")
+  debug_assert(find_live_comma_cfg_strict(dir, "cm") is Err(_), "torn config.json -> comma Err")
+  debug_assert(find_live_group_cfg_strict(dir, "gp") is Err(_), "torn config.json -> group Err")
+  debug_assert(group_cfg_matches(dir, "gp", gp_sig), "torn config.json keeps live group worker alive")
+  debug_assert(check_live_in_scope(dir, cm_cfg, "ws-home"), "torn config.json keeps Comma in-scope while workspace holds")
+  debug_assert(!check_live_in_scope(dir, cm_cfg, "ws-other"), "torn config.json still enforces workspace match")
+
+  // 4. Disabled or token-changed connect in valid config.json -> check_live_in_scope false immediately.
+  let disabled_cfg = "{\"connects\":[{\"id\":\"cm\",\"kind\":\"comma\",\"enabled\":false,\"comma\":{\"server\":\"http://127.0.0.1:9\",\"token\":\"t\"}}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", disabled_cfg.to_bytes()), "write disabled config.json")
+  debug_assert(!check_live_in_scope(dir, cm_cfg, "ws-home"), "disabled comma -> check_live_in_scope false")
+
+  // 5. Empty valid config.json -> Ok(None) (genuinely removed), group_cfg_matches & check_live_in_scope both false.
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", "{\"connects\":[]}".to_bytes()), "write empty connects config.json")
+  debug_assert(find_live_comma_cfg_strict(dir, "cm") is Ok(None), "removed comma -> Ok(None)")
+  debug_assert(find_live_group_cfg_strict(dir, "gp") is Ok(None), "removed group -> Ok(None)")
+  debug_assert(!group_cfg_matches(dir, "gp", gp_sig), "removed group -> group_cfg_matches false")
+  debug_assert(!check_live_in_scope(dir, cm_cfg, "ws-home"), "removed comma -> check_live_in_scope false")
+
+  let _ = station_sys::unlink_under_nofollow(dir + "/mesh", "cloud.json")
+  let _ = station_sys::rmdir(dir + "/mesh")
+  let _ = station_sys::unlink_under_nofollow(dir, "config.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "group read_line_from rejects oversized unterminated head (>16 KiB)" {
+  let tr = GroupShellTransport::new()
+  let link = GroupLink::new(tr, Bytes::new(32), "1111111111111111111111111111111111111111111111111111111111111111", [], [])
+  let huge = Bytes::new(GROUP_SECRET_MAX_HEAD + 10)
+  for i in 0..<huge.length() { huge[i] = 65 as Byte }
+  match link.read_line_from(1L, huge, max_bytes=GROUP_SECRET_MAX_HEAD) {
+    Err(e) => debug_assert(e.contains("exceeds max head"), "expected max head refusal, got: " + e)
+    Ok(_) => debug_assert(false, "oversized unterminated line must be refused")
   }
 }

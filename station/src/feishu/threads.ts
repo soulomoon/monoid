@@ -183,6 +183,13 @@ function strings(v: unknown): Record<string, string> {
 /// Of a map, its entries whose value is a finite positive number.
 function positions(v: unknown): Record<string, number> {
   const out: Record<string, number> = {};
-  if (plain(v)) for (const [k, x] of Object.entries(v)) if (k !== "" && typeof x === "number" && Number.isFinite(x) && x > 0) out[k] = x;
+  if (plain(v)) {
+    for (const [k, x] of Object.entries(v)) {
+      if (k !== "" && typeof x === "number" && Number.isFinite(x)) {
+        const whole = Math.trunc(x);
+        if (whole > 0) out[k] = whole;
+      }
+    }
+  }
   return out;
 }

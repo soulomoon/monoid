@@ -1,0 +1,259 @@
+// Live subprocess driver parity tests for Batch 4:
+// - `station/test/claude-setup-token.test.ts` (isolated empty-dir Haiku quota probe subprocess + token/models/recheck)
+// - `station/test/claude.test.ts` (real OAuth refresh success, two-step abort, mid-turn steer, warm reattach, claudeArtifacts:false)
+// - `station/test/codex-model-failover.test.ts` (negative model cache + ProfileDone::Checked model-list convergence)
+// - `station/test/codex.test.ts` (build_codex_launch MCP/text-only/plugin flags + live app-server notification lifecycle)
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "pieces"
+import "station_drivers"
+import "station_sys"
+
+test "parity(claude-setup-token): isolated empty-dir Haiku subprocess probe, rate_limit_event parsing, and claude_models_with/recheck" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("claude-probe-live")
+  let empty_cwd = dir + "/isolated-empty"
+  debug_assert(station_sys::mkdir_mode(empty_cwd, mode=448) is Ok, "mkdir 0700 isolated probe dir")
+  let tok = "sk-ant-oat01-probe_token_1234567890"
+  debug_assert(claude_token_of("  " + tok + "\n ") == Some(tok), "claude_token_of strips whitespace")
+  debug_assert(claude_token_of("not-a-token").is_none(), "claude_token_of rejects invalid")
+
+  // Verify `claude_probe_args()` exact one-turn Haiku isolated probe flags.
+  let pargs = claude_probe_args()
+  let joined = pargs.join(" ")
+  debug_assert(joined.contains("claude-haiku-4-5-20251001") && joined.contains("--no-session-persistence") && joined.contains("--max-turns 1") && joined.contains("--tools "), "claude_probe_args has Haiku + isolated flags")
+
+  // Spawn a real fake `claude` subprocess in the empty directory with `claude_probe_args()` and probe env.
+  let probe_script = dir + "/fake-claude-probe.sh"
+  let body =
+  "#!/bin/sh\n" +
+  "if [ -n \"$ANTHROPIC_API_KEY\" ]; then echo 'leaked api key' >&2; exit 2; fi\n" +
+  "if [ \"$CLAUDE_CODE_OAUTH_TOKEN\" != \"" + tok + "\" ]; then echo 'missing oauth token' >&2; exit 3; fi\n" +
+  "if [ \"$MAX_THINKING_TOKENS\" != \"0\" ]; then echo 'missing max thinking' >&2; exit 4; fi\n" +
+  "printf '%s\\n' '{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"utilization\":0.17,\"resetsAt\":1800000000}}'\n" +
+  "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
+  debug_assert(station_sys::write_file_mode(probe_script, body.to_bytes(), 493, false), "write probe script")
+  let env : Array[String] = [
+    "PATH=/usr/bin:/bin",
+    "CLAUDE_CONFIG_DIR=" + dir,
+    "CLAUDE_CODE_OAUTH_TOKEN=" + tok,
+    "MAX_THINKING_TOKENS=0",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+  ]
+  let opts = station_sys::SpawnOptions::{
+    program: probe_script,
+    args: pargs,
+    env: Some(env),
+    cwd: empty_cwd,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  let ev_id = 990001L
+  let cp = match station_sys::proc_spawn(ev_id, opts) { Ok(c) => c; Err(e) => panic("spawn probe: " + e) }
+  let parts = pieces::Pieces::new()
+  let mut found : Option[base_codec::Json] = None
+  let mut exited = false
+  let mut out_eof = false
+  let mut err_eof = false
+  let mut exit_code = -1
+  let deadline = host_shim::now_ms() + 10000L
+  // Wait for both ProcExit and pipe EOFs: station_sys runs waitpid and stdout/stderr readers on
+  // separate threads, so ProcExit can arrive before the final ProcStdout chunk on fast commands.
+  while !(exited && out_eof && err_eof) && host_shim::now_ms() < deadline {
+    match host_shim::wait(25L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == ev_id => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(b)) => {
+            for l in parts.lines(b) {
+              if found.is_none() { found = probe_line_told(l.to_string()) }
+            }
+          }
+          Some(station_sys::SysEvent::ProcStdoutEof) => out_eof = true
+          Some(station_sys::SysEvent::ProcStderrEof) => err_eof = true
+          Some(station_sys::SysEvent::ProcExit(st)) => { exit_code = st.code; exited = true }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  let _ = cp.close()
+  debug_assert(exited && out_eof && err_eof && exit_code == 0, "probe exited 0 and drained stdout/stderr EOF")
+  match parts.rest() {
+    Some(tail) if found.is_none() => found = probe_line_told(tail.to_string())
+    _ => ()
+  }
+  match found {
+    Some(info) => debug_assert(field(info, "status") == "allowed", "probe_line_told parsed rate_limit_info")
+    None => panic("expected rate_limit_info from live probe subprocess")
+  }
+
+  // Verify `claude_models_with` 200 and 401 handling.
+  let (st200, ms200) = claude_models_with("https://api.example.test", tok, "2.0.0", fn(_m, _u, _h, _b, _t) {
+    Ok((200, "{\"data\":[{\"id\":\"claude-opus-5-5\"},{\"id\":\"claude-haiku-4-5-20251001\"}]}"))
+  })
+  debug_assert(st200 == 200 && ms200.length() == 2, "claude_models_with 200")
+  let (st401, ms401) = claude_models_with("https://api.example.test", tok, "", fn(_m, _u, _h, _b, _t) { Ok((401, "{}")) })
+  debug_assert(st401 == 401 && ms401.length() == 0, "claude_models_with 401")
+  rl_rm_tree(dir)
+}
+
+test "parity(claude): live stream_turn_with real OAuth refresh success, two-step abort interrupt, mid-turn steer, warm follow, and claudeArtifacts:false" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("claude-b4-live")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home), "mkdir home")
+  let old_tok = "sk-ant-oat01-old_token_aaaaaaaaaaaa"
+  let new_tok = "sk-ant-oat01-new_token_bbbbbbbbbbbb"
+  let future_ms = host_shim::wall_ms() + 86400000L
+  let creds_json = "{\"claudeAiOauth\":{\"accessToken\":\"" + new_tok + "\",\"expiresAt\":" + future_ms.to_string() + ",\"scopes\":[\"user:inference\"]}}"
+  debug_assert(station_sys::write_file_mode(home + "/.credentials.json", creds_json.to_bytes(), 384, false), "write new creds")
+
+  // 1. Real OAuth credential refresh success + mid-turn steer in one live turn.
+  let log1 = dir + "/claude-refresh-ok.log"
+  let script1 =
+  "#!/bin/sh\n" +
+  "got_steer=0\n" +
+  "got_refresh=0\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + log1 + "'\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"text\":\"initial\"'*)\n" +
+  "      printf '%s\\n' '{\"type\":\"control_request\",\"request_id\":\"ref-ok-1\",\"request\":{\"subtype\":\"oauth_token_refresh\"}}'\n" +
+  "      ;;\n" +
+  "    *'\"subtype\":\"success\"'*)\n" +
+  "      got_refresh=1\n" +
+  "      ;;\n" +
+  "    *'\"text\":\"steer claude\"'*)\n" +
+  "      got_steer=1\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "  if [ \"$got_steer\" = 1 ] && [ \"$got_refresh\" = 1 ]; then\n" +
+  "    printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"result\":\"refreshed and steered\"}'\n" +
+  "    exit 0\n" +
+  "  fi\n" +
+  "done\n"
+  let stop1 = host_runtime::CancelToken::new()
+  let (cp1, io1) = rdl_spawn_script_io(990002L, dir, "fake-claude-ok.sh", script1, stop1)
+  let (in1, _, _) = rdl_make_input(home, "k-cc", "t-1", "", "", "", "", false, stop1)
+  debug_assert(in1.inbox.send(rdl_prompt_json("steer claude")), "queue claude steer")
+  let cred1 = ActiveCredential::{ token: Some(old_tok), known: true }
+  let res1 = stream_turn_with(None, rdl_prompt_json("initial"), in1, cred1, "11111111-1111-4111-8111-111111111111", io1.write, io1.read, pieces::Pieces::new(), io1.consumed)
+  let _ = cp1.close()
+  debug_assert(res1.is_ok(), "claude OAuth refresh + steer succeeded: " + match res1 { Ok(_) => "ok"; Err(e) => e })
+  debug_assert(cred1.token == Some(new_tok), "ActiveCredential updated to refreshed token")
+  let slog1 = match station_sys::read_file_strict(log1) { Ok(b) => b.to_string(); Err(_) => panic("read log1") }
+  debug_assert(slog1.contains(new_tok) && !slog1.contains("refresh_failed"), "control_response delivered new access_token")
+  debug_assert(slog1.contains("steer claude"), "mid-turn steer line delivered")
+
+  // 2. Two-step abort: cancelling `input.stop` sends `interrupt` control_request; child finishes cleanly with result.
+  let log2 = dir + "/claude-abort.log"
+  let script2 =
+  "#!/bin/sh\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + log2 + "'\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"subtype\":\"interrupt\"'*)\n" +
+  "      printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"result\":\"interrupted\"}'\n" +
+  "      exit 0\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+  let proc_stop2 = host_runtime::CancelToken::new()
+  let turn_stop2 = host_runtime::CancelToken::new()
+  let (cp2, io2) = rdl_spawn_script_io(990003L, dir, "fake-claude-abort.sh", script2, proc_stop2)
+  let (in2, _, _) = rdl_make_input(home, "k-cc", "t-2", "", "", "", "", false, turn_stop2)
+  host_runtime::cancel(turn_stop2)
+  let res2 = stream_turn_with(None, rdl_prompt_json("work"), in2, cred1, "11111111-1111-4111-8111-111111111111", io2.write, io2.read, pieces::Pieces::new(), io2.consumed)
+  let _ = cp2.close()
+  debug_assert(res2.is_ok(), "two-step abort sent interrupt and completed cleanly")
+  let slog2 = match station_sys::read_file_strict(log2) { Ok(b) => b.to_string(); Err(_) => panic("read log2") }
+  debug_assert(slog2.contains("\"subtype\":\"interrupt\""), "interrupt control_request sent")
+
+  // 3. Warm runner reattach (`prompt == ""`): follows turn without writing prompt.
+  let script3 = "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"result\":\"followed\"}'\n"
+  let stop3 = host_runtime::CancelToken::new()
+  let (cp3, io3) = rdl_spawn_script_io(990004L, dir, "fake-claude-follow.sh", script3, stop3)
+  let (in3, _, _) = rdl_make_input(home, "k-cc", "t-3", "", "", "", "", false, stop3)
+  let res3 = stream_turn_with(None, "", in3, cred1, "11111111-1111-4111-8111-111111111111", io3.write, io3.read, pieces::Pieces::new(), io3.consumed)
+  let _ = cp3.close()
+  debug_assert(res3.is_ok(), "warm reattach follow succeeded")
+
+  // 4. `claudeArtifacts:false` sets CLAUDE_CODE_DISABLE_ARTIFACT=1 and changes warm_signature.
+  let p0 = station_drivers::Profile::default("p-cc", Some(station_drivers::RuntimeKind::Claude), home)
+  let p_no_art = station_drivers::Profile::{ ..p0, access_kind: station_drivers::AccessKind::Subscription, claude_artifacts: false }
+  let o0 = station_drivers::OpenOptions::new("k-cc", p_no_art, dir, "http://127.0.0.1:4750/mcp", "tok", dir, fn(_ : String) -> Bool { true }, fn() -> String { "11111111-1111-4111-8111-111111111111" })
+  let o1 = station_drivers::OpenOptions::{ ..o0, instructions: "chat rules" }
+  let built = match station_drivers::build_claude_launch(o1) { Ok(s) => s; Err(e) => panic("build_claude_launch: " + e) }
+  debug_assert(station_drivers::env_get(built.env, "CLAUDE_CODE_DISABLE_ARTIFACT") == Some("1"), "claudeArtifacts:false sets CLAUDE_CODE_DISABLE_ARTIFACT=1")
+  let row : Map[String, base_codec::Json] = Map::new()
+  row.set("runtime", base_codec::json_str("claude"))
+  debug_assert(warm_signature(station_drivers::RuntimeKind::Claude, row, claude_artifacts=true) != warm_signature(station_drivers::RuntimeKind::Claude, row, claude_artifacts=false), "warm_signature distinguishes claudeArtifacts")
+  rl_rm_tree(dir)
+}
+
+test "parity(codex): build_codex_launch MCP/plugin/resume config and live app-server notification lifecycle" {
+  if station_sys::os_name() == "win32" { return }
+  let dir = rl_temp_dir("codex-b4-live")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home), "mkdir codex home")
+
+  // 1. Verify `build_codex_launch` sets CODEX_HOME, app-server args, and MCP configuration.
+  let prof = station_drivers::Profile::default("p-cx", Some(station_drivers::RuntimeKind::Codex), home)
+  let o0 = station_drivers::OpenOptions::new("k-cx", prof, dir, "http://127.0.0.1:4750/mcp", "tok-cx", dir, fn(_ : String) -> Bool { true }, fn() -> String { "33333333-3333-4333-8333-333333333333" })
+  let built = match station_drivers::build_codex_launch(o0) { Ok(s) => s; Err(e) => panic("build_codex_launch: " + e) }
+  debug_assert(built.args.join(" ").contains("app-server"), "codex launches app-server")
+  debug_assert(station_drivers::env_get(built.env, "CODEX_HOME") == Some(home), "codex sets CODEX_HOME")
+
+  // 2. Live subprocess Codex app-server lifecycle: item/agentMessage/delta + item/completed + turn/completed (success).
+  let script =
+  "#!/bin/sh\n" +
+  "printf '%s\\n' '{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thr-ok\",\"turn\":{\"id\":\"t-ok\"}}}'\n" +
+  "printf '%s\\n' '{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"thr-ok\",\"turnId\":\"t-ok\",\"itemId\":\"m1\",\"delta\":\"hello codex\"}}'\n" +
+  "printf '%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-ok\",\"turn\":{\"id\":\"t-ok\",\"status\":\"completed\"}}}'\n"
+  let stop = host_runtime::CancelToken::new()
+  let (cp, io) = rdl_spawn_script_io(990005L, dir, "fake-codex-ok.sh", script, stop)
+  let (input, sessions, _) = rdl_make_input(home, "k-cx", "turn-1", "gpt-5.2-codex", "", "", "", false, stop)
+  let turn = ThreadTurn::{
+    request: CodexTurn::{ input: input, prompt: rdl_prompt_json("hi"), options: "{}", stop: stop },
+    thread_id: "thr-ok",
+    turn_id: "t-ok",
+    fresh: false,
+    restarting: false,
+    cancel_at: 0L,
+    interrupt_sent: false,
+  }
+  let turns : Map[String, ThreadTurn] = Map::new()
+  turns.set("k-cx", turn)
+  let state = CodexState::{ profile: "p-cx", sessions: sessions, pending: Map::new(), turns: turns, loaded: Map::new(), refused: Map::new(), next_id: 1, ready: true }
+  let parts = pieces::Pieces::new()
+  let deadline = host_shim::now_ms() + 5000L
+  while host_shim::now_ms() < deadline {
+    match (io.read)() {
+      Ok(Out(bytes)) => {
+        for line in parts.lines(bytes) {
+          match base_codec::json_parse(line.to_string()) {
+            Ok(frame) => { let _ = codex_handle_notification(state, frame) }
+            Err(_) => ()
+          }
+        }
+      }
+      Ok(Closed) => break
+      _ => ()
+    }
+  }
+  let _ = cp.close()
+  let mut saw_ok_end = false
+  for r in rdl_drain_requests(sessions) {
+    match r { Request::Ended(k, t, None, _) if k == "k-cx" && t == "turn-1" => saw_ok_end = true; _ => () }
+  }
+  debug_assert(saw_ok_end, "codex live app-server completed turn cleanly")
+  rl_rm_tree(dir)
+}

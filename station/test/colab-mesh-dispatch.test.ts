@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { COLAB_AUTH_FILE } from "../src/accounts/colab.ts";
-import { type SandboxPlace, colabAccountsFor, effectiveSandboxes } from "../src/agents/sandbox.ts";
+import { type SandboxPlace, colabAccountsFor, colabUnitsOf, colabUnitsSaid, effectiveSandboxes } from "../src/agents/sandbox.ts";
 import { Jobs } from "../src/jobs/jobs.ts";
 import { Refused, Remote, answerPeer, type PeerCall } from "../src/jobs/remote.ts";
 import { bytesOf, withBytes } from "../src/mesh/bus.ts";
@@ -259,5 +259,49 @@ describe("cross-station Colab sandbox mesh dispatch", () => {
     await a.remote.closeSession("s1");
     await until(() => readdirSync(sessionsDir).length === 0);
     assert.equal(readdirSync(sessionsDir).length, 0);
+  });
+
+  test("one sandbox asked for alone is said as in the whole list, with the compute units last read and no load", async () => {
+    const a = makeStation(ID_A, "station-a", WS_HOME);
+    const b = makeStation(ID_B, "station-b", WS_HOME);
+    wireMesh(a, b);
+    const profiles = [makeColabProfile(b.dir, "colab-1"), makeColabProfile(b.dir, "colab-2"), makeColabProfile(b.dir, "colab-3"), makeColabProfile(b.dir, "colab-held", { withheld: [WS_HOME] })];
+    const quota = (balance: string, checkedAt: number, state = "ok") => ({ state, windows: [], credits: { hasCredits: true, unlimited: false, balance }, detail: "lin@example.com", checkedAt });
+    const quotas: Record<string, unknown> = { "colab-1": quota("100.05 CU", 2000), "colab-2": quota("23.40 CU", 1000), "colab-held": quota("900.00 CU", 500) };
+    const colabFor = (ws?: string) => colabAccountsFor(profiles, ws ?? null, WS_HOME);
+    b.remote.setColabAccounts(colabFor);
+    b.remote.setSandboxes((ws) => effectiveSandboxes({ sandboxes: [{ name: "linux", target: "{name}.ws@sandbox.example.com" }] }, colabFor(ws).length));
+    b.remote.setColabQuota((id) => quotas[id]);
+    for (const s of [a, b]) {
+      s.store.insertSession({ key: "s1", connect: "ds", runtime: "claude", profile: "cc", workspace: s.dir, token: "t1", createdBy: "ann", createdAt: 1, lastActiveAt: 1 });
+    }
+    const computeUnits = { balance: "123.45 CU", accountsRead: 2, checkedAt: 1000 };
+    const listedBy = async (s: typeof a) => ((await callTool(s.remote, "station_list", "s1", {})).stations as Json[]).filter((e) => e.kind === "sandbox");
+
+    const here = await listedBy(b);
+    assert.deepEqual(here.map((e) => e.id), ["sandbox:linux", "sandbox:colab-g4", "sandbox:colab-l4", "sandbox:colab-t4"]);
+    for (const entry of here) {
+      assert.deepEqual(await callTool(b.remote, "station_list", "s1", { station: entry.name }), entry);
+      assert.equal("load" in entry, false);
+      assert.deepEqual(entry.computeUnits, entry.sandboxKind === "colab" ? computeUnits : undefined);
+    }
+    const there = await listedBy(a);
+    assert.deepEqual(there.map((e) => e.id), ["g4", "l4", "t4"].map((g) => `sandbox:${ID_B}:colab-${g}`));
+    for (const entry of there) {
+      for (const station of [entry.name, entry.id]) assert.deepEqual(await callTool(a.remote, "station_list", "s1", { station }), entry);
+      assert.equal(entry.accounts, 3);
+      assert.deepEqual(entry.computeUnits, computeUnits);
+      assert.match(entry.note, /station station-b's Google Colab profile pool/);
+    }
+    assert.doesNotMatch(JSON.stringify([here, there]), /older station|lin@example\.com|colab-1|colab-held/);
+  });
+
+  test("a pool's compute units count only balances read, and another station's word only as far as it is one", () => {
+    const of = (balance: unknown, state = "ok", checkedAt: unknown = 5) => ({ state, credits: { balance }, checkedAt });
+    assert.equal(colabUnitsOf([]), undefined);
+    assert.equal(colabUnitsOf([null, undefined, of("1.00 CU", "unavailable"), of("12"), of("$3.00"), of(null), of("1.00 CU", "ok", null)]), undefined);
+    assert.deepEqual(colabUnitsOf([of("0.05 CU"), of("-2.50 CU", "ok", 3)]), { balance: "0.05 CU", accountsRead: 2, checkedAt: 3 });
+    assert.deepEqual(colabUnitsSaid({ balance: "7.10 CU", accountsRead: 1, checkedAt: 9, token: "x" }), { balance: "7.10 CU", accountsRead: 1, checkedAt: 9 });
+    for (const said of [undefined, null, "7.10 CU", { balance: "run this", accountsRead: 1, checkedAt: 9 }, { balance: "7.10 CU", checkedAt: 9 }]) assert.equal(colabUnitsSaid(said), undefined);
   });
 });

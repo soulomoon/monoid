@@ -2,6 +2,7 @@ import "base_codec"
 import "host_mesh"
 import "host_runtime"
 import "host_shim"
+import "pieces"
 import "sql_db"
 import "station_cloud"
 import "station_drivers"
@@ -14,6 +15,7 @@ extern "C" fn unlink(path : Ptr) -> Int
 extern "C" fn rename(old_path : Ptr, new_path : Ptr) -> Int
 extern "C" fn host_reap_nohang(pid : Int) -> Int
 extern "C" fn close(fd : Int) -> Int
+extern "C" fn host_runner_read_timeout(fd : Int, buf : Ptr, cap : Int64, timeout_ms : Int64) -> Int64
 
 fn rig_cloud_fs() -> station_cloud::CloudFs {
   station_cloud::CloudFs::{
@@ -40,33 +42,135 @@ fn rig_cloud_fs() -> station_cloud::CloudFs {
     exists: fn(p : String) -> Bool {
       match station_sys::read_file_strict(p) { Ok(_) => true; Err(NotFound) => false; Err(_) => true }
     },
+    with_lock: Some(fn(path : String, f : () -> Result[Unit, String]) -> Result[Unit, String] { station_ops::with_file_lock(path, f) }),
   }
 }
 
-// Shared socket-termination protocol (1:1 with `runner_socket.pion:108-115`):
-// sends `signal(KILL, group=true)` FIRST so the Rust runner kills the agent process group,
-// then sends `done`, closes the socket fd in ONE single place, and returns `wait_exit_fn()`'s Result
-// (never double-closes `fd` whether `wait_exit_fn` succeeds or times out, and closes `eh` on write error).
+enum RunnerExitWait {
+  GotExit
+  SocketClosed
+  TimedOut
+}
+
+fn wait_runner_socket_exit_frame(fd : Int, parts : pieces::Pieces, timeout_ms : Int64) -> RunnerExitWait {
+  let deadline = clock_monotonic_us() / 1000L + (if timeout_ms > 0L { timeout_ms } else { 0L })
+  let buf = ptr_alloc(4096L)
+  while true {
+    let rem = deadline - clock_monotonic_us() / 1000L
+    if rem <= 0L {
+      ptr_free(buf)
+      return RunnerExitWait::TimedOut
+    }
+    let slice = if rem > 200L { 200L } else { rem }
+    let n = host_runner_read_timeout(fd, buf, 4096L, slice)
+    if n == 0L || n == -2L {
+      ptr_free(buf)
+      return RunnerExitWait::SocketClosed
+    }
+    if n > 0L {
+      let chunk = Bytes::new(n.to_int())
+      for i in 0..<n.to_int() { chunk[i] = ptr_read_u8(buf, i.to_int64()) as Byte }
+      for line in parts.lines(chunk) {
+        match RunnerFrame::from_json(line.to_string()) {
+          Ok(frame) if frame.op == "exit" => {
+            ptr_free(buf)
+            return RunnerExitWait::GotExit
+          }
+          _ => ()
+        }
+      }
+      if parts.size > 1048576 {
+        ptr_free(buf)
+        return RunnerExitWait::SocketClosed
+      }
+    }
+  }
+  ptr_free(buf)
+  RunnerExitWait::TimedOut
+}
+
+// Shared socket-termination protocol (1:1 with Node `endRunner` in `station/src/agents/process.ts`
+// and `RunnerConnection` in `station/src/agents/runner.ts:330`):
+// When `wait_exit_frame` is provided (production `end_left_runner_hard`), sends `{"op":"attach"}` first
+// (real `stillfail-runner` only pushes `exit` frames to attached connections), then sends
+// `signal(TERM, group=true)`, consumes `attached`/`out` frames up to `term_grace_ms` waiting for
+// `{"op":"exit"}`, escalates to `signal(KILL, group=true)` whenever exit has not arrived (even if
+// `group_alive` is false) or `group_alive()` is true, waits `kill_wait_ms` ONLY when `!exited` (never
+// waiting for a second `exit` frame), skips `KILL` after clean exit with dead group, then sends `done`,
+// closes the socket fd in ONE place, and returns `wait_exit_fn()`.
 fn close_runner_via_socket_with(
   write_fn : (String) -> Bool,
   close_fn : () -> Unit,
   close_eh_on_err : () -> Unit,
   wait_exit_fn : () -> Result[Unit, String],
+  wait_exit_frame : Option[(Int64) -> RunnerExitWait] = None,
+  group_alive : Option[() -> Bool] = None,
+  term_grace_ms : Int64 = 2000L,
+  kill_wait_ms : Int64 = 1000L,
 ) -> Result[Unit, String] {
-  let kill_line = station_drivers::encode_runner_signal("KILL", true)
-  if !write_fn(kill_line) {
-    close_fn()
-    close_eh_on_err()
-    return Err("failed to send KILL signal to runner socket")
+  match wait_exit_frame {
+    Some(wait_fn) => {
+      let attach_line = RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n"
+      if !write_fn(attach_line) {
+        close_fn()
+        close_eh_on_err()
+        return Err("failed to send attach command to runner socket")
+      }
+      let term_line = station_drivers::encode_runner_signal("TERM", true)
+      if !write_fn(term_line) {
+        close_fn()
+        close_eh_on_err()
+        return Err("failed to send TERM signal to runner socket")
+      }
+      let mut sock_closed = false
+      let exited = match wait_fn(term_grace_ms) {
+        GotExit => true
+        SocketClosed => { sock_closed = true; false }
+        TimedOut => false
+      }
+      let grp_alive = match group_alive { Some(g) => g(); None => false }
+      if !sock_closed && (!exited || grp_alive) {
+        let kill_line = station_drivers::encode_runner_signal("KILL", true)
+        if !write_fn(kill_line) {
+          close_fn()
+          close_eh_on_err()
+          return Err("failed to send KILL signal to runner socket")
+        }
+        if !exited {
+          match wait_fn(kill_wait_ms) {
+            SocketClosed => sock_closed = true
+            _ => ()
+          }
+        }
+      }
+      if !sock_closed {
+        let done_line = station_drivers::encode_runner_done()
+        if !write_fn(done_line) {
+          close_fn()
+          close_eh_on_err()
+          return Err("failed to send done command to runner socket")
+        }
+      }
+      close_fn()
+      wait_exit_fn()
+    }
+    None => {
+      let kill_line = station_drivers::encode_runner_signal("KILL", true)
+      if !write_fn(kill_line) {
+        close_fn()
+        close_eh_on_err()
+        return Err("failed to send KILL signal to runner socket")
+      }
+      let done_line = station_drivers::encode_runner_done()
+      if !write_fn(done_line) {
+        close_fn()
+        close_eh_on_err()
+        return Err("failed to send done command to runner socket")
+      }
+      close_fn()
+      wait_exit_fn()
+    }
   }
-  let done_line = station_drivers::encode_runner_done()
-  if !write_fn(done_line) {
-    close_fn()
-    close_eh_on_err()
-    return Err("failed to send done command to runner socket")
-  }
-  close_fn()
-  wait_exit_fn()
 }
 
 // Decides whether an unreachable runner's metadata may be cleaned:
@@ -132,7 +236,12 @@ fn unlink_derived_short_socket(runners : String, id : String) -> Unit {
 // Gracefully stops a left-over runner via its runner socket (`signal(KILL, group=true)` then `done` + exit wait).
 // Fails closed (retaining tracking & metadata) on unreadable/corrupt metadata, unreachable socket with a live
 // runner, or inability to verify OS process start time. Cleans metadata only when confirmed dead or PID-reused.
-fn end_left_runner_hard(runners : String, id : String) -> Result[Unit, String] {
+fn end_left_runner_hard(
+  runners : String,
+  id : String,
+  term_grace_ms : Int64 = 2000L,
+  kill_wait_ms : Int64 = 1000L,
+) -> Result[Unit, String] {
   let info_path = runners + "/" + id + ".json"
   let raw = match station_sys::read_file_strict(info_path) {
     Ok(b) => b.to_string()
@@ -158,6 +267,10 @@ fn end_left_runner_hard(runners : String, id : String) -> Result[Unit, String] {
   if pid <= 1 {
     return Err("corrupt runner metadata " + id + ": missing or invalid runner pid")
   }
+  let pgid = match base_codec::json_get(doc, "pgid") {
+    Some(Num(n, _)) if n > 1.0 && n.to_int().to_double() == n => n.to_int()
+    _ => 0
+  }
   let socket = field(doc, "socket").trim()
   let started_at = {
     let s1 = json_int64_field(doc, "startedAt")
@@ -167,6 +280,7 @@ fn end_left_runner_hard(runners : String, id : String) -> Result[Unit, String] {
     let fd = host_runner_connect(socket.as_cstr(), pid)
     if fd >= 0 {
       let eh = host_runner_exit_handle(fd)
+      let parts = pieces::Pieces::new()
       // Single-place close: `close(fd)` runs once; `eh` is closed on write error or consumed by `wait_exit`.
       close_runner_via_socket_with(
         fn(line : String) -> Bool {
@@ -178,6 +292,12 @@ fn end_left_runner_hard(runners : String, id : String) -> Result[Unit, String] {
           host_runner_wait_exit(eh)
           wait_pid_exited(pid, 3000L)
         },
+        wait_exit_frame=Some(fn(ms : Int64) -> RunnerExitWait { wait_runner_socket_exit_frame(fd, parts, ms) }),
+        group_alive=Some(fn() -> Bool {
+          pgid > 1 && !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pgid, station_sys::SIG_PROBE, true))
+        }),
+        term_grace_ms=term_grace_ms,
+        kill_wait_ms=kill_wait_ms,
       )?
       unlink_derived_short_socket(runners, id)
       let _ = unlink((runners + "/" + id + ".sock").as_cstr())
@@ -411,7 +531,7 @@ fn wait_warm_runners_exited(owner : TurnOwner, wait_chs : Array[(String, Channel
       Ok(Some(true)) => { let _ = owner.warm.remove(key) }
       Ok(Some(false)) => {
         // Worker thread exited without confirming real runner exit: hand off atomically to `owner.left`.
-        match owner.warm.get(key) { Some(r) => owner.leave_runner(r.id, key, clock_monotonic_us() / 1000L); None => () }
+        match owner.warm.get(key) { Some(r) => owner.leave_runner(r.id, key, owner.mono_ms()); None => () }
         let _ = owner.warm.remove(key)
         unconfirmed = true
       }
@@ -476,26 +596,10 @@ fn apply_rig_downgrade_in_actor(
     // Mixed mode (station/src/sessions/agents.ts#L1004-1007):
     // tag old home sessions, cancel active sessions and hard-terminate warm/left runners of downgraded workspaces.
     for ws in due_ws {
-      let sql_res = db.tx(fn(t : sql_db::Db) -> Result[Array[String], sql_db::SqlError] {
-        if ws == home_ws {
-          let _ = t.run("UPDATE sessions SET ws=?1 WHERE ws IS NULL", [base_codec::json_str(ws)])?
-        }
-        let rows = t.all(
-          "SELECT key FROM sessions WHERE COALESCE(ws, ?2)=?1",
-          [base_codec::json_str(ws), base_codec::json_str(home_ws)],
-        )?
-        let keys : Array[String] = []
-        for r in rows {
-          let k = text_column(r, "key")
-          if k != "" { keys.push(k) }
-        }
-        let _ = t.run(
-          "UPDATE sessions SET running=0 WHERE COALESCE(ws, ?2)=?1",
-          [base_codec::json_str(ws), base_codec::json_str(home_ws)],
-        )?
-        Ok(keys)
-      })
-      let keys = match sql_res { Ok(ks) => ks; Err(e) => return Err(e.message) }
+      let candidates = collect_live_session_candidates(owner)
+      let keys = filter_live_keys_in_workspaces(db, candidates, [ws], home_ws)?
+      let disk_keys = downgrade_disk_runner_keys(db, runners, owner, ws, home_ws)?
+      for dk in disk_keys { if !keys.contains(dk) { keys.push(dk) } }
       for k in keys {
         match owner.active.get(k) { Some(r) => host_runtime::cancel(r.stop); None => () }
         stop_warm_runner_hard(owner, k, wait_chs)
@@ -507,6 +611,20 @@ fn apply_rig_downgrade_in_actor(
       }
     }
     wait_warm_runners_exited(owner, wait_chs, timeout_ms=warm_wait_ms)?
+    for ws in due_ws {
+      let sql_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        if ws == home_ws {
+          let _ = station_store::set_sessions_ws(t, None, Some(ws))?
+        }
+        let _ = t.run(
+          "UPDATE sessions SET running=0 WHERE key IN (SELECT key FROM sessions INDEXED BY sessions_running WHERE running = 1) AND (ws=?1 OR (?1=?2 AND ws IS NULL))",
+          [base_codec::json_str(ws), base_codec::json_str(home_ws)],
+        )?
+        Ok(())
+      })
+      match sql_res { Ok(_) => (); Err(e) => return Err(e.message) }
+      if ws == home_ws { enqueue_usage_maintenance() }
+    }
   }
   for ws in due_ws {
     clear_rig_grants_workspace(data, ws, field(persons, ws))?
@@ -526,6 +644,7 @@ fn plan_rig_due_from_raw(raw : String) -> Option[RigDowngradePlan] {
     rename_file: fn(_s : String, _d : String) -> Result[Unit, String] { Err("read-only") },
     mkdir_p: fn(_p : String) -> Result[Unit, String] { Ok(()) },
     exists: fn(p : String) -> Bool { p.ends_with("/mesh/cloud.json") },
+    with_lock: None,
   }
   let store = station_cloud::CloudStore::open("/mem", mem_fs)
   let st = match store.state {

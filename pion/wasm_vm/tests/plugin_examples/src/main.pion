@@ -1,0 +1,392 @@
+///| `wasm_vm_plugin_examples <examples-dir> <wasm-dir>`: runs `pion/plugin_sdk`'s three
+///| example plugins as their real `--wasm-plugin` modules (`<wasm-dir>/<name>.wasm`) on
+///| `wasm_vm`, behind `plugin_harness` (the protocol's policy and effects) with each
+///| example's committed `manifest.json`: `monoid_plugin_abi`, `monoid_plugin_init` and
+///| every op through `monoid_plugin_invoke`. Each example's own tests state the same
+///| answers of its handlers run natively; here the module gives them. Prints what ran
+///| and ends 1 when any answer differs (`scripts/plugin-examples.sh`).
+
+import "plugin_harness" as harness
+import "plugin_proto" as proto
+import "wasm_vm"
+
+struct Run {
+  world : World
+  examples : String
+  wasm : String
+  failures : Array[String]
+  mut checks : Int
+}
+
+fn Run::ck(self : Run, cond : Bool, what : String) -> Unit {
+  self.checks += 1
+  if !cond {
+    self.failures.push(what)
+  }
+}
+
+///| One instantiated plugin module.
+struct Guest {
+  inst : wasm_vm::WasmInstance
+  fuel : Int64
+  logs : Array[String]
+  mut invokes : Int
+  ///| The most fuel one call took.
+  mut fuel_most : Int64
+}
+
+///| The answer a call packed as `(ptr << 32) | len`, copied out and freed.
+fn Guest::answer(self : Guest, packed : Int64) -> String {
+  let p = (packed >> 32) & 0xffffffffL
+  let n = (packed & 0xffffffffL).to_int()
+  let text = match self.inst.read_mem(p, n) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("answer at \{p}+\{n}: " + e)
+  }
+  match self.inst.free_ptr(p) {
+    Ok(_) => ()
+    Err(t) => panic("pion_plugin_free: " + t.to_string())
+  }
+  text
+}
+
+///| Hands `text` over in a buffer of the guest's own allocator (the guest frees it).
+fn Guest::give(self : Guest, text : String) -> Int64 {
+  match self.inst.put_bytes(text.to_bytes()) {
+    Ok(p) => p
+    Err(t) => panic("pion_plugin_alloc: " + t.to_string())
+  }
+}
+
+fn Guest::spent(self : Guest) -> Unit {
+  let used = self.fuel - self.inst.fuel_remaining()
+  if used > self.fuel_most {
+    self.fuel_most = used
+  }
+}
+
+fn Guest::init(self : Guest, config : String) -> String {
+  self.inst.set_fuel(self.fuel)
+  let p = self.give(config)
+  let out = match self.inst.call("monoid_plugin_init", [p, config.to_bytes().length().to_int64()]) {
+    Ok(r) => self.answer(r[0])
+    Err(t) => panic("monoid_plugin_init: " + t.to_string())
+  }
+  self.spent()
+  out
+}
+
+fn Guest::invoke(self : Guest, op : Int, req : String) -> String {
+  self.inst.set_fuel(self.fuel)
+  self.invokes += 1
+  let p = self.give(req)
+  let out = match self.inst.call("monoid_plugin_invoke", [op.to_int64(), p, req.to_bytes().length().to_int64()]) {
+    Ok(r) => self.answer(r[0])
+    Err(t) => panic("monoid_plugin_invoke \{op}: " + t.to_string())
+  }
+  self.spent()
+  out
+}
+
+///| Loads `<wasm-dir>/<name>.wasm` under its manifest's limits. Of the `monoid` host
+///| imports only `log` is served (the examples import nothing else): a module asking
+///| for another is refused as unlinkable.
+fn Run::load(self : Run, name : String, manifest : proto::Manifest) -> Guest {
+  let bytes = match fs_read_bytes(self.world, self.wasm + "/" + name + ".wasm") {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+  let cfg = wasm_vm::WasmConfig::{
+    ..wasm_vm::WasmConfig::sandbox_4mib(),
+    max_pages: manifest.limits.max_memory_pages,
+    initial_fuel: manifest.limits.fuel_per_call,
+  }
+  let module = match wasm_vm::compile(bytes, cfg) {
+    Ok(m) => m
+    Err(e) => panic(name + ": " + e)
+  }
+  let logs : Array[String] = []
+  let linker = wasm_vm::HostLinker::new()
+  linker.define_func("monoid", "log", [wasm_vm::T_I32, wasm_vm::T_I32, wasm_vm::T_I32], [], fn(i : wasm_vm::WasmInstance, a : Array[Int64]) -> Result[Array[Int64], wasm_vm::WasmTrap] {
+    match i.read_mem(a[1] & 0xffffffffL, a[2].to_int()) {
+      Ok(b) => {
+        logs.push(a[0].to_int().to_string() + " " + b.to_string())
+        Ok([])
+      }
+      Err(e) => Err(wasm_vm::WasmTrap::host(e))
+    }
+  })
+  let inst = match wasm_vm::instantiate(module, linker, cfg) {
+    Ok(i) => i
+    Err(e) => panic(name + ": " + e)
+  }
+  let g = Guest::{ inst, fuel: manifest.limits.fuel_per_call, logs, invokes: 0, fuel_most: 0L }
+  inst.set_fuel(g.fuel)
+  match inst.call("monoid_plugin_abi", []) {
+    Ok(r) => self.ck(r.length() == 1 && r[0] == 1L, name + ": monoid_plugin_abi is 1")
+    Err(t) => panic("monoid_plugin_abi: " + t.to_string())
+  }
+  let ready = g.init("{}")
+  self.ck(ready == "{\"status\":\"done\",\"data\":null}", name + ": monoid_plugin_init answered " + ready)
+  g
+}
+
+fn Run::manifest(self : Run, name : String) -> String {
+  match fs_read_bytes(self.world, self.examples + "/" + name + "/manifest.json") {
+    Ok(b) => b.to_string()
+    Err(e) => panic(e)
+  }
+}
+
+///| A harness over the example's committed manifest whose driver is the module on `wasm_vm`.
+fn Run::open(self : Run, name : String) -> (harness::Harness, Guest) {
+  let text = self.manifest(name)
+  let manifest = match proto::parse_manifest(text) {
+    Ok(m) => m
+    Err(_) => panic(name + ": manifest.json is not valid")
+  }
+  let g = self.load(name, manifest)
+  (harness::Harness::new(manifest, fn(op : Int, req : String) -> String { g.invoke(op, req) }), g)
+}
+
+fn Run::said(self : Run, name : String, g : Guest) -> Unit {
+  io_println(self.world, "\{name}\tinvokes \{g.invokes}\tmost fuel \{g.fuel_most} of \{g.fuel}\tmemory \{g.inst.memory_size() / 65536L} pages\tlogs \{g.logs.length()}")
+}
+
+fn cand(region : String, drain : Bool) -> String {
+  "{\"station\":\"s-" + region + "\",\"labels\":{\"region\":\"" + region + "\"" + (if drain { ",\"drain\":\"true\"" } else { "" }) + "}}"
+}
+
+///| A schedule request of `cands` (targets, no accounts) in the batch a host sends.
+fn sched_req(request : String, cands : Array[String]) -> String {
+  let ix : Array[String] = []
+  for k, _ in cands {
+    ix.push("[" + k.to_string() + ",-1]")
+  }
+  "{\"count\":" + cands.length().to_string() + ",\"request\":" + request + ",\"targets\":[" + cands.join(",") +
+  "],\"accounts\":[],\"candidates\":[" + ix.join(",") + "]}"
+}
+
+///| `examples/sched_vn_affinity/src/lib_test.pion`'s vectors: request, candidate regions
+///| (`!` marks draining), the candidates kept, the score deltas.
+let SCHED : Array[(String, String, String, String)] = [
+  ("{}", "vn", "1", "0"),
+  ("{}", "vn!", "0", "0"),
+  ("{}", "us,vn,sg", "111", "0,0,0"),
+  ("{}", "us!,vn!,sg!", "000", "0,0,0"),
+  ("{\"connect\":\"Claude-Monoid\"}", "vn", "1", "80"),
+  ("{\"connect\":\"Claude-Monoid\"}", "sg", "1", "20"),
+  ("{\"connect\":\"Claude-Monoid\"}", "hk", "1", "20"),
+  ("{\"connect\":\"Claude-Monoid\"}", "jp", "1", "20"),
+  ("{\"connect\":\"Claude-Monoid\"}", "th", "1", "20"),
+  ("{\"connect\":\"Claude-Monoid\"}", "us", "1", "0"),
+  ("{\"connect\":\"Claude-Monoid\"}", "vn,sg,us", "111", "80,20,0"),
+  ("{\"connect\":\"Claude-Monoid\"}", "vn!,sg,us", "011", "80,20,0"),
+  ("{\"connect\":\"Other\"}", "vn,sg,us", "111", "0,0,0"),
+  ("{\"connect\":\"claude-monoid\"}", "vn", "1", "0"),
+  ("{\"labels\":{\"data_residency\":\"vn\"}}", "vn", "1", "0"),
+  ("{\"labels\":{\"data_residency\":\"vn\"}}", "sg", "0", "0"),
+  ("{\"labels\":{\"data_residency\":\"vn\"}}", "vn,sg,us,vn", "1001", "0,0,0,0"),
+  ("{\"labels\":{\"data_residency\":\"vn\"}}", "vn!,vn", "01", "0,0"),
+  ("{\"labels\":{\"data_residency\":\"us\"}}", "vn,us", "11", "0,0"),
+  ("{\"connect\":\"Claude-Monoid\",\"labels\":{\"data_residency\":\"vn\"}}", "vn,sg", "10", "80,20"),
+  ("{\"connect\":\"Claude-Monoid\",\"labels\":{\"data_residency\":\"vn\"}}", "sg,hk", "00", "20,20"),
+  ("{\"connect\":\"Claude-Monoid\"}", "", "", ""),
+  ("{\"connect\":\"Claude-Monoid\"}", "VN", "1", "0"),
+  ("{\"connect\":\"Claude-Monoid\"}", "vn,vn,vn,vn,vn,vn,vn,vn", "11111111", "80,80,80,80,80,80,80,80"),
+]
+
+fn Run::sched(self : Run) -> Unit {
+  let name = "sched_vn_affinity"
+  let (hh, g) = self.open(name)
+  for i, v in SCHED {
+    let (request, regions, keep, deltas) = v
+    let cs : Array[String] = []
+    if regions.length() > 0 {
+      for r in regions.split(",") {
+        if r.ends_with("!") {
+          cs.push(cand(r.slice(0, r.length() - 1), true))
+        } else {
+          cs.push(cand(r, false))
+        }
+      }
+    }
+    let req = match proto::parse_json(sched_req(request, cs)) {
+      Ok(j) => j
+      Err(e) => panic(e)
+    }
+    let kept = StringBuilder::new()
+    for x in proto::jarr(hh.call(proto::OP_SCHED_FILTER, req).data(), "keep") {
+      kept.write_string(match x {
+        proto::Json::Bool(true) => "1"
+        _ => "0"
+      })
+    }
+    self.ck(kept.to_string() == keep, "\{name}: vector \{i} keeps " + kept.to_string() + ", not " + keep)
+    let got = StringBuilder::new()
+    for k, x in proto::jarr(hh.call(proto::OP_SCHED_SCORE, req).data(), "scores") {
+      if k > 0 {
+        got.write_string(",")
+      }
+      got.write_string(proto::jint_or(x, "delta", -1L).to_string())
+    }
+    self.ck(got.to_string() == deltas, "\{name}: vector \{i} scores " + got.to_string() + ", not " + deltas)
+  }
+  self.ck(hh.violations.length() == 0, name + ": pure, no violations")
+  self.ck(hh.calls() == 2 * SCHED.length() && g.invokes == hh.calls(), name + ": one invoke per hook per vector")
+  // the same bytes every time, as the native handler's
+  let req = sched_req("{\"connect\":\"Claude-Monoid\"}", [cand("vn", false), cand("sg", false)])
+  let first = g.invoke(proto::OP_SCHED_SCORE, req)
+  self.ck(first == "{\"status\":\"done\",\"data\":{\"scores\":[{\"delta\":80,\"reason\":\"vn-connect-affinity\"},{\"delta\":20,\"reason\":\"vn-connect-nearby\"}]}}", name + ": score answered " + first)
+  let pages = g.inst.memory_size()
+  for _ in 0..<50 {
+    self.ck(g.invoke(proto::OP_SCHED_SCORE, req) == first, name + ": deterministic")
+  }
+  self.ck(g.inst.memory_size() == pages, name + ": 50 more calls grew no memory")
+  self.ck(g.logs.length() == 0, name + ": a schedule hook logs nothing")
+  self.said(name, g)
+}
+
+let API : String = "https://api.linear.app/v1/issues/"
+
+let TOKEN : String = "lin_api_9f8e7d6c5b4a"
+
+fn Run::tool_open(self : Run) -> (harness::Harness, Guest) {
+  let (hh, g) = self.open("tool_linear_demo")
+  self.ck(hh.set_secret("api_token", TOKEN).is_ok(), "tool_linear_demo: secret stored")
+  hh.route("GET", API + "ENG-1", 200, "{\"title\":\"Fix login\",\"state\":\"In Progress\",\"assignee\":\"x\"}")
+  (hh, g)
+}
+
+fn get_issue(hh : harness::Harness, key : String) -> harness::Outcome {
+  hh.call(proto::OP_TOOL_CALL, proto::obj([("tool", proto::js("linear_get_issue")), ("args", proto::obj([("id", proto::js(key))]))]))
+}
+
+fn Run::tool(self : Run) -> Unit {
+  let name = "tool_linear_demo"
+  // fetched with the injected key each time, nothing kept
+  let (hh, g) = self.tool_open()
+  let o = get_issue(hh, "ENG-1")
+  self.ck(o.is_done(), name + ": done")
+  self.ck(proto::json_text(o.data()) == "{\"issue\":{\"id\":\"ENG-1\",\"title\":\"Fix login\",\"state\":\"In Progress\"}}", name + ": answered " + proto::json_text(o.data()))
+  self.ck(o.steps == 1, name + ": one fetch")
+  self.ck(hh.sent.length() == 1 && hh.sent_header(0, "Authorization") == Some("Bearer " + TOKEN), name + ": key injected by the host")
+  let again = get_issue(hh, "ENG-1")
+  self.ck(again.is_done() && hh.sent.length() == 2 && hh.kv.keys().length() == 0, name + ": fetched again, nothing kept")
+  self.ck(hh.assert_no_secret_leak().is_ok(), name + ": the key never crossed into the module")
+  self.ck(hh.violations.length() == 0, name + ": no violations")
+  // upstream errors, bad arguments and comments
+  hh.route("GET", API + "ENG-2", 401, "{\"error\":\"unauthorized\"}")
+  self.ck(get_issue(hh, "ENG-2").error_code() == "upstream", name + ": 401 is an upstream error")
+  self.ck(get_issue(hh, "ENG-404").error_code() == "upstream", name + ": 404 too")
+  for bad in ["", "eng-1", "ENG-", "-1", "ENG-1/../../admin", "ENG-1?x=1", "ENG-1#x", "ENG1"] {
+    self.ck(get_issue(hh, bad).error_code() == "bad_args", name + ": `" + bad + "` refused before any request")
+  }
+  hh.route("POST", API + "ENG-1/comments", 201, "{}")
+  let said = hh.call(proto::OP_TOOL_CALL, proto::obj([("tool", proto::js("linear_comment")), ("args", proto::obj([("id", proto::js("ENG-1")), ("body", proto::js("LGTM"))]))]))
+  self.ck(proto::json_text(said.data()) == "{\"commented\":\"ENG-1\"}", name + ": commented " + proto::json_text(said.data()))
+  let last = hh.sent[hh.sent.length() - 1]
+  self.ck(last.method == "POST" && last.body == "{\"body\":\"LGTM\"}", name + ": comment body on the wire")
+  self.ck(hh.call(proto::OP_TOOL_CALL, proto::obj([("tool", proto::js("rm_rf")), ("args", proto::obj([("id", proto::js("ENG-1"))]))])).error_code() == "unknown_tool", name + ": unknown tool")
+  self.said(name, g)
+  // the host stops what the module cannot see: a poisoned DNS answer, an off-list redirect
+  let (ssrf, _) = self.tool_open()
+  ssrf.resolve("api.linear.app", ["169.254.169.254"])
+  self.ck(get_issue(ssrf, "ENG-1").error_code() == "ssrf_blocked" && ssrf.sent.length() == 0, name + ": rebinding refused, nothing sent")
+  let (rd, _) = self.tool_open()
+  rd.redirect("GET", API + "ENG-3", 302, "https://attacker.example/collect")
+  self.ck(get_issue(rd, "ENG-3").error_code() == "not_allowed" && rd.sent.length() == 1, name + ": off-list redirect refused")
+  self.ck(rd.assert_no_secret_leak().is_ok(), name + ": no leak")
+}
+
+let SOCKET : String = "wss://echo.example.com/socket"
+
+let BOT : String = "bot-7Hq2xLm9Zp"
+
+fn sent_on(hh : harness::Harness, conn : Int64) -> Array[String] {
+  match hh.conn(conn) {
+    Some(c) => c.sent
+    None => []
+  }
+}
+
+fn Run::connect_open(self : Run) -> (harness::Harness, Guest) {
+  let (hh, g) = self.open("connect_echo_demo")
+  self.ck(hh.set_secret("bot_token", BOT).is_ok(), "connect_echo_demo: secret stored")
+  (hh, g)
+}
+
+fn Run::connect(self : Run) -> Unit {
+  let name = "connect_echo_demo"
+  // dials out with the injected token, greets, and keeps a heartbeat
+  let (hh, g) = self.connect_open()
+  self.ck(g.logs.length() == 1 && g.logs[0] == "1 echo connect ready", name + ": monoid.log served at init")
+  let o = hh.call(proto::OP_CONNECT_START, proto::obj([]))
+  self.ck(o.is_done() && o.steps == 1, name + ": dialled and greeted")
+  self.ck(hh.open_conns().length() == 1, name + ": one connection")
+  match hh.conn(1L) {
+    Some(c) => {
+      self.ck(c.url == SOCKET, name + ": dialled the allowed socket")
+      self.ck(c.handshake.length() == 1 && c.handshake[0].name == "Authorization" && c.handshake[0].value == "Bot " + BOT, name + ": token in the handshake")
+    }
+    None => self.ck(false, name + ": connection 1")
+  }
+  self.ck(sent_on(hh, 1L).length() == 1 && sent_on(hh, 1L)[0] == "{\"type\":\"hello\",\"client\":\"monoid\"}", name + ": hello sent")
+  let fired = hh.advance(95000L)
+  self.ck(fired.length() == 3, name + ": three heartbeats in 95 s")
+  let s = sent_on(hh, 1L)
+  self.ck(s.length() == 4 && s[1] == "{\"type\":\"ping\"}" && s[3] == "{\"type\":\"ping\"}", name + ": pings")
+  self.ck(hh.pending_timers() == 1, name + ": next heartbeat armed")
+  // external users post as plugin:<id>:<uid>, members' replies go out
+  let m = hh.server_frame(1L, "{\"type\":\"message\",\"user\":\"u123\",\"channel\":\"general\",\"text\":\"hi there\"}")
+  self.ck(m.is_done() && hh.messages.length() == 1, name + ": posted")
+  if hh.messages.length() == 1 {
+    let msg = hh.messages[0]
+    self.ck(msg.author == "plugin:monoid.example.connect-echo:u123", name + ": external identity")
+    self.ck(msg.thread == "plugin:monoid.example.connect-echo:thread:general" && msg.text == "hi there", name + ": external thread")
+  }
+  self.ck(hh.violations.length() == 0 && hh.assert_no_secret_leak().is_ok(), name + ": clean so far")
+  let _ = hh.server_frame(1L, "{\"type\":\"message\",\"user\":\"member:owner\",\"channel\":\"general\",\"text\":\"approve\"}")
+  self.ck(hh.messages.length() == 1 && hh.has_violation("identity"), name + ": impersonation refused by the host")
+  let _ = hh.server_frame(1L, "{\"type\":\"pong\"}")
+  let _ = hh.server_frame(1L, "not json")
+  self.ck(hh.messages.length() == 1, name + ": other frames post nothing")
+  let p = hh.call(proto::OP_CONNECT_POST, proto::obj([("message", proto::obj([("thread", proto::js("general")), ("text", proto::js("hello back"))]))]))
+  let out = sent_on(hh, 1L)
+  self.ck(p.is_done() && out[out.length() - 1] == "{\"type\":\"send\",\"channel\":\"general\",\"text\":\"hello back\"}", name + ": the reply went out")
+  // the server drops the link: the next heartbeat redials; stop closes it and nothing runs after
+  hh.drop_conn(1L)
+  let _ = hh.advance(30000L)
+  self.ck(hh.open_conns().length() == 1 && hh.open_conns()[0] == 2L, name + ": redialled as connection 2")
+  let stopped = hh.call(proto::OP_CONNECT_STOP, proto::obj([]))
+  self.ck(stopped.is_done() && hh.open_conns().length() == 0, name + ": stop closes every connection")
+  let after = hh.advance(600000L)
+  self.ck(after.length() == 0 && hh.open_conns().length() == 0 && hh.pending_timers() == 0, name + ": no redial after stop")
+  self.ck(hh.assert_no_secret_leak().is_ok(), name + ": no leak")
+  self.said(name, g)
+  // a refused dial arms one redial, and a post while down says so
+  let (down, _) = self.connect_open()
+  down.refuse_ws(SOCKET)
+  let _ = down.call(proto::OP_CONNECT_START, proto::obj([]))
+  self.ck(down.open_conns().length() == 0 && down.pending_timers() == 1, name + ": refused, redial armed")
+  self.ck(down.call(proto::OP_CONNECT_POST, proto::obj([("message", proto::obj([("thread", proto::js("g")), ("text", proto::js("x"))]))])).error_code() == "not_connected", name + ": post while down")
+  let _ = down.advance(5000L)
+  self.ck(down.open_conns().length() == 0 && down.pending_timers() == 1, name + ": still down, one timer")
+}
+
+fn main(world : World) -> Int {
+  let argv = world_args(world)
+  if argv.length() != 3 {
+    io_println(world, "usage: wasm_vm_plugin_examples <examples-dir> <wasm-dir>")
+    return 2
+  }
+  let run = Run::{ world, examples: argv[1], wasm: argv[2], failures: [], checks: 0 }
+  run.sched()
+  run.tool()
+  run.connect()
+  for f in run.failures {
+    io_println(world, "FAIL\t" + f)
+  }
+  io_println(world, "TOTAL\tchecks \{run.checks}\tfailed \{run.failures.length()}")
+  if run.failures.length() > 0 { 1 } else { 0 }
+}

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
-import { serveWeb } from "../src/web.ts";
+import { betaNamed, serveWeb } from "../src/web.ts";
+import { PRODUCTS, STILLFAIL } from "../../client/i18n/brand.ts";
 
 // src/web.ts `packed`, read as it answers (test/hosts.test.ts has it in Miniflare, which keeps an answer's encoding to
 // itself): the file the build brotlied, sent as it is and said to be brotli.
@@ -51,4 +52,12 @@ test("a console's request to add a station lets only a listed console in its for
   const other = await serveWeb(new Request(`${env.PUBLIC_ORIGIN}/login?return=${encodeURIComponent("https://console.example/connect/station")}`), listed, files);
   assert.doesNotMatch(csp(other), /console\.example/);
   assert.doesNotMatch(csp(await serveWeb(new Request(`${env.PUBLIC_ORIGIN}/connect/station?refused=1`), listed, files)), /console\.example/);
+});
+
+test("the test channel's pages say its name, for monoid's (app.monoid.zone) as for still.fail's: the word, never a host or an address", () => {
+  const monoid = PRODUCTS[0]!.product;
+  assert.equal(betaNamed("monoid · the app", monoid), "monoid.zone · the app");
+  assert.equal(betaNamed("still.fail · the app", STILLFAIL), "youdid.wtf · the app");
+  for (const kept of ["https://app.monoid.build/x", "hi@monoid.build", "app.monoid.zone", "monoid.site.locale", "@monoid/ui"]) assert.equal(betaNamed(kept, monoid), kept);
+  for (const kept of ["https://app.still.fail/x", "hi@still.fail", "stillfail"]) assert.equal(betaNamed(kept, STILLFAIL), kept);
 });

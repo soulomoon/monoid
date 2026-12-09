@@ -1,0 +1,354 @@
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "station_sys"
+
+// Wave 6 Part 1 real-disk parity test for station/test/mb-packed.test.ts:
+// - zstd.segments + seek_table + frames_in boundary cuts (empty, 1-byte, exact segment, +1 byte, multi-segment)
+// - zstd.check corrupt/truncated refusal (last byte cut, trailing bytes, non-zstd)
+// - tar.pack / tar.unpack / tar.file with long & non-ASCII names, symlinks, hardlinks, read-only dirs
+// - crafted PAX 'x' + ustar prefix tar archive unpacked & single-file extracted
+// - crafted GNU tar path-traversal security fixtures ('../escaped', symlink escape, hardlink escape, char device '3')
+
+fn w6_tar_put_str(buf : Bytes, off : Int, max_len : Int, s : String) -> Unit {
+  let bs = s.to_bytes()
+  let n = if bs.length() < max_len { bs.length() } else { max_len }
+  for i in 0..<n { buf[off + i] = bs[i] }
+}
+
+fn w6_tar_put_octal(buf : Bytes, off : Int, width : Int, num : Int) -> Unit {
+  let mut v = num
+  let digits = width - 1
+  for i in 0..<digits {
+    let idx = off + digits - 1 - i
+    buf[idx] = (48 + (v & 7)) as Byte
+    v = v >> 3
+  }
+  buf[off + digits] = 0 as Byte
+}
+
+fn w6_tar_header(name : String, typeflag : Byte, size : Int, mode : Int, linkname : String, ustar_prefix : String) -> Bytes {
+  let hdr = Bytes::new(512)
+  w6_tar_put_str(hdr, 0, 100, name)
+  w6_tar_put_octal(hdr, 100, 8, mode)
+  w6_tar_put_octal(hdr, 108, 8, 0)
+  w6_tar_put_octal(hdr, 116, 8, 0)
+  w6_tar_put_octal(hdr, 124, 12, size)
+  w6_tar_put_octal(hdr, 136, 12, 1600000000)
+  for i in 148..<156 { hdr[i] = 32 as Byte } // spaces for checksum
+  hdr[156] = typeflag
+  if linkname != "" { w6_tar_put_str(hdr, 157, 100, linkname) }
+  if ustar_prefix != "" {
+    w6_tar_put_str(hdr, 257, 6, "ustar")
+    hdr[262] = 0 as Byte
+    hdr[263] = 48 as Byte
+    hdr[264] = 48 as Byte
+    w6_tar_put_str(hdr, 345, 155, ustar_prefix)
+  } else {
+    w6_tar_put_str(hdr, 257, 8, "ustar  ")
+  }
+  let mut sum = 0
+  for i in 0..<512 { sum += hdr[i].to_int() & 255 }
+  w6_tar_put_octal(hdr, 148, 7, sum)
+  hdr[155] = 32 as Byte
+  hdr
+}
+
+fn w6_tar_concat(chunks : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for c in chunks { total += c.length() }
+  let out = Bytes::new(total + 1024) // two 512-byte EOF zero blocks
+  let mut pos = 0
+  for c in chunks {
+    for i in 0..<c.length() { out[pos + i] = c[i] }
+    pos += c.length()
+  }
+  out
+}
+
+fn w6_tar_pad(body : Bytes) -> Bytes {
+  let rem = body.length() % 512
+  if rem == 0 { return Bytes::new(0) }
+  Bytes::new(512 - rem)
+}
+
+fn w6_tar_entry(chunks : Array[Bytes], name : String, typeflag : Byte, body : Bytes, mode : Int, linkname : String, ustar_prefix : String) -> Unit {
+  chunks.push(w6_tar_header(name, typeflag, body.length(), mode, linkname, ustar_prefix))
+  if body.length() > 0 {
+    chunks.push(body)
+    let pad = w6_tar_pad(body)
+    if pad.length() > 0 { chunks.push(pad) }
+  }
+}
+
+fn w6_pax_record(key : String, v_str : String) -> String {
+  let body = " " + key + "=" + v_str + "\n"
+  let blen = body.to_bytes().length()
+  let mut n = blen
+  while n.to_string().length() + blen != n {
+    n = n.to_string().length() + blen
+  }
+  n.to_string() + body
+}
+
+fn w6_compress_tar_to_zst(client : builders_core::ShellClient, raw_tar : Bytes, raw_path : String, zst_path : String) -> Unit {
+  w4_up_write_bytes(raw_path, raw_tar)
+  let res = client.shell_call_wait(
+    "zstd.segments",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(raw_path)),
+      ("out", base_codec::json_str(zst_path)),
+      ("unzstd", base_codec::json_bool(false)),
+      ("segment", base_codec::json_int(16777216)),
+    ]),
+    None,
+  )
+  debug_assert(res.is_ok(), "zstd.segments tar compression succeeded")
+}
+
+test "w6-packed: segment boundaries, PAX/ustar, corrupt refusal, and GNU tar path-traversal security fixtures" {
+  let root = mb2_up_dir("w6-packed")
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+
+  // 1. Transcript segment cut boundaries + exact frame count/sizes/offsets + zstd.check (mb-packed.test.ts:162-192)
+  let seg_cases : Array[(String, String, Array[Int64])] = [
+    ("empty", "", [0L]),
+    ("one-byte", "x", [1L]),
+    ("exact-seg-nl", w4_up_repeat("z", 65535) + "\n", [65536L]),
+    ("exact-seg-no-nl", w4_up_repeat("a", 65536), [65536L]),
+    ("nl-before-seg", w4_up_repeat("n", 65525) + "\n" + w4_up_repeat("t", 11), [65526L, 11L]),
+    ("seg-plus-one", w4_up_repeat("b", 65536) + "\n", [65536L, 1L]),
+    ("multi-seg", w4_up_repeat(w4_up_repeat("c", 1023) + "\n", 140), [65536L, 65536L, 12288L]),
+  ]
+  for sc in seg_cases {
+    let p = root + "/seg-" + sc.0 + ".jsonl"
+    let out = p + ".zst"
+    mb2_up_write(p, sc.1)
+    let made = match client.shell_call_wait(
+      "zstd.segments",
+      base_codec::json_obj([
+        ("path", base_codec::json_str(p)),
+        ("out", base_codec::json_str(out)),
+        ("unzstd", base_codec::json_bool(false)),
+        ("segment", base_codec::json_int(65536)),
+      ]),
+      None,
+    ) {
+      Ok((Some(j), _)) => j
+      _ => panic("zstd.segments failed for " + sc.0)
+    }
+    let frames_j = match base_codec::json_get(made, "frames") { Some(Arr(a)) => a; _ => panic("no frames") }
+    let pairs : Array[(Int64, Int64)] = []
+    let mut sum_packed = 0L
+    let mut sum_raw = 0L
+    for f in frames_j {
+      match f {
+        Arr(pair) => {
+          let pk = match pair[0] { Num(d, _) => d.to_int64(); _ => 0L }
+          let rw = match pair[1] { Num(d, _) => d.to_int64(); _ => 0L }
+          debug_assert(pk > 0L, "compressed frame size > 0 for " + sc.0)
+          pairs.push((pk, rw))
+          sum_packed += pk
+          sum_raw += rw
+        }
+        _ => ()
+      }
+    }
+    let want_sizes = sc.2
+    debug_assert(pairs.length() == want_sizes.length(), "frame count exact for " + sc.0)
+    for i in 0..<want_sizes.length() {
+      debug_assert(pairs[i].1 == want_sizes[i], "frame " + i.to_string() + " raw size exact for " + sc.0)
+      if i + 1 < want_sizes.length() {
+        debug_assert(pairs[i].1 > 0L && pairs[i].1 <= 65536L, "non-final frame bounded by segment for " + sc.0)
+      }
+    }
+    debug_assert(sum_raw == sc.1.to_bytes().length().to_int64(), "sum of frame raw sizes == input length for " + sc.0)
+    let raw_zst = match client.read_bytes(out) { Ok(Some(b)) => b; _ => panic("read zst") }
+    debug_assert(sum_packed == raw_zst.length().to_int64(), "sum of frame packed sizes == zst file size for " + sc.0)
+    let n_f = pairs.length()
+    let tbl_len = 8 + n_f * 8 + 9
+    let tbl = Bytes::new(tbl_len)
+    w4_put_u32_le(tbl, 0, 0x184D2A5EL)
+    w4_put_u32_le(tbl, 4, (n_f * 8 + 9).to_int64())
+    for i in 0..<n_f {
+      w4_put_u32_le(tbl, 8 + i * 8, pairs[i].0)
+      w4_put_u32_le(tbl, 8 + i * 8 + 4, pairs[i].1)
+    }
+    let foot = 8 + n_f * 8
+    w4_put_u32_le(tbl, foot, n_f.to_int64())
+    tbl[foot + 4] = 0 as Byte
+    w4_put_u32_le(tbl, foot + 5, 0x8F92EAB1L)
+    let whole = Bytes::new(raw_zst.length() + tbl.length())
+    for i in 0..<raw_zst.length() { whole[i] = raw_zst[i] }
+    for i in 0..<tbl.length() { whole[raw_zst.length() + i] = tbl[i] }
+    w4_up_write_bytes(out, whole)
+    let chk = client.shell_call_wait("zstd.check", base_codec::json_obj([("path", base_codec::json_str(out))]), None)
+    debug_assert(chk.is_ok(), "zstd.check ok for " + sc.0)
+  }
+
+  // 2. Crafted PAX 'x' extended header (ustar octal size=0, real size=3 ONLY in PAX) + ustar prefix tar archive
+  let pax_name = "uploads/" + w4_up_repeat("由pax命名的", 12) + ".txt"
+  let pax_body = (w6_pax_record("path", pax_name) + w6_pax_record("size", "3")).to_bytes()
+  let pax_chunks : Array[Bytes] = []
+  w6_tar_entry(pax_chunks, "pax", 120 as Byte, pax_body, 420, "", "") // 'x' = 120
+  // Header octal size intentionally 0 so ignoring PAX size yields empty file and fails assertion!
+  pax_chunks.push(w6_tar_header("cut-short-by-pax", 48 as Byte, 0, 420, "", ""))
+  pax_chunks.push("ccc".to_bytes())
+  pax_chunks.push(w6_tar_pad("ccc".to_bytes()))
+  w6_tar_entry(pax_chunks, "b.txt", 48 as Byte, "bbb".to_bytes(), 420, "", "uploads/nested")
+  w6_tar_entry(pax_chunks, "src/main.rs", 48 as Byte, "fn main".to_bytes(), 420, "", "")
+  let pax_zst = root + "/pax.tar.zst"
+  w6_compress_tar_to_zst(client, w6_tar_concat(pax_chunks), root + "/pax.tar", pax_zst)
+
+  let pax_dst = root + "/pax-out"
+  debug_assert(station_sys::mkdir_p(pax_dst), "mkdir pax-out")
+  debug_assert(
+    client.shell_call_wait(
+      "tar.unpack",
+      base_codec::json_obj([("path", base_codec::json_str(pax_zst)), ("dest", base_codec::json_str(pax_dst))]),
+      None,
+    ).is_ok(),
+    "tar.unpack PAX+ustar succeeded",
+  )
+  let got_pax = match client.read_bytes(pax_dst + "/" + pax_name) { Ok(Some(b)) => b.to_string(); _ => panic("missing pax file") }
+  debug_assert(got_pax == "ccc", "PAX extended name/size restored")
+  let got_ustar = match client.read_bytes(pax_dst + "/uploads/nested/b.txt") { Ok(Some(b)) => b.to_string(); _ => panic("missing ustar file") }
+  debug_assert(got_ustar == "bbb", "ustar prefix file restored")
+
+  // tar.file single-file extraction on ustar prefix & missing file
+  let one_ustar = root + "/one-ustar.txt"
+  debug_assert(
+    client.shell_call_wait(
+      "tar.file",
+      base_codec::json_obj([
+        ("path", base_codec::json_str(pax_zst)),
+        ("wanted", base_codec::json_arr([base_codec::json_str("uploads"), base_codec::json_str("nested"), base_codec::json_str("b.txt")])),
+        ("out", base_codec::json_str(one_ustar)),
+      ]),
+      None,
+    ).is_ok(),
+    "tar.file ustar succeeded",
+  )
+  let got_one = match client.read_bytes(one_ustar) { Ok(Some(b)) => b.to_string(); _ => panic("missing one-ustar") }
+  debug_assert(got_one == "bbb", "tar.file ustar exact bytes")
+
+  // 3. Corrupt / truncated / trailing-bytes / non-zstd archive refusal
+  let good_tar_zst = match client.read_bytes(pax_zst) { Ok(Some(b)) => b; _ => panic("read pax_zst") }
+  let half = Bytes::new(good_tar_zst.length() / 2)
+  for i in 0..<half.length() { half[i] = good_tar_zst[i] }
+  let cut1 = Bytes::new(good_tar_zst.length() - 1)
+  for i in 0..<cut1.length() { cut1[i] = good_tar_zst[i] }
+  let trailing = Bytes::new(good_tar_zst.length() + 2)
+  for i in 0..<good_tar_zst.length() { trailing[i] = good_tar_zst[i] }
+  trailing[good_tar_zst.length()] = 120 as Byte; trailing[good_tar_zst.length() + 1] = 120 as Byte
+  let bad_cases : Array[(String, Bytes)] = [
+    ("cut1", cut1),
+    ("half", half),
+    ("trailing", trailing),
+    ("not-zstd", "broken archive".to_bytes()),
+  ]
+  for bc in bad_cases {
+    let bp = root + "/bad-" + bc.0 + ".tar.zst"
+    let bd = root + "/bad-dst-" + bc.0
+    w4_up_write_bytes(bp, bc.1)
+    let orig_hash = w6_sha256(bc.1)
+    debug_assert(station_sys::mkdir_p(bd), "mkdir bad dst")
+    mb2_up_write(bd + "/kept.txt", "kept")
+    let r = client.shell_call_wait(
+      "tar.unpack",
+      base_codec::json_obj([("path", base_codec::json_str(bp)), ("dest", base_codec::json_str(bd))]),
+      None,
+    )
+    debug_assert(r.is_err(), "tar.unpack must reject corrupt archive: " + bc.0)
+    // Verify original archive bytes unchanged and destination kept.txt preserved (mb-packed.test.ts:518-519)
+    let after_b = match client.read_bytes(bp) { Ok(Some(b)) => b; _ => panic("corrupt archive disappeared: " + bc.0) }
+    debug_assert(after_b.length() == bc.1.length() && w6_sha256(after_b) == orig_hash, "archive bytes unchanged: " + bc.0)
+    let kept_b = match client.read_bytes(bd + "/kept.txt") { Ok(Some(b)) => b.to_string(); _ => panic("kept.txt lost: " + bc.0) }
+    debug_assert(kept_b == "kept", "destination kept.txt preserved: " + bc.0)
+  }
+
+  // 4. Crafted GNU tar path-traversal security fixtures (mb-packed.test.ts:527-559)
+  if station_sys::os_name() != "win32" {
+    let sec_base = root + "/sec"
+    debug_assert(station_sys::mkdir_p(sec_base), "mkdir sec_base")
+
+    // 4a. '..' entry skipped, sibling 'ok' unpacked, nothing written to sec_base/escaped
+    let c_dotdot : Array[Bytes] = []
+    w6_tar_entry(c_dotdot, "../escaped", 48 as Byte, "no".to_bytes(), 420, "", "")
+    w6_tar_entry(c_dotdot, "ok", 48 as Byte, "yes".to_bytes(), 420, "", "")
+    let z_dotdot = root + "/sec-dotdot.tar.zst"
+    w6_compress_tar_to_zst(client, w6_tar_concat(c_dotdot), root + "/sec-dotdot.tar", z_dotdot)
+    let d_dotdot = sec_base + "/d-dotdot"
+    debug_assert(station_sys::mkdir_p(d_dotdot), "mkdir d_dotdot")
+    let r_dotdot = client.shell_call_wait(
+      "tar.unpack",
+      base_codec::json_obj([("path", base_codec::json_str(z_dotdot)), ("dest", base_codec::json_str(d_dotdot))]),
+      None,
+    )
+    debug_assert(r_dotdot.is_ok(), ".. skipped cleanly while unpacking ok")
+    debug_assert(lstat_fields(sec_base + "/escaped").is_none(), ".. did NOT escape dest")
+    let ok_b = match client.read_bytes(d_dotdot + "/ok") { Ok(Some(b)) => b.to_string(); _ => panic("missing ok") }
+    debug_assert(ok_b == "yes", "ok unpacked cleanly")
+
+    // 4b. Symlink escape: 'out' -> sec_base, then 'out/escaped' -> MUST fail, preserve kept.txt & archive, write nothing outside
+    let c_sym : Array[Bytes] = []
+    w6_tar_entry(c_sym, "out", 50 as Byte, Bytes::new(0), 493, sec_base, "") // '2' = 50 (symlink)
+    w6_tar_entry(c_sym, "out/escaped", 48 as Byte, "no".to_bytes(), 420, "", "")
+    let z_sym = root + "/sec-sym.tar.zst"
+    w6_compress_tar_to_zst(client, w6_tar_concat(c_sym), root + "/sec-sym.tar", z_sym)
+    let d_sym = sec_base + "/d-sym"
+    debug_assert(station_sys::mkdir_p(d_sym), "mkdir d_sym")
+    mb2_up_write(d_sym + "/kept.txt", "kept")
+    let r_sym = client.shell_call_wait(
+      "tar.unpack",
+      base_codec::json_obj([("path", base_codec::json_str(z_sym)), ("dest", base_codec::json_str(d_sym))]),
+      None,
+    )
+    debug_assert(r_sym.is_err(), "symlink escape MUST be rejected")
+    debug_assert(lstat_fields(sec_base + "/escaped").is_none(), "symlink escape wrote nothing outside dest")
+    debug_assert(lstat_fields(z_sym).is_some(), "symlink archive preserved")
+    let ks_sym = match client.read_bytes(d_sym + "/kept.txt") { Ok(Some(b)) => b.to_string(); _ => "" }
+    debug_assert(ks_sym == "kept", "symlink dest kept.txt preserved")
+
+    // 4c. Hardlink escape: 'h' -> '../escaped' -> MUST fail
+    let c_hl : Array[Bytes] = []
+    w6_tar_entry(c_hl, "h", 49 as Byte, Bytes::new(0), 420, "../escaped", "") // '1' = 49 (hardlink)
+    let z_hl = root + "/sec-hl.tar.zst"
+    w6_compress_tar_to_zst(client, w6_tar_concat(c_hl), root + "/sec-hl.tar", z_hl)
+    let d_hl = sec_base + "/d-hl"
+    debug_assert(station_sys::mkdir_p(d_hl), "mkdir d_hl")
+    mb2_up_write(d_hl + "/kept.txt", "kept")
+    let r_hl = client.shell_call_wait(
+      "tar.unpack",
+      base_codec::json_obj([("path", base_codec::json_str(z_hl)), ("dest", base_codec::json_str(d_hl))]),
+      None,
+    )
+    debug_assert(r_hl.is_err(), "hardlink escape MUST be rejected")
+    debug_assert(lstat_fields(sec_base + "/escaped").is_none(), "hardlink escape wrote nothing outside dest")
+    debug_assert(lstat_fields(z_hl).is_some(), "hardlink archive preserved")
+    let ks_hl = match client.read_bytes(d_hl + "/kept.txt") { Ok(Some(b)) => b.to_string(); _ => "" }
+    debug_assert(ks_hl == "kept", "hardlink dest kept.txt preserved")
+
+    // 4d. Device file: 'tty' type '3' -> MUST fail
+    let c_dev : Array[Bytes] = []
+    w6_tar_entry(c_dev, "tty", 51 as Byte, Bytes::new(0), 420, "", "") // '3' = 51 (char device)
+    let z_dev = root + "/sec-dev.tar.zst"
+    w6_compress_tar_to_zst(client, w6_tar_concat(c_dev), root + "/sec-dev.tar", z_dev)
+    let d_dev = sec_base + "/d-dev"
+    debug_assert(station_sys::mkdir_p(d_dev), "mkdir d_dev")
+    mb2_up_write(d_dev + "/kept.txt", "kept")
+    let r_dev = client.shell_call_wait(
+      "tar.unpack",
+      base_codec::json_obj([("path", base_codec::json_str(z_dev)), ("dest", base_codec::json_str(d_dev))]),
+      None,
+    )
+    debug_assert(r_dev.is_err(), "device file tar entry MUST be rejected")
+    debug_assert(lstat_fields(z_dev).is_some(), "device archive preserved")
+    let ks_dev = match client.read_bytes(d_dev + "/kept.txt") { Ok(Some(b)) => b.to_string(); _ => "" }
+    debug_assert(ks_dev == "kept", "device dest kept.txt preserved")
+  }
+
+  host_native::release_shell()
+  mb2_up_rm_rf(root)
+}

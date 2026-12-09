@@ -1,0 +1,348 @@
+// Startup connect ownership fence E2E (`MoveHandle::fence` + `MoveHandle::exchange_directory`):
+// Verifies that:
+//   A) A station with local connects keeps foreground priority during startup fence even when peer
+//      background slots return `PEER_TRANSPORT_BUSY`, merges the peer's winning takeover claim, and
+//      yields its local connect BEFORE `ConnectsFenced` starts connects.
+//   B) When a periodic background `exchange_directory` is ALREADY in-flight and fails with
+//      `PEER_TRANSPORT_BUSY` while `MoveHandle::fence` coalesces onto `exchanging`, `fence` does NOT
+//      inherit background busy: it immediately retries in the foreground, merges the winning claim,
+//      yields the local connect, clears retry backoff, and marks the peer told whole.
+//   C) A station with NO local connects and NO held claims runs startup fence strictly in background
+//      slots so foreground login/move RPCs stay clear.
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn cf_init_db(dir : String) -> Result[Unit, String] {
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => return Err(e.message) }
+  match station_store::init_schema(db, 1) {
+    Ok(_) => { db.close(); Ok(()) }
+    Err(e) => { db.close(); Err(e.message) }
+  }
+}
+
+fn cf_connect_entry_json() -> String {
+  "{\"id\":\"f1\",\"kind\":\"feishu\",\"workspace\":\"w1\",\"name\":\"Ops\",\"mode\":\"ws\",\"appId\":\"cli_1\",\"appSecret\":\"sec_1\"}"
+}
+
+fn cf_winning_reply_json() -> base_codec::Json {
+  let entry = match base_codec::json_parse(cf_connect_entry_json()) { Ok(j) => j; Err(e) => panic(e) }
+  let winning_claim = host_upkeep::moved_claim(entry, "f1", "st_a", "w1", "st_b", 2L)
+  base_codec::json_obj([
+    ("claims", base_codec::json_arr([winning_claim])),
+    ("nextCursor", base_codec::json_null()),
+  ])
+}
+
+fn cf_rosters_reply_json() -> base_codec::Json {
+  base_codec::json_obj([
+    ("station", base_codec::json_str("st_a")),
+    ("home", base_codec::json_str("w1")),
+  ])
+}
+
+fn cf_roster_reply_json() -> base_codec::Json {
+  base_codec::json_obj([
+    ("current", base_codec::json_bool(true)),
+    ("stations", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("st_a")), ("mode", base_codec::json_str("full"))]),
+      base_codec::json_obj([("id", base_codec::json_str("st_b")), ("mode", base_codec::json_str("full"))]),
+    ])),
+  ])
+}
+
+fn test_connect_fence_foreground_and_coalesce_e2e(w : World, base : String) -> Result[Unit, String] {
+  // Case A: Local connect present while peer background slots return PEER_TRANSPORT_BUSY.
+  let dir_a = base + "/cf-fg-yield"
+  if !fs_mkdir_p(w, dir_a) { return Err("mkdir dir_a") }
+  cf_init_db(dir_a)?
+  if !station_sys::write_file_atomic(dir_a + "/config.json", ("{\"language\":\"en\",\"connects\":[" + cf_connect_entry_json() + "]}").to_bytes()) {
+    return Err("write config A")
+  }
+  if !host_upkeep::has_connects(w, dir_a) { return Err("Case A: expected local connect before fence") }
+  let box_a = match w7b_req_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let plane_a = host_mesh::PlaneInbox::new()
+  let fg_asks_a = AtomicInt::new(0)
+  let bg_asks_a = AtomicInt::new(0)
+  let mh_a = host_sessions::MoveHandle::new_inert(dir_a)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let rosters_reply = cf_rosters_reply_json()
+      let roster_reply = cf_roster_reply_json()
+      let winning_reply = cf_winning_reply_json()
+      while true {
+        match plane_a.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Rosters(rep)) => {
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(rosters_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::Roster(_, rep)) => {
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(roster_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::AskBackground(_, _, body, _, _, rep)) => {
+            if body.contains("\"connect.directory\"") { let _ = bg_asks_a.fetch_add(1) }
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Err(host_mesh::PEER_TRANSPORT_BUSY), unreached: true, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::Ask(_, _, body, _, _, rep)) => {
+            if body.contains("\"connect.directory\"") {
+              let _ = fg_asks_a.fetch_add(1)
+              let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(winning_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+            } else {
+              let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+            }
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    mh_a.fence(w, s, dir_a, plane_a, box_a)
+    plane_a.input.close()
+  })
+  let got_box_a = box_a.receive()
+  if fg_asks_a.load() != 1 || bg_asks_a.load() != 0 {
+    return Err("Case A: expected 1 foreground Ask and 0 background Ask, got fg=" + fg_asks_a.load().to_string() + " bg=" + bg_asks_a.load().to_string())
+  }
+  if host_upkeep::has_connects(w, dir_a) || !(host_upkeep::connect_entry(w, dir_a, "f1") is None) {
+    return Err("Case A: old holder did not yield f1 before connects start")
+  }
+  if !(got_box_a is Some(host_sessions::Request::ConnectsChanged)) {
+    return Err("Case A: expected ConnectsChanged signal on yield")
+  }
+
+  // Case B1 (budget remaining, deterministic controllable clock):
+  // Periodic background exchange is ALREADY in-flight and returns PEER_TRANSPORT_BUSY while
+  // MoveHandle::fence_with_clock coalesces onto exchanging. With the logical clock frozen (so
+  // real-time scheduling pauses cannot exhaust the 2.5s FENCE_MS budget), fence MUST NOT inherit
+  // background busy: it retries on foreground Ask, yields f1, and clears retry state.
+  let dir_b = base + "/cf-coalesce-yield"
+  if !fs_mkdir_p(w, dir_b) { return Err("mkdir dir_b") }
+  cf_init_db(dir_b)?
+  if !station_sys::write_file_atomic(dir_b + "/config.json", ("{\"language\":\"en\",\"connects\":[" + cf_connect_entry_json() + "]}").to_bytes()) {
+    return Err("write config B")
+  }
+  let box_b = match w7b_req_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let plane_b = host_mesh::PlaneInbox::new()
+  let fg_asks_b = AtomicInt::new(0)
+  let bg_asks_b = AtomicInt::new(0)
+  let bg_started : Channel[Bool] = Channel::new(1)
+  let waiter_joined : Channel[Bool] = Channel::new(1)
+  let bg_release : Channel[Bool] = Channel::new(1)
+  let bg_done : Channel[Bool] = Channel::new(1)
+  let fence_done : Channel[Bool] = Channel::new(1)
+  let mh_b = host_sessions::MoveHandle::new_inert(dir_b)
+  let clock_b = AtomicInt::new(1000)
+  let mut coalesced = false
+  let mut bg_ok = true
+  let mut fence_ok = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let rosters_reply = cf_rosters_reply_json()
+      let roster_reply = cf_roster_reply_json()
+      let winning_reply = cf_winning_reply_json()
+      while true {
+        match plane_b.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Rosters(rep)) => {
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(rosters_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::Roster(_, rep)) => {
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(roster_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::AskBackground(_, _, body, _, _, rep)) => {
+            if body.contains("\"connect.directory\"") {
+              let _ = bg_asks_b.fetch_add(1)
+              // Hold the background reply on its own fiber so the responder keeps answering
+              // `Rosters` / `Roster` / foreground `Ask` while the background exchange is in-flight!
+              spawn(s, fn() -> Unit {
+                let _ = bg_started.send(true)
+                let _ = bg_release.recv()
+                let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Err(host_mesh::PEER_TRANSPORT_BUSY), unreached: true, stopped: false, stopping: false, no_bytes: false })
+              })
+            } else {
+              let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Err(host_mesh::PEER_TRANSPORT_BUSY), unreached: true, stopped: false, stopping: false, no_bytes: false })
+            }
+          }
+          Some(host_mesh::PlaneMessage::Ask(_, _, body, _, _, rep)) => {
+            if body.contains("\"connect.directory\"") {
+              let _ = fg_asks_b.fetch_add(1)
+              let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(winning_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+            } else {
+              let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+            }
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let ok = mh_b.exchange_directory_with_clock(w, dir_b, plane_b, box_b, "st_b", 15000L, on_waiter=Some(waiter_joined), fake_clock=Some(clock_b))
+      let _ = bg_done.send(ok)
+    })
+    if bg_started.recv_timeout(15000L) == Ok(Some(true)) {
+      spawn(s, fn() -> Unit {
+        mh_b.fence_with_clock(w, s, dir_b, plane_b, box_b, fake_clock=Some(clock_b), coalesce_wait_ms=15000L, join_ms=15000L)
+        let _ = fence_done.send(true)
+      })
+      // Event-driven: release the background busy reply only once fence has registered as a waiter.
+      coalesced = waiter_joined.recv_timeout(15000L) == Ok(Some(true))
+      let _ = bg_release.send(true)
+      bg_ok = match bg_done.recv_timeout(15000L) { Ok(Some(v)) => v; _ => true }
+      fence_ok = fence_done.recv_timeout(15000L) == Ok(Some(true))
+    } else {
+      let _ = bg_release.send(true)
+    }
+    plane_b.input.close()
+  })
+  if !coalesced { return Err("Case B1: fence did not coalesce onto in-flight background exchange") }
+  if bg_ok { return Err("Case B1: expected background exchange to fail with busy") }
+  if !fence_ok { return Err("Case B1: fence did not finish") }
+  if bg_asks_b.load() != 1 || fg_asks_b.load() != 1 {
+    return Err("Case B1: expected bg=1 fg=1, got bg=" + bg_asks_b.load().to_string() + " fg=" + fg_asks_b.load().to_string())
+  }
+  if host_upkeep::has_connects(w, dir_b) || !(host_upkeep::connect_entry(w, dir_b, "f1") is None) {
+    return Err("Case B1: old holder did not yield f1 after coalescing onto background busy")
+  }
+  if !(mh_b.retry_state("st_b") is Null) {
+    return Err("Case B1: foreground retry did not clear retry state after coalesced background busy")
+  }
+
+  // Case B2 (budget exhausted on controllable clock):
+  // When logical clock advances past the 2.5s FENCE_MS budget before the coalesced background exchange
+  // finishes with PEER_TRANSPORT_BUSY, fence MUST exit cleanly without issuing a late foreground Ask.
+  let dir_b2 = base + "/cf-coalesce-expired"
+  if !fs_mkdir_p(w, dir_b2) { return Err("mkdir dir_b2") }
+  cf_init_db(dir_b2)?
+  if !station_sys::write_file_atomic(dir_b2 + "/config.json", ("{\"language\":\"en\",\"connects\":[" + cf_connect_entry_json() + "]}").to_bytes()) {
+    return Err("write config B2")
+  }
+  let box_b2 = match w7b_req_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let plane_b2 = host_mesh::PlaneInbox::new()
+  let fg_asks_b2 = AtomicInt::new(0)
+  let bg_asks_b2 = AtomicInt::new(0)
+  let bg_started_b2 : Channel[Bool] = Channel::new(1)
+  let waiter_joined_b2 : Channel[Bool] = Channel::new(1)
+  let bg_release_b2 : Channel[Bool] = Channel::new(1)
+  let bg_done_b2 : Channel[Bool] = Channel::new(1)
+  let fence_done_b2 : Channel[Bool] = Channel::new(1)
+  let mh_b2 = host_sessions::MoveHandle::new_inert(dir_b2)
+  let clock_b2 = AtomicInt::new(1000)
+  let mut coalesced_b2 = false
+  let mut bg_ok_b2 = true
+  let mut fence_ok_b2 = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let rosters_reply = cf_rosters_reply_json()
+      let roster_reply = cf_roster_reply_json()
+      let winning_reply = cf_winning_reply_json()
+      while true {
+        match plane_b2.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Rosters(rep)) => {
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(rosters_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::Roster(_, rep)) => {
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(roster_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::AskBackground(_, _, body, _, _, rep)) => {
+            if body.contains("\"connect.directory\"") {
+              let _ = bg_asks_b2.fetch_add(1)
+              spawn(s, fn() -> Unit {
+                let _ = bg_started_b2.send(true)
+                let _ = bg_release_b2.recv()
+                let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Err(host_mesh::PEER_TRANSPORT_BUSY), unreached: true, stopped: false, stopping: false, no_bytes: false })
+              })
+            } else {
+              let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Err(host_mesh::PEER_TRANSPORT_BUSY), unreached: true, stopped: false, stopping: false, no_bytes: false })
+            }
+          }
+          Some(host_mesh::PlaneMessage::Ask(_, _, body, _, _, rep)) => {
+            if body.contains("\"connect.directory\"") {
+              let _ = fg_asks_b2.fetch_add(1)
+              let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(winning_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+            } else {
+              let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+            }
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let ok = mh_b2.exchange_directory_with_clock(w, dir_b2, plane_b2, box_b2, "st_b", 15000L, on_waiter=Some(waiter_joined_b2), fake_clock=Some(clock_b2))
+      let _ = bg_done_b2.send(ok)
+    })
+    if bg_started_b2.recv_timeout(15000L) == Ok(Some(true)) {
+      spawn(s, fn() -> Unit {
+        mh_b2.fence_with_clock(w, s, dir_b2, plane_b2, box_b2, fake_clock=Some(clock_b2), coalesce_wait_ms=15000L, join_ms=15000L)
+        let _ = fence_done_b2.send(true)
+      })
+      coalesced_b2 = waiter_joined_b2.recv_timeout(15000L) == Ok(Some(true))
+      // Advance logical clock past FENCE_MS (2500ms) BEFORE releasing busy reply so budget is exhausted.
+      clock_b2.store(4000)
+      let _ = bg_release_b2.send(true)
+      bg_ok_b2 = match bg_done_b2.recv_timeout(15000L) { Ok(Some(v)) => v; _ => true }
+      fence_ok_b2 = fence_done_b2.recv_timeout(15000L) == Ok(Some(true))
+    } else {
+      let _ = bg_release_b2.send(true)
+    }
+    plane_b2.input.close()
+  })
+  if !coalesced_b2 { return Err("Case B2: fence did not coalesce onto in-flight background exchange") }
+  if bg_ok_b2 { return Err("Case B2: expected background exchange to fail with busy") }
+  if !fence_ok_b2 { return Err("Case B2: fence did not exit on expired budget") }
+  if bg_asks_b2.load() != 1 || fg_asks_b2.load() != 0 {
+    return Err("Case B2: expected bg=1 fg=0 after budget exhaustion, got bg=" + bg_asks_b2.load().to_string() + " fg=" + fg_asks_b2.load().to_string())
+  }
+
+  // Case C: Station with NO local connects and NO held claims keeps startup fence strictly in background slots.
+  let dir_c = base + "/cf-bg-no-connects"
+  if !fs_mkdir_p(w, dir_c) { return Err("mkdir dir_c") }
+  cf_init_db(dir_c)?
+  if !station_sys::write_file_atomic(dir_c + "/config.json", "{\"language\":\"en\",\"connects\":[]}".to_bytes()) {
+    return Err("write config C")
+  }
+  let box_c = match w7b_req_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let plane_c = host_mesh::PlaneInbox::new()
+  let fg_asks_c = AtomicInt::new(0)
+  let bg_asks_c = AtomicInt::new(0)
+  let mh_c = host_sessions::MoveHandle::new_inert(dir_c)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let rosters_reply = cf_rosters_reply_json()
+      let roster_reply = cf_roster_reply_json()
+      let winning_reply = cf_winning_reply_json()
+      while true {
+        match plane_c.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Rosters(rep)) => {
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(rosters_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::Roster(_, rep)) => {
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(roster_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::AskBackground(_, _, body, _, _, rep)) => {
+            if body.contains("\"connect.directory\"") { let _ = bg_asks_c.fetch_add(1) }
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Err(host_mesh::PEER_TRANSPORT_BUSY), unreached: true, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(host_mesh::PlaneMessage::Ask(_, _, body, _, _, rep)) => {
+            if body.contains("\"connect.directory\"") { let _ = fg_asks_c.fetch_add(1) }
+            let _ = rep.queue.send(host_mesh::PeerReply::{ token: rep.token, result: Ok(host_mesh::PeerAnswer::of(winning_reply, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    mh_c.fence(w, s, dir_c, plane_c, box_c)
+    plane_c.input.close()
+  })
+  if fg_asks_c.load() != 0 || bg_asks_c.load() != 1 {
+    return Err("Case C: expected fg=0 bg=1 for station without local connects, got fg=" + fg_asks_c.load().to_string() + " bg=" + bg_asks_c.load().to_string())
+  }
+  Ok(())
+}

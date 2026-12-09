@@ -68,6 +68,8 @@ pipe_job_state() {
   printf '%s' "$json" | jq -r \
     --arg a "natives-build ($target · $slot)" \
     --arg b "natives-build ($target)" \
+    --arg a_host "natives-build-linux ($target · $slot)" \
+    --arg b_host "natives-build-linux ($target)" \
     --arg part "$part" \
     'def pick(xs):
        xs | map("\(.status) \(.conclusion // "")")
@@ -75,10 +77,10 @@ pipe_job_state() {
              // map(select(startswith("completed ") and . != "completed skipped"))[0]
              // map(select(startswith("in_progress ")))[0]
              // .[0] // empty);
-     ([.jobs[]? | select(.name == $a)] as $dedicated
+     ([.jobs[]? | select(.name == $a or .name == $a_host)] as $dedicated
       | if ($dedicated | length) > 0 then pick($dedicated)
         elif $part == "shell-station" then empty
-        else pick([.jobs[]? | select(.name == $b)]) end)' 2>/dev/null || true
+        else pick([.jobs[]? | select(.name == $b or .name == $b_host)]) end)' 2>/dev/null || true
 }
 
 main_pub_job_state() {
@@ -207,7 +209,7 @@ while :; do
   if [ "$GITHUB_REF" = refs/heads/main ]; then
     if [ -z "$mn_run" ] || [ "$mn_status" != completed ]; then
       rc=0
-      mn_info="$(api "actions/workflows/main-natives-linux.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+      mn_info="$(api "actions/workflows/main-natives-linux.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=1" \
         '.workflow_runs[0] | "\(.id // "") \(.status // "") \(.conclusion // "")"' 2>/dev/null)" || rc=$?
       [ "$rc" -eq 124 ] && break
       read -r m_id m_st m_con <<< "${mn_info:-}"
@@ -225,7 +227,78 @@ while :; do
       [ "$rc" -eq 124 ] && break
     fi
 
-    if [ -z "$pipe_run" ] && [ -z "$mn_run" ] && [ $((SECONDS - t0)) -ge "$no_run_grace" ]; then
+    # On main, native archives are content-addressed: a non-native commit B pushed right after
+    # a native commit A shares A's content key without triggering its own main-natives-linux run,
+    # and B's queued pipeline.yml run can be superseded/cancelled by a later push C while A's
+    # main-natives-linux or pipeline run is still actively publishing that key. Fall back to
+    # active branch=main runs (never sticky-pinned across ticks) when same-SHA builders are absent
+    # or superseded-cancelled.
+    eff_pipe_run="$pipe_run"
+    eff_pipe_status="$pipe_status"
+    eff_pipe_jobs_json="$pipe_jobs_json"
+    eff_natives_state="$natives_state"
+    if [ -n "$pipe_run" ] && [ "$pipe_status" = completed ] && [ "$pipe_conclusion" = cancelled ]; then
+      rc=0
+      fb_pipe_info="$(api "actions/workflows/pipeline.yml/runs?branch=main&per_page=5" \
+        '[.workflow_runs[]? | select(.status != "completed")] | (map(select(.status == "in_progress"))[0] // .[0]) | "\(.id // "") \(.status // "") \(.conclusion // "")"' 2>/dev/null)" || rc=$?
+      [ "$rc" -eq 124 ] && break
+      read -r fp_id fp_st fp_con <<< "${fb_pipe_info:-}"
+      if [ -n "${fp_id:-}" ] && [ "${fp_st:-}" != completed ]; then
+        eff_pipe_run="$fp_id"
+        eff_pipe_status="$fp_st"
+        rc=0
+        eff_pipe_jobs_json="$(run_bounded gh api "repos/$GITHUB_REPOSITORY/actions/runs/$eff_pipe_run/jobs?per_page=100" 2>/dev/null)" || rc=$?
+        [ "$rc" -eq 124 ] && break
+        eff_natives_state="$(printf '%s' "$eff_pipe_jobs_json" | jq -r '[.jobs[]? | select(.name == "natives") | "\(.status) \(.conclusion // "")"][0] // empty' 2>/dev/null || true)"
+      fi
+    fi
+
+    eff_mn_run="$mn_run"
+    eff_mn_status="$mn_status"
+    eff_mn_jobs_json="$mn_jobs_json"
+    eff_mn_plan_state=""
+    if [ -z "$eff_mn_run" ]; then
+      rc=0
+      fb_mn_lines="$(api "actions/workflows/main-natives-linux.yml/runs?branch=main&per_page=5" \
+        '.workflow_runs[]? | select(.status != "completed") | "\(.id // "") \(.status // "") \(.conclusion // "")"' 2>/dev/null)" || rc=$?
+      [ "$rc" -eq 124 ] && break
+      fb_jobs_parts=()
+      fb_any_planning=0
+      fb_timed_out=0
+      while read -r fm_id fm_st _; do
+        [ -n "${fm_id:-}" ] && [ "${fm_st:-}" != completed ] || continue
+        case "$fm_id" in ''|*[!0-9]*) continue ;; esac
+        [ -z "$eff_mn_run" ] && eff_mn_run="$fm_id"
+        eff_mn_status="$fm_st"
+        rc=0
+        one_json="$(run_bounded gh api "repos/$GITHUB_REPOSITORY/actions/runs/$fm_id/jobs?per_page=100" 2>/dev/null)" || rc=$?
+        if [ "$rc" -eq 124 ]; then
+          fb_timed_out=1
+          break
+        fi
+        if [ -n "$one_json" ]; then
+          fb_jobs_parts+=("$one_json")
+          one_plan="$(printf '%s' "$one_json" | jq -r '[.jobs[]? | select(.name == "plan") | "\(.status) \(.conclusion // "")"][0] // empty' 2>/dev/null || true)"
+          case "$one_plan" in
+            completed*) ;;
+            *) fb_any_planning=1 ;;
+          esac
+        else
+          fb_any_planning=1
+        fi
+      done <<< "${fb_mn_lines:-}"
+      [ "$fb_timed_out" -eq 1 ] && break
+      if [ "${#fb_jobs_parts[@]}" -gt 0 ]; then
+        eff_mn_jobs_json="$(printf '%s\n' "${fb_jobs_parts[@]}" | jq -s '{jobs: map(.jobs // []) | add}' 2>/dev/null || true)"
+      fi
+      if [ "${#fb_jobs_parts[@]}" -gt 0 ] && [ "$fb_any_planning" -eq 0 ]; then
+        eff_mn_plan_state="completed success"
+      fi
+    elif [ -n "$eff_mn_jobs_json" ]; then
+      eff_mn_plan_state="$(printf '%s' "$eff_mn_jobs_json" | jq -r '[.jobs[]? | select(.name == "plan") | "\(.status) \(.conclusion // "")"][0] // empty' 2>/dev/null || true)"
+    fi
+
+    if [ -z "$eff_pipe_run" ] && [ -z "$eff_mn_run" ] && [ $((SECONDS - t0)) -ge "$no_run_grace" ]; then
       echo "no same-SHA pipeline or main-natives-linux run found after $((SECONDS - t0)) s (e.g. workflow_dispatch); continuing"
       exit 0
     fi
@@ -238,33 +311,45 @@ while :; do
       target="${spec#*:}"
       pst=""
       mst=""
-      [ -n "$pipe_jobs_json" ] && pst="$(pipe_job_state "$pipe_jobs_json" "$part" "$target")"
-      [ -n "$mn_jobs_json" ] && mst="$(main_pub_job_state "$mn_jobs_json" "$part" "$target")"
+      pst_same=""
+      mst_same=""
+      [ -n "$eff_pipe_jobs_json" ] && pst="$(pipe_job_state "$eff_pipe_jobs_json" "$part" "$target")"
+      [ -n "$eff_mn_jobs_json" ] && mst="$(main_pub_job_state "$eff_mn_jobs_json" "$part" "$target")"
+      [ -n "$pipe_jobs_json" ] && pst_same="$(pipe_job_state "$pipe_jobs_json" "$part" "$target")"
+      [ -n "$mn_jobs_json" ] && mst_same="$(main_pub_job_state "$mn_jobs_json" "$part" "$target")"
+      # Only same-SHA in_progress builders prove our exact content key is being built and may
+      # authorize a clean handoff at deadline. Active cross-SHA branch=main runs keep us polling
+      # native.ts missing (via pipe_alive/mn_alive), but never authorize blind handoff while missing.
       spec_building=0
-      if spec_is_building "$pst" "$mst"; then
+      if spec_is_building "$pst_same" "$mst_same"; then
         spec_building=1
       else
         tick_all_building=0
       fi
       # Check whether either workflow still has an active or queued chance to build this spec.
       pipe_alive=0
-      if [ -n "$pipe_run" ] && [ "$pipe_status" != completed ]; then
+      if [ -n "$eff_pipe_run" ] && [ "$eff_pipe_status" != completed ]; then
         case "$pst" in
           completed*) ;;
           *)
-            case "$natives_state" in
+            case "$eff_natives_state" in
               completed*) ;;
               *) pipe_alive=1 ;;
             esac ;;
         esac
       fi
       mn_alive=0
-      if [ -n "$mn_run" ] && [ "$mn_status" != completed ]; then
+      if [ -n "$eff_mn_run" ] && [ "$eff_mn_status" != completed ]; then
         case "$mst" in
           completed*) ;;
+          "")
+            case "$eff_mn_plan_state" in
+              completed*) ;;
+              *) mn_alive=1 ;;
+            esac ;;
           *) mn_alive=1 ;;
         esac
-      elif [ -z "$mn_run" ] && [ $((SECONDS - t0)) -lt "$no_run_grace" ]; then
+      elif [ -z "$eff_mn_run" ] && [ $((SECONDS - t0)) -lt "$no_run_grace" ]; then
         mn_alive=1
       fi
       if [ "$spec_building" -eq 1 ] || [ "$pipe_alive" -eq 1 ] || [ "$mn_alive" -eq 1 ]; then

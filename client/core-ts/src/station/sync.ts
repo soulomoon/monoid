@@ -18,10 +18,13 @@ import { Deferred, Effect, Exit, Scope, type Fiber } from "effect";
 import type { Inner } from "../core.ts";
 import { join } from "../data.ts";
 import { CoreError, asCoreError } from "../error.ts";
+import { RUNTIMES } from "../format.ts";
+import type { SyncTagRecord } from "../db/docs.ts";
 import { current as currentLang, t } from "../i18n.ts";
+import { noRoute } from "../notice-code.ts";
 import { encode, type Effect as OpEffect, type Request } from "../ops.ts";
 import { topicKey, type Topic } from "../protocol.ts";
-import { Kind, type SpanContext } from "../trace.ts";
+import { Kind, type Span, type SpanContext } from "../trace.ts";
 import { deepFreeze, equal, get, isObject, parseJson } from "../util.ts";
 import { Priority } from "../sync/scheduler.ts";
 import * as present from "../present.ts";
@@ -39,7 +42,8 @@ import * as logins from "./machine-logins.ts";
 import { Relays } from "./machine-logins.ts";
 import { Retold } from "./retold.ts";
 import { Seen } from "./seen.ts";
-import { dayOf, holdsWhole, sameDetailCoverage, usageHistoryRange, withPart } from "./usage-part.ts";
+import { FirstRound, isEvents } from "./first-round.ts";
+import { dayOf, holdsWhole, sameDetailCoverage, sameOwnersCoverage, usageHistoryRange, withPart } from "./usage-part.ts";
 import { threadAfter, threadAfterLetters } from "./thread-after.ts";
 import { reprojectChatRow, sidecarOf, type SharedSidecar } from "../chat-row.ts";
 import type { SharedMeta } from "../db/chats.ts";
@@ -51,6 +55,9 @@ import { isOwnSurface } from "../titles.ts";
 import { keepOs } from "../station-os.ts";
 import * as prefs from "../prefs.ts";
 import { ofAddress } from "../workspace.ts";
+import { laterSleep } from "../runtime.ts";
+import { FreshWatch, type AppFreshSpan, type FreshVia, type LinkSnapshot, type StationFreshSpan } from "./fresh.ts";
+import type { Wake } from "../wake.ts";
 
 export { HOST_KEY, LINK_KEY, LONG_MISSES, MISSES, OFFLINE_RETRY_MS, RECONNECT_MAX_MS, RECONNECT_MS, STREAM_IDLE_MS, STREAM_QUIET_MS, Link } from "./link.ts";
 export type { EventsFor, LiveView } from "./link.ts";
@@ -96,6 +103,8 @@ export function mergePace(prev: unknown, said: unknown, prevRev: string | null):
     }
     const nextSpeedHours = "speedHours" in said ? said.speedHours : prev.speedHours;
     const nextSpeedQuarters = "speedQuarters" in said ? said.speedQuarters : prev.speedQuarters;
+    const nextCacheHours = "cacheHours" in said ? said.cacheHours : prev.cacheHours;
+    const nextCacheQuarters = "cacheQuarters" in said ? said.cacheQuarters : prev.cacheQuarters;
     const nextFromHour = "fromHour" in said ? said.fromHour : prev.fromHour;
     const nextNowAt = "nowAt" in said ? said.nowAt : prev.nowAt;
     const prevKeys = Object.keys(prevProfiles);
@@ -110,7 +119,9 @@ export function mergePace(prev: unknown, said: unknown, prevRev: string | null):
       profilesSame &&
       prev.fromHour === nextFromHour &&
       prev.speedHours === nextSpeedHours &&
-      prev.speedQuarters === nextSpeedQuarters;
+      prev.speedQuarters === nextSpeedQuarters &&
+      prev.cacheHours === nextCacheHours &&
+      prev.cacheQuarters === nextCacheQuarters;
     const rev = said.rev;
     if (same) return { kind: "merged", changed: false, value: prev, rev };
     const value: Record<string, unknown> = { profiles: nextProfiles };
@@ -118,6 +129,8 @@ export function mergePace(prev: unknown, said: unknown, prevRev: string | null):
     if (nextFromHour !== undefined) value.fromHour = nextFromHour;
     if (nextSpeedHours !== undefined) value.speedHours = nextSpeedHours;
     if (nextSpeedQuarters !== undefined) value.speedQuarters = nextSpeedQuarters;
+    if (nextCacheHours !== undefined) value.cacheHours = nextCacheHours;
+    if (nextCacheQuarters !== undefined) value.cacheQuarters = nextCacheQuarters;
     return { kind: "merged", changed: true, value, rev };
   }
   if (!isObject(said) || !isObject(said.profiles)) {
@@ -151,18 +164,25 @@ export function mergePace(prev: unknown, said: unknown, prevRev: string | null):
   }
   const speedHours = prevObj !== null && equal(prevObj.speedHours, said.speedHours) ? prevObj.speedHours : said.speedHours;
   const speedQuarters = prevObj !== null && equal(prevObj.speedQuarters, said.speedQuarters) ? prevObj.speedQuarters : said.speedQuarters;
+  // (a station from before the cache statistic says neither)
+  const cacheHours = prevObj !== null && equal(prevObj.cacheHours, said.cacheHours) ? prevObj.cacheHours : said.cacheHours;
+  const cacheQuarters = prevObj !== null && equal(prevObj.cacheQuarters, said.cacheQuarters) ? prevObj.cacheQuarters : said.cacheQuarters;
   const same =
     prevObj !== null &&
     allProfilesRefSame &&
     prevObj.fromHour === said.fromHour &&
     speedHours === prevObj.speedHours &&
-    speedQuarters === prevObj.speedQuarters;
+    speedQuarters === prevObj.speedQuarters &&
+    cacheHours === prevObj.cacheHours &&
+    cacheQuarters === prevObj.cacheQuarters;
   if (same) return { kind: "merged", changed: false, value: prevObj, rev };
   const value: Record<string, unknown> = { profiles: nextProfiles };
   if (said.nowAt !== undefined) value.nowAt = said.nowAt;
   if (said.fromHour !== undefined) value.fromHour = said.fromHour;
   if (speedHours !== undefined) value.speedHours = speedHours;
   if (speedQuarters !== undefined) value.speedQuarters = speedQuarters;
+  if (cacheHours !== undefined) value.cacheHours = cacheHours;
+  if (cacheQuarters !== undefined) value.cacheQuarters = cacheQuarters;
   return { kind: "merged", changed: true, value, rev };
 }
 
@@ -218,6 +238,12 @@ const SEARCHED = new Set(["session", "session-removed", "thread", "thread-remove
 /// (retold.ts).
 const RETOLD = new Set(["session", "session-pending", "session-removed", "thread-removed", "read", "chat-shared", "chat-shared-removed", "job", "job-removed", "overview", "overview-patch", "pin", "dismiss", "kept", "hidden", "muted"]);
 const SHARED_RETOLD = new Set(["chat-shared", "chat-shared-removed"]);
+const OVERVIEW_RETOLD = new Set(["overview", "overview-patch"]);
+const MARKS_RETOLD = new Set(["hidden", "muted", "pin", "dismiss", "kept", "read"]);
+const NOT_MODIFIED = Symbol("not_modified");
+const overviewScope = (me: string) => `v1\x00${me}\x00${RUNTIMES.join(",")}\x001`;
+const marksScope = (me: string) => `v1\x00${me}`;
+const sharedScope = (me: string, selves: readonly string[]) => `v1\x00${me}\x00${selves.join(",")}\x00${currentLang()}\x00${RUNTIMES.join(",")}`;
 /// What no log of a station's events keeps and the topics that show it: read as the stream opens only where one of them
 /// is in use (a page or card shows it, or a view made of it is watched: a chat's bar its station's screens, Home's long
 /// jobs the screens and terminals of its workspace's), else owed and read once one is (`owedShown`). A device following
@@ -231,6 +257,7 @@ const SHOWN_BY: Record<OwedRead, readonly string[]> = {
 const HELD_AT: Record<OwedRead, string> = { screens: "screens", terminals: "terminals", machineLogins: logins.HELD };
 
 function overviewPatchTouches(data: unknown, key: string): boolean {
+  if (key === "profiles" && isObject(get(data, "profilesPatch"))) return true;
   const set = get(data, "set");
   if (isObject(set) && Object.prototype.hasOwnProperty.call(set, key)) return true;
   const del = get(data, "del");
@@ -329,13 +356,120 @@ export class StationsSync {
     this.seen.touch(address, what === "errors" ? "log" : what, key);
     this.onTouched(address, what, key);
     if (what === "link") {
+      this.#pushFreshLink(address);
       const waiting = this.#linkWaits.get(address);
       this.#linkWaits.delete(address);
       if (waiting) Deferred.doneUnsafe(waiting, Effect.void);
       const any = this.#anyLinkChange;
       this.#anyLinkChange = null;
       if (any !== null) Deferred.doneUnsafe(any, Effect.void);
+      this.#roundOver(address);
     }
+  }
+
+  #fresh!: FreshWatch;
+  #freshDeadline: Fiber.Fiber<void, never> | null = null;
+  readonly #freshMeta = new Map<string, { resumed?: boolean; via?: FreshVia }>();
+  // Bridges `setLink("online")` and `afresh`/`goesOn` so `FreshWatch` never finishes on the transient `online && catching==null` window.
+  readonly #freshOpening = new Set<string>();
+
+  #freshViaOf(via: string | null | undefined): FreshVia | undefined {
+    if (!via) return undefined;
+    if (via === "hub" || via === "direct" || via === "lan" || via === "tailnet" || via === "relay") return via;
+    return "relay";
+  }
+
+  #pushFreshLink(address: string): void {
+    const link = this.#links.get(address);
+    if (!link) return;
+    const state = typeof link.state.state === "string" ? link.state.state : "connecting";
+    if (state !== "online") {
+      this.#freshMeta.delete(address);
+      this.#freshOpening.delete(address);
+    }
+    const cause = typeof link.state.cause === "string" ? link.state.cause : undefined;
+    const presumedOff = cause === "lock" || link.state.old !== undefined || cause === "station";
+    const catching = link.catching !== null
+      ? (link.catching.tallied ? "behind" : "checking")
+      : (state === "online" && this.#freshOpening.has(address) ? "checking" : "none");
+    const behind = link.catching?.tallied ? link.catching.behind.size : 0;
+    const meta = this.#freshMeta.get(address);
+    const snap: LinkSnapshot = {
+      inScope: this.#workspaceInView(ofAddress(address)),
+      presumedOff,
+      state,
+      cause,
+      catching,
+      behind,
+      resumed: meta?.resumed,
+      via: meta?.via,
+    };
+    this.#fresh.onLink(address, snap, this.#core.host.monotonicMs(), this.#core.host.nowMs());
+  }
+
+  #emitAppFresh(s: AppFreshSpan): void {
+    const span = this.#core.tracer.always("app.fresh", Kind.Internal);
+    span.set("stillfail.fresh.trigger", s.trigger);
+    span.set("stillfail.fresh.outcome", s.outcome);
+    if (s.stage !== undefined) span.set("stillfail.fresh.stage", s.stage);
+    if (s.online_ms !== undefined) span.set("stillfail.fresh.online_ms", s.online_ms);
+    if (s.tallied_ms !== undefined) span.set("stillfail.fresh.tallied_ms", s.tallied_ms);
+    if (s.fresh_ms !== undefined) span.set("stillfail.fresh.fresh_ms", s.fresh_ms);
+    if (s.verified_ms !== undefined) span.set("stillfail.fresh.verified_ms", s.verified_ms);
+    span.set("stillfail.fresh.stale_ms", s.stale_ms);
+    if (s.away_ms !== undefined) span.set("stillfail.fresh.away_ms", s.away_ms);
+    span.set("stillfail.fresh.stations", s.stations);
+    span.set("stillfail.fresh.stations_off", s.stations_off);
+    if (s.network_changes !== undefined) span.set("stillfail.fresh.network_changes", s.network_changes);
+    if (s.retries !== undefined) span.set("stillfail.fresh.retries", s.retries);
+    if (s.regressions !== undefined) span.set("stillfail.fresh.regressions", s.regressions);
+    if (s.frozen) span.set("stillfail.fresh.frozen", true);
+    span.end();
+  }
+
+  #emitStationFresh(s: StationFreshSpan): void {
+    const span = this.#core.tracer.always("station.fresh", Kind.Internal);
+    span.set("stillfail.station", s.station);
+    span.set("stillfail.fresh.trigger", s.trigger);
+    span.set("stillfail.fresh.end", s.end);
+    if (s.stage !== undefined) span.set("stillfail.fresh.stage", s.stage);
+    if (s.cause !== undefined) span.set("stillfail.fresh.cause", s.cause);
+    if (s.online_ms !== undefined) span.set("stillfail.fresh.online_ms", s.online_ms);
+    if (s.tallied_ms !== undefined) span.set("stillfail.fresh.tallied_ms", s.tallied_ms);
+    if (s.fresh_ms !== undefined) span.set("stillfail.fresh.fresh_ms", s.fresh_ms);
+    span.set("stillfail.fresh.stale_ms", s.stale_ms);
+    span.set("stillfail.fresh.tries", s.tries);
+    span.set("stillfail.fresh.backoff_ms", s.backoff_ms);
+    if (s.seldom) span.set("stillfail.fresh.seldom", true);
+    if (s.presumed_off) span.set("stillfail.fresh.presumed_off", true);
+    if (s.resumed !== undefined) span.set("stillfail.fresh.resumed", s.resumed);
+    span.set("stillfail.fresh.behind", s.behind);
+    if (s.via !== undefined) span.set("stillfail.fresh.via", s.via);
+    if (s.frozen) span.set("stillfail.fresh.frozen", true);
+    span.end();
+  }
+
+  #cancelFreshDeadline(): void {
+    const f = this.#freshDeadline;
+    if (f) {
+      this.#freshDeadline = null;
+      this.#core.runner.interrupt(f as Fiber.Fiber<unknown, unknown>);
+    }
+  }
+
+  onShown(shown: boolean): void {
+    this.#fresh.onShown(shown, this.#core.host.monotonicMs(), this.#core.host.nowMs());
+  }
+
+  onWake(wake: Wake): void {
+    // Ignore targeted background wakes (e.g. iOS push fetch for one station) so they do not clobber a global look.
+    if (wake.target !== null) return;
+    this.#fresh.onWake(wake.away, wake.network, wake.retry, this.#core.host.monotonicMs(), this.#core.host.nowMs());
+    this.requests.wire.noteWake?.(wake.network || wake.retry, wake.checksConnections() || wake.suspectsConnections());
+  }
+
+  areActiveStationsFresh(): boolean {
+    return this.#fresh.areActiveStationsFresh();
   }
 
   /// Those waiting for a station's link to change (`#linkChange`).
@@ -363,6 +497,19 @@ export class StationsSync {
   constructor(core: Inner, wire: StationWire) {
     this.#core = core;
     this.requests = new Requests(core, wire);
+    this.#fresh = new FreshWatch({
+      onApp: (s) => this.#emitAppFresh(s),
+      onStation: (s) => this.#emitStationFresh(s),
+      armDeadline: (ms) => {
+        this.#cancelFreshDeadline();
+        const over = Effect.sync(() => {
+          this.#freshDeadline = null;
+          this.#fresh.onDeadline(core.host.monotonicMs(), core.host.nowMs());
+        });
+        this.#freshDeadline = core.runner.fork(Effect.andThen(laterSleep(ms), over)); // timer: the end of what is measured
+      },
+      cancelDeadline: () => this.#cancelFreshDeadline(),
+    });
     this.#links = new Links(core, this.requests, {
       wanted: (address) => {
         // Live events only of the sessions shown (`spare`), but while a station's rates are (they are every session's).
@@ -388,6 +535,19 @@ export class StationsSync {
       links: (workspace) => this.linksWorkspace(workspace),
       later: (workspace) => this.#later(workspace),
       inViewFirst: () => this.#inViewFirst(),
+      freshTry: (address) => this.#fresh.onTry(address),
+      freshBackoff: (address, waitMs, seldom) => this.#fresh.onBackoff(address, waitMs, seldom),
+      freshHeard: (address) => {
+        if (this.#fresh.isVerifying()) this.#fresh.onHeard(address, core.host.monotonicMs(), core.host.nowMs());
+      },
+      freshOpening: (address) => {
+        this.#freshOpening.add(address);
+      },
+      freshOpened: (address, resumed, via) => {
+        this.#freshOpening.delete(address);
+        this.#freshMeta.set(address, { resumed, via: this.#freshViaOf(via) });
+        this.#pushFreshLink(address);
+      },
     });
     // A thread caught up on brought its latest: one less to catch up on.
     core.data.onLogChange((table, station, id) => {
@@ -416,6 +576,10 @@ export class StationsSync {
     // A job's card shown: what is held of it stays, and what its station tells of it is written though it is over.
     core.data.jobShown = (station, id) => core.store.inUse({ topic: "job", station, id });
     this.requests.onAnswered = (station, requests, bytes) => this.#links.answered(station.toString(), requests, bytes);
+    this.requests.onReplied = (station, path, status, bytes, sent) => this.#rounds.get(station.toString())?.round.replied(path, status, bytes, sent);
+    this.requests.onStreamed = (station, path, bytes) => {
+      if (isEvents(path)) this.#rounds.get(station.toString())?.round.streamed(bytes);
+    };
     this.relays = new Relays(core);
     this.relays.onChange = (station) => this.onChange(station, "logins");
     this.channels = new Channels(heldIn(core.data, (station, key) => this.#transcriptSpared(station, key), (station, key) => this.#transcriptWhole(station, key)), {
@@ -485,9 +649,13 @@ export class StationsSync {
     return { catching, epoch: link?.catchingEpoch ?? 0 };
   }
 
-  /// Every station of every workspace an account reaches is linked, those no longer listed let go (link.ts).
+  /// Reconciles station links, linked Cloud workspace/feedback sync, Hub links, and Hub connector discovery
+  /// against the currently linked workspaces (`linksWorkspace`).
   reconcile(): void {
     this.#links.reconcile();
+    this.#core.cloudSync?.syncLinkedWorkspaces();
+    this.requests.wire.reconcileWorkspaces?.();
+    this.#core.hubConnectors?.reconcile();
   }
 
   /// still.fail cloud says the station came online: one waiting to reconnect tries now.
@@ -511,10 +679,37 @@ export class StationsSync {
     this.#links.openEvents(address, anew, keepHandover);
   }
 
+  /// Workspaces temporarily held linked for an in-flight cross-workspace action (e.g. `xshare` under `otherWorkspaces: "off"`).
+  readonly #heldWorkspaces = new Map<string, number>();
+
+  /// Temporarily keeps `workspace` linked while an active cross-workspace operation talks to its stations.
+  holdWorkspace(workspace: string): () => void {
+    const prev = this.#heldWorkspaces.get(workspace) ?? 0;
+    this.#heldWorkspaces.set(workspace, prev + 1);
+    if (prev === 0 && !prefs.otherWorkspacesOn(this.#core.data)) {
+      this.reconcile();
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = this.#heldWorkspaces.get(workspace) ?? 0;
+      if (cur <= 1) {
+        this.#heldWorkspaces.delete(workspace);
+        if (!prefs.otherWorkspacesOn(this.#core.data)) {
+          this.reconcile();
+        }
+      } else {
+        this.#heldWorkspaces.set(workspace, cur - 1);
+      }
+    };
+  }
+
   /// Whether `workspace`'s stations are linked: every workspace's, unless the device follows only those in view
   /// (`prefs.otherWorkspaces` off), then those the UIs show (the one last open while none says).
   linksWorkspace(workspace: string): boolean {
     if (prefs.otherWorkspacesOn(this.#core.data)) return true;
+    if ((this.#heldWorkspaces.get(workspace) ?? 0) > 0) return true;
     const current = this.#core.attention?.attend.currentWorkspaces() ?? null;
     if (current !== null) return current.has(workspace);
     const last = prefs.lastWorkspace(this.#core.data);
@@ -580,6 +775,7 @@ export class StationsSync {
 
   /// The workspaces in view as links were last kept for them (`focusMoved`).
   #linkedFor = "";
+  #freshFocusKey = "";
 
   /// A UI's focus or workspace changed: where the device follows only the workspaces in view, the stations of one
   /// switched to are linked and those of one left let go.
@@ -593,14 +789,19 @@ export class StationsSync {
       const address = link.addr.toString();
       if (link.own && this.#core.scheduler.queued(address, `${address} marks`) && this.#workspaceInView(ofAddress(address))) this.#marksAsk(address);
     }
+    const current = this.#core.attention?.attend.currentWorkspaces() ?? null;
+    const key = current === null ? "" : [...current].sort().join("\u0001");
+    if (key !== this.#freshFocusKey) {
+      this.#freshFocusKey = key;
+      for (const link of this.#links.values()) this.#pushFreshLink(link.address);
+      this.#fresh.onWorkspaceFocus(this.#core.host.monotonicMs(), this.#core.host.nowMs());
+    }
     if (prefs.otherWorkspacesOn(this.#core.data)) {
       this.#linkedFor = "";
       // (a workspace switched to whose stations wait behind the one in view: dialed now)
       if (this.#links.waiting()) this.reconcile();
       return;
     }
-    const current = this.#core.attention?.attend.currentWorkspaces() ?? null;
-    const key = current === null ? "" : [...current].sort().join("\u0001");
     if (key === this.#linkedFor) return;
     this.#linkedFor = key;
     this.reconcile();
@@ -661,7 +862,7 @@ export class StationsSync {
   /// swept as a reading of everything would.
   #goesOn(address: string, how: { away: boolean; restored: boolean }): void {
     if (how.away || how.restored) this.checkRestores(address);
-    if (how.away || how.restored) this.#catchingFrom(address);
+    if (how.away || how.restored) this.#catchingFrom(address, true);
     if (how.away) this.#catchUpShown(address);
     // Its jobs' list: what the stream told since its cursor is told again (RETOLD), so a list held of before is as
     // current as a read of it once the stream goes on; read only where none was ever answered here.
@@ -714,9 +915,10 @@ export class StationsSync {
     if (link) {
       link.cursor.reading();
       link.marksPending = true;
+      link.unlistedRead.clear();
       this.#core.data.forgetRecord("heard", address);
     }
-    this.#catchingFrom(address);
+    this.#catchingFrom(address, false);
     this.checkRestores(address);
     const epoch = link?.cursor.epoch ?? 0;
     const unread = (list: string) => () => link?.cursor.owe(list, epoch);
@@ -761,11 +963,41 @@ export class StationsSync {
 
   // ── catching up ──
 
+  /// Each station's first round under way (first-round.ts): what it cost so far, and its span.
+  readonly #rounds = new Map<string, { round: FirstRound; span: Span }>();
+
+  /// A first round begins as the station's stream opens after the device was away (`#catchingFrom`); one still under
+  /// way is said as cut.
+  #roundBegins(address: string, resumed: boolean): void {
+    this.#roundEnds(address, true);
+    const span = this.#core.tracer.root("station.first_round", Kind.Internal);
+    span.set("stillfail.station", address);
+    this.#rounds.set(address, { round: new FirstRound(resumed), span });
+  }
+
+  /// Its first round is over once nothing is caught up on there (`catching` none again): said as cut where the
+  /// station's link went.
+  #roundOver(address: string): void {
+    if (!this.#rounds.has(address)) return;
+    const link = this.#links.get(address);
+    if (link?.catching) return;
+    this.#roundEnds(address, link?.state.state !== "online");
+  }
+
+  #roundEnds(address: string, cut: boolean): void {
+    const open = this.#rounds.get(address);
+    if (!open) return;
+    this.#rounds.delete(address);
+    for (const [key, value] of open.round.attrs(cut)) open.span.set(key, value);
+    open.span.end();
+  }
+
   /// The station's stream opened after the device was away from it (read afresh, or going on from where it was): what
   /// changed meanwhile is being caught up on, not yet known (link.ts `catching`).
-  #catchingFrom(address: string): void {
+  #catchingFrom(address: string, resumed: boolean): void {
     const link = this.#links.get(address);
     if (!link) return;
+    this.#roundBegins(address, resumed);
     link.catchingEpoch++;
     link.catching = { epoch: link.catchingEpoch, tallied: false, behind: new Set(), boosted: new Set() };
     this.onChange(address, "link");
@@ -1231,7 +1463,7 @@ export class StationsSync {
   /// (A page whose size changed as a person scrolled left its other sizes kept a minute each, every one read again at
   /// each telling: drill 27, 36 reads a second for one page watched.)
   #movesShown(address: string): void {
-    for (const t of this.#core.store.liveTopics()) if (t.topic === "stationMove" && t.station === address && this.#core.store.inUse(t)) this.moveShown(t);
+    for (const t of this.#core.store.liveTopics()) if (t.topic === "stationMove" && t.station === address && t.targetsOnly !== true && this.#core.store.inUse(t)) this.moveShown(t);
   }
 
   #move(topic: Topic): Effect.Effect<void, CoreError> {
@@ -1731,16 +1963,62 @@ export class StationsSync {
   /// is read again a little later (less and less often, a few times) while the station stays reached.
   /// `unread`: told where it is not read (the station read afresh: cursor.ts). `noHedge`: read in the background, never
   /// asked twice at once (requests.ts NO_HEDGE), as its asking again a little later is.
-  #read(address: string, topic: Topic, path: string, shape?: (answer: unknown) => unknown, ctx: SpanContext | null = null, attempt = 0, unread?: () => void, noHedge = false): Effect.Effect<void, CoreError> {
+  #read(address: string, topic: Topic, path: string, shape?: (answer: unknown) => unknown, ctx: SpanContext | null = null, attempt = 0, unread?: () => void, noHedge = false, forceWhole = false): Effect.Effect<void, CoreError> {
     return this.#asked((read) => Effect.gen({ self: this }, function* () {
       if (!this.reachable(address) || !this.#links.has(address)) return unread?.();
       const link = this.#links.get(address)!;
       const epoch = link.cursor.epoch;
       const gen = this.#core.store.readGen(topic);
-      const answer = yield* Effect.result(shape ? Effect.map(this.requests.call(link.addr, "GET", path, null, { quiet: true, ctx, noHedge }), (value) => ({ value: shape(value), changed: undefined })) : this.#whole(link, topic, path, ctx, noHedge));
+      const isOverview = !shape && topic.topic === "overview" && path === "/overview";
+      const me = this.#me(address) ?? "";
+      const wantScope = isOverview ? overviewScope(me) : "";
+      const heldTag = !forceWhole && isOverview && this.#core.data.hasOverviewDoc(address) ? this.#core.data.syncTag(address, "overview") : null;
+      const startOverviewDirty = link.overviewDirtyGen;
+      const useTag = heldTag !== null && heldTag.scope === wantScope ? heldTag : null;
+      let responseTag: string | null = null;
+      const answer = yield* Effect.result(
+        shape
+          ? Effect.map(this.requests.call(link.addr, "GET", path, null, { quiet: true, ctx, noHedge }), (value) => ({ value: shape(value), changed: undefined }))
+          : isOverview
+            ? Effect.map(
+                this.requests.call(link.addr, "GET", path, null, {
+                  quiet: true,
+                  ctx,
+                  noHedge,
+                  ...(useTag !== null ? { held: { tag: useTag.etag, answer: NOT_MODIFIED } } : {}),
+                  tagged: (tag) => { responseTag = tag; },
+                }),
+                (value) => ({ value, changed: undefined }),
+              )
+            : this.#whole(link, topic, path, ctx, noHedge),
+      );
       const key = topicKey(topic);
       if (answer._tag === "Success") {
         if (this.#core.store.readGen(topic).authGen !== gen.authGen) return;
+        if (isOverview) {
+          const concurrentOverview =
+            link.overviewDirtyGen !== startOverviewDirty ||
+            this.#retold.since(read, address).some((ev) => OVERVIEW_RETOLD.has(ev.name));
+          if (answer.success.value === NOT_MODIFIED) {
+            if (concurrentOverview || !this.#core.data.hasOverviewDoc(address) || this.#core.data.syncTag(address, "overview")?.etag !== useTag?.etag) {
+              // In-flight SSE overview/patch arrived while 304 was in flight: re-read unconditionally so late 304 never masks or overwrites newer state.
+              this.#enqueue(address, `again/${key}`, Priority.shown, this.#read(address, topic, path, shape, null, attempt, undefined, true, true));
+              return;
+            }
+            link.errors.delete(key);
+            this.#core.confirmWorkspaceAuth?.(ofAddress(address), topic, gen.authGen);
+            this.#retell(address, read);
+            this.#paid(address, link, topic.topic, epoch);
+            return;
+          }
+          link.errors.delete(key);
+          const saveTag: SyncTagRecord | null = !concurrentOverview && responseTag !== null ? { etag: responseTag, scope: wantScope } : null;
+          this.#core.data.putOverviewWithTag(address, answer.success.value, true, saveTag);
+          this.#core.confirmWorkspaceAuth?.(ofAddress(address), topic, gen.authGen);
+          this.#retell(address, read);
+          this.#paid(address, link, topic.topic, epoch);
+          return;
+        }
         link.errors.delete(key);
         this.#core.data.set(topic, answer.success.value, true, answer.success.changed);
         this.#core.confirmWorkspaceAuth?.(ofAddress(address), topic, gen.authGen);
@@ -1802,7 +2080,7 @@ export class StationsSync {
       if (asked._tag === "Failure") {
         // Not answered: failed as a read is. Answered no (a station from before has no such route): read whole.
         if (asked.failure.status === undefined) return yield* Effect.fail(asked.failure);
-        if (asked.failure.status === 404 && asked.failure.message.startsWith("no route ")) link.changesRefused = this.#core.host.nowMs();
+        if (asked.failure.status === 404 && noRoute(asked.failure)) link.changesRefused = this.#core.host.nowMs();
         return yield* whole;
       }
       const order = get(asked.success, "order");
@@ -1872,70 +2150,129 @@ export class StationsSync {
   /// slow link carried for a page seldom opened.
   #archivedChanged(address: string, ctx: SpanContext | null = null): Deferred.Deferred<void, CoreError>[] {
     const link = this.#links.get(address);
-    if (link) link.archivedCurrent = false;
+    if (link) {
+      link.archivedCurrent = false;
+      link.archivedFloor = null;
+    }
     if (!this.#core.store.inUse({ topic: "archivedRows", station: address })) return [];
-    return [this.#enqueue(address, "archived", Priority.background, this.#archived(address, ctx))];
+    return [this.#enqueueArchived(address, "archived", Priority.background, this.#archived(address, ctx))];
   }
 
-  /// A page shows the station's archived chats: read, unless what is held is as the station has it.
+  /// A page shows the station's archived chats: read, unless what is held already covers what is shown.
   archivedShown(address: string): void {
     const link = this.#links.get(address);
-    if (link && !link.archivedCurrent) this.#enqueue(address, "archived", Priority.shown, this.#archived(address));
+    if (!link) return;
+    if (link.archivedCurrent || link.archiveReading) return;
+    const floor = this.#core.views.archiveFloor(address);
+    if (floor !== null && link.archivedFloor !== null && link.archivedFloor <= floor) return;
+    this.#enqueueArchived(address, "archived", Priority.shown, this.#archived(address));
+  }
+
+  /// No active view watches `archivedRows` for `address` any longer: stop any in-flight pagination sweep at once.
+  /// If a full sweep had already finished (`!archiveReading`), `archivedCurrent` stays true so reopening does not re-read.
+  archivedHidden(address: string): void {
+    const link = this.#links.get(address);
+    if (!link) return;
+    const wasReading = link.archiveReading;
+    const task = link.archiveTask;
+    if (!wasReading && task === null) return;
+    link.archiveSweep++;
+    link.archiveTask = null;
+    if (task !== null) this.#core.scheduler.cancel(address, task);
+    if (wasReading) {
+      link.archivedCurrent = false;
+      link.archiveReading = false;
+      this.onChange(address, "link");
+    }
+  }
+
+  #enqueueArchived(address: string, what: string, priority: number, work: Effect.Effect<void, CoreError>) {
+    const link = this.#links.get(address);
+    const prev = link?.archiveTask ?? null;
+    const key = `${address} ${what}`;
+    if (prev !== null && prev !== key) this.#core.scheduler.cancel(address, prev);
+    if (link) link.archiveTask = key;
+    return this.#enqueue(address, what, priority, work);
   }
 
   /// The station's archive, read a page at a time from its latest (`?page=`, its next where the one before ended): each
-  /// page put in with what is held of those older than it, until its end, then what was read alone. Read whole at once,
-  /// the archive of many chats took 60 s on a station, every other read of devices waiting (2026-11-03). A station from
-  /// before pages none: its answer, the whole list, is put in as it was. A page not answered is asked again a little later
-  /// (as `#read`); given up on, what was read stays, said to fall short (`archiveFailed`), and it is read again as it is shown again.
+  /// page merged incrementally into SQLite (`mergeArchivedPage`), stopping as soon as no active view watches it
+  /// (`archivedHidden`) or a bounded viewer's window (`archiveFloor`, e.g. `fleet`'s 8 days) is covered. Read whole at
+  /// once, the archive of many chats took 60 s on a station, every other read of devices waiting (2026-11-03). A station
+  /// from before pages none: its answer, the whole list, is put in as it was. A page not answered is asked again a
+  /// little later (as `#read`); given up on, what was read stays, said to fall short (`archiveFailed`), and it is read
+  /// again as it is shown again.
   #archived(address: string, ctx: SpanContext | null = null): Effect.Effect<void, CoreError> {
     return Effect.suspend(() => {
       const link = this.#links.get(address);
-      if (link) {
-        link.archivedCurrent = true;
-        link.archiveReading = true;
-        link.archiveFailed = null;
-        this.onChange(address, "link");
-      }
       const topic = { topic: "archivedRows", station: address };
-      return this.#archivedFrom(address, topic, "", [], ctx);
+      if (!link || !this.#core.store.inUse(topic)) return Effect.void;
+      const sweep = ++link.archiveSweep;
+      link.archivedCurrent = true;
+      link.archiveReading = true;
+      link.archiveFailed = null;
+      link.archivedFloor = null;
+      this.onChange(address, "link");
+      return this.#archivedFrom(address, topic, "", sweep, new Set<string>(), null, null, ctx);
     });
   }
 
-  #archivedFrom(address: string, topic: Topic, page: string, read: unknown[], ctx: SpanContext | null, attempt = 0, startGen?: number): Effect.Effect<void, CoreError> {
+  #archivedFrom(
+    address: string,
+    topic: Topic,
+    page: string,
+    sweep: number,
+    seen: Set<string>,
+    prevOrd: number | null,
+    upperBound: number | null,
+    ctx: SpanContext | null,
+    attempt = 0,
+    startGen?: number,
+  ): Effect.Effect<void, CoreError> {
     return this.#asked((asked) => Effect.gen({ self: this }, function* () {
       const link = this.#links.get(address);
-      if (!link) return;
+      if (!link || link.archiveSweep !== sweep) return;
       const stopped = (why: string | null) => {
+        if (this.#links.get(address) !== link || link.archiveSweep !== sweep) return;
         link.archivedCurrent = false;
         link.archiveReading = false;
         link.archiveFailed = why;
+        link.archiveTask = null;
         this.onChange(address, "link");
       };
-      if (!this.reachable(address)) return stopped(null);
+      if (!this.reachable(address) || !this.#core.store.inUse(topic)) return stopped(null);
       const ws = ofAddress(address);
       const readGen = startGen ?? this.#core.store.authGen.workspaceAuthGen(ws);
       const said = yield* Effect.result(this.requests.call(link.addr, "GET", `/chats?archived=1&page=${encode(page)}`, null, { quiet: true, ctx }));
+      if (this.#links.get(address) !== link || link.archiveSweep !== sweep) return;
+      if (!this.#core.store.inUse(topic)) return stopped(null);
       if (said._tag === "Failure") {
         const { status, message } = said.failure;
         if ((status !== undefined && status < 500) || attempt >= READ_RETRIES) return stopped(message);
         const again = Effect.sleep(READ_RETRY_MS * 2 ** attempt).pipe(
-          Effect.andThen(Effect.sync(() => void this.#enqueue(address, `archived/${page}`, Priority.background, this.#archivedFrom(address, topic, page, read, null, attempt + 1, readGen)))),
+          Effect.andThen(Effect.sync(() => {
+            if (this.#links.get(address) !== link || link.archiveSweep !== sweep || !this.#core.store.inUse(topic)) return;
+            void this.#enqueueArchived(
+              address,
+              `archived/${page}`,
+              Priority.background,
+              this.#archivedFrom(address, topic, page, sweep, seen, prevOrd, upperBound, null, attempt + 1, readGen),
+            );
+          })),
         );
         this.#core.runner.fork(again, link.scoped);
         return;
       }
       if (this.#core.store.authGen.workspaceAuthGen(ws) !== readGen) {
-        link.archivedCurrent = false;
-        link.archiveReading = false;
-        this.onChange(address, "link");
-        return;
+        return stopped(null);
       }
       const answer = said.success;
       const key = topicKey(topic);
       link.errors.delete(key);
       if (Array.isArray(answer)) {
         link.archiveReading = false;
+        link.archivedFloor = null;
+        link.archiveTask = null;
         this.#core.data.set(topic, answer);
         this.#core.confirmWorkspaceAuth?.(ws, topic, readGen);
         this.#retell(address, asked);
@@ -1943,25 +2280,51 @@ export class StationsSync {
         return;
       }
       // A page's rows are all that its items touch, so a chat of several agents can be in more than one page: once.
-      const seen = new Set(read.map((r) => str(get(r, "id"))));
-      const rows = [...read];
+      const fresh: unknown[] = [];
       for (const r of arr(get(answer, "rows"))) {
-        if (seen.has(str(get(r, "id")))) continue;
-        seen.add(str(get(r, "id")));
-        rows.push(r);
+        const id = str(get(r, "id"));
+        if (id === null || seen.has(id)) continue;
+        seen.add(id);
+        fresh.push(r);
       }
       const next = str(get(answer, "next"));
-      const end = next === null ? null : Number(next.slice(0, next.indexOf(":")));
-      // Never splice old `data.shared(topic)` tail while `archivedRows` is unconfirmed post-boundary.
-      const held = end === null || !this.#core.store.isAuthorized(topic)
-        ? []
-        : arr(this.#core.data.shared(topic)).filter((r) => !seen.has(str(get(r, "id"))) && (u64(get(get(r, "archived"), "at")) ?? 0) < end);
-      if (next === null) link.archiveReading = false;
-      this.#core.data.set(topic, [...rows, ...held]);
+      const rawEnd = next === null ? null : Number(next.slice(0, next.indexOf(":")));
+      const end = rawEnd !== null && Number.isFinite(rawEnd) ? rawEnd : null;
+      const floor = next === null ? null : this.#core.views.archiveFloor(address);
+      const boundedDone = floor !== null && end !== null && end < floor;
+      const clearBefore = page === "" && !this.#core.store.isAuthorized(topic);
+      if (next === null || boundedDone) {
+        link.archiveReading = false;
+        link.archiveTask = null;
+        if (boundedDone) {
+          link.archivedCurrent = false;
+          link.archivedFloor = floor;
+        } else {
+          link.archivedFloor = null;
+        }
+      }
+      const nextOrd = this.#core.data.mergeArchivedPage(address, fresh, {
+        seen,
+        prevOrd,
+        upperBound,
+        lowerBound: end,
+        clearBefore,
+        done: next === null,
+      });
       this.#core.confirmWorkspaceAuth?.(ws, topic, readGen);
       this.#retell(address, asked);
-      if (next === null) this.onChange(address, "link");
-      else this.#enqueue(address, `archived/${next}`, Priority.background, this.#archivedFrom(address, topic, next, rows, null, 0, readGen));
+      if (next === null || boundedDone) {
+        this.onChange(address, "link");
+      } else if (this.#links.get(address) === link && link.archiveSweep === sweep && this.#core.store.inUse(topic)) {
+        this.#enqueueArchived(
+          address,
+          `archived/${next}`,
+          Priority.background,
+          this.#archivedFrom(address, topic, next, sweep, seen, nextOrd, end, null, 0, readGen),
+        );
+      } else {
+        stopped(null);
+      }
     }));
   }
 
@@ -2256,7 +2619,7 @@ export class StationsSync {
         const part = dayOf(changed, offset);
         const put = (answer: unknown) => {
           const held = this.#core.data.shared(topic);
-          if (holdsWhole(held, from) && sameDetailCoverage(held, answer)) return withPart(held, answer, part.day, part.from);
+          if (holdsWhole(held, from) && sameDetailCoverage(held, answer) && sameOwnersCoverage(held, answer, part.day)) return withPart(held, answer, part.day, part.from);
           // What is held was let go meanwhile: read whole as it is shown next.
           if (link) {
             link.usageCurrent = false;
@@ -2418,7 +2781,7 @@ export class StationsSync {
         // (of the rest, a batch its station will not answer is let go of with this sweep: put back, it would be asked
         // again as its workspace is switched to, each time)
         if (!idle || retried) putBack();
-        if (e.status === 404 && e.message.startsWith("no route ")) {
+        if (e.status === 404 && noRoute(e)) {
           link.batchRefused = this.#core.host.nowMs();
           return idle ? undefined : yield* this.#historyEach(address);
         }
@@ -2608,7 +2971,7 @@ export class StationsSync {
   /// never pushed, read when a history's step is opened. A person waits on it (Priority.asked: never behind what is
   /// kept current), and it is tried while the station seems away too: what went wrong is theirs to see.
   detail(address: string, key: string, from: number, to: number): Effect.Effect<void, CoreError> {
-    const work = Effect.suspend(() => (this.#links.has(address) ? Effect.asVoid(this.channels.read(transcriptOf(address, key), { from, to, whole: true }, { quiet: true })) : Effect.void));
+    const work = Effect.suspend(() => (this.#links.has(address) ? Effect.asVoid(this.channels.read(transcriptOf(address, key), { from, to, whole: true }, { quiet: true, wake: true })) : Effect.void));
     return Deferred.await(this.#enqueue(address, `detail/${key}/${from}-${to}`, Priority.asked, work));
   }
 
@@ -2977,6 +3340,7 @@ export class StationsSync {
         this.#dropChatPeek(address, { threads: [thread] });
         const link = this.#links.get(address);
         if (link?.own) {
+          link.marksDirtyGen++;
           const whole = link.own.threadMark("hidden", thread, hidden);
           link.pendingMarks.set(`hidden\0${thread}`, { kind: "hidden", k: String(thread), v: hidden ? "1" : null });
           return this.#remake(address, whole ? { whole: true } : { threads: [thread] });
@@ -2990,6 +3354,7 @@ export class StationsSync {
         if (thread === null || typeof muted !== "boolean") return;
         const link = this.#links.get(address);
         if (link?.own) {
+          link.marksDirtyGen++;
           const whole = link.own.threadMark("muted", thread, muted);
           link.pendingMarks.set(`muted\0${thread}`, { kind: "muted", k: String(thread), v: muted ? "1" : null });
           return this.#remake(address, whole ? { whole: true } : { threads: [thread] });
@@ -3003,6 +3368,7 @@ export class StationsSync {
         const at = u64(get(data, "at"));
         const link = this.#links.get(address);
         if (link?.own && session !== null) {
+          link.marksDirtyGen++;
           link.own.pin(session, at);
           link.pendingMarks.set(`pin\0${session}`, { kind: "pin", k: session, v: at === null ? null : String(at) });
           // (a row of the list its station makes is its agent's, by its key)
@@ -3017,6 +3383,7 @@ export class StationsSync {
         if (thread === null || n === null) return;
         const link = this.#links.get(address);
         if (link?.own) {
+          link.marksDirtyGen++;
           link.own.letGo(thread, n);
           link.pendingMarks.set(`dismissed\0${thread}:${n}`, { kind: "dismissed", k: `${thread}:${n}`, v: "1" });
           return this.#remake(address, { threads: [thread] });
@@ -3029,6 +3396,7 @@ export class StationsSync {
         if (thread === null || typeof get(data, "kept") !== "boolean") return;
         const link = this.#links.get(address);
         if (link?.own) {
+          link.marksDirtyGen++;
           const kept = get(data, "kept") === true;
           link.own.threadMark("kept", thread, kept);
           link.pendingMarks.set(`kept\0${thread}`, { kind: "kept", k: String(thread), v: kept ? "1" : null });
@@ -3070,6 +3438,7 @@ export class StationsSync {
           }
         }
         if (id !== null) this.#dropChatPeek(address, { sessions: [id] });
+        if (link) link.sharedDirtyGen++;
         if (id === null || !link?.sharedRows) return;
         this.#sharedPut(link, id, data as Record<string, any>);
         return this.#remake(address, { ids: [id] });
@@ -3078,6 +3447,7 @@ export class StationsSync {
         const id = str(get(data, "id"));
         const link = this.#links.get(address);
         if (id !== null) this.#dropChatPeek(address, { sessions: [id] });
+        if (link) link.sharedDirtyGen++;
         if (id === null || !link?.sharedRows) return;
         this.#sharedPut(link, id, undefined);
         return this.#remake(address, { ids: [id] });
@@ -3126,6 +3496,8 @@ export class StationsSync {
         const ws = ofAddress(address);
         const curGen = core.store.authGen.workspaceAuthGen(ws);
         if (streamReadGen === undefined || curGen !== streamReadGen) return;
+        const ovLink = this.#links.get(address);
+        if (ovLink) ovLink.overviewDirtyGen++;
         core.data.set(t, data);
         core.confirmWorkspaceAuth?.(ws, t, streamReadGen);
         return;
@@ -3138,9 +3510,20 @@ export class StationsSync {
         const set = isObject(get(data, "set")) ? (get(data, "set") as Record<string, unknown>) : null;
         const rawDel = get(data, "del");
         const del = Array.isArray(rawDel) ? rawDel.filter((k): k is string => typeof k === "string") : null;
-        if (core.data.patchOverview(address, set, del)) {
+        const rawPP = get(data, "profilesPatch");
+        const malformedPP = rawPP !== undefined && rawPP !== null && (!isObject(rawPP) || !Array.isArray(rawPP.set));
+        const profilesPatch = isObject(rawPP) && Array.isArray(rawPP.set) ? { set: rawPP.set as unknown[] } : null;
+        const prev = core.data.syncTag(address, "overview");
+        if (!malformedPP && core.data.patchOverview(address, set, del, profilesPatch)) {
+          // If patchOverview modified the doc it already cleared sync_tag; bump overviewDirtyGen whenever sync_tag went away.
+          if (prev !== null && core.data.syncTag(address, "overview") === null) {
+            const ovLink = this.#links.get(address);
+            if (ovLink) ovLink.overviewDirtyGen++;
+          }
           core.confirmWorkspaceAuth?.(ws, t, streamReadGen);
         } else if (!this.#core.scheduler.queued(address, `${address} overview`)) {
+          const ovLink = this.#links.get(address);
+          if (ovLink) ovLink.overviewDirtyGen++;
           this.#enqueue(address, "overview", Priority.shown, this.#read(address, t, "/overview"));
         }
         return;
@@ -3234,6 +3617,7 @@ export class StationsSync {
           return;
         }
         // A full shared-list read may have started before this scoped answer: replay this removal over its result.
+        l.sharedDirtyGen++;
         this.#retold.told(address, "chat-shared-removed", { id: rowId }, readGen);
         if (l.sharedRows?.has(rowId) || l.sidecarIds.has(rowId)) this.#sharedPut(l, rowId, undefined);
         l.rows.rows.delete(rowId);
@@ -3270,6 +3654,10 @@ export class StationsSync {
       const refusedByBuild = link.build !== null && meta?.noRouteBuild === link.build;
       const refusedInMemory = link.sharedChangesRefused !== null && this.#core.host.nowMs() - link.sharedChangesRefused < CHANGES_RETRY_MS;
       const refused = refusedByBuild || (link.build === null && refusedInMemory) || (link.build !== null && meta?.noRouteBuild === null && refusedInMemory);
+      const startSharedDirty = link.sharedDirtyGen;
+      const hasConcurrentShared = () =>
+        link.sharedDirtyGen !== startSharedDirty ||
+        this.#retold.since(asked, address).some((ev) => SHARED_RETOLD.has(ev.name));
       const scheduleRetry = () => {
         if (stale()) return;
         if (attempt < READ_RETRIES) {
@@ -3279,6 +3667,92 @@ export class StationsSync {
           this.#core.runner.fork(again, link.scoped);
         }
       };
+      const applyWholeArray = (rows: unknown[], etag: string | null) => {
+        link.sharedRows = new Map();
+        link.sharedThreads.clear();
+        link.sidecarIds = new Set();
+        link.sharedDelta = null;
+        for (const r of rows) if (isObject(r) && typeof get(r, "id") === "string") this.#sharedPut(link, get(r, "id") as string, r as Record<string, any>);
+        const currentSelves = link.own?.selves ?? meta?.selves ?? [];
+        const scopeMe = this.#me(address);
+        link.pendingSharedTag =
+          !hasConcurrentShared() && etag !== null && scopeMe !== null && (!link.marksPending && link.own !== null)
+            ? { etag, scope: sharedScope(scopeMe, currentSelves) }
+            : !hasConcurrentShared() && etag !== null && scopeMe !== null && meta !== null
+              ? { etag, scope: sharedScope(scopeMe, meta.selves) }
+              : null;
+        this.#retell(address, asked, true);
+        this.#made(address, { whole: true });
+        this.#core.confirmWorkspaceAuth?.(ws, { topic: "chatRows", station: address }, readGen);
+        this.#paid(address, link, "shared", epoch);
+      };
+
+      const savedSharedTag = this.#core.data.syncTag(address, "shared");
+      const listedChats = this.#core.data.of(address)?.listed(address, "chats") === true;
+      const canCheckConditional =
+        !forceWhole &&
+        !refused &&
+        identityValid(meta) &&
+        me !== null &&
+        listedChats &&
+        savedSharedTag !== null &&
+        savedSharedTag.scope === sharedScope(me, meta!.selves) &&
+        link.pendingMarks.size === 0 &&
+        this.#core.views.local.restores(address).length === 0;
+
+      if (canCheckConditional) {
+        let checkTag: string | null = null;
+        const checked = yield* Effect.result(
+          this.requests.call(link.addr, "GET", "/chats?shared=1&check=1", null, {
+            quiet: true,
+            ctx,
+            headers: [[READS, "1"]],
+            held: { tag: savedSharedTag.etag, answer: NOT_MODIFIED },
+            tagged: (tag) => { checkTag = tag; },
+          }),
+        );
+        if (stale()) return;
+        if (checked._tag === "Failure") {
+          const status = checked.failure.status;
+          if (status === 404) {
+            // Smooth fallback when an older station rejects &check=1 with 404.
+          } else if (status === undefined || status >= 500) {
+            unread?.();
+            scheduleRetry();
+            return;
+          } else {
+            unread?.();
+            return;
+          }
+        } else if (checked.success === NOT_MODIFIED) {
+          const raceDirty =
+            hasConcurrentShared() ||
+            link.pendingMarks.size > 0 ||
+            this.#core.views.local.restores(address).length > 0 ||
+            this.#core.data.syncTag(address, "shared")?.etag !== savedSharedTag.etag ||
+            !identityValid(this.#core.data.sharedMeta(address));
+          if (!raceDirty) {
+            const digests = this.#core.data.sharedDigests(address);
+            link.sharedChangesRefused = null;
+            link.sharedRows = new Map();
+            link.sharedThreads.clear();
+            link.sidecarIds = new Set(digests.keys());
+            link.sharedDelta = { changed: new Set(), gone: new Set() };
+            link.pendingSharedTag = savedSharedTag;
+            this.#retell(address, asked, true);
+            this.#made(address, { whole: true });
+            this.#core.confirmWorkspaceAuth?.(ws, { topic: "chatRows", station: address }, readGen);
+            this.#paid(address, link, "shared", epoch);
+            return;
+          }
+          // Concurrent change arrived while 304 check was in flight: fall through to POST /changed/shared or GET /chats?shared=1.
+        } else if (Array.isArray(checked.success)) {
+          // Legacy station ignored &check=1 and answered the whole array directly: use it without a second round trip.
+          applyWholeArray(checked.success, checkTag);
+          return;
+        }
+        // Any non-array object (e.g. {"changed":true}) falls through smoothly to POST /changed/shared delta or whole GET.
+      }
 
       if (!forceWhole && !refused && identityValid(meta)) {
         const digests = this.#core.data.sharedDigests(address);
@@ -3290,11 +3764,12 @@ export class StationsSync {
           }
         }
         if (digests.size > 0) {
-          const changed = yield* Effect.result(this.requests.call(link.addr, "POST", "/changed/shared", { held: Object.fromEntries(digests) }, { quiet: true, ctx, headers: [[READS, "1"]] }));
+          let changedTag: string | null = null;
+          const changed = yield* Effect.result(this.requests.call(link.addr, "POST", "/changed/shared", { held: Object.fromEntries(digests) }, { quiet: true, ctx, headers: [[READS, "1"]], tagged: (tag) => { changedTag = tag; } }));
           if (stale()) return;
           if (changed._tag === "Failure") {
             const status = changed.failure.status;
-            if (status === 404 && changed.failure.message.startsWith("no route ")) {
+            if (status === 404 && noRoute(changed.failure)) {
               link.sharedChangesRefused = this.#core.host.nowMs();
               if (link.build !== null) this.#core.data.setSharedNoRouteBuild(address, link.build);
               // Fall through to whole GET /chats?shared=1.
@@ -3319,6 +3794,7 @@ export class StationsSync {
               this.#core.data.clearSharedBaseline(address);
               link.sidecarIds.clear();
               link.sharedDelta = null;
+              link.pendingSharedTag = null;
               // Fall through to whole GET /chats?shared=1.
             } else if (Array.isArray(order) && Array.isArray(rows)) {
               const changedMap = new Map<string, Record<string, any>>();
@@ -3344,6 +3820,10 @@ export class StationsSync {
                 link.sharedThreads.clear();
                 link.sidecarIds = orderSet;
                 link.sharedDelta = { changed: new Set(changedMap.keys()), gone };
+                link.pendingSharedTag =
+                  !hasConcurrentShared() && changedTag !== null && me !== null
+                    ? { etag: changedTag, scope: sharedScope(me, meta!.selves) }
+                    : null;
                 for (const [id, r] of changedMap) this.#sharedPut(link, id, r);
                 this.#retell(address, asked, true);
                 this.#made(address, { whole: true });
@@ -3358,9 +3838,11 @@ export class StationsSync {
         this.#core.data.clearSharedBaseline(address);
         link.sidecarIds.clear();
         link.sharedDelta = null;
+        link.pendingSharedTag = null;
       }
 
-      const answer = yield* Effect.result(this.requests.call(link.addr, "GET", "/chats?shared=1", null, { quiet: true, ctx }));
+      let wholeTag: string | null = null;
+      const answer = yield* Effect.result(this.requests.call(link.addr, "GET", "/chats?shared=1", null, { quiet: true, ctx, tagged: (tag) => { wholeTag = tag; } }));
       if (stale()) return;
       if (answer._tag === "Failure") {
         unread?.();
@@ -3368,26 +3850,39 @@ export class StationsSync {
         return;
       }
       if (!Array.isArray(answer.success)) return unread?.();
-      link.sharedRows = new Map();
-      link.sharedThreads.clear();
-      link.sidecarIds = new Set();
-      link.sharedDelta = null;
-      for (const r of answer.success) if (isObject(r) && typeof get(r, "id") === "string") this.#sharedPut(link, get(r, "id") as string, r as Record<string, any>);
-      this.#retell(address, asked, true);
-      this.#made(address, { whole: true });
-      this.#core.confirmWorkspaceAuth?.(ws, { topic: "chatRows", station: address }, readGen);
-      this.#paid(address, link, "shared", epoch);
+      applyWholeArray(answer.success, wholeTag);
     }));
   }
 
-  #marksWhole(address: string, ctx: SpanContext | null = null, unread?: () => void, attempt = 0): Effect.Effect<void, CoreError> {
+  #marksWhole(address: string, ctx: SpanContext | null = null, unread?: () => void, attempt = 0, forceWhole = false): Effect.Effect<void, CoreError> {
     return this.#asked((asked) => Effect.gen({ self: this }, function* () {
       const link = this.#links.get(address);
       if (!link || !this.reachable(address)) return unread?.();
       const gen = link.generation;
       const epoch = link.cursor.epoch;
       const readGen = this.#core.store.authGen.workspaceAuthGen(ofAddress(address));
-      const answer = yield* Effect.result(this.requests.call(link.addr, "GET", "/chats?marks=1&own=1", null, { quiet: true, ctx }));
+      const me = this.#me(address);
+      const savedMarksTag = !forceWhole && me !== null ? this.#core.data.syncTag(address, "marks") : null;
+      const savedMarksSnapshot = me !== null ? this.#core.data.sharedMarksSnapshot(address) : null;
+      const canConditionalMarks =
+        me !== null &&
+        savedMarksTag !== null &&
+        savedMarksTag.scope === marksScope(me) &&
+        savedMarksSnapshot !== null &&
+        savedMarksSnapshot.me === me &&
+        link.pendingMarks.size === 0 &&
+        link.pendingScopedMarks.sessions.size === 0 &&
+        link.pendingScopedMarks.threads.size === 0;
+      const startMarksDirty = link.marksDirtyGen;
+      let responseTag: string | null = null;
+      const answer = yield* Effect.result(
+        this.requests.call(link.addr, "GET", "/chats?marks=1&own=1", null, {
+          quiet: true,
+          ctx,
+          ...(canConditionalMarks ? { held: { tag: savedMarksTag.etag, answer: NOT_MODIFIED } } : {}),
+          tagged: (tag) => { responseTag = tag; },
+        }),
+      );
       if (this.#links.get(address) !== link || this.#core.data.of(address) === undefined) return;
       if (this.#core.store.authGen.workspaceAuthGen(ofAddress(address)) !== readGen) return;
       if (answer._tag === "Failure") {
@@ -3410,10 +3905,41 @@ export class StationsSync {
         }
         return yield* Effect.fail(answer.failure);
       }
+      const concurrentMarks =
+        link.marksDirtyGen !== startMarksDirty ||
+        link.pendingMarks.size > 0 ||
+        link.pendingScopedMarks.sessions.size > 0 ||
+        link.pendingScopedMarks.threads.size > 0 ||
+        this.#retold.since(asked, address).some((ev) => MARKS_RETOLD.has(ev.name));
+      if (answer.success === NOT_MODIFIED) {
+        if (
+          concurrentMarks ||
+          me === null ||
+          savedMarksTag === null ||
+          savedMarksSnapshot === null ||
+          this.#core.data.syncTag(address, "marks")?.etag !== savedMarksTag.etag
+        ) {
+          // In-flight mark event or local write arrived while 304 was in flight: re-read unconditionally without losing or overwriting new state.
+          if (link.generation === gen) {
+            link.pendingMarksTag = null;
+            this.#enqueue(address, "chats", Priority.background, this.#marksWhole(address, null, unread, attempt, true));
+          }
+          return;
+        }
+        link.marksPending = false;
+        link.own = new OwnHeld(savedMarksSnapshot.marks, me);
+        link.pendingMarksTag = savedMarksTag;
+        this.#retell(address, asked, false, false);
+        this.#made(address, { whole: true });
+        this.#paid(address, link, "chats", epoch);
+        return;
+      }
       const marks = marksOf(answer.success);
       if (marks === null) return yield* Effect.fail(new CoreError("bad_response", t("station.core.invalidReply")));
+      const nowMe = this.#me(address) ?? "";
       link.marksPending = false;
-      link.own = new OwnHeld(marks, this.#me(address) ?? "");
+      link.own = new OwnHeld(marks, nowMe);
+      link.pendingMarksTag = !concurrentMarks && responseTag !== null && nowMe !== "" ? { etag: responseTag, scope: marksScope(nowMe) } : null;
       this.#retell(address, asked, false, false);
       this.#made(address, { whole: true });
       this.#paid(address, link, "chats", epoch);
@@ -3469,16 +3995,25 @@ export class StationsSync {
       if (!whole && scope.sessions.length === 0 && scope.threads.length === 0) return;
       const query = whole ? "" : [...scope.sessions.map((k) => `&session=${encode(k)}`), ...scope.threads.map((id) => `&thread=${id}`)].join("");
       const readGen = this.#core.store.authGen.workspaceAuthGen(ofAddress(address));
-      const read = marksOf(yield* this.requests.call(link.addr, "GET", `/chats?marks=1&own=1${query}`, null, { quiet: true }));
+      const startMarksDirty = link.marksDirtyGen;
+      let responseTag: string | null = null;
+      const read = marksOf(yield* this.requests.call(link.addr, "GET", `/chats?marks=1&own=1${query}`, null, { quiet: true, ...(whole ? { tagged: (tag) => { responseTag = tag; } } : {}) }));
       if (read === null || !link.own || this.#links.get(address) !== link || this.#core.data.of(address) === undefined) return;
       if (this.#core.store.authGen.workspaceAuthGen(ofAddress(address)) !== readGen) return;
       let remakeWhole = whole;
       if (whole) {
+        const nowMe = this.#me(address) ?? "";
         link.marksPending = false;
-        link.own = new OwnHeld(read, this.#me(address) ?? "");
+        link.own = new OwnHeld(read, nowMe);
+        const concurrentMarks =
+          link.marksDirtyGen !== startMarksDirty ||
+          link.pendingMarks.size > 0 ||
+          this.#retold.since(asked, address).some((ev) => MARKS_RETOLD.has(ev.name));
+        link.pendingMarksTag = !concurrentMarks && responseTag !== null && nowMe !== "" ? { etag: responseTag, scope: marksScope(nowMe) } : null;
         // (all the marks: what a reading's read of them could not bring, as `#marksWhole`'s)
         this.#paid(address, link, "chats", epoch);
       } else {
+        link.marksDirtyGen++;
         if (!link.own.scoped(read, scope)) remakeWhole = true;
         for (const s of scope.sessions) link.pendingScopedMarks.sessions.add(s);
         for (const t of scope.threads) link.pendingScopedMarks.threads.add(t);
@@ -3505,10 +4040,17 @@ export class StationsSync {
     return w.whole || w.ids.size > 0 || w.threads.size > 0;
   }
 
-  /// A row of the list its station makes, as read or told (undefined: gone), and which row its thread's.
+  /// A row of the list its station makes, as read or told (undefined: gone), and which row(s) belong to its thread.
   #sharedPut(link: Link, id: string, row: Record<string, any> | undefined): void {
-    const was = u64(link.sharedRows!.get(id)?.thread);
-    if (was !== null && link.sharedThreads.get(was) === id) link.sharedThreads.delete(was);
+    const prev = link.sharedRows!.get(id);
+    const was = u64(prev?.thread) ?? u64(get(prev?.origin, "thread"));
+    if (was !== null) {
+      const ids = link.sharedThreads.get(was);
+      if (ids !== undefined) {
+        ids.delete(id);
+        if (ids.size === 0) link.sharedThreads.delete(was);
+      }
+    }
     if (row === undefined) {
       link.sharedRows!.delete(id);
       link.sidecarIds.delete(id);
@@ -3524,8 +4066,15 @@ export class StationsSync {
         link.sharedDelta.changed.add(id);
       }
     }
-    const thread = u64(row?.thread);
-    if (thread !== null) link.sharedThreads.set(thread, id);
+    const thread = u64(row?.thread) ?? u64(get(row?.origin, "thread"));
+    if (thread !== null) {
+      let ids = link.sharedThreads.get(thread);
+      if (ids === undefined) {
+        ids = new Set();
+        link.sharedThreads.set(thread, ids);
+      }
+      ids.add(id);
+    }
   }
 
   #made(address: string, rows: Rows): void {
@@ -3558,13 +4107,19 @@ export class StationsSync {
     const wantedThreads = new Set(w.threads);
     const ids = new Set(w.ids);
     for (const thread of wantedThreads) {
-      let id = link.sharedThreads.get(thread);
-      if (id === undefined && hasSidecarOnly) {
-        const existing = data.chatOfThread(address, thread);
-        const found = str(get(existing, "id"));
-        if (found !== null) id = found;
+      const mapped = link.sharedThreads.get(thread);
+      if (mapped !== undefined) {
+        for (const id of mapped) ids.add(id);
       }
-      if (id !== undefined) ids.add(id);
+      if (hasSidecarOnly) {
+        const direct = data.chatOfThread(address, thread);
+        const directId = str(get(direct, "id"));
+        if (directId !== null) ids.add(directId);
+        for (const row of data.chatsOfOriginThread(address, thread)) {
+          const found = str(get(row, "id"));
+          if (found !== null) ids.add(found);
+        }
+      }
     }
     const extraReproject = { ids, threads: wantedThreads };
     const whole = w.whole;
@@ -3590,14 +4145,17 @@ export class StationsSync {
       const next = Object.freeze(reprojectChatRow(existing, sc, own, words));
       return { row: next, place: sharedPlace(next) };
     };
-    const clearPendingMarks = () => {
+      const clearPendingMarks = () => {
       link.pendingMarks.clear();
       link.pendingScopedMarks.sessions.clear();
       link.pendingScopedMarks.threads.clear();
+      link.pendingSharedTag = undefined;
+      link.pendingMarksTag = undefined;
     };
 
     if (link.sharedDelta !== null) {
       const delta = link.sharedDelta;
+      const tags = { shared: link.pendingSharedTag ?? null, marks: link.pendingMarksTag ?? null };
       link.sharedDelta = null;
       const reprojectAll = meta === null || meta.lang !== lang || meta.hiddenKnown !== nextMeta.hiddenKnown || meta.mutedKnown !== nextMeta.mutedKnown;
       const changed: { row: Record<string, any>; place: number; sidecar: SharedSidecar }[] = [];
@@ -3608,7 +4166,7 @@ export class StationsSync {
         changed.push({ row, place: sharedPlace(row), sidecar: sidecarOf(shared, digest(shared)) });
       }
       link.rows.whole = wholeKey;
-      data.applySharedChanged(address, changed, [...delta.gone], reprojectAll, reprojectRow, link.own, nextMeta, extraReproject);
+      data.applySharedChanged(address, changed, [...delta.gone], reprojectAll, reprojectRow, link.own, nextMeta, extraReproject, tags);
       clearPendingMarks();
       return;
     }
@@ -3616,11 +4174,12 @@ export class StationsSync {
     // Whole where what every row reads changed (the marks read whole, whose rows they are, the words) or the list was
     // read; else each row by its key, at its place (sharedPlace), nothing else looked at.
     if (whole || link.rows.whole !== wholeKey) {
+      const tags = { shared: link.pendingSharedTag ?? null, marks: link.pendingMarksTag ?? null };
       if (!hasSidecarOnly) {
         const list = rowsShared(link.sharedRows.values(), link.own, me, words, link.rows);
         const sidecars = new Map<string, SharedSidecar>();
         for (const [id, shared] of link.sharedRows) sidecars.set(id, sidecarOf(shared, digest(shared)));
-        data.setSharedChats(address, list, list.map(sharedPlace), sidecars, link.own, nextMeta);
+        data.setSharedChats(address, list, list.map(sharedPlace), sidecars, link.own, nextMeta, tags);
         clearPendingMarks();
         return;
       }
@@ -3631,7 +4190,7 @@ export class StationsSync {
       }
       const reprojectAll = meta === null || meta.lang !== lang || meta.hiddenKnown !== nextMeta.hiddenKnown || meta.mutedKnown !== nextMeta.mutedKnown || link.rows.whole !== wholeKey;
       link.rows.whole = wholeKey;
-      data.applySharedChanged(address, changed, [], reprojectAll, reprojectRow, link.own, nextMeta, extraReproject);
+      data.applySharedChanged(address, changed, [], reprojectAll, reprojectRow, link.own, nextMeta, extraReproject, tags);
       clearPendingMarks();
       return;
     }
@@ -3754,6 +4313,7 @@ export class StationsSync {
     // says it again (a read whose event never came left its row unread, 2026-11-10).
     const link = this.#links.get(address);
     if (link?.own) {
+      link.marksDirtyGen++;
       link.own.read(thread, n);
       link.pendingMarks.set(`read\0${thread}`, { kind: "read", k: String(thread), v: String(link.own.reads.get(thread) ?? n) });
     }
@@ -3861,16 +4421,19 @@ export class StationsSync {
     return this.#links.get(address)?.jobsAsked.has(id) === true;
   }
 
-  /// An agent's session asked for (a chat opened by it) with no detail held of it: one the station's list read has not
-  /// (made since, or a reference the station has no chat for), or one the sweep has not brought yet (not among those it
-  /// brings first, PRIORITY_SESSIONS). Read at once, so the page has it or the station's no as its error: else the page would wait
-  /// for good (2026-11-12). Asked as the topic starts (topics.ts `start`) and as the list comes, of those shown then.
+  /// An agent's session asked for (a chat opened by it) with no detail held of it, or an unlisted session (archived
+  /// or absent from the active list) not yet reconciled on this link: read once on open so stale cached turns/status
+  /// refresh against the station without re-reading every list sweep (2026-11-12). Asked as the topic starts
+  /// (topics.ts `start`) and as the list comes, of those shown then.
   unlisted(address: string, key: string | null = null): void {
     const data = this.#core.data;
-    if (!this.#links.has(address) || !data.listed(address, "sessions")) return;
+    const link = this.#links.get(address);
+    if (!link || !data.listed(address, "sessions")) return;
     const keys = key !== null ? [key] : this.#core.store.liveTopics().filter((t) => t.topic === "session" && t.station === address && this.#core.store.inUse(t)).map((t) => t.key as string);
     for (const k of keys) {
-      if (data.shared({ topic: "session", station: address, key: k }) !== undefined) continue;
+      const held = data.shared({ topic: "session", station: address, key: k }) !== undefined;
+      if (held && (data.listedSummary(address, k) !== undefined || link.unlistedRead.has(k))) continue;
+      if (data.listedSummary(address, k) === undefined) link.unlistedRead.add(k);
       this.#enqueue(address, `session/${k}`, Priority.shown, this.#session(address, k));
     }
   }
@@ -4147,7 +4710,8 @@ export class StationsSync {
             break;
           case "archivedRows":
             link.archivedCurrent = false;
-            this.#enqueue(address, "archived", Priority.shown, this.#archived(address));
+            link.archivedFloor = null;
+            if (this.#core.store.inUse(t)) this.#enqueueArchived(address, "archived", Priority.shown, this.#archived(address));
             break;
           case "stationUsage":
             link.usageCurrent = false;
@@ -4207,11 +4771,16 @@ export class StationsSync {
     return Effect.gen({ self: this }, function* () {
       const reads: [string, Effect.Effect<void, CoreError>][] = [];
       const read = (what: string, topic: Topic, path: string) => reads.push([what, this.#read(address, topic, path)]);
+      // Another station the write changed (`overview`'s `also`): its overview read beside, never failing the write.
+      let also: string | null = null;
       const rows = () => reads.push(["chats", this.#chats(address)]);
       // The archive: read again before the call answers only while a page shows it, else marked to be (#archivedChanged).
       const archived = () => {
         const link = this.#links.get(address);
-        if (link) link.archivedCurrent = false;
+        if (link) {
+          link.archivedCurrent = false;
+          link.archivedFloor = null;
+        }
         if (this.#core.store.inUse({ topic: "archivedRows", station: address })) reads.push(["archived", this.#archived(address)]);
       };
       switch (effect.kind) {
@@ -4262,6 +4831,7 @@ export class StationsSync {
           break;
         case "overview":
           read("overview", { topic: "overview", station: address }, "/overview");
+          if (effect.also !== undefined && effect.also !== address) also = effect.also;
           break;
         case "slack":
           read("overview", { topic: "overview", station: address }, "/overview");
@@ -4310,16 +4880,20 @@ export class StationsSync {
       if (told !== undefined) {
         const ws = ofAddress(address);
         if (this.#core.store.authGen.workspaceAuthGen(ws) === readGen) {
+          const ovLink = this.#links.get(address);
+          if (ovLink) ovLink.overviewDirtyGen++;
           const t = { topic: "overview", station: address };
           this.#core.data.set(t, told);
           this.#core.confirmWorkspaceAuth?.(ws, t, readGen);
           reads.splice(0, reads.length, ...reads.filter(([what]) => what !== "overview"));
         }
       }
-      yield* Effect.all(
-        reads.map(([what, work]) => Effect.ignore(this.ask(address, what, work), { log: "Unhandled", message: "station read" })),
-        { concurrency: "unbounded", discard: true },
-      );
+      const asked = reads.map(([what, work]) => Effect.ignore(this.ask(address, what, work), { log: "Unhandled", message: "station read" }));
+      if (also !== null) {
+        const other = also;
+        asked.push(Effect.ignore(this.ask(other, "overview", this.#read(other, { topic: "overview", station: other }, "/overview")), { log: "Unhandled", message: "station read" }));
+      }
+      yield* Effect.all(asked, { concurrency: "unbounded", discard: true });
     });
   }
 
@@ -4380,6 +4954,10 @@ export class StationsSync {
     }).pipe(Effect.ensuring(Effect.sync(() => watch?.drop())));
   }
 
+  sleeping(address: string): boolean {
+    return this.requests.wire.sleeping?.(StationAddr.parse(address)) === true;
+  }
+
   /// A person's message into a thread; answers its entry number as the station takes it.
   post(address: string, thread: number, message: unknown, ctx: SpanContext | null, idempotency?: string): Effect.Effect<number, CoreError> {
     return Effect.gen({ self: this }, function* () {
@@ -4422,7 +5000,7 @@ export class StationsSync {
   readPosition(address: string, thread: number): number | null {
     const position = this.#core.data.readPosition(address, thread);
     const link = this.#links.get(address);
-    const hasShared = link?.sharedThreads.has(thread) || (link !== undefined && link.sidecarIds.size > 0 && this.#core.data.chatOfThread(address, thread) !== undefined);
+    const hasShared = link?.sharedThreads.has(thread) || (link !== undefined && link.sidecarIds.size > 0 && (this.#core.data.chatOfThread(address, thread) !== undefined || this.#core.data.chatsOfOriginThread(address, thread).length > 0));
     if (position === null || !hasShared || link?.own == null) return position;
     return Math.min(position, link.own.reads.get(thread) ?? 0);
   }
@@ -4442,6 +5020,7 @@ export class StationsSync {
 
   /// Lets go of every link (the core closes).
   close(): void {
+    this.#cancelFreshDeadline();
     this.#chatPeekVersion.clear();
     this.relays.close();
     this.#links.close();

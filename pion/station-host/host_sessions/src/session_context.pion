@@ -1,9 +1,12 @@
+import "readops_local"
 import "base_codec"
 import "host_mesh"
 import "host_runtime"
 import "host_upkeep"
+import "readops_core"
 import "sql_db"
 import "station_drivers"
+import "station_sys"
 
 // A session's context cleared by a person (hub.ts `clear`, the actor's `clear_now`), and what its next conversation is
 // told (actor.ts `openAgent` `wasCleared`, afresh.ts `toldCleared`, `toldLongChat`, instructions.ts `cleared`,
@@ -56,23 +59,30 @@ fn told_addresses(told : (Array[(Int64,String)],Bool)) -> Array[String] {
 // one with no conversation of its runtime now that ran in one before (actor.ts `wasCleared`).
 fn cleared_note(db : sql_db::Db, owner : TurnOwner, key : String) -> Option[String] {
   let k = base_codec::json_str(key)
-  let cleared = match db.first("SELECT 1 FROM sessions s WHERE s.key=?1 AND COALESCE(s.runtime_session_id,'')='' AND EXISTS (SELECT 1 FROM runtime_sessions r WHERE r.session_key=s.key)",[k]) {
-    Ok(Some(_)) => true
-    _ => false
+  match db.first("SELECT 1 FROM sessions s WHERE s.key=?1 AND COALESCE(s.runtime_session_id,'')='' AND EXISTS (SELECT 1 FROM runtime_sessions r WHERE r.session_key=s.key)",[k]) {
+    Ok(Some(_)) => ()
+    _ => return None
   }
-  if !cleared { let _ = owner.read_back.remove(key); return None }
+  let read_back = owner.read_back.get(key).unwrap_or(false)
   let none : Array[(Int64,String)] = []
   let told = match threads_told_of(db,key) { Ok(t) => t; Err(_) => (none,false) }
   let threads = told_addresses(told)
   let list = threads.join(", ")
-  // (kept until the turn it is told to starts: `start_runner` lets it go, a start that failed tells it again)
-  let read_back = owner.read_back.get(key).unwrap_or(false)
   let note = if read_back {
     "This is a new conversation: your earlier one in this session is no longer used. Before you act on what comes below, read back from it what you need: session_history with chat " + key + " (the latest entries first; older ones with before)" + (if threads.length() == 0 { "" } else { ", and chat_history for " + list }) + "."
   } else {
     "People cleared your context: this is a new conversation in the same chat, and your earlier one in this session is no longer loaded. Read the chat back before you act on what comes below" + (if threads.length() == 0 { "" } else { ": chat_history for " + list }) + ". Your earlier work (session_history with chat " + key + ") is not to be read back by default: only when you need something from it."
   }
   // (a long chat's people's words read back too: afresh.ts `toldLongChat`)
+  match told_long_chat(db, key) {
+    Some(long) => Some(note + "\n\n" + long)
+    None => Some(note)
+  }
+}
+
+fn told_long_chat_of(db : sql_db::Db, told : (Array[(Int64,String)],Bool)) -> Option[String] {
+  let threads = told_addresses(told)
+  let list = threads.join(", ")
   let mut count = 0L
   for t in told.0 {
     match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread = ?1 AND kind = 'message' AND letter IS NULL",[sql_db::int64_to_json(t.0)]) {
@@ -80,9 +90,105 @@ fn cleared_note(db : sql_db::Db, owner : TurnOwner, key : String) -> Option[Stri
       _ => ()
     }
   }
-  if count <= LONG_CHAT { return Some(note) }
-  let long = "This chat is long (" + count.to_string() + " messages), and most of it is no longer in front of you. Before you go on, read back what people said in it" + (if threads.length() == 0 { "" } else { " (chat_history for " + list + ", older pages with before)" }) + ": their requests, decisions and corrections from the start. Check that what you are doing still follows them, so that you do not drift from what they asked."
-  Some(note + "\n\n" + long)
+  if count <= LONG_CHAT { return None }
+  Some("This chat is long (" + count.to_string() + " messages), and most of it is no longer in front of you. Before you go on, read back what people said in it" + (if threads.length() == 0 { "" } else { " (chat_history for " + list + ", older pages with before)" }) + ": their requests, decisions and corrections from the start. Check that what you are doing still follows them, so that you do not drift from what they asked.")
+}
+
+fn told_resume_lost(db : sql_db::Db, key : String, already_has_long~ : Bool = false, terminal~ : Option[String] = None) -> String {
+  let none : Array[(Int64, String)] = []
+  let told = match threads_told_of(db, key) { Ok(t) => t; Err(_) => (none, false) }
+  let lost = station_drivers::resume_lost(key, told_addresses(told), terminal=terminal)
+  if already_has_long { return lost }
+  match told_long_chat_of(db, told) {
+    Some(long) => long + "\n\n" + lost
+    None => lost
+  }
+}
+
+fn acp_resume_lost_from_disk(data : String, key : String, already_has_long~ : Bool = false) -> String {
+  if data != "" {
+    let path = data + "/stillfail.db"
+    if station_sys::lstat_raw(path).is_some() {
+      match sql_db::Db::attach(path, wait_ms=250) {
+        Ok(rdb) => {
+          let note = told_resume_lost(rdb, key, already_has_long=already_has_long)
+          rdb.close()
+          return note
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  station_drivers::resume_lost(key, [])
+}
+
+fn told_long_chat(db : sql_db::Db, key : String) -> Option[String] {
+  let none : Array[(Int64,String)] = []
+  let told = match threads_told_of(db,key) { Ok(t) => t; Err(_) => (none,false) }
+  told_long_chat_of(db, told)
+}
+
+// `long-chat.test.ts`: when context compacts in a long chat (> LONG_CHAT messages), steer the active
+// steerable turn immediately with a station notice; otherwise (or if steer is refused) queue a one-shot
+// note to prepend to the next prompt in `start_runner`, consumed only once `Request::Written` confirms delivery.
+fn handle_compacted(db : sql_db::Db, owner : TurnOwner, key : String, turn : String) -> Bool {
+  let long_note = match told_long_chat(db, key) {
+    Some(n) => n
+    None => return false
+  }
+  match owner.active.get(key) {
+    Some(run) if (turn == "" || run.turn == turn) && run.steerable => {
+      let steer_text = "<message via=\"station\">\n" + long_note + "\n</message>"
+      if run.input.try_send(user_line(steer_text)) {
+        return true
+      }
+    }
+    _ => ()
+  }
+  owner.long_chat_pending.set(key, "")
+  true
+}
+
+// `afresh.ts` `startsAfresh`: decides via O(1) `runtime_session_source` point-lookup whether a resumed session must
+// start afresh because its recorded runtime or profile changed.
+fn starts_afresh_for(
+  db : sql_db::Db,
+  key : String,
+  runtime_session_id : String,
+  target_runtime : String,
+  target_profile : String,
+  was_profile : Option[String],
+) -> Option[String] {
+  let k = base_codec::json_str(key)
+  let src = match readops_core::runtime_session_source(db, k, runtime_session_id) {
+    Ok(s) => s
+    Err(_) => None
+  }
+  let runtime_changed = match src {
+    Some(s) => s.runtime != target_runtime
+    None => false
+  }
+  let ran_on : Option[String] = match db.first("SELECT profile FROM runtime_sessions WHERE session_key = ?1 AND id = ?2", [k, base_codec::json_str(runtime_session_id)]) {
+    Ok(Some(r)) => match r.get("profile") { Some(base_codec::Json::Str(p)) => Some(p); _ => None }
+    _ => None
+  }
+  let from_profile = match ran_on { Some(p) => Some(p); None => was_profile }
+  let profile_changed = match from_profile {
+    Some(p) => p != target_profile
+    None => false
+  }
+  if !runtime_changed && !profile_changed { return None }
+  let none : Array[(Int64, String)] = []
+  let told = match threads_told_of(db, key) { Ok(t) => t; Err(_) => (none, false) }
+  let threads = told_addresses(told)
+  let list = threads.join(", ")
+  Some(
+    "This is a new conversation: your earlier one in this session is no longer used. Before you act on what comes below, read back from it what you need: session_history with chat " +
+    key +
+    " (the latest entries first; older ones with before)" +
+    (if threads.length() == 0 { "" } else { ", and chat_history for " + list }) +
+    ".",
+  )
 }
 
 // A prompt line (runner.pion `user_line`) with `note` before what it says (actor.ts `promptFor`).
@@ -105,26 +211,102 @@ fn clear_session(w : World, db : sql_db::Db, owner : TurnOwner, key : String, bo
     Ok(None) => return Err((404,"unknown session " + key))
     Err(e) => return Err((500,e.message))
   }
-  if owner.active.contains(key) || owner.rooms.held(key) { return Err((409,words.tr("station.context.busy",[]))) }
+  if owner.active.contains(key) || owner.rooms.held(key) || has_auth_recheck_waiter(owner, key) { return Err((409,words.tr("station.context.busy",[]))) }
   let left = text_column(row,"runtime_session_id")
   if left == "" { return Err((409,words.tr("station.context.empty",[]))) }
   let read_back = match base_codec::json_parse(if body == "" { "{}" } else { body }) { Ok(j) => prop(j,"readBack") is Bool(true); Err(_) => false }
+  let notice = if read_back { "station.notice.afresh" } else { "station.notice.cleared" }
+  let said = host_upkeep::config_lang(w,owner.data).tr(notice,[])
+  match db.tx(fn(t : sql_db::Db) -> Result[Bool,sql_db::SqlError] {
+    clear_context_in_tx(t,key,left,notice,said,clock_now_ms(w))
+  }) {
+    Ok(true) => { context_cleared(db,owner,key,read_back); Ok(()) }
+    Ok(false) => Err((409,words.tr("station.context.empty",[])))
+    Err(e) => Err((500,e.message))
+  }
+}
+
+// The idle delivery entry uses client/core-ts/src/cache-policy.ts. Every coldAfresh match
+// already meets coldWorth through the explicit choice, zero threshold, or estimated cost.
+// The station's switch is an Antigravity CLI chat's hour's own (`agyColdAfterHour`, cache-policy.ts `stationAfresh`),
+// every other cache's `afreshWhenCold`.
+fn cold_above(row : Map[String,base_codec::Json], settings : base_codec::Json, ctx : UsageContext) -> Option[Double] {
+  let key = if text_column(row,"runtime") == "agy" && ctx.cache_ms == Some(AGY_CACHE_MS) { "agyColdAfterHour" } else { "afreshWhenCold" }
+  match sql_db::row_val(row,"afresh") {
+    Num(n,_) if n != 0.0 => Some(0.0)
+    Num(_,_) => None
+    _ if prop(settings,key) is Bool(true) => Some(json_num_opt(settings,"afreshAbove").unwrap_or(1.0))
+    _ => None
+  }
+}
+
+// An Antigravity CLI chat's hour counts only where the station is set to (`agyColdAfterHour`, cache-policy.ts
+// `agyCacheOver`).
+fn expired_above(ctx : UsageContext, runtime : String, above : Double, now : Double, agy_hour : Bool) -> Option[Double] {
+  match (ctx.at,ctx.cache_ms) {
+    (Some(_),Some(ttl)) if runtime == "agy" && ttl == AGY_CACHE_MS && !agy_hour => None
+    (Some(at),Some(ttl)) if at + ttl <= now => Some(if runtime == "agy" && ttl == AGY_CACHE_MS { 0.0 } else { above })
+    _ => None
+  }
+}
+
+fn maybe_clear_cold_context(w : World, db : sql_db::Db, owner : TurnOwner, row : Map[String,base_codec::Json], key : String, now : Double) -> Result[Bool,sql_db::SqlError] {
+  let left = text_column(row,"runtime_session_id")
+  if left == "" { return Ok(false) }
+  let settings = context_view(config_now(w,owner.data))
+  // (nothing set to go afresh, by the chat or either switch: its usage not read)
+  if sql_db::row_val(row,"afresh") is Null && !(prop(settings,"afreshWhenCold") is Bool(true)) && !(prop(settings,"agyColdAfterHour") is Bool(true)) { return Ok(false) }
+  let ctx = usage_context(db,key,fn(_model : String) -> Option[readops_local::Price] { None })?
+  let above = match cold_above(row,settings,ctx) { Some(v) => v; None => return Ok(false) }
+  if expired_above(ctx,text_column(row,"runtime"),above,now,prop(settings,"agyColdAfterHour") is Bool(true)).is_none() { return Ok(false) }
+  let models = if above > 0.0 { Some(cold_catalog_models(owner.data)) } else { None }
+  let said = host_upkeep::config_lang(w,owner.data).tr("station.notice.afreshCold",[])
+  let cleared = db.tx(fn(t : sql_db::Db) -> Result[Bool,sql_db::SqlError] {
+    recheck_cold_context_in_tx(t,key,left,now.to_int64(),settings,models,said)
+  })?
+  if cleared { context_cleared(db,owner,key,true) }
+  Ok(cleared)
+}
+
+// The counter commits from a different connection. Verify the same conversation and its latest call under the write lock.
+fn recheck_cold_context_in_tx(db : sql_db::Db, key : String, left : String, now : Int64, settings : base_codec::Json, models : Option[Option[base_codec::Json]], said : String) -> Result[Bool,sql_db::SqlError] {
+  let row = match db.first("SELECT runtime_session_id,runtime,afresh,running FROM sessions WHERE key=?1",[base_codec::json_str(key)])? {
+    Some(r) if text_column(r,"runtime_session_id") == left && count_number(r,"running") == 0.0 => r
+    _ => return Ok(false)
+  }
+  let ctx = usage_context(db,key,fn(model : String) -> Option[readops_local::Price] {
+    let snapshot = match models { Some(v) => v; None => return None }
+    match catalog_price4_in(snapshot,model) {
+      Some((input, output, read, write)) => Some(readops_local::Price::{input:input, output:output, cache_read:read, cache_write:Some(write)})
+      None => None
+    }
+  })?
+  let above = match cold_above(row,settings,ctx) { Some(v) => v; None => return Ok(false) }
+  match expired_above(ctx,text_column(row,"runtime"),above,now.to_double(),prop(settings,"agyColdAfterHour") is Bool(true)) {
+    Some(v) if v == 0.0 || ctx.reread_cost.unwrap_or(-1.0) >= v =>
+    clear_context_in_tx(db,key,left,"station.notice.afreshCold",said,now)
+    _ => Ok(false)
+  }
+}
+
+fn clear_context_in_tx(db : sql_db::Db, key : String, left : String, notice : String, said : String, at : Int64) -> Result[Bool,sql_db::SqlError] {
+  let k = base_codec::json_str(key)
+  let id = base_codec::json_str(left)
+  let now = sql_db::int64_to_json(at)
+  let changed = db.run("UPDATE sessions SET compactions=NULL,runtime_session_id=NULL WHERE key=?1 AND runtime_session_id=?2",[k,id])?
+  if changed == 0 { return Ok(false) }
+  let _ = db.run("INSERT INTO runtime_sessions (session_key,id,profile,at,runtime) SELECT key,?2,profile,?3,runtime FROM sessions WHERE key=?1 ON CONFLICT (session_key,id) DO NOTHING",[k,id,now])?
+  let _ = post_session_notice_in_tx(db,said,key,notice,false,at)?
+  Ok(true)
+}
+
+fn context_cleared(db : sql_db::Db, owner : TurnOwner, key : String, read_back : Bool) -> Unit {
   cancel_waiting(owner,key)
   let _ = stop_wait_in_db(db,key)
   let _ = owner.nudging.remove(key)
+  // Keep the cancelled runner's join handle so warm_start waits for its process to exit.
   match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
-  let now = sql_db::int64_to_json(clock_now_ms(w))
-  let done = db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
-    let _ = t.run("INSERT INTO runtime_sessions (session_key, id, profile, at, runtime) VALUES (?1, ?2, NULL, ?3, (SELECT runtime FROM sessions WHERE key = ?1)) ON CONFLICT (session_key, id) DO UPDATE SET profile = COALESCE(excluded.profile, profile)",[k,base_codec::json_str(left),now])?
-    let _ = t.run("UPDATE sessions SET compactions = CASE WHEN runtime_session_id IS NULL THEN compactions ELSE NULL END, runtime_session_id = NULL WHERE key = ?1",[k])?
-    Ok(())
-  })
-  match done { Err(e) => return Err((500,e.message)); Ok(_) => () }
   if read_back { owner.read_back.set(key,true) } else { let _ = owner.read_back.remove(key) }
-  match post_session_notice(w,db,owner.data,key,if read_back { "station.notice.afresh" } else { "station.notice.cleared" }) {
-    Err(e) => Err((500,e.message))
-    Ok(_) => Ok(())
-  }
 }
 
 // The session's runtime started ahead of a message (hub.ts `warm`, the actor's `warm`): a process this host keeps warm
@@ -134,7 +316,7 @@ fn clear_session(w : World, db : sql_db::Db, owner : TurnOwner, key : String, bo
 fn warm_now(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, key : String) -> Result[Unit,String] {
   // (none kept warm here: one started would only be ended again, `trim_warm_runners`)
   if owner.warm_count <= 0 { return Ok(()) }
-  if owner.active.contains(key) || owner.warm.contains(key) || owner.rooms.held(key) { return Ok(()) }
+  if owner.active.contains(key) || owner.warm.contains(key) || owner.rooms.held(key) || has_auth_recheck_waiter(owner, key) { return Ok(()) }
   let row = match db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND running=0",[base_codec::json_str(key)]) {
     Ok(Some(r)) => r
     Ok(None) => return Ok(())
@@ -142,16 +324,21 @@ fn warm_now(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, key : Stri
   }
   let kind = match station_drivers::runtime_kind_from_str(text_column(row,"runtime")) { Some(k) => k; None => return Ok(()) }
   if !is_warm_kind(kind) { return Ok(()) }
-  let bin = match runner_binary(w,owner.assets) { Some(b) if b != "" => b; _ => return Ok(()) }
+  let bin = match runner_binary(w,owner.assets,data=owner.data) { Some(b) if b != "" => b; _ => return Ok(()) }
   let lent = owner.borrow.take(w,owner,text_column(row,"profile"),text_column(row,"runtime"),text_column(row,"ws"))?
-  let (spec,home,instructions) = plan(w,db,owner.data,owner.assets,owner.port,owner.site_instructions,row,lent)?
+  let (spec,home,instructions) = plan(w,db,owner.data,owner.assets,owner.port,owner.site_instructions,row,lent,served_endpoint=model_server_endpoint_for_session(owner,key))?
   let inbox : host_runtime::Mailbox[String] = host_runtime::Mailbox::new(4)?
-  let input = RunnerInput::{compact:false,data:owner.data,profile_home:home,mcp_url:"http://127.0.0.1:"+owner.port.to_string()+"/mcp",credential:text_column(row,"token"),model:asked_model(w,owner.data,row),effort:text_column(row,"effort"),instructions:instructions,resume:text_column(row,"runtime_session_id"),sessions:owner.box,inbox:inbox,events:owner.events,key:key,turn:"",stop:host_runtime::CancelToken::new()}
-  match warm_start(w,s,owner,row,bin,spec,WarmTurn::{input:input,prompt:"",warm_only:true}) {
+  let skills_dir = if is_external_plugin_session(db, key) { None } else { launch_workspace_skills(owner.data, row, home_workspace(w, owner.data)).unwrap_or(None) }
+  let input = RunnerInput::{compact:false,data:owner.data,profile_home:home,mcp_url:"http://127.0.0.1:"+owner.port.to_string()+"/mcp",credential:text_column(row,"token"),model:asked_model(w,db,owner.data,row),effort:text_column(row,"effort"),instructions:instructions,skills_dir:skills_dir,resume:text_column(row,"runtime_session_id"),sessions:owner.box,inbox:inbox,events:owner.events,key:key,turn:"",stop:host_runtime::CancelToken::new()}
+  match warm_start(w,s,owner,row,bin,spec,owner.read_back.contains(key),WarmTurn::{input:input,prompt:"",warm_only:true}) {
     Err(e) => { inbox.release(w); Err(e) }
     Ok(_) => {
-      match owner.warm.get(key) { Some(r) => r.idle_at = clock_monotonic_us() / 1000L; None => () }
+      match owner.warm.get(key) { Some(r) => r.idle_at = owner.mono_ms(); None => () }
       Ok(())
     }
   }
+}
+
+fn carry_slot_key(data : String, key : String) -> String {
+  canonical_db_path(data) + "\u{0}" + key
 }

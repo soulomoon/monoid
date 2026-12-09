@@ -368,7 +368,7 @@ test("the installers pass a rig's command on: `rig:<person>` after the token (an
   const { windowsInstallScript } = await import("../src/install-windows.ts");
   const sh = installScript("https://ember.test");
   assert.match(sh, /case "\$lock" in rig:\*\) rig="\$lock" lock="" ;; esac/);
-  assert.match(sh, /station enroll "\$origin" "\$token" --stay \$\{lock:\+--lock "\$lock"\} \$\{rig:\+--rig "\$\{rig#rig:\}"\}/);
+  assert.match(sh, /station enroll "\$origin" "\$@" --stay \$\{lock:\+--lock "\$lock"\} \$\{rig:\+--rig "\$\{rig#rig:\}"\}/);
   const ps = windowsInstallScript("https://ember.test");
   assert.match(ps, /if \(\$Lock -like 'rig:\*'\) \{ \$Rig = \$Lock; \$Lock = '' \}/);
   assert.match(ps, /if \(\$Rig\) \{ \$pin \+= @\('--rig', \$Rig\.Substring\(4\)\) \}/);

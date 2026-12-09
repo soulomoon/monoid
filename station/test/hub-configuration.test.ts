@@ -1,6 +1,7 @@
+import { sbxWakeHandle } from "../src/mesh/wake-handle.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Queue, Stream } from "effect";
@@ -8,7 +9,8 @@ import { applyState } from "../src/cloud/presence.ts";
 import { Cloud, writeState } from "../src/cloud/state.ts";
 import { PeerBus } from "../src/mesh/bus.ts";
 import { HubClient } from "../src/mesh/hub-client.ts";
-import { effectiveHubSettings, followHub, hubCursorPath, hubWorkspaces, startHub } from "../src/mesh/hub-sync.ts";
+import { effectiveHubSettings, followHub, hubCursorPath, hubIdle, hubWorkspaces, startHub } from "../src/mesh/hub-sync.ts";
+import { SLEEP_EXIT, sleepAction } from "../src/ops/launcher.ts";
 import { HUB_PROTOCOL } from "../src/mesh/hub-protocol.ts";
 import { followMarks, StationMarks } from "../src/mesh/station-marks.ts";
 import { MeshSide } from "../src/services.ts";
@@ -114,6 +116,10 @@ test("hubWorkspaces excludes locked (safe-mode) and non-allowlisted workspaces; 
   assert.ok(effLocal);
   assert.equal(effLocal.cloudManaged, false);
   assert.equal(effLocal.settings.url, "wss://local.example.com/v1/hub/ws");
+
+  assert.equal(effectiveHubSettings({ hub: { mode: "serverless" } }, multiCloud, {})?.settings.mode, "serverless");
+  assert.equal(effectiveHubSettings({}, multiCloud, { STILLFAIL_HUB_MODE: "serverless" })?.settings.mode, "serverless");
+  assert.equal(effectiveHubSettings({ hub: { mode: "resident" } }, multiCloud, { STILLFAIL_HUB_MODE: "serverless" })?.settings.mode, "resident");
 
   // hubCursorPath isolates persisted inbox cursors per Hub URL.
   const p1 = hubCursorPath("/tmp/station-data", "wss://hub-a.example.com/v1/hub/ws");
@@ -424,4 +430,60 @@ test("startHub: refuses inbound ask.in for locked & non-allowlisted workspaces a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("hello reads the injected handle afresh, omitting a missing or empty file", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "hub-handle-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "handle");
+  const hub = new MockHub();
+  const hello: (string | undefined)[] = [];
+  hub.drop = (f) => {
+    if (f.type === "hello") hello.push(f.wake?.handle);
+    return false;
+  };
+  const client = new HubClient({ url: "ws://127.0.0.1", station: "test", workspaces: () => ["test"], cursorPath: null, wakeHandleFile: path, dial: hub.dial });
+  t.after(() => client.stop());
+  for (const handle of [undefined, "21:34", "21:35", ""]) {
+    if (handle !== undefined) {
+      rmSync(path, { force: true });
+      writeFileSync(path, handle + "\n", { mode: 0o400 });
+    }
+    const connected = new Promise<void>((resolve) => {
+      const off = client.onConnected(() => { off(); resolve(); });
+    });
+    if (hello.length === 0) client.start();
+    else { client.nextEpoch(); client.reconnect(); }
+    await connected;
+  }
+  assert.deepEqual(hello, [undefined, "21:34", "21:35", undefined]);
+});
+
+test("Hub retirement preserves running port jobs and unexpired waits and requires launcher sleep support", () => {
+  const store = {
+    anyRunning: () => false, liveSessions: () => [], lastTurnsOf: () => new Map(),
+    jobsRunning: () => [], awakeJobs: () => [], awakeWait: (now: number) => now < 2000,
+  };
+  assert.equal(hubIdle([() => true], store, 3000), false, "a busy port job is still busy");
+  assert.equal(hubIdle([() => false], store, 1000), false, "waiting work keeps its timer");
+  assert.equal(hubIdle([() => false], store, 3000), true);
+  let exit = 0;
+  let asked = false;
+  const stop = () => { exit = SLEEP_EXIT; };
+  assert.equal(sleepAction({ managed: true }, stop), undefined);
+  sleepAction({ managed: true, sleep: () => { asked = true; } }, stop)!();
+  assert.equal(asked, true);
+  assert.equal(exit, 0);
+  sleepAction({ managed: false }, stop)!();
+  assert.equal(exit, 42);
+});
+
+
+test("L4ES metadata accepts quoted and plain IDs without reading other values", () => {
+  const metadata = "SBX_WORKSPACE_ID='21'\nIGNORED=anything\nSBX_SANDBOX_ID=34\n";
+  assert.equal(sbxWakeHandle(metadata), "21:34");
+  assert.equal(sbxWakeHandle(metadata, "22"), "22:34");
+  assert.equal(sbxWakeHandle(metadata, "not-an-id", "35"), undefined);
+  assert.equal(sbxWakeHandle("SBX_WORKSPACE_ID=21"), undefined);
+  assert.equal(sbxWakeHandle("", "1", "9007199254740992"), undefined);
 });

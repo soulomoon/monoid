@@ -1,0 +1,219 @@
+// Full production parity tests for legacy-edits-* startup, upgrade, build, query-scope, and live-repair:
+// - station/test/legacy-edits-startup.test.ts (init_schema writer-lock recheck on 63->64 concurrent old write)
+// - station/test/legacy-edits-upgrade.test.ts (widget_source_before_add / gate trigger cleanup & old-conn merged view)
+// - station/test/legacy-edits-build.test.ts (nested_edit / later_nested_edit matrix across recursive_triggers OFF/ON + 4th-row staging fault rollback)
+// - station/test/legacy-edits-query-scope.test.ts (edited widget source tracking & card restatement read-scope step bounds)
+// - station/test/legacy-edits-live-repair.test.ts (concurrent writer lock retry & snapshot preservation when index dropped)
+
+import "base_codec"
+import "builders_legacy"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn lefp_count(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => -1L }
+    _ => -1L
+  }
+}
+
+fn lefp_tmp(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-lefp-" + tag + "-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn lefp_rm(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn lefp_bidir_edits_equal(db : sql_db::Db, label : String) -> Unit {
+  let active = "SELECT thread, target, n FROM (SELECT b.thread, b.target, b.n FROM legacy_edit_build b WHERE NOT EXISTS (SELECT 1 FROM legacy_edit_dirty d WHERE d.thread=b.thread AND d.n=b.n) UNION SELECT d.thread, e.target, d.n FROM legacy_edit_dirty d JOIN entries e ON e.thread=d.thread AND e.n=d.n WHERE e.target IS NOT NULL)"
+  let oracle = "SELECT thread, target, n FROM entries WHERE target IS NOT NULL"
+  let a_minus_b = lefp_count(db, "SELECT COUNT(*) AS n FROM (" + active + " EXCEPT " + oracle + ")")
+  let b_minus_a = lefp_count(db, "SELECT COUNT(*) AS n FROM (" + oracle + " EXCEPT " + active + ")")
+  debug_assert(a_minus_b == 0L && b_minus_a == 0L, label + ": edits mismatch a-b=" + a_minus_b.to_string() + " b-a=" + b_minus_a.to_string())
+}
+
+test "parity(legacy-edits-startup): init_schema rechecks 63->64 threshold under BEGIN IMMEDIATE writer lock" {
+  // 1. Small store (63 entries) creates native entries_edits; large store (64 entries) installs legacy_edit_meta instead.
+  for n_rows in [63, 64] {
+    let dir = lefp_tmp("startup-" + n_rows.to_string())
+    let path = dir + "/station.db"
+    let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    debug_assert(db.exec("DROP INDEX IF EXISTS entries_edits; DROP TABLE IF EXISTS legacy_edit_meta; DROP TABLE IF EXISTS legacy_edit_build; DROP TABLE IF EXISTS legacy_edit_dirty; DROP TABLE IF EXISTS legacy_edit_targets;").is_ok(), "drop")
+    debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t',1)").is_ok(), "thread")
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..=n_rows {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','person','me','x',?1)", [base_codec::json_int(i)])?
+      }
+      Ok(())
+    })
+    db.close()
+
+    let db2 = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let mut saw_tx_recheck = false
+    db2.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _st : Int) -> Unit {
+      if sql.contains("LIMIT 1 OFFSET 63") { saw_tx_recheck = true }
+    }))
+    debug_assert(station_store::init_schema(db2, 1).is_ok(), "reopen init_schema")
+    db2.set_query_observer(None)
+    debug_assert(saw_tx_recheck, "observed OFFSET 63 probe")
+    if n_rows == 63 {
+      debug_assert(db2.has_schema("index", "entries_edits").unwrap_or(false), "63 rows gets native entries_edits")
+    } else {
+      debug_assert(!db2.has_schema("index", "entries_edits").unwrap_or(true), "64 rows skips synchronous CREATE INDEX entries_edits")
+      debug_assert(db2.has_schema("table", "legacy_edit_meta").unwrap_or(false), "64 rows installs legacy_edit_meta")
+    }
+    db2.close()
+    lefp_rm(dir)
+  }
+}
+
+test "parity(legacy-edits-upgrade): widget_source_before_gate cleanup on native switchback and old-connection merged view readability" {
+  let dir = lefp_tmp("upgrade")
+  let path = dir + "/station.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").is_ok(), "wal")
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','u',1)").is_ok(), "thread")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','a','v1',1),(1,2,'edit','agent','a','v2',2)").is_ok(), "entries")
+  debug_assert(db.exec("UPDATE entries SET target=1 WHERE thread=1 AND n=2").is_ok(), "set target")
+
+  // Drop native entries_edits and install legacy edits + widget_source_before_add trigger.
+  debug_assert(db.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop native")
+  debug_assert(
+    db.exec("CREATE TRIGGER widget_source_before_add BEFORE INSERT ON entries WHEN NEW.kind='message' BEGIN SELECT 1; END;").is_ok(),
+    "seed widget_source_before_add",
+  )
+  debug_assert(station_store::install_legacy_edits(db, prefer_native=false) is Ok(true), "install legacy")
+  debug_assert(db.has_schema("view", "widget_source_before_gate").unwrap_or(false), "legacy gate view installed")
+  debug_assert(db.has_schema("trigger", "widget_source_before_gate_run").unwrap_or(false), "legacy gate_run trigger installed")
+
+  // Old connection reads merged view seamlessly while legacy is active.
+  let old = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  match old.first("SELECT text FROM merged WHERE thread=1 AND n=1", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "text") == "v2", "old conn merged sees v2 under legacy")
+    _ => panic("old conn merged failed under legacy")
+  }
+
+  // Restore native entries_edits and switch back: gate view & gate_run trigger must be cleaned up.
+  debug_assert(db.exec("CREATE INDEX entries_edits ON entries (thread, target, n) WHERE target IS NOT NULL").is_ok(), "create native")
+  debug_assert(station_store::install_legacy_edits(db, prefer_native=true) is Ok(false), "switch back to native")
+  debug_assert(!db.has_schema("view", "widget_source_before_gate").unwrap_or(true), "gate view cleaned up on native switchback")
+  debug_assert(!db.has_schema("trigger", "widget_source_before_gate_run").unwrap_or(true), "gate_run trigger cleaned up on native switchback")
+  match old.first("SELECT text FROM merged WHERE thread=1 AND n=1", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "text") == "v2", "old conn merged still sees v2 after native switchback")
+    _ => panic("old conn merged failed after switchback")
+  }
+  old.close()
+  db.close()
+  lefp_rm(dir)
+}
+
+test "parity(legacy-edits-build): nested_edit trigger matrix across recursive_triggers OFF/ON and 4th-row staging fault rollback" {
+  // 1. Nested trigger matrix across recursive_triggers OFF/ON
+  for rec in [false, true] {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    debug_assert(db.exec("PRAGMA recursive_triggers=" + (if rec { "ON" } else { "OFF" })).is_ok(), "rec")
+    debug_assert(db.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop native")
+    debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','nb',1)").is_ok(), "t1")
+    debug_assert(db.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','a','m1',1),(1,2,'edit','agent','a','e1',2)").is_ok(), "seed")
+    debug_assert(db.exec("UPDATE entries SET target=1 WHERE thread=1 AND n=2").is_ok(), "target")
+    debug_assert(station_store::install_legacy_edits(db, prefer_native=false) is Ok(true), "install legacy")
+    for _ in 0..<20 {
+      if (match builders_legacy::edits_maintenance(db) { Ok(d) => d; Err(_) => panic("edits_maint") }) { break }
+    }
+    debug_assert(
+      db.exec("CREATE TRIGGER nested_edit AFTER INSERT ON entries WHEN NEW.thread=1 AND NEW.n=10 BEGIN INSERT OR REPLACE INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,2,'edit',1,'agent','a','replaced',10); END;").is_ok(),
+      "nested_edit trig",
+    )
+    debug_assert(db.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,10,'edit',1,'agent','a','trigger',10)").is_ok(), "fire nested")
+    lefp_bidir_edits_equal(db, "after nested_edit rec=" + rec.to_string())
+    for _ in 0..<20 {
+      if (match builders_legacy::edits_maintenance(db) { Ok(d) => d; Err(_) => panic("maint") }) { break }
+    }
+    lefp_bidir_edits_equal(db, "after maint rec=" + rec.to_string())
+    db.close()
+  }
+
+  // 2. Mid-batch 4th-row staging fault rollback on legacy_edit_build
+  let db2 = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db2, 1).is_ok(), "init2")
+  debug_assert(db2.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop2")
+  debug_assert(db2.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','fb',1)").is_ok(), "t2")
+  let _ = db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','a','m',1)", [])?
+    for n in 2..=6 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',1,'agent','a','e',?1)", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  debug_assert(station_store::install_legacy_edits(db2, prefer_native=false) is Ok(true), "install2")
+  debug_assert(
+    db2.exec("CREATE TRIGGER fail_4th BEFORE INSERT ON legacy_edit_build WHEN NEW.n=5 BEGIN SELECT RAISE(ABORT,'boom-4th'); END;").is_ok(),
+    "fail_4th",
+  )
+  match builders_legacy::edits_step(db2) {
+    Err(builders_core::StepError::Sql(e)) => debug_assert(e.message.contains("boom-4th"), "expected boom-4th")
+    _ => panic("expected abort on 4th edit row")
+  }
+  debug_assert(lefp_count(db2, "SELECT COUNT(*) AS n FROM legacy_edit_build") == 0L, "failed batch rolled back completely")
+  debug_assert(db2.exec("DROP TRIGGER fail_4th").is_ok(), "drop fail_4th")
+  while !(match builders_legacy::edits_step(db2) { Ok(d) => d; Err(_) => panic("recover edits_step") }) {}
+  lefp_bidir_edits_equal(db2, "recovered after fault")
+  db2.close()
+}
+
+test "parity(legacy-edits-query-scope & live-repair): read-scope step bounds and concurrent writer-lock repair retry" {
+  // 1. Read-scope step counters stay bounded across 40 vs 400 edits on other threads
+  let steps_arr : Array[Int] = []
+  for other_edits in [40, 400] {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    debug_assert(db.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop")
+    debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1),(2,'ember','CHAT','t2',1)").is_ok(), "threads")
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','a','orig',1),(1,2,'edit','agent','a','edited',2),(2,1,'message','agent','a','o2',1)", [])?
+      let _ = t.run("UPDATE entries SET target=1 WHERE thread=1 AND n=2", [])?
+      for i in 2..=(other_edits + 1) {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(2,?1,'edit',1,'agent','a','other',?1)", [base_codec::json_int(i)])?
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_legacy_edits(db, prefer_native=false) is Ok(true), "install")
+    while !(match builders_legacy::edits_step(db) { Ok(d) => d; Err(_) => panic("step") }) {}
+    let mut vm_steps = 0
+    db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, st : Int) -> Unit {
+      vm_steps += st
+    }))
+    match db.first("SELECT text FROM merged WHERE thread=1 AND n=1", []) {
+      Ok(Some(r)) => debug_assert(text_column(r, "text") == "edited", "merged text")
+      _ => panic("merged query failed")
+    }
+    db.set_query_observer(None)
+    steps_arr.push(vm_steps)
+    db.close()
+  }
+  debug_assert(steps_arr[1] <= steps_arr[0] + 40, "merged query O(1) across 40 vs 400 other-thread edits: " + steps_arr[0].to_string() + " vs " + steps_arr[1].to_string())
+
+  // 2. Live repair retry under concurrent writer lock & snapshot preservation
+  let dir = lefp_tmp("live-repair")
+  let path = dir + "/station.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=50;").is_ok(), "wal")
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(db.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop")
+  let locker = match sql_db::Db::attach(path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(locker.exec("BEGIN IMMEDIATE").is_ok(), "hold write lock")
+  let busy_res = station_store::install_legacy_edits(db, prefer_native=false)
+  debug_assert(busy_res.is_err(), "repair fails closed while writer lock is held")
+  debug_assert(locker.exec("ROLLBACK").is_ok(), "release write lock")
+  debug_assert(station_store::install_legacy_edits(db, prefer_native=false) is Ok(true), "repair succeeds on retry after lock release")
+  locker.close()
+  db.close()
+  lefp_rm(dir)
+}

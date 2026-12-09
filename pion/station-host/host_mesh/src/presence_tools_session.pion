@@ -1,0 +1,429 @@
+import "base_codec"
+import "http"
+import "sql_db"
+import "station_common"
+import "station_devices"
+import "station_sys"
+
+// Session device tools (`session.start`, `session.say`, `session.status`) mirroring
+// `station/src/device/tools.ts` and `station/src/mesh/tools.ts` (`adminSessions`).
+
+let PT_RUNTIME_KINDS : Array[String] = [
+  "claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro",
+]
+
+fn pt_pick_default_runtime(data_dir : String, env_override : Option[Map[String, String]]) -> String {
+  let cfg_raw = pt_read_config_json(data_dir, env_override)
+  let configured : Array[String] = []
+  match base_codec::json_get(cfg_raw, "profiles") {
+    Some(base_codec::Json::Arr(items)) => {
+      for item in items {
+        let rt = station_common::json_str_field(item, "runtime").unwrap_or("claude")
+        if rt.length() > 0 && !configured.contains(rt) {
+          configured.push(rt)
+        }
+      }
+    }
+    _ => ()
+  }
+  for kind in PT_RUNTIME_KINDS {
+    if configured.contains(kind) {
+      return kind
+    }
+  }
+  "codex"
+}
+
+fn pt_requester_email(args : base_codec::Json, context : base_codec::Json) -> Result[String, base_codec::Json] {
+  match station_common::json_str_field(args, "requester_email") {
+    Some(s) if s.length() > 0 => return Ok(s)
+    _ => ()
+  }
+  match station_common::json_str_field(context, "user_email") {
+    Some(s) if s.length() > 0 => return Ok(s)
+    _ => ()
+  }
+  Err(station_devices::dt_err("invalid_request", "requester_email is required"))
+}
+
+fn pt_admin_error(status : Int, body : String) -> base_codec::Json {
+  let code = if status == 404 {
+    "not_found"
+  } else if status == 403 {
+    "forbidden"
+  } else {
+    "failed"
+  }
+  let mut msg = "the station answered " + status.to_string()
+  match base_codec::json_parse(body) {
+    Ok(v) => match station_common::json_str_field(v, "error") {
+      Some(e) if e.length() > 0 => { msg = e }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  station_devices::dt_err(code, msg)
+}
+
+fn pt_admin_ask(
+  inbox : PlaneInbox,
+  viewer : Viewer,
+  method : String,
+  path : String,
+  body_j : base_codec::Json,
+) -> Result[base_codec::Json, base_codec::Json] {
+  let reply : Channel[(Int, String)] = Channel::new(1)
+  let body_s = base_codec::json_stringify(body_j)
+  let msg = PlaneMessage::ToolMemberAsk(viewer, method, path, body_s, reply)
+  if !inbox.input.send(move msg) {
+    return Err(station_devices::dt_err("unavailable", "this station runs no chats"))
+  }
+  match reply.recv_timeout(30000L) {
+    Ok(Some((status, resp_body))) => {
+      if status == 0 {
+        return Err(station_devices::dt_err("unavailable", "this station runs no chats"))
+      }
+      if status >= 300 {
+        return Err(pt_admin_error(status, resp_body))
+      }
+      match base_codec::json_parse(resp_body) {
+        Ok(v) => Ok(v)
+        Err(_) => Ok(base_codec::json_null())
+      }
+    }
+    Ok(None) => Err(station_devices::dt_err("unavailable", "this station runs no chats"))
+    Err(_) => Err(station_devices::dt_err("failed", "the station did not answer in time"))
+  }
+}
+
+fn pt_tool_viewer(requester : String, workspace : String, station_id : String, is_home : Bool) -> Viewer {
+  Viewer::{
+    sub: "",
+    email: requester,
+    name: "",
+    role: "member",
+    workspace: workspace,
+    device: station_id,
+    home: is_home,
+    lock_base: None,
+    lock_proof: None,
+  }
+}
+
+fn pt_url_encode_segment(raw : String) -> String {
+  let out : Array[String] = []
+  let hex = "0123456789ABCDEF"
+  let b = raw.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    let safe = (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c == 45 ||
+    c == 95 ||
+    c == 46 ||
+    c == 126
+    if safe {
+      let one = Bytes::new(1)
+      one[0] = b[i]
+      out.push(one.to_string())
+    } else {
+      let hi = (c >> 4) & 15
+      let lo = c & 15
+      out.push("%" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1))
+    }
+  }
+  out.join("")
+}
+
+fn pt_extract_thread_id(made : base_codec::Json) -> String {
+  match base_codec::json_get(made, "thread") {
+    Some(t) => match base_codec::json_get(t, "id") {
+      Some(base_codec::Json::Num(n, _)) => n.to_int64().to_string()
+      Some(base_codec::Json::Str(s)) if s.length() > 0 => s
+      _ => match base_codec::json_get(t, "thread") {
+        Some(base_codec::Json::Num(n, _)) => n.to_int64().to_string()
+        Some(base_codec::Json::Str(s)) if s.length() > 0 => s
+        _ => ""
+      }
+    }
+    None => ""
+  }
+}
+
+fn pt_session_start(
+  data_dir : String,
+  env_override : Option[Map[String, String]],
+  inbox : Option[PlaneInbox],
+  has_sessions : Bool,
+  workspace : String,
+  station_id : String,
+  args : base_codec::Json,
+  context : base_codec::Json,
+) -> base_codec::Json {
+  if !has_sessions {
+    return station_devices::dt_err("unavailable", "this station runs no chats")
+  }
+  let plane_inbox = match inbox {
+    Some(v) => v
+    None => return station_devices::dt_err("unavailable", "this station runs no chats")
+  }
+  let prompt = match pt_need_str(args, "prompt") { Ok(v) => v; Err(e) => return e }
+  let requester = match pt_requester_email(args, context) { Ok(v) => v; Err(e) => return e }
+  let runtime = match station_common::json_str_field(args, "runtime") {
+    Some(r) if r.length() > 0 => r
+    _ => pt_pick_default_runtime(data_dir, env_override)
+  }
+  let open_fields : Array[(String, base_codec::Json)] = [("runtime", base_codec::json_str(runtime))]
+  match station_common::json_str_field(args, "title") {
+    Some(t) => open_fields.push(("title", base_codec::json_str(t)))
+    None => ()
+  }
+  let viewer = pt_tool_viewer(requester, workspace, station_id, true)
+  let made = match pt_admin_ask(plane_inbox, viewer, "POST", "/sessions", base_codec::json_obj(open_fields)) {
+    Ok(v) => v
+    Err(e) => return e
+  }
+  let thread = pt_extract_thread_id(made)
+  if thread.length() == 0 {
+    return station_devices::dt_err("failed", "the chat was made without a thread")
+  }
+  let key = station_common::json_str_field(made, "key").unwrap_or("")
+  let msg_body = base_codec::json_obj([
+    ("text", base_codec::json_str(prompt)),
+    ("client", base_codec::json_str("comma tools")),
+  ])
+  match pt_admin_ask(plane_inbox, viewer, "POST", "/threads/" + pt_url_encode_segment(thread) + "/messages", msg_body) {
+    Ok(_) => ()
+    Err(e) => return e
+  }
+  station_devices::dt_ok(
+    base_codec::json_obj([
+      ("session", base_codec::json_str(key)),
+      ("thread", base_codec::json_str(thread)),
+    ]),
+  )
+}
+
+fn pt_session_say(
+  inbox : Option[PlaneInbox],
+  has_sessions : Bool,
+  workspace : String,
+  station_id : String,
+  args : base_codec::Json,
+  context : base_codec::Json,
+) -> base_codec::Json {
+  if !has_sessions {
+    return station_devices::dt_err("unavailable", "this station runs no chats")
+  }
+  let plane_inbox = match inbox {
+    Some(v) => v
+    None => return station_devices::dt_err("unavailable", "this station runs no chats")
+  }
+  let thread = match pt_need_str(args, "thread") { Ok(v) => v; Err(e) => return e }
+  let text = match pt_need_str(args, "text") { Ok(v) => v; Err(e) => return e }
+  let requester = match pt_requester_email(args, context) { Ok(v) => v; Err(e) => return e }
+  let viewer = pt_tool_viewer(requester, workspace, station_id, true)
+  let msg_body = base_codec::json_obj([
+    ("text", base_codec::json_str(text)),
+    ("client", base_codec::json_str("comma tools")),
+  ])
+  match pt_admin_ask(plane_inbox, viewer, "POST", "/threads/" + pt_url_encode_segment(thread) + "/messages", msg_body) {
+    Ok(_) => station_devices::dt_ok(base_codec::json_obj([]))
+    Err(e) => e
+  }
+}
+
+fn pt_row_str_opt(row : Map[String, base_codec::Json], col : String) -> Option[String] {
+  match sql_db::row_val(row, col) {
+    base_codec::Json::Str(s) => Some(s)
+    _ => None
+  }
+}
+
+fn pt_row_int64_opt(row : Map[String, base_codec::Json], col : String) -> Option[Int64] {
+  match sql_db::row_val(row, col) {
+    base_codec::Json::Num(n, _) => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn pt_session_status_in_db(db : sql_db::Db, tid : Int64, thread : String) -> base_codec::Json {
+  let exists = match db.first("SELECT id FROM threads WHERE id = ?1 LIMIT 1", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  if !exists {
+    return station_devices::dt_err("not_found", "no chat " + thread)
+  }
+  let ts_rows = match db.all("SELECT session FROM thread_sessions WHERE thread = ?1", [sql_db::int64_to_json(tid)]) {
+    Ok(rows) => rows
+    Err(_) => []
+  }
+  let mut any_running = false
+  let mut has_last = false
+  let mut best_started : Int64 = -1L
+  let mut best_declared = ""
+  let mut best_outcome = ""
+  let mut best_summary : Option[String] = None
+  for r in ts_rows {
+    let sk = match pt_row_str_opt(r, "session") {
+      Some(s) if s.length() > 0 => s
+      _ => continue
+    }
+    match db.first(
+      "SELECT started_at, ended_at, declared, outcome, detail, need FROM turns WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+      [base_codec::json_str(sk)],
+    ) {
+      Ok(Some(turn)) => {
+        if pt_row_int64_opt(turn, "ended_at").is_none() {
+          any_running = true
+        }
+        let started_at = pt_row_int64_opt(turn, "started_at").unwrap_or(0L)
+        if !has_last || started_at > best_started {
+          has_last = true
+          best_started = started_at
+          best_declared = pt_row_str_opt(turn, "declared").unwrap_or("")
+          best_outcome = pt_row_str_opt(turn, "outcome").unwrap_or("")
+          best_summary = match pt_row_str_opt(turn, "detail") {
+            Some(d) => Some(d)
+            None => pt_row_str_opt(turn, "need")
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  if any_running {
+    return station_devices::dt_ok(base_codec::json_obj([("state", base_codec::json_str("running"))]))
+  }
+  if !has_last {
+    return station_devices::dt_ok(base_codec::json_obj([("state", base_codec::json_str("idle"))]))
+  }
+  let said = if best_declared.length() > 0 { best_declared } else { best_outcome }
+  let state = if said == "all_done" || said == "final" {
+    "all_done"
+  } else if said == "need_help" || said == "need_human" || said == "block" || said == "need_decision" {
+    "need_human"
+  } else if said == "waiting" {
+    "waiting"
+  } else {
+    "idle"
+  }
+  let fields : Array[(String, base_codec::Json)] = [("state", base_codec::json_str(state))]
+  match best_summary {
+    Some(s) => fields.push(("summary", base_codec::json_str(s)))
+    None => ()
+  }
+  station_devices::dt_ok(base_codec::json_obj(fields))
+}
+
+fn pt_session_status(
+  data_dir : String,
+  has_sessions : Bool,
+  args : base_codec::Json,
+) -> base_codec::Json {
+  if !has_sessions {
+    return station_devices::dt_err("unavailable", "this station runs no chats")
+  }
+  let thread = match pt_need_str(args, "thread") { Ok(v) => v; Err(e) => return e }
+  let tid = match sql_db::parse_int64_strict(thread) {
+    Some(n) => n
+    None => return station_devices::dt_err("not_found", "no chat " + thread)
+  }
+  let db_path = pt_join_path(data_dir, "stillfail.db", pt_is_win())
+  if station_sys::stat_raw_err(db_path).is_err() {
+    return station_devices::dt_err("not_found", "no chat " + thread)
+  }
+  let db = match sql_db::Db::attach(db_path, 5000) {
+    Ok(d) => d
+    Err(_) => return station_devices::dt_err("not_found", "no chat " + thread)
+  }
+  let resp = pt_session_status_in_db(db, tid, thread)
+  db.close()
+  resp
+}
+
+fn pt_dispatch_session(
+  op : String,
+  args : base_codec::Json,
+  context : base_codec::Json,
+  data_dir : String,
+  env_override : Option[Map[String, String]],
+  inbox : Option[PlaneInbox],
+  has_sessions : Bool,
+  workspace : String,
+  station_id : String,
+) -> Option[base_codec::Json] {
+  if op == "session.start" {
+    return Some(pt_session_start(data_dir, env_override, inbox, has_sessions, workspace, station_id, args, context))
+  }
+  if op == "session.say" {
+    return Some(pt_session_say(inbox, has_sessions, workspace, station_id, args, context))
+  }
+  if op == "session.status" {
+    return Some(pt_session_status(data_dir, has_sessions, args))
+  }
+  None
+}
+
+fn pt_dispatch_local_off_actor(
+  op : String,
+  args : base_codec::Json,
+  context : base_codec::Json,
+  home : String,
+  data_dir : String,
+  env_override : Option[Map[String, String]],
+  protect_extra : Array[String],
+  stopping : AtomicInt,
+  inbox : Option[PlaneInbox],
+  has_sessions : Bool,
+  workspace : String,
+  station_id : String,
+  exec_clock_ms : Option[AtomicInt] = None,
+  exec_on_tick : Option[(Bool, Bool) -> Unit] = None,
+) -> Option[base_codec::Json] {
+  if op == "exec" {
+    return Some(pt_exec(args, home, data_dir, env_override, protect_extra, stopping, exec_clock_ms=exec_clock_ms, exec_on_tick=exec_on_tick))
+  }
+  match pt_dispatch_fs(op, args, home, data_dir, env_override, protect_extra) {
+    Some(resp) => return Some(resp)
+    None => ()
+  }
+  if op == "runtime.probe" {
+    return Some(pt_runtime_probe(home, env_override, stopping))
+  }
+  pt_dispatch_session(op, args, context, data_dir, env_override, inbox, has_sessions, workspace, station_id)
+}
+
+fn pt_env_to_imm(env_override : Option[Map[String, String]]) -> (Bool, ImmArray[String], ImmArray[String]) {
+  match env_override {
+    None => (false, [].to_imm(), [].to_imm())
+    Some(m) => {
+      let ek : Array[String] = []
+      let ev : Array[String] = []
+      for k in m.keys() {
+        match m.get(k) {
+          Some(v) => { ek.push(k); ev.push(v) }
+          None => ()
+        }
+      }
+      (true, ek.to_imm(), ev.to_imm())
+    }
+  }
+}
+
+fn pt_env_from_imm(has_env : Bool, ek : ImmArray[String], ev : ImmArray[String]) -> Option[Map[String, String]] {
+  if !has_env { return None }
+  let m : Map[String, String] = Map::new()
+  for i in 0..<ek.length() {
+    m.set(ek[i], ev[i])
+  }
+  Some(m)
+}
+
+fn pt_arr_from_imm(xs : ImmArray[String]) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<xs.length() { out.push(xs[i]) }
+  out
+}

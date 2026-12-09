@@ -1,0 +1,726 @@
+// Live Linux X11 desktop E2E parity suite against a disposable `-displayfd` Xvfb display
+// (mirrors `station/test/x11-desktop.test.ts`, `x11-desktop-real.test.ts`, and `x11-h264.test.ts`).
+// Exercises real production `host_connects::with_desktop_video` + `DesktopFrames`:
+//   1) JPEG capture -> real `ffmpeg` rgb24 decode (640x400x3) + pointer move + Station-cancel release_all verified via XQueryPointer/XQueryKeymap
+//   2) H.264 libx264 capture -> real first_picture (true, true) IDR (key=1) + P-frame (key=0) + keyframe restart + ffmpeg Annex-B decode + LinuxNative input + kind=7 adaptive bitrate restart
+//   3) Fake `ffmpeg` advertising libx264 that fails or stalls >5s on `-c:v libx264` -> automatic JPEG fallback
+//   4) Unsupported `h265`-only -> refused
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "net"
+import "proc"
+import "station_common"
+import "station_sys"
+
+fn x11_has_bin(w : World, name : String) -> Bool {
+  let stop = host_runtime::CancelToken::new()
+  host_upkeep::command(w, stop, ["which", name], 3000).is_ok()
+}
+
+fn x11_concat(a : Bytes, b : Bytes) -> Bytes {
+  if a.length() == 0 { return b }
+  if b.length() == 0 { return a }
+  let out = Bytes::new(a.length() + b.length())
+  for i in 0..<a.length() { out[i] = a[i] }
+  for i in 0..<b.length() { out[a.length() + i] = b[i] }
+  out
+}
+
+fn x11_u16_be(b : Bytes, at : Int) -> Int {
+  ((b[at].to_int() & 255) << 8) | (b[at + 1].to_int() & 255)
+}
+
+fn x11_u32_be(b : Bytes, at : Int) -> Int {
+  ((b[at].to_int() & 255) << 24) | ((b[at + 1].to_int() & 255) << 16) | ((b[at + 2].to_int() & 255) << 8) | (b[at + 3].to_int() & 255)
+}
+
+fn x11_annex_from_avcc(avcc : Bytes) -> Result[Bytes, String] {
+  if avcc.length() < 8 { return Err("avcC too short") }
+  let start = Bytes::new(4)
+  start[3] = (1).to_byte()
+  let mut out = Bytes::new(0)
+  let sps_n = avcc[5].to_int() & 31
+  let mut at = 6
+  for _ in 0..<sps_n {
+    if at + 2 > avcc.length() { return Err("avcC truncated sps len") }
+    let n = x11_u16_be(avcc, at)
+    at += 2
+    if at + n > avcc.length() { return Err("avcC truncated sps") }
+    out = x11_concat(out, x11_concat(start, avcc.slice(at, at + n)))
+    at += n
+  }
+  if at >= avcc.length() { return Err("avcC missing pps count") }
+  let pps_n = avcc[at].to_int() & 255
+  at += 1
+  for _ in 0..<pps_n {
+    if at + 2 > avcc.length() { return Err("avcC truncated pps len") }
+    let n = x11_u16_be(avcc, at)
+    at += 2
+    if at + n > avcc.length() { return Err("avcC truncated pps") }
+    out = x11_concat(out, x11_concat(start, avcc.slice(at, at + n)))
+    at += n
+  }
+  Ok(out)
+}
+
+fn x11_annex_from_sample(sample : Bytes) -> Result[Bytes, String] {
+  let start = Bytes::new(4)
+  start[3] = (1).to_byte()
+  let mut out = Bytes::new(0)
+  let mut at = 9
+  while at < sample.length() {
+    if at + 4 > sample.length() { return Err("truncated NAL length") }
+    let n = x11_u32_be(sample, at)
+    at += 4
+    if n <= 0 || at + n > sample.length() { return Err("invalid NAL length") }
+    out = x11_concat(out, x11_concat(start, sample.slice(at, at + n)))
+    at += n
+  }
+  Ok(out)
+}
+
+fn x11_next_video(cap : host_connects::ScreenCapture, first : Bool, force : Bool) -> Result[host_connects::ScreenVideo, String] {
+  let deadline = clock_monotonic_us() + 5000000L
+  let mut do_force = force
+  while clock_monotonic_us() < deadline {
+    match (cap.next)(first, do_force)? {
+      Some(v) => return Ok(v)
+      None => do_force = false
+    }
+  }
+  Err("timed out waiting for X11 video frame")
+}
+
+/// Paints the Xvfb root window with a solid 0xRRGGBB color via libX11.so.6.
+fn x11_paint_root(w : World, disp : String, rgb_hex : String) -> Result[Unit, String] {
+  let py =
+  "import ctypes, sys\n" +
+  "lib = ctypes.CDLL('libX11.so.6')\n" +
+  "lib.XOpenDisplay.restype = ctypes.c_void_p\n" +
+  "lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]\n" +
+  "lib.XDefaultRootWindow.restype = ctypes.c_ulong\n" +
+  "d = lib.XOpenDisplay(sys.argv[1].encode())\n" +
+  "assert d, 'XOpenDisplay failed'\n" +
+  "root = lib.XDefaultRootWindow(d)\n" +
+  "color = int(sys.argv[2], 16)\n" +
+  "lib.XSetWindowBackground(ctypes.c_void_p(d), ctypes.c_ulong(root), ctypes.c_ulong(color))\n" +
+  "lib.XClearWindow(ctypes.c_void_p(d), ctypes.c_ulong(root))\n" +
+  "lib.XSync(ctypes.c_void_p(d), 0)\n" +
+  "lib.XCloseDisplay(ctypes.c_void_p(d))\n"
+  let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["/usr/bin/python3", "-c", py, disp, rgb_hex], 3000)?
+  Ok(())
+}
+
+fn x11_decode_rgb(w : World, base : String, name : String, fmt : String, raw : Bytes, expect_bytes : Int) -> Result[Bytes, String] {
+  let in_path = base + "/" + name + "." + fmt
+  let out_path = base + "/" + name + ".rgb"
+  let _ = station_sys::write_file_atomic(in_path, raw)
+  let stop = host_runtime::CancelToken::new()
+  let _ = host_upkeep::command(w, stop, [
+    "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+    "-f", fmt, "-i", in_path, "-vsync", "0", "-pix_fmt", "rgb24", "-f", "rawvideo", out_path,
+  ], 15000)?
+  let decoded = match fs_read_bytes(w, out_path) {
+    Ok(b) => b
+    Err(_) => return Err("failed to read decoded " + out_path)
+  }
+  if decoded.length() != expect_bytes {
+    return Err("decoded " + fmt + " byte count mismatch: got " + decoded.length().to_string() + ", want " + expect_bytes.to_string())
+  }
+  Ok(decoded)
+}
+
+fn x11_decode_check(w : World, base : String, name : String, fmt : String, raw : Bytes, expect_bytes : Int) -> Result[Unit, String] {
+  let _ = x11_decode_rgb(w, base, name, fmt, raw, expect_bytes)?
+  Ok(())
+}
+
+/// Queries live X11 server button1 mask and ShiftLeft (keycode 50) pressed state via libX11.so.6.
+fn x11_query_held_state(w : World, disp : String) -> Result[(Bool, Bool), String] {
+  let py =
+  "import ctypes, os, sys\n" +
+  "lib = ctypes.CDLL('libX11.so.6')\n" +
+  "lib.XOpenDisplay.restype = ctypes.c_void_p\n" +
+  "lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]\n" +
+  "lib.XDefaultRootWindow.restype = ctypes.c_ulong\n" +
+  "d = lib.XOpenDisplay(sys.argv[1].encode())\n" +
+  "assert d, 'XOpenDisplay failed'\n" +
+  "root = lib.XDefaultRootWindow(d)\n" +
+  "r_ret, c_ret = ctypes.c_ulong(), ctypes.c_ulong()\n" +
+  "rx, ry, wx, wy = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()\n" +
+  "mask = ctypes.c_uint()\n" +
+  "lib.XQueryPointer(ctypes.c_void_p(d), ctypes.c_ulong(root), ctypes.byref(r_ret), ctypes.byref(c_ret), ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy), ctypes.byref(mask))\n" +
+  "km = (ctypes.c_ubyte * 32)()\n" +
+  "lib.XQueryKeymap(ctypes.c_void_p(d), km)\n" +
+  "lib.XCloseDisplay(ctypes.c_void_p(d))\n" +
+  "btn1 = 1 if (mask.value & 0x100) else 0\n" +
+  "shift_l = 1 if (km[50 // 8] & (1 << (50 % 8))) else 0\n" +
+  "print(f'{btn1} {shift_l}')\n"
+  let out = host_upkeep::command(w, host_runtime::CancelToken::new(), ["/usr/bin/python3", "-c", py, disp], 3000)?.trim()
+  let parts = out.split(" ")
+  if parts.length() < 2 { return Err("unexpected X11 state output: " + out) }
+  Ok((parts[0] == "1", parts[1] == "1"))
+}
+
+fn x11_start_xvfb(w : World, root : String) -> Result[(proc::Child, String), String] {
+  let launcher = root + "/run-xvfb-parity.py"
+  let py = "#!/usr/bin/python3\nimport os, subprocess, sys\n" +
+  "r, w = os.pipe()\n" +
+  "os.set_inheritable(w, True)\n" +
+  "p = subprocess.Popen(['Xvfb', '-displayfd', str(w), '-screen', '0', '1280x800x24', '-noreset', '-nolisten', 'tcp'], pass_fds=(w,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
+  "os.close(w)\n" +
+  "num = b''\n" +
+  "while not num.endswith(b'\\n'):\n" +
+  "    chunk = os.read(r, 64)\n" +
+  "    if not chunk: break\n" +
+  "    num += chunk\n" +
+  "os.close(r)\n" +
+  "sys.stdout.write(':' + num.decode().strip() + '\\n')\n" +
+  "sys.stdout.flush()\n" +
+  "try:\n" +
+  "    sys.stdin.read()\n" +
+  "finally:\n" +
+  "    p.terminate()\n" +
+  "    try: p.wait(timeout=3)\n" +
+  "    except Exception: p.kill()\n"
+  ldm_write_exec(launcher, py)?
+  let xvfb = proc::child_spawn(w, [launcher], proc::spawn_options())?
+  let mut disp = ""
+  match proc::child_read_stdout_timeout(w, xvfb, 64, 15000) {
+    Ok(Data(b)) => disp = b.to_string().trim()
+    _ => ()
+  }
+  if disp == "" || !disp.starts_with(":") {
+    let _ = proc::child_kill_tree(w, xvfb)
+    let _ = proc::child_wait(w, xvfb)
+    proc::child_close(w, xvfb)
+    return Err("failed to start Xvfb via -displayfd: disp=" + disp)
+  }
+  Ok((xvfb, disp))
+}
+
+fn test_x11_desktop_parity_e2e(w : World, base : String, require_tools : Bool = false) -> Result[Bool, String] {
+  if station_sys::os_name() != "linux" { return Ok(false) }
+  let must_run = require_tools || env_get(w, "STILLFAIL_REQUIRE_X11_E2E") == Some("1")
+  if !x11_has_bin(w, "Xvfb") || !x11_has_bin(w, "ffmpeg") || !x11_has_bin(w, "xdotool") {
+    if must_run {
+      return Err("missing required X11 tools (Xvfb, ffmpeg, xdotool)")
+    }
+    return Ok(false)
+  }
+  let root = base + "/x11-live"
+  let data = root + "/data"
+  let assets = root + "/assets"
+  let _ = fs_mkdir_p(w, data)
+  let _ = fs_mkdir_p(assets)
+  let (xvfb, disp) = x11_start_xvfb(w, root)?
+  let orig_path = env_get(w, "PATH").unwrap_or("/usr/bin:/bin")
+  let env_keys = ["PATH", "DISPLAY", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "XAUTHORITY", "STILLFAIL_SCREEN_LINUX"]
+  let saved_env = ldm_save_env(w, env_keys)
+  ldm_set_env("DISPLAY", disp)
+  ldm_set_env("XDG_SESSION_TYPE", "x11")
+  ldm_unset_env("WAYLAND_DISPLAY")
+  ldm_unset_env("XAUTHORITY")
+  ldm_set_env("STILLFAIL_SCREEN_LINUX", root + "/no-native")
+
+  let stop = host_runtime::CancelToken::new()
+  let run_res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+    // 1. Unsupported h265-only viewer is refused via real production with_desktop_video.
+    let h265_opts = host_connects::desktop_video_options(base_codec::json_obj([
+      ("maxWidth", base_codec::json_int(640)),
+      ("maxHeight", base_codec::json_int(400)),
+      ("codecs", base_codec::json_arr([base_codec::json_str("h265")])),
+    ]))
+    match host_connects::with_desktop_video(w, stop, None, data, assets, h265_opts, fn(_f) { Ok(()) }) {
+      Err(err) if err.contains("no common codec") => ()
+      other => return Err("expected h265-only refusal, got " + (match other { Ok(_) => "Ok"; Err(err) => err }))
+    }
+
+    // 2. Live JPEG capture -> ffmpeg rgb24 decode (640x400x3) + pointer move + Station-cancel release_all (P1-3).
+    let jpeg_opts = host_connects::desktop_video_options(base_codec::json_obj([
+      ("maxWidth", base_codec::json_int(640)),
+      ("maxHeight", base_codec::json_int(400)),
+      ("codecs", base_codec::json_arr([base_codec::json_str("jpeg")])),
+      ("fps", base_codec::json_int(15)),
+    ]))
+    let cancel_stop = host_runtime::CancelToken::new()
+    host_connects::with_desktop_video(w, cancel_stop, None, data, assets, jpeg_opts, fn(frames) -> Result[Unit, String] {
+      let cap = host_connects::desktop_screen_capture(frames, "x11")
+      let vid = x11_next_video(cap, true, true)?
+      if !vid.config.contains("\"codec\":\"jpeg\"") || !vid.config.contains("\"width\":640") || !vid.config.contains("\"height\":400") {
+        return Err("JPEG config mismatch: " + vid.config)
+      }
+      let pb = vid.payload.to_bytes()
+      if pb.length() < 16 || pb[0].to_int() != 1 || (pb[9].to_int() & 255) != 255 || (pb[10].to_int() & 255) != 216 {
+        return Err("JPEG payload header or SOI invalid")
+      }
+      x11_decode_check(w, root, "frame_jpeg", "mjpeg", pb.slice(9, pb.length()), 640 * 400 * 3)?
+      let portal_move = base_codec::json_obj([
+        ("t", base_codec::json_str("pointer")),
+        ("kind", base_codec::json_str("move")),
+        ("x", base_codec::json_num(0.25)),
+        ("y", base_codec::json_num(0.35)),
+        ("buttons", base_codec::json_int(0)),
+      ])
+      frames.input(base_codec::json_null(), base_codec::json_null(), portal_move)?
+      let loc = host_upkeep::command(w, stop, ["env", "DISPLAY=" + disp, "xdotool", "getmouselocation", "--shell"], 3000)?
+      if !loc.contains("X=320\n") || !loc.contains("Y=280\n") {
+        return Err("JPEG pointer move did not reach X=320,Y=280: " + loc)
+      }
+      // Hold button 1 + ShiftLeft, verify Xvfb actually sees both pressed, then CANCEL stop before close!
+      let portal_down = base_codec::json_obj([
+        ("t", base_codec::json_str("pointer")),
+        ("kind", base_codec::json_str("down")),
+        ("x", base_codec::json_num(0.25)),
+        ("y", base_codec::json_num(0.35)),
+        ("buttons", base_codec::json_int(1)),
+      ])
+      let portal_shift = base_codec::json_obj([
+        ("t", base_codec::json_str("key")),
+        ("kind", base_codec::json_str("down")),
+        ("key", base_codec::json_str("Shift")),
+        ("code", base_codec::json_str("ShiftLeft")),
+        ("mods", base_codec::json_int(8)),
+      ])
+      frames.input(base_codec::json_null(), base_codec::json_null(), portal_down)?
+      frames.input(base_codec::json_null(), base_codec::json_null(), portal_shift)?
+      let (btn_down, key_down) = x11_query_held_state(w, disp)?
+      if !btn_down || !key_down {
+        return Err("expected Xvfb button1 & ShiftLeft held before cancel, got btn=" + btn_down.to_string() + " key=" + key_down.to_string())
+      }
+      // Simulate Station stopping: cancel_stop is cancelled BEFORE frames.close() invokes release_all().
+      host_runtime::cancel(cancel_stop)
+      Ok(())
+    })?
+    let (btn_after, key_after) = x11_query_held_state(w, disp)?
+    if btn_after || key_after {
+      return Err("P1-3: button1 or ShiftLeft remained stuck after cancelled close: btn=" + btn_after.to_string() + " key=" + key_after.to_string())
+    }
+
+    // 3. Live H.264 libx264 capture -> real first_picture (true, true) IDR (P1-5) + P-frame + keyframe restart
+    //    + ffmpeg Annex-B decode + LinuxNative input + kind=7 adaptive bitrate restart (P2-1).
+    let real_ffmpeg = host_upkeep::command(w, stop, ["which", "ffmpeg"], 3000)?.trim()
+    let log_dir = root + "/log-bin"
+    let _ = fs_mkdir_p(w, log_dir)
+    let ff_log = root + "/ffmpeg-args.log"
+    let _ = station_sys::unlink(ff_log)
+    let log_ff = log_dir + "/ffmpeg"
+    ldm_write_exec(log_ff, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + ff_log + "\"\nexec \"" + real_ffmpeg + "\" \"$@\"\n")?
+    ldm_set_env("PATH", log_dir + ":" + orig_path)
+
+    let h264_opts = host_connects::desktop_video_options(base_codec::json_obj([
+      ("maxWidth", base_codec::json_int(640)),
+      ("maxHeight", base_codec::json_int(400)),
+      ("codecs", base_codec::json_arr([base_codec::json_str("h264"), base_codec::json_str("jpeg")])),
+      ("fps", base_codec::json_int(15)),
+      ("bitrate", base_codec::json_int(1500000)),
+    ]))
+    x11_paint_root(w, disp, "ff0000")?
+    let r_paint : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+    if let Ok(rp) = r_paint { let _ = rp.wait(w, 150); rp.close(w) }
+    host_connects::with_desktop_video(w, stop, None, data, assets, h264_opts, fn(frames) -> Result[Unit, String] {
+      let cap = host_connects::desktop_screen_capture(frames, "x11")
+      // Exact production ScreenCapture::first_picture args: (true, true).
+      let first = x11_next_video(cap, true, true)?
+      if !first.config.contains("\"codec\":\"h264\"") || !first.config.contains("\"description\":\"") {
+        return Err("H.264 config mismatch: " + first.config)
+      }
+      let p1 = first.payload.to_bytes()
+      if p1.length() <= 9 || p1[0].to_int() != 1 {
+        return Err("first H.264 frame must be IDR key=1")
+      }
+      // Verify probed IDR satisfied (true, true) without restarting ffmpeg (only 1 encoder launch beside -encoders).
+      let mut h264_launches = 0
+      for ln in ldm_read_text(ff_log).split("\n") {
+        if ln.contains("-c:v libx264") { h264_launches += 1 }
+      }
+      if h264_launches != 1 {
+        return Err("P1-5: (true, true) first frame must reuse probed IDR without restarting ffmpeg, launches=" + h264_launches.to_string())
+      }
+      // P1-2 (R3): Pause reading 1.5s, switch Xvfb root from RED to BLUE, wait 300ms, then read
+      // the VERY NEXT normal delta frame (false, false) and assert decoded pixels are BLUE (not stale RED)!
+      let r_bp : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+      if let Ok(rbp) = r_bp {
+        // timer: simulate 1.5s transport backpressure pause before screen change.
+        let _ = rbp.wait(w, 1500)
+        x11_paint_root(w, disp, "0000ff")?
+        // timer: let continuous x11grab capture thread observe the new blue screen.
+        let _ = rbp.wait(w, 300)
+        rbp.close(w)
+      }
+      let second = x11_next_video(cap, false, false)?
+      let p2 = second.payload.to_bytes()
+      if p2.length() <= 9 || p2[0].to_int() != 0 {
+        return Err("second H.264 frame must be delta key=0")
+      }
+      let cfg_doc = match base_codec::json_parse(first.config) { Ok(d) => d; Err(_) => return Err("invalid h264 config json") }
+      let desc_b64 = station_common::json_str_field(cfg_doc, "description").unwrap_or("")
+      let avcc = match base_codec::base64_decode(desc_b64) { Some(b) => b; None => return Err("invalid avcC base64") }
+      let annex = x11_concat(x11_annex_from_avcc(avcc)?, x11_concat(x11_annex_from_sample(p1)?, x11_annex_from_sample(p2)?))
+      let rgb2 = x11_decode_rgb(w, root, "frame_h264", "h264", annex, 640 * 400 * 3 * 2)?
+      let px1 = (200 * 640 + 320) * 3
+      let r1 = rgb2[px1].to_int() & 255
+      let b1 = rgb2[px1 + 2].to_int() & 255
+      let px2 = 640 * 400 * 3 + px1
+      let r2 = rgb2[px2].to_int() & 255
+      let b2 = rgb2[px2 + 2].to_int() & 255
+      if r1 < 180 || b1 > 80 || b2 < 180 || r2 > 80 {
+        return Err("P1-2 red->blue pixel mismatch: f1=(" + r1.to_string() + "," + b1.to_string() + ") f2=(" + r2.to_string() + "," + b2.to_string() + ")")
+      }
+
+      // LinuxNative input in H.264 mode moves pointer to (0.5, 0.5) -> (640, 400).
+      let linux_move = base_codec::json_obj([
+        ("op", base_codec::json_str("mouse")),
+        ("type", base_codec::json_str("move")),
+        ("x", base_codec::json_num(0.5)),
+        ("y", base_codec::json_num(0.5)),
+        ("button", base_codec::json_int(0)),
+      ])
+      frames.input(base_codec::json_null(), linux_move, base_codec::json_null())?
+      let loc2 = host_upkeep::command(w, stop, ["env", "DISPLAY=" + disp, "xdotool", "getmouselocation", "--shell"], 3000)?
+      if !loc2.contains("X=640\n") || !loc2.contains("Y=400\n") {
+        return Err("H.264 LinuxNative pointer move did not reach X=640,Y=400: " + loc2)
+      }
+      // Request keyframe (force=true) and verify a fresh IDR key=1 arrives.
+      let recovered = x11_next_video(cap, false, true)?
+      let pr = recovered.payload.to_bytes()
+      if pr.length() <= 9 || pr[0].to_int() != 1 {
+        return Err("H.264 keyframe request did not yield IDR key=1")
+      }
+      // P2-1: Send kind=7 bitrate drop (1500000 -> 600000 <= 0.65x) + wait 4.1s cooldown -> encoder restarts with -b:v 600000.
+      let rb = Bytes::new(4)
+      let target_bps = 600000
+      rb[0] = ((target_bps >> 24) & 255).to_byte()
+      rb[1] = ((target_bps >> 16) & 255).to_byte()
+      rb[2] = ((target_bps >> 8) & 255).to_byte()
+      rb[3] = (target_bps & 255).to_byte()
+      (frames.write)(host_connects::screen_packet(7, rb.to_string()))?
+      let r_wait : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+      if let Ok(rr) = r_wait {
+        // timer: wait past 4.0s X11 H.264 bitrate downgrade cooldown.
+        let _ = rr.wait(w, 4150)
+        rr.close(w)
+      }
+      let adapted = x11_next_video(cap, false, false)?
+      let pa = adapted.payload.to_bytes()
+      if pa.length() <= 9 || pa[0].to_int() != 1 {
+        return Err("P2-1: bitrate downgrade restart did not yield IDR key=1")
+      }
+      if !ldm_read_text(ff_log).contains("-b:v 600000") {
+        return Err("P2-1: ffmpeg did not restart with -b:v 600000: " + ldm_read_text(ff_log))
+      }
+      Ok(())
+    })?
+
+    // 3b. P1-1 (R5): Production `screen_stream_loop` + real Xvfb/ffmpeg H.264 over socketpair:
+    //     First frame RED -> member wheel input pauses 1.5s while Xvfb switches to BLUE + 300ms ->
+    //     recovery frame sent by `screen_stream_loop` MUST decode BLUE (not stale prefetched RED)!
+    x11_paint_root(w, disp, "ff0000")?
+    let r_p3b : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+    if let Ok(rp) = r_p3b { let _ = rp.wait(w, 150); rp.close(w) }
+    let stall_xd_dir = root + "/stall-xdotool"
+    let _ = fs_mkdir_p(w, stall_xd_dir)
+    let real_xd = host_upkeep::command(w, stop, ["which", "xdotool"], 3000)?.trim()
+    let wheel_seen = root + "/wheel.seen"
+    let wheel_go = root + "/wheel.go"
+    let _ = station_sys::unlink(wheel_seen)
+    let _ = station_sys::unlink(wheel_go)
+    let xd_wrap = "#!/bin/sh\ncase \" $* \" in\n  *\" click \"*)\n    touch \"" + wheel_seen + "\"\n    i=0\n    while [ ! -f \"" + wheel_go + "\" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n    ;;\nesac\nexec \"" + real_xd + "\" \"$@\"\n"
+    ldm_write_exec(stall_xd_dir + "/xdotool", xd_wrap)?
+    ldm_set_env("PATH", stall_xd_dir + ":" + orig_path)
+    let words = host_upkeep::config_lang(w, ".")
+    host_connects::with_desktop_video(w, stop, None, data, assets, h264_opts, fn(frames) -> Result[Unit, String] {
+      let cap = host_connects::desktop_screen_capture(frames, "x11")
+      let first_v = x11_next_video(cap, true, true)?
+      let (sfd, cfd) = host_runtime::socketpair(false)?
+      let _ = tcp_set_nonblock(w, sfd, true)
+      let sstop = host_runtime::CancelToken::new()
+      let sreactor : host_runtime::Reactor[Int] = host_runtime::Reactor::open(w, sstop)?
+      if !sreactor.add(w, sfd, 0, net::EV_READ) {
+        spe_close_pair(w, sreactor, sfd, cfd)
+        return Err("3b reactor.add failed")
+      }
+      let sviews = host_connects::ScreenViews::new()
+      let sview = sviews.join("desktop", host_connects::ScreenReader::{ name: "Lin", device: "dx11", client: "web", app: "still.fail", self_id: "" }, true, false, 1L)
+      let out_ch : Channel[Result[(String, String, String), String]] = Channel::new(1)
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let carry = LdmBuf::{ buf: "" }
+          let mut cfg_b64 = ""
+          let mut v1 : Option[String] = None
+          let mut v2 : Option[String] = None
+          let mut cli_err : Option[String] = None
+          let mut sent_wheel = false
+          while v2.is_none() && cli_err.is_none() {
+            match ldm_read_frame(w, cfd, carry) {
+              Ok((1, b)) => {
+                if let Ok(doc) = base_codec::json_parse(b.to_string()) {
+                  let d = station_common::json_str_field(doc, "description").unwrap_or("")
+                  if d != "" { cfg_b64 = d }
+                }
+              }
+              Ok((2, b)) => {
+                if v1.is_none() {
+                  v1 = Some(b.to_string())
+                  if !sent_wheel {
+                    sent_wheel = true
+                    let _ = spe_write_all(w, cfd, host_connects::screen_packet(16, "{\"t\":\"wheel\",\"x\":0.5,\"y\":0.5,\"dx\":0,\"dy\":120}"))
+                    // Wait until xdotool wheel is paused inside screen_stream_loop, switch to BLUE + 300ms, then release!
+                    let r_w : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, sstop)
+                    if let Ok(rw) = r_w {
+                      let w_end = clock_monotonic_us() + 3000000L
+                      while !fs_exists(w, wheel_seen) && clock_monotonic_us() < w_end { let _ = rw.wait(w, 20) }
+                      let _ = rw.wait(w, 1200)
+                      let _ = x11_paint_root(w, disp, "0000ff")
+                      let _ = rw.wait(w, 350)
+                      let _ = fs_write(w, wheel_go, "go")
+                      rw.close(w)
+                    }
+                  }
+                } else {
+                  v2 = Some(b.to_string())
+                }
+              }
+              Ok(_) => ()
+              Err(e) => cli_err = Some("3b read: " + e)
+            }
+          }
+          let _ = shutdown(cfd, 1)
+          let res_v = match (cli_err, v1, v2) {
+            (Some(e), _, _) => Err(e)
+            (None, Some(a), Some(b)) => Ok((cfg_b64, a, b))
+            _ => Err("3b missing v1/v2")
+          }
+          let _ = out_ch.send(res_v)
+        })
+        let slink = host_connects::SocketStream::{ fd: sfd, reactor: sreactor, stream: host_runtime::Stream::new(sfd), stop: sstop, received: "", eof: false }
+        let _ = host_connects::screen_stream_loop(w, slink, sviews, Some(sview), cap, first_v, 15, words, fps=15)
+      })
+      spe_close_pair(w, sreactor, sfd, cfd)
+      let (cfg_b64, p1s, p2s) = match out_ch.recv_timeout(1000L) {
+        Ok(Some(Ok(triple))) => triple
+        Ok(Some(Err(e))) => return Err(e)
+        _ => return Err("3b client did not report")
+      }
+      let p1 = p1s.to_bytes()
+      let p2 = p2s.to_bytes()
+      let avcc = match base_codec::base64_decode(cfg_b64) { Some(b) => b; None => return Err("3b missing avcC") }
+      let annex = x11_concat(x11_annex_from_avcc(avcc)?, x11_concat(x11_annex_from_sample(p1)?, x11_annex_from_sample(p2)?))
+      let rgb2 = x11_decode_rgb(w, root, "frame_stream_r5", "h264", annex, 640 * 400 * 3 * 2)?
+      let px1 = (100 * 640 + 100) * 3
+      let r1 = rgb2[px1].to_int() & 255
+      let b1 = rgb2[px1 + 2].to_int() & 255
+      let px2 = 640 * 400 * 3 + px1
+      let r2 = rgb2[px2].to_int() & 255
+      let b2 = rgb2[px2 + 2].to_int() & 255
+      if r1 < 180 || b1 > 80 || b2 < 180 || r2 > 80 {
+        return Err("3b P1-1 stream stall red->blue mismatch: f1=(" + r1.to_string() + "," + b1.to_string() + ") f2=(" + r2.to_string() + "," + b2.to_string() + ")")
+      }
+      Ok(())
+    })?
+    ldm_set_env("PATH", orig_path)
+
+    // 3c. P1-1 (R6) & P2 (R7): Native double X11 JPEG handles + deterministic 4-point XQueryPointer regression:
+    //     1) A presses Button1 -> true; 2) B's native mousedown 1 completes -> true;
+    //     3) A closes -> true (B still held); 4) B explicitly releases while STILL OPEN -> false.
+    let xd3c_dir = root + "/xd-3c"
+    let _ = fs_mkdir_p(w, xd3c_dir)
+    let xd3c_log = root + "/xd-3c.log"
+    let _ = station_sys::unlink(xd3c_log)
+    let xd3c_wrap = "#!/bin/sh\n\"" + real_xd + "\" \"$@\"\nrc=$?\nif [ $rc -eq 0 ]; then printf '%s\\n' \"$*\" >> \"" + xd3c_log + "\"; fi\nexit $rc\n"
+    ldm_write_exec(xd3c_dir + "/xdotool", xd3c_wrap)?
+    ldm_set_env("PATH", xd3c_dir + ":" + orig_path)
+    let xviews = host_connects::ScreenViews::new()
+    host_connects::with_desktop_frames(w, stop, None, data, assets, fn(frames_b) -> Result[Unit, String] {
+      let cap_b = host_connects::desktop_screen_capture(frames_b, "x11-b")
+      let first_b = x11_next_video(cap_b, true, true)?
+      let (sfd_b, cfd_b) = host_runtime::socketpair(false)?
+      let _ = tcp_set_nonblock(w, sfd_b, true)
+      let bstop = host_runtime::CancelToken::new()
+      let breact : host_runtime::Reactor[Int] = host_runtime::Reactor::open(w, bstop)?
+      if !breact.add(w, sfd_b, 0, net::EV_READ) {
+        spe_close_pair(w, breact, sfd_b, cfd_b)
+        return Err("3c reactor.add failed")
+      }
+      let a_ready : Channel[Bool] = Channel::new(1)
+      let a_err : Channel[String] = Channel::new(1)
+      let mut view_b_id = ""
+      let xviews_a = xviews
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let xv = move xviews_a
+          let wait_xd_count = fn(needle : String, want : Int) -> Bool {
+            let mut ok = false
+            let r_w : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+            if let Ok(rw) = r_w {
+              let end = clock_monotonic_us() + 5000000L
+              while clock_monotonic_us() < end {
+                let mut n = 0
+                for ln in ldm_read_text(xd3c_log).split("\n") { if ln.trim() == needle { n += 1 } }
+                if n >= want { ok = true; break }
+                let _ = rw.wait(w, 15)
+              }
+              rw.close(w)
+            }
+            ok
+          }
+          let r = host_connects::with_desktop_frames(w, stop, None, data, assets, fn(frames_a) -> Result[Unit, String] {
+            let _ = frames_a.picture()?
+            let down_p = base_codec::json_obj([
+              ("t", base_codec::json_str("pointer")), ("kind", base_codec::json_str("down")),
+              ("x", base_codec::json_num(0.3)), ("y", base_codec::json_num(0.3)),
+              ("button", base_codec::json_int(0)), ("buttons", base_codec::json_int(1)),
+            ])
+            let up_s = "{\"t\":\"pointer\",\"kind\":\"up\",\"x\":0.3,\"y\":0.3,\"button\":0,\"buttons\":0}"
+            let rel_a = frames_a.release_target()
+            let g0 = xv.admit_agent_input("desktop")?
+            xv.agent_input(
+              w, "desktop", "mouse:0", "",
+              fn() -> Result[Unit, String] { frames_a.input(base_codec::json_null(), base_codec::json_null(), down_p) },
+              Some(("null", "null", up_s)),
+              fn(_rm : String, _rl : String, rp : String) -> Result[Unit, String] {
+                let p = match base_codec::json_parse(rp) { Ok(j) => j; Err(_) => base_codec::json_null() }
+                frames_a.input(base_codec::json_null(), base_codec::json_null(), p)
+              },
+              target=rel_a,
+              expected_gen=g0,
+            )?
+            // Point 1: A pressed Button1 -> true.
+            let (p1, _) = x11_query_held_state(w, disp)?
+            if !p1 { return Err("3c point 1: handle A failed to press Button1") }
+            let _ = a_ready.send(true)
+            let _ = spe_write_all(w, cfd_b, host_connects::screen_packet(16, "{\"t\":\"pointer\",\"kind\":\"down\",\"x\":0.4,\"y\":0.4,\"button\":0,\"buttons\":1}"))
+            // Deterministic barrier: wait for B's native `mousedown 1` to complete (2nd mousedown 1 in xd3c_log).
+            if !wait_xd_count("mousedown 1", 2) { return Err("3c: timed out waiting for member B mousedown 1") }
+            // Point 2: B pressed Button1 -> true.
+            let (p2, _) = x11_query_held_state(w, disp)?
+            if !p2 { return Err("3c point 2: Button1 not pressed after member B mousedown") }
+            // Point 3: Close handle A while B is still holding -> MUST stay true.
+            frames_a.close()
+            let (p3, _) = x11_query_held_state(w, disp)?
+            if !p3 { return Err("3c point 3 P1-1: closing old handle A released member B's held Button1!") }
+            // Point 4: While B is STILL OPEN, send explicit pointer up on B -> MUST become false.
+            let _ = spe_write_all(w, cfd_b, host_connects::screen_packet(16, "{\"t\":\"pointer\",\"kind\":\"up\",\"x\":0.4,\"y\":0.4,\"button\":0,\"buttons\":0}"))
+            if !wait_xd_count("mouseup 1", 2) { return Err("3c: timed out waiting for member B explicit mouseup 1") }
+            let (p4, _) = x11_query_held_state(w, disp)?
+            if p4 { return Err("3c point 4: Button1 still pressed after member B explicit release") }
+            Ok(())
+          })
+          let _ = a_ready.send(false)
+          let _ = shutdown(cfd_b, 1)
+          let _ = a_err.send(match r { Ok(()) => ""; Err(e) => e })
+        })
+        if a_ready.recv_timeout(5000L) == Ok(Some(true)) {
+          let view_b = xviews.join("desktop", host_connects::ScreenReader::{ name: "Bob", device: "db_x11", client: "web", app: "still.fail", self_id: "" }, true, false, 1L)
+          view_b_id = view_b.id
+          let slink = host_connects::SocketStream::{ fd: sfd_b, reactor: breact, stream: host_runtime::Stream::new(sfd_b), stop: bstop, received: "", eof: false }
+          let _ = host_connects::screen_stream_loop(w, slink, xviews, Some(view_b), cap_b, first_b, 15, words, fps=15)
+        }
+      })
+      if view_b_id != "" { xviews.leave(view_b_id) }
+      spe_close_pair(w, breact, sfd_b, cfd_b)
+      if let Ok(Some(e)) = a_err.recv_timeout(1000L) {
+        if e != "" { return Err(e) }
+      }
+      Ok(())
+    })?
+    // 3d. R9 & R10 P1/P2: Desktop admission window, gate eviction ABA, watch-only bystander + archive view invalidation,
+    //     and late agent_input on empty screen leaving no ghost gate!
+    let r9_views = host_connects::ScreenViews::new()
+    let r9_agent = host_connects::ScreenReader::{ name: "Agent", device: "ag-r9", client: "", app: "", self_id: "" }
+    let r9_pat = host_connects::ScreenReader::{ name: "Pat", device: "pat-r9", client: "web", app: "still.fail", self_id: "" }
+    let r9_watch = host_connects::ScreenReader::{ name: "Watcher", device: "w-r10", client: "web", app: "still.fail", self_id: "" }
+    let va_old = r9_views.join("desktop", r9_agent, true, false, 1L, agent=true)
+    let g1 = r9_views.admit_agent_input("desktop", view_id=va_old.id)?
+    let vp_r9 = r9_views.join("desktop", r9_pat, true, false, 2L)
+    let g2 = r9_views.input_gen("desktop")
+    r9_views.leave(vp_r9.id)
+    r9_views.leave(va_old.id)
+    // R10 P2-3: Late scoped agent_input after last view closed MUST be rejected with 0 inputs and MUST NOT recreate an empty gate.
+    host_connects::with_desktop_frames(w, stop, None, data, assets, fn(frames_r9) -> Result[Unit, String] {
+      let _ = frames_r9.picture()?
+      let moved = AtomicInt::new(0)
+      let mv_p = base_codec::json_obj([("t", base_codec::json_str("pointer")), ("kind", base_codec::json_str("move")), ("x", base_codec::json_num(0.2)), ("y", base_codec::json_num(0.2)), ("button", base_codec::json_int(-1)), ("buttons", base_codec::json_int(0))])
+      match r9_views.agent_input(w, "desktop", "", "", fn() -> Result[Unit, String] { let _ = moved.fetch_add(1); frames_r9.input(base_codec::json_null(), base_codec::json_null(), mv_p) }, None, fn(_a : String, _b : String, _c : String) -> Result[Unit, String] { Ok(()) }, expected_gen=g1, expected_view_id=va_old.id) {
+        Err(e) if e.contains("view has ended") && moved.load() == 0 => ()
+        _ => return Err("3d R10 P2-3: late agent_input after last view closed must fail with 0 inputs")
+      }
+      // R10 P1: Watch-only bystander (control=false) + archived agent view -> archived view's input MUST fail (0 inputs)
+      // while bystander and another valid agent view remain unaffected!
+      let vw = r9_views.join("desktop", r9_watch, false, false, 3L)
+      let va_arch = r9_views.join("desktop", r9_agent, true, false, 3L, agent=true)
+      let va_keep = r9_views.join("desktop", r9_agent, true, false, 3L, agent=true)
+      let g3 = r9_views.admit_agent_input("desktop", view_id=va_arch.id)?
+      if !(g3 > g2 && g2 > g1) { return Err("3d R9 ABA failed: g1=" + g1.to_string() + " g2=" + g2.to_string() + " g3=" + g3.to_string()) }
+      // Simulate ComputerViews::close_session removing va_arch while watch-only bystander vw & va_keep stay open.
+      r9_views.leave(va_arch.id)
+      match r9_views.agent_input(w, "desktop", "", "", fn() -> Result[Unit, String] { let _ = moved.fetch_add(1); frames_r9.input(base_codec::json_null(), base_codec::json_null(), mv_p) }, None, fn(_a : String, _b : String, _c : String) -> Result[Unit, String] { Ok(()) }, expected_gen=g3, expected_view_id=va_arch.id) {
+        Err(e) if e.contains("view has ended") && moved.load() == 0 => ()
+        _ => return Err("3d R10 P1: archived session view must fail even with watch-only bystander open")
+      }
+      // Valid sibling agent view va_keep still works!
+      let g4 = r9_views.admit_agent_input("desktop", view_id=va_keep.id)?
+      r9_views.agent_input(w, "desktop", "", "", fn() -> Result[Unit, String] { let _ = moved.fetch_add(1); frames_r9.input(base_codec::json_null(), base_codec::json_null(), mv_p) }, None, fn(_a : String, _b : String, _c : String) -> Result[Unit, String] { Ok(()) }, expected_gen=g4, expected_view_id=va_keep.id)?
+      if moved.load() != 1 { return Err("3d R10: valid sibling agent view input did not execute") }
+      if vw.ended.load() != 0 { return Err("3d R10: watch-only bystander was unexpectedly ended") }
+      r9_views.leave(va_keep.id)
+      r9_views.leave(vw.id)
+      Ok(())
+    })?
+    ldm_set_env("PATH", orig_path)
+
+    // 4. Fake ffmpeg advertising libx264 that fails immediately on `-c:v libx264` falls back cleanly to JPEG.
+    let fake_dir = root + "/fake-bin"
+    let _ = fs_mkdir_p(w, fake_dir)
+    let fake_ffmpeg = fake_dir + "/ffmpeg"
+    let script = "#!/bin/sh\ncase \" $* \" in\n  *\" -encoders \"*) echo ' V..... libx264'; exit 0;;\n  *\" -c:v libx264 \"*) exit 1;;\nesac\nexec \"" + real_ffmpeg + "\" \"$@\"\n"
+    ldm_write_exec(fake_ffmpeg, script)?
+    ldm_set_env("PATH", fake_dir + ":" + orig_path)
+    host_connects::with_desktop_video(w, stop, None, data, assets, h264_opts, fn(frames) -> Result[Unit, String] {
+      let fb = x11_next_video(host_connects::desktop_screen_capture(frames, "x11"), true, true)?
+      if !fb.config.contains("\"codec\":\"jpeg\"") {
+        return Err("fake-ffmpeg libx264 failure did not fall back to jpeg: " + fb.config)
+      }
+      let pb = fb.payload.to_bytes()
+      if pb.length() < 16 || (pb[9].to_int() & 255) != 255 || (pb[10].to_int() & 255) != 216 {
+        return Err("fallback JPEG SOI invalid")
+      }
+      Ok(())
+    })?
+
+    // 5. P1-5 & P1-1 (R4): Fake ffmpeg advertising libx264 that stalls 30s (never reads stdin) on `-c:v libx264`
+    //    MUST interrupt write at the 5s probe deadline and fall back to JPEG in <10s (not 30s).
+    let stall_dir = root + "/stall-bin"
+    let _ = fs_mkdir_p(w, stall_dir)
+    let stall_ffmpeg = stall_dir + "/ffmpeg"
+    let stall_script = "#!/bin/sh\ncase \" $* \" in\n  *\" -encoders \"*) echo ' V..... libx264'; exit 0;;\n  *\" -c:v libx264 \"*) exec sleep 30;;\nesac\nexec \"" + real_ffmpeg + "\" \"$@\"\n"
+    ldm_write_exec(stall_ffmpeg, stall_script)?
+    ldm_set_env("PATH", stall_dir + ":" + orig_path)
+    let stall_t0 = clock_monotonic_us()
+    host_connects::with_desktop_video(w, stop, None, data, assets, h264_opts, fn(frames) -> Result[Unit, String] {
+      let fb = x11_next_video(host_connects::desktop_screen_capture(frames, "x11"), true, true)?
+      let stall_ms = (clock_monotonic_us() - stall_t0) / 1000L
+      if stall_ms >= 10000L {
+        return Err("P1-1: stalled libx264 fallback took " + stall_ms.to_string() + "ms (expected ~5s, <10s)")
+      }
+      if !fb.config.contains("\"codec\":\"jpeg\"") {
+        return Err("P1-5: stalled libx264 probe did not fall back to jpeg: " + fb.config)
+      }
+      let pb = fb.payload.to_bytes()
+      x11_decode_check(w, root, "frame_stall_fb", "mjpeg", pb.slice(9, pb.length()), 640 * 400 * 3)?
+      Ok(())
+    })?
+    Ok(())
+  })()
+
+  ldm_restore_env(w, saved_env)
+  let _ = proc::child_kill_tree(w, xvfb)
+  let _ = proc::child_wait(w, xvfb)
+  proc::child_close(w, xvfb)
+  match run_res {
+    Ok(()) => Ok(true)
+    Err(e) => Err(e)
+  }
+}

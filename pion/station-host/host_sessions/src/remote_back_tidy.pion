@@ -1,0 +1,314 @@
+import "base_codec"
+import "host_shim"
+import "nodepath"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+
+// Hourly cleanup of brought-back remote task files (`<session.workspace>/station-back/<key>`),
+// mirroring `station/src/jobs/remote.ts` (`BACK_KEPT_MS`, `BACK_TIDY_MS`, `startBackTidying`, `tidyBack`).
+// Runs off the sessions actor on `WaitPool` and remembers the last completed sweep in `<data>/remote/back-tidied.json`
+// so restarts more frequent than once an hour do not postpone cleanup.
+
+let BACK_KEPT_MS : Int64 = 21600000L
+let BACK_TIDY_MS : Int64 = 3600000L
+let BACK_TIDY_RETRY_MS : Int64 = 60000L
+
+fn back_tidy_parse_ms(raw : String) -> Option[Int64] {
+  match base_codec::json_parse(raw) {
+    Ok(base_codec::Json::Num(n, _)) => {
+      if n >= 0.0 && n <= 9007199254740991.0 && n == n.floor() {
+        Some(n.to_int64())
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn back_tidy_read_file(path : String) -> Option[Int64] {
+  match station_sys::read_file_strict(path) {
+    Ok(bytes) => back_tidy_parse_ms(bytes.to_string())
+    Err(_) => None
+  }
+}
+
+fn back_tidy_write_file(path : String, at_ms : Int64) -> Bool {
+  let dir = nodepath::dirname("/", path)
+  if dir != "" && dir != "." { let _ = station_sys::mkdir_p(dir) }
+  station_sys::write_file_atomic(path, at_ms.to_string().to_bytes())
+}
+
+// Delay until the next hourly `tidyBack` sweep, matching `remote.ts` `startBackTidying`:
+// missing/unreadable record -> 0 ms (due immediately); otherwise clamped to `[0, BACK_TIDY_MS]`.
+fn back_tidy_delay_ms(last : Option[Int64], now_ms : Int64) -> Int64 {
+  match last {
+    None => 0L
+    Some(at) => {
+      let rem = at + BACK_TIDY_MS - now_ms
+      if rem <= 0L { 0L } else if rem > BACK_TIDY_MS { BACK_TIDY_MS } else { rem }
+    }
+  }
+}
+
+fn live_session_workspaces(db : sql_db::Db) -> Array[String] {
+  let out : Array[String] = []
+  match db.all("SELECT DISTINCT workspace FROM sessions WHERE archived_at IS NULL AND workspace != ''", []) {
+    Ok(rows) => {
+      for row in rows {
+        match row.get("workspace") {
+          Some(base_codec::Json::Str(ws)) if ws != "" => out.push(ws)
+          _ => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+// Removes `<workspace>/station-back/<key>` directories whose newest entry mtime is older than
+// `now_ms - BACK_KEPT_MS` (6 hours). Keeps anything newer, empty, truncated, or unreadable.
+// Returns `false` if interrupted by `stopped()` so `back-tidied.json` is not recorded as complete.
+fn tidy_back_workspaces(
+  fs : station_jobs::FsPort,
+  workspaces : Array[String],
+  now_ms : Int64,
+  stopped : () -> Bool,
+) -> Bool {
+  let cutoff = now_ms - BACK_KEPT_MS
+  for ws in workspaces {
+    if stopped() { return false }
+    let back = ws + "/station-back"
+    let names = (fs.read_dir)(back).unwrap_or([])
+    for name in names {
+      if stopped() { return false }
+      let dir = back + "/" + name
+      match station_jobs::latest_in_checked(fs, dir) {
+        station_jobs::LatestInStatus::Found(latest) => {
+          if latest < cutoff {
+            let _ = (fs.remove_dir_all)(dir)
+          }
+        }
+        station_jobs::LatestInStatus::Empty => ()
+        station_jobs::LatestInStatus::Truncated => ()
+      }
+    }
+  }
+  !stopped()
+}
+
+struct RemoteBackTidyJob {
+  workspaces : Array[String]
+  now_ms : Int64
+  // When >= 0L, deterministic completion timestamp for tests; when < 0L (production), reads `host_shim::wall_ms()` after the sweep finishes.
+  done_ms_override : Int64
+  record_path : String
+  stopped : Mutex[Array[Bool]]
+  done : Mutex[Array[Option[(Bool, Int64)]]]
+}
+
+fn RemoteBackTidyJob::is_stopped(self : RemoteBackTidyJob) -> Bool {
+  let g = self.stopped.lock()
+  let v = g.length() > 0 && g[0]
+  self.stopped.unlock()
+  v
+}
+
+fn RemoteBackTidyJob::run(self : RemoteBackTidyJob) -> Unit {
+  if self.is_stopped() {
+    self.record_done(false, self.now_ms)
+    return
+  }
+  let completed = tidy_back_workspaces(
+    station_jobs::sys_fs(),
+    self.workspaces,
+    self.now_ms,
+    fn() -> Bool { self.is_stopped() },
+  )
+  let finished_at = if self.done_ms_override >= 0L { self.done_ms_override } else { host_shim::wall_ms() }
+  if completed && !self.is_stopped() {
+    let _ = back_tidy_write_file(self.record_path, finished_at)
+  }
+  self.record_done(completed, finished_at)
+}
+
+fn RemoteBackTidyJob::refuse(self : RemoteBackTidyJob) -> Unit {
+  self.record_done(false, self.now_ms)
+}
+
+fn RemoteBackTidyJob::record_done(self : RemoteBackTidyJob, completed : Bool, finished_at : Int64) -> Unit {
+  let g = self.done.lock()
+  g[0] = Some((completed, finished_at))
+  self.done.unlock()
+}
+
+struct BackTidyState {
+  record_path : String
+  mut next_at : Option[Int64]
+  mut in_flight : Bool
+  stopped : Mutex[Array[Bool]]
+  done : Mutex[Array[Option[(Bool, Int64)]]]
+}
+
+fn BackTidyState::new(remote_root : String) -> BackTidyState {
+  BackTidyState::{
+    record_path: remote_root + "/back-tidied.json",
+    next_at: None,
+    in_flight: false,
+    stopped: Mutex::new([false]),
+    done: Mutex::new([None]),
+  }
+}
+
+fn BackTidyState::is_stopped(self : BackTidyState) -> Bool {
+  let g = self.stopped.lock()
+  let v = g.length() > 0 && g[0]
+  self.stopped.unlock()
+  v
+}
+
+fn BackTidyState::stop(self : BackTidyState) -> Unit {
+  let g = self.stopped.lock()
+  if g.length() > 0 { g[0] = true }
+  self.stopped.unlock()
+}
+
+fn BackTidyState::drain_done(self : BackTidyState) -> Unit {
+  let g = self.done.lock()
+  let got = g[0]
+  g[0] = None
+  self.done.unlock()
+  match got {
+    Some((_, at_ms)) => {
+      self.in_flight = false
+      self.next_at = Some(at_ms + BACK_TIDY_MS)
+    }
+    None => ()
+  }
+}
+
+fn BackTidyState::ensure_scheduled(self : BackTidyState, now_ms : Int64) -> Int64 {
+  match self.next_at {
+    Some(at) => at
+    None => {
+      let delay = back_tidy_delay_ms(back_tidy_read_file(self.record_path), now_ms)
+      let at = now_ms + delay
+      self.next_at = Some(at)
+      at
+    }
+  }
+}
+
+fn BackTidyState::delay(self : BackTidyState, now_ms : Int64) -> Int64 {
+  self.drain_done()
+  if self.is_stopped() || self.in_flight { return -1L }
+  let at = self.ensure_scheduled(now_ms)
+  let rem = at - now_ms
+  if rem <= 0L { 0L } else if rem > BACK_TIDY_MS { BACK_TIDY_MS } else { rem }
+}
+
+fn BackTidyState::tick(
+  self : BackTidyState,
+  db : sql_db::Db,
+  waits : Option[WaitPool],
+  now_ms : Int64,
+  done_ms_override : Int64 = -1L,
+) -> Bool {
+  self.drain_done()
+  if self.is_stopped() || self.in_flight { return false }
+  let at = self.ensure_scheduled(now_ms)
+  if now_ms < at { return false }
+  let pool = match waits {
+    Some(p) => p
+    // Never walk the filesystem synchronously on the sessions/rig actor thread when no WaitPool is attached.
+    None => {
+      self.next_at = Some(now_ms + BACK_TIDY_RETRY_MS)
+      return false
+    }
+  }
+  let workspaces = live_session_workspaces(db)
+  let job = RemoteBackTidyJob::{
+    workspaces: workspaces,
+    now_ms: now_ms,
+    done_ms_override: done_ms_override,
+    record_path: self.record_path,
+    stopped: self.stopped,
+    done: self.done,
+  }
+  self.in_flight = true
+  if !pool.submit(Job::RemoteBackTidy(job)) {
+    self.in_flight = false
+    // Back off on a full/stopped WaitPool so the actor never busy-spins at 0 ms.
+    self.next_at = Some(now_ms + BACK_TIDY_RETRY_MS)
+    false
+  } else {
+    true
+  }
+}
+
+// Minimum age of a mirror before critical-tier low-disk relief evicts it (`station/src/jobs/remote.ts` `MIRROR_LOW_RECENT_MS`).
+let MIRROR_LOW_RECENT_MS : Int64 = 120000L
+
+// Throttled disk-pressure relief cadence (`station/src/sessions/agents.ts:1370-1393`, `station/src/rig/main.ts:175-177`).
+struct DiskRelieveState {
+  mut next_at : Int64
+  mut running : Bool
+}
+
+fn DiskRelieveState::new(now_ms : Int64) -> DiskRelieveState {
+  // timer: a sample of this machine (its disk)
+  DiskRelieveState::{ next_at: now_ms + station_ops::DISK_EVERY_MS, running: false }
+}
+
+fn DiskRelieveState::delay(self : DiskRelieveState, now_ms : Int64) -> Int64 {
+  if self.running { return -1L }
+  let rem = self.next_at - now_ms
+  if rem <= 0L { 0L } else { rem }
+}
+
+// Runs one throttled disk-relief sample matching Node `agents.ts:1373-1392`:
+// - `Low`: `relieve(now, disk_low(total), Some(MIRROR_LOW_RECENT_MS), true)` then `relieve(now, disk_soft(total), None, false)`
+// - `Soft`: `relieve(now, disk_soft(total), None, false)`
+// - `Ok`: reschedule after `DISK_EVERY_MS` (5 min); `Soft`/`Low` reschedule after `DISK_SOFT_EVERY_MS` (30 s).
+fn Remoting::disk_relieve_tick(self : Remoting, now : Int64) -> Bool {
+  if self.disk_relieve.running || now < self.disk_relieve.next_at { return false }
+  let disk = (self.disk_fn)()
+  let tier = match disk {
+    Some(sp) if sp.total > 0L => station_ops::disk_tier(sp.free, sp.total)
+    _ => station_ops::DiskTier::Ok
+  }
+  match tier {
+    station_ops::DiskTier::Ok => {
+      // timer: a sample of this machine (its disk)
+      self.disk_relieve.next_at = now + station_ops::disk_every(tier)
+      return false
+    }
+    _ => ()
+  }
+  self.disk_relieve.running = true
+  let soft = match disk {
+    Some(sp) if sp.total > 0L => station_ops::disk_soft(sp.total)
+    _ => station_ops::DISK_LOW_BYTES
+  }
+  let finish = fn(_ : Result[base_codec::Json, String]) -> Unit {
+    self.disk_relieve.running = false
+    // timer: a sample of this machine (its disk)
+    self.disk_relieve.next_at = (self.now_fn)() + station_ops::disk_every(tier)
+  }
+  match tier {
+    station_ops::DiskTier::Low => {
+      let low = match disk {
+        Some(sp) if sp.total > 0L => station_ops::disk_low(sp.total)
+        _ => station_ops::DISK_LOW_BYTES
+      }
+      self.relieve(now, low, Some(MIRROR_LOW_RECENT_MS), true, fn(_ : Result[base_codec::Json, String]) -> Unit {
+        self.relieve((self.now_fn)(), soft, None, false, finish)
+      })
+    }
+    _ => self.relieve(now, soft, None, false, finish)
+  }
+  true
+}

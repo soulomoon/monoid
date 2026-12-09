@@ -1,6 +1,7 @@
 import "base_codec"
 import "jscase"
 import "sql_db"
+import "station_store"
 import "station_vault"
 
 // Read all session credentials inside the same transaction as the grant change.
@@ -11,6 +12,8 @@ pub struct Caller {
 }
 pub enum GrantError {
   Refused(Int, String)
+  // A refusal of a request no row of this workspace has: said as `Refused` says it, with the code of a request gone.
+  Gone(Int, String)
   Storage
 }
 fn storage(_ : sql_db::SqlError) -> GrantError { GrantError::Storage }
@@ -54,12 +57,15 @@ fn strings(xs : Array[String]) -> base_codec::Json {
   base_codec::json_arr(out)
 }
 
+let EXTERNAL_REFUSED : String = "a chat begun outside the workspace through a plugin's connect uses no secret"
+
 pub fn authenticate(db : sql_db::Db, caller : Caller, home : String) -> Result[String, GrantError] {
   if !valid_workspace(caller.workspace) { return Err(Refused(400, "invalid workspace")) }
   if caller.token == "" || caller.token.starts_with("revoked:") {
     return Err(Refused(401, "session token required"))
   }
   match db.first("SELECT key FROM sessions WHERE token=? AND COALESCE(ws,?)=? AND archived_at IS NULL", [text(caller.token), text(home), text(caller.workspace)]) {
+    Ok(Some(row)) if station_store::external_plugin_session(db, row_text(row, "key")) => Err(Refused(403, EXTERNAL_REFUSED))
     Ok(Some(row)) => Ok(row_text(row, "key"))
     Ok(None) => Err(Refused(401, "session token is no longer valid"))
     Err(_) => Err(Storage)
@@ -74,6 +80,21 @@ pub struct UseRequest {
   pub hosts : Array[String]
   pub reason : String
   pub command : String
+  pub timeout : (String, Int)
+}
+
+pub fn normalized_timeout(t : (String, Int)) -> (String, Int) {
+  let (k, s) = t
+  if (k == "idle" || k == "fixed") && s >= 60 && s <= 2592000 && s % 60 == 0 {
+    (k, s)
+  } else {
+    ("idle", 3600)
+  }
+}
+
+pub fn timeout_json(t : (String, Int)) -> base_codec::Json {
+  let (k, s) = normalized_timeout(t)
+  base_codec::json_obj([("kind", text(k)), ("seconds", base_codec::json_int(s))])
 }
 struct Item {
   filename : String
@@ -136,7 +157,7 @@ fn check_listing(item : Item, mode : String, hosts : Array[String]) -> Result[Un
 }
 
 fn insert_request(tx : sql_db::Db, ws : String, session : String, vault_id : String,
-  item : Item, q : UseRequest, box : String, now : Int64) -> Result[Unit, GrantError] {
+  item : Item, q : UseRequest, box : String, now : Int64, cross : Option[(String, String, String)] = None, run_on : Option[(String, String)] = None) -> Result[Unit, GrantError] {
   let hosts = if q.hosts.length() == 0 && (q.mode == "proxy" || q.mode == "browser") {
     arr(item.listing, "hosts")
   } else { q.hosts }
@@ -144,10 +165,31 @@ fn insert_request(tx : sql_db::Db, ws : String, session : String, vault_id : Str
   let fields = [
     ("id", text(q.id)), ("ws", text(ws)), ("session", text(session)), ("chat", text(session)),
     ("vault", text(vault_id)), ("item", text(q.item)), ("mode", text(q.mode)), ("hosts", strings(hosts)),
-    ("reason", text(q.reason)), ("command", text(q.command)), ("box", text(box)),
+    ("reason", text(q.reason)), ("command", text(q.command)), ("timeout", timeout_json(q.timeout)), ("box", text(box)),
     ("at", base_codec::json_int64(now)), ("status", text("pending")),
   ]
-  if vault_id == "plain" { fields.push(("owner", text(item.owner))) }
+  match cross {
+    Some((cws, cws_name, cvault_name)) => {
+      if item.owner != "" { fields.push(("owner", text(item.owner))) }
+      fields.push(("cross", base_codec::json_obj([
+        ("workspace", text(cws)),
+        ("workspaceName", text(cws_name)),
+        ("vaultName", text(cvault_name)),
+      ])))
+    }
+    None => {
+      if vault_id == "plain" { fields.push(("owner", text(item.owner))) }
+      if vault_id != "plain" && q.mode == "browser" {
+        if let Some(renewal) = browser_renewal_for(tx,ws,q.item)? { fields.push(("renewal",renewal)) }
+      }
+    }
+  }
+  match run_on {
+    Some((rid, rname)) if rid != "" && rname != "" => {
+      fields.push(("runOn", base_codec::json_obj([("id", text(rid)), ("name", text(rname))])))
+    }
+    _ => ()
+  }
   let sql = "INSERT INTO vault_requests(ws,id,session,status,body) SELECT ?1,?2,?3,'pending',?4 " +
   "WHERE NOT EXISTS (SELECT 1 FROM vault_grants WHERE ws=?1 AND id=?2) ON CONFLICT(ws,id) DO NOTHING"
   let body = base_codec::json_stringify(base_codec::json_obj(fields))
@@ -158,19 +200,20 @@ fn insert_request(tx : sql_db::Db, ws : String, session : String, vault_id : Str
   }
 }
 
-pub fn request_plain(db : sql_db::Db, caller : Caller, home : String, q : UseRequest, now : Int64, plain_allowed : () -> Bool) -> Result[Unit, GrantError] {
+pub fn request_plain(db : sql_db::Db, caller : Caller, home : String, q : UseRequest, now : Int64, plain_allowed : () -> Bool, run_on : Option[(String, String)] = None) -> Result[Unit, GrantError] {
   db.tx_err(fn(tx : sql_db::Db) -> Result[Unit, GrantError] {
     let session = authenticate(tx, caller, home)?
     if !plain_allowed() || q.id == "" || q.reason == "" { return Err(Refused(403, "plain request unavailable")) }
     let ws = caller.workspace
     let item = load_item(tx, ws, q.item)?
-    insert_request(tx, ws, session, "plain", item, q, "", now)
+    insert_request(tx, ws, session, "plain", item, q, "", now, run_on=run_on)
   }, storage)
 }
 
 pub enum Decision {
   Deny
   Once
+  UntilScope(String)
   Fixed(String, Int)
   Idle(String, Int)
 }
@@ -183,12 +226,67 @@ fn scope_rank(s : String) -> Int {
   }
 }
 
+// Close the card currently attached to `(ws, req_id)` in `closed_cards` and enqueue its scrubbed
+// vault outcome into `card_outbox` inside the caller's write transaction. Reading `thread` and
+// `card_ts` inside the transaction ensures a card moved/reissued before the write receives the
+// outcome, and any outbox insert failure rolls back the entire decision atomically.
+fn enqueue_vault_outcome_in_tx(
+  tx : sql_db::Db,
+  now_ms : Int64,
+  ws : String,
+  req_id : String,
+  session : String,
+  outcome : base_codec::Json,
+) -> Result[Unit, GrantError] {
+  let has_outbox = match station_store::has_card_outbox(tx) {
+    Ok(v) => v
+    Err(_) => return Err(Storage)
+  }
+  if !has_outbox { return Ok(()) }
+  let row = match tx.first("SELECT thread, card_ts FROM vault_requests WHERE ws=? AND id=?", [text(ws), text(req_id)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Ok(())
+    Err(_) => return Err(Storage)
+  }
+  let tid = match row.get("thread") {
+    Some(Num(d, repr)) => sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64())
+    _ => 0L
+  }
+  let card_ts = row_text(row, "card_ts")
+  if tid <= 0L || card_ts == "" { return Ok(()) }
+  match tx.run(
+    "INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) SELECT thread,n,'',?1 FROM entries WHERE thread=?2 AND ts=?3 AND kind='message' AND card IS NOT NULL",
+    [base_codec::json_int64(now_ms), base_codec::json_int64(tid), text(card_ts)],
+  ) {
+    Ok(_) => ()
+    Err(_) => return Err(Storage)
+  }
+  match station_store::enqueue_card_outcome(tx, tid, card_ts, session, "vault", true, base_codec::json_stringify(outcome)) {
+    Ok(_) => Ok(())
+    Err(_) => Err(Storage)
+  }
+}
+
+/// What a decision on a request it did not find says: `Gone` (the code of a request gone) when no row of this workspace
+/// has the id, `Refused` when a row has it but it cannot be decided (decided already, its chat archived). The `why`
+/// words are the site's own, as they were.
+pub fn absent_request(db : sql_db::Db, ws : String, id : String, why : String) -> GrantError {
+  match db.first("SELECT 1 AS one FROM vault_requests WHERE ws=? AND id=?", [text(ws), text(id)]) {
+    Ok(None) => Gone(409, why)
+    Ok(Some(_)) => Refused(409, why)
+    Err(_) => Storage
+  }
+}
+
 pub fn decide_plain(db : sql_db::Db, ws : String, home : String, member_email : String, id : String, d : Decision, now : Int64, plain_allowed : () -> Bool) -> Result[Unit, GrantError] {
   if !valid_workspace(ws) { return Err(Refused(400, "invalid workspace")) }
   db.tx_err(fn(tx : sql_db::Db) -> Result[Unit, GrantError] {
     let row = match tx.first("SELECT r.body,r.session FROM vault_requests r JOIN sessions s ON s.key=r.session WHERE r.ws=? AND r.id=? AND r.status='pending' AND s.archived_at IS NULL AND COALESCE(s.ws,?)=r.ws", [text(ws), text(id), text(home)]) {
       Ok(Some(r)) => r
-      Ok(None) => return Err(Refused(409, "request is no longer pending"))
+      Ok(None) => {
+        // The row is missing, or it is not pending: only a missing one is a request gone.
+        return Err(absent_request(tx, ws, id, "request is no longer pending"))
+      }
       Err(_) => return Err(Storage)
     }
     let r = from_row(row, "body")?
@@ -212,7 +310,10 @@ pub fn decide_plain(db : sql_db::Db, ws : String, home : String, member_email : 
       Ok(1) => ()
       _ => return Err(Storage)
     }
-    if !approved { return Ok(()) }
+    if !approved {
+      enqueue_vault_outcome_in_tx(tx, now * 1000L, ws, id, session, base_codec::json_obj([("status", text("denied"))]))?
+      return Ok(())
+    }
     if !plain_allowed() { return Err(Refused(403, "plain library unavailable")) }
     let item = load_item(tx, ws, field(r, "item"))?
     if item.owner != field(r, "owner") { return Err(Refused(403, "owner changed")) }
@@ -220,12 +321,16 @@ pub fn decide_plain(db : sql_db::Db, ws : String, home : String, member_email : 
     check_listing(item, field(r, "mode"), hosts)?
     let seconds = match d {
       Once => 3600
+      UntilScope("hour") => 3600
+      UntilScope("chat") => 2592000
+      UntilScope(_) => 0
       Fixed(_, n) | Idle(_, n) => n
       Deny => 0
     }
     if seconds < 1 || seconds > 2592000 { return Err(Refused(400, "invalid grant timeout")) }
     let scope_name = match d {
       Once => "once"
+      UntilScope(s) => s
       Fixed(s, _) | Idle(s, _) => s
       Deny => ""
     }
@@ -241,16 +346,23 @@ pub fn decide_plain(db : sql_db::Db, ws : String, home : String, member_email : 
       return Err(Refused(403, "scope exceeds item limit"))
     }
     let grant : Array[(String, base_codec::Json)] = [("v", base_codec::json_int(1)), ("ws", text(ws)), ("request", text(id)), ("vault", text("plain")), ("item", text(field(r, "item"))), ("mode", text(field(r, "mode"))), ("hosts", strings(hosts)), ("scope", text(scope_name)), ("at", base_codec::json_int64(now)), ("exp", base_codec::json_int64(now + seconds.to_int64()))]
+    let outcome_fields : Array[(String, base_codec::Json)] = [("status", text("granted")), ("scope", text(scope_name))]
     match d {
-      Fixed(_, _) | Idle(_, _) => grant.push(("timeout", base_codec::json_obj([("kind", text(match d {
-        Idle(_, _) => "idle"
-        _ => "fixed"
-      })), ("seconds", base_codec::json_int(seconds))])))
+      Fixed(_, _) | Idle(_, _) => {
+        let to = base_codec::json_obj([("kind", text(match d {
+          Idle(_, _) => "idle"
+          _ => "fixed"
+        })), ("seconds", base_codec::json_int(seconds))])
+        grant.push(("timeout", to))
+        outcome_fields.push(("timeout", to))
+      }
       _ => ()
     }
     match tx.run("INSERT INTO vault_grants(ws,id,session,body) SELECT ws,id,session,json_object('request',json(body),'grant',json(?),'uses',0) FROM vault_requests WHERE ws=? AND id=?", [text(base_codec::json_stringify(base_codec::Json::Obj(grant))), text(ws), text(id)]) {
-      Ok(1) => Ok(())
-      _ => Err(Storage)
+      Ok(1) => ()
+      _ => return Err(Storage)
     }
+    enqueue_vault_outcome_in_tx(tx, now * 1000L, ws, id, session, base_codec::json_obj(outcome_fields))?
+    Ok(())
   }, storage)
 }

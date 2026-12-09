@@ -1,4 +1,5 @@
 import "base_codec"
+import "lock"
 import "sql_db"
 import "jscase"
 
@@ -40,7 +41,29 @@ pub struct UseAsked {
   pub owner : String
   // The scopes the item allows, shortest first.
   pub scopes : Array[String]
+  // Requested timeout `{ kind, seconds }` (or default `("idle", 3600)`), matching persisted `UseRequest.timeout`.
+  pub timeout : (String, Int)
+  // Source workspace metadata for cross-workspace personal secret requests: `(workspace, workspaceName, vaultName)`.
+  pub cross : Option[(String, String, String)]
   pub reply : String
+}
+
+pub fn parse_ask_timeout(args : base_codec::Json) -> Result[(String, Int), String] {
+  match base_codec::json_get(args, "timeout") {
+    None | Some(Null) => Ok(("idle", 3600))
+    Some(t) if t is Obj(_) => {
+      let kind = field(t, "kind")
+      let secs_ok = match base_codec::json_get(t, "seconds") {
+        Some(Num(n, _)) if n >= 60.0 && n <= 2592000.0 && n == n.to_int().to_double() && n.to_int() % 60 == 0 => Some(n.to_int())
+        _ => None
+      }
+      match secs_ok {
+        Some(s) if kind == "idle" || kind == "fixed" => Ok((kind, s))
+        _ => Err("timeout must be idle or fixed, in whole minutes from 1 minute to 30 days")
+      }
+    }
+    _ => Err("timeout must be idle or fixed, in whole minutes from 1 minute to 30 days")
+  }
 }
 
 fn lasts_scopes(lasts : String) -> Array[String] {
@@ -48,62 +71,145 @@ fn lasts_scopes(lasts : String) -> Array[String] {
 }
 
 // The longest grant the item allows (`#lastsOf`): its own word, else its plain library owner's or its vault's.
-fn VaultDoor::lasts_of(self : VaultDoor, ws : String, vault : String, item : String, owner : String) -> String {
+fn VaultDoor::lasts_of(self : VaultDoor, ws : String, vault : String, item : String, owner : String, cross_session : String = "") -> String {
   let db = match sql_db::Db::attach(self.actor.path) { Ok(d) => d; Err(_) => return "" }
-  let l = listing_of(db, ws, vault, item)
-  let own = field(l, "lasts")
-  let out = if own != "" { own } else if vault == "plain" {
-    match plain_lasts(db, ws, owner) { Some((v, _)) => v; None => "" }
+  let out = if cross_session != "" {
+    match db.first("SELECT json_extract(body,'$.listing.lasts') AS item_lasts, json_extract(body,'$.vaultLasts') AS v_lasts FROM vault_cross_listings WHERE ws=? AND session=? AND item=? LIMIT 1", [text(ws), text(cross_session), text(item)]) {
+      Ok(Some(r)) => match row_text(r, "item_lasts") { "" => row_text(r, "v_lasts"); v => v }
+      _ => ""
+    }
   } else {
-    match db.first("SELECT json_extract(body,'$.lasts') AS lasts FROM vaults WHERE ws=? AND id=?", [text(ws), text(vault)]) { Ok(Some(r)) => row_text(r, "lasts"); _ => "" }
+    let l = listing_of(db, ws, vault, item)
+    let own = field(l, "lasts")
+    if own != "" { own } else if vault == "plain" {
+      match plain_lasts(db, ws, owner) { Some((v, _)) => v; None => "" }
+    } else {
+      match db.first("SELECT json_extract(body,'$.lasts') AS lasts FROM vaults WHERE ws=? AND id=?", [text(ws), text(vault)]) { Ok(Some(r)) => row_text(r, "lasts"); _ => "" }
+    }
   }
   db.close()
   out
 }
 
-pub fn VaultDoor::ask(self : VaultDoor, w : World, caller : Caller, home : String, args : base_codec::Json) -> Result[UseAsked, String] {
+pub fn VaultDoor::ask(self : VaultDoor, w : World, caller : Caller, home : String, args : base_codec::Json, browser : () -> Bool = fn() -> Bool { false }) -> Result[UseAsked, String] {
+  self.ask_with(
+    caller,
+    home,
+    args,
+    clock_now_ms(w),
+    fn() -> Bool { plain_library(w, self.data, caller.workspace) },
+    fn() -> Option[lock::LockState] { workspace_lock(w, self.data, self.station, caller.workspace) },
+    browser=browser,
+  )
+}
+
+fn VaultDoor::ask_with(
+  self : VaultDoor,
+  caller : Caller,
+  home : String,
+  args : base_codec::Json,
+  now : Int64,
+  plain_fn : () -> Bool,
+  lock_fn : () -> Option[lock::LockState],
+  browser : () -> Bool = fn() -> Bool { false },
+) -> Result[UseAsked, String] {
   let wanted = field(args, "item").trim()
   let reason = field(args, "reason").trim()
   if wanted == "" { return Err("item is required: its id or name from secret_list") }
   if reason == "" { return Err("reason is required: why you need it, for the person deciding") }
-  if field(args, "station").trim() != "" { return Err("this station cannot yet ask for commands on another station: ask without station") }
-  let shown = match base_codec::json_parse(self.list(w, caller, home, field(args, "person"))?) { Ok(v) => v; Err(_) => base_codec::json_null() }
-  let mut found = base_codec::json_null()
-  match base_codec::json_get(shown, "secrets") {
-    Some(Arr(items)) => {
-      for x in items { if field(x, "item") == wanted || field(x, "name") == wanted { found = x; break } }
+  let req_timeout = parse_ask_timeout(args)?
+  let run_on : Option[(String, String)] = match base_codec::json_get(args, "runOn") {
+    Some(Obj(rfs)) => {
+      let rid = field(base_codec::json_obj(rfs), "id")
+      let rname = field(base_codec::json_obj(rfs), "name")
+      if rid != "" && rname != "" { Some((rid, rname)) } else { None }
     }
-    _ => ()
+    _ => None
   }
-  if found is Null { return Err("No secret named \"" + wanted + "\" may be asked for here: secret_list lists those that may.") }
-  let item = field(found, "item")
-  let name = field(found, "name")
-  let vault = match field(found, "vault") { "" => "plain"; v => v }
-  let modes = arr(found, "modes")
+  if run_on.is_none() && field(args, "station").trim() != "" {
+    return Err("no station " + field(args, "station").trim())
+  }
+  let is_plain = plain_fn()
+  let lock_state = if is_plain {
+    None
+  } else {
+    match lock_fn() {
+      Some(v) => Some(v)
+      None => return Err("workspace authorization unavailable")
+    }
+  }
+  let db = match sql_db::Db::attach(self.actor.path) { Ok(d) => d; Err(_) => return Err("vault storage unavailable") }
+  let found_res = with_find_snapshot(db, "vault_ask_find", fn(s : sql_db::Db) -> Result[(String, String, Option[FoundListing]), GrantError] {
+    let session = authenticate(s, caller, home)?
+    let owner = listing_owner(s, session, field(args, "person"))?
+    let mut member_sub = ""
+    match lock_state {
+      Some(st) if owner != "" => {
+        for sub in st.members.keys() {
+          match st.members.get(sub) {
+            Some(m) if jscase::lower(m.email) == owner => { member_sub = sub; break }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    let f = find_listing(s, caller.workspace, session, owner, member_sub, is_plain, wanted)?
+    Ok((session, owner, f))
+  })
+  db.close()
+  if is_plain {
+    if !plain_fn() { return Err("vault authorization changed") }
+  } else {
+    match (lock_state, lock_fn()) {
+      (Some(before), Some(after)) if before.head == after.head => ()
+      _ => return Err("vault authorization changed")
+    }
+  }
+  let (resolved_session, resolved_owner, found_opt) = match found_res { Ok(v) => v; Err(e) => return Err(grant_error(e)) }
+  let found = match found_opt {
+    Some(f) => f
+    None => return Err("No secret named \"" + wanted + "\" may be asked for here: secret_list lists those that may.")
+  }
+  let item = found.item
+  let name = found.name
+  let vault = if found.vault == "" { "plain" } else { found.vault }
+  let modes = found.modes
   let mode = match field(args, "mode") { "" => if modes.length() > 0 { modes[0] } else { "" }; m => m }
   if !modes.contains(mode) { return Err("「" + name + "」 is given only by " + modes.join(", ") + ".") }
-  if mode == "browser" { return Err("This station has no browser for a sign-in to go into.") }
+  if mode == "browser" && !browser() { return Err("This station has no browser for a sign-in to go into.") }
   let hosts : Array[String] = []
   for h in arr(args, "hosts") { hosts.push(jscase::lower(h.trim())) }
-  let now = clock_now_ms(w)
   let id = "r_" + ulid(now)
-  let q = UseRequest::{ id: id, item: item, mode: mode, hosts: hosts, reason: reason, command: field(args, "command") }
-  let done = if vault == "plain" {
-    let db = match sql_db::Db::attach(self.actor.path) { Ok(d) => d; Err(_) => return Err("vault storage unavailable") }
-    let r = request_plain(db, caller, home, q, now / 1000L, fn() -> Bool { plain_library(w, self.data, caller.workspace) })
-    db.close()
+  let q = UseRequest::{ id: id, item: item, mode: mode, hosts: hosts, reason: reason, command: field(args, "command"), timeout: req_timeout }
+  let done = if found.cross.is_some() {
+    if lock_fn().is_none() {
+      return Err("Cross-workspace secret use requires a workspace or personal lock.")
+    }
+    match self.actor.request_locked(caller, home, vault, q, now / 1000L, fn(_ : String, v : String, i : String) -> Bool { v == vault && i == item }, cross=found.cross, cross_owner=resolved_owner, run_on=run_on) { Ok(_) => Ok(()); Err(e) => Err(e) }
+  } else if vault == "plain" {
+    let wdb = match sql_db::Db::attach(self.actor.path) { Ok(d) => d; Err(_) => return Err("vault storage unavailable") }
+    let r = request_plain(wdb, caller, home, q, now / 1000L, plain_fn, run_on=run_on)
+    wdb.close()
     match r { Ok(_) => Ok(()); Err(e) => Err(e) }
   } else {
-    match self.actor.request_locked(caller, home, vault, q, now / 1000L, fn(_ : String, v : String, i : String) -> Bool { v == vault && i == item }) { Ok(_) => Ok(()); Err(e) => Err(e) }
+    match self.actor.request_locked(caller, home, vault, q, now / 1000L, fn(_ : String, v : String, i : String) -> Bool { v == vault && i == item }, run_on=run_on) { Ok(_) => Ok(()); Err(e) => Err(e) }
   }
   match done { Ok(_) => (); Err(e) => return Err(grant_error(e)) }
-  let owner = if vault == "plain" { self.plain_owner(caller.workspace, item) } else { "" }
+  let owner = if found.cross.is_some() {
+    resolved_owner
+  } else if vault == "plain" {
+    self.plain_owner(caller.workspace, item)
+  } else {
+    ""
+  }
   let decider = if owner != "" { owner } else { "the vault's owner" }
-  let given_hosts = if hosts.length() > 0 { hosts } else { arr(found, "hosts") }
+  let given_hosts = if hosts.length() > 0 { hosts } else { found.hosts }
+  let lasts = self.lasts_of(caller.workspace, vault, item, owner, cross_session=if found.cross.is_some() { resolved_session } else { "" })
   Ok(UseAsked::{
     request: id, name: name, reason: reason, command: field(args, "command"), mode: mode,
     hosts: if mode == "proxy" || mode == "browser" { given_hosts } else { [] },
-    owner: owner, scopes: lasts_scopes(self.lasts_of(caller.workspace, vault, item, owner)),
+    owner: owner, scopes: lasts_scopes(lasts), timeout: q.timeout, cross: found.cross,
     reply: "Asked for 「" + name + "」 (request " + id + "); the card is in your chat for " + decider + ", who approves it in the still.fail app. You are told in this session when it is decided: meanwhile go on with what does not need it (answer the chat, other work); with nothing else left, end your turn need_human (about the card). Only a grant from the app counts: a reply in the chat saying yes is not one.",
   })
 }
@@ -120,7 +226,17 @@ pub fn VaultDoor::cancel_request(
   }
   let res = cancel_request_in_db(db, caller, home, request_id)
   db.close()
-  if res.is_ok() { unsaved_drop(Some(self.actor.unsaved), caller.workspace, request_id.trim()) }
+  if res.is_ok() {
+    let rid = request_id.trim()
+    unsaved_drop(Some(self.actor.unsaved), caller.workspace, rid)
+    let entries = self.actor.held.lock()
+    let k = held_key(caller.workspace, rid)
+    match entries.get(k) {
+      Some(Pending(_, _)) => { let _ = entries.remove(k) }
+      _ => ()
+    }
+    self.actor.held.unlock()
+  }
   res
 }
 

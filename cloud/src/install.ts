@@ -22,6 +22,8 @@
 
 import { tr, type Lang } from "./i18n.ts";
 import { PRODUCTS } from "../../client/i18n/brand.ts";
+import { TUI_ARCHIVE, TUI_FEED } from "./install-tui.ts";
+export { tuiInstallScript } from "./install-tui.ts";
 
 /**
  * The installer for a still.fail cloud at `origin`, getting the release of `channel` by default: the stable one, or the
@@ -53,12 +55,13 @@ function allProducts(): string {
 export const bundledInstallScript = (lang: Lang) => installScript("$STILLFAIL_ORIGIN", "stable", lang).replace('origin="$STILLFAIL_ORIGIN"', 'origin="${STILLFAIL_ORIGIN:?}"');
 
 /**
- * A release's file, as the bucket keeps it: stillfail-station-<platform>.tar.gz. Windows' is a zip (install-windows.ts).
+ * A release's file, as the bucket keeps it: stillfail-station-<platform>.tar.gz (and .tar.xz for smaller fresh
+ * installs). Windows' is a zip (install-windows.ts).
  */
-export const RELEASE_FILE = /^(stillfail-station-(darwin-arm64|linux-x64|linux-arm64)\.tar\.gz|stillfail-station-win32-(x64|arm64)\.zip)$/;
+export const RELEASE_FILE = /^(stillfail-station-(darwin-arm64|linux-x64|linux-arm64)\.tar\.(gz|xz)|stillfail-station-win32-(x64|arm64)\.zip)$/;
 
 /** The test channel's release (scripts/release.sh --beta), until promoted to the stable name. */
-export const BETA_RELEASE_FILE = /^beta\/stillfail-station-((darwin-arm64|linux-x64|linux-arm64)\.tar\.gz|win32-(x64|arm64)\.zip)$/;
+export const BETA_RELEASE_FILE = /^beta\/stillfail-station-((darwin-arm64|linux-x64|linux-arm64)\.tar\.(gz|xz)|win32-(x64|arm64)\.zip)$/;
 
 /**
  * The station's releases kept each under a name of its own (scripts/release-deltas.ts: the release before is what a
@@ -98,6 +101,7 @@ const APP_FILES: [RegExp, string][] = [
   [/^android\/beta\/latest\.json$/, "application/json"],
   [/^desktop\/stillfail-mac\.yml$/, "text/yaml; charset=utf-8"],
   [/^desktop\/(stillfail|monoid)-(beta-)?[0-9.]+-arm64-mac\.zip$/, "application/zip"],
+  [/^desktop\/(stillfail|monoid)-(beta-)?[0-9.]+-arm64-mac\.dmg$/, "application/x-apple-diskimage"],
   // The Mac app's own updater's feeds, stable and beta (it is mbui's, apps/mbui, in the Electron app's place:
   // scripts/release.sh desktop; an AppRelease naming the zip above, which stillfail(-beta)-mac.yml names too).
   [/^mac\/(beta\/)?latest\.json$/, "application/json"],
@@ -167,17 +171,20 @@ const APP_FILES: [RegExp, string][] = [
 
 /**
  * The files every cloud made of this code serves alike, its stations' and not its apps': the station's releases and
- * feeds, their Node, the faces, the prebuilt native parts and the relay. A cloud whose bucket holds its
+ * feeds, the Monoid TUI, the stations' Node, the faces, the prebuilt native parts and the relay. A cloud whose bucket holds its
  * own apps' builds alone (monoid's: RELEASES_UPSTREAM) reads these from still.fail's when it has none (releases.ts
  * upstreamRelease); never an app's feed or build, which would update its apps to another product's.
  */
 export function sharedRelease(file: string): boolean {
+  if (TUI_FEED.test(file) || TUI_ARCHIVE.test(file)) return true;
   return RELEASE_FILE.test(file) || BETA_RELEASE_FILE.test(file) || STATION_ARCHIVE.test(file) || STATION_INCLUDED.test(file) || NODE_FILE.test(file) || /^(station(-beta)?|rescue)\.json$|^(fonts|natives|relay|rescue)\//.test(file);
 }
 
 /** The content type a file of the releases bucket is served with; null for a name that is not one of its files. */
 export function releaseType(file: string): string | null {
-  const archive = file.endsWith(".zip") ? "application/zip" : "application/gzip";
+  if (TUI_FEED.test(file)) return "application/json";
+  if (TUI_ARCHIVE.test(file)) return "application/gzip";
+  const archive = file.endsWith(".zip") ? "application/zip" : file.endsWith(".tar.xz") ? "application/x-xz" : "application/gzip";
   if (RELEASE_FILE.test(file) || BETA_RELEASE_FILE.test(file)) return archive;
   if (STATION_ARCHIVE.test(file)) return file.endsWith(".delta") ? "application/octet-stream" : archive;
   if (STATION_INCLUDED.test(file)) return "application/json";
@@ -199,6 +206,13 @@ const script = (say: (key: string, args?: Record<string, string>) => string) => 
 set -eu
 origin="__ORIGIN__"
 token="\${1:-}"
+token_file="\${STILLFAIL_ENROLL_TOKEN_FILE:-}"
+if [ -n "$token_file" ]; then
+  if [ -n "$token" ] || [ ! -s "$token_file" ] || [ ! -r "$token_file" ]; then
+    echo "Provide a readable enrollment token file or a positional token." >&2
+    exit 2
+  fi
+fi
 lock="\${2:-}"
 rig="\${3:-}"
 case "$lock" in rig:*) rig="$lock" lock="" ;; esac
@@ -215,7 +229,7 @@ cur="$data"
 # restart. Only for a station that is there to read it.
 step() { [ -d "$cur/run" ] && printf '%s\n' "$1" > "$cur/run/update.step" 2>/dev/null || true; }
 # A station already in a workspace is only updated: no token, and it stays the same station.
-if [ -z "$token" ] && [ ! -f "$cur/mesh/cloud.json" ]; then
+if [ -z "$token" ] && [ -z "$token_file" ] && [ ! -f "$cur/mesh/cloud.json" ]; then
   echo "${say("cloud.install.usage", { origin: "$origin" })}" >&2
   echo "${say("cloud.install.updateNoToken")}" >&2
   exit 2
@@ -322,33 +336,349 @@ case "$channel" in
   *) channel=stable; release="stillfail-station-$platform.tar.gz"; [ -n "\${STILLFAIL_INSTALLER_HANDED:-}" ] || echo "${say("cloud.install.download")}" ;;
 esac
 step download
-# Downloads $1 to $2 (curl given the rest before them: how it shows its progress), tried again after each of
-# STILLFAIL_DOWNLOAD_PAUSES (seconds; a test's 0 0 0) where it failed on the way: no connection, one broken (macOS's
-# LibreSSL curl's exit 35, SSL_ERROR_SYSCALL, main 0a099ace's station-update 43880021498, 2026-11-16, which curl's own
-# --retry does not take), a deadline, a gateway's 502, 503 or 504. A refusal (404, 403, 500) is the same when asked again.
+# Downloads $1 to $2 (curl given the rest before them: how it shows its progress). On servers that support HTTP byte
+# ranges with a strong ETag (app.still.fail's /releases/), files >= STILLFAIL_DOWNLOAD_MIN_PARALLEL (default 4 MiB) are
+# split across STILLFAIL_DOWNLOAD_JOBS (default 4) parallel range requests; each chunk resumes from its partial file
+# with If-Range on disconnect, never discarding downloaded bytes, and restarts cleanly if a new release changes the ETag
+# mid-transfer. Smaller files and non-Range servers fall back to a single resumable stream. Retries use
+# STILLFAIL_DOWNLOAD_PAUSES (seconds; default 1 2 4 4 8 8 10 10; a test's 0 0 0) for transient network/gateway errors
+# (502/503/504, curl 5/6/7/16/18/28/35/52/55/56/92); 4xx/500 refusals fail immediately.
+dl_size() { ( [ -f "$1" ] || { echo 0; exit 0; }; n=$({ wc -c < "$1"; } 2>/dev/null | tr -d ' \\t\\r\\n') || n=""; case "$n" in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac ); }
+dl_retryable() {
+  case "$1:$2" in
+    22:502|22:503|22:504|5:*|6:*|7:*|16:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+dl_hdr_status() { [ -f "$1" ] || return 0; awk 'toupper($1) ~ /^HTTP\\// { c=$2 } END { if (c != "") print c }' "$1"; }
+dl_hdr_total() {
+  [ -f "$1" ] || return 0
+  tr -d '\\r' < "$1" | awk 'tolower($0) ~ /^content-range:[ \\t]*bytes[ \\t]+[0-9]+-[0-9]+\\/[0-9]+/ { sub(/^.*\\//, ""); sub(/[^0-9].*$/, ""); t=$0 } END { if (t != "") print t }'
+}
+dl_hdr_etag() {
+  [ -f "$1" ] || return 0
+  tr -d '\\r' < "$1" | awk 'tolower($0) ~ /^etag:[ \\t]*/ { v=$0; sub(/^[^:]*:[ \\t]*/, "", v); sub(/[ \\t]*$/, "", v); e=v } END { if (e ~ /^"/) print e }'
+}
+dl_hdr_ranges() {
+  [ -f "$1" ] || return 1
+  tr -d '\\r' < "$1" | awk 'tolower($0) ~ /^accept-ranges:[ \\t]*bytes([ \\t]|$)/ { ok=1 } END { exit(ok ? 0 : 1) }'
+}
+dl_chunk() {
+  dc_url=$1 dc_etag=$2 dc_start=$3 dc_end=$4 dc_dir=$5 dc_idx=$6 dc_pauses=$7
+  dc_part="$dc_dir/part.$dc_idx"
+  dc_seg="$dc_dir/seg.$dc_idx"
+  dc_hdr="$dc_dir/hdr.$dc_idx"
+  dc_rc="$dc_dir/rc.$dc_idx"
+  dc_want=$((dc_end - dc_start + 1))
+  dc_stalls=0
+  while :; do
+    dc_have=$(dl_size "$dc_part")
+    if [ "$dc_have" -eq "$dc_want" ]; then echo 0 > "$dc_rc"; return 0; fi
+    if [ "$dc_have" -gt "$dc_want" ]; then echo 18 > "$dc_rc"; return 1; fi
+    dc_from=$((dc_start + dc_have))
+    dc_rem=$((dc_want - dc_have))
+    rm -f "$dc_seg" "$dc_hdr"
+    if dc_code=$(curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-filesize "$dc_rem" -D "$dc_hdr" -H "If-Range: $dc_etag" -r "\${dc_from}-\${dc_end}" -w '%{http_code}' "$dc_url" -o "$dc_seg" 2>/dev/null); then
+      dc_status=0
+    else
+      dc_status=$?
+    fi
+    [ -n "$dc_code" ] && [ "$dc_code" != 000 ] || dc_code=$(dl_hdr_status "$dc_hdr")
+    if [ "$dc_code" = 200 ]; then rm -f "$dc_seg" "$dc_hdr"; echo 200 > "$dc_rc"; return 1; fi
+    dc_gained=0
+    if [ "$dc_code" = 206 ] && [ -f "$dc_seg" ]; then
+      dc_gained=$(dl_size "$dc_seg")
+      if [ "$dc_gained" -gt 0 ]; then
+        cat "$dc_seg" >> "$dc_part"
+      fi
+    fi
+    rm -f "$dc_seg" "$dc_hdr"
+    dc_have=$(dl_size "$dc_part")
+    if [ "$dc_status" -eq 0 ] && [ "$dc_have" -eq "$dc_want" ]; then echo 0 > "$dc_rc"; return 0; fi
+    if [ "$dc_status" -eq 0 ] && [ "$dc_have" -gt "$dc_want" ]; then echo 18 > "$dc_rc"; return 1; fi
+    if [ "$dc_status" -ne 0 ] && ! dl_retryable "$dc_status" "$dc_code"; then
+      echo "$dc_status" > "$dc_rc"; return 1
+    fi
+    if [ "$dc_gained" -gt 0 ]; then
+      dc_stalls=0
+      dc_wait=1
+    else
+      dc_stalls=$((dc_stalls + 1))
+      dc_wait=""
+      dc_n=0
+      for dc_p in $dc_pauses; do
+        dc_n=$((dc_n + 1))
+        if [ "$dc_n" -eq "$dc_stalls" ]; then dc_wait=$dc_p; break; fi
+      done
+      if [ -z "$dc_wait" ]; then echo "\${dc_status:-18}" > "$dc_rc"; return 1; fi
+    fi
+    [ "$dc_wait" = 0 ] || sleep "$dc_wait"
+  done
+}
+dl_single() {
+  ds_url=$1 ds_out=$2 ds_etag=$3 ds_total=$4
+  shift 4
+  ds_pauses="\${STILLFAIL_DOWNLOAD_PAUSES-1 2 4 4 8 8 10 10}"
+  ds_hdr="$tmp/dl-single.$$.hdr"
+  ds_seg="$tmp/dl-single.$$.seg"
+  ds_stalls=0
+  ds_restarts=0
+  ds_can_resume=""
+  [ -z "$ds_etag" ] || ds_can_resume=yes
+  while :; do
+    ds_have=$(dl_size "$ds_out")
+    if [ -n "$ds_total" ] && [ "$ds_have" -eq "$ds_total" ]; then rm -f "$ds_hdr" "$ds_seg"; return 0; fi
+    rm -f "$ds_hdr" "$ds_seg"
+    if [ "$ds_have" -gt 0 ] && [ -n "$ds_can_resume" ] && [ -n "$ds_etag" ]; then
+      if ds_code=$(curl "$@" --connect-timeout 15 --speed-limit 1024 --speed-time 30 -D "$ds_hdr" -H "If-Range: $ds_etag" -C "$ds_have" -w '%{http_code}' "$ds_url" -o "$ds_seg"); then ds_status=0; else ds_status=$?; fi
+      [ -n "$ds_code" ] && [ "$ds_code" != 000 ] || ds_code=$(dl_hdr_status "$ds_hdr")
+      dl_last_code=$ds_code
+      if [ "$ds_code" = 200 ] && [ "$ds_status" -eq 0 ]; then
+        mv "$ds_seg" "$ds_out"
+        rm -f "$ds_hdr"
+        return 0
+      fi
+      if [ "$ds_code" = 200 ] || [ "$ds_status" -eq 33 ] || [ "$ds_code" = 416 ]; then
+        # Representation changed mid-resume (If-Range mismatch: server sent 200 and curl -C exited 33) or range invalid.
+        rm -f "$ds_out" "$ds_seg" "$ds_hdr"
+        ds_can_resume=""
+        ds_etag=""
+        ds_total=""
+        ds_restarts=$((ds_restarts + 1))
+        if [ "$ds_restarts" -le 3 ]; then continue; fi
+        return "\${ds_status:-18}"
+      elif [ "$ds_code" = 206 ] && [ -f "$ds_seg" ]; then
+        ds_gained=$(dl_size "$ds_seg")
+        if [ "$ds_gained" -gt 0 ]; then cat "$ds_seg" >> "$ds_out"; fi
+        rm -f "$ds_seg" "$ds_hdr"
+        if [ "$ds_status" -eq 0 ]; then return 0; fi
+        if [ "$ds_gained" -gt 0 ]; then
+          ds_stalls=0
+          echo "${say("cloud.install.downloadAgain", { seconds: "1" })}" >&2
+          sleep 1
+          continue
+        fi
+      else
+        rm -f "$ds_seg" "$ds_hdr"
+      fi
+    else
+      rm -f "$ds_out"
+      if ds_code=$(curl "$@" --connect-timeout 15 --speed-limit 1024 --speed-time 30 -D "$ds_hdr" -w '%{http_code}' "$ds_url" -o "$ds_out"); then
+        rm -f "$ds_hdr"
+        dl_last_code=$ds_code
+        return 0
+      else
+        ds_status=$?
+      fi
+      [ -n "$ds_code" ] && [ "$ds_code" != 000 ] || ds_code=$(dl_hdr_status "$ds_hdr")
+      dl_last_code=$ds_code
+      ds_gained=$(dl_size "$ds_out")
+      ds_etag=$(dl_hdr_etag "$ds_hdr")
+      # Resume only when a strong ETag is present so If-Range guarantees the same representation.
+      if [ "$ds_code" = 200 ] && [ "$ds_gained" -gt 0 ] && [ -n "$ds_etag" ]; then
+        ds_can_resume=yes
+      else
+        rm -f "$ds_out"
+        ds_gained=0
+        ds_etag=""
+      fi
+      if [ "$ds_gained" -gt 0 ] && dl_retryable "$ds_status" "$ds_code"; then
+        ds_stalls=0
+        echo "${say("cloud.install.downloadAgain", { seconds: "1" })}" >&2
+        sleep 1
+        continue
+      fi
+    fi
+    rm -f "$ds_hdr" "$ds_seg"
+    if ! dl_retryable "$ds_status" "$ds_code"; then
+      rm -f "$ds_out"
+      return "$ds_status"
+    fi
+    ds_stalls=$((ds_stalls + 1))
+    ds_wait=""
+    ds_n=0
+    for ds_p in $ds_pauses; do
+      ds_n=$((ds_n + 1))
+      if [ "$ds_n" -eq "$ds_stalls" ]; then ds_wait=$ds_p; break; fi
+    done
+    if [ -z "$ds_wait" ]; then
+      rm -f "$ds_out"
+      return "$ds_status"
+    fi
+    echo "${say("cloud.install.downloadAgain", { seconds: "${ds_wait}" })}" >&2
+    sleep "$ds_wait"
+  done
+}
+dl_last_code=""
 download() {
   dl_url=$1 dl_out=$2
   shift 2
-  for dl_pause in \${STILLFAIL_DOWNLOAD_PAUSES-1 2 4} last; do
-    if dl_code=$(curl "$@" -w '%{http_code}' "$dl_url" -o "$dl_out"); then return 0; else dl_status=$?; fi
+  dl_last_code=""
+  dl_pauses="\${STILLFAIL_DOWNLOAD_PAUSES-1 2 4 4 8 8 10 10}"
+  dl_jobs="\${STILLFAIL_DOWNLOAD_JOBS:-4}"
+  case "$dl_jobs" in ''|*[!0-9]*|0) dl_jobs=4 ;; esac
+  dl_min_par="\${STILLFAIL_DOWNLOAD_MIN_PARALLEL:-4194304}"
+  case "$dl_min_par" in ''|*[!0-9]*) dl_min_par=4194304 ;; esac
+  dl_show_prog=""
+  for dl_arg in "$@"; do [ "$dl_arg" = "--progress-bar" ] && dl_show_prog=yes; done
+  if [ "$dl_jobs" -le 1 ]; then
+    dl_single "$dl_url" "$dl_out" "" "" "$@"
+    return $?
+  fi
+  for dl_round in 1 2 3; do
+    dl_hdr="$tmp/dl-probe.$$.hdr"
+    dl_probed=""
+    dl_code=""
+    dl_status=0
+    for dl_pause in $dl_pauses last; do
+      rm -f "$dl_hdr" "$dl_out"
+      if dl_code=$(curl "$@" --connect-timeout 15 --speed-limit 1024 --speed-time 30 -D "$dl_hdr" -r 0-0 -w '%{http_code}' "$dl_url" -o "$dl_out"); then
+        dl_status=0
+        dl_probed=yes
+        break
+      else
+        dl_status=$?
+      fi
+      [ -n "$dl_code" ] && [ "$dl_code" != 000 ] || dl_code=$(dl_hdr_status "$dl_hdr")
+      dl_last_code=$dl_code
+      rm -f "$dl_out" "$dl_hdr"
+      if ! dl_retryable "$dl_status" "$dl_code"; then return "$dl_status"; fi
+      [ "$dl_pause" != last ] || return "$dl_status"
+      echo "${say("cloud.install.downloadAgain", { seconds: "${dl_pause}" })}" >&2
+      sleep "$dl_pause"
+    done
+    [ -n "$dl_probed" ] || return "\${dl_status:-1}"
+    dl_last_code=$dl_code
+    if [ "$dl_code" != 206 ]; then
+      rm -f "$dl_hdr"
+      return 0
+    fi
+    dl_total=$(dl_hdr_total "$dl_hdr")
+    dl_etag=$(dl_hdr_etag "$dl_hdr")
+    rm -f "$dl_hdr"
+    case "$dl_total" in ''|*[!0-9]*|0)
+      rm -f "$dl_out"
+      dl_single "$dl_url" "$dl_out" "" "" "$@"
+      return $?
+    ;; esac
+    if [ "$dl_total" -eq 1 ]; then return 0; fi
+    if [ -z "$dl_etag" ]; then
+      # Without a strong ETag, never splice byte 0 with a later Range response: fetch one complete response.
+      rm -f "$dl_out"
+      dl_single "$dl_url" "$dl_out" "" "" "$@"
+      return $?
+    fi
+    if [ "$dl_total" -lt "$dl_min_par" ]; then
+      dl_single "$dl_url" "$dl_out" "$dl_etag" "$dl_total" "$@"
+      return $?
+    fi
+    dl_pdir="$tmp/dl-parts.$$.$dl_round"
+    rm -rf "$dl_pdir"
+    mkdir -p "$dl_pdir"
+    cp "$dl_out" "$dl_pdir/part.0"
     rm -f "$dl_out"
-    case "$dl_status:$dl_code" in
-      22:502|22:503|22:504|5:*|6:*|7:*|16:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*) ;;
-      *) return "$dl_status" ;;
-    esac
-    [ "$dl_pause" != last ] || return "$dl_status"
-    echo "${say("cloud.install.downloadAgain", { seconds: "${dl_pause}" })}" >&2
-    sleep "$dl_pause"
+    dl_chunk_sz=$(( (dl_total + dl_jobs - 1) / dl_jobs ))
+    dl_pids=""
+    dl_i=0
+    while [ "$dl_i" -lt "$dl_jobs" ]; do
+      dl_s=$((dl_i * dl_chunk_sz))
+      dl_e=$((dl_s + dl_chunk_sz - 1))
+      if [ "$dl_e" -ge "$dl_total" ]; then dl_e=$((dl_total - 1)); fi
+      if [ "$dl_s" -le "$dl_e" ]; then
+        dl_chunk "$dl_url" "$dl_etag" "$dl_s" "$dl_e" "$dl_pdir" "$dl_i" "$dl_pauses" &
+        dl_pids="$dl_pids $!"
+      fi
+      dl_i=$((dl_i + 1))
+    done
+    dl_last_pct=""
+    while :; do
+      dl_alive=""
+      for dl_pid in $dl_pids; do
+        if kill -0 "$dl_pid" 2>/dev/null; then dl_alive=yes; break; fi
+      done
+      if [ -n "$dl_show_prog" ]; then
+        dl_got=0
+        for dl_f in "$dl_pdir"/part.* "$dl_pdir"/seg.*; do
+          [ -f "$dl_f" ] || continue
+          dl_sz=$(dl_size "$dl_f")
+          dl_got=$((dl_got + \${dl_sz:-0}))
+        done
+        if [ "$dl_got" -gt "$dl_total" ]; then dl_got=$dl_total; fi
+        dl_p10=$((dl_got * 1000 / dl_total))
+        dl_pct="$((dl_p10 / 10)).$((dl_p10 % 10))%"
+        if [ "$dl_pct" != "$dl_last_pct" ]; then
+          dl_last_pct=$dl_pct
+          printf '\\r  %s' "$dl_pct" >&2
+        fi
+      fi
+      [ -n "$dl_alive" ] || break
+      sleep 0.2 2>/dev/null || sleep 1
+    done
+    dl_etag_changed=""
+    dl_fail=""
+    for dl_pid in $dl_pids; do wait "$dl_pid" || true; done
+    dl_i=0
+    while [ "$dl_i" -lt "$dl_jobs" ]; do
+      dl_s=$((dl_i * dl_chunk_sz))
+      if [ "$dl_s" -lt "$dl_total" ]; then
+        dl_r=$(cat "$dl_pdir/rc.$dl_i" 2>/dev/null || echo 1)
+        if [ "$dl_r" = 200 ]; then dl_etag_changed=yes
+        elif [ "$dl_r" != 0 ]; then dl_fail=$dl_r; fi
+      fi
+      dl_i=$((dl_i + 1))
+    done
+    if [ -n "$dl_etag_changed" ]; then
+      rm -rf "$dl_pdir"
+      [ -z "$dl_show_prog" ] || printf '\\n' >&2
+      continue
+    fi
+    if [ -n "$dl_fail" ]; then
+      rm -rf "$dl_pdir"
+      [ -z "$dl_show_prog" ] || printf '\\n' >&2
+      return "$dl_fail"
+    fi
+    : > "$dl_out"
+    dl_i=0
+    while [ "$dl_i" -lt "$dl_jobs" ]; do
+      if [ -f "$dl_pdir/part.$dl_i" ]; then cat "$dl_pdir/part.$dl_i" >> "$dl_out"; fi
+      dl_i=$((dl_i + 1))
+    done
+    rm -rf "$dl_pdir"
+    if [ "$(dl_size "$dl_out")" -ne "$dl_total" ]; then
+      rm -f "$dl_out"
+      [ -z "$dl_show_prog" ] || printf '\\n' >&2
+      return 18
+    fi
+    [ -z "$dl_show_prog" ] || printf '\\r  100.0%%\\n' >&2
+    return 0
   done
+  return 18
 }
 sha256_of() { { shasum -a 256 "$1" 2>/dev/null || sha256sum "$1"; } | cut -d' ' -f1; }
+# Prefer .tar.xz on fresh installs (no pinned .tar.gz hash) when tar can extract it (macOS bsdtar natively, Linux with xz);
+# fall back to .tar.gz on 404.
+can_xz=""
+if [ -z "\${STILLFAIL_RELEASE_SHA256:-}" ]; then
+  if [ "$os" = Darwin ] || command -v xz >/dev/null 2>&1; then can_xz=yes; fi
+fi
 # Handed a release already downloaded (by the installer of the release before, below, or by the station, which made it
 # from a delta: station/src/updates/release.ts): taken, its directory removed.
 case "\${STILLFAIL_ARCHIVE:-}" in
   */stillfail-handed.*/stillfail.tar.gz)
     mv "$STILLFAIL_ARCHIVE" "$tmp/stillfail.tar.gz"
     rm -rf "$(dirname "$STILLFAIL_ARCHIVE")" ;;
-  *) download "$origin/releases/$release" "$tmp/stillfail.tar.gz" -fL --progress-bar ;;
+  *)
+    if [ -n "$can_xz" ]; then
+      if ! download "$origin/releases/\${release%.tar.gz}.tar.xz" "$tmp/stillfail.tar.gz" -fL --progress-bar; then
+        if [ "\${dl_last_code:-}" = 404 ]; then
+          download "$origin/releases/$release" "$tmp/stillfail.tar.gz" -fL --progress-bar
+        else
+          exit 1
+        fi
+      fi
+    else
+      download "$origin/releases/$release" "$tmp/stillfail.tar.gz" -fL --progress-bar
+    fi ;;
 esac
 # A station updating itself says what the release must hash to, as its signed words say (station/src/updates/signed.ts):
 # anything else is not installed.
@@ -538,7 +868,7 @@ acquire_install_lock() {
         continue
       fi
       if [ "$waited" -ge 900 ]; then
-        echo "stillfail install: another installer (pid $holder) is still running after 900 s" >&2
+        echo "${say("cloud.install.busy", { product: "\${product}", pid: "\${holder}" })}" >&2
         return 1
       fi
     else
@@ -654,7 +984,7 @@ is_our_station_pid() {
 station_json="$cur/run/station.json"
 said() { sed -n "s/.*\\"$1\\": *\\([0-9]*\\).*/\\1/p" "$station_json" 2>/dev/null | head -1; }
 pid=""
-if [ -z "$token" ] && [ -f "$station_json" ]; then
+if [ -z "$token" ] && [ -z "$token_file" ] && [ -f "$station_json" ]; then
   pid=$(said pid)
   # Still this station (a pid is reused once its process is gone): signals go to nothing else.
   if [ -n "$pid" ] && ! is_our_station_pid "$pid"; then
@@ -790,13 +1120,13 @@ had_prev_service=""
 had_prev_nohup=""
 if use_launchd && [ -f "$plist" ]; then
   if ! cp "$plist" "$tmp/service.old"; then
-    echo "stillfail install: failed to back up \${plist}; aborting before stopping station" >&2
+    echo "${say("cloud.install.backupFailed", { product: "\${product}", file: "\${plist}" })}" >&2
     exit 1
   fi
   had_prev_service=yes
 elif user_systemd && [ -f "$unit_dir/$unit" ]; then
   if ! cp "$unit_dir/$unit" "$tmp/service.old"; then
-    echo "stillfail install: failed to back up \${unit_dir}/\${unit}; aborting before stopping station" >&2
+    echo "${say("cloud.install.backupFailed", { product: "\${product}", file: "\${unit_dir}/\${unit}" })}" >&2
     exit 1
   fi
   had_prev_service=yes
@@ -915,7 +1245,7 @@ rollback_restart() {
         fi
       fi
       if [ -z "$rb_restored" ]; then
-        echo "stillfail install: \${rb_why}; rollback could not restore previous release (kept at \${app}.old)" >&2
+        echo "${say("cloud.install.rollback.kept", { product: "\${product}", why: "\${rb_why}", path: "\${app}.old" })}" >&2
         exit 1
       fi
       [ -e "$app/bin/stillfail" ] && ln -sf "$app/bin/stillfail" "$HOME/.local/bin/$product" 2>/dev/null || true
@@ -979,10 +1309,10 @@ rollback_restart() {
     if [ -n "$rb_start_ok" ]; then
       echo "${say("cloud.install.restart.rolledBack", { why: "\${rb_why}" })}" >&2
     else
-      echo "stillfail install: \${rb_why}; restored previous release at \${app} but restarting it failed" >&2
+      echo "${say("cloud.install.rollback.restartFailed", { product: "\${product}", why: "\${rb_why}", path: "\${app}" })}" >&2
     fi
   else
-    echo "stillfail install: \${rb_why}" >&2
+    echo "${say("cloud.install.failed", { product: "\${product}", why: "\${rb_why}" })}" >&2
   fi
   exit 1
 }
@@ -1051,10 +1381,15 @@ ln -sf "$app/bin/stillfail" "$HOME/.local/bin/$product" || rollback_restart "fai
 # Installed again after stillfail uninstall (or the app's 卸载本机 Station): no longer said so.
 rm -f "$data/uninstalled"
 
-if [ -n "$token" ]; then
+if [ -n "$token" ] || [ -n "$token_file" ]; then
   echo "${say("cloud.install.join")}"
   # (its data named: called as \`stillfail\`, the command takes ~/.stillfail, not another product's ~/.monoid)
-  if ! STILLFAIL_DATA="$data" "$app/bin/stillfail" station enroll "$origin" "$token" --stay \${lock:+--lock "$lock"} \${rig:+--rig "\${rig#rig:}"}; then
+  if [ -n "$token_file" ]; then
+    set -- --token-file "$token_file"
+  else
+    set -- "$token"
+  fi
+  if ! STILLFAIL_DATA="$data" "$app/bin/stillfail" station enroll "$origin" "$@" --stay \${lock:+--lock "$lock"} \${rig:+--rig "\${rig#rig:}"}; then
     rollback_restart "enroll failed"
   fi
 fi
@@ -1167,6 +1502,18 @@ else
   echo "${say("cloud.install.installed")}"
 fi
 echo "  ${say("cloud.install.where.app", { app: "${app}" })}"
+# Joining from a shell whose PATH lacks ~/.local/bin (a fresh Linux user, a macOS one before any tool put it there):
+# the command just linked would be "not found". Said how to run it now and how to have it in new terminals.
+if [ -n "$token" ] || [ -n "$token_file" ]; then
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*|*":$HOME/.local/bin/:"*) ;;
+    *)
+      case "\${SHELL:-}" in */zsh) rc='~/.zshrc' ;; */bash) if [ "$os" = Darwin ]; then rc='~/.bash_profile'; else rc='~/.bashrc'; fi ;; *) rc='~/.profile' ;; esac
+      echo "  ${say("cloud.install.where.path", { command: "\${product}", dir: "\${HOME}/.local/bin", rc: "\${rc}" })}"
+      echo "    echo 'export PATH=\\"\\$HOME/.local/bin:\\$PATH\\"' >> \${rc}"
+      ;;
+  esac
+fi
 echo "  ${say("cloud.install.where.data", { data: "$data" })}"
 echo "  ${say("cloud.install.where.status")}"
 [ "$os" = Linux ] && [ -z "\${no_service:-}" ] && [ -z "\${in_container:-}" ] && echo "  ${say("cloud.install.where.service", { unit: "$unit" })}"

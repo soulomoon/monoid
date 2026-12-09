@@ -80,8 +80,25 @@ impl Control {
         }
     }
     pub fn verify(&self, receiver: Node, neighbor: Node, generations: &std::collections::BTreeMap<Node,u64>) -> Result<(), &'static str> {
+        self.verify_with_known(receiver, neighbor, generations, |_| false)
+    }
+    pub(crate) fn verify_with_known(
+        &self,
+        receiver: Node,
+        neighbor: Node,
+        generations: &std::collections::BTreeMap<Node, u64>,
+        binding_verified: impl Fn(&Binding) -> bool,
+    ) -> Result<(), &'static str> {
         let (path, previous) = self.identities(receiver)?;
-        crate::path_identity::verify(self.frame.scope, &path, &self.proofs, previous, neighbor, generations)?;
+        crate::path_identity::verify_with_known(
+            self.frame.scope,
+            &path,
+            &self.proofs,
+            previous,
+            neighbor,
+            generations,
+            binding_verified,
+        )?;
         Ok(())
     }
 }

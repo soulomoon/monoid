@@ -412,6 +412,9 @@ class World {
 
   start(s: StationSim) {
     const cloud = new Cloud(s.data, false);
+    // (the stations' own leveling of a chain, which only a chain that moved or another control plane's still has:
+    // `Cloud.cloudLevel` said off, as there; what a chain that did not move does instead is lock-cloud-level.test.ts's)
+    cloud.cloudLevel = () => false;
     s.cloud = cloud;
     // What it refuses of entries brought to it (by a device, a station, the plane), said once each in the log.
     const take = cloud.takeLock.bind(cloud);

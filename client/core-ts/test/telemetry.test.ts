@@ -9,7 +9,7 @@ import { Effect } from "effect";
 import { Core } from "../src/core.ts";
 import { parseCall } from "../src/core/calls.ts";
 import { SEND_TRACE_TIMEOUT_MS, SendTrace } from "../src/station/send-trace.ts";
-import { EXPORT_MS, Tracer } from "../src/trace.ts";
+import { EXPORT_MS, QUIET_MS, Tracer } from "../src/trace.ts";
 import { Runner } from "../src/runtime.ts";
 import { FakeHost } from "../src/testing.ts";
 import { parseJson } from "../src/util.ts";
@@ -73,6 +73,73 @@ test("client.error records new native/hang sources with 60s dedup, sanitization,
   }
 });
 
+test("slow client.* calls never emit RPC root spans colliding with telemetry spans", async () => {
+  const host = new FakeHost();
+  const core = await Core.create(host, { clock: host.time.clock, sample: 1, usage: null, reports: true });
+  const bodies: unknown[] = [];
+  core.inner.tracer.setExport((b) => Effect.sync(() => void bodies.push(parseJson(b))));
+  const ui = core.connect();
+  try {
+    // Simulate a stalled event loop where every monotonicMs() read advances past QUIET_MS.
+    let monoDrift = 0;
+    const baseMono = host.monotonicMs.bind(host);
+    host.monotonicMs = () => {
+      monoDrift += QUIET_MS + 50;
+      return baseMono() + monoDrift;
+    };
+
+    // Real client.* telemetry & lifecycle calls (including a deduped client.error and a below-threshold metric).
+    core.receive(ui, { kind: "call", id: 1, call: "client.error", params: { source: "ui_hang", message: "page=Chat stall_ms=2500" } });
+    core.receive(ui, { kind: "call", id: 2, call: "client.error", params: { source: "ui_hang", message: "page=Chat stall_ms=2500" } });
+    core.receive(ui, { kind: "call", id: 3, call: "client.wake", params: { away: 12_000 } });
+    core.receive(ui, { kind: "call", id: 4, call: "client.metric", params: { kind: "ui_hang_summary", duration_ms: 10_000, attrs: { shown_s: 10, hangs: 1, stalls: 0, max_ms: 30 } } });
+    core.receive(ui, { kind: "call", id: 5, call: "client.focus", params: { visible: true, focused: true } });
+    core.receive(ui, { kind: "call", id: 6, call: "client.shown", params: { page: "chats" } });
+    core.receive(ui, { kind: "call", id: 7, call: "client.network", params: { cellular: false } });
+    core.receive(ui, { kind: "call", id: 8, call: "client.device", params: { app: "desktop", build: "0.1.13845" } });
+    core.receive(ui, { kind: "call", id: 9, call: "client.reports", params: { on: true } });
+    // Control: a non-client.* slow call still emits its RPC root span (proving the stall exceeds QUIET_MS).
+    core.receive(ui, { kind: "call", id: 10, call: "changelog.seen", params: {} });
+
+    await host.time.pass(EXPORT_MS + 50, 50);
+
+    const replies = host.takeEmitted();
+    for (let id = 1; id <= 10; id++) {
+      const reply = replies.find(([, m]) => (m as { id?: number }).id === id)?.[1];
+      assert.ok(reply && "ok" in reply, `call id=${id} must succeed (got ${JSON.stringify(reply)})`);
+    }
+
+    const all = exportedSpans(bodies);
+    assert.equal(all.filter((s) => s.name === "changelog.seen").length, 1, "control slow non-client.* call still emits its RPC root span");
+
+    const errs = all.filter((s) => s.name === "client.error");
+    assert.equal(errs.length, 1, "only the single real telemetry client.error span is emitted (no slow-RPC phantom spans)");
+    assert.equal(errs[0]!.status.code, 2);
+    assert.equal(attrsOf(errs[0]!)["stillfail.source"], "ui_hang");
+
+    const wakes = all.filter((s) => s.name === "client.wake");
+    assert.equal(wakes.length, 1, "only the real telemetry client.wake span is emitted (no slow-RPC phantom span)");
+    assert.equal(attrsOf(wakes[0]!)["stillfail.away_ms"], 12_000);
+
+    for (const forbidden of ["client.metric", "client.focus", "client.shown", "client.network", "client.device", "client.reports"]) {
+      assert.equal(all.filter((s) => s.name === forbidden).length, 0, `${forbidden} must never emit an RPC root span`);
+    }
+
+    // Turning reporting off while stalled also emits zero spans.
+    core.receive(ui, { kind: "call", id: 11, call: "client.reports", params: { on: false } });
+    core.receive(ui, { kind: "call", id: 12, call: "client.error", params: { source: "native_crash", message: "after_opt_out" } });
+    await host.time.pass(EXPORT_MS + 50, 50);
+    const optOutReplies = host.takeEmitted();
+    for (const id of [11, 12]) {
+      const reply = optOutReplies.find(([, m]) => (m as { id?: number }).id === id)?.[1];
+      assert.ok(reply && "ok" in reply, `call id=${id} must succeed (got ${JSON.stringify(reply)})`);
+    }
+    assert.equal(exportedSpans(bodies).filter((s) => s.name === "client.error").length, 1);
+  } finally {
+    await core.close();
+  }
+});
+
 test("client.metric enforces strict allowlist, 20%/slow/cut/failed sampling for bar.switch, and thresholds for ui.hang_summary", async () => {
   // Reject unknown metric kind.
   assert.throws(() => parseCall("client.metric", { kind: "unknown", duration_ms: 10 }));
@@ -97,6 +164,8 @@ test("client.metric enforces strict allowlist, 20%/slow/cut/failed sampling for 
             to: "a".repeat(80), // truncated to 64
             first: true,
             composed_ms: 12,
+            core_kind: "ts",
+            core_decode_ms: 1.25,
             secret_text: "must-be-dropped",
             nested: { bad: true },
           },
@@ -127,42 +196,58 @@ test("client.metric enforces strict allowlist, 20%/slow/cut/failed sampling for 
           blocking: 0,
           moved_over_8: 15,
           moved_laid_over_8: 4,
+          gpu_frames: 1200,
+          gpu_over_8: 25,
+          gpu_over_16: 6,
+          gpu_over_24: 2,
           gpu_dropped: 9,
           gpu_max_ms: 28,
+          layout: "medium",
+          win_w: 720,
+          win_h: 840,
+          display_hz: 120,
           worst_page: "Home",
+          core_kind: "ts",
+          core_decode_ms: 3.45,
+          worst_frame_ms: 25.92,
+          worst_tree_ms: 23.05,
+          worst_msgs_ms: 1.82,
+          worst_paint_ms: 1.05,
           chat_title: "must-be-dropped",
         },
       },
     });
     core.receive(ui, { kind: "call", id: 32, call: "client.metric", params: { kind: "ui_hang_summary", duration_ms: 30000, attrs: { shown_s: 30, hangs: 3, stalls: 0, max_ms: 80 } } });
+    // GPU-only frame drops (stalls=0, hangs=0, gpu_dropped>=3) also emit.
+    core.receive(ui, { kind: "call", id: 36, call: "client.metric", params: { kind: "ui_hang_summary", duration_ms: 15000, attrs: { shown_s: 15, hangs: 0, stalls: 0, gpu_dropped: 4, layout: "medium" } } });
 
-    // first_page: each one told, with how long from the splash and its two allowed attributes alone.
+    // first_page: each one told, with how long from the splash and its allowed attributes alone.
     const sinceCore = Math.round(host.monotonicMs() - core.inner.startedAt);
-    core.receive(ui, { kind: "call", id: 33, call: "client.metric", params: { kind: "first_page", duration_ms: 1480.4, attrs: { in_view_ms: 1210, waited: true, chat: "secret" } } });
+    core.receive(ui, { kind: "call", id: 33, call: "client.metric", params: { kind: "first_page", duration_ms: 1480.4, attrs: { in_view_ms: 1210, waited: true, core_kind: "ts", chat: "secret" } } });
 
     // first_page_ready: a first page let in before what it shows was there, then shown whole; chat_open: a chat opened
     // till its words show, its parts timed apart, each told.
-    core.receive(ui, { kind: "call", id: 34, call: "client.metric", params: { kind: "first_page_ready", duration_ms: 2310.6, attrs: { in_view_ms: 2040 } } });
-    core.receive(ui, { kind: "call", id: 35, call: "client.metric", params: { kind: "chat_open", duration_ms: 812.2, attrs: { cold_start: true, wait_core_ms: 640, wait_ws_ms: 790, waiting_seen: true, cancelled: false, title: "secret" } } });
+    core.receive(ui, { kind: "call", id: 34, call: "client.metric", params: { kind: "first_page_ready", duration_ms: 2310.6, attrs: { in_view_ms: 2040, core_kind: "ts" } } });
+    core.receive(ui, { kind: "call", id: 35, call: "client.metric", params: { kind: "chat_open", duration_ms: 812.2, attrs: { cold_start: true, wait_core_ms: 640, wait_ws_ms: 790, waiting_seen: true, cancelled: false, core_kind: "ts", title: "secret" } } });
 
     await host.time.pass(EXPORT_MS + 50, 50);
 
     const all = exportedSpans(bodies);
     const ready = all.filter((s) => s.name === "app.first_page_ready");
     assert.equal(ready.length, 1);
-    assert.deepEqual([attrsOf(ready[0]!)["stillfail.duration_ms"], attrsOf(ready[0]!)["stillfail.in_view_ms"], Number(attrsOf(ready[0]!)["stillfail.since_core_ms"])], [2311, 2040, sinceCore]);
+    assert.deepEqual([attrsOf(ready[0]!)["stillfail.duration_ms"], attrsOf(ready[0]!)["stillfail.in_view_ms"], attrsOf(ready[0]!)["stillfail.core_kind"], Number(attrsOf(ready[0]!)["stillfail.since_core_ms"])], [2311, 2040, "ts", sinceCore]);
     const opened = all.filter((s) => s.name === "ui.chat_open");
     assert.equal(opened.length, 1);
     const o = attrsOf(opened[0]!);
     assert.deepEqual(
-      [o["stillfail.duration_ms"], o["stillfail.cold_start"], o["stillfail.wait_core_ms"], o["stillfail.wait_ws_ms"], o["stillfail.waiting_seen"], o["stillfail.cancelled"], o["stillfail.title"], Number(o["stillfail.since_core_ms"])],
-      [812, true, 640, 790, true, false, undefined, sinceCore],
+      [o["stillfail.duration_ms"], o["stillfail.cold_start"], o["stillfail.wait_core_ms"], o["stillfail.wait_ws_ms"], o["stillfail.waiting_seen"], o["stillfail.cancelled"], o["stillfail.core_kind"], o["stillfail.title"], Number(o["stillfail.since_core_ms"])],
+      [812, true, 640, 790, true, false, "ts", undefined, sinceCore],
     );
     const firstPage = all.filter((s) => s.name === "app.first_page");
     assert.equal(firstPage.length, 1);
     assert.deepEqual(
-      [attrsOf(firstPage[0]!)["stillfail.duration_ms"], attrsOf(firstPage[0]!)["stillfail.in_view_ms"], attrsOf(firstPage[0]!)["stillfail.waited"], attrsOf(firstPage[0]!)["stillfail.chat"]],
-      [1480, 1210, true, undefined],
+      [attrsOf(firstPage[0]!)["stillfail.duration_ms"], attrsOf(firstPage[0]!)["stillfail.in_view_ms"], attrsOf(firstPage[0]!)["stillfail.waited"], attrsOf(firstPage[0]!)["stillfail.core_kind"], attrsOf(firstPage[0]!)["stillfail.chat"]],
+      [1480, 1210, true, "ts", undefined],
     );
     assert.equal(Number(attrsOf(firstPage[0]!)["stillfail.since_core_ms"]), sinceCore, "timed from the core's own first step too");
     const barSpans = all.filter((s) => s.name === "bar.switch");
@@ -170,11 +255,13 @@ test("client.metric enforces strict allowlist, 20%/slow/cut/failed sampling for 
     const firstAttrs = attrsOf(barSpans[0]!);
     assert.equal(firstAttrs["stillfail.from"], "chats");
     assert.equal((firstAttrs["stillfail.to"] as string).length, 64, "string attrs capped at 64 chars");
+    assert.equal(firstAttrs["stillfail.core_kind"], "ts");
+    assert.equal(firstAttrs["stillfail.core_decode_ms"], 1.25);
     assert.equal(firstAttrs["stillfail.secret_text"], undefined, "disallowed attr stripped");
     assert.equal(firstAttrs["stillfail.nested"], undefined, "non-primitive attr stripped");
 
     const hangSpans = all.filter((s) => s.name === "ui.hang_summary");
-    assert.equal(hangSpans.length, 2, "only stalls>0 or hangs>=3 emitted");
+    assert.equal(hangSpans.length, 3, "stalls>0, hangs>=3, or gpu_dropped>=3 emitted");
     const hang0 = attrsOf(hangSpans[0]!);
     assert.equal(hang0["stillfail.stalls"], 1);
     assert.equal(hang0["stillfail.frames"], 1200);
@@ -182,9 +269,23 @@ test("client.metric enforces strict allowlist, 20%/slow/cut/failed sampling for 
     assert.equal(hang0["stillfail.blocking"], 0);
     assert.equal(hang0["stillfail.moved_over_8"], 15);
     assert.equal(hang0["stillfail.moved_laid_over_8"], 4);
+    assert.equal(hang0["stillfail.gpu_frames"], 1200);
+    assert.equal(hang0["stillfail.gpu_over_8"], 25);
+    assert.equal(hang0["stillfail.gpu_over_16"], 6);
+    assert.equal(hang0["stillfail.gpu_over_24"], 2);
     assert.equal(hang0["stillfail.gpu_dropped"], 9);
+    assert.equal(hang0["stillfail.layout"], "medium");
+    assert.equal(hang0["stillfail.win_w"], 720);
+    assert.equal(hang0["stillfail.win_h"], 840);
+    assert.equal(hang0["stillfail.display_hz"], 120);
     assert.equal(hang0["stillfail.gpu_max_ms"], 28);
     assert.equal(hang0["stillfail.worst_page"], "Home");
+    assert.equal(hang0["stillfail.core_kind"], "ts");
+    assert.equal(hang0["stillfail.core_decode_ms"], 3.45);
+    assert.equal(hang0["stillfail.worst_frame_ms"], 25.92);
+    assert.equal(hang0["stillfail.worst_tree_ms"], 23.05);
+    assert.equal(hang0["stillfail.worst_msgs_ms"], 1.82);
+    assert.equal(hang0["stillfail.worst_paint_ms"], 1.05);
     assert.equal(hang0["stillfail.chat_title"], undefined, "disallowed hang attr stripped");
     assert.equal(attrsOf(hangSpans[1]!)["stillfail.hangs"], 3);
 

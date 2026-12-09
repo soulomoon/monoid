@@ -1,0 +1,319 @@
+// Property-based and command-sequence testing with budgeted shrinking, on `effect::Rng` alone (no `World`, no IO).
+//
+// Two drivers share one failure report:
+// - `check_commands`: a seeded generator makes a sequence of commands, a replayer runs it on fresh state and says the
+//   first property it broke (`PropFailure`). A failing sequence is shrunk by ddmin (halves, then smaller blocks, then
+//   single steps, then an optional per-step simplifier), every candidate replayed from scratch and kept only where it
+//   breaks the same `property_id`, until no candidate helps or `max_shrink_steps` replays are spent.
+// - `check_tape`: a value drawn from a bounded choice tape (`Tape`), shrunk by deleting blocks of choices and halving
+//   each choice toward 0, under the same same-`property_id` rule and budget.
+// A failure panics with one `PROP-FAIL {json}` line (test name, seed, property, original and shrunk sizes, replays
+// spent, detail, the shrunk steps) and the steps written out one per line, so a log reader can paste them into a
+// regression test. The steps are a counterexample shrunk within the budget, not a proven global minimum.
+
+import "effect"
+
+/// What a property said when it broke: a stable id to match shrink candidates by, words for people, and the step
+/// (index into the commands replayed) it broke at, or -1 where the property is not one of steps.
+pub struct PropFailure {
+  pub property_id : String
+  pub detail : String
+  pub step_index : Int
+}
+
+/// A failure of `property_id`, saying `detail`, at `step_index` (-1: not at a step).
+pub fn failure(property_id : String, detail : String, step_index : Int = -1) -> PropFailure {
+  PropFailure::{ property_id, detail, step_index }
+}
+
+/// How many seeded cases run, from which seed, and how many replays a shrink may spend. `only_seed`: run that
+/// seed alone (to replay what a report names).
+pub struct PropConfig {
+  pub cases : Int
+  pub first_seed : Int
+  pub max_shrink_steps : Int
+  pub only_seed : Option[Int]
+}
+
+/// `cases` seeds from 1, at most 400 replays a shrink.
+pub fn config(cases : Int, max_shrink_steps : Int = 400, first_seed : Int = 1, only_seed : Option[Int] = None) -> PropConfig {
+  PropConfig::{ cases, first_seed, max_shrink_steps, only_seed }
+}
+
+fn config_seeds(cfg : PropConfig) -> Array[Int] {
+  match cfg.only_seed {
+    Some(s) => [s]
+    None => {
+      let out : Array[Int] = []
+      for i in 0..<cfg.cases {
+        out.push(cfg.first_seed + i)
+      }
+      out
+    }
+  }
+}
+
+/// A shrunk counterexample: what broke at the end, the steps left, and what it took.
+pub struct Shrunk[C] {
+  pub steps : Array[C]
+  pub failure : PropFailure
+  pub orig_steps : Int
+  pub attempts : Int
+}
+
+/// A failing case found by a driver: its seed, the shrunk counterexample and its rendered report.
+pub struct PropReport[C] {
+  pub seed : Int
+  pub shrunk : Shrunk[C]
+  pub report : String
+}
+
+fn slice_without[C](xs : Array[C], from : Int, to : Int) -> Array[C] {
+  let out : Array[C] = []
+  for i in 0..<xs.length() {
+    if i < from || i >= to {
+      out.push(xs[i])
+    }
+  }
+  out
+}
+
+/// The state of a shrink: the smallest failing steps so far and the replays spent.
+struct ShrinkState[C] {
+  mut best : Array[C]
+  mut fail : PropFailure
+  mut attempts : Int
+  budget : Int
+  property_id : String
+}
+
+/// Replays `candidate`; keeps it where it breaks the same property. False once the budget is spent too.
+fn ShrinkState::try_steps[C](self : ShrinkState[C], candidate : Array[C], run : (Array[C]) -> Option[PropFailure]) -> Bool {
+  if self.attempts >= self.budget {
+    return false
+  }
+  self.attempts += 1
+  match run(candidate) {
+    Some(f) if f.property_id == self.property_id => {
+      self.best = candidate
+      self.fail = f
+      true
+    }
+    _ => false
+  }
+}
+
+fn ShrinkState::spent[C](self : ShrinkState[C]) -> Bool {
+  self.attempts >= self.budget
+}
+
+/// One ddmin round over `best`: tries removing each of `n` blocks; true where one was removed.
+fn ShrinkState::ddmin_round[C](self : ShrinkState[C], n : Int, run : (Array[C]) -> Option[PropFailure]) -> Bool {
+  let len = self.best.length()
+  let size = (len + n - 1) / n
+  let mut start = 0
+  while start < len {
+    if self.spent() {
+      return false
+    }
+    let end = if start + size > len { len } else { start + size }
+    let candidate = slice_without(self.best, start, end)
+    if self.try_steps(candidate, run) {
+      return true
+    }
+    start = end
+  }
+  false
+}
+
+/// Steps cut by ddmin (blocks of a half, a quarter, … one step), then each step replaced by a simpler one
+/// `simplify` offers, over again while either helps and the budget lasts.
+fn ShrinkState::shrink_all[C](self : ShrinkState[C], run : (Array[C]) -> Option[PropFailure], simplify : Option[(C) -> Array[C]]) -> Unit {
+  let mut changed = true
+  while changed && !self.spent() {
+    changed = false
+    // (a failure at step i needs nothing after it)
+    if self.fail.step_index >= 0 && self.fail.step_index + 1 < self.best.length() {
+      let cut = slice_without(self.best, self.fail.step_index + 1, self.best.length())
+      if self.try_steps(cut, run) {
+        changed = true
+      }
+    }
+    let mut n = 2
+    while self.best.length() >= 1 && !self.spent() {
+      if self.ddmin_round(n, run) {
+        changed = true
+        n = if n > 2 { n - 1 } else { 2 }
+      } else if n >= self.best.length() {
+        break
+      } else {
+        n = if n * 2 > self.best.length() { self.best.length() } else { n * 2 }
+      }
+    }
+    match simplify {
+      Some(simpler) => {
+        let mut i = 0
+        while i < self.best.length() && !self.spent() {
+          let options = simpler(self.best[i])
+          for o in options {
+            let candidate = self.best.copy()
+            candidate[i] = o
+            if self.try_steps(candidate, run) {
+              changed = true
+              break
+            }
+            if self.spent() {
+              break
+            }
+          }
+          i += 1
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+/// `steps`, which broke `first`, shrunk: every candidate replayed by `run` on fresh state, kept only where it breaks
+/// `first.property_id` again, at most `max_shrink_steps` replays.
+pub fn shrink_commands[C](
+  steps : Array[C],
+  first : PropFailure,
+  run : (Array[C]) -> Option[PropFailure],
+  max_shrink_steps : Int,
+  simplify : Option[(C) -> Array[C]] = None,
+) -> Shrunk[C] {
+  let st = ShrinkState::{ best: steps, fail: first, attempts: 0, budget: max_shrink_steps, property_id: first.property_id }
+  st.shrink_all(run, simplify)
+  Shrunk::{ steps: st.best, failure: st.fail, orig_steps: steps.length(), attempts: st.attempts }
+}
+
+/// Runs `cases` seeded sequences (`generate` from `effect::Rng::new(seed)`) through `run`; the first failing one
+/// shrunk and reported (none where every case held).
+pub fn find_commands[C](
+  test_name : String,
+  cfg : PropConfig,
+  generate : (effect::Rng) -> Array[C],
+  run : (Array[C]) -> Option[PropFailure],
+  show : (C) -> String,
+  simplify : Option[(C) -> Array[C]] = None,
+) -> Option[PropReport[C]] {
+  for seed in config_seeds(cfg) {
+    let steps = generate(effect::Rng::new(seed))
+    match run(steps) {
+      Some(f) => {
+        let shrunk = shrink_commands(steps, f, run, cfg.max_shrink_steps, simplify=simplify)
+        let shown : Array[String] = []
+        for s in shrunk.steps {
+          shown.push(show(s))
+        }
+        let report = render_report(test_name, seed, shrunk.failure, shrunk.orig_steps, shrunk.steps.length(), shrunk.attempts, shown)
+        return Some(PropReport::{ seed, shrunk, report })
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+/// `find_commands`, panicking with the report where a case failed.
+pub fn check_commands[C](
+  test_name : String,
+  cfg : PropConfig,
+  generate : (effect::Rng) -> Array[C],
+  run : (Array[C]) -> Option[PropFailure],
+  show : (C) -> String,
+  simplify : Option[(C) -> Array[C]] = None,
+) -> Unit {
+  match find_commands(test_name, cfg, generate, run, show, simplify=simplify) {
+    Some(r) => panic(r.report)
+    None => ()
+  }
+}
+
+/// `steps` replayed once by `run` with no generator: a regression of a shrunk case, panicking with the report
+/// unless it breaks `want_property` (`expect_fail`) or holds (otherwise).
+pub fn replay_commands[C](
+  test_name : String,
+  steps : Array[C],
+  run : (Array[C]) -> Option[PropFailure],
+  show : (C) -> String,
+  expect_fail : Option[String] = None,
+) -> Unit {
+  let got = run(steps)
+  let shown : Array[String] = []
+  for s in steps {
+    shown.push(show(s))
+  }
+  match (got, expect_fail) {
+    (None, None) => ()
+    (Some(f), Some(want)) if f.property_id == want => ()
+    (Some(f), _) => panic(render_report(test_name, -1, f, steps.length(), steps.length(), 0, shown))
+    (None, Some(want)) => panic("prop " + test_name + ": replayed steps no longer break " + want + "\n  " + shown.join("\n  "))
+  }
+}
+
+// ---- reports -------------------------------------------------------------------------------------------------------
+
+/// `text` as a JSON string literal.
+pub fn json_quote(text : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_byte(b'"')
+  let bs = text.to_bytes()
+  let hex = "0123456789abcdef".to_bytes()
+  for i in 0..<bs.length() {
+    let c = bs[i].to_int()
+    if c == 34 {
+      sb.write_string("\\\"")
+    } else if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c == 13 {
+      sb.write_string("\\r")
+    } else if c == 9 {
+      sb.write_string("\\t")
+    } else if c < 32 {
+      sb.write_string("\\u00")
+      sb.write_byte(hex[c / 16])
+      sb.write_byte(hex[c % 16])
+    } else {
+      sb.write_byte(bs[i])
+    }
+  }
+  sb.write_byte(b'"')
+  sb.to_string()
+}
+
+/// The one-line `PROP-FAIL {json}` record and the steps written out, one a line.
+pub fn render_report(
+  test_name : String,
+  seed : Int,
+  f : PropFailure,
+  orig_steps : Int,
+  shrunk_steps : Int,
+  attempts : Int,
+  steps : Array[String],
+) -> String {
+  let quoted : Array[String] = []
+  for s in steps {
+    quoted.push(json_quote(s))
+  }
+  let json = "{\"test_name\":" + json_quote(test_name) + ",\"seed\":" + seed.to_string() + ",\"property_id\":" +
+  json_quote(f.property_id) + ",\"step_index\":" + f.step_index.to_string() + ",\"orig_steps\":" +
+  orig_steps.to_string() + ",\"shrunk_steps\":" + shrunk_steps.to_string() + ",\"shrink_attempts\":" +
+  attempts.to_string() + ",\"detail\":" + json_quote(f.detail) + ",\"steps\":[" + quoted.join(",") + "]}"
+  let sb = StringBuilder::new()
+  sb.write_string("PROP-FAIL " + json + "\n")
+  sb.write_string("prop " + test_name + ": property " + f.property_id + " broke (seed " + seed.to_string() + ")")
+  if f.step_index >= 0 {
+    sb.write_string(" at step " + f.step_index.to_string())
+  }
+  sb.write_string(": " + f.detail + "\n")
+  sb.write_string("  a counterexample shrunk within the budget from " + orig_steps.to_string() + " to " +
+    shrunk_steps.to_string() + " steps in " + attempts.to_string() + " replays (not proven minimal); replay:\n")
+  for i in 0..<steps.length() {
+    sb.write_string("    " + i.to_string() + ": " + steps[i] + "\n")
+  }
+  sb.to_string()
+}

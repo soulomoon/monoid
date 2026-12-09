@@ -13,7 +13,7 @@ fn dm_open_store() -> station_store::Store {
     Err(e) => panic("dm_open_store: " + e.message)
   }
   debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
-  station_store::Store::{ db: db, path: ":memory:", schema_version: 0, tracker: station_store::TimedTracker::new() }
+  station_store::Store::{ db: db, path: ":memory:", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: db.has_schema("index", "sessions_efforts").unwrap_or(false) }
 }
 
 fn dm_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
@@ -280,4 +280,91 @@ test "parity(delete-marks-bounded): failed mark deletion rolls back session and 
   }
   debug_assert(small_sql == "DELETE FROM reads WHERE thread = ?1", "small table uses direct delete: " + small_sql)
   db.close()
+}
+
+test "parity(delete-marks-bounded): 10000-viewer reads deletion keeps all 10000 other-chat reads and 300x150 stays bounded" {
+  // 1) 10,000 viewers each reading own + other thread: deleting own removes 0..10000 of own and keeps all 10,000 of other.
+  let st = dm_open_store()
+  let db = st.db
+  dm_insert_session(db, "a")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1),(2,'ember','CHAT','other',1)", []).is_ok(), "threads")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", []).is_ok(), "membership")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<10000 {
+        let vj = base_codec::json_str("viewer-" + i.to_string())
+        let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,1,1,1)", [vj])?
+        let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,2,1,1)", [vj])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 10000 viewers",
+  )
+  debug_assert(match st.delete_session("a") { Ok(true) => true; _ => false }, "delete_session a 10k")
+  debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM reads WHERE thread = 1", []) == 0L, "own reads deleted")
+  debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM reads WHERE thread = 2", []) == 10000L, "10000 other reads kept")
+  db.close()
+
+  // 2) 300 viewers x 150 chats across all 4 viewer-mark tables (`reads`, `dismissed`, `kept_chats`, `pins`):
+  // observe real SQLite VM steps (`steps` arg of `Db::set_query_observer`) per table and assert every table
+  // has `steps > 0` and stays bounded (never full 45,000-row scan).
+  let st2 = dm_open_store()
+  let db2 = st2.db
+  dm_insert_session(db2, "a")
+  dm_insert_session(db2, "b")
+  debug_assert(db2.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1),(2,'ember','CHAT','shared',1)", []).is_ok(), "threads2")
+  debug_assert(db2.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1),(2,'a','ember',1),(2,'b','ember',1)", []).is_ok(), "memberships2")
+  debug_assert(
+    db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<300 {
+        let vj = base_codec::json_str(if i == 0 { "" } else { "person-" + i.to_string() })
+        for j in 0..<150 {
+          let tid = sql_db::int64_to_json((j + 3).to_int64())
+          let sk = base_codec::json_str("other-" + j.to_string())
+          let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,?2,1,1)", [vj, tid])?
+          let _ = t.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES(?1,?2,1,1)", [vj, tid])?
+          let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,?2)", [vj, tid])?
+          let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,?2,1)", [vj, sk])?
+        }
+        let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,1,1,1)", [vj])?
+        let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,2,1,1)", [vj])?
+        let _ = t.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES(?1,1,1,1)", [vj])?
+        let _ = t.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES(?1,2,1,1)", [vj])?
+        let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,1)", [vj])?
+        let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,2)", [vj])?
+        let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,'a',1)", [vj])?
+        let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,'b',1)", [vj])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 300x150 all 4 mark tables",
+  )
+  let mut reads_steps = 0
+  let mut dismissed_steps = 0
+  let mut kept_steps = 0
+  let mut pins_steps = 0
+  db2.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+    if sql.contains("FROM reads") { reads_steps += steps }
+    else if sql.contains("FROM dismissed") { dismissed_steps += steps }
+    else if sql.contains("FROM kept_chats") { kept_steps += steps }
+    else if sql.contains("FROM pins") { pins_steps += steps }
+  }))
+  debug_assert(match st2.delete_session("a") { Ok(true) => true; _ => false }, "delete_session a 300x150")
+  db2.set_query_observer(None)
+  // Unbounded scan of 45,600 rows costs > 180,000 VM steps per table; choice probe + indexed per-viewer delete stays well under 50,000.
+  let bound = 50000
+  debug_assert(reads_steps > 0 && reads_steps < bound, "reads VM steps must be > 0 and < " + bound.to_string() + ", got " + reads_steps.to_string())
+  debug_assert(dismissed_steps > 0 && dismissed_steps < bound, "dismissed VM steps must be > 0 and < " + bound.to_string() + ", got " + dismissed_steps.to_string())
+  debug_assert(kept_steps > 0 && kept_steps < bound, "kept_chats VM steps must be > 0 and < " + bound.to_string() + ", got " + kept_steps.to_string())
+  debug_assert(pins_steps > 0 && pins_steps < bound, "pins VM steps must be > 0 and < " + bound.to_string() + ", got " + pins_steps.to_string())
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM reads WHERE thread = 1", []) == 0L, "300x150 own reads deleted")
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM reads WHERE thread = 2", []) == 300L, "300x150 shared reads kept")
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM reads", []) == 300L * 151L, "300x150 unrelated reads kept")
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM dismissed WHERE thread = 1", []) == 0L, "300x150 own dismissed deleted")
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM dismissed", []) == 300L * 151L, "300x150 other dismissed kept")
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM kept_chats WHERE thread = 1", []) == 0L, "300x150 own kept_chats deleted")
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM kept_chats", []) == 300L * 151L, "300x150 other kept_chats kept")
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM pins WHERE session = 'a'", []) == 0L, "300x150 own pins deleted")
+  debug_assert(dm_count(db2, "SELECT COUNT(*) AS n FROM pins", []) == 300L * 151L, "300x150 other pins kept")
+  db2.close()
 }

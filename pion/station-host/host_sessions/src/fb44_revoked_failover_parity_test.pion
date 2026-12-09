@@ -1,0 +1,430 @@
+// Top-level production parity tests for:
+// - `station/test/fb44-accounts-revoked.test.ts` (borrowed old-host stale ok suppression, upgraded host login/quotaUnanswered,
+//   mark_login_expired, mark_borrow_unavailable + recheck skip + host recovery, local check/quota/force/429 recheck)
+// - `station/test/fb44-auth-failover.test.ts` (multi-hop in-turn & open-time ProfileLoginOver/RenewRefused/ShareNotLent failover,
+//   borrow.waits handoff, all-dead stop once, force recheck on 2nd refusal, and repick login exclusion)
+
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn fb44_make_door(dir : String) -> (ProfileDoor, WaitPool) {
+  let pool = WaitPool::new(1, 32)
+  let req_box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(32)
+  let req_box = match req_box_res { Ok(b) => b; Err(e) => panic(e) }
+  let door = ProfileDoor::{
+    data: dir,
+    stop: host_runtime::CancelToken::new(),
+    box: req_box,
+    pool: pool,
+    share: None,
+    logins: open_profile_logins(dir),
+    machine: open_logins(dir),
+    tokens: TokenQuotas::new(),
+    login_cooldown: ProfileLoginCooldown::new(),
+    asks: Map::new(),
+    pending_overviews: PendingOverviews::new(),
+    next: 0L,
+    next_round: 0L,
+    next_kimi_renew: 0L,
+    kimi_scan_in_flight: false,
+    kimi_backoff: Map::new(),
+  }
+  (door, pool)
+}
+
+fn fb44_check_state(db : sql_db::Db, id : String) -> String {
+  match status_of(db, id).0 { Some(c) => field(c, "state"); None => "" }
+}
+
+fn fb44_quota_state(db : sql_db::Db, id : String) -> String {
+  match status_of(db, id).1 { Some(q) => field(q, "state"); None => "" }
+}
+
+fn fb44_ok_quota(at : Int64) -> String {
+  "{\"state\":\"ok\",\"windows\":[{\"label\":\"5h\",\"usedPercent\":10,\"resetsAt\":null}],\"detail\":null,\"checkedAt\":" + at.to_string() + "}"
+}
+
+fn fb44_drain_login_notice_stations(pool : WaitPool) -> Array[String] {
+  let out : Array[String] = []
+  for pj in ajq_drain_pool_jobs(pool) {
+    match pj.work {
+      PushLoginNotices(batches) => {
+        for b in batches { out.push(field(b.1, "title")) }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+test "parity(fb44-accounts-revoked): borrowed old-host stale ok suppression, upgraded host, mark_login_expired, mark_borrow_unavailable, and local recheck/429" {
+  let dir = fo_temp("fb44-rev")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let (door, pool) = fb44_make_door(dir)
+  let cloud = match base_codec::json_parse("{\"origin\":\"https://app.still.fail\",\"station\":\"st1\",\"workspace\":\"ws1\",\"name\":\"willow\",\"removed_at\":null}") { Ok(v) => v; Err(e) => panic(e) }
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::product_of("") }
+  let lent_prof = fn(id : String, host_name : String) -> base_codec::Json {
+    match base_codec::json_parse("{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"runtime\":\"claude\",\"home\":\"homes/" + id + "\",\"access\":{\"kind\":\"subscription\"},\"share\":{\"borrowed\":true,\"host\":\"host-a\",\"hostName\":\"" + host_name + "\",\"id\":\"share-" + id + "\",\"workspaces\":[\"ws1\"]}}") {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+  }
+  let local_prof = fn(id : String, name : String) -> base_codec::Json {
+    match base_codec::json_parse("{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"runtime\":\"claude\",\"home\":\"homes/" + id + "\",\"access\":{\"kind\":\"subscription\"}}") {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+  }
+  let cfg = base_codec::json_stringify(base_codec::json_obj([
+    ("profiles", base_codec::json_arr([
+      lent_prof("sh-1", "Host A"),
+      lent_prof("sh-2", "Host A"),
+      lent_prof("sh-3", "Host A"),
+      lent_prof("sh-never-f", "Host A"),
+      lent_prof("sh-never-t", "Host A"),
+      lent_prof("sh-offline", "Host Offline"),
+      lent_prof("sh-429", "Host A"),
+      local_prof("cc", "Claude A"),
+      local_prof("fresh-429", "Fresh 429"),
+      local_prof("warm-429", "Warm 429"),
+    ])),
+  ]))
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "write config")
+  wire_failover_profile_hooks(db, owner, door, now_fn=fn() -> Int64 { 5000L })
+
+  // 1. Old host cached ok (checkedAt=1000) after refusal: revokes to login, notifies Host A once,
+  //    suppresses 3 repeat stale ok answers, and recovers on newer checkedAt=2000.
+  let old_said = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":null,\"checkedAt\":1},\"quota\":" + fb44_ok_quota(1000L) + "}"
+  debug_assert(door.apply_host_said_core(db, 0L, "sh-1", true, old_said, "", false, "", 1000L).is_ok(), "sh-1 initial check")
+  debug_assert(fb44_check_state(db, "sh-1") == "ok", "sh-1 starts ok")
+  let (st1, _) = door.apply_borrowed_recheck_said(db, "sh-1", false, 1000L, old_said, Some(lent_prof("sh-1", "Host A")), Some(cloud), words, 1500L)
+  debug_assert(st1 == "login" && fb44_check_state(db, "sh-1") == "login", "old-host stale ok revokes to login")
+  let lost1 = fb44_drain_login_notice_stations(pool)
+  debug_assert(lost1.length() == 1 && lost1[0] == "Host A", "managers notified once with Host A")
+  for _ in 0..<3 {
+    debug_assert(door.apply_host_said_core(db, 0L, "sh-1", true, old_said, "", false, "", 1600L).is_ok(), "stale round")
+  }
+  debug_assert(fb44_check_state(db, "sh-1") == "login", "kept signed out across stale old-host ok rounds")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 0, "no repeat notices")
+  let fresh_said = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":null,\"checkedAt\":2},\"quota\":" + fb44_ok_quota(2000L) + "}"
+  debug_assert(door.apply_host_said_core(db, 0L, "sh-1", true, fresh_said, "", false, "", 2500L).is_ok(), "newer host reading")
+  debug_assert(fb44_check_state(db, "sh-1") == "ok", "recovered once host read newer checkedAt=2000")
+
+  // 2. Upgraded host says login (signedOut: true): signed out here, 0 duplicate notices (host tells its own).
+  debug_assert(door.apply_host_said_core(db, 0L, "sh-2", true, old_said, "", false, "", 1000L).is_ok(), "sh-2 initial")
+  let over_said = "{\"check\":{\"state\":\"login\",\"detail\":\"over\",\"models\":null,\"checkedAt\":2},\"quota\":{\"state\":\"unavailable\",\"signedOut\":true,\"windows\":[],\"checkedAt\":3000}}"
+  let (st2, _) = door.apply_borrowed_recheck_said(db, "sh-2", false, 1000L, over_said, Some(lent_prof("sh-2", "Host A")), Some(cloud), words, 2000L)
+  debug_assert(st2 == "login" && fb44_check_state(db, "sh-2") == "login", "sh-2 signed out")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 0, "upgraded host login sends 0 duplicate notices")
+
+  // 3. mark_login_expired (LOGIN_OVER): signed out at once, 0 notices, stale checkedAt=1000 does not undo it.
+  debug_assert(door.apply_host_said_core(db, 0L, "sh-3", true, old_said, "", false, "", 1000L).is_ok(), "sh-3 initial")
+  door.mark_login_expired(db, "sh-3", words, 1200L)
+  debug_assert(fb44_check_state(db, "sh-3") == "login" && fb44_drain_login_notice_stations(pool).length() == 0, "sh-3 login expired no notice")
+  debug_assert(door.apply_host_said_core(db, 0L, "sh-3", true, old_said, "", false, "", 1300L).is_ok(), "sh-3 old check")
+  debug_assert(fb44_check_state(db, "sh-3") == "login", "old reading does not undo mark_login_expired")
+
+  // 4. Borrowed profile never checked here (force=false & force=true): old host cached ok ignored, recovers on checkedAt=2000.
+  for pair in [("sh-never-f", false), ("sh-never-t", true)] {
+    let (id, frc) = pair
+    let (stn, _) = door.apply_borrowed_recheck_said(db, id, frc, 1000L, old_said, Some(lent_prof(id, "Host A")), Some(cloud), words, 1500L)
+    debug_assert(stn == "login" && fb44_check_state(db, id) == "login", "never-checked revokes: " + id)
+    debug_assert(fb44_drain_login_notice_stations(pool).length() == 1, "notifies once: " + id)
+    let _ = door.apply_host_said_core(db, 0L, id, true, old_said, "", false, "", 1600L)
+    debug_assert(fb44_check_state(db, id) == "login", "stale ok ignored: " + id)
+    let _ = door.apply_host_said_core(db, 0L, id, true, fresh_said, "", false, "", 2100L)
+    debug_assert(fb44_check_state(db, id) == "ok", "newer ok recovers: " + id)
+  }
+
+  // 5. mark_borrow_unavailable: failed (preserving models), 0 notices, recheck skips RPC without revoking to login, clears on recovery.
+  let off_init = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":[\"claude-opus-5-5\"],\"checkedAt\":10},\"quota\":" + fb44_ok_quota(1000L) + "}"
+  debug_assert(door.apply_host_said_core(db, 0L, "sh-offline", true, off_init, "", false, "", 1000L).is_ok(), "sh-offline init")
+  door.mark_borrow_unavailable(db, "sh-offline", "Host Offline", words, 1500L)
+  debug_assert(fb44_check_state(db, "sh-offline") == "failed", "sh-offline marked failed")
+  let off_models = match status_of(db, "sh-offline").0 { Some(c) => string_items(prop(c, "models")); None => [] }
+  debug_assert(off_models == ["claude-opus-5-5"], "mark_borrow_unavailable preserves known models")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 0, "mark_borrow_unavailable sends 0 login notices")
+  let r_off = recheck_profile_state(db, owner, "sh-offline", false, "peer timed out", 1600L)
+  debug_assert(r_off == "failed" && ajq_drain_pool_jobs(pool).length() == 0, "recheck skips RPC when borrow_unavailable")
+  debug_assert(fb44_check_state(db, "sh-offline") == "failed", "stays failed, never revoked to login")
+  let off_back = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":[\"claude-opus-5-5\"],\"checkedAt\":20},\"quota\":" + fb44_ok_quota(2000L) + "}"
+  debug_assert(door.apply_host_said_core(db, 0L, "sh-offline", true, off_back, "", false, "", 2100L).is_ok(), "sh-offline recovered")
+  debug_assert(fb44_check_state(db, "sh-offline") == "ok" && !door.is_borrow_unavailable(db, "sh-offline"), "host recovery clears borrow_failed")
+
+  // 6. Local subscription: check ok + unavailable quota revokes & notifies local station; plain check=ok does not undo; ok quota recovers.
+  let cc_p = local_prof("cc", "Claude A")
+  let ok_chk = "{\"state\":\"ok\",\"detail\":\"ok\",\"models\":[],\"checkedAt\":1000}"
+  let unavail_q = "{\"state\":\"unavailable\",\"windows\":[],\"detail\":\"expired\",\"checkedAt\":1000}"
+  let (st_cc, _) = door.apply_local_recheck(db, "cc", false, ok_chk, unavail_q, Some(cc_p), Some(cloud), words, 2000L)
+  debug_assert(st_cc == "login" && fb44_check_state(db, "cc") == "login", "local quota refusal revokes to login")
+  let cc_lost = fb44_drain_login_notice_stations(pool)
+  debug_assert(cc_lost.length() == 1 && cc_lost[0] == "willow", "local station notified once")
+  debug_assert(door.checked_preserves_revoked("cc", false, "ok", ""), "plain check=ok alone does not undo local auth_revoked")
+  let (qt_cc, _) = door.tokens.begin_quota("cc")
+  let lg_cc = door.tokens.login_generation_of("cc")
+  let _ = door.apply_quota_checked(db, "cc", fb44_ok_quota(3000L), 3000L, qt_cc, lg_cc, Some(cc_p), Some(cloud), words)
+  debug_assert(!door.checked_preserves_revoked("cc", false, "ok", ""), "ok quota clears local auth_revoked")
+
+  // 7. Never-signed-in profile sends 0 login notices.
+  debug_assert(door.on_checked_transition("fresh-never", "", false, "login", Some(local_prof("fresh-never", "Fresh")), Some(cloud), words, 3000L) == Ok(false), "never signed in no notify")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 0, "0 notices for never-signed-in")
+
+  // 8. Local 429 unanswered (fresh & warm), force=true revokes, already-revoked not un-revoked by 429, check=login revokes.
+  let q_429 = "{\"state\":\"unavailable\",\"windows\":[],\"detail\":\"Anthropic 429\",\"checkedAt\":4000,\"unanswered\":true}"
+  let (st_f429, unans_f) = door.apply_local_recheck(db, "fresh-429", false, ok_chk, q_429, Some(local_prof("fresh-429", "Fresh 429")), Some(cloud), words, 4000L)
+  debug_assert(st_f429 == "ok" && unans_f && fb44_check_state(db, "fresh-429") == "ok" && fb44_quota_state(db, "fresh-429") == "unavailable", "fresh 429 keeps check ok")
+  debug_assert(base_codec::json_get(status_of(db, "fresh-429").1.unwrap_or(base_codec::json_null()), "unanswered").is_none(), "unanswered stripped")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 0, "fresh 429 sends 0 notices")
+
+  ajq_seed_status(db, "warm-429", ok_chk, fb44_ok_quota(4000L))
+  let (st_w429, unans_w) = door.apply_local_recheck(db, "warm-429", false, ok_chk, q_429, Some(local_prof("warm-429", "Warm 429")), Some(cloud), words, 4500L)
+  debug_assert(st_w429 == "ok" && unans_w && fb44_quota_state(db, "warm-429") == "ok", "warm 429 keeps recent ok quota standing")
+  let (st_wforce, _) = door.apply_local_recheck(db, "warm-429", true, ok_chk, q_429, Some(local_prof("warm-429", "Warm 429")), Some(cloud), words, 4600L)
+  debug_assert(st_wforce == "login" && fb44_drain_login_notice_stations(pool).length() == 1, "force=true revokes even on 429")
+  let (st_wstill, _) = door.apply_local_recheck(db, "warm-429", false, ok_chk, q_429, Some(local_prof("warm-429", "Warm 429")), Some(cloud), words, 4700L)
+  debug_assert(st_wstill == "login", "429 unanswered never un-revokes already-revoked profile")
+  let (st_wrec, _) = door.apply_local_recheck(db, "warm-429", false, ok_chk, fb44_ok_quota(4800L), Some(local_prof("warm-429", "Warm 429")), Some(cloud), words, 4800L)
+  debug_assert(st_wrec == "ok" && fb44_check_state(db, "warm-429") == "ok", "confirmed ok quota clears revocation")
+  let login_chk = "{\"state\":\"login\",\"detail\":\"expired\",\"models\":[],\"checkedAt\":4900}"
+  let (st_flogin, _) = door.apply_local_recheck(db, "fresh-429", false, login_chk, q_429, Some(local_prof("fresh-429", "Fresh 429")), Some(cloud), words, 4900L)
+  debug_assert(st_flogin == "login" && fb44_drain_login_notice_stations(pool).length() == 1, "check=login revokes even when quota is 429")
+
+  // 9. Borrowed profile with upgraded host check=ok + quotaUnanswered:true -> keeps ok, force=true revokes, already-revoked stays login.
+  debug_assert(door.apply_host_said_core(db, 0L, "sh-429", true, old_said, "", false, "", 1000L).is_ok(), "sh-429 init")
+  let host_429 = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":null,\"checkedAt\":2},\"quota\":" + fb44_ok_quota(1000L) + ",\"quotaUnanswered\":true}"
+  let (st_b429, unans_b) = door.apply_borrowed_recheck_said(db, "sh-429", false, 1000L, host_429, Some(lent_prof("sh-429", "Host A")), Some(cloud), words, 2000L)
+  debug_assert(st_b429 == "ok" && unans_b && fb44_check_state(db, "sh-429") == "ok" && fb44_quota_state(db, "sh-429") == "ok", "borrowed quotaUnanswered stays ok")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 0, "borrowed quotaUnanswered sends 0 notices")
+  let (st_bf, _) = door.apply_borrowed_recheck_said(db, "sh-429", true, 1000L, host_429, Some(lent_prof("sh-429", "Host A")), Some(cloud), words, 2100L)
+  debug_assert(st_bf == "login" && fb44_drain_login_notice_stations(pool).length() == 1, "borrowed force=true revokes")
+  let (st_bstill, _) = door.apply_borrowed_recheck_said(db, "sh-429", false, 1000L, host_429, Some(lent_prof("sh-429", "Host A")), Some(cloud), words, 2200L)
+  debug_assert(st_bstill == "login", "borrowed already-revoked not un-revoked by quotaUnanswered")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(fb44-auth-failover): multi-hop open/turn ProfileLoginOver & RenewRefused, ShareNotLent failover/stop, borrow handoff, all-dead, force recheck, and repick" {
+  let dir = fo_temp("fb44-fo")
+  let now = 1700000000000L
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let eng = r2_test_engine(dir, owner.events)
+  let (door, pool) = fb44_make_door(dir)
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"a\",\"name\":\"a\",\"runtime\":\"claude\",\"home\":\"homes/a\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"opus\"]}," +
+  "{\"id\":\"sh-revoked-1\",\"name\":\"sh-revoked-1\",\"runtime\":\"claude\",\"home\":\"homes/r1\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"opus\"]}," +
+  "{\"id\":\"sh-revoked-2\",\"name\":\"sh-revoked-2\",\"runtime\":\"claude\",\"home\":\"homes/r2\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"opus\"]}," +
+  "{\"id\":\"healthy\",\"name\":\"healthy\",\"runtime\":\"claude\",\"home\":\"homes/h\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"opus\"]}," +
+  "{\"id\":\"borrowed-off\",\"name\":\"borrowed-off\",\"runtime\":\"claude\",\"home\":\"homes/bo\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"opus\"],\"share\":{\"borrowed\":true,\"host\":\"host-down\",\"hostName\":\"Host Down\",\"id\":\"sh-bo\",\"workspaces\":[\"ws1\"]}}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "write cfg")
+  let ok_chk = "{\"state\":\"ok\",\"checkedAt\":100}"
+  let q0 = "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":0}],\"checkedAt\":100}"
+  let q100 = "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":100}],\"checkedAt\":100}"
+
+  // 1. Multi-hop: a (rate_limit) -> sh-revoked-1 (in-turn auth) -> sh-revoked-2 (open-time ProfileLoginOver!) -> healthy.
+  fo_set_status(db, "a", ok_chk, q100)
+  fo_set_status(db, "sh-revoked-1", ok_chk, q0)
+  fo_set_status(db, "sh-revoked-2", ok_chk, q100)
+  fo_set_status(db, "healthy", ok_chk, q100)
+  fo_set_status(db, "borrowed-off", "{\"state\":\"failed\",\"checkedAt\":100}", q100)
+  fo_seed_session(db, "s-hop", "claude", "a", 0, "NULL", "opus")
+  let rechecked : Array[(String, Bool)] = []
+  let started : Array[String] = []
+  owner.failover.on_recheck_profile = Some(fn(id : String, force : Bool, _reason : String) -> String {
+    rechecked.push((id, force))
+    if id == "sh-revoked-1" {
+      fo_set_status(db, "sh-revoked-1", "{\"state\":\"login\",\"checkedAt\":200}", q0)
+      fo_set_status(db, "sh-revoked-2", ok_chk, q0)
+      return "login"
+    }
+    if id == "sh-revoked-2" {
+      fo_set_status(db, "sh-revoked-2", "{\"state\":\"login\",\"checkedAt\":200}", q0)
+      fo_set_status(db, "healthy", ok_chk, q0)
+      return "login"
+    }
+    "ok"
+  })
+  let open_cb = fn(row : Map[String, base_codec::Json], _turn : String, _prompt : String, _tried : Array[String]) -> Result[Unit, String] {
+    let pid = text_column(row, "profile")
+    started.push(pid)
+    if pid == "sh-revoked-2" {
+      return Err(host_upkeep::HOST_LOGIN_EXPIRED_PREFIX + "token revoked")
+    }
+    Ok(())
+  }
+  let r1 = r2_make_run("a", "t-hop", ["a"])
+  debug_assert(
+    handle_turn_ended_failover_with(None, None, eng, db, owner, "s-hop", r1, "You've hit your limit", now, 1000L, on_start=Some(open_cb), fail_kind=TurnFailKind::RateLimit),
+    "rate_limit switches a -> sh-revoked-1",
+  )
+  debug_assert(started == ["sh-revoked-1"], "started sh-revoked-1")
+  let r2 = r2_make_run("sh-revoked-1", "t-hop", ["a", "sh-revoked-1"])
+  debug_assert(
+    handle_turn_ended_failover_with(None, None, eng, db, owner, "s-hop", r2, "OAuth token revoked", now, 2000L, on_start=Some(open_cb), fail_kind=TurnFailKind::Auth),
+    "in-turn auth on sh-revoked-1 hops over open-time ProfileLoginOver on sh-revoked-2 directly to healthy!",
+  )
+  debug_assert(started == ["sh-revoked-1", "sh-revoked-2", "healthy"], "hop sequence reached healthy")
+  debug_assert(rechecked == [("sh-revoked-1", false), ("sh-revoked-2", false)], "each revoked profile rechecked once")
+  let final_prof = match db.first("SELECT profile FROM sessions WHERE key='s-hop'", []) { Ok(Some(r)) => text_column(r, "profile"); _ => "" }
+  debug_assert(final_prof == "healthy", "session landed on healthy")
+  // repick / select_profile_at never picks revoked profiles:
+  match select_profile_at(None, db, owner, "claude", Some("opus"), Some("ws1"), [], [], true, now) {
+    Ok(p) => debug_assert(p.id == "healthy", "select_profile_at picks healthy over login profiles, got " + p.id)
+    Err(e) => panic(e)
+  }
+
+  // 2. Local profile RenewRefused on open (first turn AND move off spent profile) rechecks ONLY the failed profile and lands on healthy.
+  fo_set_status(db, "a", ok_chk, q100)
+  fo_set_status(db, "sh-revoked-1", ok_chk, q0)
+  fo_set_status(db, "sh-revoked-2", "{\"state\":\"login\",\"checkedAt\":200}", q100)
+  fo_set_status(db, "healthy", ok_chk, q100)
+  fo_seed_session(db, "s-renew", "claude", "a", 0, "NULL", "opus")
+  let renew_rechecked : Array[String] = []
+  let renew_started : Array[String] = []
+  owner.failover.on_recheck_profile = Some(fn(id : String, _force : Bool, _reason : String) -> String {
+    renew_rechecked.push(id)
+    if id == "sh-revoked-1" {
+      fo_set_status(db, "sh-revoked-1", "{\"state\":\"login\",\"checkedAt\":300}", q0)
+      fo_set_status(db, "healthy", ok_chk, q0)
+      return "login"
+    }
+    "ok"
+  })
+  let renew_open = fn(row : Map[String, base_codec::Json], _turn : String, _prompt : String, _tried : Array[String]) -> Result[Unit, String] {
+    let pid = text_column(row, "profile")
+    renew_started.push(pid)
+    if pid == "sh-revoked-1" {
+      return Err("the Claude login's renewal was refused (400)")
+    }
+    Ok(())
+  }
+  let r_spent = r2_make_run("a", "t-ren", ["a"])
+  debug_assert(
+    handle_turn_ended_failover_with(None, None, eng, db, owner, "s-renew", r_spent, "You've hit your limit", now, 3000L, on_start=Some(renew_open), fail_kind=TurnFailKind::RateLimit),
+    "move off spent profile a -> RenewRefused on sh-revoked-1 -> lands on healthy",
+  )
+  debug_assert(renew_rechecked == ["sh-revoked-1"], "only local-revoked rechecked, not spent a")
+  debug_assert(renew_started == ["sh-revoked-1", "healthy"], "opened healthy after RenewRefused")
+
+  // 3. Real `Sharing::not_lent` (en & zh) on open: marks borrowed-off state=failed (NOT login, 0 loginLost) and fails over to healthy;
+  //    when no fallback remains, stops cleanly once (opens == 1).
+  wire_failover_profile_hooks(db, owner, door, now_fn=fn() -> Int64 { now })
+  fo_set_status(db, "a", "{\"state\":\"login\",\"checkedAt\":400}", q100)
+  fo_set_status(db, "sh-revoked-1", "{\"state\":\"login\",\"checkedAt\":400}", q100)
+  fo_set_status(db, "sh-revoked-2", "{\"state\":\"login\",\"checkedAt\":400}", q100)
+  fo_set_status(db, "borrowed-off", "{\"state\":\"ok\",\"models\":[\"opus\"],\"checkedAt\":400}", q0)
+  fo_set_status(db, "healthy", ok_chk, "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":40}],\"checkedAt\":400}")
+  fo_seed_session(db, "s-snl", "claude", "borrowed-off", 0, "NULL", "opus")
+  let snl_row = match db.first("SELECT * FROM sessions WHERE key='s-snl'", []) { Ok(Some(r)) => r; _ => panic("s-snl row") }
+  let snl_started : Array[String] = []
+  let snl_open = fn(row : Map[String, base_codec::Json], _turn : String, _prompt : String, _tried : Array[String]) -> Result[Unit, String] {
+    snl_started.push(text_column(row, "profile"))
+    Ok(())
+  }
+  debug_assert(
+    handle_open_failure_failover(None, None, eng, db, owner, snl_row, "s-snl", "t-snl", "hi", host_upkeep::NOT_LENT_EN, None, 1L, "", now, on_start=Some(snl_open)),
+    "P1-A: real Sharing::not_lent (en) fails over to healthy",
+  )
+  debug_assert(snl_started == ["healthy"], "not_lent(en) opened healthy")
+  debug_assert(fb44_check_state(db, "borrowed-off") == "failed", "borrowed-off marked failed, NOT login")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 0, "not_lent sends 0 login notices")
+
+  // Real `Sharing::not_lent` (zh) with no healthy fallback stops cleanly once (returns false, 0 further opens).
+  fo_set_status(db, "healthy", "{\"state\":\"login\",\"checkedAt\":500}", q100)
+  fo_set_status(db, "borrowed-off", "{\"state\":\"ok\",\"models\":[\"opus\"],\"checkedAt\":500}", q0)
+  fo_seed_session(db, "s-snl-none", "claude", "borrowed-off", 0, "NULL", "opus")
+  let snl_none_row = match db.first("SELECT * FROM sessions WHERE key='s-snl-none'", []) { Ok(Some(r)) => r; _ => panic("s-snl-none row") }
+  let snl_none_started : Array[String] = []
+  debug_assert(
+    !handle_open_failure_failover(None, None, eng, db, owner, snl_none_row, "s-snl-none", "t-snl2", "hi", host_upkeep::NOT_LENT_ZH, None, 1L, "", now, on_start=Some(fn(row, _, _, _) { snl_none_started.push(text_column(row, "profile")); Ok(()) })),
+    "P1-A: real Sharing::not_lent (zh) with no fallback stops cleanly once",
+  )
+  debug_assert(snl_none_started.length() == 0 && fb44_check_state(db, "borrowed-off") == "failed", "no extra opens and marked failed")
+
+  // 4. failover_needs_borrowed_handoff returns true when switching to a borrowed profile without a held slot.
+  debug_assert(failover_needs_borrowed_handoff(None, owner, "s-snl", "borrowed-off", "claude", "ws1"), "borrowed profile without slot hands off to borrow.waits")
+
+  // 5. P0-2 + P1-1 + P1-2 + P1-3 + P2-2: real `wire_failover_profile_hooks` (no stub) for borrowed 1st refusal ->
+  //    `AskHost` + `recheck_prior` -> `HostSaid` wakes `auth_recheck_decision` (never hangs!);
+  //    borrowed `LOGIN_OVER` -> `mark_login_expired`; `apply_checked_fb44` rewrites check to `login`;
+  //    `failover_words_for` respects `language: "zh"` and `revoke_login` dedups already-login profiles!
+  let dir_p02 = fo_temp("fb44-p02")
+  let cfg_p02 = "{\"language\":\"zh\",\"profiles\":[" +
+  "{\"id\":\"bor-1\",\"name\":\"Bor 1\",\"runtime\":\"claude\",\"home\":\"homes/bor1\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"opus\"],\"share\":{\"borrowed\":true,\"host\":\"host-a\",\"hostName\":\"Host A\",\"id\":\"sh-bor1\",\"workspaces\":[\"ws1\"]}}," +
+  "{\"id\":\"loc-1\",\"name\":\"Loc 1\",\"runtime\":\"claude\",\"home\":\"homes/loc1\",\"access\":{\"kind\":\"subscription\"},\"models\":[\"opus\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir_p02 + "/config.json", cfg_p02.to_bytes()), "write cfg_p02")
+  let store2 = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db2 = store2.db
+  let owner2 = wt_test_owner(dir_p02)
+  let (door2, pool2) = fb44_make_door(dir_p02)
+  wire_failover_profile_hooks(db2, owner2, door2, now_fn=fn() -> Int64 { now })
+  fo_set_status(db2, "bor-1", "{\"state\":\"ok\",\"checkedAt\":100}", "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":10}],\"checkedAt\":1000}")
+  fo_seed_session(db2, "s-bor-wait", "claude", "bor-1", 0, "'[\"bor-1\"]'", "opus")
+  // 5a. Borrowed 1st refusal suspends in AuthAwaitCheck, enqueues AskHost(recheck=true), and records token-scoped recheck_prior=1000.
+  let out_bor = auth_failure_outcome(None, db2, owner2, "s-bor-wait", "bor-1", "message", "OAuth token revoked", now, tried=["bor-1"])
+  debug_assert(out_bor is AuthAwaitCheck, "borrowed 1st refusal returns AuthAwaitCheck")
+  let bor_jobs = ajq_drain_pool_jobs(pool2)
+  debug_assert(bor_jobs.length() == 1, "borrowed 1st refusal enqueued AskHost")
+  let bor_tok = bor_jobs[0].ask
+  match bor_jobs[0].work {
+    AskHost(pid, as_c, _, _, is_rec, _) => debug_assert(pid == "bor-1" && as_c && is_rec, "AskHost carries recheck=true")
+    _ => panic("expected AskHost(recheck=true)")
+  }
+  debug_assert(door2.tokens.borrowed.recheck_prior.get(bor_tok) == Some(1000L), "P2-1: recheck_prior keyed by unique request token")
+  // P2-1: concurrent non-recheck HostSaid(is_recheck=false) must NOT wake auth_recheck_waiter or consume recheck_prior!
+  debug_assert(auth_recheck_decision(db2, ProfileDone::HostSaid(999L, "bor-1", true, "", "", false), true) is None, "P2-1: non-recheck HostSaid ignored by auth_recheck_decision")
+  debug_assert(door2.tokens.borrowed.recheck_prior.get(bor_tok) == Some(1000L), "P2-1: non-recheck HostSaid left recheck_prior intact")
+  // P0: Pion host `share.status` (`recheck=true`) answering cached `ok` with same `checkedAt=1000` and `quotaUnanswered: true`
+  // MUST keep `bor-1` ok (NEVER falsely revoke or notify managers)!
+  let pion_host_cached_ok = "{\"check\":{\"state\":\"ok\",\"checkedAt\":100},\"quota\":{\"state\":\"ok\",\"windows\":[{\"usedPercent\":10}],\"checkedAt\":1000},\"quotaUnanswered\":true}"
+  let (st_cached_ok, _) = door2.apply_borrowed_recheck_said(db2, "bor-1", false, 1000L, pion_host_cached_ok, None, None, failover_words_for(None, dir_p02), now)
+  debug_assert(st_cached_ok == "ok" && fb44_check_state(db2, "bor-1") == "ok", "P0: host cached ok with same checkedAt + quotaUnanswered never falsely revokes")
+  debug_assert(fb44_drain_login_notice_stations(pool2).length() == 0, "P0: no false manager notice on cached ok")
+  let dec_ok = auth_recheck_decision(db2, ProfileDone::HostSaid(bor_tok, "bor-1", true, pion_host_cached_ok, "", true), true)
+  debug_assert(dec_ok == Some(("bor-1", true, false)), "P0-2: HostSaid(recheck=true, ok) wakes auth_recheck_waiter for retry")
+  // Simulate real borrowed `share_lend.pion:262` login-expired error via wire_failover_profile_hooks -> mark_login_expired!
+  let lo_st = recheck_profile_state(db2, owner2, "bor-1", false, host_upkeep::HOST_LOGIN_EXPIRED_PREFIX + "expired", now)
+  debug_assert(lo_st == "login" && fb44_check_state(db2, "bor-1") == "login", "P1-1: real HOST_LOGIN_EXPIRED_PREFIX triggers mark_login_expired")
+  let bor_detail = match status_of(db2, "bor-1").0 { Some(c) => field(c, "detail"); None => "" }
+  debug_assert(bor_detail == "登录已过期或失效", "P1-3 & P2-2: localized zh station.quota.signInExpired detail, got: " + bor_detail)
+  let dec_login = auth_recheck_decision(db2, ProfileDone::HostSaid(bor_tok, "bor-1", true, "", "", true), true)
+  debug_assert(dec_login == Some(("bor-1", false, false)), "P0-2: HostSaid(recheck=true) after login revocation wakes waiter to settle/fail")
+  // 5b. P1-2 & P2-2: apply_checked_fb44 rewrites check to login when auth_revoked stands;
+  //     and when local recheck recovers to ok, skip_notify == false so on_checked_transition runs!
+  fo_set_status(db2, "loc-1", "{\"state\":\"ok\",\"checkedAt\":100}", "{\"state\":\"ok\",\"windows\":[],\"checkedAt\":100}")
+  let zh_words = failover_words_for(None, dir_p02)
+  let _ = door2.revoke_login(db2, "loc-1", "raw err", false, 0L, None, None, zh_words, now)
+  let _ = door2.revoke_login(db2, "loc-1", "raw err 2", true, 0L, None, None, zh_words, now + 10L)
+  debug_assert(fb44_drain_login_notice_stations(pool2).length() == 0, "P2-2: revoke_login skips duplicate notify when already login")
+  let ok_raw = match base_codec::json_parse("{\"state\":\"ok\",\"detail\":\"ok\",\"checkedAt\":200}") { Ok(j) => j; Err(e) => panic(e) }
+  let (prev_loc, _) = status_of(db2, "loc-1")
+  let (rewritten, skip_keep, skip_notify) = door2.apply_checked_fb44(db2, "loc-1", "{\"state\":\"ok\"}", "", false, 99L, prev_loc, ok_raw, None, None, zh_words, now + 20L)
+  debug_assert(skip_keep && skip_notify && field(rewritten, "state") == "login", "P1-2: apply_checked_fb44 rewrites check to login before downstream ok side effects")
+  door2.tokens.borrowed.local_recheck.set("loc-1", 100L)
+  let (rec_chk, rec_skip_keep, rec_skip_notify) = door2.apply_checked_fb44(db2, "loc-1", "{\"state\":\"ok\",\"checkedAt\":300}", fb44_ok_quota(300L), false, 100L, prev_loc, ok_raw, None, None, zh_words, now + 30L)
+  debug_assert(rec_skip_keep && !rec_skip_notify && field(rec_chk, "state") == "ok", "P2-2: local recheck recovery to ok keeps on_checked_transition enabled")
+  // Regression: non-quota runtime (`quota_text == ""`) and Claude setup-token (`state == "unsupported"`) keep `ok` on local recheck.
+  let (st_noq, _) = door2.apply_local_recheck(db2, "loc-1", false, "{\"state\":\"ok\",\"checkedAt\":310}", "", None, None, zh_words, now + 35L)
+  debug_assert(st_noq == "ok" && fb44_check_state(db2, "loc-1") == "ok" && fb44_quota_state(db2, "loc-1") == "ok", "non-quota local recheck keeps ok and existing quota")
+  let (st_unsup, _) = door2.apply_local_recheck(db2, "loc-1", false, "{\"state\":\"ok\",\"checkedAt\":320}", "{\"state\":\"unsupported\",\"windows\":[],\"checkedAt\":320}", None, None, zh_words, now + 40L)
+  debug_assert(st_unsup == "ok" && fb44_check_state(db2, "loc-1") == "ok", "setup-token unsupported quota local recheck keeps ok")
+  store2.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir_p02)
+
+  eng.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

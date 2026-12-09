@@ -10,7 +10,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Clock, Effect, Layer, Option, Stream, SubscriptionRef } from "effect";
-import { Jobs, notifyEndpoint, screenEndpoint } from "../jobs/jobs.ts";
+import { Jobs, liveMachine, notifyEndpoint, screenEndpoint } from "../jobs/jobs.ts";
 import { measure } from "../jobs/load.ts";
 import { liveMemory } from "../jobs/memory.ts";
 import { MIRROR_LOW_RECENT_MS, Remote, followRoster } from "../jobs/remote.ts";
@@ -21,7 +21,7 @@ import { bindStation } from "../mesh/native.ts";
 import { PEER_ALPN, PEER_BYTES_ALPN, STOPPING, peerCall, servePeer } from "../mesh/peer.ts";
 import { DeviceRefused, PEER_HTTP_ALPN, rigAllowed, serveHttp } from "../mesh/peer-http.ts";
 import { fileRecoverStore, keepRelays, wantedRelays } from "../mesh/relays.ts";
-import { congestionOf } from "../mesh/settings.ts";
+import { backupTimingOf, congestionOf } from "../mesh/settings.ts";
 import { Fibers } from "../ops/fibers.ts";
 import { DISK_EVERY_MS, diskEvery, diskLow, diskSoft, diskTier } from "../ops/disk.ts";
 import { Upkeep, diskOf } from "../ops/storage.ts";
@@ -31,6 +31,7 @@ import type { Control } from "../ops/launcher.ts";
 import { log } from "../ops/log.ts";
 import { becomeOther } from "../ops/restart.ts";
 import { stationLog } from "../ops/log-export.ts";
+import { stationFeature } from "../features.ts";
 import { AdminHost, AgentsSide, ControlPlane, Key, MeshNative, MeshSide, Paths, Peers, Previous, RigSide, StationConfig, Store, Up } from "../services.ts";
 import { type AgentsDoor, openAgentsDoor } from "../tools/http.ts";
 import { McpEndpoint } from "../tools/mcp.ts";
@@ -105,8 +106,16 @@ export const RigLive = (control: Control) =>
       const time = new Fibers("rig");
       const run = join(data, "run");
 
+      let memoryHolding = () => false;
       const jobs = new Jobs({
         store, data,
+        machine: {
+          ...liveMachine,
+          pressure: async () => {
+            const p = await liveMachine.pressure();
+            return (p === "normal" || p === null) && memoryHolding() ? "high" : p;
+          },
+        },
         // No agent here to tell: what a task says is its record's, read by the station that sent it.
         notify: () => {},
         link: () => null,
@@ -146,6 +155,7 @@ export const RigLive = (control: Control) =>
       bus.whenAttached(() => void (roster = followRoster(cloud, remote, config)));
 
       const memory = liveMemory({ data, store, jobs, notify: () => {}, clock: time.clock });
+      memoryHolding = () => memory.holdingQueue();
       memory.start();
 
       // Its own files held to their bounds, and room made as its disk fills (ops/storage.ts, ops/disk.ts): a machine
@@ -281,14 +291,14 @@ export const RigMeshLive = Layer.effectDiscard(
     const config = yield* StationConfig;
     const side = yield* MeshSide;
     const rig = yield* RigSide;
-    const { restartFront, data } = yield* Paths;
+    const { restartFront, data, app } = yield* Paths;
     const run = Effect.gen(function* () {
       if (!cloud.state) yield* plane.changes.pipe(Stream.filter(() => cloud.state !== null), Stream.runHead);
       if (Number(process.env.STILLFAIL_MESH_BIND_ADDR?.split(":").at(-1)) > 0) yield* Effect.promise(() => previous.gone);
       // Kept on the relays its workspace's ways keep on, as a station is (mesh/relays.ts).
       const bound = wantedRelays(cloud);
       const endpoint = yield* Effect.acquireRelease(
-        Effect.promise(() => bindStation(native, { secretKey: key.seed, alpns: [PEER_HTTP_ALPN, PEER_BYTES_ALPN, PEER_ALPN], relayUrls: bound, discovery: process.env.STILLFAIL_NO_DISCOVERY !== "1", dht: process.env.STILLFAIL_NO_DHT !== "1", congestion: congestionOf(config.raw()) })),
+        Effect.promise(() => bindStation(native, { secretKey: key.seed, alpns: [PEER_HTTP_ALPN, PEER_BYTES_ALPN, PEER_ALPN], relayUrls: bound, discovery: process.env.STILLFAIL_NO_DISCOVERY !== "1", dht: process.env.STILLFAIL_NO_DHT !== "1", congestion: congestionOf(config.raw()), ...backupTimingOf(config.raw(), stationFeature("stationBackupSlowTiming", config.raw(), app) && process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING !== "1") })),
         (endpoint) => Effect.ignore(Effect.timeoutOption(Effect.promise(() => endpoint.close()), "1 second")),
       );
       log.info("mesh", "rig listening", { rig: endpoint.id(), workspace: cloud.state!.workspace_name, sockets: endpoint.sockets(), lan: lanAddrs(endpoint.sockets()) });
@@ -314,6 +324,8 @@ export const RigMeshLive = Layer.effectDiscard(
       // What it tells the stations (rig/module.ts), and nothing it asks of them.
       const call = peerCall(endpoint, cloud);
       peers.attach(call);
+      // (off the mesh once this run ends, until keptRunning's next one attaches its own)
+      yield* Effect.addFinalizer(() => Effect.sync(() => peers.detach(call)));
       // Keep <data>/rescue/trust.json synced even on pure rigs (rig: true, allowedPeers: []) so stale snapshots never admit peers.
       yield* Effect.acquireRelease(
         Effect.sync(() => {
@@ -346,5 +358,7 @@ export const RigMeshLive = Layer.effectDiscard(
       return yield* Effect.fail(new Error("rig mesh endpoint accept ended"));
     });
     yield* Effect.forkScoped(keptRunning(run, "rig mesh"));
+    // (LIFO: closes the bus before keptRunning is interrupted so shutdown never leaves peers detached waiting MESH_WAIT_MS)
+    yield* Effect.addFinalizer(() => Effect.sync(() => peers.close()));
   }),
 );

@@ -1,0 +1,378 @@
+// Wires `connect_models_for` and `connect_models_first` (with `statuses_kept(db)`) into
+// `host_connects::register_slack_models_hook`, routes local Slack `chat_post` through unified
+// `slack_call_post` (files + auto-zip + 3500-char splitting + cards + `slack_heard_mine`),
+// and serializes local Slack `working` / `standsAt` / `StoppedNotice` per `(connect, channel, thread)`
+// with monotonic generations so stale `working` tasks can never overwrite `standsAt`.
+
+import "base_codec"
+import "host_connects"
+import "sql_db"
+import "station_ops"
+import "station_sys"
+
+fn slack_models_hook_in_dir(
+  data : String,
+  connect_id : String,
+  user : String,
+  first_only : Bool,
+  now_ms : Int64,
+) -> Array[(String, Option[String])] {
+  let cfg = match station_sys::read_file_strict(data + "/config.json") {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+    Err(_) => base_codec::json_obj([])
+  }
+  let cloud = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+    Err(_) => base_codec::json_obj([])
+  }
+  let cands = match sql_db::Db::attach(data + "/stillfail.db") {
+    Ok(db) => {
+      let statuses = statuses_kept(db)
+      let res = if first_only {
+        connect_models_first(db, cfg, cloud, statuses, connect_id, user, now_ms)
+      } else {
+        connect_models_for(cfg, cloud, statuses, connect_id)
+      }
+      db.close()
+      res
+    }
+    Err(_) => connect_models_for(cfg, cloud, Map::new(), connect_id)
+  }
+  let out : Array[(String, Option[String])] = []
+  for c in cands { out.push((c.runtime, c.model)) }
+  out
+}
+
+fn slack_models_hook_cb(
+  w : World,
+  data : String,
+  connect_id : String,
+  user : String,
+  first_only : Bool,
+) -> Array[(String, Option[String])] {
+  slack_models_hook_in_dir(data, connect_id, user, first_only, clock_now_ms(w))
+}
+
+fn slack_file_basename(path : String) -> String {
+  let mut sep = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 { sep = i }
+  }
+  let base = if sep >= 0 { path.slice(sep + 1, path.length()) } else { path }
+  if base == "" { "file" } else { base }
+}
+
+/// Unified local Slack post entrypoint (`connects_live.pion` -> `slack_post_with_card` -> `slack_call_post`):
+/// uploads `job.files` (with Slack Connect auto-zip), splits long text at 3500 chars with markdown blocks,
+/// handles Block Kit cards, records `slack_heard_mine`/`slack_heard_other`, and returns the card button
+/// message's `ts` when posting a card or the first segment's `ts` for plain text.
+fn slack_post_job_via_call_post(w : World, job : ConnectPostJob) -> Result[String, String] {
+  let reply = job.reply_ts_opt.unwrap_or("")
+  let files : Array[(String, String, Int64)] = []
+  for fpath in job.files.to_array() {
+    files.push((fpath, slack_file_basename(fpath), 0L))
+  }
+  let card_opt = match (match job.slack_card_raw { Some(s) => Some(s); None => job.card_raw }) {
+    Some(cr) => match base_codec::json_parse(cr) { Ok(v) => Some(v); Err(_) => None }
+    None => None
+  }
+  let (first_ts, last_ts, last_text, card_ts) = slack_call_post(
+    w,
+    job.data,
+    job.connect_id,
+    job.want_ws,
+    job.home_ws,
+    job.channel,
+    reply,
+    job.text,
+    files,
+    card_opt,
+  )?
+  if last_ts != "" && last_text != "" {
+    slack_heard_mine(job.stands, job.connect_id, job.channel, reply, last_ts, last_text)
+  } else {
+    slack_heard_other(job.stands, job.connect_id, job.channel, reply)
+  }
+  Ok(if card_ts != "" { card_ts } else { first_ts })
+}
+
+// ── Strongly-typed non-starving per-thread FIFO serialized local Slack live actions ──
+
+enum SlackLiveAction {
+  Working(String, Option[String])
+  StandsAt(String, String)
+  StoppedNotice(String)
+}
+
+struct LocalSlackLiveJob {
+  data : String
+  local : String
+  workspace : String
+  stands : Option[Mutex[Map[String, String]]]
+  ch : String
+  tts : String
+  action : SlackLiveAction
+  gen : Int64
+}
+
+struct SlackThreadQueue {
+  mut running : Bool
+  mut latest_gen : Int64
+  mut latest_working_start_gen : Int64
+  mut head : Int
+  queue : Array[LocalSlackLiveJob]
+}
+
+struct SlackSerialState {
+  mut next_gen : Int64
+  threads : Map[String, SlackThreadQueue]
+}
+
+let SLACK_THREAD_SERIAL : Mutex[SlackSerialState] = Mutex::new(
+  SlackSerialState::{ next_gen: 0L, threads: Map::new() },
+)
+
+fn slack_thread_serial_key(local : String, ch : String, tts : String) -> String {
+  local + "\n" + ch + "\n" + tts
+}
+
+fn slack_thread_serial_gens(key : String) -> (Int64, Int64) {
+  let st = SLACK_THREAD_SERIAL.lock()
+  let res = match st.threads.get(key) {
+    Some(s) => (s.latest_gen, s.latest_working_start_gen)
+    None => (0L, 0L)
+  }
+  SLACK_THREAD_SERIAL.unlock()
+  res
+}
+
+fn slack_thread_serial_clear(key : String) -> Unit {
+  let st = SLACK_THREAD_SERIAL.lock()
+  st.threads.remove(key)
+  SLACK_THREAD_SERIAL.unlock()
+}
+
+fn slack_thread_serial_pop_next(key : String) -> Option[LocalSlackLiveJob] {
+  let st = SLACK_THREAD_SERIAL.lock()
+  let next_opt : Option[LocalSlackLiveJob] = match st.threads.get(key) {
+    Some(slot) if slot.head < slot.queue.length() => {
+      let item = slot.queue[slot.head]
+      slot.head = slot.head + 1
+      Some(item)
+    }
+    _ => {
+      st.threads.remove(key)
+      None
+    }
+  }
+  SLACK_THREAD_SERIAL.unlock()
+  next_opt
+}
+
+fn slack_thread_serial_count() -> Int {
+  let st = SLACK_THREAD_SERIAL.lock()
+  let n = st.threads.length()
+  SLACK_THREAD_SERIAL.unlock()
+  n
+}
+
+fn submit_local_slack_live(
+  connect_pool : WaitPool,
+  waits : WaitPool,
+  data : String,
+  local : String,
+  workspace : String,
+  stands : Option[Mutex[Map[String, String]]],
+  ch : String,
+  tts : String,
+  action : SlackLiveAction,
+) -> Unit {
+  if ch == "" || tts == "" || local == "" { return }
+  let key = slack_thread_serial_key(local, ch, tts)
+  let is_working_start = match action { Working(s, _) => s != ""; _ => false }
+  let st = SLACK_THREAD_SERIAL.lock()
+  st.next_gen = st.next_gen + 1L
+  let my_gen = st.next_gen
+  let slot = match st.threads.get(key) {
+    Some(s) => s
+    None => {
+      let s = SlackThreadQueue::{ running: false, latest_gen: 0L, latest_working_start_gen: 0L, head: 0, queue: [] }
+      st.threads.set(key, s)
+      s
+    }
+  }
+  slot.latest_gen = my_gen
+  if is_working_start { slot.latest_working_start_gen = my_gen }
+  let job = LocalSlackLiveJob::{
+    data,
+    local,
+    workspace,
+    stands,
+    ch,
+    tts,
+    action,
+    gen: my_gen,
+  }
+  let dispatch_now = if !slot.running {
+    slot.running = true
+    true
+  } else {
+    slot.queue.push(job)
+    false
+  }
+  SLACK_THREAD_SERIAL.unlock()
+  if dispatch_now {
+    match submit_routed_forward(connect_pool, waits, Job::LocalSlackLive(job)) {
+      Handled => ()
+      _ => slack_thread_serial_clear(key)
+    }
+  }
+}
+
+fn LocalSlackLiveJob::refuse(self : LocalSlackLiveJob) -> Unit {
+  slack_thread_serial_clear(slack_thread_serial_key(self.local, self.ch, self.tts))
+}
+
+fn LocalSlackLiveJob::run(self : LocalSlackLiveJob, w : World) -> Unit {
+  let key = slack_thread_serial_key(self.local, self.ch, self.tts)
+  let mut cur = self
+  while true {
+    let home_str = home_workspace(w, cur.data).unwrap_or("")
+    let (latest_gen, latest_working_start_gen) = slack_thread_serial_gens(key)
+    match cur.action {
+      Working(status_text, mts) => {
+        // Only Working("working") may be superseded by any newer action (clear/standsAt/next turn).
+        // Working("") (clear to active) may ONLY be superseded by a newer Working("working"), NEVER by StandsAt!
+        let skip = if status_text != "" {
+          cur.gen < latest_gen
+        } else {
+          cur.gen < latest_working_start_gen
+        }
+        if !skip {
+          let skey = "slack-work:\n" + cur.local + "\n" + cur.ch + "\n" + cur.tts
+          // Leave `on_not_authorized` unset so `host_connects::slack_call_working` uses `SLACK_UPGRADE_TRACKER`.
+          stands_set(
+            cur.stands,
+            skey,
+            host_connects::slack_call_working(
+              w,
+              cur.data,
+              cur.local,
+              cur.workspace,
+              home_str,
+              cur.ch,
+              cur.tts,
+              mts,
+              status_text,
+              stands_get(cur.stands, skey),
+            ),
+          )
+          // Re-check generation after the HTTP call: never clear a standsAt produced while we were in flight.
+          let (after_gen, _) = slack_thread_serial_gens(key)
+          if status_text != "" && cur.gen == after_gen && stands_get(cur.stands, slack_stands_key(cur.local, cur.ch, cur.tts)) != "" {
+            let _ = slack_call_stands_at(w, cur.data, cur.local, cur.workspace, home_str, cur.stands, cur.ch, cur.tts, base_codec::json_null())
+          }
+        }
+      }
+      StandsAt(kind, words) => {
+        if latest_working_start_gen <= cur.gen {
+          let st_arg = if kind == "" {
+            base_codec::json_null()
+          } else {
+            base_codec::json_obj([
+              ("kind", base_codec::json_str(kind)),
+              ("words", if words != "" { base_codec::json_str(words) } else { base_codec::json_null() }),
+            ])
+          }
+          let _ = slack_call_stands_at(w, cur.data, cur.local, cur.workspace, home_str, cur.stands, cur.ch, cur.tts, st_arg)
+        }
+      }
+      StoppedNotice(marked) => {
+        let _ = host_connects::slack_post_message(w, cur.data, cur.local, cur.workspace, home_str, cur.ch, cur.tts, marked)
+        slack_heard_other(cur.stands, cur.local, cur.ch, cur.tts)
+      }
+    }
+    match slack_thread_serial_pop_next(key) {
+      Some(next) => cur = next
+      None => break
+    }
+  }
+}
+
+fn slack_local_thread_for_session(
+  w : World,
+  data : String,
+  db : sql_db::Db,
+  key : String,
+  thread_id_opt : Option[Int64],
+) -> Option[(String, String, String, String)] {
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let row_res = match thread_id_opt {
+    Some(tid) if tid > 0L => db.first(
+      "SELECT t.channel, t.thread_ts, m.connect, COALESCE(s.ws, ?3) AS eff_ws FROM thread_sessions m JOIN threads t ON t.id=m.thread JOIN sessions s ON s.key=m.session WHERE m.session=?1 AND t.id=?2 AND m.left_at IS NULL AND t.surface LIKE 'slack:%' LIMIT 1",
+      [base_codec::json_str(key), sql_db::int64_to_json(tid), base_codec::json_str(home_ws)],
+    )
+    _ => db.first(
+      "SELECT t.channel, t.thread_ts, m.connect, COALESCE(s.ws, ?2) AS eff_ws FROM thread_sessions m JOIN threads t ON t.id=m.thread JOIN sessions s ON s.key=m.session WHERE m.session=?1 AND m.left_at IS NULL AND t.surface LIKE 'slack:%' ORDER BY m.joined_at DESC LIMIT 1",
+      [base_codec::json_str(key), base_codec::json_str(home_ws)],
+    )
+  }
+  match row_res {
+    Ok(Some(r)) => {
+      let ch = text_column(r, "channel")
+      let tts = text_column(r, "thread_ts")
+      let cid = text_column(r, "connect")
+      let eff_ws = text_column(r, "eff_ws")
+      if ch != "" && tts != "" && cid != "" && remote_connect_of(data, cid).is_none() {
+        Some((cid, eff_ws, ch, tts))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+/// Schedules serialized off-actor Slack `standsAt` (`chat.update`) when a turn finishes `all_done` or `need_human`.
+fn slack_stands_at_on_finish(
+  w : World,
+  data : String,
+  db : sql_db::Db,
+  key : String,
+  about_tid : Option[Int64],
+  decl : String,
+  need : String,
+  slack_live : Option[(String, String, String, String, SlackLiveAction) -> Unit],
+) -> Unit {
+  let kind = match decl {
+    "final" | "all_done" => "done"
+    "block" | "need_human" | "need_help" => "need"
+    _ => return
+  }
+  let live_fn = match slack_live { Some(f) => f; None => return }
+  match slack_local_thread_for_session(w, data, db, key, about_tid) {
+    Some((cid, eff_ws, ch, tts)) => live_fn(cid, eff_ws, ch, tts, SlackLiveAction::StandsAt(kind, need))
+    None => ()
+  }
+}
+
+/// Posts the marked stop-confirmation notice (`station.notice.stopped` + `\u{2063}`) to a local Slack thread off-actor.
+fn slack_post_stopped_notice_on_abort(
+  w : World,
+  data : String,
+  db : sql_db::Db,
+  key : String,
+  thread_id : Int64,
+  slack_live : Option[(String, String, String, String, SlackLiveAction) -> Unit],
+) -> Unit {
+  let live_fn = match slack_live { Some(f) => f; None => return }
+  let tid_opt = if thread_id > 0L { Some(thread_id) } else { None }
+  match slack_local_thread_for_session(w, data, db, key, tid_opt) {
+    Some((cid, eff_ws, ch, tts)) => {
+      let marked = station_ops::tr(host_upkeep::config_lang(w, data).lang, "station.notice.stopped") + "\u{2063}"
+      live_fn(cid, eff_ws, ch, tts, SlackLiveAction::StoppedNotice(marked))
+    }
+    None => ()
+  }
+}

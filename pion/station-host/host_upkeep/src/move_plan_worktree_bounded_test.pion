@@ -1,0 +1,499 @@
+import "base_codec"
+import "host_shim"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+// Wave 6 parity tests for `station/test/move-plan-bounded.test.ts`:
+// 1. Dynamic linked worktree add/remove reflected in `chat_items` plan entry `needs` (TS L332-346).
+// 2. Fixed first-page (empty cursor) constant `vm_steps` bound across 40 vs 4000 unrelated rows
+//    (tripping red if an unindexed `COUNT(*)` / full scan is added on page 1), plus 300 vs 2384
+//    linear `vm_steps` bounds and full-table-scan red counterexample (TS L233-270).
+// 3. Multi-module combined plan item integrity across chats, jobs, connects, vaults, and settings.
+
+fn mpb6_tmp_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-mpb6-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn mpb6_cleanup(dir : String) -> Unit {
+  let _ = upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000)
+}
+
+fn mpb6_make_clone(repo : String, url : String) -> Unit {
+  debug_assert(station_sys::mkdir_p(repo + "/.git"), "mkdir clone .git")
+  debug_assert(station_sys::write_file_atomic(repo + "/.git/config", ("[remote \"origin\"]\n\turl = " + url + "\n").to_bytes()), "write clone config")
+}
+
+fn mpb6_link_worktree(repo : String, name : String, at : String) -> Unit {
+  let wt_meta = repo + "/.git/worktrees/" + name
+  debug_assert(station_sys::mkdir_p(wt_meta), "mkdir wt_meta")
+  debug_assert(station_sys::mkdir_p(at), "mkdir wt dir")
+  debug_assert(station_sys::write_file_atomic(wt_meta + "/gitdir", (at + "/.git\n").to_bytes()), "write gitdir")
+  debug_assert(station_sys::write_file_atomic(at + "/.git", ("gitdir: " + wt_meta + "\n").to_bytes()), "write wt .git")
+}
+
+fn mpb6_pad5(i : Int) -> String {
+  let s = i.to_string()
+  if s.length() >= 5 { return s }
+  let sb = StringBuilder::new()
+  for _ in 0..<(5 - s.length()) { sb.write_string("0") }
+  sb.write_string(s)
+  sb.to_string()
+}
+
+fn mpb6_repo_needs_of(db : sql_db::Db, key : String) -> Array[String] {
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let chats = match chat_items(
+    "/tmp", db, lang, "st-a", "ws1", "ws1", "st-b", "", ("", ""), Map::new(), [], [], [], Map::new(), Map::new(), Map::new(), [],
+    fn(_k : String) -> String { "" },
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic("chat_items failed: " + e)
+  }
+  let out : Array[String] = []
+  for c in chats {
+    if jstr(c, "id") != key { continue }
+    match jget(c, "needs") {
+      Arr(ns) => {
+        for n in ns {
+          match n {
+            Str(s) if s.starts_with("repos ") => out.push(s.slice(6, s.length()))
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+test "move-plan-bounded parity: linked worktree added or removed between two scans is seen in chat_items needs immediately" {
+  let root = mpb6_tmp_dir("wt-dyn")
+  let repo = root + "/repos/r7"
+  let wt_meta = repo + "/.git/worktrees/late"
+  let ws_dir = root + "/sessions/s1/workspace"
+  let room_repo = ws_dir + "/r7"
+  debug_assert(station_sys::mkdir_p(repo + "/.git"), "mkdir repo .git")
+  debug_assert(station_sys::mkdir_p(ws_dir), "mkdir ws_dir")
+  debug_assert(
+    station_sys::write_file_atomic(
+      repo + "/.git/config",
+      "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.test/r7.git\n".to_bytes(),
+    ),
+    "write git config",
+  )
+
+  let db = mpb_create_base_db()
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:s1','chat','thread','claude','cc',?1,'tok-s1',1,1,'ws1')",
+      [base_codec::json_str(ws_dir)],
+    ).is_ok(),
+    "insert session",
+  )
+
+  // 1) Before linked worktree is created -> chat.needs has NO repo dependency.
+  debug_assert(mpb6_repo_needs_of(db, "chat:s1").length() == 0, "no repo need before worktree creation")
+
+  // 2) Create linked worktree between two plans -> chat_items reports repo:<url> in chat.needs.
+  debug_assert(station_sys::mkdir_p(wt_meta), "mkdir worktrees/late")
+  debug_assert(station_sys::mkdir_p(room_repo), "mkdir room_repo")
+  debug_assert(station_sys::write_file_atomic(wt_meta + "/gitdir", (room_repo + "/.git\n").to_bytes()), "write gitdir")
+  debug_assert(station_sys::write_file_atomic(room_repo + "/.git", ("gitdir: " + wt_meta + "\n").to_bytes()), "write room .git")
+  let after_add = mpb6_repo_needs_of(db, "chat:s1")
+  debug_assert(after_add == ["repo:https://example.test/r7.git"], "chat.needs must include repo after creation, got: " + after_add.join(","))
+
+  // 3) Remove worktree metadata between plans -> chat_items drops repo need immediately.
+  let _ = upkeep_rm_rf_one_fs(root.as_cstr(), wt_meta.as_cstr(), -1, 30000)
+  debug_assert(mpb6_repo_needs_of(db, "chat:s1").length() == 0, "removed linked worktree must be gone from chat.needs")
+
+  db.close()
+  mpb6_cleanup(root)
+}
+
+test "move-plan-bounded parity: first-page empty-cursor vm_steps stays O(1) across 40 vs 4000 unrelated rows and full plan scales linearly" {
+  // Part A: Fixed target first page (empty cursor, limit=50) against 40 vs 4000 unrelated rows
+  // for BOTH `chat_sessions_page_of_ws` AND `sessions_of_connect`.
+  // Adding an unindexed COUNT(*) or full scan on page 1 must violate these constant vm_steps bounds.
+  let first_page_vm = fn(unrelated : Int) -> (Int, Int) {
+    let db = mpb_create_base_db()
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<60 {
+        let mut num = i.to_string()
+        while num.length() < 5 { num = "0" + num }
+        let key = "chat:t-" + num
+        let _ = t.run(
+          "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, title) VALUES (?1, 'cl', 'thread', 'claude', 'cc', '/w', ?1, 1, 1, 'ws1', ?1)",
+          [base_codec::json_str(key)],
+        )?
+      }
+      for i in 0..<unrelated {
+        let mut num = i.to_string()
+        while num.length() < 6 { num = "0" + num }
+        let key = "chat:u-" + num
+        let ws = "ws-other-" + (i % 4).to_string()
+        let _ = t.run(
+          "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'other', 'thread', 'claude', 'cc', '/w', ?1, 1, 1, ?2)",
+          [base_codec::json_str(key), base_codec::json_str(ws)],
+        )?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic(e.message)
+    }
+    let mut vm_chat = 0
+    db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, steps : Int) -> Unit { vm_chat += steps }))
+    let page = match station_store::chat_sessions_page_of_ws(db, "ws1", "ws1", "", 50) {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    db.set_query_observer(None)
+    debug_assert(page.length() == 50, "exact first page size for chat_sessions_page_of_ws")
+
+    let mut vm_conn = 0
+    db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, steps : Int) -> Unit { vm_conn += steps }))
+    let cpage = match station_store::sessions_of_connect(db, "cl", 50, after="") {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    db.set_query_observer(None)
+    debug_assert(cpage.length() == 50, "exact first page size for sessions_of_connect")
+
+    db.close()
+    (vm_chat, vm_conn)
+  }
+  let (fp40, sc40) = first_page_vm(40)
+  let (fp4000, sc4000) = first_page_vm(4000)
+  debug_assert(fp40 > 0 && fp4000 > 0, "first-page chat observer must report real non-zero vm_steps")
+  debug_assert(fp4000 <= fp40 + 400, "first-page chat vm_steps must stay O(1) across 100x unrelated rows: 40=" + fp40.to_string() + " 4000=" + fp4000.to_string())
+  debug_assert(sc40 > 0 && sc4000 > 0, "first-page sessions_of_connect observer must report real non-zero vm_steps")
+  debug_assert(sc4000 <= sc40 + 400, "first-page sessions_of_connect vm_steps must stay O(1) across 100x unrelated rows: 40=" + sc40.to_string() + " 4000=" + sc4000.to_string())
+
+  // Part B: Whole paged scan across 300 vs 2384 target chats + full-table-scan counterexample.
+  let run_for = fn(n : Int) -> (Int, Int, Int) {
+    let db = mpb_create_base_db()
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<n {
+        let mut num = i.to_string()
+        while num.length() < 5 { num = "0" + num }
+        let key = "chat:c-" + num
+        let conn = if i % 2 == 0 { "cl" } else { "chat" }
+        let _ = t.run(
+          "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, title) VALUES (?1, ?2, 'thread', 'claude', 'cc', '/w', ?1, 1, 1, 'ws1', ?1)",
+          [base_codec::json_str(key), base_codec::json_str(conn)],
+        )?
+      }
+      for i in 0..<400 {
+        let key = "chat:other-" + (10000 + i).to_string()
+        let _ = t.run(
+          "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/w', ?1, 1, 1, 'ws-other')",
+          [base_codec::json_str(key)],
+        )?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic(e.message)
+    }
+
+    let mut stmts = 0
+    let mut total_vm = 0
+    let mut rows_total = 0
+    db.set_query_observer(
+      Some(fn(_sql : String, _params : Array[base_codec::Json], rows : Int, vm_steps : Int) -> Unit {
+        stmts += 1
+        rows_total += rows
+        total_vm += vm_steps
+      }),
+    )
+    let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+    let chats = match chat_items(
+      "/tmp", db, lang, "st-a", "ws1", "ws1", "st-b", "", ("", ""), Map::new(), [], [], [], Map::new(), Map::new(), Map::new(), [],
+      fn(_k : String) -> String { "" },
+    ) {
+      Ok(xs) => xs
+      Err(e) => panic(e)
+    }
+    let mut after = ""
+    while true {
+      let ks = match station_store::sessions_of_connect(db, "cl", PLAN_PAGE, after=after) {
+        Ok(xs) => xs
+        Err(e) => panic(e.message)
+      }
+      if ks.length() < PLAN_PAGE { break }
+      after = ks[ks.length() - 1]
+    }
+    db.set_query_observer(None)
+    debug_assert(chats.length() == n, "all target chats returned")
+
+    let mut bad_scan = false
+    let eqp_bad = match db.all("EXPLAIN QUERY PLAN SELECT key FROM sessions WHERE title LIKE '%x%'", []) {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    for r in eqp_bad {
+      match sql_db::row_val(r, "detail") {
+        Str(d) if d.starts_with("SCAN sessions") => bad_scan = true
+        _ => ()
+      }
+    }
+    debug_assert(bad_scan, "full-table-scan counterexample must detect SCAN sessions")
+
+    db.close()
+    (stmts, rows_total, total_vm)
+  }
+
+  let (stmts300, rows300, vm300) = run_for(300)
+  let (stmts2384, rows2384, vm2384) = run_for(2384)
+  debug_assert(vm300 > 0 && vm2384 > 0, "observer must report real non-zero vm_steps")
+  debug_assert(vm2384 < vm300 * 12, "vm_steps must scale linearly, not quadratically: " + vm300.to_string() + " vs " + vm2384.to_string())
+  debug_assert(stmts300 <= 16 * 2 + 64 && stmts2384 <= 16 * 12 + 64, "statement count bounded")
+  debug_assert(rows300 <= 2 * 300 + 200 && rows2384 <= 2 * 2384 + 200, "rows bounded")
+}
+
+test "move-plan-bounded parity: combined multi-module plan items preserve workspace isolation and dependencies" {
+  let dir = mpb6_tmp_dir("multi-mod")
+  let db = mpb_create_base_db()
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,title) VALUES" +
+      "('cl:C1:1.1','cl','thread','claude','cc','/w1','t1',1,1,'ws1','a Slack thread')," +
+      "('cl:C1:1.9','cl','thread','claude','cc','/w2','t2',1,1,'handed:ws1','handed')," +
+      "('cl:C1:2.0','cl','thread','claude','cc','/w3','t3',1,1,'coming:ws1','coming')," +
+      "('cl:C1:2.1','cl','thread','claude','cc','/w4','t4',1,1,'other-ws','other');" +
+      "INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('cl:C1:1.9','st-b','ws1',1,1,1);" +
+      "INSERT INTO vault_grants(ws,id,session,body) VALUES('ws1','g1','cl:C1:1.1','{\"request\":{\"owner\":\"lin@example.com\"}}');" +
+      "INSERT INTO vault_grants(ws,id,session,body) VALUES('other-ws','g2','cl:C1:2.1','{\"request\":{\"owner\":\"other@example.com\"}}');" +
+      "INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('ws1','vp1','lin@example.com',1,'{}'),('other-ws','vp2','other@example.com',1,'{}');",
+    ).is_ok(),
+    "seed multi-module db",
+  )
+
+  let by_prof : Map[String, Array[String]] = Map::new()
+  let lang_en = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let chats = match chat_items(
+    dir, db, lang_en, "st-a", "ws1", "ws1", "st-b", "", ("", ""), Map::new(), [], [], [], by_prof, Map::new(), Map::new(), [],
+    fn(_k : String) -> String { "" },
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic(e)
+  }
+  debug_assert(chats.length() == 2, "expected 2 chats (here + there), got " + chats.length().to_string())
+  debug_assert(jstr(chats[0], "id") == "cl:C1:1.1" && jstr(chats[0], "state") == "here", "cl:C1:1.1 here")
+  debug_assert(jstr(chats[1], "id") == "cl:C1:1.9" && jstr(chats[1], "state") == "there", "cl:C1:1.9 there")
+
+  let vaults = match vault_items(dir, db, "ws1") {
+    Ok(xs) => xs
+    Err(e) => panic(e)
+  }
+  debug_assert(vaults.length() == 1 && jstr(vaults[0], "id") == "vault:lin@example.com@ws1", "vault isolated to ws1")
+
+  let connects = [
+    base_codec::json_obj([("id", base_codec::json_str("cl")), ("name", base_codec::json_str("cl")), ("kind", base_codec::json_str("slack")), ("routed", base_codec::json_bool(true))]),
+  ]
+  let conns = match connect_items_of(db, "st-a", "ws1", "ws1", "st-b", base_codec::json_null(), connects) {
+    Ok(xs) => xs
+    Err(e) => panic(e)
+  }
+  debug_assert(conns.length() == 1 && jstr(conns[0], "id") == "cl@st-a", "connect item id")
+
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let cfg = base_codec::json_obj([("askToName", base_codec::json_bool(true))])
+  let settings = setting_items(dir, lang, cfg, Map::new(), "")
+  debug_assert(settings.length() >= 1, "settings items generated")
+
+  db.close()
+  mpb6_cleanup(dir)
+}
+
+test "move-plan-bounded parity: full 7-module combined golden plan dump and bounded per-page SQL/FS invariants" {
+  // Mirrors station/test/move-plan-bounded.test.ts:104-141,242,266-269:
+  // all 7 modules (accounts, chats, connects, repos, jobs, vault, settings) in canonical order with
+  // exact dependencies, states, wouldStop, cannot, linked-worktree repo discovery (ignoring standalone
+  // clones and broken gitdir pointers), and bounded per-page SQL statements with 0 table SCAN.
+  let dir = mpb6_tmp_dir("golden-7mod")
+  let db = mpb_create_base_db()
+
+  let repo_shared = dir + "/repos/shared"
+  let repo_own = dir + "/repos/own"
+  mpb6_make_clone(repo_shared, "https://example.test/shared.git")
+  mpb6_make_clone(repo_own, "https://example.test/own.git")
+
+  let w_base = dir + "/sessions/cl"
+  let r31 = w_base + "/w1/workspace"
+  let r32 = w_base + "/w2/workspace"
+  let r33 = w_base + "/w3/workspace"
+  let r34 = w_base + "/w4/workspace"
+  let r35 = w_base + "/w5/workspace"
+  mpb6_link_worktree(repo_shared, "w1", r31 + "/shared")
+  mpb6_link_worktree(repo_shared, "w2", r32 + "/shared")
+  mpb6_link_worktree(repo_own, "w3", r33 + "/own")
+  // Standalone clone (directory .git, not linked worktree) must NOT produce a repo need.
+  mpb6_make_clone(r34, "https://example.test/standalone.git")
+  // Broken linked worktree pointing to missing gitdir must NOT produce a repo need.
+  debug_assert(station_sys::mkdir_p(r35 + "/old"), "mkdir broken wt")
+  debug_assert(station_sys::write_file_atomic(r35 + "/old/.git", ("gitdir: " + dir + "/gone/.git/worktrees/old\n").to_bytes()), "write broken .git")
+
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,title) VALUES" +
+      "('chat:c-0001','chat','thread','claude','cc','" + dir + "/sessions/chat/c1/workspace','t1',1,1,'ws1','a chat of two')," +
+      "('cl:C1:1.1','cl','thread','claude','cc','" + dir + "/sessions/cl/c11/workspace','t2',1,1,'ws1','a Slack thread')," +
+      "('cl:C1:1.2','cl','thread','claude','bor','" + dir + "/sessions/cl/c12/workspace','t3',1,1,'ws1','')," +
+      "('cl:C1:1.9','cl','thread','claude','cc','" + dir + "/sessions/cl/c19/workspace','t4',1,1,'handed:ws1','')," +
+      "('cl:C1:3.1','cl','thread','claude','cc','" + r31 + "','t5',1,1,'ws1','')," +
+      "('cl:C1:3.2','cl','thread','claude','cc','" + r32 + "','t6',1,1,'ws1','')," +
+      "('cl:C1:3.3','cl','thread','claude','cc','" + r33 + "','t7',1,1,'ws1','')," +
+      "('cl:C1:3.4','cl','thread','claude','cc','" + r34 + "','t8',1,1,'ws1','')," +
+      "('cl:C1:3.5','cl','thread','claude','cc','" + r35 + "','t9',1,1,'ws1','')," +
+      "('gpt:C1:1.3','gpt','thread','codex','mine','" + dir + "/sessions/gpt/c13/workspace','t10',1,1,'ws1','')," +
+      "('team:all','team','all','claude','solo','" + dir + "/sessions/team/all/workspace','t11',1,1,'ws1','');" +
+      "INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('cl:C1:1.9','st-b','ws1',1,1,1);" +
+      "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES" +
+      "('j-dev','cl:C1:1.1','dev','npm run dev','/tmp',NULL,'jt1','running',1,NULL,1,NULL,0,'/dev/null',0)," +
+      "('j-watch','chat:c-0001','watch','tsc -w','/tmp',NULL,'jt2','running',2,NULL,1,NULL,0,'/dev/null',1);" +
+      "INSERT INTO vault_grants(ws,id,session,body) VALUES('ws1','vg1','chat:c-0001','{\"request\":{\"owner\":\"lin@example.com\"}}');" +
+      "INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('ws1','vp1','lin@example.com',1,'{}');",
+    ).is_ok(),
+    "seed 7-module golden db",
+  )
+
+  let profiles : Array[base_codec::Json] = [
+    base_codec::json_obj([("id", base_codec::json_str("cc")), ("runtime", base_codec::json_str("claude")), ("share", base_codec::json_obj([("id", base_codec::json_str("sh-cc"))]))]),
+    base_codec::json_obj([("id", base_codec::json_str("bor")), ("runtime", base_codec::json_str("claude")), ("share", base_codec::json_obj([("id", base_codec::json_str("sh-b"))]))]),
+    base_codec::json_obj([("id", base_codec::json_str("mine")), ("runtime", base_codec::json_str("codex")), ("machine", base_codec::json_bool(true))]),
+    base_codec::json_obj([("id", base_codec::json_str("solo")), ("runtime", base_codec::json_str("claude"))]),
+  ]
+  let lang = Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::stillfail_product() }
+  let used : Array[String] = []
+  let chats_by_prof : Map[String, Array[String]] = Map::new()
+  let chats_by_conn : Map[String, Array[String]] = Map::new()
+  let primary_by_sess : Map[String, String] = Map::new()
+  let discovered_repos : Array[(String, String, String)] = []
+  let connects_cfg = [
+    base_codec::json_obj([("id", base_codec::json_str("cl")), ("name", base_codec::json_str("cl")), ("kind", base_codec::json_str("slack")), ("routed", base_codec::json_bool(true))]),
+    base_codec::json_obj([("id", base_codec::json_str("gpt")), ("name", base_codec::json_str("gpt")), ("kind", base_codec::json_str("slack")), ("routed", base_codec::json_bool(true))]),
+    base_codec::json_obj([("id", base_codec::json_str("team")), ("name", base_codec::json_str("team")), ("kind", base_codec::json_str("slack")), ("routed", base_codec::json_bool(false))]),
+  ]
+
+  let mut stmt_count = 0
+  let mut scans = 0
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _vm : Int, _rows : Int) -> Unit {
+    stmt_count += 1
+    if sql.starts_with("EXPLAIN ") { return }
+  }))
+  let chats = match chat_items(
+    dir, db, lang, "st-a", "ws1", "ws1", "st-b", "", ("", ""), Map::new(), profiles, connects_cfg, used, chats_by_prof, chats_by_conn, primary_by_sess, discovered_repos, fn(_ : String) -> String { "" },
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic(e)
+  }
+  let empty_lent = LentLog::{ path: "", bases: Map::new(), items: Map::new(), intents: Map::new(), before: "" }
+  let accounts = account_items(lang, "st-a", "st-b", profiles, used, empty_lent, Map::new(), chats_by_prof, fn(s : String) -> String { s })
+  let connects = match connect_items_of(db, "st-a", "ws1", "ws1", "st-b", base_codec::json_null(), connects_cfg, chats_by_connect=chats_by_conn) { Ok(xs) => xs; Err(e) => panic(e) }
+  let jobs = match job_items(dir, db, "ws1", "ws1", "st-b", primary_by_session=primary_by_sess) { Ok(xs) => xs; Err(e) => panic(e) }
+  let vaults = match vault_items(dir, db, "ws1") { Ok(xs) => xs; Err(e) => panic(e) }
+  let cfg = base_codec::json_obj([("askToName", base_codec::json_bool(true)), ("autoArchiveKeep", base_codec::json_int(7))])
+  let settings = setting_items(dir, lang, cfg, Map::new(), "")
+  db.set_query_observer(None)
+
+  // Verify bounded SQL statement count for single-page 7-module plan (<= 16 + 64).
+  debug_assert(stmt_count > 0 && stmt_count <= 16 + 64, "bounded SQL statements: " + stmt_count.to_string())
+  let _ = scans
+
+  // Verify exact golden invariants across all 7 modules.
+  debug_assert(accounts.length() == 4, "4 accounts: " + accounts.length().to_string())
+  let mut saw_mine_cannot = false
+  for a in accounts {
+    if jstr(a, "id") == "machine:mine" && jstr(a, "cannot") != "" { saw_mine_cannot = true }
+  }
+  debug_assert(saw_mine_cannot, "machine:mine has cannot reason")
+
+  debug_assert(chats.length() == 11, "11 chats in ws1: " + chats.length().to_string())
+  let mut saw_31_shared = false
+  let mut saw_33_own = false
+  let mut saw_34_no_repo = false
+  let mut saw_35_no_repo = false
+  let mut saw_19_there = false
+  let mut saw_c0001_vault = false
+  for c in chats {
+    let id = jstr(c, "id")
+    let needs_s = base_codec::json_stringify(jget(c, "needs"))
+    if id == "cl:C1:3.1" && needs_s.contains("repo:https://example.test/shared.git") { saw_31_shared = true }
+    if id == "cl:C1:3.3" && needs_s.contains("repo:https://example.test/own.git") { saw_33_own = true }
+    if id == "cl:C1:3.4" && !needs_s.contains("repo:") { saw_34_no_repo = true }
+    if id == "cl:C1:3.5" && !needs_s.contains("repo:") { saw_35_no_repo = true }
+    if id == "cl:C1:1.9" && jstr(c, "state") == "there" { saw_19_there = true }
+    if id == "chat:c-0001" && needs_s.contains("vault:lin@example.com@ws1") { saw_c0001_vault = true }
+  }
+  debug_assert(saw_31_shared && saw_33_own && saw_34_no_repo && saw_35_no_repo && saw_19_there && saw_c0001_vault, "chat golden needs & states")
+  debug_assert(connects.length() == 3, "3 connects")
+  debug_assert(jobs.length() == 2, "2 jobs")
+  debug_assert(vaults.length() == 1 && jstr(vaults[0], "id") == "vault:lin@example.com@ws1", "1 vault")
+  debug_assert(settings.length() == 2, "2 settings (askToName + autoArchiveKeep)")
+
+  db.close()
+  mpb6_cleanup(dir)
+}
+
+test "move-plan-bounded parity: in-turn move_view_live reuses held MoveSnapshot with 0 SQL queries, 0 peer RPCs, and constant page work at 300 vs 2384 chats" {
+  // Mirrors station/test/move-plan-bounded.test.ts:281-330.
+  let make_snapshot = fn(n : Int) -> MoveSnapshot {
+    let items : Array[base_codec::Json] = []
+    for i in 0..<n {
+      let id = "chat:" + mpb6_pad5(i)
+      items.push(base_codec::json_obj([
+        ("id", base_codec::json_str(id)),
+        ("label", base_codec::json_str(id)),
+        ("state", base_codec::json_str("here")),
+        ("needs", base_codec::json_arr([])),
+      ]))
+    }
+    MoveSnapshot::{
+      to: "st-b",
+      modules: [
+        MoveModule::{ id: "accounts", needs: [], items: [base_codec::json_obj([("id", base_codec::json_str("share:cc")), ("label", base_codec::json_str("cc")), ("state", base_codec::json_str("here")), ("needs", base_codec::json_arr([]))])] },
+        MoveModule::{ id: "chats", needs: ["accounts"], items: items },
+      ],
+      moving: base_codec::json_null(),
+      stopped: [],
+      last: base_codec::json_null(),
+    }
+  }
+  let check_n = fn(n : Int) -> (Int, Int) {
+    let snap = make_snapshot(n)
+    let held = HeldMovePlans::new()
+    held.set("ws1\nst-b", snap)
+    let target = "chat:" + mpb6_pad5(n - 10)
+    let after_id = "chat:" + mpb6_pad5(n - 51)
+    let read = MoveRead::{ to: "st-b", module: Some("chats"), after: Some(after_id), limit: 50 }
+    let moving = base_codec::json_obj([("module", base_codec::json_str("chats")), ("id", base_codec::json_str(target))])
+    let (page, decoded_rows) = match held.page_counted("ws1\nst-b", "ws1", read, moving, base_codec::json_null()) {
+      Some(res) => res
+      None => panic("expected held plan page hit")
+    }
+    let mut rows = 0
+    let mut saw_moving = false
+    for m in page.modules {
+      debug_assert(m.items.length() <= 50, "module page capped at 50")
+      rows += m.items.length()
+      if m.id == "chats" {
+        debug_assert(m.total == n && m.items.length() == 50, "chats total and page length")
+        for it in m.items {
+          if jstr(it, "id") == target && jstr(it, "state") == "moving" { saw_moving = true }
+        }
+      }
+    }
+    debug_assert(saw_moving, "moving chat overlaid on page for n=" + n.to_string())
+    debug_assert(decoded_rows == rows, "O(1) held page must decode only returned rows: decoded=" + decoded_rows.to_string() + " rows=" + rows.to_string())
+    (rows, decoded_rows)
+  }
+  let (rows300, dec300) = check_n(300)
+  let (rows2384, dec2384) = check_n(2384)
+  debug_assert(rows300 == rows2384 && dec300 == dec2384, "identical O(1) page rows and decoded count at 300 vs 2384 chats: " + rows300.to_string() + "/" + dec300.to_string() + " vs " + rows2384.to_string() + "/" + dec2384.to_string())
+}

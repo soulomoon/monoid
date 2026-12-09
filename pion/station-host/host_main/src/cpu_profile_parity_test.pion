@@ -1,0 +1,262 @@
+// Parity tests for station-side `cpu-profile.request` handling (`station/test/cpu-profile.test.ts` L148-205, L330-355):
+// request/id parsing & seconds clamping (including non-finite NaN/+Inf/-Inf), single-flight concurrency guard,
+// 0600 latest-only retention, station-stopping abort, and real production cpu_profile_request dispatch.
+
+import "base_codec"
+import "host_runtime"
+import "net"
+import "sql_db"
+import "station_cli"
+import "station_common"
+import "station_sys"
+
+fn cp_test_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/sf-cpu-prof-" + tag + "-" + station_sys::random_hex(6).unwrap_or("0")
+  let _ = station_sys::mkdir_p(dir)
+  dir
+}
+
+fn cp_read_json(path : String) -> base_codec::Json {
+  let raw = match station_sys::read_file_strict(path) {
+    Ok(b) => b.to_string()
+    Err(_) => panic("missing answer " + path)
+  }
+  match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid json in " + path + ": " + e)
+  }
+}
+
+fn cp_profiles(dir : String) -> Array[String] {
+  let out : Array[String] = []
+  match station_sys::read_dir(dir) {
+    Some(xs) => {
+      for name in xs {
+        if name.starts_with("cpu-") && name.ends_with(".cpuprofile") { out.push(name) }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+test "parity(cpu-profile): parse_cpu_profile_request validates id, rejects non-finite numbers, and clamps out-of-range seconds" {
+  debug_assert(parse_cpu_profile_request("") == (30, None), "empty defaults to 30")
+  debug_assert(parse_cpu_profile_request("not-json") == (30, None), "invalid json defaults to 30")
+  debug_assert(parse_cpu_profile_request("9999") == (300, None), "bare number clamped high to 300")
+  debug_assert(parse_cpu_profile_request("0") == (1, None), "bare number clamped low to 1")
+  debug_assert(parse_cpu_profile_request("{\"seconds\":9999,\"id\":\"clamp_1.ok-2\"}") == (300, Some("clamp_1.ok-2")), "object seconds clamped and valid id kept")
+  debug_assert(parse_cpu_profile_request("{\"seconds\":-5,\"id\":\"../bad\"}") == (1, None), "invalid traversal id rejected")
+  debug_assert(parse_cpu_profile_request("{\"seconds\":15,\"id\":\"has space\"}") == (15, None), "space in id rejected")
+
+  // Non-finite IEEE-754 values (NaN, +Inf, -Inf) must fall back to default 30s, never UB or clamp to 300.
+  debug_assert(clamp_cpu_profile_seconds(0.0 / 0.0) == 30, "NaN defaults to 30")
+  debug_assert(clamp_cpu_profile_seconds(1.0 / 0.0) == 30, "+Inf defaults to 30")
+  debug_assert(clamp_cpu_profile_seconds(-1.0 / 0.0) == 30, "-Inf defaults to 30")
+  debug_assert(parse_cpu_profile_request("{\"seconds\":1e400,\"id\":\"inf\"}") == (30, Some("inf")), "JSON 1e400 (+Inf) defaults to 30")
+  debug_assert(parse_cpu_profile_request("{\"seconds\":-1e400,\"id\":\"ninf\"}") == (30, Some("ninf")), "JSON -1e400 (-Inf) defaults to 30")
+
+  // End-to-end clamping via coordinator.
+  let dir = cp_test_dir("clamp")
+  let coord = CpuProfileCoordinator::new()
+  let mut seen_seconds = 0
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":42,\"seconds\":9999,\"id\":\"clamp\"}".to_bytes())
+  let claimed = coord.claim_and_answer_with(dir, 42, fn() -> Int64 { 1_796_200_000_000L }, fn(secs : Int) -> Result[CpuProfileCapture, String] {
+    seen_seconds = secs
+    Ok(CpuProfileCapture::{ body: "{\"nodes\":[],\"samples\":[1,1]}", samples: 2, ms: 5L })
+  })
+  debug_assert(claimed, "request claimed")
+  debug_assert(seen_seconds == 300, "capture received clamped 300s")
+  let ans = cp_read_json(dir + "/cpu-profile.answer.clamp")
+  debug_assert(station_common::json_int_field(ans, "seconds") == Some(300), "answer reports clamped 300s")
+  debug_assert(station_common::json_int_field(ans, "samples") == Some(2), "answer reports samples")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.clamp")
+  for f in cp_profiles(dir) { let _ = station_sys::unlink(dir + "/" + f) }
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(cpu-profile): single-flight concurrency guard refuses second request, enforces 0600 latest-only retention, and aborts on stop" {
+  let dir = cp_test_dir("conc")
+  let coord = CpuProfileCoordinator::new()
+  let mut captures = 0
+  let mut clock_ms = 1_796_200_000_000L
+
+  // Seed an older profile to verify latest-only retention deletes it.
+  let _ = station_sys::write_file_atomic(dir + "/cpu-1000.cpuprofile", "{}".to_bytes())
+
+  // First request runs capture; inside capture, a second request arrives and must be refused immediately.
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":7,\"seconds\":60,\"id\":\"first\"}".to_bytes())
+  let ok1 = coord.claim_and_answer_with(dir, 7, fn() -> Int64 { clock_ms }, fn(secs : Int) -> Result[CpuProfileCapture, String] {
+    captures += 1
+    debug_assert(secs == 60, "first capture got 60s")
+    let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":7,\"seconds\":30,\"id\":\"second\"}".to_bytes())
+    let ok2 = coord.claim_and_answer_with(dir, 7, fn() -> Int64 { clock_ms }, fn(_ : Int) -> Result[CpuProfileCapture, String] {
+      captures += 1
+      Ok(CpuProfileCapture::{ body: "{}", samples: 0, ms: 0L })
+    })
+    debug_assert(ok2, "second request claimed and answered")
+    Ok(CpuProfileCapture::{ body: "{\"nodes\":[{\"id\":1}],\"samples\":[1,1]}", samples: 2, ms: 12L })
+  })
+  debug_assert(ok1, "first request claimed and answered")
+  debug_assert(captures == 1, "refused concurrent request must not start a second capture")
+
+  let ans2 = cp_read_json(dir + "/cpu-profile.answer.second")
+  debug_assert(station_common::json_str_field(ans2, "error") == Some(CPU_PROFILE_ALREADY_RUNNING), "second request refused with already running")
+
+  let ans1 = cp_read_json(dir + "/cpu-profile.answer.first")
+  let first_path = match station_common::json_str_field(ans1, "path") { Some(p) => p; None => panic("first answer missing path") }
+  debug_assert(station_common::json_int_field(ans1, "seconds") == Some(60), "first answer seconds == 60")
+  debug_assert(station_common::json_int_field(ans1, "samples") == Some(2), "first answer samples == 2")
+  if station_sys::os_name() != "win32" {
+    match station_sys::lstat_raw(first_path) {
+      Some(st_raw) => {
+        let parts = st_raw.split("|")
+        debug_assert(parts.length() >= 7 && parts[6] == "384", "profile file mode must be 0600 (384), got " + st_raw)
+      }
+      None => panic("lstat_raw failed on profile")
+    }
+    match station_sys::lstat_raw(dir + "/cpu-profile.answer.first") {
+      Some(st_raw) => {
+        let parts = st_raw.split("|")
+        debug_assert(parts.length() >= 7 && parts[6] == "384", "answer file mode must be 0600 (384), got " + st_raw)
+      }
+      None => panic("lstat_raw failed on answer")
+    }
+  }
+  let kept = cp_profiles(dir)
+  debug_assert(kept.length() == 1 && dir + "/" + kept[0] == first_path, "latest-only retention keeps only the newest profile")
+
+  // Second capture at later timestamp replaces previous .cpuprofile with a new filename.
+  clock_ms += 5000L
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":7,\"seconds\":15,\"id\":\"second-ok\"}".to_bytes())
+  let ok_next = coord.claim_and_answer_with(dir, 7, fn() -> Int64 { clock_ms }, fn(secs : Int) -> Result[CpuProfileCapture, String] {
+    debug_assert(secs == 15, "second capture got 15s")
+    Ok(CpuProfileCapture::{ body: "{\"nodes\":[{\"id\":2}],\"samples\":[2]}", samples: 1, ms: 4L })
+  })
+  debug_assert(ok_next, "second-ok claimed")
+  let ans_next = cp_read_json(dir + "/cpu-profile.answer.second-ok")
+  let next_path = match station_common::json_str_field(ans_next, "path") { Some(p) => p; None => panic("second-ok missing path") }
+  debug_assert(next_path != first_path, "second capture uses new timestamped filename")
+  let kept2 = cp_profiles(dir)
+  debug_assert(kept2.length() == 1 && dir + "/" + kept2[0] == next_path, "previous cpuprofile removed on second capture")
+
+  // Capture error returns explicit error, writes no new profile, and releases single-flight lock for subsequent requests.
+  clock_ms += 1000L
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":7,\"seconds\":10,\"id\":\"err-start\"}".to_bytes())
+  let ok_err = coord.claim_and_answer_with(dir, 7, fn() -> Int64 { clock_ms }, fn(_ : Int) -> Result[CpuProfileCapture, String] {
+    Err("start boom")
+  })
+  debug_assert(ok_err, "error request claimed")
+  let ans_err = cp_read_json(dir + "/cpu-profile.answer.err-start")
+  debug_assert(station_common::json_str_field(ans_err, "error") == Some("start boom"), "capture error reported")
+  debug_assert(cp_profiles(dir).length() == 1 && dir + "/" + cp_profiles(dir)[0] == next_path, "capture error leaves existing profile untouched")
+  // Lock was released after error: next request is accepted (not refused as already running).
+  clock_ms += 1000L
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":7,\"seconds\":10,\"id\":\"after-err\"}".to_bytes())
+  let ok_after_err = coord.claim_and_answer_with(dir, 7, fn() -> Int64 { clock_ms }, fn(_ : Int) -> Result[CpuProfileCapture, String] {
+    Ok(CpuProfileCapture::{ body: "{\"nodes\":[],\"samples\":[1]}", samples: 1, ms: 2L })
+  })
+  debug_assert(ok_after_err, "request after error claimed")
+  let ans_after_err = cp_read_json(dir + "/cpu-profile.answer.after-err")
+  debug_assert(station_common::json_str_field(ans_after_err, "path").is_some(), "request after error succeeds (lock released)")
+
+  // Station stopping mid-capture (via mark_stopping, wired into lifecycle.pion shutdown) answers station stopping.
+  clock_ms += 1000L
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":7,\"seconds\":20,\"id\":\"stopping\"}".to_bytes())
+  let ok_stop = coord.claim_and_answer_with(dir, 7, fn() -> Int64 { clock_ms }, fn(_ : Int) -> Result[CpuProfileCapture, String] {
+    coord.mark_stopping()
+    Ok(CpuProfileCapture::{ body: "{}", samples: 1, ms: 1L })
+  })
+  debug_assert(ok_stop, "stopping request answered")
+  let ans_stop = cp_read_json(dir + "/cpu-profile.answer.stopping")
+  debug_assert(station_common::json_str_field(ans_stop, "error") == Some("station stopping"), "stopping answers station stopping")
+  debug_assert(cp_profiles(dir).length() == 1, "stopping leaves no new profile behind")
+
+  // Real production cpu_profile_request_at path (called directly by cpu_profile_request) claims request and returns Node-only error.
+  let coord_prod = CpuProfileCoordinator::new()
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":9,\"seconds\":15,\"id\":\"node-only\"}".to_bytes())
+  debug_assert(cpu_profile_request_at(coord_prod, dir, 9, fn() -> Int64 { 1_796_200_007_000L }), "production path claims request")
+  debug_assert(station_sys::read_file_strict(dir + "/cpu-profile.request").is_err(), "request file consumed")
+  let ans_prod = cp_read_json(dir + "/cpu-profile.answer.node-only")
+  debug_assert(station_common::json_str_field(ans_prod, "error") == Some(CPU_PROFILE_NODE_ONLY_ERR), "explicit Node-only error returned")
+
+  // Subsequent call after mark_stopping answers station stopping via real cpu_profile_request_at.
+  coord_prod.mark_stopping()
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":9,\"seconds\":15,\"id\":\"after-stop\"}".to_bytes())
+  debug_assert(cpu_profile_request_at(coord_prod, dir, 9, fn() -> Int64 { 1_796_200_008_000L }), "stopping request claimed")
+  let ans_after_stop = cp_read_json(dir + "/cpu-profile.answer.after-stop")
+  debug_assert(station_common::json_str_field(ans_after_stop, "error") == Some("station stopping"), "post-stop returns station stopping")
+
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.first")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.second")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.second-ok")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.err-start")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.after-err")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.stopping")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.node-only")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.after-stop")
+  for f in cp_profiles(dir) { let _ = station_sys::unlink(dir + "/" + f) }
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(cpu-profile): real supervise_loop_with handles EMFILE, mid-run watcher EOF, stop abort, and CLI cpu-profile dispatch" {
+  // 1. Real CLI command table recognizes `cpu-profile` and dispatches invalid/valid durations.
+  debug_assert(is_cli_command("cpu-profile"), "cpu-profile is wired in host_main is_cli_command")
+  let cli_invalid = station_cli::run_cpu_profile_command(["cpu-profile", "0"])
+  debug_assert(cli_invalid.exit_code == 2 && cli_invalid.stderr.contains("usage:"), "invalid duration exits 2 with usage")
+  let cli_valid = station_cli::run_cpu_profile_command(["cpu-profile", "30"])
+  debug_assert(cli_valid.exit_code == 1 && cli_valid.stderr.contains("Node station engine"), "valid duration exits 1 with explicit Node-only error")
+
+  // 2. Real supervise_loop_with: EMFILE watch=-1 claims pre-watch request, mid-run watcher EOF
+  // unregisters & closes watch fd once while heartbeat takes over, and Cancelled marks stopping.
+  let dir = cp_test_dir("sup")
+  let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":9,\"seconds\":10,\"id\":\"pre-req\"}".to_bytes())
+  let watch = AtomicInt::new(55)
+  let mut removed_count = 0
+  let mut closed_count = 0
+  let logs : Array[String] = []
+  let coord = CpuProfileCoordinator::new()
+  let mut step = 0
+  let mut clock_us = 1000L
+  let res = supervise_loop_with(
+    watch,
+    coord,
+    SuperviseLoopOps::{
+      add_watch: fn(fd : Int) -> Bool { fd == 55 },
+      remove_watch: fn(fd : Int) -> Unit { if fd == 55 { removed_count = removed_count + 1 } },
+      close_watch: fn(fd : Int) -> Unit { if fd == 55 { closed_count = closed_count + 1 } },
+      clear_watch: fn(_fd : Int) -> Int { if step >= 1 { -1 } else { 0 } },
+      now_us: fn() -> Int64 { clock_us },
+      wait_events: fn(_ms : Int) -> Result[Array[host_runtime::Ready[Control]], String] {
+        step = step + 1
+        if step == 1 {
+          // Watcher returns EOF from host_clear_watch (< 0).
+          Ok([host_runtime::Ready::Source(Control::Directory, net::EV_READ)])
+        } else if step == 2 {
+          let _ = station_sys::write_file_atomic(dir + "/cpu-profile.request", "{\"pid\":9,\"seconds\":5,\"id\":\"hb-req\"}".to_bytes())
+          clock_us = clock_us + 1500000L
+          Ok([host_runtime::Ready::Timeout])
+        } else {
+          Ok([host_runtime::Ready::Cancelled])
+        }
+      },
+      on_heartbeat: fn(_seq : Int) -> Result[Bool, String] { Ok(true) },
+      on_channel_ready: fn() -> Result[Bool, String] { Ok(true) },
+      poll_carried: fn(_u : Int64) -> Int64 { 0L },
+      answer_requests: fn() -> Unit {
+        let _ = cpu_profile_request_at(coord, dir, 9, fn() -> Int64 { 1700000000000L })
+      },
+      log_err: fn(msg : String) -> Unit { logs.push(msg) },
+      log_slow_sql: fn(_w : sql_db::SqlQueryWindow) -> Unit { () },
+    },
+  )
+  debug_assert(res.is_ok(), "supervise_loop_with exited cleanly")
+  debug_assert(watch.load() == -1 && removed_count == 1 && closed_count == 1, "EOF watch fd removed and closed once")
+  debug_assert(logs.length() == 1 && logs[0].contains("falling back to heartbeat polling"), "watcher EOF logged")
+  debug_assert(station_common::json_str_field(cp_read_json(dir + "/cpu-profile.answer.pre-req"), "error") == Some(CPU_PROFILE_NODE_ONLY_ERR), "pre-watch request answered")
+  debug_assert(station_common::json_str_field(cp_read_json(dir + "/cpu-profile.answer.hb-req"), "error") == Some(CPU_PROFILE_NODE_ONLY_ERR), "post-EOF heartbeat request answered")
+  debug_assert(coord.stopped.load() == 1, "Cancelled marked coordinator stopping")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.pre-req")
+  let _ = station_sys::unlink(dir + "/cpu-profile.answer.hb-req")
+  let _ = station_sys::rmdir(dir)
+}

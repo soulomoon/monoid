@@ -7,9 +7,10 @@ import type { HubEventStream } from "../api/events.ts";
 // The lines and the streams themselves are the mesh's wire and door (wire.ts, door.ts), which know nothing of what is
 // here: who is let in (the credentials still.fail cloud signs, the locks) and what a request is answered (the routes).
 import type { Admin } from "../api/admin.ts";
-import { langOfCore, queryPairs } from "../api/request.ts";
+import { langOfCore, queryPairs, refusalFields } from "../api/request.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 import { BUILD_HEADER, COUNTED_FROM, buildOf, coreTooOld } from "../api/oldest.ts";
-import { LOGS_ANY_FROM_BUILD, LOGS_BEFORE, MOVED_FROM_BUILD, ROOT_OUT_FROM_BUILD } from "../../../shared/moved-from.ts";
+import { LOGS_ANY_FROM_BUILD, LOGS_BEFORE, MOVED_FROM_BUILD, ROOT_OUT_FROM_BUILD, SETTINGS_FROM_BUILD } from "../../../shared/moved-from.ts";
 import { deviceBuildsOf } from "./device-builds.ts";
 import { tr } from "../ops/i18n.ts";
 import type { Cloud } from "../cloud/state.ts";
@@ -21,7 +22,7 @@ import { type Admitted, managesStation, readOnly, revoked, verifyMemberOf } from
 import { foldChain, takeChain } from "./person-sync.ts";
 import { AT_ODDS, PersonFull } from "./person-chains.ts";
 import { MarkRefusal, stationMarksOf } from "./station-marks.ts";
-import { WaysRefusal, setRelays, setWay, waysOf as workspaceWaysOf } from "./ways.ts";
+import { WaysRefusal, setRelays, setWay, waysOf as workspaceWaysOf, waysRefusalCode } from "./ways.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { FORK, NOT_GIVEN, deviceKeysOf, meshDir, personChainsOf, seenDevicesOf } from "../cloud/state.ts";
@@ -345,12 +346,14 @@ export function movedTooOld(cloud: Cloud, viewer: Admitted["viewer"], build: num
 
 /// The build under which a core of a release is too old in `workspace` here (`movedTooOld`'s rule), the highest that
 /// applies: MOVED_FROM_BUILD where its chain moved, ROOT_OUT_FROM_BUILD where the state in force has the root's person
-/// out of `~root`, LOGS_ANY_FROM_BUILD where that state is made of more than LOGS_BEFORE logs; null where the chain did
-/// not move. Told the reader of each connection with its member (served.ts), which refuses its
+/// out of `~root`, LOGS_ANY_FROM_BUILD where that state is made of more than LOGS_BEFORE logs; where the chain did not
+/// move, SETTINGS_FROM_BUILD where it holds a `settings` entry (a core from before refuses it and all after it), else
+/// null. Told the reader of each connection with its member (served.ts), which refuses its
 /// requests by it as Node's routes are refused by `movedTooOld`.
 export function movedFloor(cloud: Cloud, workspace: string): number | null {
   const ws = joinedOf(cloud, workspace);
-  if (typeof cloud.chain(ws)?.state?.moved !== "string") return null;
+  const kept = cloud.chain(ws) as { state: { moved?: string } | null; entries?: Entry[] } | null;
+  if (typeof kept?.state?.moved !== "string") return kept?.entries?.some((e) => e.kind === "settings") === true ? SETTINGS_FROM_BUILD : null;
   // (a Cloud made without the constructor, as tests make one, has none: read on every request, so optional)
   let floor = typeof cloud.rootOut === "function" && cloud.rootOut(ws) ? ROOT_OUT_FROM_BUILD : MOVED_FROM_BUILD;
   if (typeof cloud.needs === "function" && cloud.needs(ws).size > LOGS_BEFORE) floor = Math.max(floor, LOGS_ANY_FROM_BUILD);
@@ -421,7 +424,7 @@ export function lockRoute(cloud: Cloud, method: string, query: [string, string][
     // it names says it, as those of before keep no more)
     const head = lockHead(cloud, ws);
     const reset = head === null ? cloud.lockReset(ws) : null;
-    return [200, { head, entries: cloud.lockAfter(from, ws), ...atHash, ...(reset !== null ? { reset } : {}), takes: ["person"], serves: ["person", "devices", "device-keys", "told", "forks", "bodies", "logs", "builds", "carried", "bind", "rootout", "heads"], builds: deviceBuildsOf(cloud).of(lockDeviceIds(cloud, ws)) }];
+    return [200, { head, entries: cloud.lockAfter(from, ws), ...atHash, ...(reset !== null ? { reset } : {}), takes: ["person", "settings"], serves: ["person", "devices", "device-keys", "told", "forks", "bodies", "logs", "builds", "carried", "bind", "rootout", "heads"], builds: deviceBuildsOf(cloud).of(lockDeviceIds(cloud, ws)) }];
   }
   if (method !== "POST") return [405, { error: "GET or POST" }];
   let entries: (Entry | null)[];
@@ -442,15 +445,33 @@ export function lockRoute(cloud: Cloud, method: string, query: [string, string][
     return [400, { error: "invalid JSON" }];
   }
   if (entries.length === 0 || entries.some((e) => e === null)) return [400, { error: "entries: lock entries" }];
+  // No chain is handed over to its people's logs any more (cloud/src/directory/locks.ts `handover_disabled`): where a
+  // chain that did not move is pinned (`Cloud.cloudLevel`), a `moved` this station does not keep already, on the chain
+  // or aside, is refused before anything is read of it, whoever signed it. Taken, it would make the chain the
+  // stations' own to keep level again and part this station from the cloud, which refuses that entry.
+  // `STILLFAIL_ALLOW_MOVED_FOR_TESTS=1` is scripts/e2e-local.sh's stations' alone, for the moved rounds.
+  if (cloud.cloudLevel?.(ws, false) === true && process.env.STILLFAIL_ALLOW_MOVED_FOR_TESTS !== "1") {
+    const had = new Set(cloud.lockKept(ws).map(hashOf));
+    if ((entries as Entry[]).some((e) => e.kind === "moved" && !had.has(hashOf(e)))) return [403, { error: "handover_disabled", code: "handover_disabled", head: lockHead(cloud, ws) }];
+  }
   try {
     if (cloud.chain(ws) === null) {
-      if (viewer.role !== "owner") return [403, { error: "only the workspace's owner turns its lock on" }];
+      if (viewer.role !== "owner") return [403, refusalFields("only the workspace's owner turns its lock on", code("station.refused.lock.ownerTurnsOn"))];
       // A moved chain: by the same door, on the same condition read on its state in force (moved-pin.ts `pinBrought`).
       if ((entries as Entry[]).some((e) => e.kind === "moved")) {
+        // Only one that moved before: the control plane's lock head for this workspace, as its state frame said it,
+        // is that very `moved` (a chain that moved stays at it for good, so a station new to a moved workspace is
+        // still pinned). One the plane never said (it has no lock there, another chain, or said nothing yet) is a
+        // chain handed over round the cloud, which takes none (`handover_disabled`): refused, nothing pinned.
+        if (cloud.provider() === "stillfail" && process.env.STILLFAIL_ALLOW_MOVED_FOR_TESTS !== "1") {
+          const said = cloud.planeLockHashes?.get(ws ?? "");
+          const movedAt = (entries as Entry[]).filter((e) => e.kind === "moved").map(hashOf);
+          if (said === undefined || !movedAt.includes(said)) return [403, { error: "handover_disabled", code: "handover_disabled", head: lockHead(cloud, ws) }];
+        }
         try {
           pinBrought(cloud, ws, viewer.workspace || cloud.home() || "", entries as Entry[], withState.logs, withState.bodies, { sub: viewer.sub, endpoint: viewer.device, base: viewer.lockDevice?.base, proof: viewer.lockDevice?.proof }, cloud.state?.station ?? "");
         } catch (e) {
-          return [403, { error: (e as Error).message }];
+          return [403, refusalFields((e as Error).message, e instanceof CodedRefusal ? e.errorCode : undefined)];
         }
         return [200, { taken: entries.length, head: lockHead(cloud, ws) }];
       }
@@ -458,7 +479,7 @@ export function lockRoute(cloud: Cloud, method: string, query: [string, string][
       // the owner takes a station in from the phone they approved since).
       const brought = fold(entries as Entry[], nowSecs());
       admit(brought, { sub: viewer.sub, endpoint: viewer.device, base: viewer.lockDevice?.base, proof: viewer.lockDevice?.proof }, nowSecs());
-      if (brought.members.get(viewer.sub)?.role !== "owner") return [403, { error: "the lock is brought by its owner" }];
+      if (brought.members.get(viewer.sub)?.role !== "owner") return [403, refusalFields("the lock is brought by its owner", code("station.refused.lock.ownerBrings"))];
     }
     const t = cloud.keepLock(entries as Entry[], ws, keep);
     const head = lockHead(cloud, ws);
@@ -467,9 +488,10 @@ export function lockRoute(cloud: Cloud, method: string, query: [string, string][
     if (cloud.lockAfter(-1, ws).some((e) => hashOf(e) === h)) return [200, { taken: t.taken, head, ...off }];
     const why = t.off.find((o) => o.hash === h)?.why;
     // Kept, or the bound reached (cloud/log-keep.ts), but not on the chain: it lost its place.
-    if (why === "beaten" || why === "below" || why === "again") return [409, { error: FORK, head, ...off }];
+    if (why === "beaten" || why === "below" || why === "again") return [409, refusalFields(FORK, code("station.refused.lock.fork"), { head, ...off })];
     if (t.taken > 0) return [200, { taken: t.taken, head, ...off }];
-    return [409, { error: t.refusal?.message ?? FORK, head, ...off }];
+    const said = t.refusal?.message ?? FORK;
+    return [409, refusalFields(said, said === FORK ? code("station.refused.lock.fork") : undefined, { head, ...off })];
   } catch (e) {
     return [409, { error: (e as Error).message, head: lockHead(cloud, ws) }];
   }
@@ -496,7 +518,7 @@ export function waysRoute(cloud: Cloud, method: string, body: Buffer, viewer: Ad
     if (typeof said?.way === "string" && typeof said?.on === "boolean") return [200, setWay(ways, ws, said.way, said.on)];
     return [400, { error: "relays: a list of URLs, or way and on" }];
   } catch (e) {
-    if (e instanceof WaysRefusal) return [e.message.startsWith("the last relay") ? 409 : 400, { error: e.message }];
+    if (e instanceof WaysRefusal) return [e.message.startsWith("the last relay") ? 409 : 400, refusalFields(e.message, waysRefusalCode(e.message))];
     throw e;
   }
 }
@@ -529,15 +551,15 @@ export function stationMarksRoute(cloud: Cloud, method: string, body: Buffer, vi
 
 function personTold(cloud: Cloud, ws: string | null, viewer: Admitted["viewer"], chain: unknown[], keep = false): [number, unknown] {
   const pin = cloud.locked(ws)?.state?.persons.get(viewer.sub);
-  if (pin === undefined) return [409, { error: "no lock of their own bound here" }];
+  if (pin === undefined) return [409, refusalFields("no lock of their own bound here", code("station.refused.lock.noOwnLockHere"))];
   try {
-    if (personFold(chain, viewer.sub).genesis !== pin) return [409, { error: "not the lock bound here" }];
+    if (personFold(chain, viewer.sub).genesis !== pin) return [409, refusalFields("not the lock bound here", code("station.refused.lock.notBoundHere"))];
     const t = takeChain(personChainsOf(cloud), chain, viewer.sub, viewer.workspace, keep);
     const off = t.off.length > 0 ? { off: t.off } : {};
-    if (!t.on) return [409, { error: AT_ODDS, head: personHead(t.chain), ...off }];
+    if (!t.on) return [409, refusalFields(AT_ODDS, code("station.refused.lock.atOdds"), { head: personHead(t.chain), ...off })];
     return [200, { ...off }];
   } catch (e) {
-    return [409, { error: (e as Error).message, ...(e instanceof PersonFull ? { code: "person_full" } : {}) }];
+    return [409, refusalFields((e as Error).message, e instanceof PersonFull ? code("station.refused.lock.personFull") : undefined, e instanceof PersonFull ? { code: "person_full" } : {})];
   }
 }
 
@@ -588,10 +610,10 @@ export function lockPartRoute(cloud: Cloud, part: string, method: string, body: 
       const off = t.off.length > 0 ? { off: t.off } : {};
       // (the entries first, then the bodies of the statements among them: one answer)
       const bodies = Array.isArray(said?.bodies) ? bodiesTaken(cloud, viewer, said.bodies) : {};
-      if (!t.on) return [409, { error: AT_ODDS, head: personHead(t.chain), ...off, ...bodies }];
+      if (!t.on) return [409, refusalFields(AT_ODDS, code("station.refused.lock.atOdds"), { head: personHead(t.chain), ...off, ...bodies })];
       return [200, { genesis: t.genesis, length: t.chain.length, ...off, ...bodies }];
     } catch (e) {
-      return [409, { error: (e as Error).message, ...(e instanceof PersonFull ? { code: "person_full" } : {}) }];
+      return [409, refusalFields((e as Error).message, e instanceof PersonFull ? code("station.refused.lock.personFull") : undefined, e instanceof PersonFull ? { code: "person_full" } : {})];
     }
   }
   const ws = (part === "bodies" || part === "logs" || part === "heads" || part === "given") && viewer.workspace && viewer.workspace !== cloud.home() ? viewer.workspace : null;
@@ -969,7 +991,7 @@ function admission(m: Members, device: string): Admit {
       // (told again as the state changes, `gone` on every change of the cloud's and the person logs': so the floor
       // rises the moment the root's person goes out, and falls as she is back under `~root`)
       const floor = movedFloor(m.cloud, viewer.workspace);
-      m.served.viewer(conn.handed, viewer, floor !== null, floor);
+      m.served.viewer(conn.handed, viewer, typeof m.cloud.chain(joinedOf(m.cloud, viewer.workspace))?.state?.moved === "string", floor);
     };
     return {
       line,

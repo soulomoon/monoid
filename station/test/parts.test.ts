@@ -71,7 +71,7 @@ test("the agents' side, made after the admin API: asked for as a request comes, 
   let side: any = undefined;
   const admin = new Admin(readers, { parts, agents: () => side });
   // Before it is made: the sessions' writes wait for it, its own routes are not there yet.
-  assert.deepEqual(await ask(admin, member, "POST", "/sessions"), [503, { error: "station starting" }]);
+  assert.deepEqual(await ask(admin, member, "POST", "/sessions"), [503, { error: "station starting", errorCode: { key: "station.refused.station.starting" } }]);
   assert.equal((await ask(admin, member, "GET", "/overview"))[0], 404);
   side = { overview: async (v: { sub: string }) => ({ viewer: v.sub }) };
   parts.routes(agentsRoutes(side, {}));

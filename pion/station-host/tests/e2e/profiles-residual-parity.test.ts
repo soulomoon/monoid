@@ -78,6 +78,16 @@ test("Slice 2 parity: 11 /profiles/* member routes and 6 residual member routes 
     const edited = await call(owner, "PUT", `/profiles/${pid}`, { name: "Keyed Updated", priority: 5 });
     assert.equal(edited.status, 200, edited.body);
     assert.equal((await call(owner, "PUT", "/profiles/no-such", { name: "X" })).status, 404);
+    // Per-profile disabledModels toggle does not affect sibling profiles (`accounts-routes.test.ts:2850`).
+    const dm1 = await call(owner, "PUT", `/profiles/${pid}`, { disabledModels: ["claude-opus-5-5"] });
+    assert.equal(dm1.status, 200, dm1.body);
+    const cfgAfterDm = readJson(join(a.data, "config.json"));
+    const pEdited = (cfgAfterDm?.profiles ?? []).find((x: any) => x.id === pid);
+    const pSibling = (cfgAfterDm?.profiles ?? []).find((x: any) => x.id === "p");
+    assert.deepEqual(pEdited?.disabledModels, ["claude-opus-5-5"], `disabledModels persisted: ${JSON.stringify(pEdited)}`);
+    assert.equal(pSibling?.disabledModels, undefined, "sibling profile disabledModels untouched");
+    const dmClear = await call(owner, "PUT", `/profiles/${pid}`, { disabledModels: [] });
+    assert.equal(dmClear.status, 200, dmClear.body);
 
     // P2-2: priorities support null to clear, reject negative and fractional numbers.
     assert.equal((await call(viewer, "PUT", "/profiles/priorities", { priorities: { [pid]: 1 } })).status, 403);
@@ -99,7 +109,7 @@ test("Slice 2 parity: 11 /profiles/* member routes and 6 residual member routes 
     assert.ok(pace.json.profiles && Array.isArray(pace.json.speedHours) && Array.isArray(pace.json.speedQuarters), pace.body);
     const paceV2 = await call(owner, "GET", "/profiles/pace?v=2");
     assert.equal(paceV2.status, 200, paceV2.body);
-    assert.ok(typeof paceV2.json.rev === "string" && paceV2.json.rev.length === 16, paceV2.body);
+    assert.match(paceV2.json.rev, /^[0-9a-f]{16}\.[0-9a-f]{80}\.(?:[0-9a-f]{16})*$/, paceV2.body);
     const paceUnchanged = await call(owner, "GET", `/profiles/pace?v=2&sinceRev=${paceV2.json.rev}`);
     assert.equal(paceUnchanged.status, 200, paceUnchanged.body);
     assert.equal(paceUnchanged.json.unchanged, true, paceUnchanged.body);

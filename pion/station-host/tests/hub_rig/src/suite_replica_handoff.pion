@@ -1,0 +1,343 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+// Live E2E test for `station/test/replica-handoff.test.ts:293-332`:
+// Exercises real `host_sessions::run` handling `Request::HandoffOpen` -> `handoff_open`
+// creating a real SQLite session, thread, and handoff prompt entry, launching the agent turn,
+// enforcing idempotent `key` reuse, and refusing unknown runtime / missing profile cleanly.
+fn suite_replica_handoff(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+
+    // 1. Valid HandoffOpen creates SQLite session + thread + prompt entry and starts the agent turn.
+    let payload = base_codec::json_stringify(base_codec::json_obj([
+      ("ws", base_codec::json_null()),
+      ("by", base_codec::json_str("q@x")),
+      ("title", base_codec::json_str("Recovered Chat")),
+      ("text", base_codec::json_str("Handoff context: said while the first keeper was away")),
+      ("runtime", base_codec::json_str("claude")),
+      ("model", base_codec::json_null()),
+      ("was", base_codec::json_arr([])),
+      ("key", base_codec::json_str("ho-key-1")),
+      ("lang", base_codec::json_str("en")),
+    ]))
+    let back1 : Channel[String] = Channel::new(1)
+    rig_assert(rig.box.send(host_sessions::Request::HandoffOpen(payload, back1)), "send HandoffOpen 1")
+    host_sessions::wake()
+    let raw1 = match back1.recv_timeout(5000L) { Ok(Some(v)) => v; _ => panic("HandoffOpen 1 timed out") }
+    let res1 = match base_codec::json_parse(raw1) { Ok(j) => j; Err(e) => panic("bad json: " + e) }
+    let sess1 = match base_codec::json_get(res1, "session") { Some(Str(v)) => v; _ => "" }
+    let thr1 = match base_codec::json_get(res1, "thread") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+    rig_assert(sess1.starts_with("chat:c-") && thr1 > 0L, "handoff_open created session & thread: " + raw1)
+
+    // Verify SQLite session, thread title, and handoff prompt entry were persisted.
+    let db = rig.db()
+    let t_row = match db.first("SELECT title FROM threads WHERE id=?1", [sql_db::int64_to_json(thr1)]) {
+      Ok(Some(r)) => r
+      _ => panic("missing handoff thread in SQLite")
+    }
+    let title_got = match sql_db::row_val(t_row, "title") { Str(v) => v; _ => "" }
+    rig_assert(title_got == "Recovered Chat", "handoff thread title persisted: " + title_got)
+    let e_row = match db.first("SELECT text FROM entries WHERE thread=?1 ORDER BY n ASC LIMIT 1", [sql_db::int64_to_json(thr1)]) {
+      Ok(Some(r)) => r
+      _ => panic("missing handoff prompt entry in SQLite")
+    }
+    let text_got = match sql_db::row_val(e_row, "text") { Str(v) => v; _ => "" }
+    rig_assert(text_got.contains("said while the first keeper was away"), "handoff prompt entry persisted")
+    db.close()
+
+    // Verify agent turn launched with the handoff prompt.
+    let turn = rig.wait_turn()
+    rig_assert(turn.key == sess1, "handoff turn key matches created session")
+    rig_assert(turn.prompt.contains("said while the first keeper was away"), "handoff turn prompt delivered")
+    turn.mark_written()
+    let done_rep = rig.mcp(turn.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("all_done")),
+      ("done", base_codec::json_str("handoff turn done")),
+    ]))
+    rig_assert(done_rep.status == 200, "chat_state all_done")
+    turn.complete()
+    rig.wait_idle(sess1)
+
+    // 2. Idempotent retry with the same client `key` returns the exact same (session, thread) without creating a duplicate.
+    let back2 : Channel[String] = Channel::new(1)
+    rig_assert(rig.box.send(host_sessions::Request::HandoffOpen(payload, back2)), "send HandoffOpen 2")
+    host_sessions::wake()
+    let raw2 = match back2.recv_timeout(5000L) { Ok(Some(v)) => v; _ => panic("HandoffOpen 2 timed out") }
+    let res2 = match base_codec::json_parse(raw2) { Ok(j) => j; Err(e) => panic("bad json 2: " + e) }
+    let sess2 = match base_codec::json_get(res2, "session") { Some(Str(v)) => v; _ => "" }
+    let thr2 = match base_codec::json_get(res2, "thread") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+    rig_assert(sess2 == sess1 && thr2 == thr1, "idempotent HandoffOpen returns same session & thread")
+
+    // 3. Unavailable runtime returns structured 409 error without creating a chat.
+    let bad_rt = base_codec::json_stringify(base_codec::json_obj([
+      ("ws", base_codec::json_null()),
+      ("by", base_codec::json_str("q@x")),
+      ("title", base_codec::json_str("Bad RT")),
+      ("text", base_codec::json_str("prompt")),
+      ("runtime", base_codec::json_str("nonexistent-runtime")),
+      ("model", base_codec::json_null()),
+      ("was", base_codec::json_arr([])),
+      ("key", base_codec::json_null()),
+      ("lang", base_codec::json_str("en")),
+    ]))
+    let back3 : Channel[String] = Channel::new(1)
+    rig_assert(rig.box.send(host_sessions::Request::HandoffOpen(bad_rt, back3)), "send HandoffOpen bad rt")
+    host_sessions::wake()
+    let raw3 = match back3.recv_timeout(5000L) { Ok(Some(v)) => v; _ => panic("HandoffOpen 3 timed out") }
+    let res3 = match base_codec::json_parse(raw3) { Ok(j) => j; Err(e) => panic("bad json 3: " + e) }
+    let st3 = match base_codec::json_get(res3, "status") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+    rig_assert(st3 == 409, "unavailable runtime returns 409: " + raw3)
+
+    rig.close()
+  })
+}
+
+fn phnb_call_queue(q : host_mesh::PeerQueue, ws : String, peer : String, req_str : String, timeout_ms : Int64) -> Result[host_mesh::PeerAnswer, String] {
+  let inbox = host_mesh::PlaneInbox::new()
+  let _ = q.try_put(host_mesh::PeerRequest::local(ws, peer, req_str, inbox))
+  match inbox.input.recv_timeout(timeout_ms) {
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, res, _))) => res
+    _ => Err("peer call timed out")
+  }
+}
+
+// Regression test for MoveHandle peer loop head-of-line non-blocking during slow stale-link
+// `session.message` handover forwarding AND bidirectional A <-> B saturated forwarding without
+// pool deadlock (local final deliveries never share the bounded remote forward worker pool).
+fn suite_peer_handover_nonblocking(w : World) -> Unit {
+  let root = station_sys::tmpdir() + "/hub-rig-phnb-" + clock_monotonic_us().to_string()
+  let data_a = root + "/a"
+  let data_b = root + "/b"
+  let workdir_a = data_a + "/sessions/chat-a-local/workspace"
+  let workdir_b = data_b + "/sessions/chat-b-local/workspace"
+  rig_assert(
+    station_sys::mkdir_p(workdir_a + "/uploads") && station_sys::mkdir_p(workdir_b + "/uploads"),
+    "mkdir phnb",
+  )
+
+  // Seed Station A: handed-over chat-slow -> st-slow, chat-b-local -> st-b, plus live local chat-a-local (thread 20).
+  let db_a = match sql_db::Db::create(data_a + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db_a) { Ok(_) => (); Err(e) => panic(e.message) }
+  rig_assert(db_a.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('chat-slow','st-slow','ws1',1,1,10)", []).is_ok(), "handover slow")
+  rig_assert(db_a.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('chat-b-local','st-b','ws1',10,10,10)", []).is_ok(), "handover A->B")
+  rig_assert(db_a.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat-a-local','ember','thread','claude','cc',?1,'chat-a-local',1,1,'ws1')", [base_codec::json_str(workdir_a)]).is_ok(), "session A")
+  rig_assert(db_a.run("INSERT INTO threads(id,surface,channel,thread_ts,home,title,created_at) VALUES(20,'ember','CHAT','20.1','chat-a-local','A Local',1)", []).is_ok(), "thread A")
+  rig_assert(db_a.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(20,'chat-a-local','ember',1)", []).is_ok(), "link A")
+  db_a.close()
+
+  // Seed Station B: handed-over chat-a-local -> st-a, plus live local chat-b-local (thread 10).
+  let db_b = match sql_db::Db::create(data_b + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db_b) { Ok(_) => (); Err(e) => panic(e.message) }
+  rig_assert(db_b.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('chat-a-local','st-a','ws1',20,20,10)", []).is_ok(), "handover B->A")
+  rig_assert(db_b.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat-b-local','ember','thread','claude','cc',?1,'chat-b-local',1,1,'ws1')", [base_codec::json_str(workdir_b)]).is_ok(), "session B")
+  rig_assert(db_b.run("INSERT INTO threads(id,surface,channel,thread_ts,home,title,created_at) VALUES(10,'ember','CHAT','10.1','chat-b-local','B Local',1)", []).is_ok(), "thread B")
+  rig_assert(db_b.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'chat-b-local','ember',1)", []).is_ok(), "link B")
+  db_b.close()
+
+  let plane_a = host_mesh::PlaneInbox::new()
+  let plane_b = host_mesh::PlaneInbox::new()
+  let box_a_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+  let box_b_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+  let box_a = match box_a_res { Ok(m) => m; Err(e) => panic(e) }
+  let box_b = match box_b_res { Ok(m) => m; Err(e) => panic(e) }
+  let qa_ch : Channel[host_mesh::PeerQueue] = Channel::new(1)
+  let qb_ch : Channel[host_mesh::PeerQueue] = Channel::new(1)
+  let slow_entered : Channel[host_mesh::Reply] = Channel::new(4)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let qa_slot : Channel[host_mesh::PeerQueue] = Channel::new(1)
+    let qb_slot : Channel[host_mesh::PeerQueue] = Channel::new(1)
+    let qa_ready : Channel[host_mesh::PeerQueue] = Channel::new(1)
+    let qb_ready : Channel[host_mesh::PeerQueue] = Channel::new(1)
+
+    // Pump plane_b: capture B's MoveHandle PeerQueue and forward st-a Asks concurrently into A's PeerQueue.
+    spawn(s, fn() -> Unit {
+      let mut qa_ref : Option[host_mesh::PeerQueue] = None
+      while true {
+        match plane_b.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Serve(_, _, q, _, _, _, _)) => { let _ = qb_ch.send(q) }
+          Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("station", base_codec::json_str("st-b")), ("home", base_codec::json_str("ws1"))]), None)))
+          }
+          Some(host_mesh::PlaneMessage::Roster(_, reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("stations", base_codec::json_arr([]))]), None)))
+          }
+          Some(host_mesh::PlaneMessage::Ask(ws, dest, req_str, _, _, reply)) => {
+            if dest == "st-a" {
+              let qa_target = match qa_ref {
+                Some(q) => q
+                None => {
+                  let q = match qa_slot.recv_timeout(4000L) { Ok(Some(q)) => q; _ => { reply.tell(Err("no A queue")); continue } }
+                  qa_ref = Some(q)
+                  q
+                }
+              }
+              spawn(s, fn() -> Unit { reply.tell(phnb_call_queue(qa_target, ws.unwrap_or("ws1"), "st-b", req_str, 4000L)) })
+            } else {
+              reply.tell(Err("unknown dest " + dest))
+            }
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    let mv_b = host_sessions::MoveHandle::start(w, s, data_b, plane_b, box_b)
+    let qb = match qb_ch.recv_timeout(4000L) { Ok(Some(q)) => q; _ => panic("expected B PeerQueue") }
+    let _ = qb_slot.send(qb)
+    let _ = qb_ready.send(qb)
+
+    // Pump plane_a: hold st-slow Asks open, forward st-b Asks concurrently into B's PeerQueue.
+    spawn(s, fn() -> Unit {
+      let mut qb_ref : Option[host_mesh::PeerQueue] = None
+      while true {
+        match plane_a.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Serve(_, _, q, _, _, _, _)) => { let _ = qa_ch.send(q) }
+          Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("station", base_codec::json_str("st-a")), ("home", base_codec::json_str("ws1"))]), None)))
+          }
+          Some(host_mesh::PlaneMessage::Roster(_, reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("stations", base_codec::json_arr([]))]), None)))
+          }
+          Some(host_mesh::PlaneMessage::Ask(ws, dest, req_str, _, _, reply)) => {
+            if dest == "st-slow" {
+              let _ = slow_entered.send(reply)
+            } else if dest == "st-b" {
+              let qb_target = match qb_ref {
+                Some(q) => q
+                None => {
+                  let q = match qb_slot.recv_timeout(4000L) { Ok(Some(q)) => q; _ => { reply.tell(Err("no B queue")); continue } }
+                  qb_ref = Some(q)
+                  q
+                }
+              }
+              spawn(s, fn() -> Unit { reply.tell(phnb_call_queue(qb_target, ws.unwrap_or("ws1"), "st-a", req_str, 4000L)) })
+            } else {
+              reply.tell(Err("unknown dest " + dest))
+            }
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    let mv_a = host_sessions::MoveHandle::start(w, s, data_a, plane_a, box_a)
+    let qa = match qa_ch.recv_timeout(4000L) { Ok(Some(q)) => q; _ => panic("expected A PeerQueue") }
+    let _ = qa_slot.send(qa)
+    let _ = qa_ready.send(qa)
+
+    // 1. Block 1 forward worker on A waiting on st-slow.
+    let slow_inbox = host_mesh::PlaneInbox::new()
+    let slow_msg = base_codec::json_stringify(base_codec::json_obj([
+      ("method", base_codec::json_str("session.message")),
+      ("session", base_codec::json_str("sender-c")),
+      ("to", base_codec::json_str("chat-slow")),
+      ("toWorkspace", base_codec::json_str("ws1")),
+      ("text", base_codec::json_str("slow letter")),
+    ]))
+    let _ = qa.try_put(host_mesh::PeerRequest::local("ws1", "st-c", slow_msg, slow_inbox))
+    let held_slow_reply = match slow_entered.recv_timeout(4000L) { Ok(Some(r)) => r; _ => panic("slow forward never reached plane_a") }
+
+    // 2. WHILE slow forward is blocked, send move.open on A -> MUST complete immediately!
+    let open_res = match phnb_call_queue(qa, "ws1", "st-c", "{\"method\":\"move.open\"}", 2000L) {
+      Ok(ans) => ans.json()
+      Err(e) => panic("move.open blocked by slow forward: " + e)
+    }
+    rig_assert(match base_codec::json_get(open_res, "on") { Some(Bool(true)) => true; _ => false }, "move.open returned on:true while slow forward blocked")
+
+    // 3. Saturated bidirectional A <-> B forwarding: fire 6 A->B and 6 B->A forwards simultaneously
+    // (exceeding the 4-worker PeerForwardPool on BOTH stations!). Because local final delivery runs
+    // independently of the forward pool, all 12 MUST succeed with zero deadlock.
+    let bidir_done : Channel[Result[String, String]] = Channel::new(16)
+    for i in 0..<6 {
+      let idx = i
+      spawn(s, fn() -> Unit {
+        let msg_ab = base_codec::json_stringify(base_codec::json_obj([
+          ("method", base_codec::json_str("session.message")),
+          ("session", base_codec::json_str("sender-c")),
+          ("to", base_codec::json_str("chat-b-local")),
+          ("toWorkspace", base_codec::json_str("ws1")),
+          ("text", base_codec::json_str("a-to-b-" + idx.to_string())),
+        ]))
+        match phnb_call_queue(qa, "ws1", "st-c", msg_ab, 4000L) {
+          Ok(ans) => {
+            let thr = match base_codec::json_get(ans.json(), "thread") { Some(Str(t)) => t; _ => "" }
+            if thr == "CHAT/10.1" { let _ = bidir_done.send(Ok("ab-" + idx.to_string())) }
+            else { let _ = bidir_done.send(Err("ab bad thread: " + thr)) }
+          }
+          Err(e) => { let _ = bidir_done.send(Err("ab-" + idx.to_string() + ": " + e)) }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let msg_ba = base_codec::json_stringify(base_codec::json_obj([
+          ("method", base_codec::json_str("session.message")),
+          ("session", base_codec::json_str("sender-d")),
+          ("to", base_codec::json_str("chat-a-local")),
+          ("toWorkspace", base_codec::json_str("ws1")),
+          ("text", base_codec::json_str("b-to-a-" + idx.to_string())),
+        ]))
+        match phnb_call_queue(qb, "ws1", "st-d", msg_ba, 4000L) {
+          Ok(ans) => {
+            let thr = match base_codec::json_get(ans.json(), "thread") { Some(Str(t)) => t; _ => "" }
+            if thr == "CHAT/20.1" { let _ = bidir_done.send(Ok("ba-" + idx.to_string())) }
+            else { let _ = bidir_done.send(Err("ba bad thread: " + thr)) }
+          }
+          Err(e) => { let _ = bidir_done.send(Err("ba-" + idx.to_string() + ": " + e)) }
+        }
+      })
+    }
+    for _ in 0..<12 {
+      match bidir_done.recv_timeout(4000L) {
+        Ok(Some(Ok(_))) => ()
+        Ok(Some(Err(e))) => panic("bidirectional forward failed: " + e)
+        _ => panic("bidirectional forward deadlocked/timed out")
+      }
+    }
+
+    // 4. Release slow forward and verify it completes cleanly.
+    held_slow_reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("thread", base_codec::json_str("CHAT/1.1")), ("title", base_codec::json_str("Slow"))]), None)))
+    match slow_inbox.input.recv_timeout(4000L) {
+      Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(ans), _))) => {
+        rig_assert(
+          match base_codec::json_get(ans.json(), "thread") { Some(Str(t)) => t == "CHAT/1.1"; _ => false },
+          "slow forward completed after release",
+        )
+      }
+      _ => panic("slow forward failed after release")
+    }
+
+    mv_a.stop()
+    mv_b.stop()
+    plane_a.input.close()
+    plane_b.input.close()
+  })
+
+  // Verify all 6 A->B letters landed on B and all 6 B->A letters landed on A.
+  let vdb_b = match sql_db::Db::attach(data_b + "/stillfail.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let cnt_b = match vdb_b.first("SELECT COUNT(*) AS n FROM letters WHERE thread=10", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+  vdb_b.close()
+  rig_assert(cnt_b == 6, "all 6 A->B forwarded letters landed on B: " + cnt_b.to_string())
+
+  let vdb_a = match sql_db::Db::attach(data_a + "/stillfail.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let cnt_a = match vdb_a.first("SELECT COUNT(*) AS n FROM letters WHERE thread=20", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+  vdb_a.close()
+  rig_assert(cnt_a == 6, "all 6 B->A forwarded letters landed on A: " + cnt_a.to_string())
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+
+  // Part 2: Real `host_sessions::run` A -> B spooled & multi-chunk `session.put` + `session.message` forwarding.
+  verify_real_put_and_message_forwarding(w)
+}

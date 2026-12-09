@@ -17,6 +17,8 @@ import { ControlPlane, Events, Parts, Paths, Peers, Readers, ScreenRegistry, Sto
 import { act, againNotice, endedNotice, loginTools, promptNotice, type Where } from "./tool.ts";
 import { Logins, slackPage, type Starter } from "./index.ts";
 import { LoginPages } from "./pages.ts";
+import { wireLoginCards } from "./card-sync.ts";
+import { Fibers } from "../ops/fibers.ts";
 
 export const LoginsLive = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -56,14 +58,27 @@ export const LoginsLive = Layer.effectDiscard(
       const id = place()?.station ?? "";
       return { station: id, name: nameOf(cloud, id) };
     };
+    // Its cards kept only while their login runs (card-sync.ts): told again until heard, asked of the station they
+    // wait on as it is heard from, closed as the one they wait on leaves the workspace.
+    const cards = wireLoginCards({
+      cards: hub.systemCards,
+      fibers: new Fibers("login-cards", hub.clock),
+      here: () => place()?.station ?? cloud.state?.station ?? "",
+      login: (id) => logins.get(id),
+      workspaceOf: (session) => store.sessionWs(session) ?? null,
+      cloud,
+      bus,
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => cards.close()));
+    const cardSync = cards.sync;
     /// What a login another station's agent started tells it (its session there): as it asks something, as it ends.
     const tellPeer = (starter: Starter, id: string, text: string, ended: boolean) => {
       const peer = starter.peer;
       if (!peer) return;
-      bus.ask(peer.station, { method: "login.told", workspace: starter.workspace, session: peer.session, login: id, ended, text }).catch((error) =>
-        log.warn("logins", "another station's agent was not told of its login", { login: id, station: peer.station, error: (error as Error).message }),
-      );
+      cardSync.tell(peer.station, { method: "login.told", workspace: starter.workspace, session: peer.session, login: id, ended, text });
     };
+    /// The ends told here by other stations lately (one told again after its answer was lost is told its agent once).
+    const toldEnded = new Set<string>();
     const unlisten = [
       logins.changes((change) => {
         const login = logins.get(change.login);
@@ -125,6 +140,7 @@ export const LoginsLive = Layer.effectDiscard(
       },
       answer: (id, code, by) => void logins.answer(id, code, by),
       deadline: (id) => logins.deadline(id),
+      live: cards.live,
     };
     yield* Effect.addFinalizer(() => Effect.sync(() => {
       unlisten.forEach((stop) => stop());
@@ -166,10 +182,18 @@ export const LoginsLive = Layer.effectDiscard(
           throw new Refused((error as Error).message);
         }
       }
+      if (request?.method === "login.state") {
+        // What a login here says of itself to a station whose cards wait on it (card-sync.ts).
+        return { state: cards.state(request.login, workspace ?? null) };
+      }
       if (request?.method === "login.told") {
         const session = typeof request.session === "string" ? request.session : "";
         if (!store.getSession(session) || typeof request.text !== "string") throw new Refused("no such session");
         if (request.ended === true && typeof request.login === "string") {
+          const key = `${peer}\0${request.login}\0${session}`;
+          if (toldEnded.has(key)) return {};
+          toldEnded.add(key);
+          if (toldEnded.size > 256) toldEnded.delete(toldEnded.values().next().value!);
           try {
             store.closeLoginCards(request.login);
           } catch (error) {

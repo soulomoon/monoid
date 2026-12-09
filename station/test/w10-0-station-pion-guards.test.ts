@@ -369,6 +369,8 @@ test("scripts/check.sh Pion static guards reject negative mutations and allow co
   // an empty list (the repository's list names files this fixture does not have).
   copy("scripts/i18n-words.ts");
   put("scripts/pion-station-words.allow", "");
+  // and the retired-MoonBit gate on every change under pion/: the real one, over this fixture's pion/.
+  copy("pion/app/scripts/check-hygiene.sh");
   put("scripts/agents-paths.ts", "process.exit(0);\n");
   put("scripts/features-check.ts", "process.exit(0);\n");
   put("scripts/front-generation.ts", "process.exit(0);\n");
@@ -481,6 +483,20 @@ pub fn local_only() -> Unit {
   const badTunnel = runCheckOn('pub fn tunnel() -> String { "cloudflared" }\n');
   assert.notEqual(badTunnel.status, 0, "tunnel name must fail check.sh");
   assert.match(badTunnel.stdout + badTunnel.stderr, /no tunnel into a station/);
+
+  // The retired-MoonBit gate runs for a change anywhere under pion/, a file Git names quoted (a non-ASCII path under
+  // core.quotePath) too: cli.pion back to the base, so the quoted path is the only change under pion/.
+  put("pion/station-main/packages/station_cli/src/cli.pion", "pub fn ok() -> Int { 1 }\n");
+  git("add", "pion/station-main/packages/station_cli/src/cli.pion");
+  put("pion/bench/检验.pion", "// __mbt_v_3\n");
+  git("add", "pion/bench/检验.pion");
+  const badRetired = spawnSync("sh", ["scripts/check.sh", "commit"], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { ...process.env, STILLFAIL_CHECK_PART: "ts" },
+  });
+  assert.notEqual(badRetired.status, 0, "a __mbt_ name in pion/bench/检验.pion must fail check.sh");
+  assert.match(badRetired.stdout + badRetired.stderr, /no mbt_compat or mbt2pion names anywhere under pion\/ \S* ?FAILED/);
 });
 
 test("scripts/mesh-base.ts enforces Pion mesh_{wire,door,accept} isolation when present", (t) => {

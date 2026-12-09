@@ -79,6 +79,11 @@ export class MockHub {
   drop: ((frame: ToHub, station: string | null) => boolean) | null = null;
   /// Whether a message told again by its msgId is kept once (false: a hub past its dedupe window, given it again).
   dedupe = true;
+  clientWake: ((station: string, workspace: string) => Promise<boolean | "error">) | null = null;
+
+  clientLife(workspace: string, station: string, status: "online" | "offline" | "sleeping" | "wake_failed", mode: "resident" | "serverless" = "serverless"): void {
+    this.#broadcastLife(workspace, station, status, mode, this.#stations.get(station)?.epoch ?? 0);
+  }
 
   /// A HubDial onto this hub.
   readonly dial: HubDial = (_url, on) => {
@@ -144,6 +149,10 @@ export class MockHub {
     if (c) this.#close(c, 1006, "cut");
   }
 
+  cutClients(): void {
+    for (const conn of this.#conns) if (conn.role === "client") this.#close(conn, 1006, "cut");
+  }
+
   // ── the wire ──
 
   #later(f: () => void): void {
@@ -171,7 +180,7 @@ export class MockHub {
       if (st.state !== "asleep") st.state = "away";
       // (an ask to it answered no more)
       for (const id of [...st.asking]) this.#answer(id, { error: "the station went away", code: "no_link" });
-      for (const ws of conn.workspaces) this.#broadcastLife(ws, conn.station!, st.state, st.mode, st.epoch);
+      for (const ws of conn.workspaces) this.#broadcastLife(ws, conn.station!, st.state === "asleep" ? "sleeping" : "offline", st.mode, st.epoch);
     }
     for (const [id, a] of this.#asks) if (a.caller === conn && a.fanout === undefined) this.#asks.delete(id);
     for (const route of this.#streams.values()) {
@@ -215,6 +224,19 @@ export class MockHub {
       case "sleep.req": return this.#sleep(conn, f);
       case "wake.pending": case "wake.fail": return;
       case "client.stations": return this.#clientStations(conn, f);
+      case "client.wake": {
+        const wake = this.clientWake;
+        if (wake === null) return;
+        if (conn.role !== "client" || conn.readOnly || !conn.workspaces.includes(f.workspace)) {
+          return this.#send(conn, { type: "client.wake.err", id: f.id, code: "forbidden", error: "write access required" });
+        }
+        void wake(f.station, f.workspace).then((online) => {
+          if (online === "error") this.#send(conn, { type: "error", id: f.id, code: "invalid", error: "invalid wake" });
+          else if (online) this.#send(conn, { type: "client.wake.ok", id: f.id, status: "online" });
+          else this.#send(conn, { type: "client.wake.err", id: f.id, code: "wake_failed", error: "station not online" });
+        });
+        return;
+      }
     }
   }
 
@@ -247,7 +269,7 @@ export class MockHub {
       conn.workspaces = [...f.workspaces];
       this.#send(conn, {
         type: "welcome", protocol: HUB_PROTOCOL, hubId: this.hubId, station: f.station, epoch: 0,
-        role: "client", account: conn.account, readOnly: conn.readOnly, caps: [STREAMS_V1],
+        role: "client", account: conn.account, readOnly: conn.readOnly, caps: this.clientWake === null ? [STREAMS_V1] : [STREAMS_V1, "client-wake"],
       });
       return;
     }
@@ -406,6 +428,7 @@ export class MockHub {
     st.state = "asleep";
     if (f.lastInboxSeq > st.acked) st.acked = f.lastInboxSeq;
     this.#send(conn, { type: "sleep.ok", id: f.id, sleepSeq: f.lastInboxSeq, epoch: st.epoch });
+    for (const ws of conn.workspaces) this.clientLife(ws, conn.station!, "sleeping");
   }
 
   #broadcastLife(ws: string, station: string, status: string, mode: string, epoch: number): void {
@@ -422,7 +445,7 @@ export class MockHub {
     const stations: { station: string; status: string; mode?: string; epoch?: number }[] = [];
     for (const [id, st] of this.#stations) {
       if (st.conn !== null && st.conn.workspaces.includes(f.workspace)) {
-        stations.push({ station: id, status: st.state, mode: st.mode, epoch: st.epoch });
+        stations.push({ station: id, status: st.state === "asleep" ? "sleeping" : st.state === "away" ? "offline" : st.state, mode: st.mode, epoch: st.epoch });
       }
     }
     this.#send(conn, { type: "client.stations.ok", id: f.id, workspace: f.workspace, stations });

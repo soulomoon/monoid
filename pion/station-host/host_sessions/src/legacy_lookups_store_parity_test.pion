@@ -1,0 +1,450 @@
+///| Parity tests for:
+///| - `station/test/legacy-closed-index-store.test.ts` (empty scope 0-query, delete/reopen cleanup,
+///|   external-writer WAL snapshot isolation, chatMarks reader retry via bring_on, short-chat bypass,
+///|   sparse-window closed_cards_at bypass, unrelated 64-bit keys, text time 'later', out-of-window 64-bit key)
+///| - `station/test/legacy-people-since-store.test.ts` (PEOPLE_TIME_PENDING + WAL snapshot isolation,
+///|   short-chat & long-chat short-card bypass, bounded vm_steps 200 vs 2000 + full-scan counterexample,
+///|   text time 'later' + 64-bit key, 64 vs 65 card threshold, chatMarks reader retry via bring_on)
+
+import "base_codec"
+import "builders_core"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn w6lk_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("legacy-lookups-store failed: " + msg)
+  }
+}
+
+fn w6lk_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn w6lk_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+fn w6lk_temp_dir(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  w6lk_must(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn w6lk_rm_db(dir : String, path : String) -> Unit {
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn w6lk_seed_closed_old_store(path : String) -> Unit {
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  w6lk_exec(
+    db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','first',1),(2,'ember','CHAT','second',1);",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for tid in 1..<3 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(?1,1,'message','agent','a','choose',1,'{\"type\":\"text\"}')",
+        [base_codec::json_int(tid)],
+      )?
+      let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,1,'p',100)", [base_codec::json_int(tid)])?
+      for n in 2..<201 {
+        let _ = t.run(
+          "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,'p',?3)",
+          [base_codec::json_int(tid), base_codec::json_int(n), base_codec::json_int(n % 3)],
+        )?
+      }
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed closed: " + e.message)
+  }
+  w6lk_exec(db, "DROP INDEX IF EXISTS closed_cards_thread_at;")
+  db.close()
+}
+
+test "parity(legacy-closed-index-store): empty scope 0-query, WAL snapshot, chatMarks retry, short/sparse bypass, text time, 64-bit keys" {
+  // 1. Empty answer scope does not query the database
+  let mem = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let mut empty_queries = 0
+  mem.db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit { empty_queries += 1 }))
+  let empty_res = match readops_chats::answers_since(mem.db, base_codec::json_int(50), []) {
+    Ok(xs) => xs
+    Err(e) => panic("empty answers_since: " + readops_core::read_error_message(e))
+  }
+  mem.db.set_query_observer(None)
+  w6lk_must(empty_res.length() == 0 && empty_queries == 0, "empty scope must execute 0 DB queries")
+  mem.db.close()
+
+  // 2. Old prepared writes, CLOSED_CARDS_PENDING payload, WAL read snapshot isolation, and chatMarks reader retry
+  let dir = w6lk_temp_dir("w6-closed-store")
+  let path = dir + "/stillfail.db"
+  w6lk_seed_closed_old_store(path)
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("reopen: " + e.message) }
+  let db = st.db
+  w6lk_must(read_indexes(db).is_ok(), "read_indexes people")
+  while !(match builders_core::card_posts_step(db, 1L, limit=128) { Ok(d) => d; Err(e) => panic("card_posts_step: " + step_err(e)) }) {}
+  w6lk_must(read_indexes(db).is_ok(), "read_indexes")
+  let old = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach old: " + e.message) }
+  match readops_chats::answers_since(db, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Err(readops_core::ReadError::Refused(503, m)) => {
+      w6lk_must(m.starts_with(readops_chats::CLOSED_CARDS_PENDING), "expected CLOSED_CARDS_PENDING, got " + m)
+      w6lk_must(m.contains("1") && m.contains("2"), "pending payload lists both threads: " + m)
+    }
+    _ => panic("expected CLOSED_CARDS_PENDING before preparation")
+  }
+  // Partial step + concurrent external writes
+  w6lk_must(builders_core::closed_cards_step(db, 1L, limit=2) is Ok(false), "partial step limit=2")
+  w6lk_exec(
+    old,
+    "INSERT OR REPLACE INTO closed_cards(thread,n,viewer,at) VALUES(1,1,'new-person',125),(1,201,'p',110);",
+  )
+  // Wire sessions for chatMarks reader retry via answer_read_at_with_cancel -> bring_on
+  w6lk_exec(
+    db,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s0','w','ember','thread','claude','cc','/w/s0','s0',1,1),('s1','w','ember','thread','claude','cc','/w/s1','s1',1,1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s0','ember',1),(2,'s1','ember',1);",
+  )
+  let viewer = base_codec::json_obj([
+    ("sub", base_codec::json_str("me")),
+    ("email", base_codec::json_str("me")),
+    ("name", base_codec::json_str("Me")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str("w")),
+    ("home", base_codec::json_bool(true)),
+    ("device", base_codec::json_str("d")),
+  ])
+  let mark_scope = base_codec::json_obj([
+    ("sessions", base_codec::json_arr([base_codec::json_str("s0"), base_codec::json_str("s1")])),
+    ("threads", base_codec::json_arr([sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)])),
+  ])
+  if !host_shim::shell_active() {
+    let _ = host_shim::start(station_sys::tmpdir(), false)
+  }
+  let rep = answer_read_at_with_cancel(
+    db,
+    dir,
+    Map::new(),
+    "en",
+    "chatMarks",
+    [("viewer", viewer), ("scope", mark_scope)],
+    1000L,
+    host_runtime::CancelToken::new(),
+  )
+  w6lk_must(rep.status == 200, "chatMarks reader retry must succeed with 200, got " + rep.status.to_string() + " body=" + rep.body)
+  w6lk_must(w6lk_count(db, "SELECT COUNT(*) AS n FROM legacy_closed_scopes WHERE complete=1 AND thread IN (1,2)", []) == 2, "both threads prepared by bring_on")
+
+  // WAL snapshot isolation during external write
+  let snap = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach snap: " + e.message) }
+  w6lk_exec(snap, "BEGIN;")
+  let before = match readops_chats::answers_since(snap, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("snap before: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(before.length() == 2, "2 answers before external write")
+  w6lk_exec(old, "INSERT OR REPLACE INTO closed_cards(thread,n,viewer,at) VALUES(2,1,'later',150);")
+  let during = match readops_chats::answers_since(snap, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("snap during: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(during.length() == before.length(), "snapshot sees unchanged answer count")
+  w6lk_must(sql_db::stringify_json(during[1].at) == sql_db::stringify_json(before[1].at), "snapshot keeps old at=100 for thread 2")
+  w6lk_exec(snap, "COMMIT;")
+  let after = match readops_chats::answers_since(snap, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("snap after: " + readops_core::read_error_message(e))
+  }
+  let mut saw_150 = false
+  for a in after {
+    if sql_db::stringify_json(a.at) == "150" {
+      saw_150 = true
+    }
+  }
+  w6lk_must(saw_150, "after COMMIT sees updated at=150")
+
+  // 3. Short old chat bypass (no legacy_closed_scopes row), text time 'later', and out-of-window 64-bit key
+  w6lk_exec(
+    db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(3,'ember','CHAT','short',1),(4,'ember','CHAT','text-time',1),(5,'ember','CHAT','i64-old',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(3,1,'message','agent','a','choose',1,'{\"type\":\"text\"}'),(4,1,'message','agent','a','choose',1,'{\"type\":\"text\"}');" +
+    "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(3,1,'p',100),(4,1,'p','later'),(5,9223372036854775806,'p',0);",
+  )
+  let short_ans = match readops_chats::answers_since(db, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(3L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("short answers_since: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(short_ans.length() == 2, "short chat + prepared chat answered")
+  w6lk_must(w6lk_count(db, "SELECT COUNT(*) AS n FROM legacy_closed_scopes WHERE thread=3", []) == 0, "short chat does not create legacy_closed_scopes")
+  let text_ans = match readops_chats::answers_since(db, base_codec::json_int(50), [sql_db::int64_to_json(4L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("text-time answers_since: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(text_ans.length() == 1, "SQLite text time 'later' > 50 returns 1 answer")
+  let i64_ans = match readops_chats::answers_since(db, base_codec::json_int(50), [sql_db::int64_to_json(5L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("i64-old answers_since: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(i64_ans.length() == 0, "out-of-window 64-bit key returns 0 answers without decode error")
+  snap.close()
+  old.close()
+  db.close()
+  w6lk_rm_db(dir, path)
+
+  // 4. Sparse-window closed_cards_at bypass without preparing long chat + unrelated 64-bit thread/n/at/rowid
+  let dir2 = w6lk_temp_dir("w6-closed-sparse")
+  let path2 = dir2 + "/stillfail.db"
+  w6lk_seed_closed_old_store(path2)
+  let ext = match sql_db::Db::attach(path2) { Ok(d) => d; Err(e) => panic("attach ext: " + e.message) }
+  w6lk_exec(ext, "CREATE INDEX closed_cards_at ON closed_cards(at);")
+  ext.close()
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("reopen2: " + e.message) }
+  let db2 = st2.db
+  w6lk_must(read_indexes(db2).is_ok(), "read_indexes2")
+  let sparse = match readops_chats::answers_since(db2, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("sparse answers_since: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(sparse.length() == 2, "sparse window answers both long threads")
+  let has_scopes2 = match db2.has_schema("table", "legacy_closed_scopes") { Ok(b) => b; Err(_) => false }
+  w6lk_must(!has_scopes2 || w6lk_count(db2, "SELECT COUNT(*) AS n FROM legacy_closed_scopes", []) == 0, "sparse window prepares 0 scopes")
+  // Unrelated 64-bit thread, n, time, rowid do not fail sparse-window query for thread 1
+  w6lk_exec(
+    db2,
+    "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(9223372036854775806,999,'p',100),(2,9223372036854775806,'p',100),(2,998,'p',9223372036854775806);" +
+    "INSERT INTO closed_cards(rowid,thread,n,viewer,at) VALUES(9223372036854775806,2,997,'p',100);",
+  )
+  let sparse1 = match readops_chats::answers_since(db2, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("sparse1 with 64-bit unrelated: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(sparse1.length() == 1, "unrelated 64-bit rows ignored by sparse window")
+  db2.close()
+  w6lk_rm_db(dir2, path2)
+}
+
+fn w6lk_seed_people_old_store(path : String, short_first : Bool) -> Unit {
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  w6lk_exec(
+    db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','first',1),(2,'ember','CHAT','second',1);",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for tid in 1..<3 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(?1,1,'message','agent','a','choose',1,'{\"type\":\"text\"}')",
+        [base_codec::json_int(tid)],
+      )?
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(?1,2,'message','person','p','answer',100,NULL)",
+        [base_codec::json_int(tid)],
+      )?
+      if !short_first || tid != 1 {
+        for n in 3..<201 {
+          let card = if !short_first && n <= 66 { base_codec::json_str("{\"type\":\"text\"}") } else { base_codec::json_null() }
+          let _ = t.run(
+            "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(?1,?2,'message','agent','a','ordinary',1,?3)",
+            [base_codec::json_int(tid), base_codec::json_int(n), card],
+          )?
+        }
+      }
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed people: " + e.message)
+  }
+  w6lk_exec(db, "DROP INDEX IF EXISTS entries_people_since;")
+  db.close()
+}
+
+test "parity(legacy-people-since-store): 64 vs 65 card threshold, short-card bounded vm_steps (200 vs 2000), WAL snapshot, chatMarks retry" {
+  // 1. Exact 64 vs 65 card bypass threshold + text time 'later' + out-of-window 64-bit key
+  let dir = w6lk_temp_dir("w6-people-limit")
+  let path = dir + "/stillfail.db"
+  w6lk_seed_people_old_store(path, true)
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("reopen: " + e.message) }
+  let db = st.db
+  w6lk_must(read_indexes(db).is_ok(), "read_indexes people")
+  while !(match builders_core::card_posts_step(db, 1L, limit=128) { Ok(d) => d; Err(e) => panic("card_posts_step: " + step_err(e)) }) {}
+  // Short chat answers without preparing legacy_people_time_scopes
+  let a0 = match readops_chats::answers_since(db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("short people answers_since: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(a0.length() == 1, "short chat has 1 answer")
+  let has_ps_scopes = match db.has_schema("table", "legacy_people_time_scopes") { Ok(b) => b; Err(_) => false }
+  w6lk_must(!has_ps_scopes || w6lk_count(db, "SELECT COUNT(*) AS n FROM legacy_people_time_scopes WHERE thread=1", []) == 0, "short chat creates no scope")
+
+  // Text time 'later' and out-of-window 64-bit key
+  w6lk_exec(
+    db,
+    "UPDATE entries SET at='later' WHERE thread=1 AND n=2;" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,9223372036854775806,'message','person','p','old',0);",
+  )
+  let a_text = match readops_chats::answers_since(db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("text people answers_since: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(a_text.length() == 1, "text time 'later' > 50 returns 1 answer")
+  w6lk_exec(db, "DELETE FROM entries WHERE thread=1 AND n=9223372036854775806; UPDATE entries SET at=100 WHERE thread=1 AND n=2;")
+
+  // 64 cards total (n=1 + n=3..65) succeed immediately; adding 65th card (n=66) throws PEOPLE_TIME_PENDING
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 3..<66 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(1,?1,'message','agent','a','ordinary',1,'{\"type\":\"text\"}')",
+        [base_codec::json_int(n)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed 64 cards: " + e.message)
+  }
+  let a64 = match readops_chats::answers_since(db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("64 cards must succeed: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(a64.length() == 1, "64 cards answered immediately")
+  w6lk_exec(db, "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(1,66,'message','agent','a','ordinary',1,'{\"type\":\"text\"}');")
+  match readops_chats::answers_since(db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Err(readops_core::ReadError::Refused(503, m)) => {
+      w6lk_must(m.starts_with(readops_chats::PEOPLE_TIME_PENDING), "65 cards must throw PEOPLE_TIME_PENDING, got " + m)
+    }
+    _ => panic("65 cards must fail with PEOPLE_TIME_PENDING")
+  }
+  let has_ps_scopes2 = match db.has_schema("table", "legacy_people_time_scopes") { Ok(b) => b; Err(_) => false }
+  w6lk_must(!has_ps_scopes2 || w6lk_count(db, "SELECT COUNT(*) AS n FROM legacy_people_time_scopes", []) == 0, "65-card refusal creates no scope")
+  db.close()
+  w6lk_rm_db(dir, path)
+
+  // 2. Long chat with short card history: bounded vm_steps across 200 vs 2000 ordinary entries + full-scan counterexample
+  let prod_vms : Array[Int] = []
+  let scan_vms : Array[Int] = []
+  let sizes : Array[Int] = [200, 2000]
+  for size in sizes {
+    let dsz = w6lk_temp_dir("w6-people-seek-" + size.to_string())
+    let psz = dsz + "/stillfail.db"
+    w6lk_seed_people_old_store(psz, true)
+    let ssz = match station_store::Store::open(psz) { Ok(s) => s; Err(e) => panic("reopen sz: " + e.message) }
+    let dbsz = ssz.db
+    w6lk_must(read_indexes(dbsz).is_ok(), "read_indexes sz")
+    while !(match builders_core::card_posts_step(dbsz, 1L, limit=128) { Ok(d) => d; Err(e) => panic("card_posts_step sz: " + step_err(e)) }) {}
+    match dbsz.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 3..<(size + 1) {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','agent','a','ordinary',1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed ordinary: " + e.message)
+    }
+    let mut vm = 0
+    dbsz.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { vm += v }))
+    let ans = match readops_chats::answers_since(dbsz, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+      Ok(xs) => xs
+      Err(e) => panic("short-card seek: " + readops_core::read_error_message(e))
+    }
+    dbsz.set_query_observer(None)
+    w6lk_must(ans.length() == 1 && vm > 0, "short-card seek answered with vm_steps > 0")
+    prod_vms.push(vm)
+
+    let mut svm = 0
+    dbsz.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { svm += v }))
+    let _ = dbsz.all("SELECT n FROM entries WHERE thread=1 AND text='ordinary'", [])
+    dbsz.set_query_observer(None)
+    scan_vms.push(svm)
+    dbsz.close()
+    w6lk_rm_db(dsz, psz)
+  }
+  w6lk_must(
+    prod_vms[1] <= prod_vms[0] * 2 + 100,
+    "short-card seek vm_steps must stay O(1): 200=" + prod_vms[0].to_string() + " 2000=" + prod_vms[1].to_string(),
+  )
+  w6lk_must(
+    scan_vms[1] > scan_vms[0] * 5,
+    "full-scan counterexample must grow >5x: 200=" + scan_vms[0].to_string() + " 2000=" + scan_vms[1].to_string(),
+  )
+
+  // 3. chatMarks reader retry via bring_on + WAL snapshot isolation on >64-card threads
+  let dir3 = w6lk_temp_dir("w6-people-retry")
+  let path3 = dir3 + "/stillfail.db"
+  w6lk_seed_people_old_store(path3, false)
+  let st3 = match station_store::Store::open(path3) { Ok(s) => s; Err(e) => panic("reopen3: " + e.message) }
+  let db3 = st3.db
+  w6lk_must(read_indexes(db3).is_ok(), "read_indexes")
+  w6lk_exec(
+    db3,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s0','w','ember','thread','claude','cc','/w/s0','s0',1,1),('s1','w','ember','thread','claude','cc','/w/s1','s1',1,1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s0','ember',1),(2,'s1','ember',1);",
+  )
+  let viewer = base_codec::json_obj([
+    ("sub", base_codec::json_str("me")),
+    ("email", base_codec::json_str("me")),
+    ("name", base_codec::json_str("Me")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str("w")),
+    ("home", base_codec::json_bool(true)),
+    ("device", base_codec::json_str("d")),
+  ])
+  let mark_scope3 = base_codec::json_obj([
+    ("sessions", base_codec::json_arr([base_codec::json_str("s0"), base_codec::json_str("s1")])),
+    ("threads", base_codec::json_arr([sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)])),
+  ])
+  if !host_shim::shell_active() {
+    let _ = host_shim::start(station_sys::tmpdir(), false)
+  }
+  let rep = answer_read_at_with_cancel(
+    db3,
+    dir3,
+    Map::new(),
+    "en",
+    "chatMarks",
+    [("viewer", viewer), ("scope", mark_scope3)],
+    1000L,
+    host_runtime::CancelToken::new(),
+  )
+  w6lk_must(rep.status == 200, "chatMarks people-since retry status 200, got " + rep.status.to_string())
+  w6lk_must(w6lk_count(db3, "SELECT COUNT(*) AS n FROM legacy_people_time_scopes WHERE complete=1 AND thread IN (1,2)", []) == 2, "both threads prepared")
+  let snap3 = match sql_db::Db::attach(path3) { Ok(d) => d; Err(e) => panic("snap3: " + e.message) }
+  let old3 = match sql_db::Db::attach(path3) { Ok(d) => d; Err(e) => panic("old3: " + e.message) }
+  w6lk_exec(snap3, "BEGIN;")
+  let s_before = match readops_chats::answers_since(snap3, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("snap3 before: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(s_before.length() == 2, "2 answers in snapshot")
+  w6lk_exec(old3, "UPDATE entries SET at=0 WHERE thread=2 AND n=2;")
+  let s_during = match readops_chats::answers_since(snap3, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("snap3 during: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(s_during.length() == 2, "snapshot isolated from external update")
+  w6lk_exec(snap3, "COMMIT;")
+  let s_after = match readops_chats::answers_since(snap3, base_codec::json_int(50), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("snap3 after: " + readops_core::read_error_message(e))
+  }
+  w6lk_must(s_after.length() == 1, "after COMMIT sees thread 2 moved out of window")
+  old3.close()
+  snap3.close()
+  db3.close()
+  w6lk_rm_db(dir3, path3)
+}

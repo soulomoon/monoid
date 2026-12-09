@@ -1,0 +1,405 @@
+import "base_codec"
+import "grant_proto"
+import "sqlite_ffi"
+
+// Session-archive, expiry, and agent hand-back lifecycle for phone grants
+// (mirrors `station/src/adb/grants.ts` `archive`, `grantedOfOwner`, and `release`).
+
+fn load_session_active_phone_requests(
+  store : DevicesStore,
+  session : String,
+) -> Result[Array[grant_proto::PhoneRequestRecord], String] {
+  let stmt = match store.db.prepare(
+    "SELECT body FROM adb_requests WHERE session = ?1 AND status IN ('pending', 'granted') ORDER BY rowid ASC",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(sql_err(e))
+  }
+  let _ = stmt.bind_text(1, session)
+  let out : Array[grant_proto::PhoneRequestRecord] = []
+  while stmt.step() == sqlite_ffi::SQLITE_ROW {
+    let raw = stmt.column_text(0)
+    match grant_proto::PhoneRequestRecord::from_json(raw) {
+      Ok(r) => out.push(r)
+      Err(e) => {
+        let _ = stmt.finalize()
+        return Err("corrupt adb_requests row: " + e.to_string())
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  Ok(out)
+}
+
+let OWNER_GRANTED_PHONE_REQUESTS_SQL : String =
+"SELECT body FROM adb_requests WHERE owner = ?1 AND status = 'granted' ORDER BY rowid ASC"
+
+fn load_owner_granted_phone_requests(
+  store : DevicesStore,
+  owner_lc : String,
+) -> Result[Array[grant_proto::PhoneRequestRecord], String] {
+  let stmt = match store.db.prepare(OWNER_GRANTED_PHONE_REQUESTS_SQL) {
+    Ok(s) => s
+    Err(e) => return Err(sql_err(e))
+  }
+  let _ = stmt.bind_text(1, owner_lc)
+  let out : Array[grant_proto::PhoneRequestRecord] = []
+  while stmt.step() == sqlite_ffi::SQLITE_ROW {
+    let raw = stmt.column_text(0)
+    match grant_proto::PhoneRequestRecord::from_json(raw) {
+      Ok(r) => out.push(r)
+      Err(e) => {
+        let _ = stmt.finalize()
+        return Err("corrupt adb_requests row: " + e.to_string())
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  Ok(out)
+}
+
+/// Ends all granted phone requests (`why: "archived"`) and denies all pending phone requests
+/// when `session` is archived, tearing down active displays/servers/tunnels and emitting `adb-grant`.
+fn end_session_phone_grants_on_archive(
+  store : DevicesStore,
+  doors : Map[String, ActiveDoor],
+  phones : Map[String, ActivePhone],
+  phone_displays : Option[PhoneDisplays],
+  grant_servers : Option[GrantServers],
+  event_subs : Array[DeviceEventsQueue],
+  session : String,
+  now_ms : Int64,
+  workspace : Option[String] = None,
+) -> Unit {
+  let rows = match load_session_active_phone_requests(store, session) {
+    Ok(rs) => rs
+    Err(_) => return
+  }
+  if rows.length() == 0 { return }
+  let ws = match workspace {
+    Some(w) if w != "" => w
+    _ => store.session_workspace(session).unwrap_or(None).unwrap_or(store.home_workspace)
+  }
+  for rec in rows {
+    let owner_lc = ascii_lower(rec.owner)
+    match rec.status {
+      grant_proto::GrantStatus::Pending => {
+        let denied = grant_proto::PhoneRequestRecord::{
+          ..rec,
+          status: grant_proto::GrantStatus::Denied,
+          grant_scope: None,
+          exp: None,
+          why: None,
+          last_used_at: None,
+          signed: None,
+        }
+        if store.settle_phone_request_atomic(denied, true, true, owner_lc, now_ms, None).is_ok() {
+          let _ = store.replay_card_outcomes(now_ms)
+          emit_device_event(event_subs, DeviceEvent::{
+            name: "adb-grant",
+            data_json: phone_request_shown_json(store, denied),
+            workspace: ws,
+            email: owner_lc,
+            key: "adb-grant\u{0}" + denied.id,
+          })
+        }
+      }
+      grant_proto::GrantStatus::Granted => {
+        let ended = grant_proto::PhoneRequestRecord::{
+          ..rec,
+          status: grant_proto::GrantStatus::Ended,
+          why: Some("archived"),
+          last_used_at: None,
+        }
+        if store.settle_phone_request_atomic(ended, false, true, owner_lc, now_ms, None).is_ok() {
+          let _ = store.replay_card_outcomes(now_ms)
+          let _ = revoke_grant_teardown(phone_displays, grant_servers, doors, phones, ended.id, owner_lc, ws)
+          emit_device_event(event_subs, DeviceEvent::{
+            name: "adb-grant",
+            data_json: phone_request_shown_json(store, ended),
+            workspace: ws,
+            email: owner_lc,
+            key: "adb-grant\u{0}" + ended.id,
+          })
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+/// Internal owner grant read: ends expired/idle grants (emitting workspace-scoped `adb-grant`),
+/// and returns remaining live grants WITHOUT recording them in `store.titles` (unseen grants
+/// must not trigger title notifications on rename).
+fn expire_owner_grants(
+  store : DevicesStore,
+  owner_email : String,
+  now_ms : Int64,
+  event_subs : Array[DeviceEventsQueue],
+) -> Result[Array[grant_proto::PhoneRequestRecord], String] {
+  let owner_lc = ascii_lower(owner_email)
+  let rows = load_owner_granted_phone_requests(store, owner_lc)?
+  let live : Array[grant_proto::PhoneRequestRecord] = []
+  let now_secs = now_ms / 1000L
+  for rec in rows {
+    if is_phone_grant_live(rec, now_ms) {
+      live.push(rec)
+    } else {
+      let why = match rec.grant_scope {
+        Some(grant_proto::GrantScope::Idle) if rec.exp.unwrap_or(0L) > now_secs => "idle"
+        _ => "expired"
+      }
+      let ended = grant_proto::PhoneRequestRecord::{
+        ..rec,
+        status: grant_proto::GrantStatus::Ended,
+        why: Some(why),
+        last_used_at: None,
+      }
+      let ws = store.session_workspace(rec.session).unwrap_or(None).unwrap_or(store.home_workspace)
+      if store.settle_phone_request_atomic(ended, false, true, owner_lc, now_ms, None).is_ok() {
+        let _ = store.replay_card_outcomes(now_ms)
+        emit_device_event(event_subs, DeviceEvent::{
+          name: "adb-grant",
+          data_json: phone_request_shown_json(store, ended),
+          workspace: ws,
+          email: owner_lc,
+          key: "adb-grant\u{0}" + ended.id,
+        })
+      }
+    }
+  }
+  Ok(live)
+}
+
+/// Agent hands back phone grant(s) for `session` (optionally scoped to one `owner_filter`).
+/// Granted rows transition to `Ended` (`why: "released"` -> `"agent 已交还"`); pending rows transition to `Denied`.
+fn release_session_phone_grants(
+  store : DevicesStore,
+  session : String,
+  owner_filter : Option[String],
+  now_ms : Int64,
+  event_subs : Array[DeviceEventsQueue],
+  doors : Option[Map[String, ActiveDoor]] = None,
+  phones : Option[Map[String, ActivePhone]] = None,
+  phone_displays : Option[PhoneDisplays] = None,
+  grant_servers : Option[GrantServers] = None,
+) -> Result[Array[grant_proto::PhoneRequestRecord], String] {
+  let filter_lc = match owner_filter {
+    Some(o) if o.trim() != "" => Some(ascii_lower(o.trim()))
+    _ => None
+  }
+  let rows = load_session_active_phone_requests(store, session)?
+  let ws = store.session_workspace(session).unwrap_or(None).unwrap_or(store.home_workspace)
+  let released : Array[grant_proto::PhoneRequestRecord] = []
+  for rec in rows {
+    let owner_lc = ascii_lower(rec.owner)
+    match filter_lc {
+      Some(want) if owner_lc != want => continue
+      _ => ()
+    }
+    match rec.status {
+      grant_proto::GrantStatus::Pending => {
+        let denied = grant_proto::PhoneRequestRecord::{
+          ..rec,
+          status: grant_proto::GrantStatus::Denied,
+          grant_scope: None,
+          exp: None,
+          why: None,
+          last_used_at: None,
+          signed: None,
+        }
+        store.settle_phone_request_atomic(denied, true, true, owner_lc, now_ms, None)?
+        let _ = store.replay_card_outcomes(now_ms)
+        emit_device_event(event_subs, DeviceEvent::{
+          name: "adb-grant",
+          data_json: phone_request_shown_json(store, denied),
+          workspace: ws,
+          email: owner_lc,
+          key: "adb-grant\u{0}" + denied.id,
+        })
+        released.push(denied)
+      }
+      grant_proto::GrantStatus::Granted => {
+        let ended = grant_proto::PhoneRequestRecord::{
+          ..rec,
+          status: grant_proto::GrantStatus::Ended,
+          why: Some("released"),
+          last_used_at: None,
+        }
+        store.settle_phone_request_atomic(ended, false, true, owner_lc, now_ms, None)?
+        let _ = store.replay_card_outcomes(now_ms)
+        match (doors, phones) {
+          (Some(ds), Some(ps)) => { let _ = revoke_grant_teardown(phone_displays, grant_servers, ds, ps, ended.id, owner_lc, ws) }
+          _ => ()
+        }
+        emit_device_event(event_subs, DeviceEvent::{
+          name: "adb-grant",
+          data_json: phone_request_shown_json(store, ended),
+          workspace: ws,
+          email: owner_lc,
+          key: "adb-grant\u{0}" + ended.id,
+        })
+        released.push(ended)
+      }
+      _ => ()
+    }
+  }
+  Ok(released)
+}
+
+/// Checks whether a pending phone request can be reused or re-asked without scanning all threads:
+/// - If the original thread is still joined by `rec.session`, reuse and reask both succeed (0 latest-thread scans).
+/// - If the original thread is gone, `reask == true` fails with `"original conversation is no longer available"`.
+/// - For `reask == false`, any other active joined thread permits reuse; if none exist, fails with `"no chat to ask in"`.
+fn DevicesStore::can_reuse_pending_phone_request(
+  self : DevicesStore,
+  rec : grant_proto::PhoneRequestRecord,
+  reask : Bool,
+) -> Result[Bool, String] {
+  if !table_exists_in_tx(self.db, "thread_sessions") { return Ok(true) }
+  match rec.thread {
+    Some(tid) => {
+      let s1 = match self.db.prepare("SELECT 1 FROM thread_sessions WHERE session = ?1 AND thread = ?2 AND left_at IS NULL LIMIT 1") {
+        Ok(s) => s
+        Err(e) => return Err(sql_err(e))
+      }
+      let _ = s1.bind_text(1, rec.session)
+      let _ = s1.bind_int64(2, tid)
+      let orig_ok = s1.step() == sqlite_ffi::SQLITE_ROW
+      let _ = s1.finalize()
+      if orig_ok { return Ok(true) }
+      if reask { return Err("original conversation is no longer available") }
+    }
+    None => ()
+  }
+  let s2 = match self.db.prepare("SELECT 1 FROM thread_sessions WHERE session = ?1 AND left_at IS NULL LIMIT 1") {
+    Ok(s) => s
+    Err(e) => return Err(sql_err(e))
+  }
+  let _ = s2.bind_text(1, rec.session)
+  let any_joined = s2.step() == sqlite_ffi::SQLITE_ROW
+  let _ = s2.finalize()
+  if !any_joined {
+    return Err("no chat to ask in")
+  }
+  Ok(true)
+}
+
+/// Re-asks an existing pending phone request by posting a fresh actionable card in its original thread
+/// after its previous card stopped waiting, refusing if another unclosed card is pending in that thread.
+fn DevicesStore::reask_phone_request_with_card(
+  self : DevicesStore,
+  session : String,
+  owner_email : String,
+  reason : String,
+  at_ms : Int64,
+) -> Result[grant_proto::PhoneRequestRecord, String] {
+  let owner_lc = ascii_lower(owner_email)
+  let existing = match self.find_pending_phone_request(session, owner_lc)? {
+    Some(r) => r
+    None => return Err("no pending phone request to reask")
+  }
+  let _ = self.can_reuse_pending_phone_request(existing, true)?
+  let tid = match existing.thread {
+    Some(t) => t
+    None => return Err("original conversation is no longer available")
+  }
+  let mut updated = existing
+  self.with_immediate_tx(fn() -> Result[Unit, String] {
+    if table_exists_in_tx(self.db, "entries") {
+      // Match Node: if this request's own card is still open & actionable, reuse it (1 -> 1, 0 closed).
+      let own_ts = existing.card_ts.unwrap_or("")
+      if own_ts != "" {
+        let own_chk = match self.db.prepare(
+          "SELECT 1 FROM entries e WHERE e.thread = ?1 AND e.ts = ?2 AND e.card IS NOT NULL AND NOT EXISTS (SELECT 1 FROM closed_cards c WHERE c.thread = e.thread AND c.n = e.n) LIMIT 1",
+        ) {
+          Ok(s) => s
+          Err(e) => return Err(sql_err(e))
+        }
+        let _ = own_chk.bind_int64(1, tid)
+        let _ = own_chk.bind_text(2, own_ts)
+        let own_open = own_chk.step() == sqlite_ffi::SQLITE_ROW
+        let _ = own_chk.finalize()
+        if own_open {
+          return Ok(())
+        }
+      }
+      // Own card is closed/absent: refuse if another unclosed card is still pending in this thread.
+      let chk = match self.db.prepare(
+        "SELECT 1 FROM entries e WHERE e.thread = ?1 AND e.card IS NOT NULL AND NOT EXISTS (SELECT 1 FROM closed_cards c WHERE c.thread = e.thread AND c.n = e.n) LIMIT 1",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(sql_err(e))
+      }
+      let _ = chk.bind_int64(1, tid)
+      let other_pending = chk.step() == sqlite_ffi::SQLITE_ROW
+      let _ = chk.finalize()
+      if other_pending {
+        return Err("Another card is pending")
+      }
+      let s_max = match self.db.prepare("SELECT COALESCE(MAX(n), 0) + 1 FROM entries WHERE thread = ?1") {
+        Ok(s) => s
+        Err(e) => return Err(sql_err(e))
+      }
+      let _ = s_max.bind_int64(1, tid)
+      let next_n = if s_max.step() == sqlite_ffi::SQLITE_ROW { s_max.column_int64(0) } else { 1L }
+      let _ = s_max.finalize()
+      let card_ts = (at_ms / 1000L).to_string() + "." + next_n.to_string()
+      let use_reason = if reason.trim() != "" { reason.trim() } else { existing.reason }
+      let card_json = build_adb_pending_card_json(existing.id, owner_lc, use_reason)
+      let ins = match self.db.prepare(
+        "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at, card) VALUES (?1, ?2, 'message', ?3, 'agent', ?4, ?5, ?6, ?7)",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(sql_err(e))
+      }
+      let _ = ins.bind_int64(1, tid)
+      let _ = ins.bind_int64(2, next_n)
+      let _ = ins.bind_text(3, card_ts)
+      let _ = ins.bind_text(4, existing.session)
+      let _ = ins.bind_text(5, "请求使用手机进行 ADB 调试：" + use_reason)
+      let _ = ins.bind_int64(6, at_ms)
+      let _ = ins.bind_text(7, card_json)
+      let rc = ins.step()
+      let _ = ins.finalize()
+      if rc != sqlite_ffi::SQLITE_DONE {
+        return Err("insert reask adb card failed: " + self.db.errmsg())
+      }
+      updated = grant_proto::PhoneRequestRecord::{ ..existing, card_ts: Some(card_ts) }
+      let up = match self.db.prepare("UPDATE adb_requests SET body = ?1 WHERE id = ?2 AND status = 'pending'") {
+        Ok(s) => s
+        Err(e) => return Err(sql_err(e))
+      }
+      let _ = up.bind_text(1, updated.to_json())
+      let _ = up.bind_text(2, updated.id)
+      let rc2 = up.step()
+      let _ = up.finalize()
+      if rc2 != sqlite_ffi::SQLITE_DONE || self.db.changes() != 1 {
+        return Err("the request is no longer pending")
+      }
+    }
+    Ok(())
+  })?
+  Ok(updated)
+}
+
+pub fn DevicesService::notify_session_archived(self : DevicesService, session : String, workspace : Option[String] = None) -> Unit {
+  let _ = self.mailbox.send(DeviceCommand::SessionArchived(session, workspace))
+}
+
+pub fn DevicesService::release_phone_grants(self : DevicesService, session : String, owner_filter : Option[String], at_ms : Int64) -> Result[Int, String] {
+  let reply : Channel[Result[Int, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::ReleasePhoneGrants(session, owner_filter, at_ms, reply)) {
+    return Err("devices actor stopped")
+  }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+pub fn DevicesService::reask_phone_grant(self : DevicesService, session : String, owner_email : String, reason : String, at_ms : Int64) -> Result[grant_proto::PhoneRequestRecord, String] {
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::ReaskPhoneGrant(session, owner_email, reason, at_ms, reply)) {
+    return Err("devices actor stopped")
+  }
+  let raw = reply.recv().unwrap_or(Err("devices actor stopped"))?
+  grant_proto::PhoneRequestRecord::from_json(raw)
+}

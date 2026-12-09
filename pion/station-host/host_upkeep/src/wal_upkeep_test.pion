@@ -1,0 +1,244 @@
+// Tests for production `wal_checkpoint_if_over_cap` wired into `host_upkeep::UpkeepHandle::start_forewarn_patrol`.
+
+test "parity(storage-classes): host_upkeep wal_checkpoint_if_over_cap skips within cap, fails on active reader BUSY, and truncates WAL once clear" {
+  let dir = station_sys::tmpdir() + "/host-upkeep-wal-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  fw_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let db_path = dir + "/stillfail.db"
+  let wal_path = dir + "/stillfail.db-wal"
+
+  let writer = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match writer.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);") {
+    Ok(_) => ()
+    Err(e) => panic("setup db: " + e.message)
+  }
+  for i in 0..<120 {
+    let sql = "INSERT INTO items (id, body) VALUES (" + i.to_string() + ", 'payload-" + i.to_string() + "-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');"
+    match writer.exec(sql) {
+      Ok(_) => ()
+      Err(e) => panic("insert: " + e.message)
+    }
+  }
+  let wal_before = wal_file_size(wal_path).unwrap_or(0L)
+  fw_assert(wal_before > 0L, "wal grew after inserts")
+
+  let ckpt_db = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_NO_MUTEX, 0) {
+    Ok(d) => d
+    Err(e) => panic("open ckpt_db: " + e.message)
+  }
+
+  // 1. Within station_jobs::WAL_CAP: no checkpoint triggered.
+  match wal_checkpoint_if_over_cap(ckpt_db, dir) {
+    Ok(ran) => fw_assert(!ran, "should not checkpoint within station_jobs::WAL_CAP")
+    Err(e) => panic("within cap: " + e)
+  }
+  fw_assert(wal_file_size(wal_path).unwrap_or(0L) == wal_before, "wal size unchanged within cap")
+
+  // 2. Second SQLite connection holding an active read transaction: TRUNCATE must NOT report Ok(true).
+  let reader = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READONLY | sqlite_ffi::OPEN_NO_MUTEX, 0) {
+    Ok(d) => d
+    Err(e) => panic("open reader: " + e.message)
+  }
+  let _ = reader.exec("BEGIN;")
+  let stmt = match reader.prepare("SELECT COUNT(*) FROM items;") {
+    Ok(s) => s
+    Err(e) => panic("prepare reader: " + e.message)
+  }
+  let _ = stmt.step()
+
+  match wal_checkpoint_if_over_cap(ckpt_db, dir, cap=1L, temp_busy_ms=20) {
+    Ok(_) => panic("active reader BUSY must not report Ok(true)")
+    Err(msg) => fw_assert(msg.contains("wal checkpoint incomplete"), "expected incomplete error, got: " + msg)
+  }
+  fw_assert(wal_file_size(wal_path).unwrap_or(0L) > 0L, "wal must remain non-empty while reader holds read mark")
+
+  // Release the reader's read mark and close it.
+  stmt.finalize()
+  let _ = reader.exec("END;")
+  reader.close()
+
+  // 3. Past cap once reader is clear: truncates WAL to 0 bytes while preserving all 120 rows.
+  match wal_checkpoint_if_over_cap(ckpt_db, dir, cap=1L, temp_busy_ms=100) {
+    Ok(ran) => fw_assert(ran, "should checkpoint past cap once clear")
+    Err(e) => panic("past cap: " + e)
+  }
+  fw_assert(wal_file_size(wal_path).unwrap_or(0L) == 0L, "wal truncated to 0")
+  let row = match writer.first("SELECT COUNT(*) AS n FROM items", []) {
+    Ok(Some(r)) => r
+    Ok(None) => panic("missing count row")
+    Err(e) => panic("count: " + e.message)
+  }
+  let count = match row.get("n") {
+    Some(base_codec::Json::Num(d, _)) => d.to_int64()
+    _ => 0L
+  }
+  fw_assert(count == 120L, "all 120 rows preserved")
+
+  ckpt_db.close()
+  writer.close()
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(wal_path)
+  let _ = station_sys::unlink(dir + "/stillfail.db-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn sm_find_repo_root() -> String {
+  let cwd = station_sys::getcwd().unwrap_or(".")
+  let mut cur = cwd
+  for _ in 0..<8 {
+    if station_sys::lstat_raw(cur + "/pion/station-main/packages/station_jobs/src/storage_manifest.pion").is_some() {
+      return cur
+    }
+    let bs = cur.to_bytes()
+    let mut slash = -1
+    let mut idx = bs.length() - 1
+    while idx >= 0 {
+      if (bs[idx].to_int() & 0xFF) == 47 {
+        slash = idx
+        break
+      }
+      idx -= 1
+    }
+    if slash <= 0 { break }
+    cur = cur.slice(0, slash)
+  }
+  panic("could not locate monoid repo root from cwd=" + cwd)
+}
+
+fn sm_byte(bytes : Bytes, idx : Int) -> Int {
+  bytes[idx].to_int() & 0xFF
+}
+
+fn sm_is_ident_char(ch : Int) -> Bool {
+  (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95
+}
+
+fn sm_scan_data_joins_in_text(text : String, rel_path : String, out : Array[(String, String)]) -> Unit {
+  let bytes = text.to_bytes()
+  let n = bytes.length()
+  let mut i = 0
+  while i + 7 < n {
+    let mut matched_len = 0
+    if sm_byte(bytes, i) == 100 && sm_byte(bytes, i + 1) == 97 && sm_byte(bytes, i + 2) == 116 && sm_byte(bytes, i + 3) == 97 {
+      let prev_ok = i == 0 || !sm_is_ident_char(sm_byte(bytes, i - 1))
+      if prev_ok {
+        if i + 8 <= n && sm_byte(bytes, i + 4) == 95 && sm_byte(bytes, i + 5) == 100 && sm_byte(bytes, i + 6) == 105 && sm_byte(bytes, i + 7) == 114 {
+          if i + 8 == n || !sm_is_ident_char(sm_byte(bytes, i + 8)) {
+            matched_len = 8
+          }
+        } else if i + 4 == n || !sm_is_ident_char(sm_byte(bytes, i + 4)) {
+          matched_len = 4
+        }
+      }
+    }
+    if matched_len > 0 {
+      let mut j = i + matched_len
+      while j < n && (sm_byte(bytes, j) == 32 || sm_byte(bytes, j) == 9) { j += 1 }
+      // Pattern 1: `<data> + "/<seg>..."`
+      if j < n && sm_byte(bytes, j) == 43 {
+        j += 1
+        while j < n && (sm_byte(bytes, j) == 32 || sm_byte(bytes, j) == 9) { j += 1 }
+        if j + 2 < n && sm_byte(bytes, j) == 34 && sm_byte(bytes, j + 1) == 47 {
+          let start = j + 2
+          let mut end = start
+          while end < n && sm_byte(bytes, end) != 34 && sm_byte(bytes, end) != 47 && sm_byte(bytes, end) != 92 && sm_byte(bytes, end) != 10 {
+            end += 1
+          }
+          if end > start {
+            let seg = text.slice(start, end)
+            if seg != "." && seg != ".." {
+              out.push((seg, rel_path))
+            }
+          }
+        }
+        // Pattern 2: `join([<...data>, "<seg>", ...])` (e.g. `files.join([data, "transcripts", ...])`)
+      } else if j < n && sm_byte(bytes, j) == 44 {
+        // Confirm preceded by `join([` before this `data` / `self.data` token on the same line.
+        let mut back = i
+        while back > 0 && sm_byte(bytes, back - 1) != 91 && sm_byte(bytes, back - 1) != 10 {
+          back -= 1
+        }
+        let mut has_join_bracket = false
+        if back > 0 && sm_byte(bytes, back - 1) == 91 {
+          let mut jb = back - 1
+          while jb > 0 && (sm_byte(bytes, jb - 1) == 32 || sm_byte(bytes, jb - 1) == 9) { jb -= 1 }
+          if jb >= 5 && sm_byte(bytes, jb - 1) == 40 && sm_byte(bytes, jb - 2) == 110 && sm_byte(bytes, jb - 3) == 105 && sm_byte(bytes, jb - 4) == 111 && sm_byte(bytes, jb - 5) == 106 {
+            has_join_bracket = true
+          }
+        }
+        if has_join_bracket {
+          j += 1
+          while j < n && (sm_byte(bytes, j) == 32 || sm_byte(bytes, j) == 9) { j += 1 }
+          if j + 1 < n && sm_byte(bytes, j) == 34 {
+            let start = j + 1
+            let mut end = start
+            while end < n && sm_byte(bytes, end) != 34 && sm_byte(bytes, end) != 47 && sm_byte(bytes, end) != 92 && sm_byte(bytes, end) != 10 {
+              end += 1
+            }
+            if end > start {
+              let seg = text.slice(start, end)
+              if seg != "." && seg != ".." {
+                out.push((seg, rel_path))
+              }
+            }
+          }
+        }
+      }
+      i += matched_len
+    } else {
+      i += 1
+    }
+  }
+}
+
+fn sm_walk_pion_sources(dir : String, root : String, out : Array[(String, String)]) -> Unit {
+  let names = match station_sys::read_dir(dir) {
+    Some(xs) => xs
+    None => panic("required source directory unreadable: " + dir)
+  }
+  for name in names {
+    if name == "tests" || name == "target" || name == "native" || name.starts_with(".") { continue }
+    let full = dir + "/" + name
+    match station_sys::lstat_raw(full) {
+      Some(st) if st.starts_with("dir|") => sm_walk_pion_sources(full, root, out)
+      Some(st) if st.starts_with("file|") => {
+        if name.ends_with(".pion") && !name.ends_with("_test.pion") {
+          match station_sys::read_file_strict(full) {
+            Ok(b) => {
+              let rel = if full.starts_with(root + "/") { full.slice(root.length() + 1, full.length()) } else { full }
+              sm_scan_data_joins_in_text(b.to_string(), rel, out)
+            }
+            Err(_) => panic("failed reading source file: " + full)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+test "parity(storage-classes): every top-level name Pion station joins onto <data> is registered in STORAGE_MANIFEST" {
+  let root = sm_find_repo_root()
+  let found : Array[(String, String)] = []
+  sm_walk_pion_sources(root + "/pion/station-host", root, found)
+  sm_walk_pion_sources(root + "/pion/station-main/packages", root, found)
+  sm_walk_pion_sources(root + "/pion/station/packages", root, found)
+  fw_assert(found.length() > 40, "static scan must find Pion station <data> joins, got " + found.length().to_string())
+  let mut saw_files_join_restore = false
+  let mut saw_files_join_transcripts = false
+  for pair in found {
+    if pair.0 == "restore" && pair.1.contains("pion/station/packages/") { saw_files_join_restore = true }
+    if pair.0 == "transcripts" && pair.1.contains("handover_files.pion") { saw_files_join_transcripts = true }
+  }
+  fw_assert(saw_files_join_restore, "scanner must cover files.join([data, \"restore\"]) in pion/station/packages")
+  fw_assert(saw_files_join_transcripts, "scanner must cover files.join([data, \"transcripts\", ...]) in handover_files.pion")
+  let missing : Array[String] = []
+  for pair in found {
+    if station_jobs::storage_entry(pair.0).is_none() {
+      missing.push(pair.0 + " (" + pair.1 + ")")
+    }
+  }
+  fw_assert(missing.length() == 0, "unregistered <data> paths in STORAGE_MANIFEST: " + missing.join(", "))
+}

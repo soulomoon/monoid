@@ -1,8 +1,10 @@
 import "base_codec"
 import "builders_core"
 import "host_connects"
+import "host_http"
 import "host_mesh"
 import "host_runtime"
+import "readops_core"
 import "sql_db"
 import "station_store"
 
@@ -33,26 +35,112 @@ enum PendingOverviewKind {
   WithField(String, String)
   WithIntField(String, Int)
   MergeField(String, String)
+  // The overview with a field of its own beside its fields (`POST /profiles/:id/move`'s `movedId`).
+  WithTop(String, String)
 }
 
 pub let MAX_PENDING_OVERVIEWS : Int = 32
 pub let MAX_DETACHED_WRITES : Int = 32
+pub let LOCAL_OVERVIEW_WAIT_MS : Int64 = 4000L
 
 struct PendingOverview {
   ask : host_mesh::MemberAsk
   kind : PendingOverviewKind
 }
 
+struct PendingLocalOverview {
+  done : host_http::Pending
+  deadline_ms : Int64
+}
+
 struct PendingOverviews {
   items : Array[PendingOverview]
   detached_writes : Array[PendingOverview]
+  local_gets : Array[PendingLocalOverview]
   in_flight : Map[Int64, Bool]
   mut reserved : Int
   mut failed_err : Option[String]
 }
 
 fn PendingOverviews::new() -> PendingOverviews {
-  PendingOverviews::{ items: [], detached_writes: [], in_flight: Map::new(), reserved: 0, failed_err: None }
+  PendingOverviews::{ items: [], detached_writes: [], local_gets: [], in_flight: Map::new(), reserved: 0, failed_err: None }
+}
+
+fn PendingOverviews::prune_gone_local(self : PendingOverviews) -> Unit {
+  if self.local_gets.length() == 0 {
+    return
+  }
+  let mut any_gone = false
+  for item in self.local_gets {
+    if item.done.is_gone() {
+      any_gone = true
+      break
+    }
+  }
+  if !any_gone {
+    return
+  }
+  let kept : Array[PendingLocalOverview] = []
+  for item in self.local_gets {
+    if !item.done.is_gone() {
+      kept.push(item)
+    }
+  }
+  self.local_gets.clear()
+  for item in kept { self.local_gets.push(item) }
+}
+
+fn PendingOverviews::park_local(
+  self : PendingOverviews,
+  done : host_http::Pending,
+  now_mono_ms : Int64,
+  timeout_ms~ : Int64 = LOCAL_OVERVIEW_WAIT_MS,
+) -> Bool {
+  self.prune_gone_local()
+  if self.local_gets.length() >= MAX_PENDING_OVERVIEWS {
+    return false
+  }
+  self.local_gets.push(PendingLocalOverview::{ done: done, deadline_ms: now_mono_ms + timeout_ms })
+  true
+}
+
+fn PendingOverviews::local_delay_ms(self : PendingOverviews, now_mono_ms : Int64) -> Int64 {
+  if self.local_gets.length() == 0 {
+    return -1L
+  }
+  let mut soonest = -1L
+  for item in self.local_gets {
+    if item.done.is_gone() { continue }
+    let rem = if item.deadline_ms <= now_mono_ms { 0L } else { item.deadline_ms - now_mono_ms }
+    if soonest < 0L || rem < soonest {
+      soonest = rem
+    }
+  }
+  soonest
+}
+
+fn PendingOverviews::expire_local(self : PendingOverviews, now_mono_ms : Int64) -> Unit {
+  if self.local_gets.length() == 0 {
+    return
+  }
+  self.prune_gone_local()
+  let kept : Array[PendingLocalOverview] = []
+  let expired : Array[PendingLocalOverview] = []
+  for item in self.local_gets {
+    if now_mono_ms >= item.deadline_ms {
+      expired.push(item)
+    } else {
+      kept.push(item)
+    }
+  }
+  if expired.length() == 0 {
+    return
+  }
+  self.local_gets.clear()
+  for item in kept { self.local_gets.push(item) }
+  for item in expired {
+    let _ = item.done.send(reply(503, "{\"error\":\"session counts are not ready\"}"))
+  }
 }
 
 fn PendingOverviews::len(self : PendingOverviews) -> Int {
@@ -133,12 +221,49 @@ fn format_overview_body(kind : PendingOverviewKind, ov : base_codec::Json) -> St
     Direct => base_codec::json_stringify(ov)
     WithField(k, v) => base_codec::json_stringify(base_codec::json_obj([(k, base_codec::json_str(v)), ("overview", ov)]))
     WithIntField(k, n) => base_codec::json_stringify(base_codec::json_obj([(k, base_codec::json_int(n)), ("overview", ov)]))
+    WithTop(k, v) => {
+      // (a copy: the overview built may be another answer's too)
+      let fs : Array[(String, base_codec::Json)] = []
+      match ov {
+        Obj(f) => {
+          for x in f {
+            fs.push(x)
+          }
+        }
+        _ => ()
+      }
+      base_codec::json_obj_set(fs, k, base_codec::json_str(v))
+      base_codec::json_stringify(base_codec::json_obj(fs))
+    }
     MergeField(body, field) => {
       let fs = match base_codec::json_parse(body) { Ok(Obj(f)) => f; _ => [] }
       base_codec::json_obj_set(fs, field, ov)
       base_codec::json_stringify(base_codec::json_obj(fs))
     }
   }
+}
+
+fn answer_overview_compat(ask : host_mesh::MemberAsk, kind : PendingOverviewKind, ov : base_codec::Json) -> Unit {
+  let body = format_overview_body(kind, ov)
+  if ask.method == "GET" && kind is Direct && ask.path.split("?")[0] == "/overview" {
+    let (ps, _, pb) = once_compat_project(ask.path, ask.headers, ask.body, 200, "application/json", body)
+    if ps == 200 {
+      let heads = match base_codec::json_parse(ask.headers) { Ok(h) => h; Err(_) => base_codec::json_obj([]) }
+      let rt_csv = readops_core::sorted_runtimes_csv(client_runtimes(heads))
+      let svc = if client_profile_services(heads) { "1" } else { "0" }
+      let tag = readops_core::s1a_etag("overview", viewer_json(ask.viewer), rt_csv + "|" + svc, pb)
+      let inm = match header_ci_opt(heads, "if-none-match") { Some(v) => Some(v); None => None }
+      if readops_core::if_none_match_hit(inm, tag) {
+        ask.answer_headers(304, [("etag", tag)], "")
+      } else {
+        ask.answer_headers(200, [("content-type", "application/json"), ("etag", tag)], pb)
+      }
+    } else {
+      ask.answer(ps, "application/json", pb)
+    }
+    return
+  }
+  ask.answer_projected(200, "application/json", body, once_compat_project)
 }
 
 /// Unified member overview responder for both reads (`GET /overview`) and writes (`PUT /auto-chats`, `POST /profiles`, `POST /comma/connects`, etc.).
@@ -153,7 +278,7 @@ fn PendingOverviews::answer_or_park(
   match ov {
     Ready(j) => {
       self.failed_err = None
-      ask.answer(200, "application/json", format_overview_body(kind, j))
+      answer_overview_compat(ask, kind, j)
     }
     Err(e) => ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
     NotReady => {
@@ -222,7 +347,7 @@ fn PendingOverviews::gone(self : PendingOverviews, member_token : Int64) -> Unit
   for item in kept { self.items.push(item) }
 }
 
-/// Drain all parked live requests and detached committed writes once `run_session_counts_worker` finishes.
+/// Drain all parked live requests, local GET /admin-api/overview requests, and detached committed writes once `run_session_counts_worker` finishes.
 fn PendingOverviews::drain(
   self : PendingOverviews,
   overview_for : (Option[host_mesh::Viewer]) -> OverviewBuild,
@@ -234,15 +359,33 @@ fn PendingOverviews::drain(
   self.items.clear()
   for item in self.detached_writes { batch.push(item) }
   self.detached_writes.clear()
+  let local_batch : Array[PendingLocalOverview] = []
+  for item in self.local_gets { local_batch.push(item) }
+  self.local_gets.clear()
   for item in batch {
     if err != "" {
       item.ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(err))])))
     } else {
       match overview_for(Some(item.ask.viewer)) {
-        Ready(j) => item.ask.answer(200, "application/json", format_overview_body(item.kind, j))
+        Ready(j) => answer_overview_compat(item.ask, item.kind, j)
         Err(e) => item.ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
         NotReady => item.ask.answer(503, "application/json", "{\"error\":\"session counts are not ready\"}")
       }
+    }
+  }
+  if local_batch.length() > 0 {
+    let local_reply = if err != "" {
+      reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(err))])))
+    } else {
+      match overview_for(None) {
+        Ready(j) => reply(200, base_codec::json_stringify(j))
+        Err(e) => reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+        NotReady => reply(503, "{\"error\":\"session counts are not ready\"}")
+      }
+    }
+    for item in local_batch {
+      if item.done.is_gone() { continue }
+      let _ = item.done.send(local_reply)
     }
   }
 }
@@ -250,23 +393,44 @@ fn PendingOverviews::drain(
 struct SessionCountsSinkState {
   sinks : Map[String, host_runtime::Mailbox[Request]]
   done : Map[String, String]
+  undelivered : Map[String, String]
 }
 
-let SESSION_COUNTS_SINKS : Mutex[SessionCountsSinkState] = Mutex::new(SessionCountsSinkState::{ sinks: Map::new(), done: Map::new() })
+let SESSION_COUNTS_SINKS : Mutex[SessionCountsSinkState] = Mutex::new(SessionCountsSinkState::{ sinks: Map::new(), done: Map::new(), undelivered: Map::new() })
 
 fn clear_session_counts_done(db_path : String) -> Unit {
   let st = SESSION_COUNTS_SINKS.lock()
   let _ = st.done.remove(db_path)
+  let _ = st.undelivered.remove(db_path)
   SESSION_COUNTS_SINKS.unlock()
+}
+
+fn deliver_session_counts_try(db_path : String, box : host_runtime::Mailbox[Request], err : String) -> Bool {
+  if box.try_send(Request::Profiled(ProfileDone::SessionCountsReady(0L, err))) {
+    let st = SESSION_COUNTS_SINKS.lock()
+    if st.undelivered.get(db_path) == Some(err) {
+      let _ = st.undelivered.remove(db_path)
+    }
+    SESSION_COUNTS_SINKS.unlock()
+    wake()
+    true
+  } else {
+    wake()
+    false
+  }
 }
 
 fn register_session_counts_sink(db_path : String, box : host_runtime::Mailbox[Request]) -> Unit {
   let st = SESSION_COUNTS_SINKS.lock()
   st.sinks.set(db_path, box)
   let early = st.done.get(db_path)
+  match early {
+    Some(err) => st.undelivered.set(db_path, err)
+    None => ()
+  }
   SESSION_COUNTS_SINKS.unlock()
   match early {
-    Some(err) => if box.send(Request::Profiled(ProfileDone::SessionCountsReady(0L, err))) { wake() }
+    Some(err) => { let _ = deliver_session_counts_try(db_path, box, err) }
     None => ()
   }
 }
@@ -275,17 +439,75 @@ fn unregister_session_counts_sink(db_path : String) -> Unit {
   let st = SESSION_COUNTS_SINKS.lock()
   let _ = st.sinks.remove(db_path)
   let _ = st.done.remove(db_path)
+  let _ = st.undelivered.remove(db_path)
   SESSION_COUNTS_SINKS.unlock()
 }
 
 fn notify_session_counts_done(db_path : String, err : String) -> Unit {
   let st = SESSION_COUNTS_SINKS.lock()
   st.done.set(db_path, err)
+  st.undelivered.set(db_path, err)
   let sink = st.sinks.get(db_path)
   SESSION_COUNTS_SINKS.unlock()
   match sink {
-    Some(box) => if box.send(Request::Profiled(ProfileDone::SessionCountsReady(0L, err))) { wake() }
+    Some(box) => { let _ = deliver_session_counts_try(db_path, box, err) }
     None => ()
+  }
+}
+
+/// Consumes any completion notice whose non-blocking `try_send` hit a full mailbox so the sessions actor
+/// never misses a wakeup and startup never blocks on a full mailbox.
+fn take_undelivered_session_counts_done(db_path : String) -> Option[String] {
+  let st = SESSION_COUNTS_SINKS.lock()
+  let pending = st.undelivered.get(db_path)
+  if pending.is_some() {
+    let _ = st.undelivered.remove(db_path)
+  }
+  SESSION_COUNTS_SINKS.unlock()
+  pending
+}
+
+/// Shared completion handler for `SessionCountsReady` (both mailbox and full-mailbox undelivered fallback).
+/// Drains parked requests and returns `true` when callers should broadcast an `overview` SSE event.
+fn PendingOverviews::finish_session_counts(
+  self : PendingOverviews,
+  overview_for : (Option[host_mesh::Viewer]) -> OverviewBuild,
+  err : String,
+) -> Bool {
+  self.drain(overview_for, err)
+  err == ""
+}
+
+/// Consumes an undelivered completion notice (from the full-mailbox non-blocking fallback), drains parked
+/// overviews, and triggers `on_publish` to broadcast the `overview` SSE event when ready.
+fn consume_undelivered_session_counts(
+  db_path : String,
+  pending : PendingOverviews,
+  overview_for : (Option[host_mesh::Viewer]) -> OverviewBuild,
+  on_publish : () -> Unit,
+) -> Bool {
+  match take_undelivered_session_counts_done(db_path) {
+    Some(err) => {
+      if pending.finish_session_counts(overview_for, err) {
+        on_publish()
+        true
+      } else {
+        false
+      }
+    }
+    None => false
+  }
+}
+
+/// Retries non-blocking delivery of a queued completion notice into the registered sink mailbox once slots free up.
+fn flush_session_counts_done(db_path : String) -> Bool {
+  let st = SESSION_COUNTS_SINKS.lock()
+  let pending = st.undelivered.get(db_path)
+  let sink = st.sinks.get(db_path)
+  SESSION_COUNTS_SINKS.unlock()
+  match (pending, sink) {
+    (Some(err), Some(box)) => deliver_session_counts_try(db_path, box, err)
+    _ => false
   }
 }
 
@@ -412,6 +634,7 @@ fn sleep_until_cancel(w : World, stop : host_runtime::CancelToken, ms : Int) -> 
 pub fn session_counts_worker_step(db : sql_db::Db, limit~ : Int = 256) -> Result[Bool, String] {
   let has_meta = match readops_core::exists_in(db, "table", "session_count_meta") {
     Ok(b) => b
+    Err(readops_core::ReadError::Sql(e)) if sql_db::is_busy(e) => return Err("busy")
     Err(e) => return Err(readops_core::read_error_message(e))
   }
   if !has_meta {
@@ -426,6 +649,31 @@ pub fn session_counts_worker_step(db : sql_db::Db, limit~ : Int = 256) -> Result
     Err(App(m)) => Err(m)
     Err(Fallback) => Err("fallback")
   }
+}
+
+/// Bounded non-blocking pre-door warm step for `session_count_*`.
+/// Runs at most one `session_counts_worker_step(limit)` with `wait_ms=0`:
+/// - Fresh/small DBs (`<= limit` sessions): completes synchronously (`complete = 1`) before HTTP doors open,
+///   eliminating the first-request `/overview` 503 race.
+/// - Large DBs (`> limit` sessions) or write-lock contention (`SQLITE_BUSY` during handover): returns `Ok(false)`
+///   immediately without blocking startup, leaving `run_session_counts_worker` to finish asynchronously.
+pub fn prewarm_session_counts(db_path : String, limit~ : Int = 256) -> Result[Bool, String] {
+  clear_session_counts_done(db_path)
+  let db = match sql_db::Db::create(db_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return if sql_db::is_busy(e) { Ok(false) } else { Err(e.message) }
+  }
+  let res = match session_counts_worker_step(db, limit=limit) {
+    Ok(true) => {
+      notify_session_counts_done(db_path, "")
+      Ok(true)
+    }
+    Ok(false) => Ok(false)
+    Err("busy") => Ok(false)
+    Err(msg) => Err(msg)
+  }
+  db.close()
+  res
 }
 
 /// Background worker that installs `session_count_*` (retrying on SQLite write-lock contention) and

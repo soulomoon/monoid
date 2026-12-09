@@ -1,0 +1,301 @@
+// Deterministic parity tests for `station/test/hub-parts.test.ts` live watcher edge cases:
+// - `brief` subscription & `brief_input` (description preserved past long command)
+// - `latest` subscription (`subscribe("s", 0, latest=1)`)
+// - queued rate & events during pending history read ending with current stopped rate
+// - new runtime session continuation (`moved("s")` from a.jsonl -> b.jsonl, indices 0..3)
+// - live token rate (thinking estimated_tokens window, tool output ignored, CJK vs ASCII, subagent sum)
+
+import "base_codec"
+import "sessions_core"
+
+fn le_str(j : Option[base_codec::Json]) -> String {
+  sessions_core::str_of(j).unwrap_or("")
+}
+
+fn le_rates(msgs : Array[base_codec::Json]) -> Array[Int] {
+  let out : Array[Int] = []
+  for m in msgs {
+    if le_str(base_codec::json_get(m, "type")) == "rate" {
+      out.push(sessions_core::int_of(base_codec::json_get(m, "tokensPerSecond")))
+    }
+  }
+  out
+}
+
+fn le_timeline_pairs(msgs : Array[base_codec::Json]) -> Array[String] {
+  let out : Array[String] = []
+  for m in msgs {
+    if le_str(base_codec::json_get(m, "type")) == "timeline" {
+      let start = sessions_core::int_of(base_codec::json_get(m, "start"))
+      match base_codec::json_get(m, "entries") {
+        Some(base_codec::Json::Arr(es)) => {
+          for i in 0..<es.length() {
+            let txt = le_str(base_codec::json_get(es[i], "text"))
+            out.push((start + i).to_string() + ":" + txt)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+test "parity(hub-parts): live watcher brief, latest, queued-rate during history load, and new-runtime-session continuation" {
+  // 1) brief_input preserves description past long command, keeps plain/truncated inputs intact.
+  let desc = "Run account-proxy tests 3 times with new mock clock"
+  let sb = StringBuilder::new()
+  sb.write_string("cd station && ")
+  for _ in 0..<8 { sb.write_string("node --test test/account-proxy.test.ts && ") }
+  sb.write_string("true")
+  let long_cmd = sb.to_string()
+  let bi = brief_input(base_codec::json_stringify(base_codec::json_obj([
+    ("command", base_codec::json_str(long_cmd)),
+    ("description", base_codec::json_str(desc)),
+    ("timeout", base_codec::json_int(600000)),
+  ])))
+  let bi_j = match base_codec::json_parse(bi) { Ok(j) => j; Err(e) => panic("brief_input json: " + e) }
+  debug_assert(le_str(base_codec::json_get(bi_j, "description")) == desc, "description preserved")
+  debug_assert(le_str(base_codec::json_get(bi_j, "command")).length() <= 300, "command capped to 300")
+  debug_assert(brief_input("ls -la") == "ls -la", "plain input unchanged")
+  let cut = "{\"command\": \"echo hi\", \"descrip"
+  debug_assert(brief_input(cut) == cut, "truncated json unchanged")
+
+  // 2) brief=true subscription requests page with brief=true; latest=1 subscription gets only latest entry.
+  let n1 = FakeNode::new()
+  let lctx1 = LiveCtx::new(n1.host, n1.gen, LiveState::new(), n1.dispatch())
+  n1.gen.counters.now = 1000.0
+  let mut saw_brief_page = false
+  let mut saw_latest_limit = -1
+  lctx1.live_called(1.0, "subscribe", [
+    sessions_core::jstr("s1"),
+    sessions_core::jnum(0.0),
+    sessions_core::jint(1),
+    sessions_core::jint(10),
+    sessions_core::jbool(true),
+  ])
+  n1.drive_rpcs(fn(_a, f, args) {
+    if f == "locate" { return Ok(lf_located("claude", ["/t/a.jsonl"], true)) }
+    if f == "state" { return Ok(base_codec::json_arr([lf_state("/t/a.jsonl", "claude", 30, 3)])) }
+    if f == "page" {
+      if args.length() >= 4 && args[3] is base_codec::Json::Bool(true) {
+        saw_brief_page = true
+        saw_latest_limit = sessions_core::int_of(Some(args[2]))
+      }
+      return Ok(base_codec::json_obj([("start", sessions_core::jint(2)), ("entries", base_codec::json_arr([lf_entry("three")]))]))
+    }
+    Err("unexpected: " + f)
+  })
+  debug_assert(saw_brief_page && saw_latest_limit == 1, "brief=true + latest=1 page requested")
+  let got1 = lf_delivered(n1, 10)
+  debug_assert(le_timeline_pairs(got1) == ["2:three"], "latest=1 delivered only 2:three")
+
+  // 3) Queued rate changes while history page is held pending end with current stopped rate (0).
+  let n2 = FakeNode::new()
+  let lctx2 = LiveCtx::new(n2.host, n2.gen, LiveState::new(), n2.dispatch())
+  n2.gen.counters.now = 10000.0
+  lctx2.live_called(1.0, "subscribe", [
+    sessions_core::jstr("s2"),
+    sessions_core::jnum(0.0),
+    base_codec::json_null(),
+    sessions_core::jint(20),
+    sessions_core::jbool(false),
+  ])
+  n2.pump()
+  // Answer locate + state, hold the listener's page RPC pending.
+  let mut held_page_id : Int = -1
+  for i in 0..<n2.rpcs.length() {
+    let (id, _a, f, _args) = n2.rpcs[i]
+    if f == "locate" { n2.answer_ok(id, lf_located("claude", ["/t/q.jsonl"], true)) }
+  }
+  n2.pump()
+  for i in 0..<n2.rpcs.length() {
+    let (id, _a, f, _args) = n2.rpcs[i]
+    if f == "state" { n2.answer_ok(id, base_codec::json_arr([lf_state("/t/q.jsonl", "claude", 10, 1)])) }
+  }
+  n2.pump()
+  for i in 0..<n2.rpcs.length() {
+    let (id, _a, f, _args) = n2.rpcs[i]
+    if f == "page" {
+      if held_page_id < 0 {
+        // First page is checklist scan; answer it so listener's page starts.
+        n2.answer_ok(id, base_codec::json_obj([("start", sessions_core::jint(0)), ("entries", base_codec::json_arr([lf_entry("one")]))]))
+        held_page_id = 0
+      }
+    }
+  }
+  n2.pump()
+  for i in 0..<n2.rpcs.length() {
+    let (id, _a, f, _args) = n2.rpcs[i]
+    if f == "page" && id > 3 { held_page_id = id }
+  }
+  // Fire thinking start -> +1s delta(tokens=50) -> end while page is held.
+  lctx2.live_called(2.0, "event", [
+    sessions_core::jstr("s2"),
+    base_codec::json_obj([("kind", sessions_core::jstr("start")), ("id", sessions_core::jstr("thinking")), ("step", sessions_core::jstr("thinking"))]),
+  ])
+  n2.gen.counters.now = 11000.0
+  lctx2.live_called(3.0, "event", [
+    sessions_core::jstr("s2"),
+    base_codec::json_obj([("kind", sessions_core::jstr("delta")), ("id", sessions_core::jstr("thinking")), ("field", sessions_core::jstr("text")), ("text", sessions_core::jstr("")), ("tokens", sessions_core::jint(50))]),
+  ])
+  lctx2.live_called(4.0, "event", [
+    sessions_core::jstr("s2"),
+    base_codec::json_obj([("kind", sessions_core::jstr("end")), ("id", sessions_core::jstr("thinking"))]),
+  ])
+  n2.pump()
+  if held_page_id > 0 {
+    debug_assert(lf_delivered(n2, 20).length() == 0, "nothing delivered while page held")
+    n2.answer_ok(held_page_id, base_codec::json_obj([("start", sessions_core::jint(0)), ("entries", base_codec::json_arr([lf_entry("one")]))]))
+    n2.pump()
+  }
+  let r2 = le_rates(lf_delivered(n2, 20))
+  debug_assert(r2.length() >= 2 && r2[r2.length() - 1] == 0, "queued rate changes end with stopped rate 0")
+
+  // 4) New runtime session continuation: a.jsonl -> moved("s3") -> a.jsonl tail + b.jsonl -> 0:one, 1:two, 2:three, 3:four.
+  let n3 = FakeNode::new()
+  let lctx3 = LiveCtx::new(n3.host, n3.gen, LiveState::new(), n3.dispatch())
+  n3.gen.counters.now = 1000.0
+  lctx3.live_called(1.0, "subscribe", [
+    sessions_core::jstr("s3"),
+    sessions_core::jnum(0.0),
+    base_codec::json_null(),
+    sessions_core::jint(30),
+    sessions_core::jbool(false),
+  ])
+  n3.drive_rpcs(fn(_a, f, _args) {
+    if f == "locate" { return Ok(lf_located("claude", ["/t/a.jsonl"], true)) }
+    if f == "state" { return Ok(base_codec::json_arr([lf_state("/t/a.jsonl", "claude", 10, 1)])) }
+    if f == "page" { return Ok(base_codec::json_obj([("start", sessions_core::jint(0)), ("entries", base_codec::json_arr([lf_entry("one")]))])) }
+    Err("unexpected: " + f)
+  })
+  lctx3.live_called(2.0, "moved", [sessions_core::jstr("s3")])
+  n3.drive_rpcs(fn(_a, f, _args) {
+    if f == "tailRead" { return Ok(lf_tail_reply(lf_state("/t/a.jsonl", "claude", 20, 2), 1, ["two"])) }
+    if f == "locate" { return Ok(lf_located("claude", ["/t/a.jsonl", "/t/b.jsonl"], true)) }
+    Err("unexpected: " + f)
+  })
+  lctx3.live_called(3.0, "soon", [sessions_core::jstr("s3")])
+  let _ = n3.advance_and_fire_due(40.0, None, Some(lctx3))
+  let mut soon1_b = false
+  n3.drive_rpcs(fn(_a, f, _args) {
+    if f == "tailRead" {
+      if !soon1_b {
+        soon1_b = true
+        return Ok(lf_tail_reply(lf_state("/t/a.jsonl", "claude", 20, 2), 2, []))
+      }
+      return Ok(lf_tail_reply(lf_state("/t/b.jsonl", "claude", 10, 1), 0, ["three"]))
+    }
+    Err("unexpected: " + f)
+  })
+  lctx3.live_called(4.0, "soon", [sessions_core::jstr("s3")])
+  let _ = n3.advance_and_fire_due(40.0, None, Some(lctx3))
+  let mut soon2_b = false
+  n3.drive_rpcs(fn(_a, f, _args) {
+    if f == "tailRead" {
+      if !soon2_b {
+        soon2_b = true
+        return Ok(lf_tail_reply(lf_state("/t/a.jsonl", "claude", 20, 2), 2, []))
+      }
+      return Ok(lf_tail_reply(lf_state("/t/b.jsonl", "claude", 20, 2), 1, ["four"]))
+    }
+    Err("unexpected: " + f)
+  })
+  let got3 = le_timeline_pairs(lf_delivered(n3, 30))
+  debug_assert(got3 == ["0:one", "1:two", "2:three", "3:four"], "new runtime session continuation 0..3: " + got3.join(","))
+}
+
+test "parity(hub-parts): live token rate ignores tool output, weights CJK vs ASCII, sums subagents, and tracks thinking estimated_tokens" {
+  let n = FakeNode::new()
+  let lctx = LiveCtx::new(n.host, n.gen, LiveState::new(), n.dispatch())
+  n.gen.counters.now = 1000000.0
+  lctx.live_called(1.0, "subscribe", [
+    sessions_core::jstr("s"),
+    sessions_core::jnum(0.0),
+    base_codec::json_null(),
+    sessions_core::jint(1),
+    sessions_core::jbool(false),
+  ])
+  n.drive_rpcs(fn(_a, f, _args) {
+    if f == "locate" { return Ok(base_codec::json_null()) }
+    Err("unexpected: " + f)
+  })
+
+  // 1) Tool call output delta produces zero rate.
+  lctx.live_called(2.0, "event", [
+    sessions_core::jstr("s"),
+    base_codec::json_obj([("kind", sessions_core::jstr("start")), ("id", sessions_core::jstr("cmd")), ("step", sessions_core::jstr("tool")), ("tool", sessions_core::jstr("Bash")), ("input", sessions_core::jstr("{}"))]),
+  ])
+  for i in 0..<4 {
+    lctx.live_called((10 + i).to_double(), "event", [
+      sessions_core::jstr("s"),
+      base_codec::json_obj([("kind", sessions_core::jstr("delta")), ("id", sessions_core::jstr("cmd")), ("field", sessions_core::jstr("output")), ("text", sessions_core::jstr("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))]),
+    ])
+    n.gen.counters.now = n.gen.counters.now + 500.0
+  }
+  n.pump()
+  let r_out = le_rates(lf_delivered(n, 1))
+  debug_assert(r_out.length() > 0 && r_out[r_out.length() - 1] == 0, "tool output delta produces 0 rate")
+
+  // 2) Thinking estimated_tokens: 50 tokens in 1s -> 50/s, then end -> 0.
+  lctx.live_called(20.0, "event", [
+    sessions_core::jstr("s"),
+    base_codec::json_obj([("kind", sessions_core::jstr("start")), ("id", sessions_core::jstr("th")), ("step", sessions_core::jstr("thinking"))]),
+  ])
+  n.gen.counters.now = n.gen.counters.now + 1000.0
+  lctx.live_called(21.0, "event", [
+    sessions_core::jstr("s"),
+    base_codec::json_obj([("kind", sessions_core::jstr("delta")), ("id", sessions_core::jstr("th")), ("field", sessions_core::jstr("text")), ("text", sessions_core::jstr("")), ("tokens", sessions_core::jint(50))]),
+  ])
+  n.pump()
+  let r_th = le_rates(lf_delivered(n, 1))
+  debug_assert(r_th[r_th.length() - 1] == 50, "thinking estimated_tokens 50/s")
+  lctx.live_called(22.0, "event", [
+    sessions_core::jstr("s"),
+    base_codec::json_obj([("kind", sessions_core::jstr("end")), ("id", sessions_core::jstr("th"))]),
+  ])
+  n.pump()
+  let r_th_end = le_rates(lf_delivered(n, 1))
+  debug_assert(r_th_end[r_th_end.length() - 1] == 0, "thinking end -> 0")
+
+  // 3) Parallel text + subagent text sum and subagent survival after main ends.
+  let ascii160 = StringBuilder::new()
+  for _ in 0..<160 { ascii160.write_string("x") }
+  let a160 = ascii160.to_string()
+  lctx.live_called(30.0, "event", [
+    sessions_core::jstr("s"),
+    base_codec::json_obj([("kind", sessions_core::jstr("start")), ("id", sessions_core::jstr("a")), ("step", sessions_core::jstr("text"))]),
+  ])
+  lctx.live_called(31.0, "event", [
+    sessions_core::jstr("s"),
+    base_codec::json_obj([("kind", sessions_core::jstr("start")), ("id", sessions_core::jstr("b")), ("step", sessions_core::jstr("text")), ("subagent", sessions_core::jbool(true)), ("parent", sessions_core::jstr("agent"))]),
+  ])
+  for i in 0..<12 {
+    lctx.live_called((40 + i * 2).to_double(), "event", [
+      sessions_core::jstr("s"),
+      base_codec::json_obj([("kind", sessions_core::jstr("delta")), ("id", sessions_core::jstr("a")), ("field", sessions_core::jstr("text")), ("text", sessions_core::jstr(a160))]),
+    ])
+    lctx.live_called((41 + i * 2).to_double(), "event", [
+      sessions_core::jstr("s"),
+      base_codec::json_obj([("kind", sessions_core::jstr("delta")), ("id", sessions_core::jstr("b")), ("field", sessions_core::jstr("text")), ("text", sessions_core::jstr(a160))]),
+    ])
+    n.gen.counters.now = n.gen.counters.now + 250.0
+  }
+  n.pump()
+  let r_sum = le_rates(lf_delivered(n, 1))
+  debug_assert(r_sum[r_sum.length() - 1] == 300, "parallel text + subagent sum == 300, got " + r_sum[r_sum.length() - 1].to_string())
+  lctx.live_called(90.0, "event", [
+    sessions_core::jstr("s"),
+    base_codec::json_obj([("kind", sessions_core::jstr("end")), ("id", sessions_core::jstr("a"))]),
+  ])
+  n.pump()
+  let r_after_a = le_rates(lf_delivered(n, 1))
+  debug_assert(r_after_a[r_after_a.length() - 1] > 0, "subagent still writing keeps rate > 0")
+  lctx.live_called(91.0, "event", [
+    sessions_core::jstr("s"),
+    base_codec::json_obj([("kind", sessions_core::jstr("end")), ("id", sessions_core::jstr("b"))]),
+  ])
+  n.pump()
+  let r_after_b = le_rates(lf_delivered(n, 1))
+  debug_assert(r_after_b[r_after_b.length() - 1] == 0, "all ended -> rate 0")
+}

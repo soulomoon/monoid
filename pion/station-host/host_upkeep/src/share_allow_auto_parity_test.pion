@@ -1,0 +1,595 @@
+// Multi-station parity tests for `station/test/share-allow-auto.test.ts` driving real
+// `Sharing` instances (`share_profile`, `serve`, `pass`, `answered`, `lend_to`, `unlend`)
+// over an in-process `PlaneInbox` router.
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "station_common"
+import "station_sys"
+
+struct ShareNode {
+  id : String
+  data : String
+  sharing : Sharing
+  handle : ShareHandle
+  mut accepts : Bool
+  mut mode : String
+  mut sessions : Bool
+  mut away : Bool
+  mut legacy_auto : Bool
+  mut auto_chats_told : Int
+}
+
+struct ShareMesh {
+  w : Option[World]
+  nodes : Map[String, ShareNode]
+  rosters : Map[String, Array[String]]
+  homes : Map[String, String]
+  known : Map[String, Bool]
+  described : Array[String]
+  pending_replies : Map[Int64, host_mesh::Reply]
+  mut next_tok : Int64
+}
+
+fn ShareMesh::new() -> ShareMesh {
+  ShareMesh::{
+    w: None,
+    nodes: Map::new(),
+    rosters: Map::new(),
+    homes: Map::new(),
+    known: Map::new(),
+    described: [],
+    pending_replies: Map::new(),
+    next_tok: 100L,
+  }
+}
+
+fn ShareMesh::add_station(self : ShareMesh, id : String, home : String, profiles_json : String, accept_auto : Bool, dir_tag : String) -> ShareNode {
+  let root = "/tmp/sf-share-auto-" + dir_tag + "-" + id.slice(0, 4) + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(root + "/share") && station_sys::mkdir_p(root + "/agent/skills"), "mkdir station")
+  let cfg = "{\"acceptAutoChats\":" + (if accept_auto { "true" } else { "false" }) + ",\"profiles\":" + profiles_json + "}"
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", cfg.to_bytes()), "write config")
+  let plane = host_mesh::PlaneInbox::new()
+  let answers = host_mesh::ReplyQueue::new(64)
+  let seen : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let local_active : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+  let slots_view : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let slot_freed = AtomicInt::new(0)
+  let agy = AgyRenewer::{ asks: Channel::new(1), stopping: host_runtime::CancelToken::new() }
+  let c_ex = CopilotExchanger::{ jobs: Channel::new(1), stopping: host_runtime::CancelToken::new() }
+  let sharing = Sharing::{
+    data: root,
+    plane: plane,
+    answers: answers,
+    state: load_state(self.w, root),
+    rosters: no_rosters(),
+    asks: Map::new(),
+    next: 0L,
+    passing: false,
+    again: false,
+    outstanding: 0,
+    pending: false,
+    retry_at: -1L,
+    retry_ms: SHARE_RETRY_MS,
+    checked: Map::new(),
+    gens: Map::new(),
+    lending: Lending::new(),
+    agy: agy,
+    sessions: None,
+    auto_said: "",
+    auto_untold: Map::new(),
+    auto_told: Map::new(),
+    auto_peers_checked: Map::new(),
+    auto_peers_gen: Map::new(),
+    auto_describing: Map::new(),
+    seen: seen,
+    statuses: None,
+    copilot_leases: CopilotLeases::new(),
+    copilot_exchanger: c_ex,
+    borrowed_copilot: BorrowedCopilotLeases::new(),
+    slots: SlotBook::new(),
+    local_active: local_active,
+    slots_view: slots_view,
+    slot_freed: slot_freed,
+    skill_watch: None,
+    watched: Map::new(),sel:ShareSelectors::new(),
+  }
+  let handle = ShareHandle::{
+    input: Channel::new(16),
+    peers: host_mesh::PeerQueue::new(),
+    answers: answers,
+    roster_latch: host_mesh::RosterLatch::new(),
+    roster_pending: AtomicInt::new(0),
+    seen: seen,
+    agy: agy,
+    copilot_exchanger: c_ex,
+    local_active: local_active,
+    slots_view: slots_view,
+    slot_freed: slot_freed,
+    skill_watch: None,
+  }
+  let node = ShareNode::{ id: id, data: root, sharing: sharing, handle: handle, accepts: accept_auto, mode: "", sessions: true, away: false, legacy_auto: false, auto_chats_told: 0 }
+  self.nodes.set(id, node)
+  self.homes.set(id, home)
+  self.known.set(id, true)
+  node
+}
+
+fn ShareMesh::rosters_json_for(self : ShareMesh, id : String) -> base_codec::Json {
+  let home = self.homes.get(id).unwrap_or("w")
+  let current = self.known.get(id).unwrap_or(true)
+  let wss : Array[base_codec::Json] = []
+  let keys = self.rosters.keys()
+  keys.sort()
+  for ws in keys {
+    let peers = self.rosters[ws]
+    if !station_common::str_array_contains(peers, id) { continue }
+    let others : Array[String] = []
+    for p in peers { if p != id { others.push(p) } }
+    wss.push(base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("stations", station_common::json_str_arr(others))]))
+  }
+  let is_rig = match self.nodes.get(id) { Some(n) => n.mode == "tasks" || !n.sessions; None => false }
+  base_codec::json_obj([
+    ("current", base_codec::json_bool(current)),
+    ("station", base_codec::json_str(id)),
+    ("home", base_codec::json_str(home)),
+    ("removed", base_codec::json_bool(false)),
+    ("rig", base_codec::json_bool(is_rig)),
+    ("workspaces", base_codec::json_arr(wss)),
+  ])
+}
+
+fn ShareMesh::common_ws(self : ShareMesh, a : String, b : String, want : Option[String]) -> Option[String] {
+  match want {
+    Some(w) if w != "" => {
+      let peers = self.rosters.get(w).unwrap_or([])
+      if station_common::str_array_contains(peers, a) && station_common::str_array_contains(peers, b) { Some(w) } else { None }
+    }
+    _ => {
+      let home = self.homes.get(a).unwrap_or("w")
+      let hpeers = self.rosters.get(home).unwrap_or([])
+      if station_common::str_array_contains(hpeers, a) && station_common::str_array_contains(hpeers, b) { return Some(home) }
+      let keys = self.rosters.keys()
+      keys.sort()
+      for ws in keys {
+        let peers = self.rosters[ws]
+        if station_common::str_array_contains(peers, a) && station_common::str_array_contains(peers, b) { return Some(ws) }
+      }
+      None
+    }
+  }
+}
+
+fn ShareMesh::pump(self : ShareMesh) -> Unit {
+  let mut progress = true
+  let mut steps = 0
+  while progress && steps < 400 {
+    progress = false
+    steps += 1
+    let ids = self.nodes.keys()
+    ids.sort()
+    for id in ids {
+      let node = self.nodes[id]
+      while true {
+        match node.sharing.plane.input.try_recv() {
+          Ok(Some(msg)) => {
+            progress = true
+            match msg {
+              host_mesh::PlaneMessage::Rosters(reply) => {
+                reply.tell(Ok(host_mesh::PeerAnswer::of(self.rosters_json_for(id), None)))
+              }
+              host_mesh::PlaneMessage::Answered(tok, res, _) => {
+                match self.pending_replies.get(tok) {
+                  Some(r) => {
+                    let _ = self.pending_replies.remove(tok)
+                    r.tell(res)
+                  }
+                  None => ()
+                }
+              }
+              host_mesh::PlaneMessage::Ask(ws, to, req_str, _, _, reply) => {
+                match self.nodes.get(to) {
+                  Some(target) if !target.away => {
+                    match self.common_ws(id, to, ws) {
+                      Some(eff_ws) => {
+                        let req_j = match base_codec::json_parse(req_str) { Ok(j) => j; Err(_) => base_codec::json_null() }
+                        let method = jstr(req_j, "method")
+                        if method == "describe" {
+                          self.described.push(id.slice(0, 1) + ">" + to.slice(0, 1))
+                          let dfields : Array[(String, base_codec::Json)] = [
+                            ("protocol", base_codec::json_int(1)),
+                            ("acceptAutoChats", base_codec::json_bool(target.accepts)),
+                            ("sessions", base_codec::json_bool(target.sessions)),
+                          ]
+                          if target.mode != "" { dfields.push(("mode", base_codec::json_str(target.mode))) }
+                          // (its labels and egress group, as a station's `describe` says its scheduling)
+                          match read_json_disk(target.data + "/config.json") { Some(cfg) => dfields.push(("scheduling", scheduling_said(cfg))); None => () }
+                          reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj(dfields), None)))
+                        } else if method == "share.autoChats" && target.legacy_auto {
+                          target.auto_chats_told += 1
+                          reply.tell(Err("this station does not share that"))
+                        } else if method == TAKE_SELECTOR && target.legacy_auto {
+                          // (a station from before knows no such request, as share_serve.pion answers one unknown)
+                          reply.tell(Err("unknown share request " + method))
+                        } else {
+                          self.next_tok += 1L
+                          let tok = self.next_tok
+                          self.pending_replies.set(tok, reply)
+                          let base_req = host_mesh::PeerRequest::local(eff_ws, id, req_str, target.sharing.plane)
+                          let routed = host_mesh::PeerRequest::{ ..base_req, token: tok }
+                          target.sharing.serve(self.w, routed)
+                        }
+                      }
+                      None => reply.tell(Err("peer is not another station in this workspace"))
+                    }
+                  }
+                  _ => reply.tell_unreached("peer unavailable")
+                }
+              }
+              _ => ()
+            }
+          }
+          _ => break
+        }
+      }
+      while true {
+        match node.sharing.answers.try_recv() {
+          Ok(Some(ans)) => {
+            progress = true
+            match node.sharing.asks.get(ans.token) {
+              Some(asked) => {
+                let _ = node.sharing.asks.remove(ans.token)
+                node.sharing.answered(self.w, asked, ans.result, ans.unreached)
+              }
+              None => ()
+            }
+          }
+          _ => break
+        }
+      }
+    }
+  }
+}
+
+fn ShareMesh::settle(self : ShareMesh, ids : Array[String]) -> Unit {
+  for _ in 0..<4 {
+    for id in ids {
+      match self.nodes.get(id) {
+        Some(n) if !n.away => n.sharing.pass(self.w)
+        _ => ()
+      }
+    }
+    self.pump()
+  }
+}
+
+fn ShareMesh::direct_ask(self : ShareMesh, from_id : String, to_id : String, ws : String, req_str : String) -> Result[host_mesh::PeerAnswer, String] {
+  let target = self.nodes[to_id]
+  let rq = host_mesh::ReplyQueue::new(4)
+  self.next_tok += 1L
+  let tok = self.next_tok
+  self.pending_replies.set(tok, host_mesh::Reply::{ queue: rq, token: tok, wake: 0L })
+  let base_req = host_mesh::PeerRequest::local(ws, from_id, req_str, target.sharing.plane)
+  let routed = host_mesh::PeerRequest::{ ..base_req, token: tok }
+  target.sharing.serve(self.w, routed)
+  self.pump()
+  match rq.try_recv() {
+    Ok(Some(r)) => r.result
+    _ => Err("no answer")
+  }
+}
+
+fn ShareMesh::cleanup(self : ShareMesh) -> Unit {
+  for id in self.nodes.keys() {
+    let _ = remove_tree_under_root("/tmp", self.nodes[id].data)
+  }
+}
+
+fn sa_has_copy(node : ShareNode, share_id : String) -> Bool {
+  for p in config_profiles_disk(node.data) {
+    let s = jget(p, "share")
+    if jstr(s, "id") == share_id && jtrue(s, "borrowed") { return true }
+  }
+  false
+}
+
+fn sa_set_accepts(w : Option[World], node : ShareNode, on : Bool) -> Unit {
+  node.accepts = on
+  let _ = sh_update_config(w, node.data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    base_codec::json_obj_set(fields, "acceptAutoChats", base_codec::json_bool(on))
+    Ok(true)
+  })
+}
+
+fn sa_prof(data : String, id : String) -> base_codec::Json {
+  match profile_by_id_disk(data, id) { Some(p) => p; None => panic("missing profile " + id) }
+}
+
+let SA_KEY_JSON : String = "[{\"id\":\"deepseek\",\"name\":\"DeepSeek\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"deepseek\",\"key\":\"sk-secret\"},\"home\":\"homes/deepseek\",\"env\":{}}]"
+
+test "parity(share-allow-auto): whitelist fanout, live autoChats toggle, host inclusion, and autoPeers persistence" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let c_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  mesh.rosters.set("w", [a_id, b_id, c_id])
+  let a = mesh.add_station(a_id, "w", SA_KEY_JSON, false, "fanout")
+  let b = mesh.add_station(b_id, "w", "[]", true, "fanout")
+  let c = mesh.add_station(c_id, "w", "[]", false, "fanout")
+
+  let r = a.sharing.share_profile(None, "deepseek", "{\"on\":true,\"allow\":null,\"allowAuto\":true}", "lin@example.com")
+  debug_assert(r.status == 200, r.body)
+  let share = jget(sa_prof(a.data, "deepseek"), "share")
+  let sid = jstr(share, "id")
+  debug_assert(jget(share, "allow") is Null && jtrue(share, "allowAuto"), "kept as rule, not list")
+
+  mesh.settle([a_id, b_id, c_id])
+  debug_assert(sa_has_copy(b, sid) && !sa_has_copy(c, sid), "B on whitelist gets copy, C does not")
+  let allow_now = json_strings(a.sharing.allow_now(sa_prof(a.data, "deepseek")))
+  allow_now.sort()
+  debug_assert(allow_now == [a_id, b_id], "host always included with B")
+
+  // C turns on acceptAutoChats -> notifies peers -> C gets copy.
+  sa_set_accepts(None, c, true)
+  mesh.settle([a_id, b_id, c_id])
+  debug_assert(sa_has_copy(c, sid), "C turned on gets copy")
+
+  // B turns off acceptAutoChats -> notifies peers -> B loses copy.
+  sa_set_accepts(None, b, false)
+  mesh.settle([a_id, b_id, c_id])
+  debug_assert(!sa_has_copy(b, sid) && sa_has_copy(c, sid), "B turned off loses copy while C keeps it")
+
+  // Persisted autoPeers on disk matches { B: false, C: true }.
+  let disk_state = match read_json_disk(a.data + "/share/state.json") { Some(j) => j; None => panic("missing state.json") }
+  let ap = jget(disk_state, "autoPeers")
+  debug_assert((jget(ap, b_id) is Bool(false)) && (jget(ap, c_id) is Bool(true)), base_codec::json_stringify(ap))
+  mesh.cleanup()
+}
+
+test "parity(share-allow-auto): offline peer left out, AUTO_UNKNOWN on describe failure, recovery fanout, second offline keeps copy with zero duplicate describe" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let c_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  mesh.rosters.set("w", [a_id, b_id, c_id])
+  let a = mesh.add_station(a_id, "w", SA_KEY_JSON, false, "offline")
+  let b = mesh.add_station(b_id, "w", "[]", true, "offline")
+  let c = mesh.add_station(c_id, "w", "[]", true, "offline")
+  c.away = true
+
+  let _ = a.sharing.share_profile(None, "deepseek", "{\"on\":true,\"allow\":null,\"allowAuto\":true}", "lin@example.com")
+  let sid = jstr(jget(sa_prof(a.data, "deepseek"), "share"), "id")
+  mesh.settle([a_id, b_id])
+  debug_assert(sa_has_copy(b, sid) && !sa_has_copy(c, sid), "C never heard from is left out")
+
+  // C asks share.get while away for describe -> refused AUTO_UNKNOWN (never NOT_FOR_IT).
+  match mesh.direct_ask(c_id, a_id, "w", "{\"method\":\"share.get\",\"id\":\"" + sid + "\"}") {
+    Err(e) => debug_assert(e.contains("has not heard yet") && e != NOT_FOR_IT, e)
+    Ok(_) => panic("expected AUTO_UNKNOWN refusal")
+  }
+
+  // C comes back online -> asked describe -> admitted and gets copy.
+  c.away = false
+  mesh.settle([a_id, b_id, c_id])
+  debug_assert(sa_has_copy(c, sid), "C gets copy after coming back online")
+
+  // C goes away again -> keeps its copy, and nobody is asked describe again in the same run.
+  c.away = true
+  mesh.described.clear()
+  mesh.settle([a_id, b_id])
+  debug_assert(sa_has_copy(c, sid), "away station keeps its copy")
+  debug_assert(mesh.described.length() == 0, "no duplicate describe in same run: " + mesh.described.join(","))
+  mesh.cleanup()
+}
+
+test "parity(share-allow-auto): restarted host probes describe on demand before answering share.version (admits B, refuses C NOT_FOR_IT, dedups describe)" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let c_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  mesh.rosters.set("w", [a_id, b_id, c_id])
+  let a = mesh.add_station(a_id, "w", SA_KEY_JSON, false, "restart")
+  let _ = mesh.add_station(b_id, "w", "[]", true, "restart")
+  let _ = mesh.add_station(c_id, "w", "[]", false, "restart")
+
+  // Pre-seed rosters on A without running a pass (simulating fresh restart with empty auto_peers).
+  a.sharing.rosters = parse_rosters(mesh.rosters_json_for(a_id))
+  let _ = a.sharing.share_profile(None, "deepseek", "{\"on\":true,\"allow\":null,\"allowAuto\":true}", "lin@example.com")
+  let sid = jstr(jget(sa_prof(a.data, "deepseek"), "share"), "id")
+  // Reset auto_peers & auto_peers_checked & described before on-demand requests.
+  a.sharing.state.auto_peers.clear()
+  a.sharing.auto_peers_checked.clear()
+  mesh.described.clear()
+
+  // B asks share.version -> host asks describe(B) -> B accepts -> share.version succeeds!
+  match mesh.direct_ask(b_id, a_id, "w", "{\"method\":\"share.version\",\"id\":\"" + sid + "\"}") {
+    Ok(ans) => debug_assert(match jget(ans.json(), "version") { Num(n, _) => n >= 0.0; _ => false }, base_codec::json_stringify(ans.json()))
+    Err(e) => panic("expected B share.version ok: " + e)
+  }
+  // C asks share.version -> host asks describe(C) -> C declines -> NOT_FOR_IT!
+  match mesh.direct_ask(c_id, a_id, "w", "{\"method\":\"share.version\",\"id\":\"" + sid + "\"}") {
+    Err(e) => debug_assert(e == NOT_FOR_IT, e)
+    Ok(_) => panic("expected NOT_FOR_IT for C")
+  }
+  mesh.described.sort()
+  debug_assert(mesh.described == ["a>b", "a>c"], "each asked describe exactly once: " + mesh.described.join(","))
+  mesh.cleanup()
+}
+
+test "parity(share-allow-auto): lend_to off-whitelist widens allow keeping allowAuto, unlend restores whitelist, and explicit among drops allowAuto" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let c_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  mesh.rosters.set("w", [a_id, b_id, c_id])
+  let a = mesh.add_station(a_id, "w", SA_KEY_JSON, false, "lend")
+  let b = mesh.add_station(b_id, "w", "[]", true, "lend")
+  let c = mesh.add_station(c_id, "w", "[]", false, "lend")
+
+  let _ = a.sharing.share_profile(None, "deepseek", "{\"on\":true,\"allow\":null,\"allowAuto\":true}", "lin@example.com")
+  mesh.settle([a_id, b_id, c_id])
+
+  // Move-lending to off-whitelist C widens allow=[C] while keeping allowAuto=true and places copy at once.
+  let lent_ch : Channel[Result[LentShare, String]] = Channel::new(1)
+  a.sharing.lend_to(None, "deepseek", c_id, "w", lent_ch)
+  mesh.pump()
+  let lent = match lent_ch.try_recv() { Ok(Some(Ok(l))) => l; Ok(Some(Err(e))) => panic("lend_to err: " + e); _ => panic("no lend_to reply") }
+  debug_assert(lent.widened && !lent.made, "widened existing allowAuto share")
+  let share_after_lend = jget(sa_prof(a.data, "deepseek"), "share")
+  debug_assert(jtrue(share_after_lend, "allowAuto") && json_strings(jget(share_after_lend, "allow")) == [c_id], "allow=[C], allowAuto=true")
+  debug_assert(sa_has_copy(c, lent.share), "C received copy immediately via share.borrow")
+
+  // Unlend restores allow=null, allowAuto=true and removes C's copy on settle.
+  debug_assert(a.sharing.unlend(None, lent.share, c_id, lent.made, lent.widened), "unlend ok")
+  let share_after_unlend = jget(sa_prof(a.data, "deepseek"), "share")
+  debug_assert(jtrue(share_after_unlend, "allowAuto") && (jget(share_after_unlend, "allow") is Null), "restored allow=null, allowAuto=true")
+  mesh.settle([a_id, b_id, c_id])
+  debug_assert(!sa_has_copy(c, lent.share) && sa_has_copy(b, lent.share), "C loses copy after unlend")
+
+  // Choosing explicitly among workspace stations drops allowAuto and starts from whitelist stations.
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("on", base_codec::json_bool(true)),
+    ("allow", station_common::json_str_arr([a_id, c_id])),
+    ("among", station_common::json_str_arr([a_id, b_id, c_id])),
+  ]))
+  let r = a.sharing.share_profile(None, "deepseek", body, "lin@example.com")
+  debug_assert(r.status == 200, r.body)
+  let share_explicit = jget(sa_prof(a.data, "deepseek"), "share")
+  debug_assert(!jtrue(share_explicit, "allowAuto"), "allowAuto cleared")
+  let allowed = json_strings(jget(share_explicit, "allow"))
+  allowed.sort()
+  debug_assert(allowed == [a_id, c_id], "explicit allow=[A, C]")
+  mesh.settle([a_id, b_id, c_id])
+  debug_assert(!sa_has_copy(b, lent.share) && sa_has_copy(c, lent.share), "B loses copy, C gains copy")
+  mesh.cleanup()
+}
+
+test "parity(share-allow-auto): legacy station refusing share.autoChats over live mesh is told once and never retried" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  mesh.rosters.set("w", [a_id, b_id])
+  let _ = mesh.add_station(a_id, "w", SA_KEY_JSON, false, "legacy")
+  let b = mesh.add_station(b_id, "w", "[]", true, "legacy")
+  b.legacy_auto = true
+
+  mesh.settle([a_id, b_id])
+  mesh.settle([a_id, b_id])
+  debug_assert(b.auto_chats_told == 1, "legacy peer told share.autoChats once: " + b.auto_chats_told.to_string())
+  mesh.cleanup()
+}
+
+test "parity(share-allow-auto): describe with sessions=false or mode=tasks excludes peer from allowAuto even if acceptAutoChats=true" {
+  // Mirrors station/src/share/index.ts:605 (got?.acceptAutoChats === true && got?.mode !== "tasks" && got?.sessions !== false).
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let rig_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let tasks_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let ok_id = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  mesh.rosters.set("w", [a_id, rig_id, tasks_id, ok_id])
+  let a = mesh.add_station(a_id, "w", SA_KEY_JSON, false, "rigdesc")
+  let rig = mesh.add_station(rig_id, "w", "[]", true, "rigdesc")
+  rig.sessions = false
+  let tasks = mesh.add_station(tasks_id, "w", "[]", true, "rigdesc")
+  tasks.mode = "tasks"
+  let ok_peer = mesh.add_station(ok_id, "w", "[]", true, "rigdesc")
+
+  let r = a.sharing.share_profile(None, "deepseek", "{\"on\":true,\"allowAuto\":true}", "lin@example.com")
+  debug_assert(r.status == 200, "share allowAuto ok: " + r.body)
+  let share_id = jstr(jget(sa_prof(a.data, "deepseek"), "share"), "id")
+  debug_assert(share_id != "", "share id assigned")
+
+  // Host triggers describeAuto for peers via share.version (simulating fresh host without prior share.autoChats push).
+  let ask_ver = fn(from : String) -> Result[host_mesh::PeerAnswer, String] {
+    let rq = host_mesh::ReplyQueue::new(4)
+    let tok = 900L
+    mesh.pending_replies.set(tok, host_mesh::Reply::{ queue: rq, token: 1L, wake: 0L })
+    let req = host_mesh::PeerRequest::local("w", from, "{\"method\":\"share.version\",\"id\":\"" + share_id + "\"}", a.sharing.plane)
+    a.sharing.serve(None, host_mesh::PeerRequest::{ ..req, token: tok })
+    mesh.pump()
+    match rq.recv_timeout(0L) {
+      Ok(Some(rep)) => rep.result
+      _ => panic("missing share.version reply for " + from)
+    }
+  }
+  match ask_ver(rig_id) {
+    Err(e) => debug_assert(e.contains(NOT_FOR_IT), "sessions=false peer must be refused NOT_FOR_IT: " + e)
+    Ok(_) => panic("sessions=false peer must NOT be admitted to allowAuto share")
+  }
+  match ask_ver(tasks_id) {
+    Err(e) => debug_assert(e.contains(NOT_FOR_IT), "mode=tasks peer must be refused NOT_FOR_IT: " + e)
+    Ok(_) => panic("mode=tasks peer must NOT be admitted to allowAuto share")
+  }
+  match ask_ver(ok_id) {
+    Ok(_) => ()
+    Err(e) => panic("eligible peer should be admitted: " + e)
+  }
+  debug_assert(a.sharing.state.auto_peers.get(rig_id) == Some(false), "rig recorded auto=false")
+  debug_assert(a.sharing.state.auto_peers.get(tasks_id) == Some(false), "tasks recorded auto=false")
+  debug_assert(a.sharing.state.auto_peers.get(ok_id) == Some(true), "eligible recorded auto=true")
+  debug_assert(!sa_has_copy(rig, share_id) && !sa_has_copy(tasks, share_id), "ineligible peers never get copy")
+  let _ = ok_peer
+  mesh.cleanup()
+}
+
+test "parity(share-allow-auto): stale describe reply arriving after newer share.autoChats push never clobbers persisted opt-in" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  mesh.rosters.set("w", [a_id, b_id])
+  let a = mesh.add_station(a_id, "w", SA_KEY_JSON, false, "stalegen")
+  let b = mesh.add_station(b_id, "w", "[]", false, "stalegen")
+  // Seed A's rosters so share.version only blocks on AUTO_UNKNOWN -> describe.
+  a.sharing.rosters = parse_rosters(mesh.rosters_json_for(a_id))
+  let r = a.sharing.share_profile(None, "deepseek", "{\"on\":true,\"allowAuto\":true}", "lin@example.com")
+  debug_assert(r.status == 200, "share allowAuto ok: " + r.body)
+  let share_id = jstr(jget(sa_prof(a.data, "deepseek"), "share"), "id")
+
+  // 1. B asks share.version -> A queues B's request and issues describe with req_gen=0 (held in plane.input, not yet delivered).
+  let rq = host_mesh::ReplyQueue::new(4)
+  mesh.pending_replies.set(910L, host_mesh::Reply::{ queue: rq, token: 1L, wake: 0L })
+  let ver_req = host_mesh::PeerRequest::local("w", b_id, "{\"method\":\"share.version\",\"id\":\"" + share_id + "\"}", a.sharing.plane)
+  a.sharing.serve(None, host_mesh::PeerRequest::{ ..ver_req, token: 910L })
+  debug_assert(a.sharing.auto_describing.contains(b_id), "describe in flight for B")
+
+  // Capture the in-flight describe Ask token from A's asks map before delivering share.autoChats.
+  let mut desc_tok = 0L
+  for tok in a.sharing.asks.keys() {
+    match a.sharing.asks[tok] {
+      AutoDescribe(p, _, _) if p == b_id => desc_tok = tok
+      _ => ()
+    }
+  }
+  debug_assert(desc_tok != 0L, "found in-flight AutoDescribe ask token")
+
+  // 2. While describe is still in flight, B opts in via newer share.autoChats push -> persists auto_peers[B]=true and bumps gen to 1.
+  let push_req = host_mesh::PeerRequest::local("w", b_id, "{\"method\":\"share.autoChats\",\"acceptAutoChats\":true,\"tasksOnly\":false}", a.sharing.plane)
+  a.sharing.serve(None, push_req)
+  debug_assert(a.sharing.state.auto_peers.get(b_id) == Some(true), "newer share.autoChats persisted opt-in")
+  debug_assert(a.sharing.auto_peers_gen.get(b_id) == Some(1L), "gen bumped to 1")
+
+  // 3. Now the OLDER describe reply arrives late saying acceptAutoChats=false -> MUST NOT overwrite auto_peers[B]=true!
+  let stale_ans = host_mesh::PeerAnswer::of(base_codec::json_obj([
+    ("protocol", base_codec::json_int(1)),
+    ("acceptAutoChats", base_codec::json_bool(false)),
+    ("sessions", base_codec::json_bool(true)),
+  ]), None)
+  let asked = match a.sharing.asks.get(desc_tok) {
+    Some(k) => { let _ = a.sharing.asks.remove(desc_tok); k }
+    None => panic("missing AutoDescribe ask")
+  }
+  a.sharing.answered(None, asked, Ok(stale_ans), false)
+
+  // Verify persisted opt-in is intact and queued share.version was admitted against current state!
+  debug_assert(a.sharing.state.auto_peers.get(b_id) == Some(true), "stale describe must NOT clobber persisted auto_peers[B]=true")
+  let reloaded = load_state(None, a.data)
+  debug_assert(reloaded.auto_peers.get(b_id) == Some(true), "disk state.json still keeps auto_peers[B]=true")
+  mesh.pump()
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => debug_assert(rep.result.is_ok(), "queued share.version admitted under current opt-in")
+    _ => panic("missing queued share.version reply")
+  }
+  let _ = b
+  mesh.cleanup()
+}

@@ -15,65 +15,212 @@ import "station_store"
 // A station notice coded `key` (actor.ts `postNotice`: its words in the station's language, its code beside them) in the
 // session's chat: the thread of its last turn, else its own chat. False where it has none.
 fn post_session_notice(w : World, db : sql_db::Db, data : String, key : String, words_key : String, failed~ : Bool = false) -> Result[Bool,sql_db::SqlError] {
+  let said = host_upkeep::config_lang(w,data).tr(words_key,[])
+  db.tx(fn(t : sql_db::Db) -> Result[Bool,sql_db::SqlError] {
+    post_session_notice_in_tx(t,said,key,words_key,failed,clock_now_ms(w))
+  })
+}
+
+fn session_notice_thread(db : sql_db::Db, key : String) -> Result[Option[Int64],sql_db::SqlError] {
   let k = base_codec::json_str(key)
-  let thread = match db.first("SELECT thread FROM turns WHERE session_key=?1 AND thread IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1",[k])? {
-    Some(row) => row_id(row,"thread")?
+  match db.first("SELECT thread FROM turns WHERE session_key=?1 AND thread IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1",[k])? {
+    Some(row) => Ok(Some(row_id(row,"thread")?))
     None => match db.first("SELECT id FROM threads WHERE home = COALESCE((SELECT NULLIF(conv, '') FROM sessions WHERE key = ?1), ?1) ORDER BY id LIMIT 1",[k])? {
-      Some(row) => row_id(row,"id")?
-      None => return Ok(false)
+      Some(row) => Ok(Some(row_id(row,"id")?))
+      None => Ok(None)
     }
   }
-  let said = host_upkeep::config_lang(w,data).tr(words_key,[])
+}
+
+fn post_session_notice_in_tx(db : sql_db::Db, said : String, key : String, words_key : String, failed : Bool, at : Int64) -> Result[Bool,sql_db::SqlError] {
+  let thread = match session_notice_thread(db,key)? { Some(id) => id; None => return Ok(false) }
   let text = if failed { "⚠️ " + said } else { said }
   let code = station_ops::notice_code(words_key,failed=failed)
-  let msg = station_store::NewMessage::{thread:thread,ts:None,author_kind:"station",author:"station",agent_identity:None,text:Some(text),attachments:None,quotes:None,declared:None,client:None,card:None,options:None,proposal:None,at:clock_now_ms(w)}
-  db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
-    let _ = station_store::insert_message_in_tx(t,msg,notice=Some(station_store::EntryNotice::coded(code)))?
-    Ok(())
-  })?
+  let msg = station_store::NewMessage::{thread:thread,ts:None,author_kind:"station",author:"station",agent_identity:None,text:Some(text),attachments:None,quotes:None,declared:None,client:None,card:None,options:None,proposal:None,at:at}
+  let _ = station_store::insert_message_in_tx(db,msg,notice=Some(station_store::EntryNotice::coded(code)))?
   Ok(true)
 }
 
-// What a session has yet to take, taken as told (actor_store.ts `markDelivered`, the actor's `stop_pending`): a stop
-// leaves nothing for a turn to start on. Not of an archived session, whose messages wait for it to come back.
+// What a session has yet to take, taken as told (mb-actor.ts `stop` / store.ts `markDelivered`): capture at most
+// 1000 pending handed tokens and mark only those `(thread, n, apart, session)` rows delivered, returning whether
+// any captured row was actually marked. Not of an archived session, whose messages wait for it to come back.
 fn drop_pending(db : sql_db::Db, key : String, at : Int64) -> Result[Bool,sql_db::SqlError] {
   let k = base_codec::json_str(key)
   match db.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL",[k])? { Some(_) => (); None => return Ok(false) }
-  let now = sql_db::int64_to_json(at)
-  let n = db.tx(fn(t : sql_db::Db) -> Result[Int,sql_db::SqlError] {
-    let a = t.run("UPDATE deliveries SET delivered_at=?1 WHERE session=?2 AND delivered_at IS NULL",[now,k])?
-    let b = t.run("UPDATE letter_deliveries SET delivered_at=?1 WHERE session=?2 AND delivered_at IS NULL",[now,k])?
-    Ok(a + b)
-  })?
-  Ok(n > 0)
+  let handed = station_store::pending_handed_db(db, key, limit=1000)?
+  if handed.is_empty() { return Ok(false) }
+  let marked = station_store::mark_handed_delivered_db(db, key, handed, at)?
+  Ok(marked > 0)
+}
+
+fn stop_waiting_jobs(db : sql_db::Db, jobs : station_jobs::JobManager, key : String, now_ms : Int64) -> Result[Array[String], String] {
+  let ids = match station_store::running_wait_job_ids(db, key) {
+    Ok(xs) => xs
+    Err(e) => return Err(e.message)
+  }
+  let stopped : Array[String] = []
+  for jid in ids {
+    match jobs.stop(jid, now_ms) {
+      Ok(_) => stopped.push(jid)
+      Err(e) => {
+        if !e.starts_with("unknown job:") {
+          return Err(e)
+        }
+      }
+    }
+  }
+  Ok(stopped)
+}
+
+fn is_waiting_in_db(db : sql_db::Db, key : String) -> Result[Bool, sql_db::SqlError] {
+  match db.first("SELECT 1 FROM turns WHERE id=(SELECT id FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1) AND ended_at IS NOT NULL AND (declared='waiting' OR (outcome='failed' AND detail='other: session_cap'))", [base_codec::json_str(key)]) {
+    Ok(Some(_)) => Ok(true)
+    Ok(None) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+/// Single production dispatcher for `TurnOwner`-only actor requests (`WarmClosed`, `Renewed`),
+/// invoked directly from `actor.pion`'s main `match box.receive()` loop.
+fn dispatch_actor_owner_request(owner : TurnOwner, req : Request) -> Bool {
+  match req {
+    Renewed(profile, why) => {
+      owner.borrow.renewed(profile, why)
+      true
+    }
+    WarmClosed(key, stamp, retry_left) => {
+      handle_warm_closed(owner, key, stamp, retry_left)
+      let _ = trim_left_runners(owner, owner.mono_ms())
+      true
+    }
+    _ => false
+  }
+}
+
+fn pending_newest_for(db : sql_db::Db, owner : TurnOwner, key : String) -> Result[Option[String], (Int, String)] {
+  let noop = fn(_ : String, _ : host_runtime::CancelToken, _ : host_runtime::Mailbox[Request]) -> Unit {}
+  match deliver_pending_prepare(db, owner, noop) {
+    Ok(batches) => {
+      for b in batches {
+        if text_column(b.session, "key") == key {
+          return Ok(Some(b.newest()))
+        }
+      }
+      Ok(None)
+    }
+    Err(e) => Err((500, e))
+  }
 }
 
 // The person's stop: the turn under way ends as stopped (told once it has: `Ended`), else a wait or what was yet to be
 // taken is let go, said in the chat where something was.
-fn stop_session(w : World, db : sql_db::Db, owner : TurnOwner, key : String) -> Result[Unit,(Int,String)] {
-  match db.first("SELECT 1 FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+fn stop_session_at(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  jobs : station_jobs::JobManager,
+  now_ms : Int64,
+  post_notice : () -> Result[Unit, (Int, String)],
+) -> Result[Unit, (Int, String)] {
+  match db.first("SELECT 1 FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
     Ok(Some(_)) => ()
-    Ok(None) => return Err((404,"unknown session " + key))
-    Err(e) => return Err((500,e.message))
+    Ok(None) => return Err((404, "unknown session " + key))
+    Err(e) => return Err((500, e.message))
   }
-  let stopped_wait = stop_waiting_session(db,owner,key)
-  let dropped = match drop_pending(db,key,clock_now_ms(w)) { Ok(b) => b; Err(e) => return Err((500,e.message)) }
-  let _ = owner.failed_input.remove(key)
-  let _ = owner.nudging.remove(key)
+  if stop_suspended_auth_turn(db, owner, key, now_ms) {
+    let _ = stop_waiting_session(db, owner, key)
+    let _ = match drop_pending(db, key, now_ms) { Ok(b) => b; Err(e) => return Err((500, e.message)) }
+    let _ = owner.failed_input.remove(key)
+    post_notice()?
+    return Ok(())
+  }
   match owner.active.get(key) {
     Some(run) => {
+      let _ = stop_waiting_session(db, owner, key)
+      let _ = match drop_pending(db, key, now_ms) { Ok(b) => b; Err(e) => return Err((500, e.message)) }
+      let _ = owner.failed_input.remove(key)
+      let _ = owner.nudging.remove(key)
+      owner.failover.tools.reset_restarts(key)
+      let _ = owner.failover.tools.cancel_retry(key)
       let again = match owner.stopping.get(key) { Some(t) => t == run.turn; None => false }
-      owner.stopping.set(key,run.turn)
+      owner.stopping.set(key, run.turn)
       host_runtime::cancel(run.stop)
-      // (asked again: its process ended now, not after STOP_GRACE_MS: own-process.ts `abort`)
-      if again { match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () } }
+      if owner.failover.deferred_runner_launches.contains(key) {
+        wake()
+      }
+      // (asked again, or still opening its process before the prompt was written: abort the runner's open immediately)
+      if again || run.opening { match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () } }
     }
     None => {
-      // (a wait stopped lets its process go too: the actor's `stop_waiting`, its agent disposed)
-      if stopped_wait { match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () } }
-      if dropped || stopped_wait {
-        match post_session_notice(w,db,owner.data,key,"station.notice.stopped") { Err(e) => return Err((500,e.message)); Ok(_) => () }
+      // Stop waiting jobs BEFORE clearing the wait so a failed job query/stop can be retried without leaking jobs.
+      let waiting = owner.waiting.contains(key) || (match is_waiting_in_db(db, key) {
+        Ok(b) => b
+        Err(e) => return Err((500, e.message))
+      })
+      if waiting {
+        match stop_waiting_jobs(db, jobs, key, now_ms) {
+          Ok(_) => ()
+          Err(e) => return Err((500, e))
+        }
       }
+      let warming = match owner.warm.get(key) { Some(r) => !host_runtime::cancelled(r.stop); None => false }
+      let held = owner.failover.cap_queue.is_queued(key) || owner.rooms.held(key) || owner.tiers.holds(key)
+      let stopped_wait = stop_waiting_session(db, owner, key)
+      let stopped_tools_retry = owner.failover.tools.cancel_retry(key)
+      if stopped_tools_retry {
+        let _ = db.run("UPDATE sessions SET running=0 WHERE key=?1", [base_codec::json_str(key)])
+        told_session(owner, key)
+      }
+      let keep_failed_retry = match owner.failed_input.get(key) {
+        Some(failed_mark) if !stopped_wait && !stopped_tools_retry && !warming && !held => pending_newest_for(db, owner, key)? == Some(failed_mark)
+        _ => false
+      }
+      let dropped = if keep_failed_retry { false } else { match drop_pending(db, key, now_ms) { Ok(b) => b; Err(e) => return Err((500, e.message)) } }
+      if !keep_failed_retry { let _ = owner.failed_input.remove(key) }
+      let _ = owner.nudging.remove(key)
+      owner.failover.tools.reset_restarts(key)
+      // (a wait stopped, tools retry stopped, or an active/stuck warm open lets its process go immediately, disposing any late process)
+      if stopped_wait || stopped_tools_retry || warming {
+        match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+      }
+      if dropped || stopped_wait || stopped_tools_retry {
+        post_notice()?
+      }
+    }
+  }
+  Ok(())
+}
+
+fn stop_session(w : World, db : sql_db::Db, owner : TurnOwner, key : String, jobs : station_jobs::JobManager) -> Result[Unit, (Int, String)] {
+  stop_session_at(db, owner, key, jobs, clock_now_ms(w), fn() -> Result[Unit, (Int, String)] {
+    match post_session_notice(w, db, owner.data, key, "station.notice.stopped") {
+      Err(e) => Err((500, e.message))
+      Ok(_) => Ok(())
+    }
+  })
+}
+
+fn stop_remote_connect_sessions(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  jobs : station_jobs::JobManager,
+  local : String,
+  channel : String,
+  thread : String,
+  workspace : String,
+  now_ms : Int64,
+  post_notice : (String) -> Result[Unit, (Int, String)],
+) -> Result[Unit, (Bool, String)] {
+  let args = [base_codec::json_str(local), base_codec::json_str(channel), base_codec::json_str(thread), base_codec::json_str(workspace)]
+  let rows = match db.all("SELECT m.session FROM thread_sessions m JOIN threads t ON t.id=m.thread JOIN sessions s ON s.key=m.session WHERE m.connect=?1 AND t.channel=?2 AND t.thread_ts=?3 AND COALESCE(s.ws,?4)=?4 AND m.left_at IS NULL LIMIT 200", args) {
+    Ok(rs) => rs
+    Err(e) => return Err((sql_db::is_busy(e), e.message))
+  }
+  for row in rows {
+    let key = text_column(row, "session")
+    match stop_session_at(db, owner, key, jobs, now_ms, fn() -> Result[Unit, (Int, String)] { post_notice(key) }) {
+      Ok(()) => ()
+      Err((_, msg)) => return Err((false, msg))
     }
   }
   Ok(())
@@ -102,9 +249,25 @@ fn session_here(db : sql_db::Db, key : String) -> Bool {
 // The session's process ended if it is idle (hub.ts `evict`, the actor's `evict` not forced): a turn under way goes on,
 // and the next message starts it again.
 fn evict_idle(owner : TurnOwner, key : String) -> Unit {
-  if owner.active.contains(key) { return }
+  if owner.active.contains(key) || has_auth_recheck_waiter(owner, key) { return }
   owner.notices.clear(key)
   match owner.warm.get(key) { Some(r) if r.idle_at >= 0L => host_runtime::cancel(r.stop); _ => () }
+}
+
+// End only an idle warm runner without dropping pending notices (e.g. when a profile's transport setting toggles).
+fn evict_idle_runner(owner : TurnOwner, key : String) -> Unit {
+  if owner.active.contains(key) || has_auth_recheck_waiter(owner, key) { return }
+  match owner.warm.get(key) { Some(r) if r.idle_at >= 0L => host_runtime::cancel(r.stop); _ => () }
+}
+
+pub fn ask_evict_all_idle(box : host_runtime::Mailbox[Request]) -> Int {
+  let ch : Channel[Int] = Channel::new(1)
+  if !box.send(Request::EvictAllIdle(ch)) { return 0 }
+  wake()
+  match ch.recv_timeout(5000L) {
+    Ok(Some(n)) => n
+    _ => 0
+  }
 }
 
 // The retry a failed turn's notice stands for (its `about`: thread and entry), let go while it still waits (hub.ts
@@ -112,7 +275,7 @@ fn evict_idle(owner : TurnOwner, key : String) -> Unit {
 fn cancel_retry(w : World, db : sql_db::Db, owner : TurnOwner, key : String, body : String) -> Result[Unit,(Int,String)] {
   let (thread,seq) = match notice_of(body) { Some(n) => n; None => return Err((400,"invalid retry notice")) }
   if !session_here(db,key) { return Err((404,"unknown session " + key)) }
-  if owner.active.contains(key) { return Ok(()) }
+  if owner.active.contains(key) || has_auth_recheck_waiter(owner, key) { return Ok(()) }
   let last = match db.first("SELECT outcome,detail,declared,about_thread,about_n FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",[base_codec::json_str(key)]) {
     Ok(Some(r)) => r
     Ok(None) => return Ok(())
@@ -149,7 +312,7 @@ fn reassign_session(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, ow
     Ok(None) => return Err((404,"unknown session " + key))
     Err(err) => return Err((500,err.message))
   }
-  if owner.active.contains(key) || owner.rooms.held(key) || has_pending_delivery(db,key) { return Ok(()) }
+  if owner.active.contains(key) || has_auth_recheck_waiter(owner, key) || owner.rooms.held(key) || has_pending_delivery(db,key) { return Ok(()) }
   let last = match db.first("SELECT outcome,detail,about_thread,about_n FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",[k]) {
     Ok(Some(r)) => r
     Ok(None) => return Ok(())
@@ -157,31 +320,148 @@ fn reassign_session(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, ow
   }
   if text_column(last,"outcome") != "failed" || int_column(last,"about_thread") != thread || int_column(last,"about_n") != seq || !text_column(last,"detail").starts_with("limit:") { return Ok(()) }
   let pinned = match sql_db::row_val(srow,"profile_pinned") { Num(n,_) => n != 0.0; _ => false }
+  let old_rt = text_column(srow,"runtime")
   let moved = if pinned { None } else {
-    let listed = match sql_db::row_val(srow,"profiles") { Str(t) => match base_codec::json_parse(t) { Ok(Arr(items)) => string_items(base_codec::json_arr(items)); _ => [] }; _ => [] }
-    match select_profile(w,db,owner,text_column(srow,"runtime"),optional(text_column(srow,"model")),optional(text_column(srow,"ws")),listed,[text_column(srow,"profile")],true) {
-      Ok(p) => Some(p.id)
+    let listed = parse_session_profiles(srow)
+    match select_profile_across(w,db,owner,old_rt,optional(text_column(srow,"model")),optional(text_column(srow,"ws")),listed,[text_column(srow,"profile")],true) {
+      Ok((rt, p)) => Some((rt, p.id))
       Err(_) => None
     }
   }
   match moved {
-    Some(id) => {
-      match db.run("UPDATE sessions SET profile=?1 WHERE key=?2",[base_codec::json_str(id),k]) { Err(err) => return Err((500,err.message)); Ok(_) => () }
+    Some((next_rt, id)) => {
+      let upd = if next_rt != old_rt {
+        db.run("UPDATE sessions SET runtime=?1, profile=?2, runtime_session_id=NULL WHERE key=?3",[base_codec::json_str(next_rt),base_codec::json_str(id),k])
+      } else {
+        db.run("UPDATE sessions SET profile=?1 WHERE key=?2",[base_codec::json_str(id),k])
+      }
+      match upd { Err(err) => return Err((500,err.message)); Ok(_) => () }
       // (its process ran on the account left: the next starts on the one taken)
       match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
       cancel_waiting(owner,key)
       let now_row = match db.first("SELECT * FROM sessions WHERE key=?1",[k]) { Ok(Some(r)) => r; _ => srow }
       resume_turn(w,s,e,db,owner,now_row,key,thread,station_drivers::GO_ON_AFTER_SPENT)
     }
-    None => match post_session_notice(w,db,owner.data,key,if pinned { "station.notice.reassignPinned" } else { "station.notice.reassignNone" },failed=true) {
-      Err(err) => Err((500,err.message))
-      Ok(_) => Ok(())
+    None => {
+      if !pinned {
+        let now_ms = owner.wall_ms(w)
+        let refill_at = session_refills_at(w, db, owner, srow, now_ms)
+        if refill_at > now_ms {
+          let wait_ms = refill_at - now_ms
+          let secs = (wait_ms + 999L) / 1000L
+          owner.waiting.set(key, WaitingTimer::{
+            due_mono_ms: owner.mono_ms() + wait_ms,
+            seconds: if secs < 1L { 1L } else { secs },
+          })
+        }
+      }
+      match post_session_notice(w,db,owner.data,key,if pinned { "station.notice.reassignPinned" } else { "station.notice.reassignNone" },failed=true) {
+        Err(err) => Err((500,err.message))
+        Ok(_) => Ok(())
+      }
     }
   }
 }
 
+struct ClearEndedUnlinkJob {
+  gate : Channel[Result[String, (Int, String)]]
+  paths : Array[String]
+  reply_fn : (Int, String) -> Unit
+}
+
+fn ClearEndedUnlinkJob::run(self : ClearEndedUnlinkJob) -> Unit {
+  match self.gate.recv() {
+    Some(Ok(body)) => {
+      for p in self.paths { let _ = station_sys::unlink(p) }
+      (self.reply_fn)(200, body)
+    }
+    Some(Err((code, msg))) => (self.reply_fn)(code, msg)
+    None => (self.reply_fn)(503, "{\"error\":\"station is stopping\"}")
+  }
+}
+
+fn ClearEndedUnlinkJob::refuse(self : ClearEndedUnlinkJob) -> Unit {
+  (self.reply_fn)(503, "{\"error\":\"station is stopping\"}")
+}
+
+fn clear_ended_unlink_paths(jobs : station_jobs::JobManager, rows : Array[(String, String)]) -> Array[String] {
+  let paths : Array[String] = []
+  for g in rows {
+    let (id, log) = g
+    if log.starts_with(jobs.jobs_dir + jobs.fs.sep) { paths.push(log) }
+    paths.push(jobs.exit_file(id))
+    paths.push(jobs.exit_file(id) + ".tmp")
+    paths.push(jobs.exit_file(id) + ".scope")
+  }
+  paths
+}
+
 // A session's jobs that are over taken off its record, their logs with them (hub.ts `DELETE /sessions/:key/jobs`,
-// jobs.ts `clearEnded`, store.ts `clearEndedJobs`): the ids gone, each told removed.
+// jobs.ts `clearEnded`, store.ts `clearEndedJobs`): worker finishes all unlinks BEFORE answering HTTP 200;
+// when `WaitPool` is saturated, returns retryable 503 WITHOUT deleting DB rows or unlinking synchronously on actor.
+fn clear_ended_jobs_async(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  events : MemberEvents,
+  key : String,
+  waits : WaitPool,
+  reply_fn : (Int, String) -> Unit,
+) -> Option[host_http::Reply] {
+  if !session_here(db, key) { return Some(said_refusal(404, "unknown session " + key)) }
+  let k = base_codec::json_str(key)
+  let preview = match db.all("SELECT id, log FROM jobs WHERE session_key = ?1 AND (state IN ('stopped', 'failed') OR (state = 'exited' AND port IS NULL))", [k]) {
+    Ok(rows) => rows
+    Err(e) => return Some(said_refusal(500, e.message))
+  }
+  if preview.length() == 0 {
+    return Some(reply(200, "{\"removed\":[]}"))
+  }
+  let preview_pairs : Array[(String, String)] = []
+  for r in preview { preview_pairs.push((text_column(r, "id"), text_column(r, "log"))) }
+  let unlink_paths = clear_ended_unlink_paths(jobs, preview_pairs)
+  let gate : Channel[Result[String, (Int, String)]] = Channel::new(1)
+  if !waits.submit(Job::ClearEndedUnlink(ClearEndedUnlinkJob::{ gate: gate, paths: unlink_paths, reply_fn: reply_fn })) {
+    return Some(reply(503, "{\"error\":\"station is busy\"}"))
+  }
+  let gone = db.tx(fn(t : sql_db::Db) -> Result[Array[(String,String)],sql_db::SqlError] {
+    let rows = t.all("SELECT id, log FROM jobs WHERE session_key = ?1 AND (state IN ('stopped', 'failed') OR (state = 'exited' AND port IS NULL))",[k])?
+    let out : Array[(String,String)] = []
+    for r in rows {
+      let id = text_column(r,"id")
+      let _ = t.run("DELETE FROM job_notices WHERE job_id = ?1",[base_codec::json_str(id)])?
+      let _ = t.run("DELETE FROM jobs WHERE id = ?1",[base_codec::json_str(id)])?
+      out.push((id,text_column(r,"log")))
+    }
+    Ok(out)
+  })
+  let gone = match gone {
+    Ok(g) => g
+    Err(e) => {
+      let _ = gate.send(Err((500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e.message))])))))
+      return None
+    }
+  }
+  let ids : Array[String] = []
+  let out_json : Array[base_codec::Json] = []
+  let told : Array[base_codec::Json] = []
+  for g in gone {
+    let (id, _) = g
+    ids.push(id)
+    out_json.push(base_codec::json_str(id))
+    told.push(base_codec::json_obj([("type",base_codec::json_str("jobRemoved")),("id",base_codec::json_str(id)),("session",k)]))
+  }
+  jobs.forget(ids)
+  if ids.length() > 0 {
+    let all = [base_codec::json_obj([("type",base_codec::json_str("session")),("key",k)])]
+    for t in told { all.push(t) }
+    all.push(base_codec::json_obj([("type",base_codec::json_str("workload"))]))
+    events.changed(all)
+  }
+  let body = base_codec::json_stringify(base_codec::json_obj([("removed", base_codec::json_arr(out_json))]))
+  let _ = gate.send(Ok(body))
+  None
+}
+
 fn clear_ended_jobs(db : sql_db::Db, jobs : station_jobs::JobManager, events : MemberEvents, key : String) -> Result[Array[String],(Int,String)] {
   if !session_here(db,key) { return Err((404,"unknown session " + key)) }
   let k = base_codec::json_str(key)
@@ -199,12 +479,9 @@ fn clear_ended_jobs(db : sql_db::Db, jobs : station_jobs::JobManager, events : M
   let gone = match gone { Ok(g) => g; Err(e) => return Err((500,e.message)) }
   let ids : Array[String] = []
   let told : Array[base_codec::Json] = []
+  for p in clear_ended_unlink_paths(jobs, gone) { let _ = station_sys::unlink(p) }
   for g in gone {
-    let (id,log) = g
-    // (its log only where the station keeps logs; the exit file the job's wrapper wrote, whole or not)
-    if log.starts_with(jobs.jobs_dir + jobs.fs.sep) { let _ = station_sys::unlink(log) }
-    let _ = station_sys::unlink(jobs.exit_file(id))
-    let _ = station_sys::unlink(jobs.exit_file(id) + ".tmp")
+    let (id, _) = g
     ids.push(id)
     told.push(base_codec::json_obj([("type",base_codec::json_str("jobRemoved")),("id",base_codec::json_str(id)),("session",k)]))
   }
@@ -296,7 +573,7 @@ fn resume_interrupted(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, 
   let mut n = 0
   for key in keys {
     let _ = owner.interrupted.remove(key)
-    if owner.active.contains(key) || owner.rooms.held(key) { continue }
+    if owner.active.contains(key) || owner.rooms.held(key) || has_auth_recheck_waiter(owner, key) { continue }
     let srow = match db.first("SELECT * FROM sessions WHERE key=?1",[base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => continue }
     let thread = match db.first("SELECT thread FROM turns WHERE session_key=?1 AND thread IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1",[base_codec::json_str(key)]) {
       Ok(Some(r)) => int_column(r,"thread")

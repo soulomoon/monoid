@@ -1,0 +1,378 @@
+// Paged temp-table snapshot for history search candidate sessions, aligned 1:1 with
+// `station/test/reference/store.ts` `historySessionSnapshot` (`HISTORY_SESSION_BATCH = 128`).
+// Supports overlapping snapshots on the same connection via monotonic table names,
+// `PRAGMA query_only=ON` (SQLITE_READONLY = 8) fallback, and idempotent cleanup.
+
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "js_json"
+import "jscase"
+import "nodepath"
+import "sql_db"
+
+pub let HISTORY_SESSION_BATCH : Int = 128
+
+let NEXT_HISTORY_SNAPSHOT_ID : AtomicInt = AtomicInt::new(0)
+
+// ── Word finder & UTF-16 overlap helpers for `mentions` ──
+
+enum WordMatcher {
+  AsciiLower(Array[String])
+  AlwaysTrue
+  Exact(Array[String])
+}
+
+fn is_all_ascii_str(s : String) -> Bool {
+  let raw = s.to_bytes()
+  for i in 0..<raw.length() {
+    if (raw[i].to_int() & 0xFF) >= 0x80 {
+      return false
+    }
+  }
+  true
+}
+
+fn make_word_matcher(word : String) -> WordMatcher {
+  let escaped = js_json::stringify_with_num(jv_str(word), fn(d : Double) -> String { d.to_string() })
+  let json_form = host_shim::str_slice_bytes(escaped, 1, escaped.to_bytes().length() - 1)
+  let forms = if json_form == word { [word] } else { [word, json_form] }
+  if is_all_ascii_str(word) {
+    let lowered : Array[String] = []
+    for i in 0..<forms.length() {
+      lowered.push(jscase::ascii_lower(forms[i]))
+    }
+    return WordMatcher::AsciiLower(lowered)
+  }
+  if jscase::has_cases(word) {
+    return WordMatcher::AlwaysTrue
+  }
+  WordMatcher::Exact(forms)
+}
+
+fn matcher_matches_with_lower(m : WordMatcher, text : String, lower : Option[String]) -> (Bool, Option[String]) {
+  match m {
+    WordMatcher::AlwaysTrue => (true, lower)
+    WordMatcher::AsciiLower(forms) => {
+      let t = match lower {
+        Some(v) => v
+        None => jscase::ascii_lower(text)
+      }
+      for i in 0..<forms.length() {
+        if t.contains(forms[i]) {
+          return (true, Some(t))
+        }
+      }
+      (false, Some(t))
+    }
+    WordMatcher::Exact(forms) => {
+      for i in 0..<forms.length() {
+        if text.contains(forms[i]) {
+          return (true, lower)
+        }
+      }
+      (false, lower)
+    }
+  }
+}
+
+fn tail_utf16_units(units : Array[Int], max_units : Int) -> Array[Int] {
+  let n = units.length()
+  if n <= max_units {
+    return units
+  }
+  let start = n - max_units
+  let out : Array[Int] = []
+  for i in start..<n {
+    out.push(units[i])
+  }
+  out
+}
+
+fn concat_utf16_units(a : Array[Int], b : Array[Int]) -> Array[Int] {
+  if a.length() == 0 {
+    return b
+  }
+  if b.length() == 0 {
+    return a
+  }
+  let out : Array[Int] = []
+  for i in 0..<a.length() {
+    out.push(a[i])
+  }
+  for i in 0..<b.length() {
+    out.push(b[i])
+  }
+  out
+}
+
+fn next_tail_utf16_units(prev_tail : Array[Int], text : String, max_units : Int) -> Array[Int] {
+  let n = text.length()
+  let max_bytes = 4 * max_units
+  let mut start = if n > max_bytes { n - max_bytes } else { 0 }
+  while start < n && ((text.code_unit_at(start) & 0xC0) == 0x80) {
+    start = start + 1
+  }
+  let sb = StringBuilder::new()
+  for i in start..<n {
+    sb.write_byte(text.code_unit_at(i) as Byte)
+  }
+  let text_u = js_json::utf16_units(sb.to_string())
+  if text_u.length() >= max_units {
+    tail_utf16_units(text_u, max_units)
+  } else {
+    tail_utf16_units(concat_utf16_units(prev_tail, text_u), max_units)
+  }
+}
+
+fn history_text(e : Entry) -> Option[String] {
+  if e.kind == "assistant" || e.kind == "thinking" {
+    return Some(e.text)
+  }
+  if e.kind == "tool_call" {
+    let raw_tool = match e.tool {
+      Some(t) => t
+      None => ""
+    }
+    let tool = if raw_tool.starts_with("mcp__stillfail__") {
+      host_shim::str_slice_bytes(raw_tool, 16, raw_tool.to_bytes().length())
+    } else if raw_tool.starts_with("mcp__ember__") {
+      host_shim::str_slice_bytes(raw_tool, 12, raw_tool.to_bytes().length())
+    } else {
+      raw_tool
+    }
+    if tool == "chat_post" || tool == "chat_state" {
+      return None
+    }
+    return Some(tool + "\n" + e.text)
+  }
+  if e.kind == "tool_result" {
+    if jscase::trim(e.text) == "" {
+      return None
+    }
+    return Some(e.text)
+  }
+  None
+}
+
+fn hist_visible(asker : Asker, ws : base_codec::Json) -> Bool {
+  sees(json_text_of(ws), None, asker)
+}
+
+fn hist_check_visible(
+  asker : Asker,
+  db : sql_db::Db,
+  key : base_codec::Json,
+) -> Result[Unit, String] {
+  match db_one(db, "SELECT ws FROM sessions WHERE key = ?", [key]) {
+    Ok(Some(row)) => {
+      if hist_visible(asker, row_field(row, "ws")) {
+        Ok(())
+      } else {
+        Err("the session changed while searching; search again")
+      }
+    }
+    Ok(None) => Err("the session changed while searching; search again")
+    Err(e) => Err(e)
+  }
+}
+
+fn hist_load_profiles(data : String, sep : String, client : builders_core::ShellClient) -> Array[(String, String)] {
+  let raw = match shell_read_text(client, data + sep + "config.json", false) {
+    Some(text) => {
+      match js_json::parse(text) {
+        Ok(v) => v
+        Err(_) => js_json::JValue::Obj([])
+      }
+    }
+    None => js_json::JValue::Obj([])
+  }
+  let out : Array[(String, String)] = []
+  let ps = match raw.get("profiles") {
+    Some(js_json::JValue::Arr(arr)) => arr
+    _ => return out
+  }
+  for i in 0..<ps.length() {
+    let p = ps[i]
+    let id = match jv_string_of(p.get("id")) {
+      Some(s) => s
+      None => continue
+    }
+    let home = match jv_string_of(p.get("home")) {
+      Some(s) => s
+      None => continue
+    }
+    let hu = js_json::utf16_units(home)
+    let absolute = home.starts_with("/") ||
+    (sep == "\\" && (home.starts_with("\\") || (hu.length() >= 2 && hu[1] == 58)))
+    out.push((id, if absolute { home } else { nodepath::join(sep, [data, home]) }))
+  }
+  out
+}
+
+/// Exact SQL for history candidate sessions, ordered by `last_active_at DESC, rowid ASC`
+/// using `sessions_by_connect` so non-visible workspaces are never scanned.
+pub fn history_session_snapshot_sql() -> String {
+  "WITH RECURSIVE connects(connect) AS (\n  VALUES ((SELECT connect FROM sessions INDEXED BY sessions_by_connect ORDER BY connect LIMIT 1))\n  UNION ALL SELECT (SELECT connect FROM sessions INDEXED BY sessions_by_connect WHERE connect > c.connect ORDER BY connect LIMIT 1)\n    FROM connects c WHERE c.connect IS NOT NULL\n), workspaces(ws) AS (SELECT ?1 UNION SELECT '*' UNION SELECT NULL WHERE ?2)\nSELECT s.key, s.workspace, s.cwd, s.title FROM connects c CROSS JOIN workspaces w CROSS JOIN sessions s INDEXED BY sessions_by_connect\nWHERE c.connect IS NOT NULL AND s.connect = c.connect AND s.ws IS w.ws\nORDER BY s.last_active_at DESC, s.rowid ASC"
+}
+
+pub struct HistorySessionSnapshot {
+  db : sql_db::Db
+  mut table : Option[String]
+  total : Int
+  mut after_rowid : Int64
+  mut fallback_rows : Array[Map[String, base_codec::Json]]
+  mut done : Bool
+  mut closed : Bool
+  mut rows_read : Int
+}
+
+pub fn HistorySessionSnapshot::open(
+  db : sql_db::Db,
+  asker : Asker,
+) -> Result[HistorySessionSnapshot, String] {
+  let id = NEXT_HISTORY_SNAPSHOT_ID.fetch_add(1) + 1
+  let table = "history_session_snapshot_" + id.to_string()
+  let params = [
+    base_codec::json_str(asker.workspace),
+    base_codec::json_int(if asker.home { 1 } else { 0 }),
+  ]
+  let sql = history_session_snapshot_sql()
+  match db.run("CREATE TEMP TABLE " + table + " AS " + sql, params) {
+    Ok(_) => {
+      let total = match db.all("SELECT COUNT(*) AS n FROM temp." + table, []) {
+        Ok(rows) if rows.length() > 0 => {
+          match row_field(rows[0], "n") {
+            base_codec::Json::Num(n, _) => n.to_int()
+            _ => 0
+          }
+        }
+        Ok(_) => 0
+        Err(e) => {
+          let _ = db.exec("DROP TABLE IF EXISTS temp." + table)
+          return Err(e.message)
+        }
+      }
+      Ok(
+        HistorySessionSnapshot::{
+          db: db,
+          table: Some(table),
+          total: total,
+          after_rowid: 0.to_int64(),
+          fallback_rows: [],
+          done: total == 0,
+          closed: false,
+          rows_read: 0,
+        },
+      )
+    }
+    Err(e) => {
+      // SQLITE_READONLY (8): e.g. `PRAGMA query_only=ON` forbids even temp tables.
+      if (e.code & 255) == 8 {
+        match db.all(sql, params) {
+          Ok(rows) => {
+            let n = rows.length()
+            Ok(
+              HistorySessionSnapshot::{
+                db: db,
+                table: None,
+                total: n,
+                after_rowid: 0.to_int64(),
+                fallback_rows: rows,
+                done: n == 0,
+                closed: false,
+                rows_read: 0,
+              },
+            )
+          }
+          Err(e2) => Err(e2.message)
+        }
+      } else {
+        Err(e.message)
+      }
+    }
+  }
+}
+
+pub fn HistorySessionSnapshot::len(self : HistorySessionSnapshot) -> Int {
+  self.total
+}
+
+pub fn HistorySessionSnapshot::rows_read_count(self : HistorySessionSnapshot) -> Int {
+  self.rows_read
+}
+
+pub fn HistorySessionSnapshot::is_done(self : HistorySessionSnapshot) -> Bool {
+  self.done || self.closed
+}
+
+pub fn HistorySessionSnapshot::is_temp(self : HistorySessionSnapshot) -> Bool {
+  match self.table {
+    Some(_) => true
+    None => false
+  }
+}
+
+pub fn HistorySessionSnapshot::next_page(
+  self : HistorySessionSnapshot,
+) -> Result[Array[Map[String, base_codec::Json]], String] {
+  if self.closed || self.done {
+    return Ok([])
+  }
+  match self.table {
+    None => {
+      self.done = true
+      let out = self.fallback_rows
+      self.fallback_rows = []
+      self.rows_read = self.rows_read + out.length()
+      Ok(out)
+    }
+    Some(table) => {
+      let rows = match self.db.all(
+        "SELECT rowid AS position, key, workspace, cwd, title FROM temp." +
+        table +
+        " WHERE rowid > ?1 ORDER BY rowid LIMIT " +
+        HISTORY_SESSION_BATCH.to_string(),
+        [sql_db::int64_to_json(self.after_rowid)],
+      ) {
+        Ok(rs) => rs
+        Err(e) => return Err(e.message)
+      }
+      self.rows_read = self.rows_read + rows.length()
+      if rows.length() > 0 {
+        match row_field(rows[rows.length() - 1], "position") {
+          base_codec::Json::Num(n, _) => self.after_rowid = n.to_int64()
+          _ => ()
+        }
+      }
+      if rows.length() < HISTORY_SESSION_BATCH {
+        self.done = true
+      }
+      Ok(rows)
+    }
+  }
+}
+
+pub fn HistorySessionSnapshot::close(self : HistorySessionSnapshot) -> Unit {
+  if self.closed {
+    return
+  }
+  match self.table {
+    Some(table) => {
+      match self.db.exec("DROP TABLE IF EXISTS temp." + table) {
+        Ok(_) => {
+          self.table = None
+          self.closed = true
+          self.done = true
+          self.fallback_rows = []
+        }
+        Err(_) => ()
+      }
+    }
+    None => {
+      self.closed = true
+      self.done = true
+      self.fallback_rows = []
+    }
+  }
+}

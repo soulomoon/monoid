@@ -1,0 +1,324 @@
+// The station's watch over its own memory (`ops/self-memory.ts`) and process-tree
+// accounting (`resources/module.ts` `programsIn` / `frontIn`).
+import "base_codec"
+import "host_runtime"
+import "station_sys"
+
+pub let SELF_MEM_MIB : Int64 = 1048576L
+pub let SELF_MEM_GIB : Int64 = 1073741824L
+pub let SELF_MEM_SAMPLE_MS : Int64 = 30000L
+pub let SELF_MEM_RELIEF_MS : Int64 = 60000L
+pub let SELF_MEM_SUSTAINED : Int = 3
+pub let SELF_MEM_STARTUP_MS : Int64 = 600000L
+pub let SELF_MEM_HEAP_MOST : Int64 = 2684354560L
+
+fn self_mem_clamp(n : Int64, low : Int64, high : Int64) -> Int64 {
+  if n < low { low } else if n > high { high } else { n }
+}
+
+/// Station soft limit: 20% of machine memory, clamped to [2 GiB, 6 GiB].
+pub fn soft_limit_of(total_bytes : Int64) -> Int64 {
+  let fifth = (total_bytes.to_double() * 0.2).to_int64()
+  self_mem_clamp(fifth, 2L * SELF_MEM_GIB, 6L * SELF_MEM_GIB)
+}
+
+/// Station hard RSS limit: 30% of machine memory, clamped to [3 GiB, 8 GiB].
+pub fn hard_rss_of(total_bytes : Int64) -> Int64 {
+  let share = (total_bytes.to_double() * 0.3).to_int64()
+  self_mem_clamp(share, 3L * SELF_MEM_GIB, 8L * SELF_MEM_GIB)
+}
+
+/// Front hard RSS limit: 10% of machine memory, clamped to [1 GiB, 3 GiB].
+pub fn hard_front_of(total_bytes : Int64) -> Int64 {
+  let tenth = (total_bytes.to_double() * 0.1).to_int64()
+  self_mem_clamp(tenth, 1L * SELF_MEM_GIB, 3L * SELF_MEM_GIB)
+}
+
+pub struct MemProcEntry {
+  pub pid : Int
+  pub ppid : Int
+  pub pgid : Int
+  pub bytes : Int64
+  pub command : String
+}
+
+pub struct ProgramsMemory {
+  pub bytes : Int64
+  pub count : Int
+}
+
+fn self_mem_basename(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 { last = i }
+  }
+  if last >= 0 { path.slice(last + 1, path.length()) } else { path }
+}
+
+/// Sums resident bytes of `pids` and all their descendants in `table`, counting each PID once.
+pub fn programs_in(table : Option[Array[MemProcEntry]], pids : Array[Int]) -> ProgramsMemory {
+  let rows = match table {
+    Some(r) => r
+    None => return ProgramsMemory::{ bytes: 0L, count: pids.length() }
+  }
+  let by_pid : Map[Int, Int64] = Map::new()
+  let children : Map[Int, Array[Int]] = Map::new()
+  for row in rows {
+    by_pid.set(row.pid, row.bytes)
+    let list = match children.get(row.ppid) {
+      Some(xs) => xs
+      None => {
+        let xs : Array[Int] = []
+        children.set(row.ppid, xs)
+        xs
+      }
+    }
+    list.push(row.pid)
+  }
+  let seen : Map[Int, Bool] = Map::new()
+  let queue : Array[Int] = []
+  for pid in pids { queue.push(pid) }
+  let mut bytes = 0L
+  while queue.length() > 0 {
+    let pid = match queue.pop() { Some(p) => p; None => break }
+    if seen.get(pid) == Some(true) { continue }
+    seen.set(pid, true)
+    match by_pid.get(pid) {
+      Some(b) => bytes += b
+      None => ()
+    }
+    match children.get(pid) {
+      Some(kids) => {
+        for k in kids { queue.push(k) }
+      }
+      None => ()
+    }
+  }
+  ProgramsMemory::{ bytes, count: pids.length() }
+}
+
+/// Returns resident bytes of the launcher's mesh front child in `table`, matched first by
+/// verified `front_pid` (with `ppid == launcher`), else by command basename prefix.
+pub fn front_in(
+  table : Option[Array[MemProcEntry]],
+  launcher : Option[Int],
+  self_pid : Int,
+  front_pid : Option[Int] = None,
+) -> Option[Int64] {
+  let rows = match table { Some(r) => r; None => return None }
+  let lpid = match launcher { Some(l) => l; None => return None }
+  match front_pid {
+    Some(fpid) if fpid > 0 && fpid != self_pid => {
+      for row in rows {
+        if row.pid == fpid && row.ppid == lpid {
+          return Some(row.bytes)
+        }
+      }
+    }
+    _ => ()
+  }
+  for row in rows {
+    if row.ppid != lpid || row.pid == self_pid { continue }
+    let name = self_mem_basename(row.command)
+    if name.starts_with("stillfail-reade") || name.starts_with("stillfail-pion") {
+      return Some(row.bytes)
+    }
+  }
+  None
+}
+
+/// Reads the machine's process table once for self-memory accounting (`ps` on macOS/Linux, the runner's `--ps` on Windows).
+pub fn read_process_table(w : World, token : host_runtime::CancelToken) -> Option[Array[MemProcEntry]] {
+  let rows = match ps_table(w, token) { Some(xs) => xs; None => return None }
+  let out : Array[MemProcEntry] = []
+  for r in rows {
+    out.push(MemProcEntry::{ pid: r.pid, ppid: r.ppid, pgid: r.pgid, bytes: r.bytes, command: r.command })
+  }
+  Some(out)
+}
+
+/// Reads `<data>/run/front.pid`; returns `None` when absent or not a positive integer.
+pub fn read_front_pid(data : String) -> Option[Int] {
+  let raw = match station_sys::read_file_strict(data + "/run/front.pid") {
+    Ok(b) => b.to_string().trim()
+    Err(_) => return None
+  }
+  match base_codec::parse_int64_str(raw) {
+    Some(n) if n > 0L && n <= 2147483647L => Some(n.to_int())
+    _ => None
+  }
+}
+
+/// Returns `Some(ppid)` when this process's parent in `table` is a `stillfail*` launcher process.
+pub fn launcher_pid_in(table : Option[Array[MemProcEntry]], ppid : Int) -> Option[Int] {
+  if ppid <= 1 { return None }
+  let rows = match table { Some(r) => r; None => return None }
+  for row in rows {
+    if row.pid == ppid && self_mem_basename(row.command).starts_with("stillfail") {
+      return Some(ppid)
+    }
+  }
+  None
+}
+
+pub struct SelfMemUsage {
+  pub rss : Int64
+  pub heap_used : Int64
+  pub external : Int64
+  pub array_buffers : Int64
+}
+
+pub struct SelfMemVerdict {
+  pub trimmed : Option[Int]
+  pub evicted_warm : Option[Int]
+  pub handover : Option[String]
+  pub front : Option[String]
+}
+
+pub struct SelfMemoryConfig {
+  pub started_at : Int64
+  pub soft_bytes : Option[Int64]
+  pub hard_rss_bytes : Option[Int64]
+  pub hard_heap_bytes : Option[Int64]
+  pub hard_front_bytes : Option[Int64]
+  pub sustained : Int
+  pub startup_ms : Int64
+  pub relief_ms : Int64
+}
+
+pub fn SelfMemoryConfig::defaults(started_at : Int64) -> SelfMemoryConfig {
+  SelfMemoryConfig::{
+    started_at,
+    soft_bytes: None,
+    hard_rss_bytes: None,
+    hard_heap_bytes: None,
+    hard_front_bytes: None,
+    sustained: SELF_MEM_SUSTAINED,
+    startup_ms: SELF_MEM_STARTUP_MS,
+    relief_ms: SELF_MEM_RELIEF_MS,
+  }
+}
+
+pub struct SelfMemoryGovernor {
+  cfg : SelfMemoryConfig
+  mut soft : Int64
+  mut hard_rss : Int64
+  hard_heap : Int64
+  mut hard_front : Int64
+  mut total : Int64
+  mut last_relief : Option[Int64]
+  mut over : Int
+  mut front_over : Int
+  mut handed_over : Bool
+}
+
+pub fn SelfMemoryGovernor::new(cfg : SelfMemoryConfig, initial_total_bytes : Int64) -> SelfMemoryGovernor {
+  let g = SelfMemoryGovernor::{
+    cfg,
+    soft: 0L,
+    hard_rss: 0L,
+    hard_heap: cfg.hard_heap_bytes.unwrap_or(SELF_MEM_HEAP_MOST),
+    hard_front: 0L,
+    total: -1L,
+    last_relief: None,
+    over: 0,
+    front_over: 0,
+    handed_over: false,
+  }
+  g.refresh_limits(initial_total_bytes)
+  g
+}
+
+fn SelfMemoryGovernor::refresh_limits(self : SelfMemoryGovernor, total_bytes : Int64) -> Unit {
+  if total_bytes == self.total { return }
+  self.total = total_bytes
+  self.soft = self.cfg.soft_bytes.unwrap_or(soft_limit_of(total_bytes))
+  self.hard_rss = self.cfg.hard_rss_bytes.unwrap_or(hard_rss_of(total_bytes))
+  self.hard_front = self.cfg.hard_front_bytes.unwrap_or(hard_front_of(total_bytes))
+}
+
+/// Evaluates one memory sample against dynamic machine limits, pressure, and grace/sustained windows.
+/// `handover_ask` returns `None` when there is no launcher, or `Some(ok)` after asking the launcher.
+pub fn SelfMemoryGovernor::sample(
+  self : SelfMemoryGovernor,
+  now_ms : Int64,
+  total_bytes : Int64,
+  host_mem : SelfMemUsage,
+  children : ProgramsMemory,
+  front_bytes : Option[Int64],
+  pressure : String,
+  trim_idle : () -> Int,
+  evict_warm : Option[() -> Int] = None,
+  restart_front : Option[() -> Result[Unit, String]] = None,
+  handover_ask : () -> Option[Result[Unit, String]] = fn() -> Option[Result[Unit, String]] { None },
+) -> SelfMemVerdict {
+  self.refresh_limits(total_bytes)
+  let whole = host_mem.rss + children.bytes
+  let front_rss = front_bytes.unwrap_or(0L)
+  let mut trimmed : Option[Int] = None
+  let mut evicted_warm : Option[Int] = None
+  let mut handover : Option[String] = None
+  let mut front_out : Option[String] = None
+
+  let pressed = pressure == "high" || pressure == "critical"
+  let relief_ready = match self.last_relief {
+    None => true
+    Some(last) => now_ms - last >= self.cfg.relief_ms
+  }
+  if (pressed || whole + front_rss > self.soft) && relief_ready {
+    self.last_relief = Some(now_ms)
+    trimmed = Some(trim_idle())
+    if pressed {
+      match evict_warm {
+        Some(evict) => evicted_warm = Some(evict())
+        None => ()
+      }
+    }
+  }
+
+  let sustained = self.cfg.sustained
+  let started = now_ms - self.cfg.started_at >= self.cfg.startup_ms
+
+  match front_bytes {
+    Some(f) if f > self.hard_front => self.front_over += 1
+    _ => self.front_over = 0
+  }
+  if self.front_over >= sustained && started {
+    self.front_over = 0
+    front_out = Some("said")
+    match restart_front {
+      Some(restart) => {
+        let _ = restart()
+        front_out = Some("asked")
+      }
+      None => ()
+    }
+  }
+
+  if whole > self.hard_rss || host_mem.heap_used > self.hard_heap {
+    self.over += 1
+  } else {
+    self.over = 0
+  }
+
+  if !self.handed_over && self.over >= sustained && started {
+    self.over = 0
+    match handover_ask() {
+      None => {
+        trimmed = Some(trim_idle())
+        handover = Some("none")
+      }
+      Some(res) => {
+        self.handed_over = true
+        match res {
+          Ok(_) => ()
+          Err(_) => self.handed_over = false
+        }
+        handover = Some("asked")
+      }
+    }
+  }
+
+  SelfMemVerdict::{ trimmed, evicted_warm, handover, front: front_out }
+}

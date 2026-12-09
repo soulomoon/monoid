@@ -938,21 +938,27 @@ test("slow changed read warning includes inner list field while non-changed read
   }
 });
 
-test("sharedOf, turnNotices, saidNotices, and searchChatList run beside a held usageWorkload bulk read", { timeout: 30_000 }, async () => {
+test("sharedOf, turnNotices, saidNotices, recentChatList, and searchChatList run beside a held usageWorkload bulk read", { timeout: 30_000 }, async () => {
   const { readers, state, args, started, open } = gated(2);
   // Two bulk usageWorkload reads: one holds the bulk slot, the second waits, leaving the reserved slot for interactive reads.
   const asked = [readers.read("usageWorkload", args(true), "en"), readers.read("usageWorkload", args(true), "en")];
   try {
     await started(1);
-    for (const op of ["sharedOf", "turnNotices", "saidNotices", "searchChatList"] as const) {
-      assert.equal(await readers.read(op, args(false), "en"), "{}", `${op} must not queue behind usageWorkload`);
+    for (const [op, opArgs] of [
+      ["sharedOf", args(false)],
+      ["turnNotices", args(false)],
+      ["saidNotices", args(false)],
+      ["recentChatList", { ...args(false), ws: null, home: null }],
+      ["searchChatList", args(false)],
+    ] as const) {
+      assert.equal(await readers.read(op, opArgs, "en"), "{}", `${op} must not queue behind usageWorkload`);
     }
-    assert.equal(Atomics.load(state, 0), 5, "all four interactive ops ran while the second usageWorkload stayed queued");
+    assert.equal(Atomics.load(state, 0), 6, "all five interactive ops ran while the second usageWorkload stayed queued");
   } finally {
     const settled = await open(asked);
     assert.ok(settled.every((s) => s.status === "fulfilled"));
   }
-  assert.equal(Atomics.load(state, 0), 6);
+  assert.equal(Atomics.load(state, 0), 7);
 });
 
 test("memory runs on the places line, leaves a places slot for interactive sessionPlace, and never starves moved DB reads", { timeout: 30_000 }, async () => {
@@ -1024,17 +1030,18 @@ rl.on("line", (line) => {
     assert.equal(spRes.op, "sessionPlace");
     assert.equal(heldCount, 1, "second memory waited on places while interactive sessionPlace ran");
 
-    // Hold a `usageWorkload` on `moved` (bulk) AND verify `sharedOf` + `turnNotices` + `saidNotices` + `searchChatList` all run immediately on `moved`'s reserved slot.
+    // Hold a `usageWorkload` on `moved` (bulk) AND verify `sharedOf` + `turnNotices` + `saidNotices` + `recentChatList` + `searchChatList` all run immediately on `moved`'s reserved slot.
     asked.push(readers.read("usageWorkload", { gatePort }, "en"));
     asked.push(readers.read("usageWorkload", { gatePort }, "en"));
     await waitHeld(2);
-    for (const [op, opts] of [
-      ["sharedOf", { told: true }],
-      ["turnNotices", {}],
-      ["saidNotices", {}],
-      ["searchChatList", {}],
+    for (const [op, opArgs, opts] of [
+      ["sharedOf", {}, { told: true }],
+      ["turnNotices", {}, {}],
+      ["saidNotices", {}, {}],
+      ["recentChatList", { ws: null, home: null }, {}],
+      ["searchChatList", {}, {}],
     ] as const) {
-      const res = JSON.parse(await readers.read(op, {}, "en", opts)) as { op: string };
+      const res = JSON.parse(await readers.read(op, opArgs, "en", opts)) as { op: string };
       assert.equal(res.op, op, `${op} ran on moved's reserved interactive slot while usageWorkload and memory were held`);
     }
     assert.equal(heldCount, 2, "second memory and second usageWorkload both stayed queued");

@@ -1,0 +1,591 @@
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "readops_core"
+import "readops_local"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+
+// Parity tests for:
+// - station/test/usage-15m.test.ts (recursive triggers ON/OFF write fuzz, deleted-session retention,
+//   arbitrary non-UTC timezones & local midnight boundary reads, whole-quarter reads avoiding usage table, remote_runs_since grouping)
+// - station/test/usage-compact-source.test.ts (recursive triggers ON/OFF legacy upsert & INSERT OR REPLACE/IGNORE,
+//   handover retirement keeping usage_groups/usage_history readable without scanning usage, >2^53 rowid call-page cursor)
+
+let U15_Q : Int64 = 900000L
+let U15_DAY : Int64 = 86400000L
+let U15_I64_MAX : Int64 = 9223372036854775807L
+
+fn u15_seen_scopes(db : sql_db::Db, gone : Map[String, String]) -> Unit {
+  let srows = match db.all("SELECT key, COALESCE(ws, '') AS ws FROM sessions", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let live : Map[String, Bool] = Map::new()
+  for r in srows {
+    let k = text_column(r, "key")
+    live.set(k, true)
+    gone.set(k, text_column(r, "ws"))
+  }
+  let urows = match db.all("SELECT DISTINCT session FROM usage WHERE rollup_counted = 1", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let has_u : Map[String, Bool] = Map::new()
+  for r in urows {
+    let k = text_column(r, "session")
+    has_u.set(k, true)
+    if !gone.contains(k) { gone.set(k, "") }
+  }
+  let drop_keys : Array[String] = []
+  for k in gone.keys() {
+    if !live.contains(k) && !has_u.contains(k) { drop_keys.push(k) }
+  }
+  for k in drop_keys { let _ = gone.remove(k) }
+}
+
+fn u15_check_exact(db : sql_db::Db, gone : Map[String, String], label : String) -> Unit {
+  let _ = db.exec("CREATE TEMP TABLE IF NOT EXISTS u15_scopes (session TEXT PRIMARY KEY, scope TEXT NOT NULL); DELETE FROM u15_scopes;")
+  for k in gone.keys() {
+    let sc = match gone.get(k) { Some(v) => v; None => "" }
+    let _ = db.run("INSERT OR REPLACE INTO u15_scopes(session, scope) VALUES(?1, ?2)", [base_codec::json_str(k), base_codec::json_str(sc)])
+  }
+  let diff_15m = uc_i64(
+    db,
+    "WITH truth AS (" +
+    "  SELECT COALESCE(sc.scope, '') AS scope, " +
+    "    CASE WHEN u.at >= 0 THEN u.at / 900000 ELSE (u.at - 899999) / 900000 END AS quarter, " +
+    "    u.session, COALESCE(u.thread, 0) AS thread, COALESCE(u.person, '') AS person, " +
+    "    COALESCE(u.profile, '') AS profile, u.runtime, COALESCE(u.model, '') AS model, " +
+    "    CASE WHEN u.fast != 0 THEN 1 ELSE 0 END AS fast, " +
+    "    COUNT(*) AS records, SUM(u.calls) AS calls, SUM(u.input) AS input, SUM(u.cache_read) AS cache_read, " +
+    "    SUM(u.cache_write) AS cache_write, SUM(u.cache_write_long) AS cache_write_long, SUM(u.output) AS output " +
+    "  FROM usage u LEFT JOIN u15_scopes sc ON sc.session = u.session " +
+    "  WHERE u.rollup_counted = 1 GROUP BY 1,2,3,4,5,6,7,8,9" +
+    ") SELECT COUNT(*) AS n FROM (" +
+    "  SELECT scope,quarter,session,thread,person,profile,runtime,model,fast,records,calls,input,cache_read,cache_write,cache_write_long,output FROM usage_15m EXCEPT SELECT * FROM truth " +
+    "  UNION ALL " +
+    "  SELECT * FROM truth EXCEPT SELECT scope,quarter,session,thread,person,profile,runtime,model,fast,records,calls,input,cache_read,cache_write,cache_write_long,output FROM usage_15m" +
+    ")",
+  )
+  debug_assert(diff_15m == 0L, label + ": usage_15m matches truth (diff=" + diff_15m.to_string() + ")")
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM usage_15m WHERE records <= 0") == 0L, label + ": no empty quarter left")
+
+  let diff_qt = uc_i64(
+    db,
+    "WITH truth AS (SELECT scope, quarter, SUM(calls) AS calls, SUM(input+cache_read+cache_write+cache_write_long+output) AS tokens FROM usage_15m GROUP BY 1,2) " +
+    "SELECT COUNT(*) AS n FROM (" +
+    "  SELECT scope,quarter,calls,tokens FROM usage_quarter_totals EXCEPT SELECT * FROM truth " +
+    "  UNION ALL SELECT * FROM truth EXCEPT SELECT scope,quarter,calls,tokens FROM usage_quarter_totals)",
+  )
+  debug_assert(diff_qt == 0L, label + ": usage_quarter_totals matches truth")
+
+  let diff_st = uc_i64(
+    db,
+    "WITH truth AS (SELECT scope, SUM(calls) AS calls, SUM(input+cache_read+cache_write+cache_write_long+output) AS tokens FROM usage_15m GROUP BY 1) " +
+    "SELECT COUNT(*) AS n FROM (" +
+    "  SELECT scope,calls,tokens FROM usage_scope_totals EXCEPT SELECT * FROM truth " +
+    "  UNION ALL SELECT * FROM truth EXCEPT SELECT scope,calls,tokens FROM usage_scope_totals)",
+  )
+  debug_assert(diff_st == 0L, label + ": usage_scope_totals matches truth")
+}
+
+test "usage-15m: recursive triggers OFF/ON write fuzz across all write forms and deleted-session retention" {
+  // 1. Recursive triggers OFF and ON across INSERT, OR REPLACE, OR IGNORE, ON CONFLICT DO UPDATE, UPDATE, DELETE, session moves/deletes.
+  for recursive in ["OFF", "ON"] {
+    let db = ucp_open(":memory:")
+    match db.exec("PRAGMA recursive_triggers = " + recursive) { Ok(_) => (); Err(e) => panic(e.message) }
+    uc_ins_session(db, "s0", Some("A"))
+    uc_ins_session(db, "s1", None)
+    uc_ins_session(db, "s2", Some("B"))
+    uc_ins_session(db, "s3", Some("A"))
+    let gone : Map[String, String] = Map::new()
+    u15_seen_scopes(db, gone)
+    let keys = ["s0", "s1", "s2", "s3", "s4"]
+    let mut seed : Int64 = if recursive == "ON" { 11L } else { 7L }
+    let next = fn(n : Int) -> Int {
+      seed = (seed * 48271L) % 2147483647L
+      (seed % n.to_int64()).to_int()
+    }
+    let place_val = fn(idx : Int) -> base_codec::Json {
+      if idx == 0 { base_codec::json_null() } else if idx == 1 { base_codec::json_str("A") } else { base_codec::json_str("B") }
+    }
+    for step in 0..<260 {
+      let op = step % 13
+      let id = "c" + next(40).to_string()
+      let key = keys[next(5)]
+      let at = next(6).to_int64() * 400000L - 900000L + next(3).to_int64() - (if next(5) == 0 { U15_DAY } else { 0L })
+      let thread_v = if next(3) == 0 { base_codec::json_null() } else { base_codec::json_int(next(2) + 1) }
+      let person_v = if next(2) == 0 { base_codec::json_str("p") } else { base_codec::json_null() }
+      let prof_v = if next(2) == 0 { base_codec::json_str("cc") } else { base_codec::json_null() }
+      let rt = if next(2) == 0 { "claude" } else { "codex" }
+      let model_v = if next(2) == 0 { base_codec::json_str("m") } else { base_codec::json_null() }
+      let params = [
+        base_codec::json_str(id), sql_db::int64_to_json(at), base_codec::json_str(key), thread_v, person_v, prof_v,
+        base_codec::json_str(rt), model_v, base_codec::json_int(next(2)), base_codec::json_int(next(9)),
+        base_codec::json_int(next(9)), base_codec::json_int(next(9)), base_codec::json_int(next(9)),
+        base_codec::json_int(next(9)), base_codec::json_int(1 + next(3)),
+      ]
+      let cols = "(id,at,session,thread,person,profile,runtime,model,fast,input,cache_read,cache_write,cache_write_long,output,calls)"
+      let vals = "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"
+      if op == 0 || op == 1 {
+        let _ = db.run("INSERT INTO usage " + cols + " " + vals, params)
+      } else if op == 2 {
+        let _ = db.run("INSERT OR REPLACE INTO usage " + cols + " " + vals, params)
+      } else if op == 3 {
+        let _ = db.run("INSERT OR IGNORE INTO usage " + cols + " " + vals, params)
+      } else if op == 4 {
+        let _ = db.run("INSERT INTO usage " + cols + " " + vals + " ON CONFLICT(id) DO UPDATE SET output = MAX(output, excluded.output), input = excluded.input", params)
+      } else if op == 5 {
+        let _ = db.run("UPDATE usage SET output = output + 1, input = ?1 WHERE id = ?2", [base_codec::json_int(next(9)), base_codec::json_str(id)])
+      } else if op == 6 {
+        let _ = db.run("UPDATE usage SET at = ?1, session = ?2, fast = 1 - fast WHERE id = ?3", [sql_db::int64_to_json(at), base_codec::json_str(key), base_codec::json_str(id)])
+      } else if op == 7 {
+        let _ = db.run("DELETE FROM usage WHERE id = ?1", [base_codec::json_str(id)])
+      } else if op == 8 {
+        let _ = db.run(
+          "INSERT OR REPLACE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'chat','thread','claude','cc','/w',?2,1,1,?3)",
+          [base_codec::json_str(key), base_codec::json_str("t" + next(4).to_string()), place_val(next(3))],
+        )
+      } else if op == 9 {
+        let _ = db.run("DELETE FROM sessions WHERE key = ?1", [base_codec::json_str(key)])
+      } else if op == 10 {
+        let _ = db.run("UPDATE sessions SET ws = ?1 WHERE key = ?2", [place_val(next(3)), base_codec::json_str(key)])
+      } else if op == 11 {
+        let _ = db.run("UPDATE sessions SET key = ?1 WHERE key = ?2", [base_codec::json_str(keys[next(5)]), base_codec::json_str(key)])
+      } else {
+        let _ = db.exec("DELETE FROM usage WHERE rowid IN (SELECT rowid FROM usage ORDER BY rowid LIMIT 2)")
+      }
+      u15_seen_scopes(db, gone)
+      if step % 13 == 12 {
+        u15_check_exact(db, gone, "rec=" + recursive + " step=" + step.to_string())
+      }
+    }
+    u15_check_exact(db, gone, "rec=" + recursive + " final")
+    db.close()
+  }
+
+  // 2. Deleted session keeps what it spent in its workspace; late call stays there; re-inserted session moves its calls.
+  let db = ucp_open(":memory:")
+  uc_ins_session(db, "a", Some("A"))
+  uc_ins_session(db, "h", None)
+  let _ = ucp_record(db, "a", 1.0, "m", [(usr_call("a1", 10.0, 1.0, 1.0), ucp_for())])
+  let _ = ucp_record(db, "h", 1.0, "m", [(usr_call("h1", 20.0, 1.0, 1.0), ucp_for())])
+  let _ = db.run("DELETE FROM sessions WHERE key = 'a'", [])
+  let _ = db.run("DELETE FROM sessions WHERE key = 'h'", [])
+  let g_sess = fn(j : base_codec::Json) -> String { match j { Str(s) => s; _ => "" } }
+  let g_a = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("A"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  debug_assert(g_a.length() == 1 && g_sess(g_a[0].session) == "a", "deleted session a keeps workspace A")
+  let g_bh = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("B"), true)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  debug_assert(g_bh.length() == 1 && g_sess(g_bh[0].session) == "h", "deleted home session h stays home")
+  // Late call of deleted session a is counted in workspace A.
+  let _ = ucp_record(db, "a", 2.0, "m", [(usr_call("a2", 30.0, 1.0, 1.0), ucp_for())])
+  let g_a2 = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("A"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  debug_assert(g_a2.length() == 1 && g_a2[0].calls == 2.0, "late call of deleted session counted in A")
+  // Re-insert session a in C -> its calls move to C.
+  uc_ins_session(db, "a", Some("C"))
+  let g_c = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("C"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  debug_assert(g_c.length() == 1 && g_sess(g_c[0].session) == "a" && g_c[0].calls == 2.0, "re-inserted session a moves calls to C")
+  let g_a_empty = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("A"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  debug_assert(g_a_empty.length() == 0, "workspace A now empty")
+  db.close()
+}
+
+test "usage-15m: arbitrary non-UTC timezones, local midnight boundary reads, whole-quarter zero-usage-scan, and remote_runs_since grouping" {
+  let db = ucp_open(":memory:")
+  uc_ins_session(db, "a", Some("A"))
+  uc_ins_session(db, "b", Some("B"))
+  uc_ins_session(db, "h", None)
+  let mk = fn(id : String, at : Int64, inp : Double) -> (builders_usage::Call, builders_usage::For) {
+    (usr_call(id, at.to_double(), inp, 1.0), ucp_for())
+  }
+  let _ = ucp_record(db, "a", 1.0, "m", [
+    mk("edge", 1001L, 1.0),
+    mk("midnight", U15_DAY - 5L * 60000L, 2.0),
+    mk("whole", 4L * U15_Q, 4.0),
+    mk("neg", -U15_DAY + 60000L, 8.0),
+  ])
+  let _ = ucp_record(db, "b", 1.0, "m", [mk("b1", 1001L, 100.0)])
+  let _ = ucp_record(db, "h", 1.0, "m", [mk("h1", 4L * U15_Q, 200.0)])
+
+  // Whole-quarter reads in whole-quarter timezones must NOT read the `usage` table.
+  let viewer_a = uc_viewer(Some("A"), false)
+  let mut usage_reads = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if uc_sql_reads_table(sql, "usage") { usage_reads += 1 }
+  }))
+  for tz in [0L, 45L, 345L, -210L] {
+    let gs = match readops_local::usage_groups(db, 0L, U15_DAY, tz, viewer_a) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+    let mut sum_in = 0.0
+    for g in gs { sum_in += g.input }
+    debug_assert(sum_in == 7.0, "whole-quarter tz=" + tz.to_string() + " sums to 7")
+  }
+  let hist = match readops_usage::usage_history(db, 7L, viewer_a, None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  db.set_query_observer(None)
+  debug_assert(usage_reads == 0, "whole-quarter reads and history never read usage table (reads=" + usage_reads.to_string() + ")")
+  debug_assert(match base_codec::json_get(hist, "days") { Some(Arr(xs)) => xs.length() >= 2; _ => false }, "history has days")
+
+  // Non-15m-aligned timezone (UTC+7m): midnight call at DAY - 5m falls in next local day (1970-01-02).
+  let g_tz7 = match readops_local::usage_groups(db, 0L, U15_DAY, 7L, viewer_a) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  let mut d1_in = 0.0
+  let mut d2_in = 0.0
+  for g in g_tz7 {
+    if g.day == "1970-01-01" { d1_in += g.input }
+    if g.day == "1970-01-02" { d2_in += g.input }
+  }
+  debug_assert(d1_in == 5.0 && d2_in == 2.0, "UTC+7m splits midnight call into 1970-01-02 (d1=" + d1_in.to_string() + ", d2=" + d2_in.to_string() + ")")
+
+  // remote_runs_since groups 500 runs of same session on same day into 1 row, and timezone +120m merges day-straddling runs.
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<500 {
+      match t.run("INSERT INTO remote_runs(job,at,session) VALUES(?1,?2,'remote:A:s:busy')", [base_codec::json_str("j" + i.to_string()), sql_db::int64_to_json(10L + i.to_int64())]) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    let _ = match t.run("INSERT INTO remote_runs(job,at,session) VALUES('once',20,'remote:A:s:once'),('late1',?1,'remote:A:s:late'),('late2',?2,'remote:A:s:late'),('other',30,'remote:B:s:other')", [sql_db::int64_to_json(U15_DAY - 60000L), sql_db::int64_to_json(U15_DAY + 60000L)]) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+  let rr0_j = match readops_usage::remote_runs_since(db, 0L, U15_I64_MAX, 0L, viewer_a) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  let rr0 = match rr0_j { Arr(xs) => xs; _ => [] }
+  debug_assert(rr0.length() == 4, "UTC remote_runs_since collapses 500 busy runs into 1 row + once + 2 late days (got " + rr0.length().to_string() + ")")
+  debug_assert(ad_num(rr0[1], "count") == 500L && ad_num(rr0[1], "at") == 509L, "busy count=500, at=509")
+  let rr120_j = match readops_usage::remote_runs_since(db, 0L, U15_I64_MAX, 120L, viewer_a) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  let rr120 = match rr120_j { Arr(xs) => xs; _ => [] }
+  let mut late_count = 0L
+  for r in rr120 {
+    if field(r, "session") == "remote:A:s:late" { late_count += ad_num(r, "count") }
+  }
+  debug_assert(late_count == 2L, "UTC+120m merges both late runs into 1 day with count=2")
+  db.close()
+}
+
+test "usage-compact-source: recursive triggers ON/OFF legacy upsert & replace, handover retirement, and >2^53 rowid call-page cursor" {
+  // 1. Recursive triggers OFF and ON: legacy writer upsert growing output + INSERT OR IGNORE / INSERT OR REPLACE.
+  for recursive in ["OFF", "ON"] {
+    let db = ucp_open(":memory:")
+    uc_ins_session(db, "a", Some("A"))
+    debug_assert(station_store::install_compact_usage(db).is_ok(), "install_compact_usage")
+    ucp_retire_all(db)
+    match db.exec("PRAGMA recursive_triggers = " + recursive) { Ok(_) => (); Err(e) => panic(e.message) }
+    let viewer_a = uc_viewer(Some("A"), false)
+    let legacy_upsert = fn(outp : Int) -> Unit {
+      match db.run(
+        "INSERT INTO usage(id,at,session,turn,thread,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,context,context_window) VALUES('legacy',60000,'a',NULL,NULL,'p','cc','claude','m',0,0,10,0,0,0,?1,1,NULL,NULL) ON CONFLICT(id) DO UPDATE SET output = MAX(output, excluded.output)",
+        [base_codec::json_int(outp)],
+      ) { Ok(_) => (); Err(e) => panic(e.message) }
+    }
+    legacy_upsert(1)
+    let g1 = match readops_local::usage_groups(db, 0L, 120000L, 0L, viewer_a) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+    debug_assert(g1.length() == 1 && g1[0].calls == 1.0 && g1[0].output == 1.0, "legacy insert (" + recursive + ")")
+    legacy_upsert(4)
+    legacy_upsert(2)
+    let g2 = match readops_local::usage_groups(db, 0L, 120000L, 0L, viewer_a) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+    debug_assert(g2.length() == 1 && g2[0].calls == 1.0 && g2[0].output == 4.0, "legacy grow monotonic (" + recursive + ")")
+
+    let _ = db.exec("INSERT OR IGNORE INTO usage SELECT * FROM usage WHERE id = 'legacy'")
+    let _ = db.exec("INSERT OR REPLACE INTO usage SELECT * FROM usage WHERE id = 'legacy'")
+    let g3 = match readops_local::usage_groups(db, 0L, 120000L, 0L, viewer_a) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+    debug_assert(g3.length() == 1 && g3[0].calls == 1.0 && g3[0].output == 4.0, "ignore/replace same row (" + recursive + ")")
+    let _ = db.exec("INSERT OR REPLACE INTO usage (id,at,session,turn,thread,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,context,context_window,compact_counted,rollup_counted) SELECT id,at+900000,session,turn,thread,person,profile,runtime,model,subagent,fast,input+1,cache_read,cache_write,cache_write_long,output,calls,context,context_window,compact_counted,rollup_counted FROM usage WHERE id = 'legacy'")
+    let g4 = match readops_local::usage_groups(db, 0L, 1800000L, 0L, viewer_a) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+    debug_assert(g4.length() == 1 && g4[0].calls == 1.0 && g4[0].input == 11.0, "replace moving quarter (" + recursive + ")")
+    db.close()
+  }
+
+  // 2. Handover retirement removes usage_main_calls while usage_groups & usage_history remain readable without reading usage.
+  let db2 = ucp_open(":memory:")
+  uc_ins_session(db2, "a", Some("A"))
+  let _ = ucp_record(db2, "a", 1.0, "m", [(usr_call("old", -60000.0, 2.0, 1.0), ucp_for())])
+  debug_assert(station_store::stop_usage_indexes(db2).is_ok(), "stop_usage_indexes")
+  ucp_retire_all(db2)
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'usage_main_calls'") == 0L, "usage_main_calls retired")
+  let _ = ucp_record(db2, "a", 2.0, "m", [(usr_call("new", 60000.0, 4.0, 1.0), ucp_for())])
+  let mut usage_reads = 0
+  db2.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if uc_sql_reads_table(sql, "usage") { usage_reads += 1 }
+  }))
+  let ga = match readops_local::usage_groups(db2, 0L, U15_DAY, 0L, uc_viewer(Some("A"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  let ha = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("A"), false), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  db2.set_query_observer(None)
+  debug_assert(usage_reads == 0, "post-retirement reads never scan usage")
+  debug_assert(ga.length() == 1 && ga[0].calls == 1.0 && ga[0].input == 4.0, "post-retirement usage_groups exact")
+  let hdays = match base_codec::json_get(ha, "days") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(hdays.length() == 2 && ad_num(hdays[0], "tokens") == 3L && ad_num(hdays[1], "tokens") == 5L, "post-retirement history keeps both days")
+  db2.close()
+
+  // 3. Call-page cursor preserves >2^53 SQLite rowids (9007199254740993 / 9007199254740995) and uses usage_session index without TEMP B-TREE.
+  let db3 = ucp_open(":memory:")
+  uc_ins_session(db3, "a", Some("A"))
+  let _ = ucp_record(db3, "a", 1.0, "m", [
+    (usr_call("a", 1000.0, 1.0, 1.0), ucp_for()),
+    (usr_call("b", 1000.0, 1.0, 1.0), ucp_for()),
+  ])
+  match db3.run("UPDATE usage SET rowid = 9007199254740993 WHERE id = 'a'", []) { Ok(_) => (); Err(e) => panic(e.message) }
+  match db3.run("UPDATE usage SET rowid = 9007199254740995 WHERE id = 'b'", []) { Ok(_) => (); Err(e) => panic(e.message) }
+  let v_a = base_codec::json_obj([("workspace", base_codec::json_str("A")), ("home", base_codec::json_bool(false))])
+  let p1_args = base_codec::json_obj([
+    ("session", base_codec::json_str("a")),
+    ("from", base_codec::json_str("0")),
+    ("to", base_codec::json_str(U15_I64_MAX.to_string())),
+    ("beforeAt", base_codec::json_str(U15_I64_MAX.to_string())),
+    ("beforeSeq", base_codec::json_str(U15_I64_MAX.to_string())),
+    ("limit", base_codec::json_int(1)),
+    ("viewer", v_a),
+  ])
+  let p1 = match readops_local::usage_calls(db3, p1_args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  let r1 = match base_codec::json_get(p1, "rows") { Some(Arr(xs)) => xs; _ => [] }
+  let n1 = prop(p1, "next")
+  debug_assert(r1.length() == 1 && field(r1[0], "id") == "b", "first page returns rowid 9007199254740995 (b)")
+  debug_assert(field(n1, "at") == "1000" && field(n1, "seq") == "9007199254740995", "cursor preserves >2^53 rowid 9007199254740995")
+
+  let p2_args = base_codec::json_obj([
+    ("session", base_codec::json_str("a")),
+    ("from", base_codec::json_str("0")),
+    ("to", base_codec::json_str(U15_I64_MAX.to_string())),
+    ("beforeAt", base_codec::json_str(field(n1, "at"))),
+    ("beforeSeq", base_codec::json_str(field(n1, "seq"))),
+    ("limit", base_codec::json_int(1)),
+    ("viewer", v_a),
+  ])
+  let p2 = match readops_local::usage_calls(db3, p2_args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  let r2 = match base_codec::json_get(p2, "rows") { Some(Arr(xs)) => xs; _ => [] }
+  let n2 = prop(p2, "next")
+  debug_assert(r2.length() == 1 && field(r2[0], "id") == "a", "second page returns rowid 9007199254740993 (a)")
+  debug_assert(field(n2, "at") == "1000" && field(n2, "seq") == "9007199254740993", "cursor preserves >2^53 rowid 9007199254740993")
+  db3.close()
+}
+
+test "usage-15m: set_sessions_ws migrates deleted sessions' usage_15m rows and usage_maintenance_loop drains moved chats under handover lock" {
+  // 1. Deleted sessions' usage_15m rows move on set_sessions_ws(None, Some("B")) and re-inserted key follows new ws.
+  let db = ucp_open(":memory:")
+  uc_ins_session(db, "a", Some("A"))
+  uc_ins_session(db, "h", None)
+  let _ = ucp_record(db, "a", 1.0, "m", [(usr_call("a1", 10.0, 1.0, 1.0), ucp_for())])
+  let _ = ucp_record(db, "h", 1.0, "m", [(usr_call("h1", 20.0, 1.0, 1.0), ucp_for())])
+  let _ = db.run("DELETE FROM sessions WHERE key = 'a'", [])
+  let _ = db.run("DELETE FROM sessions WHERE key = 'h'", [])
+  let g_a0 = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("A"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  let g_h0 = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("B"), true)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  let sess_str = fn(j : base_codec::Json) -> String { match j { Str(s) => s; _ => "" } }
+  debug_assert(g_a0.length() == 1 && sess_str(g_a0[0].session) == "a", "deleted session a keeps ws A")
+  debug_assert(g_h0.length() == 1 && sess_str(g_h0[0].session) == "h", "deleted home session h stays home")
+  // Late call for deleted session a stays in A.
+  let _ = ucp_record(db, "a", 2.0, "m", [(usr_call("a2", 30.0, 1.0, 1.0), ucp_for())])
+  let g_a1 = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("A"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  debug_assert(g_a1.length() == 1 && g_a1[0].calls == 2.0, "late call of deleted session a stays in A")
+  // Home workspace moves to B: deleted home session h's usage_15m rows move with it via set_sessions_ws.
+  debug_assert(station_store::set_sessions_ws(db, None, Some("B")).is_ok(), "set_sessions_ws(None, B)")
+  let g_b = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("B"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  let g_c_home = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("C"), true)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  debug_assert(g_b.length() == 1 && sess_str(g_b[0].session) == "h", "deleted home session h moved to B")
+  debug_assert(g_c_home.length() == 0, "no stranded home usage left after set_sessions_ws(None, B)")
+  // Re-inserting session a in C moves its accumulated calls to C.
+  uc_ins_session(db, "a", Some("C"))
+  let g_c = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("C"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  let g_a2 = match readops_local::usage_groups(db, 0L, 60000L, 0L, uc_viewer(Some("A"), false)) { Ok(rs) => rs; Err(e) => panic(read_err(e)) }
+  debug_assert(g_c.length() == 1 && sess_str(g_c[0].session) == "a" && g_c[0].calls == 2.0, "re-inserted a moves to C")
+  debug_assert(g_a2.length() == 0, "A has no calls left after a moved to C")
+  db.close()
+
+  // 2. Handover-gated drain of 70 moved chats via usage_maintenance_loop.
+  let dir = uc_tmp_dir("usage-15m-drain")
+  let path = dir + "/stillfail.db"
+  let db2 = ucp_open(path)
+  uc_ins_session(db2, "a", Some("A"))
+  uc_ins_session(db2, "b", Some("A"))
+  uc_ins_session(db2, "c", None)
+  debug_assert(db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<70 {
+      let _ = t.run(
+        "INSERT INTO threads(surface, channel, thread_ts, title, created_at) VALUES('chat', 'CHAT', ?1, ?2, 1)",
+        [base_codec::json_str("t" + i.to_string()), base_codec::json_str("Chat " + i.to_string())],
+      )?
+      let tid = match t.first("SELECT id FROM threads WHERE thread_ts = ?1", [base_codec::json_str("t" + i.to_string())])? {
+        Some(r) => match sql_db::row_val(r, "id") { Num(v, _) => v.to_int64(); _ => 0L }
+        None => 0L
+      }
+      let sk = if i % 2 == 0 { "a" } else { "b" }
+      let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, ?2, 'chat', 1)", [sql_db::int64_to_json(tid), base_codec::json_str(sk)])?
+      if i % 5 == 0 {
+        let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, 'c', 'chat', 1)", [sql_db::int64_to_json(tid)])?
+      }
+    }
+    Ok(())
+  }).is_ok(), "seed 70 threads")
+  debug_assert(station_store::set_sessions_ws(db2, Some("A"), Some("B")).is_ok(), "set_sessions_ws(A, B)")
+  let h_b_before = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("B"), false), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  debug_assert(prop(h_b_before, "chatsIncomplete") is Bool(true), "moved workspace B reports chatsIncomplete=true before drain")
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM usage_chat_dirty") > 0L, "usage_chat_dirty populated")
+
+  // While a previous station holds a write lock, usage_maintenance_loop yields via on_busy and leaves dirty rows intact.
+  let blocker = match sql_db::Db::attach(path, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db2.exec("PRAGMA busy_timeout = 0")
+  let mut busy_hits = 0
+  let mut ready_while_locked = 0
+  let lock_tok = host_runtime::CancelToken::new()
+  match blocker.tx(fn(_bt : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    usage_maintenance_loop(
+      db2,
+      lock_tok,
+      fn() -> Unit {
+        busy_hits += 1
+        if busy_hits >= 2 { host_runtime::cancel(lock_tok) }
+      },
+      fn() -> Unit { ready_while_locked += 1 },
+      now_ms=1000L,
+    )
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+  blocker.close()
+  debug_assert(busy_hits >= 2 && ready_while_locked == 0, "maintenance yields under handover lock")
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM usage_chat_dirty") > 0L, "dirty rows untouched while locked")
+
+  // After handover lock releases, usage_maintenance_loop drains all 70 chats and calls on_ready once.
+  let _ = db2.exec("PRAGMA busy_timeout = 5000")
+  let mut ready_count = 0
+  let run_tok = host_runtime::CancelToken::new()
+  usage_maintenance_loop(db2, run_tok, fn() -> Unit { () }, fn() -> Unit { ready_count += 1 }, now_ms=1000L)
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM usage_chat_dirty") == 0L, "usage_chat_dirty empty after drain")
+  debug_assert(ready_count == 1, "on_ready notified once after drain")
+  let h_b_after = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("B"), false), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  let h_a_after = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("A"), false), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  debug_assert(prop(h_b_after, "chatsIncomplete") is Null, "chatsIncomplete cleared after drain")
+  debug_assert(ad_num(prop(h_b_after, "places"), "chat") == 70L, "B sees all 70 chats")
+  debug_assert(base_codec::json_get(prop(h_a_after, "places"), "chat").is_none(), "A sees 0 chats")
+
+  // Move a -> C and B -> D, drain again: D has 35, C (home) has 42 (a's 35 + c's 7 non-overlapping).
+  let _ = db2.run("UPDATE sessions SET ws = 'C' WHERE key = 'a'", [])
+  debug_assert(station_store::set_sessions_ws(db2, Some("B"), Some("D")).is_ok(), "set_sessions_ws(B, D)")
+  usage_maintenance_loop(db2, run_tok, fn() -> Unit { () }, fn() -> Unit { () }, now_ms=1000L)
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM usage_chat_dirty") == 0L, "second drain clears dirty")
+  let h_d = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("D"), false), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  let h_c = match readops_usage::usage_history(db2, 0L, uc_viewer(Some("C"), true), None) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  debug_assert(ad_num(prop(h_d, "places"), "chat") == 35L, "D sees 35 chats")
+  debug_assert(ad_num(prop(h_c, "places"), "chat") == 42L, "C (home) sees 42 chats")
+  db2.close()
+  uc_rm_rf(dir)
+}
+
+test "usage-compact-source: deep call-page boundedness, usage_session EXPLAIN, historyRange/remoteFrom parsing, and worker retirement" {
+  // 1. Deep call page does not revisit newer calls at same or later timestamp + EXPLAIN QUERY PLAN proof.
+  let db = ucp_open(":memory:")
+  uc_ins_session(db, "a", Some("A"))
+  uc_ins_session(db, "b", Some("B"))
+  debug_assert(station_store::install_compact_usage(db).is_ok(), "install_compact_usage")
+  ucp_retire_all(db)
+  let _ = ucp_record(db, "a", 1.0, "m", [
+    (usr_call("a0", 1000.0, 1.0, 1.0), ucp_for()),
+    (usr_call("a1", 1000.0, 1.0, 1.0), ucp_for()),
+    (usr_call("a2", 1000.0, 1.0, 1.0), ucp_for()),
+  ])
+  let seq_a2 = uc_i64(db, "SELECT rowid AS n FROM usage WHERE id = 'a2'")
+  let v_a = base_codec::json_obj([("workspace", base_codec::json_str("A")), ("home", base_codec::json_bool(false))])
+  let page_args = base_codec::json_obj([
+    ("session", base_codec::json_str("a")),
+    ("from", base_codec::json_str("0")),
+    ("to", base_codec::json_str("2000")),
+    ("beforeAt", base_codec::json_str("1000")),
+    ("beforeSeq", base_codec::json_str(seq_a2.to_string())),
+    ("limit", base_codec::json_int(2)),
+    ("viewer", v_a),
+  ])
+  let captured_sqls : Array[String] = []
+  let mut rows_before = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM usage INDEXED BY usage_session") {
+      captured_sqls.push(sql)
+      rows_before += rows
+    }
+  }))
+  let p_before = match readops_local::usage_calls(db, page_args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  db.set_query_observer(None)
+  let rb = match base_codec::json_get(p_before, "rows") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(rb.length() == 2 && field(rb[0], "id") == "a1" && field(rb[1], "id") == "a0", "deep page returns [a1, a0]")
+  debug_assert(captured_sqls.length() >= 1, "captured usage_session query")
+
+  // Insert 500 newer calls at same timestamp (1000) and later (1500) in a single transaction.
+  let newer : Array[(builders_usage::Call, builders_usage::For)] = []
+  for i in 0..<500 {
+    let at = if i % 2 == 0 { 1500.0 } else { 1000.0 }
+    newer.push((usr_call("later-" + i.to_string(), at, 1.0, 1.0), ucp_for()))
+  }
+  let _ = ucp_record(db, "a", 2.0, "m", newer)
+  let mut rows_after = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM usage INDEXED BY usage_session") { rows_after += rows }
+  }))
+  let p_after = match readops_local::usage_calls(db, page_args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+  db.set_query_observer(None)
+  let ra = match base_codec::json_get(p_after, "rows") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(ra.length() == 2 && field(ra[0], "id") == "a1" && field(ra[1], "id") == "a0", "deep page still returns [a1, a0]")
+  debug_assert(rows_after == rows_before, "newer calls do not add scanned rows to deep call page")
+
+  // Verify EXPLAIN QUERY PLAN for both SAME and EARLIER queries uses usage_session with zero TEMP B-TREE.
+  let p_earlier_args = base_codec::json_obj([
+    ("session", base_codec::json_str("a")),
+    ("from", base_codec::json_str("0")),
+    ("to", base_codec::json_str("2000")),
+    ("beforeAt", base_codec::json_str("1500")),
+    ("beforeSeq", base_codec::json_str("1")),
+    ("limit", base_codec::json_int(2)),
+    ("viewer", v_a),
+  ])
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("FROM usage INDEXED BY usage_session") { captured_sqls.push(sql) }
+  }))
+  let _ = readops_local::usage_calls(db, p_earlier_args)
+  db.set_query_observer(None)
+  let mut saw_same_plan = false
+  let mut saw_earlier_plan = false
+  for q in captured_sqls {
+    let plan_rows = match db.all("EXPLAIN QUERY PLAN " + q, [base_codec::json_str("a"), base_codec::json_int(1000), base_codec::json_int(2000), base_codec::json_int(2)]) {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    let mut detail = ""
+    for r in plan_rows { detail = detail + " | " + text_column(r, "detail") }
+    debug_assert(detail.contains("SEARCH usage USING INDEX usage_session"), "must use usage_session index: " + detail)
+    debug_assert(!detail.contains("TEMP B-TREE"), "must not use TEMP B-TREE: " + detail)
+    if q.contains("rowid < ?3") { saw_same_plan = true }
+    if q.contains("at >= ?2 AND at < ?3") { saw_earlier_plan = true }
+  }
+  debug_assert(saw_same_plan && saw_earlier_plan, "verified EXPLAIN QUERY PLAN for both SAME and EARLIER call-page SQL")
+  db.close()
+
+  // 2. parse_usage_query_fields validates historyRange and remoteFrom bounds.
+  let ok1 = match parse_usage_query_fields([("history", "1"), ("historyFrom", "0"), ("historyTo", "86400000")], "en", v_a) {
+    Ok(fs) => base_codec::json_obj(fs)
+    Err(e) => panic("expected ok historyRange: " + e)
+  }
+  let hr = prop(ok1, "historyRange")
+  debug_assert(field(hr, "from") == "0" && field(hr, "to") == "86400000", "historyRange parsed")
+  debug_assert(base_codec::json_get(ok1, "remoteFrom").is_none(), "remoteFrom omitted when absent")
+  let ok2 = match parse_usage_query_fields([("from", "100"), ("remoteFrom", "50")], "en", v_a) {
+    Ok(fs) => base_codec::json_obj(fs)
+    Err(e) => panic("expected ok remoteFrom: " + e)
+  }
+  debug_assert(field(ok2, "remoteFrom") == "50", "remoteFrom parsed")
+  match parse_usage_query_fields([("remoteFrom", "x")], "en", v_a) {
+    Err(e) => debug_assert(e.contains("remoteFrom must be an integer"), "bad remoteFrom error: " + e)
+    Ok(_) => panic("expected remoteFrom error")
+  }
+  match parse_usage_query_fields([("historyFrom", "0")], "en", v_a) {
+    Err(e) => debug_assert(e.contains("both bounds"), "missing historyTo error: " + e)
+    Ok(_) => panic("expected both bounds error")
+  }
+  match parse_usage_query_fields([("historyFrom", "0"), ("historyTo", "60000")], "en", v_a) {
+    Err(e) => debug_assert(e.contains("invalid history range"), "unaligned historyTo error: " + e)
+    Ok(_) => panic("expected invalid history range error")
+  }
+
+  // 3. File-backed usage_maintenance_loop retires usage_main_calls after handover lock releases.
+  let dir = uc_tmp_dir("compact-usage-worker")
+  let path = dir + "/station.db"
+  let dbw = ucp_open(path)
+  let _ = dbw.exec("CREATE TABLE IF NOT EXISTS usage_main_calls (session TEXT NOT NULL, at INTEGER NOT NULL, id TEXT NOT NULL, context INTEGER, PRIMARY KEY(session, at, id)) WITHOUT ROWID;")
+  debug_assert(uc_i64(dbw, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'usage_main_calls'") == 1L, "usage_main_calls present before worker")
+  let tok = host_runtime::CancelToken::new()
+  usage_maintenance_loop(dbw, tok, fn() -> Unit { () }, fn() -> Unit { () }, now_ms=1000L)
+  debug_assert(uc_i64(dbw, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('usage_detail','usage_detail_lookup','usage_main_calls')") == 0L, "usage_maintenance_loop retires old indexes")
+  dbw.close()
+  uc_rm_rf(dir)
+}

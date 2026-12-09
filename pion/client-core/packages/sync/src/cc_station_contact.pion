@@ -1,0 +1,258 @@
+// A confirmed response records when this device last reached a station.
+
+import "base_codec"
+import "effect"
+import "present"
+import "sql"
+import "store"
+
+let CONTACT_KEEP_MS : Int64 = 600000L
+let CONTACT_DOC : String = "memory\nlastSeen"
+
+// The TypeScript account writer allows contact writes to wait five seconds.
+let CONTACT_SOON_MS : Int = 5000
+
+struct ContactDue {
+  station : String
+  mut active : Bool
+}
+
+struct StationContact {
+  db : sql::Sql
+  address : String
+  mut active : Bool
+  mut last : Option[Int64]
+  mut queued : Option[Int64]
+  mut written_ms : Option[Int64]
+  mut woke : Option[StreamWoke]
+  mut due : Option[ContactDue]
+  mut written_under : Int64
+}
+
+fn StationContact::cancel_due(self : StationContact) -> Unit {
+  match self.due { Some(due) => due.active = false; None => () }
+  self.due = None
+}
+
+fn contact_without_timer(_commit : () -> Unit) -> (() -> Unit) {
+  fn() -> Unit { () }
+}
+
+fn StationContact::queue(self : StationContact, now : Int64, later : (() -> Unit) -> (() -> Unit)) -> Unit {
+  self.cancel_due()
+  let loss = self.db.soon_rollback_count()
+  match self.last {
+    Some(at) if self.active && (self.queued != Some(at) || self.written_under != loss) =>
+    match self.db.run_soon(store::sql_station_doc_put(), [
+      base_codec::json_str(self.address),
+      base_codec::json_str(CONTACT_DOC),
+      base_codec::json_str(at.to_string()),
+      base_codec::json_int64(now),
+    ], later) {
+      sql::SqlResult::Ok(_) => {
+        self.queued = Some(at)
+        self.written_ms = Some(now)
+        self.written_under = loss
+      }
+      sql::SqlResult::Err(_) => ()
+    }
+    _ => ()
+  }
+}
+
+fn StationContact::flush(self : StationContact, now : Int64) -> Unit {
+  self.queue(now, contact_without_timer)
+  let _ = self.db.flush_soon()
+}
+
+fn StationContact::heard(self : StationContact, now : Int64, rt : effect::Runtime, ready : Array[ContactDue]) -> Unit {
+  if !self.active || now < 0L {
+    return
+  }
+  let at = now / 1000L
+  let backward = match self.last {
+    Some(then) => at < then
+    None => false
+  }
+  self.last = Some(at)
+  let wait = match self.written_ms {
+    Some(then) if now >= then => CONTACT_KEEP_MS - (now - then)
+    _ => 0L
+  }
+  if wait <= 0L || backward || self.written_under != self.db.soon_rollback_count() {
+    self.queue(now, contact_commit_timer(rt))
+  } else if self.queued != Some(at) && self.due.is_none() {
+    let due = ContactDue::{ station: self.address, active: true }
+    self.due = Some(due)
+    // timer: persist the latest contact when the station's write cadence expires
+    rt.after(wait.to_int(), fn() {
+      if due.active { ready.push(due) }
+    })
+  }
+}
+
+fn contact_commit_timer(rt : effect::Runtime) -> ((() -> Unit) -> (() -> Unit)) {
+  fn(mark_due : () -> Unit) -> (() -> Unit) {
+    let timer = rt.fork_quiet_named("contact:commit", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: combine recent successful station contacts into one local SQLite commit
+      effect::sleep_k(CONTACT_SOON_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex { effect::Exit::Succeeded(_) => mark_due(); _ => () }
+        k(ex)
+      })
+    })
+    fn() -> Unit { timer.interrupt() }
+  }
+}
+
+fn j_memory_seconds(value : base_codec::Json) -> Option[Int64] {
+  match value {
+    base_codec::Json::Num(n, _) if n >= 0.0 && n.floor() == n => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn ClientCore::station_contact(self : ClientCore, st : String) -> StationContact {
+  match self.station_contacts.get(st) {
+    Some(contact) => contact
+    None => {
+      let kept = j_memory_seconds(self.read_kept_station_memory(st, "lastSeen"))
+      let contact = StationContact::{
+        db: self.db,
+        address: st,
+        active: true,
+        last: None,
+        queued: kept,
+        written_ms: None,
+        woke: None,
+        due: None,
+        written_under: self.db.soon_rollback_count(),
+      }
+      self.station_contacts.set(st, contact)
+      contact
+    }
+  }
+}
+
+fn contact_clock(clock : ChooseClock, rt : effect::Runtime) -> Int64 {
+  match clock.read {
+    Some(read) => read()
+    None => rt.now()
+  }
+}
+
+pub fn ClientCore::with_station_contact(
+  self : ClientCore,
+  st : String,
+  transport : StationTransport,
+  on_request_done : Option[(String, String, HttpReply, Int64) -> Unit] = None,
+) -> StationTransport {
+  let contact = self.station_contact(st)
+  // The wrapper holds the contact record and clock, so the core can release it on detach.
+  let clock = self.choose.wall_now
+  let rt = self.rt
+  let ready = self.station_contact_due
+  let transport = transport.with_reported_replies(st, self.client_reports, self.db.shell)
+  let transport = transport.with_client_trace(st, self.client_reports, way=Some(fn() -> Option[String] { self.station_way_path(st) }))
+  StationTransport::{
+    request_k: fn(method : String, path : String, headers : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      let began = if on_request_done.is_some() { rt.now() } else { 0L }
+      (transport.request_k)(method, path, headers, body, fn(answer : effect::Exit[HttpReply]) -> Unit {
+        match answer {
+          effect::Exit::Succeeded(reply) => {
+            if reply.status >= 200 && reply.status < 400 {
+              contact.heard(contact_clock(clock, rt), rt, ready)
+            }
+            if reply.status != 426 {
+              match contact.woke {
+                Some(w) => woke_note_answered(w, rt.now())
+                None => ()
+              }
+            }
+            match on_request_done {
+              Some(observe) => {
+                let elapsed = rt.now() - began
+                observe(method, path, reply, if elapsed < 0L { 0L } else { elapsed })
+              }
+              None => ()
+            }
+          }
+          _ => ()
+        }
+        k(answer)
+      })
+    },
+    stream_k: transport.stream_k,
+  }
+}
+
+fn ClientCore::drop_station_contact(self : ClientCore, st : String) -> Unit {
+  match self.station_contacts.get(st) {
+    Some(contact) => {
+      contact.active = false
+      contact.woke = None
+      contact.cancel_due()
+      self.station_contacts.remove(st)
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::forget_station_contact(self : ClientCore, st : String) -> Unit {
+  match self.station_contacts.get(st) {
+    Some(contact) => {
+      contact.flush(self.choose_now())
+      self.drop_station_contact(st)
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::close_station_contacts(self : ClientCore) -> Unit {
+  self.pause_station_contacts()
+  self.station_contacts.clear()
+}
+
+fn ClientCore::station_last_seen(self : ClientCore, st : String) -> Option[Double] {
+  match self.station_contacts.get(st) {
+    Some(contact) =>
+    match contact.last {
+      Some(at) => return Some(at.to_double())
+      None => ()
+    }
+    None => ()
+  }
+  present::pt_u64(Some(self.read_kept_station_memory(st, "lastSeen")))
+}
+
+fn ClientCore::station_last_seen_with_cloud(self : ClientCore, st : String, cloud : Option[base_codec::Json]) -> Option[Double] {
+  let local = self.station_last_seen(st)
+  let listed = present::pt_u64(cloud)
+  match (local, listed) {
+    (Some(at), Some(then)) if at < then => listed
+    (Some(_), _) => local
+    _ => listed
+  }
+}
+
+fn ClientCore::pause_station_contacts(self : ClientCore) -> Unit {
+  let now = self.choose_now()
+  for st in self.station_contacts.keys() {
+    match self.station_contacts.get(st) {
+      Some(contact) => {
+        contact.queue(now, contact_without_timer)
+        contact.active = false
+      }
+      None => ()
+    }
+  }
+  let _ = self.db.flush_soon()
+}
+
+fn ClientCore::resume_station_contacts(self : ClientCore) -> Unit {
+  for st in self.station_contacts.keys() {
+    match self.station_contacts.get(st) {
+      Some(contact) => contact.active = true
+      None => ()
+    }
+  }
+}

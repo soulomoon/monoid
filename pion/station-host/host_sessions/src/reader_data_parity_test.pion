@@ -1,0 +1,271 @@
+import "base_codec"
+import "builders_core"
+import "builders_requested"
+import "host_shim"
+import "reader_data"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Real-SQLite parity tests in host_sessions for station/test/reader-data.test.ts:
+// - Reader::answer_in_result across core moved ops with exact parsed JSON field assertions
+// - positive prepareWorkspaceUpJobs and prepareUpJobs signal emission when up-job indexes are unready
+// - Reader::checkpoint(hard=true) busy=1 contention under external write lock, post-unlock
+//   PASSIVE completion (busy=0), and external commit visibility
+
+fn rd_tx(db : sql_db::Db, body : (sql_db::Db) -> Result[Unit, sql_db::SqlError]) -> Unit {
+  match db.tx_err(body, fn(e : sql_db::SqlError) -> sql_db::SqlError { e }) {
+    Ok(_) => ()
+    Err(e) => panic("rd_tx failed: " + e.message)
+  }
+}
+
+fn rd_exec(db : sql_db::Db, sql : String, label : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn rd_json_str(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+
+fn rd_json_int(j : base_codec::Json, key : String) -> Int64 {
+  match base_codec::json_get(j, key) {
+    Some(Num(v, _)) => v.to_int64()
+    _ => -1L
+  }
+}
+
+fn rd_err_str(e : readops_core::ReadError) -> String {
+  match e {
+    Refused(st, msg) => "refused(" + st.to_string() + "): " + msg
+    RefusedCoded(st, msg, _) => "refused(" + st.to_string() + "): " + msg
+    Sql(se) => "sql: " + se.message
+    App(msg) => "app: " + msg
+  }
+}
+
+fn rd_ask_raw(
+  reader : reader_data::Reader,
+  db : sql_db::Db,
+  op : String,
+  args : base_codec::Json,
+  signals : readops_core::ReadSignals,
+) -> Result[String, readops_core::ReadError] {
+  let asked = base_codec::json_obj([
+    ("op", base_codec::json_str(op)),
+    ("args", args),
+    ("lang", base_codec::json_str("en")),
+    ("names", base_codec::json_arr([])),
+    ("processes", base_codec::json_arr([])),
+    ("clientKeys", base_codec::json_arr([])),
+  ])
+  match reader.answer_in_result(db, op, asked, signals) {
+    Ok(reader_data::ReadResult::PreSerialized(s)) => Ok(s)
+    Ok(reader_data::ReadResult::JsonVal(v)) => Ok(base_codec::json_stringify(v))
+    Err(e) => Err(e)
+  }
+}
+
+test "p3br: reader-data: moved ops exact JSON field parity and prepareUpJobs/prepareWorkspaceUpJobs signals" {
+  let db = mb_views_db()
+  rd_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES" +
+      "('s1','ember','s1','claude','cc','/w/s1','tok-1',10,200,'W1')," +
+      "('s2','ember','s2','codex','cc','/w/s2','tok-2',20,100,'W2')",
+      [],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match t.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES" +
+      "(1,'chat','CHAT','t1','Alpha','s1',100)," +
+      "(2,'chat','CHAT','t2','Beta','s2',200)",
+      [],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match t.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',100),(2,'s2','ember',200)",
+      [],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match t.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES" +
+      "(1,1,'message','m1','person','p@x','hello alpha',101)," +
+      "(2,1,'message','m2','person','p@x','hello beta',201)",
+      [],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match t.run(
+      "INSERT INTO jobs(id,token,session_key,state,port,name,command,cwd,started_at,log) VALUES" +
+      "('j1','jt1','s1','running',NULL,'build','make','/w/s1',150,'/tmp/j1.log')",
+      [],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    // >50 exited jobs on s1 so `session` read exceeds the 50-row fast path and emits prepareUpJobs
+    for i in 0..<55 {
+      match t.run(
+        "INSERT INTO jobs(id,token,session_key,state,port,name,command,cwd,started_at,log) VALUES(?1,?1,'s1','exited',NULL,'old','true','/w/s1',?2,'/tmp/old.log')",
+        [base_codec::json_str("j-old-" + i.to_string()), base_codec::json_int(10 + i)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    match t.run(
+      "INSERT INTO decision_checks(id,session,created_at,result) VALUES(1,'s1',150,'keep')",
+      [],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    Ok(())
+  })
+
+  // Prepare cc_index for s1 so `session` read does not return 503 pending:["s1"]
+  let cc = builders_requested::Cc::new()
+  debug_assert(cc.step(db, "s1").is_ok(), "cc.step s1")
+  debug_assert(cc.names_step(db, "s1").is_ok(), "cc.names_step s1")
+  debug_assert(builders_requested::cc_latest_step(db, "s1").is_ok(), "cc_latest_step s1")
+
+  let reader = reader_data::Reader::new(mb_core_client(), station_sys::tmpdir(), "/")
+  let viewer = base_codec::json_obj([
+    ("email", base_codec::json_str("p@x")),
+    ("workspace", base_codec::json_str("W1")),
+    ("home", base_codec::json_bool(false)),
+  ])
+
+  // 1. chats: exact workspace scoping (only thread 1 in W1, exact title & id)
+  let sig1 = readops_core::ReadSignals::new()
+  let chats_raw = match rd_ask_raw(reader, db, "chats", base_codec::json_obj([("viewer", viewer), ("archived", base_codec::json_bool(false))]), sig1) {
+    Ok(s) => s
+    Err(e) => panic("chats failed: " + rd_err_str(e))
+  }
+  let chats_arr = match base_codec::json_parse(chats_raw) { Ok(Arr(a)) => a; _ => panic("chats expected array") }
+  debug_assert(chats_arr.length() == 1, "W1 sees exactly 1 chat, got " + chats_arr.length().to_string())
+  debug_assert(rd_json_str(chats_arr[0], "id") == "s1", "chat id == s1")
+  debug_assert(rd_json_int(chats_arr[0], "thread") == 1L, "chat thread == 1")
+  let named = match base_codec::json_get(chats_arr[0], "named") { Some(v) => v; None => panic("missing named") }
+  let named_thread = match base_codec::json_get(named, "thread") { Some(v) => v; None => panic("missing named.thread") }
+  debug_assert(rd_json_str(named_thread, "title") == "Alpha", "chat named.thread.title == Alpha")
+
+  // 2. session: exact key, runtime, workspace for s1; 404 for cross-workspace s2
+  let sess_raw = match rd_ask_raw(reader, db, "session", base_codec::json_obj([("key", base_codec::json_str("s1")), ("viewer", viewer)]), readops_core::ReadSignals::new()) {
+    Ok(s) => s
+    Err(e) => panic("session s1 failed: " + rd_err_str(e))
+  }
+  let sess_obj = match base_codec::json_parse(sess_raw) { Ok(v) => v; _ => panic("session json") }
+  let inner_s = match base_codec::json_get(sess_obj, "session") { Some(v) => v; None => panic("missing session field") }
+  debug_assert(rd_json_str(inner_s, "key") == "s1" && rd_json_str(inner_s, "runtime") == "claude", "session s1 exact fields")
+
+  let s2_err = rd_ask_raw(reader, db, "session", base_codec::json_obj([("key", base_codec::json_str("s2")), ("viewer", viewer)]), readops_core::ReadSignals::new())
+  debug_assert(match s2_err { Err(readops_core::ReadError::Refused(st, _)) => st == 404; Err(readops_core::ReadError::RefusedCoded(st, _, _)) => st == 404; _ => false }, "cross-workspace session s2 returns 404")
+
+  // 3. internalJobsEnds: exact state for j1
+  let je_raw = match rd_ask_raw(reader, db, "internalJobsEnds", base_codec::json_obj([("ids", base_codec::json_arr([base_codec::json_str("j1")]))]), readops_core::ReadSignals::new()) {
+    Ok(s) => s
+    Err(e) => panic("internalJobsEnds failed: " + rd_err_str(e))
+  }
+  let je_obj = match base_codec::json_parse(je_raw) { Ok(v) => v; _ => panic("internalJobsEnds json") }
+  let j1_rec = match base_codec::json_get(je_obj, "j1") { Some(v) => v; None => panic("missing j1 in internalJobsEnds") }
+  debug_assert(rd_json_str(j1_rec, "state") == "running", "internalJobsEnds j1 state == running")
+
+  // 4. Positive prepareUpJobs and prepareWorkspaceUpJobs signal emission when up-job indexes are unready
+  rd_exec(db, "UPDATE session_up_job_meta SET fresh = 0 WHERE id = 1; DELETE FROM session_up_job_scopes;", "make session_up_jobs unready")
+  let sig_up = readops_core::ReadSignals::new()
+  let _ = match rd_ask_raw(reader, db, "session", base_codec::json_obj([("key", base_codec::json_str("s1")), ("jobs", base_codec::json_str("now")), ("viewer", viewer)]), sig_up) {
+    Ok(s) => s
+    Err(e) => panic("session with unready up_jobs failed: " + rd_err_str(e))
+  }
+  debug_assert(sig_up.prepare_up_jobs == Some("s1"), "session read emitted prepareUpJobs=Some(s1)")
+
+  rd_exec(db, "UPDATE workspace_up_meta SET ready = 0 WHERE id = 1;", "make workspace_up_jobs unready")
+  let sig_wup = readops_core::ReadSignals::new()
+  let oj_raw = match rd_ask_raw(reader, db, "openJobs", base_codec::json_obj([("viewer", viewer)]), sig_wup) {
+    Ok(s) => s
+    Err(e) => panic("openJobs failed: " + rd_err_str(e))
+  }
+  debug_assert(sig_wup.prepare_workspace_up_jobs, "openJobs emitted prepareWorkspaceUpJobs=true")
+  let oj_arr = match base_codec::json_parse(oj_raw) { Ok(Arr(a)) => a; _ => panic("openJobs expected array") }
+  debug_assert(oj_arr.length() == 1 && rd_json_str(oj_arr[0], "id") == "j1", "openJobs returned exact j1")
+
+  reader.close()
+  db.close()
+}
+
+test "p3br: reader-data: checkpoint(hard=true) busy=1 under contention, post-unlock PASSIVE completion, and external commit visibility" {
+  let tmp_dir = station_sys::tmpdir() + "/reader-data-ckpt-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_p(tmp_dir), "mkdir tmp_dir")
+  let db_path = tmp_dir + "/stillfail.db"
+
+  let writer = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  rd_exec(writer, "PRAGMA journal_mode = WAL;", "wal")
+  debug_assert(station_store::init_schema(writer, 1).is_ok(), "init_schema")
+  match read_indexes(writer) { Ok(_) => (); Err(e) => panic("read_indexes: " + e) }
+  rd_exec(
+    writer,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','tok',1,1,'W1');",
+    "seed session",
+  )
+
+  let reader = reader_data::Reader::new(mb_core_client(), tmp_dir, "/")
+  // Hold a write transaction on `writer` so hard checkpoint (TRUNCATE with 0ms busy timeout) reports busy == 1
+  rd_tx(writer, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s2','ember','s2','codex','cc','/w','tok2',2,2,'W1')",
+      [],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let ck_busy = match reader.checkpoint(hard=true) {
+      Ok(j) => j
+      Err(e) => panic("hard checkpoint failed: " + rd_err_str(e))
+    }
+    debug_assert(rd_json_int(ck_busy, "busy") == 1L, "hard checkpoint under write lock must report busy == 1, got " + base_codec::json_stringify(ck_busy))
+    Ok(())
+  })
+
+  // After commit, PASSIVE checkpoint completes with busy == 0 and reader sees committed s2
+  let ck_ok = match reader.checkpoint(hard=false) {
+    Ok(j) => j
+    Err(e) => panic("passive checkpoint failed: " + rd_err_str(e))
+  }
+  debug_assert(rd_json_int(ck_ok, "busy") == 0L, "post-unlock passive checkpoint must report busy == 0, got " + base_codec::json_stringify(ck_ok))
+  let rdb = match reader.db_now() { Ok(d) => d; Err(e) => panic("db_now: " + rd_err_str(e)) }
+  let viewer = base_codec::json_obj([
+    ("email", base_codec::json_str("p@x")),
+    ("workspace", base_codec::json_str("W1")),
+    ("home", base_codec::json_bool(false)),
+  ])
+  let s2_raw = match rd_ask_raw(reader, rdb, "session", base_codec::json_obj([("key", base_codec::json_str("s2")), ("viewer", viewer)]), readops_core::ReadSignals::new()) {
+    Ok(s) => s
+    Err(e) => panic("session s2 visibility failed: " + rd_err_str(e))
+  }
+  let s2_obj = match base_codec::json_parse(s2_raw) { Ok(v) => v; _ => panic("s2 json") }
+  let s2_inner = match base_codec::json_get(s2_obj, "session") { Some(v) => v; None => panic("missing s2 session") }
+  debug_assert(rd_json_str(s2_inner, "key") == "s2" && rd_json_str(s2_inner, "runtime") == "codex", "external commit s2 visible to reader")
+
+  reader.close()
+  writer.close()
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(tmp_dir)
+}

@@ -149,8 +149,8 @@ export function installForms(inner: Inner): Forms {
       const station = topic.station as string;
       const tokenTopic = tokensOf(station, topic.form as string);
       const view = yield* attempt(() => forms.connects.value(topic));
-      // Slack's tokens are the token form's; the Feishu path has none.
-      const slack = !String(view?.step ?? "").startsWith("feishu");
+      // Slack's tokens are the token form's; the Feishu, WeChat, Comma, and Group paths have none.
+      const slack = !["feishu", "weixin", "comma", "group"].some((p) => String(view?.step ?? "").startsWith(p));
       let input: J = {};
       let verified = false;
       if (slack) {

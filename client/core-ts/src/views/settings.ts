@@ -18,6 +18,7 @@ export function settingsView(progress: ProgressChoice & { seq?: number }, statio
     ...hintReview(stations),
     progressMinutes: progress.minutes,
     progressStrength: progress.strength,
+    progressDuringTurn: Boolean(progress.duringTurn),
     progressSeq: progress.seq ?? 1,
   };
 }

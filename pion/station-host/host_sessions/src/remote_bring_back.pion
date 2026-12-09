@@ -169,6 +169,70 @@ fn build_sync_changes_patch(
   }
 }
 
+// Reads a remote file in memory up to `limit` bytes, looping `file.get` by `offset` until `eof` for chunked peers
+// (matching Node `remote.ts:1587` `fetchFile`). Returns `None` when over `limit`, truncated, or unreadable.
+fn Remoting::fetch_remote_file_chunked(
+  self : Remoting,
+  ws : Option[String],
+  ws_str : String,
+  station : String,
+  session : String,
+  key : String,
+  fpath : String,
+  limit : Int,
+  offset : Int64,
+  parts : Array[Bytes],
+  on_done : (Option[Bytes]) -> Unit,
+) -> Unit {
+  if limit < 0 { on_done(None); return }
+  let get_req = base_codec::json_obj([
+    ("method", base_codec::json_str("file.get")),
+    ("workspace", base_codec::json_str(ws_str)),
+    ("session", base_codec::json_str(session)),
+    ("key", base_codec::json_str(key)),
+    ("path", base_codec::json_str(fpath)),
+    ("offset", base_codec::json_int64(offset)),
+    ("whole", base_codec::json_bool(true)),
+  ])
+  self.ask(ws, station, get_req, None, fn(gr : Result[host_mesh::PeerAnswer, String]) -> Unit {
+    match gr {
+      Err(_) => on_done(None)
+      Ok(ans) => {
+        let size = match base_codec::json_get(ans.json(), "size") { Some(Num(n, _)) => n.to_int64(); _ => -1L }
+        if size >= 0L && size > limit.to_int64() { on_done(None); return }
+        match ans.bytes() {
+          Some(b) => {
+            let next_off = offset + b.length().to_int64()
+            if (size >= 0L && next_off != size) || next_off > limit.to_int64() {
+              on_done(None)
+            } else {
+              parts.push(b)
+              on_done(Some(station_common::bytes_concat_all(parts)))
+            }
+          }
+          None => {
+            let chunk = match base_codec::json_get(ans.json(), "data") {
+              Some(Str(s)) => match base_codec::base64_decode(s) { Some(b) => b; None => { on_done(None); return } }
+              _ => { on_done(None); return }
+            }
+            let next_off = offset + chunk.length().to_int64()
+            if chunk.length() > CHUNK || next_off > limit.to_int64() { on_done(None); return }
+            parts.push(chunk)
+            if flag_of(ans.json(), "eof") {
+              if size >= 0L && next_off != size { on_done(None); return }
+              on_done(Some(station_common::bytes_concat_all(parts)))
+            } else if chunk.length() == 0 {
+              on_done(None)
+            } else {
+              self.fetch_remote_file_chunked(ws, ws_str, station, session, key, fpath, limit, next_off, parts, on_done)
+            }
+          }
+        }
+      }
+    }
+  })
+}
+
 fn Remoting::bring_back_dir_changes(
   self : Remoting,
   ws : Option[String],
@@ -213,22 +277,19 @@ fn Remoting::bring_back_dir_changes(
     let more = match base_codec::json_get(found, "more") { Some(Bool(true)) => true; _ => false }
     let items : Array[SyncPatchItem] = []
     let missing : Array[String] = []
-    let mut pending_fetches = 0
-    for c in changes {
-      let nm = field(c, "newMode")
-      let has_hash = match base_codec::json_get(c, "hash") { Some(Str(s)) if s != "" => true; _ => false }
-      if nm != SYNC_MODE_LINK && has_hash { pending_fetches += 1 }
-    }
     let total_bytes : Array[Int] = [0]
     let finalize = fn() -> Unit {
       let scratch = self.root + "/patch-" + station_sys::random_hex(6).unwrap_or("tmp")
-      let made = match build_sync_changes_patch(self.w, dir, prefix, scratch, items) {
-        Ok(m) => m
-        Err(e) => {
-          out_fields.push(("changed", base_codec::json_obj([("error", base_codec::json_str(e))])))
-          reply(Ok(base_codec::json_obj(out_fields)))
-          return
+      let made = match self.w {
+        Some(ww) => match build_sync_changes_patch(ww, dir, prefix, scratch, items) {
+          Ok(m) => m
+          Err(e) => {
+            out_fields.push(("changed", base_codec::json_obj([("error", base_codec::json_str(e))])))
+            reply(Ok(base_codec::json_obj(out_fields)))
+            return
+          }
         }
+        None => None
       }
       let shown_files : Array[base_codec::Json] = []
       let max_show = if changes.length() < 50 { changes.length() } else { 50 }
@@ -272,60 +333,61 @@ fn Remoting::bring_back_dir_changes(
       out_fields.push(("changed", base_codec::json_obj(changed_fs)))
       reply(Ok(base_codec::json_obj(out_fields)))
     }
-    if pending_fetches == 0 {
-      for c in changes {
-        let p = field(c, "path")
-        let old = field(c, "old")
-        let mode = field(c, "mode")
-        let nm = field(c, "newMode")
-        let after_mode : Option[String] = if nm == "" { None } else { Some(nm) }
-        let after : Option[Bytes] = if nm == SYNC_MODE_LINK { Some(field(c, "link").to_bytes()) } else { None }
-        items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: after, after_mode: after_mode })
-      }
-      finalize()
-      return
-    }
-    let left_n : Array[Int] = [pending_fetches]
-    for c in changes {
-      let p = field(c, "path")
-      let old = field(c, "old")
-      let mode = field(c, "mode")
-      let nm = field(c, "newMode")
-      let after_mode : Option[String] = if nm == "" { None } else { Some(nm) }
-      let has_hash = match base_codec::json_get(c, "hash") { Some(Str(s)) if s != "" => true; _ => false }
-      if nm == SYNC_MODE_LINK {
-        items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: Some(field(c, "link").to_bytes()), after_mode: after_mode })
-        continue
-      }
-      if !has_hash {
-        items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: None, after_mode: after_mode })
-        continue
-      }
-      let fpath = if base_dir == "" { p } else { base_dir + "/" + p }
-      let get_req = base_codec::json_obj([
-        ("method", base_codec::json_str("file.get")),
-        ("workspace", base_codec::json_str(ws_str)),
-        ("session", base_codec::json_str(session)),
-        ("key", base_codec::json_str(key)),
-        ("path", base_codec::json_str(fpath)),
-        ("whole", base_codec::json_bool(true)),
-      ])
-      self.ask(ws, station, get_req, None, fn(gr : Result[host_mesh::PeerAnswer, String]) -> Unit {
-        match gr {
-          Ok(ans) => match ans.bytes() {
-            Some(b) if total_bytes[0] + b.length() <= BRING_BACK_PATCH_MAX => {
-              total_bytes[0] += b.length()
-              items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: Some(b), after_mode: after_mode })
-            }
-            _ => missing.push(p)
-          }
-          Err(_) => missing.push(p)
-        }
-        left_n[0] -= 1
-        if left_n[0] == 0 { finalize() }
-      })
-    }
+    self.bring_back_change_at(ws, ws_str, station, session, key, base_dir, changes, 0, items, missing, total_bytes, finalize)
   })
+}
+
+// Named recursive step for `bring_back_dir_changes` (avoids self-referencing closure RC cycles).
+fn Remoting::bring_back_change_at(
+  self : Remoting,
+  ws : Option[String],
+  ws_str : String,
+  station : String,
+  session : String,
+  key : String,
+  base_dir : String,
+  changes : Array[base_codec::Json],
+  idx : Int,
+  items : Array[SyncPatchItem],
+  missing : Array[String],
+  total_bytes : Array[Int],
+  finalize : () -> Unit,
+) -> Unit {
+  let mut i = idx
+  while i < changes.length() {
+    let c = changes[i]
+    let p = field(c, "path")
+    let old = field(c, "old")
+    let mode = field(c, "mode")
+    let nm = field(c, "newMode")
+    let after_mode : Option[String] = if nm == "" { None } else { Some(nm) }
+    let has_hash = match base_codec::json_get(c, "hash") { Some(Str(s)) if s != "" => true; _ => false }
+    if nm == SYNC_MODE_LINK {
+      items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: Some(field(c, "link").to_bytes()), after_mode: after_mode })
+      i += 1
+      continue
+    }
+    if !has_hash {
+      items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: None, after_mode: after_mode })
+      i += 1
+      continue
+    }
+    let fpath = if base_dir == "" { p } else { base_dir + "/" + p }
+    let rem_budget = BRING_BACK_PATCH_MAX - total_bytes[0]
+    let next_idx = i + 1
+    self.fetch_remote_file_chunked(ws, ws_str, station, session, key, fpath, rem_budget, 0L, [], fn(got : Option[Bytes]) -> Unit {
+      match got {
+        Some(b) if total_bytes[0] + b.length() <= BRING_BACK_PATCH_MAX => {
+          total_bytes[0] += b.length()
+          items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: Some(b), after_mode: after_mode })
+        }
+        _ => missing.push(p)
+      }
+      self.bring_back_change_at(ws, ws_str, station, session, key, base_dir, changes, next_idx, items, missing, total_bytes, finalize)
+    })
+    return
+  }
+  finalize()
 }
 
 // Downloads `entry.back` files and collects `entry.dir` `sync.changes` patches into
@@ -453,6 +515,200 @@ fn Remoting::bring_back(self : Remoting, entry : base_codec::Json, reply : (Resu
         left[0] -= 1
         if left[0] == 0 { finish_back() }
       })
+    }
+  })
+}
+
+// Reads exactly `want` bytes from `ro` at `offset`, failing closed on short read (e.g. file truncated after fstat).
+fn read_ro_exact(ro : station_sys::ReadOnlyFile, offset : Int64, want : Int64) -> Result[Bytes, String] {
+  let b = read_ro_bounded(ro, offset, want)?
+  if b.length().to_int64() != want { return Err("the file got shorter while it was sent") }
+  Ok(b)
+}
+
+enum PeerRoute {
+  Local(String)
+  Remote(String)
+}
+
+// Classifies a peer target using the exact routing order of `Remoting::ask`:
+// 1. `remote_colab_id(peer)` (`sandbox:<host>:<name>`) injects `"sandbox": name` and routes to `<host>`.
+// 2. Otherwise local (`"self"`, `""`, `own`, or local `"sandbox:<name>"`).
+// 3. Otherwise remote station `peer`.
+fn Remoting::resolve_peer_route(
+  self : Remoting,
+  peer : String,
+  inject_sandbox : Option[Array[(String, base_codec::Json)]],
+) -> PeerRoute {
+  let cloud = self.cloud_state()
+  let own = field(cloud, "station")
+  match remote_colab_id(peer) {
+    Some((host, name)) => {
+      match inject_sandbox {
+        Some(fields) => base_codec::json_obj_set(fields, "sandbox", base_codec::json_str(name))
+        None => ()
+      }
+      if host == "self" || host == "" || (own != "" && host == own) {
+        PeerRoute::Local(if own != "" { own } else { "self" })
+      } else {
+        PeerRoute::Remote(host)
+      }
+    }
+    None => {
+      if peer == "self" || peer == "" || (own != "" && peer == own) || peer.starts_with("sandbox:") {
+        PeerRoute::Local(if peer.starts_with("sandbox:") { peer } else if own != "" { own } else { "self" })
+      } else {
+        PeerRoute::Remote(peer)
+      }
+    }
+  }
+}
+
+// Streams an open `ReadOnlyFile` to `peer` via `PlaneInbox::ask_file_to` (0 full-file copy on the sessions actor).
+fn Remoting::ask_file(
+  self : Remoting,
+  ws : Option[String],
+  peer : String,
+  request : base_codec::Json,
+  file : station_sys::ReadOnlyFile,
+  done : (Result[host_mesh::PeerAnswer, String]) -> Unit,
+  unreached~ : Option[(String) -> Unit] = None,
+  no_bytes~ : Option[(String) -> Unit] = None,
+  keep_on_no_bytes~ : Bool = false,
+) -> Unit {
+  let plane = match self.plane { Some(p) => p; None => { let _ = file.close(); done(Err("this station is not on the mesh")); return } }
+  self.next_ask += 1L
+  let token = self.next_ask
+  self.asks.set(token, fn(r : host_mesh::PeerReply) -> Unit {
+    match (unreached, no_bytes, r.result) {
+      (Some(f), _, Err(why)) if r.unreached => f(why)
+      (_, Some(f), Err(why)) if r.no_bytes => f(why)
+      _ => done(r.result)
+    }
+  })
+  let _ = plane.ask_file_to(ws, peer, request, file, self.reply_to(token), allow_rig=true, keep_on_no_bytes=keep_on_no_bytes)
+}
+
+// Local/sandbox upload: ONE `bulk_queue` slot owns the entire lifecycle from off-actor `WaitPool` copy
+// (zero actor disk I/O, single completion wake) through atomic publish via `handle_peer_request(spooled_path=...)`.
+fn Remoting::upload_local_staged(
+  self : Remoting,
+  ws : Option[String],
+  from_peer : String,
+  base_fields : Array[(String, base_codec::Json)],
+  real_root : String,
+  src_rel : String,
+  display_path : String,
+  reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit,
+) -> Unit {
+  let h = match self.hosts { Some(h) => h; None => { reply(Err(rpc_err("station stopping"))); return } }
+  let _ = h.remote.enqueue_bulk(
+    fn(_tid : Int, is_cancelled : () -> Bool, done : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit) -> Unit {
+      if is_cancelled() { done(Err(rpc_err("bulk task cancelled"))); return }
+      let real_self = station_sys::realpath(self.root).unwrap_or(self.root)
+      self.next_ask += 1L
+      let part_seq = self.next_ask
+      let on_copied = self.pending(fn(copy_res : Result[host_mesh::PeerAnswer, String]) -> Unit {
+        match copy_res {
+          Err(e) => done(Err(rpc_err(e)))
+          Ok(ans) => {
+            let j = ans.json()
+            let part_rel = field(j, "part_rel")
+            let total = match base_codec::json_get(j, "size") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+            if is_cancelled() {
+              let _ = station_sys::unlink_under_nofollow(real_self, part_rel)
+              done(Err(rpc_err("bulk task cancelled")))
+              return
+            }
+            let cur_h = match self.hosts {
+              Some(ch) => ch
+              None => {
+                let _ = station_sys::unlink_under_nofollow(real_self, part_rel)
+                done(Err(rpc_err("station stopping")))
+                return
+              }
+            }
+            let req_fields : Array[(String, base_codec::Json)] = []
+            for kv in base_fields {
+              if kv.0 != "offset" && kv.0 != "size" && kv.0 != "data" && kv.0 != "final" && kv.0 != "method" { req_fields.push(kv) }
+            }
+            req_fields.push(("method", base_codec::json_str("file.put")))
+            req_fields.push(("offset", base_codec::json_int(0)))
+            req_fields.push(("size", base_codec::json_int64(total)))
+            let target_ws = ws.unwrap_or(field(self.cloud_state(), "workspace"))
+            let sp_path = real_self + "/" + part_rel
+            let done_json = base_codec::json_obj([("uploaded", base_codec::json_str(display_path)), ("bytes", base_codec::json_int64(total))])
+            cur_h.remote.handle_peer_request(target_ws, from_peer, base_codec::json_obj(req_fields), None, fn(r : Result[station_sessions_host::HandleResult, station_sessions_host::RpcError]) -> Unit {
+              match r {
+                Ok(_) => done(Ok(done_json))
+                Err(e) => {
+                  let _ = station_sys::unlink_under_nofollow(real_self, part_rel)
+                  done(Err(e))
+                }
+              }
+            }, spooled_path=Some(sp_path))
+          }
+        }
+      })
+      let job = LocalUploadCopyJob::{ real_root, src_rel, real_self, part_seq, stop_tok: self.stop_tok, reply: on_copied }
+      match self.jobs_ends.waits {
+        Some(waits) => if !waits.submit(Job::LocalUploadCopy(job)) {
+          let _ = self.asks.remove(on_copied.token)
+          done(Err(rpc_err("the station is busy; ask again shortly")))
+        }
+        None => job.run()
+      }
+    },
+    reply,
+  )
+}
+
+// Chunked `/1` base64 `file.put` continuation running INSIDE the caller's already-held `bulk_queue` slot,
+// preserving the original open `ReadOnlyFile` handle until completion or error/cancel.
+fn Remoting::upload_chunks_base64_step(
+  self : Remoting,
+  ws : Option[String],
+  target_peer : String,
+  base_fields : Array[(String, base_codec::Json)],
+  ro : station_sys::ReadOnlyFile,
+  total : Int64,
+  offset : Int64,
+  done_json : base_codec::Json,
+  is_cancelled : () -> Bool,
+  done : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit,
+) -> Unit {
+  if is_cancelled() { let _ = ro.close(); done(Err(rpc_err("bulk task cancelled"))); return }
+  let rem = total - offset
+  let take = if rem > CHUNK.to_int64() { CHUNK } else { rem.to_int() }
+  let next_off = offset + take.to_int64()
+  let is_last = next_off >= total
+  let chunk = if take > 0 {
+    match read_ro_exact(ro, offset, take.to_int64()) {
+      Ok(b) => b
+      Err(e) => { let _ = ro.close(); done(Err(rpc_err(e))); return }
+    }
+  } else {
+    Bytes::new(0)
+  }
+  let req_fields : Array[(String, base_codec::Json)] = []
+  for kv in base_fields {
+    if kv.0 != "offset" && kv.0 != "size" && kv.0 != "data" && kv.0 != "final" && kv.0 != "method" {
+      req_fields.push(kv)
+    }
+  }
+  req_fields.push(("method", base_codec::json_str("file.put")))
+  req_fields.push(("offset", base_codec::json_int64(offset)))
+  req_fields.push(("data", base_codec::json_str(base_codec::base64_encode(chunk))))
+  req_fields.push(("final", base_codec::json_bool(is_last)))
+  self.ask(ws, target_peer, base_codec::json_obj(req_fields), None, fn(res : Result[host_mesh::PeerAnswer, String]) -> Unit {
+    match res {
+      Err(e) => { let _ = ro.close(); done(Err(rpc_err(e))) }
+      Ok(_) => if is_last {
+        let _ = ro.close()
+        done(Ok(done_json))
+      } else {
+        self.upload_chunks_base64_step(ws, target_peer, base_fields, ro, total, next_off, done_json, is_cancelled, done)
+      }
     }
   })
 }

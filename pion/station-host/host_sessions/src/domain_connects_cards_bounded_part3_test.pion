@@ -1,0 +1,253 @@
+// Domain 4 parity tests (Part 3): old-first-delivery-startup, restate-card-concurrent-write,
+// restate-card-live-repair, card-answers-window.
+
+test "domain(old-first-delivery-startup): 10000-row add_list_state migration, SESSION_FIRST_INITIAL EQP, and REPLACE triggers" {
+  let dir = station_sys::tmpdir() + "/sf-d4-ofds-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir ofds")
+  let path = dir + "/legacy.db"
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("create legacy db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 5000, 1000L).is_ok(), "init base schema")
+  // Simulate a pre-add_list_state v13 DB: drop thread_state, session_first, and session_first triggers before seeding 10,000+ legacy deliveries.
+  let drop_res = db.exec(
+    "PRAGMA foreign_keys = OFF;" +
+    "DROP TRIGGER IF EXISTS thread_state_add;" +
+    "DROP TRIGGER IF EXISTS thread_state_drop;" +
+    "DROP TRIGGER IF EXISTS session_first_add;" +
+    "DROP TRIGGER IF EXISTS session_first_drop;" +
+    "DROP TABLE IF EXISTS session_first;" +
+    "DROP TABLE IF EXISTS thread_people;" +
+    "DROP TABLE IF EXISTS thread_state;",
+  )
+  debug_assert(drop_res.is_ok(), "drop list_state tables/triggers")
+  let tx = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 0..<10000 {
+      let rowid = (n - 5000).to_int64()
+      let sess = if n % 2 == 0 { "" } else { "中" }
+      let _ = t.run("INSERT INTO deliveries(rowid,thread,n,session) VALUES(?1,?2,?3,?4)", [
+        sql_db::int64_to_json(rowid),
+        base_codec::json_int(n % 3),
+        base_codec::json_int(n),
+        base_codec::json_str(sess),
+      ])?
+    }
+    let _ = t.run("INSERT INTO deliveries(rowid,thread,n,session) VALUES(20000,100,1,'orphan'),(20001,-4,1,'中'),(9007199254741001,7,2,'large-rowid')", [])?
+    for n in 0..<64 {
+      let _ = t.run("INSERT INTO deliveries(rowid,thread,n,session) VALUES(?1,?2,0,'short')", [base_codec::json_int(50000 + n), base_codec::json_int(n)])?
+    }
+    for n in 0..<66 {
+      let _ = t.run("INSERT INTO deliveries(rowid,thread,n,session) VALUES(?1,?2,0,'long')", [base_codec::json_int(100000 - n), base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  debug_assert(tx.is_ok(), "seed 10000+ deliveries")
+
+  let expected_rows = db.all("SELECT session, thread, n FROM (SELECT session, thread, n, MIN(rowid) FROM deliveries GROUP BY session) ORDER BY session", []).unwrap_or([])
+  debug_assert(expected_rows.length() == 6, "6 distinct sessions")
+
+  // Run production init_schema -> run_v13_migrations -> add_list_state which executes SESSION_FIRST_INITIAL_SQL.
+  debug_assert(station_store::init_schema(db, 5000, 1000L).is_ok(), "init_schema runs add_list_state")
+  let actual_rows = db.all("SELECT session, thread, n FROM session_first ORDER BY session", []).unwrap_or([])
+  debug_assert(actual_rows.length() == expected_rows.length(), "session_first row count matches")
+  for i in 0..<expected_rows.length() {
+    debug_assert(base_codec::json_stringify(sql_db::row_val(actual_rows[i], "session")) == base_codec::json_stringify(sql_db::row_val(expected_rows[i], "session")), "session match")
+    debug_assert(base_codec::json_stringify(sql_db::row_val(actual_rows[i], "thread")) == base_codec::json_stringify(sql_db::row_val(expected_rows[i], "thread")), "thread match")
+    debug_assert(base_codec::json_stringify(sql_db::row_val(actual_rows[i], "n")) == base_codec::json_stringify(sql_db::row_val(expected_rows[i], "n")), "n match")
+  }
+
+  // Verify EXPLAIN QUERY PLAN on the session_first backfill query uses COVERING INDEX deliveries_session (session=? AND thread=?).
+  let backfill_sql =
+  "WITH RECURSIVE\n" +
+  "  sessions(s) AS (\n" +
+  "    SELECT (SELECT session FROM deliveries ORDER BY session LIMIT 1) WHERE EXISTS (SELECT 1 FROM deliveries)\n" +
+  "    UNION ALL\n" +
+  "    SELECT (SELECT session FROM deliveries WHERE session > sessions.s ORDER BY session LIMIT 1) FROM sessions WHERE sessions.s IS NOT NULL\n" +
+  "  ),\n" +
+  "  threads(s, t) AS (\n" +
+  "    SELECT s, (SELECT thread FROM deliveries WHERE session = sessions.s ORDER BY thread LIMIT 1) FROM sessions WHERE s IS NOT NULL\n" +
+  "    UNION ALL\n" +
+  "    SELECT s, (SELECT thread FROM deliveries WHERE session = threads.s AND thread > threads.t ORDER BY thread LIMIT 1) FROM threads WHERE t IS NOT NULL\n" +
+  "  ),\n" +
+  "  first_per_thread(s, r) AS (\n" +
+  "    SELECT s, (SELECT MIN(rowid) FROM deliveries WHERE session = threads.s AND thread = threads.t) FROM threads WHERE t IS NOT NULL\n" +
+  "  )\n" +
+  "INSERT OR IGNORE INTO session_first (session, thread, n)\n" +
+  "SELECT d.session, d.thread, d.n FROM (SELECT s, MIN(r) AS r FROM first_per_thread GROUP BY s) f JOIN deliveries d ON d.rowid = f.r"
+  let plan = d4_explain(db, backfill_sql, [])
+  debug_assert(plan.contains("COVERING INDEX deliveries_session (session=? AND thread=?)"), "SESSION_FIRST_INITIAL plan: " + plan)
+
+  // Verify triggers maintain exact match on INSERT and INSERT OR REPLACE.
+  debug_assert(db.exec("PRAGMA foreign_keys = OFF").is_ok(), "fk off for orphan replace test")
+  debug_assert(db.run("INSERT INTO deliveries(rowid,thread,n,session) VALUES(30000,8,7,'')", []).is_ok(), "insert new delivery")
+  debug_assert(db.run("INSERT OR REPLACE INTO deliveries(thread,n,session) VALUES(0,0,'')", []).is_ok(), "replace first delivery")
+  let exp2 = db.all("SELECT session, thread, n FROM (SELECT session, thread, n, MIN(rowid) FROM deliveries GROUP BY session) ORDER BY session", []).unwrap_or([])
+  let act2 = db.all("SELECT session, thread, n FROM session_first ORDER BY session", []).unwrap_or([])
+  debug_assert(act2.length() == exp2.length(), "count after replace")
+  for i in 0..<exp2.length() {
+    debug_assert(base_codec::json_stringify(sql_db::row_val(act2[i], "thread")) == base_codec::json_stringify(sql_db::row_val(exp2[i], "thread")), "thread after replace")
+    debug_assert(base_codec::json_stringify(sql_db::row_val(act2[i], "n")) == base_codec::json_stringify(sql_db::row_val(exp2[i], "n")), "n after replace")
+  }
+  db.close()
+  d4_cleanup_dir(dir, path)
+}
+
+test "domain(restate-card-concurrent-write): unrelated concurrent writes, dual-connection guard install, and dropped guard recovery" {
+  let (dir, path, db1) = d4_open_temp_db("rcw")
+  let db2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db1.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','c',1),(2,'chat','CHAT','other',1)", []).is_ok(), "threads")
+  debug_assert(db1.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,1,'message','card','agent','a','question',1,'{\"type\":\"text\",\"adb\":{\"reason\":\"original\"}}')", []).is_ok(), "entry")
+  debug_assert(station_store::install_card_outbox(db1).is_ok(), "outbox")
+  let _ = station_store::save_with_card_outcome(db1, 1L, "card", "a", "adb", false, "{\"status\":\"granted\"}", fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) })
+  let item = station_store::card_outcome_heads(db1, "0", 64).unwrap_or([])[0]
+
+  // Dual-connection concurrent guard install succeeds cleanly on both connections.
+  debug_assert(station_store::ensure_restate_guard(db1).is_ok(), "guard install db1")
+  debug_assert(station_store::ensure_restate_guard(db2).is_ok(), "guard install db2")
+
+  // Unrelated concurrent writes on thread 2 during on_after_read do not block restate on thread 1.
+  let mut unrelated_writes = 0
+  let res = station_store::restate_queued_card(db1, item, 50L, on_after_read=Some(fn() {
+    unrelated_writes = unrelated_writes + 1
+    let _ = db2.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(2,?1,'message','person','p','unrelated',?1)", [base_codec::json_int(unrelated_writes)])
+  }))
+  debug_assert(unrelated_writes == 1, "unrelated write ran")
+  debug_assert(match res { Ok(station_store::RestateResult::Applied(_)) => true; _ => false }, "restate succeeded despite unrelated write")
+
+  // Dropping guard trigger between check and next restate is transparently re-installed.
+  let _ = db2.exec("DROP TRIGGER IF EXISTS card_restate_guard_ins")
+  let _ = station_store::save_with_card_outcome(db1, 1L, "card", "a", "adb", true, "{\"status\":\"ended\"}", fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) })
+  let item2 = station_store::card_outcome_heads(db1, "0", 64).unwrap_or([])[0]
+  let res2 = station_store::restate_queued_card(db1, item2, 60L)
+  debug_assert(match res2 { Ok(station_store::RestateResult::Applied(_)) => true; _ => false }, "restate recovered after dropped guard trigger")
+  let last = match db1.first("SELECT card FROM entries WHERE thread=1 ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "card")
+    _ => ""
+  }
+  debug_assert(last.contains("\"ended\""), "second outcome applied: " + last)
+  db2.close()
+  db1.close()
+  d4_cleanup_dir(dir, path)
+}
+
+test "domain(restate-card-live-repair): native edit index removed/re-added live and absent card non-transform" {
+  let (dir, path, db1) = d4_open_temp_db("rclr")
+  let db2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db1.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','c',1)", []).is_ok(), "thread")
+  debug_assert(db1.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,1,'message','card','agent','a','question',1,'{\"type\":\"text\",\"adb\":{\"reason\":\"base\"}}')", []).is_ok(), "base card")
+  debug_assert(db1.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(1,2,'edit',1,'agent','a','latest question',2,'{\"type\":\"text\",\"adb\":{\"reason\":\"retained\"}}')", []).is_ok(), "edit card")
+  debug_assert(station_store::install_card_outbox(db1).is_ok(), "outbox")
+
+  // Drop native edit index live on second connection -> restate still preserves latest edit text and card fields.
+  debug_assert(db2.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop entries_edits live")
+  let _ = station_store::save_with_card_outcome(db1, 1L, "card", "a", "adb", false, "{\"status\":\"granted\"}", fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) })
+  let item1 = station_store::card_outcome_heads(db1, "0", 64).unwrap_or([])[0]
+  let r1 = station_store::restate_queued_card(db1, item1, 10L)
+  debug_assert(match r1 { Ok(station_store::RestateResult::Applied(_)) => true; _ => false }, "restate survives dropped entries_edits")
+  let row1 = match db1.first("SELECT text, card FROM entries WHERE thread=1 ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing row1")
+  }
+  debug_assert(text_column(row1, "text") == "latest question" && text_column(row1, "card").contains("\"retained\"") && text_column(row1, "card").contains("\"granted\""), "preserved edit text and card")
+
+  // Re-add native edit index live -> subsequent restate follows it cleanly.
+  debug_assert(db2.exec("CREATE INDEX IF NOT EXISTS entries_edits ON entries(thread,target,n) WHERE target IS NOT NULL").is_ok(), "re-create entries_edits live")
+  let _ = station_store::save_with_card_outcome(db1, 1L, "card", "a", "adb", true, "{\"status\":\"done\"}", fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) })
+  let item2 = station_store::card_outcome_heads(db1, "0", 64).unwrap_or([])[0]
+  let r2 = station_store::restate_queued_card(db1, item2, 20L)
+  debug_assert(match r2 { Ok(station_store::RestateResult::Applied(_)) => true; _ => false }, "restate follows live re-added entries_edits")
+
+  // Absent card is discarded without creating any new entry.
+  let before_cnt = match db1.first("SELECT COUNT(*) AS n FROM entries WHERE thread=1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  let _ = station_store::save_with_card_outcome(db1, 1L, "absent", "a", "adb", false, "{\"status\":\"noop\"}", fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) })
+  let item3 = station_store::card_outcome_heads(db1, "0", 64).unwrap_or([])[0]
+  let _ = station_store::restate_queued_card(db1, item3, 30L)
+  let after_cnt = match db1.first("SELECT COUNT(*) AS n FROM entries WHERE thread=1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(after_cnt == before_cnt, "absent card did not insert any edit")
+  db2.close()
+  db1.close()
+  d4_cleanup_dir(dir, path)
+}
+
+test "domain(card-answers-window): 5000-row bounded answers_since and 12-seed randomized card/edit parity" {
+  // 5000-row window test: 5000 old answered cards + 1 recent answered card -> answers_since returns only the recent one.
+  let (dir, path, db) = d4_open_temp_db("caw-5k")
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}"
+  let tx = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','w',1)", [])?
+    for i in 0..<2500 {
+      let n_q = 2 * i + 1
+      let n_a = 2 * i + 2
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(1,?1,'message','agent','a','q',?1,?2)", [base_codec::json_int(n_q), base_codec::json_str(card)])?
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','person','p','a',?1)", [base_codec::json_int(n_a)])?
+    }
+    // Recent card & answer at at=900000 / 900001
+    let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(1,5001,'message','agent','a','recent q',900000,?1)", [base_codec::json_str(card)])?
+    let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,5002,'message','person','p','recent a',900001)", [])?
+    Ok(())
+  })
+  debug_assert(tx.is_ok(), "seed 5000 rows")
+  // Thread 1 has 5,002 entries (> 64 cutoff): prepare people_since via builders_core::people_since_step first.
+  let mut ps_done = false
+  let mut ps_rounds = 0
+  while !ps_done && ps_rounds < 200 {
+    ps_done = match builders_core::people_since_step(db, 1L, limit=64) {
+      Ok(d) => d
+      Err(_) => panic("people_since_step failed")
+    }
+    ps_rounds = ps_rounds + 1
+  }
+  debug_assert(ps_done, "people_since_step completed")
+  let arr = match readops_chats::answers_since(db, sql_db::int64_to_json(900000L), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs
+    Err(e) => panic("answers_since 5k failed: " + readops_core::read_error_message(e))
+  }
+  debug_assert(arr.length() == 1, "only 1 recent answer in window, got: " + arr.length().to_string())
+
+  // 12-seed randomized mixed card/edit/person history checking answers_since matches direct SQL oracle.
+  for seed_idx in 1..<13 {
+    let tid = (100 + seed_idx).to_int64()
+    let tj = sql_db::int64_to_json(tid)
+    let mut s = (seed_idx * 1664525 + 1013904223).to_int64()
+    let mut expected_pairs : Array[(Int, Int)] = []
+    let mut open_card_n = -1
+    let txs = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,1)", [tj, base_codec::json_str("s-" + seed_idx.to_string())])?
+      for step in 1..<35 {
+        s = (s * 1103515245L + 12345L) & 0x7FFFFFFFL
+        let kind = (s % 4L).to_int()
+        let at_ms = 500000 + step * 10
+        if kind == 0 {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(?1,?2,'message','agent','a','q',?3,?4)", [tj, base_codec::json_int(step), base_codec::json_int(at_ms), base_codec::json_str(card)])?
+          open_card_n = step
+        } else if kind == 1 && open_card_n > 0 {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(?1,?2,'edit',?3,'agent','a','q-edit',?4,?5)", [tj, base_codec::json_int(step), base_codec::json_int(open_card_n), base_codec::json_int(at_ms), base_codec::json_str(card)])?
+        } else if kind == 2 {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','p','yes',?3)", [tj, base_codec::json_int(step), base_codec::json_int(at_ms)])?
+          if open_card_n > 0 && at_ms >= 500150 {
+            expected_pairs.push((open_card_n, step))
+          }
+          open_card_n = -1
+        } else {
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','agent','a','chat',?3)", [tj, base_codec::json_int(step), base_codec::json_int(at_ms)])?
+        }
+      }
+      Ok(())
+    })
+    debug_assert(txs.is_ok(), "seed prng " + seed_idx.to_string())
+    let got_s = match readops_chats::answers_since(db, sql_db::int64_to_json(500150L), [tj]) {
+      Ok(xs) => xs
+      Err(e) => panic("answers_since seed failed: " + readops_core::read_error_message(e))
+    }
+    debug_assert(got_s.length() == expected_pairs.length(), "seed " + seed_idx.to_string() + " count mismatch: got=" + got_s.length().to_string() + " exp=" + expected_pairs.length().to_string())
+  }
+  db.close()
+  d4_cleanup_dir(dir, path)
+}

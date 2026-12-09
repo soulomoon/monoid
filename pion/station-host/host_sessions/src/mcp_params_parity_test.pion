@@ -1,0 +1,299 @@
+import "base_codec"
+import "host_connects"
+import "host_upkeep"
+import "host_vault"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn mcp_test_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("open db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+test "mcp parity: chat_post reply_to validates Feishu message ts, resolves reply_in_thread+card_thread_ts, and rejects non-Feishu or card- targets" {
+  let db = mcp_test_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'feishu:t1','oc_1','om_root','t','u',1,'w1')", []).is_ok(), "feishu thread")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(2,'slack:t1','C1','1700.1','s','u',1,'w1')", []).is_ok(), "slack thread")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(3,'chat','CHAT','1700.2','c','u',1,'w1')", []).is_ok(), "chat thread")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s','claude','cc','/w','t1',1,1,'w1')", []).is_ok(), "session")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(3,'s1','ember',1)", []).is_ok(), "join")
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'om_msg1','message','person','u','hi',1)", []).is_ok(), "msg1")
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,2,'card-99','message','person','u','ans',2)", []).is_ok(), "card-99")
+
+  let feishu_row = match db.first("SELECT id,surface,channel,thread_ts FROM threads WHERE id=1", []) {
+    Ok(Some(r)) => r
+    _ => panic("expected feishu row")
+  }
+  let slack_row = match db.first("SELECT id,surface,channel,thread_ts FROM threads WHERE id=2", []) {
+    Ok(Some(r)) => r
+    _ => panic("expected slack row")
+  }
+
+  // Positive: existing Feishu thread + valid message ts
+  let ok = validate_feishu_reply_to(db, Some(feishu_row), base_codec::json_obj([("reply_to", base_codec::json_str("  om_msg1  "))]))
+  debug_assert(ok == Ok(Some("om_msg1")), "valid feishu reply_to should pass trimmed")
+
+  // Local Feishu reply target resolution passes reply_in_thread=true and preserves original card_thread_ts
+  let (reply_ts, in_thread, card_ts) = resolve_feishu_reply_target("", "c1", Some("om_root"), Some("om_msg1"))
+  debug_assert(reply_ts == Some("om_msg1") && in_thread && card_ts == "om_root", "explicit reply_to must set reply_in_thread=true and keep card_thread_ts")
+  let (def_ts, def_in_thread, def_card_ts) = resolve_feishu_reply_target("", "c1", Some("om_root"), None)
+  debug_assert(def_ts == Some("om_root") && !def_in_thread && def_card_ts == "om_root", "default thread reply without topic root")
+
+  // Empty / omitted reply_to returns Ok(None)
+  debug_assert(validate_feishu_reply_to(db, Some(feishu_row), base_codec::json_obj([])) == Ok(None), "omitted reply_to is None")
+
+  // Negative 1: non-Feishu surface (Slack) or new chat (None)
+  match validate_feishu_reply_to(db, Some(slack_row), base_codec::json_obj([("reply_to", base_codec::json_str("om_msg1"))])) {
+    Err(e) => debug_assert(e.contains("existing Feishu conversation"), e)
+    Ok(_) => panic("slack reply_to must fail")
+  }
+  match validate_feishu_reply_to(db, None, base_codec::json_obj([("reply_to", base_codec::json_str("om_msg1"))])) {
+    Err(e) => debug_assert(e.contains("existing Feishu conversation"), e)
+    Ok(_) => panic("new-chat reply_to must fail")
+  }
+
+  // Negative 2: message ts not in thread
+  match validate_feishu_reply_to(db, Some(feishu_row), base_codec::json_obj([("reply_to", base_codec::json_str("om_missing"))])) {
+    Err(e) => debug_assert(e.contains("oc_1/om_root") && e.contains("om_missing"), e)
+    Ok(_) => panic("missing reply_to ts must fail")
+  }
+
+  // Negative 3: card-* answer ts
+  match validate_feishu_reply_to(db, Some(feishu_row), base_codec::json_obj([("reply_to", base_codec::json_str("card-99"))])) {
+    Err(e) => debug_assert(e.contains("card's answer"), e)
+    Ok(_) => panic("card- reply_to must fail")
+  }
+
+  // Negative 4: chat surface post_state_at rejects reply_to
+  let owner = wt_test_owner(station_sys::tmpdir() + "/mcp-reply-to-test")
+  let chat_err = post_state_at(db, owner, "s1", base_codec::json_obj([("to", base_codec::json_str("CHAT/1700.2")), ("text", base_codec::json_str("hello")), ("reply_to", base_codec::json_str("om_msg1"))]), true, 100L)
+  debug_assert(prop(chat_err, "isError") is Bool(true), "chat surface reply_to must error")
+  db.close()
+}
+
+test "mcp parity: peer_forward job validates ownership, live state, and service exit semantics" {
+  let dir = station_sys::tmpdir() + "/mcp-fwd-job-" + station_sys::random_hex(6).unwrap_or("test")
+  let _ = station_sys::mkdir_mode(dir, 448)
+  let mgr = station_jobs::JobManager::new(
+    dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  let mk = fn(id : String, sess : String, state : station_jobs::JobState, port : Option[Int]) -> station_jobs::JobRecord {
+    station_jobs::JobRecord::{
+      id: id, session: sess, name: id, command: "sleep 1", cwd: dir, port: port, token: "t-" + id,
+      state: state, pgid: None, start_time_ms: None, exit_code: None, started_at: 1000L, ended_at: None,
+      restarts: 0, log_path: dir + "/" + id + ".log", watch: false, queued: false, screen: false,
+      small: false, ran_at: None, next_restart_at: None, stop_deadline_at: None,
+      notices: [],
+    }
+  }
+  mgr.jobs.set("j-run", mk("j-run", "s1", station_jobs::JobState::Running, None))
+  mgr.jobs.set("j-svc", mk("j-svc", "s1", station_jobs::JobState::Exited, Some(8080)))
+  mgr.jobs.set("j-exit", mk("j-exit", "s1", station_jobs::JobState::Exited, None))
+  mgr.jobs.set("j-stop", mk("j-stop", "s1", station_jobs::JobState::Stopped, Some(8080)))
+  mgr.jobs.set("j-other", mk("j-other", "s2", station_jobs::JobState::Running, None))
+
+  debug_assert(validate_forward_job(mgr, "s1", base_codec::json_obj([])) == Ok(None), "omitted job ok")
+  debug_assert(validate_forward_job(mgr, "s1", base_codec::json_obj([("job", base_codec::json_str("  j-run  "))])) == Ok(Some("j-run")), "running job ok")
+  debug_assert(validate_forward_job(mgr, "s1", base_codec::json_obj([("job", base_codec::json_str("j-svc"))])) == Ok(Some("j-svc")), "exited service job ok")
+
+  match validate_forward_job(mgr, "s1", base_codec::json_obj([("job", base_codec::json_str("j-nope"))])) {
+    Err(e) => debug_assert(e.contains("no job j-nope of this session"), e)
+    Ok(_) => panic("unknown job must fail")
+  }
+  match validate_forward_job(mgr, "s1", base_codec::json_obj([("job", base_codec::json_str("j-other"))])) {
+    Err(e) => debug_assert(e.contains("no job j-other of this session"), e)
+    Ok(_) => panic("other session job must fail")
+  }
+  match validate_forward_job(mgr, "s1", base_codec::json_obj([("job", base_codec::json_str("j-exit"))])) {
+    Err(e) => debug_assert(e == "job j-exit has ended", e)
+    Ok(_) => panic("exited non-service job must fail")
+  }
+  match validate_forward_job(mgr, "s1", base_codec::json_obj([("job", base_codec::json_str("j-stop"))])) {
+    Err(e) => debug_assert(e == "job j-stop has ended", e)
+    Ok(_) => panic("stopped job must fail")
+  }
+}
+
+test "mcp parity: sign_in again vault lookup uses listing 'item' key, numeric/ISO until, and PSL boundaries" {
+  // Real host_vault/src/listing.pion shape: secrets use `"item"` (not `"id"`), grants may use numeric or ISO `until`.
+  let held_num = base_codec::json_obj([
+    ("grants", base_codec::json_arr([
+      base_codec::json_obj([("grant", base_codec::json_str("g1")), ("mode", base_codec::json_str("proxy")), ("hosts", base_codec::json_arr([base_codec::json_str("github.com")])), ("until", base_codec::json_int64(1800000000L))]),
+      base_codec::json_obj([("grant", base_codec::json_str("g2")), ("mode", base_codec::json_str("browser")), ("hosts", base_codec::json_arr([base_codec::json_str("github.com")])), ("until", base_codec::json_int64(1800000000L))]),
+    ])),
+    ("secrets", base_codec::json_arr([])),
+  ])
+  let (held_hit, item_none) = site_signin_existing_in_list(held_num, "gist.github.com")
+  debug_assert(item_none.is_none(), "held grant wins over secrets")
+  match held_hit {
+    Some(msg) => debug_assert(msg.contains("grant g2") && msg.contains("2027-01-15") && msg.contains("again: true"), msg)
+    None => panic("expected held browser grant match for subdomain")
+  }
+
+  // Plain vault listing.pion:78 returns ISO string `until`
+  let held_iso = base_codec::json_obj([
+    ("grants", base_codec::json_arr([
+      base_codec::json_obj([("grant", base_codec::json_str("g3")), ("mode", base_codec::json_str("browser")), ("hosts", base_codec::json_arr([base_codec::json_str("example.com")])), ("until", base_codec::json_str("2027-05-01T00:00:00.000Z"))]),
+    ])),
+    ("secrets", base_codec::json_arr([])),
+  ])
+  match site_signin_existing_in_list(held_iso, "app.example.com").0 {
+    Some(msg) => debug_assert(msg.contains("2027-05-01T00:00:00.000Z"), msg)
+    None => panic("expected held browser grant with ISO until")
+  }
+
+  // Real host_vault/src/listing.pion:47 uses `"item"` key
+  let secret_list = base_codec::json_obj([
+    ("grants", base_codec::json_arr([])),
+    ("secrets", base_codec::json_arr([
+      base_codec::json_obj([("item", base_codec::json_str("tok1")), ("kind", base_codec::json_str("token")), ("hosts", base_codec::json_arr([base_codec::json_str("github.com")]))]),
+      base_codec::json_obj([("item", base_codec::json_str("br1")), ("kind", base_codec::json_str("browser")), ("hosts", base_codec::json_arr([base_codec::json_str("github.com")]))]),
+    ])),
+  ])
+  let (h2, i2) = site_signin_existing_in_list(secret_list, "github.com")
+  debug_assert(h2.is_none() && i2 == Some("br1"), "listed browser secret matches via 'item' key")
+  let (h3, i3) = site_signin_existing_in_list(secret_list, "gitlab.com")
+  debug_assert(h3.is_none() && i3.is_none(), "unrelated site must not match")
+
+  // PSL public suffix & nested private suffix boundary checks (station/src/browser/psl.ts:49-55)
+  debug_assert(!host_connects::signin_same_site_host("app.github.io", "github.io"), "public suffix github.io must never match")
+  debug_assert(!host_connects::signin_same_site_host("alice.github.io", "bob.github.io"), "distinct private suffix sites must not match")
+  debug_assert(!host_connects::signin_same_site_host("bucket.s3.amazonaws.com", "amazonaws.com"), "nested private suffix s3.amazonaws.com must not match amazonaws.com")
+  debug_assert(!site_signin_covers(["amazonaws.com"], "bucket.s3.amazonaws.com"), "covers must reject nested private suffix crossing")
+  debug_assert(!site_signin_covers(["github.io"], "app.github.io"), "covers must reject public suffix")
+  debug_assert(host_connects::signin_same_site_host("gist.github.com", "github.com"), "valid subdomain matches")
+}
+
+test "mcp parity: station_move wait enforces workspace isolation and persists through whole-move confirmation card" {
+  let db = mcp_test_db()
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,created_at,last_active_at,ws) VALUES('s_w1','ember','s','claude','cc','/w','t1','WS1 Chat',1,1,'w1')", []).is_ok(), "s_w1")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,created_at,last_active_at,ws) VALUES('s_w2','ember','s','claude','cc','/w','t2','WS2 Secret Title',1,1,'w2')", []).is_ok(), "s_w2")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,created_at,last_active_at,ws,archived_at) VALUES('s_arch','ember','s','claude','cc','/w','t3','Archived Chat',1,1,'w1',99)", []).is_ok(), "s_arch")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('t_w2','s_w2','message',10,NULL)", []).is_ok(), "t_w2")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('t_arch','s_arch','message',10,NULL)", []).is_ok(), "t_arch")
+
+  // Workspace isolation: active turn in w2 MUST NOT block w1 whole-station move or leak title on w1 single-item move!
+  debug_assert(busy_chat_in_turn(db, "w1", "w1", true, "").is_none(), "w2 active turn must not block w1 all=true")
+  debug_assert(busy_chat_in_turn(db, "w1", "w1", false, "s_w2").is_none(), "w1 single move must not match/leak w2 session")
+  debug_assert(busy_chat_in_turn(db, "w1", "w2", true, "") == Some("WS2 Secret Title"), "w2 all=true sees w2 active turn")
+
+  // Active turn in w1 blocks w1 wait=false
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('t_w1','s_w1','message',30,NULL)", []).is_ok(), "t_w1")
+  debug_assert(busy_chat_in_turn(db, "w1", "w1", false, "s_w1") == Some("WS1 Chat"), "w1 active turn blocks w1 single move")
+  debug_assert(busy_chat_in_turn(db, "w1", "w1", true, "") == Some("WS1 Chat"), "w1 active turn blocks w1 whole move")
+
+  // End-to-end confirmation card persistence for `all: true, wait: false`
+  let dir = station_sys::tmpdir() + "/mcp-move-card-wait-" + station_sys::random_hex(6).unwrap_or("test")
+  let _ = station_sys::mkdir_mode(dir, 448)
+  let en = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let posted : Array[base_codec::Json] = []
+  let _ = match ask_move_all_card(
+    dir, en, "s_w1", "w1", "st-b", "B", 1,
+    fn(_s, _title, card) { posted.push(card); Ok(Some((55, "ts-wait"))) },
+    wait_busy=false,
+  ) { Ok(j) => j; Err(e) => panic(e) }
+  let seen_wait : Array[Bool] = []
+  let handled = move_card_chosen(
+    dir, en, posted[0], "owner@example.com", "confirm", 55L, "ts-wait", Some("confirm"),
+    fn(_s, _m) {},
+    fn(ws_id, _to, _nm, _sess, _by, wait_busy) {
+      seen_wait.push(wait_busy)
+      if !wait_busy && busy_chat_in_turn(db, "w1", ws_id, true, "").is_some() {
+        return Err("in turn")
+      }
+      Ok(())
+    },
+  )
+  debug_assert(handled && seen_wait.length() == 1 && !seen_wait[0], "confirmation card must persist and forward wait=false")
+  let _ = station_sys::unlink(dir + "/move/asks.json")
+  let _ = station_sys::rmdir(dir + "/move")
+  let _ = station_sys::rmdir(dir)
+  db.close()
+}
+
+test "mcp parity: station_version back validates to before launcher refusal" {
+  match validate_station_version_back(base_codec::json_obj([("action", base_codec::json_str("back"))])) {
+    Err(e) => debug_assert(e == "to: a version list names in earlier", e)
+    Ok(_) => panic("missing to must fail")
+  }
+  match validate_station_version_back(base_codec::json_obj([("action", base_codec::json_str("back")), ("to", base_codec::json_str("   "))])) {
+    Err(e) => debug_assert(e == "to: a version list names in earlier", e)
+    Ok(_) => panic("blank to must fail")
+  }
+  debug_assert(validate_station_version_back(base_codec::json_obj([("action", base_codec::json_str("back")), ("to", base_codec::json_str(" 0.1.5 "))])) == Ok("0.1.5"), "valid to trimmed")
+}
+
+test "mcp parity: relays node validation, computer input params, and chat_configure tags_add/tags_remove" {
+  let good_node = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  debug_assert(is_mesh_node(good_node), "64 lowercase hex valid")
+  debug_assert(!is_mesh_node("0123"), "short node rejected")
+  debug_assert(!is_mesh_node("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"), "uppercase hex rejected")
+  debug_assert(!is_mesh_node("g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), "non-hex rejected")
+
+  let pt_ok = point_in(base_codec::json_obj([("x", base_codec::json_num(120.0)), ("y", base_codec::json_num(240.0))]), "click", "point")
+  debug_assert(match pt_ok { Ok(p) => p.x == 120.0 && p.y == 240.0; Err(_) => false }, "valid x/y point")
+  debug_assert(point_in(base_codec::json_obj([("x", base_codec::json_num(10.0))]), "click", "point").is_err(), "missing y rejected")
+  debug_assert(desktop_button(base_codec::json_obj([("button", base_codec::json_str("right"))]), "click") == Ok((2, 2, "right")), "right button ok")
+  debug_assert(desktop_button(base_codec::json_obj([("button", base_codec::json_str("side"))]), "click").is_err(), "unknown button rejected")
+
+  let db = mcp_test_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home,tags) VALUES(10,'chat','CHAT','1700.10','t','u',1,'s10','[\"old\"]')", []).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s10','ember','s','claude','cc','/w','t10',1,1,'w1')", []).is_ok(), "s10")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'s10','ember',1)", []).is_ok(), "join10")
+  let cloud = base_codec::json_obj([("workspace", base_codec::json_str("w1")), ("station", base_codec::json_str("st1"))])
+  let ok_cls = classify_one(db, cloud, "w1", base_codec::json_obj([
+    ("chat", base_codec::json_str("s10")),
+    ("tags_add", base_codec::json_arr([base_codec::json_str("added")])),
+    ("tags_remove", base_codec::json_arr([base_codec::json_str("old")])),
+  ]), [])
+  match ok_cls {
+    Ok(v) => debug_assert(base_codec::json_stringify(v).contains("added") && !base_codec::json_stringify(v).contains("\"old\""), base_codec::json_stringify(v))
+    Err(e) => panic("classify_one tags_add/remove failed: " + e.message)
+  }
+  let bad_cls = classify_one(db, cloud, "w1", base_codec::json_obj([
+    ("chat", base_codec::json_str("s10")),
+    ("tags", base_codec::json_arr([base_codec::json_str("x")])),
+    ("tags_add", base_codec::json_arr([base_codec::json_str("y")])),
+  ]), [])
+  debug_assert(bad_cls.is_err(), "combining tags with tags_add must fail")
+  db.close()
+
+  // secret_use timeout validation parity (secrets.ts:1406,1421)
+  debug_assert(host_vault::parse_ask_timeout(base_codec::json_obj([])) == Ok(("idle", 3600)), "missing timeout defaults to idle 3600")
+  debug_assert(
+    host_vault::parse_ask_timeout(base_codec::json_obj([
+      ("timeout", base_codec::json_obj([("kind", base_codec::json_str("idle")), ("seconds", base_codec::json_int(3600))])),
+    ])) == Ok(("idle", 3600)),
+    "valid idle 3600s ok",
+  )
+  debug_assert(
+    host_vault::parse_ask_timeout(base_codec::json_obj([
+      ("timeout", base_codec::json_obj([("kind", base_codec::json_str("fixed")), ("seconds", base_codec::json_int(60))])),
+    ])) == Ok(("fixed", 60)),
+    "valid fixed 60s ok",
+  )
+  debug_assert(
+    host_vault::parse_ask_timeout(base_codec::json_obj([
+      ("timeout", base_codec::json_obj([("kind", base_codec::json_str("idle")), ("seconds", base_codec::json_int(90))])),
+    ])).is_err(),
+    "non-whole-minute timeout rejected",
+  )
+  debug_assert(
+    host_vault::parse_ask_timeout(base_codec::json_obj([
+      ("timeout", base_codec::json_obj([("kind", base_codec::json_str("forever")), ("seconds", base_codec::json_int(3600))])),
+    ])).is_err(),
+    "unknown timeout kind rejected",
+  )
+}

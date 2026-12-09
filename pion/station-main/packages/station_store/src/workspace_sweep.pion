@@ -1,0 +1,166 @@
+// Bounded workspace sweep and single-workspace recheck (`station/src/jobs/workspace-size.ts`):
+// selects at most `MEASURED_MOST` latest-active live sessions that are running, have a live process,
+// have a running job (via `active_watch_jobs`/`active_other_jobs` with pre-upgrade fallback), or are waiting.
+
+import "base_codec"
+import "sql_db"
+
+pub let MEASURED_MOST : Int = 1000
+
+fn sessions_at_work_sql(jobs_clause : String) -> String {
+  "SELECT s.key, s.workspace FROM (SELECT rowid AS rid, key, workspace, running, last_active_at" +
+  " FROM sessions INDEXED BY sessions_live WHERE archived_at IS NULL ORDER BY last_active_at DESC, rowid DESC LIMIT ?2) s" +
+  " WHERE s.running = 1 OR s.key IN (SELECT value FROM json_each(?1)) OR " +
+  jobs_clause +
+  " OR (SELECT declared FROM turns INDEXED BY turns_by_session WHERE session_key = s.key ORDER BY started_at DESC, rowid DESC LIMIT 1) = 'waiting'" +
+  " ORDER BY s.last_active_at DESC, s.rid DESC"
+}
+
+pub let SESSIONS_AT_WORK_SQL : String = sessions_at_work_sql(
+  "EXISTS (SELECT 1 FROM active_watch_jobs INDEXED BY active_watch_jobs_session WHERE session = s.key)" +
+  " OR EXISTS (SELECT 1 FROM active_other_jobs WHERE session = s.key)",
+)
+
+pub let SESSIONS_AT_WORK_BEFORE_UPGRADE_SQL : String = sessions_at_work_sql(
+  "EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_by_session WHERE session_key = s.key AND state = 'running')",
+)
+
+pub let RUNNING_JOBS_AT_LEAST_SQL : String =
+"SELECT 1 FROM (SELECT 1 FROM active_watch_jobs INDEXED BY active_watch_jobs_session WHERE session = ?1 UNION ALL SELECT 1 FROM active_other_jobs WHERE session = ?1) LIMIT ?2"
+
+pub let RUNNING_JOBS_AT_LEAST_BEFORE_UPGRADE_SQL : String =
+"SELECT 1 FROM jobs INDEXED BY jobs_by_session WHERE session_key = ?1 AND state = 'running' LIMIT ?2"
+
+pub let RUNNING_WAIT_JOBS_SQL : String =
+"SELECT j.id FROM (SELECT job FROM active_watch_jobs INDEXED BY active_watch_jobs_session WHERE session = ?1 UNION ALL SELECT job FROM active_other_jobs WHERE session = ?1) active CROSS JOIN jobs j ON j.id = active.job WHERE j.watch <> 0 OR j.port IS NULL ORDER BY j.started_at DESC, (j.watch = 0), j.id"
+
+pub let RUNNING_WAIT_JOBS_BEFORE_UPGRADE_SQL : String =
+"SELECT id FROM jobs INDEXED BY jobs_by_session WHERE session_key = ?1 AND state = 'running' AND (watch <> 0 OR port IS NULL) ORDER BY started_at DESC, (watch = 0), id"
+
+pub let UP_JOBS_OF_SESSION_SQL : String =
+"SELECT id FROM (SELECT j.id, j.started_at, (j.watch = 0) AS sort_kind, j.id AS sort_id, NULL AS sort_port, j.rowid AS sort_rowid FROM (SELECT job FROM active_watch_jobs INDEXED BY active_watch_jobs_session WHERE session = ?1 UNION ALL SELECT job FROM active_other_jobs WHERE session = ?1) active CROSS JOIN jobs j ON j.id = active.job UNION ALL SELECT id, started_at, 2 AS sort_kind, NULL AS sort_id, port AS sort_port, rowid AS sort_rowid FROM jobs INDEXED BY jobs_up WHERE state = 'exited' AND port IS NOT NULL AND session_key = ?1) ORDER BY started_at DESC, sort_kind, sort_id, sort_port, sort_rowid"
+
+pub let UP_JOBS_BEFORE_UPGRADE_SQL : String =
+"SELECT id FROM jobs INDEXED BY jobs_by_session WHERE session_key = ?1 AND (state = 'running' OR (state = 'exited' AND port IS NOT NULL)) ORDER BY started_at DESC, CASE WHEN state = 'running' THEN (watch = 0) ELSE 2 END, CASE WHEN state = 'running' THEN id END, CASE WHEN state = 'exited' THEN port END, rowid"
+
+fn is_missing_active_jobs_table(e : sql_db::SqlError) -> Bool {
+  e.message.contains("no such table: active_watch_jobs") ||
+  e.message.contains("no such table: active_other_jobs")
+}
+
+/// Sessions at work to measure in a workspace-size sweep, bounded to `most` latest-active live sessions.
+pub fn workspace_sessions_to_measure(
+  db : sql_db::Db,
+  processes : Array[String],
+  most : Int = MEASURED_MOST,
+) -> Result[Array[(String, String)], sql_db::SqlError] {
+  let procs : Array[base_codec::Json] = []
+  for p in processes {
+    procs.push(base_codec::json_str(p))
+  }
+  let args = [
+    base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(procs))),
+    base_codec::json_int(most),
+  ]
+  let rows = match db.all(SESSIONS_AT_WORK_SQL, args) {
+    Ok(rs) => rs
+    Err(e) if is_missing_active_jobs_table(e) => db.all(SESSIONS_AT_WORK_BEFORE_UPGRADE_SQL, args)?
+    Err(e) => return Err(e)
+  }
+  let out : Array[(String, String)] = []
+  for r in rows {
+    out.push((row_str(r, "key", ""), row_str(r, "workspace", "")))
+  }
+  Ok(out)
+}
+
+/// Whether `session` has at least `count` running jobs without scanning other sessions' running jobs.
+pub fn running_jobs_at_least(
+  db : sql_db::Db,
+  session : String,
+  count : Int,
+) -> Result[Bool, sql_db::SqlError] {
+  if count <= 0 {
+    return Ok(true)
+  }
+  let args = [base_codec::json_str(session), base_codec::json_int(count)]
+  let rows = match db.all(RUNNING_JOBS_AT_LEAST_SQL, args) {
+    Ok(rs) => rs
+    Err(e) if is_missing_active_jobs_table(e) => db.all(RUNNING_JOBS_AT_LEAST_BEFORE_UPGRADE_SQL, args)?
+    Err(e) => return Err(e)
+  }
+  Ok(rows.length() >= count)
+}
+
+/// Running watches and commands of `session` (leaving services running), with pre-upgrade fallback.
+pub fn running_wait_job_ids(
+  db : sql_db::Db,
+  session : String,
+) -> Result[Array[String], sql_db::SqlError] {
+  let args = [base_codec::json_str(session)]
+  let rows = match db.all(RUNNING_WAIT_JOBS_SQL, args) {
+    Ok(rs) => rs
+    Err(e) if is_missing_active_jobs_table(e) => db.all(RUNNING_WAIT_JOBS_BEFORE_UPGRADE_SQL, args)?
+    Err(e) => return Err(e)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    let id = row_str(r, "id", "")
+    if id != "" { out.push(id) }
+  }
+  Ok(out)
+}
+
+/// Running jobs and restarting services of `session` without scanning completed commands, with pre-upgrade fallback.
+pub fn up_job_ids(
+  db : sql_db::Db,
+  session : String,
+) -> Result[Array[String], sql_db::SqlError] {
+  let args = [base_codec::json_str(session)]
+  let rows = match db.all(UP_JOBS_OF_SESSION_SQL, args) {
+    Ok(rs) => rs
+    Err(e) if is_missing_active_jobs_table(e) => db.all(UP_JOBS_BEFORE_UPGRADE_SQL, args)?
+    Err(e) => return Err(e)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    let id = row_str(r, "id", "")
+    if id != "" { out.push(id) }
+  }
+  Ok(out)
+}
+
+/// Recheck whether one session's workspace is still at work (not archived, and running turn / process / job / waiting turn).
+pub fn workspace_working(
+  db : sql_db::Db,
+  process_running : (String) -> Bool,
+  key : String,
+) -> Result[Bool, sql_db::SqlError] {
+  let row = match db.first(
+    "SELECT running, archived_at FROM sessions WHERE key = ?1 LIMIT 1",
+    [base_codec::json_str(key)],
+  )? {
+    Some(r) => r
+    None => return Ok(false)
+  }
+  match row.get("archived_at") {
+    Some(base_codec::Json::Null) | None => ()
+    _ => return Ok(false)
+  }
+  if row_i64(row, "running", 0L) == 1L {
+    return Ok(true)
+  }
+  if process_running(key) {
+    return Ok(true)
+  }
+  if running_jobs_at_least(db, key, 1)? {
+    return Ok(true)
+  }
+  match db.first(
+    "SELECT declared FROM turns INDEXED BY turns_by_session WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+    [base_codec::json_str(key)],
+  )? {
+    Some(t) => Ok(row_str(t, "declared", "") == "waiting")
+    None => Ok(false)
+  }
+}

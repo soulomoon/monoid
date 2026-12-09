@@ -8,7 +8,8 @@
 // Changed from the app (`workspace.renameStation`) on that station alone: one not reached is refused, said so (the
 // app offers no change of an offline station). The cloud is written too while apps from before read only its list
 // (a picture is put up there first: its address is what the station keeps, cloud/src/icons.ts); a station from before
-// keeps none (404): the cloud alone, as before.
+// keeps none (404): the cloud alone, as before. One that only runs tasks (a rig) keeps none either and no device links
+// to it: its name is the cloud's, changed there alone, which says who may (its person, the workspace's managers).
 import { Effect } from "effect";
 import type { Inner } from "../core.ts";
 import type { Call } from "../core/calls.ts";
@@ -70,6 +71,10 @@ function listed(inner: Inner, ws: string, id: string): { name: string; emoji: st
   return { name: typeof s.name === "string" ? s.name : id, emoji: typeof s.emoji === "string" ? s.emoji : "", icon: typeof s.icon === "string" ? s.icon : "" };
 }
 
+/// Whether the workspace's view lists `id` as one that only runs tasks.
+const isRig = (inner: Inner, ws: string, id: string): boolean =>
+  (arr(get(inner.data.shared({ topic: "workspace", workspace: ws }), "rigs")) ?? []).some((x) => get(x, "id") === id);
+
 /// The station's name and mark changed on it; on still.fail cloud too while apps from before read only its list (first
 /// where a picture is put up: its address is what the station keeps); on the cloud alone where the station is one from
 /// before.
@@ -86,6 +91,7 @@ function run(inner: Inner, c: Of, progress: Parameters<Handler>[2], at: Paramete
       });
     // (another control plane's stations keep none: Comma's, as before)
     if (inner.provider.kind !== "stillfail") return yield* cloud(c.params);
+    if (isRig(inner, ws, id)) return yield* cloud(c.params);
     const now = listed(inner, ws, id);
     if (now === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.stationMark.unknown")));
     if (!inner.stations.link(address) || !inner.stations.reachable(address)) return yield* Effect.fail(new CoreError("station_offline", t("core-misc.stationMark.offline", { name: now.name })));

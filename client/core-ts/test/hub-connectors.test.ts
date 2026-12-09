@@ -107,6 +107,43 @@ test("Station handoff preserves provider threads and routes before enabling and 
   ]);
 });
 
+test("Station handoff skips historical routes for retired non-source stations but aborts if source is absent", async () => {
+  const mixed = {
+    ...prepared,
+    threads: [
+      { channel: "C1", threadTs: "1.1", station: "retired-station" },
+      { channel: "C2", threadTs: "2.2", station: "source-station" },
+    ],
+  };
+  const routed: string[] = [];
+  const res = await Effect.runPromise(moveToHub((method, body) => Effect.suspend<unknown, CoreError, never>(() => {
+    if (method === "connect.list") return Effect.succeed({ connects: [] });
+    if (method === "connect.upsert") return Effect.succeed({ revision: 7 });
+    if (method === "connect.route") {
+      if (body?.read === true) return Effect.succeed({ found: false, station: null, revision: 0 });
+      if (body?.station === "retired-station") return Effect.fail(new HubConnectorRefused("invalid", "target station is not in this workspace"));
+      routed.push(String(body?.station));
+      return Effect.succeed({ revision: 1 });
+    }
+    return Effect.succeed({});
+  }), (_id, _phase) => Effect.succeed(mixed), "local", "source-station"));
+  assert.deepEqual(res, { id: "connect" });
+  assert.deepEqual(routed, ["source-station"]);
+
+  // If the active source station itself is unknown to Hub, migration still aborts.
+  const phases: string[] = [];
+  await assert.rejects(Effect.runPromise(moveToHub((method, body) => Effect.suspend<unknown, CoreError, never>(() => {
+    if (method === "connect.list") return Effect.succeed({ connects: [] });
+    if (method === "connect.upsert") return Effect.succeed({ revision: 7 });
+    if (method === "connect.route") {
+      if (body?.read === true) return Effect.succeed({ found: false, station: null, revision: 0 });
+      return Effect.fail(new HubConnectorRefused("invalid", "target station is not in this workspace"));
+    }
+    return Effect.succeed({});
+  }), (_id, phase) => Effect.sync(() => { phases.push(phase); return mixed; }), "local", "source-station")), /target station is not in this workspace/);
+  assert.deepEqual(phases, ["prepare", "abort"]);
+});
+
 test("a refused activation aborts on the Station, and a lost successful activation only finishes", async () => {
   for (const lost of [false, true]) {
     const phases: string[] = [];

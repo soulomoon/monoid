@@ -11,8 +11,8 @@
 //    pending (20s virtual clock = 0 reconnects / 0 repeated `/chats`) + auto resume on admission.
 // 5. Strict `GET /threads/<id>/entries` `{last, entries}` validator across BOTH foreground `fetch_thread_k`
 //    and idle `prefetch_idle_k`, including integer overflow (`2147483648`, `99999999999999999999`).
-// 6. Independent `chatJobs` confirmation + event-driven post-admission on-demand refresh + real `/jobs?chats=0`
-//    `session` projection & authoritative empty `[]` replacing stale cached `agents[].jobs`.
+// 6. Independent `chatJobs` confirmation + event-driven post-admission on-demand refresh; a chat's jobs its agents'
+//    details' (a `job`/`job-removed` event patching them, a list of open jobs not), never a row's inline `agents[].jobs`.
 // 7. Cross-account `admitted_cred_epoch` isolation (Account A epoch 3 -> switch to Account B),
 //    canonical `address != id` Cloud roster confirmation, and native `extra_subs_provider` `(station, session)` refresh.
 
@@ -25,6 +25,7 @@ import "mesh"
 import "protocol"
 import "shell"
 import "sql"
+import "store"
 import "wire"
 
 let DA_WS1 : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -183,7 +184,7 @@ fn da_seed_chat(
     base_codec::json_null(),
     base_codec::json_int(0),
     base_codec::json_int(0),
-    base_codec::json_str(raw_json),
+    base_codec::json_str(raw_json), base_codec::json_null(), base_codec::json_int(0),
   ])
 }
 
@@ -1017,7 +1018,7 @@ test "2B-2.6: Independent chatJobs confirmation, post-admission on-demand refres
       if path == "/chats?shared=1" {
         chats_reqs += 1
         // Deliberately include inline `jobs` in `/chats` to prove `/chats` NEVER confirms `chatJobs`!
-        let b = "{\"chats\":[{\"id\":\"c-admin-1\",\"session\":\"sess-admin-1\",\"station\":\"" + DA_ST1 + "\",\"thread\":7,\"title\":\"Member Chat\",\"lastActive\":1700000011000,\"agents\":[{\"id\":\"a1\",\"jobs\":[{\"id\":\"job-stale-cached\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"stale-admin-job\",\"command\":\"rm -rf\"}]}]}],\"entries\":[],\"jobs\":[{\"id\":\"job-inline\",\"session\":\"sess-admin-1\",\"state\":\"running\"}]}"
+        let b = "{\"chats\":[{\"id\":\"c-admin-1\",\"session\":\"sess-admin-1\",\"station\":\"" + DA_ST1 + "\",\"thread\":7,\"title\":\"Member Chat\",\"lastActive\":1700000011000,\"agents\":[{\"id\":\"a1\",\"key\":\"sess-admin-1\",\"jobs\":[{\"id\":\"job-stale-cached\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"stale-admin-job\",\"command\":\"rm -rf\"}]}]}],\"entries\":[],\"jobs\":[{\"id\":\"job-inline\",\"session\":\"sess-admin-1\",\"state\":\"running\"}]}"
         k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: b.to_bytes() }))
       } else if path.starts_with("/threads/7/entries") {
         let b = "{\"last\":1,\"entries\":[{\"thread\":7,\"n\":1,\"ts\":1700000011000,\"body\":\"member entry\"}]}"
@@ -1035,8 +1036,21 @@ test "2B-2.6: Independent chatJobs confirmation, post-admission on-demand refres
 
   // Downgrade admin -> member and admit link at epoch 2 BEFORE subscribing to `chatJobs`!
   let _ = core.commit_cloud_me(mt_make_me("sub-bob", "bob@still.fail", [(DA_WS1, "Core", "member")]), req_seq=3L)
+  let emitted : Array[String] = []
+  core.set_wire_sink(fn(j : String, _ : Option[Bytes]) -> Unit { emitted.push(j) })
+  let topic = "{\"topic\":\"chatJobs\",\"station\":\"" + DA_ST1 + "\",\"session\":\"sess-admin-1\"}"
+  let gated = core.handle_wire("{\"id\":28,\"subscribe\":" + topic + "}")
+  downgrade_admission_must(match gated { Some((wire, _)) => wire.contains("\"waiting\":true"); None => false },
+    "a protected wire subscription waits while authorization is unconfirmed")
+  mt_expect_err_code(mt_call(core, 29L, "chat.open", base_codec::json_obj([
+    ("station", base_codec::json_str(DA_ST1)), ("thread", base_codec::json_int(7)),
+  ])), "auth_confirm_pending", "the corresponding read RPC refuses while the station awaits admission")
+  let _ = core.handle_wire("{\"id\":28,\"unsubscribe\":true}")
   core.on_station_admitted_cred_epoch(DA_ST1, 2L)
   let _ = rt.run_ready()
+  // (held as admitted: the chat's jobs are its agents' details' (`views.ts` `chatJobs`): the session's held, the station's list of open
+  // jobs only what confirms the topic)
+  da_detail_jobs(core, "[{\"id\":\"job-real-sess\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"real-session-job\",\"command\":\"pytest\"}]")
 
   // Also explicitly fetch `/threads/7/entries` — `chats:<st>` & `chat:<st>/7` confirmed, `chatJobs:<st>/7` MUST remain unconfirmed!
   let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
@@ -1050,26 +1064,41 @@ test "2B-2.6: Independent chatJobs confirmation, post-admission on-demand refres
 
   // [Opus P0 + Codex P1-4] Subscribing to `chatJobs` AFTER post-downgrade admission (by `session`!)
   // returns Waiting initially AND immediately triggers event-driven deduped on-demand `GET /jobs?chats=0`!
-  let ev1 = mt_sub(core, 30L, "chatJobs", [("station", base_codec::json_str(DA_ST1)), ("session", base_codec::json_str("sess-admin-1"))])
-  downgrade_admission_must(mt_is_waiting(ev1), "chatJobs starts Waiting before jobs response")
+  let ev1 = core.handle_wire("{\"id\":30,\"subscribe\":" + topic + "}")
+  downgrade_admission_must(match ev1 { Some((wire, _)) => wire.contains("\"waiting\":true"); None => false },
+    "chatJobs starts Waiting before jobs response")
   let _ = rt.run_ready()
   downgrade_admission_must(jobs_reqs == 1, "on-demand GET /jobs?chats=0 fired automatically (no permanent Waiting!)")
+  let pushed = emitted.join("\n")
+  downgrade_admission_must(pushed.contains("\"id\":30") && pushed.contains("job-real-sess") && !pushed.contains("job-stale-cached"),
+    "the protected subscription receives fresh jobs as confirmation lands")
   downgrade_admission_must(core.can_read_station_key(DA_ST1, "chatJobs:" + DA_ST1 + "/7"), "chatJobs confirmed after independent jobs fetch")
 
-  // [Codex P1-5] Hard-assert projected job contents: matches real `/jobs?chats=0` by `session` AND excludes stale cached `agents[].jobs`!
+  // [Codex P1-5] Hard-assert projected job contents: the agent's detail's jobs, never the row's inline `agents[].jobs`!
   let v1 = mt_expect_val_json(mt_sub(core, 31L, "chatJobs", [("station", base_codec::json_str(DA_ST1)), ("session", base_codec::json_str("sess-admin-1"))]), "chatJobs value with real session job")
   let v1_s = base_codec::json_stringify(v1)
   downgrade_admission_must(v1_s.contains("job-real-sess") && v1_s.contains("real-session-job"), "chatJobs projects real session-matched job: " + v1_s)
-  downgrade_admission_must(!v1_s.contains("job-stale-cached"), "authoritative /jobs?chats=0 MUST NOT leak stale cached agents[].jobs: " + v1_s)
+  downgrade_admission_must(!v1_s.contains("job-stale-cached"), "a row's inline agents[].jobs never shows: " + v1_s)
 
-  // Now station returns authoritative EMPTY `[]` -> MUST replace all prior jobs and still NOT fall back to stale `agents[].jobs`!
+  // The station's open jobs read again as `[]`: a chat's jobs are its agents' details', which a list of open jobs leaves
+  // as they are (`station/sync.ts` patches a detail only on a `job` or `job-removed` event)
   jobs_body = "[]"
   let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
     core.sync.fetch_chat_jobs_k(7, effect::priority_shown(), fn(_ : effect::Exit[Int]) -> Unit { k(effect::Exit::Succeeded(())) })
   })
   let _ = rt.run_ready()
-  let v2 = mt_expect_val_json(mt_sub(core, 32L, "chatJobs", [("station", base_codec::json_str(DA_ST1)), ("thread", base_codec::json_int(7))]), "chatJobs value after authoritative empty []")
-  downgrade_admission_must(da_arr_len(v2, "jobs") == 0, "authoritative empty [] clears jobs completely without falling back to stale agents[].jobs: " + base_codec::json_stringify(v2))
+  let v2 = mt_expect_val_json(mt_sub(core, 32L, "chatJobs", [("station", base_codec::json_str(DA_ST1)), ("thread", base_codec::json_int(7))]), "chatJobs value after an empty list of open jobs")
+  let v2_s = base_codec::json_stringify(v2)
+  downgrade_admission_must(v2_s.contains("job-real-sess") && !v2_s.contains("job-stale-cached"), "an empty list of open jobs leaves the detail's: " + v2_s)
+  // and the job's `job-removed` takes it off its session's detail: none left, the row's inline jobs never in its place
+  match core.events.process_sse_chunk_with_cap([
+    wire::Event::{ id: Some("r-1"), name: "job-removed", data: "{\"id\":\"job-real-sess\",\"session\":\"sess-admin-1\"}" },
+  ], None) {
+    Ok(true) => ()
+    _ => panic("expected admitted SSE job-removed Ok(true)")
+  }
+  let v3 = mt_expect_val_json(mt_sub(core, 33L, "chatJobs", [("station", base_codec::json_str(DA_ST1)), ("thread", base_codec::json_int(7))]), "chatJobs value after job-removed")
+  downgrade_admission_must(da_arr_len(v3, "jobs") == 0, "job-removed clears the detail's job without falling back to the row's agents[].jobs: " + base_codec::json_stringify(v3))
   let _ = chats_reqs
 }
 
@@ -1309,6 +1338,7 @@ test "2B-2.10: Reverse-order /jobs-before-/chats confirmation wakes existing cha
   let _ = rt.run_ready()
   downgrade_admission_must(pending_chats.length() == 1 && pending_jobs.length() == 1, "both /chats and /jobs?chats=0 in-flight")
   downgrade_admission_must(req_entries_19 == 0, "sess-late-19 thread not yet known before /chats lands")
+  da_detail_jobs(core, "[{\"id\":\"job-rev-1\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"rev-job\",\"command\":\"echo hi\"}]")
 
   // 1. Complete /jobs?chats=0 FIRST (reverse order!): `chatJobs:<st>/7` confirms, `chats:<st>` still unconfirmed -> sub 51 stays Waiting!
   (pending_jobs[0])(effect::Exit::Succeeded(HttpReply::{
@@ -1328,7 +1358,7 @@ test "2B-2.10: Reverse-order /jobs-before-/chats confirmation wakes existing cha
   // 2. Now complete /chats SECOND (including row for `sess-late-19` -> thread 19!):
   //    - Existing `chatJobs` sub 51 MUST wake up immediately via wire_sink with `job-rev-1`!
   //    - Existing `(station, session="sess-late-19")` sub 52 MUST resolve thread=19, fetch `/threads/19/entries`, and confirm `chat:<st>/19`!
-  let chats_2_body = "[{\"id\":\"c-admin-1\",\"session\":\"sess-admin-1\",\"station\":\"" + DA_ST1 + "\",\"thread\":7,\"title\":\"Admin Chat\",\"lastActive\":1700000015000},{\"id\":\"c-late-19\",\"session\":\"sess-late-19\",\"station\":\"" + DA_ST1 + "\",\"thread\":19,\"title\":\"Late Session Chat\",\"lastActive\":1700000015000}]"
+  let chats_2_body = "[{\"id\":\"c-admin-1\",\"session\":\"sess-admin-1\",\"station\":\"" + DA_ST1 + "\",\"thread\":7,\"title\":\"Admin Chat\",\"lastActive\":1700000015000,\"agents\":[{\"key\":\"sess-admin-1\"}]},{\"id\":\"c-late-19\",\"session\":\"sess-late-19\",\"station\":\"" + DA_ST1 + "\",\"thread\":19,\"title\":\"Late Session Chat\",\"lastActive\":1700000015000}]"
   (pending_chats[0])(effect::Exit::Succeeded(HttpReply::{
     status: 200,
     headers: [],
@@ -1356,7 +1386,7 @@ test "2B-2.11: Live SSE job transitions update authoritative jobs snapshot (no f
       if path == "/jobs?chats=0" {
         k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: jobs_body.to_bytes() }))
       } else if path == "/chats?shared=1" {
-        let cb = "[{\"id\":\"c-admin-1\",\"session\":\"sess-admin-1\",\"station\":\"" + DA_ST1 + "\",\"thread\":7,\"title\":\"Job Chat\",\"lastActive\":1700000016000}]"
+        let cb = "[{\"id\":\"c-admin-1\",\"session\":\"sess-admin-1\",\"station\":\"" + DA_ST1 + "\",\"thread\":7,\"title\":\"Job Chat\",\"lastActive\":1700000016000,\"agents\":[{\"key\":\"sess-admin-1\"}]}]"
         k(effect::Exit::Succeeded(HttpReply::{
           status: 200,
           headers: [],
@@ -1374,6 +1404,7 @@ test "2B-2.11: Live SSE job transitions update authoritative jobs snapshot (no f
   let _ = core.commit_cloud_me(mt_make_me("sub-bob", "bob@still.fail", [(DA_WS1, "Core", "member")]), req_seq=3L)
   core.on_station_admitted_cred_epoch(DA_ST1, 2L)
   let _ = rt.run_ready()
+  da_detail_jobs(core, "[{\"id\":\"job-j1\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"job-one\",\"command\":\"sleep 9999\",\"startedAt\":1000}]")
 
   // 1. [Codex P2] Malformed non-empty /jobs payloads MUST be rejected with 0 confirmation and 0 baseline erasure!
   let bad_jobs : Array[String] = [
@@ -1409,7 +1440,7 @@ test "2B-2.11: Live SSE job transitions update authoritative jobs snapshot (no f
   let _ = rt.run_ready()
   let cj1 = base_codec::json_stringify(mt_expect_val_json(mt_sub(core, 60L, "chatJobs", [("station", base_codec::json_str(DA_ST1)), ("thread", base_codec::json_int(7))]), "chatJobs initial J1"))
   let lj1 = base_codec::json_stringify(mt_expect_val_json(mt_sub(core, 61L, "longJobs", [("scope", base_codec::json_str(DA_WS1))]), "longJobs initial J1"))
-  downgrade_admission_must(cj1.contains("job-j1") && lj1.contains("job-j1"), "both chatJobs & longJobs show initial J1")
+  downgrade_admission_must(cj1.contains("job-j1") && lj1.contains("job-j1"), "both chatJobs & longJobs show initial J1: " + cj1)
 
   // 3. Verify malformed payload AFTER baseline is loaded NEVER erases `job-j1`!
   jobs_body = "[{\"foo\":1}]"
@@ -1437,7 +1468,7 @@ test "2B-2.11: Live SSE job transitions update authoritative jobs snapshot (no f
 
   // 5. Admitted SSE `event: job-removed` removes `job-j2` cleanly!
   let sse_rem : Array[wire::Event] = [
-    wire::Event::{ id: Some("j-ev-3"), name: "job-removed", data: "{\"id\":\"job-j2\"}" },
+    wire::Event::{ id: Some("j-ev-3"), name: "job-removed", data: "{\"id\":\"job-j2\",\"session\":\"sess-admin-1\"}" },
   ]
   match core.events.process_sse_chunk_with_cap(sse_rem, None) {
     Ok(true) => ()
@@ -2426,7 +2457,7 @@ test "2B-2.15: Transactional jobs single-writer state machine (in-flight snapsho
       if path == "/jobs?chats=0" {
         pending_jobs_req.push(k)
       } else if path == "/chats?shared=1" {
-        let cb = "[{\"id\":\"c-admin-1\",\"session\":\"sess-admin-1\",\"station\":\"" + DA_ST1 + "\",\"thread\":7,\"title\":\"Job Chat\",\"lastActive\":1700000021000}]"
+        let cb = "[{\"id\":\"c-admin-1\",\"session\":\"sess-admin-1\",\"station\":\"" + DA_ST1 + "\",\"thread\":7,\"title\":\"Job Chat\",\"lastActive\":1700000021000,\"agents\":[{\"key\":\"sess-admin-1\"}]}]"
         k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: cb.to_bytes() }))
       } else {
         k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{}".to_bytes() }))
@@ -2439,7 +2470,8 @@ test "2B-2.15: Transactional jobs single-writer state machine (in-flight snapsho
   core.on_station_admitted_cred_epoch(DA_ST1, 2L)
   let _ = rt.run_ready()
 
-  // Seed initial baseline with open jobs A and B!
+  // Seed initial baseline with open jobs A and B (the station's open ones, and its agent's session's detail's)!
+  da_detail_jobs(core, "[{\"id\":\"job-A\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"job-a\",\"command\":\"a\",\"startedAt\":1000},{\"id\":\"job-B\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"job-b\",\"command\":\"b\",\"startedAt\":1000}]")
   let seed_jobs = match base_codec::json_parse("[{\"id\":\"job-A\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"job-a\",\"command\":\"a\",\"startedAt\":1000},{\"id\":\"job-B\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"job-b\",\"command\":\"b\",\"startedAt\":1000}]") {
     base_codec::JsonParseResult::Ok(j) => j
     base_codec::JsonParseResult::Err(e) => panic(e)
@@ -2461,7 +2493,7 @@ test "2B-2.15: Transactional jobs single-writer state machine (in-flight snapsho
   //    - job(job-B, exited)
   //    - brand-new job(job-C, running)
   let sse_mid : Array[wire::Event] = [
-    wire::Event::{ id: Some("m-1"), name: "job-removed", data: "{\"id\":\"job-A\"}" },
+    wire::Event::{ id: Some("m-1"), name: "job-removed", data: "{\"id\":\"job-A\",\"session\":\"sess-admin-1\"}" },
     wire::Event::{ id: Some("m-2"), name: "job", data: "{\"id\":\"job-B\",\"session\":\"sess-admin-1\",\"state\":\"exited\",\"name\":\"job-b\",\"command\":\"b\",\"startedAt\":1000}" },
     wire::Event::{ id: Some("m-3"), name: "job", data: "{\"id\":\"job-C\",\"session\":\"sess-admin-1\",\"state\":\"running\",\"name\":\"job-c\",\"command\":\"c\",\"startedAt\":1500}" },
   ]
@@ -2740,6 +2772,15 @@ test "2B-2.15: Transactional jobs single-writer state machine (in-flight snapsho
   (pending_jobs_req[0])(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "[]".to_bytes() }))
   let _ = rt.run_ready()
   downgrade_admission_must(s1_calls == 1 && s2_calls == 1, "late set_transport retired reply did NOT double-invoke waiters")
+}
+
+/// The chat's agent's session `sess-admin-1` held with its detail's `jobs` as `jobs` says (`[…]`): what a chat's jobs are
+/// (`views.ts` `chatJobs` of the `chat` topic's agents, each its detail's `jobs`).
+fn da_detail_jobs(core : ClientCore, jobs : String) -> Unit {
+  match base_codec::json_parse("{\"jobs\":" + jobs + "}") {
+    base_codec::JsonParseResult::Ok(j) => if !store::session_detail_put(core.db, DA_ST1, "sess-admin-1", j) { panic("detail not put") }
+    base_codec::JsonParseResult::Err(e) => panic(e)
+  }
 }
 
 /// A check kept in `--release` builds too.

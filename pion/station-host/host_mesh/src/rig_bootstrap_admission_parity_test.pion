@@ -1,0 +1,354 @@
+import "base_codec"
+import "form"
+import "station_cloud"
+import "station_mesh"
+import "station_rules_bridge"
+
+// Parity tests for `station/test/rig-bootstrap-admission.test.ts`:
+// 1. `bodies_chunks` chunks 4097 full-sized member bodies within the 1 MiB mesh wire envelope cap.
+// 2. Bootstrap waiting peer (`handle_peer_person_rpc_in_store(..., bootstrap=true)`) enforces `fork=false`
+//    and `reveal=false` (`lock.person.get`/`lock.bodies.get` -> NOT_GIVEN, `lock.person.kept` -> empty).
+// 3. 6-hop transitive admin delegation chain converges in a single `lock.person.offer` + `lock.bodies.offer`
+//    bootstrap pass via `bootstrap_stage` + `bootstrap_promote`.
+// 4. 2-chunk out-of-order `BodiesOffer` re-offers incomplete earlier chunk once a later chunk binds its author.
+
+fn rba_repeat(ch : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(ch) }
+  sb.to_string()
+}
+
+fn rba_person_head_hash(store : station_cloud::CloudStore, genesis : String) -> String {
+  for kv in store.person_chains {
+    if kv.0 == genesis && kv.1.length() > 0 {
+      return station_cloud::hash_of_entry(kv.1[kv.1.length() - 1])
+    }
+  }
+  ""
+}
+
+test "parity(rig-bootstrap-admission): bodies_chunks chunks 4097 full-sized bodies within 1 MiB wire envelope cap" {
+  let ws = "ws-chunk-4097"
+  let total = 4097
+  let bodies : Array[base_codec::Json] = []
+  let sig_hex = rba_repeat("a", 128)
+  let key_hex = "ed25519:" + rba_repeat("b", 64)
+  let prev_hex = rba_repeat("c", 64)
+  for i in 0..<total {
+    let sub = "user-" + i.to_string()
+    let b = base_codec::json_obj([
+      ("v", base_codec::json_int(1)),
+      ("ws", base_codec::json_str(ws)),
+      ("seq", base_codec::json_int(i + 1)),
+      ("prev", base_codec::json_str(prev_hex)),
+      ("at", base_codec::json_int(1700000200)),
+      ("kind", base_codec::json_str("member")),
+      ("body", base_codec::json_obj([
+        ("sub", base_codec::json_str(sub)),
+        ("email", base_codec::json_str(sub + "@example.com")),
+        ("role", base_codec::json_str("member")),
+        ("person", base_codec::json_str(prev_hex)),
+      ])),
+      ("sig", base_codec::json_obj([
+        ("key", base_codec::json_str(key_hex)),
+        ("alg", base_codec::json_str("Ed25519")),
+        ("sig", base_codec::json_str(sig_hex)),
+      ])),
+    ])
+    bodies.push(b)
+  }
+  let chunks = bodies_chunks(ws, bodies)
+  debug_assert(chunks.length() > 1, "4097 bodies must split into multiple chunks")
+  let mut delivered = 0
+  let mut max_env = 0
+  for c in chunks {
+    delivered = delivered + c.length()
+    let env = base_codec::json_obj([
+      ("workspace", base_codec::json_str(ws)),
+      ("request", base_codec::json_obj([
+        ("method", base_codec::json_str("lock.bodies.offer")),
+        ("bodies", base_codec::json_arr(c)),
+      ])),
+    ])
+    let n = base_codec::json_stringify(env).to_bytes().length()
+    if n > max_env { max_env = n }
+  }
+  debug_assert(delivered == total, "all 4097 bodies preserved: " + delivered.to_string())
+  debug_assert(max_env < MAX_HEAD, "every wire envelope must stay strictly under 1 MiB, got " + max_env.to_string())
+}
+
+test "parity(rig-bootstrap-admission): bootstrap waiting peer enforces fork=false, reveal=false, and 6-hop transitive delegation convergence" {
+  let w = rm_setup("boot-6hop")
+  let now_d = RM_SECS.to_double()
+  let a_root = station_cloud::hash_of_entry(w.a_gen)
+
+  // 1. reveal=false: waiting rig refuses lock.person.get and lock.bodies.get with NOT_GIVEN, and returns empty logs on lock.person.kept.
+  let get_p = base_codec::json_obj([("method", base_codec::json_str("lock.person.get")), ("genesis", base_codec::json_str(a_root))])
+  match handle_peer_person_rpc_in_store(w.rig_store, w.ws, w.st0, get_p, RM_SECS, bootstrap=true) {
+    Some(Err(e)) => debug_assert(e == station_mesh::NOT_GIVEN, "bootstrap lock.person.get -> NOT_GIVEN: " + e)
+    _ => panic("expected Err(NOT_GIVEN) for bootstrap lock.person.get")
+  }
+  let get_b = base_codec::json_obj([("method", base_codec::json_str("lock.bodies.get")), ("hashes", base_codec::json_arr([]))])
+  match handle_peer_person_rpc_in_store(w.rig_store, w.ws, w.st0, get_b, RM_SECS, bootstrap=true) {
+    Some(Err(e)) => debug_assert(e == station_mesh::NOT_GIVEN, "bootstrap lock.bodies.get -> NOT_GIVEN: " + e)
+    _ => panic("expected Err(NOT_GIVEN) for bootstrap lock.bodies.get")
+  }
+  let kept_p = base_codec::json_obj([("method", base_codec::json_str("lock.person.kept"))])
+  match handle_peer_person_rpc_in_store(w.rig_store, w.ws, w.st0, kept_p, RM_SECS, bootstrap=true) {
+    Some(Ok((ans, _))) => debug_assert(base_codec::json_stringify(ans).contains("\"logs\":{}"), "bootstrap lock.person.kept reveals nothing")
+    _ => panic("expected Ok for bootstrap lock.person.kept")
+  }
+
+  // 2. Build a 6-hop transitive admin delegation chain (alice -> hop-1 -> ... -> hop-6 -> station st6).
+  let hop_seeds : Array[Bytes] = []
+  let hop_gens : Array[form::Json] = []
+  let hop_roots : Array[String] = []
+  let hop_say_entries : Array[form::Json] = []
+  let all_bodies : Array[base_codec::Json] = []
+  for b in w.s0_store.bodies(ws=None).all_entries() { all_bodies.push(station_rules_bridge::form_to_base(b.1)) }
+
+  for i in 0..<6 {
+    let seed = lp_seed(200 + i)
+    let sub = "hop-" + (i + 1).to_string()
+    let gen = lp_person_genesis(sub, seed, sub + "-dev")
+    hop_seeds.push(seed)
+    hop_gens.push(gen)
+    hop_roots.push(station_cloud::hash_of_entry(gen))
+  }
+  let st6_id = lp_pub_hex(lp_seed(215))
+
+  // Alice says hop-1 is admin; hop-1 says hop-2 is admin; ...; hop-5 says hop-6 is admin; hop-6 adds station st6.
+  let a_last_base = station_rules_bridge::form_to_base(w.a_last)
+  let a_prev_body_h : Option[String] = match base_codec::json_get(a_last_base, "body") {
+    Some(b) => match base_codec::json_get(b, "h") { Some(Str(h)) => Some(h); _ => None }
+    None => None
+  }
+  let (a_say_h1, body_h1) = lp_person_say(
+    "alice", w.alice_s, w.a_gen, w.a_last, w.a_next_seq, w.ws, "member",
+    [("sub", form::Json::Str("hop-1")), ("email", form::Json::Str("hop1@example.com")), ("role", form::Json::Str("admin")), ("lock", form::Json::Str(hop_roots[0]))],
+    a_prev_body_h, "11111111111111111111111111111111",
+  )
+  all_bodies.push(station_rules_bridge::form_to_base(body_h1))
+  let hop_salts = [
+    "22222222222222222222222222222222",
+    "33333333333333333333333333333333",
+    "44444444444444444444444444444444",
+    "55555555555555555555555555555555",
+    "66666666666666666666666666666666",
+  ]
+  for i in 0..<5 {
+    let sub_from = "hop-" + (i + 1).to_string()
+    let sub_to = "hop-" + (i + 2).to_string()
+    let (se, bd) = lp_person_say(
+      sub_from, hop_seeds[i], hop_gens[i], hop_gens[i], 1L, w.ws, "member",
+      [("sub", form::Json::Str(sub_to)), ("email", form::Json::Str(sub_to + "@example.com")), ("role", form::Json::Str("admin")), ("lock", form::Json::Str(hop_roots[i + 1]))],
+      None, hop_salts[i],
+    )
+    hop_say_entries.push(se)
+    all_bodies.push(station_rules_bridge::form_to_base(bd))
+  }
+  let (h6_say_st, body_st6) = lp_person_say(
+    "hop-6", hop_seeds[5], hop_gens[5], hop_gens[5], 1L, w.ws, "station",
+    [("key", form::Json::Str(st6_id))],
+    None, "77777777777777777777777777777777",
+  )
+  hop_say_entries.push(h6_say_st)
+  all_bodies.push(station_rules_bridge::form_to_base(body_st6))
+
+  // Offer all 6 unbound hop logs FIRST while rig is waiting: must be staged in `bootstrap_staged_logs`, NOT committed yet.
+  for i in 0..<6 {
+    let raw_g = station_rules_bridge::form_to_base(hop_gens[i])
+    let raw_s = station_rules_bridge::form_to_base(hop_say_entries[i])
+    let offer = base_codec::json_obj([
+      ("method", base_codec::json_str("lock.person.offer")),
+      ("genesis", base_codec::json_str(hop_roots[i])),
+      ("entries", base_codec::json_arr([raw_g, raw_s])),
+    ])
+    match handle_peer_person_rpc_in_store(w.rig_store, w.ws, w.st0, offer, RM_SECS, bootstrap=true) {
+      Some(Ok((ans, changed))) => {
+        debug_assert(!changed, "unbound hop log must be staged, not committed")
+        debug_assert(base_codec::json_stringify(ans).contains("\"taken\":0"), "staged offer returns taken:0")
+      }
+      _ => panic("expected Ok staging hop " + i.to_string())
+    }
+  }
+  debug_assert(w.rig_store.bootstrap_staged_logs.get(w.ws).is_some(), "hop logs staged in bootstrap_staged_logs")
+
+  // Offer all logs from s0_store (including alice's root log extended with a_say_h1).
+  for v in persons_heard_in(w.s0_store, w.ws, now_d) {
+    let entries_base : Array[base_codec::Json] = []
+    for it in v.all_entries { entries_base.push(it.raw) }
+    if v.genesis == a_root {
+      entries_base.push(station_rules_bridge::form_to_base(a_say_h1))
+    }
+    let p_offer = base_codec::json_obj([
+      ("method", base_codec::json_str("lock.person.offer")),
+      ("genesis", base_codec::json_str(v.genesis)),
+      ("entries", base_codec::json_arr(entries_base)),
+    ])
+    match handle_peer_person_rpc_in_store(w.rig_store, w.ws, w.st0, p_offer, RM_SECS, bootstrap=true) {
+      Some(Ok((_, changed))) => { if v.genesis == a_root { debug_assert(changed, "alice root log accepted during bootstrap") } }
+      _ => panic("expected Ok for s0 log " + v.genesis)
+    }
+  }
+
+  // fork=false check: offering a conflicting fork entry on alice's already-kept log during bootstrap MUST NOT fork-switch!
+  let fork_seed = lp_seed(219)
+  let fork_dev = lrgw_person_add_device("alice", w.alice_s, w.a_gen, w.a_gen, 1L, fork_seed, "fork-dev")
+  let head_before = rba_person_head_hash(w.rig_store, a_root)
+  let fork_offer = base_codec::json_obj([
+    ("method", base_codec::json_str("lock.person.offer")),
+    ("genesis", base_codec::json_str(a_root)),
+    ("entries", base_codec::json_arr([station_rules_bridge::form_to_base(fork_dev)])),
+  ])
+  let _ = handle_peer_person_rpc_in_store(w.rig_store, w.ws, w.st0, fork_offer, RM_SECS, bootstrap=true)
+  debug_assert(rba_person_head_hash(w.rig_store, a_root) == head_before, "bootstrap peer (fork=false) must never fork-switch alice's log")
+
+  // Single `lock.bodies.offer` pass promotes all 6 hops via `bootstrap_promote` and converges!
+  let b_offer = base_codec::json_obj([
+    ("method", base_codec::json_str("lock.bodies.offer")),
+    ("bodies", base_codec::json_arr(all_bodies)),
+  ])
+  match handle_peer_person_rpc_in_store(w.rig_store, w.ws, w.st0, b_offer, RM_SECS, bootstrap=true) {
+    Some(Ok((_, changed))) => debug_assert(changed, "6-hop bodies offer took bodies")
+    Some(Err(e)) => panic("6-hop bodies offer failed: " + e)
+    None => panic("unexpected None")
+  }
+  let eff = match w.rig_store.locked(now_d, ws=None) { Some(e) => e; None => panic("expected locked state") }
+  let st = match eff.state { Some(s) => s; None => panic("expected LockState") }
+  let h6_admin = match st.members.get("hop-6") { Some(m) => m.role == "admin"; None => false }
+  debug_assert(h6_admin, "6th hop member promoted to admin; waiting=" + eff.waiting.to_string() + " members=" + st.members.keys().join(","))
+  debug_assert(st.stations.contains(st6_id), "6-hop delegated station st6 admitted in LockState.stations")
+  debug_assert(!w.rig_store.syncing_moved(now_d, ws=None), "moved rig finished syncing in single pass; waiting=" + eff.waiting.to_string() + " persons=" + w.rig_store.person_chains.length().to_string())
+  debug_assert(w.rig_store.bootstrap_staged_logs.get(w.ws).is_none(), "bootstrap_staged_logs cleared after convergence")
+
+  rm_cleanup_dir(w.s0_dir)
+}
+
+test "parity(rig-bootstrap-admission): 2-chunk out-of-order BodiesOffer re-offers incomplete earlier chunk after later chunk binds author" {
+  let w = rm_setup("2chunk-ooo")
+  rm_vouch_rig(w)
+  w.s0_plane.net.endpoint = 1L
+  let key = w.ws + "|" + w.rig_id
+  let chunk1 = base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("child-body"))])])
+  let chunk2 = base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("bind-body"))])])
+  w.s0_plane.lock_sync.persons.jobs.set(
+    key,
+    PersonJob::{
+      ws: w.ws,
+      peer: w.rig_id,
+      word: "w1",
+      steps: [PersonStep::BodiesOffer(1, chunk2)],
+      progress: 0,
+      passes_left: 2,
+      single: false,
+      incomplete: [],
+    },
+  )
+  // Chunk 1 answered taken: 0 (author not bound yet) -> recorded in `incomplete`, proceeds to chunk 2.
+  w.s0_plane.persons_answered(
+    key,
+    PersonStep::BodiesOffer(1, chunk1),
+    Ok(PeerAnswer::of(base_codec::json_obj([("taken", base_codec::json_int(0))]), None)),
+    RM_SECS * 1000L,
+    RM_SECS,
+  )
+  let job_mid = match w.s0_plane.lock_sync.persons.jobs.get(key) { Some(j) => j; None => panic("job still active") }
+  debug_assert(job_mid.incomplete.length() == 1, "incomplete chunk 1 saved for re-offer")
+
+  // Chunk 2 answered taken: 1 (binds author!) -> `persons_answered` re-offers chunk 1 at front of `steps`!
+  w.s0_plane.persons_answered(
+    key,
+    PersonStep::BodiesOffer(1, chunk2),
+    Ok(PeerAnswer::of(base_codec::json_obj([("taken", base_codec::json_int(1))]), None)),
+    RM_SECS * 1000L,
+    RM_SECS,
+  )
+  let job_after = match w.s0_plane.lock_sync.persons.jobs.get(key) { Some(j) => j; None => panic("job still active for re-offer") }
+  debug_assert(job_after.incomplete.length() == 0, "incomplete list drained into re-offer")
+  debug_assert(job_after.passes_left == 1, "passes_left decremented from 2 to 1")
+  debug_assert(w.s0_plane.lock_sync.persons.pending.length() > 0 || job_after.steps.length() > 0 || w.s0_plane.lock_sync.persons.retries.contains(key), "chunk 1 re-offered on second pass")
+
+  rm_cleanup_dir(w.s0_dir)
+}
+
+test "parity(rig-bootstrap-admission): drop_rig_add_if_matches_in_store flips vouched=false only when pin-less and build_rig_add_recovery_payload_in_store selects matching personal log" {
+  let w = rm_setup("drop-rec")
+  let add_body = form::Json::Obj([
+    ("v", form::Json::Num(1.0)),
+    ("sub", form::Json::Str("alice")),
+    ("ws", form::Json::Str(w.ws)),
+    ("rig", form::Json::Str(w.rig_id)),
+    ("at", form::Json::Num(RM_SECS.to_double())),
+    ("lock", form::Json::Str(w.first_hash)),
+  ])
+  let ws_signed = rvp_sign_add(add_body, w.alice_s)
+  let ws_signed_str = form::json_stringify(ws_signed)
+
+  // 1. Legacy pin-less `rig_adds` row: rig starts admitted (vouched=true).
+  debug_assert(take_rig_add_in_store(w.s0_store, w.ws, w.rig_id, "alice", ws_signed_str, None, RM_SECS).is_ok(), "take pin-less rig add")
+  let (adm0, wait0) = rigs_info_of(w.s0_store, w.ws, RM_SECS)
+  debug_assert(adm0.length() == 1 && wait0.length() == 0, "rig starts vouched=true")
+
+  // 2. Mismatched signed_json MUST NOT drop the row.
+  let wrong_signed = rvp_sign_add(add_body, lp_seed(99))
+  debug_assert(
+    match drop_rig_add_if_matches_in_store(w.s0_store, w.ws, w.rig_id, form::json_stringify(wrong_signed), RM_SECS) { Ok(b) => !b; Err(e) => panic(e) },
+    "mismatched signed must not drop",
+  )
+
+  // 3. Matching pin-less `signed_json` drops via RigAdds::drop_if_matches + Store::delete_rig_add_if_no_pin -> vouched flips false!
+  debug_assert(
+    match drop_rig_add_if_matches_in_store(w.s0_store, w.ws, w.rig_id, ws_signed_str, RM_SECS) { Ok(b) => b; Err(e) => panic(e) },
+    "matching pin-less rig add must drop",
+  )
+  let (adm1, wait1) = rigs_info_of(w.s0_store, w.ws, RM_SECS)
+  debug_assert(adm1.length() == 0 && wait1.length() == 1, "vouched flipped to false (rig moved to rigsWaiting)")
+
+  // 4. Add second personal log `alice_rig_log` (different from workspace-bound `w.a_gen`) and re-vouch with `pin`!
+  let alice_rig_s = lp_seed(88)
+  let alice_rig_gen = lp_person_genesis("alice", alice_rig_s, "alice-rig-dev")
+  let alice_rig_hash = station_cloud::hash_of_entry(alice_rig_gen)
+  w.s0_store.person_chains.push((alice_rig_hash, [alice_rig_gen]))
+  let pin_signed = rvp_sign_add(add_body, alice_rig_s)
+  let pin_signed_str = form::json_stringify(pin_signed)
+  debug_assert(take_rig_add_in_store(w.s0_store, w.ws, w.rig_id, "alice", ws_signed_str, Some(pin_signed_str), RM_SECS).is_ok(), "re-vouch with pin")
+
+  // 5. Guard 1 (Astra #4): stale pin-less refusal MUST NOT drop row once `pin` is present!
+  debug_assert(
+    match drop_rig_add_if_matches_in_store(w.s0_store, w.ws, w.rig_id, ws_signed_str, RM_SECS) { Ok(b) => !b; Err(e) => panic(e) },
+    "row with pin MUST NOT be dropped by pin-less refusal",
+  )
+  let (adm2, wait2) = rigs_info_of(w.s0_store, w.ws, RM_SECS)
+  debug_assert(adm2.length() == 1 && wait2.length() == 0, "vouched stays true when pin present")
+
+  // 6. `build_rig_add_recovery_payload_in_store` selects `alice_rig_log` (matching `pin.sig.key`), NOT `w.a_gen`,
+  //    and includes `signed`, `pin`, and `chain`!
+  let payload_raw = match build_rig_add_recovery_payload_in_store(w.s0_store, w.ws, w.rig_id, "alice", RM_SECS) {
+    Ok(Some(s)) => s
+    Ok(None) => panic("expected recovery payload")
+    Err(e) => panic(e)
+  }
+  let payload = match form::parse_json(payload_raw) { Ok(v) => v; Err(e) => panic(e) }
+  let has_pin = match payload {
+    form::Json::Obj(fs) => {
+      let mut hp = false
+      let mut chain_gen = ""
+      for kv in fs {
+        if kv.0 == "pin" { hp = true }
+        if kv.0 == "chain" {
+          match kv.1 {
+            form::Json::Arr(xs) if xs.length() > 0 => { chain_gen = station_cloud::hash_of_entry(xs[0]) }
+            _ => ()
+          }
+        }
+      }
+      debug_assert(chain_gen == alice_rig_hash, "recovery chain must select alice_rig_log genesis, got: " + chain_gen)
+      hp
+    }
+    _ => false
+  }
+  debug_assert(has_pin, "recovery payload must include stored pin")
+
+  rm_cleanup_dir(w.s0_dir)
+}

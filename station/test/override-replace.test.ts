@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -277,6 +277,16 @@ test("stillfail replace CLI: overlay, consecutive baseline preservation, handoff
   const app = join(data, "app");
   const root = join(import.meta.dirname, "..", "..");
   const binSrc = join(root, "bin", "stillfail");
+  const cliSrc = (() => {
+    const fromEnv = process.env.STILLFAIL_CLI?.trim() ?? "";
+    if (fromEnv && existsSync(fromEnv)) return fromEnv;
+    const resolved = execFileSync(process.execPath, [join(root, "scripts", "native.ts"), "file", "cli"], {
+      cwd: root,
+      encoding: "utf8",
+    }).trim().split(/\r?\n/).at(-1)?.trim() ?? "";
+    assert.ok(resolved && existsSync(resolved), "STILLFAIL_CLI names the station's stillfail-cli (node scripts/native.ts run cli -- …)");
+    return resolved;
+  })();
   const mainEntry = join(root, "station", "src", "main.ts");
   try {
     mkdirSync(join(app, "bin"), { recursive: true });
@@ -284,6 +294,8 @@ test("stillfail replace CLI: overlay, consecutive baseline preservation, handoff
     mkdirSync(join(data, "run"), { recursive: true });
     writeFileSync(join(app, "bin", "stillfail"), readFileSync(binSrc));
     chmodSync(join(app, "bin", "stillfail"), 0o755);
+    copyFileSync(cliSrc, join(app, "station", "stillfail-cli"));
+    chmodSync(join(app, "station", "stillfail-cli"), 0o755);
     writeFileSync(join(app, "BUILD"), "11120\n");
     writeFileSync(join(app, "VERSION"), "origcommit123456\n");
     writeFileSync(join(app, "CHANNEL"), "beta\n");
@@ -297,6 +309,7 @@ test("stillfail replace CLI: overlay, consecutive baseline preservation, handoff
 
     const env = {
       ...process.env,
+      STILLFAIL_CLI: "",
       STILLFAIL_DATA: data,
       STILLFAIL_STATION_BIN: fakeBin,
     };
@@ -329,6 +342,8 @@ test("stillfail replace CLI: overlay, consecutive baseline preservation, handoff
     mkdirSync(join(bundle2, "station"), { recursive: true });
     writeFileSync(join(bundle2, "bin", "stillfail"), readFileSync(binSrc));
     chmodSync(join(bundle2, "bin", "stillfail"), 0o755);
+    copyFileSync(cliSrc, join(bundle2, "station", "stillfail-cli"));
+    chmodSync(join(bundle2, "station", "stillfail-cli"), 0o755);
     writeFileSync(join(bundle2, "BUILD"), "11121\n");
     writeFileSync(join(bundle2, "station", "main.js"), "// bundle2\n");
     execFileSync("sh", [join(app, "bin", "stillfail"), "replace", bundle2, "--note", "bundle 2"], { env });

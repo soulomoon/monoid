@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { Effect } from "effect";
 import { iso } from "../read/transcript.ts";
 import { wall } from "./fibers.ts";
+import { writeStderr } from "./log.ts";
 
 /// The project key and build, written next to the admin page by its build (web/vite.config.ts).
 export type ProjectKey = { host: string; key: string; release: string };
@@ -116,7 +117,7 @@ export class ErrorReports {
         if (!response.ok) throw new Error(`answered ${response.status}`);
       } catch (error) {
         // Not through log.error: that would report itself.
-        process.stderr.write(`${new Date(wall.now()).toISOString()}  WARN telemetry: error reports not sent error=${(error as Error).message}\n`);
+        writeStderr(`${new Date(wall.now()).toISOString()}  WARN telemetry: error reports not sent error=${(error as Error).message}\n`);
       }
     }
   }

@@ -1,0 +1,343 @@
+import "base_codec"
+import "station_sys"
+
+// 1:1 parity tests for `station/test/adb-servers-reap.test.ts` (all 5 cases)
+// plus P1-3/P1-4/P1-5 regression tests (register_running->reap, error propagation, missing start-time safety).
+
+fn gs_make_tmpdir(tag : String) -> String {
+  let nonce = station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  let dir = station_sys::tmpdir() + "/sf-adb-reap-" + tag + "-" + hd_self_pid().to_string() + "-" + nonce
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmpdir: " + dir)
+  dir
+}
+
+fn gs_cleanup_dir(dir : String, files : Array[String]) -> Unit {
+  for f in files {
+    let _ = station_sys::unlink(f)
+  }
+  let _ = station_sys::rmdir(dir)
+}
+
+fn gs_fake_adb(dir : String) -> String {
+  let adb = dir + "/adb"
+  let script = "#!/bin/sh\nexec node -e 'require(\"node:net\").createServer((c) => c.destroy()).listen(Number(process.argv[1]), \"127.0.0.1\");' \"$2\"\n"
+  debug_assert(station_sys::write_file_mode(adb, script.to_bytes(), 493), "write fake adb")
+  debug_assert(station_sys::chmod(adb, 493), "chmod fake adb")
+  adb
+}
+
+fn gs_read_record_len(record : String) -> Int {
+  let raw = match station_sys::read_file_strict(record) {
+    Ok(b) => b.to_string()
+    Err(_) => panic("read record failed: " + record)
+  }
+  match base_codec::json_parse(raw) {
+    Ok(Arr(items)) => items.length()
+    _ => panic("expected JSON array in record: " + raw)
+  }
+}
+
+fn gs_wait_dead(pid : Int, max_ms : Int) -> Bool {
+  let mut waited = 0
+  while waited < max_ms {
+    if !pid_is_alive(pid) { return true }
+    hd_sleep_ms(10)
+    waited = waited + 10
+  }
+  !pid_is_alive(pid)
+}
+
+test "parity(adb-servers-reap): left-behind adb servers are reaped by start time; mismatched or missing start-time is left alone and retained" {
+  if station_sys::os_name() == "windows" { return }
+  let dir = gs_make_tmpdir("reap")
+  let record = dir + "/adb-servers.json"
+  let keep_sock_dir = station_sys::tmpdir() + "/sf-adb-keep-" + hd_self_pid().to_string() + "-" + station_sys::random_hex(4).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(keep_sock_dir), "mkdir keep_sock_dir")
+  let keep_sock = keep_sock_dir + "/s"
+  debug_assert(station_sys::write_file_mode(keep_sock, "x".to_bytes(), 384), "write keep_sock")
+
+  let sleep_opts = station_sys::SpawnOptions::{
+    program: "sleep",
+    args: ["60"],
+    env: None,
+    cwd: "",
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: false,
+    pipe_stderr: false,
+  }
+  let left = match station_sys::proc_spawn(910001L, sleep_opts) {
+    Ok(c) => c
+    Err(e) => panic("spawn left: " + e)
+  }
+  let other = match station_sys::proc_spawn(910002L, sleep_opts) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = left.kill(9, false)
+      let _ = left.close()
+      panic("spawn other: " + e)
+    }
+  }
+  let no_start = match station_sys::proc_spawn(910003L, sleep_opts) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = left.kill(9, false)
+      let _ = left.close()
+      let _ = other.kill(9, false)
+      let _ = other.close()
+      panic("spawn no_start: " + e)
+    }
+  }
+  hd_sleep_ms(150)
+
+  let left_started = match station_sys::proc_start_time_ms(left.pid) {
+    Some(ms) => ms
+    None => panic("expected left start time")
+  }
+  let other_started = match station_sys::proc_start_time_ms(other.pid) {
+    Some(ms) => ms
+    None => panic("expected other start time")
+  }
+  let rec_json = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_obj([
+      ("pid", base_codec::json_int(left.pid)),
+      ("port", base_codec::json_int(1)),
+      ("started", base_codec::json_int64(left_started)),
+    ]),
+    base_codec::json_obj([
+      ("pid", base_codec::json_int(other.pid)),
+      ("port", base_codec::json_int(2)),
+      ("started", base_codec::json_int64(other_started - 3600000L)),
+      ("dir", base_codec::json_str(keep_sock_dir)),
+    ]),
+    base_codec::json_obj([
+      ("pid", base_codec::json_int(no_start.pid)),
+      ("port", base_codec::json_int(3)),
+      ("started", base_codec::json_null()),
+      ("dir", base_codec::json_str(keep_sock_dir)),
+    ]),
+  ]))
+  debug_assert(station_sys::write_file_mode(record, rec_json.to_bytes(), 384), "write record")
+
+  let servers = GrantServers::new(fn() -> Result[Option[String], String] { Ok(None) }, Some(record))
+  let stopped = match servers.reap() {
+    Ok(n) => n
+    Err(e) => panic("reap failed: " + e)
+  }
+  debug_assert(stopped == 1, "expected 1 reaped, got " + stopped.to_string())
+
+  debug_assert(gs_wait_dead(left.pid, 2000), "left process stopped by SIGTERM")
+  debug_assert(pid_is_alive(other.pid), "other process with mismatched start time runs on")
+  debug_assert(pid_is_alive(no_start.pid), "process with missing start time is NEVER killed")
+  debug_assert(station_sys::read_file_strict(keep_sock).is_ok(), "unverified socket dir is NEVER deleted")
+  debug_assert(gs_read_record_len(record) == 2, "unverified entries retained in record")
+
+  // P1-4: An entry with a valid start-time but unowned/foreign `dir` MUST NOT be killed or deleted!
+  let foreign_rec = dir + "/adb-servers-foreign.json"
+  let foreign_json = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_obj([
+      ("pid", base_codec::json_int(other.pid)),
+      ("port", base_codec::json_int(4)),
+      ("started", base_codec::json_int64(other_started)),
+      ("dir", base_codec::json_str(dir + "/../unowned-dir")),
+    ]),
+  ]))
+  debug_assert(station_sys::write_file_mode(foreign_rec, foreign_json.to_bytes(), 384), "write foreign_rec")
+  let gs_foreign = GrantServers::new(fn() -> Result[Option[String], String] { Ok(None) }, Some(foreign_rec))
+  debug_assert(gs_foreign.reap() == Ok(0), "unowned dir refuses kill before SIGTERM")
+  debug_assert(pid_is_alive(other.pid), "process with unowned dir is NOT killed")
+  debug_assert(gs_read_record_len(foreign_rec) == 1, "unowned dir record retained")
+
+  // P1-3: Corrupt JSON and blank file both return Err on reap(), latch fail-closed so subsequent
+  // `register_running` NEVER overwrites the existing file on disk!
+  let corrupt_rec = dir + "/adb-servers-corrupt.json"
+  debug_assert(station_sys::write_file_mode(corrupt_rec, "{not-valid-json".to_bytes(), 384), "write corrupt")
+  let gs_corrupt = GrantServers::new(fn() -> Result[Option[String], String] { Ok(None) }, Some(corrupt_rec))
+  debug_assert(gs_corrupt.reap().is_err(), "corrupt record returns Err")
+  debug_assert(gs_corrupt.register_running("g-blocked", other.pid, 41235, None).is_err(), "register_running fails closed after corrupt reap")
+  match station_sys::read_file_strict(corrupt_rec) {
+    Ok(bs) => debug_assert(bs.to_string() == "{not-valid-json", "corrupt record preserved untouched after register_running")
+    Err(_) => panic("corrupt record must still exist")
+  }
+  let blank_rec = dir + "/adb-servers-blank.json"
+  debug_assert(station_sys::write_file_mode(blank_rec, "   \n".to_bytes(), 384), "write blank")
+  let gs_blank = GrantServers::new(fn() -> Result[Option[String], String] { Ok(None) }, Some(blank_rec))
+  debug_assert(gs_blank.reap().is_err(), "blank record treated as corrupt, returns Err")
+  debug_assert(gs_blank.register_running("g-blank-blocked", other.pid, 41236, None).is_err(), "register_running fails closed after blank reap")
+  match station_sys::read_file_strict(blank_rec) {
+    Ok(bs) => debug_assert(bs.to_string() == "   \n", "blank record preserved untouched")
+    Err(_) => panic("blank record must still exist")
+  }
+
+  // Also test real register_running -> simulated crash -> next GrantServers::reap() cleans up child + owned dir.
+  let owned_dir = station_sys::tmpdir() + "/sf-adb-g-" + hd_self_pid().to_string() + "-" + station_sys::random_hex(4).unwrap_or("2")
+  debug_assert(station_sys::mkdir_p(owned_dir), "mkdir owned_dir")
+  let owned_sock = owned_dir + "/s"
+  debug_assert(station_sys::write_file_mode(owned_sock, "s".to_bytes(), 384), "write owned_sock")
+  let reg_child = match station_sys::proc_spawn(910004L, sleep_opts) {
+    Ok(c) => c
+    Err(e) => panic("spawn reg_child: " + e)
+  }
+  hd_sleep_ms(50)
+  let rec2 = dir + "/adb-servers-reg.json"
+  let gs_before = GrantServers::new(fn() -> Result[Option[String], String] { Ok(None) }, Some(rec2))
+  debug_assert(gs_before.register_running("g-real", reg_child.pid, 41234, Some(owned_dir)).is_ok(), "register_running")
+  debug_assert(gs_read_record_len(rec2) == 1, "registered server persisted")
+  let gs_after = GrantServers::new(fn() -> Result[Option[String], String] { Ok(None) }, Some(rec2))
+  debug_assert(gs_after.reap() == Ok(1), "next process reaps registered grant server")
+  debug_assert(gs_wait_dead(reg_child.pid, 2000), "registered grant server killed on restart reap")
+  debug_assert(station_sys::read_file_strict(owned_sock).is_err(), "owned socket cleaned after verified kill")
+
+  let _ = left.kill(9, false)
+  let _ = left.close()
+  let _ = other.kill(9, false)
+  let _ = other.close()
+  let _ = no_start.kill(9, false)
+  let _ = no_start.close()
+  let _ = reg_child.kill(9, false)
+  let _ = reg_child.close()
+  let _ = station_sys::unlink(keep_sock)
+  let _ = station_sys::rmdir(keep_sock_dir)
+  gs_cleanup_dir(dir, [record, rec2, foreign_rec, corrupt_rec, blank_rec])
+}
+
+test "parity(adb-servers-reap): servers stopped together write record atomically via unique temp files" {
+  if station_sys::os_name() == "windows" { return }
+  let dir = gs_make_tmpdir("concurrent")
+  let record = dir + "/adb-servers.json"
+  let adb = gs_fake_adb(dir)
+
+  let seen_tmps : Array[String] = []
+  let servers = GrantServers::with_rename(
+    fn() -> Result[Option[String], String] { Ok(Some(adb)) },
+    Some(record),
+    fn(from : String, to : String) -> Int {
+      seen_tmps.push(from)
+      if station_sys::rename(from, to) { 1 } else { -1 }
+    },
+  )
+  let sa = match servers.ensure("a") { Ok(Some(v)) => v; _ => panic("server a failed") }
+  let sb = match servers.ensure("b") { Ok(Some(v)) => v; _ => panic("server b failed") }
+  debug_assert(servers.written().is_ok(), "written after start")
+  debug_assert(gs_read_record_len(record) == 2, "record has 2 servers after start")
+
+  servers.close()
+  debug_assert(gs_wait_dead(sa.pid, 2000) && gs_wait_dead(sb.pid, 2000), "both servers stopped")
+  debug_assert(servers.written().is_ok(), "written after close")
+  debug_assert(gs_read_record_len(record) == 0, "record has 0 servers after close")
+  debug_assert(seen_tmps.length() >= 4, "at least 4 atomic writes")
+  let mut i = 0
+  while i < seen_tmps.length() {
+    let mut j = i + 1
+    while j < seen_tmps.length() {
+      debug_assert(seen_tmps[i] != seen_tmps[j], "unique temp path per write")
+      j = j + 1
+    }
+    i = i + 1
+  }
+  gs_cleanup_dir(dir, [record, adb])
+}
+
+test "parity(adb-servers-reap): first written() waits while rename is held, self-completes on release, and propagates errors" {
+  if station_sys::os_name() == "windows" { return }
+  let dir = gs_make_tmpdir("held-rename")
+  let record = dir + "/adb-servers.json"
+  let adb = gs_fake_adb(dir)
+
+  let in_written : Array[Bool] = [false]
+  let held_polls : Array[Int] = [0]
+  let saw_absent_while_held : Array[Bool] = [false]
+  let servers = GrantServers::with_rename(
+    fn() -> Result[Option[String], String] { Ok(Some(adb)) },
+    Some(record),
+    fn(from : String, to : String) -> Int {
+      if to == record && (!in_written[0] || held_polls[0] < 3) {
+        if in_written[0] {
+          held_polls[0] = held_polls[0] + 1
+          if station_sys::read_file_strict(record).is_err() {
+            saw_absent_while_held[0] = true
+          }
+        }
+        return 0
+      }
+      if station_sys::rename(from, to) { 1 } else { -1 }
+    },
+  )
+  let sa = match servers.ensure("a") { Ok(Some(v)) => v; _ => panic("server a failed") }
+  let sb = match servers.ensure("b") { Ok(Some(v)) => v; _ => panic("server b failed") }
+  servers.close()
+  debug_assert(gs_wait_dead(sa.pid, 2000) && gs_wait_dead(sb.pid, 2000), "both servers stopped")
+  debug_assert(station_sys::read_file_strict(record).is_err(), "nothing renamed into place before release")
+
+  // Single call to written() waits across held polls and self-completes once disk releases.
+  in_written[0] = true
+  debug_assert(servers.written().is_ok(), "single written() self-completes when rename releases")
+  debug_assert(held_polls[0] == 3 && saw_absent_while_held[0], "waited while rename held and file absent")
+  debug_assert(gs_read_record_len(record) == 0, "record empty once held rename completes")
+
+  // Rename failure MUST propagate as Err instead of being swallowed as Ok.
+  let err_record = dir + "/err-record.json"
+  let err_servers = GrantServers::with_rename(
+    fn() -> Result[Option[String], String] { Ok(None) },
+    Some(err_record),
+    fn(_from : String, _to : String) -> Int { -1 },
+  )
+  debug_assert(err_servers.write_record().is_err(), "rename failure returns Err")
+  debug_assert(err_servers.written().is_err(), "written() propagates rename failure")
+
+  gs_cleanup_dir(dir, [record, err_record, adb])
+}
+
+test "parity(adb-servers-reap): ensure does not cache null when adb is missing and starts once adb appears" {
+  if station_sys::os_name() == "windows" { return }
+  let dir = gs_make_tmpdir("missing")
+  let adb = gs_fake_adb(dir)
+
+  let bin_box : Array[Option[String]] = [None]
+  let servers = GrantServers::new(fn() -> Result[Option[String], String] { Ok(bin_box[0]) }, None)
+  match servers.ensure("g1") {
+    Ok(None) => ()
+    _ => panic("expected Ok(None) when adb is missing")
+  }
+  debug_assert(servers.ids().length() == 0, "missing adb must not poison map")
+
+  bin_box[0] = Some(adb)
+  let s1 = match servers.ensure("g1") {
+    Ok(Some(v)) => v
+    _ => panic("same grant id starts once adb appears")
+  }
+  debug_assert(servers.ids().length() == 1 && servers.ids()[0] == "g1", "ids has g1")
+  servers.close()
+  debug_assert(gs_wait_dead(s1.pid, 2000), "s1 exited")
+  gs_cleanup_dir(dir, [adb])
+}
+
+test "parity(adb-servers-reap): ensure evicts failed lookup error and retries cleanly on the same grant" {
+  if station_sys::os_name() == "windows" { return }
+  let dir = gs_make_tmpdir("reject")
+  let adb = gs_fake_adb(dir)
+
+  let fail_flag : Array[Bool] = [true]
+  let servers = GrantServers::new(
+    fn() -> Result[Option[String], String] {
+      if fail_flag[0] { return Err("lookup boom") }
+      Ok(Some(adb))
+    },
+    None,
+  )
+  match servers.ensure("g1") {
+    Err(msg) if msg.contains("lookup boom") => ()
+    _ => panic("expected lookup boom error")
+  }
+  debug_assert(servers.ids().length() == 0, "rejected start must not stay cached")
+
+  fail_flag[0] = false
+  let s1 = match servers.ensure("g1") {
+    Ok(Some(v)) => v
+    _ => panic("same grant id starts after error clears")
+  }
+  servers.close()
+  debug_assert(gs_wait_dead(s1.pid, 2000), "s1 exited")
+  gs_cleanup_dir(dir, [adb])
+}

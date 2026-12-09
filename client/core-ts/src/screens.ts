@@ -17,6 +17,7 @@ import { handlers } from "./core/execute.ts";
 import { deviceApp, deviceName } from "./prefs.ts";
 import { CoreError, asCoreError } from "./error.ts";
 import { t } from "./i18n.ts";
+import { noRoute } from "./notice-code.ts";
 import { relativeTime } from "./format.ts";
 import { encode } from "./ops.ts";
 import { unavailable } from "./permissions.ts";
@@ -69,8 +70,8 @@ export type ScreenCall =
   | { kind: "mic"; view: string; epoch: number; data: Uint8Array }
   | { kind: "input"; view: string; input: J }
   | { kind: "control"; view: string; control: boolean }
-  /// The size the view's pictures are asked to fit in from now on, and the stream resolution, bitrate ceiling, frame rate, and 4:4:4 chroma asked.
-  | { kind: "bounds"; view: string; maxWidth: number; maxHeight: number; quality: ScreenQuality | null; bitrate: number | null; fps: ScreenFps | null; chroma444: boolean }
+  /// The size the view's pictures are asked to fit in from now on, and the stream resolution, bitrate ceiling, frame rate, 4:4:4 chroma and optional browser viewport fit asked (`fit`: `null` clears to desktop, omitted keeps current).
+  | { kind: "bounds"; view: string; maxWidth: number; maxHeight: number; quality: ScreenQuality | null; bitrate: number | null; fps: ScreenFps | null; chroma444: boolean; fit?: { width: number; height: number; scale: number } | null }
   /// The part of the screen the page shows (null: the whole), in `width`×`height` of this device's pixels.
   | { kind: "look"; view: string; region: Region | null; width: number; height: number }
   /// The screen's clipboard set to text or a PNG (its bytes), then pasted where its focus is unless `paste` is false.
@@ -214,7 +215,13 @@ export function parseScreen(name: string, params: unknown, bytes?: Uint8Array): 
         if (!finite(v) || v < 1) throw CoreError.invalid(t("core-misc.params.missing", { field }));
         return Math.min(Math.round(v), LIMIT);
       };
-      return { kind: "bounds", view: text(params, "view"), maxWidth: size("maxWidth"), maxHeight: size("maxHeight"), quality: qualityOf(get(params, "quality")), bitrate: bitrateOf(get(params, "bitrate")), fps: fpsOf(get(params, "fps")), chroma444: get(params, "chroma444") === true };
+      let fit: { width: number; height: number; scale: number } | null | undefined = undefined;
+      if (isObject(params) && "fit" in params && params.fit !== undefined) {
+        const f = params.fit;
+        const [w, h, scale] = [get(f, "width"), get(f, "height"), get(f, "scale")];
+        fit = finite(w) && finite(h) && finite(scale) && w > 0 && h > 0 && scale > 0 ? { width: Math.round(w), height: Math.round(h), scale } : null;
+      }
+      return { kind: "bounds", view: text(params, "view"), maxWidth: size("maxWidth"), maxHeight: size("maxHeight"), quality: qualityOf(get(params, "quality")), bitrate: bitrateOf(get(params, "bitrate")), fps: fpsOf(get(params, "fps")), chroma444: get(params, "chroma444") === true, ...(fit !== undefined ? { fit } : {}) };
     }
     default:
       return null;
@@ -316,12 +323,18 @@ export function checkInput(input: unknown): J {
     case "scale":
       if (!finite(input.percent) || !Number.isInteger(input.percent) || input.percent < 100 || input.percent > 500) throw bad();
       return { t: "scale", percent: input.percent };
-    // The display's resolution, one of its modes (a screen whose state says `resolution`).
+    // The display's resolution (a screen whose state says `resolution`): one of its modes, or on a Mac a size of a
+    // display of its helper's own (an upright phone's too, 390×844), at the rate asked (60 or 120) where asked.
     case "resolution": {
-      const px = (n: unknown) => finite(n) && Number.isInteger(n) && n >= 640 && n <= 16384;
+      const px = (n: unknown) => finite(n) && Number.isInteger(n) && n >= 360 && n <= 16384;
       if (!px(input.width) || !px(input.height)) throw bad();
-      return { t: "resolution", width: input.width, height: input.height };
+      if (input.hz !== undefined && input.hz !== 60 && input.hz !== 120) throw bad();
+      return { t: "resolution", width: input.width, height: input.height, ...(input.hz !== undefined ? { hz: input.hz } : {}) };
     }
+    // The privacy curtain up or down (a screen whose state says `curtain`: a Mac driven from afar).
+    case "curtain":
+      if (typeof input.on !== "boolean") throw bad();
+      return { t: "curtain", on: input.on };
     // A login form filled from this device's password manager, for the site the view's state said (`login`).
     case "fill": {
       const word = (v: unknown) => v === undefined || (typeof v === "string" && v.length <= FILL_MAX);
@@ -388,7 +401,7 @@ function names(v: unknown): string[] {
 
 /// The prefix an agent's view has among a screen's people (station/src/tools/computer.ts: `agent: <chat title>`).
 const AGENT = "agent: ";
-const RAW_AGENT_ID = /^(?:(?:chat|ember|slack|feishu|group|comma):)?c-[0-9a-f]{8,}$/i;
+const RAW_AGENT_ID = /^(?:(?:chat|ember|slack|feishu|weixin|group|comma):)?c-[0-9a-f]{8,}$/i;
 const AGENT_TITLE_MOST = 18;
 
 /// The station machine's own display among its screens (station/src/screens/desktop.ts, win-desktop.ts).
@@ -591,7 +604,7 @@ type Open = {
   mic(epoch: number, data: Uint8Array): void;
   input(input: J): void;
   control(on: boolean): void;
-  bounds(maxWidth: number, maxHeight: number, quality: ScreenQuality | null, bitrate: number | null, fps: ScreenFps | null, chroma444: boolean): void;
+  bounds(maxWidth: number, maxHeight: number, quality: ScreenQuality | null, bitrate: number | null, fps: ScreenFps | null, chroma444: boolean, fit?: { width: number; height: number; scale: number } | null): void;
   look(region: Region | null, width: number, height: number): void;
   /// Fails (why, in words) while the view does not drive the screen, or the screen carries no such clipboard.
   clipboard(type: ClipType, data: Uint8Array, paste: boolean, privacy: ClipPrivacy | null): CoreError | null;
@@ -623,9 +636,15 @@ export function screensChanged(inner: Inner, station: string): void {
   for (const view of openIn(inner).values()) if (view.station === station) view.listed();
 }
 
-/// Whether two asks are of the same size, 画质 and 帧率 (what `screen.bounds` changes).
+function sameFit(a: ScreenAsk["fit"], b: ScreenAsk["fit"]): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.width === b.width && a.height === b.height && a.scale === b.scale;
+}
+
+/// Whether two asks are of the same size, 画质, 帧率 and viewport fit (what `screen.bounds` changes).
 function sameAsk(a: ScreenAsk, b: ScreenAsk): boolean {
-  return a.maxWidth === b.maxWidth && a.maxHeight === b.maxHeight && a.quality === b.quality && a.bitrate === b.bitrate && a.fps === b.fps && a.chroma444 === b.chroma444 && a.gamepadMouse === b.gamepadMouse;
+  return a.maxWidth === b.maxWidth && a.maxHeight === b.maxHeight && a.quality === b.quality && a.bitrate === b.bitrate && a.fps === b.fps && a.chroma444 === b.chroma444 && a.gamepadMouse === b.gamepadMouse && sameFit(a.fit, b.fit);
 }
 
 /// A view's next stream, opened before the one it takes the place of closed: its socket, the scope it closes with, and
@@ -639,9 +658,9 @@ type Outcome = { ended: string | null; gone?: true } | { reopen: true } | { drop
 /// What a failure to open a view says the view is now: done for good (a phase), or worth trying again (null). The
 /// station's statuses: 404 no such screen, 400/415 no codec in common, 501 not supported here,
 /// 503 not now (no grant, the capture failed), 403 not this member's.
-function verdict(error: CoreError, outdated: boolean): { phase: string; message: string } | null {
+export function verdict(error: CoreError, outdated: boolean): { phase: string; message: string } | null {
   if (error.status === 404) {
-    if (outdated || error.message.startsWith("no route ")) return { phase: "outdated", message: t("core-views.screen.outdated") };
+    if (outdated || noRoute(error)) return { phase: "outdated", message: t("core-views.screen.outdated") };
     return { phase: "gone", message: t("core-views.screen.gone") };
   }
   if (error.status === 401 || error.status === 403 || error.status === 501 || error.status === 503) return { phase: "denied", message: error.message || t("core-views.screen.denied") };
@@ -681,7 +700,7 @@ export function install(): void {
         target.control(c.control);
         break;
       case "bounds":
-        target.bounds(c.maxWidth, c.maxHeight, c.quality, c.bitrate, c.fps, c.chroma444);
+        target.bounds(c.maxWidth, c.maxHeight, c.quality, c.bitrate, c.fps, c.chroma444, c.fit);
         break;
       case "look":
         target.look(c.region, c.width, c.height);
@@ -910,7 +929,7 @@ function view(inner: Inner, c: Extract<ScreenCall, { kind: "view" }>, progress: 
         wanted = next;
         if (reopen !== null) Deferred.doneUnsafe(reopen, Effect.void);
       },
-      bounds: (maxWidth, maxHeight, quality, bitrate, fps, chroma444) => {
+      bounds: (maxWidth, maxHeight, quality, bitrate, fps, chroma444, fit) => {
         // (a preview's are none, as it opened)
         const next: ScreenAsk = { ...bounds, maxWidth, maxHeight };
         delete next.quality;
@@ -921,6 +940,10 @@ function view(inner: Inner, c: Extract<ScreenCall, { kind: "view" }>, progress: 
         if (bitrate !== null && !c.ask.peek) next.bitrate = bitrate;
         if (chroma444 && !c.ask.peek) next.chroma444 = true;
         if (fps && !c.ask.peek) next.fps = fps;
+        if (fit !== undefined && !c.ask.peek) {
+          if (fit === null) delete next.fit;
+          else next.fit = fit;
+        }
         if (sameAsk(next, bounds)) return;
         bounds = next;
         if (reopen !== null) Deferred.doneUnsafe(reopen, Effect.void);
@@ -1066,9 +1089,10 @@ function view(inner: Inner, c: Extract<ScreenCall, { kind: "view" }>, progress: 
           ask();
           if (!soundOn) write(soundFrame(false));
           if (micOn && control) write(micOnFrame(true));
-          // (its virtual microphone and gamepad status said by this stream anew)
+          // (its virtual microphone, gamepad status and curtain said by this stream anew)
           delete state.mic;
           delete state.gamepad;
+          delete state.curtain;
           yield* Effect.addFinalizer(() => Effect.sync(() => (out = out === queue ? null : out)));
           // Its writer goes with the stream (the attempt's scope).
           yield* Effect.forkScoped(Effect.ignore(Effect.forever(Effect.flatMap(Queue.take(queue), (bytes) => socket.send.write(bytes))), { log: "Unhandled", message: "screen input sent" }));
@@ -1224,6 +1248,16 @@ function view(inner: Inner, c: Extract<ScreenCall, { kind: "view" }>, progress: 
                   const driver = d === "vigembus" || d === "uinput" || d === "missing" || d === "unsupported" ? d : "missing";
                   state.gamepad = { native: s.gamepad.native === true, driver, mouse: s.gamepad.mouse === true };
                 }
+                // The Mac's privacy curtain, while driving it (`{t: "curtain", on}` puts it up or down). Its own person
+                // ending it there (Esc twice: this view only watches after) is counted, said once, as the view goes on to
+                // only look and the curtain with it; and so is its helper refusing to put it up.
+                if (s.curtain === null) delete state.curtain;
+                else if (isObject(s.curtain) && typeof s.curtain.on === "boolean") {
+                  const reason = s.curtain.reason === "escape" || s.curtain.reason === "ended" || s.curtain.reason === "refused" ? s.curtain.reason : undefined;
+                  if (!s.curtain.on && reason === "escape") state.curtainEnded = (state.curtainEnded ?? 0) + 1;
+                  if (!s.curtain.on && reason === "refused" && state.control) state.curtainRefused = (state.curtainRefused ?? 0) + 1;
+                  if (state.control) state.curtain = { on: s.curtain.on, ...(reason !== undefined ? { reason } : {}) };
+                }
                 // A page's passkey sign-in, while driving it: this device's passkeys may answer it (`passkey`).
                 if (s.passkey === null) delete state.passkey;
                 else if (state.control && isObject(s.passkey)) {
@@ -1274,6 +1308,7 @@ function view(inner: Inner, c: Extract<ScreenCall, { kind: "view" }>, progress: 
                   delete state.passkey;
                   delete state.mic;
                   delete state.gamepad;
+                  delete state.curtain;
                 }
                 if (typeof s.site === "string") {
                   if (s.site !== "" && s.site.length <= 253) state.site = s.site;

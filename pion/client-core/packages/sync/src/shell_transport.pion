@@ -4,6 +4,7 @@
 
 import "base_codec"
 import "effect"
+import "form"
 import "mesh"
 import "shell"
 import "wire"
@@ -16,7 +17,7 @@ fn strip_trailing_slash(s : String) -> String {
   }
 }
 
-fn join_base_url(base_url : String, path : String) -> String {
+pub fn join_base_url(base_url : String, path : String) -> String {
   let base = strip_trailing_slash(base_url)
   if path.length() == 0 {
     base
@@ -48,6 +49,38 @@ fn with_auth_headers(headers : Array[(String, String)], auth_header : Option[Str
     }
   }
   out
+}
+
+fn pump_stream_body_limited_k(
+  sh : shell::Shell,
+  stream_id : Int64,
+  acc : wire::Carry,
+  k : (Bytes) -> Unit,
+) -> Unit {
+  if effect::is_interrupted() || acc.length() >= 4096 {
+    sh.stream_close(stream_id)
+    k(acc.take())
+    return
+  }
+  sh.stream_read_k(
+    stream_id,
+    fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(Some(chunk)) => {
+          if acc.length() < 4096 {
+            let room = 4096 - acc.length()
+            let sub = if chunk.length() > room { chunk.slice(0, room) } else { chunk }
+            acc.push(sub)
+          }
+          pump_stream_body_limited_k(sh, stream_id, acc, k)
+        }
+        _ => {
+          sh.stream_close(stream_id)
+          k(acc.take())
+        }
+      }
+    },
+  )
 }
 
 fn pump_stream_reads_k(
@@ -163,7 +196,18 @@ pub fn shell_http_transport(
             }
             effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
             effect::Exit::Succeeded(head) => {
-              let status = if station_too_old(head.headers, path) { 426 } else { head.status }
+              if station_too_old(head.headers, path) {
+                sh.stream_close(head.id)
+                k(effect::Exit::Failed(effect::EffectError::Custom("events stream status 426: station_too_old")))
+                return
+              }
+              let status = head.status
+              if status == 426 {
+                pump_stream_body_limited_k(sh, head.id, wire::Carry::new(), fn(body : Bytes) -> Unit {
+                  k(effect::Exit::Failed(stream_426_error(body)))
+                })
+                return
+              }
               if status < 200 || status >= 300 {
                 sh.stream_close(head.id)
                 k(effect::Exit::Failed(effect::EffectError::Custom("events stream status " + status.to_string())))
@@ -212,7 +256,18 @@ pub fn shell_http_event_stream(
             }
             effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
             effect::Exit::Succeeded(head) => {
-              let status = if station_too_old(head.headers, path) { 426 } else { head.status }
+              if station_too_old(head.headers, path) {
+                sh.stream_close(head.id)
+                k(effect::Exit::Failed(effect::EffectError::Custom("events stream status 426: station_too_old")))
+                return
+              }
+              let status = head.status
+              if status == 426 {
+                pump_stream_body_limited_k(sh, head.id, wire::Carry::new(), fn(body : Bytes) -> Unit {
+                  k(effect::Exit::Failed(stream_426_error(body)))
+                })
+                return
+              }
               if status < 200 || status >= 300 {
                 sh.stream_close(head.id)
                 k(effect::Exit::Failed(effect::EffectError::Custom("events stream status " + status.to_string())))
@@ -261,17 +316,28 @@ pub fn carry_bytes_limit() -> Int {
   12 * 1024
 }
 
+struct MeshLockRetry {
+  root : String
+  live : Bool
+  moved : Bool
+  approved : Bool
+}
+
 /// Dynamic lock carry payload fetched fresh on each handshake (`client/core-ts/src/sync/cloud.ts:624-631`).
 pub struct MeshLockCarry {
   pub entries : Array[base_codec::Json]
   pub person : Option[base_codec::Json]
+  // Absent when the caller has no view of the lock or the downgrade admission driver owns the retry policy.
+  ordinary_lock : Option[MeshLockRetry]
+  cloud_origin : String
+  refusal_context : Option[() -> (String, String, Bool)]
 }
 
 pub fn MeshLockCarry::new(
   entries : Array[base_codec::Json] = [],
   person : Option[base_codec::Json] = None,
 ) -> MeshLockCarry {
-  MeshLockCarry::{ entries: entries, person: person }
+  MeshLockCarry::{ entries: entries, person: person, ordinary_lock: None, cloud_origin: "", refusal_context: None }
 }
 
 /// Storage key for a person's own lock chain (`client/core-ts/src/personal-lock.ts:41` `keptAs(sub)`).
@@ -279,20 +345,93 @@ pub fn person_lock_storage_key(sub : String) -> String {
   "personal-lock-" + base_codec::hex_encode(sub.to_bytes())
 }
 
-/// Build a fresh `MeshLockCarry` from `ClientCore`'s kept lock entries (for `workspace`, defaulting
-/// to `core.workspace`) and personal lock chain.
-/// When `person` is `None` and `core` has a validated personal lock chain loaded, populates `person` automatically.
+/// The recent approval and its tail, from the member entry when that admission was recent too.
+fn ClientCore::mesh_recent_lock_entries(self : ClientCore, ws : String, held : LockWas) -> Array[base_codec::Json] {
+  if held.moved || held.off || held.entries.length() < 2 {
+    return []
+  }
+  let cutoff = self.pair_now_secs() - 7.0 * 86400.0
+  let mut start = -1
+  let mut sub = ""
+  let mut i = held.entries.length() - 1
+  while i > 0 {
+    let entry = held.entries[i]
+    let body = form::json_field(Some(entry), "body").unwrap_or(form::Json::Null)
+    let kind = form_str(entry, "kind")
+    if start < 0 && kind == Some("device") && form_str(body, "id") == Some(self.device_id) &&
+    lock_signer_of_entry(entry) != form_str(body, "sign_key") {
+      if mesh_entry_time(entry) < cutoff { return [] }
+      start = i
+      sub = form_str(body, "sub").unwrap_or("")
+    } else if start >= 0 {
+      if mesh_entry_time(entry) < cutoff { break }
+      if kind == Some("member") && form_str(body, "sub") == Some(sub) {
+        start = i
+        break
+      }
+    }
+    i -= 1
+  }
+  if start < 0 || !self.mesh_lock_retry_policy(ws, held).live {
+    return []
+  }
+  let entries : Array[base_codec::Json] = []
+  let mut bytes = 2
+  for i in start..<held.entries.length() {
+    let entry = form_to_codec(held.entries[i])
+    bytes += base_codec::json_stringify(entry).length() + (if i == start { 0 } else { 1 })
+    if bytes > carry_bytes_limit() { return [] }
+    entries.push(entry)
+  }
+  entries
+}
+
+fn mesh_entry_time(entry : form::Json) -> Double {
+  match form::json_field(Some(entry), "at") {
+    Some(form::Json::Num(at)) => at
+    _ => 0.0
+  }
+}
+
+/// A local, verified workspace lock names a live approval for this device, even if a station's personal log is behind.
+fn ClientCore::mesh_lock_retry_policy(self : ClientCore, ws : String, held : LockWas) -> MeshLockRetry {
+  let root = match held.head {
+    Some(h) => h.genesis
+    None => return MeshLockRetry::{ root: "", live: false, moved: false, approved: false }
+  }
+  let sub = self.membership.effective_sub()
+  let live = match self.held_effective_lock(ws) {
+    Some(e) if e.safe_mode => match moved_device_for(e.state, sub, self.device_id) {
+      Some(d) if d.sub == sub => match d.exp {
+        Some(exp) => exp > self.pair_now_secs()
+        None => true
+      }
+      _ => false
+    }
+    _ => false
+  }
+  let approved = match self.lock_writes.reads.get(ws) {
+    Some(reads) => held.moved && reads.approved_root == Some(root)
+    None => false
+  }
+  MeshLockRetry::{ root, live, moved: held.moved, approved }
+}
+
+/// Build a fresh lock carry for the station hello; its person's own chain is independent of the workspace's approval.
 pub fn mesh_lock_carry_for_core(
   core : ClientCore,
   person : Option[base_codec::Json] = None,
   workspace : String = "",
+  station : String = "",
 ) -> MeshLockCarry {
   let target_ws = if workspace.length() > 0 { workspace } else { core.workspace }
-  let kept = core.lock_kept_entries_for(target_ws)
-  let entries : Array[base_codec::Json] = []
-  for i in 0..<kept.length() {
-    entries.push(form_to_codec(kept[i]))
+  let held = core.lock_was(target_ws)
+  let ordinary = if core.membership.required_cred_epoch_of(target_ws).is_none() {
+    Some(core.mesh_lock_retry_policy(target_ws, held))
+  } else {
+    None
   }
+  let entries = core.mesh_recent_lock_entries(target_ws, held)
   let person_opt = match person {
     Some(p) => Some(p)
     None => {
@@ -304,7 +443,16 @@ pub fn mesh_lock_carry_for_core(
       }
     }
   }
-  MeshLockCarry::{ entries: entries, person: person_opt }
+  let context = if core.can_read_workspace(target_ws) {
+    Some(fn() -> (String, String, Bool) {
+      let device = core.device_id
+      let code = if device.length() > 0 { lock_short_code(device) } else { "" }
+      (core.personal_workspace_name(target_ws), code, core.lock_refusal_uses_personal_approval(target_ws, mv_station_id(station)))
+    })
+  } else {
+    None
+  }
+  MeshLockCarry::{ entries: entries, person: person_opt, ordinary_lock: ordinary, cloud_origin: core.cloud_origin, refusal_context: context }
 }
 
 /// The device's claim for an endpoint (`client/core-ts/src/lock.ts` `LockClaim`): its base key and that key's
@@ -316,6 +464,12 @@ pub struct EndpointClaim {
 
 /// The device's claim for `endpoint` in `workspace` (`lock.ts` `claimBy`), signed by what holds its base key (the
 /// mesh, `Mesh::sign`, so its seed never leaves the mesh) over `stillfail-lock-endpoint/1\0<workspace>\0<endpoint>`.
+/// The same claim signed by the device's identity alone (`StationMesh::identity_k`): no endpoint bound for it.
+pub fn identity_claim(id : StationIdentity, workspace : String) -> EndpointClaim {
+  let (pk, sig) = id.sign(endpoint_signed_bytes(workspace, id.device_id))
+  EndpointClaim::{ device: base_codec::hex_encode(pk), proof: base_codec::hex_encode(sig) }
+}
+
 pub fn endpoint_claim(m : mesh::Mesh, workspace : String, endpoint : String) -> EndpointClaim {
   let (pk, sig) = m.sign(endpoint_signed_bytes(workspace, endpoint))
   EndpointClaim::{ device: base_codec::hex_encode(pk), proof: base_codec::hex_encode(sig) }
@@ -455,6 +609,7 @@ pub fn parse_mesh_admission(ans : base_codec::Json) -> MeshAdmission {
 }
 
 fn effect_error_text(e : effect::EffectError) -> String {
+  if let Some(refusal) = hub_wake_refusal(e) { return refusal.message }
   match e {
     effect::EffectError::Custom(s) => station_mesh_refusal_text(s)
     effect::EffectError::IoError(s) => s

@@ -1,0 +1,94 @@
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_common"
+
+// Fair share across the workspace's stations (pion/sched's `fairShareUsage {totalActive, byRequester}`), with no
+// person's name leaving the station:
+//
+// - Where a workspace's policy (in force or shadowed) holds people to a fair share, each station says in that
+//   workspace's `describe.scheduling` the turns under way there of its chats (`activeInWorkspace`: the turns
+//   `activeSessions` counts) and, of those whose chat says who made it (`sessions.created_by`), how many are each
+//   person's, under a key of theirs (`activeByRequesterHash`): the first 16 hex digits of SHA-256 over
+//   `fairshare:<workspace>\0<who, trimmed, in lower case>`, the same on every station of the workspace and another in
+//   another. At most `FAIR_SHARE_KEYS_MOST` keys, the largest counts first; neither is said where none of the
+//   workspace's turns runs, nor for a workspace with no fair share (its stations told of no turn that changes
+//   nothing). Counted with the account summary (as a turn starts or ends, or the policy changes), never on a timer.
+// - A placement (POST /scheduling/place, station_task "auto", a live /scheduling/explain or /simulate) under a policy
+//   whose `fairShare.perRequesterMaxShare` is below 1 reads them of every station of its world that is up, and gives
+//   pion/sched the asker's own count alone, under the name it asks with: never another's key or name. At 1 (a policy
+//   that says no fair share) no one is ever over it, so nothing is given and the trace says no fair share. A chat a
+//   placement just held (scheduling_observe.pion `ChatHolds`) counts once its station says it. A chat's admission
+//   here (session_admit_sched.pion) reads none: this station sees no other's word on the actor, and the placement that
+//   sent the chat here judged it.
+
+let FAIR_SHARE_KEYS_MOST : Int = 128
+
+// Whose turns these are in workspace `ws`, as every station of it says it ("": no one named).
+fn fair_share_key(ws : String, requester : String) -> String {
+  let who = station_common::ascii_lower(requester.trim())
+  if who == "" { return "" }
+  crypto::sha256_hex(("fairshare:" + ws + "\u{0}" + who).to_bytes()).slice(0,16)
+}
+
+// Of the turns under way here (`running`, their chats' keys), what each workspace of `workspaces` says of them (none
+// where none of its turns runs); `home`: the workspace of a chat that names none (or names ""). None: nothing to say,
+// and nothing read where no workspace is held to a fair share. Err: the store cannot be read, so what was said stands.
+fn fair_share_summary(db : sql_db::Db, running : Array[String], home : String, workspaces : Array[String]) -> Result[Option[base_codec::Json],String] {
+  if running.length() == 0 || workspaces.length() == 0 { return Ok(None) }
+  let keys : Array[base_codec::Json] = []
+  for k in running { keys.push(base_codec::json_str(k)) }
+  let rows = match db.all("SELECT COALESCE(NULLIF(s.ws,''),?2) AS ws,COALESCE(s.created_by,'') AS who FROM json_each(?1) k JOIN sessions s ON s.key=k.value",[base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(keys))),base_codec::json_str(home)]) {
+    Ok(r) => r
+    Err(e) => return Err(e.message)
+  }
+  let said : Array[(String,base_codec::Json)] = []
+  for ws in workspaces {
+    let mut total = 0
+    let by : Map[String,Int] = Map::new()
+    for row in rows {
+      if text_column(row,"ws") != ws { continue }
+      total += 1
+      let key = fair_share_key(ws,text_column(row,"who"))
+      if key != "" { by.set(key,by.get(key).unwrap_or(0) + 1) }
+    }
+    if total == 0 { continue }
+    // (the largest counts first, then by key: `999999999 - n` is nine digits for every count a station runs)
+    let order : Array[String] = []
+    for key in by.keys() { order.push((999999999 - by[key]).to_string() + key) }
+    order.sort()
+    let kept : Array[(String,base_codec::Json)] = []
+    for line in order {
+      if kept.length() >= FAIR_SHARE_KEYS_MOST { break }
+      let key = line.slice(9,line.length())
+      kept.push((key,base_codec::json_int(by[key])))
+    }
+    let fields : Array[(String,base_codec::Json)] = [("activeInWorkspace",base_codec::json_int(total))]
+    if kept.length() > 0 { fields.push(("activeByRequesterHash",base_codec::json_obj(kept))) }
+    said.push((ws,base_codec::json_obj(fields)))
+  }
+  Ok(if said.length() == 0 { None } else { Some(base_codec::json_obj(said)) })
+}
+
+// `world` (pion/sched's, projected of `input`) with the `fairShareUsage` of `request`'s requester in workspace `ws`
+// where `policy` (not off) holds anyone to less than all of it; else as it is.
+fn sched_fair_world(world : base_codec::Json, policy : base_codec::Json, input : base_codec::Json, ws : String, request : base_codec::Json) -> base_codec::Json {
+  let requester = field(request,"requester")
+  let key = fair_share_key(ws,requester)
+  let most = match prop(prop(policy,"fairShare"),"perRequesterMaxShare") { Num(n,_) => n; _ => 1.0 }
+  let fields : Array[(String,base_codec::Json)] = match world { Obj(f) if most < 1.0 && key != "" && field(policy,"mode") != "off" => f.copy(); _ => return world }
+  let seen : Map[String,Bool] = Map::new()
+  let mut total = 0
+  let mut mine = 0
+  for row in values(prop(input,"stations")) {
+    let id = field(row,"id")
+    if id == "" || seen.get(id) is Some(_) || !(prop(row,"offline") is Null) || !(prop(row,"unanswered") is Null) || prop(row,"online") is Bool(false) { continue }
+    seen.set(id,true)
+    let n = chat_count(prop(prop(row,"scheduling"),"activeInWorkspace"))
+    let m = chat_count(prop(prop(prop(row,"scheduling"),"activeByRequesterHash"),key))
+    total += n
+    mine += if m < n { m } else { n }
+  }
+  base_codec::json_obj_set(fields,"fairShareUsage",base_codec::json_obj([("totalActive",base_codec::json_int(total)),("byRequester",base_codec::json_obj([(requester,base_codec::json_int(mine))]))]))
+  base_codec::json_obj(fields)
+}

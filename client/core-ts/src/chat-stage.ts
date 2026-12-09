@@ -28,11 +28,7 @@ export function hasActiveWatch(agents: J[]): boolean {
 }
 
 /// Whether the viewer started a chat (a row that does not say: whether they take part in it).
-export function startedBy(row: J, me: J): boolean {
-  const creator = get(row, "creator");
-  const who = typeof creator === "string" ? creator : (strU(get(creator, "email")) || strU(get(creator, "id")) || null);
-  return me === null || me === undefined || who === null ? get(row, "mine") === true : present.isViewer(me, who, []);
-}
+export const startedBy = decisions.startedBy;
 
 /// Whether the chat went wrong for the viewer: an agent of a chat they take part in and started failed.
 export function failedForViewer(row: J, me: J): boolean {

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hubReportTokenHash, HUB_METRICS, type HubLoad } from "../src/hub-load.ts";
+import { HUB_METRICS, type HubLoad } from "../src/hub-load.ts";
 import { HUB_DAY, hubMidnight, hubSlot, type HubLoadView } from "../src/hub-load-view.ts";
-import type { AdminHubConfig, AdminHubReportToken } from "../src/types.ts";
+import type { AdminHubConfig } from "../src/types.ts";
 import { harness } from "./harness.ts";
+import { hubIdentityPayload, makeHubIdentityKey, signHubServiceJwt } from "./hub-identity-fixture.ts";
 
 function loadOf(hub_id: string, time: number, data: Partial<HubLoad> = {}): HubLoad {
   const zeros = Object.fromEntries(HUB_METRICS.map((key) => [key, 0])) as Record<(typeof HUB_METRICS)[number], number>;
@@ -271,77 +272,142 @@ test("Hub wakes an open admin page at UTC midnight when every pod has stopped re
   assert.equal(refreshed.pods[0]?.online, false);
 });
 
-test("Hub report ingress requires the current token and only admins can read or rotate it", async (t) => {
-  const h = await harness();
-  t.after(() => h.mf.dispose());
+test("Hub report ingress verifies ML-DSA-87 Hub identity, binds aud/htu/bsh, and invalidates cache on Hub URL change", async (t) => {
+  const keyA1 = makeHubIdentityKey();
+  const keyA2 = makeHubIdentityKey();
+  const keyB = makeHubIdentityKey();
+  let hubAKeys = [keyA1];
+  let hubAFailing = false;
+  const discoveryHits: string[] = [];
+  const h = await harness({
+    hubIdentity: (request) => {
+      discoveryHits.push(request.url);
+      if (request.url === "https://hub-a.example.test/.well-known/monoid-hub-identity") {
+        if (hubAFailing) return { status: 503, body: '{"error":"unavailable"}' };
+        return { status: 200, body: hubIdentityPayload(hubAKeys) };
+      }
+      if (request.url === "https://hub-b.example.test/.well-known/monoid-hub-identity") {
+        return { status: 200, body: hubIdentityPayload([keyB]) };
+      }
+      return { status: 404, body: '{"error":"not_found"}' };
+    },
+  });
+  t.after(() => h.close());
   const admin = h.as(await h.login("alice"), "admin");
   const other = h.as(await h.login("bob"), "admin");
   const path = "/v1/admin/hub";
-  const rotate = () => admin("POST", path + "/rotate-report-token");
   const load = loadOf("hub-a", h.now());
+  const signLoad = (key: ReturnType<typeof makeHubIdentityKey>, body: string, overrides: Partial<Parameters<typeof signHubServiceJwt>[1]> = {}) =>
+    signHubServiceJwt(key, { aud: h.origin, htm: "POST", htu: "/v1/hub/load", body, now: h.now(), ...overrides });
   const post = (token: string | null, body: string) => h.fetch("/v1/hub/load", {
     method: "POST", body,
     headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
   });
-  const directory = await h.object("DIRECTORY", "primary");
   const read = async () => await (await admin("GET", path)).json() as AdminHubConfig;
-  assert.equal(await directory.verifyHubReportToken("0".repeat(64)), false);
+
+  // Legacy static token rotation endpoints are gone.
+  assert.equal((await admin("POST", path + "/rotate-report-token")).status, 404);
+  assert.equal((await admin("POST", path + "/rotate-wake-token")).status, 404);
+  assert.equal((await other("GET", path + "/load")).status, 404);
+
+  // Unconfigured Hub URL rejects even well-formed ML-DSA-87 Hub JWTs.
   assert.equal((await post(null, "{}")).status, 403);
   assert.equal((await post("mhrep_invalid", JSON.stringify(load))).status, 403);
-  assert.equal((await other("POST", path + "/rotate-report-token")).status, 404);
-  assert.equal((await other("GET", path + "/load")).status, 404);
+  assert.equal((await post(signLoad(keyA1, JSON.stringify(load)), JSON.stringify(load))).status, 403);
+  assert.deepEqual(discoveryHits, []);
+
   const unconfigured = await read();
-  assert.equal(unconfigured.report_token_configured, false);
-  assert.equal(unconfigured.report_token_prefix, null);
-  assert.equal(unconfigured.report_token_at, null);
+  assert.equal(unconfigured.cloud_url, h.origin);
+  assert.equal("report_token" in unconfigured, false);
+  assert.equal("wake_token" in unconfigured, false);
+  assert.equal("keys_url" in unconfigured, false);
   const empty = await (await admin("GET", path + "/load")).json() as HubLoadView;
   assert.equal(empty.at, null);
 
-  const response = await rotate();
-  assert.equal(response.status, 200);
-  assert.equal(response.headers.get("cache-control"), "no-store");
-  const first = await response.json() as AdminHubReportToken;
-  assert.match(first.report_token, /^mhrep_[A-Za-z0-9_-]{43}$/);
-  assert.equal(first.report_url, h.origin + "/v1/hub/load");
-  assert.ok(first.report_token.startsWith(first.report_token_prefix));
-  assert.equal(first.report_token_at, h.now());
-  assert.equal(await directory.verifyHubReportToken(await hubReportTokenHash(first.report_token)), true);
-  assert.equal(await directory.verifyHubReportToken(first.report_token), false);
-  assert.equal(await directory.verifyHubReportToken("é".repeat(64)), false);
-  const configured = await read();
-  assert.equal(configured.report_token_configured, true);
-  assert.equal(configured.report_token_prefix, first.report_token_prefix);
-  assert.equal(configured.report_token_at, first.report_token_at);
-  assert.equal(configured.report_url, first.report_url);
-  assert.equal("report_token" in configured, false);
-  assert.equal("report_token_hash" in configured, false);
-  assert.equal(configured.key_id, unconfigured.key_id);
+  // Admin refuses Hub URLs whose identity endpoint cannot be discovered (e.g., raw public IP literal).
+  assert.equal((await admin("POST", path, { url: "wss://1.2.3.4/v1/hub/ws", mode: "off" })).status, 400);
+
+  // Configure Hub URL (even in mode "off", metrics reporting from the configured Hub is accepted).
+  assert.equal((await admin("POST", path, { url: "wss://hub-a.example.test/v1/hub/ws", mode: "off" })).status, 200);
+
+  // Transient discovery outage on cold cache returns 503 (retryable), not 403.
+  hubAFailing = true;
+  const firstBody = JSON.stringify(load);
+  assert.equal((await post(signLoad(keyA1, firstBody), firstBody)).status, 503);
+  hubAFailing = false;
+  await later(h, 11);
+  const nowStart = h.now() + 11;
+  const loadStart = loadOf("hub-a", nowStart);
+  const startBody = JSON.stringify(loadStart);
+  assert.equal((await post(signLoad(keyA1, startBody, { now: nowStart }), startBody)).status, 200);
+  assert.deepEqual(discoveryHits, [
+    "https://hub-a.example.test/.well-known/monoid-hub-identity",
+    "https://hub-a.example.test/.well-known/monoid-hub-identity",
+  ]);
+
+  // Wrong aud, tampered body (bsh mismatch), wrong htu, expired token, or unknown key are rejected.
+  assert.equal((await post(signLoad(keyA1, startBody, { now: nowStart, aud: "https://other.example.test" }), startBody)).status, 403);
+  assert.equal((await post(signLoad(keyA1, startBody, { now: nowStart }), JSON.stringify({ ...loadStart, active_clients: 99 }))).status, 403);
+  assert.equal((await post(signLoad(keyA1, startBody, { now: nowStart, htu: "/v1/hub/wake" }), startBody)).status, 403);
+  assert.equal((await post(signLoad(keyA1, startBody, { now: nowStart, iat: nowStart - 120, exp: nowStart - 60 }), startBody)).status, 403);
+  assert.equal((await post(signLoad(keyB, startBody, { now: nowStart }), startBody)).status, 403);
+  // Cooldown prevents repeated outbound fetches within 10s on unknown kid.
+  assert.equal(discoveryHits.length, 2);
 
   for (const input of [
-    [], null, { ...load, hub_id: "bad/pod" }, { ...load, hub_id: "a".repeat(129) },
-    { ...load, time: 0.5 }, { ...load, time: "1" }, { ...load, nats_connected: 1 }, { ...load, nats_connected: undefined },
-    { ...load, bytes_in: -1 }, { ...load, bytes_in: null }, { ...load, bytes_in: 1.25 }, { ...load, streams_opened: "1" },
+    [], null, { ...loadStart, hub_id: "bad/pod" }, { ...loadStart, hub_id: "a".repeat(129) },
+    { ...loadStart, time: 0.5 }, { ...loadStart, time: "1" }, { ...loadStart, nats_connected: 1 }, { ...loadStart, nats_connected: undefined },
+    { ...loadStart, bytes_in: -1 }, { ...loadStart, bytes_in: null }, { ...loadStart, bytes_in: 1.25 }, { ...loadStart, streams_opened: "1" },
   ]) {
-    assert.equal((await post(first.report_token, JSON.stringify(input))).status, 400, JSON.stringify(input));
+    const body = JSON.stringify(input);
+    assert.equal((await post(signLoad(keyA1, body, { now: nowStart }), body)).status, 400, body);
   }
   for (const field of HUB_METRICS) {
-    assert.equal((await post(first.report_token, JSON.stringify({ ...load, [field]: undefined }))).status, 400, `required ${field}`);
+    const body = JSON.stringify({ ...loadStart, [field]: undefined });
+    assert.equal((await post(signLoad(keyA1, body, { now: nowStart }), body)).status, 400, `required ${field}`);
   }
-  assert.equal((await post(first.report_token, "{")).status, 400);
-  assert.equal((await post(first.report_token, JSON.stringify({ ...load, padding: "é".repeat(32 * 1024) }))).status, 413);
-  const maxSized = JSON.stringify(load).padEnd(64 * 1024);
-  assert.equal((await post(first.report_token, maxSized)).status, 200);
-  assert.equal((await post(first.report_token, maxSized + " ")).status, 413);
+  assert.equal((await post(signLoad(keyA1, "{", { now: nowStart }), "{")).status, 400);
+  const bigBody = JSON.stringify({ ...loadStart, padding: "é".repeat(32 * 1024) });
+  assert.equal((await post(signLoad(keyA1, bigBody, { now: nowStart }), bigBody)).status, 413);
+  const maxSized = JSON.stringify(loadStart).padEnd(64 * 1024);
+  assert.equal((await post(signLoad(keyA1, maxSized, { now: nowStart }), maxSized)).status, 200);
+  assert.equal((await post(signLoad(keyA1, maxSized + " ", { now: nowStart }), maxSized + " ")).status, 413);
 
-  const second = await (await rotate()).json() as AdminHubReportToken;
-  assert.notEqual(second.report_token, first.report_token);
-  assert.equal((await post(first.report_token, JSON.stringify(load))).status, 403);
-  assert.equal((await post(second.report_token, JSON.stringify({ ...load, hub_id: "hub-b", active_clients: 4 }))).status, 200);
+  // Rotate Hub ML-DSA-87 identity key on Hub A; after 10s cooldown Cloud refreshes and switches cleanly.
+  hubAKeys = [keyA2];
+  const now2 = await later(h, 11);
+  const load2 = loadOf("hub-b", now2, { active_clients: 4 });
+  const body2 = JSON.stringify(load2);
+  assert.equal((await post(signLoad(keyA2, body2, { now: now2 }), body2)).status, 200);
+  assert.equal((await post(signLoad(keyA1, body2, { now: now2 }), body2)).status, 403);
+  assert.equal(discoveryHits.length, 3);
+
+  // Switching Hub URL in Admin immediately invalidates cached Hub A keys (no cooldown wait).
+  assert.equal((await admin("POST", path, { url: "wss://hub-b.example.test/v1/hub/ws" })).status, 200);
+  assert.equal((await post(signLoad(keyA2, body2, { now: now2 }), body2)).status, 403);
+  const now3 = await later(h, 5);
+  const load3 = loadOf("hub-b", now3, { active_clients: 7 });
+  const body3 = JSON.stringify(load3);
+  assert.equal((await post(signLoad(keyB, body3, { now: now3 }), body3)).status, 200);
+  assert.equal(discoveryHits.at(-1), "https://hub-b.example.test/.well-known/monoid-hub-identity");
+
   const view = await (await admin("GET", path + "/load")).json() as HubLoadView;
-  assert.equal(view.at, load.time);
-  assert.deepEqual(view.pods.map((p) => [p.id, p.active_clients]), [["hub-a", 0], ["hub-b", 4]]);
+  assert.equal(view.at, load3.time);
+  assert.deepEqual(view.pods.map((p) => [p.id, p.active_clients]), [["hub-a", 0], ["hub-b", 7]]);
   assert.equal(view.now.pods_online, 2);
-  assert.equal(view.day.active_clients.at(-1), 4);
-  assert.equal(view.week.active_clients.at(-1), 4);
-  assert.equal(JSON.stringify(await (await admin("GET", "/v1/admin/audit")).json()).includes(second.report_token), false);
+  assert.equal(view.day.active_clients.at(-1), 7);
+  assert.equal(view.week.active_clients.at(-1), 7);
+
+  // Past 5-minute TTL, stale cached keys are NEVER accepted when discovery fails (returns 503).
+  assert.equal((await admin("POST", path, { url: "wss://hub-a.example.test/v1/hub/ws" })).status, 200);
+  const nowBack = await later(h, 5);
+  const loadBack = loadOf("hub-a", nowBack, { active_clients: 1 });
+  const bodyBack = JSON.stringify(loadBack);
+  assert.equal((await post(signLoad(keyA2, bodyBack, { now: nowBack }), bodyBack)).status, 200);
+  hubAFailing = true;
+  const nowExpired = await later(h, 5 * 60 + 5);
+  const loadExpired = loadOf("hub-a", nowExpired, { active_clients: 2 });
+  const bodyExpired = JSON.stringify(loadExpired);
+  assert.equal((await post(signLoad(keyA2, bodyExpired, { now: nowExpired }), bodyExpired)).status, 503);
+  hubAFailing = false;
 });

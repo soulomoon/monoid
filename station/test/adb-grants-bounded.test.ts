@@ -51,7 +51,7 @@ function fixture(pending: number, granted: boolean) {
   const grants = new PhoneGrants({ db: traced, hub, home: () => "w", title: () => { titles++; return null; }, now: () => 1_800_000_000_000 });
   const put = db.prepare("INSERT INTO adb_requests(id,session,owner,status,body) VALUES(?,?,?,?,?)");
   const add = (id: string, status: "pending" | "granted") => {
-    const body = { id, session: "s", chat: "CHAT/1", owner: "p@example.test", reason: "test", at: 1,
+    const body = { id, session: "s", chat: "CHAT/1", owner: "p@example.test", reason: "test", at: 1_800_000_000,
       status, thread: 1, cardTs: "card", ...(status === "granted" ? { exp: 1_800_003_600 } : {}) };
     put.run(id, "s", "p@example.test", status, JSON.stringify(body));
   };

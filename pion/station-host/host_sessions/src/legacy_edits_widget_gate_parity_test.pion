@@ -1,0 +1,442 @@
+// Real-SQLite parity tests for `station/test/legacy-edits-widget-gate.test.ts`:
+// drives production `station_store::install_legacy_edits`, `builders_legacy::edits_step`,
+// and `builders_core::widget_sources_step` across nested triggers, replacements/IGNORE,
+// 100-step mixed writes, multi-connection writes, and cross-connection index repair.
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+let LWG_WIDGET_SOURCE : String = "SELECT t.channel, t.thread_ts, i.name FROM thread_sessions ts " +
+"JOIN threads t ON t.id = ts.thread " +
+"JOIN widget_source_rows i ON (i.thread, i.n, i.slot) = (" +
+"  SELECT x.thread, x.n, x.slot FROM widget_source_rows x " +
+"  WHERE x.thread = ts.thread AND x.path = ?2 ORDER BY x.at DESC, x.n, x.slot LIMIT 1" +
+") WHERE ts.session = ?1 ORDER BY i.at DESC, ts.rowid LIMIT 1"
+
+let LWG_WIDGET_SOURCE_ORIGINAL : String = "SELECT t.channel, t.thread_ts, json_extract(a.value, '$.name') AS name FROM merged m " +
+"JOIN threads t ON t.id = m.thread JOIN thread_sessions ts ON ts.thread = t.id AND ts.session = ?1, json_each(m.attachments) a " +
+"WHERE m.attachments IS NOT NULL AND json_extract(a.value, '$.path') = ?2 ORDER BY m.created_at DESC LIMIT 1"
+
+fn lwg_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("lwg_exec failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn lwg_run(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, args) {
+    Ok(_) => ()
+    Err(e) => panic("lwg_run failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn lwg_open_mem() -> station_store::Store {
+  match station_store::Store::open("") {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+}
+
+fn lwg_open_thread(db : sql_db::Db, ts : String) -> Int64 {
+  lwg_run(
+    db,
+    "INSERT INTO threads(surface, channel, thread_ts, created_at) VALUES('ember', 'CHAT', ?1, 1)",
+    [base_codec::json_str(ts)],
+  )
+  match db.first("SELECT id FROM threads WHERE surface='ember' AND channel='CHAT' AND thread_ts=?1", [base_codec::json_str(ts)]) {
+    Ok(Some(r)) => lwg_row_i64(r, "id")
+    _ => panic("thread lookup failed")
+  }
+}
+
+fn lwg_join(st : station_store::Store, thread : Int64, session : String) -> Unit {
+  match st.join_thread(thread, session, "ember", 1L) {
+    Ok(_) => ()
+    Err(e) => panic("join_thread failed: " + e.message)
+  }
+}
+
+fn lwg_row_str(r : Map[String, base_codec::Json], key : String, fallback : String) -> String {
+  match r.get(key) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => fallback
+  }
+}
+
+fn lwg_row_i64(r : Map[String, base_codec::Json], key : String) -> Int64 {
+  match r.get(key) {
+    Some(base_codec::Json::Num(v, _)) => v.to_int64()
+    _ => panic("missing int64 col " + key)
+  }
+}
+
+fn lwg_find_sub(s : String, pat : String) -> Int {
+  let n = s.length()
+  let m = pat.length()
+  if m == 0 { return 0 }
+  if m > n { return -1 }
+  for i in 0..<(n - m + 1) {
+    if s.slice(i, i + m) == pat { return i }
+  }
+  -1
+}
+
+fn lwg_replace_all(s : String, pat : String, rep : String) -> String {
+  s.split(pat).join(rep)
+}
+
+// Fixture mirroring the legacy widget-sources DDL from `station/src/store/widget-sources.ts`
+// so production `station_store::install_legacy_edits` upgrades `widget_source_before_add`
+// into the real gated `widget_source_before_add` + `widget_source_before_gate_run` triggers.
+fn lwg_install_widget_tables_and_triggers(db : sql_db::Db) -> Unit {
+  let valid_att = "CASE WHEN json_valid(m.attachments) THEN m.attachments ELSE '[]' END"
+  let path_of = "CASE WHEN json_valid(a.value) THEN json_extract(a.value, '$.path') END"
+  let name_of = "CASE WHEN json_valid(a.value) THEN json_extract(a.value, '$.name') END"
+  let invalid = "(m.attachments IS NOT NULL AND (NOT json_valid(m.attachments) OR EXISTS (SELECT 1 FROM json_each(" + valid_att + ") a WHERE a.value IS NOT NULL AND NOT json_valid(a.value))))"
+  let ins_rows = fn(msgs : String) -> String {
+    "INSERT INTO widget_source_rows (thread,n,slot,path,at,name) SELECT m.thread, m.n, a.id, " + path_of + ", m.created_at, " + name_of +
+    " FROM (" + msgs + ") k CROSS JOIN merged m ON m.thread = k.thread AND m.n = k.n CROSS JOIN json_each(" + valid_att + ") a " +
+    "WHERE typeof(" + path_of + ") = 'text' AND NOT EXISTS (SELECT 1 FROM widget_source_rows i WHERE i.thread = m.thread AND i.n = m.n AND i.slot = a.id);"
+  }
+  let ins_inv = fn(msgs : String) -> String {
+    "INSERT INTO widget_source_invalid (thread,n) SELECT m.thread, m.n FROM (" + msgs + ") k CROSS JOIN merged m ON m.thread = k.thread AND m.n = k.n " +
+    "WHERE " + invalid + " AND NOT EXISTS (SELECT 1 FROM widget_source_invalid i WHERE i.thread = m.thread AND i.n = m.n);"
+  }
+  let changed = "(c.dirty = 1 OR c.existed IS NOT (m.n IS NOT NULL) OR c.attachments IS NOT m.attachments OR c.at IS NOT m.created_at)"
+  let changes = "SELECT c.thread, c.n FROM widget_source_changed c LEFT JOIN merged m ON m.thread = c.thread AND m.n = c.n WHERE " + changed
+  let affected = "SELECT thread,n FROM widget_source_changed WHERE dirty=1"
+  let reconcile = "UPDATE widget_source_changed SET dirty=1 WHERE (thread,n) IN (" + changes + "); " +
+  "DELETE FROM widget_source_rows WHERE (thread,n) IN (" + affected + "); " +
+  "DELETE FROM widget_source_invalid WHERE (thread,n) IN (" + affected + "); " +
+  ins_rows(affected) + " " + ins_inv(affected) + " DELETE FROM widget_source_changed WHERE thread IS NOT NULL;"
+  let old_msgs = "SELECT OLD.thread AS thread, OLD.n AS n WHERE OLD.kind = 'message' UNION SELECT OLD.thread, OLD.target WHERE OLD.target IS NOT NULL"
+  let new_msg = "SELECT NEW.thread AS thread, NEW.n AS n"
+  let after_del = "DELETE FROM widget_source_rows WHERE (thread,n) IN (" + old_msgs + "); " +
+  "DELETE FROM widget_source_invalid WHERE (thread,n) IN (" + old_msgs + "); " +
+  ins_rows(old_msgs) + " " + ins_inv(old_msgs) + " UPDATE widget_source_changed SET dirty = 1 WHERE (thread,n) IN (" + old_msgs + ");"
+  let updated = "OLD.rowid IS NOT NEW.rowid OR OLD.thread IS NOT NEW.thread OR OLD.n IS NOT NEW.n OR OLD.kind IS NOT NEW.kind OR OLD.target IS NOT NEW.target OR OLD.ts IS NOT NEW.ts OR OLD.attachments IS NOT NEW.attachments OR OLD.at IS NOT NEW.at"
+  let tracked_ins = "EXISTS (SELECT 1 FROM widget_source_scopes s WHERE s.thread=NEW.thread) OR EXISTS (SELECT 1 FROM entries e JOIN widget_source_scopes s ON s.thread=e.thread WHERE e.rowid=NEW.rowid) OR EXISTS (SELECT 1 FROM widget_source_changed)"
+  let tracked_upd = "(" + tracked_ins + ") OR EXISTS (SELECT 1 FROM widget_source_scopes s WHERE s.thread=OLD.thread)"
+  let upd_stage = "DELETE FROM widget_source_changed WHERE thread IS NOT NULL; " +
+  "INSERT INTO widget_source_changed (thread, n, existed, attachments, at, dirty) " +
+  "SELECT k.thread, k.n, m.n IS NOT NULL, m.attachments, m.created_at, 0 FROM (" +
+  "SELECT NEW.thread AS thread, NEW.n AS n WHERE NEW.kind = 'message' UNION SELECT NEW.thread, NEW.target WHERE NEW.target IS NOT NULL " +
+  "UNION SELECT e.thread, e.n FROM entries e WHERE e.thread = NEW.thread AND e.n = NEW.n AND e.kind = 'message' " +
+  "UNION SELECT e.thread, e.target FROM entries e WHERE e.thread = NEW.thread AND e.n = NEW.n AND e.target IS NOT NULL " +
+  "UNION SELECT e.thread, e.n FROM entries e WHERE NEW.ts IS NOT NULL AND e.thread = NEW.thread AND e.ts = NEW.ts AND e.kind = 'message' " +
+  "UNION SELECT e.thread, e.target FROM entries e WHERE NEW.ts IS NOT NULL AND e.thread = NEW.thread AND e.ts = NEW.ts AND e.target IS NOT NULL " +
+  "UNION SELECT e.thread, e.n FROM entries e WHERE e.rowid = NEW.rowid AND e.kind = 'message' " +
+  "UNION SELECT e.thread, e.target FROM entries e WHERE e.rowid = NEW.rowid AND e.target IS NOT NULL " +
+  "UNION SELECT OLD.thread AS thread, OLD.n AS n WHERE OLD.kind = 'message' UNION SELECT OLD.thread, OLD.target WHERE OLD.target IS NOT NULL" +
+  ") k LEFT JOIN merged m ON m.thread = k.thread AND m.n = k.n WHERE EXISTS (SELECT 1 FROM widget_source_scopes s WHERE s.thread=k.thread);"
+  // Seed a placeholder `widget_source_before_add` so production `station_store::install_legacy_edits`
+  // upgrades it into the real gated `widget_source_before_add` + `widget_source_before_gate_run`.
+  lwg_exec(
+    db,
+    "CREATE TABLE widget_source_meta (id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL) WITHOUT ROWID;" +
+    "INSERT INTO widget_source_meta VALUES(1, 1);" +
+    "CREATE TABLE widget_source_scopes (thread INTEGER PRIMARY KEY, last_n INTEGER, end_n INTEGER, complete INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE widget_source_rows (thread INTEGER NOT NULL, n INTEGER NOT NULL, slot INTEGER NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL, name, PRIMARY KEY(thread,n,slot)) WITHOUT ROWID;" +
+    "CREATE INDEX widget_source_by_path ON widget_source_rows (thread,path,at DESC,n,slot);" +
+    "CREATE TABLE widget_source_invalid (thread INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE TABLE widget_source_changed (thread INTEGER NOT NULL, n INTEGER NOT NULL, existed INTEGER NOT NULL, attachments TEXT, at INTEGER, dirty INTEGER NOT NULL, PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE TRIGGER widget_source_before_add BEFORE INSERT ON entries BEGIN SELECT 1; END;" +
+    "CREATE TRIGGER widget_source_add AFTER INSERT ON entries WHEN EXISTS (SELECT 1 FROM widget_source_changed) BEGIN " + reconcile + " END;" +
+    "CREATE TRIGGER widget_source_fast_add AFTER INSERT ON entries WHEN NEW.kind='message' AND NEW.target IS NULL " +
+    "AND EXISTS (SELECT 1 FROM widget_source_scopes WHERE thread=NEW.thread) AND NOT EXISTS (SELECT 1 FROM widget_source_changed) " +
+    "AND ((NEW.attachments IS NOT NULL AND NEW.attachments <> '[]') OR EXISTS (SELECT 1 FROM entries e WHERE e.thread=NEW.thread AND e.target=NEW.n)) " +
+    "BEGIN " + ins_rows(new_msg) + " " + ins_inv(new_msg) + " END;" +
+    "CREATE TRIGGER widget_source_before_change BEFORE UPDATE OF rowid,_rowid_,oid,thread,n,kind,target,ts,attachments,at ON entries WHEN (" + updated + ") AND (" + tracked_upd + ") BEGIN " + upd_stage + " END;" +
+    "CREATE TRIGGER widget_source_change AFTER UPDATE OF rowid,_rowid_,oid,thread,n,kind,target,ts,attachments,at ON entries WHEN (" + updated + ") AND EXISTS (SELECT 1 FROM widget_source_changed) BEGIN " + reconcile + " END;" +
+    "CREATE TRIGGER widget_source_drop AFTER DELETE ON entries WHEN EXISTS (SELECT 1 FROM widget_source_scopes WHERE thread=OLD.thread) BEGIN " + after_del + " END;" +
+    "CREATE TRIGGER widget_source_drop_thread AFTER DELETE ON threads WHEN NOT EXISTS (SELECT 1 FROM entries WHERE thread=OLD.id) BEGIN DELETE FROM widget_source_scopes WHERE thread=OLD.id; END;",
+  )
+}
+
+fn lwg_setup_old_edit_lookup(st : station_store::Store, prepared : Bool, before_widget : Option[String]) -> Unit {
+  let db = st.db
+  let seed = lwg_open_thread(db, "old-edit-seed")
+  for n in 1..<11 {
+    lwg_run(
+      db,
+      "INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(?1,?2,'message','person','p',?2)",
+      [sql_db::int64_to_json(seed), sql_db::int64_to_json(n.to_int64())],
+    )
+  }
+  lwg_exec(db, "CREATE INDEX entries_target ON entries(thread,target) WHERE target IS NOT NULL; DROP INDEX entries_edits")
+  match before_widget { Some(sql) => lwg_exec(db, sql); None => () }
+  lwg_install_widget_tables_and_triggers(db)
+  match station_store::install_legacy_edits(db, prefer_native=false) {
+    Ok(true) => ()
+    Ok(false) => panic("expected install_legacy_edits to activate legacy mode")
+    Err(e) => panic("install_legacy_edits failed: " + e.message)
+  }
+  if prepared {
+    let mut done = false
+    let mut steps = 0
+    while !done && steps < 32 {
+      steps += 1
+      match builders_legacy::edits_step(db) {
+        Ok(r) => done = r
+        Err(builders_core::StepError::Sql(e)) => panic("edits_step sql: " + e.message)
+        Err(builders_core::StepError::App(m)) => panic("edits_step app: " + m)
+        Err(builders_core::StepError::Fallback) => panic("edits_step fallback")
+      }
+    }
+    debug_assert(done, "legacy edits prepared")
+  }
+  let scanned = match db.first("SELECT scanned FROM legacy_edit_meta WHERE id=1", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "scanned")
+    _ => -1
+  }
+  debug_assert(scanned == (if prepared { 1 } else { 0 }), "scanned flag mismatch")
+}
+
+fn lwg_step_widget(db : sql_db::Db, thread : Int64) -> Unit {
+  match builders_core::widget_sources_step(db, thread, limit=128) {
+    Ok(_) => ()
+    Err(builders_core::StepError::Sql(e)) => panic("widget_sources_step sql: " + e.message)
+    Err(builders_core::StepError::App(m)) => panic("widget_sources_step app: " + m)
+    Err(builders_core::StepError::Fallback) => panic("widget_sources_step fallback")
+  }
+}
+
+fn lwg_query_pair(db : sql_db::Db, sql : String, session : String, path : String) -> String {
+  match db.first(sql, [base_codec::json_str(session), base_codec::json_str(path)]) {
+    Ok(Some(r)) => {
+      let ch = lwg_row_str(r, "channel", "")
+      let ts = lwg_row_str(r, "thread_ts", "")
+      let nm = lwg_row_str(r, "name", "<null>")
+      ch + "|" + ts + "|" + nm
+    }
+    Ok(None) => "<none>"
+    Err(e) => panic("query failed: " + e.message)
+  }
+}
+
+fn lwg_files_json(path : String, name : String) -> String {
+  "[{\"path\":\"" + path + "\",\"name\":\"" + name + "\"}]"
+}
+
+test "parity(legacy-edits-widget-gate): nested BEFORE/AFTER widget writes agree with direct trigger" {
+  let bools = [false, true]
+  let whens = ["BEFORE", "AFTER"]
+  for recursive in bools {
+    for when_kw in whens {
+      for install_first in bools {
+        let nested_sql = "CREATE TRIGGER nested_widget " + when_kw + " INSERT ON entries WHEN NEW.text='outer' BEGIN " +
+        "INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,text,at,attachments) " +
+        "VALUES(NEW.thread,NEW.n,'message','agent','a','inner',2,'[{\"path\":\"/w/item\",\"name\":\"inner\"}]'); END"
+        let run_case = fn(direct : Bool) -> (String, String) {
+          let st = lwg_open_mem()
+          let db = st.db
+          lwg_setup_old_edit_lookup(st, true, if install_first { Some(nested_sql) } else { None })
+          if direct {
+            let outer = match db.sqlite_master_sql("trigger", "widget_source_before_add") { Ok(Some(s)) => s; _ => panic("missing before_add") }
+            let gate = match db.sqlite_master_sql("trigger", "widget_source_before_gate_run") { Ok(Some(s)) => s; _ => panic("missing gate_run") }
+            let bidx = lwg_find_sub(gate, "BEGIN ")
+            debug_assert(bidx >= 0, "no BEGIN in gate")
+            let eidx = gate.length() - 4
+            let body = lwg_replace_all(gate.slice(bidx + 6, eidx), "NEW.entry_rowid", "NEW.rowid")
+            let oidx = lwg_find_sub(outer, "BEGIN ")
+            debug_assert(oidx >= 0, "no BEGIN in outer")
+            let replacement = outer.slice(0, oidx) + "BEGIN " + body + " END"
+            debug_assert(replacement != outer, "direct replacement differs from gated outer")
+            lwg_exec(db, "DROP TRIGGER widget_source_before_add; " + replacement)
+          }
+          if !install_first { lwg_exec(db, nested_sql) }
+          lwg_exec(db, "PRAGMA recursive_triggers=" + (if recursive { "ON" } else { "OFF" }))
+          let thread = lwg_open_thread(db, "nested-widget")
+          lwg_step_widget(db, thread)
+          lwg_join(st, thread, "a")
+          lwg_run(
+            db,
+            "INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,text,at,attachments) VALUES(?1,1,'message','agent','a','outer',1,'[{\"path\":\"/w/item\",\"name\":\"outer\"}]')",
+            [sql_db::int64_to_json(thread)],
+          )
+          let expected = if when_kw == "BEFORE" { "outer" } else { "inner" }
+          let got_text = match db.first("SELECT text FROM merged WHERE thread=?1 AND n=1", [sql_db::int64_to_json(thread)]) {
+            Ok(Some(r)) => lwg_row_str(r, "text", "")
+            _ => ""
+          }
+          debug_assert(got_text == expected, "merged text mismatch: " + got_text + " vs " + expected)
+          let indexed = lwg_query_pair(db, LWG_WIDGET_SOURCE, "a", "/w/item")
+          let original = lwg_query_pair(db, LWG_WIDGET_SOURCE_ORIGINAL, "a", "/w/item")
+          if recursive || when_kw == "AFTER" || !install_first {
+            debug_assert(indexed == original, "indexed vs original: " + indexed + " vs " + original)
+          }
+          st.close()
+          (indexed, original)
+        }
+        let gated_out = run_case(false)
+        let direct_out = run_case(true)
+        debug_assert(gated_out.0 == direct_out.0 && gated_out.1 == direct_out.1, "gated vs direct outcome")
+      }
+    }
+  }
+}
+
+test "parity(legacy-edits-widget-gate): replacements, IGNORE, colliding rowid, and 100-step mixed writes" {
+  let bools = [false, true]
+  for recursive in bools {
+    for prepared in bools {
+      // Part 1: replacements + IGNORE + colliding rowid in unrequested thread
+      let st = lwg_open_mem()
+      let db = st.db
+      lwg_setup_old_edit_lookup(st, prepared, None)
+      lwg_exec(db, "PRAGMA recursive_triggers=" + (if recursive { "ON" } else { "OFF" }))
+      let first = lwg_open_thread(db, "first")
+      let second = lwg_open_thread(db, "second")
+      let outside = lwg_open_thread(db, "outside")
+      lwg_step_widget(db, first)
+      lwg_join(st, first, "a")
+      lwg_step_widget(db, second)
+      lwg_join(st, second, "a")
+      let path = "/w/item.html"
+      let check = fn(expect_name : String) -> Unit {
+        let cur = lwg_query_pair(db, LWG_WIDGET_SOURCE, "a", path)
+        let orig = lwg_query_pair(db, LWG_WIDGET_SOURCE_ORIGINAL, "a", path)
+        debug_assert(cur == orig, "cur vs orig: " + cur + " vs " + orig)
+        if expect_name == "" {
+          debug_assert(cur == "<none>", "expected none, got " + cur)
+        } else {
+          debug_assert(cur.ends_with("|" + expect_name), "expected " + expect_name + ", got " + cur)
+        }
+      }
+      lwg_run(db, "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,at,attachments) VALUES(?1,1,'message',NULL,'first','agent','a',20,?2)", [sql_db::int64_to_json(first), base_codec::json_str(lwg_files_json(path, "first"))])
+      check("first")
+      lwg_run(db, "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,at,attachments) VALUES(?1,1,'message',NULL,'second','agent','a',40,?2)", [sql_db::int64_to_json(second), base_codec::json_str(lwg_files_json(path, "second"))])
+      check("second")
+      lwg_run(db, "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,at,attachments) VALUES(?1,2,'edit',1,NULL,'agent','a',50,'[]')", [sql_db::int64_to_json(second)])
+      check("first")
+      lwg_run(db, "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,at,attachments) VALUES(?1,2,'edit',1,NULL,'agent','a',60,?2)", [sql_db::int64_to_json(first), base_codec::json_str(lwg_files_json(path, "updated"))])
+      check("updated")
+      lwg_run(db, "UPDATE entries SET attachments=?1 WHERE thread=?2 AND n=2", [base_codec::json_str(lwg_files_json(path, "back")), sql_db::int64_to_json(second)])
+      check("back")
+      let rowid = match db.first("SELECT rowid FROM entries WHERE thread=?1 AND n=1", [sql_db::int64_to_json(first)]) {
+        Ok(Some(r)) => lwg_row_i64(r, "rowid")
+        _ => panic("missing rowid")
+      }
+      lwg_run(db, "INSERT OR IGNORE INTO entries(rowid,thread,n,kind,author_kind,author,at,attachments) VALUES(?1,?2,3,'message','agent','a',80,'[]')", [sql_db::int64_to_json(rowid), sql_db::int64_to_json(outside)])
+      check("back")
+      lwg_run(db, "INSERT OR REPLACE INTO entries(rowid,thread,n,kind,target,ts,author_kind,author,at,attachments) VALUES(?1,?2,4,'message',NULL,'outside','agent','a',100,'[]')", [sql_db::int64_to_json(rowid), sql_db::int64_to_json(outside)])
+      check("back")
+      lwg_run(db, "INSERT OR REPLACE INTO entries(rowid,thread,n,kind,target,ts,author_kind,author,at,attachments) VALUES(12345,?1,5,'message',NULL,'second','agent','a',90,?2)", [sql_db::int64_to_json(second), base_codec::json_str(lwg_files_json(path, "same-ts"))])
+      check("same-ts")
+      lwg_run(db, "DELETE FROM entries WHERE thread=?1 AND n=5", [sql_db::int64_to_json(second)])
+      check("")
+      st.close()
+
+      // Part 2: 100-step deterministic mixed writes (INSERT OR REPLACE / IGNORE / UPDATE OR REPLACE / DELETE)
+      let st2 = lwg_open_mem()
+      let db2 = st2.db
+      lwg_setup_old_edit_lookup(st2, prepared, None)
+      lwg_exec(db2, "PRAGMA recursive_triggers=" + (if recursive { "ON" } else { "OFF" }))
+      let t1 = lwg_open_thread(db2, "one")
+      let t2 = lwg_open_thread(db2, "two")
+      let t3 = lwg_open_thread(db2, "unrequested")
+      let threads = [t1, t2, t3]
+      lwg_step_widget(db2, t1)
+      lwg_join(st2, t1, "a")
+      lwg_step_widget(db2, t2)
+      lwg_join(st2, t2, "a")
+      let paths = ["/w/one", "/w/two", "/w/three"]
+      let mut seed : Int64 = 71239L
+      let next = fn(max : Int) -> Int {
+        seed = (seed * 1664525L + 1013904223L) & 0xFFFFFFFFL
+        (seed % max.to_int64()).to_int()
+      }
+      for _step in 0..<100 {
+        let cur_rows = match db2.all("SELECT rowid FROM entries ORDER BY rowid", []) {
+          Ok(rs) => rs
+          Err(e) => panic("select rowid: " + e.message)
+        }
+        let action = if cur_rows.length() == 0 { 0 } else { next(4) }
+        if action == 3 {
+          let rid = lwg_row_i64(cur_rows[next(cur_rows.length())], "rowid")
+          lwg_run(db2, "DELETE FROM entries WHERE rowid=?1", [sql_db::int64_to_json(rid)])
+        } else {
+          let is_edit = next(3) == 0
+          let kind = if is_edit { "edit" } else { "message" }
+          let rid = (next(25) + 1).to_int64()
+          let th = threads[next(threads.length())]
+          let nv = (next(16) - 3).to_int64()
+          let target = if is_edit { sql_db::int64_to_json((next(16) - 3).to_int64()) } else { base_codec::json_null() }
+          let ts = if next(4) == 0 { base_codec::json_str("ts-" + next(8).to_string()) } else { base_codec::json_null() }
+          let at = next(20).to_int64()
+          let att = if next(4) == 0 { "[]" } else { lwg_files_json(paths[next(paths.length())], "n" + next(9).to_string()) }
+          let args : Array[base_codec::Json] = [
+            sql_db::int64_to_json(rid),
+            sql_db::int64_to_json(th),
+            sql_db::int64_to_json(nv),
+            base_codec::json_str(kind),
+            target,
+            ts,
+            sql_db::int64_to_json(at),
+            base_codec::json_str(att),
+          ]
+          if action == 2 {
+            let old_rid = lwg_row_i64(cur_rows[next(cur_rows.length())], "rowid")
+            args.push(sql_db::int64_to_json(old_rid))
+            lwg_run(db2, "UPDATE OR REPLACE entries SET rowid=?1,thread=?2,n=?3,kind=?4,target=?5,ts=?6,at=?7,attachments=?8 WHERE rowid=?9", args)
+          } else if action == 1 {
+            lwg_run(db2, "INSERT OR IGNORE INTO entries(rowid,thread,n,kind,target,ts,author_kind,author,at,attachments) VALUES(?1,?2,?3,?4,?5,?6,'agent','a',?7,?8)", args)
+          } else {
+            lwg_run(db2, "INSERT OR REPLACE INTO entries(rowid,thread,n,kind,target,ts,author_kind,author,at,attachments) VALUES(?1,?2,?3,?4,?5,?6,'agent','a',?7,?8)", args)
+          }
+        }
+        for p in paths {
+          let a = lwg_query_pair(db2, LWG_WIDGET_SOURCE, "a", p)
+          let b = lwg_query_pair(db2, LWG_WIDGET_SOURCE_ORIGINAL, "a", p)
+          debug_assert(a == b, "mixed writes mismatch for " + p + ": " + a + " vs " + b)
+        }
+      }
+      st2.close()
+    }
+  }
+}
+
+test "parity(legacy-edits-widget-gate): another connection writes & repairs removed old edit index" {
+  // Case 1: another connection's writes run the gated old widget lookup
+  let dir1 = lrm_tmp_dir("lwg-conn")
+  let path1 = dir1 + "/station.db"
+  let st1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic(e.message) }
+  lwg_setup_old_edit_lookup(st1, true, None)
+  let t1 = lwg_open_thread(st1.db, "tracked")
+  lwg_step_widget(st1.db, t1)
+  lwg_join(st1, t1, "a")
+  let conn1 = match sql_db::Db::attach(path1) { Ok(d) => d; Err(e) => panic(e.message) }
+  lwg_run(conn1, "INSERT INTO entries(thread,n,kind,target,author_kind,author,at,attachments) VALUES(?1,1,'message',NULL,'agent','a',1,?2)", [sql_db::int64_to_json(t1), base_codec::json_str(lwg_files_json("/w/item", "message"))])
+  lwg_run(conn1, "INSERT INTO entries(thread,n,kind,target,author_kind,author,at,attachments) VALUES(?1,2,'edit',1,'agent','a',2,?2)", [sql_db::int64_to_json(t1), base_codec::json_str(lwg_files_json("/w/item", "edit"))])
+  let r1 = lwg_query_pair(st1.db, LWG_WIDGET_SOURCE, "a", "/w/item")
+  let o1 = lwg_query_pair(st1.db, LWG_WIDGET_SOURCE_ORIGINAL, "a", "/w/item")
+  debug_assert(r1 == o1 && r1.ends_with("|edit"), "cross-connection gated write: " + r1)
+  conn1.close()
+  st1.close()
+  lrm_rm_dir(dir1)
+
+  // Case 2: repairing a removed old edit index keeps tracked widget files current for another writer
+  let dir2 = lrm_tmp_dir("lwg-repair")
+  let path2 = dir2 + "/station.db"
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic(e.message) }
+  lwg_setup_old_edit_lookup(st2, true, None)
+  let t2 = lwg_open_thread(st2.db, "tracked-repair")
+  lwg_step_widget(st2.db, t2)
+  lwg_join(st2, t2, "a")
+  lwg_run(st2.db, "INSERT INTO entries(thread,n,kind,author_kind,author,at,attachments) VALUES(?1,1,'message','agent','a',1,?2)", [sql_db::int64_to_json(t2), base_codec::json_str(lwg_files_json("/w/item", "message"))])
+  let conn2 = match sql_db::Db::attach(path2) { Ok(d) => d; Err(e) => panic(e.message) }
+  lwg_exec(conn2, "DROP INDEX entries_target")
+  debug_assert(station_store::install_legacy_edits(conn2, prefer_native=false).is_ok(), "repair after DROP INDEX entries_target")
+  lwg_run(conn2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,at,attachments) VALUES(?1,2,'edit',1,'agent','a',2,?2)", [sql_db::int64_to_json(t2), base_codec::json_str(lwg_files_json("/w/item", "edited"))])
+  let r2 = lwg_query_pair(st2.db, LWG_WIDGET_SOURCE, "a", "/w/item")
+  let o2 = lwg_query_pair(st2.db, LWG_WIDGET_SOURCE_ORIGINAL, "a", "/w/item")
+  debug_assert(r2 == o2 && r2.ends_with("|edited"), "cross-connection repair write: " + r2)
+  conn2.close()
+  st2.close()
+  lrm_rm_dir(dir2)
+}

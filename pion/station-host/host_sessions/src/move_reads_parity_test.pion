@@ -1,6 +1,9 @@
 import "base_codec"
+import "host_shim"
 import "sql_db"
+import "station_jobs"
 import "station_store"
+import "station_sys"
 
 // Parity tests for station/test/move-reads-bounded.test.ts and station/test/move-db.test.ts:
 // - chat_page across key & thread chat tables (including deferred_files, entry_proposals,
@@ -116,9 +119,16 @@ test "move-reads-bounded parity: chat_page limit<=2 across seeded tables and str
   let _ = match db.run("UPDATE sessions SET archived_at = 100 WHERE key = 'chat:c-0002'", []) { Ok(_) => (); Err(e) => panic(e.message) }
   let _ = match db.run("INSERT INTO handed_over (session, station, ws, thread, there, at) VALUES ('chat:c-0003', 'peer-st', NULL, 4, 1, 1)", []) { Ok(_) => (); Err(e) => panic(e.message) }
 
-  // 1. chat_page respects limit=2 on key tables and seeded thread tables (incl. deferred_files, entry_proposals, proposal_outcomes).
+  // 1. chat_page respects limit=2 on key tables and seeded thread tables (incl. deferred_files, entry_proposals, proposal_outcomes),
+  //    and every SQL statement executed by chat_page passes zero-table-SCAN EXPLAIN QUERY PLAN (per-query observer watch).
+  let observed_sql : Array[(String, Array[base_codec::Json])] = []
+  db.set_query_observer(
+    Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+      observed_sql.push((sql, params))
+    }),
+  )
   let target_key = "chat:c-0050"
-  let key_tables = ["sessions", "turns", "runtime_sessions", "pins", "opened_chats", "deliveries"]
+  let key_tables = ["sessions", "turns", "runtime_sessions", "pins", "opened_chats", "deliveries", "usage", "usage_files", "session_usage"]
   for t in key_tables {
     let rows = match station_store::chat_page(db, t, base_codec::json_str(target_key), limit=2, keys=[target_key]) {
       Ok(rs) => rs
@@ -134,13 +144,51 @@ test "move-reads-bounded parity: chat_page limit<=2 across seeded tables and str
     }
     debug_assert(rows.length() == 2, "chat_page(" + t + ") returned exact page of 2 rows")
   }
-  let extra_thread_tables = ["threads", "thread_sessions", "letters", "closed_cards"]
+  let extra_thread_tables = [
+    "threads", "thread_sessions", "letters", "closed_cards",
+    "reads", "hidden_chats", "shown_chats", "muted_chats", "kept_chats", "dismissed",
+  ]
   for t in extra_thread_tables {
     let rows = match station_store::chat_page(db, t, sql_db::int64_to_json(target_thread), limit=2, keys=[target_key]) {
       Ok(rs) => rs
       Err(e) => panic("chat_page(" + t + ") failed: " + e.message)
     }
     debug_assert(rows.length() <= 2, "chat_page limit on " + t)
+  }
+  // sessions_of_connect bounded indexed read (page size 2, cursor pagination)
+  let conn_page1 = match station_store::sessions_of_connect(db, "chat", 2) {
+    Ok(ks) => ks
+    Err(e) => panic("sessions_of_connect page 1 failed: " + e.message)
+  }
+  debug_assert(conn_page1.length() == 2, "sessions_of_connect page 1 returns 2 keys")
+  let conn_page2 = match station_store::sessions_of_connect(db, "chat", 2, after=conn_page1[1]) {
+    Ok(ks) => ks
+    Err(e) => panic("sessions_of_connect page 2 failed: " + e.message)
+  }
+  debug_assert(conn_page2.length() == 2 && conn_page2[0] > conn_page1[1], "sessions_of_connect page 2 advances strictly past cursor")
+  db.set_query_observer(None)
+  debug_assert(observed_sql.length() >= 23, "query observer captured every CHAT_TABLES chat_page SQL statement: " + observed_sql.length().to_string())
+  let store_tables = [
+    "letter_deliveries", "threads", "sessions", "thread_sessions", "entries", "letters",
+    "turns", "runtime_sessions", "closed_cards", "entry_proposals", "proposal_outcomes",
+    "deferred_files", "reads", "hidden_chats", "shown_chats", "muted_chats", "kept_chats",
+    "dismissed", "pins", "opened_chats", "deliveries", "usage", "usage_files",
+    "session_usage", "handed_over",
+  ]
+  for pair in observed_sql {
+    let (sql, params) = pair
+    let details = eqp_details(db, sql, params)
+    let is_viewers_cte = sql.contains("WITH RECURSIVE viewers")
+    for d in details {
+      if d.starts_with("SCAN ") && !(is_viewers_cte && d.contains("USING COVERING INDEX sqlite_autoindex_")) {
+        let rest = d.slice(5, d.length())
+        let sp = rest.index_of(" ")
+        let tbl = if sp > 0 { rest.slice(0, sp) } else { rest }
+        if store_tables.contains(tbl) {
+          panic("chat_page query performed forbidden store table SCAN: " + d + " in SQL: " + sql)
+        }
+      }
+    }
   }
 
   // 2. Production LIVE_PROFILE_OF_SESSION_SQL: PK seek on s(key=?) + handed_over PK seek, zero SCAN.
@@ -289,4 +337,112 @@ test "move-db parity: station_store::Store reads back sessions, threads, thread_
   debug_assert(text_column(entries[1], "text") == "second message", "entry 2 text")
 
   db.close()
+}
+
+test "move-db parity: ember to chat normalization, idempotent duplicate ts, and file-backed reopen roundtrip" {
+  let dir = station_sys::tmpdir() + "/host-sessions-movedb-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir move-db dir")
+  let db_path = dir + "/stillfail.db"
+  let at = 1700000000000L
+  let key = "chat:c-0123456789abcdef0123456789abcdef"
+  let ws_dir = dir + "/sessions/chat/c-0123456789abcdef0123456789abcdef/workspace"
+
+  // Initialize real station schema with Store::open, close, then write via Store APIs with legacy "ember".
+  let init_store = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  init_store.db.close()
+
+  let writer = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  match writer.insert_session(station_store::NewSession::{
+    key: key,
+    connect: "ember",
+    sess_scope: "thread",
+    title: Some("seeded test 0"),
+    created_by: None,
+    created_by_sub: None,
+    runtime: "claude",
+    profile: "cc",
+    model: None,
+    effort: None,
+    workspace: ws_dir,
+    cwd: None,
+    token: "tok-move-db-test",
+    created_at: at,
+    last_active_at: at,
+    ws: Some("ws-home"),
+    told_notes: 0L,
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+
+  let tid1 = match writer.ensure_thread("ember", "CHAT", "1700000000.000000", Some("seeded test 0"), Some("alice@example.test"), at) {
+    Ok(id) => id
+    Err(e) => panic(e.message)
+  }
+  debug_assert(tid1 > 0L, "thread id > 0")
+  // Re-opening the same thread with "chat" returns the existing row id and preserves original metadata.
+  let tid2 = match writer.ensure_thread("chat", "CHAT", "1700000000.000000", Some("other title"), Some("bob@example.test"), at + 1L) {
+    Ok(id) => id
+    Err(e) => panic(e.message)
+  }
+  debug_assert(tid2 == tid1, "re-opening normalized chat thread returns existing id")
+
+  // Joining with "ember" then idempotently with "chat" creates one membership normalized to "chat".
+  match writer.join_thread(tid1, key, "ember", at) { Ok(_) => (); Err(e) => panic(e.message) }
+  match writer.join_thread(tid1, key, "chat", at + 1L) { Ok(_) => (); Err(e) => panic(e.message) }
+
+  let (n1, fresh1) = match writer.insert_message(station_store::NewMessage::{
+    thread: tid1, ts: Some("1700000000.0000000"), author_kind: "person", author: "alice@example.test",
+    agent_identity: None, text: Some("first message"), attachments: None, quotes: None, declared: None,
+    client: None, card: None, options: None, proposal: None, at: at + 10L,
+  }) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(n1 == 1L && fresh1, "first message n=1 fresh=true")
+
+  // Duplicate ts is idempotent and returns original n with fresh=false.
+  let (n1_dup, fresh_dup) = match writer.insert_message(station_store::NewMessage::{
+    thread: tid1, ts: Some("1700000000.0000000"), author_kind: "person", author: "alice@example.test",
+    agent_identity: None, text: Some("duplicate"), attachments: None, quotes: None, declared: None,
+    client: None, card: None, options: None, proposal: None, at: at + 20L,
+  }) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(n1_dup == 1L && !fresh_dup, "duplicate ts returns original n=1 fresh=false")
+
+  let (n2, fresh2) = match writer.insert_message(station_store::NewMessage::{
+    thread: tid1, ts: Some("1700000000.0000001"), author_kind: "person", author: "alice@example.test",
+    agent_identity: None, text: Some("second message"), attachments: None, quotes: None, declared: None,
+    client: None, card: None, options: None, proposal: None, at: at + 30L,
+  }) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(n2 == 2L && fresh2, "second message n=2 fresh=true")
+  writer.db.close()
+
+  // Reopen with Store::open and verify every row without schema or normalization discrepancies.
+  let reader = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let sess = match reader.get_session(key) { Ok(Some(s)) => s; Ok(None) => panic("missing session"); Err(e) => panic(e.message) }
+  debug_assert(sess.connect == "chat", "session connect normalized ember -> chat")
+  debug_assert(sess.sess_scope == "thread", "session scope thread")
+  debug_assert(sess.title == Some("seeded test 0"), "session title")
+  debug_assert(sess.runtime == "claude" && sess.profile == "cc", "runtime & profile")
+  debug_assert(sess.ws == Some("ws-home"), "ws-home")
+
+  let thr = match reader.get_thread(tid1) { Ok(Some(t)) => t; Ok(None) => panic("missing thread"); Err(e) => panic(e.message) }
+  debug_assert(thr.surface == "chat", "thread surface normalized ember -> chat")
+  debug_assert(thr.title == Some("seeded test 0"), "thread title preserved")
+  debug_assert(thr.created_by == Some("alice@example.test"), "thread created_by preserved")
+
+  let memberships = match reader.db.all(
+    "SELECT thread, connect FROM thread_sessions WHERE session=?1 AND left_at IS NULL",
+    [base_codec::json_str(key)],
+  ) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(memberships.length() == 1, "single thread membership")
+  debug_assert(text_column(memberships[0], "connect") == "chat", "membership connect normalized ember -> chat")
+
+  let entries = match reader.db.all(
+    "SELECT n, text, author_kind, author FROM entries WHERE thread=?1 ORDER BY n",
+    [sql_db::int64_to_json(tid1)],
+  ) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(entries.length() == 2, "exactly 2 entries (duplicate ts ignored)")
+  debug_assert(match sql_db::row_val(entries[0], "n") { Num(v, _) => v.to_int() == 1; _ => false }, "entry 1 n == 1")
+  debug_assert(text_column(entries[0], "text") == "first message" && text_column(entries[0], "author_kind") == "person" && text_column(entries[0], "author") == "alice@example.test", "entry 1 exact")
+  debug_assert(match sql_db::row_val(entries[1], "n") { Num(v, _) => v.to_int() == 2; _ => false }, "entry 2 n == 2")
+  debug_assert(text_column(entries[1], "text") == "second message", "entry 2 exact")
+
+  reader.db.close()
+  debug_assert((station_jobs::sys_fs().remove_dir_all)(dir), "cleanup move-db dir")
+  debug_assert(!(station_jobs::sys_fs().exists)(dir), "move-db dir removed")
 }

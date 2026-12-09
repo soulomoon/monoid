@@ -1,7 +1,7 @@
 // How far the control plane's gateway may go on this machine (the device tools, src/device/tools.ts): GET says it to
 // any member; PUT `{access}` (off | read | full) is for the workspace's owners and admins. Kept in config.json
 // (`tools.access`).
-import { type Answer, type Request, error, json } from "../request.ts";
+import { type Answer, type Request, error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { managesStation } from "../../mesh/credential.ts";
 import type { ConfigFile } from "../../ops/config.ts";
@@ -31,7 +31,7 @@ export const routes = ({ config, changed }: ToolsDeps): Route[] => [
       try {
         asked = JSON.parse(r.body.toString("utf8") || "{}")?.access;
       } catch {
-        return error(400, "invalid JSON");
+        return genericError(400, "invalid JSON");
       }
       if (typeof asked !== "string" || !ACCESS.includes(asked as Access)) return error(400, `access is one of ${ACCESS.join(", ")}`);
       try {

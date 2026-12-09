@@ -1,0 +1,394 @@
+import "base_codec"
+import "host_runtime"
+import "host_vault"
+import "sql_db"
+import "station_store"
+
+fn scm_db() -> sql_db::Db {
+  let db = si_open_store()
+  match db.exec(
+    "CREATE TABLE IF NOT EXISTS adb_requests (id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS password_requests (id TEXT PRIMARY KEY, ws TEXT NOT NULL, session TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS rig_requests (id TEXT PRIMARY KEY, ws TEXT NOT NULL, session TEXT NOT NULL, rig TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS vault_requests (ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, thread INTEGER, card_ts TEXT, PRIMARY KEY(ws, id));" +
+    "CREATE TABLE IF NOT EXISTS signin_asks (id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);" +
+    "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,created_at,last_active_at,ws) VALUES" +
+    "('a','app','claude','cc','/w/a','a','chat',1,1,'work')," +
+    "('b','app','claude','cc','/w/b','b','chat',1,1,'work')," +
+    "('c','app','claude','cc','/w/c','c','chat',1,1,'work')," +
+    "('d','app','claude','cc','/w/d','d','chat',1,1,'work');" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES" +
+    "(1,'chat','Ca','1.1',1),(2,'chat','Cb','1.1',1),(3,'chat','Cc','1.1',1),(4,'chat','Cd','1.1',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES" +
+    "(1,'a','app',1),(2,'b','app',1),(3,'c','app',1),(4,'d','app',1);",
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("scm_db seed: " + e.message)
+  }
+  dh_check(station_store::install_card_outbox(db).is_ok(), "card_outbox")
+  db
+}
+
+fn scm_drain_outbox(db : sql_db::Db, now_ms : Int64) -> Unit {
+  let worker = CardOutcomeWorker::new()
+  worker.set_ready(true, now_ms)
+  worker.wake(now_ms)
+  let _ = worker.tick(
+    db,
+    now_ms,
+    fn(item : station_store::CardOutcome) -> Result[station_store::RestateResult, sql_db::SqlError] {
+      station_store::restate_queued_card(db, item, now_ms)
+    },
+    fn(item : station_store::CardOutcome, p : station_store::CardEditPrepared) -> Result[station_store::RestateResult, sql_db::SqlError] {
+      station_store::restate_queued_card(db, item, now_ms, prepared=Some(p))
+    },
+    fn(_k : String, _item : station_store::CardOutcome) -> Bool { false },
+  )
+}
+
+fn scm_waiting_in(db : sql_db::Db, thread : Int64) -> Bool {
+  match db.first("SELECT 1 FROM pending_system_cards WHERE thread=?1 LIMIT 1", [base_codec::json_int64(thread)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn scm_closed_in(db : sql_db::Db, thread : Int64) -> Bool {
+  match db.first("SELECT 1 FROM closed_cards WHERE thread=?1 LIMIT 1", [base_codec::json_int64(thread)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn scm_last_outcome_status(db : sql_db::Db, thread : Int64, field_name : String) -> String {
+  match db.first("SELECT card FROM entries WHERE thread=?1 AND kind='edit' ORDER BY n DESC LIMIT 1", [base_codec::json_int64(thread)]) {
+    Ok(Some(r)) => match base_codec::json_parse(text_column(r, "card")) {
+      Ok(j) => field(prop(prop(j, field_name), "outcome"), "status")
+      Err(_) => ""
+    }
+    _ => ""
+  }
+}
+
+test "parity(system-cards-start): failing settlement pass does not block startup or deadline arming" {
+  let db = scm_db()
+  let now = 1800000000000L
+  // Break waiting_system_cards by dropping pending_system_cards so the first pass hits a SQL error.
+  dh_check(db.exec("DROP TABLE pending_system_cards;").is_ok(), "drop pending_system_cards")
+  let seen = ScSeen::{ closed: [], told: [], expired: [] }
+  let d = SystemCardsDeps::{
+    db: db,
+    home: "work",
+    station: "",
+    kinds: ["adb", "password", "rig", "vault", "signin"],
+    login_runs: fn(_ : String) -> Bool { false },
+    vault_save_lost: fn(_ws : String, _id : String, _b : base_codec::Json) -> Bool { false },
+    expire: fn(_ : WaitingCard, _ : Int64) -> Bool { false },
+    closed: fn(card : WaitingCard) -> Unit { seen.closed.push(card.request.id) },
+    notify: fn(_ : String, _ : String) -> Unit { () },
+    quiet: true,
+    tell: fn(s : String, t : String) -> Unit { seen.told.push(s + ": " + t) },
+  }
+  let clock = SystemCardsClock::new()
+  dh_check(clock.first(), "starts in first=true state")
+  clock.tick(d, now)
+  dh_check(!clock.first(), "first pass completed without blocking startup")
+  dh_check(clock.delay(now) == SYSTEM_CARD_RETRY_MS, "failed read arms retry deadline instead of throwing")
+
+  // Restore pending_system_cards, drop password_requests so card_standing returns Unknown for password
+  // while vault still settles and arms its own deadline.
+  dh_check(db.exec(
+    "CREATE TABLE pending_system_cards (thread INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(thread, n));" +
+    "DROP TABLE password_requests;",
+  ).is_ok(), "restore pending_system_cards")
+  dh_check(db.run(
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES(1,1,'c1','message','agent','a','pw',?1,'{\"type\":\"options\",\"password\":{\"request\":\"pw1\"}}')",
+    [base_codec::json_int64(now)],
+  ).is_ok(), "insert pw card")
+  dh_check(db.run(
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES(2,1,'c2','message','agent','b','v',?1,'{\"type\":\"options\",\"vault\":{\"request\":\"v_gone\"}}')",
+    [base_codec::json_int64(now)],
+  ).is_ok(), "insert vault card")
+  dh_check(db.exec("INSERT OR IGNORE INTO pending_system_cards VALUES(1,1),(2,1);").is_ok(), "index cards")
+
+  let d_run = SystemCardsDeps::{ ..d, quiet: false }
+  clock.tick(d_run, now + SYSTEM_CARD_RETRY_MS)
+  dh_check(seen.closed == ["v_gone"], "vault card still settled even when password table missing")
+  dh_check(seen.told.length() == 1 && seen.told[0].contains("vault request v_gone was closed"), "vault agent notified")
+  dh_check(scm_waiting_in(db, 1L), "unknown password card left untouched rather than crashing")
+  db.close()
+}
+
+test "parity(adb-rig-signin-vault-stranded): stranded cards and quiet start vs live expiry" {
+  let db = scm_db()
+  let day = 86400L * 1000L
+  let now = 1800000000000L
+  let now_sec = now / 1000L
+  let box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(32)
+  let box = match box_res { Ok(b) => b; Err(e) => panic(e) }
+
+  // 1. Stranded adb + rig cards (old >= 24h quiet, fresh < 24h notified, later settle notified).
+  dh_check(db.run(
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES" +
+    "(1,1,'a-old','message','agent','a','adb',?1,'{\"type\":\"options\",\"adb\":{\"request\":\"adb_old\"}}')," +
+    "(2,1,'a-new','message','agent','b','adb',?2,'{\"type\":\"options\",\"adb\":{\"request\":\"adb_new\"}}')," +
+    "(3,1,'r-old','message','agent','c','rig',?1,'{\"type\":\"options\",\"rig\":{\"request\":\"rig_old\"}}')," +
+    "(4,1,'r-new','message','agent','d','rig',?2,'{\"type\":\"options\",\"rig\":{\"request\":\"rig_new\"}}')",
+    [base_codec::json_int64(now - day), base_codec::json_int64(now - 3600000L)],
+  ).is_ok(), "seed stranded adb+rig")
+  let seen = ScSeen::{ closed: [], told: [], expired: [] }
+  let d_start = SystemCardsDeps::{
+    db: db,
+    home: "work",
+    station: "",
+    kinds: ["adb", "rig", "signin", "vault"],
+    login_runs: fn(_ : String) -> Bool { false },
+    vault_save_lost: fn(_ws : String, _id : String, _b : base_codec::Json) -> Bool { false },
+    expire: fn(_ : WaitingCard, _ : Int64) -> Bool { false },
+    closed: fn(card : WaitingCard) -> Unit { seen.closed.push(card.request.kind + ":" + card.request.id) },
+    notify: fn(_ : String, _ : String) -> Unit { () },
+    quiet: true,
+    tell: fn(s : String, t : String) -> Unit { seen.told.push(s + ": " + t) },
+  }
+  let s1 = settle_system_cards(d_start, now)
+  dh_check(s1.closed == 4, "all 4 stranded adb/rig cards closed")
+  dh_check(seen.told.length() == 2, "only 2 fresh stranded cards notified on quiet start")
+  dh_check(seen.told[0].contains("adb request adb_new was closed") && seen.told[1].contains("rig request rig_new was closed"), "fresh notices match")
+
+  // Later stranded rig/adb cards notify even if old.
+  dh_check(db.run(
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES" +
+    "(1,2,'a-later','message','agent','a','adb',?1,'{\"type\":\"options\",\"adb\":{\"request\":\"adb_later\"}}')," +
+    "(3,2,'r-later','message','agent','c','rig',?1,'{\"type\":\"options\",\"rig\":{\"request\":\"rig_later\"}}')",
+    [base_codec::json_int64(now)],
+  ).is_ok(), "seed later stranded")
+  let d_run = SystemCardsDeps::{ ..d_start, quiet: false }
+  let s2 = settle_system_cards(d_run, now)
+  dh_check(s2.closed == 2 && seen.told.length() == 4, "later stranded cards notify")
+
+  // 3. Sign-in standing: person and done+save kept, denied closed; quiet startup expiry vs live 24h expiry.
+  dh_check(db.run(
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES" +
+    "(1,3,'si-person','message','agent','a','si',?1,'{\"type\":\"options\",\"signin\":{\"id\":\"si_person\"}}')," +
+    "(1,4,'si-keep','message','agent','a','si',?1,'{\"type\":\"options\",\"signin\":{\"id\":\"si_keep\"}}')," +
+    "(1,5,'si-denied','message','agent','a','si',?1,'{\"type\":\"options\",\"signin\":{\"id\":\"si_denied\"}}')," +
+    "(2,2,'si-old','message','agent','b','si',?2,'{\"type\":\"options\",\"signin\":{\"id\":\"si_old\"}}')," +
+    "(2,3,'si-live','message','agent','b','si',?1,'{\"type\":\"options\",\"signin\":{\"id\":\"si_live\"}}')",
+    [base_codec::json_int64(now - 60000L), base_codec::json_int64(now - day - 10000L)],
+  ).is_ok(), "seed signin cards")
+  dh_check(db.run(
+    "INSERT INTO signin_asks VALUES" +
+    "('si_person','a','pat@example.com','person','{\"id\":\"si_person\",\"session\":\"a\",\"owner\":\"pat@example.com\",\"site\":\"github.com\",\"thread\":1,\"cardTs\":\"si-person\",\"status\":\"person\",\"at\":1}')," +
+    "('si_keep','a','pat@example.com','done','{\"id\":\"si_keep\",\"session\":\"a\",\"owner\":\"pat@example.com\",\"site\":\"github.com\",\"thread\":1,\"cardTs\":\"si-keep\",\"status\":\"done\",\"save\":\"r_save\",\"at\":1}')," +
+    "('si_denied','a','pat@example.com','denied','{\"id\":\"si_denied\",\"session\":\"a\",\"owner\":\"pat@example.com\",\"site\":\"github.com\",\"thread\":1,\"cardTs\":\"si-denied\",\"status\":\"denied\",\"at\":1}')," +
+    "('si_old','b','pat@example.com','pending',?1)," +
+    "('si_live','b','pat@example.com','pending',?2)",
+    [
+      base_codec::json_str("{\"id\":\"si_old\",\"session\":\"b\",\"owner\":\"pat@example.com\",\"site\":\"github.com\",\"thread\":2,\"cardTs\":\"si-old\",\"status\":\"pending\",\"at\":" + (now_sec - 86410L).to_string() + "}"),
+      base_codec::json_str("{\"id\":\"si_live\",\"session\":\"b\",\"owner\":\"pat@example.com\",\"site\":\"github.com\",\"thread\":2,\"cardTs\":\"si-live\",\"status\":\"pending\",\"at\":" + (now_sec - 60L).to_string() + "}"),
+    ],
+  ).is_ok(), "seed signin rows")
+
+  // 4. Vault startup quiet expiry vs live 24h expiry.
+  dh_check(db.run(
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES" +
+    "(3,3,'v-old','message','agent','c','v',?1,'{\"type\":\"options\",\"vault\":{\"request\":\"v_old\"}}')," +
+    "(4,2,'v-live','message','agent','d','v',?2,'{\"type\":\"options\",\"vault\":{\"request\":\"v_live\"}}')",
+    [base_codec::json_int64(now - day - 10000L), base_codec::json_int64(now - 60000L)],
+  ).is_ok(), "seed vault cards")
+  dh_check(db.run(
+    "INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES" +
+    "('work','v_old','c','pending',?1,3,'v-old')," +
+    "('work','v_live','d','pending',?2,4,'v-live')",
+    [
+      base_codec::json_str("{\"ws\":\"work\",\"id\":\"v_old\",\"session\":\"c\",\"vault\":\"plain\",\"owner\":\"pat@example.com\",\"item\":\"OldKey\",\"at\":" + (now_sec - 86410L).to_string() + ",\"status\":\"pending\"}"),
+      base_codec::json_str("{\"ws\":\"work\",\"id\":\"v_live\",\"session\":\"d\",\"vault\":\"plain\",\"owner\":\"pat@example.com\",\"item\":\"LiveKey\",\"at\":" + (now_sec - 60L).to_string() + ",\"status\":\"pending\"}"),
+    ],
+  ).is_ok(), "seed vault rows")
+
+  let told_exp : Array[String] = []
+  let make_deps = fn(quiet : Bool) -> SystemCardsDeps {
+    let exp_notify = fn(session : String, text : String) -> Unit { if !quiet { told_exp.push(session + ": " + text) } }
+    SystemCardsDeps::{
+      db: db,
+      home: "work",
+      station: "",
+      kinds: ["signin", "vault"],
+      login_runs: fn(_ : String) -> Bool { false },
+      vault_save_lost: fn(_ws : String, _id : String, _b : base_codec::Json) -> Bool { false },
+      expire: fn(card : WaitingCard, t : Int64) -> Bool {
+        if card.request.kind == "signin" {
+          signin_expire_due(db, t, card.request.id, box, exp_notify)
+        } else if card.request.kind == "vault" {
+          scm_expire_generic(db, "vault_requests", "vault", "expired", card, t, exp_notify)
+        } else { false }
+      },
+      closed: fn(_ : WaitingCard) -> Unit { () },
+      notify: exp_notify,
+      quiet: quiet,
+      tell: fn(_ : String, _ : String) -> Unit { () },
+    }
+  }
+
+  let clock = SystemCardsClock::new()
+  clock.tick(make_deps(true), now)
+  // Quiet start: si_old and v_old expired quietly (0 notices); si_denied closed; si_person, si_keep, si_live, v_live kept.
+  dh_check(told_exp.length() == 0, "quiet startup expiry emits zero agent notices")
+  dh_check(match db.first("SELECT status FROM signin_asks WHERE id='si_old'", []) { Ok(Some(r)) => text_column(r, "status") == "expired"; _ => false }, "si_old expired")
+  dh_check(match db.first("SELECT status FROM signin_asks WHERE id='si_live'", []) { Ok(Some(r)) => text_column(r, "status") == "pending"; _ => false }, "si_live still pending")
+  dh_check(match db.first("SELECT status FROM vault_requests WHERE id='v_old'", []) { Ok(Some(r)) => text_column(r, "status") == "expired"; _ => false }, "v_old expired")
+  dh_check(match db.first("SELECT status FROM vault_requests WHERE id='v_live'", []) { Ok(Some(r)) => text_column(r, "status") == "pending"; _ => false }, "v_live still pending")
+  dh_check(match db.first("SELECT COUNT(*) AS n FROM pending_system_cards WHERE thread=1 AND n IN (3,4)", []) { Ok(Some(r)) => int_column(r, "n") == 2L; _ => false }, "si_person and si_keep kept")
+  dh_check(match db.first("SELECT 1 FROM closed_cards WHERE thread=1 AND n=5", []) { Ok(Some(_)) => true; _ => false }, "si_denied closed")
+
+  // Post-start live 24h expiry: si_live and v_live expire and notify their agents once each.
+  clock.tick(make_deps(false), now + day)
+  dh_check(match db.first("SELECT status FROM signin_asks WHERE id='si_live'", []) { Ok(Some(r)) => text_column(r, "status") == "expired"; _ => false }, "si_live expired at 24h")
+  dh_check(match db.first("SELECT status FROM vault_requests WHERE id='v_live'", []) { Ok(Some(r)) => text_column(r, "status") == "expired"; _ => false }, "v_live expired at 24h")
+  dh_check(told_exp.length() == 2, "both live expiries notified agent once each")
+  dh_check(told_exp[0].contains("si_live") && told_exp[1].contains("v_live"), "live notices name request ids")
+  box.stop()
+  db.close()
+}
+
+fn scm_expire_generic(db : sql_db::Db, table : String, field_name : String, ended : String, card : WaitingCard, now_ms : Int64, notify : (String, String) -> Unit) -> Bool {
+  let id = card.request.id
+  let outcome = base_codec::json_stringify(base_codec::json_obj([("status", base_codec::json_str(ended))]))
+  let ok = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let ch = t.run("UPDATE " + table + " SET status=?1 WHERE id=?2 AND status='pending'", [base_codec::json_str(ended), base_codec::json_str(id)])?
+    if ch == 0 { return Ok(false) }
+    let _ = t.run("INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,?3,?4)", [base_codec::json_int64(card.thread), base_codec::json_int64(card.n), base_codec::json_str(card.author), base_codec::json_int64(now_ms)])?
+    let _ = station_store::enqueue_card_outcome(t, card.thread, card.ts, card.author, field_name, true, outcome)?
+    Ok(true)
+  })
+  match ok {
+    Ok(true) => { notify(card.author, field_name + " request " + id + " " + ended); true }
+    _ => false
+  }
+}
+
+test "parity(system-cards-e2e): full 5-kind matrix (adb, password, rig, vault, signin) x 4 cases through CardOutcomeWorker" {
+  let hour = 3600L * 1000L
+  let day = 24L * hour
+  let t0 = 1800000000000L
+  let t_start = t0 + 25L * hour
+  let t_start_sec = t_start / 1000L
+  let kinds : Array[(String, String)] = [
+    ("adb", "denied"),
+    ("password", "expired"),
+    ("rig", "denied"),
+    ("vault", "expired"),
+    ("signin", "expired"),
+  ]
+  for pair in kinds {
+    let (kind, ended) = pair
+    let db = scm_db()
+    let box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(32)
+    let box = match box_res { Ok(b) => b; Err(e) => panic(e) }
+
+    let card_json = fn(id : String) -> String {
+      if kind == "signin" {
+        "{\"type\":\"options\",\"options\":[],\"signin\":{\"id\":\"" + id + "\",\"site\":\"e2e.test\"}}"
+      } else {
+        "{\"type\":\"options\",\"options\":[],\"" + kind + "\":{\"request\":\"" + id + "\"}}"
+      }
+    }
+    // a: old stranded (25h), b: pre-expired (25h), c: live (13h), d: fresh stranded (13h)
+    let items : Array[(Int, String, String, Int64)] = [
+      (1, "a", "ra", t0),
+      (2, "b", "rb", t0),
+      (3, "c", "rc", t0 + 12L * hour),
+      (4, "d", "rd", t0 + 12L * hour),
+    ]
+    for it in items {
+      let (tid, who, id, at_ms) = it
+      dh_check(db.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES(?1,1,?2,'message','agent',?3,'card',?4,?5)",
+        [base_codec::json_int(tid), base_codec::json_str("9." + who), base_codec::json_str(who), base_codec::json_int64(at_ms), base_codec::json_str(card_json(id))],
+      ).is_ok(), kind + " card " + who)
+    }
+    // Insert pending request rows for b (25h old) and c (13h old); a and d have no request rows (stranded).
+    for pair_req in [("b", "rb", 2, t_start_sec - 25L * 3600L), ("c", "rc", 3, t_start_sec - 13L * 3600L)] {
+      let (who, id, tid, at_sec) = pair_req
+      let ts = "9." + who
+      if kind == "adb" {
+        let body = "{\"id\":\"" + id + "\",\"session\":\"" + who + "\",\"owner\":\"pat@example.com\",\"at\":" + at_sec.to_string() + ",\"status\":\"pending\",\"thread\":" + tid.to_string() + ",\"cardTs\":\"" + ts + "\"}"
+        dh_check(db.run("INSERT INTO adb_requests VALUES(?1,?2,'pat@example.com','pending',?3)", [base_codec::json_str(id), base_codec::json_str(who), base_codec::json_str(body)]).is_ok(), "adb row")
+      } else if kind == "password" {
+        let body = "{\"id\":\"" + id + "\",\"ws\":\"work\",\"session\":\"" + who + "\",\"owner\":\"pat@example.com\",\"at\":" + at_sec.to_string() + ",\"status\":\"pending\"}"
+        dh_check(db.run("INSERT INTO password_requests VALUES(?1,'work',?2,'pat@example.com','pending',?3,?4)", [base_codec::json_str(id), base_codec::json_str(who), base_codec::json_int64(at_sec), base_codec::json_str(body)]).is_ok(), "pw row")
+      } else if kind == "rig" {
+        let body = "{\"id\":\"" + id + "\",\"ws\":\"work\",\"session\":\"" + who + "\",\"rig\":\"aa\",\"owner\":\"pat@example.com\",\"at\":" + at_sec.to_string() + ",\"status\":\"pending\"}"
+        dh_check(db.run("INSERT INTO rig_requests VALUES(?1,'work',?2,'aa','pat@example.com','pending',?3)", [base_codec::json_str(id), base_codec::json_str(who), base_codec::json_str(body)]).is_ok(), "rig row")
+      } else if kind == "vault" {
+        let body = "{\"ws\":\"work\",\"id\":\"" + id + "\",\"session\":\"" + who + "\",\"vault\":\"plain\",\"owner\":\"pat@example.com\",\"item\":\"Prod\",\"at\":" + at_sec.to_string() + ",\"status\":\"pending\"}"
+        dh_check(db.run("INSERT INTO vault_requests VALUES('work',?1,?2,'pending',?3,?4,?5)", [base_codec::json_str(id), base_codec::json_str(who), base_codec::json_str(body), base_codec::json_int(tid), base_codec::json_str(ts)]).is_ok(), "vault row")
+      } else {
+        let body = "{\"id\":\"" + id + "\",\"session\":\"" + who + "\",\"owner\":\"pat@example.com\",\"site\":\"e2e.test\",\"thread\":" + tid.to_string() + ",\"cardTs\":\"" + ts + "\",\"status\":\"pending\",\"at\":" + at_sec.to_string() + "}"
+        dh_check(db.run("INSERT INTO signin_asks VALUES(?1,?2,'pat@example.com','pending',?3)", [base_codec::json_str(id), base_codec::json_str(who), base_codec::json_str(body)]).is_ok(), "signin row")
+      }
+    }
+
+    // Before start: all 4 wait, none closed.
+    for tid in [1L, 2L, 3L, 4L] {
+      dh_check(scm_waiting_in(db, tid) && !scm_closed_in(db, tid), kind + ": waits before start")
+    }
+
+    let told : Array[(String, String)] = []
+    let make_deps = fn(quiet : Bool) -> SystemCardsDeps {
+      let exp_notify = fn(s : String, t : String) -> Unit { if !quiet { told.push((s, t)) } }
+      SystemCardsDeps::{
+        db: db,
+        home: "work",
+        station: "",
+        kinds: [kind],
+        login_runs: fn(_ : String) -> Bool { false },
+        vault_save_lost: fn(_ws : String, _id : String, _b : base_codec::Json) -> Bool { false },
+        expire: fn(card : WaitingCard, t : Int64) -> Bool {
+          if kind == "vault" {
+            scm_expire_generic(db, "vault_requests", "vault", "expired", card, t, exp_notify)
+          } else if kind == "signin" {
+            signin_expire_due(db, t, card.request.id, box, exp_notify)
+          } else if kind == "adb" {
+            scm_expire_generic(db, "adb_requests", "adb", "denied", card, t, exp_notify)
+          } else if kind == "password" {
+            scm_expire_generic(db, "password_requests", "password", "expired", card, t, exp_notify)
+          } else {
+            scm_expire_generic(db, "rig_requests", "rig", "denied", card, t, exp_notify)
+          }
+        },
+        closed: fn(_ : WaitingCard) -> Unit { () },
+        notify: exp_notify,
+        quiet: quiet,
+        tell: fn(s : String, t : String) -> Unit { told.push((s, t)) },
+      }
+    }
+
+    // Quiet start at t_start: a (old stranded) quiet, b (pre-expired) quiet via outbox, d (fresh stranded) told, c kept.
+    let clock = SystemCardsClock::new()
+    clock.tick(make_deps(true), t_start)
+    scm_drain_outbox(db, t_start)
+    for tid in [1L, 2L, 4L] {
+      dh_check(scm_closed_in(db, tid) && !scm_waiting_in(db, tid), kind + ": a/b/d closed on start")
+    }
+    dh_check(scm_waiting_in(db, 3L) && !scm_closed_in(db, 3L), kind + ": c kept on start")
+    dh_check(told.length() == 1 && told[0].0 == "d" && told[0].1.contains("rd was closed"), kind + ": only d notified on start")
+    dh_check(scm_last_outcome_status(db, 2L, kind) == ended, kind + ": b outcome replayed by CardOutcomeWorker")
+    dh_check(match station_store::card_outcome_heads(db, "0") { Ok(h) => h.length() == 0; Err(_) => false }, kind + ": outbox drained after start")
+
+    // Before c's 24h ends: c still pending.
+    clock.tick(make_deps(false), t_start + 11L * hour - 2000L)
+    dh_check(scm_waiting_in(db, 3L), kind + ": c not expired early")
+
+    // After c's 24h ends: c expired via outbox, replayed by CardOutcomeWorker, agent c notified once.
+    let t_live = t_start + 11L * hour + 4000L
+    clock.tick(make_deps(false), t_live)
+    scm_drain_outbox(db, t_live)
+    dh_check(scm_closed_in(db, 3L) && !scm_waiting_in(db, 3L), kind + ": c closed at 24h")
+    dh_check(scm_last_outcome_status(db, 3L, kind) == ended, kind + ": c outcome replayed by CardOutcomeWorker")
+    dh_check(match station_store::card_outcome_heads(db, "0") { Ok(h) => h.length() == 0; Err(_) => false }, kind + ": outbox drained after live expiry")
+    dh_check(told.length() == 2 && told[1].0 == "c" && told[1].1.contains("rc"), kind + ": c notified once")
+    box.stop()
+    db.close()
+  }
+}

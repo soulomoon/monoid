@@ -2,6 +2,8 @@ import "base_codec"
 import "host_runtime"
 import "sql_db"
 import "station_common"
+import "station_drivers"
+import "station_sys"
 
 fn handover_in(w : World,data : String) -> Bool {
   let root = match real(data) { Some(p) => p; None => return true }
@@ -89,4 +91,160 @@ pub fn reclaim_orphans(w : World,t : host_runtime::CancelToken,db : sql_db::Db,d
     }
   }
   Ok(count)
+}
+
+fn unlink_derived_short_socket_upkeep(runners : String, id : String) -> Unit {
+  let euid = station_sys::geteuid()
+  let canonical = station_sys::realpath(runners).unwrap_or(runners)
+  match station_drivers::derive_short_runner_socket(runners, canonical, id, euid, "/") {
+    Some((short_dir, sock_path)) => {
+      let _ = station_sys::unlink_private_short_socket(short_dir, sock_path)
+    }
+    None => ()
+  }
+}
+
+fn runner_file_mtime_ms(path : String) -> Option[Int64] {
+  match station_sys::lstat_raw(path) {
+    Some(raw) => {
+      let parts = raw.split("|")
+      if parts.length() >= 4 { sql_db::parse_int64_strict(parts[3]) } else { None }
+    }
+    None => None
+  }
+}
+
+fn runner_orphan_base(name : String) -> Option[String] {
+  for ext in [".out", ".err", ".sock", ".tmp"] {
+    if name.ends_with(ext) && name.length() > ext.length() {
+      return Some(name.slice(0, name.length() - ext.length()))
+    }
+  }
+  None
+}
+
+// How far a process's OS start time may be past `startedAt` (`station/src/agents/runner.ts` `STARTED_SLACK_MS`).
+let RUNNER_STARTED_SLACK_MS : Int64 = 60000L
+
+// Conservative liveness check for runner file sweep (`runner.ts` `liveRunner`, `native/runner` `live_runner`):
+// - Dead PID -> false (safe to delete files).
+// - Missing/non-positive `started_at` or unreadable OS `proc_started` (`None`) -> true (keep files).
+// - One-sided upper bound `started <= started_at + 60_000`: starting earlier than `started_at` is alive!
+pub fn is_runner_alive_for_sweep(pid_alive : Bool, started_at : Int64, proc_started : Option[Int64]) -> Bool {
+  if !pid_alive { return false }
+  if started_at <= 0L { return true }
+  match proc_started {
+    None => true
+    Some(started) => started <= started_at + RUNNER_STARTED_SLACK_MS
+  }
+}
+
+// Whether a runner described by `(id, pid, started_at)` is currently alive and not a reused PID (`runner.ts` `liveRunner`).
+pub fn live_runner_info(_id : String, pid : Int, started_at : Int64) -> Bool {
+  if pid <= 1 { return false }
+  let alive = !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, station_sys::SIG_PROBE, false))
+  if !alive { return false }
+  is_runner_alive_for_sweep(true, started_at, station_sys::proc_start_time_ms(pid))
+}
+
+// Periodic runner directory sweep (`station/src/agents/runner.ts` `sweepRunners`):
+// removes files of dead or PID-reused runners, and orphan `.out`/`.err`/`.sock`/`.tmp` files
+// older than `RUNNER_LEFT_MS` that have no `.json`. Never deletes untrusted `info.socket` targets:
+// only unlinks the deterministically derived `S_IFSOCK` short socket in `/tmp/sf-r-<euid>`.
+pub fn sweep_runners(
+  data : String,
+  now_ms : Int64,
+  stop : Option[host_runtime::CancelToken] = None,
+  end_live_orphan : Option[(String, String, Int64, Int64) -> Bool] = None,
+) -> Array[String] {
+  let cancelled_now = fn() -> Bool {
+    match stop {
+      Some(t) => host_runtime::cancelled(t)
+      None => false
+    }
+  }
+  if cancelled_now() { return [] }
+  let dir = data + "/run/runners"
+  let names = match station_sys::read_dir(dir) { Some(ns) => ns; None => return [] }
+  let has_json : Map[String, Bool] = Map::new()
+  let json_ids : Array[String] = []
+  let orphan_files : Map[String, Array[String]] = Map::new()
+  let orphan_keys : Array[String] = []
+  for name in names {
+    if name.ends_with(".json") && name.length() > 5 {
+      let id = name.slice(0, name.length() - 5)
+      has_json.set(id, true)
+      json_ids.push(id)
+    } else {
+      match runner_orphan_base(name) {
+        Some(base) => {
+          if !orphan_files.contains(base) {
+            orphan_files.set(base, [])
+            orphan_keys.push(base)
+          }
+          orphan_files[base].push(name)
+        }
+        None => ()
+      }
+    }
+  }
+  let gone : Array[String] = []
+  for id in json_ids {
+    if cancelled_now() { return gone }
+    let info_path = dir + "/" + id + ".json"
+    let raw = match station_sys::read_file_strict(info_path) { Ok(b) => b.to_string(); Err(_) => continue }
+    let doc = match base_codec::json_parse(raw) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => continue }
+    let pid = match base_codec::json_get(doc, "runner") {
+      Some(Num(n, _)) if n > 1.0 && n.to_int().to_double() == n => n.to_int()
+      _ => 0
+    }
+    let started_at = match base_codec::json_get(doc, "startedAt") {
+      Some(Num(d, _)) if d > 0.0 => d.to_int64()
+      _ => match base_codec::json_get(doc, "started_at") {
+        Some(Num(d, _)) if d > 0.0 => d.to_int64()
+        _ => 0L
+      }
+    }
+    if !live_runner_info(id, pid, started_at) {
+      let _ = station_sys::unlink(dir + "/" + id + ".out")
+      let _ = station_sys::unlink(dir + "/" + id + ".err")
+      let _ = station_sys::unlink(dir + "/" + id + ".sock")
+      unlink_derived_short_socket_upkeep(dir, id)
+      let _ = station_sys::unlink(info_path)
+      let _ = station_sys::unlink(dir + "/" + id + ".who")
+      gone.push(id)
+    } else if let Some(end_orphan) = end_live_orphan {
+      if end_orphan(dir, id, started_at, now_ms) {
+        gone.push(id)
+      }
+    }
+  }
+  for base in orphan_keys {
+    if cancelled_now() { return gone }
+    if has_json.contains(base) { continue }
+    let files = orphan_files[base]
+    let mut all_old = files.length() > 0
+    for f in files {
+      match runner_file_mtime_ms(dir + "/" + f) {
+        Some(mt) if now_ms - mt >= station_drivers::RUNNER_LEFT_MS => ()
+        _ => { all_old = false; break }
+      }
+    }
+    if all_old {
+      for f in files { let _ = station_sys::unlink(dir + "/" + f) }
+      unlink_derived_short_socket_upkeep(dir, base)
+      gone.push(base)
+    }
+  }
+  gone
+}
+
+// Upkeep patrol entrypoint for periodic runner cleanup (cancellable, off-foreground).
+pub fn patrol_runner_sweep(
+  data : String,
+  now_ms : Int64,
+  t : host_runtime::CancelToken,
+  end_live_orphan : Option[(String, String, Int64, Int64) -> Bool] = None,
+) -> Array[String] {
+  sweep_runners(data, now_ms, stop=Some(t), end_live_orphan=end_live_orphan)
 }

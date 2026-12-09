@@ -4,6 +4,7 @@ import { asOrigin } from "./guests.ts";
 import { asProductOf } from "./here.ts";
 import { appleAccount, appleAuthorizeUrl, appleConfigured, appleIdentity, appleName, sealAppleToken } from "./apple";
 import { mailConfigured, sendCode } from "./mail";
+import { API_KEY_RATE } from "./limits";
 import { passwordAccounts, passwordIdentity } from "./password";
 export { devicePage } from "./page";
 
@@ -67,6 +68,12 @@ type Attempt = {
   mailCode?: string;
   mailExpires?: number;
   tries?: number;
+  /** When the last code was sent (seconds): another waits RESEND_SEC after it. */
+  mailSent?: number;
+  /** The language the sign-in began in (its page's ?lang=, else its browser's), which every page and mail after it
+   * keeps: a form posted back names none, and a browser's own may not be the one the app asked for. Unset: one from
+   * before, each page in its request's. */
+  lang?: Lang;
 };
 
 /** Google's "G", in its own colours, before 使用 Google 账号继续 (as Google's sign-in buttons have it). */
@@ -79,6 +86,9 @@ const APPLE_MARK =
 
 /** Wrong codes a code takes before the sign-in ends. */
 const CODE_TRIES = 5;
+/** Seconds after a code is sent before another may be (the page counts them down): one email takes five an hour
+ * (LoginLimiter.consumeMail), which a few quick clicks of 重新发送 would otherwise use up. */
+const RESEND_SEC = 60;
 const EMAIL = /^[^\s@]{1,64}@[^\s@.][^\s@]{0,189}$/;
 
 /** Six digits, each as likely. */
@@ -130,6 +140,20 @@ function redirect(location: string, cookies: string): Response {
 function legalLink(lang: Lang, page: "terms" | "privacy"): string {
   const site = cloudProduct().id === "monoid" ? "https://monoid.build" : "https://still.fail";
   return `<a href="${site}/${legalPrefix(lang)}${page}" target="_blank" rel="noopener">${tr(lang, `cloud.login.choose.${page}`)}</a>`;
+}
+
+/** Where a sign-in that ended can be begun again: the web page it came from (an https callback the cloud lets a
+ * sign-in return to), never an app's scheme or a loopback listener, whose sign-in starts again in the app. */
+function againFrom(env: Env, redirect: string | undefined): string | undefined {
+  if (!redirect || !validRedirect(env, redirect)) return undefined;
+  const source = returnSource(redirect);
+  return source?.startsWith("https://") ? source : undefined;
+}
+
+/** The page of a sign-in that ended (`title` says why): where it began, a button that begins it again. */
+function endedPage(lang: Lang, title: string, again?: string, cookies?: string): Response {
+  const button = again ? `<p class="links"><a class="button" href="${escape(again)}/login">${tr(lang, "cloud.login.ended.again")}</a></p>` : "";
+  return devicePage(lang, tr(lang, title), `<p>${tr(lang, "cloud.login.ended.body")}</p>${button}`, cookies);
 }
 
 /** One login attempt, single-use callback and PKCE code, removed on its alarm. */
@@ -204,11 +228,12 @@ export class LoginAttempt extends DurableObject<Env> {
   async authorizeDevice(id: string, request: Request): Promise<Response> {
     return this.ctx.blockConcurrencyWhile(() => this.#as(new URL(request.url).origin, async () => {
       const attempt = this.ctx.storage.kv.get<Attempt>("attempt");
-      const lang = requestLang(request);
-      if (!attempt?.device || attempt.expires <= nowSeconds() || attempt.phase !== "waiting") return devicePage(lang, tr(lang, "cloud.login.ended.title"), `<p>${tr(lang, "cloud.login.ended.body")}</p>`);
+      const lang = request.method === "GET" ? requestLang(request) : (attempt?.lang ?? requestLang(request));
+      if (!attempt?.device || attempt.expires <= nowSeconds() || attempt.phase !== "waiting") return endedPage(lang, "cloud.login.ended.title");
       if (request.method === "GET") {
         const browser = randomSecret();
         attempt.browserHash = await digest(browser);
+        attempt.lang = lang;
         this.ctx.storage.kv.put("attempt", attempt);
         if (mailConfigured(this.env) || appleConfigured(this.#env)) return this.choosePage(lang, id, attempt, browser);
         return devicePage(
@@ -287,13 +312,14 @@ export class LoginAttempt extends DurableObject<Env> {
         expires: nowSeconds() + LOGIN_TTL_SEC,
         phase: choosing ? "choosing" : "started",
         origin: this.#env.PUBLIC_ORIGIN,
+        lang: requestLang(request),
         ...(provider ? { provider } : {}),
       };
       this.ctx.storage.kv.put("attempt", attempt);
       await this.ctx.storage.setAlarm(attempt.expires * 1000);
       if (provider === "apple") return this.apple(id, attempt, browser);
       // Without email codes or Apple, straight to Google, as before there was another way.
-      return choosing ? this.choosePage(requestLang(request), id, attempt, browser) : this.google(id, attempt, browser);
+      return choosing ? this.choosePage(attempt.lang!, id, attempt, browser) : this.google(id, attempt, browser);
     }));
   }
 
@@ -337,7 +363,7 @@ export class LoginAttempt extends DurableObject<Env> {
       attempt.phase = "callback";
       this.ctx.storage.kv.put("attempt", attempt);
       const url = new URL(request.url);
-      const lang = requestLang(request);
+      const lang = attempt.lang ?? requestLang(request);
       let finish = this.finish(attempt);
       let done = false;
       const code = attempt.posted?.code;
@@ -383,6 +409,7 @@ export class LoginAttempt extends DurableObject<Env> {
             attempt.email = match.account.email;
             attempt.mailCode = await digest(`${id}:${otp}`);
             attempt.mailExpires = nowSeconds() + LOGIN_TTL_SEC;
+            attempt.mailSent = nowSeconds();
             attempt.tries = 0;
             attempt.expires = Math.max(attempt.expires, attempt.mailExpires);
             attempt.pendingApple = {
@@ -507,6 +534,8 @@ export class LoginAttempt extends DurableObject<Env> {
     const hasProvider = providerConfigured(this.#env);
     const hasApple = appleConfigured(this.#env);
     const hasMail = mailConfigured(this.env);
+    // Only where the operator set up an account for one (REVIEW_ACCOUNTS): anyone else's password is refused.
+    const hasPassword = passwordAccounts(this.#env).length > 0;
     const buttons = [
       ...(hasProvider ? [`<button class="secondary" name="via" value="google">${this.continueWith(lang)}</button>`] : []),
       ...(hasApple ? [`<button class="secondary" name="via" value="apple">${APPLE_MARK}${tr(lang, "cloud.login.apple.continue")}</button>`] : []),
@@ -518,11 +547,12 @@ export class LoginAttempt extends DurableObject<Env> {
         (buttons.length ? `<form class="wide" method="post" action="${action}">${csrf}${buttons.join("")}</form>` : "") +
         (buttons.length && hasMail ? `<p class="or">${tr(lang, "cloud.login.choose.or")}</p>` : "") +
         // With a password, for the accounts set up for it (password.ts): a page of its own behind a quiet link, as the web's
-        // sign-in page folds it away. Inside the email form when mail is on so any email already typed carries over.
+        // sign-in page folds it away, and only where there are any. Inside the email form when mail is on so any email
+        // already typed carries over.
         (hasMail
-          ? `<form class="wide" method="post" action="${action}">${csrf}<input type="email" name="email" value="${escape(email)}" placeholder="${tr(lang, "cloud.login.email.placeholder")}" autocomplete="email" required maxlength="254"><button name="via" value="email">${tr(lang, "cloud.login.email.send")}</button>${error ? `<p class="error">${escape(error)}</p>` : ""}<p class="links"><button class="link" name="via" value="password-page" formnovalidate>${tr(lang, "cloud.login.password.open")}</button></p></form>`
+          ? `<form class="wide" method="post" action="${action}">${csrf}<input type="email" name="email" value="${escape(email)}" placeholder="${tr(lang, "cloud.login.email.placeholder")}" autocomplete="email" required maxlength="254"><button name="via" value="email">${tr(lang, "cloud.login.email.send")}</button>${error ? `<p class="error">${escape(error)}</p>` : ""}${hasPassword ? `<p class="links"><button class="link" name="via" value="password-page" formnovalidate>${tr(lang, "cloud.login.password.open")}</button></p>` : ""}</form>`
           : (error ? `<p class="error">${escape(error)}</p>` : "") +
-            `<p class="links"><button form="password" class="link">${tr(lang, "cloud.login.password.open")}</button></p><form id="password" method="post" action="${action}">${csrf}<input type="hidden" name="via" value="password-page"></form>`) +
+            (hasPassword ? `<p class="links"><button form="password" class="link">${tr(lang, "cloud.login.password.open")}</button></p><form id="password" method="post" action="${action}">${csrf}<input type="hidden" name="via" value="password-page"></form>` : "")) +
         `<p class="legal">${tr(lang, "cloud.login.choose.agree", { terms: legalLink(lang, "terms"), privacy: legalLink(lang, "privacy") })}</p>`,
       cookie(this.#env.PUBLIC_ORIGIN, id, browser, LOGIN_TTL_SEC),
       await this.providerSources(),
@@ -546,18 +576,22 @@ export class LoginAttempt extends DurableObject<Env> {
     );
   }
 
-  /** The page that asks for the code sent to the attempt's email (plain email login or Apple account linking). */
-  private codePage(lang: Lang, id: string, attempt: Attempt, browser: string, error?: string): Response {
+  /** The page that asks for the code sent to the attempt's email (plain email login or Apple account linking): `error`
+   * a wrong or expired code's, `notice` what was just done (a new code sent, or why none was). 重新发送 counts down the
+   * seconds until another may be sent (RESEND_SEC; CSS alone, the page runs no script), dimmed until then. */
+  private codePage(lang: Lang, id: string, attempt: Attempt, browser: string, error?: string, notice?: string): Response {
     const csrf = `<input type="hidden" name="csrf" value="${browser}">`;
     const action = `/v1/auth/login/${id}`;
     const linking = Boolean(attempt.pendingApple);
+    const wait = Math.max(0, Math.min(RESEND_SEC, (attempt.mailSent ?? 0) + RESEND_SEC - nowSeconds()));
     return devicePage(
       lang,
       tr(lang, linking ? "cloud.login.appleLink.title" : "cloud.login.code.title"),
       `<p>${tr(lang, linking ? "cloud.login.appleLink.sent" : "cloud.login.code.sent", { email: `<strong>${escape(attempt.email ?? "")}</strong>` })}</p>` +
         `<form class="wide" method="post" action="${action}">${csrf}<input type="hidden" name="via" value="code"><input class="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" placeholder="${tr(lang, "cloud.login.code.placeholder")}" aria-label="${tr(lang, "cloud.login.code.placeholder")}" required autofocus><button>${tr(lang, linking ? "cloud.login.appleLink.submit" : "cloud.login.code.submit")}</button></form>` +
         (error ? `<p class="error">${escape(error)}</p>` : "") +
-        `<p class="links"><button form="resend" class="link">${tr(lang, "cloud.login.code.resend")}</button><button form="back" class="link">${tr(lang, linking ? "cloud.login.password.other" : "cloud.login.code.other")}</button></p>` +
+        (notice ? `<p class="notice" role="status">${notice}</p>` : "") +
+        `<p class="links"><button form="resend" class="link${wait ? ' wait" style="--w:' + wait : ""}">${tr(lang, "cloud.login.code.resend")}</button><button form="back" class="link">${tr(lang, linking ? "cloud.login.password.other" : "cloud.login.code.other")}</button></p>` +
         `<form id="resend" method="post" action="${action}">${csrf}<input type="hidden" name="via" value="resend"></form><form id="back" method="post" action="${action}">${csrf}<input type="hidden" name="via" value="back"></form>`,
       cookie(this.#env.PUBLIC_ORIGIN, id, browser, LOGIN_TTL_SEC),
       // The right code sends the browser back where the attempt returns (choose's redirect): a device's ends here.
@@ -580,8 +614,8 @@ export class LoginAttempt extends DurableObject<Env> {
   async choose(id: string, request: Request): Promise<Response> {
     return this.ctx.blockConcurrencyWhile(() => this.#as(new URL(request.url).origin, async () => {
       const attempt = this.ctx.storage.kv.get<Attempt>("attempt");
-      const lang = requestLang(request);
-      const ended = (title = "cloud.login.ended.title") => devicePage(lang, tr(lang, title), `<p>${tr(lang, "cloud.login.ended.body")}</p>`, cookie(this.#env.PUBLIC_ORIGIN, id, "", 0));
+      const lang = attempt?.lang ?? requestLang(request);
+      const ended = (title = "cloud.login.ended.title") => endedPage(lang, title, attempt && !attempt.device ? againFrom(this.#env, attempt.redirect) : undefined, cookie(this.#env.PUBLIC_ORIGIN, id, "", 0));
       if (!attempt || attempt.expires <= nowSeconds() || !(attempt.phase === "choosing" || attempt.phase === "code" || (attempt.phase === "waiting" && attempt.device)) || !(mailConfigured(this.env) || appleConfigured(this.#env))) return ended();
       const browser = cookieOf(request, this.#env.PUBLIC_ORIGIN, id);
       let form: URLSearchParams;
@@ -596,7 +630,7 @@ export class LoginAttempt extends DurableObject<Env> {
         this.ctx.storage.kv.put("attempt", attempt);
         await this.ctx.storage.setAlarm(attempt.expires * 1000);
       };
-      const send = async (email: string): Promise<Response> => {
+      const send = async (email: string, again = false): Promise<Response> => {
         const linking = Boolean(attempt.pendingApple);
         const onFail = (message: string) => (linking ? this.codePage(lang, id, attempt, browser, message) : this.choosePage(lang, id, attempt, browser, email, message));
         // Per address, as starting one is, and per email: nobody fills someone's inbox.
@@ -614,10 +648,11 @@ export class LoginAttempt extends DurableObject<Env> {
         attempt.email = email;
         attempt.mailCode = await digest(`${id}:${code}`);
         attempt.mailExpires = nowSeconds() + LOGIN_TTL_SEC;
+        attempt.mailSent = nowSeconds();
         attempt.tries = 0;
         attempt.expires = Math.max(attempt.expires, attempt.mailExpires);
         await save();
-        return this.codePage(lang, id, attempt, browser);
+        return this.codePage(lang, id, attempt, browser, undefined, again ? tr(lang, "cloud.login.code.resent", { email: `<strong>${escape(email)}</strong>` }) : undefined);
       };
       const via = form.get("via");
       if (via === "google" && providerConfigured(this.#env)) {
@@ -641,12 +676,12 @@ export class LoginAttempt extends DurableObject<Env> {
         if (!EMAIL.test(email) || !email.split("@")[1]!.includes(".")) return this.choosePage(lang, id, attempt, browser, email, tr(lang, "cloud.login.email.invalid"));
         return send(email);
       }
-      if (via === "password-page") return this.passwordPage(lang, id, attempt, browser, (form.get("email") ?? "").trim().slice(0, 254));
-      if (via === "password") {
+      if (via === "password-page" && passwordAccounts(this.#env).length > 0) return this.passwordPage(lang, id, attempt, browser, (form.get("email") ?? "").trim().slice(0, 254));
+      if (via === "password" && passwordAccounts(this.#env).length > 0) {
         const email = (form.get("email") ?? "").trim().toLowerCase();
         const password = form.get("password") ?? "";
         if (!(await consumeLoginRate(this.env, request))) return this.choosePage(lang, id, attempt, browser, "", tr(lang, "cloud.login.email.limited"));
-        const account = password.length <= 256 ? passwordAccounts(this.env).find((a) => a.email.trim().toLowerCase() === email) : undefined;
+        const account = password.length <= 256 ? passwordAccounts(this.#env).find((a) => a.email.trim().toLowerCase() === email) : undefined;
         // Digests compared, as password.ts does: the time it takes says nothing of how much of it was right.
         if (!account || (await digest(password)) !== (await digest(account.password))) return this.passwordPage(lang, id, attempt, browser, email, true);
         attempt.shared = true;
@@ -654,7 +689,12 @@ export class LoginAttempt extends DurableObject<Env> {
         if (attempt.device) finish.searchParams.delete("state");
         return redirect(finish.toString(), cookie(this.#env.PUBLIC_ORIGIN, id, "", 0));
       }
-      if (via === "resend" && mailConfigured(this.env) && attempt.phase === "code" && attempt.email) return send(attempt.email);
+      if (via === "resend" && mailConfigured(this.env) && attempt.phase === "code" && attempt.email) {
+        // Sent a moment ago: none sent again (the page counted it down; a click before it ran out says how long is left).
+        const left = (attempt.mailSent ?? 0) + RESEND_SEC - nowSeconds();
+        if (left > 0) return this.codePage(lang, id, attempt, browser, undefined, tr(lang, "cloud.login.code.wait", { n: left }));
+        return send(attempt.email, true);
+      }
       if (via === "back") {
         attempt.phase = "choosing";
         delete attempt.provider;
@@ -770,9 +810,64 @@ export class LoginLimiter extends DurableObject<Env> {
     await this.ctx.storage.setAlarm((day + 1) * 86400 * 1000);
     return true;
   }
+  /**
+   * Checks auth-failure and burst quotas for API keys (`sfa_` / `sfpk_`) in one RPC before hitting the singleton
+   * Directory DO, reusing LOGIN_LIMITS with zero new bindings.
+   */
+  async checkAndConsumeApi(
+    windowSec: number,
+    maxReq: number,
+    failWindowSec: number,
+    maxFail: number,
+  ): Promise<{ ok: boolean; retryAfter: number }> {
+    const now = nowSeconds();
+    const failWin = Math.floor(now / failWindowSec);
+    const failOld = this.ctx.storage.kv.get<{ window: number; count: number }>("api_fail");
+    const failCount = failOld?.window === failWin ? failOld.count : 0;
+    if (failCount >= maxFail) {
+      return { ok: false, retryAfter: Math.max(1, (failWin + 1) * failWindowSec - now) };
+    }
+    const reqWin = Math.floor(now / windowSec);
+    const reqOld = this.ctx.storage.kv.get<{ window: number; count: number }>("api_req");
+    const reqCount = reqOld?.window === reqWin ? reqOld.count : 0;
+    if (reqCount >= maxReq) {
+      return { ok: false, retryAfter: Math.max(1, (reqWin + 1) * windowSec - now) };
+    }
+    this.ctx.storage.kv.put("api_req", { window: reqWin, count: reqCount + 1 });
+    const expireMs = Math.max((reqWin + 2) * windowSec, (failWin + 2) * failWindowSec) * 1000;
+    await this.ctx.storage.setAlarm(expireMs);
+    return { ok: true, retryAfter: 0 };
+  }
+  /** Records a failed API-key authentication (`sfa_` / `sfpk_` 401) in the same per-address limiter bucket. */
+  async recordApiFailure(failWindowSec: number): Promise<void> {
+    const now = nowSeconds();
+    const failWin = Math.floor(now / failWindowSec);
+    const failOld = this.ctx.storage.kv.get<{ window: number; count: number }>("api_fail");
+    const failCount = failOld?.window === failWin ? failOld.count : 0;
+    this.ctx.storage.kv.put("api_fail", { window: failWin, count: failCount + 1 });
+    await this.ctx.storage.setAlarm((failWin + 2) * failWindowSec * 1000);
+  }
   async alarm() {
     await this.ctx.storage.deleteAll();
   }
+}
+
+async function apiKeyLimiter(env: Env, request: Request, kind: "sfa" | "sfpk") {
+  const ip = request.headers.get("cf-connecting-ip") ?? "local";
+  return env.LOGIN_LIMITS.getByName(await digest(`${env.AUTH_SIGNING_KEY}:apikey:${kind}:${ip}`));
+}
+
+export async function checkApiKeyRate(env: Env, request: Request, kind: "sfa" | "sfpk"): Promise<{ ok: boolean; retryAfter: number }> {
+  return (await apiKeyLimiter(env, request, kind)).checkAndConsumeApi(
+    API_KEY_RATE.windowSec,
+    API_KEY_RATE.maxReq,
+    API_KEY_RATE.failWindowSec,
+    API_KEY_RATE.maxFail,
+  );
+}
+
+export async function recordApiKeyFailure(env: Env, request: Request, kind: "sfa" | "sfpk"): Promise<void> {
+  await (await apiKeyLimiter(env, request, kind)).recordApiFailure(API_KEY_RATE.failWindowSec);
 }
 
 export async function googleStart(env: Env, request: Request, provider?: "apple"): Promise<Response> {

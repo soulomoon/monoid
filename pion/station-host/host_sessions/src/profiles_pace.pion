@@ -1,4 +1,6 @@
+import "readops_local"
 import "base_codec"
+import "builders_usage"
 import "crypto"
 import "host_http"
 import "host_mesh"
@@ -64,21 +66,19 @@ fn profile_allowed_in_pace(p : base_codec::Json, viewer : host_mesh::Viewer, hom
   true
 }
 
-// P2-1: Model-priced spend weight with `fast` × 2 (matching station/src/accounts/pace.ts:169-175).
-// Note: catalog_price_for returns `(input, output, cacheRead)` (releases_catalog.pion:210,237,251).
-fn pace_spend_weight_for(price : Option[(Double, Double, Double)], fast : Int64, inp : Int64, out : Int64, cr : Int64, cw : Int64, cwl : Int64) -> Double {
-  let writes = cw.to_double() * 1.25 + cwl.to_double() * 2.0
-  let dollars = match price {
-    Some((p_in, p_out, p_cr)) => (inp.to_double() * p_in + writes * p_in + cr.to_double() * p_cr + out.to_double() * p_out) / 1000000.0
-    None => (inp.to_double() + cr.to_double() * 0.1 + writes + out.to_double() * 5.0) / 1000000.0
-  }
+// P2-1: Model-priced spend weight with `fast` × 2 (station/src/accounts/pace.ts `spendWeight`), a five-minute cache
+// write at the catalog's `cacheWrite` where it says one (`catalog_price4_for`).
+fn pace_spend_weight_for(price : Option[(Double, Double, Double, Double)], fast : Int64, inp : Int64, out : Int64, cr : Int64, cw : Int64, cwl : Int64) -> Double {
+  let reference = readops_local::Price::{input:1.0, output:5.0, cache_read:0.1, cache_write:None}
+  let (p_in, p_out, p_cr, p_cw) = price.unwrap_or((reference.input, reference.output, reference.cache_read, readops_local::cache_write_price(reference)))
+  let dollars = (inp.to_double() * p_in + cw.to_double() * p_cw + cwl.to_double() * p_in * 2.0 + cr.to_double() * p_cr + out.to_double() * p_out) / 1000000.0
   let mult = if fast != 0L { 2.0 } else { 1.0 }
   let scaled = dollars * mult
   if scaled > 0.0 { scaled } else { 0.0 }
 }
 
-fn pace_spend_weight(w : World, data : String, model : String, fast : Int64, inp : Int64, out : Int64, cr : Int64, cw : Int64, cwl : Int64) -> Double {
-  pace_spend_weight_for(catalog_price_for(w, data, model), fast, inp, out, cr, cw, cwl)
+fn pace_spend_weight(models : Option[base_codec::Json], model : String, fast : Int64, inp : Int64, out : Int64, cr : Int64, cw : Int64, cwl : Int64) -> Double {
+  pace_spend_weight_for(catalog_price4_in(models, model), fast, inp, out, cr, cw, cwl)
 }
 
 fn pace_spend_scopes(runtime : String, model : String) -> Array[String] {
@@ -93,6 +93,142 @@ fn pace_spend_scopes(runtime : String, model : String) -> Array[String] {
     return ["3p"]
   }
   [""]
+}
+
+// The cache statistic (station/src/store/usage-cache.ts, store/profile-hours.ts `CACHE_HOURS_READ`) of one profile from the
+// quarter `?2` on, by hour or quarter, runtime, model and speed: what is kept of the sessions but those `?5` names
+// (builders_usage `usage_cache_dirty`, made in memory and put with it by `pace_cache_merged`, by name so a step making
+// one meanwhile never has it counted twice).
+let PACE_CACHE_SUMS : String = "SUM(total_in) AS ti, SUM(cache_read) AS cr, SUM(cont) AS ct, SUM(drop_count) AS dr, SUM(drop_hot) AS dh, SUM(drop_ttl) AS dt, SUM(drop_switch) AS ds, SUM(expected_tok) AS ex, SUM(lost_tok) AS lt, SUM(lost_1h) AS l1, SUM(lost_5m) AS l5, SUM(lost_in) AS li"
+let PACE_CACHE_HOURS_SQL : String = "SELECT (CASE WHEN quarter >= 0 THEN quarter / 4 ELSE (quarter - 3) / 4 END) AS at, runtime AS rt, model AS m, fast, " + PACE_CACHE_SUMS + " FROM usage_cache_15m WHERE (scope=?3 OR (?4=1 AND scope='')) AND quarter>=?2 AND profile=?1 AND model<>'' AND records>0 AND session NOT IN (SELECT value FROM json_each(?5)) GROUP BY 1, 2, 3, 4"
+let PACE_CACHE_QUARTERS_SQL : String = "SELECT quarter AS at, runtime AS rt, model AS m, fast, " + PACE_CACHE_SUMS + " FROM usage_cache_15m WHERE (scope=?3 OR (?4=1 AND scope='')) AND quarter>=?2 AND profile=?1 AND model<>'' AND records>0 AND session NOT IN (SELECT value FROM json_each(?5)) GROUP BY 1, 2, 3, 4"
+let PACE_CACHE_COUNTS : Array[(String, String)] = [("totalIn", "ti"), ("cacheRead", "cr"), ("cont", "ct"), ("drop", "dr"), ("dropHot", "dh"), ("dropTtl", "dt"), ("dropSwitch", "ds"), ("expTok", "ex"), ("lostTok", "lt")]
+
+/// The columns a cache row says (`PACE_CACHE_SUMS`) of a noted session's row's metrics (builders_usage
+/// `UsageCacheRow.m`, in `CACHE_METRICS`' order).
+let PACE_CACHE_OF_METRICS : Array[(String, Int)] = [("ti", 2), ("cr", 3), ("ct", 4), ("dr", 5), ("dh", 6), ("dt", 7), ("ds", 8), ("ex", 9), ("lt", 10), ("l1", 11), ("l5", 12), ("li", 13)]
+
+/// One profile's cache rows as were every noted session made again (profile-hours.ts `readCacheBuckets`): those read
+/// of what is kept, and the noted sessions' rows of the profile the viewer sees (`ws`, the home one's '' where `home`)
+/// from the quarter `from_q` on, added in by (`at`, runtime, model, speed) before any price is put on them.
+fn pace_cache_merged(rows : Array[Map[String, base_codec::Json]], noted : Array[builders_usage::UsageCacheRow], id : String, ws : String, home : Bool, from_q : Int64, hours : Bool) -> Array[Map[String, base_codec::Json]] {
+  let keys : Array[String] = []
+  let heads : Map[String, (Int64, String, String, Int64)] = Map::new()
+  let sums : Map[String, Array[Int64]] = Map::new()
+  let put = fn(at : Int64, rt : String, m : String, fast : Int64) -> Array[Int64] {
+    let k = pace_cache_key(at, rt, m) + "\u{0}" + fast.to_string()
+    if !heads.contains(k) {
+      keys.push(k)
+      heads.set(k, (at, rt, m, fast))
+      sums.set(k, [0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L])
+    }
+    sums[k]
+  }
+  for r in rows {
+    let v = put(sql_int64_col(r, "at"), text_column(r, "rt"), text_column(r, "m"), sql_int64_col(r, "fast"))
+    for i in 0..<PACE_CACHE_OF_METRICS.length() {
+      v[i] = v[i] + sql_int64_col(r, PACE_CACHE_OF_METRICS[i].0)
+    }
+  }
+  for r in noted {
+    if r.profile != id || r.model == "" || r.quarter < from_q || r.m[0] <= 0L || !(r.ws == ws || (home && r.ws == "")) {
+      continue
+    }
+    let at = if hours { if r.quarter >= 0L { r.quarter / 4L } else { (r.quarter - 3L) / 4L } } else { r.quarter }
+    let v = put(at, r.runtime, r.model, r.fast)
+    for i in 0..<PACE_CACHE_OF_METRICS.length() {
+      v[i] = v[i] + r.m[PACE_CACHE_OF_METRICS[i].1]
+    }
+  }
+  let out : Array[Map[String, base_codec::Json]] = []
+  for k in keys {
+    let (at, rt, m, fast) = heads[k]
+    let row : Map[String, base_codec::Json] = Map::new()
+    row.set("at", sql_db::int64_to_json(at))
+    row.set("rt", base_codec::json_str(rt))
+    row.set("m", base_codec::json_str(m))
+    row.set("fast", sql_db::int64_to_json(fast))
+    let v = sums[k]
+    for i in 0..<PACE_CACHE_OF_METRICS.length() {
+      row.set(PACE_CACHE_OF_METRICS[i].0, sql_db::int64_to_json(v[i]))
+    }
+    out.push(row)
+  }
+  out
+}
+
+/// pace.ts `cachePenalty`: what the prefixes sent again cost past reading them from the cache (dollars), at what the call
+/// wrote them as (an hour's write 2× input, five minutes' the catalog's cache write, else input) less a cache read.
+fn pace_cache_penalty(price : (Double, Double, Double, Double), fast : Int64, l1h : Int64, l5m : Int64, lin : Int64) -> Double {
+  let (p_in, _, p_cr, p_cw) = price
+  let over = fn(paid : Double) -> Double { if paid > p_cr { paid - p_cr } else { 0.0 } }
+  let dollars = (l1h.to_double() * over(p_in * 2.0) + l5m.to_double() * over(p_cw) + lin.to_double() * over(p_in)) / 1000000.0
+  dollars * (if fast != 0L { 2.0 } else { 1.0 })
+}
+
+/// One profile's cache rows added into the buckets kept by `at`, runtime and model (pace.ts `cacheOf`).
+struct PaceCacheSums {
+  keys : Array[String]
+  meta : Map[String, (Int64, String, String)]
+  counts : Map[String, Array[Int64]]
+  penalty : Map[String, Double]
+  unpriced : Map[String, Bool]
+}
+
+fn pace_cache_sums() -> PaceCacheSums {
+  PaceCacheSums::{ keys: [], meta: Map::new(), counts: Map::new(), penalty: Map::new(), unpriced: Map::new() }
+}
+
+/// A bucket's key, ordered as text as its `at`, runtime and model are (an hour or a quarter is never below 0).
+fn pace_cache_key(at : Int64, rt : String, m : String) -> String {
+  let mut digits = at.to_string()
+  while digits.length() < 20 {
+    digits = "0" + digits
+  }
+  digits + "\u{0}" + rt + "\u{0}" + m
+}
+
+fn pace_cache_add(models : Option[base_codec::Json], sums : PaceCacheSums, rows : Array[Map[String, base_codec::Json]]) -> Unit {
+  for r in rows {
+    let at = sql_int64_col(r, "at")
+    let rt = text_column(r, "rt")
+    let m = text_column(r, "m")
+    let k = pace_cache_key(at, rt, m)
+    if !sums.meta.contains(k) {
+      sums.keys.push(k)
+      sums.meta.set(k, (at, rt, m))
+      sums.counts.set(k, [0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L])
+      sums.penalty.set(k, 0.0)
+    }
+    let c = sums.counts[k]
+    for i in 0..<PACE_CACHE_COUNTS.length() {
+      c[i] = c[i] + sql_int64_col(r, PACE_CACHE_COUNTS[i].1)
+    }
+    match catalog_price4_in(models, m) {
+      Some(p) => sums.penalty.set(k, sums.penalty[k] + pace_cache_penalty(p, sql_int64_col(r, "fast"), sql_int64_col(r, "l1"), sql_int64_col(r, "l5"), sql_int64_col(r, "li")))
+      None => sums.unpriced.set(k, true)
+    }
+  }
+}
+
+/// The buckets in pace.ts `cacheOf`'s order: by `at`, runtime, model (each key `pace_cache_key`, in that order as text).
+fn pace_cache_json(sums : PaceCacheSums) -> base_codec::Json {
+  let keys = sums.keys.copy()
+  keys.sort()
+  let out : Array[base_codec::Json] = []
+  for k in keys {
+    let (at, rt, m) = sums.meta[k]
+    let fields : Array[(String, base_codec::Json)] = [("at", sql_db::int64_to_json(at)), ("model", base_codec::json_str(m)), ("runtime", base_codec::json_str(rt))]
+    let c = sums.counts[k]
+    for i in 0..<PACE_CACHE_COUNTS.length() {
+      fields.push((PACE_CACHE_COUNTS[i].0, sql_db::int64_to_json(c[i])))
+    }
+    if !sums.unpriced.contains(k) {
+      fields.push(("penaltyUsd", base_codec::json_num((sums.penalty[k] * 1000000.0).round() / 1000000.0)))
+    }
+    out.push(base_codec::json_obj(fields))
+  }
+  base_codec::json_arr(out)
 }
 
 fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, now_override : Option[Int64] = None) -> base_codec::Json {
@@ -121,6 +257,23 @@ fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : hos
   let sq_out : Map[String, Int64] = Map::new()
   let sq_ms : Map[String, Int64] = Map::new()
   let sq_meta : Map[String, (Int64, String)] = Map::new()
+  let cache_hours = pace_cache_sums()
+  let cache_quarters = pace_cache_sums()
+  let has_cache = match builders_usage::has_usage_cache(db) { Ok(true) => true; _ => false }
+  // (the sessions noted and not made again yet made here once for the whole request, from the first hour's quarter on)
+  let (cache_noted, cache_made) = if has_cache {
+    match builders_usage::usage_cache_dirty(db, from_hour * 4L) { Ok(d) => d; Err(_) => ([], []) }
+  } else {
+    ([], [])
+  }
+  // (the prices read once for the whole request, never again a row)
+  let models = catalog_models_of(w, data)
+  // The workspaces whose calls the viewer's cache statistic takes (pace.ts `cacheSees`): theirs, and the home one's
+  // ('') where it is theirs; an account another workspace shares says to each only its own calls.
+  let cache_ws = base_codec::json_str(if viewer.workspace != "" { viewer.workspace } else { home })
+  let cache_ws_text = if viewer.workspace != "" { viewer.workspace } else { home }
+  let cache_home = sql_db::int64_to_json(if viewer.home { 1L } else { 0L })
+  let cache_noted_arg = builders_usage::usage_cache_noted_arg(cache_made)
 
   for id in allowed.keys() {
     let rt = allowed[id]
@@ -163,7 +316,7 @@ fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : hos
           let row_rt = { let s = text_column(r, "rt"); if s != "" { s } else { rt } }
           let m = text_column(r, "m")
           let fast = sql_int64_col(r, "fast")
-          let weight = pace_spend_weight(w, data, m, fast, sql_int64_col(r, "inp"), sql_int64_col(r, "outp"), sql_int64_col(r, "cr"), sql_int64_col(r, "cw"), sql_int64_col(r, "cwl"))
+          let weight = pace_spend_weight(models, m, fast, sql_int64_col(r, "inp"), sql_int64_col(r, "outp"), sql_int64_col(r, "cr"), sql_int64_col(r, "cw"), sql_int64_col(r, "cwl"))
           if weight > 0.0 {
             for sc in pace_spend_scopes(row_rt, m) {
               let k = hr.to_string() + "\u{0}" + sc
@@ -213,6 +366,17 @@ fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : hos
       }
       Err(_) => ()
     }
+    // 4. The cache statistic, by hour over PACE_HOURS and by quarter over the last PACE_SPEED_QUARTER_HOURS.
+    if has_cache {
+      match db.all(PACE_CACHE_HOURS_SQL, [base_codec::json_str(id), sql_db::int64_to_json(from_hour * 4L), cache_ws, cache_home, cache_noted_arg]) {
+        Ok(rows) => pace_cache_add(models, cache_hours, pace_cache_merged(rows, cache_noted, id, cache_ws_text, viewer.home, from_hour * 4L, true))
+        Err(_) => ()
+      }
+      match db.all(PACE_CACHE_QUARTERS_SQL, [base_codec::json_str(id), sql_db::int64_to_json(speed_qtr_from), cache_ws, cache_home, cache_noted_arg]) {
+        Ok(rows) => pace_cache_add(models, cache_quarters, pace_cache_merged(rows, cache_noted, id, cache_ws_text, viewer.home, speed_qtr_from, false))
+        Err(_) => ()
+      }
+    }
     let spend : Array[base_codec::Json] = []
     for k in spend_meta.keys() {
       let (hr, sc) = spend_meta[k]
@@ -245,6 +409,8 @@ fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : hos
     ("profiles", base_codec::json_obj(profiles_fields)),
     ("speedHours", base_codec::json_arr(speed_hours)),
     ("speedQuarters", base_codec::json_arr(speed_quarters)),
+    ("cacheHours", pace_cache_json(cache_hours)),
+    ("cacheQuarters", pace_cache_json(cache_quarters)),
   ])
 }
 
@@ -254,20 +420,119 @@ fn pace_rev_of(v1 : base_codec::Json) -> String {
     ("profiles", prop(v1, "profiles")),
     ("speedHours", prop(v1, "speedHours")),
     ("speedQuarters", prop(v1, "speedQuarters")),
+    ("cacheHours", prop(v1, "cacheHours")),
+    ("cacheQuarters", prop(v1, "cacheQuarters")),
   ])
   let h = base_codec::hex_encode(crypto::sha256(base_codec::json_stringify(content).to_bytes()))
   if h.length() >= 16 { h.slice(0, 16) } else { h }
 }
 
-fn build_profile_pace_response(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, query : String, now_override : Option[Int64] = None) -> base_codec::Json {
+/// A section's or a profile's digest in a rev: 64 bits (16 hex), so two views told apart are never taken for one.
+fn pace_h16(v : base_codec::Json) -> String {
+  base_codec::hex_encode(crypto::sha256(base_codec::json_stringify(v).to_bytes())).slice(0, 16)
+}
+
+let PACE_SECTIONS : Array[String] = ["fromHour", "speedHours", "speedQuarters", "cacheHours", "cacheQuarters"]
+
+/// A v2 answer's rev (pace.ts `hashPaceV2`'s word, kept here in the rev itself: this host keeps nothing between
+/// requests): its whole content's hash, then each section's and each profile's, so a `sinceRev` says what it held.
+fn pace_rev_full(v1 : base_codec::Json) -> String {
+  let mut rev = pace_rev_of(v1) + "."
+  for k in PACE_SECTIONS {
+    rev = rev + pace_h16(prop(v1, k))
+  }
+  rev = rev + "."
+  match prop(v1, "profiles") {
+    base_codec::Json::Obj(fields) => {
+      for f in fields {
+        rev = rev + pace_h16(base_codec::json_arr([base_codec::json_str(f.0), f.1]))
+      }
+    }
+    _ => ()
+  }
+  rev
+}
+
+fn pace_rev_parts(rev : String) -> Option[(String, Array[String])] {
+  let parts = rev.split(".")
+  if parts.length() != 3 || parts[1].length() != 16 * PACE_SECTIONS.length() || parts[2].length() % 16 != 0 {
+    return None
+  }
+  let held : Array[String] = []
+  let mut i = 0
+  while i < parts[2].length() {
+    held.push(parts[2].slice(i, i + 16))
+    i = i + 16
+  }
+  Some((parts[1], held))
+}
+
+fn build_profile_pace_response(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, query : String, now_override : Option[Int64] = None) -> Result[base_codec::Json, String] {
   let params = parse_query_map(query)
-  let v1 = build_profile_pace_v1(w, db, data, viewer, now_override=now_override)
+  let v1 = profile_pace_v1_snapshot(w, db, data, viewer, now_override=now_override)?
   let is_v2 = params.get("v").unwrap_or("") == "2" || params.get("v2").unwrap_or("") == "1" || params.contains("sinceRev")
-  if !is_v2 { return v1 }
-  let rev = pace_rev_of(v1)
-  let since_rev = params.get("sinceRev").unwrap_or("").trim()
+  if !is_v2 { return Ok(v1) }
+  Ok(pace_v2_answer(v1, params.get("sinceRev").unwrap_or("").trim()))
+}
+
+/// `build_profile_pace_v1`'s reads in one snapshot of the database (store/profile-hours.ts `inSnapshot`), so a step the
+/// cache statistic's thread commits meanwhile is seen whole or not at all. A snapshot that cannot be begun is the
+/// answer's failure, never reads outside one.
+fn profile_pace_v1_snapshot(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, now_override : Option[Int64] = None) -> Result[base_codec::Json, String] {
+  pace_in_snapshot(db, fn() -> Result[base_codec::Json, String] { Ok(build_profile_pace_v1(w, db, data, viewer, now_override=now_override)) })
+}
+
+/// `f` in one snapshot: on a connection already in a transaction (its own snapshot), in that one; else in one begun for
+/// it, its `BEGIN` refused being `f`'s failure.
+fn pace_in_snapshot[T](db : sql_db::Db, f : () -> Result[T, String]) -> Result[T, String] {
+  if !db.autocommit() {
+    return f()
+  }
+  db.read_snapshot_err(fn(e : sql_db::SqlError) -> String { e.message }, f)
+}
+
+/// The v2 answer of a v1 view to one who holds `since_rev` ("" none): unchanged, a delta of what it held, or whole.
+fn pace_v2_answer(v1 : base_codec::Json, since_rev : String) -> base_codec::Json {
+  let rev = pace_rev_full(v1)
   if since_rev != "" && since_rev == rev {
     return base_codec::json_obj([("unchanged", base_codec::json_bool(true)), ("rev", base_codec::json_str(rev))])
+  }
+  // A delta of what the base held (pace.ts `paceResponse`'s): the profiles it held as they are now kept, the others
+  // and each section that moved said.
+  match (if since_rev != "" { pace_rev_parts(since_rev) } else { None }) {
+    Some((sections, held)) => {
+      let keep : Array[base_codec::Json] = []
+      let changed : Array[(String, base_codec::Json)] = []
+      match prop(v1, "profiles") {
+        base_codec::Json::Obj(fields) => {
+          for f in fields {
+            if held.contains(pace_h16(base_codec::json_arr([base_codec::json_str(f.0), f.1]))) {
+              keep.push(base_codec::json_str(f.0))
+            } else {
+              changed.push(f)
+            }
+          }
+        }
+        _ => ()
+      }
+      let out : Array[(String, base_codec::Json)] = [
+        ("delta", base_codec::json_bool(true)),
+        ("base", base_codec::json_str(since_rev)),
+        ("rev", base_codec::json_str(rev)),
+        ("nowAt", prop(v1, "nowAt")),
+        ("fromHour", prop(v1, "fromHour")),
+        ("keep", base_codec::json_arr(keep)),
+        ("profiles", base_codec::json_obj(changed)),
+      ]
+      for i in 1..<PACE_SECTIONS.length() {
+        let k = PACE_SECTIONS[i]
+        if sections.slice(i * 16, i * 16 + 16) != pace_h16(prop(v1, k)) {
+          out.push((k, prop(v1, k)))
+        }
+      }
+      return base_codec::json_obj(out)
+    }
+    None => ()
   }
   base_codec::json_obj([
     ("rev", base_codec::json_str(rev)),
@@ -276,6 +541,8 @@ fn build_profile_pace_response(w : World, db : sql_db::Db, data : String, viewer
     ("profiles", prop(v1, "profiles")),
     ("speedHours", prop(v1, "speedHours")),
     ("speedQuarters", prop(v1, "speedQuarters")),
+    ("cacheHours", prop(v1, "cacheHours")),
+    ("cacheQuarters", prop(v1, "cacheQuarters")),
   ])
 }
 
@@ -301,81 +568,11 @@ fn MemberPaceJob::run(self : MemberPaceJob, w : World) -> Unit {
   }
   let out = build_profile_pace_response(w, db, self.data, self.viewer, self.query)
   db.close()
-  self.ask.answer(200, "application/json", base_codec::json_stringify(out))
-}
-
-// P2-1: Cross-platform native host sampler using station_sys::machine_stats_json() off the sessions actor.
-fn member_host_json(w : World, data : String) -> base_codec::Json {
-  let host_name = { let h = station_sys::hostname(); if h != "" { h } else { "localhost" } }
-  let stats = match base_codec::json_parse(station_sys::machine_stats_json()) {
-    Ok(v) => v
-    Err(_) => base_codec::json_obj([])
+  match out {
+    Ok(v) => self.ask.answer(200, "application/json", base_codec::json_stringify(v))
+    // (as the store not opening: no answer, no rev, a read that could not be one snapshot)
+    Err(e) => self.ask.answer(503, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
   }
-  let mut cpus = 1
-  let mut cpu_model = ""
-  match base_codec::json_get(stats, "cpus") {
-    Some(Arr(cs)) if cs.length() > 0 => {
-      cpus = cs.length()
-      cpu_model = field(cs[0], "model").trim()
-    }
-    _ => ()
-  }
-  let load_avg : Array[Double] = [0.0, 0.0, 0.0]
-  match base_codec::json_get(stats, "loadavg") {
-    Some(Arr(la)) => {
-      for i in 0..<3 {
-        if i < la.length() {
-          match la[i] { Num(d, _) => load_avg[i] = d; _ => () }
-        }
-      }
-    }
-    _ => ()
-  }
-  let mem_total = match base_codec::json_get(stats, "totalmem") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
-  let mem_free = match base_codec::json_get(stats, "freemem") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
-  let mem_used = if mem_total >= mem_free { mem_total - mem_free } else { 0L }
-  let swap_used = match base_codec::json_get(stats, "swapused") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
-  let uptime = match base_codec::json_get(stats, "uptime") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
-  let (disk_free, disk_total) = host_upkeep::disk_space(data).unwrap_or((0L, 0L))
-  let rss = match base_codec::json_parse(station_sys::process_usage_json([host_shim::pid()])) {
-    Ok(Arr(rows)) if rows.length() > 0 => match base_codec::json_get(rows[0], "rssBytes") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
-    _ => 0L
-  }
-  let now = clock_now_ms(w)
-  base_codec::json_obj([
-    ("hostname", base_codec::json_str(host_name)),
-    ("os", base_codec::json_str(station_sys::os_name())),
-    ("arch", base_codec::json_str(station_sys::arch_name())),
-    ("cpus", base_codec::json_int(cpus)),
-    ("cpuModel", base_codec::json_str(cpu_model)),
-    ("load", base_codec::json_num(load_avg[0])),
-    ("loadAvg", base_codec::json_arr([base_codec::json_num(load_avg[0]), base_codec::json_num(load_avg[1]), base_codec::json_num(load_avg[2])])),
-    ("uptimeSec", sql_db::int64_to_json(uptime)),
-    ("memTotalBytes", sql_db::int64_to_json(mem_total)),
-    ("memUsedBytes", sql_db::int64_to_json(mem_used)),
-    ("swapUsedBytes", sql_db::int64_to_json(swap_used)),
-    ("diskPath", base_codec::json_str(data)),
-    ("diskTotalBytes", sql_db::int64_to_json(disk_total)),
-    ("diskFreeBytes", sql_db::int64_to_json(disk_free)),
-    ("stationRssBytes", sql_db::int64_to_json(rss)),
-    ("emberRssBytes", sql_db::int64_to_json(rss)),
-    ("checkedAt", sql_db::int64_to_json(now)),
-    ("gpus", base_codec::json_arr([])),
-  ])
-}
-
-struct MemberHostJob {
-  stop : host_runtime::CancelToken
-  data : String
-  ask : host_mesh::MemberAsk
-}
-
-fn MemberHostJob::run(self : MemberHostJob, w : World) -> Unit {
-  if host_runtime::cancelled(self.stop) {
-    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
-    return
-  }
-  self.ask.answer(200, "application/json", base_codec::json_stringify(member_host_json(w, self.data)))
 }
 
 // P1-2 R5: Build canonical `station_drivers::Profile` from config.json object and delegate runtime derivation to `station_drivers::profile_runtimes`.
@@ -543,14 +740,11 @@ fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
     ("home", base_codec::json_str("homes/" + trial_id)),
     ("access", access),
   ])
-  if self.kind != "env" {
-    let chk = check_profile_full(w, self.stop, self.data, candidate, true)
-    let st = field(chk, "state")
-    let refused = if self.kind == "api-provider" { st == "failed" } else { st != "ok" }
-    if refused {
+  let (stored_access, served_models) = match profile_create_preflight(w, self.stop, self.data, self.kind, candidate, access) {
+    Ok(v) => v
+    Err(detail) => {
       // P2-3: Always clean up temporary homes/new-* directory on probe failure.
       let _ = (station_jobs::sys_fs().remove_dir_all)(trial_home)
-      let detail = { let d = field(chk, "detail"); if d != "" { d } else { "credential check failed" } }
       release_profile_slot(self.box, self.ask, self.reserved)
       self.ask.answer(400, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(detail))])))
       return
@@ -576,8 +770,9 @@ fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
       ("id", base_codec::json_str(id)),
       ("name", base_codec::json_str(self.label)),
       ("home", base_codec::json_str(home)),
-      ("access", access),
+      ("access", stored_access),
     ]
+    apply_served_create_fields(fields, served_models)
     if self.runtime != "" { fields.push(("runtime", base_codec::json_str(self.runtime))) }
     for k in ["models", "enabled", "priority", "workspaces", "withheld", "disabledModels", "maxConcurrentSessions"] {
       match base_codec::json_get(body, k) { Some(v) if !(v is Null) => fields.push((k, v)); _ => () }

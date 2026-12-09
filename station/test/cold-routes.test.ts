@@ -50,7 +50,7 @@ test("an archived workspace's uploads: shown from its archive, and sent again fr
     assert.equal(String(thumb.body), "kept in the archive");
     const missing = await ask("GET", `/sessions/${made.key}/files`, undefined, [["name", "nothing.txt"]]);
     assert.equal(missing.status, 404);
-    assert.deepEqual(JSON.parse(String(missing.body)), { error: "station.files.notFound" });
+    assert.deepEqual(JSON.parse(String(missing.body)), { error: "station.files.notFound", errorCode: { key: "station.files.notFound" } });
 
     const id = made.thread.id;
     const sent = await ask("POST", `/threads/${id}/messages`, {

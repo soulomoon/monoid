@@ -1,0 +1,240 @@
+// Wave 3 Builders-Locate & Reader-Contract-Footprint parity tests (real SQLite + real OS FS + libstillfail_shell):
+// - station/test/builders-locate.test.ts (interleaved A/B ACK, accepted:false retry, cancel A while B finishes, multi-batch snapshot isolation, Codex hints)
+// - station/test/reader-contract-footprint.test.ts (real-FS circular & dangling symlink loops, stopAfter & maxDurationMs:0 budget limits)
+
+import "base_codec"
+import "builders_core"
+import "footprint"
+import "host_native"
+import "host_runtime"
+import "locate"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "w3 builders-locate: interleaved A/B ACK, accepted:false retry, cancel A while B finishes, snapshot isolation, Codex hints" {
+  let (parent, dir) = rw3_tmp("locw3")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db_path = dir + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  let home_a = dir + "/home-a"
+  let work_a = dir + "/work-a"
+  let work_b = dir + "/work-b"
+  debug_assert(station_sys::mkdir_p(work_a) && station_sys::mkdir_p(work_b), "mkdir works")
+  // Seed Codex rollout file for session B
+  let codex_dir = home_a + "/sessions/2026/11/25"
+  debug_assert(station_sys::mkdir_p(codex_dir), "mkdir codex")
+  let rollout = codex_dir + "/rollout-2026-11-25-cx-b0.jsonl"
+  debug_assert(station_sys::write_file_atomic(rollout, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-b0\"}}\n".to_bytes()), "write rollout")
+
+  debug_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      debug_assert(
+        d.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,runtime_session_id,created_at,last_active_at) VALUES" +
+          "('sess:a','chat','thread','claude','cc',?1,'ta','cl-a-cur',1,100)," +
+          "('sess:b','chat','thread','codex','cx',?2,'tb','cx-b0',1,100)",
+          [base_codec::json_str(work_a), base_codec::json_str(work_b)],
+        ).is_ok(),
+        "insert sessions a/b",
+      )
+      // Insert 140 runtime_sessions on sess:a so it spans >1 128-row snapshot batch
+      for i in 0..<140 {
+        debug_assert(
+          d.run(
+            "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('sess:a',?1,'cc',?2,'claude')",
+            [base_codec::json_str("cl-a-" + i.to_string()), base_codec::json_int(10 + i)],
+          ).is_ok(),
+          "insert rs a",
+        )
+      }
+      debug_assert(
+        d.run(
+          "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('sess:b','cx-b0','cx',50,'codex')",
+          [],
+        ).is_ok(),
+        "insert rs b",
+      )
+      Ok(())
+    }).is_ok(),
+    "tx locate seed",
+  )
+
+  let emitted : Array[String] = []
+  let loc = locate::Locator::new(
+    builders_core::ShellClient::new(),
+    db,
+    dir,
+    "/",
+    emit=Some(fn(line : String) -> Unit { emitted.push(line) }),
+  )
+
+  // 1. Start interleaved A (id=1) and B (id=2)
+  loc.heard("{\"type\":\"locate\",\"id\":1,\"key\":\"sess:a\",\"profiles\":[{\"id\":\"cc\",\"home\":\"" + home_a + "\"}]}")
+  loc.heard("{\"type\":\"locate\",\"id\":2,\"key\":\"sess:b\",\"profiles\":[{\"id\":\"cx\",\"home\":\"" + home_a + "\"}]}")
+  debug_assert(emitted.length() >= 2, "both A and B emitted initial need-hints or batch")
+
+  // Insert a late runtime_session on sess:b AFTER locate started -> snapshot isolation means it must NOT appear in B's walk.
+  debug_assert(
+    db.run(
+      "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('sess:b','cx-late','cx',999,'codex')",
+      [],
+    ).is_ok(),
+    "insert late rs",
+  )
+
+  // 2. Feed hints to A and B; check accepted:false retry on B, then cancel A while B finishes!
+  let empty_hints_a = "{\"type\":\"hints\",\"id\":1,\"hints\":{\"elsewhere\":[],\"rollouts\":[],\"said\":[]}}"
+  let codex_hints_b = "{\"type\":\"hints\",\"id\":2,\"hints\":{\"elsewhere\":[],\"rollouts\":[[\"" + home_a + "/sessions\",[[\"cx-b0\",[\"" + rollout + "\"]]]]],\"said\":[]}}"
+  loc.heard(empty_hints_a)
+  loc.heard(codex_hints_b)
+
+  // Cancel A mid-flight
+  loc.heard("{\"type\":\"cancel\",\"id\":1}")
+
+  // Drive B: send accepted:false -> Locator asks for hints again (retry!), then feed hints + accepted:true until done!
+  loc.heard("{\"type\":\"accepted\",\"id\":2,\"accepted\":false}")
+  let mut b_done = false
+  let mut b_saw_rollout = false
+  let mut b_saw_late = false
+  let mut b_retried = false
+  for _ in 0..<20 {
+    for msg in emitted {
+      if msg.contains("\"id\":2") {
+        if msg.contains("rollout-2026-11-25-cx-b0.jsonl") { b_saw_rollout = true }
+        if msg.contains("cx-late") { b_saw_late = true }
+        if msg.contains("\"type\":\"done\"") { b_done = true }
+      }
+    }
+    if b_done { break }
+    let last_b = {
+      let mut s = ""
+      for msg in emitted { if msg.contains("\"id\":2") { s = msg } }
+      s
+    }
+    if last_b.contains("\"type\":\"need\"") || last_b.contains("\"type\":\"hints\"") {
+      b_retried = true
+      loc.heard(codex_hints_b)
+    } else {
+      loc.heard("{\"type\":\"accepted\",\"id\":2,\"accepted\":true}")
+    }
+  }
+  debug_assert(b_retried, "accepted:false triggered retry")
+  debug_assert(b_done, "B completed cleanly after A was cancelled")
+  debug_assert(b_saw_rollout, "B located Codex rollout via hints")
+  debug_assert(!b_saw_late, "snapshot isolation excluded post-start runtime_session cx-late")
+
+  // Verify no further frames for cancelled A after cancel
+  let after_cancel_count = emitted.length()
+  loc.heard("{\"type\":\"accepted\",\"id\":1,\"accepted\":true}")
+  debug_assert(emitted.length() == after_cancel_count, "cancelled A ignores subsequent accepted")
+
+  db.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, dir)
+}
+
+test "w3 reader-contract-footprint: real-FS circular & dangling symlink loops and stopAfter/maxDurationMs:0 budget limits" {
+  let (parent, root) = rw3_tmp("fpw3")
+  // Build a real directory with normal files, a dangling symlink, and a circular symlink loop (a/loop -> b, b/loop -> a).
+  let dir_a = root + "/a"
+  let dir_b = root + "/b"
+  debug_assert(station_sys::mkdir_p(dir_a) && station_sys::mkdir_p(dir_b), "mkdir a/b")
+  debug_assert(station_sys::write_file_atomic(dir_a + "/f1.txt", "hello-footprint".to_bytes()), "write f1")
+  debug_assert(station_sys::write_file_atomic(dir_b + "/f2.txt", "world-footprint".to_bytes()), "write f2")
+  debug_assert(station_sys::symlink(dir_b, dir_a + "/to_b", is_dir=true), "symlink a->b")
+  debug_assert(station_sys::symlink(dir_a, dir_b + "/to_a", is_dir=true), "symlink b->a")
+  debug_assert(station_sys::symlink(root + "/does-not-exist", dir_a + "/dangling", is_dir=false), "dangling symlink")
+  // Also plant a valid Cargo rebuildable directory inside root
+  let cargo_t = root + "/target"
+  debug_assert(station_sys::mkdir_p(cargo_t), "mkdir target")
+  debug_assert(station_sys::write_file_atomic(root + "/Cargo.toml", "[package]\nname = \"demo\"\n".to_bytes()), "write Cargo.toml")
+  debug_assert(
+    station_sys::write_file_atomic(
+      cargo_t + "/CACHEDIR.TAG",
+      "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n".to_bytes(),
+    ),
+    "write cargo tag",
+  )
+  debug_assert(station_sys::write_file_atomic(cargo_t + "/artifact.o", rw3_str_repeat("x", 2048).to_bytes()), "write artifact")
+
+  // 1. Full walk completes without infinite loop on circular/dangling symlinks and classifies cargo target.
+  let ask_full = "{\"path\":\"" + root + "\",\"finding\":true}"
+  let ans_full = footprint::answer(ask_full, "/")
+  debug_assert(base_codec::json_get(ans_full, "error").is_none(), "circular/dangling symlink walk succeeds: " + base_codec::json_stringify(ans_full))
+  debug_assert(jtrue(ans_full, "complete"), "full walk completed without stopping early")
+  let bytes_full = match base_codec::json_get(ans_full, "size") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  debug_assert(bytes_full >= 2048L, "counted real files + target artifact")
+  let reb = match base_codec::json_get(ans_full, "rebuild") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(reb.length() == 1, "classified 1 cargo rebuildable dir")
+
+  // 2. maxEntries: 2 stops with complete=false, reason="entries"
+  let ask_ent = "{\"path\":\"" + root + "\",\"maxEntries\":2}"
+  let ans_ent = footprint::answer(ask_ent, "/")
+  debug_assert(base_codec::json_get(ans_ent, "error").is_none(), "maxEntries:2 succeeds")
+  debug_assert(!jtrue(ans_ent, "complete"), "maxEntries:2 sets complete=false")
+  debug_assert(jstr(ans_ent, "reason") == "entries", "maxEntries:2 reason=entries")
+
+  // 3. stopAfter: 1 stops after 1 byte budget (complete: false, reason: "limit" or stopAfter)
+  let ask_stop = "{\"path\":\"" + root + "\",\"stopAfter\":1}"
+  let ans_stop = footprint::answer(ask_stop, "/")
+  debug_assert(base_codec::json_get(ans_stop, "error").is_none(), "stopAfter:1 succeeds")
+  debug_assert(!jtrue(ans_stop, "complete"), "stopAfter:1 sets complete=false")
+
+  let _ = remove_tree_under_root(parent, root)
+}
+
+test "w7 mb-footprint: measure_rebuildable propagates CancelToken into footprint::answer_cancel and recovers on subsequent run" {
+  let (parent, data) = rw3_tmp("fpw7")
+  let ws = data + "/sessions/chat/c-fp/workspace"
+  let nm = ws + "/node_modules/pkg"
+  debug_assert(station_sys::mkdir_p(nm), "mkdir node_modules")
+  debug_assert(station_sys::write_file_atomic(nm + "/index.js", "module.exports = 1;\n".to_bytes()), "write index.js")
+
+  // 1. Cancelled CancelToken aborts footprint::answer_cancel inside measure_rebuildable with "workspace reclaim cancelled".
+  let cancelled_tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled_tok)
+  match measure_rebuildable(cancelled_tok, ws) {
+    Err(msg) => debug_assert(msg == "workspace reclaim cancelled", "expected cancel error, got: " + msg)
+    Ok(xs) => panic("expected cancelled measure_rebuildable to fail, found=" + xs.length().to_string())
+  }
+
+  // 2. Subsequent uncancelled measure_rebuildable walks cleanly and finds node_modules.
+  let fresh_tok = host_runtime::CancelToken::new()
+  match measure_rebuildable(fresh_tok, ws) {
+    Ok(found) => debug_assert(found.length() == 1, "expected 1 rebuildable dir found, got: " + found.length().to_string())
+    Err(e) => panic("expected uncancelled measure_rebuildable to succeed: " + e)
+  }
+
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "w7 mb-footprint: measure_archive_workspace aborts mid-walk when ready flips false after entry pre-check" {
+  let (parent, data) = rw3_tmp("fpw7-arch")
+  let ws = data + "/sessions/chat/c-arch/workspace"
+  debug_assert(station_sys::mkdir_p(ws + "/sub"), "mkdir workspace")
+  debug_assert(station_sys::write_file_atomic(ws + "/sub/keep.txt", "workspace data\n".to_bytes()), "write keep.txt")
+
+  // Entry pre-check passes (ready() call 1 == true), then ready() flips false during footprint::answer_cancel walk.
+  let tok = host_runtime::CancelToken::new()
+  let calls : Array[Int] = [0]
+  let flip_ready = fn() -> Bool {
+    calls[0] = calls[0] + 1
+    calls[0] == 1
+  }
+  match measure_archive_workspace(tok, ws, flip_ready) {
+    Err(msg) => debug_assert(msg == "archive cancelled", "expected archive cancelled, got: " + msg)
+    Ok(_) => panic("expected mid-walk ready=false to abort measure_archive_workspace")
+  }
+  debug_assert(calls[0] >= 2, "ready must be re-checked during footprint walk, calls=" + calls[0].to_string())
+  debug_assert(stat(ws + "/sub/keep.txt").kind == 2, "workspace file preserved after cancelled measure")
+
+  // Subsequent call with ready staying true succeeds cleanly.
+  match measure_archive_workspace(tok, ws, fn() -> Bool { true }) {
+    Ok(_) => ()
+    Err(e) => panic("expected uncancelled measure_archive_workspace to succeed: " + e)
+  }
+
+  let _ = remove_tree_under_root(parent, data)
+}

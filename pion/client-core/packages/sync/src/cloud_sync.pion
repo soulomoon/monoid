@@ -7,6 +7,7 @@ import "base_codec"
 import "effect"
 import "shell"
 import "sql"
+import "store"
 
 pub fn sql_account_doc_put() -> String {
   "INSERT OR REPLACE INTO account_doc (name, json, confirmed) VALUES (?, ?, ?)"
@@ -121,6 +122,7 @@ pub struct CloudHttpError {
   pub status : Int
   pub code : String
   pub message : String
+  pub retry_after_ms : Option[Int]
 }
 
 /// Real `AccountEvent` variants strictly matching `cloud/src/types.ts:49-63`
@@ -147,7 +149,13 @@ pub struct CloudSync {
   mut bound_session : String
   mut session_gen : Int64
   cred_cache : Map[String, (MemberCredential, Int64)]
+  credential_requests : MemberCredentialRequests
+  cred_disk_invalidated : Map[String, Bool]
+  cred_disk_delete_failed : Map[String, Bool]
+  ws_wake : CloudWsWake
   mut ws_fiber : Option[effect::Fiber[Unit]]
+  mut on_socket_down : Option[(String, Int64) -> Unit]
+  mut on_socket_up : Option[() -> Unit]
   mut cred_epoch_getter : Option[(String) -> Int64]
   mut seq_provider : Option[() -> Int64]
   mut has_pending_auth_confirm_getter : Option[(String) -> Bool]
@@ -155,9 +163,13 @@ pub struct CloudSync {
   mut boundary_id_getter : Option[(String) -> Int64]
   mut on_me_not_beta : Option[(String, Int64) -> Unit]
   mut on_me_fetched : Option[(CloudMe, Int64) -> Unit]
+  mut on_me_listed : Option[(CloudMe, Int64) -> Unit]
+  mut apply_event_patch : Option[(CloudEvent) -> Bool]
+  memberships_hints : Map[String, Bool]
   mut on_workspace_fetched : Option[(CloudWorkspace, Int64) -> Unit]
   mut on_workspace_fetched_with_epoch : Option[(CloudWorkspace, Int64, Int64) -> Unit]
   mut on_unauthorized_err : Option[(CloudHttpError) -> Unit]
+  mut on_me_unauthorized : Option[(() -> Unit) -> Unit]
   mut on_workspace_unauthorized : Option[(String, Int64, Int64, Int64, CloudHttpError) -> Unit]
 }
 
@@ -168,8 +180,9 @@ pub fn CloudSync::new(
   token : String = "",
   bound_sub : String = "",
   bound_session : String = "",
+  shared_delete_failed : Option[Map[String, Bool]] = None,
 ) -> CloudSync {
-  CloudSync::{
+  let cs = CloudSync::{
     sh: sh,
     db: db,
     origin: origin,
@@ -178,19 +191,31 @@ pub fn CloudSync::new(
     bound_session: bound_session,
     session_gen: 1L,
     cred_cache: Map::new(),
+    credential_requests: MemberCredentialRequests::new(),
+    cred_disk_invalidated: Map::new(),
+    cred_disk_delete_failed: match shared_delete_failed { Some(m) => m; None => Map::new() },
+    ws_wake: CloudWsWake::new(),
     ws_fiber: None,
+    on_socket_down: None,
+    on_socket_up: None,
     cred_epoch_getter: None,
     seq_provider: None,
     has_pending_auth_confirm_getter: None,
     bearer_gen_getter: None,
     boundary_id_getter: None,
     on_me_fetched: None,
+    on_me_listed: None,
+    apply_event_patch: None,
+    memberships_hints: Map::new(),
     on_me_not_beta: None,
     on_workspace_fetched: None,
     on_workspace_fetched_with_epoch: None,
     on_unauthorized_err: None,
+    on_me_unauthorized: None,
     on_workspace_unauthorized: None,
   }
+  cs.retry_failed_cred_deletes()
+  cs
 }
 
 /// Immutably bind this live `CloudSync` to `(sub, session)`.
@@ -209,14 +234,17 @@ pub fn CloudSync::bind_account_context(
   self.bound_sub = sub
   if session.length() > 0 && session != self.bound_session {
     self.bound_session = session
+    self.clear_all_credentials()
     self.session_gen += 1L
     self.stop_events_ws()
   }
+  self.retry_failed_cred_deletes()
   Ok(())
 }
 
 /// Stop only the active `/v1/events` WebSocket fiber so `is_events_ws_running()` becomes `false`.
 pub fn CloudSync::stop_events_ws(self : CloudSync) -> Unit {
+  self.ws_wake.clear()
   match self.ws_fiber {
     Some(f) => {
       self.ws_fiber = None
@@ -224,6 +252,22 @@ pub fn CloudSync::stop_events_ws(self : CloudSync) -> Unit {
     }
     None => ()
   }
+}
+
+/// Register callbacks invoked when `/v1/events` fails to open / drops (`socketDown`) or recovers / stops (`socketUp`).
+pub fn CloudSync::set_on_socket_down(
+  self : CloudSync,
+  cb : Option[(String, Int64) -> Unit],
+  on_up : Option[() -> Unit] = None,
+) -> Unit {
+  self.on_socket_down = cb
+  self.on_socket_up = on_up
+}
+
+/// Notify `/v1/events` of a `client.wake`: cuts backoff sleep short, and when `suspect` is true while open,
+/// dials a replacement socket beside the open one (`cloud.ts:2612, 2624-2643, 2677`).
+pub fn CloudSync::note_wake(self : CloudSync, suspect : Bool) -> Unit {
+  self.ws_wake.wake(suspect)
 }
 
 pub fn CloudSync::session_gen(self : CloudSync) -> Int64 {
@@ -325,13 +369,19 @@ pub fn CloudSync::set_commit_hooks(
   on_me_not_beta : Option[(String, Int64) -> Unit] = None,
   on_workspace_fetched : Option[(CloudWorkspace, Int64) -> Unit] = None,
   on_unauthorized_err : Option[(CloudHttpError) -> Unit] = None,
+  on_me_unauthorized : Option[(() -> Unit) -> Unit] = None,
   on_workspace_fetched_with_epoch : Option[(CloudWorkspace, Int64, Int64) -> Unit] = None,
   on_workspace_unauthorized : Option[(String, Int64, Int64, Int64, CloudHttpError) -> Unit] = None,
+  on_me_listed : Option[(CloudMe, Int64) -> Unit] = None,
+  apply_event_patch : Option[(CloudEvent) -> Bool] = None,
 ) -> Unit {
   self.on_me_fetched = on_me_fetched
+  self.on_me_listed = on_me_listed
+  self.apply_event_patch = apply_event_patch
   self.on_me_not_beta = on_me_not_beta
   self.on_workspace_fetched = on_workspace_fetched
   self.on_unauthorized_err = on_unauthorized_err
+  self.on_me_unauthorized = on_me_unauthorized
   self.on_workspace_fetched_with_epoch = on_workspace_fetched_with_epoch
   self.on_workspace_unauthorized = on_workspace_unauthorized
 }
@@ -349,6 +399,25 @@ pub fn CloudSync::origin(self : CloudSync) -> String {
   self.origin
 }
 
+fn CloudSync::cred_delete_fail_key(self : CloudSync, ws_id : String) -> String {
+  self.bound_sub + ":" + ws_id
+}
+
+fn CloudSync::retry_failed_cred_deletes(self : CloudSync) -> Unit {
+  let prefix = self.bound_sub + ":"
+  let fks = self.cred_disk_delete_failed.keys()
+  for i in 0..<fks.length() {
+    let fk = fks[i]
+    if fk.starts_with(prefix) {
+      let ws = fk.slice(prefix.length(), fk.length())
+      match store::delete_account_doc(self.db, cred_doc_name(ws)) {
+        sql::SqlResult::Ok(_) => self.cred_disk_delete_failed.remove(fk)
+        sql::SqlResult::Err(_) => self.cred_disk_invalidated.set(ws, true)
+      }
+    }
+  }
+}
+
 /// Evict cached member credentials for workspace `ws_id` so the next connection fetches a fresh one.
 pub fn CloudSync::invalidate_workspace_credential(self : CloudSync, ws_id : String) -> Unit {
   let prefix = ws_id + "/"
@@ -358,11 +427,28 @@ pub fn CloudSync::invalidate_workspace_credential(self : CloudSync, ws_id : Stri
       self.cred_cache.remove(ks[i])
     }
   }
+  self.cred_disk_invalidated.set(ws_id, true)
+  let fk = self.cred_delete_fail_key(ws_id)
+  match store::delete_account_doc(self.db, cred_doc_name(ws_id)) {
+    sql::SqlResult::Ok(_) => self.cred_disk_delete_failed.remove(fk)
+    sql::SqlResult::Err(_) => {
+      // Fallback: try overwriting with empty marker so a cold restart won't parse the stale cred;
+      // if that also fails, keep `(sub, ws)` in session-shared `cred_disk_delete_failed` so
+      // `switch_db` and `account.switch` A -> B -> A stay fail-closed and retry deletion.
+      match store::put_account_doc(self.db, cred_doc_name(ws_id), "") {
+        sql::SqlResult::Ok(_) => self.cred_disk_delete_failed.remove(fk)
+        sql::SqlResult::Err(_) => self.cred_disk_delete_failed.set(fk, true)
+      }
+    }
+  }
 }
 
 /// Evict all cached member credentials (e.g. on session invalidation / sign-out).
 pub fn CloudSync::clear_all_credentials(self : CloudSync) -> Unit {
   self.cred_cache.clear()
+  self.cred_disk_invalidated.clear()
+  self.credential_requests.relay_asked.clear()
+  self.credential_requests.cooldown = 0L
 }
 
 /// Clear the in-memory bearer token on logout / session invalidation.
@@ -375,8 +461,9 @@ pub fn CloudSync::clear_token(self : CloudSync) -> Unit {
 /// and clears cached credentials.
 pub fn CloudSync::switch_db(self : CloudSync, new_db : sql::Sql) -> Unit {
   self.stop()
-  self.cred_cache.clear()
+  self.clear_all_credentials()
   self.db = new_db
+  self.retry_failed_cred_deletes()
 }
 
 pub fn CloudSync::fetch_me_k(
@@ -407,68 +494,16 @@ pub fn CloudSync::refresh_token_k(
   refresh_token_k(self.sh, self.origin, refresh_token, now_ms, k)
 }
 
-/// How long a member credential is served before it is asked for anew (`client/core-ts/src/core.ts` `CREDENTIAL_FOR_S`).
-pub let CREDENTIAL_FOR_S : Int64 = 86400L
-
-/// Get a cached member credential or fetch & cache a fresh one when missing, a day old or near expiry
-/// (`expires_at <= now_sec + 60`).
-/// Captures `(cred_epoch(ws_id), bound_sub, bound_session)` BEFORE async I/O and rejects if changed in-flight!
-pub fn CloudSync::fetch_member_credential_k(
-  self : CloudSync,
-  ws_id : String,
-  device : String,
-  now_sec : Int64,
-  k : (effect::Exit[MemberCredential]) -> Unit,
-  fresh : Bool = false,
-  said : Option[DeviceSaid] = None,
-) -> Unit {
-  let cache_key = ws_id + "/" + device
-  let captured_epoch = self.current_cred_epoch(ws_id)
-  let orig_sub = self.bound_sub
-  let orig_session = self.bound_session
-  let orig_gen = self.session_gen
-  if fresh {
-    self.cred_cache.remove(cache_key)
-  } else {
-    match self.cred_cache.get(cache_key) {
-      Some((c, cached_ep)) => {
-        // (a day old asked for anew, as `client/core-ts/src/sync/cloud.ts` does (`CREDENTIAL_FOR_S`): well before it
-        // runs out, the relay token it brings renewed with it)
-        if cached_ep == captured_epoch && c.expires_at > now_sec + 60.to_int64() && now_sec - c.issued_at < CREDENTIAL_FOR_S {
-          k(effect::Exit::Succeeded(c))
-          return
-        }
-      }
-      None => ()
-    }
-  }
-  fetch_member_credential_k(self.sh, self.origin, self.token, ws_id, device, fn(ex : effect::Exit[MemberCredential]) -> Unit {
-    if !self.context_matches(orig_sub, orig_session, orig_gen) {
-      k(effect::Exit::Failed(effect::EffectError::Custom("account_context_changed")))
-      return
-    }
-    match ex {
-      effect::Exit::Succeeded(c) => {
-        if self.current_cred_epoch(ws_id) != captured_epoch {
-          k(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-          return
-        }
-        self.cred_cache.set(cache_key, (c, captured_epoch))
-        k(effect::Exit::Succeeded(c))
-      }
-      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-    }
-  }, said=said)
-}
-
 pub fn CloudSync::bearer_matches(self : CloudSync, gen : Int64, token : String) -> Bool {
   token != "" && self.token == token && self.current_bearer_gen() == gen
 }
 
-/// Reconcile `/v1/me` through the single atomic commit hook, capturing `(orig_sub, orig_session, orig_gen, req_seq)`
-/// BEFORE async I/O and routing HTTP 401 to `on_unauthorized_err` (never silently dropped).
+/// Reconcile `/v1/me` through the atomic commit hook, retrying once with a refreshed bearer after HTTP 401.
 pub fn CloudSync::trigger_me_reconcile(self : CloudSync) -> Unit {
+  self.me_reconcile_attempt(false, false)
+}
+
+fn CloudSync::me_reconcile_attempt(self : CloudSync, retried : Bool, list_only : Bool) -> Unit {
   let req_seq = self.next_req_seq()
   let orig_sub = self.bound_sub
   let orig_session = self.bound_session
@@ -477,6 +512,7 @@ pub fn CloudSync::trigger_me_reconcile(self : CloudSync) -> Unit {
   let cur_token = self.token
   let bearer_gen = self.current_bearer_gen()
   let _ = self.sh.rt.fork_quiet_named("cloud-refresh-me", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let commit = if list_only && self.on_me_listed.is_some() { self.on_me_listed } else { self.on_me_fetched }
     fetch_me_structured_k(
       self.sh,
       cur_origin,
@@ -487,17 +523,32 @@ pub fn CloudSync::trigger_me_reconcile(self : CloudSync) -> Unit {
           return
         }
         match ex {
-          effect::Exit::Succeeded(Ok(me)) => match self.on_me_fetched {
+          effect::Exit::Succeeded(Ok(me)) => match commit {
             Some(cb) => cb(me, req_seq)
             None => ()
           }
           effect::Exit::Succeeded(Err(herr)) => {
             if herr.status == 403 && herr.code == "not_beta" && self.bearer_matches(bearer_gen,cur_token) {
               match self.on_me_not_beta { Some(cb) => cb(orig_sub, req_seq); None => () }
-            } else if herr.status == 401 {
-              match self.on_unauthorized_err {
-                Some(cb) => cb(herr)
-                None => ()
+            } else if herr.status == 401 && !retried {
+              match self.on_me_unauthorized {
+                Some(refresh) => {
+                  let retry = fn() -> Unit {
+                    if self.context_matches(orig_sub, orig_session, orig_gen) && self.origin == cur_origin &&
+                    self.token.length() > 0 && self.token != cur_token {
+                      self.me_reconcile_attempt(true, list_only)
+                    }
+                  }
+                  if self.bearer_matches(bearer_gen, cur_token) {
+                    refresh(retry)
+                  } else {
+                    retry()
+                  }
+                }
+                None => match self.on_unauthorized_err {
+                  Some(cb) => cb(herr)
+                  None => ()
+                }
               }
             }
           }
@@ -511,7 +562,7 @@ pub fn CloudSync::trigger_me_reconcile(self : CloudSync) -> Unit {
 
 /// Start `/v1/events` WebSocket with dynamic `self.origin`/`self.token` reading on every connect/reconnect:
 /// - Initial connect & every reconnect trigger `/v1/me` reconcile.
-/// - WS 401 and `/v1/me` 401 invoke `on_unauthorized_err`.
+/// - WS 401 invokes `on_unauthorized_err`; an account reconcile can refresh its bearer and retry once.
 /// - `WorkspaceChanged` 403/404 triggers `/v1/me` reconcile (NEVER directly calls `drop_workspace`!).
 /// - Every callback verifies `(orig_sub, orig_session, orig_gen)` still matches before mutating state or reporting errors.
 pub fn CloudSync::start_events_ws(
@@ -534,57 +585,86 @@ pub fn CloudSync::start_events_ws(
       if !self.context_matches(orig_sub, orig_session, orig_gen) {
         return
       }
+      let patched = match self.apply_event_patch { Some(apply) => apply(ev); None => false }
       match ev {
         CloudEvent::WorkspacesChanged(_) => {
-          self.trigger_me_reconcile()
+          if !patched { self.me_reconcile_attempt(false, true) }
         }
-        CloudEvent::WorkspaceChanged(wid, _) => {
-          let req_seq = self.next_req_seq()
-          let captured_cred_epoch = self.current_cred_epoch(wid)
-          let captured_bearer_gen = self.current_bearer_gen()
-          let captured_boundary_id = self.current_boundary_id(wid)
-          let cur_origin = self.origin
-          let cur_token = self.token
-          let _ = self.sh.rt.fork_quiet_named("cloud-refresh-ws:" + wid, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-            fetch_workspace_structured_k(
-              self.sh,
-              cur_origin,
-              cur_token,
-              wid,
-              fn(ex : effect::Exit[Result[CloudWorkspace, CloudHttpError]]) -> Unit {
-                if !self.context_matches(orig_sub, orig_session, orig_gen) {
-                  fk(effect::Exit::Succeeded(()))
-                  return
-                }
-                match ex {
-                  effect::Exit::Succeeded(Ok(ws)) => match self.on_workspace_fetched_with_epoch {
-                    Some(cb) => cb(ws, req_seq, captured_cred_epoch)
-                    None => match self.on_workspace_fetched {
-                      Some(cb) => cb(ws, req_seq)
-                      None => ()
-                    }
+        CloudEvent::WorkspaceChanged(wid, j) => {
+          // Aligned with `cloud.ts:2479-2489`: when only the workspace's lock or join requests moved
+          // (and the workspace is not pending auth confirmation), do not refetch `/v1/workspaces/<wid>`
+          // (`on_event` -> `ClientCore::workspace_lock_told` handles `lock` directly without racing
+          // `lock.open`'s `open_fence_broken` with `enter_safe_cloud`).
+          let lock_only = match base_codec::json_get(j, "lock") {
+            Some(base_codec::Json::Obj(_)) => true
+            _ => false
+          }
+          let requests_only = match base_codec::json_get(j, "requests") {
+            Some(base_codec::Json::Bool(true)) => true
+            _ => false
+          }
+          if patched || (!self.should_suppress_cloud_patch(wid) && (lock_only || requests_only)) {
+            ()
+          } else {
+            let wants_hint = match base_codec::json_get(j, "rev") {
+              None => true
+              Some(base_codec::Json::Arr(rev)) if rev.length() == 2 =>
+              match (cloud_event_rev(rev[0]), cloud_event_rev(rev[1])) {
+                (Some(a), Some(b)) => a == b
+                _ => false
+              }
+              _ => false
+            }
+            if wants_hint {
+              self.memberships_hints.set(wid, true)
+            }
+            let req_seq = self.next_req_seq()
+            let captured_cred_epoch = self.current_cred_epoch(wid)
+            let captured_bearer_gen = self.current_bearer_gen()
+            let captured_boundary_id = self.current_boundary_id(wid)
+            let cur_origin = self.origin
+            let cur_token = self.token
+            let _ = self.sh.rt.fork_quiet_named("cloud-refresh-ws:" + wid, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+              fetch_workspace_structured_k(
+                self.sh,
+                cur_origin,
+                cur_token,
+                wid,
+                fn(ex : effect::Exit[Result[CloudWorkspace, CloudHttpError]]) -> Unit {
+                  if !self.context_matches(orig_sub, orig_session, orig_gen) {
+                    fk(effect::Exit::Succeeded(()))
+                    return
                   }
-                  effect::Exit::Succeeded(Err(herr)) => {
-                    if herr.status == 403 || herr.status == 404 {
-                      // NEVER drop_workspace directly on 403/404 (prevents stale 403/404 from wiping rejoined
-                      // workspaces or account-level `403 not_beta` from wiping valid workspaces): reconcile `/v1/me`!
-                      self.trigger_me_reconcile()
-                    } else if herr.status == 401 {
-                      match self.on_workspace_unauthorized {
-                        Some(cb) => cb(wid, captured_boundary_id, captured_bearer_gen, req_seq, herr)
-                        None => match self.on_unauthorized_err {
-                          Some(cb) => cb(herr)
-                          None => ()
+                  match ex {
+                    effect::Exit::Succeeded(Ok(ws)) => match self.on_workspace_fetched_with_epoch {
+                      Some(cb) => cb(ws, req_seq, captured_cred_epoch)
+                      None => match self.on_workspace_fetched {
+                        Some(cb) => cb(ws, req_seq)
+                        None => ()
+                      }
+                    }
+                    effect::Exit::Succeeded(Err(herr)) => {
+                      if herr.status == 403 || herr.status == 404 {
+                        // NEVER drop_workspace directly on 403/404 (prevents stale 403/404 from wiping rejoined
+                        // workspaces or account-level `403 not_beta` from wiping valid workspaces): reconcile `/v1/me`!
+                        self.trigger_me_reconcile()
+                      } else if herr.status == 401 {
+                        match self.on_workspace_unauthorized {
+                          Some(cb) => cb(wid, captured_boundary_id, captured_bearer_gen, req_seq, herr)
+                          None => match self.on_unauthorized_err {
+                            Some(cb) => cb(herr)
+                            None => ()
+                          }
                         }
                       }
                     }
+                    _ => ()
                   }
-                  _ => ()
-                }
-                fk(effect::Exit::Succeeded(()))
-              },
-            )
-          })
+                  fk(effect::Exit::Succeeded(()))
+                },
+              )
+            })
+          }
         }
         CloudEvent::Other("station", j) => {
           // Aligned with `cloud.ts:2353`: when `workspace` is pending auth confirmation, suppress
@@ -645,6 +725,10 @@ pub fn CloudSync::start_events_ws(
       if !self.context_matches(orig_sub, orig_session, orig_gen) {
         return
       }
+      match self.on_socket_up {
+        Some(cb) => cb()
+        None => ()
+      }
       self.trigger_me_reconcile()
       match on_reconnect {
         Some(cb) => cb()
@@ -655,11 +739,25 @@ pub fn CloudSync::start_events_ws(
       if !self.context_matches(orig_sub, orig_session, orig_gen) {
         return
       }
+      match self.on_socket_up {
+        Some(cb) => cb()
+        None => ()
+      }
       match self.on_unauthorized_err {
-        Some(cb) => cb(CloudHttpError::{ status: 401, code: "unauthorized", message: "events ws unauthorized" })
+        Some(cb) => cb(CloudHttpError::{ status: 401, code: "unauthorized", message: "events ws unauthorized", retry_after_ms: None })
         None => ()
       }
     }),
+    on_socket_down=Some(fn(msg : String, retry_at : Int64) -> Unit {
+      if !self.context_matches(orig_sub, orig_session, orig_gen) {
+        return
+      }
+      match self.on_socket_down {
+        Some(cb) => cb(msg, retry_at)
+        None => ()
+      }
+    }),
+    ws_wake=Some(self.ws_wake),
   )
   self.ws_fiber = Some(fiber)
 }
@@ -673,15 +771,28 @@ pub fn CloudSync::restart_events_ws(
   self.start_events_ws(on_event, on_reconnect=on_reconnect)
 }
 
+/// A bare workspace event can mean a peer's mode changed without appearing in the Cloud view.
+pub fn CloudSync::take_memberships_hint(self : CloudSync, ws : String) -> Bool {
+  let pending = self.memberships_hints.get(ws).is_some()
+  self.memberships_hints.remove(ws)
+  pending
+}
+
 pub fn CloudSync::stop(self : CloudSync) -> Unit {
+  self.memberships_hints.clear()
   // Immediately advance `session_gen` BEFORE interrupting WS so any in-flight forked
   // `/v1/me`, `/v1/workspaces/<id>`, or credential callback is guaranteed to be discarded.
   self.session_gen += 1L
+  self.ws_wake.clear()
   match self.ws_fiber {
     Some(f) => {
       self.ws_fiber = None
       f.interrupt()
     }
+    None => ()
+  }
+  match self.on_socket_up {
+    Some(cb) => cb()
     None => ()
   }
 }

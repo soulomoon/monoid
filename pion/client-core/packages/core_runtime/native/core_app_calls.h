@@ -36,6 +36,7 @@
 #endif
 
 void pion_core_kept_read(int64_t id, const char *at, int64_t at_len, int64_t start, int64_t end);
+void pion_core_kept_stage(int64_t id, const char *json, int64_t json_len, const uint8_t *bytes, int64_t len);
 void pion_core_listen_open(int64_t id, const char *host, int64_t host_len, int32_t port);
 void pion_core_listen_next(int64_t id, int32_t lid);
 void pion_core_listen_respond(int64_t id, int32_t lid, int64_t request, int32_t status, const char *heads, int64_t heads_len,
@@ -51,6 +52,12 @@ int32_t pion_core_listen_can(void);
 #ifndef CA_KEPT_MOST
 #define CA_KEPT_MOST (64LL * 1024 * 1024)
 #endif
+
+// Android hands this call to the app that owns the staging directory.
+void pion_core_kept_stage(int64_t id, const char *json, int64_t json_len, const uint8_t *bytes, int64_t len) {
+  (void)json; (void)json_len; (void)bytes; (void)len;
+  cs_answer(cs_now_gen(), id, NULL, "unsupported", NULL, 0, 0);
+}
 
 // ── kept.read ──
 

@@ -66,6 +66,8 @@ export async function harness(
     /** STATUS_REPO_ID: the id of the repository whose issues labelled `incident` it shows; answered by `push`. */
     statusRepoId?: string;
     ciNativeSigner?: { accessKeyId: string; secretAccessKey: string; sessionToken: string; expiresAt: number };
+    /** ALLOW_MOVED_FOR_TESTS=1: the cloud takes a workspace lock's new `moved` (refused `handover_disabled` otherwise). */
+    allowMoved?: boolean;
     /** The console's admin (alice unless said otherwise). */
     adminEmail?: string;
     /** The console's host. */
@@ -101,15 +103,20 @@ export async function harness(
     oidc?: true;
     /** OIDC_ROLE_CLAIM: the provider's claim of someone's role (given by a code's `claims`). */
     oidcRoleClaim?: string;
-    /** Cloudflare Access in front of the console's host (ACCESS_TEAM_DOMAIN, ACCESS_AUD): `accessToken` makes its tokens. */
-    access?: true;
+    /** Cloudflare Access in front of the console's host (ACCESS_TEAM_DOMAIN, ACCESS_AUD): `accessToken` makes its tokens.
+     * Passing `{ team?: boolean; aud?: boolean }` simulates single-sided misconfiguration. */
+    access?: true | { team?: boolean; aud?: boolean };
     /** CHANGELOG_CACHE_SECONDS: in-memory cache TTL on ServiceStatus for changelog and release feeds (0 by default in tests). */
     changelogCacheSeconds?: number;
     /** Another cloud's releases its own bucket lacks some of (RELEASES_UPSTREAM, https://upstream.test/releases): its answer to each file asked there. */
-    upstream?: (file: string, request: OutboundRequest) => { status: number; body?: string; headers?: Record<string, string> };
+    upstream?: (file: string, request: OutboundRequest) => { status: number; body?: string | Uint8Array<ArrayBuffer>; headers?: Record<string, string> };
+    /** Additional comma-separated base64 Ed25519 release public keys (STILLFAIL_RELEASE_KEYS). */
+    releaseKeys?: string;
     /** The other product's origins answered as that product (GUESTS, guests.ts), and the secret forwarded requests carry. */
     guests?: unknown[];
     forwardSecret?: string;
+    l4es?: { origins?: string; respond: (request: OutboundRequest) => { status: number; body?: string; headers?: Record<string, string> } };
+    hubIdentity?: (request: OutboundRequest) => { status: number; body?: string; headers?: Record<string, string> };
     /** Moved into another cloud (FORWARD_TO): where its requests go, answered by `push` as every other outbound one. */
     forwardTo?: string;
     /** MOVING: accounts moving between clouds (move.ts). */
@@ -194,7 +201,7 @@ export async function harness(
         ...common,
         name: "api",
         script: scripts.api,
-        routes: [...[...hosts, betaHost].flatMap((host) => [`${host}/v1/*`, `${host}/healthz*`, `${host}/install.sh*`, `${host}/install.ps1*`, `${host}/releases/*`, `${host}/.well-known/*`, `${host}/__test/*`]), ...adminHosts.map((host) => `${host}/v1/*`)],
+        routes: [...[...hosts, betaHost].flatMap((host) => [`${host}/v1/*`, `${host}/healthz*`, `${host}/install.sh*`, `${host}/install-tui.sh*`, `${host}/install.ps1*`, `${host}/releases/*`, `${host}/.well-known/*`, `${host}/__test/*`]), ...adminHosts.map((host) => `${host}/v1/*`)],
         bindings: {
         PUBLIC_ORIGIN: origin,
         PUBLIC_ORIGIN_ALIASES: oldOrigin,
@@ -206,11 +213,21 @@ export async function harness(
         ...(options.apple ? { APPLE_CLIENT_ID: "test-apple-services", APPLE_TEAM_ID: "TEAMID1234", APPLE_KEY_ID: "KEYID12345", APPLE_PRIVATE_KEY: appleTeamPem! } : {}),
         ...(options.oidc ? { OIDC_ISSUER: OIDC_ISSUER, OIDC_NAME: "Example SSO", ...(options.oidcRoleClaim ? { OIDC_ROLE_CLAIM: options.oidcRoleClaim } : {}) } : {}),
         AUTH_SIGNING_KEY: signingKey,
+        ...(options.allowMoved ? { ALLOW_MOVED_FOR_TESTS: "1" } : {}),
         ADMIN_TOKEN: adminToken,
         FEEDBACK_TOKEN: feedbackToken,
         ADMIN_EMAIL: options.adminEmail ?? "alice@example.test",
-        ...(options.access ? { ACCESS_TEAM_DOMAIN: ACCESS_TEAM, ACCESS_AUD: "test-access-aud" } : {}),
+        ...(options.access === true
+          ? { ACCESS_TEAM_DOMAIN: ACCESS_TEAM, ACCESS_AUD: "test-access-aud" }
+          : options.access
+            ? {
+                ...(options.access.team ? { ACCESS_TEAM_DOMAIN: ACCESS_TEAM } : {}),
+                ...(options.access.aud ? { ACCESS_AUD: "test-access-aud" } : {}),
+              }
+            : {}),
+        ...(options.l4es?.origins !== undefined ? { L4ES_ALLOWED_ORIGINS: options.l4es.origins } : {}),
         ...(options.upstream ? { RELEASES_UPSTREAM: "https://upstream.test/releases" } : {}),
+        ...(options.releaseKeys ? { STILLFAIL_RELEASE_KEYS: options.releaseKeys } : {}),
         CHANGELOG_CACHE_SECONDS: String(options.changelogCacheSeconds ?? 0),
         GRANT_SIGNING_JWK: JSON.stringify(grantJwk),
         ...(options.relayUrl ? { RELAY_URL: options.relayUrl } : {}),
@@ -243,6 +260,14 @@ export async function harness(
         const url = new URL(request.url);
         if (options.access && url.href === `${ACCESS_TEAM}/cdn-cgi/access/certs`) {
           return MFResponse.json({ keys: [{ ...publicJwk, kid: "test-access" }] });
+        }
+        if (options.hubIdentity && url.pathname === "/.well-known/monoid-hub-identity") {
+          const answer = options.hubIdentity({ url: url.href, method: request.method, headers: Object.fromEntries(request.headers), body: new Uint8Array(await request.arrayBuffer()) });
+          return new MFResponse(answer.body ?? null, { status: answer.status, headers: { "content-type": "application/json", ...answer.headers } });
+        }
+        if (options.l4es && (options.l4es.origins ?? "https://sandbox.l4es.dev").split(",").includes(url.origin)) {
+          const answer = options.l4es.respond({ url: url.href, method: request.method, headers: Object.fromEntries(request.headers), body: new Uint8Array(await request.arrayBuffer()) });
+          return new MFResponse(answer.body ?? null, { status: answer.status, headers: answer.headers ?? {} });
         }
         if (options.upstream && url.href.startsWith("https://upstream.test/releases/")) {
           const answer = options.upstream(url.pathname.slice("/releases/".length), { url: url.href, method: request.method, headers: Object.fromEntries(request.headers), body: new Uint8Array() });
@@ -372,6 +397,14 @@ export async function harness(
     throw error;
   }
   const fetch = (path: string, init?: RequestInit) => mf.dispatchFetch(origin + path, init as any);
+  /** Dynamically toggles MOVING on the API Worker for move/export tests after live setup. */
+  const setMoving = async (moving: boolean) => {
+    const res = await fetch("/__test/moving", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ moving }) });
+    if (!res.ok) throw new Error(`setMoving: ${res.status}`);
+  };
+  /** Returns and clears structured console.log/console.warn lines captured inside the API Worker isolate. */
+  const takeLogs = async () =>
+    ((await (await fetch("/__test/logs")).json()) as { logs: { level: "log" | "warn"; text: string }[] }).logs;
   /** The next calls of the releases bucket fail, as many of each method as said, as R2's do for a moment; answers the calls since last set. */
   const failBucket = async (fails: { get?: number; put?: number; list?: number } = {}) => ((await (await fetch("/__test/bucket", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(fails) })).json()) as { calls: string[] }).calls;
   /** A request to the console's host. */
@@ -394,6 +427,11 @@ export async function harness(
    * deliveries go out as the change answers): the barrier a test waits at instead of waiting a while.
    */
   const settled = async () => (await object("DIRECTORY", "primary")).settled();
+  const waited = async () => {
+    const response = await fetch("/__test/waited");
+    if (!response.ok) throw new Error(`waitUntil barrier: ${response.status}`);
+    await response.body?.cancel();
+  };
   /**
    * Once everything still.fail cloud sends on a socket for what was done or said before now has arrived: where a test
    * reads a socket. The runtime answers "ping" itself, in the socket's order. By the first pong, what the socket said
@@ -519,6 +557,8 @@ export async function harness(
     appleRevoked,
     mails,
     fetch,
+    setMoving,
+    takeLogs,
     failBucket,
     fetchAdmin,
     fetchPreview,
@@ -527,6 +567,7 @@ export async function harness(
     fetchWorker,
     object,
     settled,
+    waited,
     heard,
     begin,
     complete,

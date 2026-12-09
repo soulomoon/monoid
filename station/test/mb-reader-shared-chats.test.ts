@@ -110,6 +110,9 @@ test("the reader reads the shared chat list as the worker does", { skip: binary 
   db.prepare("INSERT INTO dismissed (viewer, thread, n, at) VALUES ('p@x', ?, ?, 1)").run(both, last);
   db.prepare("INSERT INTO kept_chats (viewer, thread) VALUES ('p@x', ?)").run(quoted);
   db.prepare("INSERT INTO hidden_chats (viewer, thread) VALUES ('p@x', ?)").run(need);
+  // (one its connect hid: out of every list but q@x's, who showed it)
+  db.prepare("UPDATE threads SET default_hidden = 1 WHERE id = ?").run(quoted);
+  db.prepare("INSERT INTO shown_chats (viewer, thread) VALUES ('q@x', ?)").run(quoted);
   db.prepare("INSERT INTO muted_chats (viewer, thread) VALUES ('q@x', ?)").run(both);
   db.prepare("INSERT INTO reads (viewer, thread, n, at) VALUES ('p@x', ?, 2, 1)").run(both);
   db.prepare("INSERT INTO pins (viewer, session, at) VALUES ('p@x', 'a1', 5)").run();

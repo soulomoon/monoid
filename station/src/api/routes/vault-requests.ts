@@ -23,12 +23,13 @@
 import { admit, type LockState } from "../../../../shared/lock.ts";
 import { wall } from "../../ops/fibers.ts";
 import type { BrowseAnswer, Deny, Grant } from "../../vault/crypto.ts";
-import { type PlainItem, type PlainStore, plainOk, shown } from "../../vault/plain.ts";
+import { type PlainItem, type PlainStore, OPEN_REFUSED, openToWorkspace, plainOk, shown } from "../../vault/plain.ts";
 import type { Secrets } from "../../vault/secrets.ts";
 import type { Viewer } from "../../mesh/credential.ts";
 import type { Route } from "../admin.ts";
 import type { Events } from "../events.ts";
-import { type Answer, type Request, json, param } from "../request.ts";
+import { type Answer, type Request, json, param, refusalFields } from "../request.ts";
+import { vaultRefusalCode } from "../../vault/refusal-codes.ts";
 
 export type VaultRequestsDeps = {
   secrets: Secrets;
@@ -38,7 +39,8 @@ export type VaultRequestsDeps = {
   events?: Events;
 };
 
-const refuse = (status: number, code: string, error: string, more: Record<string, unknown> = {}): Answer => json(status, JSON.stringify({ error, code, ...more }));
+const refuse = (status: number, code: string, error: string, more: Record<string, unknown> = {}): Answer =>
+  json(status, JSON.stringify(refusalFields(error, vaultRefusalCode(code, error), { code, ...more })));
 
 /// Preparation is shared; a caller that disconnects stops waiting without cancelling the other callers' work.
 async function preparedBeforeCancel(preparing: Promise<void>, signal?: AbortSignal): Promise<boolean> {
@@ -200,6 +202,7 @@ export const routes = ({ secrets, plain, lock, events }: VaultRequestsDeps): Rou
         if (prev !== null && prev.owner !== next.owner) return refuse(404, "vault_unknown", "no such item here, or not yours");
         const follows = prev === null ? 0 : prev.version + 1;
         if (next.version !== follows) return refuse(409, "vault_conflict", `version ${follows} is the one that follows`, { item: prev && shown(prev) });
+        if (r.viewer.role !== "owner" && r.viewer.role !== "admin" && (openToWorkspace(next) || openToWorkspace(prev))) return refuse(403, "vault_not_admin", OPEN_REFUSED);
         const why = plainOk(prev, next, owner(r));
         if (why !== null) return refuse(400, "vault_invalid", why);
         plain.put(next);

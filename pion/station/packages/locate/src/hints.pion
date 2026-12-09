@@ -1,0 +1,327 @@
+// Production transcript location hint management (1:1 with `station/src/read/transcript.ts`
+// `rememberCodexRolloutLooking` and `transcriptLocationHints`).
+
+import "base_codec"
+import "builders_core"
+import "nodepath"
+
+fn hints_has_bad_id_char(id : String) -> Bool {
+  if id == "" { return true }
+  for i in 0..<id.length() {
+    let c = id.code_unit_at(i)
+    if c == 47 || c == 92 || c == 0 { return true }
+  }
+  false
+}
+
+fn hints_within_suffix(sep : String, root : String, path : String) -> Option[String] {
+  if root == "" || path.length() <= root.length() { return None }
+  let prefix = if root.ends_with(sep) || root.ends_with("/") { root } else { root + sep }
+  if !path.starts_with(prefix) { return None }
+  let rel = path.slice(prefix.length(), path.length())
+  if rel == "" || rel == ".." { return None }
+  match nodepath::relative_parts(sep, rel) {
+    Some(parts) => {
+      if parts.length() == 0 { return None }
+      for p in parts {
+        if p == ".." || p == "." || p == "" { return None }
+      }
+      Some(rel)
+    }
+    None => None
+  }
+}
+
+/// Record a Codex rollout path reported by a running Codex thread (`rememberCodexRolloutLooking`).
+/// Keeps `(suffix, seen=false)` under both `home/sessions` and its canonical realpath so live
+/// lookups avoid scanning older day directories before the file is written.
+pub fn Finder::remember_codex_rollout(
+  self : Finder,
+  home : String,
+  id : String,
+  path : String,
+  resolved_sessions_dir : Option[String] = None,
+) -> Option[String] {
+  if path == "" || !nodepath::is_absolute(self.sep, path) || hints_has_bad_id_char(id) {
+    return None
+  }
+  let name = nodepath::basename(self.sep, path)
+  if !name.starts_with("rollout-") || !name.ends_with("-" + id + ".jsonl") {
+    return None
+  }
+  let dir = self.join([home, "sessions"])
+  let real_dir = match resolved_sessions_dir {
+    Some(r) if r != "" => r
+    _ => self.real(dir).unwrap_or(dir)
+  }
+  let suffix = match hints_within_suffix(self.sep, dir, path) {
+    Some(s) => s
+    None => {
+      match hints_within_suffix(self.sep, real_dir, path) {
+        Some(s) => s
+        None => return None
+      }
+    }
+  }
+  let group = match self.said.get(id) {
+    Some(g) => g
+    None => {
+      let g = SaidById::{ id: id, dirs: Map::new(), dir_keys: [] }
+      self.said_ids.push(id)
+      self.said.set(id, g)
+      g
+    }
+  }
+  let entry = Said::{ suffix: suffix, seen: false }
+  if group.dirs.get(dir).is_none() { group.dir_keys.push(dir) }
+  group.dirs.set(dir, entry)
+  if real_dir != dir {
+    if group.dirs.get(real_dir).is_none() { group.dir_keys.push(real_dir) }
+    group.dirs.set(real_dir, entry)
+  }
+  Some(path)
+}
+
+/// Scoped snapshot of a `Finder`'s transcript location hints for one off-thread batch
+/// (`station/src/read/transcript.ts` `transcriptLocationHints`).
+pub struct HintSnapshot {
+  pub value : base_codec::Json
+  claude_keys : Array[String]
+  codex_keys : Array[(String, String)]
+  reported_ids : Array[String]
+  before_elsewhere : Map[String, Option[String]]
+  before_elsewhere_has : Map[String, Bool]
+  before_rollouts : Map[String, String]
+  before_said : Map[String, Array[(String, String, Bool)]]
+}
+
+fn push_unique_str(xs : Array[String], seen : Map[String, Bool], s : String) -> Unit {
+  if !seen.contains(s) {
+    seen.set(s, true)
+    xs.push(s)
+  }
+}
+
+/// Capture the scoped hints for `sources` so a worker `Finder` can run `use_hints(snap.value)`
+/// and merge back only if no newer report or hint invalidated the snapshot (`transcriptLocationHints`).
+pub fn Finder::snapshot_hints(
+  self : Finder,
+  data : String,
+  profiles : Array[(String, String)],
+  sources : Array[Source],
+) -> HintSnapshot {
+  let claude_keys : Array[String] = []
+  let claude_seen : Map[String, Bool] = Map::new()
+  let codex_keys : Array[(String, String)] = []
+  let codex_seen : Map[String, Bool] = Map::new()
+  let reported_ids : Array[String] = []
+  let reported_seen : Map[String, Bool] = Map::new()
+
+  for src in sources {
+    if src.runtime != "claude" && src.runtime != "codex" { continue }
+    let dirs : Array[String] = [self.join([data, "transcripts", src.runtime])]
+    let sub = transcript_dir(src.runtime)
+    for p in profiles {
+      let (_, home) = p
+      if home != "" { dirs.push(self.join([home, sub])) }
+    }
+    for dir in dirs {
+      let k = dir + "\x00" + src.id
+      if src.runtime == "claude" {
+        push_unique_str(claude_keys, claude_seen, k)
+      } else {
+        if !codex_seen.contains(k) {
+          codex_seen.set(k, true)
+          codex_keys.push((k, src.id))
+        }
+      }
+    }
+    if src.runtime == "codex" {
+      push_unique_str(reported_ids, reported_seen, src.id)
+    }
+  }
+
+  let before_elsewhere : Map[String, Option[String]] = Map::new()
+  let before_elsewhere_has : Map[String, Bool] = Map::new()
+  let elsewhere_json : Array[base_codec::Json] = []
+  for k in claude_keys {
+    match self.elsewhere.get(k) {
+      Some(v) => {
+        before_elsewhere_has.set(k, true)
+        before_elsewhere.set(k, v)
+        let jv = match v { Some(p) => base_codec::json_str(p); None => base_codec::json_null() }
+        elsewhere_json.push(base_codec::json_arr([base_codec::json_str(k), jv]))
+      }
+      None => ()
+    }
+  }
+
+  let before_rollouts : Map[String, String] = Map::new()
+  let rollouts_json : Array[base_codec::Json] = []
+  for pair in codex_keys {
+    let (k, _) = pair
+    match self.rollouts.get(k) {
+      Some(p) => {
+        before_rollouts.set(k, p)
+        rollouts_json.push(base_codec::json_arr([base_codec::json_str(k), base_codec::json_str(p)]))
+      }
+      None => ()
+    }
+  }
+
+  let before_said : Map[String, Array[(String, String, Bool)]] = Map::new()
+  let said_json : Array[base_codec::Json] = []
+  for id in reported_ids {
+    let entries : Array[(String, String, Bool)] = []
+    let entries_json : Array[base_codec::Json] = []
+    match self.said.get(id) {
+      Some(group) => {
+        for dir in group.dir_keys {
+          match group.dirs.get(dir) {
+            Some(s) => {
+              entries.push((dir, s.suffix, s.seen))
+              entries_json.push(
+                base_codec::json_arr([
+                  base_codec::json_str(dir),
+                  base_codec::json_obj([
+                    ("suffix", base_codec::json_str(s.suffix)),
+                    ("seen", base_codec::json_bool(s.seen)),
+                  ]),
+                ]),
+              )
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    before_said.set(id, entries)
+    said_json.push(base_codec::json_arr([base_codec::json_str(id), base_codec::json_arr(entries_json)]))
+  }
+
+  let value = base_codec::json_obj([
+    ("elsewhere", base_codec::json_arr(elsewhere_json)),
+    ("rollouts", base_codec::json_arr(rollouts_json)),
+    ("said", base_codec::json_arr(said_json)),
+  ])
+  HintSnapshot::{
+    value: value,
+    claude_keys: claude_keys,
+    codex_keys: codex_keys,
+    reported_ids: reported_ids,
+    before_elsewhere: before_elsewhere,
+    before_elsewhere_has: before_elsewhere_has,
+    before_rollouts: before_rollouts,
+    before_said: before_said,
+  }
+}
+
+/// Returns true iff none of the scoped hints changed in `finder` since this snapshot was taken.
+pub fn HintSnapshot::is_current(self : HintSnapshot, finder : Finder) -> Bool {
+  for k in self.claude_keys {
+    let had = self.before_elsewhere_has.contains(k)
+    match finder.elsewhere.get(k) {
+      Some(now_v) => {
+        if !had { return false }
+        let prev_v = self.before_elsewhere.get(k).unwrap_or(None)
+        if prev_v != now_v { return false }
+      }
+      None => if had { return false }
+    }
+  }
+  for pair in self.codex_keys {
+    let (k, _) = pair
+    if self.before_rollouts.get(k) != finder.rollouts.get(k) { return false }
+  }
+  for id in self.reported_ids {
+    let before = self.before_said.get(id).unwrap_or([])
+    match finder.said.get(id) {
+      None => if before.length() != 0 { return false }
+      Some(group) => {
+        if group.dir_keys.length() != before.length() { return false }
+        for item in before {
+          let (dir, suf, seen) = item
+          match group.dirs.get(dir) {
+            Some(cur) if cur.suffix == suf && cur.seen == seen => ()
+            _ => return false
+          }
+        }
+      }
+    }
+  }
+  true
+}
+
+/// Merge worker-discovered hints into `finder` iff this snapshot is still current.
+/// Returns `false` (rejecting stale worker hints) when a newer report arrived meanwhile.
+pub fn HintSnapshot::merge(self : HintSnapshot, finder : Finder, found : base_codec::Json) -> Bool {
+  if !self.is_current(finder) { return false }
+  let codex_map : Map[String, Bool] = Map::new()
+  for pair in self.codex_keys { codex_map.set(pair.0, true) }
+  match builders_core::json_get_last(found, "rollouts") {
+    Some(base_codec::Json::Arr(pairs)) => {
+      for item in pairs {
+        match item {
+          base_codec::Json::Arr(p) if p.length() == 2 => {
+            match (p[0], p[1]) {
+              (base_codec::Json::Str(k), base_codec::Json::Str(v)) if codex_map.contains(k) => {
+                finder.set_rollout(k, v)
+              }
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  match builders_core::json_get_last(found, "said") {
+    Some(base_codec::Json::Arr(ids)) => {
+      for entry in ids {
+        match entry {
+          base_codec::Json::Arr(e) if e.length() == 2 => {
+            match (e[0], e[1]) {
+              (base_codec::Json::Str(id), base_codec::Json::Arr(dirs)) => {
+                match finder.said.get(id) {
+                  Some(group) => {
+                    for d_item in dirs {
+                      match d_item {
+                        base_codec::Json::Arr(d) if d.length() == 2 => {
+                          match (d[0], d[1]) {
+                            (base_codec::Json::Str(dir), obj) => {
+                              match (
+                                builders_core::json_get_last(obj, "suffix"),
+                                builders_core::json_get_last(obj, "seen"),
+                              ) {
+                                (Some(base_codec::Json::Str(suf)), Some(base_codec::Json::Bool(true))) => {
+                                  match group.dirs.get(dir) {
+                                    Some(old) if old.suffix == suf && !old.seen => old.seen = true
+                                    _ => ()
+                                  }
+                                }
+                                _ => ()
+                              }
+                            }
+                            _ => ()
+                          }
+                        }
+                        _ => ()
+                      }
+                    }
+                  }
+                  None => ()
+                }
+              }
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  true
+}

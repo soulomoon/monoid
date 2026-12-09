@@ -4,7 +4,8 @@
 // drive-members.test.ts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -79,7 +80,7 @@ test("a member stops a session's turn under way, ends its idle process and archi
     const thread = made.json.thread.id as number;
     const sent = await ask("POST", `/threads/${thread}/messages`, { text: "work on it" });
     assert.equal(sent.status, 200, sent.text);
-    await given("the turn under way", () => one<{ running: number }>("SELECT running FROM sessions WHERE key = ?", key)?.running === 1 && one<{ n: number }>("SELECT COUNT(*) AS n FROM turns WHERE session_key = ? AND ended_at IS NULL", key)?.n === 1, station.err);
+    await given("the turn under way", () => one<{ running: number }>("SELECT running FROM sessions WHERE key = ?", key)?.running === 1 && one<{ n: number }>("SELECT COUNT(*) AS n FROM turns WHERE session_key = ? AND ended_at IS NULL", key)?.n === 1 && one<{ n: number }>("SELECT COUNT(*) AS n FROM deliveries WHERE session = ? AND delivered_at IS NOT NULL", key)?.n === 1 && existsSync(join(out, "working")), station.err);
     // (another message meanwhile waits for the turn: a stop lets it go too)
     assert.equal((await ask("POST", `/threads/${thread}/messages`, { text: "and this" })).status, 200);
 
@@ -252,11 +253,17 @@ function keepingClaude(): string {
   const dir = binOf("keep");
   writeFileSync(join(dir, "claude"), `#!/bin/sh
 mode=new; case " $* " in *" --resume "*) mode=resume ;; esac
-sid=""
-while [ $# -gt 0 ]; do case "$1" in --session-id|--resume) sid="$2"; shift ;; esac; shift; done
+sid=""; cfg=""; listed=0
+while [ $# -gt 0 ]; do case "$1" in --session-id|--resume) sid="$2"; shift ;; --mcp-config) cfg="$2"; shift ;; esac; shift; done
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+[ -z "$url" ] && [ -f "$cfg" ] && url=$(/usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p' "$cfg")
 printf '%s %s\\n' "$mode" "$sid" >> "$FAKE_OUT/started"
 while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
+  if [ "$listed" = "0" ] && [ -n "$url" ] && [ -n "$STILLFAIL_MCP_TOKEN" ]; then
+    listed=1
+    /usr/bin/curl -s -X POST "$url" -H 'content-type: application/json' -H "authorization: Bearer $STILLFAIL_MCP_TOKEN" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' >/dev/null 2>&1 || true
+  fi
   printf '%s\\n' "$line" >> "$FAKE_OUT/prompts"
   printf '%s\\n' '{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"default","tools":[],"mcp_servers":[]}'
   printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"session_id":"'"$sid"'","result":""}'
@@ -328,6 +335,66 @@ test("a session's process started ahead of a message, and its context cleared to
     assert.ok(prompts[prompts.length - 1]!.includes("People cleared your context"), prompts[prompts.length - 1]);
     assert.ok(!prompts[0]!.includes("People cleared your context"), "the first was told nothing of it");
     assert.equal(starts().at(-1)!.split(" ")[0], "new", "a new conversation, not the one it left");
+  } finally {
+    ep.close();
+  }
+});
+
+test("a Claude TUI session (POST /sessions tui:true) runs a full turn end-to-end through the native claude-tui PTY bridge", { skip, timeout: 60000 }, async () => {
+  const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
+  const a = stationDir({
+    language: "en", maxNudges: 0,
+    profiles: [
+      { id: "p", name: "p", runtime: "claude", home: "homes/p", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] },
+    ],
+  });
+  const peers = [{ id: a.id, name: "a", ips: [] as string[] }];
+  const membership = { workspace: "w1", workspace_name: "Home", name: "a", peers, grant_keys: grantKeys, joined: [] };
+  const p = await plane(() => ({ ...membership, workspaces: [] }));
+  mkdirSync(join(a.data, "mesh"), { recursive: true });
+  writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ ...membership, station: a.id, origin: p.origin, relay_url: "", relay_urls: [], revocations: [] }));
+  const out = fresh("tui-out");
+  const dumpPath = join(out, "tui-dump");
+  const fakeClaude = resolve(fileURLToPath(new URL("../../../../station/test/fake/claude.mjs", import.meta.url)));
+  const binDir = binOf("tui-claude");
+  writeFileSync(join(binDir, "claude"), `#!/bin/sh\nexport FAKE_DUMP=${JSON.stringify(dumpPath)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeClaude)} "$@"\n`);
+  chmodSync(join(binDir, "claude"), 0o755);
+  const station = await launch(a.data, a.app, { PATH: binDir, FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0", STILLFAIL_DEV: "1" });
+  const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
+  const ep = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
+  try {
+    const port = await given("mesh listening", () => station.meshPort(), station.err);
+    await given("online at the plane", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
+    const member = (await openAdminConn(ep, a.id, `127.0.0.1:${port}`, signMemberJwt("w1", ep.id(), "member"))).conn;
+    const ask = async (method: string, path: string, body?: unknown) => {
+      const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+      const r = await adminRaw(member, method, path, { "content-type": "application/json", "stillfail-lang": "en", ...(bytes ? { "content-length": String(bytes.length) } : {}) }, bytes);
+      const text = r.body.toString("utf8");
+      let json: any = null;
+      try { json = JSON.parse(text); } catch {}
+      return { status: r.status, text, json };
+    };
+    const db = () => new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true });
+    const one = <T>(sql: string, ...args: (string | number)[]): T | undefined => {
+      const d = db();
+      try { return d.prepare(sql).get(...args) as T | undefined; } finally { d.close(); }
+    };
+
+    const made = await ask("POST", "/sessions", { runtime: "claude", profile: "p", title: "TUI chat", tui: true });
+    assert.equal(made.status, 200, made.text);
+    const key = made.json.key as string;
+    const thread = made.json.thread.id as number;
+    assert.equal(one<{ tui: number }>("SELECT tui FROM sessions WHERE key = ?", key)?.tui, 1, "sessions.tui persisted as 1");
+
+    const sent = await ask("POST", `/threads/${thread}/messages`, { text: "hello from pion tui" });
+    assert.equal(sent.status, 200, sent.text);
+    await given("TUI turn completed", () => one<{ outcome: string }>("SELECT outcome FROM turns WHERE session_key = ? ORDER BY started_at DESC, rowid DESC LIMIT 1", key)?.outcome === "completed", station.err);
+    await given("TUI session idle", () => one<{ running: number }>("SELECT running FROM sessions WHERE key = ?", key)?.running === 0, station.err);
+    assert.ok(existsSync(dumpPath), "fake claude launched under TUI bridge");
+    const launched = JSON.parse(readFileSync(dumpPath, "utf8").trim().split("\n")[0]!);
+    assert.ok(!launched.argv.includes("-p"), "TUI launch omits -p flag: " + JSON.stringify(launched.argv));
+    assert.ok(existsSync(dumpPath + ".prompt"), "fake claude-tui received prompt over PTY");
+    assert.ok(readFileSync(dumpPath + ".prompt", "utf8").includes("hello from pion tui"), "PTY prompt carried user message");
   } finally {
     ep.close();
   }

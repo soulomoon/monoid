@@ -1,0 +1,457 @@
+// External-connect `chat_post` state-question validation (off-actor on `connect_pool`,
+// reusing `ReadIndexBuilder` / `LegacyEditsCoordinator`) and atomic post-commit turn-state
+// recording shared by normal sends and folded opening edits (`relay_opening.pion`).
+import "base_codec"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+fn apply_post_progress(owner : TurnOwner, key : String, turn_id : String, is_prog : Bool) -> Unit {
+  match owner.active.get(key) {
+    Some(run) if run.turn == turn_id => run.progress_post = is_prog
+    _ => ()
+  }
+}
+
+fn sq_eval_result(v : base_codec::Json) -> Result[(base_codec::Json, base_codec::Json, base_codec::Json), String] {
+  match field(v, "kind") {
+    "missing" => Err("about must be the ts of a message in your conversation")
+    "proposal" => Err("a project proposal is not a blocking question; do not end with need_human about it")
+    "invalid" => Err("about must point to your visible question")
+    "answered" => Err("that question is no longer pending")
+    "found" => match prop(v, "about") {
+      Arr(xs) if xs.length() == 3 => Ok((xs[0], xs[1], xs[2]))
+      _ => Err("about must point to your visible question")
+    }
+    _ => Err("about must point to your visible question")
+  }
+}
+
+/// Verifies the target thread/connect/session binding is still active, still bound to
+/// `job.connect_id`, and not manually archived right before dispatching an outbound platform call.
+fn connect_post_dest_still_open(cdb : sql_db::Db, job : ConnectPostJob) -> Result[Bool, String] {
+  if job.existing_tid <= 0L {
+    return match cdb.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL LIMIT 1", [base_codec::json_str(job.session)]) {
+      Ok(Some(_)) => Ok(true)
+      Ok(None) => Ok(false)
+      Err(e) => Err(e.message)
+    }
+  }
+  match cdb.first(
+    "SELECT COALESCE(NULLIF(m.connect, ''), s.connect) AS eff_connect FROM thread_sessions m JOIN sessions s ON s.key=m.session JOIN threads t ON t.id=m.thread WHERE m.thread=?1 AND m.session=?2 AND m.left_at IS NULL AND s.archived_at IS NULL AND t.channel||'/'||t.thread_ts=?3 AND t.surface!='chat' AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",
+    [sql_db::int64_to_json(job.existing_tid), base_codec::json_str(job.session), base_codec::json_str(job.to)],
+  ) {
+    Ok(Some(r)) => Ok(text_column(r, "eff_connect") == job.connect_id)
+    Ok(None) => Ok(false)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Single fail-closed pre-send checkpoint verifying DB access, destination binding, and
+/// active turn before dispatching an outbound platform call (including fold fallbacks).
+fn connect_post_verify_before_send(job : ConnectPostJob) -> Result[Unit, String] {
+  let cdb = match sql_db::Db::attach(job.data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let open = connect_post_dest_still_open(cdb, job)
+  let active = if job.kind != "" { turn_still_active(cdb, job.session, job.turn_id) } else { Ok(true) }
+  cdb.close()
+  match open {
+    Ok(false) => return Err("unknown chat")
+    Err(e) => return Err(e)
+    Ok(true) => ()
+  }
+  match active {
+    Ok(true) => Ok(())
+    Ok(false) => Err("the turn ended before the message was posted; no message was posted")
+    Err(e) => Err(e)
+  }
+}
+
+/// Runs off-actor on `connect_pool` before any outbound platform HTTP call (normal send or
+/// opening fold edit). Prepares missing `card_posts` / legacy edit indexes off the sessions
+/// actor, re-verifies the destination thread/session binding and that the original turn is still
+/// active, rejects invalid/answered `about`, and returns whether a default pending card was seen.
+fn connect_post_check_about_off_actor(job : ConnectPostJob) -> Result[Bool, String] {
+  let db_path = job.data + "/stillfail.db"
+  let ts = match job.about {
+    Some(s) if job.kind != "" && job.existing_tid > 0L => s
+    _ => {
+      if job.existing_tid > 0L && job.kind == "need_human" {
+        for _ in 0..<4 {
+          if host_runtime::cancelled(job.stop) {
+            return Err("station stopping")
+          }
+          let cdb = match sql_db::Db::attach(db_path, wait_ms=5000) {
+            Ok(d) => d
+            Err(e) => return Err(e.message)
+          }
+          let open = connect_post_dest_still_open(cdb, job)
+          let active = turn_still_active(cdb, job.session, job.turn_id)
+          let card_res = if open is Ok(true) && active is Ok(true) {
+            let _ = station_store::install_card_post_index(cdb)
+            readops_core::state_pending_card(cdb, base_codec::json_obj([("threads", base_codec::json_arr([sql_db::int64_to_json(job.existing_tid)]))]))
+          } else {
+            Ok(base_codec::json_null())
+          }
+          cdb.close()
+          match open {
+            Ok(true) => ()
+            Ok(false) => return Err("unknown chat")
+            Err(e) => return Err(e)
+          }
+          match active {
+            Ok(true) => ()
+            Ok(false) => return Err("the turn ended before the message was posted; no message was posted")
+            Err(e) => return Err(e)
+          }
+          match card_res {
+            Ok(v) => {
+              let saw_card = match v { Arr(xs) => xs.length() == 3; _ => false }
+              match connect_post_verify_before_send(job) {
+                Ok(()) => return Ok(saw_card)
+                Err(e) => return Err(e)
+              }
+            }
+            Err(readops_core::ReadError::Refused(_, m)) if m.starts_with(readops_core::CARD_POSTS_PENDING) => {
+              match prepare_card_posts_off_actor(job.data, job.existing_tid, job.stop, job.stop) {
+                Ok(()) => ()
+                Err(e) => return Err(e)
+              }
+            }
+            Err(readops_core::ReadError::Refused(_, m)) => return Err(m)
+            Err(e) => return Err(readops_core::read_error_message(e))
+          }
+        }
+        return Err("card lookup is not ready")
+      }
+      return match connect_post_verify_before_send(job) { Ok(()) => Ok(false); Err(e) => Err(e) }
+    }
+  }
+  if job.kind == "need_human" {
+    let sq_args = base_codec::json_obj([
+      ("key", base_codec::json_str(job.session)),
+      ("threads", base_codec::json_arr([sql_db::int64_to_json(job.existing_tid)])),
+      ("ts", base_codec::json_str(ts)),
+    ])
+    for _ in 0..<4 {
+      if host_runtime::cancelled(job.stop) {
+        return Err("station stopping")
+      }
+      let cdb = match sql_db::Db::attach(db_path, wait_ms=5000) {
+        Ok(d) => d
+        Err(e) => return Err(e.message)
+      }
+      let _ = station_store::install_card_post_index(cdb)
+      let res = readops_core::state_question(cdb, sq_args)
+      let active = turn_still_active(cdb, job.session, job.turn_id)
+      let open = connect_post_dest_still_open(cdb, job)
+      cdb.close()
+      match active {
+        Ok(true) => ()
+        Ok(false) => return Err("the turn ended while checking the question; no message was posted")
+        Err(e) => return Err(e)
+      }
+      match open {
+        Ok(true) => ()
+        Ok(false) => return Err("unknown chat")
+        Err(e) => return Err(e)
+      }
+      match res {
+        Ok(v) => return match sq_eval_result(v) { Ok(_) => Ok(false); Err(e) => Err(e) }
+        Err(readops_core::ReadError::Refused(_, msg)) if msg.starts_with(readops_core::CARD_POSTS_PENDING) => {
+          match prepare_card_posts_off_actor(job.data, job.existing_tid, job.stop, job.stop) {
+            Ok(()) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        Err(readops_core::ReadError::Refused(_, msg)) if msg == readops_core::LEGACY_EDITS_PENDING => {
+          match prepare_legacy_edits_for_fold(db_path, Some(job.stop)) {
+            Ok(()) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        Err(readops_core::ReadError::Refused(_, msg)) => return Err(msg)
+        Err(e) => return Err(readops_core::read_error_message(e))
+      }
+    }
+    Err("about must point to your visible question")
+  } else {
+    let cdb = match sql_db::Db::attach(db_path, wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => return Err(e.message)
+    }
+    let active = turn_still_active(cdb, job.session, job.turn_id)
+    let open = connect_post_dest_still_open(cdb, job)
+    let found = cdb.first("SELECT 1 FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' LIMIT 1", [sql_db::int64_to_json(job.existing_tid), base_codec::json_str(ts)])
+    cdb.close()
+    match active {
+      Ok(true) => ()
+      Ok(false) => return Err("the turn ended while checking the question; no message was posted")
+      Err(e) => return Err(e)
+    }
+    match open {
+      Ok(true) => ()
+      Ok(false) => return Err("unknown chat")
+      Err(e) => return Err(e)
+    }
+    match found {
+      Ok(Some(_)) => Ok(false)
+      Ok(None) => Err("about must be the ts of a message in your conversation")
+      Err(e) => Err(e.message)
+    }
+  }
+}
+
+struct ConnectPostCommitted {
+  text : String
+  decl_seq : Int64
+  progress_seq : Int64
+  state_recorded : Bool
+}
+
+fn is_missing_turn_seq_col_err(e : sql_db::SqlError) -> Bool {
+  e.message.contains("no such column: state_seq") || e.message.contains("no such column: progress_seq")
+}
+
+fn with_turn_seq_tx[T](wdb : sql_db::Db, f : (sql_db::Db) -> Result[T, sql_db::SqlError]) -> Result[T, sql_db::SqlError] {
+  match wdb.tx(f) {
+    Ok(v) => Ok(v)
+    Err(e) if is_missing_turn_seq_col_err(e) => {
+      station_store::ensure_turn_seq_columns(wdb)?
+      wdb.tx(f)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn bump_turn_progress_seq_in_tx(t : sql_db::Db, turn_id : String) -> Result[Int64, sql_db::SqlError] {
+  if turn_id == "" {
+    return Ok(0L)
+  }
+  match t.first(
+    "UPDATE turns SET progress_seq=COALESCE(progress_seq,0)+1 WHERE id=?1 AND ended_at IS NULL RETURNING progress_seq",
+    [base_codec::json_str(turn_id)],
+  )? {
+    Some(sr) => Ok(match sql_db::row_val(sr, "progress_seq") { Num(d, _) => d.to_int64(); _ => 0L })
+    None => Ok(0L)
+  }
+}
+
+fn notify_connect_post_committed(
+  job : ConnectPostJob,
+  out : ConnectPostCommitted,
+  done_rep~ : Option[(host_http::Pending, host_http::Reply)] = None,
+) -> Unit {
+  if job.turn_id == "" {
+    match done_rep {
+      Some((done, rep)) => { let _ = done.send(rep) }
+      None => ()
+    }
+    return
+  }
+  let parsed_args = match base_codec::json_parse(job.args_str) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  let eff_kind = if out.state_recorded { job.kind } else { "" }
+  let is_watch = prop(parsed_args, "watch") is Bool(true)
+  let raw_secs = match prop(parsed_args, "seconds") {
+    Num(n, _) if n > 0.0 => clamp_wait_seconds(n)
+    _ => if is_watch { WATCH_WAIT_SECONDS } else { 0L }
+  }
+  if job.box.send(Request::StateWriteDone(job.session, job.turn_id, eff_kind, raw_secs, is_watch, true, out.decl_seq, out.progress_seq, done_rep)) {
+    wake()
+    return
+  }
+  match done_rep {
+    Some((done, rep)) => { let _ = done.send(rep) }
+    None => ()
+  }
+}
+
+/// Shared post-commit turn-state recorder for both normal external sends (`connects_live.pion`)
+/// and folded opening edits (`relay_opening.pion`). Always keeps the already-sent entry/edit
+/// intact; re-checks `about` and `turns.ended_at IS NULL` atomically inside the write tx.
+fn connect_post_record_turn_state_in_tx(
+  t : sql_db::Db,
+  job : ConnectPostJob,
+  parsed_args : base_codec::Json,
+  default_tid : Int64,
+  default_n : Int64,
+  default_ts : String,
+  target_label : String,
+  created_new : Bool,
+  require_pending_card : Bool = false,
+) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+  let mut decl_seq = 0L
+  let mut progress_seq = 0L
+  let mut state_recorded = false
+  if job.kind != "" && job.turn_id != "" {
+    // Re-verify destination thread/connect/archive binding inside the commit tx so a rebind
+    // during platform HTTP never writes turn state while still preserving the delivered message.
+    match connect_post_dest_still_open(t, job) {
+      Ok(true) => ()
+      Ok(false) => {
+        let pseq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+        return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but state was not recorded: unknown chat", decl_seq: 0L, progress_seq: pseq, state_recorded: false })
+      }
+      Err(e) => return Err(reject(e))
+    }
+    let mut about_th = sql_db::int64_to_json(default_tid)
+    let mut about_n = sql_db::int64_to_json(default_n)
+    let mut about_ts = base_codec::json_str(default_ts)
+    match job.about {
+      Some(ref_ts) if job.kind == "need_human" => {
+        let sq_args = base_codec::json_obj([
+          ("key", base_codec::json_str(job.session)),
+          ("threads", base_codec::json_arr([sql_db::int64_to_json(default_tid)])),
+          ("ts", base_codec::json_str(ref_ts)),
+        ])
+        match readops_core::state_question(t, sq_args) {
+          Ok(v) => match sq_eval_result(v) {
+            Ok((ath, an, ats)) => { about_th = ath; about_n = an; about_ts = ats }
+            Err(why_not) => {
+              let pseq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+              return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but state was not recorded: " + why_not, decl_seq: 0L, progress_seq: pseq, state_recorded: false })
+            }
+          }
+          Err(readops_core::ReadError::Refused(_, msg)) => {
+            let pseq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+            return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but state was not recorded: " + msg, decl_seq: 0L, progress_seq: pseq, state_recorded: false })
+          }
+          Err(e) => {
+            let pseq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+            return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but state was not recorded: " + readops_core::read_error_message(e), decl_seq: 0L, progress_seq: pseq, state_recorded: false })
+          }
+        }
+      }
+      Some(ref_ts) => {
+        match t.first("SELECT thread, n, ts FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' ORDER BY at DESC LIMIT 1", [sql_db::int64_to_json(default_tid), base_codec::json_str(ref_ts)])? {
+          Some(r) => {
+            about_th = sql_db::row_val(r, "thread")
+            about_n = sql_db::row_val(r, "n")
+            about_ts = sql_db::row_val(r, "ts")
+          }
+          None => {
+            let pseq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+            return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but state was not recorded: about must be the ts of a message in your conversation", decl_seq: 0L, progress_seq: pseq, state_recorded: false })
+          }
+        }
+      }
+      None if job.kind == "need_human" => {
+        // Match Node conversations.ts:589 & state-default-card-reader.test.ts:238:
+        // when `about` is omitted on `need_human`, point to the thread's pending card if one is
+        // still open; otherwise leave all three `about` columns NULL (or refuse state if a card was expected).
+        match readops_core::state_pending_card(t, base_codec::json_obj([("threads", base_codec::json_arr([sql_db::int64_to_json(default_tid)]))])) {
+          Ok(Arr(xs)) if xs.length() == 3 => { about_th = xs[0]; about_n = xs[1]; about_ts = xs[2] }
+          Ok(_) => if job.card_raw.is_some() || require_pending_card {
+            let pseq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+            return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but state was not recorded: that question is no longer pending", decl_seq: 0L, progress_seq: pseq, state_recorded: false })
+          } else {
+            about_th = base_codec::json_null()
+            about_n = base_codec::json_null()
+            about_ts = base_codec::json_null()
+          }
+          Err(readops_core::ReadError::Refused(_, msg)) => {
+            let pseq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+            return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but state was not recorded: " + msg, decl_seq: 0L, progress_seq: pseq, state_recorded: false })
+          }
+          Err(e) => {
+            let pseq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+            return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but state was not recorded: " + readops_core::read_error_message(e), decl_seq: 0L, progress_seq: pseq, state_recorded: false })
+          }
+        }
+      }
+      None => ()
+    }
+    match t.first(
+      "UPDATE turns SET declared=?1,need=?2,wait_seconds=?3,wait_for=?4,wait_watch=?5,about_thread=?6,about_n=?7,about_ts=?8,state_seq=COALESCE(state_seq,0)+1,progress_seq=COALESCE(progress_seq,0)+1 WHERE id=?9 AND ended_at IS NULL RETURNING state_seq,progress_seq",
+      [
+        base_codec::json_str(job.state),
+        base_codec::json_str(job.why),
+        prop(parsed_args, "seconds"),
+        prop(parsed_args, "for"),
+        prop(parsed_args, "watch"),
+        about_th,
+        about_n,
+        about_ts,
+        base_codec::json_str(job.turn_id),
+      ],
+    )? {
+      Some(sr) => {
+        decl_seq = match sql_db::row_val(sr, "state_seq") { Num(d, _) => d.to_int64(); _ => 0L }
+        progress_seq = match sql_db::row_val(sr, "progress_seq") { Num(d, _) => d.to_int64(); _ => 0L }
+        state_recorded = true
+      }
+      None => return Ok(ConnectPostCommitted::{ text: "Posted to " + target_label + ", but the turn ended before its state was recorded.", decl_seq: 0L, progress_seq: 0L, state_recorded: false })
+    }
+  } else if job.turn_id != "" {
+    // Plain progress posts bump `progress_seq` ONLY (never `state_seq`), preserving active waiting timers.
+    progress_seq = bump_turn_progress_seq_in_tx(t, job.turn_id)?
+  }
+  let text = if created_new {
+    "Posted to " + target_label + "." + (if job.kind == "" { "" } else { " Recorded state " + job.kind + "." })
+  } else {
+    "Posted to " + target_label + (if job.kind == "" { "." } else { ", and recorded state " + job.kind + "." })
+  }
+  Ok(ConnectPostCommitted::{ text: text, decl_seq: decl_seq, progress_seq: progress_seq, state_recorded: state_recorded })
+}
+
+fn connect_post_commit_in_tx(
+  t : sql_db::Db,
+  job : ConnectPostJob,
+  parsed_args : base_codec::Json,
+  posted_ts : String,
+  posted_attachments : Option[String],
+  now : Int64,
+  require_pending_card : Bool = false,
+) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+  let mut tid = job.existing_tid
+  let mut created_new = false
+  if tid == 0L {
+    created_new = true
+    let at = sql_db::int64_to_json(now)
+    let creator = session_thread_creator_in_tx(t, job.session)?
+    let th_row = match t.first(
+      "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES('feishu',?1,?2,?3,?4,?5,?6) RETURNING id",
+      [
+        base_codec::json_str(job.channel),
+        base_codec::json_str(posted_ts),
+        base_codec::json_str(field(parsed_args, "title")),
+        creator,
+        at,
+        base_codec::json_str(job.session),
+      ],
+    )? {
+      Some(r) => r
+      None => return Err(reject("could not open feishu thread"))
+    }
+    tid = row_id(th_row, "id")?
+    let _ = station_store::join_thread(t, tid, job.session, job.connect_id, now)?
+  }
+  let n = if job.is_group {
+    persist_group_outbound_in_tx(t, tid, job.session, job.identity, job.state, job.card_raw, job.edit_ts_opt, posted_ts, job.text, now)?
+  } else {
+    let msg = station_store::NewMessage::{
+      thread: tid,
+      ts: optional(posted_ts),
+      author_kind: "agent",
+      author: job.session,
+      agent_identity: Some(job.identity),
+      text: Some(job.text),
+      attachments: posted_attachments,
+      quotes: None,
+      declared: optional(job.state),
+      client: None,
+      card: job.card_raw,
+      options: None,
+      proposal: None,
+      at: now,
+    }
+    let (inserted_n, _) = station_store::insert_message_in_tx(t, msg)?
+    inserted_n
+  }
+  let target_label = if created_new { job.channel + "/" + posted_ts + " (now one of your conversations)" } else { job.to }
+  let ts_final = if posted_ts != "" { posted_ts } else { station_store::format_message_ts(now, n) }
+  connect_post_record_turn_state_in_tx(t, job, parsed_args, tid, n, ts_final, target_label, created_new, require_pending_card=require_pending_card)
+}

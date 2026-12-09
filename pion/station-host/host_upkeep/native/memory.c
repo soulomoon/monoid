@@ -87,10 +87,15 @@ int upkeep_net_bytes(double *in, double *out) {
     *out = tx;
     return 0;
 }
+
+int upkeep_kmsg_open(void) { return -1; }
+int upkeep_kmsg_read(int fd, char *buf, int cap) { (void)fd; (void)buf; (void)cap; return -1; }
+void upkeep_kmsg_close(int fd) { (void)fd; }
 #else
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -211,5 +216,36 @@ int upkeep_net_bytes(double *in, double *out) {
     *in = rx;
     *out = tx;
     return 0;
+}
+
+int upkeep_kmsg_open(void) {
+#if defined(__linux__)
+    return open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
+    return -1;
+#endif
+}
+
+int upkeep_kmsg_read(int fd, char *buf, int cap) {
+#if defined(__linux__)
+    if (fd < 0 || !buf || cap <= 0) return -1;
+    ssize_t n = read(fd, buf, (size_t)cap);
+    if (n >= 0) return (int)n;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    if (errno == EPIPE) return -2;
+    if (errno == EINTR) return -3;
+    return -1;
+#else
+    (void)fd; (void)buf; (void)cap;
+    return -1;
+#endif
+}
+
+void upkeep_kmsg_close(int fd) {
+#if defined(__linux__)
+    if (fd >= 0) close(fd);
+#else
+    (void)fd;
+#endif
 }
 #endif

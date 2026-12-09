@@ -218,12 +218,12 @@ export function usageTurns(db: DatabaseSync, session: string, from: number, unti
 /// says where its context stands (usage/module.ts `usageNow`): the context it left (null: not told) and the model's window,
 /// when it was made (ms), at which speed, and what it wrote to the cache for five minutes and for an hour.
 export type ContextCall = {
-  turn: string | null; profile: string | null; model: string | null; context: number | null; window: number | null;
+  turn: string | null; profile: string | null; runtime?: string; model: string | null; context: number | null; window: number | null;
   at: number; fast: boolean; cacheWrite: number; cacheWriteLong: number;
 };
 
 /// A session's last `limit` main-thread calls, oldest first.
-export const LAST_CONTEXTS = `SELECT u.turn, u.profile, u.model, u.context, u.context_window, u.at, u.fast, u.cache_write, u.cache_write_long
+export const LAST_CONTEXTS = `SELECT u.turn, u.profile, u.runtime, u.model, u.context, u.context_window, u.at, u.fast, u.cache_write, u.cache_write_long
   FROM usage_main_calls m JOIN usage u ON u.id = m.id WHERE m.session = ?1 ORDER BY m.at DESC, m.id DESC LIMIT ?2`;
 export function lastContexts(db: DatabaseSync, session: string, limit: number): ContextCall[] {
   if (hasCompactUsage(db)) return compactContexts(db, session, limit);
@@ -232,7 +232,7 @@ export function lastContexts(db: DatabaseSync, session: string, limit: number): 
   if (!usageCompactionsReady(db)) return [];
   const rows = db.prepare(LAST_CONTEXTS).all(session, limit) as Json[];
   return rows.reverse().map((r) => ({
-    turn: r.turn, profile: r.profile, model: r.model, context: r.context, window: r.context_window,
+    turn: r.turn, profile: r.profile, runtime: r.runtime, model: r.model, context: r.context, window: r.context_window,
     at: r.at, fast: r.fast !== 0 && r.fast !== null, cacheWrite: r.cache_write, cacheWriteLong: r.cache_write_long,
   }));
 }

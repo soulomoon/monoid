@@ -20,12 +20,30 @@ struct UsageCounter {
   flushed : Mutex[Map[String,Int64]]
   failed : Mutex[Map[String,Int64]]
   seq : AtomicInt
+  dead : AtomicInt
   wake : Channel[Bool]
   done : Channel[UsageCompletion]
+  /// Told as calls are counted: the cache statistic's sessions they noted made again (`run_usage_cache_fill`).
+  cache_wake : CacheWake
+  /// Sessions whose saved usage was updated by the background counter; drained on the sessions actor to notify `#live`.
+  usage_ready : Mutex[Array[String]]
 }
 
 fn UsageCounter::new() -> UsageCounter {
-  UsageCounter::{pending:Mutex::new(Map::new()),flushed:Mutex::new(Map::new()),failed:Mutex::new(Map::new()),seq:AtomicInt::new(0),wake:Channel::new(1),done:Channel::new(1)}
+  UsageCounter::{pending:Mutex::new(Map::new()),flushed:Mutex::new(Map::new()),failed:Mutex::new(Map::new()),seq:AtomicInt::new(0),dead:AtomicInt::new(0),wake:Channel::new(1),done:Channel::new(1),cache_wake:CacheWake::new(),usage_ready:Mutex::new([])}
+}
+
+fn UsageCounter::take_counted(self : UsageCounter) -> Array[String] {
+  let q = self.usage_ready.lock()
+  let out : Array[String] = []
+  for k in q { out.push(k) }
+  q.clear()
+  self.usage_ready.unlock()
+  out
+}
+
+fn UsageCounter::is_dead(self : UsageCounter) -> Bool {
+  self.dead.load() != 0
 }
 
 fn UsageCounter::changed_seq(self : UsageCounter,key : String) -> Int64 {
@@ -56,7 +74,7 @@ fn UsageCounter::failed_at(self : UsageCounter,key : String) -> Int64 {
   v
 }
 
-fn UsageCounter::mark_flushed(self : UsageCounter,batch : Array[(String,Int64)]) -> Unit {
+fn UsageCounter::mark_flushed(self : UsageCounter, batch : Array[(String, Int64)], on_notify : Option[() -> Unit] = None) -> Unit {
   if batch.length() == 0 { return }
   let m = self.flushed.lock()
   for it in batch {
@@ -65,6 +83,10 @@ fn UsageCounter::mark_flushed(self : UsageCounter,batch : Array[(String,Int64)])
     if gen > cur { m.set(k, gen) }
   }
   self.flushed.unlock()
+  match on_notify {
+    Some(cb) => cb()
+    None => ()
+  }
   wake()
 }
 
@@ -98,11 +120,209 @@ fn count_number(r : Map[String,base_codec::Json],k : String) -> Double {
   match sql_db::row_val(r,k) { Num(n,_) => n; _ => 0.0 }
 }
 
-fn save_count(t : sql_db::Db,state : readops_core::ReaderState,key : String) -> Result[Unit,sql_db::SqlError] {
+/// How far back the counter backfills untimed calls on its first sweep (`station/src/usage/counter.ts` `TIMED_BACK_MS`).
+pub let USAGE_TIMED_BACK_MS : Int64 = 8L * 24L * 3600000L
+
+/// Build the JSON request passed to `builders_usage::Counter::read` on a host sweep.
+/// Passes `timeFrom` on the startup full sweep (`first_sweep && keys.contains("")`) so recent
+/// untimed `agy` transcripts get their 2,000 ms duration backfill.
+pub fn build_usage_counter_ask(
+  data : String,
+  now_ms : Int64,
+  homes : Array[base_codec::Json],
+  keys : Array[String],
+  first_sweep : Bool,
+) -> base_codec::Json {
+  let fields = [
+    ("dataDir", base_codec::json_str(data)),
+    ("started", base_codec::json_int64(now_ms)),
+    ("homes", base_codec::json_arr(homes)),
+  ]
+  if !keys.contains("") {
+    let only : Array[base_codec::Json] = []
+    for k in keys { only.push(base_codec::json_str(k)) }
+    fields.push(("only", base_codec::json_arr(only)))
+  } else if first_sweep {
+    fields.push(("timeFrom", base_codec::json_int64(now_ms - USAGE_TIMED_BACK_MS)))
+  }
+  base_codec::json_obj(fields)
+}
+
+let USAGE_CACHE_CALLS : Int = 5
+let USAGE_CACHE_SHORT_MS : Double = 300000.0
+let USAGE_CACHE_LONG_MS : Double = 3600000.0
+let AGY_CACHE_MS : Double = 3600000.0
+
+fn conversation_since_ms(t : sql_db::Db, key : String) -> Result[Option[Double], sql_db::SqlError] {
+  match t.first(
+    "SELECT s.runtime_session_id AS id, r.at AS at FROM sessions s LEFT JOIN runtime_sessions r ON r.session_key = s.key AND r.id = s.runtime_session_id WHERE s.key = ?1",
+    [base_codec::json_str(key)],
+  )? {
+    None => Ok(None)
+    Some(r) => match sql_db::row_val(r, "id") {
+      Null => Ok(None)
+      _ => match sql_db::row_val(r, "at") {
+        Num(d, _) => Ok(Some(d))
+        _ => Ok(Some(0.0))
+      }
+    }
+  }
+}
+
+fn json_num_opt(obj : base_codec::Json, key : String) -> Option[Double] {
+  match base_codec::json_get(obj, key) {
+    Some(Num(d, _)) => Some(d)
+    _ => None
+  }
+}
+
+struct UsageContext {
+  observed : Bool
+  model : base_codec::Json
+  window : base_codec::Json
+  tokens : Option[Double]
+  at : Option[Double]
+  cache_ms : Option[Double]
+  reread_cost : Option[Double]
+}
+
+fn usage_context(
+  t : sql_db::Db,
+  key : String,
+  price_of : (String) -> Option[readops_local::Price],
+) -> Result[UsageContext, sql_db::SqlError] {
+  let mut has_ctx = false
+  let mut ctx_model = base_codec::json_null()
+  let mut ctx_window = base_codec::json_null()
+  let mut ctx_tokens : Option[Double] = None
+  let mut last_call_at : Option[Double] = None
+  let mut cache_ms : Option[Double] = None
+  let mut reread_cost : Option[Double] = None
+  let mut latest_at = -1.0
+  let ctxs = station_store::last_contexts(t, key, USAGE_CACHE_CALLS)?
+  let since = conversation_since_ms(t, key)?
+  if ctxs.length() > 0 {
+    let latest = ctxs[ctxs.length() - 1]
+    has_ctx = true
+    match base_codec::json_get(latest, "model") {
+      Some(v) => ctx_model = v
+      None => ()
+    }
+    match base_codec::json_get(latest, "window") {
+      Some(v) => ctx_window = v
+      None => ()
+    }
+    match json_num_opt(latest, "at") {
+      Some(d) => latest_at = d
+      None => ()
+    }
+    match since {
+      Some(s_at) => {
+        let conv_calls : Array[base_codec::Json] = []
+        for c in ctxs {
+          match json_num_opt(c, "at") {
+            Some(cat) if cat >= s_at => conv_calls.push(c)
+            _ => ()
+          }
+        }
+        if conv_calls.length() > 0 {
+          let last = conv_calls[conv_calls.length() - 1]
+          ctx_tokens = json_num_opt(last, "context")
+          last_call_at = json_num_opt(last, "at")
+          let last_fast = match base_codec::json_get(last, "fast") {
+            Some(Bool(true)) => true
+            _ => false
+          }
+          let last_model_str : Option[String] = match base_codec::json_get(last, "model") {
+            Some(Str(m)) => Some(m)
+            _ => None
+          }
+          let last_runtime = field(last, "runtime")
+          let last_profile = field(last, "profile")
+          let last_model = field(last, "model")
+          let fast_mult = if last_fast { 2.0 } else { 1.0 }
+          let mut idx = conv_calls.length() - 1
+          while idx >= 0 {
+            let c = conv_calls[idx]
+            if idx != conv_calls.length() - 1 && (last_runtime == "" ||
+              field(c, "runtime") != last_runtime ||
+              field(c, "model") != last_model ||
+              field(c, "profile") != last_profile) { break }
+            let cw = json_num_opt(c, "cacheWrite").unwrap_or(0.0)
+            let cwl = json_num_opt(c, "cacheWriteLong").unwrap_or(0.0)
+            if cw + cwl > 0.0 {
+              let is_long = cwl > 0.0
+              cache_ms = Some(if is_long { USAGE_CACHE_LONG_MS } else { USAGE_CACHE_SHORT_MS })
+              match (last_model_str, ctx_tokens) {
+                (Some(m), Some(ctx_n)) => {
+                  match price_of(m) {
+                    Some(p) => {
+                      let unit_price = if is_long { p.input * 2.0 } else { readops_local::cache_write_price(p) }
+                      reread_cost = Some(((ctx_n * unit_price) / 1000000.0) * fast_mult)
+                    }
+                    None => ()
+                  }
+                }
+                _ => ()
+              }
+              break
+            }
+            idx -= 1
+          }
+          let implicit = if cache_ms.is_none() && last_runtime == "agy" {
+            match t.first("SELECT runtime FROM sessions WHERE key=?1", [base_codec::json_str(key)])? {
+              Some(row) => text_column(row, "runtime") == last_runtime
+              None => false
+            }
+          } else { false }
+          if implicit {
+            cache_ms = Some(AGY_CACHE_MS)
+            match (last_model_str, ctx_tokens) {
+              (Some(m), Some(ctx_n)) => match price_of(m) {
+                Some(p) => reread_cost = Some(((ctx_n * p.input) / 1000000.0) * fast_mult)
+                None => ()
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  let saved_context = if station_store::has_compact_usage(t)? { station_store::saved_compact_context(t, key)? } else { None }
+  match saved_context {
+    Some(saved) => {
+      let saved_at = json_num_opt(saved, "lastCallAt").unwrap_or(-1.0)
+      let saved_ok = match since {
+        Some(s_at) => saved_at >= s_at && (!has_ctx || saved_at > latest_at)
+        None => false
+      }
+      if saved_ok {
+        ctx_model = base_codec::json_get(saved, "model").unwrap_or(base_codec::json_null())
+        ctx_window = base_codec::json_get(saved, "contextWindow").unwrap_or(base_codec::json_null())
+        last_call_at = Some(saved_at)
+        ctx_tokens = json_num_opt(saved, "contextTokens")
+        cache_ms = json_num_opt(saved, "cacheMs")
+        reread_cost = json_num_opt(saved, "rereadCost")
+      }
+    }
+    None => ()
+  }
+  Ok(UsageContext::{observed:has_ctx || last_call_at.is_some(), model:ctx_model, window:ctx_window, tokens:ctx_tokens, at:last_call_at, cache_ms:cache_ms, reread_cost:reread_cost})
+}
+
+fn save_count_with_price(
+  t : sql_db::Db,
+  key : String,
+  price_of : (String) -> Option[readops_local::Price],
+) -> Result[Unit, sql_db::SqlError] {
+  if !station_store::usage_totals_complete(t, key)? {
+    return Ok(())
+  }
   let session = base_codec::json_str(key)
   let rows = t.all("SELECT * FROM usage_totals WHERE session=?1",[session])?
   if rows.length() == 0 { return Ok(()) }
-  let none = base_codec::json_null()
   let mut calls = 0.0
   let mut input = 0.0
   let mut cached = 0.0
@@ -110,71 +330,180 @@ fn save_count(t : sql_db::Db,state : readops_core::ReaderState,key : String) -> 
   let mut cost = 0.0
   let mut unpriced = 0.0
   let prices : Map[String,Option[readops_local::Price]] = Map::new()
-  for r in rows {
-    let g = readops_local::Group::{day:"",session:session,thread:none,person:none,profile:none,runtime:sql_db::row_val(r,"runtime"),model:sql_db::row_val(r,"model"),fast:count_number(r,"fast")!=0.0,calls:count_number(r,"calls"),input:count_number(r,"input"),cache_read:count_number(r,"cache_read"),cache_write:count_number(r,"cache_write"),cache_write_long:count_number(r,"cache_write_long"),output:count_number(r,"output")}
-    calls += g.calls
-    input += g.input + g.cache_read + g.cache_write + g.cache_write_long
-    cached += g.cache_read
-    output += g.output
-    match readops_local::cost_cached(state,prices,g) { Num(n,_) => cost += n; _ => unpriced += g.calls }
+  let lookup_price = fn(model : String) -> Option[readops_local::Price] {
+    match prices.get(model) {
+      Some(p) => p
+      None => {
+        let p = price_of(model)
+        prices.set(model, p)
+        p
+      }
+    }
   }
-  // Preserve context and cache metadata installed by the conversation owner.
-  let _ = t.run("INSERT INTO session_usage(session,usage) VALUES(?1,json_object('model',NULL,'contextWindow',NULL,'modelCalls',?2,'inputTokens',?3,'cachedTokens',?4,'outputTokens',?5,'cost',?6,'unpricedCalls',?7)) ON CONFLICT(session) DO UPDATE SET usage=json_set(session_usage.usage,'$.modelCalls',?2,'$.inputTokens',?3,'$.cachedTokens',?4,'$.outputTokens',?5,'$.cost',?6,'$.unpricedCalls',?7)",[session,base_codec::json_num(calls),base_codec::json_num(input),base_codec::json_num(cached),base_codec::json_num(output),base_codec::json_num(cost),base_codec::json_num(unpriced)])?
+  for r in rows {
+    let rc = count_number(r,"calls")
+    let ri = count_number(r,"input")
+    let rcr = count_number(r,"cache_read")
+    let rcw = count_number(r,"cache_write")
+    let rcwl = count_number(r,"cache_write_long")
+    let ro = count_number(r,"output")
+    let is_fast = count_number(r,"fast") != 0.0
+    calls += rc
+    input += ri + rcr + rcw + rcwl
+    cached += rcr
+    output += ro
+    let model_opt = match sql_db::row_val(r,"model") { Str(m) if m != "" => Some(m); _ => None }
+    match model_opt {
+      Some(m) => match lookup_price(m) {
+        Some(p) => {
+          let base = (ri * p.input + rcw * readops_local::cache_write_price(p) + rcwl * p.input * 2.0 + rcr * p.cache_read + ro * p.output) / 1000000.0
+          cost += if is_fast { base * 2.0 } else { base }
+        }
+        None => unpriced += rc
+      }
+      None => unpriced += rc
+    }
+  }
+  let compact_active = station_store::has_compact_usage(t)?
+  let ctx = usage_context(t,key,lookup_price)?
+  if compact_active || ctx.observed {
+    let fields : Array[(String, base_codec::Json)] = [
+      ("model", ctx.model),
+      ("contextWindow", ctx.window),
+      ("modelCalls", base_codec::json_num(calls)),
+      ("inputTokens", base_codec::json_num(input)),
+      ("cachedTokens", base_codec::json_num(cached)),
+      ("outputTokens", base_codec::json_num(output)),
+      ("cost", base_codec::json_num(cost)),
+      ("unpricedCalls", base_codec::json_num(unpriced)),
+    ]
+    match ctx.tokens { Some(v) => fields.push(("contextTokens", base_codec::json_num(v))); None => () }
+    match ctx.at { Some(v) => fields.push(("lastCallAt", base_codec::json_num(v))); None => () }
+    match ctx.cache_ms { Some(v) => fields.push(("cacheMs", base_codec::json_num(v))); None => () }
+    match ctx.reread_cost { Some(v) => fields.push(("rereadCost", base_codec::json_num(v))); None => () }
+    let body = base_codec::json_stringify(base_codec::json_obj(fields))
+    let _ = t.run(
+      "INSERT INTO session_usage(session,usage) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET usage=?2",
+      [session, base_codec::json_str(body)],
+    )?
+  } else {
+    // Preserve context and cache metadata installed by the conversation owner on legacy non-compact stores.
+    let _ = t.run("INSERT INTO session_usage(session,usage) VALUES(?1,json_object('model',?8,'contextWindow',?9,'modelCalls',?2,'inputTokens',?3,'cachedTokens',?4,'outputTokens',?5,'cost',?6,'unpricedCalls',?7)) ON CONFLICT(session) DO UPDATE SET usage=json_set(session_usage.usage,'$.model',COALESCE(json_extract(session_usage.usage,'$.model'),?8),'$.contextWindow',COALESCE(json_extract(session_usage.usage,'$.contextWindow'),?9),'$.modelCalls',?2,'$.inputTokens',?3,'$.cachedTokens',?4,'$.outputTokens',?5,'$.cost',?6,'$.unpricedCalls',?7)",[session,base_codec::json_num(calls),base_codec::json_num(input),base_codec::json_num(cached),base_codec::json_num(output),base_codec::json_num(cost),base_codec::json_num(unpriced),ctx.model,ctx.window])?
+  }
   Ok(())
 }
 
-fn UsageCounter::serve(self : UsageCounter,w : World,data : String,started : Int64,stop : host_runtime::CancelToken) -> Unit {
-  let db = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => { io_eprintln(w,e.message); return } }
-  let client = builders_core::ShellClient::new(routed=Some(fn(op : String,raw : String,payload : Option[Bytes]) -> Result[host_shim::ShellDone,builders_core::ShellError] {
+fn load_catalog_into_reader_state(state : readops_core::ReaderState, data : String) -> Unit {
+  if data == "" { return }
+  match station_sys::read_file_strict(data + "/model-catalog.json") {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) {
+      Ok(doc) => match base_codec::json_get(doc, "models") {
+        Some(models) => readops_local::learn_catalog(state, models)
+        None => ()
+      }
+      Err(_) => ()
+    }
+    Err(_) => ()
+  }
+}
+
+fn save_count(t : sql_db::Db, state : readops_core::ReaderState, key : String, data : String = "") -> Result[Unit, sql_db::SqlError] {
+  load_catalog_into_reader_state(state, data)
+  save_count_with_price(t, key, fn(m : String) -> Option[readops_local::Price] { readops_local::price(state, m) })
+}
+
+fn UsageCounter::sweep_once(
+  self : UsageCounter,
+  db : sql_db::Db,
+  counter : builders_usage::Counter,
+  state : readops_core::ReaderState,
+  data : String,
+  started : Int64,
+  now_ms : Int64,
+  homes : Array[base_codec::Json],
+  keys : Array[String],
+  first_sweep : Bool,
+  batch : Array[(String, Int64)],
+  on_err : (String) -> Unit,
+  on_notify : Option[() -> Unit] = None,
+) -> Result[Int, String] {
+  match counter_schema(db, started) {
+    Err(e) => { on_err(e.message); self.mark_failed(batch); return Err(e.message) }
+    Ok(_) => ()
+  }
+  let ask = build_usage_counter_ask(data, now_ms, homes, keys, first_sweep)
+  match counter.read(ask) {
+    Err(e) => {
+      on_err("usage counter: " + e)
+      self.mark_failed(batch)
+      Err(e)
+    }
+    Ok(answer) => {
+      let counted = string_items(prop(answer, "sessions"))
+      for k in keys { if k != "" && !counted.contains(k) { counted.push(k) } }
+      let save_err : Map[String, Bool] = Map::new()
+      for k in counted {
+        match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, state, k, data=data) }) {
+          Err(e) => { on_err(e.message); save_err.set(k, true) }
+          Ok(_) => ()
+        }
+      }
+      let ok_batch : Array[(String, Int64)] = []
+      let err_batch : Array[(String, Int64)] = []
+      for it in batch {
+        if save_err.contains(it.0) { err_batch.push(it) } else { ok_batch.push(it) }
+      }
+      self.mark_flushed(ok_batch, on_notify=on_notify)
+      self.mark_failed(err_batch)
+      if has_usage_chat_dirty(db) { enqueue_usage_maintenance() }
+      if counted.length() > 0 {
+        self.cache_wake.tell()
+        let q = self.usage_ready.lock()
+        let mut pushed = false
+        for k in counted {
+          if k != "" && !save_err.contains(k) && !q.contains(k) { q.push(k); pushed = true }
+        }
+        self.usage_ready.unlock()
+        if pushed { wake() }
+      }
+      Ok(match base_codec::json_get(answer, "added") { Some(Num(d, _)) => d.to_int(); _ => 0 })
+    }
+  }
+}
+
+fn UsageCounter::serve(self : UsageCounter, w : World, data : String, started : Int64, stop : host_runtime::CancelToken) -> Unit {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => { io_eprintln(w, e.message); self.dead.store(1); wake(); return }
+  }
+  let client = builders_core::ShellClient::new(routed=Some(fn(op : String, raw : String, payload : Option[Bytes]) -> Result[host_shim::ShellDone, builders_core::ShellError] {
     if host_runtime::cancelled(stop) { return Err(builders_core::shell_error("station stopping")) }
-    host_shim::shell_call(usage_shell_id,op,raw,payload)
-    match self.done.recv() { Some(d) => Ok(host_shim::ShellDone::{id:usage_shell_id,error:d.error,json:d.json,bytes:match d.bytes { Some(b) => base_codec::base64_decode(b); None => None }}); None => Err(builders_core::shell_error("station stopping")) }
+    host_shim::shell_call(usage_shell_id, op, raw, payload)
+    match self.done.recv() { Some(d) => Ok(host_shim::ShellDone::{ id: usage_shell_id, error: d.error, json: d.json, bytes: match d.bytes { Some(b) => base_codec::base64_decode(b); None => None } }); None => Err(builders_core::shell_error("station stopping")) }
   }))
-  let counter = builders_usage::Counter::new(client,db,"/")
-  let state = readops_core::ReaderState::new(client,"/")
+  let counter = builders_usage::Counter::new(client, db, "/")
+  let state = readops_core::ReaderState::new(client, "/")
+  let mut first_sweep = true
   while self.wake.recv().is_some() && !host_runtime::cancelled(stop) {
     let pending = self.pending.lock()
     let keys = pending.keys()
-    let batch : Array[(String,Int64)] = []
+    let batch : Array[(String, Int64)] = []
     for k in keys {
       batch.push((k, pending[k]))
       let _ = pending.remove(k)
     }
     self.pending.unlock()
-    match counter_schema(db,started) { Err(e) => { io_eprintln(w,e.message); self.mark_failed(batch); continue }; Ok(_) => () }
     let homes : Array[base_codec::Json] = []
-    match disk_json(w,data + "/config.json") { Ok(cfg) => match prop(cfg,"profiles") {
-      Arr(ps) => { for p in ps { let h = field(p,"home"); if h != "" { homes.push(base_codec::json_str(if h.starts_with("/") { h } else { data + "/" + h })) } } }
+    match disk_json(w, data + "/config.json") { Ok(cfg) => match prop(cfg, "profiles") {
+      Arr(ps) => { for p in ps { let h = field(p, "home"); if h != "" { homes.push(base_codec::json_str(if h.starts_with("/") { h } else { data + "/" + h })) } } }
       _ => ()
     }; _ => () }
-    let fields = [("dataDir",base_codec::json_str(data)),("started",base_codec::json_int64(clock_now_ms(w))),("homes",base_codec::json_arr(homes))]
-    let only : Array[base_codec::Json] = []
-    if !keys.contains("") { for k in keys { only.push(base_codec::json_str(k)) }; fields.push(("only",base_codec::json_arr(only))) }
-    match counter.read(base_codec::json_obj(fields)) {
-      Err(e) => {
-        io_eprintln(w,"usage counter: " + e)
-        self.mark_failed(batch)
-      }
-      Ok(answer) => {
-        let counted = string_items(prop(answer,"sessions"))
-        for k in keys { if k != "" && !counted.contains(k) { counted.push(k) } }
-        let save_err : Map[String,Bool] = Map::new()
-        for k in counted {
-          match db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] { save_count(t,state,k) }) {
-            Err(e) => { io_eprintln(w,e.message); save_err.set(k, true) }
-            Ok(_) => ()
-          }
-        }
-        let ok_batch : Array[(String,Int64)] = []
-        let err_batch : Array[(String,Int64)] = []
-        for it in batch {
-          if save_err.contains(it.0) { err_batch.push(it) } else { ok_batch.push(it) }
-        }
-        self.mark_flushed(ok_batch)
-        self.mark_failed(err_batch)
-      }
-    }
+    let use_first = first_sweep
+    if keys.contains("") && first_sweep { first_sweep = false }
+    let _ = self.sweep_once(db, counter, state, data, started, clock_now_ms(w), homes, keys, use_first, batch, fn(msg : String) -> Unit { io_eprintln(w, msg) })
   }
+  self.dead.store(1)
+  wake()
   db.close()
 }
 
@@ -185,7 +514,7 @@ pub fn recount_session_usage(w : World, data : String, key : String) -> Result[U
   let r = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) {
     Ok(db) => {
       let state = readops_core::ReaderState::new(builders_core::ShellClient::new(),"/")
-      let saved = db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] { save_count(t,state,key) })
+      let saved = db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] { save_count(t,state,key,data=data) })
       db.close()
       match saved { Ok(_) => Ok(()); Err(e) => Err(e.message) }
     }

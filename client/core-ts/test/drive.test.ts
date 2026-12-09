@@ -8,6 +8,7 @@ import { apply as applyDelta } from "../src/delta.ts";
 import { Core } from "../src/core.ts";
 import { EVICT_AFTER_MS } from "../src/store.ts";
 import { kindOf, opensOf } from "../src/drive.ts";
+import { FileSource } from "../src/file-source.ts";
 import { wordsAnswer } from "../src/words.ts";
 import { apply, answers, call, subscribe, v } from "./helpers.ts";
 import { started, stationLater, stationReplies, status } from "./station-fixture.ts";
@@ -200,6 +201,48 @@ test("an upload's parts go with where they start; a gap answers with what the st
     else if ("delta" in m) listed = applyDelta(listed, m.delta);
   }
   assert.deepEqual(listed.entries.map((e: any) => e.name), ["new.mp4"]);
+  core.close();
+});
+
+test("a file the app's host holds goes up a part at a time, each read of it as it goes, and is let go of there", async () => {
+  const { host, core } = await started();
+  let have = 0;
+  const got: string[] = [];
+  stationReplies(host, (req) => {
+    if (req.url.includes("/admin/api/drive/list?")) return folder(have === 6 ? [["held.mp4", false, 6]] : [], 1);
+    if (req.method !== "PUT" || !req.url.includes("/admin/api/drive/upload?")) return undefined;
+    const q = new URL(req.url).searchParams;
+    got.push(new TextDecoder().decode(req.body ?? new Uint8Array(0)));
+    have = Number(q.get("offset")) + (req.body?.length ?? 0);
+    return have === Number(q.get("total")) ? { have, entry: { name: "held.mp4", dir: false, size: have, mtime: 1, type: "video/mp4" } } : { have, entry: null };
+  });
+  const whole = new TextEncoder().encode("abcdef");
+  const reads: [number, number][] = [];
+  let released = 0;
+  // (what the host's bridge makes of `blob: {hostFile, size, type}`: hosts/bridge.ts)
+  const held = () => new FileSource(6, "video/mp4", (start, end) => {
+    reads.push([start, end]);
+    return Promise.resolve(whole.slice(start, end).buffer as ArrayBuffer);
+  }, () => { released++; });
+  const ui = core.connect();
+  const part = (id: number, offset: number, length: number) => call(core, ui, id, "drive.upload.part", { station: ST, root: ROOT, path: "held.mp4", id: "u2", offset, total: 6, length, blob: held() });
+  part(2, 0, 4);
+  await host.settle();
+  part(3, 4, 2);
+  await host.settle();
+  // A file the host holds named without `length`: refused, nothing read.
+  call(core, ui, 4, "drive.upload.part", { station: ST, root: ROOT, path: "held.mp4", id: "u2", offset: 0, total: 6, blob: held() });
+  await host.settle();
+  call(core, ui, 5, "drive.upload.release", { blob: held() });
+  await host.settle();
+  const emitted = host.takeEmitted();
+  assert.deepEqual(answers(emitted, 2)?.ok, { have: 4, entry: null });
+  assert.equal((answers(emitted, 3)?.ok as any).entry.name, "held.mp4");
+  assert.deepEqual(reads, [[0, 4], [4, 6]], "each part read of the host as it goes");
+  assert.deepEqual(got, ["abcd", "ef"]);
+  assert.equal((answers(emitted, 4)?.error as any)?.code, "invalid_params");
+  assert.equal(answers(emitted, 5)?.ok, null);
+  assert.equal(released, 1, "let go of once, as asked");
   core.close();
 });
 

@@ -3,10 +3,12 @@
 // one of them is over the station transport (`replica.*`), and what a station answers of those it keeps.
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { promisify } from "node:util";
+import { constants as zc, createZstdDecompress, zstdCompress } from "node:zlib";
 import { openVerifiedFile } from "./verified-file.ts";
-import { type Bytes, Refused, bytesOf, withBytes } from "../mesh/bus.ts";
+import { type Bytes, NoLink, Refused, bytesOf, withBytes } from "../mesh/bus.ts";
 import { fileBytes, oneBytes, readBytes, stopBytes } from "../mesh/files.ts";
-import { BATCH, GEN, HASH, STATION, WORKSPACE, asHead } from "./format.ts";
+import { BATCH, GEN, HASH, STATION, WORKSPACE, asHead, isHex64 } from "./format.ts";
 import { type FolderPlace, type Held, type Place, nothingHeld } from "./places.ts";
 import { CHAT_MOST, type ChatReading, asChatCopy } from "./chat.ts";
 
@@ -16,6 +18,113 @@ type Json = any;
 export const COPIES = 2;
 /// A batch, a head or a listing at most, as a request's or an answer's bytes (a batch is folded long before).
 export const MOST = 256 * 1024 * 1024;
+/// Wire encodings understood for `replica.*` JSON payloads (`held`, `list`, `chat`, `put("head")`).
+export const REPLICA_ENCODINGS = ["zstd"] as const;
+const COMPRESS_MIN_BYTES = 1024;
+const ZSTD_OPTIONS = { params: { [zc.ZSTD_c_compressionLevel]: 3, [zc.ZSTD_c_windowLog]: 20 } };
+const ZSTD_DECODE_OPTIONS = { chunkSize: 64 * 1024, params: { [zc.ZSTD_d_windowLogMax]: 22 } };
+const MAX_CONCURRENT_ZSTD_DECODES = 4;
+const zstdCompressAsync = promisify(zstdCompress);
+let activeZstdDecodes = 0;
+const zstdDecodeWaiters: (() => void)[] = [];
+
+async function withZstdDecodeSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeZstdDecodes >= MAX_CONCURRENT_ZSTD_DECODES) {
+    await new Promise<void>((resolve) => zstdDecodeWaiters.push(resolve));
+  }
+  activeZstdDecodes++;
+  try {
+    return await fn();
+  } finally {
+    activeZstdDecodes--;
+    zstdDecodeWaiters.shift()?.();
+  }
+}
+
+async function compressIfWorth(raw: Buffer): Promise<{ body: Buffer; encoding?: "zstd" }> {
+  if (raw.length < COMPRESS_MIN_BYTES) return { body: raw };
+  const comp = await zstdCompressAsync(raw, ZSTD_OPTIONS);
+  return comp.length < raw.length ? { body: comp, encoding: "zstd" } : { body: raw };
+}
+
+function decompressZstdStreamBounded(bytes: Bytes, maxBytes: number): Promise<Buffer> {
+  return withZstdDecodeSlot(() => new Promise<Buffer>((resolve, reject) => {
+    const dec = createZstdDecompress(ZSTD_DECODE_OPTIONS);
+    const chunks: Buffer[] = [];
+    let totalIn = 0;
+    let totalOut = 0;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      dec.destroy();
+      reject(err);
+    };
+    dec.on("data", (chunk: Buffer) => {
+      totalOut += chunk.length;
+      if (totalOut > maxBytes) {
+        fail(new Error(`replica payload exceeds max decompressed size (${maxBytes} bytes)`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    dec.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+    dec.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, totalOut));
+    });
+    void (async () => {
+      try {
+        for await (const rawPiece of bytes) {
+          if (settled) return;
+          const piece = Buffer.isBuffer(rawPiece) ? rawPiece : Buffer.from(rawPiece);
+          totalIn += piece.length;
+          if (totalIn > maxBytes) {
+            fail(new Error(`replica payload exceeds max compressed size (${maxBytes} bytes)`));
+            return;
+          }
+          if (!dec.write(piece)) {
+            await new Promise<void>((r) => {
+              const done = () => {
+                dec.off("drain", done);
+                dec.off("close", done);
+                dec.off("error", done);
+                r();
+              };
+              dec.once("drain", done);
+              dec.once("close", done);
+              dec.once("error", done);
+            });
+          }
+        }
+        if (!settled) dec.end();
+      } catch (err) {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      }
+    })();
+  }));
+}
+
+function isEncodingFallbackError(err: unknown): boolean {
+  if (err instanceof NoLink) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg === DISK_LOW_REFUSAL || msg === "not accepting copies") return false;
+  return (
+    msg.includes("unsupported replica encoding") ||
+    msg.includes("not a head of this copy") ||
+    err instanceof SyntaxError ||
+    msg.includes("not valid JSON") ||
+    msg.includes("Unexpected token")
+  );
+}
+
+async function decodeReplicaBytes(got: Json, bytes: Bytes, maxBytes: number): Promise<Buffer> {
+  const enc = got?.encoding;
+  if (enc === undefined) return await readBytes(bytes, maxBytes);
+  if (enc === "zstd") return await decompressZstdStreamBounded(bytes, maxBytes);
+  throw new Error(`unsupported replica encoding: ${String(enc)}`);
+}
 
 /// The stations that keep `origin`'s copies in `ws`, of `stations` (the workspace's, as its roster says): the
 /// min(COPIES, others) whose hash with it is highest. A station added or gone moves few others' copies.
@@ -37,16 +146,31 @@ export type Ask = (station: string, request: Json) => Promise<Json>;
 export class PeerPlace implements Place {
   readonly station: string;
   readonly ask: Ask;
-  constructor(station: string, ask: Ask) {
+  #peerZstd: boolean;
+  readonly #onZstd?: (supported: boolean) => void;
+  constructor(station: string, ask: Ask, opts?: { zstd?: boolean; onZstd?: (supported: boolean) => void }) {
     this.station = station;
     this.ask = ask;
+    this.#peerZstd = opts?.zstd === true;
+    this.#onZstd = opts?.onZstd;
+  }
+
+  #noteEncodings(got: Json, authoritative = false): void {
+    const supported =
+      got?.encoding === "zstd" ||
+      (Array.isArray(got?.encodings) && got.encodings.includes("zstd"));
+    if (authoritative || supported) {
+      this.#peerZstd = supported;
+      this.#onZstd?.(supported);
+    }
   }
 
   async held(ws: string, origin: string): Promise<Held> {
-    const got = await this.ask(this.station, { method: "replica.held", workspace: ws, origin, whole: true });
+    const got = await this.ask(this.station, { method: "replica.held", workspace: ws, origin, whole: true, acceptEncoding: "zstd" });
+    this.#noteEncodings(got, true);
     const bytes = bytesOf(got);
     if (bytes === null) return nothingHeld();
-    const held = JSON.parse((await readBytes(bytes, MOST)).toString("utf8")) as Held;
+    const held = JSON.parse((await decodeReplicaBytes(got, bytes, MOST)).toString("utf8")) as Held;
     const gens: Held["gens"] = [];
     for (const g of Array.isArray(held?.gens) ? held.gens : []) {
       if (g === null || typeof g !== "object" || typeof g.gen !== "string" || !GEN.test(g.gen)) continue;
@@ -55,7 +179,7 @@ export class PeerPlace implements Place {
       const head = rawHead !== null && rawHead.workspace === ws && rawHead.origin === origin && rawHead.gen === g.gen ? rawHead : null;
       gens.push({ gen: g.gen, batches, head });
     }
-    const files = Array.isArray(held?.files) ? held.files.filter((f): f is string => typeof f === "string" && HASH.test(f)) : [];
+    const files = Array.isArray(held?.files) ? held.files.filter((f): f is string => typeof f === "string" && isHex64(f)) : [];
     return {
       gens,
       files,
@@ -65,6 +189,23 @@ export class PeerPlace implements Place {
   }
 
   async put(ws: string, origin: string, gen: string, kind: "batch" | "head", name: string, bytes: Buffer): Promise<void> {
+    if (kind === "head" && this.#peerZstd && bytes.length >= COMPRESS_MIN_BYTES) {
+      const { body, encoding } = await compressIfWorth(bytes);
+      if (encoding !== undefined) {
+        try {
+          await this.ask(
+            this.station,
+            withBytes({ method: "replica.put", workspace: ws, origin, gen, kind, name, encoding }, oneBytes(body)),
+          );
+          return;
+        } catch (err) {
+          if (!isEncodingFallbackError(err)) throw err;
+          // Peer rolled back or no longer accepts compressed heads: invalidate cached zstd capability and retry raw once.
+          this.#peerZstd = false;
+          this.#onZstd?.(false);
+        }
+      }
+    }
     await this.ask(this.station, withBytes({ method: "replica.put", workspace: ws, origin, gen, kind, name }, oneBytes(bytes)));
   }
 
@@ -90,10 +231,11 @@ export class PeerPlace implements Place {
 
   /// The stations whose copies it keeps in `ws`, each generation's head.
   async origins(ws: string): Promise<{ origin: string; heads: Json[] }[]> {
-    const got = await this.ask(this.station, { method: "replica.list", workspace: ws, whole: true });
+    const got = await this.ask(this.station, { method: "replica.list", workspace: ws, whole: true, acceptEncoding: "zstd" });
+    this.#noteEncodings(got);
     const bytes = bytesOf(got);
     if (bytes === null) return [];
-    const list = JSON.parse((await readBytes(bytes, MOST)).toString("utf8"));
+    const list = JSON.parse((await decodeReplicaBytes(got, bytes, MOST)).toString("utf8"));
     return Array.isArray(list) ? list : [];
   }
 
@@ -101,11 +243,12 @@ export class PeerPlace implements Place {
   /// where it keeps no copy of `origin`, "newer" where that copy is of a format newer than it reads. Anything else that
   /// goes wrong is thrown: the station is not taken for one that keeps nothing.
   async chat(ws: string, origin: string, thread: number): Promise<ChatReading> {
-    const got = await this.ask(this.station, { method: "replica.chat", workspace: ws, origin, thread, whole: true });
+    const got = await this.ask(this.station, { method: "replica.chat", workspace: ws, origin, thread, whole: true, acceptEncoding: "zstd" });
+    this.#noteEncodings(got);
     if (got?.kept === false) return got?.newer === true ? "newer" : "none";
     const bytes = bytesOf(got);
     if (bytes === null) throw new Error(`${this.station} sent nothing of the chat`);
-    const chat = asChatCopy(JSON.parse((await readBytes(bytes, CHAT_MOST)).toString("utf8")));
+    const chat = asChatCopy(JSON.parse((await decodeReplicaBytes(got, bytes, CHAT_MOST)).toString("utf8")));
     if (chat === null || chat.origin !== origin) throw new Error(`${this.station} sent no chat of that copy`);
     return chat;
   }
@@ -129,7 +272,7 @@ export const DISK_LOW_REFUSAL = "disk is low; not accepting copies";
 export type Serving = {
   place: FolderPlace;
   inWorkspace: (peer: string, ws: string) => boolean;
-  hello: (peer: string, ws: string, formerly: string[], acceptCopies: boolean) => string[];
+  hello: (peer: string, ws: string, formerly: string[], acceptCopies: boolean, encodings?: string[]) => string[];
   acceptOthers?: () => boolean;
   diskLow?: () => boolean;
   guardWrite?: <T>(ws: string, origin: string, fn: () => Promise<T>) => Promise<T>;
@@ -147,23 +290,32 @@ export function serve(s: Serving) {
       switch (request?.method) {
         case "replica.hello": {
           const acceptCopies = request.acceptCopies !== false;
+          const encodings = Array.isArray(request.encodings)
+            ? request.encodings.filter((e: unknown): e is string => typeof e === "string")
+            : [];
           const formerly = s.hello(
             peer,
             ws,
             Array.isArray(request.formerly) ? request.formerly.filter((f: unknown) => typeof f === "string" && STATION.test(f)) : [],
             acceptCopies,
+            encodings,
           );
           const accepting = (s.acceptOthers ? s.acceptOthers() : true) && !(s.diskLow ? s.diskLow() : false);
-          return { formerly, acceptCopies: accepting };
+          return { formerly, acceptCopies: accepting, encodings: [...REPLICA_ENCODINGS] };
         }
         case "replica.list": {
           const text = Buffer.from(JSON.stringify(await s.place.origins(ws)));
-          return withBytes({ size: text.length }, oneBytes(text));
+          const { body, encoding } = request.acceptEncoding === "zstd" ? await compressIfWorth(text) : { body: text, encoding: undefined };
+          return withBytes({ size: body.length, ...(encoding !== undefined ? { encoding } : {}) }, oneBytes(body));
         }
         case "replica.held": {
           if (!STATION.test(origin)) throw new Refused("not a station");
           const text = Buffer.from(JSON.stringify(await s.place.held(ws, origin)));
-          return withBytes({ size: text.length }, oneBytes(text));
+          const { body, encoding } = request.acceptEncoding === "zstd" ? await compressIfWorth(text) : { body: text, encoding: undefined };
+          return withBytes(
+            { size: body.length, encodings: [...REPLICA_ENCODINGS], ...(encoding !== undefined ? { encoding } : {}) },
+            oneBytes(body),
+          );
         }
         case "replica.get": {
           const gen = request.gen === null ? null : String(request.gen ?? "");
@@ -184,14 +336,18 @@ export function serve(s: Serving) {
           if (chat === "none") return { kept: false };
           if (chat === "newer") return { kept: false, newer: true };
           const text = Buffer.from(JSON.stringify(chat));
-          return withBytes({ kept: true, size: text.length }, oneBytes(text));
+          const { body, encoding } = request.acceptEncoding === "zstd" ? await compressIfWorth(text) : { body: text, encoding: undefined };
+          return withBytes({ kept: true, size: body.length, ...(encoding !== undefined ? { encoding } : {}) }, oneBytes(body));
         }
         case "replica.put": {
           if (s.acceptOthers !== undefined && !s.acceptOthers()) throw new Refused("not accepting copies");
           if (s.diskLow !== undefined && s.diskLow()) throw new Refused(DISK_LOW_REFUSAL);
           if (bytes === null) throw new Refused("nothing sent");
+          const encoding = request.encoding;
+          if (encoding !== undefined && encoding !== "zstd") throw new Refused("unsupported replica encoding");
           const name = String(request.name ?? "");
           if (request.kind === "file") {
+            if (encoding !== undefined) throw new Refused("unsupported replica encoding");
             if (!HASH.test(name)) throw new Refused("not a file's hash");
             await runWrite(() => s.place.putFileFrom(ws, origin, name, bytes));
             return { ok: true };
@@ -199,7 +355,20 @@ export function serve(s: Serving) {
           const gen = String(request.gen ?? "");
           if (request.kind === "batch" && !BATCH.test(name)) throw new Refused("not a batch's name");
           if (request.kind !== "batch" && request.kind !== "head") throw new Refused("not a kind of copy");
-          await runWrite(async () => s.place.put(ws, origin, gen, request.kind, name, await readBytes(bytes, MOST)));
+          if (encoding !== undefined && request.kind !== "head") throw new Refused("unsupported replica encoding");
+          await runWrite(async () => {
+            let payload: Buffer;
+            if (encoding === "zstd") {
+              try {
+                payload = await decompressZstdStreamBounded(bytes, MOST);
+              } catch (e) {
+                throw new Refused(`invalid compressed payload: ${(e as Error).message}`);
+              }
+            } else {
+              payload = await readBytes(bytes, MOST);
+            }
+            return s.place.put(ws, origin, gen, request.kind, name, payload);
+          });
           return { ok: true };
         }
         case "replica.drop": {

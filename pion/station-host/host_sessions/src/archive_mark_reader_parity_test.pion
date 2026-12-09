@@ -1,0 +1,202 @@
+// Parity tests for `station/test/archive-mark-reader.test.ts` on real SQLite
+// against production `ReadIndexBuilder` (`KEY_ARCHIVE_MARKS`, `prepare_archive_marks`,
+// `enqueue_archive_marks_with_cancel`), `station_store::install_archive_mark_index`,
+// `builders_core::archive_marks_step`, and `readops_chats::archive_marks_ready`.
+
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "readops_chats"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn amr_fixture(tag : String) -> (String, String, sql_db::Db) {
+  let base = station_sys::tmpdir() + "/archive-mark-reader-" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(base), "mkdir " + base)
+  let db_path = base + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  let trigs = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'archive_pin_%' OR name LIKE 'archive_keep_%')", []) {
+    Ok(rs) => rs
+    Err(e) => panic("list triggers: " + e.message)
+  }
+  for r in trigs {
+    let name = text_column(r, "name")
+    if name != "" {
+      match db.exec("DROP TRIGGER " + name) {
+        Ok(_) => ()
+        Err(e) => panic("drop trigger: " + e.message)
+      }
+    }
+  }
+  for tbl in ["archive_pin_rows", "archive_keep_rows", "archive_pin_replaced", "archive_keep_replaced", "archive_mark_meta"] {
+    let _ = db.exec("DROP TABLE IF EXISTS " + tbl)
+  }
+  match db.exec("INSERT INTO pins(viewer,session,at) VALUES('person','s',1); INSERT INTO kept_chats(viewer,thread) VALUES('person',7)") {
+    Ok(_) => ()
+    Err(e) => panic("seed pins/kept_chats: " + e.message)
+  }
+  match station_store::install_archive_mark_index(db) {
+    Ok(_) => ()
+    Err(e) => panic("install_archive_mark_index: " + e.message)
+  }
+  (base, db_path, db)
+}
+
+fn amr_cleanup(base : String, db : sql_db::Db) -> Unit {
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), base)
+}
+
+fn amr_ready(db : sql_db::Db) -> Bool {
+  match readops_chats::archive_marks_ready(db) {
+    Ok(v) => v
+    Err(_) => false
+  }
+}
+
+fn amr_drain_steps(b : ReadIndexBuilder, db : sql_db::Db) -> Int {
+  let mut steps = 0
+  while steps < 64 {
+    match b.step_one(db) {
+      Ok(true) => steps += 1
+      Ok(false) => break
+      Err(e) => panic("step_one failed: " + step_error_text(e))
+    }
+  }
+  steps
+}
+
+test "parity(archive-mark-reader): requests wait for handover, share preparation, and allow one to cancel" {
+  let (base, db_path, db) = amr_fixture("share")
+  let parent_stop = host_runtime::CancelToken::new()
+  let cancel_abandoned = host_runtime::CancelToken::new()
+  let cancel_kept = host_runtime::CancelToken::new()
+  let gen_before = bindings_ready_gen()
+
+  let b = ReadIndexBuilder::new(db_path, parent_stop, handover_open=false)
+  b.finish_work(ReadIndexWork::JobEnds)
+
+  let ch_abandoned = b.register_waiter(KEY_ARCHIVE_MARKS, cancel_abandoned)
+  let ch_kept = b.register_waiter(KEY_ARCHIVE_MARKS, cancel_kept)
+
+  // Before handover releases, stepping does zero work and archive marks remain unready.
+  debug_assert(b.step_one(db) is Ok(false), "handover gate blocks ArchiveMarks work")
+  debug_assert(!amr_ready(db), "archive marks unready before handover")
+
+  // Cancel the first waiter: wait_key / prune_cancelled_key returns read cancelled, while kept waiter stays active.
+  host_runtime::cancel(cancel_abandoned)
+  match b.prepare_archive_marks(cancel_abandoned) {
+    Err(msg) => debug_assert(msg == "read cancelled", "cancelled caller gets read cancelled, got " + msg)
+    Ok(_) => panic("cancelled caller must fail")
+  }
+  b.prune_cancelled_key(KEY_ARCHIVE_MARKS)
+  let _ = ch_abandoned
+  debug_assert(!amr_ready(db), "still unready before release_handover")
+
+  // Release handover: shared preparation runs to completion and resolves kept waiter.
+  b.release_handover()
+  let steps = amr_drain_steps(b, db)
+  debug_assert(steps >= 1, "at least one ArchiveMarks step ran")
+  match ch_kept.try_recv() {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("kept waiter must resolve Ok(())")
+  }
+  debug_assert(amr_ready(db), "archive_marks_ready is true after kept waiter resolves")
+  debug_assert(bindings_ready_gen() > gen_before, "ArchiveMarks completion bumps bindings_ready_gen")
+  debug_assert(session_is_pinned_for_archive(db, "s"), "pinned('s') is true via archive_pin_rows")
+  let kept_row = match db.first("SELECT 1 FROM archive_keep_rows WHERE thread = 7 LIMIT 1", []) {
+    Ok(r) => r
+    Err(e) => panic("query archive_keep_rows: " + e.message)
+  }
+  debug_assert(kept_row.is_some(), "kept(7) is true via archive_keep_rows")
+  b.stop()
+  amr_cleanup(base, db)
+}
+
+test "parity(archive-mark-reader): abandoned check does not start preparing marks after handover" {
+  let (base, db_path, db) = amr_fixture("abandoned")
+  let parent_stop = host_runtime::CancelToken::new()
+  let cancel = host_runtime::CancelToken::new()
+
+  let b = ReadIndexBuilder::new(db_path, parent_stop, handover_open=false)
+  b.finish_work(ReadIndexWork::JobEnds)
+
+  let _ = b.register_waiter(KEY_ARCHIVE_MARKS, cancel)
+  host_runtime::cancel(cancel)
+  b.prune_cancelled_key(KEY_ARCHIVE_MARKS)
+
+  // Release handover after the sole waiter cancelled: no preparation starts.
+  b.release_handover()
+  debug_assert(b.step_one(db) is Ok(false), "no ArchiveMarks step runs after sole waiter cancelled")
+  debug_assert(!amr_ready(db), "archive_marks_ready remains false")
+  let pin_count = match db.first("SELECT COUNT(*) AS n FROM archive_pin_rows", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => -1L }
+    _ => -1L
+  }
+  debug_assert(pin_count == 0L, "archive_pin_rows must stay empty (0 rows), got " + pin_count.to_string())
+
+  // While handover_open == false on the active builder, autoarchive_pass_core defers with ZERO DB writes.
+  let b_closed = ReadIndexBuilder::new(db_path, parent_stop, handover_open=false)
+  set_active_read_index_builder(Some(b_closed))
+  let owner = wt_test_owner(base)
+  let jobs = station_jobs::JobManager::new(base, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let mut prep_requested = false
+  autoarchive_pass_with_hooks(db, jobs, owner, 1.0, false, 10L * 86400000L, fn() -> Unit { prep_requested = true })
+  debug_assert(prep_requested, "handover-gated autoarchive_pass_core requests prep instead of writing synchronously")
+  let pin_count2 = match db.first("SELECT COUNT(*) AS n FROM archive_pin_rows", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => -1L }
+    _ => -1L
+  }
+  debug_assert(pin_count2 == 0L, "zero archive_pin_rows written while handover gate is closed")
+  // Handover wait-delay guard: while `!serving`, autoarchive_wait_delay_ms returns -1L (no 0ms busy-spin).
+  debug_assert(autoarchive_wait_delay_ms(false, 60000L, 1000L, 5000L) == -1L, "!serving must not return 0ms wait deadline")
+  debug_assert(autoarchive_wait_delay_ms(true, 60000L, 1000L, 5000L) == 0L, "serving and due returns 0ms")
+  debug_assert(autoarchive_wait_delay_ms(true, 60000L, 8000L, 5000L) == 3000L, "serving and future returns remaining ms")
+  debug_assert(autoarchive_wait_delay_ms(true, 0L, 1000L, 5000L) == -1L, "disabled interval returns -1L")
+
+  b_closed.stop()
+  b.stop()
+  amr_cleanup(base, db)
+}
+
+test "parity(archive-mark-reader): stopped archive mark worker resumes its pending request" {
+  let (base, db_path, db) = amr_fixture("resume")
+  let parent_stop = host_runtime::CancelToken::new()
+  let cancel = host_runtime::CancelToken::new()
+
+  // First worker stops before handover releases -> waiter receives "station stopping" without preparing marks.
+  let b1 = ReadIndexBuilder::new(db_path, parent_stop, handover_open=false)
+  b1.finish_work(ReadIndexWork::JobEnds)
+  let ch1 = b1.register_waiter(KEY_ARCHIVE_MARKS, cancel)
+  b1.stop()
+  match ch1.try_recv() {
+    Ok(Some(Err(msg))) => debug_assert(msg == "station stopping", "stopped worker must answer station stopping, got " + msg)
+    _ => panic("expected station stopping from stopped worker")
+  }
+  debug_assert(!amr_ready(db), "marks still unready after first worker stopped")
+
+  // Second worker starts, takes up the pending request (and via active_read_index_builder), and completes it.
+  let b2 = ReadIndexBuilder::new(db_path, parent_stop, handover_open=true)
+  b2.finish_work(ReadIndexWork::JobEnds)
+  set_active_read_index_builder(Some(b2))
+  debug_assert(enqueue_archive_marks_with_cancel(cancel), "enqueue_archive_marks_with_cancel registers waiter")
+  let ch2 = b2.register_waiter(KEY_ARCHIVE_MARKS, cancel)
+  let steps = amr_drain_steps(b2, db)
+  debug_assert(steps >= 1, "resumed worker runs ArchiveMarks steps")
+  match ch2.try_recv() {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("resumed worker must resolve Ok(())")
+  }
+  debug_assert(amr_ready(db), "resumed worker completes archive_marks_ready")
+  b2.stop()
+  amr_cleanup(base, db)
+}

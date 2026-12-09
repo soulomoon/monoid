@@ -1,0 +1,666 @@
+import "base_codec"
+import "http"
+import "station_connects"
+import "station_sys"
+
+// Slack & Feishu Web API helpers for `connect.call` (`messageText`, `messageFiles`, `findNoticeInHistory`,
+// Feishu `edit`, `cardEnded`, `findNoticeInHistory`), matching Node `slack/surface.ts` and `feishu/surface.ts`.
+
+fn slack_positive_int(v : Option[base_codec::Json]) -> Option[Int] {
+  match v {
+    Some(Num(n, _)) => {
+      let i = n.to_int()
+      if i > 0 { Some(i) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn slack_rich_element(el : base_codec::Json) -> String {
+  match j_str(el, "type") {
+    "text" => j_str(el, "text")
+    "link" => {
+      let u = j_str(el, "url")
+      let t = j_str(el, "text")
+      if t != "" && t != u { "<" + u + "|" + t + ">" } else { u }
+    }
+    "user" => "<@" + j_str(el, "user_id") + ">"
+    "channel" => "<#" + j_str(el, "channel_id") + ">"
+    "usergroup" => "<!subteam^" + j_str(el, "usergroup_id") + ">"
+    "broadcast" => "<!" + j_str(el, "range") + ">"
+    "emoji" => ":" + j_str(el, "name") + ":"
+    "date" => j_str(el, "fallback")
+    _ => j_str(el, "text")
+  }
+}
+
+fn slack_rich_text(node : base_codec::Json) -> String {
+  let parts : Array[String] = []
+  match base_codec::json_get(node, "elements") {
+    Some(Arr(els)) => {
+      for el in els {
+        let t = j_str(el, "type")
+        if t == "rich_text_section" || t == "rich_text_list" || t == "rich_text_quote" || t == "rich_text_preformatted" {
+          parts.push(slack_rich_text(el))
+        } else {
+          parts.push(slack_rich_element(el))
+        }
+      }
+    }
+    _ => ()
+  }
+  parts.join("")
+}
+
+fn slack_cell_text(cell : base_codec::Json) -> String {
+  let raw = match j_str(cell, "type") {
+    "rich_text" => slack_rich_text(cell)
+    "raw_number" => match base_codec::json_get(cell, "number") {
+      Some(Num(_, raw_s)) => raw_s
+      Some(Str(s)) => s
+      _ => j_str(cell, "text")
+    }
+    _ => j_str(cell, "text")
+  }
+  let mut collapsed = raw.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").trim()
+  // Escape bare pipes while preserving `<url|label>` Slack links.
+  let mut out = ""
+  let mut in_angle = false
+  for i in 0..<collapsed.length() {
+    let ch = collapsed.slice(i, i + 1)
+    if ch == "<" { in_angle = true; out = out + ch }
+    else if ch == ">" { in_angle = false; out = out + ch }
+    else if ch == "|" && !in_angle { out = out + "\\|" }
+    else { out = out + ch }
+  }
+  collapsed = out.trim()
+  collapsed
+}
+
+fn slack_table_text(block : base_codec::Json) -> String {
+  let rows : Array[Array[String]] = []
+  let mut width = 0
+  match base_codec::json_get(block, "rows") {
+    Some(Arr(rs)) => {
+      for r in rs {
+        let cells : Array[String] = []
+        match r {
+          Arr(cs) => { for c in cs { cells.push(slack_cell_text(c)) } }
+          _ => ()
+        }
+        if cells.length() > width { width = cells.length() }
+        rows.push(cells)
+      }
+    }
+    _ => ()
+  }
+  if rows.length() == 0 || width == 0 { return "" }
+  let fmt_row = fn(r : Array[String]) -> String {
+    let padded : Array[String] = []
+    for i in 0..<width { padded.push(if i < r.length() { r[i] } else { "" }) }
+    "| " + padded.join(" | ") + " |"
+  }
+  let sep : Array[String] = []
+  for _ in 0..<width { sep.push("---") }
+  let lines : Array[String] = [fmt_row(rows[0]), fmt_row(sep)]
+  for i in 1..<rows.length() { lines.push(fmt_row(rows[i])) }
+  lines.join("\n")
+}
+
+/// Renders a Slack message's text plus any table blocks in `blocks` or `attachments[].blocks`
+/// (Node `station/src/slack/surface.ts:133-137`).
+pub fn slack_message_text(m : base_codec::Json) -> String {
+  let parts : Array[String] = []
+  let base_text = j_str(m, "text")
+  if base_text != "" { parts.push(base_text) }
+  let blocks : Array[base_codec::Json] = []
+  match base_codec::json_get(m, "blocks") {
+    Some(Arr(bs)) => { for b in bs { blocks.push(b) } }
+    _ => ()
+  }
+  match base_codec::json_get(m, "attachments") {
+    Some(Arr(atts)) => {
+      for a in atts {
+        match base_codec::json_get(a, "blocks") {
+          Some(Arr(bs)) => { for b in bs { blocks.push(b) } }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  for b in blocks {
+    if j_str(b, "type") == "table" {
+      let t = slack_table_text(b)
+      if t != "" { parts.push(t) }
+    }
+  }
+  parts.join("\n\n")
+}
+
+/// Maps Slack `m.files` to Node `InboundFile[]` (`station/src/slack/surface.ts:141-163`).
+pub fn slack_message_files(m : base_codec::Json) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let files = match base_codec::json_get(m, "files") {
+    Some(Arr(fs)) => fs
+    _ => return out
+  }
+  for f in files {
+    let id = j_str(f, "id")
+    if id == "" { continue }
+    let mode = j_str(f, "mode")
+    let held = mode != "tombstone" && mode != "hidden_by_limit" && mode != "external"
+    let dl = j_str(f, "url_private_download")
+    let url = if dl != "" { dl } else { j_str(f, "url_private") }
+    let thumb = {
+      let t0 = j_str(f, "thumb_video")
+      if t0 != "" { t0 } else {
+        let t1 = j_str(f, "thumb_720")
+        if t1 != "" { t1 } else {
+          let t2 = j_str(f, "thumb_480")
+          if t2 != "" { t2 } else {
+            let t3 = j_str(f, "thumb_360")
+            if t3 != "" { t3 } else { j_str(f, "thumb_160") }
+          }
+        }
+      }
+    }
+    let width = match slack_positive_int(base_codec::json_get(f, "original_w")) {
+      Some(v) => Some(v)
+      None => slack_positive_int(base_codec::json_get(f, "thumb_video_w"))
+    }
+    let height = match slack_positive_int(base_codec::json_get(f, "original_h")) {
+      Some(v) => Some(v)
+      None => slack_positive_int(base_codec::json_get(f, "thumb_video_h"))
+    }
+    let name = {
+      let n = j_str(f, "name")
+      if n != "" { n } else {
+        let t = j_str(f, "title")
+        if t != "" { t } else { id }
+      }
+    }
+    let size = match base_codec::json_get(f, "size") {
+      Some(Num(n, _)) => n.to_int64()
+      _ => 0L
+    }
+    let fields : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(id)),
+      ("name", base_codec::json_str(name)),
+      ("size", base_codec::json_int64(size)),
+      ("url", if held && url != "" { base_codec::json_str(url) } else { base_codec::json_null() }),
+    ]
+    if held && thumb != "" { fields.push(("thumbUrl", base_codec::json_str(thumb))) }
+    match (width, height) {
+      (Some(w_px), Some(h_px)) => {
+        fields.push(("width", base_codec::json_int(w_px)))
+        fields.push(("height", base_codec::json_int(h_px)))
+      }
+      _ => ()
+    }
+    out.push(base_codec::json_obj(fields))
+  }
+  out
+}
+
+fn slack_is_notice(text : String) -> Bool {
+  text.trim().ends_with("\u{2063}")
+}
+
+fn slack_has_proposal_marker(text : String, proposal_id : String) -> Bool {
+  if proposal_id == "" { return false }
+  text.contains("#proposal=" + js_encode_uri_component(proposal_id)) || text.contains("[#" + proposal_id + "]")
+}
+
+fn slack_matches_proposal_notice(body : String, proposal_id : String, marker : String) -> Bool {
+  if proposal_id != "" && slack_has_proposal_marker(body, proposal_id) { return true }
+  if marker != "" {
+    if marker.starts_with("#proposal=") {
+      let extracted = js_decode_uri_component(marker.slice(10, marker.length())).unwrap_or(marker.slice(10, marker.length()))
+      if extracted != "" && slack_has_proposal_marker(body, extracted) { return true }
+    }
+    if marker.starts_with("[#") && marker.ends_with("]") && marker.length() > 3 {
+      let extracted = marker.slice(2, marker.length() - 1)
+      if extracted != "" && slack_has_proposal_marker(body, extracted) { return true }
+    }
+    if body.contains(marker) { return true }
+  }
+  false
+}
+
+/// Fetches `(user_id, bot_id)` via Slack `auth.test`, returning `("", "")` on failure.
+pub fn slack_auth_ids(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+) -> (String, String) {
+  match slack_post_form(w, data, connect_id, want_ws, home_ws, "auth.test", []) {
+    Ok(res) => (j_str(res, "user_id"), j_str(res, "bot_id"))
+    Err(_) => ("", "")
+  }
+}
+
+/// Scans Slack thread replies for a station notice (`station/src/slack/surface.ts:1083-1155`).
+pub fn slack_find_notice_in_history(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  bot_user_id : String,
+  channel : String,
+  thread_ts : String,
+  opts : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  slack_find_notice_in_history_with(
+    fn(method : String, params : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+      slack_post_form(w, data, connect_id, want_ws, home_ws, method, params)
+    },
+    bot_user_id,
+    channel,
+    thread_ts,
+    opts,
+  )
+}
+
+/// Extracts downloadable file refs from a Slack Web API answer (`station/src/slack/surface.ts:172-175`).
+pub fn slack_answer_files(answer : base_codec::Json) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  match base_codec::json_get(answer, "messages") {
+    Some(Arr(ms)) => {
+      for m in ms {
+        for f in slack_message_files(m) { out.push(f) }
+      }
+    }
+    _ => ()
+  }
+  match base_codec::json_get(answer, "message") {
+    Some(m) if m is Obj(_) => {
+      for f in slack_message_files(m) { out.push(f) }
+    }
+    _ => ()
+  }
+  match base_codec::json_get(answer, "file") {
+    Some(f) if f is Obj(_) => {
+      let wrap = base_codec::json_obj([("files", base_codec::json_arr([f]))])
+      for item in slack_message_files(wrap) { out.push(item) }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// Downloads a Feishu message attachment (`feishu:(image|file):<message_id>:<file_key>`, Node `feishu/surface.ts:629-633`).
+pub fn feishu_download_resource(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  file_url : String,
+) -> Result[String, String] {
+  if !file_url.starts_with("feishu:") { return Err("Feishu does not give its contents") }
+  let rest = file_url.slice(7, file_url.length())
+  let c1 = rest.index_of(":")
+  if c1 <= 0 { return Err("Feishu does not give its contents") }
+  let kind = rest.slice(0, c1)
+  if kind != "image" && kind != "file" { return Err("Feishu does not give its contents") }
+  let after1 = rest.slice(c1 + 1, rest.length())
+  let c2 = after1.index_of(":")
+  if c2 <= 0 || c2 + 1 >= after1.length() { return Err("Feishu does not give its contents") }
+  let mid = after1.slice(0, c2)
+  let key = after1.slice(c2 + 1, after1.length())
+  let cfg = find_connect_cfg(w, data, "feishu", connect_id, want_ws, home_ws)?
+  if cfg.feishu_app_id == "" || cfg.feishu_app_secret == "" {
+    return Err("Feishu connect missing app credentials")
+  }
+  let base = feishu_base_url(w, cfg.feishu_domain)
+  let tok = feishu_tenant_token(base, cfg.feishu_app_id, cfg.feishu_app_secret)?
+  let url = base + "/open-apis/im/v1/messages/" + url_encode_form_part(mid) + "/resources/" + url_encode_form_part(key) + "?type=" + kind
+  let (st, resp, head) = match http_request_head("GET", url, [("Authorization", "Bearer " + tok)], "", 30000) {
+    Ok(r) => r
+    Err(_) => return Err("Feishu resource download failed")
+  }
+  if st < 200 || st >= 300 {
+    return Err("Feishu resource download returned HTTP " + st.to_string())
+  }
+  let ct = http::ascii_lower(http_header_value(head, "content-type"))
+  if ct.contains("application/json") || ct.contains("+json") {
+    match base_codec::json_parse(resp) {
+      Ok(j) => {
+        let code = match base_codec::json_get(j, "code") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+        let msg = j_str(j, "msg")
+        if code != 0 {
+          return Err("Feishu resource error " + code.to_string() + (if msg != "" { ": " + msg } else { "" }))
+        }
+        return Err("Feishu resource download returned JSON error")
+      }
+      Err(_) => return Err("Feishu resource download returned JSON error")
+    }
+  }
+  Ok(resp)
+}
+
+/// Edits a Feishu message in place (`PUT /open-apis/im/v1/messages/:id`, Node `feishu/surface.ts:622-627`).
+/// Returns `Ok(false)` with 0 HTTP requests if `text` exceeds one 6,000-char rich-text post.
+pub fn feishu_edit_message(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  ts : String,
+  text : String,
+) -> Result[Bool, String] {
+  let posts = feishu_text_posts(text)
+  if posts.length() != 1 { return Ok(false) }
+  let cfg = find_connect_cfg(w, data, "feishu", connect_id, want_ws, home_ws)?
+  if cfg.feishu_app_id == "" || cfg.feishu_app_secret == "" {
+    return Err("Feishu connect missing app credentials")
+  }
+  let base = feishu_base_url(w, cfg.feishu_domain)
+  let tok = feishu_tenant_token(base, cfg.feishu_app_id, cfg.feishu_app_secret)?
+  let hdrs = [("Authorization", "Bearer " + tok), ("Content-Type", "application/json; charset=utf-8")]
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("msg_type", base_codec::json_str("post")),
+    ("content", base_codec::json_str(posts[0])),
+  ]))
+  let (st, resp, _) = match http_request("PUT", base + "/open-apis/im/v1/messages/" + url_encode_form_part(ts), hdrs, body, 15000) {
+    Ok(r) => r
+    Err(_) => return Err("Feishu edit failed")
+  }
+  let _ = feishu_check_json_response(st, resp, "Feishu edit")?
+  Ok(true)
+}
+
+fn feishu_card_ended_json(ctype : String, said : String, end_why : String) -> String {
+  let (title, template) = if ctype == "text" && end_why == "message" {
+    ("Replied", "green")
+  } else {
+    let label = match end_why {
+      "message" => "Closed: a new message came"
+      "replaced" => "Closed: a newer question replaced it"
+      "withdrawn" => "Withdrawn"
+      "closed" | "" => "Closed"
+      other => other
+    }
+    (label, "grey")
+  }
+  let els : Array[base_codec::Json] = []
+  if said.trim() != "" {
+    els.push(base_codec::json_obj([("tag", base_codec::json_str("markdown")), ("content", base_codec::json_str(said))]))
+  }
+  els.push(base_codec::json_obj([("tag", base_codec::json_str("markdown")), ("content", base_codec::json_str("<font color='grey'>" + title + "</font>"))]))
+  base_codec::json_stringify(base_codec::json_obj([
+    ("schema", base_codec::json_str("2.0")),
+    ("config", base_codec::json_obj([
+      ("update_multi", base_codec::json_bool(true)),
+      ("enable_forward", base_codec::json_bool(true)),
+    ])),
+    ("header", base_codec::json_obj([
+      ("title", base_codec::json_obj([("tag", base_codec::json_str("plain_text")), ("content", base_codec::json_str(title))])),
+      ("template", base_codec::json_str(template)),
+    ])),
+    ("body", base_codec::json_obj([("elements", base_codec::json_arr(els))])),
+  ]))
+}
+
+/// Updates a Feishu card when it stops waiting (`PATCH /open-apis/im/v1/messages/:id`, Node `feishu/surface.ts:610-619`).
+/// Skips PATCH when closed by a card button press (`end_why == "message" && end_by_ts.starts_with("card-")`).
+pub fn feishu_card_ended(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  ts : String,
+  said : String,
+  card : base_codec::Json,
+  end_why : String,
+  end_by_ts : String = "",
+) -> Result[Unit, String] {
+  let ctype = j_str(card, "type")
+  if ctype != "" && ctype != "options" && ctype != "text" { return Ok(()) }
+  if end_why == "message" && end_by_ts.starts_with("card-") { return Ok(()) }
+  let cfg = find_connect_cfg(w, data, "feishu", connect_id, want_ws, home_ws)?
+  if cfg.feishu_app_id == "" || cfg.feishu_app_secret == "" {
+    return Err("Feishu connect missing app credentials")
+  }
+  let base = feishu_base_url(w, cfg.feishu_domain)
+  let tok = feishu_tenant_token(base, cfg.feishu_app_id, cfg.feishu_app_secret)?
+  let hdrs = [("Authorization", "Bearer " + tok), ("Content-Type", "application/json; charset=utf-8")]
+  let card_json = feishu_card_ended_json(ctype, said, end_why)
+  let body = base_codec::json_stringify(base_codec::json_obj([("content", base_codec::json_str(card_json))]))
+  let (st, resp, _) = match http_request("PATCH", base + "/open-apis/im/v1/messages/" + url_encode_form_part(ts), hdrs, body, 15000) {
+    Ok(r) => r
+    Err(_) => return Err("Feishu cardEnded failed")
+  }
+  let _ = feishu_check_json_response(st, resp, "Feishu cardEnded")?
+  feishu_mark_card_closed(ts)
+  Ok(())
+}
+
+fn feishu_extract_post_locale(node : base_codec::Json) -> String {
+  let lines : Array[String] = []
+  let title = j_str(node, "title")
+  if title != "" { lines.push(title) }
+  match base_codec::json_get(node, "content") {
+    Some(Arr(paras)) => {
+      for para in paras {
+        match para {
+          Arr(els) => {
+            let parts : Array[String] = []
+            for el in els {
+              let t = j_str(el, "text")
+              let href = j_str(el, "href")
+              if href != "" {
+                if t != "" { parts.push("[" + t + "](" + href + ")") } else { parts.push(href) }
+              } else if t != "" {
+                parts.push(t)
+              }
+            }
+            if parts.length() > 0 { lines.push(parts.join("")) }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  lines.join("\n")
+}
+
+fn feishu_extract_body_text(raw_body : String) -> String {
+  match base_codec::json_parse(raw_body) {
+    Ok(bj) => {
+      let plain = j_str(bj, "text")
+      if plain != "" { return plain }
+      for loc in ["zh_cn", "en_us", "ja_jp"] {
+        match base_codec::json_get(bj, loc) {
+          Some(node) if node is Obj(_) => {
+            let s = feishu_extract_post_locale(node)
+            if s != "" { return s }
+          }
+          _ => ()
+        }
+      }
+      let top = feishu_extract_post_locale(bj)
+      if top != "" { top } else { raw_body }
+    }
+    Err(_) => raw_body
+  }
+}
+
+/// Scans Feishu thread/chat history for a station notice (`station/src/feishu/surface.ts:697-757`).
+pub fn feishu_find_notice_in_history(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  channel : String,
+  thread_ts : String,
+  opts : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  let cfg = find_connect_cfg(w, data, "feishu", connect_id, want_ws, home_ws)?
+  feishu_find_notice_in_history_at(
+    feishu_base_url(w, cfg.feishu_domain),
+    data,
+    connect_id,
+    cfg.feishu_app_id,
+    cfg.feishu_app_secret,
+    cfg.feishu_bot_open_id,
+    channel,
+    thread_ts,
+    opts,
+  )
+}
+
+fn slack_no_status_error(err_s : String) -> Bool {
+  err_s.contains("missing_scope") || err_s.contains("unknown_method") ||
+  err_s.contains("not_allowed_token_type") || err_s.contains("feature_not_enabled") ||
+  err_s.contains("method_not_supported_for_channel_type") || err_s.contains("not_in_channel")
+}
+
+fn slack_api_ok_or_error(raw : String) -> Result[Unit, String] {
+  match base_codec::json_parse(raw) {
+    Ok(j) if j_bool(j, "ok", false) => Ok(())
+    Ok(j) => Err(j_str(j, "error"))
+    Err(_) => Err("invalid_json")
+  }
+}
+
+let SLACK_STATUS_UPGRADE_HOOK : Mutex[Array[(World, String, String, host_runtime::CancelToken) -> Result[Bool, String]]] = Mutex::new([])
+
+/// Registers the `host_sessions` callback invoked when `agents.sessions.setStatus` returns
+/// `not_authorized` or Slack reconcile checks for manifest upgrades.
+pub fn register_slack_status_upgrade_hook(cb : (World, String, String, host_runtime::CancelToken) -> Result[Bool, String]) -> Unit {
+  let slot = SLACK_STATUS_UPGRADE_HOOK.lock()
+  slot.clear(); slot.push(cb)
+  SLACK_STATUS_UPGRADE_HOOK.unlock()
+}
+
+fn invoke_slack_status_upgrade_hook(w : World, data : String, connect_id : String, stop : host_runtime::CancelToken) -> Result[Bool, String] {
+  let slot = SLACK_STATUS_UPGRADE_HOOK.lock()
+  let cb_opt = if slot.length() > 0 { Some(slot[0]) } else { None }
+  SLACK_STATUS_UPGRADE_HOOK.unlock()
+  match cb_opt { Some(cb) => cb(w, data, connect_id, stop); None => Err("no upgrade hook") }
+}
+
+fn slack_call_working_with(
+  channel : String,
+  thread_ts : String,
+  message_ts : Option[String],
+  status_text : String,
+  prev_reacted : String,
+  call_api : (String, base_codec::Json) -> Result[String, String],
+  on_not_authorized : Option[() -> Bool],
+) -> String {
+  if channel == "" || thread_ts == "" { return prev_reacted }
+  let agent_status = if status_text == "" { "active" } else { "processing" }
+  let p1 = base_codec::json_obj([
+    ("channel_id", base_codec::json_str(channel)),
+    ("thread_ts", base_codec::json_str(thread_ts)),
+    ("status", base_codec::json_str(agent_status)),
+  ])
+  let mut r1 = match call_api("agents.sessions.setStatus", p1) {
+    Ok(raw) => slack_api_ok_or_error(raw)
+    Err(e) => Err(e)
+  }
+  match r1 {
+    Err(e) if (e.contains("not_authorized") || e.contains("feature_disabled")) => {
+      match on_not_authorized {
+        Some(upgrade_fn) if upgrade_fn() => {
+          r1 = match call_api("agents.sessions.setStatus", p1) {
+            Ok(raw) => slack_api_ok_or_error(raw)
+            Err(e2) => Err(e2)
+          }
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+  match r1 {
+    Ok(_) => return if status_text == "" { "" } else { prev_reacted }
+    Err(e) if !slack_no_status_error(e) && !e.contains("not_authorized") && !e.contains("feature_disabled") => return prev_reacted
+    _ => ()
+  }
+  let p2 : Array[(String, base_codec::Json)] = [
+    ("channel_id", base_codec::json_str(channel)),
+    ("thread_ts", base_codec::json_str(thread_ts)),
+    ("status", base_codec::json_str(status_text)),
+  ]
+  if status_text != "" { p2.push(("loading_messages", base_codec::json_str(status_text))) }
+  let r2 = match call_api("assistant.threads.setStatus", base_codec::json_obj(p2)) {
+    Ok(raw) => slack_api_ok_or_error(raw)
+    Err(e) => Err(e)
+  }
+  match r2 {
+    Ok(_) => return if status_text == "" { "" } else { prev_reacted }
+    Err(e) if !slack_no_status_error(e) => return prev_reacted
+    _ => ()
+  }
+  if status_text != "" {
+    let target = match message_ts { Some(m) if m != "" => m; _ => "" }
+    if target != "" && prev_reacted != target {
+      if prev_reacted != "" {
+        let _ = call_api("reactions.remove", base_codec::json_obj([
+          ("channel", base_codec::json_str(channel)),
+          ("timestamp", base_codec::json_str(prev_reacted)),
+          ("name", base_codec::json_str("eyes")),
+        ]))
+      }
+      let _ = call_api("reactions.add", base_codec::json_obj([
+        ("channel", base_codec::json_str(channel)),
+        ("timestamp", base_codec::json_str(target)),
+        ("name", base_codec::json_str("eyes")),
+      ]))
+      return target
+    }
+    return prev_reacted
+  }
+  if prev_reacted != "" {
+    let _ = call_api("reactions.remove", base_codec::json_obj([
+      ("channel", base_codec::json_str(channel)),
+      ("timestamp", base_codec::json_str(prev_reacted)),
+      ("name", base_codec::json_str("eyes")),
+    ]))
+  }
+  ""
+}
+
+/// Dispatches Slack `working` status (matching `station/src/slack/status.ts:40-90`):
+/// tries `agents.sessions.setStatus`, retrying once if `on_not_authorized` upgrades the app manifest,
+/// then falls back to `assistant.threads.setStatus`, then `eyes` reaction on the exact trigger message `ts`.
+pub fn slack_call_working(
+  w : World,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  channel : String,
+  thread_ts : String,
+  message_ts : Option[String],
+  status_text : String,
+  prev_reacted : String,
+  on_not_authorized~ : Option[() -> Bool] = None,
+) -> String {
+  let upgrade_cb = match on_not_authorized {
+    Some(_) => on_not_authorized
+    None => if status_text != "" { Some(fn() -> Bool { try_slack_status_upgrade(w, data, connect_id) }) } else { None }
+  }
+  slack_call_working_with(
+    channel,
+    thread_ts,
+    message_ts,
+    status_text,
+    prev_reacted,
+    fn(method_name : String, params : base_codec::Json) -> Result[String, String] {
+      slack_api_call(w, data, connect_id, want_ws, home_ws, method_name, params)
+    },
+    upgrade_cb,
+  )
+}

@@ -23,6 +23,7 @@ import zh_core_misc_wake from "../../i18n/catalog/zh/core-misc.wake.json" with {
 import zh_core_views from "../../i18n/catalog/zh/core-views.json" with { type: "json" };
 import zh_desktop from "../../i18n/catalog/zh/desktop.json" with { type: "json" };
 import zh_station from "../../i18n/catalog/zh/station.json" with { type: "json" };
+import zh_station_refused from "../../i18n/catalog/zh/station.refused.json" with { type: "json" };
 import zh_web_main from "../../i18n/catalog/zh/web-main.json" with { type: "json" };
 import zh_web_mobile from "../../i18n/catalog/zh/web-mobile.json" with { type: "json" };
 import zh_web_pages from "../../i18n/catalog/zh/web-pages.json" with { type: "json" };
@@ -43,6 +44,7 @@ import zhTw_core_misc_wake from "../../i18n/catalog/zh-TW/core-misc.wake.json" w
 import zhTw_core_views from "../../i18n/catalog/zh-TW/core-views.json" with { type: "json" };
 import zhTw_desktop from "../../i18n/catalog/zh-TW/desktop.json" with { type: "json" };
 import zhTw_station from "../../i18n/catalog/zh-TW/station.json" with { type: "json" };
+import zhTw_station_refused from "../../i18n/catalog/zh-TW/station.refused.json" with { type: "json" };
 import zhTw_web_main from "../../i18n/catalog/zh-TW/web-main.json" with { type: "json" };
 import zhTw_web_mobile from "../../i18n/catalog/zh-TW/web-mobile.json" with { type: "json" };
 import zhTw_web_pages from "../../i18n/catalog/zh-TW/web-pages.json" with { type: "json" };
@@ -63,6 +65,7 @@ import en_core_misc_wake from "../../i18n/catalog/en/core-misc.wake.json" with {
 import en_core_views from "../../i18n/catalog/en/core-views.json" with { type: "json" };
 import en_desktop from "../../i18n/catalog/en/desktop.json" with { type: "json" };
 import en_station from "../../i18n/catalog/en/station.json" with { type: "json" };
+import en_station_refused from "../../i18n/catalog/en/station.refused.json" with { type: "json" };
 import en_web_main from "../../i18n/catalog/en/web-main.json" with { type: "json" };
 import en_web_mobile from "../../i18n/catalog/en/web-mobile.json" with { type: "json" };
 import en_web_pages from "../../i18n/catalog/en/web-pages.json" with { type: "json" };
@@ -83,6 +86,7 @@ import ja_core_misc_wake from "../../i18n/catalog/ja/core-misc.wake.json" with {
 import ja_core_views from "../../i18n/catalog/ja/core-views.json" with { type: "json" };
 import ja_desktop from "../../i18n/catalog/ja/desktop.json" with { type: "json" };
 import ja_station from "../../i18n/catalog/ja/station.json" with { type: "json" };
+import ja_station_refused from "../../i18n/catalog/ja/station.refused.json" with { type: "json" };
 import ja_web_main from "../../i18n/catalog/ja/web-main.json" with { type: "json" };
 import ja_web_mobile from "../../i18n/catalog/ja/web-mobile.json" with { type: "json" };
 import ja_web_pages from "../../i18n/catalog/ja/web-pages.json" with { type: "json" };
@@ -103,6 +107,7 @@ import ko_core_misc_wake from "../../i18n/catalog/ko/core-misc.wake.json" with {
 import ko_core_views from "../../i18n/catalog/ko/core-views.json" with { type: "json" };
 import ko_desktop from "../../i18n/catalog/ko/desktop.json" with { type: "json" };
 import ko_station from "../../i18n/catalog/ko/station.json" with { type: "json" };
+import ko_station_refused from "../../i18n/catalog/ko/station.refused.json" with { type: "json" };
 import ko_web_main from "../../i18n/catalog/ko/web-main.json" with { type: "json" };
 import ko_web_mobile from "../../i18n/catalog/ko/web-mobile.json" with { type: "json" };
 import ko_web_pages from "../../i18n/catalog/ko/web-pages.json" with { type: "json" };
@@ -113,11 +118,11 @@ import { saidBy, words, type Words } from "./lang.ts";
 export { LANGS, current, follows, fromLocale, has, holdLanguage, isLang, setCurrent, t, tr, type Args, type Lang } from "./lang.ts";
 
 words({
-  zh: { ...zh_android_chat, ...zh_android_misc, ...zh_android_settings, ...zh_cloud, ...zh_common, ...zh_core_logic, ...zh_core_logic_format, ...zh_core_logic_mesh, ...zh_core_misc, ...zh_core_misc_call, ...zh_core_misc_error, ...zh_core_misc_host, ...zh_core_misc_secure, ...zh_core_misc_wake, ...zh_core_views, ...zh_desktop, ...zh_station, ...zh_web_main, ...zh_web_mobile, ...zh_web_pages } as Words,
-  "zh-TW": { ...zhTw_android_chat, ...zhTw_android_misc, ...zhTw_android_settings, ...zhTw_cloud, ...zhTw_common, ...zhTw_core_logic, ...zhTw_core_logic_format, ...zhTw_core_logic_mesh, ...zhTw_core_misc, ...zhTw_core_misc_call, ...zhTw_core_misc_error, ...zhTw_core_misc_host, ...zhTw_core_misc_secure, ...zhTw_core_misc_wake, ...zhTw_core_views, ...zhTw_desktop, ...zhTw_station, ...zhTw_web_main, ...zhTw_web_mobile, ...zhTw_web_pages } as Words,
-  en: { ...en_android_chat, ...en_android_misc, ...en_android_settings, ...en_cloud, ...en_common, ...en_core_logic, ...en_core_logic_format, ...en_core_logic_mesh, ...en_core_misc, ...en_core_misc_call, ...en_core_misc_error, ...en_core_misc_host, ...en_core_misc_secure, ...en_core_misc_wake, ...en_core_views, ...en_desktop, ...en_station, ...en_web_main, ...en_web_mobile, ...en_web_pages } as Words,
-  ja: { ...ja_android_chat, ...ja_android_misc, ...ja_android_settings, ...ja_cloud, ...ja_common, ...ja_core_logic, ...ja_core_logic_format, ...ja_core_logic_mesh, ...ja_core_misc, ...ja_core_misc_call, ...ja_core_misc_error, ...ja_core_misc_host, ...ja_core_misc_secure, ...ja_core_misc_wake, ...ja_core_views, ...ja_desktop, ...ja_station, ...ja_web_main, ...ja_web_mobile, ...ja_web_pages } as Words,
-  ko: { ...ko_android_chat, ...ko_android_misc, ...ko_android_settings, ...ko_cloud, ...ko_common, ...ko_core_logic, ...ko_core_logic_format, ...ko_core_logic_mesh, ...ko_core_misc, ...ko_core_misc_call, ...ko_core_misc_error, ...ko_core_misc_host, ...ko_core_misc_secure, ...ko_core_misc_wake, ...ko_core_views, ...ko_desktop, ...ko_station, ...ko_web_main, ...ko_web_mobile, ...ko_web_pages } as Words,
+  zh: { ...zh_android_chat, ...zh_android_misc, ...zh_android_settings, ...zh_cloud, ...zh_common, ...zh_core_logic, ...zh_core_logic_format, ...zh_core_logic_mesh, ...zh_core_misc, ...zh_core_misc_call, ...zh_core_misc_error, ...zh_core_misc_host, ...zh_core_misc_secure, ...zh_core_misc_wake, ...zh_core_views, ...zh_desktop, ...zh_station, ...zh_station_refused, ...zh_web_main, ...zh_web_mobile, ...zh_web_pages } as Words,
+  "zh-TW": { ...zhTw_android_chat, ...zhTw_android_misc, ...zhTw_android_settings, ...zhTw_cloud, ...zhTw_common, ...zhTw_core_logic, ...zhTw_core_logic_format, ...zhTw_core_logic_mesh, ...zhTw_core_misc, ...zhTw_core_misc_call, ...zhTw_core_misc_error, ...zhTw_core_misc_host, ...zhTw_core_misc_secure, ...zhTw_core_misc_wake, ...zhTw_core_views, ...zhTw_desktop, ...zhTw_station, ...zhTw_station_refused, ...zhTw_web_main, ...zhTw_web_mobile, ...zhTw_web_pages } as Words,
+  en: { ...en_android_chat, ...en_android_misc, ...en_android_settings, ...en_cloud, ...en_common, ...en_core_logic, ...en_core_logic_format, ...en_core_logic_mesh, ...en_core_misc, ...en_core_misc_call, ...en_core_misc_error, ...en_core_misc_host, ...en_core_misc_secure, ...en_core_misc_wake, ...en_core_views, ...en_desktop, ...en_station, ...en_station_refused, ...en_web_main, ...en_web_mobile, ...en_web_pages } as Words,
+  ja: { ...ja_android_chat, ...ja_android_misc, ...ja_android_settings, ...ja_cloud, ...ja_common, ...ja_core_logic, ...ja_core_logic_format, ...ja_core_logic_mesh, ...ja_core_misc, ...ja_core_misc_call, ...ja_core_misc_error, ...ja_core_misc_host, ...ja_core_misc_secure, ...ja_core_misc_wake, ...ja_core_views, ...ja_desktop, ...ja_station, ...ja_station_refused, ...ja_web_main, ...ja_web_mobile, ...ja_web_pages } as Words,
+  ko: { ...ko_android_chat, ...ko_android_misc, ...ko_android_settings, ...ko_cloud, ...ko_common, ...ko_core_logic, ...ko_core_logic_format, ...ko_core_logic_mesh, ...ko_core_misc, ...ko_core_misc_call, ...ko_core_misc_error, ...ko_core_misc_host, ...ko_core_misc_secure, ...ko_core_misc_wake, ...ko_core_views, ...ko_desktop, ...ko_station, ...ko_station_refused, ...ko_web_main, ...ko_web_mobile, ...ko_web_pages } as Words,
 });
 // (another product's cloud: its name for still.fail's, client/i18n/brand.ts)
 saidBy((text) => branded(text, brand.current()));

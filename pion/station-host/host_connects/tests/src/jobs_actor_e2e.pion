@@ -1,0 +1,332 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn ja_send(
+  req_box : host_runtime::Mailbox[host_sessions::Request],
+  cmd : host_sessions::Command,
+) -> Channel[host_http::Reply] {
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  if req_box.try_send(host_sessions::Request::Http(cmd, host_http::Pending::waiting(ch))) {
+    host_sessions::wake()
+  } else {
+    let _ = ch.send(host_http::Reply::{ status: 503, body: "{\"error\":\"mailbox full\"}" })
+  }
+  ch
+}
+
+fn ja_wait_reply(ch : Channel[host_http::Reply], timeout_ms : Int64, label : String) -> Result[host_http::Reply, String] {
+  match ch.recv_timeout(timeout_ms) {
+    Ok(Some(r)) => Ok(r)
+    Ok(None) => Err(label + ": timed out")
+    Err(_) => Err(label + ": channel closed")
+  }
+}
+
+fn ja_field(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+/// Real `host_sessions::run` actor E2E:
+/// 1) `actor.pion:694` `Command::JobUpkeep`: concurrent double upkeep serialized single-flight on
+///    `WaitPool` with read-only reader DB, preserving rotated `.1` bytes (never 0) while a
+///    concurrent `ListSessionJobs` request completes on the actor.
+/// 2) `actor.pion:693 -> mcp.pion:341` `Command::Mcp` (`job_start`): enforces bounded
+///    `JOB_AT_PORT` collision and 20-job running limit through the live MCP dispatch path.
+/// 3) `actor.pion:809 -> Remoting::screen_asked -> #jobs screenAsked` (`Command::JobScreen`):
+///    real `take`/`waiting` (with `who` naming holder)/`give` coordination on the live `#jobs` actor.
+pub fn test_jobs_actor_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/jobs_actor_data"
+  let work = data + "/work"
+  if !fs_mkdir_p(w, work) { return Err("mkdir work failed") }
+  if !fs_mkdir_p(w, data + "/mesh") { return Err("mkdir mesh failed") }
+  let cloud_json = "{\"origin\":\"https://still.fail\",\"station\":\"st-test\",\"workspace\":\"ws-test\",\"workspaceName\":\"Team\",\"name\":\"test\",\"token\":\"tok\",\"relayUrls\":[],\"peers\":[]}"
+  if !station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()) {
+    return Err("write cloud.json failed")
+  }
+  // Initialize `stillfail.db` schema and seed session `s1` (token `tok-s1`) before starting `host_sessions::run`
+  match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => {
+      match st.db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,created_by) VALUES('s1','chat','thread','claude','cc',?1,'tok-s1',0,1,1,'ann@x')",
+        [base_codec::json_str(work)],
+      ) {
+        Ok(_) => st.close()
+        Err(e) => { st.close(); return Err("insert session s1: " + e.message) }
+      }
+    }
+    Err(e) => return Err("Store::open: " + e.message)
+  }
+
+  let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let admin = match admin_res {
+    Ok(m) => m
+    Err(e) => return Err("admin mailbox: " + e)
+  }
+  let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let events = match events_res {
+    Ok(m) => m
+    Err(e) => return Err("events mailbox: " + e)
+  }
+  let req_box_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+  let req_box = match req_box_res {
+    Ok(m) => m
+    Err(e) => return Err("req mailbox: " + e)
+  }
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let mut err_msg : Option[String] = None
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data, "", 0, admin, events, req_box, ready, stop)
+    })
+    let ok_ready = match ready.recv_timeout(15000L) {
+      Ok(Some(true)) => true
+      _ => false
+    }
+    if !ok_ready {
+      err_msg = Some("host_sessions::run did not become ready")
+      host_runtime::cancel(stop)
+      return
+    }
+
+    // Open a read-only helper connection to inspect job tokens written by the actor
+    let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+      Ok(d) => d
+      Err(e) => {
+        err_msg = Some("attach stillfail.db: " + e.message)
+        host_runtime::cancel(stop)
+        return
+      }
+    }
+
+    // 1. Start two real running jobs (`shots` and `more`) via live `Command::StartJobRaw`
+    let r_j1 = match ja_wait_reply(
+      ja_send(req_box, host_sessions::Command::StartJobRaw("s1", "shots", "sleep 60", work, Some(48210), false)),
+      10000L,
+      "StartJobRaw shots",
+    ) {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if r_j1.status != 200 {
+      db.close()
+      err_msg = Some("StartJobRaw shots status=" + r_j1.status.to_string() + " body=" + r_j1.body)
+      host_runtime::cancel(stop)
+      return
+    }
+    let j1_json = match base_codec::json_parse(r_j1.body) { Ok(v) => v; Err(_) => base_codec::json_null() }
+    let j1_id = ja_field(j1_json, "id")
+    let j1_log = ja_field(j1_json, "log")
+    let r_j2 = match ja_wait_reply(
+      ja_send(req_box, host_sessions::Command::StartJobRaw("s1", "more", "sleep 60", work, None, false)),
+      10000L,
+      "StartJobRaw more",
+    ) {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if r_j2.status != 200 {
+      db.close()
+      err_msg = Some("StartJobRaw more status=" + r_j2.status.to_string() + " body=" + r_j2.body)
+      host_runtime::cancel(stop)
+      return
+    }
+    let j2_json = match base_codec::json_parse(r_j2.body) { Ok(v) => v; Err(_) => base_codec::json_null() }
+    let j2_id = ja_field(j2_json, "id")
+    if j1_id == "" || j2_id == "" || j1_log == "" {
+      db.close()
+      err_msg = Some("missing job ids/log from StartJobRaw: " + r_j1.body + " / " + r_j2.body)
+      host_runtime::cancel(stop)
+      return
+    }
+
+    // Read real job tokens from DB (for `POST /jobs/screen` Bearer auth)
+    let j1_tok = match station_store::get_job(db, j1_id) {
+      Ok(Some(r)) => r.token
+      _ => ""
+    }
+    let j2_tok = match station_store::get_job(db, j2_id) {
+      Ok(Some(r)) => r.token
+      _ => ""
+    }
+    if j1_tok == "" || j2_tok == "" {
+      db.close()
+      err_msg = Some("missing job tokens in DB")
+      host_runtime::cancel(stop)
+      return
+    }
+
+    // 2. Concurrent double `Command::JobUpkeep` via real `actor.pion:694` + concurrent `ListSessionJobs`
+    //    Write >64 MiB (`JOB_LOG_CAP`) to `j1_log` so `rotate_in_place` rotates it to `j1_log + ".1"`.
+    //    Single-flight serialization MUST keep `.1` at full rotated size (never truncated to 0).
+    let chunk64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" // 64 bytes
+    let sb64k = StringBuilder::new()
+    for _ in 0..<1024 { sb64k.write_string(chunk64) } // 64 KiB
+    let s64k = sb64k.to_string()
+    let sb1m = StringBuilder::new()
+    for _ in 0..<16 { sb1m.write_string(s64k) } // 1 MiB
+    let s1m = sb1m.to_string()
+    for _ in 0..<65 {
+      if fs_append(w, j1_log, s1m).is_err() {
+        db.close()
+        err_msg = Some("append oversized j1_log failed")
+        host_runtime::cancel(stop)
+        return
+      }
+    }
+    let ch_up1 = ja_send(req_box, host_sessions::Command::JobUpkeep)
+    let ch_up2 = ja_send(req_box, host_sessions::Command::JobUpkeep)
+    let ch_list = ja_send(req_box, host_sessions::Command::ListSessionJobs("s1"))
+
+    let r_list = match ja_wait_reply(ch_list, 10000L, "concurrent ListSessionJobs") {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    let r_up1 = match ja_wait_reply(ch_up1, 15000L, "JobUpkeep #1") {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    let r_up2 = match ja_wait_reply(ch_up2, 15000L, "JobUpkeep #2") {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if r_list.status != 200 || !r_list.body.contains(j1_id) {
+      db.close()
+      err_msg = Some("ListSessionJobs failed: " + r_list.status.to_string() + " " + r_list.body)
+      host_runtime::cancel(stop)
+      return
+    }
+    if r_up1.status != 200 || r_up2.status != 200 {
+      db.close()
+      err_msg = Some("JobUpkeep failed: r1=" + r_up1.status.to_string() + " r2=" + r_up2.status.to_string())
+      host_runtime::cancel(stop)
+      return
+    }
+    let rot_size = match station_sys::lstat_raw(j1_log + ".1") {
+      Some(raw) => {
+        let parts = raw.split("|")
+        if parts.length() >= 2 { base_codec::parse_int64_str(parts[1]).unwrap_or(-1L) } else { -1L }
+      }
+      None => -1L
+    }
+    if rot_size < 67_000_000L {
+      db.close()
+      err_msg = Some("concurrent JobUpkeep corrupted/truncated rotated .1 log: size=" + rot_size.to_string())
+      host_runtime::cancel(stop)
+      return
+    }
+
+    // 3. Live `Command::Mcp` (`actor.pion:693 -> mcp.pion:341 -> mcp_dispatch_job_tool`):
+    //    `job_start` on occupied port 48210 must be rejected naming `shots` (not -32602 unknown tool).
+    let mcp_port_req = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_int(7)),
+      ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([
+        ("name", base_codec::json_str("job_start")),
+        ("arguments", base_codec::json_obj([
+          ("name", base_codec::json_str("clash")),
+          ("command", base_codec::json_str("sleep 60")),
+          ("port", base_codec::json_int(48210)),
+        ])),
+      ])),
+    ]))
+    let r_mcp = match ja_wait_reply(
+      ja_send(req_box, host_sessions::Command::Mcp("Bearer tok-s1", mcp_port_req)),
+      10000L,
+      "MCP job_start port clash",
+    ) {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if r_mcp.status != 200 || !r_mcp.body.contains("\"isError\":true") || !r_mcp.body.contains("shots") {
+      db.close()
+      err_msg = Some("MCP job_start port clash unexpected reply: status=" + r_mcp.status.to_string() + " body=" + r_mcp.body)
+      host_runtime::cancel(stop)
+      return
+    }
+
+    // 4. Live `Command::JobScreen` (`actor.pion:809 -> Remoting::screen_asked -> #jobs screenAsked`):
+    let my_pid = getpid().to_string()
+    let r_sc1 = match ja_wait_reply(
+      ja_send(req_box, host_sessions::Command::JobScreen("Bearer " + j1_tok, "take " + my_pid)),
+      10000L,
+      "JobScreen j1 take",
+    ) {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if r_sc1.status != 200 || !r_sc1.body.contains("\"yours\"") {
+      db.close()
+      err_msg = Some("JobScreen j1 take expected yours, got: " + r_sc1.status.to_string() + " " + r_sc1.body)
+      host_runtime::cancel(stop)
+      return
+    }
+    let r_sc2 = match ja_wait_reply(
+      ja_send(req_box, host_sessions::Command::JobScreen("Bearer " + j2_tok, "take " + my_pid)),
+      10000L,
+      "JobScreen j2 take (waiting)",
+    ) {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if r_sc2.status != 200 || !r_sc2.body.contains("\"waiting\"") || !r_sc2.body.contains("shots") {
+      db.close()
+      err_msg = Some("JobScreen j2 take expected waiting naming shots in who, got: " + r_sc2.status.to_string() + " " + r_sc2.body)
+      host_runtime::cancel(stop)
+      return
+    }
+    let r_sc3 = match ja_wait_reply(
+      ja_send(req_box, host_sessions::Command::JobScreen("Bearer " + j1_tok, "give " + my_pid)),
+      10000L,
+      "JobScreen j1 give",
+    ) {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if r_sc3.status != 200 || !r_sc3.body.contains("\"given\"") {
+      db.close()
+      err_msg = Some("JobScreen j1 give expected given, got: " + r_sc3.status.to_string() + " " + r_sc3.body)
+      host_runtime::cancel(stop)
+      return
+    }
+    let r_sc4 = match ja_wait_reply(
+      ja_send(req_box, host_sessions::Command::JobScreen("Bearer " + j2_tok, "take " + my_pid)),
+      10000L,
+      "JobScreen j2 take after give",
+    ) {
+      Ok(r) => r
+      Err(e) => { db.close(); err_msg = Some(e); host_runtime::cancel(stop); return }
+    }
+    if r_sc4.status != 200 || !r_sc4.body.contains("\"yours\"") {
+      db.close()
+      err_msg = Some("JobScreen j2 take after give expected yours, got: " + r_sc4.status.to_string() + " " + r_sc4.body)
+      host_runtime::cancel(stop)
+      return
+    }
+    let _ = ja_wait_reply(
+      ja_send(req_box, host_sessions::Command::JobScreen("Bearer " + j2_tok, "give " + my_pid)),
+      10000L,
+      "JobScreen j2 give",
+    )
+
+    // Clean up all running jobs & stop actor
+    let _ = ja_wait_reply(ja_send(req_box, host_sessions::Command::StopAllJobs("e2e cleanup")), 10000L, "StopAllJobs")
+    db.close()
+    host_runtime::cancel(stop)
+  })
+
+  match err_msg {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}

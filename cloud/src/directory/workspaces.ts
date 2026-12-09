@@ -4,8 +4,11 @@ import { clock, nowSeconds, type Identity } from "../auth";
 import { publicOrigins } from "../compat";
 import { MAX_RELAYS, parseRelays, relays, relayUrls, sameUrl, waysOf } from "../relays";
 import type { AccountEvent, AddedView, InvitationView, MeView, MemberView, Role, ViewTold, WorkspaceSummary, WorkspaceView } from "../types";
+import { readWorkspaceL4es, putWorkspaceL4es } from "./l4es";
 import type { DirectoryDb, DirectoryHost } from "./db";
-import { LIST, MANAGERS, PLANS, ROLES, SHOWN_PICTURE, cleanEmoji, cleanIcon, cleanName, cleanPicture, fail, marks, offOf, viewTold, type AlikeView, type ChangedView, type Plan } from "./types";
+import { capsOf, standardOf, workspaceCapsOf } from "./caps";
+import { referralSteps } from "./referrals";
+import { LIST, MANAGERS, PLANS, ROLES, SHOWN_PICTURE, cleanEmoji, cleanIcon, cleanName, cleanPicture, fail, marks, offOf, viewTold, type AccountCaps, type AlikeView, type ChangedView, type WorkspaceCaps } from "./types";
 
 // ── workspaces, accounts, sign-in, and view diffs ───────────────────────
 
@@ -121,7 +124,8 @@ export class DirectoryWorkspaces {
     const added = includeManager ? (this.#db.rows("SELECT email, role, added_by, added_at FROM added WHERE workspace = ? ORDER BY added_at", id) as unknown as AddedView[]) : [];
     const ownRelays = parseRelays(w.relays);
     const waysOff = parseRelays(w.ways_off);
-    return { id, name: w.name as string, ...marks(w.emoji, w.icon), created_at: w.created_at as number, members, stations, rigs: this.#db.rigViews(id), invitations, added, relays: ownRelays, ...(waysOff.length > 0 ? { ways_off: waysOff } : {}), ways: waysOf(this.#db.relays(this.#host.meshRelays()), ownRelays, waysOff), lock: this.#host.lockHead(id), ...(this.#host.locked(id) ? { locked: true } : {}) };
+    const l4es = includeManager ? readWorkspaceL4es(this.#db, id) : null;
+    return { id, name: w.name as string, ...(l4es ? { l4es } : {}), ...marks(w.emoji, w.icon), created_at: w.created_at as number, members, stations, rigs: this.#db.rigViews(id), invitations, added, relays: ownRelays, ...(waysOff.length > 0 ? { ways_off: waysOff } : {}), ways: waysOf(this.#db.relays(this.#host.meshRelays()), ownRelays, waysOff), lock: this.#host.lockHead(id), ...(this.#host.locked(id) ? { locked: true } : {}) };
   }
 
   /**
@@ -383,21 +387,23 @@ export class DirectoryWorkspaces {
   }
 
   /**
-   * Anyone signed in may create a workspace on the free plan (PLANS.free.workspaces of them). The standard plan's are
-   * the account's to earn: the admin's say, or a code (used up by the workspace it is redeemed with), or having been in
-   * a workspace before codes existed. An account on the free plan that has used its free ones is asked for a code, and
-   * redeeming it makes the account, and so every workspace it created, standard. Nothing here awaits, so two creations
-   * with one code cannot both see it unused.
+   * Anyone signed in may create a workspace on the free plan (as many as accountCaps gives: PLANS.free.workspaces, one
+   * more for each referral). The standard plan's are the account's to earn: the admin's say, or a code (used up by the
+   * workspace it is redeemed with), or three referrals, or having been in a workspace before codes existed. An account
+   * on the free plan that has used its free ones is asked for a code, and redeeming it makes the account, and so every
+   * workspace it created, standard; one whose referrals already gave it the standard plan's count is at its end.
+   * Nothing here awaits, so two creations with one code cannot both see it unused.
    */
   createWorkspace(sub: string, name: string, admin: boolean, code: unknown): WorkspaceView {
     const clean = cleanName(name) ?? fail(400, "invalid_name");
     // Those the admin made for others (with limits of their own) are not the admin's to count.
     const made = this.#db.one("SELECT COUNT(*) AS n FROM workspaces WHERE created_by = ? AND max_members IS NULL", sub)!.n as number;
-    const standard = admin || this.standard(sub);
+    const caps = this.accountCaps(sub, admin);
+    const standard = caps.plan !== "free";
     const given = typeof code === "string" && code.trim() !== "";
+    if (made >= (admin ? PLANS.admin : PLANS.standard).workspaces) fail(429, "too_many_workspaces");
     // A code given on the free plan is redeemed even while a free workspace is left: it is what the person asked for.
-    const redeem = standard || (!given && made < PLANS.free.workspaces) ? null : this.#redeemable(code);
-    if (made >= PLANS[admin ? "admin" : "standard"].workspaces) fail(429, "too_many_workspaces");
+    const redeem = standard || (!given && made < caps.workspaces) ? null : this.#redeemable(code);
     const id = ulid();
     const now = nowSeconds();
     this.#db.ctx.storage.transactionSync(() => {
@@ -422,22 +428,42 @@ export class DirectoryWorkspaces {
 
   /** Whether an account is on the standard plan (the admin aside): see createWorkspace. */
   standard(sub: string): boolean {
-    return Boolean(this.#db.one(`SELECT 1 AS x FROM users WHERE sub = ? AND admitted IN ('code', 'granted')
-      UNION ALL SELECT 1 FROM users u JOIN members m ON m.sub = u.sub WHERE u.sub = ? AND u.admitted IS NULL LIMIT 1`, sub, sub));
+    const row = this.#db.one("SELECT admitted, EXISTS (SELECT 1 FROM members m WHERE m.sub = u.sub) AS member FROM users u WHERE u.sub = ?", sub);
+    return row !== undefined && standardOf(row.admitted, Boolean(row.member));
   }
 
-  /** The plan a workspace is on: its creator's. */
-  #plan(workspace: string): Plan {
-    const creator = this.#db.one("SELECT u.sub, u.email FROM workspaces w JOIN users u ON u.sub = w.created_by WHERE w.id = ?", workspace);
-    if (!creator) return "free";
-    return isAdmin(this.#db.env, creator.email as string, creator.sub as string) ? "admin" : this.standard(creator.sub as string) ? "standard" : "free";
+  /**
+   * What an account may create, and what each workspace it created may hold: the admin's, the standard plan's, or
+   * the free plan's raised by its referrals (never beyond the standard plan's). Everything that counts or shows a cap
+   * asks here (createWorkspace, workspaceCaps, `/v1/me/referral`) or reckons as caps.ts does (the console's lists), so
+   * none tells another number.
+   */
+  accountCaps(sub: string, admin: boolean): AccountCaps {
+    if (admin) return capsOf(true, false, 0);
+    const standard = this.standard(sub);
+    return capsOf(false, standard, standard ? 0 : referralSteps(this.#db, sub));
   }
 
-  /** How many people a workspace may hold: its own limit, or its creator's plan's. */
+  /** What a workspace may hold: its own limits (rigs the shared cap), or its creator's (accountCaps). */
+  workspaceCaps(workspace: string): WorkspaceCaps {
+    const w = this.#db.one("SELECT w.max_members, w.max_stations, u.sub, u.email FROM workspaces w LEFT JOIN users u ON u.sub = w.created_by WHERE w.id = ?", workspace);
+    const creator = w && w.sub !== null ? this.accountCaps(w.sub as string, isAdmin(this.#db.env, w.email as string, w.sub as string)) : null;
+    return workspaceCapsOf(w ?? {}, creator);
+  }
+
+  /** How many people a workspace may hold. */
   memberCap(workspace: string): number {
-    const own = this.#db.one("SELECT max_members, max_stations FROM workspaces WHERE id = ?", workspace);
-    if (own && own.max_members !== null && own.max_stations !== null) return own.max_members as number;
-    return PLANS[this.#plan(workspace)].members;
+    return this.workspaceCaps(workspace).members;
+  }
+
+  /** How many full stations a workspace may hold. */
+  stationCap(workspace: string): number {
+    return this.workspaceCaps(workspace).stations;
+  }
+
+  /** How many rigs a workspace may hold. */
+  rigCap(workspace: string): number {
+    return this.workspaceCaps(workspace).rigs;
   }
 
   /** Who a workspace holds or has let in: members, emails added but not signed in yet, and, with `invited`, open invitations. */
@@ -468,11 +494,12 @@ export class DirectoryWorkspaces {
   view(sub: string, id: string, kept?: ChangedView | null, includeMemberships = false): WorkspaceView {
     const role = this.#db.role(sub, id);
     const manager = MANAGERS.includes(role);
-    const { rigs, invitations, added, ...alike } = kept?.now ?? this.#alike(id, manager)!;
+    const { rigs, invitations, added, l4es, ...alike } = kept?.now ?? this.#alike(id, manager)!;
     const rev = kept?.rev ?? (this.#db.one("SELECT rev FROM told WHERE workspace = ?", id)?.rev as number | undefined);
     return {
       ...(rev !== undefined ? { rev } : {}),
       ...alike,
+      ...(manager && l4es ? { l4es } : {}),
       role,
       ...(rigs.length ? { rigs } : {}),
       ...(includeMemberships && manager ? { station_memberships: this.#db.stationMemberships(id) } : {}),
@@ -488,6 +515,25 @@ export class DirectoryWorkspaces {
    * still.fail's own left out. Whether one answers is not asked here: the cloud may be where it cannot be reached from
    * (one inside mainland China), and one that does not answer is passed over where it is measured.
    */
+  l4es(sub: string, id: string) {
+    this.#db.role(sub, id, MANAGERS);
+    return { l4es: readWorkspaceL4es(this.#db, id) };
+  }
+
+  setL4es(sub: string, id: string, verified: Parameters<typeof putWorkspaceL4es>[3]) {
+    this.#db.role(sub, id, MANAGERS);
+    const l4es = putWorkspaceL4es(this.#db, id, sub, verified);
+    this.changed(id, false, [], null, "none");
+    return { l4es };
+  }
+
+  deleteL4es(sub: string, id: string) {
+    this.#db.role(sub, id, MANAGERS);
+    this.#db.run("DELETE FROM workspace_l4es WHERE workspace = ?", id);
+    this.changed(id, false, [], null, "none");
+    return { l4es: null };
+  }
+
   setRelays(sub: string, id: string, input: unknown): WorkspaceView {
     this.#db.role(sub, id, MANAGERS);
     if (!Array.isArray(input) || input.length > MAX_RELAYS) fail(400, "invalid_relays");
@@ -582,7 +628,7 @@ export class DirectoryWorkspaces {
     const told = [...this.#db.members(id), ...this.#db.invitees(id)];
     const stations = this.#db.stationsIn(id).map((station) => ({ station, home: this.#db.memberships(station)[0] }));
     this.#db.ctx.storage.transactionSync(() => {
-      for (const table of ["members", "invitations", "added", "added_mails", "added_mail_retries", "station_members", "enrollments", "lock_entries", "lock_aside", "devices", "lock_requests", "provision_keys", "told"]) this.#db.run(`DELETE FROM ${table} WHERE workspace = ?`, id);
+      for (const table of ["members", "invitations", "added", "added_mails", "added_mail_retries", "station_members", "enrollments", "lock_entries", "lock_aside", "devices", "lock_requests", "provision_keys", "workspace_l4es", "told"]) this.#db.run(`DELETE FROM ${table} WHERE workspace = ?`, id);
       this.#db.run("DELETE FROM workspaces WHERE id = ?", id);
     });
     this.#host.resetDevicesSeen({ workspace: id });

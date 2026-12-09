@@ -1,0 +1,273 @@
+import "base_codec"
+import "effect"
+import "mesh"
+
+fn bulk_mesh_requests(net : LfNet) -> Array[LfReq] {
+  let out : Array[LfReq] = []
+  for req in net.reqs {
+    if req.path.starts_with("/admin/api/sessions/k1/parts?") {
+      out.push(req)
+    }
+  }
+  out
+}
+
+test "bulk transport: real mesh opens different connections and takes the first answer head" {
+  let a = "https://fast.example.test/"
+  let b = "https://second.example.test/"
+  let net = lf_net(relays=[a,b])
+  let cfg = MeshStationConfig::new(LF_WS, LF_B, [a,b], fn(_id : String, _fresh : Bool, _claim : EndpointClaim, k : (effect::Exit[String]) -> Unit) -> Unit {
+    k(effect::Exit::Succeeded("member"))
+  }, link_scope=LF_WS, off=Some(["direct"]), relay_only=true)
+  let (ctrl, _) = shell_mesh_transport(net.sh, cfg)
+  lf_must(lf_connect(net, ctrl).is_some(), "station connection opened")
+  let m = match ctrl.mesh_inst { Some(current) => current; None => panic("mesh not attached") }
+  m.note_speed(LF_B, a, 1048576, 500)
+  m.note_speed(LF_B, b, 1048576, 950)
+  let streams = ctrl.streams()
+  lf_must((streams.bulk_lanes)() == 2, "mesh transport reports two proven paths")
+  let seen : Array[String] = []
+  let done : Array[effect::Exit[Unit]] = []
+  let ask = fn(at : Int, lane : Int) -> Unit {
+    let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      (streams.read_k)("GET", "/sessions/k1/parts?offset=" + at.to_string(),
+        [(BULK_HEADER, "1"), (BULK_LANE_HEADER, lane.to_string()), ("Stillfail-Wake", "1")], Bytes::new(0),
+        fn(_status : Int, _headers : Array[(String, String)]) -> Unit {},
+        fn(piece : Bytes) -> Unit { seen.push(bytes_to_str(piece)) },
+        fn(ex : effect::Exit[Unit]) -> Unit { done.push(ex); k(effect::Exit::Succeeded(())) })
+    })
+  }
+  ask(0, 0)
+  ask(100, 1)
+  net.settle()
+  let initial = bulk_mesh_requests(net)
+  lf_must(initial.length() == 2, "two part requests before any response")
+  let first_conn = net.conn_of.get(initial[0].sid)
+  let second_conn = net.conn_of.get(initial[1].sid)
+  lf_must(first_conn.is_some() && second_conn.is_some() && first_conn != second_conn, "parts opened on different mesh connections")
+  for req in initial {
+    lf_must(!se_ascii_lower(req.head).contains(BULK_HEADER) && !se_ascii_lower(req.head).contains(WAKE_HEADER), "routing marks never reach the station")
+  }
+  net.answer(initial[1], 200, "second")
+  net.settle(ms=1200)
+  let offered = bulk_mesh_requests(net)
+  lf_must(offered.length() == 3 && offered[2].path == initial[0].path && net.conn_of.get(offered[2].sid) == second_conn,
+    "a late head was offered on the other mesh connection")
+  net.answer(offered[2], 200, "standby")
+  net.settle()
+  lf_must(done.length() == 2 && seen.join(",") == "second,standby", "both reads finish with the chosen head's bytes")
+  lf_must(net.ended.contains(initial[0].sid), "the losing stream is reset")
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.close_k(k) })
+  net.settle()
+}
+
+fn bulk_fixture(relays : Array[String]) -> (LfNet, MeshStationTransport, mesh::Mesh, mesh::Link) {
+  let net = lf_net(relays=relays)
+  let cfg = MeshStationConfig::new(LF_WS, LF_B, relays, fn(_id : String, _fresh : Bool, _claim : EndpointClaim, k : (effect::Exit[String]) -> Unit) -> Unit {
+    k(effect::Exit::Succeeded("member"))
+  }, link_scope=LF_WS, off=Some(["direct"]), relay_only=true)
+  let (ctrl, _) = shell_mesh_transport(net.sh, cfg)
+  let link = match lf_connect(net, ctrl) {
+    Some(effect::Exit::Succeeded(l)) => l
+    _ => panic("bulk fixture did not connect")
+  }
+  let m = match ctrl.mesh_inst { Some(current) => current; None => panic("mesh not attached") }
+  (net, ctrl, m, link)
+}
+
+fn bulk_fetch(net : LfNet, ctrl : MeshStationTransport, seen : Array[String]) -> effect::Fiber[Unit] {
+  let streams = ctrl.streams()
+  net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (streams.read_k)("GET", "/sessions/k1/parts?offset=0", [(BULK_HEADER, "1")], Bytes::new(0),
+      fn(_status : Int, _headers : Array[(String, String)]) -> Unit {},
+      fn(piece : Bytes) -> Unit { seen.push(bytes_to_str(piece)) }, k)
+  })
+}
+
+test "R2 bulk transport: a lone request preserves its own early and late mesh errors" {
+  let (net, ctrl, m, link) = bulk_fixture(["https://only.example.test/"])
+  let seen : Array[String] = []
+  for after in [0, m.hedge_after(link) + 300] {
+    let f = bulk_fetch(net, ctrl, seen)
+    let _ = net.rt.run_ready()
+    let requests = bulk_mesh_requests(net)
+    lf_must(requests.length() > 0, "primary request opened")
+    net.settle(ms=after)
+    lf_must(f.poll().is_none(), "response is pending")
+    net.end(requests[requests.length() - 1].sid)
+    let _ = net.rt.run_ready()
+    match f.poll() {
+      Some(effect::Exit::Failed(e)) => lf_must(mesh::code_of(e) == "mesh", "retained primary error: " + mesh::said(e))
+      _ => panic("a primary failure did not settle immediately")
+    }
+  }
+  lf_must(bulk_mesh_requests(net).length() == 2, "only one request per read without standby")
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.close_k(k) })
+  net.settle()
+}
+
+test "R2 bulk transport: a late head takes a newly eligible standby at the next 250 ms check" {
+  let a = "https://fast.example.test/"
+  let b = "https://standby.example.test/"
+  let (net, ctrl, m, link) = bulk_fixture([a, b])
+  m.note_speed(LF_B, a, 1048576, 500)
+  m.note_speed(LF_B, b, 1048576, 20000)
+  let seen : Array[String] = []
+  let f = bulk_fetch(net, ctrl, seen)
+  let _ = net.rt.run_ready()
+  let first = bulk_mesh_requests(net)[0]
+  net.settle(ms=m.hedge_after(link) + 100)
+  lf_must(bulk_mesh_requests(net).length() == 1, "slow standby was ineligible at the first check")
+  m.note_speed(LF_B, b, 1048576, 800)
+  net.settle(ms=160)
+  let requests = bulk_mesh_requests(net)
+  lf_must(requests.length() == 2, "eligible standby got a request at the second check")
+  lf_must(net.conn_of.get(first.sid) != net.conn_of.get(requests[1].sid), "on the other link")
+  net.answer(requests[1], 200, "standby")
+  let _ = net.rt.run_ready()
+  lf_must(f.poll().is_some() && seen.join(",") == "standby" && net.ended.contains(first.sid), "standby answered and primary was reset")
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.close_k(k) })
+  net.settle()
+}
+
+test "R2 bulk transport: a request whose link dies reopens the request on a new connection" {
+  let (net, ctrl, _, link) = bulk_fixture(["https://only.example.test/"])
+  let seen : Array[String] = []
+  let f = bulk_fetch(net, ctrl, seen)
+  let _ = net.rt.run_ready()
+  let first = bulk_mesh_requests(net)[0]
+  link.close()
+  net.settle(ms=100)
+  let requests = bulk_mesh_requests(net)
+  lf_must(requests.length() == 2 && net.conn_of.get(first.sid) != net.conn_of.get(requests[1].sid), "request retried on a fresh connection before the hedge timer")
+  net.answer(requests[1], 200, "reconnected")
+  let _ = net.rt.run_ready()
+  lf_must(f.poll().is_some() && seen.join(",") == "reconnected", "new connection supplied the response")
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.close_k(k) })
+  net.settle()
+}
+
+test "bulk transport keeps an on-demand link through the response body and reopens after EOF" {
+  let (net, ctrl, m, old) = bulk_fixture(["https://only.example.test/"])
+  ctrl.set_on_demand(true)
+  let seen : Array[String] = []
+  let first = bulk_fetch(net, ctrl, seen)
+  net.settle()
+  let request = bulk_mesh_requests(net)[0]
+  net.answer(request, 200, "first part", hold=true)
+  net.settle(ms=mesh::on_demand_idle_fg_ms * 2)
+  lf_must(seen == ["first part"] && first.poll().is_none(), "bulk body remains open after the response head")
+  lf_must(ctrl.link().is_some() && m.active_streams(LF_B, link_scope=LF_WS) == 1, "the body holds one mesh lease")
+  net.give(request.sid, " and the rest".to_bytes())
+  net.end(request.sid)
+  net.settle()
+  lf_must(first.poll() is Some(effect::Exit::Succeeded(_)) && seen.join("") == "first part and the rest", "the full response arrived")
+  lf_must(m.active_streams(LF_B, link_scope=LF_WS) == 0, "EOF gives the lease back")
+  let replaced = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctrl.link_replaced_k(old, k)
+  })
+  net.settle(ms=mesh::on_demand_idle_fg_ms)
+  lf_must(ctrl.standby() && m.current(LF_B, link_scope=LF_WS).is_none() && ctrl.net().is_none(), "idle after EOF releases the link")
+  lf_must(replaced.poll().is_none(), "idle release leaves the replacement observer waiting")
+
+  let again = bulk_fetch(net, ctrl, seen)
+  net.settle()
+  let requests = bulk_mesh_requests(net)
+  lf_must(requests.length() == 2 && net.conn_of.get(requests[1].sid) != net.conn_of.get(request.sid),
+    "the next bulk read dials a new connection")
+  net.answer(requests[1], 200, "reopened")
+  net.settle()
+  lf_must(again.poll() is Some(effect::Exit::Succeeded(_)) && seen[seen.length() - 1] == "reopened" &&
+    !old.usable() && !ctrl.standby(), "the replacement completes the next read")
+  lf_must(replaced.poll().is_none(), "redial does not report the idle link as replaced")
+  replaced.interrupt()
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.close_k(k) })
+  net.settle()
+}
+
+test "bulk transport request_k selects fastest bulk link for BULK_HEADER uploads and strips routing marks" {
+  let slow = "https://slow.example.test/"
+  let fast = "https://fast.example.test/"
+  let (net, ctrl, m, _link) = bulk_fixture([slow, fast])
+  let tr = ctrl.transport()
+  // First send an ordinary non-bulk request to observe the primary link's connection ID.
+  let probe_got : Array[effect::Exit[HttpReply]] = []
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (tr.request_k)("GET", "/overview", [], Bytes::new(0),
+      fn(ex : effect::Exit[HttpReply]) -> Unit { probe_got.push(ex); k(effect::Exit::Succeeded(())) })
+  })
+  net.settle()
+  let mut probe_req : Option[LfReq] = None
+  for req in net.reqs {
+    if req.path == "/admin/api/overview" { probe_req = Some(req) }
+  }
+  let p_req = match probe_req { Some(r) => r; None => panic("probe did not reach mesh") }
+  let primary_conn = net.conn_of.get(p_req.sid)
+  net.answer(p_req, 200, "{}")
+  net.settle()
+  // Now mark the primary relay slow and the alternate relay fast so bulk_link_at switches links.
+  let primary_key = match ctrl.link() {
+    Some(l) => match l.speed_key() { Some(k) => k; None => slow }
+    None => slow
+  }
+  let fast_key = if primary_key == slow { fast } else { slow }
+  m.note_speed(LF_B, primary_key, 131072, 1000)
+  m.note_speed(LF_B, fast_key, 4194304, 200)
+  let got : Array[effect::Exit[HttpReply]] = []
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (tr.request_k)("POST", "/uploads/parts?id=u1&name=clip.mp4&size=64&offset=0",
+      [("content-type", "application/octet-stream"), (BULK_HEADER, "1")], Bytes::new(64),
+      fn(ex : effect::Exit[HttpReply]) -> Unit { got.push(ex); k(effect::Exit::Succeeded(())) })
+  })
+  net.settle()
+  let mut found : Option[LfReq] = None
+  for req in net.reqs {
+    if req.path.starts_with("/admin/api/uploads/parts?") {
+      found = Some(req)
+    }
+  }
+  let req = match found { Some(r) => r; None => panic("upload request did not reach mesh") }
+  let bulk_conn = net.conn_of.get(req.sid)
+  lf_must(primary_conn.is_some() && bulk_conn.is_some() && bulk_conn != primary_conn,
+    "BULK_HEADER upload must switch from slow primary link to faster bulk link")
+  lf_must(!se_ascii_lower(req.head).contains(BULK_HEADER), "BULK_HEADER stripped before station wire")
+  net.answer(req, 200, "{\"file\":{\"path\":\"/up/clip.mp4\",\"size\":64}}")
+  net.settle()
+  lf_must(got.length() == 1 && got[0] is effect::Exit::Succeeded(_), "bulk upload request_k succeeded over mesh")
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.close_k(k) })
+  net.settle()
+}
+
+test "bulk upload: request_wrote_k reports monotonic wrote progress and records completion speed" {
+  let relay = "https://upload.example.test/"
+  let (net, ctrl, m, _link) = bulk_fixture([relay])
+  let body_len = mesh::speed_min_bytes
+  let wrote_seen : Array[Int] = []
+  let got : Array[effect::Exit[HttpReply]] = []
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctrl.request_wrote_k("POST", "/uploads/parts?id=u2&name=big.bin&size=" + body_len.to_string() + "&offset=0",
+      [("content-type", "application/octet-stream"), (BULK_HEADER, "1")], Bytes::new(body_len),
+      fn(n : Int) -> Unit { wrote_seen.push(n) },
+      fn(ex : effect::Exit[HttpReply]) -> Unit { got.push(ex); k(effect::Exit::Succeeded(())) })
+  })
+  net.settle()
+  let mut found : Option[LfReq] = None
+  for req in net.reqs {
+    if req.path.starts_with("/admin/api/uploads/parts?id=u2") {
+      found = Some(req)
+    }
+  }
+  let req = match found { Some(r) => r; None => panic("upload did not reach mesh") }
+  lf_must(wrote_seen.length() > 0 && wrote_seen[wrote_seen.length() - 1] == body_len,
+    "wrote callback reported upload bytes up to body_len")
+  for i in 1..<wrote_seen.length() {
+    lf_must(wrote_seen[i] >= wrote_seen[i - 1], "wrote progress must be monotonic")
+  }
+  net.rt.advance(500)
+  net.answer(req, 200, "{\"have\":" + body_len.to_string() + ",\"file\":{\"path\":\"/up/big.bin\",\"size\":" + body_len.to_string() + "}}")
+  net.settle()
+  lf_must(got.length() == 1 && got[0] is effect::Exit::Succeeded(_), "request_wrote_k succeeded")
+  lf_must(m.fast_bulk_links(LF_B, link_scope=LF_WS).length() == 1, "completion note_speed recorded throughput for bulk upload")
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { ctrl.close_k(k) })
+  net.settle()
+}

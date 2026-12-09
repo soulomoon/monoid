@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { returnTo } from "../web/src/login/return-to.ts";
+import { begunAt, returnTo, signInFrom } from "../web/src/login/return-to.ts";
 
 const query = (to: string) => new URLSearchParams({ return_to: to }).toString();
 
@@ -27,4 +27,22 @@ test("a return path keeps the app destination, query and fragment", () => {
   }
   assert.equal(returnTo(""), "/");
   assert.equal(returnTo(query("/a/../w/team")), "/w/team");
+});
+
+test("an invitation opened signed out comes back with its token after signing in", () => {
+  const at = { pathname: "/invite", search: "", hash: "#tok_1-AbC" };
+  const login = signInFrom(at);
+  assert.equal(login, "/login?return_to=%2Finvite%23tok_1-AbC");
+  assert.equal(returnTo(login.slice(login.indexOf("?"))), "/invite#tok_1-AbC");
+  // (a chat's link with a query and a fragment alike)
+  const chat = signInFrom({ pathname: "/o/ws1/st1/s-c1", search: "?message=7", hash: "#x" });
+  assert.equal(returnTo(chat.slice(chat.indexOf("?"))), "/o/ws1/st1/s-c1?message=7#x");
+});
+
+test("a sign-in that failed is tried again from where it began", () => {
+  assert.equal(begunAt(JSON.stringify({ verifier: "v", state: "s", returnTo: "/invite#tok1", redirectUri: "https://app.example/auth/callback" })), "/invite#tok1");
+  // (none kept, not a record, or one that would leave the origin or loop through the sign-in pages: the root)
+  for (const raw of [null, "", "{", "[]", JSON.stringify({ returnTo: 7 }), JSON.stringify({ returnTo: "//other.example/" }), JSON.stringify({ returnTo: "/login?return_to=/" })]) {
+    assert.equal(begunAt(raw), "/", String(raw));
+  }
 });

@@ -64,6 +64,7 @@ const methodOf = (request: Json): string => (request !== null && typeof request 
 
 export class PeerBus {
   private call: (PeerCall & { rtts?: () => Rtt[]; connected?: (key: string) => boolean }) | null = null;
+  private closed = false;
   private attached: Promise<void>;
   private markAttached!: () => void;
   private readonly waitMs: number;
@@ -90,9 +91,30 @@ export class PeerBus {
 
   /// The transport is there (mesh/mesh.ts): what waited for it is asked, what follows it starts.
   attach(call: PeerCall & { rtts?: () => Rtt[]; connected?: (key: string) => boolean }): void {
+    if (this.closed) return;
     this.call = call;
     this.markAttached();
     for (const f of this.onAttach.splice(0)) f();
+  }
+
+  /// That transport gone (its mesh's run ended: mesh/mesh.ts, which binds anew after a backoff): requests wait for the
+  /// next one again, and the station says it is off the mesh (`isAttached`, health.json's `frontAttached`) until then,
+  /// so the launcher mends one that stays so (native/launcher lifecycle.rs `watch_mesh`). Another's, attached since,
+  /// is left as it is.
+  detach(call: PeerCall): void {
+    if (this.call !== call) return;
+    this.call = null;
+    if (!this.closed) this.attached = new Promise((resolve) => (this.markAttached = resolve));
+  }
+
+  /// The station or rig is stopping for good (mesh/mesh.ts, rig/main.ts): no further transport will attach, so any
+  /// request parked waiting for one wakes and rejects at once instead of waiting MESH_WAIT_MS.
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.call = null;
+    this.onAttach.length = 0;
+    this.markAttached();
   }
 
   /// Whether the transport is there: off it, no other station can be asked.
@@ -112,6 +134,7 @@ export class PeerBus {
 
   /// `f` once the transport is there (at once if it is).
   whenAttached(f: () => void): void {
+    if (this.closed) return;
     if (this.call) f();
     else this.onAttach.push(f);
   }
@@ -119,9 +142,9 @@ export class PeerBus {
   /// A request to another station of the workspace. One named by a lost station's id goes to the station that took its
   /// place (a chat's link from before it was lost), this one's own answered here.
   async ask(station: string, request: Json): Promise<Json> {
-    if (!this.call) await Promise.race([this.attached, this.sleep(this.waitMs)]);
+    if (!this.call && !this.closed) await Promise.race([this.attached, this.sleep(this.waitMs)]);
     const call = this.call;
-    if (!call) throw new Error("station mesh is not ready");
+    if (!call) throw new Error(this.closed ? "station stopping" : "station mesh is not ready");
     const workspace = typeof request?.workspace === "string" ? request.workspace : null;
     const to = station === "" || this.now === null ? station : this.now(station, workspace);
     if (to !== station && to === this.self) return this.handle(workspace ?? "", this.self, request);
@@ -131,9 +154,9 @@ export class PeerBus {
   /// A request to the station `station` names itself, never to one that took its place (a retired station told by the one
   /// its chats went to, which is that station too: replica/retire.ts).
   async askItself(station: string, request: Json): Promise<Json> {
-    if (!this.call) await Promise.race([this.attached, this.sleep(this.waitMs)]);
+    if (!this.call && !this.closed) await Promise.race([this.attached, this.sleep(this.waitMs)]);
     const call = this.call;
-    if (!call) throw new Error("station mesh is not ready");
+    if (!call) throw new Error(this.closed ? "station stopping" : "station mesh is not ready");
     return call(station, typeof request?.workspace === "string" ? request.workspace : null, request);
   }
 

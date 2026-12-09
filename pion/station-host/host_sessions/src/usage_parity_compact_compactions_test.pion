@@ -1,0 +1,588 @@
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "readops_local"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Parity tests for:
+// - station/test/usage-compact-write.test.ts
+// - station/test/usage-compactions-index.test.ts
+// - station/test/usage-compactions-late.test.ts
+
+fn ucp_pts_str(r : Result[Array[(String, Int64)], sql_db::SqlError]) -> String {
+  let xs = match r { Ok(v) => v; Err(e) => panic(e.message) }
+  let mut out = ""
+  for i in 0..<xs.length() {
+    if i > 0 { out = out + "," }
+    out = out + xs[i].0 + "=" + xs[i].1.to_string()
+  }
+  out
+}
+
+fn ucp_strip_compact(db : sql_db::Db) -> Unit {
+  let _ = db.exec(
+    "DROP TRIGGER IF EXISTS usage_context_old_add; DROP TRIGGER IF EXISTS usage_context_meet;" +
+    " DROP TRIGGER IF EXISTS usage_context_drop; DROP TRIGGER IF EXISTS usage_context_change;" +
+    " DROP TABLE IF EXISTS usage_contexts;",
+  )
+}
+
+fn ucp_open(path : String) -> sql_db::Db {
+  let db = uc_open(path)
+  debug_assert(counter_schema(db, 1L).is_ok(), "counter_schema")
+  db
+}
+
+fn ucp_call(
+  id : String,
+  at : Double,
+  model : String,
+  context : Option[Double],
+  fast : Bool = false,
+  subagent : Bool = false,
+  output : Double = 1.0,
+  cache_write : Double = 0.0,
+  cache_write_long : Double = 0.0,
+) -> builders_usage::Call {
+  builders_usage::Call::{
+    id: id,
+    at: at,
+    model: Some(model),
+    subagent: subagent,
+    fast: fast,
+    input: 10.0,
+    cache_read: 0.0,
+    cache_write: cache_write,
+    cache_write_long: cache_write_long,
+    output: output,
+    calls: 1.0,
+    context: context,
+    window: None,
+    gen_ms: 0.0,
+  }
+}
+
+fn ucp_for(turn : Option[String] = None, person : String = "p", profile : String = "cc") -> builders_usage::For {
+  builders_usage::For::{
+    turn: match turn { Some(t) => base_codec::json_str(t); None => base_codec::json_null() },
+    person: base_codec::json_str(person),
+    thread: base_codec::json_null(),
+    profile: base_codec::json_str(profile),
+  }
+}
+
+fn ucp_record(
+  db : sql_db::Db,
+  session : String,
+  offset : Double,
+  model : String,
+  calls : Array[(builders_usage::Call, builders_usage::For)],
+  runtime : String = "claude",
+) -> Int {
+  let schema = builders_usage::Schema::new()
+  let w = builders_usage::Write::{
+    path: "/" + session,
+    file: builders_usage::File::{ session: Some(session), offset: offset, model: Some(model), speed: Some(",,,") },
+    runtime: runtime,
+    calls: calls,
+    min_new_at: None,
+    changed: builders_usage::DoubleCell::{ value: 1.0 / 0.0 },
+    cutoff: offset,
+    anchor: "",
+  }
+  match builders_usage::record_all(db, schema, [w]) {
+    Ok(xs) => if xs.length() > 0 { xs[0] } else { 0 }
+    Err(e) => panic("record_all: " + e)
+  }
+}
+
+fn ucp_retire_all(db : sql_db::Db) -> Unit {
+  let mut steps = 0
+  while true {
+    match builders_core::usage_retire_drop_step(db, batch=256) {
+      Ok(true) => break
+      Ok(false) => {
+        steps = steps + 1
+        debug_assert(steps < 50, "retire converges")
+      }
+      Err(_) => panic("retire drop step failed")
+    }
+  }
+}
+
+fn ucp_ctx_ats(db : sql_db::Db, session : String, limit : Int) -> String {
+  let xs = match station_store::last_contexts(db, session, limit) { Ok(v) => v; Err(e) => panic(e.message) }
+  let mut out = ""
+  for i in 0..<xs.length() {
+    if i > 0 { out = out + "," }
+    out = out + ad_num(xs[i], "at").to_string()
+  }
+  out
+}
+
+fn ucp_ctx_models(db : sql_db::Db, session : String, limit : Int) -> String {
+  let xs = match station_store::last_contexts(db, session, limit) { Ok(v) => v; Err(e) => panic(e.message) }
+  let mut out = ""
+  for i in 0..<xs.length() {
+    if i > 0 { out = out + "," }
+    out = out + field(xs[i], "model")
+  }
+  out
+}
+
+test "usage-compact-write: keeping main call recent context adds zero WAL pages and follows model changes with positional trigger adaptation" {
+  // 1. WAL size equality between 100 main calls and 100 subagent calls
+  let measure_wal = fn(subagent : Bool) -> Int64 {
+    let dir = uc_tmp_dir(if subagent { "compact-wal-sub" } else { "compact-wal-main" })
+    let path = dir + "/station.db"
+    let db = ucp_open(path)
+    uc_ins_session(db, "s", Some("A"))
+    debug_assert(station_store::install_compact_usage(db).is_ok(), "install_compact_usage")
+    ucp_retire_all(db)
+    let owner = ucp_for()
+    for n in 0..<5 {
+      let _ = ucp_record(db, "s", (n + 1).to_double(), "m", [(ucp_call("call-" + n.to_string(), (60000 + n).to_double(), "m", Some(10.0), subagent=subagent), owner)])
+    }
+    let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0")
+    for n in 5..<105 {
+      let _ = ucp_record(db, "s", (n + 1).to_double(), "m", [(ucp_call("call-" + n.to_string(), (60000 + n).to_double(), "m", Some(10.0), subagent=subagent), owner)])
+    }
+    let sz = match station_sys::read_file_strict(path + "-wal") { Ok(b) => b.length().to_int64(); Err(_) => panic("wal read failed") }
+    db.close()
+    uc_rm_rf(dir)
+    sz
+  }
+  let sub_wal = measure_wal(true)
+  let main_wal = measure_wal(false)
+  debug_assert(main_wal == sub_wal, "main WAL bytes (" + main_wal.to_string() + ") == subagent WAL bytes (" + sub_wal.to_string() + ")")
+
+  // 2. Positional usage_totals_add adaptation, model/fast changes, reopen, edit/delete invalidation
+  let dir2 = uc_tmp_dir("compact-owner")
+  let path2 = dir2 + "/station.db"
+  let db = ucp_open(path2)
+  ucp_strip_compact(db)
+  let _ = db.exec(
+    "DROP TRIGGER IF EXISTS usage_totals_add; DROP TRIGGER IF EXISTS usage_totals_drop; DROP TRIGGER IF EXISTS usage_totals_grow; DROP TABLE IF EXISTS usage_totals;" +
+    " CREATE TABLE usage_totals (session TEXT NOT NULL, runtime TEXT NOT NULL, model TEXT NOT NULL, fast INTEGER NOT NULL, calls INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cache_write_long INTEGER NOT NULL, output INTEGER NOT NULL, PRIMARY KEY (session, runtime, model, fast)) WITHOUT ROWID;" +
+    " CREATE TRIGGER usage_totals_add AFTER INSERT ON usage BEGIN" +
+    " INSERT INTO usage_totals VALUES (NEW.session, NEW.runtime, COALESCE(NEW.model, ''), NEW.fast, NEW.calls, NEW.input, NEW.cache_read, NEW.cache_write, NEW.cache_write_long, NEW.output)" +
+    " ON CONFLICT (session, runtime, model, fast) DO UPDATE SET calls = calls + excluded.calls, input = input + excluded.input, output = output + excluded.output; END;",
+  )
+  uc_ins_session(db, "s", Some("A"))
+  debug_assert(station_store::install_compact_usage(db).is_ok(), "install_compact_usage adapts positional trigger")
+  ucp_retire_all(db)
+  let own = ucp_for(turn=Some("turn"))
+  let _ = ucp_record(db, "s", 1.0, "a", [(ucp_call("one", 1.0, "a", Some(1.0)), own)])
+  let _ = ucp_record(db, "s", 2.0, "b", [(ucp_call("two", 2.0, "b", Some(2.0), fast=true), own)])
+  let _ = ucp_record(db, "s", 3.0, "c", [(ucp_call("sub", 3.0, "c", Some(3.0), subagent=true), own)])
+  debug_assert(ucp_ctx_models(db, "s", 5) == "a,b", "models a,b")
+  debug_assert(ucp_ctx_ats(db, "s", 5) == "1,2", "ats 1,2")
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM usage_totals WHERE session = 's' AND compact_context IS NOT NULL") == 1L, "exactly 1 totals row holds compact_context")
+  db.close()
+
+  let db2 = ucp_open(path2)
+  debug_assert(ucp_ctx_models(db2, "s", 5) == "a,b", "survives reopen")
+  let _ = db2.run("UPDATE usage SET context = 9 WHERE id = 'one'", [])
+  debug_assert(ucp_ctx_ats(db2, "s", 5) == "", "edited tail invalidated")
+  let _ = ucp_record(db2, "s", 4.0, "a", [(ucp_call("three", 4.0, "a", Some(4.0)), own)])
+  debug_assert(ucp_ctx_ats(db2, "s", 5) == "", "single new call cannot recover earlier tail")
+  let _ = db2.run("DELETE FROM usage WHERE id = 'three'", [])
+  debug_assert(ucp_ctx_ats(db2, "s", 5) == "", "deleted last call invalidated")
+  db2.close()
+  uc_rm_rf(dir2)
+}
+
+test "usage-compact-write: incremental old totals, edited context recovery, and saved context tie/late-call invariants" {
+  // 1. Incremental old total with positional aggregate_add trigger retains context across grow
+  let dir = uc_tmp_dir("compact-inc")
+  let path = dir + "/station.db"
+  let db = ucp_open(path)
+  uc_ins_session(db, "s", Some("A"))
+  let _ = ucp_record(db, "s", 1.0, "m", [(ucp_call("old", 1.0, "m", Some(1.0)), ucp_for())])
+  let _ = db.exec("DROP TRIGGER usage_totals_add; DROP TRIGGER usage_totals_drop; DROP TRIGGER usage_totals_grow; DROP TABLE usage_totals")
+  ucp_strip_compact(db)
+  db.close()
+
+  let db2 = ucp_open(path)
+  let prev_trig = uc_str(db2, "SELECT sql AS s FROM sqlite_master WHERE type='trigger' AND name='usage_totals_source_aggregate_add'")
+  let pos_trig = uc_replace_all(
+    prev_trig,
+    "INSERT INTO usage_totals (session, runtime, model, fast, calls, input, cache_read, cache_write, cache_write_long, output)",
+    "INSERT INTO usage_totals",
+  )
+  debug_assert(pos_trig != prev_trig, "converted to positional")
+  let _ = db2.exec("DROP TRIGGER usage_totals_source_aggregate_add; " + pos_trig)
+  ucp_strip_compact(db2)
+  debug_assert(station_store::install_compact_usage(db2).is_ok(), "install_compact_usage on incremental")
+  ucp_retire_all(db2)
+  let _ = ucp_record(db2, "s", 2.0, "m", [(ucp_call("new", 2.0, "m", Some(2.0)), ucp_for())])
+  debug_assert(ucp_ctx_ats(db2, "s", 5) == "2", "context at 2")
+  let _ = ucp_record(db2, "s", 2.0, "m", [(ucp_call("new", 2.0, "m", Some(2.0), output=5.0), ucp_for())])
+  debug_assert(ucp_ctx_ats(db2, "s", 5) == "2", "growing call keeps context through temporary zero total")
+  let _ = db2.run("DELETE FROM usage WHERE id = 'new'", [])
+  debug_assert(ucp_ctx_ats(db2, "s", 5) == "", "delete invalidates")
+  let _ = ucp_record(db2, "s", 3.0, "m", [(ucp_call("later", 3.0, "m", Some(3.0)), ucp_for())])
+  debug_assert(ucp_ctx_ats(db2, "s", 5) == "", "old tail not claimed complete")
+  db2.close()
+  uc_rm_rf(dir)
+
+  // 2. Edited context not replaced by delayed call; 5 later calls recover tail
+  let db3 = ucp_open(":memory:")
+  uc_ins_session(db3, "s", Some("A"))
+  debug_assert(station_store::install_compact_usage(db3).is_ok(), "compact")
+  ucp_retire_all(db3)
+  let _ = ucp_record(db3, "s", 100.0, "m", [(ucp_call("first", 100.0, "m", Some(100.0)), ucp_for())])
+  let _ = ucp_record(db3, "s", 200.0, "m", [(ucp_call("last", 200.0, "m", Some(200.0)), ucp_for())])
+  let _ = db3.run("UPDATE usage SET context = 90 WHERE id = 'first'", [])
+  let _ = ucp_record(db3, "s", 50.0, "m", [(ucp_call("late", 50.0, "m", Some(50.0)), ucp_for())])
+  debug_assert(ucp_ctx_ats(db3, "s", 5) == "", "delayed call not reported as newest")
+  for n in 0..<5 {
+    let t = (300 + n).to_double()
+    let _ = ucp_record(db3, "s", t, "m", [(ucp_call("later-" + n.to_string(), t, "m", Some(t)), ucp_for())])
+  }
+  debug_assert(ucp_ctx_ats(db3, "s", 5) == "300,301,302,303,304", "5 later calls re-establish tail")
+  db3.close()
+
+  // 3. Saved newer context + older late calls + tied call
+  let db4 = ucp_open(":memory:")
+  ucp_strip_compact(db4)
+  let now = 10000L
+  uc_ins_session(db4, "s", Some("A"))
+  let _ = db4.run("UPDATE sessions SET runtime_session_id = 'r' WHERE key = 's'", [])
+  let _ = db4.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s','r','cc',?1,'claude')", [sql_db::int64_to_json(now)])
+  let _ = ucp_record(db4, "s", 1.0, "m", [(ucp_call("saved", (now + 1000L).to_double(), "m", Some(150000.0), cache_write=5.0), ucp_for(turn=Some("saved")))])
+  let saved_json = "{\"modelCalls\":1,\"model\":\"m\",\"contextWindow\":null,\"contextTokens\":150000,\"cacheMs\":123,\"lastCallAt\":" + (now + 1000L).to_string() + "}"
+  let _ = db4.run("INSERT OR REPLACE INTO session_usage(session,usage) VALUES('s',?1)", [base_codec::json_str(saved_json)])
+  debug_assert(station_store::install_compact_usage(db4).is_ok(), "compact")
+  ucp_retire_all(db4)
+  let _ = ucp_record(db4, "s", 2.0, "m", [
+    (ucp_call("late-before", (now + 100L).to_double(), "m", Some(180000.0)), ucp_for(turn=Some("late"))),
+    (ucp_call("late-after", (now + 200L).to_double(), "m", Some(20000.0)), ucp_for(turn=Some("late"))),
+  ])
+  debug_assert(!uc_ok_bool(station_store::compact_recently_compacted(db4, "s")), "older compaction does not describe saved newer context")
+  debug_assert(ucp_ctx_ats(db4, "s", 5) == "", "older calls do not replace saved latest context")
+  match station_store::saved_compact_context(db4, "s") {
+    Ok(Some(sv)) => {
+      debug_assert(ad_num(sv, "contextTokens") == 150000L, "saved contextTokens preserved")
+      debug_assert(base_codec::json_get(sv, "cacheMs").is_none(), "cacheMs cleared on earlier late call")
+    }
+    _ => panic("expected saved compact context")
+  }
+  let _ = ucp_record(db4, "s", 3.0, "m", [
+    (ucp_call("new-before", (now + 3000L).to_double(), "m", Some(180000.0)), ucp_for(turn=Some("new"))),
+    (ucp_call("new-after", (now + 4000L).to_double(), "m", Some(20000.0)), ucp_for(turn=Some("new"))),
+  ])
+  debug_assert(uc_ok_bool(station_store::compact_recently_compacted(db4, "s")), "compaction after saved context recognized")
+  db4.close()
+
+  // 4. Tied call with saved context
+  let db5 = ucp_open(":memory:")
+  ucp_strip_compact(db5)
+  uc_ins_session(db5, "s", Some("A"))
+  let _ = db5.run("UPDATE sessions SET runtime_session_id = 'r' WHERE key = 's'", [])
+  let _ = db5.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s','r','cc',?1,'claude')", [sql_db::int64_to_json(now)])
+  let _ = ucp_record(db5, "s", 1.0, "m", [(ucp_call("saved", (now + 1000L).to_double(), "m", Some((now + 1000L).to_double())), ucp_for(turn=Some("turn")))])
+  let saved_json2 = "{\"modelCalls\":1,\"model\":\"m\",\"contextWindow\":null,\"contextTokens\":11000,\"lastCallAt\":" + (now + 1000L).to_string() + "}"
+  let _ = db5.run("INSERT OR REPLACE INTO session_usage(session,usage) VALUES('s',?1)", [base_codec::json_str(saved_json2)])
+  debug_assert(station_store::install_compact_usage(db5).is_ok(), "compact")
+  ucp_retire_all(db5)
+  let _ = ucp_record(db5, "s", 2.0, "m", [(ucp_call("tied", (now + 1000L).to_double(), "m", Some((now + 1000L).to_double())), ucp_for(turn=Some("turn")))])
+  debug_assert(match station_store::saved_compact_context(db5, "s") { Ok(None) => true; _ => false }, "tied call clears saved context")
+  debug_assert(ucp_ctx_ats(db5, "s", 5) == "", "tied call clears last_contexts")
+  for n in 0..<5 {
+    let t = (now + 3000L + n.to_int64()).to_double()
+    let _ = ucp_record(db5, "s", (3 + n).to_double(), "m", [(ucp_call("later-" + n.to_string(), t, "m", Some(t)), ucp_for(turn=Some("turn")))])
+  }
+  debug_assert(ucp_ctx_ats(db5, "s", 5) == "13000,13001,13002,13003,13004", "5 later calls recover after tie")
+  db5.close()
+}
+
+fn uci_events_str(db : sql_db::Db, sql : String) -> String {
+  let rows = match db.all(sql, []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut out = ""
+  for i in 0..<rows.length() {
+    if i > 0 { out = out + ";" }
+    out = out + text_column(rows[i], "id") + ":" +
+    (match sql_db::row_val(rows[i], "at") { Num(v, _) => v.to_int64().to_string(); _ => "" }) + ":" +
+    text_column(rows[i], "model") + ":" +
+    (match sql_db::row_val(rows[i], "point") { Num(v, _) => v.to_int64().to_string(); _ => "" })
+  }
+  out
+}
+
+test "usage-compactions-index: old calls fill in bounded batches, converge with late writes/updates/deletes, seek only session main calls, and repair legacy trigger" {
+  let old_db = fn() -> sql_db::Db {
+    let d = match sql_db::Db::create(":memory:") { Ok(x) => x; Err(e) => panic(e.message) }
+    let _ = d.exec(
+      "CREATE TABLE usage (id TEXT PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL, profile TEXT, model TEXT, context INTEGER, subagent INTEGER NOT NULL);" +
+      " CREATE TABLE usage_compactions (at INTEGER NOT NULL, model TEXT NOT NULL, point INTEGER NOT NULL);",
+    )
+    d
+  }
+  let add = fn(d : sql_db::Db, id : String, at : Int, ctx : Option[Int], sess : String, sub : Int) -> Unit {
+    let cv = match ctx { Some(v) => base_codec::json_int(v); None => base_codec::json_null() }
+    let _ = d.run(
+      "INSERT INTO usage (id, session, at, profile, model, context, subagent) VALUES (?1, ?2, ?3, 'cc', 'm', ?4, ?5)",
+      [base_codec::json_str(id), base_codec::json_str(sess), base_codec::json_int(at), cv, base_codec::json_int(sub)],
+    )
+  }
+  let actual_sql = "SELECT id, at, model, point FROM usage_compaction_events ORDER BY id"
+  let expected_sql = "SELECT id, at, model, before AS point FROM (SELECT id, at, model, context, profile, LAG(context) OVER w AS before, LAG(profile) OVER w AS was, LAG(model) OVER w AS previous_model FROM usage WHERE subagent = 0 WINDOW w AS (PARTITION BY session ORDER BY at, id)) WHERE model IS NOT NULL AND before >= 50000 AND context * 2 < before AND profile IS was AND model IS previous_model ORDER BY id"
+
+  // 1. Bounded backfill with negative rowid + concurrent late writes, updates, deletes
+  let db = old_db()
+  let _ = db.exec("INSERT INTO usage (rowid, id, session, at, profile, model, context, subagent) VALUES (-2, 'negative', 'z', 1, 'cc', 'm', 120000, 0)")
+  add(db, "a", 1000, Some(120000), "a", 0)
+  add(db, "c", 3000, Some(20000), "a", 0)
+  for n in 0..<12 { add(db, "sub" + n.to_string(), n * 100, None, "a", 1) }
+  debug_assert(station_store::install_usage_compactions(db).is_ok(), "install")
+  debug_assert(!uc_ok_bool(station_store::usage_compactions_ready(db)), "not ready before backfill")
+  let (d1, p1) = match station_store::backfill_usage_compactions(db, limit=2) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(!d1 && p1 == 2, "batch 2")
+  add(db, "b", 2000, Some(80000), "a", 0)
+  let _ = db.run("DELETE FROM usage WHERE id = 'a'", [])
+  add(db, "a", 1000, Some(120000), "a", 0)
+  let mut batches = 0
+  while true {
+    debug_assert(batches < 20, "cursor moves toward old end")
+    let (done, pn) = match station_store::backfill_usage_compactions(db, limit=2) { Ok(v) => v; Err(e) => panic(e.message) }
+    debug_assert(pn <= 2, "bounded <= 2")
+    batches = batches + 1
+    if done { break }
+  }
+  debug_assert(uc_ok_bool(station_store::usage_compactions_ready(db)), "ready")
+  debug_assert(uci_events_str(db, actual_sql) == uci_events_str(db, expected_sql), "initial match")
+  let _ = db.run("DELETE FROM usage WHERE id = 'b'", [])
+  debug_assert(uci_events_str(db, actual_sql) == uci_events_str(db, expected_sql), "after delete b")
+  add(db, "d", 4000, Some(90000), "a", 0)
+  add(db, "e", 4000, Some(10000), "a", 0)
+  debug_assert(uci_events_str(db, actual_sql) == uci_events_str(db, expected_sql), "same-at tie")
+  let _ = db.run("UPDATE usage SET at = 500, context = 140000 WHERE id = 'c'", [])
+  debug_assert(uci_events_str(db, actual_sql) == uci_events_str(db, expected_sql), "updated at/context")
+  let _ = db.run("UPDATE usage SET session = 'z', subagent = 1 WHERE id = 'd'", [])
+  debug_assert(uci_events_str(db, actual_sql) == uci_events_str(db, expected_sql), "changed to subagent")
+  add(db, "f", 5000, Some(130000), "a", 0)
+  add(db, "g", 6000, Some(10000), "a", 0)
+  let _ = db.run("UPDATE usage SET profile = 'other' WHERE id = 'f'", [])
+  debug_assert(uci_events_str(db, actual_sql) == uci_events_str(db, expected_sql), "different profile")
+  let _ = db.run("UPDATE usage SET profile = 'cc', model = NULL WHERE id = 'f'", [])
+  debug_assert(uci_events_str(db, actual_sql) == uci_events_str(db, expected_sql), "null model")
+  let _ = db.run("UPDATE usage SET model = 'm', context = NULL WHERE id = 'f'", [])
+  debug_assert(uci_events_str(db, actual_sql) == uci_events_str(db, expected_sql), "null context")
+  db.close()
+
+  // 2. New main calls kept without rebuilding incomplete old index
+  let db2 = old_db()
+  add(db2, "old-a", 1, Some(120000), "a", 0)
+  add(db2, "old-b", 2, Some(20000), "a", 0)
+  debug_assert(station_store::install_usage_compactions(db2).is_ok(), "install2")
+  add(db2, "new-a", 3, Some(120000), "a", 0)
+  add(db2, "new-b", 4, Some(20000), "a", 0)
+  debug_assert(!uc_ok_bool(station_store::usage_compactions_ready(db2)), "still incomplete")
+  debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM usage_main_calls") == 2L, "only 2 new main calls")
+  debug_assert(uci_events_str(db2, actual_sql) == "new-b:4:m:120000", "new-b compaction recorded")
+  db2.close()
+
+  // 3. Neighbor seek uses PRIMARY KEY (session=? AND (at,id)>(?,?)) with no TEMP B-TREE
+  let db3 = old_db()
+  debug_assert(station_store::install_usage_compactions(db3).is_ok(), "install3")
+  add(db3, "first", 1, Some(120000), "a", 0)
+  add(db3, "next", 3, Some(20000), "a", 0)
+  let _ = db3.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 0..<2000 {
+      let _ = t.run("INSERT INTO usage(id,session,at,profile,model,context,subagent) VALUES(?1,'a',2,'cc','m',NULL,1)", [base_codec::json_str("sub" + n.to_string())])?
+      let _ = t.run("INSERT INTO usage(id,session,at,profile,model,context,subagent) VALUES(?1,'other',?2,'cc','m',1,0)", [base_codec::json_str("other" + n.to_string()), base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  let plan = uc_plan(
+    db3,
+    station_store::USAGE_MAIN_CALLS_NEXT_SQL,
+    [base_codec::json_str("a"), base_codec::json_int(1), base_codec::json_str("first")],
+  )
+  debug_assert(plan.contains("SEARCH usage_main_calls USING PRIMARY KEY (session=? AND (at,id)>(?,?))"), "PK seek: " + plan)
+  debug_assert(!plan.contains("TEMP B-TREE"), "no TEMP B-TREE: " + plan)
+  db3.close()
+
+  // 4. Reopening repairs older compaction trigger without rebuilding index
+  let db4 = old_db()
+  debug_assert(station_store::install_usage_compactions(db4).is_ok(), "install4")
+  add(db4, "a", 1, Some(120000), "a", 0)
+  let _ = db4.exec("DROP TRIGGER usage_compactions_add; CREATE TRIGGER usage_compactions_add AFTER INSERT ON usage BEGIN SELECT 1; END;")
+  debug_assert(station_store::install_usage_compactions(db4).is_ok(), "repair trigger")
+  add(db4, "b", 2, Some(20000), "a", 0)
+  debug_assert(uci_events_str(db4, actual_sql) == uci_events_str(db4, expected_sql), "repaired trigger works")
+  debug_assert(uc_ok_bool(station_store::usage_compactions_ready(db4)), "stays ready")
+  db4.close()
+}
+
+test "usage-compactions-late: late calls and removals revise compaction, same-time calls agree in either order, and last_contexts skips subagents via PK" {
+  // 1. Late call and removal revise compaction
+  let db = ucp_open(":memory:")
+  ucp_strip_compact(db)
+  debug_assert(station_store::install_usage_compactions(db).is_ok(), "install compactions")
+  uc_ins_session(db, "a", None)
+  let _ = ucp_record(db, "a", 1000.0, "m", [(ucp_call("a", 1000.0, "m", Some(120000.0)), ucp_for())])
+  let _ = ucp_record(db, "a", 3000.0, "m", [(ucp_call("c", 3000.0, "m", Some(20000.0)), ucp_for())])
+  debug_assert(ucp_pts_str(station_store::compaction_points(db, 0L)) == "m=120000", "initial 120000")
+  let _ = ucp_record(db, "a", 2000.0, "m", [(ucp_call("b", 2000.0, "m", Some(80000.0)), ucp_for())])
+  debug_assert(ucp_pts_str(station_store::compaction_points(db, 0L)) == "m=80000", "late b revises to 80000")
+  let _ = db.run("DELETE FROM usage WHERE id = 'b'", [])
+  debug_assert(ucp_pts_str(station_store::compaction_points(db, 0L)) == "m=120000", "delete b restores 120000")
+  let _ = db.run("DELETE FROM usage WHERE id = 'c'", [])
+  debug_assert(ucp_pts_str(station_store::compaction_points(db, 0L)) == "", "delete c clears")
+  db.close()
+
+  // 2. Same-time calls produce identical compaction in either arrival order
+  for order in [["a", "b"], ["b", "a"]] {
+    let db2 = ucp_open(":memory:")
+    ucp_strip_compact(db2)
+    debug_assert(station_store::install_usage_compactions(db2).is_ok(), "install compactions2")
+    uc_ins_session(db2, "a", None)
+    for i in 0..<order.length() {
+      let id = order[i]
+      let ctx = if id == "a" { 120000.0 } else { 20000.0 }
+      let _ = ucp_record(db2, "a", 1000.0, "m", [(ucp_call(id, 1000.0, "m", Some(ctx)), ucp_for())])
+    }
+    debug_assert(ucp_pts_str(station_store::compaction_points(db2, 0L)) == "m=120000", "order-independent compaction")
+    db2.close()
+  }
+
+  // 3. last_contexts skips 2000 subagents via usage_main_calls PK with no TEMP B-TREE
+  let db3 = ucp_open(":memory:")
+  ucp_strip_compact(db3)
+  debug_assert(station_store::install_usage_compactions(db3).is_ok(), "install compactions3")
+  uc_ins_session(db3, "a", None)
+  let _ = ucp_record(db3, "a", 1000.0, "m", [(ucp_call("a", 1000.0, "m", Some(120000.0)), ucp_for())])
+  let _ = ucp_record(db3, "a", 2000.0, "m", [(ucp_call("b", 2000.0, "m", Some(20000.0)), ucp_for())])
+  let subs : Array[(builders_usage::Call, builders_usage::For)] = []
+  for n in 0..<2000 {
+    subs.push((ucp_call("sub" + n.to_string(), (3000 + n).to_double(), "m", None, subagent=true, output=0.0), ucp_for()))
+  }
+  let _ = ucp_record(db3, "a", 10000.0, "m", subs)
+  let ctxs = match station_store::last_contexts(db3, "a", 2) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(ctxs.length() == 2 && ad_num(ctxs[0], "context") == 120000L && ad_num(ctxs[1], "context") == 20000L, "skips 2000 subagents")
+  let plan = uc_plan(db3, station_store::LAST_CONTEXTS_SQL, [base_codec::json_str("a"), base_codec::json_int(2)])
+  debug_assert(plan.contains("SEARCH m USING PRIMARY KEY (session=?)"), "LAST_CONTEXTS PK seek: " + plan)
+  debug_assert(!plan.contains("TEMP B-TREE"), "no TEMP B-TREE: " + plan)
+  db3.close()
+}
+
+test "transcript cache price and fast multiplier for explicit, free, default, long and AGY modes" {
+  for fast in [false, true] {
+    for mode in ["short", "long", "agy"] {
+      for short in [Some(3.0), Some(0.0), None] {
+        let db = ucp_open(":memory:")
+        uc_ins_session(db, "s", Some("A"))
+        let runtime = if mode == "agy" { "agy" } else { "claude" }
+        let _ = db.run("UPDATE sessions SET runtime_session_id='r',runtime=?1 WHERE key='s'", [base_codec::json_str(runtime)])
+        let cw = if mode == "short" { 100000.0 } else { 0.0 }
+        let cwl = if mode == "long" { 100000.0 } else { 0.0 }
+        let c = ucp_call("last", 1000.0, "m", Some(100000.0), fast=fast, output=0.0, cache_write=cw, cache_write_long=cwl)
+        let input = if mode == "agy" { 100000.0 } else { 0.0 }
+        let _ = ucp_record(db, "s", 1.0, "m", [(builders_usage::Call::{..c,input:input}, ucp_for())], runtime=runtime)
+        let price_of = fn(_m : String) -> Option[readops_local::Price] {
+          Some(readops_local::Price::{ input:4.0, output:20.0, cache_read:0.4, cache_write:short })
+        }
+        debug_assert(save_count_with_price(db,"s",price_of).is_ok(), "save usage")
+        let raw = uc_str(db,"SELECT usage AS s FROM session_usage WHERE session='s'")
+        let u = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => panic(raw) }
+        let price = if mode == "agy" { 4.0 } else if mode == "long" { 8.0 } else { short.unwrap_or(5.0) }
+        let expected = price * 100000.0 / 1000000.0 * (if fast { 2.0 } else { 1.0 })
+        debug_assert(json_num_opt(u,"cost") == Some(expected), "total cost " + raw)
+        debug_assert(json_num_opt(u,"rereadCost") == Some(expected), "reread cost " + raw)
+        debug_assert(json_num_opt(u,"cacheMs") == Some(if mode == "short" { 300000.0 } else { 3600000.0 }), "TTL " + raw)
+        db.close()
+      }
+    }
+  }
+}
+
+test "transcript cache TTL ends on a model, profile or runtime switch even at the same millisecond" {
+  for kind in ["model", "profile", "runtime"] {
+    let db = ucp_open(":memory:")
+    uc_ins_session(db,"s",Some("A"))
+    let _ = db.run("UPDATE sessions SET runtime_session_id='r' WHERE key='s'", [])
+    let old = ucp_call("a",1000.0,"m",Some(100000.0),cache_write_long=100000.0)
+    let model = if kind == "model" { "other" } else { "m" }
+    let profile = if kind == "profile" { "other" } else { "cc" }
+    let runtime = if kind == "runtime" { "codex" } else { "claude" }
+    let changed = ucp_call("b",1000.0,model,Some(100000.0))
+    let _ = ucp_record(db,"s",1.0,"m",[(old,ucp_for())])
+    let _ = ucp_record(db,"s",2.0,model,[(changed,ucp_for(profile=profile))],runtime=runtime)
+    let no_price = fn(_m : String) -> Option[readops_local::Price] { None }
+    let changed_context = match usage_context(db,"s",no_price) { Ok(v) => v; Err(e) => panic(e.message) }
+    debug_assert(changed_context.at == Some(1000.0) && changed_context.cache_ms.is_none(), kind)
+    let _ = ucp_record(db,"s",3.0,"m",[(ucp_call("c",1000.0,"m",Some(100000.0)),ucp_for())])
+    let back = match usage_context(db,"s",no_price) { Ok(v) => v; Err(e) => panic(e.message) }
+    debug_assert(back.at == Some(1000.0) && back.cache_ms.is_none(), "back after " + kind)
+    db.close()
+  }
+}
+
+test "cold delivery restores old AGY identity and rechecks the latest committed call under the write lock" {
+  let dir = uc_tmp_dir("cold-atomic")
+  let path = dir + "/station.db"
+  let db = ucp_open(path)
+  uc_ins_session(db,"s",Some("A"))
+  let _ = db.run("UPDATE sessions SET runtime='agy',runtime_session_id='old' WHERE key='s'",[])
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(5,'chat','CHAT','100.000001',0,'s')",[])
+  let counter = ucp_open(path)
+  let _ = ucp_record(counter,"s",1.0,"m",[(ucp_call("agy:old",1000.0,"m",Some(100000.0)),ucp_for())],runtime="agy")
+  let _ = counter.run("UPDATE usage_totals SET compact_context=json_remove(compact_context,'$.calls[0].runtime') WHERE session='s'",[])
+  let price = fn(_m : String) -> Option[readops_local::Price] { Some(readops_local::Price::{input:4.0,output:0.0,cache_read:0.0,cache_write:None}) }
+  let before = match usage_context(db,"s",price) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(before.cache_ms == Some(3600000.0) && before.reread_cost == Some(0.4), "old AGY call proves its runtime")
+  let now = 4000000L
+  let settings = base_codec::json_obj([("afreshWhenCold",base_codec::json_bool(true)),("agyColdAfterHour",base_codec::json_bool(true))])
+  debug_assert(expired_above(before,"agy",1.0,now.to_double(),true) == Some(0.0), "preflight is cold")
+  debug_assert(expired_above(before,"agy",1.0,now.to_double(),false) is None, "an Antigravity CLI hour does not count where the station is not set to")
+  let _ = ucp_record(counter,"s",2.0,"m",[(ucp_call("agy:hot",now.to_double(),"m",Some(100000.0)),ucp_for())],runtime="agy")
+  let rechecked = db.tx(fn(t : sql_db::Db) -> Result[Bool,sql_db::SqlError] {
+    recheck_cold_context_in_tx(t,"s","old",now,settings,None,"cache expired")
+  })
+  debug_assert(rechecked is Ok(false), "the other connection's hot call prevents clearing")
+  debug_assert(uc_str(db,"SELECT runtime_session_id AS s FROM sessions WHERE key='s'") == "old", "old id retained")
+  debug_assert(uc_i64(db,"SELECT COUNT(*) AS n FROM entries WHERE json_extract(notice,'$.key')='station.notice.afreshCold'") == 0L, "no notice")
+
+  let before_explicit = match usage_context(db,"s",price) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(expired_above(before_explicit,"agy",1.0,8000000.0,true) == Some(0.0), "the implicit cache is now cold and has no minimum")
+  // A priced, expired short write arrives after preflight. The same station minimum now applies.
+  let _ = ucp_record(counter,"s",3.0,"m",[(ucp_call("agy:explicit",7000000.0,"m",Some(100000.0),cache_write=100000.0),ucp_for())],runtime="agy")
+  let no_price = db.tx(fn(t : sql_db::Db) -> Result[Bool,sql_db::SqlError] {
+    recheck_cold_context_in_tx(t,"s","old",8000000L,settings,None,"cache expired")
+  })
+  debug_assert(no_price is Ok(false), "an explicit write needs the prepared catalog")
+  let models = match base_codec::json_parse("{\"m\":{\"cost\":{\"input\":4,\"output\":0,\"cacheWrite\":20}}}") { Ok(v) => v; Err(_) => panic("fixture catalog") }
+  let cleared = db.tx(fn(t : sql_db::Db) -> Result[Bool,sql_db::SqlError] {
+    recheck_cold_context_in_tx(t,"s","old",8000000L,settings,Some(Some(models)),"cache expired")
+  })
+  debug_assert(cleared is Ok(true), "the prepared price makes the explicit cold write meet the minimum")
+  debug_assert(uc_i64(db,"SELECT COUNT(*) AS n FROM entries WHERE json_extract(notice,'$.key')='station.notice.afreshCold'") == 1L, "single notice")
+  db.close()
+  counter.close()
+  uc_rm_rf(dir)
+}
+
+test "legacy usage summary shows the same cache context as cold delivery when the main index is ready" {
+  let db = ucp_open(":memory:")
+  ucp_strip_compact(db)
+  uc_ins_session(db,"s",Some("A"))
+  let _ = db.run("UPDATE sessions SET runtime='agy',runtime_session_id='r' WHERE key='s'",[])
+  debug_assert(station_store::install_usage_compactions(db).is_ok(), "legacy index")
+  let _ = ucp_record(db,"s",1.0,"m",[(ucp_call("agy:old",1000.0,"m",Some(100000.0)),ucp_for())],runtime="agy")
+  let _ = station_store::backfill_usage_compactions(db,limit=100)
+  let price = fn(_m : String) -> Option[readops_local::Price] { Some(readops_local::Price::{input:4.0,output:0.0,cache_read:0.0,cache_write:None}) }
+  debug_assert(save_count_with_price(db,"s",price).is_ok(), "save legacy context")
+  let raw = uc_str(db,"SELECT usage AS s FROM session_usage WHERE session='s'")
+  let ctx = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => panic(raw) }
+  debug_assert(json_num_opt(ctx,"cacheMs") == Some(3600000.0) && json_num_opt(ctx,"rereadCost") == Some(0.4), raw)
+  let _ = db.exec("UPDATE usage_compaction_backfill SET done=0")
+  debug_assert(save_count_with_price(db,"s",price).is_ok(), "refresh totals while index is incomplete")
+  let kept = uc_str(db,"SELECT usage AS s FROM session_usage WHERE session='s'")
+  let kept_ctx = match base_codec::json_parse(kept) { Ok(v) => v; Err(_) => panic(kept) }
+  debug_assert(json_num_opt(kept_ctx,"cacheMs") == Some(3600000.0), "keep the last reliable legacy context")
+  db.close()
+}

@@ -69,12 +69,9 @@ pub struct HttpReply {
   pub body : Bytes
 }
 
+/// `b`'s bytes as they are (no UTF-8 check or replacement), copied at once.
 fn bytes_to_str(b : Bytes) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<b.length() {
-    sb.write_byte(b[i])
-  }
-  sb.to_string()
+  b.to_string()
 }
 
 /// Pluggable station request & SSE stream transport. Production uses `StationTransport::from_link`
@@ -106,7 +103,7 @@ pub struct StationEventStream {
 }
 
 /// Build a `StationEventStream` on top of a live `mesh::Link`, forwarding response headers on `2xx`.
-pub fn StationEventStream::from_link(link : mesh::Link) -> StationEventStream {
+pub fn StationEventStream::from_link(link : mesh::Link, trace : Option[(String) -> String] = None) -> StationEventStream {
   StationEventStream::{
     open_live_k: None,
     open_k: fn(
@@ -124,7 +121,23 @@ pub fn StationEventStream::from_link(link : mesh::Link) -> StationEventStream {
             effect::Exit::Interrupted => k(effect::Exit::Interrupted)
             effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
             effect::Exit::Succeeded(reply) => {
-              let status = if station_too_old(reply.headers, path) { 426 } else { reply.status }
+              if station_too_old(reply.headers, path) {
+                reply.cancel()
+                k(effect::Exit::Failed(effect::EffectError::Custom("events stream status 426: station_too_old")))
+                return
+              }
+              let status = reply.status
+              if status == 426 {
+                reply.rest_k(fn(bex : effect::Exit[Bytes]) -> Unit {
+                  reply.cancel()
+                  let body = match bex {
+                    effect::Exit::Succeeded(bs) => bs
+                    _ => "".to_bytes()
+                  }
+                  k(effect::Exit::Failed(stream_426_error(body)))
+                })
+                return
+              }
               if status < 200 || status >= 300 {
                 reply.cancel()
                 k(effect::Exit::Failed(effect::EffectError::Custom("events stream status " + status.to_string())))
@@ -136,6 +149,7 @@ pub fn StationEventStream::from_link(link : mesh::Link) -> StationEventStream {
           }
         },
         headers=headers,
+        headers_at_send=station_headers_at_send(headers, trace),
       )
     },
   }
@@ -192,7 +206,12 @@ pub fn admin_api_path(path : String) -> String {
 
 /// Build a `StationTransport` directly on top of a live `mesh::Link`: every route goes to the member
 /// door under `/admin/api` (`admin_api_path`).
-pub fn StationTransport::from_link(link : mesh::Link) -> StationTransport {
+pub fn StationTransport::from_link(
+  link : mesh::Link,
+  trace : Option[(String) -> String] = None,
+  may : () -> Bool = fn() -> Bool { true },
+  wrote : Option[(Int) -> Unit] = None,
+) -> StationTransport {
   StationTransport::{
     request_k: fn(
       method_name : String,
@@ -201,6 +220,12 @@ pub fn StationTransport::from_link(link : mesh::Link) -> StationTransport {
       body : Bytes,
       k : (effect::Exit[HttpReply]) -> Unit,
     ) -> Unit {
+      let adb = if path == "/adb" && method_name == "POST" {
+        match base_codec::json_parse(bytes_to_str(body)) {
+          base_codec::JsonParseResult::Ok(j) => base_codec::json_get(j, "adb")
+          _ => None
+        }
+      } else { None }
       link.request_k(
         method_name,
         admin_api_path(path),
@@ -230,7 +255,11 @@ pub fn StationTransport::from_link(link : mesh::Link) -> StationTransport {
           }
         },
         headers=headers,
-        body=body,
+        headers_at_send=station_headers_at_send(headers, trace),
+        may_send=may,
+        wrote=wrote,
+        body=if adb.is_some() { Bytes::new(0) } else { body },
+        more=match adb { Some(ask) => [("adb", ask)]; None => [] },
       )
     },
     stream_k: fn(
@@ -248,7 +277,23 @@ pub fn StationTransport::from_link(link : mesh::Link) -> StationTransport {
             effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
             effect::Exit::Succeeded(reply) => {
               // (a station too old refused as one refusing this core is: `requests.ts` `stream`'s `stationTooOld`)
-              let status = if station_too_old(reply.headers, path) { 426 } else { reply.status }
+              if station_too_old(reply.headers, path) {
+                reply.cancel()
+                k(effect::Exit::Failed(effect::EffectError::Custom("events stream status 426: station_too_old")))
+                return
+              }
+              let status = reply.status
+              if status == 426 {
+                reply.rest_k(fn(bex : effect::Exit[Bytes]) -> Unit {
+                  reply.cancel()
+                  let body = match bex {
+                    effect::Exit::Succeeded(bs) => bs
+                    _ => "".to_bytes()
+                  }
+                  k(effect::Exit::Failed(stream_426_error(body)))
+                })
+                return
+              }
               if status < 200 || status >= 300 {
                 reply.cancel()
                 k(effect::Exit::Failed(effect::EffectError::Custom("events stream status " + status.to_string())))
@@ -259,6 +304,7 @@ pub fn StationTransport::from_link(link : mesh::Link) -> StationTransport {
           }
         },
         headers=headers,
+        headers_at_send=station_headers_at_send(headers, trace),
       )
     },
   }
@@ -269,23 +315,24 @@ pub fn sql_entry_put() -> String {
   "INSERT OR REPLACE INTO entry (station, thread, n, json) VALUES (?, ?, ?, ?)"
 }
 
-/// A chat's record put with the columns SQLite makes of its JSON (`project`, `hidden`, `led`, …: `store::chat_columns`,
-/// as `client/core-ts/src/db/collection.ts` `PUT_CHAT` puts them), so its `chat_tag` rows and the `projects` topic see
-/// them at once; `made` left NULL, so the TypeScript core still derives `state` and `watched` at its next open. The
-/// parameters are those of the plain insert, the JSON last.
-pub fn sql_chat_upsert() -> String {
-  let cols = store::chat_columns("r.json")
+/// PUT_CHAT in collection.ts. An older records database only supplies rows missing here.
+pub fn sql_chat_upsert(only_new : Bool = false) -> String {
   let names : Array[String] = []
   let exprs : Array[String] = []
-  for i in 0..<cols.length() {
-    names.push(cols[i].0)
-    exprs.push(cols[i].1)
+  let updates : Array[String] = []
+  for col in ["ord","thread","session","client_key","last_active","pinned_at","unread","mine","running","tone","asks","desk","json","state","watched"] {
+    updates.push(col + " = excluded." + col)
   }
-  "INSERT OR REPLACE INTO chat (station, id, archived, ord, thread, session, client_key, last_active, pinned_at, unread, mine, running, tone, asks, desk, json, " +
-  names.join(", ") +
-  ") SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, r.json, " +
-  exprs.join(", ") +
-  " FROM (SELECT ? AS json) AS r WHERE true"
+  for col in store::chat_columns("r.json") {
+    names.push(col.0)
+    exprs.push(col.1)
+    updates.push(col.0 + " = excluded." + col.0)
+  }
+  updates.push("made = CASE WHEN chat.made = 4 THEN -4 ELSE 4 END")
+  let conflict = if only_new { "DO NOTHING" } else { "DO UPDATE SET " + updates.join(", ") }
+  "INSERT INTO chat (station, id, archived, ord, thread, session, client_key, last_active, pinned_at, unread, mine, running, tone, asks, desk, json, state, watched, made, " +
+  names.join(", ") + ") SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, r.json, r.state, r.watched, 4, " +
+  exprs.join(", ") + " FROM (SELECT ? AS json, ? AS state, ? AS watched) AS r WHERE NOT EXISTS (SELECT 1 FROM moved WHERE station = ?1 AND session = ?6) ON CONFLICT (station, archived, id) " + conflict
 }
 
 pub fn sql_thread_upsert() -> String {
@@ -539,217 +586,6 @@ fn take_utf8_chars(s : String, max_chars : Int) -> String {
   s.slice(0, i)
 }
 
-fn message_of_entry(e : base_codec::Json) -> base_codec::Json {
-  let fields : Array[(String, base_codec::Json)] = [
-    ("agentIdentity", match base_codec::json_get(e, "agentIdentity") { Some(v) => v; None => base_codec::json_null() }),
-    ("seq", match base_codec::json_get(e, "n") { Some(v) => v; None => base_codec::json_null() }),
-    ("thread", match base_codec::json_get(e, "thread") { Some(v) => v; None => base_codec::json_null() }),
-    ("ts", match base_codec::json_get(e, "ts") { Some(v) => v; None => base_codec::json_null() }),
-    ("authorKind", match base_codec::json_get(e, "authorKind") { Some(v) => v; None => base_codec::json_null() }),
-    ("author", match base_codec::json_get(e, "author") { Some(v) => v; None => base_codec::json_null() }),
-    ("authorName", match base_codec::json_get(e, "authorName") { Some(v) => v; None => base_codec::json_null() }),
-    ("text", match base_codec::json_get(e, "text") { Some(v) => v; None => base_codec::json_null() }),
-    ("attachments", match base_codec::json_get(e, "attachments") { Some(v) => v; None => base_codec::json_arr([]) }),
-    ("quotes", match base_codec::json_get(e, "quotes") { Some(v) => v; None => base_codec::json_arr([]) }),
-    ("declared", match base_codec::json_get(e, "declared") { Some(v) => v; None => base_codec::json_null() }),
-    ("createdAt", match base_codec::json_get(e, "at") { Some(v) => v; None => base_codec::json_null() }),
-    ("editedAt", base_codec::json_null()),
-  ]
-  match base_codec::json_get(e, "authorPicture") { Some(v) => fields.push(("authorPicture", v)); None => () }
-  match base_codec::json_get(e, "authorModel") { Some(v) => fields.push(("authorModel", v)); None => () }
-  match base_codec::json_get(e, "authorRuntime") { Some(v) => fields.push(("authorRuntime", v)); None => () }
-  match base_codec::json_get(e, "ending") { Some(v) => fields.push(("ending", v)); None => () }
-  base_codec::json_obj(fields)
-}
-
-/// 1:1 port of `client/core-ts/src/station/thread-after.ts` `threadAfter(held, entries, me)`.
-pub fn thread_after(
-  held : base_codec::Json,
-  entries : Array[base_codec::Json],
-  me : String,
-) -> Option[base_codec::Json] {
-  match held {
-    base_codec::Json::Obj(_) => ()
-    _ => return None
-  }
-  if !is_own_surface(j_opt_str(held, "surface")) {
-    return None
-  }
-  let said : Array[(Int64, base_codec::Json)] = []
-  for i in 0..<entries.length() {
-    match entries[i] {
-      base_codec::Json::Obj(_) => {
-        match j_opt_u64(entries[i], "n") {
-          Some(en) => said.push((en, entries[i]))
-          None => return None
-        }
-      }
-      _ => ()
-    }
-  }
-  if said.length() == 0 {
-    return None
-  }
-  let mut last = match j_opt_u64(held, "last") {
-    Some(v) => v
-    None => return None
-  }
-  let read = match j_opt_u64(held, "read") {
-    Some(v) => v
-    None => return None
-  }
-  // Sort ascending by `n` (insertion sort — deterministic & stable)
-  for i in 1..<said.length() {
-    let cur = said[i]
-    let mut j = i - 1
-    while j >= 0 && said[j].0 > cur.0 {
-      said[j + 1] = said[j]
-      j -= 1
-    }
-    said[j + 1] = cur
-  }
-  let mut unread = match j_opt_u64(held, "unread") {
-    Some(v) => v
-    None => 0.to_int64()
-  }
-  let mut last_message = match base_codec::json_get(held, "lastMessage") {
-    Some(v) => v
-    None => base_codec::json_null()
-  }
-  let people : Array[base_codec::Json] = []
-  match base_codec::json_get(held, "people") {
-    Some(base_codec::Json::Arr(xs)) => {
-      for i in 0..<xs.length() {
-        people.push(xs[i])
-      }
-    }
-    _ => ()
-  }
-  let mut first_text = match base_codec::json_get(held, "firstText") {
-    Some(v) => v
-    None => base_codec::json_null()
-  }
-  let mine = ascii_lower(me)
-  for i in 0..<said.length() {
-    let (at, e) = said[i]
-    if at <= last {
-      continue
-    }
-    if at != last + 1.to_int64() {
-      return None
-    }
-    let kind = j_str(e, "kind")
-    if kind == "message" {
-      if !j_has(e, "letter") {
-        let ak = j_str(e, "authorKind")
-        let author = j_opt_str(e, "author")
-        if ak == "person" {
-          match author {
-            Some(a) => {
-              if a == "local" || !a.contains("@") {
-                return None
-              }
-            }
-            None => return None
-          }
-        }
-        last_message = message_of_entry(e)
-        let own = match author {
-          Some(a) => ak == "person" && ascii_lower(a) == mine
-          None => false
-        }
-        if at > read && !own {
-          unread += 1.to_int64()
-        }
-        if ak == "person" {
-          match author {
-            Some(a) => {
-              let mut has_person = false
-              for pi in 0..<people.length() {
-                match j_opt_str(people[pi], "id") {
-                  Some(pid) => if pid == a {
-                    has_person = true
-                    break
-                  }
-                  None => ()
-                }
-              }
-              if !has_person {
-                let pname = match j_opt_str(e, "authorName") {
-                  Some(nm) => nm
-                  None => a
-                }
-                people.push(base_codec::json_obj([
-                  ("id", base_codec::json_str(a)),
-                  ("name", base_codec::json_str(pname)),
-                  ("email", base_codec::json_str(a)),
-                  ("via", base_codec::json_str("cloud")),
-                ]))
-              }
-              match first_text {
-                base_codec::Json::Null => {
-                  match j_opt_str(e, "text") {
-                    Some(t) => {
-                      first_text = base_codec::json_str(take_utf8_chars(t, 300))
-                    }
-                    None => ()
-                  }
-                }
-                _ => ()
-              }
-            }
-            None => ()
-          }
-        }
-      }
-    } else if kind == "edit" {
-      match last_message {
-        base_codec::Json::Obj(_) => {
-          let lm_seq = j_opt_u64(last_message, "seq")
-          let target = j_opt_u64(e, "target")
-          let seq_match = match (lm_seq, target) {
-            (Some(a), Some(b)) => a == b
-            _ => false
-          }
-          if seq_match {
-            let mut updated = j_set_field(
-              last_message,
-              "text",
-              match base_codec::json_get(e, "text") { Some(v) => v; None => base_codec::json_null() },
-            )
-            updated = j_set_field(
-              updated,
-              "attachments",
-              match base_codec::json_get(e, "attachments") { Some(v) => v; None => base_codec::json_arr([]) },
-            )
-            updated = j_set_field(
-              updated,
-              "quotes",
-              match base_codec::json_get(e, "quotes") { Some(v) => v; None => base_codec::json_arr([]) },
-            )
-            updated = j_set_field(
-              updated,
-              "editedAt",
-              match base_codec::json_get(e, "at") { Some(v) => v; None => base_codec::json_null() },
-            )
-            last_message = updated
-          }
-        }
-        _ => ()
-      }
-    } else {
-      return None
-    }
-    last = at
-  }
-  let mut out = j_set_field(held, "last", base_codec::json_int64(last))
-  out = j_set_field(out, "lastMessage", last_message)
-  out = j_set_field(out, "unread", base_codec::json_int64(unread))
-  out = j_set_field(out, "people", base_codec::json_arr(people))
-  out = j_set_field(out, "firstText", first_text)
-  Some(out)
-}
-
 /// Base reconnect delay in ms (matches `client/core-ts/src/station/link.ts RECONNECT_MS`).
 pub fn reconnect_ms() -> Int {
   2000
@@ -855,12 +691,17 @@ pub struct StationEvents {
   mut on_entry_client_key : (sql::Burst, Int, Int, String) -> sql::SqlResult[Unit]
   mut on_chat_client_key : (sql::Burst, String, String) -> sql::SqlResult[Unit]
   mut on_connected : () -> Unit
+  mut on_contact : () -> Unit
   mut on_lock_payload : (base_codec::Json) -> Unit
   mut on_lock_apply : Option[(base_codec::Json) -> Result[Unit, String]]
   mut on_missed : () -> Unit
   mut on_marks_dirty : (String, base_codec::Json) -> Unit
   mut on_marks_applied : (base_codec::Json, Bool, Array[String], Array[String], Array[Int]) -> Unit
   mut on_thread_dirty : (Int) -> Unit
+  /// A thread the viewer read to its middle (`putRead`): how much is left unread read again of its summary, once its
+  /// burst is written (`partial_reads`, those of the burst under way).
+  mut on_read_partial : (Int) -> Unit
+  partial_reads : Array[Int]
   mut on_admission_needed : (String) -> Unit
   mut on_workload_changed : () -> Unit
   // what the station tells of what it holds in memory alone (`drive-transfers`, `screens`, `terminals`), by name
@@ -868,12 +709,23 @@ pub struct StationEvents {
   // a station's overview written and committed (`data.onChange` of `overview`: `choose-calls.ts`)
   mut on_entry_written : (Int, Int) -> Unit
   mut log_indices : Option[LogIndices]
-  mut on_overview_written : (String, Bool) -> Unit
+  mut on_overview_written : (String, Array[String], Array[base_codec::Json]) -> Unit
   // the chat rows a burst changed, each before and after, once committed (`data.onChats`; `notices.ts` hears them)
   mut on_rows_changed : (String, Array[RowTold], Bool) -> Unit
+  mut on_rows_untracked : (String) -> Unit
+  mut on_rows_archived : (String, Bool, Bool) -> Unit
+  mut on_search_rows_committed : (String, Array[RowTold], Int64, Int64) -> Unit
+  mut on_opened_rows_committed : (String, Array[RowTold], Int64, Int64, Bool) -> Unit
+  mut chat_gen_of : Option[() -> Int64]
   rows_told : Array[RowTold]
   // where each row is among them, by its id
   rows_told_at : Map[String, Int]
+  mut rows_told_untracked : Bool
+  mut rows_told_archived_touched : Bool
+  mut rows_told_archived_projects : Bool
+  mut rows_told_archived_tags : Bool
+  mut rows_told_chat_gen : Int64
+  mut rows_told_chat_writes : Int64
   mut on_chat_peek_invalidate : (Array[String], Array[Int], Bool) -> Unit
   mut auth : Option[AuthGenTracker]
   mut admitted_gate : Option[() -> Bool]
@@ -882,8 +734,8 @@ pub struct StationEvents {
   mut paused_for_admission : Bool
   // an `overview-patch` came with no overview held to patch: read whole once the batch is in (`sync.ts` `#held`)
   mut overview_unread : Bool
-  // the stream (`stream_epoch`) whose `GET /overview` is out
-  mut overview_fetch : Option[Int64]
+  // Changes to replay over the active GET /overview.
+  mut overview_fetch : Option[OverviewRead]
   /// Why its overview's read was refused (its status and what it said), while none came since: what the `connects`
   /// list says of it (`views.ts` `connectsPartOf`'s `err`).
   pub mut overview_refused : Option[(Int, Bytes)]
@@ -896,6 +748,8 @@ pub struct StationEvents {
   // the sessions whose live events the stream asks for alone (`spare=1&open=…`: `station/topics.ts` `#wanted`'s
   // `open`); none: every session's (`spare` null, while a station's rates are shown)
   mut wants_open : Option[Array[String]]
+  mut live_rates_supported : Bool
+  live_rates : Map[String, Double]
   // the logins whose terminals the stream asks for (`login=…`: `station/topics.ts` `#wanted`'s `logins`)
   mut wants_logins : Array[String]
   // the jobs' logs the stream asks for (`job=…&lines=…`: `#wanted`'s `logs`)
@@ -907,6 +761,12 @@ pub struct StationEvents {
   mut reopening : Bool
   // when the stream last brought anything, on the runtime's clock (none: never)
   mut heard_at : Int64
+  // the stream open came by the Hub (`link.ts` `Link.viaHub`): kept alive by the Hub's own pings (`noping=1`), so
+  // `hub_alive`, not `heard_at`, says whether it lives; false while none is open
+  mut hub_live : Bool
+  mut next_hub_bypass : Bool
+  // whether the Hub carrying the station is heard now (`HubWrappedStation::hub_alive`); none: no Hub wraps it
+  pub mut hub_alive : Option[() -> Bool]
   // the same on the wall clock (`station_events_wake.pion`: a freeze the runtime's clock may not show)
   mut heard_wall_at : Int64
   // the wakes heard and what they let the stream do (`station_events_wake.pion`, `link.ts` `#noteWake`)
@@ -923,6 +783,23 @@ pub struct StationEvents {
   mut closed_jobs : store::ClosedJobsCount
   // its jobs' list answered on this link (`sync.ts` `#read` of `jobs`' `jobUnheld`)
   mut on_jobs_listed : () -> Unit
+  // a job's event put in its session's detail (`sync.ts` `onJob`'s `patchDetail`): that session's
+  mut on_job_detail : (String) -> Unit
+  // an event of what its searches find told (`sync.ts` `SEARCHED`: a session, a thread, a job, each or its removal):
+  // the searches of it shown asked again (`#searchStale`)
+  mut on_searched : () -> Unit
+  mut on_state_changed : (ConnectionState) -> Unit
+  // last observed overview projections for volatile-tick isolation (`overview_fit.pion`)
+  mut last_model_overview : Option[base_codec::Json]
+  mut last_agent_overview : Option[base_codec::Json]
+  mut last_profiled_overview : Option[base_codec::Json]
+  mut last_borrow_overview : Option[base_codec::Json]
+  mut last_settings_overview : Option[base_codec::Json]
+  mut last_row_overview : Option[base_codec::Json]
+  mut last_connects_overview : Option[base_codec::Json]
+  mut last_fit_readable : Option[Bool]
+  mut burst_overview_delta : Option[OverviewDelta]
+  mut pending_overview_delta : Option[OverviewDelta]
 }
 
 pub fn StationEvents::new(
@@ -977,19 +854,33 @@ pub fn StationEvents::new(
     on_entry_client_key: fn(_b : sql::Burst, _th : Int, _n : Int, _ck : String) -> sql::SqlResult[Unit] { sql::SqlResult::Ok(()) },
     on_chat_client_key: fn(_b : sql::Burst, _cid : String, _ck : String) -> sql::SqlResult[Unit] { sql::SqlResult::Ok(()) },
     on_connected: fn() -> Unit {},
+    on_contact: fn() -> Unit {},
     on_lock_payload: fn(_j : base_codec::Json) -> Unit {},
     on_lock_apply: None,
     on_missed: fn() -> Unit {},
     on_marks_dirty: fn(_ev : String, _j : base_codec::Json) -> Unit {},
     on_marks_applied: fn(_j : base_codec::Json, _whole : Bool, _affected : Array[String], _sessions : Array[String], _threads : Array[Int]) -> Unit {},
     on_thread_dirty: fn(_th : Int) -> Unit {},
+    on_read_partial: fn(_th : Int) -> Unit {},
+    partial_reads: [],
     on_admission_needed: fn(_st : String) -> Unit {},
     on_workload_changed: fn() -> Unit {},
     on_memory_event: fn(_n : String, _d : base_codec::Json) -> Unit {},
-    on_overview_written: fn(_st : String, _origin : Bool) -> Unit {},
+    on_overview_written: fn(_st : String, _cols : Array[String], _updates : Array[base_codec::Json]) -> Unit {},
     on_rows_changed: fn(_st : String, _rows : Array[RowTold], _first : Bool) -> Unit {},
+    on_rows_untracked: fn(_st : String) -> Unit {},
+    on_rows_archived: fn(_st : String, _proj : Bool, _tags : Bool) -> Unit {},
+    on_search_rows_committed: fn(_st : String, _rows : Array[RowTold], _before : Int64, _after : Int64) -> Unit {},
+    on_opened_rows_committed: fn(_st : String, _rows : Array[RowTold], _before : Int64, _after : Int64, _archived : Bool) -> Unit {},
+    chat_gen_of: None,
     rows_told: [],
     rows_told_at: Map::new(),
+    rows_told_untracked: false,
+    rows_told_archived_touched: false,
+    rows_told_archived_projects: false,
+    rows_told_archived_tags: false,
+    rows_told_chat_gen: -1L,
+    rows_told_chat_writes: 0L,
     on_chat_peek_invalidate: fn(_sessions : Array[String], _threads : Array[Int], _removed : Bool) -> Unit {},
     auth: None,
     admitted_gate: None,
@@ -1005,11 +896,16 @@ pub fn StationEvents::new(
     active_cancel: None,
     wants_host: false,
     wants_open: Some([]),
+    live_rates_supported: false,
+    live_rates: Map::new(),
     wants_logins: [],
     wants_logs: [],
     handing_over: false,
     reopening: false,
     heard_at: -1L,
+    hub_live: false,
+    next_hub_bypass: false,
+    hub_alive: None,
     heard_wall_at: -1L,
     woke: StreamWoke::new(),
     link: StreamLink::new(),
@@ -1018,7 +914,39 @@ pub fn StationEvents::new(
     job_shown: fn(_st : String, _id : String) -> Bool { false },
     closed_jobs: store::ClosedJobsCount::new(),
     on_jobs_listed: fn() -> Unit { () },
+    on_job_detail: fn(_key : String) -> Unit { () },
+    on_searched: fn() -> Unit { () },
+    on_state_changed: fn(_s : ConnectionState) -> Unit { () },
+    last_model_overview: None,
+    last_agent_overview: None,
+    last_profiled_overview: None,
+    last_borrow_overview: None,
+    last_settings_overview: None,
+    last_row_overview: None,
+    last_connects_overview: None,
+    last_fit_readable: None,
+    burst_overview_delta: None,
+    pending_overview_delta: None,
   }
+}
+
+/// Clear all in-memory overview comparison baselines so the next write fails open
+/// (called on `reset_state()`, SQL rollback, or any out-of-band overview write bypassing `write_overview`).
+pub fn StationEvents::clear_overview_baselines(self : StationEvents) -> Unit {
+  self.woke.overview_dirty_gen += 1
+  if self.db.verified_tables.contains("sync_tag") {
+    let _ = self.db.run("DELETE FROM sync_tag WHERE station = ? AND kind = 'overview'", params=[base_codec::json_str(self.station)])
+  }
+  self.last_model_overview = None
+  self.last_agent_overview = None
+  self.last_profiled_overview = None
+  self.last_borrow_overview = None
+  self.last_settings_overview = None
+  self.last_row_overview = None
+  self.last_connects_overview = None
+  self.last_fit_readable = None
+  self.burst_overview_delta = None
+  self.pending_overview_delta = None
 }
 
 pub fn StationEvents::set_on_admission_needed(self : StationEvents, cb : (String) -> Unit) -> Unit {
@@ -1030,7 +958,7 @@ pub fn StationEvents::set_on_memory_event(self : StationEvents, cb : (String, ba
 }
 
 /// What is told as the station's overview is written (by its stream, a patch or a read whole), once committed.
-pub fn StationEvents::set_on_overview_written(self : StationEvents, cb : (String, Bool) -> Unit) -> Unit {
+pub fn StationEvents::set_on_overview_written(self : StationEvents, cb : (String, Array[String], Array[base_codec::Json]) -> Unit) -> Unit {
   self.on_overview_written = cb
 }
 
@@ -1056,6 +984,7 @@ fn is_memory_event(name : String) -> Bool {
   name == "login-screen" ||
   name == "letters" ||
   name == "job-log" ||
+  name == "stationMarks" ||
   name == "billed-fallback" ||
   is_vault_event(name)
 }
@@ -1186,7 +1115,7 @@ fn StationEvents::sync_authoritative_job_live(
         if self.authoritative_jobs_by_id.get(jid).is_none() {
           self.authoritative_jobs_order.push(jid)
         }
-        self.authoritative_jobs_by_id.set(jid, j_set_field(payload, "station", base_codec::json_str(self.station)))
+        self.authoritative_jobs_by_id.set(jid, payload)
       }
       None => ()
     }
@@ -1256,19 +1185,30 @@ pub fn StationEvents::dispose(self : StationEvents) -> Unit {
   self.on_entry_client_key = fn(_b : sql::Burst, _th : Int, _n : Int, _ck : String) -> sql::SqlResult[Unit] { sql::SqlResult::Ok(()) }
   self.on_chat_client_key = fn(_b : sql::Burst, _cid : String, _ck : String) -> sql::SqlResult[Unit] { sql::SqlResult::Ok(()) }
   self.on_connected = fn() -> Unit { }
+  self.on_contact = fn() -> Unit { }
   self.on_lock_payload = fn(_j : base_codec::Json) -> Unit { }
   self.on_lock_apply = None
   self.on_missed = fn() -> Unit { }
   self.on_marks_dirty = fn(_ev : String, _j : base_codec::Json) -> Unit { }
   self.on_marks_applied = fn(_j : base_codec::Json, _whole : Bool, _affected : Array[String], _sessions : Array[String], _threads : Array[Int]) -> Unit { }
   self.on_thread_dirty = fn(_th : Int) -> Unit { }
+  self.on_read_partial = fn(_th : Int) -> Unit { }
   self.on_admission_needed = fn(_st : String) -> Unit { }
   self.on_workload_changed = fn() -> Unit { }
   self.on_memory_event = fn(_n : String, _d : base_codec::Json) -> Unit { }
   self.clear_woke_callbacks()
-  self.on_overview_written = fn(_st : String, _origin : Bool) -> Unit { }
+  self.on_overview_written = fn(_st : String, _cols : Array[String], _updates : Array[base_codec::Json]) -> Unit { }
   self.on_entry_written = fn(_ : Int, _ : Int) -> Unit { }
   self.on_rows_changed = fn(_st : String, _rows : Array[RowTold], _first : Bool) -> Unit { }
+  self.on_search_rows_committed = fn(_st : String, _rows : Array[RowTold], _before : Int64, _after : Int64) -> Unit { }
+  self.on_opened_rows_committed = fn(_st : String, _rows : Array[RowTold], _before : Int64, _after : Int64, _archived : Bool) -> Unit { }
+  self.chat_gen_of = None
+  self.rows_told_untracked = false
+  self.rows_told_archived_touched = false
+  self.rows_told_archived_projects = false
+  self.rows_told_archived_tags = false
+  self.rows_told_chat_gen = -1L
+  self.rows_told_chat_writes = 0L
   self.on_chat_peek_invalidate = fn(_sessions : Array[String], _threads : Array[Int], _removed : Bool) -> Unit { }
   self.admitted_gate = None
   self.serving_link_getter = None
@@ -1279,6 +1219,9 @@ pub fn StationEvents::dispose(self : StationEvents) -> Unit {
   self.job_shown = fn(_st : String, _id : String) -> Bool { false }
   self.closed_jobs = store::ClosedJobsCount::new()
   self.on_jobs_listed = fn() -> Unit { () }
+  self.on_job_detail = fn(_key : String) -> Unit { () }
+  self.on_searched = fn() -> Unit { () }
+  self.on_state_changed = fn(_s : ConnectionState) -> Unit { () }
   self.woke.wall_now = None
   // (what waits behind the workspace in view holds its core: let go of here alone, a stop and start keeping it)
   self.woke.behind_in_view = None
@@ -1322,6 +1265,10 @@ pub fn StationEvents::notify_lock_payload_result(
 
 pub fn StationEvents::notify_lock_payload(self : StationEvents, payload : base_codec::Json) -> Unit {
   let _ = self.notify_lock_payload_result(payload)
+}
+
+pub fn StationEvents::set_read_partial_hook(self : StationEvents, cb : (Int) -> Unit) -> Unit {
+  self.on_read_partial = cb
 }
 
 pub fn StationEvents::set_thread_dirty_hook(self : StationEvents, cb : (Int) -> Unit) -> Unit {
@@ -1457,8 +1404,13 @@ pub fn StationEvents::set_hooks(
   self.on_lock_apply = None
 }
 
-pub fn StationEvents::set_event_stream(self : StationEvents, stream : Option[StationEventStream]) -> Unit {
+pub fn StationEvents::set_event_stream(
+  self : StationEvents,
+  stream : Option[StationEventStream],
+  mesh_lock_retry_at : Option[() -> Option[Int64]] = None,
+) -> Unit {
   self.event_stream = stream
+  self.woke.mesh_lock_retry_at = mesh_lock_retry_at
 }
 
 pub fn StationEvents::last_stream_resumed(self : StationEvents) -> Bool {
@@ -1476,4 +1428,37 @@ pub fn StationEvents::last_id(self : StationEvents) -> Option[String] {
 fn StationEvents::set_state(self : StationEvents, next : ConnectionState) -> Unit {
   self.state = next
   self.outbox.tell(CoreEvent::ConnectionChanged(self.station, next))
+  let cb = self.on_state_changed
+  cb(next)
+}
+
+fn sse_event_establishes_stream(
+  ev : wire::Event,
+  stream_resumed : Bool,
+  has_build_header : Bool,
+  has_replay_end : Bool,
+  saw_made : Bool,
+) -> Bool {
+  if stream_resumed {
+    if has_replay_end {
+      ev.name == "replay-end"
+    } else {
+      ev.name.length() > 0 || match ev.id {
+        Some(id) => id.length() > 0
+        None => false
+      }
+    }
+  } else {
+    match ev.id {
+      Some(ev_id) if ev_id.length() > 0 => true
+      _ =>
+      !has_build_header &&
+      !saw_made &&
+      ev.name.length() > 0 &&
+      ev.name != "made" &&
+      ev.name != "missed" &&
+      ev.name != "login-screen" &&
+      ev.name != "log"
+    }
+  }
 }

@@ -470,7 +470,7 @@ fn drain_inflight_inbound(
       }
       Ok(Some(res)) => {
         if !ok || item.conn_gen != conn_gen { continue }
-        if !check_live_in_scope(w, data, cfg, item.dial_eff_ws) {
+        if !check_live_in_scope(data, cfg, item.dial_eff_ws) {
           if !ws_send_json(ws, base_codec::json_obj([("type", base_codec::json_str("error")), ("id", base_codec::json_str(item.req_id)), ("error", base_codec::json_str(item.scope_err))])) { ok = false }
           continue
         }
@@ -505,6 +505,8 @@ pub fn run_comma_worker(
   bridge.register_worker(initial_cfg.id, out_ch)
   let mut state = CommaConnState::Disconnected
   let mut backoff = COMMA_INITIAL_BACKOFF_MS
+  let mut cfg_err_backoff = 100L
+  let mut cfg_err_logged = false
   let mut attempt = 0
   let mut next_req_id = 1
   let mut conn_gen = 1L
@@ -514,8 +516,22 @@ pub fn run_comma_worker(
     let now_outer = clock_now_ms(w)
     drain_to_queue(now_outer, conn_gen, bridge, out_ch, queued)
     expire_queued(now_outer, queued)
-    let cfg = match find_live_comma_cfg(w, data, initial_cfg.id) {
-      Some(c) if c.enabled && c.comma_server != "" && c.comma_token != "" => c
+    let cfg = match find_live_comma_cfg_strict(data, initial_cfg.id) {
+      Ok(Some(c)) if c.enabled && c.comma_server != "" && c.comma_token != "" => {
+        cfg_err_backoff = 100L
+        cfg_err_logged = false
+        c
+      }
+      Err(e) => {
+        if !cfg_err_logged {
+          io_eprintln(w, "comma: config.json unreadable; retrying (" + initial_cfg.id + "): " + e)
+          cfg_err_logged = true
+        }
+        // timer: backoff on persistent unreadable config.json
+        if sleep_queue_aware(w, stop, cfg_err_backoff, conn_gen, bridge, out_ch, queued) { break }
+        cfg_err_backoff = if cfg_err_backoff * 2L <= 5000L { cfg_err_backoff * 2L } else { 5000L }
+        continue
+      }
       _ => {
         state = CommaConnState::Stopped("disabled or removed")
         let _ = handle.apply_socket_event(initial_cfg.id, SocketEvent::Closed("disabled"))
@@ -578,6 +594,7 @@ pub fn run_comma_worker(
     let inflight_in : Array[InflightInbound] = []
     let cancel_fd = host_runtime::subscribe(stop)
     let mut should_stop = false
+    let mut conn_cfg_err_logged = false
     let mut last_cfg_check = clock_now_ms(w)
     let mut last_rx_ms = last_cfg_check
     let mut last_meta_json = ""
@@ -585,7 +602,9 @@ pub fn run_comma_worker(
     while !host_runtime::cancelled(stop) {
       let now_ms = clock_now_ms(w)
       if follows.length() > 0 {
-        let (nid, ok) = index_tick(ws, bridge, eff_ws, cfg.id, follows, now_ms, next_req_id)
+        let still_in_scope = fn() -> Bool { check_live_in_scope(data, cfg, eff_ws) }
+        if !still_in_scope() { break }
+        let (nid, ok) = index_tick(ws, bridge, eff_ws, cfg.id, follows, now_ms, next_req_id, in_scope=still_in_scope)
         next_req_id = nid
         if !ok { break }
       }
@@ -634,9 +653,15 @@ pub fn run_comma_worker(
       if now_ms - last_rx_ms >= stale_ms { break }
       if now_ms - last_cfg_check >= 200L {
         last_cfg_check = now_ms
-        match find_live_comma_cfg(w, data, cfg.id) {
-          Some(c) if c.enabled && comma_scope_signature(data, c) == scope_sig => ()
-          Some(c) if c.enabled => break // scope or credentials changed: close & reconcile
+        match find_live_comma_cfg_strict(data, cfg.id) {
+          Ok(Some(c)) if c.enabled && comma_scope_signature(data, c) == scope_sig => { conn_cfg_err_logged = false }
+          Ok(Some(c)) if c.enabled => break // scope or credentials changed: close & reconcile
+          Err(e) => {
+            if !conn_cfg_err_logged {
+              io_eprintln(w, "comma: config.json unreadable; keeping live worker (" + cfg.id + "): " + e)
+              conn_cfg_err_logged = true
+            }
+          }
           _ => { should_stop = true; break }
         }
       }
@@ -651,6 +676,13 @@ pub fn run_comma_worker(
         bridge.clear_auth_failed(cfg.id)
         let learned = comma_peer_from_frame(msg)
         let _ = bridge.call_rpc(cfg.id, CommaRpcKind::PersistPeerInfo(cfg.comma_server, cfg.comma_token, learned.product, learned.tenant_name, learned.group_name))
+        let mcp_json : Option[String] = match base_codec::json_get(msg, "mcp") {
+          Some(Obj(fs)) => Some(base_codec::json_stringify(base_codec::json_obj(fs)))
+          _ => None
+        }
+        if !bridge.notify_rpc(cfg.id, CommaRpcKind::SetConnectMcp(eff_ws, cfg.comma_server, cfg.comma_token, mcp_json)) {
+          io_eprintln(w, "comma: dropped SetConnectMcp(set) connect=" + cfg.id + " (rpc_in full or closed)")
+        }
         // Fail-closed: never send an empty/incomplete task.hello if comma-tasks.json or legacy verification fails.
         let store_path = data + "/comma-tasks.json"
         let mut hello_verify_err : Option[String] = None
@@ -710,7 +742,12 @@ pub fn run_comma_worker(
       } else if mtype == "close" {
         break
       } else if (mtype == "response" || mtype == "error") && index_answered(bridge, eff_ws, cfg.id, follows, mtype, msg, clock_now_ms(w)) {
-        ()
+        for f in follows {
+          if f.last_refusal != "" {
+            io_eprintln(w, "comma: an index was not sent connect=" + cfg.id + " method=" + f.method + " error=" + f.last_refusal)
+            f.last_refusal = ""
+          }
+        }
       } else if mtype == "response" || mtype == "error" {
         let (nid, close_ws) = handle_pending_reply(w, ws, pending, posting, next_req_id, mtype, msg)
         next_req_id = nid
@@ -725,6 +762,9 @@ pub fn run_comma_worker(
     }
     if cancel_fd >= 0 { host_runtime::unsubscribe(w, stop, cancel_fd) }
     index_unfollow_all(bridge, eff_ws, follows)
+    if !bridge.notify_rpc(cfg.id, CommaRpcKind::SetConnectMcp(eff_ws, cfg.comma_server, cfg.comma_token, None)) {
+      io_eprintln(w, "comma: dropped SetConnectMcp(clear) connect=" + cfg.id + " (rpc_in full or closed)")
+    }
     hc_ws_close(ws)
     fail_all_pending(pending, posting, "comma websocket disconnected")
     conn_gen = conn_gen + 1L
@@ -734,8 +774,8 @@ pub fn run_comma_worker(
       break
     }
     // Re-check scope immediately: if scope changed cleanly, reject stale queued items and reconnect without backoff.
-    let scope_changed = match find_live_comma_cfg(w, data, cfg.id) {
-      Some(c) if c.enabled => comma_scope_signature(data, c) != scope_sig
+    let scope_changed = match find_live_comma_cfg_strict(data, cfg.id) {
+      Ok(Some(c)) if c.enabled => comma_scope_signature(data, c) != scope_sig
       _ => false
     }
     if scope_changed {

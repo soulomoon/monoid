@@ -14,7 +14,7 @@ test("a later binding is not replaced by a new session still being made", async 
     r.hub.createSession = async (...args) => {
       entered.resolve();
       await release.promise;
-      await create(...args);
+      return create(...args);
     };
     const first = bindSingle(r.hub, "team", null, "new", "local");
     await given(entered.promise, "the new session starts being made");
@@ -40,7 +40,7 @@ test("a binding waits for an incoming message's first session and is kept afterw
     r.hub.createSession = async (...args) => {
       entered.resolve();
       await release.promise;
-      await create(...args);
+      return create(...args);
     };
     const incoming = r.accept(say("<@UTEAM> first"), "team");
     await given(entered.promise, "the first message starts making a session");

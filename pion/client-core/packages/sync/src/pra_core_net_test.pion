@@ -1,0 +1,409 @@
+// Permanent regression tests for PR A (Core / Network / Hub / Multi-Account / Migration).
+// Covers:
+// - P1-2: non-overlay station writes return real station JSON/error (never fake Ok({opId})),
+//         overlay ops apply optimistic overlays (including decision.close closed_cards), track doing,
+//         resolve/rollback asynchronously with real station replies, and return {waiting:true} when offline-held.
+// - P1-3: unconditional aim_moved_call retargeting across chat.keep/chat.mute/decision.reply/decision.answer/
+//         chat.read/draft.put and moved-recorded keys.
+// - P1-21: pending_auth_confirm write gates on chat.send/decision.answer/call_station_op, and cc/restore on
+//          non-closing decision.answer.
+// - P2-2 (Pion): otherWorkspaces=off refreshes unread target workspace and holds workspace linked during xshare.
+// - P2-6 (Pion): Bitwarden password.sync 401 clears cached access token and retries once with a refreshed token.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+
+fn pra_must(ok : Bool, msg : String) -> Unit {
+  if !ok {
+    panic("PR-A sync regression: " + msg)
+  }
+}
+
+fn pra_put_card_chat(core : ClientCore, station : String, id : String, thread : Int, card_json : String) -> Unit {
+  let row = "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + thread.to_string() + ",\"card\":" + card_json + "}"
+  let _ = core.db.run(sql_chat_upsert(), params=[
+    base_codec::json_str(station),
+    base_codec::json_str(id),
+    base_codec::json_int(0),
+    base_codec::json_num(1.0),
+    base_codec::json_int(thread),
+    base_codec::json_str(id),
+    base_codec::json_null(),
+    base_codec::json_int64(1000L),
+    base_codec::json_null(),
+    base_codec::json_int(0),
+    base_codec::json_int(0),
+    base_codec::json_int(0),
+    base_codec::json_null(),
+    base_codec::json_int(1),
+    base_codec::json_int(0),
+    base_codec::json_str(row),
+    base_codec::json_null(),
+    base_codec::json_int(0),
+  ])
+}
+
+test "P1-2: non-overlay station writes return real station JSON or error asynchronously, never fake opId" {
+  let rt = effect::Runtime::new()
+  let st = ChStation::new()
+  let core = ch_core(rt, st)
+  let s = ch_st("st1")
+  // 1) job.stop: must NOT return synchronous Ok({opId}); returns real station JSON on 200.
+  let immediate = ch_call(core, 1, "job.stop", "{\"station\":\"" + s + "\",\"id\":\"j-1\"}")
+  pra_must(immediate.is_none(), "job.stop must wait for station reply instead of faking opId")
+  let _ = rt.run_ready()
+  pra_must(st.count("POST", "/jobs/j-1/stop") == 1, "job.stop hit station POST /jobs/j-1/stop")
+  st.answer("POST", "/jobs/j-1/stop", 200, "{\"stopped\":true,\"job\":\"j-1\"}")
+  let _ = rt.run_ready()
+  let ans1 = ch_later(core, 1)
+  match base_codec::json_get(ans1, "ok") {
+    Some(ok_v) => pra_must(base_codec::json_stringify(ok_v).contains("\"stopped\":true"), "real station 200 body returned: " + base_codec::json_stringify(ans1))
+    None => pra_must(false, "expected ok: " + base_codec::json_stringify(ans1))
+  }
+
+  // 2) session.stop failing with 403 must surface real station error asynchronously.
+  let imm2 = ch_call(core, 2, "session.stop", "{\"station\":\"" + s + "\",\"key\":\"s-1\"}")
+  pra_must(imm2.is_none(), "session.stop must wait for station reply")
+  let _ = rt.run_ready()
+  st.answer("POST", "/sessions/s-1/stop", 403, "{\"error\":\"read-only member\"}")
+  let _ = rt.run_ready()
+  let ans2 = ch_later(core, 2)
+  match base_codec::json_get(ans2, "error") {
+    Some(err_v) => pra_must(ch_s(err_v, "code") == "http_403" && ch_s(err_v, "message").contains("read-only member"), "403 surfaces real station error: " + base_codec::json_stringify(ans2))
+    None => pra_must(false, "expected error: " + base_codec::json_stringify(ans2))
+  }
+  core.stop()
+}
+
+test "P1-2: overlay ops apply optimistic overlays (including decision.close), resolve/rollback on station reply, and hold offline" {
+  let rt = effect::Runtime::new()
+  let st = ChStation::new()
+  let core = ch_core(rt, st)
+  let s = ch_st("st1")
+  // Seed a chat row with an open closing decision card (seq=5).
+  let close_card = lc_card(5, "{\"type\":\"options\",\"options\":[{\"id\":\"yes\",\"label\":\"Yes\",\"action\":\"close\"},{\"id\":\"no\",\"label\":\"No\",\"action\":\"close\"}]}", "t-5", "choose")
+  pra_put_card_chat(core, s, "chat-1", 7, close_card)
+  // 1) Closing decision.answer applies closed_cards overlay immediately and waits for real station reply.
+  let imm = ch_call(core, 10, "decision.answer", "{\"station\":\"" + s + "\",\"thread\":7,\"seq\":5,\"option\":\"Yes\"}")
+  pra_must(imm.is_none(), "closing decision.answer must resolve asynchronously")
+  let _ = rt.run_ready()
+  pra_must(core.local_outbox.queued_overlays.length() == 1, "optimistic changing overlay recorded")
+  let doing_now = core.doing.entries_snapshot()
+  pra_must(doing_now.length() == 1 && doing_now[0].call == "decision.answer", "doing tracks decision.answer")
+  pra_must(core.local_outbox.queued_overlays[0].op_kind == "decision.close", "overlay op is decision.close")
+  // If station refuses with 403, overlay rolls back and caller receives real station error.
+  st.answer("PUT", "/threads/7/closed-card", 403, "{\"error\":\"not allowed\"}")
+  let _ = rt.run_ready()
+  let ans10 = ch_later(core, 10)
+  pra_must(match base_codec::json_get(ans10, "error") { Some(e) => ch_s(e, "code") == "http_403"; None => false }, "403 rolls back and returns http_403: " + base_codec::json_stringify(ans10))
+  pra_must(core.local_outbox.queued_overlays.length() == 0, "overlay cleared on rollback")
+  let doing_after = core.doing.entries_snapshot()
+  pra_must(doing_after.length() == 1 && doing_after[0].failed.is_some(), "doing records failure on rollback")
+
+  // 2) chat.pin succeeding returns real station JSON and clears overlay.
+  let imm11 = ch_call(core, 11, "chat.pin", "{\"station\":\"" + s + "\",\"session\":\"chat-1\",\"pinned\":true}")
+  pra_must(imm11.is_none(), "chat.pin waits for station")
+  let _ = rt.run_ready()
+  st.answer("PUT", "/sessions/chat-1/pin", 200, "{\"pinned\":true}")
+  let _ = rt.run_ready()
+  let ans11 = ch_later(core, 11)
+  pra_must(match base_codec::json_get(ans11, "ok") { Some(v) => base_codec::json_stringify(v).contains("\"pinned\":true"); None => false }, "chat.pin returns station 200 JSON")
+
+  // 3) Offline chat.archive { archived: true } holds overlay and returns { waiting: true }.
+  core.set_online(false)
+  let held = ch_ok(core, 12, "chat.archive", "{\"station\":\"" + s + "\",\"session\":\"chat-1\",\"thread\":7,\"archived\":true}")
+  pra_must(base_codec::json_stringify(held).contains("\"waiting\":true"), "offline archive returns {waiting:true}: " + base_codec::json_stringify(held))
+  core.stop()
+}
+
+test "P1-3: aim_moved_call retargets chat.keep, chat.mute, decision.reply, decision.answer, chat.read, and draft.put" {
+  let rt = effect::Runtime::new()
+  let src = ChStation::new()
+  let dst = ChStation::new()
+  let core = ch_core(rt, src)
+  let s1 = ch_st("st1")
+  let s2 = ch_st("st2")
+  core.attach_station_transport(s2, dst.transport())
+  // Record moved chat (st1 thread 7 -> st2 thread 42, session "chat") and seed open reply card on destination thread 42.
+  b6b_event(core, "chat-moved", b6b_moved_row("chat", "st2", 7, 42))
+  let reply_card = lc_card(3, "{\"type\":\"options\",\"options\":[{\"id\":\"go\",\"label\":\"go\"}]}", "t-3", "pick")
+  pra_put_card_chat(core, s2, "chat", 42, reply_card)
+
+  // chat.keep
+  ch_start(core, 21, "chat.keep", "{\"station\":\"" + s1 + "\",\"session\":\"chat\",\"thread\":7,\"keep\":true}")
+  let _ = rt.run_ready()
+  pra_must(src.count("PUT", "/threads/7/keep") == 0 && dst.count("PUT", "/threads/42/keep") == 1, "chat.keep retargeted to destination")
+  dst.answer("PUT", "/threads/42/keep", 200, "{}")
+  let _ = rt.run_ready()
+  pra_must(base_codec::json_get(ch_later(core, 21), "ok").is_some(), "chat.keep ok")
+
+  // chat.mute
+  ch_start(core, 22, "chat.mute", "{\"station\":\"" + s1 + "\",\"session\":\"chat\",\"thread\":7,\"muted\":true}")
+  let _ = rt.run_ready()
+  pra_must(src.count("PUT", "/threads/7/muted") == 0 && dst.count("PUT", "/threads/42/muted") == 1, "chat.mute retargeted to destination")
+  dst.answer("PUT", "/threads/42/muted", 200, "{}")
+  let _ = rt.run_ready()
+  pra_must(base_codec::json_get(ch_later(core, 22), "ok").is_some(), "chat.mute ok")
+
+  // decision.answer (non-closing) -> queued via outbox to POST /threads/42/messages on destination
+  let _ = ch_ok(core, 23, "decision.answer", "{\"station\":\"" + s1 + "\",\"session\":\"chat\",\"thread\":7,\"seq\":3,\"option\":\"go\"}")
+  let _ = rt.run_ready()
+  pra_must(src.count("POST", "/threads/7/messages") == 0 && dst.count("POST", "/threads/42/messages") == 1, "decision.answer retargeted to destination")
+  dst.answer("POST", "/threads/42/messages", 200, "{\"seq\":4}")
+  let _ = rt.run_ready()
+
+  // chat.read -> PUT /threads/42/read on destination
+  ch_start(core, 24, "chat.read", "{\"station\":\"" + s1 + "\",\"session\":\"chat\",\"thread\":7,\"seq\":4}")
+  let _ = rt.run_ready()
+  pra_must(src.count("PUT", "/threads/7/read") == 0 && dst.count("PUT", "/threads/42/read") == 1, "chat.read retargeted to destination")
+  dst.answer("PUT", "/threads/42/read", 200, "{}")
+  let _ = rt.run_ready()
+
+  // draft.put with chat="chat" retargets to destination station s2
+  let _ = ch_ok(core, 25, "draft.put", "{\"station\":\"" + s1 + "\",\"chat\":\"chat\",\"value\":{\"text\":\"moved draft\"}}")
+  let dst_draft = ch_ok(core, 26, "draft.get", "{\"station\":\"" + s2 + "\",\"chat\":\"chat\"}")
+  pra_must(base_codec::json_stringify(dst_draft).contains("moved draft"), "draft.put retargeted to destination station: " + base_codec::json_stringify(dst_draft))
+  core.stop()
+}
+
+test "P1-21: pending_auth_confirm refuses writes with auth_confirm_pending, and non-closing decision.answer forwards cc and restore" {
+  let rt = effect::Runtime::new()
+  let st = ChStation::new()
+  let core = ch_core(rt, st)
+  let s = ch_st("st1")
+  // Seed open reply card (seq=2) on thread 7 with CC enabled so non-closing decision.answer forwards cc on POST /threads/7/messages.
+  let reply_card2 = lc_card(2, "{\"type\":\"options\",\"options\":[{\"id\":\"reply\",\"label\":\"reply\"}]}", "t-2", "pick")
+  pra_put_card_chat(core, s, "chat-1", 7, reply_card2)
+  core.set_cc(s, 7, 99, true)
+  // 1) Non-closing decision.answer forwards cc on POST /threads/7/messages
+  let _ = ch_ok(core, 31, "decision.answer", "{\"station\":\"" + s + "\",\"thread\":7,\"seq\":2,\"option\":\"reply\"}")
+  let _ = rt.run_ready()
+  let body = st.body_of("POST", "/threads/7/messages")
+  pra_must(body.contains("\"cc\":[99]"), "decision.answer forwards cc: " + body)
+  st.answer("POST", "/threads/7/messages", 200, "{\"seq\":3}")
+  let _ = rt.run_ready()
+
+  // 2) Answering a reply card while chat.archive is in flight triggers restore (DELETE /threads/8/archive) before delivering.
+  let reply_card_arch = lc_card(4, "{\"type\":\"options\",\"options\":[{\"id\":\"go\",\"label\":\"go\"}]}", "t-4", "pick")
+  pra_put_card_chat(core, s, "chat-arch", 8, reply_card_arch)
+  ch_start(core, 309, "chat.archive", "{\"station\":\"" + s + "\",\"session\":\"chat-arch\",\"thread\":8,\"archived\":true}")
+  let _ = rt.run_ready()
+  let _ = ch_ok(core, 310, "decision.answer", "{\"station\":\"" + s + "\",\"thread\":8,\"seq\":4,\"option\":\"go\"}")
+  let _ = rt.run_ready()
+  st.answer("POST", "/threads/8/archive", 200, "{}")
+  let _ = rt.run_ready()
+  pra_must(st.count("DELETE", "/threads/8/archive") == 1, "archived chat decision.answer triggers restore first")
+  st.answer("DELETE", "/threads/8/archive", 200, "{}")
+  let _ = rt.run_ready()
+  pra_must(st.count("POST", "/threads/8/messages") == 1, "message delivered after restore")
+  st.answer("POST", "/threads/8/messages", 200, "{\"seq\":5}")
+  let _ = rt.run_ready()
+
+  // 2) Install pending auth confirmation on CH_WS: chat.send, decision.answer, and job.stop must all be refused.
+  let gen = core.auth.workspace_auth_gen(CH_WS).to_int64()
+  let _ = core.membership.install_pending_auth_confirm(CH_WS, gen, 2L)
+  let (c1, _) = ch_refused(core, 32, "chat.send", "{\"station\":\"" + s + "\",\"thread\":7,\"text\":\"blocked\"}")
+  let (c2, _) = ch_refused(core, 33, "decision.answer", "{\"station\":\"" + s + "\",\"thread\":7,\"seq\":3,\"option\":\"blocked\"}")
+  let (c3, _) = ch_refused(core, 34, "job.stop", "{\"station\":\"" + s + "\",\"id\":\"j-9\"}")
+  pra_must(c1 == "auth_confirm_pending" && c2 == "auth_confirm_pending" && c3 == "auth_confirm_pending",
+    "pending_auth_confirm must gate all writes: " + c1 + "," + c2 + "," + c3)
+  pra_must(st.count("POST", "/jobs/j-9/stop") == 0, "blocked write never reached station")
+  core.stop()
+}
+
+test "P2-2 (Pion): otherWorkspaces=off refreshes unread target workspace and holds workspace linked during xshare" {
+  let rt = effect::Runtime::new()
+  let st = XsStation::new()
+  let sb2 = XsStation::new()
+  let core = xs_account(rt, st, OPS_WS + "/st1", "u-alice", "lin@example.com", [
+    (OPS_WS, "Core", "owner", "[{\"id\":\"st1\",\"name\":\"Maple\"}]"),
+    (XS_B, "Beta", "member", "[]"),
+  ])
+  // Remove XS_B from workspace table so it simulates an unread workspace under otherWorkspaces="off".
+  let _ = core.db.run("DELETE FROM workspace WHERE id = ?", params=[base_codec::json_str(XS_B)])
+  let prefs_off = base_codec::json_obj([("otherWorkspaces", base_codec::json_str("off"))])
+  let refreshed : Array[String] = []
+  core.set_on_workspace_refresh_k(fn(ws : String, k : () -> Unit) -> Unit {
+    refreshed.push(ws)
+    let raw = "{\"id\":\"" + ws + "\",\"name\":\"Beta\",\"stations\":[{\"id\":\"sb2\",\"name\":\"Elm\"}]}"
+    let _ = core.db.run(sql_workspace_put(), params=[base_codec::json_str(ws), base_codec::json_str(raw), base_codec::json_int64(2000L)])
+    core.attach_station_transport(ws + "/sb2", sb2.transport(), workspace=ws)
+    k()
+  })
+  let hold_events : Array[Bool] = []
+  core.set_on_xshare_hold_changed(fn() -> Unit {
+    hold_events.push(core.is_xshare_held(XS_B))
+  })
+  xs_put_thread(core, OPS_WS + "/st1", 7, "{\"id\":7,\"home\":\"s-1\"}")
+  pra_must(!core.links_workspace(prefs_off, XS_B), "XS_B starts unlinked under otherWorkspaces=off")
+  let _ = xs_call(core, 41, "chat.xshare", "{\"station\":\"" + OPS_WS + "/st1\",\"session\":\"s-1\",\"thread\":7,\"to\":[\"" + XS_B + "\"]}")
+  let _ = rt.run_ready()
+  pra_must(refreshed.length() == 1 && refreshed[0] == XS_B, "unread target workspace refreshed before building xshare targets")
+  st.answer("PUT", "/sessions/s-1/xshare", 200, "{\"xshare\":{\"to\":[{\"workspace\":\"" + XS_B + "\",\"name\":\"Beta\"}],\"write\":false}}")
+  let _ = rt.run_ready()
+  pra_must(core.is_xshare_held(XS_B) && core.links_workspace(prefs_off, XS_B), "target workspace held linked while telling /xshare/hosts")
+  pra_must(sb2.count("PUT", "/xshare/hosts") == 1, "target workspace station received /xshare/hosts")
+  sb2.answer("PUT", "/xshare/hosts", 200, "{}")
+  let _ = rt.run_ready()
+  pra_must(ok_value(xs_answer_of(core, 41)).is_some(), "xshare succeeded")
+  pra_must(!core.is_xshare_held(XS_B) && !core.links_workspace(prefs_off, XS_B), "xshare hold released after completion")
+  pra_must(hold_events.length() >= 2 && hold_events[0] == true && hold_events[hold_events.length() - 1] == false, "hold changed callback fired on acquire and release")
+  core.stop()
+}
+
+test "P2-6 (Pion): Bitwarden password.sync 401 clears cached access token and retries once with refreshed token" {
+  let rt = effect::Runtime::new()
+  let st = LwStation::new(rt)
+  let h = PwtHost::new()
+  let core = pwt_core(rt, "pt-pra-401", h, st)
+  let _ = pwt_ok(pwt_connect(core, "biometric", ""))
+  pra_must(core.passwords.access_token == Some("at-1"), "initial token cached")
+  let syncs_before = h.fetched("GET " + PWT_SERVER + "/api/sync")
+  let tokens_before = h.fetched("POST " + PWT_SERVER + "/identity/connect/token")
+  // Return 401 on the first sync attempt (revoked before local expiry), then 200 on the refreshed retry.
+  h.sync_status = 401
+  h.hold = true
+  let _ = lw_call(core, 51, "password.sync", "{\"workspace\":\"" + LW_WS + "\"}")
+  let _ = lw_frames(core)
+  pra_must(h.held.length() == 1, "first sync held")
+  h.sync_status = 200
+  h.hold = false
+  (h.held[0])(Ok((401, "{}".to_bytes())))
+  let _ = rt.run_ready()
+  let ans = pwt_answer(core, 51)
+  let ok_v = pwt_ok(ans)
+  pra_must(pwt_same(pwt_at(ok_v, "itemCount"), base_codec::json_int(2)), "sync succeeded after 401 refresh retry: " + base_codec::json_stringify(ok_v))
+  pra_must(core.passwords.access_token == Some("at-2"), "cached token updated to refreshed at-2, got: " + core.passwords.access_token.unwrap_or("None") + " asked=" + h.asked.join(","))
+  pra_must(h.fetched("POST " + PWT_SERVER + "/identity/connect/token") == tokens_before + 1, "token refreshed once")
+  pra_must(h.fetched("GET " + PWT_SERVER + "/api/sync") == syncs_before + 2, "sync retried once")
+  core.stop()
+}
+
+test "P2-2 (Pion R2): interrupted overlay stays queued without premature failure and resolves Ok on retry" {
+  let rt = effect::Runtime::new()
+  let st = ChStation::new()
+  let core = ch_core(rt, st)
+  let s = ch_st("st1")
+  let mut attempts = 0
+  let held_ks : Array[(effect::Exit[HttpReply]) -> Unit] = []
+  let tr = StationTransport::{
+    request_k: fn(_m : String, p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      if p.contains("/threads/7") {
+        attempts += 1
+        held_ks.push(k)
+      } else {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{}".to_bytes() }))
+      }
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+  core.attach_station_transport(s, tr, workspace=CH_WS)
+  let imm = ch_call(core, 61, "chat.rename", "{\"station\":\"" + s + "\",\"thread\":7,\"title\":\"Renamed\"}")
+  pra_must(imm.is_none(), "chat.rename waits asynchronously for station reply")
+  let _ = rt.run_ready()
+  pra_must(attempts == 1 && held_ks.length() == 1, "first PATCH dispatched")
+  // Interrupt the first in-flight request: overlay stays queued, caller must NOT receive premature error.
+  (held_ks[0])(effect::Exit::Interrupted)
+  let _ = rt.run_ready()
+  let drained = core.drain_pending_wire_events()
+  let mut got_early_reply = false
+  for i in 0..<drained.length() {
+    if drained[i].0.contains("\"id\":61") {
+      got_early_reply = true
+    }
+  }
+  pra_must(!got_early_reply, "interrupted queued overlay must not emit premature error to caller")
+  // Trigger outbox flush: second PATCH goes out and succeeds -> caller receives Ok.
+  core.local_outbox.flush_station_offline(rt, s)
+  let _ = rt.run_ready()
+  pra_must(attempts == 2 && held_ks.length() == 2, "queued overlay retried on flush")
+  (held_ks[1])(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"rev\":12,\"title\":\"Renamed\"}".to_bytes() }))
+  let _ = rt.run_ready()
+  let ans = ch_later(core, 61)
+  pra_must(base_codec::json_get(ans, "ok").is_some(), "retried overlay resolved Ok: " + base_codec::json_stringify(ans))
+  core.stop()
+}
+
+test "P2-3 (Pion R2): station upload writer flows through with_station_contact, Cloud Trace, on_request_done, and alias canonicalization" {
+  let rt = effect::Runtime::new()
+  let st = ChStation::new()
+  let core = ch_core(rt, st)
+  let s = ch_st("st1")
+  core.client_reports.enabled = true
+  core.client_reports.on = Some(true)
+  let done_paths : Array[String] = []
+  let seen_traceparent : Array[String] = []
+  let wrote_calls : Array[Int] = []
+  let raw_writer = fn(
+    _m : String,
+    _p : String,
+    headers : Array[(String, String)],
+    body : Bytes,
+    wrote : (Int) -> Unit,
+    k : (effect::Exit[HttpReply]) -> Unit,
+  ) -> Unit {
+    for h in headers {
+      if h.0 == "traceparent" || h.0 == "Traceparent" {
+        seen_traceparent.push(h.1)
+      }
+    }
+    wrote(body.length())
+    k(effect::Exit::Succeeded(HttpReply::{
+      status: 200,
+      headers: [],
+      body: "{\"file\":{\"id\":\"f-obs\"}}".to_bytes(),
+    }))
+  }
+  core.attach_station_transport(
+    s,
+    st.transport(),
+    workspace=CH_WS,
+    on_request_done=Some(fn(_m : String, p : String, _r : HttpReply, _ms : Int64) -> Unit { done_paths.push(p) }),
+    upload_wrote_k=Some(raw_writer),
+  )
+  // Resolve via bare station alias ("st1") rather than canonical "ws/st1".
+  let writer = match core.station_upload_writer_of("st1") {
+    Some(w) => w
+    None => panic("station_upload_writer_of must canonicalize bare station alias")
+  }
+  let got : Array[Int] = []
+  writer("POST", "/uploads/parts", [], "hello-part".to_bytes(), fn(n : Int) -> Unit { wrote_calls.push(n) }, fn(ex : effect::Exit[HttpReply]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(r) => got.push(r.status)
+      _ => ()
+    }
+  })
+  let _ = rt.run_ready()
+  pra_must(got.length() == 1 && got[0] == 200, "upload writer reply delivered")
+  pra_must(wrote_calls.length() == 1 && wrote_calls[0] == 10, "wrote byte progress delivered")
+  pra_must(seen_traceparent.length() == 1 && seen_traceparent[0].starts_with("00-"), "Cloud Trace traceparent injected on upload writer")
+  pra_must(done_paths.length() == 1 && done_paths[0] == "/uploads/parts", "on_request_done invoked for upload writer")
+  let mut has_span = false
+  for sp in core.client_reports.spans {
+    if base_codec::json_stringify(sp).contains("/uploads/parts") {
+      has_span = true
+    }
+  }
+  pra_must(has_span, "Cloud Trace station span recorded for upload writer")
+  pra_must(core.station_contact(s).last.is_some(), "station_contact.heard recorded on 200 upload")
+  core.stop()
+}
+
+test "P3-2 (Pion R2): pending_confirm_err localizes via i18n catalog for core language" {
+  let rt = effect::Runtime::new()
+  let st = ChStation::new()
+  let core = ch_core(rt, st)
+  let s = ch_st("st1")
+  core.lang = "zh"
+  let gen = core.auth.workspace_auth_gen(CH_WS).to_int64()
+  let _ = core.membership.install_pending_auth_confirm(CH_WS, gen, 2L)
+  let (code, msg) = ch_refused(core, 71, "job.stop", "{\"station\":\"" + s + "\",\"id\":\"j-i18n\"}")
+  pra_must(code == "auth_confirm_pending", "code is auth_confirm_pending: " + code)
+  pra_must(msg.contains("重新确认"), "zh message localized via i18n: " + msg)
+  core.stop()
+}

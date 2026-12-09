@@ -1,0 +1,428 @@
+import "base_codec"
+import "builders_usage"
+import "host_runtime"
+import "host_sessions"
+import "proc"
+import "sql_db"
+import "station_sys"
+
+fn cc_run_ok(w : World, argv : Array[String]) -> Bool {
+  match proc::child_spawn(w, argv, proc::spawn_options()) {
+    Ok(child) => {
+      let ok = match proc::child_wait(w, child) {
+        Ok(proc::ExitStatus::Exited(0)) => true
+        _ => false
+      }
+      proc::child_close(w, child)
+      ok
+    }
+    Err(_) => false
+  }
+}
+
+fn cc_wait_fifo(w : World, fifo_path : String, log_path : String, label : String) -> Unit {
+  match proc::child_spawn(w, ["sh", "-c", "read -r line < '" + fifo_path + "' && printf '%s\\n' \"$line\""], proc::spawn_options()) {
+    Ok(child) => {
+      let read_res = proc::child_read_stdout_timeout(w, child, 256, 15000)
+      let ok = match read_res {
+        Ok(proc::ReadChunk::Data(bytes)) if bytes.length() > 0 => {
+          match proc::child_wait(w, child) {
+            Ok(proc::ExitStatus::Exited(0)) => true
+            _ => false
+          }
+        }
+        _ => {
+          let _ = proc::child_kill_tree(w, child)
+          let _ = proc::child_wait(w, child)
+          false
+        }
+      }
+      proc::child_close(w, child)
+      if !ok {
+        let rpc_log = match station_sys::read_file_strict(log_path) {
+          Ok(b) => b.to_string()
+          Err(_) => "<no rpc.log>"
+        }
+        panic(label + " timed out or failed waiting for fifo " + fifo_path + "; rpc.log=" + rpc_log)
+      }
+    }
+    Err(e) => panic(label + " spawn fifo reader failed: " + e.to_string())
+  }
+}
+
+fn cc_seed_held_tokens(rig : HubTestRig, key : String, tid : String, tokens : Double, tag : String) -> Unit {
+  let db = match sql_db::Db::attach(rig.data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic("attach db: " + e.message) }
+  let _ = db.run("UPDATE runtime_sessions SET at=1700000000000 WHERE session_key=?1", [base_codec::json_str(key)])
+  let call = builders_usage::Call::{
+    id: "u-cc-" + tag,
+    at: 1700000001000.0,
+    model: Some("claude-opus-5-5"),
+    subagent: false,
+    fast: false,
+    input: 10.0,
+    cache_read: tokens - 10.0,
+    cache_write: 0.0,
+    cache_write_long: 10.0,
+    output: 1.0,
+    calls: 1.0,
+    context: Some(tokens),
+    window: Some(1000000.0),
+    gen_ms: 0.0,
+  }
+  let ufor = builders_usage::For::{
+    turn: base_codec::json_null(),
+    person: base_codec::json_null(),
+    thread: base_codec::json_str(tid),
+    profile: base_codec::json_str("cc"),
+  }
+  let uwrite = builders_usage::Write::{
+    path: "/tmp/cc-" + tag + ".jsonl",
+    file: builders_usage::File::{ session: Some(key), offset: tokens, model: Some("claude-opus-5-5"), speed: None },
+    runtime: "claude",
+    calls: [(call, ufor)],
+    min_new_at: Some(1700000001000.0),
+    changed: builders_usage::DoubleCell::{ value: 1.0e30 },
+    cutoff: 0.0,
+    anchor: "",
+  }
+  rig_usage_schema(db)
+  let res = builders_usage::record_all(db, builders_usage::Schema::new(), [uwrite])
+  db.close()
+  match res {
+    Ok(_) => ()
+    Err(e) => panic("seed usage tokens failed for " + key + ": " + e)
+  }
+}
+
+fn cc_station_notices(rig : HubTestRig, tid : String) -> Array[String] {
+  let db = rig.db()
+  let rows = match db.all("SELECT COALESCE(text,'') AS text FROM entries WHERE thread=?1 AND kind='message' AND author_kind='station' ORDER BY n", [base_codec::json_str(tid)]) {
+    Ok(rs) => rs
+    Err(e) => panic("query notices: " + e.message)
+  }
+  db.close()
+  let out : Array[String] = []
+  for r in rows {
+    match sql_db::row_val(r, "text") { Str(s) => out.push(s); _ => () }
+  }
+  out
+}
+
+fn cc_finish_turn(rig : HubTestRig, t : FakeTurn, rsid : String) -> Unit {
+  t.set_runtime_id(rsid)
+  t.mark_written()
+  let _ = rig.mcp_ok(t.credential, "chat_state", base_codec::json_obj([
+    ("kind", base_codec::json_str("all_done")),
+    ("done", base_codec::json_str("initial turn done")),
+  ]))
+  t.complete()
+}
+
+// End-to-end actor tests for context compaction (`station/test/context.test.ts` & `actor_run_lifecycle.pion:1172`):
+// 1. Idle session cap lowered below held tokens immediately triggers `/compact` with no new user message,
+//    sets `context_before=0` until done, increments `sessions.compactions` on `compact_boundary`,
+//    and posts exactly ONE localized `station.notice.compacted` (no hardcoded duplicate Chinese notice).
+// 2. Busy session cap lowered does not interrupt the active turn; after it ends, compacts before its own
+//    queued message while NEVER skipping another session's `deliver_pending`.
+// 3. `waiting` state (`chat_state waiting 60s`) cap lowered NEVER cancels the waiting timer (wakes at 61s).
+// 4. Claude `compact_result:"failed"` + `is_error:false` fails compaction, posts `station.notice.compactFailed`
+//    (never "已压缩上下文"), clears `context_before`, and does not retry on the next message.
+// 5. Codex cap lowered triggers compaction with `runtime == "codex"`, `compact == true`.
+fn suite_context_compaction(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+
+    // 1. Idle session cap lowered below held tokens -> immediate compaction, single localized notice.
+    let (k_idle, tid_idle) = rig.open_chat(runtime="claude", title="cc-idle")
+    rig_assert(rig.send_message(tid_idle, "seed idle").status == 200, "send idle")
+    let t1 = rig.wait_turn()
+    cc_finish_turn(rig, t1, "claude-idle-1")
+    rig.wait_idle(k_idle)
+
+    cc_seed_held_tokens(rig, k_idle, tid_idle, 627800.0, "idle")
+    let set_rep = rig.http(host_sessions::Command::Settings(k_idle, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(300000))]))))
+    rig_assert(set_rep.status == 200, "lower cap on idle session: " + set_rep.body)
+    rig_assert(rig.session_field(k_idle, "context_before") == "0", "context_before=0 while compacting: " + rig.session_field(k_idle, "context_before"))
+
+    let tc1 = rig.wait_turn()
+    rig_assert(tc1.key == k_idle && tc1.compact && tc1.prompt.contains("/compact"), "idle cap lowering triggers /compact")
+    tc1.mark_written()
+    tc1.feed_claude_frame("{\"type\":\"system\",\"subtype\":\"compact_boundary\"}", compact=true)
+    tc1.complete()
+    rig.wait_idle(k_idle)
+
+    rig_assert(rig.session_field(k_idle, "context_before") == "", "context_before cleared after compaction")
+    rig_assert(rig.session_field(k_idle, "compactions") == "1", "compactions incremented to 1: " + rig.session_field(k_idle, "compactions"))
+    let notices1 = cc_station_notices(rig, tid_idle)
+    let mut compacted_count = 0
+    for n in notices1 {
+      rig_assert(n != "会话上下文已压缩", "no hardcoded duplicate Chinese notice")
+      if n == "已压缩上下文" || n == "Context compacted" { compacted_count = compacted_count + 1 }
+    }
+    rig_assert(compacted_count == 1, "expected exactly 1 compacted notice, got " + compacted_count.to_string())
+
+    // Lowering cap while still above held tokens does NOT trigger compaction.
+    cc_seed_held_tokens(rig, k_idle, tid_idle, 200000.0, "under")
+    let set_over = rig.http(host_sessions::Command::Settings(k_idle, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(250000))]))))
+    rig_assert(set_over.status == 200, "cap above held tokens accepted")
+    rig_assert(rig.session_field(k_idle, "context_before") == "", "no context_before when held <= cap")
+    rig_assert(rig.try_wait_turn(timeout_ms=60L).is_none(), "no compaction when held <= cap")
+
+    // 2. Busy session cap lowered + another session's deliver_pending NOT skipped.
+    let (k_busy, tid_busy) = rig.open_chat(runtime="claude", title="cc-busy")
+    let (k_other, tid_other) = rig.open_chat(runtime="claude", title="cc-other")
+    rig_assert(rig.send_message(tid_busy, "busy turn 1").status == 200, "send busy 1")
+    let tb1 = rig.wait_turn()
+    tb1.set_runtime_id("claude-busy-1")
+    tb1.mark_written()
+    cc_seed_held_tokens(rig, k_busy, tid_busy, 627800.0, "busy")
+
+    let set_busy = rig.http(host_sessions::Command::Settings(k_busy, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(300000))]))))
+    rig_assert(set_busy.status == 200, "lower cap while busy: " + set_busy.body)
+    rig_assert(!host_runtime::cancelled(tb1.stop), "running turn not interrupted")
+    rig_assert(rig.session_field(k_busy, "context_before") == "0", "context_before=0 while busy")
+
+    // Queue a message for k_busy (will wait behind compaction) AND a message for k_other (must be delivered).
+    rig_assert(rig.send_message(tid_busy, "after compact").status == 200, "queue busy msg")
+    let _ = rig.mcp_ok(tb1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("busy done"))]))
+    tb1.complete()
+
+    let tc_busy = rig.wait_turn()
+    rig_assert(tc_busy.key == k_busy && tc_busy.compact, "busy session compacts first after turn ends")
+    rig_assert(rig.send_message(tid_other, "other session msg").status == 200, "send other session msg")
+    let t_other = rig.wait_turn()
+    rig_assert(t_other.key == k_other && !t_other.compact && t_other.prompt.contains("other session msg"), "other session delivered while k_busy compacts")
+    cc_finish_turn(rig, t_other, "claude-other-1")
+    rig.wait_idle(k_other)
+
+    tc_busy.mark_written()
+    tc_busy.complete()
+    let t_after = rig.wait_turn()
+    rig_assert(t_after.key == k_busy && !t_after.compact && t_after.prompt.contains("after compact"), "queued message delivered after compaction")
+    cc_finish_turn(rig, t_after, "claude-busy-1")
+    rig.wait_idle(k_busy)
+
+    // 3. `waiting` state (60s) cap lowered NEVER cancels waiting timer -> wakes at 61s.
+    let (k_wait, tid_wait) = rig.open_chat(runtime="claude", title="cc-wait")
+    rig_assert(rig.send_message(tid_wait, "start waiting").status == 200, "send wait")
+    let tw1 = rig.wait_turn()
+    tw1.set_runtime_id("claude-wait-1")
+    tw1.mark_written()
+    let _ = rig.mcp_ok(tw1.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("waiting")),
+      ("for", base_codec::json_str("ci build")),
+      ("seconds", base_codec::json_int(60)),
+    ]))
+    tw1.complete()
+    rig.wait_idle(k_wait)
+
+    cc_seed_held_tokens(rig, k_wait, tid_wait, 627800.0, "wait")
+    let set_wait = rig.http(host_sessions::Command::Settings(k_wait, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(300000))]))))
+    rig_assert(set_wait.status == 200, "lower cap while waiting: " + set_wait.body)
+    rig_assert(rig.try_wait_turn(timeout_ms=80L).is_none(), "waiting session must NOT compact immediately")
+
+    rig.advance_ms(59000L)
+    rig_assert(rig.try_wait_turn(timeout_ms=60L).is_none(), "waiting timer not due at 59s")
+    rig.advance_ms(2000L)
+    let tw_wake = rig.wait_turn()
+    rig_assert(tw_wake.key == k_wait && !tw_wake.compact && tw_wake.prompt.contains("60 seconds"), "waiting timer still fires at 61s: " + tw_wake.prompt)
+    cc_finish_turn(rig, tw_wake, "claude-wait-1")
+    let tw_comp = rig.wait_turn()
+    rig_assert(tw_comp.key == k_wait && tw_comp.compact, "compaction runs once waiting turn finishes")
+    tw_comp.mark_written()
+    tw_comp.complete()
+    rig.wait_idle(k_wait)
+
+    // 4. Claude `compact_result:"failed"` + `is_error:false` fails compaction and does not retry.
+    let (k_fail, tid_fail) = rig.open_chat(runtime="claude", title="cc-fail")
+    rig_assert(rig.send_message(tid_fail, "short chat").status == 200, "send fail")
+    let tf1 = rig.wait_turn()
+    cc_finish_turn(rig, tf1, "claude-fail-1")
+    rig.wait_idle(k_fail)
+
+    cc_seed_held_tokens(rig, k_fail, tid_fail, 627800.0, "fail")
+    let set_fail = rig.http(host_sessions::Command::Settings(k_fail, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(300000))]))))
+    rig_assert(set_fail.status == 200, "lower cap on k_fail")
+    let tcf = rig.wait_turn()
+    rig_assert(tcf.key == k_fail && tcf.compact, "k_fail enters compaction")
+    tcf.mark_written()
+    let fail_stream = "{\"type\":\"system\",\"subtype\":\"status\",\"status\":null,\"compact_result\":\"failed\",\"compact_error\":\"Not enough messages to compact.\"}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\"}"
+    tcf.feed_claude_stream_result(w, fail_stream, compact=true)
+    rig.wait_idle(k_fail)
+
+    rig_assert(rig.session_field(k_fail, "context_before") == "", "context_before cleared after failed compaction")
+    let fail_notices = cc_station_notices(rig, tid_fail)
+    let mut saw_fail_notice = false
+    for n in fail_notices {
+      rig_assert(!n.contains("已压缩上下文") && !n.contains("Context compacted"), "failed compaction must not post compacted notice: " + n)
+      if n.contains("Not enough messages to compact.") && (n.contains("无法压缩上下文") || n.contains("Couldn't compact")) {
+        saw_fail_notice = true
+      }
+    }
+    rig_assert(saw_fail_notice, "expected compactFailed notice with raw error")
+    // Next message runs normally without retrying compaction.
+    rig_assert(rig.send_message(tid_fail, "go on after failed compact").status == 200, "send after failed compact")
+    let tf2 = rig.wait_turn()
+    rig_assert(tf2.key == k_fail && !tf2.compact && tf2.prompt.contains("go on after failed compact"), "no retry of failed compaction")
+    cc_finish_turn(rig, tf2, "claude-fail-1")
+    rig.wait_idle(k_fail)
+
+    // 5. Codex cap lowering triggers compaction turn with runtime == "codex" and compact == true.
+    let (k_cx, tid_cx) = rig.open_chat(runtime="codex", title="cc-codex")
+    rig_assert(rig.send_message(tid_cx, "codex turn 1").status == 200, "send codex")
+    let tcx1 = rig.wait_turn()
+    rig_assert(tcx1.runtime == "codex", "codex turn 1 runtime")
+    cc_finish_turn(rig, tcx1, "codex-thr-1")
+    rig.wait_idle(k_cx)
+
+    cc_seed_held_tokens(rig, k_cx, tid_cx, 627800.0, "codex")
+    let set_cx = rig.http(host_sessions::Command::Settings(k_cx, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(300000))]))))
+    rig_assert(set_cx.status == 200, "lower cap on codex session: " + set_cx.body)
+    let tcx_c = rig.wait_turn()
+    rig_assert(tcx_c.key == k_cx && tcx_c.runtime == "codex" && tcx_c.compact && tcx_c.resume == "codex-thr-1", "codex cap lowering triggers compact turn")
+    tcx_c.mark_written()
+    tcx_c.complete()
+    rig.wait_idle(k_cx)
+    rig_assert(rig.session_field(k_cx, "context_before") == "", "codex context_before cleared")
+
+    // 6. Real MCP `chat_post` login-card-post wiring (`mcp.pion` -> `check_login_card_live`):
+    // Posting a login card for an unknown local login is refused via MCP; remote station login card succeeds.
+    rig_assert(rig.send_message(tid_idle, "check login card").status == 200, "send login card msg")
+    let t_lp = rig.wait_turn()
+    t_lp.mark_written()
+    let to_lp = rig.thread_addr(tid_idle)
+    let refused_login = rig.mcp(t_lp.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(to_lp)),
+      ("text", base_codec::json_str("Log in here")),
+      ("card", base_codec::json_obj([("type", base_codec::json_str("login")), ("login", base_codec::json_str("gone1"))])),
+      ("kind", base_codec::json_str("need_human")),
+      ("need", base_codec::json_str("log in")),
+    ]))
+    rig_assert(refused_login.body.contains("login gone1 is not under way on this station"), "chat_post refused unknown local login: " + refused_login.body)
+    let remote_login = rig.mcp(t_lp.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(to_lp)),
+      ("text", base_codec::json_str("Log in there")),
+      ("card", base_codec::json_obj([
+        ("type", base_codec::json_str("login")),
+        ("login", base_codec::json_str("far1")),
+        ("station", base_codec::json_str("b000000000000000000000000000000000000000000000000000000000000000")),
+      ])),
+    ]))
+    rig_assert(remote_login.status == 200 && !remote_login.body.contains("\"isError\":true"), "chat_post allowed remote login card: " + remote_login.body)
+    cc_finish_turn(rig, t_lp, "claude-idle-1")
+    rig.wait_idle(k_idle)
+
+    rig.close()
+  })
+
+  // 7. Live subprocess Codex app-server compaction through production `codex_actor`:
+  // Proves options-change `thread/unsubscribe` -> `thread/resume`, `thread/compact/start`,
+  // `turn/started` -> `contextCompaction` -> `turn/completed`, and `turn/interrupt` on cancel,
+  // synchronized deterministically via POSIX FIFOs (zero sleep_ms).
+  if station_sys::os_name() != "win32" {
+    scope(w, fn(s : Scope) -> Unit {
+      let data = station_sys::tmpdir() + "/sf-hub-codex-live-" + station_sys::random_hex(6).unwrap_or("000000")
+      let bin_dir = data + "/bin"
+      rig_assert(station_sys::mkdir_p(bin_dir), "mkdir bin_dir")
+      rig_assert(station_sys::mkdir_p(data + "/homes/cx"), "mkdir homes/cx")
+      let log_path = data + "/rpc.log"
+      let hang_flag = data + "/hang_compact"
+      let fifo_t1 = data + "/t1.fifo"
+      let fifo_c1 = data + "/c1.fifo"
+      let fifo_hang = data + "/hang.fifo"
+      rig_assert(cc_run_ok(w, ["mkfifo", fifo_t1, fifo_c1, fifo_hang]), "mkfifo sync pipes")
+      let script =
+      "#!/bin/sh\n" +
+      "LOG='" + log_path + "'\n" +
+      "while IFS= read -r line; do\n" +
+      "  printf '%s\\n' \"$line\" >> \"$LOG\"\n" +
+      "  id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+      "  case \"$line\" in\n" +
+      "    *'\"method\":\"initialize\"'*)\n" +
+      "      printf '{\"id\":%s,\"result\":{}}\\n' \"$id\"\n" +
+      "      ;;\n" +
+      "    *'\"method\":\"thread/start\"'*)\n" +
+      "      printf '{\"id\":%s,\"result\":{\"thread\":{\"id\":\"thr-live-1\"}}}\\n' \"$id\"\n" +
+      "      ;;\n" +
+      "    *'\"method\":\"thread/unsubscribe\"'*)\n" +
+      "      printf '{\"id\":%s,\"result\":{\"status\":\"unsubscribed\"}}\\n' \"$id\"\n" +
+      "      ;;\n" +
+      "    *'\"method\":\"thread/resume\"'*)\n" +
+      "      printf '{\"id\":%s,\"result\":{\"thread\":{\"id\":\"thr-live-1\"}}}\\n' \"$id\"\n" +
+      "      ;;\n" +
+      "    *'\"method\":\"turn/start\"'*)\n" +
+      "      printf '{\"id\":%s,\"result\":{\"turn\":{\"id\":\"t-normal-1\"}}}\\n' \"$id\"\n" +
+      "      printf '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-live-1\",\"turn\":{\"id\":\"t-normal-1\",\"status\":\"completed\"}}}\\n'\n" +
+      "      printf 'done\\n' > '" + fifo_t1 + "'\n" +
+      "      ;;\n" +
+      "    *'\"method\":\"thread/compact/start\"'*)\n" +
+      "      if [ -f '" + hang_flag + "' ]; then\n" +
+      "        printf '{\"id\":%s,\"result\":{}}\\n' \"$id\"\n" +
+      "        printf '{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thr-live-1\",\"turn\":{\"id\":\"t-compact-hang\"}}}\\n'\n" +
+      "        printf 'ready\\n' > '" + fifo_hang + "'\n" +
+      "      else\n" +
+      "        printf '{\"id\":%s,\"result\":{}}\\n' \"$id\"\n" +
+      "        printf '{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thr-live-1\",\"turn\":{\"id\":\"t-compact-1\"}}}\\n'\n" +
+      "        printf '{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr-live-1\",\"turnId\":\"t-compact-1\",\"item\":{\"type\":\"contextCompaction\"}}}\\n'\n" +
+      "        printf '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-live-1\",\"turn\":{\"id\":\"t-compact-1\",\"status\":\"completed\"}}}\\n'\n" +
+      "        printf 'done\\n' > '" + fifo_c1 + "'\n" +
+      "      fi\n" +
+      "      ;;\n" +
+      "    *'\"method\":\"turn/interrupt\"'*)\n" +
+      "      printf '{\"id\":%s,\"result\":{}}\\n' \"$id\"\n" +
+      "      printf '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-live-1\",\"turn\":{\"id\":\"t-compact-hang\",\"status\":\"interrupted\"}}}\\n'\n" +
+      "      ;;\n" +
+      "  esac\n" +
+      "done\n"
+      rig_assert(station_sys::write_file_mode(bin_dir + "/codex", script.to_bytes(), 493, false), "write fake codex")
+      let cfg = base_codec::json_stringify(base_codec::json_obj([
+        ("workspace", base_codec::json_str("ws")),
+        ("workspaces", base_codec::json_arr([base_codec::json_str("ws")])),
+        ("language", base_codec::json_str("en")),
+        ("askToName", base_codec::json_bool(false)),
+        ("maxNudges", base_codec::json_int(0)),
+        ("autoArchiveKeep", base_codec::json_int(0)),
+        ("telemetry", base_codec::json_obj([("traces", base_codec::json_bool(false))])),
+        ("profiles", base_codec::json_arr([
+          base_codec::json_obj([
+            ("id", base_codec::json_str("cx")),
+            ("runtime", base_codec::json_str("codex")),
+            ("home", base_codec::json_str(data + "/homes/cx")),
+            ("env", base_codec::json_obj([("PATH", base_codec::json_str(bin_dir + ":/usr/bin:/bin"))])),
+          ]),
+        ])),
+      ]))
+      let rig = HubTestRig::start(w, s, config_json=Some(cfg), real_runners=true)
+      let (k_live, tid_live) = rig.open_chat(runtime="codex", title="codex-live")
+      rig_assert(rig.send_message(tid_live, "hello live codex").status == 200, "send live codex")
+      cc_wait_fifo(w, fifo_t1, log_path, "wait t1 fifo")
+      rig.wait_idle(k_live)
+      rig_assert(rig.session_field(k_live, "runtime_session_id") == "thr-live-1", "live codex recorded thr-live-1")
+
+      // Lower context cap below held tokens -> must unsubscribe, re-resume with 300000, compact, and increment compactions.
+      cc_seed_held_tokens(rig, k_live, tid_live, 627800.0, "codex-live")
+      let set_live = rig.http(host_sessions::Command::Settings(k_live, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(300000))]))))
+      rig_assert(set_live.status == 200, "lower cap on live codex: " + set_live.body)
+      cc_wait_fifo(w, fifo_c1, log_path, "wait c1 fifo")
+      rig.wait_idle(k_live)
+      rig_assert(rig.session_field(k_live, "compactions") == "1", "live codex compactions==1: " + rig.session_field(k_live, "compactions"))
+      rig_assert(rig.session_field(k_live, "context_before") == "", "live codex context_before cleared")
+
+      // Now hang a manual compact turn, wait deterministically until `turn/started` is emitted, then evict/cancel it.
+      rig_assert(station_sys::write_file_atomic(hang_flag, "1".to_bytes()), "create hang flag")
+      let crep = rig.http(host_sessions::Command::Compact(k_live))
+      rig_assert(crep.status == 200, "manual compact 200: " + crep.body)
+      cc_wait_fifo(w, fifo_hang, log_path, "wait hang fifo")
+      let _ = rig.http(host_sessions::Command::Evict(k_live))
+      rig.wait_idle(k_live)
+
+      let rpc_log = match station_sys::read_file_strict(log_path) { Ok(b) => b.to_string(); Err(_) => "" }
+      rig_assert(rpc_log.contains("\"method\":\"thread/start\""), "rpc log has thread/start: " + rpc_log)
+      rig_assert(rpc_log.contains("\"method\":\"thread/unsubscribe\""), "rpc log has thread/unsubscribe on cap change: " + rpc_log)
+      rig_assert(rpc_log.contains("\"method\":\"thread/resume\"") && rpc_log.contains("300000"), "rpc log has thread/resume with 300000: " + rpc_log)
+      rig_assert(rpc_log.contains("\"method\":\"thread/compact/start\""), "rpc log has thread/compact/start: " + rpc_log)
+      rig_assert(rpc_log.contains("\"method\":\"turn/interrupt\"") && rpc_log.contains("t-compact-hang"), "rpc log has turn/interrupt for t-compact-hang: " + rpc_log)
+      rig.close()
+    })
+  }
+}

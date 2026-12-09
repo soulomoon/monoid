@@ -1,0 +1,185 @@
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_sys"
+
+// Wave 5 combined two-station HandOut <-> HandIns contract suite (single A->B->A round-trip, <2s budget):
+// - chat-handover-back: A->B->A return over handed:w1 copy with workspace file diffing (modify/add/delete),
+//   NULL-ts edit preservation, and live-key collision refusal naming target station.
+// - chat-handover-usage: two-station handover.usage multi-page pagination + idempotent replay + exact token sum.
+// - handover-bounded: O(1) move/jobs.log append delta across 8 vs 48 kept handover records during live round-trip.
+
+fn w5_seed_kept_records(w : World, a : String, start_i : Int, end_i : Int) -> Result[Unit, String] {
+  let out_dir = a + "/replica/handover/out"
+  let in_dir = a + "/replica/handover/in"
+  let move_dir = a + "/move"
+  let _ = fs_mkdir_p(w, out_dir)
+  let _ = fs_mkdir_p(w, in_dir)
+  let _ = fs_mkdir_p(w, move_dir)
+  let out_sample = "{\"id\":\"h-other\",\"v\":2,\"to\":\"B\",\"ws\":\"w1\",\"keys\":[\"other\"],\"step\":\"done\",\"ended\":true,\"at\":100}"
+  let in_sample = "{\"id\":\"h-other-in\",\"from\":\"B\",\"ws\":\"w1\",\"keys\":[\"other\"],\"step\":\"shown\",\"at\":100}"
+  let sb = StringBuilder::new()
+  let prev = fs_read(w, move_dir + "/jobs.log").unwrap_or("")
+  sb.write_string(prev)
+  for i in start_i..<end_i {
+    let oid = "h-other-out-" + i.to_string()
+    let iid = "h-other-in-" + i.to_string()
+    fs_write(w, out_dir + "/" + oid + ".json", out_sample.replace("h-other", oid))?
+    fs_write(w, in_dir + "/" + iid + ".json", in_sample.replace("h-other-in", iid))?
+    sb.write_string("{\"k\":\"other-" + i.to_string() + "#dev\",\"v\":{\"moved\":{\"session\":\"other-" + i.to_string() + "\",\"name\":\"dev\",\"command\":\"true\"},\"to\":\"B\"}}\n")
+  }
+  fs_write(w, move_dir + "/jobs.log", sb.to_string())
+}
+
+fn w5_handover_parity_case(w : World, a : String, b : String, root : String) -> Result[Unit, String] {
+  let ws_a = a + "/sessions/chat/c-1/workspace"
+  let ws_b = b + "/sessions/chat/c-1/workspace"
+  fs_write(w, ws_a + "/keep.txt", "original-v1")?
+  fs_write(w, ws_a + "/remove.txt", "to-be-deleted")?
+
+  // 1) Seed 8 kept records, measure O(1) jobs.log append delta, and run A -> B handover.
+  w5_seed_kept_records(w, a, 0, 8)?
+  let log_path = a + "/move/jobs.log"
+  let fresh_job = base_codec::json_obj([("session", base_codec::json_str(KEY)), ("name", base_codec::json_str("dev")), ("command", base_codec::json_str("true"))])
+  let s0 = match station_sys::read_file_strict(log_path) { Ok(bs) => bs.length(); Err(_) => 0 }
+  host_upkeep::move_jobs_set_moved(a, KEY + "#dev", fresh_job, "B")?
+  host_upkeep::move_jobs_delete(a, KEY + "#dev")?
+  let delta_few = match station_sys::read_file_strict(log_path) { Ok(bs) => bs.length(); Err(_) => 0 } - s0
+
+  w7b_run_handover(w, a, "A", b, "B", "beta", "h-w5-out", [KEY], false)?
+  debug_assert(said(one(a, "SELECT station AS v FROM handed_over WHERE session=?1")) == "\"B\"", "handed to B")
+  debug_assert(said(one(a, "SELECT ws AS v FROM sessions WHERE key=?1")) == "\"handed:w1\"", "A keeps handed:w1")
+  debug_assert(said(one(b, "SELECT ws AS v FROM sessions WHERE key=?1")) == "null", "B owns live home w1")
+  debug_assert(fs_read(w, ws_b + "/keep.txt").unwrap_or("") == "original-v1", "keep.txt arrived on B")
+  debug_assert(fs_read(w, ws_b + "/remove.txt").unwrap_or("") == "to-be-deleted", "remove.txt arrived on B")
+
+  // 2) Multi-page handover.usage transfer A -> B with idempotent replay and exact token sum.
+  let b_tid = match sql_db::Db::attach(b + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let t = match db.first("SELECT id FROM threads WHERE home=?1", [base_codec::json_str(KEY)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+        _ => 0L
+      }
+      let max_n = match db.first("SELECT COALESCE(MAX(n),0) AS m FROM entries WHERE thread=?1", [sql_db::int64_to_json(t)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "m") { Num(n, _) => n.to_int64(); _ => 0L }
+        _ => 0L
+      }
+      debug_assert(
+        db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,?2,'message','2.1','person','ada','on B',200)", [sql_db::int64_to_json(t), sql_db::int64_to_json(max_n + 1L)]).is_ok(),
+        "insert B msg",
+      )
+      debug_assert(
+        db.run("INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,text,at) VALUES(?1,?2,'edit',?3,NULL,'person','ada','edited on B',201)", [sql_db::int64_to_json(t), sql_db::int64_to_json(max_n + 2L), sql_db::int64_to_json(max_n + 1L)]).is_ok(),
+        "insert B null-ts edit",
+      )
+      db.close()
+      t
+    }
+    Err(e) => return Err(e.message)
+  }
+  debug_assert(b_tid > 0L, "B thread id")
+
+  let make_page = fn(start_idx : Int, count : Int) -> base_codec::Json {
+    let rows : Array[base_codec::Json] = []
+    for i in 0..<count {
+      let idx = start_idx + i
+      rows.push(base_codec::json_obj([
+        ("id", base_codec::json_str("u-call-" + idx.to_string())),
+        ("session", base_codec::json_str(KEY)),
+        ("thread", base_codec::json_int64(1L)),
+        ("runtime", base_codec::json_str("claude")),
+        ("profile", base_codec::json_str("cc")),
+        ("model", base_codec::json_str("claude-opus-5-5")),
+        ("input", base_codec::json_int(100)),
+        ("output", base_codec::json_int(50)),
+        ("cache_read", base_codec::json_int(0)),
+        ("cache_write", base_codec::json_int(0)),
+        ("cache_write_long", base_codec::json_int(0)),
+        ("calls", base_codec::json_int(1)),
+        ("at", base_codec::json_int(1000 + idx)),
+      ]))
+    }
+    base_codec::json_obj([
+      ("session", base_codec::json_str(KEY)),
+      ("thread", base_codec::json_int64(1L)),
+      ("there", base_codec::json_int64(b_tid)),
+      ("usage", base_codec::json_arr(rows)),
+      ("files", base_codec::json_arr([])),
+      ("threads", base_codec::json_arr([
+        base_codec::json_obj([("id", base_codec::json_int64(1L)), ("surface", base_codec::json_str("chat")), ("channel", base_codec::json_str("CHAT")), ("threadTs", base_codec::json_str("1.1"))]),
+      ])),
+    ])
+  }
+  let lang = host_upkeep::config_lang(w, b)
+  let page1 = make_page(0, 5)
+  let page2 = make_page(5, 5)
+  let (ans1, recount1) = host_upkeep::handover_usage(w, b, "w1", "A", "w1", page1, lang)?
+  debug_assert(recount1 && base_codec::json_stringify(ans1).contains("\"ok\":true"), "usage page 1 ok")
+  let (_, _) = host_upkeep::handover_usage(w, b, "w1", "A", "w1", page1, lang)?
+  let (ans2, recount2) = host_upkeep::handover_usage(w, b, "w1", "A", "w1", page2, lang)?
+  debug_assert(recount2 && base_codec::json_stringify(ans2).contains("\"ok\":true"), "usage page 2 ok")
+  match sql_db::Db::attach(b + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let row = match db.first("SELECT COUNT(*) AS c, COALESCE(SUM(input),0) AS inp, COALESCE(SUM(output),0) AS outp FROM usage WHERE session=?1", [base_codec::json_str(KEY)]) {
+        Ok(Some(r)) => r
+        _ => { db.close(); return Err("usage sum query failed") }
+      }
+      let cnt = match sql_db::row_val(row, "c") { Num(n, _) => n.to_int(); _ => 0 }
+      let inp = match sql_db::row_val(row, "inp") { Num(n, _) => n.to_int(); _ => 0 }
+      let outp = match sql_db::row_val(row, "outp") { Num(n, _) => n.to_int(); _ => 0 }
+      db.close()
+      debug_assert(cnt == 10 && inp == 1000 && outp == 500, "exact idempotent usage sum: " + cnt.to_string() + "/" + inp.to_string() + "/" + outp.to_string())
+    }
+    Err(e) => return Err(e.message)
+  }
+
+  // 3) Mutate workspace on B, seed 48 total kept records on A, verify O(1) jobs.log append delta, and return B -> A.
+  fs_write(w, ws_b + "/keep.txt", "mutated-on-B-v2")?
+  fs_write(w, ws_b + "/added.txt", "brand-new-on-B")?
+  let _ = station_sys::unlink_under_nofollow(ws_b, "remove.txt")
+  w5_seed_kept_records(w, a, 8, 48)?
+  let s1 = match station_sys::read_file_strict(log_path) { Ok(bs) => bs.length(); Err(_) => 0 }
+  host_upkeep::move_jobs_set_moved(a, KEY + "#dev", fresh_job, "B")?
+  host_upkeep::move_jobs_delete(a, KEY + "#dev")?
+  let delta_many = match station_sys::read_file_strict(log_path) { Ok(bs) => bs.length(); Err(_) => 0 } - s1
+  debug_assert(delta_few > 0 && delta_few == delta_many, "O(1) jobs.log append across 8 vs 48 records: " + delta_few.to_string() + " vs " + delta_many.to_string())
+
+  w7b_run_handover(w, b, "B", a, "A", "alpha", "h-w5-in", [KEY], false)?
+  debug_assert(said(one(a, "SELECT ws AS v FROM sessions WHERE key=?1")) == "null", "A restored to home")
+  debug_assert(said(one(a, "SELECT COUNT(*) AS v FROM handed_over WHERE session=?1")) == "0", "A handed_over cleared")
+  debug_assert(fs_read(w, ws_a + "/keep.txt").unwrap_or("") == "mutated-on-B-v2", "keep.txt diffed back to A")
+  debug_assert(fs_read(w, ws_a + "/added.txt").unwrap_or("") == "brand-new-on-B", "added.txt arrived back on A")
+  debug_assert(!w7b_file_exists(ws_a + "/remove.txt"), "deleted remove.txt removed on A")
+  match sql_db::Db::attach(a + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let tid = match db.first("SELECT id FROM threads WHERE home=?1", [base_codec::json_str(KEY)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+        _ => 0L
+      }
+      let cnt = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=?1", [sql_db::int64_to_json(tid)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => 0 }
+        _ => 0
+      }
+      let edits = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=?1 AND kind='edit' AND ts IS NULL", [sql_db::int64_to_json(tid)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => 0 }
+        _ => 0
+      }
+      db.close()
+      debug_assert(cnt >= 3 && edits == 1, "entries and NULL-ts edit preserved once on A: " + cnt.to_string() + "/" + edits.to_string())
+    }
+    Err(e) => return Err(e.message)
+  }
+
+  // 4) Live-key collision refusal naming target station C.
+  let c = root + "/gamma"
+  station_dir(w, c, true)?
+  let ws_c = c + "/sessions/chat/c-1/workspace"
+  fs_write(w, ws_c + "/sentinel.txt", "live-on-C")?
+  match w7b_run_handover(w, a, "A", c, "C", "gamma", "h-collision", [KEY], false) {
+    Ok(_) => return Err("expected live-key collision to be refused")
+    Err(e) => debug_assert(e.contains("C") && (e.contains("already") || e.contains("live")), "expected liveThere refusal naming C, got: " + e)
+  }
+  debug_assert(fs_read(w, ws_c + "/sentinel.txt").unwrap_or("") == "live-on-C", "live target C untouched")
+  debug_assert(said(one(a, "SELECT ws AS v FROM sessions WHERE key=?1")) == "null", "source A stays live")
+  Ok(())
+}

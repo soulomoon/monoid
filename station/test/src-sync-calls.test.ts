@@ -222,14 +222,15 @@ test("the platform's lookups on the main thread are asked only before the statio
     findCommand: { at: { "src/adb/link.ts": 1 }, marked: true },
     browsers: { at: { "src/browser/chrome.ts": 1 }, marked: true },
     // stillfail-job written as Jobs is made.
-    makeCommand: { at: { "src/jobs/jobs.ts": 1 }, marked: false },
+    makeCommand: { at: {}, marked: false },
+    installJobCommand: { at: { "src/jobs/jobs.ts": 1 }, marked: false },
   };
   const counted: Record<string, Record<string, number>> = {};
   const unmarked: string[] = [];
   for (const { file, lines } of await sources()) {
     if (file.startsWith("src/platform/")) continue;
     for (const l of lines) {
-      for (const [, name] of l.code.matchAll(/\bplatform\??\.(posixShell|findCommand|browsers|makeCommand)\b(?!Soon)/g)) {
+      for (const [, name] of l.code.matchAll(/\bplatform\??\.(posixShell|findCommand|browsers|makeCommand|installJobCommand)\b(?!Soon)/g)) {
         (counted[name!] ??= {})[file] = ((counted[name!] ??= {})[file] ?? 0) + 1;
         if (allowed[name!]!.marked && !l.marked) unmarked.push(at(l));
       }

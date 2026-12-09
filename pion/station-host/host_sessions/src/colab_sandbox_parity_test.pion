@@ -1,0 +1,119 @@
+// Production parity test for station/test/colab-sandbox.test.ts:
+// Exercises `colab_command` spec generation, workspace/sandbox/worker gating,
+// and live subprocess execution (streaming stdout/stderr + failure exit teardown) of the generated command.
+
+import "base_codec"
+import "host_shim"
+import "station_jobs"
+import "station_sys"
+
+fn run_colab_cmd_live(cmd : String, ev_id : Int64) -> (Int, String, String) {
+  let opts = station_sys::SpawnOptions::{
+    program: "/bin/sh",
+    args: ["-c", cmd],
+    env: None,
+    cwd: "",
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  let cp = match station_sys::proc_spawn(ev_id, opts) { Ok(c) => c; Err(e) => panic("spawn colab cmd: " + e) }
+  let mut out = ""
+  let mut err = ""
+  let mut exit_code = -1
+  let mut got_exit = false
+  let mut stdout_eof = false
+  let mut stderr_eof = false
+  let deadline = host_shim::now_ms() + 10000L
+  while host_shim::now_ms() < deadline && !(got_exit && stdout_eof && stderr_eof) {
+    match host_shim::wait(25L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == ev_id => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(b)) => { out = out + b.to_string() }
+          Some(station_sys::SysEvent::ProcStderr(b)) => { err = err + b.to_string() }
+          Some(station_sys::SysEvent::ProcStdoutEof) => { stdout_eof = true }
+          Some(station_sys::SysEvent::ProcStderrEof) => { stderr_eof = true }
+          Some(station_sys::SysEvent::ProcExit(st)) => { exit_code = st.code; got_exit = true }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  let _ = cp.close()
+  (exit_code, out, err)
+}
+
+test "parity(colab-sandbox): colab_command builds spec, enforces workspace/worker guards, and executes bridge subprocess" {
+  let root = station_sys::tmpdir() + "/sf-colab-sbx-" + clock_monotonic_us().to_string()
+  let data = root + "/data"
+  let assets = root + "/app/station"
+  let node_bin_dir = root + "/app/node/bin"
+  let prof_home = data + "/homes/colab1"
+  debug_assert(station_sys::mkdir_p(data + "/mesh"), "mkdir mesh")
+  debug_assert(station_sys::mkdir_p(prof_home), "mkdir prof home")
+  debug_assert(station_sys::mkdir_p(assets), "mkdir assets")
+  debug_assert(station_sys::mkdir_p(node_bin_dir), "mkdir node bin")
+
+  let cloud_json = "{\"workspace\":\"ws1\",\"station\":\"st1\"}"
+  debug_assert(station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()), "write cloud.json")
+  debug_assert(station_sys::write_file_atomic(prof_home + "/colab-auth.json", "{\"refresh_token\":\"tok\"}".to_bytes()), "write colab-auth.json")
+  let cfg_json = "{\"profiles\":[{\"id\":\"colab1\",\"access\":{\"kind\":\"service\",\"service\":\"colab\"},\"home\":\"" + prof_home + "\"}],\"sandboxes\":[{\"name\":\"colab-g4\",\"kind\":\"colab\",\"gpu\":\"G4\"}]}"
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", cfg_json.to_bytes()), "write config.json")
+
+  let place = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws1")),
+    ("sandbox", base_codec::json_str("colab-g4")),
+    ("session", base_codec::json_str("chat-1")),
+    ("back", base_codec::json_arr([base_codec::json_str("out.txt")])),
+  ])
+
+  // Missing worker binary/script is refused cleanly.
+  match colab_command(data, assets, place, "echo ok", "/work", [8080], data + "/lost") {
+    Err(e) => debug_assert(e.contains("Colab worker is unavailable"), "expected worker unavailable, got: " + e)
+    Ok(cmd) => panic("expected missing worker refusal, got: " + cmd)
+  }
+
+  // Create executable fake node & colab-sandbox.mjs to verify subprocess invocation, streaming, and failure teardown.
+  let fake_node = node_bin_dir + "/node"
+  let fake_node_src = "#!/bin/sh\nscript=\"$1\"\nshift\nexec /bin/sh \"$script\" \"$@\"\n"
+  debug_assert(station_sys::write_file_atomic(fake_node, fake_node_src.to_bytes()), "write fake node")
+  let _ = station_sys::chmod(fake_node, 493)
+
+  let fake_worker = assets + "/colab-sandbox.mjs"
+  let fake_worker_src = "#!/bin/sh\nmode=\"$1\"\nspec=\"$2\"\nprintf 'mode=%s\\n' \"$mode\"\nprintf 'spec=%s\\n' \"$spec\"\ncase \"$spec\" in\n  *FAIL_TEARDOWN*) printf 'teardown=err\\n' >&2; exit 42 ;;\nesac\nprintf 'stream=ok\\n'\nexit 0\n"
+  debug_assert(station_sys::write_file_atomic(fake_worker, fake_worker_src.to_bytes()), "write fake worker")
+  let _ = station_sys::chmod(fake_worker, 493)
+
+  // Unknown sandbox refused.
+  let bad_place = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws1")),
+    ("sandbox", base_codec::json_str("colab-missing")),
+    ("session", base_codec::json_str("chat-1")),
+  ])
+  match colab_command(data, assets, bad_place, "echo ok", "/work", [], data + "/lost") {
+    Err(e) => debug_assert(e.contains("no Colab sandbox colab-missing"), "expected unknown sandbox err, got: " + e)
+    Ok(cmd) => panic("expected unknown sandbox refusal, got: " + cmd)
+  }
+
+  // Valid command builds quoted invocation with spec JSON and streams stdout cleanly.
+  let ok_cmd = match colab_command(data, assets, place, "echo hello", "/work", [8080], data + "/lost") {
+    Ok(c) => c
+    Err(e) => panic("expected ok colab_command, got: " + e)
+  }
+  debug_assert(ok_cmd.contains("colab-sandbox.mjs") && ok_cmd.contains("\"gpu\":\"G4\"") && ok_cmd.contains("\"ports\":[8080]"), "spec encoded in cmd: " + ok_cmd)
+  let (code1, out1, _err1) = run_colab_cmd_live(ok_cmd, 991201L)
+  debug_assert(code1 == 0 && out1.contains("mode=run") && out1.contains("stream=ok"), "bridge streaming exit=0: code=" + code1.to_string() + " out=" + out1)
+
+  // Failure command propagates non-zero exit code and stderr teardown message.
+  let fail_cmd = match colab_command(data, assets, place, "FAIL_TEARDOWN", "/work", [], data + "/lost") {
+    Ok(c) => c
+    Err(e) => panic("expected fail colab_command, got: " + e)
+  }
+  let (code2, _out2, err2) = run_colab_cmd_live(fail_cmd, 991202L)
+  debug_assert(code2 == 42 && err2.contains("teardown=err"), "bridge failure teardown: code=" + code2.to_string() + " err=" + err2)
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

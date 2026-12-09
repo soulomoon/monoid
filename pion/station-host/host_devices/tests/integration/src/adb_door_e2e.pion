@@ -1,0 +1,275 @@
+import "adb_proto"
+import "base_codec"
+import "grant_proto"
+import "host_devices"
+import "host_runtime"
+import "proc"
+import "station_sys"
+
+fn adb_door_read_all(w : World, fd : Int) -> String {
+  let out = StringBuilder()
+  while true {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { break }
+    out.write_string(chunk)
+  }
+  out.to_string()
+}
+
+fn adb_door_through(w : World, port : Int, ask : String) -> String {
+  let cfd = tcp_connect(w, "127.0.0.1", port)
+  debug_assert(cfd >= 0, "tcp_connect door port " + port.to_string())
+  debug_assert(tcp_write(w, cfd, ask) == ask.length(), "write ask")
+  let _ = host_runtime::shutdown_write(cfd)
+  let got = adb_door_read_all(w, cfd)
+  tcp_close(w, cfd)
+  got
+}
+
+// Parity E2E for `station/test/adb-door.test.ts` lines 70-143:
+// 1. Live loopback door forwards half-close to backend server and returns OKAY<payload>, or FAIL on refusal.
+// 2. Real child process in session's own workspace directory is admitted (OKAY), while a child process
+//    in another directory is refused with FAIL<len>this phone is granted to another chat...
+// 3. Gone backend server returns FAIL0034this chat's adb server is gone: call phone_use again.
+fn test_adb_door_half_close_cwd_and_gone_server(w : World) -> Unit {
+  let base_dir = station_sys::tmpdir() + "/sf-adb-door-e2e-" + clock_monotonic_us().to_string()
+  let own_dir = base_dir + "/own"
+  let other_dir = base_dir + "/other"
+  debug_assert(fs_mkdir_p(w, own_dir), "mkdir own")
+  debug_assert(fs_mkdir_p(w, other_dir), "mkdir other")
+  let db = base_dir + "/door.db"
+
+  let store = match host_devices::DevicesStore::open(db, "ws-door") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.upsert_session("sess-door", own_dir, Some("ws-door"), None).is_ok(), "upsert sess-door")
+  let now_ms = clock_now_ms(w)
+  let now_secs = now_ms / 1000L
+  for gid in ["g-door-hc", "g-door-cwd", "g-door-gone"] {
+    let pending = grant_proto::PhoneRequestRecord::{
+      id: gid,
+      session: "sess-door",
+      chat: "CHAT/door",
+      owner: "pat@example.com",
+      reason: "adb door e2e",
+      at: now_secs,
+      status: grant_proto::GrantStatus::Pending,
+      grant_scope: Some(grant_proto::GrantScope::Hour),
+      exp: None,
+      thread: Some(1L),
+      card_ts: Some("100.1"),
+      why: None,
+      last_used_at: None,
+      signed: None,
+      link: None,
+      told_link: None,
+    }
+    debug_assert(store.create_phone_request(pending).is_ok(), "create pending " + gid)
+    let granted = grant_proto::PhoneRequestRecord::{
+      ..pending,
+      status: grant_proto::GrantStatus::Granted,
+      exp: Some(now_secs + 3600L),
+      last_used_at: Some(now_ms),
+    }
+    debug_assert(store.decide_phone_request_atomic(granted, None).is_ok(), "approve grant " + gid)
+  }
+  store.close()
+
+  let token = host_runtime::CancelToken::new()
+  scope(w, fn(s : Scope) -> Unit {
+    let svc = match host_devices::DevicesService::start(
+      w,
+      s,
+      host_devices::DevicesConfig::{ db_path: db, home_workspace: "ws-door", self_pid: -1 },
+      token,
+    ) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+
+    // 1. Half-close backend server: reads until client EOF, then replies "OKAY" + received payload.
+    let hc_lfd = tcp_listen(w, "127.0.0.1", 0)
+    debug_assert(hc_lfd >= 0, "hc tcp_listen")
+    let hc_port = tcp_local_port(w, hc_lfd)
+    spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, hc_lfd)
+      if cfd >= 0 {
+        let req = adb_door_read_all(w, cfd)
+        let _ = tcp_write(w, cfd, "OKAY" + req)
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, hc_lfd)
+    })
+
+    // Admit via runner PID (current process) for half-close check.
+    let my_pid = host_devices::os_self_pid()
+    let hc_door = match svc.open_grant_door("g-door-hc", "ws-door", hc_port, [my_pid]) {
+      Ok(p) => p
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let hc_got = adb_door_through(w, hc_door, "000chost:version")
+    debug_assert(hc_got == "OKAY000chost:version", "half-close forward got: " + hc_got)
+
+    // 2. Real child process CWD admission: own_dir admitted (OKAY), other_dir refused (FAIL).
+    let cwd_lfd = tcp_listen(w, "127.0.0.1", 0)
+    debug_assert(cwd_lfd >= 0, "cwd tcp_listen")
+    let cwd_port = tcp_local_port(w, cwd_lfd)
+    spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, cwd_lfd)
+      if cfd >= 0 {
+        let _ = tcp_read(w, cfd, 64)
+        let _ = tcp_write(w, cfd, "OKAY")
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, cwd_lfd)
+    })
+    let cwd_door = match svc.open_grant_door("g-door-cwd", "ws-door", cwd_port, []) {
+      Ok(p) => p
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let run_child = fn(cwd : String) -> String {
+      let js = "const c=require('node:net').connect({host:'127.0.0.1',port:" + cwd_door.to_string() + "},()=>c.write('000chost:version'));c.on('data',(b)=>process.stdout.write(b));"
+      let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd }
+      let child = match proc::child_spawn(w, ["node", "-e", js], opts) {
+        Ok(c) => c
+        Err(e) => panic("spawn node child: " + e)
+      }
+      proc::child_close_stdin(w, child)
+      let out = StringBuilder()
+      let deadline = clock_monotonic_us() + 5000000L
+      while clock_monotonic_us() < deadline {
+        match proc::child_read_stdout_timeout(w, child, 4096, 50) {
+          Ok(Data(bs)) if bs.length() > 0 => out.write_string(bs.to_string())
+          Ok(Eof) => break
+          _ => ()
+        }
+        match proc::child_try_wait(w, child) {
+          Ok(Some(_)) => break
+          _ => ()
+        }
+      }
+      while true {
+        match proc::child_read_stdout_timeout(w, child, 4096, 10) {
+          Ok(Data(bs)) if bs.length() > 0 => out.write_string(bs.to_string())
+          _ => break
+        }
+      }
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+      out.to_string()
+    }
+    let own_out = run_child(own_dir)
+    debug_assert(own_out == "OKAY", "child in own_dir admitted, got: " + own_out)
+    let other_out = run_child(other_dir)
+    debug_assert(
+      other_out.starts_with("FAIL") && other_out.contains("granted to another chat"),
+      "child in other_dir refused, got: " + other_out,
+    )
+
+    // 3. Production MCP `serverPort` Unix backend (`run_grant_door_loop_unix` at `phone_grant_door.pion:661`):
+    //    Start a dedicated grant adb server via `ask_phone_grant_mcp_json`, verify live Unix door forwarding,
+    //    then unlink the private Unix socket while the daemon stays alive and assert the exact ADB FAIL frame.
+    let fake_adb = base_dir + "/fake-door-adb.sh"
+    let sock_file = base_dir + "/unix-sock.path"
+    let adb_script =
+    "#!/bin/sh\n" +
+    "if [ \"$1\" = \"server\" ] && [ \"$2\" = \"nodaemon\" ]; then\n" +
+    "  SOCK=\"${ADB_SERVER_SOCKET#localfilesystem:}\"\n" +
+    "  printf '%s' \"$SOCK\" > '" + sock_file + "'\n" +
+    "  exec node -e 'const net=require(\"net\"),fs=require(\"fs\");const p=process.argv[1];try{fs.unlinkSync(p)}catch{};const s=net.createServer(c=>{c.on(\"error\",()=>{});c.on(\"data\",()=>c.end(\"OKAY\"));});s.on(\"error\",()=>{});s.listen(p);process.on(\"SIGTERM\",()=>{s.close();process.exit(0)});setInterval(()=>{},10000);' \"$SOCK\"\n" +
+    "fi\n" +
+    "exit 0\n"
+    debug_assert(fs_write(w, fake_adb, adb_script).is_ok(), "write fake door adb")
+    let _ = chmod(fake_adb.as_cstr(), 493)
+    let _ = setenv("STILLFAIL_ADB".as_cstr(), fake_adb.as_cstr(), 1)
+    let (p_cli, p_srv) = loopback_pair(w)
+    let share_line = adb_proto::AdbHeadEnvelope::{
+      adb: adb_proto::AdbShareAsk::{
+        op: adb_proto::AdbOp::Share,
+        phone: Some("aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344"),
+        device: Some("Pixel Door"),
+        android: Some("15"),
+        package_name: Some("surf.cue.comma"),
+        adbd: Some(false),
+        pair: None,
+        connect: None,
+        code: None,
+      },
+    }.to_json() + "\n"
+    debug_assert(tcp_write(w, p_cli, share_line) == share_line.length(), "write share line")
+    let _ = host_runtime::shutdown_write(p_cli)
+    let hch : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(4)
+    let pkey = "ws-door/sub-pat/aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344"
+    debug_assert(svc.share_phone_reverse(p_srv, pkey, "pat@example.com", "Pat", "ws-door", hch).is_ok(), "share phone reverse")
+    debug_assert(svc.push_phone_state(pkey, "connected", "ready").is_ok(), "push connected")
+
+    let mcp_json = match svc.ask_phone_grant_mcp_json("sess-door", "ws-door", "pat@example.com", "{\"reason\":\"mcp unix door\"}", now_ms) {
+      Ok(j) => j
+      Err(e) => { debug_assert(false, "mcp door ask failed: " + e); return }
+    }
+    let mcp_port = match base_codec::json_parse(mcp_json) {
+      Ok(j) => match base_codec::json_get(j, "serverPort") {
+        Some(Num(n, _)) => n.to_int()
+        _ => 0
+      }
+      Err(_) => 0
+    }
+    debug_assert(mcp_port > 0, "MCP returned real serverPort > 0: " + mcp_json)
+    let unix_sock = match fs_read(w, sock_file) {
+      Ok(s) => s.trim()
+      Err(e) => { debug_assert(false, "read unix sock path: " + e); return }
+    }
+    debug_assert(unix_sock != "", "recorded private unix socket path")
+    // Unlink private Unix socket while fake adb daemon stays alive so run_grant_door_loop_unix hits unix_connect_path < 0.
+    let _ = fs_remove(w, unix_sock)
+    let run_mcp_child = fn(cwd : String) -> String {
+      let js = "const c=require('node:net').connect({host:'127.0.0.1',port:" + mcp_port.to_string() + "},()=>c.write('000chost:version'));c.on('data',(b)=>process.stdout.write(b));"
+      let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd }
+      let child = match proc::child_spawn(w, ["node", "-e", js], opts) {
+        Ok(c) => c
+        Err(e) => panic("spawn mcp node child: " + e)
+      }
+      proc::child_close_stdin(w, child)
+      let out = StringBuilder()
+      let deadline = clock_monotonic_us() + 5000000L
+      while clock_monotonic_us() < deadline {
+        match proc::child_read_stdout_timeout(w, child, 4096, 50) {
+          Ok(Data(bs)) if bs.length() > 0 => out.write_string(bs.to_string())
+          Ok(Eof) => break
+          _ => ()
+        }
+        match proc::child_try_wait(w, child) {
+          Ok(Some(_)) => break
+          _ => ()
+        }
+      }
+      while true {
+        match proc::child_read_stdout_timeout(w, child, 4096, 10) {
+          Ok(Data(bs)) if bs.length() > 0 => out.write_string(bs.to_string())
+          _ => break
+        }
+      }
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+      out.to_string()
+    }
+    let gone_got = run_mcp_child(own_dir)
+    debug_assert(
+      gone_got == "FAIL0034this chat's adb server is gone: call phone_use again",
+      "MCP unix-backend gone frame got: " + gone_got,
+    )
+    tcp_close(w, p_cli)
+    let _ = unsetenv("STILLFAIL_ADB".as_cstr())
+    let _ = fs_remove(w, fake_adb)
+    let _ = fs_remove(w, sock_file)
+
+    svc.stop()
+  })
+
+  cleanup_db(w, db)
+  let _ = fs_remove(w, own_dir)
+  let _ = fs_remove(w, other_dir)
+  let _ = fs_remove(w, base_dir)
+  io_println(w, "PASS 10: adb-door live loopback half-close, real child CWD admission, and gone-server FAIL frame")
+}

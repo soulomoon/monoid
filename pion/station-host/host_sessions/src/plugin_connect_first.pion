@@ -1,0 +1,636 @@
+// A connect plugin's connect no claim of which this station knows (plugin_connects.pion): claimed by one station of the
+// workspace, and started there only once no station that can be reached could run it beside it.
+//
+// The other full stations are asked whether they hold it or could run it (`connect.holds`: `holds`, `runs`). One that
+// holds it gives its claim and nothing is claimed here. Otherwise only the leader of those that could run it, this one
+// among them (`host_upkeep::plugin_connect_leader`), claims it; the others leave it to that one. A claim made here is
+// sent to every other full station in a `connect.directory` begun after it was written, and the claim each keeps is
+// taken back (`fence`): it starts only once every station that answers anything answered the fence and the claim still
+// stands here. Of two stations that both claimed it (each seeing only itself), the second to write sees the first's
+// claim in the first's fence, or the first's in its own: one claim stands on both, and only its station starts it.
+//
+// A station that has not answered a fence is asked again with a backoff while it still answers `connect.holds`, and is
+// let be once it answers nothing (cut off: each side runs what it holds, the directory asked of it again with the
+// exchanges' backoff until they exchange, and the claim that loses then is drained before that exchange is answered).
+// A claim whose fence has not gone through is kept in `plugin-claims-unfenced.json` too, so a process after this one
+// fences it before it starts it. A connect left to a leader that has not claimed it by `PLUGIN_CLAIM_DEFER_MS` is asked about again, that
+// leader left out of the next choice. Every wait is a deadline of its own (`plugin_claim_due`), never a look on a timer,
+// on the monotonic clock.
+
+import "base_codec"
+import "host_mesh"
+import "host_plugins"
+import "host_runtime"
+import "host_upkeep"
+import "station_sys"
+
+// How a first claim asks the workspace's other full stations (on the mesh: `plane_claim_ways`; tests answer in memory).
+struct PluginClaimWays {
+  // the other full stations of the connect's workspace (None: the roster not had in time)
+  peers : () -> Option[Array[String]]
+  // `connect.holds` of the connect asked of these at once, bounded: the stations that answered, each with its answer
+  // (None: it refused the ask, so it is reached all the same)
+  holds : (Array[String]) -> Array[(String, Option[base_codec::Json])]
+  // this station's claim of the connect (none: no claim) sent to these at once in a `connect.directory` begun now, the
+  // claim each keeps after merging it taken in here, bounded: the stations that answered, each with whether its answer
+  // confirms the fence (`plugin_fence_confirms`)
+  fence : (Array[String]) -> Array[(String, Bool)]
+  // a claim was written here (the directory's version moved on: `MoveHandle::dir_changed`)
+  wrote : () -> Unit
+  // these stations answered nothing: the directory asked of them again with the exchanges' backoff
+  // (`MoveHandle::exchanged`), so a claim each side holds is settled once they reach each other
+  unreached : (Array[String]) -> Unit
+  // the clock waits are kept on (`plugin_claim_now`)
+  clock : () -> Int64
+  // the station is stopping: nothing more asked or claimed
+  stopped : () -> Bool
+}
+
+enum PluginClaimed {
+  // held here: to be started (with the claim made here just now, to be told the workspace's stations)
+  Held(Option[base_codec::Json])
+  // another station holds it, or its claim is on its way here
+  Elsewhere
+  // nothing to start yet: looked at again by `until` at the latest (`fresh`: a wake for it wanted), with a claim made
+  // here meanwhile to be told
+  Waiting(Int64, Bool, Option[base_codec::Json])
+}
+
+// What a connect waits for here: the leader it was left to (`leader`, those waited out before it in `skipped`), or the
+// stations a claim made here has still to reach before it starts (`unfenced`, asked again after `backoff`).
+struct PluginClaimWait {
+  until : Int64
+  leader : String
+  skipped : Array[String]
+  unfenced : Array[String]
+  backoff : Int64
+}
+
+// How long a connect is left to the leader of the stations that could run it before it is asked about again without
+// that leader: one that is up claims it as it first looks, within its own asks.
+let PLUGIN_CLAIM_DEFER_MS : Int64 = 15000L
+
+// A fence a station that still answers has not answered is asked again after this, twice as long each time up to
+// `PLUGIN_FENCE_RETRY_MOST_MS`.
+let PLUGIN_FENCE_RETRY_MS : Int64 = 1000L
+
+let PLUGIN_FENCE_RETRY_MOST_MS : Int64 = 60000L
+
+// The most `connect.directory` pages one station is asked in a fence before the connect's place is reached.
+let PLUGIN_FENCE_PAGES : Int = 32
+
+/// The clock every wait of a first claim is kept on: monotonic, so a wall clock set back holds nothing for longer.
+fn plugin_claim_now() -> Int64 { clock_monotonic_us() / 1000L }
+
+// Closed as the connects are drained: every wait for a connect's time ends at once.
+let PLUGIN_CLAIM_DUE_STOP : Channel[Bool] = Channel::new(1)
+
+// The asks of a first claim under way (one at a time, on the connects' thread): closed as the connects are drained, so
+// none is waited for longer.
+let PLUGIN_CLAIM_ASKING : Mutex[Array[host_mesh::ReplyQueue]] = Mutex::new([])
+
+// Wakes the connects' thread once `until` is past, unless the station stops first.
+fn plugin_claim_due(until : Int64) -> Unit {
+  let left = until - plugin_claim_now()
+  match PLUGIN_CLAIM_DUE_STOP.recv_timeout(if left > 0L { left } else { 0L }) {
+    Ok(None) => ()
+    _ => host_plugins::connects_changed()
+  }
+}
+
+// The connects are being drained: no wait or ask of a first claim goes on.
+fn plugin_claims_stop() -> Unit {
+  PLUGIN_CLAIM_DUE_STOP.close()
+  let asking = PLUGIN_CLAIM_ASKING.lock()
+  for q in asking { q.close() }
+  asking.clear()
+  PLUGIN_CLAIM_ASKING.unlock()
+}
+
+fn plugin_claim_key(ws : String, id : String) -> String { ws + "\n" + id + "\n" }
+
+let UNFENCED_FILE : String = "plugin-claims-unfenced.json"
+
+/// The claims made here whose fence has not gone through, by `plugin_claim_key`: the `claimHash` of each (`pending`:
+/// being written). None where the file is there but cannot be read: every claim kept here is taken as not fenced.
+fn plugin_unfenced_of(data : String) -> Option[Map[String, String]] {
+  let out : Map[String, String] = Map::new()
+  let bytes = match station_sys::read_file_strict(data + "/" + UNFENCED_FILE) {
+    Ok(b) => b
+    Err(station_sys::StrictReadErr::NotFound) => return Some(out)
+    Err(_) => return None
+  }
+  match base_codec::json_parse(bytes.to_string()) {
+    Ok(j) => match prop(j, "claims") {
+      Obj(fs) => {
+        for f in fs {
+          let (k, v) = f
+          match v {
+            Str(h) => out.set(k, h)
+            _ => return None
+          }
+        }
+        Some(out)
+      }
+      _ => None
+    }
+    Err(_) => None
+  }
+}
+
+/// A claim made here kept as not fenced yet (`hash`, `pending` before it is written), or let go of (""). One that cannot
+/// be read is set aside first (`.bad`), never written over, and every claim held here (`here`) marked anew in it.
+fn plugin_unfenced_put(data : String, here : String, key : String, hash : String) -> Result[Unit, String] {
+  let path = data + "/" + UNFENCED_FILE
+  let mut rebuilt = false
+  let kept = match plugin_unfenced_of(data) {
+    Some(m) => m
+    None => {
+      // (set aside: written anew whatever this one change is, or the marks rebuilt would be lost)
+      rebuilt = true
+      if !station_sys::rename(path, path + ".bad") { return Err("the unreadable " + UNFENCED_FILE + " could not be set aside") }
+      let anew : Map[String, String] = Map::new()
+      for x in host_upkeep::plugin_connect_held_hashes(data, here) {
+        let (ws, id, h) = x
+        anew.set(plugin_claim_key(ws, id), h)
+      }
+      anew
+    }
+  }
+  if !rebuilt && kept.get(key).unwrap_or("") == hash { return Ok(()) }
+  if hash == "" {
+    let _ = kept.remove(key)
+  } else {
+    kept.set(key, hash)
+  }
+  let fs : Array[(String, base_codec::Json)] = []
+  for k in kept.keys() { fs.push((k, base_codec::json_str(kept.get(k).unwrap_or("")))) }
+  host_upkeep::write_private(path, base_codec::json_stringify(base_codec::json_obj([("v", base_codec::json_int(1)), ("claims", base_codec::json_obj(fs))])) + "\n")
+}
+
+// Whether the claim of plugin `id`'s connect of `ws` this station keeps is one made here whose fence has not gone
+// through (marked so, being written, or the marks unreadable: fenced again rather than run unfenced); a mark of a claim
+// no longer this station's let go of.
+fn plugin_unfenced(data : String, here : String, ws : String, id : String) -> Bool {
+  let key = plugin_claim_key(ws, id)
+  let mine = host_upkeep::plugin_connect_holder(data, ws, id) == here
+  match plugin_unfenced_of(data) {
+    None => mine
+    Some(m) => match m.get(key) {
+      Some(h) if mine && (h == "pending" || h == host_upkeep::plugin_connect_claim_hash(data, ws, id)) => true
+      Some(_) => {
+        let _ = plugin_unfenced_put(data, here, key, "")
+        false
+      }
+      None => false
+    }
+  }
+}
+
+fn plugin_said(a : base_codec::Json, k : String) -> Bool { prop(a, k) is Bool(true) }
+
+fn plugin_as_said(data : String, here : String, ws : String, id : String) -> PluginClaimed {
+  if host_upkeep::plugin_connect_holder(data, ws, id) == here { PluginClaimed::Held(None) } else { PluginClaimed::Elsewhere }
+}
+
+/// What this station's own directory settles of plugin `id`'s connect of `ws` with nothing asked of another station:
+/// a claim known here and no fence of one made here still under way, or a wait not past its time. None: ask.
+fn plugin_claim_local(data : String, here : String, ws : String, id : String, waits : Map[String, PluginClaimWait], now : Int64, started : Bool = false) -> Option[PluginClaimed] {
+  let key = plugin_claim_key(ws, id)
+  let wait = waits.get(key)
+  match wait {
+    Some(x) if x.unfenced.length() > 0 => {
+      if host_upkeep::plugin_connect_holder(data, ws, id) != here {
+        let _ = waits.remove(key)
+        return Some(PluginClaimed::Elsewhere)
+      }
+      return if now < x.until { Some(PluginClaimed::Waiting(x.until, false, None)) } else { None }
+    }
+    _ => ()
+  }
+  if host_upkeep::plugin_connect_known(data, ws, id) {
+    // (one made here whose fence a process before did not see through: fenced before it starts; one running in this
+    // process went through it)
+    if !started && plugin_unfenced(data, here, ws, id) {
+      return match wait {
+        Some(x) if now < x.until => Some(PluginClaimed::Waiting(x.until, false, None))
+        _ => None
+      }
+    }
+    let _ = waits.remove(key)
+    return Some(plugin_as_said(data, here, ws, id))
+  }
+  match wait {
+    Some(x) if now < x.until => Some(PluginClaimed::Waiting(x.until, false, None))
+    _ => None
+  }
+}
+
+/// Whether this station runs plugin `id`'s connect of `ws` now, claiming it where no station holds it (the file's head).
+fn settle_plugin_claim(data : String, here : String, ws : String, id : String, ways : PluginClaimWays, now : Int64, waits : Map[String, PluginClaimWait]) -> Result[PluginClaimed, String] {
+  match plugin_claim_local(data, here, ws, id, waits, now) {
+    Some(r) => return Ok(r)
+    None => ()
+  }
+  if (ways.stopped)() { return Ok(PluginClaimed::Elsewhere) }
+  let key = plugin_claim_key(ws, id)
+  let wait = waits.get(key)
+  // (a claim made here whose fence has not reached every station yet: of those, the ones that still answer asked again)
+  match wait {
+    Some(x) if x.unfenced.length() > 0 => {
+      let still : Array[String] = []
+      for h in (ways.holds)(x.unfenced) {
+        let (p, _) = h
+        if !still.contains(p) { still.push(p) }
+      }
+      if (ways.stopped)() { return Ok(PluginClaimed::Elsewhere) }
+      return Ok(plugin_fenced(data, here, ws, id, ways, waits, x.unfenced, still, None, x.backoff))
+    }
+    _ => ()
+  }
+  // (a claim kept here with a fence not gone through and no wait of this process: every station fenced again)
+  if host_upkeep::plugin_connect_known(data, ws, id) {
+    let peers = match (ways.peers)() {
+      Some(ps) => ps
+      None => return Ok(plugin_roster_missed(ws, id, ways, waits))
+    }
+    let heard : Array[String] = []
+    for h in (ways.holds)(peers) {
+      let (p, _) = h
+      if !heard.contains(p) { heard.push(p) }
+    }
+    if (ways.stopped)() { return Ok(PluginClaimed::Elsewhere) }
+    return Ok(plugin_fenced(data, here, ws, id, ways, waits, peers, heard, None, 0L))
+  }
+  // (left to a leader that has not claimed it: that one left out of the choice from now on)
+  let skipped : Array[String] = []
+  match wait {
+    Some(x) => {
+      for p in x.skipped { skipped.push(p) }
+      if x.leader != "" && x.leader != here && !skipped.contains(x.leader) { skipped.push(x.leader) }
+    }
+    None => ()
+  }
+  let peers = match (ways.peers)() {
+    Some(ps) => ps
+    None => return Ok(plugin_roster_missed(ws, id, ways, waits))
+  }
+  let online : Array[String] = [here]
+  let heard : Array[String] = []
+  let holders : Array[String] = []
+  for h in (ways.holds)(peers) {
+    let (p, a) = h
+    if p == "" || p == here { continue }
+    if !heard.contains(p) { heard.push(p) }
+    match a {
+      Some(said) => {
+        if plugin_said(said, "holds") && !holders.contains(p) { holders.push(p) }
+        if plugin_said(said, "runs") && !skipped.contains(p) && !online.contains(p) { online.push(p) }
+      }
+      None => ()
+    }
+  }
+  if (ways.stopped)() { return Ok(PluginClaimed::Elsewhere) }
+  // (one holds it whose claim this station has not heard yet: had from it, never claimed beside it)
+  if holders.length() > 0 {
+    let _ = (ways.fence)(holders)
+    let _ = waits.remove(key)
+    return Ok(if host_upkeep::plugin_connect_known(data, ws, id) { plugin_as_said(data, here, ws, id) } else { PluginClaimed::Elsewhere })
+  }
+  // (marked before it is written: a process that ends between the two fences it all the same)
+  if plugin_connect_leader_here(ws, id, here, online) { plugin_unfenced_put(data, here, key, "pending")? }
+  let (held, made) = host_upkeep::plugin_connect_claim(data, here, ws, id, online_full=online)?
+  match made {
+    Some(c) => {
+      (ways.wrote)()
+      let _ = plugin_unfenced_put(data, here, key, field(c, "claimHash"))
+      Ok(plugin_fenced(data, here, ws, id, ways, waits, peers, heard, Some(c), 0L))
+    }
+    None if held || host_upkeep::plugin_connect_known(data, ws, id) => {
+      let _ = waits.remove(key)
+      if !held { let _ = plugin_unfenced_put(data, here, key, "") }
+      Ok(plugin_as_said(data, here, ws, id))
+    }
+    None => {
+      let _ = plugin_unfenced_put(data, here, key, "")
+      let until = now + PLUGIN_CLAIM_DEFER_MS
+      waits.set(key, PluginClaimWait::{ until, leader: host_upkeep::plugin_connect_leader(ws, id, online), skipped, unfenced: [], backoff: 0L })
+      Ok(PluginClaimed::Waiting(until, true, None))
+    }
+  }
+}
+
+// This station's claim of plugin `id`'s connect fenced with every other full station (`peers`): held once each that
+// answers anything (`heard`: `connect.holds` just now, or the fence) confirmed the fence and the claim still stands
+// here; one that answers nothing is cut off. Those that answer and did not confirm it are waited for again after a
+// backoff (`backoff` the last), from when the fence ended.
+fn plugin_fenced(data : String, here : String, ws : String, id : String, ways : PluginClaimWays, waits : Map[String, PluginClaimWait], peers : Array[String], heard : Array[String], made : Option[base_codec::Json], backoff : Int64) -> PluginClaimed {
+  let key = plugin_claim_key(ws, id)
+  let answered = if peers.length() == 0 { [] } else { (ways.fence)(peers) }
+  // (stopping: its asks were cut short, so nothing is settled of them, its mark kept)
+  if (ways.stopped)() { return PluginClaimed::Elsewhere }
+  let now = (ways.clock)()
+  if host_upkeep::plugin_connect_holder(data, ws, id) != here {
+    let _ = waits.remove(key)
+    let _ = plugin_unfenced_put(data, here, key, "")
+    return PluginClaimed::Elsewhere
+  }
+  let confirmed : Array[String] = []
+  let reached : Array[String] = []
+  for x in answered {
+    let (p, ok) = x
+    reached.push(p)
+    if ok { confirmed.push(p) }
+  }
+  let left : Array[String] = []
+  for p in peers { if !confirmed.contains(p) && (heard.contains(p) || reached.contains(p)) && !left.contains(p) { left.push(p) } }
+  let cut : Array[String] = []
+  for p in peers { if !heard.contains(p) && !reached.contains(p) && !cut.contains(p) { cut.push(p) } }
+  if cut.length() > 0 { (ways.unreached)(cut) }
+  if left.length() == 0 {
+    let _ = waits.remove(key)
+    // (its mark not let go of: fenced again by a process after this one, never run unfenced)
+    let _ = plugin_unfenced_put(data, here, key, "")
+    return PluginClaimed::Held(made)
+  }
+  let next = plugin_backoff_next(backoff)
+  waits.set(key, PluginClaimWait::{ until: now + next, leader: "", skipped: [], unfenced: left, backoff: next })
+  PluginClaimed::Waiting(now + next, true, made)
+}
+
+// Whether this station leads `online` for plugin `id`'s connect of `ws` (so it is to write the first claim).
+fn plugin_connect_leader_here(ws : String, id : String, here : String, online : Array[String]) -> Bool {
+  host_upkeep::plugin_connect_leader(ws, id, online) == here
+}
+
+// The workspace's stations not had in time: nothing settled, its mark and wait kept, asked again after a backoff.
+fn plugin_roster_missed(ws : String, id : String, ways : PluginClaimWays, waits : Map[String, PluginClaimWait]) -> PluginClaimed {
+  let key = plugin_claim_key(ws, id)
+  let now = (ways.clock)()
+  match waits.get(key) {
+    Some(x) => {
+      let next = plugin_backoff_next(x.backoff)
+      waits.set(key, PluginClaimWait::{ ..x, until: now + next, backoff: next })
+      PluginClaimed::Waiting(now + next, true, None)
+    }
+    None => {
+      waits.set(key, PluginClaimWait::{ until: now + PLUGIN_FENCE_RETRY_MS, leader: "", skipped: [], unfenced: [], backoff: PLUGIN_FENCE_RETRY_MS })
+      PluginClaimed::Waiting(now + PLUGIN_FENCE_RETRY_MS, true, None)
+    }
+  }
+}
+
+fn plugin_backoff_next(backoff : Int64) -> Int64 {
+  if backoff <= 0L { PLUGIN_FENCE_RETRY_MS } else if backoff * 2L < PLUGIN_FENCE_RETRY_MOST_MS { backoff * 2L } else { PLUGIN_FENCE_RETRY_MOST_MS }
+}
+
+/// Whether a fence's answer confirms it: the station asked keeps no claim of the connect where this one sent none, or
+/// keeps the very claim this one keeps after taking its in (`kept_here`, by `claimHash`). One that took in nothing of
+/// what was sent (the stations it sees are not those this one sees), or keeps one this station did not take in, has not.
+fn plugin_fence_confirms(sent : Bool, theirs : Array[base_codec::Json], kept_here : Option[base_codec::Json]) -> Bool {
+  if theirs.length() == 0 { return !sent && kept_here is None }
+  let hash = match kept_here { Some(k) => field(k, "claimHash"); None => return false }
+  if hash == "" { return false }
+  for c in theirs { if field(c, "claimHash") == hash { return true } }
+  false
+}
+
+/// A fence's pages from one station: its first answer, then the page after each asked (`more`, by its cursor; None: not
+/// answered) until one reaches plugin `id`'s connect's place, `PLUGIN_FENCE_PAGES` at most: the claims of it kept there,
+/// or None.
+fn plugin_fence_follow(id : String, first : base_codec::Json, more : (String) -> Option[base_codec::Json]) -> Option[Array[base_codec::Json]] {
+  let mut a = first
+  let mut pages = 1
+  while true {
+    match plugin_fence_answer(id, a) {
+      Some(x) => return Some(x)
+      None => ()
+    }
+    if pages >= PLUGIN_FENCE_PAGES { return None }
+    let next = match prop(a, "nextCursor") { Str(c) if c != "" => c; _ => return None }
+    match more(next) {
+      Some(n) => a = n
+      None => return None
+    }
+    pages = pages + 1
+  }
+  None
+}
+
+/// The claim of plugin `id`'s connect of `ws` this station's directory keeps.
+fn plugin_claim_here(w : World, data : String, ws : String, id : String) -> Option[base_codec::Json] {
+  for c in host_upkeep::directory_of(w, data, ws) {
+    if field(prop(c, "known"), "origin") == PLUGIN_ORIGIN && field(prop(c, "known"), "id") == id { return Some(c) }
+  }
+  None
+}
+
+/// What a claim written here moves on: the directory's version, so every station told the directory whole before is
+/// told it again (`MoveHandle::rosters_changed`, `told_whole`).
+fn plugin_claim_wrote(moves : Option[MoveHandle]) -> () -> Unit {
+  fn() {
+    match moves {
+      Some(m) => m.dir_changed()
+      None => ()
+    }
+  }
+}
+
+/// What a fence's `connect.directory` answer says of plugin `id`'s connect: the claims of it the station asked keeps
+/// (none: it keeps none), or None where its page does not reach that far (not answered whole).
+fn plugin_fence_answer(id : String, answer : base_codec::Json) -> Option[Array[base_codec::Json]] {
+  let at = host_upkeep::plugin_connect_cursor(id)
+  let mine : Array[base_codec::Json] = []
+  let mut past = false
+  match prop(answer, "claims") {
+    Arr(xs) => {
+      for c in xs {
+        let cursor = field(prop(c, "known"), "origin") + "\u{0}" + field(prop(c, "known"), "id")
+        if cursor == at { mine.push(c) } else if cursor > at { past = true }
+      }
+    }
+    _ => return None
+  }
+  let more = match prop(answer, "nextCursor") { Str(c) => c != ""; _ => false }
+  if mine.length() > 0 || past || !more { Some(mine) } else { None }
+}
+
+// `request` asked of each of `peers` in `ws` at once, `ms` at most for all (none once the connects are drained): the
+// answers that came.
+fn plugin_ask_all(plane : host_mesh::PlaneInbox, ws : String, peers : Array[String], request : base_codec::Json, ms : Int64) -> Array[(String, Option[base_codec::Json])] {
+  let out : Array[(String, Option[base_codec::Json])] = []
+  if peers.length() == 0 { return out }
+  let q = host_mesh::ReplyQueue::new()
+  if !plugin_ask_begin(q) { return out }
+  plane.ask_batch(Some(ws), peers, request, q)
+  let until = plugin_claim_now() + ms
+  let mut heard = 0
+  while heard < peers.length() {
+    let left = until - plugin_claim_now()
+    match q.recv_timeout(if left > 0L { left } else { 0L }) {
+      Ok(Some(r)) => {
+        heard = heard + 1
+        let at = r.token.to_int()
+        match plugin_reply_of(r) {
+          Some(a) if at >= 0 && at < peers.length() => out.push((peers[at], a))
+          _ => ()
+        }
+      }
+      _ => break
+    }
+  }
+  plugin_ask_end()
+  out
+}
+
+/// What a station's reply to a first claim's ask says: its answer, None where it refused the ask (reached all the
+/// same: a station still draining, one that does not take the asker for a full station), or nothing where it was not
+/// reached at all.
+fn plugin_reply_of(r : host_mesh::PeerReply) -> Option[Option[base_codec::Json]] {
+  match r.result {
+    Ok(a) => Some(Some(a.json()))
+    // (never sent: this station not on the mesh yet, or its own queue to that station full. Nothing is known of the
+    // other, so it holds the start back as a refusal does, never taken for cut off)
+    Err(e) if !r.stopped && (e == "peer transport busy" || e.starts_with("peer transport unavailable:")) => Some(None)
+    Err(_) if r.unreached || r.stopped => None
+    Err(_) => Some(None)
+  }
+}
+
+// An ask of a first claim begun (none once the connects are drained): closed as they are.
+fn plugin_ask_begin(q : host_mesh::ReplyQueue) -> Bool {
+  let asking = PLUGIN_CLAIM_ASKING.lock()
+  let stopping = host_runtime::cancelled(PLUGIN_CONNECTS_STOP)
+  if !stopping { asking.push(q) }
+  PLUGIN_CLAIM_ASKING.unlock()
+  !stopping
+}
+
+// (one at a time: what was begun is done)
+fn plugin_ask_end() -> Unit {
+  let asking = PLUGIN_CLAIM_ASKING.lock()
+  asking.clear()
+  PLUGIN_CLAIM_ASKING.unlock()
+}
+
+// What the plane says, `FENCE_MS` at most (`roster`: of `ws`; else of this station): None where it said nothing in
+// time, or the connects are being drained (that wait ended at once).
+fn plugin_plane_answer(plane : host_mesh::PlaneInbox, roster : Bool, ws : String) -> Option[base_codec::Json] {
+  let q = host_mesh::ReplyQueue::new()
+  if !plugin_ask_begin(q) { return None }
+  let to = host_mesh::Reply::{ queue: q, token: 0L, wake: 0L }
+  let _ = if roster { plane.roster_to(Some(ws), to) } else { plane.rosters_to(to) }
+  let out = match q.recv_timeout(FENCE_MS) {
+    Ok(Some(r)) => match r.result { Ok(a) => Some(a.json()); Err(_) => None }
+    _ => None
+  }
+  plugin_ask_end()
+  out
+}
+
+// The full stations of `ws` as the plane's roster says them (None: not had in time).
+fn plugin_full_stations(plane : host_mesh::PlaneInbox, ws : String) -> Option[Array[String]] {
+  match plugin_plane_answer(plane, true, ws) { Some(j) => plugin_roster_stations(j); None => None }
+}
+
+/// The full stations a roster names, only where it is current: one the control plane has not confirmed lately may
+/// lack a station, which a fence would then never ask.
+fn plugin_roster_stations(roster : base_codec::Json) -> Option[Array[String]] {
+  if prop(roster, "current") is Bool(true) { Some(full_station_ids(roster)) } else { None }
+}
+
+/// This station's id and home workspace, as `here_of` says them but within `FENCE_MS` and ended by a drain (None: not
+/// had, so nothing is settled this time).
+fn plugin_here_of(plane : host_mesh::PlaneInbox) -> Option[(String, String)] {
+  match plugin_plane_answer(plane, false, "") { Some(j) => Some((field(j, "station"), field(j, "home"))); None => None }
+}
+
+// What a first claim of plugin `id`'s connect of `ws` asks on the mesh: `connect.holds` within `PROBE_MS`, and a fence
+// as `connect.directory` pages from just before the connect's place, the first carrying this station's claim of it,
+// within `FENCE_MS`; a claim another station keeps taken in as an exchange takes it.
+fn plane_claim_ways(w : World, data : String, plane : host_mesh::PlaneInbox, moves : Option[MoveHandle], box : host_runtime::Mailbox[Request], here : String, home : String, ws : String, id : String) -> PluginClaimWays {
+  PluginClaimWays::{
+    peers: fn() {
+      match plugin_full_stations(plane, ws) {
+        Some(all) => {
+          let out : Array[String] = []
+          for p in all { if p != here && !out.contains(p) { out.push(p) } }
+          Some(out)
+        }
+        None => None
+      }
+    },
+    holds: fn(ps) {
+      let asked = base_codec::json_obj([("method", base_codec::json_str("connect.holds")), ("workspace", base_codec::json_str(ws)), ("connect", plugin_known(id))])
+      plugin_ask_all(plane, ws, ps, asked, PROBE_MS)
+    },
+    fence: fn(ps) {
+      let mine : Array[base_codec::Json] = []
+      match plugin_claim_here(w, data, ws, id) {
+        Some(c) => mine.push(c)
+        None => ()
+      }
+      let page = fn(claims : Array[base_codec::Json], after : String) -> base_codec::Json {
+        base_codec::json_obj([("method", base_codec::json_str("connect.directory")), ("workspace", base_codec::json_str(ws)), ("claims", base_codec::json_arr(claims)), ("after", base_codec::json_str(after))])
+      }
+      let until = plugin_claim_now() + FENCE_MS
+      let out : Array[(String, Bool)] = []
+      // (the roster not had: nothing another station keeps is taken in, so no fence is confirmed)
+      let full = plugin_full_stations(plane, ws).unwrap_or([])
+      for x in plugin_ask_all(plane, ws, ps, page(mine, host_upkeep::plugin_connect_cursor_before(id)), FENCE_MS) {
+        let (p, said) = x
+        // (one that refused the ask is reached, and has not confirmed it)
+        let a = match said {
+          Some(j) => j
+          None => {
+            out.push((p, false))
+            continue
+          }
+        }
+        // (pages on from the cursor it gave, within the same deadline, until the connect's place)
+        let more = fn(after : String) -> Option[base_codec::Json] {
+          let left = until - plugin_claim_now()
+          if left <= 0L { return None }
+          let got = plugin_ask_all(plane, ws, [p], page([], after), left)
+          if got.length() == 0 { return None }
+          let (_, n) = got[0]
+          n
+        }
+        match plugin_fence_follow(id, a, more) {
+          None => out.push((p, false))
+          Some(theirs) => {
+            let merged = if theirs.length() == 0 { Ok(()) } else {
+              match moves {
+                Some(m) => m.merge_claims_with(w, data, plane, box, ws, base_codec::json_arr(theirs), "", here, home, full)
+                None => match host_upkeep::directory_merge_from(w, data, here, home, ws, base_codec::json_arr(theirs), "", fn(st : String) -> Bool { full.contains(st) }) {
+                  Ok((won, _)) => {
+                    if won.length() > 0 { host_plugins::connects_changed() }
+                    Ok(())
+                  }
+                  Err(e) => Err(e)
+                }
+              }
+            }
+            match merged {
+              Ok(_) => out.push((p, plugin_fence_confirms(mine.length() > 0, theirs, plugin_claim_here(w, data, ws, id))))
+              Err(e) => {
+                io_eprintln(w, "plugins: the claim of " + id + " another station keeps not merged: " + e)
+                out.push((p, false))
+              }
+            }
+          }
+        }
+      }
+      out
+    },
+    wrote: plugin_claim_wrote(moves),
+    unreached: fn(ps) {
+      match moves {
+        Some(m) => { for p in ps { m.exchanged(w, p, false) } }
+        None => ()
+      }
+    },
+    clock: fn() { plugin_claim_now() },
+    stopped: fn() { host_runtime::cancelled(PLUGIN_CONNECTS_STOP) },
+  }
+}

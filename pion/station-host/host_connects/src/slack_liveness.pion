@@ -1,0 +1,348 @@
+// Slack Socket Mode ping/quiet liveness (5s ping / 20s stale disconnect, `station/src/slack/surface.ts`)
+// and reconcile / config-change async manifest upgrade tracker (`station/src/slack/index.ts`).
+
+import "base_codec"
+import "host_runtime"
+
+let SLACK_PING_MS : Int64 = 5000L
+let SLACK_STALE_MS : Int64 = 20000L
+
+struct SlackSocketLiveness {
+  mut last_heard_ms : Int64
+  mut next_ping_ms : Int64
+  ping_ms : Int64
+  stale_ms : Int64
+}
+
+enum SlackLivenessAction {
+  Wait(Int)
+  SendPing
+  StaleDisconnect
+}
+
+fn SlackSocketLiveness::new(now_ms : Int64, ping_ms : Int64 = SLACK_PING_MS, stale_ms : Int64 = SLACK_STALE_MS) -> SlackSocketLiveness {
+  SlackSocketLiveness::{
+    last_heard_ms: now_ms,
+    next_ping_ms: now_ms + ping_ms,
+    ping_ms,
+    stale_ms,
+  }
+}
+
+fn SlackSocketLiveness::on_heard(self : SlackSocketLiveness, now_ms : Int64) -> Unit {
+  self.last_heard_ms = now_ms
+}
+
+fn SlackSocketLiveness::step(self : SlackSocketLiveness, now_ms : Int64) -> SlackLivenessAction {
+  if now_ms - self.last_heard_ms >= self.stale_ms {
+    return StaleDisconnect
+  }
+  if now_ms >= self.next_ping_ms {
+    self.next_ping_ms = now_ms + self.ping_ms
+    return SendPing
+  }
+  let to_ping = self.next_ping_ms - now_ms
+  let to_stale = (self.last_heard_ms + self.stale_ms) - now_ms
+  let wait = if to_ping < to_stale { to_ping } else { to_stale }
+  Wait(if wait < 1L { 1 } else if wait > 60000L { 60000 } else { wait.to_int() })
+}
+
+// Reads the next Slack Socket Mode text frame while enforcing ping / quiet staleness deadlines.
+fn slack_ws_read_live(writer : SlackWsWriter, cancel_fd : Int, stop : host_runtime::CancelToken, live : SlackSocketLiveness) -> (Int, Bytes) {
+  while !host_runtime::cancelled(stop) {
+    let now = clock_monotonic_us() / 1000L
+    match live.step(now) {
+      StaleDisconnect => return (8, Bytes::new(0))
+      SendPing => {
+        if !writer.write(9, Bytes::new(0)) { return (8, Bytes::new(0)) }
+        continue
+      }
+      Wait(ms) => {
+        let (op, data) = ws_read_once(writer.ws, cancel_fd, ms)
+        if op == -1 { continue }
+        if op < 0 || op == 8 { return (op, data) }
+        live.on_heard(clock_monotonic_us() / 1000L)
+        if op == 1 { return (1, data) }
+      }
+    }
+  }
+  (-2, Bytes::new(0))
+}
+
+// Instance-level per-connect Slack manifest upgrade tracker keyed by `(appId, team, botUserId, owner, tokenExpiry)`.
+// Marks completed even when the manifest is already up-to-date (`Ok(false)`) so repeated reloads never re-export,
+// while transient errors (`Err(_)`) clear `in_flight` without a polling timer so the next real turn retries.
+struct SlackUpgradeTracker {
+  in_flight : Mutex[Map[String, Array[Channel[Result[Bool, String]]]]]
+  done_key : Mutex[Map[String, String]]
+  bot_uids : Mutex[Map[String, String]]
+}
+
+fn SlackUpgradeTracker::new() -> SlackUpgradeTracker {
+  SlackUpgradeTracker::{
+    in_flight: Mutex::new(Map::new()),
+    done_key: Mutex::new(Map::new()),
+    bot_uids: Mutex::new(Map::new()),
+  }
+}
+
+fn SlackUpgradeTracker::set_bot_uid(self : SlackUpgradeTracker, connect_id : String, bot_uid : String) -> Unit {
+  if connect_id == "" || bot_uid == "" { return }
+  let m = self.bot_uids.lock()
+  m.set(connect_id, bot_uid)
+  self.bot_uids.unlock()
+}
+
+fn SlackUpgradeTracker::bot_uid_of(self : SlackUpgradeTracker, connect_id : String) -> String {
+  let m = self.bot_uids.lock()
+  let out = m.get(connect_id).unwrap_or("")
+  self.bot_uids.unlock()
+  out
+}
+
+let SLACK_UPGRADE_TRACKER : SlackUpgradeTracker = SlackUpgradeTracker::new()
+
+enum SlackUpgradeSlot {
+  RunNow
+  WaitDone(Channel[Result[Bool, String]])
+  AlreadyDone
+}
+
+// Returns the dedup key `appId\nteam\nbotUserId\nowner\ntokenExpiry` when the connect is an enabled
+// Slack connect of this workspace whose owner has a matching config token in `cfg`.
+fn slack_upgrade_key_of(cfg : base_codec::Json, connect_id : String, bot_uid : String, station_ws : String = "") -> Option[String] {
+  let mut owner = ""
+  let mut app_id = ""
+  let mut team_id = ""
+  match base_codec::json_get(cfg, "connects") {
+    Some(Arr(cs)) => {
+      for c in cs {
+        if j_str(c, "id") != connect_id { continue }
+        if !j_bool(c, "enabled", true) { return None }
+        let kind = j_str(c, "kind")
+        if kind != "" && kind != "slack" { return None }
+        let cws = j_str(c, "workspace")
+        if station_ws != "" && cws != "" && cws != station_ws { return None }
+        let sl = base_codec::json_get(c, "slack").unwrap_or(base_codec::json_null())
+        if j_str(sl, "botToken") == "" { return None }
+        owner = j_str(base_codec::json_get(c, "createdBy").unwrap_or(base_codec::json_null()), "id").trim()
+        app_id = j_str(sl, "appId").trim()
+        team_id = j_str(base_codec::json_get(sl, "team").unwrap_or(base_codec::json_null()), "id").trim()
+        break
+      }
+    }
+    _ => ()
+  }
+  if owner == "" { return None }
+  match base_codec::json_get(cfg, "slackConfigTokens") {
+    Some(Arr(ts)) => {
+      for t in ts {
+        if j_str(t, "by").trim() == owner {
+          let exp = match base_codec::json_get(t, "expiresAt") {
+            Some(Num(n, _)) => n.to_int64().to_string()
+            _ => "0"
+          }
+          return Some(app_id + "\n" + team_id + "\n" + bot_uid + "\n" + owner + "\n" + exp)
+        }
+      }
+    }
+    _ => ()
+  }
+  None
+}
+
+fn SlackUpgradeTracker::claim(self : SlackUpgradeTracker, connect_id : String, key : String) -> SlackUpgradeSlot {
+  let inflight = self.in_flight.lock()
+  let done = self.done_key.lock()
+  match inflight.get(connect_id) {
+    Some(waiters) => {
+      let ch : Channel[Result[Bool, String]] = Channel::new(1)
+      waiters.push(ch)
+      self.done_key.unlock()
+      self.in_flight.unlock()
+      return WaitDone(ch)
+    }
+    None => ()
+  }
+  if done.get(connect_id) == Some(key) {
+    self.done_key.unlock()
+    self.in_flight.unlock()
+    return AlreadyDone
+  }
+  inflight.set(connect_id, [])
+  self.done_key.unlock()
+  self.in_flight.unlock()
+  RunNow
+}
+
+fn SlackUpgradeTracker::finish(self : SlackUpgradeTracker, connect_id : String, key : String, res : Result[Bool, String]) -> Unit {
+  let inflight = self.in_flight.lock()
+  let done = self.done_key.lock()
+  let waiters = match inflight.get(connect_id) { Some(ws) => ws; None => [] }
+  let _ = inflight.remove(connect_id)
+  if res.is_ok() { done.set(connect_id, key) }
+  self.done_key.unlock()
+  self.in_flight.unlock()
+  for ch in waiters { let _ = ch.send(res) }
+}
+
+fn slack_station_workspace(w : World, data : String) -> String {
+  match fs_read(w, data + "/mesh/cloud.json") {
+    Ok(raw) => match base_codec::json_parse(raw) { Ok(j) => j_str(j, "workspace"); Err(_) => "" }
+    Err(_) => ""
+  }
+}
+
+fn SlackUpgradeTracker::run_for_config(
+  self : SlackUpgradeTracker,
+  w : World,
+  data : String,
+  connect_id : String,
+  bot_uid : String,
+  stop : host_runtime::CancelToken,
+  retry_if_done : Bool,
+) -> Bool {
+  if host_runtime::cancelled(stop) { return false }
+  let cfg = match fs_read(w, data + "/config.json") {
+    Ok(raw) => match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => return false }
+    Err(_) => return false
+  }
+  let ws = slack_station_workspace(w, data)
+  let key = match slack_upgrade_key_of(cfg, connect_id, bot_uid, ws) {
+    Some(k) => k
+    None => return false
+  }
+  let mut attempts = 0
+  while attempts < 2 && !host_runtime::cancelled(stop) {
+    attempts += 1
+    match self.claim(connect_id, key) {
+      AlreadyDone => return retry_if_done
+      WaitDone(ch) => {
+        let deadline = clock_monotonic_us() / 1000L + 15000L
+        let mut waited_err = false
+        while !host_runtime::cancelled(stop) && clock_monotonic_us() / 1000L < deadline {
+          match ch.recv_timeout(50L) {
+            Ok(Some(Ok(changed))) => return changed || retry_if_done
+            Ok(Some(Err(_))) => { waited_err = true; break }
+            Ok(None) => return false
+            Err(_) => ()
+          }
+        }
+        if waited_err && retry_if_done { continue }
+        return false
+      }
+      RunNow => {
+        let res = invoke_slack_status_upgrade_hook(w, data, connect_id, stop)
+        self.finish(connect_id, key, res)
+        return match res { Ok(changed) => changed; Err(_) => false }
+      }
+    }
+  }
+  false
+}
+
+fn slack_on_connect_opened(w : World, s : Scope, data : String, connect_id : String, bot_uid : String, stop : host_runtime::CancelToken) -> Unit {
+  SLACK_UPGRADE_TRACKER.set_bot_uid(connect_id, bot_uid)
+  if host_runtime::cancelled(stop) { return }
+  spawn(s, fn() -> Unit {
+    let _ = SLACK_UPGRADE_TRACKER.run_for_config(w, data, connect_id, bot_uid, stop, false)
+  })
+}
+
+fn try_slack_status_upgrade(w : World, data : String, connect_id : String) -> Bool {
+  let bot_uid = SLACK_UPGRADE_TRACKER.bot_uid_of(connect_id)
+  SLACK_UPGRADE_TRACKER.run_for_config(w, data, connect_id, bot_uid, host_runtime::CancelToken::new(), true)
+}
+
+fn slack_overview_connected(item : base_codec::Json) -> Bool {
+  if j_bool(item, "connected", false) { return true }
+  let st = match base_codec::json_get(item, "status") {
+    Some(Obj(sfs)) => j_str(base_codec::json_obj(sfs), "kind")
+    Some(Str(s)) => s
+    _ => j_str(item, "state")
+  }
+  st == "Connected" || st == "connected"
+}
+
+fn slack_reconcile_upgrades(w : World, s : Scope, data : String, handle : ConnectsHandle, stop : host_runtime::CancelToken) -> Unit {
+  if host_runtime::cancelled(stop) { return }
+  let ovs = match base_codec::json_parse(handle.overviews_json()) {
+    Ok(Arr(xs)) => xs
+    Ok(Obj(fs)) => match base_codec::json_get(base_codec::json_obj(fs), "connects") { Some(Arr(xs)) => xs; _ => [] }
+    _ => []
+  }
+  for item in ovs {
+    let kind = j_str(item, "kind")
+    if kind != "slack" && kind != "Slack" { continue }
+    if !slack_overview_connected(item) { continue }
+    let cid = j_str(item, "id")
+    let raw_buid = j_str(item, "botUserId")
+    let bot_uid = if raw_buid != "" { raw_buid } else { SLACK_UPGRADE_TRACKER.bot_uid_of(cid) }
+    if cid == "" { continue }
+    SLACK_UPGRADE_TRACKER.set_bot_uid(cid, bot_uid)
+    spawn(s, fn() -> Unit {
+      let _ = SLACK_UPGRADE_TRACKER.run_for_config(w, data, cid, bot_uid, stop, false)
+    })
+  }
+}
+
+let SLACK_UPDATE_TEXT_BYTES : Int = 3500
+let SLACK_UPDATE_TEXT_FALLBACK_BYTES : Int = 200
+
+/// A code point's bytes as Slack measures `chat.update` `text` (`station/src/slack/surface.ts:300`):
+/// `&` -> `&amp;` (5), `<`/`>` -> `&lt;`/`&gt;` (4), rest as UTF-8 bytes.
+fn slack_text_bytes(cp : Int) -> Int {
+  if cp == 0x26 { 5 }
+  else if cp == 0x3C || cp == 0x3E { 4 }
+  else if cp <= 0x7F { 1 }
+  else if cp <= 0x7FF { 2 }
+  else if cp <= 0xFFFF { 3 }
+  else { 4 }
+}
+
+/// Decodes one UTF-8 code point starting at `b[i]`, returning `(codepoint, byte_len)`.
+fn slack_utf8_step(b : Bytes, i : Int) -> (Int, Int) {
+  let b0 = b[i].to_int() & 0xFF
+  if b0 < 0x80 { return (b0, 1) }
+  if (b0 & 0xE0) == 0xC0 && i + 1 < b.length() {
+    let b1 = b[i + 1].to_int() & 0x3F
+    return (((b0 & 0x1F) << 6) | b1, 2)
+  }
+  if (b0 & 0xF0) == 0xE0 && i + 2 < b.length() {
+    let b1 = b[i + 1].to_int() & 0x3F
+    let b2 = b[i + 2].to_int() & 0x3F
+    return (((b0 & 0x0F) << 12) | (b1 << 6) | b2, 3)
+  }
+  if (b0 & 0xF8) == 0xF0 && i + 3 < b.length() {
+    let b1 = b[i + 1].to_int() & 0x3F
+    let b2 = b[i + 2].to_int() & 0x3F
+    let b3 = b[i + 3].to_int() & 0x3F
+    return (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3, 4)
+  }
+  (0xFFFD, 1)
+}
+
+/// Cuts `said` to `max_bytes` as Slack counts them (`slack_text_bytes`) at a whole code point,
+/// appending `…` (3 bytes) when cut (`station/src/slack/surface.ts:308`).
+fn slack_update_text(said : String, max_bytes : Int = SLACK_UPDATE_TEXT_BYTES) -> String {
+  let b = said.to_bytes()
+  let mut total = 0
+  let mut i = 0
+  while i < b.length() {
+    let (cp, step) = slack_utf8_step(b, i)
+    total += slack_text_bytes(cp)
+    i += step
+  }
+  if total <= max_bytes { return said }
+  let budget = if max_bytes > 3 { max_bytes - 3 } else { 0 }
+  let mut used = 0
+  let mut end = 0
+  while end < b.length() {
+    let (cp, step) = slack_utf8_step(b, end)
+    let cost = slack_text_bytes(cp)
+    if used + cost > budget { break }
+    used += cost
+    end += step
+  }
+  b.slice(0, end).to_string() + "…"
+}

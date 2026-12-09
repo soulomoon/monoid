@@ -118,10 +118,12 @@ export function reprojectChatRow(row: J, sidecar: SharedSidecar, own: Own, words
     if (last !== null) out.last = last;
   }
   const thread = typeof out.thread === "number" ? out.thread : null;
+  const originThread = typeof out.origin === "object" && out.origin !== null && typeof out.origin.thread === "number" ? out.origin.thread : null;
+  const hideThread = thread ?? originThread;
   out.unread = thread !== null && unread(sidecar.said, own.reads.get(thread) ?? 0, own.mine);
+  if (hideThread !== null && own.hidden !== undefined) out.hidden = own.hidden.has(hideThread);
   if (thread !== null) {
     out.archiveReminderDismissed = own.kept.has(thread);
-    if (own.hidden !== undefined) out.hidden = own.hidden.has(thread);
     if (own.muted !== undefined) out.muted = own.muted.has(thread);
     for (const k of ["card", "need"] as const) {
       const c = out[k];
@@ -153,11 +155,13 @@ export function rowFor(shared: J, own: Own, words?: Words): J {
   const { mineOf, said, answeredBy, ws: _ws, ...kept } = shared;
   const row = words === undefined ? kept : worded(kept, words);
   const thread = typeof row.thread === "number" ? row.thread : null;
+  const originThread = typeof row.origin === "object" && row.origin !== null && typeof row.origin.thread === "number" ? row.origin.thread : null;
+  const hideThread = thread ?? originThread;
   row.unread = thread !== null && unread(said, own.reads.get(thread) ?? 0, own.mine);
   row.mine = (Array.isArray(mineOf) ? mineOf : []).some((p: unknown) => own.mine(p));
+  if (hideThread !== null && own.hidden !== undefined) row.hidden = own.hidden.has(hideThread);
   if (thread !== null) {
     row.archiveReminderDismissed = own.kept.has(thread);
-    if (own.hidden !== undefined) row.hidden = own.hidden.has(thread);
     if (own.muted !== undefined) row.muted = own.muted.has(thread);
     for (const k of ["card", "need"] as const) {
       const c = row[k];

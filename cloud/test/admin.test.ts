@@ -136,7 +136,7 @@ test("the admin sees every user, workspace and code", async () => {
   }
 });
 
-test("anyone creates one workspace free; more take the admin, a code (or being from before codes)", async () => {
+test("anyone creates two workspaces free; more take the admin, a code (or being from before codes)", async () => {
   const h = await harness();
   try {
     const aliceTokens = await h.login("alice");
@@ -154,7 +154,8 @@ test("anyone creates one workspace free; more take the admin, a code (or being f
     assert.equal(await create(alice, {}), 200, "the admin needs no code");
     // A code given while a free one is left is still looked at: it is what the person asked for.
     assert.deepEqual(await create(dave, { invite_code: "not a code" }), [404, "invite_code_invalid"]);
-    assert.equal(await create(dave, {}), 200, "the free plan's one");
+    assert.equal(await create(dave, {}), 200, "the free plan's first");
+    assert.equal(await create(dave, {}), 200, "the free plan's second");
     assert.deepEqual(await create(dave, {}), [403, "invite_code_required"]);
     assert.deepEqual(await create(dave, { invite_code: "   " }), [403, "invite_code_required"]);
     assert.deepEqual(await create(dave, { invite_code: "not a code" }), [404, "invite_code_invalid"]);
@@ -178,10 +179,11 @@ test("anyone creates one workspace free; more take the admin, a code (or being f
     const codes = ((await (await aliceAdmin("GET", "/v1/admin/invite-codes")).json()) as any).codes;
     assert.equal(codes.filter((c: any) => c.used_by).length, 1, "one code, one workspace");
 
-    // Invited into a workspace, an account still has its free one; past it, a code, and then the account may again.
+    // Invited into a workspace, an account still has its free ones; past them, a code, and then the account may again.
     const home = await (await alice("POST", "/v1/workspaces", { name: "Home" })).json() as any;
     const invite = await (await alice("POST", `/v1/workspaces/${home.id}/invitations`, { role: "member", email: "bob@example.test" })).json() as any;
     assert.equal((await bob("POST", "/v1/invitations/accept", { token: invite.token })).status, 200);
+    assert.equal(await create(bob, {}), 200);
     assert.equal(await create(bob, {}), 200);
     assert.deepEqual(await create(bob, {}), [403, "invite_code_required"]);
     assert.equal(await create(bob, { invite_code: await code() }), 200);
@@ -250,7 +252,6 @@ test("an account creates up to five workspaces, and a workspace lets in up to fi
     assert.equal((await bob("POST", `/v1/workspaces/${w}/invitations`, { role: "member", email: "carol@example.test" })).status, 200);
     // A newer invitation to the same email takes the older one's seat.
     const again = await (await bob("POST", `/v1/workspaces/${w}/invitations`, { role: "member", email: "carol@example.test" })).json() as any;
-    assert.equal((await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["p4@example.test"] })).status, 200);
     const full = await bob("POST", `/v1/workspaces/${w}/invitations`, { role: "member", email: "p5@example.test" });
     assert.deepEqual([full.status, ((await full.json()) as any).error], [429, "too_many_members"]);
     const over = await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["p5@example.test"] });
@@ -259,13 +260,13 @@ test("an account creates up to five workspaces, and a workspace lets in up to fi
     assert.equal((await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["p1@example.test"] })).status, 200);
     assert.equal((await carol("POST", "/v1/invitations/accept", { token: again.token })).status, 200);
     const view = await (await bob("GET", `/v1/workspaces/${w}`)).json() as any;
-    assert.equal(view.members.length + view.added.length, 6);
+    assert.equal(view.members.length + view.added.length, 5);
   } finally {
     await h.close();
   }
 });
 
-test("free and standard workspaces both hold up to 64 stations", async () => {
+test("plans cap people, full stations and rigs: free 2/3/3, standard 5/10/10, a company's its own; none already in are removed", async () => {
   const h = await harness();
   try {
     const aliceTokens = await h.login("alice");
@@ -273,59 +274,116 @@ test("free and standard workspaces both hold up to 64 stations", async () => {
     const bobTokens = await h.login("bob");
     const bob = h.as(bobTokens);
     const w = (await (await bob("POST", "/v1/workspaces", { name: "Free" })).json() as any).id;
-    const invited = await bob("POST", `/v1/workspaces/${w}/invitations`, { role: "member", email: "carol@example.test" });
-    assert.deepEqual([invited.status, ((await invited.json()) as any).error], [429, "too_many_members"]);
-    const added = await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["carol@example.test"] });
-    assert.deepEqual([added.status, ((await added.json()) as any).error], [429, "too_many_members"]);
-
-    const enroll = async (join = false, issued?: string) => {
+    const refused = async (response: { status: number; json(): Promise<unknown> }) => [response.status, ((await response.json()) as any).error];
+    const plans = async () => ((await (await aliceAdmin("GET", "/v1/admin/workspaces")).json()) as any).workspaces.map((x: any) => [x.plan, x.seats, x.station_seats, x.rig_seats, x.stations_unlimited]);
+    const view = async () => (await (await bob("GET", `/v1/workspaces/${w}`)).json()) as any;
+    const issue = async (rig = false) => {
+      const made = await bob("POST", rig ? `/v1/workspaces/${w}/rigs/enrollments` : `/v1/workspaces/${w}/enrollments`, { name: rig ? "r" : "s" });
+      return made.ok ? ((await made.json()) as any).token as string : await refused(made);
+    };
+    const enroll = async ({ rig = false, join = false, issued }: { rig?: boolean; join?: boolean; issued?: string } = {}) => {
+      const token = issued ?? await issue(rig);
+      if (typeof token !== "string") return token;
       const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
       const station = hex((await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer);
-      let token = issued;
-      if (!token) {
-        const made = await bob("POST", `/v1/workspaces/${w}/enrollments`, { name: "s" });
-        if (!made.ok) return [made.status, ((await made.json()) as any).error];
-        token = ((await made.json()) as any).token;
-      }
       const signature = hex(await crypto.subtle.sign("Ed25519", pair.privateKey, new TextEncoder().encode(`stillfail-station-enroll-v1:${h.origin}:${token}:${station}`)));
-      const response = await h.fetch(join ? "/v1/stations/join" : "/v1/stations/enroll", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, station, signature, version: "0.3.1" }) });
-      return response.ok ? response.status : [response.status, ((await response.json()) as any).error];
+      const response = await h.fetch(join ? "/v1/stations/join" : "/v1/stations/enroll", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, station, signature, version: "0.3.1", ...(rig ? { rig: true } : {}) }) });
+      return response.ok ? response.status : await refused(response);
     };
-    assert.equal(await enroll(), 200);
-    assert.equal(await enroll(), 200);
-    assert.equal(await enroll(), 200);
-    const plans = async () => ((await (await aliceAdmin("GET", "/v1/admin/workspaces")).json()) as any).workspaces.map((x: any) => [x.plan, x.seats, x.station_seats, x.rig_seats, x.stations_unlimited]);
-    assert.deepEqual(await plans(), [["free", 1, 64, 256, undefined]]);
+    const mode = async (station: string, to: "full" | "tasks") => {
+      const response = await bob("PATCH", `/v1/workspaces/${w}/stations/${station}`, { mode: to });
+      return response.ok ? response.status : await refused(response);
+    };
 
-    await aliceAdmin("POST", `/v1/admin/users/${bobTokens.subject}/may-create`, { on: true });
-    assert.deepEqual(await plans(), [["standard", 6, 64, 256, undefined]]);
+    // Free: two people, three full stations, three rigs.
+    assert.deepEqual(await plans(), [["free", 2, 3, 3, undefined]]);
     assert.equal((await bob("POST", `/v1/workspaces/${w}/invitations`, { role: "member", email: "carol@example.test" })).status, 200);
-    assert.equal(await enroll(), 200);
-    await aliceAdmin("POST", `/v1/admin/users/${bobTokens.subject}/may-create`, { on: false });
-    const issued = async () => ((await (await bob("POST", `/v1/workspaces/${w}/enrollments`, { name: "late" })).json()) as any).token as string;
-    const lateEnroll = await issued(), lateJoin = await issued();
-    for (let n = 4; n < 64; n++) assert.equal(await enroll(), 200, `station ${n + 1}`);
-    assert.deepEqual(await enroll(), [429, "too_many_stations"], "free stops at 64");
-    assert.deepEqual(await enroll(false, lateEnroll), [429, "too_many_stations"], "a previously issued token does not bypass the cap");
-    assert.deepEqual(await plans(), [["free", 1, 64, 256, undefined]]);
+    assert.deepEqual(await refused(await bob("POST", `/v1/workspaces/${w}/invitations`, { role: "member", email: "dave@example.test" })), [429, "too_many_members"]);
+    assert.deepEqual(await refused(await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["dave@example.test"] })), [429, "too_many_members"]);
+    // Tokens issued while there was room do not get past the cap later.
+    const lateEnroll = await issue() as string, lateJoin = await issue() as string, lateRig = await issue(true) as string;
+    for (let n = 0; n < 3; n++) assert.equal(await enroll(), 200, `station ${n + 1}`);
+    assert.deepEqual(await enroll(), [429, "too_many_stations"], "free stops at 3 stations");
+    assert.deepEqual(await enroll({ issued: lateEnroll }), [429, "too_many_stations"], "a previously issued token does not bypass the cap");
+    assert.deepEqual(await enroll({ issued: lateJoin, join: true }), [429, "too_many_stations"], "joining also stops at the cap");
+    for (let n = 0; n < 3; n++) assert.equal(await enroll({ rig: true }), 200, `rig ${n + 1}`);
+    assert.deepEqual(await enroll({ rig: true }), [429, "too_many_rigs"], "free stops at 3 rigs");
+    assert.deepEqual(await enroll({ rig: true, issued: lateRig }), [429, "too_many_rigs"], "a previously issued rig token does not bypass the cap");
+    let { stations, rigs } = await view();
+    assert.deepEqual(await mode(stations[0].id, "tasks"), [429, "too_many_rigs"], "a full station made a rig counts against the rigs' cap");
+    assert.deepEqual(await mode(rigs[0].id, "full"), [429, "too_many_stations"], "a rig made whole counts against the stations' cap");
+
+    // Standard: five people, ten full stations, ten rigs.
     await aliceAdmin("POST", `/v1/admin/users/${bobTokens.subject}/may-create`, { on: true });
-    assert.deepEqual(await enroll(), [429, "too_many_stations"], "standard stops at the same limit");
-    assert.deepEqual(await enroll(true, lateJoin), [429, "too_many_stations"], "joining also stops at the limit");
+    assert.deepEqual(await plans(), [["standard", 5, 10, 10, undefined]]);
+    assert.equal((await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["p1@example.test", "p2@example.test", "p3@example.test"] })).status, 200);
+    assert.deepEqual(await refused(await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["p4@example.test"] })), [429, "too_many_members"], "standard stops at 5 people");
+    assert.equal(await mode(stations[0].id, "tasks"), 200, "room for one more rig now");
+    assert.equal(await mode(stations[0].id, "full"), 200);
+    for (let n = 3; n < 10; n++) assert.equal(await enroll(), 200, `station ${n + 1}`);
+    assert.deepEqual(await enroll(), [429, "too_many_stations"], "standard stops at 10 stations");
+    for (let n = 3; n < 10; n++) assert.equal(await enroll({ rig: true }), 200, `rig ${n + 1}`);
+    assert.deepEqual(await enroll({ rig: true }), [429, "too_many_rigs"], "standard stops at 10 rigs");
+
+    // Back on the free plan: what it holds stays, nothing more comes in.
     await aliceAdmin("POST", `/v1/admin/users/${bobTokens.subject}/may-create`, { on: false });
-    assert.equal(((await (await bob("GET", `/v1/workspaces/${w}`)).json()) as any).stations.length, 64, "existing stations stay when the plan changes");
-    const namespace: any = await h.mf.getDurableObjectNamespace("DIRECTORY", "api");
-    const directory = namespace.get(namespace.idFromName("primary")) as { previouslyEnrolledStation(workspace: string, station: string, by: string): Promise<void>; legacyStationLimit(workspace: string, limit: number): Promise<void> };
-    const earlier = "f".repeat(64);
-    await directory.previouslyEnrolledStation(w, earlier, bobTokens.subject);
-    const retained = ((await (await bob("GET", `/v1/workspaces/${w}`)).json()) as any).stations;
-    assert.equal(retained.length, 65, "stations already above the cap remain");
-    assert.ok(retained.some((s: any) => s.id === earlier));
+    assert.deepEqual(await plans(), [["free", 2, 3, 3, undefined]]);
+    ({ stations, rigs } = await view());
+    const people = await view();
+    assert.deepEqual([stations.length, rigs.length, people.members.length + people.added.length], [10, 10, 4], "existing people, stations and rigs stay when the plan changes");
     assert.deepEqual(await enroll(), [429, "too_many_stations"]);
-    assert.equal((await bob("DELETE", `/v1/workspaces/${w}/stations/${earlier}`)).status, 200);
-    assert.deepEqual(await (await aliceAdmin("POST", `/v1/admin/workspaces/${w}/limits`, { members: 1, stations: 256 })).json(), { members: 1, stations: 64 });
-    await directory.legacyStationLimit(w, 256);
-    assert.deepEqual(await plans(), [["enterprise", 1, 64, 256, undefined]], "an older custom cap does not change the shared limit");
+    assert.deepEqual(await enroll({ rig: true }), [429, "too_many_rigs"]);
+    assert.deepEqual(await refused(await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["p4@example.test"] })), [429, "too_many_members"]);
+    assert.equal((await bob("DELETE", `/v1/workspaces/${w}/stations/${stations[9].id}`)).status, 200);
+    assert.deepEqual(await enroll(), [429, "too_many_stations"], "one removed above the cap frees no place");
+
+    // A company's: its own people and stations, the shared rigs' cap; reset gives it back to its creator's plan.
+    assert.deepEqual(await (await aliceAdmin("POST", `/v1/admin/workspaces/${w}/limits`, { members: 12, stations: 25 })).json(), { members: 12, stations: 25 });
+    assert.deepEqual(await plans(), [["enterprise", 12, 25, 256, undefined]]);
+    const directory = (await h.object("DIRECTORY", "primary")) as { fillStations(workspace: string, n: number): Promise<void> };
+    await directory.fillStations(w, 15);
+    assert.equal(await enroll(), 200, "station 25");
+    assert.deepEqual(await enroll(), [429, "too_many_stations"], "a company's stops at its own 25");
+    assert.equal(await enroll({ rig: true }), 200, "rigs past the plans' caps");
+    assert.equal((await bob("POST", `/v1/workspaces/${w}/members`, { role: "member", emails: ["p4@example.test"] })).status, 200);
+    assert.deepEqual(await (await aliceAdmin("POST", `/v1/admin/workspaces/${w}/limits`, { reset: true })).json(), { members: 2, stations: 3, reset: true });
+    assert.deepEqual(await plans(), [["free", 2, 3, 3, undefined]]);
+    assert.deepEqual([(await view()).stations.length, (await view()).rigs.length], [25, 11], "none removed by the reset");
     assert.deepEqual(await enroll(), [429, "too_many_stations"]);
+    assert.deepEqual(await enroll({ rig: true }), [429, "too_many_rigs"]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a company's station limit written while every workspace shared one cap is set to that cap once; one set after stands", async () => {
+  const h = await harness();
+  try {
+    const aliceAdmin = h.as(await h.login("alice"), "admin");
+    const directory = (await h.object("DIRECTORY", "primary")) as { beforeStationCapFloor(workspace: string, stations: number): Promise<void>; restartMigrations(): Promise<void> };
+    const listed = async (id: string) => ((await (await aliceAdmin("GET", "/v1/admin/workspaces")).json()) as any).workspaces.find((w: any) => w.id === id);
+    const enroll = async (workspace: string) => {
+      const made = await aliceAdmin("POST", `/v1/admin/workspaces/${workspace}/enrollments`, { name: "s" });
+      if (!made.ok) return [made.status, ((await made.json()) as any).error];
+      const { token } = (await made.json()) as any;
+      const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+      const station = hex((await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer);
+      const signature = hex(await crypto.subtle.sign("Ed25519", pair.privateKey, new TextEncoder().encode(`stillfail-station-enroll-v1:${h.origin}:${token}:${station}`)));
+      return (await h.fetch("/v1/stations/enroll", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, station, signature, version: "0.3.1" }) })).status;
+    };
+    const small = ((await (await aliceAdmin("POST", "/v1/admin/workspaces", { name: "Small", owners: ["boss@example.test"], members: 20, stations: 5 })).json()) as any).id;
+    const large = ((await (await aliceAdmin("POST", "/v1/admin/workspaces", { name: "Large", owners: ["chief@example.test"], members: 20, stations: 5 })).json()) as any).id;
+    await directory.beforeStationCapFloor(small, 2);
+    assert.equal((await listed(small)).station_seats, 64, "a small one from before is raised to the cap it had");
+    await directory.beforeStationCapFloor(large, 256);
+    assert.deepEqual([(await listed(small)).station_seats, (await listed(large)).station_seats], [64, 64], "a larger one from before comes down to the most a limit may be");
+    for (let n = 0; n < 3; n++) assert.equal(await enroll(small), 200, `station ${n + 1}`);
+    // Set by the admin after it: it stands, a restart's migrations leave it.
+    assert.deepEqual(await (await aliceAdmin("POST", `/v1/admin/workspaces/${small}/limits`, { members: 20, stations: 2 })).json(), { members: 20, stations: 2 });
+    await directory.restartMigrations();
+    assert.equal((await listed(small)).station_seats, 2);
+    assert.deepEqual(await enroll(small), [429, "too_many_stations"]);
+    assert.equal((await listed(small)).stations.length, 3, "those already in stay");
   } finally {
     await h.close();
   }
@@ -363,11 +421,12 @@ test("the admin gives an account the right to create workspaces, or takes it bac
     const bobSub = (await userOf("bob@example.test")).sub;
     const carolSub = (await userOf("carol@example.test")).sub;
 
-    // Bob, on the free plan, makes his one and no more; put on the standard plan, he may, with no code; it shows in the list.
+    // Bob, on the free plan, makes his two and no more; put on the standard plan, he may, with no code; it shows in the list.
     assert.deepEqual([(await userOf("bob@example.test")).may_create, (await userOf("bob@example.test")).plan, (await userOf("bob@example.test")).admission], [false, "free", null]);
     const made = await (await bob("POST", "/v1/workspaces", { name: "Bob's" })).json() as any;
     assert.ok(made.id);
     assert.equal((await userOf("bob@example.test")).admission, "free");
+    assert.equal((await bob("POST", "/v1/workspaces", { name: "Bob's other" })).status, 200);
     assert.equal((await bob("POST", "/v1/workspaces", { name: "Nope" })).status, 403);
     assert.deepEqual(await (await aliceAdmin("POST", `/v1/admin/users/${bobSub}/may-create`, { on: true })).json(), { sub: bobSub, may_create: true });
     assert.deepEqual([(await userOf("bob@example.test")).may_create, (await userOf("bob@example.test")).plan, (await userOf("bob@example.test")).admission], [true, "standard", "granted"]);
@@ -503,19 +562,19 @@ test("the admin makes a workspace for a company: its owners by email, limits of 
     const acme = { name: "Acme", owners: ["Boss@example.test", " boss@example.test"], members: 3, stations: 1 };
     assert.equal((await bobAdmin("POST", "/v1/admin/workspaces", acme)).status, 404);
     assert.equal((await alice("POST", "/v1/admin/workspaces", acme)).status, 404);
-    for (const wrong of [{ name: "" }, { owners: [] }, { owners: ["nobody"] }, { members: 0 }, { members: 1001 }, { members: "3" }, { stations: 257 }, { stations: 1.5 }, { owners: ["a@example.test", "b@example.test", "c@example.test", "d@example.test"] }]) {
+    for (const wrong of [{ name: "" }, { owners: [] }, { owners: ["nobody"] }, { members: 0 }, { members: 1001 }, { members: "3" }, { stations: 65 }, { stations: 1.5 }, { owners: ["a@example.test", "b@example.test", "c@example.test", "d@example.test"] }]) {
       assert.ok([400, 429].includes((await aliceAdmin("POST", "/v1/admin/workspaces", { ...acme, ...wrong })).status), JSON.stringify(wrong));
     }
     const made = await (await aliceAdmin("POST", "/v1/admin/workspaces", acme)).json() as any;
     assert.deepEqual([made.joined, made.added], [[], ["boss@example.test"]], "the owner has not signed in yet");
     let w = await listed(made.id);
-    assert.deepEqual([w.plan, w.seats, w.station_seats, w.members, w.added.map((a: any) => [a.email, a.role]), w.enrollable], ["enterprise", 3, 64, [], [["boss@example.test", "owner"]], true]);
+    assert.deepEqual([w.plan, w.seats, w.station_seats, w.members, w.added.map((a: any) => [a.email, a.role]), w.enrollable], ["enterprise", 3, 1, [], [["boss@example.test", "owner"]], true]);
     assert.equal(w.created_by.email, "alice@example.test");
     // The admin made it, but is not in it.
     assert.ok(!((await (await alice("GET", "/v1/me")).json()) as any).workspaces.some((x: any) => x.id === made.id));
     assert.equal((await alice("GET", `/v1/workspaces/${made.id}`)).status, 404);
 
-    // Stations put in by the admin follow the same fixed limit, regardless of an older requested cap.
+    // Stations put in by the admin follow its own limit.
     assert.equal((await aliceAdmin("POST", "/v1/admin/workspaces/nope/enrollments", { name: "Mac mini" })).status, 404);
     // Not one that is not a company's: its owners put their stations in.
     const own = await (await bob("POST", "/v1/workspaces", { name: "Bob's" })).json() as any;
@@ -529,9 +588,11 @@ test("the admin makes a workspace for a company: its owners by email, limits of 
     assert.equal((await enroll(first.token)).status, 200);
     w = await listed(made.id);
     assert.deepEqual(w.stations.map((s: any) => s.name), ["Mac mini"]);
+    const atCap = await aliceAdmin("POST", `/v1/admin/workspaces/${made.id}/enrollments`, { name: "Second" });
+    assert.deepEqual([atCap.status, ((await atCap.json()) as any).error], [429, "too_many_stations"], "its own one station is its limit");
     for (const wrong of [{ members: 3 }, { members: 3, stations: 0 }]) assert.equal((await aliceAdmin("POST", `/v1/admin/workspaces/${made.id}/limits`, wrong)).status, 400);
     assert.equal((await aliceAdmin("POST", "/v1/admin/workspaces/nope/limits", { members: 3, stations: 2 })).status, 404);
-    assert.deepEqual(await (await aliceAdmin("POST", `/v1/admin/workspaces/${made.id}/limits`, { members: 3, stations: 2 })).json(), { members: 3, stations: 64 });
+    assert.deepEqual(await (await aliceAdmin("POST", `/v1/admin/workspaces/${made.id}/limits`, { members: 3, stations: 2 })).json(), { members: 3, stations: 2 });
     const second = await (await aliceAdmin("POST", `/v1/admin/workspaces/${made.id}/enrollments`, { name: "Second" })).json() as any;
     assert.equal((await enroll(second.token)).status, 200);
 

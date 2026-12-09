@@ -4,16 +4,18 @@
 // precedence over them), and the relay is a Worker of its own (relay-worker.ts), so deploying this one drops no relay
 // connection and serves no page. Each host has an old name too (ember.3720.org, admin.ember.3720.org: the
 // *_ORIGIN_ALIASES, compat.ts), answered the same; links, and signing in with Google, use the new ones.
-import { installScript, releaseType, sharedRelease } from "./install.ts";
+import { installScript, releaseType, sharedRelease, tuiInstallScript } from "./install.ts";
+import { TUI_FEED, verifyTuiFeedResponse } from "./install-tui.ts";
 import { windowsInstallScript } from "./install-windows.ts";
 import { cloudProduct, requestLang, setCloud, tr } from "./i18n.ts";
-import { latestDownload, serveRelease, unavailable, upstreamRelease } from "./releases.ts";
+import { cachedRelease, latestDownload, serveRelease, unavailable, upstreamRelease } from "./releases.ts";
+import { logAdminDenied } from "./admin";
 import { appleConfigured } from "./apple";
 import { authConfigured, bearerToken, clock, denied, digest, nowSeconds, readJson, readText, reply, validId, validSecret, verifyToken } from "./auth";
 import { devicePage, googleStart, consumeLoginRate, signedInPage } from "./login";
 import { passwordSignIn } from "./password";
 import { adminOrigins, betaOrigin, header, publicOrigins } from "./compat";
-import { asOrigin, forward, served } from "./guests";
+import { asOrigin, forward, guestOrigins, served } from "./guests";
 import { reachedAt } from "./changelog";
 import { isMoveCall, moveApi, moving } from "./move";
 import { asProductOf } from "./here";
@@ -114,14 +116,15 @@ async function answer(request: Request, env: Env, ctx: ExecutionContext): Promis
   const traced = path.startsWith("/v1/") && (SOCKETS.has(path) || request.headers.get("upgrade") === null);
   const parent = traced ? parseTraceparent(request.headers.get("traceparent")) : null;
   const started = clock.now();
+  const loggedPath = SOCKETS.has(path) ? path : route(path);
   let handled: Response;
   try {
     handled = await handle(request, env, ctx);
   } catch (error) {
     // (thrown on as before: the runtime answers it as it did; the line is what is left of it)
-    console.error(`${request.method} ${route(path)}:`, error);
+    console.error(`${request.method} ${loggedPath}:`, error);
     // (nor is telemetry's own failing here logged through it, as below)
-    if (!path.startsWith("/v1/telemetry/")) ctx.waitUntil(cloudLogToTelemetry(env, "ERROR", "http", "unhandled worker error", { method: request.method, path: route(path), error: errorMessage(error) }));
+    if (!path.startsWith("/v1/telemetry/")) ctx.waitUntil(cloudLogToTelemetry(env, "ERROR", "http", "unhandled worker error", { method: request.method, path: loggedPath, error: errorMessage(error) }));
     throw error;
   }
   const ended = clock.now();
@@ -130,7 +133,16 @@ async function answer(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (traced) observe(env, ctx, request, path, response, parent, started, ended, notes);
   // (telemetry's own failures are not logged through it: a Google Cloud refusing would loop)
   if (response.status >= 500 && !path.startsWith("/v1/telemetry/")) {
-    ctx.waitUntil(cloudLogToTelemetry(env, "ERROR", "http", "worker returned 5xx", { method: request.method, path: route(path), status: response.status }));
+    ctx.waitUntil(cloudLogToTelemetry(env, "ERROR", "http", "worker returned 5xx", { method: request.method, path: loggedPath, status: response.status }));
+  }
+  if (path === "/v1/telemetry/traces") {
+    const reqOrigin = request.headers.get("origin");
+    if (reqOrigin && guestOrigins(env).includes(reqOrigin)) {
+      const headers = new Headers(response.headers);
+      headers.set("access-control-allow-origin", reqOrigin);
+      headers.set("vary", "Origin");
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    }
   }
   return response;
 }
@@ -192,6 +204,8 @@ async function runCron<T>(env: Env, ctx: ExecutionContext, task: string, fallbac
 }
 
 async function scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  // A cloud that moved into another (FORWARD_TO) has no relay, directory or status of its own.
+  if (env.FORWARD_TO) return;
   const minute = Math.floor(controller.scheduledTime / 60_000);
   ctx.waitUntil(
     runCron(env, ctx, "sampleOwnRelay", [] as string[], () => sampleOwnRelay(env)).then(async (full) => {
@@ -237,21 +251,43 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
   // Installing a station: the installer, and the releases it gets; the apps' builds, for their updaters. The installer
   // gets the test channel's release with ?channel=beta (or STILLFAIL_CHANNEL=beta where it runs), and by default when
   // fetched from the test channel's host; either way the station joins PUBLIC_ORIGIN.
-  if ((onPublic || onBeta) && request.method === "GET") {
+  if ((onPublic || onBeta) && (request.method === "GET" || request.method === "HEAD")) {
     const channel = url.searchParams.get("channel") === "beta" || (onBeta && url.searchParams.get("channel") !== "stable") ? "beta" : "stable";
-    if (path === "/install.sh") return new Response(installScript(env.PUBLIC_ORIGIN, channel, requestLang(request)), { headers: { "content-type": "text/x-shellscript; charset=utf-8", "cache-control": "no-store" } });
-    if (path === "/install.ps1") return new Response(windowsInstallScript(env.PUBLIC_ORIGIN, channel, requestLang(request)), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+    if (request.method === "GET") {
+      if (path === "/install.sh") return new Response(installScript(env.PUBLIC_ORIGIN, channel, requestLang(request)), { headers: { "content-type": "text/x-shellscript; charset=utf-8", "cache-control": "no-store" } });
+      if (path === "/install-tui.sh") return new Response(tuiInstallScript(env.PUBLIC_ORIGIN, channel, requestLang(request)), { headers: { "content-type": "text/x-shellscript; charset=utf-8", "cache-control": "no-store" } });
+      if (path === "/install.ps1") return new Response(windowsInstallScript(env.PUBLIC_ORIGIN, channel, requestLang(request)), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+    }
     // The beta Android apps built from #1194 (4608) until #1263 ask their feed's beta twice (their feed android/beta,
     // to which a beta's core adds /beta): theirs is the beta feed, for them to update to a build that asks it right.
     const asked = /^\/releases\/(.+)$/.exec(path)?.[1];
     const release = asked === "android/beta/beta/latest.json" ? "android/beta/latest.json" : asked;
     const type = release ? releaseType(release) : null;
     if (release && type) {
-      const own = await serveRelease(request, env.RELEASES, release, type);
-      // (a cloud whose bucket holds its own apps' alone: the station's from still.fail's, install.ts sharedRelease)
-      if (own.status !== 404 || !env.RELEASES_UPSTREAM || !sharedRelease(release)) return own;
-      await own.body?.cancel().catch(() => {});
-      return upstreamRelease(request, env.RELEASES_UPSTREAM, release);
+      const isTuiFeed = TUI_FEED.test(release);
+      let feedRequest = request;
+      if (isTuiFeed && (request.headers.has("range") || request.method === "HEAD")) {
+        const headers = new Headers(request.headers);
+        headers.delete("range");
+        feedRequest = new Request(request.url, { method: "GET", headers });
+      }
+      const loadRelease = async () => {
+        let answer = await serveRelease(feedRequest, env.RELEASES, release, type);
+        // (a cloud whose bucket holds its own apps' alone: the station's from still.fail's, install.ts sharedRelease)
+        if (answer.status === 404 && env.RELEASES_UPSTREAM && sharedRelease(release)) {
+          await answer.body?.cancel().catch(() => {});
+          answer = await upstreamRelease(feedRequest, env.RELEASES_UPSTREAM, release);
+        }
+        return answer;
+      };
+      const answer = await cachedRelease(feedRequest, ctx, release, loadRelease);
+      if (!isTuiFeed) return answer;
+      const verified = await verifyTuiFeedResponse(answer, env.STILLFAIL_RELEASE_KEYS);
+      if (request.method === "HEAD") {
+        await verified.body?.cancel().catch(() => {});
+        return new Response(null, { status: verified.status, headers: verified.headers });
+      }
+      return verified;
     }
     // The apps' latest builds at links that stay (the site's download buttons; under /releases/, which cloud's routes send here).
     const app = /^\/releases\/latest\/(mac|android|win|mac-beta|android-beta|win-beta|android-mbui|mac-mbui|win-mbui|linux-mbui|linux-arm64-mbui|win-arm64|win-arm64-beta|win-arm64-mbui)$/.exec(path)?.[1];
@@ -260,6 +296,21 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
       if (latest.kind === "unavailable") return unavailable(`latest/${app}`, latest.error);
       if (latest.kind === "missing" || !releaseType(latest.file)) return notFound();
       return new Response(null, { status: 302, headers: { location: `/releases/${latest.file}`, "cache-control": "no-store" } });
+    }
+  }
+  if (path === "/v1/telemetry/traces" && request.method === "OPTIONS") {
+    const reqOrigin = request.headers.get("origin");
+    if (reqOrigin && guestOrigins(env).includes(reqOrigin)) {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "access-control-allow-origin": reqOrigin,
+          "access-control-allow-methods": "POST, OPTIONS",
+          "access-control-allow-headers": "authorization, content-type, x-stillfail-channel",
+          "access-control-max-age": "86400",
+          vary: "Origin",
+        },
+      });
     }
   }
   const onConsole = adminOrigins(env).includes(url.origin);
@@ -387,7 +438,10 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
   const listWorkspaces = path === "/v1/admin/workspaces/list";
   if ((admin || deleteWorkspace || listWorkspaces) && request.method === "POST") {
     const supplied = bearerToken(request);
-    if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 43 || !supplied || (await digest(supplied)) !== (await digest(env.ADMIN_TOKEN))) return denied();
+    if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 43 || !supplied || (await digest(supplied)) !== (await digest(env.ADMIN_TOKEN))) {
+      logAdminDenied({ path, method: request.method, status: 401, reason: "invalid_admin_token" });
+      return denied();
+    }
     if (listWorkspaces) return reply({ workspaces: await env.DIRECTORY.getByName("primary").adminWorkspaces() });
     if (deleteWorkspace) {
       return audited(env, "admin-token", "workspace.delete", `workspace:${deleteWorkspace[1]!}`, "", () => directory(async () => {
@@ -407,7 +461,10 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
   // The cloud's list of relays with ADMIN_TOKEN, for scripts (api.ts relayAdmin; the console's own are adminApi's).
   if (path.startsWith("/v1/admin/relays/") && request.method === "POST") {
     const supplied = bearerToken(request);
-    if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 43 || !supplied || (await digest(supplied)) !== (await digest(env.ADMIN_TOKEN))) return denied();
+    if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 43 || !supplied || (await digest(supplied)) !== (await digest(env.ADMIN_TOKEN))) {
+      logAdminDenied({ path, method: request.method, status: 401, reason: "invalid_admin_token" });
+      return denied();
+    }
     // (a list asked with no body)
     const body: Record<string, unknown> = await readJson(request).catch(() => ({}));
     return (await relayAdmin(env, "admin-token", path, request.method, body)) ?? notFound();
@@ -415,7 +472,10 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
   // The console's bug reports for the team's feedback monitor: FEEDBACK_TOKEN reads them, marks their status and replies
   // to them, and nothing else. A status marked or a reply with another token is the console's admin's, signed in (adminApi).
   if (path === "/v1/admin/feedback/list" && request.method === "POST") {
-    if (!(await feedbackMonitor(env, request))) return denied();
+    if (!(await feedbackMonitor(env, request))) {
+      logAdminDenied({ path, method: request.method, status: 401, reason: "invalid_feedback_token" });
+      return denied();
+    }
     return reply({ feedback: await feedbackList(env) });
   }
   const feedbackStatus = FEEDBACK_STATUS_PATH.exec(path);

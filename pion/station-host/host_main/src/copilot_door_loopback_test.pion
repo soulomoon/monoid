@@ -1,0 +1,156 @@
+// Parity tests for station/test/copilot-door.test.ts:54-56,85-88:
+// Live loopback HTTP forwarding via production `hn_http_stream_to_fd` + `run_copilot_door_request`,
+// observing both upstream Bearer Authorization headers + POST body replay on 401 and GET /models content-length: 0.
+
+import "host_shim"
+import "station_sys"
+
+test "parity(copilot-door): live loopback hn_http_stream_to_fd replays 401 POST body with renewed Bearer and forwards GET /models with zero body" {
+  let root = station_sys::tmpdir() + "/sf-copilot-loopback-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), root)
+  debug_assert(station_sys::mkdir_p(root + "/mesh"), "mkdir mesh")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"station\":\"st-b\",\"workspace\":\"ws-home\",\"joined\":[]}".to_bytes()), "cloud.json")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"profiles\":[{\"id\":\"p\",\"runtime\":\"copilot\",\"enabled\":true,\"access\":{\"kind\":\"subscription\"},\"share\":{\"id\":\"sh-1\",\"borrowed\":true,\"host\":\"st-a\",\"workspaces\":[\"ws-home\"]}}]}".to_bytes()), "config.json")
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, token TEXT, profile TEXT, runtime TEXT, ws TEXT, archived_at INTEGER)")
+  let _ = db.exec("INSERT INTO sessions VALUES ('chat:key','secret','p','copilot','ws-home',NULL)")
+  db.close()
+
+  let port_file = root + "/port.txt"
+  let obs_file = root + "/obs.json"
+  let py_server = "import http.server, json, sys\nport_file, obs_file = sys.argv[1], sys.argv[2]\nseen = []\nclass H(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def _handle(self):\n        cl = self.headers.get('Content-Length', '')\n        n = int(cl) if cl.isdigit() else 0\n        body = self.rfile.read(n).decode('utf-8', 'replace') if n > 0 else ''\n        idx = len(seen)\n        seen.append({'method': self.command, 'path': self.path, 'auth': self.headers.get('Authorization', ''), 'cl': cl, 'body': body})\n        if idx == 0:\n            self.send_response(401); self.send_header('Content-Length', '0'); self.end_headers()\n        elif idx == 1:\n            b = b'model response'\n            self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n        else:\n            b = b'ok'\n            self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n    def do_POST(self): self._handle()\n    def do_GET(self): self._handle()\nsrv = http.server.HTTPServer(('127.0.0.1', 0), H)\nwith open(port_file + '.tmp', 'w') as f: f.write(str(srv.server_address[1]))\nimport os; os.replace(port_file + '.tmp', port_file)\nfor _ in range(3): srv.handle_request()\nsrv.server_close()\nwith open(obs_file + '.tmp', 'w') as f: json.dump(seen, f)\nos.replace(obs_file + '.tmp', obs_file)\n"
+
+  let eid = clock_monotonic_us() * 1000L + 17L
+  let child = match station_sys::proc_spawn(
+    eid,
+    station_sys::SpawnOptions::{
+      program: "python3",
+      args: ["-c", py_server, port_file, obs_file],
+      env: None,
+      cwd: root,
+      new_pgid: false,
+      strip_malloc_space_efficient: true,
+      pipe_stdin: false,
+      pipe_stdout: true,
+      pipe_stderr: true,
+    },
+  ) {
+    Ok(c) => c
+    Err(e) => panic("spawn mock upstream failed: " + e)
+  }
+
+  let mut port_str = ""
+  let mut wait_tries = 0
+  while port_str == "" && wait_tries < 200 {
+    wait_tries += 1
+    match station_sys::read_file_strict(port_file) {
+      Ok(b) => port_str = b.to_string().trim()
+      Err(_) => { let _ = host_shim::wait(20L) }
+    }
+  }
+  debug_assert(port_str != "", "mock upstream port ready")
+  let api = "http://127.0.0.1:" + port_str
+  let tok = host_upkeep::copilot_door_token("secret", "p")
+  let rejected : Array[String] = []
+
+  let run_live = fn(
+    method : String,
+    rest : String,
+    headers : Array[(String, String)],
+    body : String,
+    content_length : Int64,
+    ask_lease : (String) -> Result[host_upkeep::CopilotLease, String],
+  ) -> String {
+    let sv = ptr_alloc(8L)
+    debug_assert(socketpair(1, 1, 0, sv) == 0, "socketpair")
+    let rfd = ptr_read_i32(sv, 0L)
+    let wfd = ptr_read_i32(sv, 4L)
+    ptr_free(sv)
+    let parsed = CopilotDoorRoute::{ key: "chat:key", profile: "p", rest: rest }
+    let stream_live = fn(lease : host_upkeep::CopilotLease, body_bytes : Bytes, stop_on_401 : Int) -> Int {
+      stream_copilot_once(wfd, -1, method, parsed, headers, lease, body_bytes, stop_on_401)
+    }
+    run_copilot_door_request(wfd, body.to_bytes(), -1, root, method, parsed, tok, content_length, false, ask_lease, stream_live)
+    let _ = close(wfd)
+    let rbuf = ptr_alloc(8192L)
+    let mut out = ""
+    while true {
+      let n = host_fd_read_cancellable(rfd, rbuf, 8192, -1, 2000)
+      if n <= 0 { break }
+      let b = Bytes::new(n)
+      for i in 0..<n { b[i] = ptr_read_u8(rbuf, i.to_int64()).to_byte() }
+      out = out + b.to_string()
+    }
+    ptr_free(rbuf)
+    let _ = close(rfd)
+    out
+  }
+
+  let post_resp = run_live(
+    "POST",
+    "/responses",
+    [("authorization", "Bearer " + tok)],
+    "prompt",
+    6L,
+    fn(refused : String) -> Result[host_upkeep::CopilotLease, String] {
+      rejected.push(refused)
+      Ok(host_upkeep::CopilotLease::{ api: api, token: if refused == "" { "first" } else { "second" }, expires_at: 9999999999999L })
+    },
+  )
+
+  let get_resp = run_live(
+    "GET",
+    "/models",
+    [("authorization", "Bearer " + tok), ("content-length", "5")],
+    "hello",
+    5L,
+    fn(_refused : String) -> Result[host_upkeep::CopilotLease, String] {
+      Ok(host_upkeep::CopilotLease::{ api: api, token: "t", expires_at: 9999999999999L })
+    },
+  )
+
+  let mut obs_raw = ""
+  let mut obs_tries = 0
+  while obs_raw == "" && obs_tries < 200 {
+    obs_tries += 1
+    match station_sys::read_file_strict(obs_file) {
+      Ok(b) => obs_raw = b.to_string()
+      Err(_) => { let _ = host_shim::wait(20L) }
+    }
+  }
+  child.close()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), root)
+
+  debug_assert(post_resp.starts_with("HTTP/1.1 200 ") && post_resp.contains("\r\ne\r\nmodel response\r\n0\r\n\r\n"), "POST final response body: " + post_resp)
+  debug_assert(get_resp.starts_with("HTTP/1.1 200 ") && get_resp.contains("\r\n2\r\nok\r\n0\r\n\r\n"), "GET final response body: " + get_resp)
+  debug_assert(rejected.length() == 2 && rejected[0] == "" && rejected[1] == "first", "rejected lease sequence")
+
+  let obs_arr = match base_codec::json_parse(obs_raw) {
+    Ok(Arr(items)) => items
+    _ => panic("invalid obs json: " + obs_raw)
+  }
+  debug_assert(obs_arr.length() == 3, "expected 3 upstream calls, got " + obs_arr.length().to_string())
+  debug_assert(
+    station_common::json_str_field(obs_arr[0], "method") == Some("POST") &&
+    station_common::json_str_field(obs_arr[0], "path") == Some("/responses") &&
+    station_common::json_str_field(obs_arr[0], "auth") == Some("Bearer first") &&
+    station_common::json_str_field(obs_arr[0], "body") == Some("prompt"),
+    "1st upstream POST mismatch: " + obs_raw,
+  )
+  debug_assert(
+    station_common::json_str_field(obs_arr[1], "method") == Some("POST") &&
+    station_common::json_str_field(obs_arr[1], "path") == Some("/responses") &&
+    station_common::json_str_field(obs_arr[1], "auth") == Some("Bearer second") &&
+    station_common::json_str_field(obs_arr[1], "body") == Some("prompt"),
+    "2nd upstream POST replay mismatch: " + obs_raw,
+  )
+  let cl3 = station_common::json_str_field(obs_arr[2], "cl").unwrap_or("")
+  debug_assert(
+    station_common::json_str_field(obs_arr[2], "method") == Some("GET") &&
+    station_common::json_str_field(obs_arr[2], "path") == Some("/models") &&
+    station_common::json_str_field(obs_arr[2], "auth") == Some("Bearer t") &&
+    cl3 == "0" &&
+    station_common::json_str_field(obs_arr[2], "body") == Some(""),
+    "3rd upstream GET /models zero body with content-length 0 mismatch: " + obs_raw,
+  )
+}

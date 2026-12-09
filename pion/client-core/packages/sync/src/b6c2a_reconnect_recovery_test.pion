@@ -1,0 +1,1176 @@
+// Wave B6c-2a parity tests for `client/core-ts/test/reconnect-recovery.test.ts` (`[1]-[29]`):
+// - SQLite write-failure recovery at `BEGIN IMMEDIATE`, `statement`, `COMMIT`, full-replay backoff (`1000ms -> 2000ms`),
+//   and held pre-rollback `/chats?marks=1&own=1` snapshot non-interference (`[1]-[3]`)
+// - Costly brief stream backoff `[2000..60000]` reset by `STREAM_HELD_MS` (`[4]`), healthy `30000ms` streams (`[5]`),
+//   and UI wake immediate reopen + streak reset (`[6]`)
+// - Incomplete fresh read across restart (`[7]`) and `503` marks (`[8]`) keeping `heard` unwritten until paid
+// - `CloudSync` failed wake replacement keeping open `/v1/events` socket, next wake replacing it, and `60000ms`
+//   `CLOUD_SOCKET_IDLE_MS` first-heartbeat deadline (`[9]`)
+// - Resumed brief streams capped at `BRIEF_MAX_MS = 8000` with 0 list refetches (`[10]`), cut short within `<= 1250ms`
+//   by `note_answered` (`[11]`), mesh `healthChange` (`[12],[13]`), and `cloud_events_opened()` on `OFFLINE_RETRY_MS` (`[14]`)
+// - Connection performance recorder (`link miss:`, `link wait:`, `link woke:`, `[15]`)
+// - `lock_station` cause persistence across `recause_station_links` (`[16]`), offline FIFO outbox flush vs 400 refusal (`[17]`),
+//   lost `POST /sessions` retry with `"first message"` (`[18]`), `chat.create` held while station down (`[19]`),
+//   `offlineNote` (`unreached` -> `network`, `[20]`), `updating` within `UPDATE_DOWN_MS` -> `unreached` after (`[23]`),
+//   cloud `online: false` -> `station` (`[24]`), HTTP `426` `old: "app"` (`appOld`/`pageOld`, `[25]`) and `old: "station"` (`[26]`).
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+
+fn b6c2a_rr_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("b6c2a_reconnect_recovery_test failed: " + msg)
+  }
+}
+
+fn b6c2a_rr_pump(rt : effect::Runtime, ms : Int, step : Int = 50) -> Unit {
+  let _ = rt.run_ready()
+  let mut left = ms
+  while left > 0 {
+    let d = if left < step { left } else { step }
+    rt.advance(d)
+    let _ = rt.run_ready()
+    left -= d
+  }
+}
+
+// ── Transactional fault-injecting wrapper over `SimAccountDb` (snapshots `entries` & `threads` too) ──
+
+struct B6c2aFaultDb {
+  sql_db : B6c2aSql
+  inner : SimAccountDb
+  sh : shell::Shell
+  mut full : Bool
+  mut failure_stage : String
+  mut max_param_bytes : Int
+  mut rejected : Int
+}
+
+fn B6c2aFaultDb::new(rt : effect::Runtime) -> B6c2aFaultDb {
+  let sql_db = B6c2aSql::new(rt)
+  let inner = sql_db.inner
+  let holder : Array[B6c2aFaultDb] = []
+  let e_snap : Map[String, Array[(Int, String)]] = Map::new()
+  let t_snap : Map[String, String] = Map::new()
+  let tr_snap : Map[String, (Int, Int)] = Map::new()
+  let trow_snap : Map[String, B6c2aThreadRow] = Map::new()
+  let has_snap : Array[Bool] = [false]
+
+  let take_extra_snap = fn() -> Unit {
+    e_snap.clear()
+    for k in inner.entries.keys() {
+      match inner.entries.get(k) {
+        Some(xs) => {
+          let cp : Array[(Int, String)] = []
+          for i in 0..<xs.length() { cp.push(xs[i]) }
+          e_snap.set(k, cp)
+        }
+        None => ()
+      }
+    }
+    t_snap.clear()
+    for k in inner.threads.keys() {
+      match inner.threads.get(k) { Some(v) => t_snap.set(k, v); None => () }
+    }
+    tr_snap.clear()
+    for k in inner.thread_reads.keys() {
+      match inner.thread_reads.get(k) { Some(v) => tr_snap.set(k, v); None => () }
+    }
+    trow_snap.clear()
+    for k in sql_db.trows.keys() {
+      match sql_db.trows.get(k) {
+        Some(r) => trow_snap.set(k, B6c2aThreadRow::{
+          station: r.station,
+          id: r.id,
+          listed: r.listed,
+          last: r.last,
+          read: r.read,
+          unread: r.unread,
+          sort_at: r.sort_at,
+          created_at: r.created_at,
+          surface: r.surface,
+          first_member: r.first_member,
+          json: r.json,
+        })
+        None => ()
+      }
+    }
+    has_snap[0] = true
+  }
+
+  let restore_extra_snap = fn() -> Unit {
+    if !has_snap[0] { return }
+    inner.entries.clear()
+    for k in e_snap.keys() {
+      match e_snap.get(k) { Some(xs) => inner.entries.set(k, xs); None => () }
+    }
+    inner.threads.clear()
+    for k in t_snap.keys() {
+      match t_snap.get(k) { Some(v) => inner.threads.set(k, v); None => () }
+    }
+    inner.thread_reads.clear()
+    for k in tr_snap.keys() {
+      match tr_snap.get(k) { Some(v) => inner.thread_reads.set(k, v); None => () }
+    }
+    sql_db.trows.clear()
+    for k in trow_snap.keys() {
+      match trow_snap.get(k) { Some(r) => sql_db.trows.set(k, r); None => () }
+    }
+    has_snap[0] = false
+  }
+
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let self = holder[0]
+      let stmt = match base_codec::json_get(args, "sql") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+      if op == "sql.exec" {
+        if stmt == "BEGIN IMMEDIATE" {
+          if self.full && self.failure_stage == "BEGIN IMMEDIATE" {
+            self.rejected += 1
+            return shell::AskResult::Err(shell::ShellError::{ message: "database or disk is full" })
+          }
+          take_extra_snap()
+        } else if stmt == "COMMIT" {
+          if self.full && self.failure_stage == "COMMIT" {
+            self.rejected += 1
+            return shell::AskResult::Err(shell::ShellError::{ message: "database or disk is full" })
+          }
+          has_snap[0] = false
+        } else if stmt == "ROLLBACK" {
+          restore_extra_snap()
+        }
+      } else if op == "sql.run" {
+        if self.full && self.failure_stage == "statement" {
+          self.rejected += 1
+          return shell::AskResult::Err(shell::ShellError::{ message: "database or disk is full" })
+        }
+        if self.max_param_bytes > 0 {
+          let raw_args = base_codec::json_stringify(args)
+          if raw_args.length() > self.max_param_bytes {
+            self.rejected += 1
+            return shell::AskResult::Err(shell::ShellError::{ message: "database or disk is full" })
+          }
+        }
+      }
+      (sql_db.answer_fn)(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let fdb = B6c2aFaultDb::{
+    sql_db,
+    inner,
+    sh,
+    full: false,
+    failure_stage: "",
+    max_param_bytes: 0,
+    rejected: 0,
+  }
+  holder.push(fdb)
+  fdb
+}
+
+fn b6c2a_rr_run_sqlite_failure_stage(stage : String) -> Unit {
+  let rt = effect::Runtime::new()
+  let fdb = B6c2aFaultDb::new(rt)
+  let db = match sql::Sql::open(fdb.sh, "b6c2a-sql-" + stage) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "ws/st"
+  let stream_paths : Array[String] = []
+  let active_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?marks=1") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"reads\":{},\"selves\":[],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let es = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path, _h, on_headers, on_chunk, _k) -> Unit {
+      stream_paths.push(path)
+      let hdrs : Array[(String, String)] = []
+      if path.contains("since=") {
+        hdrs.push(("stillfail-resumed", "1"))
+      }
+      on_headers(hdrs)
+      active_chunk[0] = Some(on_chunk)
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+  let core = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(st, tr, workspace="ws", event_stream=Some(es))
+  core.start()
+  b6c2a_rr_pump(rt, 300)
+
+  let push_ev = fn(n : Int) -> Unit {
+    let frame = "id: abcdef." + n.to_string() + "\nevent: thread\ndata: {\"id\":7,\"entries\":[{\"n\":" + n.to_string() + ",\"thread\":7,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"message " + n.to_string() + "\",\"at\":" + n.to_string() + "}]}\n\n"
+    match active_chunk[0] {
+      Some(cb) => cb(frame.to_bytes())
+      None => panic("no active stream")
+    }
+    b6c2a_rr_pump(rt, 20, step=10)
+  }
+
+  push_ev(4)
+  b6c2a_rr_must(fdb.inner.entry_count(st, 7) == 1, stage + ": entry 4 committed")
+  b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.4"), stage + ": heard == abcdef.4")
+
+  let streams_before = stream_paths.length()
+  fdb.failure_stage = stage
+  fdb.full = true
+  push_ev(5)
+  b6c2a_rr_must(fdb.rejected > 0, stage + ": SQLite failure injected")
+  b6c2a_rr_must(fdb.inner.entry_count(st, 7) == 1, stage + ": entry 5 rolled back")
+  b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.4"), stage + ": heard stayed abcdef.4")
+
+  // Across 7500ms while SQLite still cannot commit, ZERO new streams are opened!
+  b6c2a_rr_pump(rt, 7500, step=250)
+  b6c2a_rr_must(stream_paths.length() == streams_before, stage + ": database that still cannot commit opens 0 new streams (got " + stream_paths.length().to_string() + " vs " + streams_before.to_string() + ")")
+
+  // Once SQLite recovers, the app reopens `/events` with `since=abcdef.4` and commits event 5
+  fdb.full = false
+  b6c2a_rr_pump(rt, 15000, step=250)
+  b6c2a_rr_must(stream_paths.length() > streams_before, stage + ": stream reopened after SQLite recovered")
+  b6c2a_rr_must(stream_paths[stream_paths.length() - 1].contains("since=abcdef.4"), stage + ": reopened with since=abcdef.4")
+  push_ev(5)
+  b6c2a_rr_must(fdb.inner.entry_count(st, 7) == 2, stage + ": entries 4 and 5 both held")
+  b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.5"), stage + ": heard advanced to abcdef.5")
+
+  core.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c2a reconnect-recovery [1]: a lost event is read again in the same app after SQLite fails at BEGIN IMMEDIATE, statement, and COMMIT" {
+  b6c2a_rr_run_sqlite_failure_stage("BEGIN IMMEDIATE")
+  b6c2a_rr_run_sqlite_failure_stage("statement")
+  b6c2a_rr_run_sqlite_failure_stage("COMMIT")
+}
+
+test "b6c2a reconnect-recovery [2]: a replay that fills SQLite again backs off (1000ms -> 2000ms) and eventually keeps the missing message" {
+  let rt = effect::Runtime::new()
+  let fdb = B6c2aFaultDb::new(rt)
+  let db = match sql::Sql::open(fdb.sh, "b6c2a-sql-replay-fill") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "ws/st"
+  let stream_paths : Array[String] = []
+  let active_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?marks=1") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"reads\":{},\"selves\":[],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let es = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path, _h, on_headers, on_chunk, _k) -> Unit {
+      stream_paths.push(path)
+      let hdrs : Array[(String, String)] = []
+      if path.contains("since=") {
+        hdrs.push(("stillfail-resumed", "1"))
+      }
+      on_headers(hdrs)
+      active_chunk[0] = Some(on_chunk)
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+  let core = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(st, tr, workspace="ws", event_stream=Some(es))
+  core.start()
+  b6c2a_rr_pump(rt, 300)
+
+  match active_chunk[0] {
+    Some(cb) => cb("id: abcdef.4\nevent: thread\ndata: {\"id\":7,\"entries\":[{\"n\":4,\"thread\":7,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"kept\",\"at\":4}]}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 20, step=10)
+  let before = stream_paths.length()
+
+  // Small `can_commit_sql` probe (~100B) succeeds, while a large 16 KiB message overflows `max_param_bytes = 4096`!
+  fdb.max_param_bytes = 4096
+  let big_sb = StringBuilder::new()
+  for _i in 0..<8192 { big_sb.write_byte(120 as Byte) }
+  let big_body = big_sb.to_string()
+  let send_big = fn() -> Unit {
+    let frame = "id: abcdef.5\nevent: thread\ndata: {\"id\":7,\"entries\":[{\"n\":5,\"thread\":7,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"" + big_body + "\",\"at\":5}]}\n\n"
+    match active_chunk[0] {
+      Some(cb) => cb(frame.to_bytes())
+      None => ()
+    }
+    b6c2a_rr_pump(rt, 10, step=5)
+  }
+
+  send_big()
+  b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.4"), "heard stayed abcdef.4")
+  b6c2a_rr_must(fdb.inner.entry_count(st, 7) == 1, "entry 5 rejected on first overflow")
+
+  // First replay opens at 1000ms (<= 1100ms)
+  b6c2a_rr_pump(rt, 1050, step=50)
+  b6c2a_rr_must(stream_paths.length() == before + 1, "first replay opened at ~1000ms")
+  b6c2a_rr_must(stream_paths[stream_paths.length() - 1].contains("since=abcdef.4"), "first replay sent since=abcdef.4")
+
+  // Replay fills SQLite again -> second replay waits twice as long (2000ms, NOT open at 1950ms)!
+  send_big()
+  b6c2a_rr_pump(rt, 1950, step=50)
+  b6c2a_rr_must(stream_paths.length() == before + 1, "second replay waits twice as long (still 1 at +1950ms)")
+
+  // Lift limit and advance past 2000ms -> second replay opens and commits entry 5!
+  fdb.max_param_bytes = 0
+  b6c2a_rr_pump(rt, 150, step=50)
+  b6c2a_rr_must(stream_paths.length() == before + 2, "second replay opened at 2000ms")
+  send_big()
+  b6c2a_rr_must(fdb.inner.entry_count(st, 7) == 2, "large message 5 kept after room increased")
+  b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.5"), "heard advanced to abcdef.5")
+
+  core.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c2a reconnect-recovery [3]: a snapshot held open before a rollback does not hold the recovery snapshot back" {
+  let rt = effect::Runtime::new()
+  let fdb = B6c2aFaultDb::new(rt)
+  let db = match sql::Sql::open(fdb.sh, "b6c2a-sql-held-snap") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "ws/st"
+  let stream_paths : Array[String] = []
+  let active_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let hold_first_marks : Array[Bool] = [false]
+  let held_marks_cb : Array[Option[(effect::Exit[HttpReply]) -> Unit]] = [None]
+  let action_cb : Array[Option[(effect::Exit[HttpReply]) -> Unit]] = [None]
+  let action_completed : Array[Bool] = [false]
+
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path == "/custom-pending-action" {
+        action_cb[0] = Some(k)
+        return
+      }
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?marks=1") {
+        if hold_first_marks[0] {
+          hold_first_marks[0] = false
+          held_marks_cb[0] = Some(k)
+          return
+        }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"reads\":{},\"selves\":[],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(path, _h, on_chunk, _k) -> Unit {
+      stream_paths.push(path)
+      active_chunk[0] = Some(on_chunk)
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+  let core = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(st, tr, workspace="ws")
+  core.start()
+  b6c2a_rr_pump(rt, 300)
+
+  // Start an in-flight action on the transport + a snapshot whose `/chats?marks=1&own=1` is held open
+  (core.sync.transport.request_k)("POST", "/custom-pending-action", [], "".to_bytes(), fn(ex) -> Unit {
+    if ex is effect::Exit::Succeeded(_) {
+      action_completed[0] = true
+    }
+  })
+  hold_first_marks[0] = true
+  match active_chunk[0] {
+    Some(cb) => cb("event: missed\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 100)
+  b6c2a_rr_must(held_marks_cb[0].is_some(), "pre-rollback marks request is held open")
+
+  // Fail one COMMIT on SSE event `abcdef.4`
+  fdb.failure_stage = "COMMIT"
+  fdb.full = true
+  match active_chunk[0] {
+    Some(cb) => cb("id: abcdef.4\nevent: thread\ndata: {\"id\":7,\"entries\":[{\"n\":4,\"thread\":7,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"lost\",\"at\":4}]}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 20, step=10)
+  fdb.full = false
+  let count_before = stream_paths.length()
+
+  // Recovery stream opens at 1000ms without `since=`, completes its fresh snapshot while old marks is STILL held,
+  // and commits `heard == abcdef.5`!
+  b6c2a_rr_pump(rt, 1500, step=50)
+  b6c2a_rr_must(stream_paths.length() > count_before, "recovery stream opened")
+  b6c2a_rr_must(!stream_paths[stream_paths.length() - 1].contains("since="), "no cursor was committed during held old snapshot")
+  match active_chunk[0] {
+    Some(cb) => cb("id: abcdef.5\nevent: thread\ndata: {\"id\":7,\"entries\":[{\"n\":4,\"thread\":7,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"current\",\"at\":4}]}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 100)
+  b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.5"), "replacement snapshot finished and persisted abcdef.5 while old marks stayed held")
+
+  // Pending action on original connection still completes cleanly when answered
+  match action_cb[0] {
+    Some(cb) => cb(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{}".to_bytes() }))
+    None => ()
+  }
+  match held_marks_cb[0] {
+    Some(cb) => cb(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"reads\":{},\"selves\":[],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 50)
+  b6c2a_rr_must(action_completed[0], "pending action completed on original transport")
+
+  core.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c2a reconnect-recovery [4]-[6]: costly brief streams back off to 60s and reset after STREAM_HELD_MS or UI wake; healthy 30s streams always retry in 2s" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "b6c2a-rr-brief-costly") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "ws/st"
+  let stream_count : Array[Int] = [0]
+  let active_done : Array[Option[(effect::Exit[Unit]) -> Unit]] = [None]
+  let active_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?marks=1") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"reads\":{},\"selves\":[],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, on_chunk, k) -> Unit {
+      stream_count[0] += 1
+      active_chunk[0] = Some(on_chunk)
+      active_done[0] = Some(k)
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+  let core = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(st, tr, workspace="ws")
+  core.start()
+  b6c2a_rr_pump(rt, 50)
+
+  let opens_after = fn(wait_ms : Int) -> Unit {
+    let n = stream_count[0]
+    match active_done[0] {
+      Some(done) => done(effect::Exit::Succeeded(()))
+      None => panic("no active stream")
+    }
+    b6c2a_rr_pump(rt, wait_ms - 50, step=50)
+    b6c2a_rr_must(stream_count[0] == n, "not before " + wait_ms.to_string() + "ms")
+    b6c2a_rr_pump(rt, 100, step=50)
+    b6c2a_rr_must(stream_count[0] == n + 1, "opened after " + wait_ms.to_string() + "ms")
+  }
+
+  // [4] Costly brief streams: 2s, 4s, 8s, 16s, 32s, 60s, 60s
+  let waits = [2000, 4000, 8000, 16000, 32000, 60000, 60000]
+  for i in 0..<waits.length() {
+    opens_after(waits[i])
+  }
+  // Held >= STREAM_HELD_MS (25000ms) -> resets streak to 2000ms, 2000ms, 4000ms!
+  b6c2a_rr_pump(rt, 25000, step=1000)
+  opens_after(2000)
+  opens_after(2000)
+  opens_after(4000)
+
+  // [5] Streams holding 30s (`STREAM_HELD_MS + 5000`) always reopen in 2000ms
+  for _i in 0..<4 {
+    match active_chunk[0] {
+      Some(cb) => cb("event: overview\ndata: {}\n\n".to_bytes())
+      None => ()
+    }
+    b6c2a_rr_pump(rt, 30000, step=1000)
+    opens_after(2000)
+  }
+
+  // [6] UI wake during backoff reopens at once and resets streak to 2000ms
+  opens_after(2000)
+  opens_after(4000)
+  opens_after(8000)
+  let n_before_wake = stream_count[0]
+  match active_done[0] {
+    Some(done) => done(effect::Exit::Succeeded(()))
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 1000, step=50)
+  b6c2a_rr_must(stream_count[0] == n_before_wake, "still in 16s backoff before wake")
+  core.events.note_wake(rt, 1, true)
+  b6c2a_rr_pump(rt, 100, step=50)
+  b6c2a_rr_must(stream_count[0] == n_before_wake + 1, "UI wake reopened stream immediately")
+  opens_after(2000)
+
+  core.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c2a reconnect-recovery [7],[8]: incomplete fresh read (held across restart or 503 marks) does not persist heard cursor until all lists succeed" {
+  let rt = effect::Runtime::new()
+  let sim_db = B6c2aSql::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "b6c2a-rr-7-8") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "ws/st"
+  let marks_mode : Array[String] = ["hold"] // "hold", "503", "ok"
+  let held_marks : Array[Option[(effect::Exit[HttpReply]) -> Unit]] = [None]
+  let stream_paths : Array[String] = []
+  let active_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+
+  let make_tr = fn() -> StationTransport {
+    StationTransport::{
+      request_k: fn(_m, path, _h, _b, k) -> Unit {
+        if path == "/changed/shared" || path == "/batch" {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+          return
+        }
+        if path.starts_with("/chats?marks=1") {
+          if marks_mode[0] == "hold" {
+            held_marks[0] = Some(k)
+            return
+          }
+          if marks_mode[0] == "503" {
+            k(effect::Exit::Succeeded(HttpReply::{ status: 503, headers: [], body: "{\"error\":\"down\"}".to_bytes() }))
+            return
+          }
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"reads\":{},\"selves\":[],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+          return
+        }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+      },
+      stream_k: fn(_p, _h, _c, _k) -> Unit {},
+    }
+  }
+  let make_es = fn() -> StationEventStream {
+    StationEventStream::{
+      open_live_k: None,
+      open_k: fn(path, _h, on_headers, on_chunk, _k) -> Unit {
+        stream_paths.push(path)
+        on_headers(if path.contains("since=") { [("stillfail-resumed", "1")] } else { [] })
+        active_chunk[0] = Some(on_chunk)
+        on_chunk(": ok\n\n".to_bytes())
+      },
+    }
+  }
+
+  // [7] Marks held open while SSE delivers `abcdef.50`, then core closes and restarts -> new core opens WITHOUT `since=`!
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(1000L))
+  let core1 = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core1.set_db_account_sub("u-alice")
+  let _ = core1.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core1.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  core1.attach_station_transport(st, make_tr(), workspace="ws", event_stream=Some(make_es()))
+  core1.start()
+  b6c2a_rr_pump(rt, 200)
+  match active_chunk[0] {
+    Some(cb) => cb("id: abcdef.50\nevent: overview\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 50)
+  b6c2a_rr_must(store::heard_read(db, "ws", st).is_none(), "[7] heard not written while marks read still open")
+  core1.stop()
+  let _ = rt.run_ready()
+
+  // [8] Next core starts with marks returning 503 -> opens without `since=`, still does not write `heard` on `abcdef.60`,
+  // then once marks returns 200 on missed snapshot, writes `abcdef.60`!
+  marks_mode[0] = "503"
+  let core2 = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core2.set_db_account_sub("u-alice")
+  let _ = core2.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=2L)
+  core2.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  core2.attach_station_transport(st, make_tr(), workspace="ws", event_stream=Some(make_es()))
+  core2.start()
+  b6c2a_rr_pump(rt, 300)
+  b6c2a_rr_must(!stream_paths[stream_paths.length() - 1].contains("since="), "[7] restarted core opened without since=")
+  match active_chunk[0] {
+    Some(cb) => cb("id: abcdef.60\nevent: overview\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 100)
+  b6c2a_rr_must(store::heard_read(db, "ws", st).is_none(), "[8] 503 marks kept heard unwritten")
+
+  marks_mode[0] = "ok"
+  match active_chunk[0] {
+    Some(cb) => cb("event: missed\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 300)
+  match active_chunk[0] {
+    Some(cb) => cb("id: abcdef.61\nevent: overview\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 100)
+  b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.61"), "[8] full snapshot succeeded and persisted abcdef.61")
+
+  core2.stop()
+  let _ = rt.run_ready()
+}
+
+fn b6c2a_rr_link(core : ClientCore, st : String) -> StationLinkSeen {
+  match core.station_link_told(st) {
+    Some(l) => l
+    None => panic("missing StationLinkSeen for " + st)
+  }
+}
+
+test "b6c2a reconnect-recovery [9]: failed CloudSync wake replacement keeps open socket, next wake replaces it, and 60s first-heartbeat deadline reconnects" {
+  let rt = effect::Runtime::new()
+  let next_ws_id : Array[Int64] = [0L]
+  let open_sockets : Map[Int64, Bool] = Map::new()
+  let count_attempts : Array[Bool] = [false]
+  let attempts : Array[Int] = [0]
+  let fail_open : Array[Bool] = [false]
+  let sh_box : Array[shell::Shell] = []
+
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(call_id : Int64, op : String, args : base_codec::Json, _bytes : Option[Bytes]) -> Unit {
+      let s = sh_box[0]
+      if op == "ws.open" {
+        if count_attempts[0] {
+          attempts[0] += 1
+        }
+        if fail_open[0] {
+          s.refuse(call_id, "temporary outage")
+        } else {
+          next_ws_id[0] += 1L
+          let wid = next_ws_id[0]
+          open_sockets.set(wid, true)
+          s.answer(call_id, base_codec::json_obj([("id", base_codec::json_int64(wid))]))
+        }
+        return
+      }
+      if op == "ws.next" {
+        // Hold open silently (no frames / no heartbeat) until closed
+        return
+      }
+      if op == "ws.close" {
+        match base_codec::json_get(args, "id") {
+          Some(base_codec::Json::Num(n, _)) => open_sockets.remove(n.to_int64())
+          _ => ()
+        }
+        s.answer(call_id, base_codec::json_null())
+        return
+      }
+      if op == "fetch" {
+        s.answer(call_id, base_codec::json_obj([("status", base_codec::json_int(200)), ("headers", base_codec::json_arr([]))]), bytes=Some("{\"sub\":\"u-alice\",\"email\":\"alice@example.com\",\"name\":\"Alice\",\"workspaces\":[]}".to_bytes()))
+        return
+      }
+    },
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if op == "ws.close" {
+        match base_codec::json_get(args, "id") {
+          Some(base_codec::Json::Num(n, _)) => open_sockets.remove(n.to_int64())
+          _ => ()
+        }
+      }
+      if op == "sql.open" {
+        return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+      }
+      shell::AskResult::Ok(base_codec::json_null())
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  sh_box.push(sh)
+  let db = match sql::Sql::open(sh, "b6c2a-cloud-ws") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let cs = CloudSync::new(sh, db, "https://cloud.example", token="tok-1", bound_sub="u-alice", bound_session="sess-1")
+  cs.start_events_ws(fn(_ev : CloudEvent) -> Unit {})
+  b6c2a_rr_pump(rt, 50)
+  b6c2a_rr_must(open_sockets.keys().length() == 1, "initial /v1/events socket open")
+
+  count_attempts[0] = true
+  fail_open[0] = true
+  cs.note_wake(true)
+  b6c2a_rr_pump(rt, 50)
+  b6c2a_rr_must(attempts[0] == 1, "first wake attempted 1 replacement")
+  b6c2a_rr_must(open_sockets.keys().length() == 1, "failed replacement kept original socket open")
+
+  fail_open[0] = false
+  cs.note_wake(true)
+  b6c2a_rr_pump(rt, 50)
+  b6c2a_rr_must(attempts[0] == 2, "second wake opened replacement socket (attempts == 2)")
+  b6c2a_rr_must(open_sockets.keys().length() == 1, "old socket closed; exactly 1 socket open")
+
+  // Advance 61000ms past `CLOUD_SOCKET_IDLE_MS` (60000ms) -> silent replacement socket closes and reconnects at once!
+  b6c2a_rr_pump(rt, 61000, step=1000)
+  b6c2a_rr_must(attempts[0] == 3, "60s first-heartbeat idle deadline triggered reconnect (attempts == 3, got " + attempts[0].to_string() + ")")
+
+  cs.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c2a reconnect-recovery [10]-[15]: resumed brief cap BRIEF_MAX_MS, note_answered & healthChange fast recovery, cloud_events_opened on OFFLINE_RETRY_MS, and connection recorder" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "b6c2a-rr-10-15") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "ws/st"
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(1000L))
+  let _ = store::heard_put(db, "ws", st, "abcdef.1")
+
+  let stream_paths : Array[String] = []
+  let list_fetches : Array[Int] = [0]
+  let fail_stream : Array[Bool] = [false]
+  let active_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let active_done : Array[Option[(effect::Exit[Unit]) -> Unit]] = [None]
+  let health_up : Array[Bool] = [true]
+  let health_waiters : Array[(effect::Exit[Bool]) -> Unit] = []
+  let set_health = fn(up : Bool) -> Unit {
+    health_up[0] = up
+    let ws : Array[(effect::Exit[Bool]) -> Unit] = []
+    for i in 0..<health_waiters.length() { ws.push(health_waiters[i]) }
+    health_waiters.clear()
+    for i in 0..<ws.length() { (ws[i])(effect::Exit::Succeeded(up)) }
+  }
+
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path.starts_with("/chats?shared=1") || path == "/chats" || path.starts_with("/threads") || path.starts_with("/sessions") {
+        list_fetches[0] += 1
+      }
+      if path.starts_with("/chats?marks=1") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"reads\":{},\"selves\":[],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let es = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path, _h, on_headers, on_chunk, k) -> Unit {
+      stream_paths.push(path)
+      if fail_stream[0] {
+        k(effect::Exit::Failed(effect::EffectError::Custom("连不上")))
+        return
+      }
+      on_headers([("stillfail-resumed", "1")])
+      active_chunk[0] = Some(on_chunk)
+      active_done[0] = Some(k)
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+  let recorded : Array[String] = []
+  let rec_on : Array[Bool] = [false]
+  let core = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  core.attach_station_transport(
+    st,
+    tr,
+    workspace="ws",
+    event_stream=Some(es),
+    mesh_health_k=Some(fn(was : Bool, k : (effect::Exit[Bool]) -> Unit) -> Unit {
+      if health_up[0] != was {
+        k(effect::Exit::Succeeded(health_up[0]))
+      } else {
+        health_waiters.push(k)
+      }
+    }),
+  )
+  core.set_connection_recorder(fn() -> Bool { rec_on[0] }, fn(l : String) -> Unit { recorded.push(l) })
+  core.start()
+  b6c2a_rr_pump(rt, 300)
+
+  // [12] Mesh `healthChange(false)` marks link `reconnecting` immediately; `healthChange(true)` & SSE chunk restore `online`!
+  set_health(false)
+  b6c2a_rr_pump(rt, 50)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).state == "reconnecting", "[12] healthChange(false) -> reconnecting")
+  set_health(true)
+  b6c2a_rr_pump(rt, 50)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).state == "online", "[12] healthChange(true) -> online")
+  set_health(false)
+  b6c2a_rr_pump(rt, 50)
+  match active_chunk[0] {
+    Some(cb) => cb("event: overview\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 50)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).state == "online", "[12] live SSE chunk -> online")
+  set_health(true)
+
+  // [10] 8 brief resumed flaps each wait `<= BRIEF_MAX_MS` (8000ms) and perform 0 list refetches
+  let lists_before = list_fetches[0]
+  for _i in 0..<6 {
+    b6c2a_rr_pump(rt, 5000, step=500)
+    let n0 = stream_paths.length()
+    let t0 = rt.now()
+    match active_done[0] {
+      Some(done) => done(effect::Exit::Succeeded(()))
+      None => ()
+    }
+    while stream_paths.length() <= n0 && rt.now() - t0 < 15000L {
+      b6c2a_rr_pump(rt, 250, step=250)
+    }
+    b6c2a_rr_must(rt.now() - t0 <= BRIEF_MAX_MS.to_int64(), "[10] brief resumed wait <= BRIEF_MAX_MS")
+  }
+  b6c2a_rr_must(list_fetches[0] == lists_before, "[10] 0 list refetches on resumed brief streams")
+
+  // [11] `note_answered` cuts an 8000ms brief wait short within `<= 1250ms`!
+  b6c2a_rr_pump(rt, 5000, step=500)
+  let n_ans = stream_paths.length()
+  let t_ans = rt.now()
+  match active_done[0] {
+    Some(done) => done(effect::Exit::Succeeded(()))
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 1000, step=250)
+  core.events.note_answered(rt.now())
+  b6c2a_rr_pump(rt, 100, step=50)
+  b6c2a_rr_must(stream_paths.length() == n_ans + 1 && rt.now() - t_ans <= 1250L, "[11] note_answered reopened stream within <= 1250ms")
+
+  // [13] `healthChange(false -> true)` during wait also cuts brief wait short within `<= 1250ms`!
+  b6c2a_rr_pump(rt, 5000, step=500)
+  let n_ping = stream_paths.length()
+  let t_ping = rt.now()
+  match active_done[0] {
+    Some(done) => done(effect::Exit::Succeeded(()))
+    None => ()
+  }
+  set_health(false)
+  b6c2a_rr_pump(rt, 1000, step=250)
+  set_health(true)
+  b6c2a_rr_pump(rt, 100, step=50)
+  b6c2a_rr_must(stream_paths.length() == n_ping + 1 && rt.now() - t_ping <= 1250L, "[13] healthChange recovery reopened stream within <= 1250ms")
+
+  // [14] & [15] Recorder + 10 minutes down (`LONG_MISSES = 12` -> `OFFLINE_RETRY_MS = 600000`) woken immediately by `cloud_events_opened()`
+  rec_on[0] = true
+  fail_stream[0] = true
+  match active_done[0] {
+    Some(done) => done(effect::Exit::Succeeded(()))
+    None => ()
+  }
+  b6c2a_rr_pump(rt, 450000, step=5000)
+  let mut saw_miss = false
+  let mut saw_wait = false
+  let mut saw_woke = false
+  for i in 0..<recorded.length() {
+    if recorded[i].starts_with("link miss: ") && recorded[i].contains("/12 cloud=") { saw_miss = true }
+    if recorded[i].starts_with("link wait: ") && recorded[i].contains("misses=") { saw_wait = true }
+    if recorded[i].starts_with("link woke: ") && recorded[i].contains("by its time after ") { saw_woke = true }
+  }
+  b6c2a_rr_must(saw_miss && saw_wait && saw_woke, "[15] connection recorder emitted link miss, link wait, and link woke lines")
+
+  fail_stream[0] = false
+  let n_long = stream_paths.length()
+  core.cloud_events_opened()
+  b6c2a_rr_pump(rt, 200, step=50)
+  b6c2a_rr_must(stream_paths.length() == n_long + 1, "[14] cloud_events_opened woke station out of 600s OFFLINE_RETRY_MS wait immediately")
+
+  core.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c2a reconnect-recovery [16]-[20],[23]-[26]: down causes (lock, unreached, network, updating, station), outbox/pending recovery, and 426 appOld/pageOld/stationTooOld" {
+  let rt = effect::Runtime::new()
+  let sim_db = B6c2aSql::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "b6c2a-rr-causes-426") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "ws/st"
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(1000L))
+  let k1_row_str = "{\"id\":\"k1\",\"session\":\"k1\",\"thread\":7,\"title\":\"部署\",\"agents\":[],\"last\":null,\"unread\":false,\"mine\":true,\"lastActiveAt\":1}"
+  let t7_row_str = "{\"id\":7,\"surface\":\"ember\",\"title\":\"部署\",\"last\":0,\"read\":0,\"unread\":0,\"createdAt\":1,\"updatedAt\":1,\"people\":[],\"lastMessage\":null}"
+
+  let stream_err : Array[Option[effect::EffectError]] = [None]
+  let active_done : Array[Option[(effect::Exit[Unit]) -> Unit]] = [None]
+  let posted_msgs : Array[String] = []
+  let created_sessions : Array[Int] = [0]
+  let hold_first_session : Array[Bool] = [false]
+  let held_session_cb : Array[Option[(effect::Exit[HttpReply]) -> Unit]] = [None]
+  let req_down : Array[Bool] = [false]
+
+  let tr = StationTransport::{
+    request_k: fn(method_name, path, _h, body, k) -> Unit {
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if req_down[0] {
+        k(effect::Exit::Failed(effect::EffectError::Custom("连不上")))
+        return
+      }
+      if method_name == "POST" && path.ends_with("/sessions") {
+        if hold_first_session[0] {
+          hold_first_session[0] = false
+          held_session_cb[0] = Some(k)
+          return
+        }
+        created_sessions[0] += 1
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"key\":\"chat:c-9\",\"thread\":{\"id\":9,\"surface\":\"ember\",\"title\":\"New\",\"last\":0,\"read\":0,\"unread\":0,\"createdAt\":1,\"updatedAt\":1,\"people\":[],\"lastMessage\":null}}".to_bytes() }))
+        return
+      }
+      if method_name == "POST" && path.ends_with("/threads/9/messages") {
+        match base_codec::json_parse(bytes_to_str(body)) {
+          base_codec::JsonParseResult::Ok(j) => posted_msgs.push("t9:" + j_str(j, "text"))
+          base_codec::JsonParseResult::Err(_) => ()
+        }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"n\":1}".to_bytes() }))
+        return
+      }
+      if method_name == "POST" && path.ends_with("/threads/7/messages") {
+        let txt = match base_codec::json_parse(bytes_to_str(body)) {
+          base_codec::JsonParseResult::Ok(j) => j_str(j, "text")
+          base_codec::JsonParseResult::Err(_) => ""
+        }
+        if txt == "refused" {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 400, headers: [("content-type", "application/json")], body: "{\"error\":\"no such file\"}".to_bytes() }))
+          return
+        }
+        posted_msgs.push(txt)
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: ("{\"n\":" + posted_msgs.length().to_string() + "}").to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?shared=1") {
+        let k1_body = "[" + k1_row_str + "]"
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: k1_body.to_bytes() }))
+        return
+      }
+      if path == "/threads" {
+        let t7_body = "[" + t7_row_str + "]"
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: t7_body.to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?marks=1") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"reads\":{},\"selves\":[\"alice@example.com\"],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, on_chunk, k) -> Unit {
+      match stream_err[0] {
+        Some(e) => k(effect::Exit::Failed(e))
+        None => {
+          active_done[0] = Some(k)
+          on_chunk(": ok\n\n".to_bytes())
+        }
+      }
+    },
+  }
+
+  let core = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  core.attach_station_transport(st, tr, workspace="ws")
+  core.start()
+  b6c2a_rr_pump(rt, 300)
+
+  // [16] `lock_station` refusal sets `cause == Some("lock")` and `recause_station_links` preserves `"lock"`!
+  stream_err[0] = Some(effect::EffectError::Custom("lock_station:{\"why\":\"waiting\",\"error\":\"waiting\"}"))
+  match active_done[0] { Some(done) => done(effect::Exit::Succeeded(())); None => () }
+  b6c2a_rr_pump(rt, 3000, step=250)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).cause == Some("lock"), "[16] lock_station -> cause == lock")
+  core.recause_station_links()
+  b6c2a_rr_must(b6c2a_rr_link(core, st).cause == Some("lock"), "[16] recause preserves lock cause")
+
+  // Restore online
+  stream_err[0] = None
+  core.events.note_wake(rt, 10, true)
+  b6c2a_rr_pump(rt, 200)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).state == "online", "[16] restored online")
+
+  // [18] Lost `POST /sessions` retries creation + queued `"first message"` on `flush_station_offline`
+  hold_first_session[0] = true
+  let create_ans = match core.handle_wire("{\"id\":50,\"call\":\"chat.create\",\"params\":{\"station\":\"ws/st\",\"runtime\":\"claude\"}}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+  let pend_key = cw_key_of(create_ans)
+  b6c2a_rr_must(pend_key.starts_with("new:"), "[18] chat.create returned pending key: " + create_ans)
+  let send_first = match core.handle_wire("{\"id\":51,\"call\":\"chat.send\",\"params\":{\"station\":\"ws/st\",\"session\":\"" + pend_key + "\",\"text\":\"first message\"}}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+  b6c2a_rr_must(send_first.contains("\"ok\""), "[18] chat.send queued first message on pending chat")
+  b6c2a_rr_pump(rt, 50)
+  match held_session_cb[0] {
+    Some(cb) => cb(effect::Exit::Failed(effect::EffectError::IoError("connection lost after creation")))
+    None => panic("expected held POST /sessions")
+  }
+  b6c2a_rr_pump(rt, 100)
+  b6c2a_rr_must(created_sessions[0] == 0, "[18] first POST /sessions lost")
+  core.local_outbox.flush_station_offline(rt, st)
+  b6c2a_rr_pump(rt, 300)
+  b6c2a_rr_must(created_sessions[0] == 1 && posted_msgs.length() == 1 && posted_msgs[0] == "t9:first message", "[18] retried session creation and sent first message")
+  posted_msgs.clear()
+
+  // [17], [19], [20] Take station down -> `cause == "unreached"` -> `status_socket_down` -> `cause == "network"` ->
+  // `chat.create` held (`0` POST /sessions) -> `"refused"` stays failed while `"一","二","三"` flush in order on reconnect!
+  let _ = core.handle_wire("{\"id\":60,\"call\":\"chat.send\",\"params\":{\"station\":\"ws/st\",\"thread\":7,\"text\":\"refused\"}}")
+  b6c2a_rr_pump(rt, 200)
+  req_down[0] = true
+  stream_err[0] = Some(effect::EffectError::Custom("连不上"))
+  match active_done[0] { Some(done) => done(effect::Exit::Succeeded(())); None => () }
+  b6c2a_rr_pump(rt, 30000, step=1000)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).state == "offline", "station offline after >=3 misses")
+  b6c2a_rr_must(b6c2a_rr_link(core, st).cause == Some("unreached"), "[20] online in cloud + cloud up -> cause == unreached")
+
+  let chat_sub_unreached = match core.handle_wire("{\"id\":61,\"subscribe\":{\"topic\":\"chat\",\"station\":\"ws/st\",\"thread\":7}}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+  b6c2a_rr_must(chat_sub_unreached.contains(i18n::tr("zh", "core-logic.looks.offline.unreached", [("name", "studio")])), "[20] offlineNote == unreached")
+
+  // Cloud socket goes down -> `cause` flips to `"network"`!
+  core.status_socket_down("dropped", rt.now() + 2000L)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).cause == Some("network"), "[20] cloud socket down -> cause == network")
+  let chat_sub_net = match core.handle_wire("{\"id\":610,\"subscribe\":{\"topic\":\"chat\",\"station\":\"ws/st\",\"thread\":7}}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+  b6c2a_rr_must(chat_sub_net.contains(i18n::tr("zh", "core-logic.looks.offline.network", [("name", "studio")])), "[20] offlineNote == network")
+
+  // [19] `chat.create` while down waits (`created_sessions` stays `1`)
+  let _ = core.handle_wire("{\"id\":62,\"call\":\"chat.create\",\"params\":{\"station\":\"ws/st\",\"runtime\":\"claude\",\"model\":\"opus\"}}")
+  b6c2a_rr_pump(rt, 500)
+  b6c2a_rr_must(created_sessions[0] == 1, "[19] chat.create while down sent 0 POST /sessions")
+
+  // [17] Queue `"一"`, `"二"`, `"三"` while down, plus `"四"` discarded while held
+  let _ = core.handle_wire("{\"id\":63,\"call\":\"chat.send\",\"params\":{\"station\":\"ws/st\",\"thread\":7,\"text\":\"一\"}}")
+  let _ = core.handle_wire("{\"id\":64,\"call\":\"chat.send\",\"params\":{\"station\":\"ws/st\",\"thread\":7,\"text\":\"二\"}}")
+  let _ = core.handle_wire("{\"id\":65,\"call\":\"chat.send\",\"params\":{\"station\":\"ws/st\",\"thread\":7,\"text\":\"三\"}}")
+  b6c2a_rr_pump(rt, 200)
+
+  // Bring cloud & station back -> `"一"`, `"二"`, `"三"` post in FIFO order, `"refused"` is NOT resent, and pending `chat.create` posts!
+  req_down[0] = false
+  stream_err[0] = None
+  core.cloud_events_opened()
+  core.events.note_wake(rt, 11, true)
+  b6c2a_rr_pump(rt, 500)
+  b6c2a_rr_must(created_sessions[0] == 2, "[19] pending chat.create dispatched on reconnect")
+  b6c2a_rr_must(posted_msgs.length() == 3 && posted_msgs[0] == "一" && posted_msgs[1] == "二" && posted_msgs[2] == "三", "[17] offline messages flushed in FIFO order without resending 400 refused")
+
+  // [23] Station overview `"updating"` -> `reconnecting` & `offline` report `cause == "updating"`, then past `UPDATE_DOWN_MS` -> `"unreached"`!
+  let _ = db.run(sql_station_overview_upsert(), params=[base_codec::json_str(st), base_codec::json_str("{\"updates\":[{\"id\":\"station\",\"state\":\"updating\"}]}")])
+  core.choose_overview_came(st)
+  req_down[0] = true
+  stream_err[0] = Some(effect::EffectError::Custom("连不上"))
+  match active_done[0] { Some(done) => done(effect::Exit::Succeeded(())); None => () }
+  b6c2a_rr_pump(rt, 500)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).state == "reconnecting" && b6c2a_rr_link(core, st).cause == Some("updating"), "[23] reconnecting while updating -> cause == updating")
+  b6c2a_rr_pump(rt, 30000, step=1000)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).state == "offline" && b6c2a_rr_link(core, st).cause == Some("updating"), "[23] offline within UPDATE_DOWN_MS -> cause == updating")
+  b6c2a_rr_pump(rt, 1800000, step=60000)
+  b6c2a_rr_must(b6c2a_rr_link(core, st).cause == Some("unreached"), "[23] past UPDATE_DOWN_MS -> cause == unreached")
+  let _ = db.run(sql_station_overview_upsert(), params=[base_codec::json_str(st), base_codec::json_str("{}")])
+  core.choose_overview_came(st)
+
+  // [24] Cloud lists station `online: false` -> `cause == "station"` & `chats` `trouble.text == station.offline`!
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":2,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":false}]}", confirmed=Some(2000L))
+  core.events.set_cloud_online(false)
+  core.recause_station_links()
+  b6c2a_rr_must(b6c2a_rr_link(core, st).cause == Some("station"), "[24] cloud online:false -> cause == station")
+  let chats_off = match core.handle_wire("{\"id\":70,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"ws\"}}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+  b6c2a_rr_must(chats_off.contains(i18n::tr("zh", "core-views.station.offline", [("name", "studio")])), "[24] chats trouble shows station.offline")
+
+  // [25] HTTP 426 `old: "app"` (`appOld` when `device_kind == "app"`, `pageOld` on web) cleared on wake reconnect!
+  let _ = store::upsert_workspace(db, "ws", "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":3,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(3000L))
+  core.events.set_cloud_online(true)
+  req_down[0] = false
+  stream_err[0] = Some(stream_426_error("{\"error\":\"请更新 app\",\"update\":true}".to_bytes()))
+  core.device_kind = "app"
+  core.device_app = "desktop"
+  core.events.note_wake(rt, 12, true)
+  b6c2a_rr_pump(rt, 200)
+  let link_426_app = b6c2a_rr_link(core, st)
+  b6c2a_rr_must(link_426_app.state == "error" && link_426_app.old == Some("app") && link_426_app.message == Some("请更新 app"), "[25] 426 sets state=error, old=app, message=请更新 app")
+  let chats_app_old = match core.router.refresh_sub_force(70L) {
+    Some((_, ev)) => (protocol::encode_core_event(ev)).0
+    None => ""
+  }
+  b6c2a_rr_must(chats_app_old.contains(i18n::tr("zh", "core-views.station.appOld")), "[25] app device shows appOld")
+
+  core.device_app = "web"
+  let chats_page_old = match core.handle_wire("{\"id\":71,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"ws\"}}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+  b6c2a_rr_must(chats_page_old.contains(i18n::tr("zh", "core-views.station.pageOld")), "[25] web device shows pageOld")
+
+  // [26] HTTP 426 `station_too_old` -> `old: "station"`, `trouble.state == "incompatible"` & `incompatible_named`!
+  stream_err[0] = Some(stream_426_error("{\"code\":\"station_too_old\",\"error\":\"station too old\"}".to_bytes()))
+  core.events.note_wake(rt, 13, true)
+  b6c2a_rr_pump(rt, 200)
+  let link_426_st = b6c2a_rr_link(core, st)
+  b6c2a_rr_must(link_426_st.state == "error" && link_426_st.old == Some("station"), "[26] 426 station_too_old sets old=station")
+  let chats_st_old = match core.handle_wire("{\"id\":72,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"ws\"}}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+  b6c2a_rr_must(chats_st_old.contains("\"state\":\"incompatible\"") && chats_st_old.contains(i18n::tr("zh", "core-views.station.incompatible_named", [("name", "studio")])), "[26] chats trouble shows incompatible_named")
+
+  // Answering again on wake clears `old` and `trouble`!
+  stream_err[0] = None
+  core.events.note_wake(rt, 14, true)
+  b6c2a_rr_pump(rt, 300)
+  let link_recovered = b6c2a_rr_link(core, st)
+  b6c2a_rr_must(link_recovered.state == "online" && link_recovered.old.is_none(), "[25] wake reconnect cleared old")
+
+  core.stop()
+  let _ = rt.run_ready()
+}

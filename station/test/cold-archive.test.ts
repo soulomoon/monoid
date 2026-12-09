@@ -24,6 +24,7 @@ import { test } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
 import {
   emptyWorkspace,
+  isTranscriptChangedError,
   jsonlFilesSoon,
   lock,
   packFile,
@@ -33,12 +34,14 @@ import {
   packed,
   restoreFile,
   restoreWorkspace,
+  TRANSCRIPT_CHANGED_BACKOFF_MS,
   withExtension,
   withLock,
   WORKSPACE_RENAME_BACKOFF,
   workspaceArchive,
   workspaceFile,
 } from "../src/sessions/archive.ts";
+import { packedProgram, type PackedProgram } from "../src/sessions/packed-mb.ts";
 import { storage } from "./reference/transcript-paths.ts";
 import { measureRoom, measured, rebuildableSoon, safeToRemove } from "../src/sessions/footprint.ts";
 import { rebuildableKind, roomOf } from "./footprint-reference.ts";
@@ -261,6 +264,206 @@ test("becoming active before commit keeps originals and removes temporary archiv
   assert.ok(!existsSync(packed(history)));
   assert.ok(!existsSync(join(room, "history.jsonl.zst.writing")));
   rmSync(room, { recursive: true });
+});
+
+test("a transcript that changes mid-pack retries when ready and bails cleanly if unarchived", async () => {
+  const real = packedProgram();
+  const root = temp();
+  try {
+    // 1) Transient mid-pack write (e.g. Codex trailing rollout flush after unsubscribe): retries and succeeds.
+    const transient = join(root, "transient.jsonl");
+    write(transient, '{"type":"user","text":"v1"}\n');
+    let transientCalls = 0;
+    const transientWaits: number[] = [];
+    const transientProgram = {
+      ask: async (op: string, params: Record<string, unknown>) => {
+        if (op === "pack" && ++transientCalls === 1) {
+          writeFileSync(params.temp as string, "partial");
+          writeFileSync(transient, '{"type":"user","text":"v1"}\n{"type":"assistant","text":"flushed"}\n');
+          throw new Error(`transcript changed while archiving ${transient}`);
+        }
+        return real.ask(op, params);
+      },
+    } as unknown as PackedProgram;
+    await packFileIf(transient, () => true, {
+      program: transientProgram,
+      sleep: async (ms) => { transientWaits.push(ms); },
+    });
+    assert.equal(transientCalls, 2);
+    assert.deepEqual(transientWaits, [TRANSCRIPT_CHANGED_BACKOFF_MS[0]]);
+    assert.ok(!existsSync(transient));
+    assert.ok(existsSync(packed(transient)));
+    assert.ok(!existsSync(`${transient}.zst.writing`));
+    assert.equal(
+      zstdDecompressSync(readFileSync(packed(transient))).toString(),
+      '{"type":"user","text":"v1"}\n{"type":"assistant","text":"flushed"}\n',
+    );
+
+    // 2) Transient "transcript shortened while archiving" also retries and succeeds.
+    const shortened = join(root, "shortened.jsonl");
+    write(shortened, '{"type":"user","text":"short"}\n');
+    let shortenedCalls = 0;
+    const shortenedWaits: number[] = [];
+    const shortenedProgram = {
+      ask: async (op: string, params: Record<string, unknown>) => {
+        if (op === "pack" && ++shortenedCalls === 1) {
+          throw new Error("transcript shortened while archiving");
+        }
+        return real.ask(op, params);
+      },
+    } as unknown as PackedProgram;
+    await packFileIf(shortened, () => true, {
+      program: shortenedProgram,
+      sleep: async (ms) => { shortenedWaits.push(ms); },
+    });
+    assert.equal(shortenedCalls, 2);
+    assert.deepEqual(shortenedWaits, [TRANSCRIPT_CHANGED_BACKOFF_MS[0]]);
+    assert.ok(!existsSync(shortened) && existsSync(packed(shortened)));
+
+    // 3) Becoming active / unarchived while pack reports transcript changed: returns cleanly, original preserved.
+    const unarchived = join(root, "unarchived.jsonl");
+    write(unarchived, '{"type":"user","text":"before"}\n');
+    let ready = true;
+    let unarchivedCalls = 0;
+    const unarchivedWaits: number[] = [];
+    const unarchivedProgram = {
+      ask: async (op: string, params: Record<string, unknown>) => {
+        if (op === "pack") {
+          unarchivedCalls++;
+          writeFileSync(params.temp as string, "partial");
+          ready = false;
+          writeFileSync(unarchived, '{"type":"user","text":"before"}\n{"type":"user","text":"after"}\n');
+          throw new Error(`transcript changed while archiving ${unarchived}`);
+        }
+        return real.ask(op, params);
+      },
+    } as unknown as PackedProgram;
+    await packFileIf(unarchived, () => ready, {
+      program: unarchivedProgram,
+      sleep: async (ms) => { unarchivedWaits.push(ms); },
+    });
+    assert.equal(unarchivedCalls, 1);
+    assert.deepEqual(unarchivedWaits, []);
+    assert.equal(
+      readFileSync(unarchived, "utf8"),
+      '{"type":"user","text":"before"}\n{"type":"user","text":"after"}\n',
+    );
+    assert.ok(!existsSync(packed(unarchived)));
+    assert.ok(!existsSync(`${unarchived}.zst.writing`));
+
+    // 4) Persistent concurrent writes while ready stays true: exhausts backoff, rejects, keeps original intact.
+    const busy = join(root, "busy.jsonl");
+    write(busy, '{"type":"user","text":"busy"}\n');
+    let busyCalls = 0;
+    const busyWaits: number[] = [];
+    const busyProgram = {
+      ask: async (op: string, params: Record<string, unknown>) => {
+        if (op === "pack") {
+          busyCalls++;
+          writeFileSync(params.temp as string, "partial");
+          throw new Error(`transcript changed while archiving ${busy}`);
+        }
+        return real.ask(op, params);
+      },
+    } as unknown as PackedProgram;
+    await assert.rejects(
+      packFileIf(busy, () => true, {
+        program: busyProgram,
+        sleep: async (ms) => { busyWaits.push(ms); },
+      }),
+      (err: unknown) => isTranscriptChangedError(err),
+    );
+    assert.equal(busyCalls, TRANSCRIPT_CHANGED_BACKOFF_MS.length + 1);
+    assert.deepEqual(busyWaits, [...TRANSCRIPT_CHANGED_BACKOFF_MS]);
+    assert.equal(readFileSync(busy, "utf8"), '{"type":"user","text":"busy"}\n');
+    assert.ok(!existsSync(packed(busy)));
+    assert.ok(!existsSync(`${busy}.zst.writing`));
+
+    // 5) Non-changed errors fail immediately without retrying.
+    const broken = join(root, "broken.jsonl");
+    write(broken, '{"type":"user","text":"err"}\n');
+    let brokenCalls = 0;
+    const brokenWaits: number[] = [];
+    const brokenProgram = {
+      ask: async (op: string, params: Record<string, unknown>) => {
+        if (op === "pack") {
+          brokenCalls++;
+          throw new Error("ENOSPC: no space left on device");
+        }
+        return real.ask(op, params);
+      },
+    } as unknown as PackedProgram;
+    await assert.rejects(
+      packFileIf(broken, () => true, {
+        program: brokenProgram,
+        sleep: async (ms) => { brokenWaits.push(ms); },
+      }),
+      /ENOSPC/,
+    );
+    assert.equal(brokenCalls, 1);
+    assert.deepEqual(brokenWaits, []);
+
+    // 6) Tail write arriving AFTER zstd.check succeeds (before ask returns) must not be lost: retries and packs tail.
+    const postCheck = join(root, "post-check.jsonl");
+    write(postCheck, "first\n");
+    let postCheckCalls = 0;
+    const postCheckWaits: number[] = [];
+    const postCheckProgram = {
+      ask: async (op: string, params: Record<string, unknown>) => {
+        const res = await real.ask(op, params);
+        if (op === "pack" && ++postCheckCalls === 1) {
+          writeFileSync(postCheck, "first\ntail\n");
+        }
+        return res;
+      },
+    } as unknown as PackedProgram;
+    await packFileIf(postCheck, () => true, {
+      program: postCheckProgram,
+      sleep: async (ms) => { postCheckWaits.push(ms); },
+    });
+    assert.equal(postCheckCalls, 2);
+    assert.deepEqual(postCheckWaits, [TRANSCRIPT_CHANGED_BACKOFF_MS[0]]);
+    assert.ok(!existsSync(postCheck) && existsSync(packed(postCheck)));
+    assert.equal(zstdDecompressSync(readFileSync(packed(postCheck))).toString(), "first\ntail\n");
+
+    // 7) Tail write arriving AFTER rename/syncDir and BEFORE unlink: discards stale .zst, retries and packs tail;
+    //    if writes persist across every attempt, preserves original with all appended bytes and leaves no .zst.
+    const preUnlink = join(root, "pre-unlink.jsonl");
+    write(preUnlink, "first\n");
+    const preUnlinkWaits: number[] = [];
+    await packFileIf(preUnlink, () => true, {
+      program: real,
+      sleep: async (ms) => { preUnlinkWaits.push(ms); },
+      onBeforeUnlink: (attempt) => {
+        if (attempt === 0) writeFileSync(preUnlink, "first\ntail\n");
+      },
+    });
+    assert.deepEqual(preUnlinkWaits, [TRANSCRIPT_CHANGED_BACKOFF_MS[0]]);
+    assert.ok(!existsSync(preUnlink) && existsSync(packed(preUnlink)));
+    assert.equal(zstdDecompressSync(readFileSync(packed(preUnlink))).toString(), "first\ntail\n");
+
+    const preUnlinkBusy = join(root, "pre-unlink-busy.jsonl");
+    write(preUnlinkBusy, "first\n");
+    let preUnlinkPayload = "first\n";
+    const preUnlinkBusyWaits: number[] = [];
+    await assert.rejects(
+      packFileIf(preUnlinkBusy, () => true, {
+        program: real,
+        sleep: async (ms) => { preUnlinkBusyWaits.push(ms); },
+        onBeforeUnlink: (attempt) => {
+          preUnlinkPayload += `tail-${attempt}\n`;
+          writeFileSync(preUnlinkBusy, preUnlinkPayload);
+        },
+      }),
+      (err: unknown) => isTranscriptChangedError(err),
+    );
+    assert.deepEqual(preUnlinkBusyWaits, [...TRANSCRIPT_CHANGED_BACKOFF_MS]);
+    assert.equal(readFileSync(preUnlinkBusy, "utf8"), preUnlinkPayload);
+    assert.ok(!existsSync(packed(preUnlinkBusy)));
+    assert.ok(!existsSync(`${preUnlinkBusy}.zst.writing`));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 /// A rename of the workspace aside that fails with EPERM the first `times` attempts (Windows: a handle kept a moment

@@ -1,0 +1,142 @@
+import "base_codec"
+import "crypto"
+import "form"
+import "host_runtime"
+import "sql_db"
+import "station_vault"
+
+test "encrypted browser grant resumes while active in held without mutating uses or expiry, and fails closed when lost or unclaimed" {
+  let (_dir, path) = p3_wal_dir("browser_resume_held")
+  let db = match sql_db::Db::create(path) { Ok(db) => db; Err(e) => panic(e.message) }
+  debug_assert(db.exec(schema()).is_ok(), "create vault schema")
+  debug_assert(db.exec("CREATE TABLE sessions(key TEXT PRIMARY KEY,ws TEXT,token TEXT,created_by TEXT,archived_at INTEGER);").is_ok(), "create sessions")
+  debug_assert(db.exec("INSERT INTO sessions VALUES('s1','w1','tok1','alice@example.com',NULL);").is_ok(), "insert session")
+  debug_assert(db.exec("INSERT INTO vaults VALUES('w1','v1',1,'{\"members\":[\"sub_alice\"]}');").is_ok(), "insert vault")
+  debug_assert(db.exec("INSERT INTO vault_items VALUES('w1','v1','i1',1,'{\"listing\":{\"kind\":\"browser\",\"modes\":[\"browser\"],\"hosts\":[\"signin.example.test\"]}}');").is_ok(), "insert browser item")
+  let req_body = "{\"id\":\"r1\",\"ws\":\"w1\",\"session\":\"s1\",\"vault\":\"v1\",\"item\":\"i1\",\"mode\":\"browser\",\"status\":\"granted\"}"
+  debug_assert(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w1','r1','s1','granted',?)", [text(req_body)]).is_ok(), "insert granted request")
+
+  let opened : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
+  let reads = match opened { Ok(box) => box; Err(e) => panic(e) }
+  let actor = VaultActor::{ reads, path, stop: host_runtime::CancelToken::new(), held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()), browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new() }
+  let door = VaultDoor::{ data: "", actor, stop: host_runtime::CancelToken::new(), station: "" }
+  let caller = Caller::{ token: "tok1", workspace: "w1" }
+  let hosts = ["signin.example.test"].to_imm()
+  let lease = Lease::{
+    vault: "v1", item: "i1", cross_ws: "", cross_owner: "", scope_name: "once", session: "s1", mode: "browser",
+    hosts, signer: "sub_alice", device: "dev1", sign_key: "ed25519:k1", filename: "",
+    secret: "[{\"name\":\"sid\",\"value\":\"v1\",\"domain\":\"signin.example.test\",\"path\":\"/\"}]",
+    username: "", once: true, idle_sec: 120L, run_on: "", run_on_name: "", at: 0L, exp: 0L,
+  }
+
+  // 1. Unclaimed (uses == 0) cannot be resumed.
+  actor.held.lock().set(held_key("w1", "r1"), Held::Granted(lease, 500L, 0))
+  actor.held.unlock()
+  let unclaimed = door.browser_use_on(db, "w1", "r1", "s1", true, "w1", 200L, fn(_ws : String) -> Bool { false })
+  debug_assert(unclaimed is Ok(None), "unclaimed locked browser grant does not resume")
+
+  // 2. Claimed once (uses == 1), even with once=true and idle_sec=120, resumes with exact expiry and uses unchanged.
+  actor.held.lock().set(held_key("w1", "r1"), Held::Granted(lease, 500L, 1))
+  actor.held.unlock()
+  let resumed = match door.browser_use_on(db, "w1", "r1", "s1", true, "w1", 200L, fn(_ws : String) -> Bool { false }) {
+    Ok(Some(buse)) => buse
+    Ok(None) => panic("expected active locked browser grant to resume")
+    Err(e) => panic("unexpected error: " + e)
+  }
+  debug_assert(resumed.until() == 500L, "resume must not extend idle deadline")
+  debug_assert(resumed.state() == lease.secret, "resume preserves secret")
+  debug_assert(resumed.sites().to_array() == ["signin.example.test"], "resume preserves approved sites")
+  let still_uses_one = match actor.held.lock().get(held_key("w1", "r1")) {
+    Some(Held::Granted(_, exp, uses)) => exp == 500L && uses == 1
+    _ => false
+  }
+  actor.held.unlock()
+  debug_assert(still_uses_one, "resume must not increment uses or mutate expiry in held")
+
+  // 3. Normal non-resume claim on already-spent once grant is still refused.
+  let double_claim = actor.claim_locked(caller, "w1", "r1", "browser", 200L)
+  debug_assert(double_claim.is_err(), "non-resume claim still rejects spent once grant")
+
+  // 4. Crash-lost grant (removed from held) returns Ok(None) on resume (fail-closed).
+  actor.held.lock().remove(held_key("w1", "r1"))
+  actor.held.unlock()
+  let lost = door.browser_use_on(db, "w1", "r1", "s1", true, "w1", 200L, fn(_ws : String) -> Bool { false })
+  debug_assert(lost is Ok(None), "crash-lost locked browser grant returns Ok(None) on resume")
+
+  reads.stop()
+  db.close()
+  let _ = test_unlink(path.as_cstr())
+  let _ = test_unlink((path + "-wal").as_cstr())
+  let _ = test_unlink((path + "-shm").as_cstr())
+}
+
+test "encrypted browser renewal extends via idle timeout, deduplicates members, seals once, and removes expired lease from held" {
+  let (_dir, path) = p3_wal_dir("browser_renewal_resume")
+  let db = match sql_db::Db::create(path) { Ok(db) => db; Err(e) => panic(e.message) }
+  debug_assert(db.exec(schema()).is_ok(), "create vault schema")
+  debug_assert(db.exec("CREATE TABLE sessions(key TEXT PRIMARY KEY,ws TEXT,token TEXT,created_by TEXT,archived_at INTEGER);").is_ok(), "create sessions")
+  debug_assert(db.exec("CREATE TABLE vault_boxes(ws TEXT,device TEXT,body TEXT);").is_ok(), "create vault_boxes")
+  let station = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  let owner = test_seed32(81)
+  let (st, _, device, signer) = test_make_signed_genesis("w1", "sub_alice", "alice@example.com", station, owner)
+  let priv_key = test_seed32(95)
+  let pub_key = match crypto::x25519_public_key(priv_key) { Ok(k) => "x25519:" + crypto::bytes_to_hex(k); Err(e) => panic(e) }
+  let cert = test_sign_vault_record(form::Json::Obj([
+    ("v", form::Json::Num(1.0)), ("ws", form::Json::Str("w1")), ("device", form::Json::Str(device)),
+    ("box", form::Json::Str(pub_key)), ("at", form::Json::Num(100.0)),
+  ]), station_vault::TAG_BOX, owner)
+  debug_assert(db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w1',?,?)", [text(device), text(base_codec::json_stringify(cert))]).is_ok(), "insert box cert")
+  debug_assert(db.exec("INSERT INTO sessions VALUES('s1','w1','tok1','alice@example.com',NULL);").is_ok(), "insert session")
+  // Duplicate member in vault members list must be deduplicated when sealing renewal.
+  debug_assert(db.exec("INSERT INTO vaults VALUES('w1','v1',1,'{\"members\":[\"sub_alice\",\"sub_alice\"]}');").is_ok(), "insert vault")
+  debug_assert(db.exec("INSERT INTO vault_items VALUES('w1','v1','i1',1,'{\"listing\":{\"kind\":\"browser\",\"modes\":[\"browser\"],\"hosts\":[\"signin.example.test\"]}}');").is_ok(), "insert item")
+
+  let opened : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
+  let reads = match opened { Ok(box) => box; Err(e) => panic(e) }
+  let actor = VaultActor::{ reads, path, stop: host_runtime::CancelToken::new(), held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()), browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new() }
+  let hosts = ["signin.example.test"].to_imm()
+  let leased = Lease::{
+    vault: "v1", item: "i1", cross_ws: "", cross_owner: "", scope_name: "hour", session: "s1", mode: "browser",
+    hosts, signer: "sub_alice", device, sign_key: signer, filename: "",
+    secret: "initial-cookies", username: "", once: false, idle_sec: 300L, run_on: "", run_on_name: "", at: 0L, exp: 0L,
+  }
+  actor.held.lock().set(held_key("w1", "r1"), Held::Granted(leased, 200L, 1))
+  actor.held.unlock()
+
+  let caller = Caller::{ token: "tok1", workspace: "w1" }
+  let claimed = match actor.claim_locked(caller, "w1", "r1", "browser", 190L, browser_resume=true) {
+    Ok(g) => g
+    Err(e) => panic(grant_error(e))
+  }
+  let buse = BrowserUse::{ use: claimed, caller, home: "w1", grant_ws: "w1" }
+  // Extend idle deadline from 200 -> 495 at now=195.
+  let extended = match actor.renew_browser_locked(buse, 195L) {
+    Ok(Some(next)) => next
+    _ => panic("expected idle extension")
+  }
+  debug_assert(extended == 495L, "idle extension sets deadline to now + idle_sec")
+
+  // Wrong old expiry (200L) must not seal renewal.
+  debug_assert(actor.keep_sealed_browser_renewal(buse, 200L, "stale-cookies", st, 200000L).is_ok(), "old expiry ignored")
+  debug_assert(renewal_row(db, "w1", "i1") is Ok(None), "no renewal written for mismatched expiry")
+
+  // Extended expiry (495L) seals exactly 1 ciphertext (deduplicated member) and removes expired entry from held.
+  debug_assert(actor.keep_sealed_browser_renewal(buse, 495L, "refreshed-cookies", st, 495000L).is_ok(), "extended expiry seals renewal")
+  let kept = match renewal_row(db, "w1", "i1") { Ok(Some(row)) => row; _ => panic("expected renewal row") }
+  let sealed = match base_codec::json_get(kept, "sealed") { Some(Arr(rows)) => rows; _ => panic("expected sealed array") }
+  debug_assert(sealed.length() == 1, "duplicate vault member produces only 1 sealed ciphertext")
+  let held_after = actor.held.lock().get(held_key("w1", "r1")).is_none()
+  actor.held.unlock()
+  debug_assert(held_after, "expired locked lease is removed from held after sealing renewal")
+
+  // Second renewal attempt after removal is a no-op (does not overwrite with newer state).
+  debug_assert(actor.keep_sealed_browser_renewal(buse, 495L, "second-overwrite", st, 496000L).is_ok(), "second renewal attempt is no-op")
+  let kept2 = match renewal_row(db, "w1", "i1") { Ok(Some(row)) => row; _ => panic("expected original renewal row") }
+  debug_assert(field(kept2, "id") == field(kept, "id"), "removed lease cannot double-renew or overwrite")
+
+  reads.stop()
+  db.close()
+  let _ = test_unlink(path.as_cstr())
+  let _ = test_unlink((path + "-wal").as_cstr())
+  let _ = test_unlink((path + "-shm").as_cstr())
+}

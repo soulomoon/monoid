@@ -46,6 +46,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, statfsSync, unlinkSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { check as checked, deadline, Device, dir, fail, failures, heldProbe, type J, log, whenChanged, within } from "./device.ts";
+import { mountMoveVolume } from "./move-volume.ts";
 import { type Call, SlackStandIn } from "./slack-stand-in.ts";
 
 const WORK = process.env.E2E_WORK!;
@@ -1511,7 +1512,7 @@ try {
   // as one that cannot move, in words, and a move asked anyway is refused, nothing of B changed ──
   if (part("6b") && (limit("6b", 600), await clean("6b"))) {
     let kl = "";
-    const keep = `${WORK}/move-live-${tag}.json`;
+    const keep = join(DATA.A, `move-live-${tag}.json`); // The hand-over files are renamed beside this snapshot.
     const live = (mode: "live" | "restore") => execFileSync(process.execPath, ["--no-warnings", join(dirname(new URL(import.meta.url).pathname), "move-live.ts"), process.env.E2E_SF_SRC!, DATA.A, kl, mode, keep], { encoding: "utf8", timeout: 120_000 }).trim();
     let seeded = false;
     await check("6b: setup: a chat moved A→B, then put back in sight on A by hand (e2e/move-live.ts through A's own store, A stopped): live on both", async () => {
@@ -1679,29 +1680,19 @@ try {
     if (key !== "") await endsWell("3d", key);
   }
   if (part("3e") && (limit("3e", 900), await clean("3e"))) {
-    const dmg = `${WORK}/drill-small.dmg`;
-    let mounted = false;
+    let unmount: (() => void) | undefined;
     /// The logins moved to C with a chat's needs (its chat refused or not): brought back each before C goes.
     const toC = new Set<string>();
     try {
       let key = "";
       let freeBefore = 0;
-      await check("3e: C enrolled with its data on a small APFS volume of its own", async () => {
+      await check("3e: C enrolled with its data on a small volume of its own", async () => {
         cId = await enroll("C", "move-small");
         C = `${ws}/${cId}`;
         stationDo("second-stop", "third");
-        rmSync(dmg, { force: true });
         // (a station keeps 1 GB free past what a chat takes, replica/retire.ts HEADROOM, handover.ts's `need`: C has room for a
         // small chat and not for a big one; drill 10's 120 MB took none)
-        sh("hdiutil", ["create", "-quiet", "-size", "1600m", "-fs", "APFS", "-volname", "drillsmall", dmg]);
-        const orig = `${DATA.C}.orig`;
-        rmSync(orig, { recursive: true, force: true });
-        sh("mv", [DATA.C, orig]);
-        mkdirSync(DATA.C);
-        sh("hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", DATA.C, dmg]);
-        mounted = true;
-        sh("cp", ["-a", `${orig}/.`, DATA.C]);
-        rmSync(orig, { recursive: true, force: true });
+        unmount = mountMoveVolume(WORK, DATA.C, 1600, "drillsmall");
         // (a login of C's own, so a chat made there answers with nothing moved to it)
         addLogin("C", "cc-c");
         stationDo("again", "third");
@@ -1710,7 +1701,7 @@ try {
         freeBefore = Number(s.bavail) * Number(s.bsize);
         log(`  C ${cId}: ${(freeBefore / 1024 / 1024).toFixed(0)} MB free`);
       });
-      if (cId !== "" && mounted) {
+      if (cId !== "" && unmount !== undefined) {
         let tooBig: J = null;
         await check("3e: a chat larger than C's free room: refused before it is held, saying what to do, or failed with the chat working on A and C clean", async () => {
           key = await faultChat("f3e", Math.ceil((freeBefore - 1024 * 1048576) / 1048576) + 60, 300);
@@ -1787,8 +1778,7 @@ try {
       }
       try {
         if (cId !== "") stationDo("second-stop", "third");
-        if (mounted) sh("hdiutil", ["detach", "-quiet", "-force", DATA.C]);
-        rmSync(dmg, { force: true });
+        unmount?.();
         if (cId !== "") {
           await a.call("workspace.removeStation", { account: a.sub, workspace: ws, station: cId }).catch((e) => log(`  C not taken out: ${e}`));
           stationDo("second-down", "third");
@@ -1812,8 +1802,7 @@ try {
   }
   // ── 3h: C's disk filled while a chat's files are going (the floor looks only before they go) ──
   if (part("3h") && (limit("3h", 1800), await clean("3h"))) {
-    const img = `${WORK}/drill-fill`;
-    let mounted = false;
+    let unmount: (() => void) | undefined;
     let key = "";
     let freeBefore = 0;
     const filler = () => `${DATA.C}/drill-filler`;
@@ -1828,7 +1817,10 @@ try {
     /// room, written (zeros, a block at a time).
     const take = async (bytes: number): Promise<string> => {
       const want = freeOn(DATA.C) - bytes;
-      const pa = spawnSync("python3", ["-I", "-c", [
+      const linux = process.platform === "linux";
+      const pa = linux
+        ? spawnSync("fallocate", ["-l", String(bytes), filler()], { encoding: "utf8" })
+        : spawnSync("python3", ["-I", "-c", [
         "import errno, fcntl, os, struct, sys",
         "f, n = sys.argv[1], int(sys.argv[2])",
         "fd = os.open(f, os.O_RDWR | os.O_CREAT, 0o600)",
@@ -1845,39 +1837,30 @@ try {
         "os.ftruncate(fd, got)",
         "os.close(fd)",
         "print('allocated', got)",
-      ].join("\n"), filler(), String(bytes)], { encoding: "utf8" });
+        ].join("\n"), filler(), String(bytes)], { encoding: "utf8" });
       const said = `${(pa.stdout ?? "").trim()} ${(pa.stderr ?? "").trim().split("\n").pop() ?? ""}`.trim();
       if (freeOn(DATA.C) <= want + 256 * 1048576) return `allocated (${said})`;
       log(`  allocation took too little: ${said}; ${((freeOn(DATA.C) - want) / 1048576).toFixed(0)} MB over what was wanted`);
       // (written by a child of its own, the drill's loop going on meanwhile: rr34-1126's dd held it 15 s)
-      const status = await new Promise<number | null>((resolve) => spawn("dd", ["if=/dev/zero", `of=${filler()}`, "bs=8m", `count=${Math.floor(bytes / (8 * 1048576))}`], { stdio: "ignore" }).on("exit", resolve));
+      const status = await new Promise<number | null>((resolve) => spawn("dd", ["if=/dev/zero", `of=${filler()}`, linux ? "bs=8M" : "bs=8m", `count=${Math.floor(bytes / (8 * 1048576))}`], { stdio: "ignore" }).on("exit", resolve));
       return `written (dd ${status}: a full disk ends it with 1)`;
     };
     try {
-      await check("3h: setup: this machine has the room; C enrolled on a 24 GiB sparse APFS volume of its own, over the floor", async () => {
+      await check("3h: setup: this machine has the room; C enrolled on a 24 GiB sparse volume of its own, over the floor", async () => {
         const host = freeOn(WORK);
         log(`  this machine's disk: ${(host / GiB).toFixed(1)} GiB free`);
         if (host < 30 * GiB) throw new Error(`not run: this machine has ${(host / GiB).toFixed(1)} GiB free, 30 wanted`);
         cId = await enroll("C", "move-fill");
         C = `${ws}/${cId}`;
         stationDo("second-stop", "third");
-        rmSync(`${img}.sparseimage`, { force: true });
-        sh("hdiutil", ["create", "-quiet", "-type", "SPARSE", "-size", "24g", "-fs", "APFS", "-volname", "drillfill", img]);
-        const orig = `${DATA.C}.orig`;
-        rmSync(orig, { recursive: true, force: true });
-        sh("mv", [DATA.C, orig]);
-        mkdirSync(DATA.C);
-        sh("hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", DATA.C, `${img}.sparseimage`]);
-        mounted = true;
-        sh("cp", ["-a", `${orig}/.`, DATA.C]);
-        rmSync(orig, { recursive: true, force: true });
+        unmount = mountMoveVolume(WORK, DATA.C, 24 * 1024, "drillfill", true);
         stationDo("again", "third");
         await a.until({ topic: "stations", scope: ws }, (v) => (v ?? []).find((s: J) => s.id === cId && s.online), 120_000);
         freeBefore = freeOn(DATA.C);
         log(`  C ${cId}: ${(freeBefore / GiB).toFixed(2)} GiB free`);
         if (freeBefore < 21 * GiB) throw new Error(`C's volume has ${(freeBefore / GiB).toFixed(2)} GiB free: not over the floor (20 GiB) with a chat's room`);
       });
-      if (cId !== "" && mounted) {
+      if (cId !== "" && unmount !== undefined) {
         await check("3h: C's volume filled once the first pass began: the hand-over fails, the chat on A answering, nothing of it on C", async () => {
           key = await faultChat("f3h", 1000, 400);
           const t0 = Date.now();
@@ -1931,8 +1914,7 @@ try {
       }
       try {
         if (cId !== "") stationDo("second-stop", "third");
-        if (mounted) sh("hdiutil", ["detach", "-quiet", "-force", DATA.C]);
-        rmSync(`${img}.sparseimage`, { force: true });
+        unmount?.();
         if (cId !== "") {
           await a.call("workspace.removeStation", { account: a.sub, workspace: ws, station: cId }).catch((e) => log(`  C not taken out: ${e}`));
           stationDo("second-down", "third");
@@ -3107,6 +3089,7 @@ try {
       let k8 = "";
       let away = false;
       let aDown = false;
+      let bDown = false;
       /// The device's rows of chat `key` once `ok` holds of them (or an error saying what they were).
       const listedOnD = async (key: string, ok: (rows: J[]) => boolean, what: string, ms = 90_000): Promise<J[]> => {
         log(`  waiting for ${d.name}'s list to show ${key.slice(-8)} ${what}`);
@@ -3123,6 +3106,11 @@ try {
       const how = round.told ? "told by B before it went away, its place in B's log gone" : "never told anything by B";
       try {
         await check(`${round.id}: setup: alice's device ${d.name} (${how}) lists a chat on A, then is closed`, async () => {
+          // A fresh device can reach B before the first list from A. Keep B down until the device closes.
+          if (!round.told) {
+            stationDo("second-stop");
+            bDown = true;
+          }
           await d.signIn();
           k8 = await newChat(`away-${round.id}-${tag}`);
           await listedOnD(k8, (r) => r.length === 1 && r[0].station === A, "once, on A");
@@ -3134,6 +3122,10 @@ try {
             await home(kw);
           }
           await d.close();
+          if (bDown) {
+            await up("B");
+            bDown = false;
+          }
           away = true;
         });
         if (!away) continue;
@@ -3159,6 +3151,7 @@ try {
         });
       } finally {
         await within(d.close(), 5000).catch(() => {});
+        if (bDown) await up("B").catch((e) => log(`  B not up again: ${e.message}`));
         if (aDown) await up("A").catch((e) => log(`  A not up again: ${e.message}`));
         if (k8 !== "") await home(k8).catch((e) => log(`  ${k8.slice(-8)} not brought home: ${e.message}`));
       }

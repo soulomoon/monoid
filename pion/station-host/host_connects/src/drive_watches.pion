@@ -35,19 +35,220 @@ pub struct DriveWatches {
   box : host_runtime::Mailbox[WatchCmd]
 }
 
+struct WatchSink {
+  token : Int64
+  answer : (Int, String, String) -> Unit
+  stream : (Int, Array[(String, String)], String) -> Bool
+  more : (String, Bool) -> Bool
+}
+
+fn WatchSink::of_ask(ask : host_mesh::MemberAsk) -> WatchSink {
+  WatchSink::{
+    token: ask.token(),
+    answer: fn(status : Int, ct : String, body : String) -> Unit { ask.answer(status, ct, body) },
+    stream: fn(status : Int, headers : Array[(String, String)], first : String) -> Bool { ask.stream(status, headers, first) },
+    more: fn(text : String, end : Bool) -> Bool { ask.more(text, end) },
+  }
+}
+
+struct WatchOps {
+  open_dir : (String) -> Int
+  drain : (Int) -> Int
+  detach : (Int) -> Unit
+  close_fd : (Int) -> Unit
+}
+
 struct Watched {
   ifd : Int
-  // The follower's request (its stream), none for a poll's watch.
-  follower : Option[host_mesh::MemberAsk]
+  // The follower's sink (its stream), none for a poll's watch.
+  follower : Option[WatchSink]
   mut changed : Bool
   // An asking waiting on it and when it is answered with nothing (a poll's).
-  mut waiting : Option[(host_mesh::MemberAsk, Int64)]
+  mut waiting : Option[(WatchSink, Int64)]
   // When a burst of changes is told (-1: none under way), and when a poll's watch nobody asks goes (-1: kept).
   mut settle_at : Int64
   mut drop_at : Int64
   mut asked : Int64
   // Its folder went (removed, renamed): nothing more is read of it (a follower's, kept till its stream goes).
   mut lost : Bool
+}
+
+struct WatchTable {
+  ops : WatchOps
+  held_ms : Int64
+  kept_ms : Int64
+  settle_ms : Int64
+  ping_ms : Int64
+  // (each watch by its key: `\u0001<token>` a follower's, `<id>\u0000<dir>` a poll's), its descriptor's key
+  by : Map[String, Watched]
+  of_fd : Map[Int, String]
+  // (askings with no watch to wait on, none to be had: answered with nothing once held)
+  unwatched : Array[(WatchSink, Int64)]
+  mut next_ping : Int64
+}
+
+fn WatchTable::new(ops : WatchOps, held_ms : Int64 = HELD_MS, kept_ms : Int64 = KEPT_MS, settle_ms : Int64 = SETTLE_MS, ping_ms : Int64 = PING_MS) -> WatchTable {
+  WatchTable::{
+    ops: ops,
+    held_ms: held_ms,
+    kept_ms: kept_ms,
+    settle_ms: settle_ms,
+    ping_ms: ping_ms,
+    by: Map::new(),
+    of_fd: Map::new(),
+    unwatched: [],
+    next_ping: -1L,
+  }
+}
+
+fn WatchTable::close_key(self : WatchTable, key : String) -> Unit {
+  match self.by.get(key) {
+    Some(x) => {
+      if !x.lost { (self.ops.detach)(x.ifd) }
+      let _ = self.of_fd.remove(x.ifd)
+      (self.ops.close_fd)(x.ifd)
+      let _ = self.by.remove(key)
+    }
+    None => ()
+  }
+}
+
+fn WatchTable::open_watch(self : WatchTable, key : String, dir : String, follower : Option[WatchSink], now : Int64) -> Option[Watched] {
+  if self.by.length() >= MOST {
+    let mut oldest = ""
+    let mut at = 0L
+    for k in self.by.keys() {
+      let x = self.by[k]
+      if x.follower is None && x.waiting is None && (oldest == "" || x.asked < at) { oldest = k; at = x.asked }
+    }
+    if oldest == "" { return None }
+    self.close_key(oldest)
+  }
+  let ifd = (self.ops.open_dir)(dir)
+  if ifd < 0 { return None }
+  let x = Watched::{ ifd: ifd, follower: follower, changed: false, waiting: None, settle_at: -1L, drop_at: -1L, asked: now, lost: false }
+  self.by.set(key, x)
+  self.of_fd.set(ifd, key)
+  Some(x)
+}
+
+fn WatchTable::tell(self : WatchTable, key : String, now : Int64) -> Unit {
+  let x = match self.by.get(key) { Some(x) => x; None => return }
+  match x.follower {
+    Some(sink) => { let _ = (sink.more)(SSE_CHANGED, false) }
+    None => match x.waiting {
+      Some((sink, _)) => {
+        (sink.answer)(200, "application/json", changed_json(true))
+        x.waiting = None
+        x.drop_at = now + self.kept_ms
+      }
+      None => x.changed = true
+    }
+  }
+}
+
+fn WatchTable::on_follow(self : WatchTable, sink : WatchSink, dir : String, now : Int64) -> Unit {
+  let key = "\u{1}" + sink.token.to_string()
+  match self.open_watch(key, dir, Some(sink), now) {
+    Some(_) => {
+      let _ = (sink.stream)(200, [("content-type", "text/event-stream"), ("cache-control", "no-store"), ("x-accel-buffering", "no")], "")
+      if self.next_ping < 0L { self.next_ping = now + self.ping_ms }
+    }
+    None => (sink.answer)(503, "application/json", NOT_WATCHED)
+  }
+}
+
+fn WatchTable::on_poll(self : WatchTable, sink : WatchSink, dir : String, id : String, now : Int64) -> Unit {
+  let key = id + "\u{0}" + dir
+  let made = match self.by.get(key) { Some(x) => Some(x); None => self.open_watch(key, dir, None, now) }
+  match made {
+    None => self.unwatched.push((sink, now + self.held_ms))
+    Some(x) => {
+      x.drop_at = -1L
+      x.asked = now
+      // (an asking before still waiting on it is answered with nothing: this one waits now)
+      match x.waiting { Some((before, _)) => (before.answer)(200, "application/json", changed_json(false)); None => () }
+      x.waiting = None
+      if x.changed {
+        x.changed = false
+        (sink.answer)(200, "application/json", changed_json(true))
+        x.drop_at = now + self.kept_ms
+      } else { x.waiting = Some((sink, now + self.held_ms)) }
+    }
+  }
+}
+
+fn WatchTable::on_gone(self : WatchTable, token : Int64) -> Unit {
+  self.close_key("\u{1}" + token.to_string())
+}
+
+fn WatchTable::on_fd_ready(self : WatchTable, fd : Int, now : Int64) -> Unit {
+  match self.of_fd.get(fd) {
+    Some(key) => {
+      let x = self.by[key]
+      let n = (self.ops.drain)(fd)
+      if n < 0 {
+        // (gone: told as a change, for the device to read it and be told so; nothing more read of it)
+        (self.ops.detach)(fd)
+        x.lost = true
+        x.settle_at = -1L
+        self.tell(key, now)
+        // (a poll's watch closed, as watch.ts's on an error: a next asking watches it anew; a follower's stream
+        // stays open, told nothing more)
+        if x.follower is None { self.close_key(key) }
+      } else if n > 0 && x.settle_at < 0L { x.settle_at = now + self.settle_ms }
+    }
+    None => ()
+  }
+}
+
+fn WatchTable::next_deadline(self : WatchTable) -> Int64 {
+  let mut next = -1L
+  let soonest = fn(a : Int64) -> Unit { if a >= 0L && (next < 0L || a < next) { next = a } }
+  for u in self.unwatched { soonest(u.1) }
+  soonest(self.next_ping)
+  for k in self.by.keys() {
+    let x = self.by[k]
+    soonest(x.settle_at)
+    match x.waiting { Some((_, at)) => soonest(at); None => () }
+    soonest(x.drop_at)
+  }
+  next
+}
+
+fn WatchTable::on_tick(self : WatchTable, now : Int64) -> Unit {
+  let still : Array[(WatchSink, Int64)] = []
+  for u in self.unwatched { if u.1 <= now { (u.0.answer)(200, "application/json", changed_json(false)) } else { still.push(u) } }
+  self.unwatched.clear()
+  for u in still { self.unwatched.push(u) }
+  for k in self.by.keys() {
+    let x = self.by[k]
+    if x.settle_at >= 0L && x.settle_at <= now { x.settle_at = -1L; self.tell(k, now) }
+    match x.waiting {
+      Some((sink, at)) if at <= now => {
+        (sink.answer)(200, "application/json", changed_json(false))
+        x.waiting = None
+        x.drop_at = now + self.kept_ms
+      }
+      _ => ()
+    }
+    if x.drop_at >= 0L && x.drop_at <= now { self.close_key(k) }
+  }
+  // timer: a heartbeat to each follower, so a stream gone is found by its write failing (`Gone`)
+  if self.next_ping >= 0L && self.next_ping <= now {
+    let mut any = false
+    for k in self.by.keys() { match self.by[k].follower { Some(sink) => { let _ = (sink.more)(SSE_PING, false); any = true }; None => () } }
+    self.next_ping = if any { now + self.ping_ms } else { -1L }
+  }
+}
+
+fn WatchTable::shutdown(self : WatchTable) -> Unit {
+  for u in self.unwatched { (u.0.answer)(200, "application/json", changed_json(false)) }
+  self.unwatched.clear()
+  for k in self.by.keys() {
+    match self.by[k].waiting { Some((sink, _)) => (sink.answer)(200, "application/json", changed_json(false)); None => () }
+    self.close_key(k)
+  }
 }
 
 fn now_ms() -> Int64 { clock_monotonic_us() / 1000L }
@@ -76,72 +277,22 @@ fn changed_json(changed : Bool) -> String { if changed { "{\"changed\":true}" } 
 fn run_watches(w : World, box : host_runtime::Mailbox[WatchCmd], stop : host_runtime::CancelToken) -> Unit {
   let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
   let reactor = match opened { Ok(r) => r; Err(_) => { box.stop(); box.release(w); return } }
-  // (each watch by its key: `\u0001<token>` a follower's, `<id>\u0000<dir>` a poll's), its descriptor's key
-  let by : Map[String, Watched] = Map::new()
-  let of_fd : Map[Int, String] = Map::new()
-  // (askings with no watch to wait on, none to be had: answered with nothing once held)
-  let unwatched : Array[(host_mesh::MemberAsk, Int64)] = []
   if !reactor.add(w, box.fd, -1, net::EV_READ) { reactor.close(w); box.stop(); box.release(w); return }
-  let mut next_ping = -1L
-  let close = fn(key : String) -> Unit {
-    match by.get(key) {
-      Some(x) => {
-        if !x.lost { reactor.remove(w, x.ifd) }
-        let _ = of_fd.remove(x.ifd)
-        hc_watch_close(x.ifd)
-        let _ = by.remove(key)
-      }
-      None => ()
-    }
-  }
-  // (a watch of `dir` for `key`, room made by letting go of the one asked least lately with nobody waiting)
-  let open = fn(key : String, dir : String, follower : Option[host_mesh::MemberAsk]) -> Option[Watched] {
-    if by.length() >= MOST {
-      let mut oldest = ""
-      let mut at = 0L
-      for k in by.keys() {
-        let x = by[k]
-        if x.follower is None && x.waiting is None && (oldest == "" || x.asked < at) { oldest = k; at = x.asked }
-      }
-      if oldest == "" { return None }
-      close(oldest)
-    }
-    let ifd = hc_watch_open()
-    if ifd < 0 { return None }
-    if hc_watch_add(ifd, dir.as_cstr()) < 0 || !reactor.add(w, ifd, ifd, net::EV_READ) { hc_watch_close(ifd); return None }
-    let x = Watched::{ ifd: ifd, follower: follower, changed: false, waiting: None, settle_at: -1L, drop_at: -1L, asked: now_ms(), lost: false }
-    by.set(key, x)
-    of_fd.set(ifd, key)
-    Some(x)
-  }
-  // (told: a follower's stream gets `changed`, a poll's asking its answer, else it is kept changed for the next)
-  let tell = fn(key : String) -> Unit {
-    let x = match by.get(key) { Some(x) => x; None => return }
-    match x.follower {
-      Some(ask) => { let _ = ask.more(SSE_CHANGED, false) }
-      None => match x.waiting {
-        Some((ask, _)) => {
-          ask.answer(200, "application/json", changed_json(true))
-          x.waiting = None
-          x.drop_at = now_ms() + KEPT_MS
-        }
-        None => x.changed = true
-      }
-    }
-  }
+  let table = WatchTable::new(WatchOps::{
+    open_dir: fn(dir : String) -> Int {
+      let ifd = hc_watch_open()
+      if ifd < 0 { return -1 }
+      if hc_watch_add(ifd, dir.as_cstr()) < 0 || !reactor.add(w, ifd, ifd, net::EV_READ) { hc_watch_close(ifd); return -1 }
+      ifd
+    },
+    drain: fn(fd : Int) -> Int { hc_watch_drain(fd) },
+    detach: fn(fd : Int) -> Unit { reactor.remove(w, fd) },
+    close_fd: fn(fd : Int) -> Unit { hc_watch_close(fd) },
+  })
   let mut closed = false
   while !closed && !host_runtime::cancelled(stop) {
     let now = now_ms()
-    let mut next = -1L
-    let soonest = fn(a : Int64) -> Unit { if a >= 0L && (next < 0L || a < next) { next = a } }
-    for u in unwatched { soonest(u.1) }
-    soonest(next_ping)
-    for k in by.keys() {
-      let x = by[k]
-      soonest(x.settle_at)
-      match x.waiting { Some((_, at)) => soonest(at); None => () }
-      soonest(x.drop_at)
-    }
+    let next = table.next_deadline()
     let wait = if next < 0L { -1 } else if next <= now { 0 } else { (next - now).to_int() }
     let batch = match reactor.wait(w, wait) { Ok(b) => b; Err(_) => break }
     for ev in batch {
@@ -150,94 +301,24 @@ fn run_watches(w : World, box : host_runtime::Mailbox[WatchCmd], stop : host_run
         Source(-1, _) => {
           while true {
             match box.try_recv() {
-              Ok(Some(Follow(ask, dir))) => {
-                let key = "\u{1}" + ask.token().to_string()
-                match open(key, dir, Some(ask)) {
-                  Some(_) => {
-                    let _ = ask.stream(200, [("content-type", "text/event-stream"), ("cache-control", "no-store"), ("x-accel-buffering", "no")], "")
-                    if next_ping < 0L { next_ping = now_ms() + PING_MS }
-                  }
-                  None => ask.answer(503, "application/json", NOT_WATCHED)
-                }
-              }
-              Ok(Some(Poll(ask, dir, id))) => {
-                let key = id + "\u{0}" + dir
-                let made = match by.get(key) { Some(x) => Some(x); None => open(key, dir, None) }
-                match made {
-                  None => unwatched.push((ask, now_ms() + HELD_MS))
-                  Some(x) => {
-                    x.drop_at = -1L
-                    x.asked = now_ms()
-                    // (an asking before still waiting on it is answered with nothing: this one waits now)
-                    match x.waiting { Some((before, _)) => before.answer(200, "application/json", changed_json(false)); None => () }
-                    x.waiting = None
-                    if x.changed {
-                      x.changed = false
-                      ask.answer(200, "application/json", changed_json(true))
-                      x.drop_at = now_ms() + KEPT_MS
-                    } else { x.waiting = Some((ask, now_ms() + HELD_MS)) }
-                  }
-                }
-              }
-              Ok(Some(Gone(token))) => close("\u{1}" + token.to_string())
+              Ok(Some(Follow(ask, dir))) => table.on_follow(WatchSink::of_ask(ask), dir, now_ms())
+              Ok(Some(Poll(ask, dir, id))) => table.on_poll(WatchSink::of_ask(ask), dir, id, now_ms())
+              Ok(Some(Gone(token))) => table.on_gone(token)
               Ok(None) => { closed = true; break }
               Err(_) => break
             }
           }
           if closed { break }
         }
-        Source(fd, _) => match of_fd.get(fd) {
-          Some(key) => {
-            let x = by[key]
-            let n = hc_watch_drain(fd)
-            if n < 0 {
-              // (gone: told as a change, for the device to read it and be told so; nothing more read of it)
-              reactor.remove(w, fd)
-              x.lost = true
-              x.settle_at = -1L
-              tell(key)
-              // (a poll's watch closed, as watch.ts's on an error: a next asking watches it anew; a follower's stream
-              // stays open, told nothing more)
-              if x.follower is None { close(key) }
-            } else if n > 0 && x.settle_at < 0L { x.settle_at = now_ms() + SETTLE_MS }
-          }
-          None => ()
-        }
+        Source(fd, _) => table.on_fd_ready(fd, now_ms())
         _ => ()
       }
     }
     if closed { break }
-    let now = now_ms()
-    let still : Array[(host_mesh::MemberAsk, Int64)] = []
-    for u in unwatched { if u.1 <= now { u.0.answer(200, "application/json", changed_json(false)) } else { still.push(u) } }
-    unwatched.clear()
-    for u in still { unwatched.push(u) }
-    for k in by.keys() {
-      let x = by[k]
-      if x.settle_at >= 0L && x.settle_at <= now { x.settle_at = -1L; tell(k) }
-      match x.waiting {
-        Some((ask, at)) if at <= now => {
-          ask.answer(200, "application/json", changed_json(false))
-          x.waiting = None
-          x.drop_at = now + KEPT_MS
-        }
-        _ => ()
-      }
-      if x.drop_at >= 0L && x.drop_at <= now { close(k) }
-    }
-    // timer: a heartbeat to each follower, so a stream gone is found by its write failing (`Gone`)
-    if next_ping >= 0L && next_ping <= now {
-      let mut any = false
-      for k in by.keys() { match by[k].follower { Some(ask) => { let _ = ask.more(SSE_PING, false); any = true }; None => () } }
-      next_ping = if any { now + PING_MS } else { -1L }
-    }
+    table.on_tick(now_ms())
   }
   // (the station stopping: every asking answered, every watch closed)
-  for u in unwatched { u.0.answer(200, "application/json", changed_json(false)) }
-  for k in by.keys() {
-    match by[k].waiting { Some((ask, _)) => ask.answer(200, "application/json", changed_json(false)); None => () }
-    close(k)
-  }
+  table.shutdown()
   reactor.close(w)
   box.stop()
   box.release(w)

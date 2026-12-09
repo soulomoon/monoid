@@ -19,10 +19,14 @@ fn resolve_account_default_workspace(
   db : sql::Sql,
   prefs : Map[String, base_codec::Json],
   core_opt : Option[sync::ClientCore] = None,
+  ws_rows_opt : Option[Array[store::WorkspaceRow]] = None,
 ) -> String {
-  let ws_rows = match store::list_workspaces(db) {
-    sql::SqlResult::Ok(rs) => rs
-    sql::SqlResult::Err(_) => []
+  let ws_rows = match ws_rows_opt {
+    Some(rs) => rs
+    None => match store::list_workspaces(db) {
+      sql::SqlResult::Ok(rs) => rs
+      sql::SqlResult::Err(_) => []
+    }
   }
   let readable = fn(ws_id : String) -> Bool {
     if ws_id.length() == 0 {
@@ -41,6 +45,20 @@ fn resolve_account_default_workspace(
     for i in 0..<ws_rows.length() {
       if ws_rows[i].id == pref_ws && readable(pref_ws) {
         return pref_ws
+      }
+    }
+  }
+  let db_ws = match store::get_device_prefs(db) {
+    sql::SqlResult::Ok(j) => match base_codec::json_get(j, "workspace") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+    sql::SqlResult::Err(_) => ""
+  }
+  if db_ws.length() > 0 && db_ws != pref_ws {
+    for i in 0..<ws_rows.length() {
+      if ws_rows[i].id == db_ws && readable(db_ws) {
+        return db_ws
       }
     }
   }
@@ -283,8 +301,9 @@ fn open_checked_account_db(sh : shell::Shell, db_name : String) -> Result[(sql::
     }
   }
   let recent = objects.get("chat_recent").unwrap_or("")
+  let marks_sql = objects.get("chat_marks").unwrap_or("")
   if recent.contains("WHERE archived = 0") && objects.get("chat_client").is_some() &&
-  objects.get("chat_marks").is_some() && !objects.get("chat_marked").is_some() {
+  marks_sql.contains("coalesce(led, 0) = 0") && !objects.get("chat_marked").is_some() {
     return Ok((acct.db, false))
   }
   // Ensure derived `chat` columns (`hidden`, `led`, `watched`) and covering `chat_recent` index exist.
@@ -315,10 +334,13 @@ fn open_checked_account_db(sh : shell::Shell, db_name : String) -> Result[(sql::
       if recent.length() > 0 && !recent.contains("WHERE archived = 0") {
         let _ = acct.db.exec("DROP INDEX chat_recent")
       }
+      if marks_sql.length() > 0 && !marks_sql.contains("coalesce(led, 0) = 0") {
+        let _ = acct.db.exec("DROP INDEX chat_marks")
+      }
       let _ = acct.db.exec(
         "CREATE INDEX IF NOT EXISTS chat_recent ON chat (archived, pinned_at DESC, last_active DESC, station, ord, id, mine, hidden, led, watched, thread, session) WHERE archived = 0;\n" +
         "CREATE INDEX IF NOT EXISTS chat_client ON chat (station, client_key) WHERE client_key IS NOT NULL;\n" +
-        "CREATE INDEX IF NOT EXISTS chat_marks ON chat (station, archived, id, tone, asks) WHERE archived = 0 AND (tone IS NOT NULL OR asks = 1);\n" +
+        "CREATE INDEX IF NOT EXISTS chat_marks ON chat (station, archived, id, tone, asks) WHERE archived = 0 AND coalesce(led, 0) = 0 AND (tone IS NOT NULL OR asks = 1);\n" +
         "DROP INDEX IF EXISTS chat_marked;"
       )
     }
@@ -443,6 +465,8 @@ fn runtime_switch_to_unauth_memory_db(
   sess : RuntimeSession,
   clear_desired_stations : Bool = true,
 ) -> Unit {
+  // Transfer the departing routes before the session generation bump would close the Hub.
+  retire_sign_out_routes(sess)
   sess.login_gen += 1L
   let _ = bump_runtime_session_gen(sess)
   sess.bearer_gen += 1L
@@ -468,6 +492,9 @@ fn runtime_switch_to_unauth_memory_db(
   match open_and_migrate_account_db(sess.sh, ":memory:") {
     Ok(new_mem_db) => {
       let _ = store::put_account_doc(new_mem_db, "conn_seq", sess.device_conn_seq.to_string())
+      // (signed out, or between one account and the next, the device's prefs are still the device's: a `prefs.set`
+      // meanwhile changes them, never a blank record put in their place)
+      put_device_prefs_over(sess, new_mem_db)
       sess.core.switch_to_unauthenticated_db(new_mem_db)
       sess.db = new_mem_db
       sess.pool.set_mem(new_mem_db)
@@ -493,8 +520,17 @@ fn to_host_storage_read(sr : StorageRead) -> sync::HostStorageRead {
   }
 }
 
-/// Install a staged account DB as the session's live DB: seed its empty `prefs` from device prefs
-/// (Codex P2-1, skipping `"workspace"`), take its language, switch every DB holder to it, hydrate the
+/// The device's prefs (`sess.prefs`, what `device/prefs` keeps) put over `db`'s `prefs` record as every mount puts
+/// them (`sync_device_prefs_into_account_db`), the workspace in view staying `db`'s own; nothing while `device/prefs`
+/// could not be read.
+fn put_device_prefs_over(sess : RuntimeSession, db : sql::Sql) -> Unit {
+  if !sess.prefs_unread[0] {
+    let _ = sync_device_prefs_into_account_db(db, sess.prefs, preserve_unmentioned_ws=true)
+  }
+}
+
+/// Install a staged account DB as the session's live DB: the device's prefs put over its own
+/// (`sync_device_prefs_into_account_db_result`, its `"workspace"` its own), take its language, switch every DB holder to it, hydrate the
 /// account's pinned lock root, and resolve the default workspace/station strictly from the new DB
 /// (P1-1 + P1-5). `Err` with the staged DB closed when `switch_account_db` refuses it, and nothing mounted where the
 /// staging no longer holds a handle that may be (`pool_staged_valid`: deleted or owed a deletion since, a sign-out
@@ -506,26 +542,11 @@ fn install_staged_account_db(sess : RuntimeSession, st : StagedAccountDb, sub : 
   }
   let new_db = st.new_db
   let _ = store::put_account_doc(new_db, "conn_seq", sess.device_conn_seq.to_string())
-  match store::get_device_prefs(new_db) {
-    sql::SqlResult::Ok(base_codec::Json::Obj(existing_fs)) => {
-      if existing_fs.length() == 0 && sess.prefs.keys().length() > 0 {
-        let seed_pairs : Array[(String, base_codec::Json)] = []
-        let pks = sess.prefs.keys()
-        for i in 0..<pks.length() {
-          if pks[i] == "workspace" {
-            continue
-          }
-          match sess.prefs.get(pks[i]) {
-            Some(v) => seed_pairs.push((pks[i], v))
-            None => ()
-          }
-        }
-        if seed_pairs.length() > 0 {
-          let _ = store::put_account_doc(new_db, "prefs", base_codec::json_stringify(base_codec::json_obj(seed_pairs)))
-        }
-      }
-    }
-    _ => ()
+  let (synced_prefs, synced_mirror_ok) : (Option[base_codec::Json], Bool) = if !sess.prefs_unread[0] {
+    let (target, ok) = sync_device_prefs_into_account_db_result(new_db, sess.prefs, core_opt=None, preserve_unmentioned_ws=true)
+    (Some(target), ok)
+  } else {
+    (None, true)
   }
   clear_runtime_ephemeral_caches(sess)
   match sess.core.switch_account_db(
@@ -543,11 +564,20 @@ fn install_staged_account_db(sess : RuntimeSession, st : StagedAccountDb, sub : 
   }
   sess.db = new_db
   let _ = sess.core.replay_pending_me(sub, session)
-  match store::get_device_prefs(new_db) {
-    sql::SqlResult::Ok(pj) => match base_codec::json_get(pj, "lang") {
-      Some(base_codec::Json::Str(s)) => { sess.core.set_row_language(i18n::normalize_lang(s)) }
-      _ => ()
+  if new_db.is_read_only() || !synced_mirror_ok {
+    sess.core.set_prefs_override(synced_prefs)
+  } else {
+    sess.core.set_prefs_override(None)
+  }
+  let effective_prefs = match synced_prefs {
+    Some(pj) => pj
+    None => match store::get_device_prefs(new_db) {
+      sql::SqlResult::Ok(pj) => pj
+      _ => base_codec::json_obj([])
     }
+  }
+  match base_codec::json_get(effective_prefs, "lang") {
+    Some(base_codec::Json::Str(s)) => { sess.core.set_row_language(i18n::normalize_lang(s)) }
     _ => ()
   }
   // (mounted: the staging's hold let go, the pool keeping it as the account's; the `:memory:` one before it closed)
@@ -560,7 +590,17 @@ fn install_staged_account_db(sess : RuntimeSession, st : StagedAccountDb, sub : 
     None => sess.core.merge_person_writes(sub)
   }
   // Rebinding `(target_st, target_ws)` also hydrates `target_ws`'s pinned lock root.
-  let target_ws = resolve_account_default_workspace(new_db, sess.prefs, core_opt=Some(sess.core))
+  // Use `effective_prefs` (which preserves this account's own workspace when `sess.prefs["workspace"]` belongs to another account).
+  let effective_prefs_map : Map[String, base_codec::Json] = Map::new()
+  match effective_prefs {
+    base_codec::Json::Obj(fs) => {
+      for i in 0..<fs.length() {
+        effective_prefs_map.set(fs[i].0, fs[i].1)
+      }
+    }
+    _ => ()
+  }
+  let target_ws = resolve_account_default_workspace(new_db, effective_prefs_map, core_opt=Some(sess.core))
   let target_st = resolve_default_station_for_ws(new_db, target_ws)
   sess.core.rebind_default_station(target_st, target_ws)
   // (what this account asked and had not saved goes on)

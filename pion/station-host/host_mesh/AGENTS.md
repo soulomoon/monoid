@@ -28,15 +28,12 @@ between stations, forwarded ports, and the PeerAuth, Joined-Lock and `stationFil
 - `PlaneInbox::stop` closes the endpoint and waits (bounded) for its close while `run_shell_side` still
   hands it the shell's answers: the main package stops the plane before the sessions actor, so peers and devices are told at
   once instead of waiting out QUIC's idle timeout.
-- `src/peer_rpc.pion` carries `stillfail/station/2` (station/src/mesh/peer.ts): `PlaneInbox::ask_to`/`ask` dial one
-  connection per request and answer through a `Reply` (a queue, a token and a system event that wakes the asker;
-  `PeerReply.unreached` sets a transport failure apart from a refusal by type, never by its words);
-  `PlaneInbox::serve` hands admitted requests of the named methods to a queue. A station no workspace here admits is
-  answered `peer not admitted` for each request it sends (a few such connections at once, `MAX_OUTSIDERS`), its bytes
-  never spooled, nothing else of it served, but what `src/outside.pion` lets in. A part that serves requests
-  registers there and says what it serves in `describe`; never open a second transport beside it. `rosters_to` gives
-  every workspace's stations at once; `watch_rosters` tells a part each time the control plane's word on them may have
-  changed, so it reads them again then instead of on a timer.
+- `src/peer_rpc.pion`/`peer_pool.pion` (`stillfail/station/2`, peer.ts): `PeerReply.unreached`/`stopped`/`stopping`
+  type transport/drop/`STOPPING` failures; outbound pooling gates on `describe.peerPool: true` (legacy peers keep 1
+  conn/req; 50 s client < 60 s Node / 120 s Pion server idle when `in_flight == 0`); inbound `acceptBi` never pauses
+  (excess streams past 8/peer or 24/global reply `busy` immediately). `PlaneInbox::serve` queues admitted requests;
+  unadmitted peers get `peer not admitted` (`MAX_OUTSIDERS`, unspooled, except `src/outside.pion`). Parts register
+  there and in `describe` (no second transport); `rosters_to`/`watch_rosters` report roster changes.
 - `src/outside.pion` hears stations of other workspaces a chat is shared with (peer.ts `answerPeerRequest`'s outside
   branch): a request of a station no workspace here admits, or of one asking in a workspace it is not of here, goes to
   the part registered with `PlaneInbox::serve_outside` (host_sessions `xshare*.pion`) as `PeerRequest::outside` only for
@@ -72,12 +69,7 @@ between stations, forwarded ports, and the PeerAuth, Joined-Lock and `stationFil
   that fails is said in the log and tried again with a backoff, never left silent; a bind unanswered for 45 s too
   (`BIND_ANSWER_MS`; a late answer taken only while none other is bound or asked, else let go, and closed only
   for an endpoint of its own here, never with the front's `close`, which ends its client whole).
-- `src/bind_options.pion` binds the endpoint with Node's options exactly (front.ts `FrontEndpoint.bind`: Node's six
-  ALPNs in its order, `dht` only when false, no `relayOnly`, `bindAddr`/`dscp` only when set, a DSCP not 1 to 63 refusing the bind as Node's, config.json's congestion
-  controller). The front keeps one endpoint for both engines by those options (front `identity_of`): any other word
-  of them makes it bind the station anew at each handover, cutting every connection. The ALPNs only Node serves
-  (`stillfail/station/1`, Comma's tools) are closed as they come (`unserved_alpn`); `stillfail/mesh-enrollment/1`
-  is served by `src/mesh_enroll.pion` and `MeshDir::enroll`.
+- `src/bind_options.pion` matches `front.ts` `FrontEndpoint.bind`: six ALPNs in order, `dht` only if false, no `relayOnly`, optional `bindAddr`/`dscp` (1–63), `network.congestion`, `relayToken`, and `beta`-only `backupKeepAliveMs`/`backupIdleMs` (`mesh_door::BACKUP_KEEP_ALIVE_MS`/`BACKUP_IDLE_MS`, `network.backupSlowTiming`, `STILLFAIL_NO_BACKUP_SLOW_TIMING`). Keep front `identity_of` identical or handovers rebind. `stillfail/station/1` serves `/1` RPCs; `comma/tools/1` -> `mesh_tools.pion` and `stillfail/mesh-enrollment/1` -> `mesh_enroll.pion`.
 - `src/member.pion` is the member door (`stillfail/admin/1`, station/src/mesh/serve.ts): `mesh_door::DoorConn` runs the
   hello, renewals and one request a stream; `credential_member` checks the credential as credential.ts `verifyMember`
   does, `lock::admit` the device where the workspace's lock is pinned; an app device of a member the lock binds by a
@@ -89,8 +81,8 @@ between stations, forwarded ports, and the PeerAuth, Joined-Lock and `stationFil
   whose asker went), its retries meanwhile waiting each on its own deadline; a part keeps its own after checking what
   is asked (`OnceBook`, settled as the `MemberAsk` it handed is answered, on whatever thread). An answer told as it goes (an event stream) is `MemberAsk::stream` then
   `more` (`src/member_stream.pion`), bounded behind its reader and ended once its door's member is another (a renewal or check changing their workspace, role or person); its end is told back as `MemberNote::Gone`. Full-duplex member streams (`head.terminal` Terminal and `head.adb` Phone; `head.rig` Rig is planned for a follow-up single-protocol track) are classified on the first head line in `src/member.pion` and handed to `PlaneInbox::member_duplex` (`MemberDuplexOpen` in `src/member_duplex_pump.pion`) with per-stream bounded backpressure, FIN half-close preservation, immediate cut on `streams_held` / `member_close`, and authorized reverse QUIC bi-stream opening (`ReverseBiOpener::open` -> `conn.openBi()`) for Phone shares. The plane answers itself what its
-  store holds: `GET/POST /lock` (including moved-workspace `pinBrought`, `builds`, and Ed25519 reset receipts), `GET/POST /lock/person`, `GET/POST /lock/bodies`, `GET/POST /ways` (`src/ways_sync.pion`, `<data>/mesh/ways.json` persistence, `ways.get`/`ways.put` peer RPC, and `followWays` backoff sync with the workspace's rigs in unlocked workspaces, whose answer is taken for `ways.*` alone (`src/peer_admit.pion` `exchange_admitted`), and a peer from before taken as level), and `GET /workspaces`, `POST /workspaces/join` (`src/member_lock.pion`, `src/member_moved.pion`, `src/member_builds.pion`, `src/member_refusal.pion`, the
-  control plane's redemption fetched through the shell, never blocking the plane); peer `lock.*` sync (`src/peer_lock_sync.pion`), each person's own lock and the statements' bodies kept level with every station of the workspaces it was heard in (`src/peer_person_sync.pion`: `lock.person.*` and `lock.bodies.*` both ways, a station from before by heads and whole chains, person-sync.ts), presence `person_lock` sync, and non-blocking presence-socket device tools (`src/presence_tools.pion`: 64 MiB `STDIN_MOST` backpressure kill, 4 MiB output ring buffer, exited-slot eviction, and process-group teardown without PID-reuse races) run in `src/presence.pion` without blocking `Plane`. A tool process's stdin pipe is made non-blocking as it starts (`mesh_stdin_writer_of`), so its writer waits on a full pipe only until told to stop and a grandchild of another session holding the pipe never holds the tools' scope; an idle writer waits on its wake alone. The ways take effect where they are kept (`src/ways_relays.pion`): the endpoint keeps `wantedRelays` (bound with them, `iroh.insertRelay`/`removeRelay`/`keep` as they change and once a bind under way is done, kept as bound only as the endpoint answers and asked again after a failure; each relay put in carries the station's relay token, `src/relay_token.pion`: the presence socket's `relay_token` kept in `<data>/mesh/relay-token.json`, bound with, given every relay as it comes and handed on to the rescue, a front's endpoint given it before its keepers are asked for), a peer is dialed by `stationAddr` (`disabledRelays`), each workspace's record is told to still.fail's cloud once a presence socket (`ways.put`, `waysTeller`), and a change is told to its members' streams (`MemberNote::Told`, `tellWays`). `config.json`'s `cloudEntry` (`src/cloud_entry.pion`) is checked before the presence socket dials, and the socket and a join's redemption to its canonical origin race it (the shell's `race`, a 1 s hedge).
+  store holds: `GET/POST /lock` (including moved-workspace `pinBrought`, unconditional `builds`, Node-aligned 12-item `serves` with `told`/`rootout`/`carried`/`bind`/`heads`, and Ed25519 reset receipts), `GET/POST /lock/person` (Node-aligned 6-item `serves`), `GET/POST /lock/bodies`, `GET/POST /ways` (`src/ways_sync.pion`, `<data>/mesh/ways.json` persistence, `ways.get`/`ways.put` peer RPC, and `followWays` backoff sync with the workspace's rigs in unlocked workspaces, whose answer is taken for `ways.*` alone (`src/peer_admit.pion` `exchange_admitted`), and a peer from before taken as level), and `GET /workspaces`, `POST /workspaces/join` (`src/member_lock.pion`, `src/member_moved.pion`, `src/member_builds.pion`, `src/member_refusal.pion`, the
+  control plane's redemption fetched through the shell, never blocking the plane); `src/lock_events.pion` (`LockEvents`, 1:1 with `lock-events.ts` `tellLocks`) pushes `event: lock` (`to: { workspace }`) and `event: person` (`to: { subs: [sub] }`) to members' event streams via `MemberNote::ToldTo` (latest-wins coalesced by key in `MemberQueue`) whenever a workspace's lock head, cached moved `force_word`, or kept personal lock changes; peer `lock.*`, `lock.person.*` and `lock.bodies.*` sync (`src/peer_lock_sync.pion`, `src/peer_person_sync.pion`; none asked or taken where `lock_cloud_level` says the control plane keeps the lock level), presence `person_lock` sync, and non-blocking presence-socket device tools (`src/presence_tools.pion`: 64 MiB `STDIN_MOST` backpressure kill, 4 MiB output ring buffer, exited-slot eviction, and process-group teardown without PID-reuse races) run in `src/presence.pion` without blocking `Plane`. A tool process's stdin pipe is made non-blocking as it starts (`mesh_stdin_writer_of`), so its writer waits on a full pipe only until told to stop and a grandchild of another session holding the pipe never holds the tools' scope; an idle writer waits on its wake alone. The ways take effect where they are kept (`src/ways_relays.pion`): the endpoint keeps `wantedRelays` (bound with them, `iroh.insertRelay`/`removeRelay`/`keep` as they change and once a bind under way is done, kept as bound only as the endpoint answers and asked again after a failure; each relay put in carries the station's relay token, `src/relay_token.pion`: the presence socket's `relay_token` kept in `<data>/mesh/relay-token.json`, bound with, given every relay as it comes and handed on to the rescue, a front's endpoint given it before its keepers are asked for), a peer is dialed by `stationAddr` (`disabledRelays`), each workspace's record is told to still.fail's cloud once a presence socket (`ways.put`, `waysTeller`), and a change is told to its members' streams (`MemberNote::Told`, `tellWays`). `config.json`'s `cloudEntry` (`src/cloud_entry.pion`) is checked before the presence socket dials, and the socket and a join's redemption to its canonical origin race it (the shell's `race`, a 1 s hedge).
 - `src/hub_*.pion` keep the station's one hub socket (mesh/hub-client.ts): `hub_peer.pion` asks, tells and the
   state puts (answered by id, `state.put.ok`/`.err`), `hub_fanout.pion` `fanout.ask` (`PlaneInbox::fanout_to`) and a
   serverless station's `sleep.req` on station_mesh's `HubSleepState`. Frames of another role (`wake.pending`,
@@ -100,7 +92,11 @@ between stations, forwarded ports, and the PeerAuth, Joined-Lock and `stationFil
   operation asked before the endpoint is bound waits for it, and one the endpoint refuses is asked again only with the
   roster's backoff, never at once (a loop of them once filled the plane's inbox before the station was ready); no peer
   is asked to exchange before the endpoint answered one of them (asked earlier, each says only that this station is not
-  on the mesh yet).
+  on the mesh yet). `src/member_leaf.pion` serves `GET/POST /mesh/leaf` and `GET /mesh/leaf/events` (leaf.ts) over
+  directory scope snapshots and `iroh.meshAttachLeaf`/`meshDetachLeaf` (forwarded by `front_link.pion`), advertising
+  `meshLeaf: true` in the member hello only while both the directory and native endpoint are available, rechecking
+  admission after native attachment with automatic `meshDetachLeaf` rollback on drift, and detaching active leases on
+  disconnect.
 - `src/rescue_plane.pion`, `rescue_dial.pion` are the station's side of the rescue: `describe`'s binding, the trust
   snapshot, the verified peers, and one-shot `stillfail/rescue/1` dials (`RescueTarget`, `RescueDial`), never a peer
   request's connection.
@@ -110,6 +106,8 @@ between stations, forwarded ports, and the PeerAuth, Joined-Lock and `stationFil
 - `src/file_transfer.pion` implements off-actor streaming `FileStore` with authenticated caller
   identity, per-`(workspace, session_id)` root isolation, `O_NOFOLLOW` path walks (zero symlink
   escape), bounded staging quota, and offset `pread`/`pwrite` I/O.
+
+Screen duplex streams negotiate `istream.mediaDatagrams` through the mesh front or the shell before reading screen input. The successful reply carries `x-screen-dgram`. Previews and requests with pipelined input stay on the stream so datagram acknowledgements start at a known frame boundary.
 
 ## Verification
 

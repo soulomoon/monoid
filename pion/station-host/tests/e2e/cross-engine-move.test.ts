@@ -3,25 +3,10 @@
 // (move/told.ts), its files byte for byte, its messages and usage carried, answered there and home again.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { createSocket } from "node:dgram";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Station, Twins, addon, closers, commandOf, controlPlane, fresh, mcp, readJson, script, skip, turn, until, type Made } from "./cross-engine-harness.ts";
-
-/// A UDP port free now below the system's ephemeral range (Linux's from 32768, macOS's from 49152): one a station's
-/// own `:0` binds, here or in a file run beside this one, never takes before the station it is picked for binds it.
-async function freeUdpPort(): Promise<number> {
-  for (let port = 20000 + Math.floor(Math.random() * 10000); ; port = 20000 + ((port - 20000 + 1) % 12000)) {
-    const socket = createSocket("udp4");
-    const bound = await new Promise<boolean>((r) => {
-      socket.once("error", () => r(false));
-      socket.bind(port, "127.0.0.1", () => r(true));
-    });
-    await new Promise<void>((r) => socket.close(() => r()));
-    if (bound) return port;
-  }
-}
+import { Station, Twins, addon, closers, commandOf, controlPlane, fresh, mcp, script, skip, turn, until, type Made } from "./cross-engine-harness.ts";
 
 /// The files a test put in a chat's room (`paths`), by their path: each one's mode and its bytes' hash (what each
 /// station puts there of its own, its agents' skills, is that station's).
@@ -56,12 +41,10 @@ test("a chat moved between a Node station and a Pion one and back, each way, twi
     closers.push(() => void twins.client.close().catch(() => undefined));
     twins.scripts = fresh("scripts-mixed");
     writeFileSync(join(twins.scripts, "nudge.sh"), script([["nudge", mcp(1, "chat_post", { to: "$TO", text: "named it", title: "Mixed chat", kind: "all_done", done: "named the chat" })]]));
-    const [nodePort, pionPort] = [await freeUdpPort(), await freeUdpPort()];
-    twins.stations = [await twins.station("node", { port: nodePort, later: true }), await twins.station("pion", { port: pionPort, later: true })];
+    twins.stations = [await twins.station("node", { peer: true, later: true }), await twins.station("pion", { peer: true, later: true })];
     for (const s of twins.stations) await twins.launch(s);
     const [node, pion] = twins.stations as [Station, Station];
-    // (each told its peers by the plane: online there, which a station is after up to 15 s of looking for a relay)
-    for (const s of twins.stations) await until(`${s.kind}: online at the plane`, () => readJson(join(s.data, "run", "presence.json"))?.online === true, s.tail, 30_000);
+    await twins.wirePeers(twins.stations);
     assert.ok(commandOf(node.takenOver().at(-1)!).includes("main.js"), `node: ${commandOf(node.takenOver().at(-1)!)}`);
     assert.ok(commandOf(pion.takenOver().at(-1)!).includes("stillfail-station-pion"), `pion: ${commandOf(pion.takenOver().at(-1)!)}`);
 

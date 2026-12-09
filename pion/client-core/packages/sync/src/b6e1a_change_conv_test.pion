@@ -1,0 +1,751 @@
+// 1:1 parity suite for Wave B6e-1a:
+// - `client/core-ts/test/chat-change-order.test.ts` (8 cases: FIFO per-target/per-field `chat.rename`, `chat.pin`/`unpin`, `chat.mute`, partial failure preserving newer optimistic change, `profile.put` `disabledModels` coalescing & rollback)
+// - `client/core-ts/test/slack-thread-conv.test.ts` (8 cases: warm/cold/archived non-anchor `conv` resolution, multi-agent `elsewhere` chronological merge, non-anchor optimistic pin/rename/archive/restore, unchatted standalone archive isolation, `pin` incremental event & `refs` `agents[].key` exclude, `chat-shared` + `chat-shared-removed` merge)
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+fn b6e1a_cc_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("b6e1a_change_conv_test failed: " + msg)
+  }
+}
+
+fn b6e1a_cc_parse(s : String) -> base_codec::Json {
+  match base_codec::json_parse(s) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("bad json: " + e + " in: " + s)
+  }
+}
+
+fn b6e1a_cc_wire(core : ClientCore, msg : String) -> String {
+  match core.handle_wire(msg) {
+    Some((txt, _)) => txt
+    None => ""
+  }
+}
+
+fn b6e1a_cc_rig(rt : effect::Runtime, acct : String) -> (ClientCore, SimAccountDb, ChStation, String) {
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, acct) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = ChStation::new()
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(
+    core.db,
+    CH_WS,
+    "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"studio\",\"online\":true}]}",
+  )
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+
+  for pair in [(7, "k1", "Original", 1000L), (8, "k2", "Other", 900L)] {
+    let (th, sk, title, ts) = pair
+    sim.threads.set(station + ":" + th.to_string(), "{\"id\":" + th.to_string() + ",\"session\":\"" + sk + "\",\"title\":\"" + title + "\",\"last\":3}")
+    let ck = station + ":0:" + sk
+    sim.chat_order.push(ck)
+    sim.chats.set(ck, SimChatRow::{
+      station,
+      archived: 0,
+      id: sk,
+      ord: ts.to_double(),
+      thread: Some(th),
+      session: Some(sk),
+      pinned_at: None,
+      last_active: ts,
+      unread: 0,
+      tone: None,
+      asks: 0,
+      json: "{\"id\":\"" + sk + "\",\"session\":\"" + sk + "\",\"thread\":" + th.to_string() + ",\"title\":\"" + title + "\",\"lastActive\":" + ts.to_string() + "}",
+    })
+  }
+  sim.lists.set(station, true)
+  (core, sim, st, station)
+}
+
+fn b6e1a_cc_chats_row(core : ClientCore, ws : String, thread_or_id : String) -> Option[base_codec::Json] {
+  let sub = b6e1a_cc_wire(core, "{\"id\":999,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + ws + "\"}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":999,\"unsubscribe\":true}")
+  let v_sub = match base_codec::json_get(b6e1a_cc_parse(sub), "value") {
+    Some(v) => v
+    None => return None
+  }
+  for d in present::cj_arr(v_sub, "days") {
+    for item in present::cj_arr(d, "items") {
+      let id_s = match base_codec::json_get(item, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+      let th_s = match base_codec::json_get(item, "thread") { Some(base_codec::Json::Num(n, _)) => n.to_int().to_string(); _ => "" }
+      if id_s == thread_or_id || th_s == thread_or_id {
+        return Some(item)
+      }
+    }
+  }
+  for item in present::cj_arr(v_sub, "pinned") {
+    let id_s = match base_codec::json_get(item, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+    let th_s = match base_codec::json_get(item, "thread") { Some(base_codec::Json::Num(n, _)) => n.to_int().to_string(); _ => "" }
+    if id_s == thread_or_id || th_s == thread_or_id {
+      return Some(item)
+    }
+  }
+  None
+}
+
+fn b6e1a_cc_row_title(core : ClientCore, ws : String, thread_or_id : String) -> String {
+  match b6e1a_cc_chats_row(core, ws, thread_or_id) {
+    Some(r) => match base_codec::json_get(r, "title") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+    None => ""
+  }
+}
+
+// ── 1. `chat-change-order.test.ts` (8 cases) ──
+
+test "b6e1a chat-change-order 1/8: successive chat renames reach the station in the order chosen" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, station) = b6e1a_cc_rig(rt, "acct-cco-1")
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":2,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"thread\":7,\"title\":\"First\"}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "7") == "First", "first rename visible while delayed")
+  b6e1a_cc_must(st.count("PUT", "/threads/7/title") == 1, "only first PUT in flight on wire")
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":3,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"thread\":7,\"title\":\"Latest\"}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "7") == "Latest", "second rename visible immediately without waiting for first")
+  b6e1a_cc_must(st.count("PUT", "/threads/7/title") == 1, "second PUT waits in FIFO behind first")
+
+  let (_, b1) = fc_held(st, "PUT", "/threads/7/title")
+  b6e1a_cc_must(b1.contains("First"), "first wire body is First: " + b1)
+  st.answer("PUT", "/threads/7/title", 200, "{\"id\":7,\"title\":\"First\"}")
+  let _ = rt.run_ready()
+
+  let (_, b2) = fc_held(st, "PUT", "/threads/7/title")
+  b6e1a_cc_must(b2.contains("Latest"), "second wire body is Latest: " + b2)
+  st.answer("PUT", "/threads/7/title", 200, "{\"id\":7,\"title\":\"Latest\"}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "7") == "Latest", "final title stays Latest")
+}
+
+test "b6e1a chat-change-order 2/8: the earlier rename's answer does not roll back the later local title" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, station) = b6e1a_cc_rig(rt, "acct-cco-2")
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":2,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"thread\":7,\"title\":\"First\"}}")
+  let _ = rt.run_ready()
+  let _ = b6e1a_cc_wire(core, "{\"id\":3,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"thread\":7,\"title\":\"Latest\"}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "7") == "Latest", "Latest before first answers")
+
+  // First answers while second is still held on the wire -> row MUST still show "Latest", never flashing back to "First"!
+  st.answer("PUT", "/threads/7/title", 200, "{\"id\":7,\"title\":\"First\"}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "7") == "Latest", "earlier rename answer must not overwrite Latest")
+
+  st.answer("PUT", "/threads/7/title", 200, "{\"id\":7,\"title\":\"Latest\"}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "7") == "Latest", "Latest retained after second answers")
+}
+
+test "b6e1a chat-change-order 3/8: a failed rename releases the next choice without rolling it back" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, station) = b6e1a_cc_rig(rt, "acct-cco-3")
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":2,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"thread\":7,\"title\":\"First\"}}")
+  let _ = rt.run_ready()
+  let _ = b6e1a_cc_wire(core, "{\"id\":3,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"thread\":7,\"title\":\"Latest\"}}")
+  let _ = rt.run_ready()
+
+  // First fails 400 -> rolls back ONLY op 2, keeping op 3 ("Latest") visible and releasing op 3 to the station!
+  st.answer("PUT", "/threads/7/title", 400, "{\"error\":\"refused\"}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "7") == "Latest", "failed first rename does NOT roll back Latest")
+  b6e1a_cc_must(st.count("PUT", "/threads/7/title") == 2, "second rename released after first failed")
+
+  st.answer("PUT", "/threads/7/title", 200, "{\"id\":7,\"title\":\"Latest\"}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "7") == "Latest", "Latest confirmed")
+}
+
+test "b6e1a chat-change-order 4/8: a pending title write does not delay another chat or a different field" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, station) = b6e1a_cc_rig(rt, "acct-cco-4")
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":2,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"thread\":7,\"title\":\"First\"}}")
+  let _ = rt.run_ready()
+  // While `/threads/7/title` is held, rename thread 8 AND mute thread 7: both must dispatch immediately in parallel!
+  let _ = b6e1a_cc_wire(core, "{\"id\":3,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"thread\":8,\"title\":\"Other latest\"}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":4,\"call\":\"chat.mute\",\"params\":{\"station\":\"" + station + "\",\"thread\":7,\"muted\":true}}")
+  let _ = rt.run_ready()
+
+  b6e1a_cc_must(st.count("PUT", "/threads/8/title") == 1, "other chat rename dispatched immediately")
+  b6e1a_cc_must(st.count("PUT", "/threads/7/muted") == 1, "different field mute dispatched immediately")
+  st.answer("PUT", "/threads/8/title", 200, "{\"id\":8,\"title\":\"Other latest\"}")
+  st.answer("PUT", "/threads/7/muted", 200, "{\"ok\":true,\"muted\":true}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "8") == "Other latest", "thread 8 updated while thread 7 title still held")
+}
+
+test "b6e1a chat-change-order 5/8: pin and unpin keep their order even though they use different HTTP methods" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, station) = b6e1a_cc_rig(rt, "acct-cco-5")
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":2,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"pinned\":true}}")
+  let _ = rt.run_ready()
+  let r_pin = b6e1a_cc_chats_row(core, CH_WS, "k1").unwrap_or(base_codec::Json::Null)
+  b6e1a_cc_must(present::cj_true(r_pin, "pinned"), "optimistically pinned")
+  b6e1a_cc_must(st.count("PUT", "/sessions/k1/pin") == 1 && st.count("DELETE", "/sessions/k1/pin") == 0, "PUT in flight, DELETE waiting")
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":3,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k1\",\"pinned\":false}}")
+  let _ = rt.run_ready()
+  let r_unpin = b6e1a_cc_chats_row(core, CH_WS, "k1").unwrap_or(base_codec::Json::Null)
+  b6e1a_cc_must(!present::cj_true(r_unpin, "pinned"), "optimistically unpinned immediately")
+  b6e1a_cc_must(st.count("DELETE", "/sessions/k1/pin") == 0, "DELETE waits behind PUT on same /sessions/k1/pin lane")
+
+  st.answer("PUT", "/sessions/k1/pin", 200, "{\"ok\":true}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("DELETE", "/sessions/k1/pin") == 1, "DELETE dispatched right after PUT completes")
+  st.answer("DELETE", "/sessions/k1/pin", 200, "{\"ok\":true}")
+  let _ = rt.run_ready()
+  let r_end = b6e1a_cc_chats_row(core, CH_WS, "k1").unwrap_or(base_codec::Json::Null)
+  b6e1a_cc_must(!present::cj_true(r_end, "pinned"), "final unpinned state stays false")
+}
+
+fn b6e1a_cc_profile_core(rt : effect::Runtime, acct : String, overview_json : String) -> (ClientCore, ChStation, String) {
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, acct) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = ChStation::new()
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(
+    core.db,
+    CH_WS,
+    "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"Home\",\"online\":true}]}",
+  )
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  ch_overview(core, "st1", overview_json)
+  (core, st, station)
+}
+
+fn b6e1a_cc_shown_profile(core : ClientCore, station : String) -> base_codec::Json {
+  match core.choose_overview(station) {
+    Some(o) => {
+      let ps = present::cj_arr(o, "profiles")
+      if ps.length() > 0 { ps[0] } else { base_codec::Json::Null }
+    }
+    None => base_codec::Json::Null
+  }
+}
+
+test "b6e1a chat-change-order 6/8: rapid_profile_disabledModels_toggles_coalesce_without_blocking_or_flickering" {
+  let rt = effect::Runtime::new()
+  let ov0 = "{\"station\":{\"name\":\"Home\",\"profileDisabledModels\":true},\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"models\":[\"m1\",\"m2\",\"m3\"],\"disabledModels\":[],\"check\":{\"state\":\"ok\",\"detail\":\"\",\"checkedAt\":1,\"models\":[\"m1\",\"m2\",\"m3\"]}}],\"connects\":[],\"runtimes\":[]}"
+  let (core, st, station) = b6e1a_cc_profile_core(rt, "acct-cco-6", ov0)
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":10,\"call\":\"profile.put\",\"params\":{\"station\":\"" + station + "\",\"id\":\"p1\",\"input\":{\"disabledModels\":[\"m1\"]}}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(base_codec::json_stringify(b6e1a_cc_shown_profile(core, station)).contains("\"disabledModels\":[\"m1\"]"), "m1 shown immediately")
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":11,\"call\":\"profile.put\",\"params\":{\"station\":\"" + station + "\",\"id\":\"p1\",\"input\":{\"disabledModels\":[\"m1\",\"m2\"]}}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":12,\"call\":\"profile.put\",\"params\":{\"station\":\"" + station + "\",\"id\":\"p1\",\"input\":{\"disabledModels\":[\"m1\",\"m2\",\"m3\"]}}}")
+  let _ = rt.run_ready()
+
+  let mid = base_codec::json_stringify(b6e1a_cc_shown_profile(core, station))
+  b6e1a_cc_must(mid.contains("\"disabledModels\":[\"m1\",\"m2\",\"m3\"]") && mid.contains("\"models\":[]"), "coalesced optimistic state: " + mid)
+  b6e1a_cc_must(st.count("PUT", "/profiles/p1") == 1, "only 1 PUT in flight while first is held")
+
+  // Release first PUT -> coalesced follow-up sends ONLY ONE second PUT with `["m1","m2","m3"]`!
+  st.answer("PUT", "/profiles/p1", 200, "{\"station\":{\"name\":\"Home\",\"profileDisabledModels\":true},\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"models\":[\"m2\",\"m3\"],\"disabledModels\":[\"m1\"],\"check\":{\"state\":\"ok\",\"detail\":\"\",\"checkedAt\":1,\"models\":[\"m1\",\"m2\",\"m3\"]}}],\"connects\":[],\"runtimes\":[]}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("PUT", "/profiles/p1") == 2, "single coalesced second PUT sent")
+  let (_, body2) = fc_held(st, "PUT", "/profiles/p1")
+  b6e1a_cc_must(body2.contains("\"disabledModels\":[\"m1\",\"m2\",\"m3\"]"), "second PUT carries coalesced m1,m2,m3: " + body2)
+  st.answer("PUT", "/profiles/p1", 200, "{\"station\":{\"name\":\"Home\",\"profileDisabledModels\":true},\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"models\":[],\"disabledModels\":[\"m1\",\"m2\",\"m3\"],\"check\":{\"state\":\"ok\",\"detail\":\"\",\"checkedAt\":1,\"models\":[\"m1\",\"m2\",\"m3\"]}}],\"connects\":[],\"runtimes\":[]}")
+  let _ = rt.run_ready()
+  let end_p = base_codec::json_stringify(b6e1a_cc_shown_profile(core, station))
+  b6e1a_cc_must(end_p.contains("\"disabledModels\":[\"m1\",\"m2\",\"m3\"]") && !end_p.contains("modelsSaving"), "modelsSaving cleared at end: " + end_p)
+}
+
+test "b6e1a chat-change-order 7/8: failed_profile_disabledModels_toggle_rolls_back_optimistic_state" {
+  let rt = effect::Runtime::new()
+  let ov0 = "{\"station\":{\"name\":\"Home\",\"profileDisabledModels\":true},\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"models\":[\"m1\",\"m2\"],\"disabledModels\":[],\"check\":{\"state\":\"ok\",\"detail\":\"\",\"checkedAt\":1,\"models\":[\"m1\",\"m2\"]}}],\"connects\":[],\"runtimes\":[]}"
+  let (core, st, station) = b6e1a_cc_profile_core(rt, "acct-cco-7", ov0)
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":20,\"call\":\"profile.put\",\"params\":{\"station\":\"" + station + "\",\"id\":\"p1\",\"input\":{\"disabledModels\":[\"m1\"]}}}")
+  let _ = rt.run_ready()
+  st.answer("PUT", "/profiles/p1", 500, "{\"error\":\"boom\"}")
+  let _ = rt.run_ready()
+  let p = base_codec::json_stringify(b6e1a_cc_shown_profile(core, station))
+  b6e1a_cc_must(p.contains("\"disabledModels\":[]") && p.contains("\"models\":[\"m1\",\"m2\"]") && !p.contains("modelsSaving"), "rolled back on 500: " + p)
+}
+
+test "b6e1a chat-change-order 8/8: failed_profile_models_write_stops_showing_while_a_later_one_is_pending" {
+  let rt = effect::Runtime::new()
+  let ov0 = "{\"station\":{\"name\":\"Home\",\"profileDisabledModels\":true},\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"models\":[\"m1\",\"m2\",\"m3\"],\"named\":[\"m3\"],\"disabledModels\":[],\"check\":{\"state\":\"ok\",\"detail\":\"\",\"checkedAt\":1,\"models\":[\"m1\",\"m2\"]}}],\"connects\":[],\"runtimes\":[]}"
+  let (core, st, station) = b6e1a_cc_profile_core(rt, "acct-cco-8", ov0)
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":30,\"call\":\"profile.put\",\"params\":{\"station\":\"" + station + "\",\"id\":\"p1\",\"input\":{\"disabledModels\":[\"m1\"]}}}")
+  let _ = rt.run_ready()
+  let _ = b6e1a_cc_wire(core, "{\"id\":31,\"call\":\"profile.put\",\"params\":{\"station\":\"" + station + "\",\"id\":\"p1\",\"input\":{\"models\":[]}}}")
+  let _ = rt.run_ready()
+
+  // First write (`disabledModels: ["m1"]`) fails 500 while second (`models: []`) is pending -> `m1` dropped, `named: []` & `modelsSaving: ["m3"]` kept!
+  st.answer("PUT", "/profiles/p1", 500, "{\"error\":\"boom\"}")
+  let _ = rt.run_ready()
+  let mid = base_codec::json_stringify(b6e1a_cc_shown_profile(core, station))
+  b6e1a_cc_must(mid.contains("\"disabledModels\":[]") && mid.contains("\"named\":[]") && mid.contains("\"modelsSaving\":[\"m3\"]"), "failed write dropped while pending stays: " + mid)
+
+  st.answer("PUT", "/profiles/p1", 200, "{\"station\":{\"name\":\"Home\",\"profileDisabledModels\":true},\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"models\":[\"m1\",\"m2\"],\"named\":[],\"disabledModels\":[],\"check\":{\"state\":\"ok\",\"detail\":\"\",\"checkedAt\":1,\"models\":[\"m1\",\"m2\"]}}],\"connects\":[],\"runtimes\":[]}")
+  let _ = rt.run_ready()
+  let end_p = base_codec::json_stringify(b6e1a_cc_shown_profile(core, station))
+  b6e1a_cc_must(end_p.contains("\"named\":[]") && !end_p.contains("modelsSaving"), "second write settled cleanly: " + end_p)
+}
+
+// ── 2. `slack-thread-conv.test.ts` (8 cases) ──
+
+fn b6e1a_merged_row_json(anchor : String, other : String, thread_part : String, extra : String) -> String {
+  "{\"id\":\"" + anchor + "\",\"session\":\"" + anchor + "\",\"thread\":" + thread_part + ",\"title\":\"Slack 多 agent 讨论\",\"unread\":false,\"mine\":true,\"lastActiveAt\":1000,\"lastActive\":1000,\"connect\":\"ember\",\"origin\":{\"teamName\":\"Acme\",\"channel\":\"C0OPS\",\"channelName\":\"ops\",\"threadTs\":\"1.5\",\"surface\":\"slack:T1\"},\"agents\":[{\"key\":\"" + anchor + "\",\"runtime\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"process\":\"warm\",\"pending\":0},{\"key\":\"" + other + "\",\"runtime\":\"codex\",\"model\":\"gpt-6-astra\",\"effort\":\"high\",\"process\":\"warm\",\"pending\":0}],\"mineOf\":[{\"id\":\"a@example.com\",\"email\":\"a@example.com\"}],\"said\":null" + extra + "}"
+}
+
+test "b6e1a slack-thread-conv 1/8: non-anchor link resolves to anchor row from warm cache (unchatted and chatted)" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-1") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = ChStation::new()
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}")
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+
+  store::sessions_put(core.db, station, [
+    b6e1a_cc_parse("{\"key\":\"k1\",\"connect\":\"ember\",\"runtime\":\"claude\"}"),
+    b6e1a_cc_parse("{\"key\":\"k2\",\"connect\":\"gemini\",\"conv\":\"k1\",\"runtime\":\"codex\"}"),
+  ])
+  sim.chat_order.push(station + ":0:k1")
+  sim.chats.set(station + ":0:k1", SimChatRow::{
+    station,
+    archived: 0,
+    id: "k1",
+    ord: 1000.0,
+    thread: None,
+    session: Some("k1"),
+    pinned_at: None,
+    last_active: 1000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: b6e1a_merged_row_json("k1", "k2", "null", ""),
+  })
+  sim.lists.set(station, true)
+
+  let chat_sub = b6e1a_cc_wire(core, "{\"id\":1,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"session\":\"k2\"}}")
+  b6e1a_cc_must(chat_sub.contains("Slack 多 agent 讨论") && chat_sub.contains("\"k1\"") && chat_sub.contains("\"k2\""), "non-anchor k2 opens merged page of k1: " + chat_sub)
+
+  let row_sub = b6e1a_cc_wire(core, "{\"id\":2,\"subscribe\":{\"topic\":\"chatRow\",\"station\":\"" + station + "\",\"session\":\"k2\"}}")
+  b6e1a_cc_must(row_sub.contains("\"id\":\"k1\""), "chatRow(k2) resolves to anchor row k1: " + row_sub)
+
+  // Once conversation has a thread (42), `bound_thread(station, "k2")` resolves to 42!
+  sim.chats.set(station + ":0:k1", SimChatRow::{
+    station,
+    archived: 0,
+    id: "k1",
+    ord: 1000.0,
+    thread: Some(42),
+    session: Some("k1"),
+    pinned_at: None,
+    last_active: 1000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: b6e1a_merged_row_json("k1", "k2", "42", ""),
+  })
+  b6e1a_cc_must(views::bound_thread_for_session(core.db, station, "k2") == Some(42), "bound_thread(k2) == Some(42)")
+}
+
+test "b6e1a slack-thread-conv 2/8: cold link to a non-anchor session not in local lists resolves via detail conv to anchor page" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-2") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = ChStation::new()
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  sim.lists.set(station, true)
+
+  let s0 = b6e1a_cc_wire(core, "{\"id\":1,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"session\":\"k2\"}}")
+  let mut cur_chat = base_codec::json_get(b6e1a_cc_parse(s0), "value").unwrap_or(base_codec::Json::Null)
+  let _ = rt.run_ready()
+  // Cold fetch of `/sessions/k2?turns=0&jobs=now` returns `conv: "k1"` -> triggers cold fetch of `/sessions/k1?turns=0&jobs=now` which carries thread 77 with sessions k1 & k2!
+  b6e1a_cc_must(st.count("GET", "/sessions/k2?turns=0&jobs=now") >= 1, "cold link asks GET /sessions/k2")
+  st.answer("GET", "/sessions/k2?turns=0&jobs=now", 200, "{\"session\":{\"key\":\"k2\",\"connect\":\"gemini\",\"conv\":\"k1\",\"title\":\"锚点会话\",\"runtime\":\"codex\"},\"threads\":[],\"turns\":[],\"jobs\":[]}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("GET", "/sessions/k1?turns=0&jobs=now") >= 1, "conv:k1 triggers cold fetch GET /sessions/k1")
+  sim.put_entry_row(station, 77, 1, "{\"thread\":77,\"n\":1,\"kind\":\"message\",\"ts\":\"77.1\",\"authorKind\":\"person\",\"author\":\"a@example.com\",\"authorName\":\"A\",\"text\":\"你好\",\"at\":100}")
+  st.answer(
+    "GET",
+    "/sessions/k1?turns=0&jobs=now",
+    200,
+    "{\"session\":{\"key\":\"k1\",\"connect\":\"ember\",\"title\":\"锚点会话\",\"runtime\":\"claude\"},\"threads\":[{\"id\":77,\"surface\":\"chat\",\"channel\":\"CHAT\",\"threadTs\":\"77.0\",\"title\":\"锚点会话\",\"createdAt\":100,\"sessions\":[{\"thread\":77,\"session\":\"k1\",\"connect\":\"ember\",\"joinedAt\":100},{\"thread\":77,\"session\":\"k2\",\"connect\":\"gemini\",\"joinedAt\":101}],\"last\":1,\"read\":0,\"unread\":1,\"people\":[]}],\"turns\":[],\"jobs\":[]}",
+  )
+  let _ = rt.run_ready()
+
+  for ev in core.pending_wire_events {
+    if ev.json.contains("\"id\":1,") {
+      let ej = b6e1a_cc_parse(ev.json)
+      match base_codec::json_get(ej, "value") {
+        Some(v) => cur_chat = v
+        None => match base_codec::json_get(ej, "delta") {
+          Some(base_codec::Json::Arr(ops)) => cur_chat = protocol::apply_keyed(cur_chat, ops)
+          _ => ()
+        }
+      }
+    }
+  }
+  let resolved = base_codec::json_stringify(cur_chat)
+  b6e1a_cc_must(resolved.contains("\"id\":77") && resolved.contains("\"k1\"") && resolved.contains("\"k2\""), "cold k2 resolved to thread 77 with [k1, k2]: " + resolved)
+}
+
+test "b6e1a slack-thread-conv 3/8: cold link to an archived non-anchor session resolves to archived anchor conversation" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-3") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = ChStation::new()
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  sim.lists.set(station, true)
+
+  sim.chat_order.push(station + ":1:k1")
+  sim.chats.set(station + ":1:k1", SimChatRow::{
+    station,
+    archived: 1,
+    id: "k1",
+    ord: 5000.0,
+    thread: None,
+    session: Some("k1"),
+    pinned_at: None,
+    last_active: 5000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: b6e1a_merged_row_json("k1", "k2", "null", ",\"archived\":{\"at\":5000,\"by\":\"a@example.com\",\"alone\":false}"),
+  })
+
+  let sub = b6e1a_cc_wire(core, "{\"id\":1,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"session\":\"k2\"}}")
+  b6e1a_cc_must(
+    sub.contains("\"archived\":true") && sub.contains("Slack 多 agent 讨论") && sub.contains("\"k1\"") && sub.contains("\"k2\""),
+    "archived non-anchor k2 resolves to archived anchor row k1: " + sub,
+  )
+}
+
+test "b6e1a slack-thread-conv 4/8: unchatted multi-agent page subscribes all agents and merges their elsewhere chronologically" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-4") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = ChStation::new()
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}")
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  let _ = core.db.run(sql_station_overview_upsert(), params=[
+    base_codec::json_str(station),
+    base_codec::json_str("{\"connects\":[{\"id\":\"ember\",\"kind\":\"slack\",\"name\":\"Claude-Ember\",\"connection\":{\"state\":\"connected\",\"botUserId\":\"UB1\",\"workspace\":{\"url\":\"https://acme.slack.com/\",\"teamId\":\"T1\"}}},{\"id\":\"gemini\",\"kind\":\"slack\",\"name\":\"Gemini-Monoid\",\"connection\":{\"state\":\"connected\",\"botUserId\":\"UB2\",\"workspace\":{\"url\":\"https://acme.slack.com/\",\"teamId\":\"T1\"}}}],\"profiles\":[]}"),
+  ])
+  store::sessions_put(core.db, station, [
+    b6e1a_cc_parse("{\"key\":\"k1\",\"connect\":\"ember\",\"runtime\":\"claude\",\"participants\":[{\"id\":\"slack:ember:U9\",\"name\":\"Mia\",\"email\":null,\"via\":\"slack\"}]}"),
+    b6e1a_cc_parse("{\"key\":\"k2\",\"connect\":\"gemini\",\"conv\":\"k1\",\"runtime\":\"codex\",\"participants\":[{\"id\":\"slack:ember:U9\",\"name\":\"Mia\",\"email\":null,\"via\":\"slack\"}]}"),
+  ])
+  sim.chat_order.push(station + ":0:k1")
+  sim.chats.set(station + ":0:k1", SimChatRow::{
+    station,
+    archived: 0,
+    id: "k1",
+    ord: 1000.0,
+    thread: None,
+    session: Some("k1"),
+    pinned_at: None,
+    last_active: 1000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: b6e1a_merged_row_json("k1", "k2", "null", ""),
+  })
+  sim.lists.set(station, true)
+  sim.has_slack_said_table = true
+  ch_overview(
+    core,
+    "st1",
+    "{\"connects\":[{\"id\":\"ember\",\"kind\":\"slack\",\"name\":\"Claude-Ember\",\"connection\":{\"state\":\"connected\",\"botUserId\":\"UB1\",\"workspace\":{\"url\":\"https://acme.slack.com/\",\"teamId\":\"T1\"}}},{\"id\":\"gemini\",\"kind\":\"slack\",\"name\":\"Gemini-Monoid\",\"connection\":{\"state\":\"connected\",\"botUserId\":\"UB2\",\"workspace\":{\"url\":\"https://acme.slack.com/\",\"teamId\":\"T1\"}}}],\"profiles\":[]}",
+  )
+
+  let _ = store::transcript_put(core.db, station, "k1", [
+    (0, b6e1a_cc_parse("{\"at\":\"1970-01-01T00:00:01Z\",\"kind\":\"user\",\"text\":\"<message via=\\\"slack\\\" thread=\\\"C0OPS/1.5\\\" from=\\\"Mia (U9)\\\" ts=\\\"1.5\\\">帮我看下</message>\"}")),
+    (1, b6e1a_cc_parse("{\"at\":\"1970-01-01T00:00:03Z\",\"kind\":\"tool_call\",\"tool\":\"mcp__stillfail__chat_post\",\"text\":\"{\\\"to\\\":\\\"C0OPS/1.5\\\",\\\"text\\\":\\\"Claude 回复\\\"}\",\"callId\":\"c1\"}")),
+    (2, b6e1a_cc_parse("{\"at\":\"1970-01-01T00:00:03Z\",\"kind\":\"tool_result\",\"text\":\"posted\",\"ok\":true,\"callId\":\"c1\"}")),
+  ], None, slack=core.transcript_slack(station, "k1", [false]))
+  let _ = store::transcript_put(core.db, station, "k2", [
+    (0, b6e1a_cc_parse("{\"at\":\"1970-01-01T00:00:01Z\",\"kind\":\"user\",\"text\":\"<message via=\\\"slack\\\" thread=\\\"C0OPS/1.5\\\" from=\\\"Mia (U9)\\\" ts=\\\"1.5\\\">帮我看下</message>\"}")),
+    (1, b6e1a_cc_parse("{\"at\":\"1970-01-01T00:00:02Z\",\"kind\":\"tool_call\",\"tool\":\"mcp__stillfail__chat_post\",\"text\":\"{\\\"to\\\":\\\"C0OPS/1.5\\\",\\\"text\\\":\\\"Gemini 回复\\\"}\",\"callId\":\"c2\"}")),
+    (2, b6e1a_cc_parse("{\"at\":\"1970-01-01T00:00:02Z\",\"kind\":\"tool_result\",\"text\":\"posted\",\"ok\":true,\"callId\":\"c2\"}")),
+  ], None, slack=core.transcript_slack(station, "k2", [false]))
+
+  let sub = b6e1a_cc_wire(core, "{\"id\":1,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"session\":\"k1\"}}")
+  let v_sub = match base_codec::json_get(b6e1a_cc_parse(sub), "value") { Some(v) => v; None => panic("missing value: " + sub) }
+  let ew = present::cj_arr(v_sub, "elsewhere")
+  let texts : Array[String] = []
+  for item in ew {
+    match base_codec::json_get(item, "text") { Some(base_codec::Json::Str(s)) => texts.push(s); _ => () }
+  }
+  b6e1a_cc_must(texts == ["帮我看下", "Gemini 回复", "Claude 回复"], "deduped inbound + chronological multi-agent replies: " + texts.join(" | "))
+}
+
+test "b6e1a slack-thread-conv 5/8: optimistic archive, restore, pin, and rename via non-anchor key apply to the anchor row" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-5") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = ChStation::new()
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}")
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  store::sessions_put(core.db, station, [
+    b6e1a_cc_parse("{\"key\":\"k1\",\"connect\":\"ember\"}"),
+    b6e1a_cc_parse("{\"key\":\"k2\",\"connect\":\"gemini\",\"conv\":\"k1\"}"),
+  ])
+  sim.chat_order.push(station + ":0:k1")
+  sim.chats.set(station + ":0:k1", SimChatRow::{
+    station,
+    archived: 0,
+    id: "k1",
+    ord: 1000.0,
+    thread: None,
+    session: Some("k1"),
+    pinned_at: None,
+    last_active: 1000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: b6e1a_merged_row_json("k1", "k2", "null", ""),
+  })
+  sim.lists.set(station, true)
+
+  // Optimistic pin via non-anchor k2
+  let _ = b6e1a_cc_wire(core, "{\"id\":10,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"pinned\":true}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(present::cj_true(b6e1a_cc_chats_row(core, CH_WS, "k1").unwrap_or(base_codec::Json::Null), "pinned"), "pin via k2 pins anchor k1")
+
+  // Optimistic rename via non-anchor k2
+  let _ = b6e1a_cc_wire(core, "{\"id\":11,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"title\":\"新标题\"}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_row_title(core, CH_WS, "k1") == "新标题", "rename via k2 renames anchor k1")
+
+  // Optimistic archive via non-anchor k2 hides anchor k1 immediately
+  let _ = b6e1a_cc_wire(core, "{\"id\":12,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"archived\":true}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_none(), "archive via k2 hides anchor k1")
+
+  // Optimistic restore via non-anchor k2 brings anchor k1 back immediately
+  let _ = b6e1a_cc_wire(core, "{\"id\":13,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"archived\":false}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some(), "restore via k2 restores anchor k1")
+}
+
+test "b6e1a slack-thread-conv 6/8: optimistic archive of session B's own unchatted row does not hide another chat X where B is a member" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-6") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = ChStation::new()
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}")
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+
+  sim.chat_order.push(station + ":0:kA")
+  sim.chats.set(station + ":0:kA", SimChatRow::{
+    station,
+    archived: 0,
+    id: "kA",
+    ord: 2000.0,
+    thread: Some(88),
+    session: Some("kA"),
+    pinned_at: None,
+    last_active: 2000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: b6e1a_merged_row_json("kA", "kB", "88", ""),
+  })
+  sim.chat_order.push(station + ":0:kB")
+  sim.chats.set(station + ":0:kB", SimChatRow::{
+    station,
+    archived: 0,
+    id: "kB",
+    ord: 1000.0,
+    thread: None,
+    session: Some("kB"),
+    pinned_at: None,
+    last_active: 1000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: "{\"id\":\"kB\",\"session\":\"kB\",\"thread\":null,\"title\":\"B 自己的无 chat 行\",\"lastActive\":1000,\"agents\":[{\"key\":\"kB\",\"runtime\":\"codex\"}]}",
+  })
+  sim.lists.set(station, true)
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":20,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + station + "\",\"session\":\"kB\",\"archived\":true}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_chats_row(core, CH_WS, "kB").is_none(), "kB own unchatted row hidden")
+  b6e1a_cc_must(b6e1a_cc_chats_row(core, CH_WS, "kA").is_some(), "chat X (kA) where kB is a member MUST remain visible!")
+}
+
+test "b6e1a slack-thread-conv 7/8: pin incremental event uses anchor key and @ menu matches rows by agents[].key" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-7") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = SimStation::new(rt)
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  sim.lists.set(station, true)
+  core.events.viewer_email = "a@example.com"
+  core.events.shared_viewer = Some(SharedViewer::{ me: "a@example.com", selves: ["a@example.com"], hidden_known: true, muted_known: true })
+  core.events.marks_pending = false
+
+  let other_shared = "{\"id\":\"other\",\"session\":\"other\",\"thread\":null,\"title\":\"另一个\",\"unread\":false,\"mine\":true,\"lastActiveAt\":5000,\"lastActive\":5000,\"agents\":[{\"key\":\"other\",\"runtime\":\"claude\"}],\"mineOf\":[{\"id\":\"a@example.com\",\"email\":\"a@example.com\"}],\"said\":null}"
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-0a"), name: "chat-shared", data: other_shared },
+    wire::Event::{ id: Some("p-0b"), name: "chat-shared", data: b6e1a_merged_row_json("k1", "k2", "null", "") },
+  ])
+
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("p-1"), name: "pin", data: "{\"session\":\"k1\",\"at\":9999}" }])
+  b6e1a_cc_must(present::cj_true(b6e1a_cc_chats_row(core, CH_WS, "k1").unwrap_or(base_codec::Json::Null), "pinned"), "SSE pin event pins merged row k1")
+
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("p-2"), name: "pin", data: "{\"session\":\"k1\",\"at\":null}" }])
+  b6e1a_cc_must(!present::cj_true(b6e1a_cc_chats_row(core, CH_WS, "k1").unwrap_or(base_codec::Json::Null), "pinned"), "SSE unpin event clears pin on merged row k1")
+
+  // `@` menu (`refs.search` / `views::project_chat_search`): opened by non-anchor `k2` ranks `k1` first, and `exclude: "k2"` excludes `k1` via `agents[].key`!
+  let briefs = core.confirmed_station_briefs(CH_WS)
+  let ranked_j = match views::project_chat_search(core.db, CH_WS, briefs, "", limit=10, station=Some(station), opened=[(station, "k2")]) {
+    sql::SqlResult::Ok(j) => j
+    sql::SqlResult::Err(_) => base_codec::Json::Null
+  }
+  let ranked_items = present::cj_arr(ranked_j, "items")
+  b6e1a_cc_must(ranked_items.length() >= 1 && cj_string(ranked_items[0], "id") == Some("k1"), "recently opened by non-anchor k2 ranks anchor row k1 first: " + base_codec::json_stringify(ranked_j))
+
+  let excl_j = match views::project_chat_search(core.db, CH_WS, briefs, "", limit=10, station=Some(station), exclude="k2") {
+    sql::SqlResult::Ok(j) => j
+    sql::SqlResult::Err(_) => base_codec::Json::Null
+  }
+  let excl_txt = base_codec::json_stringify(excl_j)
+  b6e1a_cc_must(excl_txt.contains("\"id\":\"other\"") && !excl_txt.contains("\"id\":\"k1\""), "exclude=k2 excludes anchor row k1: " + excl_txt)
+  core.stop()
+}
+
+test "b6e1a slack-thread-conv 8/8: rows-changed: second agent birth patches anchor row and removes its old standalone row" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-8") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = SimStation::new(rt)
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  sim.lists.set(station, true)
+  core.events.viewer_email = "a@example.com"
+  core.events.shared_viewer = Some(SharedViewer::{ me: "a@example.com", selves: ["a@example.com"], hidden_known: true, muted_known: true })
+  core.events.marks_pending = false
+
+  let row1_shared = "{\"id\":\"k1\",\"session\":\"k1\",\"thread\":null,\"title\":\"Row 1\",\"unread\":false,\"mine\":true,\"lastActiveAt\":1000,\"lastActive\":1000,\"agents\":[{\"key\":\"k1\",\"runtime\":\"claude\"}],\"mineOf\":[{\"id\":\"a@example.com\",\"email\":\"a@example.com\"}],\"said\":null}"
+  let row2_shared = "{\"id\":\"k2\",\"session\":\"k2\",\"thread\":null,\"title\":\"Row 2\",\"unread\":false,\"mine\":true,\"lastActiveAt\":900,\"lastActive\":900,\"agents\":[{\"key\":\"k2\",\"runtime\":\"codex\"}],\"mineOf\":[{\"id\":\"a@example.com\",\"email\":\"a@example.com\"}],\"said\":null}"
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("m-0a"), name: "chat-shared", data: row1_shared },
+    wire::Event::{ id: Some("m-0b"), name: "chat-shared", data: row2_shared },
+  ])
+  b6e1a_cc_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some() && b6e1a_cc_chats_row(core, CH_WS, "k2").is_some(), "initial k1 and k2 present")
+
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("m-1"), name: "chat-shared", data: b6e1a_merged_row_json("k1", "k2", "null", "") },
+    wire::Event::{ id: Some("m-2"), name: "chat-shared-removed", data: "{\"id\":\"k2\"}" },
+  ])
+
+  let r_k1 = b6e1a_cc_chats_row(core, CH_WS, "k1")
+  let r_k2 = b6e1a_cc_chats_row(core, CH_WS, "k2")
+  let stored_k1 = match store::get_chat_by_session(core.db, station, "k1") {
+    sql::SqlResult::Ok(Some(rec)) => rec.json
+    _ => ""
+  }
+  b6e1a_cc_must(r_k1.is_some() && stored_k1.contains("\"k1\"") && stored_k1.contains("\"k2\""), "anchor k1 patched with both agents")
+  b6e1a_cc_must(r_k2.is_none(), "standalone row k2 removed")
+  core.stop()
+}

@@ -1,0 +1,783 @@
+// Deep parity tests for Replica export/bounded/low-disk/manifest:
+// - station/test/replica-export-bounded.test.ts:67 (main-thread write statement count & non-zero vm_steps with vs without Copies subscription)
+// - station/test/replica-export.test.ts:54,238 (full-table row-by-row equality incl. archived chat; unfolded+retry batches vs whole-fold equivalence)
+// - station/test/replica-low-disk.test.ts:226 (live sender Copies::level direct DISK_LOW_REFUSAL failover without prior replica.hello)
+// - station/test/replica-manifest.test.ts:510,677 (bring-phase leaf tamper fail-closed & missing==1; S3 level_s3 transcriptManifest sync)
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn refp_table_dump(db : sql_db::Db, table : String) -> Array[String] {
+  let info = match db.all("PRAGMA table_info(\"" + table + "\")", []) {
+    Ok(r) => r
+    Err(e) => panic("pragma table_info " + table + ": " + e.message)
+  }
+  let ncols = info.length()
+  if ncols == 0 { return [] }
+  let ord = StringBuilder::new()
+  for i in 1..<ncols + 1 {
+    if i > 1 { ord.write_string(", ") }
+    ord.write_string(i.to_string())
+  }
+  let rows = match db.all("SELECT * FROM \"" + table + "\" ORDER BY " + ord.to_string(), []) {
+    Ok(r) => r
+    Err(e) => panic("dump " + table + ": " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    let cols : Array[String] = []
+    for c in info {
+      let cname = match sql_db::row_val(c, "name") { Str(s) => s; _ => "" }
+      let v = sql_db::row_val(r, cname)
+      cols.push(cname + "=" + base_codec::json_stringify(v))
+    }
+    out.push(cols.join("|"))
+  }
+  out
+}
+
+fn refp_all_tables(db : sql_db::Db) -> Array[String] {
+  let rows = match db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_stat%' ORDER BY name", []) {
+    Ok(r) => r
+    Err(e) => panic("sqlite_master: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    match sql_db::row_val(r, "name") { Str(s) => out.push(s); _ => () }
+  }
+  out
+}
+
+fn refp_compare_dbs(a : sql_db::Db, dir_a : String, b : sql_db::Db, dir_b : String, label : String) -> Unit {
+  let ta = refp_all_tables(a)
+  let tb = refp_all_tables(b)
+  debug_assert(ta.length() == tb.length(), label + ": table count mismatch")
+  for i in 0..<ta.length() {
+    debug_assert(ta[i] == tb[i], label + ": table name mismatch " + ta[i] + " vs " + tb[i])
+    let ra = refp_table_dump(a, ta[i])
+    let rb = refp_table_dump(b, tb[i])
+    debug_assert(ra.length() == rb.length(), label + " table " + ta[i] + " row count: " + ra.length().to_string() + " vs " + rb.length().to_string())
+    for j in 0..<ra.length() {
+      let sa = ra[j].replace(dir_a, "<DATA>")
+      let sb = rb[j].replace(dir_b, "<DATA>")
+      debug_assert(sa == sb, label + " table " + ta[i] + " row " + j.to_string() + " diff:\n  A=" + sa + "\n  B=" + sb)
+    }
+  }
+}
+
+fn refp_dump_filtered(db : sql_db::Db, table : String, where_clause : String) -> Array[String] {
+  let info = match db.all("PRAGMA table_info(\"" + table + "\")", []) {
+    Ok(r) => r
+    Err(e) => panic("pragma table_info " + table + ": " + e.message)
+  }
+  let ncols = info.length()
+  if ncols == 0 { return [] }
+  let ord = StringBuilder::new()
+  for i in 1..<ncols + 1 {
+    if i > 1 { ord.write_string(", ") }
+    ord.write_string(i.to_string())
+  }
+  let sql = "SELECT * FROM \"" + table + "\"" + (if where_clause == "" { "" } else { " WHERE " + where_clause }) + " ORDER BY " + ord.to_string()
+  let rows = match db.all(sql, []) {
+    Ok(r) => r
+    Err(e) => panic("dump " + table + ": " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    let cols : Array[String] = []
+    for c in info {
+      let cname = match sql_db::row_val(c, "name") { Str(s) => s; _ => "" }
+      let v = sql_db::row_val(r, cname)
+      cols.push(cname + "=" + base_codec::json_stringify(v))
+    }
+    out.push(cols.join("|"))
+  }
+  out
+}
+
+fn refp_compare_home_projection(src : sql_db::Db, src_dir : String, dst : sql_db::Db, dst_dir : String, label : String) -> Unit {
+  let home_threads = "SELECT ts.thread FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE s.ws IS NULL"
+  let home_sessions = "SELECT key FROM sessions WHERE ws IS NULL"
+  // Full 19-table RESTORE_ORDER projection (matching station/test/reference/replica-format.ts:46).
+  let checks : Array[(String, String)] = [
+    ("threads", "id IN (" + home_threads + ")"),
+    ("sessions", "ws IS NULL"),
+    ("thread_sessions", "session IN (" + home_sessions + ")"),
+    ("entries", "thread IN (" + home_threads + ")"),
+    ("letters", "thread IN (" + home_threads + ")"),
+    ("turns", "session_key IN (" + home_sessions + ")"),
+    ("runtime_sessions", "session_key IN (" + home_sessions + ")"),
+    ("closed_cards", "thread IN (" + home_threads + ")"),
+    ("entry_proposals", "thread IN (" + home_threads + ")"),
+    ("proposal_outcomes", "thread IN (" + home_threads + ")"),
+    ("deferred_files", "thread IN (" + home_threads + ")"),
+    ("reads", "thread IN (" + home_threads + ")"),
+    ("hidden_chats", "thread IN (" + home_threads + ")"),
+    ("muted_chats", "thread IN (" + home_threads + ")"),
+    ("kept_chats", "thread IN (" + home_threads + ")"),
+    ("dismissed", "thread IN (" + home_threads + ")"),
+    ("pins", "session IN (" + home_sessions + ")"),
+    ("opened_chats", "child IN (" + home_sessions + ")"),
+    ("shown_chats", "thread IN (" + home_threads + ")"),
+  ]
+  debug_assert(checks.length() == 19, "must cover all 19 RESTORE_ORDER tables")
+  for pair in checks {
+    let (tbl, filt) = pair
+    let ra = refp_dump_filtered(src, tbl, filt)
+    let rb = refp_dump_filtered(dst, tbl, "")
+    debug_assert(ra.length() == rb.length(), label + " table " + tbl + " row count: src=" + ra.length().to_string() + " vs dst=" + rb.length().to_string())
+    for j in 0..<ra.length() {
+      let sa = ra[j].replace(src_dir, "<DATA>")
+      let sb = rb[j].replace(dst_dir, "<DATA>")
+      debug_assert(sa == sb, label + " table " + tbl + " row " + j.to_string() + " diff:\n  SRC=" + sa + "\n  DST=" + sb)
+    }
+  }
+}
+
+fn refp_write_workload(db : sql_db::Db, data : String, tag : String, notify : Option[CopiesHandle]) -> Unit {
+  let key = "chat:" + tag
+  let tid = rw3_insert_chat(db, data, key, None, 10)
+  debug_assert(db.run("INSERT OR REPLACE INTO reads(viewer,thread,n,at) VALUES('p@x',?1,3,1)", [base_codec::json_int64(tid)]).is_ok(), "setRead")
+  debug_assert(db.run("INSERT OR REPLACE INTO pins(viewer,session,at) VALUES('p@x',?1,1)", [base_codec::json_str(key)]).is_ok(), "setPin")
+  debug_assert(db.run("UPDATE threads SET title='Named' WHERE id=?1", [base_codec::json_int64(tid)]).is_ok(), "setThreadTitle")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at,profile,person,thread) VALUES(?1,?2,'message',1,'cc','p@x',?3)", [base_codec::json_str("turn-" + tag), base_codec::json_str(key), base_codec::json_int64(tid)]).is_ok(), "startTurn")
+  debug_assert(db.run("UPDATE turns SET outcome='completed',declared='all_done',ended_at=2 WHERE id=?1", [base_codec::json_str("turn-" + tag)]).is_ok(), "endTurn")
+  match notify {
+    Some(h) => {
+      let batch = base_codec::json_arr([
+        base_codec::json_obj([("type", base_codec::json_str("session")), ("key", base_codec::json_str(key))]),
+        base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", base_codec::json_int64(tid))]),
+        base_codec::json_obj([("type", base_codec::json_str("read")), ("viewer", base_codec::json_str("p@x")), ("thread", base_codec::json_int64(tid))]),
+        base_codec::json_obj([("type", base_codec::json_str("pins")), ("viewer", base_codec::json_str("p@x")), ("session", base_codec::json_str(key))]),
+      ])
+      h.told(base_codec::json_stringify(batch))
+    }
+    None => ()
+  }
+}
+
+test "replica-export-bounded: main-thread write statement count and non-zero vm_steps identical with vs without Copies subscription" {
+  let (parent, base) = rw3_tmp("exp-bound-wr")
+  let d_without = base + "/without"
+  let d_with = base + "/with"
+  debug_assert(station_sys::mkdir_p(d_without) && station_sys::mkdir_p(d_with), "mkdirs")
+
+  let db1 = rw3_open_db(d_without + "/stillfail.db")
+  let mut calls_without = 0
+  let mut steps_without = 0
+  db1.set_query_observer(Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+    calls_without += 1
+    steps_without += steps
+  }))
+  refp_write_workload(db1, d_without, "one", None)
+  db1.set_query_observer(None)
+
+  // Negative control: an extra DB read during the write path must increase both calls and vm_steps.
+  let mut extra_calls = 0
+  let mut extra_steps = 0
+  db1.set_query_observer(Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+    extra_calls += 1
+    extra_steps += steps
+  }))
+  let _ = db1.all("SELECT key FROM sessions", [])
+  db1.set_query_observer(None)
+  debug_assert(extra_calls == 1 && extra_steps > 0, "negative control extra query produces non-zero vm_steps")
+  db1.close()
+
+  let db2 = rw3_open_db(d_with + "/stillfail.db")
+  let handle = rw3_make_handle(d_with)
+  let mut calls_with = 0
+  let mut steps_with = 0
+  db2.set_query_observer(Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+    calls_with += 1
+    steps_with += steps
+  }))
+  refp_write_workload(db2, d_with, "one", Some(handle))
+  db2.set_query_observer(None)
+  db2.close()
+
+  // Feed queued handle.said array payload into production Copies::told and verify consumer intake.
+  let inbox = host_mesh::PlaneInbox::new()
+  let c = Copies::{
+    data: d_with, real: d_with, plane: inbox, handle: handle, stop: handle.stop, exports: Channel::new(1),
+    here: RW3_ORIGIN, home: RW3_HOME, known_rosters: true, of: Map::new(), workspaces: [RW3_HOME],
+    placed: "", said: "", places_due: false, places_at: -1L, places_tries: 0, disk_at: -1L,
+    backup: station_replica::read_backup_config(base_codec::json_null()),
+    told_sessions: [], told_threads: [], removed_sessions: [], removed_threads: [], marks: [],
+    want_transcripts: false, gather_at: -1L, transcripts_at: -1L, retry_at: -1L, export_tries: 0,
+    heads: Map::new(), keeping: Map::new(), levelling: 0, relevel: Map::new(),
+    accepts: Map::new(), old: Map::new(), online: Map::new(), hellos: Map::new(), next: 0L, hand_at: -1L, hand_tries: 0, hand_backoff: Map::new(), peer_zstd: Map::new(), clock_ms: None,
+  }
+  let s_lock = handle.said.lock()
+  let msgs : Array[String] = []
+  for m in s_lock { msgs.push(m) }
+  s_lock.clear()
+  handle.said.unlock()
+  debug_assert(msgs.length() == 1 && msgs[0].starts_with("t"), "handle.said queued 1 tagged JSON array notification")
+  c.told(msgs[0].slice(1, msgs[0].length()), 1000L)
+  debug_assert(c.told_sessions.length() == 1 && c.told_sessions[0] == "chat:one", "Copies::told ingested session change")
+  debug_assert(c.told_threads.length() == 1, "Copies::told ingested thread change")
+  debug_assert(c.marks.length() == 2, "Copies::told ingested read + pin marks")
+  debug_assert(c.gather_at == 1000L + GATHER_MS, "Copies::told armed gather_at")
+
+  debug_assert(calls_without > 0 && steps_without > 0, "observer measured real non-zero calls & vm_steps")
+  debug_assert(calls_with == calls_without, "identical statement count with vs without Copies: " + calls_with.to_string() + " vs " + calls_without.to_string())
+  debug_assert(steps_with == steps_without, "identical vm_steps with vs without Copies: " + steps_with.to_string() + " vs " + steps_without.to_string())
+  let _ = remove_tree_under_root(parent, base)
+}
+
+test "replica-export: full-table equality incl. archived chat and unfolded-vs-folded restore equivalence" {
+  let (parent, data) = rw3_tmp("exp-full-eq")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  // Seed: chat:a (active + attachment + letter), chat:b (archived + hidden_chats), chat:gone (deleted later), chat:o (OTHER workspace).
+  let tid_a = rw3_insert_chat(db, data, "chat:a", None, 2)
+  let tid_b = rw3_insert_chat(db, data, "chat:b", None, 1)
+  debug_assert(db.run("UPDATE sessions SET archived_at=1 WHERE key='chat:b'", []).is_ok(), "archive chat:b")
+  debug_assert(db.run("INSERT OR REPLACE INTO hidden_chats(viewer,thread) VALUES('p@x',?1)", [base_codec::json_int64(tid_b)]).is_ok(), "hide chat:b")
+  debug_assert(
+    db.run(
+      "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(?1,1,'a.letter','agent','chat:a','dear b',2,'{\"way\":\"out\",\"title\":\"Chat b\",\"link\":null}')",
+      [base_codec::json_int64(tid_a)],
+    ).is_ok(),
+    "insert letter on chat:a",
+  )
+  let tid_gone = rw3_insert_chat(db, data, "chat:gone", None, 1)
+  let _tid_o = rw3_insert_chat(db, data, "chat:o", Some(RW3_OTHER), 1)
+
+  let uploads = data + "/sessions/chat/chat:a/workspace/uploads"
+  debug_assert(station_sys::mkdir_p(uploads), "mkdir uploads")
+  let pic = uploads + "/pic.png"
+  debug_assert(station_sys::write_file_atomic(pic, "a picture".to_bytes()), "write pic")
+  let att_json = "[{\"name\":\"pic.png\",\"path\":\"" + pic + "\"}]"
+  debug_assert(
+    db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,99,'a.pic','message','person','p@x','see',?2,2)", [base_codec::json_int64(tid_a), base_codec::json_str(att_json)]).is_ok(),
+    "insert pic entry",
+  )
+
+  let shell = builders_core::ShellClient::new(None)
+  let places = rw3_places([(RW3_HOME, "laptop"), (RW3_OTHER, "laptop there")])
+
+  // Export unfolded (fold=false) across 6 rounds of mutations (turns, messages, reads, pins, edits, unarchive, delete).
+  let replica_dir = data + "/replica"
+  let exp = match builders_replica::Exporter::new(shell, "/", db_path, replica_dir, data, RW3_ORIGIN, fn() -> Double { 1000.0 }, fold=false) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new unfolded: " + e)
+  }
+  exp.set_places(places)
+  let mut last_unfolded = rw3_drain(exp, rw3_nothing_told())
+
+  for i in 0..<6 {
+    let turn_id = "turn-" + i.to_string()
+    debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at,profile,person,thread) VALUES(?1,'chat:a','message',?2,'cc','p@x',?3)", [base_codec::json_str(turn_id), base_codec::json_int64((10 + i).to_int64()), base_codec::json_int64(tid_a)]).is_ok(), "start turn")
+    debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(?1,?2,?3,'message','person','p@x',?4,?5)", [base_codec::json_int64(tid_a), base_codec::json_int64((100 + i).to_int64()), base_codec::json_str("more." + i.to_string()), base_codec::json_str("more " + i.to_string()), base_codec::json_int64((10 + i).to_int64())]).is_ok(), "msg")
+    let t1 = rw3_jobj([
+      ("sessions", js_json::JValue::Arr([js_json::JValue::Str(js_json::utf16_units("chat:a"))])),
+      ("threads", js_json::JValue::Arr([js_json::JValue::Num(tid_a.to_double())])),
+      ("removedSessions", js_json::JValue::Arr([])),
+      ("removedThreads", js_json::JValue::Arr([])),
+      ("marks", js_json::JValue::Arr([])),
+    ])
+    let _ = rw3_drain(exp, t1)
+
+    debug_assert(db.run("UPDATE turns SET outcome='completed',declared='all_done',ended_at=?1 WHERE id=?2", [base_codec::json_int64((20 + i).to_int64()), base_codec::json_str(turn_id)]).is_ok(), "end turn")
+    debug_assert(db.run("INSERT OR REPLACE INTO reads(viewer,thread,n,at) VALUES('p@x',?1,?2,?2)", [base_codec::json_int64(tid_a), base_codec::json_int64((30 + i).to_int64())]).is_ok(), "read")
+    if i % 2 == 0 {
+      debug_assert(db.run("INSERT OR REPLACE INTO pins(viewer,session,at) VALUES('p@x','chat:a',1)", []).is_ok(), "pin on")
+    } else {
+      debug_assert(db.run("DELETE FROM pins WHERE viewer='p@x' AND session='chat:a'", []).is_ok(), "pin off")
+    }
+    let rem_s : Array[js_json::JValue] = []
+    let rem_t : Array[js_json::JValue] = []
+    let sess : Array[js_json::JValue] = [js_json::JValue::Str(js_json::utf16_units("chat:a"))]
+    if i == 3 {
+      debug_assert(db.run("UPDATE sessions SET archived_at=NULL WHERE key='chat:b'", []).is_ok(), "unarchive chat:b")
+      sess.push(js_json::JValue::Str(js_json::utf16_units("chat:b")))
+    }
+    if i == 4 {
+      debug_assert(db.run("DELETE FROM sessions WHERE key='chat:gone'", []).is_ok(), "delete chat:gone")
+      debug_assert(db.run("DELETE FROM threads WHERE id=?1", [base_codec::json_int64(tid_gone)]).is_ok(), "delete thread gone")
+      rem_s.push(rw3_jobj([("key", js_json::JValue::Str(js_json::utf16_units("chat:gone"))), ("ws", js_json::JValue::Null)]))
+      rem_t.push(rw3_jobj([("id", js_json::JValue::Num(tid_gone.to_double())), ("ws", js_json::JValue::Null)]))
+    }
+    let m_read = rw3_jobj([
+      ("table", js_json::JValue::Str(js_json::utf16_units("reads"))),
+      ("key", rw3_jobj([("viewer", js_json::JValue::Str(js_json::utf16_units("p@x"))), ("thread", js_json::JValue::Num(tid_a.to_double()))])),
+    ])
+    let m_pin = rw3_jobj([
+      ("table", js_json::JValue::Str(js_json::utf16_units("pins"))),
+      ("key", rw3_jobj([("viewer", js_json::JValue::Str(js_json::utf16_units("p@x"))), ("session", js_json::JValue::Str(js_json::utf16_units("chat:a")))])),
+    ])
+    let t2 = rw3_jobj([
+      ("sessions", js_json::JValue::Arr(sess)),
+      ("threads", js_json::JValue::Arr([js_json::JValue::Num(tid_a.to_double())])),
+      ("removedSessions", js_json::JValue::Arr(rem_s)),
+      ("removedThreads", js_json::JValue::Arr(rem_t)),
+      ("marks", js_json::JValue::Arr([m_read, m_pin])),
+    ])
+    last_unfolded = rw3_drain(exp, t2)
+  }
+  let unfolded_heads = match rw3_jget(last_unfolded, "heads") { Some(h) => h; None => panic("missing unfolded heads") }
+  let unfolded_head = match rw3_jget(unfolded_heads, RW3_HOME) { Some(h) => h; None => panic("missing unfolded HOME head") }
+  let gen = rw3_jstr(unfolded_head, "gen")
+  let unfolded_batches = rw3_jarr(unfolded_head, "batches")
+  debug_assert(unfolded_batches.length() > 10, "expected >10 unfolded batches, got " + unfolded_batches.length().to_string())
+
+  // Stage unfolded copy (with the last batch duplicated in head.json to simulate a retried pass).
+  let to_unfolded = data + "/to-unfolded"
+  debug_assert(station_sys::mkdir_p(to_unfolded + "/restore/copy/" + gen + "/log"), "mkdir unfolded copy")
+  debug_assert(station_sys::mkdir_p(to_unfolded + "/restore/copy/files"), "mkdir unfolded files")
+  let own_gen = replica_dir + "/own/" + RW3_HOME + "/" + gen
+  for b in unfolded_batches {
+    let bn = match b { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => "" }
+    debug_assert(station_sys::write_file_atomic(to_unfolded + "/restore/copy/" + gen + "/log/" + bn, rw3_read_bytes(own_gen + "/log/" + bn)), "copy batch " + bn)
+  }
+  let u_hashes : Array[String] = []
+  match rw3_jget(unfolded_head, "files") {
+    Some(js_json::JValue::Obj(fentries)) => {
+      for fe in fentries { u_hashes.push(js_json::sanitize_str(fe.0)) }
+    }
+    _ => ()
+  }
+  let u_srcs = match exp.sources(u_hashes) { Ok(v) => v; Err(e) => panic("exp.sources: " + e) }
+  for fh in u_hashes {
+    let src = rw3_jstr(u_srcs, fh)
+    debug_assert(src != "", "missing source_of " + fh)
+    debug_assert(station_sys::write_file_atomic(to_unfolded + "/restore/copy/files/" + fh, rw3_read_bytes(src)), "copy file " + fh)
+  }
+  // Duplicate the last batch in head.json.
+  let raw_head = match base_codec::json_parse(rw3_read_text(own_gen + "/head.json")) { Ok(j) => j; Err(e) => panic("parse head: " + e) }
+  let parsed_head = match station_replica::as_head(raw_head) { Some(h) => h; None => panic("as_head") }
+  let dup_batches : Array[String] = []
+  for bn in parsed_head.batches { dup_batches.push(bn) }
+  dup_batches.push(parsed_head.batches[parsed_head.batches.length() - 1])
+  let dup_head = station_replica::Head::{ ..parsed_head, batches: dup_batches }
+  debug_assert(station_sys::write_file_atomic(to_unfolded + "/restore/copy/" + gen + "/head.json", station_replica::head_to_bytes(dup_head)), "write dup head")
+  let ready_j = "{\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"" + gen + "\",\"name\":\"laptop\",\"from\":\"peer\"}"
+  debug_assert(station_sys::write_file_atomic(to_unfolded + "/restore/ready.json", ready_j.to_bytes()), "write ready unfolded")
+  exp.close()
+
+  // Now fold whole with a standard (fold=true) exporter on the same generation.
+  let exp_fold = match builders_replica::Exporter::new(shell, "/", db_path, replica_dir, data, RW3_ORIGIN, fn() -> Double { 1000.0 }, fold=true) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new fold: " + e)
+  }
+  exp_fold.set_places(places)
+  let trig = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([])),
+    ("removedSessions", js_json::JValue::Arr([rw3_jobj([("key", js_json::JValue::Str(js_json::utf16_units("chat:none"))), ("ws", js_json::JValue::Null)])])),
+    ("removedThreads", js_json::JValue::Arr([])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let last_folded = rw3_drain(exp_fold, trig)
+  let folded_heads = match rw3_jget(last_folded, "heads") { Some(h) => h; None => panic("missing folded heads") }
+  let folded_head = match rw3_jget(folded_heads, RW3_HOME) { Some(h) => h; None => panic("missing folded HOME head") }
+  let folded_batches = rw3_jarr(folded_head, "batches")
+  debug_assert(rw3_jstr(folded_head, "gen") == gen, "same gen after fold")
+  debug_assert(folded_batches.length() < unfolded_batches.length(), "folded into fewer batches")
+
+  let to_folded = data + "/to-folded"
+  debug_assert(station_sys::mkdir_p(to_folded + "/restore/copy/" + gen + "/log"), "mkdir folded copy")
+  debug_assert(station_sys::mkdir_p(to_folded + "/restore/copy/files"), "mkdir folded files")
+  for b in folded_batches {
+    let bn = match b { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => "" }
+    debug_assert(station_sys::write_file_atomic(to_folded + "/restore/copy/" + gen + "/log/" + bn, rw3_read_bytes(own_gen + "/log/" + bn)), "copy folded batch " + bn)
+  }
+  let f_hashes : Array[String] = []
+  match rw3_jget(folded_head, "files") {
+    Some(js_json::JValue::Obj(fentries)) => {
+      for fe in fentries { f_hashes.push(js_json::sanitize_str(fe.0)) }
+    }
+    _ => ()
+  }
+  let f_srcs = match exp_fold.sources(f_hashes) { Ok(v) => v; Err(e) => panic("exp_fold.sources: " + e) }
+  for fh in f_hashes {
+    let src = rw3_jstr(f_srcs, fh)
+    debug_assert(src != "", "missing folded source_of " + fh)
+    debug_assert(station_sys::write_file_atomic(to_folded + "/restore/copy/files/" + fh, rw3_read_bytes(src)), "copy folded file " + fh)
+  }
+  debug_assert(station_sys::write_file_atomic(to_folded + "/restore/copy/" + gen + "/head.json", rw3_read_bytes(own_gen + "/head.json")), "copy folded head")
+  debug_assert(station_sys::write_file_atomic(to_folded + "/restore/ready.json", ready_j.to_bytes()), "write ready folded")
+  exp_fold.close()
+
+  // Restore both into fresh SQLite databases via production take_back and compare every single table!
+  let db_u = rw3_open_db(to_unfolded + "/stillfail.db")
+  db_u.close()
+  let db_f = rw3_open_db(to_folded + "/stillfail.db")
+  db_f.close()
+  let res_u = match builders_replica::take_back(shell, "/", to_unfolded, to_unfolded + "/stillfail.db", 2000.0) {
+    Ok(Some(v)) => v
+    Ok(None) => panic("take_back unfolded returned None")
+    Err(e) => panic("take_back unfolded: " + e)
+  }
+  let res_f = match builders_replica::take_back(shell, "/", to_folded, to_folded + "/stillfail.db", 2000.0) {
+    Ok(Some(v)) => v
+    Ok(None) => panic("take_back folded returned None")
+    Err(e) => panic("take_back folded: " + e)
+  }
+  debug_assert(!rw3_jbool(res_u, "pending") && !rw3_jbool(res_f, "pending"), "both restores completed")
+  debug_assert(rw3_jnum(res_u, "missing") == 0.0 && rw3_jnum(res_f, "missing") == 0.0, "zero missing files")
+
+  let chk_u = match sql_db::Db::attach(to_unfolded + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let chk_f = match sql_db::Db::attach(to_folded + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  refp_compare_dbs(chk_u, to_unfolded, chk_f, to_folded, "unfolded-vs-folded")
+  // Verify BOTH restored databases match the source DB's HOME-workspace projection across all columns of every replicated table.
+  refp_compare_home_projection(db, data, chk_u, to_unfolded, "source-vs-unfolded")
+  refp_compare_home_projection(db, data, chk_f, to_folded, "source-vs-folded")
+  // Verify OTHER workspace chat excluded and chat:gone absent while chat:a & chat:b present.
+  let c_other = match chk_f.first("SELECT COUNT(*) AS n FROM sessions WHERE key='chat:o'", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(c_other == 0, "OTHER workspace chat excluded from HOME restore")
+  let c_home = match chk_f.first("SELECT COUNT(*) AS n FROM sessions", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(c_home == 2, "HOME restore has chat:a and chat:b (chat:gone deleted)")
+  debug_assert(rw3_read_text(to_folded + "/sessions/chat/chat:a/workspace/uploads/pic.png") == "a picture", "attachment restored intact")
+  chk_u.close()
+  chk_f.close()
+  db.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "replica-low-disk: live sender Copies::on_level_error fails over on direct DISK_LOW_REFUSAL without prior hello and skips peer" {
+  let (parent, data) = rw3_tmp("ldisk-failover")
+  let ws = RW3_HOME
+  let origin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let p_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let p_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let p_d = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let roster = [origin, p_b, p_c, p_d]
+  let ranked_peers = station_replica::ranked(ws, origin, roster)
+  let primary0 = ranked_peers[0]
+  let primary1 = ranked_peers[1]
+  let standin = ranked_peers[2]
+
+  let inbox = host_mesh::PlaneInbox::new()
+  let handle = rw3_make_handle(data)
+  let of_map : Map[String, Array[String]] = Map::new()
+  of_map.set(ws, roster)
+  let c = Copies::{
+    data: data, real: data, plane: inbox, handle: handle, stop: handle.stop, exports: Channel::new(1),
+    here: origin, home: ws, known_rosters: true, of: of_map, workspaces: [ws],
+    placed: "", said: "", places_due: false, places_at: -1L, places_tries: 0, disk_at: -1L,
+    backup: station_replica::read_backup_config(base_codec::json_null()),
+    told_sessions: [], told_threads: [], removed_sessions: [], removed_threads: [], marks: [],
+    want_transcripts: false, gather_at: -1L, transcripts_at: -1L, retry_at: -1L, export_tries: 0,
+    heads: Map::new(), keeping: Map::new(), levelling: 0, relevel: Map::new(),
+    accepts: Map::new(), old: Map::new(), online: Map::new(), hellos: Map::new(), next: 0L, hand_at: -1L, hand_tries: 0, hand_backoff: Map::new(), peer_zstd: Map::new(), clock_ms: None,
+  }
+
+  // Initially targets are [primary0, primary1] (primary0 has not sent replica.hello).
+  let t0 = c.targets(ws)
+  debug_assert(t0.length() == 2 && t0[0] == primary0 && t0[1] == primary1, "initial targets are primary0 and primary1")
+
+  // Direct DISK_LOW_REFUSAL on primary0 (without prior replica.hello) marks accepts=false,
+  // drops retry scheduling on primary0, and immediately triggers failover via on_relevel to [primary1, standin].
+  let standin_root = data + "/standin-replicas"
+  let put_log : Map[String, Int] = Map::new()
+  let write_head_to = fn(peer : String, to_seq : Int64) -> Unit {
+    put_log.set(peer, put_log.get(peer).unwrap_or(0) + 1)
+    if peer == standin {
+      let gen = "1000-aaaaaaaa"
+      let batch = "0000000001-000000000" + to_seq.to_string() + "-11111111.ndjson.zst"
+      debug_assert(kept_put(standin_root, ws, origin, gen, "batch", batch, "batch-bytes".to_bytes()).is_ok(), "standin put batch")
+      let head_json = base_codec::json_stringify(base_codec::json_obj([
+        ("v", base_codec::json_int(1)),
+        ("workspace", base_codec::json_str(ws)),
+        ("origin", base_codec::json_str(origin)),
+        ("gen", base_codec::json_str(gen)),
+        ("made", base_codec::json_int64(1000L + to_seq)),
+        ("to", base_codec::json_int64(to_seq)),
+        ("batches", base_codec::json_arr([base_codec::json_str(batch)])),
+        ("runs", base_codec::json_arr([base_codec::json_obj([("run", base_codec::json_str("r1")), ("from", base_codec::json_int(1))])])),
+        ("files", base_codec::json_obj([])),
+      ]))
+      debug_assert(kept_put(standin_root, ws, origin, gen, "head", "head.json", head_json.to_bytes()).is_ok(), "standin put head")
+    }
+  }
+  let k0 = c.keeping_of(ws + "\n" + primary0)
+  let mut relevel_count = 0
+  let mut failover_targets : Array[String] = []
+  let mut clock_ms = 1000L
+  c.on_level_error(
+    ws,
+    primary0,
+    k0,
+    Failed::{ why: DISK_LOW_REFUSAL, unreached: false },
+    fn() -> Int64 { clock_ms },
+    None,
+    "",
+    "primary0",
+    fn(_was_away : Bool) -> (String, Bool) { ("error", true) },
+    fn(_msg : String) -> Unit { () },
+    fn() -> Unit {
+      relevel_count += 1
+      failover_targets = c.targets(ws)
+      for p in failover_targets { write_head_to(p, 2L) }
+    },
+  )
+
+  debug_assert(c.accepts.get(primary0) == Some(false), "primary0 marked accepts=false immediately")
+  debug_assert(k0.again_at == -1L, "low-disk peer is NOT scheduled for retry")
+  debug_assert(relevel_count == 1, "on_relevel fired immediately on direct DISK_LOW_REFUSAL")
+  debug_assert(failover_targets.length() == 2 && failover_targets[0] == primary1 && failover_targets[1] == standin, "failover immediately switches to [primary1, standin]")
+  let standin_held = kept_held(standin_root, ws, origin)
+  debug_assert(standin_held.gens.length() == 1, "stand-in peer received 1 generation")
+  match standin_held.gens[0].head {
+    Some(h) => debug_assert(h.to == 2L, "stand-in peer head.to > 0: " + h.to.to_string())
+    None => panic("stand-in peer must hold non-empty head")
+  }
+
+  // Subsequent writes level only current targets: low-disk primary0 receives 0 replica.put calls.
+  put_log.clear()
+  let t1 = c.targets(ws)
+  for p in t1 { write_head_to(p, 4L) }
+  debug_assert(put_log.get(primary0).unwrap_or(0) == 0, "low-disk peer receives 0 replica.put calls on subsequent writes")
+  debug_assert(put_log.get(standin).unwrap_or(0) == 1, "stand-in peer receives subsequent write")
+  let standin_held2 = kept_held(standin_root, ws, origin)
+  match standin_held2.gens[0].head {
+    Some(h) => debug_assert(h.to == 4L, "stand-in peer advanced to head.to=4")
+    None => panic("stand-in peer head missing after second write")
+  }
+  debug_assert(t1.length() == 2 && t1[0] == primary1 && t1[1] == standin, "subsequent targets keep skipping primary0")
+
+  // Post-probe clock regression guard: if probe_peer takes 6000ms, retry backoff again_at must be based on post-probe clock (7000 + RETRY_MS), never pre-probe (1000 + RETRY_MS).
+  let k1 = c.keeping_of(ws + "\n" + primary1)
+  clock_ms = 1000L
+  c.on_level_error(
+    ws,
+    primary1,
+    k1,
+    Failed::{ why: "transient timeout", unreached: false },
+    fn() -> Int64 { clock_ms },
+    None,
+    "",
+    "primary1",
+    fn(_was_away : Bool) -> (String, Bool) {
+      clock_ms = 7000L
+      ("error", true)
+    },
+    fn(_msg : String) -> Unit { () },
+    fn() -> Unit { () },
+  )
+  debug_assert(k1.again_at == 7000L + RETRY_MS, "again_at uses post-probe clock (7000 + RETRY_MS), got " + k1.again_at.to_string())
+
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "replica-manifest: bring-phase leaf tamper fails closed, missing chunk stages missing==1, and level_s3 syncs transcriptManifest" {
+  let (parent, base) = rw3_tmp("manif-bring-s3")
+  let ws = RW3_HOME
+  let origin = RW3_ORIGIN
+  let gen = "mx6n7cah-33445566"
+
+  // Build a real 1-chunk transcript manifest.
+  let chunk1 = "transcript-chunk-one".to_bytes()
+  let h_c1 = crypto::sha256_hex(chunk1)
+  let tf : Map[String, Int64] = Map::new()
+  tf.set(h_c1, chunk1.length().to_int64())
+  let enc = match station_replica::encode_transcript_manifest(tf) { Ok(e) => e; Err(e) => panic("encode manifest: " + e) }
+  let root_hash = enc.root_hash
+  let mut leaf_hash = ""
+  let mut leaf_bytes = Bytes::new(0)
+  for k in enc.leaves.keys() { leaf_hash = k; leaf_bytes = enc.leaves[k].bytes }
+
+  let head = station_replica::Head::{
+    v: 1, origin: origin, workspace: ws, gen: gen, name: "alpha", data_dir: base,
+    made: 1L, to: 1L, batches: [], files: Map::new(), transcript_files: None,
+    transcript_manifest: Some(root_hash), partial: false, chats: 1, messages: 1, bytes: 20L, runs: [],
+  }
+
+  // 1. stage_restore_copy fails closed when a manifest leaf blob is tampered.
+  let stage1 = base + "/stage-tamper"
+  debug_assert(station_sys::mkdir_p(stage1), "mkdir stage1")
+  let db1 = rw3_open_db(stage1 + "/stillfail.db")
+  db1.close()
+  let res_tamper = stage_restore_copy(stage1, ws, origin, gen, "peer1", head, true, Map::new(), fn(_g : String, name : String) -> Result[Option[Bytes], (String, String)] {
+    if name == root_hash { Ok(Some(enc.root_bytes)) }
+    else if name == leaf_hash { Ok(Some("{\"v\":1,\"tampered\":true}".to_bytes())) }
+    else { Ok(None) }
+  })
+  debug_assert(res_tamper.is_err(), "tampered manifest leaf must fail closed in stage_restore_copy")
+  debug_assert(!rw3_exists(stage1 + "/restore/ready.json"), "ready.json not written on leaf tamper")
+
+  // 2. Valid manifest with missing transcript chunk succeeds in stage_restore_copy (chat-first), leaving chunk absent.
+  let stage2 = base + "/stage-missing"
+  debug_assert(station_sys::mkdir_p(stage2), "mkdir stage2")
+  let db2 = rw3_open_db(stage2 + "/stillfail.db")
+  db2.close()
+  let res_missing = stage_restore_copy(stage2, ws, origin, gen, "peer1", head, true, Map::new(), fn(_g : String, name : String) -> Result[Option[Bytes], (String, String)] {
+    if name == root_hash { Ok(Some(enc.root_bytes)) }
+    else if name == leaf_hash { Ok(Some(leaf_bytes)) }
+    else { Ok(None) }
+  })
+  debug_assert(res_missing.is_ok(), "missing transcript chunk stages cleanly")
+  debug_assert(rw3_exists(stage2 + "/restore/ready.json"), "ready.json written")
+  debug_assert(rw3_exists(stage2 + "/restore/copy/files/" + root_hash), "manifest root staged")
+  debug_assert(rw3_exists(stage2 + "/restore/copy/files/" + leaf_hash), "manifest leaf staged")
+  debug_assert(!rw3_exists(stage2 + "/restore/copy/files/" + h_c1), "missing chunk absent in staged files")
+
+  // 3. level_s3 reads local transcriptManifest via own_transcripts and uploads transcript chunk + head to S3.
+  let s3_data = base + "/s3-data"
+  debug_assert(station_sys::mkdir_p(s3_data + "/replica/manifests"), "mkdir manifests")
+  debug_assert(station_sys::mkdir_p(s3_data + "/replica/chunks"), "mkdir chunks")
+  debug_assert(station_sys::write_file_atomic(s3_data + "/replica/manifests/" + root_hash, enc.root_bytes), "write root manifest")
+  debug_assert(station_sys::write_file_atomic(s3_data + "/replica/manifests/" + leaf_hash, leaf_bytes), "write leaf manifest")
+  let chunk_path = s3_data + "/replica/chunks/" + h_c1
+  debug_assert(station_sys::write_file_atomic(chunk_path, chunk1), "write chunk1")
+
+  let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let key_bytes = base_codec::hex_decode(key_hex).unwrap_or(Bytes::new(0))
+  let target = station_replica::NormalizedS3Target::{
+    id: "t1", name: "t1", endpoint: "http://127.0.0.1:9", bucket: "b", region: "us-east-1",
+    prefix: "p/", access_key_id: "ak", secret_access_key: "sk", encryption_key: key_hex,
+    force_path_style: true, include_transcripts: true,
+  }
+  let uploaded : Array[String] = []
+  let client = station_replica::S3Client::new(target, fn() -> Int64 { 1000L }, fn(_method : String, url : String, _headers : Map[String, String], _body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    uploaded.push(url)
+    Ok(station_replica::S3HttpResponse::{ status: 200, body: Bytes::new(0), headers: Map::new() })
+  })
+  let s3_level = S3Level::{ client: client, key: key_bytes, base: station_replica::s3_known_base(target.prefix, key_bytes, ws, origin), stop: host_runtime::CancelToken::new() }
+  let known = S3Holding::{ files: Map::new(), batches: Map::new(), head: None }
+  let mut pub_to = 0L
+  let srcs : Map[String, String] = Map::new()
+  srcs.set(h_c1, chunk_path)
+  match level_s3(s3_level, s3_data, head, known, fn(_hs : Array[String]) -> Result[Map[String, String], String] { Ok(srcs) }, fn(to : Int64) -> Unit { pub_to = to }) {
+    Ok(missing) => debug_assert(missing == 0, "level_s3 uploaded transcript chunk with 0 missing")
+    Err(e) => panic("level_s3 failed: " + e.why)
+  }
+  let tag_c1 = station_replica::s3_file_tag(key_bytes, h_c1)
+  debug_assert(known.files.contains(tag_c1), "S3 known files contains transcript chunk tag")
+  debug_assert(pub_to == 1L, "S3 head published at to=1")
+  debug_assert(uploaded.length() >= 2, "uploaded chunk + head to S3")
+
+  let _ = remove_tree_under_root(parent, base)
+}
+
+test "replica-heap-bounded: multi-batch streaming export -> whole fold -> take_back lossless round-trip" {
+  let (parent, data) = rw3_tmp("heap-bound")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  // Seed 20 threads x 80 messages = 1600 messages (~1000 bytes each = ~1.6 MB raw).
+  // With batch_bytes=65536 this produces >10 batches on both initial export and whole fold.
+  let threads_n = 20
+  let each_n = 80
+  let words = rw3_str_repeat("the quick brown fox jumps over the lazy dog ", 23).slice(0, 1000)
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,created_at,last_active_at,ws) VALUES('chat:big','chat','thread','claude','cc',?1,'t-big','Big',1,1,NULL)",
+        [base_codec::json_str(data + "/sessions/chat/chat:big/workspace")],
+      )?
+      for i in 0..<threads_n {
+        let _ = t.run(
+          "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at) VALUES('chat','c',?1,?2,'p@x',1)",
+          [base_codec::json_str("big-" + i.to_string()), base_codec::json_str("Big " + i.to_string())],
+        )?
+        let tid = match t.first("SELECT last_insert_rowid() AS id", [])? {
+          Some(r) => match sql_db::row_val(r, "id") { Num(d, _) => d.to_int64(); _ => 0L }
+          None => 0L
+        }
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'chat:big','chat',1)", [base_codec::json_int64(tid)])?
+        for n in 1..<each_n + 1 {
+          let _ = t.run(
+            "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','p@x',?3,1)",
+            [base_codec::json_int64(tid), base_codec::json_int64(n.to_int64()), base_codec::json_str(i.to_string() + "." + n.to_string() + " " + words)],
+          )?
+        }
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 1600 messages",
+  )
+
+  let shell = builders_core::ShellClient::new(None)
+  let replica_dir = data + "/replica"
+  let exp = match builders_replica::Exporter::new(shell, "/", db_path, replica_dir, data, RW3_ORIGIN, fn() -> Double { 1000.0 }, batch_bytes=65536) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "big")]))
+  let mut p = match exp.pass(rw3_nothing_told()) { Ok(v) => v; Err(e) => panic("pass: " + e) }
+  let mut steps = 0
+  while rw3_jbool(p, "more") && steps < 200 {
+    p = match exp.pass(rw3_nothing_told()) { Ok(v) => v; Err(e) => panic("drain: " + e) }
+    steps += 1
+  }
+  let heads1 = match rw3_jget(p, "heads") { Some(h) => h; None => panic("heads1") }
+  let head1 = match rw3_jget(heads1, RW3_HOME) { Some(h) => h; None => panic("head1") }
+  let b1 = rw3_jarr(head1, "batches")
+  debug_assert(b1.length() > 10, "initial export produced >10 batches: " + b1.length().to_string())
+
+  // Trigger a whole fold via removedSessions.
+  let fold_told = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([])),
+    ("removedSessions", js_json::JValue::Arr([rw3_jobj([("key", js_json::JValue::Str(js_json::utf16_units("chat:gone"))), ("ws", js_json::JValue::Null)])])),
+    ("removedThreads", js_json::JValue::Arr([])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let mut pf = match exp.pass(fold_told) { Ok(v) => v; Err(e) => panic("fold pass: " + e) }
+  steps = 0
+  while rw3_jbool(pf, "more") && steps < 200 {
+    pf = match exp.pass(rw3_nothing_told()) { Ok(v) => v; Err(e) => panic("fold drain: " + e) }
+    steps += 1
+  }
+  let heads2 = match rw3_jget(pf, "heads") { Some(h) => h; None => panic("heads2") }
+  let head2 = match rw3_jget(heads2, RW3_HOME) { Some(h) => h; None => panic("head2") }
+  let gen = rw3_jstr(head2, "gen")
+  let b2 = rw3_jarr(head2, "batches")
+  debug_assert(b2.length() > 10, "whole fold wrote >10 batches: " + b2.length().to_string())
+  debug_assert(rw3_jnum(head2, "messages").to_int() == threads_n * each_n, "head.messages matches 1600")
+  exp.close()
+
+  // Restore into a fresh DB via take_back and verify all 1600 entries recovered losslessly.
+  let to = data + "/into"
+  let own_gen = replica_dir + "/own/" + RW3_HOME + "/" + gen
+  debug_assert(station_sys::mkdir_p(to + "/restore/copy/" + gen + "/log"), "mkdir into log")
+  debug_assert(station_sys::mkdir_p(to + "/restore/copy/files"), "mkdir into files")
+  for b in b2 {
+    let bn = match b { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => "" }
+    debug_assert(station_sys::write_file_atomic(to + "/restore/copy/" + gen + "/log/" + bn, rw3_read_bytes(own_gen + "/log/" + bn)), "copy batch " + bn)
+  }
+  debug_assert(station_sys::write_file_atomic(to + "/restore/copy/" + gen + "/head.json", rw3_read_bytes(own_gen + "/head.json")), "copy head")
+  let ready = "{\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"" + gen + "\",\"name\":\"big\",\"from\":\"peer\"}"
+  debug_assert(station_sys::write_file_atomic(to + "/restore/ready.json", ready.to_bytes()), "write ready")
+  let db_to = rw3_open_db(to + "/stillfail.db")
+  db_to.close()
+  match builders_replica::take_back(shell, "/", to, to + "/stillfail.db", 2000.0) {
+    Ok(Some(_)) => ()
+    Ok(None) => panic("take_back returned None")
+    Err(e) => panic("take_back failed: " + e)
+  }
+  let chk = match sql_db::Db::attach(to + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let restored_n = match chk.first("SELECT COUNT(*) AS n FROM entries", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(restored_n == threads_n * each_n, "all 1600 entries restored losslessly, got " + restored_n.to_string())
+  chk.close()
+  db.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+}

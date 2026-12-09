@@ -16,6 +16,7 @@ struct PendingSlotClaim {
   profile_id : String
   session : String
   deadline : Int64
+  started_seq : Int64
   mut replied : Bool
   reply : Channel[Result[String, String]]
 }
@@ -46,6 +47,8 @@ pub struct SlotBook {
   unsupported_hosts : Map[String, Bool]
   pending_claims : Map[Int64, PendingSlotClaim]
   mut next_renew_at : Int64
+  mut host_reach_seq : Int64
+  host_last_reached : Map[String, Int64]
 }
 
 fn SlotBook::new() -> SlotBook {
@@ -61,6 +64,8 @@ fn SlotBook::new() -> SlotBook {
     unsupported_hosts: Map::new(),
     pending_claims: Map::new(),
     next_renew_at: -1L,
+    host_reach_seq: 0L,
+    host_last_reached: Map::new(),
   }
 }
 
@@ -176,13 +181,87 @@ fn Sharing::host_other_active_for(self : Sharing, account_key : String, peer : S
   self.local_active_for(account_key) + self.slots.hosted_remote_active(account_key, peer, now)
 }
 
+// Under which the view says that an entry of it changed since `ShareHandle::take_slots_changed` last asked (no
+// share's id, nor `unreachable:<host>`).
+let SLOTS_CHANGED : String = "\u{0}changed"
+
+// An entry of the slots view set (none: removed). Where that changed it, the view says so and the sessions actor is
+// woken: what it tells the workspace of its accounts' sessions counts the ones other stations run on them.
+fn Sharing::view_set(self : Sharing, key : String, value : Option[String]) -> Unit {
+  let view = self.slots_view.lock()
+  let changed = view.get(key) != value
+  if changed {
+    match value { Some(v) => view.set(key, v); None => { let _ = view.remove(key) } }
+    view.set(SLOTS_CHANGED, "1")
+  }
+  self.slots_view.unlock()
+  if changed { self.wake_sessions() }
+}
+
 fn Sharing::sync_borrowed_view(self : Sharing, share_id : String) -> Unit {
   let active = self.slots.borrowed_other_active.get(share_id).unwrap_or(0)
   let cap = match self.slots.borrowed_host_cap.get(share_id) { Some(Some(c)) => c; _ => 0 }
-  let view = self.slots_view.lock()
-  view.set(share_id, active.to_string() + ":" + cap.to_string())
-  self.slots_view.unlock()
+  self.view_set(share_id, Some(active.to_string() + ":" + cap.to_string()))
 }
+
+/// Whether any entry of the slots view changed since this was last asked (the sessions on a shared account elsewhere,
+/// its host's cap, whether a host can be reached).
+pub fn ShareHandle::take_slots_changed(self : ShareHandle) -> Bool {
+  let view = self.slots_view.lock()
+  let changed = view.get(SLOTS_CHANGED).is_some()
+  if changed { let _ = view.remove(SLOTS_CHANGED) }
+  self.slots_view.unlock()
+  changed
+}
+
+/// The slots view as it stands, read once, for a caller counting many profiles it already has from config.json
+/// (`remote_active_in`, `remote_cap_in`), which then reads the file no more.
+pub fn ShareHandle::slots_snapshot(self : ShareHandle) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  let view = self.slots_view.lock()
+  for k in view.keys() { out.set(k, view[k]) }
+  self.slots_view.unlock()
+  out
+}
+
+// A share's entry of the view (`<active>:<cap>`, "" for none) read as the sessions elsewhere and the host's cap.
+fn slot_active_of(raw : String) -> Int {
+  let colon = raw.index_of(":")
+  if colon <= 0 { return 0 }
+  match sql_db::parse_int64_strict(raw.slice(0, colon)) { Some(n) => n.to_int(); None => 0 }
+}
+
+fn slot_cap_of(raw : String) -> Option[Int] {
+  let colon = raw.index_of(":")
+  if colon < 0 { return None }
+  match sql_db::parse_int64_strict(raw.slice(colon + 1, raw.length())) {
+    Some(n) if n > 0L => Some(n.to_int())
+    _ => None
+  }
+}
+
+// One share's entry of the view, read under its lock ("": none, or no share).
+fn ShareHandle::slot_of(self : ShareHandle, sid : String) -> String {
+  if sid == "" { return "" }
+  let view = self.slots_view.lock()
+  let raw = view.get(sid).unwrap_or("")
+  self.slots_view.unlock()
+  raw
+}
+
+/// `ShareHandle::remote_active` of profile `p` (config.json's entry) over a snapshot of the view.
+pub fn remote_active_in(view : Map[String, String], p : base_codec::Json) -> Int {
+  slot_active_of(view.get(jstr(jget(p, "share"), "id")).unwrap_or(""))
+}
+
+/// `ShareHandle::remote_cap` of profile `p` (config.json's entry) over a snapshot of the view.
+pub fn remote_cap_in(view : Map[String, String], p : base_codec::Json) -> Option[Int] {
+  if !borrowed_profile(p) || !subscription(p) { return None }
+  slot_cap_of(view.get(jstr(jget(p, "share"), "id")).unwrap_or(""))
+}
+
+/// Whether `host` ("": none) is unreachable as a snapshot of the view says it.
+pub fn host_unreachable_in(view : Map[String, String], host : String) -> Bool { host != "" && view.get("unreachable:" + host) == Some("1") }
 
 fn Sharing::wake_sessions(self : Sharing) -> Unit {
   match self.sessions {
@@ -226,15 +305,7 @@ pub fn ShareHandle::set_local_active(self : ShareHandle, counts : Map[String, In
 /// Active sessions on other stations sharing `profile_id`'s account (`share/index.ts` `remoteActive`).
 pub fn ShareHandle::remote_active(self : ShareHandle, w : World, data : String, profile_id : String) -> Int {
   let _ = w
-  let p = match profile_by_id_disk(data, profile_id) { Some(p) => p; None => return 0 }
-  let sid = jstr(jget(p, "share"), "id")
-  if sid == "" { return 0 }
-  let view = self.slots_view.lock()
-  let raw = view.get(sid).unwrap_or("")
-  self.slots_view.unlock()
-  let colon = raw.index_of(":")
-  if colon <= 0 { return 0 }
-  match sql_db::parse_int64_strict(raw.slice(0, colon)) { Some(n) => n.to_int(); None => 0 }
+  match profile_by_id_disk(data, profile_id) { Some(p) => slot_active_of(self.slot_of(jstr(jget(p, "share"), "id"))); None => 0 }
 }
 
 /// Host-reported concurrency cap for a borrowed profile (`share/index.ts` `remoteCap`).
@@ -242,17 +313,7 @@ pub fn ShareHandle::remote_cap(self : ShareHandle, w : World, data : String, pro
   let _ = w
   let p = match profile_by_id_disk(data, profile_id) { Some(p) => p; None => return None }
   if !borrowed_profile(p) || !subscription(p) { return None }
-  let sid = jstr(jget(p, "share"), "id")
-  if sid == "" { return None }
-  let view = self.slots_view.lock()
-  let raw = view.get(sid).unwrap_or("")
-  self.slots_view.unlock()
-  let colon = raw.index_of(":")
-  if colon < 0 { return None }
-  match sql_db::parse_int64_strict(raw.slice(colon + 1, raw.length())) {
-    Some(n) if n > 0L => Some(n.to_int())
-    _ => None
-  }
+  slot_cap_of(self.slot_of(jstr(jget(p, "share"), "id")))
 }
 
 fn Sharing::broadcast_slots_for_account(self : Sharing, now : Int64, account_key : String, skip_peer : String) -> Unit {
@@ -264,9 +325,7 @@ fn Sharing::broadcast_slots_for_account(self : Sharing, now : Int64, account_key
     let hosted = match self.state.hosted.get(id) { Some(h) => h; None => continue }
     let cap = resolve_account_cap(self.data, p, self.slots)
     let remote_total = self.slots.hosted_remote_active(account_key, "", now)
-    let view = self.slots_view.lock()
-    view.set(id, remote_total.to_string() + ":" + match cap { Some(c) => c.to_string(); None => "0" })
-    self.slots_view.unlock()
+    self.view_set(id, Some(remote_total.to_string() + ":" + match cap { Some(c) => c.to_string(); None => "0" }))
     let told = told_of(hosted)
     for peer in keys_of(told) {
       if peer == skip_peer || peer == self.rosters.station { continue }
@@ -561,7 +620,7 @@ fn Sharing::claim_borrowed_slot(self : Sharing, now : Int64, profile_id : String
     }
     _ => { let _ = reply.send(Ok("{\"ok\":true,\"fallback\":true}")); self.wake_sessions(); return }
   }
-  if self.slots.unsupported_hosts.contains(host) {
+  if self.slots.unsupported_hosts.contains(host) || self.is_host_unreachable_now(host) {
     let _ = reply.send(Ok("{\"ok\":true,\"fallback\":true}"))
     self.wake_sessions()
     return
@@ -580,6 +639,7 @@ fn Sharing::claim_borrowed_slot(self : Sharing, now : Int64, profile_id : String
     profile_id: profile_id,
     session: session,
     deadline: now + SLOT_CLAIM_WAIT_MS,
+    started_seq: self.slots.host_reach_seq,
     replied: false,
     reply: reply,
   })
@@ -643,9 +703,13 @@ fn Sharing::slot_claim_answered_ok(self : Sharing, now : Int64, tok : Int64, got
   }
 }
 
-fn Sharing::slot_claim_answered(self : Sharing, w : World, tok : Int64, result : Result[host_mesh::PeerAnswer, String], unreached : Bool) -> Unit {
+fn Sharing::slot_claim_answered(self : Sharing, w : Option[World], tok : Int64, result : Result[host_mesh::PeerAnswer, String], unreached : Bool) -> Unit {
+  match self.slots.pending_claims.get(tok) {
+    Some(x) => self.note_host_reachability_seq(x.host, unreached && result.is_err(), x.started_seq)
+    None => ()
+  }
   match result {
-    Ok(a) => { self.slot_claim_answered_ok(clock_now_ms(w), tok, a.json()); return }
+    Ok(a) => { self.slot_claim_answered_ok(sh_now(w), tok, a.json()); return }
     Err(_) => ()
   }
   let p = match self.slots.pending_claims.get(tok) {
@@ -673,7 +737,7 @@ fn Sharing::slot_claim_answered(self : Sharing, w : World, tok : Int64, result :
     Err(_) => {
       if !late {
         self.slots.borrowed_held.set(p.session, HeldSlot::{ host: p.host, share_id: p.share_id, profile_id: p.profile_id })
-        if self.slots.next_renew_at < 0L { self.slots.next_renew_at = clock_now_ms(w) + SLOT_RENEW_MS }
+        if self.slots.next_renew_at < 0L { self.slots.next_renew_at = sh_now(w) + SLOT_RENEW_MS }
         let _ = p.reply.send(Ok("{\"ok\":true,\"fallback\":true}"))
         self.wake_sessions()
       }

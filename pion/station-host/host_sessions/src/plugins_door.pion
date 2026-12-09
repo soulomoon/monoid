@@ -1,0 +1,112 @@
+import "base_codec"
+import "host_mesh"
+import "host_plugins"
+import "plugin_proto"
+import "plugin_registry" as reg
+
+// A workspace's installed plugins as its members reach them over the mesh (host_plugins): what is installed and its
+// state here (GET /plugins, every member), a registry a device made installed (POST /plugins/install) and this
+// station's quarantine of one lifted (POST /plugins/clear-quarantine), both for the workspace's owners and admins.
+// An agent's pending asks to install (host_plugins `asks.pion`) are read by every member (GET /plugins/asks, GET
+// /plugins/asks/<id>/manifest, and GET /plugins/module?ask=<id>|sha256=<hex>&offset=<n> a piece at a time, which also
+// serves an installed module), installed with `{registry, ask, expectedEpoch}` in place of `blobs`, and rejected
+// (POST /plugins/asks/<id>/reject) by owners and admins. Each is handed to the syncing thread holding the workspace
+// and answered there, never on this actor; refused (503) where the box is full, the station stops or has no plugins'
+// thread. What waits keeps the ask without its body.
+
+let PLUGINS_BODY_MOST : Int = 8388608
+
+/// What a member's request comes to here, before anything is handed to the plugins' thread.
+enum PluginsAsked {
+  /// No route of the plugins'.
+  PaNot
+  /// Answered at once: the status and why.
+  PaRefused(Int, String)
+  /// `GET /plugins`.
+  PaRead
+  /// `POST /plugins/install` with its modules: the registry's text, the modules' JSON text, the epoch read.
+  PaInstall(String, String, Int64)
+  /// `POST /plugins/clear-quarantine`: the workspace and the plugin's id.
+  PaClear(String, String)
+  /// A route of the pending asks', as the `Local` the syncing thread takes.
+  PaAsk(host_plugins::Local)
+}
+
+/// Reads a member's request in the order that spends least on one refused: the route by its method and path alone,
+/// then who asks (a member of a workspace; an owner or admin for every POST), whether the station has plugins
+/// (`available`), the body's length, and only then its JSON, parsed once.
+fn plugins_asked(ask : host_mesh::MemberAsk, path : String, available : Bool) -> PluginsAsked {
+  let bits = path.split("/")
+  let of_ask = bits.length() == 5 && bits[1] == "plugins" && bits[2] == "asks" && host_plugins::is_ask_id(bits[3])
+  let manifest = ask.method == "GET" && of_ask && bits[4] == "manifest"
+  let reject = ask.method == "POST" && of_ask && bits[4] == "reject"
+  let route = (ask.method, path)
+  let known = manifest || reject || route == ("GET", "/plugins") || route == ("GET", "/plugins/asks") || route == ("GET", "/plugins/module") || route == ("POST", "/plugins/install") || route == ("POST", "/plugins/clear-quarantine")
+  if !known {
+    return PaNot
+  }
+  let v = ask.viewer
+  if !sched_member(v) { return PaRefused(403, "plugins belong to a workspace") }
+  if ask.method == "POST" && !v.manages() { return PaRefused(403, "only workspace owners and admins can change its plugins") }
+  if !available { return PaRefused(503, "plugins are not available on this station yet; try again shortly") }
+  if ask.body.to_bytes().length() > PLUGINS_BODY_MOST { return PaRefused(413, "request too large") }
+  let bare = ask.bare()
+  if ask.method == "GET" {
+    if path == "/plugins" { return PaRead }
+    if path == "/plugins/asks" { return PaAsk(host_plugins::Local::Asks(bare)) }
+    if manifest { return PaAsk(host_plugins::Local::AskManifest(bits[3], bare)) }
+    let offset = match parse_strict_nonneg_i64(query_param(ask.path, "offset").unwrap_or("0")) {
+      Some(n) if n <= 67108864L => n.to_int()
+      _ => return PaRefused(400, "offset is a number of bytes")
+    }
+    return match (query_param(ask.path, "ask"), query_param(ask.path, "sha256")) {
+      (Some(id), None) if host_plugins::is_ask_id(id) => PaAsk(host_plugins::Local::Module(true, id, offset, bare))
+      (None, Some(sha)) if plugin_proto::is_sha256_hex(sha) => PaAsk(host_plugins::Local::Module(false, sha, offset, bare))
+      _ => PaRefused(400, "expected ask=<a pending request's id> or sha256=<an installed module's>")
+    }
+  }
+  if reject { return PaAsk(host_plugins::Local::Reject(bits[3], bare)) }
+  let body = match base_codec::json_parse(if ask.body == "" { "{}" } else { ask.body }) { Ok(Obj(f)) => base_codec::json_obj(f); _ => return PaRefused(400, "invalid JSON") }
+  if path == "/plugins/clear-quarantine" {
+    return match (prop(body, "workspace"), prop(body, "id")) {
+      (Str(ws), Str(id)) if ws == v.workspace && id != "" => PaClear(ws, id)
+      (Str(_), Str(_)) => PaRefused(403, "a quarantine is lifted only in your own workspace")
+      _ => PaRefused(400, "expected {workspace, id}")
+    }
+  }
+  let expected = match prop(body, "expectedEpoch") {
+    Num(n, _) if n >= 0.0 && n <= 9007199254740991.0 && n.to_int64().to_double() == n => n.to_int64()
+    _ => return PaRefused(400, "expected {registry, blobs, expectedEpoch}: expectedEpoch is the epoch read")
+  }
+  let text = match prop(body, "registry") {
+    Str(t) => t
+    _ => return PaRefused(400, "expected {registry, blobs, expectedEpoch}: registry is its canonical text")
+  }
+  if text.length() > reg::MAX_REGISTRY_BYTES { return PaRefused(413, "the registry is larger than 2 MiB") }
+  match (prop(body, "ask"), prop(body, "blobs")) {
+    (Null, Obj(b)) => PaInstall(text, base_codec::json_stringify(base_codec::json_obj(b)), expected)
+    (Null, Null) => PaInstall(text, "{}", expected)
+    (Str(id), Null) if host_plugins::is_ask_id(id) => PaAsk(host_plugins::Local::InstallAsk(text, id, expected, bare))
+    (Null, _) => PaRefused(400, "expected {registry, blobs, expectedEpoch}: registry is its canonical text")
+    _ => PaRefused(400, "expected {registry, ask, expectedEpoch} for a pending request: its id and no blobs")
+  }
+}
+
+fn Remoting::plugins_route(self : Remoting, ask : host_mesh::MemberAsk, path : String) -> SettingsRouted {
+  let asked = plugins_asked(ask, path, self.plugins.is_some())
+  let plugins = match (asked, self.plugins) {
+    (PaNot, _) => return SettingsNot
+    (PaRefused(status, why), _) => return SettingsAnswered(said(status, why))
+    (_, Some(p)) => p
+    (_, None) => return SettingsAnswered(said(503, "plugins are not available on this station yet; try again shortly"))
+  }
+  let ws = ask.viewer.workspace
+  let kept = match asked {
+    PaRead => plugins.read(ws, ask.bare())
+    PaInstall(text, blobs, expected) => plugins.install(ws, text, blobs, expected, ask.bare())
+    PaClear(of, id) => plugins.clear_quarantine(of, id, ask.bare())
+    PaAsk(local) => plugins.ask_local(ws, local)
+    PaNot | PaRefused(_, _) => false
+  }
+  if kept { SettingsLater } else { SettingsAnswered(said(503, "the station is busy with plugins; try again shortly")) }
+}

@@ -6,7 +6,12 @@ import { devNull } from "node:os";
 import { delimiter, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { Accounts } from "../src/accounts/index.ts";
 import { agyAllowance, agyModelWindows, agyScopeForModel, agyVerify, clipKeepingLinks } from "../src/accounts/agy-quota.ts";
+import { checkConfig } from "../src/accounts/check.ts";
+import { ConfigFile } from "../src/ops/config.ts";
+import { Store } from "../src/store/store.ts";
+import { testClock } from "./hub-fakes.ts";
 import { kiroAuthFromKv, kiroQuota, parseKiroQuota } from "../src/accounts/kiro-quota.ts";
 import { claudeOAuthToken, RefreshLock } from "../src/accounts/oauth.ts";
 import { readClaudeCredentials } from "../src/agents/machine-logins.ts";
@@ -1509,5 +1514,364 @@ describe("what each window is and whose, beside its label for cores from before"
     assert.equal(formatOverageCreditsNotice("zh", "Copilot", { unlimited: false, balance: null, overage: true }), "账号「Copilot」月度额度已用完，开始使用额外预算");
     assert.equal(formatOverageCreditsNotice("en", "Codex", { unlimited: true, balance: null, overage: true }), tr("en", "station.notice.overageCreditsUnlimited", { profile: "Codex" }));
     assert.match(formatOverageCreditsNotice("en", "Codex", { unlimited: false, balance: "12.5" }), /12\.5/);
+  });
+
+  test("background quota poll suppresses onChange and redundant SQLite writes when only checkedAt changes, while recording hour crossings and manual refreshes", async () => {
+    const data = temp("quota-dedup");
+    writeFileSync(
+      join(data, "config.json"),
+      JSON.stringify({
+        profiles: [
+          { id: "cc", runtime: "claude", home: "homes/cc", access: { kind: "subscription" } },
+          { id: "br", runtime: "claude", home: "homes/br", access: { kind: "subscription" }, share: { host: "ws/host", profile: "p-host", from: "lin@example.com" } },
+        ],
+        connects: [],
+      }),
+    );
+    const config = new ConfigFile(data);
+    config.check = checkConfig;
+    const store = Store.open(":memory:", null);
+    const time = testClock();
+    await time.adjust(1_800_000_000_000); // exact hour boundary (divisible by 3_600_000)
+    let usedPercent = 40;
+    let borrowedUsedPercent = 25;
+    let changes = 0;
+    let hubQuotaUpdates = 0;
+    let keepWrites = 0;
+    const origSetStatuses = store.setProfileStatuses.bind(store);
+    store.setProfileStatuses = (...args) => {
+      keepWrites++;
+      return origSetStatuses(...args);
+    };
+    const origSetQuota = store.setProfileQuota.bind(store);
+    store.setProfileQuota = (...args) => {
+      keepWrites++;
+      return origSetQuota(...args);
+    };
+    const accounts = new Accounts({
+      data,
+      store,
+      config,
+      machine: null,
+      clock: time.clock,
+      hub: {
+        accounts: {
+          changed() {},
+          clearCreditCooldown() {},
+        },
+        quotaUpdated() {
+          hubQuotaUpdates++;
+        },
+      } as any,
+      quota: async () => ({
+        state: "ok" as const,
+        detail: null,
+        checkedAt: time.clock.currentTimeMillisUnsafe(),
+        plan: "Max",
+        windows: [{ label: "5 小时", kind: "rolling", minutes: 300, usedPercent, resetsAt: 1_800_018_000_000 }],
+      }),
+      shared: {
+        status: async () => ({
+          check: { state: "ok", detail: "ok", models: null, checkedAt: time.clock.currentTimeMillisUnsafe() },
+          quota: {
+            state: "ok",
+            checkedAt: time.clock.currentTimeMillisUnsafe() + 1000,
+            plan: "Max",
+            windows: [{ label: "5 小时", kind: "rolling", minutes: 300, usedPercent: borrowedUsedPercent, resetsAt: 1_800_018_000_000 }],
+          },
+        }),
+      } as any,
+    });
+    accounts.onChange(() => {
+      changes++;
+    });
+    try {
+      // 1. First background poll establishes baseline -> triggers onChange + hub + SQLite write.
+      await (accounts as any).askQuota("cc", true, false);
+      (accounts as any).flushStatusWrites(true);
+      assert.equal(changes, 1);
+      assert.equal(hubQuotaUpdates, 1);
+      assert.equal(keepWrites, 1);
+      assert.equal((accounts as any).quotas.get("cc")?.checkedAt, 1_800_000_000_000);
+      assert.equal(store.profileQuotaHours(0).filter((h) => h.profile === "cc").length, 1);
+
+      // 2. Second background poll in the same hour with identical quota content -> updates in-memory checkedAt & persists fresh checkedAt to SQLite, while skipping onChange and hub.
+      await time.adjust(10 * 60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      (accounts as any).flushStatusWrites(true);
+      assert.equal((accounts as any).quotas.get("cc")?.checkedAt, 1_800_000_600_000);
+      assert.equal(changes, 1, "unchanged background poll must not emit onChange");
+      assert.equal(hubQuotaUpdates, 1, "unchanged background poll must not notify hub");
+      assert.equal(keepWrites, 2, "unchanged background poll persists fresh checkedAt for restart durability");
+
+      // 3. Background poll across an hour boundary with identical quota content -> records new hour bucket and emits once to wake profilePace; next poll in the same hour stays silent.
+      await time.adjust(60 * 60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      (accounts as any).flushStatusWrites(true);
+      assert.equal((accounts as any).quotas.get("cc")?.checkedAt, 1_800_004_200_000);
+      assert.equal(changes, 2, "hour-crossing poll must emit onChange once to refresh profilePace");
+      assert.equal(hubQuotaUpdates, 2, "hour-crossing poll notifies hub once");
+      assert.equal(keepWrites, 3, "hour-crossing poll writes profile_quota_hours");
+      assert.equal(store.profileQuotaHours(0).filter((h) => h.profile === "cc").length, 2, "new hour bucket recorded");
+
+      await time.adjust(5 * 60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 2, "next unchanged poll in the new hour stays silent");
+      assert.equal(hubQuotaUpdates, 2, "next unchanged poll in the new hour skips hub");
+
+      // 4. Manual refresh (manual=true) with identical content -> emits onChange & notifies hub.
+      await time.adjust(60_000);
+      await (accounts as any).askQuota("cc", true, true);
+      assert.equal(changes, 3, "manual refresh must emit onChange");
+      assert.equal(hubQuotaUpdates, 3, "manual refresh must notify hub");
+
+      // 5. Background poll with changed usedPercent -> emits onChange & notifies hub.
+      usedPercent = 55;
+      await time.adjust(60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 4, "changed quota must emit onChange");
+      assert.equal(hubQuotaUpdates, 4, "changed quota must notify hub");
+
+      // 6. Borrowed profile background checkBorrowed: baseline emits once; identical quota + new checkedAt does NOT emit.
+      const changesBeforeBorrow = changes;
+      const hubBeforeBorrow = hubQuotaUpdates;
+      const brProfile = { id: "br", runtime: "claude", home: "homes/br", access: { kind: "subscription" }, share: { host: "ws/host", profile: "p-host", from: "lin@example.com" } };
+      await (accounts as any).checkBorrowed(brProfile, "zh", true);
+      assert.equal(changes, changesBeforeBorrow + 1, "initial borrowed check emits");
+      assert.equal(hubQuotaUpdates, hubBeforeBorrow + 1);
+
+      await time.adjust(10 * 60_000);
+      await (accounts as any).checkBorrowed(brProfile, "zh", true);
+      assert.equal(changes, changesBeforeBorrow + 1, "unchanged borrowed poll must not emit onChange");
+      assert.equal(hubQuotaUpdates, hubBeforeBorrow + 1, "unchanged borrowed poll must not notify hub");
+
+      borrowedUsedPercent = 30;
+      await time.adjust(10 * 60_000);
+      await (accounts as any).checkBorrowed(brProfile, "zh", true);
+      assert.equal(changes, changesBeforeBorrow + 2, "changed borrowed quota emits onChange");
+      assert.equal(hubQuotaUpdates, hubBeforeBorrow + 2);
+    } finally {
+      await accounts.close();
+      store.close();
+    }
+  });
+
+  test("same-hour unchanged quota persists checkedAt across real SQLite restart and preserves quota.checkedAt > check.checkedAt plan precedence flip", async () => {
+    const data = temp("quota-restart");
+    writeFileSync(
+      join(data, "config.json"),
+      JSON.stringify({
+        profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", access: { kind: "subscription" } }],
+        connects: [],
+      }),
+    );
+    const dbPath = join(data, "station.db");
+    const baseMs = 1_800_000_000_000; // 10:00:00
+    const time1 = testClock();
+    await time1.adjust(baseMs);
+    const config1 = new ConfigFile(data);
+    config1.check = checkConfig;
+    const store1 = Store.open(dbPath, null);
+    let changes1 = 0;
+    const accounts1 = new Accounts({
+      data,
+      store: store1,
+      config: config1,
+      machine: null,
+      clock: time1.clock,
+      quota: async () => ({
+        state: "ok" as const,
+        detail: null,
+        checkedAt: time1.clock.currentTimeMillisUnsafe(),
+        plan: "Max",
+        windows: [{ label: "5 小时", kind: "rolling", minutes: 300, usedPercent: 40, resetsAt: baseMs + 18_000_000 }],
+      }),
+    });
+    accounts1.onChange(() => {
+      changes1++;
+    });
+    try {
+      // 10:00 baseline ok.
+      await (accounts1 as any).askQuota("cc", true, false);
+      assert.equal(changes1, 1);
+
+      // 10:55 same-hour unchanged background poll: must not emit onChange, must persist checkedAt=10:55.
+      await time1.adjust(55 * 60_000);
+      await (accounts1 as any).askQuota("cc", true, false);
+      assert.equal(changes1, 1, "10:55 unchanged poll must not emit onChange");
+    } finally {
+      await accounts1.close();
+      store1.close();
+    }
+
+    // 10:56 restart on the same SQLite DB; 10:57 upstream returns unanswered=true -> must keep 10:55 standing ok (< 30m).
+    const time2 = testClock();
+    await time2.adjust(baseMs + 57 * 60_000);
+    const config2 = new ConfigFile(data);
+    config2.check = checkConfig;
+    const store2 = Store.open(dbPath, null);
+    let mode: "unanswered" | "ok" = "unanswered";
+    let changes2 = 0;
+    const accounts2 = new Accounts({
+      data,
+      store: store2,
+      config: config2,
+      machine: null,
+      clock: time2.clock,
+      quota: async () =>
+        mode === "unanswered"
+          ? { state: "unavailable" as const, detail: "upstream timeout", unanswered: true, checkedAt: time2.clock.currentTimeMillisUnsafe(), windows: [] }
+          : {
+              state: "ok" as const,
+              detail: null,
+              checkedAt: time2.clock.currentTimeMillisUnsafe(),
+              plan: "Max",
+              windows: [{ label: "5 小时", kind: "rolling", minutes: 300, usedPercent: 40, resetsAt: baseMs + 18_000_000 }],
+            },
+    });
+    accounts2.onChange(() => {
+      changes2++;
+    });
+    try {
+      const kept = await (accounts2 as any).askQuota("cc", true, false);
+      assert.equal(kept?.state, "ok", "restarted station must retain 10:55 standing quota on 10:57 unanswered");
+      assert.equal(kept?.checkedAt, baseMs + 55 * 60_000);
+
+      // Plan precedence flip: check=Pro at t+10m (newer than 10:55 quota), then quota=Max at t+15m crosses check.checkedAt -> emits once, then t+20m stays silent.
+      mode = "ok";
+      (accounts2 as any).checks.set("cc", { state: "ok", detail: "ok", models: null, plan: "Pro", checkedAt: baseMs + 60 * 60_000 });
+      const beforeFlip = changes2;
+      await time2.adjust(5 * 60_000); // 11:02 > check@11:00
+      await (accounts2 as any).askQuota("cc", true, false);
+      assert.equal(changes2, beforeFlip + 1, "crossing quota.checkedAt > check.checkedAt must emit onChange");
+
+      await time2.adjust(5 * 60_000); // 11:07 still > check@11:00
+      await (accounts2 as any).askQuota("cc", true, false);
+      assert.equal(changes2, beforeFlip + 1, "subsequent poll with unchanged precedence stays silent");
+    } finally {
+      await accounts2.close();
+      store2.close();
+    }
+  });
+
+  test("sameProfileQuota ignores sub-minute resetsAt and expiry jitter while emitting real shifts and null/0/positive transitions", async () => {
+    const data = temp("quota-resets-jitter");
+    writeFileSync(
+      join(data, "config.json"),
+      JSON.stringify({
+        profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", access: { kind: "subscription" } }],
+        connects: [],
+      }),
+    );
+    const time = testClock();
+    const baseMs = 1_800_000_000_000;
+    await time.adjust(baseMs);
+    const config = new ConfigFile(data);
+    config.check = checkConfig;
+    const store = Store.open(":memory:", null);
+
+    let resetMs: number | null = 1_796_853_599_590;
+    let expiryMs = 1_798_265_880_297;
+    let changes = 0;
+    let hubUpdates = 0;
+    const accounts = new Accounts({
+      data,
+      store,
+      config,
+      machine: null,
+      clock: time.clock,
+      hub: {
+        accounts: {
+          changed() {},
+          clearCreditCooldown() {},
+        },
+        quotaUpdated() {
+          hubUpdates++;
+        },
+      } as any,
+      quota: async () => ({
+        state: "ok" as const,
+        detail: null,
+        checkedAt: time.clock.currentTimeMillisUnsafe(),
+        windows: [{ label: "每周", kind: "weekly", minutes: 10080, usedPercent: 100, resetsAt: resetMs }],
+        scoped: [{ label: "每周 · Fable", kind: "weekly", minutes: 10080, scope: "Fable", usedPercent: 100, resetsAt: resetMs }],
+        resetCount: 1,
+        resetExpiries: [expiryMs],
+        resets: [{ id: "r1", kind: "weekly", left: 1, expiries: [expiryMs], usable: true }],
+      }),
+    });
+    accounts.onChange(() => { changes++; });
+    try {
+      // 1. Baseline emits once.
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 1);
+      assert.equal(hubUpdates, 1);
+
+      // 2. +/-500ms jitter across whole-minute boundary (1796853599590 -> 1796853600504) and expiry jitter stays silent while keeping raw ms.
+      resetMs = 1_796_853_600_504;
+      expiryMs = 1_798_265_879_810;
+      await time.adjust(5 * 60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 1, "sub-minute resetsAt/expiry jitter must not emit onChange");
+      assert.equal(hubUpdates, 1, "sub-minute resetsAt/expiry jitter must not notify hub");
+      assert.equal((accounts as any).quotas.get("cc")?.windows[0]?.resetsAt, 1_796_853_600_504, "raw resetsAt ms preserved");
+
+      // 3. Real +1 minute shift emits onChange.
+      resetMs = 1_796_853_660_000;
+      await time.adjust(5 * 60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 2, "real +1 minute resetsAt shift must emit onChange");
+      assert.equal(hubUpdates, 2);
+
+      // 4. Real +5 hour window reset emits onChange.
+      resetMs = 1_796_871_600_000;
+      await time.adjust(5 * 60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 3, "real +5h resetsAt shift must emit onChange");
+
+      // 5. Distinct sentinel transitions: positive -> null -> 0 -> small positive (1000ms) all emit.
+      resetMs = null;
+      await time.adjust(60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 4, "positive -> null resetsAt must emit");
+
+      resetMs = 0;
+      await time.adjust(60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 5, "null -> 0 resetsAt must emit");
+
+      resetMs = 1000;
+      await time.adjust(60_000);
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, 6, "0 -> small positive resetsAt must emit");
+
+      // 6. Expiry-boundary crossing at fixed clock t: full window moving from t - 410ms (expired/usable) to t + 504ms
+      // (exhausted) and from t - 29s to t + 29s within the same minute bucket MUST emit onChange and hub.quotaUpdated.
+      const boundaryT = 1_800_001_200_000;
+      await time.adjust(boundaryT - time.clock.currentTimeMillisUnsafe());
+      assert.equal(time.clock.currentTimeMillisUnsafe(), boundaryT);
+      resetMs = boundaryT - 410;
+      await (accounts as any).askQuota("cc", true, false);
+      const changesAtExpired = changes;
+      const hubAtExpired = hubUpdates;
+
+      resetMs = boundaryT + 504;
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, changesAtExpired + 1, "crossing now (t-410ms -> t+504ms) must emit onChange");
+      assert.equal(hubUpdates, hubAtExpired + 1, "crossing now (t-410ms -> t+504ms) must notify hub.quotaUpdated");
+
+      resetMs = boundaryT - 29_000;
+      await (accounts as any).askQuota("cc", true, false);
+      const changesAtMinus29 = changes;
+      const hubAtMinus29 = hubUpdates;
+
+      resetMs = boundaryT + 29_000;
+      await (accounts as any).askQuota("cc", true, false);
+      assert.equal(changes, changesAtMinus29 + 1, "crossing now (t-29s -> t+29s) must emit onChange");
+      assert.equal(hubUpdates, hubAtMinus29 + 1, "crossing now (t-29s -> t+29s) must notify hub.quotaUpdated");
+    } finally {
+      await accounts.close();
+      store.close();
+    }
   });
 });

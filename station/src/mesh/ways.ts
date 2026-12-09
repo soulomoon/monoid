@@ -19,6 +19,7 @@ import { meshDir } from "../cloud/state.ts";
 import { wall } from "../ops/fibers.ts";
 import { writePrivateSoon } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
+import { type NoticeCode, code } from "../ops/notice-code.ts";
 import type { PeerCall } from "./bus.ts";
 
 /// How long a station waits before it tries a peer again that it could not bring level, at first; each failure after
@@ -156,6 +157,16 @@ export function waysOf(cloud: Cloud): Ways {
 
 /// Why a change of the ways is refused: what was wrong, said to the one who asked.
 export class WaysRefusal extends Error {}
+
+/// The code of a ways refusal's words (the four a member's POST /ways answers; the agent's relay tools read the text).
+export function waysRefusalCode(text: string): NoticeCode | undefined {
+  if (text === "not a relay's URL: https://host[:port][/path], with no account, query or fragment") return code("station.refused.relay.badUrl");
+  const limit = /^a workspace has at most (\d+) relays of its own$/.exec(text)?.[1];
+  if (limit !== undefined) return code("station.refused.relay.tooMany", { limit: Number(limit) });
+  if (text === "no such way: a registered relay, or ours, lan, tailnet, direct") return code("station.refused.relay.noSuchWay");
+  if (text === "the last relay stays on: the web app and a device new to the workspace reach its stations by relays alone") return code("station.refused.relay.lastOn");
+  return undefined;
+}
 
 /// Whether still.fail's cloud is on http (a local setup), where a relay on http is taken too.
 const insecure = (cloud: Cloud) => (cloud.state?.origin ?? "").startsWith("http:");

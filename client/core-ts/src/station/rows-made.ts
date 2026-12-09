@@ -228,7 +228,10 @@ export const sharedWhole = (me: string, selves: readonly string[], words: Words)
 /// its marks.
 function ownParts(row: J, own: Own): unknown[] {
   const thread = typeof row.thread === "number" ? row.thread : null;
-  if (thread === null) return [row, own.pins.get(row.id)];
+  if (thread === null) {
+    const origin = isObject(row.origin) && typeof row.origin.thread === "number" ? row.origin.thread : null;
+    return origin === null ? [row, own.pins.get(row.id)] : [row, own.pins.get(row.id), own.hidden?.has(origin)];
+  }
   const letGo = (c: unknown) => (isObject(c) ? own.dismissed.has(`${thread}:${get(c, "seq")}`) : null);
   return [row, own.pins.get(row.id), own.reads.get(thread), letGo(row.card), letGo(row.need), letGo(row.decision), own.kept.has(thread), own.hidden?.has(thread), own.muted?.has(thread)];
 }

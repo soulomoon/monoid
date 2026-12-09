@@ -1,12 +1,207 @@
 import "base_codec"
 import "host_connects"
+import "host_mesh"
+import "host_shim"
 import "host_vault"
 import "station_common"
 
+let VAULT_CAPTURE_MS : Int64 = 120000L
+
+fn resolve_vault_peer(plane : Option[host_mesh::PlaneInbox], ws : String, given : String) -> Result[Option[(String, String)], String] {
+  let wanted = given.trim()
+  if wanted == "" { return Ok(None) }
+  let directory = match plane { Some(p) => p; None => return Err("no station " + wanted) }
+  let raw = match directory.list(Some(ws), wanted) {
+    Ok(r) => r
+    Err(_) => return Err("no station " + wanted)
+  }
+  let row = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return Err("no station " + wanted) }
+  match prop(row, "here") {
+    Bool(true) => Ok(None)
+    _ => {
+      let id = field(row, "id")
+      if id == "" { return Err("no station " + wanted) }
+      let name = match optional(field(row, "name")) { Some(n) => n; None => id }
+      Ok(Some((id, name)))
+    }
+  }
+}
+
+fn VaultRuns::resolve_station_in_place(self : VaultRuns, ws : String, args : base_codec::Json) -> Result[Unit, String] {
+  let given = field(args, "station").trim()
+  if given == "" { return Ok(()) }
+  let fields = match args {
+    Obj(fs) => fs
+    _ => return Ok(())
+  }
+  match resolve_vault_peer(self.plane, ws, given)? {
+    None => {
+      base_codec::json_obj_set(fields, "station", base_codec::json_str(""))
+      Ok(())
+    }
+    Some((id, name)) => {
+      base_codec::json_obj_set(fields, "runOn", base_codec::json_obj([("id", base_codec::json_str(id)), ("name", base_codec::json_str(name))]))
+      Ok(())
+    }
+  }
+}
+
+fn capture_elsewhere_on(
+  away_map : Mutex[Map[String, Away]],
+  stopped : AtomicInt,
+  ws : String,
+  session : String,
+  peer_id : String,
+  peer_name : String,
+  command : String,
+  kind : String,
+  ask : (String, base_codec::Json) -> Result[base_codec::Json, String],
+) -> Result[String, String] {
+  let id = "x_" + host_vault::ulid(host_shim::wall_ms())
+  let done : Channel[String] = Channel::new(1)
+  let away = away_map.lock()
+  let stopping = stopped.load() != 0
+  if !stopping { away.set(id, Away::{ station: peer_id, ws: ws, session: session, done: done, remote: None }) }
+  away_map.unlock()
+  if stopping { return Err("the station is stopping: run it again once it is back") }
+  let forget = fn() -> Unit {
+    let m = away_map.lock()
+    let _ = m.remove(id)
+    away_map.unlock()
+  }
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("vault.capture")),
+    ("workspace", base_codec::json_str(ws)),
+    ("session", base_codec::json_str(session)),
+    ("id", base_codec::json_str(id)),
+    ("command", base_codec::json_str(command)),
+    ("under", base_codec::json_str("")),
+    ("timeoutMs", base_codec::json_int64(VAULT_CAPTURE_MS)),
+  ])
+  match ask(peer_id, req) {
+    Err(e) => {
+      forget()
+      return Err(peer_name + " did not start it: " + e + (if from_before(e) { " (a station from before this cannot: update it)" } else { "" }))
+    }
+    Ok(ans) => if !(base_codec::json_get(ans, "started") is Some(Bool(true))) {
+      forget()
+      return Err(peer_name + " did not start it (a station from before this cannot: update it)")
+    }
+  }
+  let raw_res = match done.recv_timeout(VAULT_CAPTURE_MS + 120000L) {
+    Ok(Some(s)) => s
+    _ => {
+      forget()
+      return Err(peer_name + " did not say what the command printed; it may still have run")
+    }
+  }
+  let got = match base_codec::json_parse(raw_res) { Ok(v) => v; Err(_) => base_codec::json_null() }
+  let out_str = match base_codec::json_get(got, "out") { Some(Str(s)) => s; _ => return Err(peer_name + " said nothing of what the command printed") }
+  let err_str = match base_codec::json_get(got, "err") { Some(Str(s)) => s; _ => return Err(peer_name + " said nothing of what the command printed") }
+  let timed_out = match base_codec::json_get(got, "timedOut") {
+    Some(Bool(b)) => b
+    None => false
+    _ => return Err(peer_name + " said nothing of what the command printed")
+  }
+  let too_long = match base_codec::json_get(got, "tooLong") {
+    Some(Bool(b)) => b
+    None => false
+    _ => return Err(peer_name + " said nothing of what the command printed")
+  }
+  let code_opt : Option[Int] = match base_codec::json_get(got, "code") { Some(Num(n, _)) if n.to_int().to_double() == n => Some(n.to_int()); _ => None }
+  let sig = field(got, "signal")
+  if timed_out || code_opt != Some(0) {
+    let end = if timed_out { "it ran too long" } else { match code_opt { Some(c) => "exit code " + c.to_string(); None => "ended by " + sig } }
+    let tail = if err_str.length() > 2000 { err_str.slice(err_str.length() - 2000, err_str.length()) } else { err_str }
+    return Err("The command did not print the secret (" + end + "); nothing was kept. What it said on stderr:\n" + tail)
+  }
+  if too_long {
+    return Err("The command printed more than 64 KB: that is not one secret; nothing was kept.")
+  }
+  let value = if kind == "file" {
+    let raw_b64 = field(got, "raw")
+    if raw_b64 == "" { return Err(peer_name + " cannot read a file as its bytes yet: update it.") }
+    raw_b64
+  } else {
+    out_str
+  }
+  if value == "" { return Err("The secret is empty; nothing was kept.") }
+  Ok(value)
+}
+
+fn VaultRuns::capture_elsewhere_with(
+  self : VaultRuns,
+  ws : String,
+  session : String,
+  peer_id : String,
+  peer_name : String,
+  command : String,
+  kind : String,
+  ask : (String, base_codec::Json) -> Result[base_codec::Json, String],
+) -> Result[String, String] {
+  capture_elsewhere_on(self.away, self.stopped, ws, session, peer_id, peer_name, command, kind, ask)
+}
+
+fn save_secret_non_browser(
+  away : Mutex[Map[String, Away]],
+  stopped : AtomicInt,
+  session : String,
+  ws : String,
+  kind : String,
+  args : base_codec::Json,
+  resolve_peer : (String) -> Result[Option[(String, String)], String],
+  remote_ask : (String, base_codec::Json) -> Result[base_codec::Json, String],
+  do_save : (base_codec::Json) -> Result[host_vault::MutationCard, String],
+) -> Result[host_vault::MutationCard, String] {
+  if base_codec::json_get(args, "browser").is_some() {
+    return Err("browser says where a sign-in is read from: give kind browser")
+  }
+  let given_station = field(args, "station").trim()
+  if given_station != "" {
+    let command = field(args, "command").trim()
+    if command == "" { return Err("give command to read the secret on that station") }
+    let peer_opt = resolve_peer(given_station)?
+    match peer_opt {
+      Some((peer_id, peer_name)) => {
+        let captured = capture_elsewhere_on(away, stopped, ws, session, peer_id, peer_name, command, kind, remote_ask)?
+        let fields = match args {
+          Obj(fs) => {
+            let copy : Array[(String, base_codec::Json)] = []
+            for kv in fs { copy.push(kv) }
+            copy
+          }
+          _ => return Err("invalid save request")
+        }
+        base_codec::json_obj_set(fields, "value", base_codec::json_str(captured))
+        base_codec::json_obj_set(fields, "runOn", base_codec::json_obj([("id", base_codec::json_str(peer_id)), ("name", base_codec::json_str(peer_name))]))
+        return do_save(base_codec::json_obj(fields))
+      }
+      None => ()
+    }
+  }
+  do_save(args)
+}
+
 fn VaultRuns::save_secret(self : VaultRuns, w : World, session : String, caller : host_vault::Caller, home : String, args : base_codec::Json, connected : Option[host_connects::BrowserVault]) -> Result[host_vault::MutationCard,String] {
-  if station_common::ascii_lower(field(args,"kind").trim()) != "browser" {
-    if base_codec::json_get(args,"browser").is_some() { return Err("browser says where a sign-in is read from: give kind browser") }
-    return self.door.save(w,caller,home,args)
+  let kind = station_common::ascii_lower(field(args,"kind").trim())
+  if kind != "browser" {
+    return save_secret_non_browser(
+      self.away,
+      self.stopped,
+      session,
+      caller.workspace,
+      kind,
+      args,
+      fn(given : String) -> Result[Option[(String, String)], String] { resolve_vault_peer(self.plane, caller.workspace, given) },
+      fn(p : String, r : base_codec::Json) -> Result[base_codec::Json, String] {
+        let plane = match self.plane { Some(pl) => pl; None => return Err("this station does not reach the workspace's other stations") }
+        match plane.ask(Some(caller.workspace), p, r, None, allow_rig=true) {
+          Ok(a) => Ok(a.json())
+          Err(e) => Err(e)
+        }
+      },
+      fn(final_args : base_codec::Json) -> Result[host_vault::MutationCard, String] { self.door.save(w, caller, home, final_args) },
+    )
   }
   for key in ["value","command","path","station","oauth"] {
     if base_codec::json_get(args,key).is_some() { return Err("A sign-in is read from the browser. Give hosts and omit "+key+".") }

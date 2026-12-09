@@ -1,0 +1,275 @@
+// Full 10-scenario parity tests for `station/test/feishu-checkpoint.test.ts` against production
+// `FeishuConnector::catch_up_async` and `FeishuThreadsState`.
+
+import "base_codec"
+import "station_common"
+
+fn fcp_item_json(id : String, at_ms : Int64, chat : String = "oc_g") -> base_codec::Json {
+  base_codec::json_obj([
+    ("message_id", base_codec::json_str(id)),
+    ("chat_id", base_codec::json_str(chat)),
+    ("chat_type", base_codec::json_str("p2p")),
+    ("create_time", base_codec::json_str(at_ms.to_string())),
+    ("msg_type", base_codec::json_str("text")),
+    ("body", base_codec::json_obj([("content", base_codec::json_str("{\"text\":\"" + id + "\"}"))])),
+    ("sender", base_codec::json_obj([("id", base_codec::json_str("ou_ada")), ("sender_type", base_codec::json_str("user"))])),
+  ])
+}
+
+fn fcp_page_body(items : Array[base_codec::Json], has_more : Bool, page_token : String = "") -> String {
+  let d : Array[(String, base_codec::Json)] = [
+    ("items", base_codec::json_arr(items)),
+    ("has_more", base_codec::json_bool(has_more)),
+  ]
+  if page_token != "" {
+    d.push(("page_token", base_codec::json_str(page_token)))
+  }
+  base_codec::json_stringify(base_codec::json_obj([("code", base_codec::json_int(0)), ("data", base_codec::json_obj(d))]))
+}
+
+fn fcp_query_param(url : String, name : String) -> String {
+  let q_idx = url.index_of("?")
+  if q_idx < 0 { return "" }
+  let qs = url.slice(q_idx + 1, url.length())
+  for part in qs.split("&") {
+    let eq = part.index_of("=")
+    if eq > 0 && part.slice(0, eq) == name {
+      return part.slice(eq + 1, part.length())
+    }
+  }
+  ""
+}
+
+fn fcp_connector(since_ms : Int64 = 1000L) -> FeishuConnector {
+  let fc = match FeishuConnector::new("cli_test", "secret", FeishuDomain::Feishu, Some("https://feishu.test")) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  if since_ms > 0L {
+    fc.threads.set_seen("fs", "oc_g", since_ms)
+  }
+  fc
+}
+
+fn fcp_http_err(msg : String) -> HttpResponse {
+  HttpResponse::{ status: 0, headers: [], body: Bytes::new(0), redirected: false, error: Some(msg) }
+}
+
+fn fcp_transport(handler : (HttpRequest) -> HttpResponse) -> ConnectTransport {
+  let base = MockNet::new(10000L).transport()
+  ConnectTransport::{
+    ..base,
+    fetch: fn(req : HttpRequest) -> HttpResponse {
+      if station_common::str_contains(req.url, "/tenant_access_token/") {
+        return HttpResponse::ok_text(200, "{\"code\":0,\"tenant_access_token\":\"tok-cp\",\"expire\":7200}")
+      }
+      handler(req)
+    },
+  }
+}
+
+test "parity(feishu-checkpoint): failed message stays recoverable across newer success, restart, and concurrent holds" {
+  // 1. Failed message remains recoverable after newer success and JSON persistence restart.
+  let fc = fcp_connector(since_ms=1000L)
+  let _failed_hold = fc.threads.taking("fs", "oc_g", "om_failed", 2000L)
+  // Newer message succeeds while om_failed is never committed.
+  let later_hold = fc.threads.taking("fs", "oc_g", "om_later", 3000L)
+  fc.threads.commit_taking(later_hold)
+  let saved = fc.threads.to_json_string()
+
+  let fc2 = fcp_connector(since_ms=0L)
+  fc2.threads.load_json_string(saved)
+  let tr = fcp_transport(fn(req : HttpRequest) -> HttpResponse {
+    let start_sec = fcp_query_param(req.url, "start_time")
+    debug_assert(start_sec == "1", "reopened start_time == 1, got " + start_sec)
+    HttpResponse::ok_text(200, fcp_page_body([fcp_item_json("om_failed", 2000L), fcp_item_json("om_later", 3000L)], false))
+  })
+  let recovered : Array[String] = []
+  match fc2.catch_up_async("fs", tr, fn(ev : ChatEvent, done : (Bool) -> Unit) -> Unit {
+    match ev {
+      ChatEvent::Message(m) => { recovered.push(m.ts); done(true) }
+      _ => done(true)
+    }
+  }, fn() -> Unit {}) {
+    Ok(_) => ()
+    Err(e) => panic("catch_up_async failed: " + e)
+  }
+  debug_assert(recovered.length() == 2 && recovered[0] == "om_failed" && recovered[1] == "om_later", "recovered both messages after restart, got len=" + recovered.length().to_string())
+  debug_assert(fc2.threads.conversations("fs") == [("oc_g", 3000L)], "cursor advanced to 3000")
+
+  // 2. Concurrent unfinished/failed delivery blocks checkpoint; committing it advances to 3000.
+  let fc3 = fcp_connector(since_ms=1000L)
+  let h1 = fc3.threads.taking("fs", "oc_g", "om_failed", 2000L)
+  let h2 = fc3.threads.taking("fs", "oc_g", "om_later", 3000L)
+  fc3.threads.commit_taking(h2)
+  debug_assert(fc3.threads.conversations("fs")[0].1 < 2000L, "cursor held below 2000 while h1 pending")
+  fc3.threads.commit_taking(h1)
+  debug_assert(fc3.threads.conversations("fs") == [("oc_g", 3000L)], "cursor advances to 3000 once h1 commits")
+
+  // 3. Concurrent duplicate completing late cannot rewind newer accepted messages.
+  let fc4 = fcp_connector(since_ms=1000L)
+  let dup1 = fc4.threads.taking("fs", "oc_g", "om_dup", 2000L)
+  let dup2 = fc4.threads.taking("fs", "oc_g", "om_dup", 2000L)
+  fc4.threads.commit_taking(dup2)
+  let newer = fc4.threads.taking("fs", "oc_g", "om_later", 3000L)
+  fc4.threads.commit_taking(newer)
+  fc4.threads.commit_taking(dup1)
+  debug_assert(fc4.threads.conversations("fs") == [("oc_g", 3000L)], "late duplicate commit cannot rewind 3000")
+
+  // 4. Failed older delivery rewinds reconnect window, including equal timestamps.
+  let fc5 = fcp_connector(since_ms=3000L)
+  let old_fail = fc5.threads.taking("fs", "oc_g", "om_failed", 2000L)
+  let same_ts = fc5.threads.taking("fs", "oc_g", "om_same_time", 2000L)
+  fc5.threads.commit_taking(same_ts)
+  debug_assert(fc5.threads.conversations("fs")[0].1 < 2000L, "equal timestamp cannot bypass failed hold")
+  fc5.threads.commit_taking(old_fail)
+  debug_assert(fc5.threads.conversations("fs") == [("oc_g", 3000L)], "cursor restores to 3000")
+
+  // 5. Failure of the first timed delivery leaves a reconnect cursor (< 2000 and > 0).
+  let fc6 = fcp_connector(since_ms=0L)
+  let _first_fail = fc6.threads.taking("fs", "oc_g", "om_failed", 2000L)
+  let since = fc6.threads.conversations("fs")[0].1
+  debug_assert(since > 0L && since < 2000L, "first timed failure leaves cursor")
+}
+
+test "parity(feishu-checkpoint): 10-page catch-up limit, boundary checkpoint, multi-chat pre-hold, and failure retries" {
+  // 1. Reaching the 10-page limit checkpoints through-1 (10999) and continues with opaque page_token + original start_time.
+  let fc = fcp_connector(since_ms=1000L)
+  let mut pages = 0
+  let tr1 = fcp_transport(fn(_req : HttpRequest) -> HttpResponse {
+    if pages == 0 {
+      let live_h = fc.threads.taking("fs", "oc_g", "om_live", 20000L)
+      fc.threads.commit_taking(live_h)
+    }
+    pages += 1
+    HttpResponse::ok_text(200, fcp_page_body([fcp_item_json("om_page" + pages.to_string(), 1000L + pages.to_int64() * 1000L)], true, page_token=pages.to_string()))
+  })
+  debug_assert(fc.catch_up_async("fs", tr1, fn(_ev : ChatEvent, done : (Bool) -> Unit) -> Unit { done(true) }, fn() -> Unit {}).is_ok(), "first 10 pages")
+  debug_assert(pages == 10, "stopped at 10 pages")
+  debug_assert(fc.threads.conversations("fs") == [("oc_g", 10999L)], "boundary checkpoint 10999")
+
+  let tr2 = fcp_transport(fn(req : HttpRequest) -> HttpResponse {
+    debug_assert(fcp_query_param(req.url, "start_time") == "1", "continuation keeps original start_time")
+    debug_assert(fcp_query_param(req.url, "page_token") == "10", "continuation sends page_token=10")
+    HttpResponse::ok_text(200, fcp_page_body([
+      fcp_item_json("om_page10", 11000L),
+      fcp_item_json("om_boundary", 11000L),
+      fcp_item_json("om_live", 20000L),
+    ], false))
+  })
+  let rec2 : Array[String] = []
+  debug_assert(fc.catch_up_async("fs", tr2, fn(ev : ChatEvent, done : (Bool) -> Unit) -> Unit {
+    match ev { ChatEvent::Message(m) => rec2.push(m.ts); _ => () }
+    done(true)
+  }, fn() -> Unit {}).is_ok(), "second pass")
+  debug_assert(rec2 == ["om_page10", "om_boundary", "om_live"], "continuation recovered boundary + live")
+  debug_assert(fc.threads.conversations("fs") == [("oc_g", 20000L)], "cursor advanced to 20000")
+
+  // 2. All chats hold their catch-up position before the first chat's request.
+  let fc_multi = fcp_connector(since_ms=1000L)
+  fc_multi.threads.set_seen("fs", "oc_other", 1000L)
+  let tr_fail_first = fcp_transport(fn(req : HttpRequest) -> HttpResponse {
+    let cid = fcp_query_param(req.url, "container_id")
+    if cid == "oc_g" {
+      let live_other = fc_multi.threads.taking("fs", "oc_other", "om_live", 3000L)
+      fc_multi.threads.commit_taking(live_other)
+      return fcp_http_err("first chat unavailable")
+    }
+    fcp_http_err("second chat should not be requested yet")
+  })
+  debug_assert(fc_multi.catch_up_async("fs", tr_fail_first, fn(_ev : ChatEvent, done : (Bool) -> Unit) -> Unit { done(true) }, fn() -> Unit {}).is_err(), "first chat failed")
+  // Both chats must remain at 1000 because both were held before the first request.
+  let mut saw_g = false
+  let mut saw_other = false
+  for c in fc_multi.threads.conversations("fs") {
+    if c.0 == "oc_g" { debug_assert(c.1 == 1000L, "oc_g held at 1000"); saw_g = true }
+    if c.0 == "oc_other" { debug_assert(c.1 == 1000L, "oc_other held at 1000"); saw_other = true }
+  }
+  debug_assert(saw_g && saw_other, "both chats present")
+
+  // 3. Unavailable failed message does not trap 501 later history messages across bounded runs.
+  let fc_big = fcp_connector(since_ms=1000L)
+  let deleted_hold = fc_big.threads.taking("fs", "oc_g", "deleted", 2000L)
+  let live_h = fc_big.threads.taking("fs", "oc_g", "live", 3000L)
+  fc_big.threads.commit_taking(live_h)
+  let tr_big = fcp_transport(fn(req : HttpRequest) -> HttpResponse {
+    let tok_s = fcp_query_param(req.url, "page_token")
+    let from = if tok_s == "" { 0 } else {
+      let mut v = 0
+      for i in 0..<tok_s.length() { v = v * 10 + (tok_s.code_unit_at(i) - 48) }
+      v
+    }
+    let items : Array[base_codec::Json] = []
+    let end = if from + 50 < 501 { from + 50 } else { 501 }
+    for n in from..<end {
+      items.push(fcp_item_json("history_" + n.to_string(), 4000L + n.to_int64() * 1000L))
+    }
+    let more = end < 501
+    HttpResponse::ok_text(200, fcp_page_body(items, more, page_token=if more { end.to_string() } else { "" }))
+  })
+  let seen_hist : Map[String, Bool] = Map::new()
+  for _ in 0..<3 {
+    debug_assert(fc_big.catch_up_async("fs", tr_big, fn(ev : ChatEvent, done : (Bool) -> Unit) -> Unit {
+      match ev { ChatEvent::Message(m) => seen_hist.set(m.ts, true); _ => () }
+      done(true)
+    }, fn() -> Unit {}).is_ok(), "bounded pass")
+  }
+  debug_assert(seen_hist.length() == 501, "all 501 history messages reachable across bounded runs")
+  debug_assert(fc_big.threads.conversations("fs")[0].1 < 2000L, "deleted hold still preserved")
+  fc_big.threads.commit_taking(deleted_hold)
+
+  // 4. Continuation request failure resets expired token; delivery failure retries same page token.
+  for is_req_fail in [true, false] {
+    let fc_cont = fcp_connector(since_ms=1000L)
+    let _del_h = fc_cont.threads.taking("fs", "oc_g", "deleted", 2000L)
+    let mut reject_tok = false
+    let requested : Array[String] = []
+    let tr_cont = fcp_transport(fn(req : HttpRequest) -> HttpResponse {
+      let tok_s = fcp_query_param(req.url, "page_token")
+      requested.push(tok_s)
+      if reject_tok && tok_s != "" {
+        reject_tok = false
+        return fcp_http_err("page token expired")
+      }
+      let from = if tok_s == "" { 0 } else {
+        let mut v = 0
+        for i in 0..<tok_s.length() { v = v * 10 + (tok_s.code_unit_at(i) - 48) }
+        v
+      }
+      let items : Array[base_codec::Json] = []
+      let end = if from + 50 < 502 { from + 50 } else { 502 }
+      for n in from..<end {
+        items.push(fcp_item_json("history_" + n.to_string(), 4000L + n.to_int64() * 1000L))
+      }
+      let more = end < 502
+      HttpResponse::ok_text(200, fcp_page_body(items, more, page_token=if more { end.to_string() } else { "" }))
+    })
+    debug_assert(fc_cont.catch_up_async("fs", tr_cont, fn(_ev : ChatEvent, done : (Bool) -> Unit) -> Unit { done(true) }, fn() -> Unit {}).is_ok(), "first 500")
+    reject_tok = is_req_fail
+    let mut delivery_ok = true
+    let res2 = fc_cont.catch_up_async("fs", tr_cont, fn(_ev : ChatEvent, done : (Bool) -> Unit) -> Unit {
+      delivery_ok = false
+      done(false)
+    }, fn() -> Unit {})
+    if is_req_fail {
+      debug_assert(res2.is_err(), "request failure returns Err")
+    } else {
+      debug_assert(!delivery_ok, "delivery failed")
+    }
+    debug_assert(requested[requested.length() - 1] == "500", "resumed at page_token 500")
+    let before = requested.length()
+    let rec_tail : Array[String] = []
+    for _ in 0..<2 {
+      debug_assert(fc_cont.catch_up_async("fs", tr_cont, fn(ev : ChatEvent, done : (Bool) -> Unit) -> Unit {
+        match ev { ChatEvent::Message(m) => rec_tail.push(m.ts); _ => () }
+        done(true)
+      }, fn() -> Unit {}).is_ok(), "recovery pass")
+    }
+    if is_req_fail {
+      debug_assert(requested[before] == "", "expired token restarts safely from empty token")
+    } else {
+      debug_assert(requested[before] == "500", "failed delivery retries same page 500")
+    }
+    debug_assert(rec_tail.contains("history_500") && rec_tail.contains("history_501"), "recovered tail messages")
+  }
+}

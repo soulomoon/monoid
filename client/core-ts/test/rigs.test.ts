@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { Effect, Result } from "effect";
 import { CoreError, HostError } from "../src/error.ts";
-import { t } from "../src/i18n.ts";
+import { current, setCurrent, t } from "../src/i18n.ts";
 import type { Entry } from "../src/lock.ts";
 import { shortCode } from "../src/lock.ts";
 import { PersonalLock } from "../src/personal-lock.ts";
@@ -64,7 +64,7 @@ const ST2 = "22".repeat(32);
 
 /// A device of `pat`'s with their own lock on it, the workspace as the cloud lists it, and two stations that answer.
 /// `own`: the stations of pat's own lock, where they have any (none: the cloud's, as a core from before).
-function world(own?: ConstructorParameters<typeof PersonalLock>[0]["stations"]) {
+function world(own?: ConstructorParameters<typeof PersonalLock>[0]["stations"], cloudState?: { down: boolean }) {
   const host = new FakeHost();
   host.appKeys = true;
   const sealed = new Map<string, Uint8Array>();
@@ -79,9 +79,10 @@ function world(own?: ConstructorParameters<typeof PersonalLock>[0]["stations"]) 
   const kept = { entries: [] as Entry[] };
   const personal = new PersonalLock({
     host, runner, device: () => Effect.succeed("dd".repeat(32)), label: () => "phone", changed: () => {},
-    cloud: (_sub, method, _path, body) => Effect.sync(() => {
+    cloud: (_sub, method, _path, body) => Effect.suspend(() => {
+      if (cloudState?.down) return Effect.fail(new CoreError("network", "cloud down", 503));
       if (method === "POST") kept.entries = (body as { entries: Entry[] }).entries;
-      return { entries: kept.entries };
+      return Effect.succeed({ entries: kept.entries });
     }),
     ...(own !== undefined ? { stations: own } : {}),
   });
@@ -126,20 +127,23 @@ const call = (name: string, params: unknown) => parseRig(name, params)!;
 
 test("a rig is added by a command that names its person's own lock, begun with the first", async () => {
   const w = world();
+  const prevLang = current();
   try {
     // No lock of their own yet is no step of its own (as a phone's first grant): it is begun as the first is added.
     assert.equal(w.personal.root(SUB), null);
     const made: any = await w.run(w.rigs.run(call("rig.add", { workspace: WS, name: "build-box" })));
     const root = w.personal.root(SUB)!;
     assert.equal(w.personal.standing(SUB), "member");
-    assert.deepEqual(w.cloudAsked, [{ method: "POST", path: `/v1/workspaces/${WS}/rigs/enrollments`, body: { name: "build-box" } }]);
+    assert.deepEqual(w.cloudAsked, [{ method: "POST", path: `/v1/workspaces/${WS}/rigs/enrollments`, body: { name: "build-box", lang: prevLang } }]);
     assert.equal(made.install, `curl -fsSL https://x/install.sh | sh -s -- tok rig:${root}`);
     assert.equal(made.installWindows, `& (irm https://x/install.ps1) tok rig:${root}`);
     assert.equal(made.installDocker, `docker run x tok rig:${root}`);
     assert.equal(made.command, `stillfail station enroll https://x tok --rig ${root}`);
-    // Security mode: the workspace lock's hash first, as a station's command has it.
+    // Security mode: the workspace lock's hash first, as a station's command has it; also forwards active UI language.
     w.lock.locked = true;
+    setCurrent("en");
     const locked: any = await w.run(w.rigs.run(call("rig.add", { workspace: WS, name: "gpu" })));
+    assert.deepEqual(w.cloudAsked[1], { method: "POST", path: `/v1/workspaces/${WS}/rigs/enrollments`, body: { name: "gpu", lang: "en" } });
     assert.equal(locked.install, `curl -fsSL https://x/install.sh | sh -s -- tok LOCKHASH rig:${root}`);
     assert.equal(locked.installDocker, `docker run x tok LOCKHASH rig:${root}`);
     assert.equal(locked.command, `stillfail station enroll https://x tok --lock LOCKHASH --rig ${root}`);
@@ -148,6 +152,7 @@ test("a rig is added by a command that names its person's own lock, begun with t
     const web = await w.runner.run(Effect.result(w.rigs.run(call("rig.add", { workspace: WS, name: "x" }))));
     assert.ok(Result.isFailure(web) && web.failure.code === "rig_app_only");
   } finally {
+    setCurrent(prevLang);
     w.runner.shutdown();
   }
 });
@@ -213,6 +218,15 @@ test("what the rig's person signs here, the rig takes: a grant, 免批准, a gra
     const wire = JSON.parse(JSON.stringify(sent.body));
     assert.deepEqual(await rig.grant(ST1, wire.signed, wire.chain), { until: now + 7200 });
     assert.equal(await rig.refusal(WS, ST1, "sess"), null);
+
+    // Delegated child chat on ST2: card lives on ST1, signed body binds ST2 so ST2 brings it to the rig.
+    const askChild = { rig: RIG, name: "build-box", station: ST2, session: "child-sess", chat: "CHAT/2", title: "Child CI", by: "lee@example.com" };
+    await w.run(w.rigs.run(call("rig.decide", { station: `${WS}/${ST1}`, request: "r1-child", allow: true, timeoutKind: "fixed", timeoutSeconds: 3600, ask: askChild })));
+    const sentChild = w.asked.at(-1)!;
+    assert.deepEqual([sentChild.station, sentChild.path, sentChild.body.signed.body.station, sentChild.body.signed.body.session], [ST1, "/rigs/requests/r1-child/decide", ST2, "child-sess"]);
+    const wireChild = JSON.parse(JSON.stringify(sentChild.body));
+    assert.deepEqual(await rig.grant(ST2, wireChild.signed, wireChild.chain), { until: now + 3600 });
+    assert.equal(await rig.refusal(WS, ST2, "child-sess"), null);
 
     // Refused: nothing signed, the person not asked.
     const quiet = w.asks.n;
@@ -519,21 +533,28 @@ test("rigs.join signs a well-formed JoinBody and forwards it through a station o
   }
 });
 
-test("a rig added where none of pat's lock is known: begun only where the read of their stations heard none", async () => {
-  // (two stations of theirs, one keeping their lock offline, the other keeping none)
+test("a rig added where none of pat's lock is known: fails closed with unanswered station names when Cloud is down, succeeds via Cloud CAS when Cloud confirms empty (FB-126)", async () => {
+  // (two stations of theirs, one offline, the other keeping none)
   const up = { other: false };
+  const cloudState = { down: true };
   const w = world({
     read: () => Effect.succeed([]),
     answered: () => up.other,
+    unanswered: () => (up.other ? [] : ["OtherWS (offline-box)"]),
     bring: () => Effect.succeed(1),
-  } as never);
+  } as never, cloudState);
   try {
     const r = await w.runner.run(Effect.result(w.rigs.run(call("rig.add", { workspace: WS, name: "build-box" }))));
-    assert.ok(Result.isFailure(r) && r.failure.code === "personal_unknown" && r.failure.message === t("core-misc.personal.unknown"), JSON.stringify(r));
-    assert.equal(w.personal.root(SUB), null, "no lock begun");
+    assert.ok(
+      Result.isFailure(r)
+        && r.failure.code === "personal_unknown"
+        && r.failure.message === t("core-misc.personal.unknownStations", { stations: "OtherWS (offline-box)" }),
+      JSON.stringify(r),
+    );
+    assert.equal(w.personal.root(SUB), null, "no lock begun while Cloud is down");
     assert.equal(w.asks.n, 0, "nobody asked");
-    // Every station answering, none keeping one: begun as the rig is added.
-    up.other = true;
+    // Cloud reachable and confirms `entries: []` even while the other station remains offline (FB-126): succeeds.
+    cloudState.down = false;
     await w.run(w.rigs.run(call("rig.add", { workspace: WS, name: "build-box" })));
     assert.equal(w.personal.standing(SUB), "member");
   } finally {

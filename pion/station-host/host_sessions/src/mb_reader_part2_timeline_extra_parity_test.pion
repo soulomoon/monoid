@@ -1,0 +1,325 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "host_native"
+import "reader_data"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+// Wave 3 Part 2 parity tests for:
+// - station/test/mb-reader-timeline.test.ts (Test 1: Claude/Codex chain, zstd .jsonl.zst, partial line, growth/rewrite, back/fresh/unwritten/missing + Test 2: Feishu/Slack agent_identity enrichment)
+// - station/test/mb-reader-outflow-chats.test.ts (explicit ansCard/closedCard/ansNeed/ansSysCard state & attention assertions)
+// - station/test/mb-reader-shared-chats.test.ts (letter-in lastActiveAt bump without changing last, pending_cards_from fallback, said_other_known=0, DROP INDEX entries_edits)
+// - station/test/mb-reader.test.ts (4-step WAL checkpoint incl. concurrent reader holding back checkpointed < log)
+
+fn mb_tl_zstd(client : builders_core::ShellClient, raw : Bytes) -> Bytes {
+  match client.shell_call_wait("zstd.compress", base_codec::json_obj([]), Some(raw)) {
+    Ok((_, Some(b))) => b
+    Ok((_, None)) => panic("zstd.compress returned no bytes")
+    Err(e) => panic("zstd.compress failed: " + e.message)
+  }
+}
+
+test "mb-reader-timeline full: Claude/Codex code-mode chain, .jsonl.zst archive, partial line growth/rewrite, and Feishu/Slack agent_identity enrichment" {
+  let data = mb_c_tmp_dir("mb2-timeline")
+  mb_p2_put(data + "/config.json", "{\"profiles\":[{\"id\":\"own\",\"home\":\"homes/own\"}]}")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+
+  let at = "2026-10-24T00:00:00Z"
+  let claude_sb = StringBuilder::new()
+  // 140 user+assistant pairs = 280 entries (> MARK_EVERY=256) so disk transcript-marks are genuinely written & exercised
+  for i in 0..<140 {
+    claude_sb.write_string("{\"type\":\"user\",\"timestamp\":\"" + at + "\",\"message\":{\"role\":\"user\",\"content\":\"please " + i.to_string() + " 中文\"}}\n")
+    claude_sb.write_string("{\"type\":\"assistant\",\"timestamp\":\"" + at + "\",\"message\":{\"id\":\"m" + i.to_string() + "\",\"content\":[{\"type\":\"text\",\"text\":\"reply " + i.to_string() + "\"}]}}\n")
+  }
+  let half_line = "{\"type\":\"assistant\",\"timestamp\":\"" + at + "\",\"message\":{\"id\":\"h\",\"content\":[{\"type\":\"text\",\"text\":\"half\"}]}}\n"
+  let long_path = data + "/transcripts/claude/-w-long/c1.jsonl"
+  mb_p2_put(long_path, claude_sb.to_string() + half_line.slice(0, 30))
+
+  // Chain: Claude c-old -> Codex x-new with code-mode custom_tool_call
+  mb_p2_put(data + "/transcripts/claude/-w-chain/c-old.jsonl", "{\"type\":\"user\",\"timestamp\":\"" + at + "\",\"message\":{\"role\":\"user\",\"content\":\"old claude\"}}\n")
+  let codex_sb = StringBuilder::new()
+  codex_sb.write_string("{\"type\":\"session_meta\",\"timestamp\":\"" + at + "\",\"payload\":{\"id\":\"x-new\"}}\n")
+  let long_codex = mb_c_repeat("s", 3000)
+  for i in 0..<12 {
+    let txt = if i == 11 { "codex 11 " + long_codex } else { "codex " + i.to_string() }
+    let inp = if i % 2 == 0 {
+      "const a = await tools.exec_command({\\\"cmd\\\":\\\"ls " + i.to_string() + "\\\"}); console.log(a)"
+    } else {
+      "text(await tools.exec_command({\\\"cmd\\\":\\\"ls " + i.to_string() + "\\\"}))"
+    }
+    let out_txt = if i == 11 { long_codex } else { "done" }
+    codex_sb.write_string("{\"type\":\"response_item\",\"timestamp\":\"" + at + "\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + txt + "\"}]}}\n")
+    codex_sb.write_string("{\"type\":\"response_item\",\"timestamp\":\"" + at + "\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"s" + i.to_string() + "\",\"input\":\"" + inp + "\"}}\n")
+    codex_sb.write_string("{\"type\":\"response_item\",\"timestamp\":\"" + at + "\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"s" + i.to_string() + "\",\"output\":\"" + out_txt + "\"}}\n")
+  }
+  let rollout_path = data + "/homes/own/sessions/2026/11/09/rollout-2026-11-09T00-00-00-x-new.jsonl"
+  mb_p2_put(rollout_path, codex_sb.to_string())
+
+  // Compressed .jsonl.zst archive ("old")
+  let old_dir = data + "/transcripts/claude/-w-old"
+  let _ = station_sys::mkdir_p(old_dir)
+  let old_zst = mb_tl_zstd(client, claude_sb.to_string().to_bytes())
+  debug_assert(station_sys::write_file_atomic(old_dir + "/c3.jsonl.zst", old_zst), "write c3.jsonl.zst")
+
+  // Back: c5 -> c6 -> c5 (c5 read last)
+  mb_p2_put(data + "/transcripts/claude/-w-back/c5.jsonl", "{\"type\":\"user\",\"timestamp\":\"" + at + "\",\"message\":{\"role\":\"user\",\"content\":\"from c5\"}}\n")
+  mb_p2_put(data + "/transcripts/claude/-w-back/c6.jsonl", "{\"type\":\"user\",\"timestamp\":\"" + at + "\",\"message\":{\"role\":\"user\",\"content\":\"from c6\"}}\n")
+
+  // Test 2: Feishu + Slack agent_identity enrichment across model switches
+  let feishu_tx = data + "/transcripts/claude/-w-f/c-f1.jsonl"
+  mb_p2_put(
+    feishu_tx,
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-03T08:34:40Z\",\"message\":{\"id\":\"p_fail\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p_fail\",\"name\":\"mcp__stillfail__chat_post\",\"input\":{\"to\":\"oc_demo1/om_root1\",\"text\":\"收到\"}}]}}\n" +
+    "{\"type\":\"user\",\"timestamp\":\"2026-12-03T08:34:41Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p_fail\",\"content\":\"refused\",\"is_error\":true}]}}\n" +
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-03T08:34:44Z\",\"message\":{\"id\":\"p1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p1\",\"name\":\"mcp__stillfail__chat_post\",\"input\":{\"to\":\"oc_demo1/om_root1\",\"text\":\"收到\"}}]}}\n" +
+    "{\"type\":\"user\",\"timestamp\":\"2026-12-03T08:34:45Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p1\",\"content\":\"posted\",\"is_error\":false}]}}\n" +
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-03T08:39:40Z\",\"message\":{\"id\":\"p2\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p2\",\"name\":\"mcp__stillfail__chat_post\",\"input\":{\"to\":\"oc_demo1/om_root1\",\"text\":\"旧进程收尾\"}}]}}\n" +
+    "{\"type\":\"user\",\"timestamp\":\"2026-12-03T08:39:41Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p2\",\"content\":\"posted\",\"is_error\":false}]}}\n" +
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-03T08:42:00Z\",\"message\":{\"id\":\"p3\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p3\",\"name\":\"mcp__stillfail__chat_post\",\"input\":{\"to\":\"oc_demo1/om_root1\",\"text\":\"收到\"}}]}}\n" +
+    "{\"type\":\"user\",\"timestamp\":\"2026-12-03T08:42:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p3\",\"content\":\"posted\",\"is_error\":false}]}}\n" +
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-03T08:43:00Z\",\"message\":{\"id\":\"p4\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p4\",\"name\":\"mcp__stillfail__slack_api\",\"input\":{\"method\":\"chat.postMessage\",\"params\":{\"channel\":\"C0OPS\",\"text\":\"频道播报\"}}}]}}\n" +
+    "{\"type\":\"user\",\"timestamp\":\"2026-12-03T08:43:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p4\",\"content\":\"{\\\"ok\\\":true,\\\"ts\\\":\\\"1727000000.000200\\\"}\",\"is_error\":false}]}}\n" +
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-03T08:44:00Z\",\"message\":{\"id\":\"p5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p5\",\"name\":\"mcp__stillfail__chat_post\",\"input\":{\"to\":\"CHAT/1796288035.970000\",\"text\":\"站内回复\"}}]}}\n" +
+    "{\"type\":\"user\",\"timestamp\":\"2026-12-03T08:44:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p5\",\"content\":\"posted\",\"is_error\":false}]}}\n",
+  )
+
+  let db = mb_c_db()
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    mb2_exec(tx, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id) VALUES('long','ember','long','claude','own','/w/long','long',1,1,'c1'),('chain','ember','chain','codex','own','/w/chain','chain',1,1,'x-new'),('old','ember','old','claude','own','/w/old','old',1,1,'c3'),('unwritten','ember','u','claude','own','/w/u','u',1,1,'c4'),('fresh','ember','f','claude','own','/w/f','f',1,1,NULL),('back','ember','back','claude','own','/w/back','back',1,1,'c5'),('s-feishu','feishu-1','s-feishu','claude','own','/w/f','s-feishu',1,1,'c-f1')")
+    mb2_exec(tx, "INSERT INTO runtime_sessions(session_key,id,runtime,profile,at) VALUES('long','c1','claude','own',1),('chain','c-old','claude','own',1),('chain','x-new','codex','own',2),('old','c3','claude','own',1),('unwritten','c4','claude','own',1),('back','c5','claude','own',1),('back','c6','claude','own',2),('s-feishu','c-f1','claude','own',1)")
+    mb2_exec(tx, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(10,'feishu:feishu-1','oc_demo1','om_root1','Demo',1),(11,'slack:T1','C0OPS','1727000000.000100','Ops',1),(12,'chat','CHAT','1796288035.970000','Demo',1)")
+    mb2_exec(tx, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'s-feishu','feishu-1',1),(11,'s-feishu','slack-1',1),(12,'s-feishu','chat',1)")
+    let opus = "{\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"runtime\":\"claude\"}"
+    let gem = "{\"model\":\"gemini-4-neon\",\"effort\":null,\"runtime\":\"agy\"}"
+    mb2_run(tx, "INSERT INTO entries(thread,n,kind,ts,author_kind,author,agent_identity,text,at) VALUES(10,1,'message','om_1','agent','s-feishu',?1,'收到',1796286884200),(10,2,'message','om_2','agent','s-feishu',?1,'旧进程收尾',1796287180300),(10,3,'message','om_3','agent','s-feishu',?2,'收到',1796287320200),(11,1,'message','1727000000.000200','agent','s-feishu',?2,'频道播报',1796287380100),(12,1,'message','1796288035.970001','agent','s-feishu',?2,'站内回复',1796287440100)", [base_codec::json_str(opus), base_codec::json_str(gem)])
+  })
+
+  let ask_r = fn(rdr : reader_data::Reader, op : String, args : base_codec::Json, lang : String) -> String {
+    let req = base_codec::json_obj([("op", base_codec::json_str(op)), ("args", args), ("lang", base_codec::json_str(lang))])
+    let sig = readops_core::ReadSignals::new()
+    match rdr.answer_in_result(db, op, req, sig) {
+      Ok(reader_data::ReadResult::PreSerialized(t)) => t
+      Ok(reader_data::ReadResult::JsonVal(j)) => sql_db::stringify_json(j)
+      Err(e) => panic("reader(" + op + ") err: " + readops_core::read_error_message(e))
+    }
+  }
+  let page_snapshot = fn(rdr : reader_data::Reader, key : String) -> Array[String] {
+    let out : Array[String] = []
+    out.push(ask_r(rdr, "transcriptState", base_codec::json_obj([("key", base_codec::json_str(key))]), "zh"))
+    let queries : Array[Array[(String, base_codec::Json)]] = [
+      [],
+      [("before", base_codec::json_str("50")), ("limit", base_codec::json_str("10"))],
+      [("before", base_codec::json_str("300")), ("limit", base_codec::json_str("20")), ("brief", base_codec::json_str("1"))],
+      [("after", base_codec::json_str("0")), ("limit", base_codec::json_str("5"))],
+      [("after", base_codec::json_str("260")), ("brief", base_codec::json_str("1"))],
+      [("from", base_codec::json_str("250")), ("to", base_codec::json_str("270")), ("brief", base_codec::json_str("1"))],
+      [("from", base_codec::json_str("40")), ("to", base_codec::json_str("3"))],
+    ]
+    for q in queries {
+      let args : Array[(String, base_codec::Json)] = [("key", base_codec::json_str(key)), ("lang", base_codec::json_str("en"))]
+      for kv in q { args.push(kv) }
+      out.push(ask_r(rdr, "timeline", base_codec::json_obj(args), "en"))
+    }
+    out
+  }
+  let assert_snap_eq = fn(a : Array[String], b : Array[String], label : String) -> Unit {
+    debug_assert(a.length() == b.length(), label + " snap len mismatch")
+    for i in 0..<a.length() {
+      debug_assert(a[i] == b[i], label + " snap[" + i.to_string() + "] mismatch")
+    }
+  }
+
+  // Test 1: persistent Reader r1 — long (280 entries + partial line), chain (Codex code mode), old (.jsonl.zst), back, unwritten, fresh, missing
+  let r1 = reader_data::Reader::new(client, data, "/")
+  let snap_r1 = page_snapshot(r1, "long")
+  debug_assert(snap_r1[0].contains("\"count\":280") && snap_r1[0].contains("\"partial\":\""), "long has 280 entries + partial trailing line: " + snap_r1[0])
+  let tl_chain = ask_r(r1, "timeline", base_codec::json_obj([("key", base_codec::json_str("chain")), ("before", base_codec::json_str("100")), ("limit", base_codec::json_str("100")), ("brief", base_codec::json_str("1")), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(tl_chain.contains("codex 11") && tl_chain.contains("\"inScript\":true") && tl_chain.contains("\"brief\":true"), "chain Codex code mode & brief: " + tl_chain)
+  let ts_old = ask_r(r1, "transcriptState", base_codec::json_obj([("key", base_codec::json_str("old"))]), "zh")
+  debug_assert(ts_old.contains("\"count\":280"), "zstd .jsonl.zst archive decoded to 280 entries: " + ts_old)
+  let tl_back = ask_r(r1, "timeline", base_codec::json_obj([("key", base_codec::json_str("back")), ("before", base_codec::json_str("10")), ("limit", base_codec::json_str("10")), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(tl_back.index_of("from c6") >= 0 && tl_back.index_of("from c5") > tl_back.index_of("from c6"), "back reads current c5 after c6: " + tl_back)
+  let ts_unw = ask_r(r1, "transcriptState", base_codec::json_obj([("key", base_codec::json_str("unwritten"))]), "zh")
+  let ts_fresh = ask_r(r1, "transcriptState", base_codec::json_obj([("key", base_codec::json_str("fresh"))]), "zh")
+  debug_assert(ts_unw == "{\"states\":[]}", "unwritten transcriptState states:[], got " + ts_unw)
+  debug_assert(ts_fresh == "{\"states\":null}", "fresh transcriptState states:null, got " + ts_fresh)
+  debug_assert(match mb_c_read(db, data, "timeline", base_codec::json_obj([("key", base_codec::json_str("missing"))]), "en") { Err((404, m)) => m.contains("unknown session missing"); _ => false }, "missing 404")
+
+  // Verify transcript-marks/<sha1>.json persisted on disk and a fresh Reader r2 matches r1 verbatim
+  let marks_dir = data + "/transcript-marks"
+  let mark_files = match (station_jobs::sys_fs().read_dir)(marks_dir) { Some(f) => f; None => panic("read transcript-marks failed") }
+  debug_assert(mark_files.length() >= 1, "transcript-marks written to disk")
+  let mark_raw = match (station_jobs::sys_fs().read_file)(marks_dir + "/" + mark_files[0]) { Some(s) => s; None => panic("read mark file failed") }
+  debug_assert(mark_raw.contains("\"marks\"") && mark_raw.contains("\"count\""), "mark file has valid JSON structure: " + mark_raw.slice(0, 120))
+  let r2 = reader_data::Reader::new(client, data, "/")
+  assert_snap_eq(page_snapshot(r2, "long"), snap_r1, "reopened r2 from disk marks")
+
+  // Growth on same Reader r1: complete partial line + 130 pairs (+261 entries -> 541), then fresh r2b matches verbatim
+  let grow_sb = StringBuilder::new()
+  grow_sb.write_string(claude_sb.to_string())
+  grow_sb.write_string(half_line)
+  for i in 0..<130 {
+    grow_sb.write_string("{\"type\":\"user\",\"timestamp\":\"" + at + "\",\"message\":{\"role\":\"user\",\"content\":\"grown " + i.to_string() + "\"}}\n")
+    grow_sb.write_string("{\"type\":\"assistant\",\"timestamp\":\"" + at + "\",\"message\":{\"id\":\"g" + i.to_string() + "\",\"content\":[{\"type\":\"text\",\"text\":\"greply " + i.to_string() + "\"}]}}\n")
+  }
+  mb_p2_put(long_path, grow_sb.to_string())
+  let snap_grown = page_snapshot(r1, "long")
+  debug_assert(snap_grown[0].contains("\"count\":541"), "grown transcript count=541: " + snap_grown[0])
+  let r2b = reader_data::Reader::new(client, data, "/")
+  assert_snap_eq(page_snapshot(r2b, "long"), snap_grown, "reopened r2b after growth")
+
+  // Rewrite shorter (265 entries > MARK_EVERY=256): same Reader r1 resets & re-marks, fresh r3 matches verbatim
+  let short_sb = StringBuilder::new()
+  for i in 0..<265 {
+    short_sb.write_string("{\"type\":\"user\",\"timestamp\":\"" + at + "\",\"message\":{\"role\":\"user\",\"content\":\"short" + i.to_string() + "\"}}\n")
+  }
+  let short_text = short_sb.to_string()
+  mb_p2_put(long_path, short_text)
+  let snap_short = page_snapshot(r1, "long")
+  debug_assert(snap_short[0].contains("\"count\":265"), "rewritten shorter transcript count=265: " + snap_short[0])
+  let r3 = reader_data::Reader::new(client, data, "/")
+  assert_snap_eq(page_snapshot(r3, "long"), snap_short, "reopened r3 after shorter rewrite")
+
+  // Disk-marks reuse proof (mb-reader-timeline.test.ts:213-230):
+  // Clear marks, read with r4 (writes marks), overwrite first line keeping exact byte length,
+  // then fresh r5 must reuse on-disk marks (returning identical state & post-mark pages as r4, not re-reading from byte 0)
+  let _ = (station_jobs::sys_fs().remove_dir_all)(marks_dir)
+  let r4 = reader_data::Reader::new(client, data, "/")
+  let r4_state = ask_r(r4, "transcriptState", base_codec::json_obj([("key", base_codec::json_str("long"))]), "zh")
+  let r4_tail = ask_r(r4, "timeline", base_codec::json_obj([("key", base_codec::json_str("long")), ("after", base_codec::json_str("256")), ("limit", base_codec::json_str("20")), ("lang", base_codec::json_str("en"))]), "en")
+  let nl = short_text.index_of("\n")
+  debug_assert(nl > 0, "first line newline found")
+  mb_p2_put(long_path, mb_c_repeat("x", nl) + short_text.slice(nl, short_text.length()))
+  let r5 = reader_data::Reader::new(client, data, "/")
+  let r5_state = ask_r(r5, "transcriptState", base_codec::json_obj([("key", base_codec::json_str("long"))]), "zh")
+  let r5_tail = ask_r(r5, "timeline", base_codec::json_obj([("key", base_codec::json_str("long")), ("after", base_codec::json_str("256")), ("limit", base_codec::json_str("20")), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(r5_state == r4_state, "r5 reuses on-disk marks instead of re-reading mutated line 0: r5=" + r5_state + " r4=" + r4_state)
+  debug_assert(r5_tail == r4_tail, "r5 post-mark tail matches r4 verbatim")
+
+  // Test 2: Feishu + Slack agent_identity enrichment across model switches
+  let tl_f = mb_c_read_ok(db, data, "timeline", base_codec::json_obj([("key", base_codec::json_str("s-feishu")), ("before", base_codec::json_str("50")), ("limit", base_codec::json_str("50")), ("lang", base_codec::json_str("zh"))]), "zh")
+  let tl_fj = match base_codec::json_parse(tl_f) { Ok(j) => j; Err(e) => panic(e) }
+  let f_entries = match base_codec::json_get(tl_fj, "entries") { Some(Arr(a)) => a; _ => panic("expected entries") }
+  let find_call = fn(cid : String) -> base_codec::Json {
+    for e in f_entries {
+      match base_codec::json_get(e, "callId") { Some(Str(s)) if s == cid => return e; _ => () }
+    }
+    panic("callId not found: " + cid)
+  }
+  let model_of = fn(e : base_codec::Json) -> String {
+    match base_codec::json_get(e, "agentIdentity") {
+      Some(id) => match base_codec::json_get(id, "model") { Some(Str(m)) => m; _ => "" }
+      None => ""
+    }
+  }
+  debug_assert(model_of(find_call("p_fail")) == "", "p_fail refused call gets no agentIdentity")
+  debug_assert(model_of(find_call("p1")) == "claude-opus-5-5", "p1 pre-switch Feishu keeps Opus 5.5")
+  debug_assert(model_of(find_call("p2")) == "claude-opus-5-5", "p2 mid-switch Feishu keeps Opus 5.5")
+  debug_assert(model_of(find_call("p3")) == "gemini-4-neon", "p3 post-switch repeated text matches Gemini 4 Neon")
+  debug_assert(model_of(find_call("p4")) == "gemini-4-neon", "p4 channel-only slack_api gets Gemini 4 Neon")
+  debug_assert(model_of(find_call("p5")) == "", "p5 own CHAT post is not enriched")
+
+  db.close()
+  host_native::release_shell()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "mb-reader-outflow-chats & mb-reader-shared-chats exact: ansCard/closedCard/ansNeed/ansSysCard states and letter-in lastActiveAt bump" {
+  let db = mb_c_db()
+  let dir = mb_c_tmp_dir("mb2-outflow-shared-exact")
+  mb_c_write(dir + "/config.json", "{\"connects\":[]}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let now = 1796519064000L
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    for k in ["ansCard", "closedCard", "ansNeed", "ansSysCard", "both"] {
+      mb2_run(tx, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,created_by) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1000,'w','p@x')", [base_codec::json_str(k)])
+    }
+    mb2_exec(tx, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'chat','CHAT','ansCard','Answered Card','p@x',1),(2,'chat','CHAT','closedCard','Closed Card','p@x',1),(3,'chat','CHAT','ansNeed','Answered Need','p@x',1),(4,'chat','CHAT','ansSysCard','Answered With System Card','p@x',1),(5,'chat','CHAT','both','Both','p@x',1)")
+    mb2_exec(tx, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'ansCard','ember',1),(2,'closedCard','ember',1),(3,'ansNeed','ember',1),(4,'ansSysCard','ember',1),(5,'both','ember',1)")
+    mb2_exec(tx, "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES(1,1,'1','message','agent','ansCard','pick',2600,'{\"type\":\"options\",\"options\":[{\"label\":\"Go\"}],\"assignee\":\"boss@x\"}'),(1,2,'2','message','person','boss@x','Go',2620,NULL),(2,1,'3','message','agent','closedCard','pick',2700,'{\"type\":\"options\",\"options\":[{\"label\":\"Skip\",\"action\":\"close\"}],\"assignee\":\"boss@x\"}'),(3,1,'4','message','agent','ansNeed','which env?',2800,NULL),(3,2,'5','message','person','p@x','prod',2820,NULL),(4,1,'6','message','agent','ansSysCard','approve vault',2900,'{\"vault\":{\"request\":\"req_2\"},\"assignee\":\"sec2@x\"}'),(4,2,'7','message','agent','ansSysCard','pick too',2910,'{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}],\"assignee\":\"boss@x\"}'),(4,3,'8','message','person','boss@x','Yes',2930,NULL),(5,1,'9','message','person','p@x','hello',1000,NULL)")
+    mb2_exec(tx, "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need,about_thread,about_n,about_ts) VALUES('ac1','ansCard','input',2590,2610,'completed','need_decision',NULL,1,1,'x'),('cc1','closedCard','input',2690,2710,'completed','need_decision',NULL,2,1,'x'),('an1','ansNeed','input',2790,2810,'completed','need_help','a key',3,1,'x'),('as1','ansSysCard','input',2890,2920,'completed','need_decision',NULL,4,2,'x')")
+    mb2_exec(tx, "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(2,1,'boss@x',2720)")
+  })
+  debug_assert(builders_index::outflow_install(db).is_ok(), "outflow_install")
+  for _ in 0..<20 {
+    if (match builders_index::outflow_step(db, "all") { Ok(v) => v; Err(e) => panic(mb2_step_err(e)) }) { break }
+  }
+  let oc_raw = mb_c_read_ok(db, dir, "outflowChats", base_codec::json_obj([("since", base_codec::json_int(0)), ("ws", base_codec::json_obj([("workspace", base_codec::json_str("w")), ("home", base_codec::json_bool(false))]))]), "en")
+  let oc_j = match base_codec::json_parse(oc_raw) { Ok(j) => j; Err(e) => panic(e) }
+  let oc_chats = match base_codec::json_get(oc_j, "chats") { Some(Arr(a)) => a; _ => panic("expected chats") }
+  let find_th = fn(tid : Int) -> base_codec::Json {
+    for c in oc_chats {
+      match base_codec::json_get(c, "thread") { Some(Num(v, _)) if v.to_int() == tid => return c; _ => () }
+    }
+    panic("thread not found: " + tid.to_string())
+  }
+  let state_of = fn(c : base_codec::Json) -> String { match base_codec::json_get(c, "state") { Some(Str(s)) => s; _ => "" } }
+  let has_att = fn(c : base_codec::Json) -> Bool { base_codec::json_get(c, "attention").is_some() }
+  debug_assert(state_of(find_th(1)) == "working" && !has_att(find_th(1)), "ansCard working & no attention")
+  debug_assert(state_of(find_th(2)) == "ended" && !has_att(find_th(2)), "closedCard ended & no attention")
+  debug_assert(state_of(find_th(3)) == "working" && !has_att(find_th(3)), "ansNeed working & no attention")
+  let c4 = find_th(4)
+  debug_assert(state_of(c4) == "need_human" && sql_db::stringify_json(match base_codec::json_get(c4, "attention") { Some(a) => a; None => base_codec::json_null() }) == "{\"kind\":\"need\",\"waitsFor\":[\"sec2@x\"],\"note\":null,\"card\":\"secret\"}", "ansSysCard need_human with secret card")
+
+  // sharedChats: letter-in bumps lastActiveAt without changing last; survives pending_cards_from & DROP INDEX entries_edits
+  let viewer = base_codec::json_obj([("email", base_codec::json_str("p@x")), ("workspace", base_codec::json_str("w")), ("home", base_codec::json_bool(true))])
+  let task_at = now + 10L
+  mb2_run(db, "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(5,1,'letter-in','agent','both','task',?1,'{\"way\":\"in\",\"title\":\"Other chat\",\"link\":null}')", [base_codec::json_int64(task_at)])
+  mb2_exec(db, "INSERT INTO letter_deliveries(thread,n,session) VALUES(5,1,'both')")
+  let sc_raw = mb_c_read_ok(db, dir, "sharedChats", base_codec::json_obj([("viewer", viewer), ("sessions", base_codec::json_null()), ("threads", base_codec::json_null())]), "en")
+  debug_assert(sc_raw.contains("\"lastActiveAt\":" + task_at.to_string()) && sc_raw.contains("\"text\":\"hello\""), "letter-in bumps lastActiveAt while preserving last text")
+  mb2_exec(db, "UPDATE pending_cards_from SET entry=1000000000; DELETE FROM pending_cards; UPDATE thread_state SET said_other_known=0; DELETE FROM said_state_guard; DROP INDEX IF EXISTS entries_edits;")
+  let sc_after = mb_c_read_ok(db, dir, "sharedChats", base_codec::json_obj([("viewer", viewer), ("sessions", base_codec::json_null()), ("threads", base_codec::json_null())]), "en")
+  debug_assert(sc_after.contains("\"text\":\"hello\""), "sharedChats survives legacy pending_cards_from, said_other_known=0, and DROP INDEX entries_edits")
+
+  db.close()
+  host_native::release_shell()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "mb-reader WAL 4-step checkpoint: >=1500 pages, idempotent empty, held back by concurrent reader, then released" {
+  let dir = mb_c_tmp_dir("mb2-wal-4step")
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  mb2_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE filler(a TEXT);")
+  let big = mb_c_repeat("x", 4000)
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    for _ in 0..<1500 {
+      mb2_run(tx, "INSERT INTO filler(a) VALUES(?1)", [base_codec::json_str(big)])
+    }
+  })
+  let reader = reader_data::Reader::new(builders_core::ShellClient::new(), dir, "/")
+  let ck = fn() -> (Int, Int, Int) {
+    let j = match reader.checkpoint(false) { Ok(v) => v; Err(e) => panic(readops_core::read_error_message(e)) }
+    let busy = match base_codec::json_get(j, "busy") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    let log = match base_codec::json_get(j, "log") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    let done = match base_codec::json_get(j, "checkpointed") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    (busy, log, done)
+  }
+  let s1 = ck()
+  debug_assert(s1.1 >= 1500 && s1.2 == s1.1, "step 1: >=1500 pages all checkpointed, got " + s1.1.to_string() + "/" + s1.2.to_string())
+  let s2 = ck()
+  debug_assert(s2.0 == s1.0 && s2.1 == s1.1 && s2.2 == s1.2, "step 2: idempotent when nothing new")
+  // Step 3: concurrent read snapshot holds back new writes in WAL
+  let other = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let held_res = other.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[(Int, Int, Int), readops_core::ReadError] {
+    let _ = other.first("SELECT COUNT(*) FROM filler", [])
+    let big_y = mb_c_repeat("y", 4000)
+    mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+      for _ in 0..<20 { mb2_run(tx, "INSERT INTO filler(a) VALUES(?1)", [base_codec::json_str(big_y)]) }
+    })
+    Ok(ck())
+  })
+  let s3 = match held_res { Ok(v) => v; Err(e) => panic(readops_core::read_error_message(e)) }
+  debug_assert(s3.2 < s3.1, "step 3: held back by concurrent reader (checkpointed < log): " + s3.2.to_string() + " < " + s3.1.to_string())
+  other.close()
+  let s4 = ck()
+  debug_assert(s4.2 == s4.1, "step 4: released after reader closes (checkpointed == log): " + s4.2.to_string() + " == " + s4.1.to_string())
+  reader.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

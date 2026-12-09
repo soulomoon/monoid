@@ -1,4 +1,4 @@
-// Slack, Feishu, Group, and Comma connects, tokens, flows, and candidates.
+// Slack, Feishu, WeChat, Group, and Comma connects, tokens, flows, and candidates.
 import { map, opt, struct, vec, type Shape } from "./dsl.ts";
 
 export const CONNECT_SHAPES: Record<string, Shape> = {
@@ -46,6 +46,7 @@ export const CONNECT_SHAPES: Record<string, Shape> = {
     ["workerBindOn", opt("bool"), { doc: "A Comma connect's Workers on a run of their own (`workerBind`, picked as `connect-worker:<id>`), or as\n`bind` says (false, as its Routers always are); absent where its station takes none (core)." }],
     ["slack", "SlackTokens", { doc: "A Slack connect's tokens, masked (empty for another kind: a station sends them for clients from before)." }],
     ["feishu", opt("FeishuApp"), { doc: "A Feishu (Lark) connect's app; absent for another kind." }],
+    ["weixin", opt("WeixinConnect"), { doc: "A personal WeChat (ClawBot / iLink) connect; absent for another kind." }],
     ["group", opt("GroupConnect"), { doc: "A group connect's server and who it is there; absent for another kind." }],
     ["connection", "ConnectState"],
     ["createdBy", opt("Owner")],
@@ -107,6 +108,23 @@ export const CONNECT_SHAPES: Record<string, Shape> = {
     ["directThreads", opt("bool"), { doc: "A direct chat in threads: each message there begins one, its own conversation, answered in it." }],
     ["console", opt("String"), { doc: "The app's page in the developer console (core)." }],
   ], { doc: "A Feishu (or Lark) connect's app." }),
+  WeixinConnect: struct([
+    ["botId", opt("String"), { doc: "The iLink bot account id returned by QR login." }],
+    ["baseUrl", opt("String"), { doc: "The iLink API base URL for this bot." }],
+    ["botName", opt("String"), { said: true, doc: "Display name for the WeChat bot." }],
+    ["userId", opt("String"), { doc: "The bound WeChat user id returned by QR login." }],
+    ["hasToken", "bool", { default: true, doc: "Whether a bot token is saved (never exposed to clients)." }],
+  ], { doc: "A personal WeChat (ClawBot / iLink) connect." }),
+  WeixinRegistration: struct([
+    ["id", "String"],
+    ["url", "String", { doc: "The iLink QR code URL to scan with WeChat." }],
+    ["expiresAt", "i64", { client: "I54" }],
+    ["state", "String", { doc: "waiting | scanned | verify | done | expired | failed" }],
+    ["error", opt("String"), { said: true }],
+    ["botId", opt("String")],
+    ["connectId", opt("String")],
+    ["rebindConnectId", opt("String")],
+  ], { doc: "A WeChat (ClawBot / iLink) bot being bound by scanning, as its station follows it: only its starter sees it." }),
   GroupConnect: struct([
     ["server", "String", { doc: "The IM server's endpoint id (64 hex)." }],
     ["relays", vec("String"), { doc: "The relays the server is on." }],
@@ -155,6 +173,19 @@ export const CONNECT_SHAPES: Record<string, Shape> = {
     ["error", opt("String"), { said: true, doc: "Why adding it failed: tried again with `create`." }],
     ["connect", opt("String"), { doc: "The connect added: its page is opened." }],
   ], { doc: "The Feishu path of the connect wizard." }),
+  ConnectWeixinFlow: struct([
+    ["rebind", opt("String"), { doc: "An existing WeChat connect id being re-bound; absent when adding a new connect." }],
+    ["code", "String", { doc: "Verification code typed when WeChat requires verification." }],
+    ["needsVerify", "bool", { doc: "True while the registration waits for a verification code." }],
+    ["canVerify", "bool", { doc: "True when a non-empty verification code can be submitted." }],
+    ["registration", opt("WeixinRegistration"), { doc: "The WeChat binding under way (as the overview has it, else as it was started)." }],
+    ["qr", opt("QrCode"), { doc: "Its link as a QR code, while waiting or scanned." }],
+    ["stateText", opt("String"), { doc: "Where the scanning stands, in words." }],
+    ["failed", "bool", { doc: "It ended without binding (expired, failed): started again with `register`." }],
+    ["creating", "bool", { doc: "The connect is being added (on its own once bound)." }],
+    ["error", opt("String"), { said: true, doc: "Why binding or adding it failed." }],
+    ["connect", opt("String"), { doc: "The connect added or rebound: its page is opened." }],
+  ], { doc: "The WeChat path of the connect wizard." }),
   ConnectGroupFlow: struct([
     ["server", "String", { doc: "The server's endpoint id, as typed." }],
     ["relays", "String", { doc: "Its relays as typed, one a line." }],
@@ -199,6 +230,7 @@ export const CONNECT_SHAPES: Record<string, Shape> = {
     ["stationName", "String", { said: true }],
     ["connect", "Connect"],
     ["hubHosted", opt("bool"), { skipNone: true }],
+    ["offline", opt("bool"), { skipNone: true, doc: "Its station is down: the stations up know it of their connect directory (`connectDirectory`), never one the Hub runs." }],
   ], { doc: "A connect as a list shows it (the `connects` topic: 连接, the settings' row): what its row draws and nothing else.\nIts page is the `connect` topic's (ConnectView): each of a list's items had its sessions, and every session of its\nruntime on its station whole as one it could deliver into (1.5 MB of a workspace of real size, 2026-11-10), again\nas a session changed." }),
   ConnectView: struct([
     ["station", "String"],
@@ -213,12 +245,37 @@ export const CONNECT_SHAPES: Record<string, Shape> = {
     ["hubConnectorsAvailable", opt("bool"), { skipNone: true }],
     ["hubCanManage", opt("bool"), { skipNone: true }],
     ["hubCanResume", opt("bool"), { skipNone: true }],
+    ["offline", opt("bool"), { skipNone: true, doc: "Its station is down: what follows is the connect directory's, and its sessions are not known." }],
+    ["origin", opt("String"), { skipNone: true, doc: "Where it was made (an offline one's `<directoryId>@<origin>`, the id it keeps when taken over)." }],
+    ["directoryId", opt("String"), { skipNone: true }],
+    ["epoch", opt("i64"), { client: "I54", skipNone: true }],
+    ["canTakeover", opt("bool"), { skipNone: true, doc: "The viewer is an owner or admin and a full station is up to take it over." }],
+    ["targets", opt(vec("ConnectTarget")), { skipNone: true, doc: "The full stations up it may be taken over to." }],
     ["runtimeChanges", "bool", { default: true, doc: "Its station lets its runtime change (one from before keeps it on the runtime it was made with)." }],
+    ["auto", opt("ConnectAuto"), { doc: "Its run chosen by how demanding a new conversation's first message is (station sessions/model-tiers.ts):\nabsent where its station takes none, or it has no decision model and none is on." }],
+    ["defaultVisibility", opt("String"), { doc: "Whether its new conversations show in the lists (station sessions/visibility.ts): `show`, `hide` (kept\nin the hidden view) or `auto` (a decision model asked of each first message; offered where `auto` lists a model).\nA Comma connect's Workers' alone. Absent from a station before it, which offers no such setting." }],
     ["sessions", vec("Session"), { doc: "Its latest dozen." }],
     ["bound", opt("Session"), { doc: "The one it delivers into (single-session)." }],
     ["running", "i64", { client: "I54" }],
     ["changes", vec("ModeChange"), { doc: "The ways it could be switched to: every session in one, one each, and one waiting for an @ or not." }],
   ], { doc: "One connect's page (the `connect` topic): its sessions, the one it delivers into, the ways it could change. Those\nit could deliver into instead are `connectCandidates`', which only its choice of a session reads." }),
+  ConnectTarget: struct([
+    ["station", "String"],
+    ["stationName", "String", { said: true }],
+  ], { doc: "A full station up a connect may go to." }),
+  ConnectAuto: struct([
+    ["models", vec("ConnectAutoModel"), { doc: "The decision models its station verified now, one of which the automatic run asks." }],
+    ["run", opt("ConnectAutoRun"), { doc: "Its own automatic run (`bind.auto`), each tier's model picked as `connect-tier:<id>:<tier>`." }],
+    ["worker", opt("ConnectAutoRun"), { doc: "A Comma connect's Workers' (`workerBind.auto`), each tier's as `connect-worker-tier:<id>:<tier>`." }],
+  ], { doc: "A connect's automatic run as its page shows it (ConnectView `auto`)." }),
+  ConnectAutoModel: struct([
+    ["id", "String"],
+    ["name", "String", { said: true }],
+  ]),
+  ConnectAutoRun: struct([
+    ["decisionModel", "String"],
+    ["decisionName", "String", { said: true, doc: "Its decision model as people call it." }],
+  ]),
   ConnectCandidates: struct([
     ["candidates", vec("ConnectCandidate"), { doc: "Its station's sessions of its runtime, the latest first." }],
   ], { doc: "What a single-session connect's choice of the session it delivers into lists (the `connectCandidates` topic,\nasked by its page while that choice can be opened, so it opens on them)." }),
@@ -288,9 +345,10 @@ export const CONNECT_SHAPES: Record<string, Shape> = {
     ["chosen", opt("SlackTeam")],
     ["made", opt("MadeSlackApp")],
     ["pick", opt("PickView")],
-    ["platform", opt("String"), { doc: "slack | feishu | comma | group, once chosen." }],
-    ["platforms", vec("String"), { doc: "What the station connects to (feishu, comma, group only where it has their connect)." }],
+    ["platform", opt("String"), { doc: "slack | feishu | weixin | comma | group, once chosen." }],
+    ["platforms", vec("String"), { doc: "What the station connects to (feishu, weixin, comma, group only where it has their connect)." }],
     ["feishu", opt("ConnectFeishuFlow")],
+    ["weixin", opt("ConnectWeixinFlow")],
     ["comma", opt("ConnectCommaFlow")],
     ["group", opt("ConnectGroupFlow")],
     ["modeWords", "ModeWords", { doc: "How the ways its conversations become sessions are said, as its platform says them." }],

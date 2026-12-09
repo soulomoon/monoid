@@ -52,8 +52,11 @@ export const routes = ({ events, sessionExists, store }: Tools): Route[] => [
       // `overviewPatch=1`: client accepts top-level `overview-patch` deltas after its baseline; `runtime-compat.ts`
       // projects `overview-patch` frames with the same `Overview` rules as full `overview`, so clients behind the
       // station's newest runtime list stay on incremental patches instead of falling back to full broadcasts.
+      // `profilePatch=1` (orthogonal to `overviewPatch=1` for backward compat): client also accepts per-profile
+      // `profilesPatch.set` deltas inside `overview-patch` when the profile list order and IDs are unchanged.
       const overviewPatch = param(r, "overviewPatch") === "1";
-      return events.open(r.viewer, langOf(param(r, "lang") ?? r.lang), param(r, "host") === "1", live, logs, param(r, "since") ?? null, param(r, "brief") === "1", logins, running, spare, overviewPatch, { noping: param(r, "noping") === "1", signal: r.signal, hub: r.hubEvents });
+      const profilePatch = overviewPatch && param(r, "profilePatch") === "1";
+      return events.open(r.viewer, langOf(param(r, "lang") ?? r.lang), param(r, "host") === "1", live, logs, param(r, "since") ?? null, param(r, "brief") === "1", logins, running, spare, overviewPatch, { noping: param(r, "noping") === "1", signal: r.signal, hub: r.hubEvents, profilePatch });
     },
   },
 ];

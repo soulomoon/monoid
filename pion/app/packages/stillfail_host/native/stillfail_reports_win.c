@@ -5,8 +5,12 @@
 // `apps/mbui` is deleted.
 //
 // A build without PostHog's key (RCDATA "MBUI_ENV" `STILLFAIL_POSTHOG_KEY`, read through `invar/packages/host`'s
-// `mb_win_env`) sends nothing and answers `hello` 0 and `reporting` -1. When the person turns 「发送使用统计和错误报告」
-// off (persisted in `<app_data_dir>/reports.json` beside `core/`), events are dropped.
+// `mb_win_env`) sends nothing to PostHog and answers `hello` 0 and `reporting` -1; it still writes crash and hang
+// records (unless `reports.json` says reports are off), which the next launch's `crash_pending` and `host_detail`
+// (`pion_sf_win_detail`) tell Cloud Trace and then deletes, as PostHog's flush deletes those it sent. When the person
+// turns 「发送使用统计和错误报告」 off (persisted in `<app_data_dir>/reports.json` beside `core/`), events are dropped.
+// Past structured exceptions, abort() (std::terminate's end), a pure virtual call, a C runtime's invalid parameter and
+// a stack overflow are recorded too (`sf_win_install_monitoring`), with no heap allocated as the process ends.
 //
 // Pure C (-Wall -Wextra -Werror) with Windows system libraries only (winhttp, advapi32, bcrypt, shell32, ole32, user32).
 // Define SF_REPORTS_PURE to compile only the pure JSON/UUID/timestamp/UTF-8 logic for unit tests
@@ -17,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef SF_REPORTS_PURE
+#if !defined(SF_REPORTS_PURE) && defined(_WIN32)
 // `boot_ready` (`packages/stillfail`'s `run_app`, once the core answered `accounts` with no fatal) marks the app
 // ready for invar's Windows updater (`mb_host_update_mark_ready` in `invar/packages/host/native/win_update.h`).
 extern void mb_host_update_mark_ready(void);
@@ -500,6 +504,14 @@ typedef struct {
   int report_count;
 } sf_win_wd_state;
 
+// What ends a process past structured exceptions, recorded as crashes of these codes (customer-defined: bit 29). The
+// first and last are also what the core's engine raises for its own C runtime's abort() and std::terminate()
+// (client/hermes-host/engine/engine.cpp `kAbortCode`, `kTerminateCode`: keep them the same).
+#define SF_WIN_CODE_SIGABRT 0xE05F0001u
+#define SF_WIN_CODE_PURECALL 0xE05F0002u
+#define SF_WIN_CODE_INVALID_PARAM 0xE05F0003u
+#define SF_WIN_CODE_TERMINATE 0xE05F0004u
+
 static const char *sf_win_exception_name(uint32_t code) {
   switch (code) {
     case 0xC0000005u: return "EXCEPTION_ACCESS_VIOLATION";
@@ -518,6 +530,11 @@ static const char *sf_win_exception_name(uint32_t code) {
     case 0x80000003u: return "EXCEPTION_BREAKPOINT";
     case 0xC0000409u: return "STATUS_STACK_BUFFER_OVERRUN";
     case 0xC0000374u: return "STATUS_HEAP_CORRUPTION";
+    case 0xC0000417u: return "STATUS_INVALID_CRUNTIME_PARAMETER";
+    case SF_WIN_CODE_SIGABRT: return "SIGABRT";
+    case SF_WIN_CODE_PURECALL: return "PURECALL";
+    case SF_WIN_CODE_INVALID_PARAM: return "INVALID_PARAM";
+    case SF_WIN_CODE_TERMINATE: return "TERMINATE";
     default: return NULL;
   }
 }
@@ -951,6 +968,122 @@ static int32_t sf_win_crash_mask_for_kind(const char *kind) {
   if (strcmp(kind, "memory_runaway") == 0) return 4;
   if (strcmp(kind, "hang") == 0) return 8;
   return 0;
+}
+
+// ── a crash's or hang's detail for Cloud Trace (`packages/stillfail`'s `report_crash_pending`, `host_detail`) ──
+
+#define SF_WIN_DETAIL_MAX 480
+#define SF_WIN_DETAIL_FRAMES 6
+
+// A module's name as the detail says it: its base name alone (what follows the last `\` or `/`), of letters, digits
+// and `._+-` only (anything else `_`, so no path, user name or odd byte gets out), at most 48 bytes; "unknown" for none.
+static void sf_win_safe_module(const char *in, char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  const char *base = in ? in : "";
+  for (const char *p = base; *p; p++) {
+    if (*p == '\\' || *p == '/') base = p + 1;
+  }
+  size_t lim = cap - 1 < 48 ? cap - 1 : 48, o = 0;
+  for (const char *p = base; *p && o < lim; p++) {
+    char c = *p;
+    int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '+' ||
+             c == '-';
+    out[o++] = ok ? c : '_';
+  }
+  out[o] = '\0';
+  if (o == 0) snprintf(out, cap, "unknown");
+}
+
+// The exception's name without Windows' `EXCEPTION_` / `STATUS_` head (ACCESS_VIOLATION, STACK_BUFFER_OVERRUN,
+// SIGABRT), from the record's name, else its code's, else "UNKNOWN"; of `[A-Z0-9_]` alone, at most 40 bytes.
+static void sf_win_short_exception_name(const sf_win_crash_rec *rec, char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  char full[64];
+  if (rec->exception_name[0]) snprintf(full, sizeof full, "%s", rec->exception_name);
+  else sf_win_format_exception_name(rec->exc_code, full, sizeof full);
+  const char *name = full;
+  if (strncmp(name, "EXCEPTION_", 10) == 0 && name[10]) name += 10;
+  else if (strncmp(name, "STATUS_", 7) == 0 && name[7]) name += 7;
+  size_t lim = cap - 1 < 40 ? cap - 1 : 40, o = 0;
+  for (const char *p = name; *p && o < lim; p++) {
+    char c = *p;
+    int ok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A'), ok = 1;
+    out[o++] = ok ? c : '_';
+  }
+  out[o] = '\0';
+  if (o == 0) snprintf(out, cap, "UNKNOWN");
+}
+
+// One frame as `module+0xoffset`.
+static void sf_win_detail_frame(const sf_win_frame *f, char *out, size_t cap) {
+  char mod[49];
+  sf_win_safe_module(f->module, mod, sizeof mod);
+  snprintf(out, cap, "%s+0x%llx", mod, (unsigned long long)f->offset);
+}
+
+// What Cloud Trace is told of a crash or a main-thread hang, in `out` (`cap` bytes, NUL-ended), its length (0: none
+// for this record): no path, user name or other personal data, only module base names and offsets, at most
+// SF_WIN_DETAIL_MAX bytes, frames left out whole where they do not fit.
+//   crash:          exc=ACCESS_VIOLATION(0xc0000005) at=stillfail.exe+0x12ab0 frames=stillfail.exe+0x12ab0,d3d11.dll+0x45f0
+//   watchdog_hang:  hang_ms=5200 frames=stillfail.exe+0x12ab0,user32.dll+0x1f00
+// A crash's frames begin at its faulting frame where the stack walked to it again (those above it are the
+// reporter's own and the system's dispatching it), at most SF_WIN_DETAIL_FRAMES of them.
+static size_t sf_win_format_trace_detail(const sf_win_crash_rec *rec, char *out, size_t cap) {
+  if (!out || cap == 0) return 0;
+  out[0] = '\0';
+  if (!rec) return 0;
+  int is_crash = strcmp(rec->kind, "crash") == 0;
+  int is_wd = strcmp(rec->kind, "watchdog_hang") == 0;
+  if (!is_crash && !is_wd) return 0;
+  size_t lim = cap - 1 < SF_WIN_DETAIL_MAX ? cap - 1 : SF_WIN_DETAIL_MAX;
+  char head[160];
+  size_t first = 0;
+  if (is_crash) {
+    char name[41];
+    sf_win_short_exception_name(rec, name, sizeof name);
+    int n = snprintf(head, sizeof head, "exc=%s(0x%08x)", name, (unsigned)rec->exc_code);
+    if (rec->fault_module[0] && n > 0 && (size_t)n < sizeof head) {
+      char mod[49];
+      sf_win_safe_module(rec->fault_module, mod, sizeof mod);
+      snprintf(head + n, sizeof head - (size_t)n, " at=%s+0x%llx", mod, (unsigned long long)rec->fault_offset);
+      size_t count = rec->frame_count > SF_WIN_MAX_FRAMES ? SF_WIN_MAX_FRAMES : rec->frame_count;
+      for (size_t i = 1; i < count; i++) {
+        if (rec->frames[i].offset == rec->fault_offset && strcmp(rec->frames[i].module, rec->fault_module) == 0) {
+          first = i;
+          break;
+        }
+      }
+    }
+  } else {
+    snprintf(head, sizeof head, "hang_ms=%llu", (unsigned long long)rec->hang_ms);
+  }
+  size_t o = strlen(head);
+  if (o > lim) o = lim;
+  memcpy(out, head, o);
+  out[o] = '\0';
+  size_t count = rec->frame_count > SF_WIN_MAX_FRAMES ? SF_WIN_MAX_FRAMES : rec->frame_count;
+  size_t put = 0;
+  for (size_t i = first; i < count && put < SF_WIN_DETAIL_FRAMES; i++) {
+    char frame[80];
+    sf_win_detail_frame(&rec->frames[i], frame, sizeof frame);
+    const char *sep = put == 0 ? " frames=" : ",";
+    size_t need = strlen(sep) + strlen(frame);
+    if (o + need > lim) break;
+    memcpy(out + o, sep, strlen(sep));
+    o += strlen(sep);
+    memcpy(out + o, frame, strlen(frame));
+    o += strlen(frame);
+    out[o] = '\0';
+    put++;
+  }
+  return o;
+}
+
+// Whether record `a` is later than `b` (their `at`: ISO 8601 UTC, ordered as text).
+static int sf_win_rec_later(const sf_win_crash_rec *a, const char *b_at) {
+  return !b_at || !b_at[0] || strcmp(a->at, b_at) > 0;
 }
 
 #if defined(_WIN32) && (!defined(SF_REPORTS_PURE) || defined(SF_WIN_CAPTURE_TEST))
@@ -1605,7 +1738,8 @@ static size_t sf_win_capture_thread_frames(DWORD tid, sf_win_frame *out, size_t 
 }
 #endif
 
-#ifndef SF_REPORTS_PURE
+// (Windows alone: the pure part above builds and is tested anywhere)
+#if !defined(SF_REPORTS_PURE) && defined(_WIN32)
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1614,6 +1748,7 @@ static size_t sf_win_capture_thread_frames(DWORD tid, sf_win_frame *out, size_t 
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <shlobj.h>
+#include <signal.h>
 #include <knownfolders.h>
 
 // `invar/packages/host` (`native/win_life.h`; `native/win.h` declares them beside MoonBit-ABI calls): NAME as the
@@ -1659,6 +1794,13 @@ static DWORD sf_main_tid = 0;
 static WCHAR sf_crashes_dir[MAX_PATH];
 static LPTOP_LEVEL_EXCEPTION_FILTER sf_prev_exception_filter = NULL;
 static sf_win_crash_rec sf_crash_rec_static;
+// the latest pending crash's and main-thread hang's details for Cloud Trace (`crash_pending` finds them, `host_detail`
+// takes each once), and when they were, under sf_detail_lock
+static SRWLOCK sf_detail_lock = SRWLOCK_INIT;
+static char sf_detail_crash[SF_WIN_DETAIL_MAX + 1];
+static char sf_detail_crash_at[25];
+static char sf_detail_hang[SF_WIN_DETAIL_MAX + 1];
+static char sf_detail_hang_at[25];
 static char sf_crash_json_static[8192];
 static char sf_wd_json_static[8192];
 
@@ -1958,9 +2100,12 @@ static int sf_win_post_batch(const char *body) {
   return ok;
 }
 
-// Read-only scan of pending crash/watchdog files for crash_pending bitmask (returned at most once per process).
+// The pending crash/watchdog files' crash_pending bitmask (returned at most once per process), each kind's latest
+// detail kept for `pion_sf_win_detail`. With PostHog's key the files stay for its flush; without, they were told
+// (Cloud Trace alone) and are deleted.
 static int32_t sf_win_pending_crash_mask(void) {
-  if (!sf_win_has_key() || !sf_win_reporting() || !sf_crashes_dir[0]) return 0;
+  if (!sf_win_reporting() || !sf_crashes_dir[0]) return 0;
+  int keep = sf_win_has_key();
   if (InterlockedExchange(&sf_crash_pending_read, 1) != 0) return 0;
   WCHAR pattern[MAX_PATH];
   if (swprintf(pattern, MAX_PATH, L"%ls\\*.json", sf_crashes_dir) < 0) return 0;
@@ -1971,9 +2116,14 @@ static int32_t sf_win_pending_crash_mask(void) {
   int scanned = 0;
   do {
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-    if (scanned >= SF_WIN_MAX_KEPT) break;
+    if (scanned >= SF_WIN_MAX_KEPT && keep) break;
     WCHAR fpath[MAX_PATH];
     if (swprintf(fpath, MAX_PATH, L"%ls\\%ls", sf_crashes_dir, fd.cFileName) < 0) continue;
+    // (past those kept, as the flush has it: let go of unread)
+    if (scanned >= SF_WIN_MAX_KEPT) {
+      DeleteFileW(fpath);
+      continue;
+    }
     HANDLE f = CreateFileW(fpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) continue;
@@ -1991,16 +2141,54 @@ static int32_t sf_win_pending_crash_mask(void) {
       }
     }
     CloseHandle(f);
-    if (!raw) continue;
+    if (!raw) {
+      if (!keep) DeleteFileW(fpath);
+      continue;
+    }
     sf_win_crash_rec rec;
     if (sf_win_parse_crash_json(raw, &rec)) {
       mask |= sf_win_crash_mask_for_kind(rec.kind);
       scanned++;
+      int is_wd = strcmp(rec.kind, "watchdog_hang") == 0;
+      char *detail = is_wd ? sf_detail_hang : sf_detail_crash;
+      char *detail_at = is_wd ? sf_detail_hang_at : sf_detail_crash_at;
+      // (the latest kept: formatted apart, it replaces the one kept only once there is one to say)
+      char formatted[SF_WIN_DETAIL_MAX + 1];
+      size_t flen = sf_win_format_trace_detail(&rec, formatted, sizeof formatted);
+      AcquireSRWLockExclusive(&sf_detail_lock);
+      if (flen > 0 && sf_win_rec_later(&rec, detail_at)) {
+        memcpy(detail, formatted, flen + 1);
+        snprintf(detail_at, 25, "%s", rec.at);
+      }
+      ReleaseSRWLockExclusive(&sf_detail_lock);
     }
     free(raw);
+    if (!keep) DeleteFileW(fpath);
   } while (FindNextFileW(h, &fd));
   FindClose(h);
   return mask;
+}
+
+/// The latest pending native crash's (`native_crash`) or main-thread hang's (`watchdog_hang`) detail, as
+/// `sf_win_format_trace_detail` says it, found by `crash_pending` (`packages/stillfail`'s `report_crash_pending`):
+/// malloc'd UTF-8 the caller frees (as `pion_sf_apple_detail`), each once; NULL for none. `what` is a borrowed slice.
+char *pion_sf_win_detail(const void *what_ptr, int64_t what_len) {
+  char *which = NULL;
+  if (sf_utf8_is(what_ptr, what_len, "native_crash")) which = sf_detail_crash;
+  else if (sf_utf8_is(what_ptr, what_len, "watchdog_hang")) which = sf_detail_hang;
+  if (!which) return NULL;
+  char *out = NULL;
+  AcquireSRWLockExclusive(&sf_detail_lock);
+  size_t n = strlen(which);
+  if (n > 0) {
+    out = (char *)malloc(n + 1);
+    if (out) {
+      memcpy(out, which, n + 1);
+      which[0] = '\0';
+    }
+  }
+  ReleaseSRWLockExclusive(&sf_detail_lock);
+  return out;
 }
 
 static void sf_win_flush_crashes(void) {
@@ -2148,38 +2336,77 @@ static int sf_win_persist_crash_buf(const sf_win_crash_rec *rec, char *json_buf,
   return 0;
 }
 
-static LONG WINAPI sf_win_unhandled_exception_filter(EXCEPTION_POINTERS *ep) {
-  if (InterlockedExchange(&sf_in_crash, 1) == 0 && sf_reporting_on && sf_crashes_dir[0]) {
-    memset(&sf_crash_rec_static, 0, sizeof sf_crash_rec_static);
-    snprintf(sf_crash_rec_static.kind, sizeof sf_crash_rec_static.kind, "crash");
-    sf_win_make_uuid(sf_crash_rec_static.uuid);
-    sf_win_now_iso(sf_crash_rec_static.at);
-    uint32_t code = (ep && ep->ExceptionRecord) ? (uint32_t)ep->ExceptionRecord->ExceptionCode : 0u;
-    sf_crash_rec_static.exc_code = code;
-    sf_win_format_exception_name(code, sf_crash_rec_static.exception_name, sizeof sf_crash_rec_static.exception_name);
-    void *fault_addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : NULL;
-    if (fault_addr) {
-      sf_win_addr_to_mod(fault_addr, sf_crash_rec_static.fault_module, sizeof sf_crash_rec_static.fault_module,
-                         &sf_crash_rec_static.fault_offset);
-    }
-    void *raw_frames[SF_WIN_MAX_FRAMES];
-    USHORT captured = RtlCaptureStackBackTrace(0, SF_WIN_MAX_FRAMES, raw_frames, NULL);
-    size_t out_i = 0;
-    if (fault_addr && (captured == 0 || raw_frames[0] != fault_addr)) {
-      snprintf(sf_crash_rec_static.frames[0].module, sizeof sf_crash_rec_static.frames[0].module, "%s",
-               sf_crash_rec_static.fault_module);
-      sf_crash_rec_static.frames[0].offset = sf_crash_rec_static.fault_offset;
-      out_i = 1;
-    }
-    for (USHORT i = 0; i < captured && out_i < SF_WIN_MAX_FRAMES; i++) {
-      sf_win_addr_to_mod(raw_frames[i], sf_crash_rec_static.frames[out_i].module,
-                         sizeof sf_crash_rec_static.frames[out_i].module, &sf_crash_rec_static.frames[out_i].offset);
-      out_i++;
-    }
-    sf_crash_rec_static.frame_count = out_i;
-    (void)sf_win_persist_crash_buf(&sf_crash_rec_static, sf_crash_json_static, sizeof sf_crash_json_static);
+// A crash recorded as the process ends: `<sf_crashes_dir>\<uuid>.json` of `exc_name` (NULL: the code's name),
+// `exc_code`, the faulting address (NULL: none known) and this thread's stack, from static buffers alone (no heap: the
+// heap may be what failed). The first to come records; any after, in this or another thread, nothing.
+static void sf_win_record_fatal_now(const char *exc_name, uint32_t exc_code, void *fault_addr) {
+  if (InterlockedExchange(&sf_in_crash, 1) != 0 || !sf_reporting_on || !sf_crashes_dir[0]) return;
+  memset(&sf_crash_rec_static, 0, sizeof sf_crash_rec_static);
+  snprintf(sf_crash_rec_static.kind, sizeof sf_crash_rec_static.kind, "crash");
+  sf_win_make_uuid(sf_crash_rec_static.uuid);
+  sf_win_now_iso(sf_crash_rec_static.at);
+  sf_crash_rec_static.exc_code = exc_code;
+  if (exc_name && *exc_name) {
+    snprintf(sf_crash_rec_static.exception_name, sizeof sf_crash_rec_static.exception_name, "%s", exc_name);
+  } else {
+    sf_win_format_exception_name(exc_code, sf_crash_rec_static.exception_name, sizeof sf_crash_rec_static.exception_name);
   }
+  if (fault_addr) {
+    sf_win_addr_to_mod(fault_addr, sf_crash_rec_static.fault_module, sizeof sf_crash_rec_static.fault_module,
+                       &sf_crash_rec_static.fault_offset);
+  }
+  void *raw_frames[SF_WIN_MAX_FRAMES];
+  // (from its caller: this function is no part of what failed)
+  USHORT captured = RtlCaptureStackBackTrace(1, SF_WIN_MAX_FRAMES, raw_frames, NULL);
+  size_t out_i = 0;
+  if (fault_addr && (captured == 0 || raw_frames[0] != fault_addr)) {
+    snprintf(sf_crash_rec_static.frames[0].module, sizeof sf_crash_rec_static.frames[0].module, "%s",
+             sf_crash_rec_static.fault_module);
+    sf_crash_rec_static.frames[0].offset = sf_crash_rec_static.fault_offset;
+    out_i = 1;
+  }
+  for (USHORT i = 0; i < captured && out_i < SF_WIN_MAX_FRAMES; i++) {
+    sf_win_addr_to_mod(raw_frames[i], sf_crash_rec_static.frames[out_i].module,
+                       sizeof sf_crash_rec_static.frames[out_i].module, &sf_crash_rec_static.frames[out_i].offset);
+    out_i++;
+  }
+  sf_crash_rec_static.frame_count = out_i;
+  (void)sf_win_persist_crash_buf(&sf_crash_rec_static, sf_crash_json_static, sizeof sf_crash_json_static);
+}
+
+static LONG WINAPI sf_win_unhandled_exception_filter(EXCEPTION_POINTERS *ep) {
+  uint32_t code = (ep && ep->ExceptionRecord) ? (uint32_t)ep->ExceptionRecord->ExceptionCode : 0u;
+  void *fault_addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : NULL;
+  sf_win_record_fatal_now(NULL, code, fault_addr);
   return sf_prev_exception_filter ? sf_prev_exception_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+// abort() (std::terminate's end in this program's C runtime, an assert): recorded, then abort goes on to end the
+// process (_exit(3): its __fastfail, which no filter sees, turned off as this was installed).
+static void __cdecl sf_win_abort_handler(int sig) {
+  (void)sig;
+  sf_win_record_fatal_now(NULL, SF_WIN_CODE_SIGABRT, NULL);
+}
+
+static _purecall_handler sf_prev_purecall = NULL;
+static _invalid_parameter_handler sf_prev_invalid_param = NULL;
+
+// A pure virtual function called: recorded; the C runtime aborts after (a handler before this one asked first).
+static void __cdecl sf_win_purecall_handler(void) {
+  sf_win_record_fatal_now(NULL, SF_WIN_CODE_PURECALL, NULL);
+  if (sf_prev_purecall) sf_prev_purecall();
+}
+
+// The C runtime given what it refuses (its default ends the process with no filter told): recorded, and the process
+// ended as the default ends it. A handler set before this one decides instead, nothing recorded.
+static void __cdecl sf_win_invalid_param_handler(const wchar_t *expr, const wchar_t *func, const wchar_t *file, unsigned line,
+                                                 uintptr_t reserved) {
+  if (sf_prev_invalid_param) {
+    sf_prev_invalid_param(expr, func, file, line, reserved);
+    return;
+  }
+  sf_win_record_fatal_now(NULL, SF_WIN_CODE_INVALID_PARAM, NULL);
+  TerminateProcess(GetCurrentProcess(), 0xC0000417u);  // STATUS_INVALID_CRUNTIME_PARAMETER
 }
 
 static BOOL CALLBACK sf_win_find_hwnd_cb(HWND w, LPARAM lp) {
@@ -2234,7 +2461,8 @@ static DWORD WINAPI sf_win_watchdog_thread(LPVOID param) {
       if (rec.frame_count > 0) {
         if (sf_win_persist_crash_buf(&rec, sf_wd_json_static, sizeof sf_wd_json_static)) saved = 1;
       }
-      if (saved) {
+      // (without PostHog's key it waits for the next launch's crash_pending)
+      if (saved && sf_win_has_key()) {
         sf_win_trigger_flush_crashes();
       }
     }
@@ -2242,8 +2470,9 @@ static DWORD WINAPI sf_win_watchdog_thread(LPVOID param) {
   return 0;
 }
 
+// Crashes and the main thread's hangs recorded from now on (`hello`, `signed_in`; without PostHog's key only while
+// reports are on). On the app's main thread.
 static void sf_win_install_monitoring(void) {
-  if (!sf_win_has_key()) return;
   if (InterlockedCompareExchange(&sf_monitor_installed, 1, 0) != 0) return;
   sf_main_tid = GetCurrentThreadId();
   (void)sf_win_reporting();
@@ -2257,7 +2486,21 @@ static void sf_win_install_monitoring(void) {
   // Preload dbghelp.dll on the main thread before starting the watchdog thread so a startup DllMain hang cannot
   // deadlock the watchdog on the loader lock.
   sf_win_wd_preload();
+  // (and the system's random numbers a crash's record is named by, loaded now rather than inside a crash's handler)
+  {
+    uint8_t warm[16];
+    (void)BCryptGenRandom(NULL, warm, (ULONG)sizeof warm, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  }
   sf_prev_exception_filter = SetUnhandledExceptionFilter(sf_win_unhandled_exception_filter);
+  // What ends a process with no structured exception, in this program's C runtime (the core's engine raises its own
+  // as exceptions this filter takes: client/hermes-host/engine/engine.cpp).
+  signal(SIGABRT, sf_win_abort_handler);
+  _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+  sf_prev_purecall = _set_purecall_handler(sf_win_purecall_handler);
+  sf_prev_invalid_param = _set_invalid_parameter_handler(sf_win_invalid_param_handler);
+  // (room left on this thread's stack, once it overflows, for the filter to write its record)
+  ULONG stack_guarantee = 32768;
+  (void)SetThreadStackGuarantee(&stack_guarantee);
   HANDLE wd = CreateThread(NULL, 0, sf_win_watchdog_thread, NULL, 0, NULL);
   if (wd) CloseHandle(wd);
 }
@@ -2310,6 +2553,8 @@ int64_t pion_sf_win_tell(
       sf_win_install_monitoring();
       return 1;
     }
+    // (no PostHog: crashes still recorded for Cloud Trace, unless reports are off; the app is told there is no host)
+    if (sf_win_reporting()) sf_win_install_monitoring();
     return 0;
   }
   if (strcmp(what, "reporting") == 0) {
@@ -2410,4 +2655,4 @@ int64_t pion_sf_win_tell(
   return 0;
 }
 
-#endif  // SF_REPORTS_PURE
+#endif  // !SF_REPORTS_PURE && _WIN32

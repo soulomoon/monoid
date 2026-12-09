@@ -1,0 +1,136 @@
+// Domain 8 production parity tests for:
+// - station/test/chat-list-home-batching.test.ts (exact limit=64 vs unbounded step equality)
+// - station/test/chat-list-home-index.test.ts (behind-cursor id=0, home='missing' non-delay, mid-cursor bounded visit)
+// - station/test/chat-list-index-bounded.test.ts (50 vs 500 unrelated chats O(1) VM-step invariance across global/workspace/home)
+// - station/test/chat-list-prepare.test.ts (per-step bounded visit cap during Preparation::step)
+
+import "base_codec"
+import "builders_recent"
+import "sql_db"
+
+test "parity(chat-list-home-batching): limit=64 vs unbounded step equality and exact batch counts" {
+  let db_b = recent_db()
+  let db_u = recent_db()
+  for d in [db_b, db_u] {
+    br_sess(d, "away", Some("away"))
+    for i in 0..<20 {
+      let _ = br_thread(d, "away-" + i.to_string(), home=Some("away"))
+      let _ = br_thread(d, "orphan-" + i.to_string(), home=None)
+    }
+  }
+  let prep_b = match builders_recent::Preparation::new(db_b, limit=64) { Ok(p) => p; Err(_) => panic("prep_b") }
+  let prep_u = match builders_recent::Preparation::new(db_u, limit=4096) { Ok(p) => p; Err(_) => panic("prep_u") }
+  let steps_b = prep_all(prep_b, Some("home"), Some("home"), max_steps=32)
+  let steps_u = prep_all(prep_u, Some("home"), Some("home"), max_steps=32)
+  debug_assert(steps_b == steps_u, "40 chats fit in one limit=64 batch matching unbounded: " + steps_b.to_string() + " vs " + steps_u.to_string())
+  let (ids_b, tot_b) = page_ids(db_b, Some("home"), Some("home"), 50)
+  let (ids_u, tot_u) = page_ids(db_u, Some("home"), Some("home"), 50)
+  debug_assert(tot_b == 20 && tot_u == 20 && ids_b.length() == ids_u.length(), "exact total & page length equality")
+  for i in 0..<ids_b.length() {
+    debug_assert(ids_b[i] == ids_u[i], "exact page id order equality at " + i.to_string())
+  }
+  db_b.close()
+  db_u.close()
+}
+
+test "parity(chat-list-home-index): behind-cursor id=0, home='missing' non-delay, and mid-cursor bounded visit" {
+  let db = recent_db()
+  br_sess(db, "home-s", Some("home"))
+  br_sess(db, "away-s", Some("away"))
+  for i in 1..<21 {
+    let tid = br_thread(db, "t-" + i.to_string(), home=Some("away-s"))
+    br_join(db, tid, "away-s")
+  }
+  let prep = match builders_recent::Preparation::new(db, limit=4) { Ok(p) => p; Err(_) => panic("prep") }
+  // Advance part-way so cursor is mid-table.
+  let _ = prep.step(Some("home"), Some("home"))
+  let _ = prep.step(Some("home"), Some("home"))
+  // Insert a behind-cursor chat with id=0 and a chat with home='missing' (should not delay or corrupt home scope).
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id, surface, channel, thread_ts, title, created_at, home) VALUES " +
+      "(0, 'chat', 'CHAT', 'behind-0', 'BehindZero', 5000, NULL)," +
+      "(999, 'chat', 'CHAT', 'missing-home', 'MissingHome', 5001, 'missing');",
+    ).is_ok(),
+    "insert id=0 and home='missing'",
+  )
+  let mut max_step_rows = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM threads") && rows > max_step_rows { max_step_rows = rows }
+  }))
+  let _ = prep_all(prep, Some("home"), Some("home"), max_steps=64)
+  db.set_query_observer(None)
+  debug_assert(max_step_rows <= 8, "mid-cursor bounded scan <= 8 rows per query, got " + max_step_rows.to_string())
+  let (ids, total) = page_ids(db, Some("home"), Some("home"), 10)
+  debug_assert(total == 2 && ids.length() == 2 && ids[0] == 999L && ids[1] == 0L, "behind-cursor id=0 and orphan home='missing' both included in order [999, 0]: total=" + total.to_string())
+  db.close()
+}
+
+test "parity(chat-list-index-bounded & chat-list-prepare): 50 vs 500 unrelated chats O(1) VM-step invariance and per-step visited cap" {
+  // 1) 50 vs 500 unrelated chats across global / workspace / home keep builders_recent::page O(1) in VM steps.
+  for mode in [0, 1, 2] {
+    let steps : Array[Int] = []
+    for unrelated in [50, 500] {
+      let db = recent_db()
+      br_sess(db, "mine-s", Some("mine"))
+      br_sess(db, "other-s", Some("other"))
+      let _ = db.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<5 {
+          let tid = br_thread(db, "mine-" + i.to_string(), home=if mode == 2 { None } else { Some("mine-s") })
+          br_join(db, tid, "mine-s")
+        }
+        for i in 0..<unrelated {
+          let tid = br_thread(db, "other-" + i.to_string(), home=Some("other-s"))
+          br_join(db, tid, "other-s")
+        }
+        Ok(())
+      })
+      let ws : Option[String] = if mode == 0 { None } else { Some("mine") }
+      let home : Option[String] = if mode == 0 { None } else if mode == 1 { Some("station_home") } else { Some("mine") }
+      let prep = match builders_recent::Preparation::new(db, limit=64) { Ok(p) => p; Err(_) => panic("prep") }
+      let _ = prep_all(prep, ws, home, max_steps=128)
+      let _ = db.exec("ANALYZE")
+
+      let mut vm_total = 0
+      db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+        vm_total += vm_steps
+      }))
+      let (ids, total) = page_ids(db, ws, home, 5)
+      db.set_query_observer(None)
+      debug_assert(ids.length() == 5, "mode=" + mode.to_string() + " unrelated=" + unrelated.to_string() + " expected 5 chats, got " + ids.length().to_string() + " total=" + total.to_string())
+      if mode == 0 {
+        debug_assert(total == 5 + unrelated, "global total exact")
+      } else {
+        debug_assert(total == 5, "scoped total exact: " + total.to_string())
+      }
+      steps.push(vm_total)
+      db.close()
+    }
+    debug_assert(
+      steps[1] <= steps[0] + 60,
+      "mode " + mode.to_string() + " page VM steps must stay O(1) across 50 vs 500 unrelated chats: " + steps[0].to_string() + " vs " + steps[1].to_string(),
+    )
+  }
+
+  // 2) chat-list-prepare: per-step visited rows bounded by limit=8 even with 120 chats.
+  let db_p = recent_db()
+  br_sess(db_p, "s1", Some("w1"))
+  let _ = db_p.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<120 {
+      let tid = br_thread(db_p, "p-" + i.to_string(), home=Some("s1"))
+      br_join(db_p, tid, "s1")
+    }
+    Ok(())
+  })
+  let prep_p = match builders_recent::Preparation::new(db_p, limit=8) { Ok(p) => p; Err(_) => panic("prep_p") }
+  let mut worst_rows = 0
+  db_p.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM threads") && rows > worst_rows { worst_rows = rows }
+  }))
+  let _ = prep_all(prep_p, Some("w1"), Some("station_home"), max_steps=128)
+  db_p.set_query_observer(None)
+  debug_assert(worst_rows <= 16, "per-step threads rows bounded by limit=8 (<=16), got " + worst_rows.to_string())
+  let (_, tot_p) = page_ids(db_p, Some("w1"), Some("station_home"), 10)
+  debug_assert(tot_p == 120, "all 120 chats prepared")
+  db_p.close()
+}

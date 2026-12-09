@@ -1,0 +1,391 @@
+///| Loading a schedule plugin: a `monoid-plugin-v1` module that contributes `sched` hooks, run on `pion/wasm_vm`
+///| (an interpreter: no JIT, so the same host runs on iOS, the other clients and stations).
+///|
+///| `compile_sched_plugin` refuses before anything runs what a schedule hook may not be: a manifest that fails
+///| `plugin_proto`'s validation or names no hook, a module whose hash, imports, exports or memory fail
+///| `plugin_proto::audit_wasm`, and any import but the one this host serves (`monoid.log`; every import is also held
+///| to `plugin_proto::import_allowed_in` for `OpClass::Sched`, so nothing impure links). It then compiles the module
+///| once (read-only, shared by every instance), and instantiates it once to check `monoid_plugin_abi() == 1` and a
+///| `done` answer from `monoid_plugin_init`. A manifest may contribute other surfaces beside `sched` (a tool, a
+///| view): this host serves only its schedule hooks, and the module still imports nothing but `monoid.log`. Every
+///| host (client, station, web) runs a schedule hook under the same protocol limits, so a plugin answers the same
+///| everywhere: 4 MiB of memory at most (`WasmConfig::sandbox_4mib`, `plugin_proto::SCHED_MAX_MEMORY_PAGES`, capped
+///| again by the manifest's `limits.maxMemoryPages`) and, per call, the smaller of the manifest's `limits.fuelPerCall`
+///| and `plugin_proto::SCHED_MAX_FUEL_PER_CALL`. Starting an instance (the module's start function, then
+///| `monoid_plugin_abi`, then `monoid_plugin_init`) runs on one such call's fuel, all three charged to it.
+
+import "form"
+import "wasm_vm"
+import "plugin_proto" as proto
+import "crypto"
+
+///| The one host function a schedule hook may import.
+pub let SERVED_IMPORT : String = "log"
+
+///| Longest log line a plugin may hand the host, and how many one decision keeps.
+pub let MAX_LOG_BYTES : Int = 1024
+
+pub let MAX_LOGS : Int = 32
+
+///| A checked, compiled plugin: the module is read-only and every instance shares it.
+pub struct CompiledSchedPlugin {
+  id : String
+  manifest : proto::Manifest
+  module : wasm_vm::WasmModule
+  wasm_cfg : wasm_vm::WasmConfig
+  fuel_per_call : Int64
+  filter : Bool
+  score : Bool
+  // what each of its calls is told it runs under (`plugin_proto::handshake_fields`), as the request's last fields:
+  // `,"hostApi":…,"capabilities":[…]`
+  said : String
+}
+
+pub fn CompiledSchedPlugin::id(self : CompiledSchedPlugin) -> String {
+  self.id
+}
+
+pub fn CompiledSchedPlugin::has_filter(self : CompiledSchedPlugin) -> Bool {
+  self.filter
+}
+
+pub fn CompiledSchedPlugin::has_score(self : CompiledSchedPlugin) -> Bool {
+  self.score
+}
+
+pub fn CompiledSchedPlugin::fuel_per_call(self : CompiledSchedPlugin) -> Int64 {
+  self.fuel_per_call
+}
+
+fn issues_text(issues : Array[proto::Issue]) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < issues.length() {
+    if i > 0 {
+      sb.write_string("; ")
+    }
+    let x = issues[i]
+    if x.path != "" {
+      sb.write_string(x.path + ": ")
+    }
+    sb.write_string("[" + x.code + "] " + x.message)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn min64(a : Int64, b : Int64) -> Int64 {
+  if a < b {
+    a
+  } else {
+    b
+  }
+}
+
+///| Checks, compiles and test-loads a schedule plugin (see the head of this file for what it refuses).
+pub fn compile_sched_plugin(manifest_text : String, wasm : Bytes) -> Result[CompiledSchedPlugin, String] {
+  let m = match proto::parse_manifest(manifest_text) {
+    Ok(m) => m
+    Err(issues) => return Err("manifest refused: " + issues_text(issues))
+  }
+  match proto::sched_protocol_refusal(m) {
+    Some(i) => return Err("manifest refused: " + issues_text([i]))
+    None => ()
+  }
+  let (filter, score) = match m.contributes.sched {
+    Some(s) => (s.filter, s.score)
+    None => return Err("manifest refused: " + m.id + " contributes no schedule hooks (contributes.sched.hooks)")
+  }
+  if !filter && !score {
+    return Err("manifest refused: " + m.id + " names no schedule hook")
+  }
+  let report = proto::audit_wasm(m, wasm, crypto::sha256_hex(wasm))
+  if !report.ok {
+    return Err("module refused: " + issues_text(report.issues))
+  }
+  match report.module {
+    Some(md) => {
+      let mut i = 0
+      while i < md.imports.length() {
+        let im = md.imports[i]
+        let what = "`" + im.module + "." + im.name + "`"
+        match proto::import_allowed_in(m, proto::OpClass::Sched, im.name) {
+          Ok(_) => ()
+          Err(pe) => return Err("module refused: " + what + ": [" + pe.code + "] " + pe.message)
+        }
+        if im.name != SERVED_IMPORT {
+          return Err("module refused: " + what + ": [unserved_import] a schedule hook may import only `monoid." +
+            SERVED_IMPORT + "`")
+        }
+        i = i + 1
+      }
+    }
+    None => return Err("module refused: no module structure")
+  }
+  let fuel = min64(m.limits.fuel_per_call, proto::SCHED_MAX_FUEL_PER_CALL)
+  let pages = min64(min64(m.limits.max_memory_pages, proto::SCHED_MAX_MEMORY_PAGES), wasm_vm::WasmConfig::sandbox_4mib().max_pages)
+  let wasm_cfg = wasm_vm::WasmConfig::{ ..wasm_vm::WasmConfig::sandbox_4mib(), initial_fuel: fuel, max_pages: pages }
+  let module = match wasm_vm::compile(wasm, wasm_cfg) {
+    Ok(md) => md
+    Err(e) => return Err("module refused: " + e)
+  }
+  let said = proto::json_text(proto::obj(proto::handshake_fields(m, proto::OP_SCHED_FILTER, proto::api_supports_of("sched"), true)))
+  if said.length() > MAX_SAID_BYTES {
+    return Err("manifest refused: " + m.id + " would be told " + said.length().to_string() + " bytes of handshake, more than " + MAX_SAID_BYTES.to_string())
+  }
+  let said = "," + said.slice(1, said.length() - 1)
+  let p = CompiledSchedPlugin::{ id: m.id, manifest: m, module, wasm_cfg, fuel_per_call: fuel, filter, score, said }
+  match p.instantiate() {
+    Ok(_) => Ok(p)
+    Err(e) => Err(e)
+  }
+}
+
+///| One running instance of a plugin, with the log lines it handed over this decision. `ran`: it has been called
+///| since it was last started (the next decision starts it again first); `dirty`: it is started again before its
+///| next call (it faulted, let its memory go, or a new decision began after it ran).
+pub struct SchedPluginInstance {
+  plugin : CompiledSchedPlugin
+  inst : wasm_vm::WasmInstance
+  logs : Array[String]
+  mut ran : Bool
+  mut dirty : Bool
+  mut faults_now : Int
+  ///| What is left of this plugin's fuel for the decision under way.
+  mut fuel_left : Int64
+  ///| Not asked again in this decision (its fuel spent, three faults, or it could not be started again).
+  mut out : Bool
+  ///| Called in the decision under way (or the last one), whatever came of it.
+  mut asked : Bool
+  ///| Its first fault of the decision under way (or the last one): `<kind>: <message>`, "" with none. Kept apart from
+  ///| `pluginFaults`, which says at most `MAX_FAULTS`.
+  mut first_fault : String
+}
+
+pub fn SchedPluginInstance::logs(self : SchedPluginInstance) -> Array[String] {
+  self.logs
+}
+
+pub fn SchedPluginInstance::memory_bytes(self : SchedPluginInstance) -> Int64 {
+  self.inst.memory_size()
+}
+
+fn log_linker(logs : Array[String]) -> wasm_vm::HostLinker {
+  let l = wasm_vm::HostLinker::new()
+  l.define_func(
+    proto::HOST_MODULE,
+    SERVED_IMPORT,
+    [wasm_vm::T_I32, wasm_vm::T_I32, wasm_vm::T_I32],
+    [],
+    fn(i : wasm_vm::WasmInstance, a : Array[Int64]) -> Result[Array[Int64], wasm_vm::WasmTrap] {
+      let n = (a[2] & 0xffffffffL).to_int()
+      if n < 0 || n > MAX_LOG_BYTES {
+        return Err(wasm_vm::WasmTrap::host("a log line is at most " + MAX_LOG_BYTES.to_string() + " bytes"))
+      }
+      // Lines past the decision's last kept one are not even copied.
+      if logs.length() >= MAX_LOGS {
+        return Ok([])
+      }
+      match i.read_mem(a[1] & 0xffffffffL, n) {
+        Ok(b) => {
+          logs.push(b.to_string())
+          Ok([])
+        }
+        Err(e) => Err(wasm_vm::WasmTrap::host("log: " + e))
+      }
+    },
+  )
+  l
+}
+
+///| An answer `(ptr << 32) | len` copied out of linear memory and freed there.
+fn take_answer(inst : wasm_vm::WasmInstance, packed : Int64) -> Result[String, (String, String)] {
+  let ptr = (packed >> 32) & 0xffffffffL
+  let n = packed & 0xffffffffL
+  if n > proto::MAX_RESULT_BYTES.to_int64() {
+    return Err(("answer_too_large", "the answer is " + n.to_string() + " bytes, at most " +
+      proto::MAX_RESULT_BYTES.to_string()))
+  }
+  let b = match inst.read_mem(ptr, n.to_int()) {
+    Ok(b) => b
+    Err(e) => return Err(("bad_answer", "the answer is not in linear memory: " + e))
+  }
+  match inst.free_ptr(ptr) {
+    Ok(_) => ()
+    Err(t) => return Err(trap_fault(t))
+  }
+  Ok(b.to_string())
+}
+
+fn trap_fault(t : wasm_vm::WasmTrap) -> (String, String) {
+  let msg = t.to_string()
+  let kind = if msg.starts_with("wasm trap: " + wasm_vm::trap_name(wasm_vm::TRAP_OUT_OF_FUEL)) {
+    "out_of_fuel"
+  } else {
+    "trap"
+  }
+  (kind, msg)
+}
+
+///| Hands `req` to `monoid_plugin_init` (`op` < 0) or `monoid_plugin_invoke(op, …)` on the instance's fuel as it
+///| stands, and reads the answer back: `Err((kind, message))` for a trap, running out of fuel or an answer the host
+///| cannot take.
+fn call_plugin(inst : wasm_vm::WasmInstance, op : Int, req : String) -> Result[proto::InvokeResult, (String, String)] {
+  let bytes = req.to_bytes()
+  let p = match inst.put_bytes(bytes) {
+    Ok(p) => p
+    Err(t) => return Err(trap_fault(t))
+  }
+  let n = bytes.length().to_int64()
+  let r = if op < 0 {
+    inst.call("monoid_plugin_init", [p, n])
+  } else {
+    inst.call("monoid_plugin_invoke", [op.to_int64(), p, n])
+  }
+  let out = match r {
+    Ok(v) => v
+    Err(t) => return Err(trap_fault(t))
+  }
+  if out.length() != 1 {
+    return Err(("bad_answer", "the call returned " + out.length().to_string() + " values"))
+  }
+  let text = take_answer(inst, out[0])?
+  match proto::parse_result(text) {
+    Ok(res) => Ok(res)
+    Err(e) => Err(("bad_answer", e))
+  }
+}
+
+///| Checks the ABI version and runs `monoid_plugin_init` with an empty configuration, both on the fuel the
+///| instance has left (what its start function left): `Err((kind, message))`, `kind` "out_of_fuel" or "refused".
+fn start(inst : wasm_vm::WasmInstance) -> Result[Unit, (String, String)] {
+  match inst.call("monoid_plugin_abi", []) {
+    Ok(v) => if v.length() != 1 || v[0] != 1L {
+      return Err(("refused", "plugin refused: monoid_plugin_abi() is not 1"))
+    }
+    Err(t) => return Err((start_kind(t), "plugin refused: monoid_plugin_abi: " + t.to_string()))
+  }
+  match call_plugin(inst, -1, "{}") {
+    Ok(proto::InvokeResult::Done(_)) => Ok(())
+    Ok(proto::InvokeResult::Err(code, msg)) => Err(("refused", "plugin refused: monoid_plugin_init answered " + code + ": " + msg))
+    Ok(_) => Err(("refused", "plugin refused: monoid_plugin_init must answer done"))
+    Err((kind, msg)) => Err((if kind == "out_of_fuel" { kind } else { "refused" }, "plugin refused: monoid_plugin_init: " + kind + ": " + msg))
+  }
+}
+
+fn start_kind(t : wasm_vm::WasmTrap) -> String {
+  let (kind, _) = trap_fault(t)
+  if kind == "out_of_fuel" {
+    kind
+  } else {
+    "refused"
+  }
+}
+
+///| A fresh instance of the plugin, started (its start function, `monoid_plugin_abi`, `monoid_plugin_init`, all
+///| on one call's fuel) to prove it starts, and due to start again before its first call, so every decision (the
+///| first one too) pays the same start fuel.
+pub fn CompiledSchedPlugin::instantiate(self : CompiledSchedPlugin) -> Result[SchedPluginInstance, String] {
+  let logs : Array[String] = []
+  let inst = match wasm_vm::instantiate(self.module, log_linker(logs), self.wasm_cfg) {
+    Ok(i) => i
+    Err(e) => return Err("plugin refused: " + e)
+  }
+  match start(inst) {
+    Ok(_) => ()
+    Err((_, e)) => return Err(e)
+  }
+  Ok(SchedPluginInstance::{ plugin: self, inst, logs, ran: false, dirty: true, faults_now: 0, fuel_left: 0L, out: false, asked: false, first_fault: "" })
+}
+
+///| Why an instance could not be started again: `out_of_fuel` (the fuel it was given ran out) or `refused`.
+pub struct RestartFault {
+  kind : String
+  message : String
+  used : Int64
+}
+
+pub fn RestartFault::kind(self : RestartFault) -> String {
+  self.kind
+}
+
+pub fn RestartFault::used(self : RestartFault) -> Int64 {
+  self.used
+}
+
+///| Back to a clean state (memory, globals and tables rebuilt, the plugin started again) on at most `fuel`, its
+///| start function, `monoid_plugin_abi` and `monoid_plugin_init` all charged to that one budget: the fuel it took,
+///| or why it could not be and what it took trying.
+pub fn SchedPluginInstance::restart(self : SchedPluginInstance, fuel : Int64) -> Result[Int64, RestartFault] {
+  match self.inst.reset_with_fuel(fuel) {
+    Ok(_) => ()
+    Err(e) => {
+      let kind = if self.inst.last_trap() == wasm_vm::TRAP_OUT_OF_FUEL { "out_of_fuel" } else { "refused" }
+      return Err(RestartFault::{ kind, message: e, used: spent_of(fuel, self.inst.fuel_remaining()) })
+    }
+  }
+  match start(self.inst) {
+    Ok(_) => {
+      self.ran = false
+      self.dirty = false
+      Ok(spent_of(fuel, self.inst.fuel_remaining()))
+    }
+    Err((kind, e)) => Err(RestartFault::{ kind, message: e, used: spent_of(fuel, self.inst.fuel_remaining()) })
+  }
+}
+
+///| What a budget of `fuel` spent, given what is left (never below 0 nor above the budget).
+fn spent_of(fuel : Int64, left : Int64) -> Int64 {
+  let used = fuel - left
+  if used < 0L {
+    0L
+  } else if used > fuel {
+    fuel
+  } else {
+    used
+  }
+}
+
+///| Lets the instance's memory go (an app sent to the background, a memory warning); it is started again before
+///| its next call.
+pub fn SchedPluginInstance::release_memory(self : SchedPluginInstance) -> Result[Unit, String] {
+  self.inst.release_memory()?
+  self.dirty = true
+  Ok(())
+}
+
+///| The JSON a host hands a plugin: `form::Json` with every whole number an integer (the plugin wire is
+///| float-free), other finite numbers kept as their text and non-finite ones as `null`.
+pub fn wire_json(v : form::Json) -> proto::Json {
+  match v {
+    form::Json::Null => proto::Json::Null
+    form::Json::Bool(b) => proto::Json::Bool(b)
+    form::Json::Str(s) => proto::Json::Str(s)
+    form::Json::Num(n) =>
+    if n != n || n - n != 0.0 {
+      proto::Json::Null
+    } else if n.floor() == n && n <= 9007199254740992.0 && n >= -9007199254740992.0 {
+      proto::Json::Int(n.to_int64())
+    } else {
+      proto::Json::Num(form::json_stringify(v))
+    }
+    form::Json::Arr(xs) => {
+      let out : Array[proto::Json] = []
+      let mut i = 0
+      while i < xs.length() {
+        out.push(wire_json(xs[i]))
+        i = i + 1
+      }
+      proto::Json::Arr(out)
+    }
+    form::Json::Obj(e) => {
+      let out : Array[(String, proto::Json)] = []
+      let mut i = 0
+      while i < e.length() {
+        out.push((e[i].0, wire_json(e[i].1)))
+        i = i + 1
+      }
+      proto::Json::Obj(out)
+    }
+  }
+}

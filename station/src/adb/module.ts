@@ -234,6 +234,7 @@ export const AdbLive = Layer.effectDiscard(
         } as unknown as Json;
       }),
     };
+    yield* Effect.addFinalizer(() => Effect.promise(() => grants.close()));
     yield* Effect.addFinalizer(() => Effect.sync(() => void (sources.phones = null)));
     parts.tools([
       {

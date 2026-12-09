@@ -85,13 +85,13 @@ test("a member lists the machine's own sessions, reads one and goes on with it i
     assert.equal((await ask("GET", "/machine-sessions/claude/nope")).status, 404);
 
     // Refused as Node refuses: a runtime of none, a session the machine has not, a folder gone, no profile of Codex.
-    assert.deepEqual((await ask("POST", "/machine-sessions", { runtime: "x", id })).json, { error: "runtime must be claude, codex or dsh" });
+    assert.deepEqual((await ask("POST", "/machine-sessions", { runtime: "x", id })).json, { error: "runtime must be claude, codex or dsh", errorCode: { key: "station.admin.badRuntime" } });
     const missing = await ask("POST", "/machine-sessions", { runtime: "claude", id: "nope" });
-    assert.deepEqual([missing.status, missing.json], [404, { error: "No such local session: nope" }]);
+    assert.deepEqual([missing.status, missing.json], [404, { error: "No such local session: nope", errorCode: { key: "station.admin.noLocalSession", args: { id: "nope" } } }]);
     const gone = await ask("POST", "/machine-sessions", { runtime: "claude", id: goneId });
-    assert.deepEqual([gone.status, gone.json], [400, { error: `Its original directory ${join(project, "gone")} no longer exists` }]);
+    assert.deepEqual([gone.status, gone.json], [400, { error: `Its original directory ${join(project, "gone")} no longer exists`, errorCode: { key: "station.session.cwdGone", args: { cwd: join(project, "gone") } } }]);
     const codex = await ask("POST", "/machine-sessions", { runtime: "codex", id: codexId });
-    assert.deepEqual([codex.status, codex.json], [400, { error: "No Profile can run Codex" }]);
+    assert.deepEqual([codex.status, codex.json], [400, { error: "No Profile can run Codex", errorCode: { key: "station.session.noProfile", args: { runtime: "Codex" } } }]);
     assert.equal(one<{ n: number }>("SELECT COUNT(*) AS n FROM sessions")?.n, 0, "nothing made of a refusal");
 
     // Gone on with: a chat of its own on its folder and its runtime's conversation, named as the machine named it.
@@ -109,7 +109,11 @@ test("a member lists the machine's own sessions, reads one and goes on with it i
     const notice = one<{ n: number; text: string; notice: string }>("SELECT n, text, notice FROM entries WHERE thread = ? AND author_kind = 'station'", thread)!;
     const code = JSON.parse(notice.notice);
     assert.equal(code.key, "station.session.continued");
-    assert.match(code.args.link, new RegExp(`^\\?history=${key.replace(/[:]/g, "\\:")}&entry=\\d+$`));
+    const claudeDetail = await ask("GET", `/machine-sessions/claude/${id}`);
+    assert.equal(claudeDetail.status, 200, claudeDetail.text);
+    const claudeLast = (claudeDetail.json.total ?? claudeDetail.json.entries?.length ?? 0) - 1;
+    assert.ok(claudeLast >= 0, `expected non-empty claude timeline, got ${claudeDetail.text}`);
+    assert.equal(code.args.link, `?history=${key}&entry=${claudeLast}`);
     assert.deepEqual([code.args.runtime, code.args.cwd], ["Claude Code", project]);
     assert.equal(notice.text, `Continues the local Claude Code session in ${project} · [View earlier conversation](${code.args.link})`);
     assert.equal(one<{ n: number }>("SELECT n FROM reads WHERE viewer = 'lin@example.com' AND thread = ?", thread)?.n, notice.n, "read to there by who made it");
@@ -255,9 +259,19 @@ test("machine-sessions enforces read-only and workspace boundaries, copies Codex
     assert.equal(joinedAgain.json.key, joinedKey);
     assert.equal(one<{ archived_at: number | null }>("SELECT archived_at FROM sessions WHERE key = ?", joinedKey)?.archived_at, null);
 
-    // 4. Codex multi-rollout E2E copy.
+    // 4. Codex multi-rollout E2E copy + exact last timeline entry link.
     const codexMade = await askOwner("POST", "/machine-sessions", { runtime: "codex", id: codexId });
     assert.equal(codexMade.status, 200, codexMade.text);
+    const codexKey = codexMade.json.key as string;
+    const codexThread = codexMade.json.thread.id as number;
+    const codexNotice = one<{ text: string; notice: string }>("SELECT text, notice FROM entries WHERE thread = ? AND author_kind = 'station'", codexThread)!;
+    const codexCode = JSON.parse(codexNotice.notice);
+    assert.equal(codexCode.key, "station.session.continued");
+    const codexDetail = await askOwner("GET", `/machine-sessions/codex/${codexId}`);
+    assert.equal(codexDetail.status, 200, codexDetail.text);
+    const codexLast = (codexDetail.json.total ?? codexDetail.json.entries?.length ?? 0) - 1;
+    assert.ok(codexLast >= 0, `expected non-empty codex timeline, got ${codexDetail.text}`);
+    assert.equal(codexCode.args.link, `?history=${codexKey}&entry=${codexLast}`);
     assert.ok(existsSync(join(a.data, "transcripts", "codex", "2026", "12", "01", `rollout-2026-12-01T00-00-00-${codexId}.jsonl`)));
     assert.ok(existsSync(join(a.data, "transcripts", "codex", "2026", "12", "02", `rollout-2026-12-02T00-00-00-${codexId}_2.jsonl`)));
     assert.ok(!existsSync(join(a.data, "transcripts", "codex", "2026", "12", "02", `rollout-2026-12-02T01-00-00-${otherCodexId}.jsonl`)));

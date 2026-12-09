@@ -1,0 +1,116 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_legacy"
+import "host_shim"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn cct_assert(ok : Bool, why : String) -> Unit {
+  if !ok { panic("comma_chat_title_test: " + why) }
+}
+
+fn cct_fixture(surface : String, channel : String, title : Option[String], auto_title : Option[String]) -> sql_db::Db {
+  let db = mb_b_db()
+  cct_assert(db.run("INSERT INTO sessions(key,connect,scope,title,runtime,profile,model,workspace,token,created_at,last_active_at,created_by) VALUES('a','ember','a','t','claude','cc','sonnet','/w/a','tok',1,1,'ann@x')", []).is_ok(), "session")
+  let tval = match title { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  let atval = match auto_title { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  cct_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title,created_by,home,created_at) VALUES(1,?1,?2,'100.1',?3,?4,'ann@x','a',1)", [base_codec::json_str(surface), base_codec::json_str(channel), tval, atval]).is_ok(), "thread")
+  cct_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", []).is_ok(), "join")
+  // Drop legacy edit indexes so first_text requires legacy edit backfill.
+  let _ = db.exec("DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,1,'message',NULL,'person','ann@x','first words',1)", [])?
+    for n in 2..<82 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','worker',?3,?1)", [base_codec::json_int(n), base_codec::json_int(n + 1000), base_codec::json_str("edit-" + n.to_string())])?
+    }
+    Ok(())
+  })
+  // Install outflow chat index and prepare home scope.
+  match builders_index::outflow_install(db) { Ok(_) => (); Err(e) => panic("outflow_install: " + step_err(e)) }
+  let mut done = false
+  while !done {
+    match builders_index::outflow_step(db, "H", limit=64) {
+      Ok(d) => done = d
+      Err(_) => panic("outflow_step")
+    }
+  }
+  db
+}
+
+fn cct_ask(limit : Option[Int] = None) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [
+    ("since", base_codec::json_int(0)),
+    ("ws", base_codec::json_obj([("workspace", base_codec::json_str("\u{0000}home")), ("home", base_codec::json_bool(true))])),
+    ("words", base_codec::json_obj([
+      ("localPage", base_codec::json_str("Local")),
+      ("admin", base_codec::json_str("Admin")),
+      ("untitled", base_codec::json_str("Untitled")),
+      ("directMessage", base_codec::json_str("DM")),
+    ])),
+  ]
+  match limit { Some(l) => fs.push(("limit", base_codec::json_int(l))); None => () }
+  base_codec::json_obj([("args", base_codec::json_obj(fs))])
+}
+
+test "parity(comma-chat-title): own surfaces and titled/auto-titled chats export without requiring first_text" {
+  if !host_shim::shell_active() { let _ = host_shim::start(station_sys::tmpdir(), false) }
+  let cases : Array[(String, String, Option[String], Option[String], String)] = [
+    ("ember", "CHAT", None, None, "Untitled"),
+    ("chat", "CHAT", Some("Given title"), None, "Given title"),
+    ("stillfail", "CHAT", Some("  "), None, "Untitled"),
+    ("slack:fs", "C1", Some(" Named thread "), None, "Named thread"),
+    ("slack:fs", "C1", Some("  "), Some("Agent title"), "Agent title"),
+  ]
+  for c in cases {
+    let db = cct_fixture(c.0, c.1, c.2, c.3)
+    let client = mb_core_client()
+    let res = match readops_usage::outflow_chats(db, client, ".", "/", cct_ask()) {
+      Ok(j) => j
+      Err(e) => panic("outflow_chats failed for " + c.0 + ": " + read_err(e))
+    }
+    let chats = match prop(res, "chats") { Arr(xs) => xs; _ => panic("chats arr") }
+    cct_assert(chats.length() == 1, c.0 + " 1 chat")
+    cct_assert(field(chats[0], "title") == c.4, c.0 + " title=" + field(chats[0], "title") + " expected=" + c.4)
+    let paged = match readops_usage::outflow_chats(db, client, ".", "/", cct_ask(limit=Some(1))) {
+      Ok(j) => j
+      Err(e) => panic("paged failed: " + read_err(e))
+    }
+    cct_assert(prop(paged, "more") is Bool(false) && prop(paged, "next") is Null, c.0 + " paged done")
+    db.close()
+  }
+}
+
+test "parity(comma-chat-title): untitled external chats return 503 legacy edit lookup pending until backfill completes" {
+  if !host_shim::shell_active() { let _ = host_shim::start(station_sys::tmpdir(), false) }
+  for title in [None, Some("  \t ")] {
+    let db = cct_fixture("slack:fs", "C1", title, Some("  "))
+    let client = mb_core_client()
+    match readops_usage::outflow_chats(db, client, ".", "/", cct_ask()) {
+      Err(Refused(code, msg)) => cct_assert(code == 503 && msg.contains("legacy edit"), "expected 503 legacy edit, got " + code.to_string() + " " + msg)
+      Ok(_) => panic("expected 503 before legacy edit backfill")
+      Err(e) => panic("unexpected error: " + read_err(e))
+    }
+    let mut ready = false
+    while !ready {
+      match builders_legacy::edits_step(db) {
+        Ok(r) => ready = r
+        Err(Fallback) => {
+          cct_assert(db.exec("CREATE INDEX IF NOT EXISTS entries_edits ON entries(thread, target, n) WHERE kind = 'edit' AND target IS NOT NULL;").is_ok(), "restore entries_edits")
+          ready = true
+        }
+        Err(e) => panic("edits_step: " + step_err(e))
+      }
+    }
+    let _ = builders_legacy::edits_maintenance(db)
+    let res = match readops_usage::outflow_chats(db, client, ".", "/", cct_ask()) {
+      Ok(j) => j
+      Err(e) => panic("outflow_chats after backfill failed: " + read_err(e))
+    }
+    let chats = match prop(res, "chats") { Arr(xs) => xs; _ => panic("chats arr") }
+    cct_assert(chats.length() == 1 && field(chats[0], "title") == "first words", "expected 'first words', got " + field(chats[0], "title"))
+    db.close()
+  }
+}

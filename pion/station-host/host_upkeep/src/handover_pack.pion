@@ -1,0 +1,605 @@
+import "base_codec"
+import "builders_replica"
+import "crypto"
+import "host_mesh"
+import "host_native"
+import "station_sys"
+
+// Streaming SFP1 zstd pack wire protocol (1:1 with `station/src/replica/pack.ts` and `sending.ts`):
+// "SFP1" magic, then entries (ENTRY + 32-byte sha256, DATA + u32be len + payload chunks <= 256 KiB,
+// COMMIT or ABORT), then END. Streamed over `host_native::shell_run("zstd.stream" / "zstd.open" / "zstd.push")`
+// in 256 KiB pieces so even 40 MiB files keep bounded memory.
+
+let PACK_ENCODING : String = "zstd"
+let PACK_MAX_FILES : Int = 500
+let PACK_MAX_BYTES : Int64 = 33554432L
+let PACK_PIECE : Int = 262144
+let PACK_FRAME_MOST : Int = 4194304
+let PACK_STAGE : Int = 262144
+let PACK_END : Int = 0
+let PACK_ENTRY : Int = 1
+let PACK_DATA : Int = 2
+let PACK_COMMIT : Int = 3
+let PACK_ABORT : Int = 4
+
+struct PackEntry {
+  hash : String
+  path : String
+  size : Int64
+}
+
+fn zstd_enc_open() -> Result[Int64, String] {
+  let (js, _) = host_native::shell_run("zstd.stream", "{\"level\":1,\"window\":20}", None, -1, 60000)?
+  let parsed = match base_codec::json_parse(js) { Ok(j) => j; Err(e) => return Err(e) }
+  match base_codec::json_get(parsed, "id") {
+    Some(Num(n, _)) => Ok(n.to_int64())
+    _ => Err("zstd.stream returned no id")
+  }
+}
+
+fn zstd_enc_push(id : Int64, data : Bytes, finish : Bool) -> Result[Bytes, String] {
+  let args = "{\"id\":" + id.to_string() + ",\"finish\":" + (if finish { "true" } else { "false" }) + "}"
+  let (_, out) = host_native::shell_run("zstd.push", args, Some(data), -1, 60000)?
+  Ok(out)
+}
+
+fn zstd_dec_open() -> Result[Int64, String] {
+  let (js, _) = host_native::shell_run("zstd.open", "{}", None, -1, 60000)?
+  let parsed = match base_codec::json_parse(js) { Ok(j) => j; Err(e) => return Err(e) }
+  match base_codec::json_get(parsed, "id") {
+    Some(Num(n, _)) => Ok(n.to_int64())
+    _ => Err("zstd.open returned no id")
+  }
+}
+
+fn zstd_dec_push(id : Int64, data : Bytes, most : Int) -> Result[(Bytes, Bool), String] {
+  let args = "{\"id\":" + id.to_string() + ",\"most\":" + most.to_string() + "}"
+  let (js, out) = host_native::shell_run("zstd.push", args, Some(data), -1, 60000)?
+  let whole = match base_codec::json_parse(js) {
+    Ok(j) => match base_codec::json_get(j, "whole") { Some(Bool(b)) => b; _ => false }
+    Err(_) => false
+  }
+  Ok((out, whole))
+}
+
+fn zstd_close(id : Int64) -> Unit {
+  let _ = host_native::shell_run("zstd.close", "{\"id\":" + id.to_string() + "}", None, -1, 10000)
+}
+
+fn bytes_concat(parts : Array[Bytes], total : Int) -> Bytes {
+  let out = Bytes::new(total)
+  let mut pos = 0
+  for p in parts {
+    for i in 0..<p.length() {
+      out[pos] = p[i]
+      pos = pos + 1
+    }
+  }
+  out
+}
+
+fn one_byte(v : Int) -> Bytes {
+  let b = Bytes::new(1)
+  b[0] = v.to_byte()
+  b
+}
+
+fn data_head(n : Int) -> Bytes {
+  let b = Bytes::new(5)
+  b[0] = PACK_DATA.to_byte()
+  b[1] = ((n >> 24) & 255).to_byte()
+  b[2] = ((n >> 16) & 255).to_byte()
+  b[3] = ((n >> 8) & 255).to_byte()
+  b[4] = (n & 255).to_byte()
+  b
+}
+
+fn slice_bytes(src : Bytes, start : Int, len : Int) -> Bytes {
+  let out = Bytes::new(len)
+  for i in 0..<len { out[i] = src[start + i] }
+  out
+}
+
+// Encodes `entries` into a streaming SFP1 zstd pack written directly to `out_dir/out_name`.
+// Records every committed entry in `took`. When `strict` is false, missing/truncated/changed files are
+// skipped or aborted mid-stream; when `strict` is true, returns `WENT` or `CHANGED`.
+fn pack_entries_to_file(
+  out_dir : String,
+  out_name : String,
+  entries : Array[PackEntry],
+  strict : Bool,
+  took : Array[PackEntry],
+  stopping : () -> Bool,
+  on_chunk : Option[(Int) -> Unit] = None,
+) -> Result[Int64, String] {
+  let _ = station_sys::mkdir_p(out_dir)
+  let out_fd = match station_sys::create_excl_open_under_nofollow(out_dir, out_name, 384) {
+    Ok(fd) => fd
+    Err(rc) => return Err("cannot create pack spool (" + rc.to_string() + ")")
+  }
+  let enc = match zstd_enc_open() {
+    Ok(id) => id
+    Err(e) => { let _ = station_sys::file_rw_close(out_fd); let _ = station_sys::unlink(out_dir + "/" + out_name); return Err(e) }
+  }
+  let mut out_off = 0L
+  let mut chunk_idx = 0
+  let staged : Array[Bytes] = ["SFP1".to_bytes()]
+  let mut staged_len = 4
+  let stage = fn(b : Bytes) -> Unit {
+    staged.push(b)
+    staged_len = staged_len + b.length()
+  }
+  let flush = fn(finish : Bool) -> Result[Unit, String] {
+    let raw = if staged_len > 0 { bytes_concat(staged, staged_len) } else { Bytes::new(0) }
+    staged.clear()
+    staged_len = 0
+    let comp = zstd_enc_push(enc, raw, finish)?
+    if comp.length() > 0 {
+      match station_sys::file_pwrite(out_fd, out_off, comp) {
+        Ok(_) => out_off = out_off + comp.length().to_int64()
+        Err(rc) => return Err("cannot write pack spool (" + rc.to_string() + ")")
+      }
+      chunk_idx = chunk_idx + 1
+      match on_chunk { Some(cb) => cb(chunk_idx); None => () }
+    }
+    Ok(())
+  }
+  let cleanup_err = fn(msg : String) -> Result[Int64, String] {
+    zstd_close(enc)
+    let _ = station_sys::file_rw_close(out_fd)
+    let _ = station_sys::unlink(out_dir + "/" + out_name)
+    Err(msg)
+  }
+  for f in entries {
+    if stopping() { break }
+    let ro = match station_sys::file_open_ro(f.path) {
+      Ok(r) => r
+      Err(rc) if rc == -2 => {
+        if strict { return cleanup_err(WENT) }
+        continue
+      }
+      Err(rc) => return cleanup_err("cannot read " + f.path + " (" + rc.to_string() + ")")
+    }
+    let hash_bytes = match base_codec::hex_decode(f.hash) {
+      Some(hb) if hb.length() == 32 => hb
+      _ => { let _ = ro.close(); return cleanup_err("invalid hash " + f.hash) }
+    }
+    stage(one_byte(PACK_ENTRY))
+    stage(hash_bytes)
+    let h = crypto::Sha256::new()
+    let expected_size = ro.size
+    let mut at = 0L
+    let mut read_err = ""
+    while at < expected_size {
+      let rem = expected_size - at
+      let want = if rem > PACK_PIECE.to_int64() { PACK_PIECE.to_int64() } else { rem }
+      match ro.pread(at, want) {
+        Ok(piece) => {
+          if piece.length() == 0 { break }
+          h.update(piece)
+          at = at + piece.length().to_int64()
+          stage(data_head(piece.length()))
+          stage(piece)
+          if staged_len >= PACK_STAGE {
+            match flush(false) {
+              Ok(_) => ()
+              Err(e) => { read_err = e; break }
+            }
+          }
+        }
+        Err(rc) => { read_err = "read error " + rc.to_string(); break }
+      }
+    }
+    let _ = ro.close()
+    if read_err != "" { return cleanup_err(read_err) }
+    if at < expected_size || h.finalize_hex() != f.hash {
+      if strict { return cleanup_err(CHANGED) }
+      stage(one_byte(PACK_ABORT))
+      if staged_len >= PACK_STAGE {
+        match flush(false) { Ok(_) => (); Err(e) => return cleanup_err(e) }
+      }
+      continue
+    }
+    stage(one_byte(PACK_COMMIT))
+    took.push(PackEntry::{ hash: f.hash, path: f.path, size: expected_size })
+    if staged_len >= PACK_STAGE {
+      match flush(false) { Ok(_) => (); Err(e) => return cleanup_err(e) }
+    }
+  }
+  stage(one_byte(PACK_END))
+  match flush(true) { Ok(_) => (); Err(e) => return cleanup_err(e) }
+  zstd_close(enc)
+  let _ = station_sys::file_rw_close(out_fd)
+  Ok(out_off)
+}
+
+// Streaming SFP1 unpacker state machine (1:1 with `station/src/replica/pack.ts` `Unpacking`).
+struct PackUnpacker {
+  files_dir : String
+  strict : Bool
+  want_name : String
+  max_count : Int
+  mut phase : Int // 0=magic, 1=tag, 2=hash, 3=length, 4=data
+  head : Bytes
+  mut had : Int
+  mut left : Int
+  mut entries : Int
+  mut ended : Bool
+  // Active entry state
+  mut cur_active : Bool
+  mut cur_hash : String
+  mut cur_bad : Bool
+  mut cur_tmp : String
+  mut cur_fd : Int64
+  mut cur_off : Int64
+  mut cur_sha : Option[crypto::Sha256]
+}
+
+fn PackUnpacker::new(files_dir : String, strict : Bool, want_name : String, max_count : Int) -> PackUnpacker {
+  PackUnpacker::{
+    files_dir: files_dir,
+    strict: strict,
+    want_name: want_name,
+    max_count: max_count,
+    phase: 0,
+    head: Bytes::new(32),
+    had: 0,
+    left: 0,
+    entries: 0,
+    ended: false,
+    cur_active: false,
+    cur_hash: "",
+    cur_bad: false,
+    cur_tmp: "",
+    cur_fd: -1L,
+    cur_off: 0L,
+    cur_sha: None,
+  }
+}
+
+fn PackUnpacker::abort_cur(self : PackUnpacker) -> Unit {
+  if self.cur_fd > 0L {
+    let _ = station_sys::file_rw_close(self.cur_fd)
+    self.cur_fd = -1L
+  }
+  if self.cur_tmp != "" {
+    let _ = station_sys::unlink(self.files_dir + "/" + self.cur_tmp)
+    self.cur_tmp = ""
+  }
+  self.cur_active = false
+  self.cur_hash = ""
+  self.cur_bad = false
+  self.cur_off = 0L
+  self.cur_sha = None
+}
+
+fn PackUnpacker::begin_entry(self : PackUnpacker, hash : String) -> Result[Unit, String] {
+  self.entries = self.entries + 1
+  if self.max_count > 0 && self.entries > self.max_count {
+    return Err("bad pack: more files than it said")
+  }
+  self.cur_active = true
+  self.cur_hash = hash
+  self.cur_bad = self.want_name != "" && hash != self.want_name
+  self.cur_tmp = ""
+  self.cur_fd = -1L
+  self.cur_off = 0L
+  self.cur_sha = None
+  let final_path = self.files_dir + "/" + hash
+  if station_sys::stat_raw_err(final_path).is_ok() {
+    return Ok(())
+  }
+  let tmp_name = hash + "." + random_hex(4) + ".tmp"
+  let fd = match station_sys::create_excl_open_under_nofollow(self.files_dir, tmp_name, 384) {
+    Ok(h) => h
+    Err(rc) => return Err("cannot create pack entry (" + rc.to_string() + ")")
+  }
+  self.cur_tmp = tmp_name
+  self.cur_fd = fd
+  self.cur_sha = Some(crypto::Sha256::new())
+  Ok(())
+}
+
+fn PackUnpacker::write_cur(self : PackUnpacker, data : Bytes) -> Result[Unit, String] {
+  if self.cur_fd <= 0L { return Ok(()) }
+  match self.cur_sha { Some(h) => h.update(data); None => () }
+  match station_sys::file_pwrite(self.cur_fd, self.cur_off, data) {
+    Ok(_) => { self.cur_off = self.cur_off + data.length().to_int64(); Ok(()) }
+    Err(rc) => Err("cannot write pack entry (" + rc.to_string() + ")")
+  }
+}
+
+fn PackUnpacker::commit_cur(self : PackUnpacker) -> Result[Unit, String] {
+  if !self.cur_active { return Err("bad pack: an end of no entry") }
+  if self.cur_fd > 0L {
+    let _ = station_sys::file_rw_close(self.cur_fd)
+    self.cur_fd = -1L
+  }
+  let digest_bad = match self.cur_sha {
+    Some(h) => h.finalize_hex() != self.cur_hash
+    None => false
+  }
+  if self.cur_bad || digest_bad {
+    let bad_name = self.cur_bad
+    self.abort_cur()
+    if self.strict || bad_name { return Err(CHANGED_THERE) }
+    return Ok(())
+  }
+  if self.cur_tmp != "" {
+    let src = self.files_dir + "/" + self.cur_tmp
+    let dst = self.files_dir + "/" + self.cur_hash
+    if !station_sys::rename(src, dst) {
+      self.abort_cur()
+      return Err("cannot publish pack entry " + dst)
+    }
+  }
+  self.cur_active = false
+  self.cur_hash = ""
+  self.cur_bad = false
+  self.cur_tmp = ""
+  self.cur_off = 0L
+  self.cur_sha = None
+  Ok(())
+}
+
+fn PackUnpacker::fill_head(self : PackUnpacker, b : Bytes, at : Int, want : Int) -> Int {
+  let rem = want - self.had
+  let avail = b.length() - at
+  let take = if rem < avail { rem } else { avail }
+  for i in 0..<take { self.head[self.had + i] = b[at + i] }
+  self.had = self.had + take
+  at + take
+}
+
+fn PackUnpacker::take(self : PackUnpacker, b : Bytes) -> Result[Unit, String] {
+  let mut at = 0
+  while at < b.length() {
+    if self.phase == 0 {
+      at = self.fill_head(b, at, 4)
+      if self.had < 4 { break }
+      if self.head[0].to_int() != 83 || self.head[1].to_int() != 70 || self.head[2].to_int() != 80 || self.head[3].to_int() != 49 {
+        return Err("bad pack: not a pack")
+      }
+      self.had = 0
+      self.phase = 1
+    } else if self.phase == 1 {
+      let tag = b[at].to_int() & 255
+      at = at + 1
+      if self.ended { return Err("bad pack: more after its end") }
+      if tag == PACK_END {
+        if self.cur_active { return Err("bad pack: an entry not ended") }
+        self.ended = true
+      } else if tag == PACK_ENTRY {
+        if self.cur_active { return Err("bad pack: an entry not ended") }
+        self.phase = 2
+      } else if tag == PACK_DATA {
+        if !self.cur_active { return Err("bad pack: bytes of no entry") }
+        self.phase = 3
+      } else if tag == PACK_COMMIT {
+        self.commit_cur()?
+      } else if tag == PACK_ABORT {
+        if !self.cur_active { return Err("bad pack: an end of no entry") }
+        self.abort_cur()
+      } else {
+        return Err("bad pack: an unknown frame")
+      }
+    } else if self.phase == 2 {
+      at = self.fill_head(b, at, 32)
+      if self.had < 32 { break }
+      let h = base_codec::hex_encode(slice_bytes(self.head, 0, 32))
+      self.had = 0
+      self.phase = 1
+      self.begin_entry(h)?
+    } else if self.phase == 3 {
+      at = self.fill_head(b, at, 4)
+      if self.had < 4 { break }
+      let len = ((self.head[0].to_int() & 255) << 24) | ((self.head[1].to_int() & 255) << 16) | ((self.head[2].to_int() & 255) << 8) | (self.head[3].to_int() & 255)
+      self.had = 0
+      if len <= 0 || len > PACK_FRAME_MOST { return Err("bad pack: a frame's length") }
+      self.left = len
+      self.phase = 4
+    } else {
+      let avail = b.length() - at
+      let take = if self.left < avail { self.left } else { avail }
+      self.write_cur(slice_bytes(b, at, take))?
+      at = at + take
+      self.left = self.left - take
+      if self.left == 0 { self.phase = 1 }
+    }
+  }
+  Ok(())
+}
+
+// Receives a zstd SFP1 pack from a spooled file (streamed in 256 KiB pieces) or raw string.
+fn receive_pack_file(files_dir : String, path : String, strict : Bool, want_name : String, max_count : Int) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(files_dir)
+  let ro = match station_sys::file_open_ro(path) {
+    Ok(r) => r
+    Err(rc) => return Err("cannot open pack spool (" + rc.to_string() + ")")
+  }
+  let dec = match zstd_dec_open() {
+    Ok(id) => id
+    Err(e) => { let _ = ro.close(); return Err(e) }
+  }
+  let unpack = PackUnpacker::new(files_dir, strict, want_name, max_count)
+  let mut off = 0L
+  let mut err = ""
+  while off < ro.size {
+    let rem = ro.size - off
+    let want = if rem > PACK_PIECE.to_int64() { PACK_PIECE.to_int64() } else { rem }
+    match ro.pread(off, want) {
+      Ok(piece) => {
+        if piece.length() == 0 { break }
+        off = off + piece.length().to_int64()
+        match zstd_dec_push(dec, piece, 67108864) {
+          Ok((plain, _)) => {
+            if plain.length() > 0 {
+              match unpack.take(plain) { Ok(_) => (); Err(e) => { err = e; break } }
+            }
+          }
+          Err(e) => { err = e; break }
+        }
+      }
+      Err(rc) => { err = "cannot read pack spool (" + rc.to_string() + ")"; break }
+    }
+  }
+  let _ = ro.close()
+  zstd_close(dec)
+  if err != "" { unpack.abort_cur(); return Err(err) }
+  if !unpack.ended { unpack.abort_cur(); return Err("bad pack: it ended before its end") }
+  unpack.abort_cur()
+  Ok(())
+}
+
+fn receive_pack_bytes(files_dir : String, raw : Bytes, strict : Bool, want_name : String, max_count : Int) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(files_dir)
+  let dec = zstd_dec_open()?
+  let unpack = PackUnpacker::new(files_dir, strict, want_name, max_count)
+  let mut off = 0
+  let mut err = ""
+  while off < raw.length() {
+    let rem = raw.length() - off
+    let step = if rem > PACK_PIECE { PACK_PIECE } else { rem }
+    let piece = slice_bytes(raw, off, step)
+    off = off + step
+    match zstd_dec_push(dec, piece, 67108864) {
+      Ok((plain, _)) => {
+        if plain.length() > 0 {
+          match unpack.take(plain) { Ok(_) => (); Err(e) => { err = e; break } }
+        }
+      }
+      Err(e) => { err = e; break }
+    }
+  }
+  zstd_close(dec)
+  if err != "" { unpack.abort_cur(); return Err(err) }
+  if !unpack.ended { unpack.abort_cur(); return Err("bad pack: it ended before its end") }
+  unpack.abort_cur()
+  Ok(())
+}
+
+// HandIns::put entry point for `pack == "zstd"`.
+fn receive_pack_put(files_dir : String, request : base_codec::Json, raw : Option[String], spool : Option[host_mesh::Spooled]) -> Result[base_codec::Json, String] {
+  let strict = match base_codec::json_get(request, "strict") { Some(Bool(false)) => false; _ => true }
+  let want_name = jstr(request, "name")
+  if want_name != "" && !valid_hash(want_name) { return Err("bad pack: invalid name") }
+  let max_count = match base_codec::json_get(request, "count") { Some(Num(n, _)) if n > 0.0 => n.to_int(); _ => 0 }
+  match spool {
+    Some(s) if s.error != "" => return Err(s.error)
+    Some(s) => {
+      let r = receive_pack_file(files_dir, s.path, strict, want_name, max_count)
+      let _ = station_sys::unlink(s.path)
+      r?
+    }
+    None => receive_pack_bytes(files_dir, raw.unwrap_or("").to_bytes(), strict, want_name, max_count)?
+  }
+  Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+}
+
+// Sends one batch of entries over `ask`/`ask_file`: uses zstd SFP1 packs when `lacking` advertises `pack == "zstd"`,
+// else falls back to one `handover.put` per file. Retries a pack once on unanswered disconnect with only what the peer still lacks.
+fn send_pack_batch(
+  scratch : String,
+  entries : Array[PackEntry],
+  strict : Bool,
+  ask : (base_codec::Json, Option[String]) -> Result[base_codec::Json, String],
+  ask_file : (base_codec::Json, station_sys::ReadOnlyFile) -> Result[base_codec::Json, String],
+  unanswered_word : String,
+  pack_max_files : Int = PACK_MAX_FILES,
+  pack_max_bytes : Int64 = PACK_MAX_BYTES,
+  on_chunk : Option[(Int) -> Unit] = None,
+) -> Result[Array[PackEntry], String] {
+  if entries.length() == 0 { return Ok([]) }
+  let hashes : Array[base_codec::Json] = []
+  let listed : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  for e in entries {
+    if !seen.contains(e.hash) { seen.set(e.hash, true); hashes.push(base_codec::json_str(e.hash)) }
+    listed.push(base_codec::json_obj([("hash", base_codec::json_str(e.hash)), ("path", base_codec::json_str(e.path)), ("size", base_codec::json_int64(e.size))]))
+  }
+  let answer = ask(base_codec::json_obj([("method", base_codec::json_str("handover.lacking")), ("hashes", base_codec::json_arr(hashes)), ("files", base_codec::json_arr(listed))]), None)?
+  let lacking : Map[String, Bool] = Map::new()
+  for h in strs(jget(answer, "lacking")) { lacking.set(h, true) }
+  let sending : Array[PackEntry] = []
+  for e in entries {
+    if lacking.contains(e.hash) {
+      let _ = lacking.remove(e.hash)
+      let sz = if e.size > 0L { e.size } else { let fs = file_size(e.path); if fs > 0L { fs } else { 0L } }
+      sending.push(PackEntry::{ hash: e.hash, path: e.path, size: sz })
+    }
+  }
+  let all_took : Array[PackEntry] = []
+  if jstr(answer, "pack") != PACK_ENCODING {
+    // Legacy station fallback: 1 file per request.
+    for e in sending {
+      let ro = match station_sys::file_open_ro(e.path) {
+        Ok(f) => f
+        Err(rc) if rc == -2 => { if strict { return Err(WENT) } else { continue } }
+        Err(rc) => return Err("cannot read " + e.path + " (" + rc.to_string() + ")")
+      }
+      match ask_file(base_codec::json_obj([("method", base_codec::json_str("handover.put")), ("name", base_codec::json_str(e.hash))]), ro) {
+        Ok(_) => all_took.push(e)
+        Err(err) if err.starts_with("changed:") || err.contains("got shorter") => if strict { return Err(CHANGED) }
+        Err(err) => return Err(err)
+      }
+    }
+    return Ok(all_took)
+  }
+  let send_one_pack = fn(pack : Array[PackEntry]) -> Result[Array[PackEntry], String] {
+    let took : Array[PackEntry] = []
+    let pfile = "pack-" + random_hex(6) + ".zst"
+    let _ = pack_entries_to_file(scratch, pfile, pack, strict, took, fn() -> Bool { false }, on_chunk=on_chunk)?
+    let ppath = scratch + "/" + pfile
+    let ro = match station_sys::file_open_ro(ppath) {
+      Ok(r) => r
+      Err(rc) => { let _ = station_sys::unlink(ppath); return Err("cannot open pack (" + rc.to_string() + ")") }
+    }
+    let req_fields : Array[(String, base_codec::Json)] = [
+      ("method", base_codec::json_str("handover.put")),
+      ("pack", base_codec::json_str(PACK_ENCODING)),
+      ("strict", base_codec::json_bool(strict)),
+      ("count", base_codec::json_int(pack.length())),
+    ]
+    if pack.length() == 1 { req_fields.push(("name", base_codec::json_str(pack[0].hash))) }
+    let r = ask_file(base_codec::json_obj(req_fields), ro)
+    let _ = station_sys::unlink(ppath)
+    match r { Ok(_) => Ok(took); Err(e) => Err(e) }
+  }
+  let mut i = 0
+  while i < sending.length() {
+    let mut j = i + 1
+    let mut bytes = sending[i].size
+    while j < sending.length() && j - i < pack_max_files && bytes + sending[j].size <= pack_max_bytes {
+      bytes = bytes + sending[j].size
+      j = j + 1
+    }
+    let pack : Array[PackEntry] = []
+    for k in i..<j { pack.push(sending[k]) }
+    i = j
+    match send_one_pack(pack) {
+      Ok(took) => { for t in took { all_took.push(t) } }
+      Err(e) if unanswered_word != "" && e == unanswered_word => {
+        // Retry once with only what the peer still lacks.
+        let mut rest = pack
+        if pack.length() > 1 {
+          let phs : Array[base_codec::Json] = []
+          for p in pack { phs.push(base_codec::json_str(p.hash)) }
+          let a2 = ask(base_codec::json_obj([("method", base_codec::json_str("handover.lacking")), ("hashes", base_codec::json_arr(phs))]), None)?
+          let still : Map[String, Bool] = Map::new()
+          for h in strs(jget(a2, "lacking")) { still.set(h, true) }
+          let next_rest : Array[PackEntry] = []
+          for p in pack {
+            if still.contains(p.hash) { next_rest.push(p) } else { all_took.push(p) }
+          }
+          rest = next_rest
+        }
+        if rest.length() > 0 {
+          let took2 = send_one_pack(rest)?
+          for t in took2 { all_took.push(t) }
+        }
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(all_took)
+}

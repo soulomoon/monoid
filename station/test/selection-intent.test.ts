@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { bindSingle, newSession, say } from "../src/sessions/lifecycle.ts";
-import { inferSelectionIntent, IntentError, parseIntentAnswer } from "../src/sessions/selection-intent.ts";
+import { CHOSEN_TIMEOUT_MS, chosenModel, inferSelectionIntent, IntentError, parseIntentAnswer } from "../src/sessions/selection-intent.ts";
 import { newMessage } from "../src/store/store.ts";
 import { FakeDriver, Rig, settle } from "./hub-fakes.ts";
 
@@ -53,6 +53,8 @@ test("inferSelectionIntent uses haiku text-only Claude without disturbing a runn
     assert.equal(result.intent, "解释端口占用错误");
     assert.equal(result.reply, "本地 8787 端口已有进程监听，先排查占用进程或更换端口。");
     assert.equal(result.model, "haiku");
+    assert.equal(result.effort, "low");
+    assert.equal(result.tier, "small");
     assert.equal(helper.disposed, true);
     assert.equal(task.busy(), true);
     assert.equal(task.steers.length, 0);
@@ -73,7 +75,10 @@ test("Poke uses the chat model when the Claude profile lists no Haiku model", as
     const helper = r.claude.last();
     helper.says("A network endpoint.");
     helper.complete();
-    assert.equal((await pending).model, model);
+    const result = await pending;
+    assert.equal(result.model, model);
+    assert.equal(result.tier, "fallback");
+    assert.equal(result.effort, "low");
     assert.equal(helper.options.model, model);
   } finally {
     await r.close();
@@ -130,6 +135,7 @@ test("inferSelectionIntent uses a keyed chat-completions provider when no Claude
           runtime: "dsh",
           home: "homes/local-small",
           model: "deepseek-v4-flash",
+          models: ["deepseek-v4-flash", "deepseek-v4-pro"],
           access: { kind: "api-provider", provider: "ollama", endpoint: `http://127.0.0.1:${port}/v1` },
         });
       });
@@ -139,9 +145,18 @@ test("inferSelectionIntent uses a keyed chat-completions provider when no Claude
       assert.equal(result.intent, "说明概念");
       assert.equal(result.reply, "这是轻量模型直接给出的解释。");
       assert.equal(result.model, "deepseek-v4-flash");
+      assert.equal(result.effort, "");
+      assert.equal(result.tier, "small");
       assert.equal(seen.path, "/v1/chat/completions");
       assert.equal(seen.body.model, "deepseek-v4-flash");
       assert.equal(seen.body.tools, undefined);
+
+      // A chosen chat-completions model is asked first, as given, with no effort.
+      const chosen = await inferSelectionIntent(r.hub, thread.id, [r.session(key)], { selection: "x", runtime: "dsh", model: "deepseek-v4-pro" });
+      assert.equal(seen.body.model, "deepseek-v4-pro");
+      assert.equal(chosen.model, "deepseek-v4-pro");
+      assert.equal(chosen.effort, "");
+      assert.equal(chosen.tier, "chosen");
     } finally {
       await r.close();
     }
@@ -441,6 +456,252 @@ test("inferSelectionIntent fails over to the next healthy profile on rate_limit 
     const result = await pending;
     assert.equal(result.reply, "自动切到第二个可用账号完成回复。");
     assert.equal(second.disposed, true);
+  } finally {
+    await r.close();
+  }
+});
+
+test("Poke tries the chosen model first and says it was chosen", async () => {
+  const r = new Rig();
+  try {
+    r.edit((raw) => { raw.profiles.find((p: any) => p.id === "cx").models = ["gpt-6"]; });
+    const [key, thread] = await newSession(r.hub, { runtime: "claude", createdBy: "a@x" });
+    const pending = inferSelectionIntent(r.hub, thread.id, [r.session(key)], { selection: "port", runtime: "codex", model: "gpt-6" });
+    await settle();
+    const helper = r.codex.last();
+    assert.equal(helper.options.textOnly, true);
+    assert.equal(helper.options.model, "gpt-6");
+    assert.equal(helper.options.effort, "low");
+    helper.says("A network endpoint.");
+    helper.complete();
+    const result = await pending;
+    assert.equal(result.model, "gpt-6");
+    assert.equal(result.effort, "low");
+    assert.equal(result.tier, "chosen");
+  } finally {
+    await r.close();
+  }
+});
+
+test("Poke falls through to the automatic tiers when no profile runs the chosen model", async () => {
+  const r = new Rig();
+  try {
+    r.edit((raw) => { raw.profiles[0].models = ["claude-haiku-5", "claude-opus-9"]; raw.profiles[0].disabledModels = ["claude-opus-9"]; });
+    const [key, thread] = await newSession(r.hub, { runtime: "claude", createdBy: "a@x" });
+    for (const choice of [
+      { runtime: "agy", model: "gemini-4-pro" },
+      { runtime: "claude", model: "claude-opus-9" },
+    ]) {
+      const pending = inferSelectionIntent(r.hub, thread.id, [r.session(key)], { selection: "port", ...choice });
+      await settle();
+      const helper = r.claude.last();
+      assert.equal(helper.options.model, "claude-haiku-5", JSON.stringify(choice));
+      helper.says("A network endpoint.");
+      helper.complete();
+      const result = await pending;
+      assert.equal(result.model, "claude-haiku-5");
+      assert.equal(result.effort, "low");
+      assert.equal(result.tier, "small");
+    }
+  } finally {
+    await r.close();
+  }
+});
+
+test("Poke ignores an invalid runtime, a model alone or a runtime alone", async () => {
+  const r = new Rig();
+  try {
+    const [key, thread] = await newSession(r.hub, { runtime: "claude", createdBy: "a@x" });
+    for (const choice of [
+      { runtime: "devin", model: "gpt-6" },
+      { model: "gpt-6" },
+      { runtime: "codex" },
+      ...["--foo", "-x", "a b", "\u6a21\u578bx", "a\u3000b", "a&b", 'a"b', "a%b", "x".repeat(201), ""].map((model) => ({ runtime: "codex", model })),
+    ]) {
+      const pending = inferSelectionIntent(r.hub, thread.id, [r.session(key)], { selection: "port", ...choice });
+      await settle();
+      const helper = r.claude.last();
+      assert.equal(helper.options.model, "haiku", JSON.stringify(choice));
+      helper.says("A network endpoint.");
+      helper.complete();
+      const result = await pending;
+      assert.equal(result.tier, "small");
+      assert.equal(result.effort, "low");
+    }
+  } finally {
+    await r.close();
+  }
+});
+
+test("a chosen model id is ASCII alone, never led by a dash, with no shell metacharacter", () => {
+  for (const model of ["claude-opus-5-5[1m]", "openai/gpt-6-astra", "gpt-6:latest", "x".repeat(200)]) {
+    assert.deepEqual(chosenModel({ runtime: "claude", model }), { runtime: "claude", model }, model);
+  }
+  for (const model of ["--foo", "-x", "a b", "\u6a21\u578bx", "a\u3000b", "a&b", 'a"b', "a%b", "x".repeat(201), ""]) {
+    assert.equal(chosenModel({ runtime: "claude", model }), null, model);
+  }
+  assert.equal(chosenModel({ runtime: "devin", model: "gpt-6" }), null);
+  assert.equal(chosenModel({ model: "gpt-6" }), null);
+  assert.equal(chosenModel({ runtime: "codex" }), null);
+});
+
+/// Claude profiles running both Haiku and Opus; Poke asked for Opus.
+async function chosenFails(profiles: string[], failure: { reason: any; message: string }) {
+  const r = new Rig();
+  r.edit((raw) => {
+    raw.profiles = profiles.map((id) => ({ id, runtime: "claude", home: `homes/${id}`, access: { kind: "subscription" }, models: ["claude-haiku-5-5", "claude-opus-5-5"] }));
+  });
+  const [key, thread] = await newSession(r.hub, { runtime: "claude", profile: profiles[0], createdBy: "a@x" });
+  const pending = inferSelectionIntent(r.hub, thread.id, [r.session(key)], { selection: "port", runtime: "claude", model: "claude-opus-5-5" });
+  await settle();
+  const chosen = r.claude.last();
+  assert.equal(chosen.options.model, "claude-opus-5-5");
+  assert.equal(chosen.options.profile.id, profiles[0]);
+  chosen.end({ kind: "failed", ...failure });
+  await settle();
+  const auto = r.claude.last();
+  assert.notEqual(auto, chosen);
+  assert.equal(auto.options.model, "claude-haiku-5-5");
+  auto.says("A network endpoint.");
+  auto.complete();
+  const result = await pending;
+  const helpers = r.claude.sessions.filter((s) => s.options.textOnly);
+  return { r, result, auto, helpers };
+}
+
+test("a chosen model that fails for its model leaves Poke to the small tier", async () => {
+  const { r, result, auto, helpers } = await chosenFails(["c1"], { reason: "model", message: "no such model" });
+  try {
+    assert.equal(auto.options.profile.id, "c1");
+    assert.equal(helpers.length, 2);
+    assert.equal(result.model, "claude-haiku-5-5");
+    assert.equal(result.tier, "small");
+    assert.equal(result.effort, "low");
+  } finally {
+    await r.close();
+  }
+});
+
+test("a chosen model is tried once whatever profiles run it, and a failure not retried still leaves the small tier", async () => {
+  const { r, result, helpers } = await chosenFails(["c1", "c2", "c3"], { reason: "network", message: "down" });
+  try {
+    assert.deepEqual(helpers.map((h) => h.options.model), ["claude-opus-5-5", "claude-haiku-5-5"]);
+    assert.equal(result.tier, "small");
+  } finally {
+    await r.close();
+  }
+});
+
+test("a chosen model's failure that passes a profile over still leaves that profile's small tier", async () => {
+  const { r, result, auto, helpers } = await chosenFails(["c1"], { reason: "exited", message: "exited 1" });
+  try {
+    assert.equal(auto.options.profile.id, "c1");
+    assert.equal(helpers.length, 2);
+    assert.equal(result.tier, "small");
+  } finally {
+    await r.close();
+  }
+});
+
+test("a model no profile lists gets no chosen attempt: Poke answers from the small tier", async () => {
+  const r = new Rig();
+  try {
+    r.edit((raw) => { raw.profiles = [{ id: "c1", runtime: "claude", home: "homes/c1", models: ["claude-haiku-5-5"] }]; });
+    const [key, thread] = await newSession(r.hub, { runtime: "claude", createdBy: "a@x" });
+    const pending = inferSelectionIntent(r.hub, thread.id, [r.session(key)], { selection: "port", runtime: "claude", model: "claude-opus-5-5" });
+    await settle();
+    const helper = r.claude.last();
+    assert.equal(helper.options.model, "claude-haiku-5-5");
+    helper.says("A network endpoint.");
+    helper.complete();
+    const result = await pending;
+    assert.equal(result.tier, "small");
+    assert.equal(r.claude.sessions.filter((h) => h.options.textOnly).length, 1);
+  } finally {
+    await r.close();
+  }
+});
+
+test("the chosen attempt goes to a profile that lists the model, not the chat's own that does not", async () => {
+  const r = new Rig();
+  try {
+    r.edit((raw) => {
+      raw.profiles = [
+        { id: "a", runtime: "claude", home: "homes/a", access: { kind: "subscription" }, models: ["claude-haiku-5-5"] },
+        { id: "b", runtime: "claude", home: "homes/b", access: { kind: "subscription" }, models: ["claude-haiku-5-5", "claude-opus-5-5"] },
+      ];
+    });
+    const [key, thread] = await newSession(r.hub, { runtime: "claude", profile: "a", createdBy: "a@x" });
+    const pending = inferSelectionIntent(r.hub, thread.id, [r.session(key)], { selection: "port", runtime: "claude", model: "claude-opus-5-5" });
+    await settle();
+    const helper = r.claude.last();
+    assert.equal(helper.options.profile.id, "b");
+    assert.equal(helper.options.model, "claude-opus-5-5");
+    helper.says("A network endpoint.");
+    helper.complete();
+    assert.equal((await pending).tier, "chosen");
+  } finally {
+    await r.close();
+  }
+});
+
+/// Deadlines a test fires by hand, by how long they were set for.
+function handTimers() {
+  const set: { ms: number; f: () => void; off: boolean }[] = [];
+  return {
+    after: (ms: number, f: () => void) => {
+      const t = { ms, f, off: false };
+      set.push(t);
+      return () => void (t.off = true);
+    },
+    fire(ms: number) {
+      for (const t of set) if (t.ms === ms && !t.off) { t.off = true; t.f(); }
+    },
+  };
+}
+
+async function chosenStalls(timers: ReturnType<typeof handTimers>) {
+  const r = new Rig();
+  r.edit((raw) => {
+    raw.profiles = [{ id: "c1", runtime: "claude", home: "homes/c1", access: { kind: "subscription" }, models: ["claude-haiku-5-5", "claude-opus-5-5"] }];
+  });
+  const [key, thread] = await newSession(r.hub, { runtime: "claude", profile: "c1", createdBy: "a@x" });
+  const pending = inferSelectionIntent(r.hub, thread.id, [r.session(key)], { selection: "port", runtime: "claude", model: "claude-opus-5-5" }, timers.after);
+  void pending.catch(() => {});
+  await settle();
+  const chosen = r.claude.last();
+  assert.equal(chosen.options.model, "claude-opus-5-5");
+  return { r, pending, chosen };
+}
+
+test("a chosen model that does not answer in its own time leaves the small tier the rest of the request's", async () => {
+  const timers = handTimers();
+  const { r, pending, chosen } = await chosenStalls(timers);
+  try {
+    timers.fire(CHOSEN_TIMEOUT_MS);
+    await settle();
+    const auto = r.claude.last();
+    assert.notEqual(auto, chosen);
+    assert.equal(auto.options.model, "claude-haiku-5-5");
+    assert.equal(chosen.disposed, true);
+    auto.says("A network endpoint.");
+    auto.complete();
+    const result = await pending;
+    assert.equal(result.tier, "small");
+    assert.equal(result.model, "claude-haiku-5-5");
+  } finally {
+    await r.close();
+  }
+});
+
+test("the request's own deadline still ends Poke with a timeout", async () => {
+  const timers = handTimers();
+  const { r, pending, chosen } = await chosenStalls(timers);
+  try {
+    timers.fire(35_000);
+    await assert.rejects(pending, (e: unknown) => e instanceof IntentError && e.problem === "timeout");
+    await settle();
+    assert.equal(chosen.disposed, true);
   } finally {
     await r.close();
   }

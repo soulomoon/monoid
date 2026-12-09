@@ -1,0 +1,527 @@
+import "base_codec"
+import "builders_vault"
+import "js_json"
+import "jscase"
+import "sql_db"
+
+let PENDING_SECS : Int64 = 86400L
+
+let PENDING_BODIES_SQL : String =
+"SELECT r.body FROM vault_pending_lookup p JOIN vault_requests r ON r.ws = p.ws AND r.id = p.id WHERE p.ws = ? ORDER BY p.id"
+
+let PENDING_SESSION_SQL : String =
+"SELECT r.ws, r.id FROM vault_pending_session_v5 s JOIN vault_requests r ON r.ws = s.ws AND r.id = s.id WHERE s.session = ? AND r.status = 'pending' ORDER BY s.ws, s.id"
+
+let PENDING_OWN_SQL : String =
+"SELECT r.id, r.body FROM vault_pending_lookup p INDEXED BY vault_pending_decider JOIN vault_requests r ON r.ws = p.ws AND r.id = p.id WHERE p.ws = ? AND p.owner_decides = 1 AND p.decider = ?"
+
+let PENDING_CROSS_OWN_SQL : String =
+"SELECT r.id, r.body FROM vault_pending_owner_v4 p INDEXED BY vault_pending_owner_v4_owner JOIN vault_requests r ON r.ws = p.ws AND r.id = p.id WHERE p.ws = ? AND p.owner = ?"
+
+let PENDING_MEMBER_SQL : String =
+"SELECT r.id, r.body FROM vault_member_lookup m CROSS JOIN vault_pending_lookup p INDEXED BY vault_pending_decider JOIN vault_requests r ON r.ws = p.ws AND r.id = p.id WHERE m.ws = ? AND m.sub = ? AND p.ws = m.ws AND p.owner_decides = 0 AND p.decider = m.vault"
+
+let PENDING_DUE_SQL : String =
+"SELECT r.id, r.body FROM vault_pending_lookup p INDEXED BY vault_pending_at JOIN vault_requests r ON r.ws = p.ws AND r.id = p.id WHERE p.ws = ? AND p.at <= ?"
+
+let PENDING_NO_TIME_SQL : String =
+"SELECT r.id, r.body FROM vault_pending_lookup p INDEXED BY vault_pending_at JOIN vault_requests r ON r.ws = p.ws AND r.id = p.id WHERE p.ws = ? AND p.at IS NULL"
+
+let PENDING_OTHER_TIME_SQL : String =
+"SELECT r.id, r.body FROM vault_pending_lookup p INDEXED BY vault_pending_at JOIN vault_requests r ON r.ws = p.ws AND r.id = p.id WHERE p.ws = ? AND p.at >= ''"
+
+let PENDING_DUPLICATES_SQL : String =
+"SELECT r.id, r.body FROM vault_pending_duplicates_v2 d CROSS JOIN vault_requests r ON r.ws = d.ws AND r.id = d.id WHERE d.ws = ? AND r.status = 'pending'"
+
+let PENDING_NUL_FIELDS_SQL : String =
+"SELECT r.id, r.body FROM vault_pending_nul_v3 n CROSS JOIN vault_requests r ON r.ws = n.ws AND r.id = n.id WHERE n.ws = ? AND r.status = 'pending'"
+
+fn u16_is_well_formed(units : Array[Int]) -> Bool {
+  let mut i = 0
+  let n = units.length()
+  while i < n {
+    let u = units[i]
+    if u >= 0xD800 && u <= 0xDBFF {
+      if i + 1 >= n { return false }
+      let next = units[i + 1]
+      if next < 0xDC00 || next > 0xDFFF { return false }
+      i += 2
+      continue
+    }
+    if u >= 0xDC00 && u <= 0xDFFF {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// Lowercase UTF-16 code units matching JS `String.prototype.toLowerCase()` while
+// preserving isolated surrogate code units intact (never collapsing to U+FFFD).
+fn u16_lower(units : Array[Int]) -> Array[Int] {
+  if u16_is_well_formed(units) {
+    return js_json::utf16_units(jscase::lower(js_json::text(units)))
+  }
+  let out : Array[Int] = []
+  let seg : Array[Int] = []
+  let flush = fn() -> Unit {
+    if seg.length() > 0 {
+      for c in js_json::utf16_units(jscase::lower(js_json::text(seg))) {
+        out.push(c)
+      }
+      seg.clear()
+    }
+  }
+  let mut i = 0
+  let n = units.length()
+  while i < n {
+    let u = units[i]
+    if u >= 0xD800 && u <= 0xDBFF {
+      if i + 1 < n && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
+        seg.push(u)
+        seg.push(units[i + 1])
+        i += 2
+        continue
+      }
+      flush()
+      out.push(u)
+      i += 1
+      continue
+    }
+    if u >= 0xDC00 && u <= 0xDFFF {
+      flush()
+      out.push(u)
+      i += 1
+      continue
+    }
+    seg.push(u)
+    i += 1
+  }
+  flush()
+  out
+}
+
+fn jval_truthy(v : Option[js_json::JValue]) -> Bool {
+  match v {
+    None | Some(Null) | Some(Bool(false)) => false
+    Some(Bool(true)) | Some(Obj(_)) | Some(Arr(_)) => true
+    Some(Str(units)) => units.length() > 0
+    Some(Num(n)) => n != 0.0
+  }
+}
+
+fn jval_str_units(v : Option[js_json::JValue]) -> Array[Int] {
+  match v {
+    Some(Str(units)) => units
+    _ => []
+  }
+}
+
+fn pending_table_done(db : sql_db::Db, sql : String, ws : String) -> Result[Bool, sql_db::SqlError] {
+  match db.first(sql, [text(ws)]) {
+    Ok(Some(r)) => match r.get("done") { Some(Num(n, _)) => Ok(n == 1.0); _ => Ok(false) }
+    Ok(None) => Ok(false)
+    Err(_) => Ok(false)
+  }
+}
+
+fn has_schema_table(db : sql_db::Db, name : String) -> Result[Bool, sql_db::SqlError] {
+  Ok(db.first("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", [text(name)])?.is_some())
+}
+
+fn pending_members_ready(db : sql_db::Db, ws : String) -> Result[Bool, sql_db::SqlError] {
+  if !has_schema_table(db, "vault_member_backfill")? {
+    return Ok(false)
+  }
+  match db.first(
+    "SELECT b.done, a.done AS audited, t.done AS type_audited, n.done AS nul_audited FROM vault_member_backfill b LEFT JOIN vault_member_audit_v2 a ON a.ws = b.ws LEFT JOIN vault_member_type_audit_v3 t ON t.ws = b.ws LEFT JOIN vault_member_nul_audit_v4 n ON n.ws = b.ws WHERE b.ws = ?",
+    [text(ws)],
+  ) {
+    Ok(Some(r)) => {
+      let one = fn(k : String) -> Bool { match r.get(k) { Some(Num(n, _)) => n == 1.0; _ => false } }
+      if !one("done") || !one("audited") || !one("type_audited") || !one("nul_audited") {
+        return Ok(false)
+      }
+      if has_schema_table(db, "vault_member_invalid")? {
+        if db.first("SELECT 1 FROM vault_member_invalid WHERE ws = ? LIMIT 1", [text(ws)])?.is_some() {
+          return Ok(false)
+        }
+      }
+      Ok(true)
+    }
+    _ => Ok(false)
+  }
+}
+
+fn collect_pending_rows(
+  db : sql_db::Db,
+  ws : String,
+  sub_u16 : Array[Int],
+  email_u16 : Array[Int],
+  locked : Bool,
+  now_sec : Int64,
+) -> Result[(Array[String], Bool), sql_db::SqlError] {
+  let run = fn(s : sql_db::Db) -> Result[(Array[String], Bool), sql_db::SqlError] {
+    let idx_ok = pending_table_done(s, "SELECT done FROM vault_pending_backfill WHERE ws = ?", ws)?
+    let well_formed = u16_is_well_formed(email_u16) && (!locked || u16_is_well_formed(sub_u16))
+    let ready = well_formed &&
+    idx_ok &&
+    pending_table_done(s, "SELECT done FROM vault_pending_audit_v2 WHERE ws = ?", ws)? &&
+    pending_table_done(s, "SELECT done FROM vault_pending_nul_audit_v3 WHERE ws = ?", ws)? &&
+    has_schema_table(s, "vault_pending_owner_v4")? &&
+    (!locked || pending_members_ready(s, ws)?)
+    if !ready {
+      let sql = if idx_ok {
+        PENDING_BODIES_SQL
+      } else {
+        "SELECT body FROM vault_requests WHERE ws = ? AND status = 'pending' ORDER BY id"
+      }
+      let rows = s.all(sql, [text(ws)])?
+      let out : Array[String] = []
+      for r in rows { out.push(row_text(r, "body")) }
+      return Ok((out, false))
+    }
+    let email_lc = jscase::lower(js_json::text(email_u16))
+    let sub_str = js_json::text(sub_u16)
+    let selected : Map[String, String] = Map::new()
+    let add = fn(rs : Array[Map[String, base_codec::Json]]) -> Unit {
+      for r in rs { selected.set(row_text(r, "id"), row_text(r, "body")) }
+    }
+    add(s.all(PENDING_OWN_SQL, [text(ws), text(email_lc)])?)
+    add(s.all(PENDING_CROSS_OWN_SQL, [text(ws), text(email_lc)])?)
+    if locked {
+      add(s.all(PENDING_MEMBER_SQL, [text(ws), text(sub_str)])?)
+    }
+    add(s.all(PENDING_DUE_SQL, [text(ws), base_codec::json_int64(now_sec - PENDING_SECS)])?)
+    add(s.all(PENDING_NO_TIME_SQL, [text(ws)])?)
+    add(s.all(PENDING_OTHER_TIME_SQL, [text(ws)])?)
+    add(s.all(PENDING_DUPLICATES_SQL, [text(ws)])?)
+    add(s.all(PENDING_NUL_FIELDS_SQL, [text(ws)])?)
+    let ids = selected.keys()
+    ids.sort()
+    let out : Array[String] = []
+    for id in ids {
+      match selected.get(id) {
+        Some(body) => out.push(body)
+        None => ()
+      }
+    }
+    Ok((out, true))
+  }
+  if db.autocommit() {
+    db.read_snapshot_err(fn(e : sql_db::SqlError) -> sql_db::SqlError { e }, fn() -> Result[(Array[String], Bool), sql_db::SqlError] { run(db) })
+  } else {
+    db.savepoint_err("vault_pending_read", run, fn(e : sql_db::SqlError) -> sql_db::SqlError { e })
+  }
+}
+
+fn pending_session_ended(db : sql_db::Db, has_sessions : Bool, session : String) -> Bool {
+  if !has_sessions || session == "" { return false }
+  match db.first("SELECT archived_at FROM sessions WHERE key = ?", [text(session)]) {
+    Ok(Some(r)) => match r.get("archived_at") { Some(Num(_, _)) => true; _ => false }
+    Ok(None) => true
+    Err(_) => false
+  }
+}
+
+fn pending_request_live(db : sql_db::Db, has_sessions : Bool, r : js_json::JValue, now_sec : Int64) -> Bool {
+  let sess = js_json::text(jval_str_units(r.get("session")))
+  if pending_session_ended(db, has_sessions, sess) { return false }
+  match r.get("at") {
+    Some(Num(at_f)) => at_f.to_int64() + PENDING_SECS > now_sec
+    _ => false
+  }
+}
+
+// A request let go (`#settle(r, "expired")`): its status, its card closed and its outcome queued in one write, so
+// the card never waits on a request that no longer does (`session`: whose it is). `now_ms` 0: the store's clock.
+fn settle_pending_expired(db : sql_db::Db, ws : String, id : String, session : String, now_ms : Int64) -> Bool {
+  if id == "" { return false }
+  let sql = "UPDATE vault_requests SET status='expired', body=json_set(body,'$.status','expired') WHERE ws=? AND id=? AND status='pending'"
+  let settle = fn(tx : sql_db::Db) -> Result[Bool, GrantError] {
+    match write_request(tx, sql, [text(ws), text(id)]) {
+      Ok(1) => ()
+      Ok(_) => return Ok(false)
+      Err(_) => return Err(Storage)
+    }
+    let at = if now_ms > 0L { now_ms } else { store_now_ms(tx) }
+    enqueue_vault_outcome_in_tx(tx, at, ws, id, session, base_codec::json_obj([("status", text("expired"))]))?
+    Ok(true)
+  }
+  let res = if db.autocommit() { db.tx_err(settle, storage) } else { db.savepoint_err("vault_expire", settle, storage) }
+  match res {
+    Ok(b) => b
+    Err(_) => false
+  }
+}
+
+// The store's clock (ms), for a write asked with no time of its own.
+fn store_now_ms(db : sql_db::Db) -> Int64 {
+  match db.first("SELECT CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) AS now", []) {
+    Ok(Some(r)) => match r.get("now") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+    _ => 0L
+  }
+}
+
+// Whether a pending vault request relies on an in-memory secret staged in `unsaved`
+// (`station/src/vault/secrets.ts` `#needsHeld`).
+fn save_request_needs_held(r : base_codec::Json) -> Bool {
+  match base_codec::json_get(r, "save") {
+    Some(save) => match save {
+      Obj(_) => {
+        if base_codec::json_get(save, "typed") is Some(Bool(true)) { return false }
+        let is_sealed_encrypted = field(r, "vault") != "plain" && match base_codec::json_get(r, "sealed") {
+          Some(Arr(xs)) => xs.length() > 0
+          _ => false
+        }
+        !is_sealed_encrypted
+      }
+      _ => false
+    }
+    None => false
+  }
+}
+
+/// Whether a pending vault save request's in-memory secret was lost across a station restart
+/// (`station/src/vault/secrets.ts` `#requestLive` / `#recoverable`).
+/// Returns `false` while a handover is still incoming (`previous_gone == 0`), for `save.typed == true`,
+/// for encrypted saves already sealed to device boxes, or when the secret is still staged in `unsaved`.
+pub fn VaultDoor::is_save_lost(self : VaultDoor, ws : String, id : String, body : base_codec::Json) -> Bool {
+  if !save_request_needs_held(body) { return false }
+  if self.actor.handover.previous_gone.load() == 0 { return false }
+  let staged = self.actor.unsaved.lock()
+  let held = staged.contains(unsaved_key(ws, id)) || staged.contains(unsaved_key("", id))
+  self.actor.unsaved.unlock()
+  !held
+}
+
+fn expire_pending_request_core(db : sql_db::Db, ws : String, id : String, now_ms : Int64, lost_save : Bool) -> Option[(String, Bool)] {
+  let row = match db.first("SELECT body, session FROM vault_requests WHERE ws=? AND id=? AND status='pending'", [text(ws), text(id)]) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let raw_body = row_text(row, "body")
+  let has_sessions = has_schema_table(db, "sessions").unwrap_or(false)
+  let now_sec = now_ms / 1000L
+  let mut within_day = false
+  let mut sess_ended = false
+  match js_json::parse(raw_body) {
+    Ok(jv) => {
+      let sess = js_json::text(jval_str_units(jv.get("session")))
+      sess_ended = pending_session_ended(db, has_sessions, sess)
+      within_day = match jv.get("at") {
+        Some(Num(at_f)) => at_f.to_int64() + PENDING_SECS > now_sec
+        _ => false
+      }
+      if !lost_save && !sess_ended && within_day { return None }
+    }
+    Err(_) => ()
+  }
+  let r = match base_codec::json_parse(raw_body) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  if !settle_pending_expired(db, ws, id, row_text(row, "session"), now_ms) { return None }
+  let named = fn(k : String) -> String { field(base_codec::json_get(r, k).unwrap_or(base_codec::json_null()), "name") }
+  let said = fn(k : String) -> Bool { match base_codec::json_get(r, k) { None | Some(Null) | Some(Bool(false)) => false; _ => true } }
+  let what = if said("save") {
+    "The request to keep 「" + named("save") + "」 (" + id + ") was let go."
+  } else if said("browse") {
+    "The request to browse personal secrets from other workspaces (" + id + ") was let go."
+  } else if said("describe") {
+    "The request to change 「" + field(base_codec::json_get(base_codec::json_get(r, "describe").unwrap_or(base_codec::json_null()), "was").unwrap_or(base_codec::json_null()), "name") + "」 (" + id + ") was let go."
+  } else if said("remove") {
+    "The request to delete 「" + named("remove") + "」 (" + id + ") was let go."
+  } else {
+    let name = match field(listing_of(db, ws, field(r, "vault"), field(r, "item")), "name") { "" => field(r, "item"); n => n }
+    "The request for 「" + name + "」 (" + id + ") was let go."
+  }
+  let is_lost = lost_save && within_day
+  let why = if is_lost {
+    "What it asked to keep was lost as the station restarted; ask again only if it is still needed."
+  } else {
+    "Nobody decided it within a day; ask again only if it is still needed."
+  }
+  Some((what + " " + why, is_lost && !sess_ended))
+}
+
+/// A pending request let go as its day ended or because its in-memory save secret was lost on restart
+/// (`secrets.ts` `#expireDue` / `#cardWaits`). Returns `(notice_text, always_notify)` where `always_notify`
+/// is `true` for a `<24h` `LOST_SAVE` whose agent must be told even during the quiet startup pass.
+pub fn VaultDoor::expire_pending_request(self : VaultDoor, db : sql_db::Db, ws : String, id : String, now_ms : Int64) -> Option[(String, Bool)] {
+  let lost = match db.first("SELECT body FROM vault_requests WHERE ws=? AND id=? AND status='pending'", [text(ws), text(id)]) {
+    Ok(Some(r)) => match base_codec::json_parse(row_text(r, "body")) {
+      Ok(body) => self.is_save_lost(ws, id, body)
+      Err(_) => false
+    }
+    _ => false
+  }
+  expire_pending_request_core(db, ws, id, now_ms, lost)
+}
+
+fn vault_contains_member_u16(
+  db : sql_db::Db,
+  ws : String,
+  vault_id : String,
+  sub_u16 : Array[Int],
+  cache : Map[String, Bool],
+) -> Bool {
+  match cache.get(vault_id) {
+    Some(b) => return b
+    None => ()
+  }
+  let ok = match db.first("SELECT body FROM vaults WHERE ws=? AND id=?", [text(ws), text(vault_id)]) {
+    Ok(Some(vr)) => match js_json::parse(row_text(vr, "body")) {
+      Ok(vb) => {
+        if jval_truthy(vb.get("deleted")) {
+          false
+        } else {
+          let mut found = false
+          for m in js_json::jval_arr(vb.get("members")) {
+            match m {
+              Str(units) if js_json::units_eq(units, sub_u16) => { found = true; break }
+              _ => ()
+            }
+          }
+          found
+        }
+      }
+      Err(_) => false
+    }
+    _ => false
+  }
+  cache.set(vault_id, ok)
+  ok
+}
+
+fn decides_jval(
+  r : js_json::JValue,
+  ws : String,
+  sub_u16 : Array[Int],
+  email_lc_u16 : Array[Int],
+  locked : Bool,
+  cache : Map[String, Bool],
+  db : sql_db::Db,
+) -> Bool {
+  let vault_u16 = jval_str_units(r.get("vault"))
+  let is_plain = js_json::units_eq(vault_u16, js_json::utf16_units("plain"))
+  let owner_only = is_plain ||
+  jval_truthy(r.get("save")) ||
+  jval_truthy(r.get("describe")) ||
+  jval_truthy(r.get("remove")) ||
+  jval_truthy(r.get("browse")) ||
+  jval_truthy(r.get("cross"))
+  if owner_only {
+    let owner_u16 = jval_str_units(r.get("owner"))
+    return owner_u16.length() > 0 && email_lc_u16.length() > 0 && js_json::units_eq(u16_lower(owner_u16), email_lc_u16)
+  }
+  if !locked || !u16_is_well_formed(vault_u16) {
+    return false
+  }
+  let vid = js_json::text(vault_u16)
+  if vid == "" { return false }
+  vault_contains_member_u16(db, ws, vid, sub_u16, cache)
+}
+
+// Production pending request list with indexed lookup, duplicate/NUL guards,
+// overdue/archived settlement, and exact UTF-16 lone-surrogate identity matching
+// (aligned with station/src/vault/secrets.ts `pending`).
+fn pending_requests_u16_checked(
+  db : sql_db::Db,
+  ws : String,
+  sub_u16 : Array[Int],
+  email_u16 : Array[Int],
+  locked : Bool,
+  now_sec : Int64,
+) -> Result[(Array[js_json::JValue], Bool), sql_db::SqlError] {
+  let (raw_bodies, was_ready) = collect_pending_rows(db, ws, sub_u16, email_u16, locked, now_sec)?
+  let has_sessions = has_schema_table(db, "sessions")?
+  let email_lc_u16 = u16_lower(email_u16)
+  let vault_cache : Map[String, Bool] = Map::new()
+  let out : Array[js_json::JValue] = []
+  for raw in raw_bodies {
+    let r = match js_json::parse(raw) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    let live_req = if pending_request_live(db, has_sessions, r, now_sec) {
+      Some(r)
+    } else {
+      let id = js_json::text(jval_str_units(r.get("id")))
+      if settle_pending_expired(db, ws, id, js_json::text(jval_str_units(r.get("session"))), now_sec * 1000L) {
+        None
+      } else {
+        // Another connection may have updated the request before expiration was written.
+        match db.first("SELECT status, body FROM vault_requests WHERE ws=? AND id=?", [text(ws), text(id)]) {
+          Ok(Some(cur)) if row_text(cur, "status") == "pending" => match js_json::parse(row_text(cur, "body")) {
+            Ok(cr) if pending_request_live(db, has_sessions, cr, now_sec) => Some(cr)
+            _ => None
+          }
+          _ => None
+        }
+      }
+    }
+    match live_req {
+      Some(req) if decides_jval(req, ws, sub_u16, email_lc_u16, locked, vault_cache, db) => out.push(req)
+      _ => ()
+    }
+  }
+  Ok((out, was_ready))
+}
+
+fn pending_requests_u16(
+  db : sql_db::Db,
+  ws : String,
+  sub_u16 : Array[Int],
+  email_u16 : Array[Int],
+  locked : Bool,
+  now_sec : Int64,
+) -> Result[Array[js_json::JValue], sql_db::SqlError] {
+  let (out, _) = pending_requests_u16_checked(db, ws, sub_u16, email_u16, locked, now_sec)?
+  Ok(out)
+}
+
+fn pending_requests_checked(
+  db : sql_db::Db,
+  ws : String,
+  m : Member,
+  locked : Bool,
+  now_sec : Int64,
+) -> Result[(Array[js_json::JValue], Bool), sql_db::SqlError] {
+  pending_requests_u16_checked(db, ws, js_json::utf16_units(m.sub), js_json::utf16_units(m.email), locked, now_sec)
+}
+
+fn pending_requests(
+  db : sql_db::Db,
+  ws : String,
+  m : Member,
+  locked : Bool,
+  now_sec : Int64,
+) -> Result[Array[js_json::JValue], sql_db::SqlError] {
+  let (out, _) = pending_requests_checked(db, ws, m, locked, now_sec)?
+  Ok(out)
+}
+
+fn pending_prep_ready_in_db(db : sql_db::Db, ws : String, locked : Bool) -> Bool {
+  match builders_vault::pending_preparation_complete(db, text(ws), locked, true) {
+    Ok(b) => b
+    Err(_) => false
+  }
+}
+
+// Expire all pending vault requests belonging to an archived/removed session using
+// `vault_pending_session_v5` when installed (pending-index.ts `PENDING_SESSION`).
+fn expire_session_pending(db : sql_db::Db, session : String) -> Result[Int, sql_db::SqlError] {
+  if session == "" { return Ok(0) }
+  let use_idx = has_schema_table(db, "vault_pending_session_v5")?
+  let sql = if use_idx {
+    PENDING_SESSION_SQL
+  } else {
+    "SELECT ws, id FROM vault_requests WHERE session = ? AND status = 'pending' ORDER BY ws, id"
+  }
+  let rows = db.all(sql, [text(session)])?
+  let mut expired = 0
+  for r in rows {
+    if settle_pending_expired(db, row_text(r, "ws"), row_text(r, "id"), session, 0L) {
+      expired += 1
+    }
+  }
+  Ok(expired)
+}

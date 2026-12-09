@@ -1,0 +1,217 @@
+import "base_codec"
+import "host_mesh"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Multi-station end-to-end Hub parity tests for station/test/xshare-hub.test.ts.
+// Drives real XShares::serve -> XWork -> read_thread_row / peer_put / peer_letter_thread / xwork_still_allowed
+// across two stations with real SQLite databases, staged attachment files, 6-hour lapse, chat workspace moves,
+// and handover moved_error (before and after shownThere) with zero unauthorized leak.
+
+fn xhub_exec_work(node : XNode) -> Option[Result[base_codec::Json, String]] {
+  let job = match node.x.jobs.try_recv() { Ok(Some(j)) => j; _ => return None }
+  let req = job.req
+  let now = host_shim::wall_ms()
+  if !xwork_still_allowed(now, node.x.db, node.x.plane, job) {
+    xs_refuse(req, "that chat is not shared with your workspace")
+    return Some(Err("that chat is not shared with your workspace"))
+  }
+  let request = match base_codec::json_parse(req.request) { Ok(j) => j; Err(e) => { xs_refuse(req, e); return Some(Err(e)) } }
+  let method = field(request, "method")
+  let cloud = base_codec::json_obj([("workspace", base_codec::json_str(node.x.world.home)), ("station", base_codec::json_str(node.id)), ("origin", base_codec::json_str(node.x.world.origin))])
+  let res : Result[base_codec::Json, String] = match method {
+    "session.read" => {
+      match node.x.db.first("SELECT * FROM threads WHERE id = ?1", [sql_db::int64_to_json(job.thread)]).unwrap_or(None) {
+        Some(row) => match read_thread_row(node.x.db, cloud, req.workspace, row, field(prop(request, "args"), "chat"), prop(request, "args")) {
+          Ok(v) => Ok(v)
+          Err(e) => Err(e.message)
+        }
+        None => Err("thread not found")
+      }
+    }
+    "session.put" => match peer_put(node.x.db, node.dir, node.x.world.home, req, request) {
+      Ok(v) => Ok(v)
+      Err(e) => Err(e.message)
+    }
+    "session.message" => {
+      let only_th = if job.via_grant { None } else { Some(job.thread) }
+      match peer_letter_thread(node.x.db, job.chat, req.workspace, node.x.world.home, only_thread=only_th) {
+        Ok(row) => {
+          let tid = station_store::json_i64(sql_db::row_val(row, "id")).unwrap_or(-1L)
+          match job.grant { Some(pair) => { let (s, g) = pair; node.x.answered_from(s, g) }; None => () }
+          Ok(base_codec::json_obj([("delivered", base_codec::json_bool(true)), ("thread", sql_db::int64_to_json(tid))]))
+        }
+        Err(e) => Err(e.message)
+      }
+    }
+    _ => Err("unsupported")
+  }
+  match res {
+    Ok(v) => { req.answer(Ok(host_mesh::PeerAnswer::of(v, None))); Some(Ok(v)) }
+    Err(e) => { xs_refuse(req, e); Some(Err(e)) }
+  }
+}
+
+test "parity(xshare-hub): two-station read, write, session.put, reply-grant, 6h lapse, and re-share recovery" {
+  let m = XMesh::new()
+  let a = m.add_node("hub-a", "st-a", "w1", [("w1", "Alpha", [("st-a", "A")])])
+  let b = m.add_node("hub-b", "st-b", "w2", [("w2", "Beta", [("st-b", "B")])])
+
+  xs_session(a.x.db, "c1", None, "lin@example.com")
+  let th1 = xs_thread(a.x.db, "100.0", Some("c1"), ["c1"])
+  debug_assert(a.x.db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(?1,1,'100.1','message','person','lin','hello from w1',10)", [sql_db::int64_to_json(th1)]).is_ok(), "seed entry")
+  xs_session(b.x.db, "c2", None, "alice@example.com")
+  let _ = xs_thread(b.x.db, "200.0", Some("c2"), ["c2"])
+
+  // Share c1 (writable) with w2 and trust A on B.
+  debug_assert(a.x.share("c1", [("w2", "Beta", xm_stations_json([("st-b", "B")]))], true, "lin@example.com", Some(th1)).is_ok(), "share c1")
+  debug_assert(b.x.trust("w1", "Alpha", "st-a", "A", "w2").is_ok(), "B trusts A")
+  m.pump()
+  debug_assert(xm_borrowed_chats(b.x, "w2") == ["c1"], "B sees c1")
+
+  // 1. B reads c1 via real XShares::serve -> XWork -> read_thread_row.
+  let read_req = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("w1", "st-b", "{\"method\":\"session.read\",\"as\":\"w2\",\"tool\":\"chat_read\",\"args\":{\"chat\":\"https://still.fail/o/w1/st-a/c1\"}}", a.x.plane),
+    outside: true,
+  }
+  a.x.serve(read_req)
+  let read_res = match xhub_exec_work(a) { Some(r) => r; None => panic("expected read XWork") }
+  debug_assert(match read_res { Ok(v) => base_codec::json_stringify(v).contains("hello from w1"); Err(_) => false }, "read_thread_row returned w1 content")
+
+  // 2. B sends session.message to c1 and opens reply grant on B for c2 -> A answers c2!
+  b.x.sent("c2", "w1/st-a", true)
+  b.x.sync_reach()
+  let msg_req = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("w1", "st-b", "{\"method\":\"session.message\",\"as\":\"w2\",\"toWorkspace\":\"w1\",\"to\":\"c1\",\"text\":\"ping\"}", a.x.plane),
+    outside: true,
+  }
+  a.x.serve(msg_req)
+  let msg_res = match xhub_exec_work(a) { Some(r) => r; None => panic("expected msg XWork") }
+  debug_assert(match msg_res { Ok(v) => prop(v, "delivered") is Bool(true); Err(_) => false }, "writable share delivered message")
+
+  // A replies to c2 on B using B's reply grant.
+  let reply_req = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("w2", "st-a", "{\"method\":\"session.message\",\"as\":\"w1\",\"toWorkspace\":\"w2\",\"to\":\"c2\",\"text\":\"pong\"}", b.x.plane),
+    outside: true,
+  }
+  b.x.serve(reply_req)
+  let reply_res = match xhub_exec_work(b) { Some(r) => r; None => panic("expected reply XWork") }
+  debug_assert(match reply_res { Ok(v) => prop(v, "delivered") is Bool(true); Err(_) => false }, "reply grant delivered pong to c2")
+
+  // 3. 6-hour lapse: age c1's `used` timestamp past XSHARE_IDLE_MS -> lapse_later + reconcile removes c1 and refuses reads/writes with LAPSED!
+  let expired = host_shim::wall_ms() - station_store::XSHARE_IDLE_MS - 5000L
+  let old_shared = "[{\"workspace\":\"w2\",\"name\":\"Beta\",\"used\":" + expired.to_string() + "}]"
+  debug_assert(a.x.db.run("UPDATE chat_shares SET shared=?1 WHERE session='c1'", [base_codec::json_str(old_shared)]).is_ok(), "age share past 6h")
+  a.x.lapsed = expired
+  a.x.lapse_later()
+  a.x.sync_reach()
+  a.x.reconcile()
+  m.pump()
+  debug_assert(xm_borrowed_chats(b.x, "w2").length() == 0, "lapsed share removed from B")
+  let lapsed_read = m.ask_outside("st-b", "st-a", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.read")), ("as", base_codec::json_str("w2")), ("tool", base_codec::json_str("chat_read")),
+    ("args", base_codec::json_obj([("chat", base_codec::json_str("c1"))])),
+  ]))
+  debug_assert(match lapsed_read { Err(e) => e == station_store::LAPSED; Ok(_) => false }, "lapsed read returns LAPSED error")
+
+  // 4. Re-share restores access cleanly.
+  debug_assert(a.x.share("c1", [("w2", "Beta", xm_stations_json([("st-b", "B")]))], true, "lin@example.com", Some(th1)).is_ok(), "re-share c1")
+  m.pump()
+  debug_assert(xm_borrowed_chats(b.x, "w2") == ["c1"], "re-shared c1 visible on B again")
+  m.close_all()
+}
+
+test "parity(xshare-hub): target workspace enforcement after W3->W1 move, handover movedError before/after shownThere with zero leak, and reply-back movedError" {
+  let m = XMesh::new()
+  // Host A in w1 (home) and w3 (joined); Guest B in w2.
+  let a = m.add_node("hub2-a", "st-a", "w1", [
+    ("w1", "One", [("st-a", "A")]),
+    ("w3", "Three", [("st-a", "A")]),
+  ])
+  let b = m.add_node("hub2-b", "st-b", "w2", [("w2", "Two", [("st-b", "B")])])
+
+  xs_session(a.x.db, "m1", Some("w3"), "lin@example.com")
+  let th_m1 = xs_thread(a.x.db, "300.0", Some("m1"), ["m1"])
+  debug_assert(a.x.share("m1", [("w2", "Two", xm_stations_json([("st-b", "B")]))], true, "lin@example.com", Some(th_m1)).is_ok(), "share m1 in w3")
+  debug_assert(b.x.trust("w3", "Three", "st-a", "A", "w2").is_ok(), "B trusts A/w3")
+  debug_assert(b.x.trust("w1", "One", "st-a", "A", "w2").is_ok(), "B trusts A/w1")
+  m.pump()
+
+  // 1. Move m1 from w3 -> w1 on A: stale toWorkspace="w3" on session.message AND session.put MUST be refused with zero staged files!
+  debug_assert(a.x.db.run("UPDATE sessions SET ws='w1' WHERE key='m1'", []).is_ok(), "move m1 to w1")
+  a.x.sync_reach()
+  let stale_msg = m.ask_outside("st-b", "st-a", "w3", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("toWorkspace", base_codec::json_str("w3")), ("to", base_codec::json_str("m1")), ("text", base_codec::json_str("stale")),
+  ]))
+  debug_assert(stale_msg.is_err(), "stale w3 session.message refused")
+  debug_assert(!(a.x.jobs.try_recv() is Ok(Some(_))), "no XWork queued for stale w3 message")
+
+  let sp_path = a.dir + "/stale-upload.part"
+  debug_assert(station_sys::write_file_mode(sp_path, "secret".to_bytes(), 384, false), "write spool")
+  let stale_put = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("w3", "st-b", "{\"method\":\"session.put\",\"as\":\"w2\",\"toWorkspace\":\"w3\",\"to\":\"m1\",\"session\":\"x1\"}", a.x.plane, spool=Some(host_mesh::Spooled::{ path: sp_path, sha256: "deadbeef", error: "" })),
+    outside: true,
+  }
+  a.x.serve(stale_put)
+  debug_assert(!(a.x.jobs.try_recv() is Ok(Some(_))), "no XWork queued for stale w3 put")
+  debug_assert(station_sys::lstat_raw(sp_path).is_none(), "stale w3 put unlinked spool file")
+
+  // New toWorkspace="w1" succeeds!
+  let fresh_msg = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("w1", "st-b", "{\"method\":\"session.message\",\"as\":\"w2\",\"toWorkspace\":\"w1\",\"to\":\"m1\",\"text\":\"fresh\"}", a.x.plane),
+    outside: true,
+  }
+  a.x.serve(fresh_msg)
+  debug_assert(match xhub_exec_work(a) { Some(Ok(_)) => true; _ => false }, "fresh w1 message delivered")
+
+  // 2. Handover movedError BEFORE shownThere (handed_over row present, sessions.ws still 'w1') AND AFTER shownThere (sessions.ws = 'handed:w1'):
+  debug_assert(a.x.db.run("INSERT INTO handed_over(session,station,ws,there,at) VALUES('m1','st-new','w1',0,1)", []).is_ok(), "insert handed_over before shownThere")
+  let moved_before = m.ask_outside("st-b", "st-a", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("toWorkspace", base_codec::json_str("w1")), ("to", base_codec::json_str("m1")),
+  ]))
+  debug_assert(match moved_before { Err(e) => e.contains("this chat moved to st-new"); Ok(_) => false }, "movedError before shownThere")
+
+  // After shownThere: sessions.ws = 'handed:w1'.
+  debug_assert(a.x.db.run("UPDATE sessions SET ws='handed:w1' WHERE key='m1'", []).is_ok(), "mark handed:w1")
+  let moved_after = m.ask_outside("st-b", "st-a", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("toWorkspace", base_codec::json_str("w1")), ("to", base_codec::json_str("m1")),
+  ]))
+  debug_assert(match moved_after { Err(e) => e.contains("this chat moved to st-new"); Ok(_) => false }, "movedError after shownThere")
+
+  // Zero leak of movedError to:
+  // (a) wrong toWorkspace ("w3")
+  let leak_wrong_ws = m.ask_outside("st-b", "st-a", "w3", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("toWorkspace", base_codec::json_str("w3")), ("to", base_codec::json_str("m1")),
+  ]))
+  debug_assert(match leak_wrong_ws { Err(e) => !e.contains("st-new"); Ok(_) => false }, "wrong toWorkspace does not leak movedError")
+  // (b) missing toWorkspace
+  let leak_no_ws = m.ask_outside("st-b", "st-a", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("to", base_codec::json_str("m1")),
+  ]))
+  debug_assert(match leak_no_ws { Err(e) => e == MISSING_TARGET_WORKSPACE; Ok(_) => false }, "missing toWorkspace does not leak movedError")
+  // (c) unauthorized stranger station
+  let leak_stranger = m.ask_outside("st-stranger", "st-a", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("toWorkspace", base_codec::json_str("w1")), ("to", base_codec::json_str("m1")),
+  ]))
+  debug_assert(match leak_stranger { Err(e) => !e.contains("st-new"); Ok(_) => false }, "stranger does not leak movedError")
+  // (d) read-only share
+  debug_assert(a.x.db.run("UPDATE chat_shares SET write=0 WHERE session='m1'", []).is_ok(), "downgrade to read-only")
+  let leak_ro = m.ask_outside("st-b", "st-a", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("toWorkspace", base_codec::json_str("w1")), ("to", base_codec::json_str("m1")),
+  ]))
+  debug_assert(match leak_ro { Err(e) => e.contains("to read only") && !e.contains("st-new"); Ok(_) => false }, "read-only share does not leak movedError")
+
+  // 3. Reply-back handover movedError without forwarding (on B):
+  xs_session(b.x.db, "r_b", None, "alice@example.com")
+  b.x.sent("r_b", "w1/st-a", true)
+  debug_assert(b.x.db.run("UPDATE sessions SET ws='handed:w2' WHERE key='r_b'", []).is_ok(), "mark r_b handed")
+  debug_assert(b.x.db.run("INSERT INTO handed_over(session,station,ws,there,at) VALUES('r_b','st-b-dest','w2',1,1)", []).is_ok(), "insert r_b handed_over")
+  let reply_moved = m.ask_outside("st-a", "st-b", "w2", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w1")), ("toWorkspace", base_codec::json_str("w2")), ("to", base_codec::json_str("r_b")),
+  ]))
+  debug_assert(match reply_moved { Err(e) => e.contains("this chat moved to st-b-dest"); Ok(_) => false }, "reply-back handover returns movedError")
+  debug_assert(!(b.x.jobs.try_recv() is Ok(Some(_))), "reply-back handover does not forward to XWork")
+  m.close_all()
+}

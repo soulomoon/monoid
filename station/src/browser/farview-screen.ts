@@ -67,7 +67,7 @@ export class FrameLink {
   heard: (message: any) => void = () => {};
   ended: () => void = () => {};
 
-  constructor(port: number, socket: Socket = connect({ host: "127.0.0.1", port })) {
+  constructor(port: number, socket: Socket = connect({ host: "127.0.0.1", port, noDelay: true })) {
     this.#socket = socket;
     this.#socket.on("data", (chunk) => this.#data(chunk));
     this.#socket.once("close", () => this.#end());
@@ -354,6 +354,8 @@ class FarviewView implements ScreenView {
   #wake: (() => void) | null = null;
   #closed = false;
   #ts = 0;
+  #buttons = 0;
+  #at: { x: number; y: number } | null = null;
 
   constructor(screen: FarviewScreen, link: FrameLink, o: ViewOptions, encoder: BrowserVideoEncoder | null, now: () => number, gone: () => void) {
     this.#screen = screen;
@@ -455,6 +457,28 @@ class FarviewView implements ScreenView {
       (event.t === "text" && event.text !== "")
     ) {
       this.#lastHumanActionAt = this.#now();
+    }
+    if (event.t === "pointer") {
+      const before = this.#buttons;
+      if (event.kind === "move") {
+        this.#buttons = event.buttons;
+        this.#at = { x: event.x, y: event.y };
+      } else if (event.kind === "down") {
+        if (this.#at === null || this.#at.x !== event.x || this.#at.y !== event.y) {
+          const pre = inputOf({ ...event, kind: "move", buttons: before }, this.#size);
+          if (pre !== null) this.#link.send(pre);
+        }
+        this.#at = { x: event.x, y: event.y };
+        this.#buttons = event.buttons;
+      } else {
+        this.#at = { x: event.x, y: event.y };
+        const released = before & ~event.buttons;
+        const clearBit = released !== 0 ? released : (before & -before) || (event.buttons & -event.buttons);
+        this.#buttons = event.buttons & ~clearBit;
+        const m = inputOf({ ...event, buttons: this.#buttons }, this.#size);
+        if (m !== null) this.#link.send(m);
+        return;
+      }
     }
     const m = inputOf(event, this.#size);
     if (m !== null) this.#link.send(m);

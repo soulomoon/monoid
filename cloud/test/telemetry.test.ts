@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import type { ClientMetricsView } from "../src/client-metrics-view.ts";
 import { harness } from "./harness.ts";
 import { digest, randomSecret } from "../src/auth.ts";
 import { TELEMETRY_BATCHES_PER_MINUTE as BATCHES_PER_MINUTE } from "../src/limits.ts";
@@ -233,23 +234,60 @@ test("each sender has its own budget a minute", async () => {
   }
 });
 
-test("without Google Cloud's account, or when Google fails, a batch is refused and not retried", async () => {
-  const off = await harness();
-  try {
-    const tokens = await off.login("alice");
-    assert.equal((await post(off, batch(), { authorization: `Bearer ${tokens.access_token}` })).status, 503);
-  } finally {
-    await off.close();
-  }
-  const google = fakeGoogle(500);
-  const h = await harness({ telemetry: google.answer });
-  try {
-    const tokens = await h.login("alice");
-    assert.equal((await post(h, batch(), { authorization: `Bearer ${tokens.access_token}` })).status, 502);
-    assert.equal(google.got.length, 1);
-  } finally {
-    await h.close();
-  }
+test("without Google Cloud, a station still receives 503 and the admin aggregate stays empty", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const station = await enrolled(h);
+  const body = batch("app.first_page");
+  const refused = await post(h, body, await signed(h, station, body));
+  assert.equal(refused.status, 503);
+  assert.deepEqual(await refused.json(), { error: "telemetry_not_configured" });
+  await h.waited();
+  const answer = await h.as(await h.login("alice"), "admin")("GET", "/v1/admin/client-metrics");
+  assert.equal(answer.status, 200);
+  assert.equal((await answer.json() as ClientMetricsView).day.empty, true);
+});
+
+test("without Google Cloud, authenticated client traces feed the operator dashboard", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const tokens = await h.login("alice");
+  const body = batch("app.first_page");
+  const response = await post(h, body, { authorization: `Bearer ${tokens.access_token}` });
+  assert.equal(response.status, 202);
+  await h.waited();
+  const answer = await h.as(tokens, "admin")("GET", "/v1/admin/client-metrics");
+  assert.equal(answer.status, 200);
+  const view = await answer.json() as ClientMetricsView;
+  assert.deepEqual(view.day.histograms.first_page, { samples: 1, p50: 8, p95: 15, p99: 16 });
+  assert.equal((await h.as(await h.login("bob"), "admin")("GET", "/v1/admin/client-metrics")).status, 404);
+  assert.equal((await h.as(tokens)("GET", "/v1/admin/client-metrics")).status, 404);
+});
+
+test("Google failure does not add a client batch that will be retried", async (t) => {
+  const google = fakeGoogle();
+  let fail = true;
+  const h = await harness({ telemetry: async (request) => {
+    const response = await google.answer(request);
+    return fail ? new Response("{}", { status: 500 }) : response;
+  } });
+  t.after(() => h.close());
+  const tokens = await h.login("alice");
+  const admin = h.as(tokens, "admin");
+  const headers = { authorization: `Bearer ${tokens.access_token}` };
+  const body = batch("app.first_page");
+  assert.equal((await post(h, body, headers)).status, 502);
+  await h.waited();
+  const read = async () => await (await admin("GET", "/v1/admin/client-metrics")).json() as ClientMetricsView;
+  assert.equal((await read()).day.empty, true);
+  fail = false;
+  assert.equal((await post(h, body, headers)).status, 202);
+  const station = await enrolled(h);
+  assert.equal((await post(h, body, await signed(h, station, body))).status, 202);
+  assert.equal((await post(h, batch("unrelated"), headers)).status, 202);
+  await h.waited();
+  assert.equal((await read()).day.histograms.first_page?.samples, 1);
+  assert.equal(google.got.length, 4);
 });
 
 test("a call in a recorded trace is a span of still.fail cloud's, without ids", async () => {
@@ -830,14 +868,21 @@ test("an error thrown out of telemetry's own call is never a line through it; an
     const tokens = await h.login("alice");
     const { sub } = JSON.parse(Buffer.from(tokens.access_token.split(".")[1]!, "base64url").toString());
     const account = await h.object("ACCOUNTS", sub);
-    // (the test channel's check, which throws on when the account's object is lost)
+    // (the test channel's check, which throws on when the account's object stays lost past one retry)
     const headers = { authorization: `Bearer ${tokens.access_token}`, "x-stillfail-channel": "beta" };
-    await account.lose(1);
+    await account.lose(2);
     assert.equal((await post(h, batch(), headers)).status, 500);
-    await account.lose(1);
+    await account.lose(2);
     assert.equal((await h.fetch("/v1/me", { headers })).status, 500);
-    await google.until((got) => ownLines(got, "unhandled worker error")[0]);
-    assert.deepEqual(ownLines(google.got, "unhandled worker error").map((l: any) => l.at["log.path"]), ["/v1/me"]);
+    // A socket route keeps its literal path in error logs rather than collapsing `/connect` to `/:id`.
+    const station = await key();
+    const ts = h.now();
+    const sig = await station.sign(`stillfail-station-connect-v1:${h.origin}:${station.id}:${ts}`);
+    const stationObj = await h.object("STATIONS", station.id);
+    await stationObj.loseConnect(2);
+    assert.equal((await h.fetch("/v1/stations/connect", { headers: { upgrade: "websocket", "x-stillfail-station": station.id, "x-stillfail-ts": String(ts), "x-stillfail-signature": sig } })).status, 500);
+    await google.until((got) => ownLines(got, "unhandled worker error")[1]);
+    assert.deepEqual(ownLines(google.got, "unhandled worker error").map((l: any) => l.at["log.path"]).sort(), ["/v1/me", "/v1/stations/connect"]);
   } finally {
     await h.close();
   }

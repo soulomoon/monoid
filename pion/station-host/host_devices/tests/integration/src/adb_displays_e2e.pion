@@ -1,0 +1,274 @@
+import "adb_proto"
+import "grant_proto"
+import "host_devices"
+import "host_runtime"
+import "station_sys"
+
+extern "C" fn unsetenv(name : Ptr) -> Int
+
+// End-to-end `DevicesActor` message-loop parity test for `station/test/adb-displays.test.ts`:
+// Exercises real `mcp_handlers.pion::handle_ask_phone_grant_for_mcp` -> off-actor `open_display_off_actor`
+// -> `DeviceCommand::FinishDisplayOpen` -> `RevokePhoneGrant` -> `DeviceCommand::FinishDisplayClose`,
+// including the concurrent open-vs-revoke race.
+fn test_adb_displays_actor_e2e(w : World) -> Unit {
+  let base_dir = station_sys::tmpdir() + "/sf-adb-disp-e2e-" + clock_monotonic_us().to_string()
+  debug_assert(fs_mkdir_p(w, base_dir), "mkdir disp e2e base")
+  let db = base_dir + "/devices.db"
+  let jar_path = base_dir + "/scrcpy-server"
+  let fake_adb = base_dir + "/fake-adb.sh"
+  let log_path = base_dir + "/adb.log"
+  let race_in_flight = base_dir + "/race.inflight"
+  let race_release = base_dir + "/race.release"
+  debug_assert(fs_write(w, jar_path, "FAKE_SCRCPY_JAR_BYTES_123456").is_ok(), "write fake jar")
+
+  // Fake adb script supporting:
+  // - `server nodaemon` (listens on $ADB_SERVER_SOCKET localfilesystem:<path> until SIGTERM)
+  // - `connect <serial>`
+  // - `shell ... stat -c %s ...` / `push` / `wm density` / `getprop ro.build.version.sdk`
+  // - `forward tcp:0 localabstract:...` (starts a Node TCP server that stays open until closed)
+  // - `shell ... com.genymobile.scrcpy.Server ...` (prints Virtual display 9 created, optionally waits on race gate)
+  // - `shell ... dumpsys SurfaceFlinger --display-id` / `am stack list` / `am stack remove`
+  let script =
+  "#!/bin/sh\n" +
+  "LOG='" + log_path + "'\n" +
+  "echo \"ADB: $*\" >> \"$LOG\"\n" +
+  "if [ \"$1\" = \"server\" ] && [ \"$2\" = \"nodaemon\" ]; then\n" +
+  "  SOCK=\"${ADB_SERVER_SOCKET#localfilesystem:}\"\n" +
+  "  exec node -e 'const net=require(\"net\"),fs=require(\"fs\");const p=process.argv[1];try{fs.unlinkSync(p)}catch{};const s=net.createServer(c=>{c.on(\"error\",()=>{});c.on(\"data\",()=>c.end(\"OKAY\"));});s.on(\"error\",()=>{});s.listen(p);process.on(\"SIGTERM\",()=>{s.close();process.exit(0)});setInterval(()=>{},10000);' \"$SOCK\"\n" +
+  "fi\n" +
+  "case \"$*\" in\n" +
+  "  *\"connect \"*) exit 0 ;;\n" +
+  "  *\"stat -c %s\"*) echo 28; exit 0 ;;\n" +
+  "  *\" push \"*) exit 0 ;;\n" +
+  "  *\"wm size\"*) echo \"Physical size: 1080x2400\"; exit 0 ;;\n" +
+  "  *\"wm density\"*) echo \"Physical density: 420\"; exit 0 ;;\n" +
+  "  *\"ro.build.version.sdk\"*) echo 34; exit 0 ;;\n" +
+  "  *\"forward tcp:0 \"*)\n" +
+  "    PORT_FILE='" + base_dir + "/fwd-port-'\"$$\"\n" +
+  "    node -e 'const net=require(\"net\"),fs=require(\"fs\");const s=net.createServer(c=>{c.on(\"error\",()=>{});c.write(Buffer.from([0]));c.on(\"close\",()=>{});});s.on(\"error\",()=>{});s.listen(0,\"127.0.0.1\",()=>{fs.writeFileSync(process.argv[1],String(s.address().port));});setTimeout(()=>process.exit(0),15000);' \"$PORT_FILE\" >/dev/null 2>&1 &\n" +
+  "    i=0; while [ ! -s \"$PORT_FILE\" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done\n" +
+  "    cat \"$PORT_FILE\"; rm -f \"$PORT_FILE\"; exit 0 ;;\n" +
+  "  *\"forward --remove\"*) exit 0 ;;\n" +
+  "  *\"com.genymobile.scrcpy.Server\"*)\n" +
+  "    if [ -f '" + base_dir + "/race.armed' ]; then\n" +
+  "      touch '" + race_in_flight + "'\n" +
+  "      i=0; while [ ! -f '" + race_release + "' ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done\n" +
+  "    fi\n" +
+  "    echo \"[server] INFO: New display: 1080x2400/420 (id=9)\"\n" +
+  "    echo \"[server] INFO: Virtual display uniqueId=virtual:com.genymobile.scrcpy:1:stillfail\"\n" +
+  "    sleep 15\n" +
+  "    exit 0 ;;\n" +
+  "  *\"SurfaceFlinger --display-id\"*)\n" +
+  "    echo \"Display 4619827677550801152 (HWC display 9): port=0 pnpId=GGL displayName=\\\"stillfail\\\" uniqueId=virtual:com.genymobile.scrcpy:1:stillfail\"\n" +
+  "    exit 0 ;;\n" +
+  "  *\"am stack list\"*)\n" +
+  "    echo \"RootTask id=7 bounds=[0,0][1080,2400] displayId=9 userId=0\"\n" +
+  "    exit 0 ;;\n" +
+  "  *\"am stack remove\"*)\n" +
+  "    echo \"REMOVED\" >> \"$LOG\"\n" +
+  "    exit 0 ;;\n" +
+  "esac\n" +
+  "exit 0\n"
+  debug_assert(fs_write(w, fake_adb, script).is_ok(), "write fake adb")
+  let _ = chmod(fake_adb.as_cstr(), 493)
+
+  let _ = setenv("STILLFAIL_ADB".as_cstr(), fake_adb.as_cstr(), 1)
+  let _ = setenv("STILLFAIL_SCRCPY_SERVER".as_cstr(), jar_path.as_cstr(), 1)
+
+  let now_ms = clock_now_ms(w)
+  let now_secs = now_ms / 1000L
+  let seed = match host_devices::DevicesStore::open(db, "ws-disp") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(seed.upsert_session("sess-d1", base_dir, Some("ws-disp"), None).is_ok(), "sess-d1")
+  debug_assert(seed.upsert_session("sess-d2", base_dir, Some("ws-disp"), None).is_ok(), "sess-d2")
+  for pair in [("g-disp-1", "sess-d1"), ("g-disp-race", "sess-d2")] {
+    let gid = pair.0
+    let sess = pair.1
+    let pending = grant_proto::PhoneRequestRecord::{
+      id: gid,
+      session: sess,
+      chat: "CHAT/" + sess,
+      owner: "pat@example.com",
+      reason: "display e2e",
+      at: now_secs,
+      status: grant_proto::GrantStatus::Pending,
+      grant_scope: Some(grant_proto::GrantScope::Hour),
+      exp: None,
+      thread: Some(1L),
+      card_ts: Some("100.1"),
+      why: None,
+      last_used_at: None,
+      signed: None,
+      link: None,
+      told_link: None,
+    }
+    debug_assert(seed.create_phone_request(pending).is_ok(), "create " + gid)
+    let granted = grant_proto::PhoneRequestRecord::{
+      ..pending,
+      status: grant_proto::GrantStatus::Granted,
+      exp: Some(now_secs + 3600L),
+      last_used_at: Some(now_ms),
+    }
+    debug_assert(seed.decide_phone_request_atomic(granted, None).is_ok(), "grant " + gid)
+  }
+  seed.close()
+
+  let token = host_runtime::CancelToken::new()
+  scope(w, fn(s : Scope) -> Unit {
+    let svc = match host_devices::DevicesService::start(
+      w,
+      s,
+      host_devices::DevicesConfig::{ db_path: db, home_workspace: "ws-disp", self_pid: host_devices::os_self_pid() },
+      token,
+    ) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    svc.set_station_id("st-disp")
+
+    // Register a reverse phone offer and mark it connected.
+    let (p_client, p_server) = loopback_pair(w)
+    let share_line = adb_proto::AdbHeadEnvelope::{
+      adb: adb_proto::AdbShareAsk::{
+        op: adb_proto::AdbOp::Share,
+        phone: Some("1122334455667788112233445566778811223344556677881122334455667788"),
+        device: Some("Pixel 9"),
+        android: Some("15"),
+        package_name: Some("surf.cue.comma"),
+        adbd: Some(false),
+        pair: None,
+        connect: None,
+        code: None,
+      },
+    }.to_json() + "\n"
+    debug_assert(tcp_write(w, p_client, share_line) == share_line.length(), "write share line")
+    let _ = host_runtime::shutdown_write(p_client)
+    let handoff_ch : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(4)
+    let phone_key = "ws-disp/sub-pat/1122334455667788112233445566778811223344556677881122334455667788"
+    let shared = svc.share_phone_reverse(p_server, phone_key, "pat@example.com", "Pat", "ws-disp", handoff_ch)
+    debug_assert(shared.is_ok(), "share_phone_reverse ok")
+    debug_assert(svc.push_phone_state(phone_key, "connected", "ready").is_ok(), "push connected")
+
+    // Scenario A: Concurrent same-grant open coalescing through real DevicesActor message loop
+    // (mirrors `station/test/adb-displays.test.ts:163` two simultaneous opens -> 1 scrcpy launch).
+    debug_assert(fs_write(w, base_dir + "/race.armed", "1").is_ok(), "arm concurrent open gate")
+    let conc_ch1 : Channel[Result[String, String]] = Channel::new(1)
+    let conc_ch2 : Channel[Result[String, String]] = Channel::new(1)
+    let svc_c1 = svc.clone()
+    spawn(s, fn() -> Unit {
+      let sc = move svc_c1
+      let _ = conc_ch1.send(sc.ask_phone_grant_mcp_json("sess-d1", "ws-disp", "pat@example.com", "{\"reason\":\"open display 1\"}", now_ms))
+    })
+    let mut conc_in_flight = false
+    for _ in 0..<100 {
+      if fs_read(w, race_in_flight).is_ok() {
+        conc_in_flight = true
+        break
+      }
+      let _ = sleep_ms(w, 25)
+    }
+    debug_assert(conc_in_flight, "Scenario A caller 1 reached scrcpy launch")
+    // Issue 2nd concurrent open for the SAME grant while caller 1's scrcpy launch is still in-flight.
+    let c2_started : Channel[Int] = Channel::new(1)
+    let svc_c2 = svc.clone()
+    spawn(s, fn() -> Unit {
+      let sc = move svc_c2
+      let _ = c2_started.send(1)
+      let _ = conc_ch2.send(sc.ask_phone_grant_mcp_json("sess-d1", "ws-disp", "pat@example.com", "{\"reason\":\"open display 2\"}", now_ms + 50L))
+    })
+    let _ = c2_started.recv()
+    // Synchronize via serial actor FIFO roundtrips instead of a blind sleep.
+    let _ = svc.list_phones_json()
+    let _ = svc.list_phone_grants_json("pat@example.com", "ws-disp")
+    debug_assert(fs_write(w, race_release, "1").is_ok(), "release concurrent open gate")
+
+    let json1 = match conc_ch1.recv() {
+      Some(Ok(j)) => j
+      Some(Err(e)) => { debug_assert(false, "Scenario A caller 1 failed: " + e); return }
+      None => { debug_assert(false, "Scenario A caller 1 closed"); return }
+    }
+    let json1b = match conc_ch2.recv() {
+      Some(Ok(j)) => j
+      Some(Err(e)) => { debug_assert(false, "Scenario A caller 2 failed: " + e); return }
+      None => { debug_assert(false, "Scenario A caller 2 closed"); return }
+    }
+    debug_assert(json1.contains("\"status\":\"granted\""), "Scenario A granted: " + json1)
+    debug_assert(json1.contains("\"display\":{\"id\":9,"), "Scenario A display id=9: " + json1)
+    debug_assert(json1.contains("display 9 (1080x2400, density 420)"), "Scenario A reachedText names display: " + json1)
+    debug_assert(json1b.contains("\"display\":{\"id\":9,"), "Scenario A concurrent caller 2 shared display id=9: " + json1b)
+    // Verify scrcpy was launched EXACTLY ONCE across the two concurrent opens!
+    let log_after_conc = match fs_read(w, log_path) { Ok(t) => t; Err(_) => "" }
+    let mut scrcpy_launches = 0
+    for line in log_after_conc.split("\n") {
+      if line.contains("com.genymobile.scrcpy.Server") { scrcpy_launches = scrcpy_launches + 1 }
+    }
+    debug_assert(scrcpy_launches == 1, "concurrent same-grant opens must launch scrcpy once, got: " + scrcpy_launches.to_string())
+    let _ = fs_remove(w, race_in_flight)
+    let _ = fs_remove(w, race_release)
+    let _ = fs_remove(w, base_dir + "/race.armed")
+
+    // Revoke triggers off-actor `am stack remove` cleanup and FinishDisplayClose.
+    debug_assert(svc.revoke_phone_grant("g-disp-1", "pat@example.com", "ws-disp").is_ok(), "revoke g-disp-1")
+    let mut saw_removed = false
+    for _ in 0..<80 {
+      let log_txt = match fs_read(w, log_path) { Ok(t) => t; Err(_) => "" }
+      if log_txt.contains("REMOVED") {
+        saw_removed = true
+        break
+      }
+      let _ = sleep_ms(w, 25)
+    }
+    debug_assert(saw_removed, "RevokePhoneGrant ran am stack remove cleanup via DevicesActor")
+
+    // Scenario B: Open-vs-Revoke race through real DevicesActor message loop.
+    debug_assert(fs_write(w, base_dir + "/race.armed", "1").is_ok(), "arm race gate")
+    let race_ch : Channel[Result[String, String]] = Channel::new(1)
+    let svc_clone = svc.clone()
+    spawn(s, fn() -> Unit {
+      let sc = move svc_clone
+      let r = sc.ask_phone_grant_mcp_json("sess-d2", "ws-disp", "pat@example.com", "{\"reason\":\"racing open\"}", now_ms + 200L)
+      let _ = race_ch.send(r)
+    })
+    // Wait until off-actor open_display_off_actor is inside scrcpy startup.
+    let mut in_flight = false
+    for _ in 0..<100 {
+      if fs_read(w, race_in_flight).is_ok() {
+        in_flight = true
+        break
+      }
+      let _ = sleep_ms(w, 25)
+    }
+    debug_assert(in_flight, "open_display_off_actor reached scrcpy launch")
+    // Revoke while display open is in flight, then release the gate.
+    debug_assert(svc.revoke_phone_grant("g-disp-race", "pat@example.com", "ws-disp").is_ok(), "revoke g-disp-race mid-open")
+    debug_assert(fs_write(w, race_release, "1").is_ok(), "release race gate")
+
+    match race_ch.recv() {
+      Some(Err(why)) => {
+        debug_assert(
+          why.contains("revoked") || why.contains("no longer granted") || why.contains("changed"),
+          "Scenario B racing FinishDisplayOpen must be rejected, got: " + why,
+        )
+      }
+      Some(Ok(j)) => debug_assert(false, "Scenario B racing FinishDisplayOpen must not succeed after revoke, got: " + j)
+      None => debug_assert(false, "Scenario B channel closed")
+    }
+
+    tcp_close(w, p_client)
+    svc.stop()
+  })
+
+  let _ = unsetenv("STILLFAIL_ADB".as_cstr())
+  let _ = unsetenv("STILLFAIL_SCRCPY_SERVER".as_cstr())
+  cleanup_db(w, db)
+  let _ = fs_remove(w, jar_path)
+  let _ = fs_remove(w, fake_adb)
+  let _ = fs_remove(w, log_path)
+  let _ = fs_remove(w, race_in_flight)
+  let _ = fs_remove(w, race_release)
+  let _ = fs_remove(w, base_dir + "/race.armed")
+  let _ = fs_remove(w, base_dir)
+  io_println(w, "PASS 11: adb-displays DevicesActor full message-loop open, reuse, revoke cleanup, and open-vs-revoke race")
+}

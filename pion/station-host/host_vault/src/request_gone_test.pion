@@ -1,0 +1,116 @@
+import "base_codec"
+import "form"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "vault"
+
+// A decision on a request: one no row of the workspace has is a request gone (`Gone`, the code `request.gone`); one a
+// row has but that is decided already is words alone (`Refused`). Every decision kind, locked and plain, says it so.
+
+fn gone_text(s : String) -> base_codec::Json { base_codec::json_str(s) }
+
+fn gone_ok[T, E](r : Result[T, E], label : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(_) => panic("unexpected error in " + label)
+  }
+}
+
+/// How a decision was refused: ("gone", words), ("refused", words), or what else.
+fn verdict[T](r : Result[T, GrantError]) -> (String, String) {
+  match r {
+    Err(Gone(409, why)) => ("gone", why)
+    Err(Refused(409, why)) => ("refused", why)
+    Err(Refused(_, why)) => ("other refused", why)
+    Err(_) => ("storage", "")
+    Ok(_) => ("ok", "")
+  }
+}
+
+fn expect_gone[T](r : Result[T, GrantError], words : String, label : String) -> Unit {
+  let (kind, why) = verdict(r)
+  debug_assert(kind == "gone" && why == words, label + ": a request no row has is gone, with the words as they were, got " + kind + " " + why)
+  let body = vault_gone_body("vault_refused", why)
+  debug_assert(body == "{\"error\":\"" + words + "\",\"errorCode\":{\"key\":\"station.refused.request.gone\"},\"code\":\"vault_refused\"}", body)
+}
+
+fn expect_words[T](r : Result[T, GrantError], words : String, label : String) -> Unit {
+  let (kind, why) = verdict(r)
+  debug_assert(kind == "refused" && why == words, label + ": a decided request is words alone, got " + kind + " " + why)
+  debug_assert(vault_refusal_body("vault_refused", why) == "{\"error\":\"" + words + "\",\"code\":\"vault_refused\"}", label + ": no code")
+}
+
+fn gone_db(path : String) -> sql_db::Db {
+  let db = gone_ok(sql_db::Db::create(path), "db")
+  let _ = gone_ok(station_store::init_schema(db), "store schema")
+  let _ = gone_ok(ensure_vault_use_index_schema(db), "vault schema")
+  let _ = gone_ok(station_store::install_card_outbox(db), "outbox schema")
+  let _ = gone_ok(db.exec("INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','w','c','thread','claude','p','/tmp','t1',1,1);"), "session")
+  let req_body = "{\"ws\":\"w\",\"id\":\"r2\",\"session\":\"s1\",\"vault\":\"v1\",\"item\":\"i1\",\"owner\":\"alice@x.com\",\"mode\":\"env\",\"hosts\":[],\"reason\":\"x\",\"at\":1000,\"status\":\"granted\"}"
+  let _ = gone_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('w','r2','s1','granted',?,1,'card1')", [gone_text(req_body)]), "req")
+  db
+}
+
+fn gone_lock() -> vault::LockView {
+  let members : form::OrderedMap[Bool] = form::OrderedMap::new()
+  members.set("sub_a", true)
+  vault::LockView::{ ws: "w", members: members, roles: form::OrderedMap::new(), devices: form::OrderedMap::new(), sign_keys: form::OrderedMap::new(), extra_devices: [] }
+}
+
+test "a plain decision on a request no row has is a request gone; on a decided one, words alone" {
+  let db = gone_db("")
+  let allowed = fn() -> Bool { true }
+  let words = "request is no longer pending"
+  for pair in [("r-none", true), ("r2", false)] {
+    let id = pair.0
+    let gone = pair.1
+    let ex = base_codec::json_obj([])
+    let rs = [
+      ("save", verdict(approve_plain_save(db, "w", "w", "alice@x.com", id, ex, 1001L, allowed, None))),
+      ("describe", verdict(approve_plain_describe(db, "w", "w", "alice@x.com", id, 1001L, allowed))),
+      ("remove", verdict(approve_plain_delete(db, "w", "w", "alice@x.com", id, 1001L, allowed))),
+      ("deny", verdict(deny_plain_any(db, "w", "w", "alice@x.com", id, None))),
+      ("grant", verdict(decide_plain(db, "w", "w", "alice@x.com", id, Decision::Idle("hour", 60), 1001L, allowed))),
+    ]
+    for r in rs {
+      let want = if gone { "gone" } else { "refused" }
+      let got = r.1
+      debug_assert(got.0 == want && got.1 == words, "plain " + r.0 + " " + id + ": " + got.0 + " " + got.1)
+    }
+  }
+  expect_gone(approve_plain_save(db, "w", "w", "alice@x.com", "r-none", base_codec::json_obj([]), 1001L, allowed, None), words, "plain save")
+  expect_words(approve_plain_save(db, "w", "w", "alice@x.com", "r2", base_codec::json_obj([]), 1001L, allowed, None), words, "plain save")
+  db.close()
+}
+
+test "a locked decision on a request no row has is a request gone; on a decided one, words alone" {
+  let suffix = match entropy(6) { Ok(b) => base_codec::hex_encode(b); Err(_) => "gone" }
+  let path = "/tmp/stillfail-vault-gone-" + suffix + ".db"
+  let db = gone_db(path)
+  db.close()
+  let opened : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
+  let reads = match opened { Ok(b) => b; Err(e) => panic(e) }
+  let actor = VaultActor::{ reads: reads, path: path, stop: host_runtime::CancelToken::new(), held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()), browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new() }
+  let lock = gone_lock()
+  for pair in [("r-none", true), ("r2", false)] {
+    let id = pair.0
+    let gone = pair.1
+    let want = if gone { "gone" } else { "refused" }
+    let save_body = base_codec::json_obj([("request", base_codec::json_str(id)), ("vault", base_codec::json_str("v1"))])
+    let body = base_codec::json_obj([("request", base_codec::json_str(id))])
+    let grant = base_codec::json_obj([("ws", base_codec::json_str("w")), ("request", base_codec::json_str(id)), ("vault", base_codec::json_str("v1"))])
+    let denial = base_codec::json_obj([("ws", base_codec::json_str("w")), ("v", base_codec::json_int(1)), ("request", base_codec::json_str(id))])
+    let rs = [
+      ("save", verdict(actor.settle_locked_save("w", "w", "sub_a", "alice@x.com", lock, save_body, 1001L)), "request is no longer pending"),
+      ("describe", verdict(actor.settle_locked_describe("w", "w", "sub_a", lock, body, 1001L)), "request is no longer pending"),
+      ("remove", verdict(actor.settle_locked_remove("w", "w", "sub_a", lock, body, 1001L)), "request is no longer pending"),
+      ("grant", verdict(actor.approve_locked("w", "w", "sub_a", lock, grant, 1001L)), "ask for a new request"),
+      ("deny", verdict(actor.deny_locked("w", "sub_a", lock, denial, viewer_email="alice@x.com", now=1001L)), "request ended"),
+    ]
+    for r in rs {
+      let got = r.1
+      debug_assert(got.0 == want && got.1 == r.2, "locked " + r.0 + " " + id + ": " + got.0 + " " + got.1)
+    }
+  }
+}

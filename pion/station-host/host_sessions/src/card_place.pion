@@ -1,0 +1,247 @@
+// Bounded card-place lookup and busy-retrying `record_posted_card` / `post_card`
+// matching `station/src/sessions/card-place.ts`.
+
+import "base_codec"
+import "builders_core"
+import "sql_db"
+import "station_store"
+
+pub let CARD_PLACE_OCCUPIED : String =
+"Another card is pending in that conversation. Resolve or withdraw it before asking this again."
+
+pub enum CardPlaceState {
+  Same
+  Other
+  NonePending
+}
+
+pub enum CardPlaceResult {
+  NotCardSurface
+  NotReady
+  Located(station_store::SessionThreadRow, CardPlaceState)
+}
+
+/// Locate the original conversation and check whether `ts`, another card, or no card
+/// is pending there. Never enumerates `session_threads` and never queries `FROM merged`.
+pub fn card_place(
+  db : sql_db::Db,
+  session : String,
+  thread : Option[Int64],
+  ts : Option[String],
+) -> Result[CardPlaceResult, String] {
+  let (tid, card_ts) = match (thread, ts) {
+    (Some(t), Some(s)) => (t, s)
+    _ => return Ok(CardPlaceResult::NotCardSurface)
+  }
+  let where_row = match station_store::session_thread_by_id(db, session, tid) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err("the original conversation is no longer available to this session")
+    Err(e) => return Err(e.message)
+  }
+  match station_store::pending_card_header_if_ready(db, tid) {
+    Ok(station_store::PendingCardHeader::NotReady) => Ok(CardPlaceResult::NotReady)
+    Ok(station_store::PendingCardHeader::Ready(None)) => Ok(CardPlaceResult::Located(where_row, CardPlaceState::NonePending))
+    Ok(station_store::PendingCardHeader::Ready(Some(hdr))) => {
+      let state = if hdr.ts == card_ts { CardPlaceState::Same } else { CardPlaceState::Other }
+      Ok(CardPlaceResult::Located(where_row, state))
+    }
+    Err(e) => Err(e.message)
+  }
+}
+
+pub enum RecordCardError {
+  Occupied(String)
+  Cancelled
+  Other(String)
+}
+
+fn prepare_card_posts_for_thread(db : sql_db::Db, thread : Int64) -> Result[Unit, String] {
+  for _ in 0..<4096 {
+    match builders_core::card_posts_step(db, thread, limit=128) {
+      Ok(true) => return Ok(())
+      Ok(false) => ()
+      Err(e) => return Err(step_err(e))
+    }
+  }
+  Err("card lookup preparation did not finish")
+}
+
+/// Record an already-posted card message while checking membership and occupancy both
+/// before and inside the write transaction. Retries on `SQLITE_BUSY` with exponential
+/// backoff (`10..250 ms`), stops on cancellation (unless `card_json` is `None`, i.e. a
+/// non-card surface whose external message was already sent), and never retries errors
+/// thrown by `on_shared` after the write has committed.
+pub fn record_posted_card(
+  db : sql_db::Db,
+  session : String,
+  where_row : station_store::SessionThreadRow,
+  text : String,
+  card_json : Option[String],
+  posted_ts : String,
+  now_ms : Int64,
+  check_occupied : Bool,
+  needed_fn : () -> Bool,
+  prepare_fn : (Int64) -> Result[Unit, String],
+  on_shared : (Int64, Int64, String, String) -> Result[Unit, String],
+  sleep_fn : (Int) -> Bool,
+  is_cancelled : () -> Bool,
+  before_tx_hook : Option[() -> Unit] = None,
+  in_tx_finalize : Option[(sql_db::Db, Int64, String) -> Result[Unit, sql_db::SqlError]] = None,
+) -> Result[Option[String], RecordCardError] {
+  let tid = where_row.thread.id
+  let cancel_active = card_json.is_some()
+  let check_ready = fn(t : sql_db::Db) -> Result[String, sql_db::SqlError] {
+    if cancel_active && is_cancelled() {
+      return Ok("cancelled")
+    }
+    if !needed_fn() {
+      return Ok("not_needed")
+    }
+    if station_store::session_thread_by_id(t, session, tid)?.is_none() {
+      return Ok("occupied:the original conversation is no longer available to this session")
+    }
+    match station_store::pending_card_header_if_ready(t, tid)? {
+      station_store::PendingCardHeader::NotReady => Ok("prepare")
+      station_store::PendingCardHeader::Ready(Some(_)) => Ok("occupied:" + CARD_PLACE_OCCUPIED)
+      station_store::PendingCardHeader::Ready(None) => Ok("ok")
+    }
+  }
+  let mut delay_ms = 10
+  while true {
+    if cancel_active && is_cancelled() {
+      return Err(RecordCardError::Cancelled)
+    }
+    if check_occupied {
+      match check_ready(db) {
+        Ok("ok") => ()
+        Ok("cancelled") => return Err(RecordCardError::Cancelled)
+        Ok("not_needed") => return Ok(None)
+        Ok("prepare") => match prepare_fn(tid) {
+          Ok(_) => continue
+          Err(why) => return Err(RecordCardError::Occupied(why))
+        }
+        Ok(s) if s.starts_with("occupied:") => return Err(RecordCardError::Occupied(s.slice(9, s.length())))
+        Ok(_) => ()
+        Err(e) if sql_db::is_busy(e) => {
+          if cancel_active && is_cancelled() {
+            return Err(RecordCardError::Cancelled)
+          }
+          if !sleep_fn(delay_ms) && cancel_active {
+            return Err(RecordCardError::Cancelled)
+          }
+          delay_ms = if delay_ms * 2 > 250 { 250 } else { delay_ms * 2 }
+          continue
+        }
+        Err(e) => return Err(RecordCardError::Other(e.message))
+      }
+      match before_tx_hook {
+        Some(h) => h()
+        None => ()
+      }
+    }
+    let write_res = station_store::try_now_db(db, fn() -> Result[(String, Int64, String), sql_db::SqlError] {
+      db.tx(fn(t : sql_db::Db) -> Result[(String, Int64, String), sql_db::SqlError] {
+        if check_occupied {
+          let st = check_ready(t)?
+          if st != "ok" {
+            return Ok((st, 0L, ""))
+          }
+        }
+        let msg = station_store::NewMessage::{
+          thread: tid,
+          ts: if posted_ts == "" { None } else { Some(posted_ts) },
+          author_kind: "agent",
+          author: session,
+          agent_identity: None,
+          text: Some(text),
+          attachments: None,
+          quotes: None,
+          declared: None,
+          client: None,
+          card: card_json,
+          options: None,
+          proposal: None,
+          at: now_ms,
+        }
+        let (n, _) = station_store::insert_message_in_tx(t, msg)?
+        let actual_ts = if posted_ts == "" { station_store::format_message_ts(now_ms, n) } else { posted_ts }
+        match in_tx_finalize {
+          Some(fin) => fin(t, n, actual_ts)?
+          None => ()
+        }
+        Ok(("ok", n, actual_ts))
+      })
+    })
+    match write_res {
+      Ok(("ok", n, actual_ts)) => {
+        match on_shared(tid, n, session, text) {
+          Ok(_) => return Ok(if card_json.is_some() { Some(actual_ts) } else { None })
+          Err(why) => return Err(RecordCardError::Other(why))
+        }
+      }
+      Ok(("cancelled", _, _)) => return Err(RecordCardError::Cancelled)
+      Ok(("not_needed", _, _)) => return Ok(None)
+      Ok(("prepare", _, _)) => match prepare_fn(tid) {
+        Ok(_) => continue
+        Err(why) => return Err(RecordCardError::Occupied(why))
+      }
+      Ok((s, _, _)) if s.starts_with("occupied:") => return Err(RecordCardError::Occupied(s.slice(9, s.length())))
+      Ok(_) => return Err(RecordCardError::Other("unexpected card record state"))
+      Err(e) if sql_db::is_busy(e) => {
+        if cancel_active && is_cancelled() {
+          return Err(RecordCardError::Cancelled)
+        }
+        if !sleep_fn(delay_ms) && cancel_active {
+          return Err(RecordCardError::Cancelled)
+        }
+        delay_ms = if delay_ms * 2 > 250 { 250 } else { delay_ms * 2 }
+        continue
+      }
+      Err(e) => return Err(RecordCardError::Other(e.message))
+    }
+  }
+  Err(RecordCardError::Cancelled)
+}
+
+/// Post a card to the chat surface and record it via `record_posted_card`.
+pub fn post_card(
+  db : sql_db::Db,
+  session : String,
+  where_row : station_store::SessionThreadRow,
+  text : String,
+  card_json : Option[String],
+  now_ms : Int64,
+  check_occupied : Bool,
+  post_fn : (String, String, String) -> Result[String, String],
+  needed_fn : () -> Bool,
+  prepare_fn : (Int64) -> Result[Unit, String],
+  on_shared : (Int64, Int64, String, String) -> Result[Unit, String],
+  sleep_fn : (Int) -> Bool,
+  is_cancelled : () -> Bool,
+  before_tx_hook : Option[() -> Unit] = None,
+  in_tx_finalize : Option[(sql_db::Db, Int64, String) -> Result[Unit, sql_db::SqlError]] = None,
+) -> Result[Option[String], RecordCardError] {
+  if is_cancelled() {
+    return Err(RecordCardError::Cancelled)
+  }
+  let posted_ts = match post_fn(where_row.thread.channel, where_row.thread.thread_ts, text) {
+    Ok(ts) => ts
+    Err(why) => return Err(RecordCardError::Other(why))
+  }
+  record_posted_card(
+    db,
+    session,
+    where_row,
+    text,
+    card_json,
+    posted_ts,
+    now_ms,
+    check_occupied,
+    needed_fn,
+    prepare_fn,
+    on_shared,
+    sleep_fn,
+    is_cancelled,
+    before_tx_hook=before_tx_hook,
+  )
+}

@@ -114,6 +114,7 @@ async function framePort(picture: Buffer) {
 /// Until `f` holds, turning the loop (what the sockets carry comes in its own time).
 async function until(f: () => boolean) {
   for (let i = 0; i < 2000 && !f(); i++) await new Promise((r) => setImmediate(r));
+  for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 10));
   assert.ok(f(), "it did not come");
 }
 
@@ -142,39 +143,49 @@ test("a view sends its size, a picture first and then only once the host says th
   assert.equal(screen.farview, true);
   assert.equal(screen.openedBy(), "chat:c-1");
   const view = await screen.open({ maxWidth: 4000, maxHeight: 4000, codecs: ["jpeg"], fit: { width: 400, height: 800, scale: 2 } });
-  assert.equal(screen.viewing(), 1);
-  const first = await view.next();
-  assert.deepEqual(first?.config, { codec: "jpeg", width: 640, height: 450 });
-  assert.deepEqual(first?.data, picture);
-  assert.deepEqual(port.heard[0], { size: { width: 400, height: 800, scale: 2 } });
-  await until(() => screen.page().url === "https://a.test/");
-  assert.equal(screen.title(), "A");
-  assert.equal(screen.site(), "a.test");
-  // nothing changed: no picture is asked for until the host says one
-  let second: unknown = undefined;
-  const asking = view.next().then((f) => (second = f));
-  await until(() => port.heard.length >= 2);
-  assert.equal(port.heard.filter((m) => m.frame).length, 1);
-  assert.equal(second, undefined);
-  port.said({ changed: 4 });
-  await asking;
-  assert.equal(port.heard.filter((m) => m.frame).length, 2);
-  assert.equal((second as any).config, undefined);
-  await view.input({ t: "pointer", kind: "down", x: 0.5, y: 0.5, buttons: 1 });
-  await until(() => port.heard.some((m) => m.pointer));
-  assert.deepEqual(port.heard.find((m) => m.pointer), { pointer: { type: "down", x: 400, y: 800, button: 0, buttons: 1 } });
-  // the host tells the tab's viewport (no scale): the view's pictures, and so its pointer, keep its own 2x
-  port.said({ size: { width: 400, height: 800 } });
-  await until(() => port.heard.length > 0);
-  await new Promise((r) => setImmediate(r));
-  await view.input({ t: "pointer", kind: "up", x: 0.5, y: 0.5, buttons: 0 });
-  await until(() => port.heard.some((m) => m.pointer?.type === "up"));
-  assert.deepEqual(port.heard.find((m) => m.pointer?.type === "up"), { pointer: { type: "up", x: 400, y: 800, button: 0, buttons: 0 } });
-  view.close();
-  assert.equal(await view.next(), null);
-  assert.equal(screen.viewing(), 0);
-  screen.close();
-  port.close();
+  try {
+    assert.equal(screen.viewing(), 1);
+    const first = await view.next();
+    assert.deepEqual(first?.config, { codec: "jpeg", width: 640, height: 450 });
+    assert.deepEqual(first?.data, picture);
+    assert.deepEqual(port.heard[0], { size: { width: 400, height: 800, scale: 2 } });
+    await until(() => screen.page().url === "https://a.test/");
+    assert.equal(screen.title(), "A");
+    assert.equal(screen.site(), "a.test");
+    // nothing changed: no picture is asked for until the host says one
+    let second: unknown = undefined;
+    const asking = view.next().then((f) => (second = f));
+    await until(() => port.heard.length >= 2);
+    assert.equal(port.heard.filter((m) => m.frame).length, 1);
+    assert.equal(second, undefined);
+    port.said({ changed: 4 });
+    await asking;
+    assert.equal(port.heard.filter((m) => m.frame).length, 2);
+    assert.equal((second as any).config, undefined);
+    await view.input({ t: "pointer", kind: "down", x: 0.5, y: 0.5, buttons: 1 });
+    await until(() => port.heard.some((m) => m.pointer?.type === "down"));
+    assert.deepEqual(
+      port.heard.filter((m) => m.pointer),
+      [
+        { pointer: { type: "move", x: 400, y: 800, button: 0, buttons: 0 } },
+        { pointer: { type: "down", x: 400, y: 800, button: 0, buttons: 1 } },
+      ],
+    );
+    // the host tells the tab's viewport (no scale): the view's pictures, and so its pointer, keep its own 2x
+    port.said({ size: { width: 400, height: 800 } });
+    await until(() => port.heard.length > 0);
+    await new Promise((r) => setImmediate(r));
+    await view.input({ t: "pointer", kind: "up", x: 0.5, y: 0.5, buttons: 0 });
+    await until(() => port.heard.some((m) => m.pointer?.type === "up"));
+    assert.deepEqual(port.heard.find((m) => m.pointer?.type === "up"), { pointer: { type: "up", x: 400, y: 800, button: 0, buttons: 0 } });
+    view.close();
+    assert.equal(await view.next(), null);
+    assert.equal(screen.viewing(), 0);
+  } finally {
+    view.close();
+    screen.close();
+    port.close();
+  }
 });
 
 test("a person's paste goes to the tab as typed, and what they copy there reaches their clipboard", async () => {

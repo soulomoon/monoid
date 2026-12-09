@@ -2,6 +2,7 @@
 // comes in (here the sync does it, whatever is shown: rule 6).
 import { Effect } from "effect";
 import { Choose } from "./choose.ts";
+import { placeHere, placeNew } from "./choose-place.ts";
 import type { Inner } from "./core.ts";
 import { handlers } from "./core/execute.ts";
 import type { Call } from "./core/calls.ts";
@@ -11,6 +12,7 @@ import { asCoreError } from "./error.ts";
 import { carryAll, whoIn } from "./views/presets.ts";
 import { stationsGuard } from "./views/lock.ts";
 import { arr as arrU, get as getU } from "./util.ts";
+import { ofAddress } from "./workspace.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -23,6 +25,7 @@ export function installChoose(inner: Inner): Choose {
     data: inner.data,
     now: () => inner.host.nowMs(),
     agent: (station, key) => inner.views.agent(station, key),
+    overviewUnreadable: (station) => inner.views.overviewUnreadable(station),
     who: (scope) => whoIn(inner, scope),
     othersFound: (scope, id) => inner.presets?.othersFound(scope, id),
     starsChanged: (scope) => carryAll(inner, scope, "stars"),
@@ -73,6 +76,9 @@ export function installChoose(inner: Inner): Choose {
       switch (c.name) {
         case "newChat.pick":
           return Effect.as(attempt(() => choose.pickNew(field("scope"), params)), null);
+        case "newChat.place":
+          // (where a new chat's first words go before anything of them does: choose-place.ts)
+          return Effect.map(placeNew(inner, choose, field("scope"), field("station"), field("key"), field("of") || "new"), (p) => ({ station: p.station, name: p.name }));
         case "newChat.migrate":
           return Effect.as(attempt(() => choose.migrate(params)), null);
         case "newChat.create":
@@ -80,10 +86,13 @@ export function installChoose(inner: Inner): Choose {
             // (as picked in the new chat's control, or in a board draft's: `of`, `board:<id>`)
             const of = field("of") || "new";
             const station = field("station");
-            yield* attempt(() => choose.assertCreateStation(station, of));
-            const ask = yield* attempt(() => choose.create(station, of));
             // (by the key the page named it by as its first words were sent: the topic's `next`)
             const key = field("key");
+            // (automatic assignment: made where `newChat.place` put it, else asked now and made only here: choose-place.ts)
+            let placed = of === "new" && key !== "" ? choose.placedTaken(key, station, inner.store.authGen.workspaceAuthGen(ofAddress(station))) : undefined;
+            yield* attempt(() => choose.assertCreateStation(station, of, placed));
+            if (placed === undefined) placed = yield* placeHere(inner, choose, station, key, of);
+            const ask = yield* attempt(() => choose.create(station, of, placed?.carry));
             const made = yield* handlers.chatCreate!(inner, { kind: "chatCreate", station, ask, ...(key !== "" ? { key } : {}) }, progress, at, ctx);
             choose.used(station, ask, of === "new" ? key : undefined);
             // (a draft's chat made: what was picked for it let go of with it)

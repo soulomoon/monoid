@@ -3,28 +3,41 @@
 // for the app in the inbox the two share (their app group's container, its Info.plist's MBUIAppGroup:
 // share-inbox/<when>/, share.json written last), and the person is told to open the app, which takes it the next
 // time it comes to the front (ios_app.m's shared_in) and shows it as Android's app shows what is shared to it. A share
-// extension cannot open its app itself; it says so in the app's own words (its Info.plist's MBUIShareTaking,
-// MBUIShareTaken, MBUIShareFailed, MBUIShareDone).
+// extension cannot open its app itself; it says so in the app's own words, in the person's language (its
+// <lang>.lproj/Share.strings, written from client/i18n/catalog by scripts/gen-carried.mjs), the app's name its own
+// (CFBundleDisplayName: monoid's for monoid's). What could not be kept (a file the provider did not give, a copy that
+// failed) is named, to the person here and to the app (share.json's `missing`), never kept quiet.
 #import <ImageIO/ImageIO.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "share_said.h"
 
 @interface MBShareController : UIViewController
 @property(nonatomic, strong) UILabel *said;
 @property(nonatomic, strong) UIButton *done;
 // what became of it: 0 being kept, 1 kept, -1 not
 @property(nonatomic) int state;
+// what was shared and could not be kept (its names), told with what was
+@property(nonatomic, copy) NSArray<NSString *> *missing;
 @end
 
-static NSString *words(NSString *key, NSString *otherwise) {
+static NSString *setting(NSString *key, NSString *otherwise) {
   NSString *s = NSBundle.mainBundle.infoDictionary[key];
   return [s isKindOfClass:NSString.class] && s.length ? s : otherwise;
+}
+
+// The words for `key` (client/i18n/catalog's) in the person's language, the app's name for still.fail's.
+static NSString *words(NSString *key, NSString *otherwise) {
+  NSString *s = [NSBundle.mainBundle localizedStringForKey:key value:@"" table:@"Share"];
+  if (!s.length || [s isEqualToString:key]) s = otherwise;
+  NSString *name = setting(@"CFBundleDisplayName", @"still.fail");
+  return [s stringByReplacingOccurrencesOfString:@"still.fail" withString:name];
 }
 
 // the app's page ground, light and dark (its Info.plist's MBUIGround, "#RRGGBB,#RRGGBB", as the app's own), else the
 // system's
 static UIColor *ground(void) {
-  NSString *g = words(@"MBUIGround", @"");
+  NSString *g = setting(@"MBUIGround", @"");
   NSArray<NSString *> *two = [g componentsSeparatedByString:@","];
   if (two.count != 2) return UIColor.systemBackgroundColor;
   unsigned light = 0, dark = 0;
@@ -77,7 +90,7 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
   self.said.font = [UIFont systemFontOfSize:17];
   self.said.translatesAutoresizingMaskIntoConstraints = NO;
   self.done = [UIButton buttonWithType:UIButtonTypeSystem];
-  [self.done setTitle:words(@"MBUIShareDone", @"OK") forState:UIControlStateNormal];
+  [self.done setTitle:words(@"extDone", @"OK") forState:UIControlStateNormal];
   self.done.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
   self.done.translatesAutoresizingMaskIntoConstraints = NO;
   [self.done addTarget:self action:@selector(finish) forControlEvents:UIControlEventTouchUpInside];
@@ -101,9 +114,11 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
 }
 
 - (void)show {
-  self.said.text = self.state == 0 ? words(@"MBUIShareTaking", @"…")
-                   : self.state > 0 ? words(@"MBUIShareTaken", @"OK")
-                                    : words(@"MBUIShareFailed", @"—");
+  NSString *names = [self.missing componentsJoinedByString:@", "];
+  self.said.text = self.state == 0  ? words(@"extTaking", @"…")
+                   : self.state < 0 ? words(@"extFailed", @"—")
+                   : names.length   ? [words(@"extPartial", @"{names}") stringByReplacingOccurrencesOfString:@"{names}" withString:names]
+                                    : words(@"extTaken", @"OK");
   self.done.enabled = self.state != 0;
 }
 
@@ -112,8 +127,13 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
 }
 
 - (void)told:(BOOL)ok {
+  [self told:ok missing:@[]];
+}
+
+- (void)told:(BOOL)ok missing:(NSArray<NSString *> *)missing {
   dispatch_async(dispatch_get_main_queue(), ^{
     self.state = ok ? 1 : -1;
+    self.missing = missing;
     if (self.isViewLoaded) [self show];
   });
 }
@@ -121,7 +141,7 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
 // What is shared, into the inbox: its words (an item's text, a link's address after them, a title), its files (each
 // attachment that is neither, by its own name); share.json last, so the app never takes half of one.
 - (void)take {
-  NSString *group = words(@"MBUIAppGroup", @"");
+  NSString *group = setting(@"MBUIAppGroup", @"");
   NSURL *box = group.length ? [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:group] : nil;
   if (!box) {
     NSLog(@"share: no container for the app group %@", group);
@@ -133,22 +153,36 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
   [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
   NSMutableArray<NSString *> *texts = [NSMutableArray new];
   NSMutableArray<NSDictionary *> *files = [NSMutableArray new];
+  // what could not be kept, each `{n, name}` (named in the order shared)
+  NSMutableArray<NSDictionary *> *lost = [NSMutableArray new];
   __block NSString *title = @"";
   int order = 0;
   dispatch_group_t g = dispatch_group_create();
   NSObject *lock = [NSObject new];
   for (NSExtensionItem *item in self.extensionContext.inputItems) {
-    if (item.attributedContentText.string.length) [texts addObject:item.attributedContentText.string];
+    if (item.attributedContentText.string.length) {
+      @synchronized(lock) {
+        [texts addObject:item.attributedContentText.string];
+      }
+    }
     if (item.attributedTitle.string.length) title = item.attributedTitle.string;
     for (NSItemProvider *p in item.attachments) {
       int n = order++;
       dispatch_group_enter(g);
+      // (one not kept: by its own name, else what it is in the system's words)
+      void (^missed)(NSString *) = ^(NSString *otherwise) {
+        NSString *name = p.suggestedName.length ? p.suggestedName : otherwise;
+        @synchronized(lock) {
+          [lost addObject:@{@"n" : @(n), @"name" : name}];
+        }
+      };
       if ([p hasItemConformingToTypeIdentifier:UTTypeURL.identifier] &&
           ![p hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier]) {
         [p loadObjectOfClass:NSURL.class completionHandler:^(NSURL *u, NSError *e) {
+          if (!u.absoluteString.length) missed(UTTypeURL.localizedDescription ?: @"URL");
           @synchronized(lock) {
-            // (a link the words already say, once)
-            if (u.absoluteString.length && ![[texts componentsJoinedByString:@"\n"] containsString:u.absoluteString])
+            // (a link the words already say whole, once)
+            if (u.absoluteString.length && !mb_share_link_said([texts componentsJoinedByString:@"\n"], u.absoluteString))
               [texts addObject:u.absoluteString];
           }
           dispatch_group_leave(g);
@@ -156,6 +190,7 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
       } else if ([p hasItemConformingToTypeIdentifier:UTTypePlainText.identifier] &&
                  ![p hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier]) {
         [p loadObjectOfClass:NSString.class completionHandler:^(NSString *s, NSError *e) {
+          if (!s && e) missed(UTTypePlainText.localizedDescription ?: @"Text");
           @synchronized(lock) {
             if (s.length) [texts addObject:s];
           }
@@ -165,10 +200,13 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
         // a file: the provider's own copy of it, by the type it says first (a picture as the library keeps it, a
         // PDF, any document)
         NSString *type = p.registeredTypeIdentifiers.firstObject ?: UTTypeData.identifier;
+        UTType *t = [UTType typeWithIdentifier:type];
+        NSString *otherwise = [@"file" stringByAppendingPathExtension:t.preferredFilenameExtension ?: @"bin"];
         [p loadFileRepresentationForTypeIdentifier:type completionHandler:^(NSURL *url, NSError *e) {
-          if (url) {
-            UTType *t = [UTType typeWithIdentifier:type];
-            NSString *otherwise = [@"file" stringByAppendingPathExtension:t.preferredFilenameExtension ?: @"bin"];
+          if (!url) {
+            NSLog(@"share: a file not given: %@", e);
+            missed(otherwise);
+          } else {
             NSString *name = safe_name(p.suggestedName.length ? p.suggestedName : url.lastPathComponent, otherwise);
             if (!name.pathExtension.length && t.preferredFilenameExtension) name = [name stringByAppendingPathExtension:t.preferredFilenameExtension];
             NSString *mime = t.preferredMIMEType ?: @"";
@@ -182,12 +220,15 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
             } else {
               ok = [NSFileManager.defaultManager copyItemAtURL:url toURL:to error:&ce];
             }
-            if (ok) {
+            // (its size said beside it: an empty file is one, which the app keeps, not one it could not read)
+            NSNumber *size = ok ? [NSFileManager.defaultManager attributesOfItemAtPath:to.path error:nil][NSFileSize] : nil;
+            if (ok && size) {
               @synchronized(lock) {
-                [files addObject:@{@"name" : name, @"type" : mime, @"path" : to.lastPathComponent, @"n" : @(n)}];
+                [files addObject:@{@"name" : name, @"type" : mime, @"path" : to.lastPathComponent, @"n" : @(n), @"size" : size}];
               }
             } else {
               NSLog(@"share: %@ not kept: %@", name, ce);
+              missed(name);
             }
           }
           dispatch_group_leave(g);
@@ -203,13 +244,20 @@ static BOOL heic_as_jpeg(NSURL *from, NSURL *to) {
       return;
     }
     // (in the order they were shared, not the order they were read)
-    [files sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"n"] compare:b[@"n"]]; }];
+    NSComparisonResult (^shared)(NSDictionary *, NSDictionary *) = ^(NSDictionary *a, NSDictionary *b) { return [a[@"n"] compare:b[@"n"]]; };
+    [files sortUsingComparator:shared];
+    [lost sortUsingComparator:shared];
+    NSMutableArray<NSString *> *missing = [NSMutableArray new];
+    for (NSDictionary *l in lost) [missing addObject:l[@"name"]];
     NSMutableDictionary *said = [@{@"text" : text, @"files" : files} mutableCopy];
     if (title.length && ![title isEqualToString:text]) said[@"title"] = title;
+    // (what the app names as not come, for the person to send the rest or share it again)
+    if (missing.count) said[@"missing"] = missing;
     NSData *json = [NSJSONSerialization dataWithJSONObject:said options:0 error:nil];
     BOOL ok = json && [json writeToURL:[dir URLByAppendingPathComponent:@"share.json"] atomically:YES];
-    NSLog(@"share: kept %lu characters, %lu files in %@", (unsigned long)text.length, (unsigned long)files.count, stamp);
-    [self told:ok];
+    NSLog(@"share: kept %lu characters, %lu files in %@, %lu not", (unsigned long)text.length, (unsigned long)files.count, stamp,
+          (unsigned long)missing.count);
+    [self told:ok missing:missing];
   });
 }
 

@@ -6,7 +6,7 @@
 // `{draft, file, name}` copies it among the uploads for a message to take, answered as POST /uploads answers. A station
 // from before answers 404 `no route …`. What is brought that does not check is answered 400 (a DraftRefusal); what
 // fails here (the disk) 500, with its words.
-import { type Answer, type Request, error, json, param } from "../request.ts";
+import { type Answer, type Request, error, genericError, json, param } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { DraftRefusal } from "../../../../client/core-ts/src/board-drafts.ts";
 import type { BoardDrafts } from "../../sessions/board-drafts.ts";
@@ -44,9 +44,9 @@ export function routes({ drafts, told }: BoardDeps): Route[] {
       pattern: /^\/board\/drafts$/,
       handle: async (r: Request): Promise<Answer> => {
         if (!r.viewer.sub) return error(403, own);
-        if (r.body.length > BODY_MOST) return error(413, "request too large");
+        if (r.body.length > BODY_MOST) return genericError(413, "request too large");
         const b = body(r);
-        if (b === null) return error(400, "invalid JSON");
+        if (b === null) return genericError(400, "invalid JSON");
         try {
           const { changed, ...said } = await drafts.carry(r.viewer.workspace, r.viewer.sub, b.drafts);
           if (changed) told?.(r.viewer.workspace, r.viewer.sub);
@@ -63,7 +63,7 @@ export function routes({ drafts, told }: BoardDeps): Route[] {
       handle: async (r: Request): Promise<Answer> => {
         if (!r.viewer.sub) return error(403, own);
         const b = body(r);
-        if (b === null) return error(400, "invalid JSON");
+        if (b === null) return genericError(400, "invalid JSON");
         try {
           return json(200, JSON.stringify(await drafts.keep(r.viewer.workspace, r.viewer.sub, text(b.draft), text(b.file), text(b.path))));
         } catch (e) {
@@ -88,7 +88,7 @@ export function routes({ drafts, told }: BoardDeps): Route[] {
       handle: async (r: Request): Promise<Answer> => {
         if (!r.viewer.sub) return error(403, own);
         const b = body(r);
-        if (b === null) return error(400, "invalid JSON");
+        if (b === null) return genericError(400, "invalid JSON");
         const staged = await drafts.stage(r.viewer.workspace, r.viewer.sub, text(b.draft), text(b.file), text(b.name));
         if (staged === null) return error(404, "no such file");
         return json(200, JSON.stringify(staged));

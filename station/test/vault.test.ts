@@ -527,7 +527,10 @@ test("routes: box certificates, published by the lock's app devices, the latest 
   assert.deepEqual(s.told.pop(), { event: "vault-box", data: c1, to: ["alice", "bob", "carol"] });
   // Another device's key, a device not in the lock: refused.
   assert.match((await s.ask("PUT", "/vault/boxes", "bob", certOf(w.bob.signer, w.alice.base.hex, newBoxPair().pub), bobs)).body.error, /own device's key/);
-  assert.match((await s.ask("PUT", "/vault/boxes", "bob", certOf(w.bob.signer, ed().hex, newBoxPair().pub), bobs)).body.error, /not an app device/);
+  const gone = (await s.ask("PUT", "/vault/boxes", "bob", certOf(w.bob.signer, ed().hex, newBoxPair().pub), bobs)).body;
+  assert.match(gone.error, /not an app device/);
+  assert.deepEqual(Object.keys(gone), ["error", "errorCode", "code"]);
+  assert.deepEqual(gone.errorCode, { key: "station.refused.vault.keyDeviceGone" });
   // Brought by anyone but the device itself (alice, or bob from another connection): refused, signed as it is.
   assert.equal((await s.ask("PUT", "/vault/boxes", "alice", certOf(w.bob.signer, w.bob.base.hex, newBoxPair().pub, 1050), w.alice.base.hex)).body.code, "vault_not_device");
   assert.equal((await s.ask("PUT", "/vault/boxes", "bob", certOf(w.bob.signer, w.bob.base.hex, newBoxPair().pub, 1050))).body.code, "vault_not_device");
@@ -598,6 +601,7 @@ test("routes: the plain library (no security mode) is each person's own, version
   assert.equal((await ask("PUT", "/vault/plain", "alice", { ...item, version: 3 })).body.code, "vault_conflict");
   assert.match((await ask("PUT", "/vault/plain", "alice", { ...item, version: 1, fields: { password: "x" } })).body.error, /fields are value/);
   assert.match((await ask("PUT", "/vault/plain", "alice", { ...item, version: 1, listing: { ...item.listing, hosts: [] } })).body.error, /names its hosts/);
+  assert.equal((await ask("PUT", "/vault/plain", "alice", { ...item, version: 1, listing: { ...item.listing, scope: "workspace" } })).body.code, "vault_not_admin", "a member opens no item to the workspace");
   assert.equal((await ask("PUT", "/vault/plain", "alice", { ...item, version: 1, name: "GitHub 2" })).status, 200);
   // Decided by its owner (the secrets' check), not signed.
   assert.equal((await ask("POST", "/vault/plain/grants", "alice", { request: "r_1", scope: "once" })).status, 200);

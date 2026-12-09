@@ -10,7 +10,7 @@ import { branded, productOf } from "../../i18n/brand.ts";
 import { Doing } from "../src/doing.ts";
 import { conformTy } from "../src/conform.ts";
 import { merge } from "../src/entries.ts";
-import { badgeOf, Counts, lastChat, rowTone } from "../src/views/marks.ts";
+import { badgeOf, Counts, lastChat, rowTone, workspaceIds } from "../src/views/marks.ts";
 import { barsOf, shown } from "../src/prefs.ts";
 import { FakeHost } from "../src/testing.ts";
 import "./helpers.ts";
@@ -305,6 +305,16 @@ test("the_chat_last_open_is_the_cores_else_the_path_a_page_kept", () => {
   assert.equal(lastChat(old, "x"), null);
   assert.equal(lastChat(old, "y"), null);
   assert.equal(lastChat(old, "z"), null);
+});
+
+test("marks_count_a_workspace_two_accounts_share_once", () => {
+  // (two accounts signed in here, both in workspace w2: its mark, and the badge, its owner's alone, the first listing it)
+  const workspaces = [
+    { account: { sub: "u-personal" }, workspaces: [{ id: "w1" }, { id: "w2" }] },
+    { account: { sub: "u-company" }, workspaces: [{ id: "w2" }, { id: "w3" }, { name: "no id" }] },
+  ];
+  assert.deepEqual(workspaceIds(workspaces), ["w1", "w2", "w3"]);
+  assert.deepEqual(workspaceIds(null), []);
 });
 
 test("marks_say_how_many_and_how_urgent", () => {

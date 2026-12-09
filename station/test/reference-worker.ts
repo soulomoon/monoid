@@ -12,7 +12,9 @@ import { learn } from "../src/accounts/catalog.ts";
 import type { Answer, Ask, Ready } from "../src/read/mb-reader.ts";
 import { ops, type ReadOp } from "./reference/ops.ts";
 import { openStore } from "./reference/store.ts";
+import { runtimeList } from "./reference/runtime-view.ts";
 import { HttpError, spokenIn } from "./reference/views.ts";
+import { s1aTag, sortedRuntimesCsv } from "../src/api/s1a-tag.ts";
 import { cardEditPage, cardMessagePage } from "../src/store/card-outbox.ts";
 import { readJobsEnds } from "../src/store/job-ends.ts";
 import { readProfileHours } from "../src/store/profile-hours.ts";
@@ -83,6 +85,11 @@ parentPort!.on("message", async (ask: Ask) => {
     store.db.exec("BEGIN");
     try {
       answer = { id: ask.id, text: spokenIn(ask.lang, () => JSON.stringify(op(store, ask.args))) };
+      if (ask.op === "changed" && ask.args?.op === "sharedChats") {
+        const listText = spokenIn(ask.lang, () => JSON.stringify(runtimeList("sharedChats", ops.sharedChats!(store, ask.args.args), ask.args.runtimes)));
+        const rtCsv = Array.isArray(ask.args.runtimes) ? sortedRuntimesCsv(ask.args.runtimes) : "";
+        answer.etag = s1aTag("shared", ask.args.args?.viewer ?? {}, `${ask.lang}\0${rtCsv}`, listText);
+      }
       if (store.prepareUpJobs !== null) answer.prepareUpJobs = store.prepareUpJobs;
       if (store.prepareWorkspaceUpJobs) answer.prepareWorkspaceUpJobs = true;
     } finally {

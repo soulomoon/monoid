@@ -1,18 +1,20 @@
 import "base_codec"
 import "host_http"
 import "host_mesh"
+import "host_native"
+import "host_runtime"
 import "host_shim"
 import "sql_db"
+import "station_store"
 import "station_sys"
 
 fn events_db(dir : String) -> sql_db::Db {
-  let db = match sql_db::Db::create(dir + "/s.db") { Ok(d) => d; Err(e) => panic(e.message) }
-  let _ = db.run("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT)", [])
-  let _ = db.run("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)", [])
-  let _ = db.run("CREATE TABLE jobs (id TEXT PRIMARY KEY, session_key TEXT)", [])
-  let _ = db.run("INSERT INTO sessions(key,ws) VALUES('home',NULL),('there','w2')", [])
-  let _ = db.run("INSERT INTO thread_sessions(thread,session) VALUES(1,'home'),(2,'there')", [])
-  let _ = db.run("INSERT INTO jobs(id,session_key) VALUES('j1','there')", [])
+  let st = match station_store::Store::open(dir + "/s.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('home','chat','c1','claude','cc','/w/h','t1',1,1,NULL),('there','chat','c2','claude','cc','/w/t','t2',1,1,'w2')", []).is_ok(), "seed sessions")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1','home',1),(2,'chat','CHAT','2','there',1)", []).is_ok(), "seed threads")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'home','chat',1),(2,'there','chat',1)", []).is_ok(), "seed thread_sessions")
+  debug_assert(db.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('j1','there','j','true','/w','tj','running',1,'/tmp/j.log')", []).is_ok(), "seed jobs")
   db
 }
 
@@ -60,7 +62,12 @@ test "Node's handed over log goes on here, numbered on, and is handed on with wh
   ev.hand_over()
   let written = match station_sys::read_file_strict(dir + "/run/events.json") { Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => j; Err(_) => base_codec::json_null() }; Err(_) => base_codec::json_null() }
   debug_assert(base_codec::json_stringify(base_codec::json_get(written, "pid").unwrap_or(base_codec::json_null())) == host_shim::pid().to_string(), "by this process")
-  debug_assert(base_codec::json_stringify(base_codec::json_get(written, "shared").unwrap_or(base_codec::json_null())) == base_codec::json_stringify(shared), "the chat list as it was told, handed on")
+  let written_shared = base_codec::json_get(written, "shared").unwrap_or(base_codec::json_null())
+  debug_assert(base_codec::json_stringify(base_codec::json_get(written_shared, "rows").unwrap_or(base_codec::json_null())) == base_codec::json_stringify(base_codec::json_get(shared, "rows").unwrap_or(base_codec::json_null())), "the chat list rows as told, handed on")
+  match base_codec::json_get(written_shared, "until") {
+    Some(base_codec::Json::Num(u, _)) => debug_assert(u.to_int64() >= now + host_http::EVENTS_KEPT_MS, "handover refreshes shared until to now + EVENTS_KEPT_MS")
+    _ => panic("expected numeric shared.until on handover")
+  }
   let next = match host_http::EventLog::from_kept(base_codec::json_get(written, "log").unwrap_or(base_codec::json_null()), now) { Ok(l) => l; Err(e) => panic(e) }
   debug_assert(next.at() == "ab12.4" && next.after("ab12.3").length() == 1, "Node goes on from it")
   db.close()
@@ -119,17 +126,674 @@ test "a member's stream coming back is told its viewer's overview as it is now; 
   let dir = scratch("events-overview")
   let db = events_db(dir)
   let ev = open_member_events(dir, db, None)
+  ev.shared.told = Some(Map::new())
   let home = viewer_of("w1", true, "member")
   let joined = viewer_of("w2", false, "member")
   let of = fn(v : host_mesh::Viewer) -> Option[String] { Some("{\"of\":\"" + v.workspace + "\"}") }
-  let (fresh, resumed) = ev.first_told(home, "zh", None, of)
+  let (fresh, resumed) = ev.first_told_ready(home, "zh", None, true, of)
   debug_assert(!resumed && !fresh.contains("event: overview"), "a fresh stream reads its overview as it links")
   let at = ev.log.at()
   ev.tell("chat-changed", to([("thread", base_codec::json_int(1))]), sees("thread", base_codec::json_int(1)), None)
-  let (back, again) = ev.first_told(joined, "zh", Some(at), of)
+  let (back, again) = ev.first_told_ready(joined, "zh", Some(at), true, of)
   debug_assert(again && back.contains("event: overview\ndata: {\"of\":\"w2\"}\n\n") && !back.contains("w1"), "coming back: told its own workspace's overview: " + back)
   debug_assert(ev.told_overviews.get(overview_key(joined, "zh")) == Some("{\"of\":\"w2\"}"), "and taken as told it")
-  let (lost, gone_on) = ev.first_told(home, "zh", Some("nope.1"), of)
+  let (lost, gone_on) = ev.first_told_ready(home, "zh", Some("nope.1"), true, of)
   debug_assert(!gone_on && lost.contains("event: missed"), "from where the log no longer goes: told it missed something")
+  db.close()
+}
+
+test "an overview follows the connection's admitted role when the same device reconnects" {
+  let member = viewer_of("w1",true,"member")
+  let watcher = host_mesh::Viewer::{..member,role:"viewer"}
+  debug_assert(overview_key(member,"en") != overview_key(watcher,"en"),"overview request privileges follow the connection")
+}
+
+test "lock and person SSE events enforce workspace and sub isolation including ?since= replay" {
+  let dir = scratch("events-lock-person")
+  let db = events_db(dir)
+  let ev = open_member_events(dir, db, None)
+  let before = ev.log.at()
+  let lock_to = to([("workspace", base_codec::json_str("w1"))])
+  let lock_data = to([("workspace", base_codec::json_str("w1")), ("head", to([("seq", base_codec::json_int(1)), ("hash", base_codec::json_str("aa")), ("genesis", base_codec::json_str("gg"))]))])
+  ev.tell("lock", lock_data, lock_to, Some("lock\u{0}w1"))
+  let person_to = to([("subs", base_codec::json_arr([base_codec::json_str("alice")]))])
+  let person_data = to([("genesis", base_codec::json_str("pg1")), ("length", base_codec::json_int(2))])
+  ev.tell("person", person_data, person_to, Some("person\u{0}pg1"))
+  let alice_w1 = viewer_of("w1", true, "member")
+  let alice_w2 = viewer_of("w2", false, "member")
+  let bob_w1 = host_mesh::Viewer::{ ..alice_w1, sub: "bob", email: "bob@example.com" }
+  let has = fn(v : host_mesh::Viewer, needle : String) -> Bool {
+    for e in ev.log.after(before) {
+      if ev.replays(v, "zh", e) && e.text.contains(needle) { return true }
+    }
+    false
+  }
+  debug_assert(has(alice_w1, "event: lock\n"), "w1 member replays w1 lock event")
+  debug_assert(!has(alice_w2, "event: lock\n"), "w2 member never replays w1 lock event")
+  debug_assert(has(alice_w1, "event: person\n") && has(alice_w2, "event: person\n"), "alice replays own person event on reconnect")
+  debug_assert(!has(bob_w1, "event: person\n"), "bob never replays alice person event")
+  db.close()
+}
+
+test "ToldTo fails closed on malformed or non-object to_json (never broadcasts)" {
+  let dir = scratch("events-told-to-fail-closed")
+  let db = events_db(dir)
+  let ev = open_member_events(dir, db, None)
+  let before = ev.log.at()
+  ev.tell_told_to("lock", "{\"workspace\":\"w1\"}", "{malformed", "lock\u{0}w1")
+  ev.tell_told_to("lock", "{\"workspace\":\"w1\"}", "\"everyone\"", "lock\u{0}w1")
+  ev.tell_told_to("lock", "{\"workspace\":\"w1\"}", "[1,2]", "lock\u{0}w1")
+  ev.tell_told_to("lock", "{\"workspace\":\"w1\"}", "null", "lock\u{0}w1")
+  ev.tell_told_to("lock", "{\"workspace\":\"w1\"}", "{}", "lock\u{0}w1")
+  ev.tell_told_to("lock", "{\"workspace\":\"w1\"}", "{\"workspace\":\"\"}", "lock\u{0}w1")
+  ev.tell_told_to("lock", "{\"workspace\":\"w1\"}", "{\"subs\":[]}", "lock\u{0}w1")
+  debug_assert(ev.log.after(before).length() == 0, "malformed, non-object, or empty-scope to_json must be dropped silently")
+  ev.tell_told_to("lock", "{\"workspace\":\"w1\"}", "{\"workspace\":\"w1\"}", "lock\u{0}w1")
+  debug_assert(ev.log.after(before).length() == 1, "valid JSON object to_json is accepted")
+  db.close()
+}
+
+test "parity(event-log): MemberEvents idle linger clears EventLog after EVENTS_KEPT_MS with no listeners" {
+  let dir = scratch("events-idle-linger")
+  let db = events_db(dir)
+  let ev = open_member_events(dir, db, None)
+  let e1 = ev.log.append("thread", "{\"id\":1}", base_codec::json_str("all"), 1000L, None)
+  let id1 = ev.log.run + "." + e1.n.to_string()
+  ev.listened = 1000L
+  ev.told_overviews.set("dev1", "{\"ok\":true}")
+  // Before EVENTS_KEPT_MS: delay is remaining ms, tick keeps log intact.
+  debug_assert(ev.delay(1000L + 5000L) == host_http::EVENTS_KEPT_MS - 5000L, "delay schedules linger expiry")
+  ev.tick(1000L + host_http::EVENTS_KEPT_MS - 1L)
+  debug_assert(ev.log.seq_of(id1).is_some(), "id1 still resumable before linger expiry")
+  // At EVENTS_KEPT_MS: delay is 0, tick clears EventLog and told_overviews, and stops arming idle timer.
+  debug_assert(ev.delay(1000L + host_http::EVENTS_KEPT_MS) == 0L, "delay is 0 at linger expiry")
+  ev.tick(1000L + host_http::EVENTS_KEPT_MS)
+  debug_assert(ev.log.seq_of(id1).is_none(), "id1 invalidated after idle linger clear")
+  debug_assert(ev.told_overviews.length() == 0, "told_overviews cleared on idle linger")
+  debug_assert(ev.delay(1000L + host_http::EVENTS_KEPT_MS + 1000L) == -1L, "no further timer armed once cleared")
+  db.close()
+}
+
+fn test_events_pool_box() -> (WaitPool, host_runtime::Mailbox[Request]) {
+  let box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(32)
+  let box = match box_res { Ok(b) => b; Err(e) => panic(e) }
+  (WaitPool::new(1, 16), box)
+}
+
+fn pop_shared_job(pool : WaitPool) -> SharedOfJob {
+  match pool.queue.try_recv() {
+    Ok(Some(Job::SharedOf(j))) => j
+    _ => panic("expected queued SharedOfJob")
+  }
+}
+
+test "shared chat moving between workspaces emits removal to old workspace and addition to new workspace on replay" {
+  let dir = scratch("events-shared-ws-move")
+  let db = events_db(dir)
+  let ev = open_member_events(dir, db, None)
+  let (pool, box) = test_events_pool_box()
+  ev.attach_pool(pool, box)
+  let w1_viewer = viewer_of("w1", true, "member")
+  let w2_viewer = viewer_of("w2", false, "member")
+  ev.listened = events_now()
+  let row_json = fn(ws : String) -> String {
+    let row = to([("id", base_codec::json_str("chat-1")), ("title", base_codec::json_str("Moved")), ("ws", base_codec::json_str(ws))])
+    base_codec::json_stringify(to([("rows", base_codec::json_arr([row])), ("scope", base_codec::json_arr([base_codec::json_str("chat-1")]))]))
+  }
+  debug_assert(ev.submit_shared_job([], [], true, true), "submit initial baseline")
+  let j1 = pop_shared_job(pool)
+  ev.shared_read_done(SharedOfDone::{ seq: j1.seq, is_baseline: true, ok: true, body: row_json("w1") }, fn(_) { None }, fn(_) { () })
+  let heard = ev.log.at()
+  ev.changed([to([("type", base_codec::json_str("session")), ("key", base_codec::json_str("chat-1"))])])
+  ev.flush_shared()
+  let j2 = pop_shared_job(pool)
+  ev.shared_read_done(SharedOfDone::{ seq: j2.seq, is_baseline: false, ok: true, body: row_json("w2") }, fn(_) { None }, fn(_) { () })
+  let w1_events : Array[String] = []
+  let w2_events : Array[String] = []
+  for e in ev.log.after(heard) {
+    if ev.replays(w1_viewer, "zh", e) { w1_events.push(e.text) }
+    if ev.replays(w2_viewer, "zh", e) { w2_events.push(e.text) }
+  }
+  debug_assert(w1_events.length() == 1 && w1_events[0].contains("event: chat-shared-removed\n") && w1_events[0].contains("\"id\":\"chat-1\""), "old workspace replays chat-shared-removed")
+  debug_assert(w2_events.length() == 1 && w2_events[0].contains("event: chat-shared\n") && w2_events[0].contains("\"ws\":\"w2\""), "new workspace replays chat-shared")
+  db.close()
+}
+
+test "old handover without shared baseline and failed shared update both refuse resume with missed" {
+  let dir = scratch("events-shared-missed")
+  let db = events_db(dir)
+  debug_assert(station_sys::mkdir_p(dir + "/run"), "run dir")
+  let now = host_shim::wall_ms()
+  let log = to([
+    ("run", base_codec::json_str("ef99")),
+    ("seq", base_codec::json_int(2)),
+    ("forgotten", base_codec::json_int(0)),
+    ("events", base_codec::json_arr([to([("n", base_codec::json_int(1)), ("to", sees("ws", base_codec::json_str("w1"))), ("text", base_codec::json_str("id: ef99.1\nevent: chat-changed\ndata: {\"thread\":1}\n\n")), ("at", base_codec::json_int64(now))])])),
+  ])
+  // Handover JSON intentionally omits `shared`.
+  let handed = to([("pid", base_codec::json_int(7777)), ("at", base_codec::json_int64(now)), ("log", log), ("overviews", base_codec::json_arr([])), ("last", base_codec::json_null())])
+  debug_assert(station_sys::write_file_atomic(dir + "/run/events.json", base_codec::json_stringify(handed).to_bytes()), "write old handover")
+  let ev = open_member_events(dir, db, Some(7777L))
+  let (pool, box) = test_events_pool_box()
+  ev.attach_pool(pool, box)
+  let inbox = host_mesh::PlaneInbox::new()
+  let home = viewer_of("w1", true, "member")
+  let ask1 = host_mesh::MemberAsk::new(home, "GET", "/events?since=ef99.1&noping=1", "{}", "", 1L, inbox)
+  ev.open(ask1, fn(_) { None })
+  let j1 = pop_shared_job(pool)
+  ev.shared_read_done(SharedOfDone::{ seq: j1.seq, is_baseline: true, ok: true, body: "{\"rows\":[],\"scope\":null}" }, fn(_) { None }, fn(_) { () })
+  match inbox.input.try_recv() {
+    Ok(Some(Streamed(tok, status, hdrs, body, _))) => {
+      debug_assert(tok == 1L && status == 200, "stream opened")
+      debug_assert(!hdrs.contains("stillfail-resumed") && body.contains("event: missed\n"), "handover without shared baseline cannot resume")
+    }
+    _ => panic("expected Streamed missed frame for handover without shared baseline")
+  }
+  // Now ev has a baseline; simulate a failed async sharedOf update -> clears log & prevents resuming.
+  ev.tell("chat-changed", to([("thread", base_codec::json_int(1))]), sees("thread", base_codec::json_int(1)), None)
+  let heard = ev.log.at()
+  ev.changed([to([("type", base_codec::json_str("session")), ("key", base_codec::json_str("home"))])])
+  ev.flush_shared()
+  let j2 = pop_shared_job(pool)
+  ev.shared_read_done(SharedOfDone::{ seq: j2.seq, is_baseline: false, ok: false, body: "reader failed" }, fn(_) { None }, fn(_) { () })
+  debug_assert(ev.shared.told.is_none(), "failed shared update drops baseline")
+  // Drain prior More/EOF frames from inbox before opening second stream.
+  while match inbox.input.try_recv() { Ok(Some(_)) => true; _ => false } {}
+  let ask2 = host_mesh::MemberAsk::new(home, "GET", "/events?since=" + heard + "&noping=1", "{}", "", 2L, inbox)
+  ev.open(ask2, fn(_) { None })
+  let j3 = pop_shared_job(pool)
+  ev.shared_read_done(SharedOfDone::{ seq: j3.seq, is_baseline: true, ok: true, body: "{\"rows\":[],\"scope\":null}" }, fn(_) { None }, fn(_) { () })
+  match inbox.input.try_recv() {
+    Ok(Some(Streamed(tok, status, hdrs, body, _))) => {
+      debug_assert(tok == 2L && status == 200, "second stream opened")
+      debug_assert(!hdrs.contains("stillfail-resumed") && body.contains("event: missed\n"), "failed shared update prevents resuming across missing change")
+    }
+    _ => panic("expected Streamed missed frame after failed shared update")
+  }
+  db.close()
+}
+
+test "station handover preserves viewer display names so shared chats do not replay" {
+  let dir = scratch("events-handover-names")
+  let db = events_db(dir)
+  debug_assert(station_sys::mkdir_p(dir + "/run"), "run dir")
+  let before = open_member_events(dir, db, None)
+  let (pool1, box1) = test_events_pool_box()
+  before.attach_pool(pool1, box1)
+  before.shared.names.set("lin@example.com", "Lin")
+  before.listened = events_now()
+  let row_for = fn(names : Array[(String, String)]) -> String {
+    let mut author = "lin@example.com"
+    for p in names {
+      if p.0 == "lin@example.com" { author = p.1 }
+    }
+    let row = to([("id", base_codec::json_str("1")), ("title", base_codec::json_str("one")), ("ws", base_codec::json_str("w1")), ("author", base_codec::json_str(author))])
+    base_codec::json_stringify(to([("rows", base_codec::json_arr([row])), ("scope", base_codec::json_arr([base_codec::json_str("1")]))]))
+  }
+  debug_assert(before.submit_shared_job([], [], true, true), "before baseline")
+  let j1 = pop_shared_job(pool1)
+  before.shared_read_done(SharedOfDone::{ seq: j1.seq, is_baseline: true, ok: true, body: row_for(j1.names) }, fn(_) { None }, fn(_) { () })
+  before.tell("chat-changed", to([("thread", base_codec::json_int(1))]), sees("thread", base_codec::json_int(1)), None)
+  let heard = before.log.at()
+  before.hand_over()
+  let after = open_member_events(dir, db, Some(host_shim::pid().to_int64()))
+  let (pool2, box2) = test_events_pool_box()
+  after.attach_pool(pool2, box2)
+  debug_assert(after.shared.names.get("lin@example.com") == Some("Lin"), "display name preserved across handover")
+  after.changed([to([("type", base_codec::json_str("session")), ("key", base_codec::json_str("1"))])])
+  after.flush_shared()
+  let j2 = pop_shared_job(pool2)
+  after.shared_read_done(SharedOfDone::{ seq: j2.seq, is_baseline: false, ok: true, body: row_for(j2.names) }, fn(_) { None }, fn(_) { () })
+  let mut replayed_shared = 0
+  for e in after.log.after(heard) {
+    if e.text.contains("event: chat-shared\n") { replayed_shared += 1 }
+  }
+  debug_assert(replayed_shared == 0, "unchanged author display name produces zero chat-shared replay")
+  let home = viewer_of("w1", true, "member")
+  let (_, resumed) = after.first_told_ready(home, "zh", Some(heard), true, fn(_) { None })
+  debug_assert(resumed, "stream resumes cleanly after handover with preserved names")
+  db.close()
+}
+
+test "viewer-scoped marks (read, muted, hidden, pin, dismiss, kept), chat-mark, and monotonic delta ordering" {
+  let dir = scratch("events-viewer-marks")
+  let db = events_db(dir)
+  let ev = open_member_events(dir, db, None)
+  let lin = host_mesh::Viewer::{ ..viewer_of("w1", true, "member"), email: "lin@example.com", sub: "u-lin" }
+  let bob = host_mesh::Viewer::{ ..viewer_of("w1", true, "member"), email: "bob@example.com", sub: "u-bob" }
+  let w2 = host_mesh::Viewer::{ ..viewer_of("w2", false, "member"), email: "lin@example.com", sub: "u-lin" }
+  let before = ev.log.at()
+  ev.changed([
+    to([("type", base_codec::json_str("read")), ("viewer", base_codec::json_str("lin@example.com")), ("thread", base_codec::json_int(1)), ("n", base_codec::json_int(9))]),
+    to([("type", base_codec::json_str("muted")), ("viewer", base_codec::json_str("lin@example.com")), ("thread", base_codec::json_int(1)), ("muted", base_codec::json_bool(true))]),
+    to([("type", base_codec::json_str("hidden")), ("viewer", base_codec::json_str("lin@example.com")), ("thread", base_codec::json_int(1)), ("hidden", base_codec::json_bool(true))]),
+    to([("type", base_codec::json_str("pins")), ("viewer", base_codec::json_str("lin@example.com")), ("session", base_codec::json_str("home")), ("at", base_codec::json_int(5))]),
+    to([("type", base_codec::json_str("dismissed")), ("viewer", base_codec::json_str("lin@example.com")), ("card", to([("thread", base_codec::json_int(1)), ("n", base_codec::json_int(7))]))]),
+    to([("type", base_codec::json_str("dismissed")), ("viewer", base_codec::json_str("lin@example.com")), ("kept", to([("thread", base_codec::json_int(1)), ("kept", base_codec::json_bool(false))]))]),
+    to([("type", base_codec::json_str("chatMark")), ("thread", base_codec::json_int(1)), ("session", base_codec::json_str("home")), ("archive", to([("suggested", base_codec::json_int(4))]))]),
+  ])
+  let names_for = fn(v : host_mesh::Viewer) -> (Array[String], Array[Int64]) {
+    let evs : Array[String] = []
+    let seqs : Array[Int64] = []
+    for e in ev.log.after(before) {
+      if ev.replays(v, "zh", e) {
+        seqs.push(e.n)
+        for line in e.text.split("\n") {
+          if line.starts_with("event: ") { evs.push(line.slice(7, line.length())) }
+        }
+      }
+    }
+    (evs, seqs)
+  }
+  let (lin_evs, lin_seqs) = names_for(lin)
+  let (bob_evs, _) = names_for(bob)
+  let (w2_evs, _) = names_for(w2)
+  debug_assert(lin_evs == ["read", "muted", "hidden", "pin", "dismiss", "kept", "chat-mark"], "lin receives all personal marks + chat-mark in exact delta order")
+  for i in 1..<lin_seqs.length() {
+    debug_assert(lin_seqs[i] > lin_seqs[i - 1], "strictly increasing event seq ordering")
+  }
+  debug_assert(bob_evs == ["chat-mark"], "bob receives chat-mark alone and none of lin's personal marks")
+  debug_assert(w2_evs == ["pin"], "pin targets email alone so unpinning a deleted/moved session is never swallowed")
+  // Unpinning a deleted session still reaches its viewer on replay without requiring sees:{session}.
+  let before_del = ev.log.at()
+  ev.changed([to([("type", base_codec::json_str("pins")), ("viewer", base_codec::json_str("lin@example.com")), ("session", base_codec::json_str("deleted-session")), ("at", base_codec::json_null())])])
+  let (del_lin, _) = names_for(lin)
+  let (del_bob, _) = names_for(bob)
+  debug_assert(del_lin.length() == lin_evs.length() + 1 && del_lin[del_lin.length() - 1] == "pin", "deleted-session unpin reaches its viewer")
+  debug_assert(del_bob.length() == bob_evs.length(), "deleted-session unpin never leaks to another viewer")
+  let mut saw_del_pin = false
+  for e in ev.log.after(before_del) {
+    if ev.replays(lin, "zh", e) && e.text.contains("\"deleted-session\"") { saw_del_pin = true }
+  }
+  debug_assert(saw_del_pin, "deleted-session pin replays cleanly")
+  db.close()
+}
+
+test "open fails closed with 503 when async sharedOf baseline read fails" {
+  let dir = scratch("events-baseline-fail-closed")
+  let db = events_db(dir)
+  let ev = open_member_events(dir, db, None)
+  let (pool, box) = test_events_pool_box()
+  ev.attach_pool(pool, box)
+  let inbox = host_mesh::PlaneInbox::new()
+  let home = viewer_of("w1", true, "member")
+  let ask = host_mesh::MemberAsk::new(home, "GET", "/events?noping=1", "{}", "", 7L, inbox)
+  ev.open(ask, fn(_) { None })
+  let j1 = pop_shared_job(pool)
+  ev.shared_read_done(SharedOfDone::{ seq: j1.seq, is_baseline: true, ok: false, body: "db unavailable" }, fn(_) { None }, fn(_) { () })
+  match inbox.input.try_recv() {
+    Ok(Some(Told(tok, status, _, _))) => debug_assert(tok == 7L && status == 503, "failed baseline read returns 503")
+    _ => panic("expected 503 Told refusal when sharedOf baseline fails")
+  }
+  debug_assert(ev.shared.told.is_none() && !ev.shared.reading, "baseline and reading reset after failed read")
+  debug_assert(ev.clients.length() == 0, "no client registered when baseline fails")
+  db.close()
+}
+
+test "idle tick past EVENTS_KEPT_MS resets in-flight shared reading so stale done never wedges subsequent open" {
+  let dir = scratch("events-idle-reset-reading")
+  let db = events_db(dir)
+  let ev = open_member_events(dir, db, None)
+  let (pool, box) = test_events_pool_box()
+  ev.attach_pool(pool, box)
+  let inbox = host_mesh::PlaneInbox::new()
+  let home = viewer_of("w1", true, "member")
+  ev.listened = 1000L
+  let ask1 = host_mesh::MemberAsk::new(home, "GET", "/events?noping=1", "{}", "", 11L, inbox)
+  ev.open(ask1, fn(_) { None })
+  let j1 = pop_shared_job(pool)
+  debug_assert(ev.shared.reading, "first baseline job is in flight")
+
+  // While pending_opens is non-empty, idle tick MUST NOT expire or 503-abort the opening client (#11127 P2).
+  ev.tick(1000L + host_http::EVENTS_KEPT_MS)
+  debug_assert(ev.shared.reading && ev.shared.pending_opens.length() == 1, "pending_opens prevents premature idle expiry")
+  debug_assert(inbox.input.try_recv().is_err(), "pending open must not receive premature 503")
+
+  // Once pending_opens is empty (e.g. an in-flight dirty refresh after all clients left), idle tick resets reading & bumps seq.
+  ev.shared.pending_opens.clear()
+  ev.tick(1000L + host_http::EVENTS_KEPT_MS)
+  debug_assert(!ev.shared.reading && ev.shared.told.is_none(), "idle tick resets reading and told when pending_opens is empty")
+
+  // Delivering the stale done from j1 must be ignored and leave reading == false.
+  ev.shared_read_done(SharedOfDone::{ seq: j1.seq, is_baseline: true, ok: true, body: "{\"rows\":[],\"scope\":null}" }, fn(_) { None }, fn(_) { () })
+  debug_assert(!ev.shared.reading && ev.shared.told.is_none(), "stale done ignored without wedging state")
+
+  // Subsequent open must submit a fresh baseline job instead of hanging in pending_opens.
+  let ask2 = host_mesh::MemberAsk::new(home, "GET", "/events?noping=1", "{}", "", 12L, inbox)
+  ev.open(ask2, fn(_) { None })
+  let j2 = pop_shared_job(pool)
+  debug_assert(j2.seq > j1.seq && ev.shared.reading, "subsequent open submits a fresh baseline SharedOfJob")
+  ev.shared_read_done(SharedOfDone::{ seq: j2.seq, is_baseline: true, ok: true, body: "{\"rows\":[],\"scope\":null}" }, fn(_) { None }, fn(_) { () })
+  match inbox.input.try_recv() {
+    Ok(Some(Streamed(tok, status, _, _, _))) => debug_assert(tok == 12L && status == 200, "second open streams 200")
+    _ => panic("expected Streamed 200 for second open")
+  }
+  db.close()
+}
+
+test "async WaitPool sharedOf drops idle changes, coalesces off-actor, and drains baseline-race dirty queue" {
+  let dir = scratch("events-async-waitpool")
+  let st = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','chat','c1','claude','cc','/w/1','t1',1,1,NULL)", []).is_ok(), "seed s1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at,title) VALUES(1,'chat','CHAT','1','s1',1,'Initial')", []).is_ok(), "seed t1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','chat',1)", []).is_ok(), "seed ts1")
+  let ev = open_member_events(dir, db, None)
+  let (pool, box) = test_events_pool_box()
+  ev.attach_pool(pool, box)
+
+  // 0. While idle (told == None && !reading), store changes are dropped without growing pending_threads.
+  ev.changed([to([("type", base_codec::json_str("thread")), ("id", base_codec::json_int(1))])])
+  debug_assert(!ev.shared_has_pending(), "idle changes must not enqueue pending sharedOf work")
+
+  ev.listened = events_now()
+
+  // 1. Kick off async baseline SharedOfJob on WaitPool.
+  debug_assert(ev.submit_shared_job([], [], true, true), "submit async baseline job")
+  debug_assert(ev.shared.reading, "baseline read is in flight off-actor")
+  let job1 = pop_shared_job(pool)
+  // Execute baseline job BEFORE the racing mutation commits (captures 'Initial').
+  job1.execute(events_now())
+
+  // 2. While baseline completion is still unread (reading == true), mutate DB and call ev.changed():
+  //    must NOT block actor and must buffer thread 1 into pending_threads.
+  debug_assert(db.run("UPDATE threads SET title='RaceUpdated' WHERE id=1", []).is_ok(), "update title during baseline")
+  ev.changed([to([("type", base_codec::json_str("thread")), ("id", base_codec::json_int(1))])])
+  debug_assert(ev.shared.pending_threads.contains(1L), "in-flight change buffered in pending_threads")
+
+  // 3. Deliver baseline SharedOfRead on actor -> installs baseline and automatically dispatches coalesced follow-up job.
+  let before_followup = ev.log.at()
+  match box.try_recv() {
+    Ok(Some(Request::SharedOfRead(done))) => {
+      debug_assert(done.is_baseline && done.ok, "async baseline SharedOfJob succeeded off-actor")
+      ev.shared_read_done(done, fn(_) { None }, fn(_) { () })
+    }
+    _ => panic("expected baseline SharedOfRead in mailbox")
+  }
+  debug_assert(ev.shared.reading, "follow-up SharedOfJob dispatched automatically after baseline")
+  let job2 = pop_shared_job(pool)
+  job2.execute(events_now())
+  match box.try_recv() {
+    Ok(Some(Request::SharedOfRead(done2))) => {
+      debug_assert(!done2.is_baseline && done2.ok, "follow-up SharedOfJob succeeded off-actor")
+      ev.shared_read_done(done2, fn(_) { None }, fn(_) { () })
+    }
+    _ => panic("expected follow-up SharedOfRead in mailbox")
+  }
+  debug_assert(!ev.shared.reading && !ev.shared_has_pending(), "queue drained cleanly")
+  let mut saw_updated = false
+  for e in ev.log.after(before_followup) {
+    if e.text.contains("event: chat-shared\n") && e.text.contains("RaceUpdated") { saw_updated = true }
+  }
+  debug_assert(saw_updated, "follow-up SharedOfJob emitted chat-shared for racing mutation")
+  host_native::release_shell()
+  db.close()
+}
+
+test "open_local_async prepares shared baseline off-actor and hands over shared in events.json" {
+  let dir = scratch("events-local-handover")
+  let st = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','chat','c1','claude','cc','/w/1','t1',1,1,NULL)", []).is_ok(), "seed s1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at,title) VALUES(1,'chat','CHAT','1','s1',1,'LocalTitle')", []).is_ok(), "seed t1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','chat',1)", []).is_ok(), "seed ts1")
+  let ev = open_member_events(dir, db, None)
+  let (pool, box) = test_events_pool_box()
+  ev.attach_pool(pool, box)
+  let opened_out : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let out = match opened_out { Ok(m) => m; Err(e) => panic(e) }
+  let ch : Channel[Int64] = Channel::new(1)
+  ev.open_local_async("", None, out, ch)
+  debug_assert(ev.shared.reading && ev.shared.pending_local_opens.length() == 1, "local open waits for baseline job")
+  let job = pop_shared_job(pool)
+  job.execute(events_now())
+  match box.try_recv() {
+    Ok(Some(Request::SharedOfRead(done))) => {
+      debug_assert(done.is_baseline && done.ok, "local baseline job succeeded")
+      ev.shared_read_done(done, fn(_) { None }, fn(_) { () })
+    }
+    _ => panic("expected baseline SharedOfRead")
+  }
+  let tok = ch.recv().unwrap_or(0L)
+  debug_assert(tok > 0L, "local stream opened with valid token after baseline")
+  debug_assert(ev.shared.told.is_some(), "shared baseline populated after local open")
+  let _ = station_sys::mkdir_p(dir + "/run")
+  ev.hand_over()
+  let handed_raw = match station_sys::read_file_strict(dir + "/run/events.json") { Ok(b) => b.to_string(); Err(_) => panic("events.json missing") }
+  let handed = match base_codec::json_parse(handed_raw) { Ok(j) => j; Err(_) => panic("events.json invalid") }
+  debug_assert(base_codec::json_get(handed, "shared").is_some(), "hand_over writes shared baseline for next process")
+  let ev2 = open_member_events(dir, db, Some(host_shim::pid().to_int64()))
+  debug_assert(ev2.shared.told.is_some(), "next process restores shared baseline from local handover")
+  host_native::release_shell()
+  db.close()
+}
+
+test "P1-3: handover with in-flight shared refresh discards resume baseline so reconnecting cursor gets missed instead of silent drop" {
+  let dir = scratch("events-p1-3-handover-inflight")
+  let st = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','chat','c1','claude','cc','/w/1','t1',1,1,NULL)", []).is_ok(), "seed s1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at,title) VALUES(1,'chat','CHAT','1','s1',1,'BeforeCommit')", []).is_ok(), "seed t1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','chat',1)", []).is_ok(), "seed ts1")
+  let ev = open_member_events(dir, db, None)
+  let (pool, box) = test_events_pool_box()
+  ev.attach_pool(pool, box)
+  let inbox = host_mesh::PlaneInbox::new()
+  let home = viewer_of("w1", true, "member")
+  ev.open(host_mesh::MemberAsk::new(home, "GET", "/events?noping=1", "{}", "", 1L, inbox), fn(_) { None })
+  let j0 = pop_shared_job(pool)
+  j0.execute(events_now())
+  match box.try_recv() {
+    Ok(Some(Request::SharedOfRead(done))) => ev.shared_read_done(done, fn(_) { None }, fn(_) { () })
+    _ => panic("expected baseline SharedOfRead")
+  }
+  let cursor = ev.log.at()
+  // Commit a DB change and trigger async shared refresh, then hand over BEFORE the async read completes!
+  debug_assert(db.run("UPDATE threads SET title='CommittedBeforeHandover' WHERE id=1", []).is_ok(), "commit title")
+  ev.changed([base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", base_codec::json_int(1))])])
+  ev.flush_shared()
+  debug_assert(ev.shared.reading, "async shared refresh is in flight")
+  let _ = station_sys::mkdir_p(dir + "/run")
+  ev.hand_over()
+  // Successor MUST NOT restore the stale baseline or silently resume the old cursor.
+  let ev2 = open_member_events(dir, db, Some(host_shim::pid().to_int64()))
+  debug_assert(ev2.shared.told.is_none(), "P1-3: successor must discard stale shared baseline on dirty handover")
+  let (pool2, box2) = test_events_pool_box()
+  ev2.attach_pool(pool2, box2)
+  let inbox2 = host_mesh::PlaneInbox::new()
+  ev2.open(host_mesh::MemberAsk::new(home, "GET", "/events?noping=1&since=" + cursor, "{}", "", 2L, inbox2), fn(_) { None })
+  let j2 = pop_shared_job(pool2)
+  j2.execute(events_now())
+  match box2.try_recv() {
+    Ok(Some(Request::SharedOfRead(done))) => ev2.shared_read_done(done, fn(_) { None }, fn(_) { () })
+    _ => panic("expected successor baseline SharedOfRead")
+  }
+  match inbox2.input.try_recv() {
+    Ok(Some(Streamed(_, status, headers, body, _))) => {
+      debug_assert(status == 200, "reconnected stream 200")
+      debug_assert(!headers.contains("stillfail-resumed"), "P1-3: must not confirm resume on dirty handover")
+      debug_assert(body.contains("event: missed\n"), "P1-3: reconnecting cursor must receive event: missed, got: " + body)
+    }
+    _ => panic("expected Streamed response for reconnecting client")
+  }
+  host_native::release_shell()
+  db.close()
+}
+
+test "P2-10: unknown workspace or failed thread lookup on delete fails closed with resync instead of broadcasting to home" {
+  let dir = scratch("events-p2-10-delete-isolation")
+  let db = events_db(dir)
+  let ev = open_member_events(dir, db, None)
+  let inbox = host_mesh::PlaneInbox::new()
+  let home = viewer_of("w-home", true, "member")
+  ev.shared.told = Some(Map::new())
+  ev.open(host_mesh::MemberAsk::new(home, "GET", "/events?noping=1", "{}", "", 1L, inbox), fn(_) { None })
+  let _ = inbox.input.try_recv()
+  // removed_of on a missing/unknown session must return ws=None (never Some("") home!).
+  let gone_unknown = removed_of(db, "missing-other-ws-session")
+  debug_assert(gone_unknown.ws.is_none(), "P2-10: unknown session must have ws=None, not home")
+  // Emitting tell_removed_events with ws=None must NOT send session-removed to home viewer; must trigger resync (missed).
+  let emitted : Array[Array[base_codec::Json]] = []
+  tell_removed_events_to(fn(rows : Array[base_codec::Json]) -> Unit { emitted.push(rows) }, db, "secret-other-ws-key", gone_unknown)
+  debug_assert(emitted.length() == 1, "emitted resync batch")
+  ev.changed(emitted[0])
+  let mut saw_closed = false
+  let mut leaked_key = false
+  while true {
+    match inbox.input.try_recv() {
+      Ok(Some(More(_, body, done))) => {
+        if done { saw_closed = true }
+        if body.contains("secret-other-ws-key") || body.contains("session-removed") { leaked_key = true }
+      }
+      _ => break
+    }
+  }
+  debug_assert(saw_closed && !leaked_key && ev.shared.told.is_none(), "P2-10: unknown ws delete must reset shared & close streams to force resync without leaking session key to home")
+  db.close()
+}
+
+test "drain_shared_for_handover drains completed SharedOfJob so hand_over writes updated events.json" {
+  let dir = scratch("events-drain-handover")
+  let st = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','chat','c1','claude','cc','/w/1','t1',1,1,NULL)", []).is_ok(), "seed s1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at,title) VALUES(1,'chat','CHAT','1','s1',1,'BeforeDrain')", []).is_ok(), "seed t1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','chat',1)", []).is_ok(), "seed ts1")
+  let ev = open_member_events(dir, db, None)
+  let (pool, box) = test_events_pool_box()
+  ev.attach_pool(pool, box)
+  let out_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(16)
+  let out = match out_r { Ok(m) => m; Err(e) => panic(e) }
+  let ch : Channel[Int64] = Channel::new(4)
+  ev.open_local_async("", None, out, ch)
+  let j0 = pop_shared_job(pool)
+  j0.execute(events_now())
+  match box.try_recv() {
+    Ok(Some(Request::SharedOfRead(done))) => ev.shared_read_done(done, fn(_) { None }, fn(_) { () })
+    _ => panic("expected baseline SharedOfRead")
+  }
+  debug_assert(ch.recv().unwrap_or(0L) > 0L, "local stream opened")
+  // Commit a title change right before handover and simulate off-actor SharedOfJob completion arriving in box.
+  debug_assert(db.run("UPDATE threads SET title='AfterDrain' WHERE id=1", []).is_ok(), "update title")
+  ev.changed([base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", base_codec::json_int(1))])])
+  ev.flush_shared()
+  debug_assert(ev.shared.reading, "async shared refresh is in flight")
+  let j1 = pop_shared_job(pool)
+  j1.execute(events_now())
+  ev.drain_shared_for_handover(5000L)
+  debug_assert(!ev.shared.reading && !ev.shared_has_work(), "drain settled in-flight shared refresh")
+  let _ = station_sys::mkdir_p(dir + "/run")
+  ev.hand_over()
+  let handed_raw = match station_sys::read_file_strict(dir + "/run/events.json") { Ok(b) => b.to_string(); Err(_) => panic("events.json missing after drain") }
+  debug_assert(handed_raw.contains("AfterDrain"), "hand_over wrote updated shared title after drain")
+  host_native::release_shell()
+  db.close()
+}
+
+test "resumed filtered tail emits bare head cursor on first_told_ready and open_local" {
+  let dir = scratch("events-filtered-tail")
+  let db = events_db(dir)
+
+  let ev = open_member_events(dir, db, None)
+  ev.shared.told = Some(Map::new())
+  let home = viewer_of("w1", true, "member")
+  let since = ev.log.at()
+  // Visible event for home workspace followed by a filtered event only for another workspace.
+  ev.tell("chat-changed", to([("thread", base_codec::json_int(7))]), sees("thread", base_codec::json_int(7)), None)
+  ev.tell("chat-changed", to([("thread", base_codec::json_int(8))]), sees("workspace", base_codec::json_str("other-ws")), None)
+  let head = ev.log.at()
+  let (body, resumed) = ev.first_told_ready(home, "en", Some(since), true, fn(_) { None })
+  debug_assert(resumed, "first_told_ready resumed")
+  debug_assert(body.contains("event: replay-end\ndata: {}\n\n"), "first_told_ready must emit replay-end after filtered tail: " + body)
+  let mb_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let mb = match mb_r { Ok(x) => x; Err(e) => panic(e) }
+  let tok = ev.open_local("since=" + since, None, mb)
+  match mb.try_recv() {
+    Ok(Some(chunk)) => {
+      debug_assert(chunk.contains("stillfail-resumed: 1") && chunk.contains("stillfail-head: " + head) && chunk.contains("stillfail-replay-end: 1"), "open_local resumed headers: " + chunk)
+      debug_assert(chunk.contains("event: replay-end\ndata: {}\n\n"), "open_local must emit replay-end after filtered tail: " + chunk)
+    }
+    _ => panic("expected open_local initial chunk")
+  }
+  ev.gone_local(tok)
+  db.close()
+}
+
+test "parity(served-programs): MemberEvents automatically coalesces 4 interleaved live event streams into MoreMany/More preserving per-stream order" {
+  let dir = scratch("events-auto-coalesce")
+  let db = events_db(dir)
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('sess-a','chat','sa','claude','cc','/w/a','ta',1,1,NULL),('sess-b','chat','sb','claude','cc','/w/b','tb',1,1,NULL),('sess-c','chat','sc','claude','cc','/w/c','tc',1,1,NULL)", []).is_ok(), "seed sess-a/b/c")
+  let ev = open_member_events(dir, db, None)
+  let viewer = viewer_of("w1", true, "member")
+  let inbox = host_mesh::PlaneInbox::new()
+  let add_client = fn(token : Int64, live : Array[String]) -> host_mesh::MemberAsk {
+    let ask = host_mesh::MemberAsk::new(viewer, "GET", "/events", "{}", "", token, inbox)
+    ev.clients.set(token, EventClient::{
+      ask,
+      lang: "en",
+      noping: true,
+      running: false,
+      spare: false,
+      live,
+      live_subs: [],
+      host: false,
+      logs: [],
+      logins: Map::new(),
+      overview_patch: false,
+      profile_patch: false,
+      compat: runtime_compat_from_headers("{}"),
+    })
+    ask
+  }
+  let ask10 = add_client(10L, ["sess-a", "sess-c"])
+  let _ = add_client(11L, ["sess-b"])
+  let _ = add_client(12L, ["sess-a"])
+  let _ = add_client(13L, ["sess-b"])
+
+  // Interleaved live events across 4 distinct streams + single-stream C and close on stream 10.
+  ev.tell_live("sess-a", "{\"type\":\"step\",\"text\":\"A\"}")
+  ev.tell_live("sess-b", "{\"type\":\"step\",\"text\":\"B\"}")
+  ev.tell_live("sess-c", "{\"type\":\"step\",\"text\":\"C\"}")
+  let _ = ask10.more("", true)
+  ev.gone(10L)
+
+  let msgs : Array[host_mesh::PlaneMessage] = []
+  while true {
+    match inbox.input.try_recv() {
+      Ok(Some(m)) => msgs.push(m)
+      _ => break
+    }
+  }
+  debug_assert(msgs.length() == 4, "expected 4 coalesced PlaneMessages, got " + msgs.length().to_string())
+  match msgs[0] {
+    host_mesh::PlaneMessage::MoreMany(toks, text) => {
+      debug_assert(toks == "10,12" || toks == "12,10", "event A automatically coalesced to streams 10 and 12: " + toks)
+      debug_assert(text.contains("\"text\":\"A\""), "event A payload preserved")
+    }
+    _ => debug_assert(false, "msg[0] must be MoreMany for event A")
+  }
+  match msgs[1] {
+    host_mesh::PlaneMessage::MoreMany(toks, text) => {
+      debug_assert(toks == "11,13" || toks == "13,11", "event B automatically coalesced to streams 11 and 13: " + toks)
+      debug_assert(text.contains("\"text\":\"B\""), "event B payload preserved")
+    }
+    _ => debug_assert(false, "msg[1] must be MoreMany for event B")
+  }
+  match msgs[2] {
+    host_mesh::PlaneMessage::More(tok, text, done) => {
+      debug_assert(tok == 10L && !done && text.contains("\"text\":\"C\""), "event C unicast to stream 10")
+    }
+    _ => debug_assert(false, "msg[2] must be unicast More for event C on stream 10")
+  }
+  match msgs[3] {
+    host_mesh::PlaneMessage::More(tok, _, done) => {
+      debug_assert(tok == 10L && done, "stream 10 finished after C")
+    }
+    _ => debug_assert(false, "msg[3] must be done More on stream 10")
+  }
   db.close()
 }

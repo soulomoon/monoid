@@ -1,11 +1,13 @@
 // The station's log as it leaves the machine (ops/log-export.ts): scrubbed, on unless turned off, held until it can go.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { LogExport, record, scrubText } from "../src/ops/log-export.ts";
-import type { Line } from "../src/ops/log.ts";
+import { type Line, type LogWriteStream, writeStderr } from "../src/ops/log.ts";
 import { ConfigFile } from "../src/ops/config.ts";
 import { diagnosticsView, routes } from "../src/api/routes/diagnostics.ts";
 import type { Request } from "../src/api/request.ts";
@@ -160,4 +162,61 @@ test("a line of a trace carries its id as the record's own traceId, beside log.t
   assert.equal(r.traceId, id);
   assert.equal(attrs(r)["log.trace"], id);
   for (const not of ["0".repeat(32), id.toUpperCase(), id.slice(1), 12]) assert.equal((record(line("x", { trace: not }), HOME) as { traceId?: string }).traceId, undefined, String(not));
+});
+
+test("writeStderr swallows async EIO and sync EPIPE without uncaughtException and stops pounding closed streams", async () => {
+  // Async EIO on a real Node Writable (disconnected TTY/PTY during shutdown): must not emit uncaughtException.
+  let asyncWrites = 0;
+  const eioStream = new Writable({
+    write(_chunk, _enc, cb) {
+      asyncWrites++;
+      setImmediate(() => cb(Object.assign(new Error("write EIO"), { code: "EIO" })));
+    },
+  });
+  writeStderr("first\n", eioStream);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  writeStderr("second\n", eioStream);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(asyncWrites, 1, "stops calling write once EIO marks the stream broken");
+
+  // Sync EPIPE throw: must not propagate and must mark stream broken.
+  let syncWrites = 0;
+  const epipeStream: LogWriteStream = {
+    write() {
+      syncWrites++;
+      throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    },
+    on() {
+      return this;
+    },
+  };
+  writeStderr("first\n", epipeStream);
+  writeStderr("second\n", epipeStream);
+  assert.equal(syncWrites, 1);
+
+  // Transient non-closed error (e.g. ENOSPC): must not crash, and must keep trying on later writes.
+  let transientWrites = 0;
+  const emitter = new EventEmitter();
+  const enospcStream: LogWriteStream = Object.assign(emitter, {
+    write(_chunk: string, cb?: (err?: Error | null) => void) {
+      transientWrites++;
+      if (transientWrites === 1) {
+        const err = Object.assign(new Error("write ENOSPC"), { code: "ENOSPC" });
+        setImmediate(() => {
+          emitter.emit("error", err);
+          cb?.(err);
+        });
+      } else {
+        setImmediate(() => cb?.(null));
+      }
+      return true;
+    },
+  });
+  writeStderr("first\n", enospcStream);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  writeStderr("second\n", enospcStream);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(transientWrites, 2, "transient ENOSPC does not permanently silence stderr");
 });

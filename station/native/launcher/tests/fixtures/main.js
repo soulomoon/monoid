@@ -113,6 +113,7 @@ if (conf.ready !== "no") {
         log("take failed");
         say({ failed: "the agents' side did not start: a test's" });
       } else if (conf.take !== "no") say({ serving: "mcp", port: servers[0].address().port });
+      if (conf.sleep === "yes" && args.includes("--launcher-sleep")) say({ sleep: true });
       const restarted = path.join(data, "front-restarted");
       if (conf.restart_front === "once" && !fs.existsSync(restarted)) {
         fs.writeFileSync(restarted, "");

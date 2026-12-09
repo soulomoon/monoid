@@ -181,6 +181,25 @@ int upkeep_program_on(const char *path, const char *name) {
     return path && name && cmd_find_on(path, name, found, sizeof found);
 }
 
+/* The directory this program's executable is in, UTF-8, through the wide API (NULL: not told): where a release keeps
+   stillfail-runner.exe beside it (process_watch_win.pion). */
+char *upkeep_exe_dir(int *length) {
+    wchar_t *path = (wchar_t *)malloc(32768 * sizeof(wchar_t));
+    if (!path) return NULL;
+    DWORD n = GetModuleFileNameW(NULL, path, 32768);
+    wchar_t *slash = n > 0 && n < 32768 ? wcsrchr(path, L'\\') : NULL;
+    char *out = NULL;
+    if (slash) {
+        *slash = 0;
+        int need = WideCharToMultiByte(CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL);
+        out = need > 0 ? (char *)malloc((size_t)need) : NULL;
+        if (out && WideCharToMultiByte(CP_UTF8, 0, path, -1, out, need, NULL, NULL) <= 0) { free(out); out = NULL; }
+        if (out && length) *length = (int)strlen(out);
+    }
+    free(path);
+    return out;
+}
+
 /* POSIX env(1)'s front as the callers write it, Windows having no env program:
    `env [-i] [-u NAME]... [NAME=VALUE]... program args... [2>&1]`, the last word a shell's merging of errors. The
    program is found on the PATH it is given (else this process's) as an .exe, else an npm shim (.cmd, .bat), which
@@ -343,6 +362,7 @@ static DWORD WINAPI win_pipe_reader_thread(LPVOID arg) {
 
 char *upkeep_command(const char *packed, int len, int argc, int cancel,
                      int timeout, int *size) {
+    if (size) *size = 0;
     if (argc < 1 || len < argc || cancel < 0 || !packed || !size) return NULL;
     char **argv = (char **)calloc((size_t)argc + 1, sizeof(*argv));
     char *out = NULL;
@@ -440,6 +460,7 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (attr_ok ? EXTENDED_STARTUPINFO_PRESENT : 0);
     if (launch.env) flags |= CREATE_UNICODE_ENVIRONMENT;
     BOOL created = CreateProcessW(launch.app, launch.line, NULL, NULL, TRUE, flags, launch.env, NULL, &si.StartupInfo, &pi);
+    DWORD spawn_err = created ? 0 : GetLastError();
 
     if (attr_ok) DeleteProcThreadAttributeList(attr_list);
     free(attr_list);
@@ -449,6 +470,7 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     CloseHandle(out_write);
 
     if (!created) {
+        if (spawn_err == ERROR_FILE_NOT_FOUND || spawn_err == ERROR_PATH_NOT_FOUND) *size = -2;
         CloseHandle(out_read);
         CloseHandle(job);
         goto done;
@@ -552,6 +574,11 @@ done:
     return out;
 }
 
+int upkeep_child_exited_nowait(int pid) {
+    (void)pid;
+    return -1;
+}
+
 #else
 #define _GNU_SOURCE
 #include <errno.h>
@@ -615,7 +642,8 @@ static int open_exit_watch(pid_t pid) {
 // argv entries are NUL-terminated inside a length-delimited buffer.
 char *upkeep_command(const char *packed, int len, int argc, int cancel,
                      int timeout, int *size) {
-    if (argc < 1 || len < argc || cancel < 0) return NULL;
+    if (size) *size = 0;
+    if (argc < 1 || len < argc || cancel < 0 || !size) return NULL;
     char **argv = calloc((size_t)argc + 1, sizeof(*argv));
     char *out = NULL;
     if (!argv) return NULL;
@@ -651,11 +679,16 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     if (posix_spawn_file_actions_adddup2(&fa, pipes[1], 1) ||
         posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0) ||
         posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) ||
-        posix_spawnattr_setflags(&attr, spawn_flags) ||
+        posix_spawnattr_setflags(&attr, spawn_flags)
 #ifndef POSIX_SPAWN_SETSID
-        posix_spawnattr_setpgroup(&attr, 0) ||
+        || posix_spawnattr_setpgroup(&attr, 0)
 #endif
-        posix_spawnp(&pid, argv[0], &fa, &attr, argv, environ)) goto attr_done;
+    ) goto attr_done;
+    int spawn_rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, environ);
+    if (spawn_rc != 0) {
+        if (spawn_rc == ENOENT) *size = -2;
+        goto attr_done;
+    }
     close(pipes[1]); pipes[1] = -1;
     int exitfd = open_exit_watch(pid);
     if (exitfd == -1) goto reap;
@@ -714,7 +747,8 @@ done:
     return out;
 }
 
-/* (Windows' alone: machine_logins.pion reads the C runtime's environment and the file system here) */
+/* (Windows' alone: machine_logins.pion reads the C runtime's environment and the file system here, process_watch_win.pion
+   the directory of the executable) */
 char *upkeep_env(const char *name, int *length) {
     (void)name;
     (void)length;
@@ -725,5 +759,31 @@ int upkeep_program_on(const char *path, const char *name) {
     (void)path;
     (void)name;
     return 0;
+}
+
+char *upkeep_exe_dir(int *length) {
+    (void)length;
+    return NULL;
+}
+
+/* Non-blocking, non-reaping check via waitid(WNOWAIT): returns 1 if pid exited/terminated
+   (keeping its kernel entry & pgid locked until the caller finishes signaling -pgid and reaps it),
+   0 if still running (never treating macOS CLD_STOPPED / CLD_CONTINUED as exit), or -1 on error. */
+int upkeep_child_exited_nowait(int pid) {
+    if (pid <= 0) return -1;
+    siginfo_t si;
+    for (;;) {
+        memset(&si, 0, sizeof(si));
+        int rc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+        if (rc == 0) {
+            if (si.si_pid == (pid_t)pid &&
+                (si.si_code == CLD_EXITED || si.si_code == CLD_KILLED || si.si_code == CLD_DUMPED)) {
+                return 1;
+            }
+            return 0;
+        }
+        if (errno == EINTR) continue;
+        return -1;
+    }
 }
 #endif

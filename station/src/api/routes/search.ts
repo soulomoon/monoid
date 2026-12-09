@@ -2,7 +2,7 @@
 // (their workspace's, and what only a member who may write reaches). `{groups: [{kind, hits, more}], building}`
 // (`building` always false). People find chats, messages, services and tasks, files: the execution history, skills and
 // memory, the profiles are the agents' to search (search/tool.ts).
-import { type Request, error, json, param } from "../request.ts";
+import { type Request, codedError, error, genericError, json, param } from "../request.ts";
 import type { Route } from "../admin.ts";
 import type { ConfigFile } from "../../ops/config.ts";
 import type { Events } from "../events.ts";
@@ -26,12 +26,12 @@ export const routes = ({ search, config, events }: { search: Search; config: Con
     method: "PUT",
     pattern: /^\/search\/settings$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins set what the station's search finds");
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins set what the station's search finds", "station.refused.search.managersOnly");
       let personal: unknown;
       try {
         personal = JSON.parse(r.body.toString("utf8") || "{}")?.personal;
       } catch {
-        return error(400, "invalid JSON");
+        return genericError(400, "invalid JSON");
       }
       if (typeof personal !== "boolean") return error(400, "personal is true or false");
       await config.updateSoon((raw) => {
@@ -46,7 +46,7 @@ export const routes = ({ search, config, events }: { search: Search; config: Con
     pattern: /^\/search$/,
     handle: async (r: Request) => {
       const q = param(r, "q") ?? "";
-      if (q.length > 200) return error(400, "a search is at most 200 characters");
+      if (q.length > 200) return codedError(400, "a search is at most 200 characters", "station.refused.search.tooLong", { limit: 200 });
       const asked = (param(r, "kinds") ?? "").split(",").filter((k) => k !== "");
       const kinds = asked.length > 0 ? asked.filter((k) => PEOPLE.includes(k)) : PEOPLE;
       if (kinds.length === 0) return json(200, JSON.stringify({ groups: [], building: false }));

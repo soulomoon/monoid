@@ -1,0 +1,236 @@
+// Non-blocking slow-command fallback cache for host and GPU sampling
+// (`station/src/api/host.ts` `Host.sample` / `Host.info` and `station/src/jobs/gpu.ts` `Gpus`).
+//
+// Once a reading has been obtained, slow OS commands (> INFO_WAIT_MS / GPU_SAMPLE_MS)
+// never stall callers: the cached reading stands in while the single-flight background
+// probe completes and updates the cache for subsequent callers.
+
+import "base_codec"
+
+pub let INFO_WAIT_MS : Int64 = 400L
+pub let STALE_MS : Int64 = 60000L
+pub let GPU_SAMPLE_MS : Int64 = 400L
+pub let SAMPLE_FRESH_MS : Int64 = 10000L
+pub let LOAD_WAIT_MS : Int64 = 1000L
+
+struct GpuCacheState {
+  mut cached : String
+  mut cached_at : Int64
+  mut has_cached : Bool
+  mut inflight : Bool
+  mut waiters : Array[Channel[String]]
+}
+
+pub enum GpuReadStep {
+  Fresh(String)
+  StaleWhileRevalidate(String, Bool)
+  Wait(Channel[String], Bool)
+}
+
+pub struct GpuSampleCache {
+  state : Mutex[GpuCacheState]
+}
+
+pub fn GpuSampleCache::new() -> GpuSampleCache {
+  GpuSampleCache::{
+    state: Mutex::new(GpuCacheState::{
+      cached: "null",
+      cached_at: 0L,
+      has_cached: false,
+      inflight: false,
+      waiters: [],
+    }),
+  }
+}
+
+pub fn GpuSampleCache::cached_json(self : GpuSampleCache) -> String {
+  let st = self.state.lock()
+  let out = if st.has_cached { st.cached } else { "null" }
+  self.state.unlock()
+  out
+}
+
+pub fn GpuSampleCache::cached(self : GpuSampleCache) -> base_codec::Json {
+  match base_codec::json_parse(self.cached_json()) {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+}
+
+fn GpuSampleCache::seed_cached(self : GpuSampleCache, value : base_codec::Json, at : Int64) -> Unit {
+  let raw = base_codec::json_stringify(value)
+  let st = self.state.lock()
+  st.cached = raw
+  st.cached_at = at
+  st.has_cached = true
+  self.state.unlock()
+}
+
+pub fn GpuSampleCache::begin_read(self : GpuSampleCache, now_ms : Int64) -> GpuReadStep {
+  let st = self.state.lock()
+  if st.has_cached && (now_ms - st.cached_at) < SAMPLE_FRESH_MS {
+    let out = st.cached
+    self.state.unlock()
+    return GpuReadStep::Fresh(out)
+  }
+  let start_probe = !st.inflight
+  if start_probe {
+    st.inflight = true
+  }
+  if st.has_cached && st.cached != "null" {
+    let out = st.cached
+    self.state.unlock()
+    return GpuReadStep::StaleWhileRevalidate(out, start_probe)
+  }
+  let ch : Channel[String] = Channel::new(1)
+  st.waiters.push(ch)
+  self.state.unlock()
+  GpuReadStep::Wait(ch, start_probe)
+}
+
+pub fn GpuSampleCache::finish_read(self : GpuSampleCache, done_at : Int64, value_json : String) -> Unit {
+  let st = self.state.lock()
+  st.cached = value_json
+  st.cached_at = done_at
+  st.has_cached = true
+  st.inflight = false
+  let ws = st.waiters
+  st.waiters = []
+  self.state.unlock()
+  for wch in ws {
+    let _ = wch.send(value_json)
+  }
+}
+
+pub fn GpuSampleCache::await_step(
+  self : GpuSampleCache,
+  step : GpuReadStep,
+  wait_ms : Int64 = GPU_SAMPLE_MS,
+) -> base_codec::Json {
+  let raw = match step {
+    Fresh(s) => s
+    StaleWhileRevalidate(s, _) => s
+    Wait(ch, _) => match ch.recv_timeout(wait_ms) {
+      Ok(Some(v)) => v
+      _ => self.cached_json()
+    }
+  }
+  match base_codec::json_parse(raw) {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+}
+
+struct HostInfoCacheState {
+  mut cached : Option[String]
+  mut cached_at : Int64
+  mut inflight : Bool
+  mut waiters : Array[Channel[String]]
+}
+
+pub enum InfoReadStep {
+  Fresh(String)
+  WaitCold(Channel[String], Bool)
+  WaitWithStale(Channel[String], String, Bool)
+}
+
+pub struct HostSampleCache {
+  state : Mutex[HostInfoCacheState]
+  pub gpus : GpuSampleCache
+}
+
+pub fn HostSampleCache::new(gpus : GpuSampleCache) -> HostSampleCache {
+  HostSampleCache::{
+    state: Mutex::new(HostInfoCacheState::{
+      cached: None,
+      cached_at: 0L,
+      inflight: false,
+      waiters: [],
+    }),
+    gpus: gpus,
+  }
+}
+
+pub fn HostSampleCache::begin_info(self : HostSampleCache, now_ms : Int64) -> InfoReadStep {
+  let st = self.state.lock()
+  match st.cached {
+    Some(c) if (now_ms - st.cached_at) < SAMPLE_FRESH_MS => {
+      self.state.unlock()
+      return InfoReadStep::Fresh(c)
+    }
+    _ => ()
+  }
+  let stale = match st.cached {
+    Some(c) if (now_ms - st.cached_at) < STALE_MS => Some(c)
+    _ => None
+  }
+  let ch : Channel[String] = Channel::new(1)
+  st.waiters.push(ch)
+  let start_read = !st.inflight
+  if start_read {
+    st.inflight = true
+  }
+  self.state.unlock()
+  match stale {
+    None => InfoReadStep::WaitCold(ch, start_read)
+    Some(old) => InfoReadStep::WaitWithStale(ch, old, start_read)
+  }
+}
+
+pub fn HostSampleCache::finish_info(self : HostSampleCache, done_at : Int64, info_json : String) -> Unit {
+  let st = self.state.lock()
+  st.cached = Some(info_json)
+  st.cached_at = done_at
+  st.inflight = false
+  let ws = st.waiters
+  st.waiters = []
+  self.state.unlock()
+  for wch in ws {
+    let _ = wch.send(info_json)
+  }
+}
+
+pub fn HostSampleCache::await_info(
+  self : HostSampleCache,
+  step : InfoReadStep,
+  wait_ms : Int64 = INFO_WAIT_MS,
+) -> base_codec::Json {
+  let raw = match step {
+    Fresh(s) => s
+    WaitCold(ch, _) => match ch.recv() { Some(v) => v; None => "{}" }
+    WaitWithStale(ch, old, _) => match ch.recv_timeout(wait_ms) {
+      Ok(Some(v)) => v
+      _ => old
+    }
+  }
+  match base_codec::json_parse(raw) {
+    Ok(j) => j
+    Err(_) => base_codec::json_obj([])
+  }
+}
+
+/// Attaches `gpus` and optional `egress` onto a sampled host info JSON object.
+pub fn host_sample_attach(
+  info : base_codec::Json,
+  gpus : base_codec::Json,
+  egress : Option[Egress],
+) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = []
+  match info {
+    Obj(kvs) => {
+      for kv in kvs {
+        let (k, v) = kv
+        if k != "gpus" && k != "egress" {
+          fields.push((k, v))
+        }
+      }
+    }
+    _ => ()
+  }
+  fields.push(("gpus", gpus))
+  match egress {
+    Some(eg) => fields.push(("egress", eg.json()))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}

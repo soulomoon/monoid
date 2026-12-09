@@ -188,7 +188,7 @@ fn Control::answer_k(self : Control, k : (effect::Exit[base_codec::Json]) -> Uni
               match json_get_str(answer, "code") {
                 Some(code) =>
                 if code == "client_upgrade_required" {
-                  k(effect::Exit::Failed(MeshError::new(code, reason, "").to_effect_error()))
+                  k(effect::Exit::Failed(MeshError::new(code, reason, "", refused=true).to_effect_error()))
                   return
                 }
                 None => ()
@@ -211,6 +211,7 @@ fn Control::answer_k(self : Control, k : (effect::Exit[base_codec::Json]) -> Uni
                     "credential_refused",
                     say("credential_refused_why", [("reason", reason)]),
                     "",
+                    refused=true,
                   ).to_effect_error(),
                 ),
               )
@@ -331,6 +332,8 @@ pub struct Link {
   mut answer : Option[base_codec::Json]
   answered : effect::Deferred[Unit]
   gone : effect::Deferred[Closed]
+  mut close_sent : Bool
+  mut released_idle : Bool
   mut came : Int
   mut missed : Int
   mut pinging : Bool
@@ -358,6 +361,9 @@ pub struct Link {
   opened_at : Int64
   // the endpoint it was dialled from (the main one, or a pinned way's own: `Link.endpoint`)
   pub endpoint : base_codec::Json
+  // Its mesh owns the stream leases. Closing the mesh clears this shared cell.
+  mut streams : Int
+  owner : Array[Option[Mesh]]
 }
 
 pub fn Link::admitted_k(self : Link, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
@@ -417,6 +423,9 @@ pub struct Reply {
   /// Whether the frames the other end sends as datagrams under the token it was opened with are taken among its body
   /// (`duplex_k`'s `media`).
   pub datagrams : Bool
+  // its stream counted on its link until both halves end (or cancelled/broken); unary requests start with write_done = [true]
+  write_done : Array[Bool]
+  end_stream : () -> Unit
 }
 
 pub fn Reply::header(self : Reply, name : String) -> Option[String] {
@@ -430,8 +439,11 @@ pub fn Reply::header(self : Reply, name : String) -> Option[String] {
 }
 
 fn Reply::let_go(self : Reply, broke : Bool) -> Unit {
+  self.write_done[0] = true
   self.done = true
   self.gone = true
+  let end = self.end_stream
+  end()
   self.carry = None
   let _ = self.went.succeed(broke)
   self.stream.reset()
@@ -457,7 +469,12 @@ fn Reply::taken_k(self : Reply, k : (effect::Exit[Option[Bytes]]) -> Unit) -> Un
   }
   self.stream.read_k(fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
     match ex {
-      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      // (its reader gone: let go of as a cancel is, its stream reset and given back, as `mesh.ts` `#body`'s read ends
+      // its lifetime on any failure, an interruption too)
+      effect::Exit::Interrupted => {
+        self.let_go(false)
+        k(effect::Exit::Interrupted)
+      }
       effect::Exit::Failed(e) => {
         self.let_go(true)
         k(effect::Exit::Failed(cut(e)))
@@ -465,7 +482,13 @@ fn Reply::taken_k(self : Reply, k : (effect::Exit[Option[Bytes]]) -> Unit) -> Un
       effect::Exit::Succeeded(chunk) => {
         match chunk {
           Some(b) => self.link.came += b.length()
-          None => self.done = true
+          None => {
+            self.done = true
+            if self.write_done[0] {
+              let end = self.end_stream
+              end()
+            }
+          }
         }
         k(effect::Exit::Succeeded(chunk))
       }
@@ -603,6 +626,7 @@ pub fn Reply::tap_as_k(self : Reply, call : Int64, cursor : Bool, k : (effect::E
 pub struct Out {
   stream : Stream
   let_go_fn : () -> Unit
+  finish_write_fn : () -> Unit
   is_gone_fn : () -> Bool
   went : effect::Deferred[Bool]
   is_read_fn : () -> Bool
@@ -645,8 +669,17 @@ pub fn Out::finish_k(self : Out, k : (effect::Exit[Unit]) -> Unit) -> Unit {
   self.finished = true
   self.stream.finish_k(fn(ex : effect::Exit[Unit]) -> Unit {
     match ex {
-      effect::Exit::Succeeded(_) => k(effect::Exit::Succeeded(()))
-      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      effect::Exit::Succeeded(_) => {
+        let fw = self.finish_write_fn
+        fw()
+        k(effect::Exit::Succeeded(()))
+      }
+      effect::Exit::Interrupted => {
+        self.finished = false
+        let lg = self.let_go_fn
+        lg()
+        k(effect::Exit::Interrupted)
+      }
       effect::Exit::Failed(e) => {
         self.finished = false
         k(effect::Exit::Failed(cut(e)))
@@ -736,6 +769,7 @@ fn inbound_of(stream : Stream, carry : Option[Bytes]) -> Inbound {
       let _ = went.succeed(true)
       stream.reset()
     },
+    finish_write_fn: fn() -> Unit { () },
     is_gone_fn: fn() -> Bool { st.gone },
     went: went,
     is_read_fn: fn() -> Bool { st.done },
@@ -980,6 +1014,7 @@ fn Link::sent_k(
   finish : Bool,
   wrote : Option[(Int) -> Unit],
   media : Int64,
+  may_send : () -> Bool,
   k : (effect::Exit[Reply]) -> Unit,
 ) -> Unit {
   match self.ended_as_told() {
@@ -989,16 +1024,24 @@ fn Link::sent_k(
     }
     None => ()
   }
+  let ended = self.stream_began()
   open_on_k(self.sh, self.conn, self.fibers, self.gone, fn(sex : effect::Exit[Stream]) -> Unit {
     match sex {
-      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+      effect::Exit::Interrupted => {
+        ended()
+        k(effect::Exit::Interrupted)
+      }
+      effect::Exit::Failed(e) => {
+        ended()
+        k(effect::Exit::Failed(e))
+      }
       effect::Exit::Succeeded(stream) => {
         let taking : Array[Bool] = [false]
         let on_fail = fn(ex : effect::Exit[Reply]) -> Unit {
           match ex {
             effect::Exit::Succeeded(r) => k(effect::Exit::Succeeded(r))
             other => {
+              ended()
               stream.reset()
               k(other)
             }
@@ -1040,6 +1083,8 @@ fn Link::sent_k(
                                 went: effect::Deferred::new(),
                                 on_piece: None,
                                 datagrams: taking[0],
+                                write_done: [finish],
+                                end_stream: ended,
                               },
                             ),
                           )
@@ -1064,6 +1109,10 @@ fn Link::sent_k(
           }
         }
         let write_head = fn() -> Unit {
+          if !may_send() {
+            on_fail(effect::Exit::Interrupted)
+            return
+          }
           stream.write_k(head(taking[0]).to_bytes(), fn(hex : effect::Exit[Unit]) -> Unit {
             match hex {
               effect::Exit::Interrupted => on_fail(effect::Exit::Interrupted)
@@ -1109,6 +1158,28 @@ fn Link::sent_k(
   })
 }
 
+/// A request or duplex stream opened on it, counted until what it gives back is called (once): its mesh told as the
+/// count moves (`lease.pion`). The control stream's pings and renewals are never counted.
+fn Link::stream_began(self : Link) -> () -> Unit {
+  self.streams += 1
+  self.tell_streams()
+  let ended = [false]
+  fn() -> Unit {
+    if !ended[0] {
+      ended[0] = true
+      self.streams -= 1
+      self.tell_streams()
+    }
+  }
+}
+
+fn Link::tell_streams(self : Link) -> Unit {
+  match self.owner[0] {
+    Some(m) => m.streams_moved(self)
+    None => ()
+  }
+}
+
 fn Link::begin_k(
   self : Link,
   head : (Bool) -> String,
@@ -1117,8 +1188,30 @@ fn Link::begin_k(
   wrote : Option[(Int) -> Unit],
   k : (effect::Exit[Reply]) -> Unit,
   media : Int64 = 0L,
+  may_send : () -> Bool = fn() -> Bool { true },
 ) -> Unit {
-  self.sent_k(head, body, finish, wrote, media, fn(ex : effect::Exit[Reply]) -> Unit {
+  if self.released_idle {
+    guard self.owner[0] is Some(mesh) else {
+      k(effect::Exit::Failed(failed("closed")))
+      return
+    }
+    if !may_send() {
+      k(effect::Exit::Interrupted)
+      return
+    }
+    // Hold the place until the new link takes over the stream lease.
+    mesh.with_hold_k(self.peer, "reopen idle link", fn(done : (effect::Exit[Reply]) -> Unit) -> Unit {
+      mesh.link_k(self.peer, self.credentials, fn(ex : effect::Exit[Link]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(next) => next.begin_k(head, body, finish, wrote, done, media=media, may_send=may_send)
+          effect::Exit::Failed(err) => done(effect::Exit::Failed(err))
+          effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+        }
+      }, link_scope=self.link_scope)
+    }, k, link_scope=self.link_scope)
+    return
+  }
+  self.sent_k(head, body, finish, wrote, media, may_send, fn(ex : effect::Exit[Reply]) -> Unit {
     match ex {
       effect::Exit::Failed(e) =>
       match self.refused {
@@ -1128,82 +1221,6 @@ fn Link::begin_k(
       other => k(other)
     }
   })
-}
-
-pub fn Link::request_k(
-  self : Link,
-  method_name : String,
-  path : String,
-  k : (effect::Exit[Reply]) -> Unit,
-  headers : Array[(String, String)] = [],
-  body : Bytes = Bytes::new(0),
-  more : Array[(String, base_codec::Json)] = [],
-  wrote : Option[(Int) -> Unit] = None,
-) -> Unit {
-  match head_of(method_name, path, headers, more) {
-    Some((_, Some(err))) => k(effect::Exit::Failed(err))
-    Some((head, None)) => self.begin_k(fn(_t : Bool) -> String { head }, body, true, wrote, k)
-    None => k(effect::Exit::Failed(failed("cut")))
-  }
-}
-
-pub fn Link::duplex_k(
-  self : Link,
-  method_name : String,
-  path : String,
-  k : (effect::Exit[(Reply, Out)]) -> Unit,
-  headers : Array[(String, String)] = [],
-  more : Array[(String, base_codec::Json)] = [],
-  media : Int64 = 0L,
-  more_of : Option[(Bool) -> Array[(String, base_codec::Json)]] = None,
-) -> Unit {
-  // (`more_of`: the head line's own fields made knowing whether the datagrams under `media` are taken, `Reply.datagrams`)
-  let fields = fn(taking : Bool) -> Array[(String, base_codec::Json)] {
-    match more_of {
-      Some(f) => f(taking)
-      None => more
-    }
-  }
-  match head_of(method_name, path, headers, fields(false)) {
-    Some((_, Some(err))) => k(effect::Exit::Failed(err))
-    Some((first, None)) => {
-      let head = fn(taking : Bool) -> String {
-        match more_of {
-          None => first
-          Some(_) =>
-          match head_of(method_name, path, headers, fields(taking)) {
-            Some((h, None)) => h
-            _ => first
-          }
-        }
-      }
-      self.begin_k(
-        head,
-        Bytes::new(0),
-        false,
-        None,
-        fn(ex : effect::Exit[Reply]) -> Unit {
-          match ex {
-            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-            effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-            effect::Exit::Succeeded(reply) => {
-              let out = Out::{
-                stream: reply.stream,
-                let_go_fn: fn() -> Unit { reply.let_go(true) },
-                is_gone_fn: fn() -> Bool { reply.gone },
-                went: reply.went,
-                is_read_fn: fn() -> Bool { reply.done },
-                finished: false,
-              }
-              k(effect::Exit::Succeeded((reply, out)))
-            }
-          }
-        },
-        media=media,
-      )
-    }
-    None => k(effect::Exit::Failed(failed("cut")))
-  }
 }
 
 /// A token a stream may take the frames the other end sends as datagrams under (`duplex_k`'s `media`), drawn at
@@ -1260,6 +1277,10 @@ pub fn Link::closed_k(self : Link, k : (effect::Exit[Closed]) -> Unit) -> Unit {
 }
 
 pub fn Link::close(self : Link, reason : String = "closed") -> Unit {
+  if self.close_sent || self.gone.is_done() {
+    return
+  }
+  self.close_sent = true
   self.sh.tell(
     "conn.close",
     base_codec::json_obj([("id", self.conn), ("code", base_codec::json_int(0)), ("reason", base_codec::json_str(reason))]),
@@ -1271,10 +1292,22 @@ pub fn Link::usable(self : Link) -> Bool {
 }
 
 pub fn Link::paths(self : Link) -> Array[base_codec::Json] {
-  match self.sh.ask("conn.paths", base_codec::json_obj([("id", self.conn)])) {
-    shell::AskResult::Ok(base_codec::Json::Arr(paths)) => paths
-    _ => []
+  guard self.sh.ask("conn.paths", base_codec::json_obj([("id", self.conn)])) is
+  shell::AskResult::Ok(base_codec::Json::Arr(paths)) else { return [] }
+  guard self.endpoint is base_codec::Json::Num(_, _) else { return paths }
+  let relays : Array[Option[String]] = []
+  for path in paths { relays.push(json_get_str(path, "relay")) }
+  let access = self.sh.relay_access(int_of(Some(self.endpoint)), relays)
+  if access == relays { return paths }
+  let mapped = paths.copy()
+  for i in 0..<paths.length() {
+    if access[i] != relays[i] && access[i] is Some(url) && paths[i] is base_codec::Json::Obj(fields) {
+      let fields = fields.copy()
+      base_codec::json_obj_set(fields, "relay", base_codec::json_str(url))
+      mapped[i] = base_codec::json_obj(fields)
+    }
   }
+  mapped
 }
 
 pub fn Link::path(self : Link) -> Option[String] {
@@ -1447,7 +1480,7 @@ pub fn Link::way(self : Link) -> (Option[String], Option[String]) {
     None => (pinned_path, None)
     Some(p) =>
     match json_get_str(p, "relay") {
-      Some(r) => (Some("relay"), if r.length() > 0 { Some(url_host(r).unwrap_or(r)) } else { None })
+      Some(r) => (Some("relay"), if r != "" { Some(url_host(r).unwrap_or(r)) } else { None })
       None => (Some(if self.pin == Some(tailnet_name) { tailnet_name } else { direct_name }), None)
     }
   }

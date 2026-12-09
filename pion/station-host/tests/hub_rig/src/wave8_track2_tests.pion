@@ -1,0 +1,635 @@
+// Wave 8 Track 2 parity suites for `test_coverage_wave4_m1.json` and `test_coverage_wave4_m2.json`:
+// 1. wave8-agent-env-tls-tunnel (agent-env.test.ts:132-186)
+// 2. wave8-context-parity (context.test.ts:99-101,109-125,163,338,378,420,448,459)
+// 3. wave8-colab-actor-waitpool (colab-service.test.ts live actor + WaitPool OAuth exchange)
+// 4. wave8-codex-model-failover (codex-model-failover.test.ts:131-162 live actor loop + negative-cache clear)
+
+import "base_codec"
+import "builders_usage"
+import "host_runtime"
+import "host_sessions"
+import "net"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+fn w8_restore_env(name : String, prev : Option[String]) -> Unit {
+  match prev {
+    Some(v) => { let _ = setenv(name.as_cstr(), v.as_cstr(), 1) }
+    None => { let _ = unsetenv(name.as_cstr()) }
+  }
+}
+
+fn w8_read_http_req(w : World, fd : Int, stop : host_runtime::CancelToken) -> (String, String) {
+  let _ = tcp_set_nonblock(w, fd, false)
+  let r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let reactor = match r { Ok(v) => v; Err(_) => return ("", "") }
+  let _ = reactor.add(w, fd, 1, net::EV_READ)
+  let mut buf = ""
+  let mut need_body = -1
+  let mut head_end = -1
+  while !host_runtime::cancelled(stop) {
+    if head_end >= 0 && need_body >= 0 && buf.length() >= head_end + 4 + need_body { break }
+    let evs = match reactor.wait(w, 100) { Ok(v) => v; Err(_) => break }
+    let mut ready = false
+    for ev in evs {
+      match ev {
+        Cancelled => { reactor.close(w); return ("", "") }
+        Source(_, _) => ready = true
+        Timeout => ()
+      }
+    }
+    if !ready { continue }
+    let chunk = tcp_read(w, fd, 8192)
+    if chunk == "" { break }
+    buf = buf + chunk
+    if head_end < 0 {
+      let i = buf.index_of("\r\n\r\n")
+      if i >= 0 {
+        head_end = i
+        need_body = 0
+        let lines = buf.slice(0, i).split("\r\n")
+        for line in lines {
+          if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let v = line.slice(15, line.length()).trim()
+            need_body = match base_codec::parse_int64_str(v) { Some(n) => n.to_int(); None => 0 }
+          }
+        }
+      }
+    }
+  }
+  reactor.close(w)
+  if head_end < 0 { return (buf, "") }
+  (buf.slice(0, head_end), buf.slice(head_end + 4, buf.length()))
+}
+
+fn w8_seed_usage_at(rig : HubTestRig, key : String, tid : String, at_ms : Double, context_tokens : Option[Double], tag : String) -> Unit {
+  let db = rig.db()
+  let _ = db.run("UPDATE runtime_sessions SET at = 0 WHERE session_key = ?1", [base_codec::json_str(key)])
+  let cache_read = match context_tokens { Some(t) => t - 10.0; None => 0.0 }
+  let call = builders_usage::Call::{
+    id: "w8-" + tag + "-" + key,
+    at: at_ms,
+    model: Some("claude-opus-5-5"),
+    subagent: false,
+    fast: false,
+    input: 10.0,
+    cache_read: cache_read,
+    cache_write: 0.0,
+    cache_write_long: 10.0,
+    output: 1.0,
+    calls: 1.0,
+    context: context_tokens,
+    window: None,
+    gen_ms: 0.0,
+  }
+  let ufor = builders_usage::For::{
+    turn: base_codec::json_null(),
+    person: base_codec::json_null(),
+    thread: base_codec::json_str(tid),
+    profile: base_codec::json_str("cc"),
+  }
+  let uwrite = builders_usage::Write::{
+    path: "/tmp/w8-" + tag + "-" + key + ".jsonl",
+    file: builders_usage::File::{ session: Some(key), offset: 1.0, model: Some("claude-opus-5-5"), speed: None },
+    runtime: "claude",
+    calls: [(call, ufor)],
+    min_new_at: Some(at_ms),
+    changed: builders_usage::DoubleCell::{ value: 1.0e30 },
+    cutoff: 0.0,
+    anchor: "",
+  }
+  rig_usage_schema(db)
+  let res = builders_usage::record_all(db, builders_usage::Schema::new(), [uwrite])
+  db.close()
+  match res {
+    Ok(_) => ()
+    Err(e) => panic("w8_seed_usage_at failed for " + key + ": " + e)
+  }
+}
+
+// 1. agent-env.test.ts:132-186: end-to-end config.json -> profile_http_request TLS tunnel POST (201 + header/body + 204 empty)
+fn suite_wave8_agent_env_tls_tunnel(w : World) -> Unit {
+  let tmp = station_sys::tmpdir() + "/sf-w8-agent-env-" + station_sys::random_hex(6).unwrap_or("0")
+  let data = tmp + "/data"
+  rig_assert(station_sys::mkdir_p(data), "mkdir data")
+  let ca_pem = tmp + "/ca.pem"
+  let asked_file = tmp + "/asked.log"
+  let script_file = tmp + "/tls_proxy.mjs"
+
+  // Deterministic ready callback socket: helper connects and writes `<proxy_port>\n` once listening.
+  let ready_lfd = tcp_listen(w, "127.0.0.1", 0)
+  rig_assert(ready_lfd >= 0, "ready callback tcp_listen failed")
+  let ready_port = tcp_local_port(w, ready_lfd)
+
+  let script =
+  "import { execFileSync } from 'node:child_process';\n" +
+  "import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';\n" +
+  "import http from 'node:http';\n" +
+  "import https from 'node:https';\n" +
+  "import net from 'node:net';\n" +
+  "const [tmp, caPem, askedFile, readyPort] = process.argv.slice(2);\n" +
+  "const caKey = tmp + '/ca.key';\n" +
+  "const leafKey = tmp + '/leaf.key';\n" +
+  "const leafCsr = tmp + '/leaf.csr';\n" +
+  "const leafPem = tmp + '/leaf.pem';\n" +
+  "const extFile = tmp + '/ext.cnf';\n" +
+  "writeFileSync(extFile, 'subjectAltName=DNS:api.example.test\\nbasicConstraints=CA:FALSE\\nkeyUsage=digitalSignature,keyEncipherment\\nextendedKeyUsage=serverAuth\\n');\n" +
+  "execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-keyout',caKey,'-out',caPem,'-days','1','-subj','/CN=TestCA']);\n" +
+  "execFileSync('openssl', ['req','-newkey','rsa:2048','-nodes','-keyout',leafKey,'-out',leafCsr,'-subj','/CN=api.example.test']);\n" +
+  "execFileSync('openssl', ['x509','-req','-in',leafCsr,'-CA',caPem,'-CAkey',caKey,'-CAcreateserial','-out',leafPem,'-days','1','-extfile',extFile]);\n" +
+  "const service = https.createServer({ key: readFileSync(leafKey), cert: readFileSync(leafPem) }, (q, r) => {\n" +
+  "  if (q.url === '/empty') { r.statusCode = 204; r.end(); return; }\n" +
+  "  let body = '';\n" +
+  "  q.on('data', (c) => body += c);\n" +
+  "  q.on('end', () => {\n" +
+  "    r.statusCode = 201;\n" +
+  "    r.setHeader('etag', 'x-one-1');\n" +
+  "    r.end(JSON.stringify({ method: q.method, auth: q.headers.authorization, body }));\n" +
+  "  });\n" +
+  "});\n" +
+  "await new Promise((res) => service.listen(0, '127.0.0.1', res));\n" +
+  "const targetPort = service.address().port;\n" +
+  "const proxy = http.createServer((_q, r) => r.end());\n" +
+  "proxy.on('connect', (q, sock, head) => {\n" +
+  "  appendFileSync(askedFile, (q.url || '') + '\\n');\n" +
+  "  const up = net.connect(targetPort, '127.0.0.1', () => {\n" +
+  "    sock.write('HTTP/1.1 200 Connection Established\\r\\n\\r\\n');\n" +
+  "    if (head && head.length) up.write(head);\n" +
+  "    up.pipe(sock).pipe(up);\n" +
+  "  });\n" +
+  "  up.on('error', () => sock.destroy());\n" +
+  "  sock.on('error', () => up.destroy());\n" +
+  "});\n" +
+  "await new Promise((res) => proxy.listen(0, '127.0.0.1', res));\n" +
+  "const cb = net.connect(Number(readyPort), '127.0.0.1', () => { cb.end(String(proxy.address().port) + '\\n'); });\n" +
+  "process.on('SIGTERM', () => { proxy.close(); service.close(); process.exit(0); });\n"
+  rig_assert(station_sys::write_file_atomic(script_file, script.to_bytes()), "write tls_proxy.mjs")
+
+  let opts = station_sys::SpawnOptions::{
+    program: "node",
+    args: [script_file, tmp, ca_pem, asked_file, ready_port.to_string()],
+    cwd: tmp,
+    env: None,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: false,
+    pipe_stderr: false,
+  }
+  let child = match station_sys::proc_spawn(0L, opts) {
+    Ok(c) => c
+    Err(e) => { tcp_close(w, ready_lfd); panic("spawn node tls_proxy.mjs failed: " + e) }
+  }
+
+  // Deterministic reactor wait for ready callback connection from tls_proxy.mjs.
+  let wait_stop = host_runtime::CancelToken::new()
+  let _ = tcp_set_nonblock(w, ready_lfd, true)
+  let reactor_res : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, wait_stop)
+  let reactor = match reactor_res {
+    Ok(r) => r
+    Err(e) => { let _ = child.kill(15, false); child.close(); tcp_close(w, ready_lfd); panic("reactor open: " + e) }
+  }
+  let _ = reactor.add(w, ready_lfd, 1, net::EV_READ)
+  let mut proxy_port_str = ""
+  match reactor.wait(w, 15000) {
+    Ok(evs) => {
+      for ev in evs {
+        match ev {
+          Source(_, _) => {
+            let cfd = tcp_accept(w, ready_lfd)
+            if cfd >= 0 {
+              let _ = tcp_set_nonblock(w, cfd, false)
+              proxy_port_str = tcp_read(w, cfd, 128).trim()
+              tcp_close(w, cfd)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  reactor.close(w)
+  tcp_close(w, ready_lfd)
+  rig_assert(proxy_port_str != "", "tls_proxy helper did not report port")
+
+  let cfg_body = "{\"agentEnv\":{\"https_proxy\":\"http://127.0.0.1:" + proxy_port_str + "\"}}\n"
+  rig_assert(station_sys::write_file_atomic(data + "/config.json", cfg_body.to_bytes()), "write config.json")
+
+  let prev_ssl = env_get(w, "SSL_CERT_FILE")
+  let _ = setenv("SSL_CERT_FILE".as_cstr(), ca_pem.as_cstr(), 1)
+  let stop = host_runtime::CancelToken::new()
+
+  let r1 = host_sessions::profile_http_request(
+    w,
+    stop,
+    data,
+    "POST",
+    "https://api.example.test/token",
+    [("authorization", "Bearer k"), ("content-type", "application/json")],
+    "{\"a\":1}",
+    10000,
+  )
+  let r2 = host_sessions::profile_http_request(
+    w,
+    stop,
+    data,
+    "GET",
+    "https://api.example.test/empty",
+    [],
+    "",
+    10000,
+  )
+
+  w8_restore_env("SSL_CERT_FILE", prev_ssl)
+  let _ = child.kill(15, false)
+  child.close()
+
+  match r1 {
+    Ok((st, body, etag)) => {
+      rig_assert(st == 201, "expected 201 via TLS tunnel, got " + st.to_string() + " body=" + body)
+      rig_assert(etag == "x-one-1", "expected response header etag=x-one-1, got " + etag)
+      let doc = match base_codec::json_parse(body) { Ok(j) => j; Err(e) => panic("parse 201 json: " + e) }
+      let m = match base_codec::json_get(doc, "method") { Some(Str(s)) => s; _ => "" }
+      let a = match base_codec::json_get(doc, "auth") { Some(Str(s)) => s; _ => "" }
+      let b = match base_codec::json_get(doc, "body") { Some(Str(s)) => s; _ => "" }
+      rig_assert(m == "POST" && a == "Bearer k" && b == "{\"a\":1}", "201 echo mismatch: " + body)
+    }
+    Err(e) => panic("profile_http_request POST through TLS tunnel failed: " + e)
+  }
+  match r2 {
+    Ok((st, body, _)) => {
+      rig_assert(st == 204, "expected 204 empty response, got " + st.to_string())
+      rig_assert(body == "", "expected empty body for 204, got: " + body)
+    }
+    Err(e) => panic("profile_http_request GET /empty failed: " + e)
+  }
+  let asked = match station_sys::read_file_strict(asked_file) { Ok(b) => b.to_string(); Err(_) => "" }
+  rig_assert(asked.contains("api.example.test:443"), "proxy must receive CONNECT api.example.test:443, got: " + asked)
+  let _ = (station_jobs::sys_fs().remove_dir_all)(tmp)
+}
+
+// 2. context.test.ts:99-101,109-125,163,338,378,420,448,459:
+//    distinct runner spawn, compactions auto+manual==2 & clear reset, running clear 409,
+//    mid-compaction queuing without steer, first-time running cap lower context_before==0,
+//    afresh=false override + null reset + afreshAbove=0 unknown context, and watch-wait auto-afresh keeping watch job running.
+fn suite_wave8_context_parity(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+
+    // Case A (L92-107, L163): idle cap lower -> distinct compact turn, context_before=0, compactions=1;
+    // manual Command::Compact -> compactions=2; POST /sessions/:key/clear resets compactions to NULL.
+    let (k1, tid1) = rig.open_chat(runtime="claude", title="ctx-idle")
+    rig_assert(rig.send_message(tid1, "seed 1").status == 200, "send 1")
+    let t1 = rig.wait_turn()
+    t1.set_runtime_id("ctx-id-1")
+    t1.mark_written()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 1"))]))
+    t1.complete()
+    rig.wait_idle(k1)
+
+    cc_seed_held_tokens(rig, k1, tid1, 627800.0, "w8-idle")
+    let rep1 = rig.http(host_sessions::Command::Settings(k1, "{\"context\":300000}"))
+    rig_assert(rep1.status == 200, "lower idle cap 200")
+    rig_assert(rig.session_field(k1, "context_before") == "0", "idle context_before=0")
+    let tc1 = rig.wait_turn()
+    rig_assert(tc1.key == k1 && tc1.turn != t1.turn && tc1.compact, "distinct compact turn spawned")
+    tc1.mark_written()
+    tc1.feed_claude_frame("{\"type\":\"system\",\"subtype\":\"compact_boundary\"}", compact=true)
+    tc1.complete()
+    rig.wait_idle(k1)
+    rig_assert(rig.session_field(k1, "compactions") == "1", "compactions == 1 after auto compact_boundary")
+    rig_assert(rig.session_field(k1, "context_before") == "", "context_before cleared")
+
+    // Second compaction (manual) increments compactions to 2; clear resets compactions to NULL (L163).
+    let mc = rig.http(host_sessions::Command::Compact(k1))
+    rig_assert(mc.status == 200, "manual compact 200: " + mc.body)
+    let tc1b = rig.wait_turn()
+    rig_assert(tc1b.key == k1 && tc1b.compact, "manual compact turn started")
+    tc1b.mark_written()
+    tc1b.feed_claude_frame("{\"type\":\"system\",\"subtype\":\"compact_boundary\"}", compact=true)
+    tc1b.complete()
+    rig.wait_idle(k1)
+    rig_assert(rig.session_field(k1, "compactions") == "2", "compactions == 2 after auto + manual")
+    let (clr_st, clr_body) = rig.member_post("/sessions/" + k1 + "/clear", "{}")
+    rig_assert(clr_st == 200, "clear idle session 200: " + clr_body)
+    rig_assert(rig.session_field(k1, "compactions") == "", "clear resets compactions to NULL")
+    rig_assert(rig.session_field(k1, "runtime_session_id") == "", "clear resets runtime_session_id")
+
+    // Case B (L109-125, L448): fresh running session lowered for first time -> context_before=0,
+    // clear refused while running (409), distinct compact runner spawns after turn ends,
+    // message arriving DURING compaction is queued without steer, then delivered after.
+    let (k2, tid2) = rig.open_chat(runtime="claude", title="ctx-running-first")
+    rig_assert(rig.send_message(tid2, "seed 2").status == 200, "send 2")
+    let t2 = rig.wait_turn()
+    t2.set_runtime_id("ctx-id-2")
+    t2.mark_written()
+    cc_seed_held_tokens(rig, k2, tid2, 627800.0, "w8-run")
+
+    // L448: clear is refused while a turn runs.
+    let (busy_clr_st, _) = rig.member_post("/sessions/" + k2 + "/clear", "{}")
+    rig_assert(busy_clr_st == 409, "clear while running must be refused 409, got " + busy_clr_st.to_string())
+
+    let rep2 = rig.http(host_sessions::Command::Settings(k2, "{\"context\":300000}"))
+    rig_assert(rep2.status == 200, "lower running cap 200")
+    rig_assert(!host_runtime::cancelled(t2.stop), "running turn not interrupted")
+    rig_assert(rig.session_field(k2, "context_before") == "0", "first-time running cap lowering sets context_before=0: " + rig.session_field(k2, "context_before"))
+
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 2"))]))
+    t2.complete()
+
+    let tc2 = rig.wait_turn()
+    rig_assert(tc2.key == k2 && tc2.turn != t2.turn && tc2.compact, "distinct compact turn spawned after running turn")
+    tc2.mark_written()
+
+    rig_assert(rig.send_message(tid2, "one more").status == 200, "send mid-compaction msg")
+    rig_assert(rig.session_field(k2, "running") == "1", "still compacting")
+    match tc2.inbox.try_recv() {
+      Ok(Some(steered)) => panic("mid-compaction message must NOT be steered into compacting runner, got: " + steered)
+      _ => ()
+    }
+
+    tc2.feed_claude_frame("{\"type\":\"system\",\"subtype\":\"compact_boundary\"}", compact=true)
+    tc2.complete()
+
+    let t_after = rig.wait_turn()
+    rig_assert(t_after.key == k2 && !t_after.compact && t_after.prompt.contains("one more"), "queued message delivered after compaction")
+    rig_assert(rig.session_field(k2, "compactions") == "1", "compactions == 1 on running-lowered session")
+    t_after.mark_written()
+    let _ = rig.mcp_ok(t_after.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done after"))]))
+    t_after.complete()
+    rig.wait_idle(k2)
+
+    // Case C (L338, L378, L420): session afresh=false overrides station afreshWhenCold=true;
+    // resetting afresh=null with afreshAbove=0 + unknown context (NULL) starts afresh.
+    let cfg_cold = "{\"language\":\"en\",\"afreshWhenCold\":true,\"afreshAbove\":0,\"profiles\":[{\"id\":\"cc\",\"name\":\"Claude\",\"runtime\":\"claude\",\"home\":\"profiles/cc\",\"models\":[\"claude-opus-5-5\"]}],\"connects\":[]}\n"
+    rig.write_config(cfg_cold)
+
+    let (k3, tid3) = rig.open_chat(runtime="claude", title="ctx-afresh-override")
+    rig_assert(rig.send_message(tid3, "seed 3").status == 200, "send 3")
+    let t3 = rig.wait_turn()
+    t3.set_runtime_id("ctx-afresh-1")
+    t3.mark_written()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 3"))]))
+    t3.complete()
+    rig.wait_idle(k3)
+
+    let expired_at = (rig.clock.now_wall() - 3L * 3600000L).to_double()
+    w8_seed_usage_at(rig, k3, tid3, expired_at, Some(200000.0), "cold-override")
+    rig_assert(rig.http(host_sessions::Command::Settings(k3, "{\"afresh\":false}")).status == 200, "set afresh=false")
+    rig_assert(rig.send_message(tid3, "continue despite cold").status == 200, "send continue")
+    let t3_cont = rig.wait_turn()
+    rig_assert(t3_cont.key == k3 && t3_cont.resume == "ctx-afresh-1", "afresh=false overrides afreshWhenCold=true, got resume=" + t3_cont.resume)
+    t3_cont.mark_written()
+    let _ = rig.mcp_ok(t3_cont.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 3b"))]))
+    t3_cont.complete()
+    rig.wait_idle(k3)
+
+    // Reset afresh=null and record unknown context (NULL) with afreshAbove=0 -> must start afresh (L420).
+    rig_assert(rig.http(host_sessions::Command::Settings(k3, "{\"afresh\":null}")).status == 200, "reset afresh=null")
+    rig_assert(rig.session_field(k3, "afresh") == "", "afresh reset to NULL")
+    w8_seed_usage_at(rig, k3, tid3, expired_at + 1000.0, None, "cold-unknown-ctx")
+    rig_assert(rig.send_message(tid3, "go afresh unknown ctx").status == 200, "send unknown ctx")
+    let t3_fresh = rig.wait_turn()
+    rig_assert(t3_fresh.key == k3 && t3_fresh.resume == "", "afreshAbove=0 with unknown context must start afresh, got resume=" + t3_fresh.resume)
+    t3_fresh.mark_written()
+    let _ = rig.mcp_ok(t3_fresh.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 3c"))]))
+    t3_fresh.complete()
+    rig.wait_idle(k3)
+
+    // Case D (L459): auto-afresh while waiting on a watch=true job keeps the watch job running.
+    let (k4, tid4) = rig.open_chat(runtime="claude", title="ctx-watch-afresh")
+    rig_assert(rig.send_message(tid4, "start watch").status == 200, "send watch")
+    let t4 = rig.wait_turn()
+    t4.set_runtime_id("ctx-watch-1")
+    t4.mark_written()
+    let dbw = rig.db()
+    let _ = dbw.run(
+      "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES('job_w8',?1,'watch-ci','sleep 600','/',NULL,'tok_w8','running',NULL,NULL,?2,NULL,0,'/dev/null',1)",
+      [base_codec::json_str(k4), sql_db::int64_to_json(rig.clock.now_wall())],
+    )
+    dbw.close()
+    let _ = rig.mcp_ok(t4.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("waiting")),
+      ("for", base_codec::json_str("watch-ci")),
+      ("seconds", base_codec::json_int(600)),
+      ("watch", base_codec::json_bool(true)),
+    ]))
+    t4.complete()
+    rig.wait_idle(k4)
+
+    w8_seed_usage_at(rig, k4, tid4, expired_at, Some(200000.0), "watch-cold")
+    rig_assert(rig.box.send(host_sessions::Request::StationNotice(k4, "CI failed on PR #1")), "send StationNotice to watch session")
+    host_sessions::wake()
+    let t4_fresh = rig.wait_turn()
+    rig_assert(t4_fresh.key == k4 && t4_fresh.resume == "", "watch notice starts afresh when cache expired: " + t4_fresh.resume)
+    rig_assert(t4_fresh.prompt.contains("CI failed on PR #1"), "fresh prompt includes watch notice")
+    let dbw2 = rig.db()
+    let job_state = match dbw2.first("SELECT state FROM jobs WHERE id='job_w8'", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "state") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    dbw2.close()
+    rig_assert(job_state == "running", "watch=true job must stay running after auto-afresh, got " + job_state)
+    t4_fresh.mark_written()
+    let _ = rig.mcp_ok(t4_fresh.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 4"))]))
+    t4_fresh.complete()
+    rig.wait_idle(k4)
+
+    rig.close()
+  })
+}
+
+// 3. colab-service.test.ts: live host_sessions actor loop waking WaitPool to exchange OAuth code and persist profile
+fn suite_wave8_colab_actor_waitpool(w : World) -> Unit {
+  let stop = host_runtime::CancelToken::new()
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  rig_assert(lfd >= 0, "colab mock tcp_listen failed")
+  let port = tcp_local_port(w, lfd)
+  let token_calls : AtomicInt = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      let r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+      let reactor = match r { Ok(v) => v; Err(_) => return }
+      let _ = reactor.add(w, lfd, 1, net::EV_READ)
+      while !host_runtime::cancelled(stop) {
+        let evs = match reactor.wait(w, 100) { Ok(v) => v; Err(_) => break }
+        for ev in evs {
+          match ev {
+            Cancelled => { reactor.close(w); return }
+            Source(_, _) => {
+              let cfd = tcp_accept(w, lfd)
+              if cfd >= 0 {
+                let (head, _body) = w8_read_http_req(w, cfd, stop)
+                let resp_body = if head.starts_with("POST /token ") {
+                  let _ = token_calls.fetch_add(1)
+                  "{\"access_token\":\"ya29.live-tok\",\"refresh_token\":\"1//live-ref\",\"expires_in\":3600,\"scope\":\"openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/colaboratory\"}"
+                } else if head.starts_with("GET /userinfo ") {
+                  "{\"email\":\"lin@example.com\"}"
+                } else if head.starts_with("GET /tun/m/ccu-info ") {
+                  ")]}'\n{\"currentBalance\":2500.0,\"consumptionRateHourly\":10.0,\"assignmentsCount\":1}"
+                } else {
+                  "{\"error\":\"not found\"}"
+                }
+                let status = if head.starts_with("POST /token ") || head.starts_with("GET /userinfo ") || head.starts_with("GET /tun/m/ccu-info ") { "200 OK" } else { "404 Not Found" }
+                let wire = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + resp_body.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + resp_body
+                let _ = tcp_write(w, cfd, wire)
+                tcp_close(w, cfd)
+              }
+            }
+            Timeout => ()
+          }
+        }
+      }
+      reactor.close(w)
+    })
+
+    let prev_origin = env_get(w, "STILLFAIL_COLAB_ORIGIN")
+    let origin = "http://127.0.0.1:" + port.to_string()
+    let _ = setenv("STILLFAIL_COLAB_ORIGIN".as_cstr(), origin.as_cstr(), 1)
+
+    let rig = HubTestRig::start(w, s)
+    let sc_db = rig.db()
+    let _ = sc_db.exec("CREATE TABLE IF NOT EXISTS session_count_meta(id INTEGER PRIMARY KEY, version INTEGER NOT NULL, complete INTEGER NOT NULL); INSERT OR REPLACE INTO session_count_meta(id,version,complete) VALUES(1,1,1); CREATE TABLE IF NOT EXISTS session_count_totals(kind TEXT NOT NULL, ws TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(kind, ws)); CREATE TABLE IF NOT EXISTS session_count_groups(kind TEXT NOT NULL, ws TEXT NOT NULL, connect TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(kind, ws, connect));")
+    sc_db.close()
+    let start_rep = rig.http(host_sessions::Command::PostLogin("{\"service\":\"colab\"}"))
+    rig_assert(start_rep.status == 200, "PostLogin colab 200: " + start_rep.body)
+    let start_doc = match base_codec::json_parse(start_rep.body) { Ok(j) => j; Err(e) => panic(e) }
+    let login_id = match base_codec::json_get(start_doc, "id") { Some(Str(v)) => v; _ => "" }
+    let job_obj = match base_codec::json_get(start_doc, "job") { Some(v) => v; None => base_codec::json_null() }
+    let auth_url = match base_codec::json_get(job_obj, "url") { Some(Str(v)) => v; _ => "" }
+    rig_assert(login_id != "" && auth_url.starts_with(origin + "/oauth2/auth?"), "colab auth url: " + auth_url)
+
+    let mut expected_state = ""
+    let q_idx = auth_url.index_of("?")
+    if q_idx >= 0 {
+      for part in auth_url.slice(q_idx + 1, auth_url.length()).split("&") {
+        if part.starts_with("state=") { expected_state = part.slice(6, part.length()) }
+      }
+    }
+    rig_assert(expected_state != "", "state param extracted")
+
+    // Wrong state returns 400 without aborting the login job.
+    let bad_rep = rig.http(host_sessions::Command::SubmitLoginCode(
+      login_id,
+      "{\"code\":\"https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-bad&state=wrong\"}",
+    ))
+    rig_assert(bad_rep.status == 400, "wrong state must return 400, got " + bad_rep.status.to_string())
+
+    let _ = rig.drain_events()
+    let ok_rep = rig.http(host_sessions::Command::SubmitLoginCode(
+      login_id,
+      "{\"code\":\"https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-ok&state=" + expected_state + "\"}",
+    ))
+    rig_assert(ok_rep.status == 200, "valid SubmitLoginCode 200: " + ok_rep.body)
+
+    // Deterministic mailbox wait on `rig.events` for post-exchange overview publication after WaitPool settles LoginFinished.
+    let deadline = clock_monotonic_us() + 10000000L
+    let mut found_profile = false
+    while !found_profile && clock_monotonic_us() < deadline {
+      match station_sys::read_file_strict(rig.data + "/config.json") {
+        Ok(b) if b.to_string().contains("\"service\":\"colab\"") || b.to_string().contains("\"service\": \"colab\"") => {
+          found_profile = true
+          break
+        }
+        _ => ()
+      }
+      let rem_ms = (deadline - clock_monotonic_us()) / 1000L
+      if rem_ms <= 0L { break }
+      match rig.events.recv_timeout(rem_ms) {
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+    rig_assert(found_profile, "WaitPool must exchange code and persist colab profile in config.json (token_calls=" + token_calls.load().to_string() + ")")
+    rig_assert(token_calls.load() >= 1, "mock /token endpoint must be called by WaitPool")
+
+    rig.close()
+    w8_restore_env("STILLFAIL_COLAB_ORIGIN", prev_origin)
+    host_runtime::cancel(stop)
+  })
+  tcp_close(w, lfd)
+}
+
+// 4. codex-model-failover.test.ts:131-162: live actor loop model_unsupported failover,
+//    per-model negative-cache isolation (gpt-5.4 still usable), stale check preservation, and converged check clearing.
+fn suite_wave8_codex_model_failover(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let cfg = "{\"language\":\"en\",\"profiles\":[" +
+    "{\"id\":\"prof-free\",\"name\":\"Free Stale\",\"runtime\":\"codex\",\"home\":\"profiles/prof-free\",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"]}," +
+    "{\"id\":\"prof-free-2\",\"name\":\"Free Filtered\",\"runtime\":\"codex\",\"home\":\"profiles/prof-free-2\",\"models\":[\"gpt-5.4\"]}," +
+    "{\"id\":\"prof-pro\",\"name\":\"Pro Account\",\"runtime\":\"codex\",\"home\":\"profiles/prof-pro\",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"]}" +
+    "],\"connects\":[]}\n"
+    rig.write_config(cfg)
+
+    let (k1, tid1) = rig.open_chat(runtime="codex", model="gpt-6.2-astra", title="cx-failover")
+    rig_assert(rig.send_message(tid1, "run astra").status == 200, "send astra")
+
+    let t1 = rig.wait_turn()
+    rig_assert(t1.key == k1 && t1.profile == "prof-free", "starts on prof-free: " + t1.profile)
+    t1.mark_written()
+    t1.fail_typed(host_sessions::TurnFailKind::ModelUnsupported, "model_unsupported: The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account.")
+
+    // Live actor loop must fail over directly to prof-pro, skipping prof-free-2 (which lacks gpt-6.2-astra).
+    let t2 = rig.wait_turn()
+    rig_assert(t2.key == k1 && t2.profile == "prof-pro", "failed over directly to prof-pro: " + t2.profile)
+    t2.mark_written()
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("pro succeeded"))]))
+    t2.complete()
+    rig.wait_idle(k1)
+    rig_assert(rig.session_field(k1, "profile") == "prof-pro", "session persisted on prof-pro")
+
+    // Stale profile_status check 2s later still listing gpt-6.2-astra keeps prof-free excluded for gpt-6.2-astra.
+    rig.advance_ms(2000L)
+    let stale_at = rig.clock.now_wall()
+    rig.set_profile_status(
+      "prof-free",
+      "{\"state\":\"ok\",\"checkedAt\":" + stale_at.to_string() + ",\"models\":[\"gpt-6.2-astra\",\"gpt-5.4\"]}",
+      "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":10}]}",
+    )
+
+    let (k2, tid2) = rig.open_chat(runtime="codex", model="gpt-6.2-astra", title="cx-stale-skip")
+    rig_assert(rig.send_message(tid2, "second astra").status == 200, "send second astra")
+    let t3 = rig.wait_turn()
+    rig_assert(t3.key == k2 && t3.profile == "prof-pro", "stale check keeps prof-free negative-cached, picks prof-pro: " + t3.profile)
+    t3.mark_written()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 3"))]))
+    t3.complete()
+    rig.wait_idle(k2)
+
+    // Per-model isolation: while negative-cached for gpt-6.2-astra, prof-free remains usable for gpt-5.4.
+    let (k3, tid3) = rig.open_chat(runtime="codex", model="gpt-5.4", title="cx-54-isolated")
+    rig_assert(rig.send_message(tid3, "run 5.4").status == 200, "send 5.4")
+    let t4 = rig.wait_turn()
+    rig_assert(t4.key == k3 && t4.profile == "prof-free", "prof-free remains usable for gpt-5.4 while negative-cached for gpt-6.2-astra: " + t4.profile)
+    t4.mark_written()
+    let _ = rig.mcp_ok(t4.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 4"))]))
+    t4.complete()
+    rig.wait_idle(k3)
+
+    // Converged profile_status check dropping gpt-6.2-astra clears the negative cache entry (well before 10m TTL):
+    // open_chat selects with strict=false, so prof-free was only excluded while is_model_unsupported returned true;
+    // once converged, is_model_unsupported clears the mark and returns false, making prof-free selectable again.
+    rig.advance_ms(5000L)
+    let conv_at = rig.clock.now_wall()
+    rig.set_profile_status(
+      "prof-free",
+      "{\"state\":\"ok\",\"checkedAt\":" + conv_at.to_string() + ",\"models\":[\"gpt-5.4\"]}",
+      "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":10}]}",
+    )
+    let (k4, tid4) = rig.open_chat(runtime="codex", model="gpt-6.2-astra", title="cx-converged-clear")
+    rig_assert(rig.send_message(tid4, "astra after convergence").status == 200, "send after convergence")
+    let t5 = rig.wait_turn()
+    rig_assert(t5.key == k4 && t5.profile == "prof-free", "converged check clears negative cache before 10m TTL, making prof-free selectable again: " + t5.profile)
+    t5.mark_written()
+    let _ = rig.mcp_ok(t5.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 5"))]))
+    t5.complete()
+    rig.wait_idle(k4)
+
+    rig.close()
+  })
+}

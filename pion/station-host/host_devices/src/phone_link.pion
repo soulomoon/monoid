@@ -1,0 +1,775 @@
+import "adb_proto"
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "station_ops"
+
+// 1:1 port of `station/src/adb/link.ts` phone-sharing lifecycle on `DevicesActor`:
+// - Localized ADB replies via `station_ops::tr_with_product` + `stillfail-lang` (`langOfCore`, no global cell reads)
+// - GRACE (5s) disconnect retention on normal transport/stream close (`NotifyPhoneTransportClosed(..., 0)` / `ReclaimRetiredPhone`)
+// - RETRY (2s -> 60s exponential backoff) while stream is open and state version unchanged
+// - Conditional reconnect on re-share (adbd toggle, connect port move, failed/missing/unpaired, in-flight `connect_again`)
+// - `keepLending` (pm grant + deviceidle whitelist) and `keepTcp` (station-wide per-boot tcpip:5555)
+// - Missing-adb binary detection (`adb: "missing"`), `regrant` recovery, and immediate workspace-removal teardown via `cloud.json`
+
+let PHONE_PORTS_START : Int = 37000
+let PHONE_PORTS_END : Int = 38000
+pub let PHONE_GRACE_MS : Int64 = 5000L
+pub let PHONE_RETRY_MS : Int64 = 2000L
+let PHONE_RETRY_MOST_MS : Int64 = 60000L
+let PHONE_TCP_PORT : Int = 5555
+
+struct PhoneLinkState {
+  mut lang : station_ops::Lang
+  mut adbd : Bool
+  mut connect_port : Option[Int]
+  mut version : Int64
+  mut connecting : Bool
+  mut connect_again : Bool
+  mut failures : Int
+  mut retry_at_ms : Option[Int64]
+  mut retry_version : Int64
+  mut grace_at_ms : Option[Int64]
+  mut grace_offer_id : Int64
+  mut streams : Int
+  mut state_wake_released : Bool
+  mut probe_token : host_runtime::CancelToken
+}
+
+fn new_phone_link_state(
+  lang : station_ops::Lang,
+  adbd : Bool,
+  connect_port : Option[Int],
+  probe_token : host_runtime::CancelToken,
+) -> PhoneLinkState {
+  PhoneLinkState::{
+    lang: lang,
+    adbd: adbd,
+    connect_port: connect_port,
+    version: 1L,
+    connecting: false,
+    connect_again: false,
+    failures: 0,
+    retry_at_ms: None,
+    retry_version: 0L,
+    grace_at_ms: None,
+    grace_offer_id: 0L,
+    streams: 1,
+    state_wake_released: false,
+    probe_token: probe_token,
+  }
+}
+
+/// Deterministic usual port in `[start, end)` matching Node `adb/link.ts` `usualPort`
+/// (used by loopback `handle_share_phone`; production reverse shares use private QUIC handoff with `listen_port: 0`).
+fn usual_phone_port(device : String, start : Int = PHONE_PORTS_START, end : Int = PHONE_PORTS_END) -> Int {
+  if end <= start { return start }
+  let hash = crypto::sha256(device.to_bytes())
+  let hi = hash[0].to_int() & 255
+  let lo = hash[1].to_int() & 255
+  let span = end - start
+  start + (((hi << 8) | lo) % span)
+}
+
+fn bind_phone_port(w : World, device : String, start : Int = PHONE_PORTS_START, end : Int = PHONE_PORTS_END) -> Int {
+  let usual = usual_phone_port(device, start=start, end=end)
+  let fd = tcp_listen(w, "127.0.0.1", usual)
+  if fd >= 0 { return fd }
+  tcp_listen(w, "127.0.0.1", 0)
+}
+
+/// Extracts the request language from `head.headers["stillfail-lang"]` (case-insensitive),
+/// defaulting to Simplified Chinese (`Lang::Zh`) matching Node `langOfCore`.
+fn phone_lang_of_head_json(head_json : String) -> station_ops::Lang {
+  let head = match base_codec::json_parse(head_json) {
+    Ok(v) => v
+    Err(_) => return station_ops::Lang::Zh
+  }
+  match base_codec::json_get(head, "headers") {
+    Some(Obj(entries)) => {
+      for kv in entries {
+        if ascii_lower(kv.0) == "stillfail-lang" {
+          match kv.1 {
+            Str(s) => return station_ops::lang_of(Some(s))
+            _ => ()
+          }
+        }
+      }
+      station_ops::Lang::Zh
+    }
+    _ => station_ops::Lang::Zh
+  }
+}
+
+/// Thread-safe localized string lookup using explicit `(lang, product)` (never reading process-wide cells).
+fn phone_tr(
+  lang : station_ops::Lang,
+  product : station_ops::Product,
+  key : String,
+  args : Array[(String, String)] = [],
+) -> String {
+  station_ops::tr_with_product(lang, product, key, args)
+}
+
+/// Exponential retry delay matching Node `adb/link.ts`: `min(RETRY * 2^failures, RETRY_MOST)`.
+fn phone_retry_delay_ms(failures : Int) -> Int64 {
+  let mut wait = PHONE_RETRY_MS
+  let mut i = 0
+  while i < failures && wait < PHONE_RETRY_MOST_MS {
+    wait = wait * 2L
+    i = i + 1
+  }
+  if wait > PHONE_RETRY_MOST_MS { PHONE_RETRY_MOST_MS } else { wait }
+}
+
+/// Conditional reconnect rule matching Node `adb/link.ts:412-419`.
+fn should_reconnect_phone(
+  before_adbd : Bool,
+  before_connect : Option[Int],
+  before_state_adb : String,
+  before_connecting : Bool,
+  next_adbd : Bool,
+  next_connect : Option[Int],
+) -> Bool {
+  let moved = match (before_connect, next_connect) {
+    (Some(a), Some(b)) => a != b
+    _ => false
+  }
+  let waiting_for_phone = before_state_adb == "unpaired" || (before_state_adb == "connecting" && before_connecting)
+  before_adbd != next_adbd || moved || before_state_adb == "failed" || before_state_adb == "missing" || waiting_for_phone
+}
+
+fn is_valid_boot_id(boot : String) -> Bool {
+  if boot.length() == 0 { return false }
+  for i in 0..<boot.length() {
+    let c = boot.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 45
+    if !ok { return false }
+  }
+  true
+}
+
+/// Parses `KEEP_TCP` output (`<boot_id>\n<tcp_port>`) and decides whether `tcpip:5555` should run.
+/// Records `boot_id` in station-wide `tcp_asked` when returning `true` (once per boot, skipped if already on 5555).
+fn claim_keep_tcp_boot(
+  connect_port : Option[Int],
+  probe_output : String,
+  tcp_asked : Mutex[Map[String, Bool]],
+) -> Bool {
+  match connect_port {
+    Some(p) if p == PHONE_TCP_PORT => return false
+    _ => ()
+  }
+  let lines = probe_output.split("\n")
+  let boot = if lines.length() > 0 { lines[0].trim() } else { "" }
+  let port = if lines.length() > 1 { lines[1].trim() } else { "" }
+  if port == PHONE_TCP_PORT.to_string() || !is_valid_boot_id(boot) {
+    return false
+  }
+  let m = tcp_asked.lock()
+  let seen = m.get(boot).unwrap_or(false)
+  if !seen {
+    m.set(own_str(boot), true)
+  }
+  tcp_asked.unlock()
+  !seen
+}
+
+/// Runs `keepLending` (`pm grant` + `deviceidle whitelist`) and `keepTcp` (`KEEP_TCP` + `tcpip:5555`)
+/// directly on an already-authenticated ADB wire `fd` (`station/src/adb/link.ts:802-831`).
+fn run_keep_lending_on_fd(
+  w : World,
+  fd : Int,
+  pkg : String,
+  connect_port : Option[Int],
+  tcp_asked : Mutex[Map[String, Bool]],
+  token : host_runtime::CancelToken,
+  timeout_ms : Int,
+) -> Unit {
+  if pkg == "" || !is_valid_android_package(pkg) { return }
+  if host_runtime::cancelled(token) { return }
+  let grant_svc = "shell:" + ADB_KEEP_LENDING + " pm grant " + pkg + " android.permission.WRITE_SECURE_SETTINGS"
+  if adb_wire_open_service_authed(w, fd, 1, grant_svc, token, timeout_ms).is_err() { return }
+  if host_runtime::cancelled(token) { return }
+  let wl_svc = "shell:" + ADB_KEEP_LENDING + " cmd deviceidle whitelist +" + pkg
+  if adb_wire_open_service_authed(w, fd, 2, wl_svc, token, timeout_ms).is_err() { return }
+  if host_runtime::cancelled(token) { return }
+  match connect_port {
+    Some(p) if p == PHONE_TCP_PORT => return
+    _ => ()
+  }
+  let probe_out = match adb_wire_open_service_authed(w, fd, 3, "shell:" + ADB_KEEP_TCP, token, timeout_ms) {
+    Ok(s) => s
+    Err(_) => return
+  }
+  if host_runtime::cancelled(token) { return }
+  if claim_keep_tcp_boot(connect_port, probe_out, tcp_asked) {
+    let _ = adb_wire_open_service_authed(w, fd, 4, "tcpip:" + PHONE_TCP_PORT.to_string(), token, timeout_ms)
+  }
+}
+
+/// Computes the next phone-link timer deadline wait (ms) for `DevicesActor`'s reactor loop.
+fn next_phone_link_wait_ms(phones : Map[String, ActivePhone], now_ms : Int64) -> Int {
+  let mut best = 1000
+  for k in phones.keys() {
+    match phones.get(k) {
+      Some(ph) => {
+        for opt in [ph.link.grace_at_ms, ph.link.retry_at_ms] {
+          match opt {
+            Some(at) => {
+              let rem = at - now_ms
+              if rem <= 0L { return 0 }
+              if rem < best.to_int64() { best = rem.to_int() }
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  best
+}
+
+fn push_phone_state_locked(
+  store : DevicesStore,
+  event_subs : Array[DeviceEventsQueue],
+  ph : ActivePhone,
+  adb_state : String,
+  message : String,
+  now_ms : Int64,
+) -> Bool {
+  let ev = adb_proto::AdbStateEvent::{ serial: ph.serial, adb: adb_state, message: message, screens: ph.state.screens }
+  ph.state = ev
+  ph.link.version = ph.link.version + 1L
+  if !ph.link.state_wake_released {
+    let q = ph.state_queue.lock()
+    q.push(own_str(ev.to_json()))
+    ph.state_queue.unlock()
+    let sent = ph.state_wake.send(1)
+    notify_phone_link_change(store, event_subs, ph.owner_email, ph.workspace, adb_state, now_ms)
+    sent
+  } else {
+    notify_phone_link_change(store, event_subs, ph.owner_email, ph.workspace, adb_state, now_ms)
+    false
+  }
+}
+
+fn spawn_phone_connect_probe(
+  w : World,
+  s : Scope,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  tcp_asked : Mutex[Map[String, Bool]],
+  product : station_ops::Product,
+  ph : ActivePhone,
+) -> Unit {
+  ph.link.connecting = true
+  ph.link.retry_at_ms = None
+  let probe_key = own_str(ph.key)
+  let probe_ws = own_str(ph.workspace)
+  let probe_oid = ph.offer_id
+  let probe_lang = ph.link.lang
+  let probe_pkg = own_str(ph.package_name)
+  let probe_connect = ph.link.connect_port
+  let probe_tok = ph.link.probe_token
+  spawn(s, fn() -> Unit {
+    run_phone_connect_probe_sync(
+      actor_mailbox,
+      w,
+      probe_key,
+      probe_ws,
+      probe_oid,
+      probe_lang,
+      product,
+      probe_pkg,
+      probe_connect,
+      tcp_asked,
+      probe_tok,
+    )
+  })
+}
+
+/// Advances GRACE and RETRY backoff timers on `DevicesActor` deterministically.
+fn tick_phone_links(
+  w : World,
+  s : Scope,
+  store : DevicesStore,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  phones : Map[String, ActivePhone],
+  retired_phones : Map[Int64, ActivePhone],
+  event_subs : Array[DeviceEventsQueue],
+  tcp_asked : Mutex[Map[String, Bool]],
+  product : station_ops::Product,
+  now_ms : Int64,
+) -> Unit {
+  let expired_keys : Array[String] = []
+  for k in phones.keys() {
+    match phones.get(k) {
+      None => ()
+      Some(ph) => {
+        match ph.link.grace_at_ms {
+          Some(due) if now_ms >= due && ph.offer_id == ph.link.grace_offer_id => {
+            expired_keys.push(k)
+            continue
+          }
+          _ => ()
+        }
+        match ph.link.retry_at_ms {
+          Some(due) if now_ms >= due => {
+            ph.link.retry_at_ms = None
+            if ph.link.streams > 0 && ph.link.version == ph.link.retry_version && !ph.link.connecting && ph.alive.load() != 0 {
+              if find_adb_bin(w).is_some() {
+                spawn_phone_connect_probe(w, s, actor_mailbox, tcp_asked, product, ph)
+              } else {
+                let _ = push_phone_state_locked(store, event_subs, ph, "missing", phone_tr(ph.link.lang, product, "station.adb.install"), now_ms)
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  for k in expired_keys {
+    match phones.get(k) {
+      Some(ph) => {
+        ph.alive.store(0)
+        host_runtime::cancel(ph.token)
+        host_runtime::cancel(ph.link.probe_token)
+        match ph.reverse_handoff { Some(ch) => { ch.close(); ph.reverse_handoff = None }; None => () }
+        if !ph.link.state_wake_released { ph.state_wake.stop(); retired_phones.set(ph.offer_id, ph) }
+        let _ = phones.remove(k)
+        notify_phone_link_change(store, event_subs, ph.owner_email, ph.workspace, "off", now_ms)
+      }
+      None => ()
+    }
+  }
+}
+
+fn handle_trigger_phone_connect(
+  w : World,
+  s : Scope,
+  store : DevicesStore,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  phones : Map[String, ActivePhone],
+  event_subs : Array[DeviceEventsQueue],
+  tcp_asked : Mutex[Map[String, Bool]],
+  product : station_ops::Product,
+  phone_key : String,
+  workspace : String,
+  now_ms : Int64,
+) -> Unit {
+  let ph = match phones.get(phone_key) {
+    Some(p) if p.alive.load() != 0 && p.workspace == workspace && p.link.streams > 0 => p
+    _ => return
+  }
+  if !ph.link.adbd { return }
+  ph.link.failures = 0
+  ph.link.retry_at_ms = None
+  if ph.link.connecting {
+    ph.link.connect_again = true
+  } else if find_adb_bin(w).is_some() {
+    let _ = push_phone_state_locked(store, event_subs, ph, "connecting", "", now_ms)
+    spawn_phone_connect_probe(w, s, actor_mailbox, tcp_asked, product, ph)
+  } else {
+    let _ = push_phone_state_locked(store, event_subs, ph, "missing", phone_tr(ph.link.lang, product, "station.adb.install"), now_ms)
+  }
+}
+
+fn handle_finish_phone_connect_probe(
+  w : World,
+  s : Scope,
+  store : DevicesStore,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  phones : Map[String, ActivePhone],
+  event_subs : Array[DeviceEventsQueue],
+  tcp_asked : Mutex[Map[String, Bool]],
+  product : station_ops::Product,
+  phone_key : String,
+  probe_offer_id : Int64,
+  next_adb : String,
+  next_msg : String,
+  now_ms : Int64,
+) -> Unit {
+  let ph = match phones.get(phone_key) {
+    Some(p) if p.alive.load() != 0 => p
+    _ => return
+  }
+  if ph.offer_id != probe_offer_id && !ph.link.connect_again { return }
+  ph.link.connecting = false
+  let _ = push_phone_state_locked(store, event_subs, ph, next_adb, next_msg, now_ms)
+  if ph.link.connect_again && ph.link.streams > 0 {
+    ph.link.connect_again = false
+    ph.link.failures = 0
+    ph.link.retry_at_ms = None
+    if !ph.link.adbd {
+      let _ = push_phone_state_locked(store, event_subs, ph, "off", phone_tr(ph.link.lang, product, "station.adb.wirelessOff"), now_ms)
+    } else if find_adb_bin(w).is_none() {
+      let _ = push_phone_state_locked(store, event_subs, ph, "missing", phone_tr(ph.link.lang, product, "station.adb.install"), now_ms)
+    } else {
+      spawn_phone_connect_probe(w, s, actor_mailbox, tcp_asked, product, ph)
+    }
+    return
+  }
+  ph.link.connect_again = false
+  if next_adb == "failed" && ph.link.streams > 0 {
+    let wait = phone_retry_delay_ms(ph.link.failures)
+    ph.link.failures = ph.link.failures + 1
+    ph.link.retry_at_ms = Some(now_ms + wait)
+    ph.link.retry_version = ph.link.version
+  } else {
+    ph.link.failures = 0
+    ph.link.retry_at_ms = None
+  }
+}
+
+/// Immediately tears down all active phone shares in `workspace` without GRACE
+/// (matching Node `adb/link.ts:464` when station is removed from workspace).
+fn teardown_workspace_phones(
+  phones : Map[String, ActivePhone],
+  retired_phones : Map[Int64, ActivePhone],
+  store : DevicesStore,
+  event_subs : Array[DeviceEventsQueue],
+  workspace : String,
+  now_ms : Int64,
+) -> Unit {
+  let keys : Array[String] = []
+  for k in phones.keys() {
+    match phones.get(k) {
+      Some(ph) if ph.workspace == workspace => keys.push(k)
+      _ => ()
+    }
+  }
+  for k in keys {
+    match phones.get(k) {
+      Some(ph) => {
+        ph.alive.store(0)
+        ph.link.streams = 0
+        ph.link.grace_at_ms = None
+        ph.link.retry_at_ms = None
+        host_runtime::cancel(ph.token)
+        host_runtime::cancel(ph.link.probe_token)
+        match ph.reverse_handoff { Some(ch) => { ch.close(); ph.reverse_handoff = None }; None => () }
+        if !ph.link.state_wake_released { ph.state_wake.stop(); retired_phones.set(ph.offer_id, ph) }
+        let _ = phones.remove(k)
+        notify_phone_link_change(store, event_subs, ph.owner_email, ph.workspace, "off", now_ms)
+      }
+      None => ()
+    }
+  }
+}
+
+/// Reads active (non-removed) workspaces from `<data_dir>/mesh/cloud.json` and immediately tears down
+/// any active phone shares belonging to workspaces this station left or was removed from (NO GRACE).
+/// Wired into `DeviceCommand::SyncRigsFromCloud` (driven by `host_main/src/rig_cloud_sync.pion`).
+fn teardown_removed_workspace_phones_from_cloud(
+  data_dir : String,
+  phones : Map[String, ActivePhone],
+  retired_phones : Map[Int64, ActivePhone],
+  store : DevicesStore,
+  event_subs : Array[DeviceEventsQueue],
+  now_ms : Int64,
+) -> Unit {
+  if phones.length() == 0 { return }
+  let cloud_path = data_dir + "/mesh/cloud.json"
+  let active_ws : Map[String, Bool] = Map::new()
+  match read_optional_file_strict(cloud_path) {
+    Ok(None) => ()
+    Err(_) => ()
+    Ok(Some(raw)) => {
+      match base_codec::json_parse(raw) {
+        Ok(doc) => {
+          let home_ws = json_str_field(doc, "workspace").trim()
+          let home_removed = match base_codec::json_get(doc, "removed_at") { None | Some(Null) => false; Some(_) => true }
+          if home_ws != "" && !home_removed { active_ws.set(home_ws, true) }
+          match base_codec::json_get(doc, "joined") {
+            Some(Arr(items)) => {
+              for item in items {
+                let jws = json_str_field(item, "workspace").trim()
+                let jrm = match base_codec::json_get(item, "removed_at") { None | Some(Null) => false; Some(_) => true }
+                if jws != "" && !jrm { active_ws.set(jws, true) }
+              }
+            }
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  let gone_ws : Map[String, Bool] = Map::new()
+  for k in phones.keys() {
+    match phones.get(k) {
+      Some(ph) if !active_ws.contains(ph.workspace) => gone_ws.set(ph.workspace, true)
+      _ => ()
+    }
+  }
+  for ws in gone_ws.keys() {
+    teardown_workspace_phones(phones, retired_phones, store, event_subs, ws, now_ms)
+  }
+}
+
+/// Reconnects an owner's active phones when grants change or `adb` becomes available (`station/src/adb/link.ts:299`).
+fn regrant_owner_phones_in_actor(
+  w : World,
+  s : Scope,
+  store : DevicesStore,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  phones : Map[String, ActivePhone],
+  event_subs : Array[DeviceEventsQueue],
+  tcp_asked : Mutex[Map[String, Bool]],
+  product : station_ops::Product,
+  owner_email : String,
+  workspace : String,
+  now_ms : Int64,
+) -> Unit {
+  let want_lc = ascii_lower(owner_email)
+  for k in phones.keys() {
+    match phones.get(k) {
+      Some(ph) if ascii_lower(ph.owner_email) == want_lc && ph.workspace == workspace && ph.link.streams > 0 && ph.alive.load() != 0 => {
+        if !ph.link.adbd || ph.state.adb == "connected" { continue }
+        ph.link.failures = 0
+        ph.link.retry_at_ms = None
+        if ph.link.connecting {
+          ph.link.connect_again = true
+        } else if find_adb_bin(w).is_some() {
+          let _ = push_phone_state_locked(store, event_subs, ph, "connecting", "", now_ms)
+          spawn_phone_connect_probe(w, s, actor_mailbox, tcp_asked, product, ph)
+        } else {
+          let _ = push_phone_state_locked(store, event_subs, ph, "missing", phone_tr(ph.link.lang, product, "station.adb.install"), now_ms)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+/// Enters GRACE (5s) on normal transport close (`NotifyPhoneTransportClosed` with `app_code == 0`),
+/// closing the dead reverse handoff and offer stream while keeping the phone entry for `PHONE_GRACE_MS`.
+fn begin_phone_grace(
+  phones : Map[String, ActivePhone],
+  phone_key : String,
+  expected_offer_id : Int64,
+  now_ms : Int64,
+  reply : Channel[Result[Unit, String]],
+) -> Unit {
+  match phones.get(phone_key) {
+    None => { let _ = reply.send(Err("phone not found")) }
+    Some(ph) => {
+      if ph.offer_id != expected_offer_id {
+        let _ = reply.send(Ok(()))
+        return
+      }
+      match ph.reverse_handoff { Some(ch) => { ch.close(); ph.reverse_handoff = None }; None => () }
+      if !ph.link.state_wake_released { ph.state_wake.stop() }
+      host_runtime::cancel(ph.token)
+      ph.link.streams = 0
+      ph.link.retry_at_ms = None
+      if ph.link.grace_at_ms.is_none() { ph.link.grace_at_ms = Some(now_ms + PHONE_GRACE_MS); ph.link.grace_offer_id = expected_offer_id }
+      let _ = reply.send(Ok(()))
+    }
+  }
+}
+
+/// Handles `ReclaimRetiredPhone(phone_key, offer_id)`:
+/// - If `offer_id` is already in `retired_phones`, releases its `state_wake` FD immediately.
+/// - If `offer_id` is the active offer on `phones[phone_key]`, closes its dead `reverse_handoff` and
+///   releases `state_wake` immediately (0 FD leak) while retaining the phone entry for `PHONE_GRACE_MS`.
+fn handle_reclaim_retired_phone(
+  w : World,
+  phones : Map[String, ActivePhone],
+  retired_phones : Map[Int64, ActivePhone],
+  phone_key : String,
+  offer_id : Int64,
+  now_ms : Int64,
+) -> Unit {
+  match retired_phones.get(offer_id) {
+    Some(ph) => {
+      if !ph.link.state_wake_released {
+        ph.state_wake.release(w)
+        ph.link.state_wake_released = true
+      }
+      let _ = retired_phones.remove(offer_id)
+    }
+    None => {
+      match phones.get(phone_key) {
+        Some(ph) if ph.offer_id == offer_id => {
+          match ph.reverse_handoff {
+            Some(ch) => { ch.close(); ph.reverse_handoff = None }
+            None => ()
+          }
+          if !ph.link.state_wake_released {
+            ph.state_wake.stop()
+            ph.state_wake.release(w)
+            ph.link.state_wake_released = true
+          }
+          ph.link.streams = 0
+          ph.link.retry_at_ms = None
+          if ph.link.grace_at_ms.is_none() {
+            ph.link.grace_at_ms = Some(now_ms + PHONE_GRACE_MS)
+            ph.link.grace_offer_id = offer_id
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+fn handle_share_phone_reverse(
+  w : World,
+  s : Scope,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  actor_token : host_runtime::CancelToken,
+  phones : Map[String, ActivePhone],
+  retired_phones : Map[Int64, ActivePhone],
+  tcp_asked : Mutex[Map[String, Bool]],
+  product : station_ops::Product,
+  offer_id : Int64,
+  conn_fd : Int,
+  phone_key : String,
+  owner_email : String,
+  owner_name : String,
+  workspace : String,
+  handoff_ch : Channel[ReverseTunnelHandoff],
+  reply : Channel[Result[SharePhoneResult, String]],
+) -> Unit {
+  let parsed = match read_ndjson_line(w, conn_fd, actor_token, 16384, 5000) {
+    Ok(pair) => pair
+    Err(e) => {
+      tcp_close(w, conn_fd)
+      handoff_ch.close()
+      let _ = reply.send(Err(e))
+      return
+    }
+  }
+  let (head_line, saw_fin) = parsed
+  let ask = match parse_adb_share_head(head_line) {
+    Ok(a) => a
+    Err(e) => {
+      tcp_close(w, conn_fd)
+      handoff_ch.close()
+      let _ = reply.send(Err("invalid adb ask: " + e))
+      return
+    }
+  }
+  let lang = phone_lang_of_head_json(head_line)
+  let is_share = match ask.op {
+    adb_proto::AdbOp::Share => true
+    _ => false
+  }
+  let adbd_on = ask.adbd != Some(false)
+  let prev_opt = phones.get(phone_key)
+  let mut need_connect = true
+  let mut keep_state : Option[adb_proto::AdbStateEvent] = None
+  let mut prev_connecting = false
+  let mut prev_probe_token : Option[host_runtime::CancelToken] = None
+  match prev_opt {
+    Some(old) => {
+      if old.alive.load() != 0 && old.workspace == workspace {
+        need_connect = should_reconnect_phone(
+          old.link.adbd,
+          old.link.connect_port,
+          old.state.adb,
+          old.link.connecting,
+          adbd_on,
+          ask.connect,
+        )
+        if !need_connect {
+          keep_state = Some(old.state)
+        } else if old.link.connecting {
+          prev_connecting = true
+          prev_probe_token = Some(old.link.probe_token)
+        }
+      }
+      old.alive.store(0)
+      host_runtime::cancel(old.token)
+      if !prev_connecting {
+        host_runtime::cancel(old.link.probe_token)
+        match old.reverse_handoff { Some(ch) => ch.close(); None => () }
+      }
+      if !old.link.state_wake_released {
+        old.state_wake.stop()
+        retired_phones.set(old.offer_id, old)
+      }
+    }
+    None => ()
+  }
+  let opened_wake : Result[host_runtime::Mailbox[Int], String] = host_runtime::Mailbox::new(64)
+  let state_wake = match opened_wake {
+    Ok(b) => b
+    Err(e) => {
+      tcp_close(w, conn_fd)
+      handoff_ch.close()
+      let _ = reply.send(Err(e))
+      return
+    }
+  }
+  let state_queue : Mutex[Array[String]] = Mutex::new([])
+  let tunnel_tokens : Mutex[Array[(String, String, host_runtime::CancelToken)]] = Mutex::new([])
+  let share_token = host_runtime::CancelToken::new()
+  let probe_token = prev_probe_token.unwrap_or(host_runtime::CancelToken::new())
+  let alive = AtomicInt::new(1)
+  let has_adb = find_adb_bin(w).is_some()
+  let (initial_state, should_spawn_probe) = match keep_state {
+    Some(st) => (st, false)
+    None => {
+      if !adbd_on {
+        (adb_proto::AdbStateEvent::{ serial: "", adb: "off", message: phone_tr(lang, product, "station.adb.wirelessOff"), screens: None }, false)
+      } else if !has_adb {
+        (adb_proto::AdbStateEvent::{ serial: "", adb: "missing", message: phone_tr(lang, product, "station.adb.install"), screens: None }, false)
+      } else {
+        (adb_proto::AdbStateEvent::{ serial: "", adb: "connecting", message: "", screens: None }, !prev_connecting)
+      }
+    }
+  }
+  let link_state = new_phone_link_state(lang, adbd_on, ask.connect, probe_token)
+  if prev_connecting {
+    link_state.connecting = true
+    link_state.connect_again = true
+  }
+  let initial_json = initial_state.to_json()
+  let clean_dev = sanitize_phone_text(ask.device.unwrap_or(""), 80)
+  let clean_android = sanitize_phone_text(ask.android.unwrap_or(""), 20)
+  let entry = ActivePhone::{
+    key: phone_key,
+    offer_id: offer_id,
+    workspace: workspace,
+    owner_email: owner_email,
+    owner_name: owner_name,
+    device_name: if clean_dev != "" { clean_dev } else { "android" },
+    android: clean_android,
+    package_name: ask.package_name.unwrap_or(""),
+    pair_open: ask.pair.unwrap_or(false),
+    serial: "",
+    listen_port: 0,
+    transport_host: "",
+    transport_port: 0,
+    reverse_handoff: Some(handoff_ch),
+    state: initial_state,
+    state_wake: state_wake,
+    state_queue: state_queue,
+    token: share_token,
+    alive: alive,
+    tunnel_tokens: tunnel_tokens,
+    link: link_state,
+  }
+  phones.set(phone_key, entry)
+  let spawn_init_json = own_str(initial_json)
+  let spawn_key = own_str(phone_key)
+  let online_ch : Channel[Bool] = Channel::new(1)
+  spawn(s, fn() -> Unit {
+    run_phone_share_connection(w, conn_fd, is_share, saw_fin, spawn_init_json, state_wake, state_queue, share_token, online_ch, alive, actor_mailbox, spawn_key, offer_id)
+  })
+  if online_ch.recv() == Some(true) {
+    if should_spawn_probe {
+      spawn_phone_connect_probe(w, s, actor_mailbox, tcp_asked, product, entry)
+    }
+    let _ = reply.send(Ok(SharePhoneResult::{ serial: "", offer_id: offer_id }))
+  } else {
+    handoff_ch.close()
+    retired_phones.set(offer_id, entry)
+    let _ = phones.remove(phone_key)
+    let _ = reply.send(Err("phone share closed before coming online"))
+  }
+}

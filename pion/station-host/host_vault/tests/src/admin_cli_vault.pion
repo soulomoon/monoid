@@ -1,0 +1,228 @@
+// End-to-end Admin CLI + Vault Proxy parity test (`station/test/admin-cli.test.ts:178-259`):
+// Exercises real `host_vault::VaultDoor::execute(mode="proxy")` (Proxy + HTTPS CONNECT + TLS 1.3
+// MITM + placeholder replacement + output scrubbing + usedHosts tracking) launching the real
+// release `stillfail-station-pion admin` CLI (`host_main/src/update_cli.pion:163,588,598`) against
+// a real self-signed TLS 1.3 loopback upstream serving `/v1/admin/me` and a >24KB chunked
+// `/v1/admin/feedback/FB-99` response.
+
+import "base_codec"
+import "host_native"
+import "host_runtime"
+import "host_vault"
+import "sql_db"
+import "station_sys"
+import "station_vault"
+
+fn acv_repeat(ch : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(ch) }
+  sb.to_string()
+}
+
+fn acv_hex_len(n : Int) -> String {
+  let digits = "0123456789abcdef"
+  if n == 0 { return "0" }
+  let mut v = n
+  let chars : Array[String] = []
+  while v > 0 {
+    let d = v & 15
+    chars.push(digits.slice(d, d + 1))
+    v = v >> 4
+  }
+  let sb = StringBuilder::new()
+  let mut i = chars.length() - 1
+  while i >= 0 {
+    sb.write_string(chars[i])
+    i -= 1
+  }
+  sb.to_string()
+}
+
+fn acv_extract_auth(raw : String) -> String {
+  for line in raw.split("\r\n") {
+    let colon = line.index_of(":")
+    if colon > 0 {
+      let name = line.slice(0, colon).trim()
+      if name == "Authorization" || name == "authorization" {
+        return line.slice(colon + 1, line.length()).trim()
+      }
+    }
+  }
+  ""
+}
+
+fn acv_read_tls_req(conn : Int64) -> String {
+  let sb = StringBuilder::new()
+  let mut total = 0
+  while total < 16384 {
+    match host_native::sock_read(conn, -1, 15000) {
+      Ok(b) => {
+        if b.length() == 0 { break }
+        sb.write_string(b.to_string())
+        total += b.length()
+        if sb.to_string().contains("\r\n\r\n") { break }
+      }
+      Err(_) => break
+    }
+  }
+  sb.to_string()
+}
+
+fn acv_write_all(conn : Int64, text : String) -> Unit {
+  let _ = host_native::sock_write(conn, text.to_bytes(), -1, 15000)
+}
+
+fn acv_init_proxy_db(path : String, real_key : String, now : Int64) -> Unit {
+  let db = need(sql_db::Db::create(path, wait_ms=2000), "create admin-cli vault db")
+  need(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  need(db.exec(
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, ws TEXT, token TEXT, started_at INTEGER, archived_at INTEGER);" +
+    "CREATE TABLE IF NOT EXISTS vault_plain(ws TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_plain_lasts(ws TEXT NOT NULL, owner TEXT NOT NULL, lasts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(ws,owner));" +
+    "CREATE TABLE IF NOT EXISTS vault_requests(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, thread INTEGER, card_ts TEXT, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_grants(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_audit(ws TEXT NOT NULL, at INTEGER NOT NULL, request TEXT NOT NULL, vault TEXT NOT NULL, item TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);"
+  ), "admin-cli ddl")
+  need(db.exec("DELETE FROM sessions; DELETE FROM vault_plain; DELETE FROM vault_requests; DELETE FROM vault_grants;"), "clear")
+  let _ = need(db.run("INSERT INTO sessions(key,ws,token,started_at) VALUES('s1','w','tok-s1',?1)", [base_codec::json_int64(now)]), "ins sess")
+  let item_body = "{\"ws\":\"w\",\"id\":\"i1\",\"owner\":\"alice@example.test\",\"version\":0,\"kind\":\"token\",\"name\":\"Admin API Key\",\"fields\":{\"value\":\"" + real_key + "\"},\"notes\":\"\",\"listing\":{\"name\":\"Admin API Key\",\"kind\":\"token\",\"modes\":[\"proxy\"],\"hosts\":[\"localhost\"]},\"at\":" + now.to_string() + "}"
+  let _ = need(db.run("INSERT INTO vault_plain(ws,id,owner,body) VALUES('w','i1','alice@example.test',?1)", [base_codec::json_str(item_body)]), "ins plain")
+  let req_body = "{\"id\":\"r_admin_1\",\"ws\":\"w\",\"vault\":\"plain\",\"item\":\"i1\",\"session\":\"s1\",\"chat\":\"CHAT/1.0\",\"owner\":\"alice@example.test\",\"mode\":\"proxy\",\"hosts\":[\"localhost\"],\"reason\":\"admin cli\",\"box\":\"\",\"at\":" + now.to_string() + ",\"status\":\"granted\"}"
+  let _ = need(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r_admin_1','s1','granted',?1)", [base_codec::json_str(req_body)]), "ins req")
+  let grant_body = "{\"request\":" + req_body + ",\"grant\":{\"v\":1,\"ws\":\"w\",\"request\":\"r_admin_1\",\"vault\":\"plain\",\"item\":\"i1\",\"mode\":\"proxy\",\"hosts\":[\"localhost\"],\"scope\":\"hour\",\"exp\":" + (now + 3600L).to_string() + ",\"at\":" + now.to_string() + "},\"uses\":0}"
+  let _ = need(db.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w','r_admin_1','s1',?1)", [base_codec::json_str(grant_body)]), "ins grant")
+  db.close()
+}
+
+fn admin_cli_vault_contract(w : World, base_dir : String, station_bin : String) -> Unit {
+  debug_assert(station_sys::mkdir_p(base_dir), "mkdir base_dir")
+  let data_dir = base_dir + "/cli-data"
+  debug_assert(station_sys::mkdir_p(data_dir), "mkdir data_dir")
+  let acquired = host_native::acquire_shell(base_dir + "/shell")
+  let real_key = "sfa_real_vault_secret_token_9876543210abcdef"
+  let big_logs = acv_repeat("L", 24 * 1024)
+  let now_ms = clock_now_ms(w)
+  let now_sec = now_ms / 1000L
+
+  let ca_seed = need(station_sys::random_bytes(32), "ca seed")
+  let ca_serial = need(station_sys::random_bytes(16), "ca serial")
+  let up_ca = need(station_vault::make_ca(now_ms, "test-upstream-ca", ca_seed, ca_serial), "make_ca")
+  let leaf_seed = need(station_sys::random_bytes(32), "leaf seed")
+  let leaf_serial = need(station_sys::random_bytes(16), "leaf serial")
+  let leaf = need(station_vault::make_leaf(up_ca, "localhost", now_ms, leaf_seed, leaf_serial), "make_leaf")
+  let up_ca_path = base_dir + "/upstream-ca.pem"
+  debug_assert(station_sys::write_file_atomic(up_ca_path, up_ca.cert_pem().to_bytes()), "write upstream-ca.pem")
+
+  let db_path = base_dir + "/vault.db"
+  acv_init_proxy_db(db_path, real_key, now_sec)
+  let db = connection(db_path)
+  let c = host_vault::Caller::{ workspace: "w", token: "tok-s1" }
+  let grant = need(host_vault::claim_plain(db, c, "w", "r_admin_1", "proxy", now_sec, fn() -> Bool { true }), "claim_plain")
+  db.close()
+
+  let (door_fd, up_port) = need(host_native::sock_listen_local(), "sock_listen_local")
+  let stop = host_runtime::CancelToken::new()
+  let seen_auth : Mutex[Array[String]] = Mutex::new([])
+  let leaf_cert = leaf.cert_pem()
+  let leaf_key = leaf.key_pem()
+
+  need(host_vault::with_vault(w, db_path, fn(actor : host_vault::VaultActor) -> Unit {
+    let door = host_vault::VaultDoor::{ actor: actor, station: "st1", stop: stop, data: base_dir }
+    let used_ch : Channel[String] = Channel::new(8)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let mut served = 0
+        let wake = host_runtime::subscribe(stop)
+        while served < 2 && !host_runtime::cancelled(stop) {
+          match host_native::sock_accept(door_fd, wake, 15000) {
+            Ok(conn) => {
+              served += 1
+              match host_native::sock_tls_accept(conn, leaf_cert, leaf_key, Bytes::new(0), wake, 15000) {
+                Ok(tls_conn) => {
+                  let raw = acv_read_tls_req(tls_conn)
+                  let auth = acv_extract_auth(raw)
+                  let locked = seen_auth.lock()
+                  locked.push(auth)
+                  seen_auth.unlock()
+                  if raw.starts_with("GET /v1/admin/feedback/FB-99") {
+                    let payload = "{\"item\":{\"id\":\"01JD3FB0000000000000000099\",\"number\":99,\"status\":\"new\",\"title\":\"Big\",\"body\":\"b\",\"logs\":\"" + big_logs + "\"}}"
+                    acv_write_all(tls_conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    let mut off = 0
+                    while off < payload.length() {
+                      let end = if off + 4096 < payload.length() { off + 4096 } else { payload.length() }
+                      let slice = payload.slice(off, end)
+                      acv_write_all(tls_conn, acv_hex_len(slice.length()) + "\r\n" + slice + "\r\n")
+                      off = end
+                    }
+                    acv_write_all(tls_conn, "0\r\n\r\n")
+                  } else {
+                    let body = "{\"email\":\"alice@example.test\",\"key\":{\"id\":\"ak_proxy\",\"name\":\"Vault Key\",\"prefix\":\"sfa_real_vau\"}}"
+                    acv_write_all(tls_conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body)
+                  }
+                  host_native::sock_close(tls_conn)
+                }
+                Err(_) => host_native::sock_close(conn)
+              }
+            }
+            Err(_) => break
+          }
+        }
+        host_runtime::unsubscribe(w, stop, wake)
+      })
+
+      let origin = "https://localhost:" + up_port.to_string()
+      let base_env : Array[(String, String)] = [("PATH", "/usr/bin:/bin"), ("HOME", base_dir), ("TMPDIR", base_dir)]
+      let until = Mutex::new(now_sec + 3600L)
+
+      // 1. Real release CLI `whoami` via real VaultDoor::execute(mode="proxy")
+      let cmd_who = "'" + station_bin + "' admin --origin '" + origin + "' --data '" + data_dir + "' --json whoami"
+      let ran = need(door.execute(w, grant, cmd_who, base_dir, "STILLFAIL_ADMIN_KEY", 15L, base_env, host_vault::Keep::Sent(until), trust_file=up_ca_path, used_hosts=Some(used_ch)), "execute whoami")
+      debug_assert(ran.code == Some(0), "whoami exit=" + ran.said())
+      debug_assert(!ran.output.contains(real_key), "plaintext key must never appear in whoami output")
+      match base_codec::json_parse(ran.output.trim()) {
+        Ok(j) => {
+          let email = match base_codec::json_get(j, "email") { Some(Str(v)) => v; _ => "" }
+          let kobj = match base_codec::json_get(j, "key") { Some(v) => v; None => base_codec::json_null() }
+          let kname = match base_codec::json_get(kobj, "name") { Some(Str(v)) => v; _ => "" }
+          debug_assert(email == "alice@example.test" && kname == "Vault Key", "whoami json=" + ran.output)
+        }
+        Err(e) => panic("parse whoami json failed: " + e + " output=" + ran.output)
+      }
+
+      // 2. Real release CLI `feedback get FB-99` (>24KB chunked JSON) via real VaultDoor::execute(mode="proxy")
+      let cmd_big = "'" + station_bin + "' admin --origin '" + origin + "' --data '" + data_dir + "' --json feedback get FB-99"
+      let big = need(door.execute(w, grant, cmd_big, base_dir, "STILLFAIL_ADMIN_KEY", 15L, base_env, host_vault::Keep::Sent(until), trust_file=up_ca_path, used_hosts=Some(used_ch)), "execute feedback get")
+      debug_assert(big.code == Some(0), "feedback get exit=" + big.said())
+      debug_assert(!big.output.contains(real_key), "plaintext key must never appear in feedback output")
+      match base_codec::json_parse(big.output.trim()) {
+        Ok(j) => {
+          let item = match base_codec::json_get(j, "item") { Some(v) => v; None => panic("missing item") }
+          let logs = match base_codec::json_get(item, "logs") { Some(Str(v)) => v; _ => panic("missing logs") }
+          debug_assert(logs.length() == big_logs.length(), "chunked logs length=" + logs.length().to_string())
+        }
+        Err(e) => panic("parse feedback json failed: " + e)
+      }
+
+      host_runtime::cancel(stop)
+    })
+
+    let used : Array[String] = []
+    while true {
+      match used_ch.try_recv() {
+        Ok(Some(h)) => used.push(h)
+        _ => break
+      }
+    }
+    debug_assert(used.length() == 2 && used[0] == "localhost" && used[1] == "localhost", "usedHosts must record [localhost, localhost], got len=" + used.length().to_string())
+  }), "with_vault")
+
+  let auths = seen_auth.lock()
+  debug_assert(auths.length() == 2, "upstream must receive both requests, got " + auths.length().to_string())
+  debug_assert(auths[0] == "Bearer " + real_key, "whoami upstream auth mismatch: " + auths[0])
+  debug_assert(auths[1] == "Bearer " + real_key, "feedback upstream auth mismatch: " + auths[1])
+  seen_auth.unlock()
+
+  let _ = acquired
+  host_native::sock_listen_close(door_fd)
+  host_native::release_shell()
+}

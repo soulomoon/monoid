@@ -6,7 +6,11 @@ import { validCode } from "../src/ops/notice-code.ts";
 
 const LANGS = ["zh", "zh-TW", "en", "ja", "ko"] as const;
 type Words = Record<string, string | Record<string, string>>;
-const catalog = (lang: string): Words => JSON.parse(readFileSync(new URL(`../../client/i18n/catalog/${lang}/station.json`, import.meta.url), "utf8"));
+/// station.json and station.refused.json: a code's key is a key of either.
+const catalog = (lang: string): Words => ({
+  ...JSON.parse(readFileSync(new URL(`../../client/i18n/catalog/${lang}/station.json`, import.meta.url), "utf8")),
+  ...JSON.parse(readFileSync(new URL(`../../client/i18n/catalog/${lang}/station.refused.json`, import.meta.url), "utf8")),
+});
 const CATALOGS = Object.fromEntries(LANGS.map((l) => [l, catalog(l)])) as Record<(typeof LANGS)[number], Words>;
 const KEY = /^station\.[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 const MEMBERS = new Set(["key", "args", "failed", "restAt"]);

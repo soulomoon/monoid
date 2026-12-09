@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 // @ts-expect-error: the site's build is plain JavaScript (website/build.mjs), untyped
-import { SITES, latestRelease, legal, rebrand, withRelease } from "../website/build.mjs";
+import { SITES, latestRelease, legal, rebrand, withInstallLang, withRelease } from "../website/build.mjs";
 
 // The template is monoid.build's page; each other site is it with its name, its web app and its cloud's downloads.
 const page = [
@@ -79,6 +79,13 @@ test("still.fail and youdid.wtf build the classic single-page site with real app
       assert.match(html, new RegExp(`/assets/android-qr-${site.replace(".", "\\.")}\\.svg`));
       const statusUrl = site === "still.fail" ? "/status" : "https://still.fail/status";
       assert.match(html, new RegExp(`href="${statusUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}">状态</a>`));
+      // The install commands are the site's own cloud's installer (the test channel's on youdid.wtf), copied up to the token.
+      const host = app.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      assert.match(html, new RegExp(`data-cmd="curl -fsSL ${host}/install\\.sh \\| sh -s -- "`));
+      assert.match(html, new RegExp(`data-cmd="&amp; \\(\\[scriptblock\\]::Create\\(\\(irm ${host}/install\\.ps1\\)\\)\\) "`));
+      assert.ok(!/data-copy="[^"]*token/.test(html), `${site}: nothing copies a <token> placeholder`);
+      assert.match(html, new RegExp(`下载 ${site.replace(".", "\\.")} station`));
+      if (site === "youdid.wtf") assert.ok(!html.includes("app.still.fail/install"), "youdid.wtf's installer is its own");
       assert.match(html, /我来指挥/);
       assert.match(html, /开喷/);
       // Center vertical ruby directly on the 1em-wide vertical-rl box (.dot-words) rather than an auto-width
@@ -147,6 +154,53 @@ test("the changelog shows the latest release: its version, date and counts in ev
   const zh = withRelease(post, { code: "zh-CN", htmlLang: "zh-CN" }, release);
   assert.match(zh, /data-release="date">2026年11月14日</);
   assert.deepEqual([...zh.matchAll(/<span>([^<]*)<\/span><\/li>/g)].map((m) => m[1]), ["重试按钮", "密钥库可以写说明", "更快"]);
+});
+
+test("another language's page lists the release's highlights in its words, else in English, never emptied when there are some", () => {
+  const said = { ...release, highlights: { en: ["Retry button", "Vault notes", "Faster", "Smoother"], ja: ["再試行ボタン"] } };
+  const lines = (html: string) => [...html.matchAll(/<span>([^<]*)<\/span><\/li>/g)].map((m) => m[1]);
+  assert.deepEqual(lines(withRelease(post, { code: "en", htmlLang: "en" }, said)), ["Retry button", "Vault notes", "Faster"], "the first three");
+  assert.deepEqual(lines(withRelease(post, { code: "ja", htmlLang: "ja" }, said)), ["再試行ボタン"], "its own language's");
+  assert.deepEqual(lines(withRelease(post, { code: "ko", htmlLang: "ko" }, said)), ["Retry button", "Vault notes", "Faster"], "English where it has none");
+  assert.deepEqual(lines(withRelease(post, { code: "en", htmlLang: "en" }, { ...release, highlights: { en: ["<b>&"] } })), ["&lt;b>&amp;"], "escaped");
+});
+
+test("each page's install commands ask the installer for the page's language; the Chinese page's ask for none", () => {
+  const cmds = `<code data-cmd="curl -fsSL 'https://app.monoid.build/install.sh?lang=en' | sh -s -- ">curl -fsSL 'https://app.monoid.build/<wbr>install.sh?lang=en'</code>`
+    + `<code>irm 'https://app.monoid.build/<wbr>install.ps1?lang=en'</code>`;
+  assert.equal(withInstallLang(cmds, { code: "en" }), cmds);
+  assert.equal(withInstallLang(cmds, { code: "ja" }), cmds.replaceAll("?lang=en", "?lang=ja"));
+  assert.equal(withInstallLang(cmds, { code: "zh-TW" }), cmds.replaceAll("?lang=en", "?lang=zh-TW"));
+  assert.equal(withInstallLang(cmds, { code: "zh-CN" }), `<code data-cmd="curl -fsSL https://app.monoid.build/install.sh | sh -s -- ">curl -fsSL https://app.monoid.build/<wbr>install.sh</code>`
+    + `<code>irm https://app.monoid.build/<wbr>install.ps1</code>`, "unquoted: no ? for zsh to take");
+  assert.equal(rebrand(withInstallLang(cmds, { code: "en" }), "still.fail"), cmds.replaceAll("app.monoid.build", "app.still.fail"), "PowerShell's installer is the site's cloud's too");
+});
+
+test("monoid.build's page says its headline in English, and offers the station on Windows, ARM64 too", async () => {
+  const { readFileSync } = await import("node:fs");
+  const tpl = readFileSync(new URL("../website/index.html", import.meta.url), "utf8");
+  assert.ok(!/One devices/.test(tpl), "no 'One devices'");
+  assert.match(tpl, /<title[^>]*>monoid · All your devices, as one<\/title>/);
+  assert.match(tpl, /Windows \(x64, ARM64\)/);
+  assert.match(tpl, /role="tab"[^>]*data-os="windows"/);
+  for (const m of tpl.matchAll(/data-cmd="([^"]*)"/g)) assert.ok(!m[1]!.includes("token"), "a copied command never carries a <token> a shell would take for a redirect");
+  assert.ok(!/data-copy="[^"]*&lt;token/.test(tpl));
+});
+
+test("monoid.build links iPhone downloads to the language-neutral App Store page without data-app", async () => {
+  const { readFileSync } = await import("node:fs");
+  const tpl = readFileSync(new URL("../website/index.html", import.meta.url), "utf8");
+  const appStoreUrl = "https://apps.apple.com/app/monoid/id6832495462";
+  const iosLinks = [...tpl.matchAll(/<a\b[^>]*href="https:\/\/apps\.apple\.com\/[^"]*"[^>]*>/g)].map((m) => m[0]);
+  assert.equal(iosLinks.length, 3, "devices panel, download card, and footer download list");
+  for (const tag of iosLinks) {
+    assert.ok(tag.includes(`href="${appStoreUrl}"`), tag);
+    assert.ok(!tag.includes("data-app"), "App Store links must not get ?ref= appended by main.js");
+    assert.ok(!tag.includes("?l="), "App Store links must not hardcode a language query parameter");
+  }
+  assert.match(tpl, /<a href="https:\/\/apps\.apple\.com\/app\/monoid\/id6832495462" data-for="ios">/);
+  assert.ok(!tpl.includes("App Store soon"), "remove outdated App Store soon badge");
+  assert.ok(rebrand(`<a href="${appStoreUrl}">iPhone</a>`, "monoid.zone").includes(appStoreUrl), "rebrand keeps the App Store link on monoid.zone");
 });
 
 test("the newest release notes are found, with their version and lines", () => {

@@ -1,0 +1,700 @@
+// Track Phase2-Search: HistoriesStepper, HistorySessionSnapshot, and HistoryRuntimeSources parity tests.
+// Covers:
+// - station/test/search-history-candidates.test.ts
+// - station/test/search-history-scope.test.ts
+// - station/test/search-history-sources-bounded.test.ts
+// - station/test/search-history-visibility.test.ts
+
+import "base_codec"
+import "builders_core"
+import "builders_search"
+import "host_native"
+import "host_runtime"
+import "host_shim"
+import "locate"
+import "sql_db"
+import "station_store"
+import "station_sys"
+import "upkeep_routes_wire"
+
+fn sph_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("sph_open_mem: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn sph_tmp(tag : String) -> String {
+  let dir = "/tmp/sf-sph-" + tag + "-" + station_sys::proc_ppid().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn sph_write(path : String, body : String) -> Unit {
+  debug_assert(station_sys::write_file_atomic(path, body.to_bytes()), "write " + path)
+}
+
+fn sph_temp_count(db : sql_db::Db, prefix : String) -> Int {
+  match db.first("SELECT COUNT(*) AS n FROM sqlite_temp_master WHERE name LIKE ?1", [base_codec::json_str(prefix + "%")]) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+}
+
+fn sph_assistant_line(text : String) -> String {
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":" + base_codec::json_stringify(base_codec::json_str(text)) + "}]}}\n"
+}
+
+fn sph_row_sig(r : Map[String, base_codec::Json]) -> String {
+  let get = fn(k : String) -> String {
+    match r.get(k) { Some(v) => base_codec::json_stringify(v); None => "null" }
+  }
+  get("key") + "|" + get("workspace") + "|" + get("cwd") + "|" + get("title")
+}
+
+fn sph_drain_sigs(snap : builders_search::HistorySessionSnapshot) -> Array[String] {
+  let out : Array[String] = []
+  while !snap.is_done() {
+    let pg = match snap.next_page() { Ok(rs) => rs; Err(e) => panic(e) }
+    for r in pg { out.push(sph_row_sig(r)) }
+  }
+  out
+}
+
+fn sph_ref_sigs(db : sql_db::Db, asker : builders_search::Asker) -> Array[String] {
+  let rows = match db.all(builders_search::history_session_snapshot_sql(), [base_codec::json_str(asker.workspace), base_codec::json_int(if asker.home { 1 } else { 0 })]) {
+    Ok(rs) => rs
+    Err(e) => panic("ref_sigs: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows { out.push(sph_row_sig(r)) }
+  out
+}
+
+fn sph_parse_hit_sessions(raw : Option[String]) -> Array[String] {
+  let out : Array[String] = []
+  match raw {
+    Some(s) => match base_codec::json_parse(s) {
+      Ok(j) => match base_codec::json_get(j, "hits") {
+        Some(Arr(hs)) => {
+          for h in hs {
+            match base_codec::json_get(h, "session") { Some(Str(k)) => out.push(k); _ => () }
+          }
+        }
+        _ => ()
+      }
+      Err(e) => panic("parse history group: " + e)
+    }
+    None => ()
+  }
+  out
+}
+
+fn sph_parse_hit_pairs(raw : Option[String]) -> Array[(Int, String)] {
+  let out : Array[(Int, String)] = []
+  match raw {
+    Some(s) => match base_codec::json_parse(s) {
+      Ok(j) => match base_codec::json_get(j, "hits") {
+        Some(Arr(hs)) => {
+          for h in hs {
+            let idx = match base_codec::json_get(h, "index") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+            let txt = match base_codec::json_get(h, "text") { Some(Str(t)) => t; _ => "" }
+            out.push((idx, txt))
+          }
+        }
+        _ => ()
+      }
+      Err(e) => panic("parse history group: " + e)
+    }
+    None => ()
+  }
+  out
+}
+
+fn sph_run_hist(db : sql_db::Db, dir : String, words : Array[String], asker : builders_search::Asker, limit : Int, offset : Int) -> (Option[String], Int) {
+  let client = builders_core::ShellClient::new()
+  let finder = locate::Finder::new(client, "/")
+  let st = builders_search::HistoriesStepper::new(dir, "/", words, asker, limit, offset, host_shim::now_ms())
+  let mut max_rows = 0
+  let mut out : Option[String] = None
+  for _ in 0..<2000 {
+    let cur = st.snapshot_rows_read()
+    if cur > max_rows { max_rows = cur }
+    match builders_search::hist_step_prod(st, db, client, finder, false) {
+      builders_search::HistStepResult::Yielded => ()
+      builders_search::HistStepResult::Finished(g) => { out = g; break }
+      builders_search::HistStepResult::Failed(e) => panic("hist_step_prod failed: " + e)
+    }
+  }
+  (out, max_rows)
+}
+
+test "parity(search-history-candidates): 128-row bounded paging, overlapping temp snapshots, full-order query_only fallback, retryable close, and >2^53 last_active_at" {
+  let dir = sph_tmp("candidates")
+  let prof = dir + "/profile"
+  debug_assert(station_sys::mkdir_p(prof + "/projects/-w"), "mkdir projects")
+  sph_write(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"home\":\"profile\",\"runtime\":\"claude\"}]}")
+  sph_write(prof + "/projects/-w/newest.jsonl", sph_assistant_line("needle") + sph_assistant_line("needle"))
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+
+  // 1. 513 sessions: early/boundary hits read <= 128 rows; already-cancelled reads 0; overlapping snapshots isolated; cancel cleans temp table.
+  let db = sph_open_mem()
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<513 {
+          let k = "s-" + i.to_string()
+          let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','t','claude','cc','/w',?1,?2,?2,'mine')", [base_codec::json_str(k), base_codec::json_int(i)])?
+        }
+        let _ = t.run("UPDATE sessions SET runtime_session_id='newest' WHERE key='s-512'", [])?
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 513 sessions",
+  )
+  let asker = builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }
+  let (found1, read1) = sph_run_hist(db, dir, ["needle"], asker, 1, 0)
+  debug_assert(sph_parse_hit_sessions(found1).join(",") == "s-512" && found1.unwrap_or("").contains("\"more\":true"), "early hit s-512")
+  debug_assert(read1 <= 128 && sph_temp_count(db, "history_session_snapshot_") == 0, "early hit <= 128 rows & cleaned")
+
+  let client = builders_core::ShellClient::new()
+  let finder = locate::Finder::new(client, "/")
+  let st_cancel0 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 1, 0, host_shim::now_ms())
+  match builders_search::hist_step_prod(st_cancel0, db, client, finder, true) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("the search took too long"), "cancel0 err: " + e)
+    _ => panic("expected immediate cancel")
+  }
+  debug_assert(st_cancel0.snapshot_rows_read() == 0 && sph_temp_count(db, "history_session_snapshot_") == 0, "cancel0 reads 0")
+
+  let st_a = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 1, 0, host_shim::now_ms())
+  let st_b = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 1, 0, host_shim::now_ms())
+  match builders_search::hist_step_prod(st_a, db, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("a") }
+  match builders_search::hist_step_prod(st_b, db, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("b") }
+  debug_assert(sph_temp_count(db, "history_session_snapshot_") == 2, "2 overlapping snapshots")
+  let mut res_a : Option[String] = None
+  let mut res_b : Option[String] = None
+  for _ in 0..<200 {
+    if res_a is None {
+      match builders_search::hist_step_prod(st_a, db, client, finder, false) {
+        builders_search::HistStepResult::Finished(g) => res_a = g
+        builders_search::HistStepResult::Yielded => ()
+        builders_search::HistStepResult::Failed(e) => panic("st_a: " + e)
+      }
+    }
+    if res_b is None {
+      match builders_search::hist_step_prod(st_b, db, client, finder, false) {
+        builders_search::HistStepResult::Finished(g) => res_b = g
+        builders_search::HistStepResult::Yielded => ()
+        builders_search::HistStepResult::Failed(e) => panic("st_b: " + e)
+      }
+    }
+    if res_a.is_some() && res_b.is_some() { break }
+  }
+  debug_assert(res_a == res_b && sph_temp_count(db, "history_session_snapshot_") == 0, "overlapping agree & clean")
+
+  let st_c = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 1, 0, host_shim::now_ms())
+  match builders_search::hist_step_prod(st_c, db, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("c") }
+  debug_assert(sph_temp_count(db, "history_session_snapshot_") == 1, "snapshot exists before cancel")
+  match builders_search::hist_step_prod(st_c, db, client, finder, true) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("the search took too long"), "c err")
+    _ => panic("expected cancel after snapshot")
+  }
+  debug_assert(sph_temp_count(db, "history_session_snapshot_") == 0, "dropped on cancel")
+
+  debug_assert(db.exec("UPDATE sessions SET runtime_session_id=NULL WHERE key='s-512'; UPDATE sessions SET runtime_session_id='newest' WHERE key='s-385'").is_ok(), "s-385")
+  let (found_b, read_b) = sph_run_hist(db, dir, ["needle"], asker, 1, 0)
+  debug_assert(sph_parse_hit_sessions(found_b).join(",") == "s-385" && read_b <= 128, "boundary hit s-385 <= 128 rows")
+
+  // Retryable close(): DROP failing under PRAGMA query_only=ON retains table name so retry after query_only=OFF truly drops it!
+  let snap_retry = match builders_search::HistorySessionSnapshot::open(db, asker) { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(snap_retry.is_temp() && sph_temp_count(db, "history_session_snapshot_") == 1, "retry snap created")
+  debug_assert(db.exec("PRAGMA query_only=ON").is_ok(), "ro on")
+  snap_retry.close()
+  debug_assert(snap_retry.is_temp() && sph_temp_count(db, "history_session_snapshot_") == 1, "failed DROP preserves table for retry")
+  debug_assert(db.exec("PRAGMA query_only=OFF").is_ok(), "ro off")
+  snap_retry.close()
+  debug_assert(!snap_retry.is_temp() && sph_temp_count(db, "history_session_snapshot_") == 0, "retried close() truly drops temp table")
+  db.close()
+
+  // 2. Dual-connection full ordered row-by-row parity (key/workspace/cwd/title) + PRAGMA query_only=ON full ordered parity.
+  let db_path = dir + "/candidates.db"
+  let writer = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = writer.exec("PRAGMA synchronous = OFF;")
+  debug_assert(station_store::init_schema(writer, 1).is_ok(), "init writer")
+  debug_assert(
+    writer.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<320 {
+          let ws_j = if i % 7 == 0 { base_codec::json_str("other") } else if i % 4 == 0 { base_codec::json_str("*") } else if i % 4 == 1 { base_codec::json_null() } else { base_codec::json_str("mine") }
+          let conn = if i % 2 == 1 { "ember" } else { "slack" }
+          let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,created_at,last_active_at,ws) VALUES(?1,?2,'t','claude','cc',?3,?1,?4,?5,?6,?7)", [base_codec::json_str("s-" + i.to_string()), base_codec::json_str(conn), base_codec::json_str("/w-" + i.to_string()), base_codec::json_str("title-" + i.to_string()), base_codec::json_int(i), base_codec::json_int(i % 3), ws_j])?
+        }
+        let _ = t.run("UPDATE sessions SET archived_at=1 WHERE key='s-1'", [])?
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 320 sessions",
+  )
+  let reader = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let home_asker = builders_search::Asker::{ workspace: "mine", home: true, scopes: [] }
+  let orig_sigs = sph_ref_sigs(reader, home_asker)
+  let snap1 = match builders_search::HistorySessionSnapshot::open(reader, home_asker) { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(snap1.is_temp() && snap1.len() == orig_sigs.length(), "snap1 len matches")
+  debug_assert(writer.exec("UPDATE sessions SET ws='other', title='changed' WHERE key='s-1'").is_ok(), "mutate s-1")
+  let after_sigs = sph_ref_sigs(reader, home_asker)
+  let snap2 = match builders_search::HistorySessionSnapshot::open(reader, home_asker) { Ok(s) => s; Err(e) => panic(e) }
+  let sigs1 = sph_drain_sigs(snap1)
+  let sigs2 = sph_drain_sigs(snap2)
+  debug_assert(sigs1.join("\n") == orig_sigs.join("\n"), "snap1 exact row-by-row order & fields match original")
+  debug_assert(sigs2.join("\n") == after_sigs.join("\n"), "snap2 exact row-by-row order & fields match post-update")
+  snap1.close()
+  snap2.close()
+  debug_assert(sph_temp_count(reader, "history_session_snapshot_") == 0, "reader cleaned")
+
+  // Nested read tx + PRAGMA query_only=ON full row-by-row ordered parity (reversing fallback order MUST fail!).
+  let tx_len = reader.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> String { e.message },
+    fn() -> Result[Int, String] {
+      let snap_tx = builders_search::HistorySessionSnapshot::open(reader, home_asker)?
+      let n = snap_tx.len()
+      snap_tx.close()
+      Ok(n)
+    },
+  )
+  match tx_len { Ok(n) => debug_assert(n > 128, "in-tx snapshot"); Err(e) => panic(e) }
+  debug_assert(reader.exec("PRAGMA query_only=ON").is_ok(), "query_only on")
+  let snap_ro = match builders_search::HistorySessionSnapshot::open(reader, home_asker) { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(!snap_ro.is_temp(), "query_only uses direct fallback")
+  let sigs_ro = sph_drain_sigs(snap_ro)
+  debug_assert(sigs_ro.join("\n") == after_sigs.join("\n"), "query_only fallback MUST preserve exact row-by-row order & fields")
+  snap_ro.close()
+  reader.close()
+  writer.close()
+
+  // 3. Ordering by last_active_at > 2^53 (9007199254740993).
+  let db_big = sph_open_mem()
+  debug_assert(db_big.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('large','ember','t','claude','cc','/w','l',1,9007199254740993,'mine'),('ordinary','ember','t','claude','cc','/w','o',1,1,'mine')").is_ok(), "seed big ts")
+  let snap_big = match builders_search::HistorySessionSnapshot::open(db_big, asker) { Ok(s) => s; Err(e) => panic(e) }
+  let big_sigs = sph_drain_sigs(snap_big)
+  snap_big.close()
+  debug_assert(big_sigs.length() == 2 && big_sigs[0].starts_with("\"large\"|") && big_sigs[1].starts_with("\"ordinary\"|"), "64-bit timestamp sorts first")
+  db_big.close()
+  host_native::release_shell()
+}
+
+test "parity(search-history-scope): sessions_by_connect EXPLAIN, real VM-step 2-of-5002 bound, and activity/insertion ordering" {
+  let dir = sph_tmp("scope")
+  let prof = dir + "/profile"
+  debug_assert(station_sys::mkdir_p(prof + "/projects/-w"), "mkdir projects")
+  sph_write(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"home\":\"profile\",\"runtime\":\"claude\"}]}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+
+  // 1. Compare real SQLite VM steps for 2 mine + 0 other vs 2 mine + 5000 other: proves only 2/5002 rows are visited!
+  let db = sph_open_mem()
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s-0','slack','t','claude','cc','/w','s-0',0,0,'mine'),('s-1','ember','t','claude','cc','/w','s-1',1,1,'mine')").is_ok(), "seed 2 mine")
+  let asker = builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }
+  let measure_snap_vm = fn() -> (Int, Int) {
+    let vm_out = [0]
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+      if sql.contains("CREATE TEMP TABLE history_session_snapshot_") { vm_out[0] = vm }
+    }))
+    let s = match builders_search::HistorySessionSnapshot::open(db, asker) { Ok(x) => x; Err(e) => panic(e) }
+    db.set_query_observer(None)
+    let n = s.len()
+    s.close()
+    (n, vm_out[0])
+  }
+  let (n2, vm2) = measure_snap_vm()
+  debug_assert(n2 == 2 && vm2 > 0, "2 visible rows baseline")
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 2..<5002 {
+          let conn = if n % 2 == 1 { "ember" } else { "slack" }
+          let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,'t','claude','cc','/w',?1,?3,?3,'other')", [base_codec::json_str("s-" + n.to_string()), base_codec::json_str(conn), base_codec::json_int(n)])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 5000 other sessions",
+  )
+  let (n5002, vm5002) = measure_snap_vm()
+  debug_assert(n5002 == 2, "still exactly 2 visible sessions")
+  debug_assert(vm5002 <= vm2 + 120, "5000 other-workspace sessions must not be scanned: vm2=" + vm2.to_string() + " vm5002=" + vm5002.to_string())
+
+  let plan_rows = match db.all("EXPLAIN QUERY PLAN " + builders_search::history_session_snapshot_sql(), [base_codec::json_str("mine"), base_codec::json_int(0)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let plan_parts : Array[String] = []
+  for r in plan_rows { match r.get("detail") { Some(Str(s)) => plan_parts.push(s); _ => () } }
+  debug_assert(plan_parts.join("\n").contains("SEARCH s USING INDEX sessions_by_connect (connect=? AND ws=?)"), "sessions_by_connect plan")
+
+  let client = builders_core::ShellClient::new()
+  let finder = locate::Finder::new(client, "/")
+  let now = host_shim::now_ms()
+  let st_exp = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, now, until_ms=Some(now - 1L))
+  match builders_search::hist_step_prod(st_exp, db, client, finder, false) {
+    builders_search::HistStepResult::Finished(Some(grp)) => debug_assert(grp.contains("\"hits\":[]") && grp.contains("\"more\":true") && grp.contains("\"left\":2"), "expired left=2: " + grp)
+    _ => panic("expected Finished(Some(partial))")
+  }
+  db.close()
+
+  // 2. Activity & insertion order across home/non-home/public/old/archived sessions + pagination.
+  let db2 = sph_open_mem()
+  for item in [("mine-a", "ember", Some("mine"), 20), ("other", "ember", Some("other"), 100), ("public", "slack", Some("*"), 30), ("old", "slack", None, 20), ("mine-b", "slack", Some("mine"), 20)] {
+    let (k, conn, ws, at) = item
+    let ws_j = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+    debug_assert(db2.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,ws) VALUES(?1,?2,'t','claude','cc','/w',?1,?3,?3,?1,?4)", [base_codec::json_str(k), base_codec::json_str(conn), base_codec::json_int(at), ws_j]).is_ok(), "insert " + k)
+    sph_write(prof + "/projects/-w/" + k + ".jsonl", sph_assistant_line("needle " + k))
+  }
+  debug_assert(db2.exec("UPDATE sessions SET archived_at=1 WHERE key='mine-b'").is_ok(), "archive mine-b")
+
+  let look = fn(ws : String, is_home : Bool, limit : Int, offset : Int) -> (Array[String], Bool) {
+    let (g, _) = sph_run_hist(db2, dir, ["needle"], builders_search::Asker::{ workspace: ws, home: is_home, scopes: [] }, limit, offset)
+    (sph_parse_hit_sessions(g), g.unwrap_or("").contains("\"more\":true"))
+  }
+  debug_assert(look("mine", true, 10, 0).0.join(",") == "public,mine-a,old,mine-b", "home order")
+  debug_assert(look("mine", false, 10, 0).0.join(",") == "public,mine-a,mine-b", "non-home order")
+  debug_assert(look("*", false, 10, 0).0.join(",") == "public", "wildcard order")
+  let (h4, m4) = look("mine", true, 2, 1)
+  debug_assert(h4.join(",") == "mine-a,old" && m4, "paged order")
+  db2.close()
+  host_native::release_shell()
+}
+
+test "parity(search-history-sources-bounded): 129-probe + 128-paged history_runtime_snapshot cleanup, P10 cancel & visibility abort, and step numbering" {
+  let dir = sph_tmp("sources-bounded")
+  let prof = dir + "/profile"
+  debug_assert(station_sys::mkdir_p(prof + "/projects/-w"), "mkdir projects")
+  sph_write(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"home\":\"profile\",\"runtime\":\"claude\"}]}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let asker = builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }
+  let client = builders_core::ShellClient::new()
+  let finder = locate::Finder::new(client, "/")
+
+  // 1. 513 sources: paged via history_runtime_snapshot_<id> (reads <= 128 rows before P10 yield), cancel drops BOTH temp tables!
+  let db1 = sph_open_mem()
+  debug_assert(db1.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('one','ember','t','claude','cc','/w','t',1,1,'mine')").is_ok(), "s1")
+  debug_assert(
+    db1.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<513 {
+          let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',?1,'cc',?2,'claude')", [base_codec::json_str("source-" + i.to_string()), base_codec::json_int(i)])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 513 sources",
+  )
+  let probe_rows = [0]
+  let page_calls = [0]
+  let page_rows = [0]
+  db1.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+      if sql.contains("FROM sessions s CROSS JOIN runtime_sessions r") && !sql.starts_with("CREATE TEMP TABLE") {
+        probe_rows[0] = rows
+      }
+      if sql.contains("FROM temp.history_runtime_snapshot_") {
+        page_calls[0] = page_calls[0] + 1
+        page_rows[0] = page_rows[0] + rows
+      }
+    }),
+  )
+  let st1 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, host_shim::now_ms())
+  match builders_search::hist_step_prod(st1, db1, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("p12") }
+  match builders_search::hist_step_prod(st1, db1, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("p10") }
+  db1.set_query_observer(None)
+  debug_assert(probe_rows[0] == 129, "probe query must return exactly 129 rows (LIMIT 129), got " + probe_rows[0].to_string())
+  debug_assert(page_calls[0] == 1 && page_rows[0] == 128 && st1.runtime_sources_rows_read() == 128, "exactly 1 page of 128 rows fetched before P10 yield, got calls=" + page_calls[0].to_string() + " rows=" + page_rows[0].to_string())
+  debug_assert(sph_temp_count(db1, "history_runtime_snapshot_") == 1, "runtime snapshot table active during P10 pause")
+  match builders_search::hist_step_prod(st1, db1, client, finder, true) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("the search took too long"), "cancel p10: " + e)
+    _ => panic("expected cancel at P10")
+  }
+  debug_assert(sph_temp_count(db1, "history_runtime_snapshot_") == 0 && sph_temp_count(db1, "history_session_snapshot_") == 0, "0 temp snapshots left after P10 cancel")
+
+  // Verify query_only=ON fallback on HistoryRuntimeSources directly.
+  debug_assert(db1.exec("PRAGMA query_only=ON").is_ok(), "ro on")
+  let rs_ro = match locate::HistoryRuntimeSources::open(db1, base_codec::json_str("one")) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(!rs_ro.is_temp() && rs_ro.rows_read_count() == 513, "query_only fallback reads all 513 inline without temp table")
+  rs_ro.close()
+  debug_assert(db1.exec("PRAGMA query_only=OFF").is_ok(), "ro off")
+  db1.close()
+
+  // 2. 140 sources: mid-lookup visibility abort drops history_runtime_snapshot_%.
+  let db2 = sph_open_mem()
+  debug_assert(db2.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('one','ember','t','claude','cc','/w','t',1,1,'mine')").is_ok(), "s2")
+  debug_assert(
+    db2.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<140 {
+          let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',?1,'cc',?2,'claude')", [base_codec::json_str("source-" + i.to_string()), base_codec::json_int(i)])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 140 sources",
+  )
+  let st2 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, host_shim::now_ms())
+  match builders_search::hist_step_prod(st2, db2, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("p12") }
+  match builders_search::hist_step_prod(st2, db2, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("p10") }
+  debug_assert(sph_temp_count(db2, "history_runtime_snapshot_") == 1, "runtime snapshot active before move")
+  debug_assert(db2.exec("UPDATE sessions SET ws='other' WHERE key='one'").is_ok(), "move one")
+  match builders_search::hist_step_prod(st2, db2, client, finder, false) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("session changed while searching"), "move p10: " + e)
+    _ => panic("expected visibility abort at P10")
+  }
+  debug_assert(sph_temp_count(db2, "history_runtime_snapshot_") == 0 && sph_temp_count(db2, "history_session_snapshot_") == 0, "0 temp snapshots left after P10 move")
+  db2.close()
+
+  // 3. <= 128 sources uses 129-probe inline fast path (0 temp tables) and keeps order when current runtime is older.
+  let db3 = sph_open_mem()
+  debug_assert(db3.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,ws) VALUES('one','ember','t','claude','cc','/w','t',1,1,'old','mine')").is_ok(), "s3")
+  debug_assert(db3.exec("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','old','cc',1,'claude'),('one','new','cc',2,'claude')").is_ok(), "rs3")
+  let rs3 = match locate::HistoryRuntimeSources::open(db3, base_codec::json_str("one")) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(!rs3.is_temp() && sph_temp_count(db3, "history_runtime_snapshot_") == 0, "small history uses 129-probe inline path without temp table")
+  rs3.close()
+  sph_write(prof + "/projects/-w/old.jsonl", sph_assistant_line("needle old"))
+  sph_write(prof + "/projects/-w/new.jsonl", sph_assistant_line("introduction") + sph_assistant_line("needle new"))
+  let (g3, _) = sph_run_hist(db3, dir, ["needle"], asker, 5, 0)
+  let p3 = sph_parse_hit_pairs(g3)
+  debug_assert(p3.length() == 2 && p3[0].0 == 2 && p3[0].1 == "needle old" && p3[1].0 == 1 && p3[1].1 == "needle new" && g3.unwrap_or("").contains("\"more\":false"), "older current step numbering")
+  db3.close()
+
+  // 4. Step numbers across paged 140-source snapshot with missing files.
+  let db4 = sph_open_mem()
+  debug_assert(db4.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,ws) VALUES('one','ember','t','claude','cc','/w','t',1,1,'source-0','mine')").is_ok(), "s4")
+  debug_assert(
+    db4.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<140 {
+          let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',?1,'cc',?2,'claude')", [base_codec::json_str("source-" + i.to_string()), base_codec::json_int(i)])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 140 sources for pages",
+  )
+  sph_write(prof + "/projects/-w/source-70.jsonl", sph_assistant_line("needle middle"))
+  sph_write(prof + "/projects/-w/source-139.jsonl", sph_assistant_line("needle last"))
+  sph_write(prof + "/projects/-w/source-0.jsonl", sph_assistant_line("needle current"))
+  let (g4, _) = sph_run_hist(db4, dir, ["needle"], asker, 5, 0)
+  let p4 = sph_parse_hit_pairs(g4)
+  debug_assert(p4.length() == 3 && p4[0].0 == 2 && p4[0].1 == "needle current" && p4[1].0 == 1 && p4[1].1 == "needle last" && p4[2].0 == 0 && p4[2].1 == "needle middle" && g4.unwrap_or("").contains("\"more\":false"), "missing-file paged numbering")
+  debug_assert(sph_temp_count(db4, "history_runtime_snapshot_") == 0, "runtime snapshot dropped after completion")
+  db4.close()
+
+  // 5. Failed DROP under PRAGMA query_only=ON retains ownership across session advance until retried cleanup().
+  let db5 = sph_open_mem()
+  debug_assert(db5.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','t','claude','cc','/w','t1',20,20,'mine'),('s2','ember','t','claude','cc','/w','t2',10,10,'mine')").is_ok(), "s5")
+  debug_assert(
+    db5.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<140 {
+          let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s1',?1,'cc',?2,'claude')", [base_codec::json_str("src-" + i.to_string()), base_codec::json_int(i)])?
+        }
+        let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s2','only','cc',1,'claude')", [])?
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed s1(140) + s2(1)",
+  )
+  let st5 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, host_shim::now_ms())
+  // P12 on s1 -> P10 on s1 (creates history_runtime_snapshot_*)
+  match builders_search::hist_step_prod(st5, db5, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("s5 p12") }
+  match builders_search::hist_step_prod(st5, db5, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("s5 p10") }
+  debug_assert(sph_temp_count(db5, "history_runtime_snapshot_") == 1, "s1 runtime snapshot active")
+  debug_assert(db5.exec("PRAGMA query_only=ON").is_ok(), "s5 ro on")
+  // Advance through rest of s1 into s2 while query_only=ON (DROP fails, ownership must remain in pending_runtime_drops!)
+  for _ in 0..<20 {
+    match builders_search::hist_step_prod(st5, db5, client, finder, false) {
+      builders_search::HistStepResult::Yielded => ()
+      builders_search::HistStepResult::Finished(_) => break
+      builders_search::HistStepResult::Failed(e) => panic("s5 unexpected fail: " + e)
+    }
+  }
+  debug_assert(sph_temp_count(db5, "history_runtime_snapshot_") == 1, "temp table survived failed DROP under query_only=ON")
+  debug_assert(db5.exec("PRAGMA query_only=OFF").is_ok(), "s5 ro off")
+  st5.close_runtime_sources()
+  st5.close_snapshot()
+  debug_assert(sph_temp_count(db5, "history_runtime_snapshot_") == 0 && sph_temp_count(db5, "history_session_snapshot_") == 0, "retried cleanup drops all pending runtime & session temp tables")
+  db5.close()
+  host_native::release_shell()
+
+  // 6. Upkeep `dispatch_upkeep_route` isolates `Search` onto its own short-lived connection:
+  //    Mark(real non-empty HandedToken, delivered_at=123) -> query_only=ON Search -> Confirm returns 1
+  //    and delivered_at stays 123 (never cleared by recover_handed), while next Search sees 0 temp tables.
+  let qonly_path = dir + "/qonly-close.db"
+  let db_seed = match sql_db::Db::create(qonly_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db_seed.exec("PRAGMA synchronous = OFF;")
+  debug_assert(station_store::init_schema(db_seed, 1).is_ok(), "qonly init")
+  debug_assert(
+    db_seed.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','t','claude','cc','/w','s1',1,100,'mine')", [])?
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'chat','ember','s1',1,'s1')", [])?
+        let _ = t.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1','message','person','lin@example.com','hi',10)", [])?
+        let _ = t.run("INSERT INTO deliveries(session,thread,n,delivered_at) VALUES('s1',1,1,NULL)", [])?
+        for i in 0..<130 {
+          let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s1',?1,'cc',?2,'claude')", [base_codec::json_str("q-" + i.to_string()), base_codec::json_int(i + 1)])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "qonly seed",
+  )
+  db_seed.close()
+
+  let journal_db = match open_journal(qonly_path) { Ok(d) => d; Err(e) => panic("open_journal: " + e) }
+  let marked = match mark_handed(journal_db, "s1", "att-1", 123L, [HandedToken::{ thread: 1L, n: 1L, apart: false }]) {
+    Ok(n) => n
+    Err(e) => panic("mark_handed: " + e.message)
+  }
+  debug_assert(marked == 1, "mark_handed marked 1 delivery")
+
+  let stop6 = host_runtime::CancelToken::new()
+  let viewer6 = UpkeepViewer::{ workspace: "mine", home: false, scopes: ImmArray::from_array([]), email: "lin@example.com", lang: "en", manage: false }
+  let noop_read = fn(_p : String) -> Result[String, String] { Err("enoent") }
+  let noop_files = fn(_v : UpkeepViewer, _ws : Array[String], _l : Int, _t : host_runtime::CancelToken, _d : Int64) -> Result[Option[base_codec::Json], String] { Ok(None) }
+  let noop_log = fn(_m : String) -> Unit { () }
+  let flipped_ro = [false]
+  let search_db1_closed = [false]
+  let mut search_db1_ref : Option[sql_db::Db] = None
+  let req_search = UpkeepRequest::Search(viewer6, "{\"query\":\"needle\",\"kinds\":[\"history\"]}")
+  let res1 = dispatch_upkeep_route(journal_db, qonly_path, req_search, fn(cur : sql_db::Db, rreq : UpkeepRequest) -> Result[String, String] {
+    search_db1_ref = Some(cur)
+    cur.set_query_observer(
+      Some(fn(s : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+        if !flipped_ro[0] && s.contains("history_runtime_snapshot_") && s.starts_with("SELECT ") {
+          flipped_ro[0] = true
+          debug_assert(cur.exec("PRAGMA query_only=ON").is_ok(), "flip query_only=ON on search_db")
+        }
+      }),
+    )
+    match rreq {
+      Search(v, raw) => run_local_search_with(cur, dir, stop6, v, raw, noop_read, noop_files, noop_log)
+      _ => Err("unexpected")
+    }
+  })
+  debug_assert(res1.is_ok() && flipped_ro[0], "first Search succeeded after query_only=ON")
+  match search_db1_ref {
+    Some(sdb) => search_db1_closed[0] = sdb.is_closed()
+    None => ()
+  }
+  debug_assert(search_db1_closed[0] && !journal_db.is_closed(), "Search closed its dedicated short connection while journal_db stayed open")
+
+  let confirmed = match confirm_handed(journal_db, "s1", "att-1") {
+    Ok(n) => n
+    Err(e) => panic("confirm_handed: " + e.message)
+  }
+  let delivered_at = match journal_db.first("SELECT delivered_at FROM deliveries WHERE session='s1' AND thread=1 AND n=1", []) {
+    Ok(Some(r)) => match r.get("delivered_at") { Some(Num(n, _)) => n.to_int64(); _ => -1L }
+    _ => -1L
+  }
+  debug_assert(confirmed == 1 && delivered_at == 123L, "Confirm must return 1 and preserve delivered_at=123 after dirty Search")
+
+  let temp_before2 = [-1]
+  let temp_after2 = [-1]
+  let res2 = dispatch_upkeep_route(journal_db, qonly_path, req_search, fn(cur : sql_db::Db, rreq : UpkeepRequest) -> Result[String, String] {
+    temp_before2[0] = sph_temp_count(cur, "history_")
+    let out = match rreq {
+      Search(v, raw) => run_local_search_with(cur, dir, stop6, v, raw, noop_read, noop_files, noop_log)
+      _ => Err("unexpected")
+    }
+    temp_after2[0] = sph_temp_count(cur, "history_")
+    out
+  })
+  debug_assert(res2.is_ok() && temp_before2[0] == 0 && temp_after2[0] == 0, "second Search runs on fresh connection with 0 leaked temp tables")
+  journal_db.close()
+  journal_db.close()
+}
+
+test "parity(search-history-visibility): abort on concurrent workspace move, session delete, timed-out move, and post-hit move (completed & timed-out)" {
+  let dir = sph_tmp("visibility")
+  let prof = dir + "/profile"
+  debug_assert(station_sys::mkdir_p(prof + "/projects/-w"), "mkdir projects")
+  sph_write(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"home\":\"profile\",\"runtime\":\"claude\"}]}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let asker = builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }
+  let client = builders_core::ShellClient::new()
+  let finder = locate::Finder::new(client, "/")
+
+  let make_vis_db = fn(keys : Array[String]) -> sql_db::Db {
+    let db = sph_open_mem()
+    for i in 0..<keys.length() {
+      let k = keys[i]
+      let at = 100 - i
+      debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,ws) VALUES(?1,'ember','t','claude','cc','/w',?1,?2,?2,?1,'mine')", [base_codec::json_str(k), base_codec::json_int(at)]).is_ok(), "seed " + k)
+      sph_write(prof + "/projects/-w/" + k + ".jsonl", sph_assistant_line("needle " + k))
+    }
+    db
+  }
+
+  // 1. Move before read.
+  let db1 = make_vis_db(["moving"])
+  let st1 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, host_shim::now_ms())
+  match builders_search::hist_step_prod(st1, db1, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("y1") }
+  debug_assert(db1.exec("UPDATE sessions SET ws='other' WHERE key='moving'").is_ok(), "move1")
+  match builders_search::hist_step_prod(st1, db1, client, finder, false) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("session changed while searching"), "err1: " + e)
+    _ => panic("expected move abort")
+  }
+  db1.close()
+
+  // 2. Delete before read.
+  let db2 = make_vis_db(["moving"])
+  let st2 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, host_shim::now_ms())
+  match builders_search::hist_step_prod(st2, db2, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("y2") }
+  debug_assert(db2.exec("DELETE FROM sessions WHERE key='moving'").is_ok(), "del2")
+  match builders_search::hist_step_prod(st2, db2, client, finder, false) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("session changed while searching"), "err2: " + e)
+    _ => panic("expected delete abort")
+  }
+  db2.close()
+
+  // 3. Timed-out pre-read move.
+  let db3 = make_vis_db(["moving"])
+  let now3 = host_shim::now_ms()
+  let st3 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, now3, until_ms=Some(now3 + 10L))
+  match builders_search::hist_step_prod(st3, db3, client, finder, false, now_override=Some(fn() -> Int64 { now3 })) { builders_search::HistStepResult::Yielded => (); _ => panic("y3") }
+  debug_assert(db3.exec("UPDATE sessions SET ws='other' WHERE key='moving'").is_ok(), "move3")
+  match builders_search::hist_step_prod(st3, db3, client, finder, false, now_override=Some(fn() -> Int64 { now3 + 100L })) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("session changed while searching"), "err3: " + e)
+    _ => panic("expected timed-out check_visible abort")
+  }
+  db3.close()
+
+  // 4. Completed post-hit move (recheck_hits).
+  let db4 = make_vis_db(["moving", "other"])
+  let st4 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, host_shim::now_ms())
+  match builders_search::hist_step_prod(st4, db4, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("y4a") }
+  match builders_search::hist_step_prod(st4, db4, client, finder, false) { builders_search::HistStepResult::Yielded => (); _ => panic("y4b") }
+  debug_assert(db4.exec("UPDATE sessions SET ws='other' WHERE key='moving'").is_ok(), "move4")
+  match builders_search::hist_step_prod(st4, db4, client, finder, false) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("session changed while searching"), "err4: " + e)
+    _ => panic("expected completed recheck_hits abort")
+  }
+  db4.close()
+
+  // 5. Timed-out post-hit move (partial_result_with -> recheck_hits).
+  let db5 = make_vis_db(["moving", "other"])
+  let now5 = host_shim::now_ms()
+  let st5 = builders_search::HistoriesStepper::new(dir, "/", ["needle"], asker, 5, 0, now5, until_ms=Some(now5 + 10L))
+  match builders_search::hist_step_prod(st5, db5, client, finder, false, now_override=Some(fn() -> Int64 { now5 })) { builders_search::HistStepResult::Yielded => (); _ => panic("y5a") }
+  match builders_search::hist_step_prod(st5, db5, client, finder, false, now_override=Some(fn() -> Int64 { now5 })) { builders_search::HistStepResult::Yielded => (); _ => panic("y5b") }
+  debug_assert(db5.exec("UPDATE sessions SET ws='other' WHERE key='moving'").is_ok(), "move5")
+  match builders_search::hist_step_prod(st5, db5, client, finder, false, now_override=Some(fn() -> Int64 { now5 + 100L })) {
+    builders_search::HistStepResult::Failed(e) => debug_assert(e.contains("session changed while searching"), "err5: " + e)
+    _ => panic("expected timed-out recheck_hits abort")
+  }
+  db5.close()
+  host_native::release_shell()
+}

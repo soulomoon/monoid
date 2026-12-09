@@ -300,8 +300,13 @@ test("the pages share a chat (its starter or a manager) and say which station to
     return [a.status, JSON.parse(String(a.body))] as const;
   };
   const to = [{ workspace: W2, name: "Home", stations: [{ id: P, name: "laptop" }] }];
-  assert.equal((await ask("b@x", "member", "PUT", "/sessions/s1/xshare", { to, write: false }))[0], 403);
-  assert.equal((await ask("a@x", "member", "PUT", "/sessions/nope/xshare", { to, write: false }))[0], 404);
+  const notStarter = await ask("b@x", "member", "PUT", "/sessions/s1/xshare", { to, write: false });
+  assert.equal(notStarter[0], 403);
+  assert.deepEqual(notStarter[1].errorCode, { key: "station.refused.share.starterOnly" });
+  const noChat = await ask("a@x", "member", "PUT", "/sessions/nope/xshare", { to, write: false });
+  assert.equal(noChat[0], 404);
+  assert.deepEqual(noChat[1].errorCode, { key: "station.refused.xshare.noChat" });
+  assert.equal(noChat[1].error, "no chat goes by nope on this station: share the chat from its own page");
   assert.equal((await ask("a@x", "member", "PUT", "/sessions/s1/xshare", { to: [{ workspace: W1, name: "self", stations: [{ id: P, name: "x" }] }], write: false }))[0], 400);
   const [status, body] = await ask("a@x", "member", "PUT", "/sessions/s1/xshare", { to, write: true });
   assert.equal(status, 200);
@@ -317,6 +322,25 @@ test("the pages share a chat (its starter or a manager) and say which station to
   assert.deepEqual(await ask("c@x", "admin", "PUT", "/sessions/s1/xshare", { to: [], write: false }), [200, { xshare: null }]);
   assert.equal(threadView(reader, { sub: "a", email: "a@x", name: "A", role: "member", workspace: W1, device: "d" }, String(chat.id), "en").xshare, null);
   assert.equal(chats(reader, viewer, false).find((r: any) => r.id === "s1")?.xshare, undefined);
+  // Each other refusal of the route says its code between the error and the end of the body.
+  const raw = async (email: string, role: string, body: unknown, key = "s1") => {
+    const viewer = { sub: email, email, name: email, role, workspace: W1, device: "d" };
+    const a = await admin.handle({ method: "PUT", path: `/sessions/${key}/xshare`, query: [], headers: {}, body: Buffer.from(JSON.stringify(body)), viewer, lang: "en" } as any);
+    return [a.status, String(a.body)] as const;
+  };
+  const refusal = (status: number, error: string, key: string) => [status, JSON.stringify({ error, errorCode: { key: `station.refused.${key}` } })];
+  // A share kept for a key no chat goes by any more is stopped by a manager alone.
+  store.setChatShare("gone", [{ workspace: W2, name: "Home" }], false, "a@x");
+  assert.deepEqual(await raw("b@x", "member", { to: [] }, "gone"), refusal(403, "only a workspace owner or admin may stop this share", "xshare.stopManagersOnly"));
+  // A conversation the key does not give is not shared by itself.
+  assert.deepEqual(await raw("a@x", "member", { to, write: false, thread: 9999 }), refusal(409, "this conversation cannot be shared by itself: it goes by an agent of another chat; start a chat for this work and share it", "xshare.notItself"));
+  // A key whose agent goes by two conversations, none named: a core from before is told to update.
+  const second = store.openThread("ember", "CHAT", "2.2", null, "a@x");
+  store.joinThread(second.id, "s1", "ds");
+  assert.deepEqual(await raw("a@x", "member", { to, write: false }), refusal(409, "this chat's agent goes by more than one conversation: update the app to share it", "xshare.updateApp"));
+  // One chat shared, the other asked for: the first is stopped first.
+  assert.equal((await raw("a@x", "member", { to, write: false, thread: chat.id }))[0], 200);
+  assert.deepEqual(await raw("a@x", "member", { to, write: false, thread: second.id }), refusal(409, "another chat of this agent is shared: stop sharing that one first", "xshare.otherShared"));
   // Any member says this workspace takes chats from a station of another.
   assert.deepEqual(await ask("b@x", "member", "PUT", "/xshare/hosts", { workspace: W2, name: "Home", station: P, stationName: "laptop" }), [200, { ok: true }]);
   assert.equal((await ask("b@x", "member", "PUT", "/xshare/hosts", { workspace: W1, name: "self", station: P }))[0], 400);
@@ -1557,6 +1581,55 @@ test("overlapping share update and stop on the same chat serialize cleanly witho
   await assert.rejects(
     x.outside(P, { method: "session.read", as: W2, tool: "chat_read", args: { chat: "chatA" } }, W1),
     /shares no chat with your workspace/,
+  );
+  await x.close();
+});
+
+test("updating share recipients preserves existing roster when untouched recipient omits stations, still rejects new empty recipient", async () => {
+  const w1 = new Roster(W1, "Alpha", [{ id: X, name: "studio" }]);
+  const dir = mkdtempSync(join(tmpdir(), "stillfail-xshare-preserve-"));
+  const shares = new Shares();
+  const x = new ChatShares({
+    data: dir,
+    store: shares as any,
+    cloud: w1.cloudFor(X),
+    ask: async () => ({ ok: true }),
+    link: (c) => `https://app.still.fail/o/${W1}/${X}/${c}`,
+    title: (c) => c,
+    touches: (r) => {
+      const m = String(r.method ?? "");
+      if (m === "session.read") return [String((r.args as any)?.chat ?? "")];
+      return [String(r.to ?? "")];
+    },
+    inbox: async () => ({ ok: true }),
+  });
+
+  // Initial share with W2 using station P.
+  await x.share("chatA", [{ workspace: W2, name: "Target", stations: [{ id: P, name: "laptop" }] }], false, "lin@example.com");
+
+  // Update share to add W3 (with station Q) while passing empty stations for existing recipient W2.
+  const W3 = "w3";
+  const updated = await x.share(
+    "chatA",
+    [
+      { workspace: W2, name: "", stations: [] },
+      { workspace: W3, name: "Third", stations: [{ id: Q, name: "desk" }] },
+    ],
+    true,
+    "lin@example.com",
+  );
+  assert.ok(updated);
+  assert.deepEqual(updated.to, [{ workspace: W2, name: "Target" }, { workspace: W3, name: "Third" }]);
+  // W2 kept its existing station P and can still read; W3 gained station Q.
+  const rW2 = await x.outside(P, { method: "session.read", as: W2, tool: "chat_read", args: { chat: "chatA" } }, W1);
+  assert.deepEqual(rW2, { ok: true });
+  const rW3 = await x.outside(Q, { method: "session.read", as: W3, tool: "chat_read", args: { chat: "chatA" } }, W1);
+  assert.deepEqual(rW3, { ok: true });
+
+  // Adding a brand-new workspace with empty stations must still fail validation.
+  await assert.rejects(
+    x.share("chatA", [{ workspace: "w-brand-new", name: "New", stations: [] }], false, "lin@example.com"),
+    /stations: 1 to 64/,
   );
   await x.close();
 });

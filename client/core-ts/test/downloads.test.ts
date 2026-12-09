@@ -16,7 +16,7 @@ import { chatKeptId, sentKeptId } from "../src/drive-kept.ts";
 import { RECONNECT_MS } from "../src/station/sync.ts";
 import { CoreError, HostError } from "../src/error.ts";
 import { HostWire, type StationWire } from "../src/station/wire.ts";
-import { BODY_IDLE_MS, BULK_LANE, NO_HEDGE } from "../src/station/requests.ts";
+import { BODY_IDLE_MS, BULK_LANE, JSON_IDLE_MS, NO_HEDGE } from "../src/station/requests.ts";
 import { StationAddr } from "../src/station/addr.ts";
 import { apply as applyOps } from "../src/delta.ts";
 import { call, subscribe } from "./helpers.ts";
@@ -1085,14 +1085,14 @@ test("autoLane resets sequential reads to lane 0, skips stream:true, and increme
   await t.host.settle();
   assert.deepEqual(seen.map((s) => s.lane), [undefined, undefined], "stream: true reads must not auto-stripe");
 
-  // 3. Head BODY_IDLE_MS timeout retries with incremented lane (attempt = 1 -> lane "1") and succeeds.
+  // 3. Head JSON_IDLE_MS timeout retries with incremented lane (attempt = 1 -> lane "1") and succeeds.
   seen.length = 0;
   hangFirstTimeout = true;
   call(t.core, ui, 305, "station.file.part", { station: ST, key: "k1", name: "seq.mp4", offset: 2 * MB, length: 512 * 1024, stream: true, keep: true, size: file.length });
   await t.host.settle();
   assert.equal(seen.length, 1);
   assert.equal(seen[0]!.lane, undefined);
-  await t.host.time.pass(BODY_IDLE_MS + 50, 100);
+  await t.host.time.pass(JSON_IDLE_MS + 50, 100);
   await t.host.settle();
   take();
   assert.deepEqual(seen.map((s) => s.lane), [undefined, "1"], "head timeout retry must increment lane to switch paths");

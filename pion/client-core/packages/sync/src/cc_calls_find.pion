@@ -75,9 +75,30 @@ fn ClientCore::call_chat_find(self : ClientCore, id : Int64, params : base_codec
   let query = param_str(p, "query")
   let done = fn() -> protocol::CoreEvent { self.found_event(id, st, th, query, outline) }
   match p.get("bring") {
-    Some(base_codec::Json::Bool(true)) => self.bring_step(id, st, th, self.account_epoch, ws, self.auth.workspace_auth_gen(ws), done)
+    Some(base_codec::Json::Bool(true)) => self.bring_step(id, st, th, self.account_epoch, ws, self.auth.workspace_auth_gen(ws), fn() -> Option[protocol::CoreEvent] { Some(done()) })
     _ => Some(done())
   }
+}
+
+/// Unicode case-folding filter for search terms that cannot rely on SQLite's ASCII `lower`/`LIKE` alone
+/// (non-ASCII cased characters, and ASCII `i`/`k` which can match `İ` U+0130 or `K` U+212A).
+fn unicode_terms_filter(words : Array[String]) -> Option[(String) -> Bool] {
+  if !store::search_terms_need_unicode_filter(words) {
+    return None
+  }
+  let folded : Array[String] = []
+  for w in words {
+    folded.push(vault_core::js_lower(w))
+  }
+  Some(fn(text : String) -> Bool {
+    let lower = vault_core::js_lower(text)
+    for w in folded {
+      if !lower.contains(w) {
+        return false
+      }
+    }
+    true
+  })
 }
 
 /// What a search in a chat answers of what is held now (`found`): `find`'s `{words, held, of, whole, hits}`, or the
@@ -85,7 +106,11 @@ fn ClientCore::call_chat_find(self : ClientCore, id : Int64, params : base_codec
 fn ClientCore::found_event(self : ClientCore, id : Int64, st : String, th : Int, query : String, outline : Bool) -> protocol::CoreEvent {
   let (held, of, whole) = self.chat_held(st, th)
   let words = find_terms(query)
-  let found = match store::find_in_thread(self.db, st, th, words) {
+  let found = match store::find_in_thread(
+    self.db, st, th, words,
+    post_filter=unicode_terms_filter(words),
+    char_groups=views::unicode_search_char_groups(words),
+  ) {
     sql::SqlResult::Ok(rows) => rows
     sql::SqlResult::Err(e) => return protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() })
   }
@@ -150,43 +175,118 @@ fn ClientCore::outline_found(
       None => ()
     }
   }
-  let all : Array[base_codec::Json] = []
+  let all_hits : Array[(Int64, Option[Int64], base_codec::Json)] = []
+  let now = self.choose_now()
+  let offset = self.utc_offset_min
   for f in found {
     match messages.get(f.0) {
-      Some(raw) => if !present::is_letter(raw, keys) {
-        all.push(raw)
+      Some(raw) => if !present::is_letter(raw, keys) && !present::cj_true(raw, "fromBot") {
+        let m = present::page_shown(raw, agents, people, self.lang, self.cloud_origin)
+        let at : Option[Int64] = match present::cj_num(m, "createdAt") {
+          Some(t) => if t >= 0.0 && t == t.floor() && t <= 9007199254740991.0 { Some(t.to_int64()) } else { None }
+          None => None
+        }
+        let fs : Array[(String, base_codec::Json)] = []
+        match base_codec::json_get(m, "seq") {
+          Some(x) => fs.push(("seq", x))
+          None => ()
+        }
+        fs.push(("mine", base_codec::json_bool(present::cj_true(m, "mine"))))
+        fs.push(("author", base_codec::json_str(match present::cj_text(m, "author") { Some(a) => a; None => "" })))
+        match base_codec::json_get(m, "by") {
+          Some(x) => fs.push(("by", x))
+          None => ()
+        }
+        fs.push(("agent", base_codec::json_bool(present::cj_text(m, "authorKind") == Some("agent"))))
+        fs.push(("system", base_codec::json_bool(present::cj_true(m, "system"))))
+        fs.push(("clock", base_codec::json_str(match at { Some(t) => views::format_clock(t, offset); None => "" })))
+        let text = match present::cj_text(m, "text") { Some(t) => t; None => "" }
+        let (line, _) = present::excerpt(text, words, lead=SNIPPET_LEAD, max=OUTLINE_WORDS + 1)
+        fs.push(("snippet", base_codec::json_str(cut_words(line, OUTLINE_WORDS))))
+        all_hits.push((at.unwrap_or(0L), at, base_codec::json_obj(fs)))
       }
       None => ()
     }
   }
-  let from = if all.length() > OUTLINE_FOUND { all.length() - OUTLINE_FOUND } else { 0 }
-  let now = self.choose_now()
-  let offset = self.utc_offset_min
+  // Also search external non-bot inbound messages (`elsewhere`) so what appears in the outline is searchable too.
+  let mut has_ext_hits = false
+  if words.length() > 0 {
+    let kept = self.outline_people_cached(st, th, of)
+    let ext = self.outline_elsewhere(st, summary, kept)
+    if ext.length() > 0 {
+      let overview = self.choose_overview_or_null(st)
+      let connects = present::cj_arr(overview, "connects")
+      let (viewer, slack_users) = self.page_viewer(st)
+      for e in ext {
+        let s = e.said
+        let (raw_words, _) = present::heard_files(s.text)
+        let text = present::mentions(raw_words, people.bots, people.members)
+        let mut all_match = true
+        for w in words {
+          if find_count(text, [w]) <= 0 {
+            all_match = false
+            break
+          }
+        }
+        if !all_match {
+          continue
+        }
+        has_ext_hits = true
+        let threads = self.session_threads(st, e.agent_key)
+        let sess = self.session_raw(st, e.agent_key)
+        let pictures = present::slack_pictures(sess, threads, connects)
+        let sender_name = present::elsewhere_sender_name(s, people.bots, people.members)
+        let by_fs : Array[(String, base_codec::Json)] = [("name", base_codec::json_str(sender_name))]
+        match s.user {
+          Some(u) => {
+            let uid = store::slack_id(u)
+            for p_pair in pictures {
+              if p_pair.0 == uid && p_pair.1 != "" {
+                by_fs.push(("picture", base_codec::json_str(p_pair.1)))
+                break
+              }
+            }
+          }
+          None => ()
+        }
+        let at : Option[Int64] = if s.at > 0.0 { Some(s.at.floor().to_int64()) } else { None }
+        let author = s.user.unwrap_or("")
+        let (line, _) = present::excerpt(text, words, lead=SNIPPET_LEAD, max=OUTLINE_WORDS + 1)
+        let fs : Array[(String, base_codec::Json)] = [
+          ("seq", base_codec::json_int(e.after)),
+          ("key", base_codec::json_str(e.key)),
+          ("mine", base_codec::json_bool(present::page_is_viewer(viewer, author, slack_users))),
+          ("author", base_codec::json_str(author)),
+          ("by", base_codec::json_obj(by_fs)),
+          ("agent", base_codec::json_bool(false)),
+          ("system", base_codec::json_bool(false)),
+          ("clock", base_codec::json_str(match at { Some(t) => views::format_clock(t, offset); None => "" })),
+          ("snippet", base_codec::json_str(cut_words(line, OUTLINE_WORDS))),
+        ]
+        match self.elsewhere_place(st, e.agent_key, s.to, overview) {
+          Some(pl) => fs.push(("place", pl))
+          None => ()
+        }
+        all_hits.push((at.unwrap_or(0L), at, base_codec::json_obj(fs)))
+      }
+    }
+  }
+  if has_ext_hits && all_hits.length() > 1 {
+    for i in 1..<all_hits.length() {
+      let cur = all_hits[i]
+      let mut j = i
+      while j > 0 && all_hits[j - 1].0 > cur.0 {
+        all_hits[j] = all_hits[j - 1]
+        j = j - 1
+      }
+      all_hits[j] = cur
+    }
+  }
+  let from = if all_hits.length() > OUTLINE_FOUND { all_hits.length() - OUTLINE_FOUND } else { 0 }
   let dates : Array[String] = []
   let days : Map[String, (String, Array[base_codec::Json])] = Map::new()
-  for i in from..<all.length() {
-    let m = present::page_shown(all[i], agents, people, self.lang, self.cloud_origin)
-    let at : Option[Int64] = match present::cj_num(m, "createdAt") {
-      Some(t) => if t >= 0.0 && t == t.floor() && t <= 9007199254740991.0 { Some(t.to_int64()) } else { None }
-      None => None
-    }
-    let fs : Array[(String, base_codec::Json)] = []
-    match base_codec::json_get(m, "seq") {
-      Some(x) => fs.push(("seq", x))
-      None => ()
-    }
-    fs.push(("mine", base_codec::json_bool(present::cj_true(m, "mine"))))
-    fs.push(("author", base_codec::json_str(match present::cj_text(m, "author") { Some(a) => a; None => "" })))
-    match base_codec::json_get(m, "by") {
-      Some(x) => fs.push(("by", x))
-      None => ()
-    }
-    fs.push(("agent", base_codec::json_bool(present::cj_text(m, "authorKind") == Some("agent"))))
-    fs.push(("system", base_codec::json_bool(present::cj_true(m, "system"))))
-    fs.push(("clock", base_codec::json_str(match at { Some(t) => views::format_clock(t, offset); None => "" })))
-    let text = match present::cj_text(m, "text") { Some(t) => t; None => "" }
-    let (line, _) = present::excerpt(text, words, lead=SNIPPET_LEAD, max=OUTLINE_WORDS + 1)
-    fs.push(("snippet", base_codec::json_str(cut_words(line, OUTLINE_WORDS))))
+  for i in from..<all_hits.length() {
+    let (_, at, item_json) = all_hits[i]
     let date = match at {
       Some(t) => {
         let (y, mo, d, _, _, _) = views::local_parts(t, offset)
@@ -197,10 +297,10 @@ fn ClientCore::outline_found(
       None => ""
     }
     match days.get(date) {
-      Some((_, items)) => items.push(base_codec::json_obj(fs))
+      Some((_, items)) => items.push(item_json)
       None => {
         dates.push(date)
-        days.set(date, (match at { Some(t) => views::format_day_label(t, now, offset, self.lang); None => "" }, [base_codec::json_obj(fs)]))
+        days.set(date, (match at { Some(t) => views::format_day_label(t, now, offset, self.lang); None => "" }, [item_json]))
       }
     }
   }
@@ -212,7 +312,7 @@ fn ClientCore::outline_found(
   base_codec::json_obj([
     ("words", base_codec::json_arr(words_json)),
     ("days", base_codec::json_arr(out)),
-    ("total", base_codec::json_int(all.length())),
+    ("total", base_codec::json_int(all_hits.length())),
     ("more", base_codec::json_int(from)),
     ("held", base_codec::json_int(held)),
     ("of", base_codec::json_int(of)),

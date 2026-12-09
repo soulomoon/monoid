@@ -20,6 +20,10 @@ export const RETRY_MAX_MS = 60_000;
 
 type Anchor = { wallMs: number; monoMs: number };
 
+const ZERO_TRACE = new Uint8Array(16);
+const ZERO_SPAN = new Uint8Array(8);
+const ZERO_ANCHOR: Anchor = { wallMs: 0, monoMs: 0 };
+
 /// Where a span sits: its trace, itself, and whether the trace is recorded.
 export class SpanContext {
   readonly trace: Uint8Array;
@@ -53,9 +57,10 @@ export type Kind = (typeof Kind)[keyof typeof Kind];
 /// Sends a batch; failing, it is kept to be sent again (one the cloud will never take is to succeed instead).
 export type Export = (body: Uint8Array) => Effect.Effect<void, unknown>;
 
-/// What a host is, for the traces' `service.name` and `os.type`: set by the host's entry, each empty until one says
-/// it (then what the tracer's names say, `TraceNames.service`).
-export const service = { name: "", os: "" };
+/// What a host is, for the traces' `service.name`, `os.type` and `service.version`: set by the host's entry, each empty
+/// until one says it (then what the tracer's names say, `TraceNames.service`). `version`: the host's own build where its
+/// UI never says one (the web page's app tells no `client.device`); a build the UI says (`Traces.setVersion`) comes first.
+export const service = { name: "", os: "", version: "" };
 
 /// What a program's traces are named by: `scope`, what its spans are said to be made by; `own`, what the name of an
 /// attribute the base sets for it begins with (`Span.own`: the dial's `station` is `<own>station`); and `service`,
@@ -144,6 +149,12 @@ export class Tracer {
     return this.#start(name, kind, null);
   }
 
+  /// A root span that is never recorded (for local `client.*` calls that emit their own telemetry spans).
+  unsampled(name: string, kind: Kind): Span {
+    const context = new SpanContext(ZERO_TRACE, ZERO_SPAN, false, ZERO_ANCHOR, { spans: 0 }, false);
+    return new Span(this, this.#host, context, null, name, kind, 0);
+  }
+
   /// The root of a new trace that is always recorded (unless this device sends no traces).
   always(name: string, kind: Kind): Span {
     const span = this.#start(name, kind, null);
@@ -206,10 +217,11 @@ export class Tracer {
     if (spans.length === 0) return;
     const name = service.name || this.names.service?.name || "unknown_service";
     const os = service.os || this.names.service?.os || "";
+    const version = this.#version || service.version;
     const body = {
       resourceSpans: [
         {
-          resource: { attributes: [attribute("service.name", name), ...(os !== "" ? [attribute("os.type", os)] : []), ...(this.#version ? [attribute("service.version", this.#version)] : [])] },
+          resource: { attributes: [attribute("service.name", name), ...(os !== "" ? [attribute("os.type", os)] : []), ...(version !== "" ? [attribute("service.version", version)] : [])] },
           scopeSpans: [{ scope: { name: this.names.scope }, spans }],
         },
       ],

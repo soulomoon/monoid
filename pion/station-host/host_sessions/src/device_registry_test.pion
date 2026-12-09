@@ -1,5 +1,6 @@
 import "base_codec"
 import "sql_db"
+import "station_sys"
 
 test "devices.list preserves Node rows and uses the authenticated workspace" {
   let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
@@ -14,4 +15,103 @@ test "devices.list preserves Node rows and uses the authenticated workspace" {
   let missing = match peer_devices_list(db, "missing") { Ok(body) => base_codec::json_stringify(body); Err(e) => panic(e) }
   debug_assert(missing == "{\"devices\":[]}", missing)
   db.close()
+}
+
+test "remove_device_credentials_nofollow succeeds when devices or credentials dir is absent, unlinks existing .enc, and fails closed on file or symlink ancestors" {
+  let base = "/tmp/host-sessions-dev-creds-" + station_sys::random_hex(6).unwrap_or("test")
+  let id = "0123456789abcdef"
+
+  // 1. Fresh data dir with no `devices/` -> Ok(())
+  let d1 = base + "-missing-devices"
+  debug_assert(station_sys::mkdir_p(d1), "mkdir d1")
+  debug_assert(remove_device_credentials_nofollow(d1, id) is Ok(()), "missing devices/ is safe Ok")
+
+  // 2. Real `devices/` dir with no `credentials/` -> Ok(())
+  let d2 = base + "-missing-creds"
+  debug_assert(station_sys::mkdir_p(d2 + "/devices"), "mkdir d2/devices")
+  debug_assert(remove_device_credentials_nofollow(d2, id) is Ok(()), "missing devices/credentials/ is safe Ok")
+
+  // 3. `devices` is a regular file (ENOTDIR on devices/credentials) -> MUST fail closed (Err)!
+  let d3 = base + "-devices-file"
+  debug_assert(station_sys::mkdir_p(d3), "mkdir d3")
+  debug_assert(station_sys::write_file_atomic(d3 + "/devices", "not-a-dir".to_bytes()), "write devices file")
+  debug_assert(remove_device_credentials_nofollow(d3, id) is Err(_), "regular file at devices/ must fail closed")
+
+  // 4. `devices` is a symlink -> MUST fail closed (Err)!
+  let d4 = base + "-devices-symlink"
+  let d4_target = base + "-devices-symlink-target"
+  debug_assert(station_sys::mkdir_p(d4), "mkdir d4")
+  debug_assert(station_sys::mkdir_p(d4_target), "mkdir d4_target")
+  debug_assert(station_sys::symlink(d4_target, d4 + "/devices"), "symlink devices")
+  debug_assert(remove_device_credentials_nofollow(d4, id) is Err(_), "symlink at devices/ must fail closed")
+
+  // 5. `devices/credentials` is a regular file or symlink -> MUST fail closed (Err)!
+  let d5 = base + "-creds-file"
+  debug_assert(station_sys::mkdir_p(d5 + "/devices"), "mkdir d5/devices")
+  debug_assert(station_sys::write_file_atomic(d5 + "/devices/credentials", "not-a-dir".to_bytes()), "write creds file")
+  debug_assert(remove_device_credentials_nofollow(d5, id) is Err(_), "regular file at devices/credentials must fail closed")
+
+  let d6 = base + "-creds-symlink"
+  debug_assert(station_sys::mkdir_p(d6 + "/devices"), "mkdir d6/devices")
+  debug_assert(station_sys::symlink(d4_target, d6 + "/devices/credentials"), "symlink creds")
+  debug_assert(remove_device_credentials_nofollow(d6, id) is Err(_), "symlink at devices/credentials must fail closed")
+
+  // 6. Real credential file exists -> unlinked and Ok(()), second call also Ok(()).
+  let d7 = base + "-real-cred"
+  debug_assert(station_sys::mkdir_p(d7 + "/devices/credentials"), "mkdir d7/devices/credentials")
+  let cred_file = d7 + "/devices/credentials/" + id + ".enc"
+  debug_assert(station_sys::write_file_atomic(cred_file, "secret-blob".to_bytes()), "write cred file")
+  debug_assert(remove_device_credentials_nofollow(d7, id) is Ok(()), "existing cred unlinked Ok")
+  debug_assert(station_sys::lstat_raw_err(cred_file) is Err(-2), "cred file removed from disk")
+  debug_assert(remove_device_credentials_nofollow(d7, id) is Ok(()), "missing cred file in existing dir is Ok")
+
+  // Best-effort cleanup of temp dirs.
+  let _ = station_sys::unlink(d3 + "/devices")
+  let _ = station_sys::unlink(d4 + "/devices")
+  let _ = station_sys::unlink(d5 + "/devices/credentials")
+  let _ = station_sys::unlink(d6 + "/devices/credentials")
+  let _ = station_sys::rmdir_under_nofollow(d7, "devices/credentials")
+  let _ = station_sys::rmdir_under_nofollow(d7, "devices")
+}
+
+test "parity(devices): expire_due_pairs evicts TTL-expired and consumed sessions while preserving live sessions" {
+  let completed : Mutex[Map[String, ReadyDevicePair]] = Mutex::new(Map::new())
+  let sessions : Map[String, DevicePair] = Map::new()
+  let make_pair = fn(id : String, protocols : Array[String], index : Int, expires : Int64) -> DevicePair {
+    DevicePair::{
+      kind: "airplay",
+      id,
+      workspace: "ws-pair",
+      identifier: "192.168.1.60",
+      address: "192.168.1.60",
+      model: "",
+      protocols,
+      adb: None,
+      remote: None,
+      adb_port: None,
+      pair_port: None,
+      remote_port: None,
+      adb_mode: "",
+      prompt_stop: None,
+      credentials: [],
+      index,
+      token: "tok-" + id,
+      device_pin: true,
+      expires,
+    }
+  }
+  // 1. Expired active session + consumed completed session + live session at now=1000.
+  sessions.set("expired", make_pair("expired", ["companion"], 0, 999L))
+  sessions.set("consumed", make_pair("consumed", [], 0, 5000L))
+  sessions.set("live", make_pair("live", ["airplay"], 0, 2500L))
+
+  let (due, wait_ms) = expire_due_pairs(sessions, completed, 1000L)
+  debug_assert(due.length() == 2, "expired and consumed sessions must both be evicted")
+  debug_assert(wait_ms == 1500L, "next wait must match remaining TTL of live session")
+  for p in due { let _ = sessions.remove(p.id) }
+  debug_assert(sessions.contains("live") && !sessions.contains("expired") && !sessions.contains("consumed"), "only live remains")
+
+  // 2. Advancing past live session's TTL evicts it and returns -1L (idle worker close).
+  let (due2, wait2) = expire_due_pairs(sessions, completed, 2500L)
+  debug_assert(due2.length() == 1 && due2[0].id == "live" && wait2 == -1L, "last session TTL expiry returns -1L")
 }

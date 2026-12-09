@@ -1,6 +1,7 @@
 // A station's mode changed through a whole core (src/rigs.ts by way of core.ts): under way in `doing` while it goes,
 // and the workspace's view the cloud answers held at once, so the page follows with no event of the cloud's (a press
-// of 改为只执行任务 showed nothing till the next event or read, 2026-11-20).
+// of 改为只执行任务 showed nothing till the next event or read, 2026-11-20). One that only runs tasks renamed the same
+// way (src/views/station-marks.ts).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
@@ -70,6 +71,46 @@ test("a station's mode changed is under way while it goes, and what the cloud an
   }
   core.close();
 });
+
+for (const who of ["its person", "a manager", "neither"] as const) {
+  test(`a station that only runs tasks renamed by ${who}: ${who === "neither" ? "the cloud's refusal said, its name as it was" : "asked of the cloud alone, its new name shown at once"}`, async () => {
+    const role = who === "a manager" ? "admin" : "member";
+    const view = (name: string) => ({
+      id: "ws", role, members: [{ sub: SUB, email: "lin@example.com", role }], stations: [{ id: "st", name: "studio", online: true, last_seen: null }],
+      rigs: [{ id: "r1", name, owner: who === "its person" ? SUB : "s2", owner_email: "ana@example.com", owner_name: "Ana" }],
+    });
+    const { host, core } = await started(base(), 0, undefined, (h) => void (h.cloud.also = view("Build Rig")));
+    const asked: string[] = [];
+    let answer: (res: HttpResponse) => void = () => {};
+    stationLater(host, (req: HttpRequest) => {
+      const path = req.url.replace("https://stillfail.test", "");
+      if (req.method === "GET") return undefined;
+      asked.push(`${req.method} ${path} ${new TextDecoder().decode(req.body ?? new Uint8Array())}`);
+      return path === "/v1/workspaces/ws/stations/r1" ? new Promise((done) => (answer = done)) : undefined;
+    });
+    const ui = core.connect();
+    const values = new Map<number, unknown>();
+    subscribe(core, ui, 1, { topic: "doing" });
+    subscribe(core, ui, 2, { topic: "rigs", workspace: "ws" });
+    await host.settle();
+    apply(host, values);
+    const named = () => v(values, 2).rigs.map((r: J) => r.name);
+    assert.deepEqual(named(), ["Build Rig"]);
+
+    asked.length = 0;
+    call(core, ui, 3, "workspace.renameStation", { account: SUB, workspace: "ws", station: "r1", name: "Studio Rig" });
+    await host.settle();
+    apply(host, values);
+    assert.deepEqual(asked, ['PATCH /v1/workspaces/ws/stations/r1 {"name":"Studio Rig"}'], "the cloud alone, no station");
+    assert.deepEqual(v(values, 1).doing.map((d: J) => [d.call, d.params.station, d.stage]), [["workspace.renameStation", "r1", "running"]]);
+    answer(who === "neither" ? jsonResponse(403, { error: "forbidden" }) : jsonResponse(200, view("Studio Rig")));
+    await host.settle();
+    apply(host, values);
+    assert.deepEqual(named(), [who === "neither" ? "Build Rig" : "Studio Rig"]);
+    assert.deepEqual(v(values, 1).doing.map((d: J) => [d.stage, d.error]), who === "neither" ? [["failed", "你在此 workspace 中没有此权限"]] : []);
+    core.close();
+  });
+}
 
 test("a station's mode change is about that station; a rig's log about none", () => {
   assert.equal(callStation({ kind: "rig", call: parseRig("rig.setMode", { workspace: "ws", station: "st", mode: "tasks" })! }), "ws/st");

@@ -1,0 +1,886 @@
+// Comprehensive deterministic behavioral tests for:
+// 1. HelperApp bundle installation (`install_helper_bundle_fs`, CODE diff, symlink deref, atomic swap, 0600 token, win32 guard)
+// 2. HelperFiles protected directory proxy (`files.list`, `files.read`, `files.write`, `drive.stage`, `drive.zip`, `mkdir`,
+//    `rename`, `remove`/`trash`, watch refusal, error mapping, `restart` retry, missing-grant window + `AGAIN_MS` cooldown,
+//    `..`/symlink/protected-dir security boundaries)
+// 3. HelperGrants `folders()` 2 s freshness cache, System Settings refresh, granted stickiness, 30 s failure backoff,
+//    `without_addresses`, `folders_enabled=false`, and `grants_cache` invalidation/backoff semantics.
+
+import "base_codec"
+import "host_upkeep"
+import "station_common"
+import "station_ops"
+import "station_sys"
+
+struct FakeHelperRig {
+  home : String
+  helper : DesktopHelper
+  grants : Map[String, String]
+  asked_ops : Array[String]
+  mut shown_count : Int
+  mut window_up : Bool
+  mut cut_after : Int
+  mut restart_once : Bool
+  mut pid : Int64
+  mut fail_all : Bool
+  mut fail_attempts : Int
+  mut cancelled : Bool
+  mut cancel_on_read : Bool
+  mounts : Array[String]
+  mut mount_fetches : Int
+  mut fail_mount_fetch : Bool
+}
+
+fn FakeHelperRig::new(home : String, helper : DesktopHelper) -> FakeHelperRig {
+  let grants : Map[String, String] = Map::new()
+  grants.set("documents", "granted")
+  FakeHelperRig::{
+    home,
+    helper,
+    grants,
+    asked_ops: [],
+    shown_count: 0,
+    window_up: false,
+    cut_after: -1,
+    restart_once: false,
+    pid: 100L,
+    fail_all: false,
+    fail_attempts: 0,
+    cancelled: false,
+    cancel_on_read: false,
+    mounts: [],
+    mount_fetches: 0,
+    fail_mount_fetch: false,
+  }
+}
+
+fn FakeHelperRig::count_op(self : FakeHelperRig, op : String) -> Int {
+  let mut c = 0
+  for o in self.asked_ops { if o == op { c = c + 1 } }
+  c
+}
+
+fn FakeHelperRig::top_of(self : FakeHelperRig, path : String) -> Option[(String, String)] {
+  for pair in HELPER_HOME_GRANTS {
+    let top = drive_join(self.home, pair.0)
+    if helper_path_under_ci(path, top) { return Some((top, pair.1)) }
+  }
+  for m in self.mounts {
+    if helper_path_under_ci(path, m) { return Some((m, "network")) }
+  }
+  None
+}
+
+fn FakeHelperRig::backend(self : FakeHelperRig) -> HelperBackend {
+  let check_path = fn(ask : base_codec::Json, key : String, entry : Bool) -> Result[String, HelperRefusal] {
+    let asked = station_common::json_str_field(ask, key).unwrap_or("")
+    if !asked.starts_with("/") { return Err(helper_refusal("outside", "a clean path")) }
+    let roots : Array[String] = []
+    match base_codec::json_get(ask, "roots") { Some(Arr(rs)) => { for r in rs { if r is Str(s) { roots.push(s) } } }; _ => () }
+    let prot : Array[String] = []
+    match base_codec::json_get(ask, "protect") { Some(Arr(ps)) => { for p in ps { if p is Str(s) { prot.push(s) } } }; _ => () }
+    let mut in_root = false
+    for r in roots { if path_within(asked, r) { in_root = true; break } }
+    if !in_root { return Err(helper_refusal("outside", "not under a root")) }
+    for p in prot { if path_within(asked, p) { return Err(helper_refusal("protected", "the station's own")) } }
+    match self.top_of(asked) {
+      Some((top, grant)) => {
+        let st = self.grants.get(grant).unwrap_or("unknown")
+        if st != "granted" {
+          return Err(HelperRefusal::{ message: "no grant", code: "grant", grant, state: st, top, pid: 0L, on: None })
+        }
+      }
+      None => ()
+    }
+    let found = if entry {
+      let par = drive_parent_dir(asked)
+      drive_join(path_realpath_opt(par).unwrap_or(par), drive_base_name(asked))
+    } else {
+      path_realpath_opt(asked).unwrap_or(asked)
+    }
+    let mut found_in_root = false
+    for r in roots {
+      let rr = path_realpath_opt(r).unwrap_or(r)
+      if path_within(found, r) || path_within(found, rr) { found_in_root = true; break }
+    }
+    if !found_in_root { return Err(helper_refusal("outside", "leads out")) }
+    for p in prot { if path_within(found, p) { return Err(helper_refusal("protected", "the station's own")) } }
+    Ok(found)
+  }
+  let stat_json = fn(st : StatInfo) -> base_codec::Json {
+    base_codec::json_obj([
+      ("dir", base_codec::json_bool(st.is_dir)),
+      ("file", base_codec::json_bool(!st.is_dir && !st.is_symlink)),
+      ("link", base_codec::json_bool(st.is_symlink)),
+      ("size", base_codec::json_int64(if st.is_dir { 0L } else { st.size })),
+      ("mtime", base_codec::json_int64(st.mtime_ms)),
+    ])
+  }
+  let handle_request = fn(fields : Array[(String, base_codec::Json)], _timeout : Int) -> Result[base_codec::Json, HelperRefusal] {
+    if self.fail_all {
+      self.fail_attempts = self.fail_attempts + 1
+      return Err(helper_refusal("EIO", "LSOpenURLsWithRole() failed with error -610 at 0x7a68c38ff0"))
+    }
+    let ask = base_codec::json_obj(fields)
+    let op = station_common::json_str_field(ask, "op").unwrap_or("")
+    self.asked_ops.push(op)
+    if self.restart_once && op != "files.access" && op != "status" {
+      self.restart_once = false
+      let was = self.pid
+      return Err(HelperRefusal::{ message: "starting again", code: "restart", grant: "", state: "", top: "", pid: was, on: None })
+    }
+    if op == "files.access" {
+      let out : Array[base_codec::Json] = []
+      match base_codec::json_get(ask, "paths") {
+        Some(Arr(ps)) => {
+          for p in ps {
+            if p is Str(path) {
+              match self.top_of(path) {
+                Some((top, grant)) => out.push(base_codec::json_obj([
+                  ("path", base_codec::json_str(path)),
+                  ("top", base_codec::json_str(top)),
+                  ("grant", base_codec::json_str(grant)),
+                  ("state", base_codec::json_str(self.grants.get(grant).unwrap_or("unknown"))),
+                ]))
+                None => out.push(base_codec::json_obj([
+                  ("path", base_codec::json_str(path)),
+                  ("grant", base_codec::json_null()),
+                  ("state", base_codec::json_str("granted")),
+                ]))
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+      return Ok(base_codec::json_obj([("access", base_codec::json_arr(out))]))
+    }
+    if op == "files.real" {
+      let real = check_path(ask, "path", false)?
+      return Ok(base_codec::json_obj([("path", base_codec::json_str(real))]))
+    }
+    if op == "files.stat" {
+      let follow = station_common::json_bool_field(ask, "follow").unwrap_or(true)
+      let at = check_path(ask, "path", !follow)?
+      match stat_path(at, follow) {
+        Ok(st) => return Ok(stat_json(st))
+        Err(-2) => return Err(helper_refusal("ENOENT", "not found"))
+        Err(_) => return Err(helper_refusal("EIO", "stat failed"))
+      }
+    }
+    if op == "files.names" {
+      let at = check_path(ask, "path", false)?
+      match read_dir_names(at) {
+        Some(xs) => return Ok(base_codec::json_obj([("names", helper_json_str_arr(xs))]))
+        None => return Err(helper_refusal("ENOENT", "not found"))
+      }
+    }
+    if op == "files.list" {
+      let dir = check_path(ask, "path", false)?
+      let most = station_common::json_int64_field(ask, "most").unwrap_or(50000L).to_int()
+      let roots : Array[String] = []
+      match base_codec::json_get(ask, "roots") { Some(Arr(rs)) => { for r in rs { if r is Str(s) { roots.push(s) } } }; _ => () }
+      match read_dir_names(dir) {
+        Some(names) => {
+          let entries : Array[base_codec::Json] = []
+          let mut count = 0
+          for name in names {
+            if count >= most { break }
+            count = count + 1
+            let cp = drive_join(dir, name)
+            match stat_nofollow(cp) {
+              Ok(lst) if !lst.is_symlink => {
+                entries.push(base_codec::json_obj([
+                  ("name", base_codec::json_str(name)),
+                  ("link", base_codec::json_bool(false)),
+                  ("real", base_codec::json_str(cp)),
+                  ("dir", base_codec::json_bool(lst.is_dir)),
+                  ("file", base_codec::json_bool(!lst.is_dir)),
+                  ("size", base_codec::json_int64(if lst.is_dir { 0L } else { lst.size })),
+                  ("mtime", base_codec::json_int64(lst.mtime_ms)),
+                ]))
+              }
+              Ok(_) => {
+                match path_realpath_opt(cp) {
+                  Some(real) => {
+                    let mut ok_root = false
+                    for r in roots { if path_within(real, r) { ok_root = true; break } }
+                    if !ok_root {
+                      entries.push(base_codec::json_obj([("name", base_codec::json_str(name)), ("link", base_codec::json_bool(true)), ("gone", base_codec::json_bool(true))]))
+                    } else {
+                      match stat_follow(real) {
+                        Ok(st) => entries.push(base_codec::json_obj([
+                          ("name", base_codec::json_str(name)),
+                          ("link", base_codec::json_bool(true)),
+                          ("real", base_codec::json_str(real)),
+                          ("dir", base_codec::json_bool(st.is_dir)),
+                          ("file", base_codec::json_bool(!st.is_dir)),
+                          ("size", base_codec::json_int64(if st.is_dir { 0L } else { st.size })),
+                          ("mtime", base_codec::json_int64(st.mtime_ms)),
+                        ]))
+                        Err(_) => entries.push(base_codec::json_obj([("name", base_codec::json_str(name)), ("link", base_codec::json_bool(true)), ("gone", base_codec::json_bool(true))]))
+                      }
+                    }
+                  }
+                  None => entries.push(base_codec::json_obj([("name", base_codec::json_str(name)), ("link", base_codec::json_bool(true)), ("gone", base_codec::json_bool(true))]))
+                }
+              }
+              Err(_) => ()
+            }
+          }
+          return Ok(base_codec::json_obj([("entries", base_codec::json_arr(entries)), ("more", base_codec::json_bool(names.length() > count))]))
+        }
+        None => return Err(helper_refusal("ENOENT", "not found"))
+      }
+    }
+    if op == "files.mkdir" {
+      let at = check_path(ask, "path", true)?
+      let _ = station_sys::mkdir_p(at)
+      return Ok(base_codec::json_obj([]))
+    }
+    if op == "files.rename" {
+      let src = check_path(ask, "from", true)?
+      let dst = check_path(ask, "to", true)?
+      if hc_path_rename(src.as_cstr(), dst.as_cstr()) != 0 { return Err(helper_refusal("EIO", "rename failed")) }
+      return Ok(base_codec::json_obj([]))
+    }
+    if op == "files.unlink" {
+      let at = check_path(ask, "path", true)?
+      let _ = hc_path_unlink(at.as_cstr())
+      return Ok(base_codec::json_obj([]))
+    }
+    if op == "files.trash" {
+      let at = check_path(ask, "path", true)?
+      let trash = drive_join(self.home, ".Trash")
+      let _ = station_sys::mkdir_p(trash)
+      let to = drive_join(trash, drive_base_name(at))
+      let _ = hc_path_rename(at.as_cstr(), to.as_cstr())
+      return Ok(base_codec::json_obj([("to", base_codec::json_str(to))]))
+    }
+    if op == "files.remove" {
+      let at = check_path(ask, "path", true)?
+      let _ = remove_path_tree_strict(at, [])
+      return Ok(base_codec::json_obj([]))
+    }
+    Err(helper_refusal("EINVAL", "unknown op"))
+  }
+  let handle_stream_read = fn(fields : Array[(String, base_codec::Json)], _timeout : Int, on_chunk : (Bytes) -> Result[Unit, HelperRefusal]) -> Result[(base_codec::Json, Int64), HelperRefusal] {
+    let ask = base_codec::json_obj(fields)
+    self.asked_ops.push("files.read")
+    if self.restart_once {
+      self.restart_once = false
+      let was = self.pid
+      return Err(HelperRefusal::{ message: "starting again", code: "restart", grant: "", state: "", top: "", pid: was, on: None })
+    }
+    let at = check_path(ask, "path", false)?
+    let off = station_common::json_int64_field(ask, "offset").unwrap_or(0L)
+    let len = station_common::json_int64_field(ask, "length").unwrap_or(0L)
+    let st = match stat_follow(at) {
+      Ok(s) if s.is_dir => return Err(helper_refusal("EISDIR", "a folder"))
+      Ok(s) => s
+      Err(_) => return Err(helper_refusal("ENOENT", "not found"))
+    }
+    let avail = if st.size > off { st.size - off } else { 0L }
+    let want = if len < avail { len } else { avail }
+    let head = base_codec::json_obj([("size", base_codec::json_int64(st.size)), ("mtime", base_codec::json_int64(st.mtime_ms)), ("length", base_codec::json_int64(want))])
+    let mut got = 0L
+    if want > 0L {
+      let (bytes, _, _) = match read_range_path(at, off, want) { Ok(r) => r; Err(_) => return Err(helper_refusal("EIO", "read failed")) }
+      let send_len = if self.cut_after >= 0 && self.cut_after < bytes.length() { self.cut_after } else { bytes.length() }
+      let mut pos = 0
+      while pos < send_len {
+        let end = if pos + 65536 < send_len { pos + 65536 } else { send_len }
+        let chunk = helper_slice_bytes(bytes, pos, end)
+        on_chunk(chunk)?
+        got = got + chunk.length().to_int64()
+        pos = end
+      }
+    }
+    if got < want { return Err(helper_refusal("EIO", "still.fail Helper ended before it answered")) }
+    if self.cancel_on_read { self.cancelled = true }
+    Ok((head, got))
+  }
+  let handle_stream_write = fn(fields : Array[(String, base_codec::Json)], data : Bytes, at_least : Int64, _timeout : Int) -> Result[(Int64, Bool), HelperRefusal] {
+    let ask = base_codec::json_obj(fields)
+    self.asked_ops.push("files.write")
+    let at = check_path(ask, "path", true)?
+    let off = station_common::json_int64_field(ask, "offset").unwrap_or(0L)
+    let create = station_common::json_bool_field(ask, "create").unwrap_or(false)
+    let trunc = station_common::json_int64_field(ask, "truncate")
+    if !create && stat_nofollow(at).is_err() { return Err(helper_refusal("ENOENT", "not found")) }
+    let cur_sz = if create {
+      let _ = hc_path_unlink(at.as_cstr())
+      0L
+    } else {
+      match stat_nofollow(at) { Ok(st) => st.size; Err(_) => 0L }
+    }
+    if at_least >= 0L && cur_sz < at_least { return Ok((cur_sz, true)) }
+    let sz_p = ptr_alloc(8L)
+    ptr_write_i64(sz_p, 0L, 0L)
+    let ds = data.to_string()
+    let rc = hc_path_write_at(at.as_cstr(), off, ds.as_cstr(), data.length(), if create { 1 } else { 0 }, sz_p)
+    let mut final_sz = ptr_read_i64(sz_p, 0L)
+    ptr_free(sz_p)
+    if rc < 0 { return Err(helper_refusal("EIO", "write failed")) }
+    if let Some(t) = trunc {
+      let _ = hc_path_finish_upload(at.as_cstr(), t)
+      final_sz = t
+    }
+    Ok((final_sz, false))
+  }
+  let handle_restarted = fn(old_pid : Int64) -> Result[Unit, String] {
+    self.pid = old_pid + 1L
+    Ok(())
+  }
+  let handle_show_window = fn(grant : String, _words : base_codec::Json, _path : Option[String], user_requested : Bool) -> (String, base_codec::Json) {
+    if self.window_up { return ("up", base_codec::json_null()) }
+    let now = self.helper.now_ms()
+    let asked = self.helper.requests.lock()
+    let soon = match asked.get(grant) {
+      Some(last) => !user_requested && now - last < HELPER_GRANTS_AGAIN_MS
+      None => false
+    }
+    if !soon { asked.set(grant, now) }
+    self.helper.requests.unlock()
+    if soon { return ("closed", base_codec::json_null()) }
+    self.shown_count = self.shown_count + 1
+    self.window_up = true
+    ("up", base_codec::json_null())
+  }
+  HelperBackend::{
+    request: handle_request,
+    stream_read: handle_stream_read,
+    stream_write: handle_stream_write,
+    restarted: handle_restarted,
+    show_window: handle_show_window,
+    is_cancelled: fn() -> Bool { self.cancelled },
+    fetch_mounts: fn() -> Option[Array[String]] {
+      self.mount_fetches = self.mount_fetches + 1
+      if self.fail_mount_fetch { return None }
+      let out : Array[String] = []
+      for m in self.mounts { out.push(m) }
+      Some(out)
+    },
+  }
+}
+
+fn test_symlink(target : String, link_path : String) -> Int {
+  let rc = hc_helper_symlink(target.as_cstr(), link_path.as_cstr())
+  let _ = target.length()
+  let _ = link_path.length()
+  rc
+}
+
+fn make_release_bundle_fs(base : String, code : String, plist : String, sig : String) -> String {
+  let app = base + "/" + HELPER_APP
+  let _ = station_sys::mkdir_p(app + "/Contents/MacOS")
+  let _ = station_sys::mkdir_p(app + "/Contents/_CodeSignature")
+  let _ = write_atomic_bytes(app + "/Contents/MacOS/stillfail-helper", code.to_bytes())
+  let _ = write_atomic_bytes(app + "/Contents/Info.plist", plist.to_bytes())
+  let _ = write_atomic_bytes(app + "/Contents/_CodeSignature/CodeResources", sig.to_bytes())
+  app
+}
+
+fn write_test_roots_cfg(data : String, roots : Array[String]) -> Unit {
+  let arr : Array[base_codec::Json] = []
+  for r in roots { arr.push(base_codec::json_str(r)) }
+  let cfg = base_codec::json_obj([("drive", base_codec::json_obj([("roots", base_codec::json_arr(arr))]))])
+  let _ = write_atomic_bytes(data + "/config.json", base_codec::json_stringify(cfg).to_bytes())
+}
+
+test "helper/app: bundle install, CODE diff, symlink deref, atomic swap, token 0600, and win32 guard" {
+  if station_sys::os_name() == "win32" { return }
+  let base = station_sys::tmpdir() + "/helper-app-test-" + station_sys::random_hex(6).unwrap_or("000000")
+  let release = base + "/release"
+  let data = base + "/data"
+  let helper_dir = data + "/helper"
+  let app = make_release_bundle_fs(release, "bin-v1", "<plist>v1</plist>", "sig-v1")
+  // Internal symlink inside the bundle must be preserved verbatim.
+  debug_assert(test_symlink("Info.plist", app + "/Contents/Info-link.plist") == 0, "create internal symlink")
+
+  // Windows platform is cleanly rejected.
+  debug_assert(install_helper_bundle_fs(app, helper_dir, os_override="win32").is_err(), "win32 rejected")
+
+  // First install copies bundle (`replaced == true`).
+  let first = match install_helper_bundle_fs(app, helper_dir) { Ok(r) => r; Err(e) => panic("first install: " + e) }
+  debug_assert(first.replaced, "first install must replace")
+  debug_assert(stat_follow(first.path + "/Contents/Info.plist").is_ok(), "installed plist exists")
+  match stat_nofollow(first.path + "/Contents/Info-link.plist") {
+    Ok(st) => debug_assert(st.is_symlink, "internal bundle symlink preserved")
+    Err(_) => panic("internal symlink missing")
+  }
+
+  // Second install with identical CODE files skips copy (`replaced == false`).
+  let second = match install_helper_bundle_fs(app, helper_dir) { Ok(r) => r; Err(e) => panic("second install: " + e) }
+  debug_assert(!second.replaced, "identical bundle not replaced")
+
+  // Changing any CODE file (CodeResources, Info.plist, or binary) triggers atomic swap (`replaced == true`).
+  let _ = write_atomic_bytes(app + "/Contents/_CodeSignature/CodeResources", "sig-v2".to_bytes())
+  let third = match install_helper_bundle_fs(app, helper_dir) { Ok(r) => r; Err(e) => panic("third install: " + e) }
+  debug_assert(third.replaced, "signature change triggers replacement")
+  debug_assert(read_file_bytes(third.path + "/Contents/_CodeSignature/CodeResources").unwrap_or(Bytes::new(0)).to_string() == "sig-v2", "updated sig installed")
+
+  // No leftover .staging-* or .old-* directories.
+  for name in read_dir_names(helper_dir).unwrap_or([]) {
+    debug_assert(!name.starts_with(".staging-") && !name.contains(".old-"), "no leftover staging/old: " + name)
+  }
+
+  // Existing installed `.app` that is a symlink is forced-replaced with a real directory.
+  helper_rm_tree(first.path)
+  debug_assert(test_symlink(app, first.path) == 0, "create symlinked installed app")
+  debug_assert(match stat_nofollow(first.path) { Ok(st) => st.is_symlink; Err(_) => false }, "precondition symlink")
+  let fourth = match install_helper_bundle_fs(app, helper_dir) { Ok(r) => r; Err(e) => panic("fourth install: " + e) }
+  debug_assert(fourth.replaced, "symlinked installed app must be replaced")
+  debug_assert(match stat_nofollow(fourth.path) { Ok(st) => !st.is_symlink && st.is_dir; Err(_) => false }, "installed app is real directory")
+
+  // Token creation enforces 0600 and is stable across repeated calls.
+  let tok1 = match ensure_helper_token(data) { Ok(t) => t; Err(e) => panic("token1: " + e) }
+  debug_assert(tok1.length() == 64, "32-byte hex token")
+  let tok2 = match ensure_helper_token(data) { Ok(t) => t; Err(e) => panic("token2: " + e) }
+  debug_assert(tok1 == tok2, "existing token preserved")
+  let tok_path = data + "/helper/token"
+  let tok_mode = hc_helper_file_mode(tok_path.as_cstr())
+  let _ = tok_path.length()
+  debug_assert(tok_mode == 384, "token must be mode 0600")
+
+  helper_rm_tree(base)
+}
+
+test "helper/files: protected directory proxy for list, read, write, stage, zip, errors, restart, and security" {
+  if station_sys::os_name() == "win32" { return }
+  let base_raw = station_sys::tmpdir() + "/helper-files-test-" + station_sys::random_hex(6).unwrap_or("000000")
+  let _ = station_sys::mkdir_p(base_raw)
+  let base = path_realpath_opt(base_raw).unwrap_or(base_raw)
+  let home = base + "/home"
+  let docs = home + "/Documents"
+  let project = docs + "/project"
+  let data = docs + "/.stillfail"
+  let movies = home + "/Movies"
+  let uploads = base + "/uploads"
+  let _ = station_sys::mkdir_p(project + "/Season 1")
+  let _ = station_sys::mkdir_p(data)
+  let _ = station_sys::mkdir_p(movies)
+  let _ = station_sys::mkdir_p(uploads)
+  let _ = write_atomic_bytes(data + "/key", "secret".to_bytes())
+  let _ = write_atomic_bytes(project + "/notes.md", "# hello\n".to_bytes())
+  let _ = write_atomic_bytes(project + "/Season 1/E2.mp4", "two".to_bytes())
+  let _ = write_atomic_bytes(project + "/Season 1/E10.mp4", "ten".to_bytes())
+  let _ = write_atomic_bytes(movies + "/film.mp4", "film".to_bytes())
+  let _ = write_atomic_bytes(base + "/outside.txt", "out".to_bytes())
+  debug_assert(test_symlink(base + "/outside.txt", project + "/out-link") == 0, "out-link")
+  debug_assert(test_symlink(project + "/notes.md", project + "/in-link") == 0, "in-link")
+  write_test_roots_cfg(data, [project])
+  let app = make_release_bundle_fs(base + "/release", "bin-v1", "<plist/>", "sig-v1")
+  let helper = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L))
+  let hf = HelperFiles::new(helper, home)
+  let rig = FakeHelperRig::new(home, helper)
+  let backend = rig.backend()
+  let prot = protected_dirs_in_data(data, "")
+  let viewer = DriveViewer::member("ws1", true, true, true, "alice@example.com", "en")
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+
+  // 1. protected_top_of classification: Documents/Desktop/Downloads (case-insensitive) vs Movies/iCloud.
+  debug_assert(protected_top_of(project + "/notes.md", home) == Some(docs), "Documents protected")
+  debug_assert(protected_top_of(home + "/documents/x", home) == Some(docs), "case-insensitive Documents")
+  debug_assert(protected_top_of(movies + "/film.mp4", home).is_none(), "Movies direct")
+  debug_assert(protected_top_of(home + "/Library/Mobile Documents/a", home).is_none(), "iCloud not helper")
+  debug_assert(helper_place_for(backend, data, prot, viewer, movies, "", true, hf, words) is Ok(None), "Movies bypasses helper")
+  debug_assert(rig.asked_ops.length() == 0, "Movies did not call helper")
+
+  // 2. `..` traversal refused BEFORE contacting helper (0 helper calls).
+  match helper_place_for(backend, data, prot, viewer, project, "../.stillfail/key", false, hf, words) {
+    Err(e) => debug_assert(e.code == "path_escape", "expected path_escape, got " + e.code)
+    Ok(_) => panic(".. traversal must fail")
+  }
+  debug_assert(rig.asked_ops.length() == 0, ".. never asked helper")
+
+  // 3. Protected folder list goes through helper, omits escaping link, and confirms Documents grant.
+  debug_assert(hf.known(docs).is_none(), "grant unknown before first op")
+  let p_proj = match helper_place_for(backend, data, prot, viewer, project, "", false, hf, words) { Ok(Some(p)) => p; _ => panic("place project") }
+  let listed = match helper_drive_list(backend, prot, project, false, p_proj, hf, words) { Ok(v) => v; Err(e) => panic(e.message) }
+  let lstr = base_codec::json_stringify(listed)
+  debug_assert(lstr.contains("Season 1") && lstr.contains("notes.md") && lstr.contains("in-link"), "protected list entries: " + lstr)
+  debug_assert(!lstr.contains("out-link"), "escaping symlink omitted from list")
+  debug_assert(hf.known(docs) == Some(("documents", "granted")), "op confirmed documents grant")
+  debug_assert(hf.changed_count.load() == 1, "confirm fired changed once")
+  debug_assert(rig.count_op("files.list") == 1, "files.list went through helper")
+
+  // 4. Escaping symlink read refused with path_escape without calling files.read.
+  match helper_place_for(backend, data, prot, viewer, project, "out-link", false, hf, words) {
+    Err(e) => debug_assert(e.code == "path_escape", "out-link must fail with path_escape, got " + e.code)
+    Ok(_) => panic("out-link must fail")
+  }
+  debug_assert(rig.count_op("files.read") == 0, "out-link never called files.read")
+
+  // 5. Protected station data dir inside Documents refused with protected before files.read.
+  match helper_place_for(backend, data, prot, viewer, docs, ".stillfail/key", true, hf, words) {
+    Err(e) => debug_assert(e.code == "protected", "station data must be protected, got " + e.code)
+    Ok(_) => panic("station data must fail")
+  }
+  debug_assert(rig.count_op("files.read") == 0, "station data never called files.read")
+
+  // 6. Streaming files.read (partial range + large 350 KiB + truncated stream -> io error).
+  let p_notes = match helper_place_for(backend, data, prot, viewer, project, "notes.md", false, hf, words) { Ok(Some(p)) => p; _ => panic("place notes") }
+  let (slice_bytes, slice_tot, _, _) = match helper_drive_read(backend, prot, 2L, 3L, p_notes, hf, words) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(slice_bytes.to_string() == "hel" && slice_tot == 8L, "range read through helper")
+  let big = Bytes::new(350000)
+  for i in 0..<big.length() { big[i] = ((i * 7 + 13) & 0xFF) as Byte }
+  let _ = write_atomic_bytes(project + "/big.bin", big)
+  let p_big = match helper_place_for(backend, data, prot, viewer, project, "big.bin", false, hf, words) { Ok(Some(p)) => p; _ => panic("place big") }
+  let (got_big, got_tot, _, _) = match helper_drive_read(backend, prot, 0L, 8388608L, p_big, hf, words) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(got_tot == 350000L && helper_bytes_equal(got_big, big), "large streamed read matches byte-for-byte")
+  rig.cut_after = 50000
+  match helper_drive_read(backend, prot, 0L, 8388608L, p_big, hf, words) {
+    Err(e) => debug_assert(e.code == "io", "truncated read must fail with io, got " + e.code)
+    Ok(_) => panic("truncated read must fail")
+  }
+  rig.cut_after = -1
+
+  // 7. Streaming files.write (chunked upload + upload_lost gap detection + mkdir + rename + trash).
+  let p_s2 = match helper_place_for(backend, data, prot, viewer, project, "Season 2", false, hf, words) { Ok(Some(p)) => p; _ => panic("place s2") }
+  let _ = match helper_drive_mkdir(backend, prot, p_s2, hf, words) { Ok(v) => v; Err(e) => panic(e.message) }
+  match helper_drive_mkdir(backend, prot, p_s2, hf, words) {
+    Err(e) => debug_assert(e.code == "exists", "duplicate mkdir -> exists")
+    Ok(_) => panic("duplicate mkdir must fail")
+  }
+  let p_sp = match helper_place_for(backend, data, prot, viewer, project, "Specials", false, hf, words) { Ok(Some(p)) => p; _ => panic("place sp") }
+  let _ = match helper_drive_rename(backend, prot, p_s2, p_sp, hf, words) { Ok(v) => v; Err(e) => panic(e.message) }
+  let p_e1 = match helper_place_for(backend, data, prot, viewer, project, "Specials/E1.mp4", false, hf, words) { Ok(Some(p)) => p; _ => panic("place e1") }
+  let (h1, e1) = match helper_drive_upload(backend, prot, "u1", 0L, 6L, "abc".to_bytes(), false, p_e1, hf, words) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(h1 == 3L && e1.is_none(), "first chunk uploaded")
+  match helper_drive_upload(backend, prot, "u1", 5L, 6L, "f".to_bytes(), false, p_e1, hf, words) {
+    Err(e) => debug_assert(e.code == "upload_lost" && e.have == Some(3L), "gap returns upload_lost with have=3")
+    Ok(_) => panic("gap must fail")
+  }
+  let (h2, e2) = match helper_drive_upload(backend, prot, "u1", 3L, 6L, "def".to_bytes(), false, p_e1, hf, words) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(h2 == 6L && e2.is_some(), "final chunk committed")
+  debug_assert(read_file_bytes(project + "/Specials/E1.mp4").unwrap_or(Bytes::new(0)).to_string() == "abcdef", "uploaded bytes match")
+  let p_sp2 = match helper_place_for(backend, data, prot, viewer, project, "Specials", false, hf, words) { Ok(Some(p)) => p; _ => panic("place sp2") }
+  let _ = match helper_drive_remove(backend, prot, p_sp2, false, hf, words) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(stat_follow(home + "/.Trash/Specials/E1.mp4").is_ok(), "moved to trash via helper")
+
+  // 8. drive.stage (file + folder zip) and drive.zip through helper, plus symlink refusal inside zip.
+  let staged = match helper_drive_stage(backend, prot, false, p_big, fn(name : String) -> Result[(String, String), String] { Ok((name, uploads + "/" + name)) }, hf, words) {
+    Ok(v) => v
+    Err(e) => panic("stage file: " + e.message)
+  }
+  debug_assert(station_common::json_int64_field(staged, "size") == Some(350000L), "staged file size")
+  debug_assert(helper_bytes_equal(read_file_bytes(uploads + "/big.bin").unwrap_or(Bytes::new(0)), big), "staged file bytes match")
+  let p_s1 = match helper_place_for(backend, data, prot, viewer, project, "Season 1", true, hf, words) { Ok(Some(p)) => p; _ => panic("place s1") }
+  let staged_zip = match helper_drive_stage(backend, prot, true, p_s1, fn(name : String) -> Result[(String, String), String] { Ok((name, uploads + "/" + name)) }, hf, words) {
+    Ok(v) => v
+    Err(e) => panic("stage zip: " + e.message)
+  }
+  debug_assert(station_common::json_str_field(staged_zip, "name") == Some("Season 1.zip"), "staged folder zip name")
+  let zipped = match helper_drive_zip(backend, prot, true, p_s1, base, 1000000L, hf, words) {
+    Ok(v) => v
+    Err(e) => panic("zip dir: " + e.message)
+  }
+  let zroot = station_common::json_str_field(zipped, "root").unwrap_or("")
+  let zpath = station_common::json_str_field(zipped, "path").unwrap_or("")
+  debug_assert(zpath == "Season 1.zip" && stat_follow(zroot + "/" + zpath).is_ok(), "zip created via helper")
+  // Zipping a directory containing a symlink must be refused with path_escape.
+  match helper_drive_zip(backend, prot, true, p_proj, base, 1000000L, hf, words) {
+    Err(e) => debug_assert(e.code == "path_escape", "symlink in zip refused, got " + e.code)
+    Ok(_) => panic("zip with symlink must fail")
+  }
+
+  // 9. restart retry: helper replies `restart` with old pid, bumps pid, read succeeds transparently.
+  rig.restart_once = true
+  let (rbytes, _, _, _) = match helper_drive_read(backend, prot, 0L, 100L, p_notes, hf, words) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(rbytes.to_string() == "# hello\n" && rig.pid == 101L, "restart retry succeeded with new pid")
+
+  // 10. Missing grant: 403 permission, window shown once while up, closed within AGAIN_MS, re-shown after AGAIN_MS.
+  rig.grants.set("documents", "unknown")
+  match helper_drive_list(backend, prot, project, false, p_proj, hf, words) {
+    Err(e) => debug_assert(e.status == 403 && e.code == "permission" && e.message.contains("A window is up"), "grant missing asks window: " + e.message)
+    Ok(_) => panic("missing grant must fail")
+  }
+  debug_assert(rig.shown_count == 1, "window shown once")
+  let _ = helper_drive_list(backend, prot, project, false, p_proj, hf, words)
+  debug_assert(rig.shown_count == 1, "window not shown again while up")
+  rig.window_up = false
+  helper.advance_test_now(10000L)
+  match helper_drive_list(backend, prot, project, false, p_proj, hf, words) {
+    Err(e) => debug_assert(e.status == 403 && e.message.contains("was just closed"), "closed cooldown message: " + e.message)
+    Ok(_) => panic("must fail while closed")
+  }
+  debug_assert(rig.shown_count == 1, "still 1 during AGAIN_MS cooldown")
+  helper.advance_test_now(HELPER_GRANTS_AGAIN_MS)
+  match helper_drive_list(backend, prot, project, false, p_proj, hf, words) {
+    Err(e) => debug_assert(e.status == 403 && e.message.contains("A window is up"), "re-shown after AGAIN_MS: " + e.message)
+    Ok(_) => panic("must still fail without grant")
+  }
+  debug_assert(rig.shown_count == 2, "window shown second time after AGAIN_MS")
+
+  helper_rm_tree(base)
+}
+
+test "helper/grants: folders() 2s freshness cache, granted stickiness, 30s failure backoff, and grants cache" {
+  if station_sys::os_name() == "win32" { return }
+  let base_raw = station_sys::tmpdir() + "/helper-grants-test-" + station_sys::random_hex(6).unwrap_or("000000")
+  let _ = station_sys::mkdir_p(base_raw)
+  let base = path_realpath_opt(base_raw).unwrap_or(base_raw)
+  let home = base + "/home"
+  let data = base + "/data"
+  let _ = station_sys::mkdir_p(home + "/Documents")
+  let _ = station_sys::mkdir_p(home + "/Desktop")
+  let _ = station_sys::mkdir_p(home + "/Movies")
+  let _ = station_sys::mkdir_p(data)
+  let app = make_release_bundle_fs(base + "/release", "bin-v1", "<plist/>", "sig-v1")
+  let prot = protected_dirs_in_data(data, "")
+  let viewer = DriveViewer::member("ws1", true, true, true, "alice@example.com", "en")
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+
+  // Part A: without_addresses normalization & folders_enabled=false view filtering.
+  debug_assert(without_addresses("NSError 0x7a68c38ff0 at 0x10AB") == "NSError 0x… at 0x…", "hex addresses normalized")
+  let st_sample = match base_codec::json_parse("{\"capture\":true,\"control\":false,\"files\":{\"documents\":\"granted\"}}") { Ok(v) => v; Err(_) => base_codec::json_null() }
+  let screen_only = helper_permission_json(st_sample, "unknown", "", folders_enabled=false)
+  let screen_grants = match base_codec::json_get(screen_only, "grants") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(screen_grants.length() == 2, "folders_enabled=false hides folder grants")
+
+  // Part B: folders() 2s freshness cache, System Settings toggle refresh, and granted stickiness.
+  let helper = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L))
+  let hf = HelperFiles::new(helper, home)
+  let rig = FakeHelperRig::new(home, helper)
+  rig.grants.set("documents", "granted")
+  rig.grants.set("desktop", "unknown")
+  let backend = rig.backend()
+
+  // Cold open: 1 batched files.access; Documents readable, Desktop unreadable.
+  let first = match drive_folders_with_backend(prot, home, words, viewer, "", Some(hf), Some(backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  let first_str = base_codec::json_stringify(first)
+  debug_assert(first_str.contains("\"name\":\"Documents\",\"path\":\"" + home + "/Documents\",\"unreadable\":false"), "Documents readable on first open")
+  debug_assert(first_str.contains("\"name\":\"Desktop\",\"path\":\"" + home + "/Desktop\",\"unreadable\":true"), "Desktop unreadable on first open")
+  debug_assert(rig.count_op("files.access") == 1, "one batched files.access on cold open")
+
+  // Toggle Desktop granted in System Settings: within 2s freshness window, reuses cached result (no extra RPC).
+  rig.grants.set("desktop", "granted")
+  let soon = match drive_folders_with_backend(prot, home, words, viewer, "", Some(hf), Some(backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(base_codec::json_stringify(soon).contains("\"name\":\"Desktop\",\"path\":\"" + home + "/Desktop\",\"unreadable\":true"), "reuses fresh cache within 2s")
+  debug_assert(rig.count_op("files.access") == 1, "no re-query within 2s")
+
+  // After 2000ms freshness window elapses: re-queries and picks up Desktop=granted.
+  helper.advance_test_now(2000L)
+  let after = match drive_folders_with_backend(prot, home, words, viewer, "", Some(hf), Some(backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(base_codec::json_stringify(after).contains("\"name\":\"Desktop\",\"path\":\"" + home + "/Desktop\",\"unreadable\":false"), "Desktop readable after 2s refresh")
+  debug_assert(rig.count_op("files.access") == 2, "second files.access after 2s")
+
+  // Once all protected folders are granted, reopening folders() after +10s does NOT re-query.
+  helper.advance_test_now(10000L)
+  let _ = match drive_folders_with_backend(prot, home, words, viewer, "", Some(hf), Some(backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(rig.count_op("files.access") == 2, "no re-query once granted")
+
+  // Listing non-protected Movies asks nothing of the helper.
+  let _ = match drive_folders_with_backend(prot, home, words, viewer, home + "/Movies", Some(hf), Some(backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(rig.count_op("files.access") == 2, "Movies does not query helper")
+
+  // Part C: 30s failure backoff when helper fails (never hammers launch/RPC on repeated folders() opens).
+  let fail_helper = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L))
+  let fail_hf = HelperFiles::new(fail_helper, home)
+  let fail_rig = FakeHelperRig::new(home, fail_helper)
+  fail_rig.fail_all = true
+  let fail_backend = fail_rig.backend()
+
+  let f1 = match drive_folders_with_backend(prot, home, words, viewer, "", Some(fail_hf), Some(fail_backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(base_codec::json_stringify(f1).contains("\"name\":\"Documents\",\"path\":\"" + home + "/Documents\",\"unreadable\":true"), "unreadable on failure")
+  debug_assert(fail_rig.fail_attempts == 1, "first open attempted once")
+
+  // Repeated opens within 30s (29,999ms) do NOT retry.
+  fail_helper.advance_test_now(29999L)
+  let _ = match drive_folders_with_backend(prot, home, words, viewer, "", Some(fail_hf), Some(fail_backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(fail_rig.fail_attempts == 1, "no retry at 29,999ms")
+
+  // Once 30,000ms elapses, one retry is attempted.
+  fail_helper.advance_test_now(1L)
+  let _ = match drive_folders_with_backend(prot, home, words, viewer, "", Some(fail_hf), Some(fail_backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(fail_rig.fail_attempts == 2, "retried once after 30,000ms backoff")
+
+  // Part D: HelperGrants cache freshness, invalidation (preserving status), and 30s failure backoff.
+  let _ = fail_helper.record_grants_ok(st_sample)
+  debug_assert(fail_helper.grants_fresh(), "grants fresh right after ok")
+  fail_helper.advance_test_now(1999L)
+  debug_assert(fail_helper.grants_fresh(), "still fresh at 1999ms")
+  fail_helper.advance_test_now(1L)
+  debug_assert(!fail_helper.grants_fresh(), "stale at 2000ms")
+  let _ = fail_helper.record_grants_ok(st_sample)
+  fail_helper.invalidate_grants()
+  debug_assert(!fail_helper.grants_fresh() && fail_helper.cached_status().is_some(), "invalidate marks stale without discarding status")
+  let kept = fail_helper.record_grants_err("NSError 0x1234")
+  debug_assert(kept.is_some() && !fail_helper.grants_fresh(), "record_grants_err keeps last status and marks unanswered")
+
+  helper_rm_tree(base)
+}
+
+test "helper/r2: mixed normal<->protected rename, home-mounted disk table, and mid-zip cancellation" {
+  if station_sys::os_name() == "win32" { return }
+  let base_raw = station_sys::tmpdir() + "/helper-r2-test-" + station_sys::random_hex(6).unwrap_or("000000")
+  let _ = station_sys::mkdir_p(base_raw)
+  let base = path_realpath_opt(base_raw).unwrap_or(base_raw)
+  let home = base + "/home"
+  let docs = home + "/Documents"
+  let project = docs + "/project"
+  let movies = home + "/Movies"
+  let orb = home + "/OrbStack"
+  let data = base + "/data"
+  let _ = station_sys::mkdir_p(project + "/batch")
+  let _ = station_sys::mkdir_p(movies)
+  let _ = station_sys::mkdir_p(orb + "/vm")
+  let _ = station_sys::mkdir_p(data)
+  let _ = write_atomic_bytes(movies + "/from-normal.txt", "normal->prot".to_bytes())
+  let _ = write_atomic_bytes(project + "/from-prot.txt", "prot->normal".to_bytes())
+  let _ = write_atomic_bytes(project + "/batch/1.txt", "one".to_bytes())
+  let _ = write_atomic_bytes(project + "/batch/2.txt", "two".to_bytes())
+  let _ = write_atomic_bytes(project + "/batch/3.txt", "three".to_bytes())
+  let _ = write_atomic_bytes(orb + "/vm/info.txt", "nfs-data".to_bytes())
+  let app = make_release_bundle_fs(base + "/release", "bin-v1", "<plist/>", "sig-v1")
+  let helper = DesktopHelper::with_hooks(data, app, test_now=Some(1000000L))
+  let hf = HelperFiles::new(helper, home)
+  let rig = FakeHelperRig::new(home, helper)
+  let backend = rig.backend()
+  let prot = protected_dirs_in_data(data, "")
+  let viewer = DriveViewer::member("ws1", true, true, true, "alice@example.com", "en")
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+
+  // 1. P1-1: Mixed normal -> protected rename routes through Helper with both ends' scopes.
+  let ren_before = rig.count_op("files.rename")
+  let r1 = match helper_drive_rename_dispatch(backend, data, prot, viewer, home, "Movies/from-normal.txt", "Documents/project/from-normal.txt", true, hf, words) {
+    Ok(Some(v)) => v
+    Ok(None) => panic("normal->protected rename must go through Helper")
+    Err(e) => panic("normal->protected rename failed: " + e.message)
+  }
+  debug_assert(station_common::json_str_field(r1, "name") == Some("from-normal.txt"), "normal->protected result")
+  debug_assert(rig.count_op("files.rename") == ren_before + 1, "normal->protected called files.rename")
+  debug_assert(stat_follow(project + "/from-normal.txt").is_ok() && stat_follow(movies + "/from-normal.txt").is_err(), "file moved normal->protected")
+
+  // 2. P1-1: Mixed protected -> normal rename also routes through Helper.
+  let r2 = match helper_drive_rename_dispatch(backend, data, prot, viewer, home, "Documents/project/from-prot.txt", "Movies/from-prot.txt", true, hf, words) {
+    Ok(Some(v)) => v
+    Ok(None) => panic("protected->normal rename must go through Helper")
+    Err(e) => panic("protected->normal rename failed: " + e.message)
+  }
+  debug_assert(station_common::json_str_field(r2, "name") == Some("from-prot.txt"), "protected->normal result")
+  debug_assert(rig.count_op("files.rename") == ren_before + 2, "protected->normal called files.rename")
+  debug_assert(stat_follow(movies + "/from-prot.txt").is_ok() && stat_follow(project + "/from-prot.txt").is_err(), "file moved protected->normal")
+
+  // 3. P1-2: parse_mount_output + home-mounted disk routed through Helper (and drive_root_view / folders() respect it).
+  let mount_sample = "/dev/disk3s1s1 on / (apfs, sealed, local)\ndevfs on /dev (devfs)\n/dev/disk3s5 on /System/Volumes/Data (apfs)\n/dev/disk4s1 on /Volumes/USB (exfat)\nlocalhost:/orb on " + orb + " (nfs, nodev)\n"
+  let parsed_mounts = parse_mount_output(mount_sample)
+  debug_assert(parsed_mounts.length() == 1 && parsed_mounts[0] == orb, "parse_mount_output keeps non-/Volumes mounts only")
+  hf.set_mounts(parsed_mounts)
+  rig.mounts.push(orb)
+  rig.grants.set("network", "unknown")
+  // Without grant, drive_root_view reports unreadable from HelperFiles cache without listing locally.
+  let rv_ungranted = drive_root_view(orb + "/vm", helper_files=Some(hf))
+  debug_assert(station_common::json_str_field(rv_ungranted, "state") == Some("unreadable"), "ungranted mounted disk is unreadable")
+  // folders() queries files.access for OrbStack mount; once granted, read routes through Helper.
+  rig.grants.set("network", "granted")
+  let f_home = match drive_folders_with_backend(prot, home, words, viewer, "", Some(hf), Some(backend)) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(base_codec::json_stringify(f_home).contains("\"name\":\"OrbStack\",\"path\":\"" + orb + "\",\"unreadable\":false"), "OrbStack mount readable via Helper")
+  let rv_granted = drive_root_view(orb + "/vm", helper_files=Some(hf))
+  debug_assert(station_common::json_str_field(rv_granted, "state") == Some("ok"), "granted mounted disk is ok")
+  let p_orb = match helper_place_for(backend, data, prot, viewer, home, "OrbStack/vm/info.txt", true, hf, words) {
+    Ok(Some(p)) => p
+    Ok(None) => panic("OrbStack mount must route through Helper")
+    Err(e) => panic("place OrbStack: " + e.message)
+  }
+  let (obytes, _, _, _) = match helper_drive_read(backend, prot, 0L, 100L, p_orb, hf, words) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(obytes.to_string() == "nfs-data", "read from home-mounted NFS disk via Helper")
+
+  // 4. P1-3: Mid-zip cancellation stops immediately after 1st file; 2nd & 3rd files are never requested.
+  let p_batch = match helper_place_for(backend, data, prot, viewer, project, "batch", true, hf, words) { Ok(Some(p)) => p; _ => panic("place batch") }
+  let reads_before = rig.count_op("files.read")
+  rig.cancel_on_read = true
+  match helper_drive_zip(backend, prot, true, p_batch, base, 1000000L, hf, words) {
+    Err(e) => debug_assert(e.message.contains("station stopping"), "cancelled zip reports station stopping, got " + e.message)
+    Ok(_) => panic("cancelled zip must abort")
+  }
+  debug_assert(rig.count_op("files.read") == reads_before + 1, "only 1st file read before cancel stopped zip")
+
+  helper_rm_tree(base)
+}
+
+test "helper/r3: 2s mount table TTL refresh for newly mounted disk and non-blocking overview" {
+  if station_sys::os_name() == "win32" { return }
+  let base_raw = station_sys::tmpdir() + "/helper-r3-test-" + station_sys::random_hex(6).unwrap_or("000000")
+  let _ = station_sys::mkdir_p(base_raw)
+  let base = path_realpath_opt(base_raw).unwrap_or(base_raw)
+  let home = base + "/home"
+  let data = base + "/data"
+  let mount_a = home + "/ShareA"
+  let mount_b = home + "/ShareB"
+  let _ = station_sys::mkdir_p(mount_a)
+  let _ = station_sys::mkdir_p(mount_b)
+  let _ = station_sys::mkdir_p(data)
+  let _ = write_atomic_bytes(mount_a + "/a.txt", "share-a".to_bytes())
+  let _ = write_atomic_bytes(mount_b + "/b.txt", "share-b".to_bytes())
+
+  let app = make_release_bundle_fs(base + "/release", "bin-v1", "<plist/>", "sig-v1")
+  let helper = DesktopHelper::with_hooks(data, app, test_now=Some(10000L))
+  let rig = FakeHelperRig::new(home, helper)
+  rig.grants.set("network", "granted")
+  rig.mounts.push(mount_a)
+  let hf = HelperFiles::new(helper, home)
+  let backend = rig.backend()
+  let prot = [data]
+  let viewer = DriveViewer::{ who: "alice@example.com", home: true, manage: true, write: true, allow_anywhere: true, watch: true, workspace: "", lang: "en" }
+  let words = host_upkeep::words_for("en")
+
+  // 1. First access populates non-empty mount snapshot [mount_a].
+  let pa = match helper_place_for(backend, data, prot, viewer, home, "ShareA/a.txt", true, hf, words) {
+    Ok(Some(p)) => p
+    Ok(None) => panic("ShareA must route through Helper")
+    Err(e) => panic("place ShareA: " + e.message)
+  }
+  debug_assert(rig.mount_fetches == 1, "initial mount fetch ran once")
+  let (ab, _, _, _) = match helper_drive_read(backend, prot, 0L, 100L, pa, hf, words) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(ab.to_string() == "share-a", "read ShareA via Helper")
+
+  // 2. Mount second disk B at runtime without any grants event; within 2s TTL snapshot stays cached.
+  rig.mounts.push(mount_b)
+  helper.advance_test_now(1500L)
+  let pb_early = match helper_place_for(backend, data, prot, viewer, home, "ShareB/b.txt", true, hf, words) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(pb_early.is_none() && rig.mount_fetches == 1, "within 2s TTL no mount refetch yet")
+  // Before ShareB enters mounts_snapshot, overview (cached_only=true) must NOT touch disk (no stat_follow / read_dir).
+  let rv_uncached_missing = drive_root_view(mount_b + "/not-on-disk", helper_files=Some(hf), cached_only=true)
+  debug_assert(station_common::json_str_field(rv_uncached_missing, "state") == Some("unreadable"), "cached_only overview must not stat_follow uncached ShareB path")
+  let rv_uncached_file = drive_root_view(mount_b + "/b.txt", helper_files=Some(hf), cached_only=true)
+  debug_assert(station_common::json_str_field(rv_uncached_file, "state") == Some("unreadable"), "cached_only overview must not stat_follow uncached file")
+  let rv_off_actor_file = drive_root_view(mount_b + "/b.txt", helper_files=Some(hf), cached_only=false)
+  debug_assert(station_common::json_str_field(rv_off_actor_file, "state") == Some("not_a_directory"), "off-actor root_view stats and caches state")
+  let rv_cached_file = drive_root_view(mount_b + "/b.txt", helper_files=Some(hf), cached_only=true)
+  debug_assert(station_common::json_str_field(rv_cached_file, "state") == Some("not_a_directory"), "cached_only overview reads populated root_states cache")
+
+  // 3. After 2s TTL expires, a failed mount fetch preserves the prior snapshot [mount_a].
+  helper.advance_test_now(1000L)
+  rig.fail_mount_fetch = true
+  let pa_fallback = match helper_place_for(backend, data, prot, viewer, home, "ShareA/a.txt", true, hf, words) {
+    Ok(Some(p)) => p
+    Ok(None) => panic("failed mount refresh must keep previous mount_a snapshot")
+    Err(e) => panic("place ShareA fallback: " + e.message)
+  }
+  let _ = pa_fallback
+  debug_assert(rig.mount_fetches == 2, "stale TTL attempted mount fetch")
+
+  // 4. After next 2s TTL expires, fetch succeeds and newly mounted ShareB routes through Helper.
+  helper.advance_test_now(2500L)
+  rig.fail_mount_fetch = false
+  let pb = match helper_place_for(backend, data, prot, viewer, home, "ShareB/b.txt", true, hf, words) {
+    Ok(Some(p)) => p
+    Ok(None) => panic("ShareB must route through Helper after 2s TTL refresh")
+    Err(e) => panic("place ShareB: " + e.message)
+  }
+  debug_assert(rig.mount_fetches == 3, "TTL expiry refreshed non-empty mount snapshot")
+  let (bb, _, _, _) = match helper_drive_read(backend, prot, 0L, 100L, pb, hf, words) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(bb.to_string() == "share-b", "read newly mounted ShareB via Helper")
+
+  // 5. Overview (cached_only=true) never refreshes mounts even when stale and never calls stat_nofollow on /Volumes/<disk>.
+  helper.advance_test_now(10000L)
+  let rv_vol_cached = drive_root_view("/Volumes/OfflineDisk/docs", helper_files=Some(hf), cached_only=true)
+  debug_assert(station_common::json_str_field(rv_vol_cached, "state") == Some("unreadable"), "overview treats unknown /Volumes/<disk> as protected without stat_nofollow")
+  let rv_b_cached = drive_root_view(mount_b + "/sub", helper_files=Some(hf), cached_only=true)
+  debug_assert(station_common::json_str_field(rv_b_cached, "state") == Some("unreadable"), "overview reads cached mount_b without disk stat or refresh")
+  debug_assert(rig.mount_fetches == 3, "overview never triggers mount fetch")
+
+  helper_rm_tree(base)
+}

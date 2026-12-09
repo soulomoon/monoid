@@ -1,0 +1,414 @@
+// Search sends ChatItem rows, with the chat's menu and relative time. The sidebar still sends ListedChat.
+import "base_codec"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+struct SearchStamp {
+  until : Int64
+  words : base_codec::Json
+}
+
+struct SearchItemTime {
+  index : Int
+  at : Double
+  field : String
+  full : Bool
+  /// Where in the item its `time` is: the item's own (""), or a field's of it (a message's `chat`).
+  within : String
+}
+
+struct SearchTimeList {
+  name : String
+  group : Option[Int]
+  deadlines : Map[Int64, Array[SearchItemTime]]
+}
+
+struct SearchStamps {
+  items : Map[Int64, Array[SearchTimeList]]
+  times : Map[Int64, SearchStamp]
+  /// What each subscription sent last and the minute its words of time were said for (as made, or as the minute said
+  /// them again).
+  last : Map[Int64, (Int64, String, base_codec::Json)]
+  mut offset : Int
+  mut now : Int64
+}
+
+fn SearchStamps::new() -> SearchStamps {
+  SearchStamps::{ items: Map::new(), times: Map::new(), last: Map::new(), offset: 0, now: 0L }
+}
+
+fn SearchStamps::clear(self : SearchStamps) -> Unit {
+  self.times.clear()
+  self.items.clear()
+  self.last.clear()
+}
+
+/// What is kept of the searches shown no more let go of (their words of time are said again by the one minute clock,
+/// `cc_minute_clock.pion`).
+fn ClientCore::topic_clock_follow(self : ClientCore) -> Unit {
+  let gone : Array[Int64] = []
+  for id in self.search_stamps.items.keys() {
+    match self.router.active_sub_topic(id) {
+      Some(t) if t.name == "search" || t.name == "chatSearch" => ()
+      _ => gone.push(id)
+    }
+  }
+  for id in gone { self.search_stamps.items.remove(id) }
+  let left : Array[Int64] = []
+  for id in self.search_stamps.last.keys() {
+    match self.router.active_sub_topic(id) {
+      Some(t) if t.name == "search" || t.name == "chatSearch" => ()
+      _ => left.push(id)
+    }
+  }
+  for id in left { self.search_stamps.last.remove(id) }
+}
+
+fn SearchStamps::note_clock(self : SearchStamps, c : present::PresentClock) -> Unit {
+  if self.offset != c.offset_min || c.now < self.now {
+    self.times.clear()
+    self.offset = c.offset_min
+  }
+  self.now = c.now
+}
+
+fn SearchStamps::at(self : SearchStamps, at : Int64, c : present::PresentClock) -> SearchStamp {
+  match self.times.get(at) {
+    Some(kept) if c.now < kept.until => return kept
+    _ => ()
+  }
+  let words = base_codec::json_obj([
+    ("ago", base_codec::json_str(views::format_relative_time(at, c.now, c.offset_min, c.lang))),
+    ("full", base_codec::json_str(views::format_absolute_time(at, c.offset_min))),
+  ])
+  // A day or more old uses only the local date, as `present.ts`'s stamp does.
+  if self.times.length() >= 2048 && self.times.get(at).is_none() { self.times.clear() }
+  let stamp = SearchStamp::{ until: stamp_words_until(at, c), words }
+  self.times.set(at, stamp)
+  stamp
+}
+
+fn stamp_words_until(at : Int64, c : present::PresentClock) -> Int64 {
+  if c.now - at >= 86400000L {
+    return (views::local_day(c.now, c.offset_min) + 1L) * 86400000L - c.offset_min.to_int64() * 60000L
+  }
+  (c.now / 60000L + 1L) * 60000L
+}
+
+fn ClientCore::refresh_search_times(self : ClientCore) -> Unit {
+  let c = self.station_clock()
+  for pair in self.router.active_subs_snapshot() {
+    let (id, topic) = pair
+    if topic.name != "search" && topic.name != "chatSearch" { continue }
+    let edits = self.search_time_edits(id, topic, c)
+    let event = match edits {
+      Some(Some(v)) => self.router.refresh_sub(id, read_value=Some(fn() -> protocol::CoreEvent { protocol::CoreEvent::Value(id, v, None) }))
+      Some(None) => None
+      None => self.router.refresh_sub(id)
+    }
+    match event {
+      Some(ev) => {
+        let (json, bytes) = self.encode_sub_event(topic, ev)
+        self.emit_wire_out(json, bytes=bytes)
+      }
+      None => ()
+    }
+  }
+}
+
+fn schedule_search_time(timed : Map[Int64, Array[SearchItemTime]], until : Int64, entry : SearchItemTime) -> Unit {
+  match timed.get(until) {
+    Some(entries) => entries.push(entry)
+    None => timed.set(until, [entry])
+  }
+}
+
+// After the data changes, the regular evaluator replaces these deadlines together with the answer.
+// A clock-only update builds just the rows whose relative time can change and shares the rest.
+fn ClientCore::search_time_edits(self : ClientCore, id : Int64, topic : protocol::Topic, c : present::PresentClock) -> Option[Option[base_codec::Json]] {
+  let stamps = self.search_stamps
+  if stamps.offset != c.offset_min || c.now < stamps.now { return None }
+  let kept = match self.router.from_base(id) {
+    Some(b) if b.auth_gen == self.auth.auth_gen_of(topic).to_int64() && b.vault_gen == self.auth.vault_gen_of(topic).to_int64() => b
+    _ => return None
+  }
+  let value = match kept.value { Some(v) => v; None => return None }
+  let lists = match stamps.items.get(id) { Some(v) => v; None => return None }
+  let mut updated = value
+  let mut changed = false
+  let mut groups : Option[Array[base_codec::Json]] = None
+  for list in lists {
+    let all_groups = present::cj_arr(value, "groups")
+    let owner = match list.group {
+      Some(i) if i < all_groups.length() => all_groups[i]
+      Some(_) => return None
+      None => value
+    }
+    match self.search_time_list_edits(present::cj_arr(owner, list.name), list.deadlines, c) {
+      Err(_) => return None
+      Ok(None) => ()
+      Ok(Some(rows)) => {
+        changed = true
+        let next = present::cj_with(owner, list.name, base_codec::json_arr(rows))
+        match list.group {
+          Some(i) => {
+            let copy = match groups {
+              Some(existing) => existing
+              None => all_groups.copy()
+            }
+            copy[i] = next
+            groups = Some(copy)
+          }
+          None => updated = present::cj_with(updated, list.name, base_codec::json_arr(rows))
+        }
+      }
+    }
+  }
+  match groups {
+    Some(next) => updated = present::cj_with(updated, "groups", base_codec::json_arr(next))
+    None => ()
+  }
+  stamps.note_clock(c)
+  match stamps.last.get(id) {
+    Some((_, said, _)) => stamps.last.set(id, (c.now / 60000L, said, updated))
+    None => ()
+  }
+  if changed { Some(Some(updated)) } else { Some(None) }
+}
+
+fn ClientCore::search_time_list_edits(
+  self : ClientCore, items : Array[base_codec::Json], timed : Map[Int64, Array[SearchItemTime]], c : present::PresentClock,
+) -> Result[Option[Array[base_codec::Json]], Unit] {
+  let mut changed : Option[Array[base_codec::Json]] = None
+  for until in timed.keys() {
+    if until > c.now { continue }
+    let entries = timed.get(until).unwrap_or([])
+    timed.remove(until)
+    for slot in entries {
+      if slot.index >= items.length() { return Err(()) }
+      let item = match changed { Some(next) => next[slot.index]; None => items[slot.index] }
+      let st = present::cj_string(item, "station").unwrap_or("")
+      if st.length() > 0 && !self.can_read_station_key(st, "chats:" + st) { return Err(()) }
+      let at = slot.at.floor().to_int64()
+      let words = if slot.full { present::present_stamp(slot.at, c) } else { self.search_stamps.at(at, c).words }
+      let holder = if slot.within.length() > 0 { present::cj_at(item, slot.within) } else { item }
+      let times = present::cj_at(holder, "time")
+      if !protocol::json_equal(present::cj_at(times, slot.field), words) {
+        let next = match changed { Some(xs) => xs; None => items.copy() }
+        let held = present::cj_with(holder, "time", present::cj_with(times, slot.field, words))
+        next[slot.index] = if slot.within.length() > 0 { present::cj_with(item, slot.within, held) } else { held }
+        changed = Some(next)
+      }
+      schedule_search_time(timed, stamp_words_until(at, c), slot)
+    }
+  }
+  Ok(changed)
+}
+
+fn with_search_stamp(item : base_codec::Json, stamp : SearchStamp) -> base_codec::Json {
+  present::cj_with(item, "time", base_codec::json_obj([("lastActiveAt", stamp.words)]))
+}
+
+fn track_search_list(
+  lists : Array[SearchTimeList], owner : base_codec::Json, name : String, group : Option[Int],
+  active : Map[String, Int64], c : present::PresentClock,
+) -> Unit {
+  let timed : Map[Int64, Array[SearchItemTime]] = Map::new()
+  let rows = present::cj_arr(owner, name)
+  for i in 0..<rows.length() {
+    // (its own time, and a message's chat's: `present.ts` `times` says both as the item is made)
+    for within in (if name == "messages" { ["", "chat"] } else { [""] }) {
+      let item = if within.length() > 0 { present::cj_at(rows[i], within) } else { rows[i] }
+      for pair in present::cj_fields(present::cj_at(item, "time")) {
+        let field = pair.0
+        if field != "createdAt" && field != "lastActiveAt" { continue }
+        let full_at = present::cj_num(pair.1, "at")
+        let at = match full_at {
+          Some(t) => t
+          None if field == "lastActiveAt" => active.get(search_chat_key(item)).unwrap_or(0L).to_double()
+          None => 0.0
+        }
+        if at > 0.0 {
+          schedule_search_time(timed, stamp_words_until(at.floor().to_int64(), c),
+            SearchItemTime::{ index: i, at, field, full: full_at.is_some(), within })
+        }
+      }
+    }
+  }
+  if timed.length() > 0 { lists.push(SearchTimeList::{ name, group, deadlines: timed }) }
+}
+
+/// What subscription `id` sends of `value`: each row, message and group's item that is as it went out before in this
+/// minute but for its words of time, as it went out (`output.ts` `#build`: a keyed item equal to the one made with its
+/// key is what was made of it, its words those of the clock it was made for); its times then followed.
+fn ClientCore::search_out(self : ClientCore, id : Int64, value : base_codec::Json, active : Map[String, Int64]) -> base_codec::Json {
+  let now = self.station_clock().now
+  // (what `#foundMessages` reads beyond what it shows: the workspace's members, who said each; made again as they
+  // change, its words then of now)
+  let said = match self.router.active_sub_topic(id) {
+    Some(t) => base_codec::json_stringify(present::cj_at(self.workspace_doc_json(self.search_scope(t)), "members"))
+    None => ""
+  }
+  let mut out = value
+  match self.search_stamps.last.get(id) {
+    Some((minute, was_said, was)) if minute == now / 60000L && was_said == said => {
+      out = search_items_kept(out, was, "items")
+      out = search_items_kept(out, was, "messages")
+      let groups = present::cj_arr(out, "groups")
+      if groups.length() > 0 {
+        let kept : Array[base_codec::Json] = []
+        let before : Map[String, base_codec::Json] = Map::new()
+        for g in present::cj_arr(was, "groups") { before.set(present::cj_text(g, "kind").unwrap_or(""), g) }
+        for g in groups {
+          match before.get(present::cj_text(g, "kind").unwrap_or("")) {
+            Some(old) => kept.push(search_items_kept(g, old, "items"))
+            None => kept.push(g)
+          }
+        }
+        out = present::cj_with(out, "groups", base_codec::json_arr(kept))
+      }
+    }
+    _ => ()
+  }
+  self.search_stamps.last.set(id, (now / 60000L, said, out))
+  // (a message's chat's last moment, where its row was not read for the page: its words go on with the minute too)
+  for m in present::cj_arr(out, "messages") {
+    let chat = present::cj_at(m, "chat")
+    let key = search_chat_key(chat)
+    if active.get(key).is_some() || present::cj_get(present::cj_at(chat, "time"), "lastActiveAt").is_none() { continue }
+    match (present::cj_string(m, "station"), present::cj_num(m, "thread")) {
+      (Some(st), Some(th)) => match store::search_chat_thread(self.db, st, th.to_int()) {
+        Some(row) => if row.last_active > 0L { active.set(key, row.last_active) }
+        None => ()
+      }
+      _ => ()
+    }
+  }
+  self.search_track_times(id, out, active)
+  out
+}
+
+/// An item as it is but for its words of time (its own, its chat's).
+fn search_item_untimed(item : base_codec::Json) -> String {
+  let own = present::cj_without(item, "time")
+  base_codec::json_stringify(match present::cj_get(own, "chat") {
+    Some(chat) => present::cj_with(own, "chat", present::cj_without(chat, "time"))
+    None => own
+  })
+}
+
+/// `value`'s list `name` with each item that is as `was`' of its key but for its words of time taken as it was.
+fn search_items_kept(value : base_codec::Json, was : base_codec::Json, name : String) -> base_codec::Json {
+  let rows = present::cj_arr(value, name)
+  let old = present::cj_arr(was, name)
+  if rows.length() == 0 || old.length() == 0 { return value }
+  let key = fn(item : base_codec::Json) -> String {
+    base_codec::json_stringify(base_codec::json_arr([present::cj_at(item, "station"), present::cj_at(item, "id"), present::cj_at(item, "key"), present::cj_at(item, "thread"), present::cj_at(item, "seq")]))
+  }
+  let before : Map[String, base_codec::Json] = Map::new()
+  for o in old { before.set(key(o), o) }
+  let out : Array[base_codec::Json] = []
+  let mut changed = false
+  for r in rows {
+    match before.get(key(r)) {
+      Some(o) if !protocol::json_equal(o, r) && search_item_untimed(o) == search_item_untimed(r) => {
+        out.push(o)
+        changed = true
+      }
+      _ => out.push(r)
+    }
+  }
+  if changed { present::cj_with(value, name, base_codec::json_arr(out)) } else { value }
+}
+
+// Station results are merged and ranked before we register the final positions of their times.
+fn ClientCore::search_track_times(self : ClientCore, id : Int64, value : base_codec::Json, active : Map[String, Int64]) -> Unit {
+  let c = self.station_clock()
+  let lists : Array[SearchTimeList] = []
+  track_search_list(lists, value, "items", None, active, c)
+  track_search_list(lists, value, "messages", None, active, c)
+  let groups = present::cj_arr(value, "groups")
+  for i in 0..<groups.length() {
+    track_search_list(lists, groups[i], "items", Some(i), active, c)
+  }
+  self.search_stamps.items.set(id, lists)
+}
+
+/// A chat the list has, as a search and the `@` menu list it (`views.ts` `chatSearch`, `#foundMessages`): its list's
+/// row (`#listRow`) as its station's state makes it (`stationOn`), with what its whole row says besides (`wholeFor`)
+/// and its last activity, whose time its shape says in words. `None` where its station is not one of `briefs`.
+fn ClientCore::search_listed_whole(
+  self : ClientCore,
+  briefs : Array[views::StationBrief],
+  station : String,
+  archived : Int,
+  id : String,
+  raw : base_codec::Json,
+  pinned_at : Option[Int64],
+  last_active : Int64,
+  unread : Option[Int],
+  hint : String,
+) -> Option[base_codec::Json] {
+  let mut brief : Option[views::StationBrief] = None
+  for b in briefs {
+    if b.address == station { brief = Some(b) }
+  }
+  let b = match brief { Some(b) => b; None => return None }
+  let ws = self.resolve_station_workspace(station)
+  let part = self.overview_part(station, "part").unwrap_or(base_codec::Json::Null)
+  let marks = self.viewer_marks.with_station_slack_users([(station, part)]).with_members(self.live_members(ws))
+  // (what the viewer read of it is kept beside its record: read where the hit did not say it)
+  let read = match unread {
+    Some(n) => Some(n)
+    None => match store::get_chat_unread(self.db, station, archived, id) {
+      sql::SqlResult::Ok(n) => n
+      _ => None
+    }
+  }
+  let row = views::row_record_taken(views::row_station_on(views::listed_chat_row(b, briefs.length() > 1, id, raw, pinned_at, last_active, marks, read, hint, self.lang), b), raw)
+  let session = present::cj_string(row, "session").unwrap_or(id)
+  // (made of the record in hand, as `views.ts` `#wholeOf` makes a listed row's whole of what the list holds: none read
+  // again)
+  let whole = match views::project_chat_row_of_record(self.db, station, session, id, read, raw, briefs, marks, self.choose_now(), self.lang, true) {
+    sql::SqlResult::Ok((w, raw_whole)) => with_row_origin_links(w, raw_whole, part)
+    sql::SqlResult::Err(_) => base_codec::Json::Null
+  }
+  // (what a list's row holds of its record besides what it draws, for what reads it: its sharing, `LIST_ROW_TAKEN`)
+  let held = match base_codec::json_get(raw, "xshare") {
+    Some(x) => present::cj_with(row, "xshare", x)
+    None => row
+  }
+  Some(present::cj_with(views::row_with_whole(held, whole), "lastActiveAt", base_codec::json_int64(last_active)))
+}
+
+fn ClientCore::search_chat_output(self : ClientCore, active : Map[String, Int64]) -> (store::SearchChatHit, base_codec::Json, base_codec::Json) -> base_codec::Json {
+  let c = self.station_clock()
+  self.search_stamps.note_clock(c)
+  let hint = store::device_archive_hint(self.db)
+  let briefs_of : Map[String, Array[views::StationBrief]] = Map::new()
+  fn(hit : store::SearchChatHit, raw : base_codec::Json, item : base_codec::Json) -> base_codec::Json {
+    let stamped = fn(v : base_codec::Json) -> base_codec::Json {
+      if hit.last_active > 0L {
+        active.set(search_chat_key(v), hit.last_active)
+        with_search_stamp(v, self.search_stamps.at(hit.last_active, c))
+      } else { v }
+    }
+    if hit.archived != 0 || present::cj_true(raw, "pending") {
+      return present::as_shaped("ChatItem", stamped(item), tolerant=true)
+    }
+    let ws = self.resolve_station_workspace(hit.station)
+    let briefs = match briefs_of.get(ws) {
+      Some(b) => b
+      None => {
+        let b = self.station_briefs_for_scope(ws)
+        briefs_of.set(ws, b)
+        b
+      }
+    }
+    let shown = self.search_listed_whole(briefs, hit.station, hit.archived, hit.id, raw, hit.pinned_at, hit.last_active, hit.unread, hint).unwrap_or(item)
+    present::as_shaped("ChatItem", stamped(shown), tolerant=true)
+  }
+}

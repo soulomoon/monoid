@@ -1,0 +1,394 @@
+///| `compile_legacy_json`: today's Monoid placement settings compiled into an equivalent `SchedulingPolicy` v1.
+///|
+///| Input `{stations: [{id, acceptAutoChats?, mode?, runtimes?}], connects: [{id, autoStation?, stations?, station?,
+///| hostStationId?, runtime?}], profiles: [{id, shareAllowAuto?, shareStations?, billing?, priority?,
+///| newAccountProtection?}]}`, read as `station/src/connects/workspace.ts` and `station/src/share/index.ts` read them:
+///| - Pool `auto`: the stations that said `acceptAutoChats: true` (absent is false) and are not `mode: "tasks"`.
+///| - A connect's new conversations (its `allowlistOf`): `autoStation: true` runs in `auto` (whatever `stations`
+///|   it kept) and never falls back to a station outside it; else its `stations` when any, else `[station]`, else
+///|   `[hostStationId]`, the station the connect lives on (pool `connect:<id>`, task-only stations left out; a single
+///|   task-only station falls back to the host); a manual connect with none of them is an error (`legacy:default`, pool `auto`, is for
+///|   chats no connect names).
+///| - Accounts paid for already run before metered ones, metered ones by their `priority` (smaller first, unset
+///|   last: `apiKeyPriority`), before any score (`strictMeteredPriority`); a profile's share settings and new-account
+///|   protection become `accountPolicies`.
+///| - `accountResilience` keeps sessions on their account through unreadable quotas and crowded short windows, with
+///|   a 10-minute host disconnect grace.
+///| The answer is `{"ok": true, "policy": <normalized>}` (it always validates) or `{"ok": false, "errors": [...]}`.
+
+import "form"
+
+fn chat_scorers() -> form::Json {
+  scorers_json([
+    ("prefer_prepaid_over_metered", 200.0),
+    ("account_locality", 100.0),
+    ("quota_urgency_pace", 40.0),
+    ("api_key_priority", 10.0),
+    ("least_turns_per_core", 10.0),
+  ])
+}
+
+fn route_scorers() -> form::Json {
+  scorers_json([
+    ("prefer_prepaid_over_metered", 200.0),
+    ("account_locality", 50.0),
+    ("quota_urgency_pace", 40.0),
+    ("api_key_priority", 10.0),
+  ])
+}
+
+fn scorers_json(xs : Array[(String, Double)]) -> form::Json {
+  let out : Array[form::Json] = []
+  let mut i = 0
+  while i < xs.length() {
+    out.push(form::Json::Obj([("name", form::Json::Str(xs[i].0)), ("weight", form::Json::Num(xs[i].1))]))
+    i = i + 1
+  }
+  form::Json::Arr(out)
+}
+
+fn chat_rule(id : String, matcher : Array[(String, form::Json)], tier : String, pool : String) -> form::Json {
+  form::Json::Obj([
+    ("id", form::Json::Str(id)),
+    ("match", form::Json::Obj(matcher)),
+    ("tiers", form::Json::Arr([form::Json::Obj([("name", form::Json::Str(tier)), ("pool", form::Json::Str(pool))])])),
+    ("scorers", chat_scorers()),
+    ("spilloverOn", form::Json::Arr([])),
+    ("strictMeteredPriority", form::Json::Bool(true)),
+  ])
+}
+
+fn legacy_error(path : String, msg : String) -> form::Json {
+  form::Json::Obj([
+    ("ok", form::Json::Bool(false)),
+    (
+      "errors",
+      form::Json::Arr([
+        form::Json::Obj([
+          ("path", form::Json::Str(path)),
+          ("code", form::Json::Str("E_LEGACY")),
+          ("message", form::Json::Str(msg)),
+        ]),
+      ]),
+    ),
+  ])
+}
+
+///| A station id as `bareStationId` reads it: the part after the last `/` of a `<workspace>/<station>` address.
+fn bare_station(s : String) -> String {
+  let t = s.trim()
+  let mut cut = -1
+  let mut i = 0
+  while i < t.length() {
+    if t.code_unit_at(i) == 47 {
+      cut = i
+    }
+    i = i + 1
+  }
+  if cut >= 0 {
+    t.slice(cut + 1, t.length()).trim()
+  } else {
+    t
+  }
+}
+
+///| A connect's manual allowlist: its `stations` (deduplicated) when any, else `[station]`, else `[hostStationId]`.
+fn allowlist_of(c : form::Json) -> Array[String] {
+  let out : Array[String] = []
+  let xs = jstrs(c, "stations")
+  let mut i = 0
+  while i < xs.length() {
+    let b = bare_station(xs[i])
+    if b != "" && !has_str(out, b) {
+      out.push(b)
+    }
+    i = i + 1
+  }
+  if out.length() > 0 {
+    return out
+  }
+  let one = bare_station(jstr(c, "station", ""))
+  if one != "" {
+    return [one]
+  }
+  let host = bare_station(jstr(c, "hostStationId", ""))
+  if host != "" {
+    return [host]
+  }
+  []
+}
+
+///| The stations that take chats assigned automatically (`acceptAutoChats: true`, not `mode: "tasks"`) and those that
+///| run tasks alone, or the error of a station with no id.
+fn legacy_stations(legacy : form::Json) -> Result[(Array[String], Array[String]), form::Json] {
+  let stations = jarr(legacy, "stations")
+  let auto_members : Array[String] = []
+  let tasks_only : Array[String] = []
+  let mut i = 0
+  while i < stations.length() {
+    let s = stations[i]
+    let id = jstr(s, "id", "")
+    if id == "" {
+      return Err(legacy_error("stations[" + i.to_string() + "].id", "a station has an id"))
+    }
+    if jstr(s, "mode", "") == "tasks" {
+      tasks_only.push(id)
+    } else if jbool(s, "acceptAutoChats", false) {
+      auto_members.push(id)
+    }
+    i = i + 1
+  }
+  Ok((auto_members, tasks_only))
+}
+
+///| How a connect's new chats are placed: `None` in the `auto` pool (`autoStation`), else `Some(members)` of its own
+///| pool `connect:<id>` (`allowlist_of`, task-only stations left out), or the error of a connect it cannot place.
+fn legacy_connect_pool(c : form::Json, i : Int, tasks_only : Array[String]) -> Result[Option[Array[String]], form::Json] {
+  if jbool(c, "autoStation", false) {
+    return Ok(None)
+  }
+  let named = allowlist_of(c)
+  if named.length() == 0 {
+    return Err(legacy_error("connects[" + i.to_string() + "].hostStationId",
+      "manual connect without stations or station requires hostStationId"))
+  }
+  let members : Array[String] = []
+  let mut k = 0
+  while k < named.length() {
+    if !has_str(tasks_only, named[k]) {
+      members.push(named[k])
+    }
+    k = k + 1
+  }
+  // (a one-station list whose station only runs tasks runs on the connect's own station, as `here` does; a
+  // longer list left empty takes none)
+  let host = bare_station(jstr(c, "hostStationId", ""))
+  if named.length() == 1 && members.length() == 0 {
+    if host == "" {
+      return Err(legacy_error("connects[" + i.to_string() + "].hostStationId",
+        "single task-only station requires hostStationId"))
+    }
+    if !has_str(tasks_only, host) {
+      members.push(host)
+    }
+  }
+  Ok(Some(members))
+}
+
+fn connect_matcher(id : String) -> Array[(String, form::Json)] {
+  [("kind", form::Json::Str("chat_placement")), ("connectId", form::Json::Str(id))]
+}
+
+pub fn compile_legacy_json(legacy : form::Json) -> form::Json {
+  match legacy {
+    form::Json::Obj(_) => ()
+    _ => return legacy_error("", "legacy settings are an object")
+  }
+  let (auto_members, tasks_only) = match legacy_stations(legacy) {
+    Ok(x) => x
+    Err(e) => return e
+  }
+  let pools : Array[form::Json] = [
+    form::Json::Obj([("name", form::Json::Str("auto")), ("members", str_list_json(auto_members))]),
+  ]
+  let rules : Array[form::Json] = []
+  let connects = jarr(legacy, "connects")
+  let mut i = 0
+  while i < connects.length() {
+    let c = connects[i]
+    let id = jstr(c, "id", "")
+    if id == "" {
+      return legacy_error("connects[" + i.to_string() + "].id", "a connect has an id")
+    }
+    match legacy_connect_pool(c, i, tasks_only) {
+      Err(e) => return e
+      Ok(None) => rules.push(chat_rule("connect:" + id + ":auto", connect_matcher(id), "auto", "auto"))
+      Ok(Some(members)) => {
+        let pool = "connect:" + id
+        pools.push(form::Json::Obj([("name", form::Json::Str(pool)), ("members", str_list_json(members))]))
+        rules.push(chat_rule(pool, connect_matcher(id), "explicit", pool))
+      }
+    }
+    i = i + 1
+  }
+  rules.push(chat_rule("legacy:default", [("kind", form::Json::Str("chat_placement"))], "auto", "auto"))
+  rules.push(form::Json::Obj([
+    ("id", form::Json::Str("legacy:turn")),
+    ("match", form::Json::Obj([("kind", form::Json::Str("turn_account_route"))])),
+    ("tiers", form::Json::Arr([form::Json::Obj([("name", form::Json::Str("route"))])])),
+    ("scorers", route_scorers()),
+    ("strictMeteredPriority", form::Json::Bool(true)),
+  ]))
+  match legacy_policy(legacy, pools, rules) {
+    Ok(policy) => validate_policy_json(policy)
+    Err(e) => e
+  }
+}
+
+///| The policy of `pools` and `rules` with today's account resilience and each profile's settings as
+///| `accountPolicies`, or the error of a profile with no id.
+fn legacy_policy(legacy : form::Json, pools : Array[form::Json], rules : Array[form::Json]) -> Result[form::Json, form::Json] {
+  let aps : Array[form::Json] = []
+  let profiles = jarr(legacy, "profiles")
+  let mut i = 0
+  while i < profiles.length() {
+    let p = profiles[i]
+    let id = jstr(p, "id", "")
+    if id == "" {
+      return Err(legacy_error("profiles[" + i.to_string() + "].id", "a profile has an id"))
+    }
+    let e : Array[(String, form::Json)] = [("profileId", form::Json::Str(id))]
+    let billing = jstr(p, "billing", "")
+    if billing != "" {
+      e.push(("billing", form::Json::Str(billing)))
+    }
+    match jget(p, "priority") {
+      Some(form::Json::Num(n)) => if is_finite(n) && n >= 0.0 && n.floor() == n { e.push(("priority", form::Json::Num(n))) }
+      _ => ()
+    }
+    e.push((
+      "shareScope",
+      share_scope_json(false, jbool(p, "shareAllowAuto", false), jstrs(p, "shareStations")),
+    ))
+    e.push(("noBorrow", form::Json::Bool(jbool(p, "newAccountProtection", false))))
+    aps.push(form::Json::Obj(e))
+    i = i + 1
+  }
+  Ok(form::Json::Obj([
+    ("version", form::Json::Num(1.0)),
+    ("mode", form::Json::Str("enforce")),
+    ("pools", form::Json::Arr(pools)),
+    ("rules", form::Json::Arr(rules)),
+    (
+      "accountResilience",
+      form::Json::Obj([
+        ("neverMoveOnQuotaUnavailable", form::Json::Bool(true)),
+        ("neverMoveOnCrowdedShortWindow", form::Json::Bool(true)),
+        ("hostDisconnectGraceMs", form::Json::Num(600000.0)),
+      ]),
+    ),
+    ("accountPolicies", form::Json::Arr(aps)),
+  ]))
+}
+
+// ── Today's default placement ─────────────────────────────────────────────────────────────────────────────────────
+
+///| What a connect's new chat is placed by today (`connect_peer_routing.pion` `candidate_cmp`): stations not full
+///| first, the less busy, the more memory free, then its round-robin order.
+fn default_connect_scorers() -> form::Json {
+  scorers_json([
+    ("legacy_not_full", 100.0),
+    ("legacy_busy_weight", 80.0),
+    ("free_mem_ratio", 20.0),
+    ("station_order", 10.0),
+  ])
+}
+
+///| What the app places a new chat by automatically today (`client/core-ts/src/choose.ts` `#pickBest`): stations not
+///| full first, the less busy (the one shown last ahead by a step and a half), the one not just used, then its order.
+///| Full is `shared/station-busy.ts`'s one rule (CPU at 0.9, or load a core at 1.5) for chats and connects alike: the
+///| app's `busyOf` reads the CPU gauge alone, a difference unified here on purpose.
+fn default_chat_scorers() -> form::Json {
+  scorers_json([
+    ("legacy_not_full", 100.0),
+    ("legacy_busy_weight", 80.0),
+    ("avoid_recent_station", 20.0),
+    ("station_order", 10.0),
+  ])
+}
+
+///| A rule placing a chat's station alone, by its scorers' keys one after another, with no spillover.
+fn default_chat_rule(id : String, matcher : Array[(String, form::Json)], tier : String, pool : String, scorers : form::Json) -> form::Json {
+  form::Json::Obj([
+    ("id", form::Json::Str(id)),
+    ("match", form::Json::Obj(matcher)),
+    ("tiers", form::Json::Arr([form::Json::Obj([("name", form::Json::Str(tier)), ("pool", form::Json::Str(pool))])])),
+    ("scorers", scorers),
+    ("spilloverOn", form::Json::Arr([])),
+    ("strictScorerOrder", form::Json::Bool(true)),
+    ("stationOnly", form::Json::Bool(true)),
+  ])
+}
+
+///| `compile_default_policy_json`: the policy a workspace that keeps none is placed by today, said as a
+///| `SchedulingPolicy` v1, so its flow and an explanation over it are what happens. Input as `compile_legacy_json`'s;
+///| its pools are the same (`auto`, each manual connect's `connect:<id>`), its rules:
+///| - `default:connect:<id>` for each connect: its stations (in `auto` where it says `autoStation`, else its own pool)
+///|   by `default_connect_scorers`, the station chosen alone (`stationOnly`), its account picked where the chat begins.
+///| - `default:chat`: a chat no connect names, in `auto`, by `default_chat_scorers`, its station alone.
+///| - `default:turn`: a session's account on its station, accounts paid for already first, metered ones by priority.
+///| - `default:task`: a compute task anywhere awake, then anywhere waking one, short tasks backfilled
+///|   (`builtin:compute_task`'s tiers and scorers).
+///| `accountResilience` and `accountPolicies` as `compile_legacy_json` says them. The answer is `{"ok": true,
+///| "policy": <normalized>}` or `{"ok": false, "errors": [...]}`.
+pub fn compile_default_policy_json(input : form::Json) -> form::Json {
+  match input {
+    form::Json::Obj(_) => ()
+    _ => return legacy_error("", "legacy settings are an object")
+  }
+  let (auto_members, tasks_only) = match legacy_stations(input) {
+    Ok(x) => x
+    Err(e) => return e
+  }
+  let pools : Array[form::Json] = [
+    form::Json::Obj([("name", form::Json::Str("auto")), ("members", str_list_json(auto_members))]),
+  ]
+  let rules : Array[form::Json] = []
+  let connects = jarr(input, "connects")
+  let mut i = 0
+  while i < connects.length() {
+    let c = connects[i]
+    let id = jstr(c, "id", "")
+    if id == "" {
+      return legacy_error("connects[" + i.to_string() + "].id", "a connect has an id")
+    }
+    let rule_id = "default:connect:" + id
+    match legacy_connect_pool(c, i, tasks_only) {
+      Err(e) => return e
+      Ok(None) => rules.push(default_chat_rule(rule_id, connect_matcher(id), "auto", "auto", default_connect_scorers()))
+      Ok(Some(members)) => {
+        let pool = "connect:" + id
+        pools.push(form::Json::Obj([("name", form::Json::Str(pool)), ("members", str_list_json(members))]))
+        rules.push(default_chat_rule(rule_id, connect_matcher(id), "explicit", pool, default_connect_scorers()))
+      }
+    }
+    i = i + 1
+  }
+  rules.push(default_chat_rule("default:chat", [("kind", form::Json::Str("chat_placement"))], "auto", "auto",
+    default_chat_scorers()))
+  rules.push(form::Json::Obj([
+    ("id", form::Json::Str("default:turn")),
+    ("match", form::Json::Obj([("kind", form::Json::Str("turn_account_route"))])),
+    ("tiers", form::Json::Arr([form::Json::Obj([("name", form::Json::Str("route"))])])),
+    ("scorers", route_scorers()),
+    ("strictMeteredPriority", form::Json::Bool(true)),
+  ]))
+  let task_scorers : Array[(String, Double)] = []
+  let ds = default_scorers("compute_task")
+  i = 0
+  while i < ds.length() {
+    task_scorers.push((ds[i].name, ds[i].weight))
+    i = i + 1
+  }
+  rules.push(form::Json::Obj([
+    ("id", form::Json::Str("default:task")),
+    ("match", form::Json::Obj([("kind", form::Json::Str("compute_task"))])),
+    (
+      "tiers",
+      form::Json::Arr([
+        form::Json::Obj([("name", form::Json::Str("default")), ("allowBackfill", form::Json::Bool(true))]),
+        form::Json::Obj([
+          ("name", form::Json::Str("default-wake")),
+          ("allowSleeping", form::Json::Bool(true)),
+          ("allowBackfill", form::Json::Bool(true)),
+        ]),
+      ]),
+    ),
+    ("scorers", scorers_json(task_scorers)),
+    ("spilloverOn", form::Json::Arr([form::Json::Str("any")])),
+  ]))
+  match legacy_policy(input, pools, rules) {
+    Ok(policy) => validate_policy_json(policy)
+    Err(e) => e
+  }
+}

@@ -1,20 +1,21 @@
 import "base_codec"
 import "host_runtime"
+import "js_json"
 import "pieces"
 import "station_drivers"
 import "station_sys"
 
 // The runtimes whose processes this host keeps under a runner, warm between turns, left running as it stops and taken
-// up as it starts (hub.ts `ownedRunners` of a hosted runtime): Claude Code, Antigravity CLI, DeepSeek Harness. Every
-// other runtime's process is started for a turn and ended with it, and a runner of one the process before left is ended
-// (`end_foreign_runners`).
+// up as it starts (hub.ts `ownedRunners` of a hosted runtime): Claude Code, Antigravity CLI, DeepSeek Harness, Devin,
+// and Grok Build. Every other runtime's process is started for a turn and ended with it, and a runner of one the
+// process before left is ended (`end_foreign_runners`).
 fn warm_kinds() -> Array[station_drivers::RuntimeKind] {
-  [station_drivers::RuntimeKind::Claude, station_drivers::RuntimeKind::Agy, station_drivers::RuntimeKind::Dsh]
+  [station_drivers::RuntimeKind::Claude, station_drivers::RuntimeKind::Agy, station_drivers::RuntimeKind::Dsh, station_drivers::RuntimeKind::Devin, station_drivers::RuntimeKind::Grok]
 }
 
 fn is_warm_kind(kind : station_drivers::RuntimeKind) -> Bool {
   match kind {
-    station_drivers::RuntimeKind::Claude | station_drivers::RuntimeKind::Agy | station_drivers::RuntimeKind::Dsh => true
+    station_drivers::RuntimeKind::Claude | station_drivers::RuntimeKind::Agy | station_drivers::RuntimeKind::Dsh | station_drivers::RuntimeKind::Devin | station_drivers::RuntimeKind::Grok => true
     _ => false
   }
 }
@@ -38,51 +39,74 @@ fn warm_runner_id(runtime : String, key : String) -> Option[String] {
 // process could follow that turn), and the process let go (`left`: left running for the next station, nothing of it
 // ended; what is said of it then, Node's agent snapshot, "" for none).
 struct WarmAgent {
-  turn : (WarmTurn) -> Result[Unit,String]
+  turn : (WarmTurn, Array[TurnFailKind]) -> Result[Unit,String]
   leavable : () -> Bool
   close : (Bool) -> String
+  outlived : Option[() -> Bool]
+  sign_in_expired : Option[() -> Bool]
+  credential_lease : Option[() -> station_drivers::CredentialLease]
 }
 
 // The agent on runner `runner`'s `link` for the turns of `first`'s session, as `spec` launched it. `taken`: one the
 // process before left running, its session open on it and its output read on from what was acknowledged, as its
 // snapshot `snap` (Node's, "" for none) and its environment `env` say it. `known`: whether the Claude token it holds is
 // the one `spec` names.
-fn warm_agent(w : World, spec : station_drivers::DriverLaunchSpec, runner : String, link : RunnerSocket, first : WarmTurn, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, taken : Bool, snap : String, env : Array[String], known : Bool) -> Result[WarmAgent,String] {
+fn warm_agent(w : World, spec : station_drivers::DriverLaunchSpec, runner : String, link : RunnerSocket, first : WarmTurn, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, taken : Bool, snap : String, env : Array[String], known : Bool, runner_proxied~ : Option[Bool] = None, retry_open~ : Bool = false, profile_id~ : String = "") -> Result[WarmAgent,String] {
   let io = link_io(w,link)
   match spec.runtime {
-    Agy => {
+    Agy | Devin | Grok => {
       let input = first.input
       let said = match base_codec::json_parse(snap) { Ok(j) => j; Err(_) => base_codec::json_null() }
-      let state = if taken {
+      let state = if !(spec.runtime is Agy) {
+        AgyState::unwatched()
+      } else if taken {
         // (the background state its own launch named, as its snapshot or environment says it, followed again)
         let named = field(said,"stateDir")
         let dir = if named != "" { named } else { env_value(env,"STILLFAIL_AGY_STATE_DIR") }
         agy_state_in(if dir == "" { None } else { Some(dir) },input.data,input.key).unwrap_or(AgyState::unwatched())
       } else { agy_state(spec,input.data,input.key)? }
-      let p = AcpProcess::new(io,spec,input,state)
+      let p = AcpProcess::new(io,spec,input,state,profile_id=profile_id)
+      let borrowed = profile_id != "" && borrowed_profile(w, input.data, profile_id)
       if taken {
         let peers = "STILLFAIL_PEER_HTTP"
-        p.take(said,input.resume,input.mcp_url,env_value(env,peers) == station_drivers::env_get(spec.env,peers).unwrap_or(""))
-        state.tracker.session_id = p.session
-        if p.session != "" && AcpRun::of(spec,input).keeps { p.kept.named(p.session,spec.cwd,false) }
+        p.take(said,input.resume,input.mcp_url,env_value(env,peers) == station_drivers::env_get(spec.env,peers).unwrap_or(""),runner_proxied=runner_proxied,borrowed=borrowed)
+        if spec.runtime is Agy { state.tracker.session_id = p.session }
+        if p.session != "" && !(said is Obj(_)) {
+          if AcpRun::of(spec,input).keeps {
+            p.kept.named(p.session,spec.cwd,false)
+          } else {
+            p.kept.session.session = js_json::utf16_units(p.session)
+            p.kept.session.opened(resumed=false)
+          }
+        }
+      } else {
+        let (until, opened) = agy_initial_lease(borrowed, input.profile_home, clock_now_ms(w))
+        p.sign_in_until = until
+        p.sign_in_opened_at = opened
       }
       Ok(WarmAgent::{
-        turn: fn(t : WarmTurn) -> Result[Unit,String] {
-          let result = acp_exchange(Some(w),p,spec,t.prompt,t.input,stop)
+        turn: fn(t : WarmTurn, fk : Array[TurnFailKind]) -> Result[Unit,String] {
+          let result = acp_exchange(Some(w),p,spec,t.prompt,t.input,stop,retry_open=retry_open,fail_kind=fk)
           // (one let go as the station stops goes on under the next process: its transcript not cut)
-          match result { Err(e) if !host_runtime::cancelled(leave) => p.kept.cut_short(host_runtime::cancelled(stop),e); _ => () }
+          match result { Err(e) if !host_runtime::cancelled(leave) => { p.warm.devin_usage = None; p.kept.cut_short(host_runtime::cancelled(stop) || host_runtime::cancelled(t.input.stop),e,on_live=acp_emit_live(t.input,AcpRun::of(spec,t.input).secrets)) }; _ => () }
           result
         },
         leavable: fn() -> Bool { p.session != "" && !p.opening },
         close: fn(left : Bool) -> String { if left { state.unwatch(w); p.snapshot(runner) } else { state.close(w); "" } },
+        outlived: Some(fn() -> Bool { p.outlived(clock_now_ms(w)) }),
+        sign_in_expired: Some(fn() -> Bool { p.sign_in_expired(clock_now_ms(w)) }),
+        credential_lease: Some(fn() -> station_drivers::CredentialLease { p.credential_lease() }),
       })
     }
     Dsh => {
       let p = DshProcess::new(io,taken)
       Ok(WarmAgent::{
-        turn: fn(t : WarmTurn) -> Result[Unit,String] { dsh_exchange(p,spec,t.prompt,stop,t.input) },
+        turn: fn(t : WarmTurn, fk : Array[TurnFailKind]) -> Result[Unit,String] { dsh_exchange(p,spec,t.prompt,stop,t.input,fail_kind=fk) },
         leavable: fn() -> Bool { p.opened && !p.opening },
         close: fn(_ : Bool) -> String { "" },
+        outlived: None,
+        sign_in_expired: None,
+        credential_lease: None,
       })
     }
     _ => {
@@ -98,9 +122,12 @@ fn claude_agent(w : World, io : AgentIo, token : Option[String], known : Bool, l
   let credential = ActiveCredential::{token:token,known:known}
   let parts = pieces::Pieces::new()
   WarmAgent::{
-    turn: fn(t : WarmTurn) -> Result[Unit,String] { stream_turn(w,t.prompt,t.input,credential,launched_id,io.write,io.read,parts,io.consumed) },
+    turn: fn(t : WarmTurn, fk : Array[TurnFailKind]) -> Result[Unit,String] { stream_turn(w,t.prompt,t.input,credential,launched_id,io.write,io.read,parts,io.consumed,fail_kind=fk) },
     leavable: fn() -> Bool { true },
     close: fn(_ : Bool) -> String { "" },
+    outlived: None,
+    sign_in_expired: None,
+    credential_lease: None,
   }
 }
 
@@ -111,6 +138,12 @@ fn claude_agent(w : World, io : AgentIo, token : Option[String], known : Bool, l
 fn still_open(w : World, kind : station_drivers::RuntimeKind, home : String, session : String) -> Bool {
   match kind {
     Agy => session != "" && fs_exists(w,station_drivers::agy_gemini_dir(home,"/")+"/antigravity-cli/conversations/"+session+".db")
+    Devin => session != "" && kept_exists(home,"devin",session)
+    Grok => session != "" && grok_session_dir(home,session).is_some()
     _ => true
   }
+}
+
+fn agy_retryable_open_error(e : String) -> Bool {
+  e == AGY_NO_CATALOG_ERR || e == AGY_NO_EXPERIMENTS_ERR
 }

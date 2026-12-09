@@ -1,0 +1,370 @@
+// Track Phase2-Search: ReadingStepper job-bounded and job-workspace parity tests with real SQLite metrics.
+// Covers:
+// - station/test/search-job-bounded.test.ts
+// - station/test/search-job-workspace.test.ts
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_search"
+import "host_native"
+import "host_runtime"
+import "locate"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "parity(search-job-bounded): production SQL EXPLAIN, <=256 batch bound, seek/lookup bounds, exact pagination ties, move abort, and cancel" {
+  let dir = spd_tmp("job-bounded")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = spd_open_mem()
+  spd_add_session(db, "a", Some("mine"))
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<600 {
+          let k = "other-" + i.to_string()
+          let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1,'other')", [base_codec::json_str(k)])?
+        }
+        for i in 0..<1024 {
+          let _ = t.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES(?1,'a',?2,'run needle','/w',?3,'exited',?4,'')", [base_codec::json_str("j" + i.to_string()), base_codec::json_str("job " + i.to_string()), base_codec::json_str("jt-" + i.to_string()), base_codec::json_int(i % 7)])?
+        }
+        let _ = t.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('private','other-0','other job','run needle','/w','pt','exited',100,'')", [])?
+        let _ = t.run("UPDATE session_list_meta SET complete = 0 WHERE id = 1", [])?
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed jobs",
+  )
+
+  // 1. EXPLAIN QUERY PLAN directly on production exported SQL (zero hand-copied SQL).
+  let job_plan = spd_plan(db, builders_search::search_job_batch_next_sql(), [base_codec::json_str("a"), base_codec::json_int(256), base_codec::json_int(1024), base_codec::json_int(256)])
+  debug_assert(job_plan.contains("jobs_by_session") && !job_plan.contains("SCAN ") && !job_plan.contains("USE TEMP B-TREE"), "job plan: " + job_plan)
+  let sess_plan = spd_plan(db, builders_search::search_job_session_next_sql("CAST(?1 AS TEXT)", "CAST(?2 AS TEXT)"), [base_codec::json_str("a"), base_codec::json_str("other-0")])
+  debug_assert(sess_plan.contains("jobs_by_session") && !sess_plan.contains("SCAN ") && !sess_plan.contains("USE TEMP B-TREE"), "session plan: " + sess_plan)
+
+  // 2. Real SQLite observer: single batch <= 256, 600 jobless sessions add 0 lookups, candidate seeks <= 3, other workspace jobs never read.
+  let asker = builders_search::Asker::{ workspace: "mine", home: false, scopes: ["write"] }
+  let client = builders_core::ShellClient::new()
+  let largest_jobs = [0]
+  let candidates = [0]
+  let session_lookups : Map[String, Bool] = Map::new()
+  let job_read_sessions : Array[String] = []
+  db.set_query_observer(
+    Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+      if sql == "SELECT * FROM sessions WHERE key = ?" && params.length() > 0 {
+        match params[0] { Str(k) => session_lookups.set(k, true); _ => () }
+      }
+      if sql.contains("SELECT session_key, CAST(session_key AS BLOB)") && sql.contains("WHERE session_key") {
+        candidates[0] = candidates[0] + 1
+      }
+      if sql.contains("FROM jobs WHERE session_key = ?") {
+        if rows > largest_jobs[0] { largest_jobs[0] = rows }
+        if params.length() > 0 {
+          match params[0] { Str(k) => job_read_sessions.push(k); _ => () }
+        }
+      }
+    }),
+  )
+  let st = builders_search::ReadingStepper::new(dir, "/", Some(["job"]), asker, false, builders_search::terms("needle"), 2000, 0)
+  match st.step(db, client) {
+    builders_search::ReadStepResult::Yielded => ()
+    _ => panic("expected first P4 yield after 256 jobs")
+  }
+  debug_assert(largest_jobs[0] > 0 && largest_jobs[0] <= 256, "first batch read " + largest_jobs[0].to_string() + " jobs (limit 256)")
+  debug_assert(db.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('later','a','later job','run needle','/w','lt','exited',999,'')", []).is_ok(), "insert later")
+  for _ in 0..<200 {
+    match st.step(db, client) {
+      builders_search::ReadStepResult::Yielded => ()
+      builders_search::ReadStepResult::Finished => break
+      builders_search::ReadStepResult::Failed(e) => panic("job stepper failed: " + e)
+    }
+  }
+  db.set_query_observer(None)
+  debug_assert(largest_jobs[0] <= 256, "max job batch <= 256")
+  debug_assert(session_lookups.length() == 2 && session_lookups.get("a") == Some(true) && session_lookups.get("other-0") == Some(true), "only sessions with jobs looked up")
+  debug_assert(candidates[0] <= 3, "a session's 1024 jobs skipped in <=3 seeks, got " + candidates[0].to_string())
+  for k in job_read_sessions { debug_assert(k == "a", "other workspace jobs must never be read, got " + k) }
+  let inflight_raw = st.pages.result_raw().join(",")
+  debug_assert(!inflight_raw.contains("j:later"), "in-flight excludes post-snapshot later job")
+  debug_assert(!inflight_raw.contains("j:private"), "other workspace job excluded")
+
+  // 3. Subsequent search finds 'later', orphan 'gone' excluded, and exact 15-item tie-breaking pagination (offset=4, limit=15).
+  debug_assert(db.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('orphan','gone','orphan job','run needle','/w','ot','exited',1000,'')", []).is_ok(), "insert orphan")
+  let after_all = spd_run_reading(db, dir, Some(["job"]), asker, false, builders_search::terms("needle"), 2000, 0)
+  let after_keys = spd_hit_field(after_all, "key")
+  debug_assert(after_keys.contains("j:later") && !after_keys.contains("j:orphan"), "later included, orphan excluded")
+  let page15 = spd_hit_field(spd_run_reading(db, dir, Some(["job"]), asker, false, builders_search::terms("needle"), 15, 4), "key")
+  // Expected order: j:later (at=999), then i%7==6 in input order: j6, j13, j20, j27, j34, ...
+  // So offset=4 skips [j:later, j6, j13, j20] -> starts at j27, j34, ..., j125 (15 items).
+  let expected15 : Array[String] = []
+  for k in 0..<15 { expected15.push("j:j" + (27 + k * 7).to_string()) }
+  debug_assert(page15.join(",") == expected15.join(","), "exact pagination tie order: got " + page15.join(",") + " want " + expected15.join(","))
+
+  // 4. Mid-search session move aborts with zero further job batch reads after move.
+  let move_reads = [0]
+  db.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+      if sql.contains("FROM jobs WHERE session_key = ?") { move_reads[0] = move_reads[0] + 1 }
+    }),
+  )
+  let moving = builders_search::ReadingStepper::new(dir, "/", Some(["job"]), asker, false, builders_search::terms("needle"), 10, 0)
+  match moving.step(db, client) { builders_search::ReadStepResult::Yielded => (); _ => panic("expected P4 yield") }
+  let reads_before_move = move_reads[0]
+  debug_assert(db.run("UPDATE sessions SET ws = 'other' WHERE key = 'a'", []).is_ok(), "move a")
+  match moving.step(db, client) {
+    builders_search::ReadStepResult::Failed(e) => debug_assert(e.contains("session changed while searching"), "move err: " + e)
+    _ => panic("expected move failure")
+  }
+  db.set_query_observer(None)
+  debug_assert(move_reads[0] == reads_before_move, "no further job batch read after move")
+  debug_assert(db.run("UPDATE sessions SET ws = 'mine' WHERE key = 'a'", []).is_ok(), "restore a")
+
+  // 5. Final short batch ('single' with 1 job) rechecked on resume.
+  spd_add_session(db, "single", Some("mine"))
+  debug_assert(db.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('only','single','only job','run needle','/w','onlyt','exited',1,'')", []).is_ok(), "insert only")
+  let short_st = builders_search::ReadingStepper::new(dir, "/", Some(["job"]), asker, false, builders_search::terms("only"), 10, 0)
+  let mut moved_single = false
+  let mut short_err = ""
+  for _ in 0..<200 {
+    match short_st.step(db, client) {
+      builders_search::ReadStepResult::Yielded => {
+        if !moved_single && short_st.pages.result_raw().join(",").contains("j:only") {
+          moved_single = true
+          debug_assert(db.run("UPDATE sessions SET ws = 'other' WHERE key = 'single'", []).is_ok(), "move single")
+        }
+      }
+      builders_search::ReadStepResult::Failed(e) => { short_err = e; break }
+      builders_search::ReadStepResult::Finished => break
+    }
+  }
+  debug_assert(moved_single && short_err.contains("session changed while searching"), "short batch move error: " + short_err)
+  debug_assert(db.run("UPDATE sessions SET ws = 'mine' WHERE key = 'single'", []).is_ok(), "restore single")
+
+  // 6. Mid-search cancellation via ActiveQuery fails with 'the search took too long'.
+  let told = base_codec::json_obj([
+    ("kinds", base_codec::json_arr([base_codec::json_str("job")])),
+    ("asker", base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(false)), ("scopes", base_codec::json_arr([base_codec::json_str("write")]))])),
+  ])
+  let q = builders_search::ActiveQuery::new(base_codec::json_int(7), dir, "/", told, builders_search::terms("needle"))
+  let finder = locate::Finder::new(client, "/")
+  let cancelled : Map[String, Bool] = Map::new()
+  match q.step(db, client, finder, cancelled) { builders_search::QueryStepResult::Yielded => (); _ => panic("yield before cancel") }
+  cancelled.set(q.key, true)
+  match q.step(db, client, finder, cancelled) {
+    builders_search::QueryStepResult::Failed(e) => debug_assert(e.contains("the search took too long"), "cancel err: " + e)
+    _ => panic("expected cancel failure")
+  }
+  q.cleanup(client)
+  db.close()
+  host_native::release_shell()
+}
+
+test "parity(search-job-workspace): smallJobScope 64-session bound, EXPLAIN, NUL ws suffixes, old NUL audit recovery, two-conn move, X'FF' cursor, and run_local_search_with multi-batch audit" {
+  let dir = spd_tmp("job-workspace")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+
+  // 1. 400 away sessions + 3 visible: observer verifies <=3 session lookups (400 away sessions never visited).
+  let db = spd_open_mem()
+  spd_add_session(db, "mine", Some("mine"))
+  spd_add_session(db, "public", Some("*"))
+  spd_add_session(db, "default", None)
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for k in ["mine", "public", "default"] {
+          let _ = t.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES(?1,?2,'needle','run','/w',?1,'exited',1,'')", [base_codec::json_str("job-" + k), base_codec::json_str(k)])?
+        }
+        for i in 0..<400 {
+          let k = "away-" + i.to_string()
+          let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1,'away')", [base_codec::json_str(k)])?
+          let _ = t.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES(?1,?2,'needle','run','/w',?1,'exited',1,'')", [base_codec::json_str("job-" + k), base_codec::json_str(k)])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 400 away",
+  )
+  // Negative control BEFORE audit: unprepared job search falls back and visits away sessions (>100).
+  let unprep_visited : Map[String, Bool] = Map::new()
+  let mut unprep_vm = 0
+  db.set_query_observer(
+    Some(fn(sql : String, params : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+      unprep_vm += vm
+      if sql == "SELECT * FROM sessions WHERE key = ?" && params.length() > 0 {
+        match params[0] { Str(k) => unprep_visited.set(k, true); _ => () }
+      }
+    }),
+  )
+  let _ = spd_run_reading(db, dir, Some(["job"]), builders_search::Asker::{ workspace: "mine", home: false, scopes: ["write"] }, false, builders_search::terms("needle"), 10, 0)
+  db.set_query_observer(None)
+  debug_assert(unprep_vm > 0, "negative control observed non-zero vm_steps")
+  debug_assert(unprep_visited.length() > 100, "negative control: unprepared fallback must visit >100 away sessions, got " + unprep_visited.length().to_string())
+
+  spd_audit_session_list(db)
+  for home in [false, true] {
+    let asker = builders_search::Asker::{ workspace: "mine", home: home, scopes: ["write"] }
+    let visited : Map[String, Bool] = Map::new()
+    let mut total_vm = 0
+    db.set_query_observer(
+      Some(fn(sql : String, params : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+        total_vm += vm
+        if sql == "SELECT * FROM sessions WHERE key = ?" && params.length() > 0 {
+          match params[0] { Str(k) => visited.set(k, true); _ => () }
+        }
+      }),
+    )
+    let hits = spd_hit_field(spd_run_reading(db, dir, Some(["job"]), asker, false, builders_search::terms("needle"), 10, 0), "job")
+    db.set_query_observer(None)
+    hits.sort()
+    let want_visits = if home { 3 } else { 2 }
+    debug_assert(total_vm > 0 && total_vm < unprep_vm, "prepared vm_steps (" + total_vm.to_string() + ") must be >0 and < unprepared (" + unprep_vm.to_string() + ")")
+    debug_assert(visited.length() == want_visits, "visited " + visited.length().to_string() + " sessions, expected exact " + want_visits.to_string())
+    if home {
+      debug_assert(hits.join(",") == "job-default,job-mine,job-public", "home hits")
+    } else {
+      debug_assert(hits.join(",") == "job-mine,job-public", "non-home hits")
+    }
+  }
+  db.close()
+
+  // 2. 64-session bound, incomplete/version fallback, EXPLAIN QUERY PLAN, pending guard, and nested read tx.
+  let db2 = spd_open_mem()
+  for i in 0..<62 { spd_add_session(db2, "own-" + i.to_string(), Some("mine")) }
+  spd_add_session(db2, "public", Some("*"))
+  spd_add_session(db2, "default", None)
+  let asker_h = builders_search::Asker::{ workspace: "mine", home: true, scopes: [] }
+  let (s_pre, p_pre) = match builders_search::small_job_scope_of(db2, asker_h, "zzzz") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(s_pre is None && p_pre, "64 clean sessions before audit sets pending=true")
+  spd_add_session(db2, "one-too-many", Some("mine"))
+  let (s_65, p_65) = match builders_search::small_job_scope_of(db2, asker_h, "zzzz") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(s_65 is None && !p_65, "65 sessions must not set pending")
+  debug_assert(db2.exec("DELETE FROM sessions WHERE key = 'one-too-many'").is_ok(), "del 65th")
+  spd_audit_session_list(db2)
+  let (s_64, p_64) = match builders_search::small_job_scope_of(db2, asker_h, "zzzz") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(!p_64, "no pending after audit")
+  match s_64 {
+    Some(ks) => debug_assert(ks.length() == 64 && ks.contains("public") && ks.contains("default"), "64 keys incl public+default")
+    None => panic("expected 64 keys")
+  }
+  debug_assert(db2.exec("UPDATE session_list_meta SET complete = 0 WHERE id = 1").is_ok(), "incomplete")
+  let (s_inc, p_inc) = match builders_search::small_job_scope_of(db2, asker_h, "zzzz") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(s_inc is None && p_inc, "complete=0 falls back and sets pending")
+  debug_assert(db2.exec("UPDATE session_list_meta SET version = 2, complete = 1 WHERE id = 1").is_ok(), "v2")
+  let (s_v2, _) = match builders_search::small_job_scope_of(db2, asker_h, "zzzz") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(s_v2 is None, "version=2 falls back")
+  for pl in [
+    spd_plan(db2, builders_search::job_scope_sessions_sql(), [base_codec::json_int(1), base_codec::json_str("mine"), base_codec::json_int(65)]),
+    spd_plan(db2, builders_search::job_scope_nul_workspaces_sql(), [base_codec::json_str("mine"), base_codec::json_int(65)]),
+  ] {
+    debug_assert((pl.contains("SEARCH session_list_rows USING COVERING INDEX") || pl.contains("SEARCH session_list_rows USING PRIMARY KEY")) && !pl.contains("USE TEMP B-TREE") && !pl.contains("SCAN session_list_rows"), "job scope plan: " + pl)
+  }
+  debug_assert(db2.exec("UPDATE session_list_meta SET version = 1, complete = 1 WHERE id = 1").is_ok(), "restore v1")
+  let tx_ok = db2.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> String { e.message },
+    fn() -> Result[Bool, String] {
+      let (s_tx, _) = builders_search::small_job_scope_of(db2, asker_h, "zzzz")?
+      Ok(s_tx.is_some())
+    },
+  )
+  debug_assert(tx_ok == Ok(true), "small_job_scope_of works inside deferred read tx")
+  db2.close()
+
+  // 3. NUL workspace suffixes ('mine\0different', '*\0different'), old NUL session recovery, unusual keys, and X'FF' cursor advancement.
+  let db3 = spd_open_mem()
+  debug_assert(db3.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('mine','ember','t','claude','cc','/w','m',1,1,'mine'),('mine-nul','ember','t','claude','cc','/w','mn',1,1,'mine'||char(0)||'different'),('public-nul','ember','t','claude','cc','/w','pn',1,1,'*'||char(0)||'different'),('other','ember','t','claude','cc','/w','o',1,1,'away')").is_ok(), "seed nul ws")
+  debug_assert(db3.exec("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('j-m','mine','needle','run','/w','jm','exited',1,''),('j-mn','mine-nul','needle','run','/w','jmn','exited',1,''),('j-pn','public-nul','needle','run','/w','jpn','exited',1,''),('j-o','other','needle','run','/w','jo','exited',1,'')").is_ok(), "seed nul ws jobs")
+  spd_audit_session_list(db3)
+  let (nul_ws_scope, _) = match builders_search::small_job_scope_of(db3, builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }, "zzzz") { Ok(v) => v; Err(e) => panic(e) }
+  match nul_ws_scope {
+    Some(ks) => debug_assert(ks.join(",") == "mine,mine-nul,public-nul", "NUL ws suffix scope: " + ks.join(","))
+    None => panic("expected NUL ws suffix scope")
+  }
+  let nul_scoped_hits = spd_hit_field(spd_run_reading(db3, dir, Some(["job"]), builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }, false, builders_search::terms("needle"), 10, 0), "session")
+  debug_assert(db3.exec("UPDATE session_list_meta SET complete = 0 WHERE id = 1").is_ok(), "force unscoped")
+  let nul_unscoped_hits = spd_hit_field(spd_run_reading(db3, dir, Some(["job"]), builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }, false, builders_search::terms("needle"), 10, 0), "session")
+  debug_assert(nul_scoped_hits.join(",") == nul_unscoped_hits.join(",") && nul_scoped_hits.join(",") == "mine", "NUL ws suffix final hits match unscoped: " + nul_scoped_hits.join(","))
+  db3.close()
+
+  // Old version-1 list missing 'old\0key' before audit -> recovered by session_list_audit; unusual 'é' & '工作区' identities; X'FF' cursor advancement in <= 15 steps.
+  let db3b = spd_open_mem()
+  debug_assert(db3b.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('old'||char(0)||'key','ember','t','claude','cc','/w','ok',1,1,'mine'),('é','ember','t','claude','cc','/w','e',1,1,'mine'),('zh','ember','t','claude','cc','/w','zh',1,1,'工作区'),('tail','ember','t','claude','cc','/w','t',1,1,'away'),('tail'||char(0)||'last','ember','t','claude','cc','/w','tl',1,1,'mine')").is_ok(), "seed old nul & unicode")
+  debug_assert(db3b.exec("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('j-old','old'||char(0)||'key','needle','run','/w','jo','exited',1,''),('j-e','é','needle','run','/w','je','exited',1,''),('j-zh','zh','needle','run','/w','jzh','exited',1,''),('j-t','tail','needle','run','/w','jt','exited',1,''),('j-tl','tail'||char(0)||'last','needle','run','/w','jtl','exited',1,''),('bad',CAST(X'FF' AS TEXT),'needle','run','/w','bad','exited',1,'')").is_ok(), "seed old nul & unicode jobs")
+  debug_assert(db3b.exec("DELETE FROM session_list_rows WHERE session = 'old'||char(0)||'key'").is_ok(), "simulate old truncating backfill")
+  let client = builders_core::ShellClient::new()
+  let st_ff = builders_search::ReadingStepper::new(dir, "/", Some(["job"]), builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }, false, builders_search::terms("needle"), 20, 0)
+  let mut ff_done = false
+  for _ in 0..<15 {
+    match st_ff.step(db3b, client) {
+      builders_search::ReadStepResult::Finished => { ff_done = true; break }
+      builders_search::ReadStepResult::Yielded => ()
+      builders_search::ReadStepResult::Failed(e) => panic("ff cursor: " + e)
+    }
+  }
+  debug_assert(ff_done, "X'FF' & NUL cursor must finish within 15 steps without repeating")
+  let ff_raw = st_ff.pages.result_raw().join(",")
+  debug_assert(ff_raw.contains("j:j-old") && ff_raw.contains("j:j-e") && ff_raw.contains("j:j-tl"), "finds old NUL, é, and tail NUL jobs")
+  let zh_hits = spd_hit_field(spd_run_reading(db3b, dir, Some(["job"]), builders_search::Asker::{ workspace: "工作区", home: false, scopes: [] }, false, builders_search::terms("needle"), 10, 0), "job")
+  debug_assert(zh_hits.join(",") == "j-zh", "non-ASCII 工作区 job found")
+  spd_audit_session_list(db3b)
+  let restored = match db3b.first("SELECT 1 AS x FROM session_list_rows WHERE session = 'old'||char(0)||'key'", []) { Ok(Some(_)) => true; _ => false }
+  debug_assert(restored, "session_list_audit restored old NUL session into session_list_rows")
+  db3b.close()
+
+  // 4. Two-connection SAME-SEARCH interleaving: writer moves 's' right after reader checks session_list_meta readiness!
+  let db_path = dir + "/two-conn-job.db"
+  let writer = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = writer.exec("PRAGMA synchronous = OFF;")
+  debug_assert(station_store::init_schema(writer, 1).is_ok() && station_store::install_session_list_index(writer).is_ok(), "init two-conn")
+  spd_add_session(writer, "s", Some("mine"))
+  debug_assert(writer.exec("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('job','s','needle','run','/w','job','exited',1,'')").is_ok(), "job")
+  spd_audit_session_list(writer)
+  let reader = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mine_asker = builders_search::Asker::{ workspace: "mine", home: false, scopes: [] }
+  let moved_mid_search = [false]
+  reader.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+      if !moved_mid_search[0] && sql.starts_with("SELECT version, complete FROM session_list_meta") {
+        moved_mid_search[0] = true
+        debug_assert(writer.exec("UPDATE sessions SET ws = 'away' WHERE key = 's'").is_ok(), "writer moves s mid-search")
+      }
+    }),
+  )
+  let interleaved_hits = spd_run_reading(reader, dir, Some(["job"]), mine_asker, false, builders_search::terms("needle"), 10, 0)
+  reader.set_query_observer(None)
+  debug_assert(moved_mid_search[0] && interleaved_hits.length() == 0, "same-search interleaving rechecks visibility and returns []")
+  reader.close()
+  writer.close()
+
+  // 5. Real production `run_local_search_with` multi-batch audit + background audit completion without a second foreground search.
+  host_native::release_shell()
+  let db5 = spd_open_mem()
+  debug_assert(
+    db5.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s','ember','t','claude','cc','/w','s',1,1,'mine')", [])?
+        let _ = t.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('job','s','needle','run','/w','job','exited',1,'')", [])?
+        for i in 0..<300 {
+          let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','t','claude','cc','/w',?1,1,1,'away')", [base_codec::json_str("away-" + i.to_string())])?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 301 sessions for multi-batch audit",
+  )
+  let stop = host_runtime::CancelToken::new()
+  let viewer = UpkeepViewer::{ workspace: "mine", home: false, scopes: ImmArray::from_array([]), email: "lin@example.com", lang: "en", manage: false }
+  let noop_read = fn(_p : String) -> Result[String, String] { Err("enoent") }
+  let noop_files = fn(_v : UpkeepViewer, _ws : Array[String], _l : Int, _t : host_runtime::CancelToken, _d : Int64) -> Result[Option[base_codec::Json], String] { Ok(None) }
+  let noop_log = fn(_m : String) -> Unit { () }
+  let r1 = match run_local_search_with(db5, dir, stop, viewer, "{\"query\":\"needle\",\"kinds\":[\"job\"]}", noop_read, noop_files, noop_log) {
+    Ok(s) => s
+    Err(e) => panic("run_local_search_with 1: " + e)
+  }
+  debug_assert(r1.contains("\"job\":\"job\""), "call 1 finds job: " + r1)
+  debug_assert(r1.contains("\"building\":true"), "call 1 must report building:true when session_list_audit returns Ok(false): " + r1)
+  db5.close()
+}

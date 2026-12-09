@@ -1,6 +1,7 @@
 // Station transports over streams-v1, with the station's normal mesh transport for excluded routes.
 import "base_codec"
 import "effect"
+import "i18n"
 import "mesh"
 import "wire"
 
@@ -10,8 +11,11 @@ struct HubRequest {
   method_name : String
   path : String
   headers : Array[(String, String)]
+  trace : Option[(String) -> String]
   body : Bytes
   sse : Bool
+  body_idle_ms : Int
+  buffered : Bool
 }
 
 pub struct HubWrappedStation {
@@ -19,15 +23,26 @@ pub struct HubWrappedStation {
   workspace : String
   station : String
   eligible : () -> Bool
+  lang : () -> String
   get_credential_k : (Bool, (effect::Exit[String]) -> Unit) -> Unit
   mesh_transport : StationTransport
+  trace_fence : (Array[(String, String)]) -> Option[(String) -> String]
   mesh_streams : StationStreams
   mesh_events : StationEventStream
   mesh_way : Option[() -> Option[(Option[String], Option[String])]]
   mesh_net : Option[() -> Option[base_codec::Json]]
   mesh_warm_k : Option[((effect::Exit[Unit]) -> Unit) -> Unit]
   mesh_measure_k : Option[((effect::Exit[Unit]) -> Unit) -> Unit]
-  mut warming_p2p : Bool
+  // the inner mesh transport's on-demand switch, its standby and its holds (`MeshStationTransport`)
+  mesh_on_demand : Option[(Bool) -> Unit]
+  mesh_standby : Option[() -> Bool]
+  mesh_hold_k : Option[(String, ((effect::Exit[Unit]) -> Unit) -> Unit, (effect::Exit[Unit]) -> Unit) -> Unit]
+  mesh_wrote_k : Option[(String, String, Array[(String, String)], Bytes, (Int) -> Unit, (effect::Exit[HttpReply]) -> Unit) -> Unit]
+  on_path : Option[(Array[(String, String)], String) -> Unit]
+  // whether the Hub served it as last judged, and the `/events` streams opened on the P2P link meanwhile: each ended
+  // as the Hub serves it again, so its stream opens anew over the Hub and the P2P link may go idle
+  mut hub_serves : Bool
+  fallen_back : Array[effect::Deferred[Unit]]
 }
 
 pub fn HubWrappedStation::new(
@@ -43,15 +58,81 @@ pub fn HubWrappedStation::new(
   mesh_net : Option[() -> Option[base_codec::Json]] = None,
   mesh_warm_k : Option[((effect::Exit[Unit]) -> Unit) -> Unit] = None,
   mesh_measure_k : Option[((effect::Exit[Unit]) -> Unit) -> Unit] = None,
+  mesh_on_demand : Option[(Bool) -> Unit] = None,
+  mesh_standby : Option[() -> Bool] = None,
+  mesh_hold_k : Option[(String, ((effect::Exit[Unit]) -> Unit) -> Unit, (effect::Exit[Unit]) -> Unit) -> Unit] = None,
+  mesh_wrote_k : Option[(String, String, Array[(String, String)], Bytes, (Int) -> Unit, (effect::Exit[HttpReply]) -> Unit) -> Unit] = None,
+  trace_fence : (Array[(String, String)]) -> Option[(String) -> String] = fn(_) { None },
+  on_path : Option[(Array[(String, String)], String) -> Unit] = None,
+  lang : () -> String = fn() -> String { "en" },
 ) -> HubWrappedStation {
-  HubWrappedStation::{
-    pool: pool, workspace: workspace, station: station, eligible: eligible,
+  let wrapped = HubWrappedStation::{
+    pool: pool, workspace: workspace, station: station, eligible: eligible, lang: lang,
     get_credential_k: get_credential_k, mesh_transport: mesh_transport,
     mesh_streams: mesh_streams, mesh_events: mesh_events,
     mesh_way: mesh_way, mesh_net: mesh_net, mesh_warm_k: mesh_warm_k,
     mesh_measure_k: mesh_measure_k,
-    warming_p2p: false,
+    mesh_on_demand: mesh_on_demand, mesh_standby: mesh_standby, mesh_hold_k: mesh_hold_k,
+    mesh_wrote_k: mesh_wrote_k,
+    on_path: on_path, trace_fence, hub_serves: false, fallen_back: [],
   }
+  // (told as the Hub's presence of it moves: its socket up or down, its roster, its routes)
+  pool.watch(workspace + "/" + station, fn() -> Unit { wrapped.sync_on_demand() })
+  wrapped.sync_on_demand()
+  wrapped
+}
+
+/// The one judgement of the P2P link's keeping (`mesh.ts` `setOnDemand` as the Hub drives it): on demand while the Hub
+/// serves this station, so the mesh lets an idle link go and stands by; off the moment the Hub does not (down, the
+/// station off its roster, the workspace off its routes or no longer eligible), so the link carries everything again
+/// and is never let go of while it does.
+pub fn HubWrappedStation::sync_on_demand(self : HubWrappedStation) -> Unit {
+  let serves = self.active_hub_link().is_some()
+  let back = serves && !self.hub_serves
+  self.hub_serves = serves
+  match self.mesh_on_demand {
+    Some(f) => f(serves)
+    None => ()
+  }
+  if back && self.fallen_back.length() > 0 {
+    // (the Hub back: an `/events` stream that fell back to the P2P link ends, opened anew over the Hub)
+    let ended = self.fallen_back.copy()
+    self.fallen_back.clear()
+    for d in ended {
+      let _ = d.succeed(())
+    }
+  }
+}
+
+/// An `/events` stream opened on the P2P link while the Hub does not serve the station: ended (as a station ends one)
+/// once the Hub serves it again (`sync_on_demand`), its read on the link cut short and its stream given back.
+fn HubWrappedStation::fallback_events_k(
+  self : HubWrappedStation,
+  path : String,
+  headers : Array[(String, String)],
+  on_headers : (Array[(String, String)]) -> Unit,
+  on_piece : (Bytes) -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  let back : effect::Deferred[Unit] = effect::Deferred::new()
+  self.fallen_back.push(back)
+  effect::race_first_k(
+    fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit { (self.mesh_events.open_k)(path, headers, on_headers, on_piece, rk) },
+    fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit { back.wait_k(rk) },
+    fn(ex : effect::Exit[Unit]) -> Unit {
+      let kept : Array[effect::Deferred[Unit]] = []
+      for d in self.fallen_back {
+        if !physical_equal(d, back) {
+          kept.push(d)
+        }
+      }
+      self.fallen_back.clear()
+      for d in kept {
+        self.fallen_back.push(d)
+      }
+      k(ex)
+    },
+  )
 }
 
 fn HubWrappedStation::active_hub_link(self : HubWrappedStation) -> Option[SharedHubLink] {
@@ -59,8 +140,18 @@ fn HubWrappedStation::active_hub_link(self : HubWrappedStation) -> Option[Shared
     return None
   }
   match self.pool.active_link(self.workspace) {
-    Some(link) if link.welcomed && !link.closed && link.online.get(self.workspace + "/" + self.station) == Some(true) => Some(link)
+    Some(link) if link.welcomed && !link.closed && link.is_online(self.workspace + "/" + self.station) => Some(link)
     _ => None
+  }
+}
+
+/// Whether the Hub carrying the station is heard now (`hub-wire.ts` `hubAlive`): welcomed, open, the station on its
+/// roster, and not under suspicion (`SharedHubLink::is_suspect`). A stream it carries asks `noping=1`, so this, not when
+/// the stream last spoke, says whether that stream is alive (`StationEvents::wants_moved`).
+pub fn HubWrappedStation::hub_alive(self : HubWrappedStation) -> Bool {
+  match self.active_hub_link() {
+    Some(link) => !link.is_suspect()
+    None => false
   }
 }
 
@@ -74,39 +165,68 @@ pub fn HubWrappedStation::way(self : HubWrappedStation) -> Option[(Option[String
   }
 }
 
+/// Its figures (`wire.net`): the Hub's with the P2P link's beside it where one is up, its standby where the mesh let
+/// an idle one go (`hub_standby_p2p`; none ever up, no `p2p`), else the P2P link's alone.
 pub fn HubWrappedStation::net(self : HubWrappedStation) -> Option[base_codec::Json] {
+  self.sync_on_demand()
   let inner = match self.mesh_net {
     Some(f) => f()
     None => None
   }
   match self.active_hub_link() {
-    Some(link) => Some(link.net_fields(base_codec::json_null(), inner))
+    Some(link) => {
+      let standby = match self.mesh_standby {
+        Some(f) => f()
+        None => false
+      }
+      let p2p = match inner {
+        Some(_) => inner
+        None => if standby { Some(hub_standby_p2p()) } else { None }
+      }
+      Some(link.net_fields(base_codec::json_null(), p2p))
+    }
     None => inner
   }
 }
 
-pub fn HubWrappedStation::warm_p2p(self : HubWrappedStation) -> Unit {
-  if self.warming_p2p || self.active_hub_link().is_none() {
-    return
+/// The P2P figures of a station whose link the mesh let go of idle while the Hub carries it (`wire.ts`
+/// `STANDBY_P2P`): `path: "standby"`, `standby: true`, nothing measured.
+pub fn hub_standby_p2p() -> base_codec::Json {
+  base_codec::json_obj([
+    ("path", base_codec::json_str("standby")),
+    ("relay", base_codec::json_null()),
+    ("rttMs", base_codec::json_null()),
+    ("rxBytes", base_codec::json_int(0)),
+    ("txBytes", base_codec::json_int(0)),
+    ("rxBps", base_codec::json_int(0)),
+    ("txBps", base_codec::json_int(0)),
+    ("standby", base_codec::json_bool(true)),
+  ])
+}
+
+/// The P2P link warmed and held (`detail-view`) while a page shows the station's detail or diagnostics: what it gives
+/// back lets the hold go, the link then let go of idle by the mesh as any other (`wire.warmP2p`).
+pub fn HubWrappedStation::warm_p2p(self : HubWrappedStation) -> () -> Unit {
+  let (warm_k, hold_k) = match (self.mesh_warm_k, self.mesh_hold_k) {
+    (Some(w), Some(h)) => (w, h)
+    _ => return fn() -> Unit { () }
   }
-  let has_p2p = match self.mesh_net {
-    Some(f) => f().is_some()
-    None => false
-  }
-  if has_p2p {
-    return
-  }
-  match self.mesh_warm_k {
-    Some(warm_k) => {
-      self.warming_p2p = true
-      let _ = self.pool.sh.rt.fork_quiet_named("hub-warm-p2p", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
-        warm_k(fn(_ : effect::Exit[Unit]) -> Unit {
-          self.warming_p2p = false
-          k(effect::Exit::Succeeded(()))
-        })
+  let rt = self.pool.sh.rt
+  let held = rt.fork_quiet_named("hub-warm-p2p", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    hold_k("detail-view", fn(bk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // (the link dialled beside it; held until the page closes: this task interrupted, the hold given back)
+      let _ = rt.fork_quiet_named("hub-warm-p2p dial", fn(wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        warm_k(fn(_ : effect::Exit[Unit]) -> Unit { wk(effect::Exit::Succeeded(())) })
       })
-    }
-    None => ()
+      effect::never_k(bk)
+    }, k)
+  })
+  // (let go of in a task of its own: a page closes outside any)
+  fn() -> Unit {
+    let _ = rt.fork_quiet_named("hub-warm-p2p let go", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      held.interrupt()
+      k(effect::Exit::Succeeded(()))
+    })
   }
 }
 
@@ -159,6 +279,32 @@ fn hub_iroh_only(path : String, headers : Array[(String, String)]) -> Bool {
   false
 }
 
+/// Whether a request that goes on P2P alone may dial a P2P link to a station the Hub carries (`hub-wire.ts`
+/// `mayDialP2p`): what writes, a bulk transfer, what is asked to wake the station (`WAKE_HEADER`) and what a person or a
+/// decision waits on (`P2P_DIAL_HEADER`). Any other read goes only on a link already up (`p2p_not_dialed`), so a read
+/// no one waits on never dials one.
+fn hub_may_dial_p2p(method_name : String, headers : Array[(String, String)]) -> Bool {
+  let m = se_ascii_lower(method_name)
+  if m != "get" && m != "head" {
+    return true
+  }
+  for pair in headers {
+    let name = se_ascii_lower(pair.0)
+    if name == P2P_DIAL_HEADER || name == WAKE_HEADER || name == BULK_HEADER || name == BULK_LANE_HEADER {
+      return true
+    }
+  }
+  false
+}
+
+/// Whether the station's own P2P link is up now (`hub-wire.ts` `#inner.net`): none read is none up.
+fn HubWrappedStation::p2p_up(self : HubWrappedStation) -> Bool {
+  match self.mesh_net {
+    Some(net) => net().is_some()
+    None => false
+  }
+}
+
 fn hub_query_has(path : String, name : String) -> Bool {
   let at = path.index_of("?")
   if at < 0 {
@@ -197,16 +343,49 @@ fn HubWrappedStation::request_of(
   headers : Array[(String, String)],
   body : Bytes,
   sse : Bool,
+  body_idle_ms : Int = 0,
+  buffered : Bool = false,
 ) -> HubRequest {
   HubRequest::{
     workspace: self.workspace, station: self.station, method_name: method_name,
     path: admin_api_path(if sse { hub_events_path(path) } else { path }),
-    headers: headers, body: body, sse: sse,
+    headers: wake_intent(method_name, path, headers), trace: (self.trace_fence)(headers), body: body, sse: sse,
+    body_idle_ms: body_idle_ms, buffered: buffered,
   }
 }
 
+fn HubRequest::headers_now(req : HubRequest) -> Array[(String, String)] {
+  match station_headers_at_send(req.headers, req.trace) {
+    Some(at_send) => at_send()
+    None => req.headers
+  }
+}
+
+// why the Hub could not carry a request, as the TypeScript core's `HUB_FALLBACK` codes say it (`hub-wire.ts`)
+let HUB_FALLBACK_DOWN : String = "hub_down"
+let HUB_FALLBACK_OFFLINE : String = "station_offline"
+
+/// The code of why the Hub could not carry a request (`hub_can_fallback`'s failure), as the TypeScript core's
+/// `CoreError` code of it: the socket gone `hub_down`, a stream reset by its RST code.
+fn hub_fallback_code(ex : effect::Exit[Unit]) -> String {
+  match ex {
+    effect::Exit::Failed(effect::EffectError::Custom("hub_rst:1")) => HUB_FALLBACK_OFFLINE
+    effect::Exit::Failed(effect::EffectError::Custom("hub_rst:4")) => "workspace_locked"
+    effect::Exit::Failed(effect::EffectError::Custom("hub_rst:6")) => "unsupported"
+    effect::Exit::Failed(effect::EffectError::Custom(why)) if why == HUB_TIMEOUT => HUB_TIMEOUT
+    _ => HUB_FALLBACK_DOWN
+  }
+}
+
+/// `headers` saying why the Hub handed the request to the P2P link (`HUB_FALLBACK_HEADER`, the wire's alone).
+fn hub_fell_back(headers : Array[(String, String)], code : String) -> Array[(String, String)] {
+  let out = hub_fallback_stripped(headers)
+  out.push((HUB_FALLBACK_HEADER, code))
+  out
+}
+
 fn hub_can_fallback(ex : effect::Exit[Unit], started : Bool, exposed : Bool, req : HubRequest) -> Bool {
-  if exposed {
+  if exposed && !(req.buffered && (req.method_name == "GET" || req.method_name == "HEAD")) {
     return false
   }
   let error = match ex {
@@ -216,12 +395,72 @@ fn hub_can_fallback(ex : effect::Exit[Unit], started : Bool, exposed : Bool, req
   if error == "hub_rst:4" || error == "hub_rst:6" {
     return true
   }
-  if error != HUB_UNAVAILABLE && error != "hub_rst:1" {
+  // (no head by its deadline, `hub_timeout`: as the socket lost, carried again only where nothing may have been done)
+  if error != HUB_UNAVAILABLE && error != "hub_rst:1" && error != HUB_TIMEOUT {
     return false
   }
   // A disconnection with a write in flight can hide a committed response.
   !started || req.method_name == "GET" || req.method_name == "HEAD" ||
   header_said(req.headers, "idempotency-key").is_some()
+}
+
+fn[T] HubWrappedStation::wait_budget_k(
+  self : HubWrappedStation,
+  sh : shell::Shell,
+  deadline_at : Option[Int64],
+  op : ((effect::Exit[T]) -> Unit) -> Unit,
+  k : (effect::Exit[T]) -> Unit,
+) -> Unit {
+  match deadline_at {
+    None => op(k)
+    Some(dl) => {
+      let rem = dl - sh.rt.now()
+      if rem <= 0L {
+        k(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
+        return
+      }
+      let out : effect::Deferred[effect::Exit[T]] = effect::Deferred::new()
+      let settled : Array[Bool] = [false]
+      let timer_ref : Array[Option[effect::Fiber[Unit]]] = [None]
+      let op_fiber = sh.rt.fork_quiet_named("hub-budget-op", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+        op(fn(ex : effect::Exit[T]) -> Unit {
+          if !settled[0] {
+            settled[0] = true
+            match timer_ref[0] { Some(tf) => tf.interrupt(); None => () }
+            let _ = out.succeed(ex)
+          }
+          done(effect::Exit::Succeeded(()))
+        })
+      })
+      let timer_fiber = sh.rt.fork_quiet_named("hub-budget-timer", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+        // timer: shared pre-head Hub budget covering cold-start handshake + credential + response head.
+        effect::sleep_k(rem.to_int(), fn(tex : effect::Exit[Unit]) -> Unit {
+          match tex {
+            effect::Exit::Succeeded(_) => if !settled[0] {
+              settled[0] = true
+              op_fiber.interrupt()
+              let _ = out.succeed(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
+            }
+            _ => ()
+          }
+          done(effect::Exit::Succeeded(()))
+        })
+      })
+      timer_ref[0] = Some(timer_fiber)
+      out.wait_k(fn(waited : effect::Exit[effect::Exit[T]]) -> Unit {
+        match waited {
+          effect::Exit::Succeeded(ex) => k(ex)
+          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+          effect::Exit::Interrupted => {
+            settled[0] = true
+            op_fiber.interrupt()
+            timer_fiber.interrupt()
+            k(effect::Exit::Interrupted)
+          }
+        }
+      })
+    }
+  }
 }
 
 fn HubWrappedStation::attempt_k(
@@ -233,17 +472,31 @@ fn HubWrappedStation::attempt_k(
   on_head : (Int, Array[(String, String)]) -> Bool,
   on_piece : (Bytes) -> Bool,
   k : (effect::Exit[Unit]) -> Unit,
+  deadline_at : Option[Int64] = None,
 ) -> Unit {
   if effect::is_interrupted() || !self.eligible() {
     k(effect::Exit::Interrupted)
     return
   }
-  self.get_credential_k(fresh, fn(ex : effect::Exit[String]) -> Unit {
+  self.wait_budget_k(link.sh, deadline_at, fn(done : (effect::Exit[String]) -> Unit) -> Unit {
+    self.get_credential_k(fresh, done)
+  }, fn(ex : effect::Exit[String]) -> Unit {
     match ex {
       effect::Exit::Succeeded(credential) => {
         if credential == "" {
           k(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
           return
+        }
+        let head_timeout_ms : Option[Int] = match deadline_at {
+          Some(dl) => {
+            let rem = dl - link.sh.rt.now()
+            if rem <= 0L {
+              k(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
+              return
+            }
+            Some(rem.to_int())
+          }
+          None => None
         }
         let mut retry = false
         link.exchange_k(req, credential, fn(status : Int, headers : Array[(String, String)]) -> Bool {
@@ -257,12 +510,13 @@ fn HubWrappedStation::attempt_k(
           match end {
             effect::Exit::Succeeded(_) if retry => {
               started[0] = false
-              self.attempt_k(link, req, true, started, on_head, on_piece, k)
+              self.attempt_k(link, req, true, started, on_head, on_piece, k, deadline_at=deadline_at)
             }
             _ => k(end)
           }
-        })
+        }, head_timeout_ms=head_timeout_ms)
       }
+      effect::Exit::Failed(effect::EffectError::Custom(code)) if code == HUB_TIMEOUT => k(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
       effect::Exit::Failed(_) if !fresh => k(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
       effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
       effect::Exit::Interrupted => k(effect::Exit::Interrupted)
@@ -275,51 +529,162 @@ fn HubWrappedStation::route_k(
   req : HubRequest,
   on_head : (Int, Array[(String, String)]) -> Bool,
   on_piece : (Bytes) -> Bool,
-  fallback : () -> Unit,
+  fallback_to_mesh : (Array[(String, String)]) -> Unit,
   k : (effect::Exit[Unit]) -> Unit,
 ) -> Unit {
-  if !self.eligible() || hub_iroh_only(req.path, req.headers) {
-    fallback()
+  // (on the P2P link as the Hub is not asked: its workspace not routed, or a route that goes on P2P alone)
+  let on_p2p = fn() -> Unit { fallback_to_mesh(req.headers_now()) }
+  // (the Hub could not carry it: why, said on the P2P dial's span, `hub_fell_back`)
+  let fallback = fn(code : String) -> Unit { fallback_to_mesh(hub_fell_back(req.headers_now(), code)) }
+  let key = req.workspace + "/" + req.station
+  let direct = hub_iroh_only(req.path, req.headers)
+  // (a route on P2P alone handed to it: a read no one waits on goes only on a link already up, `hub-wire.ts` `request`)
+  let on_direct = fn() -> Unit {
+    if hub_may_dial_p2p(req.method_name, req.headers) || self.p2p_up() {
+      on_p2p()
+    } else {
+      k(effect::Exit::Failed(mesh::MeshError::new("p2p_not_dialed", "no P2P link is up to the station and nothing waits on this read").to_effect_error()))
+    }
+  }
+  let known = self.pool.station_sleeping(req.workspace, req.station)
+  if !self.eligible() {
+    on_p2p()
+    return
+  }
+  if direct && !known {
+    on_direct()
+    return
+  }
+  let mut bypass_hub = false
+  let mut bypass_reason = HUB_TIMEOUT
+  for h in req.headers {
+    if se_ascii_lower(h.0) == HUB_BYPASS_HEADER {
+      bypass_hub = true
+      if h.1.length() > 0 && h.1 != "1" {
+        bypass_reason = h.1
+      }
+      break
+    }
+  }
+  if (req.sse || req.method_name == "GET" || req.method_name == "HEAD") && bypass_hub && !known {
+    fallback(bypass_reason)
     return
   }
   let link = match self.pool.link(req.workspace) {
     Some(l) => l
     None => {
-      fallback()
+      fallback(HUB_FALLBACK_DOWN)
       return
     }
   }
   let ready = match link.rosters.get(req.workspace) {
     Some(roster) => roster
     None => {
-      fallback()
+      fallback(HUB_FALLBACK_DOWN)
       return
     }
   }
-  ready.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+  // Share ONE `req_timeout_ms` (30 s) pre-head budget across cold-start roster wait, credential fetch, and stream head
+  // (matching TS Core `hub-wire.ts:775-816`), so additive cold-start latency can never exceed the caller's 60 s head idle
+  // budget before falling back to P2P.
+  let budget_dl : Option[Int64] = if known || direct { None } else { Some(link.sh.rt.now() + link.req_timeout_ms.to_int64()) }
+  self.wait_budget_k(link.sh, budget_dl, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ready.wait_k(done)
+  }, fn(ex : effect::Exit[Unit]) -> Unit {
     match ex {
       effect::Exit::Succeeded(_) => {
-        if link.closed || link.online.get(req.workspace + "/" + req.station) != Some(true) {
-          fallback()
-          return
-        }
-        let cold = req.sse && hub_route(req.path) == "/events" && !hub_query_has(req.path, "since")
-        let gate = self.pool.cold_events
-        if cold {
-          gate.acquire_k(fn(acquired : effect::Exit[Unit]) -> Unit {
-            match acquired {
-              effect::Exit::Succeeded(_) => self.routed_k(link, req, on_head, on_piece, fallback, k, Some(gate))
+        if !self.eligible() { k(effect::Exit::Interrupted); return }
+        if link.is_sleeping(key) {
+          if !link.client_wake || header_said(req.headers, WAKE_HEADER).is_none() {
+            k(effect::Exit::Failed(hub_error("station_sleeping")))
+            return
+          }
+          link.wake_k(req.workspace, req.station, self.eligible, fn(woke : effect::Exit[Unit]) -> Unit {
+            match woke {
+              effect::Exit::Succeeded(_) if !self.eligible() => k(effect::Exit::Interrupted)
+              effect::Exit::Succeeded(_) if direct => on_direct()
+              effect::Exit::Succeeded(_) => self.routed_k(link, req, on_head, on_piece, fallback, k, None, may_fallback=false)
+              effect::Exit::Failed(effect::EffectError::Custom("station_wake_forbidden")) => {
+                let why = i18n::tr(self.lang(), "station.core.wakeForbidden")
+                k(effect::Exit::Failed(mesh::MeshError::new("forbidden", why, cause=HUB_WAKE_FORBIDDEN).to_effect_error()))
+              }
               other => k(other)
             }
           })
+          return
+        }
+        if direct {
+          on_direct()
+          return
+        }
+        if link.closed || !link.is_online(key) {
+          fallback(if link.closed { HUB_FALLBACK_DOWN } else { HUB_FALLBACK_OFFLINE })
+          return
+        }
+        let cold = req.sse && hub_route(req.path) == "/events" && !hub_query_has(req.path, "since")
+        let gate = link.cold_events
+        if cold {
+          let acquired_after_timeout : Array[Bool] = [false]
+          self.wait_budget_k(link.sh, budget_dl, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+            gate.acquire_k(fn(acquired : effect::Exit[Unit]) -> Unit {
+              if acquired_after_timeout[0] {
+                if acquired is effect::Exit::Succeeded(_) {
+                  gate.release()
+                }
+                return
+              }
+              done(acquired)
+            })
+          }, fn(acquired : effect::Exit[Unit]) -> Unit {
+            match acquired {
+              effect::Exit::Succeeded(_) => {
+                if !self.eligible() {
+                  gate.release()
+                  k(effect::Exit::Interrupted)
+                } else if link.closed || !link.is_online(key) {
+                  gate.release()
+                  fallback(if link.closed { HUB_FALLBACK_DOWN } else { HUB_FALLBACK_OFFLINE })
+                } else {
+                  self.routed_k(link, req, on_head, on_piece, fallback, k, Some(gate), deadline_at=budget_dl)
+                }
+              }
+              effect::Exit::Failed(_) => {
+                acquired_after_timeout[0] = true
+                fallback(hub_fallback_code(acquired))
+              }
+              other => {
+                acquired_after_timeout[0] = true
+                k(other)
+              }
+            }
+          })
         } else {
-          self.routed_k(link, req, on_head, on_piece, fallback, k, None)
+          self.routed_k(link, req, on_head, on_piece, fallback, k, None, deadline_at=budget_dl)
         }
       }
-      effect::Exit::Failed(_) => fallback()
+      effect::Exit::Failed(_) if known || link.is_sleeping(key) => k(effect::Exit::Failed(hub_error("station_sleeping")))
+      effect::Exit::Failed(_) => fallback(hub_fallback_code(ex))
       effect::Exit::Interrupted => k(effect::Exit::Interrupted)
     }
   })
+}
+
+fn HubWrappedStation::note_path(self : HubWrappedStation, headers : Array[(String, String)], path : String) -> Unit {
+  match self.on_path {
+    Some(tell) => tell(headers, path)
+    None => ()
+  }
+}
+
+fn HubWrappedStation::note_mesh_path(self : HubWrappedStation, headers : Array[(String, String)]) -> Unit {
+  let path = match self.mesh_way {
+    Some(read) => match read() {
+      Some((Some(p), _)) => p
+      _ => ""
+    }
+    None => ""
+  }
+  self.note_path(headers, path)
 }
 
 fn HubWrappedStation::routed_k(
@@ -328,9 +693,11 @@ fn HubWrappedStation::routed_k(
   req : HubRequest,
   on_head : (Int, Array[(String, String)]) -> Bool,
   on_piece : (Bytes) -> Bool,
-  fallback : () -> Unit,
+  fallback : (String) -> Unit,
   k : (effect::Exit[Unit]) -> Unit,
   gate : Option[effect::Semaphore],
+  may_fallback : Bool = true,
+  deadline_at : Option[Int64] = None,
 ) -> Unit {
   let mut held = gate
   let give_back = fn() -> Unit {
@@ -348,6 +715,7 @@ fn HubWrappedStation::routed_k(
   let sent = HubRequest::{ ..req, headers: wire_only_stripped(req.headers) }
   self.attempt_k(link, sent, false, started, fn(status : Int, headers : Array[(String, String)]) -> Bool {
     exposed = true
+    self.note_path(req.headers, "hub")
     on_head(status, headers)
   }, fn(piece : Bytes) -> Bool {
     match (held, cold_parser) {
@@ -367,11 +735,64 @@ fn HubWrappedStation::routed_k(
     on_piece(piece)
   }, fn(end : effect::Exit[Unit]) -> Unit {
     give_back()
-    if hub_can_fallback(end, started[0], exposed, req) {
-      fallback()
+    if may_fallback && !link.is_sleeping(req.workspace + "/" + req.station) && hub_can_fallback(end, started[0], exposed, req) {
+      fallback(hub_fallback_code(end))
     } else {
       k(end)
     }
+  }, deadline_at=if may_fallback { deadline_at } else { None })
+}
+
+pub fn HubWrappedStation::request_wrote_k(
+  self : HubWrappedStation,
+  method_name : String,
+  path : String,
+  headers : Array[(String, String)],
+  body : Bytes,
+  wrote : (Int) -> Unit,
+  k : (effect::Exit[HttpReply]) -> Unit,
+) -> Unit {
+  let mut status = 0
+  let mut received : Array[(String, String)] = []
+  let chunks : Array[Bytes] = []
+  let mut size = 0
+  self.route_k(self.request_of(method_name, path, headers, body, false),
+    fn(code : Int, hs : Array[(String, String)]) -> Bool {
+      status = code
+      received = hs
+      true
+    }, fn(chunk : Bytes) -> Bool {
+      if chunk.length() > mesh::max_body - size {
+        return false
+      }
+      chunks.push(chunk)
+      size += chunk.length()
+      true
+    }, fn(sent) {
+      self.note_mesh_path(sent)
+      let done_mesh = fn(ex : effect::Exit[HttpReply]) -> Unit {
+        self.note_mesh_path(sent)
+        k(ex)
+      }
+      match self.mesh_wrote_k {
+        Some(f) => f(method_name, path, without_wake(sent), body, wrote, done_mesh)
+        None => (self.mesh_transport.request_k)(method_name, path, without_wake(sent), body, done_mesh)
+      }
+    },
+    fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => {
+          let bytes = Bytes::new(size)
+          let mut offset = 0
+          for chunk in chunks {
+            hub_copy(bytes, offset, chunk)
+            offset += chunk.length()
+          }
+          k(effect::Exit::Succeeded(HttpReply::{ status: status, headers: received, body: bytes }))
+        }
+        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
   })
 }
 
@@ -382,7 +803,7 @@ pub fn HubWrappedStation::transport(self : HubWrappedStation) -> StationTranspor
       let mut received : Array[(String, String)] = []
       let chunks : Array[Bytes] = []
       let mut size = 0
-      self.route_k(self.request_of(method_name, path, headers, body, false),
+      self.route_k(self.request_of(method_name, path, headers, body, false, body_idle_ms=JSON_IDLE_MS, buffered=true),
         fn(code : Int, hs : Array[(String, String)]) -> Bool {
           status = code
           received = hs
@@ -394,7 +815,13 @@ pub fn HubWrappedStation::transport(self : HubWrappedStation) -> StationTranspor
           chunks.push(chunk)
           size += chunk.length()
           true
-        }, fn() -> Unit { (self.mesh_transport.request_k)(method_name, path, headers, body, k) },
+        }, fn(sent) {
+          self.note_mesh_path(sent)
+          (self.mesh_transport.request_k)(method_name, path, without_wake(sent), body, fn(ex) {
+            self.note_mesh_path(sent)
+            k(ex)
+          })
+        },
         fn(ex : effect::Exit[Unit]) -> Unit {
           match ex {
             effect::Exit::Succeeded(_) => {
@@ -413,20 +840,47 @@ pub fn HubWrappedStation::transport(self : HubWrappedStation) -> StationTranspor
     },
     stream_k: fn(path : String, headers : Array[(String, String)], on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
       self.events_k(path, headers, fn(_ : Array[(String, String)]) -> Unit {}, on_chunk,
-        fn() -> Unit { (self.mesh_transport.stream_k)(path, headers, on_chunk, k) }, fn() -> Unit {}, k)
+        fn(sent) {
+          self.note_mesh_path(sent)
+          (self.mesh_transport.stream_k)(path, sent, fn(piece) {
+            self.note_mesh_path(sent)
+            on_chunk(piece)
+          }, fn(ex) {
+            self.note_mesh_path(sent)
+            k(ex)
+          })
+        }, fn() -> Unit {}, k)
     },
   }
 }
 
 pub fn HubWrappedStation::streams(self : HubWrappedStation) -> StationStreams {
   StationStreams::{
+    bulk_lanes: self.mesh_streams.bulk_lanes,
     read_k: fn(method_name : String, path : String, headers : Array[(String, String)], body : Bytes,
       on_head : (Int, Array[(String, String)]) -> Unit, on_piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      let probe_via = header_said(headers, HUB_PROBE_HEADER).is_some()
       self.route_k(self.request_of(method_name, path, headers, body, false), fn(s : Int, hs : Array[(String, String)]) -> Bool {
-        on_head(s, hs)
+        if probe_via {
+          let marked : Array[(String, String)] = []
+          for h in hs { marked.push(h) }
+          marked.push((HUB_VIA_HEADER, "hub"))
+          on_head(s, marked)
+        } else {
+          on_head(s, hs)
+        }
         true
       }, fn(piece : Bytes) -> Bool { on_piece(piece); true },
-      fn() -> Unit { (self.mesh_streams.read_k)(method_name, path, headers, body, on_head, on_piece, k) }, k)
+      fn(sent) {
+        self.note_mesh_path(sent)
+        (self.mesh_streams.read_k)(method_name, path, without_wake(sent), body, fn(s, hs) {
+          self.note_mesh_path(sent)
+          on_head(s, hs)
+        }, on_piece, fn(ex) {
+          self.note_mesh_path(sent)
+          k(ex)
+        })
+      }, k)
     },
     duplex_k: self.mesh_streams.duplex_k,
     screen_k: self.mesh_streams.screen_k,
@@ -439,24 +893,61 @@ fn HubWrappedStation::events_k(
   headers : Array[(String, String)],
   on_headers : (Array[(String, String)]) -> Unit,
   on_piece : (Bytes) -> Unit,
-  fallback : () -> Unit,
+  fallback : (Array[(String, String)]) -> Unit,
   on_live : () -> Unit,
   k : (effect::Exit[Unit]) -> Unit,
 ) -> Unit {
   let mut status = 0
-  self.route_k(self.request_of("GET", path, headers, Bytes::new(0), true),
+  let mut too_old = false
+  let err_chunks : Array[Bytes] = []
+  let mut err_size = 0
+  // Only GET /events carries Hub SSE/priority flags (matching client/core-ts hub-wire.ts `isEventsRequest`
+  // and station `hub-stream-bridge.ts` / `hub_member.pion`, which RST 7 any other path marked `sse: true`).
+  let is_events = hub_route(path) == "/events"
+  self.route_k(self.request_of("GET", path, headers, Bytes::new(0), is_events),
     fn(code : Int, hs : Array[(String, String)]) -> Bool {
-      status = if station_too_old(hs, path) { 426 } else { code }
+      too_old = station_too_old(hs, path)
+      status = if too_old { 426 } else { code }
+      if too_old {
+        return false
+      }
+      if status == 426 {
+        return true
+      }
       if status < 200 || status >= 300 {
         return false
       }
       on_live()
       on_headers(hs)
       true
-    }, fn(piece : Bytes) -> Bool { on_piece(piece); true }, fallback, fn(ex : effect::Exit[Unit]) -> Unit {
+    }, fn(piece : Bytes) -> Bool {
+      if status == 426 {
+        if piece.length() <= mesh::max_body - err_size {
+          err_chunks.push(piece)
+          err_size += piece.length()
+          return true
+        }
+        return false
+      }
+      on_piece(piece)
+      true
+    }, fallback, fn(ex : effect::Exit[Unit]) -> Unit {
       match ex {
-        effect::Exit::Succeeded(_) if status < 200 || status >= 300 =>
-        k(effect::Exit::Failed(hub_error("events stream status " + status.to_string())))
+        effect::Exit::Succeeded(_) if status < 200 || status >= 300 => {
+          if too_old {
+            k(effect::Exit::Failed(hub_error("events stream status 426: station_too_old")))
+          } else if status == 426 {
+            let err_body = Bytes::new(err_size)
+            let mut off = 0
+            for c in err_chunks {
+              hub_copy(err_body, off, c)
+              off += c.length()
+            }
+            k(effect::Exit::Failed(stream_426_error(err_body)))
+          } else {
+            k(effect::Exit::Failed(hub_error("events stream status " + status.to_string())))
+          }
+        }
         _ => k(ex)
       }
   })
@@ -466,7 +957,16 @@ pub fn HubWrappedStation::event_stream(self : HubWrappedStation) -> StationEvent
   let open = fn(path : String, headers : Array[(String, String)], on_headers : (Array[(String, String)]) -> Unit,
     on_piece : (Bytes) -> Unit, on_live : () -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
     self.events_k(path, headers, on_headers, on_piece,
-      fn() -> Unit { (self.mesh_events.open_k)(path, headers, on_headers, on_piece, k) }, on_live, k)
+      fn(sent) {
+        self.note_mesh_path(sent)
+        self.fallback_events_k(path, sent, fn(hs) {
+          self.note_mesh_path(sent)
+          on_headers(hs)
+        }, on_piece, fn(ex) {
+          self.note_mesh_path(sent)
+          k(ex)
+        })
+      }, on_live, k)
   }
   StationEventStream::{
     open_k: fn(path : String, headers : Array[(String, String)], on_headers : (Array[(String, String)]) -> Unit,

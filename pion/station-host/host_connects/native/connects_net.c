@@ -31,38 +31,61 @@ static char *answer(hn_response *rs, int ok, int32_t *out_status, int32_t *out_l
   return body;
 }
 
-// A request; malloc'd body (caller frees), or NULL on a transport error, cancellation or a body over max_bytes.
-char *hc_http_request_most(const char *method, const char *url, const char *headers_nl, const char *body,
-                           int32_t body_len, int32_t timeout_ms, int32_t cancel_fd, int32_t max_bytes,
-                           int32_t *out_status, int32_t *out_len, char *out_etag, int32_t out_etag_cap) {
+// A request with an explicit proxy mode (0: process env default, 1: explicit proxy URL, 2: explicit direct bypass);
+// malloc'd body (caller frees), or NULL on transport error, cancellation or a body over max_bytes.
+char *hc_http_request_hdr_proxy(const char *method, const char *url, const char *headers_nl, const char *body,
+                                int32_t body_len, int32_t timeout_ms, int32_t cancel_fd, int32_t max_bytes,
+                                const char *want_hdr, int32_t proxy_mode, const char *proxy, int32_t *out_status,
+                                int32_t *out_len, char *out_hdr, int32_t out_hdr_cap) {
   if (out_status) *out_status = 0;
   if (out_len) *out_len = 0;
-  if (out_etag && out_etag_cap > 0) out_etag[0] = '\0';
+  if (out_hdr && out_hdr_cap > 0) out_hdr[0] = '\0';
   if (!url || !url[0]) return NULL;
   hn_request rq = {
     .method = method && method[0] ? method : "GET", .url = url, .headers = headers_nl, .body = body,
     .body_len = body && body_len > 0 ? (size_t)body_len : 0, .timeout_ms = timeout_ms > 0 ? timeout_ms : 30000,
     .wake = cancel_fd, .most = max_bytes > 0 ? (int64_t)max_bytes : 16 * 1024 * 1024,
+    .direct = (proxy_mode == 2) ? 1 : 0,
+    .proxy = (proxy_mode == 1 && proxy && proxy[0]) ? proxy : NULL,
   };
   hn_response rs;
   int ok = hn_http(&rq, &rs);
-  if (ok && out_etag && out_etag_cap > 1) {
+  size_t wlen = (want_hdr && want_hdr[0]) ? strlen(want_hdr) : 0;
+  if (ok && wlen > 0 && out_hdr && out_hdr_cap > 1) {
     for (const char *p = rs.head; p && *p;) {
       const char *e = strchr(p, '\n');
       size_t l = e ? (size_t)(e - p) : strlen(p);
-      if (l > 5 && strncasecmp(p, "etag:", 5) == 0) {
-        const char *v = p + 5, *end = p + l;
+      if (l > wlen + 1 && strncasecmp(p, want_hdr, wlen) == 0 && p[wlen] == ':') {
+        const char *v = p + wlen + 1, *end = p + l;
         while (v < end && (*v == ' ' || *v == '\t')) ++v;
         while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) --end;
-        size_t n = (size_t)(end - v) < (size_t)out_etag_cap - 1 ? (size_t)(end - v) : (size_t)out_etag_cap - 1;
-        memcpy(out_etag, v, n);
-        out_etag[n] = '\0';
+        size_t n = (size_t)(end - v) < (size_t)out_hdr_cap - 1 ? (size_t)(end - v) : (size_t)out_hdr_cap - 1;
+        memcpy(out_hdr, v, n);
+        out_hdr[n] = '\0';
       }
       if (!e) break;
       p = e + 1;
     }
   }
   return answer(&rs, ok, out_status, out_len);
+}
+
+// A request; malloc'd body (caller frees), or NULL on a transport error, cancellation or a body over max_bytes.
+// `want_hdr` (if non-empty) names a response header (case-insensitive, without ':') copied into `out_hdr`.
+char *hc_http_request_hdr(const char *method, const char *url, const char *headers_nl, const char *body,
+                          int32_t body_len, int32_t timeout_ms, int32_t cancel_fd, int32_t max_bytes,
+                          const char *want_hdr, int32_t *out_status, int32_t *out_len, char *out_hdr,
+                          int32_t out_hdr_cap) {
+  return hc_http_request_hdr_proxy(method, url, headers_nl, body, body_len, timeout_ms, cancel_fd, max_bytes,
+                                   want_hdr, 0, NULL, out_status, out_len, out_hdr, out_hdr_cap);
+}
+
+// A request; malloc'd body (caller frees), or NULL on a transport error, cancellation or a body over max_bytes.
+char *hc_http_request_most(const char *method, const char *url, const char *headers_nl, const char *body,
+                           int32_t body_len, int32_t timeout_ms, int32_t cancel_fd, int32_t max_bytes,
+                           int32_t *out_status, int32_t *out_len, char *out_etag, int32_t out_etag_cap) {
+  return hc_http_request_hdr(method, url, headers_nl, body, body_len, timeout_ms, cancel_fd, max_bytes,
+                             "etag", out_status, out_len, out_etag, out_etag_cap);
 }
 
 // A request; malloc'd body (caller frees), or NULL on a transport error, cancellation or a body over 16 MiB.
@@ -264,21 +287,30 @@ char *hc_http_multipart_upload(const char *url, const char *auth_header, const c
   snprintf(boundary, sizeof boundary, "------------------------%02x%02x%02x%02x%02x%02x%02x%02x", r[0], r[1], r[2], r[3],
            r[4], r[5], r[6], r[7]);
   hn_buf body = { 0 }, head = { 0 };
-  const char *names[2] = { "file_type", "file_name" };
-  const char *values[2] = { file_type ? file_type : "stream", file_name ? file_name : "file" };
-  for (int i = 0; i < 2; ++i) {
+  int is_image = file_type && strcmp(file_type, "__image__") == 0;
+  if (is_image) {
     hn_puts(&body, "--");
     hn_puts(&body, boundary);
     hn_puts(&body, "\r\n");
-    part_name(&body, names[i], NULL);
-    hn_puts(&body, "\r\n");
-    hn_puts(&body, values[i]);
-    hn_puts(&body, "\r\n");
+    part_name(&body, "image_type", NULL);
+    hn_puts(&body, "\r\nmessage\r\n");
+  } else {
+    const char *names[2] = { "file_type", "file_name" };
+    const char *values[2] = { file_type ? file_type : "stream", file_name ? file_name : "file" };
+    for (int i = 0; i < 2; ++i) {
+      hn_puts(&body, "--");
+      hn_puts(&body, boundary);
+      hn_puts(&body, "\r\n");
+      part_name(&body, names[i], NULL);
+      hn_puts(&body, "\r\n");
+      hn_puts(&body, values[i]);
+      hn_puts(&body, "\r\n");
+    }
   }
   hn_puts(&body, "--");
   hn_puts(&body, boundary);
   hn_puts(&body, "\r\n");
-  part_name(&body, "file", file_name && file_name[0] ? file_name : "file");
+  part_name(&body, is_image ? "image" : "file", file_name && file_name[0] ? file_name : "file");
   hn_puts(&body, "Content-Type: application/octet-stream\r\n\r\n");
   char chunk[65536];
   size_t got;
@@ -348,7 +380,7 @@ int64_t hc_ws_connect_ex(const char *url, const char *headers_nl, int32_t timeou
   hn_buf j = { 0 };
   hn_puts(&j, "{\"url\":");
   hn_put_str(&j, url, strlen(url));
-  hn_puts(&j, ",\"binary\":true,\"timeoutMs\":");
+  hn_puts(&j, ",\"binary\":true,\"control\":true,\"timeoutMs\":");
   hn_put_int(&j, timeout_ms > 0 ? timeout_ms : 15000);
   char *ca = NULL;
   if (!hn_env_ca(&ca)) { hn_buf_free(&j); return 0; }
@@ -465,12 +497,20 @@ char *hc_ws_read_frame(int64_t handle, int32_t cancel_fd, int32_t timeout_ms, in
       out = malloc(bl + 1);
       if (out) { if (bl) memcpy(out, bytes, bl); out[bl] = '\0'; }
       op = 2;
+    } else if (hn_true(a, n, "pong")) {
+      op = 10;
+    } else if (hn_true(a, n, "ping")) {
+      op = 9;
     } else if (hn_true(a, n, "end")) {
       op = hn_find(a, n, "code", &vl) ? 8 : -2;
     }
     hn_release(c);
-    if (op == 0) continue;  // (a ping or pong)
-    if (op < 0 || op == 8) { if (out_opcode) *out_opcode = op; return NULL; }
+    if (op == 0) continue;
+    if (op < 0 || op == 8 || op == 9 || op == 10) {
+      if (out_opcode) *out_opcode = op;
+      if (out_len) *out_len = 0;
+      return NULL;
+    }
     if (!out) return NULL;
     if (out_opcode) *out_opcode = op;
     if (out_len) *out_len = (int32_t)bl;

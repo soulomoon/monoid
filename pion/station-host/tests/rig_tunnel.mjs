@@ -709,6 +709,8 @@ while True:
   const adbNetDevId = "5555555555555555";
   const serialDevId = "6666666666666666";
   const airplayDevId = "7777777777777777";
+  const androidTvDevId = "8888888888888888";
+  const androidTvAdbDevId = "9999999999999999";
   const dSigned = owner.signRig("device", {
     v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, at: nowSecs - 200, removed: false,
     device: { id: devId, name: "Pure Rig Box", kind: "tcp", target: `127.0.0.1:${echoPort}` },
@@ -727,49 +729,52 @@ while True:
   });
   const dAirplaySigned = owner.signRig("device", {
     v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, at: nowSecs - 200, removed: false,
-    device: { id: airplayDevId, name: "Lab Apple TV", kind: "airplay", target: "127.0.0.1:7000" },
+    device: { id: airplayDevId, name: "Lab Apple TV", kind: "airplay", target: "127.0.0.1:7000", protocols: ["airplay", "companion"], paired: true },
+  });
+  const dAndroidTvSigned = owner.signRig("device", {
+    v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, at: nowSecs - 200, removed: false,
+    device: { id: androidTvDevId, name: "Lab Shield TV", kind: "android_tv", target: "192.0.2.21:5555", model: "SHIELD TV", protocols: ["atv_remote"], paired: true },
+  });
+  const dAndroidTvAdbSigned = owner.signRig("device", {
+    v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, at: nowSecs - 200, removed: false,
+    device: { id: androidTvAdbDevId, name: "Lab Shield TV ADB", kind: "android_tv", target: "192.0.2.21:5555", model: "SHIELD TV ADB", protocols: ["atv_remote", "adb"], paired: true },
   });
   const gSigned = owner.signRig("grant", {
     v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, station: peerId, session: "s-only", chat: "CHAT/s-only",
     request: "req-only-1", title: "Rig Only Chat", by: "lin@example.com",
     timeout: { kind: "idle", seconds: 3600 }, at: nowSecs - 300, exp: nowSecs + 7200, device: devId,
   });
-  // P1-4: short-TTL fixed grant (60s duration starting at nowSecs-57, expiring in ~3s) to verify automatic active-tunnel cut on expiry.
-  const gShort = owner.signRig("grant", {
-    v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, station: peerId, session: "s-short", chat: "CHAT/s-short",
-    request: "req-short-1", title: "Short TTL Chat", by: "lin@example.com",
-    timeout: { kind: "fixed", seconds: 60 }, at: nowSecs - 57, exp: nowSecs + 3, device: devId,
-  });
   const gAdb = owner.signRig("grant", {
     v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, station: peerId, session: "s-adb", chat: "CHAT/s-adb",
     request: "req-adb-1", title: "ADB Chat", by: "lin@example.com",
     timeout: { kind: "idle", seconds: 3600 }, at: nowSecs - 300, exp: nowSecs + 7200,
   });
-  const gShortTask = owner.signRig("grant", {
-    v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, station: peerId, session: "s-short-task", chat: "CHAT/s-short-task",
-    request: "req-short-task-1", title: "Short Task Chat", by: "lin@example.com",
-    timeout: { kind: "fixed", seconds: 60 }, at: nowSecs - 53, exp: nowSecs + 7,
-  });
-  await writeFile(join(rigDir, "rig/grants.json"), JSON.stringify({
-    chains: { [owner.genesis]: owner.chain },
-    devices: {
-      "ws-rig-only": {
-        [devId]: dSigned,
-        [adbDevId]: dAdbSigned,
-        [adbNetDevId]: dAdbNetSigned,
-        [serialDevId]: dSerialSigned,
-        [airplayDevId]: dAirplaySigned,
+  const writeRigGrants = async (extraScoped = {}) => {
+    const tmp = join(rigDir, "rig/grants.json.tmp");
+    await writeFile(tmp, JSON.stringify({
+      chains: { [owner.genesis]: owner.chain },
+      devices: {
+        "ws-rig-only": {
+          [devId]: dSigned,
+          [adbDevId]: dAdbSigned,
+          [adbNetDevId]: dAdbNetSigned,
+          [serialDevId]: dSerialSigned,
+          [airplayDevId]: dAirplaySigned,
+          [androidTvDevId]: dAndroidTvSigned,
+          [androidTvAdbDevId]: dAndroidTvAdbSigned,
+        },
       },
-    },
-    scopedGrants: {
-      "ws-rig-only": {
-        "req-only-1": { signed: gSigned, usedAt: (nowSecs - 60) * 1000 },
-        "req-short-1": { signed: gShort, usedAt: nowSecs * 1000 },
-        "req-adb-1": { signed: gAdb, usedAt: (nowSecs - 60) * 1000 },
-        "req-short-task-1": { signed: gShortTask, usedAt: nowSecs * 1000 },
+      scopedGrants: {
+        "ws-rig-only": {
+          "req-only-1": { signed: gSigned, usedAt: (nowSecs - 60) * 1000 },
+          "req-adb-1": { signed: gAdb, usedAt: (nowSecs - 60) * 1000 },
+          ...extraScoped,
+        },
       },
-    },
-  }));
+    }));
+    await rename(tmp, join(rigDir, "rig/grants.json"));
+  };
+  await writeRigGrants();
 
   // Pure rig-only state: top-level workspace has `rig` object, 0 full workspaces!
   const rigSelf = { owner: "user-lin", owner_email: "lin@example.com", owner_name: "Lin", person: owner.genesis };
@@ -818,11 +823,13 @@ while True:
       assert.equal(r.status, 200);
       const doc = await r.json();
       assert.equal(doc.rigs.length, 1);
-      assert.equal(doc.rigs[0].devices.length, 5);
+      assert.equal(doc.rigs[0].devices.length, 7);
       const serialDev = doc.rigs[0].devices.find((d) => d.id === serialDevId);
       const tcpDev = doc.rigs[0].devices.find((d) => d.id === devId);
+      const tvAdbDev = doc.rigs[0].devices.find((d) => d.id === androidTvAdbDevId);
       assert.equal(serialDev?.baud, 9600, "R5 P2-2: GET /rigs must expose signed serial baud");
       assert.equal(tcpDev?.baud, undefined, "non-serial device omits baud");
+      assert.deepEqual(tvAdbDev?.protocols, ["atv_remote", "adb"], "GET /rigs must expose signed android_tv protocols");
     });
 
     // 1. `stillfail/http/1` device tunnel MUST succeed on a pure rig-only station.
@@ -877,15 +884,19 @@ while True:
     assert.match(sttyOut, /\b9600\b/, `R3 P1-2: stty must apply signed baud 9600, got: ${sttyOut}`);
     await serialStream.finish();
 
-    // R5 P2-2: `airplay` without control server returns 502 (matching Node `peer-http.ts:523`).
-    const apStream = await httpConn.openBi();
-    await apStream.write(Buffer.from(JSON.stringify({ workspace: "ws-rig-only", device: airplayDevId, session: "s-adb", tcp: true }) + "\n"));
-    await apStream.finish();
-    const apHead = await readHead(apStream);
-    await readAll(apStream, apHead.carry);
-    assert.equal(apHead.head.status, 502, "R5 P2-2: airplay unavailable must return 502");
-
     // 1c. P1-4: Short-TTL fixed grant opens cleanly, then is AUTOMATICALLY cut on expiry while `devStream` (long grant) stays alive!
+    // Issue via atomic grants.json hot-reload right before opening so process startup and prior checks cannot consume its 3s TTL.
+    const shortNow = Math.floor(Date.now() / 1000);
+    const gShort = owner.signRig("grant", {
+      v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, station: peerId, session: "s-short", chat: "CHAT/s-short",
+      request: "req-short-1", title: "Short TTL Chat", by: "lin@example.com",
+      timeout: { kind: "fixed", seconds: 60 }, at: shortNow - 57, exp: shortNow + 3, device: devId,
+    });
+    await writeRigGrants({ "req-short-1": { signed: gShort, usedAt: shortNow * 1000 } });
+    await until(async () => {
+      const doc = await (await fetch(`http://127.0.0.1:${mcpPort}/rigs?workspace=ws-rig-only`)).json();
+      assert.ok(doc.rigs[0]?.grants?.some((g) => g.session === "s-short"), "short-TTL grant hot-reloaded");
+    }, 5000);
     const shortStream = await httpConn.openBi();
     await shortStream.write(Buffer.from(JSON.stringify({ workspace: "ws-rig-only", device: devId, session: "s-short", tcp: true }) + "\n"));
     const shortHead = await readHead(shortStream);
@@ -1026,6 +1037,18 @@ while True:
       }, 10000);
 
       // R8: Grant expiry stops in-flight task WITHOUT deleting work dir (UNGATED file.get still reads output).
+      // Issue via atomic grants.json hot-reload right before task.prepare so prior RPCs cannot consume its TTL.
+      const taskNow = Math.floor(Date.now() / 1000);
+      const gShortTask = owner.signRig("grant", {
+        v: 1, sub: "user-lin", ws: "ws-rig-only", rig: rigId, station: peerId, session: "s-short-task", chat: "CHAT/s-short-task",
+        request: "req-short-task-1", title: "Short Task Chat", by: "lin@example.com",
+        timeout: { kind: "fixed", seconds: 60 }, at: taskNow - 57, exp: taskNow + 3,
+      });
+      await writeRigGrants({ "req-short-task-1": { signed: gShortTask, usedAt: taskNow * 1000 } });
+      await until(async () => {
+        const doc = await (await fetch(`http://127.0.0.1:${mcpPort}/rigs?workspace=ws-rig-only`)).json();
+        assert.ok(doc.rigs[0]?.grants?.some((g) => g.session === "s-short-task"), "short-TTL task grant hot-reloaded");
+      }, 5000);
       const prepExp = await peerRpc({ method: "task.prepare", session: "s-short-task", key: "k-exp-1", spec: { name: "exp", command: "printf KEPT-OUTPUT > kept.txt; sleep 30", small: true } });
       assert.equal(prepExp.error, undefined, `task.prepare exp failed: ${JSON.stringify(prepExp)}`);
       const startExp = await peerRpc({ method: "task.start", session: "s-short-task", key: "k-exp-1" });
@@ -1040,6 +1063,72 @@ while True:
       assert.equal(keptFile.body.toString("utf8"), "KEPT-OUTPUT");
     } finally {
       try { rpcConn.close(0, "done"); } catch {}
+    }
+
+    // 4. Task-only rig AirPlay & Android TV streams over `stillfail/http/1` (runs AFTER short-TTL grant checks so no timing race):
+    const apTvConn = await peerEp.connect({ id: rigId, ips: [rigAddr] }, Buffer.from("stillfail/http/1"), []);
+    try {
+      const rigDeviceHttp = async (deviceId, method, path, body, session = "s-adb") => {
+        const stream = await apTvConn.openBi();
+        await stream.write(Buffer.from(JSON.stringify({ workspace: "ws-rig-only", device: deviceId, session, tcp: true }) + "\n"));
+        const opened = await readHead(stream);
+        assert.equal(opened.head.status, 200, `rig device ${deviceId} stream must open with 200, got ${JSON.stringify(opened.head)}`);
+        const lines = [`${method} ${path} HTTP/1.1`, "Host: 127.0.0.1:7340", "Connection: close"];
+        const payload = body !== undefined ? Buffer.from(body) : null;
+        if (payload !== null) lines.push(`Content-Length: ${payload.length}`);
+        await stream.write(Buffer.from(lines.join("\r\n") + "\r\n\r\n"));
+        if (payload !== null) await stream.write(payload);
+        await stream.finish();
+        const raw = await readAll(stream, opened.carry);
+        const split = raw.indexOf("\r\n\r\n");
+        assert.ok(split > 0, `expected HTTP/1.1 response from rig device ${deviceId}, got: ${raw}`);
+        const statusLine = raw.slice(0, raw.indexOf("\r\n"));
+        const httpStatus = Number(statusLine.slice(9, 12));
+        return { status: httpStatus, body: JSON.parse(raw.slice(split + 4)) };
+      };
+
+      // Task-only rig AirPlay: opens 200 and serves real HTTP control routes over `handle_peer_rig_duplex_open`.
+      const apNotFound = await rigDeviceHttp(airplayDevId, "GET", "/action");
+      assert.equal(apNotFound.status, 404, `rig airplay GET /action must return 404: ${JSON.stringify(apNotFound)}`);
+      assert.equal(apNotFound.body.error?.code, "not_found");
+      const apStreamAudio = await rigDeviceHttp(airplayDevId, "POST", "/action", JSON.stringify({ action: "stream_audio" }));
+      assert.equal(apStreamAudio.status, 400, `rig airplay POST /action stream_audio must return 400: ${JSON.stringify(apStreamAudio)}`);
+      assert.equal(apStreamAudio.body.error?.code, "invalid_params");
+      const apBogus = await rigDeviceHttp(airplayDevId, "POST", "/action", JSON.stringify({ action: "bogus_action" }));
+      assert.equal(apBogus.status, 400, `rig airplay unknown action must return 400: ${JSON.stringify(apBogus)}`);
+      assert.equal(apBogus.body.error?.code, "unknown_action");
+
+      // Task-only rig Android TV (`atv_remote`-only): opens 200, serves HTTP control, and rejects ADB-only `apps`.
+      const tvNotFound = await rigDeviceHttp(androidTvDevId, "GET", "/action");
+      assert.equal(tvNotFound.status, 404, `rig android_tv GET /action must return 404: ${JSON.stringify(tvNotFound)}`);
+      assert.equal(tvNotFound.body.error?.code, "not_found");
+      const tvApps = await rigDeviceHttp(androidTvDevId, "POST", "/action", JSON.stringify({ action: "apps" }));
+      assert.equal(tvApps.status, 422, `rig atv_remote-only android_tv apps must return 422 not_supported: ${JSON.stringify(tvApps)}`);
+      assert.equal(tvApps.body.error?.code, "not_supported");
+      const tvShot = await rigDeviceHttp(androidTvDevId, "POST", "/action", JSON.stringify({ action: "screenshot" }));
+      assert.equal(tvShot.status, 400, `rig android_tv POST /action screenshot must return 400: ${JSON.stringify(tvShot)}`);
+      assert.equal(tvShot.body.error?.code, "invalid_params");
+
+      // Task-only rig Android TV (`atv_remote` + `adb`): 4-byte demux routes HTTP control AND raw ADB frames separately.
+      const tvAdbHttp = await rigDeviceHttp(androidTvAdbDevId, "GET", "/action");
+      assert.equal(tvAdbHttp.status, 404, `rig android_tv+adb HTTP demux must return 404: ${JSON.stringify(tvAdbHttp)}`);
+      assert.equal(tvAdbHttp.body.error?.code, "not_found");
+      const tvAdbRaw = await apTvConn.openBi();
+      await tvAdbRaw.write(Buffer.from(JSON.stringify({ workspace: "ws-rig-only", device: androidTvAdbDevId, session: "s-adb", tcp: true }) + "\n00"));
+      const tvAdbRawHead = await readHead(tvAdbRaw);
+      assert.equal(tvAdbRawHead.head.status, 200, "rig android_tv+adb raw ADB stream must open with 200");
+      await tvAdbRaw.write(Buffer.from("0chost:version"));
+      await tvAdbRaw.finish();
+      let tvAdbRawOut = "";
+      let tvAdbAborted = false;
+      try {
+        tvAdbRawOut = await readAll(tvAdbRaw, tvAdbRawHead.carry);
+      } catch {
+        tvAdbAborted = true;
+      }
+      assert.ok(tvAdbAborted || !tvAdbRawOut.startsWith("HTTP/1.1"), `4-byte ADB frame must demux away from HTTP control, got: ${tvAdbRawOut}`);
+    } finally {
+      try { apTvConn.close(0, "done"); } catch {}
     }
 
     // P1-2: Restart pure rig cleanly on same data dir -> `task.get` recovers exited `k-ok-1`.

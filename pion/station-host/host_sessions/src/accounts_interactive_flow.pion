@@ -1,0 +1,343 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+
+// Interactive HTTP / OAuth / device-code login state machine on `ProfileLogins`
+// (non-blocking `WaitPool` steps + `CancelToken`/`LoginCommitGate`/`run_id` cancellation).
+// All disk I/O, credential persistence, home rename, and `config.json` updates run off-actor on `WaitPool`.
+
+fn interactive_tr(words : Option[host_upkeep::Words], key : String, args : Array[(String, String)]) -> String {
+  if key == "" {
+    for kv in args { if kv.0 == "error" { return kv.1 } }
+    return ""
+  }
+  match words {
+    Some(w) => w.tr(key, args)
+    None => station_ops::tr(station_ops::lang_of(None), key, args)
+  }
+}
+
+fn unique_profile_id_local(data : String, base_in : String) -> String {
+  let base = if base_in == "" { "account" } else { base_in }
+  let taken : Map[String, Bool] = Map::new()
+  let cfg = base_codec::json_obj(read_config_fields_local(data))
+  match base_codec::json_get(cfg, "profiles") {
+    Some(Arr(ps)) => { for p in ps { let id = field(p, "id"); if id != "" { taken.set(id, true) } } }
+    _ => ()
+  }
+  if !taken.contains(base) && station_sys::lstat_raw(data + "/homes/" + base).is_none() { return base }
+  let mut n = 2
+  while n < 1000 {
+    let cand = base + "-" + n.to_string()
+    if !taken.contains(cand) && station_sys::lstat_raw(data + "/homes/" + cand).is_none() { return cand }
+    n += 1
+  }
+  base + "-" + station_sys::random_hex(4).unwrap_or("x")
+}
+
+fn ProfileLogins::submit_interactive(self : ProfileLogins, work : ProfileWork) -> Bool {
+  match (self.pool, self.box, self.stop) {
+    (Some(pool), Some(box), Some(stop)) => {
+      pool.submit(Profile(ProfileJob::{ work, data: self.data, stop, box, share: self.share, ask: 0L }))
+    }
+    _ => false
+  }
+}
+
+// Schedules temp login home deletion off-actor on `WaitPool` (never blocks sessions actor with sync `rm_rf`).
+fn ProfileLogins::cleanup_home_async(self : ProfileLogins, home : String) -> Unit {
+  if home == "" { return }
+  if self.submit_interactive(RemoveLoginHome(home)) { return }
+  match self.pool {
+    Some(_) => ()
+    None => { let _ = (station_jobs::sys_fs().remove_dir_all)(home) }
+  }
+}
+
+fn ProfileLogins::fail_interactive(self : ProfileLogins, id : String, p : ProfileLogin, err : String) -> Unit {
+  let mut can_cleanup = true
+  match self.interactive.get(id) {
+    Some(st) => {
+      host_runtime::cancel(st.cancel)
+      can_cleanup = st.gate.try_cancel()
+      st.in_flight = false
+      st.next_poll_at = 0L
+    }
+    None => ()
+  }
+  p.state = "failed"
+  p.error = Some(err)
+  self.close_page(p, if p.fresh { "" } else { p.home })
+  if p.fresh && p.created.is_none() && can_cleanup {
+    self.cleanup_home_async(p.home)
+  }
+}
+
+fn ProfileLogins::launch_interactive_login_with(
+  self : ProfileLogins,
+  id : String,
+  runtime : String,
+  provider : String,
+  home : String,
+  fresh : Bool,
+  curls : CursorUrls,
+  workspace : String = "",
+  words : Option[host_upkeep::Words] = None,
+  colab_urls : Option[ColabUrls] = None,
+) -> host_http::Reply {
+  let kind = match interactive_kind_of(provider, runtime) {
+    Some(k) => k
+    None => return reply(400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("unknown runtime " + runtime))])))
+  }
+  let now = host_shim::wall_ms()
+  match self.pending.get(id) {
+    Some(existing) => {
+      if workspace != "" && !profile_login_same_workspace(existing, workspace) {
+        return reply(403, "{\"error\":\"cannot replace a login started by another workspace\"}")
+      }
+      let drop_r = self.drop_login(id)
+      if drop_r.status == 409 {
+        return drop_r
+      }
+    }
+    None => ()
+  }
+  let (init_state, init_url, cursor_uuid, cursor_verifier, poll_ms, next_poll, in_flight) = match kind {
+    Cursor => match cursor_handshake(curls) {
+      Ok(hs) => ("needs_approval", Some(hs.url), hs.uuid, hs.verifier, 1000L, now + 1000L, false)
+      Err(e) => return said(500, "cannot start Cursor sign-in: " + e)
+    }
+    Colab => match generate_colab_pkce() {
+      Ok(pkce) => {
+        let auth_url = colab_authorize_url(colab_urls.unwrap_or(default_colab_urls()), pkce.state, pkce.code_challenge, None)
+        ("needs_code", Some(auth_url), pkce.state, pkce.code_verifier, 0L, 0L, false)
+      }
+      Err(e) => return said(500, "cannot start Colab sign-in: " + e)
+    }
+    Console | Kimi | Copilot => ("starting", None, "", "", 5000L, 0L, true)
+  }
+  self.next_run_id += 1L
+  let run_id = self.next_run_id
+  let cancel = host_runtime::CancelToken::new()
+  let gate = LoginCommitGate::new()
+  let p = ProfileLogin::{
+    id,
+    runtime,
+    service: if kind is Colab { COLAB_SERVICE_ID } else { "" },
+    home,
+    fresh,
+    workspace,
+    state: init_state,
+    url: init_url,
+    user_code: None,
+    error: None,
+    started_at: now,
+    expires_at: now + PROFILE_LOGIN_TIMEOUT_MS,
+    created: None,
+    create_error: None,
+    child: None,
+    event_id: 0L,
+    out_eof: true,
+    err_eof: true,
+    exited: true,
+    exit_code: None,
+    raw_output: "",
+    output: "",
+    opened: "",
+    page: host_connects::LoginPageLife::new(),
+    browser: match self.connects { Some(connects) => connects.user_screens.available; None => false },
+    screen: None,
+    kiro: None,
+    agy: None,
+    words: words.unwrap_or(host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }),
+  }
+  let st = InteractiveLoginState::{
+    kind,
+    provider,
+    run_id,
+    cancel,
+    gate,
+    device_code: "",
+    device_id: "",
+    cursor_uuid,
+    cursor_verifier,
+    poll_interval_ms: poll_ms,
+    next_poll_at: next_poll,
+    in_flight,
+    words,
+  }
+  self.pending.set(id, p)
+  self.interactive.set(id, st)
+  match kind {
+    Cursor | Colab => ()
+    Console | Kimi | Copilot => {
+      if !self.submit_interactive(LoginDeviceStart(id, run_id, provider, home, cancel)) {
+        let _ = self.pending.remove(id)
+        let _ = self.interactive.remove(id)
+        host_runtime::cancel(cancel)
+        let _ = gate.try_cancel()
+        return said(503, "the station is busy; try again shortly")
+      }
+    }
+  }
+  reply(200, base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("job", self.job_json_of(id)),
+  ])))
+}
+
+fn ProfileLogins::on_interactive_started(
+  self : ProfileLogins,
+  id : String,
+  run_id : Int64,
+  result : Result[(String, String, String, Int64, Int64, String), String],
+) -> Bool {
+  let p = match self.pending.get(id) { Some(x) => x; None => return false }
+  let st = match self.interactive.get(id) { Some(x) => x; None => return false }
+  if st.run_id != run_id || p.state != "starting" { return false }
+  st.in_flight = false
+  match result {
+    Err(e) => {
+      let (failed_key, _, _) = interactive_error_keys(st.kind)
+      self.fail_interactive(id, p, interactive_tr(st.words, failed_key, [("error", e)]))
+      true
+    }
+    Ok((device_code, user_code, url, expires_in_ms, interval_ms, device_id)) => {
+      let now = host_shim::wall_ms()
+      let cap = if expires_in_ms < PROFILE_LOGIN_TIMEOUT_MS { expires_in_ms } else { PROFILE_LOGIN_TIMEOUT_MS }
+      p.state = "needs_approval"
+      p.url = Some(url)
+      p.user_code = Some(user_code)
+      p.expires_at = p.started_at + cap
+      st.device_code = device_code
+      st.device_id = device_id
+      st.poll_interval_ms = if interval_ms >= 0L { interval_ms } else { 5000L }
+      st.next_poll_at = now + st.poll_interval_ms
+      true
+    }
+  }
+}
+
+fn ProfileLogins::on_interactive_polled(
+  self : ProfileLogins,
+  id : String,
+  run_id : Int64,
+  outcome : InteractivePollOutcome,
+) -> Bool {
+  let p = match self.pending.get(id) { Some(x) => x; None => return false }
+  let st = match self.interactive.get(id) { Some(x) => x; None => return false }
+  if st.run_id != run_id || p.state != "needs_approval" { return false }
+  let now = host_shim::wall_ms()
+  let (failed_key, expired_key, denied_key) = interactive_error_keys(st.kind)
+  match outcome {
+    Pending(slow_down) => {
+      match st.kind {
+        Cursor => {
+          let next_iv = (st.poll_interval_ms * 12L) / 10L
+          st.poll_interval_ms = if next_iv > 5000L { 5000L } else if next_iv < 1000L { 1000L } else { next_iv }
+        }
+        Console | Kimi | Copilot => {
+          if slow_down { st.poll_interval_ms = st.poll_interval_ms + 5000L }
+        }
+        Colab => ()
+      }
+      st.in_flight = false
+      st.next_poll_at = now + st.poll_interval_ms
+      false
+    }
+    Transient => {
+      st.in_flight = false
+      st.next_poll_at = now + st.poll_interval_ms
+      false
+    }
+    Denied => {
+      self.fail_interactive(id, p, interactive_tr(st.words, denied_key, []))
+      true
+    }
+    Expired => {
+      self.fail_interactive(id, p, interactive_tr(st.words, expired_key, []))
+      true
+    }
+    Failed(e) => {
+      self.fail_interactive(id, p, interactive_tr(st.words, failed_key, [("error", e)]))
+      true
+    }
+    Approved(access, refresh, expires_in_ms, org) => {
+      p.state = "verifying"
+      st.next_poll_at = 0L
+      st.in_flight = true
+      if !self.submit_interactive(LoginFinish(id, run_id, st.provider, p.runtime, p.home, p.fresh, st.device_id, access, refresh, expires_in_ms, org, st.cancel, st.gate)) {
+        self.fail_interactive(id, p, "the station is busy; try again shortly")
+      }
+      true
+    }
+  }
+}
+
+// Pure in-memory completion handler on the sessions actor (zero disk I/O or config locks).
+// Accepts `Ok(settled)` when `p.state == "verifying"` OR when worker already won `LoginCommitGate`
+// (`st.gate.is_committed()`) and committed to disk/config before a timer tick fired; rejects stale/cancelled
+// completions where actor cancelled before commit.
+// Returns `(changed, settled_opt)` where `settled_opt` is `Some((profile_id, notify_share))`.
+fn ProfileLogins::on_interactive_finished(
+  self : ProfileLogins,
+  id : String,
+  run_id : Int64,
+  result : Result[LoginSettled, (String, String)],
+) -> (Bool, Option[(String, Bool)]) {
+  let p = match self.pending.get(id) { Some(x) => x; None => return (false, None) }
+  let st = match self.interactive.get(id) { Some(x) => x; None => return (false, None) }
+  if st.run_id != run_id { return (false, None) }
+  match result {
+    Err((key, detail)) => {
+      if p.state != "verifying" && !st.gate.is_committed() { return (false, None) }
+      st.in_flight = false
+      st.next_poll_at = 0L
+      self.fail_interactive(id, p, interactive_tr(st.words, key, [("error", detail)]))
+      let _ = self.interactive.remove(id)
+      (true, None)
+    }
+    Ok(settled) => {
+      if p.state != "verifying" && !st.gate.is_committed() { return (false, None) }
+      st.in_flight = false
+      st.next_poll_at = 0L
+      p.state = "done"
+      p.error = None
+      let notify_share = match st.kind { Copilot | Cursor => true; Console | Kimi | Colab => false }
+      let _ = self.interactive.remove(id)
+      match settled {
+        Created(pid) => {
+          p.created = Some(pid)
+          self.close_page(p, self.data + "/homes/" + pid)
+          (true, Some((pid, notify_share)))
+        }
+        Updated(pid) => {
+          self.close_page(p, p.home)
+          (true, Some((pid, notify_share)))
+        }
+      }
+    }
+  }
+}
+
+// Dispatches due interactive poll requests on `WaitPool` without blocking the sessions actor.
+// timer: external OAuth / device-code providers (Console, Kimi, Copilot, Cursor) have no push channel.
+fn ProfileLogins::tick_interactive_polls(self : ProfileLogins, now : Int64) -> Unit {
+  for id in self.interactive.keys() {
+    let st = self.interactive[id]
+    if st.in_flight || st.next_poll_at <= 0L || now < st.next_poll_at { continue }
+    let p = match self.pending.get(id) { Some(x) => x; None => continue }
+    if p.state != "needs_approval" || now >= p.expires_at { continue }
+    st.in_flight = true
+    if !self.submit_interactive(LoginPoll(id, st.run_id, st.provider, p.runtime, st.device_code, st.device_id, st.cursor_uuid, st.cursor_verifier, st.cancel)) {
+      st.in_flight = false
+      st.next_poll_at = now + st.poll_interval_ms
+    }
+  }
+}

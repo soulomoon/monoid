@@ -212,6 +212,23 @@ int hc_path_set_mtime_ms(const char *path, int64_t ms) {
   CloseHandle(h);
   return rc;
 }
+
+int hc_path_truncate(const char *path, int64_t size) {
+  if (!path || size < 0) return -EINVAL;
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+  if (wlen <= 0) return -EINVAL;
+  wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+  if (!wpath) return -ENOMEM;
+  MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+  HANDLE h = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  free(wpath);
+  if (h == INVALID_HANDLE_VALUE) return -EIO;
+  LARGE_INTEGER li;
+  li.QuadPart = (LONGLONG)size;
+  int rc = (SetFilePointerEx(h, li, NULL, FILE_BEGIN) && SetEndOfFile(h)) ? 0 : -EIO;
+  CloseHandle(h);
+  return rc;
+}
 #else
 #define _GNU_SOURCE
 #include <errno.h>
@@ -353,5 +370,10 @@ int hc_path_set_mtime_ms(const char *path, int64_t ms) {
   ts[0].tv_nsec = (long)(rem * 1000000LL);
   ts[1] = ts[0];
   return utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -errno;
+}
+
+int hc_path_truncate(const char *path, int64_t size) {
+  if (!path || size < 0) return -EINVAL;
+  return truncate(path, (off_t)size) == 0 ? 0 : -errno;
 }
 #endif

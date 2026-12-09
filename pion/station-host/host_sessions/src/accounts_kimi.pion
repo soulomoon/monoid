@@ -1,0 +1,451 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "station_sys"
+
+// Kimi Code device authorization grant (RFC 8628) and token renewal
+// (1:1 port of `station/src/accounts/kimi.ts` and `station/src/accounts/index.ts` `renewKimis`/`renewKimi`).
+// Tokens stay in the profile home (`kimi-code.json` + `kimi-code.token`), never in `config.json`.
+
+let KIMI_AUTH_DEFAULT : String = "https://auth.kimi.com"
+let KIMI_FILE : String = "kimi-code.json"
+let KIMI_TOKEN_FILE : String = "kimi-code.token"
+let KIMI_CLIENT_ID : String = "17e5f671-d194-4dfb-9706-5516cb48c098"
+let KIMI_PLATFORM : String = "still.fail"
+let KIMI_RENEW_MIN_MS : Int64 = 300000L
+let KIMI_RENEW_EVERY_MS : Int64 = 60000L
+let KIMI_BACKOFF_MAX_MS : Int64 = 900000L
+
+// Per-profile-home mutex registries:
+// - `KIMI_RENEW_FLIGHT`: serializes periodic renewal (`ScanRenewKimis`) and pre-check renewal
+//   (`maybe_renew_kimi_before_check`) so two callers never spend the same single-use refresh token concurrently.
+// - `KIMI_RENEW_LOCKS`: short-lived file/CAS mutex shared by all `write_kimi` calls (re-login and renewal)
+//   and renewal's re-read CAS + writeback, never held across network I/O. Lock order: FLIGHT -> LOCKS.
+let KIMI_RENEW_FLIGHT : Mutex[Map[String, Mutex[Int]]] = Mutex::new(Map::new())
+let KIMI_RENEW_LOCKS : Mutex[Map[String, Mutex[Int]]] = Mutex::new(Map::new())
+
+struct KimiLogin {
+  access : String
+  refresh : String
+  expires_at : Int64
+  life_ms : Int64
+  device_id : String
+}
+
+struct KimiToken {
+  access : String
+  refresh : String
+  expires_in_ms : Int64
+}
+
+enum KimiRenewErr {
+  Refused(Int, String)
+  Transient(String)
+}
+
+fn kimi_auth_origin(w : World) -> String {
+  let base = env_get(w, "STILLFAIL_KIMI_AUTH_API").unwrap_or(KIMI_AUTH_DEFAULT)
+  if base.ends_with("/") { base.slice(0, base.length() - 1) } else { base }
+}
+
+fn new_kimi_device_id() -> Result[String, String] {
+  match station_sys::random_hex(16) {
+    Ok(h) if h.length() == 32 => Ok(h)
+    _ => Err("system CSPRNG unavailable")
+  }
+}
+
+fn kimi_ascii_header(v : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<v.length() {
+    let c = v.code_unit_at(i)
+    if c >= 32 && c <= 126 {
+      sb.write_string(v.slice(i, i + 1))
+    }
+  }
+  let clean = sb.to_string().trim()
+  if clean == "" { "unknown" } else { clean }
+}
+
+// Maps `station_sys::os_name()` (`"darwin"` / `"linux"` / `"win32"`) to Node `os.type()` labels.
+fn kimi_os_type(os : String) -> String {
+  if os == "darwin" {
+    "Darwin"
+  } else if os == "linux" {
+    "Linux"
+  } else if os == "win32" {
+    "Windows_NT"
+  } else {
+    os
+  }
+}
+
+fn kimi_headers_with(device_id : String, host : String, os : String, arch : String) -> Array[(String, String)] {
+  [
+    ("X-Msh-Platform", KIMI_PLATFORM),
+    ("X-Msh-Version", "1"),
+    ("X-Msh-Device-Name", kimi_ascii_header(host)),
+    ("X-Msh-Device-Model", kimi_ascii_header(kimi_os_type(os) + " " + arch)),
+    ("X-Msh-Os-Version", kimi_ascii_header(os)),
+    ("X-Msh-Device-Id", device_id),
+  ]
+}
+
+fn kimi_headers(device_id : String) -> Array[(String, String)] {
+  kimi_headers_with(device_id, station_sys::hostname(), station_sys::os_name(), station_sys::arch_name())
+}
+
+// Formats Kimi renewal errors for logs using only HTTP status and whitelisted RFC 6749/8628 error codes,
+// never logging raw provider free-text bodies.
+fn kimi_safe_error_code(status : Int, raw_err : String) -> String {
+  let code = raw_err.trim()
+  let allowed = code == "invalid_grant" ||
+  code == "invalid_client" ||
+  code == "invalid_request" ||
+  code == "unauthorized_client" ||
+  code == "access_denied" ||
+  code == "expired_token" ||
+  code == "temporarily_unavailable" ||
+  code == "server_error" ||
+  code == "slow_down" ||
+  code == "authorization_pending" ||
+  code == "unsupported_grant_type"
+  if status > 0 {
+    if allowed { "HTTP " + status.to_string() + " (" + code + ")" } else { "HTTP " + status.to_string() }
+  } else if allowed {
+    code
+  } else {
+    "network_error"
+  }
+}
+
+fn kimi_in(text : String) -> Option[KimiLogin] {
+  let j = match base_codec::json_parse(text) { Ok(v) => v; Err(_) => return None }
+  let access = match prop(j, "access") { Str(s) => s; _ => return None }
+  let refresh = match prop(j, "refresh") { Str(s) => s; _ => return None }
+  let expires_at = match prop(j, "expiresAt") { Num(n, _) => n.to_int64(); _ => return None }
+  let device_id = match prop(j, "deviceId") { Str(s) => s; _ => return None }
+  let life_ms = match prop(j, "lifeMs") { Num(n, _) => n.to_int64(); _ => 0L }
+  Some(KimiLogin::{ access, refresh, expires_at, life_ms, device_id })
+}
+
+fn read_kimi(home : String) -> Option[KimiLogin] {
+  match station_sys::read_file_strict(home + "/" + KIMI_FILE) {
+    Ok(raw) => kimi_in(raw.to_string())
+    Err(_) => None
+  }
+}
+
+// Writes `kimi-code.json` first, then `kimi-code.token` (access token alone for Claude Code), both 0600.
+// Caller must hold `kimi_home_lock_of(home)` (use `write_kimi` for external callers).
+fn write_kimi_unlocked(home : String, login : KimiLogin) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(home)
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("access", base_codec::json_str(login.access)),
+    ("refresh", base_codec::json_str(login.refresh)),
+    ("expiresAt", base_codec::json_int64(login.expires_at)),
+    ("lifeMs", base_codec::json_int64(login.life_ms)),
+    ("deviceId", base_codec::json_str(login.device_id)),
+  ])) + "\n"
+  let json_path = home + "/" + KIMI_FILE
+  if !station_sys::write_file_atomic(json_path, body.to_bytes(), mode=384) {
+    return Err("failed to write " + KIMI_FILE)
+  }
+  let _ = station_sys::chmod(json_path, 384)
+  let tok_path = home + "/" + KIMI_TOKEN_FILE
+  if !station_sys::write_file_atomic(tok_path, login.access.to_bytes(), mode=384) {
+    return Err("failed to write " + KIMI_TOKEN_FILE)
+  }
+  let _ = station_sys::chmod(tok_path, 384)
+  Ok(())
+}
+
+// Serialized `write_kimi` sharing `KIMI_RENEW_LOCKS` with renewal's CAS check + writeback,
+// so a concurrent re-login can never fall between renewal's CAS read and writeback.
+fn write_kimi(home : String, login : KimiLogin) -> Result[Unit, String] {
+  let lk = kimi_home_lock_of(home)
+  let _ = lk.lock()
+  let out = write_kimi_unlocked(home, login)
+  lk.unlock()
+  out
+}
+
+// Due when less than half its life remains (at least 5 minutes, matching `kimi.ts` `kimiDue`).
+fn kimi_login_due(login : KimiLogin, now_ms : Int64) -> Bool {
+  let half = login.life_ms / 2L
+  let margin = if half > KIMI_RENEW_MIN_MS { half } else { KIMI_RENEW_MIN_MS }
+  login.expires_at - now_ms < margin
+}
+
+fn kimi_signed_in_profile(p : base_codec::Json) -> Bool {
+  let acc = prop(p, "access")
+  field(acc, "kind") == "api-provider" && field(acc, "provider") == "kimi-code" && (prop(acc, "login") is Bool(true))
+}
+
+fn kimi_token_of(body : base_codec::Json) -> Option[KimiToken] {
+  let access = match prop(body, "access_token") { Str(s) => s; _ => return None }
+  let refresh = match prop(body, "refresh_token") { Str(s) => s; _ => return None }
+  let expires_sec = match prop(body, "expires_in") {
+    Num(n, _) if n > 0.0 => n.to_int64()
+    _ => 900L
+  }
+  Some(KimiToken::{ access, refresh, expires_in_ms: expires_sec * 1000L })
+}
+
+fn kimi_error_of(status : Int, body : base_codec::Json) -> String {
+  match prop(body, "error") {
+    Str(e) if e != "" => e
+    _ => match prop(body, "message") {
+      Str(m) if m != "" => m
+      _ => "HTTP " + status.to_string()
+    }
+  }
+}
+
+fn kimi_post_form(
+  base : String,
+  path : String,
+  form : Array[(String, String)],
+  device_id : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[(Int, base_codec::Json), String] {
+  let full_form : Array[(String, String)] = [("client_id", KIMI_CLIENT_ID)]
+  for kv in form { full_form.push(kv) }
+  let headers : Array[(String, String)] = [
+    ("content-type", "application/x-www-form-urlencoded"),
+    ("accept", "application/json"),
+  ]
+  for kv in kimi_headers(device_id) { headers.push(kv) }
+  let (status, text) = http_fn("POST", base + path, headers, console_encode_form(full_form))?
+  let body = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  Ok((status, body))
+}
+
+fn kimi_seconds_or(v : base_codec::Json, fallback : Int64) -> Int64 {
+  match v {
+    Num(n, _) if n >= 0.0 => n.to_int64()
+    _ => fallback
+  }
+}
+
+fn start_kimi_device(
+  base : String,
+  device_id : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DeviceGrant, String] {
+  let (status, body) = kimi_post_form(base, "/api/oauth/device_authorization", [], device_id, http_fn)?
+  let device_code = match prop(body, "device_code") { Str(s) if s != "" => s; _ => "" }
+  let user_code = match prop(body, "user_code") { Str(s) if s != "" => s; _ => "" }
+  if status != 200 || device_code == "" || user_code == "" {
+    return Err(kimi_error_of(status, body))
+  }
+  let url = match prop(body, "verification_uri_complete") {
+    Str(s) if s != "" => s
+    _ => field(body, "verification_uri")
+  }
+  Ok(DeviceGrant::{
+    device_code,
+    user_code,
+    url,
+    expires_in_ms: kimi_seconds_or(prop(body, "expires_in"), 600L) * 1000L,
+    interval_ms: kimi_seconds_or(prop(body, "interval"), 5L) * 1000L,
+  })
+}
+
+fn kimi_device_token(
+  base : String,
+  device_code : String,
+  device_id : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DevicePollAnswer, String] {
+  let (status, body) = kimi_post_form(base, "/api/oauth/token", [
+    ("device_code", device_code),
+    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+  ], device_id, http_fn)?
+  if status == 200 {
+    match kimi_token_of(body) {
+      Some(tok) => return Ok(DevicePollAnswer::Token(tok.access, tok.refresh, tok.expires_in_ms, None))
+      None => ()
+    }
+  }
+  let e = kimi_error_of(status, body)
+  if e == "authorization_pending" || e == "slow_down" {
+    return Ok(DevicePollAnswer::Pending(e == "slow_down"))
+  }
+  Ok(DevicePollAnswer::Error(e))
+}
+
+fn renew_kimi_token(
+  base : String,
+  refresh : String,
+  device_id : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[KimiToken, KimiRenewErr] {
+  let (status, body) = match kimi_post_form(base, "/api/oauth/token", [
+    ("grant_type", "refresh_token"),
+    ("refresh_token", refresh),
+  ], device_id, http_fn) {
+    Ok(r) => r
+    Err(_) => return Err(KimiRenewErr::Transient(kimi_safe_error_code(0, "")))
+  }
+  if status == 200 {
+    match kimi_token_of(body) {
+      Some(tok) => return Ok(tok)
+      None => ()
+    }
+  }
+  let raw_err = kimi_error_of(status, body)
+  let safe = kimi_safe_error_code(status, raw_err)
+  if status == 400 || status == 401 || status == 403 {
+    return Err(KimiRenewErr::Refused(status, safe))
+  }
+  Err(KimiRenewErr::Transient(safe))
+}
+
+fn kimi_registry_lock_of(reg : Mutex[Map[String, Mutex[Int]]], home : String) -> Mutex[Int] {
+  let m = reg.lock()
+  let lk = match m.get(home) {
+    Some(existing) => existing
+    None => {
+      let fresh = Mutex::new(0)
+      m.set(home, fresh)
+      fresh
+    }
+  }
+  reg.unlock()
+  lk
+}
+
+fn kimi_home_lock_of(home : String) -> Mutex[Int] {
+  kimi_registry_lock_of(KIMI_RENEW_LOCKS, home)
+}
+
+fn kimi_flight_lock_of(home : String) -> Mutex[Int] {
+  kimi_registry_lock_of(KIMI_RENEW_FLIGHT, home)
+}
+
+// Renews a Kimi login in `home` when due, serialized per-home across periodic renewal and pre-check renewal
+// via `KIMI_RENEW_FLIGHT`. Re-reads `kimi-code.json` and writes back inside the same `KIMI_RENEW_LOCKS`
+// critical section shared with `write_kimi` (re-login), so a concurrent re-login can never interleave
+// between CAS comparison and writeback, nor block on renewal network I/O.
+fn renew_kimi_profile_core(
+  home : String,
+  base : String,
+  now_ms : Int64,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[Bool, KimiRenewErr] {
+  let flight = kimi_flight_lock_of(home)
+  let _ = flight.lock()
+  let out = renew_kimi_profile_in_flight(home, base, now_ms, http_fn)
+  flight.unlock()
+  out
+}
+
+fn renew_kimi_profile_in_flight(
+  home : String,
+  base : String,
+  now_ms : Int64,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[Bool, KimiRenewErr] {
+  let file_lk = kimi_home_lock_of(home)
+  let _ = file_lk.lock()
+  let prev_opt = read_kimi(home)
+  file_lk.unlock()
+  let prev = match prev_opt {
+    Some(l) => l
+    None => return Ok(false)
+  }
+  if prev.refresh == "" || !kimi_login_due(prev, now_ms) {
+    return Ok(false)
+  }
+  let res = renew_kimi_token(base, prev.refresh, prev.device_id, http_fn)
+  // Atomic CAS re-read + writeback under `KIMI_RENEW_LOCKS` (shared with `write_kimi` re-login).
+  let _ = file_lk.lock()
+  let out = match read_kimi(home) {
+    None => Ok(false)
+    Some(latest) => {
+      if latest.refresh != prev.refresh || latest.device_id != prev.device_id {
+        Ok(false)
+      } else {
+        match res {
+          Ok(tok) => {
+            let next = KimiLogin::{
+              access: tok.access,
+              refresh: tok.refresh,
+              expires_at: now_ms + tok.expires_in_ms,
+              life_ms: tok.expires_in_ms,
+              device_id: latest.device_id,
+            }
+            match write_kimi_unlocked(home, next) {
+              Ok(_) => Ok(true)
+              Err(_) => Err(KimiRenewErr::Transient("write_failed"))
+            }
+          }
+          Err(KimiRenewErr::Refused(st, safe)) => {
+            let _ = write_kimi_unlocked(home, KimiLogin::{ ..latest, refresh: "" })
+            Err(KimiRenewErr::Refused(st, safe))
+          }
+          Err(KimiRenewErr::Transient(safe)) => Err(KimiRenewErr::Transient(safe))
+        }
+      }
+    }
+  }
+  file_lk.unlock()
+  out
+}
+
+fn kimi_backoff_ms(failures : Int) -> Int64 {
+  let mut ms = KIMI_RENEW_EVERY_MS
+  let mut i = 1
+  while i < failures && ms < KIMI_BACKOFF_MAX_MS {
+    ms = ms * 2L
+    i += 1
+  }
+  if ms > KIMI_BACKOFF_MAX_MS { KIMI_BACKOFF_MAX_MS } else { ms }
+}
+
+// Off-actor `WaitPool` scanner for periodic Kimi renewal: reads `config.json` and `kimi-code.json` off the sessions actor.
+// Returns `(profile_id, status, safe_err)` for each profile attempted.
+fn run_scan_renew_kimis_with(
+  data : String,
+  base : String,
+  now_ms : Int64,
+  skip_ids : Array[String],
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  let cfg = base_codec::json_obj(read_config_fields_local(data))
+  let ps = match prop(cfg, "profiles") { Arr(items) => items; _ => [] }
+  for p in ps {
+    if prop(p, "enabled") is Bool(false) || is_borrowed(p) || !kimi_signed_in_profile(p) { continue }
+    let id = field(p, "id")
+    if id == "" || skip_ids.contains(id) { continue }
+    let home = home_of_profile(data, p)
+    match renew_kimi_profile_core(home, base, now_ms, http_fn) {
+      Ok(true) => out.push((id, "ok", ""))
+      Ok(false) => ()
+      Err(KimiRenewErr::Refused(_, safe)) => out.push((id, "refused", safe))
+      Err(KimiRenewErr::Transient(safe)) => out.push((id, "transient", safe))
+    }
+  }
+  out
+}
+
+// Live Kimi renewal helper invoked before `profile_check.pion` (serialized via per-home lock with periodic renewal).
+// Returns `(access_token, signed_out)` matching `accounts/index.ts:2138-2142`.
+fn maybe_renew_kimi_before_check(
+  w : World,
+  stop : host_runtime::CancelToken,
+  home : String,
+) -> (String, Bool) {
+  let now = clock_now_ms(w)
+  let http_fn = interactive_http_fn(w, stop)
+  let _ = renew_kimi_profile_core(home, kimi_auth_origin(w), now, http_fn)
+  match read_kimi(home) {
+    Some(l) => (l.access, l.refresh == "")
+    None => match fs_read(w, home + "/" + KIMI_TOKEN_FILE) {
+      Ok(t) => (t.trim(), false)
+      Err(_) => ("", true)
+    }
+  }
+}

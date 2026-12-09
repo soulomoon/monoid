@@ -49,7 +49,15 @@ Use each runtime's own subscription login, a provider API key, or a local model 
 | **Windows** | [Download](https://app.monoid.build/releases/latest/win) | x64 desktop app. |
 | **Android** | [Download](https://app.monoid.build/releases/latest/android) | Phone app. Supports virtual-screen debugging for agents. |
 
-Free for now. Agents use your own subscriptions or API keys.
+Agents use your own subscriptions or API keys. Plans limit what an account creates:
+
+| Plan | Workspaces | Members per workspace | Stations per workspace | Rigs per workspace |
+| --- | --- | --- | --- | --- |
+| **Free** | 2 | 2 | 3 | 3 |
+| **Standard** | 5 | 5 | 10 | 10 |
+| **Enterprise** | Custom | Custom | Custom | Custom |
+
+Standard is unlocked with an invite code, or by referring 3 friends: each friend who signs up with your referral link (Settings › Account) and connects their first full station moves both of you up a step. Enterprise is for teams of more than 5 people.
 
 ## Get started
 

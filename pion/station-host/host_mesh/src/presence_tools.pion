@@ -5,9 +5,9 @@ import "station_common"
 import "station_devices"
 import "station_sys"
 
-// Presence-socket device tools (`process.list`, `process.start`, `process.write`, `process.tail`, `process.stop`)
+// Presence-socket device tools (`exec`, `fs.*`, `process.*`, `runtime.probe`, `session.*`)
 // with strictly non-blocking bounded stdin (`STDIN_MOST` = 64 MiB), bounded 4 MiB output ring buffer,
-// exited-process slot eviction (32 max), and process-group teardown without PID-reuse races (#7777).
+// exited-process slot eviction (32 max), path protection, and process-group teardown without PID-reuse races (#7777).
 // Never blocks `Plane` or `status.sock`, and never touches `host_shim::wait` (owned by `host_sessions`).
 
 extern "C" fn usleep(us : Int) -> Int
@@ -43,19 +43,76 @@ struct KeptPresenceProc {
   kill_mu : Mutex[Bool]
 }
 
+let PRESENCE_MAX_INFLIGHT_TOOLS : Int = 32
+
+struct PendingProcsBox {
+  shutting_down : Bool
+  reserved : Int
+  items : ImmArray[(Int64, KeptPresenceProc)]
+}
+
+fn pending_items_push(xs : ImmArray[(Int64, KeptPresenceProc)], k : Int64, v : KeptPresenceProc) -> ImmArray[(Int64, KeptPresenceProc)] {
+  let out : Array[(Int64, KeptPresenceProc)] = []
+  for i in 0..<xs.length() { out.push(xs[i]) }
+  out.push((k, v))
+  out.to_imm()
+}
+
+fn pending_items_take(xs : ImmArray[(Int64, KeptPresenceProc)], k : Int64) -> (Option[KeptPresenceProc], ImmArray[(Int64, KeptPresenceProc)]) {
+  let mut found : Option[KeptPresenceProc] = None
+  let out : Array[(Int64, KeptPresenceProc)] = []
+  for i in 0..<xs.length() {
+    let pair = xs[i]
+    if pair.0 == k && found.is_none() {
+      found = Some(pair.1)
+    } else {
+      out.push(pair)
+    }
+  }
+  (found, out.to_imm())
+}
+
 pub struct PresenceTools {
   data_dir : String
   proc_scope : Option[Scope]
+  home_override : String
+  env_override : Option[Map[String, String]]
+  protect_extra : Array[String]
+  stopping : AtomicInt
+  inflight : AtomicInt
+  mut ws_gen : Int64
+  pending_mu : Mutex[PendingProcsBox]
+  pending_seq : AtomicInt
   procs : Map[String, KeptPresenceProc]
   mut next_id : Int64
+  exec_clock_ms : Option[AtomicInt]
+  exec_on_tick : Option[(Bool, Bool) -> Unit]
 }
 
-pub fn PresenceTools::new(data_dir : String, proc_scope : Option[Scope] = None) -> PresenceTools {
+pub fn PresenceTools::new(
+  data_dir : String,
+  proc_scope : Option[Scope] = None,
+  home : String = "",
+  env : Option[Map[String, String]] = None,
+  protect : Array[String] = [],
+  exec_clock_ms : Option[AtomicInt] = None,
+  exec_on_tick : Option[(Bool, Bool) -> Unit] = None,
+) -> PresenceTools {
   PresenceTools::{
     data_dir: data_dir,
     proc_scope: proc_scope,
+    home_override: home,
+    env_override: env,
+    protect_extra: protect,
+    stopping: AtomicInt::new(0),
+    inflight: AtomicInt::new(0),
+    ws_gen: 0L,
+    pending_mu: Mutex::new(PendingProcsBox::{ shutting_down: false, reserved: 0, items: [].to_imm() }),
+    pending_seq: AtomicInt::new(1),
     procs: Map::new(),
     next_id: 1L,
+    exec_clock_ms: exec_clock_ms,
+    exec_on_tick: exec_on_tick,
   }
 }
 
@@ -381,20 +438,65 @@ fn PresenceTools::evict_exited(self : PresenceTools) -> Unit {
   for k in drop { let _ = self.procs.remove(k) }
 }
 
+fn stop_kept_proc(p : KeptPresenceProc) -> Unit {
+  let _ = p.stdin_mu.lock()
+  p.stdin_mu.set(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: true, killed: true, closed: true })
+  p.stdin_mu.unlock()
+  signal_proc_group_guarded(p.pid, p.kill_mu, station_sys::SIG_KILL)
+  p.stdin_wake.notify()
+}
+
+fn release_pending_reservation(pending_mu : Mutex[PendingProcsBox]) -> Unit {
+  let box = pending_mu.lock()
+  let next_r = if box.reserved > 0 { box.reserved - 1 } else { 0 }
+  pending_mu.set(PendingProcsBox::{ ..box, reserved: next_r })
+  pending_mu.unlock()
+}
+
 pub fn PresenceTools::stop_all(self : PresenceTools, _w : World) -> Unit {
+  self.stopping.store(1)
+  let drained : Array[KeptPresenceProc] = []
+  {
+    let box = self.pending_mu.lock()
+    for i in 0..<box.items.length() {
+      drained.push(box.items[i].1)
+    }
+    self.pending_mu.set(PendingProcsBox::{ shutting_down: true, reserved: 0, items: [].to_imm() })
+    self.pending_mu.unlock()
+  }
+  for p in drained { stop_kept_proc(p) }
   for k in self.procs.keys() {
     match self.procs.get(k) {
-      Some(p) => {
-        let box = p.stdin_mu.lock()
-        p.stdin_mu.set(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: true, killed: true, closed: true })
-        p.stdin_mu.unlock()
-        signal_proc_group_guarded(p.pid, p.kill_mu, station_sys::SIG_KILL)
-        p.stdin_wake.notify()
-      }
+      Some(p) => stop_kept_proc(p)
       None => ()
     }
   }
   self.procs.clear()
+}
+
+fn PresenceTools::take_pending_proc(self : PresenceTools, token : Int64) -> Option[KeptPresenceProc] {
+  if token <= 0L { return None }
+  let box = self.pending_mu.lock()
+  let (got, rest) = pending_items_take(box.items, token)
+  let next_r = if got.is_some() && box.reserved > 0 { box.reserved - 1 } else { box.reserved }
+  self.pending_mu.set(PendingProcsBox::{ ..box, reserved: next_r, items: rest })
+  self.pending_mu.unlock()
+  got
+}
+
+fn PresenceTools::register_started_proc(self : PresenceTools, kept : KeptPresenceProc) -> base_codec::Json {
+  if self.procs.length() >= station_devices::DEVICE_TOOL_MAX_PROCESSES {
+    self.evict_exited()
+  }
+  if self.procs.length() >= station_devices::DEVICE_TOOL_MAX_PROCESSES {
+    stop_kept_proc(kept)
+    return station_devices::dt_err("too_many_processes", "too many running processes")
+  }
+  let pid_str = "p" + self.next_id.to_string()
+  self.next_id = self.next_id + 1L
+  let stored = KeptPresenceProc::{ ..kept, id: pid_str }
+  self.procs.set(pid_str, stored)
+  station_devices::dt_ok(base_codec::json_obj([("process_id", base_codec::json_str(pid_str))]))
 }
 
 pub fn PresenceTools::dispatch_process_op(
@@ -421,9 +523,14 @@ pub fn PresenceTools::dispatch_process_op(
       Some(s) if s.length() > 0 => s
       _ => return Some(station_devices::dt_err("invalid_args", "command is required"))
     }
-    let cwd = match station_common::json_str_field(args, "cwd") {
-      Some(s) if s.length() > 0 => s
-      _ => ""
+    let home = pt_home_dir(self.home_override, self.env_override)
+    let raw_cwd = match station_common::json_str_field(args, "cwd") {
+      Some(s) => s
+      None => home
+    }
+    let cwd = match pt_allowed(home, self.data_dir, self.env_override, self.protect_extra, raw_cwd) {
+      Ok(v) => v
+      Err(err_j) => return Some(err_j)
     }
     if self.procs.length() >= station_devices::DEVICE_TOOL_MAX_PROCESSES {
       self.evict_exited()
@@ -435,14 +542,7 @@ pub fn PresenceTools::dispatch_process_op(
       Ok(v) => v
       Err(err_j) => return Some(err_j)
     }
-    let ek : Array[String] = []
-    let ev : Array[String] = []
-    match env_entries {
-      Some(pairs) => { for kv in pairs { ek.push(kv.0); ev.push(kv.1) } }
-      None => ()
-    }
-    let env_keys = ek.to_imm()
-    let env_vals = ev.to_imm()
+    let (env_keys, env_vals) = pt_merge_env(self.env_override, env_entries)
     let sc = match self.proc_scope {
       Some(s) => s
       None => return Some(station_devices::dt_err("unavailable", "process scope unavailable"))
@@ -589,31 +689,310 @@ pub fn PresenceTools::dispatch_process_op(
   None
 }
 
+/// Synchronous package-internal dispatch entry for unit tests.
 fn PresenceTools::handle(
   self : PresenceTools,
-  w : World,
   cloud : station_cloud::CloudStore,
   req_j : base_codec::Json,
+  inbox : Option[PlaneInbox] = None,
+  has_sessions : Bool = false,
+  station_id : String = "", remote_id : Option[String] = None,
 ) -> base_codec::Json {
-  let cfg_raw = read_tools_config_json(w, self.data_dir)
+  let cfg_raw = pt_read_config_json(self.data_dir, self.env_override)
   let (has_cloud, home_ws, gws) = match cloud.state {
     Some(cs) => (true, cs.workspace, cs.gateway_keys.unwrap_or([]))
     None => (false, "", [])
   }
-  let (op, _req_ws, args) = match station_devices::validate_device_tools_admission_raw(
+  let (op, req_ws, args) = match station_devices::validate_device_tools_admission_raw(
     has_cloud,
     cloud.removed(),
     home_ws,
     gws,
     cfg_raw,
     req_j,
-    None,
+    remote_id,
   ) {
     Ok(v) => v
     Err(err_j) => return err_j
   }
-  match self.dispatch_process_op(w, op, args) {
+  if op == "process.start" {
+    let home = pt_home_dir(self.home_override, self.env_override)
+    let raw_cwd = match station_common::json_str_field(args, "cwd") {
+      Some(s) => s
+      None => home
+    }
+    match pt_allowed(home, self.data_dir, self.env_override, self.protect_extra, raw_cwd) {
+      Ok(_) => ()
+      Err(err_j) => return err_j
+    }
+    return station_devices::dt_err("unavailable", "process scope unavailable")
+  }
+  let context = base_codec::json_get(req_j, "context").unwrap_or(base_codec::json_obj([]))
+  let home = pt_home_dir(self.home_override, self.env_override)
+  match pt_dispatch_local_off_actor(
+    op,
+    args,
+    context,
+    home,
+    self.data_dir,
+    self.env_override,
+    self.protect_extra,
+    self.stopping,
+    inbox,
+    has_sessions,
+    req_ws,
+    station_id,
+    exec_clock_ms=self.exec_clock_ms,
+    exec_on_tick=self.exec_on_tick,
+  ) {
     Some(resp) => resp
-    None => station_devices::dt_err("unavailable", "device tool " + op + " is not yet wired on Pion station")
+    None => station_devices::dt_err("unknown_op", "unknown op " + op)
+  }
+}
+
+/// Non-blocking Plane entry: admission + fast in-memory `process.{list,write,stop,tail}` run inline;
+/// `process.start` (which does `realpath` + profile protection + spawn) and all blocking ops (`exec`, `fs.*`,
+/// `runtime.probe`, `session.*`) run on a bounded `proc_scope` worker and post results back tagged with `ws_gen`.
+pub fn PresenceTools::handle_async(
+  self : PresenceTools,
+  w : World,
+  cloud : station_cloud::CloudStore,
+  req_j : base_codec::Json,
+  call_id : String,
+  ws_gen : Int64,
+  inbox : PlaneInbox,
+  has_sessions : Bool,
+  station_id : String, remote_id : Option[String] = None,
+) -> Option[base_codec::Json] {
+  let cfg_raw = read_tools_config_json(w, self.data_dir)
+  let (has_cloud, home_ws, gws) = match cloud.state {
+    Some(cs) => (true, cs.workspace, cs.gateway_keys.unwrap_or([]))
+    None => (false, "", [])
+  }
+  let (op, req_ws, args) = match station_devices::validate_device_tools_admission_raw(
+    has_cloud,
+    cloud.removed(),
+    home_ws,
+    gws,
+    cfg_raw,
+    req_j,
+    remote_id,
+  ) {
+    Ok(v) => v
+    Err(err_j) => return Some(err_j)
+  }
+  if op == "process.start" {
+    let cmd = match station_common::json_str_field(args, "command") {
+      Some(s) if s.length() > 0 => s
+      _ => return Some(station_devices::dt_err("invalid_args", "command is required"))
+    }
+    let env_entries = match station_devices::dt_parse_env_entries(args) {
+      Ok(v) => v
+      Err(err_j) => return Some(err_j)
+    }
+    let sc = match self.proc_scope {
+      Some(s) => s
+      None => return Some(station_devices::dt_err("unavailable", "process scope unavailable"))
+    }
+    // Atomically check shutdown + reserve a process slot under `pending_mu` before spawning the worker so
+    // concurrent `process.start` requests cannot oversubscribe past `DEVICE_TOOL_MAX_PROCESSES` and execute
+    // side effects before rejection.
+    let mut reserve_err : Option[base_codec::Json] = None
+    {
+      let box = self.pending_mu.lock()
+      if box.shutting_down {
+        self.pending_mu.unlock()
+        reserve_err = Some(station_devices::dt_err("failed", "station stopping"))
+      } else if self.procs.length() + box.reserved >= station_devices::DEVICE_TOOL_MAX_PROCESSES {
+        self.pending_mu.unlock()
+        self.evict_exited()
+        let box2 = self.pending_mu.lock()
+        if box2.shutting_down {
+          self.pending_mu.unlock()
+          reserve_err = Some(station_devices::dt_err("failed", "station stopping"))
+        } else if self.procs.length() + box2.reserved >= station_devices::DEVICE_TOOL_MAX_PROCESSES {
+          self.pending_mu.unlock()
+          reserve_err = Some(station_devices::dt_err("too_many_processes", "too many running processes"))
+        } else {
+          self.pending_mu.set(PendingProcsBox::{ ..box2, reserved: box2.reserved + 1 })
+          self.pending_mu.unlock()
+        }
+      } else {
+        self.pending_mu.set(PendingProcsBox::{ ..box, reserved: box.reserved + 1 })
+        self.pending_mu.unlock()
+      }
+    }
+    match reserve_err {
+      Some(e) => return Some(e)
+      None => ()
+    }
+    if self.inflight.fetch_add(1) >= PRESENCE_MAX_INFLIGHT_TOOLS {
+      let _ = self.inflight.fetch_add(-1)
+      release_pending_reservation(self.pending_mu)
+      return Some(station_devices::dt_err("failed", "too many concurrent device tool calls"))
+    }
+    let home = pt_home_dir(self.home_override, self.env_override)
+    let raw_cwd = match station_common::json_str_field(args, "cwd") {
+      Some(s) => s
+      None => home
+    }
+    let data_dir = self.data_dir
+    let (has_env, base_ek, base_ev) = pt_env_to_imm(self.env_override)
+    let (env_keys, env_vals) = pt_merge_env(self.env_override, env_entries)
+    let protect_imm = self.protect_extra.to_imm()
+    let inflight = self.inflight
+    let pending_mu = self.pending_mu
+    let pending_seq = self.pending_seq
+    spawn(sc, fn() -> Unit {
+      let env_opt = pt_env_from_imm(has_env, base_ek, base_ev)
+      let protect_arr = pt_arr_from_imm(protect_imm)
+      let cwd = match pt_allowed(home, data_dir, env_opt, protect_arr, raw_cwd) {
+        Ok(v) => v
+        Err(err_j) => {
+          release_pending_reservation(pending_mu)
+          let _ = inflight.fetch_add(-1)
+          let msg = PlaneMessage::ToolProcessStarted(call_id, ws_gen, 0L, base_codec::json_stringify(err_j))
+          let _ = inbox.input.send(move msg)
+          return
+        }
+      }
+      let started : Channel[Result[Int, String]] = Channel::new(1)
+      let stdin_mu = Mutex::new(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: false, killed: false, closed: false })
+      let stdin_wake = RosterLatch::new()
+      let out_mu = Mutex::new(OutSnap::{ chunks: [].to_imm(), base: 0, total: 0, exited: false, exit_code: None })
+      let kill_mu = Mutex::new(false)
+      spawn(sc, fn() -> Unit {
+        run_presence_proc_worker(w, cmd, cwd, env_keys, env_vals, started, stdin_mu, stdin_wake, out_mu, kill_mu)
+      })
+      match started.recv() {
+        Some(Ok(pid)) => {
+          let kept = KeptPresenceProc::{
+            id: "",
+            command: cmd,
+            pid: pid,
+            started_at_ms: clock_now_ms(w),
+            stdin_mu: stdin_mu,
+            stdin_wake: stdin_wake,
+            out_mu: out_mu,
+            kill_mu: kill_mu,
+          }
+          let id_tok = pending_seq.fetch_add(1).to_int64()
+          let mut aborted = false
+          {
+            let box = pending_mu.lock()
+            if box.shutting_down {
+              let next_r = if box.reserved > 0 { box.reserved - 1 } else { 0 }
+              pending_mu.set(PendingProcsBox::{ ..box, reserved: next_r })
+              aborted = true
+            } else {
+              pending_mu.set(PendingProcsBox::{ ..box, items: pending_items_push(box.items, id_tok, kept) })
+            }
+            pending_mu.unlock()
+          }
+          if aborted {
+            stop_kept_proc(kept)
+            let _ = inflight.fetch_add(-1)
+            return
+          }
+          let _ = inflight.fetch_add(-1)
+          let msg = PlaneMessage::ToolProcessStarted(call_id, ws_gen, id_tok, "")
+          if !inbox.input.send(move msg) {
+            let mut to_stop : Option[KeptPresenceProc] = None
+            {
+              let box = pending_mu.lock()
+              let (got, rest) = pending_items_take(box.items, id_tok)
+              to_stop = got
+              let next_r = if to_stop.is_some() && box.reserved > 0 { box.reserved - 1 } else { box.reserved }
+              pending_mu.set(PendingProcsBox::{ ..box, reserved: next_r, items: rest })
+              pending_mu.unlock()
+            }
+            match to_stop {
+              Some(p) => stop_kept_proc(p)
+              None => ()
+            }
+          }
+        }
+        Some(Err(e)) => {
+          release_pending_reservation(pending_mu)
+          let _ = inflight.fetch_add(-1)
+          let msg = PlaneMessage::ToolProcessStarted(call_id, ws_gen, 0L, base_codec::json_stringify(station_devices::dt_err("failed", e)))
+          let _ = inbox.input.send(move msg)
+        }
+        None => {
+          release_pending_reservation(pending_mu)
+          let _ = inflight.fetch_add(-1)
+          let msg = PlaneMessage::ToolProcessStarted(call_id, ws_gen, 0L, base_codec::json_stringify(station_devices::dt_err("failed", "process failed to start")))
+          let _ = inbox.input.send(move msg)
+        }
+      }
+    })
+    return None
+  }
+  match self.dispatch_process_op(w, op, args) {
+    Some(resp) => return Some(resp)
+    None => ()
+  }
+  let context = base_codec::json_get(req_j, "context").unwrap_or(base_codec::json_obj([]))
+  let home = pt_home_dir(self.home_override, self.env_override)
+  match self.proc_scope {
+    Some(sc) => {
+      if self.inflight.fetch_add(1) >= PRESENCE_MAX_INFLIGHT_TOOLS {
+        let _ = self.inflight.fetch_add(-1)
+        return Some(station_devices::dt_err("failed", "too many concurrent device tool calls"))
+      }
+      let args_s = base_codec::json_stringify(args)
+      let ctx_s = base_codec::json_stringify(context)
+      let data_dir = self.data_dir
+      let (has_env, ek, ev) = pt_env_to_imm(self.env_override)
+      let protect_imm = self.protect_extra.to_imm()
+      let stopping = self.stopping
+      let inflight = self.inflight
+      spawn(sc, fn() -> Unit {
+        let env_opt = pt_env_from_imm(has_env, ek, ev)
+        let protect_arr = pt_arr_from_imm(protect_imm)
+        let args_j = match base_codec::json_parse(args_s) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+        let ctx_j = match base_codec::json_parse(ctx_s) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+        let resp = match pt_dispatch_local_off_actor(
+          op,
+          args_j,
+          ctx_j,
+          home,
+          data_dir,
+          env_opt,
+          protect_arr,
+          stopping,
+          Some(inbox),
+          has_sessions,
+          req_ws,
+          station_id,
+        ) {
+          Some(r) => r
+          None => station_devices::dt_err("unknown_op", "unknown op " + op)
+        }
+        let _ = inflight.fetch_add(-1)
+        let msg = PlaneMessage::ToolResult(call_id, ws_gen, base_codec::json_stringify(resp))
+        let _ = inbox.input.send(move msg)
+      })
+      None
+    }
+    None => Some(
+      match pt_dispatch_local_off_actor(
+        op,
+        args,
+        context,
+        home,
+        self.data_dir,
+        self.env_override,
+        self.protect_extra,
+        self.stopping,
+        Some(inbox),
+        has_sessions,
+        req_ws,
+        station_id,
+      ) {
+        Some(r) => r
+        None => station_devices::dt_err("unknown_op", "unknown op " + op)
+      },
+    )
   }
 }

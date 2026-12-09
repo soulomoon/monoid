@@ -1,0 +1,164 @@
+import "core"
+import "codec"
+import "utf16"
+import "url"
+
+extern "C" fn c_oauth_listen() -> Int64 = "tui_oauth_listen"
+extern "C" fn c_oauth_fd() -> Int64 = "tui_oauth_fd"
+extern "C" fn c_oauth_timeout_ms() -> Int64 = "tui_oauth_timeout_ms"
+extern "C" fn c_oauth_read() -> Ptr = "tui_oauth_read"
+extern "C" fn c_oauth_reject() -> Unit = "tui_oauth_reject"
+extern "C" fn c_oauth_finish(ok : Int64) -> Unit = "tui_oauth_finish"
+extern "C" fn c_oauth_close() -> Unit = "tui_oauth_close"
+
+struct Login {
+  redirect : String
+  origin : String
+  mut state : String
+  mut completing : Bool
+}
+
+struct ActiveLogin {
+  mut v : Option[Login]
+}
+
+let active_login : ActiveLogin = ActiveLogin::{ v: None }
+
+/// Poll this fd with stdin and the core wake fd. Re-read it after each event.
+pub fn auth_fd() -> Int {
+  c_oauth_fd().to_int()
+}
+
+/// Include this timeout in poll when it is nonnegative. On timeout, call
+/// receive_auth_callback to release a peer that sent a partial request.
+pub fn auth_timeout_ms() -> Int {
+  c_oauth_timeout_ms().to_int()
+}
+
+fn shutdown_login() -> Unit {
+  active_login.v = None
+  c_oauth_close()
+}
+
+pub fn cancel_auth() -> Unit {
+  shutdown_login()
+  core::call("auth.cancel")
+}
+
+/// Return the URL to open in a browser or show over SSH. If the listener
+/// cannot bind, the same Core flow accepts a pasted custom-scheme callback.
+pub fn begin_auth(done : (Result[String, codec::Json]) -> Unit) -> Unit {
+  shutdown_login()
+  let port = c_oauth_listen()
+  let origin = if port > 0L { "http://127.0.0.1:" + port.to_string() } else { "" }
+  let redirect = if port > 0L { origin + "/oauth/callback" } else { "stillfail://auth/callback" }
+  let login = Login::{ redirect, origin, state: "", completing: false }
+  active_login.v = Some(login)
+  core::call(
+    "auth.begin",
+    params=object([("redirect_uri", str(redirect)), ("return_to", str("/")), ("device_name", str("Monoid TUI"))]),
+    on_done=fn(reply) {
+      guard active_login.v is Some(current) && physical_equal(login, current) else {
+        done(Err(error("cancelled", "Sign-in was cancelled. Start sign-in again.")))
+        return
+      }
+      match reply {
+        Ok(value) => {
+          let authorize = text(value, "url")
+          let state = auth_url_state(authorize)
+          if state == "" {
+            shutdown_login()
+            done(Err(error("auth", "The core did not return a sign-in URL. Start sign-in again.")))
+          } else {
+            login.state = state
+            done(Ok(authorize))
+          }
+        }
+        Err(reason) => {
+          shutdown_login()
+          done(Err(reason))
+        }
+      }
+    },
+  )
+}
+
+// Both engines put the state in the authorization URL. The TS engine
+// returns only the URL. Refuse control bytes before a view uses it in OSC 8.
+fn auth_url_state(authorize : String) -> String {
+  for i in 0..<authorize.length() {
+    let byte = authorize.code_unit_at(i)
+    if byte <= 32 || byte == 127 { return "" }
+  }
+  guard url::Url::parse(authorize) is Ok(parsed) else { return "" }
+  if parsed.scheme() != "http" && parsed.scheme() != "https" { return "" }
+  let states = parsed.query_params().get_all("state")
+  if states.length() != 1 { "" } else { states[0] }
+}
+
+fn callback_query(pasted_url : String, redirect : String, state : String) -> Result[String, codec::Json] {
+  let callback = utf16::trim(pasted_url)
+  let invalid = error("auth_callback", "Open the sign-in URL and paste the full callback URL from your browser.")
+  if callback.length() > 8192 || !callback.starts_with(redirect + "?") || callback.contains("#") {
+    return Err(invalid)
+  }
+  let query = core::query_of(callback)
+  let params = url::QueryParams::parse(query)
+  let states = params.get_all("state")
+  let codes = params.get_all("code")
+  let errors = params.get_all("error")
+  if (codes.length() != 1 || codes[0] == "" || errors.length() != 0) &&
+  (errors.length() != 1 || errors[0] == "" || codes.length() != 0) {
+    return Err(invalid)
+  }
+  // OAuth can fail before the service returns a state. Such callbacks cannot
+  // install an account, and Core still handles their error response.
+  if (states.length() != 1 || states[0] != state) &&
+  !(errors.length() == 1 && states.length() == 0) {
+    return Err(error("auth_state", "This callback belongs to another sign-in. Open the latest sign-in URL."))
+  }
+  Ok(query)
+}
+
+fn finish_callback(callback : String, browser : Bool, done : (Result[codec::Json, codec::Json]) -> Unit) -> Unit {
+  guard active_login.v is Some(login) && login.state != "" && !login.completing else {
+    if browser { c_oauth_reject() }
+    done(Err(error("auth", "Start sign-in before submitting a callback.")))
+    return
+  }
+  match callback_query(callback, login.redirect, login.state) {
+    Err(reason) => {
+      if browser { c_oauth_reject() }
+      done(Err(reason))
+    }
+    Ok(query) => {
+      login.completing = true
+      if !browser { c_oauth_close() }
+      core::call("auth.complete", params=object([("query", str(query))]), on_done=fn(reply) {
+        if active_login.v is Some(current) && physical_equal(login, current) {
+          if browser { c_oauth_finish(if reply is Ok(_) { 1L } else { 0L }) }
+          shutdown_login()
+          done(reply)
+        } else {
+          done(Err(error("cancelled", "Sign-in was cancelled. Start sign-in again.")))
+        }
+      })
+    }
+  }
+}
+
+/// Finish sign-in over SSH with the original browser callback URL.
+pub fn complete_auth_callback(pasted_url : String, done : (Result[codec::Json, codec::Json]) -> Unit) -> Unit {
+  finish_callback(pasted_url, false, done)
+}
+
+/// Handle a readable loopback fd or its timeout. Partial reads have no answer.
+pub fn receive_auth_callback(done : (Result[codec::Json, codec::Json]) -> Unit) -> Unit {
+  let request = c_oauth_read()
+  if ptr_is_null(request) { return }
+  guard active_login.v is Some(login) else {
+    c_oauth_reject()
+    return
+  }
+  finish_callback(login.origin + cstr_to_str(request), true, done)
+}

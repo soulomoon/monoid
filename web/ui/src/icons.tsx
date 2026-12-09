@@ -50,6 +50,10 @@ export function Bell(props: IconProps) {
   return <Svg {...props}><path d="M4.69376 9.44981C5.15435 5.76511 8.28661 3 12 3C15.7134 3 18.8456 5.76511 19.3062 9.44981L19.969 14.7519C20.1182 15.9456 19.1874 17 17.9844 17H6.01555C4.81256 17 3.88178 15.9456 4.031 14.7519L4.69376 9.44981Z" /><path d="M16 17C16 19.2091 14.2091 21 12 21C9.79086 21 8 19.2091 8 17" /></Svg>;
 }
 
+export function BellOff(props: IconProps) {
+  return <Svg {...props}><path d="M7.2 5.1C8.5 3.8 10.2 3 12 3C15.7134 3 18.8456 5.76511 19.3062 9.44981L19.8 13.4" /><path d="M4.9 8.2L4.031 14.7519C3.88178 15.9456 4.81256 17 6.01555 17H16" /><path d="M16 17C16 19.2091 14.2091 21 12 21C9.79086 21 8 19.2091 8 17" /><path d="M4 4L20 20" /></Svg>;
+}
+
 export function Bot(props: IconProps) {
   return <Svg {...props}><circle cx="12" cy="12" r="9" /><path d="M9.5 9.75V12.25" /><path d="M14.5 9.75V12.25" /></Svg>;
 }
@@ -697,6 +701,7 @@ export const ICONS: Record<string, (props: IconProps) => React.JSX.Element> = {
   "arrow-up": ArrowUp,
   "back-15": Back15,
   "bell": Bell,
+  "bell-off": BellOff,
   "bot": Bot,
   "boxes": Boxes,
   "brain": Brain,

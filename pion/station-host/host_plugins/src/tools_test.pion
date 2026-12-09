@@ -1,0 +1,433 @@
+// The plugins' agent tools end to end on the real `tool_linear_demo` module (`testdata/`, the build its committed
+// manifest names), installed under an owner's approval in safe mode: listed, called in the wasm VM through KV and
+// HTTP effects, its secret added by the host, with a simulated network (`Net`) whose resolver and dialer the tests
+// hold. `host_plugins/tests` runs the same call over real TLS.
+
+import "crypto"
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_sys"
+
+let TOKEN : String = "lin_api_9f8e7d6c5b4a"
+
+fn first_file(rels : Array[String]) -> Bytes {
+  for rel in rels {
+    for prefix in ["", "../", "../../", "../../../", "pion/station-host/", "pion/station-host/host_plugins/"] {
+      match station_sys::read_file_strict(prefix + rel) {
+        Ok(b) => return b
+        Err(_) => ()
+      }
+    }
+  }
+  panic("fixture not found: " + rels[0])
+}
+
+fn linear_wasm() -> Bytes {
+  first_file(["host_plugins/testdata/tool_linear_demo.wasm", "testdata/tool_linear_demo.wasm"])
+}
+
+fn linear_manifest() -> String {
+  first_file(["../plugin_sdk/examples/tool_linear_demo/manifest.json", "plugin_sdk/examples/tool_linear_demo/manifest.json"]).to_string()
+}
+
+/// Installs under the grants `keep` leaves of the manifest's (all of them: `fn(_k) { true }`).
+fn install_tools(data : String, manifest : String, wasm : Bytes, keep : (String) -> Bool) -> Unit {
+  let m = match proto::parse_manifest(manifest) {
+    Ok(m) => m
+    Err(_) => panic("manifest")
+  }
+  let kept : Array[proto::Permission] = []
+  for p in proto::permissions(m) {
+    if keep(proto::grant_key(p.key, p.params)) {
+      kept.push(p)
+    }
+  }
+  let card = must(reg::build_approval_request(WS, manifest, wasm, granted_caps=proto::grants_text(kept)), "card")
+  let e = reg::entry_of_request(card, "sub_member", Some(must(reg::sign_install_ed25519(seed(1), sub_of(1), card), "sign")))
+  must(write_blob(data, WS, e.wasm_sha256, wasm), "blob")
+  let r = must(reg::install_entry(must(load_registry(data, WS), "load"), e), "install")
+  must(save_registry(data, must(reg::sign_registry_head(seed(1), sub_of(1), r), "head")), "save")
+}
+
+/// A simulated network: names resolved as `dns` says, every dial and request kept, each request answered by `serve`.
+struct FakeNet {
+  dns : Map[String, Array[String]]
+  dials : Array[String]
+  sent : Array[String]
+  mut serve : (String) -> String
+  // (a connection that takes no request; each close kept)
+  mut broken : Bool
+  closes : Array[String]
+}
+
+fn FakeNet::new() -> FakeNet {
+  FakeNet::{ dns: Map::new(), dials: [], sent: [], broken: false, closes: [], serve: fn(_r) { "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n" } }
+}
+
+fn FakeNet::net(self : FakeNet) -> Net {
+  let mut answer = Bytes::new(0)
+  Net::{
+    resolve: fn(host, _ms) { Ok(self.dns.get(host).unwrap_or(["93.184.216.34"])) },
+    dial: fn(ip, port, sni, _ca, _ms) {
+      self.dials.push(ip + ":" + port.to_string() + " " + sni)
+      Ok(Conn::{
+        write: fn(b, _ms) {
+          if self.broken {
+            return Err("reset")
+          }
+          self.sent.push(b.to_string())
+          answer = (self.serve)(b.to_string()).to_bytes()
+          Ok(())
+        },
+        read: fn(_ms) {
+          let a = answer
+          answer = Bytes::new(0)
+          Ok(a)
+        },
+        close: fn() { self.closes.push(ip) },
+      })
+    },
+  }
+}
+
+fn ok_json(body : String) -> String {
+  "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: " + body.length().to_string() + "\r\n\r\n" + body
+}
+
+fn vault(values : Map[String, String]) -> (String, String, String) -> Result[String, proto::PolicyError] {
+  fn(plugin, key, host) {
+    ck(plugin == "monoid.example.tool-linear" && host == "api.linear.app", "the secret is asked for its plugin and host")
+    match values.get(key) {
+      Some(v) => Ok(v)
+      None => Err(proto::policy_err("secret_unset", "no plugin/" + plugin + "/" + key + " in the vault"))
+    }
+  }
+}
+
+/// A call as the host makes it, the vault's word `v` taken as in force throughout.
+fn call(t : PluginTools, p : reg::SafeModePolicy, name : String, args : String, v : (String, String, String) -> Result[String, proto::PolicyError], net : Net, now : Int64) -> ToolAnswer {
+  let secret = fn(a : String, b : String, c : String) -> Result[Secret, proto::PolicyError] {
+    match v(a, b, c) {
+      Ok(value) => Ok(Secret::{ value, active: fn() { true } })
+      Err(e) => Err(e)
+    }
+  }
+  t.call(WS, p, name, args, CallEnv::{ secret, net, stop: host_runtime::CancelToken::new(), now_ms: now, clock: fn() { now } })
+}
+
+fn tools_here(tag : String, keep : (String) -> Bool) -> (String, PluginTools) {
+  let data = temp_data(tag)
+  install_tools(data, linear_manifest(), linear_wasm(), keep)
+  (data, PluginTools::new(data, SyncBox::new()))
+}
+
+fn names(ts : Array[PluginTool]) -> Array[String] {
+  let out : Array[String] = []
+  for t in ts {
+    out.push(t.name)
+  }
+  out
+}
+
+test "tools: the committed module is the build its manifest names" {
+  let sha = crypto::sha256_hex(linear_wasm())
+  ck(linear_manifest().contains("\"sha256\": \"" + sha + "\""), "testdata/tool_linear_demo.wasm is stale: copy the example's build")
+}
+
+test "tools: listed by their names, called over HTTPS with the host's secret, each from the entry checked" {
+  let (data, tools) = tools_here("tools-e2e", fn(_k) { true })
+  let get = tool_name("monoid.example.tool-linear", "linear_get_issue")
+  let listed = tools.list(WS, locked(), fn(_n) { false })
+  ck(names(listed) == [get, tool_name("monoid.example.tool-linear", "linear_comment")], "both tools listed")
+  ck(is_tool_name(get) && get.length() + 17 <= 64 && listed[0].description.contains("monoid.example.tool-linear"), "a short legal name naming its plugin")
+  ck(tools.list(WS, locked(), fn(n) { n == get }).length() == 1, "a name taken by another tool is not listed")
+  let fake = FakeNet::new()
+  fake.serve = fn(_r) { ok_json("{\"title\":\"Fix login\",\"state\":\"In Progress\"}") }
+  let secrets = Map::new()
+  secrets.set("api_token", TOKEN)
+  let a = call(tools, locked(), get, "{\"id\":\"ENG-1\"}", vault(secrets), fake.net(), 1000L)
+  ck(!a.is_error && a.text.contains("Fix login"), "answered: " + a.text)
+  ck(fake.dials == ["93.184.216.34:443 api.linear.app"], "one dial to the checked address, TLS for the name")
+  ck(fake.sent[0].starts_with("GET /v1/issues/ENG-1 HTTP/1.1\r\n") && fake.sent[0].contains("Authorization: Bearer " + TOKEN), "the host added the secret")
+  ck(!a.text.contains(TOKEN), "the secret never reached the plugin's answer")
+  let again = call(tools, locked(), get, "{\"id\":\"ENG-1\"}", vault(secrets), fake.net(), 2000L)
+  ck(!again.is_error && fake.dials.length() == 2, "the second call asks again: nothing is kept")
+  fake.serve = fn(_r) { "HTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\n{}" }
+  let c = call(tools, locked(), tool_name("monoid.example.tool-linear", "linear_comment"), "{\"id\":\"ENG-1\",\"body\":\"Done\"}", vault(secrets), fake.net(), 3000L)
+  ck(!c.is_error && c.text.contains("ENG-1") && fake.sent[2].starts_with("POST /v1/issues/ENG-1/comments "), "commented: " + c.text)
+  let unowned = call(tools, reg::SafeModePolicy::Locked([]), get, "{\"id\":\"ENG-1\"}", vault(secrets), fake.net(), 4000L)
+  ck(unowned.is_error && unowned.text.contains("needs an owner's approval again") && fake.dials.length() == 3, "no owner key in force: nothing runs, and why: " + unowned.text)
+  // (a new version granting one tool alone: what is listed and called is that checked entry's)
+  install_tools(data, linear_manifest().replace("\"version\": \"0.1.0\"", "\"version\": \"0.2.0\""), linear_wasm(), fn(k) { k != "tool:linear_get_issue" })
+  ck(names(tools.list(WS, locked(), fn(_n) { false })) == [tool_name("monoid.example.tool-linear", "linear_comment")], "the new version's tools alone")
+  ck(call(tools, locked(), get, "{\"id\":\"ENG-1\"}", vault(secrets), fake.net(), 5000L).text.contains("unknown tool"), "the tool it no longer grants is not called")
+  remove_tree(data)
+}
+
+test "tools: what was not granted is neither listed nor reaches the network" {
+  let secrets = Map::new()
+  secrets.set("api_token", TOKEN)
+  let (d1, t1) = tools_here("tools-no-tool", fn(k) { k != "tool:linear_get_issue" })
+  ck(names(t1.list(WS, locked(), fn(_n) { false })) == [tool_name("monoid.example.tool-linear", "linear_comment")], "the tool not granted is not listed")
+  let f1 = FakeNet::new()
+  ck(call(t1, locked(), tool_name("monoid.example.tool-linear", "linear_get_issue"), "{\"id\":\"ENG-1\"}", vault(secrets), f1.net(), 1L).text.contains("unknown tool"), "nor called")
+  for cut in ["net.http", "secret.inject:api_token"] {
+    let (d, t) = tools_here("tools-cut", fn(k) { k != cut })
+    let f = FakeNet::new()
+    let a = call(t, locked(), tool_name("monoid.example.tool-linear", "linear_comment"), "{\"id\":\"ENG-1\",\"body\":\"x\"}", vault(secrets), f.net(), 1L)
+    ck(a.is_error && f.dials.length() == 0 && f.sent.length() == 0, cut + " not granted: refused with nothing sent (" + a.text + ")")
+    remove_tree(d)
+  }
+  remove_tree(d1)
+}
+
+test "tools: no secret, an echoed secret, private addresses and redirects away are stopped" {
+  let (data, tools) = tools_here("tools-deny", fn(_k) { true })
+  let get = tool_name("monoid.example.tool-linear", "linear_get_issue")
+  // (safe mode with no lease of the session: the vault says so, nothing goes out)
+  let locked_vault = fn(_p : String, _k : String, _h : String) -> Result[String, proto::PolicyError] { Err(proto::policy_err("secret_unavailable", "ask with secret_use")) }
+  let f0 = FakeNet::new()
+  let a0 = call(tools, locked(), get, "{\"id\":\"ENG-1\"}", locked_vault, f0.net(), 1L)
+  ck(a0.is_error && a0.text.contains("secret_unavailable") && f0.dials.length() == 0, "no lease: " + a0.text)
+  let secrets = Map::new()
+  secrets.set("api_token", TOKEN)
+  let f1 = FakeNet::new()
+  f1.serve = fn(_r) { ok_json("{\"title\":\"" + TOKEN + "\"}") }
+  let a1 = call(tools, locked(), get, "{\"id\":\"ENG-2\"}", vault(secrets), f1.net(), 1L)
+  ck(a1.is_error && a1.text.contains("secret_echo_blocked") && !a1.text.contains(TOKEN), "an answer echoing the secret is withheld: " + a1.text)
+  for ips in [["169.254.169.254"], ["127.0.0.1"], ["93.184.216.34", "10.0.0.7"]] {
+    let f = FakeNet::new()
+    f.dns.set("api.linear.app", ips)
+    let a = call(tools, locked(), get, "{\"id\":\"ENG-3\"}", vault(secrets), f.net(), 1L)
+    ck(a.is_error && a.text.contains("ssrf_blocked") && f.dials.length() == 0, "a private answer: " + a.text)
+  }
+  // (a redirect within the host: the secret is asked of the vault once for the request)
+  let asked : Array[String] = []
+  let counted = fn(p : String, k : String, h : String) -> Result[String, proto::PolicyError] {
+    asked.push(k)
+    vault(secrets)(p, k, h)
+  }
+  let f3 = FakeNet::new()
+  f3.serve = fn(r) {
+    if r.starts_with("GET /v1/issues/ENG-5 ") { "HTTP/1.1 302 Found\r\nlocation: /v1/issues/ENG-5x\r\ncontent-length: 0\r\n\r\n" } else { ok_json("{\"title\":\"Moved\"}") }
+  }
+  let a3 = call(tools, locked(), get, "{\"id\":\"ENG-5\"}", counted, f3.net(), 1L)
+  ck(!a3.is_error && a3.text.contains("Moved") && f3.sent.length() == 2 && f3.sent[1].contains("Bearer " + TOKEN) && asked.length() == 1, "one lease use for a redirected request: " + a3.text)
+  let f2 = FakeNet::new()
+  f2.serve = fn(_r) { "HTTP/1.1 302 Found\r\nlocation: https://api.linear.app.evil.example/v1/x\r\ncontent-length: 0\r\n\r\n" }
+  let a2 = call(tools, locked(), get, "{\"id\":\"ENG-4\"}", vault(secrets), f2.net(), 1L)
+  ck(a2.is_error && f2.dials.length() == 1, "a redirect to another host is not followed: " + a2.text)
+  remove_tree(data)
+}
+
+/// A module whose init never ends.
+fn spin_module() -> Bytes {
+  let ok = plugin_module("spin", 4)
+  let out : Array[Int] = []
+  for i in 0..<ok.length() - 26 {
+    out.push(ok[i].to_int())
+  }
+  section(out, 10, [5, 4, 0, 0x41, 0, 0x0B, 2, 0, 0x0B, 4, 0, 0x41, 1, 0x0B, 9, 0, 0x03, 0x40, 0x0C, 0, 0x0B, 0x42, 0, 0x0B, 4, 0, 0x42, 0, 0x0B])
+  let b = Bytes::new(out.length())
+  for i, x in out {
+    b[i] = x as Byte
+  }
+  b
+}
+
+test "tools: a plugin out of fuel is kept as a trap by the syncing thread, the third in a minute quarantines it" {
+  let data = temp_data("tools-spin")
+  let wasm = spin_module()
+  let manifest = "{\"schema\":1,\"id\":\"monoid.test.spin\",\"version\":\"0.1.0\",\"name\":\"Spin\",\"summary\":\"s\",\"abi\":\"monoid-plugin-v1\"," +
+  "\"wasm\":{\"file\":\"plugin.wasm\",\"sha256\":\"" + crypto::sha256_hex(wasm) + "\",\"profile\":\"core1\"}," +
+  "\"contributes\":{\"tools\":[{\"name\":\"spin\",\"description\":\"d\",\"inputSchema\":{\"type\":\"object\"}}]},\"limits\":{\"fuelPerCall\":100000}}"
+  install_tools(data, manifest, wasm, fn(_k) { true })
+  let box = SyncBox::new()
+  let tools = PluginTools::new(data, box)
+  let spin = tool_name("monoid.test.spin", "spin")
+  let none = fn(_p : String, _k : String, _h : String) -> Result[String, proto::PolicyError] { Err(proto::policy_err("secret_unset", "")) }
+  for i in 0..<3 {
+    let a = call(tools, locked(), spin, "{}", none, FakeNet::new().net(), 1000L + i.to_int64())
+    ck(a.is_error && a.text.contains("out of fuel"), "trapped: " + a.text)
+    ck(reg::local_of(must(load_local(data, WS), "local"), "monoid.test.spin").traps.length() == i, "nothing written by the calling thread")
+    match box.claim_traps() {
+      Some(ws) => {
+        flush_traps(data, ws)
+        box.release(ws)
+      }
+      None => panic("the trap waits in the box")
+    }
+  }
+  ck(reg::quarantine_of(must(load_local(data, WS), "local"), "monoid.test.spin").is_some(), "quarantined here")
+  ck(tools.list(WS, locked(), fn(_n) { false }).length() == 0, "and no longer listed")
+  remove_tree(data)
+}
+
+test "tools: a used lease, the station stopping, a broken or coded answer, and no step allowed are each stopped" {
+  let (data, tools) = tools_here("tools-ends", fn(_k) { true })
+  let get = tool_name("monoid.example.tool-linear", "linear_get_issue")
+  let secrets = Map::new()
+  secrets.set("api_token", TOKEN)
+  // (the lease ends while the connection is made: no byte goes, the connection is closed once; and while a redirect
+  // is followed: its next hop is not sent)
+  let asked : Array[String] = []
+  let checks : Array[Bool] = []
+  let ending = fn(_p : String, _k : String, _h : String) -> Result[Secret, proto::PolicyError] {
+    asked.push("x")
+    Ok(Secret::{ value: TOKEN, active: fn() { checks.length() > 0 && checks.pop() == Some(true) } })
+  }
+  let f0 = FakeNet::new()
+  let stop = host_runtime::CancelToken::new()
+  let a0 = tools.call(WS, locked(), get, "{\"id\":\"ENG-9\"}", CallEnv::{ secret: ending, net: f0.net(), stop, now_ms: 1L, clock: fn() { 1L } })
+  ck(a0.is_error && a0.text.contains("secret_unavailable") && f0.dials.length() == 1 && f0.sent.length() == 0 && f0.closes.length() == 1, "ended while connecting: " + a0.text)
+  let f9 = FakeNet::new()
+  f9.serve = fn(_r) { "HTTP/1.1 302 Found\r\nlocation: /v1/issues/ENG-9x\r\ncontent-length: 0\r\n\r\n" }
+  checks.push(true)
+  let a9 = tools.call(WS, locked(), get, "{\"id\":\"ENG-9\"}", CallEnv::{ secret: ending, net: f9.net(), stop: host_runtime::CancelToken::new(), now_ms: 1L, clock: fn() { 1L } })
+  ck(a9.is_error && a9.text.contains("secret_unavailable") && f9.sent.length() == 1 && f9.closes.length() == 2 && asked.length() == 2, "no next hop on an ended lease: " + a9.text)
+  host_runtime::cancel(stop)
+  let f1 = FakeNet::new()
+  let a1 = tools.call(WS, locked(), get, "{\"id\":\"ENG-9\"}", CallEnv::{ secret: ending, net: f1.net(), stop, now_ms: 1L, clock: fn() { 1L } })
+  ck(a1.is_error && a1.text.contains("stopped") && f1.dials.length() == 0, "the station stopping: " + a1.text)
+  let f2 = FakeNet::new()
+  f2.broken = true
+  let a2 = call(tools, locked(), get, "{\"id\":\"ENG-10\"}", vault(secrets), f2.net(), 1L)
+  ck(a2.is_error && f2.closes.length() == 1, "a connection that failed is closed once: " + a2.text)
+  let f3 = FakeNet::new()
+  f3.serve = fn(_r) { "HTTP/1.1 100 Continue\r\n\r\n" + ok_json("{\"title\":\"After 100\"}") }
+  let a3 = call(tools, locked(), get, "{\"id\":\"ENG-11\"}", vault(secrets), f3.net(), 1L)
+  ck(!a3.is_error && a3.text.contains("After 100") && f3.closes.length() == 1, "an interim answer is passed over: " + a3.text)
+  let f6 = FakeNet::new()
+  let interim = "HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n"
+  f6.serve = fn(_r) { interim + interim + interim + interim + interim + interim + interim + interim + interim + ok_json("{}") }
+  let a6 = call(tools, locked(), get, "{\"id\":\"ENG-13\"}", vault(secrets), f6.net(), 1L)
+  ck(a6.is_error && a6.text.contains("interim"), "more than 8 interim answers are refused: " + a6.text)
+  let f4 = FakeNet::new()
+  f4.serve = fn(_r) { "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\r\n{}" }
+  let a4 = call(tools, locked(), get, "{\"id\":\"ENG-12\"}", vault(secrets), f4.net(), 1L)
+  ck(a4.is_error && a4.text.contains("http_encoding"), "a coded answer is refused: " + a4.text)
+  remove_tree(data)
+  // (no continuation allowed: the request is never made)
+  let d2 = temp_data("tools-steps")
+  install_tools(d2, linear_manifest().replace("\"maxAsyncSteps\": 4", "\"maxAsyncSteps\": 0"), linear_wasm(), fn(_k) { true })
+  let t2 = PluginTools::new(d2, SyncBox::new())
+  let f5 = FakeNet::new()
+  let a5 = call(t2, locked(), get, "{\"id\":\"ENG-1\"}", vault(secrets), f5.net(), 1L)
+  ck(a5.is_error && a5.text.contains("max_async_steps") && f5.dials.length() == 0, "no step, no effect: " + a5.text)
+  remove_tree(d2)
+}
+
+test "kv: a store this station could not read back is never written, and the one there stays usable" {
+  let data = temp_data("kv-quota")
+  let m = match proto::parse_manifest(linear_manifest().replace("\"capabilities\": {", "\"capabilities\": { \"kv\": { \"scope\": \"workspace\", \"maxBytes\": 16777216 },")) {
+    Ok(m) => m
+    Err(_) => panic("manifest")
+  }
+  let lock : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+  ck(kv_effect(lock, data, WS, m, proto::Effect::KvPut(1L, "a", "kept")) is proto::AsyncResult::Ack(_), "a first entry")
+  let many : Map[String, String] = Map::new()
+  for i in 0..<65536 {
+    many.set("k" + i.to_string(), "")
+  }
+  ck(kv_save(data, WS, m.id, many) is Err(("kv_quota", _)), "65,536 keys are more nodes than are read back")
+  let sb = StringBuilder::new()
+  for _ in 0..<(6 * 1048576) {
+    sb.write_string("\u{1}")
+  }
+  let wide : Map[String, String] = Map::new()
+  wide.set("a", sb.to_string())
+  ck(kv_save(data, WS, m.id, wide) is Err(("kv_quota", _)), "control characters escaped past what is read back")
+  ck(kv_effect(lock, data, WS, m, proto::Effect::KvGet(2L, "a")) is proto::AsyncResult::KvValue(_, Some("kept")), "the store is as it was")
+  ck(kv_effect(lock, data, WS, m, proto::Effect::KvDel(3L, "a")) is proto::AsyncResult::Ack(_), "and still takes a delete")
+  remove_tree(data)
+}
+
+test "tools: an answer past 256 KiB is cut at a character's start" {
+  let sb = StringBuilder::new()
+  for _ in 0..<100000 {
+    sb.write_string("中")
+  }
+  let a = said(sb.to_string(), false)
+  let b = a.text.to_bytes()
+  ck(b.length() < 300000 && a.text.contains("[cut at 262144 bytes]"), "cut")
+  ck(proto::is_valid_utf8(a.text), "still UTF-8")
+}
+
+fn kv_wasm() -> Bytes {
+  first_file(["host_plugins/testdata/kv_counter.wasm", "testdata/kv_counter.wasm"])
+}
+
+fn kv_manifest() -> String {
+  first_file(["../plugin_sdk/examples/kv_counter/manifest.json", "plugin_sdk/examples/kv_counter/manifest.json"]).to_string()
+}
+
+fn tallied(t : PluginTools) -> String {
+  t.tally.registry.load().to_string() + " " + t.tally.heads.load().to_string() + " " + t.tally.modules.load().to_string()
+}
+
+test "tools: the committed kv_counter module is the build its manifest names" {
+  ck(kv_manifest().contains("\"sha256\": \"" + crypto::sha256_hex(kv_wasm()) + "\""), "testdata/kv_counter.wasm is stale: copy the example's build")
+}
+
+test "tools: listing reads the registry once and no module; a call reads the registry once and its own module" {
+  let (data, tools) = tools_here("tools-reckon", fn(_k) { true })
+  install_tools(data, kv_manifest(), kv_wasm(), fn(_k) { true })
+  let listed = tools.list(WS, locked(), fn(_n) { false })
+  ck(listed.length() == 6, "two plugins' six tools listed")
+  ck(tallied(tools) == "1 1 0", "one registry read, one head check, no module: " + tallied(tools))
+  let get = tool_name("monoid.example.kv-counter", "kv_get")
+  let a = call(tools, locked(), get, "{\"key\":\"n\"}", vault(Map::new()), FakeNet::new().net(), 1L)
+  ck(!a.is_error && tallied(tools) == "2 2 1", "a call: one more registry read and its module alone: " + tallied(tools) + " " + a.text)
+  // (no module is read to list: with every module gone the tools are still listed, and a call is refused)
+  for e in must(load_registry(data, WS), "registry").entries {
+    let _ = station_sys::unlink(blob_path(data, WS, e.wasm_sha256))
+  }
+  ck(tools.list(WS, locked(), fn(_n) { false }).length() == 6 && tallied(tools) == "3 3 1", "listed without a module: " + tallied(tools))
+  let gone = call(tools, locked(), get, "{\"key\":\"n\"}", vault(Map::new()), FakeNet::new().net(), 2L)
+  ck(gone.is_error && gone.text == "the plugin monoid.example.kv-counter cannot run here: monoid.example.kv-counter: its module is not on this station" && tallied(tools) == "4 4 2", "the call reads it and says why: " + gone.text)
+  // (a head no owner key takes lists nothing, and reads no module)
+  ck(tools.list(WS, reg::SafeModePolicy::Locked([]), fn(_n) { false }).length() == 0 && tallied(tools) == "5 5 2", "no head: nothing")
+  remove_tree(data)
+}
+
+test "kv: a real module gets, puts, deletes and bumps through tools/call, held to its quota, its memory let go of" {
+  let data = temp_data("kv-e2e")
+  install_tools(data, kv_manifest(), kv_wasm(), fn(_k) { true })
+  let tools = PluginTools::new(data, SyncBox::new())
+  let kv = fn(tool : String, args : String) -> ToolAnswer {
+    call(tools, locked(), tool_name("monoid.example.kv-counter", tool), args, vault(Map::new()), FakeNet::new().net(), 1L)
+  }
+  let said = fn(a : ToolAnswer) { (if a.is_error { "error " } else { "" }) + a.text }
+  ck(said(kv("kv_get", "{\"key\":\"n\"}")) == "{\"value\":null}", "absent")
+  ck(said(kv("kv_put", "{\"key\":\"n\",\"value\":\"41\"}")) == "{\"ok\":true}", "put")
+  let file = data + "/workspaces/" + WS + "/plugin-kv/" + reg::sha256_text("monoid.example.kv-counter") + ".json"
+  ck(station_sys::read_file_strict(file) is Ok(_), "kept in the plugin's own file")
+  ck(said(kv("kv_get", "{\"key\":\"n\"}")) == "{\"value\":\"41\"}", "read back")
+  ck(said(kv("kv_bump", "{\"key\":\"n\"}")) == "{\"count\":\"42\"}", "bumped over two steps")
+  ck(said(kv("kv_del", "{\"key\":\"n\"}")) == "{\"ok\":true}" && said(kv("kv_get", "{\"key\":\"n\"}")) == "{\"value\":null}", "deleted")
+  ck(said(kv("kv_put", "{\"key\":\"a\",\"value\":\"0123456789012345678901234567890123456789\"}")) == "{\"ok\":true}", "41 of 64 bytes")
+  let over = kv("kv_put", "{\"key\":\"b\",\"value\":\"01234567890123456789012345\"}")
+  ck(over.is_error && over.text.starts_with("kv_quota: "), "past the quota: " + said(over))
+  ck(said(kv("kv_get", "{\"key\":\"b\"}")) == "{\"value\":null}", "nothing of it kept")
+  // (the instance a call ran in holds no memory once it ended)
+  let env = CallEnv::{ secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "")) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: 1L, clock: fn() { 1L } }
+  let (ran, mem, left) = run_held(tools, tool_name("monoid.example.kv-counter", "kv_bump"), "{\"key\":\"c\"}", env)
+  ck(ran is Ran::Answered(proto::InvokeResult::Done(_)) && mem.length() > 0 && left == 0L, "memory 0 after the call")
+  remove_tree(data)
+}
+
+test "kv: a workspace that is not an id names no store" {
+  let data = temp_data("kv-ws")
+  let m = match proto::parse_manifest(kv_manifest()) {
+    Ok(m) => m
+    Err(_) => panic("manifest")
+  }
+  let lock : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+  for ws in ["../ws_disk", "ws_disk/../../x", "", "ws disk"] {
+    ck(kv_effect(lock, data, ws, m, proto::Effect::KvPut(1L, "a", "b")) is proto::AsyncResult::Failed(_, "kv_unavailable", _), "refused: " + ws)
+    ck(kv_effect(lock, data, ws, m, proto::Effect::KvGet(2L, "a")) is proto::AsyncResult::Failed(_, "kv_unavailable", _), "nothing read: " + ws)
+  }
+  ck(station_sys::read_dir(data + "/workspaces") is None, "nothing written anywhere")
+  remove_tree(data)
+}

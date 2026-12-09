@@ -5,14 +5,14 @@ import type { Tool } from "../tools/mcp.ts";
 export const DEVICE_LIST = {
   name: "device_list",
   description:
-    "List workspace devices (adb, tcp, serial, airplay, android_tv) attached to stations or lent Android phones, with owner, access, and thisChat status. Whole-station devices are open to every chat; rig devices and phones need owner approval via device_use.",
+    "List workspace devices (adb, tcp, serial, airplay, android_tv) on stations and active lent phones. Phones connect only after approval: request one directly with device_use (omit device for starter, or pass owner email).",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 };
 
 export const DEVICE_USE = {
   name: "device_use",
   description:
-    "Open or request a device from device_list. Open devices bind a 127.0.0.1 port here at once; rig devices and phones post an approval card to their owner (call again once granted). Skill stillfail-jobs (Devices).",
+    "Open or request a device from device_list, or request a person's Android phone directly (even if unlisted). Open devices bind 127.0.0.1 at once; rig devices and phones post an approval card. Skill stillfail-jobs (Devices).",
   inputSchema: {
     type: "object",
     properties: {
@@ -68,7 +68,7 @@ export function deviceTools(d: DeviceTools): Tool[] {
       ...DEVICE_LIST,
       run: async (session) => {
         const all = await d.list(session);
-        if (all.length === 0) return "No device is attached to this workspace's stations, and no phone is lent to this station. A member adds one on a station's page in the still.fail app (添加设备); a person lends their Android phone by turning on 共享调试 in the app on it.";
+        if (all.length === 0) return "No device is attached to this workspace's stations, and no phone is currently connected to this station. An Android phone with 共享调试 enabled connects only after a chat gets approval and does not appear here beforehand: call device_use {reason} (or {device: \"<owner-email>\", reason} for another person's phone) to send an approval card. A member adds station devices on a station's page in the still.fail app (添加设备)."; // non-ui: agent tool output
         return JSON.stringify(all, null, 2);
       },
     },

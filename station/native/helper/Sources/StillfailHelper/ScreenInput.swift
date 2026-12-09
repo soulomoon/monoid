@@ -24,6 +24,8 @@ final class ScreenInput {
     self.displayID = displayID
     self.gamepadMouse = gamepadMouse
     area = { CGDisplayBounds(displayID) }
+    // (what it posts is marked: the curtain's tap lets the viewer's input through, never the Mac's own: Curtain.swift)
+    source?.userData = Curtain.mark
   }
 
   func post(_ op: [String: Any]) {

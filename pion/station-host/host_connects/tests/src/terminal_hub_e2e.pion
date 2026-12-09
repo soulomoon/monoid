@@ -48,6 +48,188 @@ fn hub_extract_term_id(rx : String) -> String {
   if end < 0 { "" } else { rest.slice(0, end) }
 }
 
+// Frame-aware reader for a hijacked terminal view stream (`{"status":200,...}\n` + 5-byte framed
+// `TERM_KIND_OUT`/`TERM_KIND_STATE`/`TERM_KIND_SCREEN` records). Preserves leftover wire bytes
+// across consecutive waits and matches `TERM_KIND_OUT` payloads across frame boundaries so a
+// 5-byte binary header splitting a marker (e.g. `PASTE_` | `DONE`) never causes a false timeout
+// or false negative on a forbidden-marker check.
+struct HubStream {
+  fd : Int
+  mut saw_head : Bool
+  mut wire : String
+  mut out_buf : String
+  mut state_buf : String
+  mut screen_buf : String
+  mut eof : Bool
+  mut frame_err : Bool
+  mut frames : Int
+  mut out_bytes : Int
+}
+
+fn HubStream::new(fd : Int) -> HubStream {
+  HubStream::{
+    fd: fd,
+    saw_head: false,
+    wire: "",
+    out_buf: "",
+    state_buf: "",
+    screen_buf: "",
+    eof: false,
+    frame_err: false,
+    frames: 0,
+    out_bytes: 0,
+  }
+}
+
+fn HubStream::pump_frames(self : HubStream, keep_out : Int) -> Unit {
+  if !self.saw_head {
+    let nl = self.wire.index_of("\n")
+    if nl < 0 { return }
+    self.saw_head = true
+    self.wire = self.wire.slice(nl + 1, self.wire.length())
+  }
+  while true {
+    match host_connects::decode_terminal_frame(self.wire, max_len=1048576) {
+      Ok(Some((kind, payload, rest))) => {
+        self.wire = rest
+        self.frames += 1
+        if kind == host_connects::TERM_KIND_OUT {
+          self.out_bytes += payload.length()
+          self.out_buf = self.out_buf + payload
+          if keep_out > 0 && self.out_buf.length() > keep_out * 4 {
+            let cut = self.out_buf.length() - keep_out
+            self.out_buf = self.out_buf.slice(cut, self.out_buf.length())
+          }
+        } else if kind == host_connects::TERM_KIND_STATE {
+          self.state_buf = self.state_buf + payload + "\n"
+          if self.state_buf.length() > 32768 {
+            self.state_buf = self.state_buf.slice(self.state_buf.length() - 16384, self.state_buf.length())
+          }
+        } else if kind == host_connects::TERM_KIND_SCREEN {
+          self.screen_buf = self.screen_buf + payload
+          if self.screen_buf.length() > 131072 {
+            self.screen_buf = self.screen_buf.slice(self.screen_buf.length() - 65536, self.screen_buf.length())
+          }
+        }
+      }
+      Ok(None) => break
+      Err(_) => {
+        self.frame_err = true
+        self.eof = true
+        break
+      }
+    }
+  }
+}
+
+fn HubStream::pump_until(self : HubStream, w : World, timeout_ms : Int, keep_out : Int, check : () -> Bool) -> Bool {
+  self.pump_frames(0)
+  if check() { return true }
+  if keep_out > 0 && self.out_buf.length() > keep_out * 4 {
+    let cut = self.out_buf.length() - keep_out
+    self.out_buf = self.out_buf.slice(cut, self.out_buf.length())
+  }
+  let tok = host_runtime::CancelToken::new()
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, tok)
+  let r = match opened {
+    Ok(x) => x
+    Err(_) => return false
+  }
+  if !r.add(w, self.fd, 1, net::EV_READ) { r.close(w); return false }
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let mut matched = false
+  while !self.eof && !matched && clock_monotonic_us() < deadline {
+    match r.wait(w, 100) {
+      Ok(xs) => {
+        for ev in xs {
+          match ev {
+            host_runtime::Ready::Source(1, _) => {
+              while !self.eof && !matched {
+                let sb = StringBuilder()
+                let n = tcp_read_nb(w, self.fd, sb, 65536)
+                if n == 0 {
+                  self.eof = true
+                } else if n > 0 {
+                  self.wire = self.wire + sb.to_string()
+                  self.pump_frames(0)
+                  if check() {
+                    matched = true
+                  } else if keep_out > 0 && self.out_buf.length() > keep_out * 4 {
+                    let cut = self.out_buf.length() - keep_out
+                    self.out_buf = self.out_buf.slice(cut, self.out_buf.length())
+                  }
+                } else {
+                  break
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      Err(_) => break
+    }
+  }
+  r.close(w)
+  matched
+}
+
+fn HubStream::wait_out(self : HubStream, w : World, needle : String, timeout_ms : Int) -> Bool {
+  let keep = if needle.length() + 256 > 512 { needle.length() + 256 } else { 512 }
+  let ok = self.pump_until(w, timeout_ms, keep, fn() -> Bool { self.out_buf.index_of(needle) >= 0 })
+  if ok {
+    let idx = self.out_buf.index_of(needle)
+    if idx >= 0 {
+      self.out_buf = self.out_buf.slice(idx + needle.length(), self.out_buf.length())
+    }
+  }
+  ok
+}
+
+// Waits for `needle` in decoded `TERM_KIND_OUT` without discarding prior `out_buf` content, returning
+// the matched window (`..needle`) so callers can assert both presence of `needle` and absence of a
+// forbidden earlier marker without frame-boundary split blind spots.
+fn HubStream::wait_out_capture(self : HubStream, w : World, needle : String, timeout_ms : Int) -> Option[String] {
+  let ok = self.pump_until(w, timeout_ms, 0, fn() -> Bool { self.out_buf.index_of(needle) >= 0 })
+  if !ok { return None }
+  let idx = self.out_buf.index_of(needle)
+  if idx < 0 { return None }
+  let end = idx + needle.length()
+  let captured = self.out_buf.slice(0, end)
+  self.out_buf = self.out_buf.slice(end, self.out_buf.length())
+  Some(captured)
+}
+
+fn HubStream::wait_screen_or_out(self : HubStream, w : World, needle : String, timeout_ms : Int) -> Bool {
+  self.pump_until(w, timeout_ms, 0, fn() -> Bool {
+    self.screen_buf.contains(needle) || self.out_buf.contains(needle)
+  })
+}
+
+fn HubStream::wait_state(self : HubStream, w : World, needle : String, timeout_ms : Int) -> Option[String] {
+  let ok = self.pump_until(w, timeout_ms, 512, fn() -> Bool { self.state_buf.index_of(needle) >= 0 })
+  if !ok { return None }
+  let idx = self.state_buf.index_of(needle)
+  if idx < 0 { return None }
+  let hit = self.state_buf
+  self.state_buf = self.state_buf.slice(idx + needle.length(), self.state_buf.length())
+  Some(hit)
+}
+
+fn HubStream::diag(self : HubStream) -> String {
+  let tail = if self.out_buf.length() > 120 {
+    self.out_buf.slice(self.out_buf.length() - 120, self.out_buf.length())
+  } else {
+    self.out_buf
+  }
+  "eof=" + self.eof.to_string() +
+  " frame_err=" + self.frame_err.to_string() +
+  " frames=" + self.frames.to_string() +
+  " out_bytes=" + self.out_bytes.to_string() +
+  " wire_rem=" + self.wire.length().to_string() +
+  " tail=" + tail
+}
+
 fn test_terminal_hub_channel_gate_spectate_and_reconnect(w : World, base : String) -> Result[Unit, String] {
   let mut err_msg : Option[String] = None
   let offered_flag = AtomicInt::new(0) // starts stable (0)
@@ -130,14 +312,15 @@ fn test_terminal_hub_channel_gate_spectate_and_reconnect(w : World, base : Strin
       let ro_req = "POST /admin/api/terminals/" + term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: ro\r\n\r\n" + head_json + "\n"
       let _ = tcp_write(w, fd_ro, ro_req)
       let _ = tcp_set_nonblock(w, fd_ro, true)
-      let rx_ro = hub_read_until(w, fd_ro, "HUB_REPLAY", 30)
-      if !rx_ro.contains("\"types\":false") || !rx_ro.contains("HUB_REPLAY") {
-        err_msg = Some("viewer spectate missing types:false or scrollback replay: " + rx_ro)
+      let s_ro = HubStream::new(fd_ro)
+      let ro_state_ok = s_ro.wait_state(w, "\"types\":false", 3000).is_some()
+      let ro_replay_ok = ro_state_ok && s_ro.wait_screen_or_out(w, "HUB_REPLAY", 3000)
+      if !ro_replay_ok {
+        err_msg = Some("viewer spectate missing types:false or scrollback replay (" + s_ro.diag() + ")")
         tcp_close(w, fd_ro); tcp_close(w, fd1); host_runtime::cancel(http_tok); return
       }
       let _ = tcp_write(w, fd_ro, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' RO_ INJECT\n"))
-      let ro_after = hub_read_until(w, fd_ro, "RO_INJECT", 4)
-      if ro_after.contains("RO_INJECT") {
+      if s_ro.wait_out(w, "RO_INJECT", 400) {
         err_msg = Some("read-only viewer input must never reach PTY")
         tcp_close(w, fd_ro); tcp_close(w, fd1); host_runtime::cancel(http_tok); return
       }
@@ -195,34 +378,40 @@ fn test_terminal_hub_channel_gate_spectate_and_reconnect(w : World, base : Strin
           } else {
             let _ = tcp_write(w, fd_other, stable_req)
             let _ = tcp_set_nonblock(w, fd_other, true)
-            let rx_o = hub_read_until(w, fd_other, "\"types\":true", 20)
-            let term2 = hub_extract_term_id(rx_o)
-            let _ = tcp_write(w, fd_other, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' OTHER_ OK\n"))
-            let out_o = hub_read_until(w, fd_other, "OTHER_OK", 20)
-            if term2 == "" || !out_o.contains("OTHER_OK") {
-              err_msg = Some("second terminal stalled by slow viewer on first terminal: " + out_o)
-            } else {
-              // (7) P1-B: Displaced view input after takeover & post-exit write must not leak or corrupt fd!
-              let fd_take = tcp_connect(w, "127.0.0.1", port)
-              if fd_take >= 0 {
-                let take_req = "POST /admin/api/terminals/" + term2 + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_json + "\n"
-                let _ = tcp_write(w, fd_take, take_req)
-                let _ = tcp_set_nonblock(w, fd_take, true)
-                let rx_t = hub_read_until(w, fd_take, "\"types\":true", 20)
-                if !rx_t.contains("\"types\":true") {
-                  err_msg = Some("takeover view did not acquire typing control")
+            let s_other = HubStream::new(fd_other)
+            match s_other.wait_state(w, "\"types\":true", 2000) {
+              None => {
+                err_msg = Some("second terminal did not acquire typing control (" + s_other.diag() + ")")
+              }
+              Some(st) => {
+                let term2 = hub_extract_term_id(st)
+                let _ = tcp_write(w, fd_other, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' OTHER_ OK\n"))
+                let other_ok = s_other.wait_out(w, "OTHER_OK", 2000)
+                if term2 == "" || !other_ok {
+                  err_msg = Some("second terminal stalled by slow viewer on first terminal (" + s_other.diag() + ")")
                 } else {
-                  let _ = tcp_write(w, fd_other, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' DISPLACED_ LEAK\n"))
-                  let leak = hub_read_until(w, fd_take, "DISPLACED_LEAK", 4)
-                  if leak.contains("DISPLACED_LEAK") {
-                    err_msg = Some("displaced view input leaked to PTY after takeover")
-                  } else {
-                    let _ = tcp_write(w, fd_take, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
-                    let _ = hub_read_until(w, fd_take, "\"ended\":", 30)
-                    let _ = tcp_write(w, fd_take, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "post-exit-noop\n"))
+                  // (7) P1-B: Displaced view input after takeover & post-exit write must not leak or corrupt fd!
+                  let fd_take = tcp_connect(w, "127.0.0.1", port)
+                  if fd_take >= 0 {
+                    let take_req = "POST /admin/api/terminals/" + term2 + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_json + "\n"
+                    let _ = tcp_write(w, fd_take, take_req)
+                    let _ = tcp_set_nonblock(w, fd_take, true)
+                    let s_take = HubStream::new(fd_take)
+                    if s_take.wait_state(w, "\"types\":true", 2000).is_none() {
+                      err_msg = Some("takeover view did not acquire typing control (" + s_take.diag() + ")")
+                    } else {
+                      let _ = tcp_write(w, fd_other, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' DISPLACED_ LEAK\n"))
+                      if s_take.wait_out(w, "DISPLACED_LEAK", 400) {
+                        err_msg = Some("displaced view input leaked to PTY after takeover")
+                      } else {
+                        let _ = tcp_write(w, fd_take, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
+                        let _ = s_take.wait_state(w, "\"ended\":", 3000)
+                        let _ = tcp_write(w, fd_take, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "post-exit-noop\n"))
+                      }
+                    }
+                    tcp_close(w, fd_take)
                   }
                 }
-                tcp_close(w, fd_take)
               }
             }
             tcp_close(w, fd_other)

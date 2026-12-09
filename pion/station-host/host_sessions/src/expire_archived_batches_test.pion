@@ -1,0 +1,434 @@
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn eab_pad3(n : Int) -> String {
+  let s = n.to_string()
+  if s.length() == 1 {
+    "00" + s
+  } else if s.length() == 2 {
+    "0" + s
+  } else {
+    s
+  }
+}
+
+fn eab_rm_rf(path : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(path)
+}
+
+test "archived_workspace_days_from_cfg defaults to 7, disables on <=0, and respects positive values" {
+  let missing = base_codec::json_obj([])
+  debug_assert(archived_workspace_days_from_cfg(missing) == 7.0, "missing archivedWorkspaceDays defaults to 7")
+
+  let non_num = base_codec::json_obj([("archivedWorkspaceDays", base_codec::json_str("invalid"))])
+  debug_assert(archived_workspace_days_from_cfg(non_num) == 7.0, "non-number archivedWorkspaceDays defaults to 7")
+
+  let zero = base_codec::json_obj([("archivedWorkspaceDays", base_codec::json_num(0.0))])
+  debug_assert(archived_workspace_days_from_cfg(zero) == 0.0, "0 disables workspace expiry")
+
+  let neg = base_codec::json_obj([("archivedWorkspaceDays", base_codec::json_num(-5.0))])
+  debug_assert(archived_workspace_days_from_cfg(neg) == 0.0, "negative disables workspace expiry")
+
+  let pos = base_codec::json_obj([("archivedWorkspaceDays", base_codec::json_num(14.0))])
+  debug_assert(archived_workspace_days_from_cfg(pos) == 14.0, "positive archivedWorkspaceDays respected")
+}
+
+test "next_expire_archived_at reschedules None at +1h and clamps >1h Some to +1h" {
+  let now : Int64 = 1000000L
+  debug_assert(
+    next_expire_archived_at(now, None) == now + 3600000L,
+    "None reschedules at now + 1h instead of stopping permanently",
+  )
+  debug_assert(
+    next_expire_archived_at(now, Some(now + 10000L)) == now + 10000L,
+    "Some within 1h kept as-is",
+  )
+  debug_assert(
+    next_expire_archived_at(now, Some(now + 86400000L)) == now + 3600000L,
+    "Some > 1h clamped to now + 1h",
+  )
+  debug_assert(
+    next_expire_archived_at(now, Some(now)) == now,
+    "immediate continuation Some(now) preserved",
+  )
+}
+
+test "expire_archived_workspaces paginates 1 page (<=64) per step past >64 blocked entries and returns next_due" {
+  let base = station_sys::tmpdir() + "/sf-eab-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(base), "mkdir_p base")
+  let data = station_sys::realpath(base).unwrap_or(base)
+  let db_path = data + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  let day : Int64 = 86400000L
+  let owner = wt_test_owner(data)
+  let jobs = station_jobs::JobManager::new(
+    data,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+
+  // Seed 70 due archived sessions blocked by held room leases (#000..#069),
+  // followed by 5 due unblocked archived sessions (#070..#074) past the 64-row page boundary,
+  // plus 20 future archived sessions at 20 * DAY.
+  let seed_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<75 {
+      let key = "old-" + eab_pad3(i)
+      let room = data + "/sessions/chat/" + key
+      let ws = room + "/workspace"
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,created_at,last_active_at,archived_at) VALUES(?1,'cl','claude','cc',?2,?1,'home',?3,?3,?3)",
+        [base_codec::json_str(key), base_codec::json_str(ws), sql_db::int64_to_json(day)],
+      )?
+    }
+    for i in 0..<20 {
+      let key = "future-" + eab_pad3(i)
+      let ws = data + "/sessions/chat/" + key + "/workspace"
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,created_at,last_active_at,archived_at) VALUES(?1,'cl','claude','cc',?2,?1,'home',?3,?3,?3)",
+        [base_codec::json_str(key), base_codec::json_str(ws), sql_db::int64_to_json(20L * day)],
+      )?
+    }
+    Ok(())
+  })
+  debug_assert(seed_res.is_ok(), "seed archived sessions")
+
+  // Hold leases on the first 70 sessions so lease_room skips them without stalling pagination.
+  for i in 0..<70 {
+    let key = "old-" + eab_pad3(i)
+    debug_assert(owner.rooms.start(key, true), "hold room " + key)
+  }
+
+  // Create real workspace files & workspace.tar.zst for due unblocked sessions #070..#074.
+  for i in 70..<75 {
+    let key = "old-" + eab_pad3(i)
+    let room = data + "/sessions/chat/" + key
+    let ws = room + "/workspace"
+    debug_assert(station_sys::mkdir_p(ws), "mkdir ws " + key)
+    debug_assert(station_sys::write_file_mode(ws + "/artifact.txt", "stale".to_bytes(), 384, false), "write artifact")
+    debug_assert(station_sys::write_file_mode(room + "/workspace.tar.zst", "zst".to_bytes(), 384, false), "write archive")
+  }
+
+  let page_sizes : Array[Int] = []
+  let emptied : Array[String] = []
+  let mut total_vm_steps = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, vm : Int) -> Unit {
+    if sql.contains("SELECT key, workspace, archived_at FROM sessions") {
+      page_sizes.push(rows)
+      total_vm_steps += vm
+    }
+  }))
+
+  let cursor = ExpireArchivedCursor::new()
+  let empty_cb = fn(room : String, ws : String) -> Unit {
+    emptied.push(room)
+    let ws_dir = room + "/workspace"
+    match station_sys::read_dir(ws_dir) {
+      Some(entries) => {
+        for entry in entries {
+          let _ = host_upkeep::remove_tree_under_root(data, ws_dir + "/" + entry)
+        }
+      }
+      None => ()
+    }
+    let _ = station_sys::unlink(room + "/workspace.tar.zst")
+    let _ = ws
+  }
+
+  // Step 1: processes at most 1 page (64 rows), keeps cursor active, returns Some(now) to yield actor loop.
+  let step1 = expire_archived_workspaces_step_with_days(db, jobs, owner, data, 7.0, 8L * day, cursor, empty_cb)
+  debug_assert(cursor.active, "cursor remains active after full 64-row page")
+  debug_assert(page_sizes.length() == 1 && page_sizes[0] == 64, "step 1 reads exactly 64 rows")
+  debug_assert(emptied.length() == 0, "first 64 rows are blocked")
+  match step1 {
+    Some(t) => debug_assert(t == 8L * day, "step 1 returns Some(now) for immediate continuation")
+    None => panic("expected Some(now) after full page")
+  }
+
+  // Step 2: resumes from cursor, processes remaining 11 rows (#064..#074), empties #070..#074, resets cursor, returns next_due.
+  let step2 = expire_archived_workspaces_step_with_days(db, jobs, owner, data, 7.0, 8L * day, cursor, empty_cb)
+  db.set_query_observer(None)
+
+  debug_assert(!cursor.active, "cursor reset after final page")
+  debug_assert(total_vm_steps > 0, "expected real non-zero vm_steps on bounded archive query")
+  debug_assert(page_sizes.length() == 2 && page_sizes[1] == 11, "step 2 reads remaining 11 rows")
+  debug_assert(emptied.length() == 5, "expected 5 emptied rooms past 64 blocked, got " + emptied.length().to_string())
+  for i in 70..<75 {
+    let key = "old-" + eab_pad3(i)
+    let room = data + "/sessions/chat/" + key
+    debug_assert(station_sys::stat_raw(room + "/workspace/artifact.txt").is_none(), "artifact removed for " + key)
+    debug_assert(station_sys::stat_raw(room + "/workspace.tar.zst").is_none(), "archive removed for " + key)
+  }
+  match step2 {
+    Some(t) => debug_assert(t == 27L * day, "expected next_due 27*DAY, got " + t.to_string())
+    None => panic("expected Some(27*DAY)")
+  }
+
+  // Disabled (days <= 0) resets cursor and returns None without querying.
+  let off_due = expire_archived_workspaces_step_with_days(db, jobs, owner, data, 0.0, 8L * day, cursor, fn(_r : String, _w : String) -> Unit {})
+  debug_assert(off_due.is_none() && !cursor.active, "days=0 returns None")
+
+  // When all archived sessions are due (no future sessions), sweep completes and returns None.
+  let mut final_due : Option[Int64] = Some(0L)
+  for _ in 0..<5 {
+    final_due = expire_archived_workspaces_step_with_days(db, jobs, owner, data, 7.0, 30L * day, cursor, fn(_r : String, _w : String) -> Unit {})
+    if !cursor.active { break }
+  }
+  debug_assert(final_due.is_none() && !cursor.active, "no future archived sessions -> None")
+
+  db.close()
+  eab_rm_rf(data)
+}
+
+test "parity(cold-archive-batches): relieve_archived low-disk sweep snapshot bound, rechecks, early stop, and bounded vm_steps" {
+  let base = station_sys::tmpdir() + "/sf-relieve-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(base), "mkdir_p base")
+  let data = station_sys::realpath(base).unwrap_or(base)
+  let db = match sql_db::Db::create(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  let day : Int64 = 86400000L
+  let owner = wt_test_owner(data)
+  let jobs = station_jobs::JobManager::new(
+    data,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  let add = fn(key : String, at : Int64) -> Unit {
+    let ws = data + "/sessions/chat/" + key + "/workspace"
+    debug_assert(station_sys::mkdir_p(ws), "mkdir_p " + ws)
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,created_at,last_active_at,archived_at) VALUES(?1,'cl','claude','cc',?2,?1,'home',?3,?3,?3)",
+        [base_codec::json_str(key), base_codec::json_str(ws), sql_db::int64_to_json(at)],
+      ).is_ok(),
+      "insert " + key,
+    )
+  }
+
+  // Case 1: finishes at the last archive it saw when it began (newly added `zz-new` is not emptied).
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<130 {
+      let key = "old-" + eab_pad3(i)
+      let ws = data + "/sessions/chat/" + key + "/workspace"
+      debug_assert(station_sys::mkdir_p(ws), "mkdir_p " + ws)
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,created_at,last_active_at,archived_at) VALUES(?1,'cl','claude','cc',?2,?1,'home',?3,?3,?3)",
+        [base_codec::json_str(key), base_codec::json_str(ws), sql_db::int64_to_json(day)],
+      )?
+    }
+    Ok(())
+  })
+  let gib : Int64 = 1073741824L
+  let big_total : Int64 = 500L * gib
+  let low_mark : Int64 = station_ops::DISK_LOW_BYTES
+
+  // Case 0: small-disk tiered threshold `min(20 GiB, total / 10)` (20 GiB disk -> 2 GiB low mark):
+  // 3 GiB free must NOT trigger reclamation (0 rows read, 0 emptied); 1.5 GiB free MUST trigger.
+  let small_total : Int64 = 20L * gib
+  let small_reads : Array[Int] = []
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+    if sql.contains("SELECT key, workspace, archived_at FROM sessions") { small_reads.push(rows) }
+  }))
+  let small_ok = relieve_archived_workspaces_with(
+    db, jobs, owner, data, 7.0,
+    fn() -> Option[(Int64, Int64)] { Some((3L * gib, small_total)) },
+    fn(_k : String, _r : String) -> Bool { true },
+    fn(_k : String, _r : String, _w : String) -> Unit { panic("20 GiB disk with 3 GiB free must not empty archived workspaces") },
+  )
+  debug_assert(small_ok == 0 && small_reads.length() == 0, "20 GiB disk with 3 GiB free reads 0 rows and empties nothing")
+  let small_emptied : Array[String] = []
+  let small_low = relieve_archived_workspaces_with(
+    db, jobs, owner, data, 7.0,
+    fn() -> Option[(Int64, Int64)] {
+      if small_emptied.length() > 0 { Some((3L * gib, small_total)) } else { Some((1536L * 1048576L, small_total)) }
+    },
+    fn(_k : String, _r : String) -> Bool { true },
+    fn(k : String, _r : String, _w : String) -> Unit { small_emptied.push(k) },
+  )
+  db.set_query_observer(None)
+  debug_assert(small_low == 1 && small_emptied.length() == 1 && small_emptied[0] == "old-000", "20 GiB disk with 1.5 GiB free triggers reclamation")
+
+  let mut added_new = false
+  let emptied1 : Array[String] = []
+  let pages1 : Array[Int] = []
+  let mut vm1 = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, vm : Int) -> Unit {
+    if sql.contains("SELECT key, workspace, archived_at FROM sessions") {
+      pages1.push(rows)
+      vm1 += vm
+    }
+  }))
+  let n1 = relieve_archived_workspaces_with(
+    db, jobs, owner, data, 7.0,
+    fn() -> Option[(Int64, Int64)] { Some((low_mark - 1L, big_total)) },
+    fn(_k : String, _r : String) -> Bool {
+      if !added_new { added_new = true; add("zz-new", day) }
+      true
+    },
+    fn(k : String, _r : String, _w : String) -> Unit { emptied1.push(k) },
+  )
+  db.set_query_observer(None)
+  debug_assert(n1 == 130 && emptied1.length() == 130, "expected 130 emptied, got " + n1.to_string())
+  debug_assert(emptied1[0] == "old-000" && emptied1[129] == "old-129", "exact old-000..old-129 without zz-new")
+  debug_assert(pages1.length() == 3 && pages1[0] == 64 && pages1[1] == 64 && pages1[2] == 2, "bounded <=64 pages")
+  debug_assert(vm1 > 0, "real non-zero vm_steps")
+
+  // Case 2: cleanup rechecks free space before emptying a workspace (room recovers on 3rd check -> 0 emptied).
+  let mut checks = 0
+  let emptied2 : Array[String] = []
+  let n2 = relieve_archived_workspaces_with(
+    db, jobs, owner, data, 7.0,
+    fn() -> Option[(Int64, Int64)] { checks += 1; Some((if checks <= 2 { low_mark - 1L } else { low_mark }, big_total)) },
+    fn(_k : String, _r : String) -> Bool { true },
+    fn(k : String, _r : String, _w : String) -> Unit { emptied2.push(k) },
+  )
+  debug_assert(n2 == 0 && emptied2.length() == 0, "room recovered after sweep began")
+
+  // Case 3: cleanup leaves workspace when room recovers while its contents are checked (in holds_more).
+  let mut room_ok = false
+  let emptied3 : Array[String] = []
+  let n3 = relieve_archived_workspaces_with(
+    db, jobs, owner, data, 7.0,
+    fn() -> Option[(Int64, Int64)] { Some((if room_ok { low_mark } else { low_mark - 1L }, big_total)) },
+    fn(_k : String, _r : String) -> Bool { room_ok = true; true },
+    fn(k : String, _r : String, _w : String) -> Unit { emptied3.push(k) },
+  )
+  debug_assert(n3 == 0 && emptied3.length() == 0, "room recovered while checking workspace")
+
+  // Case 4: stops reading archives once it has freed enough room (0 rows read when enough room; <=64 when 1st frees room).
+  let fetched4 : Array[Int] = []
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+    if sql.contains("SELECT key, workspace, archived_at FROM sessions") { fetched4.push(rows) }
+  }))
+  let n4a = relieve_archived_workspaces_with(
+    db, jobs, owner, data, 7.0,
+    fn() -> Option[(Int64, Int64)] { Some((low_mark, big_total)) },
+    fn(_k : String, _r : String) -> Bool { true },
+    fn(_k : String, _r : String, _w : String) -> Unit {},
+  )
+  debug_assert(n4a == 0 && fetched4.length() == 0, "nothing read while there is enough room")
+  let emptied4 : Array[String] = []
+  let n4b = relieve_archived_workspaces_with(
+    db, jobs, owner, data, 7.0,
+    fn() -> Option[(Int64, Int64)] { Some((if emptied4.length() > 0 { low_mark } else { low_mark - 1L }, big_total)) },
+    fn(_k : String, _r : String) -> Bool { true },
+    fn(k : String, _r : String, _w : String) -> Unit { emptied4.push(k) },
+  )
+  db.set_query_observer(None)
+  debug_assert(n4b == 1 && emptied4.length() == 1 && emptied4[0] == "old-000", "only old-000 emptied")
+  let mut sum4 = 0
+  for r in fetched4 { sum4 += r }
+  debug_assert(sum4 <= 64, "archive rows read <= 64, got " + sum4.to_string())
+
+  db.close()
+  eab_rm_rf(data)
+}
+
+test "expire_archived_workspaces caps EmptyWorkspace to 1 in-flight on WaitPool and drains remaining rooms across rounds" {
+  let base = station_sys::tmpdir() + "/sf-exp-cap-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(base), "mkdir_p base")
+  let data = station_sys::realpath(base).unwrap_or(base)
+  let db = match sql_db::Db::create(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  let day : Int64 = 86400000L
+  let owner = wt_test_owner(data)
+  let jobs = station_jobs::JobManager::new(
+    data,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  for i in 0..<3 {
+    let key = "exp-" + i.to_string()
+    let room = data + "/sessions/chat/" + key
+    let ws = room + "/workspace"
+    debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+    debug_assert(station_sys::write_file_atomic(ws + "/artifact.txt", "x".to_bytes()), "write artifact")
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,archived_at,archived_by) VALUES(?1,'ember','thread','claude','p1',?2,?3,1,1,?4,'manual')",
+        [base_codec::json_str(key), base_codec::json_str(ws), base_codec::json_str("t-" + key), base_codec::json_int64((i + 1).to_int64() * day)],
+      ).is_ok(),
+      "insert " + key,
+    )
+  }
+
+  let waits = WaitPool::new(2, 4)
+  let cursor = ExpireArchivedCursor::new()
+  let dispatched : Array[String] = []
+  let dispatch_async = fn(key : String, room : String, ws : String) -> Bool {
+    if waits.try_submit_empty_workspace(owner.stop, data, key, room, del_dirname(ws), owner.box, owner.rooms) {
+      dispatched.push(key)
+      true
+    } else {
+      false
+    }
+  }
+  let noop = fn(_r : String, _w : String) -> Unit {}
+
+  // Round 1: 3 rooms are expired, but at most 1 EmptyWorkspace is submitted into WaitPool;
+  // step returns None (never Some(now)!) so next_expire_archived_at never compresses wait_ms to 0.
+  let due1 = expire_archived_workspaces_step_with_days(db, jobs, owner, data, 7.0, 20L * day, cursor, noop, empty_room_async=Some(dispatch_async))
+  debug_assert(due1.is_none() && next_expire_archived_at(20L * day, due1) > 20L * day, "in-flight dispatch returns None so actor never busy-spins")
+  debug_assert(dispatched.length() == 1 && dispatched[0] == "exp-0", "round 1 dispatches only exp-0")
+  debug_assert(waits.empty_inflight.load() == 1 && waits.held.load() == 1 && waits.has_room(), "WaitPool keeps headroom while 1 EmptyWorkspace is in flight")
+  debug_assert(cursor.active && cursor.key == "exp-0", "cursor stops at exp-0")
+  // While exp-0 is still in flight, trying to submit another EmptyWorkspace is refused without saturating WaitPool.
+  debug_assert(!waits.try_submit_empty_workspace(owner.stop, data, "exp-1", data + "/sessions/chat/exp-1", data + "/sessions/chat/exp-1", owner.box, owner.rooms), "second concurrent EmptyWorkspace refused")
+  debug_assert(waits.held.load() == 1, "refused submit does not occupy WaitPool slot")
+
+  // Simulate worker completing exp-0 (setting empty_finished=1 -> take_empty_finished() wakes next round), then exp-1 -> exp-2.
+  for expected in ["exp-1", "exp-2"] {
+    match waits.queue.try_recv() {
+      Ok(Some(Job::EmptyWorkspace(j))) => {
+        let _ = j.inflight.fetch_add(-1)
+        j.finished.store(1)
+        let _ = waits.held.fetch_add(-1)
+        owner.rooms.end(j.key)
+      }
+      _ => panic("expected queued EmptyWorkspaceJob")
+    }
+    debug_assert(waits.take_empty_finished(), "completion sets empty_finished wake flag")
+    debug_assert(!waits.take_empty_finished(), "take_empty_finished consumes flag once")
+    let due_next = expire_archived_workspaces_step_with_days(db, jobs, owner, data, 7.0, 20L * day, cursor, noop, empty_room_async=Some(dispatch_async))
+    debug_assert(due_next.is_none(), "subsequent in-flight dispatch also returns None")
+    debug_assert(dispatched[dispatched.length() - 1] == expected && waits.empty_inflight.load() == 1, "dispatched " + expected)
+  }
+  // Refuse final job (simulating shutdown) -> inflight resets to 0, finished flag set, and room lease released (fail-open).
+  match waits.queue.try_recv() {
+    Ok(Some(job)) => {
+      refuse_wait_job(job)
+      let _ = waits.held.fetch_add(-1)
+    }
+    _ => panic("expected final EmptyWorkspaceJob")
+  }
+  debug_assert(waits.empty_inflight.load() == 0 && waits.take_empty_finished(), "refuse_wait_job resets empty_inflight to 0 and signals finished")
+
+  db.close()
+  eab_rm_rf(data)
+}

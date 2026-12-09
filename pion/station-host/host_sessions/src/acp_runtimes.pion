@@ -2,6 +2,8 @@ import "base_codec"
 import "host_shim"
 import "station_drivers"
 import "station_jobs"
+import "station_ops"
+import "station_sessions"
 import "station_sys"
 
 // What each ACP runtime does its own way in a turn (acp.ts's driver hooks: agy.ts, devin.ts, hermes.ts, kiro.ts,
@@ -17,6 +19,37 @@ struct AcpAsk {
   optional : Bool
 }
 
+let AGY_NO_CATALOG_ERR : String = "Antigravity CLI could not load its model catalog: connection failed"
+let AGY_NO_EXPERIMENTS_ERR : String = "Antigravity CLI could not load its experiments: connection failed"
+
+// What a refused agy login's words are as a turn's failure: a sign-in's (the notice and failover say so) where the
+// station's failure words say auth, as agy.ts `failureOf` classifies the error `AgyDriver.begin` throws.
+fn agy_open_fail_kind(said : String) -> TurnFailKind {
+  match station_drivers::failure_of(said, station_drivers::FailureWords::empty()) {
+    station_drivers::FailureReason::Auth => TurnFailKind::Auth
+    _ => TurnFailKind::Other
+  }
+}
+
+// Extracts the `--log-file <path>` argument from an Antigravity CLI launch (direct or wrapped by a proxy).
+fn agy_log_file_from_args(args : Array[String]) -> Option[String] {
+  let mut i = 0
+  while i + 1 < args.length() {
+    if args[i] == "--log-file" && args[i + 1] != "" { return Some(args[i + 1]) }
+    i = i + 1
+  }
+  None
+}
+
+// Whether `home`'s Antigravity CLI OAuth token belongs to a consumer Google subscription (where Mendel/CCPA applies).
+fn agy_is_consumer_profile(home : String) -> Bool {
+  let sep = if station_sys::os_name() == "win32" { "\\" } else { "/" }
+  match station_sys::read_file_strict_capped(station_drivers::agy_token_path(home,sep),65536L) {
+    Ok(b) => station_drivers::agy_is_consumer_token(b.to_string())
+    Err(_) => false
+  }
+}
+
 struct AcpRun {
   runtime : String
   label : String
@@ -24,10 +57,10 @@ struct AcpRun {
   // The chat's model and thinking level ("": the runtime's own), the station's instructions.
   asked : String
   effort : String
-  instructions : String
-  // The `_meta` of initialize, session/new and session/load (Grok Build's rules), and what the opening carries besides
+  mut instructions : String
+  // The `_meta` of initialize, session/new and session/load (Grok Build's rules, Antigravity CLI's systemPrompt), and what the opening carries besides
   // (Devin's folder of the station's rules).
-  meta : Option[base_codec::Json]
+  mut meta : Option[base_codec::Json]
   opening : Array[(String,base_codec::Json)]
   // What a new session's kept opening says besides (Hermes Agent's home, which a resumed one is opened in again).
   header : Array[(String,base_codec::Json)]
@@ -36,6 +69,11 @@ struct AcpRun {
   // What is taken out of anything said back of it: the station's tools' token, a sign-in key, the runtimes' keys its
   // environment carries.
   secrets : Array[String]
+  // Antigravity CLI: per-process `--log-file` path from launch args, consumer-subscription gate, and whether retries
+  // remain (once retries exhaust with models loaded, `opened` logs and continues rather than hard-failing).
+  agy_log : Option[String]
+  agy_consumer : Bool
+  mut agy_retry_experiments : Bool
   // Devin: the key its profile's sign-in left, read once.
   devin_key : Option[String]
   // Kiro: its config options as last said (kiro.ts `absorb`: a session opened, an answer, `config_option_update`).
@@ -43,7 +81,8 @@ struct AcpRun {
   // The model its turns run on and the context its last call had and its window, as usage lines say them.
   mut model : String
   context : Array[Int]
-  // Devin: the running turn's calls counted and the last one's counts (each said twice, the second time as its agent's).
+  // Devin: the running turn's run id, calls counted, and the last one's counts (each said twice, the second time as its agent's).
+  mut devin_run : String
   mut calls : Int
   mut last_call : String
   // Grok Build: each model's window, as the opening said it.
@@ -52,9 +91,28 @@ struct AcpRun {
 
 fn AcpRun::of(spec : station_drivers::DriverLaunchSpec, input : RunnerInput) -> AcpRun {
   let runtime = station_drivers::runtime_kind_to_str(spec.runtime)
-  let meta = match spec.runtime {
-    Grok => match spec.opening_meta_json { Some(m) => match base_codec::json_parse(m) { Ok(j) => Some(j); Err(_) => None }; None => None }
-    _ => None
+  let caps = station_drivers::driver_capabilities(spec.runtime)
+  let meta = if caps.opening_meta && (spec.runtime is Grok || spec.runtime is Agy) {
+    match spec.opening_meta_json {
+      Some(m) => match base_codec::json_parse(m) {
+        Ok(j) => if spec.runtime is Agy {
+          let inner = prop(j, "_meta")
+          match inner {
+            Obj(_) => Some(inner)
+            _ => match j {
+              Obj(fs) if fs.length() > 0 => Some(j)
+              _ => None
+            }
+          }
+        } else {
+          Some(j)
+        }
+        Err(_) => None
+      }
+      None => None
+    }
+  } else {
+    None
   }
   let opening : Array[(String,base_codec::Json)] = match (spec.runtime, spec.rules_dir) {
     (Devin, Some(dir)) => [("additionalDirectories",base_codec::json_arr([base_codec::json_str(dir)]))]
@@ -68,9 +126,12 @@ fn AcpRun::of(spec : station_drivers::DriverLaunchSpec, input : RunnerInput) -> 
   for name in ["WINDSURF_API_KEY","XAI_API_KEY","GROK_CODE_XAI_API_KEY","KIRO_API_KEY"] {
     match station_drivers::env_get(spec.env,name) { Some(v) if v != "" => secrets.push(v); _ => () }
   }
+  let agy_log = match spec.runtime { Agy => agy_log_file_from_args(spec.args); _ => None }
+  let agy_consumer = match spec.runtime { Agy => agy_log.is_some() && agy_is_consumer_profile(input.profile_home); _ => false }
   let key = match spec.runtime { Devin => devin_key(input.profile_home); _ => None }
   match key { Some(k) => secrets.push(k); None => () }
-  AcpRun::{runtime:runtime,label:station_drivers::runtime_label(spec.runtime),home:input.profile_home,asked:input.model,effort:input.effort,instructions:input.instructions,meta:meta,opening:opening,header:header,keeps:!(spec.runtime is Grok),secrets:secrets,devin_key:key,options:base_codec::json_null(),model:input.model,context:[0,0],calls:0,last_call:"",windows:Map::new()}
+  let init_model = if spec.runtime is Devin && input.model != "" { station_sessions::devin_fusion_base(input.model) } else { input.model }
+  AcpRun::{runtime:runtime,label:station_drivers::runtime_label(spec.runtime),home:input.profile_home,asked:input.model,effort:input.effort,instructions:input.instructions,meta:meta,opening:opening,header:header,keeps:!(spec.runtime is Grok),secrets:secrets,agy_log:agy_log,agy_consumer:agy_consumer,agy_retry_experiments:false,devin_key:key,options:base_codec::json_null(),model:init_model,context:[0,0],devin_run:"",calls:0,last_call:"",windows:Map::new()}
 }
 
 // The key a Devin profile's sign-in left (devin.ts `devinKey`).
@@ -119,7 +180,12 @@ fn kiro_mac_fs() -> station_drivers::KiroMacFs {
     unlink: fn(p : String) -> Bool { station_sys::unlink(p) },
     remove_dir_all: fn(p : String) -> Bool { (station_jobs::sys_fs().remove_dir_all)(p) },
     rename: fn(from : String, to : String) -> Bool { station_sys::rename(from, to) },
-    symlink: fn(src : String, dst : String) -> Bool { station_sys::symlink(src, dst, is_dir=true) },
+    symlink: fn(src : String, dst : String) -> Bool {
+      match station_ops::link_os(src, dst, station_ops::StandIns::junction_only()) {
+        Ok(station_ops::Made::Link) | Ok(station_ops::Made::Junction) => true
+        _ => false
+      }
+    },
   }
 }
 
@@ -154,11 +220,11 @@ fn AcpRun::session_valid(self : AcpRun, sid : String) -> Bool {
 
 // Whether the session asked for may be loaded (each driver's `starting`): the station keeps its transcript, and Antigravity
 // CLI still has its conversation; Grok Build has its directory. Else it goes on in a new one.
-fn AcpRun::resumable(self : AcpRun, w : World, input : RunnerInput, sid : String) -> Bool {
+fn AcpRun::resumable(self : AcpRun, input : RunnerInput, sid : String) -> Bool {
   if !self.session_valid(sid) { return false }
   match self.runtime {
     "grok" => grok_session_dir(self.home,sid).is_some()
-    "agy" => kept_exists(self.home,"agy",sid) && fs_exists(w,station_drivers::agy_gemini_dir(input.profile_home,"/")+"/antigravity-cli/conversations/"+sid+".db")
+    "agy" => kept_exists(self.home,"agy",sid) && station_sys::stat_raw_err(station_drivers::agy_gemini_dir(input.profile_home,"/")+"/antigravity-cli/conversations/"+sid+".db").is_ok()
     _ => kept_exists(self.home,self.runtime,sid)
   }
 }
@@ -193,7 +259,18 @@ fn AcpRun::opened(self : AcpRun, sid : String, res : base_codec::Json) -> Result
   match self.runtime {
     "agy" => {
       // (its backend not reached as it started: no model it would take, agy.ts `ready` AgyNoCatalog)
-      if agy_offered(prop(res,"models")).length() == 0 { return Err("Antigravity CLI could not load its model catalog: connection failed") }
+      if agy_offered(prop(res,"models")).length() == 0 { return Err(AGY_NO_CATALOG_ERR) }
+      // (consumer subscription: startup ListExperiments failed while models recovered; retry through
+      // AGY_CATALOG_RETRY_MS while retries remain, else open anyway and rely on `toolsUnheard` at turn end, agy.ts `AgyNoExperiments`)
+      if self.agy_consumer && self.agy_retry_experiments {
+        match self.agy_log {
+          Some(path) => match station_sys::read_file_strict_capped(path,2097152L) {
+            Ok(b) => if station_drivers::agy_experiments_failed(b.to_string()) { return Err(AGY_NO_EXPERIMENTS_ERR) }
+            Err(_) => ()
+          }
+          None => ()
+        }
+      }
       // (the model at the thinking level asked, among those the runtime offers: agy.ts `agyVariant`)
       let wanted = match agy_model_id_opt(self.asked,self.effort,prop(res,"models")) {
         Some(w) => w
@@ -308,7 +385,13 @@ fn AcpRun::updated(self : AcpRun, kept : KeptTranscript, params : base_codec::Js
   if said == self.last_call { return }
   self.last_call = said
   self.calls = self.calls + 1
-  let run = prompt.slice(prompt.index_of(":")+1,prompt.length())
+  let run = if self.devin_run != "" {
+    self.devin_run
+  } else {
+    let r = prompt.slice(prompt.index_of(":") + 1, prompt.length())
+    self.devin_run = r
+    r
+  }
   let line = base_codec::json_obj([("type",base_codec::json_str("usage")),("run",base_codec::json_str(if self.calls == 1 { run } else { run + ":" + self.calls.to_string() })),("model",if self.model == "" { base_codec::json_null() } else { base_codec::json_str(self.model) }),("usage",counts),("calls",base_codec::json_int(1)),("context",base_codec::json_int(self.context[0])),("window",base_codec::json_int(self.context[1]))])
   kept.keep(base_codec::json_stringify(line))
 }

@@ -53,8 +53,56 @@ test "ambiguous or invalid body framing is refused before any route" {
   debug_assert(!refused("Content-Length: 5\r\n"), "a length")
 }
 
+// Mirrors `station/test/parts.test.ts:21-36,69-79` on `host_http::Routes` dynamic dispatch.
+test "parity(parts): Routes dispatches dynamically added routes, 503 before ready, 404/405, and 200 after mount" {
+  let routes = Routes::new()
+  let mut ready = false
+  routes.add("POST", "/sessions", Route::Handle(fn(_ : Request) -> Handler {
+    if !ready {
+      Handler::Respond(Reply::{ status: 503, body: "{\"error\":\"station starting\"}" })
+    } else {
+      Handler::Respond(Reply::{ status: 200, body: "{\"ok\":true}" })
+    }
+  }))
+  let dispatch = fn(method : String, path : String) -> (Int, String) {
+    let raw = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n\r\n"
+    let head = match http1::parse_request(raw.to_bytes()) {
+      Ok(Complete(h, _)) => h
+      _ => panic("parse failed")
+    }
+    let req = request(head)
+    match routes.lookup_method(req.path, method) {
+      Missing => (404, "{\"error\":\"not found\"}")
+      WrongMethod => (405, "{\"error\":\"method not allowed\"}")
+      Matched(Route::Handle(f)) => match f(req) {
+        Handler::Respond(r) => (r.status, r.body)
+        _ => (500, "")
+      }
+      Matched(_) => (200, "")
+    }
+  }
+
+  // Before agents side is ready: POST /sessions returns 503, GET /overview returns 404.
+  debug_assert(dispatch("POST", "/sessions") == (503, "{\"error\":\"station starting\"}"), "503 before ready")
+  debug_assert(dispatch("GET", "/overview").0 == 404, "404 before route added")
+  debug_assert(dispatch("GET", "/nothing").0 == 404, "404 unknown route")
+  debug_assert(dispatch("DELETE", "/sessions").0 == 405, "405 wrong method")
+
+  // Dynamically mount routes after Routes creation (mirrors parts.routes(...)).
+  ready = true
+  routes.get("/overview", Route::Handle(fn(_ : Request) -> Handler {
+    Handler::Respond(Reply::{ status: 200, body: "{\"viewer\":\"u\"}" })
+  }))
+  routes.get("/shelf", Route::Handle(fn(_ : Request) -> Handler {
+    Handler::Respond(Reply::{ status: 200, body: "{\"books\":1}" })
+  }))
+  debug_assert(dispatch("POST", "/sessions") == (200, "{\"ok\":true}"), "200 once ready")
+  debug_assert(dispatch("GET", "/overview") == (200, "{\"viewer\":\"u\"}"), "200 dynamically mounted /overview")
+  debug_assert(dispatch("GET", "/shelf") == (200, "{\"books\":1}"), "200 dynamically mounted /shelf")
+}
+
 fn held_client(fd : Int) -> Client {
-  Client::{live:None, body: None, stream_close: None, buf: StringBuilder(), out: host_runtime::Stream::new(fd), cursor: 0L, deadline: 0L, answered: false, json_reply: false, streaming: false, response: "", offset: 0, read_eof: false, held: 0L}
+  Client::{live:None, body: None, stream_close: None, buf: StringBuilder(), out: host_runtime::Stream::new(fd), cursor: 0L, deadline: 0L, answered: false, json_reply: false, streaming: false, status_watch: false, next_status: "", response: "", offset: 0, read_eof: false, held: 0L, gone: None, cancel: None}
 }
 
 test "MCP replies carry JSON media type and notifications have no body" {
@@ -99,4 +147,42 @@ test "a reply given while a Later handler runs is written at once, never through
   debug_assert(later.held == 11L && !later.answered, "held open")
   debug_assert(kept[0].send(Reply::{status:200,body:"done"}), "told the actor")
   match answers.try_recv() { Ok(Some(a)) => debug_assert(a.client == 10 && a.serial == 11L && a.reply.body == "done", "through answers"); _ => debug_assert(false, "sent") }
+}
+
+test "status watch staging suppresses unchanged frames and coalesces slow-reader updates" {
+  let clients : Map[Int, Client] = Map::new()
+  let other = held_client(1)
+  clients.set(1, other)
+  let mut calls = 0
+  let no_watcher = stage_status_watch(clients, "{\"busy\":0}", fn() -> String { calls = calls + 1; "{\"busy\":1}" })
+  debug_assert(no_watcher.is_none() && calls == 0, "status() is not polled with no watchers")
+
+  let watcher = held_client(2)
+  watcher.status_watch = true
+  clients.set(2, watcher)
+
+  let mut last = "{\"busy\":0}"
+  let same = stage_status_watch(clients, last, fn() -> String { calls = calls + 1; "{\"busy\":0}" })
+  debug_assert(same.is_none() && calls == 1, "unchanged snapshot is suppressed")
+  debug_assert(watcher.response == "" && watcher.next_status == "", "no frame queued on duplicate")
+
+  let busy1 = stage_status_watch(clients, last, fn() -> String { calls = calls + 1; "{\"busy\":1}" })
+  debug_assert(busy1 == Some("{\"busy\":1}") && calls == 2, "changed snapshot is staged")
+  last = busy1.unwrap_or(last)
+  debug_assert(watcher.response == "{\"busy\":1}\n" && watcher.next_status == "", "queued into response")
+  debug_assert(other.response == "" && other.next_status == "", "non-watcher untouched")
+
+  let dup_while_inflight = stage_status_watch(clients, last, fn() -> String { calls = calls + 1; "{\"busy\":1}" })
+  debug_assert(dup_while_inflight.is_none() && calls == 3, "duplicate while in-flight suppressed")
+  debug_assert(watcher.next_status == "", "next_status stays empty on duplicate")
+
+  let busy2 = stage_status_watch(clients, last, fn() -> String { calls = calls + 1; "{\"busy\":2}" })
+  debug_assert(busy2 == Some("{\"busy\":2}"), "second change staged into next_status")
+  last = busy2.unwrap_or(last)
+  debug_assert(watcher.response == "{\"busy\":1}\n" && watcher.next_status == "{\"busy\":2}\n", "slow reader holds latest pending frame")
+
+  let busy0 = stage_status_watch(clients, last, fn() -> String { calls = calls + 1; "{\"busy\":0}" })
+  debug_assert(busy0 == Some("{\"busy\":0}"), "third change coalesces over stale next_status")
+  debug_assert(watcher.response == "{\"busy\":1}\n" && watcher.next_status == "{\"busy\":0}\n", "coalesced to latest")
+  debug_assert(other.response == "" && other.next_status == "", "non-watcher still untouched")
 }

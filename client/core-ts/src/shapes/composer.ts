@@ -32,6 +32,7 @@ export const COMPOSER_SHAPES: Record<string, Shape> = {
     ["height", opt("i64"), { client: opt("I54") }],
     ["done", opt("Attachment"), { doc: "Up: as the station keeps it (in no chat until a message takes it)." }],
     ["error", opt("String"), { said: true }],
+    ["retryable", opt("bool"), { doc: "Failed, and what it is read of is still held: `composer.retry` sends it up again. Absent: only taken out." }],
     ["waits", opt("bool"), { doc: "A new chat's, not gone up: it goes up with its message, to the station the message goes to." }],
     ["pasted", opt("PastedInfo")],
     ["ref", opt("ComposerRef"), { doc: "Dragged in from where it is (a station's files, or Finder on a machine that is a station)." }],

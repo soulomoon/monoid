@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { answers, apply, call, subscribe, v } from "./helpers.ts";
-import { base, started, threadView } from "./station-fixture.ts";
+import { base, session, started, threadView } from "./station-fixture.ts";
 import { isMedia, isVideo, linksOf, pullOf, siteOf } from "../src/things.ts";
 import { diffKeyed, specOf } from "../src/collections.ts";
 
@@ -387,5 +387,86 @@ test("a_chats_outline_finds_lists_the_newest_fifty_a_line_each_and_says_how_many
   // Each one line, cut as a row's words are: 64 columns (a Chinese character two), then `…`.
   assert.equal(rows[0].snippet, `第 101 条：部署${"长".repeat(24)}…`);
   assert.ok(found.days.every((d: J, i: number) => i === 0 || (d.date > found.days[i - 1].date && d.day !== found.days[i - 1].day)));
+  core.close();
+});
+
+test("chatOutline_includes_external_non_bot_messages_and_excludes_external_bots", async () => {
+  const { host, core } = await started({
+    ...base(),
+    "GET /threads": [threadView(7, 3)],
+    "GET /threads/7/entries?limit=50": { first: 1, last: 3, entries: [
+      said(1, { authorKind: "person", author: "a@x.com", text: "站内第一条", at: AT }),
+      said(2, { authorKind: "person", author: "U_EXT_BOT", text: "外部机器人回复", fromBot: true, at: AT + 10_000 }),
+      said(3, { authorKind: "agent", author: "k1", text: "本机代理回复", at: AT + 20_000 }),
+    ] },
+    "GET /sessions": [{ ...session("k1", 1), connect: "c1" }],
+    "GET /sessions/k1": {
+      session: { ...session("k1", 1), connect: "c1", transcriptLength: 4 },
+      threads: [
+        threadView(7, 3),
+        { ...threadView(8, 1), surface: "slack:T1", channel: "C1", channelName: "ops", threadTs: "100.0" },
+      ],
+      turns: [],
+      jobs: [],
+    },
+    "GET /sessions/k1/timeline?before=1000000000000000&limit=200&brief=1": {
+      start: 0,
+      end: 4,
+      entries: [
+        {
+          kind: "user",
+          at: new Date(AT + 5_000).toISOString(),
+          text: `<message via="slack" thread="C1/100.0" from="Lin (U_HUMAN)" ts="${((AT + 5_000) / 1000).toFixed(6)}">\nSlack 真人提问：部署好了吗\n</message>`,
+        },
+        {
+          kind: "user",
+          at: new Date(AT + 6_000).toISOString(),
+          text: `<message via="slack" thread="C1/100.0" from="OtherBot (U_OTHER_BOT)" bot ts="${((AT + 6_000) / 1000).toFixed(6)}">\n外部工作区 bot 回复\n</message>`,
+        },
+        {
+          kind: "user",
+          at: new Date(AT + 7_000).toISOString(),
+          text: `<message via="slack" thread="C1/100.0" from="LegacyBot (B01234567)" ts="${((AT + 7_000) / 1000).toFixed(6)}">\n旧记录里的 B 开头 bot\n</message>`,
+        },
+        {
+          kind: "user",
+          at: new Date(AT + 15_000).toISOString(),
+          text: `<message via="feishu" thread="oc_1/om_1" from="Chen (ou_human)" ts="${((AT + 15_000) / 1000).toFixed(6)}">\n飞书真人补充：看下部署日志\n</message>`,
+        },
+      ],
+    },
+  });
+  const ui = core.connect();
+  const values = new Map();
+  subscribe(core, ui, 1, { topic: "chat", station: S, thread: 7 });
+  subscribe(core, ui, 2, { topic: "chatOutline", station: S, thread: 7 });
+  await host.time.pass(1000, 10);
+  apply(host, values);
+  const outline = v(values, 2);
+  // Native seq 2 (`fromBot: true`) is excluded; only seq 1 + 2 external human messages (Slack + Feishu) appear.
+  assert.equal(outline.count, 3);
+  assert.equal(outline.days.length, 1);
+  assert.deepEqual(outline.days[0].seqs, [1]);
+  assert.deepEqual(outline.days[0].elsewhere.map((e: J) => [e.key, e.after]), [
+    ["k1/0/0", 1],
+    ["k1/3/0", 1],
+  ]);
+  // `chat.outline.rows` with `keys` returns external rows with `key`, `seq`, `place`, `words`.
+  call(core, ui, 3, "chat.outline.rows", { station: S, thread: 7, seqs: [1, 2], keys: ["k1/0/0", "k1/3/0"] });
+  await host.time.pass(100);
+  const rows = (answers(host.takeEmitted(), 3) as J).ok.rows;
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].seq, 1);
+  assert.equal(rows[1].key, "k1/0/0");
+  assert.equal(rows[1].words, "Slack 真人提问：部署好了吗");
+  assert.equal(rows[1].place.name, "#ops");
+  assert.equal(rows[2].key, "k1/3/0");
+  assert.equal(rows[2].words, "飞书真人补充：看下部署日志");
+  // `chat.outline.find` finds words in external human messages too, excluding external bots.
+  call(core, ui, 4, "chat.outline.find", { station: S, thread: 7, query: "部署" });
+  await host.time.pass(200);
+  const found = (answers(host.takeEmitted(), 4) as J).ok;
+  const items = found.days.flatMap((d: J) => d.items);
+  assert.deepEqual(items.map((it: J) => it.key), ["k1/0/0", "k1/3/0"]);
   core.close();
 });

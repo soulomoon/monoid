@@ -3,7 +3,9 @@
 // request interrupted as its fiber is): a request runs in a task of its own, so interrupting that task lets go of what
 // it holds at once (the mesh's stream reset, the shell's call given up), and whatever it answers after is not taken.
 
+import "base_codec"
 import "effect"
+import "mesh"
 
 /// How long a JSON answer may be silent, before its head and between its pieces (`requests.ts` `JSON_IDLE_MS`).
 pub let JSON_IDLE_MS : Int = 60000
@@ -93,7 +95,9 @@ pub fn StationTransport::request_cancelable_k(
 
 /// How long a request read as it comes may wait for its head and then between its pieces (`exchange`'s
 /// `headIdleMs` / `bodyIdleMs`; 0: as long as it takes): a JSON answer `JSON_IDLE_MS` each; else a read (`GET` or
-/// `HEAD`, not a preview's page) `BODY_IDLE_MS` for its head, any other none, and `BODY_IDLE_MS` between pieces.
+/// `HEAD`, not a preview's page) `JSON_IDLE_MS` for its head (longer than `HUB_REQ_TIMEOUT_MS` 30 s so a wedged
+/// Hub stream can time out and fall back to P2P before the caller gives up), any other none, and `BODY_IDLE_MS`
+/// between pieces once the head arrives.
 pub fn read_idle_bounds(method_name : String, path : String, json : Bool) -> (Int, Int) {
   if json {
     return (JSON_IDLE_MS, JSON_IDLE_MS)
@@ -101,7 +105,7 @@ pub fn read_idle_bounds(method_name : String, path : String, json : Bool) -> (In
   let m = se_ascii_lower(method_name)
   let preview = path.starts_with("/preview/") || path.starts_with("/admin/api/preview/")
   let read = (m == "get" || m == "head") && !preview
-  (if read { BODY_IDLE_MS } else { 0 }, BODY_IDLE_MS)
+  (if read { JSON_IDLE_MS } else { 0 }, BODY_IDLE_MS)
 }
 
 /// Waits until the read was silent past its bound (`last[0]`: when it last said something; `headed[0]`: its head
@@ -116,7 +120,10 @@ fn idle_watch_k(last : Array[Int64], headed : Array[Bool], head_ms : Int, body_m
       k(effect::Exit::Failed(effect::EffectError::Custom(IDLE_TIMEOUT)))
       return
     }
-    left.to_int()
+    let rem = left.to_int()
+    // When waiting for a head whose budget exceeds `body_ms` (e.g. 60 s head vs 20 s body), cap the
+    // sleep to `body_ms` so once the head arrives we still enforce `body_ms` without overshooting.
+    if !headed[0] && body_ms > 0 && rem > body_ms { body_ms } else { rem }
   }
   // timer: a deadline on a read silent too long (`requests.ts` `within`)
   effect::sleep_k(wait, fn(ex : effect::Exit[Unit]) -> Unit {
@@ -141,10 +148,17 @@ pub fn read_within_k(
   k : (effect::Exit[Unit]) -> Unit,
   json : Bool = false,
   bounded : Bool = true,
+  may : () -> Bool = fn() -> Bool { true },
 ) -> Unit {
   // (one handed on as it comes, a preview's stream, waits as long as it is open: `requests.ts` `previewStream`)
   if !bounded {
-    (streams.read_k)(method_name, path, headers, body, on_head, on_piece, k)
+    if !may() {
+      k(effect::Exit::Interrupted)
+      return
+    }
+    (streams.read_k)(method_name, path, headers, body, on_head, fn(piece : Bytes) -> Unit {
+      if piece.length() > 0 { on_piece(piece) }
+    }, k)
     return
   }
   let (head_ms, body_ms) = read_idle_bounds(method_name, path, json)
@@ -154,6 +168,10 @@ pub fn read_within_k(
   let headed : Array[Bool] = [false]
   effect::race_first_k(
     fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      if !may() {
+        done(effect::Exit::Interrupted)
+        return
+      }
       (streams.read_k)(
         method_name,
         path,
@@ -166,7 +184,7 @@ pub fn read_within_k(
         },
         fn(piece : Bytes) -> Unit {
           last[0] = rt.now()
-          on_piece(piece)
+          if piece.length() > 0 { on_piece(piece) }
         },
         done,
       )
@@ -174,4 +192,53 @@ pub fn read_within_k(
     fn(done : (effect::Exit[Unit]) -> Unit) -> Unit { idle_watch_k(last, headed, head_ms, body_ms, done) },
     k,
   )
+}
+
+/// Collect a JSON response with the same idle deadline for its head and each piece of its body.
+fn read_json_reply_k(
+  streams : StationStreams, method_name : String, path : String, headers : Array[(String, String)], body : Bytes,
+  k : (effect::Exit[HttpReply]) -> Unit, may : () -> Bool,
+) -> Unit {
+  let head : Array[(Int, Array[(String, String)])] = [(0, [])]
+  let pieces : Array[Bytes] = []
+  read_within_k(
+    streams, method_name, path, headers, body,
+    fn(status : Int, hs : Array[(String, String)]) -> Unit { head[0] = (status, hs) },
+    fn(piece : Bytes) -> Unit { pieces.push(piece) },
+    fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => {
+          let (status, hs) = head[0]
+          k(effect::Exit::Succeeded(HttpReply::{ status, headers: hs, body: join_pieces(pieces) }))
+        }
+        effect::Exit::Failed(error) => k(effect::Exit::Failed(error))
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
+    },
+    json=true, may=may,
+  )
+}
+
+let HUB_WAKE_FORBIDDEN : String = "station_wake_forbidden"
+
+fn hub_wake_refusal(e : effect::EffectError) -> Option[mesh::MeshError] {
+  match mesh::mesh_error_of(e) {
+    Some(refusal) if refusal.cause == HUB_WAKE_FORBIDDEN && refusal.code == "forbidden" => Some(refusal)
+    _ => None
+  }
+}
+
+/// Apply existing HTTP refusal policy after the Hub transport fails, including rollback of queued writes.
+fn station_http_outcome(ex : effect::Exit[HttpReply]) -> effect::Exit[HttpReply] {
+  if let effect::Exit::Failed(e) = ex {
+    if let Some(refusal) = hub_wake_refusal(e) {
+      return effect::Exit::Succeeded(HttpReply::{
+        status: 403, headers: [("content-type", "application/json")],
+        body: base_codec::json_stringify(base_codec::json_obj([
+          ("code", base_codec::json_str(refusal.code)), ("error", base_codec::json_str(refusal.message)),
+        ])).to_bytes(),
+      })
+    }
+  }
+  ex
 }

@@ -188,6 +188,273 @@ test "door phase predicates track AwaitingHello, Open, RefusedPendingClose, and 
   let _ = d2.feed_control("{}\n".to_bytes(), 100.to_int64(), refuse, renew)
   assert(!d2.is_awaiting_hello())
   assert(!d2.is_open())
+  assert(d2.is_pending_close())
   assert(test_is_refused_or_ending(d2))
   assert(!d2.is_closed())
+}
+
+test "refused door closes on transport completion and enforces monotonic fail-open cap independent of wall clock" {
+  let allow = fn() -> StreamGuardVerdict { StreamGuardVerdict::Allow }
+  let refuse = fn(_h : base_codec::Json) -> AdmitResult {
+    AdmitResult::Refused(
+      Refusal::{
+        line: base_codec::json_obj([("code", base_codec::json_str("lock_unconfirmed"))]),
+        code: 1,
+        reason: "lock_unconfirmed",
+        error: "denied",
+      },
+    )
+  }
+  let renew = fn(_l : base_codec::Json) -> RenewOutcome { RenewOutcome::SoftError("n/a") }
+
+  let stop_env = direct_istream_stopped(77.to_int64())
+  assert(stop_env.op == "istream.stopped")
+  assert(base_codec::json_stringify(stop_env.args) == "{\"id\":77}")
+
+  // 1) Refused door rearmed on monotonic clock stays open past 500ms and across wall-clock jump,
+  //    then closes immediately on transport completion (`complete_pending_close`).
+  let d = DoorConn::new(11.to_int64())
+  let _ = d.feed_control("{}\n".to_bytes(), 1700000000000.to_int64(), refuse, renew)
+  d.rearm_pending_close(1350.to_int64(), 2000.to_int64())
+  // Wall clock jumps +60s forward while monotonic clock is at 2200ms (850ms after rearm, < 2000ms cap).
+  assert(
+    d.poll_deadlines(1700000060000.to_int64(), allow, close_now_ms=Some(2200.to_int64())).length() == 0,
+  )
+  assert(d.is_pending_close())
+  let closed = d.complete_pending_close()
+  assert(closed.length() == 1)
+  match closed[0] {
+    DoorAction::CloseConn(1, "lock_unconfirmed") => ()
+    _ => panic("expected CloseConn(1, lock_unconfirmed)")
+  }
+  assert(d.is_closed())
+  assert(d.complete_pending_close().length() == 0)
+
+  // 2) Stalled transport (peer never ACKs FIN): fail-open monotonic cap closes at mono == 3000ms
+  //    even when wall clock jumps backward.
+  let d2 = DoorConn::new(12.to_int64())
+  let _ = d2.feed_control("{}\n".to_bytes(), 1700000000000.to_int64(), refuse, renew)
+  d2.rearm_pending_close(1000.to_int64(), 2000.to_int64())
+  assert(
+    d2.poll_deadlines(1699999000000.to_int64(), allow, close_now_ms=Some(2999.to_int64())).length() == 0,
+  )
+  let capped = d2.poll_deadlines(1699999000000.to_int64(), allow, close_now_ms=Some(3000.to_int64()))
+  assert(capped.length() == 1)
+  match capped[0] {
+    DoorAction::CloseConn(1, "lock_unconfirmed") => ()
+    _ => panic("expected fail-open CloseConn at monotonic cap")
+  }
+  assert(d2.is_closed())
+}
+
+test "parity(door): renewal Ending closes after REFUSED_CLOSE_MS even under control-stream backpressure stall, resets late streams, and supports custom Ending line" {
+  let admit = fn(hello : base_codec::Json) -> AdmitResult {
+    match base_codec::json_get(hello, "who") {
+      Some(base_codec::Json::Str(who)) if who == "a" || who == "b" => AdmitResult::Admitted(
+        base_codec::json_obj([("ok", base_codec::json_bool(true)), ("who", base_codec::json_str(who))]),
+        None,
+      )
+      _ => AdmitResult::Refused(
+        Refusal::{
+          line: base_codec::json_obj([("error", base_codec::json_str("nobody's"))]),
+          code: 1,
+          reason: "refused",
+          error: "nobody's",
+        },
+      )
+    }
+  }
+  let renew = fn(line : base_codec::Json) -> RenewOutcome {
+    match base_codec::json_get(line, "out") {
+      Some(base_codec::Json::Bool(true)) => return RenewOutcome::End(
+        Ending::{
+          message: "not this member's any more",
+          code: 3,
+          reason: "credential_refused",
+          line: base_codec::json_obj([("error", base_codec::json_str("not this member's any more"))]),
+        },
+      )
+      _ => ()
+    }
+    match base_codec::json_get(line, "told") {
+      Some(base_codec::Json::Bool(true)) => return RenewOutcome::End(
+        Ending::{
+          message: "taken out",
+          code: 4,
+          reason: "taken_out",
+          line: base_codec::json_obj([
+            ("error", base_codec::json_str("taken out")),
+            ("code", base_codec::json_str("taken_out")),
+          ]),
+        },
+      )
+      _ => ()
+    }
+    match base_codec::json_get(line, "who") {
+      Some(base_codec::Json::Str("a")) => RenewOutcome::Reply(
+        base_codec::json_obj([("ok", base_codec::json_bool(true)), ("who", base_codec::json_str("a"))]),
+        None,
+      )
+      _ => RenewOutcome::SoftError("another member's")
+    }
+  }
+
+  // 1. Control-stream backpressure stall: peer stops draining control stream after hello,
+  // queues a normal renewal + an Ending renewal. Even with unread/backpressured WriteControl
+  // frames never flushed to the peer, EndingPendingClose is armed immediately at now_ms + REFUSED_CLOSE_MS,
+  // FinishControl is emitted, late request streams are reset without calling gone_check, and
+  // poll_deadlines closes the connection with (3, "credential_refused") and emits Ended once.
+  let d = DoorConn::new(10.to_int64())
+  let _ = d.feed_control("{\"who\":\"a\"}\n".to_bytes(), 1000.to_int64(), admit, renew)
+  assert(d.is_open())
+  let stalled_window_bytes : Array[Bytes] = []
+  let acts = d.feed_control(
+    "{\"who\":\"a\"}\n{\"out\":true}\n{\"who\":\"a\"}\n".to_bytes(),
+    1500.to_int64(),
+    admit,
+    renew,
+  )
+  let mut saw_finish = false
+  for i in 0..<acts.length() {
+    match acts[i] {
+      DoorAction::WriteControl(b) => stalled_window_bytes.push(b)
+      DoorAction::FinishControl => saw_finish = true
+      DoorAction::CloseConn(_, _) => panic("must not close before REFUSED_CLOSE_MS")
+      _ => ()
+    }
+  }
+  // Two WriteControl frames queued (first renewal + Ending line), third pipelined line ignored.
+  assert(stalled_window_bytes.length() == 2)
+  assert(saw_finish)
+  assert(test_is_refused_or_ending(d))
+  assert(!d.is_closed())
+
+  // Late request stream opened while EndingPendingClose is reset without consulting gone_check.
+  let mut gone_called = 0
+  let late = d.accept_request_stream(
+    99.to_int64(),
+    fn() -> StreamGuardVerdict {
+      gone_called = gone_called + 1
+      StreamGuardVerdict::Allow
+    },
+  )
+  assert(gone_called == 0)
+  assert(late.length() == 1)
+  match late[0] {
+    DoorAction::ResetStream(sid, 0) => assert(sid == 99.to_int64())
+    _ => panic("expected ResetStream on late stream during EndingPendingClose")
+  }
+
+  // Before deadline (1500 + 200 - 1 = 1699): still open, even though control writes are stalled.
+  let early = d.poll_deadlines(1500.to_int64() + REFUSED_CLOSE_MS - 1.to_int64(), fn() -> StreamGuardVerdict {
+    StreamGuardVerdict::Allow
+  })
+  assert(early.length() == 0)
+  assert(!d.is_closed())
+
+  // At deadline (1500 + 200 = 1700): emits Ended once and CloseConn(3, "credential_refused").
+  let due = d.poll_deadlines(1500.to_int64() + REFUSED_CLOSE_MS, fn() -> StreamGuardVerdict {
+    StreamGuardVerdict::Allow
+  })
+  assert(d.is_closed())
+  assert(due.length() == 2)
+  match due[0] {
+    DoorAction::Ended => ()
+    _ => panic("expected Ended on EndingPendingClose deadline")
+  }
+  match due[1] {
+    DoorAction::CloseConn(3, "credential_refused") => ()
+    _ => panic("expected CloseConn(3, credential_refused)")
+  }
+  // Subsequent poll_deadlines emits nothing (Ended is never repeated).
+  assert(d.poll_deadlines(2000.to_int64(), fn() -> StreamGuardVerdict { StreamGuardVerdict::Allow }).length() == 0)
+
+  // 2. Custom Ending line is sent verbatim and closes with custom (4, "taken_out").
+  let d2 = DoorConn::new(11.to_int64())
+  let _ = d2.feed_control("{\"who\":\"b\"}\n".to_bytes(), 2000.to_int64(), admit, renew)
+  let a2 = d2.feed_control("{\"told\":true}\n".to_bytes(), 2100.to_int64(), admit, renew)
+  assert(a2.length() == 2)
+  match a2[0] {
+    DoorAction::WriteControl(b) => {
+      let s = mesh_wire::bytes_to_str(b)
+      assert(s.contains("\"error\":\"taken out\"") && s.contains("\"code\":\"taken_out\""))
+    }
+    _ => panic("expected WriteControl with custom Ending line")
+  }
+  match a2[1] {
+    DoorAction::FinishControl => ()
+    _ => panic("expected FinishControl after custom Ending")
+  }
+  let due2 = d2.poll_deadlines(2100.to_int64() + REFUSED_CLOSE_MS, fn() -> StreamGuardVerdict {
+    StreamGuardVerdict::Allow
+  })
+  assert(due2.length() == 2)
+  match due2[1] {
+    DoorAction::CloseConn(4, "taken_out") => ()
+    _ => panic("expected CloseConn(4, taken_out)")
+  }
+
+  // 3. Refused hello holds connection for REFUSED_CLOSE_MS, resets late streams, closes with (1, "refused") without Ended.
+  let d3 = DoorConn::new(12.to_int64())
+  let a3 = d3.feed_control("{\"who\":\"nobody\"}\n".to_bytes(), 3000.to_int64(), admit, renew)
+  assert(a3.length() == 2)
+  match a3[0] {
+    DoorAction::WriteControl(b) => assert(mesh_wire::bytes_to_str(b).contains("nobody's"))
+    _ => panic("expected refusal WriteControl")
+  }
+  match a3[1] {
+    DoorAction::FinishControl => ()
+    _ => panic("expected FinishControl after refusal")
+  }
+  assert(d3.poll_deadlines(3000.to_int64() + REFUSED_CLOSE_MS - 1.to_int64(), fn() -> StreamGuardVerdict { StreamGuardVerdict::Allow }).length() == 0)
+  let due3 = d3.poll_deadlines(3000.to_int64() + REFUSED_CLOSE_MS, fn() -> StreamGuardVerdict { StreamGuardVerdict::Allow })
+  assert(due3.length() == 1)
+  match due3[0] {
+    DoorAction::CloseConn(1, "refused") => ()
+    _ => panic("expected CloseConn(1, refused) with no Ended")
+  }
+}
+
+test "parity(door): Ending timer closes connection even when prior WriteControl bytes remain unread (backpressured control stream)" {
+  let d = DoorConn::new(13.to_int64())
+  let admit = fn(hello : base_codec::Json) -> AdmitResult {
+    match base_codec::json_get(hello, "who") {
+      Some(base_codec::Json::Str("a")) => AdmitResult::Admitted(
+        base_codec::json_obj([("ok", base_codec::json_bool(true)), ("who", base_codec::json_str("a"))]),
+        None,
+      )
+      _ => AdmitResult::Refused(
+        Refusal::{ line: base_codec::json_obj([("error", base_codec::json_str("no"))]), code: 1, reason: "refused", error: "refused" },
+      )
+    }
+  }
+  let renew = fn(line : base_codec::Json) -> RenewOutcome {
+    match base_codec::json_get(line, "out") {
+      Some(base_codec::Json::Bool(true)) => RenewOutcome::End(
+        Ending::{
+          message: "not this member's any more",
+          code: 3,
+          reason: "credential_refused",
+          line: base_codec::json_obj([("error", base_codec::json_str("not this member's any more"))]),
+        },
+      )
+      _ => RenewOutcome::Reply(
+        base_codec::json_obj([("ok", base_codec::json_bool(true)), ("who", base_codec::json_str("a"))]),
+        None,
+      )
+    }
+  }
+  let _ = d.feed_control("{\"who\":\"a\"}\n".to_bytes(), 1000.to_int64(), admit, renew)
+  // First renewal's reply is left unread in a simulated 16-byte backpressured buffer; second renewal returns Ending.
+  let a1 = d.feed_control("{\"who\":\"a\"}\n{\"out\":true}\n".to_bytes(), 1100.to_int64(), admit, renew)
+  // Expect 3 actions: WriteControl (first renewal), WriteControl (Ending line), FinishControl — without blocking the Ending deadline.
+  assert(a1.length() == 3)
+  assert(!d.is_closed())
+  // Even without draining the backpressured control buffer, the Ending timer fires at REFUSED_CLOSE_MS and closes the conn.
+  assert(d.poll_deadlines(1100.to_int64() + REFUSED_CLOSE_MS - 1.to_int64(), fn() -> StreamGuardVerdict { StreamGuardVerdict::Allow }).length() == 0)
+  let due = d.poll_deadlines(1100.to_int64() + REFUSED_CLOSE_MS, fn() -> StreamGuardVerdict { StreamGuardVerdict::Allow })
+  assert(due.length() == 2)
+  match due[0] { DoorAction::Ended => (); _ => panic("expected Ended") }
+  match due[1] { DoorAction::CloseConn(3, "credential_refused") => (); _ => panic("expected CloseConn(3, credential_refused)") }
+  assert(d.is_closed())
 }

@@ -1,0 +1,88 @@
+import "base_codec"
+import "crypto"
+import "lock"
+import "sql_db"
+
+fn renewal_digest(cookies : String) -> String { crypto::bytes_to_hex(crypto::sha256(cookies.to_bytes())) }
+
+fn renewal_row(tx : sql_db::Db, ws : String, item : String) -> Result[Option[base_codec::Json], GrantError] {
+  match tx.first("SELECT body FROM vault_renewals WHERE ws=? AND item=?",[text(ws),text(item)]) {
+    Ok(Some(row)) => Ok(Some(from_row(row,"body")?))
+    Ok(None) => Ok(None)
+    Err(_) => Err(Storage)
+  }
+}
+
+fn browser_renewal_for(tx : sql_db::Db, ws : String, item : String) -> Result[Option[base_codec::Json],GrantError] {
+  match renewal_row(tx,ws,item)? {
+    Some(kept) => match base_codec::json_get(kept,"sealed") {
+      Some(Arr(sealed)) if sealed.length() > 0 && field(kept,"id") != "" =>
+      Ok(Some(base_codec::json_obj([("id",text(field(kept,"id"))),("sealed",base_codec::json_arr(sealed))])))
+      _ => Ok(None)
+    }
+    None => Ok(None)
+  }
+}
+
+fn consume_browser_renewal(tx : sql_db::Db, ws : String, item : String, request : base_codec::Json, state : String) -> Result[Unit,GrantError] {
+  let shown = match base_codec::json_get(request,"renewal") { Some(shown) => field(shown,"id"); None => return Ok(()) }
+  if shown == "" || state == "" { return Ok(()) }
+  if let Some(kept) = renewal_row(tx,ws,item)? {
+    if shown == field(kept,"id") && renewal_digest(state) == field(kept,"digest") {
+      return match tx.run("DELETE FROM vault_renewals WHERE ws=? AND item=?",[text(ws),text(item)]) {
+        Ok(_) => Ok(())
+        Err(_) => Err(Storage)
+      }
+    }
+  }
+  Ok(())
+}
+
+fn VaultActor::keep_sealed_browser_renewal(self : VaultActor, use : BrowserUse, until : Int64, state : String, lock : lock::LockState, at : Int64) -> Result[Unit,GrantError] {
+  with_held(self,fn(db : sql_db::Db,entries : Map[String,Held]) -> Result[Unit,GrantError] {
+    let ws = use.caller.workspace
+    if lock.ws != ws || lock.disabled || !grant_device_active(lock,use.use) { return Ok(()) }
+    let grant = match entries.get(held_key(ws,use.use.id)) {
+      Some(Granted(g,expiry,_)) if expiry == until && g.mode == "browser" && g.secret == use.use.secret &&
+      g.sign_key == use.use.sign_key && g.device == use.use.device => g
+      _ => return Ok(())
+    }
+    // Never re-seal or persist renewals for cross-workspace browser leases into the destination workspace.
+    if grant.cross_ws != "" { return Ok(()) }
+    let res = db.tx_err(fn(tx : sql_db::Db) -> Result[Bool,GrantError] {
+      if authenticate(tx,use.caller,use.home)? != grant.session { return Ok(false) }
+      let item = current_listing(tx,ws,grant)?
+      if field(item.listing,"kind") != "browser" { return Ok(false) }
+      let (_,members) = locked_item(tx,ws,grant.vault,grant.item)?
+      let id = "n_"+ulid(at)
+      let fields = base_codec::json_obj([("cookies",text(state))])
+      let sealed : Array[base_codec::Json] = []
+      let seen : Map[String,Bool] = Map::new()
+      for member in members {
+        if seen.contains(member) || lock.members.get(member).is_none() { continue }
+        seen.set(member,true)
+        if let Ok(rows) = seal_save_for_devices(tx,ws,id,fields,lock,member,locked_member_devices(lock,member)) {
+          for row in rows { sealed.push(row) }
+        }
+      }
+      if sealed.length() == 0 { return Ok(false) }
+      let body = base_codec::json_obj([("id",text(id)),("sealed",base_codec::json_arr(sealed)),("digest",text(renewal_digest(state)))])
+      match tx.run("INSERT INTO vault_renewals(ws,item,body) VALUES(?,?,?) ON CONFLICT(ws,item) DO UPDATE SET body=excluded.body",
+        [text(ws),text(grant.item),text(base_codec::json_stringify(body))]) {
+        Ok(1) => {
+          record_browser_renewal(tx,ws,at/1000L,use.use.id,grant.vault,grant.item,grant.session,"renewal")?
+          Ok(true)
+        }
+        _ => Err(Storage)
+      }
+    },storage)
+    match res {
+      Ok(true) => {
+        entries.remove(held_key(ws,use.use.id))
+        Ok(())
+      }
+      Ok(false) => Ok(())
+      Err(e) => Err(e)
+    }
+  })
+}

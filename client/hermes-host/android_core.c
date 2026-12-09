@@ -26,6 +26,11 @@
 // (CoreHost.stopAlone), as still.fail's PushService starts its StillFailCore. The app's own activity starts one so
 // too as it is made (StillfailApp coreAhead), off the UI's thread and before the window's surface: the app takes it as
 // it starts.
+//
+// STILLFAIL_CORE_DUAL (pion/app/scripts/android-pion.sh with STILLFAIL_CORE=dual): linked beside the pure-Pion core
+// (pion/client-core), which answers core_api.h's own names, so this core's are hermes_mb_core_* and its JNI natives of
+// CoreHost.startAlone/stopAlone/running and AdbCore.send are hermes_android_*, which pion/app's stillfail_host_android.c
+// calls where this process runs Hermes (one engine a process: pion/app/native/core_mode_switch.h).
 #include <jni.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -48,28 +53,39 @@
 // dev.mbui, whichever host it is built with (mbui's, or invar's for the pure-Pion UI: STILLFAIL_UI=pion).
 #define MB_CORE_CLASS(name) "dev/mbui/" name
 #define MB_CORE_JNI(name) Java_dev_mbui_CoreHost_##name
+#ifdef STILLFAIL_CORE_DUAL
+#define MB_CORE_API(name) hermes_##name
+#else
+#define MB_CORE_API(name) name
+#endif
 
 JavaVM *mb_android_vm(void);  // android_host.c
 
 static struct {
-  int ready;
+  _Atomic int ready;
   jclass core_host, string, adb_core;
   jmethodID adb_says;
   jfieldID adb_bound;  // AdbCore.bound, set by adb_bind once the core runs (NULL: the app has no AdbCore)
   jmethodID data_dir, asset, init, started, closing, string_init, secure_test, on_app, get_bytes, sync;
   jstring utf8_name;
   jobject listener;  // this core's CoreHost
-  sf_engine *engine;
+  _Atomic(sf_engine *) engine;
   _Atomic mb_core_message_fn on_message;
   _Atomic int dead;  // set on fatal while running; stops mb_core_start from adopting a dead coreAhead engine
-  void *ctx;
-  int alone;  // started for a push or ahead of the app (StillfailApp), no app's yet
+  _Atomic(void *) ctx;
+  int alone;  // background holder count for the current core generation
+  uint64_t gen;  // monotonic instance id incremented on each core start
   char origin[512];  // the still.fail cloud it was started with, and its channel
   int beta;
 } A;
 
 // starting, taking and stopping a core: the app's (GL) thread and a push's
 static pthread_mutex_t A_lock = PTHREAD_MUTEX_INITIALIZER;
+// one-time JNI class/method init (strictly nested inside or independent of A_lock, never acquires A_lock)
+static pthread_mutex_t A_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t A_dir_lock = PTHREAD_MUTEX_INITIALIZER;
+// short leaf lock guarding java_send against concurrent sf_engine_stop (never held while joining the core thread)
+static pthread_mutex_t A_send_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // What the shell says and offers of a tapped view, from its threads (shell_say, shell_media), while a core runs:
 // `tap_open` under T_lock, closed before the engine stops, so nothing reaches the app after.
@@ -190,11 +206,12 @@ static void engine_say(void *ctx, const char *json, size_t len, const uint8_t *b
     return;
   }
   mb_core_message_fn fn = atomic_load_explicit(&A.on_message, memory_order_acquire);
+  void *app_ctx = atomic_load_explicit(&A.ctx, memory_order_acquire);
   if (bytes) {
-    if (fn) fn(json, len, blen ? bytes : &none, blen, A.ctx);
+    if (fn) fn(json, len, blen ? bytes : &none, blen, app_ctx);
     return;
   }
-  if (fn) fn(json, len, NULL, 0, A.ctx);
+  if (fn) fn(json, len, NULL, 0, app_ctx);
 }
 
 // A tapped remote screen's message for the app, from the shell's threads (sf_engine_tap), as the core's would be said.
@@ -203,7 +220,8 @@ static void shell_say(void *ctx, const uint8_t *json, size_t len, const uint8_t 
   static const uint8_t none = 0;
   pthread_mutex_lock(&T_lock);
   mb_core_message_fn fn = atomic_load_explicit(&A.on_message, memory_order_acquire);
-  if (tap_open && fn) fn((const char *)json, len, bytes ? (blen ? bytes : &none) : NULL, blen, A.ctx);
+  void *app_ctx = atomic_load_explicit(&A.ctx, memory_order_acquire);
+  if (tap_open && fn) fn((const char *)json, len, bytes ? (blen ? bytes : &none) : NULL, blen, app_ctx);
   pthread_mutex_unlock(&T_lock);
 }
 
@@ -219,26 +237,26 @@ static uint8_t shell_media(void *ctx, uint64_t call, uint8_t kind, uint8_t key, 
   return took ? 1 : 0;
 }
 
-void mb_core_route_media(mb_core_media_fn take) {
+void MB_CORE_API(mb_core_route_media)(mb_core_media_fn take) {
   pthread_mutex_lock(&T_lock);
   media_take = take;
   pthread_mutex_unlock(&T_lock);
 }
 
-int mb_core_screen_ack(double call, double ts) {
-  sf_engine *e = A.engine;
+int MB_CORE_API(mb_core_screen_ack)(double call, double ts) {
+  sf_engine *e = atomic_load_explicit(&A.engine, memory_order_acquire);
   if (!e || call < 1) return 0;
   return sf_engine_screen_ack(e, (uint64_t)call, ts);
 }
 
-int mb_core_screen_ack_wait(double call, double ts, uint32_t wait_us) {
-  sf_engine *e = A.engine;
+int MB_CORE_API(mb_core_screen_ack_wait)(double call, double ts, uint32_t wait_us) {
+  sf_engine *e = atomic_load_explicit(&A.engine, memory_order_acquire);
   if (!e || call < 1) return 0;
   return sf_engine_screen_ack_wait(e, (uint64_t)call, ts, wait_us);
 }
 
-int mb_core_screen_input(double call, const uint8_t *json, size_t len) {
-  sf_engine *e = A.engine;
+int MB_CORE_API(mb_core_screen_input)(double call, const uint8_t *json, size_t len) {
+  sf_engine *e = atomic_load_explicit(&A.engine, memory_order_acquire);
   if (!e || call < 1 || !json || len == 0) return 0;
   return sf_engine_screen_input(e, (uint64_t)call, json, len);
 }
@@ -255,10 +273,13 @@ static void engine_app_call(void *ctx, uint64_t id, const char *op, const char *
   (*env)->DeleteLocalRef(env, name);
   (*env)->DeleteLocalRef(env, head);
   if (b) (*env)->DeleteLocalRef(env, b);
-  if (cleared(env) && A.engine) {
-    char why[160];
-    int n = snprintf(why, sizeof why, "the app did not take %s", op);
-    sf_engine_complete(A.engine, id, NULL, 0, why, (size_t)n, NULL, 0);
+  if (cleared(env)) {
+    sf_engine *e = atomic_load_explicit(&A.engine, memory_order_acquire);
+    if (e) {
+      char why[160];
+      int n = snprintf(why, sizeof why, "the app did not take %s", op);
+      sf_engine_complete(e, id, NULL, 0, why, (size_t)n, NULL, 0);
+    }
   }
 }
 
@@ -304,10 +325,14 @@ static char *engine_app_sync(void *ctx, const char *op, const char *json, size_t
 
 // What the app's Java asks the core (AdbCore.send): the UI's client, the core's thread takes it in order.
 static void JNICALL java_send(JNIEnv *env, jclass cls, jstring json) {
-  if (!A.engine || !json) return;
+  if (!json) return;
   size_t n = 0;
   char *s = utf8_of(env, json, &n);
-  if (s) sf_engine_receive(A.engine, s, n, NULL, 0);
+  if (!s) return;
+  pthread_mutex_lock(&A_send_lock);
+  sf_engine *e = atomic_load_explicit(&A.engine, memory_order_acquire);
+  if (e) sf_engine_receive(e, s, n, NULL, 0);
+  pthread_mutex_unlock(&A_send_lock);
   free(s);
 }
 
@@ -393,9 +418,17 @@ static void init_shell_android(JNIEnv *env) {
 
 // The classes and methods, once, from the UI's thread (a thread of the app's, whose class loader finds dev.mbui.*).
 static int core_init(JNIEnv *env) {
-  if (A.ready) return 1;
+  if (atomic_load_explicit(&A.ready, memory_order_acquire)) return 1;
+  pthread_mutex_lock(&A_init_lock);
+  if (atomic_load_explicit(&A.ready, memory_order_acquire)) {
+    pthread_mutex_unlock(&A_init_lock);
+    return 1;
+  }
   jclass ch = (*env)->FindClass(env, MB_CORE_CLASS("CoreHost"));
-  if (cleared(env) || !ch) return 0;
+  if (cleared(env) || !ch) {
+    pthread_mutex_unlock(&A_init_lock);
+    return 0;
+  }
   A.core_host = (*env)->NewGlobalRef(env, ch);
   init_shell_android(env);
   A.string = (*env)->NewGlobalRef(env, (*env)->FindClass(env, "java/lang/String"));
@@ -414,15 +447,23 @@ static int core_init(JNIEnv *env) {
       {"complete", "(JJLjava/lang/String;Ljava/lang/String;[B)V", (void *)host_complete},
   };
   (*env)->RegisterNatives(env, A.core_host, natives, 1);
-  if (cleared(env)) return 0;
+  if (cleared(env)) {
+    pthread_mutex_unlock(&A_init_lock);
+    return 0;
+  }
   // 共享调试's own client (dev.mbui.AdbCore), where the app has it
   jclass adb = (*env)->FindClass(env, MB_CORE_CLASS("AdbCore"));
   if (!cleared(env) && adb) {
+#ifdef STILLFAIL_CORE_DUAL
+    // (AdbCore.send is the library's own export, which hands it here: hermes_android_adb_send)
+    int registered = 1;
+#else
     JNINativeMethod sends[] = {{"send", "(Ljava/lang/String;)V", (void *)java_send}};
     // (AdbCore sends nothing till `bound`, set by adb_bind once the core runs: before, a call of its native finds
     // nothing registered, or no engine to take it and no AdbCore.says for its answer)
     int registered = (*env)->RegisterNatives(env, adb, sends, 1) == JNI_OK;
     cleared(env);
+#endif
     A.adb_says = (*env)->GetStaticMethodID(env, adb, "says", "([B[B)V");
     if (!cleared(env) && A.adb_says) {
       A.adb_core = (*env)->NewGlobalRef(env, adb);
@@ -443,7 +484,8 @@ static int core_init(JNIEnv *env) {
     cleared(env);
     (*env)->DeleteLocalRef(env, profile);
   }
-  A.ready = 1;
+  atomic_store_explicit(&A.ready, 1, memory_order_release);
+  pthread_mutex_unlock(&A_init_lock);
   return 1;
 }
 
@@ -461,27 +503,43 @@ static void say_fatal(const char *why) {
   int n = snprintf(buf, sizeof buf, "{\"fatal\":\"%s\"}", why);
   CORE_LOG("core: %s", why);
   mb_core_message_fn fn = atomic_load_explicit(&A.on_message, memory_order_acquire);
-  if (fn) fn(buf, (size_t)n, NULL, 0, A.ctx);
+  void *app_ctx = atomic_load_explicit(&A.ctx, memory_order_acquire);
+  if (fn) fn(buf, (size_t)n, NULL, 0, app_ctx);
 }
 
 /// The app's files' `core` directory (engine->data_dir in core_client.h): kept once asked.
-const char *mb_core_data_dir(void) {
-  static char *dir;
-  if (dir) return dir;
+const char *MB_CORE_API(mb_core_data_dir)(void) {
+  static _Atomic(char *) dir;
+  char *cached = atomic_load_explicit(&dir, memory_order_acquire);
+  if (cached) return cached;
+  pthread_mutex_lock(&A_dir_lock);
+  cached = atomic_load_explicit(&dir, memory_order_acquire);
+  if (cached) {
+    pthread_mutex_unlock(&A_dir_lock);
+    return cached;
+  }
   JNIEnv *env = core_env();
-  if (!core_init(env)) return NULL;
+  if (!core_init(env)) {
+    pthread_mutex_unlock(&A_dir_lock);
+    return NULL;
+  }
   jstring s = (jstring)(*env)->CallStaticObjectMethod(env, A.core_host, A.data_dir);
-  if (cleared(env) || !s) return NULL;
+  if (cleared(env) || !s) {
+    pthread_mutex_unlock(&A_dir_lock);
+    return NULL;
+  }
   const char *c = (*env)->GetStringUTFChars(env, s, NULL);
-  dir = strdup(c);
+  char *copy = strdup(c);
   (*env)->ReleaseStringUTFChars(env, s, c);
   (*env)->DeleteLocalRef(env, s);
-  return dir;
+  atomic_store_explicit(&dir, copy, memory_order_release);
+  pthread_mutex_unlock(&A_dir_lock);
+  return copy;
 }
 
 static void core_start(const char *data_dir, const char *cloud_origin, int beta, mb_core_message_fn on_message, void *ctx) {
   atomic_store_explicit(&A.dead, 0, memory_order_release);
-  A.ctx = ctx;
+  atomic_store_explicit(&A.ctx, ctx, memory_order_release);
   atomic_store_explicit(&A.on_message, on_message, memory_order_release);
   JNIEnv *env = core_env();
   if (!core_init(env)) {
@@ -504,9 +562,10 @@ static void core_start(const char *data_dir, const char *cloud_origin, int beta,
   sf_engine_host host = {NULL, engine_say, engine_app_call, engine_log, engine_thread, engine_app_sync};
   snprintf(A.origin, sizeof A.origin, "%s", cloud_origin);
   A.beta = beta;
-  A.engine = sf_engine_start((const uint8_t *)code, (size_t)size, "core.hbc", data_dir, cloud_origin, beta, "android", &host);
+  sf_engine *started = sf_engine_start((const uint8_t *)code, (size_t)size, "core.hbc", data_dir, cloud_origin, beta, "android", &host);
+  atomic_store_explicit(&A.engine, started, memory_order_release);
   (*env)->ReleaseByteArrayElements(env, script, code, JNI_ABORT);
-  if (!A.engine) {
+  if (!started) {
     (*env)->DeleteGlobalRef(env, A.listener);
     A.listener = NULL;
     say_fatal("the core's thread did not start");
@@ -514,9 +573,10 @@ static void core_start(const char *data_dir, const char *cloud_origin, int beta,
     pthread_mutex_lock(&T_lock);
     tap_open = 1;
     pthread_mutex_unlock(&T_lock);
-    sf_engine_tap(A.engine, shell_say, shell_media, NULL);
+    sf_engine_tap(started, shell_say, shell_media, NULL);
     adb_bind(env, JNI_TRUE);
-    (*env)->CallVoidMethod(env, A.listener, A.started, (jlong)(intptr_t)A.engine);
+    (*env)->CallVoidMethod(env, A.listener, A.started, (jlong)(intptr_t)started);
+    A.gen++;
     cleared(env);
     CORE_LOG("core: started in Hermes (%d bytes of bytecode), its files in %s, cloud %s%s", (int)size, data_dir,
              cloud_origin, beta ? " (beta)" : "");
@@ -531,37 +591,41 @@ static void core_stop(void);
 
 static void probe_taps(void);
 
-void mb_core_start(const char *data_dir, const char *cloud_origin, int beta, mb_core_message_fn on_message, void *ctx) {
+void MB_CORE_API(mb_core_start)(const char *data_dir, const char *cloud_origin, int beta, mb_core_message_fn on_message,
+                                void *ctx) {
   probe_taps();
   pthread_mutex_lock(&A_lock);
   // one started ahead that died before the app attached, or with another still.fail cloud/channel: not the app's
-  if (A.engine && !atomic_load_explicit(&A.on_message, memory_order_acquire) &&
+  sf_engine *cur = atomic_load_explicit(&A.engine, memory_order_acquire);
+  if (cur && !atomic_load_explicit(&A.on_message, memory_order_acquire) &&
       (atomic_load_explicit(&A.dead, memory_order_acquire) || strcmp(A.origin, cloud_origin) != 0 || A.beta != beta)) {
     CORE_LOG("core: the one started with %s%s stopped (dead=%d), the app's is %s%s", A.origin, A.beta ? " (beta)" : "",
              atomic_load_explicit(&A.dead, memory_order_acquire), cloud_origin, beta ? " (beta)" : "");
     core_stop();
     A.alone = 0;
+    cur = NULL;
   }
-  if (!A.engine) {
+  if (!cur) {
     core_start(data_dir, cloud_origin, beta, on_message, ctx);
   } else if (!atomic_load_explicit(&A.on_message, memory_order_acquire)) {
     // one started for a push, or ahead of the app (StillfailApp coreAhead): the app's from now on.
     // Request a fresh `{ id: 0, auth }` snapshot now that `on_message` is attached, because any
     // handshake or early auth boundary emitted while `on_message` was NULL was dropped.
-    A.ctx = ctx;
+    atomic_store_explicit(&A.ctx, ctx, memory_order_release);
     atomic_store_explicit(&A.on_message, on_message, memory_order_release);
     A.alone = 0;
     static const char sync_auth[] = "{\"id\":0,\"call\":\"client.syncAuth\",\"params\":{}}";
-    sf_engine_receive(A.engine, sync_auth, sizeof sync_auth - 1, NULL, 0);
+    sf_engine_receive(cur, sync_auth, sizeof sync_auth - 1, NULL, 0);
     CORE_LOG("core: the one started already (ahead, or for a push) taken by the app");
   }
   pthread_mutex_unlock(&A_lock);
 }
 
-void mb_core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen) {
-  if (!A.engine) return;
+void MB_CORE_API(mb_core_send)(const char *json, size_t len, const uint8_t *bytes, size_t blen) {
+  sf_engine *e = atomic_load_explicit(&A.engine, memory_order_acquire);
+  if (!e) return;
   static const uint8_t none = 0;
-  sf_engine_receive(A.engine, json, len, bytes ? (blen ? bytes : &none) : NULL, blen);
+  sf_engine_receive(e, json, len, bytes ? (blen ? bytes : &none) : NULL, blen);
 }
 
 static void core_stop(void) {
@@ -572,8 +636,10 @@ static void core_stop(void) {
   adb_bind(env, JNI_FALSE);
   (*env)->CallVoidMethod(env, A.listener, A.closing);
   cleared(env);
-  sf_engine_stop(A.engine);  // joins the core's thread
-  A.engine = NULL;
+  pthread_mutex_lock(&A_send_lock);
+  sf_engine *e = atomic_exchange_explicit(&A.engine, NULL, memory_order_acq_rel);
+  pthread_mutex_unlock(&A_send_lock);
+  if (e) sf_engine_stop(e);  // joins the core's thread
   atomic_store_explicit(&A.dead, 0, memory_order_release);
   atomic_store_explicit(&A.on_message, NULL, memory_order_release);
   (*env)->DeleteGlobalRef(env, A.listener);
@@ -581,45 +647,127 @@ static void core_stop(void) {
   CORE_LOG("core: stopped");
 }
 
-void mb_core_stop(void) {
+void MB_CORE_API(mb_core_stop)(void) {
   pthread_mutex_lock(&A_lock);
-  if (A.engine) core_stop();
+  if (atomic_load_explicit(&A.engine, memory_order_acquire)) core_stop();
   A.alone = 0;
   pthread_mutex_unlock(&A_lock);
 }
 
-// A push's core (dev.mbui.Push, on FCM's thread): the one running, else one started here with no app's client yet (its
-// files where the app keeps them, still.fail cloud at `cloud`). True when one runs.
-JNIEXPORT jboolean JNICALL MB_CORE_JNI(startAlone)(JNIEnv *env, jclass c, jstring cloud, jboolean beta) {
+// Acquire a background lease on the Hermes core:
+//   0  -> no live core (start failed)
+//  -1  -> foreground app already owns the live core (release is a no-op)
+//  >0  -> monotonic core generation token whose background holder count was incremented
+static jlong hermes_acquire_alone_impl(JNIEnv *env, jstring cloud, jboolean beta) {
   pthread_mutex_lock(&A_lock);
-  if (!A.engine) {
-    const char *dir = mb_core_data_dir();
+  /* Only reclaim a dead background-owned engine here; a foreground-owned engine is torn down by the UI lifecycle. */
+  sf_engine *cur = atomic_load_explicit(&A.engine, memory_order_acquire);
+  if (cur && !atomic_load_explicit(&A.on_message, memory_order_acquire) &&
+      atomic_load_explicit(&A.dead, memory_order_acquire)) {
+    core_stop();
+    A.alone = 0;
+    cur = NULL;
+  }
+  jlong token = 0;
+  if (!cur) {
+    const char *dir = MB_CORE_API(mb_core_data_dir)();
     const char *origin = (*env)->GetStringUTFChars(env, cloud, NULL);
     if (dir && origin) {
       core_start(dir, origin, beta ? 1 : 0, NULL, NULL);
-      A.alone = A.engine != NULL;
+      cur = atomic_load_explicit(&A.engine, memory_order_acquire);
+      if (cur != NULL && !atomic_load_explicit(&A.dead, memory_order_acquire)) {
+        A.alone = 1;
+        token = (jlong)A.gen;
+      } else if (cur != NULL && !atomic_load_explicit(&A.on_message, memory_order_acquire)) {
+        core_stop();
+        A.alone = 0;
+      }
     }
     if (origin) (*env)->ReleaseStringUTFChars(env, cloud, origin);
+  } else if (!atomic_load_explicit(&A.dead, memory_order_acquire)) {
+    if (!atomic_load_explicit(&A.on_message, memory_order_acquire)) {
+      A.alone++;
+      token = (jlong)A.gen;
+    } else {
+      token = -1;
+    }
   }
-  jboolean running = A.engine != NULL;
   pthread_mutex_unlock(&A_lock);
-  return running;
+  return token;
 }
 
-// The push handled: the core started for it stopped, unless the app has taken it.
-JNIEXPORT void JNICALL MB_CORE_JNI(stopAlone)(JNIEnv *env, jclass c) {
+static void hermes_release_alone_impl(jlong token) {
+  if (token <= 0) return;
   pthread_mutex_lock(&A_lock);
-  if (A.engine && A.alone && !atomic_load_explicit(&A.on_message, memory_order_acquire)) core_stop();
-  A.alone = 0;
+  sf_engine *cur = atomic_load_explicit(&A.engine, memory_order_acquire);
+  if (cur && A.alone > 0 && !atomic_load_explicit(&A.on_message, memory_order_acquire) &&
+      A.gen == (uint64_t)token) {
+    A.alone--;
+    if (A.alone == 0) core_stop();
+  } else if (!cur || atomic_load_explicit(&A.on_message, memory_order_acquire)) {
+    A.alone = 0;
+  }
+  pthread_mutex_unlock(&A_lock);
+}
+
+#ifdef STILLFAIL_CORE_DUAL
+jlong hermes_android_acquire_alone(JNIEnv *env, jstring cloud, jboolean beta) {
+  return hermes_acquire_alone_impl(env, cloud, beta);
+}
+void hermes_android_release_alone(jlong token) { hermes_release_alone_impl(token); }
+jboolean hermes_android_start_alone(JNIEnv *env, jstring cloud, jboolean beta) {
+  return hermes_acquire_alone_impl(env, cloud, beta) != 0 ? JNI_TRUE : JNI_FALSE;
+}
+#else
+JNIEXPORT jlong JNICALL MB_CORE_JNI(acquireAlone)(JNIEnv *env, jclass c, jstring cloud, jboolean beta) {
+  (void)c;
+  return hermes_acquire_alone_impl(env, cloud, beta);
+}
+JNIEXPORT void JNICALL MB_CORE_JNI(releaseAlone)(JNIEnv *env, jclass c, jlong token) {
+  (void)env;
+  (void)c;
+  hermes_release_alone_impl(token);
+}
+JNIEXPORT jboolean JNICALL MB_CORE_JNI(startAlone)(JNIEnv *env, jclass c, jstring cloud, jboolean beta) {
+  (void)c;
+  return hermes_acquire_alone_impl(env, cloud, beta) != 0 ? JNI_TRUE : JNI_FALSE;
+}
+#endif
+
+// The push handled: release one background holder; stop the core only when the last holder leaves and no app adopted it.
+#ifdef STILLFAIL_CORE_DUAL
+void hermes_android_stop_alone(void) {
+#else
+JNIEXPORT void JNICALL MB_CORE_JNI(stopAlone)(JNIEnv *env, jclass c) {
+#endif
+  pthread_mutex_lock(&A_lock);
+  sf_engine *cur = atomic_load_explicit(&A.engine, memory_order_acquire);
+  if (cur && A.alone > 0 && !atomic_load_explicit(&A.on_message, memory_order_acquire)) {
+    A.alone--;
+    if (A.alone == 0) core_stop();
+  } else if (!cur || atomic_load_explicit(&A.on_message, memory_order_acquire)) {
+    A.alone = 0;
+  }
   pthread_mutex_unlock(&A_lock);
 }
 
 // Whether a core runs in this process (the app's, or one a push started).
-JNIEXPORT jboolean JNICALL MB_CORE_JNI(running)(JNIEnv *env, jclass c) { return A.engine != NULL; }
+#ifdef STILLFAIL_CORE_DUAL
+jboolean hermes_android_running(void) { return atomic_load_explicit(&A.engine, memory_order_acquire) != NULL; }
+
+// AdbCore.send, as the library's export hands it here (java_send, which the other build registers itself).
+void hermes_android_adb_send(JNIEnv *env, jstring json) { java_send(env, NULL, json); }
+#else
+JNIEXPORT jboolean JNICALL MB_CORE_JNI(running)(JNIEnv *env, jclass c) {
+  (void)env;
+  (void)c;
+  return atomic_load_explicit(&A.engine, memory_order_acquire) != NULL;
+}
+#endif
 
 /// secure.set/get/delete round-tripped through CoreHost's own answers (MBUI_SECURE_TEST=1 in src/coredemo); the
 /// outcome goes to the log (SECURE_TEST …). Returns at once: 0 when there is no CoreHost.
-int mb_core_secure_test(void) {
+int MB_CORE_API(mb_core_secure_test)(void) {
   JNIEnv *env = core_env();
   if (!core_init(env)) return 0;
   (*env)->CallStaticVoidMethod(env, A.core_host, A.secure_test);

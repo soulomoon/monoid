@@ -1,0 +1,183 @@
+// Deep parity tests for `station/test/multi-account.test.ts` through top-level `host_sessions` production entry points:
+// - `select_profile_across_with_config`: subset non-leakage, cross-runtime model fallback when unpinned/unrestricted,
+//   subset-locked refusal to cross runtimes, and non-matching cross-runtime model stay-put;
+// - `maybe_failover_before_turn_with_config`: pre-turn exhaustion failover across runtimes updating SQLite session row
+//   (`runtime`, `profile`, `runtime_session_id = NULL`) while keeping subset-locked/pinned sessions put;
+// - `session_refills_at_with_config`: subset isolation, pinned isolation,
+//   workspace `withheld` isolation, and cross-runtime refill timing (`now` when healthy, earliest `resetsAt` when all spent).
+
+import "base_codec"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn mad_seed_quota(db : sql_db::Db, profile_id : String, used_pct : Int, resets_at : Int64, now_ms : Int64) -> Unit {
+  let check_json = "{\"state\":\"ok\",\"detail\":\"ok\",\"checkedAt\":" + now_ms.to_string() + "}"
+  let quota_json = "{\"state\":\"ok\",\"checkedAt\":" + now_ms.to_string() + ",\"windows\":[{\"label\":\"5 小时\",\"usedPercent\":" + used_pct.to_string() + ",\"resetsAt\":" + resets_at.to_string() + ",\"minutes\":300}]}"
+  debug_assert(
+    db.run(
+      "INSERT OR REPLACE INTO profile_status(profile, check_json, quota_json, checked_at, quota_at) VALUES(?1, ?2, ?3, ?4, ?4)",
+      [base_codec::json_str(profile_id), base_codec::json_str(check_json), base_codec::json_str(quota_json), base_codec::json_int64(now_ms)],
+    ).is_ok(),
+    "seed profile_status for " + profile_id,
+  )
+}
+
+test "parity(multi-account): subset spend rotation, non-leakage to cc3, and subset/pinned/withheld session_refills_at isolation" {
+  let dir = station_sys::tmpdir() + "/mad-subset-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg_str = "{\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\",\"sonnet\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"second\",\"runtime\":\"claude\",\"home\":\"homes/cc2\",\"models\":[\"opus\",\"sonnet\"]}," +
+  "{\"id\":\"cc3\",\"name\":\"third\",\"runtime\":\"claude\",\"home\":\"homes/cc3\",\"models\":[\"opus\",\"sonnet\"]}," +
+  "{\"id\":\"cc4\",\"name\":\"fourth\",\"runtime\":\"claude\",\"home\":\"homes/cc4\",\"models\":[\"opus\",\"sonnet\"],\"withheld\":[\"W2\"]}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(c) => c; Err(e) => panic(e) }
+
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let now : Int64 = 1_800_000_000_000L
+  let hour : Int64 = 3_600_000L
+
+  // cc spent (100%, resets in 1h), cc2 healthy (10%), cc3 healthy (5%).
+  mad_seed_quota(db, "cc", 100, now + hour, now)
+  mad_seed_quota(db, "cc2", 10, now + hour, now)
+  mad_seed_quota(db, "cc3", 5, now + hour, now)
+  mad_seed_quota(db, "cc4", 5, now + hour, now)
+
+  // 1) Subset [cc, cc2] with cc tried -> moves to cc2, never cc3.
+  match select_profile_across_with_config(None, db, owner, cfg, Some("W1"), now, "claude", Some("opus"), Some("W1"), ["cc", "cc2"], ["cc"], true) {
+    Ok((rt, prof)) => debug_assert(rt == "claude" && prof.id == "cc2", "expected claude/cc2, got " + rt + "/" + prof.id)
+    Err(e) => panic("expected cc2 in subset: " + e)
+  }
+
+  // 2) Both cc and cc2 spent -> does NOT leak to healthy cc3; select_profile_across returns Err.
+  mad_seed_quota(db, "cc2", 100, now + hour / 2L, now)
+  match select_profile_across_with_config(None, db, owner, cfg, Some("W1"), now, "claude", Some("opus"), Some("W1"), ["cc", "cc2"], ["cc", "cc2"], true) {
+    Ok((_, prof)) => panic("must not leak to " + prof.id + " outside subset [cc, cc2]")
+    Err(_) => ()
+  }
+
+  // 3) session_refills_at on subset [cc, cc2] ignores healthy cc3 and returns earliest subset refill (cc2 at now + hour/2).
+  let active : Map[String, Int] = Map::new()
+  let t_subset = session_refills_at_with_config(
+    db, cfg, active, "cc", "claude", Some("opus"), now, now, fn(_ : String, _ : String) -> Bool { false },
+    listed=["cc", "cc2"], pinned=false, ws=Some("W1"), home=Some("W1"),
+  )
+  debug_assert(t_subset == now + hour / 2L, "subset refill must be cc2 (now+30m), not healthy cc3 (now): got " + t_subset.to_string())
+
+  // 4) Pinned session on cc ignores even healthy cc2/cc3 and waits for cc's own refill (now + hour).
+  mad_seed_quota(db, "cc2", 10, now + hour / 2L, now)
+  let t_pinned = session_refills_at_with_config(
+    db, cfg, active, "cc", "claude", Some("opus"), now, now, fn(_ : String, _ : String) -> Bool { false },
+    listed=[], pinned=true, ws=Some("W1"), home=Some("W1"),
+  )
+  debug_assert(t_pinned == now + hour, "pinned refill must wait for cc itself (now+1h): got " + t_pinned.to_string())
+
+  // 5) Withheld isolation: in W2, cc4 is withheld so if cc/cc2/cc3 are all spent, W2 must NOT return now from cc4.
+  mad_seed_quota(db, "cc2", 100, now + hour, now)
+  mad_seed_quota(db, "cc3", 100, now + hour, now)
+  let t_w2 = session_refills_at_with_config(
+    db, cfg, active, "cc", "claude", Some("opus"), now, now, fn(_ : String, _ : String) -> Bool { false },
+    listed=[], pinned=false, ws=Some("W2"), home=Some("W1"),
+  )
+  debug_assert(t_w2 == now + hour, "W2 must ignore withheld cc4 and wait until now+1h: got " + t_w2.to_string())
+  let t_w1 = session_refills_at_with_config(
+    db, cfg, active, "cc", "claude", Some("opus"), now, now, fn(_ : String, _ : String) -> Bool { false },
+    listed=[], pinned=false, ws=Some("W1"), home=Some("W1"),
+  )
+  debug_assert(t_w1 == now, "W1 can use cc4 immediately: got " + t_w1.to_string())
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(multi-account): cross-runtime failover on spend and pre-turn exhaustion, subset/non-matching guard, and cross-runtime refillsAt" {
+  let dir = station_sys::tmpdir() + "/mad-across-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg_str = "{\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"gemini-4-argon\",\"opus\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"second\",\"runtime\":\"claude\",\"home\":\"homes/cc2\",\"models\":[\"gemini-4-argon\"]}," +
+  "{\"id\":\"cx\",\"name\":\"codex\",\"runtime\":\"codex\",\"home\":\"homes/cx\",\"models\":[\"gemini-4-argon\",\"gpt-6-sol\"]}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(c) => c; Err(e) => panic(e) }
+
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let now : Int64 = 1_800_000_000_000L
+  let hour : Int64 = 3_600_000L
+
+  // Both Claude accounts exhausted (100%, reset in 1h); Codex cx healthy (10%, resets in 30m).
+  mad_seed_quota(db, "cc", 100, now + hour, now)
+  mad_seed_quota(db, "cc2", 100, now + hour, now)
+  mad_seed_quota(db, "cx", 10, now + hour / 2L, now)
+
+  // 1) Unrestricted session on claude/gemini-4-argon crosses over to codex/cx.
+  match select_profile_across_with_config(None, db, owner, cfg, Some("W1"), now, "claude", Some("gemini-4-argon"), Some("W1"), [], ["cc"], true) {
+    Ok((rt, prof)) => debug_assert(rt == "codex" && prof.id == "cx", "expected cross-runtime codex/cx, got " + rt + "/" + prof.id)
+    Err(e) => panic("expected cross-runtime codex/cx: " + e)
+  }
+
+  // 2) Subset-locked session (`profiles: ["cc"]` or `["cc","cc2"]`) NEVER crosses runtimes.
+  match select_profile_across_with_config(None, db, owner, cfg, Some("W1"), now, "claude", Some("gemini-4-argon"), Some("W1"), ["cc", "cc2"], ["cc"], true) {
+    Ok((rt, prof)) => panic("subset-locked session must not cross to " + rt + "/" + prof.id)
+    Err(_) => ()
+  }
+
+  // 3) Model not served by any other runtime (`opus`) stays on claude (no cross-runtime match).
+  match select_profile_across_with_config(None, db, owner, cfg, Some("W1"), now, "claude", Some("opus"), Some("W1"), [], ["cc"], true) {
+    Ok((rt, prof)) => panic("opus must not cross to " + rt + "/" + prof.id)
+    Err(_) => ()
+  }
+
+  // 4) Pre-turn failover (`maybe_failover_before_turn_with_config`) updates SQLite row (`runtime`, `profile`, `runtime_session_id = NULL`)
+  //    for unrestricted sessions, while leaving subset-locked sessions untouched.
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,profile_pinned,profiles,model,runtime_session_id,workspace,token,created_at,last_active_at,ws) VALUES" +
+      "('s-free','ember','s-free','claude','cc',0,NULL,'gemini-4-argon','rt-old','/w','tok1',1,1,'W1')," +
+      "('s-kept','ember','s-kept','claude','cc',0,'[\"cc\",\"cc2\"]','gemini-4-argon','rt-kept','/w','tok2',1,1,'W1');",
+    ).is_ok(),
+    "seed sessions",
+  )
+  let row_free = ma_row(db, "SELECT * FROM sessions WHERE key='s-free'")
+  let (next_rt, next_prof) = maybe_failover_before_turn_with_config(None, db, owner, cfg, Some("W1"), now, row_free, "s-free", "claude", "cc", false)
+  debug_assert(next_rt == "codex" && next_prof == "cx", "pre-turn failover must move s-free to codex/cx, got " + next_rt + "/" + next_prof)
+  let db_free = ma_row(db, "SELECT runtime, profile, runtime_session_id FROM sessions WHERE key='s-free'")
+  debug_assert(text_column(db_free, "runtime") == "codex" && text_column(db_free, "profile") == "cx", "SQLite updated to codex/cx")
+  debug_assert(matches_null(sql_db::row_val(db_free, "runtime_session_id")), "runtime_session_id cleared on cross-runtime failover")
+
+  let row_kept = ma_row(db, "SELECT * FROM sessions WHERE key='s-kept'")
+  let (kept_rt, kept_prof) = maybe_failover_before_turn_with_config(None, db, owner, cfg, Some("W1"), now, row_kept, "s-kept", "claude", "cc", false)
+  debug_assert(kept_rt == "claude" && kept_prof == "cc", "subset-locked s-kept must stay on claude/cc, got " + kept_rt + "/" + kept_prof)
+
+  // 5) session_refills_at_with_config for unrestricted returns `now` while cx is healthy, then `now + hour/2` once cx is spent;
+  //    for subset-locked s-kept, ignores cx and waits `now + hour`.
+  let active : Map[String, Int] = Map::new()
+  let t_left_now = session_refills_at_with_config(
+    db, cfg, active, "cc", "claude", Some("gemini-4-argon"), now, now, fn(_ : String, _ : String) -> Bool { false },
+    listed=[], pinned=false, ws=Some("W1"), home=Some("W1"),
+  )
+  debug_assert(t_left_now == now, "unrestricted session wakes immediately while codex cx is healthy: " + t_left_now.to_string())
+
+  mad_seed_quota(db, "cx", 100, now + hour / 2L, now)
+  let t_left_cx = session_refills_at_with_config(
+    db, cfg, active, "cc", "claude", Some("gemini-4-argon"), now, now, fn(_ : String, _ : String) -> Bool { false },
+    listed=[], pinned=false, ws=Some("W1"), home=Some("W1"),
+  )
+  debug_assert(t_left_cx == now + hour / 2L, "unrestricted session waits for earlier codex cx refill (now+30m): " + t_left_cx.to_string())
+
+  let t_kept_only = session_refills_at_with_config(
+    db, cfg, active, "cc", "claude", Some("gemini-4-argon"), now, now, fn(_ : String, _ : String) -> Bool { false },
+    listed=["cc", "cc2"], pinned=false, ws=Some("W1"), home=Some("W1"),
+  )
+  debug_assert(t_kept_only == now + hour, "subset-locked session ignores codex cx and waits for claude refill (now+1h): " + t_kept_only.to_string())
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

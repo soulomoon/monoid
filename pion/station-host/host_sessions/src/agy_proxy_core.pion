@@ -1,0 +1,614 @@
+// Pure, deterministic core of the per-process Antigravity CLI (`agy`) loopback CONNECT proxy.
+//
+// Zero I/O and zero wall-clock dependencies: every timeout, jitter bound, CONNECT target check,
+// self-loop guard, constant-time `Proxy-Authorization` verification, and byte-direction stall
+// backoff transition is testable deterministically with a fake clock and zero sleeps.
+
+import "base64"
+import "crypto"
+import "station_common"
+import "station_drivers"
+
+pub let AGY_PROXY_MONITORED_TARGET : String = "daily-cloudcode-pa.googleapis.com:443"
+pub let AGY_PROXY_RESET_FILE : String = "_proxy_reset.json"
+pub let AGY_STALL_WATCHDOG_MS : Int64 = 240000L
+pub let AGY_PROXY_WATCHDOG_MARGIN_MS : Int64 = 15000L
+pub let AGY_PROXY_MAX_STALL_MS : Int64 = 225000L
+pub let AGY_PROXY_JITTER_RATIO : Double = 0.08
+pub let AGY_PROXY_LEVEL0_STALL_MS : Int64 = 165000L
+pub let AGY_PROXY_LEVEL1_STALL_MS : Int64 = 205000L
+pub let AGY_PROXY_CONNECT_DIAL_TIMEOUT_MS : Int64 = 30000L
+pub let AGY_PROXY_HEADERS_TIMEOUT_MS : Int64 = 30000L
+pub let AGY_PROXY_MAX_CONNECTIONS : Int = 128
+pub let AGY_PROXY_MAX_PENDING_CONNECTIONS : Int = 32
+pub let AGY_PROXY_MIN_SUCCESS_FLIGHTS : Int = 2
+pub let AGY_PROXY_MIN_SUCCESS_CLIENT_BYTES : Int = 128
+pub let AGY_PROXY_MIN_SUCCESS_UPSTREAM_BYTES : Int = 1024
+pub let AGY_PROXY_MAX_HEADER_BYTES : Int = 16384
+pub let AGY_PROXY_VERSION_PROBE_TIMEOUT_MS : Int64 = 2000L
+
+pub fn agy_proxy_default_levels() -> Array[Int64] {
+  [AGY_PROXY_LEVEL0_STALL_MS, AGY_PROXY_LEVEL1_STALL_MS]
+}
+
+fn agy_proxy_round_i64(v : Double) -> Int64 {
+  if v <= 0.0 { return 0L }
+  (v + 0.5).to_int64()
+}
+
+/// Applies symmetric uniform jitter (`±jitter_ratio`, clamped to `<= 0.5`) to `base_ms` using a
+/// caller-supplied unit random value `rand_unit in [0.0, 1.0]`, floored at `1 ms` and hard-clamped
+/// to `<= max_ms` (when `max_ms > 0`).
+pub fn agy_proxy_jitter_timeout_ms(
+  base_ms : Int64,
+  jitter_ratio : Double,
+  rand_unit : Double,
+  max_ms : Int64,
+) -> Option[Int64] {
+  if base_ms <= 0L { return None }
+  let mut value : Int64 = if jitter_ratio <= 0.0 {
+    base_ms
+  } else {
+    let clamped = if jitter_ratio > 0.5 { 0.5 } else { jitter_ratio }
+    let u = if rand_unit < 0.0 { 0.0 } else if rand_unit > 1.0 { 1.0 } else { rand_unit }
+    let factor = 1.0 + (u * 2.0 - 1.0) * clamped
+    let scaled = agy_proxy_round_i64(base_ms.to_double() * factor)
+    if scaled < 1L { 1L } else { scaled }
+  }
+  if max_ms > 0L && value > max_ms {
+    value = max_ms
+  }
+  if value < 1L { Some(1L) } else { Some(value) }
+}
+
+/// Returns true when the launch environment already configures an upstream proxy or `CLOUD_CODE_URL`,
+/// causing the wrapper to fail open to direct `agy` (delegates to `station_drivers`).
+pub fn agy_proxy_has_custom_upstream_env(env : Array[(String, String)]) -> Bool {
+  station_drivers::agy_has_custom_upstream_env(env)
+}
+
+/// Scrubs Node diagnostic env vars when the proxy is active (preserving `NODE_EXTRA_CA_CERTS`).
+pub fn agy_proxy_scrub_diagnostic_env(env : Array[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for pair in env {
+    let (k, _) = pair
+    let low = station_common::ascii_lower(k)
+    if low == "node_debug" ||
+    low == "node_debug_native" ||
+    low == "node_trace_events" ||
+    low == "node_diagnostic_dir" ||
+    low == "node_options" {
+      continue
+    }
+    out.push(pair)
+  }
+  out
+}
+
+pub fn agy_proxy_basic_auth(user : String, pass : String) -> String {
+  "Basic " + base64::encode((user + ":" + pass).to_bytes())
+}
+
+/// Constant-time `Proxy-Authorization` verification using `crypto::constant_time_eq`.
+pub fn agy_proxy_verify_auth(header : Option[String], expected : String) -> Bool {
+  if expected == "" { return false }
+  match header {
+    Some(got) => crypto::constant_time_eq(got.to_bytes(), expected.to_bytes())
+    None => false
+  }
+}
+
+pub fn agy_proxy_strip_ipv6_brackets(host : String) -> String {
+  if host.starts_with("[") && host.ends_with("]") && host.length() >= 2 {
+    host.slice(1, host.length() - 1)
+  } else {
+    host
+  }
+}
+
+pub struct AgyConnectTarget {
+  pub host : String
+  pub port : Int
+  pub canonical : String
+}
+
+fn agy_proxy_parse_port_strict(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 5 { return None }
+  let mut port = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    port = port * 10 + (c - 48)
+  }
+  if port < 1 || port > 65535 { None } else { Some(port) }
+}
+
+/// Parses an RFC 9110 authority-form CONNECT target (`host:port` or `[ipv6]:port`).
+pub fn agy_proxy_parse_connect_target(raw : String) -> Option[AgyConnectTarget] {
+  if raw == "" { return None }
+  for i in 0..<raw.length() {
+    let c = raw.code_unit_at(i)
+    if c <= 32 || c == 47 || c == 64 || c == 127 { return None }
+  }
+  let (host, port_str) = if raw.starts_with("[") {
+    let close = raw.index_of("]")
+    if close <= 1 || close + 1 >= raw.length() || raw.code_unit_at(close + 1) != 58 {
+      return None
+    }
+    (raw.slice(1, close), raw.slice(close + 2, raw.length()))
+  } else {
+    let first_colon = raw.index_of(":")
+    if first_colon <= 0 { return None }
+    let rest = raw.slice(first_colon + 1, raw.length())
+    if rest.contains(":") { return None }
+    (raw.slice(0, first_colon), rest)
+  }
+  let port = match agy_proxy_parse_port_strict(port_str) {
+    Some(p) => p
+    None => return None
+  }
+  let norm_host = station_common::ascii_lower(host)
+  if norm_host == "" { return None }
+  let canonical = if norm_host.contains(":") {
+    "[" + norm_host + "]:" + port.to_string()
+  } else {
+    norm_host + ":" + port.to_string()
+  }
+  Some(AgyConnectTarget::{ host: norm_host, port: port, canonical: canonical })
+}
+
+fn agy_proxy_parse_ipv4_octet(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 3 { return None }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    v = v * 10 + (c - 48)
+  }
+  if v > 255 { None } else { Some(v) }
+}
+
+fn agy_proxy_is_ipv4_literal(s : String) -> Option[(Int, Int, Int, Int)] {
+  let parts = s.split(".")
+  if parts.length() != 4 { return None }
+  let a = match agy_proxy_parse_ipv4_octet(parts[0]) { Some(v) => v; None => return None }
+  let b = match agy_proxy_parse_ipv4_octet(parts[1]) { Some(v) => v; None => return None }
+  let c = match agy_proxy_parse_ipv4_octet(parts[2]) { Some(v) => v; None => return None }
+  let d = match agy_proxy_parse_ipv4_octet(parts[3]) { Some(v) => v; None => return None }
+  Some((a, b, c, d))
+}
+
+/// Returns true for numeric IPv4 or IPv6 literals (used to skip async DNS when already numeric).
+pub fn agy_proxy_is_numeric_ip(host : String) -> Bool {
+  let clean = agy_proxy_strip_ipv6_brackets(host)
+  if agy_proxy_is_ipv4_literal(clean).is_some() { return true }
+  if !clean.contains(":") { return false }
+  for i in 0..<clean.length() {
+    let c = clean.code_unit_at(i)
+    let is_hex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+    if !is_hex && c != 58 && c != 46 { return false }
+  }
+  true
+}
+
+fn agy_proxy_hex_u16(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 4 { return None }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let d = if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else { return None }
+    v = v * 16 + d
+  }
+  Some(v)
+}
+
+fn agy_proxy_ipv6_is_loopback_or_unspec(lower : String) -> Bool {
+  if lower == "::1" || lower == "::" || lower == "0:0:0:0:0:0:0:1" || lower == "0:0:0:0:0:0:0:0" {
+    return true
+  }
+  if lower.starts_with("::ffff:") {
+    let tail = lower.slice(7, lower.length())
+    match agy_proxy_is_ipv4_literal(tail) {
+      Some((a, _, _, _)) => return a == 127 || tail == "0.0.0.0"
+      None => ()
+    }
+    let parts = tail.split(":")
+    if parts.length() == 2 {
+      match (agy_proxy_hex_u16(parts[0]), agy_proxy_hex_u16(parts[1])) {
+        (Some(hi), Some(lo)) => return (hi >> 8) == 127 || (hi == 0 && lo == 0)
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+/// Returns true when `host` names loopback or unspecified local addresses (IPv4, IPv6, IPv4-mapped,
+/// `localhost`, or `*.localhost`).
+pub fn agy_proxy_is_loopback_host(host : String) -> Bool {
+  let mut lower = station_common::ascii_lower(agy_proxy_strip_ipv6_brackets(host))
+  while lower.ends_with(".") {
+    lower = lower.slice(0, lower.length() - 1)
+  }
+  if lower == "localhost" || lower.ends_with(".localhost") || lower == "0.0.0.0" {
+    return true
+  }
+  match agy_proxy_is_ipv4_literal(lower) {
+    Some((a, _, _, _)) => return a == 127
+    None => ()
+  }
+  agy_proxy_ipv6_is_loopback_or_unspec(lower)
+}
+
+pub fn agy_proxy_is_self_loop(host : String, port : Int, own_port : Int) -> Bool {
+  own_port > 0 && port == own_port && agy_proxy_is_loopback_host(host)
+}
+
+pub struct AgyProxyCliArgs {
+  pub verified : Bool
+  pub command : String
+  pub child_args : Array[String]
+}
+
+/// Parses wrapper CLI arguments: `[--verified] -- <command> [args...]`.
+pub fn agy_proxy_parse_cli_args(args : Array[String]) -> Option[AgyProxyCliArgs] {
+  let mut sep = -1
+  for i in 0..<args.length() {
+    if args[i] == "--" {
+      sep = i
+      break
+    }
+  }
+  if sep < 0 || sep + 1 >= args.length() { return None }
+  let mut verified = false
+  for i in 0..<sep {
+    if args[i] == "--verified" {
+      verified = true
+    } else {
+      return None
+    }
+  }
+  let command = args[sep + 1]
+  if command == "" { return None }
+  let child_args : Array[String] = []
+  for i in (sep + 2)..<args.length() {
+    child_args.push(args[i])
+  }
+  Some(AgyProxyCliArgs::{ verified: verified, command: command, child_args: child_args })
+}
+
+pub struct AgyBackoffBudget {
+  pub level : Int
+  pub stall_ms : Option[Int64]
+}
+
+pub struct AgyResetRecord {
+  pub level : Int
+  pub should_notify : Bool
+}
+
+pub struct AgyStreamBackoff {
+  levels : Array[Int64]
+  jitter_ratio : Double
+  max_stall_ms : Int64
+  rand_unit : () -> Double
+  mut resets_count : Int
+  mut last_reset_at : Int64
+  mut has_last_reset : Bool
+  mut rearmed_level : Int
+}
+
+pub fn AgyStreamBackoff::new(
+  levels : Array[Int64] = agy_proxy_default_levels(),
+  jitter_ratio : Double = AGY_PROXY_JITTER_RATIO,
+  max_stall_ms : Int64 = AGY_PROXY_MAX_STALL_MS,
+  rand_unit : () -> Double = fn() -> Double { 0.5 },
+) -> AgyStreamBackoff {
+  AgyStreamBackoff::{
+    levels: levels,
+    jitter_ratio: jitter_ratio,
+    max_stall_ms: max_stall_ms,
+    rand_unit: rand_unit,
+    resets_count: 0,
+    last_reset_at: 0L,
+    has_last_reset: false,
+    rearmed_level: 0,
+  }
+}
+
+pub fn AgyStreamBackoff::resets(self : AgyStreamBackoff) -> Int {
+  self.resets_count
+}
+
+pub fn AgyStreamBackoff::current_budget(self : AgyStreamBackoff) -> AgyBackoffBudget {
+  if self.resets_count >= self.levels.length() {
+    return AgyBackoffBudget::{ level: self.resets_count, stall_ms: None }
+  }
+  let base = self.levels[self.resets_count]
+  let u = (self.rand_unit)()
+  AgyBackoffBudget::{
+    level: self.resets_count,
+    stall_ms: agy_proxy_jitter_timeout_ms(base, self.jitter_ratio, u, self.max_stall_ms),
+  }
+}
+
+pub fn AgyStreamBackoff::record_reset(self : AgyStreamBackoff, now_ms : Int64) -> AgyResetRecord {
+  self.resets_count = self.resets_count + 1
+  self.last_reset_at = now_ms
+  self.has_last_reset = true
+  AgyResetRecord::{ level: self.resets_count, should_notify: self.resets_count <= self.levels.length() }
+}
+
+pub fn AgyStreamBackoff::note_retry_start(self : AgyStreamBackoff) -> Int {
+  if self.resets_count > 0 && self.resets_count <= self.levels.length() && self.rearmed_level < self.resets_count {
+    self.rearmed_level = self.resets_count
+    return self.resets_count
+  }
+  0
+}
+
+pub fn AgyStreamBackoff::record_success(self : AgyStreamBackoff, started_at_ms : Int64) -> Bool {
+  if self.resets_count > 0 && (!self.has_last_reset || started_at_ms > self.last_reset_at) {
+    self.resets_count = 0
+    self.rearmed_level = 0
+    return true
+  }
+  false
+}
+
+/// Signal payload written to `<STILLFAIL_AGY_STATE_DIR>/_proxy_reset.json` (and emitted to test hooks).
+pub struct AgyProxySignal {
+  pub seq : Int
+  pub event : String
+  pub level : Int
+  pub at : Int64
+}
+
+pub fn AgyProxySignal::to_json_line(self : AgyProxySignal) -> String {
+  "{\"seq\":" + self.seq.to_string() +
+  ",\"event\":\"" + self.event +
+  "\",\"level\":" + self.level.to_string() +
+  ",\"at\":" + self.at.to_string() + "}\n"
+}
+
+/// Pure per-tunnel byte-direction stall tracker (zero TLS/HTTP inspection).
+///
+/// The stall deadline is armed ONLY while client bytes are outstanding (`awaiting_response == true`)
+/// and disarmed immediately upon any upstream->client bytes so idle keep-alive tunnels never time out.
+/// Backoff success requires ALPN-independent post-handshake evidence on a non-errored exchange:
+/// `upstream_flights >= min_success_flights`, `exchange_client_bytes >= min_success_client_bytes`,
+/// and `exchange_upstream_bytes >= min_success_upstream_bytes` (so TLS 1.3 `NewSessionTicket` or h2
+/// control frames never clear backoff).
+pub struct AgyTunnelTracker {
+  pub monitored : Bool
+  min_success_flights : Int
+  min_success_client_bytes : Int
+  min_success_upstream_bytes : Int
+  mut closed : Bool
+  mut timed_out : Bool
+  mut upstream_errored : Bool
+  mut awaiting_response : Bool
+  mut response_started : Bool
+  mut exchange_started_at : Int64
+  mut exchange_client_bytes : Int
+  mut exchange_upstream_bytes : Int
+  mut upstream_flights : Int
+  mut budget_stall_ms : Option[Int64]
+  mut stall_deadline : Option[Int64]
+}
+
+pub fn AgyTunnelTracker::new(
+  monitored : Bool,
+  min_success_flights : Int = AGY_PROXY_MIN_SUCCESS_FLIGHTS,
+  min_success_client_bytes : Int = AGY_PROXY_MIN_SUCCESS_CLIENT_BYTES,
+  min_success_upstream_bytes : Int = AGY_PROXY_MIN_SUCCESS_UPSTREAM_BYTES,
+) -> AgyTunnelTracker {
+  AgyTunnelTracker::{
+    monitored: monitored,
+    min_success_flights: min_success_flights,
+    min_success_client_bytes: min_success_client_bytes,
+    min_success_upstream_bytes: min_success_upstream_bytes,
+    closed: false,
+    timed_out: false,
+    upstream_errored: false,
+    awaiting_response: false,
+    response_started: false,
+    exchange_started_at: 0L,
+    exchange_client_bytes: 0,
+    exchange_upstream_bytes: 0,
+    upstream_flights: 0,
+    budget_stall_ms: None,
+    stall_deadline: None,
+  }
+}
+
+pub fn AgyTunnelTracker::stall_deadline_ms(self : AgyTunnelTracker) -> Option[Int64] {
+  self.stall_deadline
+}
+
+pub fn AgyTunnelTracker::mark_upstream_error(self : AgyTunnelTracker) -> Unit {
+  self.upstream_errored = true
+  self.stall_deadline = None
+}
+
+fn AgyTunnelTracker::maybe_record_success(self : AgyTunnelTracker, backoff : AgyStreamBackoff) -> Bool {
+  if self.monitored &&
+  !self.timed_out &&
+  !self.upstream_errored &&
+  self.response_started &&
+  self.upstream_flights >= self.min_success_flights &&
+  self.exchange_client_bytes >= self.min_success_client_bytes &&
+  self.exchange_upstream_bytes >= self.min_success_upstream_bytes {
+    return backoff.record_success(self.exchange_started_at)
+  }
+  false
+}
+
+/// Returns `Some(retry_level)` when a retry signal (`event: "retry"`) should be emitted.
+pub fn AgyTunnelTracker::on_client_bytes(
+  self : AgyTunnelTracker,
+  byte_len : Int,
+  now_ms : Int64,
+  backoff : AgyStreamBackoff,
+) -> Option[Int] {
+  if !self.monitored || self.closed || self.timed_out || byte_len <= 0 { return None }
+  let mut retry_signal : Option[Int] = None
+  if !self.awaiting_response {
+    let _ = self.maybe_record_success(backoff)
+    self.awaiting_response = true
+    self.response_started = false
+    self.exchange_started_at = now_ms
+    self.exchange_client_bytes = byte_len
+    self.exchange_upstream_bytes = 0
+    let rl = backoff.note_retry_start()
+    if rl > 0 { retry_signal = Some(rl) }
+    self.budget_stall_ms = backoff.current_budget().stall_ms
+  } else {
+    self.exchange_client_bytes = self.exchange_client_bytes + byte_len
+  }
+  match self.budget_stall_ms {
+    Some(ms) if ms > 0L => self.stall_deadline = Some(now_ms + ms)
+    _ => self.stall_deadline = None
+  }
+  retry_signal
+}
+
+pub fn AgyTunnelTracker::on_upstream_bytes(
+  self : AgyTunnelTracker,
+  byte_len : Int,
+  backoff : AgyStreamBackoff,
+) -> Unit {
+  if !self.monitored || self.closed || self.timed_out || byte_len <= 0 { return }
+  self.stall_deadline = None
+  self.awaiting_response = false
+  self.exchange_upstream_bytes = self.exchange_upstream_bytes + byte_len
+  if !self.response_started {
+    self.response_started = true
+    self.upstream_flights = self.upstream_flights + 1
+  }
+  let _ = self.maybe_record_success(backoff)
+}
+
+/// Fires when `now_ms >= stall_deadline_ms`. Returns `Some(AgyResetRecord)` if this tunnel cut the stall.
+pub fn AgyTunnelTracker::on_stall_expired(
+  self : AgyTunnelTracker,
+  now_ms : Int64,
+  backoff : AgyStreamBackoff,
+) -> Option[AgyResetRecord] {
+  if self.closed || self.timed_out { return None }
+  match self.stall_deadline {
+    Some(dl) if now_ms >= dl => {
+      self.timed_out = true
+      self.stall_deadline = None
+      Some(backoff.record_reset(now_ms))
+    }
+    _ => None
+  }
+}
+
+pub fn AgyTunnelTracker::on_close(self : AgyTunnelTracker, backoff : AgyStreamBackoff) -> Unit {
+  if self.closed { return }
+  self.closed = true
+  self.stall_deadline = None
+  let _ = self.maybe_record_success(backoff)
+}
+
+/// Re-exports the exact live-verified `agy` version gate (`1.5.20`, `1.5.25`) from `station_drivers`.
+pub fn agy_proxy_version_supported(raw : String) -> Bool {
+  station_drivers::agy_version_supports_proxy(raw)
+}
+
+pub let AGY_PROXY_MAX_PENDING_STDIN_BYTES : Int = 16777216
+pub let AGY_PROXY_POST_EXIT_IDLE_MS : Int64 = 150L
+pub let AGY_PROXY_POST_EXIT_HARD_MS : Int64 = 1500L
+
+/// Bounded retry queue for forwarding wrapper stdin to the child when `child.write_stdin` rejects a
+/// chunk (e.g. its 64 MiB queue is momentarily full). Never silently drops a chunk: either delivers
+/// chunks in order and defers `close_stdin` until empty, or returns `Err` when `max_bytes` would be
+/// exceeded so the caller fails the transport cleanly instead of corrupting JSON-RPC framing.
+pub struct AgyStdinQueue {
+  max_bytes : Int
+  mut chunks : Array[Bytes]
+  mut head : Int
+  mut queued_bytes : Int
+  mut eof_pending : Bool
+  mut eof_sent : Bool
+}
+
+pub fn AgyStdinQueue::new(max_bytes~ : Int = AGY_PROXY_MAX_PENDING_STDIN_BYTES) -> AgyStdinQueue {
+  AgyStdinQueue::{
+    max_bytes: if max_bytes > 0 { max_bytes } else { AGY_PROXY_MAX_PENDING_STDIN_BYTES },
+    chunks: [],
+    head: 0,
+    queued_bytes: 0,
+    eof_pending: false,
+    eof_sent: false,
+  }
+}
+
+pub fn AgyStdinQueue::is_empty(self : AgyStdinQueue) -> Bool {
+  self.head >= self.chunks.length()
+}
+
+pub fn AgyStdinQueue::pending_bytes(self : AgyStdinQueue) -> Int {
+  self.queued_bytes
+}
+
+pub fn AgyStdinQueue::push_or_write(
+  self : AgyStdinQueue,
+  chunk : Bytes,
+  write_fn : (Bytes) -> Bool,
+) -> Result[Bool, String] {
+  if chunk.length() == 0 { return Ok(true) }
+  if self.is_empty() && write_fn(chunk) {
+    return Ok(true)
+  }
+  if chunk.length() > self.max_bytes || self.queued_bytes > self.max_bytes - chunk.length() {
+    return Err("stdin backpressure queue exceeded limit")
+  }
+  self.chunks.push(chunk)
+  self.queued_bytes = self.queued_bytes + chunk.length()
+  Ok(false)
+}
+
+pub fn AgyStdinQueue::mark_eof(self : AgyStdinQueue, close_fn : () -> Unit) -> Unit {
+  if self.eof_sent { return }
+  if self.is_empty() {
+    self.eof_sent = true
+    close_fn()
+  } else {
+    self.eof_pending = true
+  }
+}
+
+/// Attempts to flush queued chunks in FIFO order. Returns `true` if at least one chunk was accepted
+/// or EOF was sent.
+pub fn AgyStdinQueue::flush(self : AgyStdinQueue, write_fn : (Bytes) -> Bool, close_fn : () -> Unit) -> Bool {
+  let mut progressed = false
+  while self.head < self.chunks.length() {
+    let chunk = self.chunks[self.head]
+    if !write_fn(chunk) { break }
+    self.head = self.head + 1
+    self.queued_bytes = self.queued_bytes - chunk.length()
+    progressed = true
+  }
+  if self.head >= self.chunks.length() && self.chunks.length() > 0 {
+    self.chunks = []
+    self.head = 0
+    self.queued_bytes = 0
+  } else if self.head >= 64 && self.head * 2 >= self.chunks.length() {
+    let rest : Array[Bytes] = []
+    for i in self.head..<self.chunks.length() { rest.push(self.chunks[i]) }
+    self.chunks = rest
+    self.head = 0
+  }
+  if self.eof_pending && self.is_empty() && !self.eof_sent {
+    self.eof_pending = false
+    self.eof_sent = true
+    close_fn()
+    progressed = true
+  }
+  progressed
+}

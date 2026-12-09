@@ -17,11 +17,14 @@ type Row = Record<string, unknown>;
 /// The tables a chat's rows are in, in the order they are put in (what a row names before it).
 /// What its agents spent (`usage`, `usage_files`, `session_usage`) last, sent only to a station that says it takes them
 /// (`handover.begin`'s `usage`).
-export const CHAT_TABLES = ["threads", "sessions", "thread_sessions", "entries", "letters", "turns", "runtime_sessions", "closed_cards", "entry_proposals", "proposal_outcomes", "deferred_files", "reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed", "pins", "opened_chats", "deliveries", "usage", "usage_files", "session_usage"] as const;
+export const CHAT_TABLES = ["threads", "sessions", "thread_sessions", "entries", "letters", "turns", "runtime_sessions", "closed_cards", "entry_proposals", "proposal_outcomes", "deferred_files", "reads", "hidden_chats", "shown_chats", "muted_chats", "kept_chats", "dismissed", "pins", "opened_chats", "deliveries", "usage", "usage_files", "session_usage"] as const;
 export type ChatTable = (typeof CHAT_TABLES)[number];
 /// Of each thread: its own rows (by its log's number), and each viewer's marks of it.
 export const BY_N: readonly ChatTable[] = ["entries", "letters", "closed_cards", "entry_proposals", "proposal_outcomes", "deferred_files"];
 export const MARKS: readonly ChatTable[] = ["reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed"];
+/// A viewer's showing of a chat its connect hid (`shown_chats`): a mark sent only to a station that says it keeps them
+/// (`handover.begin`'s `shownChats`).
+export const SHOWN_MARKS: readonly ChatTable[] = ["shown_chats"];
 /// What a session's calls are, sent after its other rows: their threads there are known by then.
 export const USAGE_TABLES: readonly ChatTable[] = ["usage", "usage_files", "session_usage"];
 /// The columns of a call (`usage`) a station sends and puts in: what was spent, never a station's own marks of how it
@@ -65,6 +68,7 @@ export function chatPage(db: DatabaseSync, table: ChatTable, of: number | string
     }
     case "reads":
     case "hidden_chats":
+    case "shown_chats":
     case "muted_chats":
     case "kept_chats":
       return all(`${viewers(table)} SELECT * FROM ${table} WHERE viewer IN (SELECT viewer FROM viewers WHERE viewer IS NOT NULL) AND thread = ? AND viewer > ? ORDER BY viewer LIMIT ?`, of as number, (after as string | null) ?? "", limit);
@@ -130,6 +134,7 @@ export function afterOf(table: ChatTable, row: Row): After {
       return [row.n, row.file_id];
     case "reads":
     case "hidden_chats":
+    case "shown_chats":
     case "muted_chats":
     case "kept_chats":
     case "pins":
@@ -229,7 +234,7 @@ const moved = (path: unknown, from: string, to: string): unknown => {
 
 /// A connect as it is here: one the move maps, the station's own chats' as named now.
 export function connectHere(connect: string, connects: Record<string, string>): string {
-  if (FORMER_OWN_NAMES.includes(connect)) return STILLFAIL_CONNECT;
+  if (connect === STILLFAIL_CONNECT || FORMER_OWN_NAMES.includes(connect)) return STILLFAIL_CONNECT;
   return connects[connect] ?? connect;
 }
 
@@ -277,6 +282,7 @@ export function importRows(db: DatabaseSync, ctx: ImportCtx, table: ChatTable, r
     const k = key as Json;
     if (table === "reads") told({ type: "read", viewer: k.viewer, thread: k.thread, n: null });
     else if (table === "hidden_chats") told({ type: "hidden", viewer: k.viewer, thread: k.thread, hidden: true });
+    else if (table === "shown_chats") told({ type: "hidden", viewer: k.viewer, thread: k.thread, hidden: false });
     else if (table === "muted_chats") told({ type: "muted", viewer: k.viewer, thread: k.thread, muted: true });
     else if (table === "kept_chats") told({ type: "dismissed", viewer: k.viewer, kept: { thread: k.thread, kept: true } });
     else if (table === "dismissed") told({ type: "dismissed", viewer: k.viewer, card: { thread: k.thread, n: k.n } });
@@ -568,6 +574,7 @@ export function importRows(db: DatabaseSync, ctx: ImportCtx, table: ChatTable, r
         break;
       }
       case "hidden_chats":
+      case "shown_chats":
       case "muted_chats":
       case "kept_chats": {
         const t = thread(r.thread);

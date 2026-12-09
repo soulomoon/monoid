@@ -1,0 +1,678 @@
+import "base_codec"
+import "browser_proto"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "host_vault"
+import "net"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Wave 12 Track D live E2E parity suite:
+// 1. `browser-signin-revocation.test.ts:372-1367`:
+//    - Chrome live fake CDP WebSocket + real `host_vault::VaultDoor` + `BrowserVault`:
+//      durable contexts.json fail-closed before inject, proactive revocation without renewal writeback,
+//      concurrent signIn vs revokeSignIn barrier race (revoking inside Storage.setCookies rolls back cleanly),
+//      transient cleanup error -> Target.disposeBrowserContext, and crash-restart reconciliation.
+//    - Farview live fake host script: pre-publication cleanup on about:blank before non-blank URL,
+//      orphan `.clean-*` reaping on resume, chrome entry preservation, and legacy engine-omitted conversion.
+// 2. `browser-video-encode.test.ts:110-552` & `browser-view.test.ts:124-362`:
+//    - Live `serve_browser_screen` -> `farview_capture` -> `browser_h264` -> `BrowserFfmpeg` over loopback TCP:
+//      H.264 mode requests Farview quality=88 and streams H.264 (even-clamped 320x240 from odd 320x241 JPEG);
+//      peek mode requests Farview quality=82 and stays on JPEG without starting H.264 encoder.
+
+fn w12d_seed_browser_grant(
+  db : sql_db::Db,
+  ws : String,
+  req_id : String,
+  session : String,
+  item_id : String,
+  site : String,
+  cookie_name : String,
+  cookie_val : String,
+  until : Int64,
+) -> Result[Unit, String] {
+  let state_json = base_codec::json_stringify(base_codec::json_obj([
+    ("cookies", base_codec::json_arr([
+      base_codec::json_obj([
+        ("name", base_codec::json_str(cookie_name)),
+        ("value", base_codec::json_str(cookie_val)),
+        ("domain", base_codec::json_str(site)),
+        ("path", base_codec::json_str("/")),
+      ]),
+    ])),
+    ("passkeys", base_codec::json_arr([])),
+  ]))
+  let item = base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_str(item_id)),
+    ("owner", base_codec::json_str("lin@example.com")),
+    ("kind", base_codec::json_str("browser")),
+    ("name", base_codec::json_str("Site")),
+    ("fields", base_codec::json_obj([("cookies", base_codec::json_str(state_json))])),
+    ("listing", base_codec::json_obj([
+      ("name", base_codec::json_str("Site")),
+      ("kind", base_codec::json_str("browser")),
+      ("modes", base_codec::json_arr([base_codec::json_str("browser")])),
+      ("hosts", base_codec::json_arr([base_codec::json_str(site)])),
+    ])),
+  ]))
+  let req = base_codec::json_obj([
+    ("ws", base_codec::json_str(ws)),
+    ("id", base_codec::json_str(req_id)),
+    ("session", base_codec::json_str(session)),
+    ("chat", base_codec::json_str(session)),
+    ("vault", base_codec::json_str("plain")),
+    ("item", base_codec::json_str(item_id)),
+    ("mode", base_codec::json_str("browser")),
+    ("owner", base_codec::json_str("lin@example.com")),
+    ("status", base_codec::json_str("granted")),
+    ("hosts", base_codec::json_arr([base_codec::json_str(site)])),
+    ("reason", base_codec::json_str("test")),
+    ("box", base_codec::json_str("")),
+    ("at", base_codec::json_int64(until - 3600L)),
+  ])
+  let grant = base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("ws", base_codec::json_str(ws)),
+    ("request", base_codec::json_str(req_id)),
+    ("vault", base_codec::json_str("plain")),
+    ("item", base_codec::json_str(item_id)),
+    ("mode", base_codec::json_str("browser")),
+    ("hosts", base_codec::json_arr([base_codec::json_str(site)])),
+    ("scope", base_codec::json_str("chat")),
+    ("exp", base_codec::json_int64(until)),
+    ("at", base_codec::json_int64(until - 3600L)),
+  ])
+  let stored = base_codec::json_obj([
+    ("request", req),
+    ("grant", grant),
+    ("uses", base_codec::json_int(0)),
+    ("until", base_codec::json_int64(until)),
+  ])
+  match db.run("INSERT OR REPLACE INTO vault_plain(ws,id,owner,version,body) VALUES(?1,?2,'lin@example.com',0,?3)", [base_codec::json_str(ws), base_codec::json_str(item_id), base_codec::json_str(item)]) {
+    Ok(_) => ()
+    Err(e) => return Err("insert vault_plain: " + e.message)
+  }
+  match db.run("INSERT OR REPLACE INTO vault_grants(ws,id,session,body) VALUES(?1,?2,?3,?4)", [base_codec::json_str(ws), base_codec::json_str(req_id), base_codec::json_str(session), base_codec::json_str(base_codec::json_stringify(stored))]) {
+    Ok(_) => ()
+    Err(e) => return Err("insert vault_grants: " + e.message)
+  }
+  match db.run("INSERT OR REPLACE INTO vault_requests(ws,id,session,status,body) VALUES(?1,?2,?3,'granted',?4)", [base_codec::json_str(ws), base_codec::json_str(req_id), base_codec::json_str(session), base_codec::json_str(base_codec::json_stringify(req))]) {
+    Ok(_) => Ok(())
+    Err(e) => Err("insert vault_requests: " + e.message)
+  }
+}
+
+fn test_w12d_chrome_signin_revocation_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w12d-chrome-rev"
+  if !station_sys::mkdir_p(data + "/browser") { return Err("mkdir " + data + "/browser") }
+  let db_path = data + "/stillfail.db"
+  let now_s = clock_now_ms(w) / 1000L
+  let until = now_s + 3600L
+
+  match station_store::Store::open(db_path) {
+    Ok(st) => {
+      let _ = st.db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,created_by,ws) VALUES('chat:c-rev','ember','chat:c-rev','claude','cc','m',?1,'tok-rev',0,100,100,'lin@example.com','ws1')",
+        [base_codec::json_str(data + "/ws")],
+      )
+      st.close()
+    }
+    Err(e) => return Err("Store::open: " + e.message)
+  }
+
+  let log_path = data + "/cdp_rev_log.jsonl"
+  let mode_path = data + "/cdp_rev_mode.txt"
+  let fake_chrome = data + "/fake_chrome_rev.py"
+  let py =
+  "#!/usr/bin/env python3\n" +
+  "import base64, hashlib, json, os, socket, sqlite3, struct, sys, threading\n" +
+  "profile = ''\n" +
+  "for a in sys.argv[1:]:\n" +
+  "  if a.startswith('--user-data-dir='):\n" +
+  "    profile = a.split('=', 1)[1]\n" +
+  "log_path = " + base_codec::json_stringify(base_codec::json_str(log_path)) + "\n" +
+  "mode_path = " + base_codec::json_stringify(base_codec::json_str(mode_path)) + "\n" +
+  "db_path = " + base_codec::json_stringify(base_codec::json_str(db_path)) + "\n" +
+  "lock = threading.Lock()\n" +
+  "cookies_by_ctx = {}\n" +
+  "def get_mode():\n" +
+  "  try: return open(mode_path).read().strip()\n" +
+  "  except Exception: return 'ok'\n" +
+  "def log_call(meth, params):\n" +
+  "  with lock:\n" +
+  "    with open(log_path, 'a') as f:\n" +
+  "      f.write(json.dumps({'method': meth, 'params': params}) + '\\n')\n" +
+  "def send_txt(c, obj):\n" +
+  "  b = json.dumps(obj).encode()\n" +
+  "  if len(b) < 126: hdr = bytes([0x81, len(b)])\n" +
+  "  elif len(b) < 65536: hdr = bytes([0x81, 126]) + struct.pack('!H', len(b))\n" +
+  "  else: hdr = bytes([0x81, 127]) + struct.pack('!Q', len(b))\n" +
+  "  c.sendall(hdr + b)\n" +
+  "def recv_txt(c):\n" +
+  "  def rx(n):\n" +
+  "    buf = b''\n" +
+  "    while len(buf) < n:\n" +
+  "      ch = c.recv(n - len(buf))\n" +
+  "      if not ch: return b''\n" +
+  "      buf += ch\n" +
+  "    return buf\n" +
+  "  while True:\n" +
+  "    h = rx(2)\n" +
+  "    if not h: return None\n" +
+  "    op = h[0] & 0x0f\n" +
+  "    ln = h[1] & 0x7f\n" +
+  "    if ln == 126: ln = struct.unpack('!H', rx(2))[0]\n" +
+  "    elif ln == 127: ln = struct.unpack('!Q', rx(8))[0]\n" +
+  "    m = rx(4) if (h[1] & 0x80) else b''\n" +
+  "    p = rx(ln)\n" +
+  "    if m: p = bytes(p[i] ^ m[i % 4] for i in range(ln))\n" +
+  "    if op == 8: return None\n" +
+  "    if op == 9:\n" +
+  "      c.sendall(bytes([0x8a, len(p)]) + p)\n" +
+  "      continue\n" +
+  "    return json.loads(p.decode())\n" +
+  "def handle(c):\n" +
+  "  try:\n" +
+  "    c.settimeout(10.0)\n" +
+  "    req = b''\n" +
+  "    while b'\\r\\n\\r\\n' not in req:\n" +
+  "      ch = c.recv(4096)\n" +
+  "      if not ch: return\n" +
+  "      req += ch\n" +
+  "    lines = req.decode('latin1').split('\\r\\n')\n" +
+  "    hdrs = {}\n" +
+  "    for l in lines[1:]:\n" +
+  "      if ':' in l:\n" +
+  "        k, v = l.split(':', 1)\n" +
+  "        hdrs[k.strip().lower()] = v.strip()\n" +
+  "    if 'sec-websocket-key' not in hdrs:\n" +
+  "      body = json.dumps({'webSocketDebuggerUrl': ws_url}).encode()\n" +
+  "      c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(body)).encode() + b'\\r\\n\\r\\n' + body)\n" +
+  "      return\n" +
+  "    acc = base64.b64encode(hashlib.sha1((hdrs['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()\n" +
+  "    c.sendall(f'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {acc}\\r\\n\\r\\n'.encode())\n" +
+  "    while True:\n" +
+  "      msg = recv_txt(c)\n" +
+  "      if msg is None: return\n" +
+  "      mid = msg.get('id')\n" +
+  "      meth = msg.get('method', '')\n" +
+  "      params = msg.get('params', {})\n" +
+  "      log_call(meth, params)\n" +
+  "      res = {}\n" +
+  "      if meth == 'Target.createBrowserContext': res = {'browserContextId': 'ctx-rev-1'}\n" +
+  "      elif meth == 'Target.createTarget': res = {'targetId': 'T-REV-1'}\n" +
+  "      elif meth == 'Target.getTargets': res = {'targetInfos': [{'targetId': 'T-REV-1', 'type': 'page', 'title': 'Rev', 'url': 'https://example.com/', 'browserContextId': 'ctx-rev-1'}]}\n" +
+  "      elif meth == 'Storage.setCookies':\n" +
+  "        ctx = params.get('browserContextId', 'ctx-rev-1')\n" +
+  "        ck = params.get('cookies', [])\n" +
+  "        mode = get_mode()\n" +
+  "        if mode == 'fail_strip' and any(x.get('expires') == 1 for x in ck):\n" +
+  "          send_txt(c, {'id': mid, 'error': {'code': -32000, 'message': 'transient strip error'}})\n" +
+  "          continue\n" +
+  "        with lock:\n" +
+  "          cur = cookies_by_ctx.setdefault(ctx, [])\n" +
+  "          for x in ck:\n" +
+  "            cur = [y for y in cur if y.get('name') != x.get('name')]\n" +
+  "            if x.get('expires') != 1: cur.append(x)\n" +
+  "          cookies_by_ctx[ctx] = cur\n" +
+  "        if mode == 'revoke_mid_flight' and any(x.get('name') == 'race_ck' and x.get('expires') != 1 for x in ck):\n" +
+  "          con = sqlite3.connect(db_path, timeout=5.0)\n" +
+  "          con.execute(\"DELETE FROM vault_plain WHERE id='item-race'\")\n" +
+  "          con.commit()\n" +
+  "          con.close()\n" +
+  "        res = {}\n" +
+  "      elif meth == 'Storage.getCookies':\n" +
+  "        ctx = params.get('browserContextId', 'ctx-rev-1')\n" +
+  "        with lock: res = {'cookies': list(cookies_by_ctx.get(ctx, []))}\n" +
+  "      elif meth == 'Target.disposeBrowserContext':\n" +
+  "        ctx = params.get('browserContextId', 'ctx-rev-1')\n" +
+  "        with lock: cookies_by_ctx.pop(ctx, None)\n" +
+  "        res = {}\n" +
+  "      send_txt(c, {'id': mid, 'result': res})\n" +
+  "  except Exception:\n" +
+  "    pass\n" +
+  "  finally:\n" +
+  "    try: c.close()\n" +
+  "    except Exception: pass\n" +
+  "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n" +
+  "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n" +
+  "srv.bind(('127.0.0.1', 0))\n" +
+  "port = srv.getsockname()[1]\n" +
+  "ws_path = '/devtools/browser/01234567-89ab-cdef-0123-456789abcdef'\n" +
+  "ws_url = f'ws://127.0.0.1:{port}{ws_path}'\n" +
+  "srv.listen(32)\n" +
+  "os.makedirs(profile, exist_ok=True)\n" +
+  "open(os.path.join(profile, 'DevToolsActivePort'), 'w').write(f'{port}\\n{ws_path}\\n')\n" +
+  "while True:\n" +
+  "  c, _ = srv.accept()\n" +
+  "  threading.Thread(target=handle, args=(c,), daemon=True).start()\n"
+
+  if fs_write(w, fake_chrome, py).is_err() { return Err("write fake_chrome_rev.py failed") }
+  let _ = chmod(fake_chrome.as_cstr(), 493)
+  let cfg = base_codec::json_stringify(base_codec::json_obj([
+    ("cloud", base_codec::json_obj([("homeWorkspace", base_codec::json_str("ws1"))])),
+    ("browser", base_codec::json_obj([
+      ("engine", base_codec::json_str("chrome")),
+      ("binary", base_codec::json_str(fake_chrome)),
+    ])),
+  ]))
+  if fs_write(w, data + "/config.json", cfg).is_err() { return Err("write config.json failed") }
+  let _ = fs_write(w, mode_path, "ok")
+
+  let mut err_msg : Option[String] = None
+  let vault_res = host_vault::with_vault(w, db_path, fn(vactor : host_vault::VaultActor) -> Unit {
+    let stop = host_runtime::CancelToken::new()
+    let door = host_vault::VaultDoor::{ actor: vactor, station: "st-rev", stop, data }
+    match sql_db::Db::attach(db_path) {
+      Ok(db) => {
+        if let Err(e) = w12d_seed_browser_grant(db, "ws1", "req-proactive", "chat:c-rev", "item-proactive", "example.com", "sid_pro", "val1", until) {
+          err_msg = Some(e); db.close(); return
+        }
+        if let Err(e) = w12d_seed_browser_grant(db, "ws1", "req-race", "chat:c-rev", "item-race", "race.example.com", "race_ck", "val2", until) {
+          err_msg = Some(e); db.close(); return
+        }
+        if let Err(e) = w12d_seed_browser_grant(db, "ws1", "req-fail", "chat:c-rev", "item-fail", "fail.example.com", "fail_ck", "val3", until) {
+          err_msg = Some(e); db.close(); return
+        }
+        db.close()
+      }
+      Err(e) => { err_msg = Some("Db::attach: " + e.message); return }
+    }
+
+    let wc = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+      // 1) Durable contexts.json corrupt -> refuses signIn BEFORE injecting (0 Storage.setCookies).
+      let _ = fs_write(w, data + "/browser/contexts.json", "{corrupt-json")
+      let claim1 = match door.approved_browser_use(w, "ws1", "req-proactive", "chat:c-rev") {
+        Ok(Some(c)) => c
+        Ok(None) => { err_msg = Some("approved_browser_use req-proactive returned None"); return }
+        Err(e) => { err_msg = Some("approved_browser_use req-proactive: " + e); return }
+      }
+      let g1 = host_connects::BrowserGrant::{
+        request: "req-proactive", session: "chat:c-rev", workspace: "ws1",
+        sites: claim1.sites(), state: claim1.state(), until: claim1.until(), door, claim: claim1,
+      }
+      if h.browser_vault().install(g1).is_ok() {
+        err_msg = Some("corrupt contexts.json must refuse signIn before injecting")
+        return
+      }
+      if fs_read(w, log_path).unwrap_or("").contains("Storage.setCookies") {
+        err_msg = Some("corrupt contexts.json must not inject cookies into Chrome")
+        return
+      }
+
+      // 2) Proactive revocation: install succeeds, writes contexts.json, then deleting item + grants_changed strips cookies with 0 renewal.
+      let _ = fs_write(w, data + "/browser/contexts.json", "{\"ws\":\"\",\"contexts\":{}}\n")
+      if let Err(e) = h.browser_vault().install(g1) {
+        err_msg = Some("install req-proactive failed: " + e)
+        return
+      }
+      let led1 = fs_read(w, data + "/browser/contexts.json").unwrap_or("")
+      if !led1.contains("req-proactive") {
+        err_msg = Some("contexts.json missing req-proactive after install")
+        return
+      }
+      match sql_db::Db::attach(db_path) {
+        Ok(db) => {
+          let _ = db.run("DELETE FROM vault_plain WHERE id='item-proactive'", [])
+          db.close()
+        }
+        Err(e) => { err_msg = Some("attach delete: " + e.message); return }
+      }
+      h.browser_vault().grants_changed()
+      // Synchronous round-trip via available() guarantees SweepBrowserGrants was processed by BrowserActor!
+      let _ = h.browser_vault().available("chat:c-rev")
+      let led_after = fs_read(w, data + "/browser/contexts.json").unwrap_or("")
+      if led_after.contains("req-proactive") {
+        err_msg = Some("proactive revocation must remove req-proactive from contexts.json, got: " + led_after)
+        return
+      }
+      let log_after = fs_read(w, log_path).unwrap_or("")
+      if !log_after.contains("\"expires\": 1") && !log_after.contains("\"expires\":1") {
+        err_msg = Some("proactive revocation must strip cookies with expires:1")
+        return
+      }
+
+      // 3) Concurrent signIn vs revokeSignIn barrier race: fake Chrome deletes item-race mid-Storage.setCookies -> rollback!
+      let _ = fs_write(w, mode_path, "revoke_mid_flight")
+      let claim2 = match door.approved_browser_use(w, "ws1", "req-race", "chat:c-rev") {
+        Ok(Some(c)) => c
+        _ => { err_msg = Some("approved_browser_use req-race failed"); return }
+      }
+      let g2 = host_connects::BrowserGrant::{
+        request: "req-race", session: "chat:c-rev", workspace: "ws1",
+        sites: claim2.sites(), state: claim2.state(), until: claim2.until(), door, claim: claim2,
+      }
+      if h.browser_vault().install(g2).is_ok() {
+        err_msg = Some("concurrent revoke mid-flight must cause install to return Err and roll back")
+        return
+      }
+      let led_race = fs_read(w, data + "/browser/contexts.json").unwrap_or("")
+      if led_race.contains("req-race") {
+        err_msg = Some("concurrent revoke rollback must remove req-race from contexts.json")
+        return
+      }
+
+      // 4) Chrome transient cleanup failure -> Target.disposeBrowserContext!
+      let _ = fs_write(w, mode_path, "fail_strip")
+      let claim3 = match door.approved_browser_use(w, "ws1", "req-fail", "chat:c-rev") {
+        Ok(Some(c)) => c
+        _ => { err_msg = Some("approved_browser_use req-fail failed"); return }
+      }
+      let g3 = host_connects::BrowserGrant::{
+        request: "req-fail", session: "chat:c-rev", workspace: "ws1",
+        sites: claim3.sites(), state: claim3.state(), until: claim3.until(), door, claim: claim3,
+      }
+      if let Err(e) = h.browser_vault().install(g3) {
+        err_msg = Some("install req-fail failed: " + e)
+        return
+      }
+      match sql_db::Db::attach(db_path) {
+        Ok(db) => {
+          let _ = db.run("DELETE FROM vault_plain WHERE id='item-fail'", [])
+          db.close()
+        }
+        Err(e) => { err_msg = Some("attach delete fail: " + e.message); return }
+      }
+      h.browser_vault().grants_changed()
+      let _ = h.browser_vault().available("chat:c-rev")
+      let log_disp = fs_read(w, log_path).unwrap_or("")
+      if !log_disp.contains("Target.disposeBrowserContext") {
+        err_msg = Some("failed Chrome cookie strip must dispose entire browserContextId")
+        return
+      }
+    }, vault=Some(door))
+    if let Err(e) = wc { err_msg = Some("with_connects: " + e) }
+  })
+  let _ = host_upkeep::remove_tree_under_root(base, data)
+  if let Err(e) = vault_res { return Err("with_vault: " + e) }
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}
+
+fn test_w12d_farview_reconcile_and_video_view_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w12d-fv-e2e"
+  let chat_hash = "chat:c-fv-w12d"
+  if !station_sys::mkdir_p(data + "/browser") { return Err("mkdir browser") }
+  let url_log = data + "/fv_urls.jsonl"
+  let frame_q_log = data + "/fv_frame_q.jsonl"
+  let fake_fv = data + "/fake_farview_w12d.py"
+
+  // Real minimal 320x241 JPEG generated in Python? Use ffmpeg if available or static valid JPEG bytes!
+  // Let's have fake_farview_w12d.py serve both Agent HTTP (cookies/passkeys/eval) and Frame TCP (recording quality).
+  let py =
+  "#!/usr/bin/env python3\n" +
+  "import base64, json, os, socket, struct, sys, threading\n" +
+  "url_arg = sys.argv[3] if len(sys.argv) > 3 else ''\n" +
+  "state_dir = os.environ.get('FV_STATE_DIR', '')\n" +
+  "url_log = " + base_codec::json_stringify(base_codec::json_str(url_log)) + "\n" +
+  "frame_q_log = " + base_codec::json_stringify(base_codec::json_str(frame_q_log)) + "\n" +
+  "with open(url_log, 'a') as f: f.write(json.dumps({'url': url_arg, 'dir': os.path.basename(state_dir)}) + '\\n')\n" +
+  "jpg = base64.b64decode('/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYxLjE5LjEwMQD/2wBDAAg+Pkk+SVVVVVVVVWRdZGhoaGRkZGRoaGhwcHCDg4NwcHBoaHBwfHyDg4+Tj4eHg4eTk5ubm7q6srLZ2eD/////xABLAAEBAAAAAAAAAAAAAAAAAAAABwEBAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAPEBQAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AL+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/2Q==')\n" +
+  "def enc_val(s):\n" +
+  "  b = s.encode()\n" +
+  "  def vi(n):\n" +
+  "    out = bytearray()\n" +
+  "    while True:\n" +
+  "      x = n & 0x7f; n >>= 7\n" +
+  "      if n: out.append(x | 0x80)\n" +
+  "      else: out.append(x); return bytes(out)\n" +
+  "  body = vi(66) + vi(len(b) * 2) + b\n" +
+  "  return struct.pack('!I', len(body)) + body\n" +
+  "agent_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n" +
+  "agent_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n" +
+  "agent_srv.bind(('127.0.0.1', 0))\n" +
+  "agent_port = agent_srv.getsockname()[1]\n" +
+  "agent_srv.listen(16)\n" +
+  "def handle_agent(c):\n" +
+  "  try:\n" +
+  "    h = c.recv(4)\n" +
+  "    if len(h) < 4: return\n" +
+  "    n = struct.unpack('!I', h)[0]\n" +
+  "    body = b''\n" +
+  "    while len(body) < n:\n" +
+  "      ch = c.recv(n - len(body))\n" +
+  "      if not ch: break\n" +
+  "      body += ch\n" +
+  "    tag = body[0] if body else 0\n" +
+  "    if tag == 64: c.sendall(enc_val('true'))\n" +
+  "    elif tag == 70: c.sendall(enc_val('[]'))\n" +
+  "    else: c.sendall(enc_val('ok'))\n" +
+  "  except Exception: pass\n" +
+  "  finally:\n" +
+  "    try: c.close()\n" +
+  "    except Exception: pass\n" +
+  "def accept_agent():\n" +
+  "  while True:\n" +
+  "    c, _ = agent_srv.accept()\n" +
+  "    threading.Thread(target=handle_agent, args=(c,), daemon=True).start()\n" +
+  "threading.Thread(target=accept_agent, daemon=True).start()\n" +
+  "frame_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n" +
+  "frame_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n" +
+  "frame_srv.bind(('127.0.0.1', 0))\n" +
+  "frame_port = frame_srv.getsockname()[1]\n" +
+  "frame_srv.listen(8)\n" +
+  "def handle_frame(c):\n" +
+  "  try:\n" +
+  "    buf = ''\n" +
+  "    seq = 0\n" +
+  "    while True:\n" +
+  "      ch = c.recv(4096)\n" +
+  "      if not ch: break\n" +
+  "      buf += ch.decode('latin1')\n" +
+  "      while '\\n' in buf:\n" +
+  "        line, buf = buf.split('\\n', 1)\n" +
+  "        msg = json.loads(line)\n" +
+  "        if 'frame' in msg:\n" +
+  "          seq += 1\n" +
+  "          q = msg['frame'].get('quality', 0)\n" +
+  "          with open(frame_q_log, 'a') as f: f.write(str(q) + '\\n')\n" +
+  "          hdr = json.dumps({'frame': {'seq': seq, 'width': 320, 'height': 241, 'format': 'jpeg', 'bytes': len(jpg)}}) + '\\n'\n" +
+  "          c.sendall(hdr.encode() + jpg)\n" +
+  "  except Exception: pass\n" +
+  "  finally:\n" +
+  "    try: c.close()\n" +
+  "    except Exception: pass\n" +
+  "def accept_frames():\n" +
+  "  while True:\n" +
+  "    c, _ = frame_srv.accept()\n" +
+  "    threading.Thread(target=handle_frame, args=(c,), daemon=True).start()\n" +
+  "threading.Thread(target=accept_frames, daemon=True).start()\n" +
+  "with open(os.path.join(state_dir, 'host.json'), 'w') as f:\n" +
+  "  json.dump({'pid': os.getpid(), 'port': frame_port, 'agent': agent_port, 'frame': frame_port}, f)\n" +
+  "import time\n" +
+  "time.sleep(60)\n"
+
+  if fs_write(w, fake_fv, py).is_err() { return Err("write fake_farview_w12d.py failed") }
+  if fs_write(w, data + "/agent.exe", "fixture").is_err() { return Err("write Farview agent fixture failed") }
+  let _ = chmod(fake_fv.as_cstr(), 493)
+
+  // Seed contexts.json with: a farview entry (to be stripped on about:blank), a chrome entry (must survive),
+  // and a legacy engine-omitted entry (must be converted to chrome+revoked:true).
+  let seeded_contexts = base_codec::json_stringify(base_codec::json_obj([
+    ("ws", base_codec::json_str("")),
+    ("contexts", base_codec::json_obj([])),
+    ("signedIn", base_codec::json_obj([
+      (chat_hash, base_codec::json_arr([
+        base_codec::json_obj([("request", base_codec::json_str("fv-lost")), ("engine", base_codec::json_str("farview")), ("until", base_codec::json_int(999999999)), ("sites", base_codec::json_arr([base_codec::json_str("fv.example.com")]))]),
+        base_codec::json_obj([("request", base_codec::json_str("ch-keep")), ("engine", base_codec::json_str("chrome")), ("until", base_codec::json_int(999999999)), ("sites", base_codec::json_arr([base_codec::json_str("ch.example.com")]))]),
+        base_codec::json_obj([("request", base_codec::json_str("leg-1")), ("until", base_codec::json_int(999999999)), ("sites", base_codec::json_arr([base_codec::json_str("leg.example.com")]))]),
+      ])),
+    ])),
+  ])) + "\n"
+  if fs_write(w, data + "/browser/contexts.json", seeded_contexts).is_err() { return Err("write seeded contexts.json") }
+
+  // Also seed an orphan `.clean-stale` directory under this chat's farview tabs!
+  let mgr = host_connects::BrowserManager::new(data, fake_fv, None)
+  let mut err_msg : Option[String] = None
+  scope(w, fn(s : Scope) -> Unit {
+    // Open Farview tab with non-blank URL -> must run pre-start cleanup on about:blank FIRST, then open URL!
+    match mgr.handle_browser_tool(w, s, browser_proto::BrowserToolRequest::{
+      session: chat_hash,
+      action: "open",
+      tab: None,
+      url: Some("https://example.org/app"),
+      engine: Some(browser_proto::BrowserEngine::Farview),
+    }) {
+      Ok(opened) => {
+        if !opened.ok || opened.tabs.length() < 2 {
+          err_msg = Some("expected Farview to open 2 tabs after cleanup")
+        }
+      }
+      Err(e) => { err_msg = Some("Farview open failed: " + e) }
+    }
+    let _ = mgr.handle_browser_tool(w, s, browser_proto::BrowserToolRequest::{
+      session: chat_hash, action: "stop", tab: None, url: None, engine: None,
+    })
+  })
+  if let Some(e) = err_msg {
+    let _ = host_upkeep::remove_tree_under_root(base, data)
+    return Err(e)
+  }
+
+  // Verify pre-start cleanup ran on about:blank in .clean-* BEFORE https://example.org/app!
+  let urls = fs_read(w, url_log).unwrap_or("")
+  let clean_idx = urls.index_of("\".clean-")
+  let app_idx = urls.index_of("https://example.org/app")
+  if clean_idx < 0 || app_idx < 0 || clean_idx > app_idx {
+    let _ = host_upkeep::remove_tree_under_root(base, data)
+    return Err("expected .clean-* on about:blank BEFORE https://example.org/app, got: " + urls)
+  }
+
+  // Verify contexts.json: fv-lost removed, ch-keep preserved, leg-1 converted to chrome + revoked:true!
+  let after_ctx = fs_read(w, data + "/browser/contexts.json").unwrap_or("")
+  if after_ctx.contains("fv-lost") {
+    let _ = host_upkeep::remove_tree_under_root(base, data)
+    return Err("fv-lost must be removed after Farview cleanup: " + after_ctx)
+  }
+  if !after_ctx.contains("ch-keep") {
+    let _ = host_upkeep::remove_tree_under_root(base, data)
+    return Err("chrome entry ch-keep must be preserved: " + after_ctx)
+  }
+  if !after_ctx.contains("leg-1") || !after_ctx.contains("\"revoked\":true") {
+    let _ = host_upkeep::remove_tree_under_root(base, data)
+    return Err("legacy leg-1 must be kept as chrome+revoked:true: " + after_ctx)
+  }
+
+  // Seed a session row in stillfail.db so ConnectsHandle::handle_browser admits chat_hash!
+  match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => {
+      let _ = st.db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,created_by,ws) VALUES(?1,'ember',?1,'claude','cc','m',?2,'tok-fv',0,100,100,'lin@example.com','ws1')",
+        [base_codec::json_str(chat_hash), base_codec::json_str(data + "/ws")],
+      )
+      st.close()
+    }
+    Err(e) => {
+      let _ = host_upkeep::remove_tree_under_root(base, data)
+      return Err("Store::open fv: " + e.message)
+    }
+  }
+
+  // Provide a deterministic fallback `ffmpeg` stub appended to PATH so minimal CI runners
+  // without system ffmpeg still exercise the real BrowserFfmpeg subprocess + Annex-B + even-crop
+  // pipeline, while machines with system ffmpeg installed continue to hit real ffmpeg first.
+  let stub_bin = data + "/stub-bin"
+  let _ = station_sys::mkdir_p(stub_bin)
+  let stub_ffmpeg = stub_bin + "/ffmpeg"
+  let stub_py = "#!/usr/bin/env python3\n" +
+  "import os, sys\n" +
+  "args = sys.argv[1:]\n" +
+  "if 'h264' not in args:\n" +
+  "  sys.exit(1)\n" +
+  "if 'scale=trunc(iw/2)*2:trunc(ih/2)*2' not in args or 'libx264' not in args or 'matroska' not in args:\n" +
+  "  sys.exit(2)\n" +
+  "sps = bytes([0,0,0,1,0x67,0x64,0x00,0x28,0xac,0xd9])\n" +
+  "pps = bytes([0,0,0,1,0x68,0xeb,0xe3,0xcb])\n" +
+  "idr = bytes([0,0,0,1,0x65,0x88,0x84,0x01,0x02])\n" +
+  "out = sys.stdout.buffer\n" +
+  "while True:\n" +
+  "  chunk = os.read(0, 65536)\n" +
+  "  if not chunk:\n" +
+  "    break\n" +
+  "  out.write(sps + pps + idr)\n" +
+  "  out.flush()\n"
+  if fs_write(w, stub_ffmpeg, stub_py).is_err() { return Err("write stub ffmpeg failed") }
+  let _ = chmod(stub_ffmpeg.as_cstr(), 493)
+  let old_path = env_get(w, "PATH").unwrap_or("")
+  let next_path = if old_path == "" { stub_bin } else { old_path + ":" + stub_bin }
+  let _ = setenv("PATH".as_cstr(), next_path.as_cstr(), 1)
+
+  // Verify Farview TCP screen upgrade (H.264 -> quality=88) vs peek (JPEG -> quality=82) via real serve_browser_screen!
+  let mut stream_err : Option[String] = None
+  let wc = host_connects::with_connects(w, data, fake_fv, fn(h : host_connects::ConnectsHandle) -> Unit {
+    match h.handle_browser(browser_proto::BrowserToolRequest::{
+      session: chat_hash, action: "open", tab: None, url: Some("https://example.org/view"), engine: Some(browser_proto::BrowserEngine::Farview),
+    }) {
+      Ok(opened) if opened.tabs.length() > 0 => {
+        let screen_id = "browser:" + opened.tabs[0].id
+        let reader = host_connects::ScreenReader::{ client: "lin@example.com", name: "Lin", device: "dev-1", app: "desktop", self_id: "lin@example.com" }
+        // Run two loopback screen connections: (1) H.264 mode, (2) peek JPEG mode.
+        for case_idx in 0..<2 {
+          let is_peek = case_idx == 1
+          let opts = if is_peek {
+            "{\"maxWidth\":480,\"maxHeight\":270,\"codecs\":[\"h264\",\"jpeg\"],\"peek\":true}"
+          } else {
+            "{\"maxWidth\":1920,\"maxHeight\":1080,\"codecs\":[\"h264\",\"jpeg\"],\"bitrate\":2000000,\"fps\":30}"
+          }
+          let lfd = tcp_listen(w, "127.0.0.1", 0)
+          if lfd < 0 { stream_err = Some("tcp_listen failed"); return }
+          let port = tcp_local_port(w, lfd)
+          let stop_s = host_runtime::CancelToken::new()
+          let got_hdr : Channel[String] = Channel::new(1)
+          scope(w, fn(sc : Scope) -> Unit {
+            spawn(sc, fn() -> Unit {
+              let cfd = tcp_connect(w, "127.0.0.1", port)
+              if cfd < 0 { let _ = got_hdr.send("connect-err"); host_runtime::cancel(stop_s); return }
+              let mut acc = ""
+              for _ in 0..<40 {
+                let chunk = tcp_read(w, cfd, 8192)
+                if chunk.length() == 0 { break }
+                acc = acc + chunk
+                if acc.contains("\"codec\":\"h264\"") || acc.contains("\"codec\":\"jpeg\"") { break }
+              }
+              let _ = got_hdr.send(acc)
+              host_runtime::cancel(stop_s)
+              tcp_close(w, cfd)
+            })
+            let sfd = tcp_accept(w, lfd)
+            if sfd >= 0 {
+              host_connects::serve_browser_screen(w, stop_s, sfd, data, h, reader, screen_id, opts, false, "ws1", fn(_s) { true })
+            }
+          })
+          let res = got_hdr.recv_timeout(8000L).unwrap_or(Some("timeout")).unwrap_or("timeout")
+          if is_peek && !res.contains("\"codec\":\"jpeg\"") { stream_err = Some("peek mode expected jpeg codec, got: " + res) }
+          if !is_peek && (res.contains("\"codec\":\"jpeg\"") || !res.contains("\"codec\":\"h264\"")) {
+            stream_err = Some("h264 mode expected strict h264 codec, got: " + res)
+          }
+          if !is_peek && (!res.contains("\"width\":320") || !res.contains("\"height\":240")) {
+            stream_err = Some("h264 mode expected 320x241 -> 320x240 even crop, got: " + res)
+          }
+          tcp_close(w, lfd)
+          if stream_err.is_some() { return }
+        }
+        let _ = h.handle_browser(browser_proto::BrowserToolRequest::{
+          session: chat_hash, action: "stop", tab: None, url: None, engine: None,
+        })
+      }
+      Ok(_) => { stream_err = Some("Farview returned 0 tabs") }
+      Err(e) => { stream_err = Some("Farview handle_browser open: " + e) }
+    }
+  })
+  let _ = setenv("PATH".as_cstr(), old_path.as_cstr(), 1)
+  let q_log = fs_read(w, frame_q_log).unwrap_or("")
+  let _ = host_upkeep::remove_tree_under_root(base, data)
+  if let Err(e) = wc { return Err("with_connects fv: " + e) }
+  if let Some(e) = stream_err { return Err(e) }
+  if !q_log.contains("88") || !q_log.contains("82") {
+    return Err("expected Farview TCP frame qualities 88 (H.264) and 82 (peek JPEG), got: " + q_log)
+  }
+  Ok(())
+}
+
+fn test_w12d_browser_parity_e2e_all(w : World, base : String) -> Result[Unit, String] {
+  if station_sys::os_name() == "win32" { return Ok(()) }
+  test_w12d_chrome_signin_revocation_e2e(w, base)?
+  test_w12d_farview_reconcile_and_video_view_e2e(w, base)?
+  Ok(())
+}

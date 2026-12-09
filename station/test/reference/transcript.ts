@@ -331,8 +331,9 @@ function cursorTimeline(r: Json, out: TimelineEntry[]) {
   } else if (kind === "tool") {
     let name = stringOf(get(r, "name")) ?? "";
     let input: Json = get(r, "args") ?? {};
-    // An MCP server's tool named as Claude Code names one (mcp__server__tool; reference/live.ts cursorCall).
+    // An MCP server's tool named as Claude Code names one (mcp__server__tool; reference/live.ts cursorCall / agyUpdate).
     if (name === "mcp" && isStr(get(input, "providerIdentifier")) && isStr(get(input, "toolName"))) [name, input] = [`mcp__${get(input, "providerIdentifier")}__${get(input, "toolName")}`, get(input, "args") ?? {}];
+    else if (name.startsWith("MCP Tool ") && isStr(get(input, "ServerName")) && get(input, "ServerName") !== "" && isStr(get(input, "ToolName")) && get(input, "ToolName") !== "") [name, input] = [`mcp__${get(input, "ServerName")}__${get(input, "ToolName")}`, get(input, "Arguments") ?? {}];
     const args = pretty(input);
     const id = stringOf(get(r, "id"));
     const resultText = cursorResult(get(r, "result"));

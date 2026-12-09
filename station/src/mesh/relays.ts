@@ -23,8 +23,14 @@ import type { Ways } from "./ways.ts";
 
 /// Asking our relays whether they answer is asking an outside system: the one timer here.
 const RELAY_CHECK = "30 seconds";
-/// How often `keepRelays` concurrently re-ranks all relays by measured RTT to pick the nearest live one.
-export const RELAY_RANK_MS = 600_000;
+/// How often `keepRelays` concurrently re-ranks all relays by measured RTT to pick the nearest live one
+/// (skipped while the preferred relay stays connected and fast `<= FAST_RELAY_MS`).
+export const RELAY_RANK_MS = 3_600_000;
+/// How often `keepRelays` refreshes the cached RTT ping of the preferred relay (`load.relay.ping`)
+/// while `relayStatus()` already shows a live relay connection.
+export const RELAY_PING_MS = 300_000;
+/// RTT threshold (ms) below which a connected preferred relay avoids periodic all-relay re-ranking.
+const FAST_RELAY_MS = 80;
 /// Timeout for each request in the concurrent relay ranking pass (falls back to sequential 10 s check if all miss).
 const RELAY_RANK_TIMEOUT_MS = 5_000;
 
@@ -154,15 +160,53 @@ const MAX_PROBES_PER_TICK = 4;
 
 const bare = (url: string) => url.replace(/\/+$/, "");
 
-/// One ping of a relay, within 10 s: whether it answered ok.
-async function pingOnce(url: string): Promise<boolean> {
-  try {
-    const r = await fetch(`${bare(url)}/ping`, { signal: AbortSignal.timeout(10_000) });
-    await r.body?.cancel().catch(() => {});
-    return r.ok;
-  } catch {
-    return false;
+/// Fetches `/ping` across `urls` concurrently (when a relay has forwarding entries) and returns the first 2xx
+/// response, aborting losing in-flight requests so blocked raw-IP addresses do not stall for the full timeout.
+async function fetchFirstPing(urls: readonly string[], timeoutMs: number): Promise<{ url: string; response: Response } | null> {
+  if (urls.length === 0) return null;
+  if (urls.length === 1) {
+    try {
+      const r = await fetch(`${bare(urls[0]!)}/ping`, { signal: AbortSignal.timeout(timeoutMs) });
+      if (r.ok) return { url: urls[0]!, response: r };
+      await r.body?.cancel().catch(() => {});
+      return null;
+    } catch {
+      return null;
+    }
   }
+  const controllers = urls.map(() => new AbortController());
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return new Promise((resolve) => {
+    let pending = urls.length;
+    let settled = false;
+    for (let i = 0; i < urls.length; i++) {
+      const u = urls[i]!;
+      const signal = AbortSignal.any([controllers[i]!.signal, timeout]);
+      void fetch(`${bare(u)}/ping`, { signal }).then(
+        (r) => {
+          if (!settled && r.ok) {
+            settled = true;
+            for (let j = 0; j < controllers.length; j++) if (j !== i) controllers[j]!.abort();
+            resolve({ url: u, response: r });
+            return;
+          }
+          void r.body?.cancel().catch(() => {});
+          if (!settled && --pending === 0) resolve(null);
+        },
+        () => {
+          if (!settled && --pending === 0) resolve(null);
+        },
+      );
+    }
+  });
+}
+
+/// One ping of a relay (and any forwarding entries configured for it), within 10 s: whether any answered ok.
+async function pingOnce(url: string, entries: readonly string[] = []): Promise<boolean> {
+  const hit = await fetchFirstPing(entries.length === 0 ? [url] : [url, ...entries], 10_000);
+  if (hit === null) return false;
+  await hit.response.body?.cancel().catch(() => {});
+  return true;
 }
 
 /// What one probe through a relay found: no probe at all, the endpoint reached, the relay out of this machine's reach,
@@ -255,6 +299,19 @@ export const keepRelays = (endpoint: Endpoint, net?: Net, bound?: string[], watc
     }
     let curEntries = wantedEntries(ours);
     let curEntriesKey = entriesKey(curEntries);
+    const entriesFor = (relay: string): string[] => {
+      const key = sameUrl(relay);
+      const seen = new Set<string>([key]);
+      const out: string[] = [];
+      for (const e of curEntries) {
+        if (sameUrl(e.relay) !== key) continue;
+        const ek = sameUrl(e.entry);
+        if (seen.has(ek)) continue;
+        seen.add(ek);
+        out.push(e.entry);
+      }
+      return out;
+    };
     if (curEntries.length > 0 && endpoint.setRelayEntries !== undefined) {
       yield* Effect.promise(() => endpoint.setRelayEntries!(curEntries).catch((e) => log.warn("mesh", "relay entries were not set", { error: (e as Error).message })));
     }
@@ -377,18 +434,20 @@ export const keepRelays = (endpoint: Endpoint, net?: Net, bound?: string[], watc
         let candIdx = 0;
         let exhausted = false;
         const connected = new Set(status.filter((s) => s.connected).map((s) => bare(s.url)));
-        const pool = [...new Map([reachable, ...rest].map((u) => [bare(u), u])).values()];
+        const connectedRelays = ours.filter((u) => connected.has(bare(u)));
+        const pool = [...new Map([reachable, ...connectedRelays, ...rest].map((u) => [bare(u), u])).values()];
         const rank = (u: string) => (streakFailed.has(bare(u)) ? 2 : connected.has(bare(u)) ? 0 : 1);
         const candidates = [0, 1, 2].flatMap((r) => pool.filter((u) => rank(u) === r));
         const failedRelays: string[] = [];
         let firstDetail: Record<string, unknown> = {};
         const offlineRelays: string[] = [];
         while (probed < MAX_PROBES_PER_TICK) {
-          // The next candidate that answers its ping (`reachable` answered this check's).
+          // The next candidate that answers its ping (`reachable` answered this check's; relays the endpoint is already
+          // connected to need not pass an extra HTTP ping before probing end to end).
           let relay: string | null = null;
           while (relay === null && candIdx < candidates.length) {
             const c = candidates[candIdx++]!;
-            if (bare(c) === bare(reachable) || (yield* Effect.promise(() => pingOnce(c)))) relay = c;
+            if (bare(c) === bare(reachable) || connected.has(bare(c)) || (yield* Effect.promise(() => pingOnce(c, entriesFor(c))))) relay = c;
           }
           if (relay === null) {
             exhausted = true;
@@ -446,7 +505,9 @@ export const keepRelays = (endpoint: Endpoint, net?: Net, bound?: string[], watc
         watch.onUnhealthy();
       });
 
-    let preferred: { relay: string; at: number } | null = null;
+    let preferred: { relay: string; hitUrl: string; at: number; ms: number | null } | null = null;
+    let lastPingAt: number | null = null;
+    let lastRankAt: number | null = null;
     let ranked: string[] = [];
     let rankedOurs: string[] = [];
 
@@ -457,97 +518,176 @@ export const keepRelays = (endpoint: Endpoint, net?: Net, bound?: string[], watc
         let up = false;
         let reachable: string | null = null;
         let rest: string[] = [];
+        const status = endpoint.relayStatus?.() ?? [];
+        const connectedSet = new Set(status.filter((s) => s.connected).map((s) => sameUrl(s.url)));
+        const disconnectedSet = new Set(status.filter((s) => !s.connected).map((s) => sameUrl(s.url)));
+        const connectedOurs = list.filter((u) => connectedSet.has(sameUrl(u)));
         const useRank = net !== undefined && list.length > 1;
         if (!useRank) {
           preferred = null;
+          lastRankAt = null;
           ranked = [];
           rankedOurs = [];
         }
-        const needRank =
-          useRank &&
-          (preferred === null ||
-            !among(list, preferred.relay) ||
-            now - preferred.at >= RELAY_RANK_MS ||
-            list.some((u) => !among(rankedOurs, u)));
-        if (needRank) {
-          const results = await Promise.all(
-            list.map(async (relay, idx): Promise<{ relay: string; ms: number; idx: number } | null> => {
-              try {
-                const r = await fetch(`${bare(relay)}/ping`, { signal: AbortSignal.timeout(RELAY_RANK_TIMEOUT_MS) });
-                await r.arrayBuffer();
-                if (!r.ok) return null;
-                const start = wall.now();
-                const again = await fetch(`${bare(relay)}/ping`, { signal: AbortSignal.timeout(RELAY_RANK_TIMEOUT_MS) });
-                await again.arrayBuffer();
-                if (!again.ok) return null;
-                return { relay, ms: wall.now() - start, idx };
-              } catch {
-                return null;
-              }
-            }),
-          );
-          const okSorted = results
-            .filter((x): x is { relay: string; ms: number; idx: number } => x !== null)
-            .sort((a, b) => a.ms - b.ms || a.idx - b.idx);
-          if (okSorted.length > 0) {
-            const fastest = okSorted[0]!;
-            const okIdx = new Set(okSorted.map((x) => x.idx));
-            const failedRelays = list.filter((_, idx) => !okIdx.has(idx));
+        if (connectedOurs.length > 0 && net === undefined) {
+          const home = endpoint.home();
+          reachable = (home !== null ? connectedOurs.find((u) => sameUrl(u) === sameUrl(home)) : undefined) ?? connectedOurs[0]!;
+          up = true;
+          rest = list.filter((u) => sameUrl(u) !== sameUrl(reachable!));
+        } else {
+          // Only treat `preferred` as disconnected when `relayStatus()` explicitly reports it `connected: false`
+          // (relays inserted after bind live on transport 0 / keepers and do not appear in `home_relay_status`).
+          const preferredDisconnected = preferred !== null && disconnectedSet.has(sameUrl(preferred.relay));
+          const preferredHealthy = preferred !== null && !preferredDisconnected;
+          const preferredFast = preferred !== null && preferred.ms !== null && preferred.ms <= FAST_RELAY_MS;
+          const listChanged =
+            (preferred !== null && !among(list, preferred.relay)) ||
+            (rankedOurs.length > 0 && list.some((u) => !among(rankedOurs, u)));
+          const rankCooldownOk = connectedOurs.length === 0 || lastRankAt === null || now - lastRankAt >= RELAY_PING_MS;
+          const rankExpired =
+            preferred !== null &&
+            now - preferred.at >= RELAY_RANK_MS &&
+            !(connectedOurs.length > 0 && preferredHealthy && preferredFast);
+          const needRank =
+            useRank &&
+            (listChanged ||
+              (rankCooldownOk &&
+                (preferred === null ||
+                  (connectedOurs.length > 0 && preferredDisconnected) ||
+                  rankExpired)));
+          if (
+            !needRank &&
+            connectedOurs.length > 0 &&
+            lastPingAt !== null &&
+            now - lastPingAt < RELAY_PING_MS &&
+            (!useRank || !preferredDisconnected)
+          ) {
             up = true;
-            reachable = fastest.relay;
-            preferred = { relay: fastest.relay, at: now };
-            ranked = [...okSorted.map((x) => x.relay), ...failedRelays];
-            rankedOurs = [...list];
-            rest = ranked.slice(1);
-            net.pinged(bare(fastest.relay), fastest.ms);
-          } else {
-            preferred = null;
-            ranked = [];
-            rankedOurs = [];
-          }
-        }
-        if (!up) {
-          let order: string[];
-          if (useRank && preferred !== null) {
-            order = [];
-            const pushUnique = (u: string) => {
-              if (!among(order, u)) order.push(u);
-            };
-            for (const u of list) if (sameUrl(u) === sameUrl(preferred.relay)) pushUnique(u);
-            for (const u of ranked) if (among(list, u)) pushUnique(u);
-            for (const u of list) pushUnique(u);
-          } else {
-            const home = endpoint.home();
-            order = home === null ? list : [...list.filter((u) => bare(u) === bare(home)), ...list.filter((u) => bare(u) !== bare(home))];
-          }
-          // Two tries each: one lost request is not the relay down.
-          relays: for (const [idx, relay] of order.entries()) {
-            for (let i = 0; i < 2; i++) {
-              try {
-                const r = await fetch(`${bare(relay)}/ping`, { signal: AbortSignal.timeout(10_000) });
-                if (r.ok) {
-                  up = true;
-                  reachable = relay;
-                  // (the relays after it, not asked this check: probed through where it fails, `PROBE`)
-                  rest = order.slice(idx + 1);
-                  if (net !== undefined) {
-                    // Once more on the connection made (its body read, so it is free again): the time is the way there and
-                    // back, not the handshakes.
-                    try {
-                      await r.arrayBuffer();
-                      const start = wall.now();
-                      const again = await fetch(`${bare(relay)}/ping`, { signal: AbortSignal.timeout(10_000) });
-                      await again.arrayBuffer();
-                      if (again.ok) net.pinged(bare(relay), wall.now() - start);
-                    } catch {}
-                  }
-                  break relays;
-                }
-              } catch {}
+            if (useRank && preferred !== null) {
+              reachable = list.find((u) => sameUrl(u) === sameUrl(preferred!.relay)) ?? connectedOurs[0]!;
+              rest = ranked.filter((u) => among(list, u) && sameUrl(u) !== sameUrl(reachable!));
+              for (const u of list) if (sameUrl(u) !== sameUrl(reachable!) && !among(rest, u)) rest.push(u);
+            } else {
+              const home = endpoint.home();
+              reachable = (home !== null ? connectedOurs.find((u) => sameUrl(u) === sameUrl(home)) : undefined) ?? connectedOurs[0]!;
+              rest = list.filter((u) => sameUrl(u) !== sameUrl(reachable!));
             }
           }
-          if (useRank && preferred !== null && (!up || reachable === null || bare(reachable) !== bare(preferred.relay))) {
-            preferred = null;
+          if (!up && needRank) {
+            lastRankAt = now;
+            const results = await Promise.all(
+              list.map(async (relay, idx): Promise<{ relay: string; hitUrl: string; ms: number; idx: number } | null> => {
+                try {
+                  const hit = await fetchFirstPing([relay, ...entriesFor(relay)], RELAY_RANK_TIMEOUT_MS);
+                  if (hit === null) return null;
+                  await hit.response.arrayBuffer();
+                  const start = wall.now();
+                  const again = await fetch(`${bare(hit.url)}/ping`, { signal: AbortSignal.timeout(RELAY_RANK_TIMEOUT_MS) });
+                  await again.arrayBuffer();
+                  if (!again.ok) return null;
+                  return { relay, hitUrl: hit.url, ms: wall.now() - start, idx };
+                } catch {
+                  return null;
+                }
+              }),
+            );
+            const okSorted = results
+              .filter((x): x is { relay: string; hitUrl: string; ms: number; idx: number } => x !== null)
+              .sort((a, b) => {
+                if (connectedOurs.length > 0) {
+                  const da = disconnectedSet.has(sameUrl(a.relay)) ? 1 : 0;
+                  const db = disconnectedSet.has(sameUrl(b.relay)) ? 1 : 0;
+                  if (da !== db) return da - db;
+                }
+                return a.ms - b.ms || a.idx - b.idx;
+              });
+            if (okSorted.length > 0) {
+              const fastest = okSorted[0]!;
+              const okIdx = new Set(okSorted.map((x) => x.idx));
+              const failedRelays = list.filter((_, idx) => !okIdx.has(idx));
+              up = true;
+              reachable = fastest.relay;
+              preferred = { relay: fastest.relay, hitUrl: fastest.hitUrl, at: now, ms: fastest.ms };
+              lastPingAt = now;
+              ranked = [...okSorted.map((x) => x.relay), ...failedRelays];
+              rankedOurs = [...list];
+              rest = ranked.slice(1);
+              net.pinged(bare(fastest.relay), fastest.ms);
+            } else {
+              preferred = null;
+              ranked = [];
+              rankedOurs = [];
+            }
+          }
+          if (!up) {
+            let order: string[];
+            if (useRank && preferred !== null) {
+              order = [];
+              const pushUnique = (u: string) => {
+                if (!among(order, u)) order.push(u);
+              };
+              for (const u of list) if (sameUrl(u) === sameUrl(preferred.relay)) pushUnique(u);
+              for (const u of ranked) if (among(list, u)) pushUnique(u);
+              for (const u of list) pushUnique(u);
+            } else {
+              const home = endpoint.home();
+              order = home === null ? list : [...list.filter((u) => bare(u) === bare(home)), ...list.filter((u) => bare(u) !== bare(home))];
+            }
+            // Two tries each: one lost request is not the relay down. When we already have a winning URL for the
+            // preferred relay, try that URL alone first to avoid opening and aborting a redundant concurrent handshake.
+            relays: for (const [idx, relay] of order.entries()) {
+              const allTargets = [relay, ...entriesFor(relay)];
+              const sticky =
+                preferred !== null && sameUrl(relay) === sameUrl(preferred.relay) && among(allTargets, preferred.hitUrl)
+                  ? preferred.hitUrl
+                  : null;
+              for (let i = 0; i < 2; i++) {
+                try {
+                  const targets = i === 0 && sticky !== null ? [sticky] : allTargets;
+                  const hit = await fetchFirstPing(targets, 10_000);
+                  if (hit !== null) {
+                    up = true;
+                    reachable = relay;
+                    // (the relays after it, not asked this check: probed through where it fails, `PROBE`)
+                    rest = order.slice(idx + 1);
+                    if (net !== undefined) {
+                      // Once more on the connection made (its body read, so it is free again): the time is the way there and
+                      // back, not the handshakes.
+                      try {
+                        await hit.response.arrayBuffer();
+                        const start = wall.now();
+                        const again = await fetch(`${bare(hit.url)}/ping`, { signal: AbortSignal.timeout(10_000) });
+                        await again.arrayBuffer();
+                        if (again.ok) {
+                          const ms = wall.now() - start;
+                          net.pinged(bare(relay), ms);
+                          lastPingAt = now;
+                          if (preferred !== null && sameUrl(relay) === sameUrl(preferred.relay)) {
+                            preferred.hitUrl = hit.url;
+                            preferred.ms = ms;
+                          }
+                        }
+                      } catch {}
+                    } else {
+                      await hit.response.body?.cancel().catch(() => {});
+                    }
+                    break relays;
+                  }
+                } catch {}
+              }
+            }
+            if (useRank && preferred !== null && (!up || reachable === null || bare(reachable) !== bare(preferred.relay))) {
+              preferred = null;
+            }
+            // If HTTP `/ping` failed (e.g. a proxy that allows WSS but blocks plain HTTP `/ping`), live connected
+            // relays in `relayStatus()` still prove our relays are reachable; avoid falsely turning on public relays.
+            if (!up && connectedOurs.length > 0) {
+              const home = endpoint.home();
+              reachable = (home !== null ? connectedOurs.find((u) => sameUrl(u) === sameUrl(home)) : undefined) ?? connectedOurs[0]!;
+              up = true;
+              rest = list.filter((u) => sameUrl(u) !== sameUrl(reachable!));
+              lastPingAt = now;
+            }
           }
         }
         if (!up && oursOff(cloud.state, ways)) {

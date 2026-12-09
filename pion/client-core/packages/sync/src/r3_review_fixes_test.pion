@@ -1,0 +1,1079 @@
+// Permanent regression tests for PR #10340 R3 security review fixes:
+// - P1-2 (Astra P1-1 / Sol P1-2): verified moved-lock revocation absorbed via refusal (`from_refusal=true`)
+//   immediately advances `authGen` / `cred_epoch` and invalidates existing `VaultCapability` (without waking
+//   paused stations), and a subsequent regular read does not double-bump or miss invalidation.
+// - P1-3 (Astra P1-3 / Sol P1-3): `CloudSync::invalidate_workspace_credential` evicts SQLite `cred:<ws>`
+//   so the first normal `fetch_member_credential_k(..., fresh=false)` fetches from Cloud instead of reusing disk cache.
+// - P1-4 (Astra P1-2 / Sol P1-4): `keep_person_sign_keys` requires `d.own` on other workspaces, takes LAST-said
+//   entry on personal chain (including `genesis.body.device`), and NEVER overwrites an existing live signer on
+//   the target workspace lock.
+
+import "base_codec"
+import "effect"
+import "form"
+import "lock"
+import "shell"
+import "sql"
+import "store"
+
+fn r3_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("r3 test failed: " + msg)
+  }
+}
+
+fn r3_form_json(j : form::Json) -> base_codec::Json {
+  let s = match form::canonical(j) {
+    Ok(v) => v
+    Err(e) => panic("r3_form_json canonical: " + e)
+  }
+  match base_codec::json_parse(s) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(e) => panic("r3_form_json: " + e)
+  }
+}
+
+/// Remove `lw_genesis`'s second Alice app device (`Alice Phone`, seed 29) at seq 1 so tests focused
+/// on a specific device don't also trigger a genesis-only removal for `Alice Phone`.
+fn r3_rm_genesis_phone(k : LwKeys, ws : String, g : form::Json) -> form::Json {
+  lw_entry(k.a1_sign, ws, 1, Some(lw_hash(g)), 1.0, "device.remove", form::Json::Obj([
+    ("id", lw_s(lw_pub_hex(lw_seed(29)))),
+  ]))
+}
+
+test "r3 P1-2: refusal-absorbed moved revocation advances authGen/cred_epoch and invalidates vault cap once" {
+  let rt = effect::Runtime::new()
+  let db = r2_open_db(rt)
+  let k = lw_keys()
+  let fx = mv_fixture(k, [mv_st()])
+  let st = MvStation::new(rt)
+  let core = mv_core(rt, db, k, st, mv_st(), fx.chain)
+
+  // Bob's device (k.b_sign) is trusted in the moved workspace, then revoked by Alice's root log.
+  let bob_base = lw_pub_hex(lw_seed(83))
+  let bob_sign_key = ed25519_key_id(k.b_sign)
+  let bob_pg = lw_entry(k.b_sign, "person:u-bob", 0, None, 0.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-bob")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(bob_base)),
+      ("key", lw_s(bob_sign_key)),
+      ("label", lw_s("Bob Mac")),
+    ])),
+  ]))
+  let bob_root = lw_hash(bob_pg)
+
+  // Alice's root log adds Bob bound to `bob_root` at seq 2.
+  let c = native_lock_crypto()
+  let add_bob_body = form::Json::Obj([
+    ("ws", lw_s(LW_WS)),
+    ("kind", lw_s("member")),
+    ("sub", lw_s("u-bob")),
+    ("email", lw_s("bob@example.com")),
+    ("role", lw_s("member")),
+    ("lock", lw_s(bob_root)),
+    ("prev", form::Json::Null),
+    ("salt", lw_s("62626262626262626262626262626262")),
+  ])
+  let we_add_bob = lw_entry(k.a1_sign, "person:u-alice", 2, Some(lw_hash(fx.root_log[1])), 3.0, "ws", form::Json::Obj([
+    ("t", lw_s(lock::ws_tag(LW_WS, fx.root, c))),
+    ("h", lw_s(mv_body_hash(add_bob_body))),
+  ]))
+
+  // Switch core identity to Bob (`u-bob`, `bob_base`) holding Bob's personal log and initial moved state.
+  let _ = core.set_db_account_sub("u-bob")
+  core.set_viewer("bob@example.com", sub="u-bob", role="member")
+  core.membership.set_role(LW_WS, "member")
+  let _ = core.set_device_identity(bob_base, Some(bob_sign_key))
+  r3_must(core.load_person_lock_json(lw_codec([bob_pg]), "u-bob"), "pin bob personal log")
+  let _ = core.keep_moved_logs(LW_WS, [
+    mv_log_json(fx.root, [fx.root_log[0], fx.root_log[1], we_add_bob]),
+  ])
+  let _ = core.keep_moved_bodies(LW_WS, [r3_form_json(fx.open), r3_form_json(add_bob_body)])
+  core.refresh_moved_effective(LW_WS)
+
+  let mut wakes = 0
+  core.set_on_workspace_lock_changed(fn(_ws : String) -> Unit { wakes += 1 })
+
+  // Capture authGen, cred_epoch, and a live VaultCapability BEFORE revocation.
+  let ag_before = core.auth.workspace_auth_gen(LW_WS)
+  let ep_before = core.membership.cred_epoch_of(LW_WS)
+  let vcap_before = core.auth.capture_vault(LW_WS, "v-bob")
+  r3_must(vcap_before.is_valid(core.auth), "vault cap valid before revocation")
+
+  // Alice revokes Bob (`member.remove`) at seq 3 of Alice's root log.
+  let rm_bob_body = form::Json::Obj([
+    ("ws", lw_s(LW_WS)),
+    ("kind", lw_s("member.remove")),
+    ("sub", lw_s("u-bob")),
+    ("cancels", form::Json::Arr([lw_s(mv_body_hash(add_bob_body))])),
+    ("prev", lw_s(mv_body_hash(add_bob_body))),
+    ("salt", lw_s("63636363636363636363636363636363")),
+  ])
+  let we_rm_bob = lw_entry(k.a1_sign, "person:u-alice", 3, Some(lw_hash(we_add_bob)), 4.0, "ws", form::Json::Obj([
+    ("t", lw_s(lock::ws_tag(LW_WS, fx.root, c))),
+    ("h", lw_s(mv_body_hash(rm_bob_body))),
+  ]))
+
+  // 1. Revocation arrives FIRST via a station admission refusal (`out: { logs, bodies }`).
+  let refusal_raw = base_codec::json_obj([
+    ("code", base_codec::json_str("lock_unconfirmed")),
+    ("out", base_codec::json_obj([
+      ("logs", base_codec::json_arr([
+        mv_log_json(fx.root, [fx.root_log[0], fx.root_log[1], we_add_bob, we_rm_bob]),
+      ])),
+      ("bodies", base_codec::json_arr([r3_form_json(rm_bob_body)])),
+    ])),
+  ])
+  let adm = parse_mesh_admission(refusal_raw)
+  let advanced = core.absorb_mesh_admission_lock(LW_WS, adm)
+  r3_must(advanced, "refusal with verified revocation must advance moved state")
+
+  // Immediately after refusal absorption: authGen & cred_epoch MUST advance, VaultCapability MUST be invalid,
+  // and wake_paused_stations_on_lock_change MUST NOT fire (preserving refusal state on station topic).
+  let ag_after_refusal = core.auth.workspace_auth_gen(LW_WS)
+  let ep_after_refusal = core.membership.cred_epoch_of(LW_WS)
+  r3_must(ag_after_refusal > ag_before, "authGen must advance immediately on refusal revocation")
+  r3_must(ep_after_refusal > ep_before, "cred_epoch must advance immediately on refusal revocation")
+  r3_must(!vcap_before.is_valid(core.auth), "existing VaultCapability must be invalidated immediately on refusal revocation")
+  r3_must(wakes == 0, "refusal revocation must not trigger wake_paused_stations_on_lock_change")
+
+  // 2. Same verified revocation then arrives via a regular read (`from_refusal=false`):
+  // digest already matches so authGen & cred_epoch must NOT double-bump.
+  core.refresh_moved_effective(LW_WS)
+  r3_must(core.auth.workspace_auth_gen(LW_WS) == ag_after_refusal, "subsequent regular read must not double-bump authGen")
+  r3_must(core.membership.cred_epoch_of(LW_WS) == ep_after_refusal, "subsequent regular read must not double-bump cred_epoch")
+}
+
+test "r3 P1-3: invalidate_workspace_credential evicts SQLite persisted cred so next normal fetch hits cloud" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "acct-r3-p13") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open db failed: " + e.to_string())
+  }
+  let pending : Array[(Int64, String, base_codec::Json)] = []
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(id : Int64, op : String, args : base_codec::Json, _b : Option[Bytes]) -> Unit {
+      pending.push((id, op, args))
+    },
+    fn(_op : String, _args : base_codec::Json) -> shell::AskResult {
+      shell::AskResult::Ok(base_codec::json_arr([]))
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let ws_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+  let cs = CloudSync::new(sh, db, "https://cloud.example", token="tok-1", bound_sub="u-alice", bound_session="sess-1")
+
+  // 1. Initial fetch populates memory cache AND SQLite `account_doc("cred:<ws>")`.
+  let mut got1 = ""
+  let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cs.fetch_member_credential_k(ws_id, "dev-1", 1000L, fn(ex : effect::Exit[MemberCredential]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(c) => got1 = c.credential
+        _ => ()
+      }
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = rt.run_ready()
+  r3_must(pending.length() == 1, "first fetch must hit cloud")
+  sh.answer(
+    pending[0].0,
+    base_codec::json_obj([("status", base_codec::json_int(200)), ("headers", base_codec::json_arr([])), ("redirected", base_codec::json_bool(false))]),
+    bytes=Some("{\"credential\":\"cred-v1\",\"issued_at\":1000,\"expires_at\":5000,\"relay_url\":\"https://r1.example\",\"relay_token\":\"relay-v1\",\"relay_token_expires_at\":5000}".to_bytes()),
+  )
+  let _ = rt.run_ready()
+  r3_must(got1 == "cred-v1", "got cred-v1")
+  r3_must(sim_db.account_docs.get("cred:" + ws_id).is_some(), "persisted cred:<ws> in SQLite")
+
+  // 2. Cold-start (new CloudSync over same DB, no invalidation) reuses SQLite cache without hitting cloud.
+  let cs_cold = CloudSync::new(sh, db, "https://cloud.example", token="tok-1", bound_sub="u-alice", bound_session="sess-1")
+  let mut got_cold = ""
+  let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cs_cold.fetch_member_credential_k(ws_id, "dev-1", 1100L, fn(ex : effect::Exit[MemberCredential]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(c) => got_cold = c.credential
+        _ => ()
+      }
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = rt.run_ready()
+  r3_must(got_cold == "cred-v1" && pending.length() == 1, "cold-start without invalidation reuses SQLite cred")
+
+  // 3. Explicit `invalidate_workspace_credential(ws_id)` clears BOTH memory AND SQLite persisted cred.
+  cs.invalidate_workspace_credential(ws_id)
+  r3_must(sim_db.account_docs.get("cred:" + ws_id).is_none(), "invalidate must delete SQLite cred:<ws>")
+
+  // 4. First normal fetch (`fresh=false`) on same device & session MUST hit Cloud again!
+  let mut got2 = ""
+  let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cs.fetch_member_credential_k(ws_id, "dev-1", 1200L, fn(ex : effect::Exit[MemberCredential]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(c) => got2 = c.credential
+        _ => ()
+      }
+      k(effect::Exit::Succeeded(()))
+    }, fresh=false)
+  })
+  let _ = rt.run_ready()
+  r3_must(pending.length() == 2, "normal fetch after explicit invalidation must hit cloud")
+  sh.answer(
+    pending[1].0,
+    base_codec::json_obj([("status", base_codec::json_int(200)), ("headers", base_codec::json_arr([])), ("redirected", base_codec::json_bool(false))]),
+    bytes=Some("{\"credential\":\"cred-v2\",\"issued_at\":1200,\"expires_at\":6000,\"relay_url\":\"https://r1.example\"}".to_bytes()),
+  )
+  let _ = rt.run_ready()
+  r3_must(got2 == "cred-v2", "got fresh cred-v2 from cloud")
+  r3_must(sim_db.account_docs.get("cred:" + ws_id).is_some(), "fresh cred-v2 persisted back to SQLite")
+}
+
+test "r3 P1-4: keep_person_sign_keys enforces last-said on personal chain and never overwrites existing workspace signer" {
+  let rt = effect::Runtime::new()
+  let db = r2_open_db(rt)
+  let k = lw_keys()
+  let st = MvStation::new(rt)
+  let dev_id = lw_pub_hex(k.a1_base)
+  let key_a = ed25519_key_id(k.a1_sign)
+  let key_b = ed25519_key_id(k.a2_sign)
+  let core = mv_core(rt, db, k, st, mv_st(), [])
+
+  // Personal chain: genesis embeds `sign_key: key_a`, then seq 1 restates same personal key with `sign_key: key_b`.
+  let pg = lw_entry(k.a1_sign, "person:u-alice", 0, None, 0.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(dev_id)),
+      ("key", lw_s(key_a)),
+      ("label", lw_s("Alice Mac")),
+      ("sign_key", lw_s(key_a)),
+    ])),
+  ]))
+  let root = lw_hash(pg)
+  let p1 = lw_entry(k.a1_sign, "person:u-alice", 1, Some(root), 1.0, "device", form::Json::Obj([
+    ("id", lw_s(dev_id)),
+    ("key", lw_s(key_a)),
+    ("label", lw_s("Alice Mac")),
+    ("sign_key", lw_s(key_b)),
+  ]))
+  r3_must(core.load_person_lock_json(lw_codec([pg, p1]), "u-alice"), "pin alice personal log")
+
+  // Case 1: target workspace ALREADY has a live signer `key_b` for `dev_id` (and no other workspace provides one):
+  // `keep_person_sign_keys` MUST NOT propose overwriting `key_b` (returns nothing for `dev_id`).
+  let in_lock_with_b : form::OrderedMap[lock::Device] = form::OrderedMap::new()
+  in_lock_with_b.set(dev_id, lock::Device::{
+    id: dev_id,
+    sub: "u-alice",
+    kind: "app",
+    label: "Alice Mac",
+    sign_key: Some(key_b),
+    exp: None,
+    own: true,
+    endpoints: None,
+    by: None,
+  })
+  let keys_existing = core.keep_person_sign_keys(LW_WS, "u-alice", root, in_lock_with_b, 100.0)
+  r3_must(keys_existing.get(dev_id).is_none(), "must not overwrite existing live signer on target workspace")
+
+  // Case 2: target workspace has `dev_id` WITHOUT a `sign_key`:
+  // `keep_person_sign_keys` MUST pick LAST-said `key_b` (not earlier genesis `key_a`).
+  let in_lock_no_signer : form::OrderedMap[lock::Device] = form::OrderedMap::new()
+  in_lock_no_signer.set(dev_id, lock::Device::{
+    id: dev_id,
+    sub: "u-alice",
+    kind: "app",
+    label: "Alice Mac",
+    sign_key: None,
+    exp: None,
+    own: false,
+    endpoints: None,
+    by: None,
+  })
+  let keys_missing = core.keep_person_sign_keys(LW_WS, "u-alice", root, in_lock_no_signer, 100.0)
+  match keys_missing.get(dev_id) {
+    Some((_, sk, from_personal)) => {
+      r3_must(sk == key_b, "must pick last-said sign_key B, got: " + sk)
+      r3_must(from_personal, "must be marked from_personal=true")
+    }
+    None => panic("expected last-said sign_key B for device without existing signer")
+  }
+}
+
+test "r4 P1-1: background keep_to_person device.remove interrupted by bound_enter retries and commits once after bound_leave" {
+  let rt = effect::Runtime::new()
+  let k = lw_keys()
+  let st = LwStation::new(rt)
+  let core = lw_core(rt, "r4-p1-1", k, Some(k.a1_sign), st)
+  let _ = store::upsert_workspace(
+    core.db,
+    LW_WS,
+    "{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"" + LW_ST + "\",\"name\":\"S\"}]}",
+  )
+
+  let a1_id = lw_pub_hex(k.a1_base)
+  let a1_key = ed25519_key_id(k.a1_sign)
+  let ph = PlHost::new(k.a1_sign)
+  ph.id = Some(a1_key)
+  core.set_personal_host(ph.host())
+  let old_dev_id = lw_pub_hex(lw_seed(88))
+  let old_dev_key = ed25519_key_id(lw_seed(89))
+
+  // Personal chain: genesis has a1, seq 1 adds old_dev, seq 2 removes old_dev.
+  let pg = lw_entry(k.a1_sign, "person:u-alice", 0, None, 0.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(a1_id)),
+      ("key", lw_s(a1_key)),
+      ("label", lw_s("A1")),
+      ("sign_key", lw_s(a1_key)),
+    ])),
+  ]))
+  let root = lw_hash(pg)
+  let p1 = lw_entry(k.a1_sign, "person:u-alice", 1, Some(root), 1.0, "device", form::Json::Obj([
+    ("id", lw_s(old_dev_id)),
+    ("key", lw_s(old_dev_key)),
+    ("label", lw_s("OldDev")),
+  ]))
+  let p2 = lw_entry(k.a1_sign, "person:u-alice", 2, Some(lw_hash(p1)), 2.0, "device.remove", form::Json::Obj([
+    ("key", lw_s(old_dev_key)),
+  ]))
+  r3_must(core.load_person_lock_json(lw_codec([pg, p1, p2]), "u-alice"), "pin personal log")
+
+  // Workspace lock: genesis + person bind + old_dev still present on workspace lock.
+  let g = lw_genesis(k, LW_WS)
+  let rm_phone = r3_rm_genesis_phone(k, LW_WS, g)
+  let d_old = lw_entry(k.a1_sign, LW_WS, 2, Some(lw_hash(rm_phone)), 1.0, "device", form::Json::Obj([
+    ("id", lw_s(old_dev_id)),
+    ("sub", lw_s("u-alice")),
+    ("kind", lw_s("app")),
+    ("label", lw_s("OldDev")),
+  ]))
+  let bind_e = lw_entry(k.a1_sign, LW_WS, 3, Some(lw_hash(d_old)), 2.0, "person", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("person", lw_s(root)),
+  ]))
+  match core.apply_lock_chain([g, rm_phone, d_old, bind_e], lw_hash(g)) {
+    Ok(_) => ()
+    Err(e) => panic("apply chain: " + e)
+  }
+
+  let cloud_posts : Array[String] = []
+  core.set_cloud_lock_exec(fn(_sub : String, m : String, _p : String, body : Option[base_codec::Json], _may : () -> Bool, k_cb : (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit {
+    if m == "POST" {
+      let b = match body { Some(j) => base_codec::json_stringify(j); None => "" }
+      cloud_posts.push(b)
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+    } else {
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([("entries", lw_codec([pg, p1, p2]))]) }))
+    }
+  })
+
+  // Hold the workspace lock turn so `keep_to_person`'s `device.remove` queues behind it.
+  let holder : Array[() -> Unit] = [fn() -> Unit {}]
+  core.in_lock_turn(LW_WS, fn(release : () -> Unit) -> Unit { holder[0] = release })
+  core.keep_to_person(LW_WS)
+  let _ = rt.run_ready()
+
+  // Foreground operation enters `bound_enter` while background `device.remove` is still queued.
+  core.bound_enter("u-alice")
+  // Release lock turn -> queued `device.remove` sees `is_bound_busy`, returns `keep_interrupted`,
+  // commits nothing, and releases its dedup key in `lock_writes.keeping`.
+  (holder[0])()
+  let _ = rt.run_ready()
+  r3_must(cloud_posts.length() == 0, "interrupted device.remove must not commit while bound_busy")
+
+  // Foreground finishes with no lock mutation and calls `bound_leave` -> triggers retry via `keep_to_person`,
+  // which must commit the `device.remove` for `old_dev_id` exactly once!
+  core.bound_leave("u-alice")
+  rt.advance(10)
+  let _ = rt.run_ready()
+  let mut rm_count = 0
+  for i in 0..<cloud_posts.length() {
+    if cloud_posts[i].contains("\"kind\":\"device.remove\"") && cloud_posts[i].contains(old_dev_id) {
+      rm_count += 1
+    }
+  }
+  r3_must(rm_count == 1, "expected exactly 1 device.remove commit after bound_leave, got " + rm_count.to_string())
+}
+
+test "r4 P1-2: keep_to_person_put_k recomputes latest rotated personal sign_key at sign time instead of signing stale key A" {
+  let rt = effect::Runtime::new()
+  let k = lw_keys()
+  let st = LwStation::new(rt)
+  let core = lw_core(rt, "r4-p1-2", k, Some(k.a1_sign), st)
+  let _ = store::upsert_workspace(
+    core.db,
+    LW_WS,
+    "{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"" + LW_ST + "\",\"name\":\"S\"}]}",
+  )
+
+  let a1_id = lw_pub_hex(k.a1_base)
+  let a1_key = ed25519_key_id(k.a1_sign)
+  let ph = PlHost::new(k.a1_sign)
+  ph.id = Some(a1_key)
+  core.set_personal_host(ph.host())
+  let dev2_id = lw_pub_hex(lw_seed(92))
+  let dev2_pkey = ed25519_key_id(lw_seed(93))
+  let key_a = ed25519_key_id(k.a2_sign)
+  let key_b = ed25519_key_id(k.b_sign)
+
+  // Initial personal chain: genesis has a1, seq 1 adds dev2 with sign_key = key_a.
+  let pg = lw_entry(k.a1_sign, "person:u-alice", 0, None, 0.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(a1_id)),
+      ("key", lw_s(a1_key)),
+      ("label", lw_s("A1")),
+      ("sign_key", lw_s(a1_key)),
+    ])),
+  ]))
+  let root = lw_hash(pg)
+  let p1 = lw_entry(k.a1_sign, "person:u-alice", 1, Some(root), 1.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("key", lw_s(dev2_pkey)),
+    ("label", lw_s("Dev2")),
+    ("sign_key", lw_s(key_a)),
+  ]))
+  r3_must(core.load_person_lock_json(lw_codec([pg, p1]), "u-alice"), "pin initial personal log with key A")
+
+  // Workspace lock: genesis + person bind (dev2 has no sign_key yet on workspace lock).
+  let g = lw_genesis(k, LW_WS)
+  let rm_phone = r3_rm_genesis_phone(k, LW_WS, g)
+  let bind_e = lw_entry(k.a1_sign, LW_WS, 2, Some(lw_hash(rm_phone)), 1.0, "person", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("person", lw_s(root)),
+  ]))
+  match core.apply_lock_chain([g, rm_phone, bind_e], lw_hash(g)) {
+    Ok(_) => ()
+    Err(e) => panic("apply chain: " + e)
+  }
+
+  let cloud_posts : Array[String] = []
+  let cloud_personal : Array[base_codec::Json] = [lw_codec([pg, p1])]
+  core.set_cloud_lock_exec(fn(_sub : String, m : String, _p : String, body : Option[base_codec::Json], _may : () -> Bool, k_cb : (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit {
+    if m == "POST" {
+      let b = match body { Some(j) => base_codec::json_stringify(j); None => "" }
+      cloud_posts.push(b)
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+    } else {
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([("entries", cloud_personal[0])]) }))
+    }
+  })
+
+  // Hold workspace lock turn; `keep_to_person` queues a `device` write initially seeing `key_a`.
+  let holder : Array[() -> Unit] = [fn() -> Unit {}]
+  core.in_lock_turn(LW_WS, fn(release : () -> Unit) -> Unit { holder[0] = release })
+  core.keep_to_person(LW_WS)
+  let _ = rt.run_ready()
+
+  // While queued, personal lock rotates dev2's sign_key from `key_a` to `key_b`!
+  let p2 = lw_entry(k.a1_sign, "person:u-alice", 2, Some(lw_hash(p1)), 2.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("key", lw_s(dev2_pkey)),
+    ("label", lw_s("Dev2")),
+    ("sign_key", lw_s(key_b)),
+  ]))
+  cloud_personal[0] = lw_codec([pg, p1, p2])
+  r3_must(core.load_person_lock_json(lw_codec([pg, p1, p2]), "u-alice"), "pin rotated personal log with key B")
+
+  // Release workspace lock turn -> sign callback must recompute live key B and NEVER sign stale key A!
+  (holder[0])()
+  let _ = rt.run_ready()
+  r3_must(cloud_posts.length() >= 1, "expected device entry commit to cloud")
+  let mut saw_b = false
+  let mut saw_a = false
+  for i in 0..<cloud_posts.length() {
+    if cloud_posts[i].contains(dev2_id) {
+      if cloud_posts[i].contains(key_b) { saw_b = true }
+      if cloud_posts[i].contains(key_a) { saw_a = true }
+    }
+  }
+  r3_must(saw_b && !saw_a, "must commit rotated sign_key B and never stale key A")
+}
+
+test "r4 P2-1: failed disk cred delete stays fail-closed across switch_db remount" {
+  let rt = effect::Runtime::new()
+  let docs : Map[String, String] = Map::new()
+  let fail_writes : Array[Bool] = [false]
+  let db_sh = shell::Shell::stood_in(
+    rt,
+    fn(_id : Int64, _op : String, _args : base_codec::Json, _b : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if op == "sql.open" {
+        return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+      }
+      if op == "sql.close" {
+        return shell::AskResult::Ok(base_codec::json_null())
+      }
+      let stmt = match base_codec::json_get(args, "sql") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+      let params = match base_codec::json_get(args, "params") {
+        Some(base_codec::Json::Arr(a)) => a
+        _ => []
+      }
+      let p0 = if params.length() > 0 { match params[0] { base_codec::Json::Str(s) => s; _ => "" } } else { "" }
+      let p1 = if params.length() > 1 { match params[1] { base_codec::Json::Str(s) => s; _ => "" } } else { "" }
+      if stmt == store::sql_account_doc_one() {
+        match docs.get(p0) {
+          Some(v) => return shell::AskResult::Ok(base_codec::json_arr([base_codec::json_arr([base_codec::json_str(v)])]))
+          None => return shell::AskResult::Ok(base_codec::json_arr([]))
+        }
+      }
+      if stmt == store::sql_account_doc_put() {
+        if fail_writes[0] {
+          return shell::AskResult::Err(shell::ShellError::{ message: "disk full" })
+        }
+        docs.set(p0, p1)
+        return shell::AskResult::Ok(base_codec::json_int(1))
+      }
+      if stmt == store::sql_account_doc_delete() {
+        if fail_writes[0] {
+          return shell::AskResult::Err(shell::ShellError::{ message: "disk full" })
+        }
+        docs.remove(p0)
+        return shell::AskResult::Ok(base_codec::json_int(1))
+      }
+      shell::AskResult::Ok(base_codec::json_arr([]))
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(db_sh, "acct-r4-p21") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open db failed: " + e.to_string())
+  }
+  let pending : Array[(Int64, String, base_codec::Json)] = []
+  let net_sh = shell::Shell::stood_in(
+    rt,
+    fn(id : Int64, op : String, args : base_codec::Json, _b : Option[Bytes]) -> Unit {
+      pending.push((id, op, args))
+    },
+    fn(_op : String, _args : base_codec::Json) -> shell::AskResult {
+      shell::AskResult::Ok(base_codec::json_arr([]))
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let ws_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+  let cs = CloudSync::new(net_sh, db, "https://cloud.example", token="tok-1", bound_sub="u-alice", bound_session="sess-1")
+
+  // 1. Fetch and persist initial credential.
+  let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cs.fetch_member_credential_k(ws_id, "dev-1", 1000L, fn(_ : effect::Exit[MemberCredential]) -> Unit { k(effect::Exit::Succeeded(())) })
+  })
+  let _ = rt.run_ready()
+  net_sh.answer(
+    pending[0].0,
+    base_codec::json_obj([("status", base_codec::json_int(200)), ("headers", base_codec::json_arr([])), ("redirected", base_codec::json_bool(false))]),
+    bytes=Some("{\"credential\":\"cred-old\",\"issued_at\":1000,\"expires_at\":5000,\"relay_url\":\"https://r1.example\"}".to_bytes()),
+  )
+  let _ = rt.run_ready()
+  r3_must(docs.get("cred:" + ws_id).is_some(), "cred-old persisted")
+
+  // 2. Disk becomes read-only/full during `invalidate_workspace_credential` -> delete & overwrite both fail!
+  fail_writes[0] = true
+  cs.invalidate_workspace_credential(ws_id)
+  r3_must(docs.get("cred:" + ws_id).is_some(), "stale cred remains on disk after write failure")
+
+  // 3. Remount DB via `switch_db` while disk still refuses delete -> must stay fail-closed and hit Cloud!
+  cs.switch_db(db)
+  let mut got_after_remount = ""
+  let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cs.fetch_member_credential_k(ws_id, "dev-1", 1200L, fn(ex : effect::Exit[MemberCredential]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(c) => got_after_remount = c.credential
+        _ => ()
+      }
+      k(effect::Exit::Succeeded(()))
+    }, fresh=false)
+  })
+  let _ = rt.run_ready()
+  r3_must(pending.length() == 2, "must hit cloud instead of reusing undeleted stale disk cred after switch_db")
+  r3_must(got_after_remount == "", "must not synchronously return stale cred-old")
+}
+
+test "r5 P1: extra_may_send aborts signed POST for stale key A when personal lock rotates to B before send, then commits only B" {
+  let rt = effect::Runtime::new()
+  let k = lw_keys()
+  let st = LwStation::new(rt)
+  let core = lw_core(rt, "r5-p1", k, Some(k.a1_sign), st)
+  let _ = store::upsert_workspace(
+    core.db,
+    LW_WS,
+    "{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"" + LW_ST + "\",\"name\":\"S\"}]}",
+  )
+
+  let a1_id = lw_pub_hex(k.a1_base)
+  let a1_key = ed25519_key_id(k.a1_sign)
+  let ph = PlHost::new(k.a1_sign)
+  ph.id = Some(a1_key)
+  core.set_personal_host(ph.host())
+  let dev2_id = lw_pub_hex(lw_seed(96))
+  let dev2_pkey = ed25519_key_id(lw_seed(97))
+  let key_a = ed25519_key_id(k.a2_sign)
+  let key_b = ed25519_key_id(k.b_sign)
+
+  let pg = lw_entry(k.a1_sign, "person:u-alice", 0, None, 0.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(a1_id)),
+      ("key", lw_s(a1_key)),
+      ("label", lw_s("A1")),
+      ("sign_key", lw_s(a1_key)),
+    ])),
+  ]))
+  let root = lw_hash(pg)
+  let p1 = lw_entry(k.a1_sign, "person:u-alice", 1, Some(root), 1.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("key", lw_s(dev2_pkey)),
+    ("label", lw_s("Dev2")),
+    ("sign_key", lw_s(key_a)),
+  ]))
+  r3_must(core.load_person_lock_json(lw_codec([pg, p1]), "u-alice"), "pin initial personal log with key A")
+
+  let g = lw_genesis(k, LW_WS)
+  let rm_phone = r3_rm_genesis_phone(k, LW_WS, g)
+  let bind_e = lw_entry(k.a1_sign, LW_WS, 2, Some(lw_hash(rm_phone)), 1.0, "person", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("person", lw_s(root)),
+  ]))
+  match core.apply_lock_chain([g, rm_phone, bind_e], lw_hash(g)) {
+    Ok(_) => ()
+    Err(e) => panic("apply chain: " + e)
+  }
+
+  let cloud_posts : Array[String] = []
+  let cloud_personal : Array[base_codec::Json] = [lw_codec([pg, p1])]
+  // Defer the FIRST signed POST (simulating waiting on bearer refresh) and honor `may()` right before send!
+  let deferred_post : Array[Option[(String, () -> Bool, (Result[CloudReply, protocol::CoreError]) -> Unit)]] = [None]
+  let deferred_once : Array[Bool] = [false]
+  core.set_cloud_lock_exec(fn(_sub : String, m : String, _p : String, body : Option[base_codec::Json], may : () -> Bool, k_cb : (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit {
+    if m == "POST" {
+      let b = match body { Some(j) => base_codec::json_stringify(j); None => "" }
+      if !deferred_once[0] {
+        deferred_once[0] = true
+        deferred_post[0] = Some((b, may, k_cb))
+        return
+      }
+      if !may() {
+        k_cb(Err(protocol::CoreError::{ code: "cloud_aborted", message: "aborted by may_send" }))
+        return
+      }
+      cloud_posts.push(b)
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+    } else {
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([("entries", cloud_personal[0])]) }))
+    }
+  })
+
+  // 1. Trigger `keep_to_person`: signs key_a and hands POST to cloud_lock_exec, which defers sending it.
+  core.keep_to_person(LW_WS)
+  let _ = rt.run_ready()
+  r3_must(deferred_post[0].is_some(), "first signed POST (key A) must be deferred waiting to send")
+  r3_must(cloud_posts.length() == 0, "no POST sent yet while deferred")
+
+  // 2. While the signed POST for key_a is waiting to send, personal lock rotates dev2's sign_key A -> B!
+  let p2 = lw_entry(k.a1_sign, "person:u-alice", 2, Some(lw_hash(p1)), 2.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("key", lw_s(dev2_pkey)),
+    ("label", lw_s("Dev2")),
+    ("sign_key", lw_s(key_b)),
+  ]))
+  cloud_personal[0] = lw_codec([pg, p1, p2])
+  r3_must(core.load_person_lock_json(lw_codec([pg, p1, p2]), "u-alice"), "pin rotated personal log with key B")
+
+  // 3. Deferred Cloud executor now checks `may()` right before sending -> MUST be false so key A is NEVER sent!
+  match deferred_post[0] {
+    Some((b, may, k_cb)) => {
+      r3_must(b.contains(key_a), "deferred entry was signed with stale key A")
+      r3_must(!may(), "extra_may_send must return false after personal_head rotated A -> B")
+      k_cb(Err(protocol::CoreError::{ code: "cloud_aborted", message: "aborted by may_send" }))
+    }
+    None => panic("expected deferred POST")
+  }
+  let _ = rt.run_ready()
+
+  // 4. `keep_interrupted` releases dedup key and re-triggers `keep_to_person`, committing ONLY key B!
+  let mut saw_b = false
+  let mut saw_a = false
+  for i in 0..<cloud_posts.length() {
+    if cloud_posts[i].contains(dev2_id) {
+      if cloud_posts[i].contains(key_b) { saw_b = true }
+      if cloud_posts[i].contains(key_a) { saw_a = true }
+    }
+  }
+  r3_must(saw_b && !saw_a, "must abort stale POST A via extra_may_send and commit only rotated key B")
+}
+
+test "r6 P1: extra_may_send aborts signed POST for stale key A when only source workspace S rotates key A -> B (personal head and target T unchanged)" {
+  let rt = effect::Runtime::new()
+  let k = lw_keys()
+  let st = LwStation::new(rt)
+  let core = lw_core(rt, "r6-p1", k, Some(k.a1_sign), st)
+  let ws_src = "01ARZ3NDEKTSV4RRFFQ69G5FB0"
+  core.membership.set_role(ws_src, "owner")
+  let _ = store::put_account_doc(
+    core.db,
+    "me",
+    "{\"sub\":\"u-alice\",\"workspaces\":[{\"id\":\"" + LW_WS + "\",\"role\":\"owner\"},{\"id\":\"" + ws_src + "\",\"role\":\"owner\"}]}",
+  )
+  let _ = store::upsert_workspace(
+    core.db,
+    LW_WS,
+    "{\"id\":\"" + LW_WS + "\",\"name\":\"Target\",\"role\":\"owner\",\"stations\":[]}",
+  )
+  let _ = store::upsert_workspace(
+    core.db,
+    ws_src,
+    "{\"id\":\"" + ws_src + "\",\"name\":\"Source\",\"role\":\"owner\",\"stations\":[]}",
+  )
+
+  let a1_id = lw_pub_hex(k.a1_base)
+  let a1_key = ed25519_key_id(k.a1_sign)
+  let ph = PlHost::new(k.a1_sign)
+  ph.id = Some(a1_key)
+  core.set_personal_host(ph.host())
+  let dev2_id = lw_pub_hex(lw_seed(98))
+  let dev2_pkey = ed25519_key_id(lw_seed(99))
+  let key_a = ed25519_key_id(k.a2_sign)
+  let key_b = ed25519_key_id(k.b_sign)
+
+  // Personal lock has dev2 with NO sign_key (so sign_key comes solely from bound source workspace `ws_src`).
+  let pg = lw_entry(k.a1_sign, "person:u-alice", 0, None, 0.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(a1_id)),
+      ("key", lw_s(a1_key)),
+      ("label", lw_s("A1")),
+      ("sign_key", lw_s(a1_key)),
+    ])),
+  ]))
+  let root = lw_hash(pg)
+  let p1 = lw_entry(k.a1_sign, "person:u-alice", 1, Some(root), 1.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("key", lw_s(dev2_pkey)),
+    ("label", lw_s("Dev2")),
+  ]))
+  r3_must(core.load_person_lock_json(lw_codec([pg, p1]), "u-alice"), "pin personal log (no sign_key for dev2)")
+
+  // Target workspace T (`LW_WS`): bound to `root`, dev2 not yet present.
+  let g_t = lw_genesis(k, LW_WS)
+  let rm_phone_t = r3_rm_genesis_phone(k, LW_WS, g_t)
+  let bind_t = lw_entry(k.a1_sign, LW_WS, 2, Some(lw_hash(rm_phone_t)), 1.0, "person", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("person", lw_s(root)),
+  ]))
+  match core.apply_lock_chain([g_t, rm_phone_t, bind_t], lw_hash(g_t)) {
+    Ok(_) => ()
+    Err(e) => panic("apply target chain: " + e)
+  }
+
+  // Source workspace S (`ws_src`): bound to `root`, has dev2 with `own: true` and `sign_key = key_a`.
+  let g_s = lw_genesis(k, ws_src)
+  let bind_s = lw_entry(k.a1_sign, ws_src, 1, Some(lw_hash(g_s)), 1.0, "person", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("person", lw_s(root)),
+  ]))
+  let s_add_a = lw_entry(k.a1_sign, ws_src, 2, Some(lw_hash(bind_s)), 2.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("sub", lw_s("u-alice")),
+    ("kind", lw_s("app")),
+    ("label", lw_s("Dev2")),
+    ("sign_key", lw_s(key_a)),
+  ]))
+  let s_own_a = lw_entry(k.a2_sign, ws_src, 3, Some(lw_hash(s_add_a)), 3.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("sub", lw_s("u-alice")),
+    ("kind", lw_s("app")),
+    ("label", lw_s("Dev2")),
+    ("sign_key", lw_s(key_a)),
+  ]))
+  match core.apply_lock_chain_for_workspace(ws_src, [g_s, bind_s, s_add_a, s_own_a], lw_hash(g_s), emit_rejected=false) {
+    Ok(_) => ()
+    Err(e) => panic("apply source chain A: " + e)
+  }
+
+  let cloud_posts : Array[String] = []
+  let deferred_post : Array[Option[(String, () -> Bool, (Result[CloudReply, protocol::CoreError]) -> Unit)]] = [None]
+  let deferred_once : Array[Bool] = [false]
+  core.set_cloud_lock_exec(fn(_sub : String, m : String, _p : String, body : Option[base_codec::Json], may : () -> Bool, k_cb : (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit {
+    if m == "POST" {
+      let b = match body { Some(j) => base_codec::json_stringify(j); None => "" }
+      if !deferred_once[0] {
+        deferred_once[0] = true
+        deferred_post[0] = Some((b, may, k_cb))
+        return
+      }
+      if !may() {
+        k_cb(Err(protocol::CoreError::{ code: "cloud_aborted", message: "aborted by may_send" }))
+        return
+      }
+      cloud_posts.push(b)
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+    } else {
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([("entries", lw_codec([pg, p1]))]) }))
+    }
+  })
+
+  // 1. Trigger `keep_to_person(LW_WS)`: signs key_a (sourced from `ws_src`) and defers POST.
+  core.keep_to_person(LW_WS)
+  let _ = rt.run_ready()
+  r3_must(deferred_post[0].is_some(), "first signed POST (key A from source ws S) must be deferred")
+  r3_must(cloud_posts.length() == 0, "no POST sent yet while deferred")
+
+  // 2. While POST is waiting, ONLY source workspace S rotates dev2's key A -> B (personal head & target T unchanged!).
+  let s_rot_b = lw_entry(k.a2_sign, ws_src, 4, Some(lw_hash(s_own_a)), 4.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("sub", lw_s("u-alice")),
+    ("kind", lw_s("app")),
+    ("label", lw_s("Dev2")),
+    ("sign_key", lw_s(key_b)),
+  ]))
+  let s_own_b = lw_entry(k.b_sign, ws_src, 5, Some(lw_hash(s_rot_b)), 5.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("sub", lw_s("u-alice")),
+    ("kind", lw_s("app")),
+    ("label", lw_s("Dev2")),
+    ("sign_key", lw_s(key_b)),
+  ]))
+  match core.apply_lock_chain_for_workspace(ws_src, [g_s, bind_s, s_add_a, s_own_a, s_rot_b, s_own_b], lw_hash(g_s), emit_rejected=false) {
+    Ok(_) => ()
+    Err(e) => panic("apply source chain B: " + e)
+  }
+
+  // 3. Deferred executor checks `may()` -> MUST be false even though personal head & target T did not change!
+  match deferred_post[0] {
+    Some((b, may, k_cb)) => {
+      r3_must(b.contains(key_a), "deferred entry was signed with stale key A")
+      r3_must(!may(), "extra_may_send must return false after source workspace S rotated A -> B")
+      k_cb(Err(protocol::CoreError::{ code: "cloud_aborted", message: "aborted by may_send" }))
+    }
+    None => panic("expected deferred POST")
+  }
+  let _ = rt.run_ready()
+
+  // 4. Stale key A POST count MUST be 0; recomputed retry commits ONLY rotated key B!
+  let mut count_a = 0
+  let mut count_b = 0
+  for i in 0..<cloud_posts.length() {
+    if cloud_posts[i].contains(dev2_id) {
+      if cloud_posts[i].contains(key_a) { count_a += 1 }
+      if cloud_posts[i].contains(key_b) { count_b += 1 }
+    }
+  }
+  r3_must(count_a == 0 && count_b == 1, "expected 0 POSTs with stale key A and 1 POST with rotated key B, got A=" + count_a.to_string() + " B=" + count_b.to_string())
+}
+
+test "r7 P1: extra_may_send aborts queued device.remove when same-root personal fork switches to branch where post-bind device never appeared" {
+  let rt = effect::Runtime::new()
+  let k = lw_keys()
+  let st = LwStation::new(rt)
+  let core = lw_core(rt, "r7-p1", k, Some(k.a1_sign), st)
+  let _ = store::upsert_workspace(
+    core.db,
+    LW_WS,
+    "{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"" + LW_ST + "\",\"name\":\"S\"}]}",
+  )
+
+  let a1_id = lw_pub_hex(k.a1_base)
+  let a1_key = ed25519_key_id(k.a1_sign)
+  let ph = PlHost::new(k.a1_sign)
+  ph.id = Some(a1_key)
+  core.set_personal_host(ph.host())
+  let dev2_id = lw_pub_hex(lw_seed(101))
+  let dev2_pkey = ed25519_key_id(lw_seed(102))
+  let dev3_id = lw_pub_hex(lw_seed(103))
+  let dev3_pkey = ed25519_key_id(lw_seed(104))
+  let dev4_id = lw_pub_hex(lw_seed(105))
+  let dev4_pkey = ed25519_key_id(lw_seed(106))
+
+  // Personal lock branch A: genesis(a1) -> add dev2 -> remove dev2 (so dev2 is in `ever` and NOT in `on`).
+  let pg = lw_entry(k.a1_sign, "person:u-alice", 0, None, 0.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(a1_id)),
+      ("key", lw_s(a1_key)),
+      ("label", lw_s("A1")),
+      ("sign_key", lw_s(a1_key)),
+    ])),
+  ]))
+  let root = lw_hash(pg)
+  let p1 = lw_entry(k.a1_sign, "person:u-alice", 1, Some(root), 1.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("key", lw_s(dev2_pkey)),
+    ("label", lw_s("Dev2")),
+  ]))
+  let p2 = lw_entry(k.a1_sign, "person:u-alice", 2, Some(lw_hash(p1)), 2.0, "device.remove", form::Json::Obj([
+    ("key", lw_s(dev2_pkey)),
+  ]))
+  r3_must(core.load_person_lock_json(lw_codec([pg, p1, p2]), "u-alice"), "pin personal branch A")
+
+  // Workspace lock: genesis(0) -> rm_phone(1) -> person bind(2) -> dev2 approved AFTER bind(3) (last_dev=3 > bound_idx=2).
+  let g = lw_genesis(k, LW_WS)
+  let rm_phone = r3_rm_genesis_phone(k, LW_WS, g)
+  let bind_e = lw_entry(k.a1_sign, LW_WS, 2, Some(lw_hash(rm_phone)), 1.0, "person", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("person", lw_s(root)),
+  ]))
+  let dev2_ws = lw_entry(k.a1_sign, LW_WS, 3, Some(lw_hash(bind_e)), 2.0, "device", form::Json::Obj([
+    ("id", lw_s(dev2_id)),
+    ("sub", lw_s("u-alice")),
+    ("kind", lw_s("app")),
+    ("label", lw_s("Dev2")),
+  ]))
+  match core.apply_lock_chain([g, rm_phone, bind_e, dev2_ws], lw_hash(g)) {
+    Ok(_) => ()
+    Err(e) => panic("apply chain: " + e)
+  }
+
+  let cloud_posts : Array[String] = []
+  let cloud_personal : Array[base_codec::Json] = [lw_codec([pg, p1, p2])]
+  let deferred_post : Array[Option[(String, () -> Bool, (Result[CloudReply, protocol::CoreError]) -> Unit)]] = [None]
+  let deferred_once : Array[Bool] = [false]
+  core.set_cloud_lock_exec(fn(_sub : String, m : String, _p : String, body : Option[base_codec::Json], may : () -> Bool, k_cb : (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit {
+    if m == "POST" {
+      let b = match body { Some(j) => base_codec::json_stringify(j); None => "" }
+      if !deferred_once[0] {
+        deferred_once[0] = true
+        deferred_post[0] = Some((b, may, k_cb))
+        return
+      }
+      if !may() {
+        k_cb(Err(protocol::CoreError::{ code: "cloud_aborted", message: "aborted by may_send" }))
+        return
+      }
+      cloud_posts.push(b)
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+    } else {
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([("entries", cloud_personal[0])]) }))
+    }
+  })
+
+  // 1. Trigger `keep_to_person`: dev2 is in branch A's `ever` (and not in `on`), so `device.remove(dev2)` is signed & deferred.
+  core.keep_to_person(LW_WS)
+  let _ = rt.run_ready()
+  r3_must(deferred_post[0].is_some(), "queued device.remove POST must be deferred")
+  r3_must(cloud_posts.length() == 0, "no POST sent yet while deferred")
+
+  // 2. Before POST is sent, personal lock legally switches under the SAME root to longer branch B
+  //    where dev2 NEVER appeared (neither in `ever` nor in `on`).
+  let b1 = lw_entry(k.a1_sign, "person:u-alice", 1, Some(root), 3.0, "device", form::Json::Obj([
+    ("id", lw_s(dev3_id)),
+    ("key", lw_s(dev3_pkey)),
+    ("label", lw_s("Dev3")),
+  ]))
+  let b2 = lw_entry(k.a1_sign, "person:u-alice", 2, Some(lw_hash(b1)), 4.0, "device", form::Json::Obj([
+    ("id", lw_s(dev4_id)),
+    ("key", lw_s(dev4_pkey)),
+    ("label", lw_s("Dev4")),
+  ]))
+  let b3 = lw_entry(k.a1_sign, "person:u-alice", 3, Some(lw_hash(b2)), 5.0, "device.remove", form::Json::Obj([
+    ("key", lw_s(dev4_pkey)),
+  ]))
+  cloud_personal[0] = lw_codec([pg, b1, b2, b3])
+  r3_must(core.load_person_lock_json(lw_codec([pg, b1, b2, b3]), "u-alice"), "switch personal lock to longer branch B")
+  r3_must(core.personal_root() == Some(root), "same personal root preserved")
+  r3_must(personal_ever_base_ids(core.personal_pinned()).get(dev2_id).is_none(), "dev2 must not be in branch B ever")
+
+  // 3. Deferred executor checks `may()` before sending -> MUST return false and abort!
+  match deferred_post[0] {
+    Some((b, may, k_cb)) => {
+      r3_must(b.contains("\"kind\":\"device.remove\"") && b.contains(dev2_id), "deferred entry must be device.remove for dev2")
+      r3_must(!may(), "extra_may_send must return false after fork switch drops dev2 from ever")
+      k_cb(Err(protocol::CoreError::{ code: "cloud_aborted", message: "aborted by may_send" }))
+    }
+    None => panic("expected deferred POST")
+  }
+  let _ = rt.run_ready()
+
+  // 4. Assert 0 device.remove POSTs sent and workspace lock still retains dev2.
+  let mut rm_count = 0
+  for i in 0..<cloud_posts.length() {
+    if cloud_posts[i].contains("\"kind\":\"device.remove\"") && cloud_posts[i].contains(dev2_id) {
+      rm_count += 1
+    }
+  }
+  r3_must(rm_count == 0, "expected 0 device.remove POSTs for dev2, got " + rm_count.to_string())
+  match core.held_lock_state(LW_WS) {
+    Some(cur_st) => r3_must(cur_st.devices.get(dev2_id).is_some(), "workspace lock must retain dev2")
+    None => panic("expected held workspace lock state")
+  }
+}
+
+test "r8 P1: keep_to_person removes genesis-only app device of bound person not on personal lock (last_dev = -1 < bound_idx)" {
+  let rt = effect::Runtime::new()
+  let k = lw_keys()
+  let st = LwStation::new(rt)
+  let core = lw_core(rt, "r8-p1", k, Some(k.a1_sign), st)
+  let _ = store::upsert_workspace(
+    core.db,
+    LW_WS,
+    "{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"" + LW_ST + "\",\"name\":\"S\"}]}",
+  )
+
+  let a1_id = lw_pub_hex(k.a1_base)
+  let a1_key = ed25519_key_id(k.a1_sign)
+  let genesis_other_id = lw_pub_hex(lw_seed(29))
+  let ph = PlHost::new(k.a1_sign)
+  ph.id = Some(a1_key)
+  core.set_personal_host(ph.host())
+
+  // Personal lock has ONLY a1 (genesis_other_id never appeared on personal lock).
+  let pg = lw_entry(k.a1_sign, "person:u-alice", 0, None, 0.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(a1_id)),
+      ("key", lw_s(a1_key)),
+      ("label", lw_s("A1")),
+      ("sign_key", lw_s(a1_key)),
+    ])),
+  ]))
+  let root = lw_hash(pg)
+  r3_must(core.load_person_lock_json(lw_codec([pg]), "u-alice"), "pin personal lock with only a1")
+
+  // Workspace lock: genesis(0) has both a1 and genesis_other_id (`lw_genesis` style, no separate `device` entry);
+  // seq 1 binds u-alice to personal lock `root` (bound_idx = 1, last_dev = -1 < 1).
+  let g = lw_genesis(k, LW_WS)
+  let bind_e = lw_entry(k.a1_sign, LW_WS, 1, Some(lw_hash(g)), 1.0, "person", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("person", lw_s(root)),
+  ]))
+  match core.apply_lock_chain([g, bind_e], lw_hash(g)) {
+    Ok(_) => ()
+    Err(e) => panic("apply chain: " + e)
+  }
+  match core.held_lock_state(LW_WS) {
+    Some(before_st) => r3_must(before_st.devices.get(genesis_other_id).is_some(), "genesis_other_id must be present before keep_to_person")
+    None => panic("expected held workspace lock state before keep_to_person")
+  }
+
+  let cloud_posts : Array[String] = []
+  core.set_cloud_lock_exec(fn(_sub : String, m : String, _p : String, body : Option[base_codec::Json], may : () -> Bool, k_cb : (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit {
+    if m == "POST" {
+      if !may() {
+        k_cb(Err(protocol::CoreError::{ code: "cloud_aborted", message: "aborted by may_send" }))
+        return
+      }
+      let b = match body { Some(j) => base_codec::json_stringify(j); None => "" }
+      cloud_posts.push(b)
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+    } else {
+      k_cb(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([("entries", lw_codec([pg]))]) }))
+    }
+  })
+
+  core.keep_to_person(LW_WS)
+  let _ = rt.run_ready()
+
+  let mut rm_count = 0
+  for i in 0..<cloud_posts.length() {
+    if cloud_posts[i].contains("\"kind\":\"device.remove\"") && cloud_posts[i].contains(genesis_other_id) {
+      rm_count += 1
+    }
+  }
+  r3_must(rm_count == 1, "expected exactly 1 device.remove POST for genesis-only device, got " + rm_count.to_string())
+  match core.held_lock_state(LW_WS) {
+    Some(after_st) => r3_must(after_st.devices.get(genesis_other_id).is_none(), "effective workspace lock devices must no longer contain removed genesis-only device")
+    None => panic("expected held workspace lock state after keep_to_person")
+  }
+}

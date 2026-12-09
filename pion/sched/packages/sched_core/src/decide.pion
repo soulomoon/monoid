@@ -1,0 +1,668 @@
+///| `decide_json`: one deterministic scheduling decision with its white-box trace.
+///|
+///| Input `{policy, world: {targets, accounts, swarmAssignments?, fairShareUsage?}, request, nowMs, seed?}`. The
+///| pipeline is the same for every workload: RuleMatch (the first rule whose `match` holds, else the built-in rule of
+///| the workload) → TierLoop (ordered tiers; a tier's weighted `split` hashes the request key with the seed by FNV-1a
+///| and tries the chosen branch first, then the others; a tier with no candidate spills to the next when its reason is
+///| in `spilloverOn`) → Filter (hard constraints, taints, capacity, circuit) → Co-Score → AdmissionPlan → Output +
+///| DecisionTrace. Nothing here reads a clock, draws a random number or does IO: the same input gives the same bytes.
+///|
+///| `decide_json_with_hooks` takes `PluginHooks` (`hooks.pion`): a runtime-independent pure filter and scorer a host
+///| may plug in (Monoid's own zero-JIT plugins), asked once a batch; `decide_json` runs with none.
+
+import "form"
+
+pub fn decide_json(input : form::Json) -> form::Json {
+  decide_json_with_hooks(input, no_hooks())
+}
+
+fn fail(why : String, errors : Array[form::Json]) -> form::Json {
+  let e : Array[(String, form::Json)] = [("ok", form::Json::Bool(false)), ("error", form::Json::Str(why))]
+  if errors.length() > 0 {
+    e.push(("errors", form::Json::Arr(errors)))
+  }
+  form::Json::Obj(e)
+}
+
+pub fn decide_json_with_hooks(input : form::Json, hooks : PluginHooks) -> form::Json {
+  let checked = validate_policy_json(jfield(input, "policy"))
+  let policy = match jget(checked, "policy") {
+    Some(p) => policy_of(p)
+    None => return fail("the policy is invalid", jarr(checked, "errors"))
+  }
+  let req_json = jfield(input, "request")
+  let req = request_of(req_json)
+  if !has_str(workloads, req.kind) {
+    return fail("unknown request kind '" + req.kind + "' (chat_placement, turn_account_route, compute_task)", [])
+  }
+  let world = jfield(input, "world")
+  let targets : Array[Target] = []
+  let ts = jarr(world, "targets")
+  let mut i = 0
+  while i < ts.length() {
+    let t = target_of(ts[i])
+    if t.id != "" {
+      targets.push(Target::{ ..t, slot: i })
+    }
+    i = i + 1
+  }
+  let accounts : Array[Account] = []
+  let xs = jarr(world, "accounts")
+  i = 0
+  while i < xs.length() {
+    let a = account_of(xs[i])
+    if a.id != "" {
+      accounts.push(apply_account_policy(Account::{ ..a, slot: i }, policy.account_policies))
+    }
+    i = i + 1
+  }
+  let seed = match jget(input, "seed") {
+    Some(form::Json::Str(s)) => s
+    Some(form::Json::Num(n)) => form::json_stringify(form::Json::Num(n))
+    _ => ""
+  }
+  let ctx = Ctx::{
+    policy: policy,
+    req: req,
+    now: jnum(input, "nowMs", 0.0),
+    seed: seed,
+    targets: targets,
+    accounts: accounts,
+    swarm: jfield(world, "swarmAssignments"),
+    hooks: hooks,
+    filtered: [],
+    truncated: false,
+    spill_any: false,
+    spill_all_offline: true,
+    spill_capacity: false,
+    spill_circuit: false,
+    tiers_trace: [],
+  }
+  if policy.mode == "off" {
+    return ctx.result("", "off", None, false, [], [], form::Json::Null, form::Json::Null)
+  }
+  let rule = ctx.matched_rule()
+  let fair = ctx.fair_share(jfield(world, "fairShareUsage"))
+  if req.kind == "turn_account_route" {
+    ctx.route(rule, fair)
+  } else if req.kind == "compute_task" {
+    ctx.task(rule, fair)
+  } else {
+    ctx.place(rule, fair)
+  }
+}
+
+// ── Rule match ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn request_field(r : Request, key : String) -> String {
+  if key == "kind" {
+    r.kind
+  } else if key == "source" {
+    r.source
+  } else if key == "connectId" {
+    r.connect_id
+  } else if key == "presetId" {
+    r.preset_id
+  } else if key == "project" {
+    r.project
+  } else if key == "channel" {
+    r.channel
+  } else if key == "requester" {
+    r.requester
+  } else if key == "runtime" {
+    r.runtime
+  } else if key == "model" {
+    r.model
+  } else {
+    ""
+  }
+}
+
+///| UTC minute of the day of `now_ms`.
+fn minute_of_day(now_ms : Double) -> Double {
+  let day = 86400000.0
+  let ms = now_ms - (now_ms / day).floor() * day
+  (ms / 60000.0).floor()
+}
+
+pub fn rule_matches(rule : Rule, r : Request, now_ms : Double) -> Bool {
+  let e = match rule.matcher {
+    form::Json::Obj(e) => e
+    _ => return true
+  }
+  let mut i = 0
+  while i < e.length() {
+    let (k, v) = e[i]
+    if k == "timeWindow" {
+      let from = jnum(v, "fromMinute", 0.0)
+      let to = jnum(v, "toMinute", 1440.0)
+      let m = minute_of_day(now_ms)
+      let inside = if from <= to { m >= from && m < to } else { m >= from || m < to }
+      if !inside {
+        return false
+      }
+    } else {
+      let xs = strs_of(v)
+      if xs.length() > 0 && !has_str(xs, request_field(r, k)) {
+        return false
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn builtin_tier(name : String, sleeping : Bool, backfill : Bool) -> Tier {
+  Tier::{
+    name: name,
+    pool: "",
+    split: [],
+    allow_sleeping: sleeping,
+    allow_metered: true,
+    allow_backfill: backfill,
+    constraints: [],
+  }
+}
+
+///| The rule a workload runs by when no policy rule matches: every target, awake ones first and sleeping ones after.
+pub fn builtin_rule(kind : String) -> Rule {
+  let tiers = if kind == "turn_account_route" {
+    [builtin_tier("route", false, false)]
+  } else if kind == "compute_task" {
+    [builtin_tier("default", false, true), builtin_tier("default-wake", true, true)]
+  } else {
+    [builtin_tier("default", false, false), builtin_tier("default-wake", true, false)]
+  }
+  Rule::{
+    id: "builtin:" + kind,
+    matcher: form::Json::Obj([]),
+    tolerations: [],
+    tiers: tiers,
+    scorers: [],
+    spillover_on: ["any"],
+    strict_metered_priority: kind == "turn_account_route",
+    strict_scorer_order: false,
+    station_only: false,
+  }
+}
+
+fn Ctx::matched_rule(self : Ctx) -> Rule {
+  let mut i = 0
+  while i < self.policy.rules.length() {
+    let r = self.policy.rules[i]
+    if rule_matches(r, self.req, self.now) {
+      return r
+    }
+    i = i + 1
+  }
+  builtin_rule(self.req.kind)
+}
+
+///| A rule's own scorers, else the workload's defaults (`default_scorers_for`).
+pub fn rule_scorers(rule : Rule, req : Request) -> Array[Scorer] {
+  if rule.scorers.length() > 0 {
+    rule.scorers
+  } else {
+    default_scorers_for(req)
+  }
+}
+
+pub fn Ctx::tolerations_for(self : Ctx, rule : Rule) -> Array[Toleration] {
+  let out : Array[Toleration] = []
+  let mut i = 0
+  while i < rule.tolerations.length() {
+    out.push(rule.tolerations[i])
+    i = i + 1
+  }
+  i = 0
+  while i < self.req.tolerations.length() {
+    out.push(self.req.tolerations[i])
+    i = i + 1
+  }
+  out
+}
+
+// ── Tiers, splits and spillover ───────────────────────────────────────────────────────────────────────────────────
+
+///| The pools a tier tries, in order: its one pool, or its split's branches with the hashed one first.
+pub fn Ctx::branches(self : Ctx, tier : Tier) -> Array[String] {
+  if tier.split.length() == 0 {
+    return [tier.pool]
+  }
+  let mut total : Int64 = 0L
+  let mut i = 0
+  while i < tier.split.length() {
+    total = total + tier.split[i].weight.to_int64()
+    i = i + 1
+  }
+  let mut chosen = 0
+  if total > 0L {
+    let point = fnv1a32(request_split_key(self.req) + "|" + self.seed) % total
+    let mut acc : Int64 = 0L
+    i = 0
+    while i < tier.split.length() {
+      acc = acc + tier.split[i].weight.to_int64()
+      if point < acc {
+        chosen = i
+        break
+      }
+      i = i + 1
+    }
+  }
+  let out : Array[String] = [tier.split[chosen].pool]
+  i = 0
+  while i < tier.split.length() {
+    if i != chosen {
+      out.push(tier.split[i].pool)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///| Why the refusals since the branch began (`reset_spill`) left nothing: "offline" (all of them a sleeping or
+///| offline target), "capacity" (any full slot or cap), "circuit_open", else "no_candidate".
+pub fn Ctx::spill_reason(self : Ctx) -> String {
+  if self.spill_any && self.spill_all_offline {
+    "offline"
+  } else if self.spill_capacity {
+    "capacity"
+  } else if self.spill_circuit {
+    "circuit_open"
+  } else {
+    "no_candidate"
+  }
+}
+
+///| A tier's reason from its branches' own: capacity before circuit_open, offline only when every branch was,
+///| else no_candidate.
+pub fn tier_reason(reasons : Array[String]) -> String {
+  if has_str(reasons, "capacity") {
+    return "capacity"
+  }
+  if has_str(reasons, "circuit_open") {
+    return "circuit_open"
+  }
+  let mut all = reasons.length() > 0
+  let mut i = 0
+  while i < reasons.length() {
+    if reasons[i] != "offline" {
+      all = false
+    }
+    i = i + 1
+  }
+  if all {
+    "offline"
+  } else {
+    "no_candidate"
+  }
+}
+
+pub fn spills(rule : Rule, reason : String) -> Bool {
+  has_str(rule.spillover_on, "any") || has_str(rule.spillover_on, reason)
+}
+
+pub fn Ctx::trace_tier(self : Ctx, tier : Tier, branch : String, outcome : String, reason : String) -> Unit {
+  let e : Array[(String, form::Json)] = [("name", form::Json::Str(tier.name))]
+  if tier.split.length() > 0 {
+    e.push(("branch", form::Json::Str(branch)))
+  }
+  e.push(("outcome", form::Json::Str(outcome)))
+  if reason != "" {
+    e.push(("spilloverReason", form::Json::Str(reason)))
+  }
+  self.tiers_trace.push(form::Json::Obj(e))
+}
+
+pub fn Ctx::skip_rest(self : Ctx, rule : Rule, after : Int) -> Unit {
+  let mut i = after + 1
+  while i < rule.tiers.length() {
+    self.trace_tier(rule.tiers[i], "", "skipped", "")
+    i = i + 1
+  }
+}
+
+// ── Fair share ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+///| `(over, trace)`: whether the requester holds more than `perRequesterMaxShare` of the active work in
+///| `fairShareUsage {totalActive, byRequester}`, and what the trace says of it (`null` when no usage was given).
+pub struct Fair {
+  over : Bool
+  limit : Bool
+  penalty : Double
+  trace : form::Json
+}
+
+fn Ctx::fair_share(self : Ctx, usage : form::Json) -> Fair {
+  let total = jnum(usage, "totalActive", 0.0)
+  if total <= 0.0 || self.req.requester == "" {
+    return Fair::{ over: false, limit: false, penalty: 0.0, trace: form::Json::Null }
+  }
+  let mine = jnum(jfield(usage, "byRequester"), self.req.requester, 0.0)
+  let share = round4(mine / total)
+  let fs = self.policy.fair_share
+  let over = share > fs.max_share
+  Fair::{
+    over: over,
+    limit: over && fs.action == "limit",
+    penalty: if over && fs.action == "penalize" { fs.penalty } else { 0.0 },
+    trace: form::Json::Obj([
+      ("requester", form::Json::Str(self.req.requester)),
+      ("share", form::Json::Num(share)),
+      ("maxShare", form::Json::Num(fs.max_share)),
+      ("over", form::Json::Bool(over)),
+      ("action", form::Json::Str(fs.action)),
+    ]),
+  }
+}
+
+// ── Output ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+pub let max_candidates : Int = 5
+pub let max_scored : Int = 50
+
+pub fn Ctx::result(self : Ctx, rule_id : String, action : String, sel : Option[Candidate], kept : Bool, ranked : Array[Candidate], scored : Array[Candidate], why : form::Json, fair : form::Json) -> form::Json {
+  let mode = self.policy.mode
+  let trace = form::Json::Obj([
+    ("matchedRuleId", if rule_id == "" { form::Json::Null } else { form::Json::Str(rule_id) }),
+    ("mode", form::Json::Str(mode)),
+    ("evaluatedTiers", form::Json::Arr(self.tiers_trace)),
+    ("filteredOut", form::Json::Arr(self.filtered)),
+    ("filteredOutTruncated", form::Json::Bool(self.truncated)),
+    ("scored", cands_json(scored, max_scored, true)),
+    ("fairShare", fair),
+  ])
+  if mode == "off" {
+    return form::Json::Obj([("ok", form::Json::Bool(true)), ("decision", form::Json::Null), ("trace", trace)])
+  }
+  let top_k = if self.req.top_k > 0 {
+    self.req.top_k
+  } else if self.req.kind == "turn_account_route" {
+    3
+  } else {
+    max_candidates
+  }
+  let selected = match sel {
+    None => form::Json::Null
+    Some(c) => form::Json::Obj([
+      ("targetId", form::Json::Str(c.target.id)),
+      ("accountId", account_id_json(c.account)),
+      ("tier", form::Json::Str(c.tier)),
+      ("keptCurrent", form::Json::Bool(kept)),
+      ("needsWakeup", form::Json::Bool(c.target.wake == "sleeping")),
+      (
+        "assignedCpus",
+        form::Json::Num(if self.req.kind == "compute_task" && action != "queue" { self.req.cpus } else { 0.0 }),
+      ),
+    ])
+  }
+  form::Json::Obj([
+    ("ok", form::Json::Bool(true)),
+    (
+      "decision",
+      form::Json::Obj([
+        ("action", form::Json::Str(action)),
+        ("selected", selected),
+        ("candidates", cands_json(ranked, top_k, false)),
+        ("why", why),
+      ]),
+    ),
+    ("trace", trace),
+  ])
+}
+
+fn cands_json(cs : Array[Candidate], most : Int, full : Bool) -> form::Json {
+  let out : Array[form::Json] = []
+  let mut i = 0
+  while i < cs.length() && i < most {
+    out.push(if full { scored_json(cs[i]) } else { candidate_json(cs[i]) })
+    i = i + 1
+  }
+  form::Json::Arr(out)
+}
+
+///| `admit_now`, or `wakeup` when the chosen target sleeps.
+pub fn admit_action(c : Candidate) -> String {
+  if c.target.wake == "sleeping" {
+    "wakeup"
+  } else {
+    "admit_now"
+  }
+}
+
+// ── chat_placement ────────────────────────────────────────────────────────────────────────────────────────────────
+
+///| The rule for a chat on a station the request names (`explicitStation`): only its tiers with a pool the station is
+///| in, so no tier of other stations admits an account there; every tier where it is in none. Of its own tiers, those
+///| from the one a placement over every station already went on to (`placedTier`), named by a tier of its own alone.
+fn Ctx::explicit_rule(self : Ctx, rule : Rule) -> Rule {
+  let station = match self.find_target(self.req.explicit_station) {
+    Some(t) => t
+    None => return rule
+  }
+  let own : Array[Tier] = []
+  let mut i = 0
+  while i < rule.tiers.length() {
+    if self.station_branch(rule.tiers[i], station).is_some() {
+      if self.req.placed_tier != "" && rule.tiers[i].name == self.req.placed_tier {
+        own.clear()
+      }
+      own.push(rule.tiers[i])
+    }
+    i = i + 1
+  }
+  if own.length() == 0 { rule } else { Rule::{ ..rule, tiers: own } }
+}
+
+///| Station × account joint placement of a new chat: every (target, account) pair that passes the filters of a tier
+///| is scored together, so locality, prepaid-first, quota pace and station load are weighed in one ranking.
+fn Ctx::place(self : Ctx, matched : Rule, fair : Fair) -> form::Json {
+  let rule = self.explicit_rule(matched)
+  let tols = self.tolerations_for(rule)
+  let scorers = rule_scorers(rule, self.req)
+  if fair.limit {
+    self.refuse("*", "", "fair-share", "FAIR_SHARE_LIMIT", self.req.requester + " is over its fair share")
+    return self.result(rule.id, "reject", None, false, [], [], form::Json::Str("fair_share"), fair.trace)
+  }
+  let mut last_reason = "no_candidate"
+  let mut ti = 0
+  while ti < rule.tiers.length() {
+    let tier = rule.tiers[ti]
+    let cs = compile_constraints(tier)
+    let pools = self.branches(tier)
+    let reasons : Array[String] = []
+    let mut bi = 0
+    while bi < pools.length() {
+      self.reset_spill()
+      let found = if rule.station_only {
+        self.place_station_in(tier, pools[bi], tols, cs, scorers, fair.penalty, rule)
+      } else {
+        self.place_in(tier, pools[bi], tols, cs, scorers, fair.penalty, rule)
+      }
+      if found.length() > 0 {
+        self.trace_tier(tier, pools[bi], "matched", "")
+        self.skip_rest(rule, ti)
+        let top = found[0]
+        return self.result(rule.id, admit_action(top), Some(top), false, found, found, form::Json::Null, fair.trace)
+      }
+      let reason = self.spill_reason()
+      reasons.push(reason)
+      self.trace_tier(tier, pools[bi], "spilled", reason)
+      bi = bi + 1
+    }
+    last_reason = tier_reason(reasons)
+    if !spills(rule, last_reason) {
+      self.skip_rest(rule, ti)
+      break
+    }
+    ti = ti + 1
+  }
+  self.result(rule.id, "reject", None, false, [], [], form::Json::Str(last_reason), fair.trace)
+}
+
+///| The place in `ts` of the target `id` names, by `order` (indices of `ts` sorted by id), or -1.
+fn find_target_sorted(ts : Array[Target], order : Array[Int], id : String) -> Int {
+  let mut lo = 0
+  let mut hi = order.length()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if str_cmp(ts[order[mid]].id, id) < 0 { lo = mid + 1 } else { hi = mid }
+  }
+  if lo < order.length() && ts[order[lo]].id == id { order[lo] } else { -1 }
+}
+
+///| Whether any of `ts` may run an account at all (`scope_blocker`).
+fn Ctx::runs_on_any(self : Ctx, a : Account, ts : Array[Target]) -> Bool {
+  let mut i = 0
+  while i < ts.length() {
+    if self.scope_blocker(ts[i], a).0 == "" {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| The first place in `homed` (indices of `accounts` ordered by host) whose account `host` hosts, or where it would be.
+fn first_homed(accounts : Array[Account], homed : Array[Int], host : String) -> Int {
+  let mut lo = 0
+  let mut hi = homed.length()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if str_cmp(accounts[homed[mid]].host, host) < 0 { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+
+///| What a decision keeps of its scored pairs while it scores (bounded; the best are kept).
+pub fn Ctx::keep_most(self : Ctx) -> Int {
+  if self.req.top_k > max_scored { self.req.top_k } else { max_scored }
+}
+
+///| The live targets of a branch a chat may begin on (`chat_target_ok`), in the world's order.
+fn Ctx::chat_targets(self : Ctx, tier : Tier, pool : String, tols : Array[Toleration]) -> Array[Target] {
+  let ok_targets : Array[Target] = []
+  let mut i = 0
+  while i < self.targets.length() {
+    let t = self.targets[i]
+    let eligible = if self.req.explicit_station != "" {
+      t.id == self.req.explicit_station
+    } else {
+      self.in_pool(pool, t)
+    }
+    if eligible && self.chat_target_ok(t, tier, tols) {
+      ok_targets.push(t)
+    }
+    i = i + 1
+  }
+  ok_targets
+}
+
+///| A rule's `stationOnly` placement of a chat: its stations alone, each `(target, none)`, filtered by every check of a
+///| station (pool, wakefulness, taints, runtime, sessions cap, the tier's constraints with `account` null) and the
+///| plugin filter, scored and ranked; no account is read, paired or refused, since the station it begins on picks its
+///| own (`pickProfile`), as a chat is placed today.
+fn Ctx::place_station_in(self : Ctx, tier : Tier, pool : String, tols : Array[Toleration], cs : Array[(String, Program)], scorers : Array[Scorer], fair_penalty : Double, rule : Rule) -> Array[Candidate] {
+  let ok_targets = self.chat_targets(tier, pool, tols)
+  let pending : Array[(Target, Option[Account])] = []
+  let mut i = 0
+  while i < ok_targets.length() {
+    let t = ok_targets[i]
+    let (code, detail) = self.constraints_blocker(t, None, cs)
+    if code != "" {
+      self.refuse(t.id, "", tier.name, code, detail)
+    } else {
+      pending.push((t, None))
+    }
+    i = i + 1
+  }
+  self.place_scored([], pending, tier, scorers, tols, fair_penalty, self.keep_most(), rule)
+}
+
+fn Ctx::place_in(self : Ctx, tier : Tier, pool : String, tols : Array[Toleration], cs : Array[(String, Program)], scorers : Array[Scorer], fair_penalty : Double, rule : Rule) -> Array[Candidate] {
+  let ok_targets = self.chat_targets(tier, pool, tols)
+  let mut i = 0
+  // An account that lends itself nowhere (`host_only`) is judged where its host is a live target of the branch alone,
+  // and paired with it alone: S stations of one such account each make S pairs, not S × S. Every other account is
+  // judged and paired everywhere, its own refusals feeding the reason only where a live target may run it at all.
+  let order : Array[Int] = []
+  i = 0
+  while i < ok_targets.length() {
+    order.push(i)
+    i = i + 1
+  }
+  stable_sort(order, fn(x : Int, y : Int) -> Int { str_cmp(ok_targets[x].id, ok_targets[y].id) })
+  let ok_accounts : Array[Account] = []
+  if ok_targets.length() > 0 {
+    i = 0
+    while i < self.accounts.length() {
+      let a = self.accounts[i]
+      let k = if host_only(a) { find_target_sorted(ok_targets, order, a.host) } else { -2 }
+      // (a host-only account whose host is not live here is passed over before anything is asked of it)
+      if k != -1 {
+        let counts = if k >= 0 { self.scope_blocker(ok_targets[k], a).0 == "" } else { self.runs_on_any(a, ok_targets) }
+        if self.account_ok(a, tier, tols, counts) {
+          ok_accounts.push(a)
+        }
+      }
+      i = i + 1
+    }
+    if ok_accounts.length() == 0 {
+      self.refuse("*", "", tier.name, "NO_ACCOUNT", "no usable account runs " +
+        (if self.req.runtime == "" { "the request" } else { self.req.runtime }))
+    }
+  }
+  // (the indices of ok_accounts lent beyond their host, and of host-only ones ordered by host, then index)
+  let lent : Array[Int] = []
+  let homed : Array[Int] = []
+  i = 0
+  while i < ok_accounts.length() {
+    if host_only(ok_accounts[i]) { homed.push(i) } else { lent.push(i) }
+    i = i + 1
+  }
+  stable_sort(homed, fn(x : Int, y : Int) -> Int { str_cmp(ok_accounts[x].host, ok_accounts[y].host) })
+  let most = self.keep_most()
+  let mut out : Array[Candidate] = []
+  let mut pending : Array[(Target, Option[Account])] = []
+  i = 0
+  while i < ok_targets.length() {
+    let t = ok_targets[i]
+    // (the target's own host-only accounts and every lent one, in the order the world gave them)
+    let mut h = first_homed(ok_accounts, homed, t.id)
+    let mut l = 0
+    while l < lent.length() || (h < homed.length() && ok_accounts[homed[h]].host == t.id) {
+      let own = h < homed.length() && ok_accounts[homed[h]].host == t.id && (l >= lent.length() || homed[h] < lent[l])
+      let j = if own { homed[h] } else { lent[l] }
+      if own { h = h + 1 } else { l = l + 1 }
+      if self.pair_ok(t, ok_accounts[j], tier, cs) {
+        pending.push((t, Some(ok_accounts[j])))
+        if pending.length() >= most * 2 {
+          out = self.place_scored(out, pending, tier, scorers, tols, fair_penalty, most, rule)
+          pending = []
+        }
+      }
+    }
+    i = i + 1
+  }
+  self.place_scored(out, pending, tier, scorers, tols, fair_penalty, most, rule)
+}
+
+///| `out` and the pairs of `pending` the plugin filter keeps, scored (plugin points included) and ranked, the best
+///| `most` kept.
+fn Ctx::place_scored(self : Ctx, out : Array[Candidate], pending : Array[(Target, Option[Account])], tier : Tier, scorers : Array[Scorer], tols : Array[Toleration], fair_penalty : Double, most : Int, rule : Rule) -> Array[Candidate] {
+  let kept = self.hook_kept(tier, pending)
+  let scored : Array[Candidate] = []
+  let mut i = 0
+  while i < kept.length() {
+    let (t, a) = kept[i]
+    scored.push(self.score(t, a, tier, scorers, tols, fair_penalty))
+    i = i + 1
+  }
+  let more = self.hook_scores(tier, scored)
+  i = 0
+  while i < more.length() {
+    out.push(more[i])
+    i = i + 1
+  }
+  keep_best(out, most, rule.strict_metered_priority, ordered=rule.strict_scorer_order)
+}

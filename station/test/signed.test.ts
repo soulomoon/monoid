@@ -311,11 +311,33 @@ describe("signed releases", () => {
     }
   });
 
-  test("`stillfail update` hands the installer the archive a delta made", () => {
-    // What `stillfail-station update` says is given to the installer only as these let it through.
-    for (const file of ["stillfail", "stillfail.ps1"]) {
-      const text = readFileSync(join(root, "bin", file), "utf8");
-      assert.ok(text.includes("STILLFAIL_ARCHIVE"), `bin/${file} passes STILLFAIL_ARCHIVE on`);
+  test("`stillfail update` hands the installer the archive a delta made", { skip: process.platform === "win32" ? "bin/stillfail is the Unix command (stillfail-cli.exe runs it alike: pion/cli)" : false }, () => {
+    // What `stillfail-station update` says is given to the installer only as stillfail-cli (pion/cli, one for every
+    // platform: install.pion) lets it through: these six, and the data.
+    const told = ["STILLFAIL_ORIGIN", "STILLFAIL_CHANNEL", "STILLFAIL_RELEASE_SHA256", "STILLFAIL_NODE_SHA256", "STILLFAIL_INSTALL_LANG", "STILLFAIL_ARCHIVE"];
+    const source = readFileSync(join(root, "pion", "cli", "packages", "main_cli", "src", "install.pion"), "utf8");
+    for (const key of told) assert.ok(source.includes(`"${key}"`), `pion/cli passes ${key} on`);
+    const cli = process.env.STILLFAIL_CLI ?? "";
+    assert.ok(cli !== "", "STILLFAIL_CLI names the station's stillfail-cli (node scripts/native.ts run cli -- …)");
+    // As a release runs it: the launcher's plan, the installer it names run by sh with what the plan let through.
+    const dir = temp();
+    try {
+      const app = join(dir, "app");
+      const data = join(dir, "data");
+      const launcher = join(app, "mesh", "target", "release", "stillfail-station");
+      mkdirSync(dirname(launcher), { recursive: true });
+      mkdirSync(join(app, "bin"), { recursive: true });
+      writeFileSync(join(app, "bin", "stillfail"), readFileSync(join(root, "bin", "stillfail")));
+      const plan = [`script=${join(dir, "install.sh")}`, ...told.map((k, i) => `${k}=${k === "STILLFAIL_ARCHIVE" ? join(dir, "made by a delta.tar") : `v${i}=x`}`), "STILLFAIL_OTHER=no", "PATH=/nowhere"];
+      writeFileSync(launcher, `#!/bin/sh\necho "$*" > '${join(dir, "asked")}'\ncat <<'PLAN'\n${plan.join("\n")}\nPLAN\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "install.sh"), `env > '${join(dir, "env")}'\n`);
+      const env: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, STILLFAIL_CLI: cli, STILLFAIL_DATA: data };
+      execFileSync("sh", [join(app, "bin", "stillfail"), "update", "--beta"], { env });
+      assert.equal(readFileSync(join(dir, "asked"), "utf8"), `update --beta --app ${app} --data ${data}\n`);
+      const got = readFileSync(join(dir, "env"), "utf8").split("\n").filter((l) => l.startsWith("STILLFAIL_")).sort();
+      assert.deepEqual(got, [`STILLFAIL_ARCHIVE=${join(dir, "made by a delta.tar")}`, "STILLFAIL_CHANNEL=v1=x", "STILLFAIL_CLI=" + cli, `STILLFAIL_DATA=${data}`, "STILLFAIL_INSTALL_LANG=v4=x", "STILLFAIL_NODE_SHA256=v3=x", "STILLFAIL_ORIGIN=v0=x", "STILLFAIL_RELEASE_SHA256=v2=x"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

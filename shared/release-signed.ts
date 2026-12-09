@@ -56,11 +56,23 @@ export type RescueRelease = {
   builds: Record<string, RescueBuild>;
 };
 
+export const TUI_PLATFORMS = ["darwin-arm64", "linux-x64", "linux-arm64"] as const;
+export type TuiPlatform = typeof TUI_PLATFORMS[number];
+export type TuiBuild = { file: string; sha256: string; size: number };
+export type TuiRelease = {
+  kind: "monoid-tui-release";
+  version: string;
+  build: number;
+  commit: string;
+  builds: Record<TuiPlatform, TuiBuild>;
+};
+
 export class Unverified extends Error {}
 
 const SHA = /^[0-9a-f]{64}$/;
 const INCLUDED_FILE = /^station\/included\/[0-9]+-[0-9a-f]{16}\.json$/;
 const RESCUE_FILE = /^rescue\/stillfail-rescue-[0-9.]+-(darwin-arm64|linux-x64|linux-arm64|win32-x64|win32-arm64)(\.exe)?$/;
+const TUI_FILE = /^tui\/monoid-tui-0\.\d+\.\d+-[0-9a-f]{16}-(darwin-arm64|linux-x64|linux-arm64)\.tar\.gz$/;
 
 const publicKey = (raw: string) => createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(raw, "base64").toString("base64url") }, format: "jwk" });
 
@@ -122,6 +134,32 @@ export function verifyRescueFeed(feed: any, trusted: Map<string, string> = trust
       throw new Unverified(`the rescue release's ${p} build is not well formed`);
   }
   return r as RescueRelease;
+}
+
+/// The structure shared by the signer, verifier, and retention planner.
+export function tuiReleaseWords(r: any): TuiRelease {
+  if (r?.kind !== "monoid-tui-release" || !Number.isSafeInteger(r.build) || r.build <= 0 ||
+      r.version !== `0.1.${r.build}` || typeof r.commit !== "string" || !/^[0-9a-f]{40}$/.test(r.commit) ||
+      !r.builds || typeof r.builds !== "object" || Object.keys(r.builds).length !== TUI_PLATFORMS.length) {
+    throw new Unverified("the release's words are not a Monoid TUI release");
+  }
+  for (const platform of TUI_PLATFORMS) {
+    const b = r.builds[platform];
+    if (typeof b?.file !== "string" || !TUI_FILE.test(b.file) || typeof b.sha256 !== "string" || !SHA.test(b.sha256) ||
+        b.file !== `tui/monoid-tui-${r.version}-${b.sha256.slice(0, 16)}-${platform}.tar.gz` ||
+        !Number.isSafeInteger(b.size) || b.size <= 0) {
+      throw new Unverified(`the TUI release's ${platform} build is not well formed`);
+    }
+  }
+  return r as TuiRelease;
+}
+
+export function verifyTuiFeed(feed: any, trusted: Map<string, string> = trustedKeys()): TuiRelease {
+  const r = tuiReleaseWords(verifySigned(feed, trusted));
+  if (feed.version !== r.version || feed.build !== r.build || feed.commit !== r.commit) {
+    throw new Unverified("the TUI feed's release metadata is not the signed one");
+  }
+  return r;
 }
 
 /// Whether going from the release built `current` (from `installed`'s channel) to `release` on `channel` is allowed: a

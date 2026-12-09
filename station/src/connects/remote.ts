@@ -19,6 +19,7 @@ import { mkdir, open, readFile, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { type Bytes, bytesOf, withBytes } from "../mesh/bus.ts";
 import { fileBytes, oneBytes, writeBytes } from "../mesh/files.ts";
+import { HUB_PEER } from "../mesh/hub-protocol.ts";
 import { PrivateFile } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
 import type { ChatEvent, ChatMessage, ChatSurface, InboundFile, Member, Person, Place, ThreadRef } from "../sessions/chat.ts";
@@ -601,7 +602,7 @@ export class RemoteConnects {
   async #learnHub(id: string, workspace: string, described: Described, connectId: string): Promise<void> {
     await this.loading;
     const existing = this.known.get(id);
-    if (existing !== undefined && (existing.station !== "hub" || existing.described.workspace !== workspace)) throw new Error("This connector is already named by another workspace or station");
+    if (existing !== undefined && existing.described.workspace !== workspace) throw new Error("This connector is already named by another workspace");
     const next = { station: "hub", described, connectId };
     if (JSON.stringify(existing) === JSON.stringify(next)) return;
     this.known.set(id, next);
@@ -624,15 +625,51 @@ export class RemoteConnects {
 
   hubAlias(workspace: string, connectId: string): string | null {
     for (const [id, record] of this.known) {
-      if (record.station === "hub" && record.described.workspace === workspace && record.connectId === connectId) return id;
+      if (record.station === HUB_PEER && record.described.workspace === workspace && record.connectId === connectId) return id;
     }
     return null;
+  }
+
+  /// Resolves a Hub connector's local ID on this station: returns an existing Hub alias if present, otherwise adopts a
+  /// unique matching legacy remote entry in the same workspace (covering offline peers, already-migrated connectors
+  /// whose `connect.moved` notification did not reach this station, or mixed-version `{ station: "hub" }` entries that
+  /// predate `hubConnectId`).
+  async resolveHubAlias(
+    workspace: string,
+    connectId: string,
+    described: Described,
+    hubIdOf: (localId: string) => string,
+    hasLocal?: (localId: string) => boolean,
+    hasThread?: (localId: string) => boolean,
+  ): Promise<string | null> {
+    await this.loading;
+    const existing = this.hubAlias(workspace, connectId);
+    if (existing !== null) return existing;
+    const here = this.here();
+    const tier1: string[] = [];
+    const tier2: string[] = [];
+    for (const [id, record] of this.known) {
+      if (record.station === HUB_PEER && typeof record.connectId === "string" && record.connectId !== "") continue;
+      if (record.described.workspace !== workspace || record.described.kind !== described.kind) continue;
+      if (hasLocal?.(id) === true) continue;
+      if (!hubDescribedCompatible(record.described, described)) continue;
+      const known = knownOf(id, here);
+      const originQualified = known.origin !== "" && !known.origin.startsWith("hub.") ? `${known.id}@${known.origin}` : "";
+      if (originQualified !== "" && hubIdOf(originQualified) === connectId) {
+        tier1.push(id);
+      } else if (known.id === connectId && (hubDescribedSameBot(record.described, described) || hasThread?.(id) === true)) {
+        tier2.push(id);
+      }
+    }
+    if (tier1.length === 1) return tier1[0]!;
+    if (tier1.length > 1) return null;
+    return tier2.length === 1 ? tier2[0]! : null;
   }
 
   forgetHub(id: string): Promise<void> {
     const write = this.#hubWrites.then(async () => {
       const had = this.known.get(id);
-      if (had?.station !== "hub") return;
+      if (had?.station !== HUB_PEER) return;
       this.known.delete(id);
       this.surfaces.delete(id);
       try {
@@ -647,13 +684,23 @@ export class RemoteConnects {
   }
 
   /// The connect runs on `station` now (moved there); none of this station's any more when that is this one.
-  moved(id: string, station: string) {
+  /// When `station === "hub"`, records `hubConnectId` so subsequent Hub events reuse `id` instead of spawning duplicates.
+  moved(id: string, station: string, hubConnectId?: string, workspace?: string) {
     // (one the file may keep: once it is read)
-    if (!this.loaded) return void this.loading.then(() => this.moved(id, station));
+    if (!this.loaded) return void this.loading.then(() => this.moved(id, station, hubConnectId, workspace));
     const had = this.known.get(id);
     if (had === undefined) return;
-    if (station === this.here()) this.known.delete(id);
-    else this.known.set(id, { ...had, station });
+    if (workspace !== undefined && workspace !== "" && had.described.workspace !== "" && had.described.workspace !== workspace) return;
+    if (station === this.here()) {
+      this.known.delete(id);
+    } else if (station === HUB_PEER) {
+      if (typeof hubConnectId !== "string" || hubConnectId === "") return;
+      const existing = this.hubAlias(had.described.workspace, hubConnectId);
+      if (existing !== null && existing !== id) return;
+      this.known.set(id, { station: HUB_PEER, described: had.described, connectId: hubConnectId });
+    } else {
+      this.known.set(id, { station, described: had.described });
+    }
     this.surfaces.delete(id);
     this.save();
   }
@@ -688,6 +735,44 @@ export class RemoteConnects {
 
 /// A connect of another station, as remote-connects.json keeps it: where it runs, what that station said of it.
 export type Remote = { station: string; described: Described; connectId?: string };
+
+function describedTeam(d: Described): string {
+  const top = typeof d.team === "string" ? d.team.trim() : "";
+  if (top !== "") return top;
+  const inner = typeof d.identity?.teamId === "string" ? d.identity.teamId.trim() : "";
+  return inner;
+}
+
+function describedBotUser(d: Described): string {
+  const top = typeof d.botUserId === "string" ? d.botUserId.trim() : "";
+  if (top !== "") return top;
+  const inner = typeof d.identity?.botUserId === "string" ? d.identity.botUserId.trim() : "";
+  return inner;
+}
+
+function hubDescribedCompatible(had: Described, next: Described): boolean {
+  const hadTeam = describedTeam(had);
+  const nextTeam = describedTeam(next);
+  if (hadTeam !== "" && nextTeam !== "" && hadTeam !== nextTeam) return false;
+  const hadBot = describedBotUser(had);
+  const nextBot = describedBotUser(next);
+  if (hadBot !== "" && nextBot !== "" && hadBot !== nextBot) return false;
+  return true;
+}
+
+function hubDescribedSameBot(had: Described, next: Described): boolean {
+  const hadBot = describedBotUser(had);
+  const nextBot = describedBotUser(next);
+  if (hadBot === "" || nextBot === "" || hadBot !== nextBot) return false;
+  if (next.kind === "slack") {
+    const hadTeam = describedTeam(had);
+    const nextTeam = describedTeam(next);
+    return hadTeam !== "" && nextTeam !== "" && hadTeam === nextTeam;
+  }
+  const hadTeam = describedTeam(had);
+  const nextTeam = describedTeam(next);
+  return hadTeam === "" || nextTeam === "" || hadTeam === nextTeam;
+}
 
 
 /// The connects of other stations kept in `data`, by remote id; none when the file is not there or does not read.

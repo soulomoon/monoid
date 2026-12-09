@@ -4,6 +4,7 @@
 // only they can go on, the agent told when the page left its sign-in and kept in the vault, with no card of its own,
 // once it says it is signed in. Nothing waits on time: the browser and the vault are the test's.
 import assert from "node:assert/strict";
+import { signinRefusalCode } from "../src/vault/refusal-codes.ts";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { Driven, FormField, FormValues } from "../src/browser/signin-form.ts";
@@ -321,8 +322,11 @@ test("filled from the person's app: typed in step by step, a code asked on the c
   await w.signIns.ask("s1", { site: "github.com", reason: "看 PR" });
   // only the person the agent works for, in its workspace
   assert.match(w.signIns.fill("eve@x.com", "ws", "g1", { password: "pw" })!, /only the person/);
+  assert.equal(signinRefusalCode(w.signIns.fill("eve@x.com", "ws", "g1", { password: "pw" })!)?.key, "station.refused.signin.notYours");
   assert.match(w.signIns.fill("pat@example.com", "other", "g1", { password: "pw" })!, /no such sign-in/);
+  assert.equal(signinRefusalCode(w.signIns.fill("pat@example.com", "other", "g1", { password: "pw" })!)?.key, "station.refused.signin.gone");
   assert.match(w.signIns.fill("pat@example.com", "ws", "g1", {})!, /nothing to fill/);
+  assert.equal(signinRefusalCode(w.signIns.fill("pat@example.com", "ws", "g1", {})!)?.key, "station.refused.signin.nothing");
   w.answers.push({ state: "code" });
   assert.equal(w.signIns.fill("Pat@Example.com", "ws", "g1", { username: "pat", password: "pw", keep: true }), null);
   assert.equal(w.cards[0]!.card.signin.outcome.status, "filling");
@@ -347,6 +351,7 @@ test("filled from the person's app: typed in step by step, a code asked on the c
   assert.deepEqual(w.withdrawn, ["t1"]);
   // done: answered no more
   assert.match(w.signIns.fill("pat@example.com", "ws", "g1", { password: "pw" })!, /done already/);
+  assert.equal(signinRefusalCode(w.signIns.fill("pat@example.com", "ws", "g1", { password: "pw" })!)?.key, "station.refused.signin.ended");
 });
 
 test("where only the person can go on, the card gives them the tab; they say when they are done, or the agent says what is left", async () => {
@@ -480,6 +485,7 @@ test("a password manager's login (fill-for): site stays bare host, exact origin 
   assert.equal(fv.cards[0]?.card?.signin?.farview, true);
   const why = fv.signIns.fill("pat@example.com", "ws", "g1", pat, { site: "https://github.com", rule });
   assert.equal(why, FARVIEW_UNSUPPORTED);
+  assert.equal(signinRefusalCode(why!)?.key, "station.refused.signin.farviewUnsupported");
   assert.match(why!, /Chrome/);
   assert.match(why!, /screen/);
   assert.equal(fv.driven.length, 0);

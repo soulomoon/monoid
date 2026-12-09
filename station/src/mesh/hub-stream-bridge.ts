@@ -284,7 +284,13 @@ export class HubStreamBridge {
     const headers = Object.fromEntries(meta.headers.map(([name, value]) => [name.toLowerCase(), value]));
     const signal = readsOf(method, path) ? stream.abort.signal : undefined;
     const answer = await answerGiven(this.#members, stream.member.viewer, { method, path, headers }, body, signal, meta.sse ? { id, send: this.#broadcast } : undefined);
-    const response = { status: answer.status, headers: Object.entries(answer.headers) };
+    // A whole uncompressed body says its length, as direct mesh `wire.ts` `send` does: a chat's picture shows how far
+    // it has come by it (`requests.ts` `file`), and without it thumbnails under 64 KB stay at `0 B` until done.
+    const responseHeaders =
+      Buffer.isBuffer(answer.body) && !Object.keys(answer.headers).some((k) => ["content-length", "content-encoding"].includes(k.toLowerCase()))
+        ? { ...answer.headers, "content-length": String(answer.body.length) }
+        : answer.headers;
+    const response = { status: answer.status, headers: Object.entries(responseHeaders) };
     if (Buffer.isBuffer(answer.body)) {
       if (!this.#active(stream)) return;
       if (answer.body.length <= HUB_STREAM_CHUNK_MAX) {

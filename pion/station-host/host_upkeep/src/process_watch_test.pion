@@ -149,3 +149,234 @@ test "a look falls due however often a page asks meanwhile, and those asking bet
   lp.due_now(46000L, look)
   debug_assert(lp.due == -1L, "none going once no page asks")
 }
+
+test "production wiring: resolve_session_dir_arguments signals need_session_dir when unready above 32 live sessions" {
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => { debug_assert(false, e.message); return } }
+  let db = st.db
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<35 {
+      let k = "s-" + i.to_string()
+      let ws = "/tmp/ws-" + i.to_string()
+      let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at) VALUES(?1, 'ember', 'thread', 'claude', 'cc', ?2, ?1, 1, ?3, NULL)", [base_codec::json_str(k), base_codec::json_str(ws), base_codec::json_int(i + 1)])?
+    }
+    Ok(())
+  })
+  let h = ProcessWatchHandle::new(8)
+  let mut triggered = 0
+  let got = resolve_session_dir_arguments(db, ["node /tmp/ws-1/app.js"], "/Users/tester", fn() -> Unit {
+    triggered += 1
+    h.signal_need_session_dir()
+  })
+  debug_assert(got.is_none(), "unready >32 live sessions returns None")
+  debug_assert(triggered == 1, "on_need_dir callback fired once")
+  debug_assert(h.next_need_session_dir(), "signalled need_session_dir on Ok(None)")
+  h.stop()
+  debug_assert(!h.next_need_session_dir(), "closed need_dir channel returns false after stop")
+  db.close()
+}
+
+test "parity(resources-watch): followed stream keeps looking past WANTED_MS and stops once unfollowed" {
+  let h = ProcessWatchHandle::new(8)
+  let lp = WatchLoop::new()
+  let looks = AtomicInt::new(0)
+  let notified = AtomicInt::new(0)
+  let look = fn() -> Unit { let _ = looks.fetch_add(1) }
+  let notify = fn() -> Unit { let _ = notified.fetch_add(1) }
+
+  let ch = match h.follow(1L) { Some(c) => c; None => panic("follow 1 failed") }
+  debug_assert(h.has_followers(), "has_followers true after follow")
+  lp.wake_followers(1000L, look, notify)
+  debug_assert(looks.load() == 1 && notified.load() == 1 && lp.due == 1000L + FIRST_MS, "initial follower look")
+
+  // Advance well past WANTED_MS (30s): while a follower is attached, due_now keeps scheduling looks.
+  lp.due_now(60000L, look, has_followers=true, notify=notify)
+  debug_assert(looks.load() == 2 && notified.load() == 2 && lp.due == 60000L + LOOK_MS, "keeps looking past WANTED_MS while followed")
+
+  // Unfollow: next due_now past WANTED_MS stops scheduling looks (`lp.due == -1L`).
+  h.unfollow(1L)
+  debug_assert(!h.has_followers(), "has_followers false after unfollow")
+  lp.due_now(120000L, look, has_followers=false, notify=notify)
+  debug_assert(lp.due == -1L, "stops looking once unfollowed past WANTED_MS")
+  let _ = ch
+  h.stop()
+}
+
+test "parity(process-jobs-index): load_running_jobs_with bypasses small queues, answers immediately, signals >32, and stops after ready" {
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  let add_job = fn(i : Int, pgid : Option[Int]) -> Unit {
+    let id = "j" + i.to_string()
+    let pg = match pgid { Some(p) => base_codec::json_int(p); None => base_codec::json_null() }
+    let _ = db.run("INSERT INTO jobs(id, token, session_key, state, pgid, name, command, cwd, port, started_at, log) VALUES(?1, ?1, 's1', 'running', ?2, 'job', '', '', NULL, ?3, '')", [base_codec::json_str(id), pg, base_codec::json_int(i)])
+  }
+  // 1) Small queue (<= 32 running jobs): returns immediate answer and does NOT trigger backfill or install process_job_meta.
+  add_job(1, Some(101))
+  let h = ProcessWatchHandle::new(8)
+  let mut triggered = 0
+  let (small_jobs, _) = match load_running_jobs_with(db, fn() -> Unit { triggered += 1; h.signal_need_process_jobs() }) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(small_jobs.length() == 1 && small_jobs[0].1 == 101, "small queue immediate answer")
+  debug_assert(triggered == 0, "small queue <= 32 must NOT trigger process_jobs backfill")
+  debug_assert(!db.has_schema("table", "process_job_meta").unwrap_or(true), "small queue must not install process_job_meta")
+
+  // 2) Large queue (> 32 running jobs): returns immediate answer AND signals need_process_jobs on demand.
+  for i in 2..=40 { add_job(i, None) }
+  let (large_jobs, _) = match load_running_jobs_with(db, fn() -> Unit { triggered += 1; h.signal_need_process_jobs() }) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(large_jobs.length() == 1 && large_jobs[0].1 == 101, "large queue immediate answer before backfill")
+  debug_assert(triggered == 1, "large queue > 32 triggers on_need_process_jobs once")
+  debug_assert(h.next_need_process_jobs(), "signalled need_process_jobs channel")
+
+  // 3) Once process_jobs backfill completes, subsequent checks answer from index and do NOT re-signal.
+  debug_assert(builders_legacy::process_jobs_install(db).is_ok(), "install process_jobs")
+  let mut steps = 0
+  while steps < 50 {
+    steps += 1
+    match builders_legacy::process_jobs_step(db, limit=16) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(_) => panic("process_jobs_step failed")
+    }
+  }
+  let (ready_jobs, _) = match load_running_jobs_with(db, fn() -> Unit { triggered += 1 }) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(ready_jobs.length() == 1 && ready_jobs[0].1 == 101, "post-backfill answer matches")
+  debug_assert(triggered == 1, "no re-signal once process_job_meta is ready")
+
+  // 4) Fail-open fallback: incompatible process_job_meta version (99) or missing meta row still returns running jobs
+  //    from fallback scan (even when process_job_rows is empty/stale) without dropping them or re-signaling backfill.
+  let _ = db.run("DELETE FROM process_job_rows", [])
+  let _ = db.run("UPDATE process_job_meta SET version = 99 WHERE id = 1", [])
+  let (incompat_jobs, _) = match load_running_jobs_with(db, fn() -> Unit { triggered += 1 }) {
+    Ok(v) => v
+    Err(e) => panic("incompatible process_job_meta must fail open: " + e.message)
+  }
+  debug_assert(incompat_jobs.length() == 1 && incompat_jobs[0].1 == 101, "incompatible version fail-open returns j1 from fallback scan")
+  debug_assert(triggered == 1, "incompatible version must not spin backfill")
+
+  let _ = db.run("DELETE FROM process_job_meta", [])
+  let (empty_meta_jobs, _) = match load_running_jobs_with(db, fn() -> Unit { triggered += 1 }) {
+    Ok(v) => v
+    Err(e) => panic("missing process_job_meta row must fail open: " + e.message)
+  }
+  debug_assert(empty_meta_jobs.length() == 1 && empty_meta_jobs[0].1 == 101, "missing meta row fail-open returns j1 from fallback scan")
+  debug_assert(triggered == 1, "missing meta row must not spin backfill")
+
+  h.stop()
+  debug_assert(!h.next_need_process_jobs(), "closed need_pj channel returns false after stop")
+  db.close()
+}
+
+test "parity(resources-watch): parse_nettop, per-PID network deltas, and Info.plist appBundles detection" {
+  // 1. parse_nettop: process names with dots of their own (resources-watch.test.ts:206-209)
+  let nettop_text = ",bytes_in,bytes_out,\nkernel_task.0,416873364,63472132,\ncom.apple.WebKit.Networking.812,1200,34,\n2.1.306.89240,158485,1694820,\n"
+  let parsed = parse_nettop(nettop_text)
+  debug_assert(parsed.length() == 3, "parse_nettop parses 3 PIDs")
+  match parsed.get(0) {
+    Some(t) => debug_assert(t.bytes_in == 416873364.0 && t.bytes_out == 63472132.0, "pid 0 bytes")
+    None => panic("missing pid 0")
+  }
+  match parsed.get(812) {
+    Some(t) => debug_assert(t.bytes_in == 1200.0 && t.bytes_out == 34.0, "pid 812 bytes")
+    None => panic("missing pid 812")
+  }
+  match parsed.get(89240) {
+    Some(t) => debug_assert(t.bytes_in == 158485.0 && t.bytes_out == 1694820.0, "pid 89240 bytes")
+    None => panic("missing pid 89240")
+  }
+
+  // 2. Per-PID network delta accounting: missing from nettop keeps prior count; null traffic keeps prior count (resources-watch.test.ts:211-242)
+  let p_chat = WatchedProc::{ pid: 22, ppid: 21, pgid: 22, bytes: 1024L, command: "/usr/bin/chrome" }
+  let p_app = WatchedProc::{ pid: 51, ppid: 1, pgid: 51, bytes: 1024L, command: "/Applications/still.fail.app/Contents/MacOS/still.fail" }
+  let tbl = [p_chat, p_app]
+  let bundles = AppBundles::new()
+  let plists : Map[String, String] = Map::new()
+  plists.set("/Applications/still.fail.app/Contents/Info.plist", "<string>fail.still.desktop.beta</string>")
+  plists.set("/Applications/monoid.app/Contents/Info.plist", "<string>build.monoid.desktop</string>")
+  plists.set("/Applications/monoid beta.app/Contents/Info.plist", "<string>build.monoid.desktop.beta</string>")
+  plists.set("/Applications/Other.app/Contents/Info.plist", "<string>build.monoid.other</string>")
+  let is_app = fn(cmd : String) -> Bool {
+    bundles.check_deferred(cmd, fn(p : String, cb : (String) -> Unit) -> Unit {
+      if let Some(body) = plists.get(p) { cb(body) }
+    })
+  }
+  // Prime non-blocking cache on first look (returns false without blocking), then second look sees true.
+  debug_assert(!is_app(p_app.command), "first look returns false while Info.plist read is scheduled")
+  let whose = whose_of(tbl, [("s1", 22)], [], [51], [], Map::new(), is_app=is_app)
+  debug_assert(match whose.get(22) { Some(w) => w.key == "chat:s1"; None => false }, "pid 22 -> chat:s1")
+  debug_assert(match whose.get(51) { Some(w) => w.key == "app" && w.kind == "app"; None => false }, "top-level app attributed before station")
+
+  let watch = ProcessWatch::new()
+  let u1 = Some(ProcUse::{ cpu_ns: 1000.0, footprint: 1024.0, disk_read: None, disk_written: None })
+  let t1 : Map[Int, NetTraffic] = Map::new()
+  t1.set(22, NetTraffic::{ bytes_in: 1000.0, bytes_out: 100.0 })
+  t1.set(51, NetTraffic::{ bytes_in: 5000.0, bytes_out: 0.0 })
+  watch.look(0L, tbl, whose, Map::new(), tbl, [u1, u1], None, traffic=Some(t1))
+
+  let t2 : Map[Int, NetTraffic] = Map::new()
+  t2.set(22, NetTraffic::{ bytes_in: 21000.0, bytes_out: 2100.0 })
+  // pid 51 omitted from nettop in t2
+  watch.look(10000L, tbl, whose, Map::new(), tbl, [u1, u1], None, traffic=Some(t2))
+  let snap2 = watch.snapshot()
+  debug_assert(base_codec::json_get(snap2, "net") is Some(Bool(true)), "net=true with traffic")
+  let find_group = fn(snap : base_codec::Json, key : String) -> Option[base_codec::Json] {
+    match base_codec::json_get(snap, "groups") {
+      Some(Arr(gs)) => {
+        for g in gs {
+          if base_codec::json_get(g, "key") is Some(Str(k)) && k == key { return Some(g) }
+        }
+        None
+      }
+      _ => None
+    }
+  }
+  let g_s1 = match find_group(snap2, "chat:s1") { Some(g) => g; None => panic("missing chat:s1") }
+  let g_app = match find_group(snap2, "app") { Some(g) => g; None => panic("missing app") }
+  debug_assert(match base_codec::json_get(g_s1, "netIn") { Some(Num(n, _)) => n == 2000.0; _ => false }, "chat:s1 netIn=2000")
+  debug_assert(match base_codec::json_get(g_s1, "netOut") { Some(Num(n, _)) => n == 200.0; _ => false }, "chat:s1 netOut=200")
+  debug_assert(match base_codec::json_get(g_app, "netIn") { Some(Num(n, _)) => n == 0.0; _ => false }, "app missing from nettop -> 0")
+
+  // Missed traffic read (None): net=false, prior counts preserved so next look is not counted whole.
+  watch.look(20000L, tbl, whose, Map::new(), tbl, [u1, u1], None, traffic=None)
+  debug_assert(base_codec::json_get(watch.snapshot(), "net") is Some(Bool(false)), "net=false on missed traffic")
+  let t3 : Map[Int, NetTraffic] = Map::new()
+  t3.set(22, NetTraffic::{ bytes_in: 31000.0, bytes_out: 2100.0 })
+  t3.set(51, NetTraffic::{ bytes_in: 5000.0, bytes_out: 0.0 })
+  watch.look(30000L, tbl, whose, Map::new(), tbl, [u1, u1], None, traffic=Some(t3))
+  let snap3 = watch.snapshot()
+  let g_s1_3 = match find_group(snap3, "chat:s1") { Some(g) => g; None => panic("missing chat:s1 in snap3") }
+  let g_app_3 = match find_group(snap3, "app") { Some(g) => g; None => panic("missing app in snap3") }
+  debug_assert(match base_codec::json_get(g_s1_3, "netIn") { Some(Num(n, _)) => n == 1000.0; _ => false }, "chat:s1 netIn=1000 after missed look")
+  debug_assert(match base_codec::json_get(g_app_3, "netIn") { Some(Num(n, _)) => n == 0.0; _ => false }, "app netIn=0 (not counted whole again)")
+
+  // 3. AppBundles deferred non-blocking lookup + single read per bundle + monoid/still.fail/other (resources-watch.test.ts:354-382)
+  let deferred = AppBundles::new()
+  let asked : Array[String] = []
+  let pending : Array[(String) -> Unit] = []
+  let app_cmd = "/Applications/still.fail.app/Contents/MacOS/still.fail"
+  let sched = fn(path : String, cb : (String) -> Unit) -> Unit { asked.push(path); pending.push(cb) }
+  debug_assert(!deferred.check_deferred(app_cmd, sched), "not known yet -> false without waiting")
+  debug_assert(!deferred.check_deferred(app_cmd + " --child", sched), "second call before resolve -> false")
+  debug_assert(asked.length() == 1 && asked[0] == "/Applications/still.fail.app/Contents/Info.plist", "each bundle read once")
+  (pending[0])("<string>fail.still.desktop.beta</string>")
+  debug_assert(deferred.check_deferred(app_cmd, sched), "true once resolved")
+  debug_assert(!deferred.check_deferred("/usr/bin/node", sched), "non-bundle is false")
+
+  let b2 = AppBundles::new()
+  let chk = fn(cmd : String) -> Bool {
+    let _ = b2.check_deferred(cmd, fn(p : String, cb : (String) -> Unit) -> Unit {
+      if let Some(body) = plists.get(p) { cb(body) }
+    })
+    b2.check_deferred(cmd, fn(_p : String, _cb : (String) -> Unit) -> Unit {})
+  }
+  debug_assert(chk("/Applications/monoid.app/Contents/MacOS/x"), "build.monoid.desktop -> true")
+  debug_assert(chk("/Applications/monoid beta.app/Contents/MacOS/x"), "build.monoid.desktop.beta -> true")
+  debug_assert(chk("/Applications/still.fail.app/Contents/MacOS/x"), "fail.still.desktop.beta -> true")
+  debug_assert(!chk("/Applications/Other.app/Contents/MacOS/x"), "build.monoid.other -> false")
+}

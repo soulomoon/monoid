@@ -1,0 +1,182 @@
+// Parity test for `station/test/usage-owners-bounded.test.ts`:
+// verifies that `readops_usage::usage_page_json_str` automated usage owner fallback
+// stays O(1) bounded (identical SQLite VM steps at N=40 vs N=400), queries `threads WHERE home = ?`
+// once per session, and uses index-ordered plans with zero SCAN and zero TEMP B-TREE.
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "readops_core"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+
+let UOB_SQL_THREADS_HOME : String = "SELECT id, surface, created_by FROM threads WHERE home = ? ORDER BY id ASC LIMIT 1"
+let UOB_SQL_THREAD_SESSIONS : String = "SELECT t.created_by FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session = ? ORDER BY ts.rowid ASC LIMIT 1"
+let UOB_SQL_TURNS : String = "SELECT person FROM turns WHERE session_key = ? ORDER BY started_at ASC LIMIT 1"
+let UOB_SQL_ENTRIES : String = "SELECT author FROM entries WHERE thread = ? AND kind = 'message' AND author_kind = 'person' ORDER BY n ASC LIMIT 1"
+let UOB_SQL_USAGE15M_FIRST_Q : String = "SELECT scope, quarter FROM usage_15m WHERE session = ? LIMIT 1"
+let UOB_SQL_USAGE15M_Q_PERSON : String = "SELECT person FROM usage_15m WHERE session = ? AND scope = ? AND quarter = ? AND person != '' AND person != 'system:auto' LIMIT 1"
+
+fn uob_eqp_has_scan_word(detail : String) -> Bool {
+  detail.starts_with("SCAN ") || detail.contains(" SCAN ") || detail.contains("; SCAN ")
+}
+
+test "parity(usage-owners-bounded): automated usage owner fallback stays O(1) bounded and index-ordered as session history grows" {
+  let root = lrm_tmp_dir("uob-parity")
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(station_store::install_usage_15m(db, 0L).is_ok(), "install_usage_15m")
+
+  let day_ms = 86400000L
+  let quarter_ms = 900000L
+  let latest_at = 500L * day_ms + 1000L
+
+  let init_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, created_by, ws) VALUES ('cron', 'ember', 'thread', 'claude', 'cc', '/w/cron', 'cron', 1, 1, NULL, NULL)",
+      [],
+    )?
+    let _ = t.run(
+      "INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (1, 'chat', 'CHAT', '100.1', 'Cron chat', NULL, 1, 'cron')",
+      [],
+    )?
+    let _ = t.run(
+      "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 'cron', 'ember', 1)",
+      [],
+    )?
+    // One automated call in the queried day window so owner fallback runs for `cron`.
+    let _ = t.run(
+      "INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u-now', ?1, 'cron', NULL, 1, 'system:auto', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 10, 0, 0, 0, 5, 1)",
+      [sql_db::int64_to_json(latest_at)],
+    )?
+    Ok(())
+  })
+  match init_r { Ok(_) => (); Err(e) => panic("init seed: " + e.message) }
+
+  let add_history = fn(from : Int, to : Int) -> Unit {
+    let r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in from..<(to + 1) {
+        let th_id = 1000 + i
+        let ts_s = "ts-" + i.to_string()
+        let turn_id = "t-" + i.to_string()
+        let u_id = "u-" + i.to_string()
+        let at_t = i.to_int64() * 1000L
+        let at_u = i.to_int64() * quarter_ms + 10L
+        let _ = t.run(
+          "INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (?1, 'slack:T1', 'C1', ?2, NULL, NULL, 1, NULL)",
+          [base_codec::json_int(th_id), base_codec::json_str(ts_s)],
+        )?
+        let _ = t.run(
+          "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (?1, 'cron', 'slack:T1', 1)",
+          [base_codec::json_int(th_id)],
+        )?
+        let _ = t.run(
+          "INSERT INTO turns(id, session_key, kind, started_at, person) VALUES (?1, 'cron', 'job', ?2, 'system:auto')",
+          [base_codec::json_str(turn_id), sql_db::int64_to_json(at_t)],
+        )?
+        let _ = t.run(
+          "INSERT INTO entries(thread, n, kind, author_kind, author, text, at) VALUES (1, ?1, 'message', 'agent', 'cron', 'tick', ?2)",
+          [base_codec::json_int(i), sql_db::int64_to_json(at_t)],
+        )?
+        let _ = t.run(
+          "INSERT INTO usage(id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES (?1, ?2, 'cron', NULL, 1, 'system:auto', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 10, 0, 0, 0, 5, 1)",
+          [base_codec::json_str(u_id), sql_db::int64_to_json(at_u)],
+        )?
+      }
+      Ok(())
+    })
+    match r { Ok(_) => (); Err(e) => panic("add_history: " + e.message) }
+  }
+
+  let ask = base_codec::json_obj([
+    (
+      "args",
+      base_codec::json_obj([
+        ("from", sql_db::int64_to_json(500L * day_ms)),
+        ("to", sql_db::int64_to_json(501L * day_ms)),
+        ("tz", base_codec::json_int(0)),
+        ("history", base_codec::json_bool(false)),
+        ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("ws-home")), ("home", base_codec::json_bool(true))])),
+      ]),
+    ),
+  ])
+
+  let run_usage = fn() -> Int {
+    let mut fallback_vm = 0
+    let mut home_lookups = 0
+    let seen : Map[String, Bool] = Map::new()
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+      if sql == UOB_SQL_THREADS_HOME {
+        home_lookups = home_lookups + 1
+        fallback_vm = fallback_vm + vm
+        seen.set("threads_home", true)
+      } else if sql == UOB_SQL_THREAD_SESSIONS {
+        fallback_vm = fallback_vm + vm
+        seen.set("thread_sessions", true)
+      } else if sql == UOB_SQL_TURNS {
+        fallback_vm = fallback_vm + vm
+        seen.set("turns", true)
+      } else if sql == UOB_SQL_ENTRIES {
+        fallback_vm = fallback_vm + vm
+        seen.set("entries", true)
+      } else if sql == UOB_SQL_USAGE15M_FIRST_Q {
+        fallback_vm = fallback_vm + vm
+        seen.set("usage_15m_first_q", true)
+      } else if sql == UOB_SQL_USAGE15M_Q_PERSON {
+        fallback_vm = fallback_vm + vm
+        seen.set("usage_15m_q_person", true)
+      }
+    }))
+    let state = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+    let wire = match readops_usage::usage_page_json_str(db, state, root, ask) {
+      Ok(s) => s
+      Err(e) => {
+        db.set_query_observer(None)
+        panic("usage_page_json_str: " + readops_core::read_error_message(e))
+      }
+    }
+    db.set_query_observer(None)
+    debug_assert(!wire.contains("\"owners\":"), "unowned automated session stays unowned: " + wire)
+    debug_assert(home_lookups == 1, "threads WHERE home = ? is queried once per session: " + home_lookups.to_string())
+    for label in ["threads_home", "thread_sessions", "turns", "entries", "usage_15m_first_q", "usage_15m_q_person"] {
+      debug_assert(seen.get(label).unwrap_or(false), "fallback query observed: " + label)
+    }
+    fallback_vm
+  }
+
+  add_history(1, 40)
+  let before = run_usage()
+  debug_assert(before > 0, "fallback queries ran and were traced")
+
+  add_history(41, 400)
+  let after = run_usage()
+  debug_assert(
+    after == before,
+    "fallback vm_steps must stay O(1) bounded: N=40 had " + before.to_string() + ", N=400 had " + after.to_string(),
+  )
+
+  let plan_checks : Array[(String, String, Array[base_codec::Json])] = [
+    ("threads_home", UOB_SQL_THREADS_HOME, [base_codec::json_str("cron")]),
+    ("thread_sessions", UOB_SQL_THREAD_SESSIONS, [base_codec::json_str("cron")]),
+    ("turns", UOB_SQL_TURNS, [base_codec::json_str("cron")]),
+    ("entries", UOB_SQL_ENTRIES, [base_codec::json_int(1)]),
+    ("usage_15m_first_q", UOB_SQL_USAGE15M_FIRST_Q, [base_codec::json_str("cron")]),
+    ("usage_15m_q_person", UOB_SQL_USAGE15M_Q_PERSON, [base_codec::json_str("cron"), base_codec::json_str(""), base_codec::json_int(1)]),
+  ]
+  for pair in plan_checks {
+    let (label, sql, params) = pair
+    let detail = d2_eqp_text(db, sql, params)
+    debug_assert(detail.length() > 0, "observed query plan for " + label)
+    debug_assert(!uob_eqp_has_scan_word(detail), label + " must not full-scan: " + detail)
+    debug_assert(!detail.contains("TEMP B-TREE"), label + " must not sort in temp B-tree: " + detail)
+  }
+
+  db.close()
+  host_native::release_shell()
+  lrm_rm_dir(root)
+}

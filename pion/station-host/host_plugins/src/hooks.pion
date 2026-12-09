@@ -1,0 +1,317 @@
+// The workspace's plugins' event hooks on this station (`contributes.hooks`, `OP_HOOK_EVENT`): what the station's own
+// writes became (a turn started or ended, a chat's state, a job ended, a card answered), handed to every plugin whose
+// effective manifest names the event, off the sessions actor.
+//
+// The writer (the sessions actor) only puts an event in the `HookQueue`, in memory: nothing read, nothing waited on.
+// The queue keeps one event a subject and event (the newest: a burst of one chat's ends is one hook), at most
+// `HOOK_QUEUE_MOST` waiting, and at most `HOOK_BURST_MOST` of one subject a `HOOK_BURST_MS` window, so a hook whose
+// request starts a turn that ends in an event again is bounded; what does not fit is dropped and counted, never
+// waited for. Once the queue is closed (the station stopping) whatever waits is dropped. Two threads take events, so
+// no order across events is kept: a plugin orders them by `atMs`.
+//
+// Each event is dispatched (`PluginTools::hook`) from one reckoning, as a tool is called: the registry read and its
+// head checked once, each plugin naming the event judged usable and its module read and checked (`load_entry`), and
+// run in an instance of its own as a tool's call runs (`Run`, class `Hook`), within one whole-dispatch deadline (set
+// before the registry is read; past it no further module is read or started) and the station's stop. A hook is given no secret: no session stands behind an event, so no lease one could be read
+// under. What it came to goes through the `SyncBox` as a call's does (three traps within a minute quarantine the
+// plugin, its tools and hooks alike); whatever it came to, the write it followed stands.
+//
+// What a plugin is told is the least that names what happened: the event, the workspace, the chat's key, the turn's
+// id, status and declared state, the job's id, state and exit code, the card's thread, number and chosen option, and
+// when. Never a message, an error's detail (it may hold a model's words) or the chat's title, but for a plugin granted
+// `workspaceRead: chats.meta`, which is told the title.
+
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+
+pub let HOOK_QUEUE_MOST : Int = 64
+pub let HOOK_THREADS : Int = 2
+pub let HOOK_BURST_MOST : Int = 30
+pub let HOOK_BURST_MS : Int64 = 60000L
+let HOOK_BURST_SUBJECTS : Int = 1024
+
+/// One event as the writer saw it; fields an event has no part in stay "" (or 0, None).
+pub struct HookEvent {
+  pub event : String
+  // (the chat's key; "" where the writer did not know it, found off the actor from the turn or the card)
+  pub session : String
+  pub turn : String
+  pub status : String
+  pub declared : String
+  // (`chat.state_changed`: all_done, need_human, waiting, stopped or failed)
+  pub state : String
+  pub job : String
+  pub job_state : String
+  pub exit_code : Option[Int64]
+  pub card_thread : Int64
+  pub card_n : Int64
+  pub option : String
+  pub at_ms : Int64
+  // (the station's home workspace as the writer knew it, for a chat of no workspace of its own: an event is never
+  // given to another workspace's plugins for the home having changed since)
+  pub home : String
+}
+
+pub fn hook_event(event : String, at_ms : Int64) -> HookEvent {
+  HookEvent::{ event, session: "", turn: "", status: "", declared: "", state: "", job: "", job_state: "", exit_code: None, card_thread: 0L, card_n: 0L, option: "", at_ms, home: "" }
+}
+
+/// The chat's state a turn's end leaves it in: what it declared, else how it ended (none for a turn that completed
+/// declaring nothing: a nudge follows it).
+pub fn chat_state(status : String, declared : String) -> Option[String] {
+  if declared == "all_done" || declared == "final" {
+    Some("all_done")
+  } else if declared == "need_human" || declared == "block" || declared == "need_help" || declared == "need_decision" {
+    Some("need_human")
+  } else if declared == "waiting" {
+    Some("waiting")
+  } else if status == "aborted" {
+    Some("stopped")
+  } else if status == "failed" {
+    Some("failed")
+  } else {
+    None
+  }
+}
+
+/// What an event is of: its job (two jobs of one chat are two subjects), else its chat, its turn or its card.
+pub fn HookEvent::subject(self : HookEvent) -> String {
+  if self.job != "" {
+    "j:" + self.job
+  } else if self.session != "" {
+    "s:" + self.session
+  } else if self.turn != "" {
+    "t:" + self.turn
+  } else {
+    "c:" + self.card_thread.to_string() + ":" + self.card_n.to_string()
+  }
+}
+
+fn HookEvent::key(self : HookEvent) -> String {
+  self.subject() + "\n" + self.event
+}
+
+fn text_or_null(s : String) -> proto::Json {
+  if s == "" {
+    proto::Json::Null
+  } else {
+    proto::js(s)
+  }
+}
+
+/// What a plugin is told of `e` in workspace `ws` (`title` only for one granted `chats.meta`).
+pub fn HookEvent::payload(self : HookEvent, ws : String, title : Option[String]) -> proto::Json {
+  let chat : Array[(String, proto::Json)] = [("key", text_or_null(self.session))]
+  match title {
+    Some(t) => chat.push(("title", proto::js(t)))
+    None => ()
+  }
+  if self.state != "" {
+    chat.push(("state", proto::js(self.state)))
+  }
+  let fs : Array[(String, proto::Json)] = [("event", proto::js(self.event)), ("workspace", proto::js(ws)), ("chat", proto::obj(chat))]
+  if self.turn != "" {
+    fs.push(("turn", proto::obj([("id", proto::js(self.turn)), ("status", text_or_null(self.status)), ("declared", text_or_null(self.declared))])))
+  }
+  if self.job != "" {
+    let code = match self.exit_code {
+      Some(c) => proto::ji(c)
+      None => proto::Json::Null
+    }
+    fs.push(("job", proto::obj([("id", proto::js(self.job)), ("state", text_or_null(self.job_state)), ("exitCode", code)])))
+  }
+  if self.card_thread != 0L {
+    fs.push(("card", proto::obj([("thread", proto::ji(self.card_thread)), ("n", proto::ji(self.card_n)), ("option", proto::js(self.option))])))
+  }
+  fs.push(("atMs", proto::ji(self.at_ms)))
+  proto::obj(fs)
+}
+
+/// What became of an event put in the queue: waiting under its key (to be handed to a pool), folded into the one
+/// already waiting, or dropped (the queue full or closed, the subject over its burst).
+pub enum Queued {
+  Fresh(String)
+  Merged
+  Dropped
+  Limited
+}
+
+struct HookWaiting {
+  events : Map[String, HookEvent]
+  // (each subject's window: when it began, how many were let through in it)
+  bursts : Map[String, (Int64, Int)]
+  mut closed : Bool
+}
+
+/// The events waiting for the hooks' pool, in memory alone.
+pub struct HookQueue {
+  state : Mutex[HookWaiting]
+  pub dropped : AtomicInt
+  pub merged : AtomicInt
+  pub limited : AtomicInt
+}
+
+pub fn HookQueue::new() -> HookQueue {
+  HookQueue::{ state: Mutex::new(HookWaiting::{ events: Map::new(), bursts: Map::new(), closed: false }), dropped: AtomicInt::new(0), merged: AtomicInt::new(0), limited: AtomicInt::new(0) }
+}
+
+/// Puts `e` in the queue at `now_ms` (the writer's clock); never waits.
+pub fn HookQueue::put(self : HookQueue, e : HookEvent, now_ms : Int64) -> Queued {
+  let st = self.state.lock()
+  let key = e.key()
+  let out = if st.closed {
+    Queued::Dropped
+  } else if st.events.contains(key) {
+    st.events.set(key, e)
+    Queued::Merged
+  } else {
+    let subject = e.subject()
+    let (began, n) = match st.bursts.get(subject) {
+      Some((b, n)) if now_ms - b < HOOK_BURST_MS && now_ms >= b => (b, n)
+      _ => (now_ms, 0)
+    }
+    if !st.bursts.contains(subject) && st.bursts.keys().length() >= HOOK_BURST_SUBJECTS {
+      for k in st.bursts.keys() {
+        match st.bursts.get(k) {
+          Some((b, _)) if now_ms - b >= HOOK_BURST_MS || now_ms < b => {
+            let _ = st.bursts.remove(k)
+          }
+          _ => ()
+        }
+      }
+    }
+    if n >= HOOK_BURST_MOST {
+      Queued::Limited
+    } else if st.events.keys().length() >= HOOK_QUEUE_MOST || (!st.bursts.contains(subject) && st.bursts.keys().length() >= HOOK_BURST_SUBJECTS) {
+      Queued::Dropped
+    } else {
+      st.bursts.set(subject, (began, n + 1))
+      st.events.set(key, e)
+      Queued::Fresh(key)
+    }
+  }
+  self.state.unlock()
+  match out {
+    Queued::Merged => {
+      let _ = self.merged.fetch_add(1)
+    }
+    Queued::Dropped => {
+      let _ = self.dropped.fetch_add(1)
+    }
+    Queued::Limited => {
+      let _ = self.limited.fetch_add(1)
+    }
+    Queued::Fresh(_) => ()
+  }
+  out
+}
+
+/// The event waiting under `key`, taken out (None: the queue was closed since).
+pub fn HookQueue::take(self : HookQueue, key : String) -> Option[HookEvent] {
+  let st = self.state.lock()
+  let e = st.events.get(key)
+  let _ = st.events.remove(key)
+  self.state.unlock()
+  e
+}
+
+/// Drops the event waiting under `key` (its pool refused it).
+pub fn HookQueue::forget(self : HookQueue, key : String) -> Unit {
+  if self.take(key) is Some(_) {
+    let _ = self.dropped.fetch_add(1)
+  }
+}
+
+/// How many events wait.
+pub fn HookQueue::waiting(self : HookQueue) -> Int {
+  let st = self.state.lock()
+  let n = st.events.keys().length()
+  self.state.unlock()
+  n
+}
+
+/// Closes the queue: what waits is dropped, and what is put after.
+pub fn HookQueue::close(self : HookQueue) -> Unit {
+  let st = self.state.lock()
+  st.closed = true
+  let n = st.events.keys().length()
+  st.events.clear()
+  self.state.unlock()
+  let _ = self.dropped.fetch_add(n)
+}
+
+/// A hook's secret, refused whatever is asked: no session's lease stands behind an event.
+pub fn no_secret(_plugin : String, _key : String, _host : String) -> Result[Secret, proto::PolicyError] {
+  Err(proto::policy_err("secret_forbidden", "a hook is given no secret"))
+}
+
+/// What one plugin's hook came to: `done`, `error <code>`, `trap <why>` or `not run <why>`.
+pub struct HookRan {
+  pub id : String
+  pub outcome : String
+}
+
+/// Event `e` of workspace `ws` handed to each plugin naming it, from one reckoning; `title` is asked at most once,
+/// only for a plugin granted `chats.meta`.
+pub fn PluginTools::hook(self : PluginTools, ws : String, policy : reg::SafeModePolicy, e : HookEvent, title : () -> Option[String], env : CallEnv) -> Array[HookRan] {
+  let out : Array[HookRan] = []
+  if !proto::HOOK_EVENTS.contains(e.event) {
+    return out
+  }
+  let deadline = (env.clock)() + CALL_DEADLINE_MS
+  let rk = match reckon(self.data, ws, policy, tally=Some(self.tally)) {
+    Ok(rk) => rk
+    Err(_) => return out
+  }
+  let mut told : Option[Option[String]] = None
+  for entry in rk.registry.entries {
+    let m = match effective_of(entry) {
+      Some(m) => m
+      None => continue
+    }
+    if !m.contributes.hook_events.contains(e.event) || rk.usable(entry.id) is Err(_) {
+      continue
+    }
+    if host_runtime::cancelled(env.stop) || (env.clock)() >= deadline {
+      break
+    }
+    let api = api_refusal(m, "hooks")
+    if api != "" {
+      out.push(HookRan::{ id: entry.id, outcome: "not run " + api })
+      continue
+    }
+    let wasm = match load_entry(self.data, rk, entry.id) {
+      Ok((_, b)) => b
+      Err(why) => {
+        out.push(HookRan::{ id: entry.id, outcome: "not run " + why })
+        continue
+      }
+    }
+    let t = if m.capabilities.workspace_read.contains("chats.meta") {
+      match told {
+        Some(t) => t
+        None => {
+          let t = title()
+          told = Some(t)
+          t
+        }
+      }
+    } else {
+      None
+    }
+    if (env.clock)() >= deadline {
+      break
+    }
+    let run = Run::{ tools: self, ws, id: entry.id, m, cls: proto::OpClass::Hook, op: proto::OP_HOOK_EVENT, env: CallEnv::{ ..env, secret: no_secret }, given: [], deadline, signalled: 0, fx: None }
+    let ran = self.kept(ws, entry.id, entry.wasm_sha256, run.go(wasm, proto::obj([("event", proto::js(e.event)), ("body", e.payload(ws, t))])))
+    let outcome = match ran {
+      Ran::Trapped(why) => "trap " + why
+      Ran::Answered(proto::InvokeResult::Done(_)) => "done"
+      Ran::Answered(proto::InvokeResult::Err(code, _)) => "error " + code
+      Ran::Answered(proto::InvokeResult::Pending(_, _)) => "error pending"
+    }
+    out.push(HookRan::{ id: entry.id, outcome })
+  }
+  out
+}

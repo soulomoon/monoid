@@ -1,0 +1,103 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "host_vault"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn vcw_new_box() -> host_runtime::Mailbox[Request] {
+  let r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  match r {
+    Ok(b) => b
+    Err(e) => panic("mailbox: " + e)
+  }
+}
+
+test "vault_cards reask_in retries under busy lock and cancels without touching host_shim::wait" {
+  let path = "pion-vcw-" + host_shim::wall_ms().to_string() + "-" + clock_monotonic_us().to_string() + ".db"
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("create: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(station_store::install_card_post_index(db).is_ok(), "install_card_post_index")
+  let holder = match sql_db::Db::attach(path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("attach holder: " + e.message)
+  }
+  let now_sec = (host_shim::wall_ms() / 1000L).to_string()
+  debug_assert(db.exec(
+    "CREATE TABLE IF NOT EXISTS vault_requests(ws TEXT,id TEXT,session TEXT,status TEXT,body TEXT,thread INTEGER,card_ts TEXT,PRIMARY KEY(ws,id));" +
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s','local','s','claude','p','room','tok-s',1,1,'ws1');" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','reask1',1),(2,'chat','CHAT','reask2',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','local',1),(2,'s','local',1);" +
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,1,'message','1.1','agent','s','approve secret','{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}',1),(2,1,'message','1.1','agent','s','approve secret 2','{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}',1);" +
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','2.1','person','p','later',2),(2,2,'message','2.1','person','p','later',2);" +
+    "INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('ws1','req-busy','s','pending','{\"at\":" + now_sec + "}',1,'1.1');" +
+    "INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('ws1','req-cancel','s','pending','{\"at\":" + now_sec + "}',2,'1.1');",
+  ).is_ok(), "setup vault_cards_wait db")
+  debug_assert(db.exec("PRAGMA busy_timeout=0").is_ok(), "zero busy_timeout so retry loop executes")
+
+  let caller = host_vault::Caller::{ token: "tok-s", workspace: "ws1" }
+
+  // 1. Trigger a real SQLITE_BUSY on attempt 1 so reask_in sleeps via its private Channel::recv_timeout
+  //    (never host_shim::wait), then release the lock on attempt 2 and verify commit + Told.
+  let box_ok = vcw_new_box()
+  let mut attempts = 0
+  let res_ok = reask_in(
+    db,
+    caller,
+    "ws1",
+    "req-busy",
+    box_ok,
+    before_tx_hook=Some(fn() -> Unit {
+      attempts += 1
+      if attempts == 1 {
+        debug_assert(holder.exec("BEGIN IMMEDIATE").is_ok(), "holder acquires write lock")
+      } else if attempts == 2 {
+        debug_assert(holder.exec("COMMIT").is_ok(), "holder releases write lock")
+      }
+    }),
+  )
+  debug_assert(attempts >= 2, "reask_in retried through private channel sleep")
+  debug_assert(res_ok is Ok(_), "reask_in succeeds after transient SQLITE_BUSY")
+  match box_ok.receive() {
+    Some(Request::Told("thread", _, _, _)) => ()
+    _ => panic("expected Request::Told after busy retry")
+  }
+  box_ok.stop()
+
+  // 2. Trigger SQLITE_BUSY on attempt 1 and cancel CancelToken on attempt 2;
+  //    reask_in must return Err("cancelled") with 0 Told events.
+  let box_c = vcw_new_box()
+  let tok = host_runtime::CancelToken::new()
+  let mut attempts2 = 0
+  let res_c = reask_in(
+    db,
+    caller,
+    "ws1",
+    "req-cancel",
+    box_c,
+    cancel=Some(tok),
+    before_tx_hook=Some(fn() -> Unit {
+      attempts2 += 1
+      if attempts2 == 1 {
+        debug_assert(holder.exec("BEGIN IMMEDIATE").is_ok(), "holder acquires second lock")
+      } else if attempts2 == 2 {
+        host_runtime::cancel(tok)
+      }
+    }),
+  )
+  let _ = holder.exec("ROLLBACK")
+  debug_assert(attempts2 >= 2, "reask_in entered retry before cancel")
+  debug_assert(res_c is Err("cancelled"), "reask_in cancels cleanly during busy retry")
+  debug_assert(box_c.receive() is None, "cancelled reask_in emits 0 Told events")
+  box_c.stop()
+
+  holder.close()
+  db.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+}

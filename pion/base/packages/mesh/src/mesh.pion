@@ -16,6 +16,17 @@ let dead_pings : Int = 3
 pub let probe_ms : Int = 5000
 pub let race_grace_ms : Int = 1000
 pub let retire_ms : Int = 10000
+pub let backup_keep_alive_ms : Int = 5000
+pub let backup_idle_ms : Int = 15000
+
+pub struct BackupTiming {
+  pub keep_alive_ms : Int
+  pub idle_ms : Int
+}
+
+pub fn BackupTiming::default() -> BackupTiming {
+  BackupTiming::{ keep_alive_ms: backup_keep_alive_ms, idle_ms: backup_idle_ms }
+}
 
 pub struct Store {
   pub get_k : (String, (effect::Exit[Option[Bytes]]) -> Unit) -> Unit
@@ -60,15 +71,24 @@ pub struct Options {
   // pinned ones: `relay_token.pion` `relay_token_for`); "": those carry none
   pub relay_hand_on : String
   // program-owned admission to further transports on the same endpoint (`mesh.ts` `MeshEnv.prepare` / `linked`):
-  // `prepare(address, endpoint, k)` before a dial, the scope it is dialled in (`meshScope`) or none; `linked(address,
+  // `prepare(address, endpoint, trace, k)` before a dial, the scope it is dialled in (`meshScope`) or none; `linked(address,
   // link, endpoint, answer, k)` once a link on the main endpoint is admitted, run until it ends, is let go of or retired
-  pub prepare : Option[(String, base_codec::Json, (effect::Exit[Option[String]]) -> Unit) -> Unit]
+  pub prepare : Option[(String, base_codec::Json, Option[PrepareTrace], (effect::Exit[Option[String]]) -> Unit) -> Unit]
   pub linked : Option[(String, Link, base_codec::Json, base_codec::Json, (effect::Exit[Unit]) -> Unit) -> Unit]
   // relay paths kept open per settled station on the main endpoint, and per settled idle one (`idle` true of every
   // open link of it), where the shell has relay controls (`mesh.ts` `hotRelays`, `idleHotRelays`; <= 0: none)
   pub hot_relays : Int
   pub idle_hot_relays : Int
   pub idle : Option[(String) -> Bool]
+  // how long an idle on-demand place keeps its link in the foreground and the background (`lease.pion`)
+  pub idle_fg_ms : Int
+  pub idle_bg_ms : Int
+  // slower keep-alive and idle timeout on `Backup` paths while an `Available` path is open (`mesh.ts` `backupTiming`)
+  pub backup_timing : Option[BackupTiming]
+  // whether lookup also queries the Mainline DHT (None: true; re-read on `relook`: `mesh.ts` `MeshEnv.dht`)
+  pub dht : Option[() -> Bool]
+  // DSCP mark (1..63) or None to clear on platforms that support socket DSCP; outer None omits the field (`MeshEnv.dscp`)
+  pub dscp : Option[() -> Option[Int]]
 }
 
 pub fn Options::new(
@@ -78,11 +98,16 @@ pub fn Options::new(
   says : Array[(String, base_codec::Json)] = [],
   refusal : Option[(base_codec::Json, String) -> Option[effect::EffectError]] = None,
   relay_hand_on : String = "",
-  prepare : Option[(String, base_codec::Json, (effect::Exit[Option[String]]) -> Unit) -> Unit] = None,
+  prepare : Option[(String, base_codec::Json, Option[PrepareTrace], (effect::Exit[Option[String]]) -> Unit) -> Unit] = None,
   linked : Option[(String, Link, base_codec::Json, base_codec::Json, (effect::Exit[Unit]) -> Unit) -> Unit] = None,
   hot_relays : Int = 0,
   idle_hot_relays : Int = 0,
   idle : Option[(String) -> Bool] = None,
+  idle_fg_ms : Int = on_demand_idle_fg_ms,
+  idle_bg_ms : Int = on_demand_idle_bg_ms,
+  backup_timing : Option[BackupTiming] = Some(BackupTiming::default()),
+  dht : Option[() -> Bool] = None,
+  dscp : Option[() -> Option[Int]] = None,
 ) -> Options {
   Options::{
     alpn: alpn,
@@ -96,6 +121,28 @@ pub fn Options::new(
     hot_relays: hot_relays,
     idle_hot_relays: idle_hot_relays,
     idle: idle,
+    idle_fg_ms: idle_fg_ms,
+    idle_bg_ms: idle_bg_ms,
+    backup_timing: backup_timing,
+    dht: dht,
+    dscp: dscp,
+  }
+}
+
+fn options_dht(options : Options) -> Bool {
+  match options.dht {
+    Some(f) => f()
+    None => true
+  }
+}
+
+fn options_dscp(options : Options) -> DscpSetting {
+  match options.dscp {
+    Some(f) => match f() {
+      Some(v) => DscpSetting::Value(v)
+      None => DscpSetting::Clear
+    }
+    None => DscpSetting::Unchanged
   }
 }
 
@@ -137,6 +184,7 @@ struct Opening {
   mut dials : Int
   mut failure : Option[effect::EffectError]
   mut span : Option[Span]
+  mut round : Option[DialRound]
 }
 
 fn Opening::new(
@@ -156,6 +204,7 @@ fn Opening::new(
     dials: 0,
     failure: None,
     span: None,
+    round: None,
   }
 }
 
@@ -175,6 +224,7 @@ pub struct Mesh {
   mut relays_ver : Int
   mut entries : Array[RelayEntry]
   mut entries_ver : Int
+  mut look_ver : Int
   binding : Binding
   mut retuned : Bool
   tuning : effect::Semaphore
@@ -208,6 +258,7 @@ pub struct Mesh {
   // the relays of each fence a station was dialled in (`fence`), by the fence
   fences : Map[String, Array[String]]
   mut dialing : Int
+  way_dials : Map[String, Map[Int, effect::Fiber[Unit]]]
   mut retiring : Array[Link]
   mut dialling_main : Int
   pinned_prefix : Bytes
@@ -236,6 +287,11 @@ pub struct Mesh {
   linked_ended : Map[Int, effect::Deferred[Unit]]
   // hot relays (`hot.pion`)
   hot : Hot
+  // on-demand places, their holds and idle timers (`lease.pion`), and whether the program is in the background
+  leases : Map[String, Lease]
+  mut background : Bool
+  // Shared by the links. Empty it during close to break the reference cycle.
+  owner : Array[Option[Mesh]]
 }
 
 pub fn Mesh::make_k(
@@ -328,7 +384,7 @@ pub fn Mesh::make_k(
               None => WallClock::of(sh.rt)
             }
             let bound_token = relay_token_now(kept_token, kept_expires, (now_clk.now_ms)())
-            bind_k(sh, relays, options.relay_only, binding, entries, secret, fn(bex : effect::Exit[base_codec::Json]) -> Unit {
+            bind_k(sh, relays, options.relay_only, binding, entries, secret, dht=options_dht(options), dscp=options_dscp(options), backup_timing=options.backup_timing, fn(bex : effect::Exit[base_codec::Json]) -> Unit {
               match bex {
                 effect::Exit::Interrupted => k(effect::Exit::Interrupted)
                 effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
@@ -352,77 +408,80 @@ pub fn Mesh::make_k(
                     Some(c) => c
                     None => WallClock::of(sh.rt)
                   }
-                  k(
-                    effect::Exit::Succeeded(
-                      Mesh::{
-                        sh: sh,
-                        options: options,
-                        endpoint: endpoint,
-                        id: id,
-                        secret: secret,
-                        relays: relays,
-                        relays_ver: 0,
-                        entries: entries,
-                        entries_ver: 0,
-                        binding: binding,
-                        retuned: false,
-                        tuning: effect::Semaphore::new(1),
-                        taking: effect::Semaphore::new(1),
-                        coming: None,
-                        incomings: [],
-                        outgoings: [],
-                        stuck: false,
-                        rebound_at: None,
-                        rebinding: false,
-                        held: [],
-                        fibers: sh.rt.new_scope(),
-                        links: Map::new(),
-                        live: [],
-                        change: effect::Deferred::new(),
-                        racing: Map::new(),
-                        health: Map::new(),
-                        window: HealthWindow::new(sh.rt.now()),
-                        health_waits: [],
-                        store: store,
-                        addresses: addresses,
-                        said: said_map,
-                        keeping: effect::Semaphore::new(1),
-                        known: [],
-                        unanswered_at: Map::new(),
-                        ways_of: Map::new(),
-                        dead_relays: Map::new(),
-                        relay_timeouts: Map::new(),
-                        network_generation: 0,
-                        pinned: Map::new(),
-                        fences: Map::new(),
-                        dialing: 0,
-                        retiring: [],
-                        dialling_main: 0,
-                        pinned_prefix: pp,
-                        clock: clk,
-                        speeds: speeds_map,
-                        speeds_key: speeds_key_v,
-                        came_by: Map::new(),
-                        days: days_map,
-                        days_key: days_key_v,
-                        days_changed: false,
-                        tallying: false,
-                        trace: trace,
-                        recorder: recorder,
-                        speed_said: Map::new(),
-                        dials_n: 0,
-                        dht_kept: false,
-                        dht_at: 0.to_int64(),
-                        rebound_for: Map::new(),
-                        woke: Woke::new(),
-                        closed: false,
-                        relay_token: kept_token,
-                        relay_token_expires: kept_expires,
-                        linked_ended: Map::new(),
-                        hot: Hot::new(),
-                      },
-                    ),
-                  )
+                  let made = Mesh::{
+                    sh: sh,
+                    options: options,
+                    endpoint: endpoint,
+                    id: id,
+                    secret: secret,
+                    relays: relays,
+                    relays_ver: 0,
+                    entries: entries,
+                    entries_ver: 0,
+                    look_ver: 0,
+                    binding: binding,
+                    retuned: false,
+                    tuning: effect::Semaphore::new(1),
+                    taking: effect::Semaphore::new(1),
+                    coming: None,
+                    incomings: [],
+                    outgoings: [],
+                    stuck: false,
+                    rebound_at: None,
+                    rebinding: false,
+                    held: [],
+                    fibers: sh.rt.new_scope(),
+                    links: Map::new(),
+                    live: [],
+                    change: effect::Deferred::new(),
+                    racing: Map::new(),
+                    health: Map::new(),
+                    window: HealthWindow::new(sh.rt.now()),
+                    health_waits: [],
+                    store: store,
+                    addresses: addresses,
+                    said: said_map,
+                    keeping: effect::Semaphore::new(1),
+                    known: [],
+                    unanswered_at: Map::new(),
+                    ways_of: Map::new(),
+                    dead_relays: Map::new(),
+                    relay_timeouts: Map::new(),
+                    network_generation: 0,
+                    pinned: Map::new(),
+                    fences: Map::new(),
+                    dialing: 0,
+                    way_dials: Map::new(),
+                    retiring: [],
+                    dialling_main: 0,
+                    pinned_prefix: pp,
+                    clock: clk,
+                    speeds: speeds_map,
+                    speeds_key: speeds_key_v,
+                    came_by: Map::new(),
+                    days: days_map,
+                    days_key: days_key_v,
+                    days_changed: false,
+                    tallying: false,
+                    trace: trace,
+                    recorder: recorder,
+                    speed_said: Map::new(),
+                    dials_n: 0,
+                    dht_kept: false,
+                    dht_at: 0.to_int64(),
+                    rebound_for: Map::new(),
+                    woke: Woke::new(),
+                    closed: false,
+                    relay_token: kept_token,
+                    relay_token_expires: kept_expires,
+                    linked_ended: Map::new(),
+                    hot: Hot::new(),
+                    leases: Map::new(),
+                    background: false,
+                    owner: [None],
+                  }
+                  made.owner[0] = Some(made)
+                  k(effect::Exit::Succeeded(made))
                 }
               }
             }, relay_token=bound_token)
@@ -491,7 +550,29 @@ pub fn Mesh::link_k(
   theirs : Option[Array[String]] = None,
   off : Option[Array[String]] = None,
   asker : String = "",
-  traceparent : String = "",
+  traceparent : () -> Option[String] = fn() -> Option[String] { None },
+  said : Array[(String, String)] = [],
+) -> Unit {
+  // (held while it is dialled or joined, as `mesh.ts` `link` holds it `connect`: its idle limit counts from the link
+  // handed over, never from before it was lost, and a link lost meanwhile is dialled again for the one asking)
+  let given = self.lease_take(Place::{ link_scope: link_scope, peer: peer })
+  self.link_held_k(peer, credentials, fn(ex : effect::Exit[Link]) -> Unit {
+    given()
+    k(ex)
+  }, link_scope=link_scope, theirs=theirs, off=off, asker=asker, traceparent=traceparent, said=said)
+}
+
+fn Mesh::link_held_k(
+  self : Mesh,
+  peer : String,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  k : (effect::Exit[Link]) -> Unit,
+  link_scope : String = "",
+  theirs : Option[Array[String]] = None,
+  off : Option[Array[String]] = None,
+  asker : String = "",
+  traceparent : () -> Option[String] = fn() -> Option[String] { None },
+  said : Array[(String, String)] = [],
 ) -> Unit {
   let place = Place::{ link_scope: link_scope, peer: peer }
   if theirs.is_some() || off.is_some() {
@@ -517,7 +598,7 @@ pub fn Mesh::link_k(
               if !unanswered || self.sh.rt.now() - asked >= connect_timeout_ms.to_int64() {
                 k(effect::Exit::Failed(e))
               } else {
-                self.link_k(peer, credentials, k, link_scope=link_scope, asker=asker, traceparent=traceparent)
+                self.link_held_k(peer, credentials, k, link_scope=link_scope, asker=asker, traceparent=traceparent, said=said)
               }
             }
           }
@@ -530,27 +611,30 @@ pub fn Mesh::link_k(
           return
         }
         fresh = link.refused.is_some() && !link.control.named
-        if !fresh {
-          let live = self.live_ways(place)
-          let up : Array[Way] = []
-          for i in 0..<live.length() {
-            if live[i].link.uid != link.uid && live[i].link.missed == 0 {
-              up.push(live[i])
-            }
-          }
-          match self.best_way(place, self.takeable(place, up)) {
-            Some(w) => {
-              self.promote(place, w, "lost")
-              k(effect::Exit::Succeeded(w.link))
-              return
-            }
-            None => ()
-          }
-        }
       }
       Some(Opened::Failed(e, _)) => fresh = code_of(e) == "credential_refused"
     }
     None => ()
+  }
+  // Gone or failed, with another way still open and answering: requests go on that one at once (`mesh.ts` `#link`),
+  // whichever way the link it had was lost; dialled anew, a way of a kind open already is not dialled again
+  // (`dial_at`), so it would be passed over for as long as it stays open.
+  if !fresh && self.links.contains(place.map_key()) {
+    let live = self.live_ways(place)
+    let up : Array[Way] = []
+    for i in 0..<live.length() {
+      if live[i].link.missed == 0 {
+        up.push(live[i])
+      }
+    }
+    match self.best_way(place, self.takeable(place, up)) {
+      Some(w) => {
+        self.promote(place, w, "lost")
+        k(effect::Exit::Succeeded(w.link))
+        return
+      }
+      None => ()
+    }
   }
   if self.closed {
     k(effect::Exit::Failed(failed("closed")))
@@ -577,12 +661,12 @@ pub fn Mesh::link_k(
         effect::Exit::Interrupted => k(effect::Exit::Interrupted)
         effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
         effect::Exit::Succeeded(_) =>
-        self.link_k(peer, credentials, k, link_scope=link_scope, asker=asker, traceparent=traceparent)
+        self.link_held_k(peer, credentials, k, link_scope=link_scope, asker=asker, traceparent=traceparent, said=said)
       }
     })
     return
   }
-  self.dial(place, credentials, fresh, asker=asker, traceparent=traceparent).done.wait_k(k)
+  self.dial(place, credentials, fresh, asker=asker, traceparent=traceparent, said=said).done.wait_k(k)
 }
 
 fn Mesh::hold_k(self : Mesh, place : Option[Place], k : (effect::Exit[Unit]) -> Unit) -> Unit {
@@ -622,11 +706,13 @@ fn Mesh::dial(
   credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
   fresh : Bool,
   asker : String = "",
-  traceparent : String = "",
+  traceparent : () -> Option[String] = fn() -> Option[String] { None },
+  said : Array[(String, String)] = [],
 ) -> Opening {
   let pk = place.map_key()
   let rebound = self.rebound_for.contains(pk)
   self.rebound_for.remove(pk)
+  self.lease_dialled(place)
   self.end_race(place)
   match self.links.get(pk) {
     Some(op) =>
@@ -637,11 +723,15 @@ fn Mesh::dial(
     None => ()
   }
   let opening = Opening::new(place, credentials, fresh)
-  let parent_tp : Option[String] = if traceparent != "" { Some(traceparent) } else { None }
-  let sp = self.span("mesh.connect", place.peer, parent=parent_tp)
+  opening.round = Some(self.start_dial_round(place))
+  let sp = self.span("mesh.connect", place.peer, parent=traceparent())
   let own = sp.own_fn
   if asker != "" {
     own("asker", SpanValue::Str(asker))
+  }
+  // (what else its asker says of why it is dialled, a fallback's reason: `mesh.ts` `link`'s `said`)
+  for pair in said {
+    own(pair.0, SpanValue::Str(pair.1))
   }
   if rebound {
     own("rebound", SpanValue::Flag(true))
@@ -654,12 +744,9 @@ fn Mesh::dial(
   }
   self.changed()
   opening.dials = 1
-  let tp = match sp.traceparent {
-    Some(s) => s
-    None => ""
-  }
+  let tp = sp.traceparent_at_send
   opening.first = Some(
-    self.fibers.fork_named("mesh open", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.fork_place_dial(place, "mesh open", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
       self.dial_all_k(
         place,
         credentials,
@@ -673,7 +760,7 @@ fn Mesh::dial(
             }
           }
         },
-        traceparent=tp,
+        traceparent=tp, existing_round=opening.round,
       )
     }),
   )
@@ -770,7 +857,7 @@ fn Mesh::dialled(
 fn Mesh::dial_again(self : Mesh, place : Place, opening : Opening) -> Unit {
   opening.dials += 1
   opening.hedge = Some(
-    self.fibers.fork_named("mesh dial again", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.fork_place_dial(place, "mesh dial again", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
       self.dial_all_k(place, opening.credentials, opening.fresh, fn(ex : effect::Exit[Link]) -> Unit {
         match ex {
           effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
@@ -779,7 +866,7 @@ fn Mesh::dial_again(self : Mesh, place : Place, opening : Opening) -> Unit {
             fk(effect::Exit::Succeeded(()))
           }
         }
-      })
+      }, existing_round=opening.round)
     }),
   )
 }
@@ -810,6 +897,11 @@ pub fn Mesh::is_current(self : Mesh, link : Link) -> Bool {
 }
 
 pub fn Mesh::replaced_k(self : Mesh, link : Link, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  // An idle release is permanent for this link, even after the station dials again.
+  if link.released_idle {
+    effect::never_k(k)
+    return
+  }
   if !self.is_current(link) {
     k(effect::Exit::Succeeded(()))
     return
@@ -999,6 +1091,7 @@ fn Mesh::adopt(self : Mesh, place : Place, opening : Opening, link : Link) -> Un
   })
   self.now_on(place, link)
   self.tally_if()
+  self.lease_check(place)
 }
 
 fn Mesh::steer_k(self : Mesh, place : Place, opening : Opening, link : Link, k : (effect::Exit[Unit]) -> Unit) -> Unit {
@@ -1060,10 +1153,15 @@ fn Mesh::steer_k(self : Mesh, place : Place, opening : Opening, link : Link, k :
                   }
                   None => ()
                 }
-                link.close()
                 if link.pin.is_none() && self.main_on(place) {
                   self.ways_at(place).lost_main = true
                 }
+                // (on demand with nothing on it: let go of into standby, dialled again by the next to ask)
+                if self.idle_on_demand(place) && self.release(place.peer, link_scope=place.link_scope) {
+                  k(effect::Exit::Succeeded(()))
+                  return
+                }
+                link.close()
                 let _ = self.dial(place, link.credentials, false, asker="again")
                 k(effect::Exit::Succeeded(()))
                 return
@@ -1214,6 +1312,8 @@ pub fn Mesh::close_k(self : Mesh, k : (effect::Exit[Unit]) -> Unit) -> Unit {
   self.count_open()
   self.keep_days()
   self.closed = true
+  self.way_dials.clear()
+  self.owner[0] = None
   let lks = self.links.keys()
   let openings : Array[Opening] = []
   for i in 0..<lks.length() {

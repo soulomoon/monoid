@@ -1,0 +1,166 @@
+import "base_codec"
+import "form"
+import "station_cloud"
+import "station_rules_bridge"
+
+// What a station tells its members' devices of the locks, on their event streams (`GET /events`),
+// 1:1 with `station/src/mesh/lock-events.ts` (`tellLocks`):
+// - `lock`: the head of a workspace's lock moved (or, where moved, its `force_word` changed):
+//   data `{ workspace, head }`, key `"lock\u{0}" + workspace`, to `{ workspace }`.
+// - `person`: a person's own lock changed (added, extended, or fork-switched):
+//   data `{ genesis, length, head }` (`head` the hash of its last entry), key `"person\u{0}" + genesis`, to `{ subs: [sub] }`.
+
+struct LockEvents {
+  last_locks : Map[String, String]
+  last_persons : Map[String, String]
+}
+
+fn LockEvents::new() -> LockEvents {
+  LockEvents::{ last_locks: Map::new(), last_persons: Map::new() }
+}
+
+fn lock_event_token(
+  store : station_cloud::CloudStore,
+  ws_opt : Option[String],
+  secs : Int64,
+) -> (String, form::Json) {
+  match store.chain(ws=ws_opt) {
+    Some(kl) => match kl.state {
+      Some(s) => {
+        let fw = store.force_word(secs.to_double(), ws=ws_opt)
+        let tok = s.seq.to_int64().to_string() + ":" + s.head + ":" + fw
+        let hj = form::Json::Obj([
+          ("seq", form::Json::Num(s.seq)),
+          ("hash", form::Json::Str(s.head)),
+          ("genesis", form::Json::Str(s.genesis)),
+        ])
+        (tok, hj)
+      }
+      None => ("", form::Json::Null)
+    }
+    None => ("", form::Json::Null)
+  }
+}
+
+fn person_event_head(entries : Array[form::Json]) -> String {
+  if entries.length() == 0 {
+    return ""
+  }
+  station_cloud::hash_of_entry(entries[entries.length() - 1])
+}
+
+fn person_event_token(entries : Array[form::Json]) -> String {
+  if entries.length() == 0 {
+    return ""
+  }
+  entries.length().to_string() + ":" + person_event_head(entries)
+}
+
+/// Records the initial on-disk lock & person-chain baseline without emitting events,
+/// matching `tellLocks` calling `look()` on startup in `station/src/mesh/lock-events.ts`.
+fn LockEvents::seed(self : LockEvents, store : station_cloud::CloudStore, secs : Int64) -> Unit {
+  self.last_locks.clear()
+  self.last_persons.clear()
+  for m in store.full_memberships(secs.to_double()) {
+    let ws_opt : Option[String] = if m.home { None } else { Some(m.workspace) }
+    let (tok, _) = lock_event_token(store, ws_opt, secs)
+    self.last_locks.set(m.workspace, tok)
+  }
+  for kv in store.person_chains {
+    let (genesis, entries) = kv
+    if entries.length() > 0 {
+      self.last_persons.set(genesis, person_event_token(entries))
+    }
+  }
+}
+
+/// Checks every full membership's workspace lock (head + `force_word`) and every kept personal lock,
+/// emitting `lock` and `person` events via `tell(name, data_json, to_json, of_key)`.
+fn LockEvents::look(
+  self : LockEvents,
+  store : station_cloud::CloudStore,
+  secs : Int64,
+  tell : (String, String, String, String) -> Unit,
+) -> Unit {
+  for m in store.full_memberships(secs.to_double()) {
+    let ws_opt : Option[String] = if m.home { None } else { Some(m.workspace) }
+    let (now_tok, head_j) = lock_event_token(store, ws_opt, secs)
+    let was = self.last_locks.get(m.workspace)
+    self.last_locks.set(m.workspace, now_tok)
+    let emit = match was {
+      Some(prev) => prev != now_tok
+      // Intentionally differs from Node: emit when a newly joined/previously left_out workspace first enters with a pin (strictly scoped to `m.workspace`).
+      None => now_tok != ""
+    }
+    if emit {
+      let data_j = base_codec::json_obj([
+        ("workspace", base_codec::json_str(m.workspace)),
+        ("head", station_rules_bridge::form_to_base(head_j)),
+      ])
+      let to_j = base_codec::json_obj([("workspace", base_codec::json_str(m.workspace))])
+      tell("lock", base_codec::json_stringify(data_j), base_codec::json_stringify(to_j), "lock\u{0}" + m.workspace)
+    }
+  }
+  let seen : Map[String, Bool] = Map::new()
+  for kv in store.person_chains {
+    let (genesis, entries) = kv
+    if entries.length() == 0 {
+      continue
+    }
+    seen.set(genesis, true)
+    let now_tok = person_event_token(entries)
+    let was = self.last_persons.get(genesis)
+    self.last_persons.set(genesis, now_tok)
+    let changed = match was {
+      Some(prev) => prev != now_tok
+      None => true
+    }
+    if changed {
+      match person_sub_of(entries) {
+        Some(sub) => {
+          let data_j = base_codec::json_obj([
+            ("genesis", base_codec::json_str(genesis)),
+            ("length", base_codec::json_int(entries.length())),
+            ("head", base_codec::json_str(person_event_head(entries))),
+          ])
+          let to_j = base_codec::json_obj([("subs", base_codec::json_arr([base_codec::json_str(sub)]))])
+          tell("person", base_codec::json_stringify(data_j), base_codec::json_stringify(to_j), "person\u{0}" + genesis)
+        }
+        None => ()
+      }
+    }
+  }
+  let gone : Array[String] = []
+  for g in self.last_persons.keys() {
+    if !seen.contains(g) {
+      gone.push(g)
+    }
+  }
+  for g in gone {
+    let _ = self.last_persons.remove(g)
+  }
+}
+
+fn Plane::tell_lock_event(self : Plane, name : String, data_json : String, to_json : String, key : String) -> Unit {
+  match self.members.sink {
+    Some((queue, wake)) => {
+      let note = MemberNote::ToldTo(name, data_json, to_json, key)
+      if queue.put(note) && wake != 0L {
+        sth_push_sys(wake, ptr_null(), 0L)
+      }
+    }
+    None => ()
+  }
+}
+
+fn Plane::look_lock_events(self : Plane, secs : Int64) -> Unit {
+  self.members.lock_events.look(self.client.store, secs, fn(name, data_json, to_json, key) {
+    self.tell_lock_event(name, data_json, to_json, key)
+  })
+}
+
+fn Plane::lock_reloaded(self : Plane, now : Int64, secs : Int64) -> Unit {
+  self.members_changed(secs)
+  self.mark_lock_sync_dirty()
+  self.hub_on_change(now, secs)
+}

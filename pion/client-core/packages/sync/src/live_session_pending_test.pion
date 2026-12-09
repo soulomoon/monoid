@@ -1,0 +1,355 @@
+// Regression tests for live SSE `event: session` workspace-directory handling, immediate
+// `session-pending` waiting state clearing in `chat`, and Hermes->Pion `pending` table compatibility.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+import "wire"
+
+fn lsp_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("live_session_pending_test failed: " + msg)
+  }
+}
+
+fn lsp_chat_topic(station : String, thread : Int) -> protocol::Topic {
+  protocol::Topic::{
+    name: "chat",
+    params: [
+      ("station", base_codec::json_str(station)),
+      ("thread", base_codec::json_int(thread)),
+    ],
+  }
+}
+
+fn lsp_chats_topic(ws : String) -> protocol::Topic {
+  protocol::Topic::{
+    name: "chats",
+    params: [("scope", base_codec::json_str(ws))],
+  }
+}
+
+fn lsp_eval_value(core : ClientCore, id : Int64, topic : protocol::Topic) -> base_codec::Json {
+  match core.evaluate_view_topic(id, topic) {
+    Some(protocol::CoreEvent::Value(_, v, _)) => v
+    Some(protocol::CoreEvent::Err(_, e)) => panic("topic err: " + e.code + " " + e.message)
+    Some(protocol::CoreEvent::Waiting(_)) => panic("topic waiting")
+    _ => panic("topic returned none")
+  }
+}
+
+test "prepare_sse_chunk preserves live event: session with directory workspace while filtering other-workspace events, and session-pending clears chat waiting immediately" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  let sess_key = "chat:c-alpha"
+  let th = 7
+
+  // Seed initial thread, message, chat row (with stale pending=1 in chat_meta), and stale session summary (idle/block).
+  let seed_evs = [
+    wire::Event::{
+      id: Some("r1.1"),
+      name: "session",
+      data: "{\"key\":\"" + sess_key + "\",\"runtime\":\"agy\",\"model\":\"gemini-4-neon\",\"workspace\":\"/Users/lin/.stillfail/sessions/chat/c-alpha/workspace\",\"process\":\"warm\",\"running\":false,\"pending\":0,\"lastTurn\":{\"id\":\"t-old\",\"startedAt\":1000,\"endedAt\":1500,\"outcome\":\"completed\",\"declared\":\"need_help\"}}",
+    },
+    wire::Event::{
+      id: Some("r1.2"),
+      name: "chat-shared",
+      data: "{\"id\":\"" + sess_key + "\",\"session\":\"" + sess_key + "\",\"thread\":7,\"title\":\"Alpha\",\"lastActiveAt\":2000,\"agents\":[{\"key\":\"" + sess_key + "\",\"runtime\":\"agy\",\"process\":\"warm\",\"pending\":1,\"lastTurn\":{\"id\":\"t-old\",\"startedAt\":1000,\"endedAt\":1500,\"outcome\":\"completed\",\"declared\":\"need_help\"}}]}",
+    },
+    wire::Event::{
+      id: Some("r1.3"),
+      name: "thread",
+      data: "{\"id\":7,\"entries\":[{\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"ping\",\"at\":2000,\"ts\":\"1.1\"}]}",
+    },
+  ]
+  // Put thread summary so project_chat resolves thread members via session table.
+  let _ = core.db.run(
+    sql_thread_upsert(),
+    params=[
+      base_codec::json_str(st),
+      base_codec::json_int(th),
+      base_codec::json_int(1),
+      base_codec::json_int(1),
+      base_codec::json_int(1),
+      base_codec::json_int(0),
+      base_codec::json_int64(2000L),
+      base_codec::json_int64(2000L),
+      base_codec::json_str("chat"),
+      base_codec::json_str(sess_key),
+      base_codec::json_str("{\"id\":7,\"surface\":\"chat\",\"channel\":\"CHAT\",\"threadTs\":\"1.0\",\"sessions\":[{\"session\":\"" + sess_key + "\"}]}"),
+    ],
+  )
+  let prepared_seed = core.events.prepare_sse_chunk(seed_evs)
+  match core.events.apply_sse_batch(prepared_seed, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic("seed batch failed: " + e.to_string())
+    _ => ()
+  }
+  // Verify the initial session summary landed (not dropped by prepare_sse_chunk!).
+  match store::session_summary(core.db, st, sess_key) {
+    Some(s) => lsp_must(j_str(s, "process") == "warm", "initial session summary stored")
+    None => panic("prepare_sse_chunk dropped initial event: session with directory workspace")
+  }
+  let topic = lsp_chat_topic(st, th)
+  let _ = core.handle_request(protocol::CoreRequest::Subscribe(1L, topic, false, None, None, protocol::SubGen::none()))
+  let v0 = lsp_eval_value(core, 1L, topic)
+  let agents0 = match base_codec::json_get(v0, "agents") { Some(base_codec::Json::Arr(xs)) => xs; _ => [] }
+  lsp_must(agents0.length() == 1 && j_str(agents0[0], "status") == "block", "before live turn starts, agent is block: " + base_codec::json_stringify(v0))
+  // Because chat_view reads chat_agents_raw (pending: 0 in session summary), stale chat_meta pending: 1 must NOT hold waiting=true!
+  let msgs0 = match base_codec::json_get(v0, "messages") { Some(base_codec::Json::Arr(xs)) => xs; _ => [] }
+  lsp_must(msgs0.length() == 1 && !j_bool(msgs0[0], "waiting"), "session summary pending=0 overrides stale chat_meta pending=1")
+
+  // Drain prior frame events before testing live turn start.
+  let _ = core.drain_frame()
+  let _ = core.touched_refresh()
+
+  // Live SSE chunk: event: session (workspace is a filesystem path!) + other-workspace event: screens (must be dropped).
+  let seen_mem : Array[(String, base_codec::Json)] = []
+  let orig_mem = core.events.on_memory_event
+  core.events.on_memory_event = fn(name : String, data : base_codec::Json) -> Unit {
+    seen_mem.push((name, data))
+    orig_mem(name, data)
+  }
+  let live_chunk = core.events.prepare_sse_chunk([
+    wire::Event::{
+      id: Some("r1.4"),
+      name: "screens",
+      data: "{\"workspace\":\"ws-other\",\"screens\":[]}",
+    },
+    wire::Event::{
+      id: Some("r1.5"),
+      name: "session",
+      data: "{\"key\":\"" + sess_key + "\",\"runtime\":\"agy\",\"model\":\"gemini-4-neon\",\"workspace\":\"/Users/lin/.stillfail/sessions/chat/c-alpha/workspace\",\"process\":\"running\",\"running\":true,\"pending\":1,\"lastTurn\":{\"id\":\"t-live\",\"startedAt\":3000,\"endedAt\":null}}",
+    },
+  ])
+  match core.events.apply_sse_batch(live_chunk, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic("live batch failed: " + e.to_string())
+    _ => ()
+  }
+  // Other-workspace screens must have been filtered out by the shared validator.
+  for m in seen_mem {
+    lsp_must(m.0 != "screens", "other-workspace screens event must be filtered out")
+  }
+  // Drain frame -> tally SessionChanged -> touched_refresh must include our open chat topic!
+  let evs1 = core.drain_frame()
+  let st1 = StationTally::new()
+  let ct1 = ChatTally::new()
+  for ev in evs1 {
+    let _ = core.tally_chat_event(ct1, ev) || core.tally_station_event(st1, ct1, ev)
+  }
+  let touched1 = core.touched_refresh()
+  let mut chat_refreshed = false
+  for item in touched1 {
+    if item.0 == "chat" && (item.1)(topic) {
+      chat_refreshed = true
+    }
+  }
+  lsp_must(chat_refreshed, "SessionChanged from live event: session must refresh open chat topic")
+  let v1 = lsp_eval_value(core, 1L, topic)
+  let agents1 = match base_codec::json_get(v1, "agents") { Some(base_codec::Json::Arr(xs)) => xs; _ => [] }
+  let msgs1 = match base_codec::json_get(v1, "messages") { Some(base_codec::Json::Arr(xs)) => xs; _ => [] }
+  lsp_must(agents1.length() == 1 && j_str(agents1[0], "status") == "running", "live event: session must flip agent status to running: " + base_codec::json_stringify(v1))
+  lsp_must(msgs1.length() == 1 && j_bool(msgs1[0], "waiting"), "pending=1 on session summary must mark viewer message waiting=true")
+
+  // Now station emits event: session-pending { pending: 0 } WITHOUT any chat-shared!
+  // chat_view must immediately clear waiting=false while keeping status="running".
+  let pending_chunk = core.events.prepare_sse_chunk([
+    wire::Event::{
+      id: Some("r1.6"),
+      name: "session-pending",
+      data: "{\"key\":\"" + sess_key + "\",\"pending\":0}",
+    },
+  ])
+  match core.events.apply_sse_batch(pending_chunk, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic("session-pending batch failed: " + e.to_string())
+    _ => ()
+  }
+  let v2 = lsp_eval_value(core, 1L, topic)
+  let agents2 = match base_codec::json_get(v2, "agents") { Some(base_codec::Json::Arr(xs)) => xs; _ => [] }
+  let msgs2 = match base_codec::json_get(v2, "messages") { Some(base_codec::Json::Arr(xs)) => xs; _ => [] }
+  lsp_must(agents2.length() == 1 && j_str(agents2[0], "status") == "running", "session-pending=0 keeps agent running")
+  lsp_must(msgs2.length() == 1 && !j_bool(msgs2[0], "waiting"), "session-pending=0 clears waiting immediately without waiting for chat-shared")
+  core.stop()
+}
+
+test "Hermes listed:true pending rows preserve listed flag and never resurrect in chats; chat-shared without clientKey reconciles made pending rows" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+
+  // 1. Seed a Hermes-style listed:true pending row whose chat was later archived (absent from chat table).
+  let hermes_json = "{\"station\":\"" + st + "\",\"ask\":{\"runtime\":\"agy\"},\"createdAt\":1700000000000,\"queue\":[],\"failed\":null,\"made\":[\"chat:c-archived-hermes\",21],\"listed\":true,\"making\":false}"
+  let parsed_hermes = match base_codec::json_parse(hermes_json) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => panic("bad json")
+  }
+  let op_roundtrip = pending_op_of_row(st, "new:hermes-21", parsed_hermes)
+  lsp_must(op_roundtrip.listed, "pending_op_of_row preserves listed=true")
+  let re_encoded = match base_codec::json_parse(pending_row_json(op_roundtrip)) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => panic("bad re-encoded json")
+  }
+  lsp_must(j_bool(re_encoded, "listed"), "pending_row_json preserves listed=true instead of hardcoding false")
+
+  let _ = core.db.run(
+    sql_pending_put(),
+    params=[base_codec::json_str("new:hermes-21"), base_codec::json_str(st), base_codec::json_str(hermes_json)],
+  )
+  // 2. Seed an un-listed made pending row from Pion Core (waiting for chat-shared after station restart drops clientKey).
+  let made_json = "{\"station\":\"" + st + "\",\"ask\":{\"runtime\":\"agy\"},\"createdAt\":1700000005000,\"queue\":[],\"failed\":null,\"made\":[\"chat:c-restarted\",42],\"listed\":false,\"making\":false}"
+  let _ = core.db.run(
+    sql_pending_put(),
+    params=[base_codec::json_str("new:restarted-42"), base_codec::json_str(st), base_codec::json_str(made_json)],
+  )
+  // 3. Seed an un-listed made pending row whose chat is already archived in SQLite `chat` (archived = 1, no clientKey).
+  let archived_unlisted_json = "{\"station\":\"" + st + "\",\"ask\":{\"runtime\":\"agy\"},\"createdAt\":1700000002000,\"queue\":[],\"failed\":null,\"made\":[\"chat:c-archived-unlisted\",31],\"listed\":false,\"making\":false}"
+  let _ = core.db.run(
+    sql_pending_put(),
+    params=[base_codec::json_str("new:archived-unlisted-31"), base_codec::json_str(st), base_codec::json_str(archived_unlisted_json)],
+  )
+  let nil = base_codec::json_null()
+  let zero = base_codec::json_int(0)
+  let archived_ins = core.db.run(
+    sql_chat_upsert(),
+    params=[
+      base_codec::json_str(st),
+      base_codec::json_str("chat:c-archived-unlisted"),
+      base_codec::json_int(1),
+      base_codec::json_int(1),
+      base_codec::json_int(31),
+      base_codec::json_str("chat:c-archived-unlisted"),
+      nil,
+      base_codec::json_int64(1700000002000L),
+      zero,
+      base_codec::json_int(1),
+      zero,
+      zero,
+      nil,
+      zero,
+      nil,
+      base_codec::json_str("{\"id\":\"chat:c-archived-unlisted\",\"session\":\"chat:c-archived-unlisted\",\"thread\":31,\"title\":\"Archived Unlisted\",\"archived\":true}"),
+      nil,
+      zero,
+    ],
+  )
+  lsp_must(archived_ins is sql::SqlResult::Ok(_), "seed archived chat row via sql_chat_upsert")
+  core.local_outbox.load_pending_and_changing()
+
+  // Confirm chats view hides both Hermes listed:true ghost row and archived listed:false row,
+  // while showing un-listed made row before chat-shared arrives.
+  let chats_before = lsp_eval_value(core, 2L, lsp_chats_topic(core.workspace))
+  let s_before = base_codec::json_stringify(chats_before)
+  lsp_must(!s_before.contains("new:hermes-21") && !s_before.contains("chat:c-archived-hermes"), "Hermes listed:true archived pending row must never appear in chats: " + s_before)
+  lsp_must(!s_before.contains("new:archived-unlisted-31") && !s_before.contains("chat:c-archived-unlisted"), "un-listed pending row whose chat is archived=1 in chat table must never appear in chats: " + s_before)
+  lsp_must(s_before.contains("chat:c-restarted"), "un-listed made pending row still appears until chat-shared arrives: " + s_before)
+
+  // 4. chat-shared arrives WITHOUT clientKey (e.g. after station restart) -> must mark new:restarted-42 listed:true
+  // (NOT delete it!), so follow-up chat.send on "new:restarted-42" still resolves to thread 42 instead of no_chat!
+  let shared_no_ck = core.events.prepare_sse_chunk([
+    wire::Event::{
+      id: Some("r1.10"),
+      name: "chat-shared",
+      data: "{\"id\":\"chat:c-restarted\",\"session\":\"chat:c-restarted\",\"thread\":42,\"title\":\"Restarted Chat\",\"lastActiveAt\":1700000010000}",
+    },
+  ])
+  match core.events.apply_sse_batch(shared_no_ck, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic("chat-shared without clientKey failed: " + e.to_string())
+    _ => ()
+  }
+  match core.local_outbox.pending_of("new:restarted-42") {
+    Some(op) => lsp_must(op.listed && op.made == Some(("chat:c-restarted", 42)), "chat-shared without clientKey must mark op.listed=true and retain made mapping")
+    None => panic("chat-shared without clientKey must NOT delete pending op (breaks new: key follow-up sends)")
+  }
+  lsp_must(core.local_outbox.pending_of("new:hermes-21").is_some(), "unrelated Hermes listed:true row left intact")
+  lsp_must(!core.local_outbox.has_unreached_for_station(st), "listed pending rows must not count as unreached station backlog")
+  // Follow-up chat.send on the "new:restarted-42" key must route into thread 42 outbox, NEVER returning no_chat!
+  let send_ev = core.handle_request(protocol::CoreRequest::Call(
+    101L,
+    "chat.send",
+    base_codec::json_obj([
+      ("station", base_codec::json_str(st)),
+      ("session", base_codec::json_str("new:restarted-42")),
+      ("text", base_codec::json_str("follow up after restart")),
+    ]),
+    None,
+  ))
+  match send_ev {
+    Some(protocol::CoreEvent::Ok(cid, _, _)) if cid == 101L => ()
+    Some(protocol::CoreEvent::Err(_, e)) => panic("follow-up chat.send on new: key returned err: " + e.code + " " + e.message)
+    _ => panic("follow-up chat.send on new: key returned unexpected event")
+  }
+  lsp_must(core.local_outbox.queued_messages.length() == 1 && core.local_outbox.queued_messages[0].thread == 42, "follow-up chat.send must enqueue on thread 42")
+
+  // 5. Race case: chat-shared WITHOUT clientKey arrives BEFORE POST /sessions answers (pending_answered).
+  // Must mark listed:true (NOT delete) and still allow follow-up chat.send on the "new:" key!
+  match core.local_outbox.ask_new_chat(rt, "new:race-55", base_codec::json_obj([("runtime", base_codec::json_str("agy"))]), 1700000012000L, st) {
+    Ok(_) => ()
+    Err(e) => panic("ask_new_chat failed: " + e)
+  }
+  let early_shared = core.events.prepare_sse_chunk([
+    wire::Event::{
+      id: Some("r1.10b"),
+      name: "chat-shared",
+      data: "{\"id\":\"chat:c-race\",\"session\":\"chat:c-race\",\"thread\":55,\"title\":\"Early Shared\",\"lastActiveAt\":1700000012500}",
+    },
+  ])
+  match core.events.apply_sse_batch(early_shared, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic("early chat-shared failed: " + e.to_string())
+    _ => ()
+  }
+  let race_op = match core.local_outbox.pending_of("new:race-55") {
+    Some(o) => o
+    None => panic("new:race-55 missing before pending_answered")
+  }
+  core.local_outbox.pending_answered(rt, race_op, "{\"key\":\"chat:c-race\",\"thread\":{\"id\":55}}".to_bytes())
+  match core.local_outbox.pending_of("new:race-55") {
+    Some(op) => lsp_must(op.listed && op.made == Some(("chat:c-race", 55)), "pending_answered with pre-existing chat must mark listed=true and keep made")
+    None => panic("pending_answered must NOT delete pending op when chat has no clientKey")
+  }
+  let send_race = core.handle_request(protocol::CoreRequest::Call(
+    102L,
+    "chat.send",
+    base_codec::json_obj([
+      ("station", base_codec::json_str(st)),
+      ("session", base_codec::json_str("new:race-55")),
+      ("text", base_codec::json_str("follow up after early chat-shared")),
+    ]),
+    None,
+  ))
+  match send_race {
+    Some(protocol::CoreEvent::Ok(cid, _, _)) if cid == 102L => ()
+    Some(protocol::CoreEvent::Err(_, e)) => panic("follow-up chat.send on new:race-55 returned err: " + e.code + " " + e.message)
+    _ => panic("follow-up chat.send on new:race-55 returned unexpected event")
+  }
+  lsp_must(core.local_outbox.queued_messages.length() == 2 && core.local_outbox.queued_messages[1].thread == 55, "follow-up chat.send on new:race-55 must enqueue on thread 55")
+
+  // 6. Now archive/remove chat:c-restarted and chat:c-race -> must NEVER resurrect as ghost pending rows!
+  let removed_chunk = core.events.prepare_sse_chunk([
+    wire::Event::{
+      id: Some("r1.11"),
+      name: "chat-shared-removed",
+      data: "{\"id\":\"chat:c-restarted\"}",
+    },
+    wire::Event::{
+      id: Some("r1.12"),
+      name: "chat-shared-removed",
+      data: "{\"id\":\"chat:c-race\"}",
+    },
+  ])
+  match core.events.apply_sse_batch(removed_chunk, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic("chat-shared-removed failed: " + e.to_string())
+    _ => ()
+  }
+  let chats_after = lsp_eval_value(core, 3L, lsp_chats_topic(core.workspace))
+  let s_after = base_codec::json_stringify(chats_after)
+  lsp_must(!s_after.contains("new:restarted-42") && !s_after.contains("chat:c-restarted"), "archived chat must never resurrect as a ghost pending row: " + s_after)
+  lsp_must(!s_after.contains("new:race-55") && !s_after.contains("chat:c-race"), "early-shared archived chat must never resurrect as a ghost pending row: " + s_after)
+  lsp_must(!s_after.contains("new:hermes-21"), "Hermes listed:true row stays hidden: " + s_after)
+  lsp_must(!s_after.contains("new:archived-unlisted-31"), "archived listed:false row stays hidden: " + s_after)
+  core.stop()
+}

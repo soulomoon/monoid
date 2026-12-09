@@ -31,6 +31,8 @@ struct HubMember {
   mut parts : Array[Bytes]
   mut part_at : Int
   mut pending_bytes : Int
+  cancel : host_runtime::CancelToken
+  gone : AtomicInt
 }
 
 struct HubInbound {
@@ -71,12 +73,13 @@ fn Plane::hub_bad_frame(self : Plane, id : Int64, flags : Int) -> Unit {
 
 fn Plane::hub_remove_member(self : Plane, id : Int64) -> Unit {
   let stream = match self.hub.streams.get(id) { Some(st) => st; None => return }
+  host_runtime::cancel(stream.cancel)
   let _ = self.hub.streams.remove(id)
   let _ = self.hub.members.remove(stream.token)
   // The shell still owns an in-flight decoder's wire bytes and output room until its completion.
   let in_flight_wire = match self.hub.unpacking.get(stream.unpack_call) { Some(unpack) => unpack.wire; None => 0 }
   self.members.buffered -= stream.size + stream.inbound_size - in_flight_wire
-  if stream.arrived { self.stream_gone(stream.token) }
+  if stream.arrived { self.emit_ask_gone(stream.token, stream.gone) }
 }
 
 fn Plane::hub_close_members(self : Plane) -> Unit {
@@ -110,6 +113,7 @@ fn Plane::hub_recheck(self : Plane, secs : Int64) -> Unit {
       }
     }
   }
+  if self.hub_sync_carried(secs) { self.rosters_changed() }
 }
 
 fn Plane::hub_member_frame(self : Plane, frame : station_mesh::HubFrame, now : Int64, secs : Int64) -> Unit {
@@ -190,7 +194,7 @@ fn Plane::hub_member_open(self : Plane, id : Int64, flags : Int, ws : String, st
     self.hub_res(id, priority, 426, "application/json", "{\"error\":\"Update the app to connect to this station.\",\"update\":true}".to_bytes(), true, early=true)
     return
   }
-  match self.members.builds.check_floor_and_record(store, viewer, request_head, secs, lock_id=None) {
+  match self.members.builds.check_floor_and_record(store, viewer, request_head, secs, lock_id=None, now_ms=clock_monotonic_us() / 1000L) {
     Some((status, answer)) => { self.hub_res(id, priority, status, "application/json", answer.to_bytes(), true, early=true); return }
     None => ()
   }
@@ -200,6 +204,8 @@ fn Plane::hub_member_open(self : Plane, id : Int64, flags : Int, ws : String, st
     id, token, viewer, expires, issued, sid, priority, meta, credit: station_mesh::HubCredit::new(), chunks: [], size: 0,
     unpack_call: 0L, fin_seen: false, arrived: false, inbound_size: 0, inbound: [],
     res: false, ending: false, sent_fin: false, want: false, parts: [], part_at: 0, pending_bytes: 0,
+    cancel: host_runtime::CancelToken::new(),
+    gone: AtomicInt::new(0),
   }
   self.hub.streams.set(id, stream)
   self.hub.members.set(token, id)
@@ -293,7 +299,7 @@ fn Plane::hub_use_body(self : Plane, stream : HubMember, body : Bytes, fin : Boo
   let ask = MemberAsk::{
     viewer: stream.viewer, method: stream.meta.method, path, body: request, inbox: self.inbox,
     // The sessions actor registers both transports in its OnceBook after checking the viewer and target.
-    token: stream.token, headers, once: None,
+    token: stream.token, headers, once: None, cancel: stream.cancel, gone: stream.gone,
   }
   if queue.full() { self.hub_reset(stream.id, stream.priority, station_mesh::HUB_STATION_OFFLINE, "station is busy"); return }
   let note = MemberNote::Asked(ask)
@@ -319,11 +325,16 @@ fn Plane::hub_door_request(self : Plane, stream : HubMember, path : String, head
   self.hub_result(stream, status, "application/json", answer, true, true)
 }
 
-fn Plane::hub_res(self : Plane, id : Int64, priority : Int, status : Int, kind : String, bytes : Bytes, fin : Bool, early : Bool = false) -> Unit {
+fn Plane::hub_res(self : Plane, id : Int64, priority : Int, status : Int, kind : String, bytes : Bytes, fin : Bool, early : Bool = false, content_length : Option[Int] = None) -> Unit {
   let headers : Array[(String, String)] = []
   let fields = told_headers(kind)
   base_codec::json_obj_set(fields, "stillfail-idempotent", base_codec::json_str("1"))
   base_codec::json_obj_set(fields, "stillfail-build", base_codec::json_str(self.version))
+  match content_length {
+    Some(n) if !headers_has_ci(fields, "content-length") && !headers_has_ci(fields, "content-encoding") =>
+    base_codec::json_obj_set(fields, "content-length", base_codec::json_str(n.to_string()))
+    _ => ()
+  }
   for pair in fields { match pair.1 { Str(text) => headers.push((pair.0, text)); _ => () } }
   let meta = station_mesh::HubResMeta::{ status, headers }
   let frame = station_mesh::HubFrame::{ id, flags: priority | (if fin { station_mesh::HUB_FIN } else { 0 }), payload: station_mesh::HubPayload::Res(meta, bytes) }
@@ -337,12 +348,13 @@ fn Plane::hub_result(self : Plane, st : HubMember, status : Int, kind : String, 
   if head {
     if st.res { return }
     st.res = true
+    let cl : Option[Int] = if end { Some(bytes.length()) } else { None }
     if end && bytes.length() <= station_mesh::HUB_CHUNK_MAX {
       st.sent_fin = true
-      self.hub_res(st.id, st.priority, status, kind, bytes, true)
+      self.hub_res(st.id, st.priority, status, kind, bytes, true, content_length=cl)
       return
     }
-    self.hub_res(st.id, st.priority, status, kind, Bytes::new(0), false)
+    self.hub_res(st.id, st.priority, status, kind, Bytes::new(0), false, content_length=cl)
   } else if !st.res { return }
   if bytes.length() > 0 {
     st.parts.push(bytes)
@@ -461,7 +473,7 @@ fn Plane::hub_queue_output(self : Plane, item : HubPacked, size : Int) -> Unit {
 
 fn Plane::hub_output_next(self : Plane) -> Unit {
   let h = self.hub
-  while h.handle.is_some() && h.packing == 0L && h.output_at < h.output.length() && h.out_bytes < HUB_OUTBOX_MAX / 2 {
+  while h.handle.is_some() && h.reconfigure_by == 0L && h.packing == 0L && h.output_at < h.output.length() && h.out_bytes < HUB_OUTBOX_MAX / 2 {
     let item = h.output[h.output_at]
     h.output_at += 1
     let body = hub_out_body(item)

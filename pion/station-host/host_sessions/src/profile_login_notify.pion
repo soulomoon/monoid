@@ -1,0 +1,196 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_cloud"
+import "station_drivers"
+
+// Manager push notifications when a subscription profile's login expires or is restricted
+// (`station/src/cloud/notify.ts` `ProfileLoginCooldown`, `Notifier.notifyProfileLogin`;
+// `station/src/sessions/agents.ts` `loginLost` / `loginBack`).
+
+let PROFILE_LOGIN_COOLDOWN_MS : Int64 = 14400000L
+
+// Per-(workspace, profile) 4-hour cooldown gate, cleared on recovery so the next failure alerts immediately.
+struct ProfileLoginCooldown {
+  last : Map[String, Int64]
+}
+
+fn ProfileLoginCooldown::new() -> ProfileLoginCooldown {
+  ProfileLoginCooldown::{ last: Map::new() }
+}
+
+fn ProfileLoginCooldown::take_prev(self : ProfileLoginCooldown, workspace : String, profile_id : String, at : Int64) -> Option[Option[Int64]] {
+  let key = workspace + "\u{0}" + profile_id
+  let prev = self.last.get(key)
+  match prev {
+    Some(p) if at - p < PROFILE_LOGIN_COOLDOWN_MS => None
+    _ => {
+      self.last.set(key, at)
+      Some(prev)
+    }
+  }
+}
+
+fn ProfileLoginCooldown::restore(self : ProfileLoginCooldown, workspace : String, profile_id : String, prev : Option[Int64]) -> Unit {
+  let key = workspace + "\u{0}" + profile_id
+  match prev {
+    Some(p) => self.last.set(key, p)
+    None => { let _ = self.last.remove(key) }
+  }
+}
+
+fn ProfileLoginCooldown::clear(self : ProfileLoginCooldown, profile_id : String) -> Unit {
+  let suffix = "\u{0}" + profile_id
+  let drop : Array[String] = []
+  for k in self.last.keys() {
+    if k.ends_with(suffix) { drop.push(k) }
+  }
+  for k in drop { let _ = self.last.remove(k) }
+}
+
+struct ProfileLoginNoticeInfo {
+  workspaces : Array[String]
+  profile_id : String
+  profile : String
+  runtime_title : String
+  station_name : String
+  at : Int64
+  restricted : Bool
+}
+
+fn cloud_has_membership(cloud : base_codec::Json, ws : String) -> Bool {
+  if ws == "" || !matches_null(prop(cloud, "removed_at")) { return false }
+  if field(cloud, "workspace") == ws { return true }
+  match prop(cloud, "joined") {
+    Arr(items) => {
+      for j in items {
+        if field(j, "workspace") == ws { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn cloud_full_workspaces(cloud : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  if !matches_null(prop(cloud, "removed_at")) { return out }
+  let home = field(cloud, "workspace")
+  if home != "" && field(cloud, "mode") != "tasks" { out.push(home) }
+  match prop(cloud, "joined") {
+    Arr(items) => {
+      for j in items {
+        let ws = field(j, "workspace")
+        if ws != "" && field(j, "mode") != "tasks" && !out.contains(ws) { out.push(ws) }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn profile_allowed_in_workspace(profile : base_codec::Json, ws : String, home : String) -> Bool {
+  if ws == "" { return true }
+  let share = prop(profile, "share")
+  if prop(share, "borrowed") is Bool(true) {
+    return match prop(share, "workspaces") {
+      Arr(items) => {
+        for it in items {
+          match it { Str(s) if s == ws => return true; _ => () }
+        }
+        false
+      }
+      _ => true
+    }
+  }
+  match prop(profile, "withheld") {
+    Arr(items) => {
+      for it in items {
+        match it { Str(s) if s == ws => return false; _ => () }
+      }
+    }
+    _ => ()
+  }
+  if ws != home {
+    match prop(profile, "workspaces") {
+      Arr(items) => {
+        for it in items {
+          match it { Str(s) if s == ws => return true; _ => () }
+        }
+        return false
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+fn runtime_title_of(runtime : String) -> String {
+  match station_drivers::runtime_kind_from_str(runtime) {
+    Some(rk) => station_drivers::runtime_label(rk)
+    None => ""
+  }
+}
+
+// Plans per-workspace manager push notices for a profile whose login expired or was restricted
+// (`station/src/cloud/notify.ts` `Notifier.notifyProfileLogin`). Returns `(batches, rollback_entries)`:
+// each batch is `(target_workspace_opt, notice_json)` where `None` targets home and `Some(ws)` targets a joined workspace,
+// and `rollback_entries` records `(workspace, prev_at)` so callers can undo cooldown if async dispatch fails.
+fn plan_profile_login_notices_with_rollback(
+  cloud : base_codec::Json,
+  info : ProfileLoginNoticeInfo,
+  words : host_upkeep::Words,
+  cooldown : ProfileLoginCooldown,
+) -> (Array[(Option[String], base_codec::Json)], Array[(String, Option[Int64])]) {
+  let out : Array[(Option[String], base_codec::Json)] = []
+  let rollback : Array[(String, Option[Int64])] = []
+  let prov = field(cloud, "provider")
+  if (prov != "" && prov != "stillfail") || !matches_null(prop(cloud, "removed_at")) || field(cloud, "origin") == "" {
+    return (out, rollback)
+  }
+  let home = field(cloud, "workspace")
+  let seen : Map[String, Bool] = Map::new()
+  let msg_key = if info.restricted { "station.notice.profileRestricted" } else { "station.notice.profileLogin" }
+  let text = words.tr(msg_key, [("profile", info.profile), ("runtime", info.runtime_title), ("station", info.station_name)])
+  for ws in info.workspaces {
+    if seen.contains(ws) { continue }
+    seen.set(ws, true)
+    if !cloud_has_membership(cloud, ws) { continue }
+    let prev = match cooldown.take_prev(ws, info.profile_id, info.at) {
+      Some(p) => p
+      None => continue
+    }
+    rollback.push((ws, prev))
+    let notice = base_codec::json_obj([
+      ("to", base_codec::json_arr([])),
+      ("audience", base_codec::json_str("managers")),
+      ("kind", base_codec::json_str("failed")),
+      ("session", base_codec::json_str("profile:" + info.profile_id)),
+      ("thread", base_codec::json_int(0)),
+      ("seq", base_codec::json_null()),
+      ("title", base_codec::json_str(info.station_name)),
+      ("by", base_codec::json_str(info.runtime_title)),
+      ("text", base_codec::json_str(text)),
+      ("at", sql_db::int64_to_json(info.at)),
+    ])
+    let target : Option[String] = if ws == home { None } else { Some(ws) }
+    out.push((target, notice))
+  }
+  (out, rollback)
+}
+
+fn post_profile_login_notices(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  batches : Array[(Option[String], base_codec::Json)],
+) -> Result[Int, String] {
+  let mut sent = 0
+  for item in batches {
+    let (ws_opt, notice) = item
+    post_cloud_notify_batch(w, stop, data, ws_opt, [notice])?
+    sent += 1
+  }
+  Ok(sent)
+}

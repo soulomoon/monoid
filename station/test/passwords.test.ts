@@ -1,6 +1,7 @@
 // End-to-end tests for third-party password-manager requests, cards, signed grants/denials,
 // lock-device verification, generic secret-run execution, and handover (with a fake device).
 import assert from "node:assert/strict";
+import { passwordRefusalCode } from "../src/vault/refusal-codes.ts";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdtempSync as mkdtempFs, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -194,6 +195,7 @@ test("password_use -> fake device approval -> password_run (env + scrubbing) -> 
     // Cross-workspace viewer cannot approve a request belonging to another workspace
     const goodGrant = owner.signObj(baseGrant, PASSWORD_TAG.grant) as PasswordGrant;
     assert.match(pw.grant(lock, "ws_other", owner.sub, owner.email, goodGrant) ?? "", /no such password request/);
+    assert.equal(passwordRefusalCode("password_refused", pw.grant(lock, "ws_other", owner.sub, owner.email, goodGrant) ?? "")?.key, "station.refused.request.gone");
 
     // Valid grant from owner's device on lock succeeds
     assert.equal(pw.grant(lock, ws, owner.sub, owner.email, goodGrant), null);
@@ -1028,6 +1030,139 @@ test("Round 4 #4: multiline username (LF and U+2028) is folded to one line in ap
     assert.ok(!redacted.includes("ops-user"), `username leaked into handover:\n${redacted}`);
     assert.ok(!redacted.includes("Injected second line"), `second line of username leaked into handover:\n${redacted}`);
     assert.ok(!redacted.includes("Injected unicode sep"), `unicode-sep tail of username leaked into handover:\n${redacted}`);
+  } finally {
+    await pw.close();
+    proxy.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("password_use timed grant records scope and timeout in card outcome and allows reuse within timeout", async () => {
+  const dir = mkdtempFs(join(tmpdir(), "sf-pw-timed-outcome-"));
+  const db = new DatabaseSync(":memory:");
+  const ws = "ws_timed";
+  const owner = fakeDevice("u_timed", "owner@example.com", "d_timed");
+  const lock = lockWith([owner], ws);
+  let nowMs = 1_795_947_000_000;
+  const { hub } = fakeHub(ws, owner.email);
+  const proxy = new Proxy(join(dir, "proxy"), () => nowMs);
+  const savedOutcomes: Record<string, unknown>[] = [];
+  const cardOutcomes = {
+    save(item: Record<string, unknown>, save: () => void): string {
+      save();
+      savedOutcomes.push(item);
+      return String(savedOutcomes.length);
+    },
+  };
+  const pw = new Passwords({ db, data: dir, home: () => ws, now: () => nowMs, hub, proxy, cardOutcomes: cardOutcomes as any });
+  try {
+    const asked = JSON.parse(
+      await pw.ask("chat:c-timed", {
+        name: "Deploy Token",
+        reason: "multi-step deploy",
+        mode: "env",
+        timeout: { kind: "idle", seconds: 3600 },
+      }),
+    );
+    const req = pw.pending(ws, owner.email).find((r) => r.id === asked.request)!;
+    assert.deepEqual(req.timeout, { kind: "idle", seconds: 3600 });
+    const at = Math.floor(nowMs / 1000);
+    const secret: PasswordSecret = { kind: "token", name: "Deploy Token", provider: "bitwarden", fields: { value: "tok_timed_123456" } };
+    const grant = owner.signObj(
+      {
+        v: 1 as const,
+        ws,
+        request: req.id,
+        mode: "env" as const,
+        hosts: [] as string[],
+        scope: "chat" as const,
+        timeout: { kind: "fixed" as const, seconds: 7200 },
+        exp: at + 7200,
+        provider: "bitwarden",
+        matchedName: "Deploy Token",
+        secret: seal(req.box, Buffer.from(JSON.stringify(secret), "utf8"), passwordGrantContext(ws, req.id), PASSWORD_SEAL_INFO),
+        at,
+      },
+      PASSWORD_TAG.grant,
+    ) as PasswordGrant;
+    assert.equal(pw.grant(lock, ws, owner.sub, owner.email, grant), null);
+    assert.equal(savedOutcomes.length, 1);
+    const outcome = savedOutcomes[0]!.outcome as Record<string, unknown>;
+    assert.equal(outcome.status, "granted");
+    assert.equal(outcome.scope, "chat");
+    assert.deepEqual(outcome.timeout, { kind: "fixed", seconds: 7200 });
+    // Reusable twice within the fixed timeout window
+    const out1 = await pw.run("chat:c-timed", { grant: req.id, command: "echo ok1", workspace: dir });
+    assert.match(out1, /ok1/);
+    nowMs += 3600 * 1000;
+    const out2 = await pw.run("chat:c-timed", { grant: req.id, command: "echo ok2", workspace: dir });
+    assert.match(out2, /ok2/);
+  } finally {
+    await pw.close();
+    proxy.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("idle 60m grant with scope=chat renews past at+3600 when used at minute 59 and expires after 60m idle", async () => {
+  const dir = mkdtempFs(join(tmpdir(), "sf-pw-idle60-"));
+  const db = new DatabaseSync(":memory:");
+  const ws = "ws_idle60";
+  const owner = fakeDevice("u_idle60", "owner@example.com", "d_idle60");
+  const lock = lockWith([owner], ws);
+  let nowMs = 1_795_947_000_000;
+  const { hub } = fakeHub(ws, owner.email);
+  const proxy = new Proxy(join(dir, "proxy"), () => nowMs);
+  const pw = new Passwords({ db, data: dir, home: () => ws, now: () => nowMs, hub, proxy });
+  try {
+    const asked = JSON.parse(
+      await pw.ask("chat:c-idle60", {
+        name: "Idle Token",
+        reason: "renew test",
+        mode: "env",
+        timeout: { kind: "idle", seconds: 3600 },
+      }),
+    );
+    const req = pw.pending(ws, owner.email).find((r) => r.id === asked.request)!;
+    const at = Math.floor(nowMs / 1000);
+    const secret: PasswordSecret = { kind: "token", name: "Idle Token", provider: "bitwarden", fields: { value: "tok-idle-60" } };
+    const grant = owner.signObj(
+      {
+        v: 1 as const,
+        ws,
+        request: req.id,
+        mode: "env" as const,
+        hosts: [] as string[],
+        scope: "chat" as const,
+        timeout: { kind: "idle" as const, seconds: 3600 },
+        exp: at + 3600,
+        provider: "bitwarden",
+        matchedName: "Idle Token",
+        secret: seal(req.box, Buffer.from(JSON.stringify(secret), "utf8"), passwordGrantContext(ws, req.id), PASSWORD_SEAL_INFO),
+        at,
+      },
+      PASSWORD_TAG.grant,
+    ) as PasswordGrant;
+    assert.equal(pw.grant(lock, ws, owner.sub, owner.email, grant), null);
+
+    // Use at minute 59 -> renews idle deadline to minute 119 (past at + 3600)
+    nowMs += 59 * 60 * 1000;
+    const out1 = await pw.run("chat:c-idle60", { grant: req.id, command: "echo min59", workspace: dir });
+    assert.match(out1, /min59/);
+
+    // At minute 90 (30 min past original at+3600, 31 min since last use), grant must still work and renew to minute 150
+    nowMs += 31 * 60 * 1000;
+    const out2 = await pw.run("chat:c-idle60", { grant: req.id, command: "echo min90", workspace: dir });
+    assert.match(out2, /min90/);
+
+    // After 61 minutes of inactivity (minute 151), grant must be expired
+    nowMs += 61 * 60 * 1000;
+    await assert.rejects(
+      () => pw.run("chat:c-idle60", { grant: req.id, command: "echo min151", workspace: dir }),
+      /expired|invalid|not found|unknown/i,
+    );
   } finally {
     await pw.close();
     proxy.close();

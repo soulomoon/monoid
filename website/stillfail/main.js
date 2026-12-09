@@ -72,13 +72,32 @@
     });
   }
 
-  // ---- Terminal Copy Button ----
+  // ---- Terminal: a tab for each system's shell (Windows' first on Windows), and its command copied ----
+  const osTabs = [...document.querySelectorAll(".terminal-tab")];
+  const showOs = (os) => {
+    for (const t of osTabs) { const on = t.dataset.os === os; t.setAttribute("aria-selected", String(on)); t.tabIndex = on ? 0 : -1; }
+    for (const c of document.querySelectorAll(".terminal-cmd[data-os]")) c.hidden = c.dataset.os !== os;
+  };
+  osTabs.forEach((t, i) => {
+    t.addEventListener("click", () => showOs(t.dataset.os));
+    t.addEventListener("keydown", (e) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      const next = osTabs[(i + step + osTabs.length) % osTabs.length];
+      showOs(next.dataset.os);
+      next.focus();
+    });
+  });
+  if (/Windows/.test(navigator.userAgent)) showOs("windows");
+
+  // The command up to the token (the app gives the whole of it): pasted, it waits for the token.
   const copyBtn = document.querySelector(".terminal-copy");
   if (copyBtn) {
     const copyLabel = copyBtn.querySelector(".terminal-copy-label") || copyBtn;
     let timer = 0;
     copyBtn.addEventListener("click", () => {
-      const text = copyBtn.dataset.copy || "";
+      const text = document.querySelector(".terminal-cmd[data-os]:not([hidden])")?.dataset.cmd || "";
       const done = () => {
         copyLabel.textContent = "已复制";
         clearTimeout(timer);

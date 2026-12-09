@@ -1,0 +1,789 @@
+import "codec"
+import "collections"
+import "crypto"
+import "plugin_proto" as proto
+import "signals"
+import "ui"
+import "wasm_vm"
+
+// A workspace plugin's view (`contributes.views[]`, `monoid-plugin-v1`'s UI ops) on `pion/wasm_vm`, beside the
+// mini-programs' host (viz_wasm_vm.pion): it decodes and runs nothing itself, and draws nothing of its own. What the
+// view shows is an `.mbui` widget's `root` (viz_mbui_node.pion's viz_render_node over a store of its own), which the
+// plugin sets with `UiSetTree` and whose state it patches with `UiPatchState`; a press of a node with an `id` is the
+// plugin's `OP_UI_EVENT`, its `event` that node's (`id`, `type`, `label`) with the view's whole `state` as the app holds
+// it, so a plugin keeps nothing of its own between calls.
+//
+// Before anything runs, the module the core handed (`plugin.module` with its bytes beside: `plugin_view_module_ask`) is
+// hashed here again against the registry's `wasmSha256`, and the manifest the registry holds for it is read, cut to what
+// the workspace granted (`plugin_proto`'s `effective_manifest`, the one manifest anything here is checked against)
+// and the module audited against that (`plugin_proto`'s `audit_wasm`): another module, a sidebar applet the manifest
+// does not name or the workspace did not grant, an import it may not have, never begins. The `monoid` imports a view gets are `log`, `now_ms`, `crypto_sha256` and
+// `crypto_hmac_sha256` (each held to `import_allowed_in` its op class); `random_bytes` is refused (status 1: the app has
+// no secure source of its own to give), and so are `kv_*` (the app keeps no plugin store). Of the effects a step answers
+// only what `effect_allowed_in(Ui, …)` lets through is taken: `UiSetTree` and `UiPatchState`; `UiDraftFollowup` is
+// refused (kept in `refused`), and `UiStationRpc` answered `unsupported` (`OP_ASYNC_COMPLETE`, up to the manifest's
+// `maxAsyncSteps`). Each call runs on the manifest's fuel and memory (at most viz_wasm_max_pages), all of one press (its
+// instance begun again, its continuations, what its host calls cost: pv_charge) on plugin_view_fuel_most together, as it
+// runs on the app's own thread. What a press sets is staged (PvStage) and shown only once all of it was taken: a trap,
+// fuel run out, a malformed or refused answer or a state over plugin_view_state_most fails it open, the view saying so
+// in place, its tree and state as they were, its instance let go of (begun again at the next press), and no other view
+// is touched.
+//
+// Before its module is audited or compiled, the view's API (`views.sidebar_applet`, `plugin_proto`'s surface_api.pion) is held to
+// what this app speaks, its alphas only while 实验性功能's `plugins` is on (plugin_view_api): one built for a newer app,
+// an older one, or an experiment turned off stops it at once (`api_host_too_old`, `api_plugin_too_old`,
+// `api_alpha_disabled`), no module compiled, no memory held. `OP_UI_INIT` tells it what it runs under: `hostApi` (the
+// version both speak) and `capabilities` (plugin_view_capabilities), each a field a view built before may ignore.
+//
+// Its linear memory is let go of as the mini-programs' is (viz_mbui_release_idle) and as no page shows it any longer
+// (plugin_view_left: nothing follows its plugin then), and its module begun again as it is
+// next pressed (`monoid_plugin_init`, never `OP_UI_INIT` again: the tree and state shown are the app's). A plugin that
+// no longer may run here (turned off, uninstalled, quarantined, needing approval again, another module named, the core
+// refusing the module) is stopped at once (`plugin_view_stop`): its instance and module let go of, its memory 0.
+
+///|
+/// The most fuel one press (or opening) of a view runs on in all, whatever its manifest says.
+pub let plugin_view_fuel_most : Int64 = 10_000_000L
+
+///|
+/// The most bytes a view's state is, as JSON.
+pub let plugin_view_state_most : Int = 65536
+
+///|
+/// The most bytes one `crypto_*` call hashes (its key's and its data's together).
+pub let plugin_view_hash_most : Int64 = 65536L
+
+///|
+/// What a view is now.
+#derive(Eq)
+pub enum PluginViewState {
+  /// Its module asked of the core, not yet here.
+  Loading
+  /// Begun: its tree shown.
+  Live
+  /// It did not open (`OP_UI_INIT`): what it said, no tree of it to show (plugin_view_retry opens it again).
+  Unopened(String)
+  /// A call failed: what it said (its tree stays, the next press begins it again).
+  Failed(String)
+  /// It may not run here now: why (`disabled`, `quarantined`, `needs_reapproval`, `invalid`, `removed`, `away`, `refused`:
+  /// a refusal's words follow a colon).
+  Stopped(String)
+}
+
+///|
+pub struct PluginView {
+  pub key : String
+  pub plugin : String
+  pub view : String
+  /// The module's SHA-256 the registry named as it was handed (none yet: "").
+  mut sha : String
+  /// The SHA-256 of the module asked of the core and not yet answered ("": none).
+  mut asked : String
+  /// The entry (`<module SHA-256>:<installed epoch>`) whose module was refused for its API version (not experiments
+  /// being off): not asked for again while it is the one named (plugin_view_follow); "": none.
+  pub mut api_refused : String
+  mut manifest : Option[proto::Manifest]
+  mut bytes : Option[Bytes]
+  mut inst : Option[wasm_vm::WasmInstance]
+  /// Let go of (plugin_views_release_idle): begun again as it is next pressed.
+  mut released : Bool
+  mut mounts : Int
+  /// The fuel left of what the press under way may burn (plugin_view_fuel_most).
+  mut fuel_left : Int64
+  /// What it draws: a widget's store of its own (no mini-program in it), its presses told to `plugin_view_event`.
+  store : VizMbuiStore
+  pub state : signals::Signal[PluginViewState]
+  /// The view's title as its manifest says it.
+  pub title : signals::Signal[String]
+  /// What it asked for that was refused (`ui_draft`, `kv_put`, …), the latest 16.
+  pub refused : Array[String]
+  /// What it logged, the latest 16.
+  pub logs : Array[String]
+}
+
+///|
+/// Every view begun this run, by its key.
+let plugin_views : Array[PluginView] = []
+
+///|
+/// The clock `now_ms` and each call's `nowMs` read (tests set their own).
+pub let plugin_view_clock : signals::Ref[() -> Int64] = signals::ref_new(fn() { ui::wall_ms().to_int64() })
+
+///|
+fn pv_keep(xs : Array[String], s : String) -> Unit {
+  if xs.length() >= 16 {
+    let rest = xs.copy()
+    xs.clear()
+    for k in 1..<rest.length() {
+      xs.push(rest[k])
+    }
+  }
+  xs.push(s)
+}
+
+///|
+/// The view `view` of plugin `plugin` of station `station` in workspace `ws`, made where it is not yet.
+pub fn plugin_view_of(ws : String, station : String, plugin : String, view : String) -> PluginView {
+  let key = "plugin/" + ws + "/" + station + "/" + plugin + "/" + view
+  for v in plugin_views {
+    if v.key == key {
+      return v
+    }
+  }
+  let store = VizMbuiStore::{
+    key: key,
+    signals: collections::ordered_map_new(),
+    synced_raw: codec::Json::Null,
+    wasm: Option::None,
+    wasm_bytes: Option::None,
+    released: false,
+    mounts: 0,
+    gas_limit: viz_wasm_default_gas,
+    root_sig: signals::signal(codec::Json::Null),
+    title_sig: signals::signal(""),
+    subtitle_sig: signals::signal(""),
+    icon_sig: signals::signal(""),
+    tree_ver: signals::signal(0),
+    wasm_error: signals::signal(""),
+    on_event: Option::None,
+  }
+  let v = PluginView::{
+    key,
+    plugin,
+    view,
+    sha: "",
+    asked: "",
+    api_refused: "",
+    manifest: Option::None,
+    bytes: Option::None,
+    inst: Option::None,
+    released: false,
+    mounts: 0,
+    fuel_left: 0L,
+    store,
+    state: signals::signal(PluginViewState::Loading),
+    title: signals::signal(""),
+    refused: [],
+    logs: [],
+  }
+  store.on_event = Some(fn(ev) { plugin_view_event(v, ev) })
+  plugin_views.push(v)
+  v
+}
+
+///|
+/// Every view stopped and let go of (实验性功能's `plugins` turned off, a run's end, tests): one a page still holds
+/// never begins again.
+pub fn plugin_views_clear() -> Unit {
+  for v in plugin_views {
+    plugin_view_stop(v, "disabled")
+  }
+  plugin_views.clear()
+}
+
+///|
+/// The bytes of linear memory the view's instance holds (0: none, or let go of).
+pub fn plugin_view_memory(v : PluginView) -> Int64 {
+  match v.inst {
+    Some(i) => i.memory_size()
+    Option::None => 0L
+  }
+}
+
+///|
+/// The module's SHA-256 the view runs ("": none).
+pub fn PluginView::sha_now(self : PluginView) -> String {
+  self.sha
+}
+
+///|
+/// The view's state value `key` as it shows it.
+pub fn plugin_view_value(v : PluginView, key : String) -> codec::Json {
+  match collections::ordered_map_get_mapkey(v.store.signals, key) {
+    Some(s) => s.untracked()
+    Option::None => codec::Json::Null
+  }
+}
+
+///|
+/// The view's tree as it shows it.
+pub fn plugin_view_tree(v : PluginView) -> codec::Json {
+  v.store.root_sig.untracked()
+}
+
+///|
+fn plugin_view_drop(v : PluginView) -> Unit {
+  match v.inst {
+    Some(i) => {
+      i.release_memory() |> ignore
+      v.inst = Option::None
+    }
+    Option::None => ()
+  }
+}
+
+///|
+/// Stops the view at once: its instance and module let go of; it shows why (PluginViewState::Stopped) till it is
+/// loaded again.
+pub fn plugin_view_stop(v : PluginView, why : String) -> Unit {
+  plugin_view_drop(v)
+  v.bytes = Option::None
+  v.manifest = Option::None
+  v.released = false
+  v.sha = ""
+  v.asked = ""
+  v.api_refused = ""
+  v.state.set(PluginViewState::Stopped(why))
+}
+
+///|
+/// Lets go of the views' linear memory: of every one (`include_shown`), or of those no page shows; as the
+/// mini-programs' (viz_mbui_release_idle).
+pub fn plugin_views_release_idle(include_shown : Bool) -> Unit {
+  for v in plugin_views {
+    if v.mounts > 0 && !include_shown {
+      continue
+    }
+    match v.inst {
+      Some(i) if i.release_memory() is Ok(_) => {
+        v.inst = Option::None
+        v.released = v.bytes is Some(_)
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// A page that showed the view is gone: shown by none, its instance is let go of at once (its tree, state and module
+/// stay: pressed where it is next shown, it begins again).
+pub fn plugin_view_left(v : PluginView) -> Unit {
+  v.mounts -= 1
+  if v.mounts <= 0 && v.inst is Some(_) {
+    plugin_view_drop(v)
+    v.released = v.bytes is Some(_)
+  }
+}
+
+///|
+/// Checks module `bytes` (hashing to `sha`, what the registry names) against the registry's `manifest` text cut to its
+/// grants' (`granted`), then begins it and asks it for its tree (`OP_UI_INIT`). Err: why it was refused, nothing begun
+/// (the view stopped), or why it did not open.
+pub fn plugin_view_load(v : PluginView, sha : String, manifest_text : String, granted : String, bytes : Bytes) -> Result[Unit, String] {
+  plugin_view_drop(v)
+  match pv_check(v, sha, manifest_text, granted, bytes) {
+    // (one plugin_view_follow keeps, so the same entry is not asked for again while it is the one named)
+    Err(PvRefused::Api(code)) => {
+      plugin_view_stop(v, code)
+      return Err(code)
+    }
+    Err(PvRefused::Checks(e)) => {
+      plugin_view_stop(v, "refused:" + e)
+      return Err(e)
+    }
+    Ok(m) => {
+      v.api_refused = ""
+      v.sha = sha
+      v.manifest = Some(m)
+      v.bytes = Some(bytes)
+      v.released = false
+    }
+  }
+  pv_run(v, proto::OP_UI_INIT, pv_init_fields(v))
+}
+
+///|
+/// What a sidebar applet's view may run under here: `Ok` the API version both speak, else the refusal's code
+/// (`api_host_too_old`, `api_plugin_too_old`, `api_alpha_disabled`), an alpha taken only while 实验性功能's `plugins` is on.
+pub fn plugin_view_api(m : proto::Manifest) -> Result[String, String] {
+  plugin_view_api_with(m, proto::api_supports_of("views.sidebar_applet"), plugins_feature.untracked())
+}
+
+///|
+/// plugin_view_api for an app speaking `supported`: `Ok` the newest version it speaks of the view's major (what the
+/// view is told it runs under, `hostApi`).
+pub fn plugin_view_api_with(m : proto::Manifest, supported : Array[proto::SurfaceApiSupport], allow_alpha : Bool) -> Result[String, String] {
+  match proto::check_surface_api(m, "views.sidebar_applet", supported, allow_alpha) {
+    proto::ApiCompat::Compatible(v) =>
+    match proto::api_host_version(supported, Some(v)) {
+      Some(h) => Ok(proto::api_version_text(h))
+      Option::None => Ok(proto::api_version_text(v))
+    }
+    other => Err(proto::api_compat_code(other))
+  }
+}
+
+///|
+/// What `OP_UI_INIT` hands the view: its state, the newest API of its major this app speaks and what this app's
+/// renderer does.
+fn pv_init_fields(v : PluginView) -> Array[(String, proto::Json)] {
+  let fields = [("state", pv_state_proto(v))]
+  match v.manifest {
+    Some(m) =>
+    match plugin_view_api(m) {
+      Ok(api) => fields.push(("hostApi", proto::js(api)))
+      Err(_) => ()
+    }
+    Option::None => ()
+  }
+  let caps : Array[proto::Json] = []
+  for c in plugin_view_capabilities() {
+    caps.push(proto::js(c))
+  }
+  fields.push(("capabilities", proto::Json::Arr(caps)))
+  fields
+}
+
+///|
+/// A view that did not open (Unopened) asked again for its tree.
+pub fn plugin_view_retry(v : PluginView) -> Unit {
+  if v.state.untracked() is PluginViewState::Unopened(_) && v.bytes is Some(_) {
+    pv_run(v, proto::OP_UI_INIT, pv_init_fields(v)) |> ignore
+  }
+}
+
+///|
+/// The manifest `text` cut to `granted`, which the module `bytes` runs under, where all are what the registry names: the
+/// bytes hash to `sha`, the manifest is valid and names that hash, this sidebar applet is in it and granted, and the
+/// module passes its audit.
+fn pv_check(v : PluginView, sha : String, text : String, granted : String, bytes : Bytes) -> Result[proto::Manifest, PvRefused] {
+  let actual = crypto::sha256_hex(bytes)
+  if actual != sha {
+    return Err(PvRefused::Checks("module hash " + actual + " is not the registry's " + sha))
+  }
+  let asked = match proto::parse_manifest(text) {
+    Ok(m) => m
+    Err(issues) => return Err(PvRefused::Checks("manifest: " + (if issues.length() > 0 { issues[0].path + " " + issues[0].message } else { "invalid" })))
+  }
+  if asked.id != v.plugin {
+    return Err(PvRefused::Checks("manifest is of " + asked.id))
+  }
+  // (its API before its module is audited or its title said: one built for a newer app may import what this one
+  // does not serve)
+  match plugin_view_api(asked) {
+    Err(code) => return Err(PvRefused::Api(code))
+    Ok(_) => ()
+  }
+  let m = match proto::effective_of_grants(asked, granted) {
+    Ok(m) => m
+    Err(e) => return Err(PvRefused::Checks(e))
+  }
+  let mut title = Option::None
+  for c in m.contributes.views {
+    if c.slot == "sidebar_applet" && c.id == v.view {
+      title = Some(c.title)
+    }
+  }
+  match title {
+    Some(t) => v.title.set(if t.length() > 0 { t } else { m.name })
+    Option::None => return Err(PvRefused::Checks("no sidebar applet `" + v.view + "` granted"))
+  }
+  let report = proto::audit_wasm(m, bytes, actual)
+  if !report.ok {
+    return Err(PvRefused::Checks("audit: " + (if report.issues.length() > 0 { report.issues[0].code + " " + report.issues[0].message } else { "refused" })))
+  }
+  Ok(m)
+}
+
+///|
+/// Why pv_check refused a module: its API (the refusal's code), or anything else (its words).
+enum PvRefused {
+  Api(String)
+  Checks(String)
+}
+
+///|
+/// The view's instance, begun again first where it was let go of. Err: why it did not begin.
+fn pv_live(v : PluginView, m : proto::Manifest, bytes : Bytes) -> Result[wasm_vm::WasmInstance, String] {
+  match v.inst {
+    Some(i) => return Ok(i)
+    Option::None => ()
+  }
+  let i = pv_open(v, m, bytes)?
+  v.inst = Some(i)
+  v.released = false
+  Ok(i)
+}
+
+///|
+fn pv_fuel(m : proto::Manifest) -> Int64 {
+  if m.limits.fuel_per_call <= 0L || m.limits.fuel_per_call > plugin_view_fuel_most { plugin_view_fuel_most } else { m.limits.fuel_per_call }
+}
+
+///|
+/// The fuel the next call runs on: the manifest's for one, of what the press has left. Err: none left.
+fn pv_tank(v : PluginView, m : proto::Manifest) -> Result[Int64, String] {
+  let t = if pv_fuel(m) < v.fuel_left { pv_fuel(m) } else { v.fuel_left }
+  if t <= 0L { Err(viz_trap_text(pv_no_fuel())) } else { Ok(t) }
+}
+
+///|
+/// What a call given `tank` burnt taken off what the press has left.
+fn pv_burnt(v : PluginView, i : wasm_vm::WasmInstance, tank : Int64) -> Unit {
+  let left = i.fuel_remaining()
+  v.fuel_left = v.fuel_left - (tank - (if left < 0L { 0L } else { left }))
+}
+
+///|
+fn pv_no_fuel() -> wasm_vm::WasmTrap {
+  wasm_vm::WasmTrap::{ code: wasm_vm::TRAP_OUT_OF_FUEL, msg: "" }
+}
+
+///|
+/// The bytes the `crypto_*` call `name` would hash; 0 for any other.
+fn pv_hashed(name : String, a : Array[Int64]) -> Int64 {
+  match name {
+    "crypto_sha256" if a.length() > 1 => pv_u32(a[1])
+    "crypto_hmac_sha256" if a.length() > 3 => pv_u32(a[1]) + pv_u32(a[3])
+    _ => 0L
+  }
+}
+
+///|
+/// What host call `name` costs taken off the instance's fuel: 256, and for a hash 1024 and 8 a byte more (one over
+/// plugin_view_hash_most is refused unread, so its bytes cost nothing). False: it has not as much left (none is).
+fn pv_charge(i : wasm_vm::WasmInstance, name : String, a : Array[Int64]) -> Bool {
+  let n = pv_hashed(name, a)
+  let cost = 256L + (if n > 0L && n <= plugin_view_hash_most { 1024L + n * 8L } else { 0L })
+  let left = i.fuel_remaining()
+  i.set_fuel(if left < cost { 0L } else { left - cost })
+  left >= cost
+}
+
+///|
+/// Compiles, links its `monoid` imports and instantiates the module, then `monoid_plugin_abi` and `monoid_plugin_init`.
+fn pv_open(v : PluginView, m : proto::Manifest, bytes : Bytes) -> Result[wasm_vm::WasmInstance, String] {
+  let pages = if m.limits.max_memory_pages > 0L && m.limits.max_memory_pages < viz_wasm_max_pages.to_int64() { m.limits.max_memory_pages } else { viz_wasm_max_pages.to_int64() }
+  let start = pv_tank(v, m)?
+  let cfg = wasm_vm::WasmConfig::{
+    ..wasm_vm::WasmConfig::sandbox_4mib(),
+    initial_fuel: start,
+    max_pages: pages,
+    stack_slots: viz_wasm_stack_slots,
+    max_call_depth: viz_wasm_max_call_depth,
+  }
+  let module = wasm_vm::compile(bytes, cfg)?
+  let linker = wasm_vm::HostLinker::new()
+  for imp in module.imports() {
+    // (audit_wasm let through `monoid` functions alone)
+    let t = match imp.ty {
+      wasm_vm::ImportType::FuncImport(t) if imp.module == proto::HOST_MODULE => t
+      _ => return Err("import " + imp.module + "." + imp.name + " is not served")
+    }
+    let name = imp.name
+    linker.define_func(imp.module, name, t.params(), t.results(), fn(i : wasm_vm::WasmInstance, a : Array[Int64]) -> Result[Array[Int64], wasm_vm::WasmTrap] {
+      if !pv_charge(i, name, a) {
+        return Err(pv_no_fuel())
+      }
+      match pv_import(v, m, i, name, a) {
+        Ok(r) => Ok(r)
+        Err(e) => Err(wasm_vm::WasmTrap::host(e))
+      }
+    })
+  }
+  let inst = wasm_vm::instantiate(module, linker, cfg)?
+  pv_burnt(v, inst, start)
+  let tank = match pv_tank(v, m) {
+    Ok(t) => t
+    Err(e) => return pv_shut(inst, e)
+  }
+  inst.set_fuel(tank)
+  let abi = inst.call("monoid_plugin_abi", [])
+  pv_burnt(v, inst, tank)
+  match abi {
+    Ok(r) if r.length() == 1 && r[0] == 1L => ()
+    Ok(_) => return pv_shut(inst, "monoid_plugin_abi is not 1")
+    Err(t) => return pv_shut(inst, viz_trap_text(t))
+  }
+  match pv_invoke(v, inst, m, -1, "{}") {
+    Ok(proto::InvokeResult::Done(_)) => Ok(inst)
+    Ok(proto::InvokeResult::Err(code, msg)) => pv_shut(inst, code + ": " + msg)
+    Ok(_) => pv_shut(inst, "monoid_plugin_init answered no result")
+    Err(e) => pv_shut(inst, e)
+  }
+}
+
+///|
+fn pv_shut(inst : wasm_vm::WasmInstance, e : String) -> Result[wasm_vm::WasmInstance, String] {
+  inst.release_memory() |> ignore
+  Err(e)
+}
+
+///|
+fn pv_u32(x : Int64) -> Int64 {
+  x & 0xffffffffL
+}
+
+///|
+/// One `monoid` host function as a view's op calls it.
+fn pv_import(v : PluginView, m : proto::Manifest, i : wasm_vm::WasmInstance, name : String, a : Array[Int64]) -> Result[Array[Int64], String] {
+  match proto::import_allowed_in(m, proto::OpClass::Ui, name) {
+    Ok(_) => ()
+    Err(e) => {
+      pv_keep(v.refused, name + ": " + e.message)
+      // (what it may not have is refused as the store's are: a status, never its value)
+      return Ok(if name == "log" { [] } else { [if name == "kv_get" || name == "now_ms" { 0L } else { 1L }] })
+    }
+  }
+  let arg = fn(k : Int) { if k < a.length() { pv_u32(a[k]) } else { 0L } }
+  if pv_hashed(name, a) > plugin_view_hash_most {
+    pv_keep(v.refused, name + ": over " + plugin_view_hash_most.to_string() + " bytes")
+    return Ok([1L])
+  }
+  match name {
+    "log" => {
+      match i.read_mem(arg(1), (if arg(2) > 1024L { 1024 } else { arg(2).to_int() })) {
+        Ok(b) => pv_keep(v.logs, b.to_string())
+        Err(_) => ()
+      }
+      Ok([])
+    }
+    "now_ms" => Ok([(plugin_view_clock.v)()])
+    "crypto_sha256" =>
+    match i.read_mem(arg(0), arg(1).to_int()) {
+      Ok(b) => Ok([if i.write_mem(arg(2), crypto::sha256(b)) is Ok(_) { 0L } else { 1L }])
+      Err(_) => Ok([1L])
+    }
+    "crypto_hmac_sha256" =>
+    match (i.read_mem(arg(0), arg(1).to_int()), i.read_mem(arg(2), arg(3).to_int())) {
+      (Ok(k), Ok(b)) => Ok([if i.write_mem(arg(4), crypto::hmac_sha256(k, b)) is Ok(_) { 0L } else { 1L }])
+      _ => Ok([1L])
+    }
+    // (no secure source of the app's own to give: refused, so a plugin never takes a guess for randomness)
+    "random_bytes" => {
+      pv_keep(v.refused, name)
+      Ok([1L])
+    }
+    // (the app keeps no plugin store: a read finds nothing, a write is refused)
+    "kv_get" => {
+      pv_keep(v.refused, name)
+      Ok([0L])
+    }
+    _ => {
+      pv_keep(v.refused, name)
+      Ok([1L])
+    }
+  }
+}
+
+///|
+/// One call of the module: `op` (-1: `monoid_plugin_init`) with `req`, on the manifest's fuel as far as the press has it
+/// left (pv_tank), its answer read.
+fn pv_invoke(v : PluginView, i : wasm_vm::WasmInstance, m : proto::Manifest, op : Int, req : String) -> Result[proto::InvokeResult, String] {
+  let tank = pv_tank(v, m)?
+  i.set_fuel(tank)
+  let r = pv_called(i, op, req)
+  pv_burnt(v, i, tank)
+  r
+}
+
+///|
+fn pv_called(i : wasm_vm::WasmInstance, op : Int, req : String) -> Result[proto::InvokeResult, String] {
+  let b = req.to_bytes()
+  let p = match i.put_bytes(b) {
+    Ok(p) => p
+    Err(t) => return Err(viz_trap_text(t))
+  }
+  let called = if op < 0 {
+    i.call("monoid_plugin_init", [p, b.length().to_int64()])
+  } else {
+    i.call("monoid_plugin_invoke", [op.to_int64(), p, b.length().to_int64()])
+  }
+  let packed = match called {
+    Ok(r) if r.length() == 1 => r[0]
+    Ok(_) => return Err("monoid_plugin_invoke answered no address")
+    Err(t) => return Err(viz_trap_text(t))
+  }
+  let at = (packed >> 32) & 0xffffffffL
+  let n = (packed & 0xffffffffL).to_int()
+  if n > proto::MAX_RESULT_BYTES {
+    return Err("an answer is at most " + proto::MAX_RESULT_BYTES.to_string() + " bytes")
+  }
+  let text = match i.read_mem(at, n) {
+    Ok(t) => t.to_string()
+    Err(e) => return Err(e)
+  }
+  match i.free_ptr(at) {
+    Ok(_) => ()
+    Err(t) => return Err(viz_trap_text(t))
+  }
+  proto::parse_result(text)
+}
+
+///|
+/// The view's state as the plugin is handed it.
+fn pv_state_proto(v : PluginView) -> proto::Json {
+  match proto::parse_json(viz_state_snapshot(v.store).stringify()) {
+    Ok(j) => j
+    Err(_) => proto::obj([])
+  }
+}
+
+///|
+/// What a press sets, held till all of it was taken (pv_shown).
+struct PvStage {
+  mut root : Option[codec::Json]
+  patch : collections::OrderedMap[String, codec::Json]
+}
+
+///|
+/// Runs `op` with `fields` (and `nowMs`) on one press's fuel and takes what it answers, its continuations answered as
+/// they may be, shown once it ended well; fails it open where anything goes wrong, nothing of it shown.
+fn pv_run(v : PluginView, op : Int, fields : Array[(String, proto::Json)]) -> Result[Unit, String] {
+  let (m, bytes) = match (v.manifest, v.bytes) {
+    (Some(m), Some(b)) => (m, b)
+    _ => return Err("not loaded")
+  }
+  v.fuel_left = plugin_view_fuel_most
+  let stage = PvStage::{ root: Option::None, patch: collections::ordered_map_new() }
+  fields.push(("nowMs", proto::ji((plugin_view_clock.v)())))
+  match pv_steps(v, m, bytes, stage, op, proto::json_text(proto::obj(fields))) {
+    Ok(_) => {
+      pv_shown(v, stage)
+      v.state.set(PluginViewState::Live)
+      Ok(())
+    }
+    Err(e) => {
+      // (its instance let go of, begun again at the next press; the tree as it was)
+      plugin_view_drop(v)
+      v.state.set(if op == proto::OP_UI_INIT { PluginViewState::Unopened(e) } else { PluginViewState::Failed(e) })
+      Err(e)
+    }
+  }
+}
+
+///|
+/// Each step of a press, what they set staged in `stage`. Err: what went wrong.
+fn pv_steps(v : PluginView, m : proto::Manifest, bytes : Bytes, stage : PvStage, op : Int, first : String) -> Result[Unit, String] {
+  let i = pv_live(v, m, bytes)?
+  let mut req = first
+  let mut call_op = op
+  let mut steps = 0L
+  while true {
+    match pv_invoke(v, i, m, call_op, req)? {
+      proto::InvokeResult::Done(_) => return Ok(())
+      proto::InvokeResult::Err(code, msg) => return Err(code + ": " + msg)
+      proto::InvokeResult::Pending(effects, state) => {
+        // (nothing is taken for a continuation that may not run)
+        if state.length() > 0 && steps >= m.limits.max_async_steps {
+          return Err("more than " + m.limits.max_async_steps.to_string() + " steps")
+        }
+        let results = pv_take(v, stage, effects)?
+        if state.length() == 0 {
+          return Ok(())
+        }
+        steps += 1L
+        call_op = proto::OP_ASYNC_COMPLETE
+        req = proto::json_text(proto::async_request_json(state, results, (plugin_view_clock.v)()))
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+/// What a step's `effects` set, staged in `stage`, and the results its continuation is handed: a view's own effects
+/// alone (`effect_allowed_in(Ui, …)`), its station half answered `unsupported`, a follow-up draft refused. Err: one of
+/// them is none a view may have, or malformed, or the state would be over plugin_view_state_most (the stage is dropped).
+fn pv_take(v : PluginView, stage : PvStage, effects : Array[proto::Effect]) -> Result[Array[proto::AsyncResult], String] {
+  let results : Array[proto::AsyncResult] = []
+  for e in effects {
+    if !proto::effect_allowed_in(proto::OpClass::Ui, e) {
+      return Err("effect " + proto::effect_kind(e) + " is not a view's")
+    }
+    match e {
+      proto::Effect::UiSetTree(t) =>
+      match pv_codec(t) {
+        codec::Json::Object(o) => stage.root = Some(codec::Json::Object(o))
+        _ => return Err("ui_set is a widget's root")
+      }
+      proto::Effect::UiPatchState(p) =>
+      match pv_codec(p) {
+        codec::Json::Object(o) => pv_put_all(stage.patch, o)
+        _ => return Err("ui_patch is an object of state values")
+      }
+      proto::Effect::UiStationRpc(id, rop, _) => {
+        pv_keep(v.refused, "ui_rpc " + rop)
+        results.push(proto::AsyncResult::Failed(id, "unsupported", "a view in the app asks its station nothing"))
+      }
+      proto::Effect::UiDraftFollowup(_) => pv_keep(v.refused, "ui_draft")
+      _ => ()
+    }
+  }
+  if !stage.patch.is_empty() {
+    let all : collections::OrderedMap[String, codec::Json] = collections::ordered_map_new()
+    match viz_state_snapshot(v.store) {
+      codec::Json::Object(o) => pv_put_all(all, o)
+      _ => ()
+    }
+    pv_put_all(all, stage.patch)
+    if codec::Json::Object(all).stringify().to_bytes().length() > plugin_view_state_most {
+      return Err("a view's state is at most " + plugin_view_state_most.to_string() + " bytes")
+    }
+  }
+  Ok(results)
+}
+
+///|
+/// `from`'s values put in `into`, but `__error`, the app's own.
+fn pv_put_all(into : collections::OrderedMap[String, codec::Json], from : collections::OrderedMap[String, codec::Json]) -> Unit {
+  { let it = collections::ordered_map_iter_lazy(from); while true { match (it.next)() { Some((k, x)) => if k != "__error" { into.set(k, x) }, None => break } } }
+}
+
+///|
+/// What a press staged, shown: its state, then its tree.
+fn pv_shown(v : PluginView, stage : PvStage) -> Unit {
+  { let it = collections::ordered_map_iter_lazy(stage.patch); while true { match (it.next)() { Some((k, x)) => {
+    let sig = viz_state_sig(v.store, k, x)
+    if sig.untracked() != x {
+      sig.set(x)
+    }
+  }, None => break } } }
+  match stage.root {
+    Some(root) if v.store.root_sig.untracked() != root => {
+      v.store.root_sig.set(root)
+      v.store.tree_ver.set(v.store.tree_ver.untracked() + 1)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn pv_codec(j : proto::Json) -> codec::Json {
+  match codec::parse_json(proto::json_text(j)) {
+    Ok(c) => c
+    Err(_) => codec::Json::Null
+  }
+}
+
+///|
+/// A press in the view (viz_run_action_map's event): its `OP_UI_EVENT`, the view's state beside it.
+fn plugin_view_event(v : PluginView, ev : codec::Json) -> Unit {
+  match v.state.untracked() {
+    PluginViewState::Live | PluginViewState::Failed(_) => ()
+    _ => return
+  }
+  let ev_p = match proto::parse_json(ev.stringify()) {
+    Ok(proto::Json::Obj(fs)) => fs
+    _ => []
+  }
+  let fields : Array[(String, proto::Json)] = []
+  for f in ev_p {
+    if f.0 == "id" || f.0 == "type" || f.0 == "label" || f.0 == "key" || f.0 == "value" {
+      fields.push(f)
+    }
+  }
+  fields.push(("state", pv_state_proto(v)))
+  pv_run(v, proto::OP_UI_EVENT, [("event", proto::Json::Obj(fields))]) |> ignore
+}
+
+///|
+/// Presses `id` in the view as a node with that `id` would (tests, and what speaks for a node).
+pub fn plugin_view_press(v : PluginView, id : String) -> Unit {
+  viz_run_action(v.store, viz_plugin_hears(), collections::ordered_map_from_array([("id", codec::Json::String(id))]))
+}
+
+///|
+fn viz_plugin_hears() -> VizHears {
+  VizHears::{ keep: Option::None, failed: Option::None, follow_up: Option::None }
+}

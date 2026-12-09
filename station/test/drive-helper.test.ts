@@ -160,7 +160,11 @@ class FakeHelper {
           conn.end(`${JSON.stringify({ error: "starting again", code: "restart", pid: was })}\n`);
           // Started again a moment later, another process.
           this.crash();
-          setTimeout(() => void (this.#closed || this.#listen().then(() => (this.pid = was + 1))), 30);
+          setTimeout(() => {
+            if (this.#closed) return;
+            this.pid = was + 1;
+            void this.#listen();
+          }, 30);
           return;
         }
         switch (ask.op) {
@@ -678,15 +682,21 @@ test("folders() deduplicates concurrent access lookups, retries on helper restar
     assert.equal(fake.pid, 101);
 
     // Confirming a home folder op without any prior files.access call still populates known() via HOME_GRANTS.
-    const freshChanged = { count: 0 };
-    const freshFiles = new HelperFiles({ helper, changed: () => freshChanged.count++, lang: () => "zh", now: () => clock.now, home });
-    const freshDrive = new Drive({ config: () => ({ drive: { roots: [project] } }), protect: () => [], files: freshFiles, home });
-    const beforeConfirm = fake.asked.filter((x) => x.op === "files.access").length;
-    assert.equal(freshFiles.known(docs), undefined);
-    await freshDrive.list(project, "");
-    assert.deepEqual(freshFiles.known(docs), { grant: "documents", state: "granted" });
-    assert.equal(freshChanged.count, 1);
-    assert.equal(fake.asked.filter((x) => x.op === "files.access").length, beforeConfirm, "no extra files.access needed");
+    // Use an isolated machine so the restarted helper's async onBack() recheck above cannot race this count.
+    const fresh = machine();
+    try {
+      const freshChanged = { count: 0 };
+      const freshFiles = new HelperFiles({ helper: fresh.helper, changed: () => freshChanged.count++, lang: () => "zh", now: () => fresh.clock.now, home: fresh.home });
+      const freshDrive = new Drive({ config: () => ({ drive: { roots: [fresh.project] } }), protect: () => [], files: freshFiles, home: fresh.home });
+      assert.equal(freshFiles.known(fresh.docs), undefined);
+      await freshDrive.list(fresh.project, "");
+      assert.deepEqual(freshFiles.known(fresh.docs), { grant: "documents", state: "granted" });
+      assert.equal(freshChanged.count, 1);
+      assert.equal(fresh.fake.asked.filter((x) => x.op === "files.access").length, 0, "no extra files.access needed");
+    } finally {
+      await fresh.helper.quit();
+      fresh.fake.close();
+    }
   } finally {
     await helper.quit();
     fake.close();

@@ -1,0 +1,523 @@
+// `GET /host` sampling, single-flight coalescing (`HostSampleFlight`), and 10 s GPU cache
+// (`station/src/api/host.ts` `Host.sample` / `station/src/jobs/gpu.ts` `Gpus`).
+
+import "base_codec"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+
+let HOST_CPU_SEEN : Mutex[Array[station_jobs::CpuSample]] = Mutex::new([])
+let MEMBER_GPU_CACHE : host_upkeep::GpuSampleCache = host_upkeep::GpuSampleCache::new()
+let HOST_ELASTIC_MEM : Mutex[station_ops::ElasticMemoryReader] = Mutex::new(station_ops::ElasticMemoryReader::new())
+
+pub fn fetch_dom0_mem_json_from(
+  w : World,
+  host : String,
+  port : Int,
+  stop : host_runtime::CancelToken,
+  budget_ms : Int64 = 500L,
+) -> Option[base_codec::Json] {
+  if host_runtime::cancelled(stop) { return None }
+  let wake = host_runtime::subscribe(stop)
+  if wake < 0 { return None }
+  let deadline_us = clock_monotonic_us() + budget_ms * 1000L
+  let rem_ms = fn() -> Int {
+    let left_ms = (deadline_us - clock_monotonic_us()) / 1000L
+    if left_ms <= 0L { 0 } else { left_ms.to_int() }
+  }
+  let mut out : Option[base_codec::Json] = None
+  let dial_ms = rem_ms()
+  if dial_ms > 0 {
+    if let Ok(conn) = host_native::sock_dial(host, port, wake, dial_ms) {
+      let req = "GET /v1/mem/self HTTP/1.1\r\nHost: " + host + ":" + port.to_string() + "\r\nConnection: close\r\n\r\n"
+      let write_ms = rem_ms()
+      if write_ms > 0 && host_native::sock_write(conn, req.to_bytes(), wake, write_ms).is_ok() {
+        let sb = StringBuilder::new()
+        let mut total = 0
+        let mut timed_out = false
+        while total < 16384 && !host_runtime::cancelled(stop) {
+          let left = rem_ms()
+          if left <= 0 { timed_out = true; break }
+          match host_native::sock_read(conn, wake, left) {
+            Ok(b) if b.length() > 0 => { sb.write_string(b.to_string()); total = total + b.length() }
+            Ok(_) => break
+            Err(_) => { timed_out = true; break }
+          }
+        }
+        if !timed_out && !host_runtime::cancelled(stop) {
+          if let Some(body) = station_ops::decode_http_200_body(sb.to_string()) {
+            if let Ok(j) = base_codec::json_parse(body) { out = Some(j) }
+          }
+        }
+      }
+      host_native::sock_close(conn)
+    }
+  }
+  host_runtime::unsubscribe(w, stop, wake)
+  out
+}
+
+fn sample_elastic_mem_total(w : World, raw_total : Int64, stop : host_runtime::CancelToken) -> Int64 {
+  if station_sys::os_name() != "linux" || raw_total <= 0L { return raw_total }
+  let is_vm = {
+    let reader = HOST_ELASTIC_MEM.lock()
+    let v = reader.check_vm(fn() -> String {
+      match station_sys::read_file_strict("/proc/cmdline") { Ok(b) => b.to_string(); Err(_) => "" }
+    })
+    HOST_ELASTIC_MEM.unlock()
+    v
+  }
+  if !is_vm { return raw_total }
+  // Network I/O runs completely outside HOST_ELASTIC_MEM lock with a single 500 ms total deadline.
+  let fetched = fetch_dom0_mem_json_from(w, "10.77.0.2", 7070, stop, budget_ms=500L)
+  let reader = HOST_ELASTIC_MEM.lock()
+  let ans = reader.finish_fetch(fetched, clock_now_ms(w))
+  HOST_ELASTIC_MEM.unlock()
+  station_ops::elastic_memory_total(raw_total, true, ans)
+}
+
+fn host_round2(x : Double) -> Double {
+  if x <= 0.0 { 0.0 } else { (x * 100.0 + 0.5).to_int64().to_double() / 100.0 }
+}
+
+fn host_clamp01(x : Double) -> Double {
+  if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn cpu_sample_from_stats_json(raw : String, at_ms : Int64) -> Option[station_jobs::CpuSample] {
+  let parsed = station_jobs::parse_machine_stats(raw)
+  if parsed.cpu_total_ms > 0L {
+    Some(station_jobs::CpuSample::{
+      total_ms: parsed.cpu_total_ms,
+      idle_ms: parsed.cpu_idle_ms,
+      at_ms,
+    })
+  } else {
+    None
+  }
+}
+
+/// Computes `GET /host` `cpuBusy` aligned with Node `station/src/api/host.ts`:
+/// 1) prefers `run_host_load`'s 60 s sliding-window `cpuBusy.share` when already populated (zero wait),
+/// 2) else computes delta against `prev_seen` if within 60 s,
+/// 3) else on first/stale/unchanged ticks waits 500 ms then polls every 100 ms up to 2000 ms (cancellable).
+fn sample_host_cpu_busy(
+  plane_load : Option[base_codec::Json],
+  prev_seen : Option[station_jobs::CpuSample],
+  first_sample : Option[station_jobs::CpuSample],
+  now_ms : () -> Int64,
+  read_next : () -> Option[station_jobs::CpuSample],
+  sleep_step : (Int) -> Bool,
+) -> (Option[Double], Option[station_jobs::CpuSample]) {
+  match plane_load {
+    Some(load) => match base_codec::json_get(load, "cpuBusy") {
+      Some(busy_obj) if busy_obj is Obj(_) => match base_codec::json_get(busy_obj, "share") {
+        Some(Num(share, _)) => {
+          let next_seen = match first_sample { Some(s) => Some(s); None => prev_seen }
+          return (Some(host_round2(host_clamp01(share))), next_seen)
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  let first = match first_sample {
+    Some(s) => s
+    None => return (None, prev_seen)
+  }
+  let now = now_ms()
+  match prev_seen {
+    Some(prev) if now - prev.at_ms < 60000L => match station_jobs::compute_cpu_busy(prev, first) {
+      Some(b) => return (Some(host_round2(host_clamp01(b.share))), Some(first))
+      None => ()
+    }
+    _ => ()
+  }
+  let start = now
+  if !sleep_step(500) { return (None, Some(first)) }
+  while true {
+    let next = match read_next() {
+      Some(s) => s
+      None => return (None, prev_seen)
+    }
+    match station_jobs::compute_cpu_busy(first, next) {
+      Some(b) => return (Some(host_round2(host_clamp01(b.share))), Some(next))
+      None => ()
+    }
+    if now_ms() - start >= 2000L { return (None, Some(first)) }
+    if !sleep_step(100) { return (None, Some(first)) }
+  }
+  (None, Some(first))
+}
+
+fn host_sleep_cancellable(w : World, stop : host_runtime::CancelToken, ms : Int) -> Bool {
+  if host_runtime::cancelled(stop) { return false }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  match opened {
+    Ok(poll) => {
+      let ok = poll.wait(w, ms).is_ok() && !host_runtime::cancelled(stop)
+      poll.close(w)
+      ok
+    }
+    Err(_) => {
+      sleep_ms(w, ms)
+      !host_runtime::cancelled(stop)
+    }
+  }
+}
+
+/// 10 s GPU cache with stale-while-revalidate fallback (`station/src/jobs/gpu.ts` `Gpus`):
+/// - Reuses cached GPU reading for `SAMPLE_FRESH_MS` (10 s) without re-probing.
+/// - Past 10 s, returns the stale cached reading immediately while a single background probe refreshes.
+fn sample_member_gpus_cached(
+  cache : host_upkeep::GpuSampleCache,
+  now_ms : Int64,
+  spawn_bg : (() -> Unit) -> Unit,
+  probe : () -> base_codec::Json,
+  now_done : () -> Int64,
+  wait_ms : Int64 = host_upkeep::GPU_SAMPLE_MS,
+) -> base_codec::Json {
+  let step = cache.begin_read(now_ms)
+  let should_start = match step {
+    Fresh(_) => false
+    StaleWhileRevalidate(_, start) => start
+    Wait(_, start) => start
+  }
+  if should_start {
+    spawn_bg(fn() -> Unit {
+      let raw = base_codec::json_stringify(probe())
+      cache.finish_read(now_done(), raw)
+    })
+  }
+  cache.await_step(step, wait_ms=wait_ms)
+}
+
+fn refresh_member_gpus_bg(w : World, stop : host_runtime::CancelToken) -> Unit {
+  let raw = base_codec::json_stringify(host_upkeep::probe_host_gpus(w, stop))
+  MEMBER_GPU_CACHE.finish_read(clock_now_ms(w), raw)
+}
+
+fn member_host_gpus(
+  w : World,
+  stop : host_runtime::CancelToken,
+  now_ms : Int64,
+  plane_load : Option[base_codec::Json],
+  bg : Option[Scope] = None,
+) -> base_codec::Json {
+  match plane_load {
+    Some(load) => match base_codec::json_get(load, "gpus") {
+      Some(g) if !(g is Null) => {
+        MEMBER_GPU_CACHE.finish_read(now_ms, base_codec::json_stringify(g))
+        return g
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  sample_member_gpus_cached(
+    MEMBER_GPU_CACHE,
+    now_ms,
+    fn(run_sync : () -> Unit) -> Unit {
+      match bg {
+        Some(s) => spawn(s, fn() -> Unit { refresh_member_gpus_bg(w, stop) })
+        None => run_sync()
+      }
+    },
+    fn() -> base_codec::Json { host_upkeep::probe_host_gpus(w, stop) },
+    fn() -> Int64 { clock_now_ms(w) },
+  )
+}
+
+// What one look at the machine read; a `Host` is made of it (`host_json_of`) by `GET /host` and by the host sampler
+// alike, so a member reads the same machine whichever way it asks.
+struct HostRead {
+  host_name : String
+  // `station_sys::machine_stats_json`'s
+  stats : base_codec::Json
+  // its memory's whole: an elastic VM's with what dom0 may give it (`sample_elastic_mem_total`)
+  mem_total : Int64
+  cpu_busy : Option[Double]
+  data : String
+  // free, total
+  disk : (Int64, Int64)
+  rss : Int64
+  checked_at : Int64
+}
+
+fn host_rss_now() -> Int64 {
+  match base_codec::json_parse(station_sys::process_usage_json([host_shim::pid()])) {
+    Ok(Arr(rows)) if rows.length() > 0 => match base_codec::json_get(rows[0], "footprint") {
+      Some(Num(n, _)) => n.to_int64()
+      _ => match base_codec::json_get(rows[0], "rssBytes") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+    }
+    _ => 0L
+  }
+}
+
+fn host_name_now() -> String {
+  let h = station_sys::hostname()
+  if h != "" { h } else { "localhost" }
+}
+
+// A recording's machine (`STILLFAIL_TEST_HOST=1`, station/src/api/host.ts): made up, so no fixture says the real one.
+fn host_recording_json(now : Int64) -> base_codec::Json {
+  base_codec::json_obj([
+    ("hostname", base_codec::json_str("test-station")),
+    ("os", base_codec::json_str("Test OS")),
+    ("arch", base_codec::json_str("arm64")),
+    ("cpus", base_codec::json_int(4)),
+    ("cpuModel", base_codec::json_str("Test CPU")),
+    ("load", base_codec::json_num(0.25)),
+    ("loadAvg", base_codec::json_arr([base_codec::json_num(1.0), base_codec::json_num(1.0), base_codec::json_num(1.0)])),
+    ("cpuBusy", base_codec::json_num(0.25)),
+    ("uptimeSec", sql_db::int64_to_json(3600L)),
+    ("memory", base_codec::json_obj([
+      ("totalBytes", sql_db::int64_to_json(8000000000L)),
+      ("usedBytes", sql_db::int64_to_json(4000000000L)),
+      ("swapUsedBytes", sql_db::int64_to_json(0L)),
+    ])),
+    ("disk", base_codec::json_obj([
+      ("path", base_codec::json_str("/test-station/data")),
+      ("totalBytes", sql_db::int64_to_json(100000000000L)),
+      ("freeBytes", sql_db::int64_to_json(50000000000L)),
+    ])),
+    ("memTotalBytes", sql_db::int64_to_json(8000000000L)),
+    ("memUsedBytes", sql_db::int64_to_json(4000000000L)),
+    ("swapUsedBytes", sql_db::int64_to_json(0L)),
+    ("diskPath", base_codec::json_str("/test-station/data")),
+    ("diskTotalBytes", sql_db::int64_to_json(100000000000L)),
+    ("diskFreeBytes", sql_db::int64_to_json(50000000000L)),
+    ("stationRssBytes", sql_db::int64_to_json(100000000L)),
+    ("emberRssBytes", sql_db::int64_to_json(100000000L)),
+    ("checkedAt", sql_db::int64_to_json(now)),
+    ("gpus", base_codec::json_arr([base_codec::json_obj([
+      ("name", base_codec::json_str("Test GPU")),
+      ("cores", base_codec::json_int(4)),
+      ("busy", base_codec::json_num(0.25)),
+    ])])),
+  ])
+}
+
+// The machine as a `Host` (`client/core-ts/src/shapes/station.ts`, station/src/api/host.ts `hostInfo`), its GPUs apart.
+// Swap in use is null: `machine_stats_json` reads none, and a 0 would say none is used where it is not known.
+fn host_json_of(r : HostRead) -> base_codec::Json {
+  let mut cpus = 1
+  let mut cpu_model = ""
+  match base_codec::json_get(r.stats, "cpus") {
+    Some(Arr(cs)) if cs.length() > 0 => {
+      cpus = cs.length()
+      cpu_model = field(cs[0], "model").trim()
+    }
+    _ => ()
+  }
+  let load_avg : Array[Double] = [0.0, 0.0, 0.0]
+  match base_codec::json_get(r.stats, "loadavg") {
+    Some(Arr(la)) => {
+      for i in 0..<3 {
+        if i < la.length() {
+          match la[i] { Num(d, _) => load_avg[i] = d; _ => () }
+        }
+      }
+    }
+    _ => ()
+  }
+  let load_per_core = host_round2(load_avg[0] / (if cpus > 0 { cpus } else { 1 }).to_double())
+  let load_avg_json = if station_sys::os_name() == "win32" {
+    base_codec::json_null()
+  } else {
+    base_codec::json_arr([
+      base_codec::json_num(host_round2(load_avg[0])),
+      base_codec::json_num(host_round2(load_avg[1])),
+      base_codec::json_num(host_round2(load_avg[2])),
+    ])
+  }
+  let whole = fn(name : String) -> Int64 { match base_codec::json_get(r.stats, name) { Some(Num(d, _)) if d >= 0.0 => d.to_int64(); _ => 0L } }
+  let mem_total_raw = whole("totalmem")
+  // (no free memory read, as macOS's `host_statistics64` failing: none said used, as unix.ts `macMemoryOf` says it)
+  let mem_used = match base_codec::json_get(r.stats, "freemem") {
+    Some(Num(free, _)) if free >= 0.0 && free.to_int64() <= mem_total_raw => mem_total_raw - free.to_int64()
+    _ => 0L
+  }
+  let mem_total = if r.mem_total >= mem_used { r.mem_total } else { mem_used }
+  let uptime = whole("uptime")
+  let (disk_free, disk_total) = r.disk
+  base_codec::json_obj([
+    ("hostname", base_codec::json_str(r.host_name)),
+    ("os", base_codec::json_str(station_sys::os_name())),
+    ("arch", base_codec::json_str(station_sys::arch_name())),
+    ("cpus", base_codec::json_int(cpus)),
+    ("cpuModel", base_codec::json_str(cpu_model)),
+    ("load", base_codec::json_num(load_per_core)),
+    ("loadAvg", load_avg_json),
+    ("cpuBusy", match r.cpu_busy { Some(v) => base_codec::json_num(v); None => base_codec::json_null() }),
+    ("uptimeSec", sql_db::int64_to_json(uptime)),
+    ("memory", base_codec::json_obj([
+      ("totalBytes", sql_db::int64_to_json(mem_total)),
+      ("usedBytes", sql_db::int64_to_json(mem_used)),
+      ("swapUsedBytes", base_codec::json_null()),
+    ])),
+    ("disk", base_codec::json_obj([
+      ("path", base_codec::json_str(r.data)),
+      ("totalBytes", sql_db::int64_to_json(disk_total)),
+      ("freeBytes", sql_db::int64_to_json(disk_free)),
+    ])),
+    ("memTotalBytes", sql_db::int64_to_json(mem_total)),
+    ("memUsedBytes", sql_db::int64_to_json(mem_used)),
+    ("swapUsedBytes", base_codec::json_null()),
+    ("diskPath", base_codec::json_str(r.data)),
+    ("diskTotalBytes", sql_db::int64_to_json(disk_total)),
+    ("diskFreeBytes", sql_db::int64_to_json(disk_free)),
+    ("stationRssBytes", sql_db::int64_to_json(r.rss)),
+    ("emberRssBytes", sql_db::int64_to_json(r.rss)),
+    ("checkedAt", sql_db::int64_to_json(r.checked_at)),
+  ])
+}
+
+// The machine as the host sampler makes it (host_load.pion `run_host_load`, its thread: the elastic VM's dom0 is
+// asked there, never on an actor), with the CPUs as busy as its own window says (`busy`).
+fn sampled_host_json(w : World, stop : host_runtime::CancelToken, data : String, busy : Option[Double]) -> base_codec::Json {
+  let now = clock_now_ms(w)
+  if env_get(w, "STILLFAIL_TEST_HOST") == Some("1") { return host_recording_json(now) }
+  let stats = match base_codec::json_parse(station_sys::machine_stats_json()) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  let raw_total = match base_codec::json_get(stats, "totalmem") { Some(Num(d, _)) if d >= 0.0 => d.to_int64(); _ => 0L }
+  host_json_of(HostRead::{
+    host_name: host_name_now(),
+    stats,
+    mem_total: sample_elastic_mem_total(w, raw_total, stop),
+    cpu_busy: match busy { Some(b) => Some(host_round2(host_clamp01(b))); None => None },
+    data,
+    disk: host_upkeep::disk_space(data).unwrap_or((0L, 0L)),
+    rss: host_rss_now(),
+    checked_at: clock_now_ms(w),
+  })
+}
+
+// P2-1: Cross-platform native host sampler using station_sys::machine_stats_json() off the sessions actor.
+fn member_host_json(w : World, stop : host_runtime::CancelToken, data : String, plane : Option[host_mesh::PlaneInbox] = None, bg : Option[Scope] = None) -> base_codec::Json {
+  let now = clock_now_ms(w)
+  if env_get(w, "STILLFAIL_TEST_HOST") == Some("1") { return host_recording_json(now) }
+  let raw_stats = station_sys::machine_stats_json()
+  let stats = match base_codec::json_parse(raw_stats) {
+    Ok(v) => v
+    Err(_) => base_codec::json_obj([])
+  }
+  let first_cpu = cpu_sample_from_stats_json(raw_stats, now)
+  let mut prev_cpu : Option[station_jobs::CpuSample] = None
+  HOST_CPU_SEEN.with_lock(fn(xs : Array[station_jobs::CpuSample]) -> Unit {
+    if xs.length() > 0 { prev_cpu = Some(xs[0]) }
+  })
+  let plane_load = match plane { Some(p) => Some(p.host_load()); None => None }
+  let (cpu_busy_opt, next_cpu) = sample_host_cpu_busy(
+    plane_load,
+    prev_cpu,
+    first_cpu,
+    fn() -> Int64 { clock_now_ms(w) },
+    fn() -> Option[station_jobs::CpuSample] { cpu_sample_from_stats_json(station_sys::machine_stats_json(), clock_now_ms(w)) },
+    fn(ms : Int) -> Bool { host_sleep_cancellable(w, stop, ms) },
+  )
+  HOST_CPU_SEEN.with_lock(fn(xs : Array[station_jobs::CpuSample]) -> Unit {
+    xs.clear()
+    match next_cpu { Some(s) => xs.push(s); None => () }
+  })
+  let checked_at = clock_now_ms(w)
+  let raw_total = match base_codec::json_get(stats, "totalmem") { Some(Num(d, _)) if d >= 0.0 => d.to_int64(); _ => 0L }
+  let host = host_json_of(HostRead::{
+    host_name: host_name_now(),
+    stats,
+    mem_total: sample_elastic_mem_total(w, raw_total, stop),
+    cpu_busy: cpu_busy_opt,
+    data,
+    disk: host_upkeep::disk_space(data).unwrap_or((0L, 0L)),
+    rss: host_rss_now(),
+    checked_at,
+  })
+  let gpus = member_host_gpus(w, stop, checked_at, plane_load, bg=bg)
+  match host { Obj(fields) => base_codec::json_obj_set(fields, "gpus", gpus); _ => () }
+  host
+}
+
+enum HostFlightStep {
+  Run
+  Wait(Channel[String])
+}
+
+struct HostFlightState {
+  mut inflight : Bool
+  mut waiters : Array[Channel[String]]
+}
+
+struct HostSampleFlight {
+  state : Mutex[HostFlightState]
+}
+
+fn HostSampleFlight::new() -> HostSampleFlight {
+  HostSampleFlight::{ state: Mutex::new(HostFlightState::{ inflight: false, waiters: [] }) }
+}
+
+fn HostSampleFlight::begin(self : HostSampleFlight) -> HostFlightStep {
+  let st = self.state.lock()
+  if st.inflight {
+    let ch : Channel[String] = Channel::new(1)
+    st.waiters.push(ch)
+    self.state.unlock()
+    return HostFlightStep::Wait(ch)
+  }
+  st.inflight = true
+  self.state.unlock()
+  HostFlightStep::Run
+}
+
+fn HostSampleFlight::finish(self : HostSampleFlight, result : String) -> Unit {
+  let st = self.state.lock()
+  st.inflight = false
+  let ws = st.waiters
+  st.waiters = []
+  self.state.unlock()
+  for ch in ws {
+    let _ = ch.send(result)
+  }
+}
+
+// Coalesces simultaneous `GET /host` requests so only one host sample runs in flight at a time
+// (matching `station/src/api/host.ts` `Host.sample` `#sampling` sharing).
+fn HostSampleFlight::run(self : HostSampleFlight, compute : () -> String) -> String {
+  match self.begin() {
+    Wait(ch) => match ch.recv() { Some(v) => v; None => "{}" }
+    Run => {
+      let result = compute()
+      self.finish(result)
+      result
+    }
+  }
+}
+
+let HOST_SAMPLE_FLIGHT : HostSampleFlight = HostSampleFlight::new()
+
+struct MemberHostJob {
+  stop : host_runtime::CancelToken
+  data : String
+  plane : Option[host_mesh::PlaneInbox]
+  ask : host_mesh::MemberAsk
+}
+
+fn run_member_host_request(ask : host_mesh::MemberAsk, stop : host_runtime::CancelToken, sample : () -> String) -> Unit {
+  if host_runtime::cancelled(stop) {
+    ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  let body = HOST_SAMPLE_FLIGHT.run(sample)
+  ask.answer(200, "application/json", body)
+}
+
+fn MemberHostJob::run(self : MemberHostJob, w : World, s : Scope) -> Unit {
+  run_member_host_request(self.ask, self.stop, fn() -> String {
+    base_codec::json_stringify(member_host_json(w, self.stop, self.data, plane=self.plane, bg=Some(s)))
+  })
+}

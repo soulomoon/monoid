@@ -1,0 +1,312 @@
+// Real loopback TCP/HTTP parity tests for `station/test/agents-door.test.ts` on `host_http::serve_routes`:
+// 1. Client disconnect cancels an in-flight `Later` (MCP tool) call via `Pending::cancel_token()`
+// 2. `door.close` (server cancellation with `drain_ms`) rejects new/half-sent requests on open
+//    sockets with `503 Service Unavailable` + `Connection: close` while draining in-flight calls
+// 3. `door.close` aborts a wedged/never-returning in-flight call after `drain_ms` with `503` +
+//    `Connection: close` and exits cleanly
+// 4. `door.close` closes pre-connected idle sockets immediately when no calls are in flight
+
+import "host_http"
+import "host_runtime"
+import "net"
+
+fn door_ck(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn read_all_tcp(w : World, fd : Int) -> String {
+  let out = StringBuilder()
+  while true {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" {
+      break
+    }
+    out.write_string(chunk)
+  }
+  out.to_string()
+}
+
+fn write_all_tcp(w : World, fd : Int, data : String) -> Unit {
+  let mut off = 0
+  while off < data.length() {
+    let n = tcp_write(w, fd, data.slice(off, data.length()))
+    if n <= 0 {
+      panic("tcp_write failed")
+    }
+    off = off + n
+  }
+}
+
+fn open_pub_mailbox() -> host_runtime::Mailbox[host_http::Publication] {
+  let opened : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  match opened {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+}
+
+fn agents_door_disconnect_cancels_inflight(w : World) -> Unit {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  door_ck(listener >= 0, "listen failed")
+  let port = tcp_local_port(w, listener)
+  door_ck(port > 0, "port bound")
+
+  let token = host_runtime::CancelToken::new()
+  let inbox = open_pub_mailbox()
+  let ready : Channel[Bool] = Channel::new(1)
+  let called : Channel[host_http::Pending] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let routes = host_http::Routes::new()
+      routes.add("POST", "/mcp", host_http::Route::HandleJson(fn(_ : host_http::Request) -> host_http::Handler {
+        host_http::Handler::LaterText(fn(_body : String, done : host_http::Pending) -> Unit {
+          let _ = called.send(done)
+        })
+      }))
+      let _ = host_http::serve_routes(w, None, token, listener, host_http::Door::Agents, inbox, fn() -> String { "" }, ready, routes, drain_ms=5000L)
+    })
+    door_ck(ready.recv() == Some(true), "door ready")
+
+    let cli = tcp_connect(w, "127.0.0.1", port)
+    door_ck(cli >= 0, "client connected")
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{}}}"
+    let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nContent-Type: application/json\r\nContent-Length: " + body.to_bytes().length().to_string() + "\r\n\r\n" + body
+    write_all_tcp(w, cli, req)
+
+    let pending = match called.recv() {
+      Some(p) => p
+      None => panic("expected tool call")
+    }
+    let cancel_tok = match pending.cancel_token() {
+      Some(t) => t
+      None => panic("expected cancel_token on Pending")
+    }
+    door_ck(!pending.is_gone() && !host_runtime::cancelled(cancel_tok), "not cancelled while client connected")
+
+    // Combine station stop + request cancel_token (exact `mcp_request_stop` semantics).
+    // Spawn a worker thread that subscribes to the combined token and enters a blocking wait;
+    // then disconnect the real TCP client and verify the worker wakes mid-wait immediately
+    // while `owner_stop` stays live.
+    let owner_stop = host_runtime::CancelToken::new()
+    let call_stop = host_runtime::CancelToken::any(owner_stop, cancel_tok)
+    let wait_entered : Channel[Bool] = Channel::new(1)
+    let wait_res : Channel[Bool] = Channel::new(1)
+    let worker_stop = call_stop
+    spawn(s, fn() -> Unit {
+      let opened_r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, worker_stop)
+      let wait_r = match opened_r {
+        Ok(r) => r
+        Err(e) => panic(e)
+      }
+      let _ = wait_entered.send(true)
+      let evs = match wait_r.wait(w, 5000) {
+        Ok(es) => es
+        Err(e) => panic(e)
+      }
+      wait_r.close(w)
+      let _ = wait_res.send(evs.length() > 0 && (evs[0] is host_runtime::Ready::Cancelled))
+    })
+    door_ck(wait_entered.recv() == Some(true), "worker subscribed and entering wait")
+
+    // Client disconnects mid-call: reactor observes FIN and cancels Pending's CancelToken,
+    // immediately waking the blocked worker without cancelling `owner_stop`.
+    tcp_close(w, cli)
+
+    door_ck(wait_res.recv() == Some(true), "combined token must wake blocked worker mid-wait on client disconnect")
+    door_ck(host_runtime::cancelled(cancel_tok) && pending.is_gone(), "Pending marked gone and cancelled")
+    door_ck(host_runtime::cancelled(call_stop) && !host_runtime::cancelled(owner_stop), "call_stop cancelled while owner_stop stays live")
+
+    // Second live request: cancelling `owner_stop` (station shutdown) mid-wait also immediately
+    // wakes the blocked worker even while the client TCP socket remains open.
+    let cli2 = tcp_connect(w, "127.0.0.1", port)
+    door_ck(cli2 >= 0, "second client connected")
+    write_all_tcp(w, cli2, req)
+    let pending2 = match called.recv() {
+      Some(p) => p
+      None => panic("expected second tool call")
+    }
+    let cancel_tok2 = match pending2.cancel_token() {
+      Some(t) => t
+      None => panic("expected second cancel_token")
+    }
+    let call_stop2 = host_runtime::CancelToken::any(owner_stop, cancel_tok2)
+    let wait_entered2 : Channel[Bool] = Channel::new(1)
+    let wait_res2 : Channel[Bool] = Channel::new(1)
+    let worker_stop2 = call_stop2
+    spawn(s, fn() -> Unit {
+      let opened_r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, worker_stop2)
+      let wait_r = match opened_r {
+        Ok(r) => r
+        Err(e) => panic(e)
+      }
+      let _ = wait_entered2.send(true)
+      let evs = match wait_r.wait(w, 5000) {
+        Ok(es) => es
+        Err(e) => panic(e)
+      }
+      wait_r.close(w)
+      let _ = wait_res2.send(evs.length() > 0 && (evs[0] is host_runtime::Ready::Cancelled))
+    })
+    door_ck(wait_entered2.recv() == Some(true), "second worker subscribed and entering wait")
+    host_runtime::cancel(owner_stop)
+    door_ck(wait_res2.recv() == Some(true), "combined token must wake blocked worker mid-wait on owner_stop cancel")
+    door_ck(host_runtime::cancelled(call_stop2) && !host_runtime::cancelled(cancel_tok2), "owner_stop cancelled call_stop2 while client2 stays open")
+    tcp_close(w, cli2)
+
+    host_runtime::cancel(token)
+  })
+  tcp_close(w, listener)
+  inbox.release(w)
+}
+
+fn agents_door_close_503_and_drain(w : World) -> Unit {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  door_ck(listener >= 0, "listen failed")
+  let port = tcp_local_port(w, listener)
+  let token = host_runtime::CancelToken::new()
+  let inbox = open_pub_mailbox()
+  let ready : Channel[Bool] = Channel::new(1)
+  let started : Channel[host_http::Pending] = Channel::new(2)
+  let calls = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let door_done : Channel[Bool] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let routes = host_http::Routes::new()
+      routes.add("POST", "/mcp", host_http::Route::HandleJson(fn(_ : host_http::Request) -> host_http::Handler {
+        host_http::Handler::LaterText(fn(_body : String, done : host_http::Pending) -> Unit {
+          let _ = calls.fetch_add(1)
+          let _ = started.send(done)
+        })
+      }))
+      let _ = host_http::serve_routes(w, None, token, listener, host_http::Door::Agents, inbox, fn() -> String { "" }, ready, routes, drain_ms=5000L)
+      let _ = door_done.send(true)
+    })
+    door_ck(ready.recv() == Some(true), "door ready")
+
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hold\",\"arguments\":{}}}"
+    let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: " + body.to_bytes().length().to_string() + "\r\n\r\n" + body
+
+    // Connect sock_b first and send a partial request line so it is guaranteed accepted before sock_a.
+    let sock_b = tcp_connect(w, "127.0.0.1", port)
+    door_ck(sock_b >= 0, "sock_b connected")
+    let split = 17
+    write_all_tcp(w, sock_b, req.slice(0, split))
+
+    // Connect sock_a and start an in-flight call.
+    let sock_a = tcp_connect(w, "127.0.0.1", port)
+    door_ck(sock_a >= 0, "sock_a connected")
+    write_all_tcp(w, sock_a, req)
+    let pending_a = match started.recv() {
+      Some(p) => p
+      None => panic("expected sock_a call")
+    }
+
+    // Begin door.close(5000): sock_a stays open while draining, sock_b gets 503 + Connection: close.
+    host_runtime::cancel(token)
+    write_all_tcp(w, sock_b, req.slice(split, req.length()))
+    let resp_b = read_all_tcp(w, sock_b)
+    tcp_close(w, sock_b)
+    door_ck(resp_b.contains("HTTP/1.1 503 Service Unavailable"), "sock_b 503: " + resp_b)
+    door_ck(resp_b.contains("Connection: close"), "sock_b Connection: close: " + resp_b)
+    door_ck(resp_b.contains("station is closing"), "sock_b body: " + resp_b)
+    door_ck(calls.load() == 1, "post-close request must not invoke MCP handler")
+
+    // Complete sock_a's in-flight call: gets 200 + Connection: close and door exits cleanly.
+    door_ck(pending_a.send(host_http::Reply::{ status: 200, body: "{\"ok\":true}" }), "reply sock_a")
+    let resp_a = read_all_tcp(w, sock_a)
+    tcp_close(w, sock_a)
+    door_ck(resp_a.contains("HTTP/1.1 200") && resp_a.contains("Connection: close") && resp_a.contains("{\"ok\":true}"), "sock_a 200: " + resp_a)
+    door_ck(door_done.recv_timeout(2000L) == Ok(Some(true)), "door exited cleanly after drain")
+  })
+  tcp_close(w, listener)
+  inbox.release(w)
+}
+
+fn agents_door_close_wedged_and_idle(w : World) -> Unit {
+  // Part 1: wedged in-flight call aborted after short drain_ms with 503 + Connection: close.
+  let listener1 = tcp_listen(w, "127.0.0.1", 0)
+  let port1 = tcp_local_port(w, listener1)
+  let token1 = host_runtime::CancelToken::new()
+  let inbox1 = open_pub_mailbox()
+  let ready1 : Channel[Bool] = Channel::new(1)
+  let wedged : Channel[host_http::Pending] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let door_done : Channel[Bool] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let routes1 = host_http::Routes::new()
+      routes1.add("POST", "/mcp", host_http::Route::HandleJson(fn(_ : host_http::Request) -> host_http::Handler {
+        host_http::Handler::LaterText(fn(_body : String, done : host_http::Pending) -> Unit {
+          let _ = wedged.send(done)
+        })
+      }))
+      let _ = host_http::serve_routes(w, None, token1, listener1, host_http::Door::Agents, inbox1, fn() -> String { "" }, ready1, routes1, drain_ms=50L)
+      let _ = door_done.send(true)
+    })
+    door_ck(ready1.recv() == Some(true), "door1 ready")
+    let sock = tcp_connect(w, "127.0.0.1", port1)
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hang\",\"arguments\":{}}}"
+    let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + port1.to_string() + "\r\nContent-Type: application/json\r\nContent-Length: " + body.to_bytes().length().to_string() + "\r\n\r\n" + body
+    write_all_tcp(w, sock, req)
+    let pending = match wedged.recv() {
+      Some(p) => p
+      None => panic("expected wedged call")
+    }
+    let cancel_tok = match pending.cancel_token() {
+      Some(t) => t
+      None => panic("expected cancel_token")
+    }
+    host_runtime::cancel(token1)
+    let resp = read_all_tcp(w, sock)
+    tcp_close(w, sock)
+    door_ck(door_done.recv_timeout(2000L) == Ok(Some(true)), "door1 exited cleanly after grace")
+    door_ck(host_runtime::cancelled(cancel_tok) && pending.is_gone(), "wedged call cancelled on grace expiry")
+    door_ck(resp.contains("HTTP/1.1 503 Service Unavailable"), "wedged 503: " + resp)
+    door_ck(resp.contains("Connection: close"), "wedged Connection: close: " + resp)
+    door_ck(resp.contains("station is closing"), "wedged body: " + resp)
+  })
+  tcp_close(w, listener1)
+  inbox1.release(w)
+
+  // Part 2: pre-connected idle socket closes immediately without waiting for drain_ms (60 s).
+  let listener2 = tcp_listen(w, "127.0.0.1", 0)
+  let port2 = tcp_local_port(w, listener2)
+  let token2 = host_runtime::CancelToken::new()
+  let inbox2 = open_pub_mailbox()
+  let ready2 : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    let door_done : Channel[Bool] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let _ = host_http::serve_routes(w, None, token2, listener2, host_http::Door::Agents, inbox2, fn() -> String { "" }, ready2, host_http::Routes::new(), drain_ms=60000L)
+      let _ = door_done.send(true)
+    })
+    door_ck(ready2.recv() == Some(true), "door2 ready")
+    let idle = tcp_connect(w, "127.0.0.1", port2)
+    door_ck(idle >= 0, "idle socket connected")
+    // Confirm the server accepted `idle` (FIFO accept queue: answering a subsequent /health proves `idle` is in Server.clients).
+    let probe = tcp_connect(w, "127.0.0.1", port2)
+    door_ck(probe >= 0, "probe connected")
+    write_all_tcp(w, probe, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + port2.to_string() + "\r\n\r\n")
+    let probe_resp = read_all_tcp(w, probe)
+    tcp_close(w, probe)
+    door_ck(probe_resp.contains("200 OK"), "probe /health ok")
+    host_runtime::cancel(token2)
+    let resp = read_all_tcp(w, idle)
+    tcp_close(w, idle)
+    door_ck(door_done.recv_timeout(2000L) == Ok(Some(true)), "door2 exited immediately without waiting for 60s drain_ms")
+    door_ck(resp == "", "idle socket closed with EOF")
+  })
+  tcp_close(w, listener2)
+  inbox2.release(w)
+}
+
+fn agents_door_parity(w : World) -> Result[Unit, String] {
+  agents_door_disconnect_cancels_inflight(w)
+  agents_door_close_503_and_drain(w)
+  agents_door_close_wedged_and_idle(w)
+  Ok(())
+}

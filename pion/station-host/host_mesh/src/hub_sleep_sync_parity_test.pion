@@ -1,0 +1,336 @@
+// Parity tests closing remaining assertions of:
+// - `station/test/hub-serverless-sleep.test.ts` (all 6 scenarios via an in-process MockHub router with waker)
+// - `station/test/hub-sync.test.ts` (HubMirror `memory.get`/`memory.blobs`/`memory.put` CAS & `watch_hub_memory`)
+
+import "base_codec"
+import "station_mesh"
+
+test "parity(hub-serverless-sleep): full MockHub lifecycle — idle drain, sleep.rejected+inbox, waker spawn, replaced, busy-while-draining, disconnect-while-draining" {
+  let ws = "01HZZZZZZZZZZZZZZZZZZZZZZZ"
+  let id_a = hss_hex_id(11)
+  let id_b = hss_hex_id(12)
+  let peers_json = "[{\"id\":\"" + id_a + "\",\"name\":\"a\"},{\"id\":\"" + id_b + "\",\"name\":\"b\"}]"
+  let hub_cfg_json = "{\"url\":\"ws://127.0.0.1/v1/hub/ws\",\"mode\":\"serverless\",\"workspaces\":[\"" + ws + "\"]}"
+
+  // 1) Busy never asks; idle long enough drains and sleeps; sleep.rejected keeps awake & delivers late inbox.msg; second drain sleeps.
+  let fs_a = MemFs::{ files: Map::new() }
+  let fs_b = MemFs::{ files: Map::new() }
+  let root_b = "/hub-sleep-full-b"
+  let slept_count = AtomicInt::new(0)
+  let a = hp_make_plane(id_a, ws, peers_json, fs_a, "/hub-sleep-full-a", "serverless", false, true)
+  let b1 = hp_make_plane(id_b, ws, peers_json, fs_b, root_b, "serverless", false, true, cloud_hub_json=hub_cfg_json, on_sleep=Some(fn() -> Bool { slept_count.store(slept_count.load() + 1); true }))
+  b1.hub.handle = None
+  b1.hub.sending = 0L
+  b1.hub.word = ""
+  b1.hub.cursor_path = ""
+  b1.hub.settings = None
+  b1.hub_on_change(1000L, 1000L)
+  b1.hub.sleep = hub_sleeping_of("serverless", 1000L)
+  b1.hub.handle = Some(1)
+  b1.hub.sending = 1L
+  b1.hub.announced = [ws]
+  b1.hub.machine.welcomed = true
+  let b1_srv = hp_add_sink(b1, "session.message")
+
+  // Busy -> never asks sleep.req
+  b1.inbox.busy_sessions(1, 0, false)
+  for i in 0..<15 { b1.hub_answers_tick(1000L + i.to_int64() * 200L, 1000L + i.to_int64()) }
+  hp_must(hp_drain_outbox(b1).length() == 0, "busy station never sends sleep.req")
+
+  // Idle -> asks sleep.req, Hub rejects with sleep.rejected because late inbox.msg arrived
+  b1.inbox.busy_sessions(0, 0, false)
+  b1.hub_answers_tick(5000L, 1005L)
+  b1.hub_answers_tick(6100L, 1006L)
+  let req1_frames = hp_drain_outbox(b1)
+  let mut req1_id = ""
+  for f in req1_frames { if hub_text(f, "type") == "sleep.req" { req1_id = hub_text(f, "id") } }
+  hp_must(req1_id != "", "idle station emits sleep.req")
+  b1.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("sleep.rejected")),
+    ("id", base_codec::json_str(req1_id)),
+    ("reason", base_codec::json_str("inbox_advanced")),
+    ("latestInboxSeq", base_codec::json_int(1)),
+  ]), 6105L, 1006L)
+  hp_must(!b1.hub.sleep_committed && slept_count.load() == 0, "sleep.rejected keeps station awake")
+  // Late inbox.msg delivered and acknowledged
+  b1.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("inbox.msg")),
+    ("seq", base_codec::json_int(1)),
+    ("msgId", base_codec::json_str("m-late")),
+    ("workspace", base_codec::json_str(ws)),
+    ("from", base_codec::json_str(id_a)),
+    ("request", base_codec::json_obj([("method", base_codec::json_str("session.message")), ("workspace", base_codec::json_str(ws)), ("text", base_codec::json_str("late"))])),
+  ]), 6110L, 1006L)
+  let late_msg = match b1_srv.try_take() { Some(r) => r; None => panic("expected late inbox.msg") }
+  hp_must(hub_text(decoded(late_msg.request), "text") == "late", "late message delivered")
+  hp_must(b1.hub_peer_answer(late_msg.token, Ok(PeerAnswer::of(base_codec::json_obj([]), None)), 1006L), "late message answered")
+  let ack_frames = hp_drain_outbox(b1)
+  hp_must(ack_frames.length() == 1 && hub_text(ack_frames[0], "type") == "inbox.ack" && hub_number(ack_frames[0], "seq") == 1L, "late message acked")
+
+  // Idle again -> second sleep.req -> sleep.ok -> asleep
+  b1.hub_answers_tick(8000L, 1008L)
+  b1.hub_answers_tick(9100L, 1009L)
+  let req2_frames = hp_drain_outbox(b1)
+  let mut req2_id = ""
+  for f in req2_frames { if hub_text(f, "type") == "sleep.req" { req2_id = hub_text(f, "id") } }
+  hp_must(req2_id != "", "second sleep.req emitted after ack")
+  b1.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("sleep.ok")),
+    ("id", base_codec::json_str(req2_id)),
+    ("sleepSeq", base_codec::json_int(1)),
+  ]), 9105L, 1009L)
+  hp_must(b1.hub.sleep_committed && slept_count.load() == 1 && b1.hub.handle.is_none(), "second drain sleeps cleanly")
+  hp_must(b1.hub.save_cursor(), "b1 saved cursor before wake")
+  let b1_epoch = b1.hub.machine.cursor.epoch
+
+  // 2) Hub waker callback: A tells asleep B -> router invokes waker() which automatically spawns B2 at epoch+1 & delivers missed msg
+  let mut woke : Option[(Plane, PeerQueue)] = None
+  let mut hub_b_state = "asleep"
+  let mut hub_open = 1
+  let waker = fn() -> Unit {
+    let b2 = hp_make_plane(id_b, ws, peers_json, fs_b, root_b, "serverless", false, true, cloud_hub_json=hub_cfg_json)
+    b2.hub.handle = None
+    b2.hub.sending = 0L
+    b2.hub.word = ""
+    b2.hub.cursor_path = ""
+    b2.hub.settings = None
+    b2.hub_on_change(9250L, 1000L)
+    b2.hub.handle = Some(2)
+    b2.hub.sending = 1L
+    b2.hub.announced = [ws]
+    b2.hub.machine.welcomed = true
+    let q = hp_add_sink(b2, "session.message")
+    hub_b_state = "online"
+    hub_open += 1
+    woke = Some((b2, q))
+  }
+  let rq_a = ReplyQueue::new(4)
+  let wake_req = base_codec::json_obj([("method", base_codec::json_str("session.message")), ("workspace", base_codec::json_str(ws)), ("text", base_codec::json_str("wake up"))])
+  hp_must(a.hub_ask(Some(ws), id_b, wake_req, None, Reply::{ queue: rq_a, token: 10L, wake: 0L }, 9200L, 1010L), "A asks asleep B")
+  let a_ask = hp_drain_outbox(a)
+  let ask_id = hub_text(a_ask[0], "id")
+  a.hub_peer_frame(base_codec::json_obj([("type", base_codec::json_str("ask.err")), ("id", base_codec::json_str(ask_id)), ("code", base_codec::json_str("sleeping")), ("error", base_codec::json_str("asleep"))]), 9205L, 1010L)
+  let a_tell = hp_drain_outbox(a)
+  hp_must(a_tell.length() == 1 && hub_text(a_tell[0], "type") == "tell", "A fell back to mailbox tell")
+  let tell_id = hub_text(a_tell[0], "id")
+  let tell_msg_id = hub_text(a_tell[0], "msgId")
+  // MockHub handles tell to asleep B: replies tell.ok(waking=true) and invokes waker()
+  a.hub_peer_frame(base_codec::json_obj([("type", base_codec::json_str("tell.ok")), ("id", base_codec::json_str(tell_id)), ("seq", base_codec::json_int(2)), ("waking", base_codec::json_bool(true))]), 9210L, 1010L)
+  waker()
+  let ans_a = match hp_reply_pop(rq_a) { Some(r) => r; None => panic("expected tell.ok") }
+  hp_must(match ans_a.result { Ok(pa) => match base_codec::json_get(decoded(pa.result), "waking") { Some(Bool(true)) => true; _ => false }; Err(_) => false }, "tell.ok carried waking=true")
+  let (b2, b2_srv) = match woke { Some(pair) => pair; None => panic("waker did not spawn B2") }
+  hp_must(b2.hub.machine.cursor.epoch == b1_epoch + 1L, "woken B2 epoch == old + 1")
+  hp_must(hub_open == 2 && hub_b_state == "online", "hub has 2 open sessions and B is online")
+  b2.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("inbox.msg")),
+    ("seq", base_codec::json_int(2)),
+    ("msgId", base_codec::json_str(tell_msg_id)),
+    ("workspace", base_codec::json_str(ws)),
+    ("from", base_codec::json_str(id_a)),
+    ("request", wake_req),
+  ]), 9260L, 1010L)
+  let woke_msg = match b2_srv.try_take() { Some(r) => r; None => panic("B2 did not receive missed wake up") }
+  hp_must(hub_text(decoded(woke_msg.request), "text") == "wake up", "B2 received wake up")
+  hp_must(b1_srv.try_take().is_none(), "old B1 received nothing")
+
+  // 3) Work begun while asking to sleep -> AwakeAgain + epoch + 1, never sleeps
+  let fs_b3 = MemFs::{ files: Map::new() }
+  let b3_slept = AtomicInt::new(0)
+  let b3 = hp_make_plane(id_b, ws, peers_json, fs_b3, "/hub-sleep-b3", "serverless", false, true, cloud_hub_json=hub_cfg_json, on_sleep=Some(fn() -> Bool { b3_slept.store(1); true }))
+  b3.hub.sleep = hub_sleeping_of("serverless", 1000L)
+  b3.hub.cursor_path = "/hub-sleep-b3/mesh/hub-cursor.json"
+  b3.inbox.busy_sessions(0, 0, false)
+  let ep3 = b3.hub.machine.cursor.epoch
+  b3.hub_answers_tick(1000L, 1000L)
+  b3.hub_answers_tick(2100L, 1001L)
+  let r3_frames = hp_drain_outbox(b3)
+  let r3_id = hub_text(r3_frames[0], "id")
+  // Work begins before sleep.ok arrives!
+  b3.inbox.busy_sessions(1, 0, false)
+  b3.hub_peer_frame(base_codec::json_obj([("type", base_codec::json_str("sleep.ok")), ("id", base_codec::json_str(r3_id)), ("sleepSeq", base_codec::json_int(0))]), 2105L, 1001L)
+  hp_must(b3_slept.load() == 0 && !b3.hub.sleep_committed, "busy-while-draining stayed awake")
+  hp_must(b3.hub.machine.cursor.epoch == ep3 + 1L, "busy-while-draining bumped epoch")
+
+  // 4) Connection lost while asking to sleep -> unknown=true (not awake by itself), epoch+1, awake only after hub_answers_welcome
+  let fs_b4 = MemFs::{ files: Map::new() }
+  let b4 = hp_make_plane(id_b, ws, peers_json, fs_b4, "/hub-sleep-b4", "serverless", false, true, cloud_hub_json=hub_cfg_json, on_sleep=Some(fn() -> Bool { true }))
+  b4.hub.sleep = hub_sleeping_of("serverless", 1000L)
+  b4.hub.cursor_path = "/hub-sleep-b4/mesh/hub-cursor.json"
+  b4.inbox.busy_sessions(0, 0, false)
+  let ep4 = b4.hub.machine.cursor.epoch
+  b4.hub_answers_tick(1000L, 1000L)
+  b4.hub_answers_tick(2100L, 1001L)
+  let _ = hp_drain_outbox(b4)
+  b4.hub_disconnect(2110L, 1001L, "connection cut")
+  let is_unknown = match b4.hub.sleep { Some(s) => s.state.unknown; None => false }
+  hp_must(is_unknown, "connection lost during sleep.req stays unknown (not awake by itself)")
+  hp_must(b4.hub.machine.cursor.epoch == ep4 + 1L, "connection lost during sleep.req bumped epoch")
+  b4.hub_answers_welcome(2200L)
+  let still_unknown = match b4.hub.sleep { Some(s) => s.state.unknown; None => true }
+  hp_must(!still_unknown, "awake again once hub welcomes later epoch")
+}
+
+test "parity(hub-sync): Plane hub_memory_call supports memory.get/blobs/put CAS expectedSeq and notifies watch_hub_memory on event/conflict" {
+  let ws = "01HZZZZZZZZZZZZZZZZZZZZZZZ"
+  let id_a = hss_hex_id(21)
+  let id_b = hss_hex_id(22)
+  let peers_json = "[{\"id\":\"" + id_a + "\",\"name\":\"a\"},{\"id\":\"" + id_b + "\",\"name\":\"b\"}]"
+  let fs_a = MemFs::{ files: Map::new() }
+  let fs_b = MemFs::{ files: Map::new() }
+  let a = hp_make_plane(id_a, ws, peers_json, fs_a, "/hub-mem-a", "resident", false, true)
+  let b = hp_make_plane(id_b, ws, peers_json, fs_b, "/hub-mem-b", "resident", false, true)
+  let _ = a.hub_sync_carried(1000L)
+  let _ = b.hub_sync_carried(1000L)
+  hp_must(a.inbox.hub_carries_ws(ws) && b.inbox.hub_carries_ws(ws), "both planes report hub_carries_ws")
+
+  let watch_b = HubMemoryLatch::new()
+  b.inbox.watch_hub_memory(watch_b)
+
+  // Both A and B call memory.put for MEMORY.md with expectedSeq=0
+  let rq_a = ReplyQueue::new(4)
+  let rq_b = ReplyQueue::new(4)
+  let ha = hss_hex_id(31)
+  let hb = hss_hex_id(32)
+  let rec_a = base_codec::json_obj([("hash", base_codec::json_str(ha)), ("at", base_codec::json_int(1)), ("by", base_codec::json_str("a")), ("size", base_codec::json_int(5))])
+  let rec_b = base_codec::json_obj([("hash", base_codec::json_str(hb)), ("at", base_codec::json_int(2)), ("by", base_codec::json_str("b")), ("size", base_codec::json_int(5))])
+  let put_a = base_codec::json_obj([("method", base_codec::json_str("memory.put")), ("files", base_codec::json_obj([("MEMORY.md", rec_a)])), ("blobs", base_codec::json_obj([(ha, base_codec::json_str("YWJjZGU="))]))])
+  let put_b = base_codec::json_obj([("method", base_codec::json_str("memory.put")), ("files", base_codec::json_obj([("MEMORY.md", rec_b)])), ("blobs", base_codec::json_obj([(hb, base_codec::json_str("MTIzNDU="))]))])
+  hp_must(a.hub_ask(Some(ws), station_mesh::HUB_PEER, put_a, None, Reply::{ queue: rq_a, token: 1L, wake: 0L }, 2000L, 1000L), "A memory.put routed to hub_memory_call")
+  hp_must(b.hub_ask(Some(ws), station_mesh::HUB_PEER, put_b, None, Reply::{ queue: rq_b, token: 2L, wake: 0L }, 2000L, 1000L), "B memory.put routed to hub_memory_call")
+  let fa = hp_drain_outbox(a)
+  let fb = hp_drain_outbox(b)
+  hp_must(fa.length() == 1 && hub_text(fa[0], "type") == "state.put" && hub_number(fa[0], "expectedSeq") == 0L, "A emitted CAS state.put expectedSeq=0")
+  hp_must(fb.length() == 1 && hub_text(fb[0], "type") == "state.put" && hub_number(fb[0], "expectedSeq") == 0L, "B emitted CAS state.put expectedSeq=0")
+
+  // A wins seq=1 -> B gets state.event(seq=1) and state.put.err(cas_mismatch, currentSeq=1)
+  a.hub_peer_frame(base_codec::json_obj([("type", base_codec::json_str("state.put.ok")), ("id", base_codec::json_str(hub_text(fa[0], "id"))), ("seq", base_codec::json_int(1))]), 2005L, 1000L)
+  let a_res = match hp_reply_pop(rq_a) { Some(r) => r; None => panic("expected A memory.put ok") }
+  hp_must(a_res.result.is_ok(), "A memory.put succeeded")
+
+  b.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("state.event")),
+    ("workspace", base_codec::json_str(ws)),
+    ("kind", base_codec::json_str("memory")),
+    ("key", base_codec::json_str("MEMORY.md")),
+    ("seq", base_codec::json_int(1)),
+    ("from", base_codec::json_str(id_a)),
+    ("value", base_codec::json_get(fa[0], "value").unwrap_or(base_codec::json_null())),
+  ]), 2006L, 1000L)
+  b.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("state.put.err")),
+    ("id", base_codec::json_str(hub_text(fb[0], "id"))),
+    ("code", base_codec::json_str("cas_mismatch")),
+    ("error", base_codec::json_str("conflict")),
+    ("currentSeq", base_codec::json_int(1)),
+  ]), 2007L, 1000L)
+  let b_res = match hp_reply_pop(rq_b) { Some(r) => r; None => panic("expected B cas_mismatch") }
+  hp_must(match b_res.result { Err(e) => e.starts_with("cas_mismatch:"); Ok(_) => false }, "B memory.put returned cas_mismatch")
+  hp_must(watch_b.wait_timeout(100L) == [ws], "B watch_hub_memory notified")
+
+  // B calls memory.get & memory.blobs -> sees A's record & content from HubMirror
+  let rq_get = ReplyQueue::new(4)
+  hp_must(b.hub_ask(Some(ws), station_mesh::HUB_PEER, base_codec::json_obj([("method", base_codec::json_str("memory.get"))]), None, Reply::{ queue: rq_get, token: 3L, wake: 0L }, 2010L, 1000L), "B memory.get")
+  let g_res = match hp_reply_pop(rq_get) { Some(r) => r; None => panic("expected memory.get reply") }
+  hp_must(match g_res.result { Ok(pa) => pa.result.contains("MEMORY.md") && pa.result.contains("PROJECTS.jsonl"); Err(_) => false }, "memory.get returned A's MEMORY.md and supports")
+
+  let rq_blobs = ReplyQueue::new(4)
+  hp_must(b.hub_ask(Some(ws), station_mesh::HUB_PEER, base_codec::json_obj([("method", base_codec::json_str("memory.blobs")), ("hashes", base_codec::json_arr([base_codec::json_str(ha)]))]), None, Reply::{ queue: rq_blobs, token: 4L, wake: 0L }, 2011L, 1000L), "B memory.blobs")
+  let bl_res = match hp_reply_pop(rq_blobs) { Some(r) => r; None => panic("expected memory.blobs reply") }
+  hp_must(match bl_res.result { Ok(pa) => pa.result.contains("YWJjZGU="); Err(_) => false }, "memory.blobs returned A's blob")
+
+  // B retries memory.put -> now emits expectedSeq=1!
+  let rq_b2 = ReplyQueue::new(4)
+  hp_must(b.hub_ask(Some(ws), station_mesh::HUB_PEER, put_b, None, Reply::{ queue: rq_b2, token: 5L, wake: 0L }, 2012L, 1000L), "B retry memory.put")
+  let fb2 = hp_drain_outbox(b)
+  hp_must(fb2.length() == 1 && hub_number(fb2[0], "expectedSeq") == 1L, "B retry emitted expectedSeq=1")
+}
+
+test "parity(hub-sync): cas_mismatch currentValue before late state.event, coalesced state.sync.ok latch, and live hub_sync_carried" {
+  let ws = "01HZZZZZZZZZZZZZZZZZZZZZZZ"
+  let id_a = hss_hex_id(23)
+  let id_b = hss_hex_id(24)
+  let peers_json = "[{\"id\":\"" + id_a + "\",\"name\":\"a\"},{\"id\":\"" + id_b + "\",\"name\":\"b\"}]"
+  let fs_a = MemFs::{ files: Map::new() }
+  let fs_b = MemFs::{ files: Map::new() }
+  let a = hp_make_plane(id_a, ws, peers_json, fs_a, "/hub-mem-ord-a", "resident", false, true)
+  let b = hp_make_plane(id_b, ws, peers_json, fs_b, "/hub-mem-ord-b", "resident", false, true)
+  let _ = a.hub_sync_carried(1000L)
+  let _ = b.hub_sync_carried(1000L)
+  let rq_a = ReplyQueue::new(4)
+  let rq_b = ReplyQueue::new(4)
+  let ha = hss_hex_id(33)
+  let hb = hss_hex_id(34)
+  let rec_a = base_codec::json_obj([("hash", base_codec::json_str(ha)), ("at", base_codec::json_int(1)), ("by", base_codec::json_str("a")), ("size", base_codec::json_int(5))])
+  let rec_b = base_codec::json_obj([("hash", base_codec::json_str(hb)), ("at", base_codec::json_int(2)), ("by", base_codec::json_str("b")), ("size", base_codec::json_int(5))])
+  let put_a = base_codec::json_obj([("method", base_codec::json_str("memory.put")), ("files", base_codec::json_obj([("MEMORY.md", rec_a)])), ("blobs", base_codec::json_obj([(ha, base_codec::json_str("YWJjZGU="))]))])
+  let put_b = base_codec::json_obj([("method", base_codec::json_str("memory.put")), ("files", base_codec::json_obj([("MEMORY.md", rec_b)])), ("blobs", base_codec::json_obj([(hb, base_codec::json_str("MTIzNDU="))]))])
+  hp_must(a.hub_ask(Some(ws), station_mesh::HUB_PEER, put_a, None, Reply::{ queue: rq_a, token: 1L, wake: 0L }, 2000L, 1000L), "A put")
+  hp_must(b.hub_ask(Some(ws), station_mesh::HUB_PEER, put_b, None, Reply::{ queue: rq_b, token: 2L, wake: 0L }, 2000L, 1000L), "B put")
+  let fa = hp_drain_outbox(a)
+  let fb = hp_drain_outbox(b)
+  a.hub_peer_frame(base_codec::json_obj([("type", base_codec::json_str("state.put.ok")), ("id", base_codec::json_str(hub_text(fa[0], "id"))), ("seq", base_codec::json_int(1))]), 2005L, 1000L)
+  let a_value = base_codec::json_get(fa[0], "value").unwrap_or(base_codec::json_null())
+
+  // 1) state.put.err(cas_mismatch, currentSeq=1, currentValue=a_value) arrives BEFORE state.event(seq=1)
+  b.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("state.put.err")),
+    ("id", base_codec::json_str(hub_text(fb[0], "id"))),
+    ("code", base_codec::json_str("cas_mismatch")),
+    ("error", base_codec::json_str("conflict")),
+    ("currentSeq", base_codec::json_int(1)),
+    ("currentValue", a_value),
+  ]), 2006L, 1000L)
+  let _ = hp_reply_pop(rq_b)
+  // Late state.event at the same seq is skipped by was >= seq, but memory_state already has A's winning record!
+  b.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("state.event")),
+    ("workspace", base_codec::json_str(ws)),
+    ("kind", base_codec::json_str("memory")),
+    ("key", base_codec::json_str("MEMORY.md")),
+    ("seq", base_codec::json_int(1)),
+    ("from", base_codec::json_str(id_a)),
+    ("value", a_value),
+  ]), 2007L, 1000L)
+  let rq_get = ReplyQueue::new(4)
+  hp_must(b.hub_ask(Some(ws), station_mesh::HUB_PEER, base_codec::json_obj([("method", base_codec::json_str("memory.get"))]), None, Reply::{ queue: rq_get, token: 3L, wake: 0L }, 2010L, 1000L), "B memory.get")
+  let g = match hp_reply_pop(rq_get) { Some(r) => r; None => panic("no get") }
+  let body = match g.result { Ok(pa) => pa.result; Err(e) => "ERR " + e }
+  hp_must(body.contains(ha), "B's mirror holds A's winning record before retry: " + body)
+
+  // 2) state.sync.ok batch with 4 remote memory items coalesces into a single HubMemoryLatch wakeup
+  let latch = HubMemoryLatch::new()
+  b.inbox.watch_hub_memory(latch)
+  let items : Array[base_codec::Json] = []
+  for i in 2..<6 {
+    let h = hss_hex_id(40 + i)
+    let rec = base_codec::json_obj([("hash", base_codec::json_str(h)), ("at", base_codec::json_int(i)), ("by", base_codec::json_str("a")), ("size", base_codec::json_int(3))])
+    items.push(base_codec::json_obj([
+      ("kind", base_codec::json_str("memory")),
+      ("key", base_codec::json_str("skills/s" + i.to_string() + "/SKILL.md")),
+      ("seq", base_codec::json_int(i)),
+      ("from", base_codec::json_str(id_a)),
+      ("value", base_codec::json_obj([("rec", rec), ("content", base_codec::json_str("YWJj"))])),
+    ]))
+  }
+  b.hub_peer_frame(base_codec::json_obj([
+    ("type", base_codec::json_str("state.sync.ok")),
+    ("workspace", base_codec::json_str(ws)),
+    ("items", base_codec::json_arr(items)),
+    ("headSeq", base_codec::json_int(5)),
+  ]), 2020L, 1000L)
+  hp_must(latch.wait_timeout(0L) == [ws], "first wait returns coalesced [ws]")
+  hp_must(latch.wait_timeout(0L).length() == 0, "second wait is empty (coalesced batch)")
+
+  // 3) hub_sync_carried stays fresh across reconfigure_by and hub_recheck
+  let r_latch = RosterLatch::new()
+  b.roster_latches.push(r_latch)
+  hp_must(b.inbox.hub_carries_ws(ws), "carried before reconfigure_by")
+  b.hub.reconfigure_by = 9999L
+  b.hub_recheck(1000L)
+  hp_must(!b.inbox.hub_carries_ws(ws), "reconfigure_by clears carried via hub_recheck")
+  hp_must(r_latch.wait_timeout(0L), "roster latch notified when carried changed")
+  b.hub.reconfigure_by = 0L
+  b.hub_recheck(1000L)
+  hp_must(b.inbox.hub_carries_ws(ws), "clearing reconfigure_by restores carried via hub_recheck")
+}

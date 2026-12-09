@@ -1,12 +1,18 @@
 import "base_codec"
 import "jscase"
 import "sql_db"
+import "station_rules_bridge"
 import "station_vault"
 import "vault"
 
 fn current_listing(db : sql_db::Db, ws : String, g : Lease) -> Result[Item, GrantError] {
-  let (item, members) = locked_item(db, ws, g.vault, g.item)?
-  if !members.contains(g.signer) { return Err(Refused(403,"vault membership changed")) }
+  let item = if g.cross_ws != "" {
+    cross_item(db, ws, g.session, g.vault, g.item, g.cross_ws, g.cross_owner)?
+  } else {
+    let (local, members) = locked_item(db, ws, g.vault, g.item)?
+    if !members.contains(g.signer) { return Err(Refused(403,"vault membership changed")) }
+    local
+  }
   if item.lasts != "" && scope_rank(item.lasts) < scope_rank(g.scope_name) {
     return Err(Refused(403, "item scope changed"))
   }
@@ -14,8 +20,9 @@ fn current_listing(db : sql_db::Db, ws : String, g : Lease) -> Result[Item, Gran
   Ok(item)
 }
 
-pub fn VaultActor::claim_locked(self : VaultActor, caller : Caller, home : String, id : String, mode : String, now : Int64) -> Result[RunGrant, GrantError] {
+pub fn VaultActor::claim_locked(self : VaultActor, caller : Caller, home : String, id : String, mode : String, now : Int64, browser_resume : Bool = false) -> Result[RunGrant, GrantError] {
   with_held(self, fn(db : sql_db::Db, entries : Map[String, Held]) -> Result[RunGrant, GrantError] {
+    if !browser_resume { self.handover_frozen_err()? }
     let session = authenticate(db, caller, home)?
     let key = held_key(caller.workspace, id)
     let (record, until, uses) = match entries.get(key) {
@@ -25,18 +32,26 @@ pub fn VaultActor::claim_locked(self : VaultActor, caller : Caller, home : Strin
     if record.session != session { return Err(Refused(403, "another session's grant")) }
     if now >= until {
       entries.remove(key)
+      self.unindex_held_grant(key, record.session)
       return Err(Refused(403, "this grant ran out: ask again"))
     }
     if record.mode != mode { return Err(Refused(403, "grant mode mismatch")) }
-    if record.once && uses != 0 { return Err(Refused(403, "once grant already used")) }
+    if browser_resume {
+      if mode != "browser" || uses == 0 { return Err(Refused(403, "the browser grant has no use to resume")) }
+    } else if record.once && uses != 0 { return Err(Refused(403, "once grant already used")) }
     let item = current_listing(db, caller.workspace, record)?
     let variable = field(item.listing,"env")
     if variable != "" && !station_vault::is_valid_env_name(variable) { return Err(Refused(400,"invalid item environment variable")) }
-    let next = if record.idle_sec > 0L { now + record.idle_sec } else { until }
-    entries.set(key, Held::Granted(record, next, uses+1))
+    let next = if !browser_resume && record.idle_sec > 0L { now + record.idle_sec } else { until }
+    if !browser_resume {
+      self.store_held_grant(entries, key, record, next, uses + 1)
+    }
+    let timeout_json = if record.idle_sec > 0L {
+      base_codec::json_stringify(base_codec::json_obj([("kind",text("idle")),("seconds",base_codec::json_int64(record.idle_sec))]))
+    } else { "" }
     Ok(RunGrant::{
       id: id, mode: mode, hosts: record.hosts, locked:true, signer:record.signer,device:record.device,sign_key:record.sign_key, secret: record.secret, variable:variable,filename:record.filename, username:record.username, version: key, until: next,
-      run_on: "", run_on_name: "", secret_json: "", timeout_json: "",
+      run_on: record.run_on, run_on_name: record.run_on_name, secret_json: base_codec::json_stringify(lease_secret_json(record)), timeout_json,
       extra_scrub: empty_imm_strings(),
     })
   })
@@ -54,6 +69,25 @@ pub fn VaultActor::locked_active(self : VaultActor, caller : Caller, home : Stri
   result.unwrap_or(false)
 }
 
+pub fn VaultActor::renew_locked(self : VaultActor, caller : Caller, home : String, run : RunGrant, now : Int64) -> Option[Int64] {
+  let result = with_held(self, fn(db : sql_db::Db, entries : Map[String, Held]) -> Result[Option[Int64], GrantError] {
+    self.handover_frozen_err()?
+    let session = authenticate(db, caller, home)?
+    let key = held_key(caller.workspace, run.id)
+    match entries.get(key) {
+      Some(Granted(g, exp, uses)) if run.version == key && session == g.session && exp > now && current_listing(db, caller.workspace, g).is_ok() => {
+        let next = if g.idle_sec > 0L && now + g.idle_sec > exp { now + g.idle_sec } else { exp }
+        if next != exp {
+          self.store_held_grant(entries, key, g, next, uses)
+        }
+        Ok(Some(next))
+      }
+      _ => Ok(None)
+    }
+  })
+  result.unwrap_or(None)
+}
+
 pub fn VaultActor::release_locked(self : VaultActor, caller : Caller, home : String, id : String) -> Result[Bool, GrantError] {
   with_held(self, fn(db : sql_db::Db, entries : Map[String, Held]) -> Result[Bool, GrantError] {
     let session = authenticate(db, caller, home)?
@@ -61,6 +95,7 @@ pub fn VaultActor::release_locked(self : VaultActor, caller : Caller, home : Str
     match entries.get(key) {
       Some(Granted(g, _, _)) if g.session == session => {
         entries.remove(key)
+        self.unindex_held_grant(key, g.session)
         Ok(true)
       }
       _ => Ok(false)
@@ -77,6 +112,12 @@ pub fn VaultActor::revoke_locked(self : VaultActor, ws : String, viewer : String
   with_held(self, fn(db : sql_db::Db, entries : Map[String, Held]) -> Result[Bool, GrantError] {
     let key = held_key(ws, id)
     let lease = match entries.get(key) { Some(Granted(g, _, _)) => g; _ => return Ok(false) }
+    if lease.cross_ws != "" {
+      if lease.signer != viewer { return Err(Refused(403, "vault membership required")) }
+      entries.remove(key)
+      self.unindex_held_grant(key, lease.session)
+      return Ok(true)
+    }
     let row = match db.first("SELECT body FROM vaults WHERE ws=? AND id=?", [text(ws), text(lease.vault)]) {
       Ok(Some(r)) => r
       Ok(None) => return Err(Refused(403, "vault membership required"))
@@ -87,8 +128,71 @@ pub fn VaultActor::revoke_locked(self : VaultActor, ws : String, viewer : String
       return Err(Refused(403, "vault membership required"))
     }
     entries.remove(key)
+    self.unindex_held_grant(key, lease.session)
     Ok(true)
   })
+}
+
+// End a session (archived or removed): forget its in-memory grants in deterministic order,
+// delete its plain vault_grants via `vault_grants_session` index, and expire its pending
+// requests via `vault_pending_session_v5` (keeper.ts `end` + secrets.ts sessionRemoved).
+pub fn VaultActor::end_session(self : VaultActor, session : String) -> Array[String] {
+  if session == "" { return [] }
+  let forgotten : Array[String] = []
+  let by = self.handover.by_session.lock()
+  let mem_keys : Array[String] = match by.get(session) {
+    Some(xs) => {
+      let copy : Array[String] = []
+      for k in xs { copy.push(k) }
+      let _ = by.remove(session)
+      copy
+    }
+    None => []
+  }
+  self.handover.by_session.unlock()
+  if mem_keys.length() > 0 {
+    let entries = self.held.lock()
+    for k in mem_keys {
+      match entries.get(k) {
+        Some(Granted(g, _, _)) if g.session == session => {
+          let _ = entries.remove(k)
+          forgotten.push(k)
+        }
+        _ => ()
+      }
+    }
+    self.held.unlock()
+    let order = self.handover.held_order.lock()
+    for k in mem_keys {
+      let _ = order.remove(k)
+    }
+    self.handover.held_order.unlock()
+  }
+  match sql_db::Db::attach(self.path) {
+    Ok(db) => {
+      let _ = end_session_in_db(db, session, forgotten)
+      db.close()
+    }
+    Err(_) => ()
+  }
+  forgotten
+}
+
+fn end_session_in_db(db : sql_db::Db, session : String, forgotten : Array[String]) -> Result[Unit, sql_db::SqlError] {
+  let rows = db.all("SELECT ws, id FROM vault_grants WHERE session = ? ORDER BY rowid", [text(session)])?
+  for r in rows {
+    let ws = row_text(r, "ws")
+    let id = row_text(r, "id")
+    let n = db.run("DELETE FROM vault_grants WHERE ws = ? AND id = ?", [text(ws), text(id)])?
+    if n > 0 { forgotten.push(held_key(ws, id)) }
+  }
+  let _ = db.run("DELETE FROM vault_cross_listings WHERE session = ?", [text(session)])?
+  let _ = expire_session_pending(db, session)?
+  Ok(())
+}
+
+pub fn VaultDoor::end_session(self : VaultDoor, session : String) -> Unit {
+  let _ = self.actor.end_session(session)
 }
 
 // Member denial applies to pending use, save, describe, remove, browse, or cross requests
@@ -102,6 +206,7 @@ pub fn VaultActor::deny_locked(
   d : base_codec::Json,
   viewer_email : String = "",
   now : Int64 = 0L,
+  personal_only : Bool = false,
 ) -> Result[Unit, GrantError] {
   if !valid_workspace(ws) || ws != field(d, "ws") || lock.ws != ws || integer(d, "v") != Some(1L) {
     return Err(Refused(403, "invalid workspace denial"))
@@ -115,7 +220,7 @@ pub fn VaultActor::deny_locked(
     db.tx_err(fn(tx : sql_db::Db) -> Result[Unit, GrantError] {
       let row = match tx.first("SELECT body, session FROM vault_requests WHERE ws=? AND id=? AND status='pending'", [text(ws), text(id)]) {
         Ok(Some(r)) => r
-        Ok(None) => return Err(Refused(409, "request ended"))
+        Ok(None) => return Err(absent_request(tx, ws, id, "request ended"))
         Err(_) => return Err(Storage)
       }
       let r = from_row(row, "body")?
@@ -128,10 +233,29 @@ pub fn VaultActor::deny_locked(
       let owner_only = is_save || is_browse || is_cross
       if owner_only {
         let req_owner = jscase::lower(field(r, "owner"))
-        if req_owner == "" || email_lc != req_owner {
+        if req_owner == "" || email_lc == "" || email_lc != req_owner {
           return Err(Refused(403, "only the person it is kept for decides it"))
         }
-        if !signer_allowed(lock, [viewer], d, "stillfail-vault-deny/1") {
+        let mut has_device = false
+        for dev in lock.devices.values() {
+          if dev.sub == viewer { has_device = true; break }
+        }
+        if !has_device {
+          for ei in 0..<lock.extra_devices.length() {
+            if lock.extra_devices[ei].1.sub == viewer { has_device = true; break }
+          }
+        }
+        let sig_ok = if signer_allowed(lock, [viewer], d, "stillfail-vault-deny/1") {
+          true
+        } else if personal_only && !has_device {
+          // Personal-lock workspace before any personal lock of this member is heard:
+          // accept a refusal validly signed by any Ed25519 key of theirs (decided by their credential).
+          let sig_key = match base_codec::json_get(d, "sig") { Some(s) => field(s, "key"); None => "" }
+          sig_key != "" && station_vault::record_signed_ok(station_rules_bridge::base_to_form(d), "stillfail-vault-deny/1")
+        } else {
+          false
+        }
+        if !sig_ok {
           return Err(Refused(403, "a refusal is signed by one of their devices in the lock"))
         }
       } else if is_describe || is_remove {

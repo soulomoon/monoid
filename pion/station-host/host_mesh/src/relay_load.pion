@@ -2,29 +2,105 @@ import "base_codec"
 import "host_shim"
 import "mesh_door"
 import "station_common"
+import "station_mesh"
+import "station_sys"
+
+/// Minimum interval between end-to-end `iroh.probeRelay` RTT samples for the same home relay after success (10 min).
+/// `iroh.relayStatus` still runs every 60 s in memory so `relay_conflict` stays immediate without creating
+/// an ephemeral relay endpoint every minute.
+let RELAY_LOAD_PROBE_MS : Int64 = 600000L
+/// Retry backoff after a failed `iroh.probeRelay` sample for the same home relay (2 min).
+let RELAY_LOAD_PROBE_RETRY_MS : Int64 = 120000L
 
 struct RelaySample {
   mut endpoint : Int64
   mut next : Int64
+  mut next_watch : Int64
+  mut next_probe : Int64
+  mut probed_home : String
   mut status : Int64
   mut probe : Int64
   mut probe_at : Int64
+  mut probe_url : String
   mut home : String
   mut ping_relay : String
   mut round_trip : Int64
+  ranker : station_mesh::RelayRanker
+  mut watch : station_mesh::ProbeWatch
+  mut watch_loaded : Bool
+  mut last_status : Array[station_mesh::RelayStatusRow]
+  mut last_relay_reach_at : Option[Int64]
+  mut probe_queue : Array[String]
+  mut recover_count : Int
+  mut restart_front_requested : Int
+  ping_inflight : Map[Int64, (String, Int64)]
+  ping_results : Map[String, Option[Int64]]
+  mut ping_secs : Int64
 }
 
 fn RelaySample::new() -> RelaySample {
-  RelaySample::{endpoint:-1L,next:0L,status:0L,probe:0L,probe_at:0L,home:"",ping_relay:"",round_trip:0L}
+  RelaySample::{
+    endpoint: -1L,
+    next: 0L,
+    next_watch: 0L,
+    next_probe: 0L,
+    probed_home: "",
+    status: 0L,
+    probe: 0L,
+    probe_at: 0L,
+    probe_url: "",
+    home: "",
+    ping_relay: "",
+    round_trip: 0L,
+    ranker: station_mesh::RelayRanker::new(),
+    watch: station_mesh::ProbeWatch::new(0L),
+    watch_loaded: false,
+    last_status: [],
+    last_relay_reach_at: None,
+    probe_queue: [],
+    recover_count: 0,
+    restart_front_requested: 0,
+    ping_inflight: Map::new(),
+    ping_results: Map::new(),
+    ping_secs: 0L,
+  }
+}
+
+pub fn PlaneInbox::set_restart_front_fd(self : PlaneInbox, fd : Int) -> Unit {
+  self.restart_front_fd.store(fd)
+}
+
+fn relay_recover_file(data : String) -> String {
+  if data == "" { "" } else { data + "/run/relay-probe-recover.json" }
+}
+
+fn load_relay_recover_file(path : String) -> Option[station_mesh::RecoverState] {
+  if path == "" { return None }
+  match station_sys::read_file_strict_capped(path, 4096L) {
+    Ok(b) => station_mesh::parse_recover_state_json(b.to_string())
+    Err(_) => None
+  }
+}
+
+fn save_relay_recover_file(data : String, state : Option[station_mesh::RecoverState]) -> Unit {
+  let path = relay_recover_file(data)
+  if path == "" { return }
+  match state {
+    None => { let _ = station_sys::unlink(path) }
+    Some(st) => {
+      let _ = station_sys::mkdir_p(data + "/run")
+      let _ = station_sys::write_file_atomic(path, station_mesh::recover_state_to_json(st).to_bytes(), mode=384)
+    }
+  }
 }
 
 fn Plane::publish_relay_load(self : Plane) -> Unit {
   let relay = self.net.relay_sample
   let home = if relay.home == "" { base_codec::json_null() } else { base_codec::json_str(relay.home) }
   let ping = if relay.ping_relay == "" { base_codec::json_null() } else {
-    base_codec::json_obj([("relay",base_codec::json_str(relay.ping_relay)),("ms",base_codec::json_int64(relay.round_trip))])
+    base_codec::json_obj([("relay", base_codec::json_str(relay.ping_relay)), ("ms", base_codec::json_int64(relay.round_trip))])
   }
-  let load = if relay.endpoint < 0L { base_codec::json_null() } else { base_codec::json_obj([("home",home),("ping",ping)]) }
+  let load = if relay.endpoint < 0L { base_codec::json_null() } else { base_codec::json_obj([("home", home), ("ping", ping)]) }
   let raw = base_codec::json_stringify(load)
   let _ = self.inbox.relay_load.lock()
   self.inbox.relay_load.set(raw)
@@ -37,15 +113,152 @@ pub fn PlaneInbox::host_relay_load(self : PlaneInbox) -> base_codec::Json {
   decoded(raw)
 }
 
+fn Plane::note_relay_reach(self : Plane, now_ms : Int64) -> Unit {
+  self.net.relay_sample.last_relay_reach_at = Some(now_ms)
+}
+
+fn Plane::ensure_probe_watch_loaded(self : Plane, now_ms : Int64) -> Unit {
+  let relay = self.net.relay_sample
+  if relay.watch_loaded { return }
+  relay.watch_loaded = true
+  relay.watch = station_mesh::ProbeWatch::new(now_ms)
+  let kept = load_relay_recover_file(relay_recover_file(self.ways_sync.relay.data))
+  relay.watch.load_recover(kept)
+}
+
+fn Plane::issue_next_relay_probe(self : Plane, now : Int64) -> Unit {
+  let relay = self.net.relay_sample
+  if relay.endpoint < 0L || relay.probe_queue.length() == 0 { return }
+  let url = relay.probe_queue[0]
+  let next_q : Array[String] = []
+  for i in 1..<relay.probe_queue.length() { next_q.push(relay.probe_queue[i]) }
+  relay.probe_queue = next_q
+  relay.probe_url = url
+  relay.probe_at = now
+  relay.probe = self.issue(mesh_door::ShellEnvelope::{
+    op: "iroh.probeRelay",
+    args: base_codec::json_obj([("id", base_codec::json_int64(relay.endpoint)), ("url", base_codec::json_str(url))]),
+    bytes: None,
+  })
+}
+
+fn Plane::all_ours_off(self : Plane, secs : Int64) -> Bool {
+  let ms = self.client.store.memberships(secs.to_double())
+  if ms.length() == 0 { return false }
+  let eff = self.effective_ways(secs)
+  for m in ms {
+    match eff.record(m.workspace) {
+      Some(r) => if !station_common::str_array_contains(r.off, "ours") { return false }
+      None => return false
+    }
+  }
+  true
+}
+
+/// Runs one 30 s relay rank + end-to-end probe tick wired into `Plane` (`relays.ts` `keepRelays`).
+fn Plane::relay_watch_check(
+  self : Plane,
+  now_ms : Int64,
+  secs : Int64,
+  rank_measure : (Array[String]) -> Array[station_mesh::RelayRankSample],
+  seq_ping : (String) -> (Bool, Option[Int64]),
+) -> Unit {
+  if self.net.endpoint < 0L { return }
+  self.ensure_probe_watch_loaded(now_ms)
+  let relay = self.net.relay_sample
+  let ours = self.bind_relays(secs)
+  let home = if relay.home != "" { Some(relay.home) } else if ours.length() > 0 { Some(ours[0]) } else { None }
+  let all_off = self.all_ours_off(secs)
+  let ep = self.net.endpoint
+  let outcome = relay.ranker.check_tick(
+    now_ms,
+    ours,
+    home,
+    true,
+    all_off,
+    rank_measure,
+    seq_ping,
+    apply_public_relays=fn(on : Bool) -> Bool {
+      let _ = self.issue(mesh_door::ShellEnvelope::{
+        op: "iroh.publicRelays",
+        args: base_codec::json_obj([("id", base_codec::json_int64(ep)), ("on", base_codec::json_bool(on))]),
+        bytes: None,
+      })
+      true
+    },
+  )
+  match outcome.pinged {
+    Some((r, ms)) => {
+      relay.ping_relay = r
+      relay.round_trip = ms
+      self.publish_relay_load()
+    }
+    None => ()
+  }
+  if relay.probe != 0L { return }
+  match relay.watch.begin_tick(now_ms, outcome.up, outcome.reachable, outcome.rest, ours, relay.last_status, relay.last_relay_reach_at) {
+    Skip(cleared) => if cleared { save_relay_recover_file(self.ways_sync.relay.data, None) }
+    Probe(candidates) => {
+      relay.probe_queue = candidates
+      self.issue_next_relay_probe(now_ms)
+    }
+  }
+}
+
+/// Non-blocking 30 s production tick driven by `Plane::mesh_tick` (`relays.ts` `keepRelays`):
+/// issues real `GET <relay>/generate_204` HTTP pings via shell `fetch` so `RelayRanker` ranks by
+/// measured RTT and detects all-relays-unreachable (never fabricating 1 ms readings).
+fn Plane::relay_watch_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  let relay = self.net.relay_sample
+  if self.net.endpoint < 0L || now < relay.next_watch { return }
+  if relay.ping_inflight.length() > 0 { return }
+  // timer: 30 s relay ranker and end-to-end probe watch tick
+  relay.next_watch = now + 30000L
+  let ours = self.bind_relays(secs)
+  if ours.length() == 0 {
+    self.relay_watch_check(
+      now,
+      secs,
+      fn(_urls : Array[String]) -> Array[station_mesh::RelayRankSample] { [] },
+      fn(_u : String) -> (Bool, Option[Int64]) { (false, None) },
+    )
+    return
+  }
+  relay.ping_results.clear()
+  relay.ping_secs = secs
+  for u in ours {
+    let url = if u.ends_with("/") { u + "generate_204" } else { u + "/generate_204" }
+    self.serial -= 1L
+    let id = self.serial
+    let args = base_codec::json_obj([
+      ("url", base_codec::json_str(url)),
+      ("method", base_codec::json_str("GET")),
+      ("headers", base_codec::json_arr([])),
+      ("timeoutMs", base_codec::json_int(5000)),
+    ])
+    host_shim::shell_call(id, "fetch", base_codec::json_stringify(args), None)
+    relay.ping_inflight.set(id, (u, now))
+  }
+}
+
 fn Plane::relay_sample_tick(self : Plane, now : Int64) -> Unit {
   let relay = self.net.relay_sample
   if relay.endpoint != self.net.endpoint {
     relay.endpoint = self.net.endpoint
     relay.next = now
+    relay.next_watch = now
+    relay.next_probe = 0L
+    relay.probed_home = ""
     relay.status = 0L
     relay.probe = 0L
+    relay.probe_url = ""
+    relay.probe_queue = []
+    relay.ping_inflight.clear()
+    relay.ping_results.clear()
     relay.home = ""
     relay.ping_relay = ""
+    relay.last_status = []
+    self.inbox.relay_conflict.store(0)
     self.publish_relay_load()
   }
   if relay.endpoint < 0L || relay.next > now { return }
@@ -53,41 +266,149 @@ fn Plane::relay_sample_tick(self : Plane, now : Int64) -> Unit {
   relay.next = now + 60000L
   relay.probe = 0L
   relay.status = self.issue(mesh_door::ShellEnvelope::{
-    op:"iroh.relayStatus",args:base_codec::json_obj([("id",base_codec::json_int64(relay.endpoint))]),bytes:None,
+    op: "iroh.relayStatus",
+    args: base_codec::json_obj([("id", base_codec::json_int64(relay.endpoint))]),
+    bytes: None,
   })
 }
 
-fn Plane::relay_sample_done(self : Plane, result : host_shim::ShellDone, now : Int64) -> Bool {
+fn parse_probe_result(result : host_shim::ShellDone) -> station_mesh::ProbeResult {
+  if result.error != "" {
+    if result.error.contains("no operation") || result.error.contains("not a function") {
+      return station_mesh::ProbeResult::Unsupported(result.error)
+    }
+    return station_mesh::ProbeResult::Failed(result.error)
+  }
+  let j = decoded(result.json)
+  if base_codec::json_get(j, "ok") is Some(Bool(true)) {
+    return station_mesh::ProbeResult::Ok
+  }
+  let stage = station_common::json_str_field(j, "stage").unwrap_or("unknown")
+  if stage == "probe_offline" {
+    return station_mesh::ProbeResult::Offline
+  }
+  station_mesh::ProbeResult::Failed(stage)
+}
+
+fn Plane::relay_sample_done(self : Plane, result : host_shim::ShellDone, now : Int64, w_opt : Option[World] = None) -> Bool {
   let relay = self.net.relay_sample
+  match relay.ping_inflight.get(result.id) {
+    Some((url, started_at)) => {
+      let _ = relay.ping_inflight.remove(result.id)
+      let status = station_common::json_int64_field(decoded(result.json), "status").unwrap_or(0L)
+      let bare = station_mesh::bare_relay_url(url)
+      if result.error == "" && status >= 200L && status < 400L {
+        let rtt = if now > started_at { now - started_at } else { 0L }
+        relay.ping_results.set(bare, Some(rtt))
+      } else {
+        relay.ping_results.set(bare, None)
+      }
+      if relay.ping_inflight.length() == 0 {
+        let measured = relay.ping_results
+        self.relay_watch_check(
+          now,
+          relay.ping_secs,
+          fn(urls : Array[String]) -> Array[station_mesh::RelayRankSample] {
+            let out : Array[station_mesh::RelayRankSample] = []
+            for u in urls {
+              out.push(station_mesh::RelayRankSample::{ relay: u, rtt_ms: measured.get(station_mesh::bare_relay_url(u)).unwrap_or(None) })
+            }
+            out
+          },
+          fn(u : String) -> (Bool, Option[Int64]) {
+            match measured.get(station_mesh::bare_relay_url(u)).unwrap_or(None) {
+              Some(ms) => (true, Some(ms))
+              None => (false, None)
+            }
+          },
+        )
+      }
+      return true
+    }
+    None => ()
+  }
   if relay.status != 0L && result.id == relay.status {
     relay.status = 0L
     if result.error != "" { return true }
     let value = decoded(result.json)
-    let rows = match value { Arr(a) => a; _ => match base_codec::json_get(value,"value") { Some(Arr(a)) => a; _ => [] } }
+    let rows = match value { Arr(a) => a; _ => match base_codec::json_get(value, "value") { Some(Arr(a)) => a; _ => [] } }
     relay.home = ""
+    let mut conflict = false
+    let parsed_rows : Array[station_mesh::RelayStatusRow] = []
     for row in rows {
-      if base_codec::json_get(row,"connected") is Some(Bool(true)) {
-        relay.home = station_common::json_str_field(row,"url").unwrap_or("")
-        if relay.home != "" { break }
+      let url = station_common::json_str_field(row, "url").unwrap_or("")
+      let conn = base_codec::json_get(row, "connected") is Some(Bool(true))
+      let conf = base_codec::json_get(row, "conflict") is Some(Bool(true))
+      if url != "" {
+        parsed_rows.push(station_mesh::RelayStatusRow::{ url: url, connected: conn, conflict: conf })
       }
+      if conf { conflict = true }
+      if relay.home == "" && conn { relay.home = url }
     }
+    relay.last_status = parsed_rows
+    self.inbox.relay_conflict.store(if conflict { 1 } else { 0 })
     self.publish_relay_load()
-    if relay.home != "" {
+    if relay.home != "" && (relay.probed_home != relay.home || relay.next_probe <= now) {
+      relay.probed_home = relay.home
+      relay.next_probe = now + RELAY_LOAD_PROBE_RETRY_MS
+      relay.probe_url = relay.home
       relay.probe_at = now
       relay.probe = self.issue(mesh_door::ShellEnvelope::{
-        op:"iroh.probeRelay",
-        args:base_codec::json_obj([("id",base_codec::json_int64(relay.endpoint)),("url",base_codec::json_str(relay.home))]),
-        bytes:None,
+        op: "iroh.probeRelay",
+        args: base_codec::json_obj([("id", base_codec::json_int64(relay.endpoint)), ("url", base_codec::json_str(relay.home))]),
+        bytes: None,
       })
     }
     return true
   }
   if relay.probe != 0L && result.id == relay.probe {
     relay.probe = 0L
-    if result.error == "" && base_codec::json_get(decoded(result.json),"ok") is Some(Bool(true)) {
-      relay.ping_relay = relay.home
-      relay.round_trip = now-relay.probe_at
+    let probed_url = relay.probe_url
+    relay.probe_url = ""
+    let pres = parse_probe_result(result)
+    if pres is Ok && probed_url != "" {
+      relay.ping_relay = probed_url
+      relay.round_trip = now - relay.probe_at
+      if probed_url == relay.home {
+        relay.next_probe = now + RELAY_LOAD_PROBE_MS
+      }
       self.publish_relay_load()
+    } else if probed_url == relay.home {
+      relay.next_probe = now + RELAY_LOAD_PROBE_RETRY_MS
+    }
+    if relay.watch_loaded {
+      match relay.watch.record_probe(now, probed_url, pres, relay.probe_queue) {
+        Next => self.issue_next_relay_probe(now)
+        Done(cleared) => {
+          relay.probe_queue = []
+          if cleared { save_relay_recover_file(self.ways_sync.relay.data, None) }
+        }
+        Recover(st) => {
+          relay.probe_queue = []
+          save_relay_recover_file(self.ways_sync.relay.data, Some(st))
+          relay.recover_count += 1
+          self.said.push("the endpoint failed its end-to-end probes through a relay that answers; recovering it")
+          if self.front.is_some() {
+            let rfd = self.inbox.restart_front_fd.load()
+            if rfd >= 0 {
+              match w_opt {
+                Some(w) => { let _ = tcp_write(w, rfd, "{\"restartFront\":true}\n") }
+                None => ()
+              }
+              relay.restart_front_requested += 1
+            } else {
+              // Front without a launcher control channel: close the front's wedged endpoint so it rebinds cleanly.
+              self.front_ask(0L, "close", [])
+            }
+          } else if self.net.endpoint >= 0L {
+            let _ = self.issue(mesh_door::direct_iroh_close(self.net.endpoint))
+            self.net.endpoint = -1L
+            self.net.accepting = 0L
+            self.inbox.listening.store(0)
+            self.net.retry = now
+          }
+        }
+      }
     }
     return true
   }

@@ -213,7 +213,7 @@ export const made: { count: number } = { count: 0 };
 export function inForce(ws: string, entries: readonly Entry[], chains: ReadonlyMap<string, readonly Entry[]>, bodies: readonly unknown[], nowMs: number, name: (key: string) => string | undefined = () => undefined, ownSub: string | null = null): InForce {
   made.count++;
   const root = movedRoot(entries);
-  if (root === null) return { said: "chain", root: null, f: fold(entries) };
+  if (root === null) return linearOf(ws, entries, chains, Math.floor(nowMs / 1000), ownSub);
   const now = Math.floor(nowMs / 1000);
   const out = rules.state4_carried_js(ws, carriedOf(entries), [...chains.values()], bodies, now, crypto) as J;
   // (a state the rules cannot make of what is kept is none: nobody is listed)
@@ -223,24 +223,14 @@ export function inForce(ws: string, entries: readonly Entry[], chains: ReadonlyM
   f.disabled = out.on === "off";
   for (const [sub, m] of arr(s.members)) f.members.set(sub, { email: String(m?.email ?? ""), role: String(m?.role ?? "") });
   for (const [sub, g] of arr(s.persons)) f.persons.set(sub, g);
-  for (const [id, d] of arr(s.devices)) {
-    const dev: J = { id, sub: d.sub, kind: d.kind, label: d.label };
-    if (typeof d.sign_key === "string") dev.sign_key = d.sign_key;
-    // (one the chain as it moved still says: its person's log never put it on)
-    if (d.by === "chain") dev.by = "chain";
-    if (typeof d.exp === "number") dev.exp = d.exp;
-    f.devices.set(id, dev);
-  }
+  for (const [id, d] of arr(s.devices)) f.devices.set(id, deviceOf(d));
   // Preserve every colliding cross-member device entry in `f.extraDevices`; when `ownSub` is given, also prefer
   // `ownSub`'s own slot in `f.devices` (moving any displaced entry into `f.extraDevices` so nothing is lost).
   const extraDevs: J[] = [];
   for (const row of arr(s.extraDevices)) {
     const d = row?.device;
     if (!d || typeof d.id !== "string") continue;
-    const dev: J = { id: d.id, sub: d.sub, kind: d.kind, label: d.label };
-    if (typeof d.sign_key === "string") dev.sign_key = d.sign_key;
-    if (d.by === "chain") dev.by = "chain";
-    if (typeof d.exp === "number") dev.exp = d.exp;
+    const dev = deviceOf(d);
     if (ownSub !== null && d.sub === ownSub) {
       const displaced = f.devices.get(d.id);
       if (displaced !== undefined) extraDevs.push(displaced);
@@ -251,7 +241,26 @@ export function inForce(ws: string, entries: readonly Entry[], chains: ReadonlyM
   }
   if (extraDevs.length > 0) f.extraDevices = extraDevs;
   for (const [key] of arr(s.stations)) f.stations.set(key, name(key) || key.slice(0, 8));
-  // (when each device was put on: the `at` of the entry of its person's log that put it on last)
+  addedOn(f, chains);
+  // (one the chain as it moved still says: when the chain put it on)
+  const was = fold(entries);
+  for (const [id, d] of f.devices) if (d.by === "chain" && was.added.has(id)) f.added.set(id, was.added.get(id)!);
+  return { said: f.disabled ? "off" : "on", root, f, settings: { origins: arr(s.origins).map(String), rp_id: String(s.rp_id ?? ""), cloud_keys: s.cloud_keys ?? null }, checked: checkedOf(out, ownSub) };
+}
+
+/// A device of a state the rules made, as `Folded` lists it.
+function deviceOf(d: J): J {
+  const dev: J = { id: d.id, sub: d.sub, kind: d.kind, label: d.label };
+  if (typeof d.sign_key === "string") dev.sign_key = d.sign_key;
+  // (one the chain as it moved still says: its person's log never put it on)
+  if (d.by === "chain") dev.by = "chain";
+  if (typeof d.exp === "number") dev.exp = d.exp;
+  return dev;
+}
+
+/// When each device of a person's log `f` binds its person by was put on: the `at` of the entry of that log that put it
+/// on last.
+function addedOn(f: Making, chains: ReadonlyMap<string, readonly Entry[]>): void {
   for (const g of new Set(f.persons.values())) {
     const at = new Map<string, number>();
     const ids = new Map<string, string>();
@@ -272,8 +281,69 @@ export function inForce(ws: string, entries: readonly Entry[], chains: ReadonlyM
     }
     for (const [id, t] of at) if (f.persons.get(f.devices.get(id)?.sub) === g) f.added.set(id, t);
   }
-  // (one the chain as it moved still says: when the chain put it on)
-  const was = fold(entries);
-  for (const [id, d] of f.devices) if (d.by === "chain" && was.added.has(id)) f.added.set(id, was.added.get(id)!);
-  return { said: f.disabled ? "off" : "on", root, f, settings: { origins: arr(s.origins).map(String), rp_id: String(s.rp_id ?? ""), cloud_keys: s.cloud_keys ?? null }, checked: checkedOf(out, ownSub) };
+}
+
+/// `entries` folded by the rules (`fold_held_js`: `{state, rules}` or `{error}`), kept by their array while it is the
+/// same chain, its length and last entry as they were (as `carriedOf` keeps a moved one): a member's log one entry
+/// longer reads the chain held, unchanged, again, and checks none of its signatures again.
+const heldKept = new WeakMap<readonly Entry[], { length: number; last: Entry | undefined; out: J }>();
+function heldOf(entries: readonly Entry[]): J {
+  const was = heldKept.get(entries);
+  if (was !== undefined && was.length === entries.length && was.last === entries[entries.length - 1]) return was.out;
+  const out = rules.fold_held_js(entries, null, crypto) as J;
+  heldKept.set(entries, { length: entries.length, last: entries[entries.length - 1], out });
+  return out;
+}
+
+/// The settings a chain says, checked as the rules fold it (its genesis's, then each owner's `cloud_keys` and `settings`
+/// after it): null where it does not fold.
+export function chainSettings(entries: readonly Entry[]): Settings | null {
+  const out = heldOf(entries);
+  if ("error" in out) return null;
+  return { origins: arr(out.state.origins).map(String), rp_id: String(out.state.rp_id ?? ""), cloud_keys: out.state.cloud_keys ?? null };
+}
+
+/// A chain that moved nowhere, as the stations read it (station/src/cloud/state.ts `linearOf`, rules/src/lock/linear.mbt
+/// `resolve_linear_persons`): folded, and where it binds members to their own logs (`person`, as the rules hold the
+/// bindings: a later one signed by a device their log no longer has counts for nothing), each bound member's devices as
+/// the rules give them: the app devices their log held here (`chains`) says at `now`, none of the chain's copies; the
+/// web pages it approves; and those the chain names that an app device on their log put on (or put on before they were
+/// bound), none their log took off. One whose log is not held here has no app device listed until it comes. A member
+/// bound to none keeps what the chain says of them, as folded. `checked`: that state as the rules give it for the vaults
+/// (vault/lock-check.ts `checkedOf`), as a station's vaults go by it. A chain that binds nobody, is turned off or does not
+/// check out: folded alone, as before.
+function linearOf(ws: string, entries: readonly Entry[], chains: ReadonlyMap<string, readonly Entry[]>, now: number, ownSub: string | null): InForce {
+  const folded = fold(entries);
+  if (folded.disabled || folded.persons.size === 0) return { said: "chain", root: null, f: folded };
+  const held = heldOf(entries);
+  if ("error" in held) return { said: "chain", root: null, f: folded };
+  const out = rules.linear_js(held.rules, entries, [...chains.values()], now, crypto) as J;
+  if ("error" in out) return { said: "chain", root: null, f: folded };
+  const persons = new Map<string, string>(arr(out.state.persons) as [string, string][]);
+  // (bound as the rules hold it, and anyone the fold binds: the chain's own devices of either go by the rules alone)
+  const bound = (sub: unknown) => typeof sub === "string" && folded.members.has(sub) && (persons.has(sub) || folded.persons.has(sub));
+  const f: Making = { ...none(), members: new Map(folded.members), stations: new Map(folded.stations), persons };
+  for (const [id, d] of folded.devices) {
+    if (bound(d?.sub)) continue;
+    f.devices.set(id, d);
+    if (folded.added.has(id)) f.added.set(id, folded.added.get(id)!);
+  }
+  const extra: J[] = [];
+  const put = (d: J) => {
+    if (!bound(d?.sub) || typeof d.id !== "string") return;
+    const dev = deviceOf(d);
+    const had = f.devices.get(d.id);
+    if (had === undefined) f.devices.set(d.id, dev);
+    else if (ownSub !== null && d.sub === ownSub && had.sub !== ownSub) {
+      extra.push(had);
+      f.devices.set(d.id, dev);
+    } else extra.push(dev);
+  };
+  for (const [, d] of arr(out.state.devices)) put(d);
+  for (const row of arr(out.state.extraDevices)) put(row?.device);
+  if (extra.length > 0) f.extraDevices = extra;
+  // (one of the chain's own kept for them: when the chain put it on)
+  for (const [id, d] of f.devices) if (bound(d?.sub) && !f.added.has(id) && folded.added.has(id) && folded.devices.get(id)?.sub === d.sub) f.added.set(id, folded.added.get(id)!);
+  addedOn(f, chains);
+  return { said: "chain", root: null, f, checked: checkedOf(out, ownSub) };
 }

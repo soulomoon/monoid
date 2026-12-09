@@ -54,7 +54,7 @@ async function tsGroups(dir) {
     "const get = (v: unknown, k: string): J => getU(v, k);",
     "const str = (v: J): string | null => (typeof v === 'string' ? v : null);",
     "const u64 = (v: J): number | null => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null);",
-    "const chatDerive = { asks: (raw: J) => raw?.asks === 1 };",
+    "const chatDerive = { asks: (raw: J) => raw?.asks === 1, tone: (raw: J) => raw?.tone ?? null };",
     slice(projects, "const defaultCollate", "/// Single-page UTF-8 byte budget"),
     "type ChatFilter = { unread?: boolean; project?: string; unclassified?: boolean; tag?: string; groupBy?: 'time' | 'project' };",
     slice(views, "type GroupCounts =", "/// The list with its first `window` rows"),
@@ -226,20 +226,62 @@ function tsWindow(sql, f, first, threads = []) {
     // (the counts read `chat_listed`, as Pion's do: its plan said below)
     total += Number(sql.all(counted.sql, counted.params(tq))[0][0]);
     if (f.groupBy === "project") {
-      const g = f.unread === true
-        ? f.tag !== undefined ? CHAT_READS.groupSummaryTagUnread : CHAT_READS.groupSummaryUnread
-        : f.tag !== undefined ? CHAT_READS.groupSummaryTag : CHAT_READS.groupSummary;
-      for (const gr of sql.all(g.sql, g.params(tq))) {
-        const key = Number(gr[0]) === 1 ? "unclassified" : `project:${typeof gr[1] === "string" ? gr[1] : ""}`;
-        let acc = groupTotals.get(key);
-        if (acc === undefined) groupTotals.set(key, (acc = { chatCount: 0, runningCount: 0, alertCount: 0, askingCount: 0, unreadCount: 0, latestActiveAt: 0 }));
-        acc.chatCount += Number(gr[2] ?? 0);
-        acc.runningCount += Number(gr[3] ?? 0);
-        acc.askingCount += Number(gr[4] ?? 0);
-        acc.unreadCount += Number(gr[5] ?? 0);
-        const at = Number(gr[6] ?? 0);
-        if (at > acc.latestActiveAt) acc.latestActiveAt = at;
-        acc.alertCount += Number(gr[7] ?? 0);
+      if (f.tag !== undefined) {
+        const g = f.unread === true ? CHAT_READS.groupSummaryTagUnread : CHAT_READS.groupSummaryTag;
+        for (const gr of sql.all(g.sql, g.params(tq))) {
+          const key = Number(gr[0]) === 1 ? "unclassified" : `project:${typeof gr[1] === "string" ? gr[1] : ""}`;
+          let acc = groupTotals.get(key);
+          if (acc === undefined) groupTotals.set(key, (acc = { chatCount: 0, runningCount: 0, alertCount: 0, askingCount: 0, unreadCount: 0, latestActiveAt: 0 }));
+          acc.chatCount += Number(gr[2] ?? 0);
+          acc.runningCount += Number(gr[3] ?? 0);
+          acc.askingCount += Number(gr[4] ?? 0);
+          acc.unreadCount += Number(gr[5] ?? 0);
+          const at = Number(gr[6] ?? 0);
+          if (at > acc.latestActiveAt) acc.latestActiveAt = at;
+          acc.alertCount += Number(gr[7] ?? 0);
+        }
+      } else if (f.unread === true) {
+        const g = CHAT_READS.groupSummaryUnread;
+        for (const gr of sql.all(g.sql, g.params(tq))) {
+          const raw = typeof gr[0] === "string" ? gr[0] : "";
+          const key = raw === "" ? "unclassified" : `project:${raw}`;
+          let acc = groupTotals.get(key);
+          if (acc === undefined) groupTotals.set(key, (acc = { chatCount: 0, runningCount: 0, alertCount: 0, askingCount: 0, unreadCount: 0, latestActiveAt: 0 }));
+          acc.chatCount += Number(gr[1] ?? 0);
+          acc.runningCount += Number(gr[2] ?? 0);
+          acc.askingCount += Number(gr[3] ?? 0);
+          acc.unreadCount += Number(gr[4] ?? 0);
+          const at = Number(gr[5] ?? 0);
+          if (at > acc.latestActiveAt) acc.latestActiveAt = at;
+          acc.alertCount += Number(gr[6] ?? 0);
+        }
+      } else {
+        const g = CHAT_READS.groupSummary;
+        const projects = [];
+        let hasNull = false;
+        for (const gr of sql.all(g.sql, g.params(tq))) {
+          if (gr[0] === null) hasNull = true;
+          else if (typeof gr[0] === "string") projects.push(gr[0]);
+          const raw = typeof gr[0] === "string" ? gr[0] : "";
+          const key = raw === "" ? "unclassified" : `project:${raw}`;
+          let acc = groupTotals.get(key);
+          if (acc === undefined) groupTotals.set(key, (acc = { chatCount: 0, runningCount: 0, alertCount: 0, askingCount: 0, unreadCount: 0, latestActiveAt: 0 }));
+          acc.chatCount += Number(gr[1] ?? 0);
+          acc.runningCount += Number(gr[2] ?? 0);
+          acc.askingCount += Number(gr[3] ?? 0);
+          acc.unreadCount += Number(gr[4] ?? 0);
+          acc.alertCount += Number(gr[5] ?? 0);
+        }
+        if (hasNull || projects.length > 0) {
+          const lq = { station, mine: p.mine, hidden: p.hidden, watching: false, threads, sessions: [], projects, hasNull };
+          for (const lr of sql.all(CHAT_READS.groupLatest.sql, CHAT_READS.groupLatest.params(lq))) {
+            const raw = typeof lr[0] === "string" ? lr[0] : "";
+            const key = raw === "" ? "unclassified" : `project:${raw}`;
+            const acc = groupTotals.get(key);
+            const at = Number(lr[1] ?? 0);
+            if (acc !== undefined && at > acc.latestActiveAt) acc.latestActiveAt = at;
+          }
+        }
       }
     }
   }
@@ -421,7 +463,9 @@ test("chats classified here read apart and new chats asked here, filtered, count
         if (!ts.matchesClassification(shown, f)) continue;
         keys.push(k);
         total++;
-        ts.addRowToGroupTotals(want.groupTotals, { project: shown.project, unread: r.unread, tone: r.unread ? "done" : null, lastActiveAt: r.lastActive }, { asks: r === asker ? 1 : 0 });
+        // (its blue mark as its record's `tone` column says it, `chatDerive.tone`: unread of a chat of the viewer's)
+        const [[tone]] = sql.all("SELECT tone FROM chat WHERE station = ? AND id = ?", [station, id]);
+        ts.addRowToGroupTotals(want.groupTotals, { project: shown.project, unread: r.unread, tone: r.unread ? "done" : null, lastActiveAt: r.lastActive }, { asks: r === asker ? 1 : 0, tone });
       }
       // (`make`: of the visible alone, as a chat asked for here is not hidden; the viewer's own)
       if (f.hidden !== true && ts.matchesClassification({ unread: false, mine: true }, f)) {

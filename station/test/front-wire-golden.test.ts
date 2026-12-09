@@ -173,3 +173,44 @@ test("Node FrontEndpoint and FrontConnection emit exact conn.close vs close wire
     goldenClose.wire,
   );
 });
+
+test("FrontEndpoint.bind forwards backupKeepAliveMs and backupIdleMs when set and omits when absent", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "front-bind-backup-timing-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sockPath = join(dir, "front.sock");
+  const binds: Record<string, unknown>[] = [];
+  const server = createServer((socket) => {
+    createInterface({ input: socket }).on("line", (line) => {
+      const parsed = JSON.parse(line) as { id: number; op: string; options?: Record<string, unknown> };
+      if (parsed.op === "bind" && parsed.options) binds.push(parsed.options);
+      socket.write(JSON.stringify({
+        id: parsed.id,
+        ok: parsed.op === "bind" ? { id: "ep-1", sockets: [] } : parsed.op === "relayStatus" ? [] : null,
+      }) + "\n");
+    });
+  });
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(sockPath, resolve));
+  t.after(() => server.close());
+
+  const epOn = await withFront({} as Mesh, sockPath).bind({
+    secretKey: Buffer.alloc(32, 1),
+    alpns: [Buffer.from("ab")],
+    relayUrls: ["https://relay.example"],
+    backupKeepAliveMs: 5000,
+    backupIdleMs: 15000,
+  });
+  await epOn.close();
+
+  const epOff = await withFront({} as Mesh, sockPath).bind({
+    secretKey: Buffer.alloc(32, 1),
+    alpns: [Buffer.from("ab")],
+    relayUrls: ["https://relay.example"],
+  });
+  await epOff.close();
+
+  assert.equal(binds.length, 2);
+  assert.equal(binds[0]!.backupKeepAliveMs, 5000);
+  assert.equal(binds[0]!.backupIdleMs, 15000);
+  assert.equal("backupKeepAliveMs" in binds[1]!, false);
+  assert.equal("backupIdleMs" in binds[1]!, false);
+});

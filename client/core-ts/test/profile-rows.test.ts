@@ -262,7 +262,7 @@ test("rows_are_made_as_profile_row_making_says", async () => {
   assert.equal(digest, MADE[KEPT.profileRow.making], `rows made otherwise (${digest}): raise KEPT.profileRow.making and write the digest in MADE`);
 });
 
-test("rows_keep_each_windows_minutes_and_kind_as_its_station_said_them_and_the_list_sends_neither", async () => {
+test("rows_keep_each_windows_minutes_and_kind_as_its_station_said_them_and_the_list_sends_its_kind_never_its_minutes", async () => {
   // The overview's shape carries neither, so the rows take them of the part as it was decorated: what the overview's
   // pools tell a week from a few hours by, whatever language a window is named in (profiles-overview.ts winOf).
   const KINDS: Record<string, [string, number]> = { "5 小时": ["rolling", 300], "2 小时": ["rolling", 120], 每周: ["weekly", 10_080], 每月: ["monthly", 43_200] };
@@ -287,7 +287,13 @@ test("rows_keep_each_windows_minutes_and_kind_as_its_station_said_them_and_the_l
     for (const w of kept) assert.deepEqual([w.kind, w.minutes], KINDS[w.label] ?? [undefined, undefined], `${w.label}: kept as the station said it`);
     const sent = (u.value.items as J[]).flatMap((e) => e?.profile?.quota?.windows ?? []);
     assert.ok(sent.length > 0, "the list sends windows");
-    for (const w of sent) assert.ok(!("minutes" in w) && !("kind" in w), `sent as before: ${JSON.stringify(w)}`);
+    // (its kind and when it refills go out (RowQuotaWindow: the overview's wasted week, whatever language), never its
+    // minutes, the core's alone)
+    for (const w of sent) {
+      assert.ok(!("minutes" in w), `no minutes sent: ${JSON.stringify(w)}`);
+      if (w.kind !== undefined) assert.equal(w.kind, KINDS[w.label]?.[0], `${w.label}: its kind sent as the station said it`);
+    }
+    assert.ok(sent.some((w) => w.kind !== undefined), "the station's kinds go out");
   } finally {
     t.store.runner.shutdown();
   }

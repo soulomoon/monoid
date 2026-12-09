@@ -22,6 +22,7 @@ export const DEVICE_SHAPES: Record<string, Shape> = {
     ["grantedSeconds", opt("u32")],
     ["device", opt("String"), { doc: "One of the rig's devices alone (its id), not the rig: what is signed names it." }],
     ["deviceName", opt("String"), { said: true, doc: "That device, as it was named when asked." }],
+    ["station", opt("String"), { doc: "The target chat's station id when delegated for a child chat on another station; absent otherwise." }],
   ], { doc: "An agent's request for a rig, or for one of its devices, as its card in the chat says it." }),
   RigGrant: struct([
     ["request", "String"],
@@ -48,6 +49,7 @@ export const DEVICE_SHAPES: Record<string, Shape> = {
     ["timeoutSeconds", "u32"],
     ["at", "i64", { client: "I54" }],
     ["status", "String", { doc: "pending (waits for the rig's person), or granted (approved while the rig was away: not taken there yet)." }],
+    ["targetStation", opt("String"), { doc: "The target chat's station id when delegated for a child chat on another station; absent otherwise." }],
   ], { doc: "A chat's request for a rig still open on its station (the `rigs` topic's `requests`)." }),
   RigRow: struct([
     ["id", "String"],
@@ -393,6 +395,10 @@ export const DEVICE_SHAPES: Record<string, Shape> = {
     ["active", "bool", { doc: "An app on the screen records that microphone now: only then does `screen.mic` send anything." }],
     ["epoch", "u32", { doc: "Which recording: raised for each, given with `screen.mic` so nothing of one reaches the next." }],
   ], { doc: "A screen's virtual microphone, while driving it (`ScreenViewState.mic`)." }),
+  ScreenCurtain: struct([
+    ["on", "bool", { doc: "Up: the Mac's displays black to whoever sits at it, its keyboard, mouse and speakers held." }],
+    ["reason", opt("String"), { doc: "Why it is down: `escape` (Esc twice on the Mac), `ended` (its helper's end) or `refused` (asked up, its\nhelper would not)." }],
+  ], { doc: "A Mac's privacy curtain, while driving it (`ScreenViewState.curtain`)." }),
   ScreenViewState: struct([
     ["phase", "String", { doc: "`connecting`, `live`, `reconnecting`, `ended` (the station ended it, or the screen went), `outdated` (the\nstation is from before screens), `gone` (no such screen), `denied` (it cannot be seen now: no permission to\ncapture, no display) or `failed`." }],
     ["message", opt("String"), { doc: "Why, in the viewer's words, for a phase that is not `connecting` or `live`." }],
@@ -438,7 +444,10 @@ export const DEVICE_SHAPES: Record<string, Shape> = {
     ["loss", opt("f64"), { doc: "Share of packets lost on the view's link over the last minute, in percent (0..100), as its station counts\nwhat went out and was lost (none from a station before it, or before enough went)." }],
     ["video", opt("ScreenVideo"), { doc: "How its pictures are made, as the station said as the view opened (none from a station before it)." }],
     ["scale", opt("ScreenScale"), { doc: "While driving it: its display's scale, set with `screen.input` `{t: \"scale\", percent}` and put back as it was\nonce nobody views it (a Windows station's desktop; none elsewhere, or while only looking)." }],
-    ["resolution", opt("ScreenResolution"), { doc: "While driving it: its display's resolution, set with `screen.input` `{t: \"resolution\", width, height}`\nand put back as it was once nobody views it (a Windows station's desktop; none elsewhere, or while only looking)." }],
+    ["resolution", opt("ScreenResolution"), { doc: "While driving it: its display's resolution, set with `screen.input` `{t: \"resolution\", width, height, hz?}`\nand put back as it was once nobody views it (a Windows or Mac station's desktop; on a Mac a size none of its modes\nhas is a display of its helper's own, at `hz` 60 or 120; none elsewhere, or while only looking)." }],
+    ["curtain", opt("ScreenCurtain"), { doc: "While driving it: the Mac's privacy curtain, put up or down with `screen.input` `{t: \"curtain\", on}`;\nnone while only looking, or from a station or helper without one." }],
+    ["curtainEnded", opt("u32"), { doc: "How many times the Mac's own person ended its curtain (Esc twice: this view only looking since): a rise\nis said once." }],
+    ["curtainRefused", opt("u32"), { doc: "How many times this view asked the Mac's curtain up and its helper would not put it up: a rise is said\nonce." }],
     ["login", opt("ScreenLogin"), { doc: "While driving it: the login field in focus (a tab of the browser), for this device's password manager to\nfill with `screen.input` `{t: \"fill\", host, username?, password?}`; none when the focus is in none." }],
     ["passkey", opt("ScreenPasskey"), { doc: "While driving it: a page's sign-in with a passkey (a tab of the browser), for this device to sign and\nanswer with `screen.input` `{t: \"passkey\", id, credential, authenticatorData, signature, userHandle?}` (base64url) or\n`{t: \"passkey\", id, error}`; none when none is asked." }],
   ], { doc: "A screen view as its page draws it (`screen.view`'s `{state}` values): each one whole, the latest is how it is." }),

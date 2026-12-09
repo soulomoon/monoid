@@ -1,0 +1,143 @@
+import "base_codec"
+import "host_sessions"
+import "station_jobs"
+import "station_sys"
+
+// An account's circuit (host_sessions circuit_breaker.pion) through the real sessions actor, at the rig's clock: what
+// its turns' ends do to it, and where the next chats and turns go for it.
+
+fn cb_done(rig : HubTestRig, t : FakeTurn, key : String) -> Unit {
+  t.mark_written()
+  let _ = rig.mcp_ok(t.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+  t.complete()
+  rig.wait_idle(key)
+}
+
+// A turn of a chat, begun by a message: the account it runs on is `want`.
+fn cb_turn(rig : HubTestRig, tid : String, want : String, what : String) -> FakeTurn {
+  rig_assert(rig.send_message(tid, "go on").status == 200, what + ": sent")
+  let t = rig.wait_turn()
+  rig_assert(t.profile == want, what + ": on " + t.profile + ", not " + want)
+  t
+}
+
+fn cb_fail_thrice(rig : HubTestRig, key : String, tid : String, account : String) -> Unit {
+  for i in 0..<3 {
+    let t = cb_turn(rig, tid, account, "a provider's 5xx, " + i.to_string())
+    t.mark_written()
+    t.fail_typed(host_sessions::TurnFailKind::Model, "API Error: 503 Service Unavailable")
+    rig.wait_idle(key)
+  }
+}
+
+fn suite_circuit_breaker(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-circuit-" + station_sys::random_hex(6).unwrap_or("0")
+    let payg = base_codec::json_obj([
+      ("id", base_codec::json_str("acct-payg")), ("runtime", base_codec::json_str("claude")), ("home", base_codec::json_str(base_dir + "/homes/acct-payg")),
+      ("access", base_codec::json_obj([("kind", base_codec::json_str("anthropic-api")), ("key", base_codec::json_str("sk-test"))])),
+    ])
+    let _ = station_sys::mkdir_p(base_dir + "/homes/acct-payg")
+    let rig = HubTestRig::start(w, s, config_json=Some(fo_profiles_cfg(base_dir, [fo_sub_profile_ext(base_dir, "acct-sub", max_concurrent=8), payg])))
+    rig.set_profile_status("acct-sub", fo_check_json("ok"), fo_quota_json("ok", 5))
+    rig.set_profile_status("acct-payg", fo_check_json("ok"), fo_quota_json("unsupported", 0))
+
+    // No policy. Two failures leave the chats where they are (a 5xx says nothing of the model); the third opens it.
+    let (k1, t1) = rig.open_chat(title="circuit-1")
+    let (k2, t2) = rig.open_chat(title="circuit-2")
+    cb_fail_thrice(rig, k1, t1, "acct-sub")
+    cb_done(rig, cb_turn(rig, t2, "acct-payg", "open: the other chat moves before its turn"), k2)
+    sa_is(sa_open(rig), "acct-payg", "open: a new chat")
+
+    // Cooled down: of two chats back on it, the first message's turn tries it and the second's goes elsewhere.
+    rig.advance_ms(40000L)
+    let (k3, t3) = rig.open_chat(title="circuit-3")
+    let (k4, t4) = rig.open_chat(title="circuit-4")
+    rig_assert(rig.session_field(k3, "profile") == "acct-sub" && rig.session_field(k4, "profile") == "acct-sub", "half open: both chats made on it")
+    let probe = cb_turn(rig, t3, "acct-sub", "half open: the probe")
+    let other = cb_turn(rig, t4, "acct-payg", "a probe under way: another account")
+    // The person stops the probe: open again, for longer than the first time.
+    probe.mark_written()
+    let (stopped, _) = rig.member_post("/sessions/" + k3 + "/stop", "{}")
+    rig_assert(stopped == 200 && probe.is_stopped(), "stop: " + stopped.to_string())
+    probe.fail("agent stopped")
+    rig.wait_idle(k3)
+    cb_done(rig, other, k4)
+    rig.advance_ms(40000L)
+    sa_is(sa_open(rig), "acct-payg", "the second cooldown is longer")
+    rig.advance_ms(40000L)
+    // A probe that fails opens it once more; one that succeeds closes it, for every chat at once.
+    let (k5, t5) = rig.open_chat(title="circuit-5")
+    let failing = cb_turn(rig, t5, "acct-sub", "the second probe")
+    failing.mark_written()
+    failing.fail("API Error: 529 overloaded_error")
+    rig.wait_idle(k5)
+    sa_is(sa_open(rig), "acct-payg", "open a third time")
+    rig.advance_ms(150000L)
+    let (k6, t6) = rig.open_chat(title="circuit-6")
+    let (k7, t7) = rig.open_chat(title="circuit-7")
+    let (k8, t8) = rig.open_chat(title="circuit-8")
+    cb_done(rig, cb_turn(rig, t6, "acct-sub", "the third probe"), k6)
+    let a = cb_turn(rig, t7, "acct-sub", "closed")
+    let b = cb_turn(rig, t8, "acct-sub", "closed, two at once")
+    cb_done(rig, a, k7)
+    cb_done(rig, b, k8)
+
+    // A turn the station begins itself, to go on after a key's 402, waits while that key's circuit is open.
+    let (k12, t12) = rig.open_chat(profile="acct-payg", title="credits")
+    let broke = cb_turn(rig, t12, "acct-payg", "out of credits")
+    broke.mark_written()
+    broke.fail("402 Insufficient credits")
+    rig.wait_idle(k12)
+    let (k13, t13) = rig.open_chat(profile="acct-payg", title="busy-key")
+    cb_fail_thrice(rig, k13, t13, "acct-payg")
+    rig.advance_ms(16000L)
+    rig_assert(rig.try_wait_turn().is_none(), "its 15 s are over, the circuit is open: not begun")
+    rig.advance_ms(24000L)
+    let resumed = rig.wait_turn()
+    rig_assert(resumed.key == k12 && resumed.profile == "acct-payg", "begun as the circuit lets a turn through")
+    cb_done(rig, resumed, k12)
+
+    // A policy in force, its own numbers: open after three, two successes close it. New chats spill over on
+    // circuit_open to the tier that takes the account billed by use, and are refused where the rule does not.
+    let two = sa_tier("prepaid", false) + "," + sa_tier("any", true)
+    sa_policy(rig, sa_rule("chat_placement", two, spill="\"circuit_open\""))
+    sa_is(sa_open(rig), "acct-sub", "closed: the first tier")
+    cb_fail_thrice(rig, k6, t6, "acct-sub")
+    sa_is(sa_open(rig), "acct-payg", "open: spills over on circuit_open")
+    sa_policy(rig, sa_rule("chat_placement", two, spill="\"capacity\",\"no_candidate\""))
+    sa_refused(sa_open(rig), "CIRCUIT_OPEN: acct-sub's circuit is open", "open, and no spillover on it")
+    rig.advance_ms(80000L)
+    sa_is(sa_open(rig), "acct-sub", "half open: the first tier again")
+    for n in 0..<2 {
+      let (k, t) = rig.open_chat(profile="acct-sub", title="policy-probe-" + n.to_string())
+      let p = cb_turn(rig, t, "acct-sub", "a probe")
+      sa_refused(sa_open(rig), "CIRCUIT_OPEN", "half open, its probe under way, after " + n.to_string() + " successes")
+      cb_done(rig, p, k)
+      sa_is(sa_open(rig), "acct-sub", "its probe succeeded")
+    }
+    let (k9, t9) = rig.open_chat(profile="acct-sub", title="closed-again")
+    let last = cb_turn(rig, t9, "acct-sub", "closed")
+    sa_is(sa_open(rig), "acct-sub", "closed after two: a turn under way holds nobody back")
+    // A probe that never ends holds the others back for two minutes alone.
+    cb_done(rig, last, k9)
+    cb_fail_thrice(rig, k6, t6, "acct-sub")
+    rig.advance_ms(80000L)
+    let (k10, t10) = rig.open_chat(profile="acct-sub", title="long-probe")
+    let long = cb_turn(rig, t10, "acct-sub", "a long probe")
+    sa_refused(sa_open(rig), "CIRCUIT_OPEN", "a long probe under way")
+    rig.advance_ms(120000L)
+    sa_is(sa_open(rig), "acct-sub", "two minutes on, the next one may try")
+    cb_done(rig, long, k10)
+
+    // A limit opens it at once, as the mark it leaves says.
+    let (k11, t11) = rig.open_chat(profile="acct-sub", title="limit")
+    let limited = cb_turn(rig, t11, "acct-sub", "a turn that hits its limit")
+    limited.mark_written()
+    limited.fail_typed(host_sessions::TurnFailKind::RateLimit, "usage limit reached")
+    rig.wait_idle(k11)
+    sa_refused(sa_open(rig), "CIRCUIT_OPEN", "spent: open")
+    rig.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}

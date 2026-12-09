@@ -1,0 +1,190 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+// Parity tests for `station/test/move-reads-bounded.test.ts`:
+// verifies production `host_sessions/src/move_tool_plan.pion::{chats_in, moved_rows}` and
+// `station_store::{live_sessions_page_of_ws, chat_sessions_page_of_ws}` stay bounded across
+// 40 vs 400 unrelated workspace sessions, cross multi-page (>200) home and non-home boundaries
+// accurately without workspace leakage, and emit 0 full table `SCAN` in `EXPLAIN QUERY PLAN`.
+
+fn mrb_setup_db(unrelated : Int) -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    // 12 home sessions: 4 NULL, 4 explicit 'home', 4 'handed:home' (with handed_over rows).
+    for i in 0..<12 {
+      let key = "chat:h-" + (1000 + i).to_string()
+      let ws_val = if i < 4 {
+        base_codec::json_null()
+      } else if i < 8 {
+        base_codec::json_str("home")
+      } else {
+        base_codec::json_str("handed:home")
+      }
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'ember', 'thread', 'claude', 'cc', '/d/w', ?2, 1, 1, ?3)",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key), ws_val],
+      )?
+      if i >= 8 {
+        let _ = t.run(
+          "INSERT INTO handed_over (session, station, ws, thread, there, at) VALUES (?1, 'peer-b', 'home', 7, 42, 1)",
+          [base_codec::json_str(key)],
+        )?
+      }
+    }
+    // 1 unfinished handover (not yet `handed:` in sessions.ws).
+    let _ = t.run(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('chat:pending', 'ember', 'thread', 'claude', 'cc', '/d/w', 'tok-pend', 1, 1, 'home')",
+      [],
+    )?
+    let _ = t.run(
+      "INSERT INTO handed_over (session, station, ws, thread, there, at) VALUES ('chat:pending', 'peer-b', 'home', 8, 43, 1)",
+      [],
+    )?
+    // Unrelated workspace sessions.
+    for i in 0..<unrelated {
+      let key = "chat:u-" + (10000 + i).to_string()
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'other-conn', 'thread', 'claude', 'cc', '/d/w', ?2, 1, 1, 'other-ws')",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  db
+}
+
+fn mrb_assert_no_table_scan(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(r) => r
+    Err(e) => panic("EXPLAIN failed for " + sql + ": " + e.message)
+  }
+  for r in rows {
+    let detail = match sql_db::row_val(r, "detail") {
+      Str(s) => s
+      _ => ""
+    }
+    for tbl in ["sessions", "handed_over"] {
+      if detail.starts_with("SCAN " + tbl) {
+        panic("unexpected full table scan (" + detail + ") in SQL: " + sql)
+      }
+    }
+  }
+}
+
+fn mrb_measure_chats_in(unrelated : Int) -> (Int, Int) {
+  let db = mrb_setup_db(unrelated)
+  let observed : Array[(String, Array[base_codec::Json])] = []
+  let mut stmts = 0
+  let mut steps = 0
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    stmts += 1
+    steps += vm_steps
+    observed.push((sql, params))
+  }))
+  let live = chats_in(db, "home", "home")
+  db.set_query_observer(None)
+  // 4 NULL + 4 explicit 'home' (pending has handed_over row so excluded, 4 handed:home excluded).
+  debug_assert(live.length() == 8, "chats_in expected 8 live home chats, got " + live.length().to_string())
+  for pair in observed {
+    let (sql, args) = pair
+    mrb_assert_no_table_scan(db, sql, args)
+  }
+  db.close()
+  (stmts, steps)
+}
+
+test "move-reads-bounded parity: chats_in and moved_rows stay bounded across 40 vs 400 unrelated sessions with 0 table SCAN" {
+  let (stmts40, steps40) = mrb_measure_chats_in(40)
+  let (stmts400, steps400) = mrb_measure_chats_in(400)
+  debug_assert(stmts400 == stmts40, "chats_in statement count invariant: " + stmts40.to_string() + " vs " + stmts400.to_string())
+  debug_assert(steps400 <= steps40 + 200, "chats_in VM steps bounded across 40 vs 400 unrelated sessions: " + steps40.to_string() + " vs " + steps400.to_string())
+
+  let db = mrb_setup_db(400)
+  let observed : Array[(String, Array[base_codec::Json])] = []
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _vm_steps : Int) -> Unit {
+    observed.push((sql, params))
+  }))
+  let mr = match moved_rows(db, "home", "home", "", 50) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+  db.set_query_observer(None)
+  debug_assert(mr.length() == 4, "moved_rows expected 4 visible home moves, got " + mr.length().to_string())
+  debug_assert(observed.length() == 1, "moved_rows ran single indexed query")
+  for pair in observed {
+    let (sql, args) = pair
+    mrb_assert_no_table_scan(db, sql, args)
+  }
+  db.close()
+}
+
+test "move-reads-bounded parity: chats_in paginates >200 interleaved home sessions and isolates non-home workspace with 0 table SCAN" {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  let want_home : Array[String] = []
+  let want_joined : Array[String] = []
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    // 260 live home sessions interleaved between NULL and 'home' (> 200 page size).
+    for i in 0..<260 {
+      let key = "chat:h-" + (1000 + i).to_string()
+      want_home.push(key)
+      let ws_val = if i % 2 == 0 { base_codec::json_null() } else { base_codec::json_str("home") }
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'ember', 'thread', 'claude', 'cc', '/d/w', ?2, 1, 1, ?3)",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key), ws_val],
+      )?
+    }
+    // 220 live non-home sessions in 'joined' (> 200 page size).
+    for i in 0..<220 {
+      let key = "chat:j-" + (1000 + i).to_string()
+      want_joined.push(key)
+      let _ = t.run(
+        "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'ember', 'thread', 'claude', 'cc', '/d/w', ?2, 1, 1, 'joined')",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + key)],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+
+  let observed : Array[(String, Array[base_codec::Json])] = []
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _vm_steps : Int) -> Unit {
+    observed.push((sql, params))
+  }))
+  let got_home = chats_in(db, "home", "home")
+  let got_joined = chats_in(db, "home", "joined")
+  db.set_query_observer(None)
+
+  debug_assert(got_home.length() == 260, "expected 260 home chats across 2 pages, got " + got_home.length().to_string())
+  for i in 0..<260 {
+    debug_assert(got_home[i] == want_home[i], "home order mismatch at " + i.to_string())
+  }
+  debug_assert(got_joined.length() == 220, "expected 220 joined chats across 2 pages, got " + got_joined.length().to_string())
+  for i in 0..<220 {
+    debug_assert(got_joined[i] == want_joined[i], "joined order mismatch at " + i.to_string())
+  }
+  for pair in observed {
+    let (sql, args) = pair
+    mrb_assert_no_table_scan(db, sql, args)
+  }
+  db.close()
+}

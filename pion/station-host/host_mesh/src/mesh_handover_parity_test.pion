@@ -1,0 +1,176 @@
+// Parity tests for `station/test/mesh-handover.test.ts:96-179` on real SQLite against
+// production `DeviceBuilds::ensure_loaded_checked` (`member_builds.pion`) and
+// `Plane::mesh_tick_bind` / `Plane::bind_failed` (`peer_rpc.pion`):
+// 1. Handover reads existing `device_builds_since` epoch while another writer holds `BEGIN IMMEDIATE` (zero write).
+// 2. First `device_builds_since` write hitting a writer lock fails before binding a socket,
+//    backs off (1000ms -> 2000ms), and binds once after the lock is released and persists the epoch.
+// 3. Stopping the station during mesh backoff (`inbox.stopping`) prevents rebinding after lock release.
+
+import "base_codec"
+import "sql_db"
+import "station_cloud"
+import "station_sys"
+
+fn mh_mk_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/mesh-handover-" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn mh_rm_dir(dir : String) -> Unit {
+  let _ = station_sys::unlink(dir + "/stillfail.db")
+  let _ = station_sys::unlink(dir + "/stillfail.db-wal")
+  let _ = station_sys::unlink(dir + "/stillfail.db-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn mh_plane_in(dir : String) -> Plane {
+  let p = stream_test_plane(dir, "", false)
+  let disk = station_cloud::CloudStore::open(dir, disk_fs())
+  disk.state = p.client.store.state
+  Plane::{ ..p, client: station_cloud::PresenceClient::new(disk, p.client.key) }
+}
+
+test "parity(mesh-handover): handover reads existing device_builds_since epoch while another writer holds BEGIN IMMEDIATE" {
+  let dir = mh_mk_dir("read-existing")
+  let db_path = dir + "/stillfail.db"
+  let old = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(ensure_builds_tables(old).is_ok(), "create tables")
+  debug_assert(old.exec("INSERT INTO device_builds_since (one, at) VALUES (1, 123)").is_ok(), "seed epoch 123")
+  // Hold an exclusive write transaction on `old` so any write from `next` would immediately fail SQLITE_BUSY.
+  debug_assert(old.exec("BEGIN IMMEDIATE").is_ok(), "old holds BEGIN IMMEDIATE")
+
+  let p = mh_plane_in(dir)
+  let env = BindEnv::of(None, None, None, None)
+  p.mesh_tick_bind(env, 1000L, 456L)
+  debug_assert(p.members.builds.loaded, "loaded without waiting for writer lock")
+  debug_assert(p.members.builds.since == 123L, "kept existing epoch 123, got " + p.members.builds.since.to_string())
+  debug_assert(p.net.binding != 0L, "mesh bind issued immediately without needing DB write")
+
+  let _ = old.exec("ROLLBACK")
+  old.close()
+  mh_rm_dir(dir)
+}
+
+test "parity(mesh-handover): locked first device-build write backs off before binding and binds once after lock clears" {
+  let dir = mh_mk_dir("locked-retry")
+  let db_path = dir + "/stillfail.db"
+  let old = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(ensure_builds_tables(old).is_ok(), "create empty tables")
+  debug_assert(old.exec("BEGIN IMMEDIATE").is_ok(), "old holds BEGIN IMMEDIATE")
+
+  let p = mh_plane_in(dir)
+  let env = BindEnv::of(None, None, None, None)
+
+  // Attempt 1 at t=1000ms: write lock held -> fails before binding any socket, schedules 1000ms backoff.
+  p.mesh_tick_bind(env, 1000L, 500L)
+  debug_assert(p.net.binding == 0L, "busy device-build write fails before binding a socket")
+  debug_assert(!p.members.builds.loaded, "loaded stays false on busy failure")
+  debug_assert(p.net.retry == 2000L, "first backoff is 1000ms (retry at 2000ms), got " + p.net.retry.to_string())
+  debug_assert(p.said.length() == 1 && p.said[0].contains("device builds write is busy") && !p.said[0].contains("database is locked"), "busy failure logged without raw SQLite lock error: " + p.said[0])
+
+  // Before backoff (t=1999ms): no retry attempt.
+  p.mesh_tick_bind(env, 1999L, 501L)
+  debug_assert(p.net.binding == 0L && p.said.length() == 1, "no retry before backoff expires")
+
+  // At backoff (t=2000ms) while lock is still held: retries, still fails, backs off 2000ms -> 4000ms.
+  p.mesh_tick_bind(env, 2000L, 501L)
+  debug_assert(p.net.binding == 0L && !p.members.builds.loaded, "no socket while lock still held")
+  debug_assert(p.net.retry == 4000L && p.said.length() == 2, "second backoff is 2000ms (retry at 4000ms)")
+
+  // Release the lock, then tick at t=4000ms -> writes epoch and issues bind once!
+  debug_assert(old.exec("COMMIT").is_ok(), "release lock")
+  p.mesh_tick_bind(env, 4000L, 502L)
+  debug_assert(p.net.binding != 0L, "mesh binds once after lock clears")
+  debug_assert(p.members.builds.loaded && p.members.builds.since == 502L, "epoch persisted as 502")
+
+  let rows = match old.all("SELECT at FROM device_builds_since WHERE one = 1", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(rows.length() == 1, "device_builds_since row persisted in SQLite")
+
+  old.close()
+  mh_rm_dir(dir)
+}
+
+test "parity(mesh-handover): stopping the station during mesh backoff does not bind after lock release" {
+  let dir = mh_mk_dir("stop-backoff")
+  let db_path = dir + "/stillfail.db"
+  let old = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(ensure_builds_tables(old).is_ok(), "create empty tables")
+  debug_assert(old.exec("BEGIN IMMEDIATE").is_ok(), "old holds BEGIN IMMEDIATE")
+
+  let p = mh_plane_in(dir)
+  let env = BindEnv::of(None, None, None, None)
+
+  // Initial attempt hits lock and enters backoff.
+  p.mesh_tick_bind(env, 1000L, 500L)
+  debug_assert(p.net.binding == 0L, "no bind while locked")
+
+  // Station stops during backoff, then lock is released and 30s elapses -> must NEVER bind.
+  p.inbox.stopping.store(1)
+  let _ = old.exec("ROLLBACK")
+  p.mesh_tick_bind(env, 31000L, 530L)
+  debug_assert(p.net.binding == 0L, "retry cancelled when station stopped")
+  debug_assert(!p.members.builds.loaded, "no DB write after stop")
+
+  old.close()
+  mh_rm_dir(dir)
+}
+
+test "parity(mesh-handover): existing DB open failure keeps loaded=false and backs off instead of binding" {
+  let dir = mh_mk_dir("open-error")
+  let db_path = dir + "/stillfail.db"
+  // Make `stillfail.db` exist as a directory so `exists(path)` is true while `sql_db::Db::create` fails.
+  debug_assert(station_sys::mkdir_p(db_path), "create directory at stillfail.db path")
+
+  let p = mh_plane_in(dir)
+  let env = BindEnv::of(None, None, None, None)
+
+  p.mesh_tick_bind(env, 1000L, 500L)
+  debug_assert(p.net.binding == 0L, "open error must not bind mesh socket")
+  debug_assert(!p.members.builds.loaded, "open error must not mark builds loaded")
+  debug_assert(p.net.retry == 2000L, "open error schedules 1000ms backoff, got " + p.net.retry.to_string())
+  debug_assert(p.said.length() == 1 && p.said[0].contains("mesh bind failed"), "open error logged: " + p.said[0])
+
+  // Once the path obstacle is removed, retry at t=2000ms succeeds cleanly.
+  let _ = station_sys::rmdir(db_path)
+  p.mesh_tick_bind(env, 2000L, 501L)
+  debug_assert(p.net.binding != 0L, "binds after DB open error clears")
+  debug_assert(p.members.builds.loaded && p.members.builds.since == 501L, "loaded after recovery")
+
+  mh_rm_dir(dir)
+}
+
+test "parity(mesh-handover): fixed-port first bind failure backs off until predecessor exits, and stopped station skips front retry" {
+  let dir = mh_mk_dir("fixed-port")
+  let front = FrontLink::new(dir + "/front.sock", 1)
+  front.control = 1L
+  front.writing = true
+  let base = mh_plane_in(dir)
+  let p = Plane::{ ..base, front: Some(front) }
+  let env = BindEnv::of(None, None, Some("127.0.0.1:4770"), None)
+
+  p.mesh_tick_bind(env, 1000L, 500L)
+  debug_assert(p.net.binding != 0L, "initial bind issued")
+  p.net.binding = 0L
+  p.bind_failed("address already in use", 1000L)
+  debug_assert(p.net.retry == 2000L, "fixed-port failure schedules 1000ms backoff")
+  debug_assert(p.said[0].contains("at the launcher's front") && p.said[0].contains("address already in use"), "front bind failure logged")
+
+  p.mesh_tick_bind(env, 1999L, 501L)
+  debug_assert(p.net.binding == 0L, "no retry before backoff")
+
+  p.mesh_tick_bind(env, 2000L, 501L)
+  debug_assert(p.net.binding != 0L, "retries bind after backoff")
+
+  p.net.binding = 0L
+  p.bind_failed("front bind failed", 3000L)
+  p.inbox.stopping.store(1)
+  front.control = -1L
+  front.again_at = 0L
+  p.mesh_tick_bind(env, 60000L, 560L)
+  p.front_tick(60000L)
+  debug_assert(p.net.binding == 0L, "stopped station never retries failed bind")
+  debug_assert(!front.opening, "stopped station never reopens front link")
+
+  mh_rm_dir(dir)
+}

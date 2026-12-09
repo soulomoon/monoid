@@ -1,12 +1,13 @@
 // A station's connection diagnostics (the `stationDiag` topic), as `client/core-ts/src/views/views.ts` `#stationDiag`
 // makes them (`views::project_station_diag`), of what this core knows: its event stream's state as the runtime drains
 // it (`note_station_link`: up, being opened, waiting to open again after so many misses and until when, or not let in
-// under this authorization yet) and the station as its workspace's view lists it. The mesh's own record of reaching it
-// (relays, addresses, dials) is not kept here, so no route and no address is said and the relays are one node.
+// under this authorization yet), the station as its workspace's view lists it, and the attached mesh's dial history.
 
 import "base_codec"
+import "mesh"
 import "i18n"
 import "protocol"
+import "present"
 import "sql"
 import "store"
 import "views"
@@ -19,6 +20,8 @@ pub struct StationLinkSeen {
   cause : Option[String]
   /// Why, in words (`link.ts` `Link.state`'s `message`: a refusal's, a failure's, the stream gone silent or ended).
   message : Option[String]
+  /// Which side is too old (`link.ts` `TooOld`: `"app"` or `"station"`), when answered 426.
+  old : Option[String]
   /// Down and tried again now (`#retrying`).
   retrying : Bool
   /// Said by its stream (`StationEvents::link_said`), not made of its state alone.
@@ -31,7 +34,129 @@ pub struct StationLinkSeen {
 
 /// A link of `state` with nothing more said of it.
 fn link_seen(state : String, last : Option[String], cause : Option[String], misses : Int, retry_at : Option[Int64], down_at : Option[Int64]) -> StationLinkSeen {
-  StationLinkSeen::{ state, last, cause, message: None, retrying: false, told: false, misses, retry_at, down_at }
+  StationLinkSeen::{ state, last, cause, message: None, old: None, retrying: false, told: false, misses, retry_at, down_at }
+}
+
+/// Whether still.fail cloud lists `st` as `online: false` (`link.ts` `#cloudSaysOffline`).
+fn ClientCore::station_cloud_says_offline(self : ClientCore, st : String) -> Bool {
+  match self.station_events(st) {
+    Some(ev) => if ev.is_cloud_offline() { return true }
+    None => ()
+  }
+  let (ws, sid) = match views::membership_address(st) {
+    Some(p) => p
+    None => (self.workspace, st)
+  }
+  if ws.length() == 0 || sid.length() == 0 {
+    return false
+  }
+  match store::get_workspace(self.db, ws) {
+    sql::SqlResult::Ok(Some(row)) =>
+    match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(v) =>
+      match base_codec::json_get(v, "stations") {
+        Some(base_codec::Json::Arr(xs)) => {
+          for i in 0..<xs.length() {
+            if cj_string(xs[i], "id") == Some(sid) {
+              return match base_codec::json_get(xs[i], "online") {
+                Some(base_codec::Json::Bool(true)) => false
+                _ => true
+              }
+            }
+          }
+          false
+        }
+        _ => false
+      }
+      base_codec::JsonParseResult::Err(_) => false
+    }
+    _ => false
+  }
+}
+
+/// Why a station taken for down is not reached, as the device can tell now (`link.ts:472-476` `#cause`).
+fn ClientCore::station_down_cause(self : ClientCore, st : String, down_at : Option[Int64], now : Int64) -> String {
+  if self.cloud_down() {
+    "network"
+  } else if views::down_updating(self.choose_overview(st), down_at, now) {
+    "updating"
+  } else if self.station_cloud_says_offline(st) {
+    "station"
+  } else {
+    "unreached"
+  }
+}
+
+/// Re-evaluate `cause` for every down station when cloud reachability or workspace station online flags change
+/// (`link.ts:480-489` `recause`).
+pub fn ClientCore::recause_station_links(self : ClientCore) -> Unit {
+  let now = self.choose_now()
+  let ks = self.station_links.keys()
+  for i in 0..<ks.length() {
+    let st = ks[i]
+    match self.station_links.get(st) {
+      Some(seen) => {
+        if seen.state != "offline" && !(seen.state == "connecting" && seen.last == Some("offline")) {
+          continue
+        }
+        if seen.cause == Some("lock") {
+          continue
+        }
+        let next_cause = Some(self.station_down_cause(st, seen.down_at, now))
+        if seen.cause == next_cause {
+          continue
+        }
+        let updated = StationLinkSeen::{
+          state: seen.state,
+          last: seen.last,
+          cause: next_cause,
+          message: seen.message,
+          old: seen.old,
+          retrying: seen.retrying,
+          told: seen.told,
+          misses: seen.misses,
+          retry_at: seen.retry_at,
+          down_at: seen.down_at,
+        }
+        self.station_links.set(st, updated)
+        self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+          t.name == "stationDiag" && topic_text(t, "station") == st
+        })
+        self.refresh_link_surface_subs(st)
+        if !self.links_recaused.contains(st) {
+          self.links_recaused.push(st)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+/// Notify that the account's cloud `/v1/events` socket opened (`link.ts` `noteCloudBack` + `status.socketUp`):
+/// clears `status_downs`, updates down causes, and wakes any stations sleeping in `OFFLINE_RETRY_MS`.
+pub fn ClientCore::cloud_events_opened(self : ClientCore) -> Unit {
+  self.status_socket_up()
+  self.events.note_cloud_reconnected()
+  let ks = self.extra_events.keys()
+  for i in 0..<ks.length() {
+    match self.extra_events.get(ks[i]) {
+      Some(ev) => ev.note_cloud_reconnected()
+      None => ()
+    }
+  }
+}
+
+/// Sync `cloud_offline` on attached `StationEvents` from `ws.stations` (`link.ts` `#cloudSaysOffline` + `cameOnline`).
+pub fn ClientCore::sync_workspace_station_online(self : ClientCore, ws_id : String, stations : Array[CloudStation]) -> Unit {
+  for i in 0..<stations.length() {
+    let s = stations[i]
+    let addr = if s.id.contains("/") { s.id } else { ws_id + "/" + s.id }
+    match self.station_events(addr) {
+      Some(ev) => ev.set_cloud_online(s.online)
+      None => ()
+    }
+  }
+  self.recause_station_links()
 }
 
 /// The state of `st`'s stream as the runtime drains it (`CoreEvent::ConnectionChanged`), kept for its diagnostics;
@@ -56,23 +181,27 @@ pub fn ClientCore::note_station_link(self : ClientCore, st : String, state : Con
   }
   let down_since = match down_at { Some(at) => Some(at); None => Some(now) }
   // (went down as its update took it down: said so, and taken for down, `#cause`'s `updating`)
-  let cause_down = fn(at : Option[Int64]) -> Option[String] {
+  let cause_updating = fn(at : Option[Int64]) -> Option[String] {
     if views::down_updating(self.choose_overview(st), at, now) { Some("updating") } else { None }
   }
   let retry_at = match state {
     ConnectionState::Reconnecting(delay) => Some(now + delay.to_int64())
     _ => None
   }
-  let missed = match state {
-    ConnectionState::Connected => 0
-    ConnectionState::Reconnecting(_) => misses + 1
-    _ => misses
-  }
+  let ev_opt = self.station_events(st)
   let told = match state {
     ConnectionState::Disconnected("stopped") => None
-    _ => match self.station_events(st) {
+    _ => match ev_opt {
       Some(ev) => ev.link_said()
       None => None
+    }
+  }
+  let missed = match told {
+    Some(link) => link.misses
+    None => match state {
+      ConnectionState::Connected => 0
+      ConnectionState::Reconnecting(_) => misses + 1
+      _ => misses
     }
   }
   let seen = match told {
@@ -86,12 +215,25 @@ pub fn ClientCore::note_station_link(self : ClientCore, st : String, state : Con
           None => Some(now)
         }
       }
-      let cause = if link.lock { Some("lock") } else if link.state != "online" { cause_down(since) } else { None }
+      let is_down_state = link.state == "offline" || (link.state == "connecting" && link.last == Some("offline"))
+      let cause = if link.lock {
+        Some("lock")
+      } else if is_down_state {
+        Some(self.station_down_cause(st, since, now))
+      } else if link.state != "online" {
+        cause_updating(since)
+      } else {
+        None
+      }
       StationLinkSeen::{
         state: link.state,
         last: link.last,
         cause,
         message: link.message(self.lang),
+        old: match link.old {
+          Some(o) => Some(o)
+          None => link.too_old()
+        },
         retrying: link.retrying,
         told: true,
         misses: missed,
@@ -104,34 +246,125 @@ pub fn ClientCore::note_station_link(self : ClientCore, st : String, state : Con
       ConnectionState::Connected => link_seen("online", None, None, 0, None, None)
       ConnectionState::Connecting => {
         let at = if last_down.is_some() { down_at } else { None }
-        link_seen("connecting", last_down, if last_down.is_some() { cause_down(at) } else { None }, misses, None, at)
+        let c = if last_down.is_some() {
+          match was {
+            Some(w) if w.cause == Some("lock") => Some("lock")
+            _ => Some(self.station_down_cause(st, at, now))
+          }
+        } else {
+          None
+        }
+        link_seen("connecting", last_down, c, misses, None, at)
       }
-      ConnectionState::Reconnecting(_) => link_seen("offline", None, cause_down(down_since), missed, retry_at, down_since)
+      ConnectionState::Reconnecting(_) => link_seen("offline", None, Some(self.station_down_cause(st, down_since, now)), missed, retry_at, down_since)
       // (its stream held until the station lets this device in under the authorization now)
       ConnectionState::Disconnected("awaiting_admission") => link_seen("offline", None, Some("lock"), misses, None, down_since)
-      ConnectionState::Disconnected(_) => link_seen("offline", None, cause_down(down_since), misses, None, down_since)
+      ConnectionState::Disconnected(_) => link_seen("offline", None, Some(self.station_down_cause(st, down_since, now)), misses, None, down_since)
     }
   }
   let came_back = seen.state == "online" && (match was { Some(w) => w.state != "online"; None => true })
   self.station_links.set(st, seen)
+  if seen.state != "online" {
+    match self.station_contacts.get(st) {
+      Some(contact) => contact.flush(self.choose_now())
+      None => ()
+    }
+  }
   self.links_moved()
-  self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "stationDiag" && topic_text(t, "station") == st })
+  let link_surface_changed = match was {
+    Some(w) => w.state != seen.state || w.last != seen.last || w.cause != seen.cause || w.message != seen.message || w.old != seen.old || w.retrying != seen.retrying || w.told != seen.told
+    None => true
+  }
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+    t.name == "stationDiag" && topic_text(t, "station") == st
+  })
+  if link_surface_changed {
+    self.refresh_link_surface_subs(st)
+    self.push_station_rates(st)
+  }
+  self.pill_link_changed(st)
   self.machine_logins_link_moved(st)
   self.jobs_link_moved(st)
   // (its use followed only while it is up)
   self.resources_tune()
   // (reached again: the files its drafts kept waiting go up now, `link.ts` `setLink`'s `composers.stationBack`)
   if came_back {
+    self.search_station_attached(st)
     self.composer_station_back(st)
+    self.cards_station_back(st)
     // (and what was to go to it while it was not, taken for down, goes now: `viewCalls.stationBack`)
     self.local_outbox.flush_station_offline(self.rt, st)
+    self.check_restores(st)
   }
+}
+
+/// Incrementally refresh active router subscriptions whose output reflects `st`'s link state (`Delta` when keyed/diffable).
+fn ClientCore::refresh_link_surface_subs(self : ClientCore, st : String) -> Unit {
+  for told in self.link_surface_refresh(st) {
+    let (tname, only) = told
+    let pairs = self.router.refresh_topic_with_topics(tname, include=only)
+    for i in 0..<pairs.length() {
+      let (topic, ev) = pairs[i]
+      let (j, b) = self.encode_sub_event(topic, ev)
+      self.emit_wire_out(j, bytes=b)
+    }
+  }
+}
+
+/// The pages that say how station `st` is reached, each with which of its subscriptions: the station's own (its chats,
+/// rows and page) and every page of its workspace that says what its stations' links are, as each reads `link` in
+/// `views.ts`.
+pub fn ClientCore::link_surface_refresh(self : ClientCore, st : String) -> Array[(String, (protocol::Topic) -> Bool)] {
+  let st_ws = self.resolve_station_workspace(st)
+  let out : Array[(String, (protocol::Topic) -> Bool)] = []
+  for tname in ["chat", "chatRow", "station", "stationDiag"] {
+    out.push((tname, fn(t : protocol::Topic) -> Bool { topic_text(t, "station") == st }))
+  }
+  for tname in [
+    "chats", "stations", "chatSearch", "newChat", "profiles", "profile", "profilesOverview", "modelCache", "connects", "usage",
+    "usageWorkload", "agentRates", "fleet", "stationUpdates", "longJobs", "archive", "search",
+  ] {
+    out.push((tname, fn(t : protocol::Topic) -> Bool {
+      let sc = topic_text(t, "scope")
+      sc == "" || sc == st_ws || sc == "all"
+    }))
+  }
+  out
+}
+
+/// The stations whose down cause moved since last asked (`recause_station_links`: the cloud's socket went or came),
+/// taken: what a runtime holding subscriptions of its own tells them again (`link_surface_refresh`).
+pub fn ClientCore::take_links_recaused(self : ClientCore) -> Array[String] {
+  let out = self.links_recaused.copy()
+  self.links_recaused.clear()
+  out
 }
 
 /// `st`'s link as its stream said it (`told`), none where it said nothing yet.
 pub fn ClientCore::station_link_told(self : ClientCore, st : String) -> Option[StationLinkSeen] {
   match self.station_links.get(st) {
     Some(s) => if s.told { Some(s) } else { None }
+    None => None
+  }
+}
+
+/// Whether a station's link is up as `views.ts` `stationOnline` takes it of its `link`: as its stream said it, where it
+/// said it (up while not `down`: one coming back, `reconnecting`, is up); else as the host's links say
+/// (`is_station_online`, standing in for `link.ts`'s own state before its stream says it), none known: up.
+pub fn ClientCore::link_online(self : ClientCore, st : String) -> Bool {
+  match self.station_link_told(st) {
+    Some(seen) => !views::link_down(seen.state, seen.last, seen.cause)
+    None => match self.choose.online {
+      Some(f) => f(st)
+      None => true
+    }
+  }
+}
+
+/// `link_online` as the host's predicate, where the host knows its links (`choose.online`); none where it does not.
+pub fn ClientCore::link_online_of(self : ClientCore) -> Option[(String) -> Bool] {
+  match self.choose.online {
+    Some(_) => Some(fn(st : String) -> Bool { self.link_online(st) })
     None => None
   }
 }
@@ -146,9 +379,10 @@ pub fn ClientCore::station_down(self : ClientCore, st : String) -> Bool {
 }
 
 /// `st`'s link as a page reads it (`views.ts` `linkValue`: `{state, message, last, retrying?, cause?}`), as its stream
-/// said it (`told`); none where it said nothing yet, the host's link then saying whether it is up.
-pub fn ClientCore::station_link_json(self : ClientCore, st : String) -> Option[base_codec::Json] {
-  let seen = match self.station_link_told(st) {
+/// said it (`told`); none where it said nothing yet, the host's link then saying whether it is up. `untold`: as the
+/// host's link says it too where the stream said nothing yet (`link.ts` keeps both in one).
+pub fn ClientCore::station_link_json(self : ClientCore, st : String, untold : Bool = false) -> Option[base_codec::Json] {
+  let seen = match if untold { self.station_links.get(st) } else { self.station_link_told(st) } {
     Some(s) => s
     None => return None
   }
@@ -164,6 +398,10 @@ pub fn ClientCore::station_link_json(self : ClientCore, st : String) -> Option[b
   }
   match seen.cause {
     Some(c) => fs.push(("cause", base_codec::json_str(c)))
+    None => ()
+  }
+  match seen.old {
+    Some(o) => fs.push(("old", base_codec::json_str(o)))
     None => ()
   }
   Some(base_codec::json_obj(fs))
@@ -209,9 +447,21 @@ fn ClientCore::evaluate_station_diag_topic(self : ClientCore, id : Int64, topic 
     // (none told yet: up where the host's link is, else being opened)
     None => link_seen(if self.link_up(st) { "online" } else { "connecting" }, None, None, 0, None, None)
   }
-  let last_seen = match base_codec::json_get(listed, "last_seen") {
-    Some(base_codec::Json::Num(n, _)) => if n > 0.0 { Some(n.to_int64()) } else { None }
+  let last_seen = match self.station_last_seen_with_cloud(st, base_codec::json_get(listed, "last_seen")) {
+    Some(n) if n > 0.0 => Some(n.to_int64())
     _ => None
+  }
+  let cloud_is_down = self.cloud_down()
+  let relay_name = fn(h : String) -> Option[String] { self.relay_name(h) }
+  let net = match self.net_last_value(st) {
+    Some(v) => {
+      let shown = present::present_net(v, relay_name, self.lang)
+      match cj_string(shown, "path") {
+        Some(path) => Some((path, cj_string(present::cj_at(shown, "rtt"), "text")))
+        None => None
+      }
+    }
+    None => None
   }
   let input = views::StationDiagInput::{
     id: sid,
@@ -219,15 +469,36 @@ fn ClientCore::evaluate_station_diag_topic(self : ClientCore, id : Int64, topic 
     version: cj_string(listed, "version"),
     last_seen_sec: last_seen,
     link: views::DiagLink::{ state: seen.state, cause: seen.cause, message: seen.message, last: seen.last },
-    link_diag: Some(views::LinkDiag::{ misses: seen.misses, slow_backoff: false, retry_at: seen.retry_at, last_end: None, cloud_down: false }),
+    link_diag: Some(views::LinkDiag::{ misses: seen.misses, slow_backoff: false, retry_at: seen.retry_at, last_end: None, cloud_down: cloud_is_down }),
     peer_diag: None,
-    net: None,
-    cloud_down: false,
+    net,
+    cloud_down: cloud_is_down,
     now_ms: self.choose_now(),
     utc_offset_min: self.utc_offset_min,
     brand: i18n::product_of(self.cloud_origin).name,
     lang: self.lang,
-    relay_name: fn(_h : String) -> Option[String] { None },
+    relay_name,
   }
-  Some(protocol::CoreEvent::Value(id, views::project_station_diag(input), None))
+  let with_routes = views::StationDiagInput::{ ..input, peer_diag: self.station_peer_diag(st) }
+  Some(protocol::CoreEvent::Value(id, views::project_station_diag(with_routes), None))
+}
+
+pub fn ClientCore::set_station_diag_reader(self : ClientCore, st : String, read : () -> Option[mesh::PeerDiag]) -> Unit {
+  self.station_cards.diag_readers.set(st, read)
+}
+
+fn ClientCore::station_peer_diag(self : ClientCore, st : String) -> Option[views::PeerDiag] {
+  let get = match self.station_cards.diag_readers.get(st) {
+    Some(read) => read
+    None => return None
+  }
+  let got = match get() {
+    Some(diag) => diag
+    None => return None
+  }
+  let attempts : Array[views::DiagAttempt] = []
+  for a in got.attempts {
+    attempts.push(views::DiagAttempt::{ via: a.via, outcome: a.outcome, stage: a.stage, total_ms: a.total_ms, error: a.error })
+  }
+  Some(views::PeerDiag::{ relays: got.relays, lan: got.lan, tailnet: got.tailnet, attempts })
 }

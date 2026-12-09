@@ -6,6 +6,25 @@ import { bridge, type Asked, type Answer } from "../web/src/previewBridge.ts";
 const asked = (extra: Partial<Asked> = {}): Asked => ({ id: 1, method: "GET", path: "/module.js?v=1", headers: [], body: null, ...extra });
 const answer = (extra: Partial<Answer> = {}): Answer => ({ status: 200, headers: [["content-type", "text/javascript"], ["cache-control", "max-age=3600"], ["etag", '"v1"']], body: new TextEncoder().encode("export default 1"), ...extra });
 
+function requestPreview(port: MessagePort, request: Asked): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    let status = 0, body = "";
+    const receive = ({ data }: MessageEvent) => {
+      if (data.id !== request.id) return;
+      if (data.head) status = data.head.status;
+      if (data.chunk) body += new TextDecoder().decode(data.chunk);
+      if (data.error || data.end) {
+        port.removeEventListener("message", receive);
+        if (data.error) reject(new Error(data.error));
+        else resolve({ status, body });
+      }
+    };
+    port.addEventListener("message", receive);
+    port.start();
+    port.postMessage(request);
+  });
+}
+
 test("fresh static resources are reused without detaching cached bytes; keys include path and request headers", () => {
   const cache = new PreviewCache();
   cache.prepare(asked()).save(answer());
@@ -41,7 +60,7 @@ test("reload re-fetches, no-store and explicit conditionals/ranges bypass, old u
   }
   const explicit = cache.prepare(asked({ headers: [["if-none-match", '"custom"']] }));
   assert.equal(explicit.revalidated({ status: 304, headers: [] }), undefined);
-  cache.prepare(asked()).save(answer({ headers: [...answer().headers, ["age", "3601"]] }));
+  cache.prepare(asked({ cache: "reload" })).save(answer({ headers: [...answer().headers, ["age", "3601"]] }));
   assert.equal(cache.prepare(asked()).fresh, undefined);
 });
 
@@ -61,10 +80,48 @@ test("dynamic, no-store, wildcard Vary, cookies, and oversized answers are not c
 
 test("mutations clear cached resources and prevent older in-flight requests from repopulating them", () => {
   const cache = new PreviewCache();
-  const pending = cache.prepare(asked()); pending.save(answer());
+  cache.prepare(asked()).save(answer());
+  const pending = cache.prepare(asked({ cache: "reload" }));
   cache.prepare(asked({ method: "POST", path: "/update" }));
   pending.save(answer());
   assert.equal(cache.prepare(asked()).fresh, undefined);
+});
+
+test("an older response cannot discard the asset fetched after a mutation", () => {
+  const cache = new PreviewCache();
+  const older = cache.prepare(asked());
+  cache.prepare(asked({ method: "POST", path: "/update" }));
+  const newer = answer({ body: new TextEncoder().encode("export default 2") });
+  cache.prepare(asked()).save(newer);
+  older.discard();
+  assert.deepEqual(cache.prepare(asked()).fresh?.body, newer.body);
+});
+
+const uncachedReads = [{ method: "HEAD" }, { cache: "no-store" }] satisfies Partial<Asked>[];
+
+test("a HEAD or no-store read invalidates the saved asset and leaves the next GET to fetch it", () => {
+  for (const options of uncachedReads) {
+    const cache = new PreviewCache();
+    cache.prepare(asked()).save(answer());
+    const request = cache.prepare(asked(options));
+    request.discard();
+    request.save(answer());
+    request.finish();
+    assert.equal(cache.prepare(asked()).fresh, undefined, JSON.stringify(options));
+  }
+});
+
+test("a late HEAD or no-store read cannot discard a newer reload's asset", () => {
+  for (const options of uncachedReads) {
+    const cache = new PreviewCache();
+    cache.prepare(asked()).save(answer());
+    const older = cache.prepare(asked(options));
+    const newer = answer({ body: new TextEncoder().encode("export default 2") });
+    cache.prepare(asked({ cache: "reload" })).save(newer);
+    older.discard();
+    older.finish();
+    assert.deepEqual(cache.prepare(asked()).fresh?.body, newer.body, JSON.stringify(options));
+  }
 });
 
 test("entry and byte budgets evict resources", () => {
@@ -89,16 +146,7 @@ test("the real message bridge streams once, reuses immutable bytes, revalidates 
     if (!unchanged) progress!({ chunk: true }, new TextEncoder().encode(`export default ${version}`));
     return { value: null };
   } });
-  const get = (id: number, path: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
-    let status = 0, body = "";
-    port2.onmessage = ({ data }) => {
-      if (data.error) reject(new Error(data.error));
-      if (data.head) status = data.head.status;
-      if (data.chunk) body += new TextDecoder().decode(data.chunk);
-      if (data.end) resolve({ status, body });
-    };
-    port2.postMessage(asked({ id, path }));
-  });
+  const get = (id: number, path: string) => requestPreview(port2, asked({ id, path }));
   try {
     assert.deepEqual(await get(1, "/dep.js"), { status: 200, body: "export default 1" });
     assert.deepEqual(await get(2, "/dep.js"), { status: 200, body: "export default 1" });
@@ -109,4 +157,34 @@ test("the real message bridge streams once, reuses immutable bytes, revalidates 
     version++;
     assert.deepEqual(await get(5, "/src.js"), { status: 200, body: "export default 2" });
   } finally { stop(); port2.close(); }
+});
+
+test("a slow preview response cannot replace the asset from a newer reload", async () => {
+  const { port1, port2 } = new MessageChannel();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const stop = bridge(port1, { station: "s", service: 1234, streams: true, call: async (_name, _params, _bytes, progress) => {
+    const version = ++calls;
+    if (version === 1) {
+      started.resolve();
+      await release.promise;
+    }
+    progress!({ head: { status: 200, headers: answer().headers } });
+    progress!({ chunk: true }, new TextEncoder().encode(`export default ${version}`));
+    return { value: null };
+  } });
+  try {
+    const older = requestPreview(port2, asked());
+    await started.promise;
+    assert.deepEqual(await requestPreview(port2, asked({ id: 2, cache: "reload" })), { status: 200, body: "export default 2" });
+    release.resolve();
+    assert.deepEqual(await older, { status: 200, body: "export default 1" });
+    assert.deepEqual(await requestPreview(port2, asked({ id: 3 })), { status: 200, body: "export default 2" });
+    assert.equal(calls, 2);
+  } finally {
+    release.resolve();
+    stop();
+    port2.close();
+  }
 });

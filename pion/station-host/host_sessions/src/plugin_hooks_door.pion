@@ -1,0 +1,230 @@
+import "base_codec"
+import "host_plugins"
+import "host_runtime"
+import "sql_db"
+import "station_jobs"
+
+// The workspace's plugins' event hooks (host_plugins hooks.pion), fed from the station's own writes: a turn started
+// or ended and the chat's state it left (`SessionEngine::store`'s `startTurnFor` and `endTurn`), a job's end once
+// kept (`persist_job_state`, every local job's change, `Remoting::jobs_store`'s `jobEnded` among them, and the store
+// alone for a job the manager no longer holds), a card answered (`close_card_in_tx_db_matched`, the station's own
+// and a member's; Comma's silent close of a card by a reply is not fed) and a chat made here (`chat_made`, once its
+// rows are committed: a member's new chat, an agent's `chat_create`, another station's, a handoff's or a machine
+// session's continued, a connect's new chat of a message, a Comma Task or a group thread). The sessions actor only puts what it wrote in
+// the `HookQueue`, in memory, and hands its key to the hooks' own pool (`WaitPool::new(HOOK_THREADS,
+// HOOK_QUEUE_MOST)`, never the grants' or the waits'); nothing is read, waited for or run on the actor. On the pool
+// the event is taken as the store kept it (`hook_found`): its chat where the writer did not know it, a turn's
+// outcome and declared state as committed (an `endTurn` the store turned to `final`, a card having been answered),
+// and its workspace, which must be one this station is a full station of; a chat of no workspace of its own is the
+// home's only while the home is the one the station started with. A hook's outcome never changes the write it followed.
+
+struct HookFeed {
+  queue : host_plugins::HookQueue
+  // (the chats of the turns started in this process, so their ends merge by chat; one started before is found off
+  // the actor)
+  turns : Map[String, String]
+  // (the jobs whose end was told: a job kept again, or ended again by a peer, is told once)
+  jobs_told : Map[String, Bool]
+  // The home workspace as the station started, stamped on each event: once the home changes, a chat of no workspace
+  // of its own is told to no one.
+  mut home : String
+  // How a key is handed to the hooks' pool (None: no plugins here, or the station stopping).
+  mut submit : Option[(String) -> Bool]
+}
+
+let HOOK_TURNS_MOST : Int = 4096
+
+fn HookFeed::new() -> HookFeed {
+  HookFeed::{ queue: host_plugins::HookQueue::new(), turns: Map::new(), jobs_told: Map::new(), home: "", submit: None }
+}
+
+// Arms the feed with its pool and the home workspace as the station starts.
+fn HookFeed::arm(self : HookFeed, submit : (String) -> Bool, home : String) -> Unit {
+  self.home = home
+  self.submit = Some(submit)
+}
+
+// Puts `e` in the queue and hands a new key to the pool; a key the pool refuses is dropped and counted.
+fn HookFeed::emit(self : HookFeed, e : host_plugins::HookEvent) -> Unit {
+  match self.submit {
+    Some(submit) =>
+    match self.queue.put(host_plugins::HookEvent::{ ..e, home: self.home }, e.at_ms) {
+      host_plugins::Queued::Fresh(key) => if !submit(key) { self.queue.forget(key) }
+      _ => ()
+    }
+    None => ()
+  }
+}
+
+// What a write `SessionEngine::store` made is to hooks, at `now_ms`.
+fn HookFeed::stored(self : HookFeed, name : String, args : Array[base_codec::Json], now_ms : Int64) -> Unit {
+  if self.submit is None {
+    return
+  }
+  let text = fn(i : Int) -> String { arg_str(args, i) }
+  if name == "startTurnFor" {
+    let turn = text(0)
+    let session = text(1)
+    if session != "" && self.turns.keys().length() < HOOK_TURNS_MOST {
+      self.turns.set(turn, session)
+    }
+    self.emit(host_plugins::HookEvent::{ ..host_plugins::hook_event("turn.started", now_ms), session, turn, status: "running" })
+  } else if name == "endTurn" {
+    let turn = text(0)
+    let session = self.turns.get(turn).unwrap_or("")
+    let _ = self.turns.remove(turn)
+    let ended = host_plugins::HookEvent::{ ..host_plugins::hook_event("turn.completed", now_ms), session, turn, status: text(1), declared: text(3) }
+    self.emit(ended)
+    match host_plugins::chat_state(ended.status, ended.declared) {
+      Some(state) => self.emit(host_plugins::HookEvent::{ ..ended, event: "chat.state_changed", state })
+      None => ()
+    }
+  }
+}
+
+// Chat `key`, just made here at `now_ms` (its rows committed), as `chat.created`.
+fn HookFeed::made(self : HookFeed, key : String, now_ms : Int64) -> Unit {
+  if self.submit is None || key == "" {
+    return
+  }
+  self.emit(host_plugins::HookEvent::{ ..host_plugins::hook_event("chat.created", now_ms), session: key })
+}
+
+// Tells the plugins' hooks of chat `key` made here at `now_ms` (`TurnOwner::chat_made`; nothing where none listens).
+fn chat_made(owner : TurnOwner, key : String, now_ms : Int64) -> Unit {
+  match owner.chat_made {
+    Some(f) => f(key, now_ms)
+    None => ()
+  }
+}
+
+// Job `j` as it was just kept, told once it is over (a service that exited is started again: not over).
+fn HookFeed::job_kept(self : HookFeed, j : station_jobs::JobRecord) -> Unit {
+  if self.submit is None || !job_is_over(j) {
+    return
+  }
+  if !self.first_end(j.id) {
+    return
+  }
+  let at = j.ended_at.unwrap_or(0L)
+  let code = match j.exit_code { Some(c) => Some(c.to_int64()); None => None }
+  self.emit(host_plugins::HookEvent::{ ..host_plugins::hook_event("job.ended", at), session: j.session, job: j.id, job_state: station_jobs::job_state_to_str(j.state), exit_code: code })
+}
+
+// Whether job end `id` is not told yet (a job that is not a service ends once; a service started again is not over).
+fn HookFeed::first_end(self : HookFeed, id : String) -> Bool {
+  if self.jobs_told.contains(id) {
+    return false
+  }
+  if self.jobs_told.length() >= HOOK_TURNS_MOST {
+    self.jobs_told.clear()
+  }
+  self.jobs_told.set(id, true)
+  true
+}
+
+// A job the manager does not hold whose end `jobEnded` kept in the store alone (its chat, and whether it is a service
+// started again, found off the actor): told once a state, since a service's `exited` found there to be no end must
+// not hold back its `stopped` after.
+fn HookFeed::job_stored(self : HookFeed, id : String, state : String, exit_code : Option[Int64], at : Int64) -> Unit {
+  if self.submit is None || (state != "exited" && state != "stopped" && state != "failed") || !self.first_end(id + "@" + state) {
+    return
+  }
+  self.emit(host_plugins::HookEvent::{ ..host_plugins::hook_event("job.ended", at), job: id, job_state: state, exit_code })
+}
+
+// The station stopping: nothing more is handed to the pool, and what waits is dropped.
+fn HookFeed::close(self : HookFeed) -> Unit {
+  self.submit = None
+  self.queue.close()
+}
+
+struct PluginHookJob {
+  feed : HookFeed
+  tools : host_plugins::PluginTools
+  data : String
+  key : String
+}
+
+fn hook_text(db : sql_db::Db, sql : String, args : Array[base_codec::Json], col : String) -> String {
+  match db.first(sql, args) {
+    Ok(Some(r)) => text_column(r, col)
+    _ => ""
+  }
+}
+
+// Event `e` as the store kept it, with its workspace and the chat's title: its chat found where the writer did not
+// know it (from its turn, job or card), a turn's outcome and declared state as committed (the chat's state from them
+// again), and the chat's workspace; a chat of none is the `home`'s only while that is the home `e` was written under.
+// None: nothing to tell (no chat of this station's, a state that is none, a service started again, the home changed).
+fn hook_found(data : String, e0 : host_plugins::HookEvent, home : String) -> Option[(host_plugins::HookEvent, String, Option[String])] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=1000) {
+    Ok(db) => db
+    Err(_) => return None
+  }
+  let found = hook_found_in(db, e0, home)
+  db.close()
+  found
+}
+
+fn hook_found_in(db : sql_db::Db, e0 : host_plugins::HookEvent, home : String) -> Option[(host_plugins::HookEvent, String, Option[String])] {
+  let mut e = e0
+  if e.event == "turn.completed" || e.event == "chat.state_changed" {
+    let r = match db.first("SELECT session_key,outcome,declared FROM turns WHERE id=?1", [base_codec::json_str(e.turn)]) {
+      Ok(Some(r)) => r
+      _ => return None
+    }
+    e = host_plugins::HookEvent::{ ..e, session: text_column(r, "session_key"), status: text_column(r, "outcome"), declared: text_column(r, "declared") }
+    if e.event == "chat.state_changed" {
+      match host_plugins::chat_state(e.status, e.declared) {
+        Some(state) => e = host_plugins::HookEvent::{ ..e, state }
+        None => return None
+      }
+    }
+  } else if e.session == "" && e.job != "" {
+    let r = match db.first("SELECT session_key,port FROM jobs WHERE id=?1", [base_codec::json_str(e.job)]) {
+      Ok(Some(r)) => r
+      _ => return None
+    }
+    if e.job_state == "exited" && !(sql_db::row_val(r, "port") is Null) {
+      return None
+    }
+    e = host_plugins::HookEvent::{ ..e, session: text_column(r, "session_key") }
+  } else if e.session == "" && e.card_thread != 0L {
+    e = host_plugins::HookEvent::{ ..e, session: hook_text(db, "SELECT author FROM entries WHERE thread=?1 AND n=?2 AND kind='message'", [sql_db::int64_to_json(e.card_thread), sql_db::int64_to_json(e.card_n)], "author") }
+  }
+  let r = match db.first("SELECT ws,title FROM sessions WHERE key=?1", [base_codec::json_str(e.session)]) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let ws = match optional(text_column(r, "ws")) {
+    Some(ws) => ws
+    None => if home != "" && home == e.home { home } else { return None }
+  }
+  Some((e, ws, optional(text_column(r, "title"))))
+}
+
+fn PluginHookJob::run(self : PluginHookJob, w : World, stop : host_runtime::CancelToken) -> Unit {
+  let e = match self.feed.queue.take(self.key) {
+    Some(e) => e
+    None => return
+  }
+  let (e, ws, title) = match hook_found(self.data, e, home_workspace(w, self.data).unwrap_or("")) {
+    Some(f) => f
+    None => return
+  }
+  let policy = match self.tools.policy(w, ws) {
+    Some(p) => p
+    None => return
+  }
+  // (no wake, no hook: a socket the stop could not end would hold the pool past the station's stop)
+  let wake = host_runtime::subscribe(stop)
+  match host_plugins::system_net(wake) {
+    Ok(net) => {
+      let env = host_plugins::CallEnv::{ secret: host_plugins::no_secret, net, stop, now_ms: clock_now_ms(w), clock: host_plugins::wall_clock }
+      let _ = self.tools.hook(ws, policy, e, fn() { title }, env)
+    }
+    Err(_) => ()
+  }
+  host_runtime::unsubscribe(w, stop, wake)
+}

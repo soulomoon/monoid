@@ -69,8 +69,8 @@ int32_t sfc_open(const char *path, int32_t append) {
 #ifdef _WIN32
     wchar_t *w = sfc_wide(path);
     if (w == NULL) return -1;
-    DWORD access = (append == 1) ? FILE_APPEND_DATA : GENERIC_WRITE;
-    DWORD disp = (append == 2) ? CREATE_NEW : OPEN_ALWAYS;
+    DWORD access = (append == 1 || append == 3) ? FILE_APPEND_DATA : GENERIC_WRITE;
+    DWORD disp = (append == 2) ? CREATE_NEW : (append == 3) ? OPEN_EXISTING : OPEN_ALWAYS;
     HANDLE h = CreateFileW(w, access, SFC_SHARE, NULL, disp,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     free(w);
@@ -96,9 +96,11 @@ int32_t sfc_open(const char *path, int32_t append) {
     }
     return (int32_t)fd;
 #else
-    int flags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-    if (append == 2) flags |= O_EXCL;
-    else if (append) flags |= O_APPEND;
+    int flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    if (append == 3) flags |= O_APPEND;
+    else if (append == 2) flags |= O_CREAT | O_EXCL;
+    else if (append) flags |= O_CREAT | O_APPEND;
+    else flags |= O_CREAT;
     int fd = open(path, flags, 0666);
     if (fd < 0) return -1;
     struct stat st;

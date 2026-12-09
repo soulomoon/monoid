@@ -128,7 +128,7 @@ test("an invitation waits for its email: signing in with it shows the invitation
     const alice = h.as(await h.login("alice"));
     const bob = h.as(await h.login("bob"));
     const home = await (await alice("POST", "/v1/workspaces", { name: "Home" })).json() as any;
-    assert.equal((await alice("POST", `/v1/workspaces/${home.id}/invitations`, { role: "member" })).status, 400, "an email is required");
+    assert.equal((await alice("POST", `/v1/workspaces/${home.id}/invitations`, { role: "owner" })).status, 400, "an owner's needs an email (a link to anyone is a member's or an admin's: open-invitations.test.ts)");
     assert.equal((await alice("POST", `/v1/workspaces/${home.id}/invitations`, { role: "member", email: "alice@example.test" })).status, 409, "already a member");
     await alice("POST", `/v1/workspaces/${home.id}/invitations`, { role: "member", email: "Bob@Example.test" });
     const me = await (await bob("GET", "/v1/me")).json() as any;
@@ -478,7 +478,7 @@ test("initSchema creates indexes for hot Directory lookups and stays idempotent"
       },
     };
     const db = new DirectoryDb({ storage: { sql } } as unknown as DurableObjectState, {} as Env);
-    const migrations = { freePlan() {}, stationMembers() {} };
+    const migrations = { freePlan() {}, stationMembers() {}, stationCapFloor() {} };
     initSchema(db, migrations);
     initSchema(db, migrations);
 
@@ -504,6 +504,38 @@ test("initSchema creates indexes for hot Directory lookups and stays idempotent"
       const detail = (sqlite.prepare(`EXPLAIN QUERY PLAN ${query}`).all() as { detail: string }[]).map((r) => r.detail).join(" | ");
       assert.match(detail, new RegExp(`USING (?:COVERING )?INDEX ${index}`), `${query}: ${detail}`);
     }
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("initSchema notes the station identities and whole-station beginnings from before referrals, once", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const sql = {
+      exec(query: string, ...args: unknown[]) {
+        if (args.length === 0 && !/^\s*(SELECT|PRAGMA)\b/i.test(query)) {
+          sqlite.exec(query);
+          return { toArray: () => [] };
+        }
+        const stmt = sqlite.prepare(query);
+        if (/^\s*(SELECT|PRAGMA)\b/i.test(query)) return { toArray: () => stmt.all(...(args as any[])) };
+        stmt.run(...(args as any[]));
+        return { toArray: () => [] };
+      },
+    };
+    // A Directory from before referrals: a whole station of bob's (in two workspaces) and a rig of carol's.
+    sqlite.exec(`CREATE TABLE users (sub TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', picture TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_seen INTEGER, admitted TEXT, beta INTEGER);
+      CREATE TABLE station_members (workspace TEXT NOT NULL, station TEXT NOT NULL, name TEXT NOT NULL, emoji TEXT, icon TEXT, enrolled_at INTEGER NOT NULL, enrolled_by TEXT NOT NULL, rig INTEGER, PRIMARY KEY (workspace, station));
+      INSERT INTO users (sub, email, created_at) VALUES ('bob', 'bob@example.test', 1), ('carol', 'carol@example.test', 1), ('dave', 'dave@example.test', 1);
+      INSERT INTO station_members (workspace, station, name, enrolled_at, enrolled_by, rig) VALUES ('w1', 's1', 'a', 20, 'bob', NULL), ('w2', 's1', 'a', 10, 'bob', NULL), ('w1', 'r1', 'b', 30, 'carol', 1);`);
+    const db = new DirectoryDb({ storage: { sql } } as unknown as DurableObjectState, {} as Env);
+    const migrations = { freePlan() {}, stationMembers() {}, stationCapFloor() {} };
+    initSchema(db, migrations);
+    sqlite.exec("UPDATE users SET first_station_at = 99 WHERE sub = 'bob'");
+    initSchema(db, migrations);
+    assert.deepEqual(sqlite.prepare("SELECT station, at FROM enrolled_stations ORDER BY station").all().map((r: any) => [r.station, r.at]), [["r1", 30], ["s1", 10]]);
+    assert.deepEqual(sqlite.prepare("SELECT sub, first_station_at FROM users ORDER BY sub").all().map((r: any) => [r.sub, r.first_station_at]), [["bob", 99], ["carol", null], ["dave", null]], "noted once; a rig is no beginning");
   } finally {
     sqlite.close();
   }

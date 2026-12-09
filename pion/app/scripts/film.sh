@@ -4,7 +4,7 @@
 #
 # Usage:
 #   sh pion/app/scripts/film.sh --build-only
-#   MBUI_PICTURE=<out.png> [MBUI_FIXTURE=...] [MBUI_WIN=390x844] [MBUI_DARK=1] sh pion/app/scripts/film.sh
+#   MBUI_PICTURE=<out.png> [MBUI_FIXTURE=...] [MBUI_WIN=390x844] [MBUI_DARK=1] [MBUI_FILM_FONT_SCALE=1.3] sh pion/app/scripts/film.sh
 #   MBUI_FILM=<out.mp4> MBUI_FILM_DRIVE=<script.drive> [MBUI_WIN=390x844] sh pion/app/scripts/film.sh
 #
 # Examples:

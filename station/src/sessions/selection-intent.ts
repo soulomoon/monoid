@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 import { billedPerUse } from "../agents/profiles.ts";
 import type { AgentSession, FailureReason, RuntimeEvent } from "../agents/runtime.ts";
 import type { SessionRow } from "../store/rows.ts";
@@ -15,10 +16,11 @@ import { completeTitle, titleCompletion, type TitleCompletion } from "./title-co
 
 export type IntentProblem = "noAgent" | "unsupported" | "empty" | "failed" | "timeout";
 
-export class IntentError extends Error {
+/// (its code is `station.intent.<problem>`; the words are said in the asker's language where it is answered, routes/hub.ts)
+export class IntentError extends CodedRefusal {
   readonly problem: IntentProblem;
   constructor(problem: IntentProblem) {
-    super(problem);
+    super(problem, { errorCode: code(`station.intent.${problem}`) });
     this.problem = problem;
   }
 }
@@ -30,15 +32,27 @@ export type SelectionIntentInput = {
   messageTs?: string;
   author?: string;
   lang?: Lang;
+  /// The model the asker chose (`ModelOption.model`) and its runtime, given together or not at all.
+  model?: string;
+  runtime?: string;
 };
+
+/// `chosen`: the asker's model; `small`: an automatic small-model tier; `fallback`: automatic, no small model found.
+export type IntentTier = "chosen" | "small" | "fallback";
 
 export type SelectionIntentResult = {
   intent: string;
   reply: string;
   model: string;
+  /// The runtime effort the helper ran at; "" for a chat-completions call, which has none.
+  effort: string;
+  tier: IntentTier;
 };
 
 const TIMEOUT_MS = 35_000;
+/// The chosen model's one attempt is given this long at most (within the request's own deadline), then the automatic
+/// tiers have what is left: a chosen model slow to answer never fails Poke by itself.
+export const CHOSEN_TIMEOUT_MS = 15_000;
 const MAX_ATTEMPTS = 3;
 const CONTEXT_MESSAGES = 30;
 const CONTEXT_BYTES = 32_000;
@@ -76,7 +90,28 @@ type Candidate = {
   runtime: "claude" | "codex" | "agy" | "api";
   model: string | undefined;
   completion: TitleCompletion | null;
+  tier: IntentTier;
+  /// The asker's chosen model as its own attempt: one a request, on the first profile that lists the model, given
+  /// `CHOSEN_TIMEOUT_MS` at most and outside the automatic ones' count.
+  chosen?: boolean;
 };
+
+const CHOSEN_RUNTIMES = ["claude", "codex", "agy", "dsh"] as const;
+type ChosenRuntime = (typeof CHOSEN_RUNTIMES)[number];
+/// ASCII alone, never a leading `-` or a shell's metacharacter: it is given to a CLI as `--model <m>`.
+const CHOSEN_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,199}$/;
+
+/// The asker's model and runtime when both are given and valid (a runtime of the four, a model `CHOSEN_MODEL` takes);
+/// anything else is no choice: the automatic tiers alone.
+export function chosenModel(req: { model?: string; runtime?: string }): { runtime: ChosenRuntime; model: string } | null {
+  const { model, runtime } = req;
+  if (model === undefined || runtime === undefined) return null;
+  if (!(CHOSEN_RUNTIMES as readonly string[]).includes(runtime)) return null;
+  if (!CHOSEN_MODEL.test(model)) return null;
+  return { runtime: runtime as ChosenRuntime, model };
+}
+
+const smallNamed = (model: string): boolean => SMALL_MODEL_HINTS.some((h) => model.toLowerCase().includes(h));
 
 function chars(text: string, max: number): string {
   return [...text].slice(0, max).join("");
@@ -158,53 +193,65 @@ function candidateFor(
     if (!profile.runtimes.includes("claude") || !hub.drivers.has("claude")) return null;
     const haiku = pickHaikuModel(profile, checkedModels);
     if (!haiku) return null;
-    return { row, profile, runtime: "claude", model: haiku, completion: null };
+    return { row, profile, runtime: "claude", model: haiku, completion: null, tier: "small" };
   }
   if (prefer === "codex-luna") {
     if (!profile.runtimes.includes("codex") || !hub.drivers.has("codex")) return null;
     const small = pickCodexSmallModel(profile, checkedModels);
     if (!small) return null;
-    return { row, profile, runtime: "codex", model: small, completion: null };
+    return { row, profile, runtime: "codex", model: small, completion: null, tier: "small" };
   }
   if (prefer === "agy-hydrogen") {
     if (!profile.runtimes.includes("agy") || !hub.drivers.has("agy")) return null;
     const small = pickAgySmallModel(profile, checkedModels);
     if (!small) return null;
-    return { row, profile, runtime: "agy", model: small, completion: null };
-  }
-  if (prefer === "api-small") {
-    const small = pickSmallCompletionModel(profile, row.model, checkedModels);
-    const completion = titleCompletion(profile, small, row.key);
-    if (!completion) return null;
-    return { row, profile, runtime: "api", model: completion.model, completion };
+    return { row, profile, runtime: "agy", model: small, completion: null, tier: "small" };
   }
   const completion = titleCompletion(profile, pickSmallCompletionModel(profile, row.model, checkedModels), row.key);
-  if (completion) return { row, profile, runtime: "api", model: completion.model, completion };
-  if (row.runtime === "claude" && profile.runtimes.includes("claude") && hub.drivers.has("claude")) {
-    const model = pickHaikuModel(profile, checkedModels) ?? allowedFallbackModel(profile, row.model, checkedModels);
-    if (model !== null) return { row, profile, runtime: "claude", model, completion: null };
+  if (completion) {
+    return { row, profile, runtime: "api", model: completion.model, completion, tier: smallNamed(completion.model) ? "small" : "fallback" };
   }
-  if (row.runtime === "codex" && profile.runtimes.includes("codex") && hub.drivers.has("codex")) {
-    const model = pickCodexSmallModel(profile, checkedModels) ?? allowedFallbackModel(profile, row.model, checkedModels);
-    if (model !== null) return { row, profile, runtime: "codex", model, completion: null };
-  }
-  if (row.runtime === "agy" && profile.runtimes.includes("agy") && hub.drivers.has("agy")) {
-    const model = pickAgySmallModel(profile, checkedModels) ?? allowedFallbackModel(profile, row.model, checkedModels);
-    if (model !== null) return { row, profile, runtime: "agy", model, completion: null };
-  }
-  if (profile.runtimes.includes("claude") && hub.drivers.has("claude")) {
-    const model = pickHaikuModel(profile, checkedModels) ?? allowedFallbackModel(profile, row.model, checkedModels);
-    if (model !== null) return { row, profile, runtime: "claude", model, completion: null };
-  }
-  if (profile.runtimes.includes("codex") && hub.drivers.has("codex")) {
-    const model = pickCodexSmallModel(profile, checkedModels) ?? allowedFallbackModel(profile, row.model, checkedModels);
-    if (model !== null) return { row, profile, runtime: "codex", model, completion: null };
-  }
-  if (profile.runtimes.includes("agy") && hub.drivers.has("agy")) {
-    const model = pickAgySmallModel(profile, checkedModels) ?? allowedFallbackModel(profile, row.model, checkedModels);
-    if (model !== null) return { row, profile, runtime: "agy", model, completion: null };
+  if (prefer === "api-small") return null;
+  // (the small pick's model is a small tier's; the chat's own or the first the profile names is the fallback's)
+  const process = (runtime: "claude" | "codex" | "agy", small: string | undefined): Candidate | null => {
+    if (small !== undefined) return { row, profile, runtime, model: small, completion: null, tier: "small" };
+    const model = allowedFallbackModel(profile, row.model, checkedModels);
+    return model === null ? null : { row, profile, runtime, model, completion: null, tier: "fallback" };
+  };
+  const smallOf = (runtime: "claude" | "codex" | "agy"): string | undefined =>
+    runtime === "claude" ? pickHaikuModel(profile, checkedModels)
+    : runtime === "codex" ? pickCodexSmallModel(profile, checkedModels)
+    : pickAgySmallModel(profile, checkedModels);
+  for (const own of [true, false]) {
+    for (const runtime of ["claude", "codex", "agy"] as const) {
+      if (own && row.runtime !== runtime) continue;
+      if (!profile.runtimes.includes(runtime) || !hub.drivers.has(runtime)) continue;
+      const c = process(runtime, smallOf(runtime));
+      if (c) return c;
+    }
   }
   return null;
+}
+
+/// The asker's chosen model on a profile that lists it (`spelling`, as a chat's model is chosen): its runtime's process
+/// on the profile's own spelling of it, or for `dsh` a chat-completions call on it; none where the profile does not
+/// run that runtime, does not list the model, refuses it or (for `dsh`) has no completions route.
+function chosenCandidate(
+  hub: Hub,
+  row: SessionRow,
+  profile: RunOn,
+  chosen: { runtime: ChosenRuntime; model: string },
+): Candidate | null {
+  if (!profile.runtimes.includes(chosen.runtime)) return null;
+  // (a profile serves the model only where it lists it, as a chat's model is chosen: config.ts `runs`, pool.ts `serves`)
+  const model = profile.spelling(chosen.model);
+  if (model === null || allModelsDisabled(profile) || refusesModel(profile, model)) return null;
+  if (chosen.runtime === "dsh") {
+    const completion = titleCompletion(profile, model, row.key);
+    return completion ? { row, profile, runtime: "api", model: completion.model, completion, tier: "chosen", chosen: true } : null;
+  }
+  if (!hub.drivers.has(chosen.runtime)) return null;
+  return { row, profile, runtime: chosen.runtime, model, completion: null, tier: "chosen", chosen: true };
 }
 
 /// Ranks candidate lightweight models for this chat:
@@ -212,7 +259,10 @@ function candidateFor(
 ///    before other station profiles), checking per-model/scoped quota and model-unsupported state via `accounts.healthFor`.
 /// 2. Usable profiles whose borrowed host is currently marked unreachable.
 /// 3. Member profiles as a last resort only when no usable profile exists on the station.
-function pickCandidates(hub: Hub, members: SessionRow[]): Candidate[] {
+/// The asker's chosen model, when given, is a tier before all the others (`chosenCandidate`: profiles listing it), held
+/// to the same rules; the run tries only the first of them, and an automatic candidate equal to it says it is the
+/// chosen model.
+function pickCandidates(hub: Hub, members: SessionRow[], chosen: { runtime: ChosenRuntime; model: string } | null): Candidate[] {
   const active = members.filter((s) => s.archivedAt === null);
   if (active.length === 0) return [];
 
@@ -241,18 +291,30 @@ function pickCandidates(hub: Hub, members: SessionRow[]): Candidate[] {
   const degraded: Candidate[] = [];
   const lastResort: Candidate[] = [];
   const brokenMember: Candidate[] = [];
+  // (chosen candidates are deduplicated apart: only one is tried, and the automatic ones stay whole behind it)
   const dedup = new Set<string>();
+  const chosenKeys = new Set<string>();
 
-  for (const tier of ["claude-haiku", "codex-luna", "agy-hydrogen", "api-small", "fallback"] as const) {
+  const tiers = ["claude-haiku", "codex-luna", "agy-hydrogen", "api-small", "fallback"] as const;
+  for (const tier of chosen ? (["chosen", ...tiers] as const) : tiers) {
     const tierPaid: Candidate[] = [];
     const tierBilled: Candidate[] = [];
     for (const item of allProfiles) {
-      const c = candidateFor(hub, item.row, item.profile, item.models, tier);
-      if (!c) continue;
-      if (c.runtime !== "api" && !hub.drivers.has(c.runtime)) continue;
-      const key = `${c.profile.id}\0${c.runtime}\0${c.model ?? ""}`;
-      if (dedup.has(key)) continue;
-      dedup.add(key);
+      const made = tier === "chosen"
+        ? chosenCandidate(hub, item.row, item.profile, chosen!)
+        : candidateFor(hub, item.row, item.profile, item.models, tier);
+      if (!made) continue;
+      if (made.runtime !== "api" && !hub.drivers.has(made.runtime)) continue;
+      const key = candidateKey(made);
+      if (tier === "chosen") {
+        if (chosenKeys.has(key)) continue;
+        chosenKeys.add(key);
+      } else {
+        if (dedup.has(key)) continue;
+        dedup.add(key);
+      }
+      // (an automatic candidate that is the chosen model says so)
+      const c: Candidate = tier !== "chosen" && chosenKeys.has(key) ? { ...made, tier: "chosen" } : made;
 
       const health = hub.accounts.healthFor(c.profile.id, c.model);
       if (hub.accounts.canRun(c.profile.id, c.model)) {
@@ -271,6 +333,8 @@ function pickCandidates(hub: Hub, members: SessionRow[]): Candidate[] {
   if (lastResort.length > 0) return lastResort;
   return brokenMember;
 }
+
+const candidateKey = (c: Candidate): string => `${c.profile.id}\0${c.runtime}\0${c.model ?? ""}`;
 
 /// Parses a structured JSON `{ intent, reply }` answer, falling back to plain text when the model skips JSON.
 export function parseIntentAnswer(raw: string): { intent: string; reply: string } | null {
@@ -316,11 +380,13 @@ export async function inferSelectionIntent(
   thread: number,
   members: SessionRow[],
   req: SelectionIntentInput,
+  /// Deadlines' timer (tests give one they fire by hand).
+  after: (ms: number, f: () => void) => () => void = wall.after,
 ): Promise<SelectionIntentResult> {
   const selection = chars(req.selection.trim(), MAX_SELECTION_CHARS);
   if (selection === "") throw new IntentError("empty");
   if (!hub.store.getThread(thread)) throw new IntentError("noAgent");
-  const candidates = pickCandidates(hub, members);
+  const candidates = pickCandidates(hub, members, chosenModel(req));
   if (candidates.length === 0) throw new IntentError(members.length === 0 ? "noAgent" : "unsupported");
 
   let activeAgent: AgentSession | null = null;
@@ -332,12 +398,13 @@ export async function inferSelectionIntent(
     candidate: Candidate,
     instructions: string,
     input: string,
+    signal: AbortSignal,
   ): Promise<SelectionIntentResult> => {
     const { row, profile, runtime, model, completion } = candidate;
     let answer: string;
     if (runtime === "api" && completion !== null) {
       try {
-        answer = await completeTitle(completion, instructions, input, abort.signal, 1024);
+        answer = await completeTitle(completion, instructions, input, signal, 1024);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new AttemptFailure("api", message, true, true);
@@ -407,7 +474,13 @@ export async function inferSelectionIntent(
         disposeAgent(opened);
         throw new IntentError("timeout");
       }
+      if (signal.aborted) {
+        disposeAgent(opened);
+        throw new AttemptFailure("timeout", "the attempt's time ran out", true, false);
+      }
       activeAgent = opened;
+      // (an attempt's own deadline ends its helper as the request's does)
+      signal.addEventListener("abort", () => failed(new AttemptFailure("timeout", "the attempt's time ran out", true, false)), { once: true });
       try {
         try {
           await opened.prompt(input);
@@ -428,6 +501,8 @@ export async function inferSelectionIntent(
       intent: parsed.intent,
       reply: parsed.reply,
       model: model ?? profile.model ?? runtime,
+      effort: runtime === "api" ? "" : "low",
+      tier: candidate.tier,
     };
   };
 
@@ -474,15 +549,39 @@ export async function inferSelectionIntent(
         conversation,
       });
 
+      // The chosen model is tried once, apart, on the first profile that lists it, for `CHOSEN_TIMEOUT_MS` at most: its
+      // failure or its running out of time, whatever it is, leaves the automatic tiers as they were (its profile not
+      // passed over, none of their attempts spent) with the request's time left, so a choice never fails Poke by itself.
+      const attempt = (candidate: Candidate): Promise<SelectionIntentResult> => {
+        if (!candidate.chosen) return runCandidate(candidate, instructions, input, abort.signal);
+        const own = new AbortController();
+        let stop: (() => void) | undefined;
+        const late = new Promise<never>((_, reject) => {
+          stop = after(CHOSEN_TIMEOUT_MS, () => {
+            own.abort();
+            reject(new AttemptFailure("timeout", "the chosen model did not answer in time", true, false));
+          });
+        });
+        const ran = runCandidate(candidate, instructions, input, AbortSignal.any([abort.signal, own.signal]));
+        return Promise.race([ran, late]).finally(() => stop?.());
+      };
       const failedProfiles = new Set<string>();
       let attempts = 0;
+      let chosenKey: string | null = null;
       for (const candidate of candidates) {
         if (closed) throw new IntentError("timeout");
-        if (attempts >= MAX_ATTEMPTS) break;
-        if (failedProfiles.has(candidate.profile.id)) continue;
-        attempts += 1;
+        const key = candidateKey(candidate);
+        if (candidate.chosen) {
+          if (chosenKey !== null) continue;
+          chosenKey = key;
+        } else {
+          if (key === chosenKey) continue;
+          if (attempts >= MAX_ATTEMPTS) break;
+          if (failedProfiles.has(candidate.profile.id)) continue;
+          attempts += 1;
+        }
         try {
-          return await runCandidate(candidate, instructions, input);
+          return await attempt(candidate);
         } catch (error) {
           if (error instanceof IntentError) throw error;
           const failure = error instanceof AttemptFailure
@@ -490,13 +589,14 @@ export async function inferSelectionIntent(
             : new AttemptFailure("other", error instanceof Error ? error.message : String(error), false, false);
           log.warn("selection-intent", "selection intent attempt failed", {
             thread,
-            attempt: attempts,
+            attempt: candidate.chosen ? "chosen" : attempts,
             runtime: candidate.runtime,
             profile: candidate.profile.id,
             model: candidate.model ?? candidate.profile.model ?? candidate.runtime,
             reason: failure.reason,
             error: chars(failure.message, 300),
           });
+          if (candidate.chosen) continue;
           if (!failure.retryable) throw new IntentError("failed");
           if (failure.skipProfile) failedProfiles.add(candidate.profile.id);
         }
@@ -505,7 +605,7 @@ export async function inferSelectionIntent(
     })();
 
     const timeout = new Promise<never>((_, reject) => {
-      stopTimer = wall.after(TIMEOUT_MS, () => reject(new IntentError("timeout")));
+      stopTimer = after(TIMEOUT_MS, () => reject(new IntentError("timeout")));
     });
     return await Promise.race([work, timeout]);
   } catch (error) {

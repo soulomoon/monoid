@@ -145,6 +145,10 @@ struct System {
     parent: i32,
     /// What this launcher is (its executable's bytes, hashed), told apart from the release's (`renew`).
     own: Option<u64>,
+    /// Which file this launcher runs from (its device and inode): one with the same bytes put in its place (an update
+    /// that rotates `app` to `app.old`, then deletes that) is still become (`renew`), as macOS gives permissions
+    /// (Full Disk Access, Screen Recording) to the file at the release's path, not to one deleted.
+    own_file: Option<(u64, u64)>,
     /// The station's endpoint kept for the Nodes (front.rs), where one runs.
     front: Option<crate::front::Front>,
     /// What the front answered each ask (`probe_front`'s threads), read as they wake serve().
@@ -187,6 +191,11 @@ fn wake() {
 const LAUNCHER_IN_APP: &str = "mesh/target/release/stillfail-station";
 /// What a launcher's `handoff-version` says from when it takes a running one's place (`--resume`).
 const TAKES_OVER: u32 = 3;
+
+fn file_of(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
 
 fn hash_of(path: &Path) -> Option<u64> {
     let bytes = std::fs::read(path).ok()?;
@@ -245,7 +254,7 @@ impl Os for System {
             .arg(app)
             .arg("--data")
             .arg(&self.options.data)
-            .args(["--launcher-fds", "3,4,5", "--launcher-carries", "--launcher-heartbeat", "--launcher-installer"])
+            .args(["--launcher-fds", "3,4,5", "--launcher-carries", "--launcher-heartbeat", "--launcher-sleep", "--launcher-installer"])
             .stdin(Stdio::null())
             .process_group(0);
         // macOS's malloc keeps what is freed for the next allocation of its size, the pages still the process's: on a
@@ -385,7 +394,7 @@ impl Os for System {
     fn renew(&mut self, serving: &Node, version: &str, served: &[(String, u16)], heartbeats: bool, linked_front: bool) -> bool {
         let release = self.options.app.join(LAUNCHER_IN_APP);
         let Some(theirs) = hash_of(&release) else { return false };
-        if self.own == Some(theirs) {
+        if self.own == Some(theirs) && (self.own_file.is_none() || file_of(&release) == self.own_file) {
             return false;
         }
         // Before this one goes on (a launcher from before it could take over), or becomes one of a release without it.
@@ -645,7 +654,7 @@ fn run_installer(run: &Path, script: &Path, env: &[(String, String)]) -> bool {
         log::warn(&format!("the installer not copied to {}: {error}", copy.display()));
         return false;
     }
-    let shell = r#"( sh "$1"; echo $? > "$2/update.exit" ) > "$2/update.log" 2>&1 < /dev/null &"#;
+    let shell = r#"( sh "$1"; s=$?; printf '%s\n' "$s" > "$2/update.exit.writing.$$" && mv -f -- "$2/update.exit.writing.$$" "$2/update.exit" ) > "$2/update.log" 2>&1 < /dev/null &"#;
     let started = Command::new("/bin/sh")
         .args(["-c", shell, "sh"])
         .arg(&copy)
@@ -731,10 +740,12 @@ pub fn run(mut options: Options) -> i32 {
     let with_parent = options.with_parent;
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
-    let own = std::env::current_exe().ok().and_then(|exe| hash_of(&exe));
+    let exe = std::env::current_exe().ok();
+    let own = exe.as_deref().and_then(hash_of);
+    let own_file = exe.as_deref().and_then(file_of);
     let front = crate::front::Front::start(&options.app, &options.data);
     let wanted = front.is_none() && crate::front::Front::in_release(&options.app);
-    let mut station = Lifecycle::new(System { options, lock, mcp, admin, parent, own, front, probed: channel(), last_engine: Cell::new("Node"), breaker_tripped: Cell::new(false) }, Times::of_env(), run, with_parent);
+    let mut station = Lifecycle::new(System { options, lock, mcp, admin, parent, own, own_file, front, probed: channel(), last_engine: Cell::new("Node"), breaker_tripped: Cell::new(false) }, Times::of_env(), run, with_parent);
     // One the release has that did not start: tried again later (no Node is linked to it, so none hands over for it).
     if wanted {
         station.schedule_front_retry();
@@ -765,6 +776,7 @@ fn resume(options: Options, run: PathBuf, state: &str) -> i32 {
     let with_parent = options.with_parent;
     // This launcher is the release's (it was run from there).
     let own = hash_of(&options.app.join(LAUNCHER_IN_APP));
+    let own_file = file_of(&options.app.join(LAUNCHER_IN_APP));
     let Resumed { lock, mcp, admin, parent, front, linked_front, node, version, served, heartbeats, engine } = resumed;
     // None handed on (a launcher from before the front, or one whose front would not run), or one handing streams as
     // a release before this one: one started here, before the Node the handover starts, so a station that only ever
@@ -779,7 +791,7 @@ fn resume(options: Options, run: PathBuf, state: &str) -> i32 {
         crate::front::clean_orphans(&options.data, Some(kept.pid));
     }
     let wanted = front.is_none() && crate::front::Front::in_release(&options.app);
-    let mut station = Lifecycle::new(System { options, lock, mcp, admin, parent, own, front, probed: channel(), last_engine: Cell::new(engine), breaker_tripped: Cell::new(false) }, Times::of_env(), run, with_parent);
+    let mut station = Lifecycle::new(System { options, lock, mcp, admin, parent, own, own_file, front, probed: channel(), last_engine: Cell::new(engine), breaker_tripped: Cell::new(false) }, Times::of_env(), run, with_parent);
     station.adopt(node, version, served, heartbeats);
     if linked_front && !station.os.has_front() {
         station.mark_front_gone_from_resume();
@@ -945,6 +957,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(std::fs::read_to_string(&exit).unwrap().trim(), "0");
+        assert!(
+            std::fs::read_dir(&run)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .all(|e| !e.file_name().to_string_lossy().starts_with("update.exit.writing.")),
+            "atomic update.exit rename left no temp file behind"
+        );
         assert_eq!(std::fs::read_to_string(dir.join("ran")).unwrap(), format!("new {data} none\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }

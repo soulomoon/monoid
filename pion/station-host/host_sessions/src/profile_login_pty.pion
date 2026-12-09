@@ -1,0 +1,528 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_jobs"
+import "station_sys"
+
+// Kiro, Antigravity CLI (agy), and Devin interactive PTY/OAuth login state machines
+// (`station/src/accounts/login.ts`, `station/src/platform/unix.ts`).
+
+let PTY_LOGIN_COLS : Int = 1000
+let PTY_LOGIN_ROWS : Int = 40
+let AGY_VERIFY_WAIT_MS : Int64 = 90000L
+let AGY_POLL_STEP_MS : Int64 = 100L
+
+struct AgyLoginSteps {
+  enterprise : Bool
+  stage : String
+  mut terminal_answered : Bool
+  mut chose : Bool
+  mut cloud : Bool
+  mut license : Bool
+  mut subscribed : Bool
+  mut fetched : Bool
+  mut paid : Bool
+  mut back : Bool
+  mut backed : Bool
+  mut regions : Int
+  mut retyped : Bool
+  mut project : Option[String]
+  mut accepted : Bool
+  mut after : Option[String]
+  mut verify_deadline : Int64
+}
+
+fn AgyLoginSteps::new(enterprise : Bool, stage : String) -> AgyLoginSteps {
+  AgyLoginSteps::{
+    enterprise: enterprise, stage: stage, terminal_answered: false, chose: false,
+    cloud: false, license: false, subscribed: false, fetched: false, paid: false,
+    back: false, backed: false, regions: 0, retyped: false, project: None,
+    accepted: false, after: None, verify_deadline: 0L,
+  }
+}
+
+struct KiroLoginSteps {
+  method : String
+  data_dir : String
+  mut chose : Bool
+  mut aside_set : Bool
+  mut gen : Int64
+  mut created_mac_home : String
+}
+
+fn KiroLoginSteps::new(method : String, data_dir : String) -> KiroLoginSteps {
+  KiroLoginSteps::{ method: method, data_dir: data_dir, chose: false, aside_set: false, gen: 0L, created_mac_home: "" }
+}
+
+// Wraps `prog` and `args` in a pseudo-terminal (`station/src/platform/unix.ts` `inTerminal`).
+fn pty_wrap_command(prog : String, args : Array[String], cols : Int, rows : Int) -> Option[(String, Array[String])] {
+  if station_sys::env_get("STILLFAIL_NO_TERMINAL").unwrap_or("") == "1" { return None }
+  let os = station_sys::os_name()
+  if os == "darwin" {
+    if !station_sys::is_executable("/usr/bin/script") { return None }
+    let run_cmd = "stty cols " + cols.to_string() + " rows " + rows.to_string() + " 2>/dev/null; exec \"$@\""
+    let feed = "exec 3<&0; cat <&3 | { /usr/bin/script -q /dev/null /bin/sh -c '" + run_cmd + "' sh \"$@\" 3<&-; s=$?; /usr/bin/pkill -P $$ -x cat; exit $s; }"
+    let wrapped : Array[String] = ["-c", feed, "sh", prog]
+    for a in args { wrapped.push(a) }
+    return Some(("/bin/sh", wrapped))
+  }
+  let script_bin = if station_sys::is_executable("/usr/bin/script") { "/usr/bin/script" }
+  else if station_sys::is_executable("/bin/script") { "/bin/script" }
+  else { return None }
+  let inner : Array[String] = [
+    "/bin/sh", "-c", "stty cols " + cols.to_string() + " rows " + rows.to_string() + " 2>/dev/null; exec \"$@\"", "sh", prog,
+  ]
+  for a in args { inner.push(a) }
+  let quoted : Array[String] = []
+  for part in inner { quoted.push(shell_quote_single(part)) }
+  Some((script_bin, ["-qfec", quoted.join(" "), "/dev/null"]))
+}
+
+fn find_devin_auth_url(output : String) -> Option[String] {
+  let mut i = 0
+  while i < output.length() {
+    let rest = output.slice(i, output.length())
+    let at = rest.index_of("https://app.devin.ai/auth/cli/")
+    if at < 0 { break }
+    let start = i + at
+    let mut end = start
+    while end < output.length() {
+      let c = output.code_unit_at(end)
+      if c <= 32 || c == 34 || c == 39 || c == 60 || c == 62 || c == 41 { break }
+      end += 1
+    }
+    let u = output.slice(start, end)
+    if u.contains("code_challenge=") { return Some(u) }
+    i = end + 1
+  }
+  None
+}
+
+fn find_agy_auth_url(output : String) -> Option[String] {
+  let mut i = 0
+  while i < output.length() {
+    let rest = output.slice(i, output.length())
+    let at = rest.index_of("https://accounts.google.com/o/oauth2/")
+    if at < 0 { break }
+    let start = i + at
+    let mut end = start
+    while end < output.length() {
+      let c = output.code_unit_at(end)
+      if c <= 32 || c == 34 || c == 39 || c == 60 || c == 62 || c == 41 { break }
+      end += 1
+    }
+    let u = output.slice(start, end)
+    if u.contains("antigravity.google%2Foauth-callback") { return Some(u) }
+    i = end + 1
+  }
+  None
+}
+
+fn agy_callback_code(tab_url : Option[String], auth_url : Option[String]) -> Option[String] {
+  let raw = match tab_url { Some(u) => u.split("#")[0]; None => return None }
+  if !raw.starts_with("https://antigravity.google/oauth-callback?") && !raw.starts_with("https://antigravity.google/oauth-callback/?") {
+    return None
+  }
+  let code = query_param(raw, "code").unwrap_or("").trim()
+  if code == "" { return None }
+  let expected = match auth_url { Some(u) => query_param(u.split("#")[0], "state").unwrap_or(""); None => "" }
+  if expected != "" && query_param(raw, "state").unwrap_or("") != expected { return None }
+  Some(code)
+}
+
+fn agy_token_ready_for(text : String, enterprise : Bool) -> Bool {
+  match base_codec::json_parse(text) {
+    Ok(j) => {
+      if field(prop(j, "token"), "access_token") == "" { return false }
+      if enterprise { return field(j, "project_id") != "" }
+      let method = station_common::ascii_lower(field(j, "auth_method"))
+      if method == "company" || method == "enterprise" { return field(j, "project_id") != "" }
+      true
+    }
+    Err(_) => false
+  }
+}
+
+fn agy_stage_token_path(stage : String) -> String {
+  stage + "/.gemini/antigravity-cli/antigravity-oauth-token"
+}
+
+fn agy_copy_staged_token(stage : String, home : String, enterprise : Bool) -> Result[Bool, String] {
+  let text = match station_sys::read_file_strict(agy_stage_token_path(stage)) {
+    Ok(b) => b.to_string()
+    Err(_) => return Ok(false)
+  }
+  if !agy_token_ready_for(text, enterprise) { return Ok(false) }
+  let dest_dir = home + "/agy/.gemini/antigravity-cli"
+  if !station_sys::mkdir_p(dest_dir) { return Err("cannot create agy token directory") }
+  match host_upkeep::write_private(dest_dir + "/antigravity-oauth-token", text) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match base_codec::json_parse(text) {
+    Ok(j) => {
+      let email = field(j, "id_token_email").trim()
+      if email != "" {
+        let _ = station_sys::mkdir_p(home + "/agy")
+        let _ = host_upkeep::write_private(
+          home + "/agy/account.json",
+          base_codec::json_stringify(base_codec::json_obj([("email", base_codec::json_str(email))])) + "\n",
+        )
+      }
+    }
+    Err(_) => ()
+  }
+  Ok(true)
+}
+
+fn kiro_handle_output(p : ProfileLogin, clean : String, words : host_upkeep::Words) -> Option[String] {
+  let ks = match p.kiro { Some(k) => k; None => return None }
+  if p.state != "starting" { return None }
+  if clean.contains("Already logged in") { return Some(words.tr("station.login.kiroAlreadySignedIn", [])) }
+  let took = match kiro_chose(clean) { Some(m) => Some(m); None => kiro_linked(clean) }
+  match took {
+    Some(t) if t != ks.method => {
+      return Some(words.tr("station.login.kiroWrongMethod", [("asked", kiro_method_name(ks.method)), ("took", kiro_method_name(t))]))
+    }
+    _ => ()
+  }
+  if !ks.chose && clean.contains("Select login method") {
+    ks.chose = true
+    match p.child {
+      Some(ch) => {
+        for _ in 0..<kiro_method_down(ks.method) { let _ = ch.write_stdin("\x1b[B".to_bytes()) }
+        let _ = ch.write_stdin("\r".to_bytes())
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+fn agy_handle_output(p : ProfileLogin, raw_chunk : String, clean : String, words : host_upkeep::Words) -> (Bool, Option[String]) {
+  let st = match p.agy { Some(a) => a; None => return (false, None) }
+  let send = fn(s : String) -> Unit {
+    match p.child { Some(ch) => { let _ = ch.write_stdin(s.to_bytes()) }; None => () }
+  }
+  if p.state == "starting" && !st.chose && !st.terminal_answered && p.raw_output.contains("\x1b[c") {
+    st.terminal_answered = true
+    send("\x1b[?1;2c\x1b[>0;276;0c")
+  }
+  if p.state == "starting" && !st.chose && clean.contains("Select login method") {
+    st.chose = true
+    if st.enterprise { send("\x1b[B"); send("\r") } else { send("\r") }
+    return (false, None)
+  }
+  if st.enterprise && !st.cloud && p.state == "starting" && (clean.contains("Google Cloud sign-in method") || clean.contains("Continue with Google Cloud")) {
+    st.cloud = true
+    send("\r")
+    return (false, None)
+  }
+  match st.after {
+    None => return (false, None)
+    Some(prev) => {
+      let next_raw = tail_utf8_bytes(prev + raw_chunk, PROFILE_LOGIN_OUTPUT_MAX)
+      st.after = Some(next_raw)
+      let said = strip_ansi_full(next_raw)
+      for raw_line in said.split("\n") {
+        let line = raw_line.replace("\r", "").trim()
+        if line.contains("Could not fetch licenses") { continue }
+        for f in ["[Auth Error]", "Couldn't sign in", "Failed to select license", "Failed to save GCP settings", "Permission denied"] {
+          if line.contains(f) && (p.state == "verifying" || p.state == "needs_project") {
+            let trimmed = line.replace("[Auth Error]", "").trim()
+            let clipped = if trimmed.length() > 300 { trimmed.slice(0, 300) } else { trimmed }
+            return (false, Some(words.tr("station.login.agyFailed", [("error", clipped)])))
+          }
+        }
+      }
+      for marker in ["Select billing model", "Pay only for the tokens you use", "Fetching licenses", "Can't find your subscription?", "Provide Google Cloud project", "Choose region:", "No license available for this project and location"] {
+        if said.contains(marker) { st.accepted = true }
+      }
+      if said.contains("Fetching licenses") { st.fetched = true }
+      if !st.license && said.contains("Can't find your subscription?") { st.license = true; st.after = Some(""); send("\r"); return (false, None) }
+      if said.contains("Pay only for the tokens you use") {
+        if !st.fetched && !st.subscribed { st.subscribed = true; st.after = Some(""); send("\r"); return (false, None) }
+        if st.fetched && !st.paid { st.paid = true; st.after = Some(""); send("\x1b[B"); send("\r"); return (false, None) }
+      }
+      let want_regions = if st.paid && st.retyped { 2 } else { 1 }
+      if st.regions < want_regions && said.contains("Choose region:") { st.regions = want_regions; st.after = Some(""); send("\r"); return (false, None) }
+      if said.contains("No license available for this project and location") {
+        if st.paid { return (false, Some(words.tr("station.login.agyFailed", [("error", "No license available for this project and location")]))) }
+        if !st.back { st.back = true; st.after = Some(""); send("\x1b"); return (false, None) }
+      }
+      if said.contains("Provide Google Cloud project") {
+        if st.back && !st.paid && !st.backed { st.backed = true; st.after = Some(""); send("\x1b"); return (false, None) }
+        if st.paid && st.back && st.project.is_some() && !st.retyped { st.retyped = true; st.after = Some(""); send(st.project.unwrap_or("") + "\r"); return (false, None) }
+        if st.project.is_none() && p.state == "verifying" { p.state = "needs_project"; st.verify_deadline = 0L; return (true, None) }
+      }
+    }
+  }
+  (false, None)
+}
+
+fn env_set_kv(env : Array[String], key : String, v : String) -> Unit {
+  let prefix = key + "="
+  for i in 0..<env.length() {
+    if env[i].starts_with(prefix) {
+      env[i] = prefix + v
+      return
+    }
+  }
+  env.push(prefix + v)
+}
+
+fn prepare_cli_login_spec(
+  data : String,
+  id : String,
+  runtime : String,
+  home : String,
+  email : String,
+  kiro_method : String,
+  agy_enterprise : Bool,
+  run_id : Int64,
+  env : Array[String],
+  words : host_upkeep::Words,
+  os_name~ : String = station_sys::os_name(),
+) -> Result[(String, Array[String], String, Option[KiroLoginSteps], Option[AgyLoginSteps]), (Int, String)] {
+  if runtime == "codex" { env.push("CODEX_HOME=" + home); return Ok(("codex", ["login", "--device-auth"], home, None, None)) }
+  if runtime == "grok" {
+    let ghome = home + "/grok"; let _ = station_sys::mkdir_p(ghome)
+    env.push("GROK_HOME=" + ghome); env.push("GROK_DISABLE_AUTOUPDATER=1")
+    return Ok(("grok", ["login", "--device-auth"], home, None, None))
+  }
+  if runtime == "claude" {
+    env.push("CLAUDE_CONFIG_DIR=" + home)
+    let (prog, args) = claude_login_command(email)
+    return Ok((prog, args, home, None, None))
+  }
+  if runtime == "devin" {
+    let ddata = home + "/devin/data"
+    if !station_sys::mkdir_p(ddata) { return Err((500, words.tr("station.login.homeFailed", [("error", "cannot prepare devin data dir")]))) }
+    env.push("XDG_DATA_HOME=" + ddata)
+    return match pty_wrap_command("devin", ["auth", "login", "--force-manual-token-flow"], PTY_LOGIN_COLS, PTY_LOGIN_ROWS) {
+      Some((prog, args)) => Ok((prog, args, home, None, None))
+      None => Err((400, words.tr("station.login.devinNoTerminal", [])))
+    }
+  }
+  if runtime == "kiro" {
+    let khome = home + "/kiro"; let xdg = home + "/kiro/data"; let kdata = kiro_data_dir(home)
+    if !station_sys::mkdir_p(khome) || !station_sys::mkdir_p(xdg) || !station_sys::mkdir_p(kdata) {
+      return Err((500, words.tr("station.login.homeFailed", [("error", "cannot prepare kiro data dir")])))
+    }
+    let mut created_mac_home = ""
+    match kiro_apply_mac_home(home, os_name) {
+      Ok(Some((mac_home, created_newly))) => {
+        env_set_kv(env, "HOME", mac_home)
+        if created_newly { created_mac_home = mac_home }
+      }
+      Ok(None) => ()
+      Err(e) => return Err((500, words.tr("station.login.homeFailed", [("error", e)])))
+    }
+    env.push("KIRO_HOME=" + khome); env.push("XDG_DATA_HOME=" + xdg); env.push("KIRO_DATA_DIR=" + kdata)
+    env.push("KIRO_NO_AUTO_UPDATE=1"); env.push("KIRO_DISABLE_TELEMETRY=1")
+    let (prog, args) = match pty_wrap_command("kiro-cli", ["login", "--use-device-flow"], PTY_LOGIN_COLS, PTY_LOGIN_ROWS) {
+      Some(pa) => pa
+      None => {
+        if created_mac_home != "" { let _ = (station_jobs::sys_fs().remove_dir_all)(created_mac_home) }
+        return Err((400, words.tr("station.login.kiroNoTerminal", [])))
+      }
+    }
+    let gen = match kiro_begin_aside(kdata) {
+      Ok(g) => g
+      Err(e) => {
+        if created_mac_home != "" { let _ = (station_jobs::sys_fs().remove_dir_all)(created_mac_home) }
+        return Err((500, words.tr("station.login.cannotRun", [("error", e)])))
+      }
+    }
+    let ks = KiroLoginSteps::new(if kiro_method != "" { kiro_method } else { "builder-id" }, kdata)
+    ks.aside_set = true
+    ks.gen = gen
+    ks.created_mac_home = created_mac_home
+    return Ok((prog, args, home, Some(ks), None))
+  }
+  if runtime == "agy" {
+    let stage = data + "/run/agy-login/" + id + "-" + run_id.to_string()
+    if !station_sys::mkdir_p(stage) { return Err((500, words.tr("station.login.homeFailed", [("error", "cannot prepare agy stage dir")]))) }
+    env_set_kv(env, "HOME", stage); env_set_kv(env, "USERPROFILE", stage); env.push("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+    env.push("SSH_CLIENT=127.0.0.1 0 0"); env.push("AGY_CLI_DISABLE_AUTO_UPDATE=1")
+    return match pty_wrap_command("agy", [], PTY_LOGIN_COLS, PTY_LOGIN_ROWS) {
+      Some((prog, args)) => Ok((prog, args, stage, None, Some(AgyLoginSteps::new(agy_enterprise, stage))))
+      None => { let _ = (station_jobs::sys_fs().remove_dir_all)(stage); Err((400, words.tr("station.login.agyNoTerminal", []))) }
+    }
+  }
+  Err((400, "unknown runtime " + runtime))
+}
+
+fn profile_login_finalize_pty_parts(kiro : Option[KiroLoginSteps], agy : Option[AgyLoginSteps], succeeded : Bool) -> Unit {
+  match kiro {
+    Some(ks) if ks.aside_set => {
+      ks.aside_set = false
+      let _ = kiro_finish_aside_and_unmark(ks.data_dir, ks.gen, succeeded, created_mac_home=ks.created_mac_home)
+    }
+    _ => ()
+  }
+  match agy {
+    Some(st) if st.stage != "" => { let _ = (station_jobs::sys_fs().remove_dir_all)(st.stage) }
+    _ => ()
+  }
+}
+
+fn profile_login_finalize_pty(p : ProfileLogin, succeeded : Bool) -> Unit {
+  profile_login_finalize_pty_parts(p.kiro, p.agy, succeeded)
+}
+
+// Reads direct/indirect descendant PIDs of `root_pid` from Linux `/proc/<pid>/task/*/children` (up to depth 4)
+// so a `setsid` inner `kiro-cli` spawned under `script` is terminated before restoring `data.sqlite3`.
+fn linux_descendant_pids(root_pid : Int) -> Array[Int] {
+  if root_pid <= 0 || station_sys::os_name() != "linux" { return [] }
+  let seen : Map[Int, Bool] = Map::new()
+  seen.set(root_pid, true)
+  let out : Array[Int] = []
+  let mut frontier : Array[Int] = [root_pid]
+  for _ in 0..<4 {
+    if frontier.length() == 0 { break }
+    let next : Array[Int] = []
+    for pid in frontier {
+      let tids = station_sys::read_dir("/proc/" + pid.to_string() + "/task").unwrap_or([])
+      for tid in tids {
+        match station_sys::read_file_strict("/proc/" + pid.to_string() + "/task/" + tid + "/children") {
+          Ok(b) => {
+            for tok in b.to_string().split(" ") {
+              let t = tok.trim()
+              if t == "" { continue }
+              match sql_db::parse_int64_strict(t) {
+                Some(v) if v > 0L => {
+                  let cid = v.to_int()
+                  if !seen.contains(cid) {
+                    seen.set(cid, true)
+                    out.push(cid)
+                    next.push(cid)
+                  }
+                }
+                _ => ()
+              }
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+    frontier = next
+  }
+  out
+}
+
+// Waits off-actor until killed Kiro login child exits (PID-reuse-safe via `proc_start_ticks`, bounded at 300 ms,
+// aborting immediately if a newer login already superseded `(data_dir, gen)`) before finalizing SQLite/WAL.
+fn kiro_wait_and_finish_aside(w : World, killed_pid : Int, start_ticks : Option[Int64], data_dir : String, gen : Int64) -> Unit {
+  if killed_pid > 0 {
+    let deadline = clock_now_ms(w) + 300L
+    while clock_now_ms(w) < deadline && kiro_is_pending_gen(data_dir, gen) {
+      match start_ticks {
+        Some(want) => {
+          if station_sys::proc_start_ticks(killed_pid) != Some(want) { break }
+        }
+        None => {
+          if station_sys::proc_kill_is_esrch(station_sys::proc_kill(killed_pid, 0, false)) { break }
+        }
+      }
+      sleep_ms(w, 20)
+    }
+  }
+  let _ = kiro_run_scheduled_finalize(data_dir, gen)
+}
+
+// Kills `p.child` (including Linux `script` setsid descendants) and finalizes PTY state; for Kiro logins whose
+// child was just killed, registers a generation-guarded deferred finalize and offloads waiting to `WaitPool`.
+fn ProfileLogins::kill_and_finalize_pty(self : ProfileLogins, p : ProfileLogin, sig : Int, succeeded : Bool, async_wait~ : Bool = true) -> Unit {
+  let (killed_pid, start_ticks) = match p.child {
+    Some(ch) => {
+      let pid = ch.pid
+      let ticks = station_sys::proc_start_ticks(pid)
+      let desc = linux_descendant_pids(pid)
+      for dpid in desc { let _ = station_sys::proc_kill(dpid, station_sys::SIG_TERM, false) }
+      let _ = ch.kill(sig, true)
+      if sig == station_sys::SIG_KILL {
+        for dpid in desc { let _ = station_sys::proc_kill(dpid, station_sys::SIG_KILL, false) }
+      }
+      ch.close()
+      p.child = None
+      (pid, ticks)
+    }
+    None => (0, None)
+  }
+  if async_wait && killed_pid > 0 {
+    match p.kiro {
+      Some(ks) if ks.aside_set => {
+        ks.aside_set = false
+        if kiro_schedule_finalize(ks.data_dir, ks.gen, succeeded, ks.created_mac_home) {
+          if !self.submit_interactive(FinalizeKiroAside(killed_pid, start_ticks, ks.data_dir, ks.gen)) {
+            let _ = kiro_run_scheduled_finalize(ks.data_dir, ks.gen)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  profile_login_finalize_pty_parts(p.kiro, p.agy, succeeded)
+}
+
+fn profile_login_parse_output(p : ProfileLogin, raw_chunk : String) -> (Bool, Option[String]) {
+  let clean = strip_ansi_full(p.raw_output)
+  p.output = clean
+  match kiro_handle_output(p, clean, p.words) { Some(err) => return (true, Some(err)); None => () }
+  let (agy_changed, agy_err) = agy_handle_output(p, raw_chunk, clean, p.words)
+  if agy_err.is_some() { return (true, agy_err) }
+  if p.state != "starting" { return (agy_changed, None) }
+  let lower = station_common::ascii_lower(clean)
+  if p.runtime == "claude" {
+    match find_claude_auth_url(clean) { Some(u) if lower.contains("paste code") => { p.url = Some(u); p.state = "needs_code"; return (true, None) }; _ => () }
+  } else if p.runtime == "devin" {
+    match find_devin_auth_url(clean) { Some(u) if lower.contains("paste it") => { p.url = Some(u); p.state = "needs_code"; return (true, None) }; _ => () }
+  } else if p.runtime == "agy" {
+    match find_agy_auth_url(clean) { Some(u) if lower.contains("authorization code") => { p.url = Some(u); p.state = "needs_code"; return (true, None) }; _ => () }
+  } else if p.runtime == "kiro" {
+    let method = match p.kiro { Some(ks) => ks.method; None => "builder-id" }
+    match (find_kiro_auth_url(clean, method), parse_device_code(clean)) {
+      (Some(u), Some(code)) => { p.url = Some(u); p.user_code = Some(code); p.state = "needs_approval"; return (true, None) }
+      _ => ()
+    }
+  } else if p.runtime == "codex" || p.runtime == "grok" {
+    let site = if p.runtime == "grok" { "https://accounts.x.ai/" } else { "https://auth.openai.com/" }
+    match (find_device_url(clean, site), parse_device_code(clean)) {
+      (Some(u), Some(code)) => { p.url = Some(u); p.user_code = Some(code); p.state = "needs_approval"; return (true, None) }
+      _ => ()
+    }
+  }
+  (agy_changed, None)
+}
+
+fn profile_login_tick_agy(p : ProfileLogin, now : Int64) -> (Bool, Bool) {
+  let st = match p.agy { Some(a) => a; None => return (false, false) }
+  if p.state != "verifying" { return (false, false) }
+  match agy_copy_staged_token(st.stage, p.home, st.enterprise) {
+    Ok(true) => {
+      p.state = "done"
+      match p.child { Some(ch) => { let _ = ch.kill(station_sys::SIG_TERM, true); ch.close(); p.child = None }; None => () }
+      profile_login_finalize_pty(p, true)
+      return (true, true)
+    }
+    Ok(false) => ()
+    Err(e) => {
+      p.state = "failed"; p.error = Some(p.words.tr("station.login.homeFailed", [("error", e)]))
+      match p.child { Some(ch) => { let _ = ch.kill(station_sys::SIG_KILL, true); ch.close(); p.child = None }; None => () }
+      profile_login_finalize_pty(p, false)
+      return (true, false)
+    }
+  }
+  if st.verify_deadline > 0L && now >= st.verify_deadline {
+    let msg = if st.accepted { p.words.tr("station.login.agyStopped", [("screen", p.output.trim())]) } else { p.words.tr("station.login.agyCodeRefused", []) }
+    p.state = "failed"; p.error = Some(msg)
+    match p.child { Some(ch) => { let _ = ch.kill(station_sys::SIG_KILL, true); ch.close(); p.child = None }; None => () }
+    profile_login_finalize_pty(p, false)
+    return (true, false)
+  }
+  (false, false)
+}

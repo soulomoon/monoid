@@ -14,6 +14,7 @@ import { encode } from "../ops.ts";
 import { StationAddr } from "../station/addr.ts";
 import { arr as arrU, get as getU, isObject } from "../util.ts";
 import { ofAddress } from "../workspace.ts";
+import { noRoute } from "../notice-code.ts";
 import * as refs from "../refs.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -21,6 +22,27 @@ type J = any;
 const arr = (v: unknown): J[] => arrU(v) ?? [];
 const get = (v: unknown, k: string): J => getU(v, k);
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+
+/// A station's refusal that another chat of this agent is shared: taken by its code, else by its English.
+/// The English a station from before says to a sharing it refuses with a 409: another chat of the agent is shared
+/// (`otherShared`), this chat is not shared by its own key (`notItself`), or the app must be updated (`updateApp`).
+const OTHER_SHARED_SAYS = "another chat of this agent is shared: stop sharing that one first";
+const NOT_ITSELF_SAYS = "this conversation cannot be shared by itself: it goes by an agent of another chat; start a chat for this work and share it";
+const UPDATE_APP_SAYS = "this chat's agent goes by more than one conversation: update the app to share it";
+
+/// A 409 answer to a sharing. One of those three English sentences (a station from before) is said in this core's words.
+/// Any other is the station's own and kept as it is: a coded one is already in the reader's language, and a chat that
+/// moved (`chat_moved`) keeps its code.
+export const xshareConflict = (e: CoreError): CoreError =>
+  e.message === OTHER_SHARED_SAYS
+    ? new CoreError("http_409", t("core-misc.xshare.otherShared"), 409)
+    : e.message === NOT_ITSELF_SAYS
+      ? new CoreError("http_409", t("core-misc.xshare.notItself"), 409)
+      : e.message === UPDATE_APP_SAYS
+        ? new CoreError("http_409", t("station.refused.xshare.updateApp"), 409)
+        : e;
+
+export const otherShared = (e: CoreError): boolean => (e.coded !== undefined ? e.coded.key === "station.refused.xshare.otherShared" : e.message.includes("another chat of this agent"));
 
 /// One of the workspaces the signed-in accounts are in, as their `/v1/me` says: its name and mark, the account's role
 /// there.
@@ -43,6 +65,37 @@ function askedOf(inner: Inner, station: string): SignalMap<string, Asked> {
 }
 
 const askedKey = (station: string, session: string) => `${station}\t${session}`;
+
+const OWED = "xshareOwed";
+
+/// The workspaces a chat's station was asked to share it with that were not told yet to trust that station, by
+/// `<station>\t<session>`: kept in the chat's workspace's record (`xshareOwed`, `{ owed: { [key]: [workspace] } }`,
+/// the Pion core's alike) before its station is asked, so a sharing asked again finishes what one before left, across
+/// a restart or an answer that never came too.
+function owedHeld(inner: Inner, station: string): Record<string, string[]> {
+  const o = get(inner.data.record(OWED, ofAddress(station)), "owed");
+  return isObject(o) ? (o as Record<string, string[]>) : {};
+}
+
+/// Which sharing of a chat was asked last, by `<station>\t<session>`: an earlier one's answer leaves what is owed to
+/// the later one (it asked to share it with more, maybe), never pruned by what the station said to the earlier.
+function seqOf(inner: Inner, station: string): { n: number; last: Map<string, number> } {
+  return inner.workspaces.ofStation(station).part("xshareSeq", () => ({ n: 0, last: new Map<string, number>() }));
+}
+
+/// Whether workspace `ws` is still to be told to trust the station of the chat kept by `key`.
+function owes(inner: Inner, station: string, key: string, ws: string): boolean {
+  return arr(owedHeld(inner, station)[key]).includes(ws);
+}
+
+/// What is still to be told of the chat kept by `key`, written down (none: nothing).
+function owe(inner: Inner, station: string, key: string, wss: string[]): void {
+  const all: Record<string, string[]> = { ...owedHeld(inner, station) };
+  const now = [...new Set(wss)];
+  if (now.length === 0) delete all[key];
+  else all[key] = now;
+  inner.data.put(OWED, ofAddress(station), Object.keys(all).length === 0 ? undefined : { owed: all });
+}
 
 /// A chat's sharing asked here and not answered yet.
 export function asked(inner: Inner, station: string, session: string): Asked | undefined {
@@ -142,7 +195,11 @@ function share(inner: Inner, a: Asking, ctx: J): Effect.Effect<unknown, CoreErro
         targets.push({ workspace: id, name: was?.name ?? id, stations: [] });
         continue;
       }
-      const workspace = inner.data.shared({ topic: "workspace", workspace: id });
+      let workspace = inner.data.shared({ topic: "workspace", workspace: id });
+      if (!isObject(workspace) || !Array.isArray(workspace.stations)) {
+        yield* inner.cloudSync.readWorkspaceNow(id);
+        workspace = inner.data.shared({ topic: "workspace", workspace: id });
+      }
       if (!isObject(workspace) || !Array.isArray(workspace.stations)) return yield* Effect.fail(new CoreError("not_ready", t("core-misc.xshare.notRead", { name: place.name })));
       const stations = workspace.stations.flatMap((s) => {
         const sid = str(get(s, "id"));
@@ -150,7 +207,16 @@ function share(inner: Inner, a: Asking, ctx: J): Effect.Effect<unknown, CoreErro
       });
       targets.push({ workspace: id, name: place.name, stations });
     }
+    // (what was asked before it, kept to be put back where this one asks its station nothing)
+    const askedBefore = askedOf(inner, station).get(key);
     askedOf(inner, station).set(key, { to, write: a.write });
+    // Each workspace newly given it trusts the chat's station, told through one of its own that answers (and each its
+    // station shares it with that was not told yet: a sharing asked again finishes what one before left). Written down
+    // before its station is asked: it may take it and its answer never come.
+    const tell = targets.filter((t) => (!before.to.some((w) => w.workspace === t.workspace) || owes(inner, station, key, t.workspace)) && t.stations.length > 0);
+    const seqs = seqOf(inner, station);
+    // (numbered as its station is about to be asked, never before: one that asks it nothing displaces no other)
+    let mySeq = -1;
     const done = yield* Effect.result(
       Effect.gen(function* () {
         // (the conversation shared, so a station refuses where the session's key would give another: 409)
@@ -161,40 +227,62 @@ function share(inner: Inner, a: Asking, ctx: J): Effect.Effect<unknown, CoreErro
         // is to be updated first.
         // (an add whose workspace is none to add, the chat's own, writes nothing: never the whole list)
         if (a.add !== undefined && added === undefined) return null;
+        // (what is owed on disk first: one that could not be written down asks its station nothing)
+        if (tell.length > 0) {
+          owe(inner, station, key, [...arr(owedHeld(inner, station)[key]), ...tell.map((t) => t.workspace)]);
+          yield* Effect.mapError(inner.data.writtenDurableForWorkspace(addr.workspace), (e) => new CoreError("storage", e.message));
+        }
+        mySeq = ++seqs.n;
+        seqs.last.set(key, mySeq);
         const asked = added === undefined
           ? put(whole)
           : Effect.catch(put({ add: added, ...(thread !== null ? { thread } : {}) }), (e: CoreError) => Effect.fail(e.status === 400 && e.message.startsWith("to:") ? new CoreError("http_404", t("core-misc.xshare.oldStation"), 404) : e));
+        // (a station from before sharing; its own 404, no chat going by the key there, is said as it said it)
         const answer = yield* Effect.mapError(
           asked,
-          (e) => (e.status === 404 ? new CoreError("http_404", t("core-misc.xshare.oldStation"), 404) : e.status === 409 ? new CoreError("http_409", t(e.message.includes("another chat of this agent") ? "core-misc.xshare.otherShared" : "core-misc.xshare.notItself"), 409) : e),
+          (e) => (e.status === 404 && noRoute(e) ? new CoreError("http_404", t("core-misc.xshare.oldStation"), 404) : e.status === 409 ? xshareConflict(e) : e),
         );
         // What it says now, into its thread as held: the chat shows it without reading it again.
-        if (thread !== null) {
+        // (an answer to a sharing asked again since says what was, not what is asked now: the later one's says it)
+        const latest = seqs.last.get(key) === mySeq;
+        if (thread !== null && latest) {
           const now = inner.data.thread(station, thread);
           if (isObject(now)) inner.stations.putThread(station, { ...now, xshare: get(answer, "xshare") ?? null });
         }
-        // Each workspace newly given it trusts the chat's station, told through one of its own that answers.
-        const stationName = inner.views.stationName(station);
-        for (const target of targets) {
-          if (before.to.some((w) => w.workspace === target.workspace) || target.stations.length === 0) continue;
-          const body = { workspace: addr.workspace, name: here?.name ?? addr.workspace, station: addr.station, stationName };
-          const rank = (s: { id: string }) => (`${target.workspace}/${s.id}` === a.prefer ? 0 : inner.stations.reachable(`${target.workspace}/${s.id}`) ? 1 : 2);
-          const order = [...target.stations].sort((x, y) => rank(x) - rank(y));
-          let told = false;
-          for (const s of order) {
-            const r = yield* Effect.result(inner.stations.requests.call(new StationAddr(target.workspace, s.id), "PUT", "/xshare/hosts", body, { ctx }));
-            if (r._tag === "Success") {
-              told = true;
-              break;
-            }
-            if (!unreached(r.failure)) return yield* Effect.fail(r.failure);
-          }
-          if (!told) return yield* Effect.fail(new CoreError("unreached", t("core-misc.xshare.noStation", { name: target.name })));
+        // (its station answered: what it no longer shares it with, as it says, is owed nothing; an answer that says
+        // nothing of it, or one to a sharing asked again since, leaves what is owed as it was)
+        if (isObject(answer) && "xshare" in answer && latest) {
+          const shared = new Set(arr(get(get(answer, "xshare"), "to")).map((w) => str(get(w, "workspace"))));
+          owe(inner, station, key, arr(owedHeld(inner, station)[key]).filter((w: string) => shared.has(w)));
         }
-        return answer;
+        const stationName = inner.views.stationName(station);
+        const releases = tell.map((t) => inner.stations.holdWorkspace(t.workspace));
+        return yield* Effect.gen(function* () {
+          for (const target of tell) {
+            const body = { workspace: addr.workspace, name: here?.name ?? addr.workspace, station: addr.station, stationName };
+            const rank = (s: { id: string }) => (`${target.workspace}/${s.id}` === a.prefer ? 0 : inner.stations.reachable(`${target.workspace}/${s.id}`) ? 1 : 2);
+            const order = [...target.stations].sort((x, y) => rank(x) - rank(y));
+            let told = false;
+            for (const s of order) {
+              const r = yield* Effect.result(inner.stations.requests.call(new StationAddr(target.workspace, s.id), "PUT", "/xshare/hosts", body, { ctx }));
+              if (r._tag === "Success") {
+                told = true;
+                break;
+              }
+              if (!unreached(r.failure)) return yield* Effect.fail(r.failure);
+            }
+            if (!told) return yield* Effect.fail(new CoreError("unreached", t("core-misc.xshare.noStation", { name: target.name })));
+            owe(inner, station, key, arr(owedHeld(inner, station)[key]).filter((w: string) => w !== target.workspace));
+          }
+          return answer;
+        }).pipe(Effect.ensuring(Effect.sync(() => { for (const release of releases) release(); })));
       }),
     );
-    askedOf(inner, station).delete(key);
+    // (only its own asking let go: one asked after it, still on its way, stays shown)
+    if (mySeq === -1) {
+      if (askedBefore !== undefined) askedOf(inner, station).set(key, askedBefore);
+      else askedOf(inner, station).delete(key);
+    } else if (seqs.last.get(key) === mySeq) askedOf(inner, station).delete(key);
     if (done._tag === "Failure") return yield* Effect.fail(done.failure);
     return done.success;
   });
@@ -222,7 +310,8 @@ export function outsideRefs(inner: Inner, station: string, text: string): J[] {
     const chat = refs.linkedChat(l);
     if (chat === null || ofAddress(chat.station) === here) continue;
     const row = rowOf(inner, chat.station, chat.id);
-    if (rowShare(row).to.includes(here)) continue;
+    // (shared with it already, but its trust of the chat's station not told yet: to be shared again, which tells it)
+    if (rowShare(row).to.includes(here) && !owes(inner, chat.station, askedKey(chat.station, str(get(row, "session")) ?? chat.id), here)) continue;
     const place = all.find((p) => p.id === ofAddress(chat.station));
     const me = place ? str(get(inner.views.me(place.id), "email")) : null;
     const starter = me !== null && str(get(get(row, "creator"), "id")) === me;
@@ -258,9 +347,10 @@ export function install(inner: Inner): void {
     // Not read yet: whom it is shared with is not known, and must not be lost.
     if (row === undefined) return Effect.fail(new CoreError("not_ready", t("core-misc.xshare.notRead", { name: inner.views.stationName(c.station) })));
     const was = rowShare(row);
-    // (its own workspace is none to share it with)
-    if (was.to.includes(c.workspace) || c.workspace === ofAddress(c.station)) return Effect.succeed(null);
     const session = str(get(row, "session")) ?? c.id;
+    // (its own workspace is none to share it with; one shared with already but not told yet to trust its station is
+    // told again)
+    if ((was.to.includes(c.workspace) && !owes(inner, c.station, askedKey(c.station, session), c.workspace)) || c.workspace === ofAddress(c.station)) return Effect.succeed(null);
     const thread = typeof get(row, "thread") === "number" ? (get(row, "thread") as number) : null;
     const names = places(inner);
     const before = { to: was.to.map((w) => ({ workspace: w, name: names.find((p) => p.id === w)?.name ?? w })), write: was.write };

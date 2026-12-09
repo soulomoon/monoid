@@ -4,6 +4,8 @@
 // `pion_mbc_engine` (in production: `pion/client-core/packages/core_runtime` exporting
 // `apps/mbui/src/host/core_api.h` + `invar/packages/host` `mb_post`/`mb_post_drop`).
 // Because Pion strings are UTF-8 slices `(ptr, len)`, no UTF-16 transcoding is needed.
+// Nothing here aborts when memory runs out: a start says the core's `{"fatal": "out of memory"}` (the app starts it
+// again), a browser session's end is said with a fixed-size answer, and the scheme falls back to the app's own.
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -28,14 +30,18 @@ void pion_mbc_use(const pion_mbc_engine *e) {
     g_engine = e;
 }
 
+/* (malloc'd; NULL when it cannot be) */
 static char *dup_slice(const void *p, int64_t len) {
     if (len < 0 || p == NULL) {
         len = 0;
     }
     size_t n = (size_t)len;
+    if (n == SIZE_MAX) {
+        return NULL;
+    }
     char *out = (char *)malloc(n + 1);
     if (!out) {
-        abort();
+        return NULL;
     }
     if (n > 0) {
         memcpy(out, p, n);
@@ -84,6 +90,13 @@ int64_t pion_mbc_start(
     }
     char *dir = dup_slice(data_dir, data_dir_len);
     char *origin = dup_slice(cloud, cloud_len);
+    if (!dir || !origin) {
+        free(dir);
+        free(origin);
+        /* (said as a core's failure: `core_failed`, and the app's restart, take it from there) */
+        say_fatal("out of memory");
+        return 1;
+    }
     const char *where = (*dir != '\0')
         ? dir
         : (g_engine->data_dir ? g_engine->data_dir() : NULL);
@@ -121,10 +134,14 @@ void pion_mbc_send_bytes(
     if (bytes_len < 0 || bytes == NULL) {
         bytes_len = 0;
     }
+    /* Bytes beside the message, none of them (an empty file shared or attached) included: never NULL, which every core
+     * reads as no bytes at all (apple_core.mm's `has`, sf_engine_receive, core_pion.c), so the file would go without
+     * its blob. A Pion `Bytes` of none has no data pointer. */
+    static const uint8_t no_bytes = 0;
     g_engine->send(
         json ? (const char *)json : "",
         (size_t)json_len,
-        bytes ? (const uint8_t *)bytes : NULL,
+        bytes_len > 0 ? (const uint8_t *)bytes : &no_bytes,
         (size_t)bytes_len);
 }
 
@@ -140,15 +157,30 @@ void pion_mbc_stop(void) {
     }
 }
 
+/* The browser session's end where its answer cannot be allocated: said as its error, from the stack. */
+static void on_auth_failed(void *ctx) {
+    char buf[96];
+    int n = snprintf(
+        buf,
+        sizeof buf,
+        "{\"mbui_auth\":%" PRId64 ",\"error\":\"out of memory\"}",
+        (int64_t)(intptr_t)ctx);
+    if (n > 0 && (size_t)n < sizeof buf) {
+        push_json(buf, (size_t)n);
+    }
+}
+
 static void on_auth_done(const char *url, const char *error, void *ctx) {
     const char *text = url ? url : (error ? error : "the browser session ended");
     size_t n = strlen(text);
     if (n > (SIZE_MAX - 96) / 6) {
-        abort();
+        on_auth_failed(ctx);
+        return;
     }
     char *buf = (char *)malloc(n * 6 + 96);
     if (!buf) {
-        abort();
+        on_auth_failed(ctx);
+        return;
     }
     int hdr = snprintf(
         buf,
@@ -158,7 +190,8 @@ static void on_auth_done(const char *url, const char *error, void *ctx) {
         url ? "url" : "error");
     if (hdr < 0 || (size_t)hdr >= 64) {
         free(buf);
-        abort();
+        on_auth_failed(ctx);
+        return;
     }
     size_t o = (size_t)hdr;
     for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
@@ -192,6 +225,12 @@ int64_t pion_mbc_web_auth(
     }
     char *u = dup_slice(url, url_len);
     char *s = dup_slice(scheme, scheme_len);
+    if (!u || !s) {
+        /* (none opened: `browser_session` says false, as where this build has none) */
+        free(u);
+        free(s);
+        return 0;
+    }
     g_engine->web_auth(u, s, on_auth_done, (void *)(intptr_t)token);
     free(u);
     free(s);
@@ -212,6 +251,8 @@ int64_t pion_mbc_screen_input(double call, const void *json, int64_t json_len) {
     return g_engine->screen_input(call, json ? (const uint8_t *)json : NULL, (size_t)json_len) ? 1 : 0;
 }
 
+/* (malloc'd, the caller's to free; NULL when it cannot be allocated: `native.pion`'s `ffi_auth_scheme` takes the
+ * app's own, stillfail) */
 void *pion_mbc_auth_scheme(void) {
     const char *s = (g_engine && g_engine->auth_scheme) ? g_engine->auth_scheme() : NULL;
     if (!s || !*s) {
@@ -220,10 +261,18 @@ void *pion_mbc_auth_scheme(void) {
     size_t n = strlen(s);
     char *out = (char *)malloc(n + 1);
     if (!out) {
-        abort();
+        return NULL;
     }
     memcpy(out, s, n + 1);
     return out;
+}
+
+/* Consumes any cold-start OAuth callback URL buffered by the host (malloc'd UTF-8 C string, caller frees; NULL if none). */
+void *pion_mbc_web_auth_take_pending(void) {
+    if (!g_engine || !g_engine->web_auth_take_pending) {
+        return NULL;
+    }
+    return g_engine->web_auth_take_pending();
 }
 
 #ifdef _WIN32

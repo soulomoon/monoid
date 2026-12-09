@@ -1,0 +1,289 @@
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+import "views"
+import "wire"
+
+fn read_summary_call(core : ClientCore, id : Int, n : Int) -> Unit {
+  let _ = core.handle_wire("{\"id\":" + id.to_string() + ",\"call\":\"chat.read\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"seq\":" + n.to_string() + "}}")
+}
+
+fn read_summary_response(read : Int, unread : Int) -> HttpReply {
+  HttpReply::{
+    status: 200,
+    headers: [("content-type", "application/json")],
+    body: base_codec::json_stringify(b6c2a_cor_thread_summary_json(7, 10, read, unread)).to_bytes(),
+  }
+}
+
+test "partial thread reads coalesce one summary GET and converge the unread count" {
+  let rt = effect::Runtime::new()
+  let st = "ws/s1"
+  let summaries : Array[String] = []
+  let transport = StationTransport::{
+    request_k: fn(method_name, path, _headers, body, k) -> Unit {
+      if method_name == "PUT" && path == "/threads/7/read" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: body }))
+      } else if method_name == "GET" && path == "/threads/7" {
+        summaries.push(path)
+        k(effect::Exit::Succeeded(read_summary_response(5, 5)))
+      } else {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{}".to_bytes() }))
+      }
+    },
+    stream_k: fn(_path, _headers, chunk, _done) -> Unit { chunk(": ready\n\n".to_bytes()) },
+  }
+  let (core, db, _) = b6c2a_cor_setup_core(rt, "partial-read-summary", st, transport)
+  b6c2a_r3_seed_thread(db, st, 7, 10, 2, 8)
+  b6c2a_cor_seed_entries(db, st, 7, 3, 10)
+  core.start()
+  let _ = rt.run_ready()
+  read_summary_call(core, 71, 3)
+  let _ = rt.run_ready()
+  read_summary_call(core, 72, 5)
+  let _ = rt.run_ready()
+  match store::get_thread(db, st, 7) {
+    sql::SqlResult::Ok(Some(row)) => b6c2a_cor_must(row.read == Some(5) && row.unread == Some(8), "partial read holds the last unread count")
+    _ => panic("missing thread before the summary")
+  }
+  b6c2a_cor_must(summaries.length() == 0, "GET waits for the read burst to end")
+  rt.advance(views::EVENTS_COALESCE_MS)
+  let _ = rt.run_ready()
+  b6c2a_cor_must(summaries == ["/threads/7"], "one GET for both reads")
+  match store::get_thread(db, st, 7) {
+    sql::SqlResult::Ok(Some(row)) => b6c2a_cor_must(row.read == Some(5) && row.unread == Some(5), "station unread count is held")
+    _ => panic("missing thread after the summary")
+  }
+  core.stop()
+}
+
+test "an authoritative cold-open summary settles a queued read ahead of an older PUT reply" {
+  let rt = effect::Runtime::new()
+  let st = "ws/s1"
+  let puts : Array[(Bytes, (effect::Exit[HttpReply]) -> Unit)] = []
+  let summaries : Array[String] = []
+  let transport = StationTransport::{
+    request_k: fn(method_name, path, _headers, body, k) -> Unit {
+      if method_name == "PUT" && path == "/threads/7/read" {
+        puts.push((body, k))
+        return
+      }
+      if method_name == "GET" && path == "/threads/7" {
+        summaries.push(path)
+        k(effect::Exit::Succeeded(read_summary_response(8, 2)))
+        return
+      }
+      let (status, text) = if path.starts_with("/chats?marks=1") {
+        (200, "{\"reads\":{\"7\":2},\"pins\":{},\"selves\":[]}")
+      } else if path.starts_with("/threads/7/entries") {
+        (200, base_codec::json_stringify(b6c2a_cor_entries_range_body(7, 1, 10, 10)))
+      } else if path == "/batch" || path == "/changed/shared" {
+        (404, "{\"error\":\"no route\"}")
+      } else {
+        (200, "[]")
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: status, headers: [("content-type", "application/json")], body: text.to_bytes() }))
+    },
+    stream_k: fn(_path, _headers, chunk, _done) -> Unit { chunk(": ready\n\n".to_bytes()) },
+  }
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "authoritative-read-summary", st, transport)
+  let saved_mark = fn() -> String {
+    match db.all("SELECT v FROM shared_mark WHERE station = ? AND kind = ? AND k = ?", params=[
+      base_codec::json_str(st), base_codec::json_str("read"), base_codec::json_str("7"),
+    ]) {
+      sql::SqlResult::Ok(rows) if rows.length() == 1 => sql::col_text(rows[0], 0)
+      _ => ""
+    }
+  }
+  core.start()
+  b6c2a_cor_pump(rt, 50)
+  b6c2a_cor_must(saved_mark() == "2", "viewer marks confirm read 2 before the race")
+  read_summary_call(core, 71, 5)
+  let _ = rt.run_ready()
+  b6c2a_cor_must(puts.length() == 1 && bytes_to_str(puts[0].0) == "{\"n\":5}", "PUT(5) stays in flight")
+  read_summary_call(core, 72, 7)
+  let _ = b6c2a_cor_sub_chat(core, 73, st, 7)
+  b6c2a_cor_pump(rt, 50)
+  b6c2a_cor_must(summaries == ["/threads/7"], "chat subscription fetches one authoritative summary")
+  b6c2a_cor_must(core.read_recovery.confirmed_reads.get(st + ":7") == Some(8), "the live GET confirms read 8 before PUT returns")
+  b6c2a_cor_must(saved_mark() == "8", "the authoritative summary stores shared_mark 8")
+  (puts[0].1)(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"n\":5}".to_bytes() }))
+  let _ = rt.run_ready()
+  b6c2a_cor_must(puts.length() == 1, "there is no redundant PUT(7)")
+  b6c2a_cor_must(saved_mark() == "8", "older PUT leaves the stored confirmation at 8")
+  match store::get_thread(db, st, 7) {
+    sql::SqlResult::Ok(Some(row)) => b6c2a_cor_must(row.read == Some(8) && row.unread == Some(2), "late PUT keeps the summary")
+    _ => panic("missing thread after the PUT")
+  }
+  let mut settled = false
+  for frame in emitted {
+    if frame.contains("\"id\":72") && frame.contains("\"read\":8") { settled = true }
+  }
+  b6c2a_cor_must(settled, "the queued caller settles at read 8")
+  core.stop()
+}
+
+test "cold chat open stores a late summary and members at the newer confirmed read" {
+  let rt = effect::Runtime::new()
+  let st = "ws/s1"
+  let summaries : Array[String] = []
+  let transport = StationTransport::{
+    request_k: fn(_method_name, path, _headers, _body, k) -> Unit {
+      let (status, body) = if path == "/threads/7" {
+        summaries.push(path)
+        (200, "{\"id\":7,\"last\":8,\"read\":3,\"unread\":5,\"title\":\"Recovered thread\",\"sessions\":[{\"session\":\"s-fresh\"}]}")
+      } else if path.starts_with("/chats?marks=1") {
+        (200, "{\"reads\":{\"7\":8},\"pins\":{},\"selves\":[]}")
+      } else if path.starts_with("/threads/7/entries") {
+        (200, base_codec::json_stringify(b6c2a_cor_entries_range_body(7, 1, 8, 8)))
+      } else if path == "/batch" || path == "/changed/shared" {
+        (404, "{\"error\":\"no route\"}")
+      } else {
+        (200, "[]")
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status, headers: [("content-type", "application/json")], body: body.to_bytes() }))
+    },
+    stream_k: fn(_path, _headers, chunk, _done) -> Unit { chunk(": ready\n\n".to_bytes()) },
+  }
+  let (core, db, _) = b6c2a_cor_setup_core(rt, "late-confirmed-summary", st, transport)
+  core.start()
+  b6c2a_cor_pump(rt, 50)
+  let _ = b6c2a_cor_sub_chat(core, 73, st, 7)
+  b6c2a_cor_pump(rt, 50)
+  b6c2a_cor_must(summaries == ["/threads/7"], "cold chat asks for its summary")
+  match store::get_thread(db, st, 7) {
+    sql::SqlResult::Ok(Some(row)) => b6c2a_cor_must(row.read == Some(8) && row.unread == Some(0), "the cold summary uses the higher stored read")
+    _ => panic("a late summary still creates the missing thread")
+  }
+  match db.all("SELECT session FROM thread_member WHERE station = ? AND thread = ? ORDER BY session", params=[
+    base_codec::json_str(st), base_codec::json_int(7),
+  ]) {
+    sql::SqlResult::Ok(rows) => b6c2a_cor_must(rows.length() == 1 && sql::col_text(rows[0], 0) == "s-fresh", "a late summary retains its members")
+    _ => panic("thread members could not be read")
+  }
+  b6c2a_cor_must(core.read_recovery.confirmed_reads.get(st + ":7") == Some(8), "the confirmed cursor uses the persisted mark")
+  core.stop()
+}
+
+test "committed shared marks leave the active chat list ready for the next row change" {
+  let rt = effect::Runtime::new()
+  let (core, sim, _station, st) = b6e1a_cc_rig(rt, "marks-then-overlay")
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: None, name: "chat-shared", data: "{\"id\":\"k1\",\"session\":\"k1\",\"thread\":7,\"lastActiveAt\":1000,\"named\":{\"thread\":{\"surface\":\"chat\",\"title\":\"Before\"}},\"said\":{\"n\":10,\"other\":10,\"author\":\"other@example.com\",\"authorKind\":\"person\"},\"last\":{\"seq\":10,\"author\":\"other@example.com\",\"authorKind\":\"person\"}}" },
+  ])
+  let before = b6e1a_cc_wire(core, "{\"id\":88,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + CH_WS + "\"}}")
+  b6c2a_cor_must(before.contains("Before") && before.contains("Other") && before.contains("\"unread\":true"), "the active list starts unread: " + before)
+  let _ = b6e1a_cc_wire(core, "{\"id\":89,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + st + "\",\"thread\":7}}")
+  rt.advance(5)
+  let _ = core.drain_pending_wire_events()
+  let marks_scope = core.pending_chats_changed_scopes.length()
+  let marks = b6e1a_cc_parse("{\"reads\":{\"7\":10},\"pins\":{},\"hidden\":[],\"muted\":[],\"selves\":[]}")
+  b6c2a_cor_must(core.events.apply_marks_to_db(marks, false, scoped_threads=[7]) is sql::SqlResult::Ok(_), "the shared marks commit")
+  let after = sr_frames_text(core)
+  b6c2a_cor_must(after.contains("\"id\":88") && after.contains("\"unread\"],\"set\":false"), "committed marks refresh the active list: " + after)
+  b6c2a_cor_must(core.pending_chats_changed_scopes.length() == marks_scope + 1, "marks publish one changed-row scope")
+  let marks_change = core.pending_chats_changed_scopes[marks_scope].1
+  b6c2a_cor_must(marks_change.batch_threads.get(7).is_some(), "the marks notification includes its committed row before refreshing")
+  // A local rename has no station RowTold to replace the preceding marks.
+  let _ = b6e1a_cc_wire(core, "{\"id\":90,\"call\":\"chat.rename\",\"params\":{\"station\":\"" + st + "\",\"session\":\"k1\",\"thread\":7,\"title\":\"After\"}}")
+  let _ = rt.run_ready()
+  let renamed = sr_frames_text(core)
+  b6c2a_cor_must(renamed.contains("\"id\":88") && renamed.contains("\"title\":\"After\",\"unread\":false"), "a local overlay refreshes the list: " + renamed)
+  rt.advance(5)
+  let _ = core.drain_pending_wire_events()
+  let other_scope = core.pending_chats_changed_scopes.length()
+  let other_marks = b6e1a_cc_parse("{\"reads\":{},\"pins\":{},\"hidden\":[8],\"muted\":[],\"selves\":[]}")
+  match core.events.apply_marks_to_db(other_marks, false, scoped_threads=[8]) {
+    sql::SqlResult::Ok(ids) => b6c2a_cor_must(ids.contains("k2") && !ids.contains("k1"), "the unrelated event changes only its row: " + ids.join(","))
+    _ => panic("the unrelated marks failed to commit")
+  }
+  let updated = sr_frames_text(core)
+  b6c2a_cor_must(updated.contains("\"id\":88") && (updated.contains("\"remove\":true") || !updated.contains("Other")), "the unrelated row reaches the active list: " + updated)
+  b6c2a_cor_must(core.pending_chats_changed_scopes.length() == other_scope + 1, "the unrelated row publishes one scope")
+  let changed = core.pending_chats_changed_scopes[other_scope].1
+  b6c2a_cor_must(changed.batch_threads.get(8).is_some() && changed.batch_threads.get(7).is_none() && changed.batch_sessions.get("k1").is_none(), "the unrelated notification names only its own row")
+  sim.ran.clear()
+  rt.advance(5)
+  let unrelated = sr_frames_text(core)
+  for stmt in sim.ran {
+    b6c2a_cor_must(!stmt.contains("FROM thread WHERE station = ? AND id = ?"), "unrelated row change does not reread the preceding marked thread")
+  }
+  b6c2a_cor_must(!unrelated.contains("\"id\":89"), "unrelated row change does not refresh the preceding marked thread")
+}
+
+test "an authoritative GET pushes unread changes to the active chat list" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, station, st) = b6e1a_cc_rig(rt, "summary-refreshes-list")
+  b6c2a_r3_seed_thread(core.db, st, 7, 10, 2, 8)
+  b6c2a_cor_seed_entries(core.db, st, 7, 3, 10)
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: None, name: "chat-shared", data: "{\"id\":\"k1\",\"session\":\"k1\",\"thread\":7,\"lastActiveAt\":1000,\"named\":{\"thread\":{\"surface\":\"chat\",\"title\":\"Unread\"}},\"said\":{\"n\":10,\"other\":10,\"author\":\"other@example.com\",\"authorKind\":\"person\"},\"last\":{\"seq\":10,\"author\":\"other@example.com\",\"authorKind\":\"person\"}}" },
+  ])
+  let first = b6e1a_cc_wire(core, "{\"id\":88,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + CH_WS + "\"}}")
+  b6c2a_cor_must(first.contains("\"title\":\"Unread\",\"unread\":true"), "the list starts unread: " + first)
+  let _ = b6e1a_cc_wire(core, "{\"id\":89,\"call\":\"chat.read\",\"params\":{\"station\":\"" + st + "\",\"thread\":7,\"seq\":5}}")
+  let _ = rt.run_ready()
+  station.answer("PUT", "/threads/7/read", 200, "{\"n\":5}")
+  let _ = rt.run_ready()
+  rt.advance(views::EVENTS_COALESCE_MS)
+  let _ = rt.run_ready()
+  b6c2a_cor_must(station.count("GET", "/threads/7") == 1, "partial read requests the authoritative summary")
+  let _ = core.drain_pending_wire_events()
+  station.answer("GET", "/threads/7", 200, "{\"id\":7,\"last\":10,\"read\":10,\"unread\":0,\"sortAt\":10,\"createdAt\":1,\"surface\":\"chat\",\"sessions\":[{\"session\":\"k1\"}]}")
+  let _ = rt.run_ready()
+  let frames = sr_frames_text(core)
+  b6c2a_cor_must(frames.contains("\"id\":88") && frames.contains("\"unread\"],\"set\":false"), "GET pushes the active list before a forced refresh: " + frames)
+  b6c2a_cor_must(core.pending_dirty_rows.length() == 0, "the committed refresh takes all dirty rows")
+}
+
+test "a read event to a thread's middle (another device) reads its summary once and takes its unread count" {
+  let rt = effect::Runtime::new()
+  let st = "ws/s1"
+  let summaries : Array[String] = []
+  let transport = StationTransport::{
+    request_k: fn(method_name, path, _headers, _body, k) -> Unit {
+      if method_name == "GET" && path == "/threads/7" {
+        summaries.push(path)
+        k(effect::Exit::Succeeded(read_summary_response(5, 5)))
+      } else {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{}".to_bytes() }))
+      }
+    },
+    stream_k: fn(_path, _headers, chunk, _done) -> Unit { chunk(": ready\n\n".to_bytes()) },
+  }
+  let (core, db, _) = b6c2a_cor_setup_core(rt, "event-read-summary", st, transport)
+  b6c2a_r3_seed_thread(db, st, 7, 10, 2, 8)
+  core.start()
+  let _ = rt.run_ready()
+  let ev = match core.station_events(st) { Some(e) => e; None => panic("no events") }
+  match ev.apply_sse_batch([wire::Event::{ id: None, name: "read", data: "{\"viewer\":\"lin@example.com\",\"thread\":7,\"n\":5}" }]) {
+    sql::SqlResult::Err(e) => panic(e.to_string())
+    _ => ()
+  }
+  let _ = rt.run_ready()
+  match store::get_thread(db, st, 7) {
+    sql::SqlResult::Ok(Some(row)) => b6c2a_cor_must(row.read == Some(5) && row.unread == Some(8), "read moved, its count held until the summary")
+    _ => panic("missing thread before the summary")
+  }
+  rt.advance(views::EVENTS_COALESCE_MS)
+  let _ = rt.run_ready()
+  b6c2a_cor_must(summaries == ["/threads/7"], "one GET of its summary: " + summaries.length().to_string())
+  match store::get_thread(db, st, 7) {
+    sql::SqlResult::Ok(Some(row)) => b6c2a_cor_must(row.read == Some(5) && row.unread == Some(5), "the station's unread count taken")
+    _ => panic("missing thread after the summary")
+  }
+  // read to its end: none left, nothing read
+  match ev.apply_sse_batch([wire::Event::{ id: None, name: "read", data: "{\"viewer\":\"lin@example.com\",\"thread\":7,\"n\":10}" }]) {
+    sql::SqlResult::Err(e) => panic(e.to_string())
+    _ => ()
+  }
+  rt.advance(views::EVENTS_COALESCE_MS)
+  let _ = rt.run_ready()
+  b6c2a_cor_must(summaries.length() == 1, "read to its end: no GET")
+  match store::get_thread(db, st, 7) {
+    sql::SqlResult::Ok(Some(row)) => b6c2a_cor_must(row.unread == Some(0), "none unread")
+    _ => panic("missing thread at its end")
+  }
+  core.stop()
+}

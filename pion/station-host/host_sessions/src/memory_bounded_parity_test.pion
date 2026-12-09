@@ -1,0 +1,146 @@
+import "base_codec"
+import "builders_legacy"
+import "sql_db"
+import "station_store"
+
+// Phase 3 parity tests for:
+// - station/test/memory-dirs-bounded.test.ts
+// - station/test/memory-runners-bounded.test.ts
+// Uses real production `builders_legacy::{directory_install, directory_step, sandbox_enable, sandbox_step}`
+// and `station_store::session_directory_lookup` over `station_store::Store::open(":memory:")`.
+
+fn mbp_insert_session(db : sql_db::Db, key : String, workspace : String, token : String, last_active : Int64, archived : Option[Int64]) -> Unit {
+  let arch_j = match archived { Some(a) => base_codec::json_int64(a); None => base_codec::json_null() }
+  match db.run(
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at) VALUES(?1, 'connected', 'thread', 'codex', 'default', ?2, ?3, 0, ?4, ?5)",
+    [base_codec::json_str(key), base_codec::json_str(workspace), base_codec::json_str(token), base_codec::json_int64(last_active), arch_j],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert session failed: " + e.message)
+  }
+}
+
+test "phase3 memory-dirs-bounded: indexed lookup scales across 40/400 unrelated sessions and live takes precedence over archived" {
+  // 1. Steady-state & dirty-overlay lookup across 40 and 400 unrelated sessions.
+  for unrelated in [40, 400] {
+    let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+    let db = st.db
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      mbp_insert_session(t, "target", "/sessions/target/workspace", "target-token", 10L, None)
+      for i in 0..<unrelated {
+        mbp_insert_session(t, "other:" + i.to_string(), "/sessions/other-" + i.to_string() + "/workspace", "tok-" + i.to_string(), 1L, None)
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed tx failed: " + e.message)
+    }
+    debug_assert(builders_legacy::directory_install(db).is_ok(), "directory_install ok")
+    let mut steps = 0
+    while steps < 64 {
+      match builders_legacy::directory_step(db, limit=64) {
+        Ok(true) => break
+        Ok(false) => steps = steps + 1
+        Err(_) => panic("directory_step failed")
+      }
+    }
+    let dir_ready = match station_store::session_directories_ready(db) { Ok(b) => b; Err(_) => false }
+    debug_assert(dir_ready, "session_dir index ready")
+
+    // EXPLAIN QUERY PLAN on production candidate SQL must use session_dir_root index (no full-table scan of sessions).
+    let plan_rows = match db.all("EXPLAIN QUERY PLAN " + station_store::session_directory_candidate_sql(true), [base_codec::json_str("/sessions/target/workspace")]) {
+      Ok(r) => r
+      Err(e) => panic("explain: " + e.message)
+    }
+    let mut plan_text = ""
+    for r in plan_rows {
+      match r.get("detail") { Some(base_codec::Json::Str(s)) => plan_text = plan_text + s + "\n"; _ => () }
+    }
+    debug_assert(plan_text.contains("session_dir_root") && !plan_text.contains("SCAN sessions"), "indexed lookup without scanning sessions: " + plan_text)
+
+    // Steady-state lookup resolves target.
+    match station_store::session_directory_lookup(db, "/sessions/target/workspace/sub") {
+      Ok(Some(found)) => debug_assert(found.key == Some("target") && found.live, "resolved target live")
+      _ => debug_assert(false, "expected target")
+    }
+
+    // Inserting a new unrelated session marks only 1 dirty row and preserves exact target lookup.
+    mbp_insert_session(db, "other:new", "/sessions/new/workspace", "new-token", 20L, None)
+    let dirty_rows = match db.all(station_store::SESSION_DIR_DIRTY_SQL, [base_codec::json_int(10)]) { Ok(r) => r; Err(_) => [] }
+    debug_assert(dirty_rows.length() == 1, "only 1 dirty row on single unrelated insert")
+    match station_store::session_directory_lookup(db, "/sessions/target/workspace/sub") {
+      Ok(Some(found)) => debug_assert(found.key == Some("target") && found.live, "target still resolved with dirty overlay")
+      _ => debug_assert(false, "expected target with dirty overlay")
+    }
+    db.close()
+  }
+
+  // 2. Live directory takes precedence over archived directory on the same root.
+  let st2 = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic("open2: " + e.message) }
+  let db2 = st2.db
+  mbp_insert_session(db2, "old", "/same", "old", 1L, Some(1L))
+  debug_assert(builders_legacy::directory_install(db2).is_ok(), "directory_install2")
+  debug_assert(builders_legacy::directory_step(db2, limit=64).is_ok(), "directory_step2 ok")
+  match station_store::session_directory_lookup(db2, "/same/sub") {
+    Ok(Some(found)) => debug_assert(found.key == Some("old") && !found.live, "archived old matches when no live session")
+    _ => debug_assert(false, "expected archived old")
+  }
+  mbp_insert_session(db2, "live", "/same", "live", 3L, None)
+  match station_store::session_directory_lookup(db2, "/same/sub") {
+    Ok(Some(found)) => debug_assert(found.key == Some("live") && found.live, "live session beats archived on same root")
+    _ => debug_assert(false, "expected live session")
+  }
+  db2.close()
+}
+
+test "phase3 memory-runners-bounded: sandbox_name_rows index scales across 40/400 sessions and tracks dirty journal consistency" {
+  for unrelated in [40, 400] {
+    let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+    let db = st.db
+    let target_key = "chat:c-1234567890abcdef1234567890"
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      mbp_insert_session(t, target_key, ".", "target", 10L, None)
+      for i in 0..<unrelated {
+        mbp_insert_session(t, "other:" + i.to_string(), ".", "tok-" + i.to_string(), 1L, None)
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed tx failed: " + e.message)
+    }
+    debug_assert(builders_legacy::sandbox_enable(db).is_ok(), "sandbox_enable ok")
+    let mut steps = 0
+    while steps < 64 {
+      match builders_legacy::sandbox_step(db, limit=64) {
+        Ok(true) => break
+        Ok(false) => steps = steps + 1
+        Err(_) => panic("sandbox_step failed")
+      }
+    }
+
+    // Target's sandbox_name_rows entry exists and maps to target_key.
+    let expected_name = builders_legacy::sandbox_name(builders_legacy::key_part(target_key))
+    let rows = match db.all("SELECT session FROM sandbox_name_rows WHERE name = ?1", [base_codec::json_str(expected_name)]) {
+      Ok(r) => r
+      Err(e) => panic("query sandbox_name_rows: " + e.message)
+    }
+    let got_sess = if rows.length() == 1 { match rows[0].get("session") { Some(base_codec::Json::Str(s)) => s; _ => "" } } else { "" }
+    debug_assert(got_sess == target_key, "indexed target sandbox name")
+
+    // Inserting 1 unrelated session adds only 1 row to sandbox_name_dirty (zero full-table re-index).
+    mbp_insert_session(db, "unrelated:new", ".", "new-tok", 20L, None)
+    let dirty = match db.all("SELECT session FROM sandbox_name_dirty", []) { Ok(r) => r; Err(_) => [] }
+    let got_dirty = if dirty.length() == 1 { match dirty[0].get("session") { Some(base_codec::Json::Str(s)) => s; _ => "" } } else { "" }
+    debug_assert(got_dirty == "unrelated:new", "only 1 dirty journal row on unrelated insert")
+
+    // Deleting target_key records target_key in sandbox_name_dirty before next step.
+    debug_assert(db.run("DELETE FROM sessions WHERE key = ?1", [base_codec::json_str(target_key)]).is_ok(), "delete target session ok")
+    let dirty2 = match db.all("SELECT session FROM sandbox_name_dirty WHERE session = ?1", [base_codec::json_str(target_key)]) { Ok(r) => r; Err(_) => [] }
+    debug_assert(dirty2.length() == 1, "deleted session recorded in dirty journal")
+    db.close()
+  }
+
+  // Colliding key_part check: key_part("odd:name") == key_part(key_part("odd:name")).
+  let kp1 = builders_legacy::key_part("odd:name")
+  debug_assert(kp1 == builders_legacy::key_part(kp1), "key_part idempotent on colliding key")
+}

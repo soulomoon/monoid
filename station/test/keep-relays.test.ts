@@ -3,12 +3,13 @@
 // turned on, taken off by the first check that finds still.fail's answering. The relays' pings are this test's fetch.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Clock, Effect, Fiber, Stream } from "effect";
 import { Net } from "../src/jobs/load.ts";
-import { RELAY_RANK_MS, fileRecoverStore, keepRelays, type RecoverState, type RecoverStore } from "../src/mesh/relays.ts";
+import { RELAY_PING_MS, RELAY_RANK_MS, fileRecoverStore, keepRelays, type RecoverState, type RecoverStore } from "../src/mesh/relays.ts";
 import { addRelay, removeRelay, setWay, waysOf } from "../src/mesh/ways.ts";
 import { RelayTokens, relayTokensOf } from "../src/mesh/relay-token.ts";
 import { applyState } from "../src/cloud/presence.ts";
@@ -19,6 +20,7 @@ import { settle, testClock } from "./hub-fakes.ts";
 
 const OURS = "https://relay.still.example/";
 const THEIRS = "https://relay.workspace.example";
+const REAL_FETCH = globalThis.fetch;
 
 /// keepRelays run on an endpoint that says what it is asked; `answering` whether still.fail's relays answer a ping.
 /// `bound`: what the endpoint was bound with; `off`: the ways the workspace turned off as the cloud kept them.
@@ -779,7 +781,7 @@ test("preferred relay failure falls back and clears preferred; recovery after RE
   assert.ok(r.pingedUrls.slice(beforeSteady).every((u) => u === slow), "stays on preferred until RELAY_RANK_MS");
   assert.equal(r.net.seen()?.ping?.relay, slow);
 
-  // After RELAY_RANK_MS (20 * 30s = 600s): re-ranks and switches back to fast.
+  // After RELAY_RANK_MS: re-ranks and switches back to fast.
   await r.tick(RELAY_RANK_MS / 30_000 - 1);
   assert.equal(r.net.seen()?.ping?.relay, fast, "re-ranks after RELAY_RANK_MS and switches back to faster relay");
 
@@ -864,4 +866,479 @@ test("keepRelays syncs relay_entries on startup and updates when active relays c
   setWay(ways, "w", "ours", true);
   await settle(10);
   assert.deepEqual(seenEntries, [[{ entry: ENTRY, relay: OURS.replace(/\/+$/, "") }], [], [{ entry: ENTRY, relay: OURS.replace(/\/+$/, "") }]]);
+});
+
+test("a connected relay is probed even when its HTTP ping fails, clearing another degraded relay without recovery", async (t) => {
+  const status: Status = [
+    { url: A, connected: false, access: A },
+    { url: B, connected: true, access: "https://entry-b.still.example/" },
+  ];
+  const now = {
+    probe: { ok: true } as Probed,
+    status,
+    up: true,
+    pinged: [OURS],
+    through: { [A]: FAILED, [B]: { ok: true } } as Record<string, Probed>,
+  };
+  const w = watching(t, now, [OURS, B]);
+  await settle(10);
+  await w.tick(8);
+  assert.ok(w.through.length > 0 && w.through.includes(B), "connected relay B was probed despite failing HTTP /ping");
+  assert.deepEqual(w.recovered, [], "healthy connected relay clears failures and never restarts front");
+});
+
+test("relay_entries let pingOnce corroborate a relay whose raw URL hangs, aborting the hanging request", async (t) => {
+  const ENTRY_B = "https://entry-b.still.example";
+  const recovered: number[] = [];
+  const through: string[] = [];
+  let rawAborted = false;
+  const bare = (u: string) => u.replace(/\/+$/, "");
+  const endpoint = {
+    home: () => OURS,
+    insertRelay: async () => {},
+    removeRelay: async () => {},
+    publicRelays: async () => {},
+    keep: () => {},
+    setRelayEntries: async () => {},
+    relayStatus: () => LOST,
+    probeRelay: async (url: string) => {
+      const b = bare(url);
+      through.push(b);
+      return b === B ? { ok: true } : FAILED;
+    },
+  } as unknown as Endpoint;
+  const cloud = {
+    data: mkdtempSync(join(tmpdir(), "keep-relays-entry-probe-")),
+    state: null,
+    relays: () => [OURS, B],
+    relayEntries: () => [{ entry: ENTRY_B, relay: B }],
+    memberships: () => [{ workspace: "w" }],
+    waysSaid: () => ({ relays: [], off: [] }),
+  };
+  const fetched = globalThis.fetch;
+  globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+    const s = String(url);
+    if (s.startsWith(`${B}/ping`)) {
+      return new Promise<Response>((_, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          rawAborted = true;
+          reject(new Error("aborted"));
+          return;
+        }
+        sig?.addEventListener("abort", () => {
+          rawAborted = true;
+          reject(new Error("aborted"));
+        }, { once: true });
+      });
+    }
+    if (s.startsWith(`${A}/ping`) || s.startsWith(`${ENTRY_B}/ping`)) return Promise.resolve(new Response("pong"));
+    return Promise.reject(new Error("unreachable"));
+  }) as typeof fetch;
+  t.after(() => void (globalThis.fetch = fetched));
+  const clock = testClock();
+  const plane = { state: cloud, changes: Stream.never } as never;
+  const watch = { onUnhealthy: () => void recovered.push(1) };
+  const fiber = Effect.runFork(keepRelays(endpoint, undefined, undefined, watch).pipe(Effect.provideService(ControlPlane, plane), Effect.provideService(Clock.Clock, clock.clock)));
+  t.after(() => Effect.runPromise(Fiber.interrupt(fiber)));
+
+  await settle(10);
+  for (let i = 0; i < 6; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  assert.equal(rawAborted, true, "hanging raw-IP ping was aborted as soon as forwarding entry answered");
+  assert.ok(through.includes(A) && through.includes(B), `expected both A and B probed, got ${JSON.stringify(through)}`);
+  assert.deepEqual(recovered, [], "corroborating through B via relay_entries prevents false recovery");
+});
+
+test("sequential fallback keeps earlier connected relay in probe pool even when its HTTP ping fails", async (t) => {
+  const status: Status = [
+    { url: B, connected: true, access: "https://entry-b.still.example/" },
+    { url: A, connected: false, access: A },
+  ];
+  const now = {
+    probe: { ok: true } as Probed,
+    status,
+    up: true,
+    pinged: [OURS],
+    through: { [A]: FAILED, [B]: { ok: true } } as Record<string, Probed>,
+  };
+  // B comes BEFORE OURS: sequential fallback tries B first (HTTP ping fails), finds OURS with rest=[],
+  // yet probeTick must retain connected B in its pool so B clears A's failure and prevents false recovery.
+  const w = watching(t, now, [B, OURS]);
+  await settle(10);
+  await w.tick(8);
+  assert.ok(w.through.length > 0 && w.through.includes(B), `expected connected relay B to be probed, got ${JSON.stringify(w.through)}`);
+  assert.deepEqual(w.recovered, [], "connected relay B skipped during sequential HTTP fallback still prevents false recovery");
+});
+
+test("concurrent RTT ranking uses relay_entries over real HTTP fetch without aborting the winning response body", async (t) => {
+  let hangSocketClosed = false;
+  let entryHits = 0;
+  let hangArrivedResolve!: () => void;
+  const hangArrived = new Promise<void>((resolve) => {
+    hangArrivedResolve = resolve;
+  });
+  let hangClosedResolve!: () => void;
+  const hangClosed = new Promise<void>((resolve) => {
+    hangClosedResolve = resolve;
+  });
+  let rankedDoneResolve!: () => void;
+  const rankedDone = new Promise<void>((resolve) => {
+    rankedDoneResolve = resolve;
+  });
+  const pendingRes: ServerResponse[] = [];
+  const server = createServer((req, res) => {
+    if (req.url === "/hang/ping") {
+      pendingRes.push(res);
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          hangSocketClosed = true;
+          hangClosedResolve();
+        }
+      });
+      hangArrivedResolve();
+      return;
+    }
+    if (req.url === "/entry/ping") {
+      entryHits++;
+      void hangArrived.then(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("pong");
+      });
+      return;
+    }
+    res.writeHead(503);
+    res.end("down");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    hangArrivedResolve();
+    for (const r of pendingRes) r.destroy();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const addr = server.address();
+  assert.ok(addr !== null && typeof addr === "object");
+  const base = `http://127.0.0.1:${addr.port}`;
+  const downRelay = `${base}/down`;
+  const rawRelay = `${base}/hang`;
+  const entryRelay = `${base}/entry`;
+
+  // Use real undici fetch saved at module load (earlier multi-watch tests may leave a stub on globalThis.fetch).
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = REAL_FETCH;
+  t.after(() => void (globalThis.fetch = prevFetch));
+
+  const publicCalls: boolean[] = [];
+  const net = new Net();
+  const endpoint = {
+    home: () => downRelay,
+    insertRelay: async () => {},
+    removeRelay: async () => {},
+    publicRelays: async (on: boolean) => {
+      publicCalls.push(on);
+      rankedDoneResolve();
+    },
+    keep: () => {},
+    setRelayEntries: async () => {},
+  } as unknown as Endpoint;
+  net.attach(() => endpoint.home());
+  const cloud = {
+    data: mkdtempSync(join(tmpdir(), "keep-relays-entry-rank-")),
+    state: null,
+    relays: () => [downRelay, rawRelay],
+    relayEntries: () => [{ entry: entryRelay, relay: rawRelay }],
+    memberships: () => [{ workspace: "w" }],
+    waysSaid: () => ({ relays: [], off: [] }),
+  };
+  const clock = testClock();
+  const plane = { state: cloud, changes: Stream.never } as never;
+  const fiber = Effect.runFork(keepRelays(endpoint, net).pipe(Effect.provideService(ControlPlane, plane), Effect.provideService(Clock.Clock, clock.clock)));
+  t.after(() => Effect.runPromise(Fiber.interrupt(fiber)));
+
+  await Promise.all([rankedDone, hangClosed]);
+  assert.equal(hangSocketClosed, true, "server observed losing hanging request aborted before response ended");
+  assert.deepEqual(publicCalls, [false], "relay reachable through its forwarding entry keeps public relays off");
+  assert.equal(net.seen()?.ping?.relay, rawRelay, "RTT ranking reports canonical relay URL after reading real response body");
+  assert.equal(typeof net.seen()?.ping?.ms, "number", "RTT measurement completed after reading real response body");
+  assert.equal(entryHits, 2, "entry served both initial probe and follow-up RTT ping");
+});
+
+test("connected relays skip 30s HTTP /ping polling when net is absent while keeping publicRelays(false) and probeTick", async (t) => {
+  let fetches = 0;
+  const publicCalls: boolean[] = [];
+  const probed: string[] = [];
+  const endpoint = {
+    home: () => OURS,
+    insertRelay: async () => {},
+    removeRelay: async () => {},
+    publicRelays: async (on: boolean) => void publicCalls.push(on),
+    keep: () => {},
+    relayStatus: () => [{ url: OURS, connected: true, access: OURS }],
+    probeRelay: async (url: string) => {
+      probed.push(url);
+      return { ok: true };
+    },
+  } as unknown as Endpoint;
+  const cloud = {
+    data: mkdtempSync(join(tmpdir(), "keep-relays-conn-skip-")),
+    state: null,
+    relays: () => [OURS, B],
+    memberships: () => [{ workspace: "w" }],
+    waysSaid: () => ({ relays: [], off: [] }),
+  };
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    fetches++;
+    return new Response("pong");
+  }) as typeof fetch;
+  t.after(() => void (globalThis.fetch = fetched));
+  const clock = testClock();
+  const plane = { state: cloud, changes: Stream.never } as never;
+  const fiber = Effect.runFork(
+    keepRelays(endpoint, undefined, undefined, { onUnhealthy: () => {} }).pipe(
+      Effect.provideService(ControlPlane, plane),
+      Effect.provideService(Clock.Clock, clock.clock),
+    ),
+  );
+  t.after(() => Effect.runPromise(Fiber.interrupt(fiber)));
+
+  await settle(10);
+  for (let i = 0; i < 8; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  assert.equal(fetches, 0, "zero HTTP /ping requests while relayStatus reports connected relays and net is undefined");
+  assert.deepEqual(publicCalls, [false], "public relays still turned off once");
+  assert.equal(probed.length, 2, "probeTick still runs every fourth healthy check");
+});
+
+test("connected fast preferred relay skips intermediate 30s pings and RELAY_RANK_MS full scans, refreshes only winning URL every RELAY_PING_MS, and re-ranks on disconnect", async (t) => {
+  const ENTRY_FAST = "https://fast-entry.still.example";
+  const slow = SLOW_HOME.replace(/\/+$/, "");
+  const fast = FAST_LOCAL.replace(/\/+$/, "");
+  const pingedUrls: string[] = [];
+  let wallNow = 10_000;
+  const savedWallNow = wall.now;
+  wall.now = () => wallNow;
+  t.after(() => void (wall.now = savedWallNow));
+
+  const status: Status = [
+    { url: SLOW_HOME, connected: true, access: SLOW_HOME },
+    { url: FAST_LOCAL, connected: true, access: ENTRY_FAST },
+  ];
+  const endpoint = {
+    home: () => SLOW_HOME,
+    insertRelay: async () => {},
+    removeRelay: async () => {},
+    publicRelays: async () => {},
+    keep: () => {},
+    setRelayEntries: async () => {},
+    relayStatus: () => status,
+  } as unknown as Endpoint;
+  const cloud = {
+    data: mkdtempSync(join(tmpdir(), "keep-relays-conn-rank-")),
+    state: null,
+    relays: () => [SLOW_HOME, FAST_LOCAL],
+    relayEntries: () => [{ entry: ENTRY_FAST, relay: FAST_LOCAL }],
+    memberships: () => [{ workspace: "w" }],
+    waysSaid: () => ({ relays: [], off: [] }),
+  };
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const key = String(url).replace(/\/ping$/, "").replace(/\/+$/, "");
+    pingedUrls.push(key);
+    if (key === fast) throw new Error("raw IP blocked");
+    if (key === ENTRY_FAST) {
+      wallNow += 15;
+      return new Response("pong");
+    }
+    wallNow += 250;
+    return new Response("pong");
+  }) as typeof fetch;
+  t.after(() => void (globalThis.fetch = fetched));
+
+  const net = new Net();
+  net.attach(() => endpoint.home());
+  const clock = testClock();
+  const plane = { state: cloud, changes: Stream.never } as never;
+  const fiber = Effect.runFork(keepRelays(endpoint, net).pipe(Effect.provideService(ControlPlane, plane), Effect.provideService(Clock.Clock, clock.clock)));
+  t.after(() => Effect.runPromise(Fiber.interrupt(fiber)));
+
+  // Startup tick ranks all relays once and selects FAST_LOCAL via ENTRY_FAST (15ms <= 80ms).
+  await settle(15);
+  assert.equal(net.seen()?.ping?.relay, fast);
+  assert.equal(net.seen()?.ping?.ms, 15);
+
+  // Intermediate 30s ticks before RELAY_PING_MS: zero HTTP /ping fetches.
+  const afterStart = pingedUrls.length;
+  const steadyTicks = RELAY_PING_MS / 30_000 - 1;
+  for (let i = 0; i < steadyTicks; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  assert.equal(pingedUrls.length, afterStart, "no HTTP /ping fetches between RELAY_PING_MS refreshes");
+
+  // At RELAY_PING_MS: refreshes ONLY the sticky winning URL (ENTRY_FAST), never raw fast IP or slow relay.
+  await clock.adjust(30_000);
+  await settle(15);
+  const refreshPings = pingedUrls.slice(afterStart);
+  assert.deepEqual(refreshPings, [ENTRY_FAST, ENTRY_FAST], "sticky winning URL probed alone for RTT refresh");
+
+  // Advance past RELAY_RANK_MS while fast stays connected and fast (15ms <= 80ms): still zero pings to slow relay.
+  const beforeLong = pingedUrls.length;
+  for (let i = 0; i < RELAY_RANK_MS / 30_000; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  const longPings = pingedUrls.slice(beforeLong);
+  assert.ok(longPings.length > 0 && longPings.every((u) => u === ENTRY_FAST), `connected fast preferred relay must never scan slow relays, got ${longPings.join(",")}`);
+
+  // Preferred fast relay disconnects in relayStatus -> immediately re-ranks on next tick and touches slow relay.
+  status[1]!.connected = false;
+  const beforeDrop = pingedUrls.length;
+  await clock.adjust(30_000);
+  await settle(15);
+  assert.ok(pingedUrls.slice(beforeDrop).includes(slow), "disconnecting preferred relay triggers immediate re-rank");
+});
+
+test("connected relays keep publicRelays off when HTTP /ping fails, and a slow connected preferred relay re-ranks after RELAY_RANK_MS", async (t) => {
+  const slow = SLOW_HOME.replace(/\/+$/, "");
+  const fast = FAST_LOCAL.replace(/\/+$/, "");
+  const publicCalls: boolean[] = [];
+  let wallNow = 10_000;
+  const savedWallNow = wall.now;
+  wall.now = () => wallNow;
+  t.after(() => void (wall.now = savedWallNow));
+
+  const down = new Set<string>([fast]);
+  const status: Status = [
+    { url: SLOW_HOME, connected: true, access: SLOW_HOME },
+    { url: FAST_LOCAL, connected: true, access: FAST_LOCAL },
+  ];
+  const endpoint = {
+    home: () => SLOW_HOME,
+    insertRelay: async () => {},
+    removeRelay: async () => {},
+    publicRelays: async (on: boolean) => void publicCalls.push(on),
+    keep: () => {},
+    relayStatus: () => status,
+  } as unknown as Endpoint;
+  const cloud = {
+    data: mkdtempSync(join(tmpdir(), "keep-relays-conn-slow-")),
+    state: null,
+    relays: () => [SLOW_HOME, FAST_LOCAL],
+    memberships: () => [{ workspace: "w" }],
+    waysSaid: () => ({ relays: [], off: [] }),
+  };
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const key = String(url).replace(/\/ping$/, "").replace(/\/+$/, "");
+    if (down.has(key)) throw new Error("unreachable");
+    wallNow += key === fast ? 15 : 250;
+    return new Response("pong");
+  }) as typeof fetch;
+  t.after(() => void (globalThis.fetch = fetched));
+
+  const net = new Net();
+  net.attach(() => endpoint.home());
+  const clock = testClock();
+  const plane = { state: cloud, changes: Stream.never } as never;
+  const fiber = Effect.runFork(keepRelays(endpoint, net).pipe(Effect.provideService(ControlPlane, plane), Effect.provideService(Clock.Clock, clock.clock)));
+  t.after(() => Effect.runPromise(Fiber.interrupt(fiber)));
+
+  // Startup: fast is down -> selects slow (250ms > 80ms).
+  await settle(15);
+  assert.equal(net.seen()?.ping?.relay, slow);
+  assert.deepEqual(publicCalls, [false]);
+
+  // Even if all HTTP /ping fails on a refresh tick, connected relays keep publicRelays(false).
+  down.add(slow);
+  for (let i = 0; i < RELAY_PING_MS / 30_000; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  assert.deepEqual(publicCalls, [false], "live relayStatus prevents false publicRelays(true) when HTTP /ping fails");
+
+  // Both HTTP /ping recover; because preferred was slow (250ms > 80ms), reaching RELAY_RANK_MS re-ranks and switches to fast!
+  down.clear();
+  for (let i = 0; i < RELAY_RANK_MS / 30_000; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  assert.equal(net.seen()?.ping?.relay, fast, "slow connected preferred relay re-ranks after RELAY_RANK_MS");
+});
+
+test("preferred relay absent from relayStatus (dynamically inserted) and /ping-blocked connected relays do not re-rank every 30s", async (t) => {
+  const slow = SLOW_HOME.replace(/\/+$/, "");
+  const fast = FAST_LOCAL.replace(/\/+$/, "");
+  const pingedUrls: string[] = [];
+  let wallNow = 10_000;
+  const savedWallNow = wall.now;
+  wall.now = () => wallNow;
+  t.after(() => void (wall.now = savedWallNow));
+
+  let blockAll = false;
+  // FAST_LOCAL is dynamically inserted (absent from home_relay_status), while SLOW_HOME is connected.
+  const status: Status = [{ url: SLOW_HOME, connected: true, access: SLOW_HOME }];
+  const endpoint = {
+    home: () => SLOW_HOME,
+    insertRelay: async () => {},
+    removeRelay: async () => {},
+    publicRelays: async () => {},
+    keep: () => {},
+    relayStatus: () => status,
+  } as unknown as Endpoint;
+  const cloud = {
+    data: mkdtempSync(join(tmpdir(), "keep-relays-absent-pref-")),
+    state: null,
+    relays: () => [SLOW_HOME, FAST_LOCAL],
+    memberships: () => [{ workspace: "w" }],
+    waysSaid: () => ({ relays: [], off: [] }),
+  };
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const key = String(url).replace(/\/ping$/, "").replace(/\/+$/, "");
+    pingedUrls.push(key);
+    if (blockAll) throw new Error("blocked");
+    wallNow += key === fast ? 15 : 250;
+    return new Response("pong");
+  }) as typeof fetch;
+  t.after(() => void (globalThis.fetch = fetched));
+
+  const net = new Net();
+  net.attach(() => endpoint.home());
+  const clock = testClock();
+  const plane = { state: cloud, changes: Stream.never } as never;
+  const fiber = Effect.runFork(keepRelays(endpoint, net).pipe(Effect.provideService(ControlPlane, plane), Effect.provideService(Clock.Clock, clock.clock)));
+  t.after(() => Effect.runPromise(Fiber.interrupt(fiber)));
+
+  // Startup ranks and picks FAST_LOCAL (15ms), which is absent from relayStatus().
+  await settle(15);
+  assert.equal(net.seen()?.ping?.relay, fast);
+  const afterStart = pingedUrls.length;
+
+  // Next 5 ticks (< RELAY_PING_MS): zero fetches (must NOT treat missing status row as disconnected).
+  for (let i = 0; i < 5; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  assert.equal(pingedUrls.length, afterStart, "preferred relay absent from relayStatus must not trigger 30s re-rank");
+
+  // Block all HTTP /ping and advance to a refresh tick -> preferred clears, connected fallback sets backoff.
+  blockAll = true;
+  for (let i = 0; i < RELAY_PING_MS / 30_000; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  const afterBlocked = pingedUrls.length;
+  // Next 5 ticks while /ping stays blocked and SLOW_HOME is still connected: zero fetches (backed off to RELAY_PING_MS).
+  for (let i = 0; i < 5; i++) {
+    await clock.adjust(30_000);
+    await settle(10);
+  }
+  assert.equal(pingedUrls.length, afterBlocked, "connected relays with blocked HTTP /ping must back off to RELAY_PING_MS");
 });

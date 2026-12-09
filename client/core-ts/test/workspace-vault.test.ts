@@ -75,6 +75,8 @@ function sharedStation(opts: {
   chains?: Record<string, Entry[]>;
   lockEntries?: Entry[];
   rejectUnknownMembers?: boolean;
+  /// the rejection carries its code, with words the text matcher does not know
+  rejectWithCode?: boolean;
 }) {
   const ws = opts.ws ?? "ws";
   const vaults = new Map<string, Vault>();
@@ -119,7 +121,11 @@ function sharedStation(opts: {
         if (opts.rejectUnknownMembers) {
           const known = new Set([...Object.keys(opts.roles), ...Object.keys(opts.chains ?? {})]);
           for (const m of body.members ?? []) {
-            if (!known.has(m)) return status(400, { error: `member ${m} is not in the lock`, code: "vault_invalid" });
+            if (!known.has(m)) {
+              return opts.rejectWithCode
+                ? status(400, { error: "words of the station", errorCode: { key: "station.refused.vault.memberNotInLock" }, code: "vault_invalid" })
+                : status(400, { error: `member ${m} is not in the lock`, code: "vault_invalid" });
+            }
           }
         }
         for (const key of body.keys ?? []) {
@@ -828,6 +834,39 @@ test("non-safe-mode unseen cloud member: creates with all members on new station
   }
 });
 
+test("non-safe-mode unseen cloud member: a station's rejection taken by its code, whatever its words", async () => {
+  const aliceSeed = fill(101), bobSeed = fill(102), alicePSeed = fill(111), bobPSeed = fill(112);
+  const aliceDev = "a8".repeat(32), bobDev = "b9".repeat(32);
+  const aliceKey = edKey(aliceSeed), bobKey = edKey(bobSeed);
+  const wsMembers = [
+    { sub: "alice", email: "alice@x.com", name: "Alice", role: "owner" },
+    { sub: "bob", email: "bob@x.com", name: "Bob", role: "member" },
+    { sub: "carol", email: "carol@x.com", name: "Carol", role: "member" },
+  ];
+  const aliceChain = makePersonalChain("alice", aliceDev, alicePSeed, aliceKey.id);
+  const bobChain = makePersonalChain("bob", bobDev, bobPSeed, bobKey.id);
+  const st = sharedStation({
+    safeMode: false,
+    roles: { alice: "owner", bob: "member" },
+    chains: { alice: aliceChain, bob: bobChain },
+    rejectUnknownMembers: true,
+    rejectWithCode: true,
+  });
+  const alice = await makeMemberDevice({ sub: "alice", email: "alice@x.com", devId: aliceDev, signerSeed: aliceSeed, personalSeed: alicePSeed, st, wsMembers, safeMode: false, personalChain: aliceChain });
+  try {
+    await alice.ask("vault.setup", {});
+    await alice.sync();
+    // The words never say "is not in the lock": only the code does, and it still falls back to the station's roster.
+    const created = await alice.ask("vault.create", { name: "Team", scope: "workspace" });
+    assert.deepEqual([...st.vaults.get(created.id)!.members].sort(), ["alice", "bob"]);
+    const setErr = await alice.askErr("vault.setMembers", { vault: created.id, members: ["alice", "bob", "carol"] });
+    assert.equal(setErr.code, "vault_invalid");
+    assert.ok(!setErr.message.includes("words of the station"), `expected the code's words, got: ${setErr.message}`);
+  } finally {
+    alice.core.close();
+  }
+});
+
 test("malicious member spoofing teammate device id and owner sign_key never blocks personal or workspace vaults in client core", async () => {
   const aliceSeed = fill(111), bobSeed = fill(112), carolSeed = fill(113);
   const alicePSeed = fill(121), bobPSeed = fill(122), bobP2Seed = fill(123), carolPSeed = fill(124);
@@ -1358,6 +1397,28 @@ test("R4 (Astra P1-1/P1-2/P1-5/P1-7): colliding members converge without seq osc
       alice.host.storage.set(idbLegacyKey, utf8(String(idbAt)));
       const idbPaired = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, idbDev, pairSigner, [longSub], [longWs]));
       assert.equal(idbPaired.certs[longWs]!.at, idbAt + 1, "IndexedDB host must migrate >247B legacy per-sub watermark");
+
+      // Windows (FB-127): a name over 255 characters is ERROR_INVALID_NAME (123), said in the system's language. A long
+      // sub's legacy key is then absent, and the pre-sub floor (a shorter name) still holds.
+      const winGet = alice.host.storageGet;
+      const winSub = `pw-${"0123456789abcdef".repeat(2)}`;
+      const win = (most: number) => (key: string) =>
+        key.length > most ? Effect.fail(new HostError("文件名、目录名或卷标语法不正确。 (os error 123)")) : origGet(key);
+      const winDev = "f".repeat(64);
+      const winAt = Math.floor(alice.host.time.now() / 1000) + 8000;
+      assert.ok(`vault-box-at-${hex(utf8(longWs))}-${hex(utf8(winDev))}-${hex(utf8(winSub))}`.length > 255, "precondition: past what Windows takes");
+      alice.host.storage.set(`vault-box-at-${hex(utf8(longWs))}-${hex(utf8(winDev))}`, utf8(String(winAt)));
+      alice.host.storageGet = win(255);
+      const winPaired = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, winDev, pairSigner, [winSub], [longWs]));
+      assert.equal(winPaired.certs[longWs]!.at, winAt + 1, "ERROR_INVALID_NAME on a legacy key over 255 characters must be taken as absent");
+      // (123 of a name within 255 characters is no name too long, e.g. Linux's ENOMEDIUM: fails closed)
+      alice.host.storageGet = win(150);
+      await assert.rejects(
+        () => alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, "9".repeat(64), pairSigner, ["u9"], [longWs])),
+        (err: unknown) => err instanceof CoreError && err.code === "host" && String(err.cause ?? "").includes("os error 123"),
+        "123 on a key within 255 characters must fail closed",
+      );
+      alice.host.storageGet = winGet;
 
       // Real EIO on legacy fallback MUST still fail closed (never silently ignore non-ENAMETOOLONG storage failures).
       maxKeyLen = 247;

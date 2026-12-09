@@ -19,12 +19,13 @@ function staticResponse(answer: Pick<Answer, "status" | "headers">) {
 export class PreviewCache {
   private entries = new Map<string, Entry>();
   private size = 0;
-  private generation = 0;
+  private pending = new Map<string, symbol>();
 
-  clear() { this.entries.clear(); this.size = 0; this.generation++; }
+  clear() { this.entries.clear(); this.size = 0; this.pending.clear(); }
 
   prepare(asked: Asked) {
-    if (!["GET", "HEAD"].includes(asked.method)) this.clear();
+    const read = asked.method === "GET" || asked.method === "HEAD";
+    if (!read) this.clear();
     const headers = new Headers(asked.headers);
     const policy = directives(headers.get("cache-control"));
     // Do not combine range/explicit conditional requests, authenticated requests, or the caller's own cache policy.
@@ -43,7 +44,10 @@ export class PreviewCache {
       if (saved.has("etag")) conditional.set("if-none-match", saved.get("etag")!);
       else if (saved.has("last-modified")) conditional.set("if-modified-since", saved.get("last-modified")!);
     }
-    const generation = this.generation;
+    // A network read can discard an entry even when the response cannot be stored.
+    const ticket = read && !fresh ? Symbol() : undefined;
+    if (ticket !== undefined) this.pending.set(key, ticket);
+    const current = () => ticket !== undefined && this.pending.get(key) === ticket;
     return {
       fresh: fresh ? { status: entry.status, headers: entry.headers, body: entry.body.slice() } : undefined,
       headers: [...conditional] as [string, string][],
@@ -55,7 +59,8 @@ export class PreviewCache {
         return { status: 200, headers: [...merged], body: previous.body.slice() };
       },
       save: (answer: Answer) => {
-        if (!eligible || generation !== this.generation) return;
+        if (!eligible || !current()) return;
+        this.pending.delete(key);
         this.remove(key);
         const h = new Headers(answer.headers);
         const cc = directives(h.get("cache-control"));
@@ -71,7 +76,8 @@ export class PreviewCache {
         this.size += answer.body.length;
       },
       collect: (head: Pick<Answer, "status" | "headers">) => eligible && staticResponse(head),
-      discard: () => { this.remove(key); },
+      discard: () => { if (current()) this.remove(key); },
+      finish: () => { if (current()) this.pending.delete(key); },
       maxBody: MAX_BODY,
     };
   }

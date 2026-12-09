@@ -601,6 +601,9 @@ let errorsNext = 0;
 /// said; one a program from before codes gives with none (or none valid) still the station's words, said as they were.
 export function errorBack(error: Json): Error {
   const message = typeof error?.message === "string" ? error.message : String(error);
+  if (error?.modelUnsupported === true) {
+    return new ModelUnsupportedError(message, typeof error?.modelUnsupportedProfile === "string" ? error.modelUnsupportedProfile : null);
+  }
   if (error?.said !== true) return new Error(message);
   return validCode(error.code) ? new Said(error.code, undefined, message) : new Said(null, undefined, message);
 }
@@ -1312,7 +1315,7 @@ export class MbActor {
         return (instructions as Json)[name];
       case "nameUntitled": return instructions.nameUntitled(args[0]);
       case "waitOver": return instructions.waitOver(args[0]);
-      case "silentProgress": return this.#silentProgress(args[0], args[1] ?? null);
+      case "silentProgress": return this.#silentProgress(args[0], args[1] ?? null, args[2] === true);
       case "shownLimitOf": {
         const model = shownLimitOf(args[0] ?? null);
         return model === undefined ? null : { model };
@@ -1347,17 +1350,18 @@ export class MbActor {
     throw new Error(`no coded words named ${name}`);
   }
 
-  /// What a session silent in its waits for `silentMs` (last reminded `remindedMs` ago, null not yet) is told, as the
-  /// person who started it set it; null while it is not due.
-  async #silentProgress(silentMs: number, remindedMs: number | null): Promise<string | null> {
+  /// What a session silent for `silentMs` (last reminded `remindedMs` ago, null not yet) is told, as the person who
+  /// started it set it; null while it is not due (or `active` mid-turn when the starter did not enable `duringTurn`).
+  async #silentProgress(silentMs: number, remindedMs: number | null, active = false): Promise<string | null> {
     // (not due whatever the person set: nobody is looked up)
     const least = MINUTES_LEAST * 60_000;
     if (silentMs < least || (remindedMs !== null && remindedMs < least)) return null;
     const email = (await this.#deps.starterEmail?.(this.key).catch(() => null)) ?? null;
-    const { minutes, strength } = this.#deps.store.progressOf(this.key, this.#deps.homeWorkspace?.() ?? null, email);
+    const { minutes, strength, duringTurn } = this.#deps.store.progressOf(this.key, this.#deps.homeWorkspace?.() ?? null, email);
+    if (active && !duringTurn) return null;
     const every = minutes * 60_000;
     if (silentMs < every || (remindedMs !== null && remindedMs < every)) return null;
-    return instructions.silentProgress(Math.floor(silentMs / 60_000), strength);
+    return instructions.silentProgress(Math.floor(silentMs / 60_000), strength, active);
   }
 
   /// actor.ts `pendingAndFormat`, what each message is said to the program as it needs it.

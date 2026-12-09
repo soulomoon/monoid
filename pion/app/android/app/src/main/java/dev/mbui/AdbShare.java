@@ -437,7 +437,7 @@ final class AdbShare {
             @Override
             public void error(String why) {
                 // (the core not running yet: asked again in a second)
-                if (why.contains("UnsatisfiedLinkError") && System.currentTimeMillis() < by) {
+                if ((why.contains("UnsatisfiedLinkError") || why.contains("not running yet") || why.contains("IllegalStateException")) && System.currentTimeMillis() < by) {
                     new Handler(Looper.getMainLooper()).postDelayed(() -> resume(c, by), 1000);
                 } else {
                     Host.log("adb share: not lent again: " + why);

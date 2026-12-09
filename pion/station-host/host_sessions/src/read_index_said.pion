@@ -1,0 +1,395 @@
+import "base_codec"
+import "builders_core"
+import "builders_requested"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "readops_core"
+import "sql_db"
+
+// Sidebar said-state (`builders_requested::said_step`) scheduling, coalesced waiter preparation,
+// mid-scan cancellation guard cleanup, and off-actor WaitPool member-read deferral.
+
+let KEY_SAID_PREFIX : String = "said:"
+let SAID_FALLBACK_TOKEN_SEQ : AtomicInt = AtomicInt::new(0)
+
+fn said_key(thread : Int64) -> String {
+  KEY_SAID_PREFIX + thread.to_string()
+}
+
+fn next_said_token_from(prefix : String, seq_slot : AtomicInt) -> String {
+  let seq = seq_slot.fetch_add(1) + 1
+  prefix + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string() + "-" + seq.to_string()
+}
+
+fn next_fallback_said_token() -> String {
+  next_said_token_from("bring", SAID_FALLBACK_TOKEN_SEQ)
+}
+
+fn remove_int64_from(xs : Array[Int64], target : Int64) -> Unit {
+  if !xs.contains(target) { return }
+  let kept : Array[Int64] = []
+  for x in xs {
+    if x != target { kept.push(x) }
+  }
+  xs.clear()
+  for x in kept { xs.push(x) }
+}
+
+fn parse_said_pending_threads(refused : String) -> Option[Array[Int64]] {
+  if !refused.starts_with(readops_core::SAID_PENDING) { return None }
+  let tail = refused.slice(readops_core::SAID_PENDING.length(), refused.length())
+  match base_codec::json_parse(tail) {
+    Ok(base_codec::Json::Arr(xs)) if xs.length() > 0 => {
+      let out : Array[Int64] = []
+      for x in xs {
+        match x {
+          base_codec::Json::Num(n, _) => {
+            let i = n.to_int64()
+            if i.to_double() != n { return None }
+            out.push(i)
+          }
+          _ => return None
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+fn parse_said_pending_from_reply_body(body : String) -> Option[Array[Int64]] {
+  match base_codec::json_parse(body) {
+    Ok(j) => match base_codec::json_get(j, "error") {
+      Some(base_codec::Json::Str(msg)) => parse_said_pending_threads(msg)
+      _ => None
+    }
+    Err(_) => None
+  }
+}
+
+fn ReadIndexBuilder::next_said_token(self : ReadIndexBuilder) -> String {
+  next_said_token_from("rib", self.said_token_seq)
+}
+
+fn ReadIndexBuilder::drop_said_scan_for_key(self : ReadIndexBuilder, key : String) -> Bool {
+  if !key.starts_with(KEY_SAID_PREFIX) {
+    return false
+  }
+  match sql_db::parse_int64_strict(key.slice(KEY_SAID_PREFIX.length(), key.length())) {
+    Some(tid) => {
+      let sc = self.said_cancelled.lock()
+      if !sc.contains(tid) {
+        sc.push(tid)
+      }
+      self.said_cancelled.unlock()
+      true
+    }
+    None => false
+  }
+}
+
+fn ReadIndexBuilder::has_cancelled_said(self : ReadIndexBuilder) -> Bool {
+  let sc = self.said_cancelled.lock()
+  let nonempty = sc.length() > 0
+  self.said_cancelled.unlock()
+  nonempty
+}
+
+fn ReadIndexBuilder::drain_cancelled_said(
+  self : ReadIndexBuilder,
+  db : sql_db::Db,
+  scans : Map[Int64, builders_requested::SaidScan],
+  on_err : Option[(String, String) -> Unit] = None,
+) -> Result[Bool, builders_core::StepError] {
+  let p = self.pending.lock()
+  let sc = self.said_cancelled.lock()
+  if sc.length() == 0 {
+    self.said_cancelled.unlock()
+    self.pending.unlock()
+    return Ok(false)
+  }
+  let tids : Array[Int64] = []
+  for tid in sc {
+    if !p.contains(said_key(tid)) {
+      tids.push(tid)
+    }
+  }
+  sc.clear()
+  self.said_cancelled.unlock()
+  self.pending.unlock()
+  let retry : Array[Int64] = []
+  let mut busy_err : Option[sql_db::SqlError] = None
+  let mut did_work = false
+  for tid in tids {
+    match scans.get(tid) {
+      Some(scan) => {
+        match db.run(
+          "DELETE FROM said_state_guard WHERE thread=? AND token=? AND ready=0",
+          [base_codec::json_num(tid.to_double()), base_codec::json_str(scan.token())],
+        ) {
+          Ok(_) => {
+            let _ = scans.remove(tid)
+            did_work = true
+          }
+          Err(e) => {
+            if sql_db::is_busy(e) {
+              retry.push(tid)
+              if busy_err.is_none() {
+                busy_err = Some(e)
+              }
+            } else {
+              let _ = scans.remove(tid)
+              match on_err {
+                Some(log_err) => log_err(said_key(tid), "clean stale said guard: " + e.message)
+                None => ()
+              }
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if retry.length() > 0 {
+    let sc2 = self.said_cancelled.lock()
+    for tid in retry {
+      if !sc2.contains(tid) { sc2.push(tid) }
+    }
+    self.said_cancelled.unlock()
+  }
+  match busy_err {
+    Some(e) => Err(builders_core::StepError::Sql(e))
+    None => Ok(did_work)
+  }
+}
+
+fn ReadIndexBuilder::step_said(
+  self : ReadIndexBuilder,
+  db : sql_db::Db,
+  tid : Int64,
+  said_scans : Option[Map[Int64, builders_requested::SaidScan]],
+) -> Result[Bool, builders_core::StepError] {
+  let cur_scan = match said_scans {
+    Some(scans) => {
+      let cur = scans.get(tid)
+      if cur.is_some() { let _ = scans.remove(tid) }
+      cur
+    }
+    None => None
+  }
+  match builders_requested::said_step(
+    db,
+    tid,
+    cur_scan,
+    fn() -> String { self.next_said_token() },
+    fn() -> Bool { true },
+    limit=builders_requested::SAID_BATCH,
+  ) {
+    Ok((true, _)) => Ok(true)
+    Ok((false, next_scan)) => {
+      match (said_scans, next_scan) {
+        (Some(scans), Some(sc)) => scans.set(tid, sc)
+        _ => ()
+      }
+      Ok(false)
+    }
+    Err(e) => {
+      if is_step_busy(e) {
+        match (said_scans, cur_scan) {
+          (Some(scans), Some(sc)) => scans.set(tid, sc)
+          _ => ()
+        }
+      }
+      Err(e)
+    }
+  }
+}
+
+let MEMBER_SAID_WAIT_BUDGET_MS : Int64 = 4000L
+
+fn ReadIndexBuilder::prepare_said(
+  self : ReadIndexBuilder,
+  threads : Array[Int64],
+  cancel : host_runtime::CancelToken,
+  max_wait_ms : Int64 = 0L,
+) -> Result[Unit, String] {
+  if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+    return Err("station stopping")
+  }
+  if host_runtime::cancelled(cancel) {
+    return Err("read cancelled")
+  }
+  let deadline_ms = if max_wait_ms > 0L { clock_monotonic_us() / 1000L + max_wait_ms } else { 0L }
+  let keys : Array[String] = []
+  let seen : Map[Int64, Bool] = Map::new()
+  let chans : Array[Channel[Result[Unit, String]]] = []
+  for tid in threads {
+    if seen.contains(tid) { continue }
+    seen.set(tid, true)
+    let k = said_key(tid)
+    match self.try_register_waiter(k, cancel) {
+      Some(ch) => {
+        keys.push(k)
+        chans.push(ch)
+      }
+      None => {
+        for prev in keys { self.prune_cancelled_key(prev) }
+        if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+          return Err("station stopping")
+        }
+        return Err("read cancelled")
+      }
+    }
+  }
+  for ch in chans {
+    let mut done = false
+    while !done {
+      if host_runtime::cancelled(cancel) {
+        for k in keys { self.prune_cancelled_key(k) }
+        return Err("read cancelled")
+      }
+      if deadline_ms > 0L && clock_monotonic_us() / 1000L >= deadline_ms {
+        // Promote timed-out keys to background drain before pruning this waiter so large-history
+        // scans preserve progress across 4s WaitPool retries instead of resetting to zero.
+        self.enqueue_keys(keys)
+        host_runtime::cancel(cancel)
+        for k in keys { self.prune_cancelled_key(k) }
+        return Err(readops_core::SAID_PENDING + "timed out")
+      }
+      // timer: short poll slice to observe caller cancellation and bounded deadline while awaiting said builder channel
+      match ch.recv_timeout(10L) {
+        Ok(Some(Ok(_))) => done = true
+        Ok(Some(Err(e))) => {
+          for k in keys { self.prune_cancelled_key(k) }
+          return Err(e)
+        }
+        Ok(None) => {
+          for k in keys { self.prune_cancelled_key(k) }
+          if host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop) {
+            return Err("station stopping")
+          }
+          return Err("read cancelled")
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  Ok(())
+}
+
+// Off-actor WaitPool job for read-only member reads that hit `SAID_PENDING`: waits boundedly on
+// `ReadIndexBuilder::prepare_said` with a per-request CancelToken and re-reads once on its own
+// SQLite connection to return HTTP 200 without blocking the sessions actor or starving WaitPool.
+struct MemberSaidReadJob {
+  data : String
+  names : Array[(String, String)]
+  ask : host_mesh::MemberAsk
+  path : String
+  query : String
+  threads : Array[Int64]
+  stop : host_runtime::CancelToken
+  cancel : host_runtime::CancelToken
+}
+
+fn MemberSaidReadJob::execute(
+  self : MemberSaidReadJob,
+  now_ms : Int64,
+  max_wait_ms : Int64 = MEMBER_SAID_WAIT_BUDGET_MS,
+) -> host_http::Reply {
+  if host_runtime::cancelled(self.stop) {
+    return said(503, "station stopping")
+  }
+  if host_runtime::cancelled(self.cancel) {
+    return generic(503, "read cancelled")
+  }
+  let db_path = self.data + "/stillfail.db"
+  match active_read_index_builder_for(db_path) {
+    Some(b) => match b.prepare_said(self.threads, self.cancel, max_wait_ms=max_wait_ms) {
+      Ok(_) => ()
+      Err(e) => return said(503, e)
+    }
+    None => ()
+  }
+  if host_runtime::cancelled(self.stop) {
+    return said(503, "station stopping")
+  }
+  if host_runtime::cancelled(self.cancel) {
+    return generic(503, "read cancelled")
+  }
+  let db = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return said(503, e.message)
+  }
+  let names_map : Map[String, String] = Map::new()
+  for pair in self.names { names_map.set(pair.0, pair.1) }
+  let changed = self.ask.method == "POST" && self.path.starts_with("/changed/")
+  // Pass `cancel=None` so the post-prepare read never re-enters `prepare_said` a second time.
+  let rep = match member_read_view_at(
+    db,
+    self.data,
+    names_map,
+    self.ask.viewer,
+    self.ask.headers,
+    self.path,
+    self.query,
+    now_ms,
+    changed=if changed { Some(self.ask.body) } else { None },
+    cancel=None,
+  ) {
+    Some(r) => r
+    None => no_route(self.ask.method, self.path, "this station does not serve " + self.ask.method + " /admin/api" + self.path + " yet")
+  }
+  db.close()
+  rep
+}
+
+fn MemberSaidReadJob::run(self : MemberSaidReadJob, w : World) -> Unit {
+  let rep = self.execute(clock_now_ms(w))
+  self.ask.answer(rep.status, "application/json", rep.body)
+}
+
+fn is_deferrable_said_read(method : String, path : String) -> Bool {
+  method == "GET" || (method == "POST" && path.starts_with("/changed/"))
+}
+
+fn defer_said_pending_reply(
+  data : String,
+  names : Map[String, String],
+  stop : host_runtime::CancelToken,
+  pool : WaitPool,
+  ask : host_mesh::MemberAsk,
+  path : String,
+  query : String,
+  rep : host_http::Reply,
+) -> Option[host_http::Reply] {
+  if rep.status == 503 && is_deferrable_said_read(ask.method, path) {
+    match parse_said_pending_from_reply_body(rep.body) {
+      Some(threads) => {
+        let names_copy : Array[(String, String)] = []
+        for k in names.keys() {
+          match names.get(k) {
+            Some(v) => names_copy.push((k, v))
+            None => ()
+          }
+        }
+        let job = Job::MemberSaidRead(MemberSaidReadJob::{
+          data: data,
+          names: names_copy,
+          ask: ask,
+          path: path,
+          query: query,
+          threads: threads,
+          stop: stop,
+          cancel: host_runtime::CancelToken::new(),
+        })
+        if pool.submit(job) {
+          return None
+        }
+      }
+      None => ()
+    }
+  }
+  Some(rep)
+}

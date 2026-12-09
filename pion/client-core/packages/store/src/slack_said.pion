@@ -11,7 +11,15 @@ import "sql"
 pub let SLACK_HEARD : String = "out = 0 AND user IS NOT NULL AND who IS NOT NULL AND who != ''"
 
 /// `ensureSlackSaid`'s table, as written.
-pub let SLACK_SAID_DDL : String = "CREATE TABLE IF NOT EXISTS slack_said (\n    station TEXT NOT NULL, session TEXT NOT NULL, i INTEGER NOT NULL, k INTEGER NOT NULL, out INTEGER NOT NULL, call TEXT,\n    user TEXT, who TEXT, at INTEGER NOT NULL, dest TEXT NOT NULL, text TEXT NOT NULL, failed INTEGER NOT NULL DEFAULT 0,\n    refused INTEGER NOT NULL DEFAULT 0, agent_identity TEXT, PRIMARY KEY (station, session, i, k)\n  )"
+pub let SLACK_SAID_DDL : String = "CREATE TABLE IF NOT EXISTS slack_said (\n    station TEXT NOT NULL, session TEXT NOT NULL, i INTEGER NOT NULL, k INTEGER NOT NULL, out INTEGER NOT NULL, call TEXT,\n    user TEXT, who TEXT, at INTEGER NOT NULL, dest TEXT NOT NULL, text TEXT NOT NULL, failed INTEGER NOT NULL DEFAULT 0,\n    refused INTEGER NOT NULL DEFAULT 0, agent_identity TEXT, bot INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (station, session, i, k)\n  )"
+
+/// Index for window- and thread-filtered `slack_said` reads (`slack_said_range`), identical to TS `schema.ts`.
+pub let SLACK_SAID_AT_DDL : String = "CREATE INDEX IF NOT EXISTS slack_said_at ON slack_said (station, session, at, dest)"
+
+/// Durable resumable state in `meta` for background `slack_said` `bot`/`group`/`comma` backfill (`schema.ts`):
+/// missing or `""` starts from the first `(station, session)`, JSON `[station, session]` resumes, `"done"` finishes.
+pub let SLACK_SAID_BOT_BACKFILL_KEY : String = "slack_said_bot_backfill"
+pub let SLACK_SAID_BOT_BACKFILL_DONE : String = "done"
 
 /// `ensureSlackWho`'s table and the index finding a person's rows in `slack_said`, as written.
 pub let SLACK_WHO_DDL : String = "CREATE TABLE IF NOT EXISTS slack_who (\n    station TEXT NOT NULL, user TEXT NOT NULL, first INTEGER NOT NULL, who TEXT NOT NULL, at INTEGER NOT NULL,\n    PRIMARY KEY (station, user)\n  ) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS slack_said_user ON slack_said (station, user)"
@@ -30,6 +38,7 @@ pub struct SlackSaid {
   pub failed : Bool
   pub refused : Bool
   pub agent_identity : Option[base_codec::Json]
+  pub bot : Bool
 }
 
 /// What a transcript item says of Slack (`readItem`): nothing, what was said, or a call's result (its call's id, failed,
@@ -108,28 +117,31 @@ fn ss_has_index(db : sql::Sql, name : String) -> Bool {
   }
 }
 
-fn ss_slack_said_cols(db : sql::Sql) -> (Bool, Bool) {
+fn ss_slack_said_cols(db : sql::Sql) -> (Bool, Bool, Bool) {
   match db.all("PRAGMA table_info(slack_said)") {
     sql::SqlResult::Ok(rows) => {
       let mut has_refused = false
       let mut has_identity = false
+      let mut has_bot = false
       for r in rows {
         let name = sql::col_text(r, 1)
         if name == "refused" {
           has_refused = true
         } else if name == "agent_identity" {
           has_identity = true
+        } else if name == "bot" {
+          has_bot = true
         }
       }
-      (has_refused, has_identity)
+      (has_refused, has_identity, has_bot)
     }
-    sql::SqlResult::Err(_) => (false, false)
+    sql::SqlResult::Err(_) => (false, false, false)
   }
 }
 
 fn ss_slack_said_current(db : sql::Sql) -> Bool {
-  let (has_refused, has_identity) = ss_slack_said_cols(db)
-  has_refused && has_identity
+  let (has_refused, has_identity, has_bot) = ss_slack_said_cols(db)
+  has_refused && has_identity && has_bot
 }
 
 /// `hasSlackSaid`: whether `slack_said` is there.
@@ -142,29 +154,100 @@ pub fn has_slack_who(db : sql::Sql) -> Bool {
   ss_has_table(db, "slack_who")
 }
 
-/// `ensureSlackSaid`: made where missing, its `refused` and `agent_identity` added where lacking; whether it was made
-/// (or pre-`refused` upgraded) now, to be filled from the transcripts held. Upgrading a table that only lacks
-/// `agent_identity` backfills existing outgoing rows in one atomic SQL statement by primary-key lookup on `transcript`
-/// and returns `false` so cold open never scans the whole `transcript` table or rebuilds `slack_who`.
+fn ss_ensure_at_index(db : sql::Sql) -> Unit {
+  if !ss_has_index(db, "slack_said_at") {
+    let empty = match db.all("SELECT 1 FROM slack_said WHERE station >= '' LIMIT 1") {
+      sql::SqlResult::Ok(rows) => rows.length() == 0
+      sql::SqlResult::Err(_) => false
+    }
+    if empty {
+      let _ = db.exec(SLACK_SAID_AT_DDL)
+    }
+  }
+}
+
+fn ss_has_meta(db : sql::Sql) -> Bool {
+  match db.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'") {
+    sql::SqlResult::Ok(rows) => rows.length() > 0
+    sql::SqlResult::Err(_) => false
+  }
+}
+
+fn ss_clear_bot_backfill_done(b : sql::Burst, has_meta : Bool) -> sql::SqlResult[Unit] {
+  if !has_meta {
+    return sql::SqlResult::Ok(())
+  }
+  match b.run("DELETE FROM meta WHERE key = ?", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY)]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+  }
+}
+
+fn ss_mark_bot_backfill_done(b : sql::Burst, has_meta : Bool) -> sql::SqlResult[Unit] {
+  if !has_meta {
+    return sql::SqlResult::Ok(())
+  }
+  match b.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY), ss_str(SLACK_SAID_BOT_BACKFILL_DONE)]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+  }
+}
+
+/// `ensureSlackSaid`: made where missing, its `refused`, `agent_identity`, and `bot` added where lacking; whether it was
+/// made (or pre-`refused` upgraded) now, to be filled from the transcripts held. Upgrading a table that lacks `bot`
+/// atomically adds `bot` and records a resumable background backfill cursor in `meta` (returning `false`), so cold open
+/// never scans or parses the full `transcript` table.
 pub fn ensure_slack_said(db : sql::Sql) -> sql::SqlResult[Bool] {
   let had = has_slack_said(db)
-  let (has_refused, has_identity) = if had { ss_slack_said_cols(db) } else { (false, false) }
-  if had && has_refused && has_identity {
+  let (has_refused, has_identity, has_bot) = if had { ss_slack_said_cols(db) } else { (false, false, false) }
+  if had && has_refused && has_identity && has_bot {
+    ss_ensure_at_index(db)
     return sql::SqlResult::Ok(false)
   }
+  if had && has_refused && has_identity && !has_bot {
+    let has_meta = ss_has_meta(db)
+    let b = sql::Burst::new(db)
+    return match b.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+      match b.exec("ALTER TABLE slack_said ADD COLUMN bot INTEGER NOT NULL DEFAULT 0") {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+      ss_clear_bot_backfill_done(b, has_meta)
+    }) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => {
+        ss_ensure_at_index(db)
+        sql::SqlResult::Ok(false)
+      }
+    }
+  }
   if had && has_refused && !has_identity {
+    let has_meta = ss_has_meta(db)
     let b = sql::Burst::new(db)
     return match b.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
       match b.exec("ALTER TABLE slack_said ADD COLUMN agent_identity TEXT") {
         sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
         sql::SqlResult::Ok(_) => ()
       }
+      if !has_bot {
+        match b.exec("ALTER TABLE slack_said ADD COLUMN bot INTEGER NOT NULL DEFAULT 0") {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+        match ss_clear_bot_backfill_done(b, has_meta) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+      }
       b.exec(
         "UPDATE slack_said SET agent_identity = (SELECT CASE WHEN json_valid(t.json) THEN CASE WHEN json_type(t.json, '$.agentIdentity') = 'object' THEN json_extract(t.json, '$.agentIdentity') END END FROM transcript AS t WHERE t.station = slack_said.station AND t.session = slack_said.session AND t.i = slack_said.i) WHERE rowid > 0 AND out = 1 AND agent_identity IS NULL"
       )
     }) {
       sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(false)
+      sql::SqlResult::Ok(_) => {
+        ss_ensure_at_index(db)
+        sql::SqlResult::Ok(false)
+      }
     }
   }
   match db.exec(SLACK_SAID_DDL) {
@@ -185,6 +268,14 @@ pub fn ensure_slack_said(db : sql::Sql) -> sql::SqlResult[Bool] {
       sql::SqlResult::Ok(_) => ()
     }
   }
+  let added_bot = had && !has_bot
+  if added_bot {
+    match db.exec("ALTER TABLE slack_said ADD COLUMN bot INTEGER NOT NULL DEFAULT 0") {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  ss_ensure_at_index(db)
   sql::SqlResult::Ok(!had || added_refused)
 }
 
@@ -225,13 +316,111 @@ pub fn open_slack(db : sql::Sql, read : Option[(Int, base_codec::Json) -> SlackR
   SlackTables::{ said: true, who: who_made }
 }
 
+/// Processes one `(station, session)` of the resumable background `slack_said` `bot`/`group`/`comma` backfill
+/// tracked by `meta['slack_said_bot_backfill']`. Returns `Some((station, session, changed))` while more sessions may
+/// remain, or `None` once finished (deleting the marker) or when no backfill is pending.
+pub fn slack_said_backfill_step(db : sql::Sql, read : (Int, base_codec::Json) -> SlackRead) -> Option[(String, String, Bool)] {
+  if !has_slack_said(db) || !ss_has_meta(db) {
+    return None
+  }
+  let raw_cursor = match db.all("SELECT value FROM meta WHERE key = ? LIMIT 1", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY)]) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => sql::col_text(rows[0], 0)
+    sql::SqlResult::Ok(_) => ""
+    sql::SqlResult::Err(_) => return None
+  }
+  if raw_cursor == SLACK_SAID_BOT_BACKFILL_DONE {
+    return None
+  }
+  let next_row : Option[Array[base_codec::Json]] = if raw_cursor == "" {
+    match db.all("SELECT station, session FROM transcript WHERE station >= '' ORDER BY station, session LIMIT 1") {
+      sql::SqlResult::Ok(rows) if rows.length() > 0 => Some(rows[0])
+      _ => None
+    }
+  } else {
+    let parsed : Option[(String, String)] = match base_codec::json_parse(raw_cursor) {
+      base_codec::JsonParseResult::Ok(base_codec::Json::Arr(items)) if items.length() >= 2 =>
+      match (items[0], items[1]) {
+        (base_codec::Json::Str(s0), base_codec::Json::Str(s1)) => Some((s0, s1))
+        _ => None
+      }
+      _ => None
+    }
+    match parsed {
+      Some((prev_st, prev_sess)) =>
+      match db.all("SELECT station, session FROM transcript WHERE station = ? AND session > ? ORDER BY station, session LIMIT 1", params=[ss_str(prev_st), ss_str(prev_sess)]) {
+        sql::SqlResult::Ok(rows) if rows.length() > 0 => Some(rows[0])
+        _ =>
+        match db.all("SELECT station, session FROM transcript WHERE station > ? ORDER BY station, session LIMIT 1", params=[ss_str(prev_st)]) {
+          sql::SqlResult::Ok(rows) if rows.length() > 0 => Some(rows[0])
+          _ => None
+        }
+      }
+      None =>
+      match db.all("SELECT station, session FROM transcript WHERE station >= '' ORDER BY station, session LIMIT 1") {
+        sql::SqlResult::Ok(rows) if rows.length() > 0 => Some(rows[0])
+        _ => None
+      }
+    }
+  }
+  match next_row {
+    None => {
+      let b = sql::Burst::new(db)
+      let _ = b.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+        ss_mark_bot_backfill_done(b, true)
+      })
+      None
+    }
+    Some(r) => {
+      let st = sql::col_text(r, 0)
+      let key = sql::col_text(r, 1)
+      let keep_who = has_slack_who(db)
+      let b = sql::Burst::new(db)
+      let cursor_json = base_codec::json_stringify(base_codec::json_arr([ss_str(st), ss_str(key)]))
+      match b.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Bool] {
+        let rows = match b.all("SELECT i, json FROM transcript WHERE station = ? AND session = ? AND instr(json, '<message ') > 0 AND json_valid(json) AND json_extract(json, '$.kind') = 'user' ORDER BY i", params=[ss_str(st), ss_str(key)]) {
+          sql::SqlResult::Ok(rows) => rows
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        }
+        let changed = if rows.length() > 0 {
+          let items : Array[(Int, SlackRead)] = []
+          for row in rows {
+            let v = match base_codec::json_parse(sql::col_text(row, 1)) {
+              base_codec::JsonParseResult::Ok(j) => j
+              base_codec::JsonParseResult::Err(_) => base_codec::Json::Null
+            }
+            let n = sql::col_int(row, 0)
+            items.push((n, read(n, v)))
+          }
+          match read_slack_said(b, st, key, items, keep_who) {
+            sql::SqlResult::Ok(c) => c
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          }
+        } else {
+          false
+        }
+        match b.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY), ss_str(cursor_json)]) {
+          sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => sql::SqlResult::Ok(changed)
+        }
+      }) {
+        sql::SqlResult::Ok(changed) => Some((st, key, changed))
+        sql::SqlResult::Err(_) => None
+      }
+    }
+  }
+}
+
 /// `#fillSlackSaid`: `slack_said` made now, filled from the transcripts held, in one transaction.
 pub fn fill_slack_said(db : sql::Sql, read : (Int, base_codec::Json) -> SlackRead) -> sql::SqlResult[Unit] {
   let sessions = match db.all("SELECT DISTINCT station, session FROM transcript") {
     sql::SqlResult::Ok(rows) => rows
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
   }
+  let has_meta = ss_has_meta(db)
   if sessions.length() == 0 {
+    if has_meta {
+      let _ = db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY), ss_str(SLACK_SAID_BOT_BACKFILL_DONE)])
+    }
     return sql::SqlResult::Ok(())
   }
   let b = sql::Burst::new(db)
@@ -262,7 +451,7 @@ pub fn fill_slack_said(db : sql::Sql, read : (Int, base_codec::Json) -> SlackRea
         sql::SqlResult::Ok(_) => ()
       }
     }
-    sql::SqlResult::Ok(())
+    ss_mark_bot_backfill_done(b, has_meta)
   })
 }
 
@@ -314,7 +503,7 @@ pub fn read_slack_said(b : sql::Burst, st : String, session : String, items : Ar
             Some(v) => ss_str(base_codec::json_stringify(v))
             None => base_codec::Json::Null
           }
-          match b.run("INSERT OR REPLACE INTO slack_said (station, session, i, k, out, call, user, who, at, dest, text, failed, agent_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)", params=[
+          match b.run("INSERT OR REPLACE INTO slack_said (station, session, i, k, out, call, user, who, at, dest, text, failed, agent_identity, bot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)", params=[
             ss_str(st),
             ss_str(session),
             base_codec::json_int(n),
@@ -327,6 +516,7 @@ pub fn read_slack_said(b : sql::Burst, st : String, session : String, items : Ar
             ss_str(s.to),
             ss_str(s.text),
             ident_col,
+            ss_bool(s.bot),
           ]) {
             sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
             sql::SqlResult::Ok(_) => ()
@@ -352,7 +542,7 @@ pub fn read_slack_said(b : sql::Burst, st : String, session : String, items : Ar
           Some(c) => ("call = ?", ss_str(c))
           None => ("i = ?", base_codec::json_int(n - 1))
         }
-        let rows = match b.all("SELECT i, dest, failed, refused FROM slack_said WHERE station = ? AND session = ? AND out = 1 AND " + where_, params=[ss_str(st), ss_str(session), p]) {
+        let rows = match b.all("SELECT i, dest, failed, refused FROM slack_said WHERE station = ? AND session = ? AND out = 1 AND " + where_ + " ORDER BY i, k", params=[ss_str(st), ss_str(session), p]) {
           sql::SqlResult::Ok(rows) => rows
           sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
         }
@@ -588,12 +778,59 @@ pub fn fill_slack_who(db : sql::Sql) -> sql::SqlResult[Unit] {
   })
 }
 
-/// `slackSaid`: what a session said in Slack and heard from it, in the order of its transcript.
-pub fn slack_said_of(db : sql::Sql, st : String, session : String) -> Array[SlackSaid] {
+/// `slackSaidRange`: what a session said in Slack and heard from it within an optional `(own, min_at, max_at)` filter,
+/// in transcript `(i, k)` order. Uses `slack_said_at (station, session, at, dest)` so older history and `dest = own`
+/// rows never touch table pages, and sorts matching rows in memory to avoid SQLite `USE TEMP B-TREE FOR ORDER BY`.
+pub fn slack_said_range(
+  db : sql::Sql,
+  st : String,
+  session : String,
+  own : Option[String],
+  min_at : Option[Double],
+  max_at : Option[Double],
+) -> sql::SqlResult[Array[SlackSaid]] {
   let out : Array[SlackSaid] = []
-  let rows = match db.all("SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity FROM slack_said WHERE station = ? AND session = ? ORDER BY i, k", params=[ss_str(st), ss_str(session)]) {
-    sql::SqlResult::Ok(rows) => rows
-    sql::SqlResult::Err(_) => return out
+  let mut suffix = " FROM slack_said WHERE station = ? AND session = ?"
+  let params : Array[base_codec::Json] = [ss_str(st), ss_str(session)]
+  let mut filtered = false
+  match min_at {
+    Some(lo) => {
+      suffix = suffix + " AND at >= ?"
+      params.push(ss_at(lo))
+      filtered = true
+    }
+    None => ()
+  }
+  match max_at {
+    Some(hi) => {
+      suffix = suffix + " AND at < ?"
+      params.push(ss_at(hi))
+      filtered = true
+    }
+    None => ()
+  }
+  match own {
+    Some(o) => {
+      suffix = suffix + " AND dest != ?"
+      params.push(ss_str(o))
+      filtered = true
+    }
+    None => ()
+  }
+  if !filtered {
+    suffix = suffix + " ORDER BY i, k"
+  }
+  let (rows, has_bot) = match db.all("SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity, bot" + suffix, params=params) {
+    sql::SqlResult::Ok(rows) => (rows, true)
+    sql::SqlResult::Err(e) =>
+    if e.message.contains("no such column") {
+      match db.all("SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity" + suffix, params=params) {
+        sql::SqlResult::Ok(rows) => (rows, false)
+        sql::SqlResult::Err(e2) => return sql::SqlResult::Err(e2)
+      }
+    } else {
+      return sql::SqlResult::Err(e)
+    }
   }
   for r in rows {
     let agent_identity = match sql::col_opt_text(r, 11) {
@@ -617,9 +854,78 @@ pub fn slack_said_of(db : sql::Sql, st : String, session : String) -> Array[Slac
       failed: ss_is_one(r, 9),
       refused: ss_is_one(r, 10),
       agent_identity,
+      bot: if has_bot { ss_is_one(r, 12) } else { false },
     })
   }
-  out
+  if filtered && out.length() > 1 {
+    ss_sort_by_ik(out)
+  }
+  sql::SqlResult::Ok(out)
+}
+
+fn ss_less_ik(a : SlackSaid, b : SlackSaid) -> Bool {
+  a.i < b.i || (a.i == b.i && a.k < b.k)
+}
+
+fn ss_sort_by_ik(arr : Array[SlackSaid]) -> Unit {
+  let n = arr.length()
+  if n <= 16 {
+    for x in 1..<n {
+      let it = arr[x]
+      let mut j = x
+      while j > 0 && ss_less_ik(it, arr[j - 1]) {
+        arr[j] = arr[j - 1]
+        j -= 1
+      }
+      arr[j] = it
+    }
+    return
+  }
+  let buf = arr.copy()
+  let mut width = 1
+  while width < n {
+    let mut left = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + width * 2 < n { left + width * 2 } else { n }
+      let mut i = left
+      let mut j = mid
+      let mut dst = left
+      while i < mid && j < right {
+        if ss_less_ik(arr[j], arr[i]) {
+          buf[dst] = arr[j]
+          j += 1
+        } else {
+          buf[dst] = arr[i]
+          i += 1
+        }
+        dst += 1
+      }
+      while i < mid {
+        buf[dst] = arr[i]
+        i += 1
+        dst += 1
+      }
+      while j < right {
+        buf[dst] = arr[j]
+        j += 1
+        dst += 1
+      }
+      for k in left..<right {
+        arr[k] = buf[k]
+      }
+      left += width * 2
+    }
+    width *= 2
+  }
+}
+
+/// `slackSaid`: what a session said in Slack and heard from it, in the order of its transcript.
+pub fn slack_said_of(db : sql::Sql, st : String, session : String) -> Array[SlackSaid] {
+  match slack_said_range(db, st, session, None, None, None) {
+    sql::SqlResult::Ok(rows) => rows
+    sql::SqlResult::Err(_) => []
+  }
 }
 
 /// `slackNames`: the Slack people a station's agents were given messages from, by Slack id, their names as last heard,

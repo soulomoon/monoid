@@ -164,6 +164,16 @@ test("workspace vault discovery exposes minimal metadata only, blocks pre-existi
     const probeCarol = await r.call("PUT", "/vault/vaults", "carol", r.unjoinedAdmin.deviceId, carolSelfInsert);
     assert.equal(probeCarol.status, 404);
     assert.deepEqual(r.vaults.vault(r.ws, r.wsVaultId)!.members, ["alice"]);
+    // A member who sees the workspace vault, brought an update signed by one who is not its managing admin: refused with its code.
+    const notAdminUpdate = r.bob.doSign(
+      { v: 1 as const, ws: r.ws, id: r.wsVaultId, seq: 1, owner: "alice", name: "Team Vault", scope: "workspace" as const, members: ["alice"], epoch: 0, keys: [], at: 110 },
+      TAG.vault,
+    );
+    const probeNotAdmin = await r.call("PUT", "/vault/vaults", "alice", r.admin.deviceId, notAdminUpdate);
+    assert.equal(probeNotAdmin.status, 403);
+    assert.equal(probeNotAdmin.body.code, "vault_not_admin");
+    assert.deepEqual(probeNotAdmin.body.errorCode, { key: "station.refused.vault.notAdmin" });
+    assert.deepEqual(Object.keys(probeNotAdmin.body), ["error", "errorCode", "code"]);
     const carolForgedLatest = r.unjoinedAdmin.doSign(
       { v: 1 as const, ws: r.ws, id: r.wsVaultId, seq: 0, owner: "carol", name: "Fake", scope: "workspace" as const, members: ["carol"], epoch: 0, keys: [], at: 100 },
       TAG.vault,
@@ -243,6 +253,8 @@ test("workspace vault discovery exposes minimal metadata only, blocks pre-existi
     const noBox = await r.call("PUT", "/vault/joins", "bob", r.bob.deviceId, bobJoin1);
     assert.equal(noBox.status, 409);
     assert.equal(noBox.body.code, "vault_box_missing");
+    assert.deepEqual(noBox.body.errorCode, { key: "station.refused.vault.boxMissing" });
+    assert.deepEqual(Object.keys(noBox.body), ["error", "errorCode", "code"]);
 
     const bobCert: BoxCert = r.bob.doSign({ v: 1 as const, ws: r.ws, device: r.bob.deviceId, box: r.bob.box.pub, at: 199 }, TAG.box);
     r.vaults.putBox(bobCert);
@@ -287,6 +299,7 @@ test("workspace vault discovery exposes minimal metadata only, blocks pre-existi
     ]);
     assert.equal(staleApprove.status, 409);
     assert.equal(staleApprove.body.code, "join_cancelled");
+    assert.deepEqual(staleApprove.body.errorCode, { key: "station.refused.vault.joinCancelled" });
 
     // 6. Bob re-applies with a faster client clock (at=999999 > vault.at=150); explicit approval must reject missing
     //    keys (400), reject mismatched sig (409 join_cancelled), and succeed with exact 5-param binding + wrapped key!

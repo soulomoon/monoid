@@ -104,11 +104,17 @@ def resolve_path(c: Cons) -> str | None:
     literal; None while any part is unknown."""
     if c.path is not None:
         return c.path
-    if c.length is None:
-        return None
     m = c.seg_map()
+    n = c.length
+    if n is None:
+        # Trailing-slash-tolerant dispatch (`parts.length() >= 4 && parts[3] == "code"`): when the tail segment at
+        # `min_length - 1` is pinned to a literal, the route unambiguously matches that `min_length`-segment path.
+        if c.min_length >= 2 and (c.min_length - 1) in m:
+            n = c.min_length
+        else:
+            return None
     segs: list[str] = []
-    for i in range(c.length):
+    for i in range(n):
         if i < len(c.prefix):
             segs.append(c.prefix[i])
         elif i in m and len(m[i]) == 1:
@@ -225,6 +231,7 @@ class Scope:
     aliases: dict[str, tuple[str, int]] = field(default_factory=dict)
     lengths: dict[str, str] = field(default_factory=dict)
     cond_vars: dict[str, str] = field(default_factory=dict)
+    bool_vars: dict[str, str] = field(default_factory=dict)
     predicates: dict[str, tuple[list[str], str]] = field(default_factory=dict)
     path_prefix: str = ""
 
@@ -237,7 +244,7 @@ _ATOM_PATH = re.compile(r"^" + _PATH_V + r"\s*(==|!=)\s*" + _STR + r"$")
 _ATOM_PREFIX = re.compile(r"^" + _PATH_V + r"\.starts_with\(\s*" + _STR + r"\s*\)$")
 _ATOM_SEG = re.compile(r"^(\w+)\[(\d+)\]\s*(==|!=)\s*" + _STR + r"$")
 _ATOM_LEN = re.compile(r"^(\w+)(\.length\(\))?\s*(==|!=|>=|>|<=|<)\s*(\d+)$")
-_ATOM_CONTAINS = re.compile(r"^\[([^\]]*)\]\.contains\(\s*(\w+)\[(\d+)\]\s*\)$")
+_ATOM_CONTAINS = re.compile(r"^\[([^\]]*)\]\.contains\(\s*(\w+)(?:\[(\d+)\])?\s*\)$")
 _ATOM_ALIAS = re.compile(r"^(\w+)\s*(==|!=)\s*" + _STR + r"$")
 _ATOM_NONEMPTY = re.compile(r'^(\w+)\s*!=\s*""$')
 _ATOM_CALL = re.compile(r"^(\w+)\(([^()]*)\)$")
@@ -264,8 +271,11 @@ def atom_cons(atom: str, neg: bool, scope: Scope, depth: int = 0) -> list[Cons] 
         return [Cons(not_paths=frozenset({_path_cons(scope, m.group(2)).path or ""}))]
     m = _ATOM_PREFIX.match(a)
     if m:
-        if neg or "?" in m.group(1):
+        if neg:
             return [Cons()]
+        if "?" in m.group(1):
+            base = m.group(1).split("?", 1)[0]
+            return [_path_cons(scope, base)] if base.startswith("/") else [Cons()]
         segs = tuple(s for s in (scope.path_prefix + m.group(1)).split("/") if s)
         return [Cons(prefix=segs, min_length=len(segs))]
     m = _ATOM_SEG.match(a)
@@ -282,8 +292,15 @@ def atom_cons(atom: str, neg: bool, scope: Scope, depth: int = 0) -> list[Cons] 
             return [Cons(min_length=idx + 1)]
         return [Cons()]
     m = _ATOM_CONTAINS.match(a)
-    if m and m.group(2) in scope.parts and not neg:
-        idx = int(m.group(3)) - scope.parts[m.group(2)]
+    if m and not neg:
+        arr, raw_idx = m.group(2), m.group(3)
+        if raw_idx is None:
+            arr, raw_idx = scope.aliases.get(arr, ("", -1))
+        if arr not in scope.parts:
+            return [Cons()]
+        idx = int(raw_idx) - scope.parts[arr]
+        if idx < 0:
+            return [Cons()]
         vals = frozenset(re.findall(_STR, m.group(1)))
         return [Cons(segs=((idx, vals),), min_length=idx + 1)] if vals else [Cons()]
     m = _ATOM_LEN.match(a)
@@ -308,6 +325,8 @@ def atom_cons(atom: str, neg: bool, scope: Scope, depth: int = 0) -> list[Cons] 
     m = _ATOM_NONEMPTY.match(a)
     if m and m.group(1) in scope.cond_vars and not neg and depth < 3:
         return cons_of(scope.cond_vars[m.group(1)], scope, depth=depth + 1)
+    if re.fullmatch(r"\w+", a) and a in scope.bool_vars and depth < 4:
+        return cons_of(scope.bool_vars[a], scope, neg=neg, depth=depth + 1)
     m = _ATOM_CALL.match(a)
     if m and m.group(1) in scope.predicates and depth < 3:
         params, body = scope.predicates[m.group(1)]
@@ -320,6 +339,27 @@ def atom_cons(atom: str, neg: bool, scope: Scope, depth: int = 0) -> list[Cons] 
     return [Cons()]
 
 
+_TOP = Cons()
+
+
+def _simplify(xs: list[Cons], absorb: bool = False) -> list[Cons]:
+    """Deduplicate a disjunction before bounding by `MAX_BRANCHES`. When `absorb=True` (negating an early return),
+    an unconstrained branch (`_TOP`) absorbs narrower constraints (`A || True == True`). Always keep unconstrained-method
+    branches first so early-return chains never truncate surviving methods."""
+    if not xs:
+        return []
+    out: list[Cons] = []
+    seen: set[Cons] = set()
+    for c in xs:
+        if absorb and c == _TOP:
+            return [_TOP]
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    out.sort(key=lambda c: (c.methods is not None, len(c.not_paths)))
+    return out[:MAX_BRANCHES]
+
+
 def cons_of(expr: str, scope: Scope, neg: bool = False, depth: int = 0) -> list[Cons]:
     """The disjunction of constraints `expr` (or its negation) puts."""
     out: list[Cons] = []
@@ -329,12 +369,12 @@ def cons_of(expr: str, scope: Scope, neg: bool = False, depth: int = 0) -> list[
             got = atom_cons(atom, n, scope, depth)
             if got is None:
                 continue
-            acc = [y for x in acc for g in got for y in [x.and_(g)] if y is not None]
+            acc = _simplify([y for x in acc for g in got for y in [x.and_(g)] if y is not None])
             if not acc:
                 break
         out.extend(acc)
-    return out[:MAX_BRANCHES]
+    return _simplify(out, absorb=neg)
 
 
 def and_all(ctx: list[Cons], more: list[Cons]) -> list[Cons]:
-    return [y for x in ctx for m in more for y in [x.and_(m)] if y is not None][:MAX_BRANCHES]
+    return _simplify([y for x in ctx for m in more for y in [x.and_(m)] if y is not None])

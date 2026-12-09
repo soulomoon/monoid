@@ -1,0 +1,371 @@
+// Parity tests for `station/test/replica-manifest.test.ts`:
+// - :1380 (dual-field transcriptManifest + inline transcriptFiles union & kept_drop cleanup)
+// - :1383,:1416 (gc_manifests 10-min grace surviving OS chmod(0o100) readdir EACCES & restart orphan grace)
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_native"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_sys"
+
+fn rmc_hex64(prefix : String, suffix : String) -> String {
+  let mut s = prefix
+  while s.length() + suffix.length() < 64 { s = s + "0" }
+  s + suffix
+}
+
+fn rmc_make_transcript_station(tag : String) -> (String, String, String, String) {
+  let (parent, data) = rw3_tmp(tag)
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let _ = rw3_insert_chat(db, data, "chat:m1", None, 2)
+  debug_assert(
+    db.run(
+      "UPDATE sessions SET runtime = 'codex', profile = 'cx', runtime_session_id = 'codex-rmc-001' WHERE key = 'chat:m1'",
+      [],
+    ).is_ok(),
+    "update session codex",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat:m1','codex-rmc-001','cx',1,'codex')",
+      [],
+    ).is_ok(),
+    "insert runtime_session",
+  )
+  let tr_dir = data + "/transcripts/codex/2026/11/25"
+  debug_assert(station_sys::mkdir_p(tr_dir), "mkdir transcripts")
+  let tr_path = tr_dir + "/rollout-2026-11-25-codex-rmc-001.jsonl"
+  let mut body = "{\"line\":1,\"pad\":\""
+  for _ in 0..<80 { body = body + "0123456789abcdef0123456789abcdef" }
+  body = body + "\"}\n"
+  debug_assert(station_sys::write_file_atomic(tr_path, body.to_bytes()), "write transcript")
+  db.close()
+  (parent, data, db_path, tr_path)
+}
+
+test "replica-manifest(:1383,:1416): gc_manifests preserves grace across OS readdir EACCES and grants 10-min orphan grace on restart" {
+  let (parent, data, db_path, tr_path) = rmc_make_transcript_station("rmc-gc-eio")
+  let shell_dir = data + "/shell"
+  debug_assert(station_sys::mkdir_p(shell_dir), "mkdir shell")
+  let _ = host_native::acquire_shell(shell_dir)
+  let replica = data + "/replica"
+  let manifests_dir = replica + "/manifests"
+  let mut now = 1700000000000.0
+  let exp1 = match builders_replica::Exporter::new(
+    builders_core::ShellClient::new(), "/", db_path, replica, data, RW3_ORIGIN,
+    fn() -> Double { now },
+    chunk_bytes=1024,
+    compact_heads=true,
+  ) { Ok(e) => e; Err(e) => panic("open exp1: " + e) }
+  let places = match js_json::parse("{\"home\":\"" + RW3_HOME + "\",\"workspaces\":[{\"workspace\":\"" + RW3_HOME + "\",\"name\":\"src\"}]}") { Ok(v) => v; Err(e) => panic(e) }
+  exp1.set_places(places)
+
+  let tr_told = match js_json::parse("{\"transcripts\":true}") { Ok(v) => v; Err(e) => panic(e) }
+  let p1 = match exp1.pass(tr_told) { Ok(v) => v; Err(e) => panic("p1: " + e) }
+  let h1 = match rw3_jget(rw3_jget(p1, "heads").unwrap_or(js_json::JValue::Null), RW3_HOME) { Some(h) => h; None => panic("h1") }
+  let old_root = rw3_jstr(h1, "transcriptManifest")
+  debug_assert(old_root.length() == 64, "old_root is 64-hex")
+  debug_assert(station_sys::read_file_strict(manifests_dir + "/" + old_root).is_ok(), "old_root exists on disk")
+
+  // Supersede old_root at now + 60s.
+  now = now + 60000.0
+  let mut body2 = "updated-"
+  for _ in 0..<80 { body2 = body2 + "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }
+  debug_assert(station_sys::write_file_atomic(tr_path, body2.to_bytes()), "update transcript")
+  let p2 = match exp1.pass(tr_told) { Ok(v) => v; Err(e) => panic("p2: " + e) }
+  let h2 = match rw3_jget(rw3_jget(p2, "heads").unwrap_or(js_json::JValue::Null), RW3_HOME) { Some(h) => h; None => panic("h2") }
+  let new_root = rw3_jstr(h2, "transcriptManifest")
+  debug_assert(new_root.length() == 64 && new_root != old_root, "new_root supersedes old_root")
+
+  // Halfway through 10-min grace (+5 min): chmod 0100 (x-only: files reachable, readdir EACCES) so
+  // production `Exporter::gc_manifests` -> `self.files.names(manifests_dir)` genuinely returns None!
+  now = now + 300000.0
+  debug_assert(station_sys::chmod(manifests_dir, 64), "chmod 0100 manifests_dir")
+  let _ = match exp1.pass(tr_told) { Ok(v) => v; Err(e) => { let _ = station_sys::chmod(manifests_dir, 448); panic("p3 with readdir EACCES: " + e) } }
+  debug_assert(station_sys::chmod(manifests_dir, 448), "restore chmod 700 manifests_dir")
+  debug_assert(station_sys::read_file_strict(manifests_dir + "/" + old_root).is_ok(), "old_root kept during readdir EACCES")
+
+  // Advance remaining 5 min (total 10 min since supersession):
+  // old_root MUST be GC'd right on schedule (proving superseded grace record survived readdir error!).
+  now = now + 300000.0
+  let _ = match exp1.pass(tr_told) { Ok(v) => v; Err(e) => panic("p4 after clear: " + e) }
+  debug_assert(station_sys::read_file_strict(manifests_dir + "/" + old_root).is_err(), "old_root GC'd at 10 min after EIO cleared")
+  debug_assert(station_sys::read_file_strict(manifests_dir + "/" + new_root).is_ok(), "live new_root preserved")
+  exp1.close()
+
+  // Restart with an orphan manifest file on disk: must get full 10-min grace from first sight!
+  let orphan = rmc_hex64("de", "a")
+  debug_assert(station_sys::write_file_atomic(manifests_dir + "/" + orphan, "{}".to_bytes()), "plant orphan")
+  let exp2 = match builders_replica::Exporter::new(
+    builders_core::ShellClient::new(), "/", db_path, replica, data, RW3_ORIGIN,
+    fn() -> Double { now },
+    chunk_bytes=1024,
+    compact_heads=true,
+  ) { Ok(e) => e; Err(e) => panic("open exp2: " + e) }
+  exp2.set_places(places)
+  let _ = match exp2.pass(tr_told) { Ok(v) => v; Err(e) => panic("exp2 p1: " + e) }
+  debug_assert(station_sys::read_file_strict(manifests_dir + "/" + orphan).is_ok(), "orphan kept on first pass after restart")
+  now = now + 540000.0 // +9 min
+  let _ = match exp2.pass(tr_told) { Ok(v) => v; Err(e) => panic("exp2 p2: " + e) }
+  debug_assert(station_sys::read_file_strict(manifests_dir + "/" + orphan).is_ok(), "orphan still kept at 9 min")
+  now = now + 60000.0 // +10 min
+  let _ = match exp2.pass(tr_told) { Ok(v) => v; Err(e) => panic("exp2 p3: " + e) }
+  debug_assert(station_sys::read_file_strict(manifests_dir + "/" + orphan).is_err(), "orphan GC'd after full 10-min grace")
+  exp2.close()
+
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "replica-manifest(:1380): dual-field manifest+inline union and kept_drop cleanup" {
+  let (parent, root) = rw3_tmp("rmc-dual-drop")
+  let ws = RW3_HOME
+  let origin = RW3_ORIGIN
+  let gen = "mx6n7cah-7d340bd2"
+  let batch = "0000000001-0000000001-aaaaaaaa.ndjson.zst"
+  let c_mine_bytes = "mine".to_bytes()
+  let c_inline_bytes = "inline".to_bytes()
+  let c_mine = crypto::sha256_hex(c_mine_bytes)
+  let c_inline = crypto::sha256_hex(c_inline_bytes)
+  let att_keep_bytes = "att-keep".to_bytes()
+  let att_old1_bytes = "att-old-1".to_bytes()
+  let att_old2_bytes = "att-old-2".to_bytes()
+  let att_keep = crypto::sha256_hex(att_keep_bytes)
+  let att_old1 = crypto::sha256_hex(att_old1_bytes)
+  let att_old2 = crypto::sha256_hex(att_old2_bytes)
+
+  let tf_manifest : Map[String, Int64] = Map::new()
+  tf_manifest.set(c_mine, 4L)
+  let enc = match station_replica::encode_transcript_manifest(tf_manifest) { Ok(e) => e; Err(e) => panic("encode: " + e) }
+
+  // Store batch, chunks, manifest root+leaves, and attachments in FolderPlace.
+  debug_assert(kept_put(root, ws, origin, gen, "batch", batch, "rows".to_bytes()).is_ok(), "put batch")
+  debug_assert(kept_put_file(root, ws, origin, c_mine, c_mine_bytes).is_ok(), "put c_mine")
+  debug_assert(kept_put_file(root, ws, origin, c_inline, c_inline_bytes).is_ok(), "put c_inline")
+  debug_assert(kept_put_file(root, ws, origin, att_keep, att_keep_bytes).is_ok(), "put att_keep")
+  debug_assert(kept_put_file(root, ws, origin, att_old1, att_old1_bytes).is_ok(), "put att_old1")
+  debug_assert(kept_put_file(root, ws, origin, att_old2, att_old2_bytes).is_ok(), "put att_old2")
+  debug_assert(kept_put_file(root, ws, origin, enc.root_hash, enc.root_bytes).is_ok(), "put root")
+  for lh in enc.leaves.keys() {
+    let leaf = enc.leaves[lh]
+    debug_assert(kept_put_file(root, ws, origin, lh, leaf.bytes).is_ok(), "put leaf")
+  }
+
+  // Dual-field head carrying BOTH transcriptManifest (c_mine) AND inline transcriptFiles (c_inline).
+  let tf_inline : Map[String, Int64] = Map::new()
+  tf_inline.set(c_inline, 6L)
+  let files_map : Map[String, Int64] = Map::new()
+  files_map.set(att_keep, 8L)
+  let dual_head = station_replica::Head::{
+    v: 1, origin: origin, workspace: ws, gen: gen, name: "n", data_dir: "/d", made: 2000L, to: 2L,
+    batches: [batch], files: files_map, transcript_files: Some(tf_inline), transcript_manifest: Some(enc.root_hash),
+    partial: false, chats: 1, messages: 2, bytes: 20L, runs: [],
+  }
+  debug_assert(kept_put(root, ws, origin, gen, "head", "head.json", station_replica::head_to_bytes(dual_head)).is_ok(), "put dual head")
+
+  // Verify manifest_of + file_map_union preserves the exact union { c_mine: 4, c_inline: 6 }.
+  let loaded = match manifest_of(root, ws + "/" + origin, dual_head) { Ok(m) => m; Err(e) => panic("manifest_of: " + e) }
+  let union = file_map_union(dual_head, chunks_of(loaded))
+  debug_assert(union.length() == 2 && union.get(c_mine) == Some(4L) && union.get(c_inline) == Some(6L), "dual-field union preserves both manifest and inline refs")
+
+  // Verify wire_head emits inline transcriptFiles and clears transcriptManifest.
+  let wired = wire_head(dual_head, Some(union), None)
+  debug_assert(wired.transcript_manifest.is_none(), "wire_head clears transcriptManifest")
+  match wired.transcript_files {
+    Some(tf) => debug_assert(tf.length() == 2 && tf.get(c_mine) == Some(4L) && tf.get(c_inline) == Some(6L), "wire_head carries dual-field union inline")
+    None => panic("expected inline transcript_files")
+  }
+
+  // Verify paginated drop + retry: dropping att_old1 succeeds while att_old2 stays until second page drops it,
+  // and live refs (att_keep, c_mine, c_inline) are never dropped.
+  debug_assert(kept_drop(root, ws, origin, gen, [], [att_old1]).is_ok(), "drop page 1")
+  let h_mid = kept_held(root, ws, origin)
+  debug_assert(!h_mid.files.contains(att_old1) && h_mid.files.contains(att_old2), "page 1 dropped att_old1, att_old2 pending")
+  debug_assert(kept_drop(root, ws, origin, gen, [], [att_old2, att_keep, c_mine, c_inline]).is_ok(), "drop page 2")
+  let h_end = kept_held(root, ws, origin)
+  debug_assert(!h_end.files.contains(att_old2), "page 2 dropped att_old2")
+  debug_assert(h_end.files.contains(att_keep) && h_end.files.contains(c_mine) && h_end.files.contains(c_inline), "live refs preserved across paginated drop")
+
+  let _ = remove_tree_under_root(parent, root)
+}
+
+test "replica-manifest(:677): Known manifest cache hit skips loadTranscriptFiles on unchanged manifest while dropping deleted attachment and pending drop page" {
+  let (parent, data) = rw3_tmp("rm-known-cache")
+  let ws = RW3_HOME
+  let origin = RW3_ORIGIN
+  let gen = "1-00000001"
+  let c1 = "1111111111111111111111111111111111111111111111111111111111111111"
+  let c2 = "2222222222222222222222222222222222222222222222222222222222222222"
+  let att1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+  let att2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+  let att_old1 = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc3"
+  let att_old2 = "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd4"
+  let batch1 = "0000000001-0000000001-aaaaaaaa.ndjson.zst"
+  let batch2 = "0000000002-0000000002-bbbbbbbb.ndjson.zst"
+
+  let tf_map : Map[String, Int64] = Map::new()
+  tf_map.set(c1, 10L)
+  tf_map.set(c2, 20L)
+  let enc = match station_replica::encode_transcript_manifest(tf_map) { Ok(e) => e; Err(e) => panic("encode: " + e) }
+
+  let log_dir = data + "/replica/own/" + ws + "/" + gen + "/log"
+  debug_assert(station_sys::mkdir_p(log_dir), "mkdir log")
+  debug_assert(station_sys::write_file_atomic(log_dir + "/" + batch1, "b1".to_bytes()), "write batch1")
+  debug_assert(station_sys::write_file_atomic(log_dir + "/" + batch2, "b2".to_bytes()), "write batch2")
+
+  let stored_files : Map[String, Bool] = Map::new()
+  for h in [att1, att2, att_old1, att_old2, c1, c2] { stored_files.set(h, true) }
+  let stored_batches : Map[String, Bool] = Map::new()
+  stored_batches.set(batch1, true)
+
+  let dropped_pages : Array[Array[String]] = []
+  let mut put_head_count = 0
+  let mut last_wire_head : Option[station_replica::Head] = None
+  let mut fail_second_drop_page = true
+
+  let fake_ask = fn(request : base_codec::Json, body : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+    let m = jstr(request, "method")
+    if m == "replica.held" {
+      let b_arr : Array[base_codec::Json] = []
+      for b in stored_batches.keys() { b_arr.push(base_codec::json_str(b)) }
+      let f_arr : Array[base_codec::Json] = []
+      for f in stored_files.keys() { f_arr.push(base_codec::json_str(f)) }
+      let held_json = base_codec::json_obj([
+        ("gens", base_codec::json_arr([
+          base_codec::json_obj([
+            ("gen", base_codec::json_str(gen)),
+            ("head", base_codec::json_null()),
+            ("batches", base_codec::json_arr(b_arr)),
+          ]),
+        ])),
+        ("files", base_codec::json_arr(f_arr)),
+      ])
+      return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([]), Some(base_codec::json_stringify(held_json).to_bytes())))
+    }
+    if m == "replica.put" {
+      let kind = jstr(request, "kind")
+      let name = jstr(request, "name")
+      if kind == "batch" {
+        stored_batches.set(name, true)
+      } else if kind == "file" {
+        stored_files.set(name, true)
+      } else if kind == "head" {
+        put_head_count += 1
+        match body {
+          Some(b) => match base_codec::json_parse(b.to_string()) {
+            Ok(j) => last_wire_head = station_replica::as_head(j)
+            Err(_) => ()
+          }
+          None => ()
+        }
+      }
+      return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([]), None))
+    }
+    if m == "replica.drop" {
+      if fail_second_drop_page && dropped_pages.length() == 1 {
+        fail_second_drop_page = false
+        return Err(Failed::{ why: "simulated drop page failure", unreached: false })
+      }
+      let fs = json_strings(jget(request, "files"))
+      dropped_pages.push(fs)
+      for f in fs { let _ = stored_files.remove(f) }
+      return Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([]), None))
+    }
+    Err(Failed::{ why: "unexpected method " + m, unreached: false })
+  }
+
+  let mut load_calls = 0
+  let fake_load = fn(_h : station_replica::Head) -> Result[Option[Map[String, Int64]], String] {
+    load_calls += 1
+    let m : Map[String, Int64] = Map::new()
+    m.set(c1, 10L)
+    m.set(c2, 20L)
+    Ok(Some(m))
+  }
+  let fake_sources = fn(_hs : Array[String]) -> Result[Map[String, String], String] { Ok(Map::new()) }
+
+  // Round 1: drop_page_size=1 -> page 1 drops one obsolete attachment, page 2 fails leaving the second obsolete attachment pending.
+  let f1 : Map[String, Int64] = Map::new()
+  f1.set(att1, 5L)
+  f1.set(att2, 6L)
+  let head1 = station_replica::Head::{
+    v: 1, origin: origin, workspace: ws, gen: gen, name: "n", data_dir: "/d", made: 1000L, to: 1L,
+    batches: [batch1], files: f1, transcript_files: None, transcript_manifest: Some(enc.root_hash),
+    partial: false, chats: 1, messages: 1, bytes: 10L, runs: [],
+  }
+  let mut seen_k : Option[Known] = None
+  let r1 = level_place_with(data, ws, head1, None, fake_sources, fn(k : Known, _n : Int) -> Unit { seen_k = Some(k) }, fake_ask, fake_load, 1)
+  match r1 {
+    Err(f) => debug_assert(f.why.contains("simulated drop page failure"), "round 1 failed on 2nd drop page: " + f.why)
+    Ok(_) => panic("round 1 must fail on 2nd drop page")
+  }
+  debug_assert(load_calls == 1, "round 1 called load_transcripts once")
+  debug_assert(put_head_count == 1, "round 1 published wire head once")
+  match last_wire_head {
+    Some(wh) => {
+      debug_assert(wh.transcript_manifest.is_none(), "wire head must NOT carry transcriptManifest")
+      match wh.transcript_files {
+        Some(tf) => debug_assert(tf.length() == 2 && tf.get(c1) == Some(10L) && tf.get(c2) == Some(20L), "wire head carries inline transcriptFiles")
+        None => panic("wire head missing inline transcriptFiles")
+      }
+    }
+    None => panic("missing last_wire_head")
+  }
+  // Confirm exactly one drop page ran, dropping one of att_old1/att_old2 while the other remains pending in seen_k.
+  debug_assert(dropped_pages.length() == 1 && dropped_pages[0].length() == 1, "exactly 1 drop page of 1 file succeeded before 2nd page failed")
+  let dropped_old = dropped_pages[0][0]
+  debug_assert(dropped_old == att_old1 || dropped_old == att_old2, "page 1 dropped an obsolete attachment")
+  debug_assert(!stored_files.contains(dropped_old), "page 1 dropped file removed from store")
+  let pending_old = if dropped_old == att_old1 { att_old2 } else { att_old1 }
+  debug_assert(stored_files.contains(pending_old), "pending old attachment still stored after page 2 failure")
+  let k_after_r1 = match seen_k { Some(k) => k; None => panic("seen_k missing") }
+  debug_assert(k_after_r1.manifest.is_some(), "Known cached confirmed manifest after round 1")
+  debug_assert(k_after_r1.files.contains(pending_old), "Known retained pending drop page file")
+
+  // Round 2: att2 deleted, transcriptManifest UNCHANGED -> Known manifest cache hits (load_calls stays 1!)
+  // AND drops BOTH deleted att2 and pending old attachment while keeping att1, c1, c2.
+  let f2 : Map[String, Int64] = Map::new()
+  f2.set(att1, 5L)
+  let head2 = station_replica::Head::{
+    v: 1, origin: origin, workspace: ws, gen: gen, name: "n", data_dir: "/d", made: 2000L, to: 2L,
+    batches: [batch1, batch2], files: f2, transcript_files: None, transcript_manifest: Some(enc.root_hash),
+    partial: false, chats: 1, messages: 2, bytes: 20L, runs: [],
+  }
+  let r2 = level_place_with(data, ws, head2, Some(k_after_r1), fake_sources, fn(_k : Known, _n : Int) -> Unit { () }, fake_ask, fake_load, 1)
+  let k_after_r2 = match r2 {
+    Ok(Level(to, _, k2)) => {
+      debug_assert(to == 2L, "round 2 levelled to 2")
+      k2
+    }
+    _ => panic("round 2 must succeed")
+  }
+  debug_assert(load_calls == 1, "Known manifest cache hit MUST NOT re-call load_transcripts, got " + load_calls.to_string())
+  debug_assert(!stored_files.contains(att2), "deleted chat attachment att2 reclaimed")
+  debug_assert(!stored_files.contains(att_old1) && !stored_files.contains(att_old2), "pending drop page attachment reclaimed")
+  debug_assert(stored_files.contains(att1), "live chat attachment att1 kept")
+  debug_assert(stored_files.contains(c1) && stored_files.contains(c2), "live transcript chunks kept")
+
+  // Round 3: transcriptManifest root hash changes -> Known manifest cache MUST miss and re-call load_transcripts (load_calls == 2).
+  let tf_map2 : Map[String, Int64] = Map::new()
+  tf_map2.set(c1, 10L)
+  let enc2 = match station_replica::encode_transcript_manifest(tf_map2) { Ok(e) => e; Err(e) => panic("encode2: " + e) }
+  debug_assert(enc2.root_hash != enc.root_hash, "distinct manifest root hash")
+  let head3 = station_replica::Head::{
+    v: 1, origin: origin, workspace: ws, gen: gen, name: "n", data_dir: "/d", made: 3000L, to: 3L,
+    batches: [batch1, batch2], files: f2, transcript_files: None, transcript_manifest: Some(enc2.root_hash),
+    partial: false, chats: 1, messages: 3, bytes: 20L, runs: [],
+  }
+  let r3 = level_place_with(data, ws, head3, Some(k_after_r2), fake_sources, fn(_k : Known, _n : Int) -> Unit { () }, fake_ask, fake_load, 1)
+  match r3 {
+    Ok(Level(to, _, _)) => debug_assert(to == 3L, "round 3 levelled to 3")
+    _ => panic("round 3 must succeed")
+  }
+  debug_assert(load_calls == 2, "changed transcriptManifest root hash MUST invalidate cache and re-call load_transcripts, got " + load_calls.to_string())
+
+  let _ = remove_tree_under_root(parent, data)
+}

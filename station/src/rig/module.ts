@@ -38,7 +38,7 @@ function isRigAllowed(method: string): boolean {
 /// back, stops or clears what a chat of that station ran here (keyed by that station and session: jobs/remote.ts).
 const UNGATED: ReadonlySet<string> = new Set([
   "describe", "task.get", "task.gets", "task.log", "task.list", "task.stop", "task.files", "task.collected", "task.mirrors", "task.clean",
-  "file.get", "sync.changes", "session.close", "session.size", "vault.capabilities", "vault.revoke",
+  "file.get", "sync.abort", "sync.changes", "session.close", "session.size", "vault.capabilities", "vault.revoke",
 ]);
 
 /// A station not told is told again after this, then twice as long each time, a minute apart at most, for an hour.

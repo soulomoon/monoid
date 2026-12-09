@@ -36,9 +36,18 @@ fn index_db_err(e : sql_db::SqlError) -> String { e.message }
 fn ix[T](r : Result[T, sql_db::SqlError]) -> Result[T, String] { match r { Ok(v) => Ok(v); Err(e) => Err(e.message) } }
 
 fn RevIndex::open(db : sql_db::Db, name : String) -> Result[RevIndex, String] {
-  ix(db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))?
-  ix(db.exec("CREATE TABLE IF NOT EXISTS " + name + " (key TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, rev INTEGER NOT NULL, json TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0)"))?
-  ix(db.exec("CREATE INDEX IF NOT EXISTS " + name + "_rev ON " + name + " (rev)"))?
+  let has_all = match db.first(
+    "SELECT COUNT(*) AS n FROM sqlite_master WHERE (type='table' AND name IN ('meta', ?1)) OR (type='index' AND name = ?2)",
+    [base_codec::json_str(name), base_codec::json_str(name + "_rev")],
+  ) {
+    Ok(Some(r)) => json_int64_of(sql_db::row_val(r, "n")) == 3L
+    _ => false
+  }
+  if !has_all {
+    ix(db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))?
+    ix(db.exec("CREATE TABLE IF NOT EXISTS " + name + " (key TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, rev INTEGER NOT NULL, json TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0)"))?
+    ix(db.exec("CREATE INDEX IF NOT EXISTS " + name + "_rev ON " + name + " (rev)"))?
+  }
   Ok(RevIndex::{ db: db, name: name, held: Map::new(), next_token: 1L, guarded: false })
 }
 
@@ -77,11 +86,13 @@ fn RevIndex::rev(self : RevIndex) -> Int64 { meta_count(self.meta("rev")) }
 fn RevIndex::pruned(self : RevIndex) -> Int64 { meta_count(self.meta("pruned")) }
 
 // Installed once a reader follows (after the process before has gone: a schema lock at start could stop the hand-over).
-fn RevIndex::guard_prunes(self : RevIndex) -> Unit {
-  if self.guarded { return }
+fn RevIndex::guard_prunes(self : RevIndex) -> Bool {
+  if self.guarded { return true }
   let n = self.name
-  let _ = self.db.exec("CREATE TRIGGER IF NOT EXISTS " + n + "_pruned AFTER DELETE ON " + n + "\n      WHEN OLD.removed = 1 AND OLD.rev > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '" + n + ".pruned'), 0)\n      BEGIN\n        INSERT INTO meta (key, value) VALUES ('" + n + ".pruned', CAST(OLD.rev AS TEXT))\n          ON CONFLICT (key) DO UPDATE SET value = excluded.value;\n      END;")
-  self.guarded = true
+  match self.db.exec("CREATE TRIGGER IF NOT EXISTS " + n + "_pruned AFTER DELETE ON " + n + "\n      WHEN OLD.removed = 1 AND OLD.rev > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '" + n + ".pruned'), 0)\n      BEGIN\n        INSERT INTO meta (key, value) VALUES ('" + n + ".pruned', CAST(OLD.rev AS TEXT))\n          ON CONFLICT (key) DO UPDATE SET value = excluded.value;\n      END;") {
+    Ok(_) => { self.guarded = true; true }
+    Err(_) => false
+  }
 }
 
 fn json_int64_of(v : base_codec::Json) -> Int64 { match v { Num(d, _) => d.to_int64(); _ => 0L } }
@@ -100,11 +111,20 @@ fn RevIndex::since(self : RevIndex, since : Int64, limit : Int, omit_tombstone_b
 
 // A new reader (a socket, even one replacing another of the same connect).
 fn RevIndex::following(self : RevIndex) -> Int64 {
-  self.guard_prunes()
+  let _ = self.guard_prunes()
   let t = self.next_token
   self.next_token = t + 1L
   self.held.set(t, 0L)
   t
+}
+
+// Like `following`, but refuses to issue a reader token when `guard_prunes()` fails (e.g. SQLITE_BUSY under lock).
+fn RevIndex::try_following(self : RevIndex) -> Option[Int64] {
+  if !self.guard_prunes() { return None }
+  let t = self.next_token
+  self.next_token = t + 1L
+  self.held.set(t, 0L)
+  Some(t)
 }
 
 fn RevIndex::observed(self : RevIndex, token : Int64, through : Int64) -> Unit {
@@ -113,8 +133,8 @@ fn RevIndex::observed(self : RevIndex, token : Int64, through : Int64) -> Unit {
 
 // What reader `token`'s Comma holds now; tombstones every reader holds go.
 fn RevIndex::hold(self : RevIndex, token : Int64, through : Int64) -> Unit {
-  self.guard_prunes()
   self.held.set(token, through)
+  if !self.guard_prunes() { return }
   let mut all = through
   for t in self.held.keys() { let v = self.held[t]; if v < all { all = v } }
   let _ = self.db.run("DELETE FROM " + self.name + " WHERE removed = 1 AND rev <= ?1", [sql_db::int64_to_json(all)])
@@ -122,33 +142,190 @@ fn RevIndex::hold(self : RevIndex, token : Int64, through : Int64) -> Unit {
 
 fn RevIndex::gone(self : RevIndex, token : Int64) -> Unit { let _ = self.held.remove(token) }
 
+// Current Task title for `key_ref` from `task_index` (station/src/comma/stats.ts `taskTitle`):
+// matches the whole key byte-for-byte (preserving embedded NULs), requires rev > 0 and removed = 0,
+// preserves stored JSON `title` (including `null`), and returns Err on malformed JSON.
+fn RevIndex::task_title(self : RevIndex, key_ref : String) -> Result[base_codec::Json, String] {
+  let hex = bytes_hex_lower(key_ref.to_bytes())
+  let row = ix(self.db.first(
+    "SELECT lower(hex(CAST(key AS BLOB))) AS k, json FROM " + self.name + " WHERE key = CAST(x'" + hex + "' AS TEXT) AND rev > 0 AND removed = 0 LIMIT 1",
+    [],
+  ))?
+  match row {
+    None => Ok(base_codec::json_str(""))
+    Some(r) => {
+      let got_hex = match sql_db::row_val(r, "k") { Str(s) => s; _ => "" }
+      if got_hex != hex { return Ok(base_codec::json_str("")) }
+      let raw = match sql_db::row_val(r, "json") { Str(s) => s; _ => "" }
+      match base_codec::json_parse(raw) {
+        Ok(obj) => Ok(base_codec::json_get(obj, "title").unwrap_or(base_codec::json_str("")))
+        Err(e) => Err("SyntaxError: " + e)
+      }
+    }
+  }
+}
+
+// UTF-16 code-unit variant of `task_title`: any unpaired surrogate cannot match a valid UTF-8 SQLite key
+// (avoiding U+FFFD replacement collisions, matching Node `Buffer.from(row.key).toString("utf8") !== ref`).
+fn RevIndex::task_title_u16(self : RevIndex, units : Array[Int]) -> Result[base_codec::Json, String] {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < units.length() {
+    let u = units[i]
+    if u >= 0xD800 && u <= 0xDBFF {
+      if i + 1 >= units.length() { return Ok(base_codec::json_str("")) }
+      let lo = units[i + 1]
+      if lo < 0xDC00 || lo > 0xDFFF { return Ok(base_codec::json_str("")) }
+      let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+      sb.write_char(cp.unsafe_to_char())
+      i = i + 2
+    } else if u >= 0xDC00 && u <= 0xDFFF {
+      return Ok(base_codec::json_str(""))
+    } else {
+      sb.write_char(u.unsafe_to_char())
+      i = i + 1
+    }
+  }
+  self.task_title(sb.to_string())
+}
+
+fn comma_task_title_at(data : String, eff_ws : String, key_ref : String) -> Result[base_codec::Json, String] {
+  let p = comma_index_path(data, eff_ws)
+  if station_sys::stat_raw(p).is_none() { return Ok(base_codec::json_str("")) }
+  let db = match sql_db::Db::attach(p, wait_ms=2000) {
+    Ok(d) => d
+    Err(_) => return Ok(base_codec::json_str(""))
+  }
+  let idx = RevIndex::{ db: db, name: "task_index", held: Map::new(), next_token: 1L, guarded: false }
+  let res = idx.task_title(key_ref)
+  db.close()
+  res
+}
+
+let INDEX_LOOKUP_BATCH : Int = 256
+
 // The rows `given` (key -> (kind, json)), written where they changed; a row not given is tombstoned where `drop` says
 // (`scan`: false looks at none, a chats-only build's Stats rows: stats.ts `write(stats, () => false, () => [])`).
 // Inside the caller's transaction; how many rows changed.
-fn RevIndex::write(self : RevIndex, given : Array[(String, String, String)], drop : (base_codec::Json) -> Bool, scan : Bool = true) -> Result[Int, String] {
+fn RevIndex::write(self : RevIndex, given : Array[(String, String, String)], drop : (base_codec::Json) -> Bool, scan : Bool = true, candidates : Option[Array[(String, String)]] = None, drop_err : Option[(base_codec::Json) -> Result[Bool, String]] = None) -> Result[Int, String] {
   let mut rev = self.rev()
   let mut changed = 0
+  let kept_json : Map[String, String] = Map::new()
+  // Read active rows before writing so unchanged rows are compared in memory without per-row SELECTs.
+  let kept : Array[(String, String)] = match candidates {
+    Some(cs) => {
+      // Prefetch only the `given` keys in batches (avoiding a full stats_index scan when age candidates are used).
+      let seen : Map[String, Bool] = Map::new()
+      let unique : Array[String] = []
+      for g in given {
+        let key = g.0
+        let hex = bytes_hex_lower(key.to_bytes())
+        if !seen.contains(hex) {
+          seen.set(hex, true)
+          unique.push(key)
+        }
+      }
+      let mut off = 0
+      while off < unique.length() {
+        let end = if off + INDEX_LOOKUP_BATCH < unique.length() { off + INDEX_LOOKUP_BATCH } else { unique.length() }
+        let sb = StringBuilder::new()
+        sb.write_string("SELECT lower(hex(CAST(key AS BLOB))) AS k, json FROM ")
+        sb.write_string(self.name)
+        sb.write_string(" WHERE removed IS 0 AND key IN (")
+        let params : Array[base_codec::Json] = []
+        for i in off..<end {
+          if i > off { sb.write_string(",") }
+          sb.write_string("?")
+          sb.write_string((i - off + 1).to_string())
+          params.push(base_codec::json_str(unique[i]))
+        }
+        sb.write_string(")")
+        let found = ix(self.db.all(sb.to_string(), params))?
+        for r in found {
+          match (sql_db::row_val(r, "k"), sql_db::row_val(r, "json")) {
+            (Str(hex), Str(body)) => kept_json.set(hex, body)
+            _ => ()
+          }
+        }
+        off = end
+      }
+      cs
+    }
+    None => if scan {
+      let rows = ix(self.db.all("SELECT lower(hex(CAST(key AS BLOB))) AS k, json FROM " + self.name + " WHERE removed IS 0 ORDER BY rowid", []))?
+      let pairs : Array[(String, String)] = []
+      for k in rows {
+        match (sql_db::row_val(k, "k"), sql_db::row_val(k, "json")) {
+          (Str(hex), Str(body)) => {
+            kept_json.set(hex, body)
+            pairs.push((hex, body))
+          }
+          _ => ()
+        }
+      }
+      pairs
+    } else {
+      let seen : Map[String, Bool] = Map::new()
+      let unique : Array[String] = []
+      for g in given {
+        let key = g.0
+        let hex = bytes_hex_lower(key.to_bytes())
+        if !seen.contains(hex) {
+          seen.set(hex, true)
+          unique.push(key)
+        }
+      }
+      let mut off = 0
+      while off < unique.length() {
+        let end = if off + INDEX_LOOKUP_BATCH < unique.length() { off + INDEX_LOOKUP_BATCH } else { unique.length() }
+        let sb = StringBuilder::new()
+        sb.write_string("SELECT lower(hex(CAST(key AS BLOB))) AS k, json FROM ")
+        sb.write_string(self.name)
+        sb.write_string(" WHERE removed IS 0 AND key IN (")
+        let params : Array[base_codec::Json] = []
+        for i in off..<end {
+          if i > off { sb.write_string(",") }
+          sb.write_string("?")
+          sb.write_string((i - off + 1).to_string())
+          params.push(base_codec::json_str(unique[i]))
+        }
+        sb.write_string(")")
+        let found = ix(self.db.all(sb.to_string(), params))?
+        for r in found {
+          match (sql_db::row_val(r, "k"), sql_db::row_val(r, "json")) {
+            (Str(hex), Str(body)) => kept_json.set(hex, body)
+            _ => ()
+          }
+        }
+        off = end
+      }
+      []
+    }
+  }
   let keys : Map[String, Bool] = Map::new()
   for g in given {
     let (key, kind, json) = g
     let hex = bytes_hex_lower(key.to_bytes())
     keys.set(hex, true)
-    let had = ix(self.db.first("SELECT json, (removed IS NOT 0) AS removed FROM " + self.name + " WHERE key = ?1", [base_codec::json_str(key)]))?
-    let same = match had {
-      Some(r) => match sql_db::row_val(r, "json") { Str(t) => t == json && json_int64_of(sql_db::row_val(r, "removed")) == 0L; _ => false }
+    let same = match kept_json.get(hex) {
+      Some(t) => t == json
       None => false
     }
     if same { continue }
     rev = rev + 1L
     let _ = ix(self.db.run("INSERT INTO " + self.name + " (key, source, kind, rev, json, removed) VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT (key) DO UPDATE SET rev = excluded.rev, json = excluded.json, removed = 0", [base_codec::json_str(key), base_codec::json_str(COMMA_SOURCE), base_codec::json_str(kind), sql_db::int64_to_json(rev), base_codec::json_str(json)]))?
+    kept_json.set(hex, json)
     changed = changed + 1
   }
-  let kept = if scan { ix(self.db.all("SELECT lower(hex(CAST(key AS BLOB))) AS k, json FROM " + self.name + " WHERE removed = 0", []))? } else { [] }
   for k in kept {
-    let hex = match sql_db::row_val(k, "k") { Str(s) => s; _ => continue }
+    let (hex, raw_json) = k
     if keys.contains(hex) { continue }
-    let body = match base_codec::json_parse(match sql_db::row_val(k, "json") { Str(s) => s; _ => "" }) { Ok(j) => j; Err(_) => base_codec::json_null() }
-    if !drop(body) { continue }
+    let body = match base_codec::json_parse(raw_json) { Ok(j) => j; Err(e) => return Err("malformed stored index row: " + e) }
+    let should_drop = match drop_err {
+      Some(f) => f(body)?
+      None => drop(body)
+    }
+    if !should_drop { continue }
     rev = rev + 1L
     // (the key as its bytes are kept: a text bound from here would stop at a NUL)
     let _ = ix(self.db.run("UPDATE " + self.name + " SET removed = 1, rev = ?1 WHERE key = CAST(x'" + hex + "' AS TEXT)", [sql_db::int64_to_json(rev)]))?
@@ -244,6 +421,13 @@ struct IndexSync {
 
 fn IndexSync::new(index : RevIndex) -> IndexSync {
   IndexSync::{ token: index.following(), resetting: false, reset_floor: 0L, page_rows: INDEX_PAGE_ROWS }
+}
+
+fn IndexSync::try_new(index : RevIndex) -> Option[IndexSync] {
+  match index.try_following() {
+    Some(t) => Some(IndexSync::{ token: t, resetting: false, reset_floor: 0L, page_rows: INDEX_PAGE_ROWS })
+    None => None
+  }
 }
 
 // The next page after Comma answered `held`; None once it holds all of the index.

@@ -1,0 +1,666 @@
+///| Deterministic multi-keeper fork-choice world simulator parity tests for `lock`.
+/// Covers `station/test/lock-fork-choice.test.ts` (tables 1, 2, 3a-3e, 5, determinism, second-round
+/// tie=signer & offline retain catch-up) and the workspace-lock half of `station/test/rules-fork.test.ts`.
+/// Uses `lock_must` (never `debug_assert`) so `--release` builds enforce every assertion.
+
+fn fc_hex(tag : Int, n : Int) -> String {
+  let h = fake_hash("fc-key:" + tag.to_string())
+  if n >= 64 {
+    h
+  } else {
+    h.slice(0, n)
+  }
+}
+
+fn fc_sk(tag : Int) -> String {
+  "ed25519:" + fc_hex(tag, 64)
+}
+
+fn fc_entry(
+  ws : String,
+  seq : Int,
+  prev : String,
+  at : Int,
+  kind : String,
+  body : String,
+  signer_sk : String,
+) -> form::Json {
+  parse_j(
+    "{\"v\":1,\"ws\":\"" +
+    ws +
+    "\",\"seq\":" +
+    seq.to_string() +
+    ",\"prev\":\"" +
+    prev +
+    "\",\"at\":" +
+    at.to_string() +
+    ",\"kind\":\"" +
+    kind +
+    "\",\"body\":" +
+    body +
+    ",\"sig\":{\"key\":\"" +
+    signer_sk +
+    "\",\"alg\":\"Ed25519\",\"sig\":\"aa\"}}",
+  )
+}
+
+fn fc_genesis(ws : String) -> (form::Json, String, String, String, String, String, String) {
+  let alice_id = fc_hex(11, 64)
+  let alice_sk = fc_sk(101)
+  let phone_id = fc_hex(12, 64)
+  let phone_sk = fc_sk(102)
+  let laptop_id = fc_hex(13, 64)
+  let laptop_sk = fc_sk(103)
+  let bob_id = fc_hex(21, 64)
+  let bob_sk = fc_sk(201)
+  let bob_phone_id = fc_hex(22, 64)
+  let bob_phone_sk = fc_sk(202)
+  let g = parse_j(
+    "{\"v\":1,\"ws\":\"" +
+    ws +
+    "\",\"seq\":0,\"prev\":null,\"at\":1000,\"kind\":\"genesis\",\"body\":{\"owner\":\"alice\",\"origins\":[\"https://app.still.fail\"],\"rp_id\":\"app.still.fail\",\"cloud_keys\":{\"keys\":[]},\"members\":[{\"sub\":\"alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"},{\"sub\":\"bob\",\"email\":\"bob@example.com\",\"role\":\"admin\"},{\"sub\":\"carol\",\"email\":\"carol@example.com\",\"role\":\"member\"}],\"devices\":[{\"id\":\"" +
+    alice_id +
+    "\",\"sub\":\"alice\",\"kind\":\"app\",\"label\":\"alice app\",\"sign_key\":\"" +
+    alice_sk +
+    "\"},{\"id\":\"" +
+    phone_id +
+    "\",\"sub\":\"alice\",\"kind\":\"app\",\"label\":\"alice phone\",\"sign_key\":\"" +
+    phone_sk +
+    "\"},{\"id\":\"" +
+    laptop_id +
+    "\",\"sub\":\"alice\",\"kind\":\"app\",\"label\":\"alice laptop\",\"sign_key\":\"" +
+    laptop_sk +
+    "\"},{\"id\":\"" +
+    bob_id +
+    "\",\"sub\":\"bob\",\"kind\":\"app\",\"label\":\"bob app\",\"sign_key\":\"" +
+    bob_sk +
+    "\"},{\"id\":\"" +
+    bob_phone_id +
+    "\",\"sub\":\"bob\",\"kind\":\"app\",\"label\":\"bob phone\",\"sign_key\":\"" +
+    bob_phone_sk +
+    "\"}],\"passkeys\":[],\"stations\":[],\"gateways\":[]},\"sig\":{\"key\":\"" +
+    alice_sk +
+    "\",\"alg\":\"Ed25519\",\"sig\":\"aa\"}}",
+  )
+  (g, alice_sk, phone_sk, laptop_sk, bob_sk, bob_phone_sk, alice_id)
+}
+
+fn fc_entry_sig_key(e : form::Json) -> String {
+  match form::json_field(Some(e), "sig") {
+    Some(sig) =>
+    match form::json_field(Some(sig), "key") {
+      Some(form::Json::Str(k)) => k
+      _ => ""
+    }
+    None => ""
+  }
+}
+
+fn fc_entry_prev(e : form::Json) -> String {
+  match form::json_field(Some(e), "prev") {
+    Some(form::Json::Str(p)) => p
+    _ => ""
+  }
+}
+
+fn fc_entry_kind(e : form::Json) -> String {
+  match form::json_field(Some(e), "kind") {
+    Some(form::Json::Str(k)) => k
+    _ => ""
+  }
+}
+
+fn fc_is_removal(st : LockState, e : form::Json) -> Bool {
+  if fc_entry_kind(e) != "device.remove" {
+    return false
+  }
+  let id = match form::json_field(Some(e), "body") {
+    Some(b) =>
+    match form::json_field(Some(b), "id") {
+      Some(form::Json::Str(x)) => x
+      _ => ""
+    }
+    None => ""
+  }
+  match st.devices.get(id) {
+    Some(d) =>
+    match d.sign_key {
+      Some(_) => true
+      None => false
+    }
+    None => false
+  }
+}
+
+fn fc_weight(st : LockState, e : form::Json, votes : Votes) -> Int {
+  match votes {
+    Votes::Flat => 1
+    Votes::Roles => {
+      let sk = fc_entry_sig_key(e)
+      match signer(st, sk, None) {
+        Some(s) =>
+        if s.role == "owner" {
+          3
+        } else if s.role == "admin" {
+          2
+        } else {
+          1
+        }
+        None => 0
+      }
+    }
+  }
+}
+
+/// Independent reference keeper chain selector (separate from `lock_chain`).
+/// Validates each entry against its parent state via `apply`, then walks from genesis
+/// choosing at each parent the best valid child by `(weight, removal, tie_of, hash)`.
+fn fc_ref_tie(parent : String, key : String, c : Crypto) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(parent)
+  sb.write_byte(0.to_byte())
+  sb.write_string(key)
+  (c.sha256_hex)(sb.to_string())
+}
+
+fn fc_ref_better(
+  wa : Int,
+  ra : Bool,
+  ta : String,
+  ha : String,
+  wb : Int,
+  rb : Bool,
+  tb : String,
+  hb : String,
+) -> Bool {
+  if wa != wb {
+    return wa > wb
+  }
+  if ra != rb {
+    return ra
+  }
+  let ct = form::mbt_str_cmp(ta, tb)
+  if ct != 0 {
+    return ct < 0
+  }
+  form::mbt_str_cmp(ha, hb) < 0
+}
+
+fn fc_ref_active(
+  store : Array[form::Json],
+  root : String,
+  votes : Votes,
+  c : Crypto,
+) -> Array[String] {
+  let by_hash : Map[String, form::Json] = Map::new()
+  let hashes : Array[String] = []
+  for e in store {
+    let h = sim_hash(e, c)
+    if !by_hash.contains(h) {
+      by_hash.set(h, e)
+      hashes.push(h)
+    }
+  }
+  let g = match by_hash.get(root) {
+    Some(x) => x
+    None => return []
+  }
+  let g_state = match fold([g], None, c) {
+    Ok(s) => s
+    Err(_) => return []
+  }
+  let states : Map[String, LockState] = Map::new()
+  states.set(root, g_state)
+  let children : Map[String, Array[String]] = Map::new()
+
+  // Fixed-point validation of all entries reachable from genesis.
+  let mut progress = true
+  while progress {
+    progress = false
+    for h in hashes {
+      if states.contains(h) {
+        continue
+      }
+      let e = match by_hash.get(h) {
+        Some(x) => x
+        None => continue
+      }
+      let p = fc_entry_prev(e)
+      match states.get(p) {
+        Some(pst) =>
+        match apply(pst, e, None, c) {
+          Ok(nst) => {
+            states.set(h, nst)
+            let arr = match children.get(p) {
+              Some(a) => a
+              None => []
+            }
+            arr.push(h)
+            children.set(p, arr)
+            progress = true
+          }
+          Err(_) => ()
+        }
+        None => ()
+      }
+    }
+  }
+
+  let active : Array[String] = [root]
+  let mut cur = root
+  while true {
+    let kids = match children.get(cur) {
+      Some(k) => k
+      None => break
+    }
+    if kids.length() == 0 {
+      break
+    }
+    let pst = match states.get(cur) {
+      Some(s) => s
+      None => break
+    }
+    let mut best = kids[0]
+    let mut best_e = match by_hash.get(best) {
+      Some(x) => x
+      None => break
+    }
+    let mut best_w = fc_weight(pst, best_e, votes)
+    let mut best_r = fc_is_removal(pst, best_e)
+    let mut best_t = fc_ref_tie(cur, fc_entry_sig_key(best_e), c)
+    let mut i = 1
+    while i < kids.length() {
+      let cand = kids[i]
+      let cand_e = match by_hash.get(cand) {
+        Some(x) => x
+        None => {
+          i = i + 1
+          continue
+        }
+      }
+      let cw = fc_weight(pst, cand_e, votes)
+      let cr = fc_is_removal(pst, cand_e)
+      let ct = fc_ref_tie(cur, fc_entry_sig_key(cand_e), c)
+      if fc_ref_better(cw, cr, ct, cand, best_w, best_r, best_t, best) {
+        best = cand
+        best_e = cand_e
+        best_w = cw
+        best_r = cr
+        best_t = ct
+      }
+      i = i + 1
+    }
+    active.push(best)
+    cur = best
+  }
+  active
+}
+
+fn fc_check_keeper(
+  store : Array[form::Json],
+  forged : Array[form::Json],
+  root : String,
+  votes : Votes,
+  rng : Array[Int64],
+  c : Crypto,
+  label : String,
+) -> (Int, Int) {
+  let ref_active = fc_ref_active(store, root, votes, c)
+  let forged_set : Map[String, Bool] = Map::new()
+  let given : Array[form::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  for e in store {
+    let h = sim_hash(e, c)
+    if !seen.contains(h) {
+      seen.set(h, true)
+      given.push(e)
+    }
+  }
+  for f in forged {
+    let h = sim_hash(f, c)
+    forged_set.set(h, true)
+    if !seen.contains(h) {
+      seen.set(h, true)
+      given.push(f)
+    }
+  }
+  let sh = sim_shuffle(given, rng)
+  let got = match lock_chain(sh, root, votes, None, c) {
+    Ok(ch) => ch
+    Err(err) => {
+      lock_must(false, label + ": lock_chain failed: " + error_msg(err))
+      return (0, 0)
+    }
+  }
+  lock_must(
+    got.hashes.length() == ref_active.length(),
+    label +
+    ": len mismatch got=" +
+    got.hashes.length().to_string() +
+    " ref=" +
+    ref_active.length().to_string(),
+  )
+  for i in 0..<ref_active.length() {
+    lock_must(got.hashes[i] == ref_active[i], label + ": hash mismatch at " + i.to_string())
+    lock_must(!forged_set.contains(got.hashes[i]), label + ": forged entry on active chain")
+  }
+  let mut branched = 0
+  let mut refused = 0
+  for pair in got.off {
+    let idx = pair.0
+    let why = pair.1
+    let h = sim_hash(sh[idx], c)
+    if forged_set.contains(h) {
+      match why {
+        Off::NotValid(_) | Off::NoParent => refused = refused + 1
+        _ => lock_must(false, label + ": forged entry had non-refusal off reason")
+      }
+    } else {
+      match why {
+        Off::Beaten(_, _) => branched = branched + 1
+        Off::Below(_) => ()
+        Off::NotValid(msg) => lock_must(false, label + ": honest entry off as NotValid (" + msg + ")")
+        Off::NoParent => lock_must(false, label + ": honest entry off as NoParent")
+        Off::Again => lock_must(false, label + ": honest entry off as Again")
+      }
+    }
+  }
+  (branched, refused)
+}
+
+fn fc_run_drawn_world(
+  seed : Int,
+  votes : Votes,
+  faults : Bool,
+  c : Crypto,
+) -> (Int, Int, Int, String) {
+  let ws = "01HFCWORLD" + fc_hex(seed, 16)
+  let (g, alice_sk, phone_sk, laptop_sk, bob_sk, bob_phone_sk, _alice_id) = fc_genesis(ws)
+  let root = sim_hash(g, c)
+  let forged_sk = fc_sk(999)
+  let signers = [alice_sk, phone_sk, laptop_sk, bob_sk, bob_phone_sk]
+  let rng = sim_rng(seed * 31 + (if faults { 7 } else { 0 }))
+
+  // 3 keepers (s0, s1, s2), each starting with genesis.
+  let keepers : Array[Array[form::Json]] = [[g], [g], [g]]
+  let keeper_has : Array[Map[String, Bool]] = [Map::new(), Map::new(), Map::new()]
+  let all_states : Map[String, LockState] = Map::new()
+  match fold([g], None, c) {
+    Ok(st0) => all_states.set(root, st0)
+    Err(_) => ()
+  }
+  for ki in 0..<3 { keeper_has[ki].set(root, true) }
+  let all_valid : Array[(form::Json, String, Int)] = [(g, root, 0)]
+  let forged_list : Array[form::Json] = []
+  let mut checks = 0
+  let mut branched = 0
+  let mut refused = 0
+  let trace = StringBuilder::new()
+
+  for step in 1..<61 {
+    let act = sim_next(rng, 10)
+    if act < 5 {
+      // Sign a new entry after a tip known to a randomly picked keeper (creating real forks).
+      let k_idx = sim_next(rng, 3)
+      let k_store = keepers[k_idx]
+      let active = fc_ref_active(k_store, root, votes, c)
+      let parent = active[active.length() - 1]
+      let pseq = active.length() - 1
+      let sk = signers[sim_next(rng, signers.length())]
+      let kind_roll = sim_next(rng, 4)
+      let sub = "u" + sim_next(rng, 5).to_string()
+      let e = if kind_roll == 0 {
+        fc_entry(
+          ws,
+          pseq + 1,
+          parent,
+          1000 + step,
+          "member",
+          "{\"sub\":\"" + sub + "\",\"email\":\"" + sub + "@example.com\",\"role\":\"member\"}",
+          sk,
+        )
+      } else if kind_roll == 1 {
+        fc_entry(ws, pseq + 1, parent, 1000 + step, "member.remove", "{\"sub\":\"" + sub + "\"}", sk)
+      } else if kind_roll == 2 {
+        let st_k = fc_hex(300 + (step % 7), 64)
+        fc_entry(
+          ws,
+          pseq + 1,
+          parent,
+          1000 + step,
+          "station",
+          "{\"key\":\"" + st_k + "\",\"name\":\"st" + (step % 7).to_string() + "\"}",
+          sk,
+        )
+      } else {
+        let target_dev = fc_hex(12 + (step % 2), 64)
+        fc_entry(ws, pseq + 1, parent, 1000 + step, "device.remove", "{\"id\":\"" + target_dev + "\"}", sk)
+      }
+      let h = sim_hash(e, c)
+      match all_states.get(parent) {
+        Some(pst) => {
+          match apply(pst, e, None, c) {
+            Ok(nst) => {
+              all_states.set(h, nst)
+              if !keeper_has[k_idx].contains(h) {
+                keepers[k_idx].push(e)
+                keeper_has[k_idx].set(h, true)
+              }
+              all_valid.push((e, h, pseq + 1))
+              trace.write_string("S" + k_idx.to_string() + ":" + h.slice(0, 6) + ";")
+            }
+            Err(_) => {
+              // Revoked/unauthorized signer: treat as forged injection when faults=true.
+              if faults {
+                forged_list.push(e)
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    } else if act < 8 {
+      // Partial gossip between two keepers (may drop when faults=true, keeping prefix-closed stores).
+      let src = sim_next(rng, 3)
+      let dst = (src + 1 + sim_next(rng, 2)) % 3
+      let src_store = keepers[src]
+      for e in src_store {
+        let eh = sim_hash(e, c)
+        let ep = fc_entry_prev(e)
+        let parent_ok = ep == "" || keeper_has[dst].contains(ep)
+        if !keeper_has[dst].contains(eh) && parent_ok && (!faults || sim_next(rng, 3) != 0) {
+          keepers[dst].push(e)
+          keeper_has[dst].set(eh, true)
+        }
+      }
+      trace.write_string("G" + src.to_string() + ">" + dst.to_string() + ";")
+    } else if faults {
+      // Fault injection: forged entry or revoked key signing after an earlier parent.
+      let pick = sim_next(rng, all_valid.length())
+      let (_pe, ph, pseq) = all_valid[pick]
+      let f = fc_entry(
+        ws,
+        pseq + 1,
+        ph,
+        1000 + step,
+        "member",
+        "{\"sub\":\"eve\",\"email\":\"eve@example.com\",\"role\":\"owner\"}",
+        forged_sk,
+      )
+      forged_list.push(f)
+      trace.write_string("F:" + step.to_string() + ";")
+    }
+
+    // Check every keeper at each quarter (steps 15, 30, 45, 60).
+    if step % 15 == 0 {
+      for ki in 0..<3 {
+        let (b, r) = fc_check_keeper(
+          keepers[ki],
+          forged_list,
+          root,
+          votes,
+          rng,
+          c,
+          "seed=" + seed.to_string() + " step=" + step.to_string() + " k=" + ki.to_string(),
+        )
+        checks = checks + 1
+        branched = branched + b
+        refused = refused + r
+      }
+    }
+  }
+
+  // Final full sync: every keeper gets every honest entry; all 3 must converge identically.
+  for ki in 0..<3 {
+    for item in all_valid {
+      keepers[ki].push(item.0)
+    }
+  }
+  let mut h0 = ""
+  for ki in 0..<3 {
+    let (b, r) = fc_check_keeper(
+      keepers[ki],
+      forged_list,
+      root,
+      votes,
+      rng,
+      c,
+      "seed=" + seed.to_string() + " end k=" + ki.to_string(),
+    )
+    checks = checks + 1
+    branched = branched + b
+    refused = refused + r
+    let active = fc_ref_active(keepers[ki], root, votes, c)
+    let head = active[active.length() - 1]
+    if ki == 0 {
+      h0 = head
+    } else {
+      lock_must(head == h0, "seed=" + seed.to_string() + ": keepers disagreed at end")
+    }
+  }
+  (checks, branched, refused, trace.to_string() + "|end=" + h0)
+}
+
+test "rules-fork & lock-fork-choice parity: 32-seed multi-keeper drawn worlds across Flat/Roles and free/faults" {
+  let c = mock_crypto()
+  let mut total_checks = 0
+  let mut total_branched = 0
+  let mut total_refused = 0
+  for votes in [Votes::Flat, Votes::Roles] {
+    for faults in [false, true] {
+      for seed in 1..<33 {
+        let (ch, br, rf, _tr) = fc_run_drawn_world(seed, votes, faults, c)
+        total_checks = total_checks + ch
+        total_branched = total_branched + br
+        total_refused = total_refused + rf
+      }
+    }
+  }
+  lock_must(total_checks > 1000, "exercised >1000 keeper chain comparisons")
+  lock_must(total_branched > 50, "exercised real forks/beaten children: " + total_branched.to_string())
+  lock_must(total_refused > 50, "exercised real forged entry refusals: " + total_refused.to_string())
+
+  // Determinism check (lock-fork-choice.test.ts:229): same seed produces identical world trace.
+  let (_, _, _, tr1) = fc_run_drawn_world(7, Votes::Roles, true, c)
+  let (_, _, _, tr2) = fc_run_drawn_world(7, Votes::Roles, true, c)
+  lock_must(tr1 == tr2, "fork-choice world simulation must be deterministic")
+}
+
+test "lock-fork-choice parity: table 2 named worlds, tables 3a-3e revocation/contest/long-ago, case 5 withholding, and retain catch-up" {
+  let c = mock_crypto()
+  let ws = "01HFCNAMED0000000000000000"
+  let (g, alice_sk, phone_sk, laptop_sk, bob_sk, bob_phone_sk, alice_id) = fc_genesis(ws)
+  let root = sim_hash(g, c)
+  let phone_id = fc_hex(12, 64)
+  let bob_phone_id = fc_hex(22, 64)
+  let accom_id = fc_hex(91, 64)
+  let accom_sk = fc_sk(901)
+
+  // Table 2 World 1: one device (alice's app) signs twice after genesis -> deterministic order-independent winner.
+  let w1_a = fc_entry(ws, 1, root, 1001, "member", "{\"sub\":\"m1\",\"email\":\"m1@example.com\",\"role\":\"member\"}", alice_sk)
+  let w1_b = fc_entry(ws, 1, root, 1002, "member", "{\"sub\":\"m2\",\"email\":\"m2@example.com\",\"role\":\"member\"}", alice_sk)
+  for mode in [Votes::Flat, Votes::Roles] {
+    let r1 = match lock_chain([g, w1_a, w1_b], root, mode, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "w1 r1"); return } }
+    let r2 = match lock_chain([g, w1_b, w1_a], root, mode, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "w1 r2"); return } }
+    lock_must(r1.hashes.length() == 2 && r1.hashes[1] == r2.hashes[1], "table 2 world 1 converges")
+  }
+
+  // Table 2 World 2: two devices (alice owner, bob admin) sign concurrently after genesis.
+  // Under Roles, owner (weight 3) beats admin (weight 2) regardless of order.
+  let w2_alice = fc_entry(ws, 1, root, 1001, "member", "{\"sub\":\"a1\",\"email\":\"a1@example.com\",\"role\":\"member\"}", alice_sk)
+  let w2_bob = fc_entry(ws, 1, root, 1001, "member", "{\"sub\":\"b1\",\"email\":\"b1@example.com\",\"role\":\"member\"}", bob_sk)
+  let w2_roles = match lock_chain([g, w2_bob, w2_alice], root, Votes::Roles, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "w2 roles"); return } }
+  lock_must(w2_roles.hashes[1] == sim_hash(w2_alice, c), "table 2 world 2: Roles owner beats admin")
+  let w2_f1 = match lock_chain([g, w2_alice, w2_bob], root, Votes::Flat, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "w2 f1"); return } }
+  let w2_f2 = match lock_chain([g, w2_bob, w2_alice], root, Votes::Flat, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "w2 f2"); return } }
+  lock_must(w2_f1.hashes[1] == w2_f2.hashes[1], "table 2 world 2: Flat converges identically")
+
+  // Table 2 World 3 & Table 3a (same parent): alice's app removes alice's phone; phone approves accomplice at s2;
+  // when s2 heals, equal-weight removal beats add at every keeper.
+  let rem_phone = fc_entry(ws, 1, root, 1001, "device.remove", "{\"id\":\"" + phone_id + "\"}", alice_sk)
+  let add_accom = fc_entry(
+    ws,
+    1,
+    root,
+    1001,
+    "device",
+    "{\"id\":\"" + accom_id + "\",\"sub\":\"alice\",\"kind\":\"app\",\"label\":\"accom\",\"sign_key\":\"" + accom_sk + "\"}",
+    phone_sk,
+  )
+  for mode in [Votes::Flat, Votes::Roles] {
+    let ch = match lock_chain([g, add_accom, rem_phone], root, mode, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "3a"); return } }
+    lock_must(ch.hashes[1] == sim_hash(rem_phone, c), "table 3a: removal beats accomplice approve")
+    let st = match fold(ch.entries, None, c) { Ok(s) => s; Err(_) => { lock_must(false, "3a fold"); return } }
+    lock_must(!st.devices.contains(phone_id) && !st.devices.contains(accom_id), "phone and accomplice both excluded")
+  }
+
+  // Table 3b (same parent): phone tries to remove alice's app (equal weight, both removals -> tie=signer decides deterministically).
+  let rem_alice = fc_entry(ws, 1, root, 1001, "device.remove", "{\"id\":\"" + alice_id + "\"}", phone_sk)
+  let r3b_1 = match lock_chain([g, rem_phone, rem_alice], root, Votes::Roles, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "3b 1"); return } }
+  let r3b_2 = match lock_chain([g, rem_alice, rem_phone], root, Votes::Roles, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "3b 2"); return } }
+  lock_must(r3b_1.hashes[1] == r3b_2.hashes[1], "table 3b: tie=signer deterministic")
+
+  // Table 3c: alice (owner) removes bob (admin); bob's phone (admin) tries to remove carol -> owner weight wins under Roles.
+  let rem_bob = fc_entry(ws, 1, root, 1001, "member.remove", "{\"sub\":\"bob\"}", alice_sk)
+  let bob_tries_carol = fc_entry(ws, 1, root, 1001, "member.remove", "{\"sub\":\"carol\"}", bob_phone_sk)
+  let r3c = match lock_chain([g, bob_tries_carol, rem_bob], root, Votes::Roles, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "3c"); return } }
+  lock_must(r3c.hashes[1] == sim_hash(rem_bob, c), "table 3c: owner removal beats admin removal")
+  let st3c = match fold(r3c.entries, None, c) { Ok(s) => s; Err(_) => { lock_must(false, "3c fold"); return } }
+  lock_must(!st3c.members.contains("bob") && st3c.members.contains("carol"), "table 3c: bob removed, carol stays")
+
+  // Table 3c2: alice's app and laptop both sign removal of phone -> chain converges with phone removed.
+  let rem_phone_lap = fc_entry(ws, 1, root, 1001, "device.remove", "{\"id\":\"" + phone_id + "\"}", laptop_sk)
+  let r3c2 = match lock_chain([g, add_accom, rem_phone, rem_phone_lap], root, Votes::Roles, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "3c2"); return } }
+  let st3c2 = match fold(r3c2.entries, None, c) { Ok(s) => s; Err(_) => { lock_must(false, "3c2 fold"); return } }
+  lock_must(!st3c2.devices.contains(phone_id) && !st3c2.devices.contains(accom_id), "table 3c2: phone removed")
+
+  // Table 3d (repeated contest) & Table 3e (key revoked long ago: 50 entries after removal) + offline retain catch-up:
+  let long_chain : Array[form::Json] = [g, rem_phone]
+  let mut cur_h = sim_hash(rem_phone, c)
+  for i in 2..<53 {
+    let e = fc_entry(
+      ws,
+      i,
+      cur_h,
+      1000 + i,
+      "member",
+      "{\"sub\":\"long" + i.to_string() + "\",\"email\":\"long" + i.to_string() + "@example.com\",\"role\":\"member\"}",
+      alice_sk,
+    )
+    long_chain.push(e)
+    cur_h = sim_hash(e, c)
+  }
+  // Revoked phone signs competing approve after pre-removal root (same parent) AND after seq=0 (any parent).
+  let with_contest : Array[form::Json] = []
+  for e in long_chain { with_contest.push(e) }
+  with_contest.push(add_accom)
+  // Offline keeper had only [g, add_accom] while 50+ entries elapsed (exceeding retain=9/16/32); on sync it catches up cleanly.
+  let r3e = match lock_chain(with_contest, root, Votes::Roles, None, c) { Ok(x) => x; Err(_) => { lock_must(false, "3e"); return } }
+  lock_must(r3e.hashes.length() == 53 && r3e.hashes[52] == cur_h, "table 3e & offline retain catch-up: 50+ chain beats stale revoked branch")
+
+  // Case 5 (withholding): s2 never receives rem_phone -> still trusts phone; s0/s1 have rem_phone -> refuse phone.
+  let s2_st = match fold([g], None, c) { Ok(s) => s; Err(_) => { lock_must(false, "s2 fold"); return } }
+  let s0_st = match fold([g, rem_phone], None, c) { Ok(s) => s; Err(_) => { lock_must(false, "s0 fold"); return } }
+  lock_must(admit(s2_st, "alice", phone_id, None, None, 2000.0, c) is Ok(_), "case 5: withheld s2 still trusts phone")
+  lock_must(admit(s0_st, "alice", phone_id, None, None, 2000.0, c) is Err(_), "case 5: synced s0 refuses removed phone")
+}

@@ -1,0 +1,241 @@
+import "base_codec"
+import "sql_db"
+import "station_replica"
+import "station_sys"
+
+// What the cloud archive holds up to beyond station/test/cloud-archive.test.ts: a large chat or file read back a range
+// at a time (one written over while read refused), a manifest the target says is gone sealed anew, eviction checked and
+// committed under the config's lock, receipts found again only from listings read whole and from the newest of every
+// origin, and uploads taking the backup's shared rate.
+
+/// The bucket answering ranges as S3 does (206, `Content-Range`, an ETag), counting the ranges asked; past
+/// `change_after` of them its objects answer under another ETag (written over while read).
+struct HrRanges {
+  mut asked : Int
+  mut change_after : Int
+}
+
+fn hr_digits(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() { n = n * 10 + (s.code_unit_at(i) - 48) }
+  n
+}
+
+fn hr_range_send(objects : Map[String, Bytes], r : HrRanges) -> (String, String, Map[String, String], Bytes) -> Result[station_replica::S3HttpResponse, String] {
+  fn(method : String, url : String, h : Map[String, String], _b : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let base = "http://127.0.0.1:9000/kept/"
+    debug_assert(method == "GET", "the archive is only read")
+    let key = if url.starts_with(base) { url.slice(base.length(), url.length()) } else { url }
+    let body = match objects.get(key) {
+      Some(b) => b
+      None => return Ok(station_replica::S3HttpResponse::{ status: 404, headers: Map::new(), body: Bytes::new(0) })
+    }
+    let range = match h.get("range") { Some(v) => v; None => return Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: body }) }
+    r.asked += 1
+    let spec = range.slice(6, range.length())
+    let dash = spec.index_of("-")
+    let start = hr_digits(spec.slice(0, dash))
+    let want_end = hr_digits(spec.slice(dash + 1, spec.length()))
+    let end = if want_end >= body.length() { body.length() - 1 } else { want_end }
+    let out = Bytes::new(end - start + 1)
+    for i in start..<(end + 1) { out[i - start] = body[i] }
+    let headers : Map[String, String] = Map::new()
+    headers.set("content-range", "bytes " + start.to_string() + "-" + end.to_string() + "/" + body.length().to_string())
+    headers.set("etag", if r.change_after > 0 && r.asked > r.change_after { "\"e2\"" } else { "\"e1\"" })
+    Ok(station_replica::S3HttpResponse::{ status: 206, headers: headers, body: out })
+  }
+}
+
+test "cloud hardening: a large chat and file come back a range at a time, never in one answer" {
+  let f = cb_fixture()
+  let r = HrRanges::{ asked: 0, change_after: 0 }
+  match cloud_bring_back(f.root, CB_ORIGIN, f.db, [cb_target()], hr_range_send(f.objects, r), 9L, "s1", true, true, range_bytes=64) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  debug_assert(r.asked > 4, "read in ranges: " + r.asked.to_string())
+  debug_assert(cb_count(f.db, "SELECT COUNT(*) AS c FROM entries WHERE thread = 1") == 3, "every entry back")
+  match station_sys::read_file_strict(f.upload) { Ok(b) => debug_assert(b.to_string() == "a picture", "file sent"); Err(_) => panic("no file sent") }
+  f.db.close()
+}
+
+test "cloud hardening: an object written over while its ranges are read is refused, nothing put back or half-written" {
+  let f = cb_fixture()
+  let r = HrRanges::{ asked: 0, change_after: 1 }
+  match cloud_bring_back(f.root, CB_ORIGIN, f.db, [cb_target()], hr_range_send(f.objects, r), 9L, "s1", true, true, range_bytes=64) {
+    Ok(_) => panic("an object that changed while it was read was taken")
+    Err(e) => debug_assert(e.contains("changed while it was read"), e)
+  }
+  debug_assert(cb_count(f.db, "SELECT COUNT(*) AS c FROM entries WHERE thread = 1") == 1, "nothing put back")
+  debug_assert(cb_count(f.db, "SELECT COUNT(*) AS c FROM threads WHERE cloud_evicted_at IS NOT NULL") == 1, "still in its archive")
+  let left = match station_sys::read_dir(f.root + "/replica") { Some(n) => n; None => [] }
+  debug_assert(left.length() == 0, "no scratch file left")
+  f.db.close()
+}
+
+test "cloud hardening: a manifest gone (404) marks its receipt stale and is sealed anew; refused or unreached leaves it" {
+  for mode in ["refused", "offline", "missing"] {
+    let rig = CaRig::new()
+    let (tr, _, _) = rig.add_archived("s1", 1L, 1000L, "rt-1")
+    let cloud = rig.cloud()
+    rig.now_ref[0] = 1000L + 2L * CLOUD_DAY_MS
+    let _ = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+    rig.now_ref[0] = 1000L + 16L * CLOUD_DAY_MS
+    let manifest = match rig.db.first("SELECT manifest_key AS m FROM cloud_archives", []) { Ok(Some(r)) => match r.get("m") { Some(base_codec::Json::Str(s)) => s; _ => "" }; _ => "" }
+    rig.bucket.head_mode = mode
+    match cloud.evict_now(rig.db, "s1") { Ok(v) => debug_assert(!v, "kept: " + mode); Err(_) => () }
+    debug_assert(station_sys::lstat_raw(tr).is_some(), "on the disk: " + mode)
+    let stale = cb_count(rig.db, "SELECT COUNT(*) AS c FROM cloud_archives WHERE has_transcripts = 0")
+    debug_assert(stale == (if mode == "missing" { 1 } else { 0 }), "stale only for a 404: " + mode)
+    rig.bucket.head_mode = "ok"
+    if mode == "missing" {
+      let _ = rig.bucket.objects.remove(manifest)
+      let d = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(d.sealed == 1 && d.evicted == 1, "sealed anew, then let go")
+    }
+    rig.db.close()
+    ca_cleanup(rig.root)
+  }
+}
+
+test "cloud hardening: the last check of its target and the eviction's transaction run under the config's lock" {
+  let rig = CaRig::new()
+  let (tr, _, _) = rig.add_archived("s1", 1L, 1000L, "rt-1")
+  let held : Array[String] = []
+  // (a settings change holds the lock and changes the target: what runs under it finds none to let go to)
+  let refused = rig.cloud(config_held=fn(_ : () -> Result[Bool, String]) -> Result[Bool, String] {
+    held.push("lock")
+    held.push("unlock")
+    Ok(false)
+  })
+  rig.now_ref[0] = 1000L + 2L * CLOUD_DAY_MS
+  let _ = match refused.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  rig.now_ref[0] = 1000L + 16L * CLOUD_DAY_MS
+  match refused.evict_now(rig.db, "s1") { Ok(v) => debug_assert(!v, "not let go"); Err(e) => panic(e) }
+  debug_assert(held == ["lock", "unlock"] && station_sys::lstat_raw(tr).is_some(), "nothing let go outside the lock")
+  held.clear()
+  let locked = rig.cloud(config_held=fn(g : () -> Result[Bool, String]) -> Result[Bool, String] {
+    held.push("lock")
+    let r = g()
+    held.push(if cb_count(rig.db, "SELECT COUNT(*) AS c FROM sessions WHERE cloud_evicted_at IS NOT NULL") == 1 { "evicted" } else { "kept" })
+    held.push("unlock")
+    r
+  })
+  match locked.evict_now(rig.db, "s1") { Ok(v) => debug_assert(v, "let go"); Err(e) => panic(e) }
+  debug_assert(held == ["lock", "evicted", "unlock"], "let go inside the lock")
+  debug_assert(station_sys::lstat_raw(tr).is_none(), "its transcript gone after")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "cloud hardening: receipts found again only from a listing read whole, the newest origin's archive standing" {
+  let rig = CaRig::new()
+  let _ = rig.add_archived("s1", 1L, 1000L, "rt-1")
+  // (sealed by the station before last, then, gone on, by the last one, which let it go)
+  let old = rig.cloud(origin="st-old")
+  rig.now_ref[0] = 1000L + 2L * CLOUD_DAY_MS
+  match old.seal(rig.db, "s1", "r2") { Ok(_) => (); Err(e) => panic(e) }
+  cb_run(rig.db, "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (1, 3, 'message', 'm3-s1', 'person', 'lin@example.com', 'more', 3)")
+  rig.now_ref[0] = rig.now_ref[0] + 1000L
+  let newer = rig.cloud(origin="st-new")
+  match newer.seal(rig.db, "s1", "r2") { Ok(_) => (); Err(e) => panic(e) }
+  match newer.evict_now(rig.db, "s1") { Ok(v) => debug_assert(v, "let go"); Err(e) => panic(e) }
+  cb_run(rig.db, "DELETE FROM cloud_archives")
+  // (restored on a third station; its target's listing fails at first)
+  let third = rig.cloud(origin="st-third", formerly=["st-old", "st-new"])
+  rig.bucket.fail_lists = true
+  let lists = rig.bucket.lists
+  match third.recover_receipts(rig.db) { Ok(n) => debug_assert(n == 0, "nothing read"); Err(e) => panic(e) }
+  debug_assert(rig.bucket.lists > lists, "listed")
+  rig.bucket.fail_lists = false
+  let lists2 = rig.bucket.lists
+  match third.recover_receipts(rig.db) { Ok(n) => debug_assert(n == 1, "found again"); Err(e) => panic(e) }
+  debug_assert(rig.bucket.lists > lists2, "searched again at once: a listing not read whole is not taken for searched")
+  debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM cloud_archives WHERE origin = 'st-new'") == 1, "the newest archive, not the older one listed first")
+  let targets = ca_backup_cfg(true, true, 15, "kept").s3
+  debug_assert(cloud_bring_back(rig.root, "st-third", rig.db, targets, rig.bucket.send("kept"), rig.now_ref[0], "s1", true, true).is_ok(), "brought back")
+  debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM entries WHERE thread = 1") == 3, "all three back")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "cloud hardening: uploads take the backup's one shared rate" {
+  let rig = CaRig::new()
+  let _ = rig.add_archived("s1", 1L, 1000L, "rt-1")
+  let taken : Array[Int] = []
+  let cloud = rig.cloud(pace=fn() -> Option[station_replica::S3Pace] {
+    Some(station_replica::S3Pace::{
+      take_wait: fn(n : Int, _c : Double, _at : Double, _r : Array[station_replica::RttSample]) -> Double {
+        taken.push(n)
+        0.0
+      },
+      rate: fn() -> Double { 1000000.0 },
+      now_ms: fn() -> Double { 0.0 },
+      rtts: fn() -> Array[station_replica::RttSample] { [] },
+      sleep: fn(_ : Double) -> Bool { true },
+    })
+  })
+  rig.now_ref[0] = 1000L + 2L * CLOUD_DAY_MS
+  let d = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(d.sealed == 1 && taken.length() > 0, "paced: " + taken.length().to_string())
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "cloud hardening: one manifest not read holds up no other receipt, and an archive older than what is kept is none" {
+  let rig = CaRig::new()
+  let _ = rig.add_archived("s1", 1L, 1000L, "rt-1")
+  let _ = rig.add_archived("s2", 2L, 1001L, "rt-2")
+  let cloud = rig.cloud(origin="st")
+  rig.now_ref[0] = 1001L + 16L * CLOUD_DAY_MS
+  let d = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(d.evicted == 2, "both let go")
+  // (a manifest under the same prefix that answers 404 to its GET, and one that is no archive at all)
+  let key = base_codec::hex_decode(CB_KEY_HEX).unwrap_or(Bytes::new(0))
+  let base = station_replica::cloud_archive_base(key, "stillfail-backup", "ws", "st")
+  rig.bucket.objects.set(base + "/conv/gone/manifest.json.enc", "x".to_bytes())
+  rig.bucket.missing.set(base + "/conv/gone/manifest.json.enc", true)
+  rig.bucket.objects.set(base + "/conv/junk/manifest.json.enc", "not sealed".to_bytes())
+  cb_run(rig.db, "DELETE FROM cloud_archives")
+  let restored = rig.cloud(origin="st-new", formerly=["st"])
+  match restored.recover_receipts(rig.db) { Ok(n) => debug_assert(n == 2, "both found again past the bad ones: " + n.to_string()); Err(e) => panic(e) }
+  rig.db.close()
+  ca_cleanup(rig.root)
+
+  // (sealed by one station, gone on and sealed again by another that let it go; restored knowing only the first)
+  let rig2 = CaRig::new()
+  let _ = rig2.add_archived("s1", 1L, 1000L, "rt-3")
+  rig2.now_ref[0] = 1000L + 2L * CLOUD_DAY_MS
+  match rig2.cloud(origin="st-old").seal(rig2.db, "s1", "r2") { Ok(_) => (); Err(e) => panic(e) }
+  cb_run(rig2.db, "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (1, 3, 'message', 'm3-s1', 'person', 'lin@example.com', 'more', 3)")
+  let newer = rig2.cloud(origin="st-new")
+  match newer.seal(rig2.db, "s1", "r2") { Ok(_) => (); Err(e) => panic(e) }
+  match newer.evict_now(rig2.db, "s1") { Ok(v) => debug_assert(v, "let go"); Err(e) => panic(e) }
+  cb_run(rig2.db, "DELETE FROM cloud_archives")
+  match rig2.cloud(origin="st-third", formerly=["st-old"]).recover_receipts(rig2.db) { Ok(n) => debug_assert(n == 0, "the older archive is not taken"); Err(e) => panic(e) }
+  debug_assert(cb_count(rig2.db, "SELECT COUNT(*) AS c FROM cloud_archives") == 0, "no receipt of an archive that lacks what is kept")
+  rig2.db.close()
+  ca_cleanup(rig2.root)
+}
+
+test "cloud hardening: a newer archive by a clock ahead that lacks what is kept stands in front of no older one that holds it" {
+  // (sealed first by a station whose clock ran ahead, the conversation then went on and was sealed and let go by one
+  // whose clock is right: restored knowing both, the right one's archive is found though the other's says it is newer)
+  let rig = CaRig::new()
+  let _ = rig.add_archived("s1", 1L, 1000L, "rt-4")
+  rig.now_ref[0] = 1000L + 30L * CLOUD_DAY_MS
+  match rig.cloud(origin="st-ahead").seal(rig.db, "s1", "r2") { Ok(_) => (); Err(e) => panic(e) }
+  cb_run(rig.db, "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (1, 3, 'message', 'm3-s1', 'person', 'lin@example.com', 'more', 3)")
+  rig.now_ref[0] = 1000L + 2L * CLOUD_DAY_MS
+  let right = rig.cloud(origin="st-right")
+  match right.seal(rig.db, "s1", "r2") { Ok(_) => (); Err(e) => panic(e) }
+  match right.evict_now(rig.db, "s1") { Ok(v) => debug_assert(v, "let go"); Err(e) => panic(e) }
+  cb_run(rig.db, "DELETE FROM cloud_archives")
+  match rig.cloud(origin="st-third", formerly=["st-ahead", "st-right"]).recover_receipts(rig.db) {
+    Ok(n) => debug_assert(n == 1, "the archive that holds it found: " + n.to_string())
+    Err(e) => panic(e)
+  }
+  debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM cloud_archives WHERE origin = 'st-right'") == 1, "the right clock's archive, not the newer-seeming one")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}

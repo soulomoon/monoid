@@ -1,0 +1,1146 @@
+// Handover state carry (`Secrets.carried()` / `Secrets.carry()`), legacy grant signer
+// attribution recovery, live lock recheck, O(1) per-session grant index, and `previousGone`
+// handover barrier (`station/src/vault/secrets.ts`, `station/src/vault/keeper.ts`).
+
+import "base_codec"
+import "host_runtime"
+import "jscase"
+import "lock"
+import "sql_db"
+import "station_rules_bridge"
+import "station_vault"
+
+// --- previousGone handover barrier ---
+
+fn VaultActor::wake_previous_waiters(self : VaultActor, _ok : Bool) -> Unit {
+  self.handover.previous_gone_ch.close()
+}
+
+/// Unified handover freeze guard shared by all production write entry points that create or
+/// mutate in-memory handover state (`held`, pending boxes, `unsaved`). Callers MUST invoke
+/// this while holding `self.held.lock()` (same lock boundary as `carried_json()`).
+fn VaultActor::handover_frozen_err(self : VaultActor) -> Result[Unit, GrantError] {
+  if self.handover.frozen.load() != 0 {
+    return Err(Refused(503, "station handover in progress"))
+  }
+  Ok(())
+}
+
+/// Signal that the previous station process has exited (`previousGone` resolved).
+fn VaultActor::mark_previous_gone(self : VaultActor) -> Unit {
+  self.handover.previous_gone.store(1)
+  self.handover.previous_gone_ch.close()
+}
+
+/// Wait until `previousGone` resolves or `stop` is cancelled. Returns `true` when
+/// the previous station is gone, `false` if cancelled/stopped first.
+fn VaultActor::wait_previous_gone(self : VaultActor, stop : host_runtime::CancelToken) -> Bool {
+  while true {
+    if self.handover.previous_gone.load() != 0 {
+      return !host_runtime::cancelled(stop) && !host_runtime::cancelled(self.stop)
+    }
+    if host_runtime::cancelled(stop) || host_runtime::cancelled(self.stop) {
+      return false
+    }
+    match self.handover.previous_gone_ch.recv_timeout(20L) {
+      Ok(None) => return self.handover.previous_gone.load() != 0 && !host_runtime::cancelled(stop) && !host_runtime::cancelled(self.stop)
+      _ => ()
+    }
+  }
+  false
+}
+
+/// Plain grant claim that waits on `previousGone` before spending a restored `once` grant,
+/// preventing an overlapping pre-handover station from double-spending the same one-use grant
+/// (`station/test/vault-once-handover.test.ts`).
+fn VaultActor::claim_plain_checked(
+  self : VaultActor,
+  db : sql_db::Db,
+  caller : Caller,
+  home : String,
+  id : String,
+  mode : String,
+  now : Int64,
+  plain_allowed : () -> Bool,
+  browser_resume : Bool = false,
+  grant_ws : String = "",
+  stop : Option[host_runtime::CancelToken] = None,
+) -> Result[RunGrant, GrantError] {
+  if self.handover.previous_gone.load() == 0 && !browser_resume {
+    let target_ws = if grant_ws != "" { grant_ws } else { caller.workspace }
+    let needs_wait = match db.first("SELECT body FROM vault_grants WHERE ws=? AND id=?", [text(target_ws), text(id)]) {
+      Ok(Some(row)) => match base_codec::json_parse(row_text(row, "body")) {
+        Ok(stored) => {
+          let g = base_codec::json_get(stored, "grant").unwrap_or(base_codec::json_null())
+          field(g, "scope") == "once" && integer(stored, "uses").unwrap_or(-1L) == 0L
+        }
+        Err(_) => false
+      }
+      _ => false
+    }
+    if needs_wait {
+      let req_stop = stop.unwrap_or(self.stop)
+      if !self.wait_previous_gone(req_stop) {
+        return Err(Refused(499, "vault stopped"))
+      }
+    }
+  }
+  claim_plain(db, caller, home, id, mode, now, plain_allowed, browser_resume=browser_resume, grant_ws=grant_ws)
+}
+
+// --- O(1) per-session held grant index (keeper.ts `#heldBySession` + `#heldOrder`) ---
+
+/// Unified write entry point for storing a granted lease into `held` and maintaining
+/// the O(1) `by_session` + `held_order` indexes atomically (caller holds `self.held.lock()`).
+fn VaultActor::store_held_grant(
+  self : VaultActor,
+  entries : Map[String, Held],
+  key : String,
+  lease : Lease,
+  until : Int64,
+  uses : Int,
+) -> Unit {
+  let prev_session = match entries.get(key) {
+    Some(Granted(old_g, _, _)) => old_g.session
+    _ => ""
+  }
+  entries.set(key, Held::Granted(lease, until, uses))
+  self.index_held_grant(key, lease.session, prev_session=prev_session)
+}
+
+fn VaultActor::index_held_grant(self : VaultActor, key : String, session : String, prev_session : String = "") -> Unit {
+  if session == "" { return }
+  let order = self.handover.held_order.lock()
+  let pos = match order.get(key) {
+    Some(seq) => seq
+    None => {
+      let seq = self.handover.next_order.fetch_add(1).to_int64()
+      order.set(key, seq)
+      seq
+    }
+  }
+  let by = self.handover.by_session.lock()
+  if prev_session != "" && prev_session != session {
+    match by.get(prev_session) {
+      Some(xs) => {
+        let kept : Array[String] = []
+        for x in xs { if x != key { kept.push(x) } }
+        if kept.length() == 0 { let _ = by.remove(prev_session) } else { by.set(prev_session, kept) }
+      }
+      None => ()
+    }
+  }
+  match by.get(session) {
+    None => by.set(session, [key])
+    Some(xs) => {
+      if !xs.contains(key) {
+        let next : Array[String] = []
+        let mut inserted = false
+        for other in xs {
+          let other_pos = order.get(other).unwrap_or(9223372036854775807L)
+          if !inserted && other_pos > pos {
+            next.push(key)
+            inserted = true
+          }
+          next.push(other)
+        }
+        if !inserted { next.push(key) }
+        by.set(session, next)
+      }
+    }
+  }
+  self.handover.by_session.unlock()
+  self.handover.held_order.unlock()
+}
+
+fn VaultActor::unindex_held_grant(self : VaultActor, key : String, session : String) -> Unit {
+  let order = self.handover.held_order.lock()
+  let _ = order.remove(key)
+  let by = self.handover.by_session.lock()
+  if session != "" {
+    match by.get(session) {
+      Some(xs) => {
+        let kept : Array[String] = []
+        for x in xs { if x != key { kept.push(x) } }
+        if kept.length() == 0 { let _ = by.remove(session) } else { by.set(session, kept) }
+      }
+      None => ()
+    }
+  }
+  self.handover.by_session.unlock()
+  self.handover.held_order.unlock()
+}
+
+fn split_held_key(key : String) -> (String, String) {
+  let parts = key.split(":")
+  if parts.length() >= 2 {
+    let ws = parts[0]
+    let id = key.slice(ws.length() + 1, key.length())
+    (ws, id)
+  } else {
+    ("", key)
+  }
+}
+
+/// Whether `session` holds any grant in memory (including exhausted one-use grants until session end).
+/// Strictly O(1) in other sessions (`keeper.ts` `holds`).
+fn VaultActor::holds_session(self : VaultActor, session : String) -> Bool {
+  if session == "" { return false }
+  let by = self.handover.by_session.lock()
+  let has = match by.get(session) {
+    Some(xs) => xs.length() > 0
+    None => false
+  }
+  self.handover.by_session.unlock()
+  has
+}
+
+/// Active grant request IDs held by `session` in original insertion order, pruning expired entries
+/// and skipping exhausted `once` grants (while keeping them in `holds_session`).
+/// Strictly O(1) in other sessions (`keeper.ts` `held`).
+fn VaultActor::held_for_session(self : VaultActor, session : String, now : Int64) -> Array[String] {
+  if session == "" { return [] }
+  let by = self.handover.by_session.lock()
+  let snap : Array[String] = match by.get(session) {
+    Some(xs) => {
+      let copy : Array[String] = []
+      for k in xs { copy.push(k) }
+      copy
+    }
+    None => []
+  }
+  self.handover.by_session.unlock()
+  if snap.length() == 0 { return [] }
+  let out : Array[String] = []
+  let expired : Array[String] = []
+  let entries = self.held.lock()
+  for k in snap {
+    match entries.get(k) {
+      Some(Granted(g, until, uses)) if g.session == session => {
+        if until <= now {
+          let _ = entries.remove(k)
+          expired.push(k)
+        } else if !(g.once && uses != 0) {
+          let (_, id) = split_held_key(k)
+          out.push(id)
+        }
+      }
+      _ => expired.push(k)
+    }
+  }
+  self.held.unlock()
+  for k in expired {
+    self.unindex_held_grant(k, session)
+  }
+  out
+}
+
+// --- Secrets.carried() export & Secrets.carry() import ---
+
+fn lease_secret_json(g : Lease) -> base_codec::Json {
+  let kind = if g.mode == "ssh" {
+    "ssh_key"
+  } else if g.mode == "file" {
+    "file"
+  } else if g.mode == "browser" {
+    "browser"
+  } else if g.username != "" {
+    "login"
+  } else {
+    "token"
+  }
+  let fields : Array[(String, base_codec::Json)] = []
+  match kind {
+    "ssh_key" => fields.push(("private_key", text(g.secret)))
+    "file" => {
+      fields.push(("content", text(g.secret)))
+      if g.filename != "" { fields.push(("filename", text(g.filename))) }
+    }
+    "browser" => fields.push(("cookies", text(g.secret)))
+    "login" => {
+      fields.push(("password", text(g.secret)))
+      if g.username != "" { fields.push(("username", text(g.username))) }
+    }
+    _ => fields.push(("value", text(g.secret)))
+  }
+  base_codec::json_obj([
+    ("kind", text(kind)),
+    ("name", text(g.item)),
+    ("fields", base_codec::json_obj(fields)),
+  ])
+}
+
+/// Export in-memory vault state (pending boxes, granted leases with signer attribution, and staged unsaved
+/// secrets with scopes) in Node `SecretsCarried` wire format for launcher handover.
+/// Returns `None` when nothing is held so `"vault"` can be omitted on empty handovers.
+pub fn VaultActor::carried_json(self : VaultActor) -> Option[base_codec::Json] {
+  let boxes : Array[base_codec::Json] = []
+  let held_arr : Array[base_codec::Json] = []
+  let order = self.handover.held_order.lock()
+  let seq_to_key : Map[Int64, String] = Map::new()
+  let seqs : Array[Int64] = []
+  for k in order.keys() {
+    match order.get(k) {
+      Some(seq) => {
+        seq_to_key.set(seq, k)
+        seqs.push(seq)
+      }
+      None => ()
+    }
+  }
+  self.handover.held_order.unlock()
+  seqs.sort()
+  let ordered_keys : Array[String] = []
+  for seq in seqs {
+    match seq_to_key.get(seq) {
+      Some(k) => ordered_keys.push(k)
+      None => ()
+    }
+  }
+
+  let entries = self.held.lock()
+  // Atomically freeze in-memory locked grant consumption at snapshot time so the outgoing
+  // station cannot double-spend a `once` lease after exporting `carried_json()`.
+  self.handover.frozen.store(1)
+  // Export pending boxes first (deterministic sorted order).
+  let all_keys : Array[String] = []
+  for k in entries.keys() { all_keys.push(k) }
+  all_keys.sort()
+  for k in all_keys {
+    match entries.get(k) {
+      Some(Pending(priv_str, until)) => {
+        let (ws, id) = split_held_key(k)
+        let b64 = base_codec::base64_encode(priv_str.to_bytes())
+        boxes.push(base_codec::json_arr([text(id), text(b64), text(ws), base_codec::json_int64(until)]))
+      }
+      _ => ()
+    }
+  }
+  // Export granted leases in exact insertion order (`held_order`), falling back to any unindexed keys.
+  let seen_held : Map[String, Bool] = Map::new()
+  let emit_held = fn(k : String) -> Unit {
+    if seen_held.contains(k) { return }
+    match entries.get(k) {
+      Some(Granted(g, until, uses)) => {
+        seen_held.set(k, true)
+        let (ws, id) = split_held_key(k)
+        let req_fields : Array[(String, base_codec::Json)] = [
+          ("ws", text(ws)),
+          ("id", text(id)),
+          ("vault", text(g.vault)),
+          ("item", text(g.item)),
+          ("session", text(g.session)),
+          ("chat", text("")),
+          ("mode", text(g.mode)),
+          ("hosts", strings(g.hosts.to_array())),
+          ("reason", text("")),
+          ("at", base_codec::json_int64(0L)),
+          ("box", text("")),
+          ("status", text("granted")),
+        ]
+        if g.cross_ws != "" {
+          req_fields.push(("owner", text(g.cross_owner)))
+          req_fields.push(("cross", base_codec::json_obj([("workspace", text(g.cross_ws))])))
+        }
+        if g.run_on != "" && g.run_on_name != "" {
+          req_fields.push(("runOn", base_codec::json_obj([("id", text(g.run_on)), ("name", text(g.run_on_name))])))
+        }
+        let grant_fields : Array[(String, base_codec::Json)] = [
+          ("v", base_codec::json_int(1)),
+          ("ws", text(ws)),
+          ("request", text(id)),
+          ("vault", text(g.vault)),
+          ("item", text(g.item)),
+          ("mode", text(g.mode)),
+          ("hosts", strings(g.hosts.to_array())),
+          ("scope", text(if g.scope_name != "" { g.scope_name } else if g.once { "once" } else { "hour" })),
+          ("exp", base_codec::json_int64(if g.exp > 0L { g.exp } else { until })),
+          ("secret", text("")),
+          ("at", base_codec::json_int64(g.at)),
+        ]
+        if g.cross_ws != "" {
+          grant_fields.push(("sourceWs", text(g.cross_ws)))
+        }
+        if g.idle_sec > 0L {
+          grant_fields.push(("timeout", base_codec::json_obj([("kind", text("idle")), ("seconds", base_codec::json_int64(g.idle_sec))])))
+        }
+        let entry_fields : Array[(String, base_codec::Json)] = [
+          ("request", base_codec::json_obj(req_fields)),
+          ("grant", base_codec::json_obj(grant_fields)),
+          ("secret", lease_secret_json(g)),
+          ("uses", base_codec::json_int(uses)),
+          ("until", base_codec::json_int64(until)),
+        ]
+        if g.signer != "" && g.device != "" && g.sign_key != "" {
+          entry_fields.push(("signer", base_codec::json_obj([
+            ("sub", text(g.signer)),
+            ("device", text(g.device)),
+            ("signKey", text(g.sign_key)),
+          ])))
+        }
+        held_arr.push(base_codec::json_obj(entry_fields))
+      }
+      _ => ()
+    }
+  }
+  for k in ordered_keys { emit_held(k) }
+  for k in all_keys { emit_held(k) }
+
+  // Export staged unsaved secrets grouped by request id with their scopes under the SAME
+  // `self.held` lock boundary so `(boxes, held, unsaved)` form one atomic handover snapshot.
+  let unsaved_arr : Array[base_codec::Json] = []
+  let staged = self.unsaved.lock()
+  let by_id_fields : Map[String, base_codec::Json] = Map::new()
+  let by_id_scopes : Map[String, Array[base_codec::Json]] = Map::new()
+  let ids : Array[String] = []
+  for key in staged.keys() {
+    let (k_ws, req_id) = split_unsaved_key(key)
+    let (owner, raw_fields) = unsaved_unpack(staged.get(key).unwrap_or(""))
+    if !by_id_fields.contains(req_id) {
+      let parsed = match base_codec::json_parse(raw_fields) { Ok(v) => v; Err(_) => continue }
+      by_id_fields.set(req_id, parsed)
+      ids.push(req_id)
+    }
+    if k_ws != "" && owner != "" {
+      let scope_obj = base_codec::json_obj([("ws", text(k_ws)), ("owner", text(owner))])
+      match by_id_scopes.get(req_id) {
+        Some(xs) => xs.push(scope_obj)
+        None => by_id_scopes.set(req_id, [scope_obj])
+      }
+    }
+  }
+  self.unsaved.unlock()
+  self.held.unlock()
+  ids.sort()
+  for id in ids {
+    match by_id_fields.get(id) {
+      Some(fields_j) => match by_id_scopes.get(id) {
+        Some(scopes) if scopes.length() > 0 => unsaved_arr.push(base_codec::json_arr([text(id), fields_j, base_codec::json_arr(scopes)]))
+        _ => unsaved_arr.push(base_codec::json_arr([text(id), fields_j]))
+      }
+      None => ()
+    }
+  }
+
+  if boxes.length() == 0 && held_arr.length() == 0 && unsaved_arr.length() == 0 {
+    return None
+  }
+  Some(base_codec::json_obj([
+    ("keeper", base_codec::json_obj([
+      ("boxes", base_codec::json_arr(boxes)),
+      ("held", base_codec::json_arr(held_arr)),
+    ])),
+    ("unsaved", base_codec::json_arr(unsaved_arr)),
+  ]))
+}
+
+// Recover approver attribution for a pre-Wave-6C-1 legacy encrypted grant carried without `signer`.
+// Strictly fail-closed: requires `grant.v == 1`, exact request/grant field binding (including `sourceWs`
+// vs `request.cross.workspace`), valid cryptographic `TAG_GRANT` signature, and a UNIQUE active authorized
+// `(sub, device)` in the live lock & vault (or cross-workspace owner). Any forgery, revocation, or
+// colliding `sign_key` across multiple authorized members returns `None` and drops the lease.
+fn recover_legacy_signer(
+  db : sql_db::Db,
+  lock_state : lock::LockState,
+  req : base_codec::Json,
+  grant : base_codec::Json,
+) -> Option[(String, String, String)] {
+  if integer(grant, "v") != Some(1L) { return None }
+  let ws = field(req, "ws")
+  let id = field(req, "id")
+  let vault_id = field(req, "vault")
+  let item_id = field(req, "item")
+  let mode = field(req, "mode")
+  if ws == "" || id == "" || vault_id == "" || item_id == "" || mode == "" { return None }
+  if field(grant, "ws") != ws || field(grant, "request") != id || field(grant, "vault") != vault_id || field(grant, "item") != item_id || field(grant, "mode") != mode {
+    return None
+  }
+  // Strict sourceWs / cross binding (aligned with station/src/vault/secrets.ts:738):
+  // distinguish absent field, wrong JSON type, and empty string.
+  let cross_ws = match base_codec::json_get(req, "cross") {
+    None => {
+      if base_codec::json_get(grant, "sourceWs").is_some() { return None }
+      ""
+    }
+    Some(Obj(fs)) => {
+      let cws = match base_codec::json_get(base_codec::json_obj(fs), "workspace") {
+        Some(Str(s)) if s != "" => s
+        _ => return None
+      }
+      match base_codec::json_get(grant, "sourceWs") {
+        Some(Str(gws)) if gws == cws => cws
+        _ => return None
+      }
+    }
+    _ => return None
+  }
+  let sig_key = match base_codec::json_get(grant, "sig") {
+    Some(s) => field(s, "key")
+    None => ""
+  }
+  if sig_key == "" { return None }
+  if !station_vault::record_signed_ok(station_rules_bridge::base_to_form(grant), station_vault::TAG_GRANT) {
+    return None
+  }
+  if lock_state.ws != ws { return None }
+
+  // Collect all active `(sub, device)` pairs in `lock_state` matching `sig_key` whose `sub` is a member.
+  let cand : Array[(String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  for dev_id in lock_state.devices.keys() {
+    match lock_state.devices.get(dev_id) {
+      Some(d) if d.kind == "app" && d.own && d.sign_key == Some(sig_key) && lock_state.members.contains(d.sub) => {
+        let dk = d.sub + "\x00" + d.id
+        if !seen.contains(dk) { seen.set(dk, true); cand.push((d.sub, d.id)) }
+      }
+      _ => ()
+    }
+  }
+  for ei in 0..<lock_state.extra_devices.length() {
+    let (d, extra_keys) = lock_state.extra_devices[ei]
+    if d.kind == "app" && d.own && lock_state.members.contains(d.sub) {
+      let key_ok = d.sign_key == Some(sig_key) || extra_keys.contains(sig_key)
+      if key_ok {
+        let dk = d.sub + "\x00" + d.id
+        if !seen.contains(dk) { seen.set(dk, true); cand.push((d.sub, d.id)) }
+      }
+    }
+  }
+
+  let matches : Array[(String, String)] = []
+  if cross_ws == "" {
+    let row = match db.first("SELECT body FROM vaults WHERE ws=? AND id=?", [text(ws), text(vault_id)]) {
+      Ok(Some(r)) => r
+      _ => return None
+    }
+    let vbody = match base_codec::json_parse(row_text(row, "body")) { Ok(v) => v; Err(_) => return None }
+    if base_codec::json_get(vbody, "deleted") is Some(Bool(true)) { return None }
+    let members = arr(vbody, "members")
+    for pair in cand {
+      if members.contains(pair.0) { matches.push(pair) }
+    }
+  } else {
+    let req_owner = jscase::lower(field(req, "owner").trim())
+    if req_owner == "" { return None }
+    for pair in cand {
+      match lock_state.members.get(pair.0) {
+        Some(m) if jscase::lower(m.email.trim()) == req_owner => matches.push(pair)
+        _ => ()
+      }
+    }
+  }
+  if matches.length() != 1 { return None }
+  Some((matches[0].0, matches[0].1, sig_key))
+}
+
+fn lock_device_active_for_lease(lock_state : lock::LockState, g : Lease) -> Bool {
+  if g.signer == "" || g.device == "" || g.sign_key == "" { return false }
+  if !lock_state.members.contains(g.signer) { return false }
+  match lock_state.devices.get(g.device) {
+    Some(d) if d.sub == g.signer && d.kind == "app" && d.own && d.sign_key == Some(g.sign_key) => return true
+    _ => ()
+  }
+  for ei in 0..<lock_state.extra_devices.length() {
+    let (d, extra_keys) = lock_state.extra_devices[ei]
+    if d.id == g.device && d.sub == g.signer && d.kind == "app" && d.own {
+      if d.sign_key == Some(g.sign_key) || extra_keys.contains(g.sign_key) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+/// Proactively re-check held encrypted grants (in `ws_filter`, or all workspaces when `None`)
+/// against live lock/vault/item state, immediately evicting any revoked, expired, or invalid lease.
+fn VaultActor::recheck_locked(
+  self : VaultActor,
+  ws_filter : Option[String],
+  lock_for : (String) -> Option[lock::LockState],
+  now : Int64,
+) -> Int {
+  let db = match sql_db::Db::attach(self.path, wait_ms=2000) {
+    Ok(d) => d
+    Err(_) => return 0
+  }
+  let evicted : Array[(String, String)] = []
+  let entries = self.held.lock()
+  let keys : Array[String] = []
+  for k in entries.keys() { keys.push(k) }
+  for k in keys {
+    match entries.get(k) {
+      Some(Granted(g, until, _)) => {
+        let (ws, _) = split_held_key(k)
+        match ws_filter {
+          Some(w) if w != ws && w != g.cross_ws => continue
+          _ => ()
+        }
+        let mut keep = until > now
+        if keep && g.vault != "plain" {
+          match lock_for(ws) {
+            Some(ls) if ls.ws == ws => {
+              if !lock_device_active_for_lease(ls, g) {
+                keep = false
+              } else if g.cross_ws == "" {
+                // Verify vault still exists, is not deleted, and signer is still a member.
+                match db.first("SELECT body FROM vaults WHERE ws=? AND id=?", [text(ws), text(g.vault)]) {
+                  Ok(Some(r)) => match base_codec::json_parse(row_text(r, "body")) {
+                    Ok(vb) => {
+                      if base_codec::json_get(vb, "deleted") is Some(Bool(true)) || !arr(vb, "members").contains(g.signer) {
+                        keep = false
+                      }
+                    }
+                    Err(_) => keep = false
+                  }
+                  _ => keep = false
+                }
+              }
+            }
+            _ => keep = false
+          }
+        }
+        if !keep {
+          let _ = entries.remove(k)
+          evicted.push((k, g.session))
+        }
+      }
+      _ => ()
+    }
+  }
+  self.held.unlock()
+  db.close()
+  for pair in evicted {
+    self.unindex_held_grant(pair.0, pair.1)
+  }
+  evicted.length()
+}
+
+/// Import carried in-memory vault state from a previous station process (`Secrets.carry()`).
+/// Enforces strict fail-closed attribution for encrypted grants (recovering unique verified
+/// pre-Wave-6C-1 signers only when cryptographically valid and unambiguous), immediately
+/// rechecks against live locks, stages carried unsaved secrets (scoped or legacy unscoped),
+/// and reconciles carried saves once `previousGone` resolves.
+fn VaultActor::carry_json(
+  self : VaultActor,
+  carried : base_codec::Json,
+  lock_for : (String) -> Option[lock::LockState],
+  now : Int64,
+) -> Unit {
+  let db = match sql_db::Db::attach(self.path, wait_ms=2000) {
+    Ok(d) => d
+    Err(_) => return
+  }
+  let keeper = base_codec::json_get(carried, "keeper").unwrap_or(base_codec::json_null())
+  // 1. Carry pending request boxes.
+  match base_codec::json_get(keeper, "boxes") {
+    Some(Arr(boxes)) => {
+      let entries = self.held.lock()
+      for item in boxes {
+        match item {
+          Arr(xs) if xs.length() >= 2 => {
+            let id = match xs[0] { Str(s) => s; _ => "" }
+            let priv_b64 = match xs[1] { Str(s) => s; _ => "" }
+            if id == "" || priv_b64 == "" { continue }
+            let priv_bytes = match base_codec::base64_decode(priv_b64) {
+              Some(b) if b.length() == 32 => b
+              _ => continue
+            }
+            let ws = if xs.length() >= 3 {
+              match xs[2] { Str(s) => s; _ => "" }
+            } else {
+              match db.first("SELECT ws FROM vault_requests WHERE id=? AND status='pending' LIMIT 1", [text(id)]) {
+                Ok(Some(r)) => row_text(r, "ws")
+                _ => ""
+              }
+            }
+            if ws == "" { continue }
+            let until = if xs.length() >= 4 {
+              match xs[3] { Num(n, _) => n.to_int64(); _ => now + 86400L }
+            } else {
+              now + 86400L
+            }
+            let key = held_key(ws, id)
+            if !entries.contains(key) {
+              entries.set(key, Held::Pending(priv_bytes.to_string(), until))
+            }
+          }
+          _ => ()
+        }
+      }
+      self.held.unlock()
+    }
+    _ => ()
+  }
+
+  // 2. Carry granted leases (with fail-closed signer attribution & legacy recovery).
+  let imported_sessions : Array[(String, String, String)] = []
+  match base_codec::json_get(keeper, "held") {
+    Some(Arr(held_list)) => {
+      let entries = self.held.lock()
+      for h in held_list {
+        let req = base_codec::json_get(h, "request").unwrap_or(base_codec::json_null())
+        let grant = base_codec::json_get(h, "grant").unwrap_or(base_codec::json_null())
+        let secret = base_codec::json_get(h, "secret").unwrap_or(base_codec::json_null())
+        let ws = field(req, "ws")
+        let id = field(req, "id")
+        let vault_id = field(req, "vault")
+        let item_id = field(req, "item")
+        let session = field(req, "session")
+        let mode = field(req, "mode")
+        if ws == "" || id == "" || vault_id == "" || session == "" || mode == "" { continue }
+        let exp = integer(grant, "exp").unwrap_or(0L)
+        let until = integer(h, "until").unwrap_or(exp)
+        if until <= now { continue }
+        let uses = integer(h, "uses").unwrap_or(0L).to_int()
+        let f = base_codec::json_get(secret, "fields").unwrap_or(base_codec::json_null())
+        let sec_val = match value_field(field(secret, "kind")) {
+          Some(k) => field(f, k)
+          None => ""
+        }
+        if sec_val == "" { continue }
+
+        let mut signer = ""
+        let mut device = ""
+        let mut sign_key = ""
+        if vault_id != "plain" {
+          let sig_obj = base_codec::json_get(h, "signer").unwrap_or(base_codec::json_null())
+          let s_sub = field(sig_obj, "sub")
+          let s_dev = field(sig_obj, "device")
+          let s_key = field(sig_obj, "signKey")
+          if s_sub != "" && s_dev != "" && s_key != "" {
+            signer = s_sub
+            device = s_dev
+            sign_key = s_key
+          } else {
+            let ls = match lock_for(ws) { Some(l) => l; None => continue }
+            match recover_legacy_signer(db, ls, req, grant) {
+              Some((r_sub, r_dev, r_key)) => {
+                signer = r_sub
+                device = r_dev
+                sign_key = r_key
+              }
+              None => continue
+            }
+          }
+        }
+        let cross_ws = match base_codec::json_get(req, "cross") {
+          Some(Obj(fs)) => field(base_codec::json_obj(fs), "workspace")
+          _ => ""
+        }
+        let cross_owner = if cross_ws != "" { jscase::lower(field(req, "owner")) } else { "" }
+        let (run_on_id, run_on_name) = match base_codec::json_get(req, "runOn") {
+          Some(Obj(rfs)) => {
+            let ro = base_codec::json_obj(rfs)
+            (field(ro, "id"), field(ro, "name"))
+          }
+          _ => ("", "")
+        }
+        let scope_name = field(grant, "scope")
+        let timeout_obj = base_codec::json_get(grant, "timeout").unwrap_or(base_codec::json_null())
+        let idle_sec = if field(timeout_obj, "kind") == "idle" { integer(timeout_obj, "seconds").unwrap_or(0L) } else { 0L }
+        let lease = Lease::{
+          vault: vault_id,
+          item: item_id,
+          cross_ws: cross_ws,
+          cross_owner: cross_owner,
+          scope_name: scope_name,
+          session: session,
+          mode: mode,
+          hosts: arr(grant, "hosts").to_imm(),
+          signer: signer,
+          device: device,
+          sign_key: sign_key,
+          filename: field(f, "filename"),
+          secret: sec_val,
+          username: field(f, "username"),
+          once: scope_name == "once",
+          idle_sec: idle_sec,
+          run_on: run_on_id,
+          run_on_name: run_on_name,
+          at: integer(grant, "at").unwrap_or(0L),
+          exp: integer(grant, "exp").unwrap_or(until),
+        }
+        let key = held_key(ws, id)
+        match entries.get(key) {
+          Some(Granted(old_g, old_until, old_uses)) => {
+            // Align with Node Keeper.carry: preserve existing held grant on collision; only merge
+            // `uses = max(old_uses, uses)` when all 6 identity fields of the same `once` grant match.
+            if old_g.once && lease.once
+            && old_g.session == lease.session
+            && old_g.vault == lease.vault
+            && old_g.item == lease.item
+            && old_g.mode == lease.mode
+            && old_g.at == lease.at
+            && old_g.exp == lease.exp {
+              let merged_uses = if old_uses > uses { old_uses } else { uses }
+              let merged_until = if old_until < until { old_until } else { until }
+              self.store_held_grant(entries, key, old_g, merged_until, merged_uses)
+            }
+          }
+          _ => self.store_held_grant(entries, key, lease, until, uses)
+        }
+      }
+      self.held.unlock()
+    }
+    _ => ()
+  }
+  let _ = imported_sessions
+
+  // 3. Immediately recheck carried grants against live locks & vaults.
+  let _ = self.recheck_locked(None, lock_for, now)
+
+  // 4. Carry staged unsaved secrets (scoped or legacy unscoped).
+  let mut added_saves = 0
+  match base_codec::json_get(carried, "unsaved") {
+    Some(Arr(unsaved_list)) => {
+      let staged = self.unsaved.lock()
+      let unscoped = self.handover.unscoped_saves.lock()
+      let pending_reconcile = self.handover.carried_saves.lock()
+      for entry in unsaved_list {
+        match entry {
+          Arr(xs) if xs.length() >= 2 => {
+            let id = match xs[0] { Str(s) => s; _ => "" }
+            if id == "" { continue }
+            let raw_fields = match xs[1] {
+              Obj(_) => base_codec::json_stringify(xs[1])
+              _ => continue
+            }
+            let mut had_scope = false
+            if xs.length() >= 3 {
+              match xs[2] {
+                Arr(scopes) => {
+                  for sc in scopes {
+                    let s_ws = field(sc, "ws")
+                    let s_owner = jscase::lower(field(sc, "owner").trim())
+                    if s_ws != "" && s_owner != "" {
+                      let k = unsaved_key(s_ws, id)
+                      if !staged.contains(k) {
+                        staged.set(k, unsaved_pack(s_owner, raw_fields))
+                      }
+                      had_scope = true
+                    }
+                  }
+                }
+                _ => ()
+              }
+            }
+            if !had_scope {
+              let k = unsaved_key("", id)
+              if !staged.contains(k) {
+                staged.set(k, unsaved_pack("", raw_fields))
+              }
+              unscoped.set(id, true)
+            }
+            if !pending_reconcile.contains(id) {
+              pending_reconcile.push(id)
+              added_saves += 1
+            }
+          }
+          _ => ()
+        }
+      }
+      self.handover.carried_saves.unlock()
+      self.handover.unscoped_saves.unlock()
+      self.unsaved.unlock()
+    }
+    _ => ()
+  }
+  if added_saves > 0 && self.handover.previous_gone.load() != 0 {
+    let _ = self.reconcile_carried_saves_in_db(db, lock_for)
+  }
+  db.close()
+}
+
+fn unsaved_pack(owner : String, raw_fields : String) -> String {
+  if owner == "" { raw_fields } else { owner + "\n" + raw_fields }
+}
+
+/// Reconcile carried unsaved saves against owners' current lock-verified device certificates once
+/// `previousGone` has resolved (`secrets.ts` `#waitForCarriedSaves` + `#reconcileCarriedSave`).
+/// Never deletes in-memory secrets or drains retry state on transient SQL errors or when a
+/// late-written request row has not yet appeared; only forgets saves explicitly confirmed settled.
+fn VaultActor::reconcile_carried_saves_in_db(
+  self : VaultActor,
+  db : sql_db::Db,
+  lock_for : (String) -> Option[lock::LockState],
+  on_told : Option[(String) -> Unit] = None,
+) -> Int {
+  if self.handover.previous_gone.load() == 0 {
+    return 0
+  }
+  // 1. Discover scopes for any legacy unscoped carried saves via one bounded recovery scan.
+  let unscoped = self.handover.unscoped_saves.lock()
+  let has_unscoped = unscoped.length() > 0
+  let unscoped_ids : Map[String, Bool] = Map::new()
+  for id in unscoped.keys() { unscoped_ids.set(id, true) }
+  self.handover.unscoped_saves.unlock()
+
+  let unscoped_err : Map[String, Bool] = Map::new()
+  if has_unscoped {
+    match pending_for_recovery(db) {
+      Err(_) => return 0
+      Ok(rec) => {
+        // Snapshot unscoped staged payloads before running per-row SQLite queries (never hold self.unsaved across DB I/O).
+        let unscoped_raw : Map[String, String] = Map::new()
+        let staged_snap = self.unsaved.lock()
+        for row in rec.rows {
+          if !unscoped_ids.contains(row.id) { continue }
+          let unscoped_key = unsaved_key("", row.id)
+          match staged_snap.get(unscoped_key) {
+            Some(v) => {
+              let (_, raw_fields) = unsaved_unpack(v)
+              unscoped_raw.set(row.id, raw_fields)
+            }
+            None => ()
+          }
+        }
+        self.unsaved.unlock()
+
+        let promoted : Array[(String, String, String)] = []
+        for row in rec.rows {
+          let raw_fields = match unscoped_raw.get(row.id) {
+            Some(v) => v
+            None => continue
+          }
+          let unscoped_key = unsaved_key("", row.id)
+          match db.first("SELECT body FROM vault_requests WHERE ws=? AND id=? AND status='pending'", [text(row.ws), text(row.id)]) {
+            Ok(Some(r)) => match base_codec::json_parse(row_text(r, "body")) {
+              Ok(body) => {
+                let owner = jscase::lower(field(body, "owner").trim())
+                if owner != "" && base_codec::json_get(body, "save") is Some(Obj(_)) {
+                  promoted.push((unsaved_key(row.ws, row.id), unsaved_pack(owner, raw_fields), unscoped_key))
+                }
+              }
+              Err(_) => ()
+            }
+            Ok(None) => ()
+            Err(_) => unscoped_err.set(row.id, true)
+          }
+        }
+
+        if promoted.length() > 0 {
+          let staged = self.unsaved.lock()
+          for item in promoted {
+            let (scoped_key, packed, ukey) = item
+            if !staged.contains(scoped_key) {
+              staged.set(scoped_key, packed)
+            }
+            let (_, uid) = split_unsaved_key(ukey)
+            if !unscoped_err.contains(uid) {
+              let _ = staged.remove(ukey)
+            }
+          }
+          self.unsaved.unlock()
+        }
+      }
+    }
+  }
+
+  // 2. Snapshot carried_saves in deterministic sorted ID order (re-queuing any item that hits a transient error).
+  let ids : Array[String] = []
+  let pending_reconcile = self.handover.carried_saves.lock()
+  for id in pending_reconcile { ids.push(id) }
+  pending_reconcile.clear()
+  self.handover.carried_saves.unlock()
+  if ids.length() == 0 { return 0 }
+  ids.sort()
+
+  let retry_ids : Array[String] = []
+  let keep_unscoped : Map[String, Bool] = Map::new()
+  let mut reconciled = 0
+  for req_id in ids {
+    if unscoped_err.contains(req_id) {
+      retry_ids.push(req_id)
+      keep_unscoped.set(req_id, true)
+      continue
+    }
+    // Collect matching scoped entries in self.unsaved for `req_id`.
+    let targets : Array[(String, String, String)] = []
+    let staged = self.unsaved.lock()
+    for key in staged.keys() {
+      let (k_ws, k_id) = split_unsaved_key(key)
+      if k_id == req_id && k_ws != "" {
+        let (owner, raw_fields) = unsaved_unpack(staged.get(key).unwrap_or(""))
+        if owner != "" { targets.push((k_ws, owner, raw_fields)) }
+      }
+    }
+    self.unsaved.unlock()
+
+    let mut found_pending = false
+    let mut explicitly_settled = false
+    let mut had_error = false
+    for target in targets {
+      let (ws, owner_email, raw_fields) = target
+      let staged_fields = match base_codec::json_parse(raw_fields) { Ok(v) => v; Err(_) => continue }
+      let row = match db.first("SELECT status, body FROM vault_requests WHERE ws=? AND id=?", [text(ws), text(req_id)]) {
+        Ok(Some(r)) => r
+        Ok(None) => continue
+        Err(_) => { had_error = true; continue }
+      }
+      if row_text(row, "status") != "pending" {
+        explicitly_settled = true
+        continue
+      }
+      let body = match base_codec::json_parse(row_text(row, "body")) { Ok(v) => v; Err(_) => continue }
+      if !(base_codec::json_get(body, "save") is Some(Obj(_))) || jscase::lower(field(body, "owner").trim()) != owner_email {
+        continue
+      }
+      found_pending = true
+      let ls = match lock_for(ws) { Some(l) if l.ws == ws => l; _ => continue }
+      let mut owner_sub = ""
+      for sub in ls.members.keys() {
+        match ls.members.get(sub) {
+          Some(m) if jscase::lower(m.email.trim()) == owner_email => { owner_sub = sub; break }
+          _ => ()
+        }
+      }
+      if owner_sub == "" { continue }
+      let owner_devs = locked_member_devices(ls, owner_sub)
+      if owner_devs.length() == 0 { continue }
+
+      let sealed_res = db.tx_err(fn(tx : sql_db::Db) -> Result[Option[base_codec::Json], GrantError] {
+        let fresh_row = match tx.first("SELECT body FROM vault_requests WHERE ws=? AND id=? AND status='pending'", [text(ws), text(req_id)]) {
+          Ok(Some(r)) => r
+          Ok(None) => return Ok(None)
+          Err(_) => return Err(Storage)
+        }
+        let fresh_raw = row_text(fresh_row, "body")
+        let fresh = from_row(fresh_row, "body")?
+        let sealed_arr = seal_save_for_devices(tx, ws, req_id, staged_fields, ls, owner_sub, owner_devs)?
+        let updated_fields : Array[(String, base_codec::Json)] = match fresh {
+          Obj(fs) => {
+            let copy : Array[(String, base_codec::Json)] = []
+            for kv in fs { copy.push(kv) }
+            copy
+          }
+          _ => return Ok(None)
+        }
+        base_codec::json_obj_set(updated_fields, "sealed", base_codec::json_arr(sealed_arr))
+        let updated = base_codec::json_obj(updated_fields)
+        let updated_raw = base_codec::json_stringify(updated)
+        if updated_raw == fresh_raw { return Ok(None) }
+        match write_request(tx, "UPDATE vault_requests SET body=?1 WHERE ws=?2 AND id=?3 AND status='pending' AND body=?4", [text(updated_raw), text(ws), text(req_id), text(fresh_raw)]) {
+          Ok(1) => Ok(Some(updated))
+          Ok(_) => Ok(None)
+          Err(_) => Err(Storage)
+        }
+      }, storage)
+      match sealed_res {
+        Ok(Some(updated)) => {
+          self.publish_reboxed_request(ws, req_id, updated)
+          match on_told { Some(f) => f(req_id); None => () }
+          reconciled += 1
+        }
+        Ok(None) => ()
+        Err(Storage) => had_error = true
+        Err(_) => ()
+      }
+    }
+
+    if had_error {
+      retry_ids.push(req_id)
+      if unscoped_ids.contains(req_id) { keep_unscoped.set(req_id, true) }
+    } else if !found_pending && explicitly_settled {
+      // Forget carried save ONLY when explicitly confirmed settled (never on missing/late-written row or SQL error).
+      let staged2 = self.unsaved.lock()
+      let drop_keys : Array[String] = []
+      for key in staged2.keys() {
+        let (_, k_id) = split_unsaved_key(key)
+        if k_id == req_id { drop_keys.push(key) }
+      }
+      for dk in drop_keys { let _ = staged2.remove(dk) }
+      self.unsaved.unlock()
+
+      let entries = self.held.lock()
+      let box_keys : Array[String] = []
+      for k in entries.keys() {
+        let (_, k_id) = split_held_key(k)
+        if k_id == req_id {
+          match entries.get(k) {
+            Some(Pending(_, _)) => box_keys.push(k)
+            _ => ()
+          }
+        }
+      }
+      for bk in box_keys { let _ = entries.remove(bk) }
+      self.held.unlock()
+    } else if !found_pending && !explicitly_settled {
+      // Late-written request row not yet visible: keep staged secret & unscoped marker intact for boxed_in_db / retry.
+      retry_ids.push(req_id)
+      if unscoped_ids.contains(req_id) { keep_unscoped.set(req_id, true) }
+    }
+  }
+
+  let unscoped2 = self.handover.unscoped_saves.lock()
+  for id in ids {
+    if !keep_unscoped.contains(id) { let _ = unscoped2.remove(id) }
+  }
+  self.handover.unscoped_saves.unlock()
+
+  if retry_ids.length() > 0 {
+    let pending2 = self.handover.carried_saves.lock()
+    for id in retry_ids {
+      if !pending2.contains(id) { pending2.push(id) }
+    }
+    self.handover.carried_saves.unlock()
+  }
+  reconciled
+}
+
+/// Bounded automatic retry for `reconcile_carried_saves_in_db` after transient SQL errors.
+fn VaultActor::reconcile_carried_saves_with_retry(
+  self : VaultActor,
+  db : sql_db::Db,
+  lock_for : (String) -> Option[lock::LockState],
+  on_retry : (Int) -> Unit,
+  max_attempts : Int = 5,
+  on_told : Option[(String) -> Unit] = None,
+) -> Int {
+  let mut total = 0
+  let attempts = if max_attempts < 1 { 1 } else { max_attempts }
+  for attempt in 0..<attempts {
+    total += self.reconcile_carried_saves_in_db(db, lock_for, on_told=on_told)
+    let pending = self.handover.carried_saves.lock()
+    let remaining = pending.length()
+    self.handover.carried_saves.unlock()
+    if remaining == 0 {
+      break
+    }
+    if attempt + 1 < attempts {
+      on_retry(attempt + 1)
+    }
+  }
+  total
+}
+
+/// Apply carried vault handover payload from the launcher using live workspace locks (including personal locks from SQLite).
+pub fn VaultDoor::carry_handover(self : VaultDoor, w : World, carried : base_codec::Json) -> Unit {
+  match sql_db::Db::attach(self.actor.path, wait_ms=2000) {
+    Ok(db) => {
+      let lock_for = fn(ws : String) -> Option[lock::LockState] { vault_lock(w, self.data, self.station, ws, db=Some(db)) }
+      self.actor.carry_json(carried, lock_for, clock_now_ms(w) / 1000L)
+      db.close()
+    }
+    Err(_) => {
+      let lock_for = fn(ws : String) -> Option[lock::LockState] { vault_lock(w, self.data, self.station, ws) }
+      self.actor.carry_json(carried, lock_for, clock_now_ms(w) / 1000L)
+    }
+  }
+}
+
+/// Signal that the previous station has exited (`previousGone`), releasing any waiting one-use
+/// grant claims and reconciling carried unsaved saves against current device box certificates.
+pub fn VaultDoor::finish_handover(self : VaultDoor, w : World) -> Unit {
+  self.actor.mark_previous_gone()
+  match sql_db::Db::attach(self.actor.path, wait_ms=2000) {
+    Ok(db) => {
+      let lock_for = fn(ws : String) -> Option[lock::LockState] { vault_lock(w, self.data, self.station, ws, db=Some(db)) }
+      let _ = self.actor.reconcile_carried_saves_with_retry(db, lock_for, fn(attempt : Int) -> Unit {
+        // timer: bounded retry backoff for transient SQL errors during carried-save handover reconciliation
+        sleep_ms(w, attempt * 25)
+      })
+      db.close()
+    }
+    Err(_) => ()
+  }
+}

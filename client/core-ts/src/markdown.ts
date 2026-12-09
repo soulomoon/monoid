@@ -72,6 +72,15 @@ export function olderMdKeys(key: string, from = MD_DRAWABLE_FROM): string[] {
   return out;
 }
 
+/// Older-reading trees returned provisionally while background `refreshMarkdown` replaces them with `MD_READING`.
+/// Current-reading trees are pure functions of `text` and never change once built.
+const provisionalMd = new WeakSet<Md>();
+
+/// Whether `md` is a provisional older-reading tree that may be replaced after background refresh.
+export function isProvisionalMarkdown(md: unknown): boolean {
+  return md !== null && typeof md === "object" && provisionalMd.has(md as Md);
+}
+
 /// The tree of `text`: read once while it is kept here (the latest texts, up to `KEPT_CHARS` of them), and, given
 /// `store`, once on the device: read from it where it was kept, else kept in it. Reading a chat's Markdown can dominate
 /// opening it (bench/chat-open.ts), so a chat opened after an app restart need not read it all again.
@@ -101,6 +110,7 @@ export function markdown(text: string, store?: MdStore, known?: string): Md {
         // Return the old tree without reading the text on the opening path. Do not put it in memory as the current
         // reading: the background reader replaces it and tells any view that showed it.
         store.refresh(text);
+        provisionalMd.add(previous);
         shaped.add(sharedValue(previous));
         return previous;
       } catch {

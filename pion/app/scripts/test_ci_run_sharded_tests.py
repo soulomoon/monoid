@@ -271,15 +271,18 @@ def main() -> int:
             return 1
         print("PASS 8/10: wasm32-only file before native test preserves exact index via [targets]+testmeta (exit 1)")
 
-        # 9) Known-fail tests are isolated into 1-test chunks so normal passing batches never re-run
+        # 9) Known-fail and heavy tests are isolated into 1-test chunks so normal passing batches never re-run
         sys.path.insert(0, SCRIPT_DIR)
         import ci_run_sharded_tests as runner_mod
-        sample_tests = [(i, f"t{i}") for i in range(6)]
-        chunks = runner_mod.build_chunks(sample_tests, 4, {"t1": {"expected_lines": ["x"]}, "t4": {"expected_lines": ["y"]}})
-        if chunks != [[(0, "t0"), (2, "t2"), (3, "t3"), (5, "t5")], [(1, "t1")], [(4, "t4")]]:
+        sample_tests = [(i, "f.pion", f"t{i}") for i in range(6)]
+        weighted_chunks = runner_mod.build_chunks(
+            sample_tests, 4, {"t1": {"expected_lines": ["x"]}, "t4": {"expected_lines": ["y"]}}
+        )
+        chunks = [c for _, c in weighted_chunks]
+        if chunks != [[(1, "t1")], [(4, "t4")], [(0, "t0"), (2, "t2"), (3, "t3"), (5, "t5")]]:
             sys.stderr.write(f"CASE 9 FAILED: unexpected chunks={chunks}\n")
             return 1
-        print("PASS 9/10: known-fail tests isolated into 1-test chunks without splitting normal batches")
+        print("PASS 9/12: known-fail tests isolated into 1-test chunks without splitting normal batches")
 
         # 10) --fps parsing, CLI validation (exit 2), and per-pass MBUI_TEST_FPS env propagation
         if runner_mod.parse_fps_list(None) != [None] or runner_mod.parse_fps_list("60, 120") != [60, 120]:
@@ -316,9 +319,169 @@ def main() -> int:
         if [(n, ok) for n, ok, _, _ in res_ok] != [("t0", True), ("t1", True)] or [(n, ok) for n, ok, _, _ in res_bad] != [("t0", False), ("t1", False)] or "wrong fps=60" not in res_bad[0][3]:
             sys.stderr.write(f"CASE 10 FAILED: res_ok={res_ok} res_bad={res_bad}\n")
             return 1
-        print("PASS 10/10: --fps parses/validates and propagates MBUI_TEST_FPS per pass (batch & fallback)")
+        print("PASS 10/12: --fps parses/validates and propagates MBUI_TEST_FPS per pass (batch & fallback)")
 
-    print("OK: all 10 ci_run_sharded_tests.py self-tests passed")
+        # 11) --weights-file LPT partitioning (exact disjoint union), heavy-singleton isolation, and invalid weight rejection
+        w_file = os.path.join(tmp, "weights.json")
+        json.dump(
+            {
+                "heavy_singleton_s": 15.0,
+                "tests": {"a.pion::t0": 80.0, "a.pion::t1": 50.0, "a.pion::t2": 40.0},
+                "files": {"a.pion": 5.0},
+            },
+            open(w_file, "w"),
+        )
+        hs, tw, fw = runner_mod.load_weights(w_file)
+        items = [(i, "a.pion", f"t{i}") for i in range(6)]
+        s1 = runner_mod.partition_tests(items, 1, 2, tw, fw)
+        s2 = runner_mod.partition_tests(items, 2, 2, tw, fw)
+        union_ids = sorted(x[0] for x in s1 + s2)
+        if union_ids != list(range(6)) or len(s1) + len(s2) != 6:
+            sys.stderr.write(f"CASE 11 FAILED: LPT partition lost/duplicated tests: s1={s1}, s2={s2}\n")
+            return 1
+        # t0 (80) must be separated from t1 (50) + t2 (40) across the 2 shards
+        s1_names = {x[2] for x in s1}
+        s2_names = {x[2] for x in s2}
+        if not (("t0" in s1_names and "t1" in s2_names and "t2" in s2_names) or ("t0" in s2_names and "t1" in s1_names and "t2" in s1_names)):
+            sys.stderr.write(f"CASE 11 FAILED: heavy tests not balanced across shards: s1={s1_names}, s2={s2_names}\n")
+            return 1
+        wchunks = runner_mod.build_chunks(items, 4, {}, heavy_singleton_s=hs, tests_w=tw, files_w=fw)
+        if [c for _, c in wchunks[:3]] != [[(0, "t0")], [(1, "t1")], [(2, "t2")]]:
+            sys.stderr.write(f"CASE 11 FAILED: heavy singletons not isolated heaviest-first: {wchunks}\n")
+            return 1
+        bad_w = os.path.join(tmp, "bad_weights.json")
+        json.dump({"tests": {"a.pion::t0": -1.0}}, open(bad_w, "w"))
+        r11_bad = run_runner([exact_pkg, "--shard", "1/1", "--weights-file", bad_w], env)
+        if r11_bad.returncode != 2:
+            sys.stderr.write(f"CASE 11 FAILED: invalid weights expected exit 2, got {r11_bad.returncode}\n")
+            return 1
+        print("PASS 11/12: --weights-file LPT sharding, heavy-singleton isolation, and invalid weight rejection")
+
+        # 12) --save-testbin and --reuse-testbin round-trip + fail-closed mismatch/exclusivity checks
+        saved_bin = os.path.join(tmp, "saved", "exact.testbin")
+        r12_save = run_runner(
+            [exact_pkg, "--shard", "1/1", "--include-file", "alpha_test.pion", "--save-testbin", saved_bin],
+            env,
+        )
+        if r12_save.returncode != 0 or not os.path.isfile(saved_bin):
+            sys.stderr.write(f"CASE 12-save FAILED (rc={r12_save.returncode}):\n{r12_save.stdout}\n{r12_save.stderr}\n")
+            return 1
+        r12_reuse = run_runner(
+            [exact_pkg, "--shard", "1/1", "--include-file", "beta_test.pion", "--reuse-testbin", saved_bin],
+            env,
+        )
+        if r12_reuse.returncode != 0 or "passed=1" not in r12_reuse.stdout:
+            sys.stderr.write(f"CASE 12-reuse FAILED (rc={r12_reuse.returncode}):\n{r12_reuse.stdout}\n{r12_reuse.stderr}\n")
+            return 1
+        r12_both = run_runner(
+            [exact_pkg, "--shard", "1/1", "--save-testbin", saved_bin, "--reuse-testbin", saved_bin],
+            env,
+        )
+        if r12_both.returncode != 2:
+            sys.stderr.write(f"CASE 12-both FAILED: expected exit 2, got {r12_both.returncode}\n")
+            return 1
+        r12_wrong_pkg = run_runner([tpkg, "--shard", "1/1", "--reuse-testbin", saved_bin], env)
+        if r12_wrong_pkg.returncode != 2:
+            sys.stderr.write(f"CASE 12-wrong-pkg FAILED: expected exit 2, got {r12_wrong_pkg.returncode}\n")
+            return 1
+        # Missing companion metadata -> exit 2
+        no_meta_bin = os.path.join(tmp, "saved", "no_meta.testbin")
+        shutil.copy2(saved_bin, no_meta_bin)
+        os.chmod(no_meta_bin, 0o755)
+        r12_no_meta = run_runner([exact_pkg, "--shard", "1/1", "--reuse-testbin", no_meta_bin], env)
+        if r12_no_meta.returncode != 2:
+            sys.stderr.write(f"CASE 12-no-meta FAILED: expected exit 2, got {r12_no_meta.returncode}\n")
+            return 1
+        # Mismatched test list in companion metadata -> exit 2
+        bad_tests_bin = os.path.join(tmp, "saved", "bad_tests.testbin")
+        shutil.copy2(saved_bin, bad_tests_bin)
+        os.chmod(bad_tests_bin, 0o755)
+        orig_meta = json.load(open(runner_mod.testbin_meta_path(saved_bin), encoding="utf-8"))
+        bad_meta = dict(orig_meta, tests=["stale test"])
+        json.dump(bad_meta, open(runner_mod.testbin_meta_path(bad_tests_bin), "w", encoding="utf-8"))
+        r12_bad_tests = run_runner([exact_pkg, "--shard", "1/1", "--reuse-testbin", bad_tests_bin], env)
+        if r12_bad_tests.returncode != 2:
+            sys.stderr.write(f"CASE 12-bad-tests FAILED: expected exit 2, got {r12_bad_tests.returncode}\n")
+            return 1
+        # Tampered binary (binary_sha256 mismatch) -> exit 2
+        tampered_bin = os.path.join(tmp, "saved", "tampered.testbin")
+        open(tampered_bin, "wb").write(b"#!/bin/sh\nexit 0\n")
+        os.chmod(tampered_bin, 0o755)
+        json.dump(orig_meta, open(runner_mod.testbin_meta_path(tampered_bin), "w", encoding="utf-8"))
+        r12_tampered = run_runner([exact_pkg, "--shard", "1/1", "--reuse-testbin", tampered_bin], env)
+        if r12_tampered.returncode != 2:
+            sys.stderr.write(f"CASE 12-tampered FAILED: expected exit 2, got {r12_tampered.returncode}\n")
+            return 1
+        # Non-executable binary -> exit 2
+        no_exec_bin = os.path.join(tmp, "saved", "no_exec.testbin")
+        shutil.copy2(saved_bin, no_exec_bin)
+        os.chmod(no_exec_bin, 0o644)
+        json.dump(orig_meta, open(runner_mod.testbin_meta_path(no_exec_bin), "w", encoding="utf-8"))
+        r12_no_exec = run_runner([exact_pkg, "--shard", "1/1", "--reuse-testbin", no_exec_bin], env)
+        if r12_no_exec.returncode != 2:
+            sys.stderr.write(f"CASE 12-no-exec FAILED: expected exit 2, got {r12_no_exec.returncode}\n")
+            return 1
+        print("PASS 12/12: --save-testbin / --reuse-testbin reuse and fail-closed metadata checks")
+
+        # 13) prepare_isolated_cas shares sibling git cache and obj/sig/rt/usig/hstat while keeping pins/priv_obj/testbin/testmeta real dirs
+        pion_root = os.path.join(tmp, "pion_home")
+        sibling_git = os.path.join(pion_root, "git")
+        cas_root = os.path.join(pion_root, "cas")
+        os.makedirs(sibling_git)
+        os.makedirs(cas_root)
+        iso_tmp_a = os.path.join(tmp, "iso_a")
+        os.makedirs(iso_tmp_a)
+        iso_a, tb_a, tm_a = runner_mod.prepare_isolated_cas(cas_root, iso_tmp_a)
+        if os.path.realpath(os.path.join(iso_a, "git")) != os.path.realpath(sibling_git):
+            sys.stderr.write(f"CASE 13-sibling-git FAILED: {os.path.realpath(os.path.join(iso_a, 'git'))} != {os.path.realpath(sibling_git)}\n")
+            return 1
+        for sub in ("obj", "sig", "ccver", "ssa", "bin", "rt", "usig", "hstat"):
+            if os.path.realpath(os.path.join(iso_a, sub)) != os.path.realpath(os.path.join(cas_root, sub)):
+                sys.stderr.write(f"CASE 13-sub FAILED for {sub}\n")
+                return 1
+        for real_sub in ("pins", "priv_obj", "testbin", "testmeta"):
+            p = os.path.join(iso_a, real_sub)
+            if not os.path.isdir(p) or os.path.islink(p):
+                sys.stderr.write(f"CASE 13-real-dir FAILED: {real_sub} must be a real directory, not a symlink\n")
+                return 1
+        if os.path.islink(tb_a) or os.path.islink(tm_a):
+            sys.stderr.write("CASE 13-isolated FAILED: testbin/testmeta must not be symlinks\n")
+            return 1
+        # When cas_dir itself has a git/ subdir, prefer it over sibling
+        cas_with_git = os.path.join(pion_root, "custom_cas")
+        os.makedirs(os.path.join(cas_with_git, "git"))
+        iso_tmp_b = os.path.join(tmp, "iso_b")
+        os.makedirs(iso_tmp_b)
+        iso_b, _, _ = runner_mod.prepare_isolated_cas(cas_with_git, iso_tmp_b)
+        if os.path.realpath(os.path.join(iso_b, "git")) != os.path.realpath(os.path.join(cas_with_git, "git")):
+            sys.stderr.write("CASE 13-cas-git FAILED: did not prefer cas_dir/git when present\n")
+            return 1
+        # resolve_shard_tmp_parent always returns a dir on the same st_dev as cas_dir (or None when system temp shares st_dev)
+        parent_a = runner_mod.resolve_shard_tmp_parent(cas_root)
+        eff_tmp_a = parent_a if parent_a is not None else tempfile.gettempdir()
+        if os.stat(eff_tmp_a).st_dev != os.stat(cas_root).st_dev:
+            sys.stderr.write(f"CASE 13-same-dev FAILED: {eff_tmp_a} st_dev != {cas_root} st_dev\n")
+            return 1
+        # Simulate cross-filesystem /tmp (st_dev mismatch) -> must return cas_root's parent dir
+        orig_stat = runner_mod.os.stat
+        fake_tmp = os.path.realpath(tempfile.gettempdir())
+        class _DiffDev:
+            st_dev = orig_stat(cas_root).st_dev + 999999
+        def _fake_stat(path, *a, **kw):
+            if os.path.realpath(path) == fake_tmp:
+                return _DiffDev()
+            return orig_stat(path, *a, **kw)
+        runner_mod.os.stat = _fake_stat
+        try:
+            parent_xdev = runner_mod.resolve_shard_tmp_parent(cas_root)
+        finally:
+            runner_mod.os.stat = orig_stat
+        if parent_xdev != os.path.abspath(pion_root):
+            sys.stderr.write(f"CASE 13-xdev FAILED: expected {os.path.abspath(pion_root)!r}, got {parent_xdev!r}\n")
+            return 1
+        print("PASS 13/13: prepare_isolated_cas & resolve_shard_tmp_parent (same-dev, xdev, real pins/priv_obj, symlinked git+buckets)")
+
+    print("OK: all 13 ci_run_sharded_tests.py self-tests passed")
     return 0
 
 

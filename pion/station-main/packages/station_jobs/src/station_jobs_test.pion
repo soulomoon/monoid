@@ -515,7 +515,7 @@ fn make_test_backend_with_starts(
     close_handle: fn(_cp : station_sys::ChildProcess) -> Bool { true },
     kill_pid: fn(pid : Int, sig : Int, _group : Bool) -> Int {
       if sig == station_sys::SIG_PROBE {
-        if alive_pids.contains(pid) { 0 } else { -1 }
+        if alive_pids.contains(pid) { 0 } else { -3 }
       } else {
         killed_sigs.push((pid, sig))
         if sig == station_sys::SIG_KILL {
@@ -779,7 +779,7 @@ test "prune_expired_repo_bundles removes only expired .bundle/.txt regular files
 // 3. JobManager P0/P1/P2 Regression Tests
 // ---------------------------------------------------------------------------
 
-test "JobManager inherits env, prepends PATH, writes 0755 stillfail-job, uses persistent wrapper, and supports relaunch" {
+test "JobManager inherits env, prepends PATH, installs 0755 stillfail-job, uses persistent wrapper, and supports relaunch" {
   let mfs = MemFs::new(1000.to_int64())
   let fs = mfs.to_port()
   let (backend, _killed, spawned_opts, alive_pids) = make_test_backend()
@@ -794,13 +794,15 @@ test "JobManager inherits env, prepends PATH, writes 0755 stillfail-job, uses pe
     fn(_j : JobRecord) -> Unit {},
   )
 
-  // Verify `stillfail-job` helper script written with 0755
+  // `stillfail-job` installed 0755 from the station's `stillfail-cli`.
+  mfs.put_file("/rel/stillfail-cli", "cli")
+  expect(jm.install_command("/rel/stillfail-cli", false), "stillfail-job installed")
   match mfs.nodes.get("/data/jobs/bin/stillfail-job") {
     Some(n) => {
       expect(n.mode == 493, "stillfail-job mode 0755")
-      expect(n.data.to_string().index_of("STILLFAIL_JOB_NOTIFY") >= 0, "script body present")
+      expect(n.data.to_string() == "cli", "the cli itself")
     }
-    None => panic("stillfail-job script missing")
+    None => panic("stillfail-job missing")
   }
 
   // Start default persistent job (`pipe_stdio = false`)
@@ -3523,4 +3525,282 @@ test "a small task that outstays the small slot no longer holds the next one bac
     Some(t) => expect(remote_task_state_str(t.state) == "running", "the hung small task is not stopped")
     None => panic("missing hung")
   }
+}
+
+test "RemoteManager drain_queue enforces memory ease hysteresis before starting queued heavy tasks" {
+  let t0 = 600000L
+  let mfs = MemFs::new(t0)
+  let fs = mfs.to_port()
+  let (backend, _killed, _opts, _alive) = make_test_backend()
+  let jm = JobManager::new("/data", fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : JobRecord) -> Unit {})
+  let rm = RemoteManager::new("/data", fs, jm, noop_remote_callbacks())
+
+  let mk_queued = fn(key : String, small : Bool, at : Int64) -> RemoteTaskRecord {
+    let r = match rm.prepare_scoped(
+      RemotePrepareRequest::{
+        key: key,
+        workspace: "ws1",
+        source_station: "peer1",
+        source_session: "sess-mem",
+        name: key,
+        command: "echo ok",
+        mirror_name: None,
+        back_paths: [],
+        screen: false,
+        small: small,
+      },
+      at,
+    ) {
+      Ok(r) => r
+      Err(e) => panic("prepare " + key + " failed: " + e)
+    }
+    match rm.start_scoped("ws1", "peer1", "sess-mem", key, at + 1L, pressure=Some(Pressure::Critical)) {
+      Ok(_) => r
+      Err(e) => panic("start " + key + " failed: " + e)
+    }
+  }
+
+  let heavy = mk_queued("heavy", false, t0)
+  let brief = mk_queued("brief", true, t0 + 10L)
+
+  // Under critical pressure neither starts.
+  expect(rm.drain_queue(t0 + 100L, pressure=Some(Pressure::Critical)).length() == 0, "critical blocks both")
+
+  // First normal reading 5s later relaxes critical -> high: small task starts, heavy stays queued.
+  let d1 = rm.drain_queue(t0 + 5100L, pressure=Some(Pressure::Normal))
+  expect(d1.length() == 1 && d1[0] == brief.task_id, "1st normal relaxes to high: small starts, heavy waits")
+  match rm.queue_info(heavy.task_id, pressure=Some(Pressure::Normal)) {
+    Some(qi) => expect(qi.why == Some("memory"), "read-only queue_info still reports memory wait while easing")
+    None => panic("expected queue_info for heavy")
+  }
+
+  // Second spaced normal reading >= 10s after last critical clears hysteresis and starts heavy.
+  let d2 = rm.drain_queue(t0 + 10100L, pressure=Some(Pressure::Normal))
+  expect(d2.length() == 1 && d2[0] == heavy.task_id, "2nd spaced normal >= 10s starts heavy task")
+}
+
+test "spawn_job_record preserves original started_at while updating ran_at on tick_restarts and reconcile_persisted relaunch" {
+  let t0 = 10000L
+  let mfs = MemFs::new(t0)
+  let fs = mfs.to_port()
+  let (backend, _killed, _opts, _alive) = make_test_backend()
+  let jm = JobManager::new("/data", fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : JobRecord) -> Unit {})
+
+  // 1) Web-service backoff restart via tick_restarts preserves first started_at and updates ran_at.
+  let svc = match jm.start(
+    JobStartRequest::{
+      session: "sess-respawn",
+      name: "svc",
+      command: "echo hi",
+      cwd: "/data",
+      port: Some(8088),
+      watch: false,
+      id: Some("job_svc_respawn"),
+      queued: false,
+      screen: false,
+      small: false,
+      pipe_stdio: false,
+    },
+    t0,
+  ) {
+    Ok(j) => j
+    Err(e) => panic("start svc failed: " + e)
+  }
+  expect(svc.started_at == t0, "initial started_at == t0")
+  expect(svc.ran_at == Some(t0), "initial ran_at == Some(t0)")
+
+  // Simulate child process exit so service enters Queued backoff.
+  let ev_id = jm.next_event_id - 1L
+  let handled = jm.handle_sys_event(ev_id, station_sys::SysEvent::ProcExit(station_sys::ExitStatus::{ code: 1, signal: 0, signal_name: "" }), t0 + 5000L)
+  expect(handled, "exit event handled")
+  expect(job_state_to_str(svc.state) == "queued", "service enters queued backoff")
+  let due = match svc.next_restart_at {
+    Some(d) => d
+    None => panic("expected next_restart_at after service exit")
+  }
+  let t_restart = due + 1000L
+  let restarted = jm.tick_restarts(t_restart)
+  expect(restarted.length() == 1 && restarted[0] == "job_svc_respawn", "tick_restarts respawned service")
+  expect(svc.started_at == t0, "tick_restarts must preserve original started_at: got " + svc.started_at.to_string())
+  expect(svc.ran_at == Some(t_restart), "tick_restarts must update ran_at to respawn time")
+  expect(svc.restarts == 1, "restarts incremented to 1")
+  expect(job_state_to_str(svc.state) == "running", "service running again after respawn")
+
+  // 2) Machine-restart relaunch via reconcile_persisted preserves first started_at and updates ran_at.
+  let t_orig = 20000L
+  let t_relaunch = 60000L
+  let persisted = JobRecord::{
+    id: "job_relaunch_keep_start",
+    session: "sess-relaunch",
+    name: "worker",
+    command: "echo worker",
+    cwd: "/data",
+    port: None,
+    token: "tok_relaunch_keep_start_0123456789",
+    state: JobState::Running,
+    pgid: Some(98765),
+    start_time_ms: Some(t_orig),
+    exit_code: None,
+    started_at: t_orig,
+    ended_at: None,
+    restarts: 0,
+    log_path: "/data/jobs/logs/job_relaunch_keep_start.log",
+    watch: false,
+    queued: false,
+    screen: false,
+    small: false,
+    ran_at: Some(t_orig),
+    notices: [],
+    next_restart_at: None,
+    stop_deadline_at: None,
+  }
+  mfs.put_file("/data/jobs/state/job_relaunch_keep_start.json", job_state_persist_json(persisted))
+  let jm2 = JobManager::new("/data", fs, backend, "", fn(_s : String, _t : String) -> Unit {}, fn(_j : JobRecord) -> Unit {})
+  let report = jm2.relaunch(t_relaunch)
+  expect(report.relaunched.length() == 1 && report.relaunched[0] == "job_relaunch_keep_start", "relaunch relaunched lost non-remote job")
+  let relaunched_job = match jm2.get("job_relaunch_keep_start") {
+    Some(j) => j
+    None => panic("missing relaunched job")
+  }
+  expect(relaunched_job.started_at == t_orig, "relaunch must preserve original started_at: got " + relaunched_job.started_at.to_string())
+  expect(relaunched_job.ran_at == Some(t_relaunch), "relaunch must update ran_at to relaunch time")
+  expect(relaunched_job.restarts == 1, "relaunch increments restarts to 1")
+
+  // 3) Non-restart (restarted=false) with queued=true updates started_at to now_ms and sets ran_at.
+  let queued_job = JobRecord::{
+    id: "job_queued_start",
+    session: "sess-queued",
+    name: "queued",
+    command: "echo queued",
+    cwd: "/data",
+    port: None,
+    token: "tok_queued_start_0123456789abcdef",
+    state: JobState::Queued,
+    pgid: None,
+    start_time_ms: None,
+    exit_code: None,
+    started_at: 1000L,
+    ended_at: None,
+    restarts: 0,
+    log_path: "/data/jobs/logs/job_queued_start.log",
+    watch: false,
+    queued: true,
+    screen: false,
+    small: false,
+    ran_at: None,
+    notices: [],
+    next_restart_at: None,
+    stop_deadline_at: None,
+  }
+  jm.jobs.set(queued_job.id, queued_job)
+  jm.job_ids.push(queued_job.id)
+  expect(jm.spawn_job_record(queued_job, 5000L, false, restarted=false).is_ok(), "queued non-restart spawn succeeds")
+  expect(queued_job.started_at == 5000L, "non-restart queued job updates started_at to spawn time: got " + queued_job.started_at.to_string())
+  expect(!queued_job.queued, "non-restart queued job clears queued flag")
+  expect(queued_job.ran_at == Some(5000L), "non-restart queued job sets ran_at when None")
+
+  // 4) Non-restart (restarted=false) with pre-existing ran_at preserves ran_at (COALESCE(ran_at, now)).
+  let pre_ran_job = JobRecord::{
+    id: "job_preran_start",
+    session: "sess-preran",
+    name: "preran",
+    command: "echo preran",
+    cwd: "/data",
+    port: None,
+    token: "tok_preran_start_0123456789abcdef",
+    state: JobState::Running,
+    pgid: None,
+    start_time_ms: None,
+    exit_code: None,
+    started_at: 1000L,
+    ended_at: None,
+    restarts: 0,
+    log_path: "/data/jobs/logs/job_preran_start.log",
+    watch: false,
+    queued: false,
+    screen: false,
+    small: false,
+    ran_at: Some(2500L),
+    notices: [],
+    next_restart_at: None,
+    stop_deadline_at: None,
+  }
+  jm.jobs.set(pre_ran_job.id, pre_ran_job)
+  jm.job_ids.push(pre_ran_job.id)
+  expect(jm.spawn_job_record(pre_ran_job, 5000L, false, restarted=false).is_ok(), "pre-ran non-restart spawn succeeds")
+  expect(pre_ran_job.started_at == 1000L, "non-restart non-queued job preserves started_at")
+  expect(pre_ran_job.ran_at == Some(2500L), "non-restart job preserves existing ran_at via COALESCE: got " + match pre_ran_job.ran_at { Some(v) => v.to_string(); None => "None" })
+}
+
+test "parity(load): unknown or out-of-range memory is never reported as available in parse_machine_stats or load_summary" {
+  let gib64 : Int64 = 64L * 1024L * 1024L * 1024L
+  let gib65 : Int64 = 65L * 1024L * 1024L * 1024L
+  let cases = [
+    "{\"totalmem\":" + gib64.to_string() + "}",
+    "{\"totalmem\":" + gib64.to_string() + ",\"freemem\":" + gib64.to_string() + ",\"memoryKnown\":false}",
+    "{\"totalmem\":" + gib64.to_string() + ",\"freemem\":" + gib65.to_string() + "}",
+    "{\"totalmem\":0,\"freemem\":0}",
+  ]
+  for raw in cases {
+    let stats = parse_machine_stats(raw)
+    expect(stats.free_mem is None, "free_mem must be None for: " + raw)
+    let probe = SysLoadProbe::{
+      os_name: fn() -> String { "linux" },
+      arch_name: fn() -> String { "x64" },
+      machine_stats_json: fn() -> String { raw },
+      disk_of_json: fn(_p : String) -> Option[String] { None },
+      psi_pressure_json: fn() -> Option[String] { None },
+      wall_ms: fn() -> Int64 { 1000L },
+      gpus: fn() -> Option[Array[GpuLoad]] { None },
+      running: fn() -> RunningCounts { RunningCounts::{ remote_tasks: 0, jobs: 0, services: 0, turns: 0 } },
+      relay: fn() -> Option[RelayLoad] { None },
+    }
+    let (load, _) = measure(probe, "/data")
+    expect(load.memory.available_bytes is None, "available_bytes None for: " + raw)
+    expect(!load_summary(load).contains("memory "), "summary must omit unknown memory: " + load_summary(load))
+  }
+}
+
+test "install_job_command: the cli as stillfail-job on POSIX; on Windows the .exe (a running one moved aside) and the Git Bash trampoline, leftovers gone" {
+  let mfs = MemFs::new(5000L)
+  let base_fs = mfs.to_port()
+  let locked : Array[Bool] = [false]
+  let fs = FsPort::{
+    ..base_fs,
+    rename: fn(src : String, dst : String) -> Bool {
+      // NTFS refuses to replace a running `stillfail-job.exe`, while it may be renamed aside.
+      if locked[0] && dst == "/w/jobs/bin/stillfail-job.exe" && (base_fs.exists)(dst) {
+        false
+      } else {
+        (base_fs.rename)(src, dst)
+      }
+    },
+  }
+  mfs.put_file("/rel/stillfail-cli", "cli-v1")
+  expect(install_job_command("/data/jobs", fs, "/rel/stillfail-cli", false), "posix install")
+  expect((fs.read_file)("/data/jobs/bin/stillfail-job") == Some("cli-v1"), "posix: the cli itself")
+  expect(!(fs.exists)("/data/jobs/bin/stillfail-job.exe"), "posix: no .exe")
+
+  mfs.put_file("/rel/stillfail-cli.exe", "cli-v1")
+  mfs.put_file("/w/jobs/bin/stillfail-job", "#!/bin/sh\nold script\n")
+  mfs.put_file("/w/jobs/bin/stillfail-job.cmd", "@echo off\r\n")
+  mfs.put_file("/w/jobs/bin/ghostty-vt.dll", "dll")
+  mfs.put_file("/w/jobs/bin/stillfail-job.exe.1.old", "stale")
+  mfs.put_file("/w/jobs/bin/stillfail-job.exe.1.tmp", "stale")
+  mfs.put_file("/w/jobs/bin/other.tmp", "not ours")
+  expect(install_job_command("/w/jobs", fs, "/rel/stillfail-cli.exe", true), "windows install")
+  expect((fs.read_file)("/w/jobs/bin/stillfail-job.exe") == Some("cli-v1"), "windows: the .exe")
+  expect((fs.read_file)("/w/jobs/bin/stillfail-job") == Some(JOB_TRAMPOLINE), "windows: the trampoline")
+  expect(!(fs.exists)("/w/jobs/bin/stillfail-job.cmd"), ".cmd gone")
+  expect(!(fs.exists)("/w/jobs/bin/ghostty-vt.dll"), "ghostty-vt.dll gone")
+  expect(!(fs.exists)("/w/jobs/bin/stillfail-job.exe.1.old"), "stale .old gone")
+  expect(!(fs.exists)("/w/jobs/bin/stillfail-job.exe.1.tmp"), "stale .tmp gone")
+  expect((fs.exists)("/w/jobs/bin/other.tmp"), "what is not ours is left")
+
+  // A running `stillfail-job.exe` replaced through `.old`.
+  locked[0] = true
+  mfs.put_file("/rel/stillfail-cli.exe", "cli-v2")
+  expect(install_job_command("/w/jobs", fs, "/rel/stillfail-cli.exe", true), "locked upgrade")
+  expect((fs.read_file)("/w/jobs/bin/stillfail-job.exe") == Some("cli-v2"), "upgraded")
+  expect(!install_job_command("/w/jobs", fs, "/rel/missing.exe", true), "a missing cli is refused")
 }

@@ -177,6 +177,7 @@ export const LOCK_SHAPES: Record<string, Shape> = {
     ["approversUnverifiedText", opt("String"), { said: true, doc: "Some of `approvers` are named by the person's stations alone (several geneses kept, none pinned here: views/pair.ts `Trying`'s `unverified`): said so, with what to do." }],
     ["thisDeviceCode", opt("String"), { doc: "Deterministic 6-char verification code (`XXX-XXX`) for this requesting device." }],
     ["thisDeviceText", opt("String"), { said: true, doc: "Human-readable name of this requesting device." }],
+    ["adoptRoot", opt("String"), { doc: "Where this try verifies a replaced workspace root (`lock.adoptNewRoot`): that root (64-hex), the\n`LockView.replacedGenesis` it was begun for. Absent on a try to be approved: a page shows the code's steps as the\nroot's verification only where this names the root it offers." }],
   ], { doc: "This device's try to be approved face to face (views/pair.ts)." }),
   LockDraftDevice: struct([
     ["id", "String"],

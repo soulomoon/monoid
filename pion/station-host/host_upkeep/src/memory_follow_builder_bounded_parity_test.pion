@@ -1,0 +1,360 @@
+import "base_codec"
+import "builders_legacy"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+// Wave 2 Memory subsystem parity tests:
+// 1. memory-follow.test.ts: FOLLOW_MOST `over` flag, dynamic create/delete refollow, and real Linux/macOS inotify/kqueue event delivery
+// 2. memory-builder.test.ts: >16 MiB (17 MiB) line framing & malformed/non-string-error isolation in MemoryProgram::take_reply
+// 3. memory-runners-bounded.test.ts: db.set_query_observer 40 vs 400 VM-step/row/query invariance on production runner_name_sessions + EXPLAIN
+// 4. memory-dirs-bounded.test.ts: db.set_query_observer 40 vs 400 VM-step/row/query invariance on production resolve_session_dir_arguments + EXPLAIN
+
+fn mfbb_repeat(s : String, n : Int) -> String {
+  let parts : Array[String] = []
+  for _i in 0..<n { parts.push(s) }
+  parts.join("")
+}
+
+fn mfbb_insert_session(
+  db : sql_db::Db,
+  key : String,
+  workspace : String,
+  token : String,
+  last_active : Int64,
+  archived : Option[Int64],
+) -> Unit {
+  let arch_j = match archived {
+    Some(a) => base_codec::json_int64(a)
+    None => base_codec::json_null()
+  }
+  match db.run(
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at) VALUES(?1, 'connected', 'thread', 'claude', 'default', ?2, ?3, 0, ?4, ?5)",
+    [
+      base_codec::json_str(key),
+      base_codec::json_str(workspace),
+      base_codec::json_str(token),
+      base_codec::json_int64(last_active),
+      arch_j,
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert session failed: " + e.message)
+  }
+}
+
+fn mfbb_explain_no_sessions_scan(db : sql_db::Db, captured : Array[(String, Array[base_codec::Json])]) -> Unit {
+  debug_assert(captured.length() > 0, "observer captured production SQL statements")
+  for pair in captured {
+    let (sql, params) = pair
+    let plan_rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+      Ok(r) => r
+      Err(e) => panic("EXPLAIN QUERY PLAN failed for `" + sql + "`: " + e.message)
+    }
+    let mut detail = ""
+    for r in plan_rows {
+      match r.get("detail") {
+        Some(base_codec::Json::Str(s)) => detail = detail + s + "\n"
+        _ => ()
+      }
+    }
+    let is_full_table_scan = detail.contains("SCAN sessions") && !detail.contains("USING INDEX")
+    debug_assert(!is_full_table_scan, "production SQL must not full-table SCAN sessions: " + sql + " => " + detail)
+  }
+}
+
+test "wave2 memory-follow: FOLLOW_MOST over flag and real OS inotify/kqueue event delivery on create/write/delete" {
+  // 1. FOLLOW_MOST cap: 50 skills with subdirs (>100 dirs) bounded to most=20 sets `over: true` and opens at most 20 watches.
+  let (parent, root) = cp3_tmp_dir("mem-follow-most")
+  for i in 0..<50 {
+    debug_assert(station_sys::mkdir_p(root + "/skills/s" + i.to_string() + "/sub"), "mkdir skill")
+  }
+  let (dirs20, over20) = followed_dirs_bounded(root, 20)
+  debug_assert(over20, "followed_dirs_bounded sets over=true when matching dirs exceed most")
+  debug_assert(dirs20.length() == 20, "followed_dirs_bounded caps at 20, got " + dirs20.length().to_string())
+
+  let watched : Map[String, Int] = Map::new()
+  let identity : Map[String, String] = Map::new()
+  let mut opened = 0
+  let res = refollow_dirs(
+    root,
+    watched,
+    identity,
+    fn(_p : String) -> Int { opened = opened + 1; 100 + opened },
+    fn(_fd : Int, _rel : String) -> Bool { true },
+    fn(_fd : Int) -> Unit { () },
+    fn(_fd : Int) -> Unit { () },
+    most=20,
+  )
+  debug_assert(res.ok && res.over, "refollow_dirs reports ok=true and over=true")
+  debug_assert(watched.length() == 20 && opened == 20, "exactly 20 watches opened")
+  let _ = remove_tree_under_root(parent, root)
+
+  // 2. Real OS inotify/kqueue event delivery via hu_memory_watch / hu_memory_clear / hu_memory_unwatch (no host_shim::wait).
+  if station_sys::os_name() == "linux" || station_sys::os_name() == "darwin" {
+    let (p2, r2) = cp3_tmp_dir("mem-follow-live")
+    debug_assert(station_sys::mkdir_p(r2 + "/skills/a"), "mkdir skills/a")
+    let wmap : Map[String, Int] = Map::new()
+    let imap : Map[String, String] = Map::new()
+    let do_refollow = fn() -> RefollowResult {
+      refollow_dirs(
+        r2,
+        wmap,
+        imap,
+        fn(path : String) -> Int { hu_memory_watch(path.as_cstr()) },
+        fn(_fd : Int, _rel : String) -> Bool { true },
+        fn(_fd : Int) -> Unit { () },
+        fn(fd : Int) -> Unit { hu_memory_unwatch(fd) },
+      )
+    }
+    let init = do_refollow()
+    debug_assert(init.ok && !init.over, "initial live refollow ok")
+    debug_assert(wmap.contains("") && wmap.contains("skills") && wmap.contains("skills/a"), "initial dirs watched")
+
+    let fd_a = match wmap.get("skills/a") { Some(f) => f; None => panic("missing fd for skills/a") }
+    let fd_skills = match wmap.get("skills") { Some(f) => f; None => panic("missing fd for skills") }
+    debug_assert(hu_memory_clear(fd_a) == 0, "no spurious event before write")
+
+    // Write file in skills/a -> real kernel watch fd reports > 0 event bytes/entries, then drains to 0.
+    debug_assert(station_sys::write_file_atomic(r2 + "/skills/a/SKILL.md", "# a\n".to_bytes()), "write SKILL.md")
+    debug_assert(hu_memory_clear(fd_a) > 0, "real OS watch delivered event on file write in skills/a")
+    debug_assert(hu_memory_clear(fd_a) == 0, "watch fd drained cleanly")
+
+    // Create nested directory skills/c/refs -> parent skills/ watch fires, refollow adds skills/c and skills/c/refs.
+    debug_assert(station_sys::mkdir_p(r2 + "/skills/c/refs"), "mkdir skills/c/refs")
+    debug_assert(hu_memory_clear(fd_skills) > 0, "real OS watch delivered event on dir create in skills/")
+    let rf2 = do_refollow()
+    debug_assert(rf2.ok && wmap.contains("skills/c") && wmap.contains("skills/c/refs"), "refollow adds new nested dirs")
+    let fd_c = match wmap.get("skills/c/refs") { Some(f) => f; None => panic("missing fd for skills/c/refs") }
+    debug_assert(station_sys::write_file_atomic(r2 + "/skills/c/refs/x.md", "hi\n".to_bytes()), "write x.md")
+    debug_assert(hu_memory_clear(fd_c) > 0, "real OS watch delivered event in newly refollowed skills/c/refs")
+
+    // Remove skills/c -> parent skills/ watch fires, refollow drops both watches cleanly.
+    let _ = remove_tree_under_root(p2, r2 + "/skills/c")
+    debug_assert(hu_memory_clear(fd_skills) > 0, "real OS watch delivered event on dir delete in skills/")
+    let rf3 = do_refollow()
+    debug_assert(rf3.ok && !wmap.contains("skills/c") && !wmap.contains("skills/c/refs"), "removed dirs unwatched")
+
+    for rel in wmap.keys() { match wmap.get(rel) { Some(fd) => hu_memory_unwatch(fd); None => () } }
+    let _ = remove_tree_under_root(p2, r2)
+  }
+}
+
+test "wave2 memory-builder: >16 MiB (17 MiB) line framing and malformed isolation in memory_program_take_reply" {
+  // 17 MiB JSON line (>16 MiB) followed by a normal reply line must parse cleanly without truncation.
+  let chunk1k = mfbb_repeat("a", 1024)
+  let chunk1m = mfbb_repeat(chunk1k, 1024)
+  let big17m = mfbb_repeat(chunk1m, 17)
+  debug_assert(big17m.length() > 16 * 1024 * 1024, "payload exceeds 16 MiB")
+  let stream = (
+    "{bad json\n" +
+    "null\n" +
+    "{\"id\":1,\"value\":\"" + big17m + "\"}\n" +
+    "{\"id\":2,\"tags\":[\"after-big\"]}\n"
+  ).to_bytes()
+  let (rest1, r1) = memory_program_take_reply(stream, 1)
+  match r1 {
+    Some(Ok(v)) => match base_codec::json_get(v, "value") {
+      Some(Str(s)) => debug_assert(s.length() == big17m.length(), "17 MiB line parsed intact")
+      _ => panic("missing value in 17 MiB reply")
+    }
+    _ => panic("expected Ok for 17 MiB reply")
+  }
+  let (rest2, r2) = memory_program_take_reply(rest1, 2)
+  match r2 {
+    Some(Ok(v)) => debug_assert(base_codec::json_stringify(v).contains("after-big"), "subsequent reply parsed after 17 MiB line")
+    _ => panic("expected Ok for id=2")
+  }
+  debug_assert(rest2.length() == 0, "all frames consumed")
+}
+
+test "wave2 memory-runners-bounded & dirs-bounded: set_query_observer 40 vs 400 invariance on production runner_name_sessions & resolve_session_dir_arguments" {
+  let r0_steps : Array[Int] = []
+  let r1_steps : Array[Int] = []
+  let r1_dirty_steps : Array[Int] = []
+  let dir_steps : Array[Int] = []
+
+  for unrelated in [40, 400] {
+    let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+    let db = st.db
+    let target_key = "chat:c-1234567890abcdef1234567890"
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      mfbb_insert_session(t, target_key, "/sessions/target/workspace", "target-tok", 10L, None)
+      for i in 0..<unrelated {
+        mfbb_insert_session(t, "other:" + i.to_string(), "/sessions/other-" + i.to_string() + "/workspace", "tok-" + i.to_string(), 1L, None)
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed tx: " + e.message)
+    }
+
+    // Enable and settle both sandbox_name and directory indexes.
+    debug_assert(builders_legacy::sandbox_enable(db).is_ok(), "sandbox_enable")
+    let mut s_done = false
+    for _i in 0..<64 {
+      match builders_legacy::sandbox_step(db, limit=64) { Ok(true) => { s_done = true; break }; Ok(false) => (); Err(_) => panic("sandbox_step") }
+    }
+    debug_assert(s_done, "sandbox_step settled")
+
+    debug_assert(builders_legacy::directory_install(db).is_ok(), "directory_install")
+    let mut d_done = false
+    for _i in 0..<64 {
+      match builders_legacy::directory_step(db, limit=64) { Ok(true) => { d_done = true; break }; Ok(false) => (); Err(_) => panic("directory_step") }
+    }
+    debug_assert(d_done, "directory_step settled")
+
+    let rid = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, target_key)
+    let rparts = runner_parts_of([rid])
+
+    // 1. 0 runners lookup observed.
+    let mut st0 = 0
+    let cap0 : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+      st0 = st0 + steps
+      cap0.push((sql, params))
+    }))
+    match runner_name_sessions(db, []) {
+      Ok(Some(m)) => debug_assert(m.length() == 0, "0 runners -> empty map")
+      _ => panic("expected Ok(Some) for 0 runners")
+    }
+    db.set_query_observer(None)
+    mfbb_explain_no_sessions_scan(db, cap0)
+    r0_steps.push(st0)
+
+    // 2. 1 runner steady-state lookup observed.
+    let mut st1 = 0
+    let cap1 : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+      st1 = st1 + steps
+      cap1.push((sql, params))
+    }))
+    match runner_name_sessions(db, rparts) {
+      Ok(Some(m)) => debug_assert(m.get(rid) == Some(target_key), "1 runner resolves target_key")
+      _ => panic("expected Ok(Some) for 1 runner")
+    }
+    db.set_query_observer(None)
+    mfbb_explain_no_sessions_scan(db, cap1)
+    r1_steps.push(st1)
+
+    // 3. +1 dirty unrelated session inserted; runner_name_sessions stays O(1) invariant across 40 vs 400.
+    mfbb_insert_session(db, "unrelated:new", "/sessions/new/workspace", "new-tok", 20L, None)
+    let mut st1d = 0
+    let cap1d : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+      st1d = st1d + steps
+      cap1d.push((sql, params))
+    }))
+    match runner_name_sessions(db, rparts) {
+      Ok(Some(m)) => debug_assert(m.get(rid) == Some(target_key), "1 runner + 1 dirty resolves target_key")
+      _ => panic("expected Ok(Some) for 1 runner + dirty")
+    }
+    db.set_query_observer(None)
+    mfbb_explain_no_sessions_scan(db, cap1d)
+    r1_dirty_steps.push(st1d)
+
+    // 4. Production resolve_session_dir_arguments observed across 40 vs 400.
+    let mut sd = 0
+    let capd : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+      sd = sd + steps
+      capd.push((sql, params))
+    }))
+    let mut needed = false
+    let line = "node /sessions/target/workspace/sub/app.js"
+    match resolve_session_dir_arguments(db, [line], "/home/u", fn() -> Unit { needed = true }) {
+      Some(owners) => debug_assert(!needed && owners.get(line) == Some(target_key), "dir args resolved target_key")
+      None => panic("expected Some from resolve_session_dir_arguments")
+    }
+    db.set_query_observer(None)
+    mfbb_explain_no_sessions_scan(db, capd)
+    dir_steps.push(sd)
+
+    db.close()
+  }
+
+  debug_assert(r0_steps[0] == r0_steps[1], "0-runner VM steps invariant 40 vs 400: " + r0_steps[0].to_string() + " vs " + r0_steps[1].to_string())
+  debug_assert(r1_steps[0] == r1_steps[1], "1-runner VM steps invariant 40 vs 400: " + r1_steps[0].to_string() + " vs " + r1_steps[1].to_string())
+  debug_assert(r1_dirty_steps[0] == r1_dirty_steps[1], "1-runner+dirty VM steps invariant 40 vs 400: " + r1_dirty_steps[0].to_string() + " vs " + r1_dirty_steps[1].to_string())
+  debug_assert(dir_steps[0] == dir_steps[1], "resolve_session_dir_arguments VM steps invariant 40 vs 400: " + dir_steps[0].to_string() + " vs " + dir_steps[1].to_string())
+}
+
+test "memory-dirs-bounded parity: live directory takes precedence while old archived answer remains cached across delete/reinsert" {
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  mfbb_insert_session(db, "old", "/same", "old", 1L, Some(1L))
+  debug_assert(builders_legacy::directory_install(db).is_ok(), "directory_install")
+  let mut settled = false
+  for _i in 0..<16 {
+    match builders_legacy::directory_step(db, limit=64) { Ok(true) => { settled = true; break }; Ok(false) => (); Err(_) => panic("directory_step") }
+  }
+  debug_assert(settled, "directory_step settled")
+
+  let cache = ArchivedDirCache::new()
+  let told : Array[String] = []
+  // 1. Initial lookup finds archived "old" and caches it.
+  match session_at_dir(db, "/same/sub", cache) {
+    Some(k) => told.push(k)
+    None => panic("expected archived session old")
+  }
+  // 2. Delete "old" and insert "new-archived" (also archived): cached archived answer "old" stays retained.
+  debug_assert(db.run("DELETE FROM sessions WHERE key = 'old'", []).is_ok(), "delete old")
+  mfbb_insert_session(db, "new-archived", "/same", "new-archived", 2L, Some(1L))
+  match session_at_dir(db, "/same/sub", cache) {
+    Some(k) => told.push(k)
+    None => panic("expected cached archived session old")
+  }
+  // 3. Insert a live session under "/same": live match always wins over cached archived answer.
+  mfbb_insert_session(db, "live", "/same", "live", 3L, None)
+  match session_at_dir(db, "/same/sub", cache) {
+    Some(k) => told.push(k)
+    None => panic("expected live session")
+  }
+  debug_assert(told.length() == 3 && told[0] == "old" && told[1] == "old" && told[2] == "live", "expected [old, old, live], got: " + told.join(","))
+  db.close()
+
+  // 4. Unindexed fallback (session_dir_meta unready): still resolves live over cached archived.
+  let st_unidx = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic("open unidx: " + e.message) }
+  let db_u = st_unidx.db
+  mfbb_insert_session(db_u, "u-old", "/unidx", "u-old", 1L, Some(1L))
+  let ucache = ArchivedDirCache::new()
+  debug_assert(session_at_dir(db_u, "/unidx/sub", ucache) == Some("u-old"), "unindexed fallback finds archived")
+  debug_assert(db_u.run("DELETE FROM sessions WHERE key = 'u-old'", []).is_ok(), "delete u-old")
+  mfbb_insert_session(db_u, "u-new-arch", "/unidx", "u-new-arch", 2L, Some(1L))
+  debug_assert(session_at_dir(db_u, "/unidx/sub", ucache) == Some("u-old"), "unindexed fallback retains cached archived answer")
+  mfbb_insert_session(db_u, "u-live", "/unidx", "u-live", 3L, None)
+  debug_assert(session_at_dir(db_u, "/unidx/sub", ucache) == Some("u-live"), "unindexed fallback prefers live over cached archived")
+  db_u.close()
+
+  // 5. Production call-site cache reuse via resolve_session_by_proc_cwd on real /proc/<pid>/cwd (Linux).
+  let pid = getpid()
+  match station_sys::readlink("/proc/" + pid.to_string() + "/cwd") {
+    Some(my_cwd) if my_cwd != "" => {
+      let (parent, data_dir) = cp3_tmp_dir("mem-dirs-proc-cwd")
+      let st_f = match station_store::Store::open(data_dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic("open file db: " + e.message) }
+      let db_f = st_f.db
+      mfbb_insert_session(db_f, "proc-old", my_cwd, "proc-old", 1L, Some(1L))
+      debug_assert(builders_legacy::directory_install(db_f).is_ok(), "install dir idx on file db")
+      for _i in 0..<16 {
+        match builders_legacy::directory_step(db_f, limit=64) { Ok(true) => break; Ok(false) => (); Err(_) => panic("dir step") }
+      }
+      debug_assert(resolve_session_by_proc_cwd(data_dir, [pid]) == Some("proc-old"), "first proc_cwd lookup caches proc-old")
+      debug_assert(db_f.run("DELETE FROM sessions WHERE key = 'proc-old'", []).is_ok(), "delete proc-old")
+      mfbb_insert_session(db_f, "proc-new-arch", my_cwd, "proc-new-arch", 2L, Some(1L))
+      // Must reuse PROC_CWD_ARCHIVED_CACHE across calls and return "proc-old", NOT "proc-new-arch"!
+      debug_assert(
+        resolve_session_by_proc_cwd(data_dir, [pid]) == Some("proc-old"),
+        "second proc_cwd lookup must reuse per-data ArchivedDirCache and retain proc-old",
+      )
+      mfbb_insert_session(db_f, "proc-live", my_cwd, "proc-live", 3L, None)
+      debug_assert(resolve_session_by_proc_cwd(data_dir, [pid]) == Some("proc-live"), "live session beats cached archived in resolve_session_by_proc_cwd")
+      db_f.close()
+      let m = PROC_CWD_ARCHIVED_CACHE.lock()
+      let _ = m.remove(data_dir)
+      PROC_CWD_ARCHIVED_CACHE.unlock()
+      let _ = remove_tree_under_root(parent, data_dir)
+    }
+    _ => ()
+  }
+}

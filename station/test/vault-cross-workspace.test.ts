@@ -6,6 +6,7 @@
 // - secret_cancel, secret_reask, name collision disambiguation, session archive/delete cleans up vault_cross_listings
 // - Legacy upgraded DB (pre-existing vault_pending_add without vault_pending_owner_v4) + EXPLAIN QUERY PLAN index verification.
 import assert from "node:assert/strict";
+import { requestRefusalCode, vaultRefusalCode } from "../src/vault/refusal-codes.ts";
 import { createPublicKey, generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -228,6 +229,7 @@ test("cross-workspace browse -> list -> use -> grant -> crossUses full flow and 
 
     // 7a. Forged signer (bob) refused
     assert.match(f.secrets.grant(f.w.state, "bob", makeGrant(f.w.bob.signer))!, /only the owner decides cross-workspace/);
+    assert.equal(requestRefusalCode(f.secrets.grant(f.w.state, "bob", makeGrant(f.w.bob.signer))!)?.key, "station.refused.request.notYours");
     // 7b. Tampered sourceWs refused
     assert.match(f.secrets.grant(f.w.state, "alice", makeGrant(f.w.alice.signer, { sourceWs: WS_B }))!, /does not match/);
     // 7c. Scope exceeding vaultLasts ("hour" -> "chat" refused)

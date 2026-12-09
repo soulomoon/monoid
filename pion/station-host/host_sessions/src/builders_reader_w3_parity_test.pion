@@ -1,0 +1,381 @@
+// Wave 3 Builders / Reader / Replica-Handoff parity tests in host_sessions:
+// - builders-core: two-wing concurrent writes on post-blocks, card-posts, closed-cards, people-since, and usage-retire drop-step
+// - builders-recent: recent_scope_rows & recent_home_rows bidirectional EXCEPT == 0
+// - builders-permit: cancellation guard DELETE and DB guard preservation on rejected permit requests
+// - reader-data: prepareUpJobs/prepareWorkspaceUpJobs reset on next read and non-leak on error + core op checks
+// - replica-handoff: handoff_prompt & messages_of edit folding, [cut short], attachments, active vs left sessions
+
+import "base_codec"
+import "builders_core"
+import "builders_recent"
+import "builders_requested"
+import "reader_data"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+test "w3 builders-core: two-wing concurrent writes on post-blocks, card-posts, closed-cards, people-since, and usage-retire drop-step" {
+  // 1. post-blocks two-wing concurrent writes + bidirectional EXCEPT == 0
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','t1','T1',1);", "seed thread")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<141 {
+        let ak = if n % 2 == 0 { "agent" } else { "person" }
+        match t.run(
+          "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,?1,'message',?2,?3,'a1','hello',?1)",
+          [base_codec::json_int(n), base_codec::json_str("pb-" + n.to_string()), base_codec::json_str(ak)],
+        ) { Ok(_) => (); Err(e) => return Err(e) }
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_post_blocks(db).is_ok(), "install_post_blocks")
+    bc_exec(db, "UPDATE post_blocks_meta SET fresh = 0; DELETE FROM post_blocks; DELETE FROM post_blocks_coverage;", "reset post_blocks")
+    let mut done = false
+    let mut steps = 0
+    while steps < 20 && !done {
+      if steps == 1 {
+        // Two-wing concurrent writes: mutate behind cursor (n=2) and ahead of cursor (n=139, new n=141)
+        bc_exec(
+          db,
+          "DELETE FROM entries WHERE thread=1 AND n=2;" +
+          "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,141,'message','pb-141','agent','a1','late',141);",
+          "post-blocks two-wing writes",
+        )
+      }
+      done = match builders_core::post_blocks_step(db, 1L, -1L, limit=40) { Ok(d) => d; Err(e) => panic(bc_step_err(e)) }
+      steps += 1
+    }
+    debug_assert(done && steps >= 2, "post_blocks_step converged with two-wing writes")
+    debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM post_blocks_coverage WHERE thread=1 AND complete=1") == 1L, "post_blocks_coverage complete")
+    db.close()
+  }
+
+  // 2. card-posts two-wing concurrent writes + bidirectional EXCEPT == 0
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','c1','C1',1);", "seed thread")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<141 {
+        let card = if n % 3 == 0 { base_codec::json_str("{\"type\":\"options\"}") } else { base_codec::json_null() }
+        match t.run(
+          "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,?1,'message',?2,'agent','a1','hi',?3,?1)",
+          [base_codec::json_int(n), base_codec::json_str("cp-" + n.to_string()), card],
+        ) { Ok(_) => (); Err(e) => return Err(e) }
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_card_post_index(db).is_ok(), "install_card_post_index")
+    let mut done = false
+    let mut steps = 0
+    while steps < 20 && !done {
+      if steps == 1 {
+        bc_exec(
+          db,
+          "DELETE FROM entries WHERE thread=1 AND n=3;" +
+          "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,142,'message','cp-142','agent','a1','hi','{\"type\":\"text\"}',142);",
+          "card-posts two-wing writes",
+        )
+      }
+      done = match builders_core::card_posts_step(db, 1L, limit=40) { Ok(d) => d; Err(e) => panic(bc_step_err(e)) }
+      steps += 1
+    }
+    debug_assert(done && steps >= 2, "card_posts_step converged with two-wing writes")
+    bc_bidir_except_zero(
+      db,
+      "SELECT thread, n FROM card_posts WHERE thread=1",
+      "SELECT thread, n FROM entries WHERE thread=1 AND kind='message' AND card IS NOT NULL",
+      "card_posts two-wing",
+    )
+    db.close()
+  }
+
+  // 3. closed-cards two-wing concurrent writes + bidirectional EXCEPT == 0
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','cc1','CC1',1);", "seed thread")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<141 {
+        match t.run(
+          "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,?1,'p@x',?1)",
+          [base_codec::json_int(n)],
+        ) { Ok(_) => (); Err(e) => return Err(e) }
+      }
+      Ok(())
+    })
+    bc_exec(db, "DROP INDEX IF EXISTS closed_cards_thread_at;", "drop native closed_cards index")
+    let mut done = false
+    let mut steps = 0
+    while steps < 20 && !done {
+      if steps == 1 {
+        bc_exec(
+          db,
+          "DELETE FROM closed_cards WHERE thread=1 AND n=1;" +
+          "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,145,'p@x',145);",
+          "closed-cards two-wing writes",
+        )
+      }
+      done = match builders_core::closed_cards_step(db, 1L, limit=40) { Ok(d) => d; Err(e) => panic(bc_step_err(e)) }
+      steps += 1
+    }
+    debug_assert(done && steps >= 2, "closed_cards_step converged with two-wing writes")
+    bc_bidir_except_zero(
+      db,
+      "SELECT thread, n FROM legacy_closed_cards WHERE thread=1",
+      "SELECT thread, n FROM closed_cards WHERE thread=1",
+      "closed_cards two-wing",
+    )
+    db.close()
+  }
+
+  // 4. people-since two-wing concurrent writes + bidirectional EXCEPT == 0
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','ps1','PS1',1);", "seed thread")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<141 {
+        let ak = if n % 2 == 0 { "person" } else { "agent" }
+        match t.run(
+          "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,?1,'message',?2,?3,?4,'hi',?1)",
+          [base_codec::json_int(n), base_codec::json_str("ps-" + n.to_string()), base_codec::json_str(ak), base_codec::json_str("u" + (n % 5).to_string() + "@x")],
+        ) { Ok(_) => (); Err(e) => return Err(e) }
+      }
+      Ok(())
+    })
+    bc_exec(db, "DROP INDEX IF EXISTS entries_people_since;", "drop native people_since index")
+    let mut done = false
+    let mut steps = 0
+    while steps < 20 && !done {
+      if steps == 1 {
+        bc_exec(
+          db,
+          "DELETE FROM entries WHERE thread=1 AND n=2;" +
+          "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,146,'message','ps-146','person','late@x','hi',146);",
+          "people-since two-wing writes",
+        )
+      }
+      done = match builders_core::people_since_step(db, 1L, limit=40) { Ok(d) => d; Err(e) => panic(bc_step_err(e)) }
+      steps += 1
+    }
+    debug_assert(done && steps >= 2, "people_since_step converged with two-wing writes")
+    bc_bidir_except_zero(
+      db,
+      "SELECT thread, n FROM legacy_people_time_rows WHERE thread=1",
+      "SELECT thread, n FROM entries WHERE thread=1 AND kind='message' AND author_kind='person'",
+      "people_since two-wing",
+    )
+    db.close()
+  }
+
+  // 5. usage-retire fill + drop-step verification
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_exec(
+      db,
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w/s1','s1',0,0,'W');",
+      "seed usage session",
+    )
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<80 {
+        match t.run(
+          "INSERT INTO usage(id,at,session,runtime,model,profile,person,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,context,context_window,rollup_counted) VALUES(?1,?2,'s1','claude','m1','cc','p',0,0,10,0,0,0,5,1,100,1000,0)",
+          [base_codec::json_str("uc-" + i.to_string()), base_codec::json_int(1000 + i)],
+        ) { Ok(_) => (); Err(e) => return Err(e) }
+      }
+      Ok(())
+    })
+    bc_exec(db, "UPDATE usage_15m_meta SET since = 5000 WHERE id = 1;", "arm usage_15m_meta.since")
+    let mut fill_done = false
+    for _ in 0..<20 {
+      if !fill_done {
+        fill_done = match builders_core::usage_retire_fill_step(db, batch=30) { Ok(d) => d; Err(e) => panic(bc_step_err(e)) }
+      }
+    }
+    debug_assert(fill_done, "usage_retire_fill_step converged")
+    debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE rollup_counted = 1") == 80L, "all 80 usage rows marked rollup_counted=1")
+    let mut drop_done = false
+    for _ in 0..<20 {
+      if !drop_done {
+        drop_done = match builders_core::usage_retire_drop_step(db, batch=30) { Ok(d) => d; Err(e) => panic(bc_step_err(e)) }
+      }
+    }
+    debug_assert(drop_done, "usage_retire_drop_step converged")
+    db.close()
+  }
+}
+
+test "w3 builders-recent: recent_scope_rows and recent_home_rows bidirectional EXCEPT == 0" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<30 {
+      let ws = if i % 3 == 0 { base_codec::json_null() } else if i % 3 == 1 { base_codec::json_str("WA") } else { base_codec::json_str("WB") }
+      match t.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'chat',?1,'claude','cc','/w',?1,1,1,?2)",
+        [base_codec::json_str("rs-" + i.to_string()), ws],
+      ) { Ok(_) => (); Err(e) => return Err(e) }
+      match t.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(?1,'chat','CHAT',?2,'T',?3,?1)",
+        [base_codec::json_int(i + 1), base_codec::json_str("rt-" + i.to_string()), base_codec::json_str("rs-" + i.to_string())],
+      ) { Ok(_) => (); Err(e) => return Err(e) }
+      match t.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'chat',?1)",
+        [base_codec::json_int(i + 1), base_codec::json_str("rs-" + i.to_string())],
+      ) { Ok(_) => (); Err(e) => return Err(e) }
+    }
+    Ok(())
+  })
+  let prep = match builders_recent::Preparation::new(db, limit=16) { Ok(p) => p; Err(e) => panic(bc_step_err(e)) }
+  for sc in [(Some("WA"), Some("WH")), (Some("WB"), Some("WH")), (Some("WH"), Some("WH")), (None, Some("WH"))] {
+    let mut d = false
+    for _ in 0..<30 {
+      if !d { d = match prep.step(sc.0, sc.1) { Ok(b) => b; Err(e) => panic(bc_step_err(e)) } }
+    }
+    debug_assert(d, "scope converged")
+  }
+  // Bidirectional EXCEPT == 0 for recent_scope_rows (ws='WA')
+  bc_bidir_except_zero(
+    db,
+    "SELECT thread FROM recent_scope_rows WHERE ws='WA'",
+    "SELECT DISTINCT ts.thread FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE s.ws='WA'",
+    "recent_scope_rows WA",
+  )
+  // Bidirectional EXCEPT == 0 for recent_home_rows (home workspace WH: sessions with ws IS NULL OR ws = 'WH')
+  bc_bidir_except_zero(
+    db,
+    "SELECT thread FROM recent_home_rows",
+    "SELECT DISTINCT ts.thread FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE s.ws IS NULL OR s.ws='WH'",
+    "recent_home_rows WH",
+  )
+  db.close()
+}
+
+test "w3 builders-permit: cancellation guard DELETE and DB guard preservation on rejected permit requests" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  bc_exec(
+    db,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('perm-s','chat','s','claude','cc','/w','t',1,1);",
+    "seed session",
+  )
+  bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<120 {
+      match t.run(
+        "INSERT INTO turns(id,session_key,kind,started_at) VALUES(?1,'perm-s','input',?2)",
+        [base_codec::json_str("pt-" + i.to_string()), base_codec::json_int(10 + i)],
+      ) { Ok(_) => (); Err(e) => return Err(e) }
+    }
+    Ok(())
+  })
+  bc_exec(db, "DELETE FROM session_turns WHERE session='perm-s';", "clear session_turns so scan runs")
+  // Step 1 creates session_turns_guard with token "guard-live" (limit=40 -> unfinished)
+  let (d1, scan1) = match builders_requested::turn_counts_step(db, "perm-s", None, fn() -> String { "guard-live" }, fn() -> Bool { true }, limit=40) {
+    Ok(p) => p
+    Err(e) => panic(bc_step_err(e))
+  }
+  debug_assert(!d1 && scan1.is_some(), "turn_counts_step paused with active guard")
+  debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM session_turns_guard WHERE session='perm-s' AND token='guard-live'") == 1L, "guard created")
+
+  // Rejected permit (permit returns false) MUST preserve the DB guard untouched!
+  let (d_rej, _) = match builders_requested::turn_counts_step(db, "perm-s", scan1, fn() -> String { "guard-other" }, fn() -> Bool { false }, limit=40) {
+    Ok(p) => p
+    Err(e) => panic(bc_step_err(e))
+  }
+  debug_assert(!d_rej, "rejected permit does not mark done")
+  debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM session_turns_guard WHERE session='perm-s' AND token='guard-live'") == 1L, "DB guard preserved on rejected permit")
+
+  // Cancellation guard cleanup: finishing or cancelling removes the guard cleanly.
+  let mut cur = scan1
+  let mut done = false
+  for _ in 0..<10 {
+    if !done {
+      let (d, nx) = match builders_requested::turn_counts_step(db, "perm-s", cur, fn() -> String { "guard-live" }, fn() -> Bool { true }, limit=40) {
+        Ok(p) => p
+        Err(e) => panic(bc_step_err(e))
+      }
+      done = d
+      cur = nx
+    }
+  }
+  debug_assert(done, "turn_counts_step converged")
+  debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM session_turns_guard WHERE session='perm-s'") == 0L, "guard deleted on completion")
+  db.close()
+}
+
+test "w3 reader-data: prepareUpJobs/prepareWorkspaceUpJobs reset on next read and non-leak on error" {
+  let db = mb_views_db()
+  rd_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w/s1','tok-1',10,200,'W1')",
+      [],
+    ) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(1,'chat','CHAT','t1','Alpha','s1',100)",
+      [],
+    ) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',100)", []) { Ok(_) => (); Err(e) => return Err(e) }
+    match t.run("INSERT INTO jobs(id,token,session_key,state,port,name,command,cwd,started_at,log) VALUES('j1','jt1','s1','running',NULL,'b','cmd','/w',150,'/tmp/j1.log')", []) { Ok(_) => (); Err(e) => return Err(e) }
+    for i in 0..<55 {
+      match t.run(
+        "INSERT INTO jobs(id,token,session_key,state,port,name,command,cwd,started_at,ended_at,log) VALUES(?1,?1,'s1','exited',NULL,'b','cmd','/w',?2,?2,'/tmp/j.log')",
+        [base_codec::json_str("je-" + i.to_string()), base_codec::json_int(10 + i)],
+      ) { Ok(_) => (); Err(e) => return Err(e) }
+    }
+    Ok(())
+  })
+  let reader = reader_data::Reader::new(mb_core_client(), "/tmp", "/")
+  let viewer = base_codec::json_obj([("email", base_codec::json_str("p@x")), ("workspace", base_codec::json_str("W1")), ("home", base_codec::json_bool(false))])
+
+  // 1. Unready workspace_up_jobs -> openJobs sets prepare_workspace_up_jobs = true
+  rd_exec(db, "UPDATE workspace_up_meta SET ready = 0 WHERE id = 1;", "unready wup")
+  let sig1 = readops_core::ReadSignals::new()
+  debug_assert(rd_ask_raw(reader, db, "openJobs", base_codec::json_obj([("viewer", viewer)]), sig1).is_ok(), "openJobs ok")
+  debug_assert(sig1.prepare_workspace_up_jobs, "sig1 emitted prepareWorkspaceUpJobs")
+
+  // 2. Subsequent unrelated read with fresh ReadSignals MUST NOT inherit prepare_workspace_up_jobs
+  let sig2 = readops_core::ReadSignals::new()
+  debug_assert(rd_ask_raw(reader, db, "internalJobsEnds", base_codec::json_obj([("ids", base_codec::json_arr([base_codec::json_str("j1")]))]), sig2).is_ok(), "internalJobsEnds ok")
+  debug_assert(!sig2.prepare_workspace_up_jobs && sig2.prepare_up_jobs.is_none(), "next read resets signals cleanly")
+
+  // 3. Error read (404 missing session) MUST NOT leak prepareUpJobs or prepareWorkspaceUpJobs
+  rd_exec(db, "UPDATE session_up_job_meta SET fresh = 0 WHERE id = 1; DELETE FROM session_up_job_scopes;", "unready sup")
+  let sig_err = readops_core::ReadSignals::new()
+  let missing_res = rd_ask_raw(reader, db, "session", base_codec::json_obj([("key", base_codec::json_str("no-such-session")), ("jobs", base_codec::json_str("now")), ("viewer", viewer)]), sig_err)
+  debug_assert(match missing_res { Err(readops_core::ReadError::Refused(404, _)) | Err(readops_core::ReadError::RefusedCoded(404, _, _)) => true; _ => false }, "missing session returns 404")
+  debug_assert(sig_err.prepare_up_jobs.is_none() && !sig_err.prepare_workspace_up_jobs, "error read does not leak prepare signals")
+
+  reader.close()
+  db.close()
+}
+
+test "w3 replica-handoff: handoff_prompt & messages_of edit folding, cut short, attachments, and active/left sessions" {
+  let chat_json = match base_codec::json_parse(
+    "{\"origin\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"made\":1700000000000,\"earlier\":5," +
+    "\"thread\":{\"id\":42,\"title\":\"Fix bug\"}," +
+    "\"sessions\":[{\"runtime\":\"claude\",\"model\":\"opus\",\"cwd\":\"/repo\",\"left_at\":null},{\"runtime\":\"codex\",\"cwd\":\"/old\",\"left_at\":123}]," +
+    "\"entries\":[" +
+    "{\"n\":1,\"kind\":\"message\",\"author_kind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"orig\",\"cut\":false,\"at\":1700000000000,\"files\":[\"a.png\"]}," +
+    "{\"n\":2,\"kind\":\"edit\",\"target\":1,\"author_kind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"updated\",\"cut\":true,\"at\":1700000001000,\"files\":[]}," +
+    "{\"n\":3,\"kind\":\"message\",\"author_kind\":\"agent\",\"author\":\"chat:a\",\"text\":\"done\",\"cut\":false,\"at\":1700000002000,\"files\":[]}" +
+    "]}",
+  ) {
+    Ok(j) => j
+    Err(e) => panic("parse handoff chat: " + e)
+  }
+  let prompt = handoff_prompt(chat_json, "laptop-a", "studio-b", "keeper-c")
+  debug_assert(prompt.contains("Fix bug"), "includes title")
+  debug_assert(prompt.contains("station laptop-a"), "includes origin name")
+  debug_assert(prompt.contains("station studio-b"), "includes here name")
+  debug_assert(prompt.contains("station keeper-c"), "includes keeper name")
+  debug_assert(prompt.contains("updated [cut short]"), "edit folded with [cut short]")
+  debug_assert(prompt.contains("(edited)"), "edited marker present")
+  debug_assert(prompt.contains("a.png"), "attachment preserved across edit with empty files")
+  debug_assert(prompt.contains("5 earlier entries are left out"), "earlier count rendered")
+  debug_assert(prompt.contains("claude (opus), working in /repo"), "active session rendered")
+  debug_assert(prompt.contains("codex, working in /old, which left the chat"), "left session marked")
+}

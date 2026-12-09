@@ -19,6 +19,19 @@ pub let CLOUD_WRITE_MS : Int = 15000
 /// How long one read of the cloud's lock may take within that (`ASKED_MS`).
 pub let LOCK_ASKED_MS : Int = 3000
 
+let LOCK_LIMITED_TRIES : Int = 6
+
+/// Back off within the write's original deadline and leave room for the next request.
+fn lock_limited_wait(left : Int) -> Int {
+  if left > 13500 {
+    10000
+  } else if left > 4000 {
+    left - 3500
+  } else {
+    if left > 1500 { 1000 } else { left - 500 }
+  }
+}
+
 /// The person's own lock at the cloud (`personal-lock.ts` `PATH`).
 pub let PERSONAL_LOCK_PATH : String = "/v1/me/personal-lock"
 
@@ -27,16 +40,52 @@ pub fn workspace_lock_path(ws : String) -> String {
   "/v1/workspaces/" + encode_uri_component(ws) + "/lock"
 }
 
+/// Set the host's cloud requests for locks with wire-dispatch notification (`on_dispatch` fires right as the HTTP
+/// request actually dispatches onto the wire, after token resolution and the send fiber's final `may_send` check).
+pub fn ClientCore::set_cloud_lock_exec_with_dispatch(
+  self : ClientCore,
+  exec : (String, String, String, Option[base_codec::Json], () -> Bool, () -> Unit, (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit,
+) -> Unit {
+  self.lock_writes.cloud_exec = Some(exec)
+}
+
 /// Set the host's cloud requests for locks: `(sub, method, path, body, may_send, k)` asks the cloud once as account
 /// `sub` (its token, a refresh and one retry on `401`, the session fence) and answers `k` with the reply as it came,
 /// any status (`CloudReply`), or why none came. `may_send` is asked just before each request goes out (the first, and
 /// one sent again after a refresh): false, nothing goes (the write's deadline passed, or what it was asked under
 /// changed while a token was refreshed).
+/// This adapter supports older hosts. Without an explicit dispatch signal, it conservatively retains records whose
+/// outcome is unknown. New hosts should use `set_cloud_lock_exec_with_dispatch`.
 pub fn ClientCore::set_cloud_lock_exec(
   self : ClientCore,
   exec : (String, String, String, Option[base_codec::Json], () -> Bool, (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit,
 ) -> Unit {
-  self.lock_writes.cloud_exec = Some(exec)
+  self.set_cloud_lock_exec_with_dispatch(fn(
+    sub : String,
+    method : String,
+    path : String,
+    body : Option[base_codec::Json],
+    may_send : () -> Bool,
+    on_dispatch : () -> Unit,
+    k : (Result[CloudReply, protocol::CoreError]) -> Unit,
+  ) -> Unit {
+    let wrapped_may = fn() -> Bool {
+      let ok = may_send()
+      if ok {
+        on_dispatch()
+      }
+      ok
+    }
+    exec(sub, method, path, body, wrapped_may, fn(r : Result[CloudReply, protocol::CoreError]) -> Unit {
+      match r {
+        Ok(_) => on_dispatch()
+        Err(e) => if e.code != "cloud_request_dropped" && e.code != "cloud_aborted" && e.code != "cloud_transport_required" {
+          on_dispatch()
+        }
+      }
+      k(r)
+    })
+  })
 }
 
 /// The cloud did not answer a lock write by its deadline: nothing saved, try again (`cloudSilent`).
@@ -72,6 +121,7 @@ fn ClientCore::cloud_lock_req_k(
   wait_ms : Int,
   may : () -> Bool,
   k : (CloudLockStep) -> Unit,
+  on_dispatch : () -> Unit = fn() -> Unit { () },
 ) -> Unit {
   let exec = match self.lock_writes.cloud_exec {
     Some(e) => e
@@ -107,7 +157,7 @@ fn ClientCore::cloud_lock_req_k(
   let origin = self.cloud_origin
   // (by the clock too: a request ready to go as its deadline came is past it, whichever ran first)
   let req_deadline : Int64 = self.rt.now() + wait_ms.to_int64()
-  exec(sub, method, path, body, fn() -> Bool { !answered[0] && self.rt.now() < req_deadline && may() }, fn(r : Result[CloudReply, protocol::CoreError]) -> Unit {
+  exec(sub, method, path, body, fn() -> Bool { !answered[0] && self.rt.now() < req_deadline && may() }, on_dispatch, fn(r : Result[CloudReply, protocol::CoreError]) -> Unit {
     deadline.interrupt()
     match r {
       Err(e) => finish(CloudLockStep::Refused(e, 0, base_codec::json_null()))
@@ -251,10 +301,96 @@ fn ClientCore::hold_cloud_chain(self : ClientCore, ws : String, entries : Array[
     None => return Ok(())
   }
   // (what could not be written is the caller's failure; a chain the rules do not take is not)
+  let p = self.lock_read_part(ws)
+  let c = native_lock_crypto()
+  for i in 0..<entries.length() {
+    p.shown.set(lock_entry_hash(entries[i], c), true)
+  }
   match self.apply_lock_chain_for_workspace(ws, entries, genesis, emit_rejected=false) {
     Err(msg) => if msg.contains("failed to persist lock state") || msg.contains("persisted lock state unreadable") { Err(msg) } else { Ok(()) }
     Ok(_) => Ok(())
   }
+}
+
+/// A push can install the winner before the Cloud conflict reply arrives. Follow that single authorization
+/// change only when the 409 agrees with the kept chain and its last entry won on the same parent.
+fn ClientCore::take_observed_lock_conflict(
+  self : ClientCore,
+  fence : LockFence,
+  sent : form::Json,
+  reply : base_codec::Json,
+) -> Unit {
+  let gen = self.auth.workspace_auth_gen(fence.ws)
+  if gen != fence.gen + 1 {
+    return
+  }
+  let changes = match self.lock_writes.last_gen_move.get(fence.ws) {
+    Some((from, to, false, hashes, _)) if from == fence.gen && to == gen && hashes.length() == 1 => hashes
+    _ => return
+  }
+  let (_, head, kept, _) = match self.held_lock_of(fence.ws) {
+    Some(h) if h.2.length() > 0 => h
+    _ => return
+  }
+  let won = kept[kept.length() - 1]
+  if changes[0] != head || lock_entry_seq(sent) != lock_entry_seq(won) || lock_entry_prev(sent) != lock_entry_prev(won) {
+    return
+  }
+  match cloud_lock_entries_of(reply) {
+    Some(entries) if lock_same_hash_seq(entries, kept, native_lock_crypto()) =>
+    // The shared conflict path verifies the reply and decides whether to sign again.
+    fence.gen = gen
+    _ => ()
+  }
+}
+
+/// Retry a foreground Cloud lock request with its original body, authorization and deadline.
+fn ClientCore::cloud_lock_rate_limited_k(
+  self : ClientCore,
+  fence : LockFence,
+  method : String,
+  path : String,
+  body : Option[base_codec::Json],
+  deadline : Int64,
+  k : (CloudLockStep) -> Unit,
+  extra_may_send : () -> Bool = fn() -> Bool { true },
+) -> Unit {
+  let remaining = fn() -> Int { (deadline - self.rt.now()).to_int() }
+  let interrupted = CloudLockStep::Refused(protocol::CoreError::{ code: "keep_interrupted", message: "" }, 0, base_codec::json_null())
+  let may = fn() -> Bool { remaining() > 0 && self.fence_broken(fence).is_none() && extra_may_send() }
+  let send = fn(tries : Int, again : (Int) -> Unit) -> Unit {
+    match self.fence_broken(fence) {
+      Some(e) => {
+        k(CloudLockStep::Refused(e, 0, base_codec::json_null()))
+        return
+      }
+      None => ()
+    }
+    if !extra_may_send() {
+      k(interrupted)
+      return
+    }
+    let rem = remaining()
+    if rem <= 0 {
+      k(CloudLockStep::Refused(self.cloud_silent(), 0, base_codec::json_null()))
+      return
+    }
+    // A POST may need a read to confirm what committed. Limit a single GET to the normal read budget.
+    let budget = if method == "POST" && rem > LOCK_ASKED_MS + 1000 { rem - LOCK_ASKED_MS }
+    else if method == "GET" && rem > LOCK_ASKED_MS { LOCK_ASKED_MS }
+    else { rem }
+    self.cloud_lock_req_k(fence.sub, method, path, body, budget, may, fn(step : CloudLockStep) -> Unit {
+      match step {
+        CloudLockStep::Refused(_, _, _) if !extra_may_send() => k(interrupted)
+        CloudLockStep::Refused(err, 429, _) if fence.by_hand && err.code == "rate_limited" && tries < LOCK_LIMITED_TRIES && remaining() > 1000 => {
+          // timer: backoff after a 429, within the original Cloud request deadline.
+          self.rt.after_with(lock_limited_wait(remaining()), fn() -> Unit { again(tries + 1) }, true, "workspace-lock:limited")
+        }
+        _ => k(step)
+      }
+    })
+  }
+  loop_int(send, 0)
 }
 
 /// Commit `adding` (the entries after the held chain, in `chain`, `chain` ending with them) of `ws` to the cloud's
@@ -270,6 +406,7 @@ fn ClientCore::commit_workspace_lock_k(
   chain : Array[form::Json],
   adding : Array[form::Json],
   k : (LockCommit) -> Unit,
+  extra_may_send : () -> Bool = fn() -> Bool { true },
 ) -> Unit {
   let ws = fence.ws
   let sub = fence.sub
@@ -297,26 +434,12 @@ fn ClientCore::commit_workspace_lock_k(
     }
   }
   let post = fn(entries : Array[form::Json], pk : (CloudLockStep) -> Unit) -> Unit {
-    match stale() {
-      Some(e) => {
-        pk(CloudLockStep::Refused(e, 0, base_codec::json_null()))
-        return
-      }
-      None => ()
-    }
-    let rem = remaining()
-    if rem <= 0 {
-      pk(CloudLockStep::Refused(self.cloud_silent(), 0, base_codec::json_null()))
-      return
-    }
-    // (room kept for the read that finds out what a lost answer did)
-    let budget = if rem > LOCK_ASKED_MS + 1000 { rem - LOCK_ASKED_MS } else { rem }
     let arr : Array[base_codec::Json] = []
-    for i in 0..<entries.length() {
-      arr.push(form_to_codec(entries[i]))
+    for entry in entries {
+      arr.push(form_to_codec(entry))
     }
     let body = base_codec::json_obj([("entries", base_codec::json_arr(arr)), ("cas", base_codec::json_bool(true))])
-    self.cloud_lock_req_k(sub, "POST", path, Some(body), budget, fn() -> Bool { self.rt.now() < deadline && stale().is_none() }, pk)
+    self.cloud_lock_rate_limited_k(fence, "POST", path, Some(body), deadline, pk, extra_may_send=extra_may_send)
   }
   let read_cloud = fn(rk : (Option[Array[form::Json]]) -> Unit) -> Unit {
     if stale().is_some() {
@@ -440,6 +563,11 @@ fn ClientCore::commit_workspace_lock_k(
     }
   }
   post(adding, fn(first : CloudLockStep) -> Unit {
+    match first {
+      CloudLockStep::Refused(err, 409, data) if adding.length() == 1 && is_workspace_lock_conflict(err.code) =>
+      self.take_observed_lock_conflict(fence, adding[0], data)
+      _ => ()
+    }
     match stale() {
       Some(e) => {
         k(LockCommit::Failed(e))

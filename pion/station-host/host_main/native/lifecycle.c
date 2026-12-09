@@ -299,10 +299,7 @@ int host_watch_dir(const char *path) {
 #endif
 }
 
-void host_clear_watch(int fd) {
-  char events[4096];
-  while (read(fd, events, sizeof events) > 0) {}
-}
+
 
 int host_owner_fd(int pid) {
   if (pid <= 0) return -1;
@@ -691,10 +688,7 @@ int host_watch_dir(const char *path) {
   return bridge_start(change, BRIDGE_CHANGES);
 }
 
-void host_clear_watch(int fd) {
-  char events[4096];
-  while (recv(sock_of(fd), events, (int)sizeof events, 0) > 0) {}
-}
+
 
 // `pid`'s end told: readable once it exited (at once when it is gone already). OpenProcess with SYNCHRONIZE waits on
 // the process itself, never on a pid reused after it.

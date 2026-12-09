@@ -1,6 +1,6 @@
 # Sourced by ios.sh (and ios-product-test.sh): app_bundle puts what the iOS app carries into $APPDIR, from the
 # current directory's out/core and $HERMES_SLICE: the core's bytecode, Hermes's framework (neither for the Pion core's
-# app, STILLFAIL_CORE=pion), its words (ios/*.lproj), the
+# app, STILLFAIL_CORE=pion), its words (ios/*.lproj, and its share extension's ios/share/*.lproj), the
 # product's identity (MBUI_IOS_PRODUCT: monoid's names and cloud; iOS has no macOS LSEnvironment, so the app reads the
 # signed MBUIEnvironment before the core starts) and PostHog's key (STILLFAIL_POSTHOG).
 IOS_BUNDLE_D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +14,12 @@ app_bundle() {
   for lproj in "$IOS_BUNDLE_D"/../ios/*.lproj; do
     [ -d "$lproj" ] && cp -R "$lproj" "$APPDIR/"
   done
+  # the share extension's words, its own (ios_share.m reads them in the person's language, the app's name put in)
+  if [ -d "$APPDIR/PlugIns/Share.appex" ]; then
+    for lproj in "$IOS_BUNDLE_D"/../ios/share/*.lproj; do
+      [ -d "$lproj" ] && cp -R "$lproj" "$APPDIR/PlugIns/Share.appex/"
+    done
+  fi
   case ${MBUI_IOS_PRODUCT:-stillfail} in
     stillfail) ;;
     monoid)
@@ -21,7 +27,6 @@ app_bundle() {
         plutil -replace CFBundleName -string monoid "$p"
         plutil -replace CFBundleDisplayName -string monoid "$p"
       done
-      plutil -replace MBUIShareTaken -string '已收下。打开 monoid，选要发到的对话。' "$APPDIR/PlugIns/Share.appex/Info.plist"
       plutil -replace MBUIEnvironment -json '{"MBUI_CLOUD":"https://app.monoid.build","MBUI_PRODUCT":"monoid"}' "$APPDIR/Info.plist"
       ;;
     *) echo 'ios.sh: MBUI_IOS_PRODUCT must be stillfail or monoid' >&2; return 1 ;;

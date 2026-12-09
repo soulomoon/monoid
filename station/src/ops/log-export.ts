@@ -10,7 +10,7 @@
 // kept.
 import { Effect } from "effect";
 import { wall } from "./fibers.ts";
-import type { Level, Line } from "./log.ts";
+import { type Level, type Line, writeStderr } from "./log.ts";
 import { scrubMessage } from "./telemetry.ts";
 
 const EVERY_MS = 5_000;
@@ -185,7 +185,7 @@ export class LogExport {
         // Not through the log: that would send itself.
         if (wall.now() - this.saidFailed > SAY_FAILED_MS) {
           this.saidFailed = wall.now();
-          process.stderr.write(`${new Date(wall.now()).toISOString()}  WARN telemetry: the station's log not sent error=${(error as Error).message}\n`);
+          writeStderr(`${new Date(wall.now()).toISOString()}  WARN telemetry: the station's log not sent error=${(error as Error).message}\n`);
         }
         return;
       }

@@ -315,7 +315,9 @@ test("run: ready, serving, its heartbeat, the loopback port, the status socket, 
   // `stillfail heap`: asked of the running station, its answer's file said
   const heap = run(["heap", "--data", data]);
   assert.equal(heap.code, 0, heap.err);
-  const snapshot = JSON.parse(readFileSync(heap.out.trim(), "utf8"));
+  const heapMatch = heap.out.trim().match(/^(.+) \(\d+ MB, \d+ ms\)$/);
+  assert.ok(heapMatch, `heap output format: ${heap.out}`);
+  const snapshot = JSON.parse(readFileSync(heapMatch[1]!, "utf8"));
   assert.equal(snapshot.pid, a.child.pid);
 
   // a handover: the next process started beside it waits for it to go

@@ -1,0 +1,98 @@
+// Parity unit tests for local Slack `slack_models_hook_in_dir` (`statuses_kept(db)` from `profile_status`)
+// and `SLACK_THREAD_SERIAL` per-thread FIFO non-starving queue cleanup.
+
+import "base_codec"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "parity(slack): slack_models_hook_cb surfaces models discovered in profile_status" {
+  let dir = station_sys::tmpdir() + "/sf-slack-models-" + host_shim::wall_ms().to_string() + "-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir")
+  let _ = station_sys::write_file_atomic(dir + "/mesh/cloud.json", "{\"workspace\":\"ws1\"}".to_bytes())
+  let _ = station_sys::write_file_atomic(
+    dir + "/config.json",
+    "{\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}],\"connects\":[{\"id\":\"sl1\",\"kind\":\"slack\",\"bind\":{\"runtime\":\"claude\"}}]}".to_bytes(),
+  )
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = station_store::init_schema(db)
+  match db.run(
+    "INSERT OR REPLACE INTO profile_status(profile,check_json,quota_json) VALUES('cc',?1,'{}')",
+    [base_codec::json_str("{\"ok\":true,\"models\":[\"claude-sonnet-5-5-status-only\"]}")],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert profile_status: " + e.message)
+  }
+  db.close()
+
+  let all = slack_models_hook_in_dir(dir, "sl1", "U1", false, host_shim::wall_ms())
+  let first = slack_models_hook_in_dir(dir, "sl1", "U1", true, host_shim::wall_ms())
+  let mut found_all = false
+  for p in all {
+    if p.0 == "claude" && p.1 == Some("claude-sonnet-5-5-status-only") { found_all = true }
+  }
+  let mut found_first = false
+  for p in first {
+    if p.0 == "claude" && p.1 == Some("claude-sonnet-5-5-status-only") { found_first = true }
+  }
+  debug_assert(found_all && found_first, "both connect_models_for and connect_models_first include profile_status models")
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+test "parity(slack): per-thread serial queue drains locally in FIFO order without re-submitting and evicts when idle" {
+  let cid = "sl-ser-" + host_shim::wall_ms().to_string()
+  let key = slack_thread_serial_key(cid, "C1", "1.1")
+  let before_count = slack_thread_serial_count()
+  let st = SLACK_THREAD_SERIAL.lock()
+  st.next_gen = st.next_gen + 1L
+  let g_work = st.next_gen
+  st.next_gen = st.next_gen + 1L
+  let g_clear = st.next_gen
+  st.next_gen = st.next_gen + 1L
+  let g_stands = st.next_gen
+  let clear_job = LocalSlackLiveJob::{
+    data: "",
+    local: cid,
+    workspace: "ws1",
+    stands: None,
+    ch: "C1",
+    tts: "1.1",
+    action: SlackLiveAction::Working("", None),
+    gen: g_clear,
+  }
+  let stands_job = LocalSlackLiveJob::{
+    data: "",
+    local: cid,
+    workspace: "ws1",
+    stands: None,
+    ch: "C1",
+    tts: "1.1",
+    action: SlackLiveAction::StandsAt("done", ""),
+    gen: g_stands,
+  }
+  st.threads.set(key, SlackThreadQueue::{
+    running: true,
+    latest_gen: g_stands,
+    latest_working_start_gen: g_work,
+    head: 0,
+    queue: [clear_job, stands_job],
+  })
+  SLACK_THREAD_SERIAL.unlock()
+
+  let (latest_gen, latest_work_start) = slack_thread_serial_gens(key)
+  debug_assert(g_work < latest_gen, "stale Working(working) is superseded by later clear/standsAt")
+  debug_assert(!(g_clear < latest_work_start), "Working('') clear is NEVER superseded by StandsAt")
+  debug_assert(latest_work_start <= g_stands, "StandsAt is not superseded by earlier Working(working)")
+
+  // Local drain pops Working("") then StandsAt("done") in strict FIFO order without touching any pool, then evicts.
+  match slack_thread_serial_pop_next(key) {
+    Some(j1) => debug_assert(j1.gen == g_clear && (j1.action is Working("", _)), "first popped is Working('')")
+    None => panic("expected Working('') job")
+  }
+  match slack_thread_serial_pop_next(key) {
+    Some(j2) => debug_assert(j2.gen == g_stands && (j2.action is StandsAt("done", "")), "second popped is StandsAt('done')")
+    None => panic("expected StandsAt('done') job")
+  }
+  debug_assert(slack_thread_serial_pop_next(key).is_none(), "queue empty after draining both queued jobs")
+  debug_assert(slack_thread_serial_count() == before_count, "idle thread entry evicted from SLACK_THREAD_SERIAL")
+}

@@ -1,10 +1,11 @@
 // Thread entries, letters, session transcripts, log caches/spans/revisions, room eviction, and message search (account.ts).
 import type { SqlValue } from "../host.ts";
 import { lowerBound, upperBound } from "../ordered.ts";
+import { get } from "../util.ts";
 import { work } from "../work.ts";
 import { Cache, type DbEnv, type J, K, type LogTable, frozen, like, logColumns, logId, parse } from "./collection.ts";
 import { LogIndex, LogIndices } from "./log-index.ts";
-import { type SchemaSnapshot, ensureKept, ensureSaid } from "./schema.ts";
+import { type SchemaSnapshot, ensureKept, ensureSaidOnOpen } from "./schema.ts";
 import type { SlackSaidStore } from "./slack-said.ts";
 
 /// How many items of a log a read takes from SQLite one by one, beside those parsed already; more, it reads the range.
@@ -22,11 +23,17 @@ const saidKey = (stations: string[], terms: string[], limit: number) => JSON.str
 const LOG_PUTS_KEPT = 64;
 const LOG_PUTS_LOGS = 512;
 
+/// Lightweight per-message metadata for a chat's outline (`peopleOutline`): read solely from covering `entry_person`
+/// without touching `entry.json`, edits, or JSON.parse.
+export type PersonMeta = { seq: number; at: number | null; author: string };
+
 export class LogsStore {
   readonly #env: DbEnv;
   readonly #slack: SlackSaidStore;
   /// Whether what was said can be found (`said` is there; it could not be made without room).
   #said = false;
+  /// Whether `entry_person` exists (either legacy or current covering); false only while a missing index is deferred.
+  #hasEntryPerson = true;
   /// SQLite `PRAGMA page_size` (immutable for an opened database) and last measured `used()` bytes, cleared on write/commit/vacuum.
   #pageSize: number | null = null;
   #used: number | null = null;
@@ -54,20 +61,30 @@ export class LogsStore {
     this.#slack = slack;
   }
 
-  openSaid(readOnly: boolean, snapshot?: SchemaSnapshot): void {
+  openSaid(readOnly: boolean, snapshot?: SchemaSnapshot): string[] {
     const sql = this.#env.sql;
     if (!readOnly) {
       try {
-        ensureSaid(sql, snapshot);
+        const deferred = ensureSaidOnOpen(sql, snapshot);
         this.#said = true;
+        this.#hasEntryPerson = !deferred.includes("entry_person") || (snapshot !== undefined && snapshot.indexes.has("entry_person"));
+        return deferred;
       } catch {
         // No room to make it: messages are not found by their words this time.
+        this.#hasEntryPerson = snapshot ? snapshot.indexes.has("entry_person") : true;
+        return [];
       }
-      return;
     }
     if (snapshot ? snapshot.tables.has("said") : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'said'").length > 0) {
       this.#said = true;
     }
+    this.#hasEntryPerson = snapshot ? snapshot.indexes.has("entry_person") : true;
+    return [];
+  }
+
+  /// Marks `entry_person` available after its deferred background creation finishes.
+  markEntryPersonReady(): void {
+    this.#hasEntryPerson = true;
   }
 
   openEvicted(snapshot?: SchemaSnapshot): void {
@@ -159,16 +176,158 @@ export class LogsStore {
   // ── what was said ──
 
   /// The messages of these stations whose latest text has every one of `terms` (case aside), newest first.
+  /// Terms that require Unicode case folding (non-ASCII cased characters, or ASCII `i`/`k` which can match `İ`/`K`)
+  /// are prefiltered inside SQLite (exact ASCII runs + Unicode preimage char checks) and scanned via indexed
+  /// per-station row-value cursors over `said_station_at (station, at DESC, seq DESC)` with geometric page growth.
   findSaid(stations: string[], terms: string[], limit: number): { station: string; thread: number; seq: number; at: number | null; text: string }[] {
-    if (!this.#said || stations.length === 0 || terms.length === 0) return [];
+    if (!this.#said || stations.length === 0 || terms.length === 0 || limit <= 0) return [];
     const key = saidKey(stations, terms, limit);
     const kept = this.#saidFound.get(key);
     if (kept !== undefined && kept.rev === this.#saidRev) return this.#saidUsed(key, kept).found;
-    const where = [`s.station IN (${stations.map(() => "?").join(", ")})`, ...terms.map(() => "s.text LIKE ? ESCAPE '\\'")];
-    const params: SqlValue[] = [...stations, ...terms.map(like), limit];
-    const found = this.#env.sql
-      .all(`SELECT s.station, s.thread, s.seq, s.at, s.text FROM said s WHERE ${where.join(" AND ")} ORDER BY s.at IS NULL, s.at DESC, s.seq DESC LIMIT ?`, params)
-      .map((r) => ({ station: String(r[0]), thread: Number(r[1]), seq: Number(r[2]), at: typeof r[3] === "number" ? r[3] : null, text: String(r[4]) }));
+    const plan = planSearchTerms(terms);
+    let found: { station: string; thread: number; seq: number; at: number | null; text: string }[];
+    if (plan.postTerms.length === 0) {
+      const baseWhere = [`s.station IN (${stations.map(() => "?").join(", ")})`, ...plan.where];
+      found = this.#env.sql
+        .all(`SELECT s.station, s.thread, s.seq, s.at, s.text FROM said s WHERE ${baseWhere.join(" AND ")} ORDER BY s.at IS NULL, s.at DESC, s.seq DESC, s.station ASC, s.id ASC LIMIT ?`, [...stations, ...plan.params, limit])
+        .map((r) => ({ station: String(r[0]), thread: Number(r[1]), seq: Number(r[2]), at: typeof r[3] === "number" ? r[3] : null, text: String(r[4]) }));
+    } else {
+      type SaidHit = { station: string; thread: number; seq: number; at: number | null; text: string; id: number };
+      type Cursor = {
+        station: string;
+        phase: "nonNull" | "nonNullTie" | "null" | "nullTie" | "done";
+        pageSize: number;
+        cursorAt: number | null;
+        cursorSeq: number | null;
+        tieAt: number | null;
+        tieSeq: number;
+        tieId: number;
+        buf: SaidHit[];
+        idx: number;
+      };
+      const MAX_PAGE = 256;
+      const initPage = Math.min(Math.max(limit * 4, 16), MAX_PAGE);
+      const uniqueStations = [...new Set(stations)];
+      const extraWhere = plan.where.length > 0 ? ` AND ${plan.where.join(" AND ")}` : "";
+      const sqlNonNullFirst = `SELECT s.station, s.thread, s.seq, s.at, s.text, s.id FROM said s WHERE s.station = ? AND s.at IS NOT NULL${extraWhere} ORDER BY s.at DESC, s.seq DESC, s.id ASC LIMIT ?`;
+      const sqlNonNullNext = `SELECT s.station, s.thread, s.seq, s.at, s.text, s.id FROM said s WHERE s.station = ? AND s.at IS NOT NULL${extraWhere} AND (s.at, s.seq) < (?, ?) ORDER BY s.at DESC, s.seq DESC, s.id ASC LIMIT ?`;
+      const sqlNonNullTie = `SELECT s.station, s.thread, s.seq, s.at, s.text, s.id FROM said s WHERE s.station = ? AND s.at = ? AND s.seq = ?${extraWhere} AND s.id > ? ORDER BY s.id ASC LIMIT ?`;
+      const sqlNullFirst = `SELECT s.station, s.thread, s.seq, s.at, s.text, s.id FROM said s WHERE s.station = ? AND s.at IS NULL${extraWhere} ORDER BY s.seq DESC, s.id ASC LIMIT ?`;
+      const sqlNullNext = `SELECT s.station, s.thread, s.seq, s.at, s.text, s.id FROM said s WHERE s.station = ? AND s.at IS NULL${extraWhere} AND s.seq < ? ORDER BY s.seq DESC, s.id ASC LIMIT ?`;
+      const sqlNullTie = `SELECT s.station, s.thread, s.seq, s.at, s.text, s.id FROM said s WHERE s.station = ? AND s.at IS NULL AND s.seq = ?${extraWhere} AND s.id > ? ORDER BY s.id ASC LIMIT ?`;
+      const matches = (text: string): boolean => {
+        const lower = text.toLowerCase();
+        return plan.postTerms.every((w) => lower.includes(w));
+      };
+      const pushMatches = (buf: SaidHit[], rows: SqlValue[][]) => {
+        for (const r of rows) {
+          const text = String(r[4]);
+          if (matches(text)) {
+            buf.push({ station: String(r[0]), thread: Number(r[1]), seq: Number(r[2]), at: typeof r[3] === "number" ? r[3] : null, text, id: Number(r[5]) });
+          }
+        }
+      };
+      const refill = (c: Cursor) => {
+        c.buf = [];
+        c.idx = 0;
+        while (c.buf.length === 0 && c.phase !== "done") {
+          if (c.phase === "nonNull") {
+            const rows: SqlValue[][] = c.cursorAt === null
+              ? this.#env.sql.all(sqlNonNullFirst, [c.station, ...plan.params, c.pageSize])
+              : this.#env.sql.all(sqlNonNullNext, [c.station, ...plan.params, c.cursorAt, c.cursorSeq!, c.pageSize]);
+            pushMatches(c.buf, rows);
+            if (rows.length < c.pageSize) {
+              c.phase = "null";
+              c.cursorAt = null;
+              c.cursorSeq = null;
+              c.pageSize = initPage;
+            } else {
+              const tail = rows[rows.length - 1]!;
+              c.tieAt = Number(tail[3]);
+              c.tieSeq = Number(tail[2]);
+              c.tieId = Number(tail[5]);
+              c.phase = "nonNullTie";
+              c.pageSize = Math.min(c.pageSize * 4, MAX_PAGE);
+            }
+          } else if (c.phase === "nonNullTie") {
+            const rows: SqlValue[][] = this.#env.sql.all(sqlNonNullTie, [c.station, c.tieAt!, c.tieSeq, ...plan.params, c.tieId, c.pageSize]);
+            pushMatches(c.buf, rows);
+            if (rows.length < c.pageSize) {
+              c.cursorAt = c.tieAt;
+              c.cursorSeq = c.tieSeq;
+              c.phase = "nonNull";
+            } else {
+              c.tieId = Number(rows[rows.length - 1]![5]);
+              c.pageSize = Math.min(c.pageSize * 4, MAX_PAGE);
+            }
+          } else if (c.phase === "null") {
+            const rows: SqlValue[][] = c.cursorSeq === null
+              ? this.#env.sql.all(sqlNullFirst, [c.station, ...plan.params, c.pageSize])
+              : this.#env.sql.all(sqlNullNext, [c.station, ...plan.params, c.cursorSeq, c.pageSize]);
+            pushMatches(c.buf, rows);
+            if (rows.length < c.pageSize) {
+              c.phase = "done";
+            } else {
+              const tail = rows[rows.length - 1]!;
+              c.tieSeq = Number(tail[2]);
+              c.tieId = Number(tail[5]);
+              c.phase = "nullTie";
+              c.pageSize = Math.min(c.pageSize * 4, MAX_PAGE);
+            }
+          } else {
+            const rows: SqlValue[][] = this.#env.sql.all(sqlNullTie, [c.station, c.tieSeq, ...plan.params, c.tieId, c.pageSize]);
+            pushMatches(c.buf, rows);
+            if (rows.length < c.pageSize) {
+              c.cursorSeq = c.tieSeq;
+              c.phase = "null";
+            } else {
+              c.tieId = Number(rows[rows.length - 1]![5]);
+              c.pageSize = Math.min(c.pageSize * 4, MAX_PAGE);
+            }
+          }
+        }
+      };
+      const peek = (c: Cursor): SaidHit | null => {
+        if (c.idx >= c.buf.length) refill(c);
+        return c.idx < c.buf.length ? c.buf[c.idx]! : null;
+      };
+      const better = (a: SaidHit, b: SaidHit): boolean => {
+        const aNull = a.at === null ? 1 : 0;
+        const bNull = b.at === null ? 1 : 0;
+        if (aNull !== bNull) return aNull < bNull;
+        if (a.at !== b.at) return a.at! > b.at!;
+        if (a.seq !== b.seq) return a.seq > b.seq;
+        if (a.station !== b.station) return a.station < b.station;
+        return a.id < b.id;
+      };
+      const cursors: Cursor[] = uniqueStations.map((station) => ({
+        station,
+        phase: "nonNull",
+        pageSize: initPage,
+        cursorAt: null,
+        cursorSeq: null,
+        tieAt: null,
+        tieSeq: 0,
+        tieId: 0,
+        buf: [],
+        idx: 0,
+      }));
+      found = [];
+      while (found.length < limit) {
+        let bestIdx = -1;
+        let bestHit: SaidHit | null = null;
+        for (let i = 0; i < cursors.length; i++) {
+          const h = peek(cursors[i]!);
+          if (h !== null && (bestHit === null || better(h, bestHit))) {
+            bestHit = h;
+            bestIdx = i;
+          }
+        }
+        if (bestHit === null) break;
+        cursors[bestIdx]!.idx++;
+        found.push({ station: bestHit.station, thread: bestHit.thread, seq: bestHit.seq, at: bestHit.at, text: bestHit.text });
+      }
+    }
     this.#saidFound.delete(key);
     this.#saidFound.set(key, { rev: this.#saidRev, found });
     if (this.#saidFound.size > SAID_FOUND_KEPT) this.#saidFound.delete(this.#saidFound.keys().next().value!);
@@ -198,28 +357,84 @@ export class LogsStore {
   }
 
   /// The messages of one thread whose latest text has every one of `terms` (case aside), oldest first, with their
-  /// words (a chat's own find: all of them, as `findSaid` looks).
+  /// words (a chat's own find: all of them, as `findSaid` looks). Terms requiring Unicode case folding are scanned in
+  /// bounded 256-row indexed batches (`s.seq > ? LIMIT 256`) and verified with JS `toLowerCase()`.
   findInThread(station: string, thread: number, terms: string[]): { seq: number; text: string }[] {
     if (!this.#said || terms.length === 0) return [];
-    const where = ["s.station = ?", "s.thread = ?", ...terms.map(() => "s.text LIKE ? ESCAPE '\\'")];
-    const params: SqlValue[] = [station, thread, ...terms.map(like)];
-    return this.#env.sql.all(`SELECT s.seq, s.text FROM said s WHERE ${where.join(" AND ")} ORDER BY s.seq`, params).map((r) => ({ seq: Number(r[0]), text: String(r[1]) }));
+    const plan = planSearchTerms(terms);
+    const where = ["s.station = ?", "s.thread = ?", ...plan.where];
+    if (plan.postTerms.length === 0) {
+      return this.#env.sql
+        .all(`SELECT s.seq, s.text FROM said s WHERE ${where.join(" AND ")} ORDER BY s.seq`, [station, thread, ...plan.params])
+        .map((r) => ({ seq: Number(r[0]), text: String(r[1]) }));
+    }
+    const BATCH = 256;
+    const firstSql = `SELECT s.seq, s.text FROM said s WHERE ${where.join(" AND ")} ORDER BY s.seq LIMIT ?`;
+    const nextSql = `SELECT s.seq, s.text FROM said s WHERE ${[...where, "s.seq > ?"].join(" AND ")} ORDER BY s.seq LIMIT ?`;
+    const out: { seq: number; text: string }[] = [];
+    let cursorSeq: number | null = null;
+    while (true) {
+      const rows: SqlValue[][] = cursorSeq === null
+        ? this.#env.sql.all(firstSql, [station, thread, ...plan.params, BATCH])
+        : this.#env.sql.all(nextSql, [station, thread, ...plan.params, cursorSeq, BATCH]);
+      for (const r of rows) {
+        const text = String(r[1]);
+        const lower = text.toLowerCase();
+        if (plan.postTerms.every((w) => lower.includes(w))) {
+          out.push({ seq: Number(r[0]), text });
+        }
+      }
+      if (rows.length < BATCH) break;
+      cursorSeq = Number(rows[rows.length - 1]![0]);
+    }
+    return out;
   }
 
   /// The latest matching message in each of `targets` whose latest text has every one of `terms` (case aside), keyed
   /// by `${station}\u0001${thread}`. Queries each (station, thread) via `said`'s UNIQUE (station, thread, seq) index
-  /// so unrelated threads are never scanned.
+  /// so unrelated threads are never scanned, using bounded keyset pages when Unicode post-filtering is needed.
   findSaidInThreads(targets: readonly { station: string; thread: number }[], terms: string[]): Map<string, { seq: number; at: number | null; text: string }> {
     const out = new Map<string, { seq: number; at: number | null; text: string }>();
     if (!this.#said || targets.length === 0 || terms.length === 0) return out;
-    const where = ["s.station = ?", "s.thread = ?", ...terms.map(() => "s.text LIKE ? ESCAPE '\\'")];
-    const sql = `SELECT s.seq, s.at, s.text FROM said s WHERE ${where.join(" AND ")} ORDER BY s.seq DESC LIMIT 1`;
-    const termParams = terms.map(like);
+    const plan = planSearchTerms(terms);
+    const baseWhere = ["s.station = ?", "s.thread = ?", ...plan.where];
+    if (plan.postTerms.length === 0) {
+      const sql = `SELECT s.seq, s.at, s.text FROM said s WHERE ${baseWhere.join(" AND ")} ORDER BY s.seq DESC LIMIT 1`;
+      for (const { station, thread } of targets) {
+        const key = `${station}\u0001${thread}`;
+        if (out.has(key)) continue;
+        const rows = this.#env.sql.all(sql, [station, thread, ...plan.params]);
+        if (rows.length > 0) {
+          const r = rows[0]!;
+          out.set(key, { seq: Number(r[0]), at: typeof r[1] === "number" ? r[1] : null, text: String(r[2]) });
+        }
+      }
+      return out;
+    }
+    const firstSql = `SELECT s.seq, s.at, s.text FROM said s WHERE ${baseWhere.join(" AND ")} ORDER BY s.seq DESC LIMIT ?`;
+    const nextSql = `SELECT s.seq, s.at, s.text FROM said s WHERE ${[...baseWhere, "s.seq < ?"].join(" AND ")} ORDER BY s.seq DESC LIMIT ?`;
     for (const { station, thread } of targets) {
       const key = `${station}\u0001${thread}`;
       if (out.has(key)) continue;
-      const r = this.#env.sql.all(sql, [station, thread, ...termParams])[0];
-      if (r !== undefined) out.set(key, { seq: Number(r[0]), at: typeof r[1] === "number" ? r[1] : null, text: String(r[2]) });
+      let pageSize = 16;
+      let cursorSeq: number | null = null;
+      while (true) {
+        const rows: SqlValue[][] = cursorSeq === null
+          ? this.#env.sql.all(firstSql, [station, thread, ...plan.params, pageSize])
+          : this.#env.sql.all(nextSql, [station, thread, ...plan.params, cursorSeq, pageSize]);
+        let matched = false;
+        for (const r of rows) {
+          const text = String(r[2]);
+          const lower = text.toLowerCase();
+          if (!plan.postTerms.every((w) => lower.includes(w))) continue;
+          out.set(key, { seq: Number(r[0]), at: typeof r[1] === "number" ? r[1] : null, text });
+          matched = true;
+          break;
+        }
+        if (matched || rows.length < pageSize) break;
+        cursorSeq = Number(rows[rows.length - 1]![0]);
+        pageSize = Math.min(pageSize * 4, 256);
+      }
     }
     return out;
   }
@@ -379,14 +594,102 @@ export class LogsStore {
     return out;
   }
 
+  /// People's messages in a chat up to entry `upTo`, returning only `(seq, at, author)` from covering index
+  /// `entry_person` (zero `entry` table reads, zero `JSON.parse`, zero edit lookups), excluding external bots (`fromBot`).
+  peopleOutline(station: string, thread: number, upTo: number): PersonMeta[] {
+    if (upTo <= 0) return [];
+    const from = this.#hasEntryPerson ? "FROM entry INDEXED BY entry_person" : "FROM entry";
+    const rows = this.#env.sql.all(
+      `SELECT n, json_extract(json, '$.at'), json_extract(json, '$.author'), json_extract(json, '$.fromBot') ${from} WHERE station = ? AND thread = ? AND n BETWEEN 1 AND ? AND json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.authorKind') = 'person' ORDER BY n`,
+      [station, thread, upTo],
+    );
+    work.logNumbers += rows.length;
+    const out: PersonMeta[] = [];
+    for (const r of rows) {
+      if (r[3] === 1) continue;
+      const seq = r[0] as number;
+      const rawAt = r[1];
+      const at = typeof rawAt === "number" && Number.isInteger(rawAt) && rawAt >= 0 && rawAt <= Number.MAX_SAFE_INTEGER ? rawAt : null;
+      const author = typeof r[2] === "string" ? r[2] : "";
+      out.push({ seq, at, author });
+    }
+    return out;
+  }
+
+  /// Targeted person messages and their edits for a bounded set of `seqs` up to entry `upTo` (`chat.outline.rows` and
+  /// batched `chat.said.mine`), reading only the requested entries by PK and their edits via `entry_edit` (no temp B-tree).
+  peopleEntriesOf(station: string, thread: number, upTo: number, seqs: readonly number[]): { held: Map<number, J>; edits: Map<number, number[]> } {
+    const held = new Map<number, J>();
+    const edits = new Map<number, number[]>();
+    if (upTo <= 0 || seqs.length === 0) return { held, edits };
+    const id = String(thread);
+    const unique: number[] = [];
+    const seen = new Set<number>();
+    for (const s of seqs) {
+      if (Number.isInteger(s) && s >= 1 && s <= upTo && !seen.has(s)) {
+        seen.add(s);
+        unique.push(s);
+      }
+    }
+    if (unique.length === 0) return { held, edits };
+    const missing: number[] = [];
+    const candidates = new Map<number, J>();
+    for (const n of unique) {
+      const item = this.#logCache.get(K("entry", station, id, n));
+      if (item === undefined) missing.push(n);
+      else candidates.set(n, item);
+    }
+    for (let i = 0; i < missing.length; i += PEOPLE_READ_AT_ONCE) {
+      const some = missing.slice(i, i + PEOPLE_READ_AT_ONCE);
+      const rows = this.#env.sql.all(
+        "SELECT e.n, e.json FROM json_each(?) AS k CROSS JOIN entry AS e WHERE e.station = ? AND e.thread = ? AND e.n = k.value AND e.n BETWEEN 1 AND ? AND json_extract(e.json, '$.kind') = 'message' AND json_extract(e.json, '$.authorKind') = 'person'",
+        [JSON.stringify(some), station, thread, upTo],
+      );
+      work.logRows += rows.length;
+      for (const r of rows) candidates.set(r[0] as number, this.#logItem("entry", station, id, r[0] as number, r[1]));
+    }
+    const personSeqs: number[] = [];
+    for (const n of unique) {
+      const item = candidates.get(n);
+      if (item !== undefined && get(item, "kind") === "message" && get(item, "authorKind") === "person" && get(item, "fromBot") !== true && get(item, "fromBot") !== 1) {
+        held.set(n, item);
+        personSeqs.push(n);
+      }
+    }
+    if (personSeqs.length === 0) return { held, edits };
+    for (let i = 0; i < personSeqs.length; i += PEOPLE_READ_AT_ONCE) {
+      const some = personSeqs.slice(i, i + PEOPLE_READ_AT_ONCE);
+      const rows = this.#env.sql.all(
+        "SELECT e.n, e.json FROM json_each(?) AS k CROSS JOIN entry AS e INDEXED BY entry_edit WHERE e.station = ? AND e.thread = ? AND json_extract(e.json, '$.kind') = 'edit' AND json_extract(e.json, '$.target') = k.value AND e.n BETWEEN 1 AND ?",
+        [JSON.stringify(some), station, thread, upTo],
+      );
+      work.logRows += rows.length;
+      for (const r of rows) {
+        const n = r[0] as number;
+        const item = this.#logItem("entry", station, id, n, r[1]);
+        const target = get(item, "target");
+        if (typeof target !== "number") continue;
+        const list = edits.get(target);
+        if (list === undefined) edits.set(target, [n]);
+        else if (!list.includes(n)) list.push(n);
+        held.set(n, item);
+      }
+    }
+    for (const list of edits.values()) {
+      if (list.length > 1) list.sort((a, b) => a - b);
+    }
+    return { held, edits };
+  }
+
   /// What people said in a chat up to entry `upTo`, as its outline reads it (views.ts #peopleSaid): its people's messages
   /// (`entry_person`) and the edits of those (`entry_edit`) held, by number, and every edit's number by the message it
   /// edits (`edits`, in order). Found by those indexes alone, the JSON read only of those not parsed already: not the
   /// chat's every entry, its agents' replies most of its bytes (672 KB read for an outline of a few, 2026-11-18).
   peopleEntries(station: string, thread: number, upTo: number): { held: Map<number, J>; edits: Map<number, number[]> } {
     const id = String(thread);
+    const from = this.#hasEntryPerson ? "FROM entry INDEXED BY entry_person" : "FROM entry";
     const people = this.#env.sql.all(
-      "SELECT n FROM entry INDEXED BY entry_person WHERE station = ? AND thread = ? AND n BETWEEN 1 AND ? AND json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.authorKind') = 'person' ORDER BY n",
+      `SELECT n ${from} WHERE station = ? AND thread = ? AND n BETWEEN 1 AND ? AND json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.authorKind') = 'person' ORDER BY n`,
       [station, thread, upTo],
     ).map((r) => r[0] as number);
     const editRows = this.#env.sql.all(
@@ -540,4 +843,122 @@ export class LogsStore {
       }
     });
   }
+}
+
+/// True when `w` contains at least one non-ASCII character and every character is case-invariant across all of Unicode
+/// (ASCII non-letters, CJK Unified Ideographs, Hiragana/Katakana, or Hangul), so SQLite `instr(s.text, w) > 0` is
+/// exact without JS case folding.
+function isCaseInvariantNonAscii(w: string): boolean {
+  let hasNonAscii = false;
+  for (const ch of w) {
+    const cp = ch.codePointAt(0)!;
+    if (cp < 0x80) {
+      if ((cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)) return false;
+    } else {
+      hasNonAscii = true;
+      const cjk = (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af);
+      if (!cjk) return false;
+    }
+  }
+  return hasNonAscii;
+}
+
+/// Exhaustive map of Unicode lowercase output characters whose preimage under `String.prototype.toLowerCase()`
+/// includes a character beyond `{ch, ch.toUpperCase()}` and Greek Extended `0x1F80..0x1FA7` (`+8`), verified over
+/// all Unicode scalar values `U+0000..U+10FFFF`.
+const EXTRA_LOWER_PREIMAGES = new Map<string, readonly string[]>([
+  ["i", ["\u0130"]], ["k", ["\u212a"]], ["\u00e5", ["\u212b"]], ["\u0307", ["\u0130"]],
+  ["\u01c6", ["\u01c5"]], ["\u01c9", ["\u01c8"]], ["\u01cc", ["\u01cb"]], ["\u01f3", ["\u01f2"]],
+  ["\u03b8", ["\u03f4"]], ["\u03c9", ["\u2126"]], ["\u00df", ["\u1e9e"]],
+  ["\u1fb3", ["\u1fbc"]], ["\u1fc3", ["\u1fcc"]], ["\u1ff3", ["\u1ffc"]],
+]);
+
+function unicodeLowerPreimages(ch: string): string[] {
+  const out = new Set<string>([ch]);
+  const up = ch.toUpperCase();
+  if ([...up].length === 1) out.add(up);
+  const cp = ch.codePointAt(0)!;
+  if ((cp >= 0x1f80 && cp <= 0x1f87) || (cp >= 0x1f90 && cp <= 0x1f97) || (cp >= 0x1fa0 && cp <= 0x1fa7)) {
+    out.add(String.fromCodePoint(cp + 8));
+  }
+  const extra = EXTRA_LOWER_PREIMAGES.get(ch);
+  if (extra) for (const c of extra) out.add(c);
+  return [...out];
+}
+
+/// Maximal contiguous ASCII substrings of `w` containing neither `i` nor `k` (so SQLite ASCII `LIKE` is 100% exact).
+function exactAsciiRuns(w: string): string[] {
+  const runs: string[] = [];
+  let cur = "";
+  for (const ch of w) {
+    const cp = ch.codePointAt(0)!;
+    if (cp < 0x80 && ch !== "i" && ch !== "k") {
+      cur += ch;
+    } else {
+      if (cur.length > 0) runs.push(cur);
+      cur = "";
+    }
+  }
+  if (cur.length > 0) runs.push(cur);
+  return runs;
+}
+
+/// Splits search `terms` into exact SQL predicates vs. prefiltered predicates that require JS `toLowerCase()`
+/// verification (non-ASCII cased terms, and ASCII terms containing `i` or `k` which can match `İ` U+0130 or `K` U+212A).
+function planSearchTerms(terms: string[]): { where: string[]; params: SqlValue[]; postTerms: string[] } {
+  const where: string[] = [];
+  const params: SqlValue[] = [];
+  const postTerms: string[] = [];
+  let needsNonAsciiPrefilter = false;
+  const seenNonAscii = new Set<string>();
+  const seenRuns = new Set<string>();
+  for (const raw of terms) {
+    const w = raw.toLowerCase();
+    if (/^[\x00-\x7f]*$/.test(w)) {
+      const hasK = w.includes("k");
+      const hasI = w.includes("i");
+      if (!hasK && !hasI) {
+        where.push("s.text LIKE ? ESCAPE '\\'");
+        params.push(like(w));
+      } else {
+        const parts = ["s.text LIKE ? ESCAPE '\\'"];
+        params.push(like(w));
+        if (hasK) parts.push("instr(s.text, '\u212a') > 0");
+        if (hasI) parts.push("instr(s.text, '\u0130') > 0");
+        where.push(`(${parts.join(" OR ")})`);
+        for (const run of exactAsciiRuns(w)) {
+          if (run.length >= 2 && !seenRuns.has(run)) {
+            seenRuns.add(run);
+            where.push("s.text LIKE ? ESCAPE '\\'");
+            params.push(like(run));
+          }
+        }
+        postTerms.push(w);
+      }
+    } else if (isCaseInvariantNonAscii(w)) {
+      where.push("instr(s.text, ?) > 0");
+      params.push(w);
+    } else {
+      needsNonAsciiPrefilter = true;
+      for (const run of exactAsciiRuns(w)) {
+        if (!seenRuns.has(run)) {
+          seenRuns.add(run);
+          where.push("s.text LIKE ? ESCAPE '\\'");
+          params.push(like(run));
+        }
+      }
+      for (const ch of w) {
+        if (seenNonAscii.size >= 4) break;
+        if (ch.codePointAt(0)! >= 0x80 && !seenNonAscii.has(ch)) {
+          seenNonAscii.add(ch);
+          const pre = unicodeLowerPreimages(ch);
+          where.push(`(${pre.map(() => "instr(s.text, ?) > 0").join(" OR ")})`);
+          for (const p of pre) params.push(p);
+        }
+      }
+      postTerms.push(w);
+    }
+  }
+  if (needsNonAsciiPrefilter) where.push("length(CAST(s.text AS BLOB)) > length(s.text)");
+  return { where, params, postTerms };
 }

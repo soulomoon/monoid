@@ -121,3 +121,51 @@ test("nothing is made one across a missed: what comes after it stays after it, e
   ]);
   assert.deepEqual(told([ev("missed", {}), ev("missed", {})]), [["missed", {}], ["missed", {}]]);
 });
+
+test("burst coalescing merges consecutive profilesPatch by id, folds into set.profiles, and clears on set/del profiles", () => {
+  // 1. Consecutive profilesPatch merge by id (later wins).
+  const merged = told([
+    ev("overview-patch", { profilesPatch: { set: [{ id: "p1", v: 1 }] } }),
+    ev("overview-patch", { set: { counts: { running: 2 } }, profilesPatch: { set: [{ id: "p2", v: 2 }, { id: "p1", v: 3 }] } }),
+  ]);
+  assert.deepEqual(merged, [
+    ["overview-patch", { set: { counts: { running: 2 } }, del: [], profilesPatch: { set: [{ id: "p1", v: 3 }, { id: "p2", v: 2 }] } }],
+    null,
+  ]);
+
+  // 2. set.profiles followed by profilesPatch folds into set.profiles.
+  const folded = told([
+    ev("overview-patch", { set: { profiles: [{ id: "p1", v: 1 }, { id: "p2", v: 2 }] } }),
+    ev("overview-patch", { profilesPatch: { set: [{ id: "p2", v: 20 }] } }),
+  ]);
+  assert.deepEqual(folded, [
+    ["overview-patch", { set: { profiles: [{ id: "p1", v: 1 }, { id: "p2", v: 20 }] }, del: [] }],
+    null,
+  ]);
+
+  // 3. profilesPatch followed by set.profiles or del.profiles clears profilesPatch.
+  const clearedSet = told([
+    ev("overview-patch", { profilesPatch: { set: [{ id: "p1", v: 1 }] } }),
+    ev("overview-patch", { set: { profiles: [{ id: "p1", v: 9 }] } }),
+  ]);
+  assert.deepEqual(clearedSet, [
+    ["overview-patch", { set: { profiles: [{ id: "p1", v: 9 }] }, del: [] }],
+    null,
+  ]);
+
+  const clearedDel = told([
+    ev("overview-patch", { profilesPatch: { set: [{ id: "p1", v: 1 }] } }),
+    ev("overview-patch", { del: ["profiles"] }),
+  ]);
+  assert.deepEqual(clearedDel, [
+    ["overview-patch", { set: {}, del: ["profiles"] }],
+    null,
+  ]);
+
+  // 4. Unfoldable unknown id after set.profiles falls back to emitting patches unmerged.
+  const fallbackBurst = [
+    ev("overview-patch", { set: { profiles: [{ id: "p1", v: 1 }] } }),
+    ev("overview-patch", { profilesPatch: { set: [{ id: "p-missing", v: 2 }] } }),
+  ];
+  assert.deepEqual(coalesced(fallbackBurst), fallbackBurst.map(([n, d]) => [n, d]));
+});

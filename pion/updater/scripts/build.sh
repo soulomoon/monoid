@@ -181,6 +181,23 @@ if [ "$is_win" = 1 ]; then
   "${cc[@]}" -std=c11 -O2 "${cc_extra[@]}" -Wall -Wextra -Werror \
     -c "$SYS_NATIVE/updater_sys_win.c" -o "$work/updater_sys_win.o"
   objs+=("$work/updater_sys_win.o")
+  # Embed an asInvoker UAC manifest so Windows Installer Detection does not
+  # reject CreateProcessW on stillfail-updater.exe with ERROR_ELEVATION_REQUIRED (740).
+  cat > "$work/asinvoker.manifest" <<'MANIFEST'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+MANIFEST
+  printf '1 24 "asinvoker.manifest"\n' > "$work/updater.rc"
+  (cd "$work" && "$zig_exe" rc -fo updater.res updater.rc)
+  objs+=("$work/updater.res")
 else
   "${cc[@]}" -std=c11 -O2 "${cc_extra[@]}" -Wall -Wextra -Werror \
     -c "$SYS_NATIVE/updater_sys_posix.c" -o "$work/updater_sys_posix.o"
@@ -193,4 +210,10 @@ else
 fi
 
 "${cc[@]}" -O2 "${cc_extra[@]}" -o "$out" "${objs[@]}" "${libs[@]}"
+if [ "$is_win" = 1 ]; then
+  grep -qa 'requestedExecutionLevel level="asInvoker"' "$out" || {
+    echo "build.sh: missing asInvoker UAC manifest in $out" >&2
+    exit 1
+  }
+fi
 echo "$out"

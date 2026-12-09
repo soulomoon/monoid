@@ -1,0 +1,738 @@
+// Google Colab service profile adapter (`station/src/accounts/colab.ts`):
+// Pure-Pion OAuth2 PKCE + token refresh + `/tun/m/ccu-info` quota/check over `host_connects::http_request_cancel`.
+
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "station_common"
+import "station_sys"
+import "url"
+
+let COLAB_SERVICE_ID : String = "colab"
+let COLAB_AUTH_FILE : String = "colab-auth.json"
+let COLAB_CLIENT_ID : String = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
+let COLAB_CLIENT_SECRET : String = "d-FL95Q19q7MQmFpd7hHD0Ty"
+let COLAB_REDIRECT_URI : String = "https://sdk.cloud.google.com/applicationdefaultauthcode.html"
+let COLAB_REQUIRED_SCOPE : String = "https://www.googleapis.com/auth/colaboratory"
+let COLAB_XSSI_PREFIX : String = ")]}'\n"
+let COLAB_REFRESH_MARGIN_MS : Int64 = 60000L
+let COLAB_FETCH_TIMEOUT_MS : Int = 20000
+
+let COLAB_SCOPES : Array[String] = [
+  "openid",
+  "https://www.googleapis.com/auth/userinfo.profile",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/cloud-platform",
+  "https://www.googleapis.com/auth/colaboratory",
+  "https://www.googleapis.com/auth/drive.file",
+]
+
+struct ColabUrls {
+  auth_uri : String
+  token_uri : String
+  userinfo_uri : String
+  colab_domain : String
+}
+
+fn default_colab_urls() -> ColabUrls {
+  ColabUrls::{
+    auth_uri: "https://accounts.google.com/o/oauth2/auth",
+    token_uri: "https://oauth2.googleapis.com/token",
+    userinfo_uri: "https://www.googleapis.com/oauth2/v2/userinfo",
+    colab_domain: "https://colab.research.google.com",
+  }
+}
+
+fn colab_urls_env() -> ColabUrls {
+  match station_sys::env_get("STILLFAIL_COLAB_ORIGIN") {
+    Some(raw) if raw.trim() != "" => {
+      let base = trim_trailing_slashes(raw.trim())
+      ColabUrls::{
+        auth_uri: base + "/oauth2/auth",
+        token_uri: base + "/token",
+        userinfo_uri: base + "/userinfo",
+        colab_domain: base,
+      }
+    }
+    _ => default_colab_urls()
+  }
+}
+
+fn colab_urls_for(_w : World) -> ColabUrls {
+  colab_urls_env()
+}
+
+struct ColabAuth {
+  token : String
+  refresh_token : String
+  token_uri : String
+  client_id : String
+  client_secret : String
+  scopes : Array[String]
+  expiry : Option[String]
+  email : Option[String]
+}
+
+struct ColabPkce {
+  state : String
+  code_verifier : String
+  code_challenge : String
+}
+
+struct CcuInfo {
+  current_balance : Double
+  consumption_rate_hourly : Double
+  assignments_count : Int
+}
+
+enum ColabTokenResult {
+  TokenOk(String, ColabAuth)
+  TokenErr(Bool, String)
+}
+
+enum CcuResult {
+  CcuOk(CcuInfo)
+  CcuErr(Option[Int], Bool, String)
+}
+
+fn colab_base64url(b : Bytes) -> String {
+  let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  let sb = StringBuilder::new()
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let b0 = b[i].to_int() & 255
+    let has1 = i + 1 < n
+    let has2 = i + 2 < n
+    let b1 = if has1 { b[i + 1].to_int() & 255 } else { 0 }
+    let b2 = if has2 { b[i + 2].to_int() & 255 } else { 0 }
+    let c0 = (b0 >> 2) & 63
+    let c1 = ((b0 & 3) << 4) | ((b1 >> 4) & 15)
+    let c2 = ((b1 & 15) << 2) | ((b2 >> 6) & 3)
+    let c3 = b2 & 63
+    sb.write_string(alpha.slice(c0, c0 + 1))
+    sb.write_string(alpha.slice(c1, c1 + 1))
+    if has1 { sb.write_string(alpha.slice(c2, c2 + 1)) }
+    if has2 { sb.write_string(alpha.slice(c3, c3 + 1)) }
+    i += 3
+  }
+  sb.to_string()
+}
+
+fn colab_form_encode_part(s : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let sb = StringBuilder::new()
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 255
+    let safe = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 126
+    if safe {
+      sb.write_string(s.slice(i, i + 1))
+    } else if c == 32 {
+      sb.write_string("%20")
+    } else {
+      sb.write_string("%")
+      sb.write_string(hex.slice((c >> 4) & 15, ((c >> 4) & 15) + 1))
+      sb.write_string(hex.slice(c & 15, (c & 15) + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn colab_form_body(pairs : Array[(String, String)]) -> String {
+  let parts : Array[String] = []
+  for kv in pairs {
+    let (k, v) = kv
+    parts.push(colab_form_encode_part(k) + "=" + colab_form_encode_part(v))
+  }
+  parts.join("&")
+}
+
+fn colab_hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else { -1 }
+}
+
+fn colab_query_decode(s : String) -> String {
+  let b = s.to_bytes()
+  let out = Bytes::new(b.length())
+  let mut i = 0
+  let mut w = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 255
+    if c == 43 {
+      out[w] = 32 as Byte
+      w += 1
+      i += 1
+    } else if c == 37 && i + 2 < b.length() {
+      let hi = colab_hex_val(b[i + 1].to_int() & 255)
+      let lo = colab_hex_val(b[i + 2].to_int() & 255)
+      if hi >= 0 && lo >= 0 {
+        out[w] = ((hi << 4) | lo) as Byte
+        w += 1
+        i += 3
+      } else {
+        out[w] = b[i]
+        w += 1
+        i += 1
+      }
+    } else {
+      out[w] = b[i]
+      w += 1
+      i += 1
+    }
+  }
+  out.slice(0, w).to_string()
+}
+
+fn colab_query_param(u : url::Url, key : String) -> Option[String] {
+  let q = match u.query() { Some(s) => s; None => return None }
+  for part in q.split("&") {
+    if part == "" { continue }
+    let eq = part.index_of("=")
+    let k = if eq >= 0 { colab_query_decode(part.slice(0, eq)) } else { colab_query_decode(part) }
+    if k == key {
+      let v = if eq >= 0 { colab_query_decode(part.slice(eq + 1, part.length())) } else { "" }
+      return Some(v)
+    }
+  }
+  None
+}
+
+fn generate_colab_pkce() -> Result[ColabPkce, String] {
+  let state_bytes = match station_sys::random_bytes(24) {
+    Ok(b) => b
+    Err(e) => return Err("CSPRNG unavailable for PKCE state: " + e)
+  }
+  let ver_bytes = match station_sys::random_bytes(32) {
+    Ok(b) => b
+    Err(e) => return Err("CSPRNG unavailable for PKCE verifier: " + e)
+  }
+  let state = colab_base64url(state_bytes)
+  let code_verifier = colab_base64url(ver_bytes)
+  let code_challenge = colab_base64url(crypto::sha256(code_verifier.to_bytes()))
+  Ok(ColabPkce::{ state: state, code_verifier: code_verifier, code_challenge: code_challenge })
+}
+
+fn colab_authorize_url(urls : ColabUrls, state : String, code_challenge : String, email : Option[String]) -> String {
+  let pairs : Array[(String, String)] = [
+    ("response_type", "code"),
+    ("redirect_uri", COLAB_REDIRECT_URI),
+    ("client_id", COLAB_CLIENT_ID),
+    ("scope", COLAB_SCOPES.join(" ")),
+    ("access_type", "offline"),
+    ("prompt", "consent"),
+    ("token_usage", "remote"),
+    ("state", state),
+    ("code_challenge", code_challenge),
+    ("code_challenge_method", "S256"),
+  ]
+  match email {
+    Some(e) if e.trim() != "" => pairs.push(("login_hint", e.trim()))
+    _ => ()
+  }
+  let sep = if urls.auth_uri.contains("?") { "&" } else { "?" }
+  urls.auth_uri + sep + colab_form_body(pairs)
+}
+
+fn colab_code_of(raw_input : String, expected_state : String, words : host_upkeep::Words) -> Result[String, String] {
+  let trimmed = raw_input.trim()
+  if trimmed == "" { return Err(words.tr("station.login.emptyCode", [])) }
+  let lower = station_common::ascii_lower(trimmed)
+  if lower.starts_with("http://") || lower.starts_with("https://") {
+    let parsed = match url::Url::parse(trimmed) {
+      Ok(u) => u
+      Err(_) => return Err(words.tr("station.colab.invalidCode", []))
+    }
+    match colab_query_param(parsed, "error") {
+      Some(e) if e.trim() != "" => return Err(words.tr("station.colab.oauthError", [("error", e.trim())]))
+      _ => ()
+    }
+    let code = colab_query_param(parsed, "code").unwrap_or("").trim()
+    let state = colab_query_param(parsed, "state").unwrap_or("").trim()
+    if code == "" { return Err(words.tr("station.colab.invalidCode", [])) }
+    if state != "" && expected_state != "" && state != expected_state {
+      return Err(words.tr("station.colab.wrongState", []))
+    }
+    return Ok(code)
+  }
+  Ok(trimmed)
+}
+
+fn colab_callback_code(tab_url : Option[String], expected_state : String) -> Option[String] {
+  let raw = match tab_url { Some(s) => s; None => return None }
+  let parsed = match url::Url::parse(raw) { Ok(u) => u; Err(_) => return None }
+  let target = match url::Url::parse(COLAB_REDIRECT_URI) { Ok(u) => u; Err(_) => return None }
+  if parsed.scheme() != target.scheme() || parsed.host_str() != target.host_str() || parsed.port_or_known_default() != target.port_or_known_default() || trim_trailing_slashes(parsed.path()) != trim_trailing_slashes(target.path()) {
+    return None
+  }
+  let code = colab_query_param(parsed, "code").unwrap_or("").trim()
+  if code == "" { return None }
+  let state = colab_query_param(parsed, "state").unwrap_or("").trim()
+  if expected_state != "" && state != expected_state { return None }
+  Some(code)
+}
+
+fn colab_share_refusal() -> String {
+  "a " + COLAB_SERVICE_ID + " service account stays on its host station and cannot be shared with other stations"
+}
+
+fn colab_parse_scopes(v : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match v {
+    Str(s) => {
+      for part in s.split(" ") {
+        let t = part.trim()
+        if t != "" { out.push(t) }
+      }
+    }
+    Arr(xs) => {
+      for x in xs {
+        match x { Str(s) if s != "" => out.push(s); _ => () }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn colab_oauth_error_text(status : Int, body : base_codec::Json) -> String {
+  let desc = field(body, "error_description").trim()
+  let err = field(body, "error").trim()
+  if desc != "" && err != "" { return err + ": " + desc }
+  if desc != "" { return desc }
+  if err != "" { return err }
+  "HTTP " + status.to_string()
+}
+
+fn colab_expiry_iso(expires_in : Option[Double], now_ms : Int64) -> Option[String] {
+  match expires_in {
+    Some(sec) if sec > 0.0 => Some(js_json::format_iso_ms(now_ms + (sec * 1000.0).to_int64()))
+    _ => None
+  }
+}
+
+let COLAB_AUTH_LOCK : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+fn colab_auth_gen(home : String) -> Int64 {
+  let gens = COLAB_AUTH_LOCK.lock()
+  let g = gens.get(home).unwrap_or(0L)
+  COLAB_AUTH_LOCK.unlock()
+  g
+}
+
+fn read_colab_auth_disk(home : String) -> Result[Option[ColabAuth], String] {
+  let bytes = match station_sys::read_file_strict(home + "/" + COLAB_AUTH_FILE) {
+    Ok(b) => b
+    Err(station_sys::StrictReadErr::NotFound) => return Ok(None)
+    Err(station_sys::StrictReadErr::PermissionDenied) => return Err("cannot read " + COLAB_AUTH_FILE + ": permission denied")
+    Err(station_sys::StrictReadErr::TooLarge) => return Err("cannot read " + COLAB_AUTH_FILE + ": file too large")
+    Err(station_sys::StrictReadErr::Other) => return Err("cannot read " + COLAB_AUTH_FILE + ": I/O error")
+  }
+  let raw = match base_codec::json_parse(bytes.to_string()) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => return Ok(None) }
+  let token = field(raw, "token")
+  let refresh_token = field(raw, "refresh_token")
+  if token == "" && refresh_token == "" { return Ok(None) }
+  let scopes = colab_parse_scopes(prop(raw, "scopes"))
+  let expiry_raw = field(raw, "expiry")
+  let expiry = if expiry_raw != "" { Some(expiry_raw) } else { None }
+  let email_raw = field(raw, "email").trim()
+  let email = if email_raw != "" { Some(email_raw) } else { None }
+  let token_uri_raw = field(raw, "token_uri")
+  let client_id_raw = field(raw, "client_id")
+  let client_secret_raw = field(raw, "client_secret")
+  Ok(Some(ColabAuth::{
+    token: token,
+    refresh_token: refresh_token,
+    token_uri: if token_uri_raw != "" { token_uri_raw } else { default_colab_urls().token_uri },
+    client_id: if client_id_raw != "" { client_id_raw } else { COLAB_CLIENT_ID },
+    client_secret: if client_secret_raw != "" { client_secret_raw } else { COLAB_CLIENT_SECRET },
+    scopes: scopes,
+    expiry: expiry,
+    email: email,
+  }))
+}
+
+fn write_colab_auth_unlocked(home : String, auth : ColabAuth) -> Bool {
+  let _ = station_sys::mkdir_p(home)
+  let scope_items : Array[base_codec::Json] = []
+  for s in auth.scopes { scope_items.push(base_codec::json_str(s)) }
+  let expiry_j = match auth.expiry { Some(e) => base_codec::json_str(e); None => base_codec::json_null() }
+  let email_j = match auth.email { Some(e) => base_codec::json_str(e); None => base_codec::json_null() }
+  let obj = base_codec::json_obj([
+    ("token", base_codec::json_str(auth.token)),
+    ("refresh_token", base_codec::json_str(auth.refresh_token)),
+    ("token_uri", base_codec::json_str(auth.token_uri)),
+    ("client_id", base_codec::json_str(auth.client_id)),
+    ("client_secret", base_codec::json_str(auth.client_secret)),
+    ("scopes", base_codec::json_arr(scope_items)),
+    ("expiry", expiry_j),
+    ("email", email_j),
+  ])
+  let content = base_codec::json_stringify(obj) + "\n"
+  let path = home + "/" + COLAB_AUTH_FILE
+  station_sys::write_file_atomic(path, content.to_bytes(), 384)
+}
+
+fn write_colab_auth(home : String, auth : ColabAuth) -> Bool {
+  let gens = COLAB_AUTH_LOCK.lock()
+  let ok = write_colab_auth_unlocked(home, auth)
+  if ok {
+    gens.set(home, gens.get(home).unwrap_or(0L) + 1L)
+  }
+  COLAB_AUTH_LOCK.unlock()
+  ok
+}
+
+// Atomic CAS writeback for OAuth token refresh: refuses to overwrite disk if a newer
+// sign-in / re-login bumped the per-home generation or replaced `refresh_token` while
+// this refresh HTTP call was in flight. Returns `Ok(None)` if written, `Ok(Some(newer))`
+// if superseded by newer credentials, or `Err(msg)` on disk I/O failure.
+fn write_colab_auth_if_unchanged(
+  home : String,
+  expected_gen : Int64,
+  expected_refresh_token : String,
+  next : ColabAuth,
+) -> Result[Option[ColabAuth], String] {
+  let gens = COLAB_AUTH_LOCK.lock()
+  let cur_gen = gens.get(home).unwrap_or(0L)
+  let disk = read_colab_auth_disk(home)
+  let superseded = match disk {
+    Ok(Some(cur)) => cur_gen != expected_gen || cur.refresh_token != expected_refresh_token
+    Ok(None) => true
+    Err(_) => true
+  }
+  if superseded {
+    COLAB_AUTH_LOCK.unlock()
+    return match disk {
+      Ok(Some(cur)) => Ok(Some(cur))
+      Ok(None) => Err("colab credentials were removed during refresh")
+      Err(e) => Err("failed to persist refreshed colab credentials: " + e)
+    }
+  }
+  let ok = write_colab_auth_unlocked(home, next)
+  if ok {
+    gens.set(home, cur_gen + 1L)
+  }
+  COLAB_AUTH_LOCK.unlock()
+  if ok { Ok(None) } else { Err("failed to persist refreshed colab credentials") }
+}
+
+fn colab_http_ask(w : World, stop : host_runtime::CancelToken) -> (String, String, Array[(String, String)], String) -> Result[(Int, String), String] {
+  fn(method : String, target : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    match host_connects::http_request_cancel(w, stop, method, target, hdrs, body, COLAB_FETCH_TIMEOUT_MS) {
+      Ok((st, b, _)) => Ok((st, b))
+      Err(e) => Err(e)
+    }
+  }
+}
+
+fn exchange_colab_code_with(
+  urls : ColabUrls,
+  code : String,
+  code_verifier : String,
+  words : host_upkeep::Words,
+  now_ms : Int64,
+  ask : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[ColabAuth, String] {
+  let form = colab_form_body([
+    ("code", code),
+    ("client_id", COLAB_CLIENT_ID),
+    ("client_secret", COLAB_CLIENT_SECRET),
+    ("redirect_uri", COLAB_REDIRECT_URI),
+    ("grant_type", "authorization_code"),
+    ("code_verifier", code_verifier),
+  ])
+  let hdrs = [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")]
+  let (st, body_str) = match ask("POST", urls.token_uri, hdrs, form) {
+    Ok(v) => v
+    Err(e) => return Err(words.tr("station.colab.oauthError", [("error", e)]))
+  }
+  let body = match base_codec::json_parse(body_str) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  if st < 200 || st >= 300 {
+    return Err(words.tr("station.colab.oauthError", [("error", colab_oauth_error_text(st, body))]))
+  }
+  let access_token = field(body, "access_token").trim()
+  let refresh_token = field(body, "refresh_token").trim()
+  let scopes = colab_parse_scopes(prop(body, "scope"))
+  if access_token == "" || refresh_token == "" {
+    return Err(words.tr("station.colab.missingTokens", []))
+  }
+  if !scopes.contains(COLAB_REQUIRED_SCOPE) {
+    return Err(words.tr("station.colab.missingScope", []))
+  }
+  let mut email : Option[String] = None
+  match ask("GET", urls.userinfo_uri, [("authorization", "Bearer " + access_token), ("accept", "application/json")], "") {
+    Ok((ust, ubody)) if ust >= 200 && ust < 300 => {
+      match base_codec::json_parse(ubody) {
+        Ok(uj) => {
+          let em = field(uj, "email").trim()
+          if em != "" { email = Some(em) }
+        }
+        Err(_) => ()
+      }
+    }
+    _ => ()
+  }
+  let exp = colab_expiry_iso(json_num_opt(body, "expires_in"), now_ms)
+  Ok(ColabAuth::{
+    token: access_token,
+    refresh_token: refresh_token,
+    token_uri: urls.token_uri,
+    client_id: COLAB_CLIENT_ID,
+    client_secret: COLAB_CLIENT_SECRET,
+    scopes: scopes,
+    expiry: exp,
+    email: email,
+  })
+}
+
+fn colab_token_expired(expiry : Option[String], now_ms : Int64) -> Bool {
+  let iso = match expiry { Some(s) => s; None => return false }
+  match js_json::js_parse_iso(iso) {
+    Some(ms) => ms.to_int64() - now_ms <= COLAB_REFRESH_MARGIN_MS
+    None => true
+  }
+}
+
+fn ensure_colab_token_with(
+  home : String,
+  urls : ColabUrls,
+  now_ms : Int64,
+  force_refresh : Bool,
+  ask : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> ColabTokenResult {
+  let start_gen = colab_auth_gen(home)
+  let auth = match read_colab_auth_disk(home) {
+    Ok(Some(a)) => a
+    Ok(None) => return ColabTokenResult::TokenErr(true, "no credentials")
+    Err(e) => return ColabTokenResult::TokenErr(false, e)
+  }
+  if !force_refresh && auth.token != "" && !colab_token_expired(auth.expiry, now_ms) {
+    return ColabTokenResult::TokenOk(auth.token, auth)
+  }
+  if auth.refresh_token == "" {
+    return ColabTokenResult::TokenErr(true, "missing refresh token")
+  }
+  let form = colab_form_body([
+    ("client_id", if auth.client_id != "" { auth.client_id } else { COLAB_CLIENT_ID }),
+    ("client_secret", if auth.client_secret != "" { auth.client_secret } else { COLAB_CLIENT_SECRET }),
+    ("refresh_token", auth.refresh_token),
+    ("grant_type", "refresh_token"),
+  ])
+  let hdrs = [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")]
+  let (st, body_str) = match ask("POST", urls.token_uri, hdrs, form) {
+    Ok(v) => v
+    Err(e) => return ColabTokenResult::TokenErr(false, e)
+  }
+  let body = match base_codec::json_parse(body_str) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let err_code = field(body, "error")
+  if st == 401 || err_code == "invalid_grant" {
+    return ColabTokenResult::TokenErr(true, colab_oauth_error_text(st, body))
+  }
+  let new_tok = field(body, "access_token").trim()
+  if st < 200 || st >= 300 || new_tok == "" {
+    return ColabTokenResult::TokenErr(false, colab_oauth_error_text(st, body))
+  }
+  let granted = colab_parse_scopes(prop(body, "scope"))
+  let next_refresh = field(body, "refresh_token").trim()
+  let next_exp = match colab_expiry_iso(json_num_opt(body, "expires_in"), now_ms) { Some(e) => Some(e); None => auth.expiry }
+  let next = ColabAuth::{
+    ..auth,
+    token: new_tok,
+    refresh_token: if next_refresh != "" { next_refresh } else { auth.refresh_token },
+    scopes: if granted.length() > 0 { granted } else { auth.scopes },
+    expiry: next_exp,
+  }
+  match write_colab_auth_if_unchanged(home, start_gen, auth.refresh_token, next) {
+    Ok(None) => ColabTokenResult::TokenOk(next.token, next)
+    Ok(Some(newer)) => ColabTokenResult::TokenOk(newer.token, newer)
+    Err(e) => ColabTokenResult::TokenErr(false, e)
+  }
+}
+
+fn colab_strip_xssi(raw : String) -> String {
+  if raw.starts_with(COLAB_XSSI_PREFIX) { return raw.slice(COLAB_XSSI_PREFIX.length(), raw.length()) }
+  if raw.starts_with(")]}'\r\n") { return raw.slice(6, raw.length()) }
+  if raw.starts_with(")]}'") { return raw.slice(4, raw.length()).trim() }
+  raw
+}
+
+fn fetch_ccu_info_with(
+  urls : ColabUrls,
+  access_token : String,
+  ask : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> CcuResult {
+  let base = trim_trailing_slashes(urls.colab_domain)
+  let hdrs = [
+    ("authorization", "Bearer " + access_token),
+    ("accept", "application/json"),
+    ("x-colab-client-agent", "colab-cli"),
+  ]
+  let (st, text) = match ask("GET", base + "/tun/m/ccu-info?authuser=0", hdrs, "") {
+    Ok(v) => v
+    Err(e) => return CcuResult::CcuErr(None, false, e)
+  }
+  if st == 401 || st == 403 {
+    return CcuResult::CcuErr(Some(st), true, "HTTP " + st.to_string())
+  }
+  if st < 200 || st >= 300 {
+    return CcuResult::CcuErr(Some(st), false, "HTTP " + st.to_string())
+  }
+  let parsed = match base_codec::json_parse(colab_strip_xssi(text)) {
+    Ok(j) => j
+    Err(e) => return CcuResult::CcuErr(Some(st), false, e)
+  }
+  let bal = json_num_opt(parsed, "currentBalance").unwrap_or(0.0)
+  let rate = json_num_opt(parsed, "consumptionRateHourly").unwrap_or(0.0)
+  let assigns = match json_num_opt(parsed, "assignmentsCount") {
+    Some(n) if n >= 0.0 => n.to_int()
+    _ => match prop(parsed, "assignments") { Arr(xs) => xs.length(); _ => 0 }
+  }
+  CcuResult::CcuOk(CcuInfo::{ current_balance: bal, consumption_rate_hourly: rate, assignments_count: assigns })
+}
+
+enum CcuQueryResult {
+  QueryOk(CcuInfo, ColabAuth)
+  QueryMissingScope
+  QueryErr(Bool, String)
+}
+
+fn query_ccu_with_refresh(
+  home : String,
+  urls : ColabUrls,
+  now_ms : Int64,
+  ask : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> CcuQueryResult {
+  let (tok, auth) = match ensure_colab_token_with(home, urls, now_ms, false, ask) {
+    TokenOk(t, a) => (t, a)
+    TokenErr(so, d) => return CcuQueryResult::QueryErr(so, d)
+  }
+  if auth.scopes.length() > 0 && !auth.scopes.contains(COLAB_REQUIRED_SCOPE) {
+    return CcuQueryResult::QueryMissingScope
+  }
+  match fetch_ccu_info_with(urls, tok, ask) {
+    CcuOk(info) => CcuQueryResult::QueryOk(info, auth)
+    CcuErr(Some(401), _, _) => {
+      let (tok2, auth2) = match ensure_colab_token_with(home, urls, now_ms, true, ask) {
+        TokenOk(t, a) => (t, a)
+        TokenErr(so, d) => return CcuQueryResult::QueryErr(so, d)
+      }
+      if auth2.scopes.length() > 0 && !auth2.scopes.contains(COLAB_REQUIRED_SCOPE) {
+        return CcuQueryResult::QueryMissingScope
+      }
+      match fetch_ccu_info_with(urls, tok2, ask) {
+        CcuOk(info2) => CcuQueryResult::QueryOk(info2, auth2)
+        CcuErr(_, so, d) => CcuQueryResult::QueryErr(so, d)
+      }
+    }
+    CcuErr(_, so, d) => CcuQueryResult::QueryErr(so, d)
+  }
+}
+
+fn colab_fixed2(v : Double) -> String {
+  let neg = v < 0.0
+  let abs_v = if neg { -v } else { v }
+  let cents = (abs_v * 100.0 + 0.5).to_int64()
+  let whole = cents / 100L
+  let frac = cents % 100L
+  let frac_str = if frac < 10L { "0" + frac.to_string() } else { frac.to_string() }
+  (if neg { "-" } else { "" }) + whole.to_string() + "." + frac_str
+}
+
+fn colab_check_ask(
+  home : String,
+  urls : ColabUrls,
+  words : host_upkeep::Words,
+  now_ms : Int64,
+  ask : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> base_codec::Json {
+  let auth = match read_colab_auth_disk(home) {
+    Ok(Some(a)) => a
+    Ok(None) => return base_codec::json_obj([("state", base_codec::json_str("login")), ("detail", base_codec::json_str(words.tr("station.profile.signedOut", []))), ("models", base_codec::json_null()), ("checkedAt", base_codec::json_int64(now_ms))])
+    Err(e) => return base_codec::json_obj([("state", base_codec::json_str("failed")), ("detail", base_codec::json_str(e)), ("models", base_codec::json_null()), ("checkedAt", base_codec::json_int64(now_ms))])
+  }
+  if auth.scopes.length() > 0 && !auth.scopes.contains(COLAB_REQUIRED_SCOPE) {
+    return base_codec::json_obj([("state", base_codec::json_str("login")), ("detail", base_codec::json_str(words.tr("station.colab.missingScope", []))), ("models", base_codec::json_null()), ("checkedAt", base_codec::json_int64(now_ms))])
+  }
+  match query_ccu_with_refresh(home, urls, now_ms, ask) {
+    QueryMissingScope => base_codec::json_obj([("state", base_codec::json_str("login")), ("detail", base_codec::json_str(words.tr("station.colab.missingScope", []))), ("models", base_codec::json_null()), ("checkedAt", base_codec::json_int64(now_ms))])
+    QueryErr(true, _) => base_codec::json_obj([("state", base_codec::json_str("login")), ("detail", base_codec::json_str(words.tr("station.profile.signedOut", []))), ("models", base_codec::json_null()), ("checkedAt", base_codec::json_int64(now_ms))])
+    QueryErr(false, d) => base_codec::json_obj([("state", base_codec::json_str("failed")), ("detail", base_codec::json_str(d)), ("models", base_codec::json_null()), ("checkedAt", base_codec::json_int64(now_ms))])
+    QueryOk(_, a) => {
+      let base_d = words.tr("station.profile.signedIn", [])
+      let detail = match a.email {
+        Some(em) if em != "" => base_d + words.tr("station.list.comma", []) + em
+        _ => base_d
+      }
+      base_codec::json_obj([("state", base_codec::json_str("ok")), ("detail", base_codec::json_str(detail)), ("models", base_codec::json_null()), ("checkedAt", base_codec::json_int64(now_ms))])
+    }
+  }
+}
+
+fn colab_check_with(
+  w : World,
+  stop : host_runtime::CancelToken,
+  home : String,
+  urls : ColabUrls,
+  words : host_upkeep::Words,
+  now_ms : Int64,
+) -> base_codec::Json {
+  colab_check_ask(home, urls, words, now_ms, colab_http_ask(w, stop))
+}
+
+fn colab_quota_ask(
+  home : String,
+  urls : ColabUrls,
+  words : host_upkeep::Words,
+  now_ms : Int64,
+  ask : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> base_codec::Json {
+  match query_ccu_with_refresh(home, urls, now_ms, ask) {
+    QueryMissingScope => {
+      let fs = make_quota("unavailable", [], Some(words.tr("station.colab.missingScope", [])), now_ms)
+      fs.push(("signedOut", base_codec::json_bool(true)))
+      base_codec::json_obj(fs)
+    }
+    QueryErr(true, _) => {
+      let fs = make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now_ms)
+      fs.push(("signedOut", base_codec::json_bool(true)))
+      base_codec::json_obj(fs)
+    }
+    QueryErr(false, d) => {
+      let fs = make_quota("unavailable", [], Some(d), now_ms)
+      fs.push(("unanswered", base_codec::json_bool(true)))
+      base_codec::json_obj(fs)
+    }
+    QueryOk(info, _) => {
+      let detail = if info.assignments_count > 0 || info.consumption_rate_hourly > 0.0 {
+        Some(words.tr("station.colab.activeVms", [("n", info.assignments_count.to_string()), ("rate", colab_fixed2(info.consumption_rate_hourly))]))
+      } else {
+        None
+      }
+      let fs = make_quota("ok", [], detail, now_ms)
+      fs.push(("credits", base_codec::json_obj([
+        ("hasCredits", base_codec::json_bool(info.current_balance > 0.0)),
+        ("unlimited", base_codec::json_bool(false)),
+        ("balance", base_codec::json_str(colab_fixed2(info.current_balance) + " CU")),
+      ])))
+      base_codec::json_obj(fs)
+    }
+  }
+}
+
+fn colab_quota_with(
+  w : World,
+  stop : host_runtime::CancelToken,
+  home : String,
+  urls : ColabUrls,
+  words : host_upkeep::Words,
+  now_ms : Int64,
+) -> base_codec::Json {
+  colab_quota_ask(home, urls, words, now_ms, colab_http_ask(w, stop))
+}

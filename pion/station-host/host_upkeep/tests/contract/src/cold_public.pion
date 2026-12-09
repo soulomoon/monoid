@@ -1,0 +1,120 @@
+import "host_runtime"
+import "host_upkeep"
+import "station_sys"
+
+fn cold_public_roundtrip(w : World, root : String) -> Result[Unit, String] {
+  let data = root + "/data"
+  let room = data + "/sessions/chat/c-pub"
+  let ws = room + "/workspace"
+  if !station_sys::mkdir_p(ws + "/uploads") { return Err("mkdir ws") }
+  fs_write(w, ws + "/note.txt", "public-pack-body")?
+  fs_write(w, ws + "/uploads/keep.txt", "kept-upload")?
+  let tok = host_runtime::CancelToken::new()
+  // 1) Public `pack_workspace` -> `restore_workspace` round-trip
+  host_upkeep::pack_workspace(w, tok, data, ws, fn() -> Bool { true })?
+  if !host_upkeep::room_cold(room) { return Err("expected room_cold after public pack_workspace") }
+  if !station_sys::mkdir_p(ws + "/uploads") { return Err("mkdir ws/uploads overlay") }
+  fs_write(w, ws + "/uploads/overlay.txt", "overlay-while-cold")?
+  host_upkeep::restore_workspace(w, tok, data, room, [room])?
+  if host_upkeep::room_cold(room) { return Err("expected room warm after public restore_workspace") }
+  if fs_read(w, ws + "/note.txt").unwrap_or("") != "public-pack-body" { return Err("note.txt lost") }
+  if fs_read(w, ws + "/uploads/keep.txt").unwrap_or("") != "kept-upload" { return Err("uploads/keep.txt lost") }
+  if fs_read(w, ws + "/uploads/overlay.txt").unwrap_or("") != "overlay-while-cold" { return Err("overlay lost") }
+
+  // 2) Public `empty_workspace` fail-closed on pre-cancelled token (preserves data and `cold` mark)
+  let cancel_room = data + "/sessions/chat/c-cancel"
+  let cancel_ws = cancel_room + "/workspace"
+  if !station_sys::mkdir_p(cancel_ws) { return Err("mkdir cancel_ws") }
+  fs_write(w, cancel_ws + "/keep.txt", "must-stay")?
+  fs_write(w, cancel_room + "/cold", "cold-mark\n")?
+  let cancelled_tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled_tok)
+  let cancel_res = host_upkeep::empty_workspace(w, cancelled_tok, data, cancel_room)
+  if cancel_res.is_ok() { return Err("empty_workspace must fail closed when CancelToken is cancelled") }
+  if fs_read(w, cancel_ws + "/keep.txt").unwrap_or("") != "must-stay" { return Err("cancelled empty_workspace removed workspace data") }
+  if station_sys::stat_raw_err(cancel_room + "/cold").is_err() { return Err("cancelled empty_workspace removed cold marker") }
+
+  // 3) Public `empty_workspace` fail-closed when ws_dir is unreadable (chmod 0000)
+  if station_sys::os_name() != "win32" && station_sys::geteuid() != 0 {
+    let locked_room = data + "/sessions/chat/c-locked"
+    let locked_ws = locked_room + "/workspace"
+    if !station_sys::mkdir_p(locked_ws) { return Err("mkdir locked_ws") }
+    fs_write(w, locked_ws + "/secret.txt", "stay")?
+    let _ = station_sys::chmod(locked_ws, 0)
+    let res = host_upkeep::empty_workspace(w, tok, data, locked_room)
+    let _ = station_sys::chmod(locked_ws, 448)
+    if res.is_ok() { return Err("empty_workspace must fail closed on unreadable workspace dir") }
+  }
+
+  // 4) Public `restore_workspace` mid-unpack cancel regression (P1-1):
+  //    Pack 1,500 1-KiB files, cancel `mid_tok` as soon as `workspace.restoring` begins receiving files,
+  //    verify restore returns Err while waiting for the in-process Rust writer to finish, cleans `workspace.restoring`
+  //    with 0 late writes after return, retains `workspace.tar.zst`, and immediate retry restores all 1,500 files cleanly.
+  let mid_room = data + "/sessions/chat/c-mid-cancel"
+  let mid_ws = mid_room + "/workspace"
+  if !station_sys::mkdir_p(mid_ws) { return Err("mkdir mid_ws") }
+  let payload = Bytes::new(1024)
+  for k in 0..<1024 { payload[k] = (65 + (k % 26)).to_byte() }
+  let payload_str = payload.to_string()
+  for i in 0..<1500 {
+    fs_write(w, mid_ws + "/f-" + i.to_string() + ".txt", payload_str)?
+  }
+  host_upkeep::pack_workspace(w, tok, data, mid_ws, fn() -> Bool { true })?
+  if station_sys::stat_raw_err(mid_room + "/workspace.tar.zst").is_err() { return Err("expected packed mid-cancel archive") }
+  let mid_tok = host_runtime::CancelToken::new()
+  let mid_done = AtomicInt::new(0)
+  let saw_mid_write = AtomicInt::new(0)
+  let mid_stage = mid_room + "/workspace.restoring"
+  let mid_res_slot : Mutex[Array[Option[Result[Unit, String]]]] = Mutex::new([None])
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while mid_done.load() == 0 {
+        match station_sys::read_dir(mid_stage) {
+          Some(entries) if entries.length() > 0 => {
+            saw_mid_write.store(1)
+            host_runtime::cancel(mid_tok)
+            return
+          }
+          _ => ()
+        }
+      }
+    })
+    let r = host_upkeep::restore_workspace(w, mid_tok, data, mid_room, [mid_room])
+    mid_done.store(1)
+    let slot = mid_res_slot.lock()
+    slot[0] = Some(r)
+    mid_res_slot.unlock()
+  })
+  let slot = mid_res_slot.lock()
+  let got_mid_err = match slot[0] { Some(Err(_)) => true; _ => false }
+  mid_res_slot.unlock()
+  if saw_mid_write.load() != 1 { return Err("expected watcher to observe mid-unpack writes before cancelling") }
+  if !got_mid_err { return Err("mid-unpack cancelled restore_workspace must return Err") }
+  if station_sys::stat_raw_err(mid_room + "/workspace.tar.zst").is_err() { return Err("mid-unpack cancel must preserve source archive") }
+  if station_sys::stat_raw_err(mid_stage).is_ok() { return Err("mid-unpack cancel must clean workspace.restoring before returning") }
+  // Wait 200ms after return and verify zero late writes recreate or populate `workspace.restoring`!
+  let wait_tok = host_runtime::CancelToken::new()
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, wait_tok)
+  match opened {
+    Ok(rc) => { let _ = rc.wait(w, 200); rc.close(w) }
+    Err(e) => return Err(e)
+  }
+  if station_sys::stat_raw_err(mid_stage).is_ok() { return Err("late background writes recreated workspace.restoring after cancel returned") }
+  // Immediate retry must succeed cleanly and restore all 1,500 files!
+  host_upkeep::restore_workspace(w, host_runtime::CancelToken::new(), data, mid_room, [mid_room])?
+  if station_sys::stat_raw_err(mid_room + "/workspace.tar.zst").is_ok() { return Err("retry restore should remove source archive") }
+  match station_sys::read_dir(mid_ws) {
+    Some(entries) if entries.length() == 1500 => ()
+    Some(entries) => return Err("retry restore expected 1500 files, got " + entries.length().to_string())
+    None => return Err("retry restore missing workspace dir")
+  }
+  Ok(())
+}
+
+fn cold_public_pack(w : World, data : String, ws : String) -> Result[Unit, String] {
+  host_upkeep::pack_workspace(w, host_runtime::CancelToken::new(), data, ws, fn() -> Bool { true })
+}
+
+fn cold_public_restore(w : World, data : String, room : String) -> Result[Unit, String] {
+  host_upkeep::restore_workspace(w, host_runtime::CancelToken::new(), data, room, [room])
+}

@@ -17,7 +17,8 @@ import { Jobs } from "../src/jobs/jobs.ts";
 import { Remote } from "../src/jobs/remote.ts";
 import { diskFree } from "../src/ops/disk.ts";
 import { WINDOWS, platform } from "../src/platform/index.ts";
-import { runnerBinary } from "../src/platform/processes.ts";
+import { RunnerCopies, runnerBinary, runnerBinarySoon } from "../src/platform/processes.ts";
+import { writeFileSync } from "node:fs";
 import { Store } from "../src/store/store.ts";
 import { syncCalls } from "./main-thread-sync.ts";
 
@@ -74,8 +75,30 @@ test("the processes' directories and the runner, once found, wait on no file", {
   const calls = await syncCalls(async () => {
     assert.equal((await platform.cwds([process.pid])).get(process.pid), process.cwd());
     assert.equal(runnerBinary(), runner);
+    assert.equal(await runnerBinarySoon(), runner);
   });
   assert.deepEqual(calls, []);
+});
+
+test("RunnerCopies.copyOfSoon waits on no sync fs call across cold copy, hot hit, and missing-copy repair", async () => {
+  const dir = temp("runner-copies-async-");
+  const src = join(dir, "runner.bin");
+  const cache = join(dir, "copies");
+  writeFileSync(src, "runner-payload-v1");
+  const copies = new RunnerCopies(cache);
+  const calls = await syncCalls(async () => {
+    const first = await copies.copyOfSoon(src);
+    const second = await copies.copyOfSoon(src);
+    assert.equal(second, first);
+  });
+  assert.deepEqual(calls, []);
+  const copied = await copies.copyOfSoon(src);
+  rmSync(copied, { force: true });
+  const repairCalls = await syncCalls(async () => {
+    const repaired = await copies.copyOfSoon(src);
+    assert.equal(repaired, copied);
+  });
+  assert.deepEqual(repairCalls, []);
 });
 
 test("the control plane's frame that changes nothing writes nothing", async () => {

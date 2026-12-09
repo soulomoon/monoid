@@ -184,7 +184,9 @@ export class Station {
         const parsed = JSON.parse(head!);
         this.served.push(parsed);
         if (this.lateMs > 0) await this.world.sleep(this.lateMs);
-        const headers: J = { "content-type": "text/event-stream", "x-method": parsed.method, "stillfail-build": "0.1.0" };
+        // (answered as an event stream unless the path asks another type: `?type=`)
+        const type = new URL(parsed.path, "https://station.test").searchParams.get("type") ?? "text/event-stream";
+        const headers: J = { "content-type": type, "x-method": parsed.method, "stillfail-build": "0.1.0" };
         if (once) headers["stillfail-idempotent"] = "1";
         await stream.write(Buffer.from(`${JSON.stringify({ status: 200, headers })}\n`));
         // A large reply: how fast a way brings one, written a piece at a time (as the station's file reads are), so two at

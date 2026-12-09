@@ -1,0 +1,137 @@
+import "base_codec"
+import "host_mesh"
+import "station_common"
+
+struct ScreenLinkPath { key : String; sent : Int64; lost : Int64; direct : Bool; rtt : Double }
+struct ScreenLossSample { at : Double; sent : Int64; lost : Int64 }
+struct ScreenLinkStats {
+  source : Option[host_mesh::MemberScreenPaths]
+  mut reply : Option[Channel[String]]
+  mut asked : Double
+  mut initial : Bool
+  mut browser_rate : Option[Int]
+  mut prior : Option[ScreenLinkPath]
+  mut seen : Array[ScreenLossSample]
+  mut told : Double
+}
+
+fn ScreenLinkStats::new(source : Option[host_mesh::MemberScreenPaths]) -> ScreenLinkStats {
+  ScreenLinkStats::{source,reply:None,asked:PACE_NEVER,initial:true,browser_rate:None,prior:None,seen:[],told:-1.0}
+}
+
+fn ScreenLinkStats::request(self : ScreenLinkStats, now : Double) -> Unit {
+  if now-self.asked < 1000.0 || (self.reply.is_some() && now-self.asked < 5000.0) { return }
+  if let Some(source) = self.source {
+    // timer: mesh transport counters for the active view, at most one request a second.
+    self.asked = now
+    let reply : Channel[String] = Channel::new(1)
+    if source.sample(reply) { self.reply = Some(reply) }
+  }
+}
+
+fn screen_path(row : base_codec::Json) -> ScreenLinkPath {
+  let relay = tab_string(row,"relay")
+  let ip = tab_string(row,"ip")
+  let id = tab_string(row,"id")
+  ScreenLinkPath::{key:if id != "" { id } else if relay != "" { relay } else { ip },
+    sent:station_common::json_int64_field(row,"txPackets").unwrap_or(0L),lost:station_common::json_int64_field(row,"lostPackets").unwrap_or(0L),
+    direct:relay == "" && ip != "",rtt:member_num(row,"rttMs").unwrap_or(0.0)}
+}
+
+fn screen_start_rate(rows : Array[base_codec::Json], bitrate : Int) -> Double {
+  let mut chosen : Option[ScreenLinkPath] = None
+  for row in rows {
+    let way = screen_path(row)
+    if station_common::json_bool_field(row,"selected") == Some(true) { chosen = Some(way); break }
+    if chosen is None || (way.direct && !(chosen is Some(prior) && prior.direct)) { chosen = Some(way) }
+  }
+  let initial = match chosen {
+    Some(path) if path.direct => if path.rtt > 0.0 && path.rtt <= 12.0 { 25000000.0 }
+    else if path.rtt > 0.0 && path.rtt <= 40.0 { 12000000.0 }
+    else if path.rtt <= 100.0 { 4000000.0 } else { PACE_START_RATE }
+    Some(path) if path.rtt > 0.0 && path.rtt <= 35.0 => 4000000.0
+    _ => PACE_START_RATE
+  }
+  if bitrate > 0 { pace_min(initial,bitrate.to_double()) } else { initial }
+}
+
+fn screen_paths_from_reply(json : String) -> Array[base_codec::Json] {
+  match base_codec::json_parse(json) {
+    Ok(Arr(rows)) => rows
+    Ok(value) => match base_codec::json_get(value,"paths") { Some(Arr(rows)) => rows; _ => [] }
+    Err(_) => []
+  }
+}
+
+fn ScreenLinkStats::start_browser(self : ScreenLinkStats, options : DesktopVideoOptions, now : Double) -> Int {
+  self.request(now)
+  let mut rows : Array[base_codec::Json] = []
+  if !options.peek {
+    if let Some(reply) = self.reply {
+      // timer: allow the mesh front to return its local counters without holding up the view if it stalls.
+      if let Ok(Some(json)) = reply.recv_timeout(200L) {
+        self.reply = None
+        rows = screen_paths_from_reply(json)
+        let _ = self.loss_share(rows,now)
+      }
+    }
+  }
+  let rate = if options.peek { PACE_START_RATE } else { screen_start_rate(rows,options.bitrate) }
+  self.browser_rate = Some(rate.to_int())
+  self.initial = false
+  rate.to_int()
+}
+
+fn ScreenLinkStats::pacer(self : ScreenLinkStats, options : DesktopVideoOptions) -> ScreenPacer {
+  let rate = match self.browser_rate {
+    Some(rate) => rate.to_double()
+    None => screen_start_rate([],options.bitrate)
+  }
+  ScreenPacer::new(rate,if options.peek { 2 } else { options.fps })
+}
+
+fn ScreenLinkStats::take(self : ScreenLinkStats, pace : ScreenPacer, options : DesktopVideoOptions, now : Double) -> String {
+  let reply = match self.reply { Some(reply) => reply; None => return "" }
+  let json = match reply.try_recv() { Ok(Some(data)) => data; _ => return "" }
+  self.reply = None
+  let rows = screen_paths_from_reply(json)
+  if self.initial && rows.length() != 0 {
+    self.initial = false
+    if pace.first_ack.is_none() && !options.peek { pace.rate = pace_min(pace.ceiling,screen_start_rate(rows,options.bitrate)) }
+  }
+  let loss = self.loss_share(rows,now)
+  if let Some(value) = loss {
+    if self.told != value {
+      self.told = value
+      pace.loss = value
+      return screen_packet(3,base_codec::json_stringify(base_codec::json_obj([input_num("loss",value)])))
+    }
+  }
+  ""
+}
+
+fn ScreenLinkStats::loss_share(self : ScreenLinkStats, rows : Array[base_codec::Json], now : Double) -> Option[Double] {
+  let mut next : Option[ScreenLinkPath] = None
+  for row in rows {
+    if station_common::json_bool_field(row,"selected") == Some(true) { next = Some(screen_path(row)); break }
+  }
+  if (self.prior,next) is (Some(old),Some(way)) {
+    if old.key == way.key && way.sent >= old.sent && way.lost >= old.lost {
+      self.seen.push(ScreenLossSample::{at:now,sent:way.sent-old.sent,lost:way.lost-old.lost})
+    }
+  }
+  self.prior = next
+  let recent : Array[ScreenLossSample] = []
+  let mut sent = 0L
+  let mut lost = 0L
+  for entry in self.seen {
+    if entry.at < now-60000.0 { continue }
+    recent.push(entry)
+    sent += entry.sent
+    lost += entry.lost
+  }
+  self.seen = recent
+  if sent <= 0L { return None }
+  if sent < 20L && lost < 3L { return Some(0.0) }
+  Some(pace_min(100.0,((lost.to_double()/sent.to_double())*1000.0+0.5).to_int().to_double()/10.0))
+}

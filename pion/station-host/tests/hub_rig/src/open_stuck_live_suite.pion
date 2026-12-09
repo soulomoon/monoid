@@ -1,0 +1,279 @@
+// Live multi-threaded `host_sessions::run` actor parity suite for `station/test/open-stuck.test.ts`:
+// Runs a real sessions actor (`HubTestRig::start(..., real_runners=true)`) with a real `stillfail-runner`
+// (wrapped by a deterministic ready-gate script on Turn 2) + fake `dsh` CLI (real `WarmRunner` runtime):
+// 1) Turn 1 establishes `dsh-orig-1`, completes, and idles past warm grace -> real running actor evicts
+//    it and consumes `Request::WarmClosed` (`actor.pion:1133`) -> session becomes `cold`;
+// 2) Turn 2 holds `stillfail-runner`'s `ready` frame (`run.opening == true`) -> a single real HTTP
+//    `POST /sessions/<key>/stop` returns 200 -> test THEN releases the late `ready` open result
+//    -> production `runner_attach_ex` (`CancelledAttached`) + `warm.pion` + `actor.pion:1133` (`WarmClosed`)
+//    immediately reaps the late OS runner daemon (`ESRCH`), keeps `status_procs` `cold`, and preserves `dsh-orig-1`;
+// 3) Turn 3 spawns a fresh runner: parsing ONLY post-stop frames asserts `open.resume == "dsh-orig-1"`
+//    and that the exact same Turn 3 process receives `"world"`.
+
+import "base_codec"
+import "station_drivers"
+import "station_jobs"
+import "station_sys"
+
+fn open_stuck_json_str(obj : base_codec::Json, key : String) -> String {
+  match obj {
+    base_codec::Json::Obj(entries) => {
+      for pair in entries {
+        if pair.0 == key {
+          match pair.1 {
+            base_codec::Json::Str(s) => return s
+            _ => return ""
+          }
+        }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
+fn suite_open_stuck_actor_live(w : World) -> Unit {
+  if station_sys::os_name() == "win32" { return }
+  let runner_path = match station_sys::env_get("STILLFAIL_RUNNER") {
+    Some(p) if p != "" && station_sys::stat_raw_err(p).is_ok() => p
+    _ => return
+  }
+  // Outer invocation: create a thin `stillfail-runner` wrapper that gates `ready` ONLY when `hang_flag` exists,
+  // then re-exec this single suite with `STILLFAIL_RUNNER` pointing at the wrapper so zero production code is modified.
+  match station_sys::env_get("SF_OPEN_STUCK_LIVE_DATA") {
+    None | Some("") => {
+      let tmp_root = if station_sys::os_name() == "win32" { station_sys::tmpdir() } else { "/tmp" }
+      let data = tmp_root + "/sf-os-" + station_sys::random_hex(5).unwrap_or("00000")
+      let bin_dir = data + "/bin"
+      rig_assert(station_sys::mkdir_p(bin_dir), "mkdir outer bin_dir")
+      let hang_flag = data + "/hang_open"
+      let release_flag = data + "/release_open"
+      let late_pid_path = data + "/late_runner.pid"
+      let late_log = data + "/late_ready.log"
+      let fifo_hang = data + "/hang.fifo"
+      rig_assert(cc_run_ok(w, ["mkfifo", fifo_hang]), "mkfifo hang pipe")
+      let wrapper_path = bin_dir + "/gated-runner"
+      let wrapper =
+      "#!/bin/sh\n" +
+      "if [ ! -f '" + hang_flag + "' ]; then\n" +
+      "  exec '" + runner_path + "' \"$@\"\n" +
+      "fi\n" +
+      "'" + runner_path + "' \"$@\" | {\n" +
+      "  IFS= read -r READY\n" +
+      "  RPID=$(printf '%s' \"$READY\" | sed -n 's/.*\"runner\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+      "  printf '%s' \"$RPID\" > '" + late_pid_path + "'\n" +
+      "  printf 'hung\\n' > '" + fifo_hang + "'\n" +
+      "  while [ ! -f '" + release_flag + "' ]; do sleep 0.01; done\n" +
+      "  printf '%s\\n' \"$READY\"\n" +
+      "  printf 'late_ready_delivered\\n' >> '" + late_log + "'\n" +
+      "}\n"
+      rig_assert(station_sys::write_file_mode(wrapper_path, wrapper.to_bytes(), 493, false), "write gated-runner wrapper")
+      let argv = world_args(w)
+      let self_exe = if argv.length() > 0 && argv[0] != "" { argv[0] } else { panic("world_args(w)[0] empty") }
+      let child_log = data + "/child.log"
+      let env_map : Map[String, String] = Map::new()
+      env_map.set("STILLFAIL_RUNNER", wrapper_path)
+      env_map.set("SF_OPEN_STUCK_LIVE_DATA", data)
+      let opts = proc::SpawnOptions::{ ..proc::spawn_options(), env_set: env_map }
+      let ok = match proc::child_spawn(w, ["sh", "-c", "'" + self_exe + "' --filter open-stuck-actor-live >'" + child_log + "' 2>&1"], opts) {
+        Ok(child) => {
+          let passed = match proc::child_wait(w, child) {
+            Ok(proc::ExitStatus::Exited(0)) => true
+            _ => false
+          }
+          proc::child_close(w, child)
+          passed
+        }
+        Err(e) => panic("spawn gated open-stuck-actor-live failed: " + e)
+      }
+      let out_text = match station_sys::read_file_strict(child_log) { Ok(b) => b.to_string(); Err(_) => "" }
+      let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+      rig_assert(ok, "gated open-stuck-actor-live child failed:\n" + out_text)
+      return
+    }
+    Some(data) => suite_open_stuck_actor_live_inner(w, data)
+  }
+}
+
+fn suite_open_stuck_actor_live_inner(w : World, data : String) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let bin_dir = data + "/bin"
+    let prof_home = data + "/homes/ds"
+    rig_assert(station_sys::mkdir_p(bin_dir), "mkdir bin_dir")
+    rig_assert(station_sys::mkdir_p(prof_home), "mkdir dsh home")
+    rig_assert(station_sys::mkdir_p(station_drivers::dsh_sessions_root(prof_home, "/") + "/proj/dsh-orig-1"), "mkdir dsh session dir")
+    let log_path = data + "/rpc.log"
+    let late_log = data + "/late_ready.log"
+    let hang_flag = data + "/hang_open"
+    let release_flag = data + "/release_open"
+    let late_pid_path = data + "/late_runner.pid"
+    let fifo_t1 = data + "/t1.fifo"
+    let fifo_hang = data + "/hang.fifo"
+    let fifo_t3 = data + "/t3.fifo"
+    let t1_release = data + "/t1.go"
+    let t3_release = data + "/t3.go"
+    rig_assert(cc_run_ok(w, ["mkfifo", fifo_t1, fifo_t3]), "mkfifo t1/t3 pipes")
+    let script =
+    "#!/bin/sh\n" +
+    "if [ \"${1:-}\" = \"--version\" ]; then echo 'dsh 0.1.0'; exit 0; fi\n" +
+    "LOG='" + log_path + "'\n" +
+    "while IFS= read -r line; do\n" +
+    "  printf '%s|%s\\n' \"$$\" \"$line\" >> \"$LOG\"\n" +
+    "  id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n" +
+    "  case \"$line\" in\n" +
+    "    *'\"op\":\"open\"'*)\n" +
+    "      printf '{\"id\":\"%s\",\"session\":\"dsh-orig-1\"}\\n' \"${id:-open}\"\n" +
+    "      ;;\n" +
+    "    *'\"op\":\"prompt\"'*)\n" +
+    "      printf '{\"id\":\"%s\"}\\n' \"$id\"\n" +
+    "      printf '{\"ev\":\"event\",\"type\":\"turn/start\",\"data\":{}}\\n'\n" +
+    "      case \"$line\" in\n" +
+    "        *'world'*)\n" +
+    "          printf 'done3\\n' > '" + fifo_t3 + "'\n" +
+    "          while [ ! -f '" + t3_release + "' ]; do sleep 0.01; done\n" +
+    "          printf '{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":{\"reason\":\"stop\"}}\\n'\n" +
+    "          ;;\n" +
+    "        *'hello'*)\n" +
+    "          printf 'done1\\n' > '" + fifo_t1 + "'\n" +
+    "          while [ ! -f '" + t1_release + "' ]; do sleep 0.01; done\n" +
+    "          printf '{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":{\"reason\":\"stop\"}}\\n'\n" +
+    "          ;;\n" +
+    "      esac\n" +
+    "      ;;\n" +
+    "  esac\n" +
+    "done\n"
+    rig_assert(station_sys::write_file_mode(bin_dir + "/dsh", script.to_bytes(), 493, false), "write fake dsh")
+    let cfg = base_codec::json_stringify(base_codec::json_obj([
+      ("workspace", base_codec::json_str("ws")),
+      ("workspaces", base_codec::json_arr([base_codec::json_str("ws")])),
+      ("language", base_codec::json_str("en")),
+      ("askToName", base_codec::json_bool(false)),
+      ("maxNudges", base_codec::json_int(0)),
+      ("autoArchiveKeep", base_codec::json_int(0)),
+      ("telemetry", base_codec::json_obj([("traces", base_codec::json_bool(false))])),
+      ("profiles", base_codec::json_arr([
+        base_codec::json_obj([
+          ("id", base_codec::json_str("ds")),
+          ("runtime", base_codec::json_str("dsh")),
+          ("home", base_codec::json_str(prof_home)),
+          ("env", base_codec::json_obj([("PATH", base_codec::json_str(bin_dir + ":/usr/bin:/bin"))])),
+        ]),
+      ])),
+    ]))
+    let rig = HubTestRig::start(w, s, config_json=Some(cfg), real_runners=true)
+    let (key, tid) = rig.open_chat(runtime="dsh", title="open-stuck-live")
+
+    // 1) Turn 1 establishes `dsh-orig-1`, completes, and idles past 30m warm grace -> live actor evicts
+    //    it and consumes `Request::WarmClosed` (`actor.pion:1133`) so session is `cold` before Turn 2.
+    rig_assert(rig.send_message(tid, "hello").status == 200, "send turn 1")
+    cc_wait_fifo(w, fifo_t1, log_path, "wait turn 1 fifo")
+    let _ = rig.mcp_ok(rig.session_field(key, "token"), "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("t1 ok"))]))
+    rig_assert(station_sys::write_file_atomic(t1_release, "1".to_bytes()), "release turn 1")
+    rig.wait_idle(key)
+    rig_assert(rig.session_field(key, "runtime_session_id") == "dsh-orig-1", "turn 1 recorded dsh-orig-1")
+    rig.advance_ms(3600000L)
+    let mut t1_cold = false
+    let t1_dl = clock_monotonic_us() + 3000000L
+    while !t1_cold && clock_monotonic_us() < t1_dl {
+      let _ = rig.http(host_sessions::Command::ListChats)
+      let mut found = false
+      for item in rig.status_procs.snapshot() {
+        if item.0 == key { found = true }
+      }
+      if !found { t1_cold = true } else { sleep_ms(w, 10) }
+    }
+    rig_assert(t1_cold, "live actor must consume Turn 1 WarmClosed so session is cold before Turn 2")
+
+    // 2) Turn 2 holds `stillfail-runner`'s `ready` attach frame (`run.opening == true`):
+    //    first confirm HTTP `POST /sessions/<key>/stop` returns 200, THEN release the late `ready` result.
+    //    Production `runner_attach_ex` (`CancelledAttached`) + `warm.pion` + `actor.pion:1133` must reap
+    //    the late OS runner daemon (`ESRCH`), keep `status_procs` `cold`, and preserve `dsh-orig-1`.
+    rig_assert(station_sys::write_file_atomic(hang_flag, "1".to_bytes()), "arm hang_flag")
+    rig_assert(rig.send_message(tid, "again").status == 200, "send stuck turn 2")
+    cc_wait_fifo(w, fifo_hang, log_path, "wait turn 2 runner attach gated")
+    let pid_str = match station_sys::read_file_strict(late_pid_path) { Ok(b) => b.to_string().trim(); Err(_) => panic("read late_runner.pid failed") }
+    let late_pid = match parse_nonneg_int(pid_str) { Some(n) if n > 1 => n; _ => panic("invalid late_runner.pid: " + pid_str) }
+    rig_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(late_pid, station_sys::SIG_PROBE, false)), "late runner daemon must be alive before stop")
+    let (stop_st, _) = rig.member_post("/sessions/" + key + "/stop", "{}")
+    rig_assert(stop_st == 200, "stop during stuck open: status=" + stop_st.to_string())
+    // Release late `ready` attach result AFTER HTTP stop has returned (matching `station/test/open-stuck.test.ts:190`).
+    rig_assert(station_sys::write_file_atomic(release_flag, "1".to_bytes()), "release late ready after stop")
+    let mut late_delivered = false
+    let late_dl = clock_monotonic_us() + 3000000L
+    while !late_delivered && clock_monotonic_us() < late_dl {
+      match station_sys::read_file_strict(late_log) {
+        Ok(b) if b.to_string().contains("late_ready_delivered") => late_delivered = true
+        _ => sleep_ms(w, 10)
+      }
+    }
+    rig_assert(late_delivered, "late runner ready result must be delivered after stop returned")
+    rig.wait_idle(key)
+    let mut dead = false
+    let kill_dl = clock_monotonic_us() + 5000000L
+    while !dead && clock_monotonic_us() < kill_dl {
+      if station_sys::proc_kill_is_esrch(station_sys::proc_kill(late_pid, station_sys::SIG_PROBE, false)) {
+        dead = true
+      } else {
+        sleep_ms(w, 10)
+      }
+    }
+    rig_assert(dead, "late-attached runner daemon pid=" + late_pid.to_string() + " must be reaped after stop")
+    let mut warm_cold = false
+    let warm_dl = clock_monotonic_us() + 3000000L
+    while !warm_cold && clock_monotonic_us() < warm_dl {
+      let _ = rig.http(host_sessions::Command::ListChats)
+      let mut found = false
+      for item in rig.status_procs.snapshot() {
+        if item.0 == key { found = true }
+      }
+      if !found { warm_cold = true } else { sleep_ms(w, 10) }
+    }
+    rig_assert(warm_cold, "live actor must reap late open and keep session cold in status_procs after stop")
+    rig_assert(rig.session_field(key, "runtime_session_id") == "dsh-orig-1", "runtime_session_id preserved after stop")
+
+    // 3) Turn 3 arrives after stop: record log offset BEFORE Turn 3 and parse ONLY newly appended
+    //    post-stop frames so prior turns cannot mask a missing Turn 3 resume.
+    let pre_t3_len = match station_sys::read_file_strict(log_path) {
+      Ok(b) => b.to_string().length()
+      Err(_) => panic("read pre-turn-3 rpc.log failed")
+    }
+    let _ = station_sys::unlink(hang_flag)
+    rig_assert(rig.send_message(tid, "world").status == 200, "send turn 3")
+    cc_wait_fifo(w, fifo_t3, log_path, "wait turn 3 resume fifo")
+    let _ = rig.mcp_ok(rig.session_field(key, "token"), "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("t3 ok"))]))
+    rig_assert(station_sys::write_file_atomic(t3_release, "1".to_bytes()), "release turn 3")
+    rig.wait_idle(key)
+    let full_log = match station_sys::read_file_strict(log_path) { Ok(b) => b.to_string(); Err(_) => panic("read rpc.log failed") }
+    rig_assert(full_log.length() > pre_t3_len, "turn 3 must append new rpc.log frames")
+    let post_stop_log = full_log.slice(pre_t3_len, full_log.length())
+    let mut t3_open_pid = ""
+    let mut t3_open_resume = ""
+    let mut t3_world_pid = ""
+    for raw_line in post_stop_log.split("\n") {
+      let line = raw_line.trim()
+      if line == "" { continue }
+      let sep = line.index_of("|")
+      if sep > 0 {
+        let frame_pid = line.slice(0, sep)
+        let frame_json = line.slice(sep + 1, line.length())
+        match base_codec::json_parse(frame_json) {
+          Ok(j) => {
+            let op = open_stuck_json_str(j, "op")
+            if op == "open" {
+              t3_open_pid = frame_pid
+              t3_open_resume = open_stuck_json_str(j, "resume")
+            } else if op == "prompt" && open_stuck_json_str(j, "text").contains("world") {
+              t3_world_pid = frame_pid
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+    rig_assert(t3_open_pid != "" && t3_open_pid != pid_str, "turn 3 must run on a fresh process distinct from late_pid")
+    rig_assert(t3_open_resume == "dsh-orig-1", "turn 3 post-stop open.resume must be dsh-orig-1, got: " + t3_open_resume + " | post_stop_log=" + post_stop_log)
+    rig_assert(t3_world_pid == t3_open_pid, "turn 3 world prompt must be delivered to the same resumed process (open_pid=" + t3_open_pid + ", world_pid=" + t3_world_pid + ")")
+
+    rig.close()
+  })
+}

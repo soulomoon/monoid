@@ -1,0 +1,124 @@
+// Parity tests for cross-station `chat_create` first-message dedup & speed wire method,
+// and warm idle runner LRU cap + grace expiry (`trim_warm_runners_at`).
+
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "parity(hub-tools): create_peer_chat_with said=true dedup, failed send_first retry guidance, and session.create.speed" {
+  let dir = rl_temp_dir("hub-tools-peer-create")
+  let data = dir + "/data"
+  debug_assert(station_sys::mkdir_p(data + "/ws"), "mkdir data")
+  let st = match station_store::Store::open(data + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  let now = 1760000000000L
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,title,created_by) VALUES('parent-1','stillfail','thread','claude','cc',?1,'tokp',?2,?2,'Parent','lin@example.com')", [base_codec::json_str(data + "/ws"), sql_db::int64_to_json(now)]).is_ok(), "insert parent")
+  st.close()
+
+  let done_ch : Channel[host_http::Headed] = Channel::new(1)
+  let call = StationTool::{
+    stop: host_runtime::CancelToken::new(),
+    data: data,
+    assets: "",
+    name: "chat_create",
+    session: "parent-1",
+    workspace: Some("ws1"),
+    args: "{}",
+    id: "1",
+    done: host_http::Pending::headed(done_ch),
+    plane: None,
+    upkeep: None,
+    xshare: None,
+  }
+  let cloud = base_codec::json_obj([("workspace", base_codec::json_str("ws1")), ("station", base_codec::json_str("st-local"))])
+
+  let mut seen_method = ""
+  let mut sent_count = 0
+  let args_speed = base_codec::json_obj([
+    ("station", base_codec::json_str("st-remote")),
+    ("for", base_codec::json_str("me")),
+    ("key", base_codec::json_str("k-speed")),
+    ("text", base_codec::json_str("hello remote")),
+    ("speed", base_codec::json_str("fast")),
+  ])
+  let res1 = create_peer_chat_with(
+    call, cloud, "ws1", args_speed,
+    fn(_n : String) -> Result[String, String] { Ok("st-remote") },
+    fn(_p : String) -> Option[base_codec::Json] { None },
+    fn(_st : String, body : base_codec::Json) -> Result[base_codec::Json, String] {
+      seen_method = field(body, "method")
+      Ok(base_codec::json_obj([("session", base_codec::json_str("child-1")), ("link", base_codec::json_str("https://still.fail/c/child-1")), ("said", base_codec::json_bool(false))]))
+    },
+    fn(_t : PeerChatTarget, _from : base_codec::Json, _wd : String) -> Result[Unit, String] { sent_count += 1; Ok(()) },
+    now,
+  )
+  debug_assert(res1.is_ok() && seen_method == "session.create.speed" && sent_count == 1, "speed method + 1 send_first")
+
+  let res2 = create_peer_chat_with(
+    call, cloud, "ws1", args_speed,
+    fn(_n : String) -> Result[String, String] { Ok("st-remote") },
+    fn(_p : String) -> Option[base_codec::Json] { None },
+    fn(_st : String, _body : base_codec::Json) -> Result[base_codec::Json, String] {
+      Ok(base_codec::json_obj([("session", base_codec::json_str("child-1")), ("link", base_codec::json_str("https://still.fail/c/child-1")), ("said", base_codec::json_bool(true))]))
+    },
+    fn(_t : PeerChatTarget, _from : base_codec::Json, _wd : String) -> Result[Unit, String] { sent_count += 1; Ok(()) },
+    now + 1000L,
+  )
+  debug_assert(res2.is_ok() && sent_count == 1, "said=true skips duplicate send_first")
+
+  let res_fail = create_peer_chat_with(
+    call, cloud, "ws1", args_speed,
+    fn(_n : String) -> Result[String, String] { Ok("st-remote") },
+    fn(_p : String) -> Option[base_codec::Json] { None },
+    fn(_st : String, _body : base_codec::Json) -> Result[base_codec::Json, String] {
+      Ok(base_codec::json_obj([("session", base_codec::json_str("child-2")), ("link", base_codec::json_str("https://still.fail/c/child-2")), ("said", base_codec::json_bool(false))]))
+    },
+    fn(_t : PeerChatTarget, _from : base_codec::Json, _wd : String) -> Result[Unit, String] { Err("peer offline") },
+    now + 2000L,
+  )
+  match res_fail {
+    Err(e) => debug_assert(e.contains("Call chat_create again with the same key"), "retryable err: " + e)
+    Ok(_) => panic("expected send_first failure")
+  }
+
+  rl_rm_tree(dir)
+}
+
+test "parity(hub): trim_warm_runners_at enforces LRU cap oldest-first and warm_grace expiry" {
+  let dir = rl_temp_dir("hub-warm-lru")
+  let base_owner = mbw_make_owner(dir)
+  let owner = TurnOwner::{ ..base_owner, warm_count: 2, warm_grace: 60000L }
+  let mk = fn(id : String, idle_at : Int64) -> WarmRunner {
+    let mb : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(4)
+    WarmRunner::{
+      id: id,
+      stamp: "1",
+      signature: "sig",
+      box: match mb { Ok(m) => m; Err(e) => panic(e) },
+      stop: host_runtime::CancelToken::new(),
+      leave: host_runtime::CancelToken::new(),
+      joined: Channel::new(1),
+      told: Channel::new(1),
+      idle_at: idle_at,
+      no_local_tools: false,
+      lease: None,
+    }
+  }
+  let r_old = mk("r-old", 1000L)
+  let r_mid = mk("r-mid", 2000L)
+  let r_new = mk("r-new", 3000L)
+  owner.warm.set("k-old", r_old)
+  owner.warm.set("k-mid", r_mid)
+  owner.warm.set("k-new", r_new)
+
+  let (due1, ev1) = trim_warm_runners_at(owner, 5000L)
+  debug_assert(ev1 == 1 && host_runtime::cancelled(r_old.stop) && !host_runtime::cancelled(r_mid.stop) && !host_runtime::cancelled(r_new.stop), "oldest evicted first")
+  debug_assert(due1 == 57000L, "next due 57000ms, got " + due1.to_string())
+
+  let (due2, ev2) = trim_warm_runners_at(owner, 62000L)
+  debug_assert(ev2 == 1 && host_runtime::cancelled(r_mid.stop) && !host_runtime::cancelled(r_new.stop) && due2 == 1000L, "grace expiry evicts r-mid")
+
+  rl_rm_tree(dir)
+}

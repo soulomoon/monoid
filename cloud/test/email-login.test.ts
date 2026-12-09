@@ -7,11 +7,11 @@ type H = Awaited<ReturnType<typeof harness>>;
 type Answer = Awaited<ReturnType<H["fetch"]>>;
 
 /** A browser signing in on the cloud's page: from an address of its own (the login rate limit is per address), with the attempt's cookie. */
-async function browser(h: H, address: string, callback = "http://127.0.0.1:32145/oauth/callback") {
+async function browser(h: H, address: string, callback = "http://127.0.0.1:32145/oauth/callback", startHeaders: Record<string, string> = {}) {
   const verifier = randomSecret(),
     state = randomSecret();
   const query = new URLSearchParams({ state, redirect_uri: callback, code_challenge: await digest(verifier), code_challenge_method: "S256", name: "Pixel" });
-  const start = await h.fetch("/v1/auth/google/start?" + query, { redirect: "manual", headers: { "cf-connecting-ip": address } });
+  const start = await h.fetch("/v1/auth/google/start?" + query, { redirect: "manual", headers: { "cf-connecting-ip": address, ...startHeaders } });
   assert.equal(start.status, 200, "the page that asks how");
   const page = await start.text();
   const id = /action="\/v1\/auth\/login\/([A-Za-z0-9_-]{43})"/.exec(page)![1]!;
@@ -102,6 +102,38 @@ test("an email signs up with a code sent to it, and signs in to the same account
   }
 });
 
+test("a sign-in keeps the language it began in, its pages and mail; one that ended offers to begin again where it began", async () => {
+  const h = await harness({ mail: true });
+  try {
+    // Begun in English: the forms posted back name no language, and this browser's says Chinese.
+    const b = await browser(h, "10.8.0.1", `${h.origin}/auth/callback`, { "accept-language": "en-US" });
+    assert.match(b.page, /<html lang="en"/);
+    assert.doesNotMatch(b.page, /password-page|使用密码登录|Sign in with a password/, "no password way where no account has one");
+    const sent = await b.post({ via: "email", email: "lin@example.test" });
+    const page = await sent.text();
+    assert.match(page, /<html lang="en"/, "the code page in the language the sign-in began in");
+    assert.match(page, /Enter the code/);
+    assert.match(h.mails.at(-1)!.text, /code/i);
+    assert.doesNotMatch(h.mails.at(-1)!.subject + h.mails.at(-1)!.text, /验证码/, "the mail too");
+    // A password page asked for where there is none, or a password sent: the page that asks how, again.
+    assert.doesNotMatch(await (await b.post({ via: "password-page" })).text(), /type="password"/);
+    assert.doesNotMatch(await (await b.post({ via: "password", email: "lin@example.test", password: "correct horse battery" })).text(), /type="password"|Wrong email or password/);
+    const code = codeFor(h, "lin@example.test"), other = code === "999999" ? "888888" : "999999";
+    for (let i = 0; i < 4; i++) await b.post({ via: "code", code: other });
+    const ended = await (await b.post({ via: "code", code: other })).text();
+    assert.match(ended, /Too many wrong codes/);
+    assert.match(ended, new RegExp(`<a class="button" href="${h.origin.replace(/[.]/g, "\\.")}/login">Sign in again</a>`), "a way to begin again, on the page it began from");
+    // An app's sign-in (its scheme, a loopback listener) begins again in the app: no link to a page.
+    const app = await browser(h, "10.8.0.2");
+    await app.post({ via: "email", email: "lin2@example.test" });
+    const other2 = codeFor(h, "lin2@example.test") === "999999" ? "888888" : "999999";
+    for (let i = 0; i < 4; i++) await app.post({ via: "code", code: other2 });
+    assert.doesNotMatch(await (await app.post({ via: "code", code: other2 })).text(), /class="button"/);
+  } finally {
+    await h.close();
+  }
+});
+
 test("an app signs in with an email's code: the code page lets its form send the browser back to the app", async () => {
   const h = await harness({ mail: true });
   try {
@@ -153,14 +185,19 @@ test("five wrong codes end a sign-in, an email gets five codes an hour, and only
     assert.equal((await b.post({ via: "code", code })).status, 200);
     assert.doesNotMatch(await (await b.post({ via: "code", code })).text(), /name="code"/, "the right one too, after");
 
-    // Sent again, the code before it no longer works; five codes an hour to one email, from wherever they are asked.
+    // Sent again at once: nothing sent (a few quick clicks would use up the email's codes), the page saying how long
+    // until another may be and its link counting that down; the code sent still asked for.
     const c = await browser(h, "10.3.0.2");
-    await c.post({ via: "email", email: "frank@example.test" });
-    const old = codeFor(h, "frank@example.test");
-    await c.post({ via: "resend" });
-    assert.equal(h.mails.filter((m) => m.to === "frank@example.test").length, 2);
-    if (old !== codeFor(h, "frank@example.test")) assert.match(await (await c.post({ via: "code", code: old })).text(), /name="code"/);
-    for (let i = 0; i < 3; i++) await c.post({ via: "resend" });
+    const first = await (await c.post({ via: "email", email: "frank@example.test" })).text();
+    assert.match(first, /class="link wait" style="--w:60"/, "a code just sent: 重新发送 counts down");
+    assert.doesNotMatch(first, /class="notice"/);
+    const soon = await (await c.post({ via: "resend" })).text();
+    assert.equal(h.mails.filter((m) => m.to === "frank@example.test").length, 1, "none sent again within a minute");
+    assert.match(soon, /class="notice" role="status">[^<]*60/);
+    assert.match(soon, /name="code"/);
+    assert.equal((await c.post({ via: "code", code: codeFor(h, "frank@example.test") })).status, 302, "the code sent still works");
+    // Five codes an hour to one email, from wherever they are asked.
+    for (let i = 0; i < 4; i++) await (await browser(h, `10.3.1.${i}`)).post({ via: "email", email: "frank@example.test" });
     const d = await browser(h, "10.3.0.3");
     const limited = await (await d.post({ via: "email", email: "frank@example.test" })).text();
     assert.equal(h.mails.filter((m) => m.to === "frank@example.test").length, 5, "the sixth is not sent");

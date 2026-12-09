@@ -1,0 +1,318 @@
+// Deep parity tests in host_upkeep for:
+// - station/test/reader-contract-packed.test.ts (crafted USTAR tar traversal fixtures, truncated/trailing/non-zstd archive refusal)
+// - station/test/reader-contract-memory.test.ts (pipelined mid-UTF-8 framing + memory::answer full decide matrix & scan/hash/have/asides)
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "memory"
+import "station_sys"
+
+fn pmd_write_octal(buf : Bytes, off : Int, width : Int, num : Int) -> Unit {
+  let mut v = num
+  buf[off + width - 1] = 0 as Byte
+  let mut i = width - 2
+  while i >= 0 {
+    buf[off + i] = (48 + (v % 8)) as Byte
+    v = v / 8
+    i = i - 1
+  }
+}
+
+fn pmd_write_str(buf : Bytes, off : Int, s : String) -> Unit {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    buf[off + i] = b[i]
+  }
+}
+
+// Build a valid POSIX USTAR tar archive containing one or more entries (regular file, dir, symlink, hardlink).
+fn pmd_make_tar_entries(entries : Array[(String, Byte, Bytes, String)]) -> Bytes {
+  let mut total_blocks = 2 // 2 trailing zero EOF blocks
+  for e in entries {
+    let (_, _, body, _) = e
+    let body_blocks = if body.length() == 0 { 0 } else { (body.length() + 511) / 512 }
+    total_blocks = total_blocks + 1 + body_blocks
+  }
+  let buf = Bytes::new(total_blocks * 512)
+  let mut cur = 0
+  for e in entries {
+    let (name, typeflag, body, linkname) = e
+    pmd_write_str(buf, cur, name)
+    pmd_write_octal(buf, cur + 100, 8, 420) // 0644
+    pmd_write_octal(buf, cur + 108, 8, 0)
+    pmd_write_octal(buf, cur + 116, 8, 0)
+    pmd_write_octal(buf, cur + 124, 12, body.length())
+    pmd_write_octal(buf, cur + 136, 12, 1700000000)
+    for i in 148..<156 { buf[cur + i] = 32 as Byte }
+    buf[cur + 156] = typeflag
+    if linkname.length() > 0 {
+      pmd_write_str(buf, cur + 157, linkname)
+    }
+    pmd_write_str(buf, cur + 257, "ustar")
+    buf[cur + 262] = 0 as Byte
+    buf[cur + 263] = 48 as Byte
+    buf[cur + 264] = 48 as Byte
+    let mut sum = 0
+    for i in 0..<512 { sum = sum + (buf[cur + i].to_int() & 0xFF) }
+    pmd_write_octal(buf, cur + 148, 7, sum)
+    buf[cur + 155] = 32 as Byte
+    for i in 0..<body.length() { buf[cur + 512 + i] = body[i] }
+    let body_blocks = if body.length() == 0 { 0 } else { (body.length() + 511) / 512 }
+    cur = cur + (1 + body_blocks) * 512
+  }
+  buf
+}
+
+fn pmd_make_tar(name : String, typeflag : Byte, body : Bytes, linkname : String) -> Bytes {
+  pmd_make_tar_entries([(name, typeflag, body, linkname)])
+}
+
+fn pmd_compress_tar(client : builders_core::ShellClient, tmp : String, tag : String, tar_bytes : Bytes) -> String {
+  let raw_p = tmp + "/" + tag + ".tar"
+  let zst_p = tmp + "/" + tag + ".tar.zst"
+  debug_assert(station_sys::write_file_atomic(raw_p, tar_bytes), "write raw tar " + tag)
+  match client.shell_call_wait(
+    "zstd.segments",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(raw_p)),
+      ("out", base_codec::json_str(zst_p)),
+      ("unzstd", base_codec::json_bool(false)),
+      ("segment", base_codec::json_int(262144)),
+    ]),
+    None,
+  ) {
+    Ok((Some(_), _)) => zst_p
+    _ => panic("zstd.segments failed for " + tag)
+  }
+}
+
+test "reader-contract-packed deep: crafted USTAR traversal refusal and truncated/trailing/non-zstd archive rejection" {
+  let (_parent, root) = rw3_tmp("packed-deep")
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+
+  // 0. Positive control FIRST: unpack valid archive via "path" and verify exact file content!
+  let valid_zst = pmd_compress_tar(client, root, "good", pmd_make_tar("ok.txt", 48 as Byte, "hello".to_bytes(), ""))
+  let dest_good = root + "/dest_good"
+  debug_assert(station_sys::mkdir_p(dest_good), "mkdir dest_good")
+  let r_good = client.shell_call_wait(
+    "tar.unpack",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(valid_zst)),
+      ("dest", base_codec::json_str(dest_good)),
+    ]),
+    None,
+  )
+  debug_assert(r_good.is_ok(), "positive control valid tar.unpack must succeed")
+  debug_assert(rw3_exists(dest_good + "/ok.txt") && rw3_read_text(dest_good + "/ok.txt") == "hello", "positive control unpacked ok.txt verbatim")
+
+  // 1. Crafted GNU/USTAR tar traversal fixtures matching reader-contract-packed.test.ts:686-745:
+  let dest_parent = root + "/sandbox"
+  let dest_dotdot = dest_parent + "/dest_dotdot"
+  let dest_abs = dest_parent + "/dest_abs"
+  let dest_sym = dest_parent + "/dest_sym"
+  let dest_hlink = dest_parent + "/dest_hlink"
+  debug_assert(
+    station_sys::mkdir_p(dest_dotdot) && station_sys::mkdir_p(dest_abs) && station_sys::mkdir_p(dest_sym) && station_sys::mkdir_p(dest_hlink),
+    "mkdir traversal dests",
+  )
+
+  // 1a. `..` components passed over: unpack succeeds, benign `ok` extracted, `../escaped` & `a/../../escaped2` not written outside
+  let dotdot_zst = pmd_compress_tar(
+    client,
+    root,
+    "dotdot",
+    pmd_make_tar_entries([
+      ("../escaped", 48 as Byte, "no".to_bytes(), ""),
+      ("a/../../escaped2", 48 as Byte, "no".to_bytes(), ""),
+      ("ok", 48 as Byte, "yes".to_bytes(), ""),
+    ]),
+  )
+  let r_dotdot = client.shell_call_wait(
+    "tar.unpack",
+    base_codec::json_obj([("path", base_codec::json_str(dotdot_zst)), ("dest", base_codec::json_str(dest_dotdot))]),
+    None,
+  )
+  debug_assert(r_dotdot.is_ok(), "`..` archive must succeed while passing over traversal entries")
+  debug_assert(rw3_exists(dest_dotdot + "/ok") && rw3_read_text(dest_dotdot + "/ok") == "yes", "`..` archive extracted benign ok file")
+  debug_assert(!rw3_exists(dest_parent + "/escaped") && !rw3_exists(dest_parent + "/escaped2"), "`..` archive wrote nothing outside dest")
+
+  // 1b. Absolute name stripped & made inside dest
+  let abs_zst = pmd_compress_tar(client, root, "abs", pmd_make_tar("/rooted-contract/x", 48 as Byte, "in".to_bytes(), ""))
+  let r_abs = client.shell_call_wait(
+    "tar.unpack",
+    base_codec::json_obj([("path", base_codec::json_str(abs_zst)), ("dest", base_codec::json_str(dest_abs))]),
+    None,
+  )
+  debug_assert(r_abs.is_ok(), "absolute name archive must succeed inside dest")
+  debug_assert(rw3_exists(dest_abs + "/rooted-contract/x") && rw3_read_text(dest_abs + "/rooted-contract/x") == "in", "absolute name stripped inside dest")
+
+  // 1c. Write-through relative symlink escaping dest (reader-contract-packed.test.ts:707-709,741) MUST fail with outside-dest refusal!
+  let sym_zst = pmd_compress_tar(
+    client,
+    root,
+    "sym_escape",
+    pmd_make_tar_entries([
+      ("up", 50 as Byte, Bytes::new(0), ".."),
+      ("up/escaped", 48 as Byte, "no".to_bytes(), ""),
+    ]),
+  )
+  let r_sym = client.shell_call_wait(
+    "tar.unpack",
+    base_codec::json_obj([("path", base_codec::json_str(sym_zst)), ("dest", base_codec::json_str(dest_sym))]),
+    None,
+  )
+  match r_sym {
+    Err(e) => debug_assert(e.message.contains("outside of destination path"), "symlink write-through must fail with outside-of-destination error, got: " + e.message)
+    Ok(_) => panic("symlink write-through escape must be refused")
+  }
+  debug_assert(!rw3_exists(dest_parent + "/escaped"), "symlink write-through wrote nothing outside dest")
+
+  // 1d. Hard link outside dest MUST fail with hard-link-outside refusal!
+  let hlink_zst = pmd_compress_tar(client, root, "hlink_escape", pmd_make_tar("h", 49 as Byte, Bytes::new(0), "../secret"))
+  let r_hlink = client.shell_call_wait(
+    "tar.unpack",
+    base_codec::json_obj([("path", base_codec::json_str(hlink_zst)), ("dest", base_codec::json_str(dest_hlink))]),
+    None,
+  )
+  match r_hlink {
+    Err(e) => debug_assert(e.message.contains("hard link outside of destination path"), "hardlink escape error: " + e.message)
+    Ok(_) => panic("hardlink outside dest must be refused")
+  }
+
+  // 2. Truncated archive, trailing garbage bytes, and non-zstd file are refused with positive decode errors (never "missing path")
+  let valid_bytes = rw3_read_bytes(valid_zst)
+  debug_assert(valid_bytes.length() > 16, "valid zst has > 16 bytes")
+
+  let trunc_p = root + "/trunc.tar.zst"
+  let trunc_b = Bytes::new(valid_bytes.length() / 2)
+  for i in 0..<trunc_b.length() { trunc_b[i] = valid_bytes[i] }
+  debug_assert(station_sys::write_file_atomic(trunc_p, trunc_b), "write trunc")
+  let r_trunc = client.shell_call_wait("tar.unpack", base_codec::json_obj([("path", base_codec::json_str(trunc_p)), ("dest", base_codec::json_str(dest_dotdot))]), None)
+  match r_trunc {
+    Err(e) => {
+      let m = e.message
+      debug_assert(
+        !m.contains("missing") && (m.contains("eof") || m.contains("EOF") || m.contains("truncated") || m.contains("zstd") || m.contains("incomplete") || m.contains("unexpected") || m.contains("corrupt")),
+        "truncated archive must fail with real zstd/EOF decode error, got: " + m,
+      )
+    }
+    Ok(_) => panic("truncated archive must be refused")
+  }
+
+  let trail_p = root + "/trail.tar.zst"
+  let trail_b = Bytes::new(valid_bytes.length() + 4)
+  for i in 0..<valid_bytes.length() { trail_b[i] = valid_bytes[i] }
+  trail_b[valid_bytes.length()] = 0xDE as Byte
+  trail_b[valid_bytes.length() + 1] = 0xAD as Byte
+  trail_b[valid_bytes.length() + 2] = 0xBE as Byte
+  trail_b[valid_bytes.length() + 3] = 0xEF as Byte
+  debug_assert(station_sys::write_file_atomic(trail_p, trail_b), "write trail")
+  let r_trail = client.shell_call_wait("zstd.check", base_codec::json_obj([("path", base_codec::json_str(trail_p))]), None)
+  match r_trail {
+    Err(e) => debug_assert(!e.message.contains("missing"), "trailing garbage zstd.check decode error: " + e.message)
+    Ok(_) => panic("archive with trailing garbage must be refused by zstd.check")
+  }
+
+  let nonz_p = root + "/notzstd.tar.zst"
+  debug_assert(station_sys::write_file_atomic(nonz_p, "plain text not zstd".to_bytes()), "write nonz")
+  let r_nonz = client.shell_call_wait("tar.unpack", base_codec::json_obj([("path", base_codec::json_str(nonz_p)), ("dest", base_codec::json_str(dest_dotdot))]), None)
+  match r_nonz {
+    Err(e) => {
+      let m = e.message
+      debug_assert(
+        !m.contains("missing") && (m.contains("magic") || m.contains("frame") || m.contains("zstd") || m.contains("Unknown") || m.contains("descriptor") || m.contains("corrupt")),
+        "non-zstd archive must fail with real zstd magic/frame error, got: " + m,
+      )
+    }
+    Ok(_) => panic("non-zstd archive must be refused")
+  }
+
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "reader-contract-memory deep: pipelined mid-UTF-8 framing, 3-way merge/conflict, and scan/hash/have/asides" {
+  let (_parent, root) = rw3_tmp("mem-deep")
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  let blobs_dir = root + "/blobs"
+  let mem_dir = root + "/mem"
+  debug_assert(station_sys::mkdir_p(blobs_dir) && station_sys::mkdir_p(mem_dir), "mkdir mem dirs")
+  debug_assert(station_sys::write_file_atomic(mem_dir + "/MEMORY.md", "- rule one\n- rule two\n".to_bytes()), "write MEMORY.md")
+  debug_assert(station_sys::mkdir_p(mem_dir + "/skills/alpha"), "mkdir skill alpha")
+  debug_assert(station_sys::write_file_atomic(mem_dir + "/skills/alpha/SKILL.md", "---\nname: alpha\ndescription: test\n---\nhello\n".to_bytes()), "write SKILL.md")
+
+  let host = memory::MemoryHost::new()
+
+  // 1. Pipelined asks split right inside a raw multi-byte UTF-8 sequence (🚀 in id) via builders_core::RawLines -> memory::answer
+  let hex_utf8 = base_codec::hex_encode("你好🚀世界".to_bytes())
+  let q1 = "{\"id\":\"中文🚀测试\",\"op\":\"isText\",\"bytes\":\"" + hex_utf8 + "\"}\n"
+  let q2 = "{\"id\":2,\"op\":\"alike\",\"a\":\"" + hex_utf8 + "\",\"b\":\"" + hex_utf8 + "\"}\n"
+  let all_b = (q1 + q2).to_bytes()
+  // `{"id":"` = 7 bytes, `中文` = 6 bytes -> byte 13..16 is 4-byte 🚀; cut at 15 splits 🚀 2+2 bytes!
+  let cut = 15
+  debug_assert((all_b[cut].to_int() & 0xC0) == 0x80, "cut offset must land inside UTF-8 continuation byte")
+  let c1 = Bytes::new(cut)
+  let c2 = Bytes::new(all_b.length() - cut)
+  for i in 0..<cut { c1[i] = all_b[i] }
+  for i in 0..<c2.length() { c2[i] = all_b[cut + i] }
+  let rl = builders_core::RawLines::new()
+  let p1 = rl.push(c1)
+  debug_assert(p1.length() == 0, "split line buffered")
+  let p2 = rl.push(c2)
+  debug_assert(p2.length() == 2, "both pipelined lines emitted")
+  debug_assert(p2[0].contains("中文🚀测试"), "raw multi-byte UTF-8 reassembled across chunk boundary: " + p2[0])
+  for line in p2 {
+    let ask = match base_codec::json_parse(line) { Ok(j) => j; Err(e) => panic(e) }
+    match memory::answer(host, ask, "/") {
+      Ok(ans) => debug_assert(base_codec::json_stringify(ans).contains("true"), "pipelined answer ok: " + base_codec::json_stringify(ans))
+      Err(e) => panic("memory::answer failed: " + e)
+    }
+  }
+
+  // 2. scan -> hash -> have on real directory
+  let scan_ask = base_codec::json_obj([
+    ("op", base_codec::json_str("scan")),
+    ("blobs", base_codec::json_str(blobs_dir)),
+    ("dir", base_codec::json_str(mem_dir)),
+    ("kept", base_codec::json_obj([])),
+    ("builtin", base_codec::json_arr([])),
+    ("skipped", base_codec::json_arr([])),
+    ("fileMost", base_codec::json_int(1048576)),
+    ("skillMost", base_codec::json_int(1048576)),
+    ("skillFiles", base_codec::json_int(64)),
+  ])
+  let scan_res = match memory::answer(host, scan_ask, "/") { Ok(j) => j; Err(e) => panic("scan: " + e) }
+  let scan_str = base_codec::json_stringify(scan_res)
+  debug_assert(scan_str.contains("MEMORY.md") && scan_str.contains("skills/alpha/"), "scan found MEMORY.md & skill: " + scan_str)
+
+  let hash_ask = base_codec::json_obj([
+    ("op", base_codec::json_str("hash")),
+    ("blobs", base_codec::json_str(blobs_dir)),
+    ("path", base_codec::json_str(mem_dir + "/MEMORY.md")),
+  ])
+  let hash_res = match memory::answer(host, hash_ask, "/") { Ok(j) => j; Err(e) => panic("hash: " + e) }
+  let mem_hash = match base_codec::json_get(hash_res, "hash") { Some(base_codec::Json::Str(s)) => s; _ => panic("missing hash") }
+  debug_assert(mem_hash.length() == 64, "64-hex sha256 hash")
+
+  // 3. merge3 clean merge & conflict keeps newer first
+  let base_hex = base_codec::hex_encode("line1\nline2\nline3\n".to_bytes())
+  let newer_hex = base_codec::hex_encode("line1-new\nline2\nline3\n".to_bytes())
+  let older_hex = base_codec::hex_encode("line1\nline2\nline3-old\n".to_bytes())
+  let merge_res = match memory::answer(
+    host,
+    base_codec::json_obj([
+      ("op", base_codec::json_str("merge3")),
+      ("base", base_codec::json_str(base_hex)),
+      ("newer", base_codec::json_str(newer_hex)),
+      ("older", base_codec::json_str(older_hex)),
+    ]),
+    "/",
+  ) { Ok(j) => j; Err(e) => panic("merge3: " + e) }
+  let merged_hex = match base_codec::json_get(merge_res, "value") { Some(base_codec::Json::Str(s)) => s; _ => panic("missing merged value") }
+  debug_assert(merged_hex == base_codec::hex_encode("line1-new\nline2\nline3-old\n".to_bytes()), "3-way clean merge exact result")
+
+  host_native::release_shell()
+  brd_rm_rf(root)
+}

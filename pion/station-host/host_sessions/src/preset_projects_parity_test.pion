@@ -1,0 +1,101 @@
+// Parity tests for `station/test/preset-projects.test.ts`:
+// 1) resolve_initial_project applies carried preset_projects (named, cross-project "", null auto, explicit override,
+//    invalid project rejection before session creation, and rename migration).
+// 2) register_initial_project persists new projects to PROJECTS.jsonl and notifies workspace listeners, while
+//    client_key_retry_register_project never mutates an already-created thread's classification (even if NULL).
+// 3) R9/R10/R11/R16/R17/R18 causal watermark / rename migration invariants.
+
+test "parity(preset-projects): resolve_initial_project applies carried preset_projects, validates before create, and follows renames" {
+  let db = si_open_store()
+  debug_assert(
+    db.exec(
+      "INSERT INTO preset_projects(workspace, sub, json, meta) VALUES('ws-1', 'u-alice', " +
+      "'{\"p-monoid\":{\"project\":\"monoid\",\"rev\":1,\"at\":100},\"p-cross\":{\"project\":\"\",\"rev\":1,\"at\":100},\"p-auto\":{\"project\":null,\"rev\":1,\"at\":100},\"p-old\":{\"project\":\"alpha\",\"rev\":1,\"at\":100}}', '{}');",
+    ).is_ok(),
+    "seed preset_projects",
+  )
+
+  // 1) Named project preference -> Some("monoid")
+  debug_assert(resolve_initial_project(db, Some("ws-1"), Some("ws-1"), base_codec::json_obj([]), "p-monoid", "u-alice") == Ok(Some("monoid")), "named preset pref applied")
+  // 2) Cross-project ("") preference -> Some("")
+  debug_assert(resolve_initial_project(db, Some("ws-1"), Some("ws-1"), base_codec::json_obj([]), "p-cross", "u-alice") == Ok(Some("")), "cross-project preset pref applied")
+  // 3) null (auto) preference -> None
+  debug_assert(resolve_initial_project(db, Some("ws-1"), Some("ws-1"), base_codec::json_obj([]), "p-auto", "u-alice") == Ok(None), "null auto pref leaves unclassified")
+  // 4) Explicit caller override wins over preset preference
+  debug_assert(resolve_initial_project(db, Some("ws-1"), Some("ws-1"), base_codec::json_obj([("project", base_codec::json_str("invar"))]), "p-monoid", "u-alice") == Ok(Some("invar")), "explicit override wins")
+  // 5) Invalid project ("bad,comma") rejected before creating session or polluting clientKey
+  debug_assert(resolve_initial_project(db, Some("ws-1"), Some("ws-1"), base_codec::json_obj([("project", base_codec::json_str("bad,comma"))]), "p-monoid", "u-alice").is_err(), "invalid project rejected")
+  // 6) Rename alpha -> gamma migrates p-old preference on newSession automatically
+  debug_assert(
+    db.exec("INSERT INTO project_rename_events(seq, workspace, from_name, to_name, action, renamed_at, wall_at, op_id, pending_peers, pending_info) VALUES(1, 'ws-1', 'alpha', 'gamma', 'rename', 200, 200, 'op-1', '[]', 0)").is_ok(),
+    "seed rename event alpha->gamma",
+  )
+  debug_assert(resolve_initial_project(db, Some("ws-1"), Some("ws-1"), base_codec::json_obj([]), "p-old", "u-alice") == Ok(Some("gamma")), "rename migrated preset pref alpha->gamma")
+
+  db.close()
+}
+
+test "parity(preset-projects): register_initial_project writes PROJECTS.jsonl, clientKey retry never mutates thread, and R9-R18 watermark invariants" {
+  let dir = scratch("pp-reg-r18")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home), "mkdir home")
+  let db = si_open_store()
+  let ev = MemberEvents::{ data: dir, db: db, log: host_http::EventLog::new("run-1"), clients: Map::new(), local_clients: Map::new(), next_local: 1L, last_overview: None, overview_seq: 0L, live_now: Map::new(), handed: Map::new(), listened: 0L, local_listened: false, next_ping: 0L, samples: EventSamples::new(), told_overviews: Map::new(), status_sink: None, status_procs: None, last_rows_made_with: None, shared: SharedEventsState::new() }
+
+  // 1) register_initial_project persists new project to PROJECTS.jsonl
+  register_initial_project(db, Some(ev), home, "ws-1", Some("fresh-proj"), 500L)
+  let get_res = match projects_route(db, ev, home, "ws-1", "GET", "/projects/info", "", 510L) { Some(r) => r; None => panic("GET /projects/info") }
+  let gj = match base_codec::json_parse(get_res.body) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(prop(prop(gj, "projects"), "fresh-proj") is Obj(_), "new session initial project registered in PROJECTS.jsonl")
+
+  // 2) clientKey retry on already-created NULL thread NEVER mutates thread.project; on classified thread only registers PROJECTS.jsonl
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,project,project_locked,created_at) VALUES" +
+      " (10,'chat','CHAT','10.1','s-null',NULL,0,100)," +
+      " (11,'chat','CHAT','11.1','s-cls','retry-proj',0,100);",
+    ).is_ok(),
+    "seed retry threads",
+  )
+  client_key_retry_register_project(db, Some(ev), home, "ws-1", 10L, 520L)
+  let t10_proj = match db.first("SELECT project FROM threads WHERE id=10", []) { Ok(Some(r)) => sql_db::row_val(r, "project"); _ => base_codec::json_str("err") }
+  debug_assert(t10_proj is Null, "clientKey retry never mutates NULL thread classification")
+  client_key_retry_register_project(db, Some(ev), home, "ws-1", 11L, 530L)
+  let get_res2 = match projects_route(db, ev, home, "ws-1", "GET", "/projects/info", "", 540L) { Some(r) => r; None => panic("GET /projects/info 2") }
+  let gj2 = match base_codec::json_parse(get_res2.body) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(prop(prop(gj2, "projects"), "retry-proj") is Obj(_), "clientKey retry ensures PROJECTS.jsonl registration for existing project")
+
+  // 3) R9: B->C then A->B watermark stays B and auto-migration never bumps rev
+  let map1 = [("p1", PProject::{ project: Some("A"), rev: 1L, at: 100L, ren: None })]
+  let evs1 = [
+    PRename::{ seq: 1.0, from: "B", to: "C", renamed_at: 200.0, wall_at: 200.0, origin_seq: 1.0 },
+    PRename::{ seq: 2.0, from: "A", to: "B", renamed_at: 300.0, wall_at: 300.0, origin_seq: 2.0 },
+  ]
+  let (m1, _, ch1) = migrate_preset_projects(map1, evs1, None, fn(_ : String) -> Bool { false })
+  debug_assert(ch1 && m1[0].1.project == Some("B") && m1[0].1.rev == 1L && m1[0].1.at == 100L, "R9: B->C then A->B ends on B without bumping rev")
+
+  // 4) R10/R11: same-ms chain A->B->C->D converges to D
+  let map2 = [("p1", PProject::{ project: Some("A"), rev: 1L, at: 50L, ren: None })]
+  let evs2 = [
+    PRename::{ seq: 1.0, from: "A", to: "B", renamed_at: 100.0, wall_at: 100.0, origin_seq: 1.0 },
+    PRename::{ seq: 2.0, from: "B", to: "C", renamed_at: 101.0, wall_at: 100.0, origin_seq: 2.0 },
+    PRename::{ seq: 3.0, from: "C", to: "D", renamed_at: 102.0, wall_at: 100.0, origin_seq: 3.0 },
+  ]
+  let (m2, _, ch2) = migrate_preset_projects(map2, evs2, None, fn(_ : String) -> Bool { false })
+  debug_assert(ch2 && m2[0].1.project == Some("D") && m2[0].1.rev == 1L, "R10/R11: same-ms A->B->C->D converges to D")
+
+  // 5) R16: explicit user choice at T+1 (wallAt=T, renamedAt=T+2) is NOT overridden by older rename
+  let map3 = [("p1", PProject::{ project: Some("A"), rev: 2L, at: 101L, ren: None })]
+  let evs3 = [PRename::{ seq: 1.0, from: "A", to: "B", renamed_at: 102.0, wall_at: 100.0, origin_seq: 1.0 }]
+  let (m3, _, _) = migrate_preset_projects(map3, evs3, None, fn(n : String) -> Bool { n == "A" })
+  debug_assert(m3[0].1.project == Some("A") && m3[0].1.rev == 2L && m3[0].1.ren == Some(102L), "R16: explicit choice at T+1 survives rename with wallAt=T, renamedAt=T+2")
+
+  // 6) R17/R18: carried snapshot {Zulu, rev:1, at:T, ren:T+1} migrates to Beta (ren:T+2) even after Zulu is rebuilt
+  let map4 = [("p1", PProject::{ project: Some("Zulu"), rev: 1L, at: 100L, ren: Some(101L) })]
+  let evs4 = [PRename::{ seq: 1.0, from: "Zulu", to: "Beta", renamed_at: 102.0, wall_at: 100.0, origin_seq: 1.0 }]
+  let (m4, _, ch4) = migrate_preset_projects(map4, evs4, None, fn(n : String) -> Bool { n == "Zulu" })
+  debug_assert(ch4 && m4[0].1.project == Some("Beta") && m4[0].1.ren == Some(102L), "R18: carried snapshot with ren=T+1 migrates to Beta (ren=T+2) even when Zulu rebuilt")
+
+  db.close()
+  jno_rm_dir(dir)
+}

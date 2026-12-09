@@ -1,0 +1,311 @@
+// What a host checks before performing one effect a plugin asked for (beyond the network checks
+// of net_policy, which run when the request is made and again on every redirect).
+//
+// Connect identities: an external user is always `plugin:<plugin id>:<external uid>`, a namespace
+// no member, station or other plugin can occupy, so a plugin can never post as a member. The uid
+// is restricted to `[A-Za-z0-9._@+-]{1,128}` so it cannot smuggle a `:` or a second identity.
+// Threads likewise: an external channel is `plugin:<plugin id>:thread:<channel>`, so a plugin can
+// never post into a workspace chat by naming its address.
+
+pub let MAX_KV_KEY : Int = 256
+pub let MAX_TIMER_MS : Int64 = 86400000L
+pub let MAX_SIGNAL_TTL_MS : Int64 = 604800000L
+pub let MAX_HTTP_BODY : Int = 1048576
+pub let MAX_WS_PAYLOAD : Int = 262144
+pub let MAX_MESSAGE_TEXT : Int = 65536
+pub let MAX_SIGNAL_TARGET : Int = 256
+pub let MAX_SIGNAL_VALUE : Int = 1024
+
+/// Address prefixes of the host's own conversations, which no external channel may resemble.
+pub let RESERVED_THREAD_PREFIXES : Array[String] = [
+  "CHAT/", "EMBER/", "SLACK/", "FEISHU/", "GROUP/", "WEIXIN/", "COMMA/", "PLUGIN:", "MEMBER:", "STATION:",
+]
+
+pub fn is_valid_external_uid(uid : String) -> Bool {
+  if uid.length() == 0 || uid.length() > 128 {
+    return false
+  }
+  for i in 0..<uid.length() {
+    let c = uid.code_unit_at(i) & 0xFF
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 64 ||
+    c == 43 ||
+    c == 45
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+/// The identity a connect message from external user `uid` is posted as.
+pub fn connect_author(plugin_id : String, uid : String) -> Result[String, PolicyError] {
+  if !is_valid_external_uid(uid) {
+    return Err(policy_err("identity", "external uid must match [A-Za-z0-9._@+-]{1,128}"))
+  }
+  Ok("plugin:" + plugin_id + ":" + uid)
+}
+
+/// The thread an external channel's messages go to: `plugin:<plugin id>:thread:<channel>`. The
+/// channel is `[A-Za-z0-9._:/-]{1,128}` and never looks like one of the host's own addresses.
+pub fn connect_thread(plugin_id : String, channel : String) -> Result[String, PolicyError] {
+  if channel.length() == 0 || channel.length() > 128 {
+    return Err(policy_err("thread", "external channel must be 1..128 bytes"))
+  }
+  for i in 0..<channel.length() {
+    let c = channel.code_unit_at(i) & 0xFF
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 58 ||
+    c == 47 ||
+    c == 45
+    if !ok {
+      return Err(policy_err("thread", "external channel must match [A-Za-z0-9._:/-]{1,128}"))
+    }
+  }
+  let up = ascii_upper(channel)
+  for p in RESERVED_THREAD_PREFIXES {
+    if up.starts_with(p) {
+      return Err(policy_err("thread", "external channel may not look like a host address (`" + p + "`)"))
+    }
+  }
+  Ok("plugin:" + plugin_id + ":thread:" + channel)
+}
+
+fn ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i) & 0xFF
+    if c >= 97 && c <= 122 {
+      sb.write_byte((c - 32) as Byte)
+    } else {
+      sb.write_byte(c as Byte)
+    }
+  }
+  sb.to_string()
+}
+
+/// The one KV rule, for KV effects and the synchronous KV imports alike: granted, the key 1..256
+/// bytes of UTF-8, and the store (`current_total_bytes` held under other keys, plus this entry)
+/// within `capabilities.kv.maxBytes`.
+pub fn check_kv_op(m : Manifest, current_total_bytes : Int64, key : String, value_len : Int) -> Result[Unit, PolicyError] {
+  match m.capabilities.kv {
+    None => Err(policy_err("capability_missing", "KV needs `capabilities.kv`"))
+    Some(kv) =>
+    if key.length() == 0 || key.length() > MAX_KV_KEY || !is_valid_utf8(key) {
+      Err(policy_err("kv_key", "KV keys are 1..256 bytes of UTF-8"))
+    } else if value_len < 0 || current_total_bytes + (value_len + key.length()).to_int64() > kv.max_bytes {
+      Err(policy_err("kv_quota", "the store would exceed `capabilities.kv.maxBytes`"))
+    } else {
+      Ok(())
+    }
+  }
+}
+
+fn bounded_utf8(s : String, max : Int, empty_ok : Bool) -> Bool {
+  (empty_ok || s.length() > 0) && s.length() <= max && is_valid_utf8(s)
+}
+
+/// Checks a request's secret: declared, injected (never raw) and bound to the URL's exact host.
+fn secret_plan(m : Manifest, secret_ref : String, u : ParsedUrl) -> Result[Option[InjectPlan], PolicyError] {
+  if secret_ref.length() == 0 {
+    return Ok(None)
+  }
+  Ok(Some(plan_secret(m, secret_ref, u)?))
+}
+
+/// Checks effect `e`, asked for while serving an operation of class `c`, against manifest `m`.
+/// KV quotas are checked here per entry; a host holding the store checks the total with
+/// `check_kv_op` as it applies a put.
+pub fn check_effect(m : Manifest, c : OpClass, e : Effect) -> Result[Unit, PolicyError] {
+  if !effect_allowed_in(c, e) {
+    return Err(policy_err("effect_forbidden", "a " + op_class_name(c) + " operation may not ask for `" + effect_kind(e) + "`"))
+  }
+  match e {
+    Effect::HttpRequest(_, method, url, headers, body, secret_ref) => {
+      let mok = method == "GET" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE" ||
+      method == "HEAD"
+      if !mok {
+        return Err(policy_err("http_method", "method `" + method + "` is not allowed"))
+      }
+      if body.length() > MAX_HTTP_BODY {
+        return Err(policy_err("http_body", "request bodies are at most " + MAX_HTTP_BODY.to_string() + " bytes"))
+      }
+      for h in headers {
+        if !is_header_token(h.name) || is_forbidden_inject_header(h.name) {
+          return Err(policy_err("http_header", "header `" + h.name + "` may not be set by a plugin"))
+        }
+        for i in 0..<h.value.length() {
+          let b = h.value.code_unit_at(i) & 0xFF
+          if b == 10 || b == 13 || b == 0 {
+            return Err(policy_err("http_header", "header values may not hold CR, LF or NUL"))
+          }
+        }
+      }
+      let u = check_outbound(m, NetKind::Http, url)?
+      match secret_plan(m, secret_ref, u)? {
+        Some(plan) => {
+          for h in headers {
+            if ascii_lower(h.name) == ascii_lower(plan.header) {
+              return Err(policy_err("secret_header_collision", "the plugin may not set `" + plan.header + "`, which carries its secret"))
+            }
+          }
+        }
+        None => ()
+      }
+      Ok(())
+    }
+    Effect::WsConnect(_, url, secret_ref) => {
+      if m.contributes.connect.is_none() {
+        return Err(policy_err("effect_forbidden", "only connect plugins open WebSockets"))
+      }
+      let u = check_outbound(m, NetKind::Ws, url)?
+      let _ = secret_plan(m, secret_ref, u)?
+      Ok(())
+    }
+    Effect::WsSend(_, _, payload) =>
+    if payload.length() > MAX_WS_PAYLOAD {
+      Err(policy_err("ws_payload", "WebSocket messages are at most " + MAX_WS_PAYLOAD.to_string() + " bytes"))
+    } else {
+      Ok(())
+    }
+    Effect::KvGet(_, k) => check_kv_op(m, 0L, k, 0)
+    Effect::KvPut(_, k, v) => check_kv_op(m, 0L, k, v.length())
+    Effect::KvDel(_, k) => check_kv_op(m, 0L, k, 0)
+    Effect::SetTimer(_, ms) =>
+    if ms < 0L || ms > MAX_TIMER_MS {
+      Err(policy_err("timer", "timers are 0.." + MAX_TIMER_MS.to_string() + " ms"))
+    } else {
+      Ok(())
+    }
+    Effect::EmitConnectMessage(_, uid, thread, text) => {
+      if m.contributes.connect.is_none() {
+        return Err(policy_err("effect_forbidden", "only connect plugins post messages"))
+      }
+      let _ = connect_author(m.id, uid)?
+      let _ = connect_thread(m.id, thread)?
+      if !bounded_utf8(text, MAX_MESSAGE_TEXT, true) {
+        return Err(policy_err("message", "message text must be UTF-8 of at most 64 KiB"))
+      }
+      Ok(())
+    }
+    Effect::EmitSchedSignal(_, target, key, value, ttl) =>
+    match m.capabilities.sched_signal_prefix {
+      None => Err(policy_err("capability_missing", "schedule signals need `capabilities.schedSignal`"))
+      Some(p) =>
+      if !key.starts_with(p) || key.length() > 256 || !is_valid_utf8(key) {
+        Err(policy_err("signal_namespace", "signal keys start with `" + p + "`"))
+      } else if !bounded_utf8(target, MAX_SIGNAL_TARGET, false) {
+        Err(policy_err("signal_target", "signal targets are 1..256 bytes of UTF-8"))
+      } else if !bounded_utf8(value, MAX_SIGNAL_VALUE, true) {
+        Err(policy_err("signal_value", "signal values are at most 1024 bytes of UTF-8"))
+      } else if ttl <= 0L || ttl > MAX_SIGNAL_TTL_MS {
+        Err(policy_err("signal_ttl", "signals live 1.." + MAX_SIGNAL_TTL_MS.to_string() + " ms"))
+      } else {
+        Ok(())
+      }
+    }
+    _ => Ok(())
+  }
+}
+
+// ---- secrets never cross into the plugin ----
+
+/// Shortest secret a host stores or injects: a shorter one could not be told apart from
+/// ordinary text when a host checks what it hands the plugin.
+pub let MIN_SECRET_BYTES : Int = 4
+
+/// Checks a secret value before a host keeps or injects it.
+pub fn check_secret_value(v : String) -> Result[Unit, PolicyError] {
+  if v.length() < MIN_SECRET_BYTES {
+    return Err(policy_err("secret_too_short", "secrets are at least " + MIN_SECRET_BYTES.to_string() + " bytes"))
+  }
+  for i in 0..<v.length() {
+    let b = v.code_unit_at(i) & 0xFF
+    if b == 10 || b == 13 || b == 0 {
+      return Err(policy_err("secret_invalid", "secrets may not hold CR, LF or NUL"))
+    }
+  }
+  Ok(())
+}
+
+/// Whether `s` holds the plaintext of any of `secrets` (every non-empty one is checked).
+pub fn echoes_secret(secrets : Array[String], s : String) -> Bool {
+  for v in secrets {
+    if v.length() > 0 && s.contains(v) {
+      return true
+    }
+  }
+  false
+}
+
+/// Whether any string or object key inside `j` holds a secret, read unescaped (a secret holding
+/// `"` or `\\` is escaped in JSON text, so a scan of the text alone would miss it).
+pub fn json_echoes_secret(secrets : Array[String], j : Json) -> Bool {
+  match j {
+    Json::Str(s) => echoes_secret(secrets, s)
+    Json::Num(t) => echoes_secret(secrets, t)
+    Json::Arr(xs) => {
+      for x in xs {
+        if json_echoes_secret(secrets, x) {
+          return true
+        }
+      }
+      false
+    }
+    Json::Obj(fs) => {
+      for f in fs {
+        if echoes_secret(secrets, f.0) || json_echoes_secret(secrets, f.1) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+/// `s` with every secret's plaintext replaced, for diagnostics a host keeps.
+pub fn redact_secrets(secrets : Array[String], s : String) -> String {
+  let mut out = s
+  for v in secrets {
+    if v.length() > 0 {
+      out = out.replace(v, "<secret>")
+    }
+  }
+  out
+}
+
+/// Whether any text of result `r` (status line, headers, body, payload, error) holds a secret.
+pub fn result_echoes_secret(secrets : Array[String], r : AsyncResult) -> Bool {
+  match r {
+    AsyncResult::HttpResponse(_, _, hs, body) => {
+      if echoes_secret(secrets, body) {
+        return true
+      }
+      for h in hs {
+        if echoes_secret(secrets, h.name) || echoes_secret(secrets, h.value) {
+          return true
+        }
+      }
+      false
+    }
+    AsyncResult::KvValue(_, v) => echoes_secret(secrets, v.unwrap_or(""))
+    AsyncResult::RpcReply(_, p) => json_echoes_secret(secrets, p)
+    AsyncResult::Failed(_, code, msg) => echoes_secret(secrets, code) || echoes_secret(secrets, msg)
+    _ => false
+  }
+}
+
+/// The results a host may hand the plugin: any that would carry a secret is replaced by a
+/// `secret_echo_blocked` failure. Also answers how many were withheld.
+pub fn withhold_secret_echoes(secrets : Array[String], results : Array[AsyncResult]) -> (Array[AsyncResult], Int) {
+  let out : Array[AsyncResult] = []
+  let mut n = 0
+  for r in results {
+    if result_echoes_secret(secrets, r) {
+      n = n + 1
+      out.push(AsyncResult::Failed(async_result_id(r), "secret_echo_blocked", "the result carried a secret and was withheld"))
+    } else {
+      out.push(r)
+    }
+  }
+  (out, n)
+}

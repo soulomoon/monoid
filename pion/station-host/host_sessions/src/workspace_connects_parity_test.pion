@@ -1,0 +1,255 @@
+// Parity tests for `station/test/workspace-connects.test.ts` routed connects matrix:
+// - existing-route resolution, gone-station cleanup/reopen, offline notice dedupe (`away_told_*`)
+// - `PeerStopped` single retry during peer handover without posting `stationAway`
+// - multi-station allowlist & `autoStation` load ranking (turns, CPU-full deprioritization, memory, inflight, RR, mode=tasks exclusion)
+// - hard allowlist fallback invariant (`decide_fresh_fallback`), workspace-prefixed station normalization
+// - post-write vs pre-write error pinning (`may_have_taken_connect_error`) & per-thread serialization gate.
+
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "station_common"
+
+fn wc_desc(turns : Int, cpu_share : Double, avail_mem : Int64, total_mem : Int64, accept_auto : Bool, mode : String = "") -> base_codec::Json {
+  let load_fs : Array[(String, base_codec::Json)] = [
+    ("running", base_codec::json_obj([("turns", base_codec::json_int(turns))])),
+    ("memory", base_codec::json_obj([("totalBytes", base_codec::json_int64(total_mem)), ("availableBytes", base_codec::json_int64(avail_mem))])),
+    ("cpuBusy", base_codec::json_obj([("share", base_codec::json_num(cpu_share))])),
+  ]
+  let fs : Array[(String, base_codec::Json)] = [
+    ("acceptAutoChats", base_codec::json_bool(accept_auto)),
+    ("load", base_codec::json_obj(load_fs)),
+  ]
+  if mode != "" { fs.push(("mode", base_codec::json_str(mode))) }
+  base_codec::json_obj(fs)
+}
+
+test "workspace-connects parity: existing-route gone/reopen, away-notice dedupe, and PeerStopped single retry" {
+  // 1) decide_existing_route_action: KeepLocal, Forward, GoneDrop (unmentioned), GoneReopen (mentioned).
+  let ws_st = ["st-a", "st-b"]
+  debug_assert(decide_existing_route_action("", "st-a", ws_st, true, false) is ExistingRouteAction::KeepLocal, "empty -> local")
+  debug_assert(decide_existing_route_action("st-a", "st-a", ws_st, true, false) is ExistingRouteAction::KeepLocal, "self -> local")
+  debug_assert(match decide_existing_route_action("st-b", "st-a", ws_st, true, false) { ExistingRouteAction::Forward(d) => d == "st-b"; _ => false }, "in-ws -> forward")
+  debug_assert(decide_existing_route_action("st-gone", "st-a", ws_st, true, false) is ExistingRouteAction::GoneDrop, "removed station unmentioned -> GoneDrop")
+  debug_assert(decide_existing_route_action("st-gone", "st-a", ws_st, true, true) is ExistingRouteAction::GoneReopen, "removed station mentioned -> GoneReopen")
+
+  // 2) away_told dedupe: posted once, silent on unmentioned follow-up, posted again on mention, reset on recovery, isolated by ws.
+  let k1 = away_key_of("ws1", "c1", "C1", "1.0")
+  let k2 = away_key_of("ws2", "c1", "C1", "1.0")
+  away_told_clear(k1)
+  away_told_clear(k2)
+  debug_assert(away_told_should_post(k1, false), "first offline unmentioned posts once")
+  debug_assert(!away_told_should_post(k1, false), "second offline unmentioned stays silent")
+  debug_assert(away_told_should_post(k2, false), "other workspace key is independent")
+  debug_assert(away_told_should_post(k1, true), "mention re-posts offline notice")
+  away_told_clear(k1)
+  debug_assert(away_told_should_post(k1, false), "after peer recovers, next offline posts anew")
+  away_told_clear(k1)
+  away_told_clear(k2)
+
+  // 3) PeerStopped single retry (`ask_connect_event_with_stopping_retry_with` on typed `PeerReply.stopping`):
+  // - Ordinary message retries once (count == 2) and succeeds;
+  // - `loginCode` / `slack-login-code` NEVER retries (count == 1);
+  // - Ordinary `stopping: false` PeerGone NEVER retries even if error wording mentions stopping.
+  let stop_tok = host_runtime::CancelToken::new()
+  let msg_req = base_codec::json_obj([("method", base_codec::json_str("connect.event")), ("event", base_codec::json_obj([("type", base_codec::json_str("message"))]))])
+  let mut msg_calls = 0
+  let msg_res = ask_connect_event_with_stopping_retry_with(stop_tok, msg_req, fn() -> host_mesh::PeerReply {
+    msg_calls += 1
+    if msg_calls == 1 {
+      host_mesh::PeerReply::{ token: 0L, result: Err("the other station is stopping: the request got no answer from it"), unreached: true, stopped: true, stopping: true, no_bytes: false }
+    } else {
+      host_mesh::PeerReply::{ token: 0L, result: Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("delivered", base_codec::json_bool(true))]), None)), unreached: false, stopped: false, stopping: false, no_bytes: false }
+    }
+  })
+  debug_assert(msg_calls == 2 && msg_res.result.is_ok(), "ordinary connect.event retries once on typed PeerReply.stopping (calls == 2)")
+
+  for lc_type in ["loginCode", "slack-login-code"] {
+    let lc_req = base_codec::json_obj([("method", base_codec::json_str("connect.event")), ("event", base_codec::json_obj([("type", base_codec::json_str(lc_type))]))])
+    let mut lc_calls = 0
+    let lc_res = ask_connect_event_with_stopping_retry_with(stop_tok, lc_req, fn() -> host_mesh::PeerReply {
+      lc_calls += 1
+      host_mesh::PeerReply::{ token: 0L, result: Err("the other station is stopping: the request got no answer from it"), unreached: true, stopped: true, stopping: true, no_bytes: false }
+    })
+    debug_assert(lc_calls == 1 && lc_res.result.is_err(), lc_type + " MUST NOT retry on PeerStopped (calls == 1)")
+  }
+  let mut non_stopping_calls = 0
+  let non_stopping_res = ask_connect_event_with_stopping_retry_with(stop_tok, msg_req, fn() -> host_mesh::PeerReply {
+    non_stopping_calls += 1
+    host_mesh::PeerReply::{ token: 0L, result: Err("the other station's connection was gone: the request got no answer from it"), unreached: true, stopped: true, stopping: false, no_bytes: false }
+  })
+  debug_assert(non_stopping_calls == 1 && non_stopping_res.result.is_err(), "ordinary PeerGone (stopping=false) MUST NOT retry")
+
+  // 4) P1-B typed `may_have_taken_peer_reply`: busy refusal fails over cleanly without pinning.
+  let busy_rep = host_mesh::PeerReply::{
+    token: 0L,
+    result: Err("the station is busy; try again shortly"),
+    unreached: false,
+    stopped: false,
+    stopping: false,
+    no_bytes: false,
+  }
+  debug_assert(!may_have_taken_peer_reply(busy_rep), "structured busy refusal (unreached=false) must NOT pin")
+  debug_assert(!may_have_taken_connect_error("the station is busy; try again shortly"), "busy refusal string helper also allows failover")
+  let pre_write_rep = host_mesh::PeerReply::{
+    token: 0L,
+    result: Err("the other station could not open stream before write"),
+    unreached: true,
+    stopped: false,
+    stopping: false,
+    no_bytes: false,
+  }
+  debug_assert(!may_have_taken_peer_reply(pre_write_rep), "pre-write failure (unreached=true, stopped=false) must fail over")
+  let post_write_rep = host_mesh::PeerReply::{
+    token: 0L,
+    result: Err("the other station's connection was gone: the request got no answer from it"),
+    unreached: true,
+    stopped: true,
+    stopping: false,
+    no_bytes: false,
+  }
+  debug_assert(may_have_taken_peer_reply(post_write_rep), "post-write drop (unreached=true, stopped=true) must pin")
+  let amb_relay_rep = host_mesh::PeerReply::{
+    token: 0L,
+    result: Err("peer request timed out; execution may have happened"),
+    unreached: false,
+    stopped: false,
+    stopping: false,
+    no_bytes: false,
+  }
+  debug_assert(may_have_taken_peer_reply(amb_relay_rep), "relayed ambiguous timeout must pin")
+  // Simulate 2-station failover: st-busy returns structured busy -> not pinned -> routes cleanly to st-ok.
+  let mut routed_to = ""
+  for cand in ["st-busy", "st-ok"] {
+    let rep = if cand == "st-busy" {
+      busy_rep
+    } else {
+      host_mesh::PeerReply::{ token: 0L, result: Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("delivered", base_codec::json_bool(true))]), None)), unreached: false, stopped: false, stopping: false, no_bytes: false }
+    }
+    match rep.result {
+      Ok(_) => { routed_to = cand; break }
+      Err(_) => if may_have_taken_peer_reply(rep) { routed_to = "pinned:" + cand; break }
+    }
+  }
+  debug_assert(routed_to == "st-ok", "connect.event must fail over past busy station to st-ok, got: " + routed_to)
+
+  // 5) R3 P1 + #11097 P2: post-write local stop/cancel (`unreached=true, stopped=true`) MUST fail closed
+  //    (pin without failover), whereas a remote peer's structured `"station stopping"` refusal (`unreached=false`)
+  //    is typed as Declined and fails over cleanly to another station.
+  let post_write_local_stop = host_mesh::PeerReply::{
+    token: 0L,
+    result: Err("station stopping"),
+    unreached: true,
+    stopped: true,
+    stopping: false,
+    no_bytes: false,
+  }
+  let remote_stopping_refusal = host_mesh::PeerReply::{
+    token: 0L,
+    result: Err("station stopping"),
+    unreached: false,
+    stopped: false,
+    stopping: false,
+    no_bytes: false,
+  }
+  let membership_changed = host_mesh::PeerReply::{
+    token: 0L,
+    result: Err("peer membership changed"),
+    unreached: false,
+    stopped: false,
+    stopping: false,
+    no_bytes: false,
+  }
+  debug_assert(may_have_taken_peer_reply(post_write_local_stop), "in-flight local cancel/stop must pin (mayHaveRun=true)")
+  debug_assert(!may_have_taken_peer_reply(remote_stopping_refusal), "remote peer structured station stopping refusal (unreached=false) must fail over cleanly")
+  debug_assert(may_have_taken_peer_reply(membership_changed), "post-write peer membership changed must fail closed and pin")
+  let mut stop_routed = ""
+  for cand in ["st-a", "st-b"] {
+    let rep = if cand == "st-a" {
+      post_write_local_stop
+    } else {
+      host_mesh::PeerReply::{ token: 0L, result: Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("delivered", base_codec::json_bool(true))]), None)), unreached: false, stopped: false, stopping: false, no_bytes: false }
+    }
+    match rep.result {
+      Ok(_) => { stop_routed = cand; break }
+      Err(_) => if may_have_taken_peer_reply(rep) { stop_routed = "pinned:" + cand; break }
+    }
+  }
+  debug_assert(stop_routed == "pinned:st-a", "in-flight stop/cancel must pin st-a and never fail over to st-b, got: " + stop_routed)
+}
+
+test "workspace-connects parity: multi-station allowlist & autoStation ranking, CPU-full deprioritization, inflight spread, and hard fallback" {
+  // 1) Parse candidates: exclude mode="tasks" always; exclude acceptAutoChats=false in autoMode; include in manual allowlist.
+  let desc_tasks = wc_desc(0, 0.1, 800L, 1000L, true, mode="tasks")
+  debug_assert(parse_station_load_candidate("st-rig", 0, desc_tasks, false).is_none(), "mode=tasks excluded in manual")
+  debug_assert(parse_station_load_candidate("st-rig", 0, desc_tasks, true).is_none(), "mode=tasks excluded in auto")
+
+  let desc_no_auto = wc_desc(0, 0.1, 800L, 1000L, false)
+  debug_assert(parse_station_load_candidate("st-noauto", 0, desc_no_auto, true).is_none(), "acceptAutoChats=false excluded in auto")
+  debug_assert(parse_station_load_candidate("st-noauto", 0, desc_no_auto, false).is_some(), "acceptAutoChats=false allowed in manual allowlist")
+
+  // 2) CPU-full station (fewer turns=0, cpuShare=0.95) is ranked AFTER quieter station (turns=3, cpuShare=0.2).
+  let c_full = match parse_station_load_candidate("st-full", 0, wc_desc(0, 0.95, 900L, 1000L, true), true) { Some(c) => c; None => panic("c_full") }
+  let c_quiet = match parse_station_load_candidate("st-quiet", 1, wc_desc(3, 0.2, 800L, 1000L, true), true) { Some(c) => c; None => panic("c_quiet") }
+  let ranked1 = rank_station_candidates([c_full, c_quiet], 2, 0)
+  debug_assert(ranked1[0].station == "st-quiet" && ranked1[1].station == "st-full", "quieter station beats CPU-full station")
+
+  // 3) When every station is CPU-full, least busy still takes it.
+  let c_full_busy = match parse_station_load_candidate("st-full-busy", 1, wc_desc(4, 0.95, 500L, 1000L, true), true) { Some(c) => c; None => panic("c_full_busy") }
+  let ranked_all_full = rank_station_candidates([c_full_busy, c_full], 2, 0)
+  debug_assert(ranked_all_full[0].station == "st-full", "least busy wins when all CPU-full")
+
+  // 4) Inflight spread + round-robin tie-break + memory ratio.
+  let ca_base = match parse_station_load_candidate("st-a", 0, wc_desc(0, 0.1, 800L, 1000L, true), false) { Some(c) => c; None => panic("ca") }
+  let ca = StationCandidate::{ ..ca_base, inflight: 1 }
+  let cb = match parse_station_load_candidate("st-b", 1, wc_desc(0, 0.1, 800L, 1000L, true), false) { Some(c) => c; None => panic("cb") }
+  let ranked_spread = rank_station_candidates([ca, cb], 2, 0)
+  debug_assert(ranked_spread[0].station == "st-b", "inflight=1 spreads next arrival to inflight=0 station")
+
+  // Equal weight -> RR cursor rotates tie-break.
+  let r_cur0 = rank_station_candidates([ca_base, cb], 2, 0)
+  let r_cur1 = rank_station_candidates([ca_base, cb], 2, 1)
+  debug_assert(r_cur0[0].station == "st-a" && r_cur1[0].station == "st-b", "RR cursor breaks equal-load ties")
+
+  // 5) Hard allowlist safety invariant (decide_fresh_fallback).
+  debug_assert(decide_fresh_fallback(true, ["st-a", "st-b"], "st-a") is FreshFallbackAction::RefusePostAway, "autoMode never falls back locally")
+  debug_assert(decide_fresh_fallback(false, ["st-b", "st-c"], "st-a") is FreshFallbackAction::RefusePostAway, "manual allowlist excluding here refuses local fallback")
+  debug_assert(decide_fresh_fallback(false, ["st-a", "st-b"], "st-a") is FreshFallbackAction::FallbackLocal, "manual allowlist including here allows local fallback")
+
+  // 6) Workspace-prefixed station address normalization via production config parser.
+  let sid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let sid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let cfg_s = "{\"connects\":[{\"id\":\"c-norm\",\"kind\":\"slack\",\"enabled\":true,\"workspace\":\"ws1\",\"stations\":[\"ws1/" + sid_a + "\",\"" + sid_b + "\",\"ws1/" + sid_a + "\"],\"slack\":{\"appToken\":\"xapp-1\",\"botToken\":\"xoxb-1\"}}]}"
+  let cfg_j = match base_codec::json_parse(cfg_s) { Ok(j) => j; Err(e) => panic(e) }
+  let parsed = host_connects::connects_of_config(cfg_j)
+  debug_assert(parsed.length() == 1, "parsed 1 connect")
+  let allow = connect_allowlist_of(parsed[0])
+  debug_assert(allow.length() == 2 && allow[0] == sid_a && allow[1] == sid_b, "workspace-prefixed station ids normalized & deduped")
+}
+
+test "workspace-connects parity: ambiguous post-write error pinning vs pre-write failover and per-thread route gate" {
+  // Post-write ambiguous failures -> MUST pin (true) to avoid duplicate sessions.
+  debug_assert(may_have_taken_connect_error("peer request timed out; execution may have happened"), "post-write timeout pins")
+  debug_assert(may_have_taken_connect_error("the other station's connection was gone: the request got no answer from it"), "post-write gone pins")
+  debug_assert(may_have_taken_connect_error("the other station answered nothing"), "post-write EOF pins")
+  debug_assert(may_have_taken_connect_error("the other station is stopping: the request got no answer from it"), "stopping pins after retry exhausted")
+
+  // Pre-write / refusal failures -> safe to fail over (false).
+  debug_assert(!may_have_taken_connect_error("peer request timed out"), "pre-write timeout fails over")
+  debug_assert(!may_have_taken_connect_error("the other station could not open stream before write: openBi"), "pre-write openBi fails over")
+  debug_assert(!may_have_taken_connect_error("the other station could not be reached: dial failed"), "dial failure fails over")
+  debug_assert(!may_have_taken_connect_error("peer transport busy"), "transport busy fails over")
+  debug_assert(!may_have_taken_connect_error("station is retiring: refused"), "retiring refusal fails over")
+
+  // Per-thread route gate serializes concurrent arrivals and drains FIFO.
+  let gkey = thread_route_key("c-gate", "C1", "10.1")
+  let item1 = PendingInboundItem::GroupStop(GroupLocalStop::{ connect_id: "c-gate", cws: "ws1", server: "s", key_hex: "k", space: "sp", topic: "t", mts: "1" })
+  let item2 = PendingInboundItem::GroupStop(GroupLocalStop::{ connect_id: "c-gate", cws: "ws1", server: "s", key_hex: "k", space: "sp", topic: "t", mts: "2" })
+  debug_assert(!thread_route_is_active(gkey), "inactive initially")
+  debug_assert(thread_route_try_enter(gkey, item1), "first arrival enters gate")
+  debug_assert(thread_route_is_active(gkey), "active while in flight")
+  debug_assert(!thread_route_try_enter(gkey, item2), "second arrival queued behind gate")
+  let drained = thread_route_finish(gkey)
+  debug_assert(drained.length() == 1 && !thread_route_is_active(gkey), "finish drains 1 queued item and clears gate")
+}

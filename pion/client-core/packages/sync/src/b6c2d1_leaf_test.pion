@@ -1,0 +1,326 @@
+import "base_codec"
+import "effect"
+import "mesh"
+
+fn start_leaf_prepare(
+  net : LfNet, sm : StationMesh, peer : String, trace : Option[mesh::PrepareTrace] = None,
+) -> (effect::Fiber[Unit], Array[effect::Exit[Option[String]]]) {
+  let result : Array[effect::Exit[Option[String]]] = []
+  let fiber = net.rt.fork_quiet(fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sm.leaf().prepare_k(LF_WS + "/" + peer, base_codec::json_int(1), fn(ex : effect::Exit[Option[String]]) -> Unit {
+      result.push(ex)
+      done(effect::Exit::Succeeded(()))
+    }, trace=trace)
+  })
+  (fiber, result)
+}
+
+test "leaf: public prepare exposes the blocked stage, completed stages and cache hit" {
+  let net = lf_net()
+  let (sm, _) = lf_linked(net, lf_config(LF_SCOPE1))
+  net.post_hold = true
+  let start = net.rt.now()
+  let trace = mesh::PrepareTrace::new(fn() -> Int { (net.rt.now() - start).to_int() })
+  let (_, out) = start_leaf_prepare(net, sm, LF_B, trace=Some(trace))
+  net.settle()
+  lf_must(net.posts().length() == 1 && trace.stage == "post-head", "held POST head exposed to the recorder")
+  lf_must(trace.format().unwrap_or("").ends_with("@aaaa1111"), "ingress is identified")
+  let request = net.posts()[0]
+  net.post_hold = false
+  net.request_came(request)
+  net.settle()
+  lf_must(lf_scope_is(out, Some(LF_SCOPE1)), "POST completed scoped")
+  lf_must(trace.stage == "done" && trace.configure_ms >= 0 && trace.post_head_ms > 0 && trace.post_body_ms >= 0 && trace.use_ms >= 0, "all stages timed")
+  let next = mesh::PrepareTrace::new(fn() -> Int { 0 })
+  let (_, cached) = start_leaf_prepare(net, sm, LF_B, trace=Some(next))
+  net.settle()
+  lf_must(lf_scope_is(cached, Some(LF_SCOPE1)) && next.stage == "cached", "cache hit recorded")
+  lf_must(net.posts().length() == 1, "cache does not send another POST")
+}
+
+test "leaf: old lanes bypass held POSTs and distinct targets attach concurrently after policy rollout" {
+  let net = lf_net()
+  let active_c = lf_replace(lf_config(LF_SCOPE1), base_codec::json_stringify(lf_policy(8)), base_codec::json_stringify(lf_policy(7)))
+  let (sm, _) = lf_linked(net, lf_config(LF_SCOPE1))
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_C), None), "old-lane peer can dial directly")
+  let ingress = net.events_of(LF_A)[0]
+  net.give(ingress.sid, active_c.to_bytes())
+  net.settle()
+  net.post_hold = true
+  let (_, b) = start_leaf_prepare(net, sm, LF_B)
+  let (_, c) = start_leaf_prepare(net, sm, LF_C)
+  let (_, d) = start_leaf_prepare(net, sm, LF_D)
+  net.settle()
+  let posts = net.posts()
+  lf_must(posts.length() == 2 && b.length() == 0 && c.length() == 0, "both active targets in flight together")
+  lf_must(lf_scope_is(d, None), "unlisted peer finished despite active waits")
+  net.post_hold = false
+  net.request_came(posts[1])
+  net.settle()
+  lf_must(lf_scope_is(c, Some(LF_SCOPE1)) && b.length() == 0, "either target can take up its leaf independently")
+  net.request_came(posts[0])
+  net.settle()
+  lf_must(lf_scope_is(b, Some(LF_SCOPE1)), "both targets took the active scope")
+}
+
+test "leaf: a cancelled POST owner hands a coalesced prepare to the waiting caller" {
+  let net = lf_net()
+  let (sm, _) = lf_linked(net, lf_config(LF_SCOPE1))
+  net.post_hold = true
+  let (owner, _) = start_leaf_prepare(net, sm, LF_B)
+  net.settle()
+  let (_, waiter) = start_leaf_prepare(net, sm, LF_B)
+  net.settle()
+  lf_must(net.posts().length() == 1, "waiter joins one POST")
+  owner.interrupt()
+  net.settle()
+  let posts = net.posts()
+  lf_must(posts.length() == 2 && waiter.length() == 0, "waiter owns one replacement POST")
+  net.post_hold = false
+  net.request_came(posts[0])
+  net.settle()
+  lf_must(net.count("iroh.meshUseLeaf") == 0, "stale answer not installed")
+  net.request_came(posts[1])
+  net.settle()
+  lf_must(lf_scope_is(waiter, Some(LF_SCOPE1)) && net.count("iroh.meshUseLeaf") == 1, "replacement installed once")
+}
+
+test "leaf: config epoch replaces an in-flight POST and fences late answers" {
+  let net = lf_net()
+  let (sm, _) = lf_linked(net, lf_config(LF_SCOPE1))
+  net.post_hold = true
+  let (_, out) = start_leaf_prepare(net, sm, LF_B)
+  net.settle()
+  lf_must(net.posts().length() == 1, "old epoch POST held")
+  let events = net.events_of(LF_A)[0]
+  let renewed = lf_replace(lf_config(LF_SCOPE1), "\"credentialExpiresUnixMs\":1000", "\"credentialExpiresUnixMs\":2000")
+  net.give(events.sid, renewed.to_bytes())
+  net.settle()
+  let posts = net.posts()
+  lf_must(posts.length() == 2, "new epoch POST already in flight")
+  net.post_hold = false
+  net.request_came(posts[0])
+  net.settle()
+  lf_must(net.count("iroh.meshUseLeaf") == 0 && out.length() == 0, "late old result fenced before use")
+  net.request_came(posts[1])
+  net.settle()
+  lf_must(lf_scope_is(out, Some(LF_SCOPE1)) && net.count("iroh.meshUseLeaf") == 1, "new epoch installed once")
+}
+
+fn leaf_replacement(sc : String) -> String {
+  let config = lf_replace(lf_config(sc), "\"transit\":true", "\"transit\":false")
+  let old = base_codec::json_stringify(lf_hex_arr(LF_C)) + ",\"policy\":" + base_codec::json_stringify(lf_policy(8)) + ",\"transit\":false"
+  let new = base_codec::json_stringify(lf_hex_arr(LF_C)) + ",\"policy\":" + base_codec::json_stringify(lf_policy(7)) + ",\"transit\":true"
+  lf_replace(config, old, new)
+}
+
+fn leaf_close_ingress(net : LfNet, ctrl : MeshStationTransport) -> Unit {
+  ctrl.drop_link(reason="left")
+  net.settle()
+}
+
+test "leaf: a hung policy body is cancelled before an alternate ingress owns the stream" {
+  let net = lf_net()
+  let sm = lf_mesh(net)
+  net.admits.set(LF_C, "{\"ok\":true,\"meshLeaf\":true}")
+  let a = lf_station(net, sm, LF_A)
+  let _ = lf_connect(net, a)
+  let first = net.events_of(LF_A)[0]
+  net.answer(first, 200, "", hold=true)
+  let c = lf_station(net, sm, LF_C)
+  let _ = lf_connect(net, c)
+  lf_must(net.events_of(LF_C).length() == 0, "replacement waits for the first body")
+  net.settle(ms=FOLLOW_INIT_TIMEOUT_MS)
+  lf_must(net.ended.contains(first.sid), "timed-out body reset")
+  lf_must(net.events_of(LF_C).length() == 1, "replacement opened")
+  net.answer(net.events_of(LF_C)[0], 200, leaf_replacement(LF_SCOPE1), hold=true)
+  net.settle()
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)) && net.posts()[0].peer == LF_C, "scoped on replacement")
+}
+
+test "leaf: a late ingress waits for removal and retries a failed cleanup before scope configuration" {
+  let net = lf_net()
+  net.admits.set(LF_C, "{\"ok\":true,\"meshLeaf\":true}")
+  let (sm, a) = lf_linked(net, lf_config(LF_SCOPE1))
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)), "old scope installed")
+  net.hold_ops.push("iroh.meshRemove")
+  leaf_close_ingress(net, a)
+  lf_must(net.held_ops.length() == 1 && net.count("iroh.meshRemove") == 1, "old scope removal is pending")
+  let c = lf_station(net, sm, LF_C)
+  let _ = lf_connect(net, c)
+  let (_, waiting) = start_leaf_prepare(net, sm, LF_B)
+  net.settle()
+  lf_must(net.events_of(LF_C).length() == 0 && waiting.length() == 0, "late ingress and prepare wait behind cleanup")
+  let first = net.held_ops[0]
+  net.held_ops.clear()
+  net.sh.refuse(first.0, "could not remove")
+  net.settle()
+  lf_must(net.events_of(LF_C).length() == 1, "replacement opened after first removal completed")
+  net.answer(net.events_of(LF_C)[0], 200, leaf_replacement(LF_SCOPE2), hold=true)
+  net.settle()
+  lf_must(net.count("iroh.meshRemove") == 2 && net.held_ops.length() == 1, "scope change retries old removal")
+  lf_must(net.count("iroh.meshConfigure") == 1 && net.posts().length() == 1, "no new configuration or POST before removal settles")
+  net.hold_ops.clear()
+  net.answer_held("iroh.meshRemove")
+  net.settle()
+  lf_must(lf_scope_is(waiting, Some(LF_SCOPE2)), "prepare uses new scope after cleanup")
+  lf_must(net.count("iroh.meshConfigure") == 2 && net.posts().length() == 2 && net.posts()[1].peer == LF_C, "new scope configured before new attachment")
+}
+
+test "leaf: config pushes after a POST timeout preserve a stalled owner's handover" {
+  let net = lf_net()
+  let (sm, _) = lf_linked(net, lf_config(LF_SCOPE1))
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)), "scope has an active attachment")
+  let same_lane = lf_replace(lf_config(LF_SCOPE1), base_codec::json_stringify(lf_policy(8)), base_codec::json_stringify(lf_policy(7)))
+  let first = net.events_of(LF_A)[0]
+  net.give(first.sid, same_lane.to_bytes())
+  net.settle()
+  net.post_hold = true
+  lf_must(lf_failed(lf_prepare(net, sm, LF_C, settle=ATTACH_TIMEOUT_MS + 100), "leaf attach timed out"), "POST times out")
+  lf_must(net.count("iroh.meshRemove") == 0, "scope stays up without a replacement")
+  net.give(first.sid, same_lane.to_bytes())
+  net.settle()
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)), "already installed peer still works")
+  net.admits.set(LF_D, "{\"ok\":true,\"meshLeaf\":true}")
+  let c = lf_station(net, sm, LF_D)
+  let _ = lf_connect(net, c)
+  lf_must(net.events_of(LF_D).length() == 1, "new link takes over despite intervening push")
+  net.post_hold = false
+  net.answer(net.events_of(LF_D)[0], 200, lf_replace(leaf_replacement(LF_SCOPE1), base_codec::json_stringify(lf_hex_arr(LF_C)), base_codec::json_stringify(lf_hex_arr(LF_D))), hold=true)
+  net.settle()
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)) && net.count("iroh.meshRemove") == 0, "handover keeps scope installed")
+}
+
+test "leaf: unused policy changes and retirement never build or remove a scope" {
+  let net = lf_net()
+  let (sm, a) = lf_linked(net, lf_config(LF_SCOPE1))
+  let events = net.events_of(LF_A)[0]
+  net.give(events.sid, lf_config(LF_SCOPE1, b_policy=8).to_bytes())
+  net.give(events.sid, lf_config(LF_SCOPE2).to_bytes())
+  net.settle()
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_D), None), "unlisted station uses the regular mesh")
+  leaf_close_ingress(net, a)
+  lf_must(net.count("iroh.meshConfigure") == 0 && net.count("iroh.meshRemove") == 0, "no socket work for an unused leaf scope")
+}
+
+test "leaf: an address-only config preserves a cached attachment and a new issuer generation invalidates it" {
+  let net = lf_net()
+  let config = lf_config(LF_SCOPE1)
+  let (sm, _) = lf_linked(net, config)
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)), "one installed leaf")
+  let events = net.events_of(LF_A)[0]
+  let address = lf_replace(config, "\"relayUrls\":[]", "\"relayUrls\":[\"https://new.example.test\"]")
+  net.give(events.sid, address.to_bytes())
+  net.settle()
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)), "attachments usable after address update")
+  lf_must(net.posts().length() == 1 && net.count("iroh.meshDetachLeaf") == 0, "address alone did not replace attachment")
+  net.give(events.sid, lf_replace(address, "\"generation\":1", "\"generation\":2").to_bytes())
+  net.settle()
+  lf_must(net.count("iroh.meshDetachLeaf") == 1 && net.posts().length() == 2, "issuer generation replaced its cached attachment")
+}
+
+test "leaf: pending detaches survive ingress retirement before a successor's first POST" {
+  let net = lf_net()
+  let config = lf_replace(lf_config(LF_SCOPE1), base_codec::json_stringify(lf_policy(8)), base_codec::json_stringify(lf_policy(7)))
+  net.admits.set(LF_D, "{\"ok\":true,\"meshLeaf\":true}")
+  let (sm, a) = lf_linked(net, config)
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)) && lf_scope_is(lf_prepare(net, sm, LF_C), Some(LF_SCOPE1)), "two installed leaves")
+  let d = lf_station(net, sm, LF_D)
+  let _ = lf_connect(net, d)
+  net.hold_ops.push("iroh.meshDetachLeaf")
+  let changed = lf_replace(config, "\"credentialExpiresUnixMs\":1000", "\"credentialExpiresUnixMs\":2000")
+  net.give(net.events_of(LF_A)[0].sid, changed.to_bytes())
+  net.settle()
+  lf_must(net.held_ops.length() == 1 && net.posts().length() == 2, "detach precedes every POST")
+  leaf_close_ingress(net, a)
+  lf_must(net.events_of(LF_D).length() == 0, "replacement waits for native detach")
+  let pending = net.held_ops[0]
+  net.held_ops.clear()
+  net.sh.refuse(pending.0, "detach interrupted")
+  net.settle()
+  lf_must(net.events_of(LF_D).length() == 1, "replacement got the turn")
+  let next = lf_replace(leaf_replacement(LF_SCOPE1), base_codec::json_stringify(lf_hex_arr(LF_C)), base_codec::json_stringify(lf_hex_arr(LF_D)))
+  net.hold_ops.clear()
+  net.answer(net.events_of(LF_D)[0], 200, next, hold=true)
+  net.settle()
+  lf_must(net.count("iroh.meshDetachLeaf") == 3 && net.count("iroh.meshRemove") == 0, "successor drains both pending detaches and keeps scope")
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)) && net.posts().length() == 3 && net.posts()[2].peer == LF_D, "fresh attachment comes from successor")
+}
+
+test "leaf: a replacement that fails both initial configs lets the live scope go" {
+  let net = lf_net()
+  net.admits.set(LF_C, "{\"ok\":true,\"meshLeaf\":true}")
+  let (sm, a) = lf_linked(net, lf_config(LF_SCOPE1))
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)), "previous ingress installed scope")
+  let c = lf_station(net, sm, LF_C)
+  let _ = lf_connect(net, c)
+  leaf_close_ingress(net, a)
+  net.answer(net.events_of(LF_C)[0], 500, "")
+  net.settle()
+  lf_must(net.count("iroh.meshRemove") == 0, "scope is kept during first retry")
+  let (_, pending) = start_leaf_prepare(net, sm, LF_B)
+  net.settle(ms=LEAF_RETRY_MS)
+  lf_must(net.events_of(LF_C).length() == 2 && pending.length() == 0, "only one retry while prepare waits")
+  net.answer(net.events_of(LF_C)[1], 500, "")
+  net.settle()
+  lf_must(lf_failed(pending, "leaf ingress unavailable") && net.count("iroh.meshRemove") == 1, "dead slot released")
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), None), "next dial can proceed normally")
+  net.settle(ms=2 * LEAF_RETRY_MS)
+  lf_must(net.events_of(LF_C).length() == 2, "no more retries of the broken stream")
+}
+
+test "leaf: retirement while the only ingress has a pending POST fails retryably" {
+  let net = lf_net()
+  let (sm, a) = lf_linked(net, lf_config(LF_SCOPE1))
+  net.post_hold = true
+  let trace = mesh::PrepareTrace::new(fn() -> Int { net.rt.now().to_int() })
+  let (_, out) = start_leaf_prepare(net, sm, LF_B, trace=Some(trace))
+  net.settle()
+  lf_must(net.posts().length() == 1, "blocked on its active lane")
+  leaf_close_ingress(net, a)
+  lf_must(lf_failed(out, "leaf ingress unavailable") && trace.stage == "no-ingress", "failure asks caller to retry instead of downgrading")
+  lf_must(net.count("iroh.meshRemove") == 1 && net.count("iroh.meshUseLeaf") == 0, "old scope removed and no unstamped attachment installed")
+}
+
+test "leaf: a prepare whose budget elapsed while queued leaves a healthy ingress in place" {
+  let net = lf_net()
+  let active = lf_replace(lf_config(LF_SCOPE1), base_codec::json_stringify(lf_policy(8)), base_codec::json_stringify(lf_policy(7)))
+  let (sm, _) = lf_linked(net, active)
+  let d = lf_station(net, sm, LF_D)
+  net.admits.set(LF_D, "{\"ok\":true,\"meshLeaf\":true}")
+  let _ = lf_connect(net, d)
+  net.hold_ops.push("iroh.meshConfigure")
+  let (owner, _) = start_leaf_prepare(net, sm, LF_B)
+  net.settle()
+  let trace = mesh::PrepareTrace::new(fn() -> Int { net.rt.now().to_int() })
+  let (_, queued) = start_leaf_prepare(net, sm, LF_C, trace=Some(trace))
+  net.settle(ms=ATTACH_TIMEOUT_MS)
+  lf_must(trace.stage == "lock" && trace.held_by == "prepare:bbbb1111", "the held lock records its owner")
+  owner.interrupt()
+  net.hold_ops.clear()
+  net.answer_held("iroh.meshConfigure")
+  net.settle()
+  lf_must(lf_failed(queued, "leaf attach timed out") && trace.stage == "lock-timeout", "the queued prepare alone expires")
+  lf_must(net.events_of(LF_D).length() == 0 && net.posts().length() == 0, "healthy ingress was kept")
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_C), Some(LF_SCOPE1)), "fresh prepare attaches to the same ingress")
+}
+
+test "leaf: follow replaces cached targets in parallel beside an independent prepare" {
+  let net = lf_net()
+  let config = lf_config(LF_SCOPE1, c_policy=7, d_lane=true)
+  let (sm, _) = lf_linked(net, config)
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)) && lf_scope_is(lf_prepare(net, sm, LF_C), Some(LF_SCOPE1)), "two installed leaves")
+  net.post_hold = true
+  let (_, independent) = start_leaf_prepare(net, sm, LF_D)
+  net.settle()
+  lf_must(lf_scope_is(lf_prepare(net, sm, LF_B), Some(LF_SCOPE1)), "cache hit despite a stalled POST")
+  lf_must(net.posts().length() == 3 && independent.length() == 0, "only the new peer waits on its POST")
+  net.give(net.events_of(LF_A)[0].sid, lf_replace(config, "\"credentialExpiresUnixMs\":1000", "\"credentialExpiresUnixMs\":2000").to_bytes())
+  net.settle()
+  let posts = net.posts()
+  lf_must(posts.length() == 6 && net.count("iroh.meshDetachLeaf") == 2, "two replacement POSTs plus one independent POST in flight together")
+  net.post_hold = false
+  for i in 3..<posts.length() { net.request_came(posts[i]) }
+  net.settle()
+  lf_must(lf_scope_is(independent, Some(LF_SCOPE1)) && net.count("iroh.meshUseLeaf") == 5, "each target installed once for the new config")
+}

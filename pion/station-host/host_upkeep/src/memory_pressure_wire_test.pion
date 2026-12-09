@@ -1,0 +1,211 @@
+// Real production-wiring integration tests for `assemble_process_watch_callbacks` + `drive_process_watch`:
+// Exercises (a) real `stop_job` enqueue into `ProcessWatchHandle::next_stop_job`,
+// (b) `queue_held` + `next_pressure` transitions under pause/resume,
+// (c) `on_close` resuming via independent `close_pause` even after `station_token` is cancelled,
+//     preserving `paused-commands.json` on resume failure and removing it on success,
+// (d) `PRESSED_MS = 2000L` cadence under pressure and non-Linux background sampling.
+
+import "base_codec"
+import "host_runtime"
+import "station_sys"
+
+test "memory-watch production wiring: assemble_process_watch_callbacks + drive_process_watch stop_job, queue_held, and close recovery" {
+  let root = station_sys::tmpdir() + "/sf-mp-wire-" + station_sys::random_hex(4).unwrap_or("w")
+  let _ = station_sys::mkdir_p(root + "/run")
+  let paused_file = root + "/run/paused-commands.json"
+
+  // P1-5: non-Linux OS still gets Some(sample) in production_oom_sample_option.
+  debug_assert(production_oom_sample_option("darwin", fn() -> Unit { () }).is_some(), "darwin background sampling enabled")
+  debug_assert(production_oom_sample_option("win32", fn() -> Unit { () }).is_some(), "win32 background sampling enabled")
+
+  // P1-4 + P1-7: test real `assemble_process_watch_callbacks` + `drive_process_watch` with a cancelled station token.
+  let h = ProcessWatchHandle::new(8)
+  let lp = WatchLoop::new()
+  let station_token = host_runtime::CancelToken::new()
+  let mut cur_pressure : Option[String] = Some("high")
+  let mut close_succeeds = false
+  let close_pause_calls : Array[(Bool, Array[Int])] = []
+  let ports = PressureWirePorts::{
+    read_pressure: fn() -> (Option[String], Int64) { (cur_pressure, 64L * TEST_GIB) },
+    cwds_fn: fn(_ : Array[Int]) -> Option[Map[Int, String]] { Some(Map::new()) },
+    session_at: fn(_ : String) -> Option[String] { None },
+    cgroup_fn: fn() -> Option[CgroupMemory] { None },
+    kill_first: fn(_ : Array[Int]) -> Unit { () },
+    signal: fn(_ : Int, _ : Int) -> Unit { () },
+    pause: Some(fn(_pids : Array[Int], _stop : Bool) -> Bool { !host_runtime::cancelled(station_token) }),
+    close_pause: Some(fn(pids : Array[Int], stop : Bool) -> Bool {
+      close_pause_calls.push((stop, mp_sort_ints(pids)))
+      close_succeeds
+    }),
+    save_paused: fn(pids : Array[Int]) -> Unit { save_paused_commands(paused_file, pids) },
+    self_pid: 10,
+    warn: fn(_ : String) -> Unit { () },
+  }
+  let cbs = assemble_process_watch_callbacks(h, lp, root, paused_file, ports)
+
+  // Step 1: high pressure pauses 2nd big command, sets holding_queue=true, switches cadence to PRESSED_MS=2000L.
+  let seen_high = Seen::{
+    at: 1000L,
+    table: [
+      mp_proc(20, 1, 20, 1L, "claude"),
+      mp_proc(30, 20, 30, 30L, "cargo"),
+      mp_proc(40, 20, 40, 30L, "rustc"),
+    ],
+    whose: Map::new(),
+    own: Map::new(),
+    jobs_info: Map::new(),
+    runners: [RunnerSeen::{ runner: 0, pid: 20, session: Some("s1") }],
+    jobs: [],
+  }
+  (cbs.on_seen)(seen_high)
+  debug_assert(lp.pressure.holding_queue(), "holding_queue true while pid 40 is paused")
+  debug_assert(lp.sample_cadence_ms() == PRESSED_MS, "cadence drops to PRESSED_MS=2000L under pressure")
+  debug_assert(h.next_pressure() == Some(Some("high")), "effective pressure high published")
+  debug_assert(station_sys::stat_raw(paused_file).is_some(), "paused-commands.json written on disk")
+
+  // Step 2: 1st normal look keeps holding_queue=true, publishes Some("high") to hold task queue,
+  // AND restores cadence to OOM_WATCH_MS=10000L so we don't prematurely resume after only 2s!
+  cur_pressure = Some("normal")
+  (cbs.on_seen)(Seen::{ at: 3000L, table: seen_high.table, whose: Map::new(), own: Map::new(), jobs_info: Map::new(), runners: seen_high.runners, jobs: [] })
+  debug_assert(lp.pressure.holding_queue(), "1st normal look still holds queue")
+  debug_assert(lp.sample_cadence_ms() == OOM_WATCH_MS, "cadence returns to OOM_WATCH_MS=10000L once pressure is normal")
+  debug_assert(h.next_pressure() == Some(Some("high")), "1st normal look publishes high to keep queue held")
+
+  // Step 3: critical pressure with a running job triggers real `deliver_stop_job` -> `next_stop_job()`.
+  cur_pressure = Some("critical")
+  let seen_crit = Seen::{
+    at: 5000L,
+    table: [mp_proc(90, 1, 90, 40L, "build")],
+    whose: Map::new(),
+    own: Map::new(),
+    jobs_info: Map::new(),
+    runners: [],
+    jobs: [("job_crit_1", "s-job", 90, "Job \"build\" (job_crit_1)")],
+  }
+  (cbs.on_seen)(seen_crit)
+  debug_assert(h.next_stop_job() == Some("job_crit_1"), "critical pressure delivers real stop_job")
+
+  // Step 4: re-pause pid 40, cancel station_token BEFORE on_close, verify close_pause still runs:
+  // (a) when close_pause returns false, paused-commands.json is PRESERVED on disk!
+  cur_pressure = Some("high")
+  (cbs.on_seen)(seen_high)
+  debug_assert(lp.pressure.holding_queue(), "re-paused before shutdown")
+  host_runtime::cancel(station_token)
+  close_succeeds = false
+  (cbs.on_close)()
+  debug_assert(close_pause_calls.length() == 1 && close_pause_calls[0] == (false, [40]), "close_pause invoked even after station_token cancelled")
+  debug_assert(station_sys::stat_raw(paused_file).is_some(), "failed resume preserves paused-commands.json on disk")
+
+  // (b) when close_pause returns true, paused-commands.json is cleared and holding_queue becomes false!
+  close_succeeds = true
+  (cbs.on_close)()
+  debug_assert(close_pause_calls.length() == 2 && close_pause_calls[1] == (false, [40]), "second close_pause resumes remaining pid")
+  debug_assert(station_sys::stat_raw(paused_file).is_none(), "successful resume removes paused-commands.json")
+  debug_assert(!lp.pressure.holding_queue(), "holding_queue cleared after successful resume")
+
+  // Step 5 (P2): If pressure_updates queue is full when `normal` recovery arrives, `ever_pressed` must NOT
+  // be cleared; once drained, the next `normal` look delivers `Some("normal")` so queue pressure never sticks at `high`.
+  let h2 = ProcessWatchHandle::new(8)
+  let lp2 = WatchLoop::new()
+  let mut p2 : Option[String] = Some("high")
+  let ports2 = PressureWirePorts::{
+    ..ports,
+    read_pressure: fn() -> (Option[String], Int64) { (p2, 64L * TEST_GIB) },
+  }
+  let cbs2 = assemble_process_watch_callbacks(h2, lp2, root, paused_file, ports2)
+  let empty_seen = fn(at : Int64) -> Seen {
+    Seen::{ at: at, table: [], whose: Map::new(), own: Map::new(), jobs_info: Map::new(), runners: [], jobs: [] }
+  }
+  // Trigger `high` (`ever_pressed = true`, 1 item in queue), then fill remaining 63 slots.
+  (cbs2.on_seen)(empty_seen(1000L))
+  let mut filled = 1
+  while deliver_pressure_update(h2, Some("high")) { filled += 1 }
+  debug_assert(filled == 64, "64-slot pressure queue filled: " + filled.to_string())
+  // Recovery while full: dropped, so `ever_pressed` stays true.
+  p2 = Some("normal")
+  (cbs2.on_seen)(empty_seen(2000L))
+  // Drain all 64 `high` entries.
+  for _ in 0..<64 {
+    debug_assert(h2.next_pressure() == Some(Some("high")), "drain queued high")
+  }
+  // Next `normal` look MUST now deliver `Some("normal")` and clear `ever_pressed`.
+  (cbs2.on_seen)(empty_seen(3000L))
+  debug_assert(h2.next_pressure() == Some(Some("normal")), "normal delivered once queue drained")
+  // Subsequent `normal` look after recovery is a no-op (0 extra messages).
+  (cbs2.on_seen)(empty_seen(4000L))
+  debug_assert(h2.pressure_updates.try_recv().is_err(), "no redundant normal after recovery delivered")
+  h2.stop()
+
+  h.stop()
+  let _ = remove_tree_under_root(station_sys::tmpdir(), root)
+}
+
+test "memory-watch production wiring: start_process_watch_loop invokes on_seen sample, on_close recovery, and parse_lsof_cwds" {
+  // P1-2: parse_lsof_cwds matches station/src/platform/unix.ts lsof -Fpn parser (incl. spaces, CRLF, gone pids).
+  let lsof_out = "p101\nfcwd\nn/Users/dev/my project/chat-1\np202\r\nfcwd\r\nn/tmp/ws2\r\npbad\nn/ignored\np303\n"
+  let parsed = parse_lsof_cwds(lsof_out)
+  debug_assert(parsed.get(101) == Some("/Users/dev/my project/chat-1"), "lsof pid 101 with spaces")
+  debug_assert(parsed.get(202) == Some("/tmp/ws2"), "lsof pid 202 with CRLF")
+  debug_assert(parsed.get(303) is None, "lsof pid without n-line omitted")
+  debug_assert(parsed.length() == 2, "exactly 2 valid cwds parsed")
+  if station_sys::os_name() == "linux" {
+    let me = getpid()
+    let live = match station_sys::readlink("/proc/" + me.to_string() + "/cwd") { Some(d) => d; None => "" }
+    debug_assert(live != "", "linux /proc/self/cwd readable")
+  }
+
+  let root = station_sys::tmpdir() + "/sf-mp-drive-" + station_sys::random_hex(4).unwrap_or("d")
+  let _ = station_sys::mkdir_p(root + "/run")
+  let paused_file = root + "/run/paused-commands.json"
+  let h = ProcessWatchHandle::new(8)
+  let lp = WatchLoop::new()
+  let resumed_on_close : Array[Array[Int]] = []
+  let ports = PressureWirePorts::{
+    read_pressure: fn() -> (Option[String], Int64) { (Some("high"), 64L * TEST_GIB) },
+    cwds_fn: fn(_ : Array[Int]) -> Option[Map[Int, String]] { Some(Map::new()) },
+    session_at: fn(_ : String) -> Option[String] { None },
+    cgroup_fn: fn() -> Option[CgroupMemory] { None },
+    kill_first: fn(_ : Array[Int]) -> Unit { () },
+    signal: fn(_ : Int, _ : Int) -> Unit { () },
+    pause: Some(fn(_ : Array[Int], _ : Bool) -> Bool { true }),
+    close_pause: Some(fn(pids : Array[Int], stop : Bool) -> Bool {
+      if !stop { resumed_on_close.push(mp_sort_ints(pids)) }
+      true
+    }),
+    save_paused: fn(pids : Array[Int]) -> Unit { save_paused_commands(paused_file, pids) },
+    self_pid: 10,
+    warn: fn(_ : String) -> Unit { () },
+  }
+  // P2-4: exercises the exact shared `start_process_watch_loop` called by `ProcessWatchHandle::start`.
+  start_process_watch_loop(
+    h,
+    lp,
+    "darwin",
+    root,
+    paused_file,
+    ports,
+    fn() -> Int64 { 1000L },
+    fn(_on_seen : (Seen) -> Unit) -> Unit { () },
+    fn(on_seen : (Seen) -> Unit) -> Unit {
+      let seen = Seen::{
+        at: 1000L,
+        table: [
+          mp_proc(20, 1, 20, 1L, "claude"),
+          mp_proc(30, 20, 30, 30L, "cargo"),
+          mp_proc(40, 20, 40, 30L, "rustc"),
+        ],
+        whose: Map::new(),
+        own: Map::new(),
+        jobs_info: Map::new(),
+        runners: [RunnerSeen::{ runner: 0, pid: 20, session: Some("s1") }],
+        jobs: [],
+      }
+      on_seen(seen)
+      h.stop()
+    },
+    fn(_now : Int64) -> Unit { () },
+  )
+  debug_assert(resumed_on_close == [[40]], "start_process_watch_loop must run sample(on_seen) and on_close recovery")
+  debug_assert(station_sys::stat_raw(paused_file).is_none(), "paused-commands.json cleaned after on_close")
+  let _ = remove_tree_under_root(station_sys::tmpdir(), root)
+}

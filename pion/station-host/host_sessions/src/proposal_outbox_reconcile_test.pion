@@ -1,0 +1,353 @@
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+// Parity tests for `station/test/projects-jsonl-and-sync.test.ts:1885-4193`:
+// - External outbox pre-send NotSent vs in-flight Uncertain (zero double-post)
+// - `reconcile_notice_proposal_echo` (Slack/Feishu/Group/Comma `ownNotice` reconciliation with 0 agent deliveries,
+//   wrong-connect/missing-NOTICE_MARK/pre-existing-base_n/ambiguous-dual-match guards)
+// - V1-only remote `{ v1m, c }` 11-page `altMarker` resumable cursor state machine (R15)
+// - `find_echo_entry_after` rejects `author_kind='person'` spoofed markers
+
+test "parity(projects-jsonl-and-sync): ownNotice echo reconciliation, pre-send vs uncertain outbox, and V1-only remote {v1m,c} 11-page altMarker resume" {
+  let dir = scratch("prop-reconcile")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let db = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s.db; Err(e) => panic(e.message) }
+  let ev = mk_test_member_events(dir, db)
+  let locks = KeyedLocks::new()
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let cloud = base_codec::json_obj([])
+  let ws = "ws-1"
+
+  let _ = db.run("INSERT INTO sessions (key, connect, scope, runtime, model, profile, workspace, ws, created_by, token, created_at, last_active_at) VALUES ('s-cm', 'cm-r15', 'thread', 'claude', 'claude-opus-4-6', 'cc', '/tmp', 'ws-1', 'lin@example.com', 'tok', 10, 10)", [])
+  let _ = db.run("INSERT INTO threads (surface, channel, thread_ts, created_by, created_at) VALUES ('comma:cm-r15', 'TASK', '100.1', 'lin@example.com', 10)", [])
+  let cm_tid = match db.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => int_column(r, "id"); _ => 0L }
+  let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?1, 's-cm', 'cm-r15', 10)", [sql_db::int64_to_json(cm_tid)])
+  // Seed a pre-existing entry n=1 (base_n=1) so we can verify base_n guard.
+  let _ = db.run("INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, at) VALUES (?1, 1, 'seq:1', 'message', 'person', 'lin', 'hi', 10)", [sql_db::int64_to_json(cm_tid)])
+
+  // 1. Pre-send NotSent cleans outbox immediately.
+  let args_ns = base_codec::json_obj([("name", base_codec::json_str("pre-fail")), ("to", base_codec::json_str("TASK/100.1"))])
+  let r_ns = pm_propose_core(db, ev, locks, words, cloud, ws, "s-cm", args_ns, 20L, fn(_, _, _, _, _) { ExternalSendOutcome::NotSent("connect not found") }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) })
+  debug_assert(r_ns.is_err(), "pre-send NotSent returns Err")
+  let ob_ns = match get_pending_proposal_outbox(db, sql_db::int64_to_json(cm_tid), "s-cm", "pre-fail") { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(ob_ns.is_none(), "pre-send NotSent cleans pending_proposals outbox")
+
+  // 2. In-flight Uncertain keeps sending=1; Comma/external ownNotice reconciles with 0 agent deliveries!
+  let mut post_count = 0
+  let mut posted_text = ""
+  let args_cm = base_codec::json_obj([("name", base_codec::json_str("cm-put-p")), ("to", base_codec::json_str("TASK/100.1"))])
+  let r_unc = pm_propose_core(db, ev, locks, words, cloud, ws, "s-cm", args_cm, 30L, fn(_, _, _, _, txt) {
+    post_count += 1
+    posted_text = txt
+    ExternalSendOutcome::Uncertain("Comma socket closed mid-flight")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) })
+  debug_assert(r_unc.is_err() && post_count == 1, "in-flight disconnect returns Err after 1 send")
+  let ob_cm = match get_pending_proposal_outbox(db, sql_db::int64_to_json(cm_tid), "s-cm", "cm-put-p") { Ok(Some(o)) => o; _ => panic("expected outbox") }
+  debug_assert(ob_cm.sending && ob_cm.base_n == 1L, "outbox persisted with sending=1 and base_n=1")
+
+  // Negative guards: wrong connect, missing NOTICE_MARK, and pre-existing ts (n <= base_n) must NOT reconcile.
+  debug_assert(!(match reconcile_notice_proposal_echo(db, "comma:cm-r15", "other-connect", "TASK", "100.1", "seq:20", "s-cm", posted_text, 31L) { Ok(b) => b; Err(e) => panic(e.message) }), "wrong connect must not reconcile")
+  debug_assert(!(match reconcile_notice_proposal_echo(db, "comma:cm-r15", "cm-r15", "TASK", "100.1", "seq:21", "s-cm", strip_notice_mark(posted_text), 32L) { Ok(b) => b; Err(e) => panic(e.message) }), "missing NOTICE_MARK must not reconcile")
+  debug_assert(!(match reconcile_notice_proposal_echo(db, "comma:cm-r15", "cm-r15", "TASK", "100.1", "seq:1", "s-cm", posted_text, 33L) { Ok(b) => b; Err(e) => panic(e.message) }), "pre-existing entry n<=base_n must not reconcile")
+  // Person-spoofed message with marker must NOT match find_echo_entry_after.
+  let _ = db.run("INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, at) VALUES (?1, 2, 'seq:2', 'message', 'person', 'spoof', ?2, 34)", [sql_db::int64_to_json(cm_tid), base_codec::json_str(posted_text)])
+  let spoof_echo = match find_echo_entry_after(db, sql_db::int64_to_json(cm_tid), 1L, ob_cm.id) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(spoof_echo.is_none(), "person-authored spoofed marker must never match echo")
+
+  // Genuine ownNotice at seq:22 reconciles outbox, persists proposal, creates 0 agent deliveries!
+  let deliv_before = match db.first("SELECT COUNT(*) AS c FROM deliveries WHERE thread = ?1", [sql_db::int64_to_json(cm_tid)]) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+  let rec_ok = match reconcile_notice_proposal_echo(db, "comma:cm-r15", "cm-r15", "TASK", "100.1", "seq:22", "s-cm", posted_text, 35L) { Ok(b) => b; Err(e) => panic(e.message) }
+  debug_assert(rec_ok, "genuine ownNotice must reconcile outbox")
+  let ob_after = match get_pending_proposal_outbox(db, sql_db::int64_to_json(cm_tid), "s-cm", "cm-put-p") { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(ob_after.is_none(), "ownNotice clears pending_proposals outbox")
+  let deliv_after = match db.first("SELECT COUNT(*) AS c FROM deliveries WHERE thread = ?1", [sql_db::int64_to_json(cm_tid)]) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+  debug_assert(deliv_after == deliv_before, "ownNotice must create 0 agent deliveries")
+  // Subsequent propose returns deduplicated hit with 0 extra posts!
+  let dedup_raw = match pm_propose_core(db, ev, locks, words, cloud, ws, "s-cm", args_cm, 36L, fn(_, _, _, _, _) {
+    post_count += 1
+    ExternalSendOutcome::Sent("seq:99")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) }) {
+    Ok(s) => s
+    Err(e) => panic(e)
+  }
+  let dedup_j = match base_codec::json_parse(dedup_raw) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(prop(dedup_j, "deduplicated") is Bool(true) && field(dedup_j, "id") == ob_cm.id && field(dedup_j, "ts") == "seq:22" && post_count == 1, "subsequent propose deduplicates with 0 extra posts")
+
+  // 3. R15: V1-only remote { v1m, c } 11-page altMarker multi-page resume!
+  let _ = db.run("INSERT INTO threads (surface, channel, thread_ts, created_by, created_at) VALUES ('slack:T1', 'C700', '1700.700', 'lin@example.com', 40)", [])
+  let slk_tid = match db.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => int_column(r, "id"); _ => 0L }
+  let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?1, 's-cm', 'slk-v1', 40)", [sql_db::int64_to_json(slk_tid)])
+  let args_v1 = base_codec::json_obj([("name", base_codec::json_str("v1-11p")), ("to", base_codec::json_str("C700/1700.700"))])
+  let mut v1_posts = 0
+  let _ = pm_propose_core(db, ev, locks, words, cloud, ws, "s-cm", args_v1, 50L, fn(_, _, _, _, _) {
+    v1_posts += 1
+    ExternalSendOutcome::Uncertain("v1 remote post lost receipt")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) })
+  let ob_v1 = match get_pending_proposal_outbox(db, sql_db::int64_to_json(slk_tid), "s-cm", "v1-11p") { Ok(Some(o)) => o; _ => panic("expected v1 outbox") }
+  let primary_m = "[#" + ob_v1.id + "]"
+  let alt_m = "#proposal=" + ob_v1.id
+  let v1_query = fn(marker : String, cur : Option[String]) -> Result[HistoryNoticeMatch, String] {
+    let idx = match cur { Some(s) => base_codec::parse_int64_str(s).unwrap_or(0L).to_int(); None => 0 }
+    if idx < 10 {
+      // Pages 0..9: noise only, return cursor="10", done=false
+      return Ok(HistoryNoticeMatch::{ ts: None, next_cursor: Some("10"), done: false })
+    }
+    // Page 10 (11th page): target has alt_m (#proposal=<id>), NOT primary_m
+    if marker == alt_m {
+      Ok(HistoryNoticeMatch::{ ts: Some("1700002011.000700"), next_cursor: None, done: true })
+    } else {
+      Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true })
+    }
+  }
+  let find_v1 = fn(_s : String, _c : String, _ch : String, _tt : String, _pid : String, _sec : Int64, cur : Option[String]) -> Result[HistoryNoticeMatch, String] {
+    v1_remote_find_notice(primary_m, alt_m, cur, v1_query)
+  }
+  // Retry #1: scans pages 0..9 with primary_m, persists { v1m: "[#<id>]", c: "10" }
+  let r1 = pm_propose_core(db, ev, locks, words, cloud, ws, "s-cm", args_v1, 51L, fn(_, _, _, _, _) { v1_posts += 1; ExternalSendOutcome::Sent("x") }, find_v1)
+  debug_assert(r1.is_err(), "retry 1 pauses after 10 pages")
+  let cur1 = match get_pending_proposal_outbox(db, sql_db::int64_to_json(slk_tid), "s-cm", "v1-11p") { Ok(Some(o)) => o.history_cursor.unwrap_or(""); _ => "" }
+  debug_assert(cur1.contains(primary_m) && cur1.contains("\"10\""), "cur1 persists primary_m + 10: " + cur1)
+  // Retry #2: finishes primary_m page 10 (done: true), switches to alt_m pages 0..9, persists { v1m: "#proposal=<id>", c: "10" }
+  let r2 = pm_propose_core(db, ev, locks, words, cloud, ws, "s-cm", args_v1, 52L, fn(_, _, _, _, _) { v1_posts += 1; ExternalSendOutcome::Sent("x") }, find_v1)
+  debug_assert(r2.is_err(), "retry 2 pauses after 10 pages on altMarker")
+  let cur2 = match get_pending_proposal_outbox(db, sql_db::int64_to_json(slk_tid), "s-cm", "v1-11p") { Ok(Some(o)) => o.history_cursor.unwrap_or(""); _ => "" }
+  debug_assert(cur2.contains(alt_m) && cur2.contains("\"10\""), "cur2 persists alt_m + 10: " + cur2)
+  // Retry #3: resumes alt_m at page 10, recovers ts & clears outbox with total posts = 1!
+  let r3_raw = match pm_propose_core(db, ev, locks, words, cloud, ws, "s-cm", args_v1, 53L, fn(_, _, _, _, _) { v1_posts += 1; ExternalSendOutcome::Sent("x") }, find_v1) {
+    Ok(s) => s
+    Err(e) => panic("retry 3 should recover: " + e)
+  }
+  let r3_j = match base_codec::json_parse(r3_raw) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(v1_posts == 1 && field(r3_j, "id") == ob_v1.id && field(r3_j, "ts") == "1700002011.000700", "retry 3 recovers ts with 0 extra posts")
+  let ob_v1_end = match get_pending_proposal_outbox(db, sql_db::int64_to_json(slk_tid), "s-cm", "v1-11p") { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(ob_v1_end.is_none(), "outbox cleared on recovery")
+
+  db.close()
+}
+
+test "parity(projects-jsonl-and-sync): handle_connect_inbound_in_db reconciles slack-own-notice and cross-connect slack-bot-notice with 0 deliveries" {
+  let dir = scratch("prop-live-own")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let db = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s.db; Err(e) => panic(e.message) }
+  let ev_bus = mk_test_member_events(dir, db)
+  let locks = KeyedLocks::new()
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let cloud = base_codec::json_obj([])
+
+  // Seed Slack session & thread owned by connect sl-a.
+  let _ = db.run("INSERT INTO sessions (key, connect, scope, runtime, model, profile, workspace, ws, created_by, token, created_at, last_active_at) VALUES ('s-sl', 'sl-a', 'thread', 'claude', 'claude-opus-4-6', 'cc', '/tmp', 'ws-1', 'lin@example.com', 'tok', 10, 10)", [])
+  let _ = db.run("INSERT INTO threads (surface, channel, thread_ts, created_by, created_at) VALUES ('slack:T1', 'C1', '1700.1', 'lin@example.com', 10)", [])
+  let tid = match db.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => int_column(r, "id"); _ => 0L }
+  let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?1, 's-sl', 'sl-a', 10)", [sql_db::int64_to_json(tid)])
+
+  // 1. Own-notice via handle_connect_inbound_in_db (real production entrypoint).
+  let mut posted_a = ""
+  let args_a = base_codec::json_obj([("name", base_codec::json_str("own-a")), ("to", base_codec::json_str("C1/1700.1"))])
+  let _ = pm_propose_core(db, ev_bus, locks, words, cloud, "ws-1", "s-sl", args_a, 20L, fn(_, _, _, _, txt) {
+    posted_a = txt
+    ExternalSendOutcome::Uncertain("socket drop")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) })
+  let own_ev = host_connects::ConnectInboundEvent::{
+    kind: "slack-own-notice", connect_id: "sl-a", workspace: "ws-1", surface: "slack:T1",
+    channel: "C1", thread_ts: "1700.1", message_ts: "1700.2", author: "U_BOT_A", text: posted_a,
+    attachments: None, is_mention: false, bind_runtime: "claude", bind_profile: "cc",
+    explicit_runtime: "", explicit_model: "", ack: None, files_json: "", quoted: "", from_bot: true,
+  }
+  let res_own = handle_connect_inbound_in_db(db, dir, Some("ws-1"), 25L, own_ev)
+  debug_assert(res_own == Ok(false), "slack-own-notice returns Ok(false) (no wake)")
+  debug_assert((match get_pending_proposal_outbox(db, sql_db::int64_to_json(tid), "s-sl", "own-a") { Ok(v) => v; Err(e) => panic(e.message) }).is_none(), "own-notice cleared outbox")
+  let deliv1 = match db.first("SELECT COUNT(*) AS c FROM deliveries WHERE thread = ?1", [sql_db::int64_to_json(tid)]) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+  debug_assert(deliv1 == 0L, "own-notice created 0 deliveries")
+
+  // 2. Cross-connect dual-bot echo (sl-a's bot seen through sl-b's socket) using in-memory `own_bots` + current `cfg_json`:
+  //    unknown external bot U_EVIL is ignored; deleted connect not in cfg_json is ignored;
+  //    unique active Slack connect sl-a reconciles sl-a's outbox with 0 deliveries!
+  let own_bots : Map[String, (String, String)] = Map::new()
+  own_bots.set("sl-a", ("BotA", "U_BOT_A"))
+  own_bots.set("sl-deleted", ("OldBot", "U_BOT_A"))
+  let cfg_active = base_codec::json_obj([
+    ("connects", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("sl-a")), ("kind", base_codec::json_str("slack"))]),
+      base_codec::json_obj([("id", base_codec::json_str("sl-b")), ("kind", base_codec::json_str("slack"))]),
+    ])),
+  ])
+  let mut posted_b = ""
+  let args_b = base_codec::json_obj([("name", base_codec::json_str("cross-b")), ("to", base_codec::json_str("C1/1700.1"))])
+  let _ = pm_propose_core(db, ev_bus, locks, words, cloud, "ws-1", "s-sl", args_b, 30L, fn(_, _, _, _, txt) {
+    posted_b = txt
+    ExternalSendOutcome::Uncertain("socket drop 2")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) })
+
+  let evil_ev = host_connects::ConnectInboundEvent::{
+    kind: "slack-bot-notice", connect_id: "sl-b", workspace: "ws-1", surface: "slack:T1",
+    channel: "C1", thread_ts: "1700.1", message_ts: "1700.3", author: "U_EVIL_BOT", text: posted_b,
+    attachments: None, is_mention: false, bind_runtime: "claude", bind_profile: "cc",
+    explicit_runtime: "", explicit_model: "", ack: None, files_json: "", quoted: "", from_bot: true,
+  }
+  debug_assert(handle_connect_inbound_in_db(db, dir, Some("ws-1"), 31L, evil_ev, own_bots=own_bots, cfg_json=cfg_active) == Ok(false), "evil bot ignored")
+  debug_assert((match get_pending_proposal_outbox(db, sql_db::int64_to_json(tid), "s-sl", "cross-b") { Ok(v) => v; Err(e) => panic(e.message) }).is_some(), "evil bot must NOT clear outbox")
+
+  let cross_ev = host_connects::ConnectInboundEvent::{
+    kind: "slack-bot-notice", connect_id: "sl-b", workspace: "ws-1", surface: "slack:T1",
+    channel: "C1", thread_ts: "1700.1", message_ts: "1700.4", author: "U_BOT_A", text: posted_b,
+    attachments: None, is_mention: false, bind_runtime: "claude", bind_profile: "cc",
+    explicit_runtime: "", explicit_model: "", ack: None, files_json: "", quoted: "", from_bot: true,
+  }
+  debug_assert(handle_connect_inbound_in_db(db, dir, Some("ws-1"), 32L, cross_ev, own_bots=own_bots, cfg_json=cfg_active) == Ok(false), "cross-connect bot-notice returns Ok(false)")
+  debug_assert((match get_pending_proposal_outbox(db, sql_db::int64_to_json(tid), "s-sl", "cross-b") { Ok(v) => v; Err(e) => panic(e.message) }).is_none(), "cross-connect unique active own bot reconciled sl-a outbox")
+  let deliv2 = match db.first("SELECT COUNT(*) AS c FROM deliveries WHERE thread = ?1", [sql_db::int64_to_json(tid)]) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+  debug_assert(deliv2 == 0L, "cross-connect reconciliation created 0 deliveries")
+
+  // 3. Routed connect `ownNotice` forwarding: `build_forward_connect_event` emits `{type:"ownNotice"}` and
+  //    peer `handle_remote_connect_event` reconciles the peer's outbox with 0 deliveries!
+  let mut posted_r = ""
+  let args_r = base_codec::json_obj([("name", base_codec::json_str("routed-own")), ("to", base_codec::json_str("C1/1700.1"))])
+  let _ = pm_propose_core(db, ev_bus, locks, words, cloud, "ws-1", "s-sl", args_r, 40L, fn(_, _, _, _, txt) {
+    posted_r = txt
+    ExternalSendOutcome::Uncertain("routed socket drop")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) })
+  let entry_r = host_connects::LiveConnectConfig::{
+    id: "sl-a", name: "sl-a", bot_name: "BotA", kind: "slack", workspace: "ws-1", enabled: true,
+    hub_transfer_pending: false, mode: "threads", require_mention: true,
+    bind_json: base_codec::json_null(), bind_runtime: "claude", bind_profile: "cc",
+    slack_app_token: "", slack_bot_token: "", feishu_app_id: "", feishu_app_secret: "",
+    feishu_domain: "", feishu_threads: false, feishu_direct_threads: false, feishu_bot_open_id: "",
+    comma_server: "", comma_token: "", comma_product: "", comma_tenant_name: "", comma_group_name: "",
+    group_server: "", group_relays: [], group_ips: [], group_key: "", group_code: "",
+    group_bound: "", group_bot_name: "", group_member_id: "", group_name: "",
+    weixin_bot_token: "", weixin_bot_id: "", weixin_user_id: "", weixin_base_url: "",
+    weixin_cdn_base_url: "", weixin_route_tag: "", weixin_bot_name: "", weixin_binding_id: "",
+    owner_email: "", starts_on: None, starts_on_stations: None, starts_on_auto: false,
+  }
+  let routed_ev = host_connects::ConnectInboundEvent::{
+    kind: "slack-own-notice", connect_id: "sl-a", workspace: "ws-1", surface: "slack:T1",
+    channel: "C1", thread_ts: "1700.1", message_ts: "1700.9", author: "U_BOT_A", text: posted_r,
+    attachments: None, is_mention: false, bind_runtime: "claude", bind_profile: "cc",
+    explicit_runtime: "", explicit_model: "", ack: None, files_json: "", quoted: "", from_bot: true,
+  }
+  let fwd_req = build_forward_connect_event("st-origin", "ws-1", entry_r, "U_BOT_A", routed_ev)
+  debug_assert(field(prop(fwd_req, "event"), "type") == "ownNotice", "forwarded slack-own-notice must have event.type=ownNotice")
+  let peer_res = handle_connect_event_db(db, dir, "st-origin", Some("ws-1"), 45L, "st-origin", "ws-1", fwd_req)
+  debug_assert(peer_res == Ok(false), "peer remote ownNotice returns Ok(false)")
+  debug_assert((match get_pending_proposal_outbox(db, sql_db::int64_to_json(tid), "s-sl", "routed-own") { Ok(v) => v; Err(e) => panic(e.message) }).is_none(), "routed ownNotice reconciled peer outbox")
+  let deliv3 = match db.first("SELECT COUNT(*) AS c FROM deliveries WHERE thread = ?1", [sql_db::int64_to_json(tid)]) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+  debug_assert(deliv3 == 0L, "routed ownNotice created 0 deliveries")
+
+  db.close()
+}
+
+test "parity(projects-jsonl-and-sync): comma_handle_self_session_msg, DB-reopen invalid_cursor recovery, and remote connect dispatch" {
+  let dir = scratch("prop-cm-remote")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let db_path = dir + "/stillfail.db"
+  let db = match station_store::Store::open(db_path) { Ok(s) => s.db; Err(e) => panic(e.message) }
+  let ev_bus = mk_test_member_events(dir, db)
+  let locks = KeyedLocks::new()
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let cloud = base_codec::json_obj([])
+
+  // 1. Comma task.put self-session replay helper (called inside handle_comma_put tx).
+  let _ = db.run("INSERT INTO sessions (key, connect, scope, runtime, model, profile, workspace, ws, created_by, token, created_at, last_active_at) VALUES ('s-cput', 'cm-1', 'thread', 'claude', 'claude-opus-4-6', 'cc', '/tmp', 'ws-1', 'lin@example.com', 'tok', 10, 10)", [])
+  let _ = db.run("INSERT INTO threads (surface, channel, thread_ts, created_by, created_at) VALUES ('comma:cm-1', 'TASK', 't-1', 'lin@example.com', 10)", [])
+  let tid = match db.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => int_column(r, "id"); _ => 0L }
+  let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?1, 's-cput', 'cm-1', 10)", [sql_db::int64_to_json(tid)])
+  let mut posted_cm = ""
+  let _ = pm_propose_core(db, ev_bus, locks, words, cloud, "ws-1", "s-cput", base_codec::json_obj([("name", base_codec::json_str("cm-self")), ("to", base_codec::json_str("TASK/t-1"))]), 20L, fn(_, _, _, _, txt) {
+    posted_cm = txt
+    ExternalSendOutcome::Uncertain("comma drop")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) })
+
+  // Wrong author.session is skipped without reconciling; own author.session without NOTICE_MARK skipped; own with NOTICE_MARK reconciles!
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let other_a = base_codec::json_obj([("session", base_codec::json_str("s-other"))])
+    let own_a = base_codec::json_obj([("session", base_codec::json_str("s-cput"))])
+    let msg_notice = base_codec::json_obj([("text", base_codec::json_str(posted_cm))])
+    let msg_plain = base_codec::json_obj([("text", base_codec::json_str(strip_notice_mark(posted_cm)))])
+    debug_assert(comma_handle_self_session_msg(t, tid, "cm-1", "s-cput", 20L, other_a, msg_notice, 21L)?, "other session skipped")
+    debug_assert(comma_handle_self_session_msg(t, tid, "cm-1", "s-cput", 21L, own_a, msg_plain, 22L)?, "own non-notice skipped")
+    Ok(())
+  })
+  debug_assert((match get_pending_proposal_outbox(db, sql_db::int64_to_json(tid), "s-cput", "cm-self") { Ok(v) => v; Err(e) => panic(e.message) }).is_some(), "still pending before genuine self-session notice")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let own_a = base_codec::json_obj([("session", base_codec::json_str("s-cput"))])
+    let msg_notice = base_codec::json_obj([("text", base_codec::json_str(posted_cm))])
+    debug_assert(comma_handle_self_session_msg(t, tid, "cm-1", "s-cput", 22L, own_a, msg_notice, 23L)?, "own notice skipped from normal insert")
+    Ok(())
+  })
+  debug_assert((match get_pending_proposal_outbox(db, sql_db::int64_to_json(tid), "s-cput", "cm-self") { Ok(v) => v; Err(e) => panic(e.message) }).is_none(), "comma self-session notice reconciled outbox")
+  let cm_author = match db.first("SELECT author FROM entries WHERE thread = ?1 AND ts = ?2", [sql_db::int64_to_json(tid), base_codec::json_str(host_connects::comma_seq_ts(22L))]) {
+    Ok(Some(r)) => text_column(r, "author")
+    _ => ""
+  }
+  debug_assert(cm_author == "stillfail:cm-1", "comma ownNotice entry author matches botUserId stillfail:cm-1, got " + cm_author)
+
+  // 2. DB-reopen invalid_cursor recovery: persist history_cursor, close & reopen DB, hit invalid_cursor -> clears cursor, next call recovers!
+  let args_cur = base_codec::json_obj([("name", base_codec::json_str("cur-reopen")), ("to", base_codec::json_str("TASK/t-1"))])
+  let _ = pm_propose_core(db, ev_bus, locks, words, cloud, "ws-1", "s-cput", args_cur, 40L, fn(_, _, _, _, _) {
+    ExternalSendOutcome::Uncertain("lost receipt")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }) })
+  let _ = pm_propose_core(db, ev_bus, locks, words, cloud, "ws-1", "s-cput", args_cur, 41L, fn(_, _, _, _, _) {
+    ExternalSendOutcome::Sent("never")
+  }, fn(_, _, _, _, _, _, _) { Ok(HistoryNoticeMatch::{ ts: None, next_cursor: Some("stale-c1"), done: false }) })
+  db.close()
+
+  let db2 = match station_store::Store::open(db_path) { Ok(s) => s.db; Err(e) => panic(e.message) }
+  let ev_bus2 = mk_test_member_events(dir, db2)
+  let ob_reopened = match get_pending_proposal_outbox(db2, sql_db::int64_to_json(tid), "s-cput", "cur-reopen") { Ok(Some(o)) => o; _ => panic("expected reopened outbox") }
+  debug_assert(ob_reopened.history_cursor == Some("stale-c1"), "cursor persisted across DB reopen")
+  let _ = pm_propose_core(db2, ev_bus2, locks, words, cloud, "ws-1", "s-cput", args_cur, 42L, fn(_, _, _, _, _) {
+    ExternalSendOutcome::Sent("never")
+  }, fn(_, _, _, _, _, _, cur) {
+    debug_assert(cur == Some("stale-c1"), "stale cursor handed in")
+    Err("slack conversations.replies: invalid_cursor")
+  })
+  let ob_cleared = match get_pending_proposal_outbox(db2, sql_db::int64_to_json(tid), "s-cput", "cur-reopen") { Ok(Some(o)) => o; _ => panic("expected outbox") }
+  debug_assert(ob_cleared.history_cursor.is_none(), "invalid_cursor cleared history_cursor to NULL")
+  let rec_ok = pm_propose_core(db2, ev_bus2, locks, words, cloud, "ws-1", "s-cput", args_cur, 43L, fn(_, _, _, _, _) {
+    ExternalSendOutcome::Sent("never")
+  }, fn(_, _, _, _, _, _, cur) {
+    debug_assert(cur.is_none(), "retry after invalid_cursor starts fresh with None cursor")
+    Ok(HistoryNoticeMatch::{ ts: Some("seq:99"), next_cursor: None, done: true })
+  })
+  debug_assert(rec_ok.is_ok(), "recovered after DB reopen + invalid_cursor reset")
+
+  // 3. Remote connect dispatch: `find_remote_proposal_history` intercepts remote connects (never falls through to local Slack API).
+  let rc_json = base_codec::json_obj([
+    ("rem-slk", base_codec::json_obj([
+      ("station", base_codec::json_str("st-remote")),
+      ("described", base_codec::json_obj([
+        ("workspace", base_codec::json_str("ws-1")),
+        ("kind", base_codec::json_str("slack")),
+        ("has", base_codec::json_arr([base_codec::json_str("findNoticeInHistory")])),
+      ])),
+    ])),
+    ("rem-no-op", base_codec::json_obj([
+      ("station", base_codec::json_str("st-remote")),
+      ("described", base_codec::json_obj([
+        ("workspace", base_codec::json_str("ws-1")),
+        ("kind", base_codec::json_str("slack")),
+        ("has", base_codec::json_arr([])),
+      ])),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(dir + "/remote-connects.json", base_codec::json_stringify(rc_json).to_bytes()), "write remote-connects.json")
+  match find_remote_proposal_history(None, dir, "ws-other", "slack:T1", "rem-slk", "C1", "1700.1", "prop-1", "[#prop-1]", "#proposal=prop-1", 100L, None) {
+    Some(Err(e)) => debug_assert(e.contains("workspace mismatch"), "workspace mismatch rejected: " + e)
+    _ => panic("expected workspace mismatch Err")
+  }
+  match find_remote_proposal_history(None, dir, "ws-1", "slack:T1", "rem-no-op", "C1", "1700.1", "prop-1", "[#prop-1]", "#proposal=prop-1", 100L, None) {
+    Some(Ok(m)) => debug_assert(m.done && m.ts.is_none(), "peer without findNoticeInHistory returns done=true")
+    _ => panic("expected Ok(done=true)")
+  }
+  match find_remote_proposal_history(None, dir, "ws-1", "slack:T1", "rem-slk", "C1", "1700.1", "prop-1", "[#prop-1]", "#proposal=prop-1", 100L, None) {
+    Some(Err(e)) => debug_assert(e.contains("mesh unavailable"), "remote connect enters mesh path, never local slack: " + e)
+    _ => panic("expected mesh unavailable Err")
+  }
+  debug_assert(find_remote_proposal_history(None, dir, "ws-1", "slack:T1", "local-slk", "C1", "1700.1", "prop-1", "[#prop-1]", "#proposal=prop-1", 100L, None).is_none(), "non-remote connect returns None to fall through to local surface")
+
+  db2.close()
+}

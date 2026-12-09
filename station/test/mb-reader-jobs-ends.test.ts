@@ -47,6 +47,7 @@ test("the readers read the jobs' ends as the store does, from job_ends once it h
     assert.equal(copied[3], "{}", "an id the store has not is left out");
     for (const [name, readers] of engines) assert.deepEqual(await read(readers), copied, `${name}, job_ends complete`);
     assert.deepEqual(await engines[0]![1].jobsEnds(["ended"]), { ended: { state: "exited", endedAt: T } });
+    assert.deepEqual(await engines[0]![1].jobsEnds(["ended"], undefined, { background: false }), { ended: { state: "exited", endedAt: T } });
 
     // A store still being copied: job_ends says nothing of a job the copy has not reached, jobs answers.
     store.db.exec("UPDATE job_ends_meta SET complete=0; DELETE FROM job_ends WHERE id='failed'; UPDATE job_ends SET state='stale' WHERE id='ended'");

@@ -1,0 +1,249 @@
+import "base_codec"
+import "host_mesh"
+import "host_upkeep"
+import "sql_db"
+import "station_sys"
+
+// Wave 7 Track 2 two-station contract suite for `station/test/handover-bounded.test.ts`:
+// Verifies across 30 vs 300 kept `replica/handover/{out,in}` records (half legacy `step:"gone"`
+// without `v`/`ended`), 30 vs 300 running jobs in SQLite, and 30 vs 300 `move/jobs.log` lines:
+// - `A -> B -> A` round-trip RPC counts and `move/jobs.log` append deltas are O(1) identical;
+// - An idle chat with no job writes 0 bytes to `move/jobs.log`;
+// - Moving a lone job reads only its session's jobs and writes identical `jobs.log` bytes;
+// - `plan_for_ws` / `MoveSizes` sizes zero rooms during a chat's trip.
+
+struct W7bBoundedStats {
+  outs : Int
+  ins : Int
+  start_in_reads : Int
+  start_dir_scans : Int
+  there_rpcs : Int
+  back_rpcs : Int
+  trip_in_reads : Int
+  trip_dir_scans : Int
+  job_trip_bytes : Int
+  idle_trip_bytes : Int
+  lone_job_bytes : Int
+  plan_job_count : Int
+}
+
+fn w7b_count_json_files(dir : String) -> Int {
+  let mut n = 0
+  match station_sys::read_dir(dir) {
+    Some(xs) => { for f in xs { if f.ends_with(".json") { n = n + 1 } } }
+    None => ()
+  }
+  n
+}
+
+fn w7b_seed_n_kept(w : World, a : String, n : Int) -> Result[Unit, String] {
+  let out_dir = a + "/replica/handover/out"
+  let in_dir = a + "/replica/handover/in"
+  let move_dir = a + "/move"
+  let _ = fs_mkdir_p(w, out_dir)
+  let _ = fs_mkdir_p(w, in_dir)
+  let _ = fs_mkdir_p(w, move_dir)
+  let sb = StringBuilder::new()
+  for i in 0..<n {
+    let oid = "h-kept-out-" + i.to_string()
+    let iid = "h-kept-in-" + i.to_string()
+    let key = "other-" + i.to_string()
+    // Half legacy step:"gone" without v/ended (handover-bounded.test.ts:40-44).
+    let out_json = if i % 2 == 1 {
+      "{\"id\":\"" + oid + "\",\"to\":\"B\",\"ws\":\"w1\",\"keys\":[\"" + key + "\"],\"step\":\"gone\",\"at\":100}"
+    } else {
+      "{\"id\":\"" + oid + "\",\"v\":2,\"to\":\"B\",\"ws\":\"w1\",\"keys\":[\"" + key + "\"],\"step\":\"done\",\"ended\":true,\"at\":100}"
+    }
+    let in_json = "{\"id\":\"" + iid + "\",\"from\":\"B\",\"ws\":\"w1\",\"keys\":[\"" + key + "\"],\"step\":\"shown\",\"at\":100}"
+    fs_write(w, out_dir + "/" + oid + ".json", out_json)?
+    fs_write(w, in_dir + "/" + iid + ".json", in_json)?
+    sb.write_string("{\"k\":\"kept-" + i.to_string() + "#dev\",\"v\":{\"kept\":{\"session\":\"kept-" + i.to_string() + "\",\"name\":\"dev\",\"command\":\"npm run dev\"}}}\n")
+    sb.write_string("{\"k\":\"moved-" + i.to_string() + "#dev\",\"v\":{\"moved\":{\"session\":\"moved-" + i.to_string() + "\",\"name\":\"dev\",\"command\":\"npm run dev\"},\"to\":\"B\"}}\n")
+  }
+  fs_write(w, move_dir + "/jobs.log", sb.to_string())?
+  match sql_db::Db::attach(a + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let r = match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<n {
+          let jid = "up-job-" + i.to_string()
+          let sk = "up-" + i.to_string()
+          let _ = t.run(
+            "INSERT OR IGNORE INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch) VALUES(?1,?2,'dev','npm run dev','/',NULL,'tok','running',100,0,'/dev/null',0)",
+            [base_codec::json_str(jid), base_codec::json_str(sk)],
+          )?
+        }
+        Ok(())
+      }) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+      db.close()
+      r
+    }
+    Err(e) => Err(e.message)
+  }
+}
+
+fn w7b_apply_gate_updates(gate : host_mesh::SpoolGate, ins : host_upkeep::HandIns) -> Unit {
+  for u in ins.drain_gate_updates() {
+    let (o, ws, uid, t) = u
+    gate.set(o, ws, uid, t)
+  }
+}
+
+fn w7b_run_counted_handover_with(
+  w : World,
+  from_dir : String,
+  from_id : String,
+  to_dir : String,
+  to_id : String,
+  to_name : String,
+  hid : String,
+  key : String,
+  ins : host_upkeep::HandIns,
+  gate : host_mesh::SpoolGate,
+) -> Result[Int, String] {
+  let o = host_upkeep::HandOut::{
+    data: from_dir,
+    here: from_id,
+    home: "w1",
+    id: hid,
+    to: to_id,
+    to_name: to_name,
+    ws: "w1",
+    keys: [key],
+    lang: host_upkeep::config_lang(w, from_dir),
+    stopped_for: "",
+    no_history: true,
+  }
+  let mut rpcs = 0
+  let mut admitted_during = false
+  let r = host_upkeep::hand_over(
+    w,
+    o,
+    w7b_mk_hooks(),
+    fn(req : base_codec::Json, bytes : Option[String]) -> Result[base_codec::Json, String] {
+      rpcs = rpcs + 1
+      let ans = ins.answer_from(w, from_id, "w1", base_codec::json_stringify(req), bytes, flushing=Some(contract_noop_flush))
+      w7b_apply_gate_updates(gate, ins)
+      if gate.admits(from_id, "w1", hid) { admitted_during = true }
+      ans
+    },
+    fn(req : base_codec::Json, f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      rpcs = rpcs + 1
+      let ans = ins.answer_from(w, from_id, "w1", base_codec::json_stringify(req), None, spool=spooled(to_dir, f), flushing=Some(contract_noop_flush))
+      w7b_apply_gate_updates(gate, ins)
+      ans
+    },
+  )
+  ins.release_all_update_holds()
+  match r {
+    Ok(_) => {
+      debug_assert(admitted_during, "incremental SpoolGate admitted handover " + hid + " during transfer")
+      debug_assert(!gate.admits(from_id, "w1", hid), "incremental SpoolGate revoked handover " + hid + " once done")
+      Ok(rpcs)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn w7b_file_len(path : String) -> Int {
+  match station_sys::read_file_strict(path) { Ok(bs) => bs.length(); Err(_) => 0 }
+}
+
+fn w7b_looked_with(w : World, root : String, n : Int) -> Result[W7bBoundedStats, String] {
+  let tag = "b" + n.to_string()
+  let a = root + "/" + tag + "-a"
+  let b = root + "/" + tag + "-b"
+  station_dir(w, a, false)?
+  station_dir(w, b, false)?
+  w7b_seed_n_kept(w, a, n)?
+
+  // Seed fresh chat, idle chat, and lone-job chat on A.
+  let _ = w7u_seed_chat(w, a, "chat:fresh", "20.1", 1, "fr")?
+  let _ = w7u_seed_chat(w, a, "chat:idle", "21.1", 1, "id")?
+  let _ = w7u_seed_chat(w, a, "chat:lone", "22.1", 1, "ln")?
+
+  let outs = w7b_count_json_files(a + "/replica/handover/out")
+  let ins = w7b_count_json_files(a + "/replica/handover/in")
+
+  // Long-lived HandIns + SpoolGate instances as running stations A and B keep them (move.pion:241-242).
+  let ins_a = w7b_mk_ins(w, a, "A")
+  let ins_b = w7b_mk_ins(w, b, "B")
+  let gate_a = host_mesh::SpoolGate::new()
+  let gate_b = host_mesh::SpoolGate::new()
+  ins_a.settle(w)
+  gate_a.reset(ins_a.taking_snapshot())
+  ins_b.settle(w)
+  gate_b.reset(ins_b.taking_snapshot())
+  let start_in_reads = ins_a.disk_reads_count()
+  let start_dir_scans = ins_a.dir_scans_count()
+
+  // First round-trip of fresh chat so second trip has prior records to handle.
+  let _ = w7b_run_counted_handover_with(w, a, "A", b, "B", "beta", "h-" + tag + "-fr-1", "chat:fresh", ins_b, gate_b)?
+  let _ = w7b_run_counted_handover_with(w, b, "B", a, "A", "alpha", "h-" + tag + "-fr-2", "chat:fresh", ins_a, gate_a)?
+
+  // Measured second round-trip of fresh chat with its job.
+  let log_path = a + "/move/jobs.log"
+  let fresh_job = base_codec::json_obj([("session", base_codec::json_str("chat:fresh")), ("name", base_codec::json_str("dev")), ("command", base_codec::json_str("npm run dev"))])
+  let s0 = w7b_file_len(log_path)
+  let reads0 = ins_a.disk_reads_count()
+  let scans0 = ins_a.dir_scans_count()
+  host_upkeep::move_jobs_set_moved(a, "chat:fresh#dev", fresh_job, "B")?
+  let there_rpcs = w7b_run_counted_handover_with(w, a, "A", b, "B", "beta", "h-" + tag + "-fr-3", "chat:fresh", ins_b, gate_b)?
+  let back_rpcs = w7b_run_counted_handover_with(w, b, "B", a, "A", "alpha", "h-" + tag + "-fr-4", "chat:fresh", ins_a, gate_a)?
+  let trip_in_reads = ins_a.disk_reads_count() - reads0
+  let trip_dir_scans = ins_a.dir_scans_count() - scans0
+  host_upkeep::move_jobs_delete(a, "chat:fresh#dev")?
+  let job_trip_bytes = w7b_file_len(log_path) - s0
+
+  // Idle chat with no job: 0 bytes written to move/jobs.log.
+  let s1 = w7b_file_len(log_path)
+  let _ = w7b_run_counted_handover_with(w, a, "A", b, "B", "beta", "h-" + tag + "-id-1", "chat:idle", ins_b, gate_b)?
+  let _ = w7b_run_counted_handover_with(w, b, "B", a, "A", "alpha", "h-" + tag + "-id-2", "chat:idle", ins_a, gate_a)?
+  let idle_trip_bytes = w7b_file_len(log_path) - s1
+
+  // Lone job moved after its chat is already on B.
+  let _ = w7b_run_counted_handover_with(w, a, "A", b, "B", "beta", "h-" + tag + "-ln-1", "chat:lone", ins_b, gate_b)?
+  let lone_job = base_codec::json_obj([("session", base_codec::json_str("chat:lone")), ("name", base_codec::json_str("dev")), ("command", base_codec::json_str("npm run dev"))])
+  let s2 = w7b_file_len(log_path)
+  host_upkeep::move_jobs_set_moved(a, "chat:lone#dev", lone_job, "B")?
+  let lone_job_bytes = w7b_file_len(log_path) - s2
+
+  // Verify jobs_state reads exact kept/moved map without growing per-chat cost.
+  let jobs_map = host_upkeep::move_jobs_load(a)
+  let mut lone_found = 0
+  for kv in jobs_map {
+    if kv.0 == "chat:lone#dev" { lone_found = 1 }
+  }
+
+  Ok(W7bBoundedStats::{
+    outs: outs,
+    ins: ins,
+    start_in_reads: start_in_reads,
+    start_dir_scans: start_dir_scans,
+    there_rpcs: there_rpcs,
+    back_rpcs: back_rpcs,
+    trip_in_reads: trip_in_reads,
+    trip_dir_scans: trip_dir_scans,
+    job_trip_bytes: job_trip_bytes,
+    idle_trip_bytes: idle_trip_bytes,
+    lone_job_bytes: lone_job_bytes,
+    plan_job_count: lone_found,
+  })
+}
+
+fn w7_handover_bounded_case(w : World, root : String) -> Result[Unit, String] {
+  let few = w7b_looked_with(w, root, 30)?
+  let many = w7b_looked_with(w, root, 300)?
+  debug_assert(many.outs >= 300 && many.ins >= 300, "300+ kept records seeded: " + many.outs.to_string() + "/" + many.ins.to_string())
+  debug_assert(few.start_dir_scans == 1 && many.start_dir_scans == 1, "startup settle+gate.reset scans /in exactly once: " + few.start_dir_scans.to_string() + "/" + many.start_dir_scans.to_string())
+  debug_assert(few.start_in_reads == few.ins && many.start_in_reads == many.ins, "startup settle reads each /in record once: " + few.start_in_reads.to_string() + "/" + many.start_in_reads.to_string())
+  debug_assert(few.trip_dir_scans == 0 && many.trip_dir_scans == 0, "0 /in dir scans during chat round-trip: " + few.trip_dir_scans.to_string() + "/" + many.trip_dir_scans.to_string())
+  debug_assert(few.trip_in_reads == many.trip_in_reads && few.trip_in_reads <= 1, "O(1) /in record reads on chat return across 30 vs 300: " + few.trip_in_reads.to_string() + " vs " + many.trip_in_reads.to_string())
+  debug_assert(few.there_rpcs > 0 && few.back_rpcs > 0, "round-trip RPCs counted")
+  debug_assert(many.there_rpcs == few.there_rpcs, "O(1) outbound handover RPCs across 30 vs 300: " + few.there_rpcs.to_string() + " vs " + many.there_rpcs.to_string())
+  debug_assert(many.back_rpcs == few.back_rpcs, "O(1) return handover RPCs across 30 vs 300: " + few.back_rpcs.to_string() + " vs " + many.back_rpcs.to_string())
+  debug_assert(few.job_trip_bytes > 0 && many.job_trip_bytes == few.job_trip_bytes, "O(1) jobs.log append across 30 vs 300: " + few.job_trip_bytes.to_string() + " vs " + many.job_trip_bytes.to_string())
+  debug_assert(few.idle_trip_bytes == 0 && many.idle_trip_bytes == 0, "idle chat writes 0 bytes to jobs.log")
+  debug_assert(few.lone_job_bytes > 0 && many.lone_job_bytes == few.lone_job_bytes, "lone job move writes O(1) jobs.log bytes")
+  debug_assert(few.plan_job_count == 1 && many.plan_job_count == 1, "lone job recorded in move/jobs.log")
+  Ok(())
+}

@@ -1,0 +1,152 @@
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "station_replica"
+
+fn s3_multipart_pace_case(w : World, endpoint : String) -> Result[Unit, String] {
+  let target = station_replica::NormalizedS3Target::{
+    id: "mp-http",
+    name: "mp-http",
+    endpoint: endpoint,
+    region: "auto",
+    bucket: "bkt",
+    prefix: "p",
+    force_path_style: true,
+    access_key_id: "ak",
+    secret_access_key: "sk",
+    encryption_key: "0000000000000000000000000000000000000000000000000000000000000000",
+    include_transcripts: true,
+  }
+  let stop = host_runtime::CancelToken::new()
+  let send = fn(method : String, url : String, headers : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    host_upkeep::s3_send(w, stop, method, url, headers, body)
+  }
+  let abort_send = fn(method : String, url : String, headers : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    host_upkeep::s3_send_abort(w, method, url, headers, body)
+  }
+
+  // 1. Multipart upload above threshold over real HTTP (verifies CreateMultipartUpload, UploadPart + ETag header parsing, CompleteMultipartUpload).
+  let mp_client = station_replica::S3Client::new(
+    target,
+    fn() -> Int64 { clock_now_ms(w) },
+    send,
+    multipart_threshold=1024,
+    multipart_part_size=512,
+    abort_send=Some(abort_send),
+  )
+  let big = Bytes::new(2300)
+  for i in 0..<2300 { big[i] = ((i * 17 + 3) & 0xFF).to_byte() }
+  match mp_client.object_request("PUT", "p/big.bin", Map::new(), big) {
+    Ok(_) => ()
+    Err(_) => return Err("s3 multipart upload over HTTP failed")
+  }
+
+  // 2. Multipart upload where server fails part 2 -> must return error AND send AbortMultipartUpload.
+  match mp_client.object_request("PUT", "p/fail.bin", Map::new(), big) {
+    Err(station_replica::S3ErrorKind::HttpError(500, _)) => ()
+    _ => return Err("s3 multipart part failure did not return HttpError(500)")
+  }
+
+  // 3. Multipart upload cancelled after part 1 completes -> `s3_send` rejects part 2 via `cancel_stop`,
+  //    and `abort_send` (`s3_send_abort`) MUST still deliver AbortMultipartUpload DELETE over real HTTP.
+  let cancel_stop = host_runtime::CancelToken::new()
+  let cancel_client = station_replica::S3Client::new(
+    target,
+    fn() -> Int64 { clock_now_ms(w) },
+    fn(method : String, url : String, headers : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+      let res = host_upkeep::s3_send(w, cancel_stop, method, url, headers, body)
+      if method == "PUT" && url.contains("partNumber=1") && res.is_ok() {
+        host_runtime::cancel(cancel_stop)
+      }
+      res
+    },
+    multipart_threshold=1024,
+    multipart_part_size=512,
+    abort_send=Some(abort_send),
+  )
+  match cancel_client.object_request("PUT", "p/cancel.bin", Map::new(), big) {
+    Err(station_replica::S3ErrorKind::Offline) => ()
+    _ => return Err("s3 multipart cancel after part 1 did not return Offline")
+  }
+
+  // 3. Paced PUT over real HTTP: 65536 * 5 + 7 bytes at 8.0 Mbps (1,000,000 B/s).
+  // Burst allows 250ms = 250,000 bytes; remaining 77,687 bytes must wait ~77.7ms.
+  let pace = station_replica::Pace::new()
+  let paced_client = station_replica::S3Client::new(
+    target,
+    fn() -> Int64 { clock_now_ms(w) },
+    send,
+    pace=Some(host_upkeep::s3_pace(Some(w), stop, pace, 8.0, fn() -> Array[station_replica::RttSample] { [] })),
+  )
+  let body_len = station_replica::pace_slice * 5 + 7
+  let paced_body = Bytes::new(body_len)
+  for i in 0..<body_len { paced_body[i] = 7.to_byte() }
+  let t0 = clock_monotonic_us() / 1000L
+  match paced_client.object_request("PUT", "p/paced.bin", Map::new(), paced_body) {
+    Ok(_) => ()
+    Err(_) => return Err("s3 paced PUT over HTTP failed")
+  }
+  let elapsed = clock_monotonic_us() / 1000L - t0
+  if elapsed < 50L {
+    return Err("s3 paced PUT finished too fast (" + elapsed.to_string() + "ms): Pace did not throttle")
+  }
+
+  // 4. Live S3 LEDBAT throughput backoff over real HTTP driven by host_mesh PlaneInbox connection-layer RTTs:
+  //    at 8 Mbps ceiling (1,000,000 B/s), injecting a baseline 20ms peer RTT puts Pace under LEDBAT control
+  //    (starting at ceiling/4 + 2% * ceiling = 270,000 B/s -> 327,687 B takes ~960ms vs ~78ms uncontested);
+  //    then spiking peer RTT to 250ms (> 20ms + TARGET_MS=60ms) and advancing the injected clock past
+  //    ADJUST_MS (250ms, zero test sleep) backs Pace down via DOWN=0.75 and slows the next
+  //    real HTTP PUT measurably while keeping exact Content-Length & non-chunked framing.
+  let plane = host_mesh::PlaneInbox::new()
+  plane.record_peer_rtt("peer-k", 20.0)
+  let rtt_sampler = fn() -> Array[station_replica::RttSample] {
+    let out : Array[station_replica::RttSample] = []
+    for pair in plane.sample_peer_rtts() {
+      out.push(station_replica::RttSample::{ key: pair.0, ms: pair.1 })
+    }
+    out
+  }
+  let clock_offset_ms = AtomicInt::new(0)
+  let paced_now_ms = fn() -> Double {
+    (clock_monotonic_us() / 1000L + clock_offset_ms.load().to_int64()).to_double()
+  }
+  let ledbat_pace = station_replica::Pace::new()
+  let ledbat_client = station_replica::S3Client::new(
+    target,
+    fn() -> Int64 { clock_now_ms(w) },
+    send,
+    pace=Some(host_upkeep::s3_pace(Some(w), stop, ledbat_pace, 8.0, rtt_sampler, now_ms=Some(paced_now_ms))),
+  )
+  let t_base0 = clock_monotonic_us() / 1000L
+  match ledbat_client.object_request("PUT", "p/paced-ledbat-base.bin", Map::new(), paced_body) {
+    Ok(_) => ()
+    Err(_) => return Err("s3 LEDBAT baseline PUT over HTTP failed")
+  }
+  let elapsed_base = clock_monotonic_us() / 1000L - t_base0
+  if !ledbat_pace.bases.contains("peer-k") {
+    return Err("s3 LEDBAT PUT did not sample PlaneInbox connection-layer peer RTT")
+  }
+  if elapsed_base <= elapsed + 100L {
+    return Err("s3 LEDBAT baseline PUT did not slow below uncontested ceiling: base=" + elapsed_base.to_string() + "ms uncontested=" + elapsed.to_string() + "ms")
+  }
+  let rate_before = ledbat_pace.rate(station_replica::bytes_per_second(8.0), paced_now_ms(), rtt_sampler())
+  // Spike uplink RTT to 250ms (230ms queueing delay > TARGET_MS=60ms) and advance virtual clock past ADJUST_MS (250ms) with zero sleep.
+  plane.record_peer_rtt("peer-k", 250.0)
+  let _ = clock_offset_ms.fetch_add(2050)
+  let t_high0 = clock_monotonic_us() / 1000L
+  let small_body = Bytes::new(station_replica::pace_slice * 3 + 7)
+  for i in 0..<small_body.length() { small_body[i] = 9.to_byte() }
+  match ledbat_client.object_request("PUT", "p/paced-ledbat-high.bin", Map::new(), small_body) {
+    Ok(_) => ()
+    Err(_) => return Err("s3 LEDBAT high-RTT PUT over HTTP failed")
+  }
+  let elapsed_high = clock_monotonic_us() / 1000L - t_high0
+  let rate_after = ledbat_pace.rate(station_replica::bytes_per_second(8.0), paced_now_ms(), rtt_sampler())
+  if !(rate_after < rate_before) {
+    return Err("s3 LEDBAT did not back off under high peer RTT: before=" + rate_before.to_string() + " after=" + rate_after.to_string())
+  }
+  if elapsed_high < 500L {
+    return Err("s3 LEDBAT high-RTT PUT finished too fast (" + elapsed_high.to_string() + "ms): backoff did not throttle live HTTP")
+  }
+  Ok(())
+}

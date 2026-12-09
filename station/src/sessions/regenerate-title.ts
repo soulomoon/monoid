@@ -2,6 +2,7 @@
 // chat agent's running turn, its waiting state, or the files it is working on.
 import { randomUUID } from "node:crypto";
 import { wall } from "../ops/fibers.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 import type { AgentSession, RuntimeEvent } from "../agents/runtime.ts";
 import type { SessionRow } from "../store/rows.ts";
 import type { Hub } from "./hub.ts";
@@ -11,9 +12,10 @@ import { pickAgySmallModel } from "./selection-intent.ts";
 import { completeTitle, titleCompletion } from "./title-completion.ts";
 
 export type TitleProblem = "noAgent" | "unsupported" | "empty" | "failed" | "changed" | "timeout";
-export class TitleError extends Error {
+/// (its code is `station.title.<problem>`; the words are said in the asker's language where it is answered, routes/hub.ts)
+export class TitleError extends CodedRefusal {
   readonly problem: TitleProblem;
-  constructor(problem: TitleProblem) { super(problem); this.problem = problem; }
+  constructor(problem: TitleProblem) { super(problem, { errorCode: code(`station.title.${problem}`) }); this.problem = problem; }
 }
 
 // Requests of the same chat are ordered. A slower result cannot replace a later request's result.

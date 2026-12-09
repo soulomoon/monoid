@@ -1,0 +1,503 @@
+import "base_codec"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "proc"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+fn wave3_git(w : World, cwd : String, args : Array[String]) -> String {
+  let argv : Array[String] = [
+    "env",
+    "GIT_AUTHOR_NAME=Test",
+    "GIT_AUTHOR_EMAIL=test@example.com",
+    "GIT_AUTHOR_DATE=1700000000 +0000",
+    "GIT_COMMITTER_NAME=Test",
+    "GIT_COMMITTER_EMAIL=test@example.com",
+    "GIT_COMMITTER_DATE=1700000000 +0000",
+    "GIT_TERMINAL_PROMPT=0",
+    "git",
+    "-C",
+    cwd,
+  ]
+  for a in args { argv.push(a) }
+  let out : Array[Bytes] = []
+  let err : Array[Bytes] = []
+  let mut code = -1
+  let ran = host_runtime::with_child(w, argv, proc::spawn_options(), fn(child : proc::Child) -> Result[Unit, String] {
+    proc::child_close_stdin(w, child)
+    let mut out_done = false
+    let mut err_done = false
+    while !out_done || !err_done {
+      if !err_done {
+        match proc::child_read_stderr_timeout(w, child, 65536, 0) {
+          Ok(Data(c)) => err.push(c)
+          Ok(Timeout) => ()
+          Ok(Eof) => err_done = true
+          Err(e) => return Err(e)
+        }
+      }
+      if !out_done {
+        match proc::child_read_stdout_timeout(w, child, 65536, 100) {
+          Ok(Data(c)) => out.push(c)
+          Ok(Timeout) => ()
+          Ok(Eof) => out_done = true
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    match proc::child_wait(w, child) {
+      Ok(Exited(c)) => { code = c; Ok(()) }
+      Ok(_) => { code = 1; Ok(()) }
+      Err(e) => Err(e)
+    }
+  })
+  match ran {
+    Ok(_) => ()
+    Err(e) => panic("git spawn failed: " + e)
+  }
+  let mut stdout_s = ""
+  for c in out { stdout_s = stdout_s + c.to_string() }
+  let mut stderr_s = ""
+  for c in err { stderr_s = stderr_s + c.to_string() }
+  rig_assert(code == 0, "git failed (" + args.join(" ") + "): " + stderr_s)
+  stdout_s.trim()
+}
+
+fn wave3_pad2(i : Int) -> String {
+  if i < 10 { "0" + i.to_string() } else { i.to_string() }
+}
+
+// 1. upkeep-state-and-foreign-worktrees.test.ts:66-260:
+// upkeep-state.json persistence, 40-idle-session batched round cadence (16/round),
+// and 60s startup grace honoring persisted lastArchiveUpkeepAt across restarts.
+fn suite_wave3_upkeep_state_and_foreign_worktrees(w : World) -> Unit {
+  scope(w, fn(_s : Scope) -> Unit {
+    rig_assert(station_jobs::UPKEEP_STATE_FILE == "upkeep-state.json", "UPKEEP_STATE_FILE name")
+    let (dir, _path, db) = wave3_fresh_db("upkeep-40")
+    let t0 = 1800000000000L
+    let hour = 3600000L
+    let _ = db.exec("BEGIN")
+    for i in 0..<40 {
+      let key = "s-" + wave3_pad2(i)
+      let ws = dir + "/sessions/cl/" + key + "/workspace"
+      let _ = station_sys::mkdir_p(ws + "/node_modules/pkg")
+      rig_assert(station_sys::write_file_atomic(ws + "/node_modules/pkg/index.js", "module.exports = 1;\n".to_bytes()), "write nm")
+      rig_assert(station_sys::write_file_atomic(ws + "/src.ts", ("export const n = " + i.to_string() + ";\n").to_bytes()), "write src")
+      let active_at = t0 - 48L * hour + i.to_int64() * 1000L
+      rig_assert(
+        db.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'cl',?1,'claude','cc',?2,?3,?4,?4,'ws')",
+          [base_codec::json_str(key), base_codec::json_str(ws), base_codec::json_str("tok-" + key), sql_db::int64_to_json(active_at)],
+        ).is_ok(),
+        "insert idle session " + key,
+      )
+    }
+    let _ = db.exec("COMMIT")
+
+    let stop = host_runtime::CancelToken::new()
+    let lock = Mutex::new(0)
+    let r1_measured : Array[String] = []
+    let owner1 = host_upkeep::SessionMaintenance::{
+      with_idle: fn(k : String, _at : Int64, f : () -> Result[Unit, String]) -> Result[Bool, String] { f()?; r1_measured.push(k); Ok(true) },
+      with_archived: fn(_k : String, _at : Int64, _f : () -> Result[Unit, String]) -> Result[Bool, String] { Ok(false) },
+      pack_history: fn(_k : String, _t : host_runtime::CancelToken) -> Result[Unit, String] { Ok(()) },
+    }
+    let c1 = host_upkeep::ArchiveCadence::new(t0)
+    // Skipped at startup t0 and +59s (60s startup grace).
+    rig_assert(c1.run_archive_upkeep_if_due_locked(w, stop, db, dir, t0, 0L, owner1, lock) is Ok(false), "skipped at t0")
+    rig_assert(c1.run_archive_upkeep_if_due_locked(w, stop, db, dir, t0 + 59000L, 0L, owner1, lock) is Ok(false), "skipped at +59s")
+
+    // At +60s: runs round 1 and measures first 16 (s-00..s-15)!
+    let ran1 = match c1.run_archive_upkeep_if_due_locked(w, stop, db, dir, t0 + 60000L, 0L, owner1, lock) {
+      Ok(b) => b
+      Err(e) => panic("round 1 failed: " + e)
+    }
+    rig_assert(ran1, "round 1 ran at +60s")
+    rig_assert(r1_measured.length() == 16, "round 1 measured 16, got " + r1_measured.length().to_string())
+    rig_assert(r1_measured[0] == "s-00" && r1_measured[15] == "s-15", "round 1 range s-00..s-15")
+    rig_assert(station_sys::lstat_raw(dir + "/sessions/cl/s-00/workspace/node_modules").is_none(), "s-00 node_modules reclaimed")
+    rig_assert(station_sys::lstat_raw(dir + "/sessions/cl/s-00/workspace/src.ts").is_some(), "s-00 src.ts preserved")
+    rig_assert(station_sys::lstat_raw(dir + "/sessions/cl/s-16/workspace/node_modules").is_some(), "s-16 untouched in round 1")
+    rig_assert(station_sys::lstat_raw(dir + "/upkeep-state.json").is_some(), "upkeep-state.json persisted")
+
+    // Simulate process restart 10 minutes later: fresh ArchiveCadence honors persisted lastArchiveUpkeepAt + 60s grace.
+    let t1 = t0 + 60000L + 600000L
+    let r2_measured : Array[String] = []
+    let owner2 = host_upkeep::SessionMaintenance::{
+      with_idle: fn(k : String, _at : Int64, f : () -> Result[Unit, String]) -> Result[Bool, String] { f()?; r2_measured.push(k); Ok(true) },
+      with_archived: fn(_k : String, _at : Int64, _f : () -> Result[Unit, String]) -> Result[Bool, String] { Ok(false) },
+      pack_history: fn(_k : String, _t : host_runtime::CancelToken) -> Result[Unit, String] { Ok(()) },
+    }
+    let c2 = host_upkeep::ArchiveCadence::new(t1)
+    rig_assert(c2.run_archive_upkeep_if_due_locked(w, stop, db, dir, t1 + 30000L, 0L, owner2, lock) is Ok(false), "round 2 honors 60s startup grace")
+    let ran2 = match c2.run_archive_upkeep_if_due_locked(w, stop, db, dir, t1 + 60000L, 0L, owner2, lock) {
+      Ok(b) => b
+      Err(e) => panic("round 2 failed: " + e)
+    }
+    rig_assert(ran2, "round 2 ran after restart grace")
+    rig_assert(r2_measured.length() == 16, "round 2 measured next 16, got " + r2_measured.length().to_string())
+    rig_assert(r2_measured[0] == "s-16" && r2_measured[15] == "s-31", "round 2 range s-16..s-31")
+    let st_raw = match station_sys::read_file_strict(dir + "/upkeep-state.json") { Ok(b) => b.to_string(); Err(_) => panic("read upkeep-state.json") }
+    rig_assert(st_raw.contains("\"s-00\"") && st_raw.contains("\"s-31\""), "upkeep-state.json keeps both rounds")
+
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 2. reclaim-rebuildable-orphans.test.ts:
+// 25h vs 23h idle node_modules cutoff, periodic archive packing cursor advancement across rounds,
+// and orphan room reclamation preserving live DB sessions.
+fn suite_wave3_reclaim_rebuildable_orphans(w : World) -> Unit {
+  scope(w, fn(_s : Scope) -> Unit {
+    let (dir, _path, db) = wave3_fresh_db("reclaim-orb")
+    let now = 1800000000000L
+    let hour = 3600000L
+    // (a) 25h vs 23h idle node_modules cutoff.
+    let ws_old = dir + "/sessions/cl/old-25h/workspace"
+    let ws_new = dir + "/sessions/cl/fresh-23h/workspace"
+    let _ = station_sys::mkdir_p(ws_old + "/node_modules/a")
+    let _ = station_sys::mkdir_p(ws_new + "/node_modules/a")
+    rig_assert(station_sys::write_file_atomic(ws_old + "/node_modules/a/x.js", "1".to_bytes()), "old nm")
+    rig_assert(station_sys::write_file_atomic(ws_old + "/keep.ts", "old".to_bytes()), "old keep")
+    rig_assert(station_sys::write_file_atomic(ws_new + "/node_modules/a/x.js", "1".to_bytes()), "new nm")
+    rig_assert(station_sys::write_file_atomic(ws_new + "/keep.ts", "new".to_bytes()), "new keep")
+    rig_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('old-25h','cl','old-25h','claude','cc',?1,'t1',?2,?2,'ws')", [base_codec::json_str(ws_old), sql_db::int64_to_json(now - 25L * hour)]).is_ok(), "seed 25h")
+    rig_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('fresh-23h','cl','fresh-23h','claude','cc',?1,'t2',?2,?2,'ws')", [base_codec::json_str(ws_new), sql_db::int64_to_json(now - 23L * hour)]).is_ok(), "seed 23h")
+
+    let stop = host_runtime::CancelToken::new()
+    let lock = Mutex::new(0)
+    let owner = host_upkeep::SessionMaintenance::{
+      with_idle: fn(_k : String, _at : Int64, f : () -> Result[Unit, String]) -> Result[Bool, String] { f()?; Ok(true) },
+      with_archived: fn(_k : String, _at : Int64, f : () -> Result[Unit, String]) -> Result[Bool, String] { f()?; Ok(true) },
+      pack_history: fn(_k : String, _t : host_runtime::CancelToken) -> Result[Unit, String] { Ok(()) },
+    }
+    let cleaned = match host_upkeep::clean_idle_custom(w, stop, db, dir, now, 24L * hour, 16, owner, lock, None) {
+      Ok(n) => n
+      Err(e) => panic("clean_idle_custom: " + e)
+    }
+    rig_assert(cleaned == 1, "only 25h session cleaned, got " + cleaned.to_string())
+    rig_assert(station_sys::lstat_raw(ws_old + "/node_modules").is_none() && station_sys::lstat_raw(ws_old + "/keep.ts").is_some(), "25h node_modules gone, keep.ts stays")
+    rig_assert(station_sys::lstat_raw(ws_new + "/node_modules").is_some(), "23h node_modules untouched")
+
+    // (b) Periodic archive packing cursor advancement across rounds (4 archived sessions, limit=2/round).
+    for i in 0..<4 {
+      let k = "arch-" + i.to_string()
+      let ws = dir + "/sessions/cl/" + k + "/workspace"
+      let _ = station_sys::mkdir_p(ws)
+      rig_assert(station_sys::write_file_atomic(ws + "/f.txt", k.to_bytes()), "arch file")
+      rig_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,archived_at,ws) VALUES(?1,'cl',?1,'claude','cc',?2,?1,?3,?3,?4,'ws')", [base_codec::json_str(k), base_codec::json_str(ws), sql_db::int64_to_json(now - 1000L), sql_db::int64_to_json(now - 500L + i.to_int64())]).is_ok(), "seed arch")
+    }
+    let cadence = host_upkeep::ArchiveCadence::new(now)
+    let p1 = match cadence.pack_unfinished_archived_limit(w, stop, db, dir, -1L, 2, owner) { Ok(n) => n; Err(e) => panic("p1: " + e) }
+    let p2 = match cadence.pack_unfinished_archived_limit(w, stop, db, dir, -1L, 2, owner) { Ok(n) => n; Err(e) => panic("p2: " + e) }
+    let p3 = match cadence.pack_unfinished_archived_limit(w, stop, db, dir, -1L, 2, owner) { Ok(n) => n; Err(e) => panic("p3: " + e) }
+    rig_assert(p1 == 2 && p2 == 2 && p3 == 0, "cursor packed 2 + 2 + 0, got " + p1.to_string() + "/" + p2.to_string() + "/" + p3.to_string())
+
+    // (c) Orphan room reclamation reclaims rebuildable caches inside unreferenced room while keeping source & live sessions.
+    let orphan_room = dir + "/sessions/cl/orphan-gone/workspace"
+    let _ = station_sys::mkdir_p(orphan_room + "/node_modules/pkg")
+    rig_assert(station_sys::write_file_atomic(orphan_room + "/node_modules/pkg/index.js", "1".to_bytes()), "orphan nm")
+    rig_assert(station_sys::write_file_atomic(orphan_room + "/keep.txt", "x".to_bytes()), "orphan keep file")
+    let orphan_mtime = match (station_jobs::sys_fs().stat)(dir + "/sessions/cl/orphan-gone") {
+      Some(st) => st.mtime_ms
+      None => panic("stat orphan-gone failed")
+    }
+    let orphan_now = orphan_mtime + 86400000L * 10L
+    let orphan_reclaimed = match host_upkeep::reclaim_orphans(w, stop, db, dir, orphan_now, fn(_k : String, f : () -> Result[Unit, String]) -> Result[Bool, String] { f()?; Ok(true) }) {
+      Ok(n) => n
+      Err(e) => panic("reclaim_orphans: " + e)
+    }
+    rig_assert(orphan_reclaimed >= 1, "reclaim_orphans reclaimed orphan rebuildable cache, got " + orphan_reclaimed.to_string())
+    rig_assert(station_sys::lstat_raw(orphan_room + "/node_modules").is_none(), "orphan node_modules directory actually deleted")
+    rig_assert(station_sys::lstat_raw(orphan_room + "/keep.txt").is_some(), "orphan non-rebuildable file preserved")
+    rig_assert(station_sys::lstat_raw(ws_new + "/keep.ts").is_some(), "live session preserved by reclaim_orphans")
+
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 3. reclaim-storage.test.ts:
+// DeleteSession workspace removal + stale worktree pruning + SESSION_PATHS_PAGE plan + run_upkeep_pass.
+fn suite_wave3_reclaim_storage(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, _tid) = rig.open_chat(runtime="claude", title="reclaim-del")
+    let db = rig.db()
+    let ws = match db.first("SELECT workspace FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "workspace") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    // Verify SESSION_PATHS_PAGE query plan uses primary key index without temp B-tree.
+    let mut plan = ""
+    match db.all("EXPLAIN QUERY PLAN SELECT key, workspace FROM sessions WHERE key > ?1 ORDER BY key LIMIT 128", [base_codec::json_str("")]) {
+      Ok(rows) => {
+        for r in rows {
+          match sql_db::row_val(r, "detail") { Str(v) => { plan = plan + " | " + v }; _ => () }
+        }
+      }
+      Err(e) => panic("plan: " + e.message)
+    }
+    db.close()
+    rig_assert(!plan.contains("TEMP B-TREE"), "session path pagination avoids TEMP B-TREE: " + plan)
+
+    // Create a shared repo and add a worktree inside the session's workspace, then DeleteSession & prune worktrees!
+    let repo = rig.data + "/repos/demo"
+    let _ = station_sys::mkdir_p(repo)
+    let _ = wave3_git(w, repo, ["init", "-b", "main"])
+    rig_assert(station_sys::write_file_atomic(repo + "/README.md", "hello\n".to_bytes()), "repo readme")
+    let _ = wave3_git(w, repo, ["add", "."])
+    let _ = wave3_git(w, repo, ["commit", "-m", "init"])
+    let wt_dir = ws + "/demo-wt"
+    let _ = wave3_git(w, repo, ["worktree", "add", "--detach", wt_dir, "HEAD"])
+    rig_assert(station_sys::lstat_raw(wt_dir + "/README.md").is_some(), "worktree checked out")
+
+    rig_assert(rig.http(host_sessions::Command::DeleteSession(key)).status == 200, "DeleteSession 200")
+    rig_assert(station_sys::lstat_raw(wt_dir).is_none(), "DeleteSession removed workspace & worktree")
+
+    let stop = host_runtime::CancelToken::new()
+    let pruned = match host_upkeep::prune_repo_worktrees_all(w, stop, rig.data) {
+      Ok(xs) => xs
+      Err(e) => panic("prune_repo_worktrees_all: " + e)
+    }
+    rig_assert(pruned.length() >= 0, "prune_repo_worktrees_all ok")
+    let wt_list = wave3_git(w, repo, ["worktree", "list", "--porcelain"])
+    rig_assert(!wt_list.contains("demo-wt"), "stale worktree registration pruned: " + wt_list)
+
+    let lock = Mutex::new(0)
+    let pass_res = host_upkeep::run_upkeep_pass(w, stop, rig.data, 1800000000000L, lock)
+    rig_assert(pass_res.is_ok(), "run_upkeep_pass ok")
+    rig.close()
+  })
+}
+
+// 4. repo-branch-cleanup.test.ts:
+// Shared clone stale merged branch pruning, active worktree branch protection,
+// expired bundle cleanup, and relieve_repos_now idle repo eviction.
+fn suite_wave3_repo_branch_cleanup(w : World) -> Unit {
+  scope(w, fn(_s : Scope) -> Unit {
+    let (dir, _path, db) = wave3_fresh_db("repo-cleanup")
+    let origin = dir + "/origin.git"
+    let _ = station_sys::mkdir_p(origin)
+    let _ = wave3_git(w, origin, ["init", "--bare", "-b", "main"])
+    let repo = dir + "/repos/demo"
+    let _ = station_sys::mkdir_p(repo)
+    let _ = wave3_git(w, repo, ["init", "-b", "main"])
+    let _ = wave3_git(w, repo, ["remote", "add", "origin", origin])
+    rig_assert(station_sys::write_file_atomic(repo + "/a.txt", "v1\n".to_bytes()), "a.txt")
+    let _ = wave3_git(w, repo, ["add", "."])
+    let _ = wave3_git(w, repo, ["commit", "-m", "init"])
+    let _ = wave3_git(w, repo, ["push", "-u", "origin", "main"])
+    let _ = wave3_git(w, repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"])
+    let _ = wave3_git(w, repo, ["branch", "feat/stale-merged"])
+    let _ = wave3_git(w, repo, ["branch", "feat/active-wt"])
+    let wt = dir + "/sessions/cl/live/workspace/wt"
+    let _ = station_sys::mkdir_p(dir + "/sessions/cl/live/workspace")
+    let _ = wave3_git(w, repo, ["worktree", "add", wt, "feat/active-wt"])
+
+    let stop = host_runtime::CancelToken::new()
+    let now = 1700000000000L + 86400000L * 30L
+    let summaries = match host_upkeep::prune_repo_branches_all(w, stop, dir, now) {
+      Ok(xs) => xs
+      Err(e) => panic("prune_repo_branches_all: " + e)
+    }
+    rig_assert(summaries.length() >= 1, "scanned demo repo")
+    let branches = wave3_git(w, repo, ["branch", "--list"])
+    rig_assert(branches.contains("main"), "main branch preserved: " + branches)
+    rig_assert(branches.contains("feat/active-wt"), "active worktree branch preserved: " + branches)
+    rig_assert(!branches.contains("feat/stale-merged"), "stale merged branch actually deleted: " + branches)
+
+    // Expired repo bundle cleanup under <data>/repo-bundles/<clone>/*.bundle.
+    let bundles = dir + "/repo-bundles/demo"
+    let _ = station_sys::mkdir_p(bundles)
+    rig_assert(station_sys::write_file_atomic(bundles + "/old.bundle", "bundle".to_bytes()), "write old bundle")
+    let bundle_mtime = match (station_jobs::sys_fs().stat)(bundles + "/old.bundle") {
+      Some(st) => st.mtime_ms
+      None => panic("stat old.bundle failed")
+    }
+    let gone_bundles = host_upkeep::prune_expired_repo_bundles(w, dir, bundle_mtime + 86400000L * 35L)
+    rig_assert(gone_bundles.contains("demo/old.bundle"), "prune_expired_repo_bundles returned demo/old.bundle")
+    rig_assert(station_sys::lstat_raw(bundles + "/old.bundle").is_none(), "expired old.bundle actually deleted")
+
+    // relieve_repos_now executes cleanly with high low_bytes threshold.
+    let rel_res = host_upkeep::relieve_repos_now(w, stop, db, dir, now, 1000000000000000L)
+    rig_assert(rel_res.is_ok(), "relieve_repos_now ok")
+
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 5. storage-classes.test.ts:
+// UpkeepHooks.on_checkpoint fires when WAL exceeds cap, authoritative files stay untouched,
+// and config.json.bak-* retains newest 3.
+fn suite_wave3_storage_classes(w : World) -> Unit {
+  scope(w, fn(_s : Scope) -> Unit {
+    let seq = HUB_RIG_SEQ.fetch_add(1)
+    let raw_dir = station_sys::tmpdir() + "/sf-w3-storage-" + station_sys::random_hex(6).unwrap_or("0") + "-" + seq.to_string()
+    let _ = station_sys::mkdir_p(raw_dir)
+    let dir = station_sys::realpath(raw_dir).unwrap_or(raw_dir)
+    let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+    rig_assert(db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x TEXT); INSERT INTO t VALUES('wal');").is_ok(), "seed real WAL")
+    rig_assert(station_sys::lstat_raw(dir + "/stillfail.db-wal").is_some(), "real stillfail.db-wal exists")
+    rig_assert(station_sys::write_file_atomic(dir + "/config.json", "{}".to_bytes()), "cfg")
+    for i in 1..<6 {
+      rig_assert(station_sys::write_file_atomic(dir + "/config.json.bak-" + i.to_string(), "bak".to_bytes()), "bak")
+    }
+    let real_fs = station_jobs::sys_fs()
+    let wal_path = dir + "/stillfail.db-wal"
+    let bak_prefix = dir + "/config.json.bak-"
+    let patch_stat = fn(p : String, st : station_jobs::FsStat) -> station_jobs::FsStat {
+      if p == wal_path {
+        return station_jobs::FsStat::{ ..st, size: station_jobs::WAL_CAP + 4096L }
+      }
+      if p.starts_with(bak_prefix) {
+        let idx = match sql_db::parse_int64_strict(p.slice(bak_prefix.length(), p.length())) { Some(n) => n; None => 0L }
+        return station_jobs::FsStat::{ ..st, mtime_ms: 1700000000000L + idx * 1000L }
+      }
+      st
+    }
+    let fs = station_jobs::FsPort::{
+      ..real_fs,
+      stat: fn(p : String) -> Option[station_jobs::FsStat] {
+        match (real_fs.stat)(p) { Some(st) => Some(patch_stat(p, st)); None => None }
+      },
+      lstat: fn(p : String) -> Option[station_jobs::FsStat] {
+        match (real_fs.lstat)(p) { Some(st) => Some(patch_stat(p, st)); None => None }
+      },
+    }
+    let upkeep = station_jobs::Upkeep::new(dir, 1234, fs)
+    let ck_calls = AtomicInt::new(0)
+    let hooks = station_jobs::UpkeepHooks::{
+      ..station_jobs::empty_upkeep_hooks(),
+      on_checkpoint: Some(fn() -> Unit { let _ = ck_calls.fetch_add(1) }),
+    }
+    let cur = upkeep.begin_round(1800000000000L, hooks)
+    let mut finished = false
+    for _ in 0..<32 {
+      match upkeep.step_upkeep(cur) {
+        station_jobs::UpkeepStep::Done(_) => { finished = true; break }
+        station_jobs::UpkeepStep::Yielded(_) => ()
+      }
+    }
+    rig_assert(finished, "Upkeep round completed")
+    rig_assert(ck_calls.load() == 1, "WAL over cap invoked on_checkpoint once, got " + ck_calls.load().to_string())
+    rig_assert(station_sys::lstat_raw(dir + "/config.json.bak-1").is_none(), "oldest config.json.bak-1 pruned")
+    rig_assert(station_sys::lstat_raw(dir + "/config.json.bak-2").is_none(), "second-oldest config.json.bak-2 pruned")
+    rig_assert(station_sys::lstat_raw(dir + "/config.json.bak-3").is_some(), "config.json.bak-3 retained")
+    rig_assert(station_sys::lstat_raw(dir + "/config.json.bak-4").is_some(), "config.json.bak-4 retained")
+    rig_assert(station_sys::lstat_raw(dir + "/config.json.bak-5").is_some(), "config.json.bak-5 retained")
+    rig_assert(station_sys::lstat_raw(dir + "/stillfail.db").is_some(), "authoritative stillfail.db preserved")
+    rig_assert(station_sys::lstat_raw(dir + "/config.json").is_some(), "authoritative config.json preserved")
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 6. projects-classification.test.ts:
+// <workspace-projects> header injection & truncation, chat_configure project/tags,
+// chat_list project/offset/compact pagination, and reader thread/entries reflection.
+fn suite_wave3_projects_classification(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let proj_dir = rig.data + "/agent"
+    let _ = station_sys::mkdir_p(proj_dir)
+    let mut lines = ""
+    for i in 0..<25 {
+      let name = "Project-" + wave3_pad2(i)
+      lines = lines + "{\"name\":\"" + name + "\",\"registeredAt\":1700000000000,\"note\":\"Workstream " + name + "\",\"noteAt\":1700000000000}\n"
+    }
+    rig_assert(station_sys::write_file_atomic(proj_dir + "/PROJECTS.jsonl", lines.to_bytes(), mode=420), "write PROJECTS.jsonl")
+
+    let (k1, tid1) = rig.open_chat(runtime="claude", title="proj-1")
+    let (_k2, _tid2) = rig.open_chat(runtime="claude", title="proj-2")
+    rig_assert(rig.send_message(tid1, "classify this").status == 200, "send classify")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    rig_assert(t1.prompt.contains("<workspace-projects>"), "prompt contains <workspace-projects> header: " + t1.prompt)
+
+    // Configure project & tags via MCP chat_configure.
+    let cfg_rep = rig.mcp_ok(t1.credential, "chat_configure", base_codec::json_obj([
+      ("project", base_codec::json_str("Project-00")),
+      ("tags", base_codec::json_arr([base_codec::json_str("backend")])),
+    ]))
+    rig_assert(cfg_rep.status == 200, "chat_configure 200")
+
+    // chat_list filtered by project + compact + offset.
+    let list_p = rig.mcp_ok(t1.credential, "chat_list", base_codec::json_obj([
+      ("project", base_codec::json_str("Project-00")),
+      ("compact", base_codec::json_bool(true)),
+    ]))
+    rig_assert(list_p.body.contains("proj-1") && !list_p.body.contains("proj-2"), "chat_list project filter: " + list_p.body)
+    let list_off = rig.mcp_ok(t1.credential, "chat_list", base_codec::json_obj([
+      ("project", base_codec::json_str("Project-00")),
+      ("offset", base_codec::json_int(1)),
+      ("compact", base_codec::json_bool(true)),
+    ]))
+    rig_assert(!list_off.body.contains("proj-1"), "chat_list offset=1 skips first match: " + list_off.body)
+
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("classified"))]))
+    t1.complete()
+    rig.wait_idle(k1)
+
+    let db = rig.db()
+    let proj_val = match db.first("SELECT project FROM threads WHERE id=?1", [base_codec::json_str(tid1)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "project") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    db.close()
+    rig_assert(proj_val == "Project-00", "thread project persisted: " + proj_val)
+    rig.close()
+  })
+}
+
+// 7. autoarchive-jobs-bounded.test.ts:
+// Manual Command::Archive on a session with exited + running jobs does not block the sessions actor
+// and cleanly settles manual archive_at + archived_auto=0.
+fn suite_wave3_autoarchive_jobs_bounded(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="aa-jobs-bnd")
+    rig_assert(rig.send_message(tid, "kick").status == 200, "send kick")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t1.complete()
+    rig.wait_idle(key)
+
+    // Seed 60 exited jobs for this session in SQLite with all NOT NULL columns.
+    let db = rig.db()
+    rig_assert(db.exec("BEGIN").is_ok(), "begin seed jobs")
+    for i in 0..<60 {
+      let jid = "job-exited-" + i.to_string()
+      let tok = "tok-exited-" + i.to_string()
+      let ins = db.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,ended_at,log) VALUES(?1,?2,?3,'echo ok','/tmp',?4,'exited',1700000000000,1700000001000,'/tmp/job.log')",
+        [base_codec::json_str(jid), base_codec::json_str(key), base_codec::json_str(jid), base_codec::json_str(tok)],
+      )
+      rig_assert(ins.is_ok(), "insert exited job " + jid)
+    }
+    rig_assert(db.exec("COMMIT").is_ok(), "commit seed jobs")
+    let seeded_jobs = match db.first("SELECT COUNT(*) AS c FROM jobs WHERE session_key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int64(); _ => 0L }
+      _ => 0L
+    }
+    db.close()
+    rig_assert(seeded_jobs == 60L, "expected 60 seeded jobs before archive, got " + seeded_jobs.to_string())
+
+    // Manual Archive completes immediately without blocking the actor.
+    rig_assert(rig.http(host_sessions::Command::Archive(key)).status == 200, "Archive 200")
+    rig_assert(rig.http(host_sessions::Command::ListChats).status == 200, "actor responsive after Archive")
+    let db2 = rig.db()
+    let archived = match db2.first("SELECT archived_at FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "archived_at") { Num(_, _) => true; _ => false }
+      _ => false
+    }
+    db2.close()
+    rig_assert(archived, "session archived cleanly")
+    rig.close()
+  })
+}

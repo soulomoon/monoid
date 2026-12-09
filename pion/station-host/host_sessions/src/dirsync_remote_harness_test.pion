@@ -1,0 +1,828 @@
+// Two-station in-process test harness driving REAL `Remoting` (`open_remoting`, `remote_ports.pion`,
+// `remote_bring_back.pion`, `remote_back_tidy.pion`, `RemoteHost`, `JobsHost`, `ActorsHost`) over
+// `host_mesh::PlaneInbox` with virtual clock, virtual disk space, and mesh-layer fault injection.
+
+import "base_codec"
+import "builders_core"
+import "crypto"
+import "effect"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "host_shim"
+import "js_json"
+import "nodepath"
+import "sessions_actors"
+import "sessions_core"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_sessions_host"
+import "station_store"
+import "station_sys"
+
+struct DsHeldReq {
+  ws : String
+  from_peer : String
+  to_station : String
+  req : base_codec::Json
+  raw_bytes : Option[Bytes]
+  reply : host_mesh::Reply
+}
+
+struct DsFaults {
+  mut no_bytes : Bool
+  mut legacy_no_dirsync : Bool
+  mut before_safe : Bool
+  mut hold_sync_put : Bool
+  mut hold_file_put : Bool
+  mut hold_ask_file_no_bytes : Bool
+  mut fail_file_get : Bool
+  mut hold_file_get : Bool
+  mut sync_put_calls : Int
+  mut sync_put_base64_calls : Int
+  mut file_put_calls : Int
+  mut file_put_base64_calls : Int
+  mut file_get_calls : Int
+  mut session_close_calls : Int
+  mut bulk_active : Int
+  mut bulk_max_concurrent : Int
+  held : Array[DsHeldReq]
+  held_no_bytes : Array[host_mesh::Reply]
+  methods_seen : Array[String]
+}
+
+fn DsFaults::new() -> DsFaults {
+  DsFaults::{
+    no_bytes: false,
+    legacy_no_dirsync: false,
+    before_safe: false,
+    hold_sync_put: false,
+    hold_file_put: false,
+    hold_ask_file_no_bytes: false,
+    fail_file_get: false,
+    hold_file_get: false,
+    sync_put_calls: 0,
+    sync_put_base64_calls: 0,
+    file_put_calls: 0,
+    file_put_base64_calls: 0,
+    file_get_calls: 0,
+    session_close_calls: 0,
+    bulk_active: 0,
+    bulk_max_concurrent: 0,
+    held: [],
+    held_no_bytes: [],
+    methods_seen: [],
+  }
+}
+
+struct DsStation {
+  id : String
+  data : String
+  db : sql_db::Db
+  engine : SessionEngine
+  plane : host_mesh::PlaneInbox
+  remoting : Remoting
+  admin : host_runtime::Mailbox[host_http::Publication]
+  requests : host_runtime::Mailbox[Request]
+  disk : Array[Option[station_ops::DiskSpace]]
+  disk_fn : Array[() -> Option[station_ops::DiskSpace]]
+  last_op : Array[String]
+  pending_shell : Map[Int64, String]
+}
+
+struct DsHarness {
+  root : String
+  a : DsStation
+  b : DsStation
+  clock : Array[Int64]
+  faults : DsFaults
+}
+
+fn ds_must(ok : Bool, msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
+fn ds_tmp(tag : String) -> String {
+  let d = "/tmp/pion-dirsync-r-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(d)
+  d
+}
+
+fn ds_rm_rf(path : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(path)
+}
+
+fn ds_write(path : String, text : String) -> Unit {
+  let dir = nodepath::dirname("/", path)
+  if dir != "" && dir != "." { let _ = station_sys::mkdir_p(dir) }
+  ds_must(station_sys::write_file_atomic(path, text.to_bytes()), "ds_write: " + path)
+}
+
+fn ds_write_bytes(path : String, data : Bytes) -> Unit {
+  let dir = nodepath::dirname("/", path)
+  if dir != "" && dir != "." { let _ = station_sys::mkdir_p(dir) }
+  ds_must(station_sys::write_file_atomic(path, data), "ds_write_bytes: " + path)
+}
+
+fn ds_read(path : String) -> Option[String] {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => Some(b.to_string())
+    Err(_) => None
+  }
+}
+
+fn ds_incompressible_bytes_seeded(n : Int, seed : Int64) -> Bytes {
+  let out = Bytes::new(n)
+  let mut s : Int64 = seed
+  let mut i = 0
+  while i < n {
+    s = s ^ (s >> 12)
+    s = s ^ (s << 25)
+    s = s ^ (s >> 27)
+    let x = s * 2685821657736338717L
+    let mut k = 0
+    while k < 8 && i < n {
+      out[i] = ((x >> (k * 8)) & 255L).to_int() as Byte
+      i += 1
+      k += 1
+    }
+  }
+  out
+}
+
+fn ds_incompressible_bytes(n : Int) -> Bytes {
+  ds_incompressible_bytes_seeded(n, 0x2545F4914F6CDD1DL)
+}
+
+fn ds_bytes_eq(a : Bytes, b : Bytes) -> Bool {
+  a == b
+}
+
+fn ds_open_station(
+  id : String,
+  data : String,
+  clock : Array[Int64],
+  shell_id_offset : Int64,
+  proc_offset : Int64,
+) -> DsStation {
+  let _ = station_sys::mkdir_p(data + "/mesh")
+  let _ = station_sys::mkdir_p(data + "/remote")
+  let init_db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  let _ = init_db.exec("PRAGMA synchronous=OFF")
+  ds_must(station_store::init_schema(init_db).is_ok(), "init_schema")
+  init_db.close()
+  let cloud_json = base_codec::json_obj([
+    ("station", base_codec::json_str(id)),
+    ("workspace", base_codec::json_str("ws1")),
+    ("stations", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("station-A")), ("name", base_codec::json_str("station-A"))]),
+      base_codec::json_obj([("id", base_codec::json_str("station-B")), ("name", base_codec::json_str("station-B"))]),
+    ])),
+  ])
+  ds_write(data + "/mesh/cloud.json", base_codec::json_stringify(cloud_json))
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic("admin mailbox: " + e) }
+  let requests_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(32)
+  let requests = match requests_r { Ok(m) => m; Err(e) => panic("requests mailbox: " + e) }
+  let live = sessions_core::HostTransport::live()
+  let clock_ref0 = clock
+  let off = shell_id_offset
+  let last_op : Array[String] = [""]
+  let pending_shell : Map[Int64, String] = Map::new()
+  let base = sessions_core::HostTransport::{
+    ..live,
+    now_ms: fn() -> Int64 { clock_ref0[0] },
+    attach_db: fn(path : String, _ : Int) -> Result[sql_db::Db, sql_db::SqlError] { attach_host_db(path) },
+    exit_process: fn(_ : Int) -> Unit { () },
+    shell_call: fn(id : Int64, op : String, json : String, bytes : Option[Bytes]) -> Unit {
+      last_op[0] = op + "#" + id.to_string()
+      pending_shell.set(id, op)
+      host_shim::shell_call(id + off, op, json, bytes)
+    },
+  }
+  let tr = station_sessions_host::InProcessSessionsTransport::new_with(effect::Runtime::live(base.now_ms), base, "/", sessions_actors::default_sql_store_db, js_json::num_text)
+  tr.start()
+  let app = tr.app
+  app.heard_json(base_codec::json_obj([("db", base_codec::json_str(data + "/stillfail.db"))]))
+  tr.drain()
+  let engine = SessionEngine::{ app: app, tr: tr, hooks: HookFeed::new() }
+  let db = match engine.app.gen().resources.db {
+    Some(d) => d
+    None => panic("db missing for " + id)
+  }
+  let _ = db.exec("PRAGMA synchronous=OFF")
+  let schedule = JobSchedule::{ adopted: Map::new(), stop_waiters: Map::new(), pending_starts: [], next_check: 0L, through: -1L, hooks: None }
+  let notices = InboxNotices::new()
+  let jobs = station_jobs::JobManager::new(
+    data,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    jobs_tell(db, notices, fn(_ : String) -> Unit {}),
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  jobs.on_job_changed = fn(j : station_jobs::JobRecord) -> Unit { let _ = persist_job_state(db, schedule, j) }
+  let plane = host_mesh::PlaneInbox::new()
+  let healthy_load = base_codec::json_obj([
+    ("os", base_codec::json_str(station_sys::os_name())),
+    ("cpus", base_codec::json_int(16)),
+    ("memory", base_codec::json_obj([
+      ("totalBytes", base_codec::json_int64(64L * 1073741824L)),
+      ("availableBytes", base_codec::json_int64(48L * 1073741824L)),
+    ])),
+  ])
+  plane.set_host_description(healthy_load, false, false, base_codec::json_arr([]), "normal")
+  let comma = host_connects::CommaBridge::new()
+  let disk : Array[Option[station_ops::DiskSpace]] = [Some(station_ops::DiskSpace::{ free: 200L * 1073741824L, total: 500L * 1073741824L })]
+  let clock_ref = clock
+  let disk_ref = disk
+  let disk_fn : Array[() -> Option[station_ops::DiskSpace]] = [fn() -> Option[station_ops::DiskSpace] { disk_ref[0] }]
+  let disk_fn_ref = disk_fn
+  let remoting = open_remoting_opt(
+    None, engine, data, "", 0, db, jobs, notices, Some(plane), requests, admin, None, comma,
+    rig_only=true,
+    now_fn=fn() -> Int64 { clock_ref[0] },
+    disk_fn=Some(fn() -> Option[station_ops::DiskSpace] { (disk_fn_ref[0])() }),
+  )
+  remoting.next_proc = proc_offset
+  let pw = WaitPool::new(1, 16)
+  remoting.jobs_ends.waits = Some(pw)
+  remoting.place_waits = Some(pw)
+  for name in ["incoming", "outgoing", "sessions", "used", "prepared", "spool"] {
+    let _ = station_sys::mkdir_p(remoting.root + "/" + name)
+  }
+  let _ = station_sys::mkdir_p(data + "/run")
+  let _ = station_sessions_host::ensure_landing_root_secure(data + "/run/landing", "/")
+  match remoting.hosts {
+    Some(h) => {
+      let _ = h.remote.start(remoting.root, fn(_ : Result[base_codec::Json, String]) -> Unit { () })
+      let _ = h.actors.call_raw("#remote", "attached", [], None, fn(_ : Result[base_codec::Json, String]) -> Unit { () })
+      let _ = h.jobs.memory_seen(remoting.host_pressure(), fn(_ : Result[base_codec::Json, String]) -> Unit { () })
+      remoting.resume_jobs_queue()
+    }
+    None => panic("hosts missing")
+  }
+  DsStation::{ id, data, db, engine, plane, remoting, admin, requests, disk, disk_fn, last_op, pending_shell }
+}
+
+fn DsStation::register_session(self : DsStation, key : String, workspace : String, now : Int64) -> Unit {
+  let _ = station_sys::mkdir_p(workspace)
+  let r = self.db.run(
+    "INSERT OR REPLACE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'web',?1,'claude','default',?2,?4,?3,?3,'ws1')",
+    [base_codec::json_str(key), base_codec::json_str(workspace), base_codec::json_int64(now), base_codec::json_str("tok-" + key)],
+  )
+  ds_must(r.is_ok(), "register_session failed")
+}
+
+fn DsStation::close(self : DsStation) -> Unit {
+  match self.remoting.jobs_ends.waits { Some(w) => w.stop(); None => () }
+  self.remoting.close()
+  self.plane.stop(100L)
+  self.engine.close()
+}
+
+fn DsHarness::open(tag : String) -> DsHarness {
+  while host_shim::wait(0L).is_some() {}
+  let root = ds_tmp(tag)
+  let clock : Array[Int64] = [host_shim::wall_ms()]
+  let a = ds_open_station("station-A", root + "/a", clock, 0L, 1L)
+  let b = ds_open_station("station-B", root + "/b", clock, 1_000_000L, 10000L)
+  let h = DsHarness::{ root, a, b, clock, faults: DsFaults::new() }
+  h.drain()
+  h
+}
+
+fn DsHarness::close(self : DsHarness) -> Unit {
+  self.a.close()
+  self.b.close()
+  let _ = self.pump_shell_events(0L)
+  ds_rm_rf(self.root)
+}
+
+fn ds_describe_row(id : String, include_sync : Bool) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(id)),
+    ("name", base_codec::json_str(id)),
+    ("protocol", base_codec::json_int(1)),
+    ("tasks", base_codec::json_bool(true)),
+    ("files", base_codec::json_bool(true)),
+    ("smallTasks", base_codec::json_int(1)),
+    ("fileChunkBytes", base_codec::json_int(262144)),
+    ("maxFileBytes", base_codec::json_int64(1073741824L)),
+    ("os", base_codec::json_str(station_sys::os_name())),
+    ("arch", base_codec::json_str(station_sys::arch_name())),
+  ]
+  if include_sync { fields.push(("sync", base_codec::json_int(1))) }
+  base_codec::json_obj(fields)
+}
+
+fn DsHarness::dispatch_to_target(
+  self : DsHarness,
+  from_peer : String,
+  target : DsStation,
+  ws : String,
+  req : base_codec::Json,
+  raw_bytes : Option[Bytes],
+  reply : host_mesh::Reply,
+) -> Unit {
+  let method = match base_codec::json_get(req, "method") { Some(Str(m)) => m; _ => "" }
+  if method == "describe" {
+    let include_sync = !(target.id == "station-B" && self.faults.legacy_no_dirsync)
+    let desc = match ds_describe_row(target.id, include_sync) {
+      Obj(fs) => {
+        let sbs = target.plane.host_sandboxes(ws)
+        if sbs.length() > 0 { fs.push(("sandboxes", base_codec::json_arr(sbs))) }
+        base_codec::json_obj(fs)
+      }
+      v => v
+    }
+    reply.tell(Ok(host_mesh::PeerAnswer::of(desc, None)))
+    return
+  }
+  if target.id == "station-B" && self.faults.legacy_no_dirsync && (method.starts_with("sync.") || method == "task.files") {
+    reply.tell(Err("unsupported peer method: " + method))
+    return
+  }
+  let hosts = match target.remoting.hosts {
+    Some(h) => h
+    None => { reply.tell(Err("target stopped")); return }
+  }
+  if method == "task.changed" {
+    hosts.remote.changed_there(ws, req, fn(r : Result[base_codec::Json, String]) -> Unit {
+      match r {
+        Ok(v) => reply.tell(Ok(host_mesh::PeerAnswer::of(v, None)))
+        Err(e) => reply.tell(Err(e))
+      }
+    })
+    return
+  }
+  let faults_ref = self.faults
+  let is_bulk = method == "sync.put" || method == "file.put"
+  if is_bulk {
+    faults_ref.bulk_active += 1
+    if faults_ref.bulk_active > faults_ref.bulk_max_concurrent {
+      faults_ref.bulk_max_concurrent = faults_ref.bulk_active
+    }
+  }
+  let eff_req = if method == "file.get" && faults_ref.no_bytes {
+    match req {
+      Obj(fs) => {
+        let nfs : Array[(String, base_codec::Json)] = []
+        for kv in fs { if kv.0 != "whole" { nfs.push(kv) } }
+        base_codec::json_obj(nfs)
+      }
+      _ => req
+    }
+  } else { req }
+  let strip_safe = method == "sync.begin" && faults_ref.before_safe
+  let strip_out_bytes = method == "file.get" && faults_ref.no_bytes
+  hosts.remote.handle_peer_request(ws, from_peer, eff_req, raw_bytes, fn(r : Result[station_sessions_host::HandleResult, station_sessions_host::RpcError]) -> Unit {
+    if is_bulk { faults_ref.bulk_active -= 1 }
+    match r {
+      Ok(hr) => {
+        let resp = if strip_safe {
+          match hr.response {
+            Obj(fs) => {
+              let nfs : Array[(String, base_codec::Json)] = []
+              for kv in fs { if kv.0 != "safe" { nfs.push(kv) } }
+              base_codec::json_obj(nfs)
+            }
+            _ => hr.response
+          }
+        } else { hr.response }
+        let out_b = if strip_out_bytes { None } else { hr.out_bytes }
+        reply.tell(Ok(host_mesh::PeerAnswer::of(resp, out_b)))
+      }
+      Err(e) => reply.tell(Err(e.message))
+    }
+  })
+}
+
+fn DsHarness::pump_plane(self : DsHarness, src : DsStation) -> Bool {
+  let mut did = false
+  while true {
+    match src.plane.input.try_recv() {
+      Ok(Some(msg)) => {
+        did = true
+        match msg {
+          host_mesh::PlaneMessage::List(ws_opt, name, reply) => {
+            let ws = ws_opt.unwrap_or("ws1")
+            let rows : Array[base_codec::Json] = [
+              ds_describe_row("station-A", true),
+              ds_describe_row("station-B", !self.faults.legacy_no_dirsync),
+            ]
+            for box in self.b.plane.host_sandboxes(ws) {
+              rows.push(colab_row(box, "station-B", "station-B"))
+            }
+            if name != "" {
+              let mut found : Option[base_codec::Json] = None
+              for r in rows {
+                if field(r, "id") == name || field(r, "name") == name { found = Some(r); break }
+              }
+              match found {
+                Some(r) => reply.tell(Ok(host_mesh::PeerAnswer::of(r, None)))
+                None => reply.tell(Err("station not found: " + name))
+              }
+            } else {
+              reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("stations", base_codec::json_arr(rows))]), None)))
+            }
+          }
+          host_mesh::PlaneMessage::Roster(ws_opt, reply) => {
+            let roster = base_codec::json_obj([
+              ("workspace", base_codec::json_str(ws_opt.unwrap_or("ws1"))),
+              ("current", base_codec::json_bool(true)),
+              ("stations", base_codec::json_arr([
+                base_codec::json_obj([("id", base_codec::json_str("station-A")), ("name", base_codec::json_str("station-A")), ("here", base_codec::json_bool(src.id == "station-A")), ("online", base_codec::json_bool(true))]),
+                base_codec::json_obj([("id", base_codec::json_str("station-B")), ("name", base_codec::json_str("station-B")), ("here", base_codec::json_bool(src.id == "station-B")), ("online", base_codec::json_bool(true))]),
+              ])),
+            ])
+            reply.tell(Ok(host_mesh::PeerAnswer::of(roster, None)))
+          }
+          host_mesh::PlaneMessage::Fanout(_ws, _req, _ms, reply) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([]), None)))
+          }
+          host_mesh::PlaneMessage::Ask(ws_opt, peer, req_str, raw_opt, _allow_rig, reply) => {
+            let req = match base_codec::json_parse(req_str) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+            let method = match base_codec::json_get(req, "method") { Some(Str(m)) => m; _ => "" }
+            self.faults.methods_seen.push(src.id + "->" + peer + ":" + method)
+            if method == "sync.put" {
+              self.faults.sync_put_calls += 1
+              if raw_opt.is_none() && base_codec::json_get(req, "data").is_some() {
+                self.faults.sync_put_base64_calls += 1
+              }
+            } else if method == "file.put" {
+              self.faults.file_put_calls += 1
+              if raw_opt.is_none() && base_codec::json_get(req, "data").is_some() {
+                self.faults.file_put_base64_calls += 1
+              }
+            } else if method == "file.get" {
+              self.faults.file_get_calls += 1
+            } else if method == "session.close" {
+              self.faults.session_close_calls += 1
+            }
+            let raw_bytes : Option[Bytes] = match raw_opt { Some(s) => Some(s.to_bytes()); None => None }
+            let ws = ws_opt.unwrap_or("ws1")
+            // Typed NoBytes injection at the mesh ask layer (matching `host_mesh::Plane::end_no_bytes`).
+            if self.faults.no_bytes && raw_bytes.is_some() {
+              reply.tell_no_bytes("that station takes files only in chunks (it is not updated yet)")
+              continue
+            }
+            if method == "sync.put" && self.faults.hold_sync_put {
+              self.faults.held.push(DsHeldReq::{ ws, from_peer: src.id, to_station: peer, req, raw_bytes, reply })
+              continue
+            }
+            if method == "file.put" && self.faults.hold_file_put {
+              self.faults.held.push(DsHeldReq::{ ws, from_peer: src.id, to_station: peer, req, raw_bytes, reply })
+              continue
+            }
+            if method == "file.get" && self.faults.fail_file_get {
+              reply.tell(Err("simulated file.get failure"))
+              continue
+            }
+            if method == "file.get" && self.faults.hold_file_get {
+              self.faults.held.push(DsHeldReq::{ ws, from_peer: src.id, to_station: peer, req, raw_bytes, reply })
+              continue
+            }
+            let target = if peer == "station-B" { self.b } else { self.a }
+            self.dispatch_to_target(src.id, target, ws, req, raw_bytes, reply)
+          }
+          host_mesh::PlaneMessage::AskFile(ws_opt, peer, req_str, handle, size, _allow_rig, keep_nb, reply) => {
+            let ro = station_sys::ReadOnlyFile::{ handle, size }
+            let req = match base_codec::json_parse(req_str) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+            let method = match base_codec::json_get(req, "method") { Some(Str(m)) => m; _ => "" }
+            self.faults.methods_seen.push(src.id + "->" + peer + ":" + method)
+            if method == "file.put" { self.faults.file_put_calls += 1 }
+            let ws = ws_opt.unwrap_or("ws1")
+            if self.faults.no_bytes {
+              if !keep_nb { let _ = ro.close() }
+              if self.faults.hold_ask_file_no_bytes {
+                self.faults.held_no_bytes.push(reply)
+              } else {
+                reply.tell_no_bytes("that station takes files only in chunks (it is not updated yet)")
+              }
+              continue
+            }
+            let raw_bytes = match read_ro_exact(ro, 0L, size) {
+              Ok(b) => { let _ = ro.close(); Some(b) }
+              Err(e) => { let _ = ro.close(); reply.tell(Err(e)); continue }
+            }
+            if method == "file.put" && self.faults.hold_file_put {
+              self.faults.held.push(DsHeldReq::{ ws, from_peer: src.id, to_station: peer, req, raw_bytes, reply })
+              continue
+            }
+            let target = if peer == "station-B" { self.b } else { self.a }
+            self.dispatch_to_target(src.id, target, ws, req, raw_bytes, reply)
+          }
+          _ => ()
+        }
+      }
+      _ => break
+    }
+  }
+  did
+}
+
+fn DsHarness::pump_replies(st : DsStation) -> Bool {
+  let mut did = false
+  while true {
+    match st.remoting.peer_out.try_recv() {
+      Ok(Some(r)) => {
+        did = true
+        match st.remoting.asks.get(r.token) {
+          Some(done) => { let _ = st.remoting.asks.remove(r.token); done(r) }
+          None => ()
+        }
+      }
+      _ => break
+    }
+  }
+  did
+}
+
+fn DsHarness::take_local_upload_job(st : DsStation) -> Option[LocalUploadCopyJob] {
+  match st.remoting.jobs_ends.waits {
+    Some(waits) => match waits.queue.try_recv() {
+      Ok(Some(Job::LocalUploadCopy(job))) => {
+        let _ = waits.held.fetch_add(-1)
+        Some(job)
+      }
+      Ok(Some(other)) => {
+        let _ = waits.queue.send(move other)
+        None
+      }
+      _ => None
+    }
+    None => None
+  }
+}
+
+fn DsHarness::pump_waits(st : DsStation) -> Bool {
+  let mut did = false
+  match st.remoting.jobs_ends.waits {
+    Some(waits) => {
+      while true {
+        match waits.queue.try_recv() {
+          Ok(Some(Job::LocalUploadCopy(job))) => {
+            let _ = waits.held.fetch_add(-1)
+            did = true
+            job.run()
+          }
+          Ok(Some(Job::RemoteJobsEnds(job))) => {
+            let _ = waits.held.fetch_add(-1)
+            did = true
+            job.run()
+          }
+          Ok(Some(Job::PlaceCheck(job))) => {
+            let _ = waits.held.fetch_add(-1)
+            did = true
+            let places = host_connects::Places::new(job.is_mac, job.home, own=job.data, mounts=job.mounts, flight=Some(job.flight))
+            let (reason, msg) = match places.directory(job.path, host_connects::PlaceAsker::agent(self_read=true)) {
+              Ok(_) => ("", "")
+              Err(r) => (r.reason, r.message)
+            }
+            job.deliver(reason, msg)
+            st.remoting.drain_place_checks()
+          }
+          Ok(Some(Job::DiskLow(job))) => {
+            let _ = waits.held.fetch_add(-1)
+            did = true
+            if job.path == st.data || job.path.starts_with(st.data + "/") {
+              let low = match (st.disk_fn[0])() { Some(sp) => sp.free < job.threshold; None => false }
+              job.deliver(Ok(low))
+            } else {
+              job.run()
+            }
+            st.remoting.drain_place_checks()
+          }
+          Ok(Some(other)) => {
+            let _ = waits.queue.send(move other)
+            break
+          }
+          _ => break
+        }
+      }
+    }
+    None => ()
+  }
+  while true {
+    match st.requests.receive() {
+      Some(Request::RemoteJobsEndsDone(req_id, res)) => {
+        did = true
+        st.remoting.finish_jobs_ends(req_id, res)
+      }
+      Some(Request::PlaceDrain) => {
+        did = true
+        st.remoting.drain_place_checks()
+      }
+      Some(_) => did = true
+      None => break
+    }
+  }
+  did
+}
+
+fn DsHarness::pump_shell_events(self : DsHarness, wait_ms : Int64) -> Bool {
+  let mut did = false
+  let mut timeout = wait_ms
+  while true {
+    match host_shim::wait(timeout) {
+      None => break
+      Some(ev) => {
+        did = true
+        timeout = 0L
+        match ev {
+          host_shim::HostEvent::ShellDone(d) => {
+            if d.id >= 1_000_000L {
+              let _ = self.b.pending_shell.remove(d.id - 1_000_000L)
+              self.b.engine.tr.on_shell_done(host_shim::ShellDone::{ id: d.id - 1_000_000L, error: d.error, json: d.json, bytes: d.bytes })
+            } else {
+              let _ = self.a.pending_shell.remove(d.id)
+              self.a.engine.tr.on_shell_done(d)
+            }
+          }
+          host_shim::HostEvent::Sys(id, bytes) => {
+            if self.b.remoting.procs.get(id).is_some() {
+              let _ = self.b.remoting.on_sys(id, bytes)
+            } else {
+              let _ = self.a.remoting.on_sys(id, bytes)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  did
+}
+
+fn DsHarness::drain(self : DsHarness) -> Unit {
+  for _ in 0..<2000 {
+    let mut progress = false
+    self.a.engine.tr.drain()
+    self.b.engine.tr.drain()
+    if self.pump_plane(self.a) { progress = true }
+    if self.pump_plane(self.b) { progress = true }
+    if DsHarness::pump_waits(self.a) { progress = true }
+    if DsHarness::pump_waits(self.b) { progress = true }
+    if DsHarness::pump_replies(self.a) { progress = true }
+    if DsHarness::pump_replies(self.b) { progress = true }
+    self.a.remoting.fire(self.clock[0])
+    self.b.remoting.fire(self.clock[0])
+    self.a.engine.tr.drain()
+    self.b.engine.tr.drain()
+    if self.pump_shell_events(if progress { 0L } else { 2L }) {
+      progress = true
+    }
+    if !progress { break }
+  }
+}
+
+fn DsHarness::advance(self : DsHarness, delta_ms : Int64) -> Unit {
+  self.clock[0] = self.clock[0] + delta_ms
+  self.drain()
+}
+
+fn DsHarness::release_held(self : DsHarness) -> Int {
+  let snapshot : Array[DsHeldReq] = []
+  for item in self.faults.held { snapshot.push(item) }
+  self.faults.held.clear()
+  let n = snapshot.length()
+  for item in snapshot {
+    let target = if item.to_station == "station-B" { self.b } else { self.a }
+    self.dispatch_to_target(item.from_peer, target, item.ws, item.req, item.raw_bytes, item.reply)
+  }
+  self.drain()
+  n
+}
+
+fn DsHarness::tool_a(self : DsHarness, name : String, session : String, args : base_codec::Json) -> Result[base_codec::Json, String] {
+  let out : Array[Option[Result[base_codec::Json, String]]] = [None]
+  self.a.remoting.tool(name, session, args, fn(r : Result[base_codec::Json, String]) -> Unit {
+    out[0] = Some(r)
+  })
+  for _ in 0..<200 {
+    self.drain()
+    if out[0].is_some() { break }
+    let _ = self.pump_shell_events(25L)
+  }
+  match out[0] {
+    Some(r) => r
+    None => Err("tool_a timed out: " + name + " seen=[" + self.faults.methods_seen.join(",") + "] a_asks=" + self.a.remoting.asks.keys().length().to_string() + " b_asks=" + self.b.remoting.asks.keys().length().to_string())
+  }
+}
+
+fn DsHarness::peer_to_b(
+  self : DsHarness,
+  from_peer : String,
+  req : base_codec::Json,
+  raw_bytes : Option[Bytes] = None,
+  spooled_path : Option[String] = None,
+) -> Result[station_sessions_host::HandleResult, station_sessions_host::RpcError] {
+  let out : Array[Option[Result[station_sessions_host::HandleResult, station_sessions_host::RpcError]]] = [None]
+  let hosts = match self.b.remoting.hosts { Some(h) => h; None => panic("b hosts") }
+  hosts.remote.handle_peer_request("ws1", from_peer, req, raw_bytes, fn(r : Result[station_sessions_host::HandleResult, station_sessions_host::RpcError]) -> Unit {
+    out[0] = Some(r)
+  }, spooled_path=spooled_path)
+  for _ in 0..<100 {
+    self.drain()
+    if out[0].is_some() { break }
+    let _ = self.pump_shell_events(10L)
+  }
+  match out[0] {
+    Some(r) => r
+    None => Err(station_sessions_host::RpcError::simple("peer_to_b timed out"))
+  }
+}
+
+fn DsHarness::wait_task_done(self : DsHarness, session : String, key : String) -> base_codec::Json {
+  let mut last_st = ""
+  let mut last_json = ""
+  for _ in 0..<200 {
+    self.drain()
+    match self.tool_a("station_task", session, base_codec::json_obj([
+      ("station", base_codec::json_str("station-B")),
+      ("action", base_codec::json_str("get")),
+      ("key", base_codec::json_str(key)),
+    ])) {
+      Ok(v) => {
+        let job_obj = base_codec::json_get(v, "job").unwrap_or(v)
+        let st = match base_codec::json_get(job_obj, "state") { Some(Str(s)) => s; _ => "" }
+        last_st = st
+        last_json = base_codec::json_stringify(v)
+        if st == "exited" || st == "failed" || st == "stopped" {
+          let outgoing_path = ds_outgoing_path(self.a, session, key)
+          let mut settled = false
+          for _ in 0..<200 {
+            self.drain()
+            let done_delivered = ds_dir_exists(outgoing_path) && match base_codec::json_get(ds_read_json(outgoing_path), "delivered") {
+              Some(Bool(true)) => true
+              _ => false
+            }
+            let in_flight = self.a.pending_shell.length() > 0 || self.b.pending_shell.length() > 0 || self.a.remoting.asks.keys().length() > 0
+            if done_delivered && !in_flight {
+              settled = true
+              break
+            }
+            let _ = self.pump_shell_events(10L)
+          }
+          if !settled {
+            let deliv_s = if ds_dir_exists(outgoing_path) {
+              base_codec::json_stringify(base_codec::json_get(ds_read_json(outgoing_path), "delivered").unwrap_or(base_codec::json_null()))
+            } else {
+              "missing"
+            }
+            panic("wait_task_done settle timed out for " + key + " delivered=" + deliv_s + " a_shell=" + self.a.pending_shell.length().to_string() + " b_shell=" + self.b.pending_shell.length().to_string() + " a_asks=" + self.a.remoting.asks.keys().length().to_string() + " a_last=" + self.a.last_op[0] + " b_last=" + self.b.last_op[0])
+          }
+          return v
+        }
+      }
+      Err(e) => panic("wait_task_done get error: " + e)
+    }
+    self.clock[0] = self.clock[0] + 100L
+    let _ = self.pump_shell_events(25L)
+  }
+  let rows = self.b.db.all("SELECT id,state,queued FROM jobs", []).unwrap_or([])
+  let mut summary = ""
+  for r in rows { summary = summary + "[" + base_codec::json_stringify(sql_db::row_val(r, "state")) + "," + base_codec::json_stringify(sql_db::row_val(r, "queued")) + "]" }
+  panic("wait_task_done timed out for " + key + " last_st=" + last_st + " b_procs=" + self.b.remoting.procs.keys().length().to_string() + " db=" + summary)
+}
+
+fn ds_dir_exists(path : String) -> Bool {
+  station_sys::lstat_raw(path).is_some()
+}
+
+fn ds_session_hash(session : String) -> String {
+  crypto::sha256_hex(base_codec::json_stringify(base_codec::json_str(session)).to_bytes())
+}
+
+fn ds_room_of(b : DsStation, session : String) -> String {
+  let parts = base_codec::json_arr([base_codec::json_str("ws1"), base_codec::json_str("station-A"), base_codec::json_str(session)])
+  b.remoting.root + "/sessions/" + crypto::sha256_hex(base_codec::json_stringify(parts).to_bytes())
+}
+
+fn ds_outgoing_path(a : DsStation, session : String, key : String) -> String {
+  let parts = base_codec::json_arr([
+    base_codec::json_str("ws1"),
+    base_codec::json_str(session),
+    base_codec::json_str("station-B"),
+    base_codec::json_str(key),
+  ])
+  a.remoting.root + "/outgoing/" + crypto::sha256_hex(base_codec::json_stringify(parts).to_bytes()) + ".json"
+}
+
+fn ds_read_json(path : String) -> base_codec::Json {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => j; Err(_) => base_codec::json_null() }
+    Err(_) => base_codec::json_null()
+  }
+}
+
+fn ds_zstd_pack(client : builders_core::ShellClient, raw : Bytes) -> Bytes {
+  match client.shell_call_wait("zstd.compress", base_codec::json_obj([("level", base_codec::json_int(1))]), Some(raw)) {
+    Ok((_, Some(b))) => b
+    _ => panic("zstd.compress failed")
+  }
+}

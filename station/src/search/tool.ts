@@ -74,6 +74,25 @@ const one = (text: string) => {
   return flat.length > TEXT_CHARS ? `${flat.slice(0, TEXT_CHARS)}…` : flat;
 };
 
+const time = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+const aTime = (v: unknown): v is number => typeof v === "number" && v > 0 && v < 8.64e15;
+
+/// What a profile has left as its station last read it (the reader's search_quota.pion), in a few words.
+function quotaSaid(q: any): string | null {
+  if (q === null || typeof q !== "object" || typeof q.state !== "string") return null;
+  const parts: string[] = q.state === "ok" ? [] : [one(q.state)];
+  for (const w of Array.isArray(q.windows) ? q.windows : []) {
+    if (typeof w?.leftPercent !== "number") continue;
+    const length = w.kind === "rolling" && typeof w.minutes === "number" ? (w.minutes % 1440 === 0 ? `${w.minutes / 1440} d` : `${Math.round(w.minutes / 6) / 10} h`) : (w.kind ?? w.label);
+    const name = [w.group, w.scope, length].filter((s) => typeof s === "string" && s !== "").map(one).join(" ");
+    parts.push(`${name !== "" ? `${name} ` : ""}${w.leftPercent}% left${aTime(w.resetsAt) ? ` (resets ${time(w.resetsAt)})` : ""}`);
+  }
+  if (q.unlimited === true) parts.push("unlimited credits");
+  else if (typeof q.balance === "string") parts.push(`balance ${one(q.balance)}`);
+  if (parts.length === 0) return null;
+  return `quota${aTime(q.checkedAt) ? ` read ${time(q.checkedAt)}` : ""}: ${parts.join("; ")}`;
+}
+
 function hitLine(h: Hit): string {
   const where: string[] = [];
   if (typeof h.chatTitle === "string" && h.chatTitle !== "") where.push(`in “${h.chatTitle}”`);
@@ -83,6 +102,8 @@ function hitLine(h: Hit): string {
   if (typeof h.job === "string") where.push(`job ${h.job}${typeof h.port === "number" ? ` (port ${h.port})` : ""}`);
   if (typeof h.path === "string") where.push(String(h.path));
   if (h.archived === true) where.push("archived");
+  const quota = h.kind === "profile" ? quotaSaid(h.quota) : null;
+  if (quota !== null) where.push(quota);
   const at = typeof h.at === "number" ? ` (${new Date(h.at).toISOString().slice(0, 16).replace("T", " ")} UTC)` : "";
   const title = h.title !== "" ? `${h.title}: ` : "";
   return `- ${title}${one(h.text)}${at}${where.length > 0 ? ` — ${where.join(", ")}` : ""}`;

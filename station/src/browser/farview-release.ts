@@ -49,7 +49,7 @@ export const farviewCacheDir = (target: string, release: FarviewRelease, env: No
 export function farviewSources(name: string, env: NodeJS.ProcessEnv = process.env): string[] {
   const said = (env.STILLFAIL_FARVIEW_SOURCES ?? "").split(",").map((s) => s.trim()).filter((s) => s !== "");
   if (said.length > 0) return said.map((s) => `${s}/${name}`);
-  const store = env.STILLFAIL_NATIVE_STORE ?? "https://app.still.fail/releases/natives";
+  const store = env.STILLFAIL_NATIVE_STORE ?? "https://app.monoid.build/releases/natives";
   const repo = env.STILLFAIL_NATIVE_REPO ?? "AFK-surf/monoid";
   const release = env.STILLFAIL_NATIVE_RELEASE ?? "native-artifacts";
   return [`gh:AFK-surf/farview-legacy@builds/${name}`, `${store}/${name}`, `https://github.com/${repo}/releases/download/${release}/${name}`];

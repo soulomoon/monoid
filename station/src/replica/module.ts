@@ -11,10 +11,12 @@ import { log } from "../ops/log.ts";
 import { restarter } from "../ops/restart.ts";
 import { diskOf } from "../ops/storage.ts";
 import { managesStation } from "../mesh/credential.ts";
-import { ControlPlane, Events, Key, MeshSide, Parts, Paths, Peers, Store } from "../services.ts";
+import { ControlPlane, Events, Key, MeshSide, Parts, Paths, Peers, Readers, Store } from "../services.ts";
 import { Agents } from "../sessions/agents.ts";
 import { retiredWs } from "../sessions/hub.ts";
 import { Copies } from "./copies.ts";
+import { CloudArchive } from "./cloud-archive.ts";
+import { transcriptCopy } from "../sessions/lifecycle.ts";
 import { readBackupConfig } from "./backup-config.ts";
 import { Retire } from "./retire.ts";
 import { RetireAsks, chatCards } from "./retire-asks.ts";
@@ -68,6 +70,29 @@ export const CopiesLive = Layer.effectDiscard(
       traces: () => meshSide.traces ?? null,
       diskTier: () => diskOf(data).then((d) => diskTier(d.free, d.total), () => "ok" as const),
     });
+    // Archived conversations sealed into each transcript-carrying S3/R2 target and, once archived long enough, let go of
+    // the disk; brought back as they are read or shown again (cloud-archive.ts).
+    const readers = yield* Readers;
+    const hub = agents.hub;
+    const cloudArchive = new CloudArchive({
+      store,
+      config: () => hub.config(),
+      backup: () => readBackupConfig(agents.config.raw()),
+      home: () => cloud.home(),
+      origin: () => key.id,
+      now: () => hub.now(),
+      restoring: (session) => hub.restoring(session),
+      transcriptCopy: (session) => transcriptCopy(hub, session),
+      formerly: () => copies.formerly(),
+      s3: { pace: copies.pace },
+    });
+    hub.cloudArchive = cloudArchive;
+    readers.cloudBack = { chats: (threads, signal) => cloudArchive.chats(threads, signal), transcripts: (sessions, signal) => cloudArchive.transcripts(sessions, signal) };
+    yield* Effect.addFinalizer(() => Effect.promise(async () => {
+      if (hub.cloudArchive === cloudArchive) hub.cloudArchive = null;
+      readers.cloudBack = null;
+      await cloudArchive.stop();
+    }));
     // The jobs and services of a workspace's chats up now (what a retirement stops and the preview lists), and this
     // station's own accounts (no copy borrowed, not the machine's login: what may move, share/index.ts moveProfile).
     // (each with what it takes to run it again where the chats go, as a restart does: jobs.ts `relaunch`; another
@@ -150,7 +175,6 @@ export const CopiesLive = Layer.effectDiscard(
     });
     yield* Effect.addFinalizer(() => Effect.promise(() => retire.close()));
     // station_retire: its cards in the asking chat, chosen in the app by an owner or admin (retire-asks.ts).
-    const hub = agents.hub;
     asks = new RetireAsks({
       data,
       here: () => key.id,
@@ -222,6 +246,7 @@ export const CopiesLive = Layer.effectDiscard(
       changed: () => events.overviewChanged("admin:copies"),
       handoff: (a) => handoffs.ask(a),
       quiet: (ws) => agents.hub.quietIn(ws),
+      cloudStranded: (gone) => store.cloudStranded(gone),
     }));
   }),
 );

@@ -36,13 +36,16 @@ export function agentRates(sources: Source[]) {
       chat: named.chat,
     };
   });
+  const unavailable = present.length === 0 && sources.length > 0;
   return {
     title: t("core-views.rates.title"),
-    total: present.length === 0 && sources.length > 0 ? "—" : t("core-views.rates.value", { n: count(total) }),
-    status: present.length === 0 && sources.length > 0 ? t("core-views.rates.unavailable") :
+    total: unavailable ? "—" : t("core-views.rates.value", { n: count(total) }),
+    ...(unavailable ? {} : { totalRate: total }),
+    status: unavailable ? t("core-views.rates.unavailable") :
       all.length > 0 ? t("core-views.rates.active", { n: all.length }) : t("core-views.rates.empty"),
     basis: t("core-views.rates.basis"),
     rows,
+    activeCount: all.length,
     more: all.length > RATE_ROWS ? t("core-views.rates.more", { n: all.length - RATE_ROWS }) : "",
     notes: [
       ...(offline > 0 ? [t("core-views.rates.offline", { n: offline })] : []),

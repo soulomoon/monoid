@@ -4,7 +4,7 @@
 // as nothing on the station changes.
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
-import { type Request, error, json } from "../api/request.ts";
+import { type Request, codedError, error, genericError, json, saidError } from "../api/request.ts";
 import type { Route } from "../api/admin.ts";
 import { tr } from "../ops/i18n.ts";
 import { scrubPaths } from "../ops/telemetry.ts";
@@ -152,14 +152,14 @@ export function reportRoutes(store: Store, deps: ReportDeps, send: (report: Json
       handle: async (r: Request, [rawId]) => {
         const id = Number(rawId);
         const thread = /^\d+$/.test(rawId ?? "") && Number.isSafeInteger(id) ? store.getThread(id) : null;
-        if (thread === null) return error(404, `unknown thread ${rawId}`);
+        if (thread === null) return codedError(404, `unknown thread ${rawId}`, "station.refused.chat.gone");
         let n: unknown;
         try {
           n = r.body.length === 0 ? undefined : JSON.parse(r.body.toString("utf8"))?.n;
         } catch {
-          return error(400, "invalid JSON");
+          return genericError(400, "invalid JSON");
         }
-        if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) return error(400, tr(r.lang, "station.admin.badN"));
+        if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) return saidError(r.lang, 400, "station.admin.badN");
         const entry = store.entriesBetween(thread.id, n, n)[0];
         if (entry === undefined || entry.authorKind !== STATION_AUTHOR || !/^⚠️/u.test(entry.text ?? "")) return error(404, tr(r.lang, "station.feedback.notAFailure"));
         const report = await noticeReport(store, thread, entry, r.viewer, deps);

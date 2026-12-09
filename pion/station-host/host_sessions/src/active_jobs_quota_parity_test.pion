@@ -1,0 +1,526 @@
+// Parity tests for:
+// - station/test/active-jobs-upgrade-bounded.test.ts (real non-zero INSERT ... SELECT vm_steps via Db::run and O(1) bounded write-tx vm_steps across 40/200/400 running jobs)
+// - station/test/fb44-accounts-revoked.test.ts (ProfileDoor::apply_quota_checked 30m unanswered-only TTL with literal ms boundaries, real AskHost/QuotaAny tickets, logical login_generation across re-login vs OAuth self-refresh, and signedOut -> login + manager notice)
+
+import "base_codec"
+import "builders_legacy"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn ajq_seed_running_jobs(db : sql_db::Db, n : Int) -> Unit {
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<n {
+      let id = "job-" + i.to_string()
+      let watch = if i % 2 == 0 { 1 } else { 0 }
+      let _ = t.run(
+        "INSERT INTO jobs(id,session_key,state,watch,token,port,started_at,name,command,cwd,log) VALUES(?1,?2,'running',?3,?1,NULL,?4,'','','','')",
+        [
+          base_codec::json_str(id),
+          base_codec::json_str("sess-" + (i % 7).to_string()),
+          sql_db::int64_to_json(watch.to_int64()),
+          sql_db::int64_to_json((1000 + i).to_int64()),
+        ],
+      )?
+    }
+    Ok(())
+  })
+}
+
+test "parity(active-jobs-upgrade-bounded): install_active_watches and install_other_active_jobs report real bounded write-tx vm_steps" {
+  // 1. Direct install (n = 40 <= 64): Db::run on final INSERT ... SELECT must report real non-zero vm_steps.
+  {
+    let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+    let db = st.db
+    ajf_drop_active_tables(db)
+    ajq_seed_running_jobs(db, 40)
+
+    let mut watch_insert_steps : Int = 0
+    let mut other_insert_steps : Int = 0
+    db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      if sql.contains("INSERT INTO active_watch_jobs SELECT") {
+        watch_insert_steps = watch_insert_steps + vm_steps
+      }
+      if sql.contains("INSERT INTO active_other_jobs SELECT") {
+        other_insert_steps = other_insert_steps + vm_steps
+      }
+    }))
+
+    debug_assert(station_store::install_active_watches(db).is_ok(), "install_active_watches")
+    debug_assert(station_store::install_other_active_jobs(db).is_ok(), "install_other_active_jobs")
+    db.set_query_observer(None)
+
+    debug_assert(
+      watch_insert_steps > 0,
+      "install_active_watches INSERT ... SELECT must report non-zero vm_steps via Db::run, got " + watch_insert_steps.to_string(),
+    )
+    debug_assert(
+      other_insert_steps > 0,
+      "install_other_active_jobs INSERT ... SELECT must report non-zero vm_steps via Db::run, got " + other_insert_steps.to_string(),
+    )
+  }
+
+  // 2. Bounded upgrade across 40, 200, 400 running jobs: per-step write-tx vm_steps stay O(1) bounded.
+  let max_per_step : Array[Int] = []
+  let total_steps : Array[Int] = []
+  for n in [40, 200, 400] {
+    let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+    let db = st.db
+    ajf_drop_active_tables(db)
+    ajq_seed_running_jobs(db, n)
+
+    let mut step_vm : Int = 0
+    let mut peak_vm : Int = 0
+    let mut sum_vm : Int = 0
+    db.set_query_observer(Some(fn(_sql : String, _args : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      step_vm = step_vm + vm_steps
+    }))
+
+    let mut done = false
+    for _ in 0..<200 {
+      step_vm = 0
+      match builders_legacy::active_step(db, limit=16) {
+        Ok(true) => {
+          if step_vm > peak_vm { peak_vm = step_vm }
+          sum_vm = sum_vm + step_vm
+          done = true
+          break
+        }
+        Ok(false) => {
+          if step_vm > peak_vm { peak_vm = step_vm }
+          sum_vm = sum_vm + step_vm
+        }
+        Err(_) => panic("builders_legacy::active_step failed for n=" + n.to_string())
+      }
+    }
+    db.set_query_observer(None)
+    debug_assert(done, "active_step must complete for n=" + n.to_string())
+    debug_assert(peak_vm > 0, "observer must report positive vm_steps for n=" + n.to_string())
+    max_per_step.push(peak_vm)
+    total_steps.push(sum_vm)
+  }
+
+  // 400-job peak per-step vm_steps must stay O(1) bounded relative to 200-job peak (not 2x) and well below total work.
+  debug_assert(
+    max_per_step[2] <= max_per_step[1] * 12 / 10 + 100,
+    "400-job peak step vm_steps must stay O(1) bounded vs 200-job: 40=" + max_per_step[0].to_string() +
+    " 200=" + max_per_step[1].to_string() + " 400=" + max_per_step[2].to_string(),
+  )
+  debug_assert(
+    max_per_step[2] < total_steps[2] / 2,
+    "400-job upgrade must spread work across multiple bounded steps: peak=" + max_per_step[2].to_string() +
+    " total=" + total_steps[2].to_string(),
+  )
+}
+
+fn ajq_drain_pool_jobs(pool : WaitPool) -> Array[ProfileJob] {
+  let out : Array[ProfileJob] = []
+  for _ in 0..<32 {
+    match pool.queue.try_recv() {
+      Ok(Some(Job::Profile(pj))) => out.push(pj)
+      _ => break
+    }
+  }
+  out
+}
+
+fn ajq_count_login_pushes(jobs : Array[ProfileJob]) -> Int {
+  let mut n = 0
+  for pj in jobs {
+    match pj.work {
+      PushLoginNotices(batches) => {
+        if batches.length() > 0 { n = n + 1 }
+      }
+      _ => ()
+    }
+  }
+  n
+}
+
+fn ajq_seed_status(db : sql_db::Db, id : String, check_json : String, quota_json : String) -> Unit {
+  let _ = db.run(
+    "INSERT INTO profile_status(profile,check_json,quota_json) VALUES(?1,?2,?3) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json, quota_json=excluded.quota_json",
+    [base_codec::json_str(id), base_codec::json_str(check_json), base_codec::json_str(quota_json)],
+  )
+}
+
+test "parity(fb44-accounts-revoked): ProfileDoor::apply_quota_checked enforces 30m unanswered-only TTL, real tickets, and logical login generation" {
+  let dir = station_sys::tmpdir() + "/sf-quota-checked-parity-" + station_sys::random_hex(6).unwrap_or("test")
+  debug_assert(station_sys::mkdir_p(dir + "/profiles/sh-1"), "mkdir tmp profile dir")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  let prof = match base_codec::json_parse("{\"id\":\"sh-1\",\"name\":\"Claude A\",\"runtime\":\"claude\",\"enabled\":true,\"access\":{\"kind\":\"subscription\"}}") { Ok(v) => v; Err(e) => panic(e) }
+  let cloud = match base_codec::json_parse("{\"origin\":\"https://app.still.fail\",\"station\":\"s\",\"workspace\":\"ws-home\",\"name\":\"willow\",\"removed_at\":null}") { Ok(v) => v; Err(e) => panic(e) }
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::product_of("") }
+  let pool = WaitPool::new(1, 16)
+  let req_box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let req_box = match req_box_res { Ok(b) => b; Err(e) => panic(e) }
+  let door = ProfileDoor::{
+    data: dir,
+    stop: host_runtime::CancelToken::new(),
+    box: req_box,
+    pool: pool,
+    share: None,
+    logins: open_profile_logins(dir),
+    machine: open_logins(dir),
+    tokens: TokenQuotas::new(),
+    login_cooldown: ProfileLoginCooldown::new(),
+    asks: Map::new(),
+    pending_overviews: PendingOverviews::new(),
+    next: 0L,
+    next_round: 0L,
+    next_kimi_renew: 0L,
+    kimi_scan_in_flight: false,
+    kimi_backoff: Map::new(),
+  }
+
+  // 1. Local AskHost (as_check == false) must allocate a real ticket > 0 and current logical login_gen.
+  debug_assert(door.submit_ask_host("sh-1", false, None), "submit_ask_host enqueues")
+  let ask_jobs = ajq_drain_pool_jobs(pool)
+  debug_assert(ask_jobs.length() == 1, "expected 1 AskHost job")
+  let mut ask_ticket : Int64 = 0L
+  let mut ask_gen : Int64 = 0L
+  match ask_jobs[0].work {
+    AskHost(pid, as_check, t, g, _, _) => {
+      debug_assert(pid == "sh-1" && !as_check, "AskHost payload matches")
+      ask_ticket = t
+      ask_gen = g
+    }
+    _ => panic("expected AskHost work")
+  }
+  debug_assert(ask_ticket > 0L && ask_gen == 1L, "AskHost must allocate ticket > 0 and initial login_gen == 1")
+
+  // 2. ticket == 0L is unconditionally rejected (no bypass escape hatch).
+  ajq_seed_status(db, "sh-1", "{\"state\":\"ok\",\"checkedAt\":1000}", "{\"state\":\"ok\",\"checkedAt\":1000}")
+  let (ch_zero, out_zero, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"signedOut\":true,\"detail\":\"revoked\",\"checkedAt\":2000}", 2000L, 0L, ask_gen, Some(prof), Some(cloud), words,
+  )
+  debug_assert(!ch_zero && field(out_zero, "state") == "ok", "ticket == 0L must be rejected")
+  debug_assert(ajq_count_login_pushes(ajq_drain_pool_jobs(pool)) == 0, "ticket == 0L must not push login notice")
+
+  // 3. Fresh 429 unanswered:true with no prior ok -> persists unavailable without internal unanswered key, keeps check ok.
+  let _ = db.run("DELETE FROM profile_status WHERE profile = 'sh-1'", [])
+  let _ = db.run("INSERT INTO profile_status(profile,check_json) VALUES('sh-1','{\"state\":\"ok\",\"checkedAt\":1000}')", [])
+  let (ch_429, out_429, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"unanswered\":true,\"detail\":\"429 rate limited\",\"checkedAt\":1000}", 1000L, ask_ticket, ask_gen, Some(prof), Some(cloud), words,
+  )
+  debug_assert(ch_429 && field(out_429, "state") == "unavailable", "fresh 429 persists unavailable")
+  debug_assert(base_codec::json_get(out_429, "unanswered").is_none(), "unanswered marker stripped before persisting")
+  let (chk_429, q_429) = status_of(db, "sh-1")
+  debug_assert(field(chk_429.unwrap_or(base_codec::json_null()), "state") == "ok", "fresh 429 must not revoke check")
+  debug_assert(base_codec::json_get(q_429.unwrap_or(base_codec::json_null()), "unanswered").is_none(), "stored quota_json omits unanswered")
+  debug_assert(ajq_count_login_pushes(ajq_drain_pool_jobs(pool)) == 0, "fresh 429 sends no login notice")
+
+  // 4. 30-minute TTL boundary with literal ms constants (1799999L vs 1800000L) AND unanswered-only guard.
+  ajq_seed_status(db, "sh-1", "{\"state\":\"ok\",\"checkedAt\":1000}", "{\"state\":\"ok\",\"checkedAt\":1000,\"windows\":[]}")
+  // 4a. Within 30 min (literal 1799999L ms) + unanswered:true -> preserves standing ok.
+  let (ch_within, out_within, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"unanswered\":true,\"detail\":\"timeout\",\"checkedAt\":1800999}", 1000L + 1799999L, ask_ticket, ask_gen, Some(prof), Some(cloud), words,
+  )
+  debug_assert(!ch_within && field(out_within, "state") == "ok", "literal 1799999ms unanswered must keep standing ok")
+  let (_, q_within) = status_of(db, "sh-1")
+  debug_assert(field(q_within.unwrap_or(base_codec::json_null()), "state") == "ok", "stored quota stays ok at 1799999ms")
+
+  // 4b. At exact 30 min boundary (literal 1800000L ms) + unanswered:true -> expires and persists unavailable.
+  let (ch_edge, out_edge, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"unanswered\":true,\"detail\":\"timeout\",\"checkedAt\":1801000}", 1000L + 1800000L, ask_ticket, ask_gen, Some(prof), Some(cloud), words,
+  )
+  debug_assert(ch_edge && field(out_edge, "state") == "unavailable", "literal 1800000ms unanswered must expire standing ok")
+  debug_assert(base_codec::json_get(out_edge, "unanswered").is_none(), "expired unanswered strips internal marker")
+
+  // 4c. Explicit unavailable (e.g. HTTP 401 without unanswered:true) within 30 min (literal 60000L ms) -> MUST immediately overwrite standing ok!
+  ajq_seed_status(db, "sh-1", "{\"state\":\"ok\",\"checkedAt\":1000}", "{\"state\":\"ok\",\"checkedAt\":1000,\"windows\":[]}")
+  let (ch_401, out_401, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"detail\":\"HTTP 401 unauthorized\",\"checkedAt\":61000}", 1000L + 60000L, ask_ticket, ask_gen, Some(prof), Some(cloud), words,
+  )
+  debug_assert(ch_401 && field(out_401, "state") == "unavailable", "explicit unavailable (no unanswered:true) must NOT keep standing ok for 30m")
+  let (_, q_401) = status_of(db, "sh-1")
+  debug_assert(field(q_401.unwrap_or(base_codec::json_null()), "state") == "unavailable", "stored quota immediately updated on explicit 401")
+
+  // 5. Out-of-order stale ticket rejected.
+  ajq_seed_status(db, "sh-1", "{\"state\":\"ok\",\"checkedAt\":1000}", "{\"state\":\"ok\",\"checkedAt\":1000}")
+  debug_assert(door.submit_quota("sh-1", prof, None), "submit_quota #1")
+  debug_assert(door.submit_quota("sh-1", prof, None), "submit_quota #2")
+  let q_jobs = ajq_drain_pool_jobs(pool)
+  debug_assert(q_jobs.length() == 2, "expected 2 QuotaAny jobs")
+  let mut t_old : Int64 = 0L
+  let mut t_new : Int64 = 0L
+  let mut g_cur : Int64 = 0L
+  match q_jobs[0].work { QuotaAny(_, _, t, g) => { t_old = t; g_cur = g }; _ => panic("expected QuotaAny #1") }
+  match q_jobs[1].work { QuotaAny(_, _, t, _) => { t_new = t }; _ => panic("expected QuotaAny #2") }
+  debug_assert(t_new > t_old, "quota tickets strictly increase")
+
+  let (ch_stale_t, _, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"signedOut\":true,\"detail\":\"stale\",\"checkedAt\":2000}", 2000L, t_old, g_cur, Some(prof), Some(cloud), words,
+  )
+  debug_assert(!ch_stale_t, "stale ticket must be rejected")
+  let (chk_stale_t, _) = status_of(db, "sh-1")
+  debug_assert(field(chk_stale_t.unwrap_or(base_codec::json_null()), "state") == "ok", "stale ticket must not revoke check")
+  debug_assert(ajq_count_login_pushes(ajq_drain_pool_jobs(pool)) == 0, "stale ticket sends no login push")
+
+  // 6. Logical login_generation via real production sign-in and PUT /profiles/:id credential replacement paths:
+  // 6a. Existing-profile re-login (POST /profiles/:id/login, fresh=false) completing via ProfileDoor::handle_login_sys_with
+  // advances login_generation so a late signedOut:true from before re-login cannot revoke the fresh login.
+  ajq_seed_status(db, "sh-1", "{\"state\":\"ok\",\"checkedAt\":1000}", "{\"state\":\"ok\",\"checkedAt\":1000}")
+  debug_assert(door.submit_quota("sh-1", prof, None), "submit_quota before existing-profile re-login")
+  let pre_relogin_jobs = ajq_drain_pool_jobs(pool)
+  let mut t_pre_relogin : Int64 = 0L
+  let mut gen_before : Int64 = 0L
+  match pre_relogin_jobs[0].work { QuotaAny(_, _, t, g) => { t_pre_relogin = t; gen_before = g }; _ => panic("expected QuotaAny before relogin") }
+
+  let logins = open_profile_logins(dir)
+  let ev_id = PROFILE_LOGIN_EVENTS + 7L
+  logins.pending.set(
+    "sh-1",
+    ProfileLogin::{
+      id: "sh-1",
+      runtime: "kiro",
+      service: "",
+      home: dir + "/profiles/sh-1",
+      fresh: false,
+      workspace: "ws-home",
+      state: "running",
+      url: None,
+      user_code: None,
+      error: None,
+      started_at: 1000L,
+      expires_at: 901000L,
+      created: None,
+      create_error: None,
+      child: None,
+      event_id: ev_id,
+      out_eof: false,
+      err_eof: false,
+      exited: false,
+      exit_code: None,
+      raw_output: "",
+      output: "",
+      opened: "",
+      page: host_connects::LoginPageLife::new(),
+      browser: false,
+      screen: None,
+      kiro: None,
+      agy: None,
+      words: host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() },
+    },
+  )
+  logins.events.set(ev_id, "sh-1")
+  let out_eof_b = Bytes::new(1)
+  out_eof_b[0] = (12).to_byte()
+  let err_eof_b = Bytes::new(1)
+  err_eof_b[0] = (13).to_byte()
+  let exit_ok_b = Bytes::new(9)
+  exit_ok_b[0] = (14).to_byte()
+  let (h1, _) = door.handle_login_sys_with(logins, fn(_ : ProfileLogin) -> Unit {}, ev_id, out_eof_b)
+  let (h2, _) = door.handle_login_sys_with(logins, fn(_ : ProfileLogin) -> Unit {}, ev_id, err_eof_b)
+  let (h3, ch3) = door.handle_login_sys_with(logins, fn(_ : ProfileLogin) -> Unit {}, ev_id, exit_ok_b)
+  debug_assert(h1 && h2 && h3 && ch3, "existing-profile login sys events handled and settled")
+
+  let gen_after_relogin = door.tokens.login_generation_of("sh-1")
+  debug_assert(gen_after_relogin == gen_before + 1L, "existing-profile re-login completion must advance login_generation")
+
+  // Late pre-relogin signedOut:true arriving before any new quota request MUST be rejected!
+  let (ch_late_relogin, out_late_relogin, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"signedOut\":true,\"detail\":\"old login revoked\",\"checkedAt\":3000}", 3000L, t_pre_relogin, gen_before, Some(prof), Some(cloud), words,
+  )
+  debug_assert(!ch_late_relogin && field(out_late_relogin, "state") == "ok", "late pre-relogin signedOut must be rejected")
+  let (chk_after_relogin, q_after_relogin) = status_of(db, "sh-1")
+  debug_assert(field(chk_after_relogin.unwrap_or(base_codec::json_null()), "state") == "ok", "re-login check stays ok")
+  debug_assert(field(q_after_relogin.unwrap_or(base_codec::json_null()), "state") == "ok", "re-login quota stays ok")
+  debug_assert(ajq_count_login_pushes(ajq_drain_pool_jobs(pool)) == 0, "late pre-relogin sends no login push")
+
+  // 6b. PUT /profiles/:id via ProfileDoor::edit_profile_with:
+  // Editing a non-credential field (name) keeps login_generation unchanged; replacing `access` advances login_generation.
+  let cfg_prof = match base_codec::json_parse("{\"id\":\"sh-1\",\"name\":\"Claude A\",\"runtime\":\"claude\",\"enabled\":true,\"access\":{\"kind\":\"api_key\",\"apiKey\":\"sk-old\"}}") { Ok(v) => v; Err(e) => panic(e) }
+  let cfg_json = base_codec::json_obj([("profiles", base_codec::json_arr([cfg_prof]))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg_json).to_bytes()), "write config.json")
+  let viewer = host_mesh::Viewer::{
+    sub: "u", name: "Ada", email: "ada@example.com", role: "admin", workspace: "ws-home", home: true, device: "d", lock_base: None, lock_proof: None,
+  }
+  let updater = fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+    ac_update_config_file(dir, f)
+  }
+  let ov = fn() -> OverviewBuild { OverviewBuild::NotReady }
+
+  // Rename only (no access change) -> generation stays gen_after_relogin.
+  let rename_ask = host_mesh::MemberAsk::new(viewer, "PUT", "/profiles/sh-1", "{}", "{\"name\":\"Claude Renamed\"}", 10L, host_mesh::PlaneInbox::new())
+  debug_assert(door.edit_profile_with(Some(cfg_prof), updater, "sh-1", rename_ask, ov).is_none(), "rename edit_profile succeeds")
+  debug_assert(door.tokens.login_generation_of("sh-1") == gen_after_relogin, "rename-only edit must not bump login_generation")
+
+  // Replace `access` credentials -> generation increments and late pre-edit signedOut:true is rejected.
+  debug_assert(door.submit_quota("sh-1", prof, None), "submit_quota before PUT /profiles/:id access change")
+  let pre_edit_jobs = ajq_drain_pool_jobs(pool)
+  let mut t_pre_edit : Int64 = 0L
+  let mut gen_pre_edit : Int64 = 0L
+  match pre_edit_jobs[0].work { QuotaAny(_, _, t, g) => { t_pre_edit = t; gen_pre_edit = g }; _ => panic("expected QuotaAny before edit") }
+
+  let cred_ask = host_mesh::MemberAsk::new(
+    viewer, "PUT", "/profiles/sh-1", "{}", "{\"access\":{\"kind\":\"api_key\",\"apiKey\":\"sk-new\"}}", 11L, host_mesh::PlaneInbox::new(),
+  )
+  debug_assert(door.edit_profile_with(Some(cfg_prof), updater, "sh-1", cred_ask, ov).is_none(), "access-change edit_profile succeeds")
+  let gen_after_edit = door.tokens.login_generation_of("sh-1")
+  debug_assert(gen_after_edit == gen_pre_edit + 1L, "PUT /profiles/:id access replacement must advance login_generation")
+
+  let (ch_late_edit, out_late_edit, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"signedOut\":true,\"detail\":\"old key revoked\",\"checkedAt\":3500}", 3500L, t_pre_edit, gen_pre_edit, Some(prof), Some(cloud), words,
+  )
+  debug_assert(!ch_late_edit && field(out_late_edit, "state") == "ok", "late pre-edit signedOut must be rejected")
+  let (chk_after_edit, q_after_edit) = status_of(db, "sh-1")
+  debug_assert(field(chk_after_edit.unwrap_or(base_codec::json_null()), "state") == "ok", "post-edit check stays ok")
+  debug_assert(field(q_after_edit.unwrap_or(base_codec::json_null()), "state") == "ok", "post-edit quota stays ok")
+  debug_assert(ajq_count_login_pushes(ajq_drain_pool_jobs(pool)) == 0, "late pre-edit sends no login push")
+
+  // 6c. Routine OAuth token refresh inside a probe (accessToken file changes on disk without re-login)
+  // keeps logical login_generation unchanged -> valid quota result writes normally!
+  let cred_path = dir + "/profiles/sh-1/.credentials.json"
+  let _ = station_sys::write_file_atomic(cred_path, "{\"claudeAiOauth\":{\"accessToken\":\"tok-before-refresh\"}}".to_bytes())
+  debug_assert(door.submit_quota("sh-1", prof, None), "submit_quota before OAuth self-refresh")
+  let refresh_jobs = ajq_drain_pool_jobs(pool)
+  let mut t_refresh : Int64 = 0L
+  let mut g_refresh : Int64 = 0L
+  match refresh_jobs[0].work { QuotaAny(_, _, t, g) => { t_refresh = t; g_refresh = g }; _ => panic("expected QuotaAny for refresh") }
+  // Probe refreshes OAuth access token on disk mid-flight:
+  let _ = station_sys::write_file_atomic(cred_path, "{\"claudeAiOauth\":{\"accessToken\":\"tok-after-oauth-refresh\"}}".to_bytes())
+  let (ch_refresh, out_refresh, _) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"ok\",\"checkedAt\":4000,\"windows\":[{\"key\":\"5h\",\"used\":12}]}", 4000L, t_refresh, g_refresh, Some(prof), Some(cloud), words,
+  )
+  debug_assert(ch_refresh && field(out_refresh, "state") == "ok", "same-login OAuth token refresh must persist updated quota")
+  let (_, q_refresh) = status_of(db, "sh-1")
+  debug_assert(
+    match prop(q_refresh.unwrap_or(base_codec::json_null()), "checkedAt") { Num(n, _) => n.to_int64() == 4000L; _ => false },
+    "stored quota reflects post-refresh checkedAt=4000",
+  )
+
+  // 7. Current (ticket, login_gen) with signedOut:true transitions check -> login and enqueues manager PushLoginNotices once.
+  let (ch_revoked, out_revoked, notify_err) = door.apply_quota_checked(
+    db, "sh-1", "{\"state\":\"unavailable\",\"signedOut\":true,\"detail\":\"oauth revoked\",\"checkedAt\":5000}", 5000L, t_refresh, g_refresh, Some(prof), Some(cloud), words,
+  )
+  debug_assert(ch_revoked && field(out_revoked, "state") == "unavailable" && notify_err.is_none(), "current signedOut succeeds cleanly")
+  let (chk_revoked, _) = status_of(db, "sh-1")
+  debug_assert(
+    field(chk_revoked.unwrap_or(base_codec::json_null()), "state") == "login" &&
+    field(chk_revoked.unwrap_or(base_codec::json_null()), "detail") == "oauth revoked",
+    "current signedOut transitions check to login with detail",
+  )
+  debug_assert(ajq_count_login_pushes(ajq_drain_pool_jobs(pool)) == 1, "current signedOut enqueues manager PushLoginNotices once")
+
+  db.close()
+  lrm_rm_dir(dir)
+}
+
+test "parity(quota-dedup): background apply_quota_checked suppresses changed=true when only checkedAt changes" {
+  let dir = station_sys::tmpdir() + "/sf-quota-dedup-" + station_sys::random_hex(6).unwrap_or("test")
+  debug_assert(station_sys::mkdir_p(dir + "/profiles/dedup-1"), "mkdir tmp profile dir")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let prof = match base_codec::json_parse("{\"id\":\"dedup-1\",\"name\":\"Claude A\",\"runtime\":\"claude\",\"enabled\":true,\"access\":{\"kind\":\"subscription\"}}") { Ok(v) => v; Err(e) => panic(e) }
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::product_of("") }
+  let pool = WaitPool::new(1, 16)
+  let req_box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let req_box = match req_box_res { Ok(b) => b; Err(e) => panic(e) }
+  let door = ProfileDoor::{
+    data: dir,
+    stop: host_runtime::CancelToken::new(),
+    box: req_box,
+    pool: pool,
+    share: None,
+    logins: open_profile_logins(dir),
+    machine: open_logins(dir),
+    tokens: TokenQuotas::new(),
+    login_cooldown: ProfileLoginCooldown::new(),
+    asks: Map::new(),
+    pending_overviews: PendingOverviews::new(),
+    next: 0L,
+    next_round: 0L,
+    next_kimi_renew: 0L,
+    kimi_scan_in_flight: false,
+    kimi_backoff: Map::new(),
+  }
+  debug_assert(door.submit_quota("dedup-1", prof, None), "submit_quota")
+  let q_jobs = ajq_drain_pool_jobs(pool)
+  let mut t1 : Int64 = 0L
+  let mut g1 : Int64 = 0L
+  match q_jobs[0].work { QuotaAny(_, _, t, g) => { t1 = t; g1 = g }; _ => panic("expected QuotaAny") }
+
+  let q1 = "{\"state\":\"ok\",\"checkedAt\":1000,\"windows\":[{\"key\":\"5h\",\"used\":20}]}"
+  let q2_same = "{\"state\":\"ok\",\"checkedAt\":2000,\"windows\":[{\"key\":\"5h\",\"used\":20}]}"
+  let q3_diff = "{\"state\":\"ok\",\"checkedAt\":3000,\"windows\":[{\"key\":\"5h\",\"used\":35}]}"
+
+  // 1. Baseline background check -> changed = true.
+  let (ch1, _, _) = door.apply_quota_checked(db, "dedup-1", q1, 1000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch1, "first quota write must report changed=true")
+
+  // 2. Background poll (stands=true) with identical content and newer checkedAt -> changed = false, stored checkedAt updated.
+  let (ch2, _, _) = door.apply_quota_checked(db, "dedup-1", q2_same, 2000L, t1, g1, Some(prof), None, words)
+  debug_assert(!ch2, "unchanged background quota poll must report changed=false")
+  let (_, stored2) = status_of(db, "dedup-1")
+  debug_assert(
+    match prop(stored2.unwrap_or(base_codec::json_null()), "checkedAt") { Num(n, _) => n.to_int64() == 2000L; _ => false },
+    "stored quota checkedAt updated to 2000",
+  )
+
+  // 3. Background poll with changed used -> changed = true.
+  let (ch3, _, _) = door.apply_quota_checked(db, "dedup-1", q3_diff, 3000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch3, "changed quota content must report changed=true")
+
+  // 4. Plan precedence flip: check=Pro@4000, quota=Max@3000 -> quota=Max@5000 reports changed=true; @6000 reports changed=false.
+  ajq_seed_status(db, "dedup-1", "{\"state\":\"ok\",\"plan\":\"Pro\",\"checkedAt\":4000}", "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":3000,\"windows\":[{\"key\":\"5h\",\"used\":35}]}")
+  let q_flip = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":5000,\"windows\":[{\"key\":\"5h\",\"used\":35}]}"
+  let q_after_flip = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":6000,\"windows\":[{\"key\":\"5h\",\"used\":35}]}"
+  let (ch4, _, _) = door.apply_quota_checked(db, "dedup-1", q_flip, 5000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch4, "crossing quota.checkedAt > check.checkedAt must report changed=true")
+  let (ch5, _, _) = door.apply_quota_checked(db, "dedup-1", q_after_flip, 6000L, t1, g1, Some(prof), None, words)
+  debug_assert(!ch5, "subsequent tick with unchanged precedence must report changed=false")
+
+  // 5. Hour-boundary crossing reports changed=true once, next same-hour tick reports changed=false.
+  let q_next_hour = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":3601000,\"windows\":[{\"key\":\"5h\",\"used\":35}]}"
+  let q_same_new_hour = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":3605000,\"windows\":[{\"key\":\"5h\",\"used\":35}]}"
+  let (ch6, _, _) = door.apply_quota_checked(db, "dedup-1", q_next_hour, 3601000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch6, "hour-boundary crossing must report changed=true")
+  let (ch7, _, _) = door.apply_quota_checked(db, "dedup-1", q_same_new_hour, 3605000L, t1, g1, Some(prof), None, words)
+  debug_assert(!ch7, "subsequent tick in new hour must report changed=false")
+
+  // 6. Sub-minute resetsAt/expiry jitter across whole-minute boundary stays silent while preserving raw ms; real shifts emit.
+  let q_jitter_a = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":3610000,\"windows\":[{\"key\":\"7d\",\"used\":100,\"resetsAt\":1796853599590}],\"scoped\":[{\"key\":\"7d-fable\",\"used\":100,\"resetsAt\":1796853599590}],\"resetExpiries\":[1798265880297],\"resets\":[{\"id\":\"r1\",\"left\":1,\"expiries\":[1798265880297]}]}"
+  let q_jitter_b = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":3910000,\"windows\":[{\"key\":\"7d\",\"used\":100,\"resetsAt\":1796853600504}],\"scoped\":[{\"key\":\"7d-fable\",\"used\":100,\"resetsAt\":1796853600504}],\"resetExpiries\":[1798265879810],\"resets\":[{\"id\":\"r1\",\"left\":1,\"expiries\":[1798265879810]}]}"
+  let q_real_shift = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":4210000,\"windows\":[{\"key\":\"7d\",\"used\":100,\"resetsAt\":1796871600000}],\"scoped\":[{\"key\":\"7d-fable\",\"used\":100,\"resetsAt\":1796853600504}],\"resetExpiries\":[1798265879810],\"resets\":[{\"id\":\"r1\",\"left\":1,\"expiries\":[1798265879810]}]}"
+  let q_reset_zero = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":4220000,\"windows\":[{\"key\":\"7d\",\"used\":100,\"resetsAt\":0}],\"scoped\":[{\"key\":\"7d-fable\",\"used\":100,\"resetsAt\":1796853600504}],\"resetExpiries\":[1798265879810],\"resets\":[{\"id\":\"r1\",\"left\":1,\"expiries\":[1798265879810]}]}"
+  let q_reset_small = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":4230000,\"windows\":[{\"key\":\"7d\",\"used\":100,\"resetsAt\":1000}],\"scoped\":[{\"key\":\"7d-fable\",\"used\":100,\"resetsAt\":1796853600504}],\"resetExpiries\":[1798265879810],\"resets\":[{\"id\":\"r1\",\"left\":1,\"expiries\":[1798265879810]}]}"
+  let (ch8, _, _) = door.apply_quota_checked(db, "dedup-1", q_jitter_a, 3610000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch8, "baseline with resetsAt reports changed=true")
+  let (ch9, _, _) = door.apply_quota_checked(db, "dedup-1", q_jitter_b, 3910000L, t1, g1, Some(prof), None, words)
+  debug_assert(!ch9, "sub-minute resetsAt/expiry jitter must report changed=false")
+  let (_, stored_jitter) = status_of(db, "dedup-1")
+  let stored_reset = match prop(stored_jitter.unwrap_or(base_codec::json_null()), "windows") {
+    Arr(ws) if ws.length() > 0 => match prop(ws[0], "resetsAt") { Num(n, _) => n.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  debug_assert(stored_reset == 1796853600504L, "stored quota preserves exact raw resetsAt ms")
+  let (ch10, _, _) = door.apply_quota_checked(db, "dedup-1", q_real_shift, 4210000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch10, "real +5h resetsAt shift must report changed=true")
+  let (ch11, _, _) = door.apply_quota_checked(db, "dedup-1", q_reset_zero, 4220000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch11, "positive -> 0 resetsAt must report changed=true")
+  let (ch12, _, _) = door.apply_quota_checked(db, "dedup-1", q_reset_small, 4230000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch12, "0 -> small positive resetsAt must report changed=true")
+
+  // 7. Expiry-boundary crossing at fixed clock t = 1800000600000: t - 410ms -> t + 504ms and t - 29s -> t + 29s report changed=true.
+  let q_exp_before = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":1800000600000,\"windows\":[{\"key\":\"5h\",\"used\":100,\"resetsAt\":1800000599590}]}"
+  let q_exp_after = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":1800000600000,\"windows\":[{\"key\":\"5h\",\"used\":100,\"resetsAt\":1800000600504}]}"
+  let q_exp_m29 = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":1800000600000,\"windows\":[{\"key\":\"5h\",\"used\":100,\"resetsAt\":1800000571000}]}"
+  let q_exp_p29 = "{\"state\":\"ok\",\"plan\":\"Max\",\"checkedAt\":1800000600000,\"windows\":[{\"key\":\"5h\",\"used\":100,\"resetsAt\":1800000629000}]}"
+  let _ = door.apply_quota_checked(db, "dedup-1", q_exp_before, 1800000600000L, t1, g1, Some(prof), None, words)
+  let (ch13, _, _) = door.apply_quota_checked(db, "dedup-1", q_exp_after, 1800000600000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch13, "crossing now (t-410ms -> t+504ms) must report changed=true")
+  let _ = door.apply_quota_checked(db, "dedup-1", q_exp_m29, 1800000600000L, t1, g1, Some(prof), None, words)
+  let (ch14, _, _) = door.apply_quota_checked(db, "dedup-1", q_exp_p29, 1800000600000L, t1, g1, Some(prof), None, words)
+  debug_assert(ch14, "crossing now (t-29s -> t+29s) must report changed=true")
+
+  db.close()
+  lrm_rm_dir(dir)
+}

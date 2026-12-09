@@ -26,6 +26,7 @@ import "i18n"
 import "lock"
 import "mesh"
 import "protocol"
+import "views"
 
 /// How long a code waits to be typed, on the trusted device (wrong codes do not put it off).
 pub let PAIR_WAIT_MS : Int = 300000
@@ -155,10 +156,13 @@ struct PairState {
   mut moved_hook : Option[(String) -> Unit]
   // this device's keys still being read as the app starts (`signerLoading`)
   mut keys_loading : Bool
+  waiting_for_signer : Map[Int, (PairServe, base_codec::Json)]
+  workspace_reads : Map[String, Int]
   mut touched_prompts : Bool
   mut touched_lock : Bool
   mut serial : Int
   mut runs : Int
+  mut begin_seq : Int64
 }
 
 fn PairState::new() -> PairState {
@@ -169,10 +173,13 @@ fn PairState::new() -> PairState {
     random: None,
     moved_hook: None,
     keys_loading: false,
+    waiting_for_signer: Map::new(),
+    workspace_reads: Map::new(),
     touched_prompts: false,
     touched_lock: false,
     serial: 0,
     runs: 0,
+    begin_seq: 0L,
   }
 }
 
@@ -214,6 +221,13 @@ pub fn ClientCore::pair_relays(self : ClientCore, extra : Array[String] = [], tr
       for i in 0..<y.workspaces.length() {
         waits.push(y.workspaces[i])
       }
+      if y.bound_personal.is_some() {
+        for ws in self.membership.known_workspaces() {
+          if self.workspace_owner(ws) == Some(y.sub) {
+            waits.push(ws)
+          }
+        }
+      }
     }
     None => ()
   }
@@ -236,10 +250,21 @@ pub fn ClientCore::set_pair_random(self : ClientCore, random : (Int) -> Bytes) -
   self.pair.random = Some(random)
 }
 
-/// Say whether this device's keys are still being read (`signerLoading`, `core_runtime` as it starts): meanwhile a new
-/// device it could not approve yet is told to dial again (`retry`), never turned away.
+/// Release pending workspace hellos on their original streams once the startup signer read finishes.
 pub fn ClientCore::set_device_identity_loading(self : ClientCore, loading : Bool) -> Unit {
   self.pair.keys_loading = loading
+  if !loading {
+    let waiting = self.pair.waiting_for_signer
+    for id in waiting.keys() {
+      match waiting.get(id) {
+        Some((serve, hello)) => {
+          waiting.remove(id)
+          self.pair_served_hello(serve, Some(hello))
+        }
+        None => ()
+      }
+    }
+  }
 }
 
 /// Whether the `lockPrompts` and `lock` topics are to be told (`lockSeen.touch`), cleared by asking:
@@ -284,6 +309,14 @@ fn ClientCore::pair_now_secs(self : ClientCore) -> Double {
 /// device showing its code let go, their connections closed, nothing more signed for them.
 pub fn ClientCore::pair_let_go(self : ClientCore) -> Unit {
   self.pair_cancel()
+  self.pair.workspace_reads.clear()
+  let waiting = self.pair.waiting_for_signer
+  for id in waiting.keys() {
+    match waiting.get(id) {
+      Some((serve, _)) => self.pair_serve_over(serve)
+      None => ()
+    }
+  }
   let all : Array[PairAsking] = []
   for i in 0..<self.pair.askings.length() {
     all.push(self.pair.askings[i])
@@ -642,8 +675,25 @@ fn ClientCore::call_lock_pair(self : ClientCore, id : Int64, name : String, ws :
 
 // ── the `lock` topic's `me.pair` ──
 
+/// `coversWorkspace` in `views/pair.ts`: a person's code and approval apply where their lock admits their devices.
+fn ClientCore::pair_covers_workspace(self : ClientCore, places : Array[String], ws : String) -> Bool {
+  if places.contains(ws) {
+    return true
+  }
+  if ws.starts_with("person:") {
+    return false
+  }
+  match self.workspace_owner(ws) {
+    Some(sub) => places.contains(lock::person_ws(sub)) && match self.held_lock_state(ws) {
+      Some(state) => state.moved.is_some() || state.persons.contains(sub)
+      None => false
+    }
+    None => false
+  }
+}
+
 /// This device's try as the page of workspace `ws` shows it (`mine`): None where no try of this account waits there.
-fn ClientCore::pair_mine(self : ClientCore, ws : String) -> Option[base_codec::Json] {
+fn ClientCore::pair_mine(self : ClientCore, ws : String, display_ws : Option[String] = None) -> Option[base_codec::Json] {
   let y = match self.pair.trying {
     Some(y) => y
     None => return None
@@ -673,12 +723,24 @@ fn ClientCore::pair_mine(self : ClientCore, ws : String) -> Option[base_codec::J
   }
   // Signed in elsewhere, not here: no trusted device that answered approves it in this one.
   match y.approved_in {
-    Some(inn) => if y.state == "done" && !inn.contains(ws) {
+    Some(inn) => if y.state == "done" && !self.pair_covers_workspace(inn, ws) {
+      let where : Array[String] = []
+      for approved in inn {
+        if approved.starts_with("person:") {
+          for owned in self.personal_owned_workspaces() {
+            if owned != ws && !where.contains(owned) && self.pair_covers_workspace([approved], owned) {
+              where.push(owned)
+            }
+          }
+        } else if !where.contains(approved) {
+          where.push(approved)
+        }
+      }
       let names : Array[String] = []
-      for i in 0..<inn.length() {
-        let n = self.pair_ws_name(inn[i])
-        if n.length() > 0 {
-          names.push(n)
+      for approved in where {
+        let name = self.pair_ws_name(approved)
+        if name.length() > 0 {
+          names.push(name)
         }
       }
       let error = if names.length() == 0 {
@@ -726,40 +788,150 @@ fn ClientCore::pair_mine(self : ClientCore, ws : String) -> Option[base_codec::J
     Some(a) => a
     None => []
   }
-  let st = self.held_lock_state(ws)
-  let showing : Array[base_codec::Json] = []
-  let rest : Array[base_codec::Json] = []
+  let here = display_ws.unwrap_or(ws)
+  let st = self.held_effective_lock(here)
+  let seen = views::lock_device_uses(if st.is_some() { vj_arr(self.lock_was(here).seen) } else { [] }, fn(_) { true })
+  let people : Map[String, base_codec::Json] = Map::new()
+  match self.lock_workspace_view(here) {
+    Some(workspace) => {
+      for member in vj_arr(base_codec::json_get(workspace, "members")) {
+        people.set(j_str(member, "sub"), member)
+      }
+    }
+    None => ()
+  }
+  let personal_labels : Map[String, String] = Map::new()
+  if ws.starts_with("person:") {
+    for device in self.personal_dialled() {
+      personal_labels.set(device.id, device.label)
+    }
+  }
+  let rows : Array[(Bool, Double, base_codec::Json)] = []
   for i in 0..<ids.length() {
     let id = ids[i]
     let shows = match y.met.get(id) {
-      Some(m) => m.workspaces.contains(ws)
+      Some(m) => self.pair_covers_workspace(m.workspaces, ws)
       None => false
     }
-    let (kind, label) = match st {
-      Some(s) => match s.devices.get(id) {
-        Some(d) => (d.kind, d.label)
-        None => ("app", "")
+    let device = match st {
+      Some(s) => match moved_device_for(s.state, y.sub, id) {
+        Some(d) => Some(d)
+        None => s.state.devices.get(id)
       }
-      None => ("app", "")
+      None => None
     }
-    let row = base_codec::json_obj([
+    let (kind, label, older, at) = match device {
+      Some(d) => {
+        let use = views::lock_device_last_used(d, seen)
+        (d.kind, if use.label.length() > 0 { use.label } else { d.label }, d.endpoints.is_some(), use.at)
+      }
+      None => ("app", personal_labels.get(id).unwrap_or(""), false, None)
+    }
+    let (_, app, name, phone) = views::lock_device_display(kind, label, older, self.lang, self.cloud_origin)
+    let fields = [
       ("id", base_codec::json_str(id)),
       ("showing", base_codec::json_bool(shows)),
-      ("kind", base_codec::json_str("computer")),
-      ("nameText", base_codec::json_str(self.lock_device_text(kind, label, false))),
-      ("lastSeen", base_codec::json_null()),
-    ])
-    if shows {
-      showing.push(row)
+      ("kind", base_codec::json_str(if phone { "phone" } else { "computer" })),
+      ("nameText", base_codec::json_str(name)),
+      ("lastSeen", match at { Some(t) => base_codec::json_num(t); None => base_codec::json_null() }),
+    ]
+    if app.length() > 0 {
+      fields.push(("appText", base_codec::json_str(app)))
+    }
+    match (device, st) {
+      (Some(d), Some(s)) if d.sub != y.sub => {
+        let person = people.get(d.sub).unwrap_or(base_codec::json_null())
+        let name = j_str(person, "name")
+        let signed_email = match s.state.members.get(d.sub) { Some(m) => m.email; None => "" }
+        let owner = if name.length() > 0 { name } else if signed_email.length() > 0 { signed_email } else { j_str(person, "email") }
+        if owner.length() > 0 {
+          fields.push(("ownerText", base_codec::json_str(owner)))
+        }
+      }
+      _ => ()
+    }
+    rows.push((shows, at.unwrap_or(-1.0), base_codec::json_obj(fields)))
+  }
+  let approver_rows : Array[base_codec::Json] = []
+  for row in views::js_sort(rows, fn(a, b) {
+    if a.0 != b.0 {
+      if a.0 { -1 } else { 1 }
+    } else if a.1 > b.1 {
+      -1
+    } else if a.1 < b.1 {
+      1
     } else {
-      rest.push(row)
+      0
+    }
+  }) {
+    approver_rows.push(row.2)
+  }
+  fs.push(("approvers", base_codec::json_arr(approver_rows)))
+  Some(with_self(fs))
+}
+
+/// Enrich `pair` with `approversUnverifiedText` where personal approvers come from unpinned stations (`lock.ts:3965`).
+fn ClientCore::pair_with_unverified_text(self : ClientCore, ws : String, p : base_codec::Json) -> base_codec::Json {
+  if !self.personal_unverified_in() {
+    return p
+  }
+  let apps = match base_codec::json_get(p, "approvers") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return p
+  }
+  let ws_now = if ws.length() == 0 { self.workspace } else { ws }
+  let eff = self.held_effective_lock(ws_now)
+  let mut has_unlisted = false
+  for a in apps {
+    let id = match proto_str(a, "id") {
+      Some(x) => x
+      None => continue
+    }
+    let in_devices = match eff {
+      Some(e) => e.state.devices.contains(id)
+      None => false
+    }
+    if !in_devices {
+      has_unlisted = true
+      break
     }
   }
-  for i in 0..<rest.length() {
-    showing.push(rest[i])
+  if !has_unlisted {
+    return p
   }
-  fs.push(("approvers", base_codec::json_arr(showing)))
-  Some(with_self(fs))
+  match p {
+    base_codec::Json::Obj(fs) => {
+      let out = fs.copy()
+      base_codec::json_obj_set(out, "approversUnverifiedText", base_codec::json_str(i18n::tr(self.lang, "core-misc.personal.elsewhereUnverified")))
+      base_codec::json_obj(out)
+    }
+    _ => p
+  }
+}
+
+/// Whether a try of this device's to verify workspace `ws`' replaced root is under way (`pairs.adoptingRoot`).
+fn ClientCore::pair_adopting_root(self : ClientCore, ws : String) -> Bool {
+  match self.pair.trying {
+    Some(y) => y.epoch == self.account_epoch && (match y.adopt { Some(ad) => ad.ws == ws; None => false })
+    None => false
+  }
+}
+
+/// A try's `pair` saying the root it verifies (`LockPair.adoptRoot`, `pairs.adoptingGenesis`): a page shows its code's
+/// steps as that verification only where this names the root it offers.
+fn ClientCore::pair_adopt_said(self : ClientCore, ws : String, p : base_codec::Json) -> base_codec::Json {
+  let root = match self.pair.trying {
+    Some(y) => match y.adopt { Some(ad) => if ad.ws == ws { ad.expected } else { "" }; None => "" }
+    None => ""
+  }
+  match p {
+    base_codec::Json::Obj(fs) if root != "" => {
+      let out = fs.copy()
+      base_codec::json_obj_set(out, "adoptRoot", base_codec::json_str(root))
+      base_codec::json_obj(out)
+    }
+    _ => p
+  }
 }
 
 /// The `lock` topic's value with this device's try in its `me` (`lockView`'s `pair`), where it waits there (not in the
@@ -769,20 +941,51 @@ fn ClientCore::pair_in_lock_view(self : ClientCore, ws : String, v : base_codec:
     Some(base_codec::Json::Obj(fs)) => fs
     _ => return v
   }
-  if self.lock_outside_own(ws) && !self.lock_station_waiting(ws) {
+  // A try to verify the workspace's replaced root (`lock.adoptNewRoot`) is this device's `pair` where one is under
+  // way, as `lockView` has it (`adoptingRoot ? pairs.mine(inner, ws) : …`, and `canRestart` never then): what the
+  // device is by itself (`ownLock`, `confirmed`, `waiting`) is worked out as ever, and only its `pair` is that try's,
+  // saying which root it verifies (`adoptRoot`).
+  let adopting : Option[base_codec::Json] = if self.pair_adopting_root(ws) {
+    match self.pair_mine(ws) {
+      Some(p) => Some(self.pair_adopt_said(ws, self.pair_with_unverified_text(ws, p)))
+      None => None
+    }
+  } else {
+    None
+  }
+  let locked = base_codec::json_get(v, "locked") is Some(base_codec::Json::Bool(true))
+  if !locked && self.device_kind == "app" && self.membership.effective_sub().length() > 0 {
+    let standing = self.personal_standing()
+    if standing == "outside" || standing == "replaced" {
+      let fields = me.copy()
+      base_codec::json_obj_set(fields, "ownStep", base_codec::json_bool(true))
+      return with_field(v, "me", Some(base_codec::json_obj(fields)))
+    }
+  }
+  let confirmed_outside = locked && self.pair_workspace_binding(ws).is_none() && pair_jtrue(base_codec::json_obj(me), "confirmed") &&
+  pair_jtrue(v, "signs") && self.pair_confirmed_outside(ws)
+  if confirmed_outside || (self.lock_outside_own(ws) && !self.lock_station_waiting(ws)) {
     let fields = me.copy()
     base_codec::json_obj_set(fields, "ownLock", base_codec::json_bool(true))
-    base_codec::json_obj_set(fields, "confirmed", base_codec::json_bool(false))
-    base_codec::json_obj_set(fields, "waiting", base_codec::json_bool(true))
-    match self.personal_pair_state() {
-      Some(p) => {
-        base_codec::json_obj_set(fields, "pair", p)
-        if proto_str(p, "state") == Some("none") {
-          base_codec::json_obj_set(fields, "restartText", base_codec::json_str(i18n::tr(self.lang, "android-misc.personal.restart")))
-          base_codec::json_obj_set(fields, "restartNoteText", base_codec::json_str(i18n::tr(self.lang, "core-misc.lock.restartNote")))
+    if !confirmed_outside {
+      base_codec::json_obj_set(fields, "confirmed", base_codec::json_bool(false))
+      base_codec::json_obj_set(fields, "waiting", base_codec::json_bool(true))
+    }
+    match adopting {
+      // (the root's try in the place of its person's own lock's, and nothing begun anew while it goes)
+      Some(p) => base_codec::json_obj_set(fields, "pair", p)
+      None =>
+      match self.personal_pair_state(display_ws=Some(ws)) {
+        Some(p) => {
+          base_codec::json_obj_set(fields, "pair", self.pair_with_unverified_text(ws, p))
+          let state = proto_str(p, "state")
+          if state == Some("none") || state == Some("failed") {
+            base_codec::json_obj_set(fields, "restartText", base_codec::json_str(i18n::tr(self.lang, "android-misc.personal.restart")))
+            base_codec::json_obj_set(fields, "restartNoteText", base_codec::json_str(i18n::tr(self.lang, "core-misc.lock.restartNote")))
+          }
         }
+        None => ()
       }
-      None => ()
     }
     return with_field(v, "me", Some(base_codec::json_obj(fields)))
   }
@@ -794,12 +997,16 @@ fn ClientCore::pair_in_lock_view(self : ClientCore, ws : String, v : base_codec:
     Some(base_codec::Json::Bool(b)) => b
     _ => false
   }
-  if !waits && !unsigned {
+  if !waits && !unsigned && adopting.is_none() {
     return v
   }
-  let pair = match self.pair_mine(ws) {
+  let pair = match adopting {
     Some(p) => p
-    None => return v
+    None =>
+    match self.pair_mine(ws) {
+      Some(p) => self.pair_with_unverified_text(ws, p)
+      None => return v
+    }
   }
   let me_out : Array[(String, base_codec::Json)] = []
   for i in 0..<me.length() {
@@ -870,13 +1077,15 @@ fn ClientCore::pair_look_again(
 /// `lock.pair`: the trusted devices dialled, each that answers asked to show a code (`begin`). Answered once the try
 /// is under way (its key made where none is kept); what comes of it is `me.pair`.
 fn ClientCore::pair_begin_k(self : ClientCore, requested : String, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+  let seq = self.pair_claim_begin_seq()
+  let was_first = self.device_kind == "app" && self.lock_left_first(requested)
   let base = self.device_id
   if base.length() > 0 {
-    self.pair_begin_as_k(requested, base, k)
+    self.pair_begin_after_refusal_read(requested, base, seq, was_first, k)
     return
   }
   // (a cold start: no key of its own known yet, made first where the host can, `pair.ts`'s `mesh`, then the try
-  // begun with it under the account it was asked under)
+  // begun with it under the account and initial mode it was asked under)
   let no_key = protocol::CoreError::{ code: "invalid_params", message: "this device has no key of its own yet" }
   let key_k = match self.pair.host {
     Some(h) =>
@@ -899,8 +1108,12 @@ fn ClientCore::pair_begin_k(self : ClientCore, requested : String, k : (Result[b
       k(Err(signed_out_error(self.lang)))
       return
     }
+    if self.pair.begin_seq != seq {
+      k(Err(lock_err("pair_ended", pair_ended_text(self.lang, []))))
+      return
+    }
     match r {
-      Ok(id) => if id.length() > 0 { self.pair_begin_as_k(requested, id, k) } else { k(Err(no_key)) }
+      Ok(id) => if id.length() > 0 { self.pair_begin_after_refusal_read(requested, id, seq, was_first, k) } else { k(Err(no_key)) }
       Err(_) => k(Err(no_key))
     }
   })

@@ -22,11 +22,12 @@ const DAY_MS = 86_400_000;
 /// The year's weeks, each a column of its seven days, Sunday first (Codex's WEEK_COUNT, DAY_COUNT).
 export const WEEKS = USAGE_WEEKS;
 const WEEK_DAYS = 7;
-/// Where chats come from, by their surface's kind: the station's own (by the product's name), Slack, Feishu.
+/// Where chats come from, by their surface's kind: the station's own (by the product's name), Slack, Feishu, WeChat.
 function placeName(place: string): string {
   if (isOwnSurface(place)) return brand.name();
   if (place === "slack") return "Slack";
   if (place === "feishu") return t("core-views.usage.summary.feishu");
+  if (place === "weixin") return t("core-views.usage.summary.weixin");
   return place;
 }
 

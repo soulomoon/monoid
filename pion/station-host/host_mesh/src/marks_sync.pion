@@ -1,0 +1,353 @@
+import "base_codec"
+import "station_common"
+
+// Peer-to-peer station marks reconciliation (`stationMarks.get` / `stationMarks.put`),
+// mirroring `station/src/mesh/station-marks.ts` (`followMarks`): roster-ready trigger,
+// initial GET-then-delta-PUT merge, offline peer exponential retry backoff (sampled on
+// failure return), unknown-method suppression until local marks change, and in-flight
+// mutation coalescing.
+
+let MARKS_SYNC_RETRY_MS : Int64 = 5000L
+let MARKS_SYNC_RETRY_MOST_MS : Int64 = 600000L
+let MARKS_SYNC_MAX_INFLIGHT : Int = 32
+
+enum MarksSyncPhase {
+  Get
+  Put
+}
+
+struct MarksSyncPending {
+  ws : String
+  peer : String
+  fp : String
+  generation : Int64
+  phase : MarksSyncPhase
+  sent_ats : Array[(String, Int64)]
+}
+
+struct MarksSyncState {
+  replies : ReplyQueue
+  mut serial : Int64
+  mut generation : Int64
+  mut dirty : Bool
+  mut was_peers_current : Bool
+  pulled : Map[String, Bool]
+  peer_ats : Map[String, Map[String, Int64]]
+  level : Map[String, String]
+  inflight : Map[String, Bool]
+  resync : Map[String, Bool]
+  retries : Map[String, (Int64, Int64)]
+  pending : Map[Int64, MarksSyncPending]
+}
+
+fn MarksSyncState::new() -> MarksSyncState {
+  MarksSyncState::{
+    replies: ReplyQueue::new(128),
+    serial: 0L,
+    generation: 0L,
+    dirty: true,
+    was_peers_current: false,
+    pulled: Map::new(),
+    peer_ats: Map::new(),
+    level: Map::new(),
+    inflight: Map::new(),
+    resync: Map::new(),
+    retries: Map::new(),
+    pending: Map::new(),
+  }
+}
+
+fn marks_sync_key(ws : String, peer : String) -> String { ws + "|" + peer }
+
+fn marks_unknown_method(why : String) -> Bool {
+  let w = station_common::ascii_lower(why)
+  w.contains("unknown method") || w.contains("no such method") || w.contains("not found")
+}
+
+fn Plane::mark_marks_sync_dirty(self : Plane) -> Unit {
+  let st = self.hub.marks_sync
+  st.dirty = true
+  st.retries.clear()
+  for k in st.inflight.keys() {
+    st.resync.set(k, true)
+  }
+}
+
+/// Hub connection/disconnection invalidates cached P2P sync fingerprints (`pulled`/`level`/`peer_ats`,
+/// matching TS `followMarks` `levelAt.clear()`) and bumps `generation` so any in-flight reply from
+/// before the transition cannot re-populate `pulled`/`level`.
+fn Plane::reset_marks_sync_on_hub_change(self : Plane) -> Unit {
+  let st = self.hub.marks_sync
+  st.generation += 1L
+  st.dirty = true
+  st.pulled.clear()
+  st.level.clear()
+  st.peer_ats.clear()
+  st.retries.clear()
+  for k in st.inflight.keys() {
+    st.resync.set(k, true)
+  }
+}
+
+fn Plane::marks_fingerprint(self : Plane, ws : String, secs : Int64) -> String {
+  let ids : Array[String] = []
+  for id in self.hub.marks.keys() {
+    if id == self.client.key.id || eligible(self.client.store, ws, id, secs).is_some() {
+      ids.push(id)
+    }
+  }
+  ids.sort()
+  let out = StringBuilder::new()
+  for id in ids {
+    let at = hub_number(self.hub.marks[id], "at")
+    out.write_string(id)
+    out.write_string(":")
+    out.write_string(at.to_string())
+    out.write_string(";")
+  }
+  out.to_string()
+}
+
+fn Plane::marks_sync_fail(self : Plane, ws : String, peer : String, now : Int64) -> Unit {
+  let st = self.hub.marks_sync
+  let k = marks_sync_key(ws, peer)
+  let _ = st.inflight.remove(k)
+  let _ = st.resync.remove(k)
+  let wait = match st.retries.get(k) {
+    Some((prev_w, _)) => {
+      let doubled = prev_w * 2L
+      if doubled > MARKS_SYNC_RETRY_MOST_MS { MARKS_SYNC_RETRY_MOST_MS } else { doubled }
+    }
+    None => MARKS_SYNC_RETRY_MS
+  }
+  // Sample backoff deadline after the failure returns.
+  st.retries.set(k, (wait, now + wait))
+}
+
+fn Plane::marks_sync_done(self : Plane, ws : String, peer : String, fp : String) -> Unit {
+  let st = self.hub.marks_sync
+  let k = marks_sync_key(ws, peer)
+  let _ = st.inflight.remove(k)
+  let _ = st.retries.remove(k)
+  if st.resync.contains(k) {
+    let _ = st.resync.remove(k)
+    st.dirty = true
+  } else {
+    st.level.set(k, fp)
+  }
+}
+
+/// Returns eligible marks in `ws` strictly newer than `peer_marks` (Node `station-marks.ts` `newerOf`).
+fn Plane::marks_newer_than(
+  self : Plane,
+  ws : String,
+  peer_marks : Option[Map[String, Int64]],
+  secs : Int64,
+) -> Array[(String, base_codec::Json)] {
+  let out : Array[(String, base_codec::Json)] = []
+  for id in self.hub.marks.keys() {
+    if id == self.client.key.id || eligible(self.client.store, ws, id, secs).is_some() {
+      let mark = self.hub.marks[id]
+      let ours_at = hub_number(mark, "at")
+      let theirs_at = match peer_marks {
+        Some(m) => m.get(id).unwrap_or(0L)
+        None => 0L
+      }
+      if ours_at > theirs_at {
+        out.push((id, mark))
+      }
+    }
+  }
+  out
+}
+
+fn Plane::marks_sync_handle_reply(
+  self : Plane,
+  token : Int64,
+  outcome : Result[base_codec::Json, String],
+  now : Int64,
+  secs : Int64,
+) -> Unit {
+  let st = self.hub.marks_sync
+  let item = match st.pending.get(token) {
+    Some(p) => {
+      let _ = st.pending.remove(token)
+      p
+    }
+    None => return
+  }
+  let k = marks_sync_key(item.ws, item.peer)
+  if item.generation != st.generation {
+    let _ = st.inflight.remove(k)
+    let _ = st.resync.remove(k)
+    st.dirty = true
+    return
+  }
+  match outcome {
+    Err(why) => {
+      if marks_unknown_method(why) {
+        // Older station does not speak `stationMarks.*`: suppress until local marks change.
+        st.pulled.set(k, true)
+        self.marks_sync_done(item.ws, item.peer, item.fp)
+      } else {
+        self.marks_sync_fail(item.ws, item.peer, now)
+      }
+    }
+    Ok(body) => {
+      match item.phase {
+        Get => {
+          let peer_ats : Map[String, Int64] = Map::new()
+          match base_codec::json_get(body, "marks") {
+            Some(Obj(marks)) => {
+              for pair in marks {
+                peer_ats.set(pair.0, hub_number(pair.1, "at"))
+                if pair.0 == self.client.key.id || eligible(self.client.store, item.ws, pair.0, secs).is_some() {
+                  let _ = self.hub_take_mark(pair.0, pair.1, item.ws)
+                }
+              }
+            }
+            _ => ()
+          }
+          st.pulled.set(k, true)
+          st.peer_ats.set(k, peer_ats)
+          let cur_fp = self.marks_fingerprint(item.ws, secs)
+          if self.marks_newer_than(item.ws, Some(peer_ats), secs).length() > 0 {
+            st.resync.set(k, true)
+            st.dirty = true
+            let _ = st.inflight.remove(k)
+          } else {
+            let _ = st.resync.remove(k)
+            self.marks_sync_done(item.ws, item.peer, cur_fp)
+          }
+        }
+        Put => {
+          let known = match st.peer_ats.get(k) {
+            Some(m) => m
+            None => {
+              let m : Map[String, Int64] = Map::new()
+              st.peer_ats.set(k, m)
+              m
+            }
+          }
+          for sa in item.sent_ats {
+            let prev = known.get(sa.0).unwrap_or(0L)
+            if sa.1 > prev { known.set(sa.0, sa.1) }
+          }
+          self.marks_sync_done(item.ws, item.peer, item.fp)
+        }
+      }
+    }
+  }
+}
+
+fn Plane::marks_sync_step_with(
+  self : Plane,
+  now : Int64,
+  secs : Int64,
+  dispatch : (String, String, base_codec::Json, Int64) -> Result[Unit, String],
+) -> Unit {
+  let st = self.hub.marks_sync
+  let store = self.client.store
+  if !store.peers_current || store.removed() {
+    // Preserve `dirty` while roster is not current so sync fires immediately once current.
+    st.was_peers_current = false
+    return
+  }
+  if !st.was_peers_current {
+    st.was_peers_current = true
+    st.dirty = true
+  }
+  let mut has_due_retry = false
+  for k in st.retries.keys() {
+    match st.retries.get(k) {
+      Some((_, due)) if due <= now => { has_due_retry = true; break }
+      _ => ()
+    }
+  }
+  if !st.dirty && !has_due_retry { return }
+  st.dirty = false
+  let listed = store.memberships(secs.to_double())
+  for m in listed {
+    if m.rig.is_some() { continue }
+    let ws = m.workspace
+    if self.hub_carries(ws, secs) { continue }
+    let fp = self.marks_fingerprint(ws, secs)
+    for p in m.peers {
+      let pid = match station_common::json_str_field(p, "id") {
+        Some(s) if s != "" && s != self.client.key.id && eligible(store, ws, s, secs).is_some() => s
+        _ => continue
+      }
+      if st.inflight.length() >= MARKS_SYNC_MAX_INFLIGHT {
+        st.dirty = true
+        return
+      }
+      let k = marks_sync_key(ws, pid)
+      if st.inflight.contains(k) { continue }
+      match st.retries.get(k) {
+        Some((_, due)) if due > now => continue
+        _ => ()
+      }
+      let need_pull = !st.pulled.contains(k)
+      let need_resync = st.resync.contains(k)
+      if !need_pull && !need_resync && st.level.get(k) == Some(fp) { continue }
+      let _ = st.resync.remove(k)
+      let empty_ats : Array[(String, Int64)] = []
+      let (phase, req, sent_ats) = if need_pull {
+        (MarksSyncPhase::Get, base_codec::json_obj([("method", base_codec::json_str("stationMarks.get"))]), empty_ats)
+      } else {
+        let delta = self.marks_newer_than(ws, st.peer_ats.get(k), secs)
+        if delta.length() == 0 {
+          self.marks_sync_done(ws, pid, fp)
+          continue
+        }
+        let pushed : Array[(String, Int64)] = []
+        for pair in delta { pushed.push((pair.0, hub_number(pair.1, "at"))) }
+        (
+          MarksSyncPhase::Put,
+          base_codec::json_obj([("method", base_codec::json_str("stationMarks.put")), ("marks", base_codec::json_obj(delta))]),
+          pushed,
+        )
+      }
+      st.serial += 1L
+      let token = st.serial
+      st.inflight.set(k, true)
+      match dispatch(ws, pid, req, token) {
+        Ok(_) => st.pending.set(token, MarksSyncPending::{ ws: ws, peer: pid, fp: fp, generation: st.generation, phase: phase, sent_ats: sent_ats })
+        Err(why) => {
+          if marks_unknown_method(why) {
+            st.pulled.set(k, true)
+            self.marks_sync_done(ws, pid, fp)
+          } else {
+            self.marks_sync_fail(ws, pid, now)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn Plane::drain_marks_sync_replies(self : Plane, now : Int64, secs : Int64) -> Unit {
+  let st = self.hub.marks_sync
+  while true {
+    let rep = match st.replies.recv_timeout(0L) {
+      Ok(Some(r)) => r
+      _ => break
+    }
+    let outcome = match rep.result {
+      Ok(ans) => Ok(ans.json())
+      Err(e) => Err(e)
+    }
+    self.marks_sync_handle_reply(rep.token, outcome, now, secs)
+  }
+}
+
+fn Plane::sync_marks_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  self.drain_marks_sync_replies(now, secs)
+  if self.net.endpoint < 0L { return }
+  self.marks_sync_step_with(now, secs, fn(ws : String, peer : String, req : base_codec::Json, token : Int64) -> Result[Unit, String] {
+    match self.ask_start(Some(ws), peer, req, None, None, Reply::{ queue: self.hub.marks_sync.replies, token: token, wake: 0L }, now, secs) {
+      Ok(_) => Ok(())
+      Err((why, _)) => Err(why)
+    }
+  })
+}

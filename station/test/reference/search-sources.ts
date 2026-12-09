@@ -16,6 +16,7 @@ import { type ReadState, sessionPlaces, timelineOf, transcriptSources, type Time
 import { readFrom } from "../usage-counter-reference.ts";
 import { agentHomeOf, memory } from "./memory.ts";
 import { runtimeKind } from "../../src/agents/runtime.ts";
+import { DEFAULT_SERVICES, serviceOf } from "../../src/accounts/services.ts";
 import { STILLFAIL_SURFACE } from "./store.ts";
 import { given, titleOf } from "./views.ts";
 import { type Asker, type Doc, type Group, type Hit, excerpt, has, sees } from "../../src/search/match.ts";
@@ -524,7 +525,7 @@ export function memoryDocs(dataDir: string, ws: Ws): Doc[] {
 export function profileDocs(profiles: Profiles): Doc[] {
   return profiles.map((p) => ({
     key: `p:${p.id}`, kind: "profile", ws: "*", title: p.name ?? p.id,
-    body: [p.id, p.runtime, p.model ?? "", typeof p.access?.kind === "string" ? p.access.kind : "", typeof p.access?.provider === "string" ? p.access.provider : ""].filter((w) => w !== "").join("\n"),
+    body: [p.id, p.runtime, p.model ?? "", typeof p.access?.kind === "string" ? p.access.kind : "", typeof p.access?.provider === "string" ? p.access.provider : "", serviceOf(p) ?? "", DEFAULT_SERVICES.get(serviceOf(p) ?? "")?.name ?? ""].filter((w) => w !== "").join("\n"),
     at: null, ref: { profile: p.id, runtime: p.runtime },
   }));
 }

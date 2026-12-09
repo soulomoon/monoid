@@ -1,0 +1,415 @@
+// FB-44 revoked-login & borrow-unavailable state machine (`station/src/accounts/index.ts`:
+// `markLoginExpired`, `markBorrowUnavailable`, `recheckProfile` for local and borrowed profiles).
+
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_drivers"
+import "station_sessions"
+
+fn json_checked_at_ms(j : Option[base_codec::Json]) -> Int64 {
+  match j {
+    Some(v) => match prop(v, "checkedAt") { Num(n, _) => n.to_int64(); _ => 0L }
+    None => 0L
+  }
+}
+
+fn max_i64(a : Int64, b : Int64) -> Int64 {
+  if a >= b { a } else { b }
+}
+
+fn failover_words_for(w_opt : Option[World], data : String) -> host_upkeep::Words {
+  match w_opt {
+    Some(w) => host_upkeep::config_lang(w, data)
+    None => {
+      let lang_s = match station_sys::read_file_strict(data + "/config.json") {
+        Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(cfg) => field(cfg, "language"); Err(_) => "" }
+        Err(_) => ""
+      }
+      let origin_s = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+        Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(c) => field(c, "origin"); Err(_) => "" }
+        Err(_) => ""
+      }
+      host_upkeep::Words::{ lang: station_ops::lang_of(if lang_s == "" { None } else { Some(lang_s) }), product: station_ops::product_of(origin_s) }
+    }
+  }
+}
+
+fn is_login_over_error(err : String) -> Bool {
+  err.contains(host_upkeep::HOST_LOGIN_EXPIRED_PREFIX)
+}
+
+// Marks profile `id` as signed out (`state="login"`), records `auth_revoked[id] = max(existing, before_at)`
+// so stale `ok` readings from an older host or a check-only probe cannot undo the revocation, and notifies
+// workspace managers once via `notify_profile_login_lost_with` when `notify` is true.
+fn ProfileDoor::revoke_login(
+  self : ProfileDoor,
+  db : sql_db::Db,
+  id : String,
+  _detail : String,
+  notify : Bool,
+  before_at : Int64,
+  profile : Option[base_codec::Json],
+  cloud : Option[base_codec::Json],
+  words : host_upkeep::Words,
+  now_ms : Int64,
+) -> Option[String] {
+  let _ = self.tokens.borrowed.borrow_failed.remove(id)
+  let prev_at = self.tokens.borrowed.auth_revoked.get(id).unwrap_or(0L)
+  self.tokens.borrowed.auth_revoked.set(id, max_i64(prev_at, before_at))
+  let (prev_check, _) = status_of(db, id)
+  if (match prev_check { Some(c) => field(c, "state") == "login"; None => false }) {
+    return None
+  }
+  let msg = words.tr("station.quota.signInExpired", [])
+  write_revoked_check_status(db, id, msg, now_ms)
+  if !notify { return None }
+  match (profile, cloud) {
+    (Some(p), Some(c)) => match self.notify_profile_login_lost_with(id, p, c, words, now_ms, false) {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
+    _ => None
+  }
+}
+
+// A borrowed profile's host said its login is over (`LOGIN_OVER`): signed out at once, no duplicate manager notice
+// (its host tells its own managers), and old cached `ok` readings do not undo it.
+fn ProfileDoor::mark_login_expired(self : ProfileDoor, db : sql_db::Db, id : String, words : host_upkeep::Words, now_ms : Int64) -> Unit {
+  let (_, stored_q) = status_of(db, id)
+  let before = json_checked_at_ms(stored_q)
+  let _ = self.revoke_login(db, id, words.tr("station.profile.signedOut", []), false, before, None, None, words, now_ms)
+}
+
+// A borrowed profile's host could not lend (`ShareNotLent` / unreachable host): mark `state="failed"` preserving
+// known `models` metadata, set `borrow_failed`, do NOT emit `loginLost`, and skip subsequent `recheck` RPCs until
+// the host answers again.
+fn ProfileDoor::mark_borrow_unavailable(
+  self : ProfileDoor,
+  db : sql_db::Db,
+  id : String,
+  host_name : String,
+  words : host_upkeep::Words,
+  now_ms : Int64,
+) -> Unit {
+  self.tokens.borrowed.borrow_failed.set(id, true)
+  let (prev_check, _) = status_of(db, id)
+  let detail = words.tr("station.share.hostOffline", [("host", host_name)])
+  let failed = borrowed_offline_check(prev_check, detail)
+  let _ = keep_check_and_quota_at(db, id, Some(failed), None, now_ms)
+}
+
+fn ProfileDoor::is_borrow_unavailable(self : ProfileDoor, db : sql_db::Db, id : String) -> Bool {
+  if !self.tokens.borrowed.borrow_failed.contains(id) { return false }
+  match status_of(db, id).0 {
+    Some(c) => field(c, "state") == "failed"
+    None => false
+  }
+}
+
+// Applies a borrowed subscription's `recheckProfile` response from its host (`station/src/accounts/index.ts:2131-2153`):
+// - `prior_at`: `quota.checkedAt` read from the host before the `recheck=true` call (or 0L if unknown).
+// - `said_text`: JSON body from the host's `share.status` (`recheck=true`) response ("" if unreachable).
+// Returns `(resulting_check_state, quota_unanswered)`.
+fn ProfileDoor::apply_borrowed_recheck_said(
+  self : ProfileDoor,
+  db : sql_db::Db,
+  id : String,
+  force : Bool,
+  prior_at : Int64,
+  said_text : String,
+  profile : Option[base_codec::Json],
+  cloud : Option[base_codec::Json],
+  words : host_upkeep::Words,
+  now_ms : Int64,
+) -> (String, Bool) {
+  if self.is_borrow_unavailable(db, id) {
+    return ("failed", false)
+  }
+  let (_, stored_q) = status_of(db, id)
+  let before = max_i64(json_checked_at_ms(stored_q), prior_at)
+  let said = if said_text == "" {
+    base_codec::json_null()
+  } else {
+    match base_codec::json_parse(said_text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  }
+  let check_j = prop(said, "check")
+  let quota_j = prop(said, "quota")
+  let says_over = field(check_j, "state") == "login"
+  if force {
+    let _ = self.revoke_login(db, id, field(check_j, "detail"), !says_over, before, profile, cloud, words, now_ms)
+    return ("login", false)
+  }
+  let check_ok = field(check_j, "state") == "ok"
+  let q_state = field(quota_j, "state")
+  let q_at = json_checked_at_ms(Some(quota_j))
+  let quota_unanswered = prop(said, "quotaUnanswered") is Bool(true)
+  let quota_confirmed = (q_state == "ok" || q_state == "unsupported") && q_at > before
+  let already_revoked = self.tokens.borrowed.auth_revoked.contains(id)
+  let good = check_ok && (quota_confirmed || (quota_unanswered && !already_revoked))
+  if good {
+    let _ = self.tokens.borrowed.borrow_failed.remove(id)
+    if quota_confirmed {
+      let _ = self.tokens.borrowed.auth_revoked.remove(id)
+      self.login_cooldown.clear(id)
+    }
+    let c_opt = match check_j { Obj(_) => Some(check_j); _ => None }
+    let q_opt = if quota_confirmed { match quota_j { Obj(_) => Some(quota_j); _ => None } } else { None }
+    let _ = keep_check_and_quota_at(db, id, c_opt, q_opt, now_ms)
+    return ("ok", quota_unanswered)
+  }
+  let _ = self.revoke_login(db, id, field(check_j, "detail"), !says_over, max_i64(before, q_at), profile, cloud, words, now_ms)
+  ("login", false)
+}
+
+// Applies a local subscription's `recheckProfile` check + quota results (`station/src/accounts/index.ts:2154-2170`).
+// Preserves recent `ok` quota on transient unanswered (429/5xx/timeout) reads, strips internal `unanswered`,
+// keeps `check="ok"` unless already revoked or `force=true`, and revokes + notifies once otherwise.
+// Returns `(resulting_check_state, quota_unanswered)`.
+fn ProfileDoor::apply_local_recheck(
+  self : ProfileDoor,
+  db : sql_db::Db,
+  id : String,
+  force : Bool,
+  check_text : String,
+  quota_text : String,
+  profile : Option[base_codec::Json],
+  cloud : Option[base_codec::Json],
+  words : host_upkeep::Words,
+  now_ms : Int64,
+) -> (String, Bool) {
+  if force {
+    let _ = self.revoke_login(db, id, "", true, 0L, profile, cloud, words, now_ms)
+    return ("login", false)
+  }
+  let (_, stored_q) = status_of(db, id)
+  let check_j = match base_codec::json_parse(check_text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let has_quota = quota_text != ""
+  let quota_j = if has_quota {
+    match base_codec::json_parse(quota_text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  } else {
+    base_codec::json_null()
+  }
+  let unanswered = has_quota && (prop(quota_j, "unanswered") is Bool(true))
+  let signed_out = has_quota && (prop(quota_j, "signedOut") is Bool(true))
+  let clean_quota = strip_quota_internal(quota_j)
+  if has_quota {
+    let keep_standing = quota_keep_standing(stored_q, signed_out, unanswered, now_ms)
+    if !keep_standing {
+      let _ = db.run(
+        "INSERT INTO profile_status(profile,quota_json) VALUES(?1,?2) ON CONFLICT(profile) DO UPDATE SET quota_json=excluded.quota_json",
+        [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(clean_quota))],
+      )
+    }
+  }
+  let q_state = field(clean_quota, "state")
+  let c_state = field(check_j, "state")
+  let quota_confirmed = !has_quota || (!unanswered && !signed_out && (q_state == "ok" || q_state == "unsupported"))
+  let already_revoked = self.tokens.borrowed.auth_revoked.contains(id)
+  let good = c_state == "ok" && (quota_confirmed || (unanswered && !already_revoked))
+  if good {
+    if quota_confirmed {
+      let _ = self.tokens.borrowed.auth_revoked.remove(id)
+      self.login_cooldown.clear(id)
+    }
+    let _ = keep_check_and_quota_at(db, id, Some(check_j), None, now_ms)
+    return ("ok", unanswered)
+  }
+  let detail = if field(check_j, "detail") != "" { field(check_j, "detail") } else { field(clean_quota, "detail") }
+  let _ = self.revoke_login(db, id, detail, true, 0L, profile, cloud, words, now_ms)
+  ("login", false)
+}
+
+// Guards a local `Checked` result against un-revoking a profile that was revoked after a quota refusal
+// (`station/test/fb44-accounts-revoked.test.ts:120-128`): a plain `check=ok` alone does not undo `auth_revoked`
+// until a confirmed `ok`/`unsupported` quota reading arrives.
+fn ProfileDoor::checked_preserves_revoked(self : ProfileDoor, id : String, borrowed : Bool, next_state : String, quota_text : String) -> Bool {
+  if borrowed || next_state != "ok" || !self.tokens.borrowed.auth_revoked.contains(id) { return false }
+  if quota_text != "" {
+    match base_codec::json_parse(quota_text) {
+      Ok(q) => {
+        let qst = field(q, "state")
+        let unans = prop(q, "unanswered") is Bool(true)
+        if !unans && (qst == "ok" || qst == "unsupported") {
+          let _ = self.tokens.borrowed.auth_revoked.remove(id)
+          self.login_cooldown.clear(id)
+          return false
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  true
+}
+
+fn ProfileDoor::apply_checked_fb44(
+  self : ProfileDoor,
+  db : sql_db::Db,
+  id : String,
+  text : String,
+  quota_text : String,
+  borrowed : Bool,
+  ticket : Int64,
+  prev_check : Option[base_codec::Json],
+  check : base_codec::Json,
+  prof_opt : Option[base_codec::Json],
+  cloud_opt : Option[base_codec::Json],
+  words : host_upkeep::Words,
+  now_ms : Int64,
+) -> (base_codec::Json, Bool, Bool) {
+  if self.tokens.borrowed.local_recheck.get(id) == Some(ticket) {
+    let _ = self.tokens.borrowed.local_recheck.remove(id)
+    let (st, unans) = self.apply_local_recheck(db, id, false, text, quota_text, prof_opt, cloud_opt, words, now_ms)
+    self.tokens.borrowed.lent_gate.recheck_unanswered.set(id, unans)
+    let (stored_c, _) = status_of(db, id)
+    // When local recheck recovers to `ok`, still run `on_checked_transition` (clears cooldown & broadcasts `LoginUpdated`).
+    return (stored_c.unwrap_or(check), true, st != "ok")
+  }
+  if self.checked_preserves_revoked(id, borrowed, field(check, "state"), quota_text) {
+    let kept = match prev_check {
+      Some(c) if field(c, "state") == "login" => c
+      _ => base_codec::json_obj([
+        ("state", base_codec::json_str("login")),
+        ("detail", base_codec::json_str(words.tr("station.quota.signInExpired", []))),
+        ("checkedAt", sql_db::int64_to_json(now_ms)),
+      ])
+    }
+    return (kept, true, true)
+  }
+  (check, false, false)
+}
+
+fn ProfileDoor::sync_auth_revoked_on_quota(self : ProfileDoor, id : String, clean_quota : base_codec::Json, unanswered : Bool, signed_out : Bool) -> Unit {
+  if signed_out {
+    let prev = self.tokens.borrowed.auth_revoked.get(id).unwrap_or(0L)
+    self.tokens.borrowed.auth_revoked.set(id, prev)
+  } else if !unanswered && field(clean_quota, "state") == "ok" {
+    let _ = self.tokens.borrowed.auth_revoked.remove(id)
+    self.login_cooldown.clear(id)
+  }
+}
+
+fn is_share_not_lent_error(err : String) -> Bool {
+  if is_login_over_error(err) { return false }
+  err.contains(host_upkeep::NOT_LENT_ZH) ||
+  err.contains(host_upkeep::NOT_LENT_EN) ||
+  err == "borrowed session needs an account lease"
+}
+
+fn is_open_auth_error(err : String) -> Bool {
+  if is_login_over_error(err) { return true }
+  let lo = station_common::ascii_lower(err)
+  if lo.contains("renewal was refused") || lo.contains("has nothing to renew it with") {
+    return true
+  }
+  station_drivers::failure_of(err, station_drivers::FailureWords::empty()) is Auth
+}
+
+// Handles an open-time failure from `start_runner` (`ShareNotLent`, `ProfileLoginOver`, `RenewRefused`):
+// - On `ShareNotLent`: marks the borrowed profile unavailable (`state="failed"`, no `loginLost`) and fails over
+//   to a healthy profile if one exists (stopping cleanly once when none remains).
+// - On auth/login open failure: runs `handle_auth_failure_ended` so the refused profile is rechecked and the
+//   turn continues on the next healthy profile (or suspends in `AuthAwaitCheck`).
+fn handle_open_failure_failover(
+  w_opt : Option[World],
+  s_opt : Option[Scope],
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  row : Map[String, base_codec::Json],
+  key : String,
+  turn : String,
+  prompt : String,
+  err : String,
+  pending : Option[PendingInput],
+  tid_live : Int64,
+  trigger_ts : String,
+  now_ms : Int64,
+  on_start~ : Option[(Map[String, base_codec::Json], String, String, Array[String]) -> Result[Unit, String]] = None,
+  prior_tried~ : Array[String] = [],
+) -> Bool {
+  let prof_id = text_column(row, "profile")
+  let tried : Array[String] = []
+  for t in prior_tried { tried.push(t) }
+  if !has_name(tried, prof_id) { tried.push(prof_id) }
+  if is_share_not_lent_error(err) {
+    match owner.failover.on_mark_borrow_unavailable {
+      Some(cb) => cb(prof_id)
+      None => ()
+    }
+    let _ = recheck_profile_state(db, owner, prof_id, false, err, now_ms)
+    let pinned = !(sql_db::row_val(row, "profile_pinned") is Num(n, _) && n == 0.0)
+    if pinned || tried.length() > station_sessions::MODEL_UNSUPPORTED_TRIED_MOST { return false }
+    let rt = text_column(row, "runtime")
+    let model = optional(text_column(row, "model"))
+    let ws = optional(text_column(row, "ws"))
+    let listed = parse_session_profiles(row)
+    let next = match select_profile_at(w_opt, db, owner, rt, model, ws, listed, tried, true, now_ms) {
+      Ok(p) => p
+      Err(_) => return false
+    }
+    let (updated, _) = match commit_account_switch_tx(db, owner, key, prof_id, next.id, now_ms) {
+      Some(pair) => pair
+      None => return false
+    }
+    owner.borrow.release_slot(key)
+    if failover_needs_borrowed_handoff(w_opt, owner, key, next.id, text_column(updated, "runtime"), text_column(updated, "ws")) {
+      return false
+    }
+    let res = match on_start {
+      Some(cb) => cb(updated, turn, prompt, tried)
+      None => match (w_opt, s_opt) {
+        (Some(w), Some(s)) => start_runner(w, s, engine, db, owner, updated, key, turn, prompt, false, tried)
+        _ => Ok(())
+      }
+    }
+    match res {
+      Ok(_) => {
+        if owner.active.contains(key) {
+          owner.active[key].pending = pending
+          owner.active[key].thread_id = tid_live
+          owner.active[key].trigger_ts = trigger_ts
+        }
+        return true
+      }
+      Err(next_err) => {
+        return handle_open_failure_failover(w_opt, s_opt, engine, db, owner, updated, key, turn, prompt, next_err, pending, tid_live, trigger_ts, now_ms, on_start=on_start, prior_tried=tried)
+      }
+    }
+  }
+  if is_open_auth_error(err) {
+    let dummy_res : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+    let dummy_box = match dummy_res { Ok(b) => b; Err(_) => return false }
+    let synth_run = Running::{
+      progress_post: false, progress_seq: 0L,
+      pending: pending,
+      tried: tried,
+      profile: prof_id,
+      prompt: prompt,
+      steerable: false,
+      input: dummy_box,
+      unread: false, unread_threads: Map::new(),
+      held: Map::new(),
+      next_held: 0,
+      stop: host_runtime::CancelToken::new(),
+      turn: turn,
+      thread_id: tid_live,
+      trigger_ts: trigger_ts,
+      opening: true,
+    }
+    let ok = handle_auth_failure_ended(w_opt, s_opt, engine, db, owner, key, synth_run, err, now_ms, on_start, TurnFailKind::Auth)
+    if !has_auth_recheck_waiter(owner, key) {
+      dummy_box.stop()
+      match w_opt { Some(w) => dummy_box.release(w); None => () }
+    }
+    if ok && owner.active.contains(key) {
+      owner.active[key].pending = pending
+      owner.active[key].thread_id = tid_live
+      owner.active[key].trigger_ts = trigger_ts
+    }
+    return ok
+  }
+  false
+}

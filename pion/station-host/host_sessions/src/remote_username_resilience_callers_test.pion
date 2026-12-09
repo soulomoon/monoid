@@ -1,0 +1,463 @@
+// Production caller parity tests for `station/test/remote-username-resilience.test.ts`:
+// 1. `cc.pion` `cc_send_one` on remote-routed connects resolves `userOf` via `remote_connect_meta_lookup`,
+//    routes posting through `remote_connect_post` (never falling back to local config.json Feishu/Slack),
+//    and propagates `job.stop` cancellation promptly.
+// 2. Production `WaitPool` callers (`remote_meta_warm_inbound` + `session_person`) cover `userEmail`
+//    and `channelName` with PeerGone/null non-negative caching, recovery caching, and route invalidation.
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+
+test "remote-username-resilience parity: cc_send_one routes remote connect through userOf + remote_connect_post with job.stop cancel" {
+  let dir = scratch("remote-cc-dispatch")
+  let connect_id = "feishu1@st-origin"
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("feishu")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("team", base_codec::json_str("")),
+  ])
+  debug_assert(remote_connect_learn(dir, connect_id, "st-origin", described).is_ok(), "learn remote connect")
+  remote_meta_invalidate(connect_id)
+
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let dest = CcDestination::{
+    thread_id: 42L,
+    surface: "feishu:app1",
+    channel: "oc_remote",
+    thread_ts: "om_root",
+    connect: connect_id,
+  }
+
+  // 1) Real `cc_send_one` with plane=None routes through `remote_connect_post` (fails with mesh unavailable,
+  //    never falling back to local config.json `feishu_post_message`).
+  let live_stop = host_runtime::CancelToken::new()
+  let job_no_plane = CcSendJob::{
+    stop: live_stop,
+    plane: None,
+    session: "s-cc-1",
+    data: dir,
+    home_ws: "ws1",
+    want_ws: "ws1",
+    lang_code: "en",
+    origin_thread: 1L,
+    who: "Lin",
+    email: "lin@example.com",
+    text: "deploy ready",
+    files: [].to_imm(),
+    files_json: None,
+    to_ids: [42L].to_imm(),
+    box: box,
+  }
+  match cc_send_one(None, job_no_plane, words, dest) {
+    Failed(place, err) => {
+      debug_assert(place == "Feishu", "place is Feishu: " + place)
+      debug_assert(err == "station mesh unavailable", "must hit remote_connect_post, not local config: " + err)
+    }
+    Sent(_, _, _, _, _) => panic("expected mesh unavailable without plane")
+  }
+
+  // 2) Cancelled `job.stop` aborts `cc_send_one` immediately without hanging.
+  let cancelled_stop = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled_stop)
+  let job_cancelled = CcSendJob::{
+    stop: cancelled_stop,
+    plane: Some(host_mesh::PlaneInbox::new()),
+    session: "s-cc-1",
+    data: dir,
+    home_ws: "ws1",
+    want_ws: "ws1",
+    lang_code: "en",
+    origin_thread: 1L,
+    who: "Lin",
+    email: "lin@example.com",
+    text: "deploy ready",
+    files: [].to_imm(),
+    files_json: None,
+    to_ids: [42L].to_imm(),
+    box: box,
+  }
+  let t0 = clock_monotonic_us()
+  match cc_send_one(None, job_cancelled, words, dest) {
+    Failed(place, err) => {
+      debug_assert(place == "Feishu" && err == "station stopping", "cancelled stop returns station stopping: " + err)
+    }
+    Sent(_, _, _, _, _) => panic("expected cancelled failure")
+  }
+  debug_assert((clock_monotonic_us() - t0) / 1000L < 1000L, "cancelled cc_send_one returns promptly")
+
+  // 3) Full remote CC chain: PeerGone degrades userOf to display fallback without negative caching,
+  //    recovery resolves `<at id=ou_lin></at>`, caches userOf across calls (0 extra RPCs), and posts via remote_post.
+  let mut fail_meta = true
+  let meta_calls : Array[String] = []
+  let posted : Array[(String, String, String, String)] = []
+  let ask_meta = fn(_st : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+    let op = field(req, "op")
+    let arg = match base_codec::json_get(req, "args") { Some(Arr(xs)) if xs.length() > 0 => match xs[0] { Str(s) => s; _ => "" }; _ => "" }
+    meta_calls.push(op + ":" + arg)
+    if fail_meta { return Err("PeerGone") }
+    if op == "userOf" { return Ok(base_codec::json_obj([("result", base_codec::json_str("ou_lin"))])) }
+    Ok(base_codec::json_obj([("result", base_codec::json_null())]))
+  }
+  let remote_post = fn(connect : String, channel : String, thread_ts : String, body : String, _paths : Array[String]) -> Option[Result[String, String]] {
+    posted.push((connect, channel, thread_ts, body))
+    Some(Ok("om_remote_" + posted.length().to_string()))
+  }
+
+  // PeerGone: degrades to "Lin (lin@example.com)" and still delivers via remote_post.
+  let out1 = cc_send_one_via(
+    None,
+    job_no_plane,
+    words,
+    dest,
+    fn(connect : String, email : String) -> Option[String] {
+      remote_connect_meta_lookup_with(dir, "ws1", connect, "userOf", email, ask_meta)
+    },
+    remote_post,
+  )
+  match out1 {
+    Sent(tid, ts, body, _, _) => {
+      debug_assert(tid == 42L && ts == "om_remote_1", "remote post succeeded on PeerGone userOf")
+      debug_assert(body.contains("Lin (lin@example.com)") && body.contains("deploy ready"), "fallback display name: " + body)
+    }
+    Failed(_, e) => panic("unexpected failure: " + e)
+  }
+  debug_assert(meta_calls.length() == 1, "1 userOf RPC attempted")
+
+  // Recovery: userOf resolves ou_lin -> Feishu mention `<at id=ou_lin></at>`, cached for 3rd call.
+  fail_meta = false
+  let out2 = cc_send_one_via(
+    None,
+    job_no_plane,
+    words,
+    dest,
+    fn(connect : String, email : String) -> Option[String] {
+      remote_connect_meta_lookup_with(dir, "ws1", connect, "userOf", email, ask_meta)
+    },
+    remote_post,
+  )
+  match out2 {
+    Sent(_, ts, body, _, _) => {
+      debug_assert(ts == "om_remote_2", "second remote post succeeded")
+      debug_assert(body.contains("<at id=ou_lin></at>"), "resolved Feishu mention: " + body)
+    }
+    Failed(_, e) => panic("unexpected failure 2: " + e)
+  }
+  debug_assert(meta_calls.length() == 2, "recovery userOf RPC succeeded")
+
+  // 3rd call with uppercase email hits cross-call REMOTE_META_CACHES with 0 extra RPCs.
+  let job_upper = CcSendJob::{
+    stop: live_stop,
+    plane: None,
+    session: "s-cc-1",
+    data: dir,
+    home_ws: "ws1",
+    want_ws: "ws1",
+    lang_code: "en",
+    origin_thread: 1L,
+    who: "Lin",
+    email: "LIN@example.com",
+    text: "follow-up",
+    files: [].to_imm(),
+    files_json: None,
+    to_ids: [42L].to_imm(),
+    box: box,
+  }
+  let out3 = cc_send_one_via(
+    None,
+    job_upper,
+    words,
+    dest,
+    fn(connect : String, email : String) -> Option[String] {
+      remote_connect_meta_lookup_with(dir, "ws1", connect, "userOf", email, ask_meta)
+    },
+    remote_post,
+  )
+  match out3 {
+    Sent(_, ts, body, _, _) => {
+      debug_assert(ts == "om_remote_3" && body.contains("<at id=ou_lin></at>"), "cached mention on 3rd call: " + body)
+    }
+    Failed(_, e) => panic("unexpected failure 3: " + e)
+  }
+  debug_assert(meta_calls.length() == 2, "cached userOf issues 0 extra RPCs")
+  debug_assert(posted.length() == 3 && posted[0].0 == connect_id && posted[0].1 == "oc_remote" && posted[0].2 == "om_root", "all 3 posts routed to remote connect")
+
+  remote_meta_invalidate(connect_id)
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "remote-username-resilience parity: production WaitPool remote_meta_warm_inbound + session_person + miss TTL + HUB_PEER + merge_host_pressure" {
+  let dir = scratch("remote-meta-warm-inbound")
+  let connect_id = "sl1@st-origin"
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("slack")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("team", base_codec::json_str("T1")),
+  ])
+  debug_assert(remote_connect_learn(dir, connect_id, "st-origin", described).is_ok(), "learn remote slack")
+  remote_meta_invalidate(connect_id)
+
+  let plane = host_mesh::PlaneInbox::new()
+  let stop = host_runtime::CancelToken::new()
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let pool = WaitPool::new(1, 8)
+  remote_meta_bind_runtime(dir, pool, Some(plane))
+
+  // Inbound remote message warms `userEmail` off-actor on WaitPool (no unused channelName RPC).
+  remote_meta_warm_inbound(stop, dir, "ws1", connect_id, "U_LIN", box)
+  // Duplicate inbound call while inflight is deduplicated (0 extra jobs).
+  remote_meta_warm_inbound(stop, dir, "ws1", connect_id, "U_LIN", box)
+
+  let j1 = match pool.queue.try_recv() { Ok(Some(Job::RemoteMetaLookup(j))) => j; _ => panic("expected userEmail job 1") }
+  debug_assert(pool.queue.try_recv().is_err(), "deduplicated inflight enqueues exactly 1 userEmail job")
+  debug_assert(j1.op == "userEmail" && j1.arg == "U_LIN", "job 1 is userEmail")
+
+  // Phase 1: PeerGone -> NOT negatively cached (no miss TTL), retries on next inbound, no spurious Notified.
+  run_remote_meta_lookup_job_with(j1, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] { Err("PeerGone") })
+  debug_assert(remote_meta_cache_get(connect_id, "userEmail", "U_LIN") is None, "PeerGone userEmail not cached")
+  debug_assert(box.try_recv().is_err(), "background userEmail warmup does not emit spurious Notified")
+
+  // Phase 1b: Ok(null) -> cached for STARTER_EMAIL_MISS_TTL_MS so repeated inbound messages enqueue 0 jobs!
+  remote_meta_warm_inbound(stop, dir, "ws1", connect_id, "U_NOEMAIL", box)
+  let j_null = match pool.queue.try_recv() { Ok(Some(Job::RemoteMetaLookup(j))) => j; _ => panic("expected U_NOEMAIL job") }
+  run_remote_meta_lookup_job_with(j_null, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("result", base_codec::json_null())]))
+  })
+  remote_meta_warm_inbound(stop, dir, "ws1", connect_id, "U_NOEMAIL", box)
+  debug_assert(pool.queue.try_recv().is_err(), "Ok(null) userEmail suppresses re-lookup within STARTER_EMAIL_MISS_TTL_MS")
+
+  // Phase 2: Peer recovers for U_LIN -> next inbound warm enqueues again and populates REMOTE_META_CACHES.
+  remote_meta_warm_inbound(stop, dir, "ws1", connect_id, "U_LIN", box)
+  let j2 = match pool.queue.try_recv() { Ok(Some(Job::RemoteMetaLookup(j))) => j; _ => panic("expected recovery userEmail job") }
+  run_remote_meta_lookup_job_with(j2, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("result", base_codec::json_str("Lin@Example.com"))]))
+  })
+  debug_assert(remote_meta_cache_get(connect_id, "userEmail", "U_LIN") == Some("Lin@Example.com"), "recovered userEmail cached")
+
+  // Production `session_person` resolves `slack:<connect>:<user>` via cached remote userEmail when session_creators is empty.
+  let db = si_open_store()
+  let row : Map[String, base_codec::Json] = Map::new()
+  row.set("key", base_codec::json_str("sl1@st-origin:C_OPS:100.1"))
+  row.set("created_by", base_codec::json_str("slack:" + connect_id + ":U_LIN"))
+  debug_assert(session_person(db, row) == "lin@example.com", "session_person resolves cached remote userEmail: " + session_person(db, row))
+
+  // Subsequent warm on cached key enqueues 0 jobs.
+  remote_meta_warm_inbound(stop, dir, "ws1", connect_id, "U_LIN", box)
+  debug_assert(pool.queue.try_recv().is_err(), "cached key enqueues 0 jobs")
+
+  // P2-3: HUB_PEER connect wire ID resolution (`connectId` when moved to hub, else `known_id`).
+  let hub_connect = "slhub@" + station_mesh::HUB_PEER
+  debug_assert(remote_connect_learn(dir, hub_connect, station_mesh::HUB_PEER, described).is_ok(), "learn hub remote connect")
+  debug_assert(remote_hub_wire_id(dir, hub_connect) == "slhub", "hub wire id falls back to known_id: " + remote_hub_wire_id(dir, hub_connect))
+  debug_assert(remote_connect_moved(dir, hub_connect, "ws1", station_mesh::HUB_PEER, "st-here", hub_connect_id="hub-cid-1").is_ok(), "move hub connect with connectId")
+  debug_assert(remote_hub_wire_id(dir, hub_connect) == "hub-cid-1", "hub wire id uses moved connectId: " + remote_hub_wire_id(dir, hub_connect))
+
+  // P1-2: `merge_host_pressure` keeps queue held under MemoryPressureWatch `high` even when OS sample is `normal`.
+  debug_assert(merge_host_pressure(Some("normal"), Some("high")) == Some("high"), "memory watch high overrides normal")
+  debug_assert(merge_host_pressure(Some("high"), Some("critical")) == Some("critical"), "critical overrides high")
+  debug_assert(merge_host_pressure(Some("normal"), None) == Some("normal"), "normal preserved when watch cleared")
+  debug_assert(merge_host_pressure(None, Some("high")) == Some("high"), "watch high applies when OS sample is None")
+
+  remote_meta_invalidate(connect_id)
+  remote_meta_invalidate(hub_connect)
+  debug_assert(session_person(db, row) == "", "invalidated cache clears session_person fallback")
+  remote_meta_unbind_runtime(dir)
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+/// Cross-platform (Linux + macOS) exit waiter: drains `station_sys` exit events through `on_sys_exit`,
+/// ensuring deferred-reap child handles are closed/reaped before checking `proc_kill(pid, 0) != 0`.
+fn wait_proc_reaped(pid : Int, timeout_ms : Int64, on_sys : (Int64, station_sys::SysEvent) -> Bool) -> Bool {
+  if pid <= 0 { return true }
+  let t0 = clock_monotonic_us()
+  let mut saw_exit = false
+  while (clock_monotonic_us() - t0) / 1000L < timeout_ms {
+    match host_shim::wait(25L) {
+      Some(host_shim::HostEvent::Sys(ev_id, payload)) => {
+        match station_sys::decode_sys_event(payload) {
+          Some(ev) => {
+            if on_sys(ev_id, ev) { saw_exit = true }
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+    if saw_exit && station_sys::proc_kill(pid, 0, false) != 0 {
+      return true
+    }
+  }
+  saw_exit && station_sys::proc_kill(pid, 0, false) != 0
+}
+
+test "memory-watch parity: stop_job_under_pressure kills real local and remote sleep child processes and CcSendJob::run records cancel" {
+  let dir = scratch("stop-job-real-sleep")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic("open db: " + e.message) }
+  let db = store.db
+
+  // Part A (P2-3): CcSendJob::run_with with already-cancelled `stop` token does NOT silently drop queued targets;
+  // it records `Failed(place, "station stopping")` into `Request::CcDone`.
+  let connect_id = "feishu_cancel@st-origin"
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("feishu")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("team", base_codec::json_str("")),
+  ])
+  debug_assert(remote_connect_learn(dir, connect_id, "st-origin", described).is_ok(), "learn remote feishu")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(10,'chat','CHAT','t1',1000)", []).is_ok(), "seed thread 10")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(42,'feishu:app1','oc_remote','om_root',1000)", []).is_ok(), "seed thread 42")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('s-cc','chat','s-cc','claude','cc','sonnet',?1,'tok-cc',0,1000,1000)", [base_codec::json_str(dir)]).is_ok(), "seed session s-cc")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'s-cc','chat',1000)", []).is_ok(), "seed ts 10")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(42,'s-cc',?1,1000)", [base_codec::json_str(connect_id)]).is_ok(), "seed ts 42")
+  let cc_box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let cc_box = match cc_box_r { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let cancelled = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled)
+  let cc_job = CcSendJob::{
+    stop: cancelled,
+    plane: Some(host_mesh::PlaneInbox::new()),
+    session: "s-cc",
+    data: dir,
+    home_ws: "ws1",
+    want_ws: "ws1",
+    lang_code: "en",
+    origin_thread: 10L,
+    who: "Lin",
+    email: "lin@example.com",
+    text: "queued during shutdown",
+    files: [].to_imm(),
+    files_json: None,
+    to_ids: [42L].to_imm(),
+    box: cc_box,
+  }
+  cc_job.run_with(None)
+  match cc_box.try_recv() {
+    Ok(Some(Request::CcDone(done))) => {
+      debug_assert(done.outcomes.length() == 1, "cancelled CcSendJob::run emits 1 Failed outcome")
+      match done.outcomes[0] {
+        Failed(place, err) => debug_assert(place == "Feishu" && err == "station stopping", "recorded station stopping: " + place + " / " + err)
+        Sent(_, _, _, _, _) => panic("expected Failed on cancelled CcSendJob::run")
+      }
+    }
+    _ => panic("expected Request::CcDone from cancelled CcSendJob::run")
+  }
+
+  // Part B (P1-1): Real `sleep 30` child processes for BOTH a local job and a remote task (`remote_*`)
+  // are actually terminated by `stop_job_under_pressure_with` and reaped cleanly on Linux and macOS.
+  let jobs = station_jobs::JobManager::new(
+    dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  let warns : Array[String] = []
+  let on_warn = fn(msg : String) -> Unit { warns.push(msg) }
+
+  // 1) Local `sleep 30` job -> killed by `stop_job_under_pressure_with` via `jobs.stop`,
+  //    reaped via `jobs.handle_sys_event` (works identically on macOS deferred_reap and Linux).
+  let local_req = station_jobs::JobStartRequest::{
+    session: "s-cc",
+    name: "local-sleep",
+    command: "exec sleep 30",
+    cwd: dir,
+    port: None,
+    watch: false,
+    id: None,
+    queued: false,
+    screen: false,
+    small: false,
+    pipe_stdio: false,
+  }
+  let local_job = match jobs.start(local_req, 1000L) { Ok(j) => j; Err(e) => panic("local job start: " + e) }
+  let local_pgid = local_job.pgid.unwrap_or(0)
+  debug_assert(local_pgid > 0 && station_sys::proc_kill(local_pgid, 0, false) == 0, "local sleep process is alive")
+  let remote_stop_calls : Array[String] = []
+  stop_job_under_pressure_with(
+    2000L,
+    on_warn,
+    db,
+    jobs,
+    Some(fn(jid : String, cb : (Result[base_codec::Json, String]) -> Unit) -> Unit {
+      remote_stop_calls.push(jid)
+      cb(Ok(base_codec::json_null()))
+    }),
+    local_job.id,
+  )
+  debug_assert(remote_stop_calls.length() == 0, "local job does not hit remote_stop")
+  let local_dead = wait_proc_reaped(local_pgid, 3000L, fn(ev_id : Int64, ev : station_sys::SysEvent) -> Bool {
+    let _ = jobs.handle_sys_event(ev_id, ev, 2500L)
+    match jobs.get(local_job.id) {
+      Some(j) => j.state is Stopped || j.state is Exited || j.state is Failed
+      None => false
+    }
+  })
+  debug_assert(local_dead, "local sleep child exited and reaped after stop_job_under_pressure_with")
+
+  // 2) Remote `sleep 30` task (`remote_crit_sleep`) spawned as an independent process group (not in `jobs.active_by_job`)
+  //    -> killed via `remote_stop` (`hosts.jobs.stop` -> `on_end_group` `SIG_TERM`), exit event received & handle closed (reaped).
+  let remote_ev_id = 999901L
+  let spawn_opts = station_sys::SpawnOptions::{
+    program: "/bin/sh",
+    args: ["-c", "exec sleep 30"],
+    env: None,
+    cwd: dir,
+    new_pgid: true,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: false,
+    pipe_stderr: false,
+  }
+  let spawned = match station_sys::proc_spawn(remote_ev_id, spawn_opts) {
+    Ok(h) => h
+    Err(e) => panic("spawn remote sleep: " + e)
+  }
+  let remote_pgid = spawned.pid
+  debug_assert(remote_pgid > 0 && station_sys::proc_kill(remote_pgid, 0, false) == 0, "remote sleep process is alive")
+  let remote_stop_fn = fn(jid : String, cb : (Result[base_codec::Json, String]) -> Unit) -> Unit {
+    remote_stop_calls.push(jid)
+    let _ = station_sys::proc_kill(remote_pgid, station_sys::SIG_TERM, true)
+    cb(Ok(base_codec::json_null()))
+  }
+  stop_job_under_pressure_with(3000L, on_warn, db, jobs, Some(remote_stop_fn), "remote_crit_sleep")
+  debug_assert(remote_stop_calls == ["remote_crit_sleep"], "remote job routed through hosts.jobs.stop")
+  let remote_dead = wait_proc_reaped(remote_pgid, 3000L, fn(ev_id : Int64, ev : station_sys::SysEvent) -> Bool {
+    if ev_id == remote_ev_id {
+      match ev {
+        station_sys::SysEvent::ProcExit(_) => {
+          let _ = spawned.close()
+          return true
+        }
+        _ => ()
+      }
+    }
+    false
+  })
+  debug_assert(remote_dead, "remote sleep child MUST exit and reap after stop_job_under_pressure_with")
+
+  // 3) Errors from `hosts.jobs.stop` are logged via `on_warn`, never silently swallowed.
+  stop_job_under_pressure_with(
+    4000L,
+    on_warn,
+    db,
+    jobs,
+    Some(fn(_jid : String, cb : (Result[base_codec::Json, String]) -> Unit) -> Unit { cb(Err("peer timeout")) }),
+    "remote_crit_err",
+  )
+  debug_assert(warns.length() == 1 && warns[0].contains("remote_crit_err") && warns[0].contains("peer timeout"), "remote stop Err is logged")
+
+  let _ = spawned.close()
+  let _ = station_sys::proc_kill(local_pgid, station_sys::SIG_KILL, true)
+  let _ = station_sys::proc_kill(remote_pgid, station_sys::SIG_KILL, true)
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

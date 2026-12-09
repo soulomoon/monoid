@@ -23,15 +23,16 @@ import type { MeshRelay } from "./mesh-relay-registry";
 import type { Shows } from "./noticeText";
 import type { QuarantineChange, RelayListed, RelayQuarantineRow, RelayTokenInput } from "./relay-registry";
 import type { Listed, Relays, relays } from "./relays";
-import type { AccountEvent, AdminAuditEntry, AdminFeedback, AdminHubConfig, AdminKeyView, AdminPending, AdminUser, AdminWorkspace, DeviceView, FeedbackStatus, HubPublicKeyEntry, InviteCodeView, LockHead, LockRequestView, MeView, PendingInvitation, ProvisionKeyView, Role, StationEvent, WorkspaceFeedback, WorkspaceSummary, WorkspaceView } from "./types";
+import type { AccountEvent, AdminAuditEntry, AdminFeedback, AdminHubConfig, AdminKeyScope, AdminKeyView, AdminPending, AdminUser, AdminWorkspace, DeviceView, FeedbackStatus, HubPublicKeyEntry, InviteCodeView, LockHead, LockRequestView, MeView, PendingInvitation, ProvisionKeyView, Role, StationEvent, WorkspaceFeedback, WorkspaceSummary, WorkspaceView } from "./types";
 import { DirectoryAdmin } from "./directory/admin";
 import { DirectoryDb, type DirectoryHost } from "./directory/db";
 import { DirectoryFeedback } from "./directory/feedback";
 import { DirectoryHub, type HubTokenMaterial } from "./directory/hub";
 import { DirectoryLocks } from "./directory/locks";
 import { DirectoryMembers } from "./directory/members";
+import { DirectoryReferrals, type ReferralView } from "./directory/referrals";
 import { DirectoryRelays } from "./directory/relays";
-import { initSchema, migrateFreePlan, migrateStationMembers } from "./directory/schema";
+import { initSchema, migrateFreePlan, migrateStationCapFloor, migrateStationMembers } from "./directory/schema";
 import { DirectorySockets } from "./directory/sockets";
 import { DirectoryStations } from "./directory/stations";
 import { FAMILIES, UNCOUNTED, sockets, type AddedMail, type Delivery, type DirectoryLoad, type PushDevice, type PushRegistration, type Row } from "./directory/types";
@@ -55,6 +56,7 @@ export class Directory extends DurableObject<Env> {
   #sockets: DirectorySockets;
   #workspaces: DirectoryWorkspaces;
   #members: DirectoryMembers;
+  #referrals: DirectoryReferrals;
   #admin: DirectoryAdmin;
   #feedback: DirectoryFeedback;
   #hub: DirectoryHub;
@@ -83,6 +85,9 @@ export class Directory extends DurableObject<Env> {
       authorizePersonLockAsks: (station, raw) => this.#sockets.authorizePersonLockAsks(station, raw),
       wakePersonLocks: (stations, subs) => this.#sockets.wakePersonLocks(stations, subs),
       adminChanged: (...lists) => this.#admin.adminChanged(...lists),
+      recordAuditRow: (actor, action, target, detail) => this.#admin.recordAuditRow(actor, action, target, detail),
+      emitAudit: (actor, action, target, detail, at) => this.#admin.emitAudit(actor, action, target, detail, at),
+      revokeAdminKeysOf: (sub) => this.#admin.revokeAdminKeysOf(sub),
       adminSubs: () => this.#admin.adminSubs(),
       betaTold: (sub) => this.#admin.betaTold(sub),
       setBeta: (sub, on) => this.setBeta(sub, on),
@@ -94,9 +99,16 @@ export class Directory extends DurableObject<Env> {
       view: (sub, id, kept, includeMemberships) => this.#workspaces.view(sub, id, kept, includeMemberships),
       removeWorkspace: (id) => this.#workspaces.remove(id),
       standard: (sub) => this.#workspaces.standard(sub),
+      accountCaps: (sub, admin) => this.#workspaces.accountCaps(sub, admin),
+      activateReferral: (invitee, station) => this.#referrals.activate(invitee, station),
+      forgetReferrals: (sub) => this.#referrals.forget(sub),
       memberCap: (workspace) => this.#workspaces.memberCap(workspace),
+      stationCap: (workspace) => this.#workspaces.stationCap(workspace),
+      rigCap: (workspace) => this.#workspaces.rigCap(workspace),
       seats: (workspace, invited) => this.#workspaces.seats(workspace, invited),
       addEmails: (by, workspace, role, wanted) => this.#members.addEmails(by, workspace, role, wanted),
+      addEmailsTx: (by, workspace, role, wanted) => this.#members.addEmailsTx(by, workspace, role, wanted),
+      notifyEmailsAdded: (workspace, role, joined, joinedSubs) => this.#members.notifyEmailsAdded(workspace, role, joined, joinedSubs),
       toMail: (by, workspace, joined, added, already, reportsSent) => this.#members.toMail(by, workspace, joined, added, already, reportsSent),
       forgetMailRetry: (workspace, email) => this.#members.forgetMailRetry(workspace, email),
       enrollment: (sub, workspace, name, rig) => this.#stations.enrollment(sub, workspace, name, rig),
@@ -125,11 +137,12 @@ export class Directory extends DurableObject<Env> {
     this.#sockets = new DirectorySockets(this.#db, host, this.#meshEvents);
     this.#workspaces = new DirectoryWorkspaces(this.#db, host);
     this.#members = new DirectoryMembers(this.#db, host);
+    this.#referrals = new DirectoryReferrals(this.#db, host);
     this.#admin = new DirectoryAdmin(this.#db, host, () => counted.get(this));
     this.#feedback = new DirectoryFeedback(this.#db, host);
     this.#hub = new DirectoryHub(this.#db, host);
 
-    initSchema(this.#db, { freePlan: () => this.migrateFreePlan(), stationMembers: () => this.migrateStationMembers() });
+    initSchema(this.#db, { freePlan: () => this.migrateFreePlan(), stationMembers: () => this.migrateStationMembers(), stationCapFloor: () => this.migrateStationCapFloor() });
     if (sockets.where(env) === "objects") this.handOff();
     // What deliveries a restart cut short still owe.
     if (this.#db.one("SELECT 1 AS x FROM outbox LIMIT 1")) void ctx.blockConcurrencyWhile(() => this.#sockets.arm());
@@ -147,6 +160,10 @@ export class Directory extends DurableObject<Env> {
 
   protected migrateFreePlan(): void {
     migrateFreePlan(this.#db);
+  }
+
+  protected migrateStationCapFloor(): void {
+    migrateStationCapFloor(this.#db);
   }
 
   /** One delivery to an object (a test makes it fail). */
@@ -256,6 +273,16 @@ export class Directory extends DurableObject<Env> {
 
   createWorkspace(sub: string, name: string, admin: boolean, code: unknown): WorkspaceView {
     return this.#workspaces.createWorkspace(sub, name, admin, code);
+  }
+
+  /** The account's referral code and what its referrals came to (`GET /v1/me/referral`). */
+  referral(sub: string, admin: boolean): ReferralView {
+    return this.#referrals.referral(sub, admin);
+  }
+
+  /** The account names who brought it (`POST /v1/me/referral/claim`). */
+  claimReferral(sub: string, code: unknown, admin: boolean): { ok: true; inviter_name: string } {
+    return this.#referrals.claim(sub, code, admin);
   }
 
   workspace(sub: string, id: string): WorkspaceView {
@@ -404,16 +431,16 @@ export class Directory extends DurableObject<Env> {
     return this.#stations.createRigEnrollment(sub, workspace, name);
   }
 
-  provisionKeys(sub: string, workspace: string): ProvisionKeyView[] {
-    return this.#stations.provisionKeys(sub, workspace);
+  provisionKeys(sub: string, workspace: string, revealWorkspace = false): ProvisionKeyView[] {
+    return this.#stations.provisionKeys(sub, workspace, revealWorkspace);
   }
 
-  createProvisionKey(sub: string, workspace: string, name: unknown, days?: unknown): Promise<ProvisionKeyView & { key: string }> {
-    return this.#stations.createProvisionKey(sub, workspace, name, days);
+  createProvisionKey(sub: string, workspace: string, name: unknown, days?: unknown, revealWorkspace = false): Promise<ProvisionKeyView & { key: string }> {
+    return this.#stations.createProvisionKey(sub, workspace, name, days, revealWorkspace);
   }
 
-  revokeProvisionKey(sub: string, workspace: string, keyId: unknown): { id: string; name: string; prefix: string; ok: true } {
-    return this.#stations.revokeProvisionKey(sub, workspace, keyId);
+  revokeProvisionKey(sub: string, workspace: string, keyId: unknown, revealWorkspace = false, auditBy?: string): { id: string; name: string; prefix: string; revoked: boolean } {
+    return this.#stations.revokeProvisionKey(sub, workspace, keyId, revealWorkspace, auditBy);
   }
 
   verifyProvisionKey(keyHash: string): { key_id: string; name: string; prefix: string; workspace: string; workspace_name: string; expires_at: number | null } | null {
@@ -596,7 +623,7 @@ export class Directory extends DurableObject<Env> {
     return this.#admin.setPending(by, email, beta, mayCreate);
   }
 
-  removePending(email: unknown): { ok: true } {
+  removePending(email: unknown): { ok: true; removed: boolean } {
     return this.#admin.removePending(email);
   }
 
@@ -660,15 +687,20 @@ export class Directory extends DurableObject<Env> {
     return this.#admin.adminKeys();
   }
 
-  createAdminKey(sub: string, email: string, name: unknown, days?: unknown): Promise<AdminKeyView & { key: string }> {
-    return this.#admin.createAdminKey(sub, email, name, days);
+  createAdminKey(sub: string, email: string, name: unknown, days?: unknown, scopes?: unknown): Promise<AdminKeyView & { key: string }> {
+    return this.#admin.createAdminKey(sub, email, name, days, scopes);
   }
 
-  revokeAdminKey(id: unknown): { id: string; name: string; prefix: string; ok: true } {
-    return this.#admin.revokeAdminKey(id);
+  /** Scoped admin API key creation RPC: absent on older Directory DOs so callers fail closed before writing under version skew. */
+  createScopedAdminKey(sub: string, email: string, name: unknown, days: unknown, scopes: readonly AdminKeyScope[]): Promise<AdminKeyView & { key: string }> {
+    return this.#admin.createAdminKey(sub, email, name, days, scopes);
   }
 
-  verifyAdminKey(keyHash: string): { id: string; name: string; prefix: string; created_by: string; created_by_email: string } | null {
+  revokeAdminKey(id: unknown, auditBy?: string): { id: string; name: string; prefix: string; revoked: boolean } {
+    return this.#admin.revokeAdminKey(id, auditBy);
+  }
+
+  verifyAdminKey(keyHash: string): { id: string; name: string; prefix: string; scopes: AdminKeyScope[]; created_by: string; created_by_email: string } | null {
     return this.#admin.verifyAdminKey(keyHash);
   }
 
@@ -686,16 +718,40 @@ export class Directory extends DurableObject<Env> {
     return this.#hub.setConfig(by, input, this.env.PUBLIC_ORIGIN.startsWith("http://"), this.env.PUBLIC_ORIGIN);
   }
 
-  adminRotateHubKey(by: string): AdminHubConfig {
-    return this.#hub.rotateKey(by, this.env.PUBLIC_ORIGIN);
+  adminRotateHubKey(by: string, force = false): AdminHubConfig {
+    return this.#hub.rotateKey(by, this.env.PUBLIC_ORIGIN, force);
   }
 
-  adminRotateHubReportToken() {
-    return this.#hub.rotateReportToken(this.env.PUBLIC_ORIGIN);
+  workspaceL4es(sub: string, workspace: string) {
+    return this.#workspaces.l4es(sub, workspace);
   }
 
-  verifyHubReportToken(hashHex: string): boolean {
-    return this.#hub.verifyHubReportToken(hashHex);
+  setWorkspaceL4es(sub: string, workspace: string, verified: Parameters<DirectoryWorkspaces["setL4es"]>[2]) {
+    return this.#workspaces.setL4es(sub, workspace, verified);
+  }
+
+  deleteWorkspaceL4es(sub: string, workspace: string) {
+    return this.#workspaces.deleteL4es(sub, workspace);
+  }
+
+  hubWakeTarget(jwt: string, bodySha256B64: string, workspace: string, station: string) {
+    return this.#hub.wakeTarget(
+      jwt,
+      bodySha256B64,
+      workspace,
+      station,
+      this.env.PUBLIC_ORIGIN,
+      this.env.PUBLIC_ORIGIN.startsWith("http://"),
+    );
+  }
+
+  verifyHubLoad(jwt: string, bodySha256B64: string): Promise<"ok" | "unauthorized" | "unavailable"> {
+    return this.#hub.verifyHubLoad(
+      jwt,
+      bodySha256B64,
+      this.env.PUBLIC_ORIGIN,
+      this.env.PUBLIC_ORIGIN.startsWith("http://"),
+    );
   }
 
   adminSetWorkspaceHub(workspace: string, enabled: boolean): { id: string; hub_enabled: boolean } {

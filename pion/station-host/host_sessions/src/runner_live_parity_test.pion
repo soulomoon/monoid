@@ -1,0 +1,472 @@
+// Live `stillfail-runner` parity tests for `station/test/runner.test.ts`:
+// - Real `stillfail-runner` spawn, `attach`, `ack`, `leave` (detach), offline output buffering,
+//   `left_runners_sys`/`read_left_runner` rediscovery, reattach without duplicate or lost lines,
+//   stdin write (`RunnerWrite`), stderr streaming, exit code 3, and `done` cleanup.
+// - 1 MiB multi-chunk single-line reassembly via `pieces::Pieces`, exact `runner_ack` offset,
+//   and zero-duplicate reattach.
+// - Long data dir (>104 bytes) + 32-hex key falling back to short socket (<96 bytes),
+//   rediscovery, reattach, and short socket removal on exit.
+// - `end_left_runner_hard` failing closed while a socket-less live runner is still alive,
+//   cleaning once exited, and cleaning stale reused PIDs immediately.
+
+import "base_codec"
+import "host_shim"
+import "pieces"
+import "station_drivers"
+import "station_sys"
+
+extern "C" fn read(fd : Int, buf : Ptr, n : Int64) -> Int64
+extern "C" fn mkfifo(path : Ptr, mode : Int) -> Int
+
+fn rl_runner_bin() -> Option[String] {
+  match station_sys::env_get("STILLFAIL_RUNNER") {
+    Some(p) if p != "" && station_sys::stat_raw_err(p).is_ok() => Some(p)
+    _ => None
+  }
+}
+
+fn rl_temp_dir(tag : String) -> String {
+  let path = station_sys::tmpdir() + "/" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(path), "mkdir " + path)
+  path
+}
+
+fn rl_rm_tree(path : String) -> Unit {
+  if station_sys::read_dir(path) is Some(names) {
+    for name in names {
+      let child = path + "/" + name
+      match station_sys::lstat_raw(child) {
+        Some(st) if st.starts_with("dir|") => rl_rm_tree(child)
+        _ => { let _ = station_sys::unlink(child) }
+      }
+    }
+    let _ = station_sys::rmdir(path)
+  } else {
+    let _ = station_sys::unlink(path)
+  }
+}
+
+fn rl_wait_ready(ev_id : Int64, deadline_ms : Int64) -> RunnerReady {
+  let parts = pieces::Pieces::new()
+  while host_shim::now_ms() < deadline_ms {
+    match host_shim::wait(25L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == ev_id => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(data)) => {
+            for line in parts.lines(data) {
+              match RunnerReady::from_json(line.to_string()) {
+                Ok(r) if r.ready => return r
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  panic("stillfail-runner did not emit ready frame before deadline")
+}
+
+fn rl_send(fd : Int, line : String) -> Unit {
+  let raw = line.to_bytes()
+  let rc = host_runner_write(fd, line.as_cstr(), raw.length().to_int64())
+  let _ = line.length()
+  debug_assert(rc >= 0, "host_runner_write failed")
+}
+
+fn rl_read_raw_line(fd : Int, parts : pieces::Pieces, queue : Array[String], deadline_ms : Int64) -> Option[String] {
+  while queue.length() == 0 && host_shim::now_ms() < deadline_ms {
+    let buf = ptr_alloc(65536L)
+    let n = read(fd, buf, 65536L)
+    if n > 0L {
+      let chunk = Bytes::new(n.to_int())
+      for i in 0..<n.to_int() { chunk[i] = ptr_read_u8(buf, i.to_int64()) as Byte }
+      ptr_free(buf)
+      for line in parts.lines(chunk) {
+        queue.push(line.to_string())
+      }
+    } else {
+      ptr_free(buf)
+      if n == 0L { return None }
+      let _ = host_shim::wait(10L)
+    }
+  }
+  if queue.length() == 0 { return None }
+  let first = queue[0]
+  for i in 1..<queue.length() { queue[i - 1] = queue[i] }
+  let _ = queue.pop()
+  Some(first)
+}
+
+fn rl_read_frame(fd : Int, parts : pieces::Pieces, queue : Array[String], deadline_ms : Int64) -> Option[(RunnerFrame, String)] {
+  match rl_read_raw_line(fd, parts, queue, deadline_ms) {
+    Some(raw) => match RunnerFrame::from_json(raw) {
+      Ok(f) => Some((f, raw))
+      Err(e) => panic("invalid runner frame: " + e)
+    }
+    None => None
+  }
+}
+
+fn rl_drain_leave_eof(fd : Int, deadline_ms : Int64) -> Unit {
+  // Deterministically wait for stillfail-runner to process ack+leave and close its side of the socket.
+  let buf = ptr_alloc(4096L)
+  while host_shim::now_ms() < deadline_ms {
+    let n = read(fd, buf, 4096L)
+    if n == 0L { break }
+    if n < 0L { let _ = host_shim::wait(10L) }
+  }
+  ptr_free(buf)
+  let _ = close(fd)
+}
+
+test "parity(runner): live stillfail-runner detach/reattach resumes stdout/stderr at acked offset, writes stdin, and cleans up" {
+  if station_sys::os_name() == "win32" { return }
+  let bin = match rl_runner_bin() { Some(b) => b; None => return }
+  let data = rl_temp_dir("runner-live-reattach")
+  let runners = station_drivers::runners_dir(data, "/")
+  debug_assert(station_sys::mkdir_p(runners), "mkdir runners")
+  let go = data + "/go"
+  let said = data + "/said"
+  debug_assert(mkfifo(go.as_cstr(), 420) == 0, "mkfifo go")
+  let id = "claude-live1"
+  let script = "echo line1; echo line2; read g < '" + go + "'; for i in 3 4 5 6; do echo line$i; done; : > '" + said + "'; read x; echo got:$x; echo oops >&2; exit 3"
+  let opts = station_sys::SpawnOptions::{
+    program: bin,
+    args: ["--dir", runners, "--id", id, "--cwd", data, "--", "/bin/sh", "-c", script],
+    env: None,
+    cwd: data,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: false,
+  }
+  let ev_id = 920001L
+  let cp = match station_sys::proc_spawn(ev_id, opts) { Ok(c) => c; Err(e) => panic("spawn runner: " + e) }
+  let ready = rl_wait_ready(ev_id, host_shim::now_ms() + 10000L)
+  let _ = cp.close()
+  debug_assert(ready.runner > 1, "runner pid > 1")
+
+  // First attach: read 2 lines, ack exact stdout bytes, then leave (detach).
+  let fd1 = host_runner_connect(ready.socket.as_cstr(), ready.runner)
+  debug_assert(fd1 >= 0, "connect first attach")
+  rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
+  let p1 = pieces::Pieces::new()
+  let q1 : Array[String] = []
+  let out_parts1 = pieces::Pieces::new()
+  let first_lines : Array[String] = []
+  let mut out_from1 = -1L
+  let mut taken1 = 0L
+  let deadline1 = host_shim::now_ms() + 10000L
+  while first_lines.length() < 2 && host_shim::now_ms() < deadline1 {
+    match rl_read_frame(fd1, p1, q1, deadline1) {
+      Some((f, _)) if f.op == "out" && f.stream == Some("out") => {
+        let b = match base_codec::base64_decode_strict(f.data.unwrap_or("")) { Some(v) => v; None => panic("b64") }
+        let at = f.at.unwrap_or(0L)
+        if out_from1 < 0L { out_from1 = at }
+        let before = out_parts1.size.to_int64()
+        for line in out_parts1.lines(b) { first_lines.push(line.to_string()) }
+        let delta = before + b.length().to_int64() - out_parts1.size.to_int64()
+        taken1 = taken1 + delta
+        if delta > 0L { rl_send(fd1, runner_ack(out_from1, taken1, 0L)) }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(first_lines == ["line1", "line2"], "first 2 lines before detach")
+  rl_send(fd1, RunnerCommand::{ op: "leave", signal: None, group: None }.to_json() + "\n")
+  rl_drain_leave_eof(fd1, host_shim::now_ms() + 5000L)
+
+  // Release FIFO while detached so lines 3..6 are buffered by runner.
+  debug_assert(station_sys::write_file_mode(go, "go\n".to_bytes(), 420, false), "write go fifo")
+  let wait_said = host_shim::now_ms() + 10000L
+  while station_sys::stat_raw_err(said).is_err() && host_shim::now_ms() < wait_said { let _ = host_shim::wait(20L) }
+  debug_assert(station_sys::stat_raw_err(said).is_ok(), "agent emitted lines 3..6 while detached")
+
+  // Rediscover via production left_runners_sys and read_left_runner.
+  let left = match left_runners_sys(runners) { Ok(v) => v; Err(e) => panic("left_runners_sys: " + e) }
+  debug_assert(left == [id], "runner outlives detach and is found by left_runners_sys")
+  let (sock2, pid2) = match read_left_runner(runners, id, true) {
+    Ok(Some(pair)) => pair
+    _ => panic("read_left_runner failed")
+  }
+  debug_assert(pid2 == ready.runner && sock2 == ready.socket, "rediscovered runner matches")
+
+  // Reattach: lines 3..6 arrive with zero duplicates; write stdin; read got:hello + err:oops + exit 3.
+  let fd2 = host_runner_connect(sock2.as_cstr(), pid2)
+  debug_assert(fd2 >= 0, "connect second attach")
+  let eh2 = host_runner_exit_handle(fd2)
+  rl_send(fd2, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
+  let p2 = pieces::Pieces::new()
+  let q2 : Array[String] = []
+  let out_parts2 = pieces::Pieces::new()
+  let err_parts2 = pieces::Pieces::new()
+  let second_out : Array[String] = []
+  let second_err : Array[String] = []
+  let mut sent_stdin = false
+  let mut exit_raw = ""
+  let deadline2 = host_shim::now_ms() + 10000L
+  while exit_raw == "" && host_shim::now_ms() < deadline2 {
+    match rl_read_frame(fd2, p2, q2, deadline2) {
+      Some((f, _)) if f.op == "out" && f.stream == Some("out") => {
+        let b = match base_codec::base64_decode_strict(f.data.unwrap_or("")) { Some(v) => v; None => panic("b64") }
+        for line in out_parts2.lines(b) { second_out.push(line.to_string()) }
+        if !sent_stdin && second_out.contains("line6") {
+          sent_stdin = true
+          rl_send(fd2, RunnerWrite::{ op: "write", data: base_codec::base64_encode("hello\n".to_bytes()) }.to_json() + "\n")
+        }
+      }
+      Some((f, _)) if f.op == "out" && f.stream == Some("err") => {
+        let b = match base_codec::base64_decode_strict(f.data.unwrap_or("")) { Some(v) => v; None => panic("b64") }
+        for line in err_parts2.lines(b) { second_err.push(line.to_string()) }
+      }
+      Some((f, raw)) if f.op == "exit" => { exit_raw = raw }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(exit_raw != "", "runner reported exit")
+  let exit_doc = match base_codec::json_parse(exit_raw) { Ok(j) => j; Err(e) => panic("parse exit frame: " + e) }
+  match base_codec::json_get(exit_doc, "code") {
+    Some(base_codec::Json::Num(c, _)) if c == 3.0 => ()
+    _ => panic("exit code must be 3, got " + exit_raw)
+  }
+  let sig_val = base_codec::json_get(exit_doc, "signal")
+  debug_assert(sig_val.is_none() || (sig_val is Some(base_codec::Json::Null)), "exit signal must be null, got " + exit_raw)
+  debug_assert(second_out == ["line3", "line4", "line5", "line6", "got:hello"], "zero duplicates and zero lost lines")
+  debug_assert(second_err.contains("oops"), "stderr received")
+  rl_send(fd2, RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
+  host_runner_wait_exit(eh2)
+  let _ = close(fd2)
+  debug_assert(wait_pid_exited(pid2, 3000L).is_ok(), "runner exited after done")
+  let after_done = match left_runners_sys(runners) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(after_done.length() == 0, "runner gone after done")
+  rl_rm_tree(data)
+}
+
+test "parity(runner): 1 MiB multi-chunk line reassembles whole, acks exact offset, and >104B data dir uses short socket" {
+  if station_sys::os_name() == "win32" { return }
+  let bin = match rl_runner_bin() { Some(b) => b; None => return }
+  // 1. Long data dir (>104 bytes) + 32-hex key -> fallback short socket (<96 bytes) + 1 MiB line.
+  let base = rl_temp_dir("runner-long-sunlen")
+  let data = base + "/a_very_long_data_dir_segment_exceeding_macos_sun_len_104_bytes_0123456789"
+  let runners = station_drivers::runners_dir(data, "/")
+  debug_assert(station_sys::mkdir_p(runners), "mkdir long runners")
+  let id = "claude-chat_c-0123456789abcdef0123456789abcdef"
+  let direct_sock = runners + "/" + id + ".sock"
+  debug_assert(direct_sock.length() > 104, "direct socket > 104 bytes")
+  let script = "head -c 1048576 /dev/zero | tr '\\0' x; echo; echo after; read x; echo got:$x; exit 0"
+  let opts = station_sys::SpawnOptions::{
+    program: bin,
+    args: ["--dir", runners, "--id", id, "--cwd", data, "--", "/bin/sh", "-c", script],
+    env: None,
+    cwd: data,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: false,
+  }
+  let ev_id = 920002L
+  let cp = match station_sys::proc_spawn(ev_id, opts) { Ok(c) => c; Err(e) => panic("spawn long runner: " + e) }
+  let ready = rl_wait_ready(ev_id, host_shim::now_ms() + 10000L)
+  let _ = cp.close()
+  debug_assert(ready.socket != direct_sock, "must fall back to short socket path")
+  debug_assert(ready.socket.length() < 96, "short socket path < 96 bytes: " + ready.socket)
+  debug_assert(station_sys::lstat_raw(ready.socket).is_some(), "short socket exists while live")
+
+  // Attach, read 1 MiB line + "after", ack exact bytes, then detach.
+  let fd1 = host_runner_connect(ready.socket.as_cstr(), ready.runner)
+  debug_assert(fd1 >= 0, "connect short socket")
+  rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
+  let p1 = pieces::Pieces::new()
+  let q1 : Array[String] = []
+  let out_parts = pieces::Pieces::new()
+  let got : Array[Int] = []
+  let mut out_from = -1L
+  let mut taken = 0L
+  let d1 = host_shim::now_ms() + 15000L
+  while got.length() < 2 && host_shim::now_ms() < d1 {
+    match rl_read_frame(fd1, p1, q1, d1) {
+      Some((f, _)) if f.op == "out" && f.stream == Some("out") => {
+        let b = match base_codec::base64_decode_strict(f.data.unwrap_or("")) { Some(v) => v; None => panic("b64") }
+        let at = f.at.unwrap_or(0L)
+        if out_from < 0L { out_from = at }
+        let before = out_parts.size.to_int64()
+        for line in out_parts.lines(b) { got.push(line.length()) }
+        let delta = before + b.length().to_int64() - out_parts.size.to_int64()
+        taken = taken + delta
+        if delta > 0L { rl_send(fd1, runner_ack(out_from, taken, 0L)) }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(got == [1048576, 5], "1 MiB line + 'after' reassembled whole")
+  debug_assert(taken == 1048583L, "exact byte offset acknowledged (1048576+1+5+1)")
+  rl_send(fd1, RunnerCommand::{ op: "leave", signal: None, group: None }.to_json() + "\n")
+  rl_drain_leave_eof(fd1, host_shim::now_ms() + 5000L)
+
+  // Rediscover via <id>.json and reattach: zero duplicate bytes, then write stdin and verify short socket cleanup.
+  let (sock2, pid2) = match read_left_runner(runners, id, true) { Ok(Some(p)) => p; _ => panic("rediscover short") }
+  debug_assert(sock2 == ready.socket && pid2 == ready.runner, "rediscovered short socket")
+  let fd2 = host_runner_connect(sock2.as_cstr(), pid2)
+  debug_assert(fd2 >= 0, "reattach short socket")
+  let eh2 = host_runner_exit_handle(fd2)
+  rl_send(fd2, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
+  let p2 = pieces::Pieces::new()
+  let q2 : Array[String] = []
+  let out_parts2 = pieces::Pieces::new()
+  let lines2 : Array[String] = []
+  let d2 = host_shim::now_ms() + 10000L
+  let mut sent_ping = false
+  let mut exited = false
+  while !exited && host_shim::now_ms() < d2 {
+    if !sent_ping {
+      sent_ping = true
+      rl_send(fd2, RunnerWrite::{ op: "write", data: base_codec::base64_encode("ping\n".to_bytes()) }.to_json() + "\n")
+    }
+    match rl_read_frame(fd2, p2, q2, d2) {
+      Some((f, _)) if f.op == "out" && f.stream == Some("out") => {
+        let b = match base_codec::base64_decode_strict(f.data.unwrap_or("")) { Some(v) => v; None => panic("b64") }
+        for line in out_parts2.lines(b) { lines2.push(line.to_string()) }
+      }
+      Some((f, _)) if f.op == "exit" => { exited = true }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(exited && lines2 == ["got:ping"], "zero duplicates on reattach, got:ping received")
+  rl_send(fd2, RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
+  host_runner_wait_exit(eh2)
+  let _ = close(fd2)
+  debug_assert(wait_pid_exited(pid2, 3000L).is_ok(), "runner exited")
+  debug_assert(station_sys::lstat_raw(ready.socket).is_none(), "short socket removed on runner exit")
+  rl_rm_tree(base)
+}
+
+test "parity(runner): end_left_runner_hard fails closed for live socket-less runner and cleans once dead or pid-reused" {
+  if station_sys::os_name() == "win32" { return }
+  let data = rl_temp_dir("runner-end-hard")
+  let runners = station_drivers::runners_dir(data, "/")
+  debug_assert(station_sys::mkdir_p(runners), "mkdir runners")
+  // 1. Live process whose .sock is already unlinked: end_left_runner_hard refuses to delete metadata while alive.
+  let opts = station_sys::SpawnOptions::{
+    program: "/bin/sh",
+    args: ["-c", "sleep 30"],
+    env: None,
+    cwd: data,
+    new_pgid: true,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: false,
+    pipe_stderr: false,
+  }
+  let cp = match station_sys::proc_spawn(920003L, opts) { Ok(c) => c; Err(e) => panic("spawn dying: " + e) }
+  let dpid = cp.pid
+  let started = station_sys::proc_start_time_ms(dpid).unwrap_or(host_shim::wall_ms())
+  let meta = base_codec::json_obj([
+    ("id", base_codec::json_str("claude-dying")),
+    ("runner", base_codec::json_int(dpid)),
+    ("pid", base_codec::json_int(dpid)),
+    ("pgid", base_codec::json_int(dpid)),
+    ("startedAt", base_codec::json_int64(started)),
+    ("socket", base_codec::json_str(runners + "/claude-dying.sock")),
+  ])
+  debug_assert(station_sys::write_file_atomic(runners + "/claude-dying.json", base_codec::json_stringify(meta).to_bytes()), "write dying meta")
+  debug_assert(end_left_runner_hard(runners, "claude-dying").is_err(), "live runner without socket fails closed")
+  debug_assert(station_sys::stat_raw_err(runners + "/claude-dying.json").is_ok(), "metadata retained while live")
+  // Kill it and confirm end_left_runner_hard now succeeds and cleans up metadata.
+  let _ = station_sys::proc_kill(dpid, station_sys::SIG_KILL, true)
+  let _ = cp.close()
+  debug_assert(wait_pid_exited(dpid, 3000L).is_ok(), "dying child exited")
+  debug_assert(end_left_runner_hard(runners, "claude-dying").is_ok(), "dead runner cleaned up")
+  debug_assert(station_sys::stat_raw_err(runners + "/claude-dying.json").is_err(), "metadata removed once dead")
+
+  // 2. Stale metadata with reused PID (current process, startedAt=1) cleaned immediately.
+  let self_pid = host_shim::pid()
+  let reused = base_codec::json_obj([
+    ("id", base_codec::json_str("claude-reused-live")),
+    ("runner", base_codec::json_int(self_pid)),
+    ("pid", base_codec::json_int(self_pid)),
+    ("pgid", base_codec::json_int(self_pid)),
+    ("startedAt", base_codec::json_int(1)),
+    ("socket", base_codec::json_str(runners + "/claude-reused-live.sock")),
+  ])
+  debug_assert(station_sys::write_file_atomic(runners + "/claude-reused-live.json", base_codec::json_stringify(reused).to_bytes()), "write reused meta")
+  debug_assert(end_left_runner_hard(runners, "claude-reused-live").is_ok(), "reused PID cleaned immediately")
+  debug_assert(station_sys::stat_raw_err(runners + "/claude-reused-live.json").is_err(), "reused metadata removed")
+  rl_rm_tree(data)
+}
+
+test "parity(runner): silent or close-on-attach legacy runner socket returns cleanly without hanging" {
+  if station_sys::os_name() == "win32" { return }
+  let data = rl_temp_dir("runner-silent-close")
+  let sock_path = "/tmp/rls-" + host_shim::pid().to_string() + "-" + station_sys::random_hex(4).unwrap_or("0000") + ".sock"
+  let _ = station_sys::unlink(sock_path)
+  let ready_path = data + "/ready"
+  let release_path = data + "/release"
+  let py = "import os, socket, sys, time\n" +
+  "sock_path, ready_path, release_path = sys.argv[1], sys.argv[2], sys.argv[3]\n" +
+  "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n" +
+  "srv.bind(sock_path)\n" +
+  "srv.listen(4)\n" +
+  "open(ready_path, 'w').write(str(os.getpid()))\n" +
+  "# Conn 1: stay silent after attach until client signals release_path.\n" +
+  "c1, _ = srv.accept()\n" +
+  "_ = c1.recv(4096)\n" +
+  "while not os.path.exists(release_path):\n" +
+  "  time.sleep(0.01)\n" +
+  "c1.close()\n" +
+  "# Conn 2: close immediately on attach.\n" +
+  "c2, _ = srv.accept()\n" +
+  "_ = c2.recv(4096)\n" +
+  "c2.close()\n" +
+  "srv.close()\n"
+  let opts = station_sys::SpawnOptions::{
+    program: "python3",
+    args: ["-c", py, sock_path, ready_path, release_path],
+    env: None,
+    cwd: data,
+    new_pgid: true,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: false,
+    pipe_stderr: false,
+  }
+  let cp = match station_sys::proc_spawn(920004L, opts) { Ok(c) => c; Err(e) => panic("spawn py: " + e) }
+  let py_pid = cp.pid
+  let ready_deadline = host_shim::now_ms() + 5000L
+  while station_sys::stat_raw_err(ready_path).is_err() && host_shim::now_ms() < ready_deadline {
+    let _ = host_shim::wait(10L)
+  }
+  debug_assert(station_sys::stat_raw_err(ready_path).is_ok(), "silent/close server ready")
+
+  // 1. Silent runner: host_runner_read_timeout returns -1 (timeout) without hanging, then release server deterministically.
+  let fd1 = host_runner_connect(sock_path.as_cstr(), py_pid)
+  debug_assert(fd1 >= 0, "connect silent runner")
+  rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
+  let buf1 = ptr_alloc(256L)
+  let n1 = host_runner_read_timeout(fd1, buf1, 256L, 80L)
+  ptr_free(buf1)
+  debug_assert(n1 == -1L, "silent runner times out cleanly (-1), got " + n1.to_string())
+  let _ = close(fd1)
+  debug_assert(station_sys::write_file_atomic(release_path, "go".to_bytes()), "release conn 1")
+
+  // 2. Close-on-attach runner: host_runner_read_timeout returns 0 (EOF) immediately.
+  let fd2 = host_runner_connect(sock_path.as_cstr(), py_pid)
+  debug_assert(fd2 >= 0, "connect close-on-attach runner")
+  rl_send(fd2, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
+  let buf2 = ptr_alloc(256L)
+  let n2 = host_runner_read_timeout(fd2, buf2, 256L, 2000L)
+  ptr_free(buf2)
+  debug_assert(n2 == 0L, "close-on-attach returns EOF (0), got " + n2.to_string())
+  let _ = close(fd2)
+
+  let _ = cp.close()
+  let _ = wait_pid_exited(py_pid, 3000L)
+  let _ = station_sys::unlink(sock_path)
+  rl_rm_tree(data)
+}

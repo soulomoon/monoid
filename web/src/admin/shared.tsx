@@ -16,8 +16,9 @@ import type { FeedbackPage, List, Mark, Overview, Relay, Row, UserPage, Workspac
 export function useKept<T>(topic: Topic): { value: T | undefined; error: CoreError | null } {
   const state = useTopic<T>(topic);
   const last = useRef<T | undefined>(undefined);
-  if (state.value) last.current = state.value;
-  return { value: state.value ?? (state.error ? undefined : last.current), error: state.error };
+  if (state.error) last.current = undefined;
+  else if (state.value) last.current = state.value;
+  return { value: state.value ?? last.current, error: state.error };
 }
 
 export const PATH: Record<List, string> = { users: "/users", workspaces: "/workspaces", "invite-codes": "/codes", feedback: "/feedback", audit: "/audit", keys: "/keys" };

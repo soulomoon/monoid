@@ -1,0 +1,191 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+// Domain 7 parity & production-wiring tests (part 2):
+// - `station/test/runner-sweep.test.ts`: host_upkeep::live_runner_info & patrol_runner_sweep
+// - `station/test/agy-stop-hook.test.ts`: per-conversationId AgyState::sync
+// - Production wiring for `session_refills_at_with_config` (failover.pion) and `ProfileDoor::apply_uncheck_outdated` (profiles_member.pion)
+
+fn dom7_runner_json(id : String, pid : Int, started_at : Int64, socket : String) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("runner", base_codec::json_int(pid)),
+    ("pid", base_codec::json_int(pid)),
+    ("pgid", base_codec::json_int(pid)),
+    ("startedAt", base_codec::json_int64(started_at)),
+    ("program", base_codec::json_str("claude")),
+    ("args", base_codec::json_arr([])),
+    ("socket", base_codec::json_str(socket)),
+  ]))
+}
+
+test "domain7 runner-sweep: live_runner_info and patrol_runner_sweep remove dead/reused/old orphans while keeping live and fresh files" {
+  let root = station_sys::tmpdir() + "/sf-dom7-rsweep-" + station_sys::random_hex(6).unwrap_or("test")
+  let dir = root + "/run/runners"
+  debug_assert(station_sys::mkdir_p(dir), "mkdir runners")
+
+  let my_pid = host_shim::pid()
+  let now = host_shim::wall_ms()
+  let dead_pid = 99999999
+  let stop = host_runtime::CancelToken::new()
+
+  // 1. live_runner_info & is_runner_alive_for_sweep: conservative liveness (one-sided 60s slack, None/<=0 kept alive)
+  debug_assert(host_upkeep::live_runner_info("x", my_pid, now), "current process is live")
+  debug_assert(host_upkeep::live_runner_info("x", my_pid, now + 30000L), "process started >5s earlier than startedAt is STILL live")
+  debug_assert(host_upkeep::live_runner_info("x", my_pid, 0L), "missing/zero startedAt is kept alive")
+  debug_assert(host_upkeep::is_runner_alive_for_sweep(true, now, None), "unreadable OS start time (None) is kept alive")
+  debug_assert(host_upkeep::is_runner_alive_for_sweep(true, now, Some(now - 30000L)), "started 30s before startedAt is alive")
+  debug_assert(host_upkeep::is_runner_alive_for_sweep(true, now, Some(now + 60000L)), "started within +60s slack is alive")
+  debug_assert(!host_upkeep::is_runner_alive_for_sweep(true, now, Some(now + 60001L)), "started past +60s slack is reused PID")
+  debug_assert(!host_upkeep::live_runner_info("x", dead_pid, now), "dead pid is not live")
+  debug_assert(!host_upkeep::live_runner_info("x", my_pid, now - 365L * 24L * 3600000L), "reused pid is not live")
+
+  // 2. Dead runner + live runner + earlier-started warm runner (>5s before startedAt) + PID-reused runner + fresh orphan
+  for ext in [".out", ".err", ".sock"] {
+    debug_assert(station_sys::write_file_atomic(dir + "/claude-chat_a-1" + ext, "x".to_bytes()), "dead ext")
+    debug_assert(station_sys::write_file_atomic(dir + "/codex-p" + ext, "x".to_bytes()), "live ext")
+    debug_assert(station_sys::write_file_atomic(dir + "/codex-early" + ext, "x".to_bytes()), "early warm ext")
+  }
+  debug_assert(station_sys::write_file_atomic(dir + "/claude-chat_a-1.json", dom7_runner_json("claude-chat_a-1", dead_pid, now - 60000L, "/nowhere/a.sock").to_bytes()), "dead json")
+  debug_assert(station_sys::write_file_atomic(dir + "/codex-p.json", dom7_runner_json("codex-p", my_pid, now, "/nowhere/p.sock").to_bytes()), "live json")
+  debug_assert(station_sys::write_file_atomic(dir + "/codex-early.json", dom7_runner_json("codex-early", my_pid, now + 30000L, "/nowhere/e.sock").to_bytes()), "early warm json")
+  debug_assert(station_sys::write_file_atomic(dir + "/claude-chat_b-2.json", dom7_runner_json("claude-chat_b-2", my_pid, now - 365L * 24L * 3600000L, "/nowhere/b.sock").to_bytes()), "reused json")
+  debug_assert(station_sys::write_file_atomic(dir + "/claude-chat_d-4.out", "x".to_bytes()), "fresh out")
+  debug_assert(station_sys::write_file_atomic(dir + "/claude-chat_d-4.err", "x".to_bytes()), "fresh err")
+
+  let sweep_now = host_shim::wall_ms() + 1000L
+  let gone = host_upkeep::patrol_runner_sweep(root, sweep_now, stop)
+  debug_assert(gone.contains("claude-chat_a-1"), "dead runner swept")
+  debug_assert(gone.contains("claude-chat_b-2"), "reused pid runner swept")
+  debug_assert(!gone.contains("codex-p"), "live runner kept")
+  debug_assert(!gone.contains("codex-early"), "warm runner started >5s before startedAt MUST be kept")
+  debug_assert(!gone.contains("claude-chat_d-4"), "fresh orphan kept")
+  debug_assert(station_sys::stat_raw(dir + "/claude-chat_a-1.json").is_none(), "dead json gone")
+  debug_assert(station_sys::stat_raw(dir + "/codex-p.json").is_some(), "live json kept")
+  for ext in [".json", ".sock", ".out"] {
+    debug_assert(station_sys::stat_raw(dir + "/codex-early" + ext).is_some(), "early warm runner " + ext + " MUST remain")
+  }
+  debug_assert(host_upkeep::patrol_runner_sweep(root, sweep_now, stop).length() == 0, "idempotent second sweep")
+
+  // Advance clock past RUNNER_LEFT_MS: old orphans swept, live runner stays
+  debug_assert(station_sys::write_file_atomic(dir + "/claude-chat_e-5.json.tmp", "{".to_bytes()), "half json.tmp")
+  let gone_later = host_upkeep::patrol_runner_sweep(root, sweep_now + station_drivers::RUNNER_LEFT_MS + 5000L, stop)
+  debug_assert(gone_later.contains("claude-chat_d-4"), "old orphan swept")
+  debug_assert(gone_later.contains("claude-chat_e-5.json"), "old .json.tmp swept")
+  debug_assert(!gone_later.contains("codex-p"), "live runner still kept")
+
+  // Cancelled token aborts patrol_runner_sweep immediately without deleting
+  debug_assert(station_sys::write_file_atomic(dir + "/claude-dead-cancel.json", dom7_runner_json("claude-dead-cancel", dead_pid, now - 60000L, "/nowhere/c.sock").to_bytes()), "cancel json")
+  host_runtime::cancel(stop)
+  debug_assert(host_upkeep::patrol_runner_sweep(root, sweep_now, stop).length() == 0, "cancelled patrol sweeps nothing")
+  debug_assert(station_sys::stat_raw(dir + "/claude-dead-cancel.json").is_some(), "file untouched when cancelled")
+
+  lrm_rm_dir(root)
+}
+
+test "domain7 runner-sweep: adversarial info.socket never deletes outside regular files" {
+  let root = station_sys::tmpdir() + "/sf-dom7-rsadv-" + station_sys::random_hex(6).unwrap_or("test")
+  let data = root + "/a_very_long_data_dir_segment_exceeding_macos_sun_len_104_bytes_0123456789"
+  let dir = data + "/run/runners"
+  debug_assert(station_sys::mkdir_p(dir), "mkdir long runners")
+  let outside = root + "/do-not-delete.txt"
+  debug_assert(station_sys::write_file_atomic(outside, "keep-me".to_bytes()), "write outside file")
+
+  let now = host_shim::wall_ms()
+  let dead_pid = 99999999
+  let spoof_id = "claude-spoof-file-0123456789abcdef01234567"
+  debug_assert(
+    station_sys::write_file_atomic(dir + "/" + spoof_id + ".json", dom7_runner_json(spoof_id, dead_pid, now - 60000L, outside).to_bytes()),
+    "write spoof json",
+  )
+
+  let gone = host_upkeep::patrol_runner_sweep(data, now, host_runtime::CancelToken::new())
+  debug_assert(gone.contains(spoof_id), "spoof runner swept")
+  debug_assert(station_sys::stat_raw(outside).is_some(), "outside regular file MUST NOT be deleted")
+  debug_assert(station_sys::read_file_strict(outside).unwrap_or(Bytes::new(0)).to_string() == "keep-me", "outside content intact")
+  lrm_rm_dir(root)
+}
+
+test "domain7 agy-stop-hook: per-conversationId AgyState::sync isolates parent from subagent and rejects malformed state" {
+  let root = station_sys::tmpdir() + "/sf-dom7-agystop-" + station_sys::random_hex(6).unwrap_or("test")
+  let state_dir = root + "/run/agy-state/" + station_drivers::runner_id(station_drivers::RuntimeKind::Agy, "sess1") + "/leaf-1"
+  debug_assert(station_sys::mkdir_p(state_dir), "mkdir state_dir")
+
+  let parent_id = "11111111-1111-4111-8111-111111111111"
+  let child_id = "22222222-2222-4222-8222-222222222222"
+
+  debug_assert(station_sys::write_file_atomic(state_dir + "/" + parent_id + ".json", "{\"fullyIdle\":false,\"at\":1000}".to_bytes()), "write parent holding")
+  let st = match agy_state_in(Some(state_dir), root, "sess1") { Ok(s) => s; Err(e) => panic("agy_state_in: " + e) }
+  st.tracker.session_id = parent_id
+  st.sync(2000L)
+  debug_assert(st.tracker.holding && st.tracker.holding_since == Some(1000L), "parent holding")
+
+  debug_assert(station_sys::write_file_atomic(state_dir + "/" + child_id + ".json", "{\"fullyIdle\":true,\"at\":1500}".to_bytes()), "write child idle")
+  st.sync(2500L)
+  debug_assert(st.tracker.holding, "subagent stop must not overwrite parent")
+
+  debug_assert(station_sys::write_file_atomic(state_dir + "/" + parent_id + ".json", "not-json".to_bytes()), "write malformed")
+  st.sync(2600L)
+  debug_assert(st.tracker.holding, "malformed json ignored")
+
+  debug_assert(station_sys::write_file_atomic(state_dir + "/" + parent_id + ".json", "{\"fullyIdle\":true,\"at\":3000}".to_bytes()), "write parent idle")
+  st.sync(3000L)
+  debug_assert(!st.tracker.holding && st.tracker.holding_since.is_none(), "parent flips to idle")
+
+  debug_assert(agy_state_in(Some(root + "/outside"), root, "sess1").is_err(), "outside dir rejected")
+  debug_assert(agy_state_in(Some(root + "/run/agy-state/" + station_drivers::runner_id(station_drivers::RuntimeKind::Agy, "sess1") + "/../escape"), root, "sess1").is_err(), "traversal leaf rejected")
+
+  if st.fd >= 0 { let _ = close(st.fd) }
+  lrm_rm_dir(root)
+}
+
+test "domain7 production wiring: session_refills_at_with_config and ProfileDoor::apply_uncheck_outdated" {
+  // 1. session_refills_at_with_config (failover.pion -> refills_at_for_candidates) on real SQLite
+  let dir = station_sys::tmpdir() + "/sf-dom7-wire-" + station_sys::random_hex(6).unwrap_or("test")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let now : Int64 = 1700000000000L
+  let reset_at = now + 7200000L
+  let full_q = "{\"state\":\"ok\",\"checkedAt\":" + now.to_string() + ",\"windows\":[{\"label\":\"5h\",\"usedPercent\":100,\"resetsAt\":" + reset_at.to_string() + ",\"minutes\":300}]}"
+  let ok_q = "{\"state\":\"ok\",\"checkedAt\":" + now.to_string() + ",\"windows\":[{\"label\":\"5h\",\"usedPercent\":10,\"resetsAt\":" + reset_at.to_string() + ",\"minutes\":300}]}"
+  let ok_c = "{\"state\":\"ok\",\"models\":[\"gemini-4-argon\"]}"
+  let seeded = db.tx_err(fn(_t : sql_db::Db) -> Result[Unit, String] {
+    match db.run("INSERT INTO profile_status(profile,check_json,checked_at,quota_json,quota_at) VALUES('cc',?1,1,?2,1),('cx',?1,1,?3,1)", [base_codec::json_str(ok_c), base_codec::json_str(full_q), base_codec::json_str(ok_q)]) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+  }, fn(e : sql_db::SqlError) -> String { e.message })
+  debug_assert(seeded.is_ok(), "seed profile_status")
+
+  let cfg = match base_codec::json_parse("{\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"gemini-4-argon\"],\"access\":{\"kind\":\"subscription\"}},{\"id\":\"cx\",\"runtime\":\"codex\",\"home\":\"homes/cx\",\"models\":[\"gemini-4-argon\"],\"maxConcurrentSessions\":1,\"access\":{\"kind\":\"subscription\"}}]}") { Ok(j) => j; Err(e) => panic(e) }
+  let active : Map[String, Int] = Map::new()
+  active.set("cx", 1)
+  let t_capped = session_refills_at_with_config(db, cfg, active, "cc", "claude", Some("gemini-4-argon"), now, now, fn(_ : String, _ : String) -> Bool { false })
+  debug_assert(t_capped > now, "capped cx must not return now")
+  active.set("cx", 0)
+  let t_ready = session_refills_at_with_config(db, cfg, active, "cc", "claude", Some("gemini-4-argon"), now, now, fn(_ : String, _ : String) -> Bool { false })
+  debug_assert(t_ready == now, "uncapped cx returns now")
+  db.close()
+  lrm_rm_dir(dir)
+
+  // 2. apply_uncheck_outdated_config persists sorted `outdatedUnchecked` in config.json across restarts
+  let raw_cfg = match base_codec::json_parse("{\"outdatedUnchecked\":[\"gpt-6.0-zeta\"],\"profiles\":[{\"id\":\"a\",\"home\":\"homes/a\",\"model\":\"claude-fable-5-1\",\"models\":[\"claude-fable-5-1\"]}]}") { Ok(j) => j; Err(e) => panic(e) }
+  let (u1, ch1) = apply_uncheck_outdated_config(raw_cfg, fn(id : String) -> Option[Array[String]] { if id == "a" { Some(["claude-fable-5-2", "claude-fable-5-1"]) } else { None } })
+  debug_assert(ch1.length() == 1 && ch1[0].added == ["claude-fable-5-2"], "first pass unchecks claude-fable-5-1")
+  let persisted = string_items(prop(u1, "outdatedUnchecked"))
+  debug_assert(persisted == ["claude-fable-5-1", "gpt-6.0-zeta"], "outdatedUnchecked merged and sorted in config.json")
+  // Simulate restart + user manually re-checking claude-fable-5-1 while config.json retains outdatedUnchecked
+  let after_restart_json = base_codec::json_stringify(base_codec::json_obj([
+    ("outdatedUnchecked", prop(u1, "outdatedUnchecked")),
+    ("profiles", prop(raw_cfg, "profiles")),
+  ]))
+  let after_restart = match base_codec::json_parse(after_restart_json) { Ok(j) => j; Err(e) => panic(e) }
+  let (_, ch2) = apply_uncheck_outdated_config(after_restart, fn(id : String) -> Option[Array[String]] { if id == "a" { Some(["claude-fable-5-2", "claude-fable-5-1"]) } else { None } })
+  debug_assert(ch2.length() == 0, "after restart, manually re-checked model in outdatedUnchecked is never unchecked again")
+}

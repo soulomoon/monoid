@@ -1,0 +1,480 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Multi-station behavioral parity tests for station/test/xshare.test.ts and station/test/xshare-caller.test.ts.
+// Drives real XShares instances (real SQLite DBs + xshare/state.json + PlaneInbox + ReplyQueue) through their
+// top-level entrypoints (`page`, `share`, `add`, `trust`, `serve`, `reconcile`, `answered`, `address`, `sent`,
+// `answered_from`, `borrowed_json`, `store_said`, `lapse_later`).
+
+struct XNode {
+  id : String
+  dir : String
+  x : XShares
+  mut online : Bool
+  mut trust_fail : Bool
+}
+
+struct XMesh {
+  nodes : Map[String, XNode]
+  pending_replies : Map[Int64, host_mesh::Reply]
+  mut next_wire : Int64
+  sent_log : Array[(String, String, String, String)] // (from, to, ws, method)
+}
+
+fn XMesh::new() -> XMesh {
+  XMesh::{ nodes: Map::new(), pending_replies: Map::new(), next_wire: 1L, sent_log: [] }
+}
+
+fn XMesh::add_node(self : XMesh, name : String, station_id : String, home : String, workspaces : Array[(String, String, Array[(String, String)])]) -> XNode {
+  let dir = "/tmp/sf-xmesh-" + name + "-" + station_id + "-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir)
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init schema")
+  let plane = host_mesh::PlaneInbox::new()
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(64)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+  let names : Map[String, String] = Map::new()
+  let peers : Map[String, Array[(String, String)]] = Map::new()
+  for w in workspaces {
+    let (ws, wname, ps) = w
+    names.set(ws, wname)
+    peers.set(ws, ps)
+  }
+  let world = XWorld::{ station: station_id, home: home, current: true, origin: "https://still.fail", names: names, peers: peers }
+  let x = XShares::{
+    w: None, data: dir, plane: plane, box: box, answers: host_mesh::ReplyQueue::new(128), db: db, state: XState::new(), world: world,
+    asks: Map::new(), trusts: Map::new(), next: 0L, round: false, outstanding: 0, again: false, pending: false, retry_at: -1L, retry_ms: XSHARE_RETRY_MS,
+    listed: Map::new(), heard: Map::new(), authorized: Map::new(), lapsed: host_shim::wall_ms(), lapse_at: -1L, sending: Map::new(), listed_now: Mutex::new(Map::new()), dirty: false, jobs: Channel::new(64),
+  }
+  let node = XNode::{ id: station_id, dir: dir, x: x, online: true, trust_fail: false }
+  self.nodes.set(station_id, node)
+  node
+}
+
+fn XMesh::is_same_ws_peer(dst : XNode, ws : String, peer : String) -> Bool {
+  for p in dst.x.world.peers.get(ws).unwrap_or([]) {
+    let (id, _) = p
+    if id == peer { return true }
+  }
+  false
+}
+
+fn XMesh::pump(self : XMesh) -> Unit {
+  let mut steps = 0
+  while steps < 400 {
+    steps += 1
+    let mut progressed = false
+    for id in self.nodes.keys() {
+      let src = match self.nodes.get(id) { Some(n) => n; None => continue }
+      // 1. Drain plane inbox messages (outgoing Ask + local Answered from serve()).
+      while true {
+        match src.x.plane.input.try_recv() {
+          Ok(Some(host_mesh::PlaneMessage::Ask(ask_ws, ask_station, raw, _, _, ask_reply))) => {
+            progressed = true
+            let ws = ask_ws.unwrap_or("")
+            let parsed = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => base_codec::json_null() }
+            let method = field(parsed, "method")
+            self.sent_log.push((src.id, ask_station, ws, method))
+            match self.nodes.get(ask_station) {
+              Some(dst) if dst.online && !(dst.trust_fail && method == "xshare.trusts") => {
+                let is_outside = method != "xshare.trusts" && (field(parsed, "as") != "" || !XMesh::is_same_ws_peer(dst, ws, src.id))
+                let wire = self.next_wire
+                self.next_wire += 1L
+                self.pending_replies.set(wire, ask_reply)
+                let base_req = host_mesh::PeerRequest::local(ws, src.id, raw, dst.x.plane)
+                let req = host_mesh::PeerRequest::{ ..base_req, outside: is_outside, token: wire }
+                dst.x.serve(req)
+              }
+              _ => ask_reply.tell_unreached("offline")
+            }
+          }
+          Ok(Some(host_mesh::PlaneMessage::Answered(tok, res, _))) => {
+            progressed = true
+            match self.pending_replies.get(tok) {
+              Some(reply) => {
+                let _ = self.pending_replies.remove(tok)
+                reply.tell(res)
+              }
+              None => ()
+            }
+          }
+          Ok(Some(_)) => { progressed = true }
+          _ => break
+        }
+      }
+      // 2. Drain XShares ReplyQueue.
+      while true {
+        match src.x.answers.try_recv() {
+          Ok(Some(r)) => {
+            progressed = true
+            match src.x.asks.get(r.token) {
+              Some(a) => {
+                let _ = src.x.asks.remove(r.token)
+                src.x.answered(a, r)
+              }
+              None => ()
+            }
+          }
+          _ => break
+        }
+      }
+    }
+    if !progressed { break }
+  }
+}
+
+fn XMesh::ask_outside(self : XMesh, from_id : String, to_id : String, target_ws : String, req_json : base_codec::Json) -> Result[base_codec::Json, String] {
+  let dst = match self.nodes.get(to_id) { Some(n) => n; None => return Err("unknown dst") }
+  let wire = self.next_wire
+  self.next_wire += 1L
+  let rq = host_mesh::ReplyQueue::new(4)
+  self.pending_replies.set(wire, host_mesh::Reply::{ queue: rq, token: wire, wake: 0L })
+  let base_req = host_mesh::PeerRequest::local(target_ws, from_id, base_codec::json_stringify(req_json), dst.x.plane)
+  let req = host_mesh::PeerRequest::{ ..base_req, outside: true, token: wire }
+  dst.x.serve(req)
+  self.pump()
+  match rq.try_recv() {
+    Ok(Some(r)) => match r.result { Ok(ans) => Ok(ans.json()); Err(e) => Err(e) }
+    _ => Err("no immediate answer (queued to XWork)")
+  }
+}
+
+fn XMesh::close_all(self : XMesh) -> Unit {
+  for id in self.nodes.keys() {
+    match self.nodes.get(id) { Some(n) => n.x.db.close(); None => () }
+  }
+}
+
+fn xm_stations_json(sts : Array[(String, String)]) -> base_codec::Json {
+  let arr : Array[base_codec::Json] = []
+  for s in sts {
+    let (id, name) = s
+    arr.push(base_codec::json_obj([("id", base_codec::json_str(id)), ("name", base_codec::json_str(name))]))
+  }
+  base_codec::json_arr(arr)
+}
+
+fn xm_borrowed_chats(x : XShares, as_ws : String) -> Array[String] {
+  let out : Array[String] = []
+  let arr = match base_codec::json_parse(x.borrowed_json(as_ws)) { Ok(Arr(xs)) => xs; _ => [] }
+  for item in arr { out.push(field(item, "chat")) }
+  out
+}
+
+fn xm_borrowed_pairs(x : XShares, as_ws : String) -> Array[(String, String, Bool)] {
+  let out : Array[(String, String, Bool)] = []
+  let arr = match base_codec::json_parse(x.borrowed_json(as_ws)) { Ok(Arr(xs)) => xs; _ => [] }
+  for item in arr { out.push((field(item, "workspace"), field(item, "chat"), prop(item, "write") is Bool(true))) }
+  out
+}
+
+test "parity(xshare): add thread scoping, trust + peer vouch, read-only vs write, revoke, roster update + offline catchup" {
+  let m = XMesh::new()
+  // Host A in w1; Guest workspace w2 has stations P, Q, and later R.
+  let a = m.add_node("a", "st-a", "w1", [("w1", "Alpha", [("st-a", "A")])])
+  let p = m.add_node("p", "st-p", "w2", [("w2", "Beta", [("st-p", "P"), ("st-q", "Q")])])
+  let q = m.add_node("q", "st-q", "w2", [("w2", "Beta", [("st-p", "P"), ("st-q", "Q")])])
+
+  // 1. add() thread scoping: session s1 has two threads th1 and th2; sharing th1 then add() on th2 must not clobber th1.
+  xs_session(a.x.db, "s1", None, "lin@example.com")
+  let th1 = xs_thread(a.x.db, "1.0", Some("s1"), ["s1"])
+  let th2 = xs_thread(a.x.db, "2.0", None, ["s1"])
+  let _ = a.x.db.run("UPDATE threads SET title='First Thread' WHERE id=?1", [sql_db::int64_to_json(th1)])
+  let w2_sts = xm_stations_json([("st-p", "P"), ("st-q", "Q")])
+  debug_assert(a.x.share("s1", [("w2", "Beta", w2_sts)], false, "lin@example.com", Some(th1)).is_ok(), "share s1 th1 with w2")
+  // Page-level add for th2 while th1 is shared returns 409 conflict.
+  let viewer = XViewer::{ email: "lin@example.com", role: "member", workspace: "w1", home: true }
+  let add_th2_body = base_codec::json_stringify(base_codec::json_obj([
+    ("thread", sql_db::int64_to_json(th2)),
+    ("add", base_codec::json_obj([("workspace", base_codec::json_str("w9")), ("name", base_codec::json_str("Nine")), ("stations", xm_stations_json([("st-z", "Z")]))])),
+  ]))
+  let (st_conflict, _) = a.x.page(XPage::XShareChat(viewer, "s1", add_th2_body))
+  debug_assert(st_conflict == 409, "sharing another thread of same key returns 409")
+  // Direct add on th1 keeps w2 and adds w9.
+  debug_assert(a.x.add("s1", ("w9", "Nine", xm_stations_json([("st-z", "Z")])), "lin@example.com", th1).is_ok(), "add w9 on th1")
+  let share_after = match station_store::chat_share(a.x.db, "s1", host_shim::wall_ms()) { Ok(Some(s)) => s; _ => panic("share kept") }
+  debug_assert(share_after.to.length() == 2 && share_after.thread == Some(th1), "add keeps existing workspace and thread")
+
+  // Re-share with w2 only (read-only) before trust test.
+  debug_assert(a.x.share("s1", [("w2", "Beta", w2_sts)], false, "lin@example.com", Some(th1)).is_ok(), "share s1 ro w2")
+  m.pump()
+  // Untrusted P and Q refuse xshare.changed; borrowed is empty.
+  debug_assert(xm_borrowed_chats(p.x, "w2").length() == 0 && xm_borrowed_chats(q.x, "w2").length() == 0, "untrusted guests list nothing")
+
+  // 2. Trust on P alone; Q learns via peer vouch (xshare.trusts) when A notifies Q!
+  debug_assert(p.x.trust("w1", "Alpha", "st-a", "A", "w2").is_ok(), "P trusts A")
+  m.pump()
+  debug_assert(xm_borrowed_chats(p.x, "w2") == ["s1"], "P lists s1 after trusting A")
+  // A retries reconcile -> pushes xshare.changed to Q -> Q asks P xshare.trusts -> P vouches -> Q accepts!
+  a.x.reconcile()
+  m.pump()
+  debug_assert(xm_borrowed_chats(q.x, "w2") == ["s1"], "Q accepts s1 via P vouch")
+
+  // 3. Stranger and disallowed method refusals on A.
+  let bad_method = m.ask_outside("st-p", "st-a", "w1", base_codec::json_obj([("method", base_codec::json_str("session.archive")), ("as", base_codec::json_str("w2"))]))
+  debug_assert(match bad_method { Err(e) => e.contains("not open to other workspaces"); Ok(_) => false }, "disallowed outside method refused")
+  let stranger = m.ask_outside("st-stranger", "st-a", "w1", base_codec::json_obj([("method", base_codec::json_str("xshare.list")), ("as", base_codec::json_str("w2"))]))
+  debug_assert(stranger.is_err(), "stranger refused")
+  // Read-only share refuses session.message from P.
+  let ro_write = m.ask_outside("st-p", "st-a", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("toWorkspace", base_codec::json_str("w1")), ("to", base_codec::json_str("s1")),
+  ]))
+  debug_assert(match ro_write { Err(e) => e.contains("to read only"); Ok(_) => false }, "read-only refuses write")
+
+  // Upgrade to writable -> P and Q see write: true.
+  debug_assert(a.x.share("s1", [("w2", "Beta", w2_sts)], true, "lin@example.com", Some(th1)).is_ok(), "upgrade to writable")
+  m.pump()
+  debug_assert(xm_borrowed_pairs(p.x, "w2") == [("w1", "s1", true)] && xm_borrowed_pairs(q.x, "w2") == [("w1", "s1", true)], "both see write=true")
+
+  // 4. Guest roster update: R joins w2 (offline initially), Q leaves w2.
+  let r = m.add_node("r", "st-r", "w2", [("w2", "Beta", [("st-p", "P"), ("st-r", "R")])])
+  r.online = false
+  p.x.world.peers.set("w2", [("st-p", "P"), ("st-r", "R")])
+  p.x.reconcile()
+  m.pump()
+  // A updated its per-chat roster for s1: Q is told gone (no longer authorized), R is owed.
+  debug_assert(xm_borrowed_chats(q.x, "w2").length() == 0, "dropped Q told gone")
+  let q_read = m.ask_outside("st-q", "st-a", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.read")), ("as", base_codec::json_str("w2")), ("tool", base_codec::json_str("chat_read")),
+    ("args", base_codec::json_obj([("chat", base_codec::json_str("s1"))])),
+  ]))
+  debug_assert(q_read.is_err(), "dropped Q cannot read")
+  // R comes online; A reconciles -> R asks P for vouch -> R receives s1!
+  r.online = true
+  a.x.reconcile()
+  m.pump()
+  debug_assert(xm_borrowed_chats(r.x, "w2") == ["s1"], "offline R catches up via P vouch")
+
+  // 5. Revoke on A: both P and R remove s1.
+  debug_assert(a.x.share("s1", [], false, "lin@example.com", Some(th1)).is_ok(), "revoke s1")
+  m.pump()
+  debug_assert(xm_borrowed_chats(p.x, "w2").length() == 0 && xm_borrowed_chats(r.x, "w2").length() == 0, "revoked everywhere")
+  m.close_all()
+}
+
+test "parity(xshare): multi-workspace host W1+W3, same chat id isolation, legacy gone ambiguity, stale list guard, ask_trust retry, and move stale_from" {
+  let m = XMesh::new()
+  // Host A is in W1 (home) and W3 (joined). Guest B and B2 are in W2.
+  let a = m.add_node("a", "st-a", "w1", [
+    ("w1", "One", [("st-a", "A")]),
+    ("w3", "Three", [("st-a", "A")]),
+  ])
+  let b = m.add_node("b", "st-b", "w2", [("w2", "Two", [("st-b", "B"), ("st-b2", "B2")])])
+  let b2 = m.add_node("b2", "st-b2", "w2", [("w2", "Two", [("st-b", "B"), ("st-b2", "B2")])])
+
+  // B trusts A for BOTH w1 and w3 (separate host keys, must not clobber each other).
+  debug_assert(b.x.trust("w1", "One", "st-a", "A", "w2").is_ok(), "trust A/w1")
+  debug_assert(b.x.trust("w3", "Three", "st-a", "A", "w2").is_ok(), "trust A/w3")
+  m.pump()
+  debug_assert(b.x.state.host_of("st-a", "w2", Some("w1"), "w2").is_some(), "w1 trust kept")
+  debug_assert(b.x.state.host_of("st-a", "w2", Some("w3"), "w2").is_some(), "w3 trust kept")
+
+  // Untrusted workspace w9 from A is rejected by B.
+  let rogue_w9 = m.ask_outside("st-a", "st-b", "w2", base_codec::json_obj([
+    ("method", base_codec::json_str("xshare.changed")), ("from", base_codec::json_str("w9")), ("chat", base_codec::json_str("c9")),
+    ("title", base_codec::json_str("Rogue")), ("link", base_codec::json_str("https://still.fail/o/w9/st-a/c9")), ("write", base_codec::json_bool(true)), ("version", base_codec::json_int(1)),
+  ]))
+  debug_assert(rogue_w9.is_err(), "untrusted w9 rejected")
+
+  // Share c1 (in w1) and c3 (in w3) to w2.
+  xs_session(a.x.db, "c1", None, "lin@example.com")
+  xs_session(a.x.db, "c3", Some("w3"), "lin@example.com")
+  let th1 = xs_thread(a.x.db, "10.0", Some("c1"), ["c1"])
+  let th3 = xs_thread(a.x.db, "11.0", Some("c3"), ["c3"])
+  let w2_sts = xm_stations_json([("st-b", "B")])
+  debug_assert(a.x.share("c1", [("w2", "Two", w2_sts)], false, "lin@example.com", Some(th1)).is_ok(), "share c1")
+  debug_assert(a.x.share("c3", [("w2", "Two", w2_sts)], true, "lin@example.com", Some(th3)).is_ok(), "share c3")
+  m.pump()
+  debug_assert(xm_borrowed_chats(b.x, "w2").length() == 2, "B lists both c1(w1) and c3(w3)")
+
+  // Same chat id across w1 and w3 on B: legacy gone without `from` is ambiguous and removes NEITHER; scoped gone with `from` removes only that one.
+  let same_w1 = Borrowed::{ workspace: "w1", workspace_name: "One", station: "st-a", chat: "dup", title: "D1", link: "https://still.fail/o/w1/st-a/dup", write: false, version: 1L, as_ws: "w2" }
+  let same_w3 = Borrowed::{ workspace: "w3", workspace_name: "Three", station: "st-a", chat: "dup", title: "D3", link: "https://still.fail/o/w3/st-a/dup", write: false, version: 1L, as_ws: "w2" }
+  b.x.state.put_borrowed("w2", same_w1, "w2")
+  b.x.state.put_borrowed("w2", same_w3, "w2")
+  let ambig = m.ask_outside("st-a", "st-b", "w2", base_codec::json_obj([("method", base_codec::json_str("xshare.changed")), ("chat", base_codec::json_str("dup")), ("gone", base_codec::json_bool(true))]))
+  debug_assert(ambig.is_ok(), "ambig gone acked")
+  debug_assert(b.x.state.borrowed_matches("st-a", "dup", "w2", None, "w2").length() == 2, "ambiguous legacy gone removes neither")
+  let scoped = m.ask_outside("st-a", "st-b", "w2", base_codec::json_obj([("method", base_codec::json_str("xshare.changed")), ("from", base_codec::json_str("w3")), ("chat", base_codec::json_str("dup")), ("gone", base_codec::json_bool(true))]))
+  debug_assert(scoped.is_ok(), "scoped gone acked")
+  debug_assert(b.x.state.borrowed_matches("st-a", "dup", "w2", Some("w1"), "w2").length() == 1 && b.x.state.borrowed_matches("st-a", "dup", "w2", Some("w3"), "w2").length() == 0, "scoped gone removes only w3")
+  // Clean up remaining dup(w1) via unambiguous legacy gone (only 1 match left).
+  let unambig = m.ask_outside("st-a", "st-b", "w2", base_codec::json_obj([("method", base_codec::json_str("xshare.changed")), ("chat", base_codec::json_str("dup")), ("gone", base_codec::json_bool(true))]))
+  debug_assert(unambig.is_ok() && b.x.state.borrowed_matches("st-a", "dup", "w2", None, "w2").length() == 0, "unambiguous legacy gone removes last match")
+
+  // Stale xshare.list reply discarded when concurrent revocation bumped `heard` counter.
+  let list_key = "w2/st-a/w1"
+  let mark_before = b.x.heard.get(list_key).unwrap_or(0)
+  // Simulate concurrent gone bumping heard before stale list returns:
+  let _ = m.ask_outside("st-a", "st-b", "w2", base_codec::json_obj([("method", base_codec::json_str("xshare.changed")), ("from", base_codec::json_str("w1")), ("chat", base_codec::json_str("c1")), ("gone", base_codec::json_bool(true))]))
+  debug_assert(b.x.heard.get(list_key).unwrap_or(0) > mark_before, "heard bumped on gone")
+  let stale_payload = base_codec::json_obj([("from", base_codec::json_str("w1")), ("fromName", base_codec::json_str("One")), ("chats", base_codec::json_arr([
+    base_codec::json_obj([("chat", base_codec::json_str("c1")), ("title", base_codec::json_str("C1")), ("link", base_codec::json_str("https://still.fail/o/w1/st-a/c1")), ("write", base_codec::json_bool(false)), ("version", base_codec::json_int(1))]),
+  ]))])
+  b.x.answered(XAsk::XList(list_key, mark_before), host_mesh::PeerReply::{ token: 999L, result: Ok(host_mesh::PeerAnswer::of(stale_payload, None)), unreached: false, stopped: false, stopping: false, no_bytes: false })
+  debug_assert(b.x.state.borrowed_matches("st-a", "c1", "w2", Some("w1"), "w2").length() == 0, "stale list reply discarded and did not resurrect c1")
+
+  // Chat move W3 -> W1 on A flushes stale_from to B (even if B was offline during move).
+  b.online = false
+  debug_assert(a.x.db.run("UPDATE sessions SET ws='w1' WHERE key='c3'", []).is_ok(), "move c3 to w1")
+  a.x.reconcile()
+  m.pump()
+  // While B is offline, stale_from["w3"] is recorded and pending is true.
+  debug_assert(match a.x.state.hosted.get("c3") { Some(h) => h.stale_from.get("w3").unwrap_or([]).contains("w2/st-b"); None => false }, "stale_from recorded while B offline")
+  b.online = true
+  a.x.reconcile()
+  m.pump()
+  debug_assert(match a.x.state.hosted.get("c3") { Some(h) => h.stale_from.get("w3").is_none(); None => false }, "stale_from flushed once B online")
+  debug_assert(b.x.state.borrowed_matches("st-a", "c3", "w2", Some("w3"), "w2").length() == 0, "B removed stale w3 copy")
+  debug_assert(b.x.state.borrowed_matches("st-a", "c3", "w2", Some("w1"), "w2").length() == 1, "B holds new w1 copy")
+
+  // ask_trust retry on transport error vs no retry on explicit {trusted: false}:
+  // Put legacy borrowed-only row on b2 for untrusted st-u/w8 (b2 has no host entry yet).
+  b2.x.state.put_borrowed("w2", Borrowed::{ workspace: "w8", workspace_name: "Eight", station: "st-u", chat: "cu", title: "CU", link: "https://still.fail/o/w8/st-u/cu", write: true, version: 1L, as_ws: "w2" }, "w2")
+  b.trust_fail = true
+  b2.x.reconcile()
+  m.pump()
+  debug_assert(b2.x.pending && b2.x.retry_at >= 0L, "transport failure on ask_trust schedules retry (pending=true)")
+  debug_assert(b2.x.state.host_of("st-u", "w2", Some("w8"), "w2").is_none(), "not trusted yet on transport error")
+  // Now B answers explicitly {trusted: false} for unknown st-z: no retry!
+  b.trust_fail = false
+  b2.x.retry_at = -1L
+  b2.x.state.borrowed.keys.clear()
+  b2.x.state.borrowed.vals.clear()
+  b2.x.state.put_borrowed("w2", Borrowed::{ workspace: "w9", workspace_name: "Nine", station: "st-z", chat: "cz", title: "CZ", link: "https://still.fail/o/w9/st-z/cz", write: false, version: 1L, as_ws: "w2" }, "w2")
+  b2.x.reconcile()
+  m.pump()
+  debug_assert(!b2.x.pending && b2.x.retry_at < 0L, "explicit trusted:false does not schedule retry")
+
+  // Pre-upgrade deleted W3 session revocation omits bogus home `from`!
+  let h_old = Hosted::{ version: 1L, hash: "old", told: Kept::new(), from: "", stale_from: Kept::new(), guests: Kept::new() }
+  h_old.told.set("w2/st-b", 1L)
+  a.x.state.hosted.set("deleted_w3", h_old)
+  b.x.state.put_borrowed("w2", Borrowed::{ workspace: "w3", workspace_name: "Three", station: "st-a", chat: "deleted_w3", title: "Del", link: "https://still.fail/o/w3/st-a/deleted_w3", write: false, version: 1L, as_ws: "w2" }, "w2")
+  a.x.reconcile()
+  m.pump()
+  debug_assert(b.x.state.borrowed_matches("st-a", "deleted_w3", "w2", Some("w3"), "w2").length() == 0, "deleted W3 session revoked without bogus home from")
+  m.close_all()
+}
+
+test "parity(xshare-caller): multi-ws caller isolation, missing as/toWorkspace refusals, reply grant & overlapping sends, handover movedError, superseded stale_from, and session.put expiry" {
+  let m = XMesh::new()
+  // Host A in w2 (external host); multi-workspace Caller C in w1 (home) and w3 (joined).
+  let a = m.add_node("a", "st-a", "w2", [("w2", "HostWS", [("st-a", "A")])])
+  let c = m.add_node("c", "st-c", "w1", [
+    ("w1", "Alpha", [("st-c", "C")]),
+    ("w3", "Gamma", [("st-c", "C")]),
+  ])
+  xs_session(a.x.db, "h1", Some("w2"), "lin@example.com")
+  let th_h1 = xs_thread(a.x.db, "20.0", Some("h1"), ["h1"])
+  // A shares h1 with w3 ONLY (not w1!).
+  debug_assert(a.x.share("h1", [("w3", "Gamma", xm_stations_json([("st-c", "C")]))], true, "lin@example.com", Some(th_h1)).is_ok(), "share h1 with w3 only")
+  debug_assert(c.x.trust("w2", "HostWS", "st-a", "A", "w3").is_ok(), "C trusts A as w3")
+  m.pump()
+
+  // 1. Multi-workspace caller isolation: C lists h1 under w3, NOT under w1; C asking as w1 is refused.
+  debug_assert(xm_borrowed_chats(c.x, "w3") == ["h1"], "w3 sees h1")
+  debug_assert(xm_borrowed_chats(c.x, "w1").length() == 0, "w1 does not see w3 share")
+  let as_w1 = m.ask_outside("st-c", "st-a", "w2", base_codec::json_obj([
+    ("method", base_codec::json_str("session.read")), ("as", base_codec::json_str("w1")), ("tool", base_codec::json_str("chat_read")),
+    ("args", base_codec::json_obj([("chat", base_codec::json_str("h1"))])),
+  ]))
+  debug_assert(as_w1.is_err(), "C asking as w1 cannot borrow w3 share")
+  // address() routes w3 requests outside to w2 with as="w3", and leaves w1 untouched.
+  let (addr_w3, target_w3) = c.x.address("st-a", "{\"method\":\"session.message\",\"workspace\":\"w3\",\"toWorkspace\":\"w2\",\"to\":\"h1\"}")
+  debug_assert(target_w3 == "w2" && addr_w3.contains("\"as\":\"w3\""), "address routes w3 -> w2")
+  let (_, target_w1) = c.x.address("st-a", "{\"method\":\"session.message\",\"workspace\":\"w1\",\"toWorkspace\":\"w2\",\"to\":\"h1\"}")
+  debug_assert(target_w1 == "", "address does not route w1")
+
+  // 2. Missing `as`, missing `toWorkspace`, and non-string wire types refused.
+  let no_as = m.ask_outside("st-c", "st-a", "w2", base_codec::json_obj([("method", base_codec::json_str("xshare.list"))]))
+  debug_assert(match no_as { Err(e) => e == MISSING_CALLER_WORKSPACE; Ok(_) => false }, "missing as refused")
+  let no_to_ws = m.ask_outside("st-c", "st-a", "w2", base_codec::json_obj([("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w3")), ("to", base_codec::json_str("h1"))]))
+  debug_assert(match no_to_ws { Err(e) => e == MISSING_TARGET_WORKSPACE; Ok(_) => false }, "missing toWorkspace refused")
+  let bad_type = m.ask_outside("st-c", "st-a", "w2", base_codec::json_obj([("method", base_codec::json_str("xshare.list")), ("as", base_codec::json_int(123))]))
+  debug_assert(match bad_type { Err(e) => e == "invalid caller workspace"; Ok(_) => false }, "non-string as refused")
+
+  // 3. Overlapping `sending` grants: one fails, one succeeds; in-flight not persisted until sent(took=true).
+  xs_session(c.x.db, "s_c", None, "lin@example.com")
+  let grant = "w2/st-a"
+  let key = "s_c\n" + grant
+  c.x.sending.set(key, 2)
+  debug_assert(c.x.can_answer("s_c", "st-a", "w2"), "in-flight grant authorizes reply")
+  debug_assert(!c.x.state.grant_kept("s_c", grant, host_shim::wall_ms()), "in-flight grant not persisted yet")
+  // First send fails -> still 1 in flight, still authorized, still not persisted.
+  c.x.sent("s_c", grant, false)
+  debug_assert(c.x.can_answer("s_c", "st-a", "w2") && !c.x.state.grant_kept("s_c", grant, host_shim::wall_ms()), "failed sibling leaves active sibling")
+  // Second send succeeds -> persisted on disk!
+  c.x.sent("s_c", grant, true)
+  debug_assert(c.x.state.grant_kept("s_c", grant, host_shim::wall_ms()), "succeeded send persists grant")
+  let reloaded = read_xstate(c.dir, host_shim::wall_ms())
+  debug_assert(reloaded.grant_kept("s_c", grant, host_shim::wall_ms()), "grant survived reload")
+
+  // 4. Reply grant bound to (session, as/station); handed-over chat returns moved_error ONLY to authorized `as`, never to w3.
+  debug_assert(c.x.db.run("UPDATE sessions SET ws='handed:w1' WHERE key='s_c'", []).is_ok(), "mark s_c handed")
+  debug_assert(c.x.db.run("INSERT INTO handed_over(session,station,ws,there,at) VALUES('s_c','st-dest','w1',1,1)", []).is_ok(), "insert handed_over")
+  let moved_ok = m.ask_outside("st-a", "st-c", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w2")), ("toWorkspace", base_codec::json_str("w1")), ("to", base_codec::json_str("s_c")),
+  ]))
+  debug_assert(match moved_ok { Err(e) => e.contains("this chat moved to st-dest"); Ok(_) => false }, "authorized reply grant gets movedError")
+  let moved_leak = m.ask_outside("st-a", "st-c", "w1", base_codec::json_obj([
+    ("method", base_codec::json_str("session.message")), ("as", base_codec::json_str("w9")), ("toWorkspace", base_codec::json_str("w1")), ("to", base_codec::json_str("s_c")),
+  ]))
+  debug_assert(match moved_leak { Err(e) => !e.contains("st-dest"); Ok(_) => false }, "unauthorized workspace never sees movedError")
+
+  // 5. session.put does NOT refresh reply grant expiry whereas accepted session.message (`answered_from`) DOES.
+  xs_session(c.x.db, "s_exp", None, "lin@example.com")
+  let old_ts = host_shim::wall_ms() - 120000L
+  c.x.state.keep_grant("s_exp", grant, old_ts)
+  // Dispatch session.put under reply grant -> XWork has grant = None.
+  let put_req = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("w1", "st-a", "{\"method\":\"session.put\",\"as\":\"w2\",\"toWorkspace\":\"w1\",\"to\":\"s_exp\",\"session\":\"x1\"}", c.x.plane),
+    outside: true,
+  }
+  c.x.serve(put_req)
+  let put_job = match c.x.jobs.try_recv() { Ok(Some(j)) => j; _ => panic("expected put XWork") }
+  debug_assert(put_job.via_grant && put_job.grant.is_none(), "session.put does not refresh grant")
+  // Dispatch session.message under reply grant -> XWork has grant = Some(("s_exp", "w2/st-a")), and answered_from refreshes timestamp.
+  let msg_req = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("w1", "st-a", "{\"method\":\"session.message\",\"as\":\"w2\",\"toWorkspace\":\"w1\",\"to\":\"s_exp\",\"text\":\"hi\"}", c.x.plane),
+    outside: true,
+  }
+  c.x.serve(msg_req)
+  let msg_job = match c.x.jobs.try_recv() { Ok(Some(j)) => j; _ => panic("expected msg XWork") }
+  debug_assert(msg_job.via_grant && msg_job.grant == Some(("s_exp", grant)), "session.message carries grant refresh")
+  c.x.answered_from("s_exp", grant)
+  let refreshed_ts = match c.x.state.answered.get("s_exp") { Some(am) => am.get(grant).unwrap_or(0L); None => 0L }
+  debug_assert(refreshed_ts > old_ts, "answered_from refreshed reply grant timestamp")
+
+  // 6. Superseded stale_from removal dropped when chat returns to original workspace.
+  xs_session(c.x.db, "s_ret", Some("w3"), "lin@example.com")
+  let th_ret = xs_thread(c.x.db, "30.0", Some("s_ret"), ["s_ret"])
+  debug_assert(c.x.share("s_ret", [("w2", "HostWS", xm_stations_json([("st-a", "A")]))], false, "lin@example.com", Some(th_ret)).is_ok(), "share s_ret in w3")
+  debug_assert(a.x.trust("w3", "Gamma", "st-c", "C", "w2").is_ok(), "A trusts C/w3")
+  m.pump()
+  a.online = false
+  // Move s_ret w3 -> w1 while A offline -> stale_from["w3"] queued.
+  debug_assert(c.x.db.run("UPDATE sessions SET ws='w1' WHERE key='s_ret'", []).is_ok(), "move s_ret to w1")
+  c.x.reconcile()
+  m.pump()
+  debug_assert(match c.x.state.hosted.get("s_ret") { Some(h) => h.stale_from.get("w3").unwrap_or([]).contains("w2/st-a"); None => false }, "stale_from[w3] queued")
+  // Move s_ret BACK to w3 before A returns -> stale_from["w3"] superseded and dropped!
+  debug_assert(c.x.db.run("UPDATE sessions SET ws='w3' WHERE key='s_ret'", []).is_ok(), "move s_ret back to w3")
+  c.x.reconcile()
+  m.pump()
+  debug_assert(match c.x.state.hosted.get("s_ret") { Some(h) => h.stale_from.get("w3").is_none(); None => false }, "superseded stale_from[w3] dropped")
+
+  // 7. Unwritable state.json keeps reply grant in memory, lost on restart.
+  let _ = station_sys::unlink(xstate_path(c.dir))
+  debug_assert(station_sys::mkdir_p(xstate_path(c.dir)), "block state.json with dir")
+  c.x.sent("s_mem", "w2/st-a", true)
+  debug_assert(c.x.can_answer("s_mem", "st-a", "w2"), "grant kept in memory despite save error")
+  let after_restart = read_xstate(c.dir, host_shim::wall_ms())
+  debug_assert(!after_restart.grant_kept("s_mem", "w2/st-a", host_shim::wall_ms()), "unpersisted grant lost on restart")
+  m.close_all()
+}

@@ -1,0 +1,275 @@
+import "base_codec"
+import "host_http"
+import "host_plugins"
+import "host_runtime"
+import "host_vault"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "sql_db"
+import "station_sys"
+import "station_tools"
+
+// The workspace's plugins' tools in a chat (host_plugins `PluginTools`): listed with the managed servers' tools in
+// `McpListJob`, and a `tools/call` of one (or `station_tool` asking its schema) run on the grants pool, never the
+// sessions actor, only while this station is in the chat's workspace (`session_member`; refused as the station's
+// outward tools are) and one of its full stations. A name the station's own tools or a server's tool has is never a
+// plugin's. A plugin's secret is the vault item `plugin/<plugin id>/<key>`, read for the calling session
+// (`VaultDoor::plugin_secret`); with no vault, none. A call ends as the station stops (the pool's token, its wake given
+// to every socket).
+//
+// `plugin_install` is the station's own tool beside them, listed and called the same way: an agent asks to install
+// a plugin it built (or to have an installed one approved again) and the workspace's owner answers the card
+// (host_plugins `asks.pion`). The package is read and checked on the pool, never the sessions actor. It is off
+// unless the station is started with `STILLFAIL_PLUGIN_INSTALL_TOOL=1`: the apps draw its card (pion/app settings
+// `plugin_ask_node.pion`) only behind the experimental `plugins` feature, so an agent offered it where nobody turned
+// that on would wait on a card nobody sees. Off, it is neither listed nor called (an unknown tool); on, it is listed
+// only where this is a full station of the chat's workspace.
+
+let PLUGIN_INSTALL : String = "plugin_install"
+
+/// Whether the environment's word turns `plugin_install` on.
+fn plugin_install_on(said : Option[String]) -> Bool {
+  said == Some("1")
+}
+
+fn plugin_install_enabled(w : World) -> Bool {
+  plugin_install_on(env_get(w, "STILLFAIL_PLUGIN_INSTALL_TOOL"))
+}
+
+/// Whether `name` is a plugin's tool, or the station's `plugin_install` while it is `on`.
+fn plugin_tool_name(on : Bool, name : String) -> Bool {
+  (name == PLUGIN_INSTALL && on) || host_plugins::is_tool_name(name)
+}
+
+fn is_plugin_tool(w : World, name : String) -> Bool {
+  plugin_tool_name(plugin_install_enabled(w), name)
+}
+
+/// Whether a chat is told `plugin_install`: on, its name not taken, this a full station of its workspace.
+fn plugin_install_offered(on : Bool, taken : Bool, full : Bool) -> Bool {
+  on && !taken && full
+}
+
+/// `plugin_install` as a chat of workspace `ws` is told it: only while on, not among `seen`, and this a full station
+/// of the workspace.
+fn plugin_install_listed(w : World, tools : host_plugins::PluginTools, ws : String, seen : Map[String, Bool]) -> Option[station_tools::ToolDecl] {
+  let on = plugin_install_enabled(w)
+  if plugin_install_offered(on, seen.contains(PLUGIN_INSTALL), on && tools.policy(w, ws).is_some()) {
+    Some(plugin_install_decl())
+  } else {
+    None
+  }
+}
+
+fn plugin_install_decl() -> station_tools::ToolDecl {
+  let str = fn(d : String) { base_codec::json_obj([("type", base_codec::json_str("string")), ("description", base_codec::json_str(d))]) }
+  station_tools::ToolDecl::{
+    name: PLUGIN_INSTALL,
+    description: "Ask the workspace's owner to install a plugin you built (manifest and wasmPath or wasmBase64), or to approve an installed one again (reapproveId). Posts a card in this chat; the station refuses a package that fails its checks. End your turn with need_human after it.",
+    input_schema: base_codec::json_obj([
+      ("type", base_codec::json_str("object")),
+      ("properties", base_codec::json_obj([
+        ("manifest", str("The plugin's manifest.json as text.")),
+        ("wasmPath", str("Absolute path on this station of the built module (at most 4 MiB).")),
+        ("wasmBase64", str("The module as base64, in place of wasmPath. A tool call is at most 1 MiB: over about 700 KiB of module, use wasmPath.")),
+        ("reapproveId", str("An installed plugin's id that needs an owner's approval again, in place of a package.")),
+        ("reason", str("Why the workspace needs it, shown to the owner.")),
+      ])),
+      ("required", base_codec::json_arr([base_codec::json_str("reason")])),
+    ]),
+    outward: true,
+  }
+}
+
+/// `plugin_install`'s arguments read and handed to host_plugins: the tool's answer and the card posted, or why nothing
+/// was asked.
+fn plugin_install_asked(tools : host_plugins::PluginTools, ws : String, session : String, policy : reg::SafeModePolicy, args : base_codec::Json, now_ms : Int64) -> Result[(String, host_plugins::OpenedAsk), String] {
+  let reason = field(args, "reason").trim()
+  if reason == "" || reason.length() > 500 {
+    return Err("reason is required (at most 500 characters): say why the workspace needs this plugin")
+  }
+  let reapprove = field(args, "reapproveId")
+  if reapprove != "" && (field(args, "manifest") != "" || field(args, "wasmPath") != "" || field(args, "wasmBase64") != "") {
+    return Err("give either reapproveId (an installed plugin to approve again) or a package (manifest with wasmPath or wasmBase64), not both")
+  }
+  if reapprove != "" {
+    return tools.ask_install(ws, session, "", Bytes::new(0), reapprove, reason, policy, now_ms)
+  }
+  let manifest = field(args, "manifest")
+  if manifest == "" {
+    return Err("give manifest (the manifest.json's text) with wasmPath or wasmBase64, or reapproveId")
+  }
+  let wasm = match (field(args, "wasmPath"), field(args, "wasmBase64")) {
+    (path, b64) if path != "" && b64 != "" => return Err("give one of wasmPath or wasmBase64, not both")
+    (path, "") if is_abs_path_for(path, station_sys::os_name() == "win32") =>
+    match station_sys::read_file_strict_capped(path, reg::MAX_WASM_BYTES.to_int64()) {
+      Ok(b) => b
+      Err(station_sys::StrictReadErr::TooLarge) => return Err("the module is larger than 4 MiB")
+      Err(_) => return Err("cannot read " + path)
+    }
+    ("", b64) if b64 != "" =>
+    match base_codec::base64_decode_strict(b64) {
+      Some(b) => b
+      None => return Err("wasmBase64 is not base64")
+    }
+    _ => return Err("give one of wasmPath (an absolute path) or wasmBase64")
+  }
+  tools.ask_install(ws, session, manifest, wasm, "", reason, policy, now_ms)
+}
+
+/// The plugins' tools for workspace `ws` not already among `seen`, as the chat is told them.
+fn plugin_decls(w : World, tools : host_plugins::PluginTools, ws : String, seen : Map[String, Bool]) -> Array[station_tools::ToolDecl] {
+  let out : Array[station_tools::ToolDecl] = []
+  let policy = match tools.policy(w, ws) {
+    Some(p) => p
+    None => return out
+  }
+  for t in tools.list(ws, policy, fn(n) { seen.contains(n) || find_tool_decl(n).is_some() }) {
+    let schema = match base_codec::json_parse(t.input_schema) {
+      Ok(j) => j
+      Err(_) => base_codec::json_obj([])
+    }
+    out.push(station_tools::ToolDecl::{ name: t.name, description: t.description, input_schema: schema, outward: true })
+  }
+  out
+}
+
+struct PluginCallJob {
+  tools : host_plugins::PluginTools
+  vault : Option[host_vault::VaultDoor]
+  caller : host_vault::Caller
+  // The asking chat's session.
+  session : String
+  // The sessions actor's mailbox: a card posted here told its chat's devices (`thread_told`), never waited on.
+  box : host_runtime::Mailbox[Request]
+  home : String
+  name : String
+  // None: the tool's schema is asked (`station_tool` with no `arguments`).
+  args : Option[String]
+  rid : String
+  done : host_http::Pending
+}
+
+fn PluginCallJob::answer(self : PluginCallJob, result : base_codec::Json) -> Unit {
+  let rpc = RpcResult::{ jsonrpc: "2.0", id: match base_codec::json_parse(self.rid) { Ok(v) => v; Err(_) => base_codec::json_null() }, result }
+  let _ = self.done.send(reply(200, rpc.to_json()))
+}
+
+fn PluginCallJob::run(self : PluginCallJob, w : World, stop : host_runtime::CancelToken) -> Unit {
+  let ws = self.caller.workspace
+  let policy = match self.tools.policy(w, ws) {
+    Some(p) => p
+    None => return self.answer(text_result(station_tools::UNBOUND_REFUSAL, true))
+  }
+  if self.name == PLUGIN_INSTALL {
+    if !plugin_install_enabled(w) {
+      return self.answer(text_result("unknown tool: " + self.name, true))
+    }
+    return match self.args {
+      None => self.answer(text_result(base_codec::json_stringify(station_tools::declared_json(plugin_install_decl(), None)), false))
+      Some(a) => {
+        let args = match base_codec::json_parse(a) { Ok(v) => v; Err(_) => base_codec::json_null() }
+        match plugin_install_asked(self.tools, ws, self.session, policy, args, clock_now_ms(w)) {
+          Ok((text, opened)) => {
+            plugin_card_told(self.box, self.session, opened)
+            self.answer(text_result(text, false))
+          }
+          Err(why) => self.answer(text_result(why, true))
+        }
+      }
+    }
+  }
+  let args = match self.args {
+    Some(a) => a
+    None => {
+      for d in plugin_decls(w, self.tools, ws, Map::new()) {
+        if d.name == self.name {
+          return self.answer(text_result(base_codec::json_stringify(station_tools::declared_json(d, None)), false))
+        }
+      }
+      return self.answer(text_result("unknown tool: " + self.name, true))
+    }
+  }
+  let secret = fn(plugin : String, key : String, host : String) -> Result[host_plugins::Secret, proto::PolicyError] {
+    match self.vault {
+      Some(v) =>
+      match v.plugin_secret(w, self.caller, self.home, "plugin/" + plugin + "/" + key, host) {
+        Ok((value, active)) => Ok(host_plugins::Secret::{ value, active })
+        Err(r) => Err(proto::policy_err(r.code, r.message))
+      }
+      None => Err(proto::policy_err("secret_unavailable", "this station keeps no vault"))
+    }
+  }
+  // (no wake, no call: a socket the stop could not end would hold the pool past the station's stop)
+  let wake = host_runtime::subscribe(stop)
+  let net = match host_plugins::system_net(wake) {
+    Ok(net) => net
+    Err(why) => return self.answer(text_result("the plugin's tool did not run: " + why + "; ask again shortly", true))
+  }
+  let env = host_plugins::CallEnv::{ secret, net, stop, now_ms: clock_now_ms(w), clock: host_plugins::wall_clock }
+  let a = self.tools.call(ws, policy, self.name, args, env)
+  host_runtime::unsubscribe(w, stop, wake)
+  self.answer(text_result(a.text, a.is_error))
+}
+
+/// A plugin's tool called (or, `args` None, its schema asked) on the grants pool (None: `done` is answered), or the
+/// refusal said at once: the station out of the chat's workspace, or busy.
+fn McpServers::plugin_call(self : McpServers, w : World, grants : WaitPool, box : host_runtime::Mailbox[Request], vault : Option[host_vault::VaultDoor], token : String, session : String, workspace : Option[String], data : String, name : String, args : Option[base_codec::Json], id : base_codec::Json, done : host_http::Pending) -> Option[host_http::Reply] {
+  let refuse = fn(why : String) { Some(reply(200, RpcResult::{ jsonrpc: "2.0", id, result: text_result(why, true) }.to_json())) }
+  if !session_member(w, data, workspace) {
+    return refuse(station_tools::UNBOUND_REFUSAL)
+  }
+  let home = home_workspace(w, data).unwrap_or("")
+  let caller = host_vault::Caller::{ token, workspace: workspace.unwrap_or(home) }
+  let a = match args {
+    Some(a) => Some(base_codec::json_stringify(a))
+    None => None
+  }
+  match self.plugins {
+    Some(t) if grants.submit(Job::PluginCall(PluginCallJob::{ tools: t, vault, caller, session, box, home, name, args: a, rid: base_codec::json_stringify(id), done })) => None
+    _ => refuse("the station is busy; ask again shortly")
+  }
+}
+
+/// A plugin ask's card shown at once on the devices following its chat, as a vault's is (vault_cards.pion): told the
+/// actor, never waited on.
+fn plugin_card_told(box : host_runtime::Mailbox[Request], session : String, opened : host_plugins::OpenedAsk) -> Unit {
+  let card = match base_codec::json_parse(opened.card_json) { Ok(c) => c; Err(_) => base_codec::json_null() }
+  thread_told(Some(box), opened.thread, [card_thread_entry(opened.thread, opened.n, opened.ts, session, opened.text, card, opened.at)])
+}
+
+/// Asks to install a plugin settled (on a syncing thread, a tool call's, or this actor), told: each card closed on the
+/// devices following its chat, its outcome written into the card by the card outbox worker now rather than at its next
+/// round, and the asking agent woken for the station message kept with it (`told`). Nothing here waits.
+/// `lost`: asks settled whose word was let go before it came here (`SyncBox::settled`'s bound): every chat's pending
+/// deliveries and the outbox looked at again, so none waits on it.
+pub fn plugin_asks_settled(box : host_runtime::Mailbox[Request], settled : Array[host_plugins::SettledAsk], lost~ : Int = 0) -> Unit {
+  let mut closed = lost > 0
+  if lost > 0 && box.try_send(Request::Notified("")) {
+    wake()
+  }
+  for s in settled {
+    if s.n > 0L {
+      thread_told(Some(box), s.thread, [], closed=Some(s.n))
+      closed = true
+    }
+    if s.told && box.try_send(Request::Notified(s.ask.session)) {
+      wake()
+    }
+  }
+  if closed && box.try_send(Request::ReplaySiteSignins) {
+    wake()
+  }
+}
+
+/// A plugin ask whose day ended let go by the system cards' clock (system_cards_clock.pion), told as above: whether it
+/// was. `quiet`: the start's pass, its chat not told.
+fn plugin_ask_expire_due(db : sql_db::Db, data : String, box : host_runtime::Mailbox[Request], id : String, now_ms : Int64, quiet : Bool) -> Bool {
+  match host_plugins::expire_ask(db, data, id, now_ms, quiet=quiet) {
+    Ok(settled) => {
+      plugin_asks_settled(box, settled)
+      settled.length() > 0
+    }
+    Err(_) => false
+  }
+}

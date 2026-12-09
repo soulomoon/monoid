@@ -1,46 +1,153 @@
 import "base_codec"
 import "url"
 
-// Cloud supplies a normalized URL. Check the parsed host before allowing plaintext loopback.
+fn hub_trim(raw : String) -> String {
+  let bytes = raw.to_bytes()
+  let mut start = 0
+  let mut end = bytes.length()
+  while start < end && (bytes[start] == b' ' || bytes[start] == b'\t' || bytes[start] == b'\r' || bytes[start] == b'\n') {
+    start += 1
+  }
+  while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t' || bytes[end - 1] == b'\r' || bytes[end - 1] == b'\n') {
+    end -= 1
+  }
+  if start == 0 && end == bytes.length() { raw } else { raw.slice(start, end) }
+}
+
+fn hub_is_loopback(host : String) -> Bool {
+  host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
+}
+
+fn hub_authority_slice(url_text : String) -> Option[String] {
+  let sep = url_text.index_of("://")
+  if sep < 0 {
+    return None
+  }
+  let rest = url_text.slice(sep + 3, url_text.length())
+  let mut cut = rest.length()
+  let slash = rest.index_of("/")
+  if slash >= 0 && slash < cut { cut = slash }
+  let q = rest.index_of("?")
+  if q >= 0 && q < cut { cut = q }
+  let hash = rest.index_of("#")
+  if hash >= 0 && hash < cut { cut = hash }
+  Some(rest.slice(0, cut))
+}
+
+fn hub_has_userinfo_or_backslash(raw : String, href : String) -> Bool {
+  match (hub_authority_slice(raw), hub_authority_slice(href)) {
+    (Some(raw_auth), Some(parsed_auth)) =>
+    raw_auth.contains("@") || raw_auth.contains("\\") || parsed_auth.contains("@")
+    _ => true
+  }
+}
+
+// Cloud supplies a normalized URL, but clients still normalize https/http and default `/v1/hub/ws`
+// (`hub-wire.ts` `normalizeHubUrl`) while rejecting userinfo, fragments, and non-loopback plaintext.
+fn hub_normalize_url(raw : String) -> Option[String] {
+  let trimmed = hub_trim(raw)
+  if trimmed == "" || trimmed.contains("#") {
+    return None
+  }
+  let parsed = match url::Url::parse(trimmed) {
+    Ok(u) => u
+    Err(_) => return None
+  }
+  let host = parsed.hostname()
+  if host == "" {
+    return None
+  }
+  let scheme = match parsed.scheme() {
+    "wss" | "https" => "wss"
+    "ws" | "http" => if hub_is_loopback(host) { "ws" } else { return None }
+    _ => return None
+  }
+  let href = parsed.href()
+  if hub_has_userinfo_or_backslash(trimmed, href) {
+    return None
+  }
+  let sep = href.index_of("://")
+  if sep < 0 {
+    return None
+  }
+  let rest = href.slice(sep + 3, href.length())
+  let slash = rest.index_of("/")
+  let q = rest.index_of("?")
+  let (authority, path, query) = if slash >= 0 && (q < 0 || slash < q) {
+    let after = rest.slice(slash, rest.length())
+    let aq = after.index_of("?")
+    if aq >= 0 {
+      (rest.slice(0, slash), after.slice(0, aq), after.slice(aq, after.length()))
+    } else {
+      (rest.slice(0, slash), after, "")
+    }
+  } else if q >= 0 {
+    (rest.slice(0, q), "/", rest.slice(q, rest.length()))
+  } else {
+    (rest, "/", "")
+  }
+  let final_path = if path == "" || path == "/" { "/v1/hub/ws" } else { path }
+  Some(scheme + "://" + authority + final_path + query)
+}
+
+// Cloud supplies a normalized URL. Check the parsed host and authority before allowing plaintext loopback.
 fn hub_url_allowed(address : String) -> Bool {
-  if address.contains("@") || address.contains("#") {
+  let trimmed = hub_trim(address)
+  if trimmed == "" || trimmed.contains("#") {
     return false
   }
-  match url::Url::parse(address) {
+  match url::Url::parse(trimmed) {
     Ok(parsed) => {
       let host = parsed.hostname()
-      host != "" && (parsed.scheme() == "wss" || (parsed.scheme() == "ws"
-        && (host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1")))
+      host != "" && !hub_has_userinfo_or_backslash(trimmed, parsed.href()) &&
+      (parsed.scheme() == "wss" || (parsed.scheme() == "ws" && hub_is_loopback(host)))
     }
     Err(_) => false
   }
 }
 
+fn hub_non_empty(v : Option[String]) -> Option[String] {
+  match v {
+    Some(s) if hub_trim(s) != "" => Some(s)
+    _ => None
+  }
+}
+
 /// Hub URLs are normalized by the Cloud. A locked or unconfirmed workspace stays on its mesh.
+/// Checks the Hub URL before reading lock/vault state so non-Hub workspaces avoid extra SQL lookups.
 pub fn ClientCore::hub_routes(self : ClientCore) -> Map[String, String] {
   let routes : Map[String, String] = Map::new()
   let me = match account_doc_json(self.db, "me") {
     Some(value) => value
     None => return routes
   }
+  let default_hub = j_str(me, "hub_url")
   match base_codec::json_get(me, "workspaces") {
     Some(base_codec::Json::Arr(workspaces)) => {
       for row in workspaces {
         let ws = j_str(row, "id")
-        if !self.hub_workspace_allowed(ws) {
+        if ws == "" || !self.can_read_workspace(ws) || self.membership.has_pending_auth_confirm(ws) {
           continue
         }
         let view = match self.lock_workspace_view(ws) {
           Some(value) => value
           None => continue
         }
-        if j_bool(view, "locked") {
+        let raw_address = match hub_non_empty(j_opt_str(row, "hub_url")) {
+          Some(s) => s
+          None => match hub_non_empty(j_opt_str(view, "hub_url")) {
+            Some(s) => s
+            None => default_hub
+          }
+        }
+        let address = match hub_normalize_url(raw_address) {
+          Some(u) => u
+          None => continue
+        }
+        if j_bool(view, "locked") || !self.hub_workspace_allowed(ws) {
           continue
         }
-        let address = j_opt_str(row, "hub_url").unwrap_or(j_opt_str(view, "hub_url").unwrap_or(j_str(me, "hub_url")))
-        if hub_url_allowed(address) {
-          routes.set(ws, address)
-        }
+        routes.set(ws, address)
       }
     }
     _ => ()
@@ -51,4 +158,20 @@ pub fn ClientCore::hub_routes(self : ClientCore) -> Map[String, String] {
 pub fn ClientCore::hub_workspace_allowed(self : ClientCore, ws : String) -> Bool {
   ws != "" && self.can_read_workspace(ws) && !self.membership.has_pending_auth_confirm(ws)
   && !self.vault_safe(ws) && !self.lock_head_unheld(ws)
+}
+
+/// Whether the Hub carries station `addr` (`<workspace>/<station>`): its way now is the Hub's, or its workspace is
+/// routed to one (`hub_routes`: safe mode keeps it off) (`hub-wire.ts` `coldP2p`'s `carried`).
+pub fn ClientCore::hub_carried(self : ClientCore, addr : String) -> Bool {
+  self.station_way_path(addr) == Some("hub") || self.hub_routes().contains(station_workspace_prefix(addr))
+}
+
+/// Whether a request that goes on P2P alone would dial a new P2P link to station `addr` the Hub carries: none is up
+/// to carry it (`set_station_p2p_reader`; a station with none read has one up as far as this goes; `wire.coldP2p`).
+pub fn ClientCore::station_cold_p2p(self : ClientCore, addr : String) -> Bool {
+  let up = match self.station_cards.p2p_readers.get(addr) {
+    Some(f) => f()
+    None => true
+  }
+  !up && self.hub_carried(addr)
 }

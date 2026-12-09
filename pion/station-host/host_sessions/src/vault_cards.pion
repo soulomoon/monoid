@@ -1,5 +1,7 @@
 import "base_codec"
+import "builders_requested"
 import "host_runtime"
+import "host_shim"
 import "host_upkeep"
 import "host_vault"
 import "readops_core"
@@ -12,22 +14,99 @@ import "station_store"
 
 let UNDECIDED : String = "You are told in this session when it is decided: meanwhile go on with what does not need it (answer the chat, other work); with nothing else left, end your turn need_human (about the card)."
 let CARD_OCCUPIED : String = "Another card is pending in that conversation. Resolve or withdraw it before asking this again."
+let LATEST_THREAD_ROW_SQL : String = "SELECT t.id FROM latest_thread_rows r CROSS JOIN thread_sessions m ON m.session=r.session AND m.thread=r.thread CROSS JOIN threads t ON t.id=r.thread WHERE r.session=?1 AND m.left_at IS NULL ORDER BY r.has_last DESC,r.last_delivery DESC,r.joined_at DESC,r.member_rowid DESC LIMIT 1"
+
+fn resolve_latest_thread_bounded(db : sql_db::Db, session : String, cancel : Option[host_runtime::CancelToken] = None) -> Result[Option[Int64], String] {
+  let s = base_codec::json_str(session)
+  match db.first("SELECT 1 AS ok FROM sessions WHERE key=?1", [s]) {
+    Ok(None) => return Ok(None)
+    Ok(Some(_)) => ()
+    Err(e) => return Err(e.message)
+  }
+  let mut has_meta = false
+  let mut ready = false
+  match db.first("SELECT (SELECT version FROM latest_thread_meta WHERE id=1) AS version, COALESCE((SELECT complete FROM latest_thread_scopes WHERE session=?1),0) AS ready", [s]) {
+    Ok(Some(r)) => {
+      has_meta = match sql_db::row_val(r, "version") { Num(v, _) => v == 1.0; _ => false }
+      ready = has_meta && match sql_db::row_val(r, "ready") { Num(v, _) => v == 1.0; _ => false }
+    }
+    _ => ()
+  }
+  if ready {
+    return match db.first(LATEST_THREAD_ROW_SQL, [s]) {
+      Ok(Some(r)) => match row_id(r, "id") { Ok(id) => Ok(Some(id)); Err(e) => Err(e.message) }
+      Ok(None) => Ok(None)
+      Err(e) => Err(e.message)
+    }
+  }
+  // Bounded O(1) probe: 0 or 1 active memberships need no preparation or sort.
+  let probe = match db.all("SELECT thread FROM thread_sessions INDEXED BY thread_sessions_session WHERE session=?1 AND left_at IS NULL LIMIT 2", [s]) {
+    Ok(rows) => rows
+    Err(_) => match db.all("SELECT thread FROM thread_sessions WHERE session=?1 AND left_at IS NULL LIMIT 2", [s]) {
+      Ok(rows) => rows
+      Err(e) => return Err(e.message)
+    }
+  }
+  if probe.length() == 0 { return Ok(None) }
+  if probe.length() == 1 {
+    let tid = match row_id(probe[0], "thread") { Ok(id) => id; Err(e) => return Err(e.message) }
+    return match db.first("SELECT id FROM threads WHERE id=?1", [base_codec::json_int64(tid)]) {
+      Ok(Some(_)) => Ok(Some(tid))
+      Ok(None) => Ok(None)
+      Err(e) => Err(e.message)
+    }
+  }
+  if has_meta {
+    let mut done = false
+    while !done {
+      match cancel {
+        Some(tok) if host_runtime::cancelled(tok) => return Err("cancelled")
+        _ => ()
+      }
+      match builders_requested::cc_latest_step(db, session, existing=true, limit=64) {
+        Ok(d) => done = d
+        Err(Sql(e)) => return Err(e.message)
+        Err(App(m)) => return Err(m)
+        Err(Fallback) => return Err("latest thread index fallback")
+      }
+    }
+    match db.first("SELECT 1 AS ok FROM sessions WHERE key=?1", [s]) {
+      Ok(None) => return Ok(None)
+      Ok(Some(_)) => ()
+      Err(e) => return Err(e.message)
+    }
+    return match db.first(LATEST_THREAD_ROW_SQL, [s]) {
+      Ok(Some(r)) => match row_id(r, "id") { Ok(id) => Ok(Some(id)); Err(e) => Err(e.message) }
+      Ok(None) => Ok(None)
+      Err(e) => Err(e.message)
+    }
+  }
+  match db.first("SELECT t.id FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=?1 AND m.left_at IS NULL ORDER BY t.id DESC LIMIT 1", [s]) {
+    Ok(Some(r)) => match row_id(r, "id") { Ok(id) => Ok(Some(id)); Err(e) => Err(e.message) }
+    Ok(None) => Ok(None)
+    Err(e) => Err(e.message)
+  }
+}
 
 // Posts a card for request `id` of `ws` in `session`'s latest thread (or `thread`), and keeps where it went with the
 // request, while it still waits; the card's (thread, ts).
-fn post_request_card(w : World, db : sql_db::Db, session : String, ws : String, id : String, text : String, card_json : String, thread : Option[Int64] = None, box : Option[host_runtime::Mailbox[Request]] = None) -> Result[(Int64, String), String] {
-  let now = clock_now_ms(w)
+fn post_request_card(w : World, db : sql_db::Db, session : String, ws : String, id : String, text : String, card_json : String, thread : Option[Int64] = None, box : Option[host_runtime::Mailbox[Request]] = None, cancel : Option[host_runtime::CancelToken] = None) -> Result[(Int64, String), String] {
+  let resolved_tid = match thread {
+    Some(th) => th
+    None => match resolve_latest_thread_bounded(db, session, cancel=cancel)? {
+      Some(tid) => tid
+      None => return Err("unknown chat")
+    }
+  }
+  let now = host_shim::wall_ms()
   let res = db.tx(fn(t : sql_db::Db) -> Result[(Int64, String, Int64), sql_db::SqlError] {
-    let tid = match thread {
-      Some(th) => th
-      None => match t.first(
-        "SELECT t.id FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=?1 AND m.left_at IS NULL ORDER BY t.id DESC LIMIT 1",
-        [base_codec::json_str(session)],
-      )? {
-        Some(r) => row_id(r, "id")?
+    if thread.is_none() {
+      match t.first("SELECT 1 AS ok FROM sessions WHERE key=?1", [base_codec::json_str(session)])? {
         None => return Err(reject("unknown chat"))
+        Some(_) => ()
       }
     }
+    let tid = resolved_tid
     let msg = station_store::NewMessage::{
       thread: tid, ts: None, author_kind: "agent", author: session, agent_identity: None, text: Some(text),
       attachments: None, quotes: None, declared: None, client: None, card: Some(card_json), options: None, proposal: None, at: now,
@@ -60,11 +139,17 @@ fn card_thread_entry(thread : Int64, n : Int64, ts : String, author : String, te
 }
 
 // A thread changed off the sessions actor (a card posted or closed), told to its devices by the actor (`Request::Told`).
-fn thread_told(box : Option[host_runtime::Mailbox[Request]], thread : Int64, entries : Array[base_codec::Json]) -> Unit {
+fn thread_told(box : Option[host_runtime::Mailbox[Request]], thread : Int64, entries : Array[base_codec::Json], closed : Option[Int64] = None) -> Unit {
   match box {
     Some(b) => {
-      let said = base_codec::json_obj([("id", base_codec::json_int64(thread)), ("entries", base_codec::json_arr(entries))])
+      let fields : Array[(String, base_codec::Json)] = [("id", base_codec::json_int64(thread)), ("entries", base_codec::json_arr(entries))]
+      match closed {
+        Some(c) => fields.push(("closed", base_codec::json_int64(c)))
+        None => ()
+      }
+      let said = base_codec::json_obj(fields)
       let to = base_codec::json_obj([("sees", base_codec::json_obj([("thread", base_codec::json_int64(thread))]))])
+      if entries.length() > 0 { enqueue_legacy_said() }
       if b.try_send(Request::Told("thread", base_codec::json_stringify(said), base_codec::json_stringify(to), "")) { wake() }
     }
     None => ()
@@ -105,14 +190,14 @@ fn VaultRuns::browse(self : VaultRuns, w : World, caller : host_vault::Caller, h
 
 // secret_reask: the very same pending request's card posted again where it stopped waiting (`reask`), never the
 // secret read again, never a different card waiting there displaced.
-fn VaultRuns::reask(self : VaultRuns, w : World, caller : host_vault::Caller, home : String, id : String) -> Result[String, String] {
+fn VaultRuns::reask(self : VaultRuns, _w : World, caller : host_vault::Caller, home : String, id : String) -> Result[String, String] {
   let db = match sql_db::Db::attach(self.door.data + "/stillfail.db") { Ok(d) => d; Err(e) => return Err(e.message) }
-  let out = reask_in(w, db, caller, home, id.trim(), self.box)
+  let out = reask_in(db, caller, home, id.trim(), self.box, cancel=Some(self.door.stop))
   db.close()
   out
 }
 
-fn reask_in(w : World, db : sql_db::Db, caller : host_vault::Caller, home : String, id : String, box : host_runtime::Mailbox[Request]) -> Result[String, String] {
+fn reask_in(db : sql_db::Db, caller : host_vault::Caller, home : String, id : String, box : host_runtime::Mailbox[Request], cancel : Option[host_runtime::CancelToken] = None, before_tx_hook : Option[() -> Unit] = None) -> Result[String, String] {
   let session = match host_vault::authenticate(db, caller, home) { Ok(s) => s; Err(e) => return Err(host_vault::grant_error(e)) }
   let ws = caller.workspace
   let row = match db.first("SELECT r.body, r.status, r.session, r.thread, r.card_ts, s.archived_at AS archived FROM vault_requests r LEFT JOIN sessions s ON s.key=r.session WHERE r.ws=?1 AND r.id=?2", [base_codec::json_str(ws), base_codec::json_str(id)]) {
@@ -126,7 +211,7 @@ fn reask_in(w : World, db : sql_db::Db, caller : host_vault::Caller, home : Stri
   let raw = text_column(row, "body")
   let at = match base_codec::json_parse(raw) { Ok(b) => match base_codec::json_get(b, "at") { Some(Num(d, _)) => d.to_int64(); _ => 0L }; Err(_) => 0L }
   let archived = match row.get("archived") { Some(Null) | None => false; _ => true }
-  if archived || at + 86400L <= clock_now_ms(w) / 1000L {
+  if archived || at + 86400L <= host_shim::wall_ms() / 1000L {
     let settled = db.tx(fn(t : sql_db::Db) -> Result[Int, sql_db::SqlError] {
       t.run("UPDATE vault_requests SET status='expired', body=json_set(body,'$.status','expired') WHERE ws=?1 AND id=?2 AND status='pending' AND body=?3", [base_codec::json_str(ws), base_codec::json_str(id), base_codec::json_str(raw)])
     })
@@ -139,40 +224,100 @@ fn reask_in(w : World, db : sql_db::Db, caller : host_vault::Caller, home : Stri
     (Some(Num(t, _)), Some(Str(s))) => (t.to_int64(), s)
     _ => return Err("This request has no card in the chat to ask again.")
   }
-  match db.first("SELECT 1 FROM thread_sessions WHERE session=?1 AND thread=?2", [base_codec::json_str(session), base_codec::json_int64(thread)]) {
-    Ok(Some(_)) => ()
-    _ => return Err("the original conversation is no longer available to this session")
-  }
-  let waiting = match readops_core::pending_card_number(db, base_codec::json_int64(thread)) {
-    Ok(Num(n, _)) => match db.first("SELECT ts FROM entries WHERE thread=?1 AND n=?2", [base_codec::json_int64(thread), base_codec::json_int64(n.to_int64())]) {
-      Ok(Some(r)) => Some(text_column(r, "ts"))
-      _ => None
+  let is_cancelled = fn() -> Bool {
+    match cancel {
+      Some(tok) => host_runtime::cancelled(tok)
+      None => false
     }
-    Ok(_) => None
-    Err(_) => return Err("card lookup is not ready")
   }
-  match waiting {
-    Some(t) if t == ts => return Ok("The card for request " + id + " is already pending in the chat.")
-    Some(_) => return Err(CARD_OCCUPIED)
-    None => ()
+  let still_pending = fn() -> Bool {
+    match db.first("SELECT status FROM vault_requests WHERE ws=?1 AND id=?2", [base_codec::json_str(ws), base_codec::json_str(id)]) {
+      Ok(Some(r)) => text_column(r, "status") == "pending"
+      _ => false
+    }
+  }
+  let where_row = match card_place(db, session, Some(thread), Some(ts))? {
+    CardPlaceResult::NotCardSurface => return Err("This request has no card in the chat to ask again.")
+    CardPlaceResult::NotReady => {
+      prepare_card_posts_for_thread(db, thread)?
+      if is_cancelled() { return Err("cancelled") }
+      if !still_pending() { return Err("Request " + id + " is no longer pending.") }
+      match card_place(db, session, Some(thread), Some(ts))? {
+        CardPlaceResult::Located(_, CardPlaceState::Same) => return Ok("The card for request " + id + " is already pending in the chat.")
+        CardPlaceResult::Located(_, CardPlaceState::Other) => return Err(CARD_OCCUPIED)
+        CardPlaceResult::Located(wrow, CardPlaceState::NonePending) => wrow
+        _ => return Err("card lookup is not ready")
+      }
+    }
+    CardPlaceResult::Located(_, CardPlaceState::Same) => return Ok("The card for request " + id + " is already pending in the chat.")
+    CardPlaceResult::Located(_, CardPlaceState::Other) => return Err(CARD_OCCUPIED)
+    CardPlaceResult::Located(wrow, CardPlaceState::NonePending) => wrow
   }
   let (text, card) = match db.first("SELECT text, card FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' AND card IS NOT NULL ORDER BY n DESC LIMIT 1", [base_codec::json_int64(thread), base_codec::json_str(ts)]) {
     Ok(Some(r)) => (text_column(r, "text"), text_column(r, "card"))
     _ => return Err("This request has no card in the chat to ask again.")
   }
-  match post_request_card(w, db, session, ws, id, text, card, thread=Some(thread), box=Some(box)) {
-    Ok(_) => Ok("The card for request " + id + " is in the chat again. It is the same request; no secret was read again. " + UNDECIDED)
-    Err(e) => Err(e)
+  let now = host_shim::wall_ms()
+  let wait_ch : Channel[Unit] = Channel::new(1)
+  match record_posted_card(
+    db,
+    session,
+    where_row,
+    text,
+    Some(card),
+    "",
+    now,
+    true,
+    still_pending,
+    fn(t : Int64) -> Result[Unit, String] { prepare_card_posts_for_thread(db, t) },
+    fn(tid : Int64, n : Int64, author : String, body : String) -> Result[Unit, String] {
+      let actual_ts = station_store::format_message_ts(now, n)
+      let parsed_card = match base_codec::json_parse(card) { Ok(c) => c; Err(_) => base_codec::json_null() }
+      let entry = card_thread_entry(tid, n, actual_ts, author, body, parsed_card, now)
+      thread_told(Some(box), tid, [entry])
+      Ok(())
+    },
+    fn(ms : Int) -> Bool {
+      if is_cancelled() { return false }
+      if ms <= 0 { return !is_cancelled() }
+      let mut left = ms.to_int64()
+      while left > 0L {
+        if is_cancelled() { return false }
+        let step = if left > 25L { 25L } else { left }
+        let _ = wait_ch.recv_timeout(step)
+        left -= step
+      }
+      !is_cancelled()
+    },
+    is_cancelled,
+    before_tx_hook=before_tx_hook,
+    in_tx_finalize=Some(fn(tx : sql_db::Db, _n : Int64, actual_ts : String) -> Result[Unit, sql_db::SqlError] {
+      let changed = tx.run(
+        "UPDATE vault_requests SET thread=?1, card_ts=?2 WHERE ws=?3 AND id=?4 AND status='pending'",
+        [base_codec::json_int64(thread), base_codec::json_str(actual_ts), base_codec::json_str(ws), base_codec::json_str(id)],
+      )?
+      if changed != 1 {
+        return Err(reject("Request " + id + " is no longer pending."))
+      }
+      Ok(())
+    }),
+  ) {
+    Ok(Some(_)) => Ok("The card for request " + id + " is in the chat again. It is the same request; no secret was read again. " + UNDECIDED)
+    Ok(None) => Err("Request " + id + " is no longer pending.")
+    Err(RecordCardError::Occupied(why)) => Err(why)
+    Err(RecordCardError::Cancelled) => Err("cancelled")
+    Err(RecordCardError::Other(why)) => Err(why)
   }
 }
 
-// secret_use's card (`#post`): the item, why, the command and how it is given, a choice of how long, the longest the
-// item allows recommended, or a refusal.
-fn VaultRuns::use_card(self : VaultRuns, w : World, caller : host_vault::Caller, asked : host_vault::UseAsked) -> Result[String, String] {
-  let words = host_upkeep::config_lang(w, self.door.data)
+fn vault_use_card_payload(words : host_upkeep::Words, asked : host_vault::UseAsked) -> (String, base_codec::Json) {
   let how_key = match asked.mode { "proxy" => "proxy"; "ssh" => "ssh"; "file" => "file"; "browser" => "browser"; _ => "env" }
   let how = words.tr("station.vault.how." + how_key, [("hosts", asked.hosts.join(", "))])
-  let lines = [words.tr("station.vault.card.requestTitle", [("name", asked.name), ("workspace", ""), ("reason", asked.reason)])]
+  let title = match asked.cross {
+    Some((_, cws_name, _)) => words.tr("station.vault.card.requestTitleCross", [("name", asked.name), ("workspace", cws_name), ("reason", asked.reason)])
+    None => words.tr("station.vault.card.requestTitle", [("name", asked.name), ("workspace", ""), ("reason", asked.reason)])
+  }
+  let lines = [title]
   if asked.command != "" { lines.push(words.tr("station.vault.card.command", [("command", asked.command.replace("`", "'"))])) }
   lines.push(words.tr("station.vault.card.how", [("how", how)]))
   let options : Array[base_codec::Json] = []
@@ -186,23 +331,46 @@ fn VaultRuns::use_card(self : VaultRuns, w : World, caller : host_vault::Caller,
   let vault : Array[(String, base_codec::Json)] = [("request", base_codec::json_str(asked.request)), ("name", base_codec::json_str(asked.name)), ("reason", base_codec::json_str(asked.reason))]
   if asked.command != "" { vault.push(("command", base_codec::json_str(asked.command))) }
   vault.push(("mode", base_codec::json_str(asked.mode)))
+  vault.push(("timeout", host_vault::timeout_json(asked.timeout)))
   let hs : Array[base_codec::Json] = []
   for h in asked.hosts { hs.push(base_codec::json_str(h)) }
   vault.push(("hosts", base_codec::json_arr(hs)))
+  match asked.cross {
+    Some((cws, cws_name, cvault_name)) => {
+      vault.push(("cross", base_codec::json_obj([
+        ("workspace", base_codec::json_str(cws)),
+        ("workspaceName", base_codec::json_str(cws_name)),
+        ("vaultName", base_codec::json_str(cvault_name)),
+      ])))
+    }
+    None => ()
+  }
   let card : Array[(String, base_codec::Json)] = [("type", base_codec::json_str("options")), ("options", base_codec::json_arr(options))]
   if asked.owner != "" { card.push(("assignee", base_codec::json_str(asked.owner))) }
   card.push(("vault", base_codec::json_obj(vault)))
-  let db = match sql_db::Db::attach(self.door.data + "/stillfail.db") { Ok(d) => d; Err(e) => return Err(e.message) }
+  (lines.join("\n\n"), base_codec::json_obj(card))
+}
+
+// secret_use's card (`#post`): the item, why, the command and how it is given, a choice of how long, the longest the
+// item allows recommended, or a refusal.
+fn post_vault_use_card(w : World, door : host_vault::VaultDoor, box : host_runtime::Mailbox[Request], caller : host_vault::Caller, asked : host_vault::UseAsked) -> Result[String, String] {
+  let words = host_upkeep::config_lang(w, door.data)
+  let (text, card) = vault_use_card_payload(words, asked)
+  let db = match sql_db::Db::attach(door.data + "/stillfail.db") { Ok(d) => d; Err(e) => return Err(e.message) }
   let session = match db.first("SELECT session FROM vault_requests WHERE ws=?1 AND id=?2", [base_codec::json_str(caller.workspace), base_codec::json_str(asked.request)]) { Ok(Some(r)) => text_column(r, "session"); _ => "" }
-  let posted = if session == "" { Err("unknown chat") } else { post_request_card(w, db, session, caller.workspace, asked.request, lines.join("\n\n"), base_codec::json_stringify(base_codec::json_obj(card)), box=Some(self.box)) }
+  let posted = if session == "" { Err("unknown chat") } else { post_request_card(w, db, session, caller.workspace, asked.request, text, base_codec::json_stringify(card), box=Some(box)) }
   db.close()
   let _ = posted?
   Ok(asked.reply)
 }
 
+fn VaultRuns::use_card(self : VaultRuns, w : World, caller : host_vault::Caller, asked : host_vault::UseAsked) -> Result[String, String] {
+  post_vault_use_card(w, self.door, self.box, caller, asked)
+}
+
 // A request decided by a member's app (a route of `/vault/...` that decides one): its card no longer waits, and its
 // chat's agent is told what came of it (`#settle`: `withdrawCard`, `hub.notify`).
-fn VaultRuns::told_decided(self : VaultRuns, w : World, ws : String, id : String) -> Unit {
+fn VaultRuns::told_decided(self : VaultRuns, w : World, ws : String, id : String, browser_use : Bool = false, browser : Option[host_connects::BrowserVault] = None) -> Unit {
   let decided = match self.door.decided(ws, id) { Some(d) => d; None => return }
   let db = match sql_db::Db::attach(self.door.data + "/stillfail.db") { Ok(d) => d; Err(_) => return }
   match decided.card {
@@ -216,7 +384,13 @@ fn VaultRuns::told_decided(self : VaultRuns, w : World, ws : String, id : String
     None => ()
   }
   signin_save_decided(w,db,self.box,ws,decided.session,id)
-  match decided.text {
+  let notice = if browser_use {
+    match self.install_browser_use(w,ws,id,decided.session,browser,stop=Some(host_runtime::CancelToken::new())) {
+      Ok(_) => decided.text
+      Err(_) => Some("The sign-in request "+id+" was approved, but its state could not be put into this chat's browser. Ask again when the browser is available.")
+    }
+  } else { decided.text }
+  match notice {
     Some(text) => {
       notify_session(w, db, decided.session, text)
       if self.box.try_send(Request::Notified(decided.session)) { wake() }

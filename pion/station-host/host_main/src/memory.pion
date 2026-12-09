@@ -1,11 +1,18 @@
+import "base_codec"
 import "host_http"
+import "host_runtime"
+import "host_sessions"
 import "host_upkeep"
 import "json"
+import "station_sys"
 
 extern "C" fn host_pid_rss(pid : Int) -> Int64
 extern "C" fn sth_malloc_trim() -> Unit
+extern "C" fn pion_rt_trim() -> Unit
 
 fn trim_exporter_idle(exporter : ExporterHandle) -> (Int64, Array[json::JsonValue]) {
+  // Pion's slab pages first: exiting threads hand theirs to a shared pool and only a trim gives them back.
+  pion_rt_trim()
   sth_malloc_trim()
   if exporter.enabled.load() == 0 {
     return (0L, [])
@@ -28,12 +35,129 @@ fn trim_exporter_idle(exporter : ExporterHandle) -> (Int64, Array[json::JsonValu
   (released, programs)
 }
 
-fn register_memory(w : World,routes : host_http::Routes,exporter : ExporterHandle,pressure : host_upkeep::MemoryWatch) -> Unit {
+fn has_launcher_handoff(data : String) -> Bool {
+  if station_sys::os_name() == "win32" { return false }
+  let raw = match station_sys::read_file_strict(data + "/run/station.json") {
+    Ok(b) => b.to_string()
+    Err(_) => return false
+  }
+  let doc = match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  let handoff_ok = match base_codec::json_get(doc, "handoff") {
+    Some(base_codec::Json::Num(n, _)) => n == 1.0
+    _ => false
+  }
+  if !handoff_ok { return false }
+  match base_codec::json_get(doc, "pid") {
+    Some(base_codec::Json::Num(n, _)) if n > 0.0 && n <= 2147483647.0 => is_launcher_pid(n.to_int())
+    _ => false
+  }
+}
+
+fn sample_self_memory_once(
+  w : World,
+  data : String,
+  token : host_runtime::CancelToken,
+  exporter : ExporterHandle,
+  pressure : host_upkeep::MemoryWatch,
+  sessions : host_runtime::Mailbox[host_sessions::Request],
+  control_fd : Int,
+  governor : host_upkeep::SelfMemoryGovernor,
+) -> (Int64, Int64, String) {
+  let host_rss = host_rss_bytes()
+  let exp_pid = exporter.pid.load()
+  let table = host_upkeep::read_process_table(w, token)
+  let child_pids : Array[Int] = if exp_pid > 0 { [exp_pid] } else { [] }
+  let children = match table {
+    Some(_) => host_upkeep::programs_in(table, child_pids)
+    None => {
+      let c = if exp_pid > 0 { host_pid_rss(exp_pid) } else { 0L }
+      host_upkeep::ProgramsMemory::{ bytes: c, count: if exp_pid > 0 && c > 0L { 1 } else { 0 } }
+    }
+  }
+  let launcher = host_upkeep::launcher_pid_in(table, station_sys::proc_ppid())
+  let front_pid = if launcher.is_some() { host_upkeep::read_front_pid(data) } else { None }
+  let front_bytes = host_upkeep::front_in(table, launcher, getpid(), front_pid)
+  let level = pressure.pressure()
+  let cur_total = pressure.total_bytes()
+  let total = if cur_total > 0L { cur_total } else { 16L * host_upkeep::SELF_MEM_GIB }
+  let restart_front : Option[() -> Result[Unit, String]] = if control_fd >= 0 {
+    Some(fn() -> Result[Unit, String] {
+      let msg = "{\"restartFront\":true}\n"
+      if tcp_write(w, control_fd, msg) == msg.length() { Ok(()) } else { Err("launcher channel write failed") }
+    })
+  } else {
+    None
+  }
+  let _ = governor.sample(
+    clock_now_ms(w),
+    total,
+    host_upkeep::SelfMemUsage::{ rss: host_rss, heap_used: 0L, external: 0L, array_buffers: 0L },
+    children,
+    front_bytes,
+    level,
+    fn() -> Int { let (rel, _) = trim_exporter_idle(exporter); rel.to_int() },
+    evict_warm=Some(fn() -> Int { host_sessions::ask_evict_all_idle(sessions) }),
+    restart_front=restart_front,
+    handover_ask=fn() -> Option[Result[Unit, String]] {
+      if !has_launcher_handoff(data) {
+        None
+      } else if request_launcher_handover(data) {
+        Some(Ok(()))
+      } else {
+        Some(Err("launcher handover signal failed"))
+      }
+    },
+  )
+  (host_rss + children.bytes, children.bytes, level)
+}
+
+fn run_self_memory_governor(
+  w : World,
+  data : String,
+  token : host_runtime::CancelToken,
+  exporter : ExporterHandle,
+  pressure : host_upkeep::MemoryWatch,
+  sessions : host_runtime::Mailbox[host_sessions::Request],
+  control_fd : Int,
+) -> Unit {
+  let started = clock_now_ms(w)
+  let init_total = pressure.total_bytes()
+  let gov_total = if init_total > 0L { init_total } else { 16L * host_upkeep::SELF_MEM_GIB }
+  let governor = host_upkeep::SelfMemoryGovernor::new(host_upkeep::SelfMemoryConfig::defaults(started), gov_total)
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+  let poll = match opened {
+    Ok(p) => p
+    Err(_) => return
+  }
+  while !host_runtime::cancelled(token) {
+    // timer: sample station's own memory on the Node self-memory cadence (30s).
+    match poll.wait(w, host_upkeep::SELF_MEM_SAMPLE_MS.to_int()) {
+      Ok(_) => ()
+      Err(_) => break
+    }
+    if host_runtime::cancelled(token) { break }
+    let _ = sample_self_memory_once(w, data, token, exporter, pressure, sessions, control_fd, governor)
+  }
+  poll.close(w)
+}
+
+fn register_memory(
+  w : World,
+  routes : host_http::Routes,
+  exporter : ExporterHandle,
+  pressure : host_upkeep::MemoryWatch,
+) -> Unit {
   routes.add("POST","/parts/ask/memory.sample",host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
     host_http::Handler::Json(fn(_ : json::JsonValue) -> host_http::Reply {
-      let child = host_pid_rss(exporter.pid.load())
-      let whole = host_rss_bytes() + child
-      let data = obj([json::field("wholeRssMb",json::JsonValue::JInt((whole+524288L)/1048576L)),json::field("mbChildrenRssMb",json::JsonValue::JInt((child+524288L)/1048576L)),json::field("pressure",json::JsonValue::JStr(pressure.pressure()))])
+      let host_rss = host_rss_bytes()
+      let exp_pid = exporter.pid.load()
+      let child = if exp_pid > 0 { host_pid_rss(exp_pid) } else { 0L }
+      let whole = host_rss + child
+      let level = pressure.pressure()
+      let data = obj([json::field("wholeRssMb",json::JsonValue::JInt((whole+524288L)/1048576L)),json::field("mbChildrenRssMb",json::JsonValue::JInt((child+524288L)/1048576L)),json::field("pressure",json::JsonValue::JStr(level))])
       host_http::Reply::{status:200,body:json::stringify(data)}
     })
   }))

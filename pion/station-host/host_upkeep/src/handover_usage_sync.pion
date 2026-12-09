@@ -1,0 +1,377 @@
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Sender-side sync of `usage`, `usage_files`, and `session_usage` for chats handed away before
+// their calls went inline (station/src/replica/handover.ts `#syncHandedUsage`, `usage-synced.json`).
+// Checkpoints the last synced session key per destination station in `<data>/replica/handover/usage-synced.json`,
+// runs off the move turn thread via a background worker triggered on start/settle/peer activity,
+// resets a station's watermark when a chat goes there without inline usage (`usage_again_for`),
+// lazily indexes `out/*.json` only when chats are pending, and follows `forwardedTo` up to 2 hops.
+
+let USAGE_SYNC_BATCH : Int = 10
+let USAGE_SYNC_PAGE : Int = 500
+
+// Serializes `usage-synced.json` read-modify-write and tracks per-(data, destination) reset
+// generations (Node `#usageAgain`) so an in-flight sync never overwrites a concurrent reset.
+let USAGE_SYNC_LOCK : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+fn usage_sync_key(data : String, to : String) -> String {
+  data + "\n" + to
+}
+
+fn usage_synced_file(data : String) -> String {
+  handover_dir(data) + "/usage-synced.json"
+}
+
+fn read_usage_synced(data : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  match station_sys::read_file_strict(usage_synced_file(data)) {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) {
+      Ok(Obj(fs)) => {
+        for kv in fs {
+          let (k, v) = kv
+          match v { Str(s) if k != "" => out.set(k, s); _ => () }
+        }
+      }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+fn write_usage_synced(data : String, synced : Map[String, String]) -> Result[Unit, String] {
+  let dir = handover_dir(data)
+  let _ = station_sys::mkdir_p(dir)
+  let keys : Array[String] = []
+  for k in synced.keys() { keys.push(k) }
+  keys.sort()
+  let fields : Array[(String, base_codec::Json)] = []
+  for k in keys { fields.push((k, base_codec::json_str(synced[k]))) }
+  write_private(usage_synced_file(data), base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+// A chat went to `to` without its calls (an older peer): bump its reset generation and clear `to`'s
+// watermark so its chats are scanned from the beginning on the next sync pass (handover.ts `#usageAgainFor`).
+fn usage_again_for(w : World, data : String, to : String) -> Unit {
+  if to == "" { return }
+  let k = usage_sync_key(data, to)
+  let gens = USAGE_SYNC_LOCK.lock()
+  gens.set(k, gens.get(k).unwrap_or(0L) + 1L)
+  let synced = read_usage_synced(data)
+  let write_res : Result[Unit, String] = if synced.contains(to) {
+    let _ = synced.remove(to)
+    write_usage_synced(data, synced)
+  } else {
+    Ok(())
+  }
+  USAGE_SYNC_LOCK.unlock()
+  match write_res {
+    Ok(_) => ()
+    Err(e) => io_eprintln(w, "handover: usage-synced.json reset failed: " + e)
+  }
+}
+
+// Sessions whose latest handover out-record to `to` already carried usage inline (`usage: true` in `gone`/`done`).
+fn inline_usage_sent_to(data : String, to : String) -> Map[String, Bool] {
+  let dir = handover_dir(data) + "/out"
+  let newest : Map[String, (Double, String, Bool)] = Map::new()
+  let names = match station_sys::read_dir(dir) { Some(xs) => xs; None => [] }
+  for name in names {
+    if !name.ends_with(".json") { continue }
+    let meta = match station_sys::read_file_strict(dir + "/" + name) {
+      Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => j; Err(_) => continue }
+      Err(_) => continue
+    }
+    if jstr(meta, "to") != to { continue }
+    let when = match base_codec::json_get(meta, "at") { Some(Num(n, _)) => n; _ => 0.0 }
+    let step = jstr(meta, "step")
+    let sent_usage = base_codec::json_get(meta, "usage") is Some(Bool(true))
+    for key in strs(jget(meta, "keys")) {
+      let replace = match newest.get(key) {
+        Some((prev_at, _, _)) => when >= prev_at
+        None => true
+      }
+      if replace { newest.set(key, (when, step, sent_usage)) }
+    }
+  }
+  let out : Map[String, Bool] = Map::new()
+  for key in newest.keys() {
+    let (_, step, sent_usage) = newest[key]
+    if sent_usage && (step == "gone" || step == "done") { out.set(key, true) }
+  }
+  out
+}
+
+struct HandedUsageRow {
+  session : String
+  ws : Option[String]
+  thread : Option[Int64]
+  there : Option[Int64]
+}
+
+fn handed_with_usage(db : sql_db::Db, to : String, after : String, limit : Int) -> Array[HandedUsageRow] {
+  let out : Array[HandedUsageRow] = []
+  let rows = match db.all(
+    "SELECT h.session, h.ws, h.thread, h.there FROM handed_over h WHERE h.station=?1 AND h.session>?2 AND (EXISTS (SELECT 1 FROM usage u INDEXED BY usage_session WHERE u.session=h.session LIMIT 1) OR EXISTS (SELECT 1 FROM session_usage su WHERE su.session=h.session LIMIT 1)) ORDER BY h.session LIMIT ?3",
+    [base_codec::json_str(to), base_codec::json_str(after), base_codec::json_int(limit)],
+  ) {
+    Ok(rs) => rs
+    Err(_) => return out
+  }
+  for r in rows {
+    let session = match sql_db::row_val(r, "session") { Str(s) if s != "" => s; _ => continue }
+    let ws = match sql_db::row_val(r, "ws") { Str(s) if s != "" => Some(s); _ => None }
+    let thread = match sql_db::row_val(r, "thread") { Num(n, _) => Some(n.to_int64()); _ => None }
+    let there = match sql_db::row_val(r, "there") { Num(n, _) => Some(n.to_int64()); _ => None }
+    out.push(HandedUsageRow::{ session: session, ws: ws, thread: thread, there: there })
+  }
+  out
+}
+
+fn handed_stations_list(db : sql_db::Db, here : String) -> Array[String] {
+  let out : Array[String] = []
+  let rows = match db.all("SELECT DISTINCT station FROM handed_over WHERE station != ?1 ORDER BY station", [base_codec::json_str(here)]) {
+    Ok(rs) => rs
+    Err(_) => return out
+  }
+  for r in rows {
+    match sql_db::row_val(r, "station") { Str(s) if s != "" => out.push(s); _ => () }
+  }
+  out
+}
+
+fn usage_thread_refs(db : sql_db::Db, session : String, tids : Array[Int64]) -> Result[Array[base_codec::Json], String] {
+  let out : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  for tid in tids {
+    let key = tid.to_string()
+    if seen.contains(key) { continue }
+    seen.set(key, true)
+    match db.first(
+      "SELECT t.id, t.surface, t.channel, t.thread_ts, ts.connect FROM threads t LEFT JOIN thread_sessions ts ON ts.thread=t.id AND ts.session=?2 WHERE t.id=?1",
+      [sql_db::int64_to_json(tid), base_codec::json_str(session)],
+    ) {
+      Ok(Some(r)) => {
+        let fs : Array[(String, base_codec::Json)] = [
+          ("id", sql_db::int64_to_json(tid)),
+          ("surface", sql_db::row_val(r, "surface")),
+          ("channel", sql_db::row_val(r, "channel")),
+          ("threadTs", sql_db::row_val(r, "thread_ts")),
+        ]
+        match sql_db::row_val(r, "connect") { Str(c) if c != "" => fs.push(("connect", base_codec::json_str(c))); _ => () }
+        out.push(base_codec::json_obj(fs))
+      }
+      Ok(None) => ()
+      Err(e) => return Err(e.message)
+    }
+  }
+  Ok(out)
+}
+
+fn usage_accounts_map(profiles : Array[base_codec::Json], here : String, rows : Array[Map[String, base_codec::Json]]) -> base_codec::Json {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[(String, base_codec::Json)] = []
+  for r in rows {
+    let pid = match r.get("profile") { Some(Str(p)) if p != "" => p; _ => continue }
+    if seen.contains(pid) { continue }
+    seen.set(pid, true)
+    match profile_in(profiles, pid) {
+      Some(p) => match account_of(p, here) {
+        Some(a) => out.push((pid, a))
+        None => out.push((pid, base_codec::json_null()))
+      }
+      None => out.push((pid, base_codec::json_null()))
+    }
+  }
+  base_codec::json_obj(out)
+}
+
+fn usage_stopped(stop : Option[AtomicInt]) -> Bool {
+  match stop { Some(t) => t.load() != 0; None => false }
+}
+
+fn send_handed_usage_one(
+  w : World,
+  data : String,
+  db : sql_db::Db,
+  profiles : Array[base_codec::Json],
+  here : String,
+  home : String,
+  inline_sent : Map[String, Bool],
+  h : HandedUsageRow,
+  to : String,
+  there : Option[Int64],
+  hop : Int,
+  stop : Option[AtomicInt],
+  ask_peer : (String, String) -> ((base_codec::Json) -> Result[base_codec::Json, String]),
+) -> Bool {
+  if usage_stopped(stop) { return false }
+  let ws = h.ws.unwrap_or(home)
+  if here == "" || ws == "" || to == "" || to == here { return true }
+  if hop == 0 && inline_sent.contains(h.session) { return true }
+  let id = "usage-" + crypto::sha256_hex(h.session.to_bytes()).slice(0, 32)
+  let ask = ask_peer(to, ws)
+  let session_json = base_codec::json_str(h.session)
+  let mut usage_after : Option[base_codec::Json] = None
+  let mut files_after : Option[base_codec::Json] = None
+  let mut usage_done = false
+  let mut files_done = false
+  let connects = match connects_there(db, [h.session], here, to) {
+    Ok(c) => c
+    Err(e) => { io_eprintln(w, "handover: usage connects read failed for " + h.session + ": " + e); return false }
+  }
+  while true {
+    if usage_stopped(stop) { return false }
+    let usage_rows : Array[Map[String, base_codec::Json]] = if usage_done {
+      []
+    } else {
+      match station_store::chat_page(db, "usage", session_json, limit=USAGE_SYNC_PAGE, after_cursor=usage_after) {
+        Ok(rs) => rs
+        Err(e) => { io_eprintln(w, "handover: usage page read failed for " + h.session + ": " + e.message); return false }
+      }
+    }
+    let file_rows : Array[Map[String, base_codec::Json]] = if files_done {
+      []
+    } else {
+      match station_store::chat_page(db, "usage_files", session_json, limit=USAGE_SYNC_PAGE, after_cursor=files_after) {
+        Ok(rs) => rs
+        Err(e) => { io_eprintln(w, "handover: usage_files page read failed for " + h.session + ": " + e.message); return false }
+      }
+    }
+    usage_done = usage_rows.length() < USAGE_SYNC_PAGE
+    files_done = file_rows.length() < USAGE_SYNC_PAGE
+    if usage_rows.length() > 0 { usage_after = Some(after_of("usage", usage_rows[usage_rows.length() - 1])) }
+    if file_rows.length() > 0 { files_after = Some(after_of("usage_files", file_rows[file_rows.length() - 1])) }
+    let last = usage_done && files_done
+    let tids : Array[Int64] = []
+    let usage_arr : Array[base_codec::Json] = []
+    for u in usage_rows {
+      match u.get("thread") { Some(Num(n, _)) => tids.push(n.to_int64()); _ => () }
+      usage_arr.push(row_obj(u))
+    }
+    let files_arr : Array[base_codec::Json] = []
+    for f in file_rows { files_arr.push(row_obj(f)) }
+    let refs = match usage_thread_refs(db, h.session, tids) {
+      Ok(rs) => rs
+      Err(e) => { io_eprintln(w, "handover: usage threads read failed for " + h.session + ": " + e); return false }
+    }
+    let accounts = usage_accounts_map(profiles, here, usage_rows)
+    let session_usage : base_codec::Json = if last {
+      match station_store::chat_page(db, "session_usage", session_json) {
+        Ok(rs) if rs.length() > 0 => match rs[0].get("usage") { Some(Str(s)) => base_codec::json_str(s); _ => base_codec::json_null() }
+        _ => base_codec::json_null()
+      }
+    } else {
+      base_codec::json_null()
+    }
+    let req = base_codec::json_obj([
+      ("method", base_codec::json_str("handover.usage")),
+      ("workspace", base_codec::json_str(ws)),
+      ("origin", base_codec::json_str(here)),
+      ("id", base_codec::json_str(id)),
+      ("session", base_codec::json_str(h.session)),
+      ("thread", match h.thread { Some(t) => sql_db::int64_to_json(t); None => base_codec::json_null() }),
+      ("there", match there { Some(t) => sql_db::int64_to_json(t); None => base_codec::json_null() }),
+      ("threads", base_codec::json_arr(refs)),
+      ("connects", connects),
+      ("accounts", accounts),
+      ("dataDir", base_codec::json_str(data)),
+      ("usage", base_codec::json_arr(usage_arr)),
+      ("files", base_codec::json_arr(files_arr)),
+      ("sessionUsage", session_usage),
+      ("last", base_codec::json_bool(last)),
+    ])
+    let ans = match ask(req) {
+      Ok(a) => a
+      Err(_) => return false
+    }
+    if base_codec::json_get(ans, "skipped") is Some(Bool(true)) {
+      let next = jstr(ans, "forwardedTo")
+      if next != "" && next != here && next != to && hop < 2 {
+        let next_there = match base_codec::json_get(ans, "there") { Some(Num(n, _)) => Some(n.to_int64()); _ => None }
+        let _ = send_handed_usage_one(w, data, db, profiles, here, home, inline_sent, h, next, next_there, hop + 1, stop, ask_peer)
+      }
+      return true
+    }
+    if last { return true }
+  }
+  true
+}
+
+// Send usage rows for chats handed from this station to `only` (or every destination station when `only == ""`)
+// whose calls did not go inline. Checkpoints progress per station in `<data>/replica/handover/usage-synced.json`.
+pub fn sync_handed_usage(
+  w : World,
+  data : String,
+  here : String,
+  home : String,
+  only : String,
+  ask_peer : (String, String) -> ((base_codec::Json) -> Result[base_codec::Json, String]),
+  stop~ : Option[AtomicInt] = None,
+) -> Unit {
+  if here == "" || usage_stopped(stop) { return }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => { io_eprintln(w, "handover: usage sync db attach failed: " + e.message); return }
+  }
+  let profiles = config_profiles(w, data)
+  let targets : Array[String] = if only != "" { [only] } else { handed_stations_list(db, here) }
+  for to in targets {
+    if usage_stopped(stop) { break }
+    if to == "" || to == here { continue }
+    let mut inline_opt : Option[Map[String, Bool]] = None
+    let k = usage_sync_key(data, to)
+    while !usage_stopped(stop) {
+      let gens = USAGE_SYNC_LOCK.lock()
+      let gen_before = gens.get(k).unwrap_or(0L)
+      let after = read_usage_synced(data).get(to).unwrap_or("")
+      USAGE_SYNC_LOCK.unlock()
+      let batch = handed_with_usage(db, to, after, USAGE_SYNC_BATCH)
+      if batch.length() == 0 { break }
+      let inline_sent = match inline_opt {
+        Some(m) => m
+        None => {
+          let m = inline_usage_sent_to(data, to)
+          inline_opt = Some(m)
+          m
+        }
+      }
+      let mut failed = false
+      let mut reset_mid_batch = false
+      for h in batch {
+        if usage_stopped(stop) { failed = true; break }
+        if !send_handed_usage_one(w, data, db, profiles, here, home, inline_sent, h, to, h.there, 0, stop, ask_peer) {
+          failed = true
+          break
+        }
+        let gens2 = USAGE_SYNC_LOCK.lock()
+        let gen_now = gens2.get(k).unwrap_or(0L)
+        if gen_now != gen_before {
+          USAGE_SYNC_LOCK.unlock()
+          inline_opt = None
+          reset_mid_batch = true
+          break
+        }
+        let synced = read_usage_synced(data)
+        synced.set(to, h.session)
+        let write_res = write_usage_synced(data, synced)
+        USAGE_SYNC_LOCK.unlock()
+        match write_res {
+          Ok(_) => ()
+          Err(e) => {
+            io_eprintln(w, "handover: usage-synced.json checkpoint failed: " + e)
+            failed = true
+            break
+          }
+        }
+      }
+      if failed { break }
+      if reset_mid_batch { continue }
+    }
+  }
+  db.close()
+}

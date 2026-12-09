@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { Store } from "../src/store/store.ts";
 import { installCompactUsage } from "../src/store/usage-compact.ts";
 import { retireUsageIndexes } from "./reference/backfill/usage-retire.ts";
+import { usageNow } from "../src/read/usage.ts";
 import { keepUsage } from "../src/usage/module.ts";
 
 test("keeping a main call's recent context does not add a page write to each transaction", () => {
@@ -175,5 +176,26 @@ test("a call tied with a saved context is not ordered without its old id", () =>
       store.recordUsage("/s", { session: "s", offset: 3 + n, model: "m" }, "claude", [[call(`later-${n}`, now + 3_000 + n), owner]]);
     }
     assert.deepEqual(store.lastContexts("s", 5).map((c) => c.at), Array.from({ length: 5 }, (_, n) => now + 3_000 + n));
+  } finally { store.close(); }
+});
+
+test("an old compact tail can prove AGY identity from its call id", () => {
+  const store = Store.open(":memory:");
+  try {
+    const key = "legacy-agy";
+    store.insertSession({ key, connect: "ember", runtime: "agy", profile: "example", workspace: "/w", token: key,
+      ws: "A", createdAt: 0, lastActiveAt: 0, runtimeSessionId: "r" });
+    installCompactUsage(store.db);
+    retireUsageIndexes(store.db);
+    const model = "claude-opus-5-5";
+    store.recordUsage("/legacy", { session: key, offset: 1, model }, "agy", [[
+      { id: "agy:legacy", at: 10, model, fast: true, subagent: false, input: 100_000, cacheRead: 0,
+        cacheWrite: 0, cacheWriteLong: 0, output: 0, calls: 1, context: 100_000, window: null },
+      { turn: null, thread: null, person: null, profile: "example" },
+    ]]);
+    store.db.prepare("UPDATE usage_totals SET compact_context=json_remove(compact_context,'$.calls[0].runtime') WHERE session=?").run(key);
+    assert.deepEqual([usageNow(store, key)?.cacheMs, usageNow(store, key)?.rereadCost], [3_600_000, 0.8]);
+    store.db.prepare("UPDATE usage_totals SET compact_context=json_set(compact_context,'$.calls[0].id','unknown') WHERE session=?").run(key);
+    assert.equal(usageNow(store, key)?.cacheMs, undefined);
   } finally { store.close(); }
 });

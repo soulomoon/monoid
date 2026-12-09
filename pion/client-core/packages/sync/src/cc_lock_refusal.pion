@@ -1,5 +1,11 @@
 // Station admission hints for the lock page. Only verified workspace and person logs decide admission.
 import "base_codec"
+import "effect"
+import "form"
+import "i18n"
+import "lock"
+import "sql"
+import "store"
 import "views"
 
 struct LockStationRefusal {
@@ -58,11 +64,65 @@ fn same_lock_station_refusal(a : LockStationRefusal, b : LockStationRefusal) -> 
   }
 }
 
+/// `heardOut`: a station's refusal carrying the removal (`out.bodies`, `out.logs`) that took this device's person out
+/// of moved workspace `ws`, kept as any logs and bodies given are (`keep_moved_logs`, then `keep_moved_bodies`).
+fn ClientCore::lock_heard_out(self : ClientCore, ws : String, raw : base_codec::Json) -> Bool {
+  let out_j = match base_codec::json_get(raw, "out") {
+    Some(base_codec::Json::Obj(fs)) => base_codec::json_obj(fs)
+    _ => return false
+  }
+  let is_moved = match self.held_lock_state(ws) {
+    Some(s) => s.moved.is_some()
+    None => false
+  }
+  if !is_moved {
+    return false
+  }
+  let logs_changed = match self.keep_moved_logs(ws, mv_arr(base_codec::json_get(out_j, "logs"))) {
+    Ok(b) => b
+    Err(_) => false
+  }
+  let bodies_changed = match self.keep_moved_bodies(ws, mv_arr(base_codec::json_get(out_j, "bodies"))) {
+    Ok(b) => b
+    Err(_) => false
+  }
+  if logs_changed || bodies_changed {
+    self.refresh_moved_effective(ws, from_refusal=true)
+    true
+  } else {
+    false
+  }
+}
+
+/// Record a station's lock refusal payload (`left`, `out`, `why`).
+pub fn ClientCore::lock_refused_told(self : ClientCore, ws : String, id : String, raw : base_codec::Json) -> Bool {
+  self.note_lock_station_refusal(ws, id, raw)
+}
+
 fn ClientCore::note_lock_station_refusal(self : ClientCore, ws : String, id : String, raw : base_codec::Json) -> Bool {
   if id.length() == 0 || !self.can_read_workspace(ws) {
     return false
   }
+  let is_station_wait = proto_str(raw, "code") == Some("lock_station") || base_codec::json_get(raw, "why").is_some()
+  let out_changed = if is_station_wait { false } else { self.lock_heard_out(ws, raw) }
   let p = self.lock_read_part(ws)
+  let mut head_changed = false
+  if !is_station_wait {
+    match adopt_refusal_head(raw) {
+      Some(h) => {
+        let same = match p.heads.get(id) {
+          Some(Some(was)) => was.seq == h.seq && was.hash == h.hash && was.genesis == h.genesis
+          _ => false
+        }
+        if !same || p.unreachable.contains(id) {
+          head_changed = true
+        }
+        p.heads.set(id, Some(h))
+        p.unreachable.remove(id)
+      }
+      None => ()
+    }
+  }
   let before = p.refusals.get(id)
   let reopened_before = self.lock_reopened(ws)
   let next = match (proto_str(raw, "code"), lock_refusal_of(raw), before) {
@@ -78,11 +138,11 @@ fn ClientCore::note_lock_station_refusal(self : ClientCore, ws : String, id : St
     }
     None => p.refusals.remove(id)
   }
-  let changed = match (before, next) {
+  let changed = out_changed || head_changed || (match (before, next) {
     (None, None) => false
     (Some(a), Some(b)) => !same_lock_station_refusal(a, b)
     _ => true
-  }
+  })
   if changed {
     self.pair_lock_moved(ws)
     self.pair_changed()
@@ -187,20 +247,275 @@ fn ClientCore::lock_left_needs_app(self : ClientCore, ws : String) -> Bool {
   absent
 }
 
+/// `outOf`: who took this device's person out of moved workspace `ws`, and when (unix seconds), by what is kept here.
+pub fn ClientCore::lock_out_of(self : ClientCore, ws : String) -> Option[(String, Double)] {
+  let ws_now = if ws.length() == 0 { self.workspace } else { ws }
+  let sub = self.membership.effective_sub()
+  if sub.length() == 0 {
+    return None
+  }
+  let eff = match self.held_effective_lock(ws_now) {
+    Some(e) => if e.moved { e } else { return None }
+    None => return None
+  }
+  if eff.state.members.contains(sub) {
+    return None
+  }
+  let bodies = match self.moved_bodies_held(ws_now) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let pc = native_person_crypto()
+  let removals : Map[String, Bool] = Map::new()
+  for b in bodies {
+    if mv_ftext(Some(b), "kind") == Some("member.remove") && mv_ftext(Some(b), "sub") == Some(sub) {
+      match lock::body_hash(b, pc) {
+        Ok(h) => removals.set(h, true)
+        Err(_) => ()
+      }
+    }
+  }
+  if removals.length() == 0 {
+    return None
+  }
+  let logs = match self.moved_logs_of(ws_now, false) {
+    Ok(l) => l
+    Err(_) => return None
+  }
+  let mut best : Option[(String, Double)] = None
+  for pair in logs {
+    let entries = pair.1
+    if entries.length() == 0 {
+      continue
+    }
+    let by = match mv_ftext(form::json_field(Some(entries[0]), "body"), "sub") {
+      Some(s) => s
+      None => continue
+    }
+    for e in entries {
+      if form_str(e, "kind") != Some("ws") {
+        continue
+      }
+      let h = match mv_ftext(form::json_field(Some(e), "body"), "h") {
+        Some(x) => x
+        None => continue
+      }
+      if !removals.contains(h) {
+        continue
+      }
+      let at = match form::json_field(Some(e), "at") {
+        Some(form::Json::Num(n)) => n
+        _ => 0.0
+      }
+      match best {
+        None => best = Some((by, at))
+        Some((_, best_at)) => if at > best_at { best = Some((by, at)) }
+      }
+    }
+  }
+  best
+}
+
+fn ClientCore::lock_out_text(self : ClientCore, ws : String) -> Option[String] {
+  let ws_now = if ws.length() == 0 { self.workspace } else { ws }
+  let (by, at) = match self.lock_out_of(ws_now) {
+    Some(x) => x
+    None => return None
+  }
+  let mut name = ""
+  match self.lock_workspace_view(ws_now) {
+    Some(v) => {
+      for m in mv_arr(base_codec::json_get(v, "members")) {
+        if proto_str(m, "sub") == Some(by) {
+          match proto_str(m, "name") {
+            Some(n) => if n.length() > 0 { name = n; break }
+            None => ()
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  if name.length() == 0 {
+    match self.held_effective_lock(ws_now) {
+      Some(eff) => match eff.state.members.get(by) {
+        Some(m) => if m.email.length() > 0 { name = m.email }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  if name.length() == 0 {
+    name = by
+  }
+  let ms = (at * 1000.0).to_int64()
+  let time = views::format_date_clock(ms, self.utc_offset_min, self.lang)
+  Some(i18n::tr(self.lang, "core-misc.lock.out", [("name", name), ("time", time)]))
+}
+
+fn ClientCore::station_outdated_for_lock(self : ClientCore, ws : String, id : String, version : Option[String], moved : Bool) -> Bool {
+  match self.station_link_told(ws + "/" + id) {
+    Some(link) if link.old == Some("station") => return true
+    _ => ()
+  }
+  if self.lock_probe_old(ws, id) {
+    return true
+  }
+  let floor = if moved { MOVED_FROM_BUILD } else { OLDEST_STATION }
+  match build_of(version) {
+    Some(build) => build >= BUILD_COUNTED_FROM && build < floor
+    None => false
+  }
+}
+
+/// When each device of the lock held of `ws` was put on it (`Folded.added`), for the devices said recent.
+fn ClientCore::lock_device_added(self : ClientCore, ws : String, effective : Option[views::EffectiveLockState]) -> Map[String, Double] {
+  let st = match effective {
+    Some(e) => e.state
+    None => return Map::new()
+  }
+  let chain = match self.held_lock_of(ws) {
+    Some((_, _, entries, _)) => entries
+    None => []
+  }
+  let logs = if st.moved.is_some() {
+    match self.moved_logs_of(ws, true) {
+      Ok(l) => l
+      Err(_) => []
+    }
+  } else {
+    []
+  }
+  views::lock_device_added(st, chain, logs)
+}
+
 fn ClientCore::project_lock_with_refusals(
   self : ClientCore,
   ws : String,
   effective : Option[views::EffectiveLockState],
   inp : views::SafeModeInput,
   corrupt : Bool,
+  marks : Map[String, (Option[String], Option[String])] = Map::new(),
 ) -> views::SafeModeView {
   let ws = if ws.length() == 0 { self.workspace } else { ws }
   let left = match effective {
     Some(e) => e.moved && self.lock_left_approvers(ws).is_some()
     None => false
   }
-  views::project_safe_mode(effective, inp, lock_corrupt=corrupt, lang=self.lang, cloud_origin=self.cloud_origin,
-    station_waiting=self.lock_station_waiting(ws) && !left, station_left=left, station_needs_app=left && self.lock_left_needs_app(ws))
+  // The workspace's stations as its view lists them now (`lock.ts` `stations` of `v`): the page's rows, each named, up
+  // and marked as the workspace's summary of it says where it says (`marks`, `inp`), its version what says it too old.
+  let versions : Map[String, String] = Map::new()
+  let rows : Array[views::LockStationOf] = []
+  // (a workspace not to be read here lists none)
+  let listed = if self.can_read_workspace(ws) { list_workspace_stations(self.db, ws) } else { [] }
+  for station in listed {
+    match station.version {
+      Some(v) => versions.set(station.id, v)
+      None => ()
+    }
+    let (emoji, icon) = match marks.get(station.id) {
+      Some(m) => m
+      None => (station.emoji, station.icon)
+    }
+    rows.push(views::LockStationOf::{
+      id: station.id,
+      name: match inp.station_names.get(station.id) {
+        Some(n) => n
+        None => if station.name.length() > 0 { station.name } else { station.id }
+      },
+      online: match marks.get(station.id) {
+        Some(_) => inp.online_stations.get(station.id).is_some()
+        None => station.online
+      },
+      version: station.version,
+      emoji,
+      icon,
+    })
+  }
+  let moved = match effective {
+    Some(e) if e.safe_mode => e.moved
+    _ => false
+  }
+  let too_old = fn(id : String) -> Bool { self.station_outdated_for_lock(ws, id, versions.get(id), moved) }
+  let metadata = if self.can_read_workspace(ws) {
+    match self.lock_was(ws).seen {
+      Some(base_codec::Json::Arr(devices)) => Some(devices)
+      _ => None
+    }
+  } else {
+    None
+  }
+  // (`keeps`: of the chain held's genesis, as its stations say their heads; never the state in force's, whose genesis
+  // is the moved root where the chain moved)
+  let held_genesis = match self.held_lock_of(ws) {
+    Some((g, _, _, _)) => Some(g)
+    None => None
+  }
+  let station_keeps = fn(id : String) -> Bool {
+    match (effective, self.lock_writes.reads.get(ws)) {
+      (Some(_), Some(reads)) => match reads.heads.get(id) {
+        Some(Some(head)) => match held_genesis {
+          Some(g) => head.genesis == g
+          None => true
+        }
+        Some(None) => false
+        None => true
+      }
+      _ => true
+    }
+  }
+  let view = views::project_safe_mode(effective, inp, lock_corrupt=corrupt, lang=self.lang, cloud_origin=self.cloud_origin,
+    station_waiting=self.lock_station_waiting(ws) && !left, station_left=left, station_needs_app=left && self.lock_left_needs_app(ws),
+    removed_out_text=self.lock_out_text(ws), now_secs=self.pair_now_secs(), metadata=metadata, station_too_old=too_old, station_keeps=station_keeps,
+    stations=Some(rows),
+    device_added=self.lock_device_added(ws, effective),
+    people=self.lock_people(ws))
+  if !corrupt && view.locked && view.me.confirmed && !view.signs && inp.device_kind == "app" {
+    self.recover_held_lock_signer(ws, effective)
+  }
+  view
+}
+
+/// A verified lock may still name this app's key after an OS update moved the app's secure storage.
+fn ClientCore::recover_held_lock_signer(self : ClientCore, ws : String, effective : Option[views::EffectiveLockState]) -> Unit {
+  if self.pair.keys_loading || !self.can_read_workspace(ws) {
+    return
+  }
+  let recover = match self.lock_writes.recover_signer {
+    Some(f) => f
+    None => return
+  }
+  let sub = self.viewer_sub
+  let device = self.device_id
+  let key = match held_app_signer(effective, sub, device) {
+    Some(id) if self.device_sign_key != Some(id) && !self.lock_writes.recovered_signers.contains(id) => id
+    _ => return
+  }
+  let epoch = self.account_epoch
+  let may = fn() -> Bool {
+    self.account_epoch == epoch && self.viewer_sub == sub && self.device_id == device &&
+    self.can_read_workspace(ws) && self.device_sign_key != Some(key) &&
+    held_app_signer(self.held_effective_lock(ws), sub, device) == Some(key)
+  }
+  self.lock_writes.recovered_signers.set(key, true)
+  let _ = self.rt.fork_quiet_named("lock-signer-recovery", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    recover(key, may, fn(settled : Bool) -> Unit {
+      if !settled && self.account_epoch == epoch {
+        self.lock_writes.recovered_signers.remove(key)
+      }
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+fn held_app_signer(effective : Option[views::EffectiveLockState], sub : String, id : String) -> Option[String] {
+  match effective {
+    Some(e) if e.safe_mode => match moved_device_for(e.state, sub, id) {
+      Some(d) if d.sub == sub && d.kind == "app" => d.sign_key
+      _ => None
+    }
+    _ => None
+  }
 }
 
 fn ClientCore::held_effective_lock(self : ClientCore, ws : String) -> Option[views::EffectiveLockState] {
@@ -248,6 +563,36 @@ fn ClientCore::lock_outside_own(self : ClientCore, ws : String) -> Bool {
   match self.held_effective_lock(ws) {
     Some(e) => ((e.moved || (!e.state.disabled && sub.length() > 0 && e.state.persons.contains(sub))) && e.safe_mode) || left
     None => left
+  }
+}
+
+/// The station's refusal names an approval by the person's devices, even before the local read.
+fn ClientCore::lock_refusal_uses_personal_approval(self : ClientCore, ws : String, station : String) -> Bool {
+  if self.device_kind != "app" {
+    return false
+  }
+  match self.personal_standing() {
+    "outside" => self.lock_outside_own(ws)
+    "replaced" => self.lock_left_approvers(ws).is_some() || self.pair_workspace_binding(ws).is_some()
+    "none" => {
+      let chains = self.lock_writes.personal.read.words.get(ws + "/" + station).unwrap_or([])
+      let sub = self.membership.effective_sub()
+      let key = self.personal_key()
+      let mut verified = false
+      for chain in chains {
+        match personal_check(chain, sub) {
+          Some(devices) => {
+            if key is Some(id) && devices.contains(id) {
+              return false
+            }
+            verified = true
+          }
+          None => ()
+        }
+      }
+      verified
+    }
+    _ => false
   }
 }
 
@@ -318,4 +663,28 @@ fn ClientCore::lock_left_has_app(self : ClientCore, ws : String) -> Bool {
     }
   }
   false
+}
+
+/// The workspace's members as its view says them, by `sub` (`views/lock.ts` `lockView`'s `people`): their names and
+/// pictures beside the lock's.
+fn ClientCore::lock_people(self : ClientCore, ws : String) -> Map[String, base_codec::Json] {
+  let out : Map[String, base_codec::Json] = Map::new()
+  let view = match store::get_workspace(self.db, ws) {
+    sql::SqlResult::Ok(Some(row)) => match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(_) => return out
+    }
+    _ => return out
+  }
+  let ms = match base_codec::json_get(view, "members") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  for m in ms {
+    match base_codec::json_get(m, "sub") {
+      Some(base_codec::Json::Str(sub)) => out.set(sub, m)
+      _ => ()
+    }
+  }
+  out
 }

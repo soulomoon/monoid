@@ -1,0 +1,200 @@
+import "base_codec"
+import "footprint"
+import "host_runtime"
+import "station_common"
+import "station_sys"
+
+// Cold-storage workspace packing policy (station/src/sessions/cold.ts):
+// - Workspaces > MAX_PACK_WORKSPACE_BYTES (2 GiB) after cleaning rebuildables, or with incomplete
+//   walks (freed == 0, or secondary re-measure still oversize/incomplete), skip tar compression,
+//   still pack transcripts, and write `cold` so expiry and low-disk reclamation still apply.
+// - Locked/busy workspaces (EPERM/EBUSY/EACCES on retire) pack transcripts, omit `cold`, and back
+//   off across WORKSPACE_BUSY_BACKOFF_MS while enough margin (BUSY_RETRY_EXPIRY_MARGIN_MS) remains
+//   before archived expiry; once waits are spent or within margin, they are marked `cold` unpacked.
+// - Non-lock packing errors mark `cold` unpacked at once; cancellations never write `cold`.
+
+let MAX_PACK_WORKSPACE_BYTES : Int64 = 2147483648L
+let WORKSPACE_BUSY_BACKOFF_MS : Array[Int64] = [600000L, 1800000L, 7200000L, 21600000L]
+let BUSY_RETRY_EXPIRY_MARGIN_MS : Int64 = 1800000L
+
+struct BusyRetryEntry {
+  until : Int64
+  attempts : Int
+}
+
+struct ColdPackMeasure {
+  bytes : Int64
+  freed : Int64
+  complete : Bool
+}
+
+struct ColdReMeasure {
+  bytes : Int64
+  complete : Bool
+}
+
+fn measure_and_clean_for_pack(
+  w : World,
+  t : host_runtime::CancelToken,
+  data : String,
+  ws : String,
+  max_bytes : Int64,
+) -> Result[ColdPackMeasure, String] {
+  if host_runtime::cancelled(t) { return Err("archive cancelled") }
+  let ask = FootprintAsk::{ path: ws, stop_after: 9223372036854775807L, max_entries: 1000000, max_duration_ms: 60000 }.to_json_value()
+  let fields = match ask { Obj(f) => f; _ => return Err("invalid footprint query") }
+  base_codec::json_obj_set(fields, "finding", base_codec::json_bool(true))
+  base_codec::json_obj_set(fields, "strict", base_codec::json_bool(false))
+  let result = footprint::answer_cancel(base_codec::json_stringify(base_codec::json_obj(fields)), "/", fn() -> Bool { host_runtime::cancelled(t) })
+  match base_codec::json_get(result, "code") { Some(Str("ABORT_ERR")) => return Err("archive cancelled"); _ => () }
+  let bytes = match station_common::json_int64_field(result, "size") {
+    Some(n) => n
+    None => return Err("footprint measurement missing size")
+  }
+  let complete = station_common::json_bool_field(result, "complete").unwrap_or(false)
+  let real_data = real(data).unwrap_or(data)
+  let mut freed = 0L
+  match base_codec::json_get(result, "rebuild") {
+    Some(Arr(xs)) => {
+      for item in xs {
+        if host_runtime::cancelled(t) { return Err("archive cancelled") }
+        let pair = match item { Arr(p) if p.length() == 2 => p; _ => continue }
+        let path = match pair[0] { Str(p) => p; _ => continue }
+        let sz = match pair[1] { Num(n, _) => n.to_int64(); _ => 0L }
+        if path == ws || !within(path, ws) || real(path) != Some(path) || stat(path).kind != 1 { continue }
+        if check_mounts(w, t, path).is_err() { continue }
+        if remove_tree_under_root_cancellable(w, t, real_data, path, 60000).is_ok() {
+          freed += if sz > 0L { sz } else { 0L }
+        }
+      }
+    }
+    _ => ()
+  }
+  let remaining = if bytes > freed { bytes - freed } else { 0L }
+  Ok(ColdPackMeasure::{ bytes: remaining, freed, complete })
+}
+
+fn re_measure_for_pack(t : host_runtime::CancelToken, ws : String, max_bytes : Int64) -> Result[ColdReMeasure, String] {
+  if host_runtime::cancelled(t) { return Err("archive cancelled") }
+  let ask = FootprintAsk::{ path: ws, stop_after: max_bytes, max_entries: 1000000, max_duration_ms: 60000 }
+  let result = footprint::answer_cancel(ask.to_json(), "/", fn() -> Bool { host_runtime::cancelled(t) })
+  match base_codec::json_get(result, "code") { Some(Str("ABORT_ERR")) => return Err("archive cancelled"); _ => () }
+  let bytes = match station_common::json_int64_field(result, "size") {
+    Some(n) => n
+    None => return Err("footprint measurement missing size")
+  }
+  let complete = station_common::json_bool_field(result, "complete").unwrap_or(false)
+  Ok(ColdReMeasure::{ bytes, complete })
+}
+
+fn defer_busy_workspace(
+  busy_retries : Map[String, BusyRetryEntry],
+  key : String,
+  archived_at : Int64,
+  now : Int64,
+  archived_ms : Int64,
+) -> Bool {
+  let attempts = match busy_retries.get(key) { Some(entry) => entry.attempts; None => 0 }
+  if attempts < WORKSPACE_BUSY_BACKOFF_MS.length() {
+    let delay = WORKSPACE_BUSY_BACKOFF_MS[attempts]
+    let in_time = archived_ms <= 0L || archived_at <= 0L || (now + delay + BUSY_RETRY_EXPIRY_MARGIN_MS < archived_at + archived_ms)
+    if in_time {
+      busy_retries.set(key, BusyRetryEntry::{ until: now + delay, attempts: attempts + 1 })
+      return true
+    }
+  }
+  false
+}
+
+fn pack_archived_room_with(
+  t : host_runtime::CancelToken,
+  busy_retries : Map[String, BusyRetryEntry],
+  key : String,
+  archived_at : Int64,
+  now : Int64,
+  archived_ms : Int64,
+  max_bytes : Int64,
+  room : String,
+  ws : String,
+  win32 : Bool,
+  measure_ws : () -> Result[ColdPackMeasure, String],
+  re_measure_ws : () -> Result[ColdReMeasure, String],
+  do_pack : () -> Result[Unit, String],
+  pack_history : () -> Result[Unit, String],
+  remove_retiring : () -> Result[Unit, String] = fn() -> Result[Unit, String] { Ok(()) },
+  has_cwd : Bool = false,
+) -> Result[Unit, String] {
+  if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+  if !has_cwd { drop_session_tmp(ws) }
+  let mut workspace_deferred = false
+  if stat(room + "/workspace.tar.zst").kind == 0 {
+    if !win32 {
+      let clean = measure_ws()?
+      if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+      let should_pack = if clean.bytes > max_bytes {
+        false
+      } else if !clean.complete {
+        if clean.freed == 0L {
+          false
+        } else {
+          match re_measure_ws() {
+            Ok(check) => check.complete && check.bytes <= max_bytes
+            Err(e) => {
+              if host_runtime::cancelled(t) || e.contains("cancelled") { return Err(e) }
+              false
+            }
+          }
+        }
+      } else {
+        true
+      }
+      if should_pack {
+        match do_pack() {
+          Ok(_) => ()
+          Err(e) => {
+            if host_runtime::cancelled(t) || e.contains("cancelled") { return Err(e) }
+            if e.starts_with("busy:") {
+              workspace_deferred = defer_busy_workspace(busy_retries, key, archived_at, now, archived_ms)
+            }
+          }
+        }
+      }
+    }
+  } else if stat(room + "/workspace.tar.zst").kind == 2 && stat(room + "/workspace.retiring").kind != 0 {
+    // Previous pack created `workspace.tar.zst` and retired `workspace` to `workspace.retiring`,
+    // then hit a lock removing `workspace.retiring`: retry removing `workspace.retiring` here.
+    match remove_retiring() {
+      Ok(_) => ()
+      Err(e) => {
+        if host_runtime::cancelled(t) || e.contains("cancelled") { return Err(e) }
+        if e.starts_with("busy:") {
+          workspace_deferred = defer_busy_workspace(busy_retries, key, archived_at, now, archived_ms)
+        } else {
+          return Err(e)
+        }
+      }
+    }
+  } else if stat(room + "/workspace.tar.zst").kind != 2 || station_sys::read_dir(ws).unwrap_or([]).length() > 0 {
+    return Err("workspace has an unfinished retirement")
+  }
+  let mut history_deferred = false
+  match pack_history() {
+    Ok(_) => ()
+    Err(e) => {
+      if host_runtime::cancelled(t) { return Err(e) }
+      if e.starts_with("busy:") {
+        history_deferred = if workspace_deferred {
+          true
+        } else {
+          defer_busy_workspace(busy_retries, key, archived_at, now, archived_ms)
+        }
+      } else {
+        return Err(e)
+      }
+    }
+  }
+  if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+  if workspace_deferred || history_deferred { return Ok(()) }
+  let _ = busy_retries.remove(key)
+  fs_write_atomic_bytes(room + "/cold", "workspace and history may be compressed\n".to_bytes())
+}

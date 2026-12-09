@@ -64,6 +64,9 @@ export type InboundMessage = {
   /// The message it replies to by quoting it (Feishu's 回复), by its platform id: brought in with it (`quoted`) where
   /// the conversation does not have it.
   quoted?: string;
+  /// True when the sender is a bot/app on the external platform (e.g. a third-party Slack bot or another workspace's
+  /// still.fail connected bot).
+  fromBot?: boolean;
 };
 
 /// A model a person picks for a new chat on a platform: its runtime, and its model (null: the runtime's default).
@@ -106,8 +109,8 @@ export type Member = { id: string; name: string; aka?: string; picture?: string 
 export type ChatMessage ={ ts: string; user: string; text: string; fromBot: boolean; files?: InboundFile[] };
 
 /// `picture`: their profile picture's address, where the platform gives one; "" when it gives none, absent when looked up
-/// before pictures were kept.
-export type Person = { name: string; email: string; picture?: string };
+/// before pictures were kept. `bot`: true when the platform marks this user as a bot/app account.
+export type Person = { name: string; email: string; picture?: string; bot?: boolean };
 
 /// A platform's event; it must finish keeping it before it resolves: the platform is acknowledged only after.
 export type Handler = (event: ChatEvent) => Promise<void>;

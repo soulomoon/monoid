@@ -47,15 +47,16 @@ enum Resolution {
   }
 
   /// The mode of `all` to set for `width`×`height`: `modeID` where it is that size (the one put back, as it was);
-  /// else HiDPI as `now` is where the size has it, the most pixels behind it, `now`'s rate where it has it, else the
-  /// highest; nil when the display lists no such size.
-  static func chosen(_ all: [DisplayMode], now: DisplayMode, width: Int, height: Int, modeID: Int32? = nil) -> DisplayMode? {
+  /// else HiDPI as `now` is where the size has it, the most pixels behind it, at `hz` where asked and it has it, else
+  /// `now`'s rate where it has it, else the highest; nil when the display lists no such size.
+  static func chosen(_ all: [DisplayMode], now: DisplayMode, width: Int, height: Int, modeID: Int32? = nil, hz: Int? = nil) -> DisplayMode? {
     if let modeID, let same = all.first(where: { $0.id == modeID && $0.width == width && $0.height == height }) { return same }
     let sized = all.filter { $0.usable && $0.width == width && $0.height == height }
     let alike = sized.filter { $0.hiDPI == now.hiDPI }
     let pool = alike.isEmpty ? sized : alike
     guard let most = pool.map(\.pixels).max() else { return nil }
     let sharpest = pool.filter { $0.pixels == most }
+    if let hz, let rate = sharpest.first(where: { $0.hz == hz }) { return rate }
     if now.hz > 0, let rate = sharpest.first(where: { $0.hz == now.hz }) { return rate }
     return sharpest.max { $0.hz < $1.hz }
   }
@@ -76,17 +77,19 @@ enum Resolution {
     return ["width": current.width, "height": current.height, "modeID": Int(current.id), "modes": sizes.map { ["width": $0.0, "height": $0.1] }]
   }
 
-  /// Sets `display` to `width`×`height` (one of its modes, `modeID` where given), then says it as `read` does. A size
-  /// none of its modes has (within VirtualDisplays' bounds) is a display of the helper's own that it mirrors
-  /// (VirtualDisplay.swift); one of its modes again (the station putting it back) takes that display away.
-  static func set(_ asked: CGDirectDisplayID, width: Int, height: Int, modeID: Int32? = nil) -> [String: Any] {
+  /// Sets `display` to `width`×`height` (one of its modes, `modeID` where given; at `hz` where asked and it has it),
+  /// then says it as `read` does. A size none of its modes has (within VirtualDisplays' bounds: a phone's, upright or
+  /// turned) is a display of the helper's own that it mirrors (VirtualDisplay.swift), its modes at `hz` (60 or 120,
+  /// else 60); one of its modes again (the station putting it back) takes that display away.
+  static func set(_ asked: CGDirectDisplayID, width: Int, height: Int, modeID: Int32? = nil, hz: Double? = nil) -> [String: Any] {
     let own = VirtualDisplays.shared
+    let rate = hz.map { Int($0.rounded()) }
     if own.owns(asked) {
       if let physical = own.physical, let had = modes(physical), modeID != nil || chosen(had.1.map(DisplayMode.init), now: DisplayMode(had.0), width: width, height: height) != nil {
         own.remove()
-        return set(physical, width: width, height: height, modeID: modeID)
+        return set(physical, width: width, height: height, modeID: modeID, hz: hz)
       }
-      if VirtualDisplays.widths.contains(width), VirtualDisplays.heights.contains(height), let id = own.show(width: width, height: height, physical: own.physical) { return read(id) }
+      if VirtualDisplays.fits(width: width, height: height), let id = own.show(width: width, height: height, hz: hz, physical: own.physical) { return read(id) }
       return ["error": "\(width)×\(height) is not a size of still.fail's display"]
     }
     // (a display gone since it was said: the main one)
@@ -95,8 +98,8 @@ enum Resolution {
     let (now, all) = had
     let listed = all.map(DisplayMode.init)
     let current = DisplayMode(now)
-    guard let want = chosen(listed, now: current, width: width, height: height, modeID: modeID), let at = listed.firstIndex(of: want) else {
-      if modeID == nil, VirtualDisplays.wanted(width: width, height: height, modes: offered(listed, now: current)), let id = own.show(width: width, height: height, physical: display) {
+    guard let want = chosen(listed, now: current, width: width, height: height, modeID: modeID, hz: rate), let at = listed.firstIndex(of: want) else {
+      if modeID == nil, VirtualDisplays.wanted(width: width, height: height, modes: offered(listed, now: current)), let id = own.show(width: width, height: height, hz: hz, physical: display) {
         return read(id)
       }
       return ["error": "\(width)×\(height) is not a mode of this display"]

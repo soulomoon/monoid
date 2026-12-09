@@ -18,8 +18,22 @@ pub struct Active {
 impl Active {
     pub fn new(scope: Scope) -> Self { Self { scope, kept: BTreeMap::new() } }
     pub fn admit(&mut self, path: &[Node], proofs: &[Binding], previous: usize, neighbor: Node, now: u64) -> Result<(), &'static str> {
+        self.admit_with_known(path, proofs, previous, neighbor, now, |_| false)
+    }
+    pub(crate) fn admit_with_known(
+        &mut self,
+        path: &[Node],
+        proofs: &[Binding],
+        previous: usize,
+        neighbor: Node,
+        now: u64,
+        binding_verified: impl Fn(&Binding) -> bool,
+    ) -> Result<(), &'static str> {
         let minimum = self.kept.iter().map(|(node, kept)| (*node, kept.proof.generation)).collect();
-        verify(self.scope, path, proofs, previous, neighbor, &minimum)?;
+        verify_with_known(self.scope, path, proofs, previous, neighbor, &minimum, |proof| {
+            binding_verified(proof)
+                || self.kept.get(&proof.endpoint).is_some_and(|kept| &kept.proof == proof)
+        })?;
         let added = path.iter().filter(|node| !self.kept.contains_key(*node)).count();
         if self.kept.len() + added > crate::routing::MAX_NODES { return Err("public path identity capacity"); }
         for proof in proofs {
@@ -61,6 +75,18 @@ pub fn verify(
     authenticated_neighbor: Node,
     minimum_generations: &BTreeMap<Node, u64>,
 ) -> Result<Vec<(Node, bool)>, &'static str> {
+    verify_with_known(scope, path, proofs, previous, authenticated_neighbor, minimum_generations, |_| false)
+}
+
+pub(crate) fn verify_with_known(
+    scope: Scope,
+    path: &[Node],
+    proofs: &[Binding],
+    previous: usize,
+    authenticated_neighbor: Node,
+    minimum_generations: &BTreeMap<Node, u64>,
+    binding_verified: impl Fn(&Binding) -> bool,
+) -> Result<Vec<(Node, bool)>, &'static str> {
     if path.len() < 2 || path.len() > MAX_HOPS + 1 || proofs.len() != path.len() || previous >= path.len() {
         return Err("invalid path identity proof count");
     }
@@ -71,9 +97,22 @@ pub fn verify(
         if proof.endpoint != *node || !nodes.insert(*node) || !neighbors.insert(proof.neighbor) {
             return Err("path identity duplicate or mismatch");
         }
-        proof.verify(scope, minimum_generations.get(node).copied().unwrap_or(0))?;
+        let min_gen = minimum_generations.get(node).copied().unwrap_or(0);
         if proof.generation == 0 || proof.generation > 9_007_199_254_740_991 {
             return Err("invalid path identity generation");
+        }
+        if binding_verified(proof) {
+            if proof.scope != scope {
+                return Err("mesh binding has another scope");
+            }
+            if proof.generation < min_gen {
+                return Err("mesh binding is stale");
+            }
+            if proof.neighbor == proof.endpoint {
+                return Err("mesh neighbor must use a separate identity");
+            }
+        } else {
+            proof.verify(scope, min_gen)?;
         }
         if index > 0 && index + 1 < path.len() && !proof.transit {
             return Err("leaf identity cannot be a middle hop");

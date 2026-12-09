@@ -1,0 +1,612 @@
+// The work the syncing threads share (`SyncBox`), coalesced and bounded: whether the rosters changed (one flag
+// however often), each workspace's best copy offered while it waited (by `(epoch, body_sha256)`, as copies settle),
+// the workspaces to look at with every station, and each `(workspace, station)` exchange that failed and is due
+// again, all under one lock. `WORKERS` threads claim any workspace not in flight (`claim`): one workspace's
+// exchanges (and its first prune) stay in order,
+// and a slow workspace holds only the thread that has it. At most `MAX_PENDING_WORKSPACES` workspaces and
+// `MAX_PENDING_BYTES` of offered text wait; an offer past those is let go and the rosters flagged instead, so the
+// next look at every station brings the workspace level anyway. A member's ask (`Local`) waits in order per
+// workspace, never coalesced, without its body, bounded by the same bytes, at most `MAX_LOCALS` writes and
+// `MAX_READS` reads a workspace, and is taken off the mesh too; what still waits as the box closes is answered 503.
+// That a workspace's plugins ran here in ways its `local-state.json` has not heard of (kept in `local_traps.pion`)
+// is one mark here too (`traps_due`), until a syncing thread holding the workspace writes them (`claim_traps`): never
+// written beside the thread that holds it.
+
+import "host_mesh"
+import "plugin_registry" as reg
+
+pub let MAX_PENDING_WORKSPACES : Int = 64
+pub let MAX_PENDING_BYTES : Int = 8388608
+/// Syncing threads.
+pub let WORKERS : Int = 3
+/// Member writes and traps waiting a workspace.
+pub let MAX_LOCALS : Int = 64
+/// Members' reads (`GET /plugins`, the pending asks and a module's pieces) waiting a workspace, apart from its writes: reads never crowd an install out.
+pub let MAX_READS : Int = 16
+/// What a waiting `Local` is counted beside its text.
+let LOCAL_OVERHEAD : Int = 256
+let RETRY_FIRST_MS : Int64 = 5000L
+let RETRY_MOST_MS : Int64 = 600000L
+
+/// An offered copy waiting: the station, the copy's text, its epoch and body hash.
+pub struct Pending {
+  pub peer : String
+  pub text : String
+  pub epoch : Int64
+  pub body_sha256 : String
+}
+
+pub struct Retry {
+  pub wait : Int64
+  pub due : Int64
+}
+
+/// A workspace claimed: its offered copy, whether to look at every station, the stations due again, and whether to
+/// prune first what a sync cut short left behind (the first claim of it in this process).
+pub struct Job {
+  pub ws : String
+  pub offer : Option[Pending]
+  pub all : Bool
+  pub due : Array[String]
+  pub prune : Bool
+  pub locals : Array[Local]
+}
+
+/// What a member or this station asks of a workspace's plugins here, taken in order by the thread holding it.
+pub enum Local {
+  /// `GET /plugins`.
+  Read(host_mesh::MemberAsk)
+  /// `POST /plugins/install`: the registry's canonical text, its modules (a JSON object, SHA-256 to base64), the
+  /// epoch read.
+  Install(String, String, Int64, host_mesh::MemberAsk)
+  /// `POST /plugins/clear-quarantine`: the plugin's id.
+  Clear(String, host_mesh::MemberAsk)
+  /// `GET /plugins/asks`.
+  Asks(host_mesh::MemberAsk)
+  /// `GET /plugins/asks/<id>/manifest`: the ask's id.
+  AskManifest(String, host_mesh::MemberAsk)
+  /// `GET /plugins/module`: whether by a pending ask's id (else an installed module's SHA-256), that key, the offset.
+  Module(Bool, String, Int, host_mesh::MemberAsk)
+  /// `POST /plugins/install` for a pending ask: the registry's canonical text, the ask's id, the epoch read.
+  InstallAsk(String, String, Int64, host_mesh::MemberAsk)
+  /// `POST /plugins/asks/<id>/reject`: the ask's id.
+  Reject(String, host_mesh::MemberAsk)
+}
+
+/// Whether `l` only reads (bounded apart from the writes).
+fn is_read(l : Local) -> Bool {
+  match l {
+    Local::Read(_) | Local::Asks(_) | Local::AskManifest(_, _) | Local::Module(_, _, _, _) => true
+    _ => false
+  }
+}
+
+fn local_bytes(l : Local) -> Int {
+  LOCAL_OVERHEAD + match l {
+    Local::Install(text, blobs, _, _) => text.length() + blobs.length()
+    Local::InstallAsk(text, id, _, _) => text.length() + id.length()
+    Local::Clear(id, _) | Local::AskManifest(id, _) | Local::Module(_, id, _, _) | Local::Reject(id, _) => id.length()
+    Local::Read(_) | Local::Asks(_) => 0
+  }
+}
+
+/// A run of plugin `id`'s module `wasm_sha256` that trapped at `at_ms` (or, `ok`, ran cleanly); kept only while that
+/// module is still the one installed (`local_traps.pion`).
+pub struct TrapRec {
+  pub id : String
+  pub wasm_sha256 : String
+  pub at_ms : Int64
+  pub reason : String
+  pub ok : Bool
+}
+
+/// One entry of the state, by key: `o:<ws>` an offer, `d:<ws>` dirty, `f:<ws>` in flight, `p:<ws>` pruned,
+/// `r:<ws>\n<peer>` a retry, `s:<ws>\n<peer>` a failure said, `t:<ws>` plugins' runs to write, `l:<ws>\n<seq>` a member's
+/// ask, `rosters` the rosters' word not yet taken.
+pub enum Item {
+  Offer(Pending)
+  Due(Retry)
+  Mark
+  Waiting(Local)
+}
+
+/// Everything the syncing threads share, one map under one lock.
+pub struct SyncBox {
+  state : Mutex[Map[String, Item]]
+  wake : host_mesh::RosterLatch
+  closed : AtomicInt
+  seq : AtomicInt
+  // The asks settled here (on a syncing thread or a tool call's), waiting for the station's bridge to tell their chats
+  // (`settled`, `next_settled`), at most `MAX_SETTLED`: what came of each is kept in the store already, and those let go
+  // are counted, so their chats' deliveries and the outbox are looked at again whole.
+  settled_q : Mutex[Array[SettledAsk]]
+  settled_wake : host_mesh::RosterLatch
+  // How many were let go past `MAX_SETTLED` since last taken.
+  settled_lost : AtomicInt
+}
+
+/// Asks settled waiting to be told their chats.
+let MAX_SETTLED : Int = 256
+
+pub fn SyncBox::new() -> SyncBox {
+  SyncBox::{
+    state: Mutex::new(Map::new()),
+    wake: host_mesh::RosterLatch::new(),
+    closed: AtomicInt::new(0),
+    seq: AtomicInt::new(0),
+    settled_q: Mutex::new([]),
+    settled_wake: host_mesh::RosterLatch::new(),
+    settled_lost: AtomicInt::new(0),
+  }
+}
+
+/// An ask settled here, to be told its chat's devices and agent by whoever takes `next_settled`.
+pub fn SyncBox::settled(self : SyncBox, s : SettledAsk) -> Unit {
+  let q = self.settled_q.lock()
+  if q.length() < MAX_SETTLED {
+    q.push(s)
+  } else {
+    let _ = self.settled_lost.fetch_add(1)
+  }
+  self.settled_q.unlock()
+  self.settled_wake.notify()
+}
+
+/// The asks settled since last asked and how many were let go meanwhile, waiting for one; None once the box is closed.
+pub fn SyncBox::next_settled(self : SyncBox) -> Option[(Array[SettledAsk], Int)] {
+  while true {
+    let q = self.settled_q.lock()
+    let out : Array[SettledAsk] = []
+    for s in q {
+      out.push(s)
+    }
+    q.clear()
+    // (counted and taken under the same lock)
+    let lost = self.settled_lost.load()
+    self.settled_lost.store(0)
+    self.settled_q.unlock()
+    if out.length() > 0 || lost > 0 {
+      return Some((out, lost))
+    }
+    if !self.settled_wake.wait() {
+      return None
+    }
+  }
+  None
+}
+
+fn pair_key(ws : String, peer : String) -> String {
+  ws + "\n" + peer
+}
+
+/// The keys under `prefix`, the prefix taken off.
+fn under(st : Map[String, Item], prefix : String) -> Array[String] {
+  let out : Array[String] = []
+  for k in st.keys() {
+    if k.starts_with(prefix) {
+      out.push(k.slice(prefix.length(), k.length()))
+    }
+  }
+  out
+}
+
+fn offer_of(st : Map[String, Item], ws : String) -> Option[Pending] {
+  match st.get("o:" + ws) {
+    Some(Item::Offer(p)) => Some(p)
+    _ => None
+  }
+}
+
+fn retry_of(st : Map[String, Item], key : String) -> Option[Retry] {
+  match st.get("r:" + key) {
+    Some(Item::Due(r)) => Some(r)
+    _ => None
+  }
+}
+
+/// The workspaces with a `Local` waiting (`l:<ws>\n<seq>`, one key each).
+fn local_workspaces(st : Map[String, Item]) -> Array[String] {
+  let out : Array[String] = []
+  for k in under(st, "l:") {
+    let ws = k.split("\n")[0]
+    if !out.contains(ws) {
+      out.push(ws)
+    }
+  }
+  out
+}
+
+/// Workspace `ws`'s `Local`s in the order they came, taken out of the box when `take`.
+fn locals_of(st : Map[String, Item], ws : String, take : Bool) -> Array[Local] {
+  let seqs = under(st, "l:" + ws + "\n")
+  seqs.sort()
+  let out : Array[Local] = []
+  for q in seqs {
+    match st.get("l:" + ws + "\n" + q) {
+      Some(Item::Waiting(l)) => out.push(l)
+      _ => ()
+    }
+    if take {
+      let _ = st.remove("l:" + ws + "\n" + q)
+    }
+  }
+  out
+}
+
+fn bytes_of(st : Map[String, Item]) -> Int {
+  let mut n = 0
+  for k in under(st, "l:") {
+    match st.get("l:" + k) {
+      Some(Item::Waiting(l)) => n = n + local_bytes(l)
+      _ => ()
+    }
+  }
+  for ws in under(st, "o:") {
+    match offer_of(st, ws) {
+      Some(p) => n = n + p.text.length()
+      None => ()
+    }
+  }
+  n
+}
+
+pub fn SyncBox::rosters(self : SyncBox) -> Unit {
+  let st = self.state.lock()
+  st.set("rosters", Item::Mark)
+  self.state.unlock()
+  self.wake.notify()
+}
+
+/// Whether the rosters changed since last asked (asked by the thread that marks the workspaces `dirty`).
+pub fn SyncBox::take_rosters(self : SyncBox) -> Bool {
+  let st = self.state.lock()
+  let was = st.contains("rosters")
+  let _ = st.remove("rosters")
+  self.state.unlock()
+  was
+}
+
+/// Each of `wss` to be looked at with every station of it.
+pub fn SyncBox::mark_dirty(self : SyncBox, wss : Array[String]) -> Unit {
+  let st = self.state.lock()
+  for ws in wss {
+    st.set("d:" + ws, Item::Mark)
+  }
+  self.state.unlock()
+  self.wake.notify()
+}
+
+/// Keeps the copy offered for workspace `ws` if it beats the one waiting (or none waits); returns whether it was kept.
+/// A copy let go for the limits flags the rosters' look, which brings the workspace level anyway.
+pub fn SyncBox::offer(self : SyncBox, ws : String, p : Pending) -> Bool {
+  let st = self.state.lock()
+  let bytes = bytes_of(st)
+  let kept = match offer_of(st, ws) {
+    Some(old) => {
+      let better = p.epoch > old.epoch || (p.epoch == old.epoch && reg::str_lt(old.body_sha256, p.body_sha256))
+      if !better {
+        false
+      } else if bytes - old.text.length() + p.text.length() <= MAX_PENDING_BYTES {
+        st.set("o:" + ws, Item::Offer(p))
+        true
+      } else {
+        st.set("rosters", Item::Mark)
+        false
+      }
+    }
+    None =>
+    if under(st, "o:").length() < MAX_PENDING_WORKSPACES && bytes + p.text.length() <= MAX_PENDING_BYTES {
+      st.set("o:" + ws, Item::Offer(p))
+      true
+    } else {
+      st.set("rosters", Item::Mark)
+      false
+    }
+  }
+  self.state.unlock()
+  self.wake.notify()
+  kept
+}
+
+/// Keeps `l` after what waits for workspace `ws`; false (nothing kept) once closed or past the bounds.
+pub fn SyncBox::local(self : SyncBox, ws : String, l : Local) -> Bool {
+  let st = self.state.lock()
+  let waiting = locals_of(st, ws, false)
+  let mut reads = 0
+  for x in waiting {
+    if is_read(x) {
+      reads = reads + 1
+    }
+  }
+  let have = if is_read(l) { reads } else { waiting.length() - reads }
+  let room = waiting.length() > 0 || local_workspaces(st).length() < MAX_PENDING_WORKSPACES
+  let most = if is_read(l) { MAX_READS } else { MAX_LOCALS }
+  let kept = self.closed.load() == 0 && room && have < most && bytes_of(st) + local_bytes(l) <= MAX_PENDING_BYTES
+  if kept {
+    st.set("l:" + ws + "\n" + (1000000000 + self.seq.fetch_add(1) % 1000000000).to_string(), Item::Waiting(l))
+  }
+  self.state.unlock()
+  if kept {
+    self.wake.notify()
+  }
+  kept
+}
+
+/// Says workspace `ws` has plugins' runs kept here that its `local-state.json` has not (`local_traps.pion`): one mark
+/// however many, for the thread that holds `ws` to write them (`flush_traps`). Never refused: what waits is the plugins'
+/// latest state there, not a queue that could be cut short.
+pub fn SyncBox::traps_due(self : SyncBox, ws : String) -> Unit {
+  let st = self.state.lock()
+  st.set("t:" + ws, Item::Mark)
+  self.state.unlock()
+  self.wake.notify()
+}
+
+/// Says the plugins' runs of `ws` could not be written now (`flush_traps` false): taken again `RETRY_FIRST_MS` after
+/// `now_ms`, unless a new run says so sooner (`traps_due`).
+pub fn SyncBox::traps_retry(self : SyncBox, ws : String, now_ms : Int64) -> Unit {
+  let st = self.state.lock()
+  if !st.contains("t:" + ws) {
+    st.set("t:" + ws, Item::Due(Retry::{ wait: RETRY_FIRST_MS, due: now_ms + RETRY_FIRST_MS }))
+  }
+  self.state.unlock()
+  self.wake.notify()
+}
+
+// When the runs of `k` (a `t:` key's workspace) are due: now for a mark, else their retry's time.
+fn traps_due_at(st : Map[String, Item], k : String) -> Int64 {
+  match st.get("t:" + k) {
+    Some(Item::Due(r)) => r.due
+    _ => 0L
+  }
+}
+
+/// Claims a workspace no other thread has with plugins' runs due at `now_ms` to be written.
+pub fn SyncBox::claim_traps(self : SyncBox, now_ms~ : Int64 = 9223372036854775807L) -> Option[String] {
+  let st = self.state.lock()
+  let mut found : Option[String] = None
+  for ws in under(st, "t:") {
+    if !st.contains("f:" + ws) && traps_due_at(st, ws) <= now_ms {
+      found = Some(ws)
+      let _ = st.remove("t:" + ws)
+      st.set("f:" + ws, Item::Mark)
+      break
+    }
+  }
+  self.state.unlock()
+  found
+}
+
+/// The workspaces with an offered copy waiting, and its bytes.
+pub fn SyncBox::pending(self : SyncBox) -> (Int, Int) {
+  let st = self.state.lock()
+  let r = (under(st, "o:").length(), bytes_of(st))
+  self.state.unlock()
+  r
+}
+
+/// Claims a workspace with something to do that no other thread has: its offer, whether it is dirty, the stations of
+/// it due again at `now_ms` (each then not due again before its backoff), and whether to prune it first.
+pub fn SyncBox::claim(self : SyncBox, now_ms : Int64) -> Option[Job] {
+  self.claim_on(now_ms, true)
+}
+
+/// `claim`; off the mesh (`on_mesh` false) only a workspace's `Local`s are claimed, its exchanges left waiting.
+pub fn SyncBox::claim_on(self : SyncBox, now_ms : Int64, on_mesh : Bool) -> Option[Job] {
+  let st = self.state.lock()
+  let candidates = local_workspaces(st)
+  if on_mesh {
+    for ws in under(st, "o:") {
+      candidates.push(ws)
+    }
+    for ws in under(st, "d:") {
+      candidates.push(ws)
+    }
+    for k in under(st, "r:") {
+      match retry_of(st, k) {
+        Some(x) if x.due <= now_ms => {
+          let parts = k.split("\n")
+          if parts.length() == 2 {
+            candidates.push(parts[0])
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  let mut job : Option[Job] = None
+  for ws in candidates {
+    if st.contains("f:" + ws) {
+      continue
+    }
+    let due : Array[String] = []
+    let locals = locals_of(st, ws, true)
+    let mut offer : Option[Pending] = None
+    let mut all = false
+    if on_mesh {
+      for peer in under(st, "r:" + ws + "\n") {
+        match retry_of(st, pair_key(ws, peer)) {
+          Some(x) if x.due <= now_ms => {
+            due.push(peer)
+            st.set("r:" + pair_key(ws, peer), Item::Due(Retry::{ wait: x.wait, due: now_ms + x.wait }))
+          }
+          _ => ()
+        }
+      }
+      offer = offer_of(st, ws)
+      let _ = st.remove("o:" + ws)
+      all = st.contains("d:" + ws)
+      let _ = st.remove("d:" + ws)
+    }
+    let prune = !st.contains("p:" + ws)
+    st.set("p:" + ws, Item::Mark)
+    st.set("f:" + ws, Item::Mark)
+    job = Some(Job::{ ws, offer, all, due, prune, locals })
+    break
+  }
+  self.state.unlock()
+  job
+}
+
+/// A claimed workspace done: another thread may take it (and is woken for what waits).
+pub fn SyncBox::release(self : SyncBox, ws : String) -> Unit {
+  let st = self.state.lock()
+  let _ = st.remove("f:" + ws)
+  self.state.unlock()
+  self.wake.notify()
+}
+
+/// An exchange with `peer` worked: no longer due; whether its failure had been said (to say it works again).
+pub fn SyncBox::worked(self : SyncBox, ws : String, peer : String) -> Bool {
+  let k = pair_key(ws, peer)
+  let st = self.state.lock()
+  let _ = st.remove("r:" + k)
+  let was = st.contains("s:" + k)
+  let _ = st.remove("s:" + k)
+  self.state.unlock()
+  was
+}
+
+/// An exchange with `peer` failed at `now_ms`: due again after a backoff (the longest at once when `quiet`: a station
+/// from before plugins); whether to say it (only the first time, never when quiet).
+pub fn SyncBox::failed(self : SyncBox, ws : String, peer : String, now_ms : Int64, quiet : Bool) -> Bool {
+  let k = pair_key(ws, peer)
+  let st = self.state.lock()
+  let wait = if quiet {
+    RETRY_MOST_MS
+  } else {
+    match retry_of(st, k) {
+      Some(x) => if x.wait * 2L > RETRY_MOST_MS { RETRY_MOST_MS } else { x.wait * 2L }
+      None => RETRY_FIRST_MS
+    }
+  }
+  // timer: a failure's retry with backoff
+  st.set("r:" + k, Item::Due(Retry::{ wait, due: now_ms + wait }))
+  let say = !quiet && !st.contains("s:" + k)
+  if say {
+    st.set("s:" + k, Item::Mark)
+  }
+  self.state.unlock()
+  say
+}
+
+/// Forgets every retry and said failure of workspace `ws` (no longer one of this station's).
+pub fn SyncBox::forget_workspace(self : SyncBox, ws : String) -> Unit {
+  let st = self.state.lock()
+  for peer in under(st, "r:" + ws + "\n") {
+    let _ = st.remove("r:" + pair_key(ws, peer))
+  }
+  for peer in under(st, "s:" + ws + "\n") {
+    let _ = st.remove("s:" + pair_key(ws, peer))
+  }
+  self.state.unlock()
+}
+
+/// How long until something is due (0: now; -1: nothing is), what a workspace in flight has aside; the rosters'
+/// word waiting is due now, whichever thread took the wake that told it.
+pub fn SyncBox::next_wait(self : SyncBox, now_ms : Int64) -> Int64 {
+  let st = self.state.lock()
+  let mut wait = if st.contains("rosters") { 0L } else { -1L }
+  for ws in local_workspaces(st) {
+    if !st.contains("f:" + ws) {
+      wait = 0L
+    }
+  }
+  for ws in under(st, "o:") {
+    if !st.contains("f:" + ws) {
+      wait = 0L
+    }
+  }
+  for ws in under(st, "d:") {
+    if !st.contains("f:" + ws) {
+      wait = 0L
+    }
+  }
+  for k in under(st, "t:") {
+    if !st.contains("f:" + k) {
+      let due = traps_due_at(st, k)
+      let w = if due > now_ms { due - now_ms } else { 0L }
+      if wait < 0L || w < wait {
+        wait = w
+      }
+    }
+  }
+  for k in under(st, "r:") {
+    match retry_of(st, k) {
+      Some(x) => {
+        let parts = k.split("\n")
+        if parts.length() == 2 && !st.contains("f:" + parts[0]) {
+          let w = if x.due > now_ms { x.due - now_ms } else { 0L }
+          if wait < 0L || w < wait {
+            wait = w
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  self.state.unlock()
+  wait
+}
+
+/// How long a syncing thread waits: while the station is off the mesh, until a `Local` or a trap waits (the plane
+/// tells the rosters changed once it is on), else until something is due.
+pub fn SyncBox::wait_ms(self : SyncBox, on_mesh : Bool, now_ms : Int64) -> Int64 {
+  if on_mesh {
+    return self.next_wait(now_ms)
+  }
+  let st = self.state.lock()
+  let mut wait = -1L
+  for ws in local_workspaces(st) {
+    if !st.contains("f:" + ws) {
+      wait = 0L
+    }
+  }
+  for ws in under(st, "t:") {
+    if !st.contains("f:" + ws) {
+      let due = traps_due_at(st, ws)
+      let w = if due > now_ms { due - now_ms } else { 0L }
+      if wait < 0L || w < wait {
+        wait = w
+      }
+    }
+  }
+  self.state.unlock()
+  wait
+}
+
+/// Waits until something is handed over (or `timeout_ms` passed, -1: however long); false once closed.
+pub fn SyncBox::wait(self : SyncBox, timeout_ms : Int64) -> Bool {
+  if self.closed.load() != 0 {
+    return false
+  }
+  if timeout_ms < 0L {
+    self.wake.wait()
+  } else {
+    let _ = self.wake.wait_timeout(timeout_ms)
+    self.closed.load() == 0
+  }
+}
+
+/// Wakes one more waiting thread (after a claim, for what else waits).
+pub fn SyncBox::nudge(self : SyncBox) -> Unit {
+  self.wake.notify()
+}
+
+/// Closes the box: every member's ask still waiting is answered 503 (a trap waiting is let go).
+pub fn SyncBox::close(self : SyncBox) -> Unit {
+  let st = self.state.lock()
+  self.closed.store(1)
+  let left : Array[Local] = []
+  for ws in local_workspaces(st) {
+    for l in locals_of(st, ws, true) {
+      left.push(l)
+    }
+  }
+  self.state.unlock()
+  for l in left {
+    refuse_local(l, 503, "the station is stopping; try again shortly")
+  }
+  self.wake.close()
+  self.settled_wake.close()
+}

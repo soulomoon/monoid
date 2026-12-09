@@ -10,6 +10,7 @@ import { RelayEnrollment } from "./enrollment.ts";
 import { EnrollmentDoor, ENROLLMENT_ALPN, workspaceScope } from "./enrollment-door.ts";
 import { closePeerRelays } from "./peer-relays.ts";
 import { Cause, Clock, Effect, FiberSet, Layer, Option, Schedule, Scope, Stream } from "effect";
+import { stationFeature } from "../features.ts";
 import { log } from "../ops/log.ts";
 import { stationLog } from "../ops/log-export.ts";
 import { AdminApi, ControlPlane, Events, Key, MeshNative, MeshSide, Own, Parts, Paths, Peers, Previous, RigSide, ScreenRegistry, StationConfig, Store, Up } from "../services.ts";
@@ -34,7 +35,7 @@ import { ALPN, type Members, answerGiven, handledGiven, sawBuild, seenDevicesOf,
 import { SERVED_ROUTES, Served } from "./served.ts";
 import { BUILD_HEADER } from "../api/oldest.ts";
 import { accept } from "./accept.ts";
-import { congestionOf } from "./settings.ts";
+import { backupTimingOf, congestionOf } from "./settings.ts";
 import { bindStation, type Endpoint } from "./native.ts";
 import { lanAddrs, tailnetAddrs } from "./lan.ts";
 import { Superseded } from "./superseded.ts";
@@ -64,7 +65,7 @@ export const MeshLive = Layer.effectDiscard(
     const screens = yield* ScreenRegistry;
     const events = yield* Events;
     const rigSide = yield* RigSide;
-    const { restartFront, data } = yield* Paths;
+    const { restartFront, onHubSleep, data, app } = yield* Paths;
     const run = Effect.gen(function* () {
       // Not in a workspace yet: on the mesh once `enroll` writes cloud.json.
       if (!cloud.state.state) yield* cloud.changes.pipe(Stream.filter(() => cloud.state.state !== null), Stream.runHead);
@@ -75,6 +76,11 @@ export const MeshLive = Layer.effectDiscard(
       if (!process.env.STILLFAIL_MESH_FRONT && Number(process.env.STILLFAIL_MESH_BIND_ADDR?.split(":").at(-1)) > 0) {
         yield* Effect.promise(() => previous.gone);
       }
+      // (the devices' builds kept in the store, made before binding the endpoint so a busy-write retry on first start
+      //  never tears down a live UDP socket whose graceful close can outlive a short shutdown cap)
+      deviceBuildsOf(cloud.state, store);
+      // (and the members' devices seen, read before the first hello, not as it comes)
+      seenDevicesOf(cloud.state);
       // The order is the one the endpoint prefers: a station asking for web requests offers the station transport's
       // protocol after it (to tell a station from before it), and is to be answered in the first (peer-http.ts).
       const bound = wantedRelays(cloud.state);
@@ -89,7 +95,7 @@ export const MeshLive = Layer.effectDiscard(
       yield* Effect.acquireRelease(Effect.sync(() => tokens.hear((t) => handOn(rescue.hand(t.token)))), (off) => Effect.sync(off));
       // (whether this machine's rescue said a new id, `<data>/rescue/node_id`)
       yield* Effect.acquireRelease(Effect.sync(() => wall.every(RESCUE_ID_LOOK_MS, () => handOn(rescue.look()))), (off) => Effect.sync(off)); // timer: a sample of this machine
-      const bind = Effect.tryPromise(() => bindStation(native, { secretKey: key.seed, alpns: [ALPN, PEER_HTTP_ALPN, PEER_BYTES_ALPN, PEER_ALPN, TOOLS_ALPN, ENROLLMENT_ALPN], relayUrls: bound, discovery: process.env.STILLFAIL_NO_DISCOVERY !== "1", dht: process.env.STILLFAIL_NO_DHT !== "1", congestion: congestionOf(config.raw()), ...(relayToken ? { relayToken } : {}) }));
+      const bind = Effect.tryPromise(() => bindStation(native, { secretKey: key.seed, alpns: [ALPN, PEER_HTTP_ALPN, PEER_BYTES_ALPN, PEER_ALPN, TOOLS_ALPN, ENROLLMENT_ALPN], relayUrls: bound, discovery: process.env.STILLFAIL_NO_DISCOVERY !== "1", dht: process.env.STILLFAIL_NO_DHT !== "1", congestion: congestionOf(config.raw()), ...backupTimingOf(config.raw(), stationFeature("stationBackupSlowTiming", config.raw(), app) && process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING !== "1"), ...(relayToken ? { relayToken } : {}) }));
       const acquire = Effect.acquireRelease(
         bind,
         // iroh closes gracefully, waiting on every connection (the keepers' too): up to ~12 s. A station stopping or
@@ -144,7 +150,7 @@ export const MeshLive = Layer.effectDiscard(
         (target, workspace) => meshDirectory?.scopeFor(target, workspace));
       const hub = yield* followHub(plane, () => config.raw(), {
         station: endpoint.id(), data, iroh: irohCall, peers, side,
-        admin, up: () => SubscriptionRef.getUnsafe(up), accepted: plane.credential,
+        admin, up: () => SubscriptionRef.getUnsafe(up), accepted: plane.credential, sleep: onHubSleep ? { store, onSleep: onHubSleep } : undefined,
         dial: hubDialFor(native),
         answerDirectory: (peer, workspace, request) => meshDirectory === undefined
           ? Promise.reject(new Error("native mesh directory is not available"))
@@ -179,6 +185,8 @@ export const MeshLive = Layer.effectDiscard(
         }));
       }
       peers.attach(call);
+      // (off the mesh once this run ends, until keptRunning's next one attaches its own)
+      yield* Effect.addFinalizer(() => Effect.sync(() => peers.detach(call)));
       // (its watch of the ways, which lets go of connections through a relay turned off, ends with the mesh)
       yield* Effect.addFinalizer(() => Effect.sync(() => { irohCall.close?.(); closePeerRelays(endpoint); }));
       // The agents' door's way to the other stations' web services (peer-http.ts).
@@ -268,10 +276,6 @@ export const MeshLive = Layer.effectDiscard(
       if (traces.enabled) traces.exportTo((spans) => Effect.runPromise(plane.traces(spans)));
       // The station's log, waiting since it started (ops/log-export.ts).
       stationLog.sendWith((body) => Effect.runPromise(plane.logs(body)));
-      // (the devices' builds kept in the store, made before the first request asks for them)
-      deviceBuildsOf(cloud.state, store);
-      // (and the members' devices seen, read before the first hello, not as it comes)
-      seenDevicesOf(cloud.state);
       const members: Members = { ...(meshDirectory && endpoint.meshAttachLeaf ? {leaves:new LeafAttachments(endpoint,meshDirectory,cloud.state)} : {}), cloud: cloud.state, admin, up: () => SubscriptionRef.getUnsafe(up), streams: (head: any) => parts.streamOf(head), screens, canSeeScreen: (viewer, source) => screenSeen(store, viewer, source), traces, accepted: plane.credential, lan: () => lanAddrs(endpoint.sockets()), tailnet: () => tailnetAddrs(endpoint.sockets()), connected: () => parts.connected() };
       // The reads the reader answers itself (served.ts), where the front keeps the endpoint and the program is
       // here: the front hands it their streams, and this process only who each connection's member is.
@@ -401,6 +405,8 @@ export const MeshLive = Layer.effectDiscard(
       return yield* Effect.fail(new Error("mesh endpoint accept ended"));
     });
     yield* Effect.forkScoped(keptRunning(run));
+    // (LIFO: closes the bus before keptRunning is interrupted so shutdown never leaves peers detached waiting MESH_WAIT_MS)
+    yield* Effect.addFinalizer(() => Effect.sync(() => peers.close()));
   }),
 );
 

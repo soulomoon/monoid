@@ -112,6 +112,95 @@ int hd_tcp_connect_finish(int fd) {
   return getpeername(hd_socket(fd), (struct sockaddr *)&peer, &len) == 0 ? 0 : -1;
 }
 
+int hd_free_loopback_port(void) {
+  if (!hd_wsa()) return -1;
+  SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+  if (s == INVALID_SOCKET) return -1;
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  int port = -1;
+  int len = sizeof(addr);
+  if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+      getsockname(s, (struct sockaddr *)&addr, &len) == 0) {
+    port = (int)ntohs(addr.sin_port);
+  }
+  closesocket(s);
+  return port;
+}
+
+void hd_sleep_ms(int ms) {
+  if (ms > 0) Sleep((DWORD)ms);
+}
+
+typedef struct {
+  int fd;
+  volatile LONG stop;
+  volatile LONG gone;
+  HANDLE thread;
+} hd_sock_drain_t;
+
+static DWORD WINAPI hd_sock_drain_win_main(LPVOID arg) {
+  hd_sock_drain_t *d = (hd_sock_drain_t *)arg;
+  char buf[4096];
+  while (InterlockedCompareExchange(&d->stop, 0, 0) == 0) {
+    WSAPOLLFD p;
+    p.fd = hd_socket(d->fd);
+    p.events = POLLRDNORM;
+    p.revents = 0;
+    int rc = WSAPoll(&p, 1, 50);
+    if (rc < 0) break;
+    if (rc == 0) continue;
+    if ((p.revents & (POLLERR | POLLNVAL)) != 0) break;
+    int n = recv(hd_socket(d->fd), buf, (int)sizeof(buf), 0);
+    if (n == 0) break;
+    if (n < 0) {
+      int err = WSAGetLastError();
+      if (err == WSAEWOULDBLOCK) continue;
+      break;
+    }
+  }
+  InterlockedExchange(&d->gone, 1);
+  return 0;
+}
+
+int64_t hd_sock_drain_start(int fd) {
+  if (fd < 0) return 0;
+  hd_sock_drain_t *d = (hd_sock_drain_t *)calloc(1, sizeof(*d));
+  if (!d) return 0;
+  d->fd = fd;
+  d->thread = CreateThread(NULL, 0, hd_sock_drain_win_main, d, 0, NULL);
+  if (!d->thread) {
+    free(d);
+    return 0;
+  }
+  return (int64_t)(uintptr_t)d;
+}
+
+int hd_sock_drain_is_gone(int64_t h) {
+  if (h == 0) return 1;
+  hd_sock_drain_t *d = (hd_sock_drain_t *)(uintptr_t)h;
+  return InterlockedCompareExchange(&d->gone, 0, 0) != 0 ? 1 : 0;
+}
+
+void hd_sock_drain_stop(int64_t h) {
+  if (h == 0) return;
+  hd_sock_drain_t *d = (hd_sock_drain_t *)(uintptr_t)h;
+  InterlockedExchange(&d->stop, 1);
+  if (d->fd >= 0) shutdown(hd_socket(d->fd), SD_BOTH);
+  if (d->thread) {
+    WaitForSingleObject(d->thread, INFINITE);
+    CloseHandle(d->thread);
+  }
+  if (d->fd >= 0) {
+    closesocket(hd_socket(d->fd));
+    d->fd = -1;
+  }
+  free(d);
+}
+
 static wchar_t *hd_path(const char *path) {
   if (!path || !*path) return NULL;
   const DWORD flags = MB_ERR_INVALID_CHARS;
@@ -170,6 +259,7 @@ int hd_open_ro(const char *path) {
 }
 int hd_open_trunc_wo(const char *path) { return hd_open_file(path, GENERIC_WRITE, OPEN_ALWAYS, 1); }
 int hd_close_fd(int fd) { return fd < 0 ? 0 : _close(fd); }
+int hd_close_sock(int fd) { return fd < 0 ? 0 : closesocket(hd_socket(fd)); }
 
 int hd_read_fd(int fd, void *buf, int cap) { return cap > 0 ? _read(fd, buf, (unsigned)cap) : 0; }
 
@@ -350,6 +440,7 @@ int hd_cwd_inside(const char *dir, const char *own) {
 #include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -650,6 +741,100 @@ int hd_rename(const char *src, const char *dst) {
 int hd_unlink(const char *path) {
   if (!path) return -1;
   return unlink(path);
+}
+
+int hd_close_sock(int fd) {
+  return fd < 0 ? 0 : close(fd);
+}
+
+int hd_free_loopback_port(void) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  int port = -1;
+  socklen_t len = sizeof(addr);
+  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+      getsockname(fd, (struct sockaddr *)&addr, &len) == 0) {
+    port = (int)ntohs(addr.sin_port);
+  }
+  close(fd);
+  return port;
+}
+
+void hd_sleep_ms(int ms) {
+  if (ms <= 0) return;
+  poll(NULL, 0, ms);
+}
+
+typedef struct {
+  int fd;
+  int stop;
+  int gone;
+  pthread_t thread;
+} hd_sock_drain_t;
+
+static void *hd_sock_drain_posix_main(void *arg) {
+  hd_sock_drain_t *d = (hd_sock_drain_t *)arg;
+  char buf[4096];
+  while (__atomic_load_n(&d->stop, __ATOMIC_ACQUIRE) == 0) {
+    struct pollfd p;
+    p.fd = d->fd;
+    p.events = POLLIN;
+    p.revents = 0;
+    int rc = poll(&p, 1, 50);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (rc == 0) continue;
+    if ((p.revents & (POLLERR | POLLNVAL)) != 0) break;
+    ssize_t n;
+    do {
+      n = recv(d->fd, buf, sizeof(buf), MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      break;
+    }
+  }
+  __atomic_store_n(&d->gone, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+int64_t hd_sock_drain_start(int fd) {
+  if (fd < 0) return 0;
+  hd_sock_drain_t *d = (hd_sock_drain_t *)calloc(1, sizeof(*d));
+  if (!d) return 0;
+  d->fd = fd;
+  if (pthread_create(&d->thread, NULL, hd_sock_drain_posix_main, d) != 0) {
+    free(d);
+    return 0;
+  }
+  return (int64_t)(uintptr_t)d;
+}
+
+int hd_sock_drain_is_gone(int64_t h) {
+  if (h == 0) return 1;
+  hd_sock_drain_t *d = (hd_sock_drain_t *)(uintptr_t)h;
+  return __atomic_load_n(&d->gone, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+}
+
+void hd_sock_drain_stop(int64_t h) {
+  if (h == 0) return;
+  hd_sock_drain_t *d = (hd_sock_drain_t *)(uintptr_t)h;
+  __atomic_store_n(&d->stop, 1, __ATOMIC_RELEASE);
+  if (d->fd >= 0) shutdown(d->fd, SHUT_RDWR);
+  pthread_join(d->thread, NULL);
+  if (d->fd >= 0) {
+    close(d->fd);
+    d->fd = -1;
+  }
+  free(d);
 }
 
 int hd_cwd_inside(const char *dir, const char *own) {

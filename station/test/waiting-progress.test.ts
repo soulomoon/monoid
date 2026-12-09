@@ -506,3 +506,102 @@ test("mid-turn waiting timer also carries the silent progress reminder after 10 
   assert.ok(session.steers[0]!.includes("You have not posted in the chat for 10 minutes."), session.steers[0]);
   await r.close();
 });
+
+test("mid-turn progress reminder stays off by default and steers between tool calls when duringTurn is enabled", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+
+  // 1. Default (duringTurn: false): a long silent single turn running tools is not steered.
+  {
+    const r = new Rig();
+    const m = message();
+    await r.accept(m);
+    await settle();
+    const session = r.claude.last();
+    session.events({ type: "live", event: { kind: "start", id: "t1", step: "tool", tool: "Bash" } });
+    t.mock.timers.tick(15 * 60_000);
+    session.events({ type: "live", event: { kind: "end", id: "t1" } });
+    await settle();
+    assert.equal(session.steers.length, 0, "default does not steer active turns");
+    await r.close();
+  }
+
+  // 2. duringTurn: true: steers once all open tools end past interval, spaces reminders, resets after chat_post.
+  {
+    const r = new Rig();
+    const m = message();
+    await r.accept(m);
+    await settle();
+    const key = sessionKey("cl", "C1", m.threadTs);
+    const session = r.claude.last();
+    r.store.progressOf = () => ({ minutes: 10, strength: "require", duringTurn: true });
+
+    // Parallel tools: closing only the first does not steer while another tool is still open.
+    session.events({ type: "live", event: { kind: "start", id: "p1", step: "tool", tool: "Bash" } });
+    session.events({ type: "live", event: { kind: "start", id: "p2", step: "tool", tool: "Read" } });
+    t.mock.timers.tick(11 * 60_000);
+    session.events({ type: "live", event: { kind: "end", id: "p1" } });
+    await settle();
+    assert.equal(session.steers.length, 0, "waits until all open tools finish");
+
+    session.events({ type: "live", event: { kind: "end", id: "p2" } });
+    await settle();
+    assert.equal(session.steers.length, 1, "steers once open tools finish past interval");
+    assert.ok(session.steers[0]!.includes("for 11 minutes. Post a brief progress update with chat_post (without ending your turn)"), session.steers[0]);
+
+    // Too soon (4 min later): does not repeat.
+    session.events({ type: "live", event: { kind: "start", id: "t2", step: "tool", tool: "Bash" } });
+    t.mock.timers.tick(4 * 60_000);
+    session.events({ type: "live", event: { kind: "end", id: "t2" } });
+    await settle();
+    assert.equal(session.steers.length, 1, "respects spacing between reminders");
+
+    // 7 min later (11 min since last reminder): steers again.
+    session.events({ type: "live", event: { kind: "start", id: "t3", step: "tool", tool: "Bash" } });
+    t.mock.timers.tick(7 * 60_000);
+    session.events({ type: "live", event: { kind: "end", id: "t3" } });
+    await settle();
+    assert.equal(session.steers.length, 2, "steers again once interval elapses");
+
+    // Visible chat_post resets silence clock.
+    await r.call(key, "chat_post", { to: `C1/${m.threadTs}`, text: "Phase 1 done" });
+    session.events({ type: "live", event: { kind: "start", id: "t4", step: "tool", tool: "Bash" } });
+    t.mock.timers.tick(6 * 60_000);
+    session.events({ type: "live", event: { kind: "end", id: "t4" } });
+    await settle();
+    assert.equal(session.steers.length, 2, "no reminder 6 min after chat_post");
+
+    session.events({ type: "live", event: { kind: "start", id: "t5", step: "tool", tool: "Bash" } });
+    t.mock.timers.tick(5 * 60_000);
+    session.events({ type: "live", event: { kind: "end", id: "t5" } });
+    await settle();
+    assert.equal(session.steers.length, 3, "reminds again 11 min after chat_post");
+    await r.close();
+  }
+
+  // 3. remind + duringTurn -> reminded mid-turn -> declares waiting without posting -> wakes 30s later: not repeated.
+  {
+    const r = new Rig();
+    const m = message();
+    await r.accept(m);
+    await settle();
+    const key = sessionKey("cl", "C1", m.threadTs);
+    const session = r.claude.last();
+    r.store.progressOf = () => ({ minutes: 10, strength: "remind", duringTurn: true });
+
+    session.events({ type: "live", event: { kind: "start", id: "r1", step: "tool", tool: "Bash" } });
+    t.mock.timers.tick(10 * 60_000);
+    session.events({ type: "live", event: { kind: "end", id: "r1" } });
+    await settle();
+    assert.equal(session.steers.length, 1);
+    assert.ok(session.steers[0]!.includes("If there is progress people would want to know"), session.steers[0]);
+
+    await r.call(key, "chat_state", { kind: "waiting", seconds: 30, for: "wait briefly" });
+    session.complete();
+    await settle();
+    t.mock.timers.tick(35_000);
+    await settle();
+    assert.equal(session.prompts.length, 2);
+    assert.ok(!session.prompts[1]!.includes("You have not posted in the chat"), session.prompts[1]);
+    await r.close();
+  }
+});

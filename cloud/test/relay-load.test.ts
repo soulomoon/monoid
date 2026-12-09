@@ -304,3 +304,47 @@ test("a transient metrics scrape failure on still.fail's own relay reports scrap
     await h.close();
   }
 });
+
+test("a relay that buckets its connections and datagrams says them each minute; one from before says none", () => {
+  const buckets = (scale: number) =>
+    [
+      ...["lt1s", "1s_10s", "10s_60s", "ge60s"].flatMap((life, i) => [`relayserver_conns_closed_${life}_fwd_total ${(i + 1) * scale}`, `relayserver_conns_closed_${life}_idle_total ${(i + 5) * scale}`]),
+      ...["le128", "le512", "le1200", "gt1200"].flatMap((size, i) => [`relayserver_recv_frames_${size}_total ${(i + 1) * 10 * scale}`, `relayserver_recv_bytes_${size}_total ${(i + 1) * 1000 * scale}`]),
+    ].join("\n");
+  const old = relayLoad(METRICS);
+  assert.equal(old.closed, undefined, "an iroh-relay from before them says none");
+  assert.equal(old.sizes, undefined);
+  const before = relayLoad(`${METRICS}\n${buckets(1)}`);
+  const after = relayLoad(`${METRICS}\n${buckets(3)}`);
+  assert.deepEqual(after.closed, { lt1s_fwd: 3, lt1s_idle: 15, "1s_10s_fwd": 6, "1s_10s_idle": 18, "10s_60s_fwd": 9, "10s_60s_idle": 21, ge60s_fwd: 12, ge60s_idle: 24 });
+  assert.deepEqual(after.sizes, { frames_le128: 30, bytes_le128: 3000, frames_le512: 60, bytes_le512: 6000, frames_le1200: 90, bytes_le1200: 9000, frames_gt1200: 120, bytes_gt1200: 12000 });
+  const minute = relayMinute({ at: 1_800_000_000, load: before }, { at: 1_800_000_060, load: after })!;
+  assert.equal(minute.closed_lt1s_idle, 10);
+  assert.equal(minute.closed_ge60s_fwd, 8);
+  assert.equal(minute.recv_frames_le128, 20);
+  assert.equal(minute.recv_bytes_gt1200, 8000);
+  // Flat numbers only: Cloud Logging takes each as an attribute of its own.
+  assert.ok(Object.values(minute).every((v) => typeof v === "number"));
+  // A relay from before them on either side of the minute: none said, the rest as it was.
+  for (const [a, b] of [[old, after], [before, old]] as const) {
+    const m = relayMinute({ at: 1_800_000_000, load: a }, { at: 1_800_000_060, load: b })!;
+    assert.deepEqual(Object.keys(m).filter((k) => k.startsWith("closed_") || k.startsWith("recv_")), []);
+    assert.equal(m.accepts, 0);
+  }
+  // A restart counts from zero: what the counter says after it is what grew.
+  const restarted = relayMinute({ at: 1_800_000_000, load: after }, { at: 1_800_000_060, load: before })!;
+  assert.equal(restarted.closed_lt1s_fwd, 1);
+  // A kind's counters start over together: one of them that rose past its old count anyway is what it says, not what
+  // it rose by; and where the relay's connections closed fell (it started again), all of them are.
+  const sparse = { ...after, closed: { ...after.closed!, ge60s_fwd: 2 } };
+  const again = { ...before, closed: { ...before.closed!, ge60s_fwd: 5 } };
+  const sparseAgain = relayMinute({ at: 1_800_000_000, load: sparse }, { at: 1_800_000_060, load: again })!;
+  assert.equal(sparseAgain.closed_ge60s_fwd, 5);
+  assert.equal(sparseAgain.closed_lt1s_idle, 5);
+  const fell = relayMinute({ at: 1_800_000_000, load: { ...before, disconnects: before.disconnects + 100 } }, { at: 1_800_000_060, load: after })!;
+  assert.equal(fell.closed_lt1s_idle, 15);
+  assert.equal(fell.recv_bytes_gt1200, 12000);
+  // Rates and the view never read them.
+  const view = relayLoadView("https://r.example", [{ at: 1_800_000_000, load: before }, { at: 1_800_000_060, load: after }], 1_800_000_060);
+  assert.deepEqual(view.now, { sent: 0, recv: 0, dropped: null, rx: null, tx: null });
+});

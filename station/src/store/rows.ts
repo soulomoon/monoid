@@ -49,6 +49,9 @@ export const commaSurface = (connect: string): string => `comma:${connect}`;
 /// server's).
 export const groupSurface = (connect: string): string => `group:${connect}`;
 
+/// Where a personal WeChat (ClawBot / iLink) connect's threads live: the connect's own.
+export const weixinSurface = (connect: string): string => `weixin:${connect}`;
+
 export type SessionScope = "thread" | "all";
 
 /// Who looks, as far as the station's workspaces go: their workspace, and whether it is the
@@ -275,6 +278,8 @@ export type EntryRow = {
   noticeCode?: NoticeCode;
   /// Inline project-creation proposal (entries.proposal): never triggers pending_cards. Absent on every other entry.
   proposal?: ProjectProposal;
+  /// True when an external platform message was sent by a bot/app rather than a human user. Absent on every other entry.
+  fromBot?: boolean;
 };
 
 /// How a session runs, as a notice of its change says it: its runtime, model, effort, speed, account (`profile`, its
@@ -299,6 +304,8 @@ export type MessageRow = {
   editedAt: number | null; letter?: Letter;
   /// Kept in the letters' own log (schema.ts LETTERS), numbered there, not an entry of its thread.
   apart?: true;
+  /// True when an external platform message was sent by a bot/app rather than a human user.
+  fromBot?: boolean;
 };
 
 /// What delivery tells an agent about a card ended by a person's message.
@@ -393,7 +400,7 @@ export type NewMessage = {
   thread: number; ts: string; authorKind: AuthorKind; author: string; text: string; attachments?: Attachment[];
   quotes?: Quote[]; declared?: string | null; client?: string | null; profile?: string | null; runtime?: string | null; card?: Json | null;
   options?: Json | null; at?: number | null; letter?: Letter;
-  agentIdentity?: Json; change?: RunChange; notice?: NoticeCode; proposal?: ProjectProposal;
+  agentIdentity?: Json; change?: RunChange; notice?: NoticeCode; proposal?: ProjectProposal; fromBot?: boolean;
 };
 
 export const newMessage = (thread: number, ts: string, authorKind: AuthorKind, author: string, text: string): NewMessage => ({
@@ -708,6 +715,7 @@ export function entryColumns(e: EntryRow): Json {
     change: e.change === undefined ? null : JSON.stringify(e.change),
     notice: e.noticeCode === undefined ? null : JSON.stringify(e.noticeCode),
     proposal: e.proposal === undefined ? null : JSON.stringify(e.proposal),
+    from_bot: e.fromBot === true ? 1 : null,
   };
 }
 
@@ -720,9 +728,12 @@ export function toEntry(r: Json): EntryRow {
     target: r.target, ts: r.ts, authorKind: authorKind(r.author_kind), author: r.author, text: r.text,
     attachments: fromJsonList(r.attachments, attachment), quotes: fromJsonList(r.quotes, quote), declared: r.declared,
     client: r.client, profile: r.profile, runtime: r.runtime ?? null, options: parsed(r.options), card: parsed(r.card), at: r.at,
-    ...withLetter(r.letter), ...withChange(r.change), ...withNoticeCode(r.notice), ...withProposal(r.proposal),
+    ...withLetter(r.letter), ...withChange(r.change), ...withNoticeCode(r.notice), ...withProposal(r.proposal), ...withFromBot(r.from_bot),
   };
 }
+
+/// `fromBot` when truthy (1 or true), to spread into a row.
+export const withFromBot = (v: unknown): { fromBot?: true } => (v === true || v === 1 ? { fromBot: true } : {});
 
 /// `proposal` when there is one (proposalOf), to spread into a row.
 export const withProposal = (v: unknown): { proposal?: ProjectProposal } => {
@@ -772,7 +783,7 @@ export function toMessage(r: Json): MessageRow {
     agentIdentity: parsed(r.agent_identity) ?? null, thread: r.thread, n: r.n, ts: r.ts ?? "",
     authorKind: authorKind(r.author_kind), author: r.author, text: r.text ?? "",
     attachments: fromJsonList(r.attachments, attachment), quotes: fromJsonList(r.quotes, quote), declared: r.declared,
-    client: r.client, createdAt: r.created_at, editedAt: r.edited_at, ...withLetter(r.letter),
+    client: r.client, createdAt: r.created_at, editedAt: r.edited_at, ...withLetter(r.letter), ...withFromBot(r.from_bot),
   };
 }
 
@@ -825,7 +836,7 @@ export function mergeEntries(entries: EntryRow[]): MessageRow[] {
       messages.set(e.n, {
         agentIdentity: e.agentIdentity ?? null, thread: e.thread, n: e.n, ts: e.ts ?? "", authorKind: e.authorKind,
         author: e.author, text: e.text ?? "", attachments: e.attachments, quotes: e.quotes, declared: e.declared,
-        client: e.client, createdAt: e.at, editedAt: null, ...(e.letter !== undefined ? { letter: e.letter } : {}),
+        client: e.client, createdAt: e.at, editedAt: null, ...(e.letter !== undefined ? { letter: e.letter } : {}), ...(e.fromBot === true ? { fromBot: true } : {}),
       });
     } else {
       const m = e.target === null ? undefined : messages.get(e.target);

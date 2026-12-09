@@ -1,0 +1,414 @@
+// Wave 8 Track 3 hub_rig parity suites:
+// 1. wave8-reclaim-rebuildable-orphans: clean_idle_custom per-round cap + shared/job room skip,
+//    sessions_live EXPLAIN QUERY PLAN, idleMeasured v2 memoization, cancel interruption,
+//    daily_upkeep 24h pruneOrphanRooms cadence, orphan transcript memory/fresh-child/outside-data guards,
+//    and relieve_low_disk_full 30m cooldown + per-step error isolation.
+// 2. wave8-repo-branch-cleanup: bundle failure rollback with 0 partial artifacts,
+//    prune_expired_repo_bundles 31d/29d + run_upkeep_pass 1/day cadence,
+//    D120 bare partial clone pack compaction + repack.writeBitmaps=false,
+//    relieve_repos_now pre-reclaim bundling + oldest-first LRU + nested clone/empty namespace cleanup,
+//    and transcript_referenced SQLite EXPLAIN QUERY PLAN index verification.
+
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn w8_tmp(tag : String) -> String {
+  let seq = HUB_RIG_SEQ.fetch_add(1)
+  let raw = station_sys::tmpdir() + "/sf-w8-" + tag + "-" + station_sys::random_hex(6).unwrap_or("0") + "-" + seq.to_string()
+  let _ = station_sys::mkdir_p(raw)
+  station_sys::realpath(raw).unwrap_or(raw)
+}
+
+fn w8_mtime(path : String, fallback : Int64) -> Int64 {
+  match (station_jobs::sys_fs().stat)(path) {
+    Some(st) => st.mtime_ms
+    None => fallback
+  }
+}
+
+fn w8_git(w : World, stop : host_runtime::CancelToken, cwd : String, args : Array[String]) -> String {
+  let argv = ["git", "-C", cwd, "-c", "user.email=lin@example.com", "-c", "user.name=Lin"]
+  for a in args { argv.push(a) }
+  match host_upkeep::command(w, stop, argv, 15000) {
+    Ok(s) => s
+    Err(e) => panic("git failed in " + cwd + ": " + e)
+  }
+}
+
+fn w8_init_repo_with_origin(w : World, stop : host_runtime::CancelToken, repo : String, bare : String) -> Unit {
+  let _ = station_sys::mkdir_p(bare)
+  let _ = station_sys::mkdir_p(repo)
+  let _ = w8_git(w, stop, bare, ["init", "--bare", "-b", "main"])
+  let _ = w8_git(w, stop, repo, ["init", "-b", "main"])
+  let _ = w8_git(w, stop, repo, ["config", "user.email", "lin@example.com"])
+  let _ = w8_git(w, stop, repo, ["config", "user.name", "Lin"])
+  rig_assert(station_sys::write_file_atomic(repo + "/README.md", "base\n".to_bytes()), "write README")
+  let _ = w8_git(w, stop, repo, ["add", "README.md"])
+  let _ = w8_git(w, stop, repo, ["commit", "-q", "-m", "init"])
+  let _ = w8_git(w, stop, repo, ["remote", "add", "origin", bare])
+  let _ = w8_git(w, stop, repo, ["push", "-q", "-u", "origin", "main"])
+}
+
+fn suite_wave8_reclaim_rebuildable_orphans(w : World) -> Unit {
+  let data = w8_tmp("reclaim-orphans")
+  let stop = host_runtime::CancelToken::new()
+  let db_path = data + "/stillfail.db"
+  let st = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  let db = st.db
+  let day = 86400000L
+  let hour = 3600000L
+  let min = 60000L
+  let now = 1800000000000L
+  let lock = Mutex::new(0)
+
+  // (1) Verify sessions_live index is used by clean_idle_custom's exact query.
+  let plan_rows = match db.all(
+    "EXPLAIN QUERY PLAN SELECT key,workspace,last_active_at FROM sessions WHERE archived_at IS NULL AND last_active_at<=? AND (last_active_at,key)>(?,?) ORDER BY last_active_at,key LIMIT 128",
+    [base_codec::json_int64(now), base_codec::json_int64(-1L), base_codec::json_str("")],
+  ) {
+    Ok(r) => r
+    Err(e) => panic("EXPLAIN sessions_live: " + e.message)
+  }
+  let mut uses_live_idx = false
+  for row in plan_rows {
+    if let Some(Str(d)) = row.get("detail") {
+      if d.contains("sessions_live") { uses_live_idx = true }
+    }
+  }
+  rig_assert(uses_live_idx, "clean_idle_custom query must use sessions_live index")
+
+  // (2) clean_idle_custom: per-round cap (limit=2), skips shared room outside <data>/sessions, skips busy/job room (with_idle=false),
+  //     and memoizes idleMeasured v2 in upkeep-state.json.
+  let make_sess = fn(key : String, ws : String, active_at : Int64) -> Unit {
+    let _ = station_sys::mkdir_p(ws + "/node_modules/pkg")
+    rig_assert(station_sys::write_file_atomic(ws + "/node_modules/pkg/a.js", "module.exports = 1;\n".to_bytes()), "write node_modules")
+    let _ = db.run(
+      "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,created_at,last_active_at) VALUES(?1,'cl','claude','cc',?2,?1,'home',?3,?3)",
+      [base_codec::json_str(key), base_codec::json_str(ws), base_codec::json_int64(active_at)],
+    )
+  }
+  let shared_ws = w8_tmp("shared-room") + "/workspace"
+  make_sess("s-shared", shared_ws, now - 30L * hour)
+  let ws_job = data + "/sessions/cl/s-job/workspace"
+  make_sess("s-job", ws_job, now - 29L * hour)
+  let ws_a = data + "/sessions/cl/s-a/workspace"
+  make_sess("s-a", ws_a, now - 28L * hour)
+  let ws_b = data + "/sessions/cl/s-b/workspace"
+  make_sess("s-b", ws_b, now - 27L * hour)
+  let ws_c = data + "/sessions/cl/s-c/workspace"
+  make_sess("s-c", ws_c, now - 26L * hour)
+
+  let visited : Array[String] = []
+  let owner = host_upkeep::SessionMaintenance::{
+    with_archived: fn(_k : String, _at : Int64, _f : () -> Result[Unit, String]) -> Result[Bool, String] { Ok(true) },
+    with_idle: fn(k : String, _at : Int64, f : () -> Result[Unit, String]) -> Result[Bool, String] {
+      visited.push(k)
+      if k == "s-job" { return Ok(false) }
+      f()?
+      Ok(true)
+    },
+    pack_history: fn(_k : String, _t : host_runtime::CancelToken) -> Result[Unit, String] { Ok(()) },
+  }
+  let cleaned1 = match host_upkeep::clean_idle_custom(w, stop, db, data, now, 24L * hour, 2, owner, lock, None) {
+    Ok(n) => n
+    Err(e) => panic("clean_idle_custom round 1: " + e)
+  }
+  rig_assert(cleaned1 == 2, "round 1 capped at limit=2, got " + cleaned1.to_string())
+  rig_assert(station_sys::lstat_raw(shared_ws + "/node_modules").is_some(), "shared room outside <data>/sessions untouched")
+  rig_assert(station_sys::lstat_raw(ws_job + "/node_modules").is_some(), "active-job room skipped")
+  rig_assert(station_sys::lstat_raw(ws_a + "/node_modules").is_none() && station_sys::lstat_raw(ws_b + "/node_modules").is_none(), "s-a and s-b cleaned")
+  rig_assert(station_sys::lstat_raw(ws_c + "/node_modules").is_some(), "s-c deferred by per-round cap")
+
+  // Round 2: s-a & s-b skipped via idleMeasured memoization; s-c cleaned!
+  visited.clear()
+  let cleaned2 = match host_upkeep::clean_idle_custom(w, stop, db, data, now, 24L * hour, 2, owner, lock, None) {
+    Ok(n) => n
+    Err(e) => panic("clean_idle_custom round 2: " + e)
+  }
+  rig_assert(cleaned2 == 1, "round 2 cleans only s-c, got " + cleaned2.to_string())
+  rig_assert(!visited.contains("s-a") && !visited.contains("s-b") && visited.contains("s-c"), "idleMeasured memo skipped s-a/s-b and visited s-c")
+
+  // Round 3 with same timestamps: 0 cleaned. Bumping s-a's last_active_at invalidates memo and re-cleans s-a.
+  let _ = station_sys::mkdir_p(ws_a + "/node_modules/pkg")
+  rig_assert(station_sys::write_file_atomic(ws_a + "/node_modules/pkg/b.js", "2\n".to_bytes()), "rewrite s-a node_modules")
+  let _ = db.run("UPDATE sessions SET last_active_at=?1 WHERE key='s-a'", [base_codec::json_int64(now - 25L * hour)])
+  visited.clear()
+  let cleaned3 = match host_upkeep::clean_idle_custom(w, stop, db, data, now, 24L * hour, 2, owner, lock, None) {
+    Ok(n) => n
+    Err(e) => panic("clean_idle_custom round 3: " + e)
+  }
+  rig_assert(cleaned3 == 1 && visited.contains("s-a") && station_sys::lstat_raw(ws_a + "/node_modules").is_none(), "bumped last_active_at re-cleaned s-a")
+
+  // (3) Interruption / cancellation during clean_idle_custom returns Err without memoizing cancelled session.
+  let ws_int = data + "/sessions/cl/s-int/workspace"
+  make_sess("s-int", ws_int, now - 25L * hour)
+  let cancel_tok = host_runtime::CancelToken::new()
+  let cancel_owner = host_upkeep::SessionMaintenance::{
+    ..owner,
+    with_idle: fn(_k : String, _at : Int64, _f : () -> Result[Unit, String]) -> Result[Bool, String] {
+      host_runtime::cancel(cancel_tok)
+      Err("interrupted")
+    },
+  }
+  let int_res = host_upkeep::clean_idle_custom(w, cancel_tok, db, data, now, 24L * hour, 4, cancel_owner, lock, None)
+  rig_assert(int_res.is_err(), "cancelled clean_idle_custom returns Err")
+  rig_assert(station_sys::lstat_raw(ws_int + "/node_modules").is_some(), "interrupted session untouched")
+
+  // (4) Real UpkeepHandle::start patrol thread: drives daily_upkeep under h.state_lock,
+  //     records lastOrphanRoomsAt and enforces 24h cadence (P1-2 / P2-13).
+  let orb1 = data + "/sessions/cl/orphan-cad-1/workspace"
+  let _ = station_sys::mkdir_p(orb1)
+  rig_assert(station_sys::write_file_atomic(orb1 + "/f.txt", "x".to_bytes()), "write orb1")
+  // Backdate orphan-cad-1 & workspace using POSIX `touch -t` (works on both GNU/Linux and BSD/macOS) so real clock_now_ms(w) sees it > 24h old.
+  rig_assert(host_upkeep::command(w, stop, ["touch", "-t", "202001010000", orb1, data + "/sessions/cl/orphan-cad-1"], 5000).is_ok(), "backdate orphan-cad-1")
+  let patrol_ticked : Channel[Bool] = Channel::new(4)
+  let active_ticks : Channel[Bool] = Channel::new(256)
+  let patrol = host_upkeep::Patrol::{
+    orphan_lease: fn(_p : String, f : () -> Result[Unit, String]) -> Result[Bool, String] {
+      let res = f()
+      let _ = patrol_ticked.send(true)
+      res?
+      Ok(true)
+    },
+    sessions: owner,
+    archive_ttl_ms: 0L,
+    active: fn() -> Array[host_upkeep::WorkspaceUse] {
+      let _ = active_ticks.send(true)
+      []
+    },
+    working: fn(_k : String) -> Bool { false },
+    warn_quota: fn(_a : String, _b : String, _c : Int64, _d : Int64, _e : Bool) -> Result[Unit, String] { Ok(()) },
+    colab_profiles: fn() -> base_codec::Json { base_codec::json_arr([]) },
+    node: "",
+    colab_script: "",
+    relay_conflict: fn() -> Bool { false },
+    error: fn(_e : String) -> Unit { () },
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = host_upkeep::UpkeepConfig::{ data: data, database: db_path, routes: None, patrol: Some(patrol) }
+    let h = match host_upkeep::UpkeepHandle::start(w, s, cfg, patrol_step_ms=20) {
+      Ok(v) => v
+      Err(e) => panic("UpkeepHandle::start: " + e)
+    }
+    // Wait deterministically for patrol's orphan_lease + next patrol tick (proving daily_upkeep saved lastOrphanRoomsAt).
+    rig_assert(patrol_ticked.recv_timeout(5000L) is Ok(Some(true)), "patrol ran daily_upkeep orphan prune")
+    // Drain queued active_ticks then wait for 1 subsequent tick so daily_upkeep has definitely finished saving state.
+    while active_ticks.try_recv() is Ok(Some(_)) {}
+    rig_assert(active_ticks.recv_timeout(5000L) is Ok(Some(true)), "patrol completed tick after daily_upkeep")
+    let _ = h.state_lock.lock()
+    let raw_state = match station_sys::read_file_strict(data + "/upkeep-state.json") {
+      Ok(b) => b.to_string()
+      Err(_) => ""
+    }
+    h.state_lock.unlock()
+    let mut persisted_at = 0L
+    if let Ok(doc) = base_codec::json_parse(raw_state) {
+      if let Some(Num(v, _)) = base_codec::json_get(doc, "lastOrphanRoomsAt") {
+        persisted_at = v.to_int64()
+      }
+    }
+    rig_assert(persisted_at > 0L, "patrol persisted lastOrphanRoomsAt under h.state_lock")
+    rig_assert(station_sys::lstat_raw(data + "/sessions/cl/orphan-cad-1").is_none(), "patrol pruned >24h orphan-cad-1")
+    // Add a second >48h orphan room: wait deterministically for 2 subsequent patrol ticks and verify 24h cadence skips orb2.
+    let orb2 = data + "/sessions/cl/orphan-cad-2/workspace"
+    let _ = station_sys::mkdir_p(orb2)
+    rig_assert(host_upkeep::command(w, stop, ["touch", "-t", "202001010000", orb2, data + "/sessions/cl/orphan-cad-2"], 5000).is_ok(), "backdate orphan-cad-2")
+    while active_ticks.try_recv() is Ok(Some(_)) {}
+    rig_assert(active_ticks.recv_timeout(5000L) is Ok(Some(true)), "patrol tick 1 after orb2")
+    rig_assert(active_ticks.recv_timeout(5000L) is Ok(Some(true)), "patrol tick 2 after orb2")
+    rig_assert(station_sys::lstat_raw(data + "/sessions/cl/orphan-cad-2").is_some(), "patrol 24h cadence preserved orphan-cad-2")
+    h.stop()
+  })
+
+  // (5) relieve_orphan_transcripts_now: preserves memory/, preserves UUID dir with fresh child, ignores outside-<data> paths.
+  let proj_dir = data + "/transcripts/claude/proj-safe"
+  let _ = station_sys::mkdir_p(proj_dir + "/memory")
+  let mem_file = proj_dir + "/memory/MEMORY.md"
+  rig_assert(station_sys::write_file_atomic(mem_file, "# memory\n".to_bytes()), "write memory")
+  let fresh_uuid = "11111111-1111-4111-8111-111111111111"
+  let fresh_dir = proj_dir + "/" + fresh_uuid
+  let _ = station_sys::mkdir_p(fresh_dir)
+  rig_assert(station_sys::write_file_atomic(fresh_dir + "/sub.jsonl", "fresh\n".to_bytes()), "write fresh child")
+  let outside_dir = w8_tmp("outside-tx")
+  let outside_file = outside_dir + "/22222222-2222-4222-8222-222222222222.jsonl"
+  rig_assert(station_sys::write_file_atomic(outside_file, "outside\n".to_bytes()), "write outside tx")
+  let _ = station_sys::symlink(outside_file, proj_dir + "/22222222-2222-4222-8222-222222222222.jsonl")
+  let fresh_mtime = w8_mtime(fresh_dir + "/sub.jsonl", now)
+  // Run at fresh_mtime + 6 days (< 7d): fresh_dir, memory/, and outside_file all preserved.
+  let _ = host_upkeep::relieve_orphan_transcripts_now(w, stop, db, data, fresh_mtime + 6L * day, 0L, true)
+  rig_assert(station_sys::lstat_raw(mem_file).is_some(), "memory/ preserved")
+  rig_assert(station_sys::lstat_raw(fresh_dir + "/sub.jsonl").is_some(), "UUID dir with <7d child preserved")
+  rig_assert(station_sys::lstat_raw(outside_file).is_some(), "outside-<data> symlink target preserved")
+  // Even at +10 days, memory/ and outside_file MUST stay preserved!
+  let _ = host_upkeep::relieve_orphan_transcripts_now(w, stop, db, data, fresh_mtime + 10L * day, 0L, true)
+  rig_assert(station_sys::lstat_raw(mem_file).is_some(), "memory/ preserved even past 10d")
+  rig_assert(station_sys::lstat_raw(outside_file).is_some(), "outside-<data> target preserved even past 10d")
+
+  // (6) relieve_low_disk_full: Node-compatible lastFullRelieveAt key (P1-1), completion timestamp now_end (P2-8),
+  //     runs all steps without stopping early when free rises above low, 30m cooldown, and error isolation.
+  // First verify reading Node-format upkeep-state.json with lastFullRelieveAt honors 30m cooldown:
+  rig_assert(
+    station_sys::write_file_atomic(data + "/upkeep-state.json", ("{\"lastFullRelieveAt\":" + (now - 10L * min).to_string() + "}").to_bytes()),
+    "seed Node-format lastFullRelieveAt",
+  )
+  let ran_node_cool = match host_upkeep::relieve_low_disk_full(w, stop, db, data, now, fn() -> Option[Int64] { Some(100L) }, 1000L, owner, lock) {
+    Ok(b) => b
+    Err(e) => panic("relieve_low_disk_full node cooldown: " + e)
+  }
+  rig_assert(!ran_node_cool, "Node-format lastFullRelieveAt enforces 30m cooldown")
+  // Reset upkeep-state.json to test full pass + completion timestamp + 29m/31m cooldown:
+  rig_assert(station_sys::write_file_atomic(data + "/upkeep-state.json", "{}".to_bytes()), "reset upkeep-state.json")
+
+  let ws_f1 = data + "/sessions/cl/s-full-1/workspace"
+  let ws_f2 = data + "/sessions/cl/s-full-2/workspace"
+  make_sess("s-full-1", ws_f1, now - 2L * hour)
+  make_sess("s-full-2", ws_f2, now - 2L * hour)
+  let mut free_calls = 0
+  let step_errs : Array[String] = []
+  let finished_stamp = now + 5000L
+  let ran1 = match host_upkeep::relieve_low_disk_full(
+    w, stop, db, data, now,
+    fn() -> Option[Int64] { free_calls += 1; Some(if free_calls == 1 { 100L } else { 10000L }) },
+    1000L, owner, lock,
+    step_extra=Some(fn() -> Result[Unit, String] { Err("simulated step 2 failure") }),
+    on_error=fn(e : String) -> Unit { step_errs.push(e) },
+    now_end=Some(fn() -> Int64 { finished_stamp }),
+  ) {
+    Ok(b) => b
+    Err(e) => panic("relieve_low_disk_full 1: " + e)
+  }
+  rig_assert(ran1, "first relieve_low_disk_full ran")
+  rig_assert(step_errs.length() == 1 && step_errs[0].contains("simulated step 2 failure"), "step 2 error isolated and reported")
+  rig_assert(station_sys::lstat_raw(ws_f1 + "/node_modules").is_none() && station_sys::lstat_raw(ws_f2 + "/node_modules").is_none(), "full pass cleaned both sessions without early stop")
+  let state_after = match station_sys::read_file_strict(data + "/upkeep-state.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(d) => d; Err(e) => panic(e) }
+    Err(_) => panic("missing upkeep-state.json")
+  }
+  rig_assert(
+    match base_codec::json_get(state_after, "lastFullRelieveAt") { Some(Num(v, _)) => v.to_int64() == finished_stamp; _ => false },
+    "lastFullRelieveAt written with completion timestamp now_end",
+  )
+
+  // 29 minutes later: skipped by 30m cooldown!
+  let ws_f3 = data + "/sessions/cl/s-full-3/workspace"
+  make_sess("s-full-3", ws_f3, now - 2L * hour)
+  let ran29 = match host_upkeep::relieve_low_disk_full(w, stop, db, data, finished_stamp + 29L * min, fn() -> Option[Int64] { Some(100L) }, 1000L, owner, lock) {
+    Ok(b) => b
+    Err(e) => panic("relieve_low_disk_full 29m: " + e)
+  }
+  rig_assert(!ran29 && station_sys::lstat_raw(ws_f3 + "/node_modules").is_some(), "within 30m cooldown, s-full-3 untouched")
+
+  // 31 minutes later: runs again and cleans s-full-3!
+  let ran31 = match host_upkeep::relieve_low_disk_full(w, stop, db, data, finished_stamp + 31L * min, fn() -> Option[Int64] { Some(100L) }, 1000L, owner, lock) {
+    Ok(b) => b
+    Err(e) => panic("relieve_low_disk_full 31m: " + e)
+  }
+  rig_assert(ran31 && station_sys::lstat_raw(ws_f3 + "/node_modules").is_none(), "after 31m, s-full-3 cleaned")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+  let _ = (station_jobs::sys_fs().remove_dir_all)(outside_dir)
+}
+
+fn suite_wave8_repo_branch_cleanup(w : World) -> Unit {
+  if station_sys::os_name() == "win32" { return }
+  let data = w8_tmp("repo-branch")
+  let remotes = w8_tmp("repo-rem")
+  let stop = host_runtime::CancelToken::new()
+  let day = 86400000L
+  let now = 1800000000000L
+
+  // (1) Bundle failure rollback: if repo-bundles/<key> is a regular file (blocking mkdir),
+  //     prune_repo_branches_in preserves the whole stale batch with 0 partial artifacts.
+  let fail_repo = data + "/repos/fail-bundle"
+  w8_init_repo_with_origin(w, stop, fail_repo, remotes + "/fail.git")
+  let _ = w8_git(w, stop, fail_repo, ["checkout", "-q", "-b", "stale-keep-1"])
+  rig_assert(station_sys::write_file_atomic(fail_repo + "/a.txt", "a\n".to_bytes()), "write a")
+  let _ = w8_git(w, stop, fail_repo, ["add", "a.txt"])
+  let _ = w8_git(w, stop, fail_repo, ["commit", "-q", "-m", "stale 1"])
+  let _ = w8_git(w, stop, fail_repo, ["checkout", "-q", "main"])
+  let _ = station_sys::mkdir_p(data + "/repo-bundles")
+  rig_assert(station_sys::write_file_atomic(data + "/repo-bundles/fail-bundle", "blocker".to_bytes()), "block bundle dir")
+  let fail_sums = match host_upkeep::prune_repo_branches_all(w, stop, data, now + 20L * day) {
+    Ok(xs) => xs
+    Err(e) => panic("prune fail-bundle: " + e)
+  }
+  rig_assert(fail_sums.length() == 1 && fail_sums[0].deleted_stale_bundled == 0 && fail_sums[0].bundle_path.is_none(), "bundle failure deletes 0 stale branches")
+  rig_assert(w8_git(w, stop, fail_repo, ["branch", "--list", "stale-keep-1"]).contains("stale-keep-1"), "stale-keep-1 preserved on bundle failure")
+  let _ = station_sys::unlink(data + "/repo-bundles/fail-bundle")
+
+  // (2) prune_expired_repo_bundles: 31d expired removed, 29d kept; run_upkeep_pass 1/day cadence.
+  let bdir = data + "/repo-bundles/demo"
+  let _ = station_sys::mkdir_p(bdir)
+  let old_b = bdir + "/old.bundle"
+  let new_b = bdir + "/new.bundle"
+  rig_assert(station_sys::write_file_atomic(old_b, "old".to_bytes()), "write old bundle")
+  rig_assert(station_sys::write_file_atomic(new_b, "new".to_bytes()), "write new bundle")
+  let b_mtime = w8_mtime(old_b, now)
+  let kept_res = host_upkeep::prune_expired_repo_bundles(w, data, b_mtime + 29L * day)
+  rig_assert(kept_res.length() == 0 && station_sys::lstat_raw(old_b).is_some(), "29d bundle kept")
+  let exp_res = host_upkeep::prune_expired_repo_bundles(w, data, b_mtime + 31L * day)
+  rig_assert(exp_res.length() == 2 && station_sys::lstat_raw(old_b).is_none() && station_sys::lstat_raw(new_b).is_none(), "31d bundles pruned")
+
+  // (3) D120: bare partial clone (--filter=blob:none --no-checkout + core.bare=true) + linked worktree
+  //     compacts cleanly with keep_shared_clone_packs and repack.writeBitmaps=false.
+  let d120_rem = remotes + "/d120.git"
+  let d120_seed = remotes + "/d120-seed"
+  w8_init_repo_with_origin(w, stop, d120_seed, d120_rem)
+  let _ = w8_git(w, stop, d120_rem, ["config", "uploadpack.allowFilter", "true"])
+  let d120_repo = data + "/repos/d120"
+  let _ = w8_git(w, stop, data, ["clone", "-q", "--filter=blob:none", "--no-checkout", "file://" + d120_rem, d120_repo])
+  let _ = w8_git(w, stop, d120_repo, ["config", "user.email", "lin@example.com"])
+  let _ = w8_git(w, stop, d120_repo, ["config", "user.name", "Lin"])
+  let _ = w8_git(w, stop, d120_repo, ["config", "core.bare", "true"])
+  let d120_wt = data + "/sessions/chat/c-d120/workspace/wt"
+  let _ = station_sys::mkdir_p(data + "/sessions/chat/c-d120/workspace")
+  let _ = w8_git(w, stop, d120_repo, ["worktree", "add", "-q", "-b", "local-work", d120_wt])
+  rig_assert(station_sys::write_file_atomic(d120_wt + "/local.txt", "local\n".to_bytes()), "write local.txt")
+  let _ = w8_git(w, stop, d120_wt, ["add", "local.txt"])
+  let _ = w8_git(w, stop, d120_wt, ["commit", "-q", "-m", "local"])
+  let real_git = fn(dir : String, args : Array[String], timeout_ms : Int64, _bg : Bool) -> (Bool, String) {
+    let argv = ["git", "-C", dir]
+    for a in args { argv.push(a) }
+    match host_upkeep::command(w, stop, argv, timeout_ms.to_int()) {
+      Ok(s) => (true, s)
+      Err(e) => (false, e)
+    }
+  }
+  rig_assert(station_jobs::keep_shared_clone_packs(station_jobs::sys_fs(), "d120", d120_repo, true, real_git, now), "D120 partial clone keep_shared_clone_packs succeeds")
+  rig_assert(w8_git(w, stop, d120_repo, ["config", "--local", "--get", "repack.writeBitmaps"]).trim() == "false", "D120 repack.writeBitmaps=false set")
+
+  // (4) relieve_repos_now: nested clone (`AFK-surf/nested-evict`), bundles >14d stale branch BEFORE reclaiming,
+  //     and removes empty namespace parent dir (`AFK-surf`).
+  let db_path = data + "/stillfail.db"
+  let st = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic("Store::open: " + e.message) }
+  let db = st.db
+  let nested = data + "/repos/AFK-surf/nested-evict"
+  w8_init_repo_with_origin(w, stop, nested, remotes + "/nested.git")
+  let _ = w8_git(w, stop, nested, ["remote", "set-url", "origin", "https://github.com/AFK-surf/nested-evict.git"])
+  let _ = w8_git(w, stop, nested, ["checkout", "-q", "-b", "stale-15d"])
+  rig_assert(station_sys::write_file_atomic(nested + "/s.txt", "stale\n".to_bytes()), "write s.txt")
+  let _ = w8_git(w, stop, nested, ["add", "s.txt"])
+  let _ = w8_git(w, stop, nested, ["commit", "-q", "-m", "stale 15d"])
+  let _ = w8_git(w, stop, nested, ["checkout", "-q", "main"])
+  let head_mtime = w8_mtime(nested + "/.git/HEAD", now)
+  let evicted = match host_upkeep::relieve_repos_now(w, stop, db, data, head_mtime + 20L * day, 1000000000000000L) {
+    Ok(xs) => xs
+    Err(e) => panic("relieve_repos_now nested: " + e)
+  }
+  rig_assert(evicted.contains("AFK-surf/nested-evict"), "nested clone evicted after bundling stale branch")
+  rig_assert(station_sys::lstat_raw(nested).is_none(), "nested clone directory removed")
+  rig_assert(station_sys::lstat_raw(data + "/repos/AFK-surf").is_none(), "empty namespace parent dir removed")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+  let _ = (station_jobs::sys_fs().remove_dir_all)(remotes)
+}

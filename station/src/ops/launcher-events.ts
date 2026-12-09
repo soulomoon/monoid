@@ -19,7 +19,7 @@ export type LauncherEventEmit = (level: LauncherEventLevel, message: string, fie
 
 /// The fields said of an event: the launcher's numbers and words of its own (no path, nothing a person wrote).
 const FIELDS = ["kind", "at", "pid", "version", "how", "uptimeMs", "taken", "failures", "heartbeatTimeoutMs", "misses", "probeMs", "retries", "reason", "exitTimeoutMs", "healthAgeMs", "rssBytes", "openFds", "heldMaxMs", "front", "presenceOnline", "relayConflict", "procState", "wchan", "pcpu", "threads", "kernelStack", "mainStack"];
-const ERRORS = new Set(["node_hung_killed", "node_crashed", "front_hung_killed"]);
+const ERRORS = new Set(["node_hung_killed", "node_crashed", "front_hung_killed", "mesh_unready_recover"]);
 
 /// One line of the file: its level, kind and fields; null for one that is not an event.
 export function launcherEventOf(line: string): { level: LauncherEventLevel; kind: string; fields: Record<string, unknown> } | null {

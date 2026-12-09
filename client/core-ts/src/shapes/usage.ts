@@ -16,8 +16,8 @@ export const USAGE_SHAPES: Record<string, Shape> = {
     ["jobs", vec("Job")],
   ], { keepNone: true }),
   AgentRatesView: struct([
-    ["title", "String"], ["total", "String"], ["status", "String"], ["basis", "String"],
-    ["rows", vec("AgentRateRow")], ["more", "String"], ["notes", vec("String")],
+    ["title", "String"], ["total", "String"], ["totalRate", opt("f64"), { skipNone: true }], ["status", "String"], ["basis", "String"],
+    ["rows", vec("AgentRateRow")], ["activeCount", "u32", { default: true }], ["more", "String"], ["notes", vec("String")],
   ], { doc: "The workspace's current estimated model output rate, summed over reached stations; at most 20 session rows.", keepNone: true }),
   AgentRateRow: struct([
     ["key", "String"], ["title", "String"], ["sub", "String"], ["rate", "String"],
@@ -41,7 +41,19 @@ export const USAGE_SHAPES: Record<string, Shape> = {
     ["prices", opt(vec("UsagePriceTable")), { doc: "Each station's own calculation table; absent with older cores." }],
     ["summary", opt("UsageSummary"), { doc: "Everything since counting began, as Codex's usage summary (views/usage-summary.ts); absent where no station\nhas told its history (stations from before)." }],
     ["detailsPreparing", "bool", { default: true, doc: "A station is preparing its recent usage; the totals are still being read." }],
+    ["hasAutoOwner", opt("bool"), { skipNone: true, doc: "At least one automated (`system:auto`) row in the period has a known session owner, so the page can offer the auto-to-owner toggle." }],
+    ["costSplit", opt("UsageCostSplit"), { skipNone: true, doc: "Breakdown of total estimated usage cost into pay-as-you-go API list-price estimates, subscription list-price estimates, and optional other/unknown (not actual provider invoices); absent when empty." }],
   ], { doc: "What the agents of a workspace spent over its last `days` (the `usage` view, client/core-ts/src/views/usage.ts): a few\ntotals (`tiles`), each day's cost split by the people who spent most (`series`, the rest as 其他), and lists of who,\nwhich chats, which accounts and which models spent the most, at the providers' API prices (`basis` says what that\nmeans). `notes`: what is missing or still being read, in lines; `loading` while a station has not answered. The days\nasked and the one picked (`days`, `day`), each subscription's allowance and spending (`accounts`: allowances are the\nprofiles' page's), the most a day cost and the scale's lines (`max`, `ticks`) are the core's (views/usage.ts).", keepNone: true }),
+  UsageCostBucket: struct([
+    ["cost", "f64"],
+    ["costText", "String"],
+    ["calls", "u32", { default: true }],
+  ], { doc: "One billing category's cost total, formatted text, and call count." }),
+  UsageCostSplit: struct([
+    ["api", "UsageCostBucket"],
+    ["subscription", "UsageCostBucket"],
+    ["other", opt("UsageCostBucket"), { skipNone: true, doc: "Deleted/unknown, local-served, or service-account usage; absent when 0 calls and $0." }],
+  ], { doc: "Breakdown of total estimated usage cost into pay-as-you-go API list-price estimates, subscription list-price estimates, and optional other/unknown (not actual provider invoices).", keepNone: true }),
   UsagePricesView: struct([
     ["wait", "ListNote", { doc: "What it still waits on, as every list's first read is drawn (looks.ts waitNote)." }],
     ["prices", opt(vec("UsagePriceTable")), { doc: "Each station's own calculation table." }],
@@ -255,6 +267,7 @@ export const USAGE_SHAPES: Record<string, Shape> = {
     ["tokensText", "String"],
     ["chat", opt("UsageChat")],
     ["topModel", opt("String"), { said: true }],
+    ["billing", opt("String"), { skipNone: true, doc: "Account billing category on `profiles` list items: `api` | `subscription` | `other`." }],
     ["deleted", opt("bool"), { doc: "The chats no station names any more, all of them one row (`key` deleted/all): nothing to open." }],
   ], { doc: "A person, chat, account or model, and what it spent: `share` of the total cost (of the calls, when nothing was\npriced), `detail` its calls and tokens in a line (`callsText`, `tokensText` each alone: 1,204 · 3.2 万). A person's `person` (with `shown`); a chat's page (`chat`), when\nit is still there; an account's `topModel`, the model it used the most tokens of, in words (最多 Opus 5.5)." }),
   UsageChat: struct([

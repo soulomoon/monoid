@@ -27,7 +27,9 @@ import {
   readStreamBounded,
 } from "../src/replica/manifest.ts";
 import { FolderPlace, type Held, type Known, type Own, type Place, handOver, holdsAll, holdsAllLogical, level } from "../src/replica/places.ts";
-import { serve } from "../src/replica/peers.ts";
+import { Refused, bytesOf, withBytes } from "../src/mesh/bus.ts";
+import { oneBytes } from "../src/mesh/files.ts";
+import { PeerPlace, REPLICA_ENCODINGS, serve } from "../src/replica/peers.ts";
 import { ProgramRunner, exportThread } from "../src/replica/runner.ts";
 import { S3Place } from "../src/replica/s3.ts";
 import type { NormalizedS3Target } from "../src/replica/backup-config.ts";
@@ -2253,3 +2255,368 @@ test("Copies tells its export no transcripts are wanted until an S3 target wants
   const held = await new S3Place(s3[0]!).held(HOME, origin);
   assert.ok(held.files.length > 0, "and sent to it");
 });
+
+test("handOver reuses preloaded mine and skips redundant second to.held() when nothing was uploaded", async () => {
+  const origin = sid("e");
+  const gen = "100-eeeeeeee";
+  const batch = "0000000001-0000000001-22222222.ndjson.zst";
+  const f1 = sha256("file-one");
+  const fromPlace = new FolderPlace(dataDir("d132-from"));
+  const toPlace = new FolderPlace(dataDir("d132-to"));
+  await fromPlace.put(HOME, origin, gen, "batch", batch, Buffer.from("batch-data"));
+  await fromPlace.putFile(HOME, origin, f1, Buffer.from("file-one"));
+  const head = makeHead({ origin, gen, batches: [batch], files: { [f1]: 8 }, to: 1, made: 1000 });
+  await fromPlace.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(head)));
+
+  let toHeldCalls = 0;
+  const wrappedTo: Place = {
+    held: async (ws, orig) => {
+      toHeldCalls++;
+      return toPlace.held(ws, orig);
+    },
+    put: (ws, orig, g, kind, name, bytes) => toPlace.put(ws, orig, g, kind, name, bytes),
+    putFile: (ws, orig, hash, src) => toPlace.putFile(ws, orig, hash, src),
+    drop: (ws, orig, g, b, f, o) => toPlace.drop(ws, orig, g, b, f, o),
+  };
+
+  // First handOver uploads file, batch, and head -> must re-verify via second to.held() call.
+  assert.equal(await handOver(fromPlace, wrappedTo, HOME, origin), true);
+  assert.equal(toHeldCalls, 2, "uploading handOver must perform post-upload to.held() verification");
+
+  // Second handOver sees destination already caught up -> 0 uploads -> skips redundant second to.held().
+  toHeldCalls = 0;
+  const preloaded = await fromPlace.heldStrict(HOME, origin);
+  let fromStrictCalls = 0;
+  const origStrict = fromPlace.heldStrict.bind(fromPlace);
+  fromPlace.heldStrict = async (ws, orig) => {
+    fromStrictCalls++;
+    return origStrict(ws, orig);
+  };
+  assert.equal(await handOver(fromPlace, wrappedTo, HOME, origin, { mine: preloaded }), true);
+  assert.equal(toHeldCalls, 1, "no-op handOver must not call to.held() a second time");
+  assert.equal(fromStrictCalls, 0, "handOver with preloaded mine must not re-run from.heldStrict()");
+
+  // Unverified preloaded mine must still be rejected immediately without calling to.held().
+  toHeldCalls = 0;
+  assert.equal(
+    await handOver(fromPlace, wrappedTo, HOME, origin, { mine: { ...preloaded, hasUnverifiedHead: true } }),
+    false,
+  );
+  assert.equal(toHeldCalls, 0, "unverified preloaded mine must fail closed before to.held()");
+
+  // No-op conflict (destination has same-to conflicting head and nothing uploaded) still returns false with 1 to.held().
+  const conflictTo = new FolderPlace(dataDir("d132-conflict-to"));
+  const otherBatch = "0000000001-0000000001-33333333.ndjson.zst";
+  await conflictTo.put(HOME, origin, gen, "batch", otherBatch, Buffer.from("other"));
+  await conflictTo.put(HOME, origin, gen, "batch", batch, Buffer.from("batch-data"));
+  await conflictTo.putFile(HOME, origin, f1, Buffer.from("file-one"));
+  const conflictHead = makeHead({ origin, gen, batches: [otherBatch], files: { [f1]: 8 }, to: 1, made: 1001 });
+  await conflictTo.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(conflictHead)));
+  let conflictHeldCalls = 0;
+  const wrappedConflict: Place = {
+    held: async (ws, orig) => {
+      conflictHeldCalls++;
+      return conflictTo.held(ws, orig);
+    },
+    put: (ws, orig, g, kind, name, bytes) => conflictTo.put(ws, orig, g, kind, name, bytes),
+    putFile: (ws, orig, hash, src) => conflictTo.putFile(ws, orig, hash, src),
+    drop: (ws, orig, g, b, f, o) => conflictTo.drop(ws, orig, g, b, f, o),
+  };
+  assert.equal(await handOver(fromPlace, wrappedConflict, HOME, origin, { mine: preloaded }), false);
+  assert.equal(conflictHeldCalls, 1, "no-op conflicting handOver returns false with 1 to.held()");
+});
+
+test("unfinishedGenCovered: approves handover only when target holds a whole same-gen head covering every orphan batch", async () => {
+  const origin = sid("b");
+  const gen = "1-00000010";
+  const otherGen = "2-00000020";
+  const b1 = "0000000001-0000000010-11111111.ndjson.zst";
+  const b2 = "0000000011-0000000020-22222222.ndjson.zst";
+  const folded = "0000000001-0000000030-33333333.ndjson.zst";
+  const behind = "0000000001-0000000015-44444444.ndjson.zst";
+
+  // Source has unfinished generation: orphan batches on disk, NO head.json.
+  const fromPlace = new FolderPlace(dataDir("unfinished-from"));
+  await fromPlace.put(HOME, origin, gen, "batch", b1, Buffer.from("batch-1"));
+  await fromPlace.put(HOME, origin, gen, "batch", b2, Buffer.from("batch-2"));
+  const mine = await fromPlace.heldStrict(HOME, origin);
+  assert.equal(mine.gens.length, 1);
+  assert.equal(mine.gens[0]!.head, null);
+  assert.equal(mine.gens[0]!.batches.length, 2);
+
+  // Case A: empty target -> MUST NOT approve.
+  const emptyTo = new FolderPlace(dataDir("unfinished-empty-to"));
+  assert.equal(holdsAll(mine, await emptyTo.held(HOME, origin)), false);
+  assert.equal(await holdsAllLogical(mine, await emptyTo.held(HOME, origin)), false);
+  assert.equal(await handOver(fromPlace, emptyTo, HOME, origin), false);
+
+  // Case B: target has whole published head for same gen, but to=15 < orphan max batch to=20 -> MUST NOT approve.
+  const behindTo = new FolderPlace(dataDir("unfinished-behind-to"));
+  await behindTo.put(HOME, origin, gen, "batch", behind, Buffer.from("behind"));
+  await behindTo.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(makeHead({ origin, gen, batches: [behind], to: 15 }))));
+  assert.equal(holdsAll(mine, await behindTo.held(HOME, origin)), false);
+  assert.equal(await holdsAllLogical(mine, await behindTo.held(HOME, origin)), false);
+  assert.equal(await handOver(fromPlace, behindTo, HOME, origin), false);
+
+  // Case C: target has published head with to=30, but is missing one of its own head.batches -> MUST NOT approve.
+  const brokenTo = new FolderPlace(dataDir("unfinished-broken-to"));
+  await brokenTo.put(HOME, origin, gen, "batch", folded, Buffer.from("folded"));
+  await brokenTo.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(makeHead({ origin, gen, batches: [folded], to: 30 }))));
+  rmSync(join(brokenTo.dir(HOME, origin), gen, "log", folded));
+  assert.equal(holdsAll(mine, await brokenTo.held(HOME, origin)), false);
+  assert.equal(await holdsAllLogical(mine, await brokenTo.held(HOME, origin)), false);
+  assert.equal(await handOver(fromPlace, brokenTo, HOME, origin), false);
+
+  // Case D: target has whole published head with to=100, but for a DIFFERENT gen -> MUST NOT approve.
+  const diffGenTo = new FolderPlace(dataDir("unfinished-diffgen-to"));
+  const otherBatch = "0000000001-0000000100-55555555.ndjson.zst";
+  await diffGenTo.put(HOME, origin, otherGen, "batch", otherBatch, Buffer.from("other-gen"));
+  await diffGenTo.put(HOME, origin, otherGen, "head", "head.json", Buffer.from(JSON.stringify(makeHead({ origin, gen: otherGen, batches: [otherBatch], to: 100 }))));
+  assert.equal(holdsAll(mine, await diffGenTo.held(HOME, origin)), false);
+  assert.equal(await holdsAllLogical(mine, await diffGenTo.held(HOME, origin)), false);
+  assert.equal(await handOver(fromPlace, diffGenTo, HOME, origin), false);
+
+  // Case E: target has whole published head for SAME gen with folded batch (different hash, not referencing b1/b2) -> MUST NOT approve!
+  const foldedTo = new FolderPlace(dataDir("unfinished-folded-to"));
+  await foldedTo.put(HOME, origin, gen, "batch", folded, Buffer.from("folded"));
+  await foldedTo.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(makeHead({ origin, gen, batches: [folded], to: 30 }))));
+  assert.equal(holdsAll(mine, await foldedTo.held(HOME, origin)), false);
+  assert.equal(await holdsAllLogical(mine, await foldedTo.held(HOME, origin)), false);
+  assert.equal(await handOver(fromPlace, foldedTo, HOME, origin), false);
+
+  // Case F: target has same-named orphan files on disk NOT referenced by target head -> MUST NOT approve!
+  const unrefTo = new FolderPlace(dataDir("unfinished-unref-to"));
+  await unrefTo.put(HOME, origin, gen, "batch", behind, Buffer.from("behind"));
+  await unrefTo.put(HOME, origin, gen, "batch", b1, Buffer.from("batch-1"));
+  await unrefTo.put(HOME, origin, gen, "batch", b2, Buffer.from("batch-2"));
+  await unrefTo.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(makeHead({ origin, gen, batches: [behind], to: 15 }))));
+  assert.equal(holdsAll(mine, await unrefTo.held(HOME, origin)), false);
+  assert.equal(await holdsAllLogical(mine, await unrefTo.held(HOME, origin)), false);
+  assert.equal(await handOver(fromPlace, unrefTo, HOME, origin), false);
+
+  // Case G: target has partial: true head referencing exact b1, b2 -> MUST NOT approve!
+  const partialTo = new FolderPlace(dataDir("unfinished-partial-to"));
+  await partialTo.put(HOME, origin, gen, "batch", b1, Buffer.from("batch-1"));
+  await partialTo.put(HOME, origin, gen, "batch", b2, Buffer.from("batch-2"));
+  await partialTo.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(makeHead({ origin, gen, batches: [b1, b2], to: 20, partial: true }))));
+  assert.equal(holdsAll(mine, await partialTo.held(HOME, origin)), false);
+  assert.equal(await holdsAllLogical(mine, await partialTo.held(HOME, origin)), false);
+  assert.equal(await handOver(fromPlace, partialTo, HOME, origin), false);
+
+  // Case H: target has complete non-partial head directly referencing exact batches b1, b2 -> APPROVES!
+  const coveredTo = new FolderPlace(dataDir("unfinished-covered-to"));
+  await coveredTo.put(HOME, origin, gen, "batch", b1, Buffer.from("batch-1"));
+  await coveredTo.put(HOME, origin, gen, "batch", b2, Buffer.from("batch-2"));
+  await coveredTo.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(makeHead({ origin, gen, batches: [b1, b2], to: 20 }))));
+  assert.equal(holdsAll(mine, await coveredTo.held(HOME, origin)), true);
+  assert.equal(await holdsAllLogical(mine, await coveredTo.held(HOME, origin)), true);
+  assert.equal(await handOver(fromPlace, coveredTo, HOME, origin), true);
+});
+
+test("PeerPlace + serve negotiate zstd wire compression, preserve legacy/rollback compat, and reject malformed/disallowed encodings", async () => {
+  const origin = sid("c");
+  const peer = sid("d");
+  const gen = "1-00000001";
+  const batch = "0000000001-0000000005-aaaaaaaa.ndjson.zst";
+  const serverDir = dataDir("wire-zstd-server");
+  const serverPlace = new FolderPlace(serverDir);
+
+  // Build a realistic large head (>= 10 KB) with 200 files so zstd clearly beats raw JSON.
+  const files: Record<string, number> = {};
+  for (let i = 0; i < 200; i++) files[hex64(`f${i.toString(16).padStart(4, "0")}`)] = 100 + i;
+  const bigHead = makeHead({ origin, gen, batches: [batch], files, to: 5, made: 5000 });
+  const rawHeadBuf = Buffer.from(JSON.stringify(bigHead));
+  assert.ok(rawHeadBuf.length > 10_000, `expected >10KB head, got ${rawHeadBuf.length}`);
+
+  await serverPlace.put(HOME, origin, gen, "batch", batch, Buffer.from("batch-bytes"));
+  await serverPlace.put(HOME, origin, gen, "head", "head.json", rawHeadBuf);
+
+  let lastHelloEncodings: string[] | undefined;
+  const handler = serve({
+    place: serverPlace,
+    inWorkspace: () => true,
+    hello: (_p, _ws, _f, _a, enc) => {
+      lastHelloEncodings = enc;
+      return [];
+    },
+    chat: async () => ({
+      v: VERSION,
+      origin,
+      workspace: HOME,
+      gen,
+      name: "laptop",
+      made: 5000,
+      to: 5,
+      earlier: 0,
+      thread: { id: 1, key: "t1", title: "x".repeat(4000) } as any,
+      entries: [],
+      letters: [],
+      sessions: [],
+      turns: [],
+      marks: [],
+      files: [],
+    }) as any,
+  });
+
+  const wireLog: { method: string; reqEncoding?: unknown; resEncoding?: unknown; resBytes?: number; reqBytes?: number }[] = [];
+  const ask = async (_station: string, req: any) => {
+    const reqBytes = bytesOf(req);
+    const reqCopy = JSON.parse(JSON.stringify(req));
+    let reqLen: number | undefined;
+    const reqWithBytes = reqBytes === null ? reqCopy : await (async () => {
+      const chunks: Buffer[] = [];
+      for await (const c of reqBytes) chunks.push(c);
+      const buf = Buffer.concat(chunks);
+      reqLen = buf.length;
+      return withBytes(reqCopy, oneBytes(buf));
+    })();
+    const res = await handler(peer, reqWithBytes, HOME);
+    const resBytes = bytesOf(res);
+    let resLen: number | undefined;
+    const resCopy = JSON.parse(JSON.stringify(res));
+    const out = resBytes === null ? resCopy : await (async () => {
+      const chunks: Buffer[] = [];
+      for await (const c of resBytes) chunks.push(c);
+      const buf = Buffer.concat(chunks);
+      resLen = buf.length;
+      return withBytes(resCopy, oneBytes(buf));
+    })();
+    wireLog.push({ method: req.method, reqEncoding: req.encoding, resEncoding: res?.encoding, resBytes: resLen, reqBytes: reqLen });
+    return out;
+  };
+
+  // 1. New client <-> New server: held, list, chat, and put("head") all negotiate zstd and compress.
+  let learnedZstd: boolean | undefined;
+  const client = new PeerPlace(peer, ask, { onZstd: (v) => { learnedZstd = v; } });
+  const held = await client.held(HOME, origin);
+  assert.equal(learnedZstd, true);
+  assert.equal(held.gens[0]?.head?.to, 5);
+  assert.equal(Object.keys(held.gens[0]?.head?.files ?? {}).length, 200);
+  const heldLog = wireLog.at(-1)!;
+  assert.equal(heldLog.resEncoding, "zstd");
+  assert.ok((heldLog.resBytes ?? Infinity) < rawHeadBuf.length * 0.7, `expected zstd held <70% raw: ${heldLog.resBytes} vs ${rawHeadBuf.length}`);
+
+  const list = await client.origins(HOME);
+  assert.equal(list.length, 1);
+  assert.equal(wireLog.at(-1)!.resEncoding, "zstd");
+
+  const chatCopy = await client.chat(HOME, origin, 1);
+  assert.equal(typeof chatCopy, "object");
+  assert.equal(wireLog.at(-1)!.resEncoding, "zstd");
+
+  // Put updated head (to=6) -> compressed on wire, stored compact on disk.
+  const nextHead = makeHead({ origin, gen, batches: [batch], files, to: 6, made: 6000 });
+  const nextRaw = Buffer.from(JSON.stringify(nextHead));
+  await client.put(HOME, origin, gen, "head", "head.json", nextRaw);
+  const putLog = wireLog.at(-1)!;
+  assert.equal(putLog.reqEncoding, "zstd");
+  assert.ok((putLog.reqBytes ?? Infinity) < nextRaw.length * 0.7, `expected zstd put <70% raw: ${putLog.reqBytes} vs ${nextRaw.length}`);
+  const storedRaw = readFileSync(join(serverPlace.dir(HOME, origin), gen, "head.json"), "utf8");
+  assert.ok(!storedRaw.includes("\n "), "stored head.json must be compact JSON without pretty-print indentation");
+  assert.equal(JSON.parse(storedRaw).to, 6);
+
+  // 2. Legacy client (no acceptEncoding) <-> New server: receives raw JSON without encoding header.
+  const legacyHeldRes = await handler(peer, { method: "replica.held", workspace: HOME, origin, whole: true }, HOME);
+  assert.equal(legacyHeldRes.encoding, undefined);
+  assert.deepEqual(legacyHeldRes.encodings, [...REPLICA_ENCODINGS]);
+
+  // 3. Rolled-back peer (hello without encodings -> server passes [], and held without encodings clears client zstd).
+  await handler(peer, { method: "replica.hello", workspace: HOME, formerly: [], acceptCopies: true }, HOME);
+  assert.deepEqual(lastHelloEncodings, []);
+
+  let rollbackZstd: boolean | undefined = true;
+  const legacyServerAsk = async (_station: string, req: any) => {
+    if (req.method === "replica.held") {
+      // Simulates an old/rolled-back server that ignores acceptEncoding and omits `encodings`.
+      const raw = Buffer.from(JSON.stringify(await serverPlace.held(HOME, origin)));
+      return withBytes({ size: raw.length }, oneBytes(raw));
+    }
+    if (req.method === "replica.put") {
+      assert.equal(req.encoding, undefined, "client must NOT send zstd encoding to a rolled-back server");
+      return { ok: true };
+    }
+    return {};
+  };
+  const rolledBackClient = new PeerPlace(peer, legacyServerAsk, { zstd: true, onZstd: (v) => { rollbackZstd = v; } });
+  await rolledBackClient.held(HOME, origin);
+  assert.equal(rollbackZstd, false, "held() from legacy/rolled-back server must clear zstd capability");
+  await rolledBackClient.put(HOME, origin, gen, "head", "head.json", nextRaw);
+
+  // 3b. P1-3 regression: warm Known + cached zstd=true where server rolls back BEFORE the next put("head")
+  // (no intervening hello/held). PeerPlace.put("head") must invalidate zstd and retry uncompressed ONCE in-place!
+  for (const rejectMode of ["unsupported", "legacy_parse"] as const) {
+    let warmZstd = true;
+    const putEncodings: (string | undefined)[] = [];
+    const rollbackOnPutAsk = async (_to: string, req: any) => {
+      if (req.method === "replica.put" && req.kind === "head") {
+        putEncodings.push(req.encoding);
+        const stream = bytesOf(req);
+        if (stream !== null) {
+          for await (const _ of stream) {
+            // drain stream
+          }
+        }
+        if (req.encoding === "zstd") {
+          throw new Refused(rejectMode === "unsupported" ? "unsupported replica encoding" : "not a head of this copy");
+        }
+        return { ok: true };
+      }
+      throw new Error(`unexpected method ${req.method}`);
+    };
+    const warmClient = new PeerPlace(peer, rollbackOnPutAsk, { zstd: true, onZstd: (v) => { warmZstd = v; } });
+    await warmClient.put(HOME, origin, gen, "head", "head.json", nextRaw);
+    assert.deepEqual(putEncodings, ["zstd", undefined], `put(head) must retry raw once on ${rejectMode}`);
+    assert.equal(warmZstd, false, `put(head) rollback fallback must clear peerZstd on ${rejectMode}`);
+    // Subsequent put("head") goes straight uncompressed without wasted zstd attempt.
+    await warmClient.put(HOME, origin, gen, "head", "head.json", nextRaw);
+    assert.deepEqual(putEncodings, ["zstd", undefined, undefined], `subsequent put(head) must stay raw after ${rejectMode}`);
+  }
+
+  // 4. Security/validation: corrupt zstd, unsupported encoding, and zstd on batch/file are all Refused.
+  await assert.rejects(
+    handler(peer, withBytes({ method: "replica.put", workspace: HOME, origin, gen, kind: "head", name: "head.json", encoding: "zstd" }, oneBytes(Buffer.from("not-valid-zstd"))), HOME),
+    Refused,
+  );
+  await assert.rejects(
+    handler(peer, withBytes({ method: "replica.put", workspace: HOME, origin, gen, kind: "head", name: "head.json", encoding: "gzip" }, oneBytes(nextRaw)), HOME),
+    Refused,
+  );
+  await assert.rejects(
+    handler(peer, withBytes({ method: "replica.put", workspace: HOME, origin, gen, kind: "batch", name: batch, encoding: "zstd" }, oneBytes(zstdCompressSync(Buffer.from("x")))), HOME),
+    Refused,
+  );
+  await assert.rejects(
+    handler(peer, withBytes({ method: "replica.put", workspace: HOME, origin, kind: "file", name: hex64("1"), encoding: "zstd" }, oneBytes(zstdCompressSync(Buffer.from("x")))), HOME),
+    Refused,
+  );
+
+  // 5. P0-2 regression: guardWrite MUST be held while streaming `bytes` in replica.put (raw batch and zstd head).
+  let guardDepth = 0;
+  let observedDepthDuringRead = 0;
+  const guardedHandler = serve({
+    place: serverPlace,
+    inWorkspace: () => true,
+    hello: () => [],
+    guardWrite: async (_ws, _orig, fn) => {
+      guardDepth++;
+      try {
+        return await fn();
+      } finally {
+        guardDepth--;
+      }
+    },
+  });
+  const slowBatch = "0000000006-0000000007-bbbbbbbb.ndjson.zst";
+  const slowStream = (async function* () {
+    observedDepthDuringRead = guardDepth;
+    yield Buffer.from("streamed-batch");
+  })();
+  await guardedHandler(
+    peer,
+    withBytes({ method: "replica.put", workspace: HOME, origin, gen, kind: "batch", name: slowBatch }, slowStream),
+    HOME,
+  );
+  assert.equal(observedDepthDuringRead, 1, "guardWrite must wrap byte streaming in replica.put");
+  assert.equal(guardDepth, 0);
+});
+

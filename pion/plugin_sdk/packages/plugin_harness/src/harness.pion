@@ -1,0 +1,793 @@
+// A deterministic host for `monoid-plugin-v1` plugins in tests.
+//
+// It drives any plugin through the same Sans-IO loop a real host runs (invoke, check and perform
+// effects, resume with `OP_ASYNC_COMPLETE`), but every input is controlled: a virtual clock that
+// moves only when a test advances it, timers fired in due order, a mock DNS, mock HTTP routes
+// (with redirects), mock WebSocket servers, an in-memory KV with the manifest's quota, and a
+// secret store. Each effect goes through `plugin_proto`'s policy exactly as on a real host, so a
+// test can show that a plugin is refused what its manifest does not grant.
+//
+// What it records lets tests assert the security properties directly:
+// - `sent`: every request as the remote server saw it (with any injected secret header);
+// - `crossed`: every byte string that went into or came out of the plugin, scanned by
+//   `assert_no_secret_leak` for every secret's plaintext;
+// - `messages`: connect posts with the author and thread the host assigned
+//   (`plugin:<id>:<uid>`, `plugin:<id>:thread:<channel>`);
+// - responses and frames that would carry a secret's plaintext into the plugin are stopped
+//   before delivery (`secret_echo_blocked`), so none crosses even when a server reflects it;
+// - `violations`: every refused effect or broken rule, `code: message`.
+//
+// The plugin is a driver `(op, request) -> answer` over JSON text: a native `Plugin::handle` in
+// unit tests, or a Wasm engine running the built module.
+
+import "plugin_proto" as proto
+
+pub struct HttpRoute {
+  pub method : String
+  pub url : String
+  pub status : Int
+  pub headers : Array[proto::Header]
+  pub body : String
+}
+
+pub struct SentRequest {
+  pub method : String
+  pub url : String
+  pub headers : Array[proto::Header]
+  pub body : String
+}
+
+pub struct PostedMessage {
+  pub author : String
+  pub thread : String
+  pub text : String
+}
+
+pub struct SchedSignal {
+  pub target : String
+  pub key : String
+  pub value : String
+  pub expires_ms : Int64
+}
+
+pub struct WsConn {
+  pub id : Int64
+  pub url : String
+  pub handshake : Array[proto::Header]
+  mut open : Bool
+  pub sent : Array[String]
+}
+
+pub fn WsConn::is_open(self : WsConn) -> Bool {
+  self.open
+}
+
+struct PendingTimer {
+  id : Int64
+  due_ms : Int64
+  seq : Int64
+}
+
+pub struct Outcome {
+  pub result : proto::InvokeResult
+  /// Continuations run (`OP_ASYNC_COMPLETE` calls).
+  pub steps : Int
+}
+
+pub fn Outcome::is_done(self : Outcome) -> Bool {
+  match self.result {
+    proto::InvokeResult::Done(_) => true
+    _ => false
+  }
+}
+
+pub fn Outcome::data(self : Outcome) -> proto::Json {
+  match self.result {
+    proto::InvokeResult::Done(d) => d
+    _ => proto::Json::Null
+  }
+}
+
+pub fn Outcome::error_code(self : Outcome) -> String {
+  match self.result {
+    proto::InvokeResult::Err(code, _) => code
+    _ => ""
+  }
+}
+
+pub let MAX_REDIRECTS : Int = 5
+
+/// Timer callbacks one `advance` runs at most: a plugin re-arming a 0 ms timer is cut there.
+pub let MAX_TIMER_CALLBACKS : Int = 1024
+
+pub struct Harness {
+  pub manifest : proto::Manifest
+  mut driver : (Int, String) -> String
+  pub config : proto::Json
+  mut now : Int64
+  routes : Array[HttpRoute]
+  dns : Map[String, Array[String]]
+  mut default_ip : String
+  secrets : Map[String, String]
+  pub kv : Map[String, String]
+  ws_refused : Array[String]
+  mut next_conn : Int64
+  pub conns : Array[WsConn]
+  timers : Array[PendingTimer]
+  mut timer_seq : Int64
+  pub sent : Array[SentRequest]
+  pub messages : Array[PostedMessage]
+  pub signals : Array[SchedSignal]
+  pub ui_trees : Array[proto::Json]
+  pub ui_patches : Array[proto::Json]
+  pub drafts : Array[String]
+  pub rpcs : Array[(String, proto::Json)]
+  mut rpc_reply : proto::Json
+  pub violations : Array[String]
+  pub crossed : Array[String]
+  mut calls : Int
+  mut stopped : Bool
+  /// The class of the op being served (`Unknown` between calls), for synchronous host imports.
+  mut serving : proto::OpClass
+}
+
+pub fn Harness::new(manifest : proto::Manifest, driver : (Int, String) -> String) -> Harness {
+  Harness::{
+    manifest,
+    driver,
+    config: proto::obj([]),
+    now: 1700000000000L,
+    routes: [],
+    dns: Map([]),
+    default_ip: "93.184.216.34",
+    secrets: Map([]),
+    kv: Map([]),
+    ws_refused: [],
+    next_conn: 1L,
+    conns: [],
+    timers: [],
+    timer_seq: 0L,
+    sent: [],
+    messages: [],
+    signals: [],
+    ui_trees: [],
+    ui_patches: [],
+    drafts: [],
+    rpcs: [],
+    rpc_reply: proto::Json::Null,
+    violations: [],
+    crossed: [],
+    calls: 0,
+    stopped: false,
+    serving: proto::OpClass::Unknown,
+  }
+}
+
+/// Builds a harness from manifest text; panics on an invalid manifest (tests only).
+pub fn Harness::of_text(manifest_text : String, driver : (Int, String) -> String) -> Harness {
+  match proto::parse_manifest(manifest_text) {
+    Ok(m) => Harness::new(m, driver)
+    Err(issues) => {
+      let sb = StringBuilder::new()
+      for i in issues {
+        sb.write_string(i.path + " [" + i.code + "] " + i.message + "; ")
+      }
+      panic("invalid manifest: " + sb.to_string())
+    }
+  }
+}
+
+// ---- the test clock and fixtures ----
+
+pub fn Harness::now_ms(self : Harness) -> Int64 {
+  self.now
+}
+
+pub fn Harness::set_now(self : Harness, ms : Int64) -> Unit {
+  self.now = ms
+}
+
+/// Invocations made so far (every op, continuations included).
+pub fn Harness::calls(self : Harness) -> Int {
+  self.calls
+}
+
+pub fn Harness::route(self : Harness, method : String, url : String, status : Int, body : String) -> Unit {
+  self.routes.push(HttpRoute::{ method, url, status, headers: [], body })
+}
+
+pub fn Harness::route_with(self : Harness, r : HttpRoute) -> Unit {
+  self.routes.push(r)
+}
+
+pub fn Harness::redirect(self : Harness, method : String, url : String, status : Int, location : String) -> Unit {
+  self.routes.push(HttpRoute::{ method, url, status, headers: [proto::Header::{ name: "Location", value: location }], body: "" })
+}
+
+/// What `host` resolves to; unnamed hosts resolve to one public address.
+pub fn Harness::resolve(self : Harness, host : String, ips : Array[String]) -> Unit {
+  self.dns.set(host, ips)
+}
+
+/// Stores a secret's value; a value shorter than `MIN_SECRET_BYTES` (or holding CR, LF, NUL)
+/// is refused, as a real host refuses it.
+pub fn Harness::set_secret(self : Harness, key : String, value : String) -> Result[Unit, proto::PolicyError] {
+  proto::check_secret_value(value)?
+  self.secrets.set(key, value)
+  Ok(())
+}
+
+fn Harness::secret_values(self : Harness) -> Array[String] {
+  let out : Array[String] = []
+  for k in self.secrets.keys() {
+    out.push(self.secrets.get(k).unwrap_or(""))
+  }
+  out
+}
+
+/// Replaces the plugin (a test whose driver calls `host_import` builds the harness first).
+pub fn Harness::set_driver(self : Harness, driver : (Int, String) -> String) -> Unit {
+  self.driver = driver
+}
+
+pub fn Harness::refuse_ws(self : Harness, url : String) -> Unit {
+  self.ws_refused.push(url)
+}
+
+pub fn Harness::reply_rpc_with(self : Harness, payload : proto::Json) -> Unit {
+  self.rpc_reply = payload
+}
+
+pub fn Harness::conn(self : Harness, id : Int64) -> Option[WsConn] {
+  for c in self.conns {
+    if c.id == id {
+      return Some(c)
+    }
+  }
+  None
+}
+
+/// The remote server drops connection `id`.
+pub fn Harness::drop_conn(self : Harness, id : Int64) -> Unit {
+  for c in self.conns {
+    if c.id == id {
+      c.open = false
+    }
+  }
+}
+
+pub fn Harness::open_conns(self : Harness) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for c in self.conns {
+    if c.open {
+      out.push(c.id)
+    }
+  }
+  out
+}
+
+pub fn Harness::pending_timers(self : Harness) -> Int {
+  self.timers.length()
+}
+
+fn Harness::violate(self : Harness, code : String, message : String) -> Unit {
+  // Diagnostics never keep a secret either.
+  self.violations.push(proto::redact_secrets(self.secret_values(), code + ": " + message))
+}
+
+pub fn Harness::has_violation(self : Harness, code : String) -> Bool {
+  for v in self.violations {
+    if v.starts_with(code + ":") {
+      return true
+    }
+  }
+  false
+}
+
+// ---- driving ----
+
+fn with_fields(req : proto::Json, extra : Array[(String, proto::Json)]) -> proto::Json {
+  let fields : Array[(String, proto::Json)] = []
+  match req {
+    proto::Json::Obj(fs) => {
+      for f in fs {
+        let mut replaced = false
+        for e in extra {
+          if e.0 == f.0 {
+            replaced = true
+          }
+        }
+        if !replaced {
+          fields.push(f)
+        }
+      }
+    }
+    _ => ()
+  }
+  for e in extra {
+    fields.push(e)
+  }
+  proto::Json::Obj(fields)
+}
+
+fn Harness::invoke_raw(self : Harness, op : Int, req : proto::Json) -> String {
+  let text = proto::json_text(req)
+  // The last gate before the plugin: nothing holding a secret is handed to it, whatever path it
+  // came by (read unescaped and as sent).
+  if proto::json_echoes_secret(self.secret_values(), req) || proto::echoes_secret(self.secret_values(), text) {
+    self.violate("secret_echo_blocked", "a request carrying a secret was not delivered")
+    return proto::result_text(proto::InvokeResult::Err("secret_echo_blocked", "request withheld"))
+  }
+  self.crossed.push(text)
+  self.calls = self.calls + 1
+  let answer = (self.driver)(op, text)
+  self.crossed.push(answer)
+  answer
+}
+
+fn Harness::envelope(self : Harness, op : Int, req : proto::Json) -> proto::Json {
+  match proto::op_class(op) {
+    // Schedule hooks get no clock and no configuration: they must decide from the request alone.
+    proto::OpClass::Sched => req
+    proto::OpClass::Connect => {
+      let conns : Array[proto::Json] = []
+      for id in self.open_conns() {
+        conns.push(proto::Json::Int(id))
+      }
+      with_fields(req, [("nowMs", proto::Json::Int(self.now)), ("config", self.config), ("wsConns", proto::Json::Arr(conns))])
+    }
+    _ => with_fields(req, [("nowMs", proto::Json::Int(self.now)), ("config", self.config)])
+  }
+}
+
+/// Invokes `op` with `req` and runs its continuations to the end.
+pub fn Harness::call(self : Harness, op : Int, req : proto::Json) -> Outcome {
+  let cls = proto::op_class(op)
+  if cls == proto::OpClass::Unknown || cls == proto::OpClass::Async {
+    self.violate("bad_op", "op " + op.to_string() + " is not invokable")
+    return Outcome::{ result: proto::InvokeResult::Err("bad_op", "not invokable"), steps: 0 }
+  }
+  if op == proto::OP_CONNECT_START {
+    self.stopped = false
+  } else if self.stopped && (op == proto::OP_CONNECT_TIMER || op == proto::OP_CONNECT_WS_FRAME) {
+    self.violate("stopped", "the connect is stopped")
+    return Outcome::{ result: proto::InvokeResult::Err("stopped", "the connect is stopped"), steps: 0 }
+  }
+  let out = self.run(cls, op, req)
+  if op == proto::OP_CONNECT_STOP {
+    // A stopped connect gets no timer or frame until it is started again.
+    self.stopped = true
+    self.timers.clear()
+  }
+  out
+}
+
+fn Harness::run(self : Harness, cls : proto::OpClass, op : Int, req : proto::Json) -> Outcome {
+  let outer = self.serving
+  self.serving = cls
+  let out = self.run_loop(cls, op, req)
+  self.serving = outer
+  out
+}
+
+fn Harness::run_loop(self : Harness, cls : proto::OpClass, op : Int, req : proto::Json) -> Outcome {
+  let mut answer = self.invoke_raw(op, self.envelope(op, req))
+  let mut steps = 0
+  while true {
+    let r = match proto::parse_result(answer) {
+      Ok(r) => r
+      Err(e) => {
+        self.violate("bad_result", e)
+        return Outcome::{ result: proto::InvokeResult::Err("bad_result", e), steps }
+      }
+    }
+    let (effects, state) = match r {
+      proto::InvokeResult::Pending(es, st) => (es, st)
+      other => return Outcome::{ result: other, steps }
+    }
+    if cls == proto::OpClass::Sched {
+      self.violate("sched_effects", "a schedule hook answered with effects")
+      return Outcome::{ result: proto::InvokeResult::Err("sched_effects", "schedule hooks are pure"), steps }
+    }
+    let (results, withheld) = proto::withhold_secret_echoes(self.secret_values(), self.perform_all(cls, effects))
+    if withheld > 0 {
+      self.violate("secret_echo_blocked", withheld.to_string() + " result(s) carried a secret and were withheld")
+    }
+    if state.length() == 0 {
+      return Outcome::{ result: proto::InvokeResult::Done(proto::Json::Null), steps }
+    }
+    steps = steps + 1
+    if steps.to_int64() > self.manifest.limits.max_async_steps {
+      self.violate("max_async_steps", "more than " + self.manifest.limits.max_async_steps.to_string() + " continuations")
+      return Outcome::{ result: proto::InvokeResult::Err("max_async_steps", "continuation limit reached"), steps }
+    }
+    let req2 = with_fields(proto::async_request_json(state, results, self.now), [("config", self.config)])
+    answer = self.invoke_raw(proto::OP_ASYNC_COMPLETE, req2)
+  }
+  Outcome::{ result: proto::InvokeResult::Err("unreachable", ""), steps }
+}
+
+/// Moves the clock forward by `ms`, firing every timer that falls due, in due order (ties in the
+/// order they were set), each at its own due time.
+pub fn Harness::advance(self : Harness, ms : Int64) -> Array[Outcome] {
+  let target = self.now + ms
+  let out : Array[Outcome] = []
+  while true {
+    if out.length() >= MAX_TIMER_CALLBACKS {
+      self.violate("timer_storm", "more than " + MAX_TIMER_CALLBACKS.to_string() + " timer callbacks in one advance")
+      break
+    }
+    let mut best = -1
+    for i, t in self.timers {
+      if t.due_ms <= target {
+        if best < 0 || t.due_ms < self.timers[best].due_ms ||
+        (t.due_ms == self.timers[best].due_ms && t.seq < self.timers[best].seq) {
+          best = i
+        }
+      }
+    }
+    if best < 0 {
+      break
+    }
+    let t = self.timers[best]
+    let rest : Array[PendingTimer] = []
+    for i, x in self.timers {
+      if i != best {
+        rest.push(x)
+      }
+    }
+    self.timers.clear()
+    for x in rest {
+      self.timers.push(x)
+    }
+    if t.due_ms > self.now {
+      self.now = t.due_ms
+    }
+    out.push(self.call(proto::OP_CONNECT_TIMER, proto::obj([("timer", proto::Json::Int(t.id))])))
+  }
+  self.now = target
+  out
+}
+
+/// A frame from the remote WebSocket server on connection `conn`.
+pub fn Harness::server_frame(self : Harness, conn : Int64, frame : String) -> Outcome {
+  if proto::echoes_secret(self.secret_values(), frame) {
+    self.violate("secret_echo_blocked", "a frame carrying a secret was not delivered")
+    return Outcome::{ result: proto::InvokeResult::Err("secret_echo_blocked", "frame withheld"), steps: 0 }
+  }
+  self.call(proto::OP_CONNECT_WS_FRAME, proto::obj([("conn", proto::Json::Int(conn)), ("frame", proto::js(frame))]))
+}
+
+// ---- effects ----
+
+fn Harness::perform_all(self : Harness, cls : proto::OpClass, effects : Array[proto::Effect]) -> Array[proto::AsyncResult] {
+  let results : Array[proto::AsyncResult] = []
+  let mut awaiting = 0L
+  for e in effects {
+    let id = proto::effect_id(e)
+    match proto::check_effect(self.manifest, cls, e) {
+      Err(pe) => {
+        self.violate(pe.code, pe.message)
+        if id != 0L {
+          results.push(proto::AsyncResult::Failed(id, pe.code, pe.message))
+        }
+        continue
+      }
+      Ok(_) => ()
+    }
+    if proto::effect_awaits(e) {
+      awaiting = awaiting + 1L
+      if awaiting > self.manifest.limits.max_concurrent_ops {
+        self.violate("concurrency", "more than " + self.manifest.limits.max_concurrent_ops.to_string() + " operations in flight")
+        results.push(proto::AsyncResult::Failed(id, "concurrency", "too many operations in flight"))
+        continue
+      }
+    }
+    let r = self.perform(e)
+    if id != 0L {
+      results.push(r)
+    }
+  }
+  results
+}
+
+fn Harness::kv_bytes(self : Harness, skip : String) -> Int64 {
+  let mut n = 0L
+  for k in self.kv.keys() {
+    if k != skip {
+      n = n + (k.length() + self.kv.get(k).unwrap_or("").length()).to_int64()
+    }
+  }
+  n
+}
+
+fn fail(id : Int64, pe : proto::PolicyError) -> proto::AsyncResult {
+  proto::AsyncResult::Failed(id, pe.code, pe.message)
+}
+
+fn Harness::dns_check(self : Harness, kind : proto::NetKind, u : proto::ParsedUrl) -> Result[Unit, proto::PolicyError] {
+  if u.ip.is_some() {
+    return Ok(())
+  }
+  let ips = self.dns.get(u.host).unwrap_or([self.default_ip])
+  if ips.length() == 0 {
+    return Err(proto::policy_err("dns", "no address for " + u.host))
+  }
+  // Every address must pass: one private answer among public ones is a rebinding attempt.
+  for ip in ips {
+    proto::check_resolved(self.manifest, kind, ip)?
+  }
+  Ok(())
+}
+
+fn Harness::inject(self : Harness, secret_ref : String, u : proto::ParsedUrl, headers : Array[proto::Header]) -> Result[Unit, proto::PolicyError] {
+  if secret_ref.length() == 0 {
+    return Ok(())
+  }
+  let plan = proto::plan_secret(self.manifest, secret_ref, u)?
+  match self.secrets.get(plan.secret_key) {
+    Some(v) => {
+      proto::check_secret_value(v)?
+      headers.push(proto::Header::{ name: plan.header, value: plan.prefix + v })
+      Ok(())
+    }
+    None => Err(proto::policy_err("secret_unset", "secret `" + secret_ref + "` has no value on this host"))
+  }
+}
+
+fn Harness::perform(self : Harness, e : proto::Effect) -> proto::AsyncResult {
+  match e {
+    proto::Effect::HttpRequest(id, method0, url, headers, body0, secret_ref) => {
+      let mut method = method0
+      let mut body = body0
+      let mut u = match proto::check_outbound(self.manifest, proto::NetKind::Http, url) {
+        Ok(u) => u
+        Err(pe) => return fail(id, pe)
+      }
+      let mut hops = 0
+      while true {
+        match self.dns_check(proto::NetKind::Http, u) {
+          Err(pe) => {
+            self.violate(pe.code, pe.message)
+            return fail(id, pe)
+          }
+          Ok(_) => ()
+        }
+        let hs : Array[proto::Header] = []
+        for h in headers {
+          hs.push(h)
+        }
+        match self.inject(secret_ref, u, hs) {
+          Err(pe) => {
+            self.violate(pe.code, pe.message)
+            return fail(id, pe)
+          }
+          Ok(_) => ()
+        }
+        let full = proto::url_text(u)
+        self.sent.push(SentRequest::{ method, url: full, headers: hs, body })
+        let mut found : Option[HttpRoute] = None
+        for r in self.routes {
+          if r.method == method && r.url == full {
+            found = Some(r)
+            break
+          }
+        }
+        let route = match found {
+          Some(r) => r
+          None => return proto::AsyncResult::HttpResponse(id, 404, [], "")
+        }
+        let st = route.status
+        if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
+          let mut loc = ""
+          for h in route.headers {
+            if proto::ascii_lower(h.name) == "location" {
+              loc = h.value
+            }
+          }
+          hops = hops + 1
+          if hops > MAX_REDIRECTS {
+            let pe = proto::policy_err("redirects", "more than " + MAX_REDIRECTS.to_string() + " redirects")
+            self.violate(pe.code, pe.message)
+            return fail(id, pe)
+          }
+          u = match proto::check_redirect(self.manifest, proto::NetKind::Http, u, loc, secret_ref) {
+            Ok(next) => next
+            Err(pe) => {
+              self.violate(pe.code, pe.message)
+              return fail(id, pe)
+            }
+          }
+          if st == 303 {
+            // 303 See Other: fetch the new location with GET and no body (307/308 keep both).
+            method = "GET"
+            body = ""
+          }
+          continue
+        }
+        return proto::AsyncResult::HttpResponse(id, st, route.headers, route.body)
+      }
+      proto::AsyncResult::Failed(id, "unreachable", "")
+    }
+    proto::Effect::WsConnect(id, url, secret_ref) => {
+      let u = match proto::check_outbound(self.manifest, proto::NetKind::Ws, url) {
+        Ok(u) => u
+        Err(pe) => return fail(id, pe)
+      }
+      match self.dns_check(proto::NetKind::Ws, u) {
+        Err(pe) => {
+          self.violate(pe.code, pe.message)
+          return fail(id, pe)
+        }
+        Ok(_) => ()
+      }
+      let hs : Array[proto::Header] = []
+      match self.inject(secret_ref, u, hs) {
+        Err(pe) => {
+          self.violate(pe.code, pe.message)
+          return fail(id, pe)
+        }
+        Ok(_) => ()
+      }
+      let full = proto::url_text(u)
+      for r in self.ws_refused {
+        if r == full {
+          return proto::AsyncResult::Failed(id, "ws_refused", "the server refused the connection")
+        }
+      }
+      let conn = self.next_conn
+      self.next_conn = self.next_conn + 1L
+      self.conns.push(WsConn::{ id: conn, url: full, handshake: hs, open: true, sent: [] })
+      proto::AsyncResult::WsOpened(id, conn)
+    }
+    proto::Effect::WsSend(id, conn, payload) =>
+    match self.conn(conn) {
+      Some(c) =>
+      if c.open {
+        c.sent.push(payload)
+        proto::AsyncResult::Ack(id)
+      } else {
+        proto::AsyncResult::Failed(id, "ws_closed", "connection is closed")
+      }
+      None => proto::AsyncResult::Failed(id, "ws_unknown", "no such connection")
+    }
+    proto::Effect::WsClose(id, conn) =>
+    match self.conn(conn) {
+      Some(c) => {
+        c.open = false
+        proto::AsyncResult::Ack(id)
+      }
+      None => proto::AsyncResult::Failed(id, "ws_unknown", "no such connection")
+    }
+    proto::Effect::SetTimer(id, delay) => {
+      self.timer_seq = self.timer_seq + 1L
+      self.timers.push(PendingTimer::{ id, due_ms: self.now + delay, seq: self.timer_seq })
+      proto::AsyncResult::Ack(id)
+    }
+    proto::Effect::KvGet(id, key) => proto::AsyncResult::KvValue(id, self.kv.get(key))
+    proto::Effect::KvPut(id, key, value) => {
+      match proto::check_kv_op(self.manifest, self.kv_bytes(key), key, value.length()) {
+        Err(pe) => {
+          self.violate(pe.code, pe.message)
+          return fail(id, pe)
+        }
+        Ok(_) => ()
+      }
+      self.kv.set(key, value)
+      proto::AsyncResult::Ack(id)
+    }
+    proto::Effect::KvDel(id, key) => {
+      self.kv.remove(key)
+      proto::AsyncResult::Ack(id)
+    }
+    proto::Effect::EmitConnectMessage(id, uid, thread, text) =>
+    match (proto::connect_author(self.manifest.id, uid), proto::connect_thread(self.manifest.id, thread)) {
+      (Ok(author), Ok(t)) => {
+        self.messages.push(PostedMessage::{ author, thread: t, text })
+        proto::AsyncResult::Ack(id)
+      }
+      (Err(pe), _) => fail(id, pe)
+      (_, Err(pe)) => fail(id, pe)
+    }
+    proto::Effect::EmitSchedSignal(id, target, key, value, ttl) => {
+      self.signals.push(SchedSignal::{ target, key, value, expires_ms: self.now + ttl })
+      proto::AsyncResult::Ack(id)
+    }
+    proto::Effect::UiSetTree(t) => {
+      self.ui_trees.push(t)
+      proto::AsyncResult::Ack(0L)
+    }
+    proto::Effect::UiPatchState(p) => {
+      self.ui_patches.push(p)
+      proto::AsyncResult::Ack(0L)
+    }
+    proto::Effect::UiDraftFollowup(t) => {
+      self.drafts.push(t)
+      proto::AsyncResult::Ack(0L)
+    }
+    proto::Effect::UiStationRpc(id, op, payload) => {
+      self.rpcs.push((op, payload))
+      proto::AsyncResult::RpcReply(id, self.rpc_reply)
+    }
+  }
+}
+
+// ---- synchronous host imports ----
+
+/// Serves a synchronous `monoid` host import the way a host does while running a plugin: only
+/// during an op, and only as `import_allowed_in` allows for that op's class, so a schedule hook
+/// never reads the clock, randomness or KV, even in a plugin whose tools may. Answers the
+/// import's result as text (`now_ms`: the clock; `random_bytes`: deterministic bytes as hex;
+/// `kv_get`: the value or `""`; others: `"0"`).
+pub fn Harness::host_import(self : Harness, name : String, args : Array[String]) -> Result[String, proto::PolicyError] {
+  if self.serving == proto::OpClass::Unknown {
+    return Err(proto::policy_err("no_op", "host imports are served only during an op"))
+  }
+  match proto::import_allowed_in(self.manifest, self.serving, name) {
+    Err(pe) => {
+      self.violate(pe.code, name + ": " + pe.message)
+      return Err(pe)
+    }
+    Ok(_) => ()
+  }
+  let arg = fn(i : Int) -> String { if i < args.length() { args[i] } else { "" } }
+  if name == "now_ms" {
+    return Ok(self.now.to_string())
+  }
+  if name == "random_bytes" {
+    let n = arg(0).to_int().unwrap_or(-1)
+    if n < 0 || n > 1024 {
+      return Err(proto::policy_err("random_len", "random_bytes takes 0..1024"))
+    }
+    let sb = StringBuilder::new()
+    for i in 0..<n {
+      sb.write_string(((i * 37 + 11) & 0xFF).to_string(radix=16))
+    }
+    return Ok(sb.to_string())
+  }
+  if name == "kv_get" {
+    return Ok(self.kv.get(arg(0)).unwrap_or(""))
+  }
+  if name == "kv_put" {
+    proto::check_kv_op(self.manifest, self.kv_bytes(arg(0)), arg(0), arg(1).length())?
+    self.kv.set(arg(0), arg(1))
+    return Ok("0")
+  }
+  if name == "kv_del" {
+    self.kv.remove(arg(0))
+    return Ok("0")
+  }
+  Ok("0")
+}
+
+// ---- assertions ----
+
+/// Fails when any secret's plaintext appears in anything that went into or came out of the
+/// plugin (requests, answers, effects, continuation states).
+pub fn Harness::assert_no_secret_leak(self : Harness) -> Result[Unit, String] {
+  for k in self.secrets.keys() {
+    let v = self.secrets.get(k).unwrap_or("")
+    // As sent, and as JSON escapes it (a secret holding `"` or `\\`).
+    let q = proto::json_quote(v)
+    let escaped = q.slice(1, q.length() - 1)
+    for i, s in self.crossed {
+      if s.contains(v) || s.contains(escaped) {
+        return Err("secret `" + k + "` crossed the plugin boundary (message " + i.to_string() + ")")
+      }
+    }
+  }
+  Ok(())
+}
+
+/// The injected value of header `name` on the `i`-th request the remote side saw.
+pub fn Harness::sent_header(self : Harness, i : Int, name : String) -> Option[String] {
+  if i < 0 || i >= self.sent.length() {
+    return None
+  }
+  for h in self.sent[i].headers {
+    if proto::ascii_lower(h.name) == proto::ascii_lower(name) {
+      return Some(h.value)
+    }
+  }
+  None
+}

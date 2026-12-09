@@ -1,0 +1,988 @@
+import "base_codec"
+import "crypto"
+import "form"
+import "lock"
+import "mesh_door"
+import "station_cloud"
+import "station_mesh"
+import "station_rules_bridge"
+
+// Phase 3 parity closure tests for:
+// - lock-bodies.test.ts (production PersonSync/bodiesSync driver convergence in both orders + off->open + pre-moved GET /lock/logs)
+// - lock-moved.test.ts (waiting moved station & off->reopen kicking open Door via Plane::members_changed)
+// - lock-root-out.test.ts (existing open Door stays open across ~root removal while build floor updates 9144 -> 9244)
+// - lock-root-gone.test.ts (two-station Plane::member_line credential admission divergence after reset_lock)
+// - lock-root-gone-ways.test.ts (two-station A4 unmoved device replacement, B1 reset+repin, B2 reset+new genesis)
+// - lock-forks.test.ts (ASIDE_MOST cap eviction bound + owner disable losing fork race via lock.offer)
+
+fn lpc_sign_ws_entry(ws : String, seq : Int64, prev : String, kind : String, body : form::Json, signer_seed : Bytes) -> form::Json {
+  let (_, raw) = match sign_lock_entry_json(ws, seq, Some(prev), kind, form::json_stringify(body), signer_seed) {
+    Ok(p) => p
+    Err(e) => panic("sign_lock_entry_json failed: " + e)
+  }
+  match form::parse_json(raw) { Ok(j) => j; Err(_) => panic("parse signed entry failed") }
+}
+
+fn lpc_must_state(opt : Option[lock::LockState], label : String) -> lock::LockState {
+  match opt { Some(s) => s; None => panic("expected LockState: " + label) }
+}
+
+fn lpc_must_viewer(opt : Option[Viewer], label : String) -> Viewer {
+  match opt { Some(v) => v; None => panic("expected Viewer: " + label) }
+}
+
+fn lpc_must_kept(opt : Option[station_cloud::KeptLock], label : String) -> station_cloud::KeptLock {
+  match opt { Some(k) => k; None => panic("expected KeptLock: " + label) }
+}
+
+fn lpc_is_waiting(store : station_cloud::CloudStore, now_d : Double) -> Bool {
+  match store.locked(now_d) { Some(l) => l.waiting; None => false }
+}
+
+fn lpc_heard_obj(pairs : Array[(String, Array[String])]) -> Option[form::Json] {
+  let fields : Array[(String, form::Json)] = []
+  for kv in pairs {
+    let ws_arr : Array[form::Json] = []
+    for w in kv.1 { ws_arr.push(form::Json::Str(w)) }
+    fields.push((kv.0, form::Json::Arr(ws_arr)))
+  }
+  Some(form::Json::Obj(fields))
+}
+
+fn lpc_grant_keys_json(grant_seed : Bytes, kid : String) -> String {
+  let pk = match crypto::ed25519_public_key(grant_seed) { Ok(p) => p; Err(_) => panic("pk") }
+  let x = base_codec::base64url_encode(pk)
+  "{\"keys\":[{\"kid\":\"" + kid + "\",\"x\":\"" + x + "\"}]}"
+}
+
+fn lpc_grant_keys_form(grant_seed : Bytes, kid : String) -> form::Json {
+  let pk = match crypto::ed25519_public_key(grant_seed) { Ok(p) => p; Err(_) => panic("pk") }
+  let x = base_codec::base64url_encode(pk)
+  form::Json::Obj([("keys", form::Json::Arr([form::Json::Obj([("kid", form::Json::Str(kid)), ("x", form::Json::Str(x))])]))])
+}
+
+fn lpc_genesis(
+  ws : String,
+  members : Array[form::Json],
+  devices : Array[form::Json],
+  stations : Array[String],
+  owner_seed : Bytes,
+  cloud_keys : form::Json,
+  owner_sub : String = "alice",
+) -> form::Json {
+  let st_arr : Array[form::Json] = []
+  for s in stations { st_arr.push(form::Json::Obj([("key", form::Json::Str(s)), ("name", form::Json::Str("s"))])) }
+  let body = form::Json::Obj([
+    ("owner", form::Json::Str(owner_sub)),
+    ("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])),
+    ("rp_id", form::Json::Str("stillfail.test")),
+    ("cloud_keys", cloud_keys),
+    ("members", form::Json::Arr(members)),
+    ("devices", form::Json::Arr(devices)),
+    ("passkeys", form::Json::Arr([])),
+    ("stations", form::Json::Arr(st_arr)),
+    ("gateways", form::Json::Arr([])),
+  ])
+  let (_, raw) = match sign_lock_entry_json(ws, 0L, None, "genesis", form::json_stringify(body), owner_seed) {
+    Ok(p) => p
+    Err(e) => panic("lpc_genesis sign failed: " + e)
+  }
+  match form::parse_json(raw) { Ok(j) => j; Err(_) => panic("lpc_genesis parse failed") }
+}
+
+fn lpc_hello(
+  grant_seed : Bytes,
+  kid : String,
+  ws : String,
+  sub : String,
+  role : String,
+  ep : String,
+  now : Int64,
+  base_seed : Option[Bytes] = None,
+  person : Option[Array[form::Json]] = None,
+  bodies : Option[Array[form::Json]] = None,
+) -> base_codec::Json {
+  let claims : Array[(String, base_codec::Json)] = [
+    ("iss", base_codec::json_str("stillfail-cloud")),
+    ("sub", base_codec::json_str(sub)),
+    ("email", base_codec::json_str(sub + "@x")),
+    ("name", base_codec::json_str(sub)),
+    ("ws", base_codec::json_str(ws)),
+    ("device", base_codec::json_str(ep)),
+    ("role", base_codec::json_str(role)),
+    ("sid", base_codec::json_str("sid-" + sub)),
+    ("iat", base_codec::json_int64(now - 10L)),
+    ("exp", base_codec::json_int64(now + 3600L)),
+  ]
+  let cred = credential_by(grant_seed, kid, claims)
+  let fields : Array[(String, base_codec::Json)] = [("credential", base_codec::json_str(cred))]
+  let lock_fields : Array[(String, base_codec::Json)] = []
+  match base_seed {
+    Some(bs) => {
+      lock_fields.push(("device", base_codec::json_str(lp_pub_hex(bs))))
+      lock_fields.push(("proof", base_codec::json_str(lp_proof(ws, bs, ep))))
+    }
+    None => ()
+  }
+  match person {
+    Some(ps) => {
+      let arr : Array[base_codec::Json] = []
+      for e in ps { arr.push(station_rules_bridge::form_to_base(e)) }
+      lock_fields.push(("person", base_codec::json_arr(arr)))
+    }
+    None => ()
+  }
+  match bodies {
+    Some(bs) => {
+      let arr : Array[base_codec::Json] = []
+      for b in bs { arr.push(station_rules_bridge::form_to_base(b)) }
+      lock_fields.push(("bodies", base_codec::json_arr(arr)))
+    }
+    None => ()
+  }
+  if lock_fields.length() > 0 {
+    fields.push(("lock", base_codec::json_obj(lock_fields)))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn lpc_open_door(plane : Plane, conn_id : Int64, ep : String, hello : base_codec::Json, secs : Int64) -> Result[Door, mesh_door::Refusal] {
+  let door = Door::{
+    conn: conn_id,
+    device: ep,
+    state: mesh_door::DoorConn::new(conn_id),
+    control: -1L,
+    writing: false,
+    queue: [],
+    viewer: None,
+    lock_id: None,
+    named: "",
+    exp: 0L,
+    iat: 0L,
+    sid: "",
+  }
+  plane.members.doors.set(conn_id, door)
+  match plane.member_line(door, hello, true, secs) {
+    Ok(_) => Ok(door)
+    Err(r) => {
+      let _ = plane.members.doors.remove(conn_id)
+      Err(r)
+    }
+  }
+}
+
+// `provider` "comma": another control plane's stations, which still keep a chain that did not move level among
+// themselves (`lock_cloud_level` is still.fail's own plane's; what its stations do instead is lock_cloud_level_test.pion's).
+fn lpc_cloud_json(ws : String, st_id : String, peers : Array[String], grant_json : String, provider : String = "") -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"origin\":\"http://127.0.0.1\",")
+  if provider != "" { sb.write_string("\"provider\":\"" + provider + "\",") }
+  sb.write_string("\"station\":\"")
+  sb.write_string(st_id)
+  sb.write_string("\",\"workspace\":\"")
+  sb.write_string(ws)
+  sb.write_string("\",\"workspace_name\":\"Team\",\"name\":\"s\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":")
+  sb.write_string(grant_json)
+  sb.write_string(",\"peers\":[")
+  for i in 0..<peers.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string("{\"id\":\"")
+    sb.write_string(peers[i])
+    sb.write_string("\"}")
+  }
+  sb.write_string("],\"revocations\":[]}")
+  sb.to_string()
+}
+
+fn lpc_lock_sync_carry(from : Plane, to : Plane, now : Int64, secs : Int64) -> Int {
+  let ids : Array[Int64] = []
+  for id in from.net.active.keys() { ids.push(id) }
+  let mut carried = 0
+  for id in ids {
+    let q = match from.net.active.get(id) { Some(q) => q; None => continue }
+    let _ = from.net.active.remove(id)
+    let line = q.head.to_string()
+    let env = match base_codec::json_parse(line.slice(0, line.length() - 1)) {
+      Ok(j) => match station_mesh::decode_peer_request(j) { Ok(e) => e; Err(_) => continue }
+      Err(_) => continue
+    }
+    let result = match to.handle_peer_lock_rpc(env.workspace, env.request, now, secs) {
+      Some(Ok(res)) => Ok(PeerAnswer::of(res, None))
+      Some(Err(why)) => Err(why)
+      None => Err("unknown lock method")
+    }
+    match q.answer { Some(r) => { q.answer = None; deliver(r, result) }; None => () }
+    carried = carried + 1
+  }
+  carried
+}
+
+fn lpc_lock_sync_settle(a : Plane, b : Plane, now : Int64, secs : Int64) -> Unit {
+  for _ in 0..<32 {
+    let n = lpc_lock_sync_carry(a, b, now, secs) + lpc_lock_sync_carry(b, a, now, secs)
+    a.drain_lock_sync_replies(now, secs)
+    b.drain_lock_sync_replies(now, secs)
+    if n == 0 && a.net.active.length() == 0 && b.net.active.length() == 0 { return }
+  }
+  panic("lock sync did not settle")
+}
+
+// ── 1. lock-bodies.test.ts closure ──
+
+test "closure lock-bodies: production PersonSync bodiesSync convergence in both orders, off->open sync, and pre-moved GET /lock/logs" {
+  let ws = "ws-closure-bodies"
+  let ws2 = "ws-closure-bodies-2"
+  let now = 1700000200L
+  let now_d = now.to_double()
+  let st0_s = lp_seed(2101)
+  let st1_s = lp_seed(2102)
+  let st2_s = lp_seed(2103)
+  let st0 = lp_pub_hex(st0_s)
+  let st1 = lp_pub_hex(st1_s)
+  let st2 = lp_pub_hex(st2_s)
+  let alice_s = lp_seed(2110)
+  let bob_s = lp_seed(2111)
+  let carol_s = lp_seed(2112)
+  let dan_s = lp_seed(2113)
+  let alice_pk = lp_pub_hex(alice_s)
+  let bob_pk = lp_pub_hex(bob_s)
+  let carol_pk = lp_pub_hex(carol_s)
+  let a_gen = lp_person_genesis("alice", alice_s, "alice")
+  let b_gen = lp_person_genesis("bob", bob_s, "bob")
+  let c_gen = lp_person_genesis("carol", carol_s, "carol")
+  let d_gen = lp_person_genesis("dan", dan_s, "dan")
+  let a_root = station_cloud::hash_of_entry(a_gen)
+  let b_root = station_cloud::hash_of_entry(b_gen)
+  let c_root = station_cloud::hash_of_entry(c_gen)
+  let d_root = station_cloud::hash_of_entry(d_gen)
+
+  let g = lrp_genesis(
+    ws,
+    [lrp_member_j("alice", "owner"), lrp_member_j("bob", "admin"), lrp_member_j("carol", "member")],
+    [lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk), lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk), lrp_device_j(carol_pk, "carol", "ed25519:" + carol_pk)],
+    [st0, st1],
+    alice_s,
+  )
+  let mv = lrp_moved(ws, station_cloud::hash_of_entry(g), a_root, alice_s)
+  let (ae1, ab1) = lp_person_say("alice", alice_s, a_gen, a_gen, 1L, ws, "open", [("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])), ("rp_id", form::Json::Str("stillfail.test")), ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])), ("email", form::Json::Str("alice@x"))], None, lrp_rep("a1", 16))
+  let ab1_h = station_rules_bridge::body_hash(ab1).unwrap_or("")
+  let (ae2, ab2) = lp_person_say("alice", alice_s, a_gen, ae1, 2L, ws, "member", [("sub", form::Json::Str("bob")), ("email", form::Json::Str("bob@x")), ("lock", form::Json::Str(b_root)), ("role", form::Json::Str("admin"))], Some(ab1_h), lrp_rep("a2", 16))
+  let ab2_h = station_rules_bridge::body_hash(ab2).unwrap_or("")
+  let (ae3, ab3) = lp_person_say("alice", alice_s, a_gen, ae2, 3L, ws, "member", [("sub", form::Json::Str("carol")), ("email", form::Json::Str("carol@x")), ("lock", form::Json::Str(c_root)), ("role", form::Json::Str("member"))], Some(ab2_h), lrp_rep("a3", 16))
+  let ab3_h = station_rules_bridge::body_hash(ab3).unwrap_or("")
+  let (ae4, ab4) = lp_person_say("alice", alice_s, a_gen, ae3, 4L, ws, "station", [("key", form::Json::Str(st0))], Some(ab3_h), lrp_rep("a4", 16))
+  let ab4_h = station_rules_bridge::body_hash(ab4).unwrap_or("")
+  let (ae5, ab5) = lp_person_say("alice", alice_s, a_gen, ae4, 5L, ws, "station", [("key", form::Json::Str(st1))], Some(ab4_h), lrp_rep("a5", 16))
+  let ab5_h = station_rules_bridge::body_hash(ab5).unwrap_or("")
+  let (be1, bb_dan) = lp_person_say("bob", bob_s, b_gen, b_gen, 1L, ws, "member", [("sub", form::Json::Str("dan")), ("email", form::Json::Str("dan@x")), ("lock", form::Json::Str(lrp_rep("ef", 32))), ("role", form::Json::Str("member"))], None, lrp_rep("b1", 16))
+
+  // Part A: Production PersonSync driver convergence in BOTH arrival orders (forward & reversed bodies, s0-first & s1-first).
+  for pass in 0..<2 {
+    let mk_plane = fn(dir : String, st_id : String, tag : Int) -> (station_cloud::CloudStore, Plane) {
+      let fs = FaultFs::new()
+      fs.files.set(dir + "/mesh/cloud.json", lpc_cloud_json(ws, st_id, [st0, st1, st2], "{\"keys\":[]}"))
+      let store = station_cloud::CloudStore::open(dir, fs.as_fs())
+      store.peers_current = true
+      match store.keep_lock([g, mv], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic("keep_lock: " + e) }
+      store.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4, ae5]), (b_root, [b_gen, be1]), (c_root, [c_gen])])
+      store.person_chains_heard = lpc_heard_obj([(a_root, [ws]), (b_root, [ws]), (c_root, [ws])])
+      (store, lo_plane(store, tag, st_id, true))
+    }
+    let (s0, p0) = mk_plane("/s0", st0, 2120 + pass * 2)
+    let (s1, p1) = mk_plane("/s1", st1, 2121 + pass * 2)
+    let alice_bs = if pass == 0 { [ab1, ab2, ab3, ab4, ab5] } else { [ab5, ab4, ab3, ab2, ab1] }
+    match lrp_take_bodies(s0, None, alice_bs) { Ok(r) => debug_assert(r.taken == 5, "s0 took 5"); Err(e) => panic(e) }
+    match lrp_take_bodies(s1, None, [bb_dan, ab4, ab5]) { Ok(r) => debug_assert(r.taken == 3, "s1 took 3"); Err(e) => panic(e) }
+    debug_assert(!lpc_is_waiting(s1, now_d), "s1 in force by chain as moved")
+    debug_assert(!lpc_must_state(lrp_locked_state(s1, now_d), "s1 before").members.contains("dan"), "dan not in s1 before bob binding arrives")
+    if pass == 0 {
+      p0.sync_persons_look(1000L, now)
+      pp_settle(p0, p1, false, 1000L, now)
+      p1.sync_persons_look(2000L, now)
+      pp_settle(p0, p1, false, 2000L, now)
+    } else {
+      p1.sync_persons_look(1000L, now)
+      pp_settle(p1, p0, false, 1000L, now)
+      p0.sync_persons_look(2000L, now)
+      pp_settle(p1, p0, false, 2000L, now)
+    }
+    debug_assert(s0.bodies(ws=None).all_entries().length() == 6, "s0 has all 6 bodies")
+    debug_assert(s1.bodies(ws=None).all_entries().length() == 6, "s1 has all 6 bodies")
+    let m0 = lpc_must_state(lrp_locked_state(s0, now_d), "s0 after").members
+    let m1 = lpc_must_state(lrp_locked_state(s1, now_d), "s1 after").members
+    debug_assert(m0.length() == 4 && m0.contains("alice") && m0.contains("bob") && m0.contains("carol") && m0.contains("dan"), "s0 converged to exact 4 members")
+    debug_assert(m1.length() == 4 && m1.contains("alice") && m1.contains("bob") && m1.contains("carol") && m1.contains("dan"), "s1 converged to exact 4 members")
+    let st1_kept = p0.handle_peer_person_rpc(ws, st1, base_codec::json_obj([("method", base_codec::json_str("lock.bodies.kept"))]), 3000L, now)
+    let st1_hs : Array[String] = match st1_kept {
+      Some(Ok(r)) => match base_codec::json_get(r, "hashes") {
+        Some(Arr(a)) => {
+          let out : Array[String] = []
+          for it in a { match it { Str(s) => out.push(s); _ => () } }
+          out
+        }
+        _ => []
+      }
+      _ => []
+    }
+    let bb_dan_h = station_rules_bridge::body_hash(bb_dan).unwrap_or("")
+    debug_assert(st1_hs.length() == 6 && st1_hs.contains(ab1_h) && st1_hs.contains(ab2_h) && st1_hs.contains(ab3_h) && st1_hs.contains(ab4_h) && st1_hs.contains(ab5_h) && st1_hs.contains(bb_dan_h), "st1 gets exact 6 body hashes")
+    let st2_kept = p0.handle_peer_person_rpc(ws, st2, base_codec::json_obj([("method", base_codec::json_str("lock.bodies.kept"))]), 3000L, now)
+    let st2_n = match st2_kept { Some(Ok(r)) => match base_codec::json_get(r, "hashes") { Some(Arr(a)) => a.length(); _ => -1 }; _ => -1 }
+    debug_assert(st2_n == 0, "unlisted st2 receives 0 hashes after convergence")
+
+    // Part B: off -> open propagation over production PersonSync driver (only on pass 0).
+    if pass == 0 {
+      let (ae6, ab_off) = lp_person_say("alice", alice_s, a_gen, ae5, 6L, ws, "off", [], Some(ab5_h), lrp_rep("a6", 16))
+      let ab_off_h = station_rules_bridge::body_hash(ab_off).unwrap_or("")
+      s0.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4, ae5, ae6]), (b_root, [b_gen, be1]), (c_root, [c_gen])])
+      s1.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4, ae5, ae6]), (b_root, [b_gen, be1]), (c_root, [c_gen])])
+      match lrp_take_bodies(s0, None, [ab_off]) { Ok(r) => debug_assert(r.taken == 1, "s0 took off"); Err(e) => panic(e) }
+      debug_assert(s0.locked(now_d).is_none(), "s0 is off")
+      debug_assert(s1.locked(now_d).is_some(), "s1 still on before sync")
+      let st2_off = p0.handle_peer_person_rpc(ws, st2, base_codec::json_obj([("method", base_codec::json_str("lock.bodies.kept"))]), 3500L, now)
+      let st2_off_n = match st2_off { Some(Ok(r)) => match base_codec::json_get(r, "hashes") { Some(Arr(a)) => a.length(); _ => -1 }; _ => -1 }
+      debug_assert(st2_off_n == 0, "unlisted st2 still receives 0 hashes while off")
+      p0.mark_lock_sync_dirty()
+      p0.sync_persons_look(4000L, now)
+      pp_settle(p0, p1, false, 4000L, now)
+      debug_assert(s1.locked(now_d).is_none(), "s1 converged to off via PersonSync")
+
+      let (ae7, ab_open) = lp_person_say("alice", alice_s, a_gen, ae6, 7L, ws, "open", [("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])), ("rp_id", form::Json::Str("stillfail.test")), ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])), ("email", form::Json::Str("alice@x"))], Some(ab_off_h), lrp_rep("a7", 16))
+      s0.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4, ae5, ae6, ae7]), (b_root, [b_gen, be1]), (c_root, [c_gen])])
+      s1.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4, ae5, ae6, ae7]), (b_root, [b_gen, be1]), (c_root, [c_gen])])
+      match lrp_take_bodies(s1, None, [ab_open]) { Ok(r) => debug_assert(r.taken == 1, "s1 took open"); Err(e) => panic(e) }
+      p1.mark_lock_sync_dirty()
+      p1.sync_persons_look(5000L, now)
+      pp_settle(p0, p1, false, 5000L, now)
+      let m0_re = lpc_must_state(lrp_locked_state(s0, now_d), "s0 reopened").members
+      let m1_re = lpc_must_state(lrp_locked_state(s1, now_d), "s1 reopened").members
+      debug_assert(m0_re.length() == 4 && m0_re.contains("alice") && m0_re.contains("bob") && m0_re.contains("carol") && m0_re.contains("dan"), "s0 re-opened with exact 4 members")
+      debug_assert(m1_re.length() == 4 && m1_re.contains("alice") && m1_re.contains("bob") && m1_re.contains("carol") && m1_re.contains("dan"), "s1 stays open with exact 4 members")
+    }
+  }
+
+  // Part C: Pre-moved GET /lock/logs parity (lock-bodies.test.ts:204-228).
+  let p1_e = lpc_sign_ws_entry(ws, 1L, station_cloud::hash_of_entry(g), "person", form::Json::Obj([("sub", form::Json::Str("bob")), ("person", form::Json::Str(b_root))]), bob_s)
+  let p2_e = lpc_sign_ws_entry(ws, 2L, station_cloud::hash_of_entry(p1_e), "person", form::Json::Obj([("sub", form::Json::Str("carol")), ("person", form::Json::Str(c_root))]), carol_s)
+  let fs_pre = FaultFs::new()
+  fs_pre.files.set("/pre/mesh/cloud.json", lpc_cloud_json(ws, st0, [st0, st1], "{\"keys\":[]}"))
+  let c_pre = station_cloud::CloudStore::open("/pre", fs_pre.as_fs())
+  match c_pre.keep_lock([g, p1_e, p2_e], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+  c_pre.set_person_chains([(b_root, [b_gen]), (c_root, [c_gen]), (d_root, [d_gen])])
+  c_pre.person_chains_heard = lpc_heard_obj([(b_root, [ws]), (c_root, [ws]), (d_root, [ws2])])
+  let pl_pre = lrp_plane(c_pre, st0_s, st0)
+  let v_alice = lrp_viewer(ws, "alice", "owner", alice_pk, home=true)
+  let v_bob = lrp_viewer(ws, "bob", "admin", bob_pk, home=true)
+  let v_dan_ws2 = lrp_viewer(ws2, "dan", "member", lp_pub_hex(dan_s), home=false)
+  let parse_log_geneses = fn(body : String) -> Array[String] {
+    let out : Array[String] = []
+    match base_codec::json_parse(body) {
+      Ok(j) => match base_codec::json_get(j, "chains") {
+        Some(Arr(cs)) => {
+          for c in cs {
+            match base_codec::json_get(c, "genesis") { Some(Str(g_s)) => out.push(g_s); _ => () }
+          }
+        }
+        _ => panic("missing chains array in /lock/logs")
+      }
+      Err(_) => panic("invalid JSON from /lock/logs")
+    }
+    out
+  }
+  let (st_a, body_a) = pl_pre.lock_logs_route(v_alice, "GET", now)
+  let gs_a = parse_log_geneses(body_a)
+  debug_assert(st_a == 200 && gs_a.length() == 2 && gs_a.contains(b_root) && gs_a.contains(c_root), "pre-moved /lock/logs returns exact 2 bound chains [bob, carol]")
+  let (st_b, body_b) = pl_pre.lock_logs_route(v_bob, "GET", now)
+  let gs_b = parse_log_geneses(body_b)
+  debug_assert(st_b == 200 && gs_b.length() == 2 && gs_b.contains(b_root) && gs_b.contains(c_root), "bob gets exact 2 bound chains")
+  let (st_d, body_d) = pl_pre.lock_logs_route(v_dan_ws2, "GET", now)
+  let gs_d = parse_log_geneses(body_d)
+  debug_assert(st_d == 200 && gs_d.length() == 0, "other workspace gets exact 0 chains")
+  // Stranger device not named by chain is refused at admission.
+  let stranger_s = lp_seed(2119)
+  let stranger_v = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: "ep-str", home: true, lock_base: Some(lp_pub_hex(stranger_s)), lock_proof: Some(lp_proof(ws, stranger_s, "ep-str")) }
+  debug_assert(lock_role_in(c_pre, stranger_v, "owner", None, person_kept(Map::new()), now).is_err(), "stranger device refused on pre-moved chain")
+  // Station keeping only bob's log omits unkept carol's log.
+  let fs_pre2 = FaultFs::new()
+  fs_pre2.files.set("/pre2/mesh/cloud.json", lpc_cloud_json(ws, st1, [st0, st1], "{\"keys\":[]}"))
+  let c_pre2 = station_cloud::CloudStore::open("/pre2", fs_pre2.as_fs())
+  match c_pre2.keep_lock([g, p1_e, p2_e], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+  c_pre2.set_person_chains([(b_root, [b_gen])])
+  c_pre2.person_chains_heard = lpc_heard_obj([(b_root, [ws])])
+  let pl_pre2 = lrp_plane(c_pre2, st1_s, st1)
+  let (st_a2, body_a2) = pl_pre2.lock_logs_route(v_alice, "GET", now)
+  let gs_a2 = parse_log_geneses(body_a2)
+  debug_assert(st_a2 == 200 && gs_a2.length() == 1 && gs_a2[0] == b_root, "unkept bound log omitted (exact [bob])")
+}
+
+// ── 2. lock-moved.test.ts closure ──
+
+test "closure lock-moved: waiting moved station kicks open Door on members_changed; off->open kicks unlisted Door" {
+  let ws = "ws-closure-moved"
+  let now = 1700000300L
+  let now_d = now.to_double()
+  let grant_s = lp_seed(2200)
+  let grant_json = lpc_grant_keys_json(grant_s, "k1")
+  let grant_form = lpc_grant_keys_form(grant_s, "k1")
+  let st0_s = lp_seed(2201)
+  let st0 = lp_pub_hex(st0_s)
+  let alice_s = lp_seed(2210)
+  let carol_s = lp_seed(2212)
+  let stranger_s = lp_seed(2219)
+  let alice_pk = lp_pub_hex(alice_s)
+  let carol_pk = lp_pub_hex(carol_s)
+  let a_gen = lp_person_genesis("alice", alice_s, "alice")
+  let c_gen = lp_person_genesis("carol", carol_s, "carol")
+  let a_root = station_cloud::hash_of_entry(a_gen)
+  let c_root = station_cloud::hash_of_entry(c_gen)
+
+  let g = lpc_genesis(
+    ws,
+    [lrp_member_j("alice", "owner"), lrp_member_j("carol", "member")],
+    [lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk), lrp_device_j(carol_pk, "carol", "ed25519:" + carol_pk)],
+    [st0],
+    alice_s,
+    grant_form,
+  )
+  let mv = lrp_moved(ws, station_cloud::hash_of_entry(g), a_root, alice_s)
+  let (ae1, ab1) = lp_person_say("alice", alice_s, a_gen, a_gen, 1L, ws, "open", [("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])), ("rp_id", form::Json::Str("stillfail.test")), ("cloud_keys", grant_form), ("email", form::Json::Str("alice@x"))], None, lrp_rep("11", 16))
+  let ab1_h = station_rules_bridge::body_hash(ab1).unwrap_or("")
+  let (ae2, ab2) = lp_person_say("alice", alice_s, a_gen, ae1, 2L, ws, "member", [("sub", form::Json::Str("carol")), ("email", form::Json::Str("carol@x")), ("lock", form::Json::Str(c_root)), ("role", form::Json::Str("member"))], Some(ab1_h), lrp_rep("12", 16))
+  let ab2_h = station_rules_bridge::body_hash(ab2).unwrap_or("")
+  let (ae3, ab3) = lp_person_say("alice", alice_s, a_gen, ae2, 3L, ws, "station", [("key", form::Json::Str(st0))], Some(ab2_h), lrp_rep("13", 16))
+  let ab3_h = station_rules_bridge::body_hash(ab3).unwrap_or("")
+
+  // 1) Station starts unmoved; carol opens a real Door via Plane::member_line.
+  let fs = FaultFs::new()
+  fs.files.set("/m/mesh/cloud.json", lpc_cloud_json(ws, st0, [st0], grant_json))
+  let store = station_cloud::CloudStore::open("/m", fs.as_fs())
+  match store.keep_lock([g], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+  let plane = lrp_plane(store, st0_s, st0)
+  let carol_ep = "ep-carol-1"
+  let hello_c = lpc_hello(grant_s, "k1", ws, "carol", "member", carol_ep, now, base_seed=Some(carol_s))
+  let carol_door = match lpc_open_door(plane, 101L, carol_ep, hello_c, now) { Ok(d) => d; Err(r) => panic("carol should be admitted: " + r.error) }
+  debug_assert(plane.members.doors.contains(101L), "carol door open before moved")
+
+  // 2) Station receives `moved` without alice's root log -> waiting == true -> lock_role_in refuses with NOT_GIVEN_WAITING/lock_station, and members_changed kicks carol's open Door!
+  let watching = [RosterLatch::new(), RosterLatch::new()]
+  for l in watching { plane.members.authority.push(l) }
+  match store.keep_lock([g, mv], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+  debug_assert(lpc_is_waiting(store, now_d), "waiting without root log")
+  match lock_role_in(store, lpc_must_viewer(carol_door.viewer, "carol viewer"), "member", None, person_kept(Map::new()), now) {
+    Err((why, reason)) => debug_assert(why == station_mesh::NOT_GIVEN_WAITING && reason == "lock_station", "waiting refusal must be NOT_GIVEN_WAITING/lock_station, got: " + reason + " / " + why)
+    Ok(_) => panic("waiting moved station must refuse lock_role_in")
+  }
+  match plane.member_gone(carol_door, now) {
+    mesh_door::StreamGuardVerdict::Close(code, reason) => debug_assert(code == 3 && reason == "lock_unconfirmed", "member_gone kicks waiting door with Close(3, lock_unconfirmed)")
+    _ => panic("member_gone must close waiting door")
+  }
+  plane.members_changed(now)
+  // (every part that watches the members' authority is told, a later one never in place of an earlier)
+  for l in watching { if !l.wait_timeout(0L) { panic("a part that watches the lock was not told") } }
+  debug_assert(!plane.members.doors.contains(101L), "waiting moved station MUST kick previously admitted Door on members_changed")
+
+  // 3) Once alice's root log + bodies arrive, waiting clears and alice is admitted via Plane::member_line.
+  store.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3]), (c_root, [c_gen])])
+  match lrp_take_bodies(store, None, [ab1, ab2, ab3]) { Ok(r) => debug_assert(r.taken == 3, "took 3"); Err(e) => panic(e) }
+  debug_assert(!lpc_is_waiting(store, now_d), "waiting cleared after root log + bodies arrive")
+  let alice_ep = "ep-alice-1"
+  let hello_a = lpc_hello(grant_s, "k1", ws, "alice", "owner", alice_ep, now, base_seed=Some(alice_s))
+  let _ = match lpc_open_door(plane, 102L, alice_ep, hello_a, now) { Ok(d) => d; Err(r) => panic("alice should be admitted: " + r.error) }
+  debug_assert(plane.members.doors.contains(102L), "alice door admitted")
+
+  // 4) Alice turns safe mode off -> unlisted stranger opens a Door while off -> Alice re-opens -> members_changed kicks stranger Door!
+  let (ae4, ab_off) = lp_person_say("alice", alice_s, a_gen, ae3, 4L, ws, "off", [], Some(ab3_h), lrp_rep("14", 16))
+  let ab_off_h = station_rules_bridge::body_hash(ab_off).unwrap_or("")
+  store.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4]), (c_root, [c_gen])])
+  match lrp_take_bodies(store, None, [ab_off]) { Ok(r) => debug_assert(r.taken == 1, "took off"); Err(e) => panic(e) }
+  debug_assert(store.locked(now_d).is_none(), "moved workspace is off")
+  let str_ep = "ep-stranger-1"
+  let hello_str = lpc_hello(grant_s, "k1", ws, "carol", "member", str_ep, now, base_seed=Some(stranger_s))
+  let _ = match lpc_open_door(plane, 103L, str_ep, hello_str, now) { Ok(d) => d; Err(r) => panic("stranger admitted while off: " + r.error) }
+  debug_assert(plane.members.doors.contains(103L), "stranger door open while off")
+
+  let (ae5, ab_open) = lp_person_say("alice", alice_s, a_gen, ae4, 5L, ws, "open", [("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])), ("rp_id", form::Json::Str("stillfail.test")), ("cloud_keys", grant_form), ("email", form::Json::Str("alice@x"))], Some(ab_off_h), lrp_rep("15", 16))
+  store.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4, ae5]), (c_root, [c_gen])])
+  match lrp_take_bodies(store, None, [ab_open]) { Ok(r) => debug_assert(r.taken == 1, "took open"); Err(e) => panic(e) }
+  debug_assert(store.locked(now_d).is_some(), "moved workspace re-opened")
+  plane.members_changed(now)
+  debug_assert(!plane.members.doors.contains(103L), "stranger door opened while off MUST be kicked on re-open")
+  debug_assert(plane.members.doors.contains(102L), "alice door stays open")
+}
+
+// ── 3. lock-root-out.test.ts closure ──
+
+test "closure lock-root-out: existing open Door stays open across ~root removal while build floor updates 9144 -> 9244" {
+  let ws = "ws-closure-rootout"
+  let now = 1700000400L
+  let now_d = now.to_double()
+  let grant_s = lp_seed(2300)
+  let grant_json = lpc_grant_keys_json(grant_s, "k1")
+  let grant_form = lpc_grant_keys_form(grant_s, "k1")
+  let st0_s = lp_seed(2301)
+  let st0 = lp_pub_hex(st0_s)
+  let alice_s = lp_seed(2310)
+  let bob_s = lp_seed(2311)
+  let alice_pk = lp_pub_hex(alice_s)
+  let bob_pk = lp_pub_hex(bob_s)
+  let a_gen = lp_person_genesis("alice", alice_s, "alice")
+  let b_gen = lp_person_genesis("bob", bob_s, "bob")
+  let a_root = station_cloud::hash_of_entry(a_gen)
+  let b_root = station_cloud::hash_of_entry(b_gen)
+
+  let g = lpc_genesis(
+    ws,
+    [lrp_member_j("alice", "owner"), lrp_member_j("bob", "owner")],
+    [lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk), lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk)],
+    [st0],
+    alice_s,
+    grant_form,
+  )
+  let mv = lrp_moved(ws, station_cloud::hash_of_entry(g), a_root, alice_s)
+  let (ae1, ab1) = lp_person_say("alice", alice_s, a_gen, a_gen, 1L, ws, "open", [("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])), ("rp_id", form::Json::Str("stillfail.test")), ("cloud_keys", grant_form), ("email", form::Json::Str("alice@x"))], None, lrp_rep("21", 16))
+  let ab1_h = station_rules_bridge::body_hash(ab1).unwrap_or("")
+  let (ae2, ab2) = lp_person_say("alice", alice_s, a_gen, ae1, 2L, ws, "member", [("sub", form::Json::Str("bob")), ("email", form::Json::Str("bob@x")), ("lock", form::Json::Str(b_root)), ("role", form::Json::Str("owner"))], Some(ab1_h), lrp_rep("22", 16))
+  let ab2_h = station_rules_bridge::body_hash(ab2).unwrap_or("")
+  let (ae3, ab3) = lp_person_say("alice", alice_s, a_gen, ae2, 3L, ws, "station", [("key", form::Json::Str(st0))], Some(ab2_h), lrp_rep("23", 16))
+
+  let fs = FaultFs::new()
+  fs.files.set("/ro/mesh/cloud.json", lpc_cloud_json(ws, st0, [st0], grant_json))
+  let store = station_cloud::CloudStore::open("/ro", fs.as_fs())
+  match store.keep_lock([g, mv], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+  store.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3]), (b_root, [b_gen])])
+  match lrp_take_bodies(store, None, [ab1, ab2, ab3]) { Ok(r) => debug_assert(r.taken == 3, "took 3"); Err(e) => panic(e) }
+
+  let plane = lrp_plane(store, st0_s, st0)
+  let bob_ep = "ep-bob-ro"
+  let hello_b = lpc_hello(grant_s, "k1", ws, "bob", "owner", bob_ep, now, base_seed=Some(bob_s))
+  let door = match lpc_open_door(plane, 201L, bob_ep, hello_b, now) { Ok(d) => d; Err(r) => panic("bob admitted: " + r.error) }
+  let req_with_build = fn(b : String) -> base_codec::Json {
+    base_codec::json_obj([
+      ("method", base_codec::json_str("GET")),
+      ("path", base_codec::json_str("/admin/api/who")),
+      ("headers", base_codec::json_obj([("stillfail-build", base_codec::json_str(b))])),
+    ])
+  }
+  let v_before = lpc_must_viewer(door.viewer, "bob before")
+  // Before ~root removal: floor is MOVED_FROM_BUILD (9144). Build 9200 passes; 9100 gets 426.
+  debug_assert(moved_workspace_floor(store, ws, None, now_d, plane.members.builds) == MOVED_FROM_BUILD, "floor is MOVED_FROM_BUILD before root_out")
+  debug_assert(plane.members.builds.check_floor_and_record(store, v_before, req_with_build("9200"), now, lock_id=door.lock_id).is_none(), "build 9200 passes before root_out (floor 9144)")
+  match plane.members.builds.check_floor_and_record(store, v_before, req_with_build("9100"), now, lock_id=door.lock_id) {
+    Some((st, _)) => debug_assert(st == 426, "build 9100 gets 426")
+    None => panic("build 9100 must be rejected with 426")
+  }
+
+  // Bob removes alice (~root removal).
+  let (be1, bb_rm) = lp_person_say("bob", bob_s, b_gen, b_gen, 1L, ws, "member.remove", [("sub", form::Json::Str("alice")), ("cancels", form::Json::Arr([form::Json::Str(a_root)]))], None, lrp_rep("24", 16))
+  store.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3]), (b_root, [b_gen, be1])])
+  match lrp_take_bodies(store, None, [bb_rm]) { Ok(r) => debug_assert(r.taken == 1, "took root remove"); Err(e) => panic(e) }
+  debug_assert(!lpc_must_state(lrp_locked_state(store, now_d), "after root remove").members.contains("alice"), "alice removed")
+  debug_assert(moved_workspace_floor(store, ws, None, now_d, plane.members.builds) == ROOT_OUT_FROM_BUILD, "floor raised to ROOT_OUT_FROM_BUILD")
+
+  // Existing open Door stays open across members_changed!
+  plane.members_changed(now)
+  debug_assert(plane.members.doors.contains(201L), "bob's open Door MUST stay open after ~root removal")
+  // On the SAME open Door, floor is now ROOT_OUT_FROM_BUILD (9244): build 9200 gets 426, build 9244 passes!
+  let v_after = lpc_must_viewer(door.viewer, "bob after")
+  match plane.members.builds.check_floor_and_record(store, v_after, req_with_build("9200"), now, lock_id=door.lock_id) {
+    Some((st, body)) => debug_assert(st == 426 && body.contains("\"update\":true"), "build 9200 rejected with 426 floor 9244 after root_out")
+    None => panic("build 9200 must be rejected after root_out")
+  }
+  debug_assert(plane.members.builds.check_floor_and_record(store, v_after, req_with_build("9244"), now, lock_id=door.lock_id).is_none(), "build 9244 passes after root_out")
+}
+
+// ── 4. lock-root-gone.test.ts closure ──
+
+test "closure lock-root-gone: two-station Plane::member_line admission divergence after reset_lock" {
+  let ws = "ws-closure-rg"
+  let now = 1700000500L
+  let now_d = now.to_double()
+  let grant_s = lp_seed(2400)
+  let grant_json = lpc_grant_keys_json(grant_s, "k1")
+  let grant_form = lpc_grant_keys_form(grant_s, "k1")
+  let st0_s = lp_seed(2401)
+  let st1_s = lp_seed(2402)
+  let st0 = lp_pub_hex(st0_s)
+  let st1 = lp_pub_hex(st1_s)
+  let alice_s = lp_seed(2410)
+  let bob_s = lp_seed(2411)
+  let carol_s = lp_seed(2412)
+  let stranger_s = lp_seed(2419)
+  let alice_pk = lp_pub_hex(alice_s)
+  let bob_pk = lp_pub_hex(bob_s)
+  let carol_pk = lp_pub_hex(carol_s)
+  let a_gen = lp_person_genesis("alice", alice_s, "alice")
+  let b_gen = lp_person_genesis("bob", bob_s, "bob")
+  let c_gen = lp_person_genesis("carol", carol_s, "carol")
+  let a_root = station_cloud::hash_of_entry(a_gen)
+  let b_root = station_cloud::hash_of_entry(b_gen)
+  let c_root = station_cloud::hash_of_entry(c_gen)
+
+  let g = lpc_genesis(
+    ws,
+    [lrp_member_j("alice", "owner"), lrp_member_j("bob", "owner"), lrp_member_j("carol", "member")],
+    [lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk), lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk), lrp_device_j(carol_pk, "carol", "ed25519:" + carol_pk)],
+    [st0, st1],
+    alice_s,
+    grant_form,
+  )
+  let mv = lrp_moved(ws, station_cloud::hash_of_entry(g), a_root, alice_s)
+  let (ae1, ab1) = lp_person_say("alice", alice_s, a_gen, a_gen, 1L, ws, "open", [("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])), ("rp_id", form::Json::Str("stillfail.test")), ("cloud_keys", grant_form), ("email", form::Json::Str("alice@x"))], None, lrp_rep("31", 16))
+  let ab1_h = station_rules_bridge::body_hash(ab1).unwrap_or("")
+  let (ae2, ab2) = lp_person_say("alice", alice_s, a_gen, ae1, 2L, ws, "member", [("sub", form::Json::Str("bob")), ("email", form::Json::Str("bob@x")), ("lock", form::Json::Str(b_root)), ("role", form::Json::Str("owner"))], Some(ab1_h), lrp_rep("32", 16))
+  let ab2_h = station_rules_bridge::body_hash(ab2).unwrap_or("")
+  let (ae3, ab3) = lp_person_say("alice", alice_s, a_gen, ae2, 3L, ws, "member", [("sub", form::Json::Str("carol")), ("email", form::Json::Str("carol@x")), ("lock", form::Json::Str(c_root)), ("role", form::Json::Str("member"))], Some(ab2_h), lrp_rep("33", 16))
+  let ab3_h = station_rules_bridge::body_hash(ab3).unwrap_or("")
+  let (ae4, ab4) = lp_person_say("alice", alice_s, a_gen, ae3, 4L, ws, "station", [("key", form::Json::Str(st0))], Some(ab3_h), lrp_rep("34", 16))
+  let ab4_h = station_rules_bridge::body_hash(ab4).unwrap_or("")
+  let (ae5, ab5) = lp_person_say("alice", alice_s, a_gen, ae4, 5L, ws, "station", [("key", form::Json::Str(st1))], Some(ab4_h), lrp_rep("35", 16))
+
+  let mk = fn(dir : String, st_s : Bytes, st_id : String) -> (FaultFs, station_cloud::CloudStore, Plane) {
+    let fs = FaultFs::new()
+    fs.files.set(dir + "/mesh/cloud.json", lpc_cloud_json(ws, st_id, [st0, st1], grant_json))
+    let store = station_cloud::CloudStore::open(dir, fs.as_fs())
+    match store.keep_lock([g, mv], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+    store.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4, ae5]), (b_root, [b_gen]), (c_root, [c_gen])])
+    match lrp_take_bodies(store, None, [ab1, ab2, ab3, ab4, ab5]) { Ok(r) => debug_assert(r.taken == 5, "took 5"); Err(e) => panic(e) }
+    (fs, store, lrp_plane(store, st_s, st_id))
+  }
+  let (fs0, _, p0) = mk("/rg0", st0_s, st0)
+  let (_, s1, p1) = mk("/rg1", st1_s, st1)
+
+  // Node lock-root-gone.test.ts:46-59: alice starts a brand-new log (`again`); bob admits it without prior `~root` removal;
+  // `again` says `off`: alice stays bound to her lost root log, `off` from `again` counts for nothing, and `again`'s app
+  // bringing `again` in hello is still refused through Plane::member_line.
+  let again_s = lp_seed(2418)
+  let again_gen = lp_person_genesis("alice", again_s, "alice-new")
+  let again_root = station_cloud::hash_of_entry(again_gen)
+  let (be_admit_again, bb_admit_again) = lp_person_say("bob", bob_s, b_gen, b_gen, 1L, ws, "member", [("sub", form::Json::Str("alice")), ("email", form::Json::Str("alice@x")), ("lock", form::Json::Str(again_root)), ("role", form::Json::Str("owner"))], None, lrp_rep("36", 16))
+  let (ag1, ab_again_off) = lp_person_say("alice", again_s, again_gen, again_gen, 1L, ws, "off", [], None, lrp_rep("37", 16))
+  s1.set_person_chains([(a_root, [a_gen, ae1, ae2, ae3, ae4, ae5]), (b_root, [b_gen, be_admit_again]), (c_root, [c_gen]), (again_root, [again_gen, ag1])])
+  match lrp_take_bodies(s1, None, [bb_admit_again, ab_again_off]) { Ok(r) => debug_assert(r.taken == 2, "took bob admit + again off"); Err(e) => panic(e) }
+  let s1_st = lpc_must_state(lrp_locked_state(s1, now_d), "s1 still on after again off")
+  debug_assert(s1_st.persons.get("alice") == Some(a_root), "alice remains bound to lost root log without ~root removal")
+  let hello_again = lpc_hello(grant_s, "k1", ws, "alice", "owner", "ep-again", now, base_seed=Some(again_s), person=Some([again_gen, ag1]))
+  debug_assert(lpc_open_door(p1, 300L, "ep-again", hello_again, now).is_err(), "alice's new app bringing new log is still refused")
+
+  let ep = "ep-stranger-rg"
+  let hello_mem = lpc_hello(grant_s, "k1", ws, "carol", "member", ep, now, base_seed=Some(stranger_s))
+  let hello_own = lpc_hello(grant_s, "k1", ws, "carol", "owner", ep, now, base_seed=Some(stranger_s))
+  // Before reset: both p0 and p1 refuse stranger through Plane::member_line!
+  debug_assert(lpc_open_door(p0, 301L, ep, hello_mem, now).is_err(), "p0 refuses stranger before reset")
+  debug_assert(lpc_open_door(p1, 302L, ep, hello_mem, now).is_err(), "p1 refuses stranger before reset")
+
+  // Reset s0 on disk and reopen its Plane.
+  debug_assert(station_cloud::reset_lock("/rg0", fs0.as_fs(), now), "reset_lock on s0 succeeds")
+  let s0_reset = station_cloud::CloudStore::open("/rg0", fs0.as_fs())
+  debug_assert(s0_reset.chain().is_none() && s0_reset.locked(now_d).is_none(), "s0 unpinned after reset")
+  let p0_reset = lrp_plane(s0_reset, st0_s, st0)
+
+  // After reset: p0_reset admits stranger by credential alone (in both member and owner roles); p1 STILL refuses!
+  match lpc_open_door(p0_reset, 303L, ep, hello_mem, now) {
+    Ok(d) => debug_assert(lpc_must_viewer(d.viewer, "reset mem").role == "member", "reset p0 admits stranger as member by credential")
+    Err(r) => panic("reset p0 must admit stranger: " + r.error)
+  }
+  match lpc_open_door(p0_reset, 304L, ep, hello_own, now) {
+    Ok(d) => debug_assert(lpc_must_viewer(d.viewer, "reset own").role == "owner", "reset p0 admits stranger as owner by credential")
+    Err(r) => panic("reset p0 must admit stranger as owner: " + r.error)
+  }
+  debug_assert(lpc_open_door(p1, 305L, ep, hello_mem, now).is_err(), "pinned p1 STILL refuses stranger")
+}
+
+// ── 5. lock-root-gone-ways.test.ts closure ──
+
+test "closure lock-root-gone-ways: station-level A4 unmoved device replacement, B1 reset+repin, and B2 reset+new genesis" {
+  let ws = "ws-closure-rgw"
+  let now = 1700000600L
+  let now_d = now.to_double()
+  let grant_s = lp_seed(2500)
+  let grant_json = lpc_grant_keys_json(grant_s, "k1")
+  let grant_form = lpc_grant_keys_form(grant_s, "k1")
+  let st0_s = lp_seed(2501)
+  let st1_s = lp_seed(2502)
+  let st0 = lp_pub_hex(st0_s)
+  let st1 = lp_pub_hex(st1_s)
+  let alice_s = lp_seed(2510)
+  let bob_s = lp_seed(2511)
+  let carol_s = lp_seed(2512)
+  let phone_s = lp_seed(2513)
+  let alice_pk = lp_pub_hex(alice_s)
+  let bob_pk = lp_pub_hex(bob_s)
+  let carol_pk = lp_pub_hex(carol_s)
+  let phone_pk = lp_pub_hex(phone_s)
+
+  // --- A4 unmoved: bob adds alice's new phone, removes alice's lost app -> phone is NOT own -> phone's disable is no-op ---
+  let g_un = lpc_genesis(
+    ws,
+    [lrp_member_j("alice", "owner"), lrp_member_j("bob", "owner"), lrp_member_j("carol", "member")],
+    [lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk), lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk), lrp_device_j(carol_pk, "carol", "ed25519:" + carol_pk)],
+    [st0, st1],
+    alice_s,
+    grant_form,
+  )
+  let fs_a4 = FaultFs::new()
+  fs_a4.files.set("/a4/mesh/cloud.json", lpc_cloud_json(ws, st0, [st0, st1], grant_json))
+  let s_a4 = station_cloud::CloudStore::open("/a4", fs_a4.as_fs())
+  match s_a4.keep_lock([g_un], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+  let p_a4 = lrp_plane(s_a4, st0_s, st0)
+  let v_bob = lrp_viewer(ws, "bob", "owner", bob_pk, home=true)
+  let v_alice_phone = lrp_viewer(ws, "alice", "owner", phone_pk, home=true)
+
+  // Phone refused before bob adds it; no `left` on unmoved chain.
+  let hello_ph = lpc_hello(grant_s, "k1", ws, "alice", "owner", "ep-ph", now, base_seed=Some(phone_s))
+  match lpc_open_door(p_a4, 401L, "ep-ph", hello_ph, now) {
+    Ok(_) => panic("phone must be refused before added")
+    Err(r) => debug_assert(base_codec::json_get(r.line, "left").is_none(), "no left on unmoved chain")
+  }
+  // Bob removes alice's lost app and adds phone via POST /lock.
+  let rm_lost = lpc_sign_ws_entry(ws, 1L, station_cloud::hash_of_entry(g_un), "device.remove", form::Json::Obj([("id", form::Json::Str(alice_pk))]), bob_s)
+  let post_entries = fn(p : Plane, v : Viewer, es : Array[form::Json]) -> (Int, String) {
+    let arr : Array[base_codec::Json] = []
+    for e in es { arr.push(station_rules_bridge::form_to_base(e)) }
+    p.lock_route(v, "POST", "", base_codec::json_stringify(base_codec::json_obj([("entries", base_codec::json_arr(arr))])), 1000L, now)
+  }
+  let (st_rm, _) = post_entries(p_a4, v_bob, [rm_lost])
+  debug_assert(st_rm == 200, "bob removes lost app via POST /lock")
+  let add_ph = lpc_sign_ws_entry(ws, 2L, station_cloud::hash_of_entry(rm_lost), "device", lrp_device_j(phone_pk, "alice", "ed25519:" + phone_pk), bob_s)
+  let (st_add, _) = post_entries(p_a4, v_bob, [add_ph])
+  debug_assert(st_add == 200, "bob adds phone via POST /lock")
+  // Phone is now admitted, NOT own (alice signed genesis before), so its disable returns 200 and leaves lock ON!
+  debug_assert(lpc_open_door(p_a4, 402L, "ep-ph", hello_ph, now).is_ok(), "phone admitted after bob adds it")
+  let st_after_add = lpc_must_state(lpc_must_kept(s_a4.chain(), "a4 chain").state, "a4 state")
+  let phone_own = match st_after_add.devices.get(phone_pk) { Some(d) => d.own; None => true }
+  debug_assert(!phone_own, "phone is not own")
+  let dis_ph = lpc_sign_ws_entry(ws, 3L, station_cloud::hash_of_entry(add_ph), "disable", form::Json::Obj([]), phone_s)
+  let (st_dis, _) = post_entries(p_a4, v_alice_phone, [dis_ph])
+  debug_assert(st_dis == 200 && s_a4.locked(now_d).is_some(), "non-own phone disable returns 200 and leaves lock ON")
+
+  // --- B1 moved & unmoved: reset s0, plane frame & peer sync pin nothing, bob re-pins via POST /lock ---
+  let a_gen = lp_person_genesis("alice", alice_s, "alice")
+  let b_gen = lp_person_genesis("bob", bob_s, "bob")
+  let c_gen = lp_person_genesis("carol", carol_s, "carol")
+  let a_root = station_cloud::hash_of_entry(a_gen)
+  let b_root = station_cloud::hash_of_entry(b_gen)
+  let c_root = station_cloud::hash_of_entry(c_gen)
+  let mv = lrp_moved(ws, station_cloud::hash_of_entry(g_un), a_root, alice_s)
+  let (ae1, ab1) = lp_person_say("alice", alice_s, a_gen, a_gen, 1L, ws, "open", [("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])), ("rp_id", form::Json::Str("stillfail.test")), ("cloud_keys", grant_form), ("email", form::Json::Str("alice@x"))], None, lrp_rep("41", 16))
+  let ab1_h = station_rules_bridge::body_hash(ab1).unwrap_or("")
+  let (ae2, ab2) = lp_person_say("alice", alice_s, a_gen, ae1, 2L, ws, "member", [("sub", form::Json::Str("bob")), ("email", form::Json::Str("bob@x")), ("lock", form::Json::Str(b_root)), ("role", form::Json::Str("owner"))], Some(ab1_h), lrp_rep("42", 16))
+  let ab2_h = station_rules_bridge::body_hash(ab2).unwrap_or("")
+  let (ae3, ab3) = lp_person_say("alice", alice_s, a_gen, ae2, 3L, ws, "station", [("key", form::Json::Str(st0))], Some(ab2_h), lrp_rep("43", 16))
+  let ab3_h = station_rules_bridge::body_hash(ab3).unwrap_or("")
+  let (ae4, ab4) = lp_person_say("alice", alice_s, a_gen, ae3, 4L, ws, "station", [("key", form::Json::Str(st1))], Some(ab3_h), lrp_rep("44", 16))
+
+  let fs_b0 = FaultFs::new()
+  fs_b0.files.set("/b0/mesh/cloud.json", lpc_cloud_json(ws, st0, [st0, st1], grant_json))
+  let s_b0 = station_cloud::CloudStore::open("/b0", fs_b0.as_fs())
+  s_b0.peers_current = true
+  match s_b0.keep_lock([g_un, mv], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+  let fs_b1 = FaultFs::new()
+  fs_b1.files.set("/b1/mesh/cloud.json", lpc_cloud_json(ws, st1, [st0, st1], grant_json))
+  let s_b1 = station_cloud::CloudStore::open("/b1", fs_b1.as_fs())
+  s_b1.peers_current = true
+  match s_b1.keep_lock([g_un, mv], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+
+  debug_assert(station_cloud::reset_lock("/b0", fs_b0.as_fs(), now), "B1 reset_lock s0")
+  let r0 = station_cloud::CloudStore::open("/b0", fs_b0.as_fs())
+  r0.peers_current = true
+  let pr0 = lo_plane(r0, 2520, st0, true)
+  let pb1 = lo_plane(s_b1, 2521, st1, true)
+  // Control-plane lock frame pins nothing on reset home station.
+  let lock_frame = base_codec::json_stringify(base_codec::json_obj([
+    ("type", base_codec::json_str("lock")),
+    ("entries", base_codec::json_arr([station_rules_bridge::form_to_base(g_un), station_rules_bridge::form_to_base(mv)])),
+  ]))
+  let _ = station_cloud::apply_text_frame(r0, lock_frame, now)
+  debug_assert(r0.chain().is_none(), "B1: plane lock frame pins nothing on reset home station")
+  // Two-station lock sync brings nothing to reset s0; direct lock.put refused.
+  pb1.sync_locks_look(1000L, now)
+  lpc_lock_sync_settle(pb1, pr0, 1000L, now)
+  debug_assert(r0.chain().is_none(), "B1: peer sync pins nothing on reset station")
+  let put_req = base_codec::json_obj([("method", base_codec::json_str("lock.put")), ("entries", base_codec::json_arr([station_rules_bridge::form_to_base(g_un), station_rules_bridge::form_to_base(mv)]))])
+  match pr0.handle_peer_lock_rpc(ws, put_req, 2000L, now) {
+    Some(Err(e)) => debug_assert(e.contains("no workspace lock"), "B1: peer lock.put refused on unpinned station")
+    _ => panic("B1: peer lock.put must be refused on unpinned station")
+  }
+  // (the control plane's lock head, as its state frame says a chain that moved before: only such a chain is pinned when
+  // brought, `lock_route`; one the plane never said is lock_cloud_level_test.pion's)
+  r0.plane_lock_hashes.set("", station_cloud::hash_of_entry(mv))
+  // Bob posts moved chain WITHOUT logs/bodies -> 403!
+  let (st_no_lb, body_no_lb) = post_entries(pr0, v_bob, [g_un, mv])
+  debug_assert(st_no_lb == 403 && body_no_lb.contains("logs"), "B1 moved without logs/bodies refused 403")
+  // Bob posts moved chain WITH logs & bodies -> 200 and pinned!
+  let payload_with_lb = base_codec::json_stringify(base_codec::json_obj([
+    ("entries", base_codec::json_arr([station_rules_bridge::form_to_base(g_un), station_rules_bridge::form_to_base(mv)])),
+    ("logs", base_codec::json_arr([
+      base_codec::json_arr([station_rules_bridge::form_to_base(a_gen), station_rules_bridge::form_to_base(ae1), station_rules_bridge::form_to_base(ae2), station_rules_bridge::form_to_base(ae3), station_rules_bridge::form_to_base(ae4)]),
+      base_codec::json_arr([station_rules_bridge::form_to_base(b_gen)]),
+      base_codec::json_arr([station_rules_bridge::form_to_base(c_gen)]),
+    ])),
+    ("bodies", base_codec::json_arr([
+      station_rules_bridge::form_to_base(ab1),
+      station_rules_bridge::form_to_base(ab2),
+      station_rules_bridge::form_to_base(ab3),
+      station_rules_bridge::form_to_base(ab4),
+    ])),
+  ]))
+  let (st_repin, _) = pr0.lock_route(v_bob, "POST", "", payload_with_lb, 3000L, now)
+  debug_assert(st_repin == 200 && lpc_must_state(lpc_must_kept(r0.chain(), "b1 repin").state, "b1 state").head == station_cloud::hash_of_entry(mv), "B1 moved repin via POST /lock succeeds")
+
+  // --- B2: reset both stations, bob's new genesis pinned on both, non-owner genesis refused 403 ---
+  debug_assert(station_cloud::reset_lock("/b0", fs_b0.as_fs(), now + 1L), "B2 reset s0")
+  debug_assert(station_cloud::reset_lock("/b1", fs_b1.as_fs(), now + 1L), "B2 reset s1")
+  let r0_b2 = station_cloud::CloudStore::open("/b0", fs_b0.as_fs())
+  let r1_b2 = station_cloud::CloudStore::open("/b1", fs_b1.as_fs())
+  let p0_b2 = lrp_plane(r0_b2, st0_s, st0)
+  let p1_b2 = lrp_plane(r1_b2, st1_s, st1)
+  // Non-owner carol trying to pin a new genesis -> 403!
+  let g_carol = lpc_genesis(ws, [lrp_member_j("carol", "owner")], [lrp_device_j(carol_pk, "carol", "ed25519:" + carol_pk)], [st0, st1], carol_s, grant_form, owner_sub="carol")
+  let v_carol = lrp_viewer(ws, "carol", "member", carol_pk, home=true)
+  let (st_non_own, _) = post_entries(p0_b2, v_carol, [g_carol])
+  debug_assert(st_non_own == 403, "B2 non-owner genesis refused 403")
+  // Owner bob pins new genesis on both stations -> 200 on both, carol's old app refused!
+  let g_bob = lpc_genesis(ws, [lrp_member_j("bob", "owner"), lrp_member_j("alice", "member"), lrp_member_j("carol", "member")], [lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk)], [st0, st1], bob_s, grant_form, owner_sub="bob")
+  let (st_g0, _) = post_entries(p0_b2, v_bob, [g_bob])
+  let (st_g1, _) = post_entries(p1_b2, v_bob, [g_bob])
+  debug_assert(st_g0 == 200 && st_g1 == 200, "B2 bob new genesis pinned on both stations")
+  let hello_carol = lpc_hello(grant_s, "k1", ws, "carol", "member", "ep-c-old", now, base_seed=Some(carol_s))
+  debug_assert(lpc_open_door(p0_b2, 410L, "ep-c-old", hello_carol, now).is_err(), "B2 old carol app refused under new genesis")
+}
+
+// ── 6. lock-forks.test.ts incremental narrowing ──
+
+test "closure lock-forks: ASIDE_MOST cap eviction bound and owner disable losing fork race via lock.offer" {
+  let ws = "ws-closure-forks"
+  let now = 1700000700L
+  let now_d = now.to_double()
+  let st0_s = lp_seed(2601)
+  let st1_s = lp_seed(2602)
+  let st0 = lp_pub_hex(st0_s)
+  let st1 = lp_pub_hex(st1_s)
+  let alice_s = lp_seed(2610)
+  let phone_s = lp_seed(2611)
+  let bob_s = lp_seed(2612)
+  let alice_pk = lp_pub_hex(alice_s)
+  let phone_pk = lp_pub_hex(phone_s)
+  let bob_pk = lp_pub_hex(bob_s)
+
+  let g = lrp_genesis(
+    ws,
+    [lrp_member_j("alice", "owner"), lrp_member_j("bob", "admin")],
+    [
+      lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk),
+      lrp_device_j(phone_pk, "alice", "ed25519:" + phone_pk),
+      lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk),
+    ],
+    [st0, st1],
+    alice_s,
+  )
+  let g_h = station_cloud::hash_of_entry(g)
+
+  // Part A: ASIDE_MOST (256) cap eviction bound (lock-forks.test.ts:250-271).
+  debug_assert(station_cloud::ASIDE_MOST == 256, "ASIDE_MOST must equal 256")
+  let fs = FaultFs::new()
+  fs.files.set("/fk/mesh/cloud.json", lpc_cloud_json(ws, st0, [st0, st1], "{\"keys\":[]}", provider="comma"))
+  let store = station_cloud::CloudStore::open("/fk", fs.as_fs())
+  match store.keep_lock([g], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+  let alices = lpc_sign_ws_entry(ws, 1L, g_h, "member", lrp_member_j("fay", "member"), alice_s)
+  match store.keep_lock([alices], Some(now_d), ws=None, fork=true) { Ok(_) => (); Err(e) => panic(e) }
+
+  let many : Array[form::Json] = []
+  for i in 0..<(station_cloud::ASIDE_MOST + 3) {
+    many.push(lpc_sign_ws_entry(ws, 1L, g_h, "member", lrp_member_j("x" + i.to_string(), "member"), bob_s))
+  }
+  match store.keep_lock(many, Some(now_d), ws=None, fork=true) { Ok(_) => (); Err(e) => panic(e) }
+  let kept_after = lpc_must_kept(store.chain(), "kept_after")
+  debug_assert(kept_after.aside.length() == station_cloud::ASIDE_MOST, "aside capped at ASIDE_MOST (256)")
+  debug_assert(lpc_must_state(kept_after.state, "kept_after state").head == station_cloud::hash_of_entry(alices), "active chain unchanged")
+
+  // One more losing entry via POST /lock (keep=true): 409 with exact FORK error and off=[{why:"beaten", kept:false}].
+  let plane = lrp_plane(store, st0_s, st0)
+  let v_bob = lrp_viewer(ws, "bob", "admin", bob_pk, home=true)
+  let v_alice = lrp_viewer(ws, "alice", "owner", alice_pk, home=true)
+  let late = lpc_sign_ws_entry(ws, 1L, g_h, "member", lrp_member_j("late", "member"), bob_s)
+  let late_body = base_codec::json_stringify(base_codec::json_obj([
+    ("entries", base_codec::json_arr([station_rules_bridge::form_to_base(g), station_rules_bridge::form_to_base(late)])),
+    ("keep", base_codec::json_bool(true)),
+  ]))
+  let (st_late, body_late) = plane.lock_route(v_bob, "POST", "", late_body, 1000L, now)
+  debug_assert(st_late == 409, "past ASIDE_MOST returns 409")
+  let late_j = match base_codec::json_parse(body_late) { Ok(j) => j; Err(_) => panic("invalid 409 JSON") }
+  let err_s = match base_codec::json_get(late_j, "error") { Some(Str(s)) => s; _ => "" }
+  debug_assert(err_s == "the entry disagrees with this station's lock (a fork)", "409 error must be exact FORK message, got: " + err_s)
+  match base_codec::json_get(late_j, "off") {
+    Some(Arr(offs)) => {
+      debug_assert(offs.length() == 1, "expected exactly 1 off entry")
+      let why_s = match base_codec::json_get(offs[0], "why") { Some(Str(s)) => s; _ => "" }
+      let kept_b = match base_codec::json_get(offs[0], "kept") { Some(Bool(b)) => b; _ => true }
+      debug_assert(why_s == "beaten", "off[0].why must be beaten, got: " + why_s)
+      debug_assert(!kept_b, "off[0].kept must be false")
+    }
+    _ => panic("missing off array in 409 response")
+  }
+  debug_assert(lpc_must_kept(store.chain(), "still capped").aside.length() == station_cloud::ASIDE_MOST, "aside still capped at ASIDE_MOST")
+  // Chain continues normally on head.
+  let next = lpc_sign_ws_entry(ws, 2L, station_cloud::hash_of_entry(alices), "member", lrp_member_j("hal", "member"), alice_s)
+  let next_body = base_codec::json_stringify(base_codec::json_obj([
+    ("entries", base_codec::json_arr([station_rules_bridge::form_to_base(g), station_rules_bridge::form_to_base(alices), station_rules_bridge::form_to_base(next)])),
+  ]))
+  let (st_next, _) = plane.lock_route(v_alice, "POST", "", next_body, 2000L, now)
+  debug_assert(st_next == 200 && lpc_must_state(lpc_must_kept(store.chain(), "next").state, "next state").head == station_cloud::hash_of_entry(next), "chain advances on head past ASIDE_MOST")
+
+  // Part B: Owner disable fork race vs equal-weight entry from owner's second own device — exercise BOTH tie outcomes deterministically!
+  let mut saw_disable_win = false
+  let mut saw_other_win = false
+  for trial in 0..<24 {
+    if saw_disable_win && saw_other_win { break }
+    let p2_s = lp_seed(2700 + trial)
+    let p2_pk = lp_pub_hex(p2_s)
+    let gt = lrp_genesis(
+      ws,
+      [lrp_member_j("alice", "owner"), lrp_member_j("bob", "admin")],
+      [
+        lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk),
+        lrp_device_j(p2_pk, "alice", "ed25519:" + p2_pk),
+        lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk),
+      ],
+      [st0, st1],
+      alice_s,
+    )
+    let gt_h = station_cloud::hash_of_entry(gt)
+    let tie_dis = crypto::sha256_hex((gt_h + "\u{0}ed25519:" + alice_pk).to_bytes())
+    let tie_oth = crypto::sha256_hex((gt_h + "\u{0}ed25519:" + p2_pk).to_bytes())
+    let disable_wins = tie_dis < tie_oth
+    if (disable_wins && saw_disable_win) || (!disable_wins && saw_other_win) { continue }
+    let disable = lpc_sign_ws_entry(ws, 1L, gt_h, "disable", form::Json::Obj([]), alice_s)
+    let other = lpc_sign_ws_entry(ws, 1L, gt_h, "member", lrp_member_j("fay", "member"), p2_s)
+
+    let fs_a = FaultFs::new()
+    fs_a.files.set("/fa/mesh/cloud.json", lpc_cloud_json(ws, st0, [st0, st1], "{\"keys\":[]}", provider="comma"))
+    let sa = station_cloud::CloudStore::open("/fa", fs_a.as_fs())
+    match sa.keep_lock([gt], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+    match sa.keep_lock([disable], Some(now_d), ws=None, fork=true) { Ok(_) => (); Err(e) => panic(e) }
+    debug_assert(sa.locked(now_d).is_none(), "station a is off after taking disable")
+
+    let fs_b = FaultFs::new()
+    fs_b.files.set("/fb/mesh/cloud.json", lpc_cloud_json(ws, st1, [st0, st1], "{\"keys\":[]}", provider="comma"))
+    let sb = station_cloud::CloudStore::open("/fb", fs_b.as_fs())
+    match sb.keep_lock([gt], Some(now_d), ws=None, fork=false) { Ok(_) => (); Err(e) => panic(e) }
+    match sb.keep_lock([other], Some(now_d), ws=None, fork=true) { Ok(_) => (); Err(e) => panic(e) }
+
+    let pa = lrp_plane(sa, st0_s, st0)
+    let pb = lrp_plane(sb, st1_s, st1)
+    let offer_other = base_codec::json_obj([("method", base_codec::json_str("lock.offer")), ("entries", base_codec::json_arr([station_rules_bridge::form_to_base(other)]))])
+    let offer_disable = base_codec::json_obj([("method", base_codec::json_str("lock.offer")), ("entries", base_codec::json_arr([station_rules_bridge::form_to_base(disable)]))])
+    match pa.handle_peer_lock_rpc(ws, offer_other, 3000L, now) { Some(Ok(_)) => (); other_r => panic("offer_other failed: " + other_r.is_some().to_string()) }
+    match pb.handle_peer_lock_rpc(ws, offer_disable, 3000L, now) { Some(Ok(_)) => (); other_r => panic("offer_disable failed: " + other_r.is_some().to_string()) }
+    if disable_wins {
+      debug_assert(sa.locked(now_d).is_none() && sb.locked(now_d).is_none(), "both stations off when disable wins tie")
+      saw_disable_win = true
+    } else {
+      debug_assert(sa.locked(now_d).is_some() && sb.locked(now_d).is_some(), "station a re-enabled on winning branch when other wins tie")
+      debug_assert(lpc_must_state(lpc_must_kept(sa.chain(), "sa").state, "sa state").head == station_cloud::hash_of_entry(other), "station a converged to other")
+      debug_assert(lpc_must_state(lpc_must_kept(sb.chain(), "sb").state, "sb state").head == station_cloud::hash_of_entry(other), "station b converged to other")
+      saw_other_win = true
+    }
+  }
+  debug_assert(saw_disable_win && saw_other_win, "must exercise both disable-wins and other-wins tie outcomes")
+}

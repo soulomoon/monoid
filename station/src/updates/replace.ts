@@ -187,6 +187,8 @@ async function validateBundle(dir: string): Promise<void> {
   const hasBin = (await exists(join(dir, "bin", "stillfail"))) || (await exists(join(dir, "bin", "stillfail.ps1")));
   const hasStation =
     (await exists(join(dir, "station", "main.js"))) ||
+    (await exists(join(dir, "station", "stillfail-station-pion"))) ||
+    (await exists(join(dir, "station", "stillfail-station-pion.exe"))) ||
     (await exists(join(dir, "station", "stillfail-pion"))) ||
     (await exists(join(dir, "station", "stillfail-pion.exe"))) ||
     // (an older package's reader)
@@ -260,7 +262,9 @@ export async function prepareReplace(o: {
         const absReader = resolve(o.reader);
         if (!(await exists(absReader))) throw new Error(`--reader not found: ${absReader}`);
         const readerName = platform.os === "windows" ? "stillfail-pion.exe" : "stillfail-pion";
-        await cp(absReader, join(o.stage, "station", readerName), { force: true });
+        const dest = join(o.stage, "station", readerName);
+        await rm(dest, { force: true });
+        await cp(absReader, dest, { force: true, dereference: true });
       }
       await validateBundle(o.stage);
     }

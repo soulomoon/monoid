@@ -39,6 +39,7 @@ else
   version=$(git rev-list --count HEAD)
 fi
 set -- "desktop/$product$suffix-0.1.$version-arm64-mac.zip" "mac/${channel}latest.json"
+[ -n "${MBUI_SKIP_DMG:-}" ] || set -- "$@" "desktop/$product$suffix-0.1.$version-arm64-mac.dmg"
 [ ! -f "$RELEASE_DIR/desktop/$product$suffix-0.1.$version-arm64-mac.zip.sig" ] || set -- "$@" "desktop/$product$suffix-0.1.$version-arm64-mac.zip.sig"
 # (electron-updater's feed: still.fail's alone, which had an Electron app)
 [ "$product" != stillfail ] || set -- "$@" "desktop/stillfail$suffix-mac.yml"

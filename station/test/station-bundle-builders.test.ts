@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test } from "node:test";
@@ -25,12 +25,16 @@ test("the station in a release starts", { skip: !process.env.STATION_BUNDLE }, (
   } finally { rmSync(data, { recursive: true, force: true }); }
 });
 
-/// The release's reader (`stillfail-pion`), beside its main.js.
-const program = () => join(process.env.STATION_BUNDLE!, platform.exe("stillfail-pion"));
+/// The release's reader (`stillfail-pion` symlink on Unix, or multi-call `stillfail-station-pion.exe` on Windows), beside its main.js.
+const program = () => {
+  const bundled = join(process.env.STATION_BUNDLE!, platform.exe("stillfail-pion"));
+  return existsSync(bundled) ? bundled : join(process.env.STATION_BUNDLE!, platform.exe("stillfail-station-pion"));
+};
 
 test("the bundled Pion reader runs and reports its modes", { skip: !process.env.STATION_BUNDLE }, () => {
-  const pionProgram = join(process.env.STATION_BUNDLE!, platform.exe("stillfail-pion"));
-  const run = spawnSync(pionProgram, ["--version"], { encoding: "utf8" });
+  const pionProgram = program();
+  const args = pionProgram.endsWith(platform.exe("stillfail-station-pion")) ? ["--pion-reader", "--version"] : ["--version"];
+  const run = spawnSync(pionProgram, args, { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /modes:/);
   assert.match(run.stdout, new RegExp(`target=${process.platform}-${process.arch}\\b`));

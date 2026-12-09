@@ -61,6 +61,7 @@ final class Daemon {
       throw HelperError("socket not listened on: \(why)")
     }
     Thread.detachNewThread { [self] in accepting() }
+    curtainFollowed(directory)
     let idle = DispatchSource.makeTimerSource(queue: .main)
     idle.schedule(deadline: .now() + 60, repeating: 60)
     idle.setEventHandler { [self] in
@@ -74,6 +75,33 @@ final class Daemon {
   }
 
   private var idleTimer: DispatchSourceTimer?
+  private var signals: [DispatchSourceSignal] = []
+
+  /// The curtain kept beside the socket (speakers a helper before muted put back), its going by itself told on the
+  /// station's watch (`{event: "curtain", on: false, reason}`), and taken away as the process is told to end, the
+  /// screen locked first.
+  private func curtainFollowed(_ directory: String) {
+    let curtain = Curtain.shared
+    curtain.keep(in: directory)
+    curtain.told = { [weak self] reason in self?.notify(["event": "curtain", "on": false, "reason": reason]) }
+    for number in [SIGTERM, SIGINT, SIGHUP] {
+      signal(number, SIG_IGN)
+      // (off the main thread: a main thread that stands still never keeps the process from ending; the speakers are
+      // then put back by the next helper, `keep`)
+      let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+      source.setEventHandler {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+          Curtain.shared.deactivate(.anyway)
+          Curtain.shared.whenDown { done.signal() }
+        }
+        _ = done.wait(timeout: .now() + 2)
+        exit(0)
+      }
+      source.resume()
+      signals.append(source)
+    }
+  }
 
   private func accepting() {
     while true {
@@ -111,7 +139,7 @@ final class Daemon {
     }
     switch request["op"] as? String {
     case "hello":
-      channel.line(["ok": true, "v": 1, "pid": Int(getpid()), "app": Bundle.main.bundlePath, "capabilities": ["screen", "files", "simulator", "ui", "resolution", "encode"]])
+      channel.line(["ok": true, "v": 1, "pid": Int(getpid()), "app": Bundle.main.bundlePath, "capabilities": ["screen", "files", "simulator", "ui", "resolution", "encode", "curtain"]])
     case "status":
       var status = Status.fresh() ?? Status.now()
       // (the display a view captures: still.fail's own where there is one, which a new process knows nothing of)
@@ -141,10 +169,43 @@ final class Daemon {
       let display = (request["display"] as? NSNumber).map { CGDirectDisplayID($0.uint32Value) } ?? CGMainDisplayID()
       if let width = (request["width"] as? NSNumber)?.intValue, let height = (request["height"] as? NSNumber)?.intValue {
         let modeID = (request["modeID"] as? NSNumber)?.int32Value
-        channel.line(DispatchQueue.main.sync { Resolution.set(display, width: width, height: height, modeID: modeID) })
+        let hz = (request["hz"] as? NSNumber)?.doubleValue
+        channel.line(DispatchQueue.main.sync { Resolution.set(display, width: width, height: height, modeID: modeID, hz: hz) })
       } else {
         channel.line(Resolution.read(display))
       }
+    case "curtain":
+      // The privacy curtain (Curtain.swift): `{on}` sets it (`words` what the black says; `lock`: the screen locked
+      // before it goes, for all but the person driving asking it gone), none reads it.
+      if request["on"] as? Bool == false, request["lock"] as? Bool == true {
+        // Taken away once the screen locks (kept up where it does not): answered as it came out, waited for here
+        // (never on the main thread, whose tap and lock go on meanwhile), 1.5 s at most.
+        let locked = DispatchSemaphore(value: 0)
+        DispatchQueue.main.sync {
+          Curtain.shared.deactivate(.kept, owner: request["owner"] as? String)
+          Curtain.shared.whenDown { locked.signal() }
+        }
+        _ = locked.wait(timeout: .now() + 1.5)
+        channel.line(["ok": true, "on": DispatchQueue.main.sync { Curtain.shared.on }])
+        return
+      }
+      let said: [String: Any] = DispatchQueue.main.sync {
+        let curtain = Curtain.shared
+        // (read: with who holds it, so one whose answer was lost knows whether it is theirs)
+        guard let on = request["on"] as? Bool else { return ["ok": true, "on": curtain.on, "owner": curtain.owner ?? NSNull()] }
+        let owner = request["owner"] as? String
+        if !on {
+          // (`owner`: only theirs)
+          curtain.deactivate(.plain, owner: owner)
+          return ["ok": true, "on": curtain.on]
+        }
+        switch curtain.activate(words: request["words"] as? String, owner: owner) {
+        case .success: return ["ok": true, "on": true]
+        // (refused: with it as it is, up still where another's is going as the screen locks)
+        case .failure(let refused): return ["error": refused.said, "on": curtain.on]
+        }
+      }
+      channel.line(said)
     case "screen.view":
       // Granted since this process started: it starts again to have it (the station asks again once it is back).
       if !CGPreflightScreenCaptureAccess() && request["synthetic"] == nil {
@@ -184,12 +245,14 @@ final class Daemon {
       channel.line(["ok": true])
       DispatchQueue.main.async { self.restart() }
     case "quit":
-      // Gone from its path before it answers: whoever asks next starts another. No display of its own left behind.
+      // Gone from its path before it answers: whoever asks next starts another. No display of its own left behind,
+      // no curtain left up.
+      DispatchQueue.main.sync { Curtain.shared.deactivate(.anyway) }
       VirtualDisplays.shared.remove()
       unlink(socketPath)
       close(server)
       channel.line(["ok": true])
-      DispatchQueue.main.async { exit(0) }
+      DispatchQueue.main.async { Curtain.shared.whenDown { exit(0) } }
     case let op? where Files.serve(op, request, channel, daemon: self):
       break
     default:
@@ -222,6 +285,11 @@ final class Daemon {
   /// This app again, a new process with the same socket and token (it takes the socket over as it starts), then this
   /// one ends: what macOS granted since is had from then on. The station's process is left as it is.
   func restart() {
+    Curtain.shared.deactivate(.anyway)
+    Curtain.shared.whenDown { self.reopen() }
+  }
+
+  private func reopen() {
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
     configuration.activates = false

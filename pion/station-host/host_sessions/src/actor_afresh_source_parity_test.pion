@@ -1,0 +1,315 @@
+// Top-level production parity tests for `station/test/actor-afresh-source.test.ts`:
+// Exercises the real `actor.pion` -> `failover.pion::apply_account_switch` + `runner.pion::result_failure`
+// pipeline on real SQLite and filesystem state.
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn aas_temp_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-aas-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn aas_rm(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn aas_write_config(dir : String, home1 : String, home2 : String) -> Unit {
+  let cfg = base_codec::json_obj([
+    ("workspaces", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("ws1")), ("home", base_codec::json_bool(true))]),
+    ])),
+    ("profiles", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("cc")),
+        ("name", base_codec::json_str("first")),
+        ("runtime", base_codec::json_str("claude")),
+        ("home", base_codec::json_str(home1)),
+        ("models", base_codec::json_arr([base_codec::json_str("opus")])),
+      ]),
+      base_codec::json_obj([
+        ("id", base_codec::json_str("cc2")),
+        ("name", base_codec::json_str("second")),
+        ("runtime", base_codec::json_str("claude")),
+        ("home", base_codec::json_str(home2)),
+        ("models", base_codec::json_arr([base_codec::json_str("opus")])),
+      ]),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", (base_codec::json_stringify(cfg) + "\n").to_bytes()), "write config.json")
+}
+
+fn aas_seed_session_and_thread(db : sql_db::Db, key : String, rsid : String) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,profile_pinned,model,workspace,token,runtime_session_id,running,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc',0,'opus','/w',?1,?2,1,1,1,'ws1')",
+      [base_codec::json_str(key), base_codec::json_str(rsid)],
+    ).is_ok(),
+    "insert session",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1.1',?1,1)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "insert thread",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'ember',1)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "insert thread_session",
+  )
+}
+
+fn aas_first_row(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> Map[String, base_codec::Json] {
+  match db.first(sql, params) {
+    Ok(Some(r)) => r
+    Ok(None) => panic("expected row for " + sql)
+    Err(e) => panic("query failed: " + e.message)
+  }
+}
+
+test "parity(actor-afresh-source): top-level failover switches profile/runtime_session_id with <=2 runtime_sessions rows across 513 rows" {
+  let dir = aas_temp_dir("failover-513")
+  let home1 = dir + "/profiles/cc"
+  let home2 = dir + "/profiles/cc2"
+  debug_assert(station_sys::mkdir_p(home1) && station_sys::mkdir_p(home2), "mkdir homes")
+  aas_write_config(dir, home1, home2)
+  let init_db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  debug_assert(station_store::init_schema(init_db).is_ok(), "init_schema")
+  init_db.close()
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = match attach(dir, admin) { Ok(e) => e; Err(e) => panic("attach: " + e) }
+  let db = match engine.app.gen().resources.db { Some(d) => d; None => panic("no db") }
+  let key = "chat:afresh-513"
+  let from_id = "11111111-1111-4111-8111-111111111111"
+  let to_id = "22222222-2222-4222-8222-222222222222"
+  aas_seed_session_and_thread(db, key, from_id)
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<513 {
+        let rid = if i == 512 { from_id } else { "old-" + i.to_string() }
+        let _ = t.run(
+          "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES(?1,?2,'cc',?3,'claude')",
+          [base_codec::json_str(key), base_codec::json_str(rid), base_codec::json_int(i)],
+        )?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 513 runtime_sessions",
+  )
+  let rl_frame = base_codec::json_obj([
+    ("type", base_codec::json_str("result")),
+    ("is_error", base_codec::json_bool(true)),
+    ("result", base_codec::json_str("usage limit reached (rate_limit_error)")),
+  ])
+  debug_assert(result_failure(rl_frame) == "rate_limit", "result_failure must classify rate_limit")
+
+  let owner = wt_test_owner(dir)
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  let run = Running::{
+    progress_post: false, progress_seq: 0L,
+    pending: None,
+    tried: ["cc"],
+    profile: "cc",
+    prompt: user_line("continue"),
+    steerable: true,
+    input: steer,
+    unread: false, unread_threads: Map::new(),
+    held: Map::new(),
+    next_held: 0,
+    stop: host_runtime::CancelToken::new(),
+    turn: "turn-1",
+    thread_id: 1L,
+    trigger_ts: "1.1", opening: false,
+  }
+  let mut runtime_rows_read = 0
+  let mut runtime_queries = 0
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], rows : Int, _steps : Int) -> Unit {
+    if sql.contains("runtime_sessions") && sql.trim().starts_with("SELECT") {
+      runtime_queries += 1
+      runtime_rows_read += rows
+    }
+  }))
+  let switched = apply_account_switch(db, owner, key, run, "cc2", 1000L)
+  db.set_query_observer(None)
+  debug_assert(switched.is_some(), "apply_account_switch must succeed for unpinned cc -> cc2")
+  match switched {
+    Some((next_row, next_prompt)) => {
+      debug_assert(text_column(next_row, "profile") == "cc2", "returned row has profile cc2")
+      debug_assert(next_prompt.contains("This is a new conversation"), "afresh note prepended on account switch")
+    }
+    None => ()
+  }
+  debug_assert(runtime_queries >= 1, "must query runtime_sessions during failover")
+  debug_assert(runtime_rows_read <= 2, "must read <= 2 runtime_sessions rows across 513 rows, got " + runtime_rows_read.to_string())
+  let after_switch = aas_first_row(db, "SELECT profile, runtime_session_id FROM sessions WHERE key=?1", [base_codec::json_str(key)])
+  debug_assert(text_column(after_switch, "profile") == "cc2", "profile must transition cc -> cc2")
+  debug_assert(text_column(after_switch, "runtime_session_id") == "", "runtime_session_id must be cleared before new session opens")
+
+  // Simulate RuntimeId arriving on the new turn via engine store setRuntimeSessionId.
+  owner.active.set(key, Running::{ ..run, profile: "cc2" })
+  let _ = engine.store("setRuntimeSessionId", [base_codec::json_str(key), base_codec::json_str(to_id)])
+  let after_id = aas_first_row(db, "SELECT profile, runtime_session_id FROM sessions WHERE key=?1", [base_codec::json_str(key)])
+  debug_assert(text_column(after_id, "profile") == "cc2", "profile stays cc2")
+  debug_assert(text_column(after_id, "runtime_session_id") == to_id, "runtime_session_id transitions to new UUID")
+
+  // Probe: BEFORE INSERT trigger rejecting runtime_sessions write must roll back the entire
+  // account switch transaction, leaving sessions.profile and runtime_session_id unchanged.
+  let blocked_key = "chat:afresh-blocked"
+  let blocked_id = "99999999-9999-4999-8999-999999999999"
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,profile_pinned,model,workspace,token,runtime_session_id,running,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc',0,'opus','/w',?1,?2,1,1,1,'ws1')",
+      [base_codec::json_str(blocked_key), base_codec::json_str(blocked_id)],
+    ).is_ok(),
+    "insert blocked session",
+  )
+  debug_assert(
+    db.exec("CREATE TRIGGER test_block_runtime_sessions BEFORE INSERT ON runtime_sessions WHEN NEW.session_key='chat:afresh-blocked' BEGIN SELECT RAISE(ABORT, 'blocked'); END;").is_ok(),
+    "create blocking trigger",
+  )
+  let blocked_res = apply_account_switch(db, owner, blocked_key, run, "cc2", 1001L)
+  debug_assert(blocked_res.is_none(), "apply_account_switch must fail closed when runtime_sessions insert aborts")
+  let blocked_after = aas_first_row(db, "SELECT profile, runtime_session_id FROM sessions WHERE key=?1", [base_codec::json_str(blocked_key)])
+  debug_assert(text_column(blocked_after, "profile") == "cc", "rolled-back switch must keep profile=cc")
+  debug_assert(text_column(blocked_after, "runtime_session_id") == blocked_id, "rolled-back switch must keep old runtime_session_id")
+
+  // Regression: owner.stopping check must take precedence over rate_limit failover so a stopped turn
+  // never switches profile or restarts a new runner even when a backup profile (cc2) exists.
+  owner.stopping.set(blocked_key, "turn-stop")
+  debug_assert(ended_failover_reason(owner, blocked_key, "turn-stop", Some("rate_limit")).is_none(), "stopped turn must not trigger rate_limit failover")
+  debug_assert(ended_failover_reason(owner, blocked_key, "turn-other", Some("rate_limit")) == Some("rate_limit"), "non-stopped turn still classifies rate_limit failover")
+  let still_cc = aas_first_row(db, "SELECT profile FROM sessions WHERE key=?1", [base_codec::json_str(blocked_key)])
+  debug_assert(text_column(still_cc, "profile") == "cc", "stopped turn keeps original profile cc")
+
+  engine.close()
+  aas_rm(dir)
+}
+
+test "parity(actor-afresh-source): production rate-limit failover carries Claude subagents via WaitPool across 4 source modes and fails closed on SQL error" {
+  let modes = [
+    ("without point lookup", false, false, false, true),
+    ("missing", true, true, false, true),
+    ("other runtime", true, false, true, false),
+    ("without point lookup and another runtime", false, false, true, false),
+  ]
+  for mode in modes {
+    let (label, use_point, delete_row, set_codex, expect_copied) = mode
+    let dir = aas_temp_dir("subagent-carry")
+    let home1 = dir + "/profiles/cc"
+    let home2 = dir + "/profiles/cc2"
+    let from_id = "11111111-1111-4111-8111-111111111111"
+    let to_id = "22222222-2222-4222-8222-222222222222"
+    let proj1 = home1 + "/projects/-w"
+    let sub1 = proj1 + "/" + from_id + "/subagents"
+    debug_assert(station_sys::mkdir_p(sub1) && station_sys::mkdir_p(home2), "mkdir subagents " + label)
+    debug_assert(station_sys::write_file_atomic(proj1 + "/" + from_id + ".jsonl", "{}\n".to_bytes()), "write main jsonl")
+    debug_assert(station_sys::write_file_atomic(sub1 + "/agent-a1.jsonl", "{\"agent\":\"a1\"}\n".to_bytes()), "write subagent jsonl")
+    debug_assert(station_sys::write_file_atomic(sub1 + "/agent-a1.meta.json", "{\"id\":\"a1\"}\n".to_bytes()), "write subagent meta")
+    aas_write_config(dir, home1, home2)
+    let init_db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+    debug_assert(station_store::init_schema(init_db).is_ok(), "init_schema")
+    init_db.close()
+    let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+    let engine = match attach(dir, admin) { Ok(e) => e; Err(e) => panic("attach: " + e) }
+    let db = match engine.app.gen().resources.db { Some(d) => d; None => panic("no db") }
+    let key = "chat:subagent-" + label
+    aas_seed_session_and_thread(db, key, from_id)
+    if !delete_row {
+      let rt = if set_codex { "codex" } else { "claude" }
+      debug_assert(
+        db.run(
+          "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES(?1,?2,'cc',100,?3)",
+          [base_codec::json_str(key), base_codec::json_str(from_id), base_codec::json_str(rt)],
+        ).is_ok(),
+        "seed runtime_session " + label,
+      )
+    }
+
+    let pool = WaitPool::new(1, 8)
+    let owner = wt_test_owner(dir)
+    owner.failover.waits = Some(pool)
+    owner.failover.afresh_use_point_lookup = use_point
+    owner.failover.afresh_next_id = Some(to_id)
+    owner.failover.stopped_tasks.set(key, [
+      BackgroundTask::{ id: "a1", kind: "agent", description: "profile the build" },
+      BackgroundTask::{ id: "sh1", kind: "shell", description: "watch tests" },
+    ])
+    let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+    let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+    let run = Running::{
+      progress_post: false, progress_seq: 0L, pending: None, tried: ["cc"], profile: "cc", prompt: user_line("continue"),
+      steerable: true, input: steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+      stop: host_runtime::CancelToken::new(), turn: "turn-rl", thread_id: 1L, trigger_ts: "1.1", opening: false,
+    }
+    let launched_prompts : Array[String] = []
+    let launched_profiles : Array[String] = []
+    let on_start = Some(fn(row : Map[String, base_codec::Json], _t : String, prompt : String, _tried : Array[String]) -> Result[Unit, String] {
+      launched_profiles.push(text_column(row, "profile"))
+      launched_prompts.push(prompt)
+      Ok(())
+    })
+
+    // Production rate-limit failover entrypoint (`handle_turn_ended_failover_with`) switches cc -> cc2,
+    // clears `sessions.runtime_session_id = NULL`, and defers runner start until WaitPool carries subagents.
+    let handled = handle_turn_ended_failover_with(
+      None, None, engine, db, owner, key, run, "usage limit reached (rate_limit_error)", 2000L, 2000L,
+      on_start=on_start, fail_kind=TurnFailKind::RateLimit,
+    )
+    debug_assert(handled, "rate-limit failover must handle switch for " + label)
+    debug_assert(launched_prompts.length() == 0, "runner launch must wait for WaitPool carry for " + label)
+    let target_jsonl = home2 + "/projects/-w/" + to_id + "/subagents/agent-a1.jsonl"
+    let target_meta = home2 + "/projects/-w/" + to_id + "/subagents/agent-a1.meta.json"
+    debug_assert(station_sys::lstat_raw(target_jsonl).is_none(), "subagent copy must not happen synchronously on actor for " + label)
+
+    // Execute the queued WaitPool job and hand Request::SubagentsCarried to `handle_subagents_carried`.
+    match pool.queue.try_recv() {
+      Ok(Some(Job::CarrySubagents(job))) => job.run()
+      _ => panic("expected CarrySubagentsJob in WaitPool for " + label)
+    }
+    let copied = station_sys::lstat_raw(target_jsonl).is_some()
+    debug_assert(copied == expect_copied, "copied mismatch for " + label)
+    debug_assert(station_sys::lstat_raw(target_meta).is_some() == expect_copied, "meta copied mismatch for " + label)
+    match owner.box.try_recv() {
+      Ok(Some(Request::SubagentsCarried(done))) => {
+        debug_assert(done.key == key && done.from_id == from_id && done.to_id == to_id, "carried identity for " + label)
+        handle_subagents_carried(None, None, engine, db, owner, done)
+      }
+      _ => panic("expected Request::SubagentsCarried for " + label)
+    }
+    debug_assert(launched_profiles == ["cc2"], "deferred runner must launch on cc2 for " + label)
+    debug_assert(launched_prompts.length() == 1, "deferred runner must receive carried prompt for " + label)
+    let p = launched_prompts[0]
+    if expect_copied {
+      debug_assert(p.contains("subagent a1 (profile the build): SendMessage to it goes on from where it stopped"), "resumable prompt note for " + label)
+      debug_assert(p.contains("background command sh1 (watch tests)") && !p.contains("sh1 (watch tests): SendMessage"), "shell task is not resumable via SendMessage")
+    } else {
+      debug_assert(p.contains("subagent a1 (profile the build)") && !p.contains("SendMessage to it goes on"), "non-resumable prompt note for " + label)
+    }
+
+    // Verify `should_carry_subagents` with sessions.runtime_session_id = NULL distinguishes truly missing
+    // (`Ok(true)` without falling back to sessions.runtime_session_id) vs SQL query error (`Err(_)`).
+    if delete_row {
+      let _ = db.run("DELETE FROM runtime_sessions WHERE session_key=?1", [base_codec::json_str(key)])
+      debug_assert(should_carry_subagents(db, key, from_id, "claude", use_point_lookup=false) == Ok(true), "truly missing source returns Ok(true)")
+      debug_assert(db.exec("DROP TABLE sessions").is_ok(), "drop sessions to trigger real SQL error")
+      debug_assert(should_carry_subagents(db, key, from_id, "claude", use_point_lookup=true).is_err(), "point lookup SQL error must return Err (fail-closed)")
+      debug_assert(should_carry_subagents(db, key, from_id, "claude", use_point_lookup=false).is_err(), "fallback scan SQL error must return Err (fail-closed)")
+    }
+    engine.close()
+    aas_rm(dir)
+  }
+}

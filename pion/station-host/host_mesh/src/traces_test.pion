@@ -1,0 +1,371 @@
+// Parity tests for station/test/traces.test.ts: W3C traceparent, route redaction, tail-only/slowMs/alwaysKeep,
+// OTLP batch formatting (keys + exact stringValues), scheduled 3s flush/retry/drop/10-min rate limit, and internal root spans.
+import "base_codec"
+
+struct TestClockNs {
+  mut ns : Int64
+}
+
+fn span_of(tr : Traces, parent : Option[TraceParent], clk : TestClockNs, ms : Int64, failed : Bool, name : String = "GET /a") -> Unit {
+  match tr.start(parent) {
+    None => ()
+    Some(sp) => {
+      clk.ns = clk.ns + ms * 1000000L
+      tr.end(sp, name, [], failed)
+    }
+  }
+}
+
+fn flush_step(tr : Traces, clk : TestClockNs) -> Unit {
+  clk.ns = clk.ns + TRACE_EXPORT_NS
+  let _ = tr.flush_if_due()
+}
+
+fn attr_str(attr : base_codec::Json) -> (String, String) {
+  let k = match base_codec::json_get(attr, "key") { Some(Str(s)) => s; _ => "" }
+  let v = match base_codec::json_get(attr, "value") {
+    Some(vo) => match base_codec::json_get(vo, "stringValue") { Some(Str(s)) => s; _ => "" }
+    None => ""
+  }
+  (k, v)
+}
+
+test "parity(traces): a traceparent is read as W3C says" {
+  let parent = match parse_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") {
+    Some(p) => p
+    None => panic("expected valid traceparent")
+  }
+  debug_assert(parent.sampled, "sampled bit 1")
+  debug_assert(parent.span == "00f067aa0ba902b7", "span id matches")
+  let unsampled = match parse_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00") {
+    Some(p) => p
+    None => panic("expected valid unsampled traceparent")
+  }
+  debug_assert(!unsampled.sampled, "sampled bit 0")
+  for bad in ["", "00-zz-00f067aa0ba902b7-01", "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"] {
+    debug_assert(parse_parent(bad).is_none(), "invalid traceparent rejected: " + bad)
+  }
+}
+
+test "parity(traces): spans only when on and sampled" {
+  let parent = parse_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+  debug_assert(Traces::new(false).start(parent).is_none(), "disabled traces returns None")
+  let on = Traces::new(true)
+  debug_assert(on.start(None).is_none(), "null parent returns None")
+  debug_assert(on.start(parse_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")).is_none(), "unsampled parent returns None")
+  let sp = match on.start(parent) {
+    Some(s) => s
+    None => panic("expected span")
+  }
+  let tp = trace_parent_header(sp)
+  debug_assert(tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-") && tp.ends_with("-01"), "traceparent header format")
+  on.end(sp, "GET /admin/api/threads", [("http.response.status_code", IntAttr(200L))], false)
+  debug_assert(on.spans.length() == 1, "one recorded span")
+  let rec = on.spans[0]
+  debug_assert(base_codec::json_get(rec, "parentSpanId") is Some(Str("00f067aa0ba902b7")), "parentSpanId preserved")
+  let attrs = match base_codec::json_get(rec, "attributes") {
+    Some(Arr(xs)) => xs
+    _ => panic("missing attributes")
+  }
+  let val0 = match base_codec::json_get(attrs[0], "value") {
+    Some(v) => v
+    None => panic("missing attr value")
+  }
+  debug_assert(base_codec::json_get(val0, "intValue") is Some(Str("200")), "intValue serialized as string 200")
+  debug_assert(base_codec::json_get(rec, "spanId") is Some(Str(sid)) && sid == tp.slice(36, 52), "spanId matches traceparent")
+  on.spans.clear()
+  on.close()
+}
+
+test "parity(traces): routes hide ids" {
+  debug_assert(trace_route("/admin/api/threads/42/messages?limit=50") == "/admin/api/threads/:id/messages", "thread id hidden")
+  debug_assert(trace_route("/admin/api/sessions/slack:T1:C1/files?name=a.pdf") == "/admin/api/sessions/:id/files", "session id hidden")
+}
+
+test "parity(traces): where only the tail is kept: a failed or slow span, never a quick one that did not fail" {
+  let parent = parse_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+  let clk = TestClockNs::{ ns: 1000L }
+  let tail = Traces::new(true, tail_only=true, mono_ns=fn() -> Int64 { clk.ns })
+  span_of(tail, parent, clk, 20L, false, name="quick")
+  span_of(tail, parent, clk, 20L, true, name="failed")
+  span_of(tail, parent, clk, 999L, false, name="almost")
+  span_of(tail, parent, clk, 1000L, false, name="slow")
+  debug_assert(tail.spans.length() == 2, "only failed and slow kept")
+  debug_assert(base_codec::json_get(tail.spans[0], "name") is Some(Str("failed")), "first is failed")
+  debug_assert(base_codec::json_get(tail.spans[1], "name") is Some(Str("slow")), "second is slow")
+  debug_assert(tail.start(parent).is_some(), "tailOnly still starts span for downstream propagation")
+  tail.close()
+
+  let all = Traces::new(true, mono_ns=fn() -> Int64 { clk.ns })
+  span_of(all, parent, clk, 20L, false, name="quick")
+  span_of(all, parent, clk, 20L, true, name="failed")
+  debug_assert(all.spans.length() == 2, "all spans kept when tail_only=false")
+  all.close()
+
+  let slower = Traces::new(true, tail_only=true, slow_ms=5000, mono_ns=fn() -> Int64 { clk.ns })
+  span_of(slower, parent, clk, 1000L, false, name="slow")
+  debug_assert(slower.spans.length() == 0, "1000ms dropped under slow_ms=5000")
+  slower.close()
+
+  let off = Traces::new(false, mono_ns=fn() -> Int64 { clk.ns })
+  debug_assert(off.start(parent).is_none(), "off returns None")
+  off.close()
+}
+
+test "parity(traces): a batch sent is not said; one that fails once goes at the next flush" {
+  let parent = parse_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+  let clk = TestClockNs::{ ns: 1000L }
+  let drops : Array[TraceDropLog] = []
+  let tr = Traces::new(true, mono_ns=fn() -> Int64 { clk.ns }, on_drop=fn(d : TraceDropLog) -> Unit { drops.push(d) })
+  let sent_sizes : Array[Int] = []
+  let mut failing = 1
+  tr.export_to(fn(batch : Array[base_codec::Json]) -> Result[Unit, String] {
+    if failing > 0 {
+      failing -= 1
+      return Err("still.fail cloud answered 503")
+    }
+    sent_sizes.push(batch.length())
+    Ok(())
+  })
+  span_of(tr, parent, clk, 5L, false)
+  span_of(tr, parent, clk, 5L, false)
+  debug_assert(!tr.flush_if_due(), "not due before 3s")
+  flush_step(tr, clk)
+  debug_assert(sent_sizes.length() == 0, "first flush failed")
+  debug_assert(tr.spans.length() == 2, "spans put back for retry")
+  debug_assert(drops.length() == 0, "no drop warning on first failure")
+  flush_step(tr, clk)
+  debug_assert(sent_sizes.length() == 1 && sent_sizes[0] == 2, "second scheduled flush delivered 2 spans")
+  debug_assert(tr.spans.length() == 0, "buffer emptied after send")
+  debug_assert(drops.length() == 0, "no drop warning on success")
+  tr.close()
+}
+
+test "parity(traces): a batch that fails again is dropped, said once in 10 min; a 4xx is not sent again" {
+  let parent = parse_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+  let clk = TestClockNs::{ ns: 1000L }
+  let drops : Array[TraceDropLog] = []
+  let tr = Traces::new(true, mono_ns=fn() -> Int64 { clk.ns }, on_drop=fn(d : TraceDropLog) -> Unit { drops.push(d) })
+  let mut calls = 0
+  let mut err_msg = "still.fail cloud answered 503"
+  tr.export_to(fn(_batch : Array[base_codec::Json]) -> Result[Unit, String] {
+    calls += 1
+    Err(err_msg)
+  })
+  span_of(tr, parent, clk, 5L, false)
+  flush_step(tr, clk)
+  flush_step(tr, clk)
+  debug_assert(calls == 2, "retried once on 503")
+  debug_assert(tr.spans.length() == 0, "dropped after second 503")
+  debug_assert(drops.length() == 1 && drops[0].error == "still.fail cloud answered 503" && drops[0].count == 1, "warn logged once")
+  drops.clear()
+
+  // Within 10 min: dropped, not said.
+  span_of(tr, parent, clk, 5L, false)
+  flush_step(tr, clk)
+  flush_step(tr, clk)
+  debug_assert(calls == 4, "second batch retried once")
+  debug_assert(drops.length() == 0, "suppressed within 10 min")
+
+  // 4xx: dropped immediately without retry.
+  err_msg = "still.fail cloud answered 413"
+  span_of(tr, parent, clk, 5L, false)
+  span_of(tr, parent, clk, 5L, false)
+  flush_step(tr, clk)
+  debug_assert(calls == 5, "413 not retried")
+  debug_assert(tr.spans.length() == 0, "413 dropped at once")
+  debug_assert(drops.length() == 0, "still within 10 min")
+
+  // After 10 min: drop warning fires again.
+  clk.ns = clk.ns + 600000000000L
+  span_of(tr, parent, clk, 5L, false)
+  flush_step(tr, clk)
+  debug_assert(calls == 6, "413 after 10 min")
+  debug_assert(drops.length() == 1 && drops[0].error == "still.fail cloud answered 413" && drops[0].count == 1, "warn logged again after 10 min")
+  tr.close()
+}
+
+test "parity(traces): an OTLP batch says what describes the station, an empty one left out" {
+  debug_assert(otlp_body("s1", []) == otlp_body("s1", [], []), "default resource matches empty")
+  let raw = otlp_body(
+    "s1",
+    [base_codec::json_obj([("a", base_codec::json_int(1))])],
+    [("service.version", "0.1.1"), ("os.type", "darwin"), ("host.arch", ""), ("", "x")],
+  )
+  let doc = match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid OTLP JSON: " + e)
+  }
+  let rspans = match base_codec::json_get(doc, "resourceSpans") {
+    Some(Arr(xs)) => xs
+    _ => panic("missing resourceSpans")
+  }
+  let res = match base_codec::json_get(rspans[0], "resource") {
+    Some(r) => r
+    None => panic("missing resource")
+  }
+  let attrs = match base_codec::json_get(res, "attributes") {
+    Some(Arr(xs)) => xs
+    _ => panic("missing resource attributes")
+  }
+  debug_assert(attrs.length() == 4, "empty key/value omitted; 4 attributes remain")
+  debug_assert(attr_str(attrs[0]) == ("service.name", "stillfail-mesh"), "attr 0 exact key+value")
+  debug_assert(attr_str(attrs[1]) == ("stillfail.station", "s1"), "attr 1 exact key+value")
+  debug_assert(attr_str(attrs[2]) == ("service.version", "0.1.1"), "attr 2 exact key+value")
+  debug_assert(attr_str(attrs[3]) == ("os.type", "darwin"), "attr 3 exact key+value")
+}
+
+test "parity(traces): internal root spans omit parentSpanId, set kind=1, respect tailOnly + alwaysKeep + slowMs, and no-op when off" {
+  let clk = TestClockNs::{ ns: 1000L }
+  let off = Traces::new(false, mono_ns=fn() -> Int64 { clk.ns })
+  debug_assert(off.start_root().is_none(), "off start_root is None")
+  off.record_internal(1000L, 2000L, "agent.open", [("stillfail.runtime", StrAttr("claude"))], false, always_keep=true)
+  record_trace_payload(
+    Some(off),
+    base_codec::json_obj([
+      ("name", base_codec::json_str("turn.run")),
+      ("startMs", base_codec::json_int(10)),
+      ("endMs", base_codec::json_int(20)),
+      ("attributes", base_codec::json_obj([("stillfail.runtime", base_codec::json_str("claude"))])),
+      ("failed", base_codec::json_bool(false)),
+      ("alwaysKeep", base_codec::json_bool(true)),
+      ("slowMs", base_codec::json_int(-1)),
+    ]),
+  )
+  debug_assert(off.spans.length() == 0, "off records nothing")
+  off.close()
+
+  let tail = Traces::new(true, tail_only=true, slow_ms=1000, mono_ns=fn() -> Int64 { clk.ns })
+  let s1 = match tail.start_root() { Some(s) => s; None => panic("expected s1") }
+  clk.ns = clk.ns + 10000000L
+  tail.end_internal(s1, "agent.open", [("stillfail.runtime", StrAttr("claude")), ("stillfail.kind", StrAttr("kick"))], false, always_keep=true)
+  debug_assert(tail.spans.length() == 1, "alwaysKeep keeps quick span")
+  let r1 = tail.spans[0]
+  debug_assert(base_codec::json_get(r1, "parentSpanId").is_none(), "root span omits parentSpanId")
+  debug_assert(base_codec::json_get(r1, "kind") is Some(Num(n, _)) && n == 1.0, "kind=1")
+  debug_assert(base_codec::json_get(r1, "name") is Some(Str("agent.open")), "name matches")
+  debug_assert(base_codec::json_get(base_codec::json_get(r1, "status").unwrap_or(base_codec::json_null()), "code") is Some(Num(n, _)) && n == 1.0, "status.code=1")
+
+  // Dropped when < slowMs (500ms) and not failed and !alwaysKeep.
+  let s2 = match tail.start_root() { Some(s) => s; None => panic("expected s2") }
+  clk.ns = clk.ns + 499000000L
+  tail.end_internal(s2, "mcp.tool", [("stillfail.tool", StrAttr("chat_post"))], false, always_keep=false, slow_ms=500)
+  debug_assert(tail.spans.length() == 1, "499ms dropped under slow_ms=500")
+
+  // Kept when >= slowMs (500ms).
+  let s3 = match tail.start_root() { Some(s) => s; None => panic("expected s3") }
+  clk.ns = clk.ns + 500000000L
+  tail.end_internal(s3, "mcp.tool", [("stillfail.tool", StrAttr("chat_post"))], false, always_keep=false, slow_ms=500)
+  debug_assert(tail.spans.length() == 2, "500ms kept under slow_ms=500")
+
+  // Payload helper records failed quick span with status=2 and omits null attributes.
+  record_trace_payload(
+    Some(tail),
+    base_codec::json_obj([
+      ("name", base_codec::json_str("station.task")),
+      ("startMs", base_codec::json_int(100)),
+      ("endMs", base_codec::json_int(120)),
+      ("attributes", base_codec::json_obj([
+        ("stillfail.task.small", base_codec::json_bool(true)),
+        ("stillfail.task.screen", base_codec::json_bool(false)),
+        ("stillfail.task.sync", base_codec::json_bool(false)),
+        ("stillfail.task.exit_code", base_codec::json_int(1)),
+        ("ignored", base_codec::json_null()),
+      ])),
+      ("failed", base_codec::json_bool(true)),
+      ("alwaysKeep", base_codec::json_bool(true)),
+      ("slowMs", base_codec::json_int(-1)),
+    ]),
+  )
+  debug_assert(tail.spans.length() == 3, "payload recorded")
+  let r3 = tail.spans[2]
+  debug_assert(base_codec::json_get(r3, "parentSpanId").is_none(), "payload span omits parentSpanId")
+  debug_assert(base_codec::json_get(r3, "kind") is Some(Num(n, _)) && n == 1.0, "payload kind=1")
+  debug_assert(base_codec::json_get(base_codec::json_get(r3, "status").unwrap_or(base_codec::json_null()), "code") is Some(Num(n, _)) && n == 2.0, "payload status.code=2")
+  let a3 = match base_codec::json_get(r3, "attributes") {
+    Some(Arr(xs)) => xs
+    _ => panic("missing r3 attributes")
+  }
+  debug_assert(a3.length() == 4, "null attribute omitted")
+  debug_assert(base_codec::json_get(a3[0], "key") is Some(Str("stillfail.task.small")), "a3[0]")
+  debug_assert(base_codec::json_get(a3[3], "key") is Some(Str("stillfail.task.exit_code")), "a3[3]")
+  tail.close()
+}
+
+test "parity(traces): Comma provider skips trace export with zero HTTP requests; Stillfail posts signed OTLP to /v1/telemetry/traces" {
+  let tmp = station_sys::tmpdir() + "/stillfail-traces-prov-" + trace_unique_hex(8)
+  let mesh_dir = tmp + "/mesh"
+  debug_assert(station_sys::mkdir_p(mesh_dir), "mkdir mesh dir")
+  let seed = "0123456789abcdef0123456789abcdef".to_bytes()
+  debug_assert(station_sys::write_file_atomic(mesh_dir + "/secret.key", seed), "write secret.key")
+  let spans_json = "[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"mcp.tool\"}]"
+
+  // 1. Comma provider: telemetry is None -> zero HTTP requests.
+  let comma_cloud = "{\"provider\":\"comma\",\"station\":\"st-comma-1\",\"origin\":\"https://comma.example.com\"}"
+  debug_assert(station_sys::write_file_atomic(mesh_dir + "/cloud.json", comma_cloud.to_bytes()), "write comma cloud.json")
+  let mut calls = 0
+  let r_comma = post_cloud_traces_with(tmp, spans_json, "1.0.0", 1700000000000L, fn(_u : String, _h : String, _b : String) -> Result[Int, String] {
+    calls += 1
+    Ok(200)
+  })
+  debug_assert(r_comma.is_ok(), "comma returns Ok(())")
+  debug_assert(calls == 0, "comma makes zero HTTP requests")
+
+  // 2. Stillfail provider: telemetry is Some -> 1 signed POST to /v1/telemetry/traces.
+  let sf_cloud = "{\"provider\":\"stillfail\",\"station\":\"st-sf-1\",\"origin\":\"https://cloud.example.com/\"}"
+  debug_assert(station_sys::write_file_atomic(mesh_dir + "/cloud.json", sf_cloud.to_bytes()), "write stillfail cloud.json")
+  let mut got_url = ""
+  let mut got_hdrs = ""
+  let mut got_body = ""
+  let r_sf = post_cloud_traces_with(tmp, spans_json, "1.2.3", 1700000000000L, fn(u : String, h : String, b : String) -> Result[Int, String] {
+    calls += 1
+    got_url = u
+    got_hdrs = h
+    got_body = b
+    Ok(200)
+  })
+  debug_assert(r_sf.is_ok(), "stillfail returns Ok(())")
+  debug_assert(calls == 1, "stillfail makes 1 HTTP request")
+  debug_assert(got_url == "https://cloud.example.com/v1/telemetry/traces", "stillfail URL matches telemetry spec")
+  debug_assert(got_hdrs.contains("x-stillfail-station: st-sf-1"), "signed header includes station")
+  debug_assert(got_hdrs.contains("x-stillfail-signature:"), "signed header includes signature")
+  debug_assert(got_body.contains("\"stillfail.station\"") && got_body.contains("\"st-sf-1\""), "OTLP body carries station")
+
+  let _ = station_sys::unlink(mesh_dir + "/cloud.json")
+  let _ = station_sys::unlink(mesh_dir + "/secret.key")
+  let _ = station_sys::rmdir(mesh_dir)
+  let _ = station_sys::rmdir(tmp)
+}
+
+test "parity(traces): next_flush_delay_ms tracks armed 3s deadline and returns -1 when idle or closed" {
+  let clk = TestClockNs::{ ns: 1000000000L }
+  let tr = Traces::new(true, mono_ns=fn() -> Int64 { clk.ns })
+  debug_assert(tr.next_flush_delay_ms() == -1L, "idle returns -1")
+  let sp = match tr.start_root() { Some(s) => s; None => panic("expected root") }
+  tr.end_internal(sp, "mcp.tool", [], true)
+  debug_assert(tr.next_flush_delay_ms() == 3000L, "freshly armed returns 3000ms")
+  clk.ns = clk.ns + 1250000000L
+  debug_assert(tr.next_flush_delay_ms() == 1750L, "mid-window returns remaining 1750ms")
+  clk.ns = clk.ns + 2000000000L
+  debug_assert(tr.next_flush_delay_ms() == 0L, "past deadline returns 0ms")
+  tr.flush()
+  debug_assert(tr.next_flush_delay_ms() == -1L, "after flush returns -1")
+  let sp2 = match tr.start_root() { Some(s) => s; None => panic("expected root 2") }
+  tr.end_internal(sp2, "mcp.tool", [], true)
+  debug_assert(tr.next_flush_delay_ms() == 3000L, "re-armed returns 3000ms")
+  tr.close()
+  debug_assert(tr.next_flush_delay_ms() == -1L, "closed returns -1")
+}
+
+test "parity(traces): Traces close drops pending spans without flushing when stopped" {
+  let clk = TestClockNs::{ ns: 1000L }
+  let tr = Traces::new(true, mono_ns=fn() -> Int64 { clk.ns })
+  let mut calls = 0
+  tr.export_to(fn(_b : Array[base_codec::Json]) -> Result[Unit, String] { calls = calls + 1; Ok(()) })
+  let sp = match tr.start_root() { Some(s) => s; None => panic("expected root") }
+  tr.end_internal(sp, "mcp.tool", [], false)
+  debug_assert(tr.spans.length() == 1 && tr.next_flush_delay_ms() == 3000L, "armed before close")
+  tr.close()
+  clk.ns = clk.ns + TRACE_EXPORT_NS
+  debug_assert(!tr.flush_if_due() && calls == 0, "closed traces does not flush waiting batch")
+}

@@ -1,0 +1,2003 @@
+// Shrinkable command-driven runs of the client's whole main chain in one `RuntimeSession` on the stood-in shell
+// (`runtime_integration_test.pion`'s `Harness`, `account_slots_runtime_test.pion`'s `sl_session`): the host's wire
+// messages (`subscribe`, `unsubscribe`, `prefs.set`, `client.focus`, `client.wake`, `account.switch`,
+// `auth.signOut`) through `pion_core_runtime_send`, the real `ClientCore`, `CloudSync` and its `/v1/events` socket,
+// `station_autodial.pion`, `mesh_attach.pion`, `HubClientPool` and its socket, the views and the wire frames each
+// subscription is sent, with the cloud, the Hub and the device's storage answering whichever call a step names, late,
+// out of order, failed or never. Two accounts (`u-a`, `u-b`) with workspaces of their own (no workspace shared), most
+// runs with both running at once, each in its slot (`open_startup_slots`); a cloud whose lists and Hub change as steps
+// say; an account signed in again with new tokens (`auth.complete`'s `finish_verified_auth_complete_k`); stations
+// behind the Hub answering what the client opens through it (`streams-v1`: their replies, and their `/events` streams
+// telling each overview as it moves). The host keeps what it is sent as the app does: `keyed` deltas
+// (`protocol::apply_keyed`), each authorization boundary dropping what it covers (`client.pion` `take_auth`).
+//
+// Every choice a step makes is in its `Mc` (which pending call, socket or subscription, the fault, the clock's step):
+// a replay draws nothing from the runtime's `rng`, so a case with steps cut still means what it said, and a failure
+// shrinks to the few steps that make it (`prop::check_commands`), its `PROP-FAIL` steps pasted as a fixed replay
+// below (`prop::replay_commands`). The core walks some `Map`s in their hash order, which each process seeds anew: a
+// case that turns on it is replayed as it failed with `PION_HASH_SEED` set.
+//
+// Properties (`MC_*`), after every step unless said:
+// - `isolation`: each slot links, dials and holds only its own account's workspaces and stations; no subscription shows
+//   anything of an account no longer signed in here, nor, one account running alone, of the other.
+// - `no_secret`: no frame the host is sent carries a token (`acc-*`, `ref-*`, the Hub's `hubtok-*`, a credential).
+// - `no_defect`: no task failed with nobody waiting (`effect::Runtime` `defects`).
+// - `autodial`: a station dialled for the cloud's list is linked; one waiting is not linked by the list.
+// - `frames_match`: each live subscription's view built from its frames is what a fresh subscription to the same topic
+//   is first sent, and one still waiting while a fresh one has its value is stuck (`Probe`, and every one at the end).
+// - `station_told` (at the end): each workspace reached through the Hub shows on its `connects` page the connect of its
+//   stations' overviews as their `/events` streams last told them (station events, the database, the views, frames).
+// - `converges` (at the end): the cloud and the Hub answering everything as they now say, the clock run on, each
+//   running account's workspaces are its linked ones, and its listed stations are linked.
+// - `stop_clean` (at the end): the session stopped (every slot with it), nothing is linked, waits, or is dialled.
+import "base_codec"
+import "effect"
+import "mesh"
+import "prop"
+import "protocol"
+import "sync"
+import "views"
+import "wire"
+
+let MC_WA1 : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+let MC_WA2 : String = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+let MC_WB1 : String = "01DX5ZZKBKACTAV9WEVGEMMVRZ"
+let MC_ST : Array[String] = [
+  "1111111111111111111111111111111111111111111111111111111111111111",
+  "2222222222222222222222222222222222222222222222222222222222222222",
+  "3333333333333333333333333333333333333333333333333333333333333333",
+]
+let MC_HUB : String = "wss://hub.example/v1/hub/ws"
+
+fn mc_all_ws() -> Array[String] {
+  [MC_WA1, MC_WA2, MC_WB1]
+}
+
+/// The account a workspace is the cloud's for.
+fn mc_owner(ws : String) -> String {
+  if ws == MC_WB1 { "u-b" } else { "u-a" }
+}
+
+/// One step of a run, each choice in it. `pick` indexes among what is pending at that step (modulo how many there
+/// are; nothing where none).
+enum Mc {
+  /// Every other account signed in here opened in a slot of its own beside the primary, as `startup.pion` opens them
+  /// (`open_startup_slots`): the accounts run at once, `account.switch` moves between slots.
+  OpenSlots
+  /// The mounted account's `/v1/me` read again (`trigger_me_reconcile`).
+  ReadMe
+  /// A pending cloud `fetch` answered as the cloud now says for the token it carries: 0 as it is, 1 `503`,
+  /// 2 `403 not_beta`, 3 `401`, 4 `500`, 5 a network failure.
+  Fetch(Int, Int)
+  /// The cloud changes: 0 a workspace (`arg`) joined or left by its account, 1 a station (`arg`: workspace × 3 +
+  /// station) added or removed, 2 an account's (`arg` 0 `u-a`, 1 `u-b`) Hub turned on or off, 3 a station's (as 1)
+  /// presence on the Hub flipped, 4 a workspace renamed, 5 the account's role in a workspace moved, 6 a station's (as 1)
+  /// overview moved (told on its `/events` stream alone).
+  World(Int, Int)
+  /// A pending `ws.open` answered: opened (`true`) or refused.
+  Open(Int, Bool)
+  /// A pending `ws.send` acked.
+  Send(Int)
+  /// A pending `ws.next` of the cloud's `/v1/events` answered: 0 `workspaces`, 1 `workspace` (`ws`), 2 `station`
+  /// online flip (`ws`), 3 a `workspaces` entry patch (`ws`), 4 the socket lost.
+  Event(Int, Int, Int)
+  /// A pending `ws.next` of a Hub socket answered: 0 its next due frame (challenge, welcome, a roster asked, else a
+  /// station's life), 1 the socket lost, 2 `kicked`.
+  Hub(Int, Int)
+  /// A pending `storage.get` answered none, or a `storage.set` / `storage.delete` done.
+  Storage(Int)
+  /// The host subscribes: a topic (`topic`) of a workspace (`ws`).
+  Sub(Int, Int)
+  /// A live subscription (`pick`) let go of.
+  Unsub(Int)
+  /// A live subscription (`pick`) compared with a fresh one to its topic.
+  Probe(Int)
+  /// `prefs.set`: the workspace in view (`ws`), other workspaces followed (`true`) or not.
+  Prefs(Int, Bool)
+  /// `client.focus` visible and focused, or neither.
+  Focus(Bool)
+  /// `client.wake`: away (ms), a network change, a retry.
+  Wake(Int, Bool, Bool)
+  /// `account.switch` to `u-a` (0) or `u-b` (1).
+  Switch(Int)
+  /// `auth.signOut` of `u-a` (0) or `u-b` (1).
+  SignOut(Int)
+  /// An account (0 `u-a`, 1 `u-b`) signed in again here with a new session and new tokens (disk and memory).
+  SignIn(Int)
+  /// A station's answer on a stream the client opened through the Hub (`pick` among those open): 0 as the station
+  /// says (a request's reply whole; an `/events` stream's head, then each overview it has not told yet as an
+  /// `overview` event), 1 the Hub resets it (`STATION_OFFLINE`), 2 a `503` (an `/events` stream ended instead).
+  Station(Int, Int)
+  /// The person sends a chat a message (`chat.send`) on the first station of a workspace (`ws`): a write the station
+  /// takes through the Hub, or the mesh where the Hub cannot carry it.
+  Write(Int)
+  /// The virtual clock moved by `ms`.
+  Advance(Int)
+  /// Ready fibers run.
+  Settle
+}
+
+fn mc_show(c : Mc) -> String {
+  match c {
+    Mc::OpenSlots => "Mc::OpenSlots"
+    Mc::ReadMe => "Mc::ReadMe"
+    Mc::Fetch(p, f) => "Mc::Fetch(" + p.to_string() + ", " + f.to_string() + ")"
+    Mc::World(k, a) => "Mc::World(" + k.to_string() + ", " + a.to_string() + ")"
+    Mc::Open(p, ok) => "Mc::Open(" + p.to_string() + ", " + ok.to_string() + ")"
+    Mc::Send(p) => "Mc::Send(" + p.to_string() + ")"
+    Mc::Event(p, k, w) => "Mc::Event(" + p.to_string() + ", " + k.to_string() + ", " + w.to_string() + ")"
+    Mc::Hub(p, k) => "Mc::Hub(" + p.to_string() + ", " + k.to_string() + ")"
+    Mc::Storage(p) => "Mc::Storage(" + p.to_string() + ")"
+    Mc::Sub(t, w) => "Mc::Sub(" + t.to_string() + ", " + w.to_string() + ")"
+    Mc::Unsub(p) => "Mc::Unsub(" + p.to_string() + ")"
+    Mc::Probe(p) => "Mc::Probe(" + p.to_string() + ")"
+    Mc::Prefs(w, o) => "Mc::Prefs(" + w.to_string() + ", " + o.to_string() + ")"
+    Mc::Focus(v) => "Mc::Focus(" + v.to_string() + ")"
+    Mc::Wake(a, n, r) => "Mc::Wake(" + a.to_string() + ", " + n.to_string() + ", " + r.to_string() + ")"
+    Mc::Switch(a) => "Mc::Switch(" + a.to_string() + ")"
+    Mc::SignOut(a) => "Mc::SignOut(" + a.to_string() + ")"
+    Mc::SignIn(a) => "Mc::SignIn(" + a.to_string() + ")"
+    Mc::Station(p, k) => "Mc::Station(" + p.to_string() + ", " + k.to_string() + ")"
+    Mc::Write(w) => "Mc::Write(" + w.to_string() + ")"
+    Mc::Advance(ms) => "Mc::Advance(" + ms.to_string() + ")"
+    Mc::Settle => "Mc::Settle"
+  }
+}
+
+/// Simpler forms of a step: the first of what is pending, a plain answer, a shorter clock step.
+fn mc_simpler(c : Mc) -> Array[Mc] {
+  match c {
+    Mc::Fetch(p, f) if p > 0 || f > 0 => if p > 0 { [Mc::Fetch(0, f)] } else { [Mc::Fetch(0, 0)] }
+    Mc::Open(p, ok) if p > 0 => [Mc::Open(0, ok)]
+    Mc::Send(p) if p > 0 => [Mc::Send(0)]
+    Mc::Event(p, k, w) if p > 0 => [Mc::Event(0, k, w)]
+    Mc::Hub(p, k) if p > 0 => [Mc::Hub(0, k)]
+    Mc::Station(p, k) if p > 0 || k > 0 => if p > 0 { [Mc::Station(0, k)] } else { [Mc::Station(0, 0)] }
+    Mc::Storage(p) if p > 0 => [Mc::Storage(0)]
+    Mc::Unsub(p) if p > 0 => [Mc::Unsub(0)]
+    Mc::Probe(p) if p > 0 => [Mc::Probe(0)]
+    Mc::Advance(ms) if ms > 1 => [Mc::Advance(ms / 2)]
+    Mc::Wake(a, n, r) if a > 0 || n || r => [Mc::Wake(0, false, false)]
+    _ => []
+  }
+}
+
+/// `n` steps, the pending calls answered most, the accounts moved now and then.
+fn mc_cmds(rng : effect::Rng, n : Int) -> Array[Mc] {
+  let out : Array[Mc] = []
+  // (most runs as an app starts with two accounts signed in: both running, each in its slot)
+  if rng.chance(0.7) {
+    out.push(Mc::OpenSlots)
+  }
+  for _ in 0..<n {
+    let roll = rng.below(1000)
+    let p = rng.below(8)
+    let c = if roll < 60 {
+      Mc::ReadMe
+    } else if roll < 290 {
+      // (mostly as the cloud says, now and then a fault)
+      Mc::Fetch(p, if rng.chance(0.7) { 0 } else { rng.below(6) })
+    } else if roll < 340 {
+      Mc::World(rng.below(7), rng.below(9))
+    } else if roll < 390 {
+      Mc::Open(p, rng.chance(0.85))
+    } else if roll < 450 {
+      Mc::Send(p)
+    } else if roll < 520 {
+      Mc::Event(p, rng.below(5), rng.below(3))
+    } else if roll < 600 {
+      Mc::Hub(p, if rng.chance(0.85) { 0 } else { 1 + rng.below(2) })
+    } else if roll < 700 {
+      Mc::Storage(p)
+    } else if roll < 740 {
+      Mc::Sub(rng.below(8), rng.below(3))
+    } else if roll < 755 {
+      Mc::Unsub(p)
+    } else if roll < 790 {
+      Mc::Probe(p)
+    } else if roll < 810 {
+      Mc::Prefs(rng.below(3), rng.chance(0.6))
+    } else if roll < 825 {
+      Mc::Focus(rng.chance(0.7))
+    } else if roll < 845 {
+      Mc::Wake(if rng.chance(0.5) { rng.between(0, 5000) } else { rng.between(5000, 120000) }, rng.chance(0.3), rng.chance(0.2))
+    } else if roll < 870 {
+      Mc::Switch(rng.below(2))
+    } else if roll < 876 {
+      Mc::SignOut(rng.below(2))
+    } else if roll < 886 {
+      Mc::SignIn(rng.below(2))
+    } else if roll < 920 {
+      Mc::Station(p, if rng.chance(0.75) { 0 } else { 1 + rng.below(2) })
+    } else if roll < 930 {
+      Mc::Write(rng.below(3))
+    } else if roll < 960 {
+      Mc::Advance(if rng.chance(0.2) { rng.between(1, 60000) } else { rng.between(1, 5000) })
+    } else {
+      Mc::Settle
+    }
+    out.push(c)
+  }
+  out
+}
+
+// ---- the world the cloud and the Hub say -----------------------------------------------------------------------------
+
+/// What the cloud and the Hub say now.
+struct McWorld {
+  // (each account's workspaces, as `/v1/me` lists them)
+  member : Map[String, Bool]
+  // (each workspace's stations, by `<ws>/<station>`)
+  stations : Map[String, Bool]
+  rev : Map[String, Int]
+  hub : Map[String, Bool]
+  hub_online : Map[String, Bool]
+  online : Map[String, Bool]
+  names : Map[String, String]
+  roles : Map[String, String]
+  // (each station's overview as it is now, by its revision: what its `/events` tells once it moves)
+  ov_rev : Map[String, Int]
+  // (each account's tokens now, by sub; every token ever given, by the token: its account)
+  token_of : Map[String, String]
+  mut tokens_made : Int
+}
+
+fn McWorld::new() -> McWorld {
+  let w = McWorld::{
+    member: Map::new(),
+    stations: Map::new(),
+    rev: Map::new(),
+    hub: Map::new(),
+    hub_online: Map::new(),
+    online: Map::new(),
+    names: Map::new(),
+    roles: Map::new(),
+    ov_rev: Map::new(),
+    token_of: Map::new(),
+    tokens_made: 0,
+  }
+  for ws in mc_all_ws() {
+    w.member.set(ws, true)
+    w.rev.set(ws, 1)
+    w.stations.set(ws + "/" + MC_ST[0], true)
+  }
+  w.stations.set(MC_WA2 + "/" + MC_ST[1], true)
+  // (`u-a`'s workspaces served on the Hub from the start, `u-b`'s not until a step turns it on)
+  w.hub.set("u-a", true)
+  w
+}
+
+fn McWorld::workspaces_of(self : McWorld, sub : String) -> Array[String] {
+  let out : Array[String] = []
+  for ws in mc_all_ws() {
+    if mc_owner(ws) == sub && self.member.get(ws).unwrap_or(false) {
+      out.push(ws)
+    }
+  }
+  out
+}
+
+fn McWorld::stations_of(self : McWorld, ws : String) -> Array[String] {
+  let out : Array[String] = []
+  for st in MC_ST {
+    if self.stations.get(ws + "/" + st).unwrap_or(false) {
+      out.push(st)
+    }
+  }
+  out
+}
+
+/// A workspace's name and the account's role in it, as both the list (`/v1/me`) and its view say them.
+fn McWorld::name_of(self : McWorld, ws : String) -> String {
+  self.names.get(ws).unwrap_or("W" + ws.slice(0, 4))
+}
+
+fn McWorld::role_of(self : McWorld, ws : String) -> String {
+  self.roles.get(ws).unwrap_or("owner")
+}
+
+fn mc_me_json(w : McWorld, sub : String) -> String {
+  let items : Array[String] = []
+  for ws in w.workspaces_of(sub) {
+    items.push("{\"id\":\"" + ws + "\",\"name\":\"" + w.name_of(ws) + "\",\"role\":\"" + w.role_of(ws) + "\",\"created_at\":1700000000,\"stations\":" +
+      w.stations_of(ws).length().to_string() + ",\"members\":1}")
+  }
+  let hub = if w.hub.get(sub).unwrap_or(false) { ",\"hub_url\":\"" + MC_HUB + "\"" } else { "" }
+  let tag = sub.slice(2, sub.length())
+  "{\"user\":{\"sub\":\"" + sub + "\",\"email\":\"" + tag + "@example.com\",\"name\":\"" + tag + "\"},\"workspaces\":[" + items.join(",") +
+  "],\"relay_urls\":[\"https://r1.example\"]" + hub + "}"
+}
+
+fn mc_ws_json(w : McWorld, ws : String) -> String {
+  let sub = mc_owner(ws)
+  let tag = sub.slice(2, sub.length())
+  let items : Array[String] = []
+  let sts = w.stations_of(ws)
+  for i in 0..<sts.length() {
+    let online = w.online.get(ws + "/" + sts[i]).unwrap_or(true)
+    items.push("{\"id\":\"" + sts[i] + "\",\"name\":\"S" + i.to_string() + "\",\"online\":" + online.to_string() + "}")
+  }
+  // (with the caller's own `role` at its top, as `cloud/src/directory/workspaces.ts` answers it)
+  "{\"id\":\"" + ws + "\",\"name\":\"" + w.name_of(ws) + "\",\"rev\":" + w.rev.get(ws).unwrap_or(1).to_string() + ",\"role\":\"" + w.role_of(ws) +
+  "\",\"members\":[{\"sub\":\"" + sub + "\",\"email\":\"" + tag + "@example.com\",\"role\":\"" + w.role_of(ws) + "\"}],\"stations\":[" + items.join(",") + "]}"
+}
+
+// ---- a run -------------------------------------------------------------------------------------------------------------
+
+/// A socket the session opened: the cloud's `/v1/events` (`hub` false) or a Hub's, of `sub`.
+struct McSock {
+  hub : Bool
+  // (the account it is of: the cloud's socket by the token it opened with, a Hub's by the token its `hello` carried,
+  // as the Hub opens with no credential and reads the grant's token from `hello`: `hub_wire.pion` `hub_hello`)
+  mut sub : String
+  mut challenged : Bool
+  mut helloed : Bool
+  mut welcomed : Bool
+  // (what the client asked the Hub and was not answered yet: `(type, id, workspace)`)
+  asked : Array[(String, String, String)]
+  mut lost : Bool
+  // (frames due to the client on it, in order: a station's answers through the Hub; what the Hub tells of a
+  // station's life as it changes)
+  outq : Array[Bytes]
+  lives : Array[String]
+}
+
+/// A stream the client opened through the Hub (`streams-v1` `OPEN`): of which socket, its id, the station, what it
+/// asked, whether it is an `/events` stream (the SSE lane) and what was said on it.
+struct McStream {
+  sock : Int64
+  sid : Int
+  ws : String
+  st : String
+  path : String
+  write : Bool
+  sse : Bool
+  mut headed : Bool
+  mut said : Int
+  mut done : Bool
+}
+
+/// A subscription the host holds: its id, the message it was made with, and its view built from its frames.
+struct McSub {
+  id : Int64
+  ask : String
+  mut view : base_codec::Json
+  mut err : String
+  // (what its error said, in the words the person reads)
+  mut err_words : String
+  mut waiting : Bool
+  mut framed : Bool
+}
+
+struct Mcx {
+  h : Harness
+  sess : RuntimeSession
+  w : McWorld
+  socks : Map[Int64, McSock]
+  mut next_sock : Int
+  subs : Array[McSub]
+  mut next_id : Int
+  // (each account's session now; the accounts signed in here, by sub)
+  sessions : Map[String, String]
+  signed_in : Map[String, Bool]
+  // (the host visible: a hidden one's subscriptions are said nothing until it shows again, `b6c2e_hidden_topics_test`)
+  mut visible : Bool
+  // (the frames taken since the last check)
+  unchecked : Array[String]
+  // (the streams opened through the Hub)
+  streams : Array[McStream]
+  // (the authorization generations the host was told, as the app keeps them: `client.pion` `take_auth`)
+  mut global_gen : Int
+  scope_gen : Map[String, Int]
+  // (the connection the host was told it is on, and the generations an aggregate list and the vaults are under: a
+  // frame of another connection, or of an older generation, is dropped as the app drops it, `client.pion`
+  // `msg_stale_fields_resolved`)
+  mut conn : Int64
+  mut aggregate_gen : Int
+  mut vault_global : Int
+  vault_gens : Map[String, Int]
+  // (each write sent, by its id: what it was answered, `""` none yet)
+  writes : Map[Int64, String]
+}
+
+fn mc_account(sub : String, session : String, tok : String) -> AccountInfo {
+  let tag = sub.slice(2, sub.length())
+  AccountInfo::{
+    sub,
+    email: tag + "@example.com",
+    name: tag,
+    picture: "",
+    access: "acc-" + tok,
+    refresh: "ref-" + tok,
+    access_expires: 0L,
+    session,
+  }
+}
+
+fn Mcx::new() -> Mcx {
+  let h = Harness::new(hub_key=true)
+  let a = mc_account("u-a", "s-a", "a")
+  let b = mc_account("u-b", "s-b", "b")
+  let sess = sl_session(h, a, [a, b])
+  // (the cloud's events read as `startup.pion` starts them for the account mounted)
+  match sess.cloud {
+    Some(cs) => cs.start_events_ws(fn(ev : sync::CloudEvent) -> Unit { runtime_cloud_event(sess, "u-a", ev) }, on_reconnect=Some(fn() -> Unit { runtime_cloud_opened(sess) }))
+    None => ()
+  }
+  let _ = h.rt.run_ready()
+  let w = McWorld::new()
+  w.token_of.set("acc-a", "u-a")
+  w.token_of.set("ref-a", "u-a")
+  w.token_of.set("acc-b", "u-b")
+  w.token_of.set("ref-b", "u-b")
+  let sessions : Map[String, String] = Map::new()
+  sessions.set("u-a", "s-a")
+  sessions.set("u-b", "s-b")
+  let signed : Map[String, Bool] = Map::new()
+  signed.set("u-a", true)
+  signed.set("u-b", true)
+  // (the connection's handshake, `{ id: 0, auth }`, as `startup.pion` says it first: what the host's frames are held to)
+  let _ = sess.core.emit_auth_handshake()
+  let x = Mcx::{ h, sess, w, socks: Map::new(), next_sock: 500, subs: [], next_id: 1000, sessions, signed_in: signed, visible: true, unchecked: [], streams: [], global_gen: 0, scope_gen: Map::new(), conn: 0L, aggregate_gen: 0, vault_global: 0, vault_gens: Map::new(), writes: Map::new() }
+  let _ = x.take_frames()
+  x
+}
+
+/// The untaken held calls `ok` takes, in the order made.
+fn Mcx::pending(self : Mcx, ok : (HeldCall) -> Bool) -> Array[HeldCall] {
+  let out : Array[HeldCall] = []
+  for c in self.h.held {
+    if !c.taken && ok(c) {
+      out.push(c)
+    }
+  }
+  out
+}
+
+fn mc_sock_of(c : HeldCall) -> Int64 {
+  match base_codec::json_get(c.args, "id") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => -1L
+  }
+}
+
+/// The account whose token a call carries ("" where it carries none known).
+fn Mcx::account_of(self : Mcx, c : HeldCall) -> String {
+  let bearer = call_header(c, "authorization")
+  if bearer.starts_with("Bearer ") {
+    return self.w.token_of.get(bearer.slice(7, bearer.length())).unwrap_or("")
+  }
+  let text = base_codec::json_stringify(c.args)
+  for t in self.w.token_of.keys() {
+    if text.contains(t) {
+      return self.w.token_of.get(t).unwrap_or("")
+    }
+  }
+  ""
+}
+
+fn Mcx::run_ready(self : Mcx) -> Unit {
+  let _ = self.h.rt.run_ready()
+}
+
+fn Mcx::send(self : Mcx, json : String) -> Unit {
+  send(self.h, self.dev(), json)
+}
+
+/// The session the host's messages reach first (the primary slot, which moves as an account is signed out).
+fn Mcx::dev(self : Mcx) -> RuntimeSession {
+  slot_dev(self.sess)
+}
+
+fn Mcx::new_id(self : Mcx) -> Int {
+  self.next_id += 1
+  self.next_id
+}
+
+/// A cloud `fetch` answered as the cloud says for its token, or with `fault`.
+fn Mcx::answer_fetch(self : Mcx, c : HeldCall, fault : Int) -> Unit {
+  c.taken = true
+  if fault == 5 {
+    self.h.sh.refuse(c.id, "network down")
+    self.run_ready()
+    return
+  }
+  let url = call_url(c)
+  let sub = self.account_of(c)
+  let path = if url.starts_with(IT_ORIGIN) { url.slice(IT_ORIGIN.length(), url.length()) } else { url }
+  if fault == 1 {
+    self.h.reply(c, 503, "{\"error\":\"unavailable\"}")
+  } else if fault == 2 {
+    self.h.reply(c, 403, "{\"error\":\"not_beta\"}")
+  } else if fault == 3 || sub == "" || self.signed_in.get(sub) != Some(true) && !path.starts_with("/v1/auth/logout") {
+    self.h.reply(c, 401, "{\"error\":\"unauthorized\"}")
+  } else if fault == 4 {
+    self.h.reply(c, 500, "{\"error\":\"internal\"}")
+  } else if path == "/v1/me" {
+    self.h.reply(c, 200, mc_me_json(self.w, sub))
+  } else if path.starts_with("/v1/workspaces/") && path.ends_with("/credential") {
+    // (the account's device credential for one of its workspaces: what a station, or the Hub for it, admits it with)
+    let ws = path.slice(15, 15 + MC_WA1.length())
+    if mc_owner(ws) == sub && self.w.member.get(ws).unwrap_or(false) {
+      self.w.tokens_made += 1
+      let now_sec = pion_core_wall_now_ms() / 1000L
+      self.h.reply(c, 200, "{\"credential\":\"cred-" + sub + "-" + self.w.tokens_made.to_string() + "\",\"issued_at\":" + now_sec.to_string() +
+        ",\"expires_at\":" + (now_sec + 86400L).to_string() + ",\"relay_url\":\"https://r1.example\"}")
+    } else {
+      self.h.reply(c, 403, "{\"error\":\"forbidden\"}")
+    }
+  } else if path.starts_with("/v1/workspaces/") && path.length() == 15 + MC_WA1.length() {
+    let ws = path.slice(15, path.length())
+    if mc_owner(ws) == sub && self.w.member.get(ws).unwrap_or(false) {
+      self.h.reply(c, 200, mc_ws_json(self.w, ws))
+    } else {
+      self.h.reply(c, 403, "{\"error\":\"forbidden\"}")
+    }
+  } else if path == "/v1/hub/token" {
+    if self.w.hub.get(sub).unwrap_or(false) {
+      self.w.tokens_made += 1
+      let tok = "hubtok-" + sub + "-" + self.w.tokens_made.to_string()
+      self.w.token_of.set(tok, sub)
+      let wss : Array[String] = []
+      for ws in self.w.workspaces_of(sub) {
+        wss.push("\"" + ws + "\"")
+      }
+      self.h.reply(c, 200, "{\"hub_url\":\"" + MC_HUB + "\",\"client_id\":\"c-" + sub + "\",\"token\":\"" + tok + "\",\"workspaces\":[" + wss.join(",") + "]}")
+    } else {
+      self.h.reply(c, 404, "{\"error\":\"no_hub\"}")
+    }
+  } else if path.starts_with("/v1/auth/logout") {
+    self.h.reply(c, 204, "")
+  } else {
+    self.h.reply(c, 503, "{\"error\":\"unavailable\"}")
+  }
+}
+
+fn mc_is_cloud_fetch(c : HeldCall) -> Bool {
+  c.op == "fetch" && call_url(c).starts_with(IT_ORIGIN)
+}
+
+/// Text sent on socket `id` as its next message.
+fn Mcx::deliver(self : Mcx, c : HeldCall, text : String) -> Unit {
+  c.taken = true
+  self.h.sh.answer(c.id, base_codec::json_obj([("text", base_codec::json_str(text))]))
+  self.run_ready()
+}
+
+fn Mcx::lose(self : Mcx, c : HeldCall) -> Unit {
+  c.taken = true
+  match self.socks.get(mc_sock_of(c)) {
+    Some(s) => s.lost = true
+    None => ()
+  }
+  self.h.sh.refuse(c.id, "socket lost")
+  self.run_ready()
+}
+
+fn Mcx::hub_next(self : Mcx, c : HeldCall, kind : Int) -> Unit {
+  let s = match self.socks.get(mc_sock_of(c)) {
+    Some(s) => s
+    None => return
+  }
+  if kind == 1 {
+    self.lose(c)
+    return
+  }
+  if kind == 2 {
+    self.deliver(c, "{\"type\":\"kicked\"}")
+    return
+  }
+  if s.outq.length() > 0 {
+    self.hub_flush(mc_sock_of(c))
+    return
+  }
+  if s.welcomed && s.lives.length() > 0 {
+    let life = s.lives[0]
+    mc_drop_at(s.lives, 0)
+    self.deliver(c, life)
+    return
+  }
+  if !s.challenged {
+    s.challenged = true
+    self.deliver(c, "{\"type\":\"challenge\",\"nonce\":\"n-" + c.id.to_string() + "\"}")
+    return
+  }
+  if !s.welcomed {
+    // (welcomed only once its `hello` came, and only with a grant of an account still signed in)
+    if !s.helloed {
+      return
+    }
+    if s.sub == "" || self.signed_in.get(s.sub) != Some(true) {
+      self.deliver(c, "{\"type\":\"error\",\"error\":\"unauthorized\"}")
+      return
+    }
+    s.welcomed = true
+    self.deliver(c, "{\"type\":\"welcome\",\"caps\":[\"streams-v1\",\"connectors\"]}")
+    return
+  }
+  if s.asked.length() > 0 {
+    let (kind_asked, id, ws) = s.asked[0]
+    mc_drop_at(s.asked, 0)
+    if kind_asked == "client.stations" {
+      let items : Array[String] = []
+      if mc_owner(ws) == s.sub {
+        for st in self.w.stations_of(ws) {
+          let on = self.w.hub_online.get(ws + "/" + st).unwrap_or(true)
+          items.push("{\"station\":\"" + st + "\",\"status\":\"" + (if on { "online" } else { "offline" }) + "\"}")
+        }
+      }
+      self.deliver(c, "{\"type\":\"client.stations.ok\",\"id\":\"" + id + "\",\"workspace\":\"" + ws + "\",\"stations\":[" + items.join(",") + "]}")
+    } else if kind_asked == "ping" {
+      self.deliver(c, "{\"type\":\"pong\",\"id\":\"" + id + "\"}")
+    } else if kind_asked == "connect.list" {
+      self.deliver(c, "{\"type\":\"connect.list.ok\",\"id\":\"" + id + "\",\"connects\":[]}")
+    } else {
+      self.deliver(c, "{\"type\":\"error\",\"id\":\"" + id + "\",\"error\":\"unsupported\"}")
+    }
+    return
+  }
+  // (nothing asked: a station's life as the Hub sees it now)
+  let wss = self.w.workspaces_of(s.sub)
+  if wss.length() == 0 {
+    self.deliver(c, "{\"type\":\"pong\",\"id\":\"x\"}")
+    return
+  }
+  let ws = wss[c.id.to_int() % wss.length()]
+  let sts = self.w.stations_of(ws)
+  if sts.length() == 0 {
+    self.deliver(c, "{\"type\":\"pong\",\"id\":\"x\"}")
+    return
+  }
+  let st = sts[c.id.to_int() % sts.length()]
+  let on = self.w.hub_online.get(ws + "/" + st).unwrap_or(true)
+  self.deliver(c, "{\"type\":\"client.life\",\"workspace\":\"" + ws + "\",\"station\":\"" + st + "\",\"status\":\"" + (if on { "online" } else { "offline" }) + "\"}")
+}
+
+fn Mcx::event_next(self : Mcx, c : HeldCall, kind : Int, wi : Int) -> Unit {
+  let s = match self.socks.get(mc_sock_of(c)) {
+    Some(s) => s
+    None => return
+  }
+  // (what the cloud tells this socket's account: one of its workspaces, or a gone one)
+  let ws = mc_all_ws()[wi % 3]
+  if kind == 4 {
+    self.lose(c)
+  } else if kind == 0 {
+    self.deliver(c, "{\"type\":\"workspaces\"}")
+  } else if mc_owner(ws) != s.sub {
+    self.deliver(c, "{\"type\":\"ping\"}")
+  } else if kind == 1 {
+    self.deliver(c, "{\"type\":\"workspace\",\"id\":\"" + ws + "\"}")
+  } else if kind == 2 {
+    let sts = self.w.stations_of(ws)
+    if sts.length() == 0 {
+      self.deliver(c, "{\"type\":\"workspace\",\"id\":\"" + ws + "\"}")
+    } else {
+      let key = ws + "/" + sts[0]
+      let on = !self.w.online.get(key).unwrap_or(true)
+      self.w.online.set(key, on)
+      self.deliver(c, "{\"type\":\"station\",\"workspace\":\"" + ws + "\",\"id\":\"" + sts[0] + "\",\"online\":" + on.to_string() + "}")
+    }
+  } else if self.w.member.get(ws).unwrap_or(false) {
+    self.deliver(c, "{\"type\":\"workspaces\",\"entry\":{\"id\":\"" + ws + "\",\"name\":\"" + self.w.name_of(ws) +
+      "\",\"role\":\"" + self.w.role_of(ws) + "\",\"created_at\":1700000000,\"stations\":" + self.w.stations_of(ws).length().to_string() + ",\"members\":1}}")
+  } else {
+    self.deliver(c, "{\"type\":\"workspaces\"}")
+  }
+}
+
+// ---- the stations behind the Hub (`streams-v1`: `sync`'s `hub_stream_frame.pion`) --------------------------------------
+
+fn mc_be(data : Bytes, start : Int, width : Int) -> Int {
+  let mut v = 0
+  for i in start..<(start + width) {
+    v = v * 256 + data[i].to_int()
+  }
+  v
+}
+
+fn mc_put_be(dst : Bytes, start : Int, width : Int, value : Int) -> Unit {
+  let mut rest = value
+  for i in 0..<width {
+    dst[start + width - i - 1] = (rest % 256).to_byte()
+    rest = rest / 256
+  }
+}
+
+/// One frame: version 1, `kind`, `flags`, stream `sid`, `payload`.
+fn mc_frame(kind : Int, flags : Int, sid : Int, payload : Bytes) -> Bytes {
+  let out = Bytes::new(8 + payload.length())
+  out[0] = (1).to_byte()
+  out[1] = kind.to_byte()
+  mc_put_be(out, 2, 2, flags)
+  mc_put_be(out, 4, 4, sid)
+  for i in 0..<payload.length() {
+    out[8 + i] = payload[i]
+  }
+  out
+}
+
+/// A reply's head (`RES`: its meta's length, the meta, the body's first bytes).
+fn mc_res(sid : Int, flags : Int, status : Int, headers : String, body : String) -> Bytes {
+  let meta = ("{\"status\":" + status.to_string() + ",\"headers\":" + headers + "}").to_bytes()
+  let b = body.to_bytes()
+  let payload = Bytes::new(4 + meta.length() + b.length())
+  mc_put_be(payload, 0, 4, meta.length())
+  for i in 0..<meta.length() {
+    payload[4 + i] = meta[i]
+  }
+  for i in 0..<b.length() {
+    payload[4 + meta.length() + i] = b[i]
+  }
+  mc_frame(2, flags, sid, payload)
+}
+
+fn mc_text(data : Bytes) -> String {
+  wire::utf8_decode_lossy(data, ignore_bom=true)
+}
+
+/// Station `addr`'s overview at revision `rev`: a connect of its own named by it (what the `connects` page lists).
+fn mc_overview(addr : String, rev : Int) -> String {
+  let ws = addr.slice(0, MC_WA1.length())
+  let tag = mc_owner(ws).slice(2, 3)
+  "{\"workspace\":\"" + ws + "\",\"profiles\":[],\"connects\":[{\"id\":\"" + mc_connect_id(addr, rev) + "\",\"name\":\"Bot" + rev.to_string() +
+  "\",\"kind\":\"slack\",\"enabled\":true,\"team\":null,\"mode\":\"multi-session\",\"requireMention\":true,\"bind\":{\"runtime\":\"claude\"}," +
+  "\"slack\":{\"appToken\":\"\",\"botToken\":\"\"},\"connection\":{\"state\":\"connected\"},\"sessions\":0,\"session\":null," +
+  "\"createdBy\":{\"id\":\"" + tag + "@example.com\",\"name\":\"" + tag + "\"}}]}"
+}
+
+fn mc_connect_id(addr : String, rev : Int) -> String {
+  "k" + addr.slice(MC_WA1.length() + 1, MC_WA1.length() + 5) + "r" + rev.to_string()
+}
+
+/// What the client sent on a Hub socket as bytes: an `OPEN` kept as a stream, a reset ending one.
+fn Mcx::hub_bytes(self : Mcx, sock : Int64, b : Bytes) -> Unit {
+  if b.length() < 8 || b[0].to_int() != 1 {
+    return
+  }
+  let kind = b[1].to_int()
+  let flags = mc_be(b, 2, 2)
+  let sid = mc_be(b, 4, 4)
+  if kind == 6 {
+    for st in self.streams {
+      if st.sock == sock && st.sid == sid {
+        st.done = true
+      }
+    }
+    return
+  }
+  if kind != 1 {
+    return
+  }
+  let p = b.slice(8, b.length())
+  let wl = mc_be(p, 0, 2)
+  let ws = mc_text(p.slice(2, 2 + wl))
+  let sl = mc_be(p, 2 + wl, 2)
+  let station = mc_text(p.slice(4 + wl, 4 + wl + sl))
+  let ml_at = 4 + wl + sl
+  let ml = mc_be(p, ml_at, 4)
+  let meta = match base_codec::json_parse(mc_text(p.slice(ml_at + 4, ml_at + 4 + ml))) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => return
+  }
+  let path = match base_codec::json_get(meta, "path") { Some(base_codec::Json::Str(t)) => t; _ => "" }
+  let write = match base_codec::json_get(meta, "method") { Some(base_codec::Json::Str(m)) => m != "GET" && m != "HEAD"; _ => false }
+  self.streams.push(McStream::{ sock, sid, ws, st: station, path, write, sse: (flags & 4) != 0, headed: false, said: 0, done: false })
+}
+
+/// The streams open now.
+fn Mcx::open_streams(self : Mcx) -> Array[McStream] {
+  let out : Array[McStream] = []
+  for st in self.streams {
+    if st.done {
+      continue
+    }
+    match self.socks.get(st.sock) {
+      Some(s) => if !s.lost { out.push(st) }
+      None => ()
+    }
+  }
+  out
+}
+
+/// Whether stream `st` has anything due as the station is now (a reply not given, an overview not told).
+fn Mcx::stream_due(self : Mcx, st : McStream) -> Bool {
+  if !st.headed {
+    return true
+  }
+  st.sse && self.w.ov_rev.get(st.ws + "/" + st.st).unwrap_or(1) != st.said
+}
+
+/// Station answer `kind` on stream `st`, queued on its socket and handed over at once where the socket is read.
+fn Mcx::station_answer(self : Mcx, st : McStream, kind : Int) -> Unit {
+  let s = match self.socks.get(st.sock) {
+    Some(s) => s
+    None => return
+  }
+  let lane = if st.sse { 4 } else { 0 }
+  let addr = st.ws + "/" + st.st
+  // (a station the account no longer reaches, or one gone from its workspace, is reset by the Hub)
+  let reached = mc_owner(st.ws) == s.sub && self.w.member.get(st.ws).unwrap_or(false) && self.w.stations.get(addr).unwrap_or(false) &&
+  self.w.hub_online.get(addr).unwrap_or(true)
+  if kind == 1 || !reached {
+    st.done = true
+    let why = "offline".to_bytes()
+    let payload = Bytes::new(2 + why.length())
+    mc_put_be(payload, 0, 2, 1)
+    for i in 0..<why.length() {
+      payload[2 + i] = why[i]
+    }
+    s.outq.push(mc_frame(6, 0, st.sid, payload))
+  } else if !st.sse {
+    st.headed = true
+    st.done = true
+    if kind == 2 {
+      s.outq.push(mc_res(st.sid, 1, 503, "[[\"content-type\",\"application/json\"]]", "{\"error\":\"unavailable\"}"))
+    } else if st.write {
+      // (a write taken: what it made said by the station's events, its answer only that it was taken)
+      s.outq.push(mc_res(st.sid, 1, 200, "[[\"content-type\",\"application/json\"]]", "{}"))
+    } else if st.path.contains("/overview") {
+      s.outq.push(mc_res(st.sid, 1, 200, "[[\"content-type\",\"application/json\"]]", mc_overview(addr, self.w.ov_rev.get(addr).unwrap_or(1))))
+    } else {
+      s.outq.push(mc_res(st.sid, 1, 404, "[[\"content-type\",\"application/json\"]]", "{\"error\":\"no route\"}"))
+    }
+  } else if kind == 2 {
+    // (the station ends its stream: told again as the client opens it anew)
+    st.done = true
+    if st.headed {
+      s.outq.push(mc_frame(3, lane | 1, st.sid, Bytes::new(0)))
+    } else {
+      s.outq.push(mc_res(st.sid, lane | 1, 503, "[]", ""))
+    }
+  } else if !st.headed {
+    st.headed = true
+    s.outq.push(mc_res(st.sid, lane, 200, "[[\"content-type\",\"text/event-stream\"]]", ""))
+  } else {
+    let rev = self.w.ov_rev.get(addr).unwrap_or(1)
+    if rev != st.said {
+      st.said = rev
+      s.outq.push(mc_frame(3, lane, st.sid, ("event: overview\ndata: " + mc_overview(addr, rev) + "\n\n").to_bytes()))
+    }
+  }
+  self.hub_flush(st.sock)
+}
+
+/// The frames due on Hub socket `sock` handed to the reads of it waiting, in order.
+fn Mcx::hub_flush(self : Mcx, sock : Int64) -> Unit {
+  let s = match self.socks.get(sock) {
+    Some(s) => s
+    None => return
+  }
+  while s.outq.length() > 0 && !s.lost {
+    let ps = self.pending(fn(c : HeldCall) -> Bool { c.op == "ws.next" && mc_sock_of(c) == sock })
+    if ps.length() == 0 {
+      return
+    }
+    let frame = s.outq[0]
+    mc_drop_at(s.outq, 0)
+    let c = ps[0]
+    c.taken = true
+    self.h.sh.answer(c.id, base_codec::json_obj([("binary", base_codec::json_bool(true))]), bytes=Some(frame))
+    self.run_ready()
+  }
+}
+
+/// The topic message a `Sub` makes.
+fn mc_topic(t : Int, wi : Int) -> String {
+  let ws = mc_all_ws()[wi % 3]
+  match t % 9 {
+    0 => "{\"topic\":\"workspaces\"}"
+    1 => "{\"topic\":\"accounts\"}"
+    2 => "{\"topic\":\"workspaceMarks\"}"
+    3 => "{\"topic\":\"stations\",\"scope\":\"" + ws + "\"}"
+    4 => "{\"topic\":\"workspace\",\"workspace\":\"" + ws + "\"}"
+    5 => "{\"topic\":\"chats\",\"scope\":\"" + ws + "\"}"
+    6 => "{\"topic\":\"connects\",\"scope\":\"" + ws + "\"}"
+    7 => "{\"topic\":\"vaults\",\"workspace\":\"" + ws + "\"}"
+    _ => "{\"topic\":\"prefs\"}"
+  }
+}
+
+/// Frames the host was sent since last read: each subscription's view moved by them; the text kept for the checks.
+fn Mcx::take_frames(self : Mcx) -> String {
+  let text = emitted_text()
+  pion_rt_test_emitted_clear()
+  if text.length() == 0 {
+    return text
+  }
+  // (every frame checked once, whichever step took it: a probe's and an unsubscribe's too)
+  self.unchecked.push(text)
+  for line in text.split("\n") {
+    if !line.starts_with("{\"id\":") {
+      continue
+    }
+    match base_codec::json_parse(line) {
+      base_codec::JsonParseResult::Ok(frame) if line.starts_with("{\"id\":0,\"auth\":") => self.take_auth(frame)
+      base_codec::JsonParseResult::Ok(frame) => {
+        let id = match base_codec::json_get(frame, "id") {
+          Some(base_codec::Json::Num(n, _)) => n.to_int64()
+          _ => -1L
+        }
+        if self.writes.get(id).is_some() {
+          match base_codec::json_get(frame, "error") {
+            Some(e) => self.writes.set(id, match base_codec::json_get(e, "code") { Some(base_codec::Json::Str(c)) => c; _ => "error" })
+            None => if base_codec::json_get(frame, "ok").is_some() { self.writes.set(id, "ok") }
+          }
+        }
+        for s in self.subs {
+          if s.id != id {
+            continue
+          }
+          // (one of another connection or an older generation, whatever it says (a value, a delta, an error, waiting), is
+          // dropped unapplied, as the app checks every frame of a subscription before it reads it)
+          if self.frame_stale(s, frame) {
+            continue
+          }
+          match base_codec::json_get(frame, "value") {
+            Some(v) => {
+              s.view = v
+              s.err = ""
+              s.waiting = false
+              s.framed = true
+            }
+            None => match base_codec::json_get(frame, "delta") {
+              Some(base_codec::Json::Arr(ops)) => {
+                // (as the app applies them: its subscriptions are all `keyed`, `client.pion` `Client::ask`)
+                s.view = protocol::apply_keyed(s.view, ops)
+                s.err = ""
+                s.waiting = false
+                s.framed = true
+              }
+              _ => match base_codec::json_get(frame, "error") {
+                Some(e) => {
+                  s.err = match base_codec::json_get(e, "code") {
+                    Some(base_codec::Json::Str(code)) => code
+                    _ => base_codec::json_stringify(e)
+                  }
+                  s.err_words = match base_codec::json_get(e, "message") {
+                    Some(base_codec::Json::Str(m)) => m
+                    _ => ""
+                  }
+                  s.waiting = false
+                  s.framed = true
+                }
+                None => match base_codec::json_get(frame, "waiting") {
+                  Some(_) => s.waiting = true
+                  None => ()
+                }
+              }
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  text
+}
+
+/// An authorization boundary the host is told, as the app takes it (`client.pion` `take_auth`/`invalidate_scope`): a
+/// generation moved on drops the value of every subscription it covers (the global one: all but the device's; a
+/// workspace's: those of it), each shown waiting till the core says it again.
+fn Mcx::take_auth(self : Mcx, frame : base_codec::Json) -> Unit {
+  let auth = match base_codec::json_get(frame, "auth") {
+    Some(a) => a
+    None => return
+  }
+  let first = self.global_gen == 0
+  let num = fn(j : base_codec::Json, k : String) -> Int {
+    match base_codec::json_get(j, k) { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => 0 }
+  }
+  let dropped : Array[String] = []
+  let mut all = false
+  match base_codec::json_get(auth, "conn") {
+    Some(base_codec::Json::Num(n, _)) => if n.to_int64() < self.conn { return } else { self.conn = n.to_int64() }
+    _ => ()
+  }
+  let agg = num(auth, "aggregate")
+  if agg > self.aggregate_gen {
+    self.aggregate_gen = agg
+  }
+  let vg = num(auth, "vaultGlobal")
+  if vg > self.vault_global {
+    self.vault_global = vg
+  }
+  let vault_up = fn(key : String, g : Int) -> Unit {
+    if g > self.vault_gens.get(key).unwrap_or(0) {
+      self.vault_gens.set(key, g)
+    }
+  }
+  for field in ["vaults", "vaultsAll"] {
+    match base_codec::json_get(auth, field) {
+      Some(base_codec::Json::Obj(fs)) => {
+        for kv in fs {
+          match kv.1 { base_codec::Json::Num(n, _) => vault_up(kv.0, n.to_int()); _ => () }
+        }
+      }
+      _ => ()
+    }
+  }
+  match (base_codec::json_get(auth, "workspace"), base_codec::json_get(auth, "vault"), base_codec::json_get(auth, "vaultGen")) {
+    (Some(base_codec::Json::Str(ws)), Some(base_codec::Json::Str(v)), Some(base_codec::Json::Num(n, _))) => {
+      vault_up(ws + "/" + v, n.to_int())
+      vault_up(ws, n.to_int())
+    }
+    _ => ()
+  }
+  if base_codec::json_get(auth, "vaultAll") is Some(base_codec::Json::Bool(true)) {
+    let all_vg = num(auth, "vaultGen")
+    if all_vg > self.vault_global {
+      self.vault_global = all_vg
+    }
+  }
+  let g = num(auth, "global")
+  if g > self.global_gen {
+    all = !first
+    self.global_gen = g
+  }
+  let bump = fn(ws : String, ag : Int) -> Unit {
+    let prev = self.scope_gen.get(ws).unwrap_or(0)
+    if ag > prev {
+      self.scope_gen.set(ws, ag)
+      if !first && prev > 0 {
+        dropped.push(ws)
+      }
+    }
+  }
+  match base_codec::json_get(auth, "scopes") {
+    Some(base_codec::Json::Obj(fs)) => {
+      for kv in fs {
+        match kv.1 { base_codec::Json::Num(n, _) => bump(kv.0, n.to_int()); _ => () }
+      }
+    }
+    _ => ()
+  }
+  match (base_codec::json_get(auth, "workspace"), base_codec::json_get(auth, "authGen")) {
+    (Some(base_codec::Json::Str(ws)), Some(base_codec::Json::Num(n, _))) => bump(ws, n.to_int())
+    _ => ()
+  }
+  for s in self.subs {
+    // (the device's own, and the accounts' lists the app prunes in place, are not dropped here)
+    let device = s.ask.contains("\"prefs\"") || s.ask.contains("\"accounts\"") || s.ask.contains("\"workspaces\"") || s.ask.contains("\"workspaceMarks\"")
+    if device {
+      continue
+    }
+    let mut hit = all
+    for ws in dropped {
+      if s.ask.contains(ws) {
+        hit = true
+      }
+    }
+    if hit {
+      s.view = base_codec::Json::Null
+      s.err = ""
+      s.framed = false
+      s.waiting = true
+    }
+  }
+}
+
+/// Whether the app drops `frame` for `s` as stale (`client.pion` `msg_stale_fields_resolved`, its masks aside), any frame
+/// of the subscription: once
+/// the host was told its connection, a frame of another, one under no generation or an older one than the host holds
+/// for its topic's scope (a vault's, for a vault's page).
+fn Mcx::frame_stale(self : Mcx, s : McSub, frame : base_codec::Json) -> Bool {
+  if self.conn <= 0L {
+    return false
+  }
+  match base_codec::json_get(frame, "conn") {
+    Some(base_codec::Json::Num(n, _)) if n.to_int64() == self.conn => ()
+    _ => return true
+  }
+  let topic = match base_codec::json_parse(s.ask) {
+    base_codec::JsonParseResult::Ok(j) => match protocol::parse_topic(j) { Some(t) => t; None => return false }
+    _ => return false
+  }
+  let name = topic.name
+  if protocol::is_device_global_topic(name) {
+    return false
+  }
+  let ws = match protocol::topic_scope_of(topic) {
+    protocol::TopicScope::Workspace(w) => w
+    protocol::TopicScope::VaultWorkspace(w) => w
+    protocol::TopicScope::Vault(w, _) => w
+    _ => ""
+  }
+  let cur = if name == "workspaces" || name == "lockPrompts" || name == "downloads" {
+    if self.aggregate_gen > self.global_gen { self.aggregate_gen } else { self.global_gen }
+  } else if ws.length() > 0 {
+    let w = self.scope_gen.get(ws).unwrap_or(0)
+    if w > self.global_gen { w } else { self.global_gen }
+  } else {
+    self.global_gen
+  }
+  match base_codec::json_get(frame, "authGen") {
+    Some(base_codec::Json::Num(n, _)) => if cur > 0 && n.to_int() < cur { return true }
+    _ => return true
+  }
+  if name == "vaults" || name == "vaultItems" || name == "vaultUses" {
+    let key = match protocol::topic_scope_of(topic) {
+      protocol::TopicScope::Vault(w, v) => w + "/" + v
+      _ => ws
+    }
+    let g = self.vault_gens.get(key).unwrap_or(0)
+    let cur_v = if g > self.vault_global { g } else { self.vault_global }
+    match base_codec::json_get(frame, "vaultGen") {
+      Some(base_codec::Json::Num(n, _)) => if cur_v > 0 && n.to_int() < cur_v { return true }
+      _ => return true
+    }
+  }
+  false
+}
+
+/// The frames taken since the last check, taken.
+fn Mcx::take_unchecked(self : Mcx) -> String {
+  let text = self.unchecked.join("\n")
+  self.unchecked.clear()
+  text
+}
+
+/// What a subscription shows now, as the checks compare it.
+fn mc_shown(s : McSub) -> String {
+  if s.err.length() > 0 {
+    "error:" + s.err
+  } else if !s.framed {
+    "nothing"
+  } else {
+    base_codec::json_stringify(s.view)
+  }
+}
+
+fn Mcx::subscribe(self : Mcx, ask : String) -> McSub {
+  let id = self.new_id()
+  let s = McSub::{ id: id.to_int64(), ask, view: base_codec::Json::Null, err: "", err_words: "", waiting: false, framed: false }
+  self.subs.push(s)
+  self.send("{\"id\":" + id.to_string() + ",\"subscribe\":" + ask + ",\"keyed\":true}")
+  s
+}
+
+fn Mcx::unsubscribe(self : Mcx, at : Int) -> Unit {
+  let s = self.subs[at]
+  self.send("{\"id\":" + s.id.to_string() + ",\"unsubscribe\":true}")
+  let _ = self.take_frames()
+  mc_drop_at(self.subs, at)
+}
+
+/// A fresh subscription to `s`'s topic, its first view, and it let go of.
+fn Mcx::probe(self : Mcx, s : McSub) -> Option[String] {
+  let _ = self.take_frames()
+  let fresh = self.subscribe(s.ask)
+  let _ = self.take_frames()
+  let at = self.subs.length() - 1
+  let got = mc_shown(fresh)
+  let want = mc_shown(s)
+  self.unsubscribe(at)
+  // (a fresh one still waiting for its first value says nothing of the other's)
+  if !fresh.framed || fresh.waiting {
+    return None
+  }
+  // (one still waiting, or never answered, while a fresh one to its topic has its value at once is stuck)
+  if (s.waiting || !s.framed) && fresh.err.length() == 0 {
+    return Some("subscription " + s.ask + " still " + (if s.waiting { "waiting" } else { "unanswered" }) + " while a fresh one is sent " + mc_cut(got))
+  }
+  let same = if fresh.err.length() > 0 || s.err.length() > 0 || !s.framed { got == want } else { protocol::json_equal(fresh.view, s.view) }
+  if !same {
+    return Some("subscription " + s.ask + " shows what a fresh one is not sent, first at " + mc_diff(s.view, fresh.view, "") + "; shown " + mc_cut(want) + " fresh " + mc_cut(got))
+  }
+  None
+}
+
+/// Signed in again with a new session and new tokens, as the app's `auth.complete` finishes once the cloud verified the
+/// code (`finish_verified_auth_complete_k`): on the slot the account runs in, or the primary where it runs in none.
+fn Mcx::sign_in(self : Mcx, sub : String) -> Unit {
+  self.w.tokens_made += 1
+  let tok = sub.slice(2, 3) + self.w.tokens_made.to_string()
+  let session = "s-" + tok
+  self.w.token_of.set("acc-" + tok, sub)
+  self.w.token_of.set("ref-" + tok, sub)
+  self.sessions.set(sub, session)
+  self.signed_in.set(sub, true)
+  let dev = self.dev()
+  let id = self.new_id().to_int64()
+  let stored = stored_of(mc_account(sub, session, tok))
+  let _ = self.h.rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    finish_verified_auth_complete_k(dev, id, dev.login_gen, IT_ORIGIN, stored, session, "", fn() -> Unit { fk(effect::Exit::Succeeded(())) }, answer_null=true)
+  })
+  self.run_ready()
+}
+
+fn Mcx::step(self : Mcx, c : Mc) -> Unit {
+  match c {
+    Mc::OpenSlots => {
+      open_startup_slots(self.dev(), false)
+      self.run_ready()
+    }
+    Mc::ReadMe => match self.dev().cloud {
+      Some(cs) => {
+        cs.trigger_me_reconcile()
+        self.run_ready()
+      }
+      None => ()
+    }
+    Mc::Fetch(p, f) => {
+      let ps = self.pending(mc_is_cloud_fetch)
+      if ps.length() > 0 {
+        self.answer_fetch(ps[p % ps.length()], f)
+      }
+    }
+    Mc::World(k, a) => {
+      if k == 0 {
+        let ws = mc_all_ws()[a % 3]
+        self.w.member.set(ws, !self.w.member.get(ws).unwrap_or(false))
+      } else if k == 1 || k == 3 {
+        let ws = mc_all_ws()[(a / 3) % 3]
+        let key = ws + "/" + MC_ST[a % 3]
+        if k == 1 {
+          self.w.stations.set(key, !self.w.stations.get(key).unwrap_or(false))
+          self.w.rev.set(ws, self.w.rev.get(ws).unwrap_or(1) + 1)
+        } else {
+          self.w.hub_online.set(key, !self.w.hub_online.get(key).unwrap_or(true))
+        }
+        // (the Hub tells its account's sockets the station's life as it is now, as it comes or goes)
+        let on = self.w.stations.get(key).unwrap_or(false) && self.w.hub_online.get(key).unwrap_or(true)
+        for id in self.socks.keys() {
+          match self.socks.get(id) {
+            Some(sk) => if sk.hub && !sk.lost && sk.sub == mc_owner(ws) {
+              sk.lives.push("{\"type\":\"client.life\",\"workspace\":\"" + ws + "\",\"station\":\"" + MC_ST[a % 3] + "\",\"status\":\"" + (if on { "online" } else { "offline" }) + "\"}")
+            }
+            None => ()
+          }
+        }
+      } else if k == 4 || k == 5 {
+        // (a workspace renamed, or the account's role in it moved between owner and member)
+        let ws = mc_all_ws()[a % 3]
+        if k == 4 {
+          self.w.names.set(ws, "R" + a.to_string() + ws.slice(0, 3) + self.w.rev.get(ws).unwrap_or(1).to_string())
+        } else {
+          self.w.roles.set(ws, if self.w.role_of(ws) == "owner" { "member" } else { "owner" })
+        }
+        self.w.rev.set(ws, self.w.rev.get(ws).unwrap_or(1) + 1)
+      } else if k == 6 {
+        // (a station's overview moved: its connect another, told on its `/events` alone)
+        let addr = mc_all_ws()[(a / 3) % 3] + "/" + MC_ST[a % 3]
+        self.w.ov_rev.set(addr, self.w.ov_rev.get(addr).unwrap_or(1) + 1)
+      } else {
+        let sub = if a % 2 == 0 { "u-a" } else { "u-b" }
+        self.w.hub.set(sub, !self.w.hub.get(sub).unwrap_or(false))
+      }
+    }
+    Mc::Open(p, ok) => {
+      let ps = self.pending(fn(c : HeldCall) -> Bool { c.op == "ws.open" })
+      if ps.length() > 0 {
+        let c = ps[p % ps.length()]
+        c.taken = true
+        if ok {
+          self.next_sock += 1
+          let hub = call_url(c).starts_with(MC_HUB)
+          self.socks.set(self.next_sock.to_int64(), McSock::{ hub, sub: if hub { "" } else { self.account_of(c) }, challenged: false, helloed: false, welcomed: false, asked: [], lost: false, outq: [], lives: [] })
+          self.h.sh.answer(c.id, base_codec::json_obj([("id", base_codec::json_int(self.next_sock))]))
+        } else {
+          self.h.sh.refuse(c.id, "connection refused")
+        }
+        self.run_ready()
+      }
+    }
+    Mc::Send(p) => {
+      let ps = self.pending(fn(c : HeldCall) -> Bool { c.op == "ws.send" })
+      if ps.length() > 0 {
+        let c = ps[p % ps.length()]
+        c.taken = true
+        match c.bytes {
+          Some(b) => if self.socks.get(mc_sock_of(c)).is_some() { self.hub_bytes(mc_sock_of(c), b) }
+          None => ()
+        }
+        match (self.socks.get(mc_sock_of(c)), base_codec::json_get(c.args, "text")) {
+          (Some(s), Some(base_codec::Json::Str(text))) if s.hub => match base_codec::json_parse(text) {
+            base_codec::JsonParseResult::Ok(frame) => {
+              let ty = match base_codec::json_get(frame, "type") { Some(base_codec::Json::Str(t)) => t; _ => "" }
+              let id = match base_codec::json_get(frame, "id") { Some(base_codec::Json::Str(t)) => t; _ => "" }
+              let ws = match base_codec::json_get(frame, "workspace") { Some(base_codec::Json::Str(t)) => t; _ => "" }
+              if ty == "hello" {
+                s.helloed = true
+                let tok = match base_codec::json_get(frame, "token") { Some(base_codec::Json::Str(t)) => t; _ => "" }
+                s.sub = self.w.token_of.get(tok).unwrap_or("")
+              } else if ty != "pong" && id.length() > 0 {
+                s.asked.push((ty, id, ws))
+              }
+            }
+            _ => ()
+          }
+          _ => ()
+        }
+        self.h.sh.answer(c.id, base_codec::json_obj([]))
+        self.run_ready()
+      }
+    }
+    Mc::Event(p, k, w) => {
+      let ps = self.pending(fn(c : HeldCall) -> Bool { c.op == "ws.next" && (match self.socks.get(mc_sock_of(c)) { Some(s) => !s.hub; None => false }) })
+      if ps.length() > 0 {
+        self.event_next(ps[p % ps.length()], k, w)
+      }
+    }
+    Mc::Hub(p, k) => {
+      let ps = self.pending(fn(c : HeldCall) -> Bool { c.op == "ws.next" && (match self.socks.get(mc_sock_of(c)) { Some(s) => s.hub; None => false }) })
+      if ps.length() > 0 {
+        self.hub_next(ps[p % ps.length()], k)
+      }
+    }
+    Mc::Storage(p) => {
+      let ps = self.pending(fn(c : HeldCall) -> Bool { c.op == "storage.get" || c.op == "storage.set" || c.op == "storage.delete" })
+      if ps.length() > 0 {
+        let c = ps[p % ps.length()]
+        c.taken = true
+        if c.op == "storage.get" {
+          self.h.sh.answer(c.id, base_codec::json_obj([("none", base_codec::json_bool(true))]))
+        } else {
+          self.h.sh.answer(c.id, base_codec::json_obj([]))
+        }
+        self.run_ready()
+      }
+    }
+    Mc::Sub(t, w) => if self.subs.length() < 6 {
+      let _ = self.subscribe(mc_topic(t, w))
+    }
+    Mc::Unsub(p) => if self.subs.length() > 0 {
+      self.unsubscribe(p % self.subs.length())
+    }
+    Mc::Probe(_) => ()
+    Mc::Prefs(w, other) => {
+      let ws = mc_all_ws()[w % 3]
+      self.send("{\"id\":" + self.new_id().to_string() + ",\"call\":\"prefs.set\",\"params\":{\"otherWorkspaces\":" +
+        (if other { "null" } else { "\"off\"" }) + ",\"workspace\":\"" + ws + "\"}}")
+    }
+    Mc::Focus(v) => {
+      self.visible = v
+      self.send("{\"id\":" + self.new_id().to_string() + ",\"call\":\"client.focus\",\"params\":{\"visible\":" + v.to_string() + ",\"focused\":" + v.to_string() + "}}")
+    }
+    Mc::Wake(away, net, retry) => self.send("{\"id\":" + self.new_id().to_string() + ",\"call\":\"client.wake\",\"params\":{\"away\":" + away.to_string() + ",\"network\":" + net.to_string() + ",\"retry\":" + retry.to_string() + "}}")
+    Mc::Switch(a) => {
+      let sub = if a % 2 == 0 { "u-a" } else { "u-b" }
+      self.send("{\"id\":" + self.new_id().to_string() + ",\"call\":\"account.switch\",\"params\":{\"account\":\"" + sub + "\"}}")
+    }
+    Mc::SignOut(a) => {
+      let sub = if a % 2 == 0 { "u-a" } else { "u-b" }
+      // (the cloud forgets it as the sign-out is asked: its tokens answer 401 from now on)
+      self.signed_in.set(sub, false)
+      self.send("{\"id\":" + self.new_id().to_string() + ",\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + sub + "\"}}")
+    }
+    Mc::SignIn(a) => self.sign_in(if a % 2 == 0 { "u-a" } else { "u-b" })
+    Mc::Station(p, k) => {
+      let os = self.open_streams()
+      if os.length() > 0 {
+        self.station_answer(os[p % os.length()], k)
+      }
+    }
+    Mc::Write(w) => {
+      let ws = mc_all_ws()[w % 3]
+      let sts = self.w.stations_of(ws)
+      if sts.length() > 0 {
+        let id = self.new_id()
+        self.writes.set(id.to_int64(), "")
+        // (a new chat asked for on it, as the page that starts one asks it first: `chat.create`'s pending chat, its
+        // `POST /sessions` sent as its station is reached)
+        let owner = match slot_of(self.dev(), mc_owner(ws)) { Some(sl) => sl; None => self.dev() }
+        let _ = owner.core.local_outbox.ask_new_chat(owner.core.rt, "new:k" + id.to_string(), base_codec::json_obj([("prompt", base_codec::json_str("hi"))]), 1000L, ws + "/" + sts[0])
+        self.send("{\"id\":" + id.to_string() + ",\"call\":\"chat.send\",\"params\":{\"station\":\"" + ws + "/" + sts[0] +
+          "\",\"session\":\"new:k" + id.to_string() + "\",\"text\":\"hi\"}}")
+      }
+    }
+    Mc::Advance(ms) => self.h.rt.advance(ms)
+    Mc::Settle => self.run_ready()
+  }
+}
+
+// ---- the checks ------------------------------------------------------------------------------------------------------
+
+fn Mcx::check(self : Mcx, at : Int, frames : String) -> Option[prop::PropFailure] {
+  let dev = self.dev()
+  if self.h.rt.defects.length() > 0 {
+    return Some(prop::failure("MC_no_defect", self.h.rt.defects.join("; "), step_index=at))
+  }
+  // (a write the Hub could not carry is carried on the mesh, never answered failed for the Hub's sake: `hub-wire.ts`
+  // `HUB_FALLBACK`)
+  for id in self.writes.keys() {
+    let said = self.writes.get(id).unwrap_or("")
+    if said == "station_offline" || said == "hub_down" || said == "hub_timeout" || said == "workspace_locked" || said == "unsupported" {
+      return Some(prop::failure("MC_write_carried", "write " + id.to_string() + " answered " + said + " as the Hub could not carry it", step_index=at))
+    }
+  }
+  for needle in ["acc-", "ref-", "hubtok-", "cred-u-"] {
+    if frames.contains(needle) {
+      let i = frames.index_of(needle)
+      let from = if i > 200 { i - 200 } else { 0 }
+      return Some(prop::failure("MC_no_secret", "a frame carries " + needle + ": " + frames.slice(from, if i + 60 < frames.length() { i + 60 } else { frames.length() }), step_index=at))
+    }
+  }
+  // each account's slot (one alone, or every account signed in here running beside the primary): its links its own
+  for slot in all_slots(dev) {
+    if slot.stopped {
+      continue
+    }
+    for addr in slot.autodialed.keys() {
+      if slot.mesh_transports.get(addr).is_none() {
+        return Some(prop::failure("MC_autodial", "dialled but not linked: " + addr, step_index=at))
+      }
+    }
+    for addr in slot.autodial_waiting.keys() {
+      if slot.mesh_transports.get(addr).is_some() && slot.autodialed.get(addr).is_some() {
+        return Some(prop::failure("MC_autodial", "waiting to be dialled yet linked by the list: " + addr, step_index=at))
+      }
+    }
+    let own = slot_sub(slot)
+    if own.length() == 0 {
+      // (a slot beside the primary is an account's: one left running signed out holds pages of none)
+      if !physical_equal(slot, dev) && dev.slots.opening.keys().length() == 0 && slot.runtime_subs.length() > 0 {
+        return Some(prop::failure("MC_isolation", "a slot beside the primary runs signed out, holding pages", step_index=at))
+      }
+      continue
+    }
+    for ws in slot.core.linked_workspaces() {
+      if mc_all_ws().contains(ws) && mc_owner(ws) != own {
+        return Some(prop::failure("MC_isolation", own + "'s slot holds the other's workspace linked: " + ws, step_index=at))
+      }
+    }
+    for addr in slot.mesh_transports.keys() {
+      if mc_owner(addr.slice(0, MC_WA1.length())) != own {
+        return Some(prop::failure("MC_isolation", own + "'s slot links the other's station: " + addr, step_index=at))
+      }
+    }
+    for addr in slot.autodial_waiting.keys() {
+      if mc_owner(addr.slice(0, MC_WA1.length())) != own {
+        return Some(prop::failure("MC_isolation", own + "'s slot waits to dial the other's station: " + addr, step_index=at))
+      }
+    }
+  }
+  // what the host is shown: nothing of an account no longer signed in here, by any topic; with one account mounted
+  // alone, nothing of the other's either (every account's running beside it, the aggregate topics say all of theirs)
+  let live : Map[String, Bool] = Map::new()
+  for a in dev.accounts {
+    live.set(a.sub, true)
+  }
+  let mounted = dev.core.db_account_sub.unwrap_or("")
+  let alone = !slots_multi(dev) && mounted.length() > 0
+  if !self.visible {
+    return None
+  }
+  for ws in mc_all_ws() {
+    let owner = mc_owner(ws)
+    let gone = live.get(owner).is_none()
+    if !gone && !(alone && owner != mounted) {
+      continue
+    }
+    for s in self.subs {
+      if !s.framed || s.waiting || s.err.length() > 0 {
+        continue
+      }
+      let text = base_codec::json_stringify(s.view)
+      // (one that names the workspace itself is told nothing of it: its name, its stations; the device's prefs say
+      // the workspace in view as the host set it, whoever it is of)
+      let leaked = if s.ask.contains(ws) {
+        text.contains(ws + "/") || text.contains("\"" + self.w.name_of(ws) + "\"")
+      } else if s.ask.contains("\"prefs\"") {
+        false
+      } else {
+        text.contains(ws)
+      }
+      if leaked {
+        return Some(prop::failure("MC_isolation", (if gone { owner + " signed out" } else { mounted + " mounted alone" }) + ": subscription " + s.ask + " shows " + owner + "'s workspace " + ws + ": " + mc_cut(text), step_index=at))
+      }
+    }
+  }
+  None
+}
+
+/// Everything pending answered as the cloud and the Hub say, the clock run on, `rounds` times.
+fn Mcx::settle_all(self : Mcx, rounds : Int) -> Unit {
+  for _ in 0..<rounds {
+    for _ in 0..<40 {
+      let mut did = false
+      let fs = self.pending(mc_is_cloud_fetch)
+      if fs.length() > 0 {
+        self.answer_fetch(fs[0], 0)
+        did = true
+      }
+      let ss = self.pending(fn(c : HeldCall) -> Bool { c.op == "storage.get" || c.op == "storage.set" || c.op == "storage.delete" })
+      if ss.length() > 0 {
+        self.step(Mc::Storage(0))
+        did = true
+      }
+      let os = self.pending(fn(c : HeldCall) -> Bool { c.op == "ws.open" })
+      if os.length() > 0 {
+        self.step(Mc::Open(0, true))
+        did = true
+      }
+      let ws = self.pending(fn(c : HeldCall) -> Bool { c.op == "ws.send" })
+      if ws.length() > 0 {
+        self.step(Mc::Send(0))
+        did = true
+      }
+      // (a Hub socket's handshake and what it was asked: never more than it is due)
+      let hs = self.pending(fn(c : HeldCall) -> Bool {
+        c.op == "ws.next" && (match self.socks.get(mc_sock_of(c)) {
+          Some(s) => s.hub && (!s.challenged || (s.helloed && !s.welcomed) || s.asked.length() > 0 || s.outq.length() > 0 || (s.welcomed && s.lives.length() > 0))
+          None => false
+        })
+      })
+      if hs.length() > 0 {
+        self.hub_next(hs[0], 0)
+        did = true
+      }
+      // (the stations unreachable on the mesh from here, as on a network that lets no UDP out: the endpoint bound, each
+      // dial failing, so the Hub carries every station it can)
+      let bs = self.pending(fn(c : HeldCall) -> Bool { c.op == "iroh.bind" || c.op == "iroh.connect" })
+      if bs.length() > 0 {
+        let c = bs[0]
+        c.taken = true
+        if c.op == "iroh.bind" {
+          let at = self.h.held.length() + 100
+          match c.bytes {
+            Some(b) => self.h.endpoints.set(base_codec::json_stringify(base_codec::json_int(at)), base_codec::hex_encode(mesh::ed25519_sign(b, Bytes::new(0)).0))
+            None => ()
+          }
+          self.h.sh.answer(c.id, base_codec::json_obj([("id", base_codec::json_int(at))]))
+        } else {
+          self.h.sh.refuse(c.id, "no route to the station")
+        }
+        self.run_ready()
+        did = true
+      }
+      // (each station behind the Hub answering what is due on its streams)
+      for st in self.open_streams() {
+        if self.stream_due(st) {
+          self.station_answer(st, 0)
+          did = true
+        }
+      }
+      if !did {
+        break
+      }
+    }
+    self.h.rt.advance(30000)
+    self.run_ready()
+  }
+}
+
+/// What keeps slot `sess` of account `sub` from what the cloud now says (none where its workspaces are its linked ones,
+/// its listed stations linked, nothing unlisted dialled).
+fn mc_converged(x : Mcx, sess : RuntimeSession, sub : String) -> Option[String] {
+  let want = x.w.workspaces_of(sub)
+  let linked = sess.core.linked_workspaces()
+  for ws in want {
+    if !linked.contains(ws) {
+      return Some(sub + " mounted: its workspace " + ws + " never linked; linked=" + linked.join(","))
+    }
+    for st in x.w.stations_of(ws) {
+      if sess.mesh_transports.get(ws + "/" + st).is_none() {
+        return Some(sub + " mounted: listed station " + ws + "/" + st.slice(0, 4) + " never linked")
+      }
+    }
+  }
+  for ws in linked {
+    if !want.contains(ws) {
+      return Some(sub + " mounted: a workspace it left still linked: " + ws)
+    }
+  }
+  for addr in sess.autodialed.keys() {
+    let ws = addr.slice(0, MC_WA1.length())
+    let st = addr.slice(MC_WA1.length() + 1, addr.length())
+    if !want.contains(ws) || !x.w.stations_of(ws).contains(st) {
+      return Some(sub + " mounted: a station no longer listed still dialled: " + addr)
+    }
+  }
+  None
+}
+
+/// What keeps the `connects` page of a workspace reached through the Hub from naming each of its stations' connects
+/// as its overview has it now (none where it does).
+fn mc_stations_told(x : Mcx) -> Option[String] {
+  let dev = x.dev()
+  for wi in 0..<3 {
+    let ws = mc_all_ws()[wi]
+    let owner = mc_owner(ws)
+    if x.signed_in.get(owner) != Some(true) || !x.w.member.get(ws).unwrap_or(false) || !x.w.hub.get(owner).unwrap_or(false) {
+      continue
+    }
+    match slot_of(dev, owner) {
+      // (one whose role went down is kept off the Hub till a station admits the new credential, `hub_routes`: by
+      // the mesh alone, which this run never links)
+      Some(slot) => if slot.stopped || slot.core.membership.has_pending_auth_confirm(ws) { continue }
+      None => continue
+    }
+    let want : Array[String] = []
+    for st in x.w.stations_of(ws) {
+      let addr = ws + "/" + st
+      if x.w.hub_online.get(addr).unwrap_or(true) {
+        want.push(mc_connect_id(addr, x.w.ov_rev.get(addr).unwrap_or(1)))
+      }
+    }
+    if want.length() == 0 {
+      continue
+    }
+    let _ = x.take_frames()
+    let s = x.subscribe(mc_topic(6, wi))
+    let _ = x.take_frames()
+    let at = x.subs.length() - 1
+    let shown = mc_shown(s)
+    x.unsubscribe(at)
+    for id in want {
+      if !shown.contains("\"" + id + "\"") {
+        return Some(owner + "'s " + ws + ": connects page lacks " + id + " its station's /events told: " + mc_cut(shown))
+      }
+    }
+  }
+  None
+}
+
+fn mc_run(steps : Array[Mc]) -> Option[prop::PropFailure] {
+  let x = Mcx::new()
+  let _ = x.take_frames()
+  for i in 0..<steps.length() {
+    match steps[i] {
+      // (compared while the host is shown and an account is mounted: between an account torn down and the next one
+      // mounted, as its storage is read, what a subscription holds is said again as the mount ends)
+      Mc::Probe(p) => if x.subs.length() > 0 && x.visible && x.dev().core.db_account_sub.is_some() {
+        let s = x.subs[p % x.subs.length()]
+        let _ = x.take_frames()
+        match x.probe(s) {
+          Some(e) => return Some(prop::failure("MC_frames_match", e, step_index=i))
+          None => ()
+        }
+      }
+      other => x.step(other)
+    }
+    let _ = x.take_frames()
+    match x.check(i, x.take_unchecked()) {
+      Some(f) => return Some(f)
+      None => ()
+    }
+  }
+  // the end: whatever account is mounted, the cloud and the Hub answer everything as they now say
+  let n = steps.length()
+  x.send("{\"id\":" + x.new_id().to_string() + ",\"call\":\"prefs.set\",\"params\":{\"otherWorkspaces\":null}}")
+  x.step(Mc::Focus(true))
+  x.settle_all(2)
+  x.step(Mc::ReadMe)
+  x.settle_all(8)
+  let _ = x.take_frames()
+  match x.check(n, x.take_unchecked()) {
+    Some(f) => return Some(f)
+    None => ()
+  }
+  // (every account running in a slot is one the `accounts` page says is signed in here)
+  let dev = x.dev()
+  let listed = x.subscribe(mc_topic(1, 0))
+  let _ = x.take_frames()
+  let shown_accounts = mc_shown(listed)
+  x.unsubscribe(x.subs.length() - 1)
+  for slot in all_slots(dev) {
+    if !slot.stopped && slot_sub(slot).length() > 0 {
+      if !shown_accounts.contains("\"sub\":\"" + slot_sub(slot) + "\"") {
+        return Some(prop::failure("MC_converges", slot_sub(slot) + " runs in a slot but the accounts page lists it not: " + mc_cut(shown_accounts) + x.state(), step_index=n))
+      }
+    }
+  }
+
+  for sess in all_slots(dev) {
+    if sess.stopped {
+      continue
+    }
+    match sess.core.db_account_sub {
+      Some(sub) if x.signed_in.get(sub) == Some(true) => match mc_converged(x, sess, sub) {
+        Some(e) => return Some(prop::failure("MC_converges", e + x.state(), step_index=n))
+        None => ()
+      }
+      _ => ()
+    }
+  }
+  // (what each station behind the Hub said last on its `/events` stream, shown: its overview's connect on the
+  // workspace's `connects` page, through the station's events, the account's database, the views and the frames)
+  match mc_stations_told(x) {
+    Some(e) => return Some(prop::failure("MC_station_told", e + x.state(), step_index=n))
+    None => ()
+  }
+  for s in x.subs {
+    match x.probe(s) {
+      Some(e) => return Some(prop::failure("MC_frames_match", "settled: " + e, step_index=n))
+      None => ()
+    }
+  }
+  let before_stop = x.h.held.length()
+  // (the session stopped as the host stops it: its primary, which lets every other slot go first)
+  let slots = all_slots(dev)
+  stop_runtime_session(dev)
+  let _ = x.h.rt.run_ready()
+  for sess in slots {
+    if sess.mesh_transports.keys().length() > 0 || sess.autodialed.keys().length() > 0 || sess.autodial_waiting.keys().length() > 0 {
+      return Some(prop::failure("MC_stop_clean", "after stop: " + slot_sub(sess) + " linked=" + sess.mesh_transports.keys().join(",") + " waiting=" + sess.autodial_waiting.keys().join(","), step_index=n))
+    }
+  }
+  x.h.rt.advance(900000)
+  for i in before_stop..<x.h.held.length() {
+    let op = x.h.held[i].op
+    if op == "iroh.connect" || op == "ws.open" || (op == "fetch" && call_url(x.h.held[i]).contains("/v1/")) {
+      return Some(prop::failure("MC_stop_clean", "asked after stop: " + op + " " + call_url(x.h.held[i]), step_index=n))
+    }
+  }
+  if x.h.rt.defects.length() > 0 {
+    return Some(prop::failure("MC_no_defect", x.h.rt.defects.join("; "), step_index=n))
+  }
+  None
+}
+
+/// How many seeded runs the test makes, from which seed: kept small for CI (a deep local run calls `prop::check_commands`
+/// with `mc_cmds` over its own seeds and counts).
+let MC_CASES : Int = 40
+let MC_FIRST_SEED : Int = 1
+
+fn mc_gen(rng : effect::Rng) -> Array[Mc] {
+  mc_cmds(rng, rng.between(30, 120))
+}
+
+test "pbt main chain: accounts, cloud, Hub, autodial and frames hold across late answers, switches and sign-outs" {
+  prop::check_commands("runtime_main_chain", prop::config(MC_CASES, first_seed=MC_FIRST_SEED, max_shrink_steps=600), mc_gen, mc_run, mc_show, simplify=Some(mc_simpler))
+}
+
+/// `xs` without its element at `at`, in place.
+fn mc_drop_at[T](xs : Array[T], at : Int) -> Unit {
+  for i in at..<(xs.length() - 1) {
+    xs[i] = xs[i + 1]
+  }
+  let _ = xs.pop()
+}
+
+/// `text` cut to a length a report can carry.
+fn mc_cut(text : String) -> String {
+  if text.length() > 900 { text.slice(0, 900) + "…" } else { text }
+}
+
+/// Where `a` and `b` first differ, as a path and the two values there.
+fn mc_diff(a : base_codec::Json, b : base_codec::Json, path : String) -> String {
+  match (a, b) {
+    (base_codec::Json::Obj(xf), base_codec::Json::Obj(yf)) => {
+      for i in 0..<xf.length() {
+        let (k, xv) = xf[i]
+        match base_codec::json_obj_get(yf, k) {
+          Some(yv) => if !protocol::json_equal(xv, yv) { return mc_diff(xv, yv, path + "." + k) }
+          None => return path + "." + k + " only shown"
+        }
+      }
+      for i in 0..<yf.length() {
+        let (k, _) = yf[i]
+        if base_codec::json_obj_get(xf, k).is_none() { return path + "." + k + " only fresh" }
+      }
+      path
+    }
+    (base_codec::Json::Arr(xs), base_codec::Json::Arr(ys)) if xs.length() == ys.length() => {
+      for i in 0..<xs.length() {
+        if !protocol::json_equal(xs[i], ys[i]) { return mc_diff(xs[i], ys[i], path + "[" + i.to_string() + "]") }
+      }
+      path
+    }
+    _ => path + " = " + mc_cut(base_codec::json_stringify(a)) + " vs " + mc_cut(base_codec::json_stringify(b))
+  }
+}
+
+/// What the session and the shell hold now, for a failure's words.
+fn Mcx::state(self : Mcx) -> String {
+  let pend : Array[String] = []
+  for c in self.h.held {
+    if !c.taken { pend.push(c.op + (if call_url(c).length() > 0 { " " + call_url(c) } else { "" })) }
+  }
+  let cloud = match self.dev().cloud { Some(cs) => "cloud token=" + cs.token() ; None => "no cloud" }
+  let accts : Array[String] = []
+  for a in self.dev().accounts { accts.push(a.sub + "/" + a.session) }
+  " | " + cloud + " accounts=" + accts.join(",") + " live=" + self.dev().live_sync_enabled.to_string() + " desired=" + self.dev().desired_live_sync.to_string() + " pending=[" + pend.join("; ") + "]"
+}
+
+// ---- shrunk cases, replayed as they were found ------------------------------------------------------------------------
+
+test "pbt main chain replay: the workspace switcher's marks follow /v1/me's list at once" {
+  // (`workspaceMarks` was told only as a workspace's own view came: a list read alone left it without the workspaces)
+  prop::replay_commands("marks_follow_me", [Mc::Sub(2, 1), Mc::ReadMe, Mc::Fetch(0, 0), Mc::Probe(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: an account in no workspace is said loaded once its /v1/me came" {
+  // (`u-b` switched to, the cloud listing none of its workspaces: its list stayed `loaded: false`, loading for ever)
+  prop::replay_commands("loaded_with_none", [Mc::Sub(0, 1), Mc::Switch(1), Mc::World(0, 5)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a setting changed while accounts switch is the device's, never lost to the account mounted next" {
+  // (`otherWorkspaces` turned on as `u-a` was mounted again: kept in the signed-out database alone, lost as `u-a`'s
+  // own came back, its other workspaces never linked)
+  prop::replay_commands("prefs_across_switch", [Mc::Prefs(2, false), Mc::Switch(1), Mc::Switch(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: prefs are said again as a sign-out the cloud forced puts the signed-out database in place" {
+  prop::replay_commands("prefs_after_forced_sign_out",
+    [Mc::Open(0, true), Mc::Sub(7, 0), Mc::Fetch(0, 3), Mc::Prefs(0, true), Mc::SignOut(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a station's page stops blaming the station as this device loses the cloud" {
+  // (`recause_station_links` moved its link's cause to `network` but told only the core's own subscriptions)
+  prop::replay_commands("recause_told",
+    [Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Open(0, true), Mc::Sub(3, 0), Mc::Advance(39668), Mc::Advance(446),
+      Mc::Fetch(0, 0), Mc::Event(0, 4, 1), Mc::Probe(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: account.switch to the account mounted keeps the viewer's role" {
+  // (switched to itself, the viewer was taken for a `member`: the owner's stations no longer theirs)
+  prop::replay_commands("switch_to_self_role",
+    [Mc::Prefs(0, false), Mc::ReadMe, Mc::Sub(3, 0), Mc::Open(0, true), Mc::Fetch(0, 0), Mc::Fetch(1, 0), Mc::Switch(0), Mc::Probe(0)],
+    mc_run, mc_show)
+}
+
+test "pbt main chain replay: a workspace's view read again after a 401 is said in the account's list" {
+  // (`ws_confirm.pion` committed it as `WorkspaceView`: its name merged into `/v1/me`'s list, the list not told)
+  prop::replay_commands("confirm_commit_told",
+    [Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 3), Mc::Fetch(5, 0), Mc::Advance(234), Mc::Sub(0, 1), Mc::Fetch(2, 0), Mc::Probe(0)],
+    mc_run, mc_show)
+}
+
+test "pbt main chain replay: an account the cloud signed out beside the one mounted leaves the workspaces' list" {
+  // (`u-b` mounted, `u-a` signing out: its refresh answered `401`, it was let go of and `accounts` said again, but the
+  // list of every account's workspaces went on naming it; seed 309511 of the deep run, 26 steps as found)
+  prop::replay_commands("invalidated_beside_told",
+    [Mc::Sub(7, 0), Mc::World(2, 4), Mc::ReadMe, Mc::Open(0, true), Mc::ReadMe, Mc::Fetch(0, 0), Mc::ReadMe, Mc::Fetch(0, 0),
+      Mc::Switch(1), Mc::Storage(7), Mc::Storage(7), Mc::Storage(0), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Sub(5, 0), Mc::Sub(3, 0),
+      Mc::Fetch(4, 0), Mc::Storage(0), Mc::Fetch(0, 0), Mc::Sub(4, 1), Mc::Sub(0, 1), Mc::Fetch(0, 0), Mc::SignOut(0), Mc::Fetch(4, 0),
+      Mc::Fetch(2, 0), Mc::Probe(4)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a setting made under one account is the one the next account mounted reads" {
+  let x = Mcx::new()
+  x.send("{\"id\":1,\"call\":\"prefs.set\",\"params\":{\"appearance\":\"dark\"}}")
+  mc_settle_storage(x)
+  x.step(Mc::Switch(1))
+  mc_settle_storage(x)
+  x.send("{\"id\":2,\"call\":\"prefs.set\",\"params\":{\"appearance\":\"light\"}}")
+  mc_settle_storage(x)
+  x.step(Mc::Switch(0))
+  mc_settle_storage(x)
+  let s = x.subscribe("{\"topic\":\"prefs\"}")
+  let _ = x.take_frames()
+  let light = match base_codec::json_get(s.view, "appearance") {
+    Some(base_codec::Json::Str(a)) => a == "light"
+    _ => false
+  }
+  if x.sess.core.db_account_sub != Some("u-a") || !light {
+    panic("u-a mounted again reads the device's appearance as last set: " + mc_shown(s))
+  }
+}
+
+/// Every storage call held answered (none kept, every write done).
+fn mc_settle_storage(x : Mcx) -> Unit {
+  for _ in 0..<40 {
+    if x.pending(fn(c : HeldCall) -> Bool { c.op == "storage.get" || c.op == "storage.set" || c.op == "storage.delete" }).length() == 0 {
+      return
+    }
+    x.step(Mc::Storage(0))
+  }
+}
+
+test "pbt main chain replay: a page of a workspace no account signed in reaches is refused, one account running or several" {
+  // (one account running: asked once every account answered, and asked before they did, refused as the answers come)
+  let x = Mcx::new()
+  let early = x.subscribe(mc_topic(3, 2))
+  x.step(Mc::SignOut(1))
+  x.settle_all(2)
+  x.step(Mc::ReadMe)
+  x.settle_all(4)
+  let late = x.subscribe(mc_topic(5, 2))
+  let _ = x.take_frames()
+  if early.err != "not_found" || late.err != "not_found" {
+    panic("u-b's workspace shown to u-a alone: stations " + mc_shown(early) + " chats " + mc_cut(mc_shown(late)))
+  }
+  // (its own still shown)
+  let own = x.subscribe(mc_topic(3, 0))
+  let _ = x.take_frames()
+  if own.err.length() > 0 || !own.framed {
+    panic("u-a's own workspace refused: " + mc_shown(own))
+  }
+  // (the replay the run shrank to: the slots' sub refused as its account left, a fresh one alike)
+  prop::replay_commands("unreached_refused", [Mc::OpenSlots, Mc::Sub(5, 2), Mc::SignOut(1)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a page asked while one account ran alone goes to its owner's slot as that opens, refused once none reaches it" {
+  prop::replay_commands("moved_to_owner", [Mc::Sub(6, 2), Mc::SignIn(1)], mc_run, mc_show)
+  prop::replay_commands("moved_then_unreached", [Mc::Sub(6, 2), Mc::SignIn(1), Mc::World(0, 5)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a page held under an account the primary moved off goes to that account's slot as it opens" {
+  prop::replay_commands("relabel_held", [Mc::Sub(6, 0), Mc::Switch(1), Mc::Storage(0), Mc::Storage(0), Mc::Storage(0), Mc::SignIn(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a page refused, or waiting, is said again after the boundary the app drops it at" {
+  prop::replay_commands("retold_after_boundary", [Mc::SignIn(1), Mc::Sub(3, 2), Mc::SignOut(1)], mc_run, mc_show)
+  prop::replay_commands("retold_after_owners_moved", [Mc::OpenSlots, Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::SignOut(1), Mc::SignOut(0), Mc::Sub(5, 0)], mc_run, mc_show)
+  prop::replay_commands("taken_up_as_fresh", [Mc::OpenSlots, Mc::Sub(7, 2), Mc::SignOut(1)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: the accounts' workspaces are said again in the shape several have as a second account's slot begins" {
+  prop::replay_commands("went_multi", [Mc::Sub(0, 1), Mc::SignIn(1), Mc::Probe(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: signing out the primary while another account's slot opens mounts that account once" {
+  prop::replay_commands("mounted_once", [Mc::OpenSlots, Mc::SignOut(0), Mc::Sub(5, 2)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a station's overview its /events stream told through the Hub is on the connects page, as the Hub comes back too" {
+  prop::replay_commands("sse_told", [Mc::Sub(6, 0), Mc::ReadMe, Mc::Fetch(0, 0), Mc::World(6, 0), Mc::Station(0, 0)], mc_run, mc_show)
+  prop::replay_commands("sse_after_hub_lost", [Mc::ReadMe, Mc::Fetch(0, 0), Mc::Hub(0, 1), Mc::World(6, 0), Mc::Hub(0, 1)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: an account signed in again while its slot opens, or the primary moves to it, runs once" {
+  prop::replay_commands("signed_in_twice", [Mc::ReadMe, Mc::Fetch(0, 0), Mc::SignIn(1), Mc::SignIn(1), Mc::Storage(5), Mc::Sub(5, 2)], mc_run, mc_show)
+  prop::replay_commands("signed_in_beside_the_primary", [Mc::OpenSlots, Mc::World(2, 7), Mc::SignOut(0), Mc::ReadMe, Mc::ReadMe, Mc::Fetch(2, 0), Mc::Fetch(5, 0), Mc::Sub(5, 2), Mc::SignIn(1)], mc_run, mc_show)
+  prop::replay_commands("signed_in_while_its_slot_opens", [Mc::OpenSlots, Mc::Storage(5), Mc::SignIn(1), Mc::Storage(2), Mc::Storage(7), Mc::Storage(0), Mc::ReadMe, Mc::Fetch(0, 0), Mc::Storage(0), Mc::Fetch(0, 0), Mc::Sub(3, 0), Mc::SignOut(0), Mc::Storage(5), Mc::Fetch(5, 0)], mc_run, mc_show)
+  prop::replay_commands("vaults_beside_the_primary", [Mc::OpenSlots, Mc::Storage(0), Mc::Open(0, true), Mc::World(2, 1), Mc::Fetch(0, 2), Mc::Storage(0), Mc::Storage(0), Mc::Storage(0), Mc::SignOut(0), Mc::Fetch(0, 0), Mc::SignIn(1), Mc::Storage(4), Mc::Sub(7, 2)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a station added to a workspace the Hub carries is linked through it and tells its overview" {
+  prop::replay_commands("station_added_on_hub", [Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(3, 0), Mc::Open(3, true), Mc::Hub(0, 0), Mc::Send(0), Mc::Hub(0, 0), Mc::Send(0), Mc::Send(0), Mc::Hub(0, 0), Mc::World(1, 1)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: the accounts' workspaces are said again in the shape one account has as the last other slot goes" {
+  prop::replay_commands("went_single", [Mc::OpenSlots, Mc::Sub(0, 0), Mc::Storage(3), Mc::Storage(0), Mc::ReadMe, Mc::SignOut(1), Mc::Fetch(5, 1), Mc::Fetch(0, 2), Mc::Storage(0), Mc::Storage(1), Mc::Storage(3), Mc::Probe(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: an account the cloud signs out in a slot beside the primary lets that slot go" {
+  prop::replay_commands("slot_signed_out_beside", [Mc::OpenSlots, Mc::Prefs(2, true), Mc::ReadMe, Mc::Storage(0), Mc::Storage(0), Mc::Storage(3), Mc::Fetch(0, 0), Mc::SignOut(0), Mc::Fetch(3, 0), Mc::Wake(11329, false, false), Mc::Storage(7), Mc::Storage(5), Mc::Fetch(0, 0), Mc::Storage(5), Mc::Fetch(0, 0), Mc::Sub(5, 2), Mc::Open(7, true), Mc::World(0, 8), Mc::Fetch(0, 0), Mc::World(0, 5), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 3), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 3)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a write the Hub resets before its head goes on the mesh, never answered failed for the Hub" {
+  prop::replay_commands("write_falls_back", [Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(3, 0), Mc::Open(3, true), Mc::Hub(0, 0), Mc::Send(0), Mc::Hub(0, 0), Mc::Send(0), Mc::Send(0), Mc::Hub(0, 0), Mc::Hub(0, 0), Mc::Write(0), Mc::Send(0), Mc::Station(0, 1), Mc::Hub(0, 0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: both accounts signed out at once, then one in again: no slot runs for the one left out" {
+  prop::replay_commands("both_out_one_in", [Mc::OpenSlots, Mc::ReadMe, Mc::Fetch(0, 2), Mc::Wake(0, false, false), Mc::ReadMe, Mc::Storage(0), Mc::Wake(165, true, false), Mc::SignOut(1), Mc::SignOut(0), Mc::Prefs(1, true), Mc::Storage(0), Mc::Storage(0), Mc::Storage(0), Mc::Storage(6), Mc::Storage(5), Mc::Storage(2), Mc::Wake(112302, true, false), Mc::SignIn(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a page refused as the last account signs out is held by no slot that says it again" {
+  prop::replay_commands("refused_held_by_none", [Mc::SignIn(1), Mc::SignOut(0), Mc::Fetch(0, 0), Mc::Storage(7), Mc::Storage(0), Mc::Open(0, true), Mc::Sub(3, 2), Mc::Storage(1), Mc::Storage(1), Mc::Storage(2), Mc::Storage(5), Mc::Open(0, true), Mc::Storage(7), Mc::Fetch(0, 0), Mc::SignOut(1)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a workspace's vaults page names its stations as the workspace's view names them now" {
+  prop::replay_commands("vaults_station_named", [Mc::Sub(7, 1), Mc::Open(0, true), Mc::Fetch(0, 0), Mc::Fetch(1, 0), Mc::World(1, 3)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a page waiting for a workspace's owner is taken up as the workspace's view names its account again" {
+  prop::replay_commands("rejoined_by_view", [Mc::OpenSlots, Mc::Open(0, true), Mc::Sub(4, 1), Mc::Fetch(0, 1), Mc::World(0, 7), Mc::Event(0, 0, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::World(0, 4), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Event(0, 1, 1), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Probe(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a Hub grant the cloud refused is asked again as /v1/me is read again" {
+  // (`/v1/hub/token` answered 403, or 404 while the account's Hub was off a moment: `hub_wire.pion` `refused_urls`
+  // kept the Hub off for the rest of the run, its routes unchanged; a `/v1/me` read from the network lets go of it)
+  prop::replay_commands("hub_refused", [Mc::World(0, 6), Mc::ReadMe, Mc::Fetch(0, 0), Mc::ReadMe, Mc::Fetch(4, 2)], mc_run, mc_show)
+  prop::replay_commands("hub_off_a_moment", [Mc::ReadMe, Mc::Fetch(0, 0), Mc::World(2, 8), Mc::Fetch(2, 0), Mc::World(2, 0)], mc_run, mc_show)
+  prop::replay_commands("hub_refused_then_moved", [Mc::World(0, 6), Mc::ReadMe, Mc::Fetch(0, 0), Mc::ReadMe, Mc::Fetch(4, 2), Mc::World(2, 0),
+    Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::World(2, 0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: the default station moved as /v1/me or the device's prefs come late is said to the pages held" {
+  // (`reapply_device_workspace_on_me` and a late `device/prefs` rebind the account's default station and workspace
+  // while it stays mounted: a `chats` page held kept its header, a fresh one listed the default station)
+  prop::replay_commands("default_moved_on_me", [Mc::Open(0, true), Mc::Prefs(0, false), Mc::ReadMe, Mc::Fetch(0, 0), Mc::Sub(5, 1), Mc::World(0, 0), Mc::Fetch(0, 0), Mc::Probe(0)], mc_run, mc_show)
+  prop::replay_commands("default_moved_on_prefs", [Mc::Prefs(2, false), Mc::ReadMe, Mc::Sub(5, 0), Mc::Fetch(0, 0), Mc::Open(0, true), Mc::Prefs(1, true), Mc::World(0, 4), Mc::Fetch(0, 0), Mc::Probe(0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: the default station rebound to its own workspace keeps its events through the Hub" {
+  // (`switch_workspace` moved the workspace in view alone; the default station bound again to the workspace it was of
+  // was made anew, its events off and never started, so its connects never came through the Hub)
+  prop::replay_commands("rebound_kept", [Mc::Open(0, true), Mc::Fetch(0, 0), Mc::Prefs(0, true), Mc::Fetch(1, 0), Mc::World(0, 3), Mc::ReadMe, Mc::Fetch(5, 0)], mc_run, mc_show)
+  // (and the default station let go of for another of the workspace kept as an attached one, its events through the
+  // Hub running, though the workspace in view was another then)
+  prop::replay_commands("let_go_kept", [Mc::Open(0, true), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::World(1, 3), Mc::World(0, 6), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Prefs(0, false), Mc::Fetch(0, 0), Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::World(1, 3)], mc_run, mc_show)
+  prop::replay_commands("rebound_kept_other", [Mc::Open(0, true), Mc::Prefs(1, true), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::World(0, 4), Mc::Fetch(0, 0), Mc::Fetch(4, 0)], mc_run, mc_show)
+}
+
+test "pbt main chain replay: a page waiting for an account that signed out is refused once that account leaves the list" {
+  // (the last account but the one mounted signed out with none of its pages' workspaces reached by the one left: the
+  // accounts list lost it, every account left answered, and nothing decided again, so a page asked meanwhile waited)
+  prop::replay_commands("left_the_list", [Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::ReadMe, Mc::Fetch(0, 0), Mc::Open(0, true), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Wake(39355, false, true), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Switch(1), Mc::Switch(1), Mc::SignIn(0), Mc::Sub(3, 1), Mc::SignOut(0), Mc::Storage(2), Mc::Fetch(3, 2), Mc::Storage(7), Mc::Storage(3), Mc::Fetch(2, 0), Mc::ReadMe, Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(6, 0), Mc::Fetch(0, 0), Mc::Fetch(0, 0), Mc::Fetch(4, 3), Mc::Probe(0)], mc_run, mc_show)
+  prop::replay_commands("left_the_list_long", [Mc::Open(5, true), Mc::Event(5, 4, 1), Mc::Fetch(3, 0), Mc::World(2, 8), Mc::ReadMe, Mc::ReadMe, Mc::ReadMe, Mc::Advance(3060), Mc::Fetch(2, 0), Mc::Open(5, true), Mc::Fetch(3, 3), Mc::Fetch(1, 0), Mc::Fetch(3, 0), Mc::Event(3, 1, 0), Mc::Wake(3815, true, true), Mc::Switch(1), Mc::Fetch(1, 0), Mc::Fetch(3, 2), Mc::Fetch(5, 0), Mc::Fetch(4, 5), Mc::Fetch(3, 0), Mc::Wake(81490, false, true), Mc::Fetch(2, 0), Mc::Fetch(4, 0), Mc::Fetch(7, 0), Mc::Fetch(2, 0), Mc::Fetch(6, 0), Mc::Storage(5), Mc::Fetch(0, 0), Mc::Fetch(2, 0), Mc::Storage(7), Mc::Storage(3), Mc::ReadMe, Mc::Wake(85522, false, false), Mc::Fetch(2, 2), Mc::Wake(766, false, false), Mc::Fetch(5, 0), Mc::SignOut(0), Mc::ReadMe, Mc::Fetch(6, 0), Mc::ReadMe, Mc::Fetch(7, 4), Mc::Fetch(2, 0), Mc::Sub(3, 2), Mc::Fetch(3, 0), Mc::Sub(5, 1), Mc::Fetch(3, 0), Mc::Storage(7), Mc::Fetch(1, 0), Mc::World(0, 8), Mc::Fetch(6, 0), Mc::Fetch(1, 0), Mc::Storage(1), Mc::Fetch(5, 5), Mc::Switch(1), Mc::ReadMe, Mc::Fetch(7, 4), Mc::Fetch(2, 4), Mc::Fetch(0, 0), Mc::ReadMe, Mc::Fetch(1, 0), Mc::Open(6, true), Mc::Fetch(6, 0), Mc::Hub(1, 2), Mc::Fetch(4, 0), Mc::Fetch(3, 0), Mc::Send(1), Mc::Settle, Mc::Fetch(4, 3), Mc::Event(0, 1, 0), Mc::Fetch(1, 0), Mc::Fetch(4, 0), Mc::Fetch(5, 4), Mc::ReadMe, Mc::Probe(2)], mc_run, mc_show)
+}

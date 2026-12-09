@@ -178,15 +178,15 @@ final class Push {
             // (for the app as it next looks; registered here too, as the app's frames stop while it is behind: with
             // notifications off the core takes none)
             Notices.token(token);
-            boolean alone = !CoreHost.running();
-            if (!CoreHost.startAlone(cloud(this), beta(this))) return;
+            long lease = CoreHost.acquireAlone(cloud(this), beta(this));
+            if (lease == 0) return;
             try {
                 JSONObject p = new JSONObject().put("kind", "fcm").put("token", token);
                 ask("push.register", p, REGISTER_MS);
             } catch (Exception e) {
                 Host.log("push: " + e);
             } finally {
-                if (alone) CoreHost.stopAlone();
+                CoreHost.releaseAlone(lease);
             }
         }
 
@@ -195,13 +195,13 @@ final class Push {
             Map<String, String> data = message.getData();
             String tag = data.get("tag"), url = data.get("url");
             if (!"notice".equals(data.get("type")) || tag == null || url == null) return;
-            boolean alone = !CoreHost.running();
-            boolean core = CoreHost.startAlone(cloud(this), beta(this));
+            long lease = CoreHost.acquireAlone(cloud(this), beta(this));
+            boolean core = lease != 0;
             try {
                 String title = data.get("title");
                 JSONObject said = shown(core, data.get("workspace"), data.get("kind"), title);
                 boolean show = said.optBoolean("show");
-                Host.log("push: " + tag + (show ? " shown" : " not shown") + (alone ? " (a core of its own)" : ""));
+                Host.log("push: " + tag + (show ? " shown" : " not shown"));
                 if (!show) return;
                 String seq = data.get("seq");
                 if (said.opt("title") instanceof String) title = said.optString("title");
@@ -211,7 +211,7 @@ final class Push {
                         url + "\n" + (seq == null ? "" : seq));
                 if (core) bring(data.get("workspace"), data.get("station"), data.get("session"), seq);
             } finally {
-                if (alone) CoreHost.stopAlone();
+                if (core) CoreHost.releaseAlone(lease);
             }
         }
 

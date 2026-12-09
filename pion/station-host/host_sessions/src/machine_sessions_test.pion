@@ -1,15 +1,19 @@
 import "base_codec"
+import "builders_core"
 import "host_mesh"
+import "host_native"
 import "host_runtime"
 import "host_upkeep"
+import "readops_local"
 import "sql_db"
+import "station_common"
 import "station_drivers"
 import "station_store"
 import "station_sys"
 
 fn machine_db() -> sql_db::Db {
   let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
-  debug_assert(db.exec(station_store::core_schema_ddl()).is_ok(), "install station_store schema")
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "install station_store schema")
   db
 }
 
@@ -364,4 +368,177 @@ test "hand_on delivers completion to mailbox and discards staged agy files when 
   job.hand_on(8L, BroughtHere(found, "ag", profile_home, None, None, Some(staged)))
   debug_assert(station_sys::lstat_raw(staged.db_final).is_none(), "stopped mailbox discarded db")
   debug_assert(station_sys::lstat_raw(staged.transcript_final).is_none(), "stopped mailbox discarded log")
+}
+
+fn ms_query_reads_token_or_star(sql : String) -> Bool {
+  let low = station_common::ascii_lower(sql)
+  if low.contains("token") { return true }
+  if low.contains("sessions") && low.contains("*") { return true }
+  false
+}
+
+test "parity(machine-sessions): machine_sessions entry forbids token/star reads, checks EXPLAIN QUERY PLAN, legacy schemas, and 2 MiB Codex rollout skip" {
+  // Sanity-check mutation guard against `SELECT * FROM sessions` and `sessions.token`.
+  debug_assert(ms_query_reads_token_or_star("SELECT * FROM sessions LIMIT 1"), "guard catches SELECT * FROM sessions")
+  debug_assert(ms_query_reads_token_or_star("SELECT s.* FROM sessions s"), "guard catches SELECT s.*")
+  debug_assert(ms_query_reads_token_or_star("SELECT key, token FROM sessions"), "guard catches sessions.token")
+
+  let db = machine_db()
+  let a = "11111111-aaaa-bbbb-cccc-000000000001"
+  let b = "22222222-aaaa-bbbb-cccc-000000000002"
+  let c = "33333333-aaaa-bbbb-cccc-000000000003"
+  let d = "44444444-aaaa-bbbb-cccc-000000000004"
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let ins = fn(key : String, rt : String, orig : Option[String], rid : Option[String], at : Int) -> Result[Unit, sql_db::SqlError] {
+        let orig_j = match orig { Some(v) => base_codec::json_str(v); None => base_codec::json_null() }
+        let rid_j = match rid { Some(v) => base_codec::json_str(v); None => base_codec::json_null() }
+        let _ = t.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,original_runtime,profile,runtime_session_id,workspace,token,created_at,last_active_at) VALUES(?1,'ds','thread',?2,?3,'p',?4,'/w',?1,?5,?5)",
+          [base_codec::json_str(key), base_codec::json_str(rt), orig_j, rid_j, base_codec::json_int(at)],
+        )?
+        Ok(())
+      }
+      ins("earlier-first", "claude", None, Some(a), 10)?
+      ins("earlier-last", "claude", None, Some(a), 10)?
+      ins("later", "claude", None, Some(a), 20)?
+      ins("changed-runtime", "claude", None, None, 30)?
+      let _ = t.run("INSERT INTO runtime_sessions(session_key,id,at,runtime) VALUES('changed-runtime',?1,1,'codex')", [base_codec::json_str(b)])?
+      ins("inherited-runtime", "codex", Some("claude"), Some(c), 40)?
+      let _ = t.run("INSERT INTO runtime_sessions(session_key,id,at,runtime) VALUES('inherited-runtime',?1,1,NULL)", [base_codec::json_str(c)])?
+      for i in 0..<200 {
+        ins("unrelated-" + i.to_string(), "claude", None, Some("other-" + i.to_string()), 100 + i)?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed machine-sessions owners",
+  )
+
+  let root = scratch("machine-owner-list")
+  let claude_proj = root + "/claude/project"
+  let codex_day = root + "/codex/sessions/2026/09/02"
+  for id in [a, c, d] {
+    machine_put(claude_proj + "/" + id + ".jsonl", "{\"type\":\"user\",\"cwd\":\"" + root + "\",\"message\":{\"content\":\"hello\"}}\n")
+  }
+  machine_put(
+    codex_day + "/rollout-2026-09-02T00-00-00-" + b + ".jsonl",
+    "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" + b + "\",\"cwd\":\"" + root + "\"}}\n" +
+    "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}]}}\n",
+  )
+
+  let mut obs_sql = ""
+  let mut obs_vm = 0
+  let mut forbidden_sql = ""
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+    if forbidden_sql == "" && ms_query_reads_token_or_star(sql) { forbidden_sql = sql }
+    if obs_sql == "" && sql.contains("runtime_session_id") { obs_sql = sql }
+    obs_vm = obs_vm + vm
+  }))
+  debug_assert(host_native::acquire_shell(root), "acquire_shell owner list")
+  let list_client = builders_core::ShellClient::new()
+  let list_args = base_codec::json_obj([
+    ("roots", base_codec::json_obj([("claude", base_codec::json_str(root + "/claude")), ("codex", base_codec::json_str(root + "/codex/sessions"))])),
+  ])
+  let listed = match readops_local::machine_sessions(db, list_client, "/", list_args) {
+    Ok(v) => v
+    Err(e) => panic("machine_sessions failed: " + readops_core::read_error_message(e))
+  }
+  host_native::release_shell()
+  db.set_query_observer(None)
+  debug_assert(forbidden_sql == "", "machine_sessions must never read sessions.token or SELECT * from sessions: " + forbidden_sql)
+
+  let owners : Map[String, Option[String]] = Map::new()
+  match prop(listed, "sessions") {
+    Arr(xs) => {
+      for item in xs {
+        let sid = field(item, "id")
+        let owner_val : Option[String] = match prop(item, "session") { Str(s) => Some(s); _ => None }
+        owners.set(sid, owner_val)
+      }
+    }
+    _ => panic("expected sessions array")
+  }
+  debug_assert(owners.get(a) == Some(Some("later")), "a -> later")
+  debug_assert(owners.get(b) == Some(Some("changed-runtime")), "b -> changed-runtime")
+  debug_assert(owners.get(c) == Some(Some("inherited-runtime")), "c -> inherited-runtime")
+  debug_assert(owners.get(d) == Some(None), "d -> None")
+  debug_assert(obs_sql != "" && obs_vm > 0 && obs_vm < 2500, "machine_sessions vm_steps bounded across 200 unrelated sessions: " + obs_vm.to_string())
+  let plan = sn_eqp(db, obs_sql, [base_codec::json_str("claude"), base_codec::json_str(a)])
+  debug_assert(plan.contains("sessions_by_runtime_id") && plan.contains("runtime_sessions_by_id"), "uses both runtime indexes: " + plan)
+  debug_assert(!plan.contains("SCAN s") && !plan.contains("SCAN r"), "no full scan of sessions/runtime_sessions: " + plan)
+  let _ = db.close()
+
+  // Legacy schemas: runtime, history (no runtime col), none (no runtime_sessions table).
+  for version in ["runtime", "history", "none"] {
+    let ldb = match sql_db::Db::create(":memory:") { Ok(x) => x; Err(e) => panic(e.message) }
+    debug_assert(
+      ldb.exec(
+        "CREATE TABLE sessions (key TEXT PRIMARY KEY, runtime TEXT, runtime_session_id TEXT, last_active_at INTEGER);" +
+        "CREATE INDEX sessions_by_runtime_id ON sessions (runtime_session_id) WHERE runtime_session_id IS NOT NULL;",
+      ).is_ok(),
+      "legacy sessions",
+    )
+    debug_assert(ldb.run("INSERT INTO sessions VALUES('current','claude',?1,20)", [base_codec::json_str(a)]).is_ok(), "insert current")
+    if version != "none" {
+      let extra = if version == "runtime" { ", runtime TEXT" } else { "" }
+      debug_assert(
+        ldb.exec(
+          "CREATE TABLE runtime_sessions (session_key TEXT, id TEXT" + extra + ", PRIMARY KEY (session_key, id));" +
+          "CREATE INDEX runtime_sessions_by_id ON runtime_sessions (id);",
+        ).is_ok(),
+        "legacy runtime_sessions",
+      )
+      debug_assert(ldb.run("INSERT INTO sessions VALUES('old','claude',NULL,10)", []).is_ok(), "insert old")
+      if version == "runtime" {
+        debug_assert(ldb.run("INSERT INTO runtime_sessions VALUES('old',?1,'claude')", [base_codec::json_str(b)]).is_ok(), "insert rt")
+      } else {
+        debug_assert(ldb.run("INSERT INTO runtime_sessions VALUES('old',?1)", [base_codec::json_str(b)]).is_ok(), "insert hist")
+      }
+    }
+    debug_assert(readops_local::session_of_runtime(ldb, "claude", a).unwrap_or(None) == Some("current"), "legacy current " + version)
+    let prior = readops_local::session_of_runtime(ldb, "claude", b).unwrap_or(None)
+    if version == "none" {
+      debug_assert(prior.is_none(), "legacy none -> None")
+    } else {
+      debug_assert(prior == Some("old"), "legacy " + version + " -> old")
+    }
+    let _ = ldb.close()
+  }
+
+  // Huge 2 MiB line in Codex rollout is skipped while preserving surrounding metadata/text/model.
+  let dir = scratch("machine-huge-rollout")
+  let codex_day = dir + "/.codex/sessions/2026/09/02"
+  let id3 = "33333333-aaaa-bbbb-cccc-000000000001"
+  let mut big_a = "A"
+  for _ in 0..<21 { big_a = big_a + big_a } // 2 MiB (2^21)
+  let huge_line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64," + big_a + "\"}]}}\n"
+  let rollout = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" + id3 + "\",\"cwd\":\"" + dir + "\"}}\n" +
+  huge_line +
+  "{\"type\":\"response_item\",\"timestamp\":\"2026-09-02T00:00:01.000Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"after the picture\"}]}}\n" +
+  "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.5\"}}\n"
+  machine_put(codex_day + "/rollout-2026-09-02T00-00-00-" + id3 + ".jsonl", rollout)
+  let db3 = machine_db()
+  let roots_json = base_codec::json_obj([
+    ("claude", base_codec::json_str(dir + "/.claude/projects")),
+    ("codex", base_codec::json_str(dir + "/.codex/sessions")),
+  ])
+  let ask = base_codec::json_obj([
+    ("runtime", base_codec::json_str("codex")),
+    ("id", base_codec::json_str(id3)),
+    ("found", base_codec::json_bool(true)),
+    ("roots", roots_json),
+  ])
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  match readops_local::machine_session(db3, client, "/", ask) {
+    Ok(res) => {
+      let sess = prop(res, "session")
+      debug_assert(field(sess, "first") == "after the picture", "first text after 2 MiB line: " + field(sess, "first"))
+      debug_assert(field(sess, "cwd") == dir, "cwd preserved")
+      debug_assert(field(sess, "model") == "gpt-5.5", "model preserved: " + field(sess, "model"))
+    }
+    Err(_) => panic("machine_session failed on 2 MiB rollout")
+  }
+  host_native::release_shell()
+  let _ = db3.close()
 }

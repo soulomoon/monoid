@@ -1,0 +1,154 @@
+// A station's refusal as the outbox tells it (`parse_station_error`) and keeps it: its `errorCode` said in the person's
+// language, else the words it wrote (`core-ts` `station/requests.ts` `httpError` says the same); a row failed with a
+// code keeps it beside its text, as `views/local.ts` `outboxState` does, and a later failure without one drops it.
+
+import "effect"
+import "base_codec"
+import "i18n"
+import "outbox"
+import "protocol"
+import "sql"
+import "store"
+
+fn lor_must(ok : Bool, what : String) -> Unit {
+  if !ok {
+    panic(what)
+  }
+}
+
+/// S13 of the design's table: a person-caused refusal whose code says a runtime (`station.refused.profile.noneForRuntime`).
+let LOR_S13 : String = "{\"error\":\"no claude profile configured\",\"errorCode\":{\"key\":\"station.refused.profile.noneForRuntime\",\"args\":{\"runtime\":\"Claude Code\"}}}"
+
+/// A 5xx with a code (S4), and the same refusal with the text alone.
+let LOR_CODED : String = "{\"error\":\"Permission denied (os error 13)\",\"errorCode\":{\"key\":\"station.refused.failed\",\"args\":{\"status\":500}}}"
+
+test "parse_station_error says a valid errorCode in the language asked, and keeps the station's code" {
+  let (code, ja) = parse_station_error(LOR_S13.to_bytes(), 400, "ja", "")
+  lor_must(code == "http_400", "the machine code stays")
+  lor_must(ja == "この station には Claude Code を実行できる Profile がありません。Profile で追加してから、もう一度お試しください", "said in ja: " + ja)
+  let (_, en) = parse_station_error(LOR_S13.to_bytes(), 400, "en", "")
+  lor_must(en == "This station has no Profile for Claude Code; add one in Profiles, then try again", "said in en: " + en)
+  lor_must(ja != en, "the language decides")
+  let no_route = "{\"error\":\"no route GET /x\",\"code\":\"vault_refused\",\"errorCode\":{\"key\":\"station.refused.noRoute\",\"args\":{\"method\":\"GET\",\"path\":\"/x\"}}}"
+  let (c2, kept) = parse_station_error(no_route.to_bytes(), 404, "ja", "")
+  lor_must(c2 == "vault_refused" && kept == "no route GET /x", "R5: noRoute keeps the station's words")
+}
+
+test "parse_station_error says the station's words where there is no errorCode or it is not valid" {
+  let (code, said) = parse_station_error("{\"error\":\"the request is granted\"}".to_bytes(), 409, "en", "")
+  lor_must(code == "http_409" && said == "the request is granted", "no code: its words")
+  let bad = "{\"error\":\"words\",\"errorCode\":{\"key\":\"station.refused.nowhere\"}}"
+  let (_, kept) = parse_station_error(bad.to_bytes(), 400, "en", "")
+  lor_must(kept == "words", "a code not valid: its words")
+  let (c2, none) = parse_station_error("not json".to_bytes(), 502, "en", "")
+  lor_must(c2 == "http_502" && none == "Retry after checking station permissions or connection.", "no body: the fallback")
+}
+
+/// The reply the transport holds for the one send in flight.
+struct LorSent {
+  mut asked : Array[(effect::Exit[HttpReply]) -> Unit]
+}
+
+fn lor_transport(sent : LorSent) -> StationTransport {
+  StationTransport::{
+    request_k: fn(_m : String, _p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      sent.asked.push(k)
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    },
+  }
+}
+
+fn lor_outbox(rt : effect::Runtime, sent : LorSent) -> LocalOutbox {
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "acct-refusal") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let ob = LocalOutbox::new("st1", db, outbox::FrameOutbox::new(fn() -> Unit {}), lor_transport(sent))
+  ob.set_online(true)
+  ob
+}
+
+/// The thread's kept row as the database holds it (what the TypeScript core would read).
+fn lor_kept(ob : LocalOutbox) -> base_codec::Json {
+  match store::list_outbox_for_station(ob.db, "st1") {
+    sql::SqlResult::Ok(rows) => {
+      lor_must(rows.length() == 1, "one thread kept")
+      match base_codec::json_parse(rows[0].json) {
+        base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => xs[0]
+        _ => panic("the thread's row is a list")
+      }
+    }
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+}
+
+fn lor_answer(rt : effect::Runtime, sent : LorSent, status : Int, body : String) -> Unit {
+  match sent.asked.pop() {
+    Some(k) => k(effect::Exit::Succeeded(HttpReply::{ status: status, headers: [], body: body.to_bytes() }))
+    None => panic("nothing asked")
+  }
+  let _ = rt.run_ready()
+}
+
+test "a row failed with a code keeps errorCode beside its text; a later failure without one drops it" {
+  let rt = effect::Runtime::new()
+  let sent = LorSent::{ asked: [] }
+  let ob = lor_outbox(rt, sent)
+  ob.lang = "ja"
+  let _ = ob.send_message(rt, 7, "ck-1", "alice", "hello", 1000L)
+  let _ = rt.run_ready()
+  lor_must(sent.asked.length() == 1, "sent once")
+  lor_answer(rt, sent, 500, LOR_CODED)
+  let row = lor_kept(ob)
+  lor_must(j_opt_str(row, "state") == Some("failed"), "failed")
+  match base_codec::json_get(row, "errorCode") {
+    Some(c) => lor_must(base_codec::json_stringify(c) == "{\"key\":\"station.refused.failed\",\"args\":{\"status\":500}}", "the code kept as the station wrote it: " + base_codec::json_stringify(c))
+    None => panic("no errorCode kept")
+  }
+  // sent again and failed again with its text alone: the code goes
+  let _ = ob.retry_message(rt, "st1", 7, "ck-1")
+  let _ = rt.run_ready()
+  lor_must(base_codec::json_get(lor_kept(ob), "errorCode").is_none(), "sent again: the code is let go of")
+  lor_answer(rt, sent, 500, "{\"error\":\"boom\"}")
+  lor_must(base_codec::json_get(lor_kept(ob), "errorCode").is_none(), "failed again without a code: none")
+  // a code that is not valid, or noRoute, is not kept either
+  let _ = ob.retry_message(rt, "st1", 7, "ck-1")
+  let _ = rt.run_ready()
+  lor_answer(rt, sent, 500, "{\"error\":\"x\",\"errorCode\":{\"key\":\"station.refused.nowhere\"}}")
+  lor_must(base_codec::json_get(lor_kept(ob), "errorCode").is_none(), "not valid: none")
+}
+
+test "a row a TypeScript core wrote with an errorCode survives a Pion read and write unchanged" {
+  let rt = effect::Runtime::new()
+  let sent = LorSent::{ asked: [] }
+  let ob = lor_outbox(rt, sent)
+  ob.set_online(false)
+  let row = "[{\"id\":\"ck-ts\",\"idem\":\"ck-ts\",\"clientKey\":\"ck-ts\",\"author\":\"alice\",\"text\":\"from ts\",\"attachments\":[],\"quotes\":[],\"queued\":true,\"after\":0,\"createdAt\":1,\"at\":1,\"state\":\"failed\",\"error\":\"words\",\"errorCode\":{\"key\":\"station.refused.readOnly\"},\"final\":true}]"
+  let _ = sql::Burst::new(ob.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    match b.run(sql_outbox_put(), params=[base_codec::json_str("st1"), base_codec::json_int(7), base_codec::json_str(row)]) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+    }
+  })
+  let again = LocalOutbox::new("st1", ob.db, outbox::FrameOutbox::new(fn() -> Unit {}), lor_transport(sent))
+  // (`LocalOutbox::new` reads the kept rows as it is made)
+  lor_must(again.queued_messages.length() == 1, "the row read")
+  // (another message on the thread writes the thread's rows again)
+  let _ = again.send_message(rt, 7, "ck-2", "alice", "next", 2000L)
+  match store::list_outbox_for_station(again.db, "st1") {
+    sql::SqlResult::Ok(rows) => {
+      match base_codec::json_parse(rows[0].json) {
+        base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => {
+          lor_must(xs.length() == 2, "both kept")
+          lor_must(base_codec::json_stringify(xs[0]).contains("\"errorCode\":{\"key\":\"station.refused.readOnly\"}"), "its errorCode kept: " + base_codec::json_stringify(xs[0]))
+          lor_must(j_opt_str(xs[0], "error") == Some("words"), "its words kept")
+        }
+        _ => panic("a list")
+      }
+    }
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+}

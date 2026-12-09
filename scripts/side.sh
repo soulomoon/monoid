@@ -96,6 +96,18 @@ for part in $parts; do
     # ports and directories of its own.
     move) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-move E2E_STATION=/tmp/side-move-$(id -u) E2E_PORT=28820 \
       E2E_RELAY=28829 bash scripts/e2e-local.sh move-all) || status=1 ;;
+    # The same real-station E2E suites driven through the native Pion client core (`STILLFAIL_CORE=pion`),
+    # on dedicated ports (28840..28949) so they never collide with concurrent TS Core runs.
+    locks-pion) (STILLFAIL_CORE=pion E2E_WORK=${RUNNER_TEMP:-/tmp}/side-locks-pion E2E_STATION=/tmp/side-locks-pion-$(id -u) E2E_PORT=28840 \
+      E2E_RELAY=28849 bash scripts/e2e-local.sh locks-all) || status=1 ;;
+    locks-moved-pion) (STILLFAIL_CORE=pion E2E_WORK=${RUNNER_TEMP:-/tmp}/side-locks-moved-pion E2E_STATION=/tmp/side-moved-pion-$(id -u) E2E_PORT=28860 \
+      E2E_RELAY=28869 bash scripts/e2e-local.sh locks-moved-all) || status=1 ;;
+    locks-as-moved-pion) (STILLFAIL_CORE=pion E2E_LOCKS_MOVED=1 E2E_WORK=${RUNNER_TEMP:-/tmp}/side-locks-as-moved-pion E2E_STATION=/tmp/side-asmoved-pion-$(id -u) \
+      E2E_PORT=28880 E2E_RELAY=28889 bash scripts/e2e-local.sh locks-all) || status=1 ;;
+    rigs-pion) (STILLFAIL_CORE=pion E2E_WORK=${RUNNER_TEMP:-/tmp}/side-rigs-pion E2E_STATION=/tmp/side-rigs-pion-$(id -u) E2E_PORT=28900 \
+      E2E_RELAY=28909 bash scripts/e2e-local.sh rigs-all) || status=1 ;;
+    rigs-as-moved-pion) (STILLFAIL_CORE=pion E2E_LOCKS_MOVED=1 E2E_WORK=${RUNNER_TEMP:-/tmp}/side-rigs-as-moved-pion E2E_STATION=/tmp/side-rigsmoved-pion-$(id -u) \
+      E2E_PORT=28920 E2E_RELAY=28929 bash scripts/e2e-local.sh rigs-all) || status=1 ;;
     # A self-hosted cloud on workerd (cloud/side): built, signing people in through an SMTP relay and an OpenID provider of
     # the test's own, over real sockets with a CA of its own.
     cloud) (cd cloud && pnpm side) || status=1 ;;

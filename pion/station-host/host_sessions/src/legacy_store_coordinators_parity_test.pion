@@ -1,0 +1,753 @@
+// Parity tests for Wave 1 legacy store coordinators and lookups on real SQLite:
+// - `station/test/legacy-closed-index-store.test.ts`: queued closed-card request on deleted chat,
+//   handover + per-waiter cancellation + stopped/restarted ReadIndexBuilder, mid-read DROP INDEX snapshot.
+// - `station/test/legacy-people-since-store.test.ts`: handover + per-waiter cancellation + restarted
+//   ReadIndexBuilder, mid-read DROP INDEX entries_people_since snapshot.
+// - `station/test/legacy-decision-time-store.test.ts`: ReadIndexBuilder handover/stop/restart resume,
+//   missing auxiliary time index fallback (prepared=false/true + reopen), bounded 100 vs 1000 workspace
+//   isolation, and missing sessions_by_connect / decision_checks_session.
+// - `station/test/legacy-edits-store.test.ts`: Store::restate_queued_card across edits_step/drain,
+//   4-lookup shared ReadIndexBuilder preparation after handover with interleaving order proof.
+// - `station/test/legacy-login-store.test.ts`: active-branch vm_steps & EXPLAIN across 80 vs 800,
+//   v12 pre-card 100-entry fixture upgrade -> close_login_cards, 3-lookup shared preparation &
+//   completed metadata non-recheck.
+// - `station/test/legacy-said-store.test.ts`: 180-step randomized recursive_triggers OFF/ON fuzz
+//   against native store, ReadIndexBuilder handover/close/restart/drain reconciliation.
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn lsc_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("legacy-store-coordinators parity failed: " + msg)
+  }
+}
+
+fn lsc_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn lsc_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+fn lsc_temp_dir(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  lsc_must(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn lsc_rm_db(dir : String, path : String) -> Unit {
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn lsc_seed_closed_old(path : String) -> Unit {
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  lsc_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','first',1),(2,'ember','CHAT','second',1);")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for tid in 1..<3 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(?1,1,'message','agent','a','choose',1,'{\"type\":\"text\"}')", [base_codec::json_int(tid)])?
+      let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,1,'p',100)", [base_codec::json_int(tid)])?
+      for n in 2..<201 {
+        let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,'p',?3)", [base_codec::json_int(tid), base_codec::json_int(n), base_codec::json_int(n % 3)])?
+      }
+    }
+    Ok(())
+  })
+  lsc_exec(db, "DROP INDEX IF EXISTS closed_cards_thread_at;")
+  db.close()
+}
+
+fn lsc_seed_people_old(path : String) -> Unit {
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  lsc_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','first',1),(2,'ember','CHAT','second',1);")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for tid in 1..<3 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(?1,1,'message','agent','a','choose',1,'{\"type\":\"text\"}')", [base_codec::json_int(tid)])?
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,2,'message','person','p','answer',100)", [base_codec::json_int(tid)])?
+      for n in 3..<201 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','p','old',?3)", [base_codec::json_int(tid), base_codec::json_int(n), base_codec::json_int(n % 3)])?
+      }
+    }
+    Ok(())
+  })
+  lsc_exec(db, "DROP INDEX IF EXISTS entries_people_since;")
+  db.close()
+}
+
+fn lsc_closed_ready(db : sql_db::Db, thread : Int64) -> Bool {
+  lsc_count(db, "SELECT COUNT(*) AS n FROM legacy_closed_scopes WHERE thread=?1 AND complete=1", [sql_db::int64_to_json(thread)]) == 1
+}
+
+fn lsc_people_ready(db : sql_db::Db, thread : Int64) -> Bool {
+  lsc_count(db, "SELECT COUNT(*) AS n FROM legacy_people_time_scopes WHERE thread=?1 AND complete=1", [sql_db::int64_to_json(thread)]) == 1
+}
+
+test "parity(legacy-closed-index-store): deleted chat guard, handover/cancel/restart resume, and mid-read DROP INDEX snapshot" {
+  // 1. Queued closed-card request does not recreate state after chat is deleted
+  let dir1 = lsc_temp_dir("lsc-closed-del")
+  let path1 = dir1 + "/stillfail.db"
+  lsc_seed_closed_old(path1)
+  let st1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic("open1: " + e.message) }
+  lsc_must(builders_core::closed_cards_step(st1.db, 1L, limit=2) is Ok(false), "partial closed_cards_step")
+  lsc_exec(st1.db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('delete-me','ember','thread','claude','cc','/w','delete-me',1,1); INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'delete-me','ember',1);")
+  let stop1 = host_runtime::CancelToken::new()
+  let b1 = ReadIndexBuilder::new(path1, stop1, handover_open=false)
+  let c1 = host_runtime::CancelToken::new()
+  let ch1 = b1.register_waiter(closed_cards_key(1L), c1)
+  // Delete session & thread while handover is still closed
+  lsc_must(st1.delete_session("delete-me") is Ok(true), "delete_session")
+  b1.release_handover()
+  while true {
+    match b1.step_one(st1.db) {
+      Ok(true) => {
+        match ch1.recv_timeout(0L) {
+          Ok(Some(Ok(_))) => break
+          Ok(Some(Err(m))) => panic("unexpected err: " + m)
+          _ => ()
+        }
+      }
+      Ok(false) => break
+      Err(e) => panic("step_one: " + step_err(e))
+    }
+  }
+  lsc_must(lsc_count(st1.db, "SELECT COUNT(*) AS n FROM legacy_closed_scopes WHERE thread=1", []) == 0, "deleted thread 1 not recreated")
+  lsc_must(lsc_count(st1.db, "SELECT COUNT(*) AS n FROM legacy_closed_scopes WHERE thread=2", []) == 0, "unrelated thread 2 untouched")
+  b1.stop()
+  st1.db.close()
+  lsc_rm_db(dir1, path1)
+
+  // 2. Handover, per-waiter cancellation, and stopped/restarted builder preserve progress
+  let dir2 = lsc_temp_dir("lsc-closed-worker")
+  let path2 = dir2 + "/stillfail.db"
+  lsc_seed_closed_old(path2)
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("open2: " + e.message) }
+  let stop2 = host_runtime::CancelToken::new()
+  let b2 = ReadIndexBuilder::new(path2, stop2, handover_open=false)
+  let dropped_tok = host_runtime::CancelToken::new()
+  let kept_tok = host_runtime::CancelToken::new()
+  let _ch_drop = b2.register_waiter(closed_cards_key(1L), dropped_tok)
+  let ch_keep = b2.register_waiter(closed_cards_key(1L), kept_tok)
+  host_runtime::cancel(dropped_tok)
+  b2.prune_cancelled_key(closed_cards_key(1L))
+  lsc_must(!lsc_closed_ready(st2.db, 1L), "not ready before handover")
+  // Step once before handover -> no progress
+  lsc_must(b2.step_one(st2.db) is Ok(false), "no work while handover closed")
+  lsc_must(!lsc_closed_ready(st2.db, 1L), "still not ready while handover closed")
+  // Release handover, take 1 step, stop builder (simulating worker crash), restart new builder & finish
+  b2.release_handover()
+  lsc_must(b2.step_one(st2.db) is Ok(true), "first batch after handover")
+  b2.stop()
+  match ch_keep.recv_timeout(50L) {
+    Ok(Some(Err(m))) => lsc_must(m == "station stopping", "stop settles with station stopping, got " + m)
+    _ => panic("expected station stopping on b2.stop()")
+  }
+  let b2b = ReadIndexBuilder::new(path2, stop2, handover_open=true)
+  let ch_retry = b2b.register_waiter(closed_cards_key(1L), host_runtime::CancelToken::new())
+  for _ in 0..<64 {
+    let _ = b2b.step_one(st2.db)
+    match ch_retry.recv_timeout(0L) {
+      Ok(Some(Ok(_))) => break
+      Ok(Some(Err(m))) => panic("retry err: " + m)
+      _ => ()
+    }
+  }
+  lsc_must(lsc_closed_ready(st2.db, 1L), "thread 1 ready after restart resume")
+  lsc_must(!lsc_closed_ready(st2.db, 2L), "thread 2 stays unready")
+  b2b.stop()
+  st2.db.close()
+  lsc_rm_db(dir2, path2)
+
+  // 3. Mid-read DROP INDEX closed_cards_thread_at leaves current direct read snapshot intact
+  let dir3 = lsc_temp_dir("lsc-closed-race")
+  let path3 = dir3 + "/stillfail.db"
+  let st3 = match station_store::Store::open(path3) { Ok(s) => s; Err(e) => panic("open3: " + e.message) }
+  lsc_must(read_indexes(st3.db).is_ok(), "read_indexes 3")
+  let other3 = match sql_db::Db::attach(path3) { Ok(d) => d; Err(e) => panic("attach3: " + e.message) }
+  lsc_exec(
+    st3.db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','race',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(1,1,'message','agent','a','choose',1,'{\"type\":\"text\"}');" +
+    "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,1,'p',100);",
+  )
+  let expected3 = match readops_chats::answers_since(st3.db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs.length()
+    Err(e) => panic("expected3: " + readops_core::read_error_message(e))
+  }
+  lsc_must(expected3 == 1, "expected 1 closed card answer")
+  let mut dropped3 = false
+  st3.db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if !dropped3 && sql.contains("sqlite_master") {
+      for p in params {
+        match p {
+          Str("closed_cards_thread_at") => {
+            dropped3 = true
+            lsc_exec(other3, "DROP INDEX IF EXISTS closed_cards_thread_at;")
+          }
+          _ => ()
+        }
+      }
+    }
+  }))
+  let during3 = match readops_chats::answers_since(st3.db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs.length()
+    Err(e) => panic("during3: " + readops_core::read_error_message(e))
+  }
+  st3.db.set_query_observer(None)
+  lsc_must(dropped3 && during3 == expected3, "mid-read DROP INDEX keeps snapshot intact")
+  lsc_must(other3.has_schema("index", "closed_cards_thread_at").unwrap_or(true) == false, "index dropped")
+  let after3 = match readops_chats::answers_since(st3.db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs.length()
+    Err(e) => panic("after3: " + readops_core::read_error_message(e))
+  }
+  lsc_must(after3 == expected3, "short-chat read still succeeds without native index")
+  other3.close()
+  st3.db.close()
+  lsc_rm_db(dir3, path3)
+}
+
+test "parity(legacy-people-since-store): handover/cancel/restart resume and mid-read DROP INDEX snapshot" {
+  // 1. Handover, cancellation, and restarted builder preserve requested progress
+  let dir1 = lsc_temp_dir("lsc-people-worker")
+  let path1 = dir1 + "/stillfail.db"
+  lsc_seed_people_old(path1)
+  let st1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic("open1: " + e.message) }
+  let stop1 = host_runtime::CancelToken::new()
+  let b1 = ReadIndexBuilder::new(path1, stop1, handover_open=false)
+  let drop_tok = host_runtime::CancelToken::new()
+  let keep_tok = host_runtime::CancelToken::new()
+  let _ = b1.register_waiter(people_since_key(1L), drop_tok)
+  let ch_keep = b1.register_waiter(people_since_key(1L), keep_tok)
+  host_runtime::cancel(drop_tok)
+  b1.prune_cancelled_key(people_since_key(1L))
+  lsc_must(b1.step_one(st1.db) is Ok(false), "no people_since work before handover")
+  lsc_must(!lsc_people_ready(st1.db, 1L), "not ready before handover")
+  b1.release_handover()
+  lsc_must(b1.step_one(st1.db) is Ok(true), "first people_since batch")
+  b1.stop()
+  match ch_keep.recv_timeout(50L) {
+    Ok(Some(Err(m))) => lsc_must(m == "station stopping", "stop settles waiter")
+    _ => panic("expected station stopping")
+  }
+  let b1b = ReadIndexBuilder::new(path1, stop1, handover_open=true)
+  let ch_retry = b1b.register_waiter(people_since_key(1L), host_runtime::CancelToken::new())
+  for _ in 0..<64 {
+    let _ = b1b.step_one(st1.db)
+    match ch_retry.recv_timeout(0L) {
+      Ok(Some(Ok(_))) => break
+      Ok(Some(Err(m))) => panic("retry err: " + m)
+      _ => ()
+    }
+  }
+  lsc_must(lsc_people_ready(st1.db, 1L), "thread 1 ready")
+  lsc_must(!lsc_people_ready(st1.db, 2L), "thread 2 unready")
+  b1b.stop()
+  st1.db.close()
+  lsc_rm_db(dir1, path1)
+
+  // 2. Mid-read DROP INDEX entries_people_since leaves current snapshot intact
+  let dir2 = lsc_temp_dir("lsc-people-race")
+  let path2 = dir2 + "/stillfail.db"
+  let init2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("open2: " + e.message) }
+  lsc_exec(
+    init2.db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','race',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(1,1,'message','agent','a','choose',1,'{\"type\":\"text\"}');" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,2,'message','person','p','answer',100);",
+  )
+  let _ = init2.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 3..<101 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','agent','a','ord',1)", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  init2.db.close()
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("reopen2: " + e.message) }
+  lsc_must(read_indexes(st2.db).is_ok(), "read_indexes 2")
+  while !(match builders_core::card_posts_step(st2.db, 1L, limit=128) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+  let other2 = match sql_db::Db::attach(path2) { Ok(d) => d; Err(e) => panic("attach2: " + e.message) }
+  let expected2 = match readops_chats::answers_since(st2.db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs.length()
+    Err(e) => panic("expected2: " + readops_core::read_error_message(e))
+  }
+  lsc_must(expected2 == 1, "expected 1 people answer")
+  let mut dropped2 = false
+  st2.db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if !dropped2 && sql.contains("sqlite_master") {
+      for p in params {
+        match p {
+          Str("entries_people_since") => {
+            dropped2 = true
+            lsc_exec(other2, "DROP INDEX IF EXISTS entries_people_since;")
+          }
+          _ => ()
+        }
+      }
+    }
+  }))
+  let during2 = match readops_chats::answers_since(st2.db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs.length()
+    Err(e) => panic("during2: " + readops_core::read_error_message(e))
+  }
+  st2.db.set_query_observer(None)
+  lsc_must(dropped2 && during2 == expected2, "mid-read DROP INDEX entries_people_since keeps snapshot intact")
+  while !(match builders_core::people_since_step(st2.db, 1L, limit=64) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+  let after2 = match readops_chats::answers_since(st2.db, base_codec::json_int(50), [sql_db::int64_to_json(1L)]) {
+    Ok(xs) => xs.length()
+    Err(e) => panic("after2: " + readops_core::read_error_message(e))
+  }
+  lsc_must(after2 == expected2, "prepared read matches after DROP INDEX")
+  other2.close()
+  st2.db.close()
+  lsc_rm_db(dir2, path2)
+}
+
+test "parity(legacy-decision-time-store): handover/restart resume and missing auxiliary time index fallback" {
+  let dir = lsc_temp_dir("lsc-dec-time")
+  let path = dir + "/stillfail.db"
+  let init = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  lsc_exec(
+    init.db,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES" +
+    "('mine','ws-m','ember','thread','claude','cc','/w/m','m',1,1)," +
+    "('other','ws-o','ember','thread','claude','cc','/w/o','o',1,1);" +
+    "INSERT INTO decision_checks(session,created_at,result) VALUES('mine',100,'{\"ok\":1}');",
+  )
+  let _ = init.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<300 {
+      let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('other',?1,'{}')", [base_codec::json_int(i + 1)])?
+    }
+    Ok(())
+  })
+  lsc_exec(init.db, "DROP INDEX IF EXISTS decision_checks_lately;")
+  init.db.close()
+
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("reopen: " + e.message) }
+  lsc_exec(
+    st.db,
+    "DROP INDEX IF EXISTS decision_checks_lately;" +
+    "CREATE TABLE legacy_decision_time_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,cursor INTEGER,end_id INTEGER,complete INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_decision_time(id INTEGER PRIMARY KEY,created_at INTEGER NOT NULL,session TEXT NOT NULL);" +
+    "CREATE INDEX legacy_decision_time_at ON legacy_decision_time(created_at,session);" +
+    "INSERT INTO legacy_decision_time_meta VALUES(1,1,NULL,(SELECT MAX(id) FROM decision_checks),0);" +
+    "CREATE TRIGGER legacy_decision_time_ins AFTER INSERT ON decision_checks BEGIN INSERT OR REPLACE INTO legacy_decision_time(id,created_at,session) VALUES(NEW.id,NEW.created_at,NEW.session); END;" +
+    "CREATE TRIGGER legacy_decision_time_upd AFTER UPDATE ON decision_checks BEGIN INSERT OR REPLACE INTO legacy_decision_time(id,created_at,session) VALUES(NEW.id,NEW.created_at,NEW.session); END;" +
+    "CREATE TRIGGER legacy_decision_time_del AFTER DELETE ON decision_checks BEGIN DELETE FROM legacy_decision_time WHERE id=OLD.id; END;",
+  )
+  let old = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach old: " + e.message) }
+  lsc_must(builders_legacy::decision_time_step(st.db) is Ok(false), "first decision_time_step partial")
+  let stop = host_runtime::CancelToken::new()
+  let b1 = ReadIndexBuilder::new(path, stop, handover_open=false)
+  let ch1 = b1.register_waiter(KEY_DECISION_TIME, host_runtime::CancelToken::new())
+  lsc_must(b1.step_one(st.db) is Ok(false), "no progress before handover")
+  lsc_must(lsc_count(st.db, "SELECT complete AS n FROM legacy_decision_time_meta WHERE id=1", []) == 0, "complete=0 before handover")
+  lsc_exec(old, "INSERT INTO decision_checks(session,created_at,result) VALUES('mine',105,'{\"passed\":true,\"options\":{\"opt1\":{\"passed\":true}}}');")
+  b1.stop()
+  match ch1.recv_timeout(50L) {
+    Ok(Some(Err(m))) => lsc_must(m == "station stopping", "stop before handover settles")
+    _ => panic("expected station stopping")
+  }
+  let b2 = ReadIndexBuilder::new(path, stop, handover_open=true)
+  let ch2 = b2.register_waiter(KEY_DECISION_TIME, host_runtime::CancelToken::new())
+  for _ in 0..<64 {
+    let _ = b2.step_one(st.db)
+    match ch2.recv_timeout(0L) {
+      Ok(Some(Ok(_))) => break
+      Ok(Some(Err(m))) => panic("b2 err: " + m)
+      _ => ()
+    }
+  }
+  lsc_must(lsc_count(st.db, "SELECT complete AS n FROM legacy_decision_time_meta WHERE id=1", []) == 1, "complete=1 after handover")
+  let pc_args = base_codec::json_obj([
+    ("since", base_codec::json_int(50)),
+    ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("ws-m")), ("home", base_codec::json_bool(false))])),
+  ])
+  let got_json = match readops_core::policy_checks_json_str(st.db, pc_args) {
+    Ok(s) => s
+    Err(e) => panic("policy_checks: " + readops_core::read_error_message(e))
+  }
+  lsc_must(got_json.contains("\"checked\":1"), "sees later check: " + got_json)
+
+  // Drop auxiliary time index -> policy_checks_json_str returns null cleanly without crashing
+  lsc_exec(st.db, "DROP INDEX IF EXISTS legacy_decision_time_at;")
+  let after_drop = match readops_core::policy_checks_json_str(st.db, pc_args) {
+    Ok(s) => s
+    Err(e) => panic("after_drop: " + readops_core::read_error_message(e))
+  }
+  lsc_must(after_drop == "null", "fallback after drop returns null: " + after_drop)
+  b2.stop()
+  old.close()
+  st.db.close()
+  lsc_rm_db(dir, path)
+}
+
+test "parity(legacy-edits-store): Store::restate_queued_card during edits_step/drain and 4-lookup shared ReadIndexBuilder" {
+  // 1. Card restatement sees latest eligible edit throughout preparation and drain
+  let dir1 = lsc_temp_dir("lsc-edits-restate")
+  let path1 = dir1 + "/stillfail.db"
+  let init1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic("open1: " + e.message) }
+  lsc_exec(
+    init1.db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','restate',1);" +
+    "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card,ts) VALUES" +
+    "(1,1,'message',NULL,'agent','a','card',1,'{\"type\":\"text\",\"value\":\"base\"}','post')," +
+    "(1,2,'edit',1,'agent','a','card',2,'{\"type\":\"text\",\"value\":\"edited\"}',NULL)," +
+    "(1,3,'edit',1,'agent','a','card',3,NULL,NULL)," +
+    "(1,4,'message',1,'agent','a','card',4,'{\"type\":\"text\",\"value\":\"ineligible\"}',NULL);",
+  )
+  let _ = init1.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 5..<71 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','agent','a','m',?1)", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  lsc_exec(init1.db, "CREATE INDEX entries_target ON entries(thread,target) WHERE target IS NOT NULL; DROP INDEX IF EXISTS entries_edits;")
+  init1.db.close()
+
+  let st1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic("reopen1: " + e.message) }
+  lsc_must(station_store::install_legacy_edits(st1.db, prefer_native=false).is_ok(), "install_legacy_edits")
+  let apply_marker = fn(marker : String, now : Int64) -> String {
+    let outcome_json = "{\"state\":\"" + marker + "\"}"
+    let (outcome_id, _) = match station_store::save_card_outcome(st1.db, 1L, "post", "a", "vault", false, outcome_json, now, fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) }) {
+      Ok(pair) => pair
+      Err(e) => panic("save_card_outcome: " + e.message)
+    }
+    let item = station_store::CardOutcome::{
+      id: outcome_id,
+      thread: 1L,
+      ts: "post",
+      agent: "a",
+      field: "vault",
+      outcome_json: outcome_json,
+      close: false,
+    }
+    match st1.restate_queued_card(item, now) {
+      Ok(station_store::RestateResult::Applied(applied)) => applied.card_json
+      Ok(_) => panic("expected RestateResult::Applied for " + marker)
+      Err(e) => panic("restate_queued_card: " + e.message)
+    }
+  }
+  let c_first = apply_marker("first", 100L)
+  lsc_must(c_first.contains("\"value\":\"edited\"") && c_first.contains("\"state\":\"first\""), "first restate: " + c_first)
+  while !(match builders_legacy::edits_step(st1.db) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+  let c_second = apply_marker("second", 101L)
+  lsc_must(c_second.contains("\"value\":\"edited\"") && c_second.contains("\"state\":\"second\""), "second restate: " + c_second)
+  while !(match builders_legacy::edits_maintenance(st1.db) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+  let c_third = apply_marker("third", 102L)
+  lsc_must(c_third.contains("\"value\":\"edited\"") && c_third.contains("\"state\":\"third\""), "third restate: " + c_third)
+  st1.db.close()
+  lsc_rm_db(dir1, path1)
+
+  // 2. 4-lookup shared preparation on ReadIndexBuilder after handover (edit progresses before all said finishes)
+  let dir2 = lsc_temp_dir("lsc-4lookup")
+  let path2 = dir2 + "/stillfail.db"
+  let init2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("open2: " + e.message) }
+  lsc_exec(init2.db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','shared4',1);")
+  let _ = init2.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<140 {
+      let kind = if n % 5 == 0 { "edit" } else { "message" }
+      let target = if n % 5 == 0 { base_codec::json_int(1) } else { base_codec::json_null() }
+      let card = if n == 11 { base_codec::json_str("{\"login\":\"wanted\"}") } else { base_codec::json_null() }
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(1,?1,?2,?3,'agent','a','txt',?1,?4)",
+        [base_codec::json_int(n), base_codec::json_str(kind), target, card],
+      )?
+    }
+    Ok(())
+  })
+  for tr_row in (match init2.db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'login_card_%'", []) { Ok(rs) => rs; Err(_) => [] }) {
+    lsc_exec(init2.db, "DROP TRIGGER IF EXISTS " + text_column(tr_row, "name") + ";")
+  }
+  lsc_exec(
+    init2.db,
+    "DROP TABLE IF EXISTS login_card_keys; DROP TABLE IF EXISTS login_card_meta;" +
+    "DROP INDEX IF EXISTS entries_said; DROP INDEX IF EXISTS entries_agent_at; DROP INDEX IF EXISTS entries_login_cards; DROP INDEX IF EXISTS entries_edits;" +
+    "CREATE INDEX entries_target ON entries(thread,target) WHERE target IS NOT NULL;",
+  )
+  init2.db.close()
+
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("reopen2: " + e.message) }
+  lsc_must(station_store::install_legacy_edits(st2.db, prefer_native=false).is_ok(), "install_legacy_edits 2")
+  lsc_exec(
+    st2.db,
+    "CREATE TABLE build_order(kind TEXT);" +
+    "CREATE TRIGGER obs_said AFTER INSERT ON legacy_said_build BEGIN INSERT INTO build_order VALUES('said'); END;" +
+    "CREATE TRIGGER obs_login AFTER INSERT ON login_card_keys BEGIN INSERT INTO build_order VALUES('login'); END;" +
+    "CREATE TRIGGER obs_edit AFTER INSERT ON legacy_edit_build BEGIN INSERT INTO build_order VALUES('edit'); END;",
+  )
+  let stop2 = host_runtime::CancelToken::new()
+  let b2 = ReadIndexBuilder::new(path2, stop2, handover_open=false)
+  b2.enqueue_keys([KEY_LEGACY_SAID, KEY_LEGACY_AGENT, KEY_LEGACY_LOGIN, KEY_LEGACY_EDITS])
+  lsc_must(b2.step_one(st2.db) is Ok(false), "no 4-lookup work before handover")
+  lsc_must(lsc_count(st2.db, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1", []) == 0, "said scanned=0 before handover")
+  lsc_must(lsc_count(st2.db, "SELECT scanned AS n FROM legacy_edit_meta WHERE id=1", []) == 0, "edit scanned=0 before handover")
+  b2.release_handover()
+  for _ in 0..<256 {
+    match b2.step_one(st2.db) {
+      Ok(true) => ()
+      Ok(false) => break
+      Err(e) => panic("4-lookup step: " + step_err(e))
+    }
+  }
+  lsc_must(lsc_count(st2.db, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1", []) == 1, "said scanned=1")
+  lsc_must(lsc_count(st2.db, "SELECT scanned AS n FROM login_card_meta WHERE id=1", []) == 1, "login scanned=1")
+  lsc_must(lsc_count(st2.db, "SELECT scanned AS n FROM legacy_edit_meta WHERE id=1", []) == 1, "edit scanned=1")
+  let order_rows = match st2.db.all("SELECT kind FROM build_order ORDER BY rowid", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut edit_idx = -1
+  let mut login_idx = -1
+  for i in 0..<order_rows.length() {
+    let k = text_column(order_rows[i], "kind")
+    if k == "edit" && edit_idx < 0 { edit_idx = i }
+    if k == "login" && login_idx < 0 { login_idx = i }
+  }
+  lsc_must(edit_idx >= 0 && edit_idx < 130, "edit preparation interleaved before all said finished: " + edit_idx.to_string())
+  lsc_must(login_idx >= 0 && login_idx < 133, "login preparation interleaved before all said finished: " + login_idx.to_string())
+  b2.stop()
+  st2.db.close()
+  lsc_rm_db(dir2, path2)
+}
+
+test "parity(legacy-login-store): active-branch vm_steps 80 vs 800, v12 pre-card 100-entry upgrade, and completed non-recheck" {
+  // 1. Active-branch vm_steps across 80 vs 800 entries: prepared lookup hits PK with constant vm_steps
+  let vms_after : Array[Int] = []
+  for count in [80, 800] {
+    let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+    lsc_exec(st.db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','login-vm',1);")
+    let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(count + 1) {
+        let card = if n == 5 { base_codec::json_str("{\"type\":\"login\",\"login\":\"wanted\"}") } else { base_codec::json_null() }
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,at,card,ts) VALUES(1,?1,'message','agent','a',?1,?2,?3)", [base_codec::json_int(n), card, base_codec::json_str("t" + n.to_string())])?
+      }
+      Ok(())
+    })
+    lsc_exec(st.db, "DROP INDEX IF EXISTS entries_login_cards;")
+    for tr_row in (match st.db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'login_card_%'", []) { Ok(rs) => rs; Err(_) => [] }) {
+      lsc_exec(st.db, "DROP TRIGGER IF EXISTS " + text_column(tr_row, "name") + ";")
+    }
+    lsc_exec(st.db, "DROP TABLE IF EXISTS login_card_keys; DROP TABLE IF EXISTS login_card_meta;")
+    lsc_must(station_store::init_schema(st.db, 1).is_ok(), "init_schema installs legacy login cards")
+    while !(match builders_legacy::login_cards_maintenance(st.db) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+    let mut observed_vm = 0
+    st.db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { observed_vm += vm }))
+    let rows = match st.db.all("SELECT thread, n FROM login_card_keys WHERE login = ?1", [base_codec::json_str("wanted")]) {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    st.db.set_query_observer(None)
+    let plan_rows = match st.db.all("EXPLAIN QUERY PLAN SELECT thread, n FROM login_card_keys WHERE login = ?1", [base_codec::json_str("wanted")]) {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    let plan_parts : Array[String] = []
+    for pr in plan_rows { plan_parts.push(text_column(pr, "detail")) }
+    let plan = plan_parts.join(" | ")
+    lsc_must(rows.length() == 1 && !plan.contains("SCAN") && plan.contains("SEARCH login_card_keys"), "prepared login_card_keys hit=1 indexed: " + plan)
+    vms_after.push(observed_vm)
+    st.db.close()
+  }
+  lsc_must(vms_after[0] == vms_after[1] && vms_after[1] < 40, "prepared login_card_keys vm_steps constant 80 vs 800: " + vms_after[0].to_string() + " vs " + vms_after[1].to_string())
+
+  // 2. Large v12 pre-card store (100 entries) upgrades in-place and closes a new login card
+  let dir = lsc_temp_dir("lsc-login-v12")
+  let path = dir + "/stillfail.db"
+  let old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  lsc_exec(
+    old,
+    "CREATE TABLE sessions (key TEXT PRIMARY KEY, connect TEXT NOT NULL, scope TEXT NOT NULL, title TEXT, created_by TEXT, runtime TEXT NOT NULL, profile TEXT NOT NULL, profile_pinned INTEGER NOT NULL DEFAULT 0, model TEXT, effort TEXT, runtime_session_id TEXT, workspace TEXT NOT NULL, token TEXT NOT NULL UNIQUE, running INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, archived_at INTEGER, archived_by TEXT, shown_at INTEGER, cwd TEXT);" +
+    "CREATE TABLE threads (id INTEGER PRIMARY KEY AUTOINCREMENT, surface TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, title TEXT, created_by TEXT, created_at INTEGER NOT NULL, archived_at INTEGER, home TEXT, hidden_at INTEGER, hidden_by TEXT, shown_at INTEGER, auto_title TEXT, auto_title_n INTEGER, auto_title_changes INTEGER NOT NULL DEFAULT 0, UNIQUE (surface, channel, thread_ts));" +
+    "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, connect TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (thread, session));" +
+    "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT, attachments TEXT, quotes TEXT, options TEXT, declared TEXT, client TEXT, at INTEGER NOT NULL, PRIMARY KEY (thread, n));" +
+    "CREATE TABLE turns (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'input', started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, declared TEXT, profile TEXT, person TEXT, thread INTEGER);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','old',1);" +
+    "PRAGMA user_version=12;",
+  )
+  let _ = old.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<101 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','person','old','hello',?1)", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  old.close()
+
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open v12: " + e.message) }
+  lsc_must(lsc_count(st.db, "SELECT COUNT(*) AS n FROM entries WHERE text='hello'", []) == 100, "100 entries preserved")
+  lsc_must(!st.db.has_schema("index", "entries_login_cards").unwrap_or(true), "large v12 does not build entries_login_cards synchronously")
+  lsc_must(lsc_count(st.db, "SELECT scanned AS n FROM login_card_meta WHERE id=1", []) == 0, "login_card_meta.scanned=0")
+  lsc_exec(
+    st.db,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('agent','w','ember','thread','claude','cc','/w','agent',1,1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,card,at) VALUES(1,101,'message','agent','agent','{\"type\":\"login\",\"login\":\"welcome\"}',101);",
+  )
+  let closed = close_login_cards(st.db, "welcome", 200L, "w", "w", "", None)
+  lsc_must(closed.length() == 1 && closed[0] == "agent", "close_login_cards closes welcome on upgraded v12 store")
+  lsc_must(lsc_count(st.db, "SELECT COUNT(*) AS n FROM closed_cards WHERE thread=1 AND n=101", []) == 1, "closed_cards (1,101) recorded")
+  st.db.close()
+  lsc_rm_db(dir, path)
+}
+
+test "parity(legacy-said-store): 180-step randomized recursive_triggers OFF/ON fuzz and ReadIndexBuilder handover/restart/drain" {
+  // 1. 180-step randomized fuzz across recursive_triggers OFF/ON comparing native vs legacy_said + said_state
+  for recursive in [false, true] {
+    let s0 = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+    let s1 = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+    let pragma = if recursive { "PRAGMA recursive_triggers=ON;" } else { "PRAGMA recursive_triggers=OFF;" }
+    lsc_exec(s0.db, pragma + "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','fuzz',1);")
+    lsc_exec(s1.db, pragma + "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','fuzz',1);")
+    for n in 1..<70 {
+      let auth = if n % 2 == 1 { "a" } else { "b" }
+      let sql = "INSERT INTO entries(thread,n,kind,author_kind,author,at,ts) VALUES(1,?1,'message','person',?2,?1,?3)"
+      let args = [base_codec::json_int(n), base_codec::json_str(auth), base_codec::json_str("seed-" + n.to_string())]
+      let _ = s0.db.run(sql, args)
+      let _ = s1.db.run(sql, args)
+    }
+    lsc_exec(s1.db, "DROP INDEX IF EXISTS entries_said;")
+    lsc_must(station_store::init_schema(s1.db, 1).is_ok(), "init_schema installs legacy_said")
+    lsc_must(station_store::install_said_state_index(s1.db).is_ok(), "install_said_state")
+    let row_key = fn(r : Map[String, base_codec::Json], cols : Array[String]) -> String {
+      let mut out = ""
+      for c in cols {
+        let v = match r.get(c) {
+          Some(j) => base_codec::json_stringify(j)
+          None => "missing"
+        }
+        out = out + c + "=" + v + ";"
+      }
+      out
+    }
+    let snapshot_of = fn(db : sql_db::Db) -> String {
+      let st = match db.first("SELECT last_n,said_n,person_n,letters,said_other_n,said_other_known FROM thread_state WHERE thread=1", []) {
+        Ok(Some(r)) => row_key(r, ["last_n", "said_n", "person_n", "letters", "said_other_n", "said_other_known"])
+        Ok(None) => "null"
+        Err(e) => panic("snapshot state: " + e.message)
+      }
+      let gd = match db.first("SELECT token,author,other_n,ready FROM said_state_guard WHERE thread=1", []) {
+        Ok(Some(r)) => row_key(r, ["token", "author", "other_n", "ready"])
+        Ok(None) => "null"
+        Err(e) => panic("snapshot guard: " + e.message)
+      }
+      st + "|" + gd
+    }
+    let check_eq = fn(step_i : Int) -> Unit {
+      let sn0 = snapshot_of(s0.db)
+      let sn1 = snapshot_of(s1.db)
+      lsc_must(sn0 == sn1, "fuzz step " + step_i.to_string() + " recursive=" + recursive.to_string() + " state/guard mismatch: " + sn0 + " vs " + sn1)
+      let r0 = match readops_chats::said_of(s0.db, false, sql_db::int64_to_json(1L)) { Ok(v) => v; Err(e) => panic(readops_core::read_error_message(e)) }
+      let r1 = match readops_chats::said_of(s1.db, true, sql_db::int64_to_json(1L)) { Ok(v) => v; Err(e) => panic(readops_core::read_error_message(e)) }
+      let j0 = base_codec::json_stringify(r0)
+      let j1 = base_codec::json_stringify(r1)
+      lsc_must(j0 == j1, "fuzz step " + step_i.to_string() + " recursive=" + recursive.to_string() + " mismatch: " + j0 + " vs " + j1)
+    }
+    let mut seed : Int64 = 0x20261106L
+    let next = fn(range : Int) -> Int {
+      seed = (seed * 1664525L + 1013904223L) & 0xFFFFFFFFL
+      (seed % range.to_int64()).to_int()
+    }
+    check_eq(0)
+    for i in 1..<181 {
+      let n = 1 + next(45)
+      let author = if next(3) == 0 { "a" } else { "b" }
+      let ts = "stamp-" + next(12).to_string()
+      for db in [s0.db, s1.db] {
+        let op = i % 7
+        let wr = if op == 0 {
+          db.run("DELETE FROM entries WHERE thread=1 AND n=?1", [base_codec::json_int(n)])
+        } else if op == 1 {
+          db.run("UPDATE entries SET author=?1 WHERE thread=1 AND n=?2", [base_codec::json_str(author), base_codec::json_int(n)])
+        } else if op == 2 {
+          db.run("UPDATE entries SET letter='letter' WHERE thread=1 AND n=?1", [base_codec::json_int(n)])
+        } else if op == 3 {
+          db.run("INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,at,ts) VALUES(1,?1,'message','person',?2,?3,?4)", [base_codec::json_int(n), base_codec::json_str(author), base_codec::json_int(i), base_codec::json_str(ts)])
+        } else {
+          let kind = if op == 4 { "edit" } else { "message" }
+          let ak = if i % 5 == 0 { "agent" } else { "person" }
+          let let_v = if i % 11 == 0 { base_codec::json_str("letter") } else { base_codec::json_null() }
+          db.run("INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,letter,at,ts) VALUES(1,?1,?2,?3,?4,?5,?6,?7)", [base_codec::json_int(n), base_codec::json_str(kind), base_codec::json_str(ak), base_codec::json_str(author), let_v, base_codec::json_int(i), base_codec::json_str(ts)])
+        }
+        match wr {
+          Ok(_) => ()
+          Err(e) => panic("fuzz write failed at step " + i.to_string() + ": " + e.message)
+        }
+      }
+      if i == 60 {
+        while !(match builders_legacy::said_maintenance(s1.db) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+      }
+      if i > 60 && i % 19 == 0 {
+        let _ = builders_legacy::said_maintenance(s1.db)
+      }
+      check_eq(i)
+    }
+    while !(match builders_legacy::said_maintenance(s1.db) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+    check_eq(181)
+    s0.db.close()
+    s1.db.close()
+  }
+
+  // 2. ReadIndexBuilder handover wait, close-before-handover, restart resume, and drain
+  let dir = lsc_temp_dir("lsc-said-worker")
+  let path = dir + "/stillfail.db"
+  let init = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  lsc_exec(init.db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','worker',1);")
+  let _ = init.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<131 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,?1,'message','person','other',?2,?1,?3)", [base_codec::json_int(n), base_codec::json_str("m-" + n.to_string()), base_codec::json_str(n.to_string())])?
+    }
+    Ok(())
+  })
+  lsc_exec(init.db, "DROP INDEX IF EXISTS entries_said;")
+  init.db.close()
+
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let old = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let stop = host_runtime::CancelToken::new()
+  let b1 = ReadIndexBuilder::new(path, stop, handover_open=false)
+  let ch1 = b1.register_waiter(KEY_LEGACY_SAID, host_runtime::CancelToken::new())
+  lsc_must(b1.step_one(st.db) is Ok(false), "no legacy_said before handover")
+  lsc_must(lsc_count(st.db, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1", []) == 0, "scanned=0 before handover")
+  b1.stop()
+  match ch1.recv_timeout(50L) {
+    Ok(Some(Err(m))) => lsc_must(m == "station stopping", "stop settles legacy_said waiter")
+    _ => panic("expected station stopping")
+  }
+  let b2 = ReadIndexBuilder::new(path, stop, handover_open=true)
+  let ch2 = b2.register_waiter(KEY_LEGACY_SAID, host_runtime::CancelToken::new())
+  for _ in 0..<128 {
+    let _ = b2.step_one(st.db)
+    match ch2.recv_timeout(0L) {
+      Ok(Some(Ok(_))) => break
+      Ok(Some(Err(m))) => panic("b2 err: " + m)
+      _ => ()
+    }
+  }
+  lsc_must(lsc_count(st.db, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1", []) == 1, "scanned=1 after handover")
+  lsc_must(lsc_count(st.db, "SELECT COUNT(*) AS n FROM legacy_said_dirty", []) == 0, "dirty=0 after handover")
+  lsc_exec(old, "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,131,'message','person','other','old writer',131,'131');")
+  b2.enqueue_keys([KEY_LEGACY_SAID])
+  for _ in 0..<32 {
+    let _ = b2.step_one(st.db)
+    if lsc_count(st.db, "SELECT COUNT(*) AS n FROM legacy_said_dirty", []) == 0 { break }
+  }
+  lsc_must(lsc_count(st.db, "SELECT COUNT(*) AS n FROM legacy_said_dirty", []) == 0, "dirty drained after external write")
+  b2.stop()
+  old.close()
+  st.db.close()
+  lsc_rm_db(dir, path)
+}

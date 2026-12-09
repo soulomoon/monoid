@@ -1,6 +1,6 @@
 // What the core keeps in sync with still.fail cloud (or the account provider in its place: account-provider.ts), by
 // itself, whatever the UI shows (rule 6): each signed-in account's `/v1/events` socket, held for as long as the account is signed in; its `/v1/me` (whom it
-// reaches), each workspace it reaches, its signed-in devices, and an operator's lists. The topics that show them only
+// reaches), each workspace it reaches, its signed-in devices, and operator access. It reads operator lists while their views are open. The topics that show them only
 // read the records (data.ts). Every time a socket opens, the account is read again (nothing is replayed); its events
 // say what changed. A write to still.fail cloud answers once what it changed is read again.
 import { SignalMap } from "../reactive.ts";
@@ -9,12 +9,14 @@ import { Deferred, Effect, Exit, Fiber, Scope, Semaphore } from "effect";
 import type { AccountView } from "../accounts.ts";
 import { NOT_BETA, cloudError, notBetaText, readCredential, type Credential } from "../cloud.ts";
 import { CREDENTIAL_429_COOLDOWN_MS, CREDENTIAL_ASK_CONCURRENCY, CREDENTIAL_FOR_S, CREDENTIAL_KEY, CREDENTIAL_OTHERS, CREDENTIAL_OTHERS_KEPT, entriesOf, entryTargetsOf, PUSH_KEY, relaysOf, type Inner } from "../core.ts";
+import { hooks } from "../core/execute.ts";
 import type { AccountDb } from "../db/account.ts";
 import { CoreError, asCoreError } from "../error.ts";
 import { HostError, type Pull } from "../host.ts";
 import { current, t } from "../i18n.ts";
 import { encode } from "../ops.ts";
 import { topicKey, type Topic } from "../protocol.ts";
+import type { SpanContext } from "../trace.ts";
 import { CLOUD } from "../status.ts";
 import { GONE, NETWORK } from "../wake.ts";
 import { equal, isObject, parseJson, pointer, toJsonBytes } from "../util.ts";
@@ -22,6 +24,7 @@ import { CARRY_BYTES, type LockClaim } from "../lock.ts";
 import * as prefs from "../prefs.ts";
 import { Priority } from "./scheduler.ts";
 import { keptMarks, overlaid } from "../station-marks-kept.ts";
+import { normalizeHubUrl } from "../station/hub-wire.ts";
 
 /// The first wait before an events socket is opened again; it doubles up to a minute, back to the first after one
 /// held a minute.
@@ -67,6 +70,16 @@ export class CloudSync {
   #relaySource: string | null = null;
   /// Told when the source account's `/v1/me` names relays and entrances (the mesh may be up on those kept from the last).
   onRelays: ((relays: string[], entries: string[], targets: Record<string, string>) => void) | null = null;
+  /// Listeners notified when an account's own `/v1/me` Hub membership or role set changes (including non-routed shared workspaces).
+  readonly #hubAuthListeners: ((account: string, session: string) => void)[] = [];
+
+  onAccountHubAuthChange(listener: (account: string, session: string) => void): () => void {
+    this.#hubAuthListeners.push(listener);
+    return () => {
+      const idx = this.#hubAuthListeners.indexOf(listener);
+      if (idx >= 0) this.#hubAuthListeners.splice(idx, 1);
+    };
+  }
   /// Told when the stations each account reaches may have changed (the station sync follows).
   onReach: (() => void) | null = null;
   /// Told when still.fail cloud says a release is out (asks.ts reads the newest again when next asked).
@@ -75,8 +88,8 @@ export class CloudSync {
   onPersonalLock: (sub: string, head: unknown) => void = () => {};
   /// Told when still.fail cloud says it sampled its relays, to an operator's account (sync/admin-relays.ts).
   onRelayLoad: (sub: string) => void = () => {};
-  /// Told when an operator's list read only while shown changed (`audit`; `feedback/`, a report's own): sync/admin-relays.ts.
-  onAdminSubList: (sub: string, prefix: string) => void = () => {};
+  /// Start reads for shown operator lists that changed. The returned effect waits for those reads.
+  onAdminSubList: (sub: string, prefix: string) => Effect.Effect<void> = () => Effect.void;
   /// Asked to open deferred account database(s) on demand when a workspace's owner is not yet resolved or verified
   /// against earlier deferred accounts in sign-in order.
   onNeedDeferred: ((workspace: string, beforeSub?: string | null, includeTarget?: boolean) => Effect.Effect<void>) | null = null;
@@ -84,10 +97,12 @@ export class CloudSync {
   carry: ((workspace: string) => import("../lock.ts").Entry[] | null) | null = null;
   /// The chain of the person's own lock a hello brings to a station (views/lock.ts `carriedPerson`).
   carryPerson: ((workspace: string) => import("../lock.ts").Entry[] | null) | null = null;
-  /// Whose operator lists are synced (as `admin.me` answered).
-  readonly #admins = new Set<string>();
-  /// An operator's lists that failed to come (the network, still.fail cloud's 5xx): the wait before they are asked
-  /// again, by account, and the retry waiting.
+  /// The operator access established by the cloud, scoped to this account session.
+  readonly #admins = new Map<string, { sid: string; dirty: Map<string, object> }>();
+  readonly #adminDenied = new SignalMap<string, CoreError>();
+  readonly #adminChecked = new Map<string, number>();
+  #adminProbe = 0;
+  /// Backoff for an operator identity probe that failed temporarily.
   readonly #adminRetry = new Map<string, { ms: number; fiber: Fiber.Fiber<unknown, unknown> | null }>();
   /// A workspace's view to read again, the cloud having turned it away for too many asks.
   readonly #workspaceRetry = new Map<string, Fiber.Fiber<unknown, unknown>>();
@@ -154,6 +169,19 @@ export class CloudSync {
   #takingFullRead: string | null = null;
   /// Workspaces whose next authoritative `GET /v1/workspaces/<id>` should trigger `membershipsHint` once applied.
   readonly #pendingMembershipsHint = new Set<string>();
+  /// Workspaces whose `/v1/workspaces/<id>` sync was skipped or dirtied while unlinked (`prefs.otherWorkspaces: "off"`).
+  readonly #skippedWorkspace = new Set<string>();
+  /// Linked workspaces whose `/v1/workspaces/<id>` fetch failed; moved back to `#skippedWorkspace` when unlinked so
+  /// switching back in retries cleanly without letting unrelated `reconcile()` calls retry without backoff.
+  readonly #failedWorkspace = new Set<string>();
+  /// Workspaces whose `/v1/workspaces/<id>/feedback` sync was skipped or dirtied while unlinked.
+  readonly #skippedFeedback = new Set<string>();
+  /// Linked workspaces whose `/v1/workspaces/<id>/feedback` fetch failed.
+  readonly #failedFeedback = new Set<string>();
+
+  #linksWorkspace(id: string): boolean {
+    return this.#core.stations?.linksWorkspace ? this.#core.stations.linksWorkspace(id) : true;
+  }
 
   constructor(core: Inner) {
     this.#core = core;
@@ -660,6 +688,9 @@ export class CloudSync {
     const db = this.#core.data.db(sub);
     if (!this.#core.data.isPersistentDb(db)) this.#savePendingMe(sub, me);
     this.#core.data.notifyAccountRecord(sub, "me");
+    if (accountHubAuthChanged(prevMe, me)) {
+      for (const listener of [...this.#hubAuthListeners]) listener(sub, sid);
+    }
     return entry;
   }
 
@@ -707,6 +738,10 @@ export class CloudSync {
   /// published account DB BEFORE `recomputeOwners()` / `resumeFor()` so stale disk rows never overwrite fresher cloud state.
   adoptDb(db: AccountDb): void {
     const sub = db.sub;
+    if (this.#adminDenied.has(sub)) db.dropAdminDocs();
+    else if (this.isOperator(sub) && !db.readOnly) {
+      for (const list of ADMIN_LISTS) this.onAdminSubList(sub, list);
+    }
     const replacedSid = this.#replacedUnverified.get(sub);
     if (replacedSid !== undefined && this.#core.accounts.sessionId(sub) === replacedSid) {
       this.#invalidateReplacedSession(sub, replacedSid);
@@ -1204,14 +1239,23 @@ export class CloudSync {
 
   /// A topic of an account's that failed while nothing is held of it.
   topicError(topic: Topic): CoreError | null {
-    return this.errors.get(topicKey(topic)) ?? null;
+    const denied = topic.topic === "admin" ? this.adminDenial(String(topic.account)) : undefined;
+    return denied ?? this.errors.get(topicKey(topic)) ?? null;
   }
 
   // ── reading still.fail cloud ──
 
-  /// An account's `/v1/me`, then what it reaches: its workspaces, its devices, an operator's lists.
+  /// Read the account, its workspaces, its signed-in devices and its operator access.
   #account(sub: string): Effect.Effect<void, CoreError> {
     return Effect.gen({ self: this }, function* () {
+      for (const [id, owner] of this.#core.workspaces.owned()) {
+        if (owner === sub) {
+          this.#skippedWorkspace.delete(id);
+          this.#failedWorkspace.delete(id);
+          this.#skippedFeedback.delete(id);
+          this.#failedFeedback.delete(id);
+        }
+      }
       yield* this.#me(sub);
       const me = this.#meOf(sub);
       const ids = (isObject(me) && Array.isArray(me.workspaces) ? me.workspaces : []).flatMap((w) => (isObject(w) && typeof w.id === "string" ? [w.id] : []));
@@ -1220,23 +1264,48 @@ export class CloudSync {
       if (!this.#isConsole(sub)) {
         for (const id of ids) {
           const o = this.#core.workspaces.owner(id);
-          if (o === sub && !this.hasEarlierDeferred(sub)) scheduler.enqueue("cloud", `workspace/${id}`, Priority.background, this.#workspace(id));
-          else if (this.hasUnverifiedAccounts() && (o === sub || o === null)) this.#deferredWorkspaceSync.add(id);
+          if (o === sub && !this.hasEarlierDeferred(sub)) {
+            if (this.#linksWorkspace(id)) {
+              this.#skippedWorkspace.delete(id);
+              this.#failedWorkspace.delete(id);
+              scheduler.enqueue("cloud", `workspace/${id}`, Priority.background, this.#workspace(id));
+            } else {
+              this.#skippedWorkspace.add(id);
+              this.#failedWorkspace.delete(id);
+            }
+          } else if (this.hasUnverifiedAccounts() && (o === sub || o === null)) {
+            this.#skippedWorkspace.delete(id);
+            this.#failedWorkspace.delete(id);
+            this.#deferredWorkspaceSync.add(id);
+          }
         }
         // The team's replies on bug reports from each one's chats: what changed while the socket was closed.
         if (this.#core.provider.supports("feedback")) {
           for (const id of ids) {
             const o = this.#core.workspaces.owner(id);
-            if (o === sub && !this.hasEarlierDeferred(sub)) this.feedbackChanged(id);
-            else if (this.hasUnverifiedAccounts() && (o === sub || o === null)) this.#deferredFeedbackSync.add(id);
+            if (o === sub && !this.hasEarlierDeferred(sub)) {
+              if (this.#linksWorkspace(id)) {
+                this.#skippedFeedback.delete(id);
+                this.#failedFeedback.delete(id);
+                this.feedbackChanged(id);
+              } else {
+                this.#skippedFeedback.add(id);
+                this.#failedFeedback.delete(id);
+              }
+            } else if (this.hasUnverifiedAccounts() && (o === sub || o === null)) {
+              this.#skippedFeedback.delete(id);
+              this.#failedFeedback.delete(id);
+              this.#deferredFeedbackSync.add(id);
+            }
           }
         }
         // What only some providers have: login sessions, an operator's lists.
         if (this.#core.provider.supports("loginSessions")) scheduler.enqueue("cloud", `sessions/${sub}`, Priority.background, this.#loginSessions(sub));
       }
-      // (an operator's lists only where its `/v1/me` does not say it is none: a cloud from before says nothing)
-      if (this.#core.provider.supports("admin") && pointer(me, "/operator") !== false) scheduler.enqueue("cloud", `admin/${sub}`, Priority.background, this.#admin(sub));
-      else this.#admins.delete(sub);
+      // An old /v1/me may omit operator status. Keep the lightweight identity probe in that case too.
+      if (this.#core.provider.supports("admin") && pointer(me, "/operator") !== false) {
+        scheduler.enqueue("cloud", `admin/${sub}`, Priority.background, this.#admin(sub));
+      }
     });
   }
 
@@ -1255,7 +1324,15 @@ export class CloudSync {
         const o = this.#core.workspaces.owner(id);
         if (o === sub && !this.hasEarlierDeferred(sub)) {
           if (!isObject(this.#core.data.shared({ topic: "workspace", workspace: id }))) {
-            this.#core.scheduler.enqueue("cloud", `workspace/${id}`, Priority.background, this.#workspace(id));
+            if (this.#linksWorkspace(id)) {
+              this.#skippedWorkspace.delete(id);
+              this.#failedWorkspace.delete(id);
+              this.#core.scheduler.enqueue("cloud", `workspace/${id}`, Priority.background, this.#workspace(id));
+            } else {
+              this.#skippedWorkspace.add(id);
+              this.#failedWorkspace.delete(id);
+              if (this.#core.provider.supports("feedback")) this.#skippedFeedback.add(id);
+            }
           }
         } else if (this.hasUnverifiedAccounts() && (o === sub || o === null)) {
           this.#deferredWorkspaceSync.add(id);
@@ -1322,7 +1399,7 @@ export class CloudSync {
       if (at.startsWith("/v1/admin/relays/")) this.onRelayLoad(sub);
       // (only the lists the write changed: each of the operator's lists is all of a kind, and `/v1/admin/me` changes by none)
       else if (at.startsWith("/v1/admin/") && this.#admins.has(sub)) {
-        for (const list of adminListsForWrite(at)) reads.push(Effect.ignore(scheduler.ask("cloud", `admin/${sub}/${list}`, Priority.asked, Effect.asVoid(this.adminList(sub, list))), { log: "Unhandled", message: "admin read" }));
+        for (const list of adminListsForWrite(at)) reads.push(this.#adminChanged(sub, list));
         if (at.startsWith("/v1/admin/feedback")) this.onAdminSubList(sub, "feedback/");
         if (at.startsWith("/v1/admin/keys")) this.onAdminSubList(sub, "keys");
         if (at.startsWith("/v1/admin/hub") || (at.startsWith("/v1/admin/workspaces/") && at.endsWith("/hub"))) this.onAdminSubList(sub, "hub");
@@ -1371,6 +1448,7 @@ export class CloudSync {
       if (core.data.accountSignedOutSince(snap) || !core.accounts.list().some((a) => a.sub === sub) || core.accounts.sessionId(sub) !== sid) return;
       if (core.store.readGen({ topic: "accounts" }).authGen !== gen.authGen) return;
       if (answer._tag === "Success") {
+        if (pointer(answer.success, "/operator") === false && core.provider.supports("admin")) this.#denyAdmin(sub, this.#adminForbidden());
         const relays = relaysOf(answer.success);
         if (this.#relaySource !== null && !core.accounts.list().some((a) => a.sub === this.#relaySource)) {
           this.#relaySource = null;
@@ -1412,7 +1490,54 @@ export class CloudSync {
     const core = this.#core;
     const sub = core.workspaces.owner(id);
     if (sub === null || this.hasEarlierDeferred(sub)) return;
+    if (!this.#linksWorkspace(id)) {
+      this.#skippedWorkspace.add(id);
+      this.#failedWorkspace.delete(id);
+      return;
+    }
+    this.#skippedWorkspace.delete(id);
+    this.#failedWorkspace.delete(id);
     core.scheduler.enqueue("cloud", `workspace/${id}`, Priority.shown, this.#workspace(id));
+  }
+
+  /// Lazily syncs `/v1/workspaces/<id>` and `/v1/workspaces/<id>/feedback` for workspaces whose sync was skipped
+  /// while unlinked and are now linked (after switching workspace or turning `otherWorkspaces` back on).
+  syncLinkedWorkspaces(): void {
+    const core = this.#core;
+    const supportsFeedback = core.provider.supports("feedback");
+    // When a workspace whose fetch failed leaves the linked set, mark it skipped so switching back in retries cleanly.
+    for (const id of [...this.#failedWorkspace]) {
+      if (!this.#linksWorkspace(id)) {
+        this.#failedWorkspace.delete(id);
+        this.#skippedWorkspace.add(id);
+      }
+    }
+    for (const id of [...this.#failedFeedback]) {
+      if (!this.#linksWorkspace(id)) {
+        this.#failedFeedback.delete(id);
+        this.#skippedFeedback.add(id);
+      }
+    }
+    const inView = core.attention?.attend.currentWorkspaces() ?? null;
+    for (const id of [...this.#skippedWorkspace]) {
+      const sub = core.workspaces.owner(id);
+      if (sub === null || this.#isConsole(sub) || !this.mes.has(sub) || this.hasEarlierDeferred(sub) || !this.#linksWorkspace(id)) continue;
+      this.#skippedWorkspace.delete(id);
+      if (!core.scheduler.queued("cloud", `workspace/${id}`)) {
+        const priority = inView?.has(id) === true ? Priority.shown : Priority.background;
+        core.scheduler.enqueue("cloud", `workspace/${id}`, priority, this.#workspace(id));
+      }
+    }
+    if (supportsFeedback) {
+      for (const id of [...this.#skippedFeedback]) {
+        const sub = core.workspaces.owner(id);
+        if (sub === null || this.#isConsole(sub) || !this.mes.has(sub) || this.hasEarlierDeferred(sub) || !this.#linksWorkspace(id)) continue;
+        this.#skippedFeedback.delete(id);
+        if (!core.scheduler.queued("cloud", `feedback/${id}`)) {
+          core.scheduler.enqueue("cloud", `feedback/${id}`, Priority.background, this.#feedback(id));
+        }
+      }
+    }
   }
 
   /// Per-workspace callers waiting for the next `#workspace(id)` execution to report whether the cloud answered 200.
@@ -1542,16 +1667,27 @@ export class CloudSync {
           if (core.store.readGen(topic).authGen !== gen.authGen) return;
           if (answer._tag === "Success") {
             const applied = this.#took(id, answer.success, gen.authGen, true);
-            if (applied && this.#pendingMembershipsHint.delete(id)) core.membershipsHint?.(id);
+            if (applied) {
+              this.#skippedWorkspace.delete(id);
+              this.#failedWorkspace.delete(id);
+              if (this.#pendingMembershipsHint.delete(id)) core.membershipsHint?.(id);
+            }
             ok = true;
           } else {
             const error = answer.failure;
             // Gone (deleted, or the account left it): what is held of it goes.
             if (error.status === 404 || error.status === 403) {
               this.#pendingMembershipsHint.delete(id);
+              this.#skippedWorkspace.delete(id);
+              this.#failedWorkspace.delete(id);
+              this.#skippedFeedback.delete(id);
+              this.#failedFeedback.delete(id);
               core.data.dropWorkspace(id);
               this.errors.set(id, error);
-            } else if (core.data.get(topic) === undefined) this.errors.set(id, error);
+            } else {
+              this.#failedWorkspace.add(id);
+              if (core.data.get(topic) === undefined) this.errors.set(id, error);
+            }
             // Turned away for the account's asks this minute (its devices all read at once as its lock moves): read again
             // a little later, else what it says (how far the lock goes) stayed behind until it changed once more.
             if (error.status === 429) this.#workspaceLater(id);
@@ -1569,13 +1705,20 @@ export class CloudSync {
 
   /// The team's replies on bug reports from a workspace's chats changed (its event, or this device answered one): read
   /// again.
-  feedbackChanged(id: string): void {
+  feedbackChanged(id: string, force = false): void {
     if (!this.#core.provider.supports("feedback")) return;
+    if (!force && !this.#linksWorkspace(id)) {
+      this.#skippedFeedback.add(id);
+      this.#failedFeedback.delete(id);
+      return;
+    }
     const sub = this.#core.workspaces.owner(id);
     if (sub === null || this.hasEarlierDeferred(sub)) {
       if (this.hasUnverifiedAccounts()) this.#deferredFeedbackSync.add(id);
       return;
     }
+    this.#skippedFeedback.delete(id);
+    this.#failedFeedback.delete(id);
     this.#core.scheduler.enqueue("cloud", `feedback/${id}`, Priority.background, this.#feedback(id));
   }
 
@@ -1597,10 +1740,17 @@ export class CloudSync {
         return;
       }
       if (core.store.readGen(wsTopic).authGen !== gen.authGen) return;
-      if (answer._tag === "Success") core.data.put("feedback", id, isObject(answer.success) ? answer.success : { feedback: [] });
-      else if (answer.failure.status === 404 || answer.failure.status === 403) {
+      if (answer._tag === "Success") {
+        this.#skippedFeedback.delete(id);
+        this.#failedFeedback.delete(id);
+        core.data.put("feedback", id, isObject(answer.success) ? answer.success : { feedback: [] });
+      } else if (answer.failure.status === 404 || answer.failure.status === 403) {
+        this.#skippedFeedback.delete(id);
+        this.#failedFeedback.delete(id);
         core.data.forgetRecord("feedback", id);
         core.data.forgetRecord("feedbackDismissed", id);
+      } else {
+        this.#failedFeedback.add(id);
       }
     });
   }
@@ -1611,7 +1761,15 @@ export class CloudSync {
     const again = Effect.sleep(LIMITED_MS).pipe( // timer: a retry after a failure (429)
       Effect.andThen(Effect.sync(() => {
         this.#workspaceRetry.delete(id);
-        if (core.workspaces.owner(id) !== null) core.scheduler.enqueue("cloud", `workspace/${id}`, Priority.shown, this.#workspace(id));
+        this.#failedWorkspace.delete(id);
+        if (core.workspaces.owner(id) !== null) {
+          if (this.#linksWorkspace(id)) {
+            this.#skippedWorkspace.delete(id);
+            core.scheduler.enqueue("cloud", `workspace/${id}`, Priority.shown, this.#workspace(id));
+          } else {
+            this.#skippedWorkspace.add(id);
+          }
+        }
       })),
     );
     this.#workspaceRetry.set(id, core.runner.fork(again) as Fiber.Fiber<unknown, unknown>);
@@ -1635,29 +1793,99 @@ export class CloudSync {
     });
   }
 
-  /// An operator's lists, for an account still.fail cloud says is one (`/v1/admin/me`). One that failed for a reason
-  /// other than the account's (the network, a 5xx) is asked again after a wait: nothing else would ask while the
-  /// events socket stays open, and the console would wait on it until reloaded.
-  #admin(sub: string): Effect.Effect<void, CoreError> {
+  /// Discover operator access on socket open. On a temporary failure, retry with backoff.
+  #admin(sub: string): Effect.Effect<void> {
+    return Effect.asVoid(Effect.catch(this.adminMe(sub, null, true), (error) => Effect.sync(() => {
+      if (passing(error)) this.#adminAgain(sub);
+    })));
+  }
+
+  #adminForbidden(): CoreError {
+    return new CoreError("forbidden", t("core-misc.account.no_access"), 403);
+  }
+
+  adminDenial(sub: string): CoreError | undefined {
+    return this.#adminDenied.get(sub);
+  }
+
+  #denyAdmin(sub: string, error: CoreError, seq = ++this.#adminProbe): void {
+    this.#adminChecked.set(sub, seq);
+    this.#admins.delete(sub);
+    this.#adminRetry.delete(sub);
+    if (this.#adminDenied.has(sub)) return;
+    this.#adminDenied.set(sub, error);
+    const core = this.#core;
+    core.data.db(sub)?.dropAdminDocs();
+    for (const topic of core.store.liveTopics()) {
+      if (topic.topic === "admin" && topic.account === sub) core.store.invalidate(topic);
+    }
+  }
+
+  #forgetAdmin(sub: string): void {
+    this.#admins.delete(sub);
+    this.#adminDenied.delete(sub);
+    this.#adminChecked.delete(sub);
+    this.#adminRetry.delete(sub);
+  }
+
+  /// The explicit identity call and the socket probe both apply the cloud's access decision.
+  adminMe(sub: string, ctx: SpanContext | null, refresh = false): Effect.Effect<unknown, CoreError> {
     return Effect.gen({ self: this }, function* () {
       const core = this.#core;
-      const me = yield* Effect.result(core.provider.request(sub, "GET", "/v1/admin/me", null));
-      if (me._tag === "Failure") {
-        this.#admins.delete(sub);
-        if (passing(me.failure)) this.#adminAgain(sub);
-        return;
+      const seq = ++this.#adminProbe;
+      const sid = core.accounts.sessionId(sub);
+      const gen = core.store.readGen({ topic: "admin", account: sub }).authGen;
+      const answer = yield* Effect.result(core.provider.request(sub, "GET", "/v1/admin/me", null, ctx));
+      const error = answer._tag === "Failure" ? answer.failure
+        : pointer(answer.success, "/operator") === false ? this.#adminForbidden() : null;
+      if (!core.accounts.list().some((a) => a.sub === sub) || core.accounts.sessionId(sub) !== sid
+        || core.store.readGen({ topic: "admin", account: sub }).authGen !== gen) {
+        return yield* Effect.fail(CoreError.signedOut(t("core-logic.accounts.signed_out")));
       }
-      this.#admins.add(sub);
-      // (what a page has open of them is read again too: as it is first shown and as the events socket opens again)
-      this.onRelayLoad(sub);
-      this.onAdminSubList(sub, "audit");
-      this.onAdminSubList(sub, "feedback/");
-      this.onAdminSubList(sub, "hub");
-      this.onAdminSubList(sub, "hub/load");
-      const failed = yield* Effect.all(ADMIN_LISTS.map((list) => this.adminList(sub, list)), { concurrency: "unbounded" });
-      if (failed.some((e) => e !== null && passing(e))) this.#adminAgain(sub);
-      else this.#adminRetry.delete(sub);
+      if (seq < (this.#adminChecked.get(sub) ?? 0)) {
+        const denial = this.adminDenial(sub) ?? error;
+        if (denial !== null) return yield* Effect.fail(denial);
+        if (refresh) this.#refreshAdminLists(sub);
+      } else if (error !== null) {
+        if (!passing(error)) this.#denyAdmin(sub, error, seq);
+        return yield* Effect.fail(error);
+      } else {
+        this.#adminChecked.set(sub, seq);
+        this.#adminRetry.delete(sub);
+        const first = this.#admins.get(sub)?.sid !== sid;
+        if (first) {
+          this.#admins.set(sub, { sid, dirty: new Map() });
+          this.#adminDenied.delete(sub);
+          for (const topic of core.store.liveTopics()) {
+            if (topic.topic === "admin" && topic.account === sub) core.store.invalidate(topic);
+          }
+        }
+        if (first || refresh) this.#refreshAdminLists(sub);
+      }
+      if (answer._tag === "Success") return answer.success;
+      return yield* Effect.fail(answer.failure);
     });
+  }
+
+  #refreshAdminLists(sub: string): void {
+    for (const list of ADMIN_LISTS) this.#adminChanged(sub, list);
+    this.onRelayLoad(sub);
+    for (const list of ["audit", "feedback/", "keys", "hub", "hub/load", "client-metrics"]) this.onAdminSubList(sub, list);
+  }
+
+  #adminChanged(sub: string, list: string): Effect.Effect<void> {
+    this.#admins.get(sub)?.dirty.set(list, {});
+    return this.onAdminSubList(sub, list);
+  }
+
+  isOperator(sub: string): boolean {
+    return this.#admins.get(sub)?.sid === this.#core.accounts.sessionId(sub);
+  }
+
+  needsAdminList(sub: string, list: string): boolean {
+    const admin = this.#admins.get(sub);
+    return admin !== undefined && admin.sid === this.#core.accounts.sessionId(sub)
+      && (!ADMIN_LISTS.includes(list) || admin.dirty.has(list));
   }
 
   #adminAgain(sub: string): void {
@@ -1677,25 +1905,39 @@ export class CloudSync {
     retry.fiber = core.runner.fork(again) as Fiber.Fiber<unknown, unknown>;
   }
 
-  /// One of an operator's lists read again (`/v1/admin/<list>`); what was read before stays when it fails. What it
-  /// failed with, or null.
-  adminList(sub: string, list: string): Effect.Effect<CoreError | null> {
+  /// Read one shown list. True means the cloud read failed temporarily and may be retried.
+  adminList(sub: string, list: string): Effect.Effect<boolean> {
     return Effect.gen({ self: this }, function* () {
       const core = this.#core;
+      const admin = this.#admins.get(sub);
+      if (admin === undefined || !this.needsAdminList(sub, list)) return false;
       const topic: Topic = { topic: "admin", account: sub, list };
       const gen = core.store.readGen(topic);
+      const current = () => this.#admins.get(sub) === admin && core.accounts.sessionId(sub) === admin.sid
+        && core.store.readGen(topic).authGen === gen.authGen;
+      const global = ADMIN_LISTS.includes(list);
+      const revision = admin.dirty.get(list);
       const answer = yield* Effect.result(core.provider.request(sub, "GET", `/v1/admin/${list}`, null));
-      if (!core.accounts.list().some((a) => a.sub === sub) || core.store.readGen(topic).authGen !== gen.authGen) return null;
-      if (answer._tag === "Success") {
-        this.errors.delete(topicKey(topic));
+      if (!current()) return false;
+      if (answer._tag === "Failure") {
+        if (core.data.shared(topic) === undefined) {
+          this.errors.set(topicKey(topic), answer.failure);
+          core.store.invalidate(topic);
+        }
+        return global && passing(answer.failure);
+      }
+      this.errors.delete(topicKey(topic));
+      if (!global) {
         core.data.set(topic, answer.success);
-        return null;
+        return false;
       }
-      if (core.data.get(topic) === undefined) {
-        this.errors.set(topicKey(topic), answer.failure);
-        core.store.invalidate(topic);
+      const db = core.data.db(sub);
+      if (db?.putAccountDoc(`admin/${list}`, answer.success, core.host.nowMs(), topic)) {
+        const write = yield* Effect.result(db.writtenDurable);
+        // A newer invalidation or a database replacement still needs a fresh read.
+        if (write._tag === "Success" && current() && core.data.db(sub) === db && admin.dirty.get(list) === revision) admin.dirty.delete(list);
       }
-      return answer.failure;
+      return false;
     });
   }
 
@@ -1733,7 +1975,17 @@ export class CloudSync {
     const ownersChanged =
       prevOwned.size !== owners.size ||
       [...owners].some(([id, o]) => prevOwned.get(id) !== o);
-    if (ownersChanged) core.store.invalidate({ topic: "workspaces" });
+    if (ownersChanged) {
+      for (const [id, prev] of prevOwned) {
+        if (owners.get(id) !== prev) {
+          this.#skippedWorkspace.delete(id);
+          this.#failedWorkspace.delete(id);
+          this.#skippedFeedback.delete(id);
+          this.#failedFeedback.delete(id);
+        }
+      }
+      core.store.invalidate({ topic: "workspaces" });
+    }
     if (!hasUnverified) {
       core.data.device.put("choice", "workspaceOwners", Object.fromEntries(owners));
       this.#syncAccountSessions();
@@ -1744,7 +1996,14 @@ export class CloudSync {
         if (o !== null && !this.hasEarlierDeferred(o)) {
           this.#deferredWorkspaceSync.delete(id);
           // If `o`'s own `/v1/me` has not run yet, `#account(o)` will fetch `workspace/<id>` once its socket opens.
-          if (this.mes.has(o)) core.scheduler.enqueue("cloud", `workspace/${id}`, Priority.background, this.#workspace(id));
+          if (this.mes.has(o) && this.#linksWorkspace(id)) {
+            this.#skippedWorkspace.delete(id);
+            this.#failedWorkspace.delete(id);
+            core.scheduler.enqueue("cloud", `workspace/${id}`, Priority.background, this.#workspace(id));
+          } else if (this.mes.has(o)) {
+            this.#skippedWorkspace.add(id);
+            this.#failedWorkspace.delete(id);
+          }
         } else if (!hasUnverified) {
           this.#deferredWorkspaceSync.delete(id);
         }
@@ -1755,7 +2014,14 @@ export class CloudSync {
         const o = core.workspaces.owner(id);
         if (o !== null && !this.hasEarlierDeferred(o)) {
           this.#deferredFeedbackSync.delete(id);
-          if (this.mes.has(o) && core.provider.supports("feedback")) core.scheduler.enqueue("cloud", `feedback/${id}`, Priority.background, this.#feedback(id));
+          if (this.mes.has(o) && core.provider.supports("feedback") && this.#linksWorkspace(id)) {
+            this.#skippedFeedback.delete(id);
+            this.#failedFeedback.delete(id);
+            core.scheduler.enqueue("cloud", `feedback/${id}`, Priority.background, this.#feedback(id));
+          } else if (this.mes.has(o) && core.provider.supports("feedback")) {
+            this.#skippedFeedback.add(id);
+            this.#failedFeedback.delete(id);
+          }
         } else if (!hasUnverified) {
           this.#deferredFeedbackSync.delete(id);
         }
@@ -1861,6 +2127,10 @@ export class CloudSync {
         this.#confirmedBase.delete(id);
       }
     }
+    for (const id of [...this.#skippedWorkspace]) if (!workspaces.has(id)) this.#skippedWorkspace.delete(id);
+    for (const id of [...this.#failedWorkspace]) if (!workspaces.has(id)) this.#failedWorkspace.delete(id);
+    for (const id of [...this.#skippedFeedback]) if (!workspaces.has(id)) this.#skippedFeedback.delete(id);
+    for (const id of [...this.#failedFeedback]) if (!workspaces.has(id)) this.#failedFeedback.delete(id);
     // (a workspace's own, held as a station's are: its new chat's draft)
     core.data.retain((station) => {
       const at = station.indexOf("/");
@@ -1992,28 +2262,36 @@ export class CloudSync {
       const token = typeof found.hub_token === "string" && found.hub_token !== ""
         ? found.hub_token
         : (typeof me.hub_token === "string" && me.hub_token !== "" ? me.hub_token : undefined);
+      const session = this.#core.accounts.sessionId(account.sub);
       return {
         url,
         ...(token !== undefined ? { token } : {}),
         account: account.sub,
+        ...(session !== "" ? { session } : {}),
         readOnly: found.role === "viewer",
       };
     }
     return null;
   }
 
-  /// All workspaces of signed-in accounts whose `/v1/me` points at the same Hub URL (multiplexed onto 1 WebSocket).
-  workspacesForHubUrl(normalizedUrl: string): string[] {
+  /// All workspaces owned by `accountSub` (or every signed-in account when omitted) whose `/v1/me` points at the same
+  /// Hub URL, multiplexed onto that account's single Hub WebSocket.
+  workspacesForHubUrl(normalizedUrl: string, accountSub?: string): string[] {
     const out: string[] = [];
+    const seen = new Set<string>();
     for (const account of this.#core.accounts.list()) {
       const me = this.#meOf(account.sub);
       if (!isObject(me) || !Array.isArray(me.workspaces)) continue;
       for (const w of me.workspaces) {
         if (!isObject(w) || typeof w.id !== "string" || w.id === "") continue;
+        // First signed-in account listing a workspace owns its Hub routing (`workspaceHub`).
+        if (seen.has(w.id)) continue;
+        seen.add(w.id);
+        if (accountSub !== undefined && account.sub !== accountSub) continue;
         const raw = typeof w.hub_url === "string" && w.hub_url.trim() !== ""
           ? w.hub_url.trim()
           : (typeof me.hub_url === "string" && me.hub_url.trim() !== "" ? me.hub_url.trim() : "");
-        if (raw !== "" && (raw === normalizedUrl || raw.replace(/^https:/, "wss:").replace(/^http:/, "ws:") === normalizedUrl || `${raw.replace(/\/$/, "").replace(/^https:/, "wss:").replace(/^http:/, "ws:")}/v1/hub/ws` === normalizedUrl)) {
+        if (raw !== "" && normalizeHubUrl(raw) === normalizedUrl) {
           if (!out.includes(w.id)) out.push(w.id);
         }
       }
@@ -2234,6 +2512,7 @@ export class CloudSync {
     const firstForSession = this.#replacedUnverified.get(sub) !== newSid;
     this.#replacedUnverified.set(sub, newSid);
     if (firstForSession) {
+      this.#forgetAdmin(sub);
       this.#askTurn.delete(sub);
       this.#credentialBackoff.delete(sub);
     }
@@ -2379,17 +2658,22 @@ export class CloudSync {
       this.#invalidateReplacedSession(sub, newSid);
     }
     if (JSON.stringify(core.shownAccounts) === JSON.stringify(list)) {
-      if (replaced.length > 0) this.recomputeOwners();
+      if (replaced.length > 0) {
+        hooks.accountsChangedPasswords?.(core);
+        this.recomputeOwners();
+      }
       return;
     }
     const before = new Set(core.shownAccounts.map((a) => a.sub));
     core.shownAccounts = list;
+    hooks.accountsChangedPasswords?.(core);
     this.recomputeOwners();
     this.forgetUnreachable();
     this.syncSockets();
     // (an account gone takes its credential asks' turns and wait with it)
     for (const sub of before) {
       if (list.some((a) => a.sub === sub)) continue;
+      this.#forgetAdmin(sub);
       this.#askTurn.delete(sub);
       this.#credentialBackoff.delete(sub);
     }
@@ -2446,12 +2730,8 @@ export class CloudSync {
       if (named === null || named.includes("keys")) this.onAdminSubList(sub, "keys");
       if (named === null || named.includes("hub")) this.onAdminSubList(sub, "hub");
       if (named === null || named.includes("hub/load")) this.onAdminSubList(sub, "hub/load");
-      for (const list of lists) {
-        core.scheduler.enqueue("cloud", `admin/${sub}/${list}`, Priority.shown, Effect.flatMap(this.adminList(sub, list), (e): Effect.Effect<void> => {
-          if (e !== null && passing(e)) this.#adminAgain(sub);
-          return Effect.void;
-        }));
-      }
+      if (named === null || named.includes("client-metrics")) this.onAdminSubList(sub, "client-metrics");
+      for (const list of lists) this.#adminChanged(sub, list);
     }
     // (a console's origin serves nothing of its workspaces: what they tell is not read there)
     else if (this.#isConsole(sub)) return;
@@ -2471,7 +2751,14 @@ export class CloudSync {
       if (sub !== owner) {
         // Never merge an event from a different account's socket (e.g. an admin socket's invitations/added delta)
         // into the owning account's view; enqueue a full authoritative reread under the owner instead.
-        core.scheduler.enqueue("cloud", `workspace/${event.id}`, Priority.shown, this.#workspace(event.id));
+        if (this.#linksWorkspace(event.id)) {
+          this.#skippedWorkspace.delete(event.id);
+          this.#failedWorkspace.delete(event.id);
+          core.scheduler.enqueue("cloud", `workspace/${event.id}`, Priority.shown, this.#workspace(event.id));
+        } else {
+          this.#skippedWorkspace.add(event.id);
+          this.#failedWorkspace.delete(event.id);
+        }
         return;
       }
       const lock = event.lock;
@@ -2492,7 +2779,14 @@ export class CloudSync {
         // so nothing is asked; every device of every member read the whole workspace for each.
       } else if (!this.#changedIn(sub, event.id, event)) {
         if (event.rev === undefined || (Array.isArray(event.rev) && event.rev[0] === event.rev[1])) this.#pendingMembershipsHint.add(event.id);
-        core.scheduler.enqueue("cloud", `workspace/${event.id}`, Priority.shown, this.#workspace(event.id));
+        if (this.#linksWorkspace(event.id)) {
+          this.#skippedWorkspace.delete(event.id);
+          this.#failedWorkspace.delete(event.id);
+          core.scheduler.enqueue("cloud", `workspace/${event.id}`, Priority.shown, this.#workspace(event.id));
+        } else {
+          this.#skippedWorkspace.add(event.id);
+          this.#failedWorkspace.delete(event.id);
+        }
       }
     } else if (event.type === "station" && typeof event.workspace === "string" && typeof event.id === "string" && typeof event.online === "boolean") {
       if (core.workspaces.owner(event.workspace) !== sub) return;
@@ -2500,7 +2794,14 @@ export class CloudSync {
       const online = event.online;
       const id = event.id;
       if (core.pendingAuthConfirm.has(event.workspace)) {
-        core.scheduler.enqueue("cloud", `workspace/${event.workspace}`, Priority.shown, this.#workspace(event.workspace));
+        if (this.#linksWorkspace(event.workspace)) {
+          this.#skippedWorkspace.delete(event.workspace);
+          this.#failedWorkspace.delete(event.workspace);
+          core.scheduler.enqueue("cloud", `workspace/${event.workspace}`, Priority.shown, this.#workspace(event.workspace));
+        } else {
+          this.#skippedWorkspace.add(event.workspace);
+          this.#failedWorkspace.delete(event.workspace);
+        }
       } else {
         core.data.update({ topic: "workspace", workspace: event.workspace }, (w) => {
           const station = isObject(w) && Array.isArray(w.stations) ? w.stations.find((s) => isObject(s) && s.id === id) : undefined;
@@ -2739,4 +3040,46 @@ function strip(k: KeptCredential): Credential {
 /// A failure that may pass if asked again: no answer, or still.fail cloud's own trouble (a 5xx, 429), not the account's.
 function passing(e: CoreError): boolean {
   return e.code !== "signed_out" && (e.status === undefined || e.status === 429 || e.status >= 500);
+}
+
+function extractAccountHubEntries(me: unknown | null | undefined): Map<string, { url: string; role: string; token: string }> {
+  const out = new Map<string, { url: string; role: string; token: string }>();
+  if (!isObject(me) || !Array.isArray(me.workspaces)) return out;
+  const fallbackUrl = typeof me.hub_url === "string" && me.hub_url.trim() !== "" ? me.hub_url.trim() : "";
+  const fallbackToken = typeof me.hub_token === "string" ? me.hub_token : "";
+  for (const w of me.workspaces) {
+    if (!isObject(w) || typeof w.id !== "string" || w.id === "") continue;
+    if (w.hub === false || w.hub_enabled === false) continue;
+    const rawUrl = typeof w.hub_url === "string" && w.hub_url.trim() !== "" ? w.hub_url.trim() : fallbackUrl;
+    const url = rawUrl === "" ? null : normalizeHubUrl(rawUrl);
+    if (url === null) continue;
+    const role = typeof w.role === "string" ? w.role : "";
+    const token = typeof w.hub_token === "string" && w.hub_token !== "" ? w.hub_token : fallbackToken;
+    out.set(w.id, { url, role, token });
+  }
+  return out;
+}
+
+/// Whether an account's `/v1/me` update changes the effective Cloud Hub grant for any previously known
+/// Hub-enabled workspace (role/URL/token change on an existing workspace including non-routed shared workspaces,
+/// workspace removal, or flipping account-level `readOnly` by adding the first viewer workspace). Adding a new
+/// workspace that leaves existing workspaces' permissions and account-level `readOnly` unchanged keeps live links
+/// online until a wider grant is fetched for the new workspace.
+function accountHubAuthChanged(prevMe: unknown | null | undefined, nextMe: unknown | null): boolean {
+  if (prevMe === undefined) return false;
+  const prev = extractAccountHubEntries(prevMe);
+  const next = extractAccountHubEntries(nextMe);
+  let prevReadOnly = false;
+  let nextReadOnly = false;
+  for (const [id, before] of prev) {
+    if (before.role === "viewer") prevReadOnly = true;
+    const after = next.get(id);
+    if (after === undefined || after.url !== before.url || after.role !== before.role || after.token !== before.token) {
+      return true;
+    }
+  }
+  for (const after of next.values()) {
+    if (after.role === "viewer") nextReadOnly = true;
+  }
+  return prevReadOnly !== nextReadOnly;
 }

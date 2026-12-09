@@ -78,45 +78,60 @@ export class DirectoryMembers {
     if (!this.#mailRecipient(workspace, email)) this.#db.run("DELETE FROM added_mail_retries WHERE workspace = ? AND email = ?", workspace, email.toLowerCase());
   }
 
-  /** addMembers once allowed: each email a member now, or as soon as it first signs in. */
-  addEmails(by: string, workspace: string, role: Role, wanted: string[]): { joined: string[]; added: string[]; already: string[]; view: ChangedView | null } {
+  /** Pure DB mutation for adding emails to a workspace; must run inside the caller's `transactionSync`. */
+  addEmailsTx(by: string, workspace: string, role: Role, wanted: string[]): { joined: string[]; joinedSubs: string[]; added: string[]; already: string[] } {
     const joined: string[] = [];
     const joinedSubs: string[] = [];
     const added: string[] = [];
     const already: string[] = [];
     const cap = this.#host.memberCap(workspace);
-    this.#db.ctx.storage.transactionSync(() => {
-      for (const email of wanted) {
-        if (this.#db.one("SELECT 1 AS x FROM members m JOIN users u ON u.sub = m.sub WHERE m.workspace = ? AND lower(u.email) = ?", workspace, email)) {
-          already.push(email);
-          continue;
-        }
-        // An open invitation to this email, or its being added already, is replaced: its seat is this one.
-        const replaces = this.#db.one(`SELECT (SELECT COUNT(*) FROM invitations WHERE workspace = ? AND email = ? AND expires_at > ?)
-          + (SELECT COUNT(*) FROM added WHERE workspace = ? AND email = ?) AS n`, workspace, email, nowSeconds(), workspace, email)!.n as number;
-        if (this.#host.seats(workspace, true) - replaces >= cap) fail(429, "too_many_members");
-        // An invitation to the same email is replaced by being added.
-        this.#db.run("DELETE FROM invitations WHERE workspace = ? AND email = ?", workspace, email);
-        const accounts = this.#db.byEmail(email);
-        if (accounts.length > 0) {
-          for (const account of accounts) {
-            if (!this.#db.one("SELECT 1 AS x FROM members WHERE workspace = ? AND sub = ?", workspace, account)) joinedSubs.push(account);
-            this.#db.run("INSERT INTO members (workspace, sub, role, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (workspace, sub) DO NOTHING", workspace, account, role, nowSeconds());
-            this.#db.run("UPDATE users SET admitted = 'invitation' WHERE sub = ? AND admitted IS NULL", account);
-          }
-          joined.push(email);
-        } else {
-          this.#db.run(`INSERT INTO added (workspace, email, role, added_by, added_at) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (workspace, email) DO UPDATE SET role = excluded.role, added_by = excluded.added_by`, workspace, email, role, by, nowSeconds());
-          added.push(email);
-        }
+    for (const email of wanted) {
+      if (this.#db.one("SELECT 1 AS x FROM members m JOIN users u ON u.sub = m.sub WHERE m.workspace = ? AND lower(u.email) = ?", workspace, email)) {
+        already.push(email);
+        continue;
       }
-    });
+      // An open invitation to this email, or its being added already, is replaced: its seat is this one.
+      const replaces = this.#db.one(`SELECT (SELECT COUNT(*) FROM invitations WHERE workspace = ? AND email = ? AND expires_at > ?)
+        + (SELECT COUNT(*) FROM added WHERE workspace = ? AND email = ?) AS n`, workspace, email, nowSeconds(), workspace, email)!.n as number;
+      const accounts = this.#db.byEmail(email);
+      const newAccounts = accounts.filter((account) => !this.#db.one("SELECT 1 AS x FROM members WHERE workspace = ? AND sub = ?", workspace, account));
+      const needed = accounts.length > 0 ? newAccounts.length : 1;
+      if (this.#host.seats(workspace, true) - replaces + needed > cap) fail(429, "too_many_members");
+      // An invitation to the same email is replaced by being added.
+      this.#db.run("DELETE FROM invitations WHERE workspace = ? AND email = ?", workspace, email);
+      if (accounts.length > 0) {
+        for (const account of newAccounts) {
+          joinedSubs.push(account);
+          this.#db.run("INSERT INTO members (workspace, sub, role, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (workspace, sub) DO NOTHING", workspace, account, role, nowSeconds());
+          this.#db.run("UPDATE users SET admitted = 'invitation' WHERE sub = ? AND admitted IS NULL", account);
+        }
+        joined.push(email);
+      } else {
+        this.#db.run(`INSERT INTO added (workspace, email, role, added_by, added_at) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (workspace, email) DO UPDATE SET role = excluded.role, added_by = excluded.added_by`, workspace, email, role, by, nowSeconds());
+        added.push(email);
+      }
+    }
+    return { joined, joinedSubs, added, already };
+  }
+
+  /** Post-commit notifications after `addEmailsTx` succeeds. */
+  notifyEmailsAdded(workspace: string, role: Role, joined: string[], joinedSubs: string[]): ChangedView | null {
     const ownerJoined = role === "owner" && joinedSubs.length > 0;
     const view = this.#host.changed(workspace, true, joined.flatMap((e) => this.#db.byEmail(e)), null, "all", ownerJoined && this.#db.peerWorkspaces(workspace).length > 0);
     if (ownerJoined) this.#host.notifyStationPeers(workspace);
     if (joinedSubs.length > 0) this.#host.wakePersonLocks(this.#db.stationsIn(workspace), joinedSubs);
-    return { joined, added, already, view };
+    return view;
+  }
+
+  /** addMembers once allowed: each email a member now, or as soon as it first signs in. */
+  addEmails(by: string, workspace: string, role: Role, wanted: string[]): { joined: string[]; added: string[]; already: string[]; view: ChangedView | null } {
+    let result!: { joined: string[]; joinedSubs: string[]; added: string[]; already: string[] };
+    this.#db.ctx.storage.transactionSync(() => {
+      result = this.addEmailsTx(by, workspace, role, wanted);
+    });
+    const view = this.notifyEmailsAdded(workspace, role, result.joined, result.joinedSubs);
+    return { joined: result.joined, added: result.added, already: result.already, view };
   }
 
   /** Takes back an email added but not signed in yet. */
@@ -127,24 +142,40 @@ export class DirectoryMembers {
     return this.#host.view(sub, workspace, this.#host.changed(workspace, true));
   }
 
+  /**
+   * An invitation by link: to one email, or (`email` null) to whoever opens it first, signed in with any email: a
+   * link for a group chat. One to anyone is never an owner's (a link passed on would hand the workspace over), an
+   * admin's only from an owner, and holds a seat as any other until it is accepted once, which uses it up.
+   */
   async invite(sub: string, workspace: string, role: Role, email: string | null): Promise<{ token: string; id: string; expires_at: number }> {
-    const mine = this.#db.role(sub, workspace, MANAGERS);
+    this.#db.role(sub, workspace, MANAGERS);
     if (!ROLES.includes(role)) fail(400, "invalid_role");
-    if (role === "owner" && mine !== "owner") fail(403, "forbidden");
-    if (email === null || !/^[^\s@]{1,64}@[^\s@]{1,190}$/.test(email)) fail(400, "invalid_email");
-    if (this.#db.one("SELECT 1 AS x FROM members m JOIN users u ON u.sub = m.sub WHERE m.workspace = ? AND lower(u.email) = lower(?)", workspace, email!)) fail(409, "already_member");
-    const open = this.#db.one("SELECT COUNT(*) AS n FROM invitations WHERE workspace = ? AND expires_at > ?", workspace, nowSeconds())!.n as number;
-    // Every open invitation holds a seat, but a newer one to the same email takes the older one's.
-    const replaces = this.#db.one("SELECT 1 AS x FROM invitations WHERE workspace = ? AND email = ? AND expires_at > ?", workspace, email!.toLowerCase(), nowSeconds()) ? 1 : 0;
-    if (open - replaces >= LIMITS.openInvitations) fail(429, "too_many_invitations");
-    if (this.#host.seats(workspace, true) - replaces >= this.#host.memberCap(workspace)) fail(429, "too_many_members");
+    if (email === null && role === "owner") fail(400, "owner_invitation_needs_email");
+    if (email !== null && !/^[^\s@]{1,64}@[^\s@]{1,190}$/.test(email)) fail(400, "invalid_email");
+    const address = email?.toLowerCase() ?? null;
+    // Asked again after the token's hash is made: they may have stopped managing it, or its seats filled, meanwhile.
+    const allowed = () => {
+      const mine = this.#db.role(sub, workspace, MANAGERS);
+      // An admin's link to anyone makes members alone: an admin's to anyone is an owner's to give.
+      if ((role === "owner" || (role === "admin" && address === null)) && mine !== "owner") fail(403, "forbidden");
+      if (address !== null && this.#db.one("SELECT 1 AS x FROM members m JOIN users u ON u.sub = m.sub WHERE m.workspace = ? AND lower(u.email) = ?", workspace, address)) fail(409, "already_member");
+      const open = this.#db.one("SELECT COUNT(*) AS n FROM invitations WHERE workspace = ? AND expires_at > ?", workspace, nowSeconds())!.n as number;
+      // Every open invitation holds a seat, but a newer one to the same email takes the older one's.
+      const replaces = address !== null && this.#db.one("SELECT 1 AS x FROM invitations WHERE workspace = ? AND email = ? AND expires_at > ?", workspace, address, nowSeconds()) ? 1 : 0;
+      if (open - replaces >= LIMITS.openInvitations) fail(429, "too_many_invitations");
+      if (this.#host.seats(workspace, true) - replaces >= this.#host.memberCap(workspace)) fail(429, "too_many_members");
+    };
+    allowed();
     const token = randomSecret();
     const id = ulid();
     const expires = nowSeconds() + INVITATION_TTL_SEC;
-    // A newer invitation for the same email replaces the older one.
-    this.#db.run("DELETE FROM invitations WHERE workspace = ? AND email = ?", workspace, email!.toLowerCase());
-    this.#db.run("INSERT INTO invitations (id, workspace, token_hash, role, email, created_by, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      id, workspace, await digest(token), role, email!.toLowerCase(), sub, expires);
+    const hash = await digest(token);
+    allowed();
+    this.#db.ctx.storage.transactionSync(() => {
+      // A newer invitation for the same email replaces the older one.
+      if (address !== null) this.#db.run("DELETE FROM invitations WHERE workspace = ? AND email = ?", workspace, address);
+      this.#db.run("INSERT INTO invitations (id, workspace, token_hash, role, email, created_by, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, workspace, hash, role, address, sub, expires);
+    });
     this.#host.changed(workspace, false);
     this.#host.tell(this.#db.byEmail(email), LIST);
     return { token, id, expires_at: expires };
@@ -166,6 +197,9 @@ export class DirectoryMembers {
     const workspace = row!.workspace as string;
     const existing = this.#db.one("SELECT role FROM members WHERE workspace = ? AND sub = ?", workspace, sub);
     if (!existing && this.#host.seats(workspace) >= this.#host.memberCap(workspace)) fail(429, "too_many_members");
+    // A link to anyone opened by one already in it, giving them nothing more, is left for whom it was meant.
+    const raises = !existing || ROLES.indexOf(row!.role as Role) < ROLES.indexOf(existing.role as Role);
+    if (row!.email === null && !raises) return this.#host.view(sub, workspace);
     this.#db.ctx.storage.transactionSync(() => {
       this.#db.run("DELETE FROM invitations WHERE id = ?", row!.id);
       // Accepting never lowers a role someone already has.
@@ -267,7 +301,8 @@ export class DirectoryMembers {
   /**
    * The account deletes itself (DELETE /v1/me; its sessions end in its own object): the workspaces only it is in go as
    * deleteWorkspace takes them, it leaves the others, and what is kept of it goes: its row, push registrations, devices,
-   * lock requests, bug reports, and what waits for its email (pending, added, invitations). Refused (409 sole_owner)
+   * lock requests, bug reports, its referrals not counted (those counted no longer name it), and what waits for its
+   * email (pending, added, invitations). Refused (409 sole_owner)
    * while it is the only owner of a workspace others are in: they would be left with no one to manage it.
    */
   async deleteAccount(sub: string): Promise<{ appleTokens: string[] }> {
@@ -291,7 +326,9 @@ export class DirectoryMembers {
       if (ownerRemoved) this.#host.notifyStationPeers(workspace);
     }
     const appleTokens: string[] = [];
+    let keysRevoked = 0;
     this.#db.ctx.storage.transactionSync(() => {
+      keysRevoked = this.#host.revokeAdminKeysOf(sub);
       for (const row of this.#db.rows("SELECT refresh_token FROM apple_identities WHERE user_sub = ? AND refresh_token IS NOT NULL", sub)) {
         if (typeof row.refresh_token === "string" && row.refresh_token) appleTokens.push(row.refresh_token);
       }
@@ -305,11 +342,12 @@ export class DirectoryMembers {
         this.#db.run("DELETE FROM invitations WHERE lower(email) = lower(?)", email);
         this.#db.run("DELETE FROM added_mail_retries WHERE lower(email) = lower(?)", email);
       }
+      this.#host.forgetReferrals(sub);
       this.#db.run("DELETE FROM users WHERE sub = ?", sub);
     });
     this.#host.resetDevicesSeen({ sub });
     this.#host.tell([sub], LIST);
-    this.#host.adminChanged("users", "workspaces", "feedback");
+    this.#host.adminChanged("users", "workspaces", "feedback", ...(keysRevoked > 0 ? (["keys"] as const) : []));
     await this.#host.delivered();
     return { appleTokens };
   }

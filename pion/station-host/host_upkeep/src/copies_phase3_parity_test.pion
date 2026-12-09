@@ -1,0 +1,204 @@
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "host_runtime"
+import "station_ops"
+import "station_replica"
+import "station_sys"
+
+// Phase 3 incremental parity tests for:
+// - replica-low-disk.test.ts (disk_low_now fail-closed hysteresis on unreadable path)
+// - replica-manifest.test.ts (interleaved FolderPlace head advance + kept_drop preserving manifest/chunk/multi-gen refs & fail-closed)
+// - replica-pace.test.ts (S3Client PUT exact Content-Length, non-chunked full body, and Pace burst wait counts)
+// - replica-handoff.test.ts (newest_kept selecting newest whole copy over stale/incomplete and flagging unknown newer format v:2)
+
+fn cp3_head_with_manifest(to : Int64, gen : String, batches : Array[String], files : Map[String, Int64], manifest_hash : Option[String]) -> Bytes {
+  let h = station_replica::Head::{
+    v: 1,
+    origin: CP_ORIGIN,
+    workspace: "ws1",
+    gen: gen,
+    name: "alpha",
+    data_dir: "/d",
+    made: to,
+    to: to,
+    batches: batches,
+    files: files,
+    transcript_files: None,
+    transcript_manifest: manifest_hash,
+    partial: false,
+    chats: 1,
+    messages: 2,
+    bytes: 100L,
+    runs: [],
+  }
+  station_replica::head_to_bytes(h)
+}
+
+fn cp3_put_file(root : String, hash : String, bytes : Bytes) -> Unit {
+  let dir = root + "/ws1/" + CP_ORIGIN + "/files"
+  debug_assert(station_sys::mkdir_p(dir), "mkdir files")
+  debug_assert(station_sys::write_file_atomic(dir + "/" + hash, bytes), "write cas file")
+}
+
+fn cp3_put_batch(root : String, gen : String, name : String, bytes : Bytes) -> Unit {
+  let dir = root + "/ws1/" + CP_ORIGIN + "/" + gen + "/log"
+  debug_assert(station_sys::mkdir_p(dir), "mkdir log")
+  debug_assert(station_sys::write_file_atomic(dir + "/" + name, bytes), "write batch")
+}
+
+fn cp3_put_head(root : String, gen : String, bytes : Bytes) -> Unit {
+  let dir = root + "/ws1/" + CP_ORIGIN + "/" + gen
+  debug_assert(station_sys::mkdir_p(dir), "mkdir gen")
+  debug_assert(station_sys::write_file_atomic(dir + "/head.json", bytes), "write head")
+}
+
+fn cp3_tmp_dir(tag : String) -> (String, String) {
+  let parent = station_sys::tmpdir()
+  let dir = parent + "/stillfail-cp3-" + tag + "-" + station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp dir")
+  (parent, dir)
+}
+
+test "phase3 replica-low-disk: disk_low_now fail-closed hysteresis on unreadable path" {
+  let (parent, base) = cp3_tmp_dir("lowdisk")
+  let missing_data = base + "/no-such-data-dir"
+  let history = CopyHistory::load(base)
+  let s3 = S3Backup::{
+    pending: Mutex::new([]), running: Mutex::new([host_runtime::CancelToken::new()]),
+    status: Mutex::new(Map::new()), rtts: Mutex::new(Map::new()), plane: None, wake: Channel::new(1), woken: AtomicInt::new(0), closed: AtomicInt::new(0), history: history,
+  }
+  let h = CopiesHandle::{
+    s3: s3, wake: Channel::new(1), woken: AtomicInt::new(0), said: Mutex::new([]), replies: Mutex::new([]),
+    stop: AtomicInt::new(0), stop_token: host_runtime::CancelToken::new(), disk_low: AtomicInt::new(0),
+    peers: host_mesh::PeerQueue::new(), answers: host_mesh::ReplyQueue::new(16),
+    roster_latch: host_mesh::RosterLatch::new(), roster_dirty: AtomicInt::new(0),
+    chats: ChatReads::new(), history: history, restarts: Channel::new(1), writes: kept_write_gate_new(),
+  }
+
+  // 1. Unpaused initially -> disk_low_now returns false on unreadable path (keeps prior state).
+  debug_assert(!disk_low_now(missing_data, h), "unpaused stays false when disk unreadable")
+  // 2. When paused (disk_low == 1), disk_low_now returns true on unreadable path (fail-closed hysteresis).
+  h.disk_low.store(1)
+  debug_assert(disk_low_now(missing_data, h), "paused stays true when disk unreadable")
+
+  let _ = remove_tree_under_root(parent, base)
+}
+
+test "phase3 replica-manifest: interleaved FolderPlace head advance + kept_drop preserves manifest/chunk/multi-gen refs and fails closed" {
+  let (parent, root) = cp3_tmp_dir("manifest")
+  let gen2 = "mx6n7cai-55667788"
+
+  let c1 = "chunk-one".to_bytes()
+  let c2 = "chunk-two".to_bytes()
+  let h_c1 = crypto::sha256_hex(c1)
+  let h_c2 = crypto::sha256_hex(c2)
+  let m1_map : Map[String, Int64] = Map::new()
+  m1_map.set(h_c1, c1.length().to_int64())
+  let m1 = match station_replica::encode_transcript_manifest(m1_map) { Ok(v) => v; Err(e) => panic("m1: " + e) }
+  let h_root1 = m1.root_hash
+  let m1_lkeys = m1.leaves.keys()
+  let h_leaf1 = m1_lkeys[0]
+  let m2_map : Map[String, Int64] = Map::new()
+  m2_map.set(h_c2, c2.length().to_int64())
+  let m2 = match station_replica::encode_transcript_manifest(m2_map) { Ok(v) => v; Err(e) => panic("m2: " + e) }
+  let h_root2 = m2.root_hash
+  let m2_lkeys = m2.leaves.keys()
+  let h_leaf2 = m2_lkeys[0]
+
+  cp3_put_file(root, h_c1, c1)
+  cp3_put_file(root, h_c2, c2)
+  cp3_put_file(root, h_root1, m1.root_bytes)
+  for lh in m1_lkeys { cp3_put_file(root, lh, m1.leaves[lh].bytes) }
+  cp3_put_file(root, h_root2, m2.root_bytes)
+  for lh in m2_lkeys { cp3_put_file(root, lh, m2.leaves[lh].bytes) }
+  cp3_put_batch(root, CP_GEN, CP_BATCH1, "b1".to_bytes())
+  cp3_put_batch(root, CP_GEN, CP_BATCH2, "b2".to_bytes())
+  cp3_put_head(root, CP_GEN, cp3_head_with_manifest(5L, CP_GEN, [CP_BATCH1], Map::new(), Some(h_root1)))
+
+  // Second generation also references root1 (c1), while gen1 advances to head2 referencing root2 (c2).
+  cp3_put_batch(root, gen2, CP_BATCH1, "b1".to_bytes())
+  cp3_put_head(root, gen2, cp3_head_with_manifest(5L, gen2, [CP_BATCH1], Map::new(), Some(h_root1)))
+  cp3_put_head(root, CP_GEN, cp3_head_with_manifest(10L, CP_GEN, [CP_BATCH2], Map::new(), Some(h_root2)))
+
+  // Interleaved kept_drop on gen1 asking to drop everything preserves gen1's b2/root2/leaf2/c2 AND gen2's root1/leaf1/c1!
+  debug_assert(kept_drop(root, "ws1", CP_ORIGIN, CP_GEN, [CP_BATCH1, CP_BATCH2], [h_c1, h_c2, h_leaf1, h_root1, h_leaf2, h_root2]).is_ok(), "kept_drop ok")
+  let held_after = kept_held(root, "ws1", CP_ORIGIN)
+  debug_assert(held_after.files.length() == 6, "all 6 manifest/chunk files preserved across both generations")
+  debug_assert(kept_read(root, "ws1", CP_ORIGIN, CP_GEN, CP_BATCH1).unwrap_or(None).is_none(), "unreferenced gen1 batch1 dropped")
+  debug_assert(kept_read(root, "ws1", CP_ORIGIN, CP_GEN, CP_BATCH2).unwrap_or(None).is_some(), "referenced gen1 batch2 kept")
+
+  // Corrupt gen2's leaf1 -> kept_drop MUST fail closed and delete nothing!
+  let orphan = "orphan-bytes".to_bytes()
+  let h_orphan = crypto::sha256_hex(orphan)
+  cp3_put_file(root, h_orphan, orphan)
+  cp3_put_file(root, h_leaf1, "{bad json".to_bytes())
+  debug_assert(kept_drop(root, "ws1", CP_ORIGIN, CP_GEN, [], [h_orphan]).is_err(), "corrupt manifest fails closed on kept_drop")
+  debug_assert(kept_read(root, "ws1", CP_ORIGIN, "", h_orphan).unwrap_or(None).is_some(), "orphan preserved when manifest corrupt")
+
+  let _ = remove_tree_under_root(parent, root)
+}
+
+test "phase3 replica-pace: S3Client PUT sends exact Content-Length, non-chunked full body, and Pace burst waits" {
+  let body_len = 65536 * 5 + 7
+  let payload = Bytes::new(body_len)
+  for i in 0..<body_len { payload[i] = 7.to_byte() }
+
+  let mut saw_cl = ""
+  let mut saw_te = false
+  let mut saw_len = -1
+  let target = station_replica::NormalizedS3Target::{
+    id: "t", name: "t", endpoint: "http://127.0.0.1:9999", region: "auto", bucket: "bkt", prefix: "p",
+    force_path_style: true, access_key_id: "ak", secret_access_key: "sk", encryption_key: CP_ORIGIN, include_transcripts: true,
+  }
+  let client = station_replica::S3Client::new(target, fn() -> Int64 { 1700000000000L }, fn(m : String, _u : String, hs : Map[String, String], b : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    debug_assert(m == "PUT", "PUT method")
+    saw_cl = hs.get("content-length").unwrap_or("")
+    saw_te = hs.contains("transfer-encoding")
+    saw_len = b.length()
+    Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: Bytes::new(0) })
+  })
+  debug_assert(client.object_request("PUT", "k", Map::new(), payload).is_ok(), "S3 PUT ok")
+  debug_assert(saw_cl == body_len.to_string(), "exact Content-Length header sent")
+  debug_assert(!saw_te, "non-chunked PUT (no transfer-encoding)")
+  debug_assert(saw_len == body_len, "full payload bytes delivered intact")
+
+  // Pace burst wait count at 1 MB/s over 6 slices of 64 KiB + 7 bytes.
+  let pace = station_replica::Pace::new()
+  let mut waits = 0
+  let mut rem = body_len
+  while rem > 0 {
+    let chunk = if rem > 65536 { 65536 } else { rem }
+    let wait_ms = pace.take_wait_ms(chunk, 1000000.0, 0.0, [])
+    if wait_ms > 0.0 { waits = waits + 1 }
+    rem = rem - chunk
+  }
+  debug_assert(waits > 0, "pace waits on slices past initial burst")
+}
+
+test "phase3 replica-handoff: newest_kept selects newest whole copy over stale/incomplete and flags newer unknown format v:2" {
+  let (parent, root) = cp3_tmp_dir("handoff")
+  let gen1 = "mx6n7cah-11111111"
+  let gen2 = "mx6n7cai-22222222"
+  let gen3 = "mx6n7caj-33333333"
+
+  cp3_put_batch(root, gen1, CP_BATCH1, "b1".to_bytes())
+  cp3_put_head(root, gen1, cp3_head_with_manifest(5L, gen1, [CP_BATCH1], Map::new(), None))
+  cp3_put_batch(root, gen2, CP_BATCH2, "b2".to_bytes())
+  cp3_put_head(root, gen2, cp3_head_with_manifest(12L, gen2, [CP_BATCH2], Map::new(), None))
+  match newest_kept(root, "ws1", CP_ORIGIN) {
+    Ok((g, hd)) => debug_assert(g == gen2 && hd.to == 12L, "selected newest whole gen2")
+    Err(_) => debug_assert(false, "expected gen2")
+  }
+
+  // Newer unknown format v:2 in gen3 -> newest_kept returns Err(true) (Newer), and ChatReads::read_here returns Newer!
+  cp3_put_head(root, gen3, "{\"v\":2,\"origin\":\"x\"}".to_bytes())
+  match newest_kept(root, "ws1", CP_ORIGIN) {
+    Err(true) => ()
+    _ => debug_assert(false, "expected Err(true) for unknown v:2 format")
+  }
+  let reads = ChatReads::new()
+  debug_assert(reads.read_here(root, "ws1", CP_ORIGIN, 1L) is HandoffReading::Newer, "read_here returns Newer for v:2")
+
+  let _ = remove_tree_under_root(parent, root)
+}

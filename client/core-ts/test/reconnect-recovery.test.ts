@@ -8,7 +8,7 @@ import { Core } from "../src/core.ts";
 import { SqlError } from "../src/host.ts";
 import { t } from "../src/i18n.ts";
 import { CoreError, HostError } from "../src/error.ts";
-import { BRIEF_MAX_MS, OFFLINE_RETRY_MS, RECONNECT_MAX_MS, RECONNECT_MS, STREAM_HELD_MS, UPDATE_DOWN_MS } from "../src/station/link.ts";
+import { AUTH_ROTATE_COSTLY_MAX, AUTH_ROTATE_FAST_MAX, BRIEF_MAX_MS, OFFLINE_RETRY_MS, RECONNECT_MAX_MS, RECONNECT_MS, STREAM_HELD_MS, UPDATE_DOWN_MS } from "../src/station/link.ts";
 import { StationAddr } from "../src/station/addr.ts";
 import { SOCKET_RETRY_MAX_MS } from "../src/sync/cloud.ts";
 import { answers, apply, call, subscribe } from "./helpers.ts";
@@ -1076,5 +1076,82 @@ test("an_in_flight_draft_upload_that_fails_when_the_station_goes_down_returns_to
     assert.equal(comp.files[0]!.done?.path, "/u/mid.png");
   } finally {
     s.core.close();
+  }
+});
+
+test("auth_gen_changed reopens immediately without reconnecting flicker and throttles past AUTH_ROTATE_FAST_MAX and AUTH_ROTATE_COSTLY_MAX", async () => {
+  // Part A: Resumed stream reopens at 0 ms with link.state staying "online" even while the reopen is held,
+  // and enters brief backoff past AUTH_ROTATE_FAST_MAX (8).
+  const s = await started();
+  try {
+    s.gate.resumes = true;
+    s.push("thread", { id: 7, entries: [entry(1, "init")] }, "abcdef.0");
+    await s.host.settle();
+    const state = () => (s.core.inner.stations.link(ST)?.state as { state: string }).state;
+    assert.equal(state(), "online");
+
+    // Hold the first reopened stream open attempt to verify ZERO `reconnecting` flicker before headers arrive.
+    const releaseHold = s.host.hold("/admin/api/events");
+    const dialsBeforeHold = s.streams.length;
+    s.core.inner.store.authGen.bumpWorkspace("ws");
+    s.push("thread", { id: 7, entries: [entry(2, "bump1")] }, "abcdef.1");
+    await s.host.settle();
+    assert.equal(state(), "online", "auth_gen_changed must not flicker link state to reconnecting while reopening");
+    releaseHold();
+    await s.host.settle();
+    assert.equal(s.streams.length, dialsBeforeHold + 1, "round 1 reopens immediately at 0 ms");
+    assert.equal(state(), "online");
+
+    // Rounds 2..AUTH_ROTATE_FAST_MAX also reopen immediately at 0 ms.
+    for (let round = 2; round <= AUTH_ROTATE_FAST_MAX; round++) {
+      const n = s.streams.length;
+      s.core.inner.store.authGen.bumpWorkspace("ws");
+      s.push("thread", { id: 7, entries: [entry(round + 1, `bump${round}`)] }, `abcdef.${round}`);
+      await s.host.settle();
+      assert.equal(s.streams.length, n + 1, `round ${round} <= AUTH_ROTATE_FAST_MAX reopens at 0 ms`);
+      assert.equal(state(), "online", `round ${round} stays online`);
+    }
+
+    // Rotation past AUTH_ROTATE_FAST_MAX throttles into normal reconnect backoff (RECONNECT_MS = 2000 ms).
+    const beforeThrottle = s.streams.length;
+    s.core.inner.store.authGen.bumpWorkspace("ws");
+    s.push("thread", { id: 7, entries: [entry(99, "throttle")] }, "abcdef.99");
+    await s.host.settle();
+    assert.equal(s.streams.length, beforeThrottle, "rotation past AUTH_ROTATE_FAST_MAX must not reopen at 0 ms");
+    assert.equal(state(), "reconnecting", "throttled rotation surfaces reconnecting");
+    await s.host.time.pass(RECONNECT_MS - 100, 50);
+    assert.equal(s.streams.length, beforeThrottle, "still waiting during brief backoff");
+    await s.host.time.pass(200, 50);
+    assert.equal(s.streams.length, beforeThrottle + 1, "reopens after brief backoff");
+  } finally {
+    s.core.close();
+  }
+
+  // Part B: Non-resumed (`afresh`, no cursor progress) auth_gen_changed rotations are bounded at
+  // AUTH_ROTATE_COSTLY_MAX (2) and then enter `costly` exponential backoff (8000 ms at costly=3).
+  const s2 = await started();
+  try {
+    s2.gate.resumes = false;
+    const state2 = () => (s2.core.inner.stations.link(ST)?.state as { state: string }).state;
+    for (let round = 1; round <= AUTH_ROTATE_COSTLY_MAX; round++) {
+      const n = s2.streams.length;
+      s2.core.inner.store.authGen.bumpWorkspace("ws");
+      s2.push("thread", { id: 7, entries: [entry(round, `afresh${round}`)] });
+      await s2.host.settle();
+      assert.equal(s2.streams.length, n + 1, `afresh round ${round} <= AUTH_ROTATE_COSTLY_MAX reopens at 0 ms`);
+      assert.equal(state2(), "online");
+    }
+    const beforeCostly = s2.streams.length;
+    s2.core.inner.store.authGen.bumpWorkspace("ws");
+    s2.push("thread", { id: 7, entries: [entry(99, "afresh-throttle")] });
+    await s2.host.settle();
+    assert.equal(s2.streams.length, beforeCostly, "3rd afresh rotation throttles instead of 0 ms reopen");
+    assert.equal(state2(), "reconnecting");
+    await s2.host.time.pass(7_800, 200);
+    assert.equal(s2.streams.length, beforeCostly, "costly=3 waits full 8000 ms before reopening");
+    await s2.host.time.pass(400, 100);
+    assert.equal(s2.streams.length, beforeCostly + 1, "reopens after 8000 ms costly backoff");
+  } finally {
+    s2.core.close();
   }
 });

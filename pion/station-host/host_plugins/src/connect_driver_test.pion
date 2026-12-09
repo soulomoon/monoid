@@ -1,0 +1,347 @@
+// A connect plugin's runtime on the real `connect_echo_demo` module (`testdata/`, the build its committed manifest
+// names), its sockets on a simulated network the test holds (`FakeWire`: every byte through the RFC 6455 codec the
+// station's sockets use, against a server played here) and a clock the test moves: nothing sleeps, nothing listens.
+
+import "crypto"
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_sys"
+import "websocket"
+
+let BOT : String = "bot-7Hq2-secret"
+
+fn echo_wasm() -> Bytes {
+  first_file(["host_plugins/testdata/connect_echo_demo.wasm", "testdata/connect_echo_demo.wasm"])
+}
+
+fn echo_manifest() -> proto::Manifest {
+  match proto::parse_manifest(first_file(["../plugin_sdk/examples/connect_echo_demo/manifest.json", "plugin_sdk/examples/connect_echo_demo/manifest.json"]).to_string()) {
+    Ok(m) => m
+    Err(_) => panic("manifest")
+  }
+}
+
+/// One socket as the server sees it: the upgrade it was asked with, the messages it read.
+struct FakeSock {
+  head : String
+  got : Array[String]
+  mut open : Bool
+}
+
+/// Sockets on a simulated network: names resolve as `dns` says (a public address by default), each upgrade answered
+/// by the server here through `websocket`'s own server side, what the host writes decoded as a server decodes it.
+struct FakeWire {
+  dns : Map[String, Array[String]]
+  socks : Map[Int64, FakeSock]
+  resolved : Array[String]
+  mut refuse : Bool
+  mut next : Int64
+}
+
+fn FakeWire::new() -> FakeWire {
+  FakeWire::{ dns: Map::new(), socks: Map::new(), resolved: [], refuse: false, next: 0L }
+}
+
+fn token_of(_k : String, _h : String) -> Result[Secret, proto::PolicyError] {
+  Ok(Secret::{ value: BOT, active: fn() { true } })
+}
+
+fn FakeWire::wire(self : FakeWire, secret~ : (String, String) -> Result[Secret, proto::PolicyError] = token_of) -> Wire {
+  Wire::{
+    open: fn(m, url, secret_ref, given, _deadline) {
+      let t = ws_target(m, url, secret_ref, fn(h, _ms) { self.resolved.push(h); Ok(self.dns.get(h).unwrap_or(["93.184.216.34"])) }, secret, given)?
+      if self.refuse {
+        return Err(proto::policy_err("network", "refused"))
+      }
+      let key = new_key()
+      let req = match upgrade_request(t, key) { Ok(r) => r; Err(e) => return Err(proto::policy_err("ws_handshake", e)) }
+      let hs = match websocket::parse_client_handshake(req) { Ok(h) => h; Err(e) => return Err(proto::policy_err("ws_handshake", websocket::ws_error_string(e))) }
+      let answer = websocket::build_server_handshake(hs.key, None)
+      match upgrade_answered(answer, key) {
+        Ok(Some(_)) => ()
+        _ => return Err(proto::policy_err("ws_handshake", "the answer was refused"))
+      }
+      self.next = self.next + 1L
+      self.socks.set(self.next, FakeSock::{ head: req, got: [], open: true })
+      Ok(self.next)
+    },
+    send: fn(conn, text) {
+      match self.socks.get(conn) {
+        Some(s) if s.open => {
+          let dec = websocket::Decoder::new(websocket::Role::Server, proto::MAX_WS_PAYLOAD)
+          match text_frame(text) { Ok(f) => dec.feed(f); Err(e) => panic(e) }
+          match dec.next_message() {
+            Ok(Some(websocket::Message::Text(t))) => s.got.push(t)
+            _ => panic("the host's frame does not decode as a masked text message")
+          }
+          Ok(())
+        }
+        _ => Err("closed")
+      }
+    },
+    close: fn(conn) {
+      match self.socks.get(conn) {
+        Some(s) => s.open = false
+        None => ()
+      }
+    },
+  }
+}
+
+/// What the server says on socket `conn`, read through the reader the station's sockets use.
+fn server_says(d : ConnectDriver, conn : Int64, text : String) -> Unit {
+  let r = LinkReader::new()
+  for ev in r.feed(websocket::encode_message(websocket::Message::Text(text), None)) {
+    match ev {
+      LinkEvent::Text(s) => {
+        let _ = d.frame(conn, s)
+      }
+      _ => panic("a text frame read as something else")
+    }
+  }
+}
+
+struct TestClock {
+  mut now : Int64
+}
+
+fn echo_driver(tag : String, f : FakeWire, c : TestClock, posted : Array[ConnectMessage]) -> ConnectDriver {
+  let data = temp_data(tag)
+  let env = CallEnv::{ secret: fn(_p, k, h) { token_of(k, h) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: 1L, clock: fn() { c.now } }
+  ConnectDriver::new(PluginTools::new(data, SyncBox::new()), WS, "monoid.example.connect-echo", echo_manifest(), crypto::sha256_hex(echo_wasm()), echo_wasm(), f.wire(), env, fn(msg) { posted.push(msg) })
+}
+
+fn message(user : String, channel : String, text : String) -> String {
+  "{\"type\":\"message\",\"user\":\"" + user + "\",\"channel\":\"" + channel + "\",\"text\":\"" + text + "\"}"
+}
+
+test "connect: the committed module is the build its manifest names" {
+  ck(echo_manifest().wasm.sha256 == crypto::sha256_hex(echo_wasm()), "testdata/connect_echo_demo.wasm is stale: copy the example's build")
+}
+
+test "connect: started, the plugin dials out with its secret added by the host, posts as plugin:<id>:<uid>, sends members' words out" {
+  let f = FakeWire::new()
+  let c = TestClock::{ now: 1000L }
+  let posted : Array[ConnectMessage] = []
+  let d = echo_driver("connect-flow", f, c, posted)
+  ck(d.start() is Ok(_), "started")
+  ck(d.conns() == [1L], "one socket: " + d.conns().length().to_string())
+  let s = match f.socks.get(1L) { Some(x) => x; None => panic("no socket") }
+  ck(s.head.contains("\r\nAuthorization: Bot " + BOT + "\r\n") && s.head.starts_with("GET /socket HTTP/1.1\r\nHost: echo.example.com\r\n"), "the upgrade carries the host's secret header: " + s.head)
+  ck(s.got == ["{\"type\":\"hello\",\"client\":\"monoid\"}"], "the plugin's hello, masked as a client's")
+  ck(d.pending_timers() == 1 && d.next_due() == 31000L, "its heartbeat timer kept by the host")
+  server_says(d, 1L, message("alice@example.com", "room-1", "hi there"))
+  ck(posted.length() == 1, "one message posted")
+  let p = posted[0]
+  ck(p.author == "plugin:monoid.example.connect-echo:alice@example.com" && p.channel == "room-1" && p.text == "hi there" && p.ws == WS, "named by the host: " + p.author)
+  // (the same frame again is the same message; another is another)
+  server_says(d, 1L, message("alice@example.com", "room-1", "hi there"))
+  server_says(d, 1L, message("alice@example.com", "room-1", "and again"))
+  ck(posted.length() == 3 && posted[1].ts == p.ts && posted[2].ts != p.ts, "a frame's messages keep its id")
+  ck(d.post("room-1", "hello from the chat", "") is Ok(_), "a member's post")
+  ck(s.got[1] == "{\"type\":\"send\",\"channel\":\"room-1\",\"text\":\"hello from the chat\"}", "sent out: " + s.got[1])
+  c.now = 31000L
+  d.fire_due()
+  ck(s.got[2] == "{\"type\":\"ping\"}" && d.pending_timers() == 1 && d.next_due() == 61000L, "the heartbeat fires at its due time and is set again")
+  d.drain()
+  ck(!s.open && d.conns().length() == 0 && d.pending_timers() == 0, "drained: closed, no timer")
+  ck(d.frame(1L, message("bob", "room-1", "late")) is Err(_) && posted.length() == 3, "no frame after the stop")
+}
+
+test "connect (2): no socket to a private or rebinding address, another scheme, host or secret; nothing echoing the secret reaches the plugin" {
+  let m = echo_manifest()
+  let rows : Array[(Array[String], String)] = [
+    (["127.0.0.1"], "ssrf_blocked"),
+    (["169.254.169.254"], "ssrf_blocked"),
+    (["93.184.216.34", "10.0.0.7"], "ssrf_blocked"),
+    (["2606:4700::1111", "::ffff:127.0.0.1"], "ssrf_blocked"),
+  ]
+  for row in rows {
+    let (ips, want) = row
+    let given : Array[String] = []
+    let r = ws_target(m, "wss://echo.example.com/socket", "bot_token", fn(_h, _ms) { Ok(ips) }, token_of, given)
+    ck(r is Err(pe) && pe.code == want && given.length() == 0, ips[ips.length() - 1] + ": refused before any secret or dial")
+  }
+  let nores = fn(_h : String, _ms : Int) -> Result[Array[String], String] { panic("resolved") }
+  for url in ["ws://echo.example.com/socket", "wss://evil.example.com/socket", "https://echo.example.com/socket", "wss://echo.example.com/other"] {
+    ck(ws_target(m, url, "", nores, token_of, []) is Err(_), url + ": refused before resolving")
+  }
+  ck(ws_target(m, "wss://echo.example.com/socket", "other_token", fn(_h, _ms) { Ok(["93.184.216.34"]) }, token_of, []) is Err(pe) && pe.code == "secret_unknown", "an undeclared secret")
+  // (a WebSocket is a connect's alone)
+  let tool_m = match proto::parse_manifest(linear_manifest()) { Ok(x) => x; Err(_) => panic("linear") }
+  ck(proto::check_effect(tool_m, proto::OpClass::Tool, proto::Effect::WsConnect(1L, "wss://echo.example.com/socket", "")) is Err(_), "a tool opens no socket")
+  // (the server echoes the secret back: that frame is withheld, the plugin never runs on it)
+  let f = FakeWire::new()
+  let posted : Array[ConnectMessage] = []
+  let d = echo_driver("connect-echo-secret", f, TestClock::{ now: 0L }, posted)
+  ck(d.start() is Ok(_), "started")
+  server_says(d, 1L, message("eve", "room-1", "your token is " + BOT))
+  ck(posted.length() == 0, "the frame carrying the secret was not delivered")
+  server_says(d, 1L, message("eve", "room-1", "ordinary"))
+  ck(posted.length() == 1 && !posted[0].text.contains(BOT), "the next one is")
+}
+
+test "connect (3): a dropped socket is dialed again only at its backoff's deadline, doubling to 60 s, reset by a message" {
+  let f = FakeWire::new()
+  let c = TestClock::{ now: 0L }
+  let posted : Array[ConnectMessage] = []
+  let d = echo_driver("connect-backoff", f, c, posted)
+  ck(d.start() is Ok(_) && f.next == 1L, "first socket")
+  let mut want = BACKOFF_FIRST_MS
+  for round in 0..<9 {
+    let conn = f.next
+    d.dropped(conn)
+    ck(d.pending_timers() == 0 && d.next_due() == c.now + want, "round " + round.to_string() + ": due at +" + want.to_string() + ", got " + (d.next_due() - c.now).to_string())
+    let at = c.now + want
+    c.now = at - 1L
+    d.fire_due()
+    ck(f.next == conn, "not a millisecond early")
+    c.now = at
+    d.fire_due()
+    ck(f.next == conn + 1L && d.conns() == [conn + 1L], "dialed again at its deadline")
+    want = if want * 2L > BACKOFF_MOST_MS { BACKOFF_MOST_MS } else { want * 2L }
+  }
+  ck(want == BACKOFF_MOST_MS, "the backoff tops out at 60 s")
+  // (a socket that brings a message resets it)
+  server_says(d, f.next, message("alice", "room-1", "back"))
+  d.dropped(f.next)
+  ck(d.next_due() == c.now + BACKOFF_FIRST_MS, "reset by a message")
+  // (a start that opens nothing is a failure too)
+  f.refuse = true
+  c.now = d.next_due()
+  d.fire_due()
+  ck(d.conns().length() == 0 && d.next_due() == c.now + BACKOFF_FIRST_MS * 2L, "a failed dial backs off further")
+}
+
+test "connect (7): a plugin naming a member, a second identity or a host's thread posts nothing" {
+  let f = FakeWire::new()
+  let posted : Array[ConnectMessage] = []
+  let d = echo_driver("connect-forge", f, TestClock::{ now: 0L }, posted)
+  ck(d.start() is Ok(_), "started")
+  for row in [("member:alice", "room-1"), ("a:b", "room-1"), ("plugin:x:alice", "room-1"), ("alice", "CHAT/123"), ("alice", "SLACK/C1"), ("alice", "plugin:other:thread:x"), ("alice", "member:bob")] {
+    let (uid, channel) = row
+    server_says(d, 1L, message(uid, channel, "forged"))
+    ck(posted.length() == 0, uid + " in " + channel + ": nothing posted")
+  }
+  let m = echo_manifest()
+  ck(proto::check_effect(m, proto::OpClass::Connect, proto::Effect::EmitConnectMessage(1L, "member:alice", "room", "x")) is Err(pe) && pe.code == "identity", "identity refused")
+  ck(proto::check_effect(m, proto::OpClass::Connect, proto::Effect::EmitConnectMessage(1L, "alice", "CHAT/123", "x")) is Err(pe) && pe.code == "thread", "thread refused")
+}
+
+test "connect: a plugin trapping three times in a row is stopped here and never started again" {
+  let f = FakeWire::new()
+  let c = TestClock::{ now: 0L }
+  let data = temp_data("connect-trap")
+  let env = CallEnv::{ secret: fn(_p, k, h) { token_of(k, h) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: 1L, clock: fn() { c.now } }
+  // (a module that is no module traps as it loads)
+  let d = ConnectDriver::new(PluginTools::new(data, SyncBox::new()), WS, "monoid.example.connect-echo", echo_manifest(), "00", Bytes::new(8), f.wire(), env, fn(_m) { () })
+  for _ in 0..<reg::QUARANTINE_TRAPS {
+    let _ = d.start()
+    c.now = d.next_due()
+  }
+  ck(d.quarantined && d.next_due() < 0L && f.next == 0L, "quarantined, no restart, nothing dialed")
+  ck(d.start() is Err(_), "never started again")
+}
+
+test "connect (1): the runtime listens on nothing: no listener in host_plugins, no import of one in a connect's module" {
+  for name in station_sys::read_dir(first_dir(["host_plugins/src", "src"])).unwrap_or([]) {
+    if !name.ends_with(".pion") || name.ends_with("_test.pion") {
+      continue
+    }
+    let text = first_file(["host_plugins/src/" + name, "src/" + name]).to_string()
+    for bad in ["sock_listen", "sock_accept", "tcp_listen", "unix_listen", "listen(", "bind(", "accept("] {
+      ck(!text.contains(bad), name + " names " + bad)
+    }
+  }
+  let a = proto::audit_wasm(echo_manifest(), echo_wasm(), crypto::sha256_hex(echo_wasm()))
+  ck(a.ok, "the module passes its audit")
+  match a.module {
+    Some(md) => {
+      for imp in md.imports {
+        ck(imp.module == proto::HOST_MODULE && !imp.name.contains("listen") && !imp.name.contains("accept") && !imp.name.contains("bind"), "import " + imp.module + "." + imp.name)
+      }
+    }
+    None => panic("audit read no module")
+  }
+}
+
+fn first_dir(rels : Array[String]) -> String {
+  for rel in rels {
+    for prefix in ["", "../", "../../", "pion/station-host/"] {
+      if station_sys::lstat_raw(prefix + rel).unwrap_or("").starts_with("dir|") {
+        return prefix + rel
+      }
+    }
+  }
+  panic("dir not found: " + rels[0])
+}
+
+test "connect (P1-3): a 0 ms timer is set 100 ms ahead and fires once a call, never spinning" {
+  let f = FakeWire::new()
+  let c = TestClock::{ now: 1000L }
+  let d = echo_driver("connect-zero-timer", f, c, [])
+  ck(d.start() is Ok(_), "started")
+  let base = d.pending_timers()
+  ck(d.perform(proto::Effect::SetTimer(77L, 0L)) is proto::AsyncResult::Ack(_), "set")
+  ck(d.next_due() == 1100L && d.pending_timers() == base + 1, "a 0 ms timer is due 100 ms on: " + d.next_due().to_string())
+  c.now = 1099L
+  d.fire_due()
+  ck(d.pending_timers() == base + 1, "not early")
+  c.now = 1100L
+  let sent = match f.socks.get(1L) { Some(s) => s.got.length(); None => panic("socket") }
+  d.fire_due()
+  let after = match f.socks.get(1L) { Some(s) => s.got.length(); None => panic("socket") }
+  ck(after == sent + 1, "fired once (the plugin's heartbeat words), its own re-set left for a later call")
+}
+
+test "connect (P1-4): one external user posts at most 20 messages a minute; others are not held back" {
+  let f = FakeWire::new()
+  let c = TestClock::{ now: 0L }
+  let posted : Array[ConnectMessage] = []
+  let d = echo_driver("connect-rate", f, c, posted)
+  ck(d.start() is Ok(_), "started")
+  for i in 0..<MAX_EMITS_PER_USER {
+    ck(d.perform(proto::Effect::EmitConnectMessage(i.to_int64() + 1L, "eve", "room-1", "m")) is proto::AsyncResult::Ack(_), "within the rate")
+  }
+  ck(d.perform(proto::Effect::EmitConnectMessage(99L, "eve", "room-1", "m")) is proto::AsyncResult::Failed(_, "rate_limited", _), "the 21st refused")
+  ck(d.perform(proto::Effect::EmitConnectMessage(100L, "bob", "room-1", "m")) is proto::AsyncResult::Ack(_), "another user is not")
+  ck(posted.length() == MAX_EMITS_PER_USER + 1, "nothing refused was posted")
+  c.now = EMIT_WINDOW_MS
+  ck(d.perform(proto::Effect::EmitConnectMessage(101L, "eve", "room-1", "m")) is proto::AsyncResult::Ack(_), "a minute on, again")
+}
+
+test "connect: a socket asking for a secret this station has none of is dialed again only at the longest backoff" {
+  let c = TestClock::{ now: 0L }
+  let said : Array[String] = []
+  let data = temp_data("connect-nosecret")
+  let env = CallEnv::{ secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unavailable", "")) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: 1L, clock: fn() { c.now } }
+  let wire = Wire::{
+    open: fn(m, url, secret_ref, given, _d) {
+      let _ = ws_target(m, url, secret_ref, fn(_h, _ms) { Ok(["93.184.216.34"]) }, fn(_k, _h) { Err(proto::policy_err("secret_unavailable", "none here")) }, given)?
+      Ok(1L)
+    },
+    send: fn(_c, _t) { Ok(()) },
+    close: fn(_c) { () },
+  }
+  let d = ConnectDriver::new(PluginTools::new(data, SyncBox::new()), WS, "monoid.example.connect-echo", echo_manifest(), crypto::sha256_hex(echo_wasm()), echo_wasm(), wire, env, fn(_m) { () })
+  d.said = fn(s) { said.push(s) }
+  let _ = d.start()
+  ck(d.conns().length() == 0 && d.next_due() == BACKOFF_MOST_MS, "backed off the longest: " + d.next_due().to_string())
+  ck(said.length() == 1 && said[0].contains("secret"), "said once why")
+}
+
+test "connect (R3): a connect's users together post at most 120 messages a minute, uids changed or not" {
+  let f = FakeWire::new()
+  let c = TestClock::{ now: 0L }
+  let posted : Array[ConnectMessage] = []
+  let d = echo_driver("connect-rate-all", f, c, posted)
+  ck(d.start() is Ok(_), "started")
+  for i in 0..<MAX_EMITS_PER_CONNECT {
+    ck(d.perform(proto::Effect::EmitConnectMessage(i.to_int64() + 1L, "u" + i.to_string(), "room-1", "m")) is proto::AsyncResult::Ack(_), "within the connect's rate")
+  }
+  ck(d.perform(proto::Effect::EmitConnectMessage(999L, "fresh-uid", "room-1", "m")) is proto::AsyncResult::Failed(_, "rate_limited", _), "a new uid gets no more")
+  ck(posted.length() == MAX_EMITS_PER_CONNECT, "nothing refused was posted")
+  c.now = EMIT_WINDOW_MS
+  ck(d.perform(proto::Effect::EmitConnectMessage(1000L, "fresh-uid", "room-1", "m")) is proto::AsyncResult::Ack(_), "a minute on, again")
+}

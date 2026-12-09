@@ -185,6 +185,24 @@ test("a person's own devices: an admin puts in only their first; one put in unde
   assert.equal(s.devices.get(again.hex)?.own, true);
 });
 
+test("a device moved to another person's name is not kept theirs: own is kept only for the same person with the same key", () => {
+  const w = workspace();
+  let s = w.state;
+  const step = (kind: string, body: unknown, by: Key) => (s = apply(s, signed(after(s, kind, body), by), 2000));
+  // bob (an admin) relabels alice's own device, its key unchanged: still hers.
+  step("device", { id: w.alice.base.hex, sub: "alice", kind: "app", label: "alice's phone", sign_key: w.alice.signer.id }, w.bob.signer);
+  assert.equal(s.devices.get(w.alice.base.hex)?.own, true);
+  // bob moves his own device, its id and key unchanged, to alice's name (the owner): in the lock, not hers.
+  step("device", { id: w.bob.base.hex, sub: "alice", kind: "app", label: "alice?", sign_key: w.bob.signer.id }, w.bob.signer);
+  assert.equal(s.devices.get(w.bob.base.hex)?.sub, "alice");
+  assert.equal(s.devices.get(w.bob.base.hex)?.own, false);
+  // What it signs changes nothing an owner's own device would: no owner made, the lock not turned off.
+  step("member", { sub: "bob", email: "b@x", role: "owner" }, w.bob.signer);
+  assert.equal(s.members.get("bob")?.role, "admin");
+  step("disable", {}, w.bob.signer);
+  assert.equal(s.disabled, false);
+});
+
 test("an entry follows the head it names, signed as it is", () => {
   const w = workspace();
   const e = signed(after(w.state, "station", { key: ed().hex, name: "new" }), w.alice.signer);
@@ -370,7 +388,11 @@ test("a station is pinned by any of its owner's devices the lock names now, not 
   const other = stationData(w, w.stations[1]!.hex);
   assert.equal(lockRoute(other, "POST", [], Buffer.from(JSON.stringify({ entries: [w.first, added, station] })), from({ base: ed() }, "owner"))[0], 409);
   const bobs = { sub: "bob", email: "", name: "", role: "admin", workspace: WS, device: endpoint, lockDevice: { base: w.bob.base.hex, proof: w.bob.base.sign(endpointBytes(WS, endpoint)) } };
-  assert.equal(lockRoute(other, "POST", [], Buffer.from(JSON.stringify({ entries: [w.first, added, station] })), bobs)[0], 403);
+  const notOwner = lockRoute(other, "POST", [], Buffer.from(JSON.stringify({ entries: [w.first, added, station] })), bobs);
+  assert.deepEqual(notOwner, [403, { error: "only the workspace's owner turns its lock on", errorCode: { key: "station.refused.lock.ownerTurnsOn" } }]);
+  // (an owner by the cloud's word, an admin by the lock's: the lock is brought by its owner)
+  const notOwnerInLock = lockRoute(other, "POST", [], Buffer.from(JSON.stringify({ entries: [w.first, added, station] })), { ...bobs, role: "owner" });
+  assert.deepEqual(notOwnerInLock, [403, { error: "the lock is brought by its owner", errorCode: { key: "station.refused.lock.ownerBrings" } }]);
   assert.equal(other.locked(), null);
 });
 
@@ -891,7 +913,7 @@ test("joining a locked workspace: the plane's frame comes before the join's answ
   assert.equal(cloud.leftOut(WS), null);
 });
 
-test("over the stations' own transport: a station the control plane stuffs in is refused, the lock's stations level each other", async () => {
+test("over the stations' own transport: a station the control plane stuffs in is refused, and a station of the lock brings another nothing of a chain that did not move", async () => {
   const { memoryMesh } = await import("./memory-mesh.ts");
   const { PEER_ALPN, peerCall, servePeer } = await import("../src/mesh/peer.ts");
   const { syncWith } = await import("../src/mesh/lock-sync.ts");
@@ -938,11 +960,18 @@ test("over the stations' own transport: a station the control plane stuffs in is
     const sourceCall = peerCall(source!, sourceCloud, at);
     assert.deepEqual(await sourceCall(target!.id(), WS, { method: "describe" }), { ran: "describe", for: source!.id() });
     assert.deepEqual(ran, [source!.id()], "nothing ran for the intruder");
-    // The target is behind: the source brings it level.
+    // The target is behind, and the source does as a station from before did (or one that would put in what the
+    // cloud's CAS never ordered): asked, the target says nothing of its chain, takes nothing put or offered, and its
+    // chain is as it was. The control plane alone brings it that entry (cloud/presence.ts).
     const more = signed(after(sourceCloud.locked()!.state!, "member", { sub: "bob", email: "b@x", role: "member" }), alice.signer);
     sourceCloud.takeLock([more]);
+    assert.deepEqual(await sourceCall(target!.id(), WS, { method: "lock.kept" }), { seq: -1, hash: null, genesis: null, hashes: [] });
+    assert.deepEqual(await sourceCall(target!.id(), WS, { method: "lock.head" }), { seq: -1, hash: null });
+    await assert.rejects(sourceCall(target!.id(), WS, { method: "lock.offer", entries: [more] }), /kept level through the control plane/);
+    await assert.rejects(sourceCall(target!.id(), WS, { method: "lock.put", entries: [more] }), /kept level through the control plane/);
     await syncWith(sourceCloud, sourceCall, target!.id());
-    assert.equal(targetCloud.locked()?.state?.seq, 1);
+    assert.equal(targetCloud.locked()?.state?.seq, 0, "nothing taken from a station");
+    assert.equal(targetCloud.lockKept().length, 1, "nothing kept aside");
   } finally {
     await Promise.all([target!.close(), source!.close(), intruder!.close()]);
   }
@@ -978,7 +1007,7 @@ test("a hello bringing its person's own lock is let in on it where its member bo
   assert.throws(() => inLockBringing(cloud, admitted(phone.base), "member", endpoint, { lock: { person: before } }), LockRefusal);
   // The station says what it knows, for a device to ask before it writes such an entry.
   const viewer = admitted(first.base).viewer;
-  assert.deepEqual((lockRoute(cloud, "GET", [], Buffer.alloc(0), viewer)[1] as { takes: string[] }).takes, ["person"]);
+  assert.deepEqual((lockRoute(cloud, "GET", [], Buffer.alloc(0), viewer)[1] as { takes: string[] }).takes, ["person", "settings"]);
   // Told a device was taken off before anyone brings the chain, and after a restart it remembers.
   const next = [...chain];
   entry(next, "device", { key: phone.key.id, id: phone.base.hex, label: "phone" }, first.key);

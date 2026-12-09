@@ -11,6 +11,7 @@ import "json"
 import "proc"
 import "sql_db"
 import "station_common"
+import "station_drivers"
 import "station_store"
 import "station_sys"
 
@@ -93,16 +94,14 @@ fn read_profile_status_map(data : String) -> Map[String, base_codec::Json] {
   map
 }
 
-fn save_profile_check(data : String, id : String, check : base_codec::Json, now : Int64) -> Unit {
-  match sql_db::Db::attach(data + "/stillfail.db") {
+fn save_profile_check(data : String, id : String, check : base_codec::Json, now : Int64, ticket~ : Int64 = 0L, started_at~ : Int64 = 0L) -> base_codec::Json {
+  match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
     Ok(db) => {
-      let _ = db.run(
-        "INSERT INTO profile_status(profile, check_json, checked_at) VALUES(?1, ?2, ?3) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json, checked_at=excluded.checked_at",
-        [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(check)), base_codec::json_int64(now)],
-      )
+      let saved = host_sessions::keep_profile_check_at(db, id, check, now, ticket=ticket, started_at=started_at)
       db.close()
+      saved
     }
-    Err(_) => ()
+    Err(_) => check
   }
 }
 
@@ -257,17 +256,31 @@ fn compute_profile_fp(w : World, data : String, profile : base_codec::Json) -> S
   crypto::sha256_hex((toml + "\n" + env_s).to_bytes())
 }
 
-fn validate_config_put(cfg : base_codec::Json) -> Result[Unit, String] {
-  match cfg { Obj(_) => (); _ => return Err("config must be an object") }
-  match base_codec::json_get(cfg, "tools") {
-    Some(tools) => match base_codec::json_get(tools, "access") {
-      Some(Str(v)) if v == "all" || v == "none" || v == "read" || v == "write" => ()
-      Some(Null) | None => ()
-      _ => return Err("invalid tools.access value")
-    }
-    None => ()
+fn validate_config_put_with_services(cfg : base_codec::Json, services : Array[String]) -> Result[Unit, String] {
+  station_drivers::check_config(cfg, services=services)
+}
+
+fn handle_config_put_request(
+  raw : String,
+  write_whole : (Array[(String, base_codec::Json)]) -> Result[Unit, String],
+  on_written : () -> Unit,
+) -> host_http::Reply {
+  let parsed = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return parts_err(400, "invalid JSON") }
+  match validate_config_put(parsed) {
+    Err(e) => return parts_err(400, e)
+    Ok(_) => ()
   }
-  Ok(())
+  // (written whole in config.json's turn: no other writer of this process loses its change meanwhile)
+  let whole = match parsed { Obj(f) => f; _ => return parts_err(400, "invalid config") }
+  if write_whole(whole).is_err() {
+    return parts_err(500, "cannot write config.json")
+  }
+  on_written()
+  parts_json_ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+}
+
+fn validate_config_put(cfg : base_codec::Json) -> Result[Unit, String] {
+  validate_config_put_with_services(cfg, ["colab"])
 }
 
 fn register_admin_parts(
@@ -372,30 +385,26 @@ fn register_admin_parts(
   routes.pattern("POST", "/parts/route/profiles/:id/check", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
     let id = http::url_decode(req.path.split("/")[4].replace("+", "%2B"))
     host_http::Handler::Later(fn(_ : json::JsonValue, done : host_http::Pending) -> Unit {
-      submit_or_503(pool, AdminTask::CheckProfile(id, done), done)
+      submit_or_503(pool, AdminTask::CheckProfile(id, assets, share, done), done)
     })
   }))
 
   routes.add("POST", "/parts/ask/config.put", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
     host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
-      let parsed = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return parts_err(400, "invalid JSON") }
-      match validate_config_put(parsed) {
-        Err(e) => return parts_err(400, e)
-        Ok(_) => ()
-      }
-      // (written whole in config.json's turn: no other writer of this process loses its change meanwhile)
-      let whole = match parsed { Obj(f) => f; _ => return parts_err(400, "invalid config") }
-      let written = host_upkeep::update_config(w, data, fn(cfg : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
-        cfg.clear()
-        for kv in whole { cfg.push(kv) }
-        Ok(true)
-      })
-      if written.is_err() {
-        return parts_err(500, "cannot write config.json")
-      }
-      // (what is shared may have changed with it: the share actor brings it in line)
-      match share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::Changed) }; None => () }
-      parts_json_ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+      handle_config_put_request(
+        raw,
+        fn(whole : Array[(String, base_codec::Json)]) -> Result[Unit, String] {
+          host_upkeep::update_config(w, data, fn(cfg : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+            cfg.clear()
+            for kv in whole { cfg.push(kv) }
+            Ok(true)
+          })
+        },
+        fn() -> Unit {
+          // (what is shared may have changed with it: the share actor brings it in line)
+          match share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::Changed) }; None => () }
+        },
+      )
     })
   }))
 
@@ -519,7 +528,7 @@ fn register_admin_parts(
       if !fs_mkdir_p(w, ws_dir) {
         return parts_err(500, "cannot create session workspace")
       }
-      match sql_db::Db::attach(data + "/stillfail.db") {
+      match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
         Ok(db) => {
           let ins = db.run(
             "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,workspace,token,created_at,last_active_at) VALUES(?1,'ember',?1,'',?2,?3,?4,?5,?6,?7,?8,?8)",

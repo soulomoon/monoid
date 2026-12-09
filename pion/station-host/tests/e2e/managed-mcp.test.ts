@@ -7,7 +7,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -180,22 +181,59 @@ test("managed MCP servers: a shared stdio server's tools reach both stations' ch
     };
     assert.match(await given("its chat told", told, detail), /lin@example.com approved MCP server change \(upsert "extra"\): applied\./);
 
-    // An owner adds a server whose command dies at once: tried again, then given up as failed.
-    const put = await adminCall(ownerA, "PUT", "/mcp-servers", { "content-type": "application/json" }, json({ servers: { dead: { command: "/bin/false" }, old: { type: "sse", url: "http://127.0.0.1:9/sse" }, mine: null } }));
-    assert.equal(put.status, 200, put.body);
-    const after = JSON.parse(put.body).servers as any[];
-    assert.deepEqual(after.map((s) => s.name), ["dead", "extra", "old", "tools"]);
-    // (a legacy HTTP+SSE server, which this station does not serve: failed at once, never tried again)
-    const old = await given("the SSE server failed", async () => (await servers(ownerA)).find((s) => s.name === "old" && s.status === "failed"), detail);
-    assert.match(old.error, /type: sse/);
-    assert.ok(JSON.parse(readJsonText(a.data)).mcpServers.tools.env.TOKEN === "supersecretvalue", "config.json keeps the secret the masked view hid");
-    const dead = await given("given up", async () => (await servers(ownerA)).find((s) => s.name === "dead" && s.status === "failed"), detail, 60_000);
-    assert.match(dead.error, /exited with code 1/);
-    // Reloaded by an owner: tried again from the start.
-    const reload = await adminCall(ownerA, "POST", "/mcp-servers/dead/reload");
-    assert.equal(reload.status, 200, reload.body);
-    assert.equal(JSON.parse(reload.body).servers.find((s: any) => s.name === "dead").status, "connecting");
-    assert.equal((await adminCall(ownerA, "POST", "/mcp-servers/nope/reload")).status, 404);
+    // A real legacy HTTP+SSE MCP server on loopback for end-to-end verification alongside unreachable SSE & dead stdio.
+    let sseStream: ServerResponse | null = null;
+    const sseSrv = createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/sse") {
+        sseStream = res;
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write("event: endpoint\ndata: /sse/post\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/sse/post") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const m = JSON.parse(Buffer.concat(chunks).toString());
+          res.writeHead(202).end();
+          if (m.id === undefined || !sseStream) return;
+          const result =
+            m.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "sse", version: "1" } }
+            : m.method === "tools/list" ? { tools: [{ name: "hello", description: "SSE hello", inputSchema: { type: "object", properties: {} } }] }
+            : m.method === "tools/call" ? { content: [{ type: "text", text: "from-sse" }] }
+            : {};
+          sseStream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: m.id, result })}\n\n`);
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => sseSrv.listen(0, "127.0.0.1", r));
+    const sseUrl = `http://127.0.0.1:${(sseSrv.address() as AddressInfo).port}/sse`;
+    try {
+      // An owner adds a server whose command dies at once, a live legacy SSE server, and an unreachable SSE server.
+      const put = await adminCall(ownerA, "PUT", "/mcp-servers", { "content-type": "application/json" }, json({ servers: { dead: { command: "/bin/false" }, liveSse: { type: "sse", url: sseUrl }, old: { type: "sse", url: "http://127.0.0.1:9/sse" }, mine: null } }));
+      assert.equal(put.status, 200, put.body);
+      const after = JSON.parse(put.body).servers as any[];
+      assert.deepEqual(after.map((s) => s.name), ["dead", "extra", "liveSse", "old", "tools"]);
+      await given("live legacy SSE server ready", async () => ready(await servers(ownerA), "liveSse"), detail);
+      const sseReply = await mcpCall(chatA.port, chatA.token, 8, "tools/call", { name: "liveSse__hello", arguments: {} });
+      assert.deepEqual(sseReply.result, { content: [{ type: "text", text: "from-sse" }] });
+      assert.ok(JSON.parse(readJsonText(a.data)).mcpServers.tools.env.TOKEN === "supersecretvalue", "config.json keeps the secret the masked view hid");
+      // Both unreachable legacy SSE (`old`) and crashing stdio (`dead`) retry with backoff and are given up as `failed`.
+      const old = await given("unreachable SSE server failed", async () => (await servers(ownerA)).find((s) => s.name === "old" && s.status === "failed"), detail, 60_000);
+      assert.ok(old.error && !/not served/i.test(old.error), `expected real connection error, got: ${old.error}`);
+      const dead = await given("given up", async () => (await servers(ownerA)).find((s) => s.name === "dead" && s.status === "failed"), detail, 60_000);
+      assert.match(dead.error, /exited with code 1/);
+      // Reloaded by an owner: tried again from the start.
+      const reload = await adminCall(ownerA, "POST", "/mcp-servers/dead/reload");
+      assert.equal(reload.status, 200, reload.body);
+      assert.equal(JSON.parse(reload.body).servers.find((s: any) => s.name === "dead").status, "connecting");
+      assert.equal((await adminCall(ownerA, "POST", "/mcp-servers/nope/reload")).status, 404);
+    } finally {
+      sseSrv.closeAllConnections();
+      sseSrv.close();
+    }
   } finally {
     await owner.close();
     await member.close();

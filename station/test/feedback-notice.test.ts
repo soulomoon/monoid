@@ -80,6 +80,7 @@ test("a failure notice reported: the turn, the agent, versions, variables' names
     assert.equal((await ask(admin, member, `/threads/${chat.id}/report`, { n: calm }))[0], 404);
     assert.equal((await ask(admin, member, `/threads/${chat.id}/report`, { n: 1 }))[0], 404);
     assert.equal((await ask(admin, member, `/threads/${chat.id}/report`, {}))[0], 400);
+    assert.deepEqual(await ask(admin, member, `/threads/${chat.id}/report`, { n: "x" }), [400, { error: "n must be an integer", errorCode: { key: "station.admin.badN" } }]);
     assert.equal((await ask(admin, member, `/threads/999/report`, { n: notice }))[0], 404);
     assert.equal(sent.length, 2);
   } finally {

@@ -1,10 +1,31 @@
+import "base_codec"
 import "host_runtime"
+import "host_upkeep"
+import "net"
+import "proc"
+import "sql_db"
+import "station_common"
 import "station_drivers"
 import "station_sys"
 
-// GitHub Copilot (`copilot`) host driver (`copilot->cursor` wire hosting).
-// Reuses `station_drivers::build_copilot_launch` / `resolve_copilot_token` and
-// `run_cursor_bridge_turn` (`parse_cursor::Session`).
+// GitHub Copilot (`copilot`) host driver (`copilot->cursor` wire hosting) and
+// model discovery (`station/src/agents/copilot.ts` `models()`):
+// - Local profiles query `@microsoft/copilot-sdk` via `copilot-bridge.mjs --models`
+//   (token on stdin, scrubbed env, exclusively created `<data>/run/copilot-models-*`
+//   temp home cleaned up on exit/timeout, exclusive per-child pipes with cancel +
+//   deadline), falling back to `GET /models` on missing SDK or non-auth errors
+//   (never falling back on 401/403).
+// - Borrowed profiles stay strictly in memory (never spawning a child bridge):
+//   query `GET /meta` with `copilot-integration-id: copilot-sdk` and
+//   `copilot-harness-id: copilot-sdk`, renewing the lease once on 401, and fall
+//   back in-memory to `GET /models` on non-auth failures.
+
+let COPILOT_DEFAULT_API : String = "https://api.githubcopilot.com"
+
+struct CopilotLease {
+  token : String
+  api : String
+}
 
 fn find_copilot_sdk(w : World, data : String) -> Option[String] {
   for cand in station_drivers::copilot_sdk_candidates(data, "/") {
@@ -13,6 +34,23 @@ fn find_copilot_sdk(w : World, data : String) -> Option[String] {
     }
   }
   None
+}
+
+fn copilot_bridge_path(w : World, data : String, assets : String) -> String {
+  match env_get(w, "STILLFAIL_COPILOT_BRIDGE") {
+    Some(p) if p.trim() != "" => return p.trim()
+    _ => ()
+  }
+  if assets != "" {
+    if fs_exists(w, assets + "/copilot-bridge.mjs") {
+      return assets + "/copilot-bridge.mjs"
+    }
+    if fs_exists(w, assets + "/agents/copilot-bridge.mjs") {
+      return assets + "/agents/copilot-bridge.mjs"
+    }
+  }
+  let _ = data
+  ""
 }
 
 fn read_copilot_token(profile : station_drivers::Profile) -> Option[String] {
@@ -39,6 +77,599 @@ fn run_copilot_turn(
   prompt : String,
   stop : host_runtime::CancelToken,
   input : RunnerInput,
+  fail_kind : Array[TurnFailKind] = [],
 ) -> Result[Unit, String] {
-  run_cursor_bridge_turn(w, spec, prompt, stop, input, "Copilot")
+  run_cursor_bridge_turn(w, spec, prompt, stop, input, "Copilot", fail_kind=fail_kind)
+}
+
+fn copilot_rm_tree(path : String) -> Unit {
+  if path == "" || path == "/" { return }
+  match station_sys::read_dir(path) {
+    Some(entries) => {
+      for name in entries {
+        if name == "." || name == ".." { continue }
+        let full = path + "/" + name
+        match station_sys::lstat_raw(full) {
+          Some(st) if st.starts_with("dir|") => copilot_rm_tree(full)
+          _ => { let _ = station_sys::unlink(full) }
+        }
+      }
+      let _ = station_sys::rmdir(path)
+    }
+    None => {
+      let _ = station_sys::unlink(path)
+    }
+  }
+}
+
+fn copilot_make_exclusive_temp_home_at(run_dir : String, name : String) -> Result[String, String] {
+  if !station_sys::mkdir_p(run_dir) {
+    return Err("cannot create run dir for Copilot SDK")
+  }
+  let cand = run_dir + "/" + name
+  if station_sys::mkdir_exclusive(cand) {
+    Ok(cand)
+  } else {
+    Err("temp home already exists: " + cand)
+  }
+}
+
+fn copilot_make_exclusive_temp_home(data : String) -> Result[String, String] {
+  let run_dir = data + "/run"
+  if !station_sys::mkdir_p(run_dir) {
+    return Err("cannot create run dir for Copilot SDK")
+  }
+  let mut attempt = 0
+  while attempt < 8 {
+    let suffix = match station_sys::random_hex(8) {
+      Ok(h) if h != "" => h
+      _ => clock_monotonic_us().to_string() + "-" + attempt.to_string()
+    }
+    match copilot_make_exclusive_temp_home_at(run_dir, "copilot-models-" + suffix) {
+      Ok(dir) => return Ok(dir)
+      Err(_) => attempt = attempt + 1
+    }
+  }
+  Err("cannot create exclusive temp home for Copilot SDK")
+}
+
+fn is_json_ws(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// Parses `/"status"\s*:\s*(\d{3})/` from Copilot SDK error text (`station/src/agents/copilot.ts:138-140`),
+/// tolerating arbitrary JSON whitespace around `:`, plus `HTTP 401`/`HTTP 403` fallback.
+fn copilot_sdk_http_status(msg : String) -> Option[Int] {
+  let bytes = msg.to_bytes()
+  let n = bytes.length()
+  let needle = "\"status\"".to_bytes()
+  let mut i = 0
+  while i + needle.length() < n {
+    let mut matched = true
+    for j in 0..<needle.length() {
+      let c = bytes[i + j].to_int() & 0xFF
+      let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+      if lc != (needle[j].to_int() & 0xFF) {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      let mut k = i + needle.length()
+      while k < n && is_json_ws(bytes[k].to_int() & 0xFF) { k = k + 1 }
+      if k < n && (bytes[k].to_int() & 0xFF) == 58 {
+        k = k + 1
+        while k < n && is_json_ws(bytes[k].to_int() & 0xFF) { k = k + 1 }
+        if k + 3 <= n {
+          let d0 = (bytes[k].to_int() & 0xFF) - 48
+          let d1 = (bytes[k + 1].to_int() & 0xFF) - 48
+          let d2 = (bytes[k + 2].to_int() & 0xFF) - 48
+          let after_digit = k + 3 < n && (bytes[k + 3].to_int() & 0xFF) >= 48 && (bytes[k + 3].to_int() & 0xFF) <= 57
+          if d0 >= 0 && d0 <= 9 && d1 >= 0 && d1 <= 9 && d2 >= 0 && d2 <= 9 && !after_digit {
+            return Some(d0 * 100 + d1 * 10 + d2)
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  let lower = station_common::ascii_lower(msg)
+  if lower.contains("http 401") || lower.contains("status: 401") { return Some(401) }
+  if lower.contains("http 403") || lower.contains("status: 403") { return Some(403) }
+  None
+}
+
+fn copilot_sdk_is_auth_error(msg : String, status : Option[Int]) -> Bool {
+  status == Some(401) || status == Some(403) || station_common::ascii_lower(msg).contains("not authenticated")
+}
+
+fn copilot_has_catalog_shape(body : base_codec::Json) -> Bool {
+  match body {
+    base_codec::Json::Arr(_) => true
+    _ => {
+      match base_codec::json_get(body, "models") {
+        Some(models_obj) => if station_drivers::json_get_arr(models_obj, "data").is_some() { return true }
+        None => ()
+      }
+      station_drivers::json_get_arr(body, "data").is_some()
+    }
+  }
+}
+
+fn copilot_models_env(
+  station_env : Array[(String, String)],
+  profile : station_drivers::Profile,
+  sdk : String,
+  os_name~ : String = station_sys::os_name(),
+) -> Array[(String, String)] {
+  station_drivers::copilot_clean_env(station_env, [], profile, "/", "model-discovery", sdk, None, os_name)
+}
+
+/// Unified bounded pipe drain for a one-shot bridge child: drains stdout and stderr until
+/// both hit EOF under `stop` cancellation and `deadline_us` (never reaping the leader before
+/// `with_child_status` kills the entire process tree).
+fn copilot_bounded_drain(
+  stop : host_runtime::CancelToken,
+  deadline_us : Int64,
+  timeout_ms : Int64,
+  read_out : (Int) -> Result[proc::ReadChunk, String],
+  read_err : (Int) -> Result[proc::ReadChunk, String],
+) -> Result[(String, String), String] {
+  let mut stdout_str = ""
+  let mut stderr_str = ""
+  let mut out_eof = false
+  let mut err_eof = false
+  while !(out_eof && err_eof) {
+    if host_runtime::cancelled(stop) {
+      return Err("Copilot SDK listModels cancelled")
+    }
+    let rem_ms = (deadline_us - clock_monotonic_us()) / 1000L
+    if rem_ms <= 0L {
+      return Err("Copilot SDK listModels timed out after " + timeout_ms.to_string() + "ms")
+    }
+    let wait_ms = if rem_ms > 25L { 25 } else { rem_ms.to_int() }
+    if !err_eof {
+      let err_wait = if out_eof { wait_ms } else { 0 }
+      match read_err(err_wait) {
+        Ok(Data(b)) => if stderr_str.length() < 262144 { stderr_str = stderr_str + b.to_string() }
+        Ok(Eof) => err_eof = true
+        Ok(Timeout) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    if !out_eof {
+      match read_out(wait_ms) {
+        Ok(Data(b)) => if stdout_str.length() < 4194304 { stdout_str = stdout_str + b.to_string() }
+        Ok(Eof) => out_eof = true
+        Ok(Timeout) => ()
+        Err(e) => return Err(e)
+      }
+    }
+  }
+  Ok((stdout_str, stderr_str))
+}
+
+/// Runs the one-shot `copilot-bridge.mjs --models` child with exclusive per-child pipes,
+/// station-owned Node on `PATH`, and a single `CancelToken` + monotonic `deadline` lifecycle.
+/// `with_child_status` kills the entire process group / Windows Job Object BEFORE reaping
+/// the leader, ensuring zero surviving grandchildren on success, cancel, or timeout.
+pub fn copilot_run_bridge_proc(
+  w : World,
+  stop : host_runtime::CancelToken,
+  node_exec : String,
+  bridge_path : String,
+  cwd : String,
+  env_pairs : Array[(String, String)],
+  stdin_line : String,
+  timeout_ms : Int64,
+) -> Result[(Int, String, String), String] {
+  let effective_env : Array[(String, String)] = []
+  for pair in env_pairs {
+    effective_env.push(pair)
+  }
+  let base_path = env_get(w, "PATH").unwrap_or("")
+  host_upkeep::apply_own_nodes_to_env(effective_env, base_path, cwd, station_sys::os_name(), station_sys::arch_name())
+  let env_map : Map[String, String] = Map::new()
+  for pair in effective_env {
+    env_map.set(pair.0, pair.1)
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    cwd: cwd,
+    env_set: env_map,
+    clear_env: true,
+  }
+  let watch_ms = if timeout_ms > 2147483647L { 2147483647 } else if timeout_ms < 1L { 1 } else { timeout_ms.to_int() }
+  let mut drained_io : Result[(String, String), String] = Err("Copilot SDK bridge did not run")
+  let mut stdin_err : Option[String] = None
+  let waited = host_runtime::with_child_status(w, [node_exec, bridge_path, "--models"], opts, fn(child : proc::Child) -> Result[Unit, String] {
+    let finished = host_runtime::CancelToken::new()
+    let fd = host_runtime::subscribe(stop)
+    if fd < 0 {
+      drained_io = Err("cannot register copilot bridge cancel")
+      return Err("cannot register copilot bridge cancel")
+    }
+    let tree = host_runtime::child_tree(child)
+    let ready : Channel[Bool] = Channel::new(1)
+    let deadline_us = clock_monotonic_us() + timeout_ms * 1000L
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, finished)
+        match opened {
+          Err(_) => { let _ = ready.send(false) }
+          Ok(r) => {
+            let ok = r.add(w, fd, 1, net::EV_READ)
+            let _ = ready.send(ok)
+            if ok {
+              let _ = r.wait(w, watch_ms)
+              if !host_runtime::cancelled(finished) {
+                tree.kill()
+              }
+            }
+            r.close(w)
+          }
+        }
+      })
+      if ready.recv() != Some(true) {
+        drained_io = Err("cannot watch copilot bridge cancellation")
+      } else {
+        match write_line(w, child, stdin_line) {
+          Ok(_) => ()
+          Err(e) => {
+            if host_runtime::cancelled(stop) {
+              drained_io = Err("Copilot SDK listModels cancelled")
+              host_runtime::cancel(finished)
+              return
+            }
+            if clock_monotonic_us() >= deadline_us {
+              drained_io = Err("Copilot SDK listModels timed out after " + timeout_ms.to_string() + "ms")
+              host_runtime::cancel(finished)
+              return
+            }
+            stdin_err = Some(e)
+          }
+        }
+        proc::child_close_stdin(w, child)
+        drained_io = copilot_bounded_drain(
+          stop,
+          deadline_us,
+          timeout_ms,
+          fn(ms : Int) -> Result[proc::ReadChunk, String] { proc::child_read_stdout_timeout(w, child, 65536, ms) },
+          fn(ms : Int) -> Result[proc::ReadChunk, String] { proc::child_read_stderr_timeout(w, child, 65536, ms) },
+        )
+      }
+      host_runtime::cancel(finished)
+    })
+    tree.close()
+    host_runtime::unsubscribe(w, stop, fd)
+    match drained_io {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
+    }
+  })
+  match (drained_io, waited) {
+    (Ok((out_s, err_s)), Ok(status)) => {
+      let code = match status {
+        Exited(c) => c
+        _ => 1
+      }
+      match stdin_err {
+        Some(e) if code == 0 => Err("Copilot SDK bridge stdin write failed: " + e)
+        _ => Ok((code, out_s, err_s))
+      }
+    }
+    (Err(e), _) => Err(e)
+    (Ok(_), Err(e)) => Err(e)
+  }
+}
+
+fn copilot_parse_sdk_output(exit_code : Int, stdout_str : String, stderr_str : String) -> Result[Array[String], (Bool, String)] {
+  let mut last_line = ""
+  for raw_line in stdout_str.split("\n") {
+    let trimmed = raw_line.trim()
+    if trimmed != "" {
+      last_line = trimmed
+    }
+  }
+  if last_line != "" {
+    match base_codec::json_parse(last_line) {
+      Ok(parsed) => {
+        match base_codec::json_get(parsed, "models") {
+          Some(base_codec::Json::Arr(arr)) => return Ok(station_drivers::copilot_chat_models(base_codec::Json::Arr(arr)))
+          _ => ()
+        }
+        match station_common::json_str_field(parsed, "error") {
+          Some(err_msg) => {
+            let st = copilot_sdk_http_status(err_msg)
+            let auth = copilot_sdk_is_auth_error(err_msg, st)
+            let detail = match st {
+              Some(code) => code.to_string()
+              None => err_msg
+            }
+            return Err((auth, detail))
+          }
+          None => ()
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  let err_msg = if exit_code != 0 {
+    "Copilot SDK bridge exited (" + exit_code.to_string() + ")"
+  } else if stderr_str.trim() != "" {
+    stderr_str.trim()
+  } else {
+    "Copilot SDK returned no model list"
+  }
+  let st = copilot_sdk_http_status(err_msg)
+  let auth = copilot_sdk_is_auth_error(err_msg, st)
+  let detail = match st {
+    Some(code) => code.to_string()
+    None => err_msg
+  }
+  Err((auth, detail))
+}
+
+fn copilot_sdk_models_with(
+  data : String,
+  node_exec : String,
+  bridge_path : String,
+  sdk : String,
+  profile : station_drivers::Profile,
+  token : String,
+  api_override : Option[String],
+  station_env : Array[(String, String)],
+  timeout_ms : Int64,
+  run_bridge : (String, String, String, Array[(String, String)], String, Int64) -> Result[(Int, String, String), String],
+) -> Result[Array[String], (Bool, String)] {
+  let tmp_home = match copilot_make_exclusive_temp_home(data) {
+    Ok(d) => d
+    Err(e) => return Err((false, e))
+  }
+  let env_pairs = copilot_models_env(station_env, profile, sdk)
+  let payload_fields : Array[(String, base_codec::Json)] = [
+    ("token", base_codec::json_str(token)),
+    ("home", base_codec::json_str(tmp_home)),
+  ]
+  match api_override {
+    Some(a) if a != "" => payload_fields.push(("api", base_codec::json_str(a)))
+    _ => ()
+  }
+  let stdin_line = base_codec::json_stringify(base_codec::json_obj(payload_fields)) + "\n"
+  let ran = run_bridge(node_exec, bridge_path, data, env_pairs, stdin_line, timeout_ms)
+  copilot_rm_tree(tmp_home)
+  match ran {
+    Ok((exit_code, stdout_str, stderr_str)) => copilot_parse_sdk_output(exit_code, stdout_str, stderr_str)
+    Err(e) => Err((false, e))
+  }
+}
+
+fn copilot_borrowed_models_with(
+  profile : station_drivers::Profile,
+  api_override : Option[String],
+  lend : (station_drivers::Profile, Option[String]) -> Result[CopilotLease, String],
+  http_get : (String, Array[(String, String)]) -> Result[(Int, String), String],
+) -> Result[Array[String], String] {
+  let mut lease = lend(profile, None)?
+  let mut renewed = false
+  let fetch_with_lease = fn(path : String, extra_headers : Array[(String, String)]) -> Result[(Int, String), String] {
+    let send = fn(l : CopilotLease) -> Result[(Int, String), String] {
+      let base = match api_override {
+        Some(a) if a != "" => a
+        _ => if l.api != "" { l.api } else { COPILOT_DEFAULT_API }
+      }
+      let hdrs : Array[(String, String)] = [
+        ("authorization", "Bearer " + l.token),
+        ("accept", "application/json"),
+      ]
+      for h in extra_headers {
+        hdrs.push(h)
+      }
+      http_get(base + path, hdrs)
+    }
+    let mut ans = send(lease)?
+    if ans.0 == 401 && !renewed {
+      renewed = true
+      lease = lend(profile, Some(lease.token))?
+      ans = send(lease)?
+    }
+    Ok(ans)
+  }
+
+  match fetch_with_lease("/meta", [("copilot-integration-id", "copilot-sdk"), ("copilot-harness-id", "copilot-sdk")]) {
+    Ok((st, _)) if st == 401 || st == 403 => return Err("GitHub Copilot models: " + st.to_string())
+    Ok((st, body_str)) if st >= 200 && st < 300 => {
+      match base_codec::json_parse(body_str) {
+        Ok(body) if copilot_has_catalog_shape(body) => return Ok(station_drivers::copilot_chat_models(body))
+        _ => ()
+      }
+    }
+    Ok(_) => ()
+    Err(_) => ()
+  }
+
+  let (st, body_str) = fetch_with_lease("/models", [("copilot-integration-id", "vscode-chat")])?
+  if st < 200 || st >= 300 {
+    return Err("GitHub Copilot models: " + st.to_string())
+  }
+  match base_codec::json_parse(body_str) {
+    Ok(body) => Ok(station_drivers::copilot_chat_models(body))
+    Err(_) => Ok([])
+  }
+}
+
+fn copilot_models_with(
+  data : String,
+  profile : station_drivers::Profile,
+  node_exec : String,
+  bridge_path : String,
+  sdk_dir : Option[String],
+  api_override : Option[String],
+  station_env : Array[(String, String)],
+  timeout_ms : Int64,
+  lend : Option[(station_drivers::Profile, Option[String]) -> Result[CopilotLease, String]],
+  run_bridge : Option[(String, String, String, Array[(String, String)], String, Int64) -> Result[(Int, String, String), String]],
+  http_get : (String, Array[(String, String)]) -> Result[(Int, String), String],
+) -> Result[Array[String], String] {
+  if profile.borrowed {
+    let lender = match lend {
+      Some(f) => f
+      None => return Err("This station cannot borrow a Copilot subscription")
+    }
+    return copilot_borrowed_models_with(profile, api_override, lender, http_get)
+  }
+  let token = match read_copilot_token(profile) {
+    Some(t) => t
+    None => return Ok([])
+  }
+  match (sdk_dir, run_bridge) {
+    (Some(sdk), Some(runner)) if sdk != "" && bridge_path != "" => {
+      match copilot_sdk_models_with(data, node_exec, bridge_path, sdk, profile, token, api_override, station_env, timeout_ms, runner) {
+        Ok(models) => return Ok(models)
+        Err((true, detail)) => return Err("GitHub Copilot models: " + detail)
+        Err((false, _)) => ()
+      }
+    }
+    _ => ()
+  }
+  let base = match api_override {
+    Some(a) if a != "" => a
+    _ => COPILOT_DEFAULT_API
+  }
+  let (st, body_str) = http_get(
+    base + "/models",
+    [
+      ("authorization", "Bearer " + token),
+      ("copilot-integration-id", "vscode-chat"),
+      ("accept", "application/json"),
+    ],
+  )?
+  if st < 200 || st >= 300 {
+    return Err("GitHub Copilot models: " + st.to_string())
+  }
+  match base_codec::json_parse(body_str) {
+    Ok(body) => Ok(station_drivers::copilot_chat_models(body))
+    Err(_) => Ok([])
+  }
+}
+
+/// Preserves the previously saved `models` array when a check fails (`models: null`), while
+/// allowing an explicit empty catalog (`models: []`) to replace the saved list (`accounts/index.ts:2300-2306`).
+pub fn preserve_prior_models(prev_check : Option[base_codec::Json], next_check : base_codec::Json) -> base_codec::Json {
+  if !(prop(next_check, "models") is Null) {
+    return next_check
+  }
+  let prev_models = match prev_check {
+    Some(prev) => match prop(prev, "models") {
+      Arr(ms) => Some(base_codec::json_arr(ms))
+      _ => None
+    }
+    None => None
+  }
+  match (prev_models, next_check) {
+    (Some(ms), Obj(fields)) => {
+      let out : Array[(String, base_codec::Json)] = []
+      let mut replaced = false
+      for pair in fields {
+        if pair.0 == "models" {
+          out.push(("models", ms))
+          replaced = true
+        } else {
+          out.push(pair)
+        }
+      }
+      if !replaced {
+        out.push(("models", ms))
+      }
+      base_codec::json_obj(out)
+    }
+    _ => next_check
+  }
+}
+
+let PROFILE_CHECK_SEQ : AtomicInt = AtomicInt::new(0)
+let PROFILE_CHECK_LATEST : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+/// Reserves a monotonic check ticket for profile `id` before starting an off-thread check.
+pub fn begin_profile_check_ticket(id : String) -> Int64 {
+  let seq = PROFILE_CHECK_SEQ.fetch_add(1).to_int64() + 1L
+  let m = PROFILE_CHECK_LATEST.lock()
+  m.set(id, seq)
+  PROFILE_CHECK_LATEST.unlock()
+  seq
+}
+
+fn is_profile_check_current(id : String, ticket : Int64) -> Bool {
+  if ticket <= 0L {
+    return true
+  }
+  let m = PROFILE_CHECK_LATEST.lock()
+  let cur = m.get(id).unwrap_or(0L)
+  PROFILE_CHECK_LATEST.unlock()
+  ticket >= cur
+}
+
+/// Single authoritative `profile_status` check writer: ignores stale out-of-order checks
+/// (by monotonic `ticket` and `started_at` vs persisted `checked_at`) and preserves prior
+/// saved `models` on failed checks (`models: null`) while letting `models: []` overwrite.
+pub fn keep_profile_check_at(
+  db : sql_db::Db,
+  id : String,
+  check : base_codec::Json,
+  now_ms : Int64,
+  ticket~ : Int64 = 0L,
+  started_at~ : Int64 = 0L,
+) -> base_codec::Json {
+  let (prev, _) = status_of(db, id)
+  if !is_profile_check_current(id, ticket) {
+    return prev.unwrap_or(check)
+  }
+  if started_at > 0L {
+    let existing_at = match db.first("SELECT checked_at FROM profile_status WHERE profile = ?1", [base_codec::json_str(id)]) {
+      Ok(Some(r)) => match r.get("checked_at") {
+        Some(Num(n, _)) => n.to_int64()
+        _ => 0L
+      }
+      _ => 0L
+    }
+    if existing_at > started_at {
+      return prev.unwrap_or(check)
+    }
+  }
+  let kept = preserve_prior_models(prev, check)
+  let _ = db.run(
+    "INSERT INTO profile_status(profile,check_json,checked_at) VALUES(?1,?2,?3) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json,checked_at=excluded.checked_at",
+    [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(kept)), sql_db::int64_to_json(now_ms)],
+  )
+  kept
+}
+
+/// Production Copilot account check (`station/src/accounts/index.ts:2298-2308`):
+/// - Non-empty catalog -> `state: "ok"`, `detail: works(n)`, `models: ms`.
+/// - Empty catalog -> `state: "login"`, `detail: signedOut`, `models: []`.
+/// - Error (401/403/network) -> `state: "login"`, `detail: signedOut`, `models: prior_models`.
+fn check_copilot_profile_with(
+  now_ms : Int64,
+  words : host_upkeep::Words,
+  data : String,
+  profile : station_drivers::Profile,
+  prior_models : Option[Array[String]],
+  node_exec : String,
+  bridge_path : String,
+  sdk_dir : Option[String],
+  api_override : Option[String],
+  station_env : Array[(String, String)],
+  timeout_ms : Int64,
+  lend : Option[(station_drivers::Profile, Option[String]) -> Result[CopilotLease, String]],
+  run_bridge : Option[(String, String, String, Array[(String, String)], String, Int64) -> Result[(Int, String, String), String]],
+  http_get : (String, Array[(String, String)]) -> Result[(Int, String), String],
+) -> base_codec::Json {
+  match copilot_models_with(data, profile, node_exec, bridge_path, sdk_dir, api_override, station_env, timeout_ms, lend, run_bridge, http_get) {
+    Ok(ms) if ms.length() > 0 =>
+    check_result_at(now_ms, "ok", words.tr("station.profile.works", [("n", ms.length().to_string())]), Some(ms), None)
+    Ok(_) =>
+    check_result_at(now_ms, "login", words.tr("station.profile.signedOut", []), Some([]), None)
+    Err(_) =>
+    check_result_at(now_ms, "login", words.tr("station.profile.signedOut", []), prior_models, None)
+  }
 }

@@ -8,4 +8,4 @@ import { routeBy, type TraceNames } from "./trace.ts";
 /// Mac, as it always was).
 export const TRACES: TraceNames = { scope: "stillfail-core", own: "stillfail.", service: { name: "stillfail-native", os: "macos" } };
 
-export const route = routeBy(["sessions", "threads", "connects", "profiles", "logins", "workspaces", "stations", "members", "enrollments", "accounts"]);
+export const route = routeBy(["sessions", "threads", "connects", "profiles", "logins", "workspaces", "stations", "members", "enrollments", "accounts", "asks"]);

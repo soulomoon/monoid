@@ -13,6 +13,7 @@ import { handlers } from "./core/execute.ts";
 import { encodeComponent } from "./accounts.ts";
 import { CoreError, asCoreError } from "./error.ts";
 import { t } from "./i18n.ts";
+import { noRoute } from "./notice-code.ts";
 import { mayDrive } from "./screens.ts";
 import { StationAddr } from "./station/addr.ts";
 import type { TerminalAsk, WireSocket } from "./station/wire.ts";
@@ -193,8 +194,8 @@ export function terminalViewAuthOf(inner: Inner, client: ClientId, view: string)
 }
 
 /// What a failure to open says the view is now: done for good (a phase), or worth trying again (null).
-function verdict(error: CoreError): { phase: string; message: string } | null {
-  if (error.status === 404) return { phase: error.message.startsWith("no route ") ? "outdated" : "gone", message: error.message };
+export function verdict(error: CoreError): { phase: string; message: string } | null {
+  if (error.status === 404) return { phase: noRoute(error) ? "outdated" : "gone", message: error.message };
   if (error.status !== undefined && error.status >= 400) return { phase: error.status === 403 ? "denied" : "failed", message: error.message };
   if (error.code === "unsupported" || error.code === "invalid_params") return { phase: "failed", message: error.message };
   return null;

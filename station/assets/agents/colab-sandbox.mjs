@@ -262,8 +262,10 @@ export function reap(pool, accounts, io) {
     for (const [vm, v] of Object.entries(st.vms)) {
       if (v.state === "starting" && !holderLive(v, io)) {
         if (existsSync(vmFile(pool, vm))) {
+          if (!byId.has(v.account)) continue;
+          const prev = v.state;
           v.state = "stopping";
-          out.push([vm, v.account]);
+          out.push([vm, v.account, prev]);
         } else {
           delete st.vms[vm];
           closeControlMaster(pool, vm, io);
@@ -272,24 +274,41 @@ export function reap(pool, accounts, io) {
       }
       if (v.state !== "ready" || holderLive(v, io)) continue;
       if (now - v.used < KEEP_WARM_MS || st.queue.some((q) => q.gpu === v.gpu)) continue;
+      if (!byId.has(v.account)) continue;
+      const prev = v.state;
       v.state = "stopping";
-      out.push([vm, v.account]);
+      out.push([vm, v.account, prev]);
     }
     return out;
   });
-  for (const [vm, accountId] of stop) {
+  const stopped = [];
+  for (const [vm, accountId, prevState] of stop) {
     const acct = byId.get(accountId);
-    if (acct !== undefined) io.colab(acct, vm, ["stop", "-s", vm]);
+    if (acct === undefined) continue;
+    let res;
+    try {
+      res = io.colab(acct, vm, ["stop", "-s", vm]);
+    } catch {
+      res = { code: 1, out: "" };
+    }
+    if (res.code !== 0) {
+      locked(pool, io, (st) => {
+        if (st.vms[vm]?.state === "stopping") st.vms[vm].state = prevState;
+      });
+      continue;
+    }
     rmSync(vmFile(pool, vm), { force: true });
     closeControlMaster(pool, vm, io);
     locked(pool, io, (st) => void delete st.vms[vm]);
+    stopped.push(vm);
     say(`stopped VM ${vm} (idle)`);
   }
   // Those Colab took back or a person stopped: its list of the account's VMs no longer names their endpoint.
   const activeAccounts = locked(pool, io, (st) => new Set(Object.values(st.vms).map((v) => v.account)));
   for (const acct of list) {
     if (!activeAccounts.has(acct.id)) continue;
-    const r = io.colab(acct, null, ["sessions"]);
+    let r;
+    try { r = io.colab(acct, null, ["sessions"]); } catch { continue; }
     if (r.code !== 0) continue;
     const listed = new Set([...r.out.matchAll(/\]\s+(\S+)\s+\|/g)].map((m) => m[1]));
     locked(pool, io, (st) => {
@@ -305,7 +324,7 @@ export function reap(pool, accounts, io) {
       }
     });
   }
-  return stop.map(([vm]) => vm);
+  return stopped;
 }
 
 // ── the CLI and the VM ──

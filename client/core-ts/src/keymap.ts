@@ -24,8 +24,10 @@ export const ACTIONS: Record<string, Spec> = {
   "chat.prev": { group: "global", keys: ["Alt+Up"], typing: "yes" },
   "chat.next": { group: "global", keys: ["Alt+Down"], typing: "yes" },
   "sidebar.toggle": { group: "global", keys: ["Mod+\\"], typing: "yes" },
-  "nav.back": { group: "global", keys: [], desktop: ["Mod+["], typing: "yes" },
-  "nav.forward": { group: "global", keys: [], desktop: ["Mod+]"], typing: "yes" },
+  // back and forward along the app's history, in a browser's tab too (its own history goes with the app's, so the
+  // browser's back does the same where it takes the key first), and with a keyboard on a tablet or a phone
+  "nav.back": { group: "global", keys: ["Mod+["], typing: "yes" },
+  "nav.forward": { group: "global", keys: ["Mod+]"], typing: "yes" },
   "settings": { group: "global", keys: [], desktop: ["Mod+,"], typing: "yes" },
   "shortcuts": { group: "global", keys: ["Mod+/"], typing: "yes" },
   "zoom.in": { group: "global", keys: [], desktop: ["Mod+Plus", "Mod+=", "Shift+Mod+=", "Shift+Mod+Plus"], typing: "yes" },

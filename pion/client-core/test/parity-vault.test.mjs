@@ -250,6 +250,18 @@ test("crypto.ts: the recovery words and everything #9914 makes of them", async (
       list.map((w, k) => (k === 23 ? rng.pick(["abandon", "zoo", "ability"]) : w)).join(" "),
       "",
       "Ábandon ".repeat(24),
+      // (as a person wrote them down: counted, a line each of either kind, commas of either width)
+      list.map((w, k) => `${k + 1}. ${w}`).join("\r\n"),
+      list.map((w, k) => `${k + 1})${w}`).join("，"),
+      list.map((w, k) => `${String(k + 1).padStart(2, "0")}：${w}`).join("、 "),
+      list.map((w, k) => `${k + 1}）${w}`).join("；"),
+      list.map((w, k) => `${k + 1}．${w}`).join(" "),
+      // (read once: a count joined to a count leaves no word)
+      list.map((w, k) => `1.${k + 1}.${w}`).join(" "),
+      list.join(", "),
+      list.join(";\t"),
+      "1. 2. 3.",
+      list.map((w, k) => `${k + 100}.${w}`).join(" "),
     ];
     for (const v of variants) {
       const ts = tsTry(() => crypto.fromWords(v));

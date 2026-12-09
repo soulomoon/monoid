@@ -162,6 +162,35 @@ export function noticeClassOf(code: unknown, profiled: boolean): NoticeClass | n
   return { external, software };
 }
 
+/// The code of a station's answer to a path it has no route for.
+export const NO_ROUTE = "station.refused.noRoute";
+
+/// Whether `e` says its station has no route for the request: by its code, else (a station from before codes) its text.
+export function noRoute(e: { coded?: { readonly key: string }; message: string }): boolean {
+  return e.coded !== undefined ? e.coded.key === NO_ROUTE : e.message.startsWith("no route ");
+}
+
+/// A refusal's code (`errorCode`: a station's answer, an outbox entry's) in `lang`'s words; null where it is not a valid
+/// code, or is a no-route one (that keeps its `no route ` text: apps match it, so no code is kept or said for it; the
+/// caller says the station's text).
+export function codeWords(code: unknown, lang: Lang = current()): string | null {
+  return validCode(code) && code.key !== NO_ROUTE ? said(code, lang, false) : null;
+}
+
+/// The code of a failure to keep with an outbox entry (to say it again in the language of the moment): none for a
+/// no-route one, whose text stays as it is (as Pion's `station_error_code`).
+export const keptCode = (e: { coded?: { readonly key: string; readonly args?: object } }): { readonly key: string; readonly args?: object } | undefined => (e.coded?.key === NO_ROUTE ? undefined : e.coded);
+
+/// An outbox message whose failure was kept as the station's code (`errorCode`, views/local.ts `outboxState`), said in the
+/// language now in place of the words it was kept with (the station's, or the language at that time); one kept before
+/// codes, or whose code is not valid, as it is. The code is not part of what is shown.
+export function errorSaid<T extends Record<string, unknown>>(o: T): Omit<T, "errorCode"> {
+  if (o.errorCode === undefined) return o;
+  const { errorCode, ...rest } = o;
+  const words = codeWords(errorCode);
+  return words === null ? rest : { ...rest, error: words };
+}
+
 /// Whether `at` is between the two halves of a surrogate pair (then not a place a text can be cut at).
 const splits = (text: string, at: number): boolean => {
   const [before, after] = [text.charCodeAt(at - 1), text.charCodeAt(at)];

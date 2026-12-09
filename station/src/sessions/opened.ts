@@ -105,13 +105,17 @@ function uniqueSub(hub: Hub, email: string): string | null {
   return looked.kind === "unique" ? looked.sub : null;
 }
 
-/// The person who started session `key`'s chat.
+/// The person who started session `key`'s chat (skipping legacy threads whose `created_by` recorded `key` itself).
 function starterOf(hub: Hub, key: string): string {
   let thread = null;
   try {
     thread = sessionThreadOf(hub, key).thread;
   } catch {}
-  return thread?.createdBy ?? hub.store.getSession(key)?.createdBy ?? "local";
+  const fromThread = thread?.createdBy;
+  if (typeof fromThread === "string" && fromThread !== "" && fromThread !== key) return fromThread;
+  const fromSession = hub.store.getSession(key)?.createdBy;
+  if (typeof fromSession === "string" && fromSession !== "" && fromSession !== key) return fromSession;
+  return "local";
 }
 
 /// A new session in a chat of its own for an opener: its runtime, model and effort as asked; the model and effort it

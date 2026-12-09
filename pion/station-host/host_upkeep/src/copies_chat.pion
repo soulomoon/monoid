@@ -1,5 +1,6 @@
 import "base_codec"
 import "host_mesh"
+import "host_runtime"
 import "proc"
 import "station_replica"
 import "station_sys"
@@ -19,6 +20,10 @@ let CHAT_BYTES : Int = 131072
 let CHATS_KEPT : Int = 4
 let CHAT_READS_WAITING : Int = 3
 let CHAT_READ_MS : Int64 = 120000L
+// main.ts:578: reader telemetry flush window (STILLFAIL_TELEMETRY_MS, default 10 min, min 1 s).
+let CHAT_TELEMETRY_DEFAULT_MS : Int64 = 600000L
+let CHAT_TELEMETRY_MIN_MS : Int64 = 1000L
+let CHAT_TELEMETRY_MAX_SAMPLES : Int = 512
 // format.ts VERSION: the newest copy format this station reads.
 let COPY_VERSION : Int = 1
 
@@ -33,9 +38,39 @@ pub struct ChatJob {
   thread : Int64
 }
 
+pub struct ChatReadTelemetry {
+  pub window_sec : Int
+  pub spawns : Int
+  pub ops : Int
+  pub errors : Int
+  pub p50_ms : Option[Int64]
+  pub p95_ms : Option[Int64]
+  pub max_ms : Option[Int64]
+  pub avg_ms : Option[Int64]
+}
+
+pub struct ChatReadTelemetryWindow {
+  window_start_ms : Int64
+  spawns : Int
+  ops : Int
+  errors : Int
+  sum_ms : Int64
+  max_ms : Option[Int64]
+}
+
 pub struct ChatReads {
   jobs : Channel[ChatJob]
   waiting : AtomicInt
+  stop : host_runtime::CancelToken
+  timeout_ms : Int64
+  // Optional controllable monotonic clock in milliseconds (None -> production `clock_monotonic_us() / 1000L`).
+  clock_ms : Option[AtomicInt]
+  // Count of failed readings (`TimedOut` and `Failed`), excluding external cancellations (`Cancelled`),
+  // aligned with Node `chat.ts` `CHAT_READ_TIMEOUT` vs plain abort accounting.
+  failed_reads : AtomicInt
+  // Per-window reader telemetry aligned with Node `readerTelemetry` (`windowSec`, `spawns`, `ops`, `errors`, `p50Ms`, `p95Ms`, `maxMs`, `avgMs`).
+  telemetry : Mutex[ChatReadTelemetryWindow]
+  telemetry_samples : Mutex[Array[Int64]]
   // The readings done, by copy and chat (`key`), as their JSON; their order, oldest first.
   done : Mutex[Map[String, String]]
   order : Mutex[Array[String]]
@@ -44,8 +79,216 @@ pub struct ChatReads {
   reading : Mutex[Map[String, Array[host_mesh::PeerRequest]]]
 }
 
-pub fn ChatReads::new() -> ChatReads {
-  ChatReads::{ jobs: Channel::new(CHAT_READS_WAITING + 1), waiting: AtomicInt::new(0), done: Mutex::new(Map::new()), order: Mutex::new([]), reading: Mutex::new(Map::new()) }
+pub fn ChatReads::new(timeout_ms~ : Int64 = CHAT_READ_MS, clock_ms~ : Option[AtomicInt] = None) -> ChatReads {
+  ChatReads::{
+    jobs: Channel::new(CHAT_READS_WAITING + 1),
+    waiting: AtomicInt::new(0),
+    stop: host_runtime::CancelToken::new(),
+    timeout_ms: timeout_ms,
+    clock_ms: clock_ms,
+    failed_reads: AtomicInt::new(0),
+    telemetry: Mutex::new(ChatReadTelemetryWindow::{
+      window_start_ms: 0L,
+      spawns: 0,
+      ops: 0,
+      errors: 0,
+      sum_ms: 0L,
+      max_ms: None,
+    }),
+    telemetry_samples: Mutex::new([]),
+    done: Mutex::new(Map::new()),
+    order: Mutex::new([]),
+    reading: Mutex::new(Map::new()),
+  }
+}
+
+/// Parses `STILLFAIL_TELEMETRY_MS` matching Node `main.ts:578`:
+/// `Math.max(1_000, Number(process.env.STILLFAIL_TELEMETRY_MS) || 600_000)`.
+pub fn parse_telemetry_window_ms(raw : Option[String]) -> Int64 {
+  match raw {
+    Some(s) => match base_codec::json_parse(s.trim()) {
+      Ok(Num(v, _)) if v > 0.0 => {
+        let ms = v.to_int64()
+        if ms < CHAT_TELEMETRY_MIN_MS { CHAT_TELEMETRY_MIN_MS } else { ms }
+      }
+      _ => CHAT_TELEMETRY_DEFAULT_MS
+    }
+    None => CHAT_TELEMETRY_DEFAULT_MS
+  }
+}
+
+fn ChatReads::now_ms(self : ChatReads) -> Int64 {
+  match self.clock_ms {
+    Some(c) => c.load().to_int64()
+    None => clock_monotonic_us() / 1000L
+  }
+}
+
+pub fn ChatReads::failed_count(self : ChatReads) -> Int { self.failed_reads.load() }
+
+pub fn ChatReads::init_telemetry_window(self : ChatReads, now_ms : Int64) -> Unit {
+  let w = self.telemetry.lock()
+  if w.window_start_ms == 0L {
+    self.telemetry.set(ChatReadTelemetryWindow::{
+      window_start_ms: now_ms,
+      spawns: w.spawns,
+      ops: w.ops,
+      errors: w.errors,
+      sum_ms: w.sum_ms,
+      max_ms: w.max_ms,
+    })
+  }
+  self.telemetry.unlock()
+}
+
+fn ChatReads::record_spawn(self : ChatReads) -> Unit {
+  let w = self.telemetry.lock()
+  self.telemetry.set(ChatReadTelemetryWindow::{
+    window_start_ms: w.window_start_ms,
+    spawns: w.spawns + 1,
+    ops: w.ops,
+    errors: w.errors,
+    sum_ms: w.sum_ms,
+    max_ms: w.max_ms,
+  })
+  self.telemetry.unlock()
+}
+
+fn ChatReads::record_op(self : ChatReads, elapsed_ms : Int64, ok : Bool) -> Unit {
+  let ms = if elapsed_ms < 0L { 0L } else { elapsed_ms }
+  if !ok { let _ = self.failed_reads.fetch_add(1) }
+  let w = self.telemetry.lock()
+  let next_max = match w.max_ms {
+    Some(prev) => if ms > prev { Some(ms) } else { Some(prev) }
+    None => Some(ms)
+  }
+  let s = self.telemetry_samples.lock()
+  if s.length() < CHAT_TELEMETRY_MAX_SAMPLES {
+    s.push(ms)
+  }
+  self.telemetry_samples.unlock()
+  self.telemetry.set(ChatReadTelemetryWindow::{
+    window_start_ms: w.window_start_ms,
+    spawns: w.spawns,
+    ops: w.ops + 1,
+    errors: if ok { w.errors } else { w.errors + 1 },
+    sum_ms: w.sum_ms + ms,
+    max_ms: next_max,
+  })
+  self.telemetry.unlock()
+}
+
+fn summarize_telemetry(w : ChatReadTelemetryWindow, samples : Array[Int64], now_ms : Int64) -> ChatReadTelemetry {
+  let span = if now_ms > w.window_start_ms && w.window_start_ms > 0L { now_ms - w.window_start_ms } else { 0L }
+  let sec = ((span + 500L) / 1000L).to_int()
+  let window_sec = if sec < 1 { 1 } else { sec }
+  let mut p50 : Option[Int64] = None
+  let mut p95 : Option[Int64] = None
+  let mut avg : Option[Int64] = None
+  if w.ops > 0 {
+    avg = Some((w.sum_ms + (w.ops.to_int64() / 2L)) / w.ops.to_int64())
+    let n = samples.length()
+    if n > 0 {
+      let sorted : Array[Int64] = []
+      for x in samples { sorted.push(x) }
+      for i in 1..<n {
+        let key = sorted[i]
+        let mut j = i - 1
+        while j >= 0 && sorted[j] > key {
+          sorted[j + 1] = sorted[j]
+          j -= 1
+        }
+        sorted[j + 1] = key
+      }
+      let i50 = (n - 1) / 2
+      let raw95 = (95 * n + 99) / 100 - 1
+      let i95 = if raw95 < 0 { 0 } else if raw95 >= n { n - 1 } else { raw95 }
+      p50 = Some(sorted[i50])
+      p95 = Some(sorted[i95])
+    }
+  }
+  ChatReadTelemetry::{
+    window_sec: window_sec,
+    spawns: w.spawns,
+    ops: w.ops,
+    errors: w.errors,
+    p50_ms: p50,
+    p95_ms: p95,
+    max_ms: w.max_ms,
+    avg_ms: avg,
+  }
+}
+
+fn empty_telemetry_window(now_ms : Int64) -> ChatReadTelemetryWindow {
+  ChatReadTelemetryWindow::{
+    window_start_ms: now_ms,
+    spawns: 0,
+    ops: 0,
+    errors: 0,
+    sum_ms: 0L,
+    max_ms: None,
+  }
+}
+
+/// Flushes and resets per-window reader telemetry counters (`window_sec`, `spawns`, `ops`, `errors`, `p50_ms`, `p95_ms`, `max_ms`, `avg_ms`).
+pub fn ChatReads::flush_telemetry(self : ChatReads, now_ms~ : Int64 = 0L) -> ChatReadTelemetry {
+  let w = self.telemetry.lock()
+  let s = self.telemetry_samples.lock()
+  let tel = summarize_telemetry(w, s, now_ms)
+  s.clear()
+  self.telemetry_samples.unlock()
+  self.telemetry.set(empty_telemetry_window(now_ms))
+  self.telemetry.unlock()
+  tel
+}
+
+/// Flushes per-window reader telemetry into the station's structured OTel log export channel
+/// (`readers` / `engine summary`, matching Node `main.ts:578-583`) when `window_ms` has elapsed
+/// (or immediately when `force` is true, e.g. on shutdown).
+pub fn ChatReads::emit_telemetry_if_due(
+  self : ChatReads,
+  now_ms : Int64,
+  window_ms~ : Int64 = CHAT_TELEMETRY_DEFAULT_MS,
+  force~ : Bool = false,
+) -> Bool {
+  let w_ms = if window_ms < CHAT_TELEMETRY_MIN_MS { CHAT_TELEMETRY_MIN_MS } else { window_ms }
+  let w = self.telemetry.lock()
+  let start_ms = if w.window_start_ms == 0L { now_ms } else { w.window_start_ms }
+  if w.window_start_ms == 0L {
+    self.telemetry.set(ChatReadTelemetryWindow::{
+      window_start_ms: now_ms,
+      spawns: w.spawns,
+      ops: w.ops,
+      errors: w.errors,
+      sum_ms: w.sum_ms,
+      max_ms: w.max_ms,
+    })
+  }
+  if !force && (now_ms - start_ms) < w_ms {
+    self.telemetry.unlock()
+    return false
+  }
+  let s = self.telemetry_samples.lock()
+  let tel = summarize_telemetry(w, s, now_ms)
+  s.clear()
+  self.telemetry_samples.unlock()
+  self.telemetry.set(empty_telemetry_window(now_ms))
+  self.telemetry.unlock()
+  if tel.spawns == 0 && tel.ops == 0 && tel.errors == 0 { return false }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("windowSec", base_codec::json_int(tel.window_sec)),
+    ("engine", base_codec::json_str("pion")),
+    ("mode", base_codec::json_str("replica-chat")),
+    ("spawns", base_codec::json_int(tel.spawns)),
+    ("ops", base_codec::json_int(tel.ops)),
+    ("errors", base_codec::json_int(tel.errors)),
+  ]
+  match tel.p50_ms { Some(ms) => fields.push(("p50Ms", base_codec::json_int64(ms))); None => () }
+  match tel.p95_ms { Some(ms) => fields.push(("p95Ms", base_codec::json_int64(ms))); None => () }
+  match tel.max_ms { Some(ms) => fields.push(("maxMs", base_codec::json_int64(ms))); None => () }
+  match tel.avg_ms { Some(ms) => fields.push(("avgMs", base_codec::json_int64(ms))); None => () }
+  station_log_emit_ms(now_ms, LogLevel::Info, "readers", "engine summary", fields)
+  true
 }
 
 fn answer_chat(req : host_mesh::PeerRequest, text : String) -> Unit {
@@ -146,7 +389,11 @@ pub fn ChatReads::asked(self : ChatReads, root : String, ws : String, origin : S
   if !self.jobs.send(move job) { let _ = self.waiting.fetch_add(-1); let _ = self.sharing(key) }
 }
 
-pub fn ChatReads::close(self : ChatReads) -> Unit { self.jobs.close() }
+// Terminal shutdown: permanently cancels `stop` and closes `jobs`; a closed `ChatReads` cannot be reused.
+pub fn ChatReads::close(self : ChatReads) -> Unit {
+  host_runtime::cancel(self.stop)
+  self.jobs.close()
+}
 
 // The readings' thread: one at a time, in the order asked.
 pub fn ChatReads::serve(self : ChatReads, w : World, data : String) -> Unit {
@@ -155,17 +402,34 @@ pub fn ChatReads::serve(self : ChatReads, w : World, data : String) -> Unit {
   for name in leftover { if name.starts_with("chat-") && name.contains(".db") { let _ = station_sys::unlink(data + "/replica/" + name) } }
   while true {
     let job = match self.jobs.recv() { Some(j) => j; None => break }
-    let answer : Result[String, String] = match self.kept(job.key) {
-      Some(text) => Ok(text)
-      None => match read_chat_copy(w, data, job.dir, job.thread) {
-        Ok(text) => {
-          let chat = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
-          if jstr(chat, "origin") != job.origin || jstr(chat, "gen") != job.gen { Err("the reading was of another copy") } else {
-            self.keep(job.key, text)
-            Ok(text)
+    let answer : Result[String, String] = if host_runtime::cancelled(self.stop) {
+      Err("called off")
+    } else {
+      match self.kept(job.key) {
+        Some(text) => Ok(text)
+        None => match read_chat_copy(w, data, job.dir, job.thread, self.stop, self.timeout_ms, fn() -> Int64 { self.now_ms() }, fn() -> Unit { self.record_spawn() }) {
+          Ok((text, elapsed_ms)) => {
+            // Aligned with Node `readChatSoon`: the builder returned a valid chat JSON line (`ok: true`),
+            // even if the caller later rejects an origin/gen mismatch.
+            self.record_op(elapsed_ms, true)
+            let chat = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+            if jstr(chat, "origin") != job.origin || jstr(chat, "gen") != job.gen {
+              Err("the reading was of another copy")
+            } else {
+              self.keep(job.key, text)
+              Ok(text)
+            }
+          }
+          Err(ChatReadError::Cancelled) => Err("called off")
+          Err(ChatReadError::TimedOut(elapsed_ms)) => {
+            self.record_op(elapsed_ms, false)
+            Err("the chat's reading took too long")
+          }
+          Err(ChatReadError::Failed(e, elapsed_ms)) => {
+            self.record_op(elapsed_ms, false)
+            Err(e)
           }
         }
-        Err(e) => Err(e)
       }
     }
     // (every ask of it that came meanwhile answered with it; one that failed is read again when asked again)
@@ -214,20 +478,49 @@ fn chat_program(w : World) -> String {
   station_sys::readlink("/proc/self/exe").unwrap_or(if args.length() > 0 { args[0] } else { "" })
 }
 
-// One reading (chat.ts `readChatSoon`): the chat as the program says it, its JSON; killed past CHAT_READ_MS.
-fn read_chat_copy(w : World, data : String, dir : String, thread : Int64) -> Result[String, String] {
+enum ChatReadError {
+  Cancelled
+  TimedOut(Int64)
+  Failed(String, Int64)
+}
+
+// One reading (chat.ts `readChatSoon`): the chat as the program says it, its JSON and duration;
+// killed at once on `stop` (`Cancelled`) or past `timeout_ms` (`TimedOut`).
+fn read_chat_copy(
+  w : World,
+  data : String,
+  dir : String,
+  thread : Int64,
+  stop : host_runtime::CancelToken,
+  timeout_ms : Int64,
+  now_ms : () -> Int64,
+  on_spawn : () -> Unit,
+) -> Result[(String, Int64), ChatReadError] {
+  if host_runtime::cancelled(stop) { return Err(ChatReadError::Cancelled) }
   let _ = station_sys::mkdir_p(data + "/replica")
   let work = data + "/replica/chat-" + random_hex(6) + ".db"
   let argv = [chat_program(w), "--builder", "replica-chat", "--dir", dir, "--work", work, "--thread", thread.to_string(), "--entries", CHAT_ENTRIES.to_string(), "--text", CHAT_TEXT.to_string(), "--bytes", CHAT_BYTES.to_string(), "--sep", "/", "--shell-dir", data + "/shell"]
   let line : Mutex[Map[String, String]] = Mutex::new(Map::new())
-  let started = clock_monotonic_us() / 1000L
+  let reason = AtomicInt::new(0)
+  let started = now_ms()
+  on_spawn()
   let ran = host_runtime::with_child(w, argv, proc::spawn_options(), fn(child : proc::Child) -> Result[Unit, String] {
     proc::child_close_stdin(w, child)
     let out = StringBuilder()
     while true {
-      if clock_monotonic_us() / 1000L - started > CHAT_READ_MS { return Err("the chat's reading took too long") }
+      if host_runtime::cancelled(stop) {
+        reason.store(1)
+        return Err("called off")
+      }
+      let elapsed = now_ms() - started
+      if elapsed >= timeout_ms {
+        reason.store(2)
+        return Err("the chat's reading took too long")
+      }
+      let left = timeout_ms - elapsed
+      let step = if left > 50L { 50 } else if left > 0L { left.to_int() } else { 1 }
       let _ = proc::child_read_stderr_timeout(w, child, 65536, 0)
-      match proc::child_read_stdout_timeout(w, child, 65536, 200)? {
+      match proc::child_read_stdout_timeout(w, child, 65536, step)? {
         Data(b) => {
           out.write_string(b.to_string())
           let text = out.to_string()
@@ -240,18 +533,27 @@ fn read_chat_copy(w : World, data : String, dir : String, thread : Int64) -> Res
     }
     Ok(())
   })
+  let elapsed_ms = now_ms() - started
   let _ = station_sys::unlink(work)
   for s in ["-wal", "-shm", "-journal"] { let _ = station_sys::unlink(work + s) }
-  ran?
+  match ran {
+    Ok(_) => ()
+    Err(e) => {
+      let why = reason.load()
+      if why == 1 { return Err(ChatReadError::Cancelled) }
+      if why == 2 { return Err(ChatReadError::TimedOut(elapsed_ms)) }
+      return Err(ChatReadError::Failed(e, elapsed_ms))
+    }
+  }
   let m = line.lock()
   let said = m.get("line").unwrap_or("")
   line.unlock()
   match base_codec::json_parse(said) {
     // (its reading as the program wrote it, byte for byte)
     Ok(j) => match base_codec::json_get(j, "chat") {
-      Some(c) => Ok(if said.starts_with("{\"chat\":") && said.ends_with("}") { said.slice(8, said.length() - 1) } else { base_codec::json_stringify(c) })
-      None => Err(if jstr(j, "error") != "" { jstr(j, "error") } else { "the chat's reading said nothing of the copy" })
+      Some(c) => Ok((if said.starts_with("{\"chat\":") && said.ends_with("}") { said.slice(8, said.length() - 1) } else { base_codec::json_stringify(c) }, elapsed_ms))
+      None => Err(ChatReadError::Failed(if jstr(j, "error") != "" { jstr(j, "error") } else { "the chat's reading said nothing of the copy" }, elapsed_ms))
     }
-    Err(_) => Err("the chat's reading ended saying nothing")
+    Err(_) => Err(ChatReadError::Failed("the chat's reading ended saying nothing", elapsed_ms))
   }
 }

@@ -100,6 +100,9 @@ function backupOf(b: unknown, stationTo: number, c: Clock): J | undefined {
   const acceptOthers = b.acceptOthers !== false;
   // (absent from a station before backups were paced, which then offers no rate to set)
   const uploadMbps = typeof b.uploadMbps === "number" && Number.isFinite(b.uploadMbps) && b.uploadMbps >= 0 ? b.uploadMbps : undefined;
+  // (absent from a station before the cloud archive, which then offers no days to set: whole days, 0 keeps them)
+  const ev = b.evictArchivedAfterDays;
+  const evictArchivedAfterDays = typeof ev === "number" && Number.isInteger(ev) && ev >= 0 ? ev : undefined;
   const peers = arr(b.peers).map((p) => ({
     station: str(p?.station),
     name: str(p?.name) || short(str(p?.station)),
@@ -127,6 +130,7 @@ function backupOf(b: unknown, stationTo: number, c: Clock): J | undefined {
     stations,
     acceptOthers,
     ...(uploadMbps !== undefined ? { uploadMbps } : {}),
+    ...(evictArchivedAfterDays !== undefined ? { evictArchivedAfterDays } : {}),
     peers,
     s3,
     settingsSummary: parts.join(" · "),

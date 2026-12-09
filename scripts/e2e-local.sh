@@ -186,8 +186,10 @@ start_cloud() {
   exec 9<> "$RUN/cloud.ready"
   # (its sign-in limit 20 times the product's: every device of a run signs in from 127.0.0.1, nine with the moved
   # rounds, and runs in a row share the minute and the day; the product's own and the deployed cloud's untouched)
+  # (ALLOW_MOVED_FOR_TESTS=1: this cloud takes a chain's `moved`, which a deployed one refuses `handover_disabled`, so
+  # the moved rounds still cover workspaces that moved before, cloud/src/directory/locks.ts)
   (cd $E/cloud && PORT=$PORT ADMIN_PORT=$((PORT + 2)) RELAY=http://127.0.0.1:$RELAY_PORT PERSIST=$RUN/cloud-state \
-    LOGIN_LIMIT_TIMES=${E2E_LOGIN_LIMIT_TIMES:-20} \
+    LOGIN_LIMIT_TIMES=${E2E_LOGIN_LIMIT_TIMES:-20} LOCK_TEST_PLAN="$RUN/lock-test.json" ALLOW_MOVED_FOR_TESTS=1 \
     AUTH_KEY=$(cat $RUN/auth-key) RESUME=${1:+1} LOG_REQUESTS=1 detach node "$ROOT/pion/app/scripts/waitfor.mjs" --tee $RUN/cloud.log \
     --line 'READY still.fail cloud' --mark $RUN/cloud.ready -- pnpm exec tsx test/dev.ts 9>&- & echo $! > $RUN/cloud.pid)
   if ! IFS= read -r -t 120 ready <&9; then
@@ -316,6 +318,9 @@ export HOME=$STATION/home
 export PATH=$E2E/fake:$E/station/test/fake:\$PATH
 export STILLFAIL_NO_DISCOVERY=1
 export STILLFAIL_TEST_HOST=1
+# (its stations take a chain's new `moved` from a device, which a station refuses `handover_disabled` otherwise: the
+# moved rounds, as the cloud's ALLOW_MOVED_FOR_TESTS above)
+export STILLFAIL_ALLOW_MOVED_FOR_TESTS=1
 export STILLFAIL_DATA=$STATION/data
 export STILLFAIL_MESH_NATIVE=$(native mesh)
 export STILLFAIL_RUNNER=$(native runner)
@@ -393,26 +398,56 @@ peer() {
    E2E_SF_SRC=$E E2E_ORIGIN=$ORIGIN E2E_PEER_DATA=$WORK/peer E2E_FILES=$WORK/files node $E2E/peer.ts "$@")
 }
 
+# When STILLFAIL_CORE=pion, build the native Pion Core E2E stdio driver once per run (incremental via pionc CAS).
+pion_core_env() {
+  if [ "${STILLFAIL_CORE:-ts}" != "pion" ]; then
+    return 0
+  fi
+  if [ -n "${E2E_PION_CORE_BIN:-}" ] && [ -x "$E2E_PION_CORE_BIN" ]; then
+    return 0
+  fi
+  local bin="$WORK/core_runtime_e2e_stdio"
+  local out
+  say "building Pion core E2E stdio driver ($bin)"
+  out=$(sh "$ROOT/pion/client-core/scripts/build-e2e-stdio.sh" "$bin" 2>&1) || {
+    echo "$out" >&2
+    die "failed to build Pion core E2E stdio driver"
+  }
+  local libdir
+  libdir=$(printf '%s\n' "$out" | sed -n 's/^SHELL_LIB_DIR=//p' | tail -1)
+  export E2E_PION_CORE_BIN="$bin"
+  export E2E_PION_SHELL_LIB_DIR="$libdir"
+}
+
 # e2e/locks.ts beside this run, from this directory (it says scripts/e2e-local.sh's words itself: freeze, thaw,
 # cloud-freeze, second-station, second-stop, second-again), its devices' data under $WORK/locks
 locks() {
+  pion_core_env
+  local core=${STILLFAIL_CORE:-ts}
   (export E2E_HOME=$HOME; . $RUN/station-env.sh 2>/dev/null; export HOME=$WORK/locks-home; mkdir -p $HOME
    E2E_SF_SRC=$E E2E_ORIGIN=$ORIGIN E2E_PEER_DATA=$WORK/locks E2E_WORK=$WORK E2E_STATION=$STATION E2E_PORT=$PORT \
-     E2E_RELAY=$RELAY_PORT node $E2E/locks.ts </dev/null)
+     E2E_RELAY=$RELAY_PORT STILLFAIL_CORE=$core E2E_PION_CORE_BIN=${E2E_PION_CORE_BIN:-} \
+     E2E_PION_SHELL_LIB_DIR=${E2E_PION_SHELL_LIB_DIR:-} node $E2E/locks.ts </dev/null)
 }
 # e2e/locks-moved.ts the same way (a workspace's chain handed over to its people's own logs, and what is done in it
 # after), a run of its own on a fresh cloud and stations, its devices' data under $WORK/locks-moved
 locks_moved() {
+  pion_core_env
+  local core=${STILLFAIL_CORE:-ts}
   (export E2E_HOME=$HOME; . $RUN/station-env.sh 2>/dev/null; export HOME=$WORK/locks-moved-home; mkdir -p $HOME
    E2E_SF_SRC=$E E2E_ORIGIN=$ORIGIN E2E_PEER_DATA=$WORK/locks-moved E2E_WORK=$WORK E2E_STATION=$STATION E2E_PORT=$PORT \
-     E2E_RELAY=$RELAY_PORT node $E2E/locks-moved.ts </dev/null)
+     E2E_RELAY=$RELAY_PORT STILLFAIL_CORE=$core E2E_PION_CORE_BIN=${E2E_PION_CORE_BIN:-} \
+     E2E_PION_SHELL_LIB_DIR=${E2E_PION_SHELL_LIB_DIR:-} node $E2E/locks-moved.ts </dev/null)
 }
 # e2e/rigs.ts the same way (a rig enrolled beside the test station, asked for, granted, used, taken back), its devices'
 # data under $WORK/rigs
 rigs() {
+  pion_core_env
+  local core=${STILLFAIL_CORE:-ts}
   (export E2E_HOME=$HOME; . $RUN/station-env.sh 2>/dev/null; export HOME=$WORK/rigs-home; mkdir -p $HOME
    E2E_SF_SRC=$E E2E_ORIGIN=$ORIGIN E2E_PEER_DATA=$WORK/rigs E2E_WORK=$WORK E2E_STATION=$STATION E2E_PORT=$PORT \
-     E2E_RELAY=$RELAY_PORT node $E2E/rigs.ts </dev/null)
+     E2E_RELAY=$RELAY_PORT STILLFAIL_CORE=$core E2E_PION_CORE_BIN=${E2E_PION_CORE_BIN:-} \
+     E2E_PION_SHELL_LIB_DIR=${E2E_PION_SHELL_LIB_DIR:-} node $E2E/rigs.ts </dev/null)
 }
 
 # e2e/move.ts the same way (a station's things moved to another and back, with faults), its devices' data under
@@ -422,10 +457,13 @@ rigs() {
 # parts one of its own (e2e/move.ts `limit`), each failing by name with what it waited for; this one bounds it where a
 # step holds the drill's thread itself (a synchronous child that never ends: drill 8 sat 2 h 38 min so).
 move() {
+  pion_core_env
+  local core=${STILLFAIL_CORE:-ts}
   local most=${E2E_MOVE_LIMIT:-14400}
   (export E2E_HOME=$HOME; . $RUN/station-env.sh 2>/dev/null; export HOME=$WORK/move-home; mkdir -p $HOME
    E2E_SF_SRC=$E E2E_ORIGIN=$ORIGIN E2E_PEER_DATA=$WORK/move E2E_WORK=$WORK E2E_STATION=$STATION E2E_PORT=$PORT \
-     E2E_RELAY=$RELAY_PORT E2E_MOVE_LIMIT=$most node ${E2E_DRILL_NODE:-} $E2E/move.ts </dev/null &
+     E2E_RELAY=$RELAY_PORT E2E_MOVE_LIMIT=$most STILLFAIL_CORE=$core E2E_PION_CORE_BIN=${E2E_PION_CORE_BIN:-} \
+     E2E_PION_SHELL_LIB_DIR=${E2E_PION_SHELL_LIB_DIR:-} node ${E2E_DRILL_NODE:-} $E2E/move.ts </dev/null &
    local pid=$! rc
    # (the drill's end as the system tells it, pion/app's chk logwait --pid; past the run's limit, 2: killed, given
    # 10 s to end on TERM)

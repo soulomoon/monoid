@@ -14,6 +14,7 @@
 import "base_codec"
 import "effect"
 import "i18n"
+import "mesh"
 import "protocol"
 import "views"
 
@@ -23,6 +24,7 @@ pub let DOWNLOAD_PART : Int64 = 4194304L
 /// The reads of stations' files under way: a chat's files' parts, drives' files' parts (`requests.ts` `#chatParts`,
 /// `#driveParts`), and whole files on their way with those waiting for each (`whole-file.ts` `once`).
 struct StationFiles {
+  foreground_lanes : Map[String, ForegroundLanes]
   chat_parts : FileRanges
   drive_parts : FileRanges
   wholes : Map[String, WholeRead]
@@ -46,12 +48,13 @@ struct WholeRead {
 }
 
 fn StationFiles::new() -> StationFiles {
-  StationFiles::{ chat_parts: FileRanges::new(), drive_parts: FileRanges::new(), wholes: Map::new(), asks: Map::new(), preview_whole: Map::new(), next_id: 0L }
+  StationFiles::{ foreground_lanes: Map::new(), chat_parts: FileRanges::new(), drive_parts: FileRanges::new(), wholes: Map::new(), asks: Map::new(), preview_whole: Map::new(), next_id: 0L }
 }
 
 /// Every read under way let go (the account they were asked for is no longer mounted): each request stopped, each
 /// asker answered `err`, nothing of them shared with what the next account reads.
 fn StationFiles::clear(self : StationFiles, err : FileFail) -> Unit {
+  self.foreground_lanes.clear()
   self.chat_parts.clear(err)
   self.drive_parts.clear(err)
   let keys = self.wholes.keys()
@@ -132,18 +135,6 @@ fn header_int(reply : HttpReply, name : String) -> Option[Int64] {
   }
 }
 
-/// A station from before a route answers `404` with `no route …` (`requests.ts` `isNoRoute`).
-fn is_no_route(body : Bytes) -> Bool {
-  match base_codec::json_parse(bytes_to_str(body)) {
-    base_codec::JsonParseResult::Ok(j) =>
-    match base_codec::json_get(j, "error") {
-      Some(base_codec::Json::Str(e)) => e.starts_with("no route ")
-      _ => false
-    }
-    base_codec::JsonParseResult::Err(_) => false
-  }
-}
-
 fn ClientCore::file_unreadable(self : ClientCore) -> protocol::CoreError {
   protocol::CoreError::{ code: "io", message: i18n::tr(self.lang, "station.core.fileUnreadable", []) }
 }
@@ -197,6 +188,7 @@ fn ClientCore::station_file_request(
       self.status_end(waiting[0], n)
     }
   }
+  let headers = self.trace_call_headers(headers)
   let fiber = self.rt.fork_quiet_named(label + ":" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
     (tr.request_k)(method_name, path, headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
       fk(effect::Exit::Succeeded(()))
@@ -236,14 +228,14 @@ fn ClientCore::chat_part_answer(self : ClientCore, offset : Int64, received : In
     Ok(x) => x
     Err(f) => return Err(f)
   }
-  if reply.status == 404 && is_no_route(reply.body) {
+  if station_no_route(reply.status, reply.body) {
     return Err(file_fail(protocol::CoreError::{ code: "unsupported", message: i18n::tr(self.lang, "station.core.fileOldStation", []) }, 404))
   }
   if reply.status != 200 {
     if reply.status == 404 {
       return Err(file_fail(protocol::CoreError::{ code: "http_404", message: i18n::tr(self.lang, "station.core.fileUnreadable", []) }, 404))
     }
-    return Err(file_fail(station_http_error(self.lang, reply.status, reply.body), reply.status))
+    return Err(file_fail(station_http_error(self.lang, reply.status, reply.body, origin=self.cloud_origin), reply.status))
   }
   let total = match header_int(reply, "stillfail-total") {
     Some(t) => t
@@ -258,11 +250,11 @@ fn ClientCore::drive_part_answer(self : ClientCore, offset : Int64, received : I
     Ok(x) => x
     Err(f) => return Err(f)
   }
-  if reply.status == 404 && is_no_route(reply.body) {
+  if station_no_route(reply.status, reply.body) {
     return Err(file_fail(protocol::CoreError::{ code: "unsupported", message: i18n::tr(self.lang, "station.core.driveOldStation", []) }, 404))
   }
   if reply.status != 200 {
-    return Err(file_fail(station_http_error(self.lang, reply.status, reply.body), reply.status))
+    return Err(file_fail(station_http_error(self.lang, reply.status, reply.body, origin=self.cloud_origin), reply.status))
   }
   let total = match header_int(reply, "stillfail-total") {
     Some(t) => t
@@ -303,6 +295,8 @@ fn ClientCore::part_fetch(
   said : (PartHead) -> Unit,
   done : (Result[PartHead, FileFail]) -> Unit,
   no_hedge : Bool = false,
+  bulk : Bool = false,
+  lane : Option[Int] = None,
 ) -> () -> Unit {
   let received : Array[Int64] = [0L]
   self.station_file_stream(
@@ -322,7 +316,7 @@ fn ClientCore::part_fetch(
     },
     fn(r : Result[HttpReply, FileFail]) -> Unit { done(answer(received[0], r)) },
     quiet=quiet,
-    no_hedge=no_hedge,
+    no_hedge=no_hedge, bulk=bulk, lane=lane,
   )
 }
 
@@ -341,6 +335,9 @@ fn ClientCore::station_file_stream(
   k : (Result[HttpReply, FileFail]) -> Unit,
   quiet : Bool = false,
   no_hedge : Bool = false,
+  bulk : Bool = false,
+  lane : Option[Int] = None,
+  bypass_hub : String = "", via_hub : Option[Array[Bool]] = None, hub_drop : Option[Array[String]] = None,
 ) -> () -> Unit {
   let none = fn() -> Unit { () }
   if !self.station_is_accounts(st) {
@@ -351,9 +348,16 @@ fn ClientCore::station_file_stream(
     k(Err(file_fail(ClientCore::pending_confirm_err(), 0)))
     return none
   }
-  let streams = match self.station_streams_of(st) {
+  let span = self.file_exchange_trace(st, method_name, path)
+  let streams = match self.station_streams_of(st, on_wire_bytes=fn(n : Int) -> Unit {
+    match span {
+      Some(trace) if !trace.span.ended => trace.wire_bytes += n.to_int64()
+      _ => ()
+    }
+  }) {
     Some(s) => s
     None => {
+      match span { Some(trace) => self.finish_file_exchange(trace, 0L, false, true); None => () }
       // (not reached: its link not up here, as a mesh dial that does not reach it)
       k(Err(file_fail(protocol::CoreError::{
         code: "mesh",
@@ -370,6 +374,15 @@ fn ClientCore::station_file_stream(
   // (one kept up in the background keeps its station no more active: said to the wire alone, never sent)
   if no_hedge {
     headers.push((NO_HEDGE_HEADER, "1"))
+  }
+  if bulk {
+    headers.push((BULK_HEADER, "1"))
+    match lane { Some(n) => headers.push((BULK_LANE_HEADER, n.to_string())); None => () }
+  }
+  if bypass_hub.length() > 0 {
+    headers.push((HUB_BYPASS_HEADER, bypass_hub))
+  } else if via_hub.is_some() {
+    headers.push((HUB_PROBE_HEADER, "1"))
   }
   let waiting : Array[StatusWaiting] = []
   if !quiet {
@@ -388,6 +401,10 @@ fn ClientCore::station_file_stream(
       return
     }
     over[0] = true
+    match span {
+      Some(trace) => self.finish_file_exchange(trace, came[0], false, r is Err(_))
+      None => ()
+    }
     if waiting.length() > 0 {
       self.status_end(waiting[0], came[0])
     }
@@ -399,12 +416,17 @@ fn ClientCore::station_file_stream(
       fibers[0].interrupt()
     }
   }
+  let headers = if span.is_none() { self.trace_call_headers(headers) } else { headers }
   let fiber = self.rt.fork_quiet_named(label + ":" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let sent = match span {
+      Some(trace) => station_trace_headers(headers, trace.span, live=self.client_reports.may_send_sampled(trace.span.generation))
+      None => headers
+    }
     read_within_k(
       streams,
       method_name,
       path,
-      headers,
+      sent,
       Bytes::new(0),
       fn(s : Int, h : Array[(String, String)]) -> Unit {
         if over[0] {
@@ -415,8 +437,21 @@ fn ClientCore::station_file_stream(
           return
         }
         status[0] = s
-        head_said[0] = h
-        on_head(s, h)
+        match span {
+          Some(trace) => self.file_exchange_head(trace, st, s)
+          None => ()
+        }
+        let clean_h = if header_said(h, HUB_VIA_HEADER) == Some("hub") {
+          match via_hub {
+            Some(flag) => { flag[0] = true }
+            None => ()
+          }
+          wire_only_stripped(h)
+        } else {
+          h
+        }
+        head_said[0] = clean_h
+        on_head(s, clean_h)
       },
       fn(piece : Bytes) -> Unit {
         if over[0] {
@@ -445,16 +480,51 @@ fn ClientCore::station_file_stream(
         match ex {
           effect::Exit::Succeeded(_) =>
           end(Ok(HttpReply::{ status: status[0], headers: head_said[0], body: join_pieces(other) }))
-          effect::Exit::Failed(e) => end(Err(file_fail(host_failure(self.lang, effect_error_text(e)), 0)))
-          effect::Exit::Interrupted => end(Err(file_fail(host_failure(self.lang, "interrupted"), 0)))
+          effect::Exit::Failed(e) => {
+            let err_text = effect_error_text(e)
+            if err_text == IDLE_TIMEOUT || err_text == HUB_TIMEOUT || err_text == HUB_UNAVAILABLE || err_text == "hub_rst:1" || err_text == "hub_rst:4" || err_text == "hub_rst:6" {
+              match hub_drop {
+                Some(reason) => {
+                  reason[0] = if err_text == IDLE_TIMEOUT { HUB_TIMEOUT } else { hub_fallback_code(ex) }
+                }
+                None => ()
+              }
+            }
+            let error = match mesh::mesh_error_of(e) {
+              Some(m) => protocol::CoreError::{ code: m.code, message: m.message }
+              None =>
+              match station_mesh_refusal_json(e) {
+                Some(refusal) => protocol::CoreError::{ code: j_str(refusal, "code"), message: effect_error_text(e) }
+                None =>
+                if effect_error_text(e) == IDLE_TIMEOUT {
+                  protocol::CoreError::{ code: "timeout", message: i18n::tr(self.lang, "core-logic.mesh.timed_out") }
+                } else {
+                  host_failure(self.lang, effect_error_text(e))
+                }
+              }
+            }
+            end(Err(file_fail(error, 0)))
+          }
+          effect::Exit::Interrupted => {
+            match span {
+              Some(trace) => self.finish_file_exchange(trace, came[0], true, false)
+              None => ()
+            }
+            end(Err(file_fail(host_failure(self.lang, "interrupted"), 0)))
+          }
         }
       },
+      may=stands,
     )
   })
   fibers.push(fiber)
   fn() -> Unit {
     if !over[0] {
       over[0] = true
+      match span {
+        Some(trace) => self.finish_file_exchange(trace, came[0], true, false)
+        None => ()
+      }
       if waiting.length() > 0 {
         self.status_end(waiting[0], 0L)
       }
@@ -478,6 +548,7 @@ fn ClientCore::file_part_k(
   heard : Option[(Int64) -> Unit] = None,
   sink : Option[(Bytes) -> Unit] = None,
   said : Option[(PartHead) -> Unit] = None,
+  lane : Option[Int] = None,
 ) -> RangeRead {
   let rkey = base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(st), base_codec::json_str(key), base_codec::json_str(name)]))
   let fetch = RangeFetch::{
@@ -485,7 +556,7 @@ fn ClientCore::file_part_k(
       let path = "/sessions/" + encode_uri_component(key) + "/parts?name=" + encode_uri_component(name) + "&offset=" + at.to_string() + "&length=" + count.to_string()
       self.part_fetch(st, path, "file.part", false, quiet, fn(received : Int64, r : Result[HttpReply, FileFail]) -> Result[PartHead, FileFail] {
         self.chat_part_answer(at, received, r)
-      }, take, said, done, no_hedge=no_hedge)
+      }, take, said, done, no_hedge=no_hedge, bulk=true, lane=lane)
     },
   }
   self.station_files.chat_parts.read(rkey, offset, length, fetch, no_hedge, self.lang, k, heard=heard, sink=sink, said=said)
@@ -507,6 +578,7 @@ fn ClientCore::drive_read_k(
   heard : Option[(Int64) -> Unit] = None,
   sink : Option[(Bytes) -> Unit] = None,
   said : Option[(PartHead) -> Unit] = None,
+  lane : Option[Int] = None,
 ) -> RangeRead {
   let v = match version {
     Some((m, s)) => base_codec::json_arr([base_codec::json_int64(m), base_codec::json_int64(s)])
@@ -518,7 +590,7 @@ fn ClientCore::drive_read_k(
       let asked = "/drive/read?root=" + encode_uri_component(root) + "&path=" + encode_uri_component(path) + "&offset=" + at.to_string() + "&length=" + count.to_string()
       self.part_fetch(st, asked, "drive.read", true, quiet, fn(received : Int64, r : Result[HttpReply, FileFail]) -> Result[PartHead, FileFail] {
         self.drive_part_answer(at, received, r)
-      }, take, said, done, no_hedge=no_hedge)
+      }, take, said, done, no_hedge=no_hedge, bulk=true, lane=lane)
     },
   }
   self.station_files.drive_parts.read(rkey, offset, length, fetch, no_hedge, self.lang, k, heard=heard, sink=sink, said=said)
@@ -553,19 +625,28 @@ struct KeptFirstGot {
 pub struct FileHeld {
   mut stopped : Bool
   reads : Array[RangeRead]
+  mut keep_cut : Option[() -> Unit]
 }
 
 pub fn FileHeld::new() -> FileHeld {
-  FileHeld::{ stopped: false, reads: [] }
+  FileHeld::{ stopped: false, reads: [], keep_cut: None }
 }
 
 /// Every read of it let go (only the last reader of a range stops its request), none asked after.
-pub fn FileHeld::stop(self : FileHeld) -> Unit {
+pub fn FileHeld::stop(self : FileHeld, keep_partial : Bool = false) -> Unit {
   self.stopped = true
   for i in 0..<self.reads.length() {
     self.reads[i].cancel()
   }
   self.reads.clear()
+  let keep = self.keep_cut
+  self.keep_cut = None
+  if keep_partial {
+    match keep {
+      Some(save) => save()
+      None => ()
+    }
+  }
 }
 
 /// `read` asked, unless what holds it was stopped (then nothing is asked, and it is never answered).
@@ -587,7 +668,7 @@ fn file_held_read(held : Option[FileHeld], read : () -> RangeRead) -> RangeRead 
 
 /// A part read with `keep` (`calls.ts` `keptFirst`): from `offset`, `length` bytes of a file `size` long, each stretch
 /// kept here (`look`) taken from here, and only each stretch between them not kept (to `next(at, end)`) asked of the
-/// station (`read(at, length, before, take, said, k)`: `before` bytes of the part had already, its bytes to `take` as
+/// station (`read(at, length, before, attempt, take, said, k)`: `before` bytes of the part had already, its bytes to `take` as
 /// they come, what the station says it is to `said`). The part goes on in its order, kept and fetched alike, to `sink`
 /// (none in the answer then), else counted to `heard`. What comes is kept (`keep`, where the station says it is the
 /// file kept: before the next stretch is looked at for the core's own `quiet` read, beside it otherwise) as each read
@@ -603,12 +684,13 @@ fn ClientCore::kept_first_k(
   size : Int64,
   look : (Int64, Int64, (Option[KeptBytes]) -> Unit) -> Unit,
   next : (Int64, Int64) -> Int64,
-  read : (Int64, Int64, Int64, (Bytes) -> Unit, (PartHead) -> Unit, (Result[PartGot, FileFail]) -> Unit) -> RangeRead,
+  read : (Int64, Int64, Int64, Int, (Bytes) -> Unit, (PartHead) -> Unit, (Result[PartGot, FileFail]) -> Unit) -> RangeRead,
   keep : (PartHead, Int64, Bytes, () -> Unit) -> Unit,
   same : (PartHead) -> Bool,
   k : (Result[KeptFirstGot, FileFail]) -> Unit,
   heard : Option[(Int64) -> Unit] = None,
   sink : Option[(Bytes) -> Unit] = None,
+  held : Option[FileHeld] = None,
 ) -> Unit {
   let _ = self
   let cap = if offset + length < size { offset + length } else { size }
@@ -628,7 +710,7 @@ fn ClientCore::kept_first_k(
   let changed = fn() -> Unit {
     k(Err(FileFail::{ error: protocol::CoreError::{ code: "changed", message: i18n_file_unreadable(self.lang) }, status: 0 }))
   }
-  self.kept_first_step(KeptFirst::{ offset, length, quiet, end, look, next, read, keep, same, k, heard, sink, out, type_, got, from_here, retries, answered, changed }, offset)
+  self.kept_first_step(KeptFirst::{ offset, length, quiet, end, look, next, read, keep, same, k, heard, sink, out, type_, got, from_here, retries, answered, changed, held }, offset)
 }
 
 /// What `kept_first_k` carries from one stretch to the next.
@@ -639,7 +721,7 @@ struct KeptFirst {
   end : Int64
   look : (Int64, Int64, (Option[KeptBytes]) -> Unit) -> Unit
   next : (Int64, Int64) -> Int64
-  read : (Int64, Int64, Int64, (Bytes) -> Unit, (PartHead) -> Unit, (Result[PartGot, FileFail]) -> Unit) -> RangeRead
+  read : (Int64, Int64, Int64, Int, (Bytes) -> Unit, (PartHead) -> Unit, (Result[PartGot, FileFail]) -> Unit) -> RangeRead
   keep : (PartHead, Int64, Bytes, () -> Unit) -> Unit
   same : (PartHead) -> Bool
   k : (Result[KeptFirstGot, FileFail]) -> Unit
@@ -652,6 +734,7 @@ struct KeptFirst {
   retries : Array[Int]
   answered : (String) -> Unit
   changed : () -> Unit
+  held : Option[FileHeld]
 }
 
 /// `kept_first_k`'s stretch from `at`: taken from here where kept, else asked of the station, a call of its own each
@@ -712,7 +795,18 @@ fn ClientCore::kept_first_step(self : ClientCore, kf : KeptFirst, at : Int64) ->
     let pieces : Array[Bytes] = []
     let head : Array[PartHead] = []
     let sent : Array[Int64] = [0L]
-    let _ = read(at, ask, at - offset, fn(piece : Bytes) -> Unit {
+    match kf.held {
+      Some(held) => if !held.stopped {
+        // Cancellation releases the range without calling its completion. Keep the matching prefix here.
+        held.keep_cut = Some(fn() -> Unit {
+          if head.length() > 0 && pieces.length() > 0 {
+            keep(head[0], at, join_pieces(pieces), fn() -> Unit { () })
+          }
+        })
+      }
+      None => ()
+    }
+    let _ = read(at, ask, at - offset, retries[0], fn(piece : Bytes) -> Unit {
       sent[0] = sent[0] + piece.length().to_int64()
       pieces.push(piece)
       if sink.is_none() {
@@ -727,6 +821,10 @@ fn ClientCore::kept_first_step(self : ClientCore, kf : KeptFirst, at : Int64) ->
         head.push(h)
       }
     }, fn(res : Result[PartGot, FileFail]) -> Unit {
+      match kf.held {
+        Some(held) => held.keep_cut = None
+        None => ()
+      }
       let said : Option[PartHead] = match res {
         Ok(a) => Some(a.head)
         Err(_) => if head.length() > 0 { Some(head[0]) } else { None }
@@ -785,7 +883,7 @@ fn ClientCore::kept_first_step(self : ClientCore, kf : KeptFirst, at : Int64) ->
             }
             if from_here[0] || at > offset {
               let whole : Array[Bytes] = []
-              let _ = read(offset, length, 0L, fn(piece : Bytes) -> Unit { whole.push(piece) }, fn(_ : PartHead) -> Unit { () }, fn(again : Result[PartGot, FileFail]) -> Unit {
+              let _ = read(offset, length, 0L, retries[0], fn(piece : Bytes) -> Unit { whole.push(piece) }, fn(_ : PartHead) -> Unit { () }, fn(again : Result[PartGot, FileFail]) -> Unit {
                 match again {
                   Err(f) => k(Err(f))
                   Ok(a) => k(Ok(KeptFirstGot::{ type_: a.head.type_, bytes: join_pieces(whole), got: Some(a) }))

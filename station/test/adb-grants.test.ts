@@ -9,7 +9,12 @@ import { test } from "node:test";
 import { PhoneGrants, type PhoneRequest } from "../src/adb/grants.ts";
 import { phoneTools } from "../src/adb/tool.ts";
 import { platform } from "../src/platform/index.ts";
-import { STILLFAIL_SURFACE } from "../src/store/store.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hub } from "../src/sessions/hub.ts";
+import { InternalChat } from "../src/sessions/internal.ts";
+import { STILLFAIL_SURFACE, Store } from "../src/store/store.ts";
 
 function world() {
   let now = 1_800_000_000_000;
@@ -614,5 +619,121 @@ test("a grant taken back on its own station keeps what was signed for it and tel
     assert.deepEqual(grants.revokesOfOwner("pat@example.com"), [signed]);
   } finally {
     w.db.close();
+  }
+});
+
+
+test("a failed phone card post drops the unposted pending row so the next ask posts a real card", async () => {
+  const w = world();
+  let fail = true;
+  w.hub.chat = () => ({
+    post: async () => {
+      if (fail) throw new Error("connect channel is not connected");
+      return "t_ok";
+    },
+  });
+  try {
+    await assert.rejects(() => w.grants.ask("s1", "debug login", false, undefined, "pat@example.com"), /connect channel is not connected/);
+    assert.equal(w.cards.length, 0);
+    assert.equal((w.db.prepare("SELECT count(*) AS n FROM adb_requests").get() as { n: number }).n, 0, "unposted pending request must not remain stuck");
+
+    fail = false;
+    const req = await w.grants.ask("s1", "debug login", false, undefined, "pat@example.com");
+    assert.equal(req.status, "pending");
+    assert.equal(req.cardTs, "t_ok");
+    assert.equal(w.cards.length, 1);
+  } finally {
+    w.db.close();
+  }
+});
+
+test("an existing cardless pending row on still.fail recovers by posting its missing card on the next ask", async () => {
+  const w = world();
+  try {
+    const legacy = { id: "p_legacy", session: "s1", chat: "CHAT/1.0", owner: "pat@example.com", reason: "debug login", at: 1_800_000_000, status: "pending" };
+    w.db.prepare("INSERT INTO adb_requests (id, session, owner, status, body) VALUES (?, ?, ?, 'pending', ?)").run(legacy.id, legacy.session, legacy.owner, JSON.stringify(legacy));
+    const recovered = await w.grants.ask("s1", "debug login", false, undefined, "pat@example.com");
+    assert.equal(recovered.id, "p_legacy");
+    assert.equal(recovered.thread, 1);
+    assert.equal(recovered.cardTs, "t1");
+    assert.equal(w.cards.length, 1);
+    assert.equal(w.cards[0]!.card.adb.request, "p_legacy");
+    assert.equal(w.cards[0]!.card.assignee, "pat@example.com");
+  } finally {
+    w.db.close();
+  }
+});
+
+test("a CMFT session joined under connect=channel uses internal chat to post phone approval cards", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-cmft-adb-card-"));
+  const store = Store.open(join(dir, "stillfail.db"));
+  const internal = new InternalChat();
+  const externalChannel = {
+    botUserId: () => "B_EXT",
+    workspace: () => "T_EXT",
+    post: async () => "ext_ts",
+  };
+  let extEnabled = false;
+  const hub = new Hub({
+    config: () => ({ connects: extEnabled ? [{ id: "channel", kind: "slack" }] : [], agents: [], workspaces: [] } as any),
+    store,
+    chats: (c) => (extEnabled && c === "channel" ? externalChannel as any : undefined),
+    drivers: [],
+    mcpUrl: "http://127.0.0.1:1/mcp",
+    internal,
+  });
+  try {
+    assert.equal(hub.chat("channel"), internal, "synthetic CMFT channel connect falls back to internal chat");
+    assert.equal(hub.surface("channel"), STILLFAIL_SURFACE);
+    extEnabled = true;
+    assert.equal(hub.chat("channel"), externalChannel as any, "a real configured connect named channel still takes precedence");
+    extEnabled = false;
+
+    const sessionKey = "channel:c:comma-1:cmft:router:test-1";
+    const now = Date.now();
+    store.insertSession({
+      key: sessionKey,
+      connect: "channel",
+      scope: "all",
+      title: "Router",
+      createdBy: "channel:user",
+      runtime: "claude",
+      profile: "default",
+      profilePinned: false,
+      profiles: null,
+      model: null,
+      effort: null,
+      fast: null,
+      workspace: dir,
+      cwd: null,
+      runtimeSessionId: null,
+      token: "tok",
+      createdAt: now,
+      lastActiveAt: now,
+      ws: "ws-1",
+      toldNotes: 0,
+    });
+    const home = store.openThreadOf(STILLFAIL_SURFACE, "CHAT", sessionKey, "Router", "channel:user", sessionKey);
+    store.joinThread(home.id, sessionKey, "channel");
+
+    const grants = new PhoneGrants({
+      db: store.db,
+      hub: hub as any,
+      home: () => "ws-1",
+      title: () => "Router",
+      now: () => 1_800_000_000_000,
+      id: () => "p_cmft_1",
+    });
+    const req = await grants.ask(sessionKey, "Reproduce Android sign-in", false, undefined, "pat@example.com");
+    assert.equal(req.status, "pending");
+    assert.equal(req.thread, home.id);
+    assert.ok(req.cardTs && req.cardTs.length > 0, "phone approval card must be posted with a cardTs");
+    const pendingCard = store.pendingCardHeader(home.id);
+    assert.ok(pendingCard !== null, "phone approval card must be present in the CMFT still.fail thread");
+    assert.equal((pendingCard![1] as any).assignee, "pat@example.com");
+    assert.equal((pendingCard![1] as any).adb.request, "p_cmft_1");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

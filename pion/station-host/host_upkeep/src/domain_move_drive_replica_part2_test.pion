@@ -1,0 +1,640 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_shim"
+import "js_json"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Domain 6 parity tests (Part 2 - Replica):
+// - replica-chat-bounded.test.ts: full serialized JSON <= budget, oversized 65536-char head.name bounded to 400 (present & absent), U+2028/U+2029 escaping, newest entries & sessions kept
+// - replica-export-bounded.test.ts: 200-chat incremental export pass reads <= 12 rows for 1 message, reopen reads <= small*2 + 10 with wrote == 0
+// - replica-export.test.ts: end-to-end SQLite export -> chat delete -> incremental batch -> take_back restore round-trip
+// - replica-path-escape-security.test.ts: restore merge isolation preserving local files + unplace_carried idempotent rollback on corrupt made.txt
+
+let D6_ORIGIN : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+let D6_HOME : String = "ws-home"
+
+fn d6_nothing_told() -> js_json::JValue {
+  match js_json::parse("{\"sessions\":[],\"threads\":[],\"removedSessions\":[],\"removedThreads\":[],\"transcripts\":[],\"noTranscripts\":true}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+}
+
+fn d6_places_home() -> js_json::JValue {
+  match js_json::parse("{\"home\":\"" + D6_HOME + "\",\"workspaces\":[{\"workspace\":\"" + D6_HOME + "\",\"name\":\"big\"}]}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+}
+
+fn d6_export_all(data : String) -> String {
+  let res = with_files(data, fn(files : builders_replica::Files) -> Result[String, String] {
+    let client = builders_core::ShellClient::new()
+    let exp = builders_replica::Exporter::new(client, "/", data + "/stillfail.db", data + "/replica", data, D6_ORIGIN, fn() -> Double { 1700000000000.0 })?
+    exp.set_places(d6_places_home())
+    let mut i = 0
+    while i < 20 {
+      let passed = jv(exp.pass(d6_nothing_told())?)
+      let more = match base_codec::json_get(passed, "more") { Some(Bool(b)) => b; _ => false }
+      if !more { break }
+      i += 1
+    }
+    exp.close()
+    let own = data + "/replica/own/" + D6_HOME
+    let entries = station_sys::read_dir(own).unwrap_or([])
+    let mut gen_dir = ""
+    for name in entries {
+      let cand = own + "/" + name
+      if files.exists(cand + "/head.json") { gen_dir = cand; break }
+    }
+    if gen_dir == "" { return Err("no exported generation found") }
+    Ok(gen_dir)
+  })
+  match res { Ok(d) => d; Err(e) => panic("d6_export_all failed: " + e) }
+}
+
+test "parity(replica-chat-bounded): read_chat bounds entries/sessions, 65536-char head.name (present & absent), and U+2028/U+2029 within --bytes" {
+  let data = d6_tmpdir("rcb")
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(data); panic(e.message) } }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  // 1) 400 messages (2/3 > 4096 bytes), station notices, 25 sessions (1 left), plus another chat.
+  let long_chunk = StringBuilder::new()
+  for _ in 0..<600 { long_chunk.write_string("0123456789") }
+  let long_str = long_chunk.to_string()
+  let ins = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('chat:big', 'chat', 'thread', 'claude', 'cc', ?1, 't-big', 1, 1, NULL)", [base_codec::json_str(data + "/sessions/chat/big/workspace")])?
+    let _ = t.run("INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (1, 'chat', 'CHAT', '1.1', 'Chat chat:big', 'p@x', 1)", [])?
+    let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, 'chat:big', 'chat', 1)", [])?
+    let mut n = 1
+    for i in 0..<400 {
+      let txt = if i % 3 == 2 { "said " + i.to_string() } else { "long " + i.to_string() + " " + long_str }
+      let ak = if i % 2 == 0 { "person" } else { "agent" }
+      let au = if i % 2 == 0 { "p@x" } else { "chat:big" }
+      let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (1, ?1, ?2, ?3, ?4, 'message', ?5, ?1)", [base_codec::json_int(n), base_codec::json_str("big." + i.to_string()), base_codec::json_str(ak), base_codec::json_str(au), base_codec::json_str(txt)])?
+      n += 1
+      if i % 50 == 0 {
+        let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (1, ?1, ?2, 'station', 'station', 'notice', ?3, ?1)", [base_codec::json_int(n), base_codec::json_str("note." + i.to_string()), base_codec::json_str("notice " + i.to_string())])?
+        n += 1
+      }
+    }
+    for s in 0..<25 {
+      let key = "chat:extra" + s.to_string()
+      let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'codex', 'cx', ?2, ?3, 1, 1, NULL)", [base_codec::json_str(key), base_codec::json_str(data + "/sessions/chat/" + key + "/workspace"), base_codec::json_str("t-" + key)])?
+      let left_col = if s == 24 { base_codec::json_int(999) } else { base_codec::json_null() }
+      let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at, left_at) VALUES (1, ?1, 'chat', ?2, ?3)", [base_codec::json_str(key), base_codec::json_int(10 + s), left_col])?
+    }
+    // Another chat (thread 2) that must never leak into thread 1.
+    let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('chat:other', 'chat', 'thread', 'claude', 'cc', ?1, 't-oth', 1, 1, NULL)", [base_codec::json_str(data + "/sessions/chat/other/workspace")])?
+    let _ = t.run("INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (2, 'chat', 'CHAT', '2.1', 'Chat other', 'p@x', 1)", [])?
+    let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (2, 'chat:other', 'chat', 1)", [])?
+    let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (2, 1, 'o.1', 'person', 'p@x', 'message', 'chat:other says secret', 1)", [])?
+    Ok(())
+  })
+  debug_assert(ins.is_ok(), "seed big chat")
+  db.close()
+
+  let gen_dir = d6_export_all(data)
+  let work = data + "/replica/chat-read.db"
+
+  // Overwrite head.name with 65536 ASCII chars to test oversized head.name truncation on both present and absent threads.
+  let head_path = gen_dir + "/head.json"
+  let head_raw = match station_sys::read_file_strict(head_path) { Ok(b) => b.to_string(); Err(_) => { d6_cleanup(data); panic("read head.json") } }
+  let head_j = match base_codec::json_parse(head_raw) { Ok(Obj(fs)) => fs; _ => { d6_cleanup(data); panic("parse head.json") } }
+  let big_name_sb = StringBuilder::new()
+  for _ in 0..<1024 { big_name_sb.write_string("NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN") }
+  let mut_fs : Array[(String, base_codec::Json)] = []
+  for f in head_j { mut_fs.push(f) }
+  base_codec::json_obj_set(mut_fs, "name", base_codec::json_str(big_name_sb.to_string()))
+  debug_assert(station_sys::write_file_atomic(head_path, base_codec::json_stringify(base_codec::json_obj(mut_fs)).to_bytes()), "rewrite head.json")
+
+  let check_res = with_files(data, fn(_files : builders_replica::Files) -> Result[Unit, String] {
+    let client = builders_core::ShellClient::new()
+    // Present thread within 65536 budget.
+    let read_v = builders_replica::read_chat(client, "/", gen_dir, work, 1.0, 200, 4096, 65536)?
+    let out_str = js_json::stringify_line(read_v)
+    debug_assert(out_str.to_bytes().length() <= 65536, "serialized present chat <= 65536 bytes, got " + out_str.to_bytes().length().to_string())
+    let read = jv(read_v)
+    debug_assert(jstr(read, "name").length() == 400, "present head.name truncated to 400, got " + jstr(read, "name").length().to_string())
+    let entries = match jget(read, "entries") { Arr(xs) => xs; _ => [] }
+    debug_assert(entries.length() > 0 && entries.length() < 200, "entries bounded: " + entries.length().to_string())
+    let mut saw_cut = false
+    for e in entries {
+      let txt = jstr(e, "text")
+      debug_assert(txt.to_bytes().length() <= 4096, "entry text <= 4096")
+      debug_assert(jstr(e, "author_kind") != "station", "no station notice")
+      debug_assert(!txt.contains("chat:other says"), "no other chat")
+      match base_codec::json_get(e, "cut") { Some(Bool(true)) => saw_cut = true; _ => () }
+    }
+    debug_assert(saw_cut, "a long entry was cut")
+    let last_txt = jstr(entries[entries.length() - 1], "text")
+    debug_assert(last_txt.starts_with("long 399 "), "newest entry kept last: " + last_txt.slice(0, 20))
+    let earlier = match base_codec::json_get(read, "earlier") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+    debug_assert(earlier == 400 - entries.length(), "earlier count matches")
+    let sessions = match jget(read, "sessions") { Arr(xs) => xs; _ => [] }
+    debug_assert(sessions.length() > 0 && sessions.length() <= 20, "sessions bounded")
+    debug_assert(jstr(sessions[0], "key") == "chat:extra23", "newest non-left session first: " + jstr(sessions[0], "key"))
+    debug_assert(file_size(work) == -1L, "scratch fold db removed after read_chat")
+
+    // Absent thread with 65536-char head.name.
+    let none_v = builders_replica::read_chat(client, "/", gen_dir, work, 987654.0, 200, 4096, 65536)?
+    let none_str = js_json::stringify_line(none_v)
+    debug_assert(none_str.to_bytes().length() <= 65536, "absent chat <= 65536 bytes")
+    let none = jv(none_v)
+    debug_assert(jget(none, "thread") is Null, "absent thread is null")
+    debug_assert(jstr(none, "name").length() == 400, "absent head.name truncated to 400")
+    Ok(())
+  })
+  d6_cleanup(data)
+  match check_res { Ok(_) => (); Err(e) => panic("read_chat check failed: " + e) }
+}
+
+test "parity(replica-export-bounded): 200-chat incremental export pass reads <= 12 rows for 1 message and reopen writes 0" {
+  let data = d6_tmpdir("reb")
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(data); panic(e.message) } }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  let ins = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<200 {
+      let tid = i + 1
+      let key = "chat:" + i.to_string()
+      let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', ?2, ?3, 1, 1, NULL)", [base_codec::json_str(key), base_codec::json_str(data + "/sessions/chat/" + i.to_string() + "/workspace"), base_codec::json_str("t-" + i.to_string())])?
+      let _ = t.run("INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (?1, 'chat', 'CHAT', ?2, ?3, 'p@x', 1)", [base_codec::json_int(tid), base_codec::json_str("ts-" + i.to_string()), base_codec::json_str("Chat " + i.to_string())])?
+      let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?1, ?2, 'chat', 1)", [base_codec::json_int(tid), base_codec::json_str(key)])?
+      for m in 1..<21 {
+        let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (?1, ?2, ?3, 'person', 'p@x', 'message', 'hi', ?2)", [base_codec::json_int(tid), base_codec::json_int(m), base_codec::json_str(i.to_string() + "." + m.to_string())])?
+      }
+    }
+    Ok(())
+  })
+  debug_assert(ins.is_ok(), "seed 200 chats x 20 messages")
+
+  let res = with_files(data, fn(_files : builders_replica::Files) -> Result[Unit, String] {
+    let client = builders_core::ShellClient::new()
+    let exp = builders_replica::Exporter::new(client, "/", data + "/stillfail.db", data + "/replica", data, D6_ORIGIN, fn() -> Double { 1.0 })?
+    exp.set_places(d6_places_home())
+    let mut rounds = 0
+    while rounds < 40 {
+      let p = jv(exp.pass(d6_nothing_told())?)
+      let more = match base_codec::json_get(p, "more") { Some(Bool(b)) => b; _ => false }
+      if !more { break }
+      rounds += 1
+    }
+    // Insert 1 message on thread 8 (chat:7).
+    let add = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (8, 21, '7.new', 'person', 'p@x', 'message', 'hello', 21)", [])?
+      Ok(())
+    })
+    debug_assert(add.is_ok(), "insert 1 message")
+    let told = match js_json::parse("{\"sessions\":[\"chat:7\"],\"threads\":[8],\"removedSessions\":[],\"removedThreads\":[],\"transcripts\":[],\"noTranscripts\":true}") { Ok(v) => v; Err(e) => return Err(e) }
+    let after = jv(exp.pass(told)?)
+    let wrote = match base_codec::json_get(after, "wrote") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+    let read = match base_codec::json_get(after, "read") { Some(Num(n, _)) => n.to_int(); _ => 9999 }
+    debug_assert(wrote == 1, "incremental pass wrote=1, got " + wrote.to_string())
+    debug_assert(read <= 12, "incremental pass read <= 12 rows, got " + read.to_string())
+    exp.close()
+
+    // Reopen exporter: nothing changed while away -> wrote == 0, bounded small-table scan.
+    let again = builders_replica::Exporter::new(client, "/", data + "/stillfail.db", data + "/replica", data, D6_ORIGIN, fn() -> Double { 1.0 })?
+    again.set_places(d6_places_home())
+    let first = jv(again.pass(d6_nothing_told())?)
+    let wrote2 = match base_codec::json_get(first, "wrote") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+    let read2 = match base_codec::json_get(first, "read") { Some(Num(n, _)) => n.to_int(); _ => 99999 }
+    debug_assert(wrote2 == 0, "reopen wrote == 0, got " + wrote2.to_string())
+    debug_assert(read2 <= 1300, "reopen reads only small tables (not 4000 entries), got " + read2.to_string())
+    again.close()
+    Ok(())
+  })
+  db.close()
+  d6_cleanup(data)
+  match res { Ok(_) => (); Err(e) => panic("replica-export-bounded failed: " + e) }
+}
+
+test "parity(replica-export): SQLite export -> chat delete -> incremental batch -> take_back restore round-trip" {
+  let base = d6_tmpdir("rexp-rt")
+  let src = base + "/src"
+  let dst = base + "/dst"
+  debug_assert(station_sys::mkdir_p(src) && station_sys::mkdir_p(dst), "mkdir src/dst")
+
+  let db = match sql_db::Db::create(src + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init src schema")
+  let ins = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<4 {
+      let key = "chat:c" + i.to_string()
+      let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', ?2, ?3, 1, 1, NULL)", [base_codec::json_str(key), base_codec::json_str(src + "/sessions/chat/c" + i.to_string() + "/workspace"), base_codec::json_str("tok-" + i.to_string())])?
+      let _ = t.run("INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (?1, 'chat', 'CHAT', ?2, ?3, 'p@x', 1)", [base_codec::json_int(i), base_codec::json_str("ts-" + i.to_string()), base_codec::json_str("Title " + i.to_string())])?
+      let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?1, ?2, 'chat', 1)", [base_codec::json_int(i), base_codec::json_str(key)])?
+      let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (?1, 1, ?2, 'person', 'p@x', 'message', ?3, 10)", [base_codec::json_int(i), base_codec::json_str(i.to_string() + ".1"), base_codec::json_str("msg " + i.to_string())])?
+    }
+    Ok(())
+  })
+  debug_assert(ins.is_ok(), "seed 3 chats")
+
+  let gen_name_res = with_files(src, fn(files : builders_replica::Files) -> Result[String, String] {
+    let client = builders_core::ShellClient::new()
+    let exp = builders_replica::Exporter::new(client, "/", src + "/stillfail.db", src + "/replica", src, D6_ORIGIN, fn() -> Double { 1700000000000.0 })?
+    exp.set_places(d6_places_home())
+    let _ = exp.pass(d6_nothing_told())?
+
+    // Delete chat 2 and add a new message to chat 1, then run incremental export pass.
+    let mut_ok = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("DELETE FROM entries WHERE thread = 2", [])?
+      let _ = t.run("DELETE FROM thread_sessions WHERE thread = 2", [])?
+      let _ = t.run("DELETE FROM threads WHERE id = 2", [])?
+      let _ = t.run("DELETE FROM sessions WHERE key = 'chat:c2'", [])?
+      let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (1, 2, '1.2', 'agent', 'chat:c1', 'message', 'msg 1 after', 20)", [])?
+      Ok(())
+    })
+    debug_assert(mut_ok.is_ok(), "delete chat 2 and add entry to chat 1")
+    let told = match js_json::parse("{\"sessions\":[\"chat:c1\"],\"threads\":[1],\"removedSessions\":[{\"key\":\"chat:c2\",\"ws\":null}],\"removedThreads\":[{\"id\":2,\"ws\":null}],\"transcripts\":[],\"noTranscripts\":true}") { Ok(v) => v; Err(e) => return Err(e) }
+    let _ = exp.pass(told)?
+    exp.close()
+
+    let own = src + "/replica/own/" + D6_HOME
+    let entries = station_sys::read_dir(own).unwrap_or([])
+    for name in entries {
+      if files.exists(own + "/" + name + "/head.json") { return Ok(name) }
+    }
+    Err("no gen found")
+  })
+  db.close()
+  let gen = match gen_name_res { Ok(g) => g; Err(e) => { d6_cleanup(base); panic(e) } }
+
+  // Stage exported generation into dst/restore/copy/<gen> + ready.json and run take_back!
+  let dst_db = match sql_db::Db::create(dst + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  debug_assert(station_store::init_schema(dst_db, 1).is_ok(), "init dst schema")
+  dst_db.close()
+
+  let restore_res = with_files(dst, fn(files : builders_replica::Files) -> Result[Unit, String] {
+    let copy_gen = dst + "/restore/copy/" + gen
+    let src_gen = src + "/replica/own/" + D6_HOME + "/" + gen
+    debug_assert(station_sys::mkdir_p(copy_gen + "/log") && station_sys::mkdir_p(dst + "/restore/copy/files"), "mkdir restore dirs")
+    let head_bytes = match station_sys::read_file_strict(src_gen + "/head.json") { Ok(b) => b; Err(_) => return Err("read head") }
+    debug_assert(station_sys::write_file_atomic(copy_gen + "/head.json", head_bytes), "copy head")
+    for bname in station_sys::read_dir(src_gen + "/log").unwrap_or([]) {
+      let bb = match station_sys::read_file_strict(src_gen + "/log/" + bname) { Ok(b) => b; Err(_) => return Err("read batch " + bname) }
+      debug_assert(station_sys::write_file_atomic(copy_gen + "/log/" + bname, bb), "copy batch " + bname)
+    }
+    let ready = base_codec::json_stringify(base_codec::json_obj([
+      ("origin", base_codec::json_str(D6_ORIGIN)),
+      ("workspace", base_codec::json_str(D6_HOME)),
+      ("gen", base_codec::json_str(gen)),
+      ("name", base_codec::json_str("src-station")),
+      ("from", base_codec::json_str("peer-1")),
+    ]))
+    debug_assert(station_sys::write_file_atomic(dst + "/restore/ready.json", ready.to_bytes()), "write ready.json")
+    let client = builders_core::ShellClient::new()
+    match builders_replica::take_back(client, "/", dst, dst + "/stillfail.db", 1700000001000.0)? {
+      Some(out_v) => {
+        let out = jv(out_v)
+        debug_assert(jget(out, "error") is Null, "take_back error is null: " + base_codec::json_stringify(out))
+        Ok(())
+      }
+      None => Err("take_back returned None")
+    }
+  })
+  match restore_res { Ok(_) => (); Err(e) => { d6_cleanup(base); panic("take_back failed: " + e) } }
+
+  // Verify restored DB: chats 1 and 3 survived (chat 1 has 2 entries), chat 2 was deleted!
+  let check_db = match sql_db::Db::attach(dst + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  let c1_rows = match check_db.all("SELECT text FROM entries WHERE thread = 1 ORDER BY n", []) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(c1_rows.length() == 2, "chat 1 has 2 entries, got " + c1_rows.length().to_string())
+  let c2_sess = match check_db.first("SELECT key FROM sessions WHERE key = 'chat:c2'", []) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(c2_sess.is_none(), "deleted chat:c2 must not exist after restore")
+  let c3_sess = match check_db.first("SELECT key FROM sessions WHERE key = 'chat:c3'", []) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(c3_sess.is_some(), "chat:c3 must exist after restore")
+  check_db.close()
+  d6_cleanup(base)
+}
+
+test "parity(replica-path-escape-security): unplace_carried blocks on corrupt made.txt without mutating state and restores ORIGINAL on retry" {
+  let base = d6_tmpdir("rpes")
+  let data = base + "/data"
+  let id = "ho-rollback-1"
+  let key = "cl:C1:1001.000100"
+  let old_data = "/old/data"
+  let old_room = old_data + "/sessions/cl/C1-1001-000100"
+  let old_ws = old_room + "/workspace"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, runtime_session_id, token, created_at, last_active_at, ws) VALUES ('chat:victim', 'chat', 'all', 'agy', 'p1', ?1, 'ownedsid', 'tok-v', 1, 1, ?2)", [base_codec::json_str(data + "/sessions/chat/victim/workspace"), base_codec::json_str(D6_HOME)])?
+    Ok(())
+  })
+  debug_assert(seed.is_ok(), "seed victim session")
+  db.close()
+
+  // Pre-existing file at target so carry sets it aside.
+  let dst_file = data + "/sessions/cl/C1-1001-000100/workspace/notes.txt"
+  debug_assert(station_sys::mkdir_p(data + "/sessions/cl/C1-1001-000100/workspace"), "mkdir dst ws")
+  debug_assert(station_sys::write_file_atomic(dst_file, "ORIGINAL".to_bytes()), "write ORIGINAL")
+
+  // Stage handover files in handover/in/<id>/files/.
+  let payload = "slack-file"
+  let fh = crypto::sha256_hex(payload.to_bytes())
+  let in_dir = handover_dir(data) + "/in/" + id
+  let files_dir = in_files(data, id)
+  debug_assert(station_sys::mkdir_p(files_dir), "mkdir in files")
+  debug_assert(station_sys::write_file_atomic(files_dir + "/" + fh, payload.to_bytes()), "write payload blob")
+
+  let list_txt = base_codec::json_stringify(base_codec::json_obj([
+    ("path", base_codec::json_str(old_ws + "/notes.txt")),
+    ("hash", base_codec::json_str(fh)),
+    ("size", base_codec::json_int(payload.to_bytes().length())),
+    ("mode", base_codec::json_int(420)),
+    ("mtimeMs", sql_db::int64_to_json(1700000000000L)),
+  ])) + "\n" + base_codec::json_stringify(base_codec::json_obj([
+    ("path", base_codec::json_str(old_data + "/transcripts/agy/ok-tr.jsonl")),
+    ("hash", base_codec::json_str(fh)),
+    ("size", base_codec::json_int(payload.to_bytes().length())),
+    ("mode", base_codec::json_int(420)),
+    ("mtimeMs", sql_db::int64_to_json(1700000000000L)),
+  ])) + "\n"
+  let lh = crypto::sha256_hex(list_txt.to_bytes())
+  debug_assert(station_sys::write_file_atomic(files_dir + "/" + lh, list_txt.to_bytes()), "write list blob")
+
+  let idx_txt = base_codec::json_stringify(base_codec::json_obj([
+    ("v", base_codec::json_int(2)),
+    ("dataDir", base_codec::json_str(old_data)),
+    ("sessions", base_codec::json_arr([
+      base_codec::json_obj([
+        ("key", base_codec::json_str(key)),
+        ("workspace", base_codec::json_str(old_ws)),
+        ("room", base_codec::json_str(old_room)),
+        ("list", base_codec::json_str(lh)),
+        ("files", base_codec::json_int(2)),
+        ("bytes", base_codec::json_int(payload.to_bytes().length() * 2)),
+        ("at", base_codec::json_str(lh)),
+      ]),
+    ])),
+    ("gits", base_codec::json_arr([])),
+    ("skipped", base_codec::json_arr([])),
+    ("jobs", base_codec::json_arr([])),
+    ("bundles", base_codec::json_obj([])),
+    ("files", base_codec::json_int(2)),
+    ("bytes", base_codec::json_int(payload.to_bytes().length() * 2)),
+  ]))
+  let ih = crypto::sha256_hex(idx_txt.to_bytes())
+  debug_assert(station_sys::write_file_atomic(files_dir + "/" + ih, idx_txt.to_bytes()), "write idx blob")
+
+  let rt_sessions = base_codec::json_arr([
+    base_codec::json_obj([("key", base_codec::json_str(key)), ("runtime", base_codec::json_str("agy")), ("id", base_codec::json_str("ownedsid")), ("profile", base_codec::json_str("p1"))]),
+    base_codec::json_obj([("key", base_codec::json_str(key)), ("runtime", base_codec::json_str("agy")), ("id", base_codec::json_str("ok-tr")), ("profile", base_codec::json_str("p1"))]),
+  ])
+
+  // Place carried files via builders_replica::carry_place using authorized_transcripts (excluding ownedsid owned by victim).
+  let placed_ok = with_files(data, fn(files : builders_replica::Files) -> Result[Unit, String] {
+    let (rooms, workspaces) = carry_rooms(files, data, [key])
+    let allowed = authorized_transcripts(files, data, [key], rt_sessions, workspaces)?
+    let mut has_owned = false
+    let mut has_ok = false
+    for a in allowed {
+      if a.contains("ownedsid") { has_owned = true }
+      if a.contains("ok-tr") { has_ok = true }
+    }
+    debug_assert(!has_owned && has_ok, "authorized_transcripts excludes victim ownedsid and allows ok-tr")
+    let _ = builders_replica::carry_place(
+      files, data, files_dir + "/" + ih, files_dir,
+      Some(in_dir + "/made.txt"), Some(in_dir + "/aside"), Some(in_dir + "/placed.txt"), true,
+      allowed_rooms=Some(rooms), allowed_workspaces=Some(workspaces), allowed_transcripts=Some(allowed), skip_unallowed_transcripts=true,
+    )?
+    Ok(())
+  })
+  match placed_ok { Ok(_) => (); Err(e) => { d6_cleanup(base); panic("place failed: " + e) } }
+  match station_sys::read_file_strict(dst_file) {
+    Ok(b) => debug_assert(b.to_string() == payload, "placed payload overwrote dst_file")
+    Err(_) => { d6_cleanup(base); panic("dst_file missing after place") }
+  }
+
+  // Corrupt made.txt -> unplace_carried_inner MUST fail without mutating placed file or deleting aside/list.txt!
+  let made_path = in_dir + "/made.txt"
+  let saved_made = match station_sys::read_file_strict(made_path) { Ok(b) => b; Err(_) => { d6_cleanup(base); panic("read made.txt") } }
+  debug_assert(station_sys::write_file_atomic(made_path, "not-json\n".to_bytes()), "corrupt made.txt")
+  let bad_drop = unplace_carried_inner(data, id)
+  debug_assert(bad_drop.is_err(), "corrupt made.txt must fail unplace_carried")
+  match station_sys::read_file_strict(dst_file) {
+    Ok(b) => debug_assert(b.to_string() == payload, "corrupt made.txt must not mutate dst_file")
+    Err(_) => { d6_cleanup(base); panic("dst_file vanished on corrupt drop") }
+  }
+  debug_assert(file_size(in_dir + "/aside/list.txt") > 0L, "corrupt made.txt must preserve aside/list.txt")
+
+  // Restore made.txt -> retry unplace_carried_inner cleanly restores ORIGINAL and deletes ok-tr.jsonl!
+  debug_assert(station_sys::write_file_atomic(made_path, saved_made), "restore made.txt")
+  let ok_drop = unplace_carried_inner(data, id)
+  match ok_drop { Ok(_) => (); Err(e) => { d6_cleanup(base); panic("retry unplace_carried failed: " + e) } }
+  match station_sys::read_file_strict(dst_file) {
+    Ok(b) => debug_assert(b.to_string() == "ORIGINAL", "retry unplace_carried restored ORIGINAL")
+    Err(_) => { d6_cleanup(base); panic("dst_file missing after rollback") }
+  }
+  debug_assert(file_size(data + "/transcripts/agy/ok-tr.jsonl") == -1L, "carried transcript removed on rollback")
+  d6_cleanup(base)
+}
+
+test "parity(replica-export): take_back keeps pending restore when attachment dir is blocked, resumes cleanly on retry, and refuses second restore as notEmpty" {
+  let base = d6_tmpdir("rexp-pend")
+  let src = base + "/src"
+  let dst = base + "/dst"
+  debug_assert(station_sys::mkdir_p(src + "/sessions/chat/c1/workspace/uploads") && station_sys::mkdir_p(dst), "mkdir src/dst")
+
+  let pic_body = "a picture bytes"
+  let pic_path = src + "/sessions/chat/c1/workspace/uploads/pic.png"
+  let pic_hash = crypto::sha256_hex(pic_body.to_bytes())
+  debug_assert(station_sys::write_file_atomic(pic_path, pic_body.to_bytes()), "write pic.png")
+
+  let db = match sql_db::Db::create(src + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init src schema")
+  let att_json = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_obj([("name", base_codec::json_str("pic.png")), ("path", base_codec::json_str(pic_path))]),
+  ]))
+  let seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('chat:c1', 'chat', 'thread', 'claude', 'cc', ?1, 'tok-1', 1, 1, NULL)", [base_codec::json_str(src + "/sessions/chat/c1/workspace")])?
+    let _ = t.run("INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (1, 'chat', 'CHAT', '1.1', 'Chat c1', 'p@x', 1)", [])?
+    let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, 'chat:c1', 'chat', 1)", [])?
+    let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, attachments, at) VALUES (1, 1, '1.1', 'person', 'p@x', 'message', 'look', ?1, 10)", [base_codec::json_str(att_json)])?
+    Ok(())
+  })
+  debug_assert(seed.is_ok(), "seed attachment chat")
+  db.close()
+
+  let gen = {
+    let gdir = d6_export_all(src)
+    let parts = gdir.split("/")
+    parts[parts.length() - 1]
+  }
+  let src_gen = src + "/replica/own/" + D6_HOME + "/" + gen
+
+  // Stage into fresh dst, with a regular file blocking dst/sessions/chat/c1/workspace/uploads.
+  let ddb = match sql_db::Db::create(dst + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  debug_assert(station_store::init_schema(ddb, 1).is_ok(), "init dst schema")
+  ddb.close()
+  let copy_gen = dst + "/restore/copy/" + gen
+  let copy_files = dst + "/restore/copy/files"
+  debug_assert(station_sys::mkdir_p(copy_gen + "/log") && station_sys::mkdir_p(copy_files), "mkdir restore copy")
+  let head_b = match station_sys::read_file_strict(src_gen + "/head.json") { Ok(b) => b; Err(_) => panic("read head") }
+  debug_assert(station_sys::write_file_atomic(copy_gen + "/head.json", head_b), "copy head")
+  for bname in station_sys::read_dir(src_gen + "/log").unwrap_or([]) {
+    let bb = match station_sys::read_file_strict(src_gen + "/log/" + bname) { Ok(b) => b; Err(_) => panic("read batch") }
+    debug_assert(station_sys::write_file_atomic(copy_gen + "/log/" + bname, bb), "copy batch")
+  }
+  debug_assert(station_sys::write_file_atomic(copy_files + "/" + pic_hash, pic_body.to_bytes()), "stage pic blob")
+  let ready = base_codec::json_stringify(base_codec::json_obj([
+    ("origin", base_codec::json_str(D6_ORIGIN)),
+    ("workspace", base_codec::json_str(D6_HOME)),
+    ("gen", base_codec::json_str(gen)),
+    ("name", base_codec::json_str("laptop")),
+    ("from", base_codec::json_str("peer-1")),
+  ]))
+  debug_assert(station_sys::write_file_atomic(dst + "/restore/ready.json", ready.to_bytes()), "write ready")
+
+  let blocker = dst + "/sessions/chat/c1/workspace/uploads"
+  debug_assert(station_sys::mkdir_p(dst + "/sessions/chat/c1/workspace"), "mkdir ws")
+  debug_assert(station_sys::write_file_atomic(blocker, "in the way".to_bytes()), "write blocker file")
+
+  let run_tb = fn(now : Double) -> base_codec::Json {
+    let res = with_files(dst, fn(_files : builders_replica::Files) -> Result[base_codec::Json, String] {
+      let client = builders_core::ShellClient::new()
+      let _ = builders_replica::take_back(client, "/", dst, dst + "/stillfail.db", now)?
+      let raw = match station_sys::read_file_strict(dst + "/replica/restored.json") { Ok(b) => b.to_string(); Err(_) => return Err("restored.json missing") }
+      match base_codec::json_parse(raw) { Ok(j) => Ok(j); Err(e) => Err(e) }
+    })
+    match res { Ok(j) => j; Err(e) => { d6_cleanup(base); panic("take_back failed: " + e) } }
+  }
+
+  // 1) Blocked file placement -> pending=true, reason="error", restore/ kept, rows + replica_restore_files committed.
+  let out1 = run_tb(1700000001000.0)
+  debug_assert(match base_codec::json_get(out1, "pending") { Some(Bool(true)) => true; _ => false }, "pending must be true: " + base_codec::json_stringify(out1))
+  debug_assert(jstr(out1, "reason") == "error", "reason == error")
+  debug_assert(file_size(dst + "/restore/ready.json") > 0L, "ready.json kept while pending")
+  debug_assert(file_size(copy_files + "/" + pic_hash) > 0L, "staged blob kept while pending")
+  let cdb1 = match sql_db::Db::attach(dst + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let rf_n = match cdb1.first("SELECT COUNT(*) AS n FROM replica_restore_files", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+  let th_n = match cdb1.first("SELECT COUNT(*) AS n FROM threads", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+  cdb1.close()
+  debug_assert(rf_n > 0 && th_n > 0, "rows and replica_restore_files persisted while pending")
+
+  // 2) Clear blocker and re-run take_back -> does NOT refuse existing rows as notEmpty; places pic.png and drops restore/.
+  debug_assert(station_sys::unlink(blocker), "remove blocker")
+  let out2 = run_tb(1700000002000.0)
+  debug_assert(jget(out2, "error") is Null, "retry error is null: " + base_codec::json_stringify(out2))
+  debug_assert(match base_codec::json_get(out2, "pending") { Some(Bool(false)) => true; _ => false }, "retry pending is false")
+  debug_assert(file_size(dst + "/restore/ready.json") == -1L, "restore/ cleaned after completion")
+  match station_sys::read_file_strict(dst + "/sessions/chat/c1/workspace/uploads/pic.png") {
+    Ok(b) => debug_assert(b.to_string() == pic_body, "pic.png placed cleanly")
+    Err(_) => { d6_cleanup(base); panic("pic.png missing after retry") }
+  }
+
+  // 3) Second restore into station that now has chats -> refused reason="notEmpty" and restore/ dropped.
+  let gen2 = "1-00000000"
+  let copy_gen2 = dst + "/restore/copy/" + gen2
+  debug_assert(station_sys::mkdir_p(copy_gen2 + "/log") && station_sys::mkdir_p(dst + "/restore/copy/files"), "mkdir second restore")
+  let h2_j = match base_codec::json_parse(head_b.to_string()) { Ok(Obj(fs)) => fs; _ => panic("parse head") }
+  let h2_fs : Array[(String, base_codec::Json)] = []
+  for f in h2_j { h2_fs.push(f) }
+  base_codec::json_obj_set(h2_fs, "gen", base_codec::json_str(gen2))
+  debug_assert(station_sys::write_file_atomic(copy_gen2 + "/head.json", base_codec::json_stringify(base_codec::json_obj(h2_fs)).to_bytes()), "write gen2 head")
+  for bname in station_sys::read_dir(src_gen + "/log").unwrap_or([]) {
+    let bb = match station_sys::read_file_strict(src_gen + "/log/" + bname) { Ok(b) => b; Err(_) => panic("read batch") }
+    debug_assert(station_sys::write_file_atomic(copy_gen2 + "/log/" + bname, bb), "copy batch 2")
+  }
+  let ready2 = base_codec::json_stringify(base_codec::json_obj([
+    ("origin", base_codec::json_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")),
+    ("workspace", base_codec::json_str(D6_HOME)),
+    ("gen", base_codec::json_str(gen2)),
+    ("name", base_codec::json_str("other")),
+    ("from", base_codec::json_str("peer-2")),
+  ]))
+  debug_assert(station_sys::write_file_atomic(dst + "/restore/ready.json", ready2.to_bytes()), "write ready2")
+  let out3 = run_tb(1700000003000.0)
+  debug_assert(jstr(out3, "reason") == "notEmpty", "second restore refused as notEmpty: " + base_codec::json_stringify(out3))
+  debug_assert(file_size(dst + "/restore/ready.json") == -1L, "refused restore/ cleaned up")
+  d6_cleanup(base)
+}
+
+test "parity(replica-path-escape-security): take_back restore merge isolation preserves existing local conflict file untouched" {
+  let base = d6_tmpdir("rpes-merge")
+  let src = base + "/src"
+  let dst = base + "/dst"
+  debug_assert(station_sys::mkdir_p(src + "/sessions/chat/c1/workspace/uploads") && station_sys::mkdir_p(dst + "/sessions/chat/c1/workspace/uploads"), "mkdir dirs")
+
+  let remote_body = "REMOTE-RESTORED-BYTES"
+  let pic_path = src + "/sessions/chat/c1/workspace/uploads/pic.png"
+  let pic_hash = crypto::sha256_hex(remote_body.to_bytes())
+  debug_assert(station_sys::write_file_atomic(pic_path, remote_body.to_bytes()), "write remote pic")
+
+  let db = match sql_db::Db::create(src + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init src schema")
+  let att_json = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_obj([("name", base_codec::json_str("pic.png")), ("path", base_codec::json_str(pic_path))]),
+  ]))
+  let seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('chat:c1', 'chat', 'thread', 'claude', 'cc', ?1, 'tok-1', 1, 1, NULL)", [base_codec::json_str(src + "/sessions/chat/c1/workspace")])?
+    let _ = t.run("INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (1, 'chat', 'CHAT', '1.1', 'Chat c1', 'p@x', 1)", [])?
+    let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, 'chat:c1', 'chat', 1)", [])?
+    let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, attachments, at) VALUES (1, 1, '1.1', 'person', 'p@x', 'message', 'look', ?1, 10)", [base_codec::json_str(att_json)])?
+    Ok(())
+  })
+  debug_assert(seed.is_ok(), "seed src")
+  db.close()
+
+  let gen = {
+    let gdir = d6_export_all(src)
+    let parts = gdir.split("/")
+    parts[parts.length() - 1]
+  }
+  let src_gen = src + "/replica/own/" + D6_HOME + "/" + gen
+
+  // Pre-existing local file at exact target path in dst!
+  let local_file = dst + "/sessions/chat/c1/workspace/uploads/pic.png"
+  debug_assert(station_sys::write_file_atomic(local_file, "LOCAL-CONFLICT-KEEP".to_bytes()), "write local conflict")
+
+  let ddb = match sql_db::Db::create(dst + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  debug_assert(station_store::init_schema(ddb, 1).is_ok(), "init dst schema")
+  ddb.close()
+  let copy_gen = dst + "/restore/copy/" + gen
+  let copy_files = dst + "/restore/copy/files"
+  debug_assert(station_sys::mkdir_p(copy_gen + "/log") && station_sys::mkdir_p(copy_files), "mkdir dst restore")
+  let head_b = match station_sys::read_file_strict(src_gen + "/head.json") { Ok(b) => b; Err(_) => panic("read head") }
+  debug_assert(station_sys::write_file_atomic(copy_gen + "/head.json", head_b), "copy head")
+  for bname in station_sys::read_dir(src_gen + "/log").unwrap_or([]) {
+    let bb = match station_sys::read_file_strict(src_gen + "/log/" + bname) { Ok(b) => b; Err(_) => panic("read batch") }
+    debug_assert(station_sys::write_file_atomic(copy_gen + "/log/" + bname, bb), "copy batch")
+  }
+  debug_assert(station_sys::write_file_atomic(copy_files + "/" + pic_hash, remote_body.to_bytes()), "stage remote pic")
+  let ready = base_codec::json_stringify(base_codec::json_obj([
+    ("origin", base_codec::json_str(D6_ORIGIN)),
+    ("workspace", base_codec::json_str(D6_HOME)),
+    ("gen", base_codec::json_str(gen)),
+    ("name", base_codec::json_str("laptop")),
+    ("from", base_codec::json_str("peer-1")),
+    ("merge", base_codec::json_bool(true)),
+  ]))
+  debug_assert(station_sys::write_file_atomic(dst + "/restore/ready.json", ready.to_bytes()), "write ready")
+
+  let out_res = with_files(dst, fn(_files : builders_replica::Files) -> Result[base_codec::Json, String] {
+    let client = builders_core::ShellClient::new()
+    let _ = builders_replica::take_back(client, "/", dst, dst + "/stillfail.db", 1700000001000.0)?
+    let raw = match station_sys::read_file_strict(dst + "/replica/restored.json") { Ok(b) => b.to_string(); Err(_) => return Err("restored.json missing") }
+    match base_codec::json_parse(raw) { Ok(j) => Ok(j); Err(e) => Err(e) }
+  })
+  let out = match out_res { Ok(j) => j; Err(e) => { d6_cleanup(base); panic("take_back failed: " + e) } }
+  debug_assert(jget(out, "error") is Null, "merge restore succeeds: " + base_codec::json_stringify(out))
+  let miss_n = match base_codec::json_get(out, "missing") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+  debug_assert(miss_n >= 1, "local conflict counted as missing (not verified placed), got " + miss_n.to_string())
+  match station_sys::read_file_strict(local_file) {
+    Ok(b) => debug_assert(b.to_string() == "LOCAL-CONFLICT-KEEP", "local conflict file preserved untouched")
+    Err(_) => { d6_cleanup(base); panic("local conflict file disappeared") }
+  }
+  d6_cleanup(base)
+}

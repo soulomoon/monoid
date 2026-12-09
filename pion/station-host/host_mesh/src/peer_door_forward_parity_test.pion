@@ -1,0 +1,375 @@
+import "base_codec"
+import "host_shim"
+import "station_mesh"
+
+// Parity tests for `station/test/peer-http.test.ts` (peer_door.pion) and
+// `station/test/peer-forward.test.ts` (forward_plane.pion):
+// - `/peer/<station>/<port>/<path>` URL parsing & invalid percent-encoding rejection
+// - `kept_under` redirect Location rewriting & hop-by-hop Connection header handling
+// - `Plane::gate_completed` anti-CSRF non-JSON / self / unknown station refusals
+// - `Plane::forward` open/duplicate/list/close/archived lifecycle & 30-min idle auto-close
+
+test "peer-http parity: peer_target parses valid /peer URLs and rejects invalid ports and encodings" {
+  match peer_target("/peer/Studio/11434/api/tags?x=1") {
+    Some(t) => debug_assert(t.station == "Studio" && t.given == "Studio" && t.port == 11434 && t.path == "/api/tags?x=1", "Studio target")
+    None => panic("expected valid Studio target")
+  }
+  match peer_target("/peer/my%20mac/80") {
+    Some(t) => debug_assert(t.station == "my mac" && t.given == "my%20mac" && t.port == 80 && t.path == "/", "percent-decoded target")
+    None => panic("expected valid percent-decoded target")
+  }
+  match peer_target("/peer/a+b/80/") {
+    Some(t) => debug_assert(t.station == "a+b" && t.given == "a+b" && t.port == 80 && t.path == "/", "literal + must not decode to space")
+    None => panic("expected valid literal + target")
+  }
+  match peer_target("/peer/a/8080?q") {
+    Some(t) => debug_assert(t.station == "a" && t.given == "a" && t.port == 8080 && t.path == "/?q", "query-only target")
+    None => panic("expected valid query-only target")
+  }
+  for bad in ["/peer/a", "/peer//80/", "/peer/a/0/", "/peer/a/65536/", "/peer/a/80x/", "/peer/%zz/80/", "/mcp"] {
+    debug_assert(peer_target(bad).is_none(), "expected None for invalid target: " + bad)
+  }
+}
+
+test "peer-http parity: kept_under rewrites relative Location redirects and connection_named detects hop headers" {
+  let head = "HTTP/1.1 302 Found\r\nLocation: /login?next=1\r\nContent-Length: 0\r\n\r\n"
+  let rewritten = kept_under(head, "/peer/Studio/8080")
+  debug_assert(rewritten.contains("Location: /peer/Studio/8080/login?next=1"), "relative Location rewritten: " + rewritten)
+
+  let proto_rel = "HTTP/1.1 302 Found\r\nLocation: //other.example/x\r\n\r\n"
+  debug_assert(kept_under(proto_rel, "/peer/Studio/8080") == proto_rel, "protocol-relative Location preserved")
+
+  let abs_url = "HTTP/1.1 302 Found\r\nLocation: https://other.example/x\r\n\r\n"
+  debug_assert(kept_under(abs_url, "/peer/Studio/8080") == abs_url, "absolute Location preserved")
+
+  let named = connection_named([("Connection", "keep-alive, X-Custom"), ("connection", "Content-Length")])
+  debug_assert(named.contains("x-custom") && named.contains("content-length"), "connection_named parses multiple headers")
+  debug_assert(hop("Host") && hop("Proxy-Authorization") && !hop("X-Custom"), "hop header set")
+}
+
+test "peer-http parity: Plane gateway rejects non-JSON browser requests, self, and unknown stations" {
+  let (p, front) = pr_make_plane()
+  // Reject raw HTTP GET line (anti-CSRF: only door JSON line allowed).
+  p.gate.calls.set(901L, GateCall::GateRead(GateConn::{ tcp: 50L, buf: StringBuilder::new() }))
+  debug_assert(p.gate_completed(host_shim::ShellDone::{ id: 901L, error: "", json: "{}", bytes: Some("GET / HTTP/1.1\r\n".to_bytes()) }, 1000L, WR_SECS), "non-json handled")
+  debug_assert(front.held.length() == 0, "non-json closed without dialing")
+
+  // Reject self station.
+  p.gate.calls.set(902L, GateCall::GateRead(GateConn::{ tcp: 51L, buf: StringBuilder::new() }))
+  debug_assert(p.gate_completed(host_shim::ShellDone::{ id: 902L, error: "", json: "{}", bytes: Some("{\"station\":\"st-a\",\"port\":8080}\n".to_bytes()) }, 1000L, WR_SECS), "self handled")
+  debug_assert(front.held.length() == 0, "self station never dialed")
+
+  // Reject invalid port.
+  p.gate.calls.set(903L, GateCall::GateRead(GateConn::{ tcp: 52L, buf: StringBuilder::new() }))
+  debug_assert(p.gate_completed(host_shim::ShellDone::{ id: 903L, error: "", json: "{}", bytes: Some("{\"station\":\"st-b\",\"port\":70000}\n".to_bytes()) }, 1000L, WR_SECS), "bad port handled")
+  debug_assert(front.held.length() == 0, "bad port never dialed")
+}
+
+test "peer-forward parity: Plane::forward validates inputs, lists empty, closes, archives, and auto-closes after 30-min idle" {
+  let (p, _front) = pr_make_plane()
+  let rq = ReplyQueue::new(16)
+
+  // Empty list returns "No forwarded ports.".
+  p.forward("{\"session\":\"s1\"}", Reply::{ queue: rq, token: 1L, wake: 0L }, 1000L, WR_SECS)
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => match rep.result {
+      Ok(ans) => debug_assert(ans.result == "\"No forwarded ports.\"", "empty list text: " + ans.result)
+      Err(e) => panic("unexpected list err: " + e)
+    }
+    _ => panic("missing list reply")
+  }
+
+  // Self station refused.
+  p.forward("{\"session\":\"s1\",\"station\":\"st-a\",\"port\":8080}", Reply::{ queue: rq, token: 2L, wake: 0L }, 1000L, WR_SECS)
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => match rep.result {
+      Err(e) => debug_assert(e.contains("another station"), "self station refused: " + e)
+      Ok(_) => panic("self station must be refused")
+    }
+    _ => panic("missing self refusal")
+  }
+
+  // Missing port / close with station refused.
+  p.forward("{\"session\":\"s1\",\"station\":\"st-b\",\"port\":0}", Reply::{ queue: rq, token: 3L, wake: 0L }, 1000L, WR_SECS)
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => debug_assert(rep.result.is_err(), "port 0 refused")
+    _ => panic("missing port 0 refusal")
+  }
+  p.forward("{\"session\":\"s1\",\"close\":9000,\"station\":\"st-b\"}", Reply::{ queue: rq, token: 4L, wake: 0L }, 1000L, WR_SECS)
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => match rep.result {
+      Err(e) => debug_assert(e.contains("close takes no station or port"), "close+station refused: " + e)
+      Ok(_) => panic("close+station must be refused")
+    }
+    _ => panic("missing close+station refusal")
+  }
+
+  // Seed an active forward at local port 18080 for s1 and verify duplicate open returns already forwarded.
+  p.forwards.by_local.set(18080, Forward::{ session: "s1", workspace: "w1", station: "st-b", name: "beta", port: 8080, job: "", local: 18080, listener: -1L, connections: 0, served: 0, quiet_since: 1000L, failed: "", down_until: 0L, cancelled: false })
+  p.forward("{\"session\":\"s1\",\"workspace\":\"w1\",\"station\":\"st-b\",\"port\":8080}", Reply::{ queue: rq, token: 5L, wake: 0L }, 2000L, WR_SECS)
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => match rep.result {
+      Ok(ans) => debug_assert(ans.result.contains("already forwarded"), "duplicate open note: " + ans.result)
+      Err(e) => panic("duplicate open failed: " + e)
+    }
+    _ => panic("missing duplicate reply")
+  }
+
+  // Another session cannot close s1's forward.
+  p.forward("{\"session\":\"s2\",\"close\":18080}", Reply::{ queue: rq, token: 6L, wake: 0L }, 2000L, WR_SECS)
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => debug_assert(rep.result.is_err() && p.forwards.by_local.contains(18080), "other session cannot close")
+    _ => panic("missing wrong-session close refusal")
+  }
+
+  // 30-min idle auto-close: kept at exact FORWARD_IDLE_MS, closed at FORWARD_IDLE_MS + 1.
+  p.forwards_tick(1000L + FORWARD_IDLE_MS)
+  debug_assert(p.forwards.by_local.contains(18080), "kept at exact 30 min boundary")
+  p.forwards_tick(1000L + FORWARD_IDLE_MS + 1L)
+  debug_assert(!p.forwards.by_local.contains(18080), "auto-closed after 30 min idle")
+
+  // Active connection (connections > 0) is NOT auto-closed; archived: true closes it.
+  p.forwards.by_local.set(18081, Forward::{ session: "s1", workspace: "w1", station: "st-b", name: "beta", port: 8081, job: "", local: 18081, listener: -1L, connections: 1, served: 1, quiet_since: 1000L, failed: "", down_until: 0L, cancelled: false })
+  p.forwards_tick(1000L + FORWARD_IDLE_MS + 60000L)
+  debug_assert(p.forwards.by_local.contains(18081), "active forward with connections>0 not idle-closed")
+  p.forward("{\"session\":\"s1\",\"archived\":true}", Reply::{ queue: rq, token: 7L, wake: 0L }, 5000L, WR_SECS)
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => debug_assert(rep.result.is_ok() && !p.forwards.by_local.contains(18081), "archived closes session forwards")
+    _ => panic("missing archived reply")
+  }
+}
+
+fn pdf_flush_relays(p : Plane, peer : String) -> Unit {
+  let s = pr_find_serial(p, peer)
+  if s != 0L {
+    let _ = p.peer_relays_completed(host_shim::ShellDone::{ id: s, error: "", json: "{}", bytes: None }, WR_SECS)
+  }
+}
+
+test "peer-forward parity: target station offline keeps listener, short-circuits next accept without dialing, lists offline + last_error, and recovers" {
+  // Mirrors station/test/peer-forward.test.ts:482-503 through Plane::forward_completed + Plane::forward (list_forwards).
+  let (p, _front) = pr_make_plane()
+  let rq = ReplyQueue::new(16)
+  p.forwards.by_local.set(18090, Forward::{ session: "s1", workspace: "w1", station: "st-b", name: "Studio", port: 8080, job: "", local: 18090, listener: 77L, connections: 0, served: 0, quiet_since: 1000L, failed: "", down_until: 0L, cancelled: false })
+
+  // 1. Accept first local connection -> dials 1 tunnel (TConnect) into p.forwards.calls.
+  p.forwards.calls.set(1001L, ForwardCall::Accepting(18090, 77L))
+  debug_assert(p.forward_completed(host_shim::ShellDone::{ id: 1001L, error: "", json: "{\"id\":501}", bytes: None }, 2000L, WR_SECS), "accept 1 handled")
+  pdf_flush_relays(p, "st-b")
+  let mut tunnel_id = 0L
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Tunneling(t) if t.local == 18090 => tunnel_id = cid
+      _ => ()
+    }
+  }
+  debug_assert(tunnel_id != 0L, "first accept must dial a tunnel")
+
+  // 2. Target station offline -> TConnect fails -> marks forward down, preserves listener, records last_error.
+  debug_assert(p.forward_completed(host_shim::ShellDone::{ id: tunnel_id, error: "connection refused", json: "{}", bytes: None }, 2100L, WR_SECS), "tunnel fail handled")
+  debug_assert(p.forwards.by_local.contains(18090), "listener stays open while target is offline")
+  let f = p.forwards.by_local[18090]
+  debug_assert(f.down_until == 2100L + DOWN_MS, "forward marked down for 10s after unreachable failure")
+  debug_assert(f.failed.contains("station Studio cannot be reached"), "last_error records unreachable: " + f.failed)
+
+  // 3. Second local connection while within 10s down window (2200ms < 12100ms) -> closed immediately WITHOUT dialing.
+  let mut accept_id = 0L
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Accepting(l, h) if l == 18090 && h == 77L => accept_id = cid
+      _ => ()
+    }
+  }
+  debug_assert(accept_id != 0L, "listener re-armed")
+  debug_assert(p.forward_completed(host_shim::ShellDone::{ id: accept_id, error: "", json: "{\"id\":502}", bytes: None }, 2200L, WR_SECS), "accept 2 handled")
+  let mut tunnels_after = 0
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Tunneling(_) => tunnels_after += 1
+      _ => ()
+    }
+  }
+  debug_assert(tunnels_after == 0, "marked-down forward must NOT dial mesh within 10s backoff window")
+
+  // 3b. After 10s backoff expires (13000ms >= 12100ms), next local connection automatically re-dials WITHOUT list_forwards!
+  let mut accept_id3 = 0L
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Accepting(l, h) if l == 18090 && h == 77L => accept_id3 = cid
+      _ => ()
+    }
+  }
+  debug_assert(accept_id3 != 0L, "listener re-armed after short-circuit")
+  debug_assert(p.forward_completed(host_shim::ShellDone::{ id: accept_id3, error: "", json: "{\"id\":503}", bytes: None }, 13000L, WR_SECS), "accept 3 handled after 10s backoff")
+  pdf_flush_relays(p, "st-b")
+  let mut redial_id = 0L
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Tunneling(t) if t.local == 18090 => redial_id = cid
+      _ => ()
+    }
+  }
+  debug_assert(redial_id != 0L, "after 10s backoff expiry, next accept MUST automatically re-dial without list_forwards")
+  // Fail that redial at 13100ms so down_until is re-armed for step 4/5 recovery check.
+  debug_assert(p.forward_completed(host_shim::ShellDone::{ id: redial_id, error: "connection refused", json: "{}", bytes: None }, 13100L, WR_SECS), "redial fail handled")
+  debug_assert(p.forwards.by_local[18090].down_until == 13100L + DOWN_MS, "redial failure re-arms 10s down_until")
+
+  // 4. Listing reports offline: station Studio cannot be reached + last_error while keeping count == 1.
+  p.forward("{\"session\":\"s1\"}", Reply::{ queue: rq, token: 10L, wake: 0L }, 2300L, WR_SECS)
+  let mut probe_id = 0L
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Tunneling(t) if t.tcp < 0L => probe_id = cid
+      _ => ()
+    }
+  }
+  debug_assert(probe_id != 0L, "list issued probe")
+  debug_assert(p.forward_completed(host_shim::ShellDone::{ id: probe_id, error: "host unreachable", json: "{}", bytes: None }, 2400L, WR_SECS), "probe fail handled")
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => match rep.result {
+      Ok(ans) => {
+        debug_assert(ans.result.contains("offline: station Studio cannot be reached"), "station_state offline: " + ans.result)
+        debug_assert(ans.result.contains("last_error") && ans.result.contains("cannot be reached"), "last_error present: " + ans.result)
+      }
+      Err(e) => panic("list failed: " + e)
+    }
+    _ => panic("missing offline list reply")
+  }
+  debug_assert(p.forwards.by_local.contains(18090), "forward count remains 1")
+
+  // 5. Target station restarts -> next list probe succeeds -> station_state=online and down cleared.
+  p.forward("{\"session\":\"s1\"}", Reply::{ queue: rq, token: 11L, wake: 0L }, 2500L, WR_SECS)
+  let mut p2 = 0L
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Tunneling(t) if t.tcp < 0L => p2 = cid
+      _ => ()
+    }
+  }
+  debug_assert(p2 != 0L, "second probe issued")
+  // Advance TConnect -> TOpen -> THead -> TFinish -> TRead({status:200}).
+  let advance_probe = fn(step_id : Int64, json : String, bytes : Option[Bytes]) -> Int64 {
+    debug_assert(p.forward_completed(host_shim::ShellDone::{ id: step_id, error: "", json: json, bytes: bytes }, 2600L, WR_SECS), "probe step")
+    for cid in p.forwards.calls.keys() {
+      match p.forwards.calls[cid] {
+        Tunneling(t) if t.tcp < 0L => return cid
+        _ => ()
+      }
+    }
+    0L
+  }
+  let s1 = advance_probe(p2, "{\"id\":601}", None)
+  let s2 = advance_probe(s1, "{\"id\":602}", None)
+  let s3 = advance_probe(s2, "{}", None)
+  let s4 = advance_probe(s3, "{}", None)
+  let _ = advance_probe(s4, "{}", Some("{\"status\":200}\n".to_bytes()))
+  match rq.recv_timeout(0L) {
+    Ok(Some(rep)) => match rep.result {
+      Ok(ans) => debug_assert(ans.result.contains("\\\"station_state\\\":\\\"online\\\""), "recovered online: " + ans.result)
+      Err(e) => panic("recovery list failed: " + e)
+    }
+    _ => panic("missing recovery list reply")
+  }
+  debug_assert(p.forwards.by_local[18090].down_until == 0L, "down_until cleared after station came back online")
+}
+
+test "peer-http parity: stale roster keeps in-flight served connection alive while peer removal cuts it" {
+  // Mirrors station/test/peer-http.test.ts:344-352 through Plane::peer_duplex_check.
+  let (p, _front) = pr_make_plane()
+  p.forwards.conns.set(888L, "st-c")
+  // Stale roster (peers_current = false) alone must NOT cut an in-flight served connection.
+  p.client.store.peers_current = false
+  p.peer_duplex_check(WR_SECS)
+  debug_assert(p.forwards.conns.contains(888L), "stale roster must keep in-flight peer-http connection alive")
+
+  // Removing st-c from the current roster cuts the in-flight connection immediately.
+  let _ = (p.client.store.fs.write_private_text)("/d/mesh/cloud.json", pr_two_ws_cloud("[{\"id\":\"st-both\",\"name\":\"both\",\"ips\":[]}]"))
+  let _ = p.client.store.reload()
+  p.client.store.peers_current = true
+  p.peer_duplex_check(WR_SECS)
+  debug_assert(!p.forwards.conns.contains(888L), "peer removal from current roster must cut in-flight connection")
+}
+
+test "peer-http parity: gateway timeout produces 504 Gateway Timeout with offline message" {
+  // Mirrors station/test/peer-http.test.ts:360-372 through Plane::gate_completed + forwards_tick -> real tcp.write -> gateway_error_reply.
+  let (p, _front) = pr_make_plane()
+  let tcp_writes : Array[(String, String)] = []
+  p.gate.shell_tap = Some(fn(op : String, args : String, bytes : Option[Bytes]) -> Unit {
+    if op == "tcp.write" {
+      match bytes {
+        Some(b) => tcp_writes.push((args, b.to_string().trim()))
+        None => ()
+      }
+    }
+  })
+  p.gate.calls.set(950L, GateCall::GateRead(GateConn::{ tcp: 66L, buf: StringBuilder::new() }))
+  debug_assert(
+    p.gate_completed(
+      host_shim::ShellDone::{ id: 950L, error: "", json: "{}", bytes: Some("{\"station\":\"st-b\",\"port\":8080}\n".to_bytes()) },
+      1000L,
+      WR_SECS,
+    ),
+    "gateway accepted valid peer target",
+  )
+  pdf_flush_relays(p, "st-b")
+  let mut t_deadline = 0L
+  let mut saw_greet = false
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Tunneling(t) if t.greet && t.tcp == 66L => {
+        saw_greet = true
+        t_deadline = t.deadline
+        debug_assert(t.name == "st-b", "tunnel preserves requested station name")
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_greet && t_deadline == 1000L + TUNNEL_MS, "gateway tunnel armed with TUNNEL_MS deadline")
+
+  // Advance clock past deadline -> forwards_tick marks tunnel gone and emits real tcp.write timeout line for tcp=66.
+  p.forwards_tick(t_deadline)
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Tunneling(t) if t.tcp == 66L => debug_assert(t.gone, "timed-out connect tunnel marked gone")
+      _ => ()
+    }
+  }
+  let mut timeout_line = ""
+  for w in tcp_writes {
+    if w.0.contains("66") { timeout_line = w.1 }
+  }
+  debug_assert(timeout_line.starts_with("timeout "), "forwards_tick emitted real tcp.write timeout line: " + timeout_line)
+
+  // Feed the ACTUAL tcp.write timeout line emitted by Plane::forwards_tick into peer_door gateway_error_reply -> 504 Gateway Timeout.
+  let reply_504 = gateway_error_reply(timeout_line)
+  debug_assert(reply_504.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"), "504 status: " + reply_504)
+  debug_assert(reply_504.contains("station st-b did not answer") && reply_504.contains("offline"), "504 body: " + reply_504)
+
+  // Non-timeout refusal through end_tunnel produces a real tcp.write `no ...` line -> 502 Bad Gateway.
+  p.gate.calls.set(951L, GateCall::GateRead(GateConn::{ tcp: 67L, buf: StringBuilder::new() }))
+  debug_assert(
+    p.gate_completed(
+      host_shim::ShellDone::{ id: 951L, error: "", json: "{}", bytes: Some("{\"station\":\"st-b\",\"port\":8080}\n".to_bytes()) },
+      2000L,
+      WR_SECS,
+    ),
+    "second gateway accepted valid peer target",
+  )
+  pdf_flush_relays(p, "st-b")
+  let mut t2_id = 0L
+  for cid in p.forwards.calls.keys() {
+    match p.forwards.calls[cid] {
+      Tunneling(t) if t.tcp == 67L => t2_id = cid
+      _ => ()
+    }
+  }
+  debug_assert(t2_id != 0L, "second gateway tunnel issued")
+  debug_assert(p.forward_completed(host_shim::ShellDone::{ id: t2_id, error: "refused", json: "{}", bytes: None }, 2100L, WR_SECS), "refusal handled")
+  let mut refused_line = ""
+  for w in tcp_writes {
+    if w.0.contains("67") { refused_line = w.1 }
+  }
+  debug_assert(refused_line.starts_with("no "), "refusal emitted real tcp.write no-line: " + refused_line)
+  let reply_502 = gateway_error_reply(refused_line)
+  debug_assert(reply_502.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "502 status: " + reply_502)
+}

@@ -37,7 +37,7 @@ export const COMMON_SHAPES: Record<string, Shape> = {
     ["id", "String"],
     ["name", "String", { said: true }],
     ["email", opt("String")],
-    ["via", "String", { doc: "local | cloud | slack | feishu" }],
+    ["via", "String", { doc: "local | cloud | slack | feishu | weixin" }],
     ["picture", opt("String"), { doc: "A Slack person's picture, as their Slack shows it; absent for others and from a station that does not say." }],
     ["shown", opt("PersonShown"), { doc: "As the core names them." }],
   ], { doc: "Who started a session or chat, or added a connect: an email, or \"slack:<connect>:<user>\"; \"local\" in records from\na station's own page, before it went." }),

@@ -13,16 +13,67 @@ pub fn BrowserManager::tabs_info(self : BrowserManager, session : String) -> Arr
   let infos : Array[browser_proto::FarviewTabInfo] = []
   for tab in self.tabs.get(session).unwrap_or([]) {
     if !tab.active() { continue }
-    infos.push(browser_proto::FarviewTabInfo::{id:tab.id,title:"",url:tab.address(),agent_port:tab.agent_port,chat_dir,running:true})
+    infos.push(browser_proto::FarviewTabInfo::{id:tab.id,title:tab.current_title(),url:tab.address(),agent_port:tab.agent_port,chat_dir,running:true})
   }
   infos
 }
 
+fn FarviewTabProc::current_title(self : FarviewTabProc) -> String {
+  let state = self.latest_page.lock()
+  let title = state.title
+  self.latest_page.unlock()
+  title
+}
+
 fn FarviewTabProc::address(self : FarviewTabProc) -> String {
+  let state = self.latest_page.lock()
+  let live = state.url
+  self.latest_page.unlock()
+  if live != "" { return live }
   match station_sys::read_file_under_nofollow_capped(self.tab_dir,"url",16384L) {
     Ok(text) if text.to_string().trim() != "" => text.to_string().trim()
     _ => self.url
   }
+}
+
+fn farview_probe_passkeys(w : World, agent_port : Int, stop : host_runtime::CancelToken) -> Result[Bool,String] {
+  match farview_agent(w,agent_port,stop,FarviewAgentCommand::Eval("typeof PublicKeyCredential === 'function' && typeof navigator.credentials.get === 'function'"))? {
+    Value("true") => Ok(true)
+    Value("false") => Ok(false)
+    _ => Err("Farview could not check its authenticator")
+  }
+}
+
+fn FarviewTabProc::supports_passkeys(self : FarviewTabProc, w : World) -> Result[Bool,String] {
+  if let Some(known) = self.has_passkeys { return Ok(known) }
+  let supported = farview_probe_passkeys(w,self.agent_port,self.token)?
+  self.has_passkeys = Some(supported)
+  Ok(supported)
+}
+
+fn migrate_legacy_farview_chat(data : String, relative : String, session : String, exe : String) -> Result[Unit,String] {
+  reap_farview_record(data,relative,relative,session,exe)?
+  match station_sys::unlink_under_nofollow(data,relative+"/host.json") {
+    Ok(_) | Err(-2) => ()
+    Err(_) => return Err("could not clear the previous Farview host record")
+  }
+  let moves = [("cookies.txt",relative+"/profile"),("storage.json",relative+"/profile"),("url",relative+"/tabs/0")]
+  for item in moves {
+    let src_rel = relative+"/"+item.0
+    match station_sys::file_open_ro_under_nofollow(data,src_rel) {
+      Ok(file) => file.close()
+      Err(-2) => continue
+      Err(_) => return Err("could not inspect legacy Farview file "+item.0)
+    }
+    if station_sys::ensure_dir_mode_under_nofollow(data,item.1,448).is_err() {
+      return Err("could not prepare Farview directory for "+item.0)
+    }
+    let dst_rel = item.1+"/"+item.0
+    if station_sys::publish_replace_under_nofollow(data,src_rel,dst_rel).is_err() {
+      return Err("could not move legacy Farview file "+item.0)
+    }
+  }
+  Ok(())
 }
 
 fn farview_tab_id(session : String, number : Int) -> String {
@@ -40,6 +91,7 @@ fn BrowserManager::start_farview(self : BrowserManager, w : World, s : Scope, in
     if previous.number == number { previous.wait_ended()? }
   }
   reap_farview_record(self.data_dir,relative,tab_relative,session,install.host)?
+  migrate_legacy_farview_chat(self.data_dir,relative,session,install.host)?
   self.clean_inherited_farview(w,s,install,session,chat_dir)?
   if station_sys::write_atomic_under_nofollow(self.data_dir,relative+"/session",session.to_bytes()).is_err() { return Err("cannot record the chat's browser directory") }
   let url = if address != "" { address } else {
@@ -52,14 +104,22 @@ fn BrowserManager::start_farview(self : BrowserManager, w : World, s : Scope, in
   let exited = AtomicInt::new(0)
   let done : Channel[Bool] = Channel::new(1)
   let profile_id = match window { Some(window) => window.id; None => id }
-  let process = spawn_farview_worker(w,s,install.host,chat_dir,tab_dir,profile_id,url,token,exited,done,self.stop,20000,window=window)?
-  let tab = FarviewTabProc::{id,number,profile_id,tab_dir,url,agent_port:process.agent,frame_port:process.frame,token,exited,done,inherited:None}
+  let retain = AtomicInt::new(0)
+  let process = spawn_farview_worker(w,s,install.host,chat_dir,tab_dir,profile_id,url,token,exited,done,self.stop,20000,window=window,retain=Some(retain))?
+  let latest_page = Mutex::new(FarviewPageState::{url:"",title:""})
+  let tab = FarviewTabProc::{id,number,profile_id,tab_dir,url,latest_page,has_passkeys:None,agent_port:process.agent,frame_port:process.frame,token,exited,done,retain,inherited:None}
   let live : Array[FarviewTabProc] = []
   if number == 0 { live.push(tab) }
   for old in self.tabs.get(session).unwrap_or([]) { if old.active() && old.number != number { live.push(old) } }
   if number != 0 { live.push(tab) }
   self.tabs.set(session,live)
-  if let Some(box) = self.notices { spawn(s,fn() -> Unit { watch_farview_tab(w,box,session,tab) }) }
+  if let Some(box) = self.notices {
+    let tab_id = tab.id
+    let frame_port = tab.frame_port
+    let tab_token = tab.token
+    let page_state = tab.latest_page
+    spawn(s,fn() -> Unit { watch_farview_tab(w,box,session,tab_id,frame_port,tab_token,page_state) })
+  }
   Ok(tab)
 }
 
@@ -75,7 +135,10 @@ fn BrowserManager::farview_tab(self : BrowserManager, session : String, id : Str
 fn farview_tab_lines(tabs : Array[browser_proto::FarviewTabInfo]) -> String {
   if tabs.length() == 0 { return "No tabs open (or the browser is not running): `browser` (action endpoint) starts it." }
   let out : Array[String] = []
-  for tab in tabs { out.push("- "+tab.id+" "+tab.url+" (agent port "+tab.agent_port.to_string()+")") }
+  for tab in tabs {
+    let title = if tab.title != "" { base_codec::json_stringify(base_codec::json_str(tab.title))+" " } else { "" }
+    out.push("- "+tab.id+" "+title+tab.url+" (agent port "+tab.agent_port.to_string()+")")
+  }
   out.join("\n")
 }
 
@@ -93,6 +156,15 @@ fn next_farview_tab(data : String, session : String) -> Int {
   next
 }
 
+fn farview_how_to(agent : String, port : Int, tabs : Array[browser_proto::FarviewTabInfo]) -> String {
+  let drive = agent+" 127.0.0.1 "+port.to_string()+" <step>..."
+  "This chat's browser runs: Farview (a browser whose pages run on this station and draw on people's devices).\n"+
+  farview_tab_lines(tabs)+"\nDrive a tab with: `"+drive+"`.\n"+
+  "Steps: `look`, `go:<address>`, `click:<selector>`, `fill:<selector>=<words>`, `submit:<selector>`, `key:<key>`, `back`, `forward`, `reload`, `wait:<ms>`, `shot:<file.png>`, `eval:<js>`.\n"+
+  "Files: `upload:<selector>=<file>[,<file>...]` gives a file input those files of this machine, as if a person chose them (the page sees them chosen: its input and change events, input.files, a form's upload). What a page downloads is saved, not shown, in its tab's own `downloads/` directory; the step `downloads` lists each file saved there, its name, size and path.\n"+
+  "Use `browser` action `open` (with `url`) to open a tab and `close` (with `tab`) to close it."
+}
+
 fn BrowserManager::farview_tool(self : BrowserManager, w : World, s : Scope, install : FarviewInstall, req : browser_proto::BrowserToolRequest, action : String) -> Result[browser_proto::BrowserToolResponse,String] {
   let session = req.session
   let id = req.tab.unwrap_or("")
@@ -105,10 +177,7 @@ fn BrowserManager::farview_tool(self : BrowserManager, w : World, s : Scope, ins
       if self.farview_tab(session,"").is_none() { let _ = self.start_farview(w,s,install,session,0,"")? }
       if action == "endpoint" {
         let tab = match self.farview_tab(session,id) { Some(tab) => tab; None => return Err("no such tab in this chat's browser: "+id) }
-        "This chat's browser runs: Farview (a browser whose pages run on this station and draw on people's devices).\n"+
-        farview_tab_lines(self.tabs_info(session))+"\nDrive a tab with: `"+drive(tab.agent_port)+"`.\n"+
-        "Steps: `look`, `go:<address>`, `click:<selector>`, `fill:<selector>=<words>`, `submit:<selector>`, `key:<key>`, `back`, `forward`, `reload`, `wait:<ms>`, `shot:<file.png>`, `eval:<js>`.\n"+
-        "Use `browser` action `open` (with `url`) to open a tab and `close` (with `tab`) to close it."
+        farview_how_to(install.agent,tab.agent_port,self.tabs_info(session))
       } else {
         let number = next_farview_tab(self.data_dir,session)
         let tab = self.start_farview(w,s,install,session,number,req.url.unwrap_or(""))?
@@ -166,5 +235,9 @@ pub fn BrowserManager::handle_browser_tool(self : BrowserManager, w : World, s :
   let action = if req.action == "" { "endpoint" } else { req.action }
   if engine is browser_proto::BrowserEngine::Farview && install is Some(farview) {
     self.farview_tool(w,s,farview,req,action)
-  } else { self.chrome.tool(w,s,req.session,action) }
+  } else {
+    let response = self.chrome.tool(w,s,req.session,action,self.views)?
+    if action == "endpoint" { self.restore_chrome_grants(w,s,req.session)? }
+    Ok(response)
+  }
 }

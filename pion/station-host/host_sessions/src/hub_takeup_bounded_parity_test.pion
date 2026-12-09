@@ -1,0 +1,257 @@
+// Parity tests for `station/test/hub-takeup-bounded.test.ts` on production `host_sessions/src/warm.pion`
+// (`runner_takeup_sessions` wired into `take_up_left_from`):
+// - Bounded lookup across 40 vs 400 unrelated sessions (0 full-table scans, constant vm_steps)
+// - Colliding key_part names (index + dirty journal), running Codex sessions, 64-bit rowid 9007199254740993 tie-break,
+//   runtime/activity updates, deletions, >64 dirty fallback
+// - Single WAL snapshot read across sandbox_name_meta, sandbox_name_rows, and sessions
+
+import "base_codec"
+import "builders_legacy"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+
+fn htb_finish(db : sql_db::Db) -> Unit {
+  for _ in 0..<2000 {
+    match builders_legacy::sandbox_step(db, 64) {
+      Ok(true) => return
+      Ok(false) => ()
+      Err(_) => panic("sandbox_step failed")
+    }
+  }
+  panic("sandbox_step did not converge")
+}
+
+fn htb_add_session(db : sql_db::Db, key : String, runtime : String, running : Int, last_active_at : Int64, archived : Bool) -> Unit {
+  let arch_j = if archived { base_codec::json_int(1) } else { base_codec::json_null() }
+  jno_must_run(
+    db,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,archived_at) VALUES(?1,'cl','thread',?2,'cc','/workspace',?3,?4,0,?5,?6)",
+    [
+      base_codec::json_str(key),
+      base_codec::json_str(runtime),
+      base_codec::json_str(key),
+      base_codec::json_int(running),
+      sql_db::int64_to_json(last_active_at),
+      arch_j,
+    ],
+  )
+}
+
+fn htb_keys(rows : Array[Map[String, base_codec::Json]]) -> Array[String] {
+  let out : Array[String] = []
+  for r in rows { out.push(text_column(r, "key")) }
+  out
+}
+
+fn htb_taken_by(rows : Array[Map[String, base_codec::Json]], runners : Map[String, Bool]) -> Array[String] {
+  let out : Array[String] = []
+  for r in rows {
+    let key = text_column(r, "key")
+    let rt = text_column(r, "runtime")
+    let running = match sql_db::row_val(r, "running") { Num(n, _) => n != 0.0; _ => false }
+    if rt == "codex" {
+      if running { out.push(key) }
+    } else {
+      match station_drivers::runtime_kind_from_str(rt) {
+        Some(k) => {
+          if runners.contains(station_drivers::runner_id(k, key)) { out.push(key) }
+        }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+test "parity(hub-takeup-bounded): bounded lookup across 40/400 unrelated sessions, colliding keyPart, 64-bit rowid, >64 dirty fallback, and WAL snapshot" {
+  // 1) Bounded lookup across 40 vs 400 unrelated sessions: 0 full-table scans & constant vm_steps.
+  let mut steps_40 = -1
+  let mut steps_400 = -1
+  for unrelated in [40, 400] {
+    let st = jno_open_mem()
+    let db = st.db
+    htb_add_session(db, "claude", "claude", 0, 20L, false)
+    htb_add_session(db, "codex", "codex", 1, 10L, false)
+    htb_add_session(db, "idle-codex", "codex", 0, 30L, false)
+    jno_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<unrelated {
+        let k = "other:" + i.to_string()
+        let arch = if i % 2 == 1 { base_codec::json_int(1) } else { base_codec::json_null() }
+        let _ = t.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,archived_at) VALUES(?1,'cl','thread','claude','cc',?2,?1,0,0,?3,?4)",
+          [base_codec::json_str(k), base_codec::json_str("/other/" + i.to_string()), sql_db::int64_to_json(i.to_int64()), arch],
+        )?
+      }
+      Ok(())
+    })
+    debug_assert(builders_legacy::sandbox_enable(db).is_ok(), "sandbox_enable")
+    htb_finish(db)
+
+    let mut total_steps = 0
+    let mut full_scans = 0
+    db.set_query_observer(
+      Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+        if sql == RUNNER_TAKEUP_SESSIONS_SQL || sql == RUNNER_TAKEUP_NAMES_SQL {
+          total_steps = total_steps + steps
+        } else if sql.contains("FROM sessions WHERE runtime IN") {
+          full_scans = full_scans + 1
+        }
+      }),
+    )
+    let part = builders_legacy::key_part("claude")
+    let rows = match runner_takeup_sessions(db, [part]) {
+      Ok(Some(rs)) => rs
+      Ok(None) => panic("expected prepared runner_takeup_sessions")
+      Err(e) => panic("runner_takeup_sessions failed: " + e.message)
+    }
+    db.set_query_observer(None)
+    debug_assert(full_scans == 0, "0 full-table scans")
+    debug_assert(htb_keys(rows) == ["claude", "codex"], "matched claude + running codex")
+    if unrelated == 40 { steps_40 = total_steps } else { steps_400 = total_steps }
+    st.close()
+  }
+  debug_assert(steps_40 > 0 && steps_400 == steps_40, "constant vm_steps across 40 vs 400 unrelated sessions: " + steps_40.to_string() + " vs " + steps_400.to_string())
+
+  // 2) Colliding keyPart names, running Codex, 64-bit rowid 9007199254740993 tie-break, runtime/activity updates, delete, >64 dirty fallback.
+  let st2 = jno_open_mem()
+  let db2 = st2.db
+  let first = "a:b"
+  let second = builders_legacy::key_part(first)
+  debug_assert(builders_legacy::key_part(second) == builders_legacy::key_part(first), "colliding keyPart")
+  let runners : Map[String, Bool] = Map::new()
+  runners.set(station_drivers::runner_id(station_drivers::RuntimeKind::Claude, first), true)
+  runners.set("unknown-runner", true)
+  htb_add_session(db2, first, "claude", 0, 10L, false)
+  htb_add_session(db2, "codex", "codex", 1, 10L, true)
+  htb_add_session(db2, "idle-codex", "codex", 0, 20L, false)
+  debug_assert(builders_legacy::sandbox_enable(db2).is_ok(), "sandbox_enable 2")
+  htb_finish(db2)
+  // Insert colliding key into dirty journal
+  htb_add_session(db2, second, "claude", 0, 10L, true)
+  let parts = [builders_legacy::key_part(first)]
+  let check_matches_all = fn() -> Array[String] {
+    let rows = match runner_takeup_sessions(db2, parts) {
+      Ok(Some(rs)) => rs
+      _ => panic("expected Some from runner_takeup_sessions")
+    }
+    let all = match db2.all("SELECT * FROM sessions ORDER BY last_active_at DESC, rowid ASC", []) {
+      Ok(rs) => rs
+      Err(e) => panic("list sessions: " + e.message)
+    }
+    let got = htb_taken_by(rows, runners)
+    let exp = htb_taken_by(all, runners)
+    debug_assert(got == exp, "takeup mismatch: got=" + got.join(",") + " exp=" + exp.join(","))
+    got
+  }
+  debug_assert(check_matches_all() == [first, "codex", second], "initial colliding + codex order")
+  jno_must_exec(db2, "UPDATE sessions SET rowid = 9007199254740993 WHERE key = 'a:b'")
+  let _ = check_matches_all()
+  jno_must_run(db2, "UPDATE sessions SET runtime = 'dsh', last_active_at = 30 WHERE key = ?1", [base_codec::json_str(second)])
+  let _ = check_matches_all()
+  jno_must_run(db2, "DELETE FROM sessions WHERE key = ?1", [base_codec::json_str(first)])
+  let _ = check_matches_all()
+  jno_must_run(db2, "UPDATE sessions SET runtime = 'claude' WHERE key = ?1", [base_codec::json_str(second)])
+  let _ = check_matches_all()
+  // >64 dirty rows triggers fallback (`Ok(None)`) until drained
+  jno_must_tx(db2, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<65 {
+      let k = "new-" + i.to_string()
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,archived_at) VALUES(?1,'cl','thread','claude','cc','/workspace',?1,0,0,?2,NULL)",
+        [base_codec::json_str(k), sql_db::int64_to_json(i.to_int64())],
+      )?
+    }
+    Ok(())
+  })
+  debug_assert(
+    match runner_takeup_sessions(db2, parts) { Ok(None) => true; _ => false },
+    ">64 dirty rows returns None fallback",
+  )
+  htb_finish(db2)
+  let _ = check_matches_all()
+  st2.close()
+
+  // 3) Single WAL snapshot across sandbox_name_meta, sandbox_name_rows, and sessions.
+  let dir = scratch("hub-takeup-snapshot")
+  let path = dir + "/stillfail.db"
+  let st3 = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let writer = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach: " + e.message) }
+  htb_add_session(st3.db, "session", "claude", 0, 1L, false)
+  debug_assert(builders_legacy::sandbox_enable(st3.db).is_ok(), "sandbox_enable 3")
+  htb_finish(st3.db)
+  let mut deleted = false
+  st3.db.set_query_observer(
+    Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+      if !deleted && sql.starts_with("SELECT 1 FROM sandbox_name_meta") {
+        jno_must_run(writer, "DELETE FROM sessions WHERE key = 'session'", [])
+        deleted = true
+      }
+    }),
+  )
+  let snap_rows = match runner_takeup_sessions(st3.db, [builders_legacy::key_part("session")]) {
+    Ok(Some(rs)) => rs
+    _ => panic("expected snapshot rows")
+  }
+  st3.db.set_query_observer(None)
+  debug_assert(deleted, "concurrent writer deleted session after meta check")
+  debug_assert(htb_keys(snap_rows) == ["session"], "single WAL snapshot kept session")
+  let after_rows = match runner_takeup_sessions(st3.db, [builders_legacy::key_part("session")]) {
+    Ok(Some(rs)) => rs
+    _ => panic("expected after rows")
+  }
+  debug_assert(htb_keys(after_rows).length() == 0, "next read sees deletion")
+  writer.close()
+  st3.close()
+  jno_rm_dir(dir)
+}
+
+test "parity(hub-recover-online-bounded): restore_waiting_timers skips 40/400 idle, running, active, and empty sessions with constant vm_steps" {
+  let run_case = fn(idle_n : Int) -> (Array[String], Int, Int) {
+    let st = jpi_open_mem()
+    let db = st.db
+    jno_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<idle_n {
+        let k = "idle-" + i.to_string()
+        let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES(?1,'connected','thread','claude','cc','/w',?1,0,0,0)", [base_codec::json_str(k)])?
+        let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES(?1,?2,'user',0,1,'completed','all_done')", [base_codec::json_str("t-" + k), base_codec::json_str(k)])?
+      }
+      // waiting, refill, running (running=1), active (ended_at=NULL), empty (no turns)
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('waiting','connected','thread','claude','cc','/w','waiting',0,0,0)", [])?
+      let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('tw','waiting','user',0,1,'completed','waiting',30)", [])?
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('refill','connected','thread','claude','cc','/w','refill',0,0,0)", [])?
+      let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail,declared) VALUES('tr','refill','user',0,1,'failed','rate_limit:later',NULL)", [])?
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('running','connected','thread','claude','cc','/w','running',1,0,0)", [])?
+      let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('trun','running','user',0,1,'completed','waiting',30)", [])?
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('active','connected','thread','claude','cc','/w','active',0,0,0)", [])?
+      let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('tact','active','user',0,NULL,NULL,'waiting',30)", [])?
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('empty','connected','thread','claude','cc','/w','empty',0,0,0)", [])?
+      Ok(())
+    })
+    let mut recover_steps = 0
+    let mut thread_reads = 0
+    db.set_query_observer(
+      Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+        if sql == RECOVER_WAITS_INDEXED_SQL {
+          recover_steps = recover_steps + steps
+        } else if sql.contains("FROM threads") || sql.contains("FROM thread_sessions") {
+          thread_reads = thread_reads + 1
+        }
+      }),
+    )
+    let owner = wt_test_owner("")
+    restore_waiting_timers(db, owner, Map::new(), 1000L, 50000L)
+    db.set_query_observer(None)
+    let resumed : Array[String] = []
+    if owner.waiting.contains("waiting") { resumed.push("waiting") }
+    if owner.waiting.contains("refill") { resumed.push("refill") }
+    debug_assert(owner.waiting.length() == 2, "only waiting & refill restored, got " + owner.waiting.length().to_string())
+    st.close()
+    (resumed, recover_steps, thread_reads)
+  }
+  let (r40, s40, t40) = run_case(40)
+  let (r400, s400, t400) = run_case(400)
+  debug_assert(r40 == ["waiting", "refill"] && r400 == ["waiting", "refill"], "exact resumed set")
+  debug_assert(t40 == 0 && t400 == 0, "0 thread lookups during wait recovery")
+  debug_assert(s40 > 0 && s400 == s40, "constant vm_steps across 40 vs 400 idle sessions: " + s40.to_string() + " vs " + s400.to_string())
+}

@@ -1528,6 +1528,34 @@ describe("the accounts routes", { concurrency: true }, () => {
     await t.close();
   });
 
+  test("an Antigravity CLI subscription enables agyFastReset only when turned on; no other profile says it", async () => {
+    const t = await rig();
+    assert.equal(t.view("cx")!.agyFastReset, undefined);
+    assert.equal((await t.call("PUT", "/profiles/ag", { runtime: "agy", access: { kind: "subscription" } }))[0], 200);
+    assert.equal(t.profile("ag")!.agyFastReset, undefined);
+    assert.equal(t.view("ag")!.agyFastReset, false);
+    assert.equal((await t.call("PUT", "/profiles/ag", { agyFastReset: true }))[0], 200);
+    assert.equal(t.profile("ag")!.agyFastReset, true);
+    await t.call("PUT", "/profiles/ag", { name: "Antigravity" });
+    assert.equal(t.view("ag")!.agyFastReset, true, "survives other edits");
+    await t.call("PUT", "/profiles/ag", { agyFastReset: false });
+    assert.equal(t.profile("ag")!.agyFastReset, undefined, "only the default's opposite is written");
+    assert.equal(t.view("ag")!.agyFastReset, false);
+    assert.deepEqual(await t.call("PUT", "/profiles/ag", { agyFastReset: "no" }), [400, { error: "agyFastReset must be a boolean" }]);
+    // Machine-login agy subscription profile also allows toggling agyFastReset.
+    const raw = JSON.parse(readFileSync(join(t.data, "config.json"), "utf8"));
+    raw.profiles.push({ id: "ag-m", runtime: "agy", home: "homes/ag-m", machine: true, access: { kind: "subscription" } });
+    writeFileSync(join(t.data, "config.json"), JSON.stringify(raw));
+    assert.equal(t.view("ag-m")!.agyFastReset, false);
+    assert.equal((await t.call("PUT", "/profiles/ag-m", { agyFastReset: true }))[0], 200);
+    assert.equal(t.profile("ag-m")!.agyFastReset, true);
+    assert.equal(t.view("ag-m")!.agyFastReset, true);
+    await t.call("PUT", "/profiles/ag-m", { agyFastReset: false });
+    assert.equal(t.profile("ag-m")!.agyFastReset, undefined);
+    assert.equal(t.view("ag-m")!.agyFastReset, false);
+    await t.close();
+  });
+
   test("an Anthropic key on Claude Code has a Fast default too; a Claude Code profile on its own variables does not", async () => {
     const t = await rig();
     assert.equal(t.view("cc")!.fast, null);

@@ -7,8 +7,12 @@ import "lock"
 import "sql_db"
 import "station_cloud"
 import "station_common"
+import "station_mesh"
 import "station_rig"
 import "station_rules_bridge"
+import "station_store"
+
+pub let RIG_NOT_GIVEN : String = station_mesh::NOT_GIVEN
 
 fn read_persisted_rig_add(store : station_cloud::CloudStore, ws : String, rig : String) -> Result[Option[form::Json], String] {
   let db_path = store.data + store.sep + "stillfail.db"
@@ -469,6 +473,228 @@ pub fn PlaneInbox::take_rig_add(
     Ok(Some(r)) => r
     Ok(None) => Err((503, "plane actor stopped"))
     Err(_) => Err((504, "take_rig_add timed out"))
+  }
+}
+
+fn delete_persisted_rig_add_if_no_pin(store : station_cloud::CloudStore, ws : String, rig : String) -> Result[Bool, String] {
+  let db_path = store.data + store.sep + "stillfail.db"
+  if !(store.fs.exists)(db_path) { return Ok(false) }
+  let db = match sql_db::Db::attach(db_path, 250) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let st = station_store::Store::{ db: db, path: db_path, schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false }
+  let res = match st.delete_rig_add_if_no_pin(ws, rig) {
+    Ok(dropped) => Ok(dropped)
+    Err(e) => if e.message.contains("no such table") { Ok(false) } else { Err(e.message) }
+  }
+  let _ = db.close()
+  res
+}
+
+/// Drop a persisted pin-less `rig_adds` row iff it still matches `signed_json_str` and has `pin IS NULL`
+/// (1:1 with Node `RigAdds.dropIfMatches(ws, rig, signed, true)` on `RIG_ADD_NEEDS_PIN`).
+pub fn drop_rig_add_if_matches_in_store(
+  store : station_cloud::CloudStore,
+  ws : String,
+  rig_id : String,
+  signed_json_str : String,
+  now_secs : Int64,
+) -> Result[Bool, String] {
+  let signed_json = match form::parse_json(signed_json_str) {
+    Ok(v) => v
+    Err(_) => return Ok(false)
+  }
+  let db_err : Array[String] = []
+  let adds = make_mesh_rig_adds(store, now_secs)
+  let _ = adds.set_persistence(
+    fn(w : String, r : String) -> Result[Option[form::Json], String] {
+      match read_persisted_rig_add(store, w, r) {
+        Ok(v) => Ok(v)
+        Err(e) => { db_err.push(e); Err(e) }
+      }
+    },
+    fn(_w : String, _r : String, _b : form::Json) -> Result[Unit, String] { Ok(()) },
+    delete_fn=Some(fn(w : String, r : String) -> Result[Bool, String] {
+      match delete_persisted_rig_add_if_no_pin(store, w, r) {
+        Ok(b) => Ok(b)
+        Err(e) => { db_err.push(e); Err(e) }
+      }
+    }),
+  )
+  let dropped = adds.drop_if_matches(ws, rig_id, signed_json)
+  if db_err.length() > 0 { return Err(db_err[0]) }
+  Ok(dropped)
+}
+
+/// Find the owner's personal lock chain kept in `CloudStore` that contains `sig_key`, preferring `bound_genesis`
+/// and falling back across all of `owner`'s kept personal logs (1:1 with Node `rigs/module.ts` `chainForRigAdd`).
+pub fn chain_for_rig_add_in_store(
+  store : station_cloud::CloudStore,
+  owner : String,
+  sig_key : String,
+  bound_genesis : Option[String],
+) -> Option[Array[form::Json]] {
+  if owner == "" || sig_key == "" { return None }
+  let matches = fn(chain : Array[form::Json]) -> Bool {
+    if chain.length() == 0 { return false }
+    match station_rules_bridge::person_fold(chain, owner, verify_fn=store.verify_fn) {
+      Ok(pf) => pf.devices.contains(sig_key)
+      Err(_) => false
+    }
+  }
+  match bound_genesis {
+    Some(bg) if bg != "" => match store.person_chain_by_genesis(bg) {
+      Some(c) if matches(c) => return Some(c)
+      _ => ()
+    }
+    _ => ()
+  }
+  for i in 0..<store.person_chains.length() {
+    let c = store.person_chains[i].1
+    if matches(c) { return Some(c) }
+  }
+  None
+}
+
+fn form_sig_key(v : form::Json) -> String {
+  match v {
+    form::Json::Obj(fs) => {
+      for kv in fs {
+        if kv.0 == "sig" {
+          match kv.1 {
+            form::Json::Obj(sfs) => {
+              for skv in sfs {
+                if skv.0 == "key" {
+                  match skv.1 { form::Json::Str(s) => return s; _ => return "" }
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
+/// Build the recovery `rig.added` payload JSON (`{ signed, pin?, chain? }`) from persisted `rig_adds` and
+/// `CloudStore` personal logs (1:1 with Node `rigs/module.ts` `enqueueRigAddRecovery` payload construction).
+pub fn build_rig_add_recovery_payload_in_store(
+  store : station_cloud::CloudStore,
+  ws : String,
+  rig_id : String,
+  rig_owner : String,
+  now_secs : Int64,
+) -> Result[Option[String], String] {
+  let held = match read_persisted_rig_add(store, ws, rig_id)? {
+    Some(v) => v
+    None => return Ok(None)
+  }
+  let pin_opt : Option[form::Json] = match read_persisted_rig_add_pin(store, ws, rig_id) {
+    Some(raw) if raw != "" => match form::parse_json(raw) { Ok(v) => Some(v); Err(_) => None }
+    _ => None
+  }
+  let sig_key = match pin_opt {
+    Some(pv) => {
+      let pk = form_sig_key(pv)
+      if pk != "" { pk } else { form_sig_key(held) }
+    }
+    None => form_sig_key(held)
+  }
+  let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
+  let bound : Option[String] = match store.locked(now_secs.to_double(), ws=ws_opt) {
+    Some(eff) => match eff.state { Some(ls) => ls.persons.get(rig_owner); None => None }
+    None => None
+  }
+  let chain_opt = chain_for_rig_add_in_store(store, rig_owner, sig_key, bound)
+  let fields : Array[(String, form::Json)] = [("signed", held)]
+  match pin_opt { Some(pv) => fields.push(("pin", pv)); None => () }
+  match chain_opt { Some(ch) => fields.push(("chain", form::Json::Arr(ch))); None => () }
+  Ok(Some(form::json_stringify(form::Json::Obj(fields))))
+}
+
+pub enum RigAddRecoveryOp {
+  DropIfMatches(String, String, String, Channel[Result[Bool, String]])
+  BuildPayload(String, String, String, Channel[Result[Option[String], String]])
+}
+
+fn refuse_rig_add_recovery(op : RigAddRecoveryOp) -> Unit {
+  match op {
+    RigAddRecoveryOp::DropIfMatches(_, _, _, reply) => { let _ = reply.send(Err("plane actor stopped")) }
+    RigAddRecoveryOp::BuildPayload(_, _, _, reply) => { let _ = reply.send(Err("plane actor stopped")) }
+  }
+}
+
+fn refuse_rig_plane_msg(msg : PlaneMessage) -> Unit {
+  match msg {
+    CommitRigDue(_, _, reply) => { let _ = reply.send(Err("station mesh stopped")) }
+    PersistRigPendingLock(_, _, reply) => { let _ = reply.send(Err("station mesh stopped")) }
+    PersistRigFullPending(_, _, reply) => { let _ = reply.send(Err("station mesh stopped")) }
+    PersistRigPending(_, _, _, _, _, _, reply) => { let _ = reply.send(Err((503, "station mesh stopped"))) }
+    VerifyRigAdd(_, _, reply) => { let _ = reply.send(Some(false)) }
+    TakeRigAdd(_, _, _, _, _, reply) => { let _ = reply.send(Err((503, "plane actor stopped"))) }
+    RigAddRecovery(op) => refuse_rig_add_recovery(op)
+    _ => ()
+  }
+}
+
+fn Plane::handle_persist_rig_full_pending(self : Plane, store : station_cloud::CloudStore, ws : String, at_s : Int64, secs : Int64, reply : Channel[Result[Unit, String]]) -> Unit {
+  let res = persist_rig_full_pending_in_store(store, ws, at_s)
+  if res.is_ok() { self.members_changed(secs); self.rosters_changed() }
+  let _ = reply.send(res)
+}
+
+fn Plane::handle_take_rig_add(self : Plane, store : station_cloud::CloudStore, ws : String, rig_id : String, rig_owner : String, signed_json : String, pin_json : Option[String], secs : Int64, reply : Channel[Result[Option[String], (Int, String)]]) -> Unit {
+  let res = take_rig_add_in_store(store, ws, rig_id, rig_owner, signed_json, pin_json, secs)
+  if res.is_ok() { self.members_changed(secs); self.rosters_changed() }
+  let _ = reply.send(res)
+}
+
+fn Plane::handle_rig_add_recovery(self : Plane, store : station_cloud::CloudStore, op : RigAddRecoveryOp, secs : Int64) -> Unit {
+  match op {
+    RigAddRecoveryOp::DropIfMatches(ws, rig_id, signed_json, reply) => {
+      let res = drop_rig_add_if_matches_in_store(store, ws, rig_id, signed_json, secs)
+      match res { Ok(true) => { self.members_changed(secs); self.rosters_changed() }; _ => () }
+      let _ = reply.send(res)
+    }
+    RigAddRecoveryOp::BuildPayload(ws, rig_id, rig_owner, reply) => {
+      let _ = reply.send(build_rig_add_recovery_payload_in_store(store, ws, rig_id, rig_owner, secs))
+    }
+  }
+}
+
+pub fn PlaneInbox::drop_rig_add_if_matches(
+  self : PlaneInbox,
+  ws : String,
+  rig_id : String,
+  signed_json : String,
+) -> Result[Bool, String] {
+  let reply : Channel[Result[Bool, String]] = Channel::new(1)
+  let msg = PlaneMessage::RigAddRecovery(RigAddRecoveryOp::DropIfMatches(ws, rig_id, signed_json, reply))
+  if !self.input.send(move msg) { return Err("plane actor stopped") }
+  match reply.recv_timeout(10000L) {
+    Ok(Some(r)) => r
+    Ok(None) => Err("plane actor stopped")
+    Err(_) => Err("drop_rig_add_if_matches timed out")
+  }
+}
+
+pub fn PlaneInbox::rig_add_recovery_payload(
+  self : PlaneInbox,
+  ws : String,
+  rig_id : String,
+  rig_owner : String,
+) -> Result[Option[String], String] {
+  let reply : Channel[Result[Option[String], String]] = Channel::new(1)
+  let msg = PlaneMessage::RigAddRecovery(RigAddRecoveryOp::BuildPayload(ws, rig_id, rig_owner, reply))
+  if !self.input.send(move msg) { return Err("plane actor stopped") }
+  match reply.recv_timeout(10000L) {
+    Ok(Some(r)) => r
+    Ok(None) => Err("plane actor stopped")
+    Err(_) => Err("rig_add_recovery_payload timed out")
   }
 }
 

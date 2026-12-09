@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { Effect, Exit, Scope, Stream } from "effect";
 import { log } from "../ops/log.ts";
+import { working } from "../ops/awake.ts";
 import { wall } from "../ops/fibers.ts";
 import { type Cloud, meshDir } from "../cloud/state.ts";
 import type { MeshSideShape } from "../services.ts";
@@ -25,7 +26,7 @@ import type { Json } from "../store/store.ts";
 import { type PeerBus, Refused, type PeerCall, type Rtt } from "./bus.ts";
 import { HubClient, type HubDial, HubError, type HubTokenResult, loadHubPqKey } from "./hub-client.ts";
 import { HubStreamBridge } from "./hub-stream-bridge.ts";
-import { HUB_PEER, type HubSettings, type StateEvent, type StateItem, type StateKind, hubSettingsOf, hubUrl } from "./hub-protocol.ts";
+import { HUB_PEER, type HubSettings, type StateEvent, type StateItem, type StateKind, hubModeOf, hubSettingsOf, hubUrl } from "./hub-protocol.ts";
 import type { Admin } from "../api/admin.ts";
 import type { Accepted } from "../cloud/provider.ts";
 import type { ControlPlaneShape } from "../cloud/plane.ts";
@@ -528,6 +529,8 @@ export class HubSyncBridge {
     const w = home ? null : ws;
     switch (kind) {
       case "lock": {
+        // (a chain that did not move is the control plane's to keep level, as between stations: lock-sync.ts)
+        if (cloud.cloudLevel?.(w) === true) return;
         if (cloud.chain(w)?.state) return syncWith(cloud, call, HUB_PEER, w);
         const off = cloud.lockOff(w);
         if (off !== null) return offerOff(cloud, call, HUB_PEER, w, off);
@@ -535,6 +538,7 @@ export class HubSyncBridge {
         return;
       }
       case "person":
+        if (cloud.cloudLevel?.(w, false) === true) return;
         await personSyncWith(chains, call, HUB_PEER, ws);
         return bodiesSyncWith(cloud, call, HUB_PEER, ws);
       case "ways":
@@ -604,7 +608,7 @@ export function effectiveHubSettings(
   const checked = hubUrl(cloudHub.url);
   if (checked === null) return null;
   return {
-    settings: { url: checked, mode: "resident", fallback: true },
+    settings: { url: checked, mode: hubModeOf(configRaw, env), fallback: true },
     cloudManaged: true,
   };
 }
@@ -627,7 +631,13 @@ export type HubStart = {
   cloudManaged?: boolean;
   tokenProvider?: (pkSha256: string) => Promise<HubTokenResult | null>;
   dial?: HubDial;
+  sleep?: { store: Parameters<typeof working>[0]; onSleep: () => void };
 };
+
+export function hubIdle(busy: Iterable<() => boolean>, store: Parameters<typeof working>[0], now: number): boolean {
+  for (const active of busy) if (active()) return false;
+  return !working(store, now);
+}
 
 /// Follow the effective Hub for as long as the mesh runs.
 export const followHub = Effect.fnUntraced(function* (
@@ -706,6 +716,7 @@ export function startHub(settings: HubSettings, s: HubStart) {
         pqKey: loadHubPqKey(join(meshDir(s.data), "hub-mldsa87.key")),
         workspaces,
         cursorPath: hubCursorPath(s.data, settings.url),
+        wakeHandleFile: process.env.STILLFAIL_HUB_WAKE_HANDLE_FILE,
         ...(s.dial ? { dial: s.dial } : {}),
       })),
       (c) => Effect.promise(async () => {
@@ -773,13 +784,13 @@ export function startHub(settings: HubSettings, s: HubStart) {
         }
       }),
     );
-    if (settings.mode === "serverless") {
+    const sleepHost = s.sleep;
+    if (settings.mode === "serverless" && sleepHost !== undefined) {
       yield* Effect.acquireRelease(
         Effect.sync(() => {
           const sleep = new HubSleep(client, {
-            idle: () => ![...(side.busy ?? [])].some((busy) => busy()),
-            // (let sleep: this station stops as it does at any stop, its machine let go by whoever runs it)
-            onSleep: () => void process.kill(process.pid, "SIGTERM"),
+            idle: () => hubIdle(side.busy ?? [], sleepHost.store, wall.now()),
+            onSleep: sleepHost.onSleep,
           });
           sleep.start();
           return sleep;

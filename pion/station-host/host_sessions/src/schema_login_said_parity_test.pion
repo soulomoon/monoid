@@ -1,0 +1,579 @@
+///| Real-SQLite regression tests for `station_store::init_schema` 63/64-row threshold split
+///| (`entries_login_cards` vs `login_card_keys`/`login_card_meta`, `entries_said` vs `legacy_said*`),
+///| zero-write idempotency on reopen, negative version guards, and end-to-end production reads/backfill
+///| via `readops_core`, `builders_requested`, `builders_legacy`, and `ReadIndexBuilder`.
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_requested"
+import "host_runtime"
+import "host_shim"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn sls_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("schema login/said parity failed: " + msg)
+  }
+}
+
+fn sls_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn sls_has(db : sql_db::Db, kind : String, name : String) -> Bool {
+  match db.has_schema(kind, name) {
+    Ok(b) => b
+    Err(e) => panic("has_schema(" + kind + "," + name + ") failed: " + e.message)
+  }
+}
+
+fn sls_i64(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") {
+      Some(Num(v, _)) => v.to_int64()
+      _ => panic("expected numeric column n for " + sql)
+    }
+    Ok(None) => panic("expected row for " + sql)
+    Err(e) => panic("query failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn sls_schema_version(db : sql_db::Db) -> Int64 {
+  match db.first("PRAGMA schema_version", []) {
+    Ok(Some(r)) => match r.get("schema_version") {
+      Some(Num(v, _)) => v.to_int64()
+      _ => panic("missing schema_version")
+    }
+    _ => panic("PRAGMA schema_version failed")
+  }
+}
+
+fn sls_data_version(db : sql_db::Db) -> Int64 {
+  match db.first("PRAGMA main.data_version", []) {
+    Ok(Some(r)) => match r.get("data_version") {
+      Some(Num(v, _)) => v.to_int64()
+      _ => panic("missing data_version")
+    }
+    _ => panic("PRAGMA main.data_version failed")
+  }
+}
+
+fn sls_total_changes(db : sql_db::Db) -> Int64 {
+  sls_i64(db, "SELECT total_changes() AS n", [])
+}
+
+fn sls_tmp_path(tag : String) -> String {
+  station_sys::tmpdir() + "/sls-" + tag + "-" + host_shim::pid().to_string() + ".db"
+}
+
+fn sls_cleanup(path : String) -> Unit {
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+}
+
+/// Seed a realistic pre-upgrade v13 SQLite database with `n_rows` entries and without
+/// `entries_login_cards`, `login_card_*`, `entries_said`, `legacy_said*`, or `said_state_guard`.
+fn sls_seed_old_v13(path : String, n_rows : Int) -> Unit {
+  sls_cleanup(path)
+  let db = match sql_db::Db::create(path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("Db::create failed: " + e.message)
+  }
+  match station_store::init_schema(db, wait_ms=2000, now_ms=1000L) {
+    Ok(_) => ()
+    Err(e) => panic("seed init_schema failed: " + e.message)
+  }
+  sls_exec(
+    db,
+    "DROP TRIGGER IF EXISTS login_card_keys_insert;" +
+    "DROP TRIGGER IF EXISTS login_card_keys_update_same;" +
+    "DROP TRIGGER IF EXISTS login_card_keys_update_moved;" +
+    "DROP TRIGGER IF EXISTS login_card_keys_delete;" +
+    "DROP TABLE IF EXISTS login_card_keys;" +
+    "DROP TABLE IF EXISTS login_card_meta;" +
+    "DROP INDEX IF EXISTS entries_login_cards;" +
+    "DROP VIEW IF EXISTS legacy_said;" +
+    "DROP TRIGGER IF EXISTS legacy_said_before_insert;" +
+    "DROP TRIGGER IF EXISTS legacy_said_before_update;" +
+    "DROP TRIGGER IF EXISTS legacy_said_before_delete;" +
+    "DROP TABLE IF EXISTS legacy_said_meta;" +
+    "DROP TABLE IF EXISTS legacy_said_build;" +
+    "DROP TABLE IF EXISTS legacy_said_dirty;" +
+    "DROP TRIGGER IF EXISTS thread_state_add;" +
+    "DROP TRIGGER IF EXISTS thread_state_drop;" +
+    "DROP TRIGGER IF EXISTS session_first_add;" +
+    "DROP TRIGGER IF EXISTS session_first_drop;" +
+    "DROP TRIGGER IF EXISTS said_state_before_insert;" +
+    "DROP TRIGGER IF EXISTS said_state_before_delete;" +
+    "DROP TRIGGER IF EXISTS said_state_before_update;" +
+    "DROP TABLE IF EXISTS said_state_guard;" +
+    "DROP TABLE IF EXISTS thread_state;" +
+    "DROP TABLE IF EXISTS thread_people;" +
+    "DROP TABLE IF EXISTS session_first;" +
+    "DROP INDEX IF EXISTS entries_said;" +
+    "DROP INDEX IF EXISTS entries_edits;" +
+    "DROP TABLE IF EXISTS legacy_edit_meta;" +
+    "DROP TABLE IF EXISTS legacy_edit_build;" +
+    "DROP TABLE IF EXISTS legacy_edit_dirty;" +
+    "DROP TABLE IF EXISTS legacy_edit_targets;",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','c1','t1',1000);")?
+    for i in 1..<(n_rows + 1) {
+      let (author_kind, author, card, letter) = if i == 10 {
+        ("agent", "s1", "{\"type\":\"login\",\"login\":\"tokalpha\"}", "")
+      } else if i == n_rows - 1 {
+        ("agent", "s1", "{\"type\":\"login\",\"login\":\"tokbeta\"}", "")
+      } else if i == n_rows {
+        ("agent", "s1", "", "{\"way\":\"in\",\"title\":\"peer\"}")
+      } else if i % 2 == 0 {
+        ("agent", "s1", "", "")
+      } else {
+        ("person", "alice@example.com", "", "")
+      }
+      let card_arg = if card == "" { base_codec::json_null() } else { base_codec::json_str(card) }
+      let letter_arg = if letter == "" { base_codec::json_null() } else { base_codec::json_str(letter) }
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,letter) VALUES(1,?,'message',?,?,?,'msg',?,?,?)",
+        [
+          sql_db::int64_to_json(i.to_int64()),
+          base_codec::json_str("1000." + i.to_string()),
+          base_codec::json_str(author_kind),
+          base_codec::json_str(author),
+          sql_db::int64_to_json((1000 + i).to_int64()),
+          card_arg,
+          letter_arg,
+        ],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed entries tx failed: " + e.message)
+  }
+  db.close()
+}
+
+test "schema parity: exact 63 vs 64 row threshold for login_card and legacy_said upgrades and negative version guards" {
+  // 1. 63 rows (< 64): creates native `entries_login_cards` + `login_card_keys`/`login_card_meta`,
+  //    and creates native `entries_said` (NOT `legacy_said*`).
+  let p63 = sls_tmp_path("b63")
+  sls_seed_old_v13(p63, 63)
+  let db63 = match sql_db::Db::attach(p63, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach 63 failed: " + e.message)
+  }
+  match station_store::init_schema(db63, wait_ms=2000, now_ms=2000L) {
+    Ok(ver) => sls_must(ver == 13, "63-row user_version == 13")
+    Err(e) => panic("init_schema 63 failed: " + e.message)
+  }
+  sls_must(sls_has(db63, "index", "entries_login_cards"), "63-row builds entries_login_cards")
+  sls_must(sls_has(db63, "table", "login_card_keys"), "63-row installs login_card_keys")
+  sls_must(sls_has(db63, "table", "login_card_meta"), "63-row installs login_card_meta")
+  sls_must(sls_has(db63, "trigger", "login_card_keys_insert"), "63-row installs login_card_keys_insert")
+  sls_must(sls_has(db63, "trigger", "login_card_keys_update_same"), "63-row installs login_card_keys_update_same")
+  sls_must(sls_has(db63, "trigger", "login_card_keys_update_moved"), "63-row installs login_card_keys_update_moved")
+  sls_must(sls_has(db63, "trigger", "login_card_keys_delete"), "63-row installs login_card_keys_delete")
+  sls_must(sls_i64(db63, "SELECT scanned AS n FROM login_card_meta WHERE id=1", []) == 0L, "63-row with login cards starts scanned=0")
+  sls_must(sls_i64(db63, "SELECT end_n AS n FROM login_card_meta WHERE id=1", []) == 62L, "63-row login_card_meta end_n seeks last login card via entries_login_cards")
+  sls_must(sls_has(db63, "index", "entries_said"), "63-row builds native entries_said")
+  sls_must(!sls_has(db63, "view", "legacy_said"), "63-row does not install legacy_said view")
+  sls_must(!sls_has(db63, "table", "legacy_said_meta"), "63-row does not install legacy_said_meta")
+  let trig63 = match db63.sqlite_master_sql("trigger", "thread_state_add") {
+    Ok(Some(s)) => s
+    _ => panic("63-row missing thread_state_add")
+  }
+  sls_must(trig63.contains("entries_said") && !trig63.contains("said_write_probe"), "63-row said_state uses native entries_said")
+
+  // Zero-write reopen on 63-row DB (verified via total_changes, schema_version, and peer data_version)
+  let obs63 = match sql_db::Db::attach(p63, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach obs63 failed: " + e.message)
+  }
+  let dv63_before = sls_data_version(obs63)
+  let ch63_before = sls_total_changes(db63)
+  let sv63_before = sls_schema_version(db63)
+  match station_store::init_schema(db63, wait_ms=2000, now_ms=2001L) {
+    Ok(_) => ()
+    Err(e) => panic("reopen init_schema 63 failed: " + e.message)
+  }
+  sls_must(sls_total_changes(db63) == ch63_before, "63-row reopen performs zero row writes")
+  sls_must(sls_schema_version(db63) == sv63_before, "63-row reopen performs zero schema writes")
+  sls_must(sls_data_version(obs63) == dv63_before, "63-row reopen performs zero page writes (data_version unchanged)")
+  obs63.close()
+  db63.close()
+  sls_cleanup(p63)
+
+  // 2. 64 rows (>= 64): skips native `entries_login_cards` and `entries_said`,
+  //    installs `login_card_keys`/`login_card_meta` + `legacy_said*` + legacy `said_state` triggers.
+  let p64 = sls_tmp_path("b64")
+  sls_seed_old_v13(p64, 64)
+  let db64 = match sql_db::Db::attach(p64, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach 64 failed: " + e.message)
+  }
+  match station_store::init_schema(db64, wait_ms=2000, now_ms=2000L) {
+    Ok(ver) => sls_must(ver == 13, "64-row user_version == 13")
+    Err(e) => panic("init_schema 64 failed: " + e.message)
+  }
+  sls_must(!sls_has(db64, "index", "entries_login_cards"), "64-row skips native entries_login_cards")
+  sls_must(sls_has(db64, "table", "login_card_keys"), "64-row installs login_card_keys")
+  sls_must(sls_has(db64, "table", "login_card_meta"), "64-row installs login_card_meta")
+  sls_must(sls_i64(db64, "SELECT scanned AS n FROM login_card_meta WHERE id=1", []) == 0L, "64-row login_card_meta scanned=0")
+  sls_must(sls_i64(db64, "SELECT end_n AS n FROM login_card_meta WHERE id=1", []) == 64L, "64-row login_card_meta end_n == 64")
+  sls_must(!sls_has(db64, "index", "entries_said"), "64-row skips native entries_said")
+  sls_must(sls_has(db64, "view", "legacy_said"), "64-row installs legacy_said view")
+  sls_must(sls_has(db64, "table", "legacy_said_meta"), "64-row installs legacy_said_meta")
+  sls_must(sls_has(db64, "table", "legacy_said_build"), "64-row installs legacy_said_build")
+  sls_must(sls_has(db64, "table", "legacy_said_dirty"), "64-row installs legacy_said_dirty")
+  sls_must(sls_has(db64, "trigger", "legacy_said_before_insert"), "64-row installs legacy_said_before_insert")
+  sls_must(sls_has(db64, "trigger", "legacy_said_before_update"), "64-row installs legacy_said_before_update")
+  sls_must(sls_has(db64, "trigger", "legacy_said_before_delete"), "64-row installs legacy_said_before_delete")
+  sls_must(sls_i64(db64, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1", []) == 0L, "64-row legacy_said_meta scanned=0")
+  sls_must(sls_i64(db64, "SELECT end_n AS n FROM legacy_said_meta WHERE id=1", []) == 64L, "64-row legacy_said_meta end_n == 64")
+  let trig64 = match db64.sqlite_master_sql("trigger", "thread_state_add") {
+    Ok(Some(s)) => s
+    _ => panic("64-row missing thread_state_add")
+  }
+  sls_must(trig64.contains("said_write_probe") && !trig64.contains("INDEXED BY entries_said"), "64-row said_state uses legacy said_write_probe")
+
+  // Zero-write reopen on 64-row DB (data_version unchanged + install_said_state_index under query_only = ON)
+  let obs64 = match sql_db::Db::attach(p64, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach obs64 failed: " + e.message)
+  }
+  let dv64_before = sls_data_version(obs64)
+  let ch64_before = sls_total_changes(db64)
+  let sv64_before = sls_schema_version(db64)
+  match station_store::init_schema(db64, wait_ms=2000, now_ms=2001L) {
+    Ok(_) => ()
+    Err(e) => panic("reopen init_schema 64 failed: " + e.message)
+  }
+  sls_exec(db64, "PRAGMA query_only = ON;")
+  match station_store::install_said_state_index(db64) {
+    Ok(_) => ()
+    Err(e) => panic("reopen install_said_state_index 64 under query_only failed: " + e)
+  }
+  sls_exec(db64, "PRAGMA query_only = OFF;")
+  sls_must(sls_total_changes(db64) == ch64_before, "64-row reopen performs zero row writes")
+  sls_must(sls_schema_version(db64) == sv64_before, "64-row reopen performs zero schema writes")
+  sls_must(sls_data_version(obs64) == dv64_before, "64-row reopen performs zero page writes (data_version unchanged)")
+  obs64.close()
+
+  // 3. Negative controls: incompatible metadata versions fail closed
+  sls_exec(db64, "UPDATE login_card_meta SET version = 2 WHERE id = 1")
+  match station_store::init_schema(db64, wait_ms=2000, now_ms=2002L) {
+    Ok(_) => panic("expected unsupported login_card_meta version to fail")
+    Err(e) => sls_must(e.message.contains("unsupported version"), "login_card_meta bad version error: " + e.message)
+  }
+  sls_exec(db64, "UPDATE login_card_meta SET version = 1 WHERE id = 1")
+  sls_exec(db64, "UPDATE legacy_said_meta SET version = 2 WHERE id = 1")
+  match station_store::init_schema(db64, wait_ms=2000, now_ms=2003L) {
+    Ok(_) => panic("expected unsupported legacy_said_meta version to fail")
+    Err(e) => sls_must(e.message.contains("unsupported version"), "legacy_said_meta bad version error: " + e.message)
+  }
+  db64.close()
+  sls_cleanup(p64)
+}
+
+test "schema parity: upgraded >= 64 row DB runs end-to-end via readops_core, ReadIndexBuilder, builders_legacy, and live triggers" {
+  let path = sls_tmp_path("e2e90")
+  sls_seed_old_v13(path, 90)
+  let db = match sql_db::Db::attach(path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach e2e90 failed: " + e.message)
+  }
+  match station_store::init_schema(db, wait_ms=2000, now_ms=3000L) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema e2e90 failed: " + e.message)
+  }
+  // Pre-backfill production reads: readops_core sees legacy_said and resolves head (n=89, since n=90 is a letter)
+  match readops_core::has_legacy_said(db) {
+    Ok(true) => ()
+    Ok(false) => panic("readops_core::has_legacy_said must be true on 90-row upgraded DB")
+    Err(_) => panic("readops_core::has_legacy_said returned Err")
+  }
+  match readops_core::legacy_said_head(db, sql_db::int64_to_json(1L)) {
+    Ok((true, Some(head))) => {
+      let hn = match head.get("n") { Some(Num(v, _)) => v.to_int64(), _ => -1L }
+      sls_must(hn == 89L, "pre-backfill head.n == 89, got " + hn.to_string())
+    }
+    _ => panic("pre-backfill legacy_said_head failed")
+  }
+
+  // Run production ReadIndexBuilder startup keys (includes LegacySaid + LegacyLogin) until idle
+  let stop = host_runtime::CancelToken::new()
+  let bg = ReadIndexBuilder::new(path, stop, handover_open=true)
+  set_active_read_index_builder(Some(bg))
+  bg.enqueue_keys(startup_preenqueue_keys())
+  let mut steps = 0
+  while steps < 64 {
+    match bg.step_one(db) {
+      Ok(true) => steps = steps + 1
+      Ok(false) => break
+      Err(e) => {
+        clear_active_read_index_builder(path)
+        panic("ReadIndexBuilder step failed: " + step_error_text(e))
+      }
+    }
+  }
+  sls_must(steps > 0 && steps < 64, "ReadIndexBuilder converged in bounded steps")
+  sls_must(sls_i64(db, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1", []) == 1L, "legacy_said_meta scanned == 1")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty", []) == 0L, "legacy_said_dirty drained")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM legacy_said_build", []) == 89L, "legacy_said_build has 89 ordinary messages (letter excluded)")
+  sls_must(sls_i64(db, "SELECT scanned AS n FROM login_card_meta WHERE id=1", []) == 1L, "login_card_meta scanned == 1")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='tokalpha' AND n=10", []) == 1L, "tokalpha indexed")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='tokbeta' AND n=89", []) == 1L, "tokbeta indexed")
+
+  // Reopen init_schema after backfill: zero row/schema/page writes and scanned stays 1
+  let ch_after = sls_total_changes(db)
+  let sv_after = sls_schema_version(db)
+  let obs90 = match sql_db::Db::attach(path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => {
+      clear_active_read_index_builder(path)
+      panic("attach obs90 failed: " + e.message)
+    }
+  }
+  let dv_after = sls_data_version(obs90)
+  match station_store::init_schema(db, wait_ms=2000, now_ms=3001L) {
+    Ok(_) => ()
+    Err(e) => {
+      obs90.close()
+      clear_active_read_index_builder(path)
+      panic("post-backfill init_schema failed: " + e.message)
+    }
+  }
+  sls_must(sls_total_changes(db) == ch_after, "post-backfill reopen performs zero row writes")
+  sls_must(sls_schema_version(db) == sv_after, "post-backfill reopen performs zero schema writes")
+  sls_must(sls_data_version(obs90) == dv_after, "post-backfill reopen performs zero page writes (data_version unchanged)")
+  obs90.close()
+  sls_must(sls_i64(db, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1", []) == 1L, "legacy_said_meta stays scanned=1")
+  sls_must(sls_i64(db, "SELECT scanned AS n FROM login_card_meta WHERE id=1", []) == 1L, "login_card_meta stays scanned=1")
+
+  // P2-3 + P2-5: zero write-lock acquisition (AND PRAGMA query_only = ON) when already drained/installed
+  // while lock_conn holds an active BEGIN IMMEDIATE write lock.
+  let lock_conn = match sql_db::Db::attach(path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => {
+      clear_active_read_index_builder(path)
+      panic("attach lock_conn failed: " + e.message)
+    }
+  }
+  let ro_conn = match sql_db::Db::attach(path, wait_ms=1) {
+    Ok(d) => d
+    Err(e) => {
+      lock_conn.close()
+      clear_active_read_index_builder(path)
+      panic("attach ro_conn failed: " + e.message)
+    }
+  }
+  sls_exec(ro_conn, "PRAGMA query_only = ON;")
+  match lock_conn.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match station_store::install_said_state_index(ro_conn) {
+      Ok(_) => ()
+      Err(e) => panic("install_said_state_index acquired write lock when already installed: " + e)
+    }
+    match step_legacy_said(ro_conn) {
+      Ok(true) => ()
+      Ok(false) => panic("step_legacy_said expected done=true when drained")
+      Err(e) => panic("step_legacy_said acquired write lock when drained: " + step_error_text(e))
+    }
+    match step_legacy_login(ro_conn) {
+      Ok(true) => ()
+      Ok(false) => panic("step_legacy_login expected done=true when scanned=1")
+      Err(e) => panic("step_legacy_login acquired write lock when scanned=1: " + step_error_text(e))
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => {
+      ro_conn.close()
+      lock_conn.close()
+      clear_active_read_index_builder(path)
+      panic("lock_conn tx failed: " + e.message)
+    }
+  }
+  ro_conn.close()
+  lock_conn.close()
+
+  // P1 E2E: after initial drain reached idle, insert > 64 new ordinary messages (70 rows),
+  // verify needs_drain=true, notify via StoreWatch -> enqueue_legacy_said(), and verify ReadIndexBuilder
+  // drains legacy_said_dirty back to 0 and folds all 70 messages into legacy_said_build.
+  let watch = StoreWatch::new(db)
+  sls_must(watch.legacy_said, "StoreWatch detects legacy_said view")
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for k in 1..<71 {
+      let n = 90 + k
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,letter) VALUES(1,?,'message',?,'person','bob@example.com','burst',?,NULL,NULL)",
+        [
+          sql_db::int64_to_json(n.to_int64()),
+          base_codec::json_str("2000." + n.to_string()),
+          sql_db::int64_to_json((2000 + n).to_int64()),
+        ],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => {
+      clear_active_read_index_builder(path)
+      panic("burst insert tx failed: " + e.message)
+    }
+  }
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty", []) == 70L, "70 burst messages marked dirty")
+  match readops_core::said_page_state(db, sql_db::int64_to_json(1L)) {
+    Ok((false, true)) => ()
+    _ => panic("expected needs_drain=true when dirty > 64")
+  }
+  sls_must(watch.look(None), "StoreWatch detects post-drain entries write")
+  if watch.legacy_said {
+    enqueue_legacy_said()
+  }
+  let mut drain_steps = 0
+  while drain_steps < 16 {
+    match bg.step_one(db) {
+      Ok(true) => drain_steps = drain_steps + 1
+      Ok(false) => break
+      Err(e) => {
+        clear_active_read_index_builder(path)
+        panic("post-burst ReadIndexBuilder drain failed: " + step_error_text(e))
+      }
+    }
+  }
+  sls_must(drain_steps >= 2 && drain_steps < 16, "70 dirty rows drained in bounded multi-batch steps")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty", []) == 0L, "legacy_said_dirty drained back to 0")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM legacy_said_build", []) == 159L, "legacy_said_build includes all 89 + 70 messages")
+  match readops_core::said_page_state(db, sql_db::int64_to_json(1L)) {
+    Ok((false, false)) => ()
+    _ => panic("expected needs_drain=false after ReadIndexBuilder drain")
+  }
+  clear_active_read_index_builder(path)
+
+  // Live insert after burst drain: triggers maintain legacy_said_dirty + login_card_keys immediately
+  sls_exec(
+    db,
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,letter) " +
+    "VALUES(1,200,'message','2000.200','agent','s1','login now',2200,'{\"type\":\"login\",\"login\":\"tokgamma\"}',NULL);",
+  )
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty WHERE thread=1 AND n=200", []) == 1L, "insert marks legacy_said_dirty")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='tokgamma' AND thread=1 AND n=200", []) == 1L, "insert trigger indexes tokgamma")
+  match readops_core::legacy_said_head(db, sql_db::int64_to_json(1L)) {
+    Ok((true, Some(head))) => {
+      let hn = match head.get("n") { Some(Num(v, _)) => v.to_int64(), _ => -1L }
+      sls_must(hn == 200L, "live head sees n=200, got " + hn.to_string())
+    }
+    _ => panic("post-insert legacy_said_head failed")
+  }
+  match builders_legacy::said_maintenance(db) {
+    Ok(true) => ()
+    Ok(false) => panic("expected single-row dirty drain to complete")
+    Err(e) => panic("said_maintenance drain failed: " + step_error_text(e))
+  }
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM legacy_said_dirty", []) == 0L, "dirty drained after live insert")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM legacy_said_build WHERE thread=1 AND n=200", []) == 1L, "n=200 folded into legacy_said_build")
+
+  // Update + delete login card entry: triggers remove stale login_card_keys
+  sls_exec(db, "UPDATE entries SET card = '{\"type\":\"login\",\"login\":\"tokdelta\"}' WHERE thread=1 AND n=200;")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='tokgamma' AND thread=1 AND n=200", []) == 0L, "update trigger drops stale tokgamma")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='tokdelta' AND thread=1 AND n=200", []) == 1L, "update trigger indexes tokdelta")
+  sls_exec(db, "DELETE FROM entries WHERE thread=1 AND n=200;")
+  sls_must(sls_i64(db, "SELECT COUNT(*) AS n FROM login_card_keys WHERE thread=1 AND n=200", []) == 0L, "delete trigger removes login_card_keys")
+
+  db.close()
+  sls_cleanup(path)
+}
+
+test "schema parity: two-connection init_schema write-lock contention and in-lock double-check convergence" {
+  let path = sls_tmp_path("conc64")
+  sls_seed_old_v13(path, 64)
+  let c1 = match sql_db::Db::attach(path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach c1 failed: " + e.message)
+  }
+  let c2 = match sql_db::Db::attach(path, wait_ms=1) {
+    Ok(d) => d
+    Err(e) => {
+      c1.close()
+      panic("attach c2 failed: " + e.message)
+    }
+  }
+  // While c1 holds a BEGIN IMMEDIATE write lock, c2's init_schema fails cleanly with SQLITE_BUSY (no partial DDL).
+  match c1.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match station_store::init_schema(c2, wait_ms=1, now_ms=4000L) {
+      Ok(_) => panic("c2 init_schema should observe SQLITE_BUSY while c1 holds write lock")
+      Err(e) => sls_must(sql_db::is_busy(e), "expected SQLITE_BUSY, got: " + e.message)
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => {
+      c2.close()
+      c1.close()
+      panic("c1 lock tx failed: " + e.message)
+    }
+  }
+  // Now c1 runs init_schema to upgrade the 64-row DB, and c2 immediately follows on the upgraded DB:
+  // both converge cleanly and c2 performs zero row/schema/page writes (c1's data_version unchanged).
+  match station_store::init_schema(c1, wait_ms=2000, now_ms=4001L) {
+    Ok(ver) => sls_must(ver == 13, "c1 upgraded to v13")
+    Err(e) => panic("c1 init_schema failed: " + e.message)
+  }
+  let dv_c1 = sls_data_version(c1)
+  match station_store::init_schema(c2, wait_ms=2000, now_ms=4002L) {
+    Ok(ver) => sls_must(ver == 13, "c2 converged to v13 with zero writes")
+    Err(e) => panic("c2 init_schema failed: " + e.message)
+  }
+  sls_must(sls_data_version(c1) == dv_c1, "c2 init_schema performed zero page writes on already-upgraded DB")
+  sls_must(sls_has(c2, "view", "legacy_said") && sls_has(c2, "table", "login_card_meta"), "c2 sees legacy_said + login_card_meta")
+  sls_must(!sls_has(c2, "index", "entries_said") && !sls_has(c2, "index", "entries_login_cards"), "c2 sees no native full-scan indexes")
+  c2.close()
+  c1.close()
+  sls_cleanup(path)
+}
+
+test "schema parity: fresh empty DB gets scanned=1 login_card_meta and zero-write reopen" {
+  let path = sls_tmp_path("fresh")
+  sls_cleanup(path)
+  let db = match sql_db::Db::create(path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("create fresh failed: " + e.message)
+  }
+  match station_store::init_schema(db, wait_ms=2000, now_ms=1000L) {
+    Ok(ver) => sls_must(ver == 13, "fresh user_version == 13")
+    Err(e) => panic("fresh init_schema failed: " + e.message)
+  }
+  sls_must(sls_has(db, "index", "entries_login_cards"), "fresh DB has entries_login_cards")
+  sls_must(sls_has(db, "table", "login_card_keys"), "fresh DB has login_card_keys")
+  sls_must(sls_has(db, "table", "login_card_meta"), "fresh DB has login_card_meta")
+  sls_must(sls_i64(db, "SELECT scanned AS n FROM login_card_meta WHERE id=1", []) == 1L, "fresh DB login_card_meta starts scanned=1")
+  sls_must(sls_has(db, "index", "entries_said"), "fresh DB has entries_said")
+  sls_must(!sls_has(db, "view", "legacy_said"), "fresh DB does not install legacy_said")
+
+  let obs_fresh = match sql_db::Db::attach(path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("attach obs_fresh failed: " + e.message)
+  }
+  let dv0 = sls_data_version(obs_fresh)
+  let ch0 = sls_total_changes(db)
+  let sv0 = sls_schema_version(db)
+  match station_store::init_schema(db, wait_ms=2000, now_ms=1001L) {
+    Ok(_) => ()
+    Err(e) => panic("fresh reopen init_schema failed: " + e.message)
+  }
+  sls_must(sls_total_changes(db) == ch0, "fresh reopen zero row writes")
+  sls_must(sls_schema_version(db) == sv0, "fresh reopen zero schema writes")
+  sls_must(sls_data_version(obs_fresh) == dv0, "fresh reopen zero page writes (data_version unchanged)")
+  obs_fresh.close()
+  db.close()
+  sls_cleanup(path)
+}

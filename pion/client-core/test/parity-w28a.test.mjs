@@ -625,7 +625,7 @@ members = ["."]
 [workspace.dependencies]
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.0", subdir = "packages/base64" }
 effect = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "effect-v0.1.0", subdir = "packages/effect" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.4.1", subdir = "packages/crypto" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.0", subdir = "packages/crypto" }
 flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.0", subdir = "packages/flate" }
 url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.0", subdir = "packages/url" }
 time = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "time-v0.1.0", subdir = "packages/time" }
@@ -802,8 +802,10 @@ test("W28a #2: SafeModeView lock_corrupt non-degrading locked state, recovery ac
     const res = await rpc.call("safeModeCorrupt", { deviceKind: "app" }, { sql: sqlObj });
     const sm = res.safeMode;
     assert.equal(sm.locked, true, "corrupt lock MUST NOT silently degrade to unlocked");
-    assert.equal(sm.lockCorrupt, true, "lockCorrupt exposed");
-    assert.equal(sm.recoveryAction, "resync_safe_mode", "explicit recoveryAction exposed");
+    // (no field of its own: `LockView` (client/core-ts/src/shapes/lock.ts) has none, the TypeScript core verifies no
+    // kept lock; the state and its way out are `me.waiting` and `me.stateText`)
+    assert.equal(sm.lockCorrupt, undefined, "said as LockView says it");
+    assert.equal(sm.recoveryAction, undefined, "said as LockView says it");
     assert.equal(sm.signs, false, "signing disabled while corrupt");
     assert.equal(sm.me.confirmed, false, "unconfirmed while corrupt");
     assert.equal(sm.me.waiting, true, "waiting while corrupt");

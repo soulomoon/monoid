@@ -1,0 +1,136 @@
+import "base_codec"
+import "host_mesh"
+import "host_native"
+import "station_common"
+import "websocket"
+
+test "parity(preview): member duplex classifies and authorizes preview WebSocket streams" {
+  let head = base_codec::json_obj([
+    ("socket", base_codec::json_bool(true)),
+    ("path", base_codec::json_str("/admin/api/preview/8080/hmr")),
+  ])
+  debug_assert(host_mesh::classify_member_duplex(head) is Some(host_mesh::MemberDuplexKind::PreviewSocket), "socket:true classified as PreviewSocket")
+  let member = host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "member", workspace: "ws-1", device: "d1", home: true, lock_base: None, lock_proof: None }
+  let ro = host_mesh::Viewer::{ sub: "u2", email: "ro@example.com", name: "RO", role: "viewer", workspace: "ws-1", device: "d2", home: true, lock_base: None, lock_proof: None }
+  debug_assert(host_mesh::authorize_member_duplex(host_mesh::MemberDuplexKind::PreviewSocket, member, "GET", "/admin/api/preview/8080/hmr?t=1").is_ok(), "member preview socket allowed")
+  match host_mesh::authorize_member_duplex(host_mesh::MemberDuplexKind::PreviewSocket, ro, "GET", "/admin/api/preview/8080/hmr") {
+    Err((403, _)) => ()
+    _ => panic("read-only member must get 403")
+  }
+  match host_mesh::authorize_member_duplex(host_mesh::MemberDuplexKind::PreviewSocket, member, "GET", "/admin/api/other") {
+    Err((404, _)) => ()
+    _ => panic("non-preview path must get 404")
+  }
+}
+
+test "parity(preview): open_preview_ws rejects invalid ports and returns 502 with zh message on unreachable port" {
+  match open_preview_ws([], 0, "/", true, -1) {
+    Err((400, _)) => ()
+    Ok(c) => { host_native::sock_close(c.conn); panic("port 0 must be rejected") }
+    Err((st, _)) => panic("expected 400 for port 0, got " + st.to_string())
+  }
+  // Port 1 on loopback is unused and refuses immediately with 502.
+  match open_preview_ws([], 1, "/", true, -1) {
+    Err((st, msg)) => {
+      debug_assert(st == 502, "unreachable port returns 502, got " + st.to_string())
+      debug_assert(msg.contains("localhost:1 无响应"), "zh no-answer message: " + msg)
+    }
+    Ok(c) => { host_native::sock_close(c.conn); panic("expected 502 on unreachable port") }
+  }
+}
+
+test "parity(preview): PreviewFrameReader handles multi-chunk, zero-length, trailing, oversized, and truncated frames" {
+  let mut big = Bytes::new(40000)
+  let mut i = 0
+  while i < 40000 {
+    big[i] = ((i >> 24) & 0xFF).to_byte()
+    big[i + 1] = ((i >> 16) & 0xFF).to_byte()
+    big[i + 2] = ((i >> 8) & 0xFF).to_byte()
+    big[i + 3] = (i & 0xFF).to_byte()
+    i += 4
+  }
+  let first = preview_ws_encode_frame(PREVIEW_WS_FRAME_BINARY, big)
+  let empty = preview_ws_encode_frame(PREVIEW_WS_FRAME_BINARY, Bytes::new(0))
+  let trail = preview_ws_encode_frame(PREVIEW_WS_FRAME_TEXT, "ok".to_bytes())
+  let wire = station_common::bytes_concat_all([first, empty, trail])
+
+  let reader = PreviewFrameReader::new(wire.slice(0, 2))
+  reader.feed(wire.slice(2, 5))
+  let mut at = 5
+  while at < wire.length() {
+    let end = if at + 8192 < wire.length() { at + 8192 } else { wire.length() }
+    reader.feed(wire.slice(at, end))
+    at = end
+  }
+  reader.feed(Bytes::new(0))
+  let frames : Array[(Int, Bytes)] = []
+  while true {
+    match reader.next_frame() {
+      Ok(Some(f)) => frames.push(f)
+      Ok(None) => break
+      Err(e) => panic("unexpected frame error: " + e)
+    }
+  }
+  debug_assert(frames.length() == 3, "decoded 3 frames")
+  debug_assert(frames[0].0 == PREVIEW_WS_FRAME_BINARY && frames[0].1.length() == 40000 && frames[0].1[39999].to_int() == big[39999].to_int(), "40KB binary intact")
+  debug_assert(frames[1].0 == PREVIEW_WS_FRAME_BINARY && frames[1].1.length() == 0, "zero-length binary frame")
+  debug_assert(frames[2].0 == PREVIEW_WS_FRAME_TEXT && frames[2].1.to_string() == "ok", "trailing text frame")
+
+  // Oversized frame header (>16 MiB) rejects once 5 bytes arrive.
+  let mut over_head = Bytes::new(5)
+  over_head[0] = PREVIEW_WS_FRAME_BINARY.to_byte()
+  let over_len = PREVIEW_WS_MAX_FRAME + 1
+  over_head[1] = ((over_len >> 24) & 0xFF).to_byte()
+  over_head[2] = ((over_len >> 16) & 0xFF).to_byte()
+  over_head[3] = ((over_len >> 8) & 0xFF).to_byte()
+  over_head[4] = (over_len & 0xFF).to_byte()
+  let over_r = PreviewFrameReader::new(over_head)
+  over_r.feed(Bytes::new(0))
+  match over_r.next_frame() {
+    Err(e) => debug_assert(e.contains("frame too long"), "oversized error: " + e)
+    Ok(_) => panic("expected oversized frame rejection")
+  }
+
+  // Truncated header at EOF.
+  let th_r = PreviewFrameReader::new(wire.slice(0, 3))
+  th_r.feed(Bytes::new(0))
+  match th_r.next_frame() {
+    Err(e) => debug_assert(e.contains("the stream ended inside a frame"), "trunc header: " + e)
+    Ok(_) => panic("expected truncated header rejection")
+  }
+
+  // Truncated body at EOF.
+  let tb_r = PreviewFrameReader::new(first.slice(0, 8192))
+  tb_r.feed(Bytes::new(0))
+  match tb_r.next_frame() {
+    Err(e) => debug_assert(e.contains("the stream ended inside a frame"), "trunc body: " + e)
+    Ok(_) => panic("expected truncated body rejection")
+  }
+}
+
+test "parity(preview): UTF-8 lossy replacement and close frame >123B reason fallback" {
+  // Invalid UTF-8 bytes 0xFF 0xFE surrounded by ASCII must become U+FFFD (EF BF BD) without dropping valid text.
+  let mut bad = Bytes::new(4)
+  bad[0] = (65).to_byte() // 'A'
+  bad[1] = (0xFF).to_byte()
+  bad[2] = (0xFE).to_byte()
+  bad[3] = (66).to_byte() // 'B'
+  let fixed = preview_ws_utf8_lossy(bad)
+  debug_assert(fixed == "A\u{FFFD}\u{FFFD}B", "lossy UTF-8 replacement: " + fixed)
+
+  // Close reason <= 123 bytes keeps code+reason; > 123 bytes falls back to Close(None).
+  match preview_ws_encode_close_msg(4001, "ok") {
+    websocket::Message::Close(Some(cf)) => debug_assert(cf.code == 4001 && cf.reason == "ok", "valid close preserved")
+    _ => panic("expected Close(Some)")
+  }
+  let mut long_sb = StringBuilder()
+  for _ in 0..<124 { long_sb.write_string("x") }
+  match preview_ws_encode_close_msg(4001, long_sb.to_string()) {
+    websocket::Message::Close(None) => ()
+    _ => panic("expected Close(None) for >123 byte reason")
+  }
+  match preview_ws_encode_close_msg(1005, "") {
+    websocket::Message::Close(None) => ()
+    _ => panic("expected Close(None) for non-sendable 1005 code")
+  }
+}

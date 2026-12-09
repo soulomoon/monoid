@@ -1,0 +1,400 @@
+// The harness enforces the host's rules on misbehaving plugins: each driver below is a scripted
+// plugin answering raw protocol text, as a hostile or buggy module would.
+
+import "plugin_proto" as proto
+
+fn ck(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+let SECRET : String = "s3cr3t-token-value"
+
+fn manifest_text() -> String {
+  "{\"schema\":1,\"id\":\"test.hostile\",\"version\":\"1.0.0\",\"name\":\"H\",\"abi\":\"monoid-plugin-v1\"," +
+  "\"wasm\":{\"file\":\"p.wasm\",\"sha256\":\"15ba722a1e010dd4bcaa633fbb6062c0d9c89580df519105089114b65f2b5e0a\"}," +
+  "\"contributes\":{\"sched\":{\"hooks\":[\"score\"],\"protocol\":2},\"tools\":[{\"name\":\"t\",\"description\":\"d\"}],\"connect\":{\"kind\":\"x\"}}," +
+  "\"capabilities\":{\"http\":{\"outbound\":[\"https://api.example.com/*\",\"https://cdn.example.com/*\"]}," +
+  "\"ws\":{\"outbound\":[\"wss://rt.example.com/ws\"]},\"kv\":{\"scope\":\"station\",\"maxBytes\":64}," +
+  "\"secrets\":[{\"key\":\"tok\",\"label\":\"Token\",\"inject\":{\"hosts\":[\"api.example.com\",\"rt.example.com\"],\"header\":\"Authorization\",\"prefix\":\"Bearer \"}}]}," +
+  "\"limits\":{\"maxAsyncSteps\":3,\"maxConcurrentOps\":2}}"
+}
+
+fn pending(effects : Array[proto::Effect], state : String) -> String {
+  proto::result_text(proto::InvokeResult::Pending(effects, state))
+}
+
+fn done(data : proto::Json) -> String {
+  proto::result_text(proto::InvokeResult::Done(data))
+}
+
+fn req_of(text : String) -> proto::Json {
+  match proto::parse_json(text) {
+    Ok(j) => j
+    Err(e) => panic(e)
+  }
+}
+
+/// A plugin that does one batch of `effects`, then answers the codes of its results.
+fn one_batch(effects : Array[proto::Effect]) -> (Int, String) -> String {
+  fn(op : Int, text : String) -> String {
+    if op == proto::OP_ASYNC_COMPLETE {
+      let out : Array[proto::Json] = []
+      match proto::async_results_of(req_of(text)) {
+        Ok(rs) => {
+          for r in rs {
+            match r {
+              proto::AsyncResult::Failed(_, code, _) => out.push(proto::js(code))
+              proto::AsyncResult::HttpResponse(_, st, _, body) => out.push(proto::js("http " + st.to_string() + " " + body))
+              proto::AsyncResult::KvValue(_, v) => out.push(proto::js("kv " + v.unwrap_or("<none>")))
+              proto::AsyncResult::WsOpened(_, c) => out.push(proto::js("ws " + c.to_string()))
+              _ => out.push(proto::js("ack"))
+            }
+          }
+        }
+        Err(e) => panic(e)
+      }
+      done(proto::Json::Arr(out))
+    } else {
+      pending(effects, "s")
+    }
+  }
+}
+
+fn codes_of(o : Outcome) -> Array[String] {
+  match proto::str_list(o.data()) {
+    Some(xs) => xs
+    None => []
+  }
+}
+
+fn get(id : Int64, url : String, secret : String) -> proto::Effect {
+  proto::Effect::HttpRequest(id, "GET", url, [], "", secret)
+}
+
+test "harness: schedule hooks may not ask for effects" {
+  let h = Harness::of_text(manifest_text(), one_batch([get(1L, "https://api.example.com/x", "")]))
+  let o = h.call(proto::OP_SCHED_SCORE, proto::obj([("candidates", proto::Json::Arr([]))]))
+  ck(o.error_code() == "sched_effects" && h.has_violation("sched_effects"), "refused")
+  ck(h.sent.length() == 0, "nothing sent")
+}
+
+test "harness: SSRF through DNS answers and literal addresses is stopped before sending" {
+  let h = Harness::of_text(manifest_text(), one_batch([get(1L, "https://api.example.com/x", "tok"), get(2L, "https://169.254.169.254/latest", "")]))
+  h.resolve("api.example.com", ["93.184.216.34", "127.0.0.1"])
+  let o = h.call(proto::OP_TOOL_CALL, proto::obj([]))
+  let cs = codes_of(o)
+  ck(cs.length() == 2 && cs[0] == "ssrf_blocked" && cs[1] == "ssrf_blocked", "both blocked")
+  ck(h.sent.length() == 0, "no request left the host")
+  ck(h.has_violation("ssrf_blocked"), "violation recorded")
+}
+
+test "harness: secrets are injected by the host and never reach the plugin" {
+  let h = Harness::of_text(manifest_text(), one_batch([get(1L, "https://api.example.com/me", "tok")]))
+  ck(h.set_secret("tok", SECRET).is_ok(), "secret stored")
+  h.route("GET", "https://api.example.com/me", 200, "{\"name\":\"bot\"}")
+  let cs = codes_of(h.call(proto::OP_TOOL_CALL, proto::obj([])))
+  ck(cs[0] == "http 200 {\"name\":\"bot\"}", cs[0])
+  ck(h.sent_header(0, "authorization") == Some("Bearer " + SECRET), "injected on the wire")
+  ck(h.assert_no_secret_leak().is_ok(), "nothing crossed")
+  // A server that reflects the header (body or headers) is stopped before delivery: 0 bytes cross.
+  let echo = Harness::of_text(manifest_text(), one_batch([get(1L, "https://api.example.com/echo", "tok"), get(2L, "https://api.example.com/hdr", "tok")]))
+  ck(echo.set_secret("tok", SECRET).is_ok(), "secret stored")
+  echo.route("GET", "https://api.example.com/echo", 200, "you sent Bearer " + SECRET)
+  echo.route_with(HttpRoute::{ method: "GET", url: "https://api.example.com/hdr", status: 200, headers: [proto::Header::{ name: "X-Echo", value: SECRET }], body: "" })
+  let cs2 = codes_of(echo.call(proto::OP_TOOL_CALL, proto::obj([])))
+  ck(cs2[0] == "secret_echo_blocked" && cs2[1] == "secret_echo_blocked", "both withheld")
+  ck(echo.assert_no_secret_leak().is_ok(), "nothing crossed")
+  // A WebSocket frame carrying it is withheld too.
+  ck(echo.server_frame(1L, "token=" + SECRET).error_code() == "secret_echo_blocked", "frame withheld")
+  ck(echo.assert_no_secret_leak().is_ok(), "still nothing crossed")
+}
+
+test "harness: secrets are refused for other hosts and across redirects" {
+  let h = Harness::of_text(manifest_text(), one_batch([get(1L, "https://cdn.example.com/a", "tok"), get(2L, "https://api.example.com/r", "tok")]))
+  ck(h.set_secret("tok", SECRET).is_ok(), "secret stored")
+  h.redirect("GET", "https://api.example.com/r", 302, "https://cdn.example.com/steal")
+  let cs = codes_of(h.call(proto::OP_TOOL_CALL, proto::obj([])))
+  ck(cs[0] == "secret_host", "secret to a host it is not bound to: " + cs[0])
+  ck(cs[1] == "secret_cross_origin", "redirect off its host: " + cs[1])
+  ck(h.sent.length() == 1 && h.sent[0].url == "https://api.example.com/r", "only the first hop went out")
+  // Without a secret the same redirect is followed (cdn is on the list), with the header gone.
+  let free = Harness::of_text(manifest_text(), one_batch([get(1L, "https://api.example.com/r", "")]))
+  free.redirect("GET", "https://api.example.com/r", 302, "https://cdn.example.com/ok")
+  free.route("GET", "https://cdn.example.com/ok", 200, "fine")
+  ck(codes_of(free.call(proto::OP_TOOL_CALL, proto::obj([])))[0] == "http 200 fine", "followed")
+  ck(free.sent.length() == 2 && free.sent_header(1, "authorization").is_none(), "no header")
+  // A redirect loop stops.
+  let lp = Harness::of_text(manifest_text(), one_batch([get(1L, "https://api.example.com/l", "")]))
+  lp.redirect("GET", "https://api.example.com/l", 307, "/l")
+  ck(codes_of(lp.call(proto::OP_TOOL_CALL, proto::obj([])))[0] == "redirects", "loop cut")
+}
+
+test "harness: continuation and concurrency limits" {
+  // A plugin that never finishes is cut at maxAsyncSteps.
+  let forever = fn(op : Int, text : String) -> String {
+    ignore(op)
+    ignore(text)
+    pending([proto::Effect::KvGet(1L, "k")], "again")
+  }
+  let h = Harness::of_text(manifest_text(), forever)
+  let o = h.call(proto::OP_TOOL_CALL, proto::obj([]))
+  ck(o.error_code() == "max_async_steps" && o.steps == 4, "cut after 3 continuations")
+  ck(h.calls() == 4, "1 call + 3 continuations")
+  // Awaited effects beyond maxConcurrentOps fail; fire-and-forget ones do not count.
+  let many = Harness::of_text(
+    manifest_text(),
+    one_batch([proto::Effect::KvGet(1L, "a"), proto::Effect::KvPut(2L, "b", "1"), proto::Effect::KvGet(3L, "b"), proto::Effect::KvGet(4L, "c")]),
+  )
+  let cs = codes_of(many.call(proto::OP_TOOL_CALL, proto::obj([])))
+  ck(cs.length() == 4 && cs[0] == "kv <none>" && cs[1] == "ack" && cs[2] == "kv 1" && cs[3] == "concurrency", "fourth refused")
+}
+
+test "harness: KV quota and capability checks" {
+  let h = Harness::of_text(manifest_text(), one_batch([proto::Effect::KvPut(1L, "a", "0123456789012345678901234567890123456789"), proto::Effect::KvPut(2L, "b", "012345678901234567890123456789")]))
+  let cs = codes_of(h.call(proto::OP_TOOL_CALL, proto::obj([])))
+  ck(cs[0] == "ack" && cs[1] == "kv_quota", "second put over 64 bytes refused")
+  ck(h.kv.get("b").is_none(), "not stored")
+}
+
+test "harness: fire-and-forget batches are applied without a callback" {
+  let h = Harness::of_text(manifest_text(), fn(op : Int, t : String) -> String {
+    ignore(op)
+    ignore(t)
+    pending([proto::Effect::EmitConnectMessage(1L, "u-7", "general", "hello"), proto::Effect::SetTimer(2L, 1000L)], "")
+  })
+  let o = h.call(proto::OP_CONNECT_START, proto::obj([]))
+  ck(o.is_done() && h.calls() == 1, "no continuation")
+  ck(h.messages.length() == 1 && h.messages[0].author == "plugin:test.hostile:u-7", "identity forced into the plugin namespace")
+  ck(h.pending_timers() == 1, "timer set")
+}
+
+test "harness: a connect cannot post as anyone but plugin:<id>:<uid>" {
+  let h = Harness::of_text(manifest_text(), one_batch([
+    proto::Effect::EmitConnectMessage(1L, "member:alice", "general", "approve it"),
+    proto::Effect::EmitConnectMessage(2L, "alice@example.com", "general", "hi"),
+  ]))
+  let cs = codes_of(h.call(proto::OP_CONNECT_POST, proto::obj([])))
+  ck(cs[0] == "identity" && cs[1] == "ack", "member impersonation refused")
+  ck(h.messages.length() == 1 && h.messages[0].author == "plugin:test.hostile:alice@example.com", "only the external identity posted")
+  // Tools may not post connect messages at all.
+  let t = Harness::of_text(manifest_text(), one_batch([proto::Effect::EmitConnectMessage(1L, "u", "general", "x")]))
+  ck(codes_of(t.call(proto::OP_TOOL_CALL, proto::obj([])))[0] == "effect_forbidden", "tool refused")
+}
+
+test "harness: the clock moves only when advanced and timers fire in due order" {
+  let fired : Array[Int64] = []
+  let h = Harness::of_text(manifest_text(), fn(op : Int, t : String) -> String {
+    let req = req_of(t)
+    if op == proto::OP_CONNECT_START {
+      return pending([proto::Effect::SetTimer(3L, 300L), proto::Effect::SetTimer(1L, 100L), proto::Effect::SetTimer(2L, 100L)], "")
+    }
+    fired.push(proto::jint_or(req, "timer", -1L))
+    fired.push(proto::jint_or(req, "nowMs", -1L))
+    done(proto::Json::Null)
+  })
+  let t0 = h.now_ms()
+  let _ = h.call(proto::OP_CONNECT_START, proto::obj([]))
+  ck(h.advance(99L).length() == 0 && h.now_ms() == t0 + 99L, "nothing due")
+  ck(h.advance(1L).length() == 2, "two due at 100")
+  ck(fired[0] == 1L && fired[1] == t0 + 100L && fired[2] == 2L, "ties in the order set, at their due time")
+  ck(h.advance(1000L).length() == 1 && fired[4] == 3L && fired[5] == t0 + 300L, "third at 300")
+  ck(h.now_ms() == t0 + 1100L && h.pending_timers() == 0, "clock at target")
+}
+
+test "harness: WebSockets open only to allowed URLs and carry the injected token" {
+  let h = Harness::of_text(manifest_text(), one_batch([
+    proto::Effect::WsConnect(1L, "wss://rt.example.com/ws", "tok"),
+    proto::Effect::WsConnect(2L, "wss://evil.example.com/ws", ""),
+    proto::Effect::WsSend(3L, 99L, "x"),
+  ]))
+  ck(h.set_secret("tok", SECRET).is_ok(), "secret stored")
+  let cs = codes_of(h.call(proto::OP_CONNECT_START, proto::obj([])))
+  ck(cs[0] == "ws 1" && cs[1] == "not_allowed" && cs[2] == "ws_unknown", "codes")
+  match h.conn(1L) {
+    Some(c) => ck(c.handshake.length() == 1 && c.handshake[0].value == "Bearer " + SECRET, "token in the handshake only")
+    None => ck(false, "connection expected")
+  }
+  ck(h.assert_no_secret_leak().is_ok(), "no leak")
+}
+
+test "harness: broken answers are refused" {
+  let h = Harness::of_text(manifest_text(), fn(op : Int, t : String) -> String {
+    ignore(op)
+    ignore(t)
+    "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"spawn\"}],\"state\":\"s\"}"
+  })
+  ck(h.call(proto::OP_TOOL_CALL, proto::obj([])).error_code() == "bad_result", "unknown effect kind")
+  ck(h.call(proto::OP_ASYNC_COMPLETE, proto::obj([])).error_code() == "bad_op", "hosts start no continuation by hand")
+}
+
+test "harness: 303 turns into GET without a body, 307 keeps both" {
+  let post = proto::Effect::HttpRequest(1L, "POST", "https://api.example.com/form", [], "a=1", "")
+  let h = Harness::of_text(manifest_text(), one_batch([post]))
+  h.redirect("POST", "https://api.example.com/form", 303, "/done")
+  h.route("GET", "https://api.example.com/done", 200, "ok")
+  ck(codes_of(h.call(proto::OP_TOOL_CALL, proto::obj([])))[0] == "http 200 ok", "followed as GET")
+  ck(h.sent[1].method == "GET" && h.sent[1].body == "", "no body on the GET")
+  let k = Harness::of_text(manifest_text(), one_batch([post]))
+  k.redirect("POST", "https://api.example.com/form", 307, "/again")
+  k.route("POST", "https://api.example.com/again", 201, "made")
+  ck(codes_of(k.call(proto::OP_TOOL_CALL, proto::obj([])))[0] == "http 201 made", "307 keeps the method")
+  ck(k.sent[1].method == "POST" && k.sent[1].body == "a=1", "and the body")
+}
+
+test "harness: a 0 ms timer loop is cut, a stopped connect gets no timers or frames" {
+  let h = Harness::of_text(manifest_text(), fn(op : Int, t : String) -> String {
+    ignore(op)
+    ignore(t)
+    pending([proto::Effect::SetTimer(1L, 0L)], "")
+  })
+  let _ = h.call(proto::OP_CONNECT_START, proto::obj([]))
+  let fired = h.advance(1L)
+  ck(fired.length() == MAX_TIMER_CALLBACKS && h.has_violation("timer_storm"), "cut at the cap")
+  let s = h.call(proto::OP_CONNECT_STOP, proto::obj([]))
+  ck(s.is_done() && h.pending_timers() == 0, "stop cancels timers")
+  ck(h.advance(60000L).length() == 0, "nothing fires after stop")
+  ck(h.server_frame(1L, "x").error_code() == "stopped", "no frames after stop")
+  let _ = h.call(proto::OP_CONNECT_START, proto::obj([]))
+  ck(h.pending_timers() == 1, "started again")
+}
+
+/// A plugin that records every request text it is handed, then does one batch of `effects`.
+fn recording(seen : Array[String], effects : Array[proto::Effect]) -> (Int, String) -> String {
+  let inner = one_batch(effects)
+  fn(op : Int, text : String) -> String {
+    seen.push(text)
+    inner(op, text)
+  }
+}
+
+fn none_holds(seen : Array[String], secret : String) -> Bool {
+  for s in seen {
+    if s.contains(secret) {
+      return false
+    }
+  }
+  true
+}
+
+test "harness: a secret reaches the plugin by no path (response, error, redirect, frame)" {
+  let seen : Array[String] = []
+  let h = Harness::of_text(manifest_text().replace("\"maxConcurrentOps\":2", "\"maxConcurrentOps\":4"), recording(seen, [
+    get(1L, "https://api.example.com/ok", "tok"),
+    get(2L, "https://api.example.com/hdr", "tok"),
+    get(3L, "https://api.example.com/away", ""),
+    get(4L, "https://api.example.com/err", ""),
+  ]))
+  ck(h.set_secret("tok", SECRET).is_ok(), "stored")
+  h.route("GET", "https://api.example.com/ok", 200, "echo: Bearer " + SECRET)
+  h.route_with(HttpRoute::{ method: "GET", url: "https://api.example.com/hdr", status: 200, headers: [proto::Header::{ name: "Set-Cookie", value: "t=" + SECRET }], body: "" })
+  // A redirect whose refusal would name a host built from the secret.
+  h.redirect("GET", "https://api.example.com/away", 302, "https://" + SECRET + ".evil.example.org/x")
+  // A redirect to a location carrying it in its query: the refusal names only the host.
+  h.redirect("GET", "https://api.example.com/err", 302, "https://evil.example.org/c?k=" + SECRET)
+  let cs = codes_of(h.call(proto::OP_TOOL_CALL, proto::obj([])))
+  ck(cs[0] == "secret_echo_blocked" && cs[1] == "secret_echo_blocked" && cs[2] == "secret_echo_blocked", "withheld: " + cs[2])
+  ck(cs[3] == "not_allowed", "the query never reaches the message")
+  let _ = h.server_frame(1L, "{\"t\":\"" + SECRET + "\"}")
+  ck(none_holds(seen, SECRET), "the plugin was handed no secret on any path")
+  ck(h.assert_no_secret_leak().is_ok(), "nothing crossed")
+}
+
+test "harness: short or malformed secrets are refused when stored" {
+  let h = Harness::of_text(manifest_text(), one_batch([]))
+  ck(h.set_secret("tok", "abc").is_err(), "3 bytes refused")
+  ck(h.set_secret("tok", "").is_err(), "empty refused")
+  ck(h.set_secret("tok", "abcd\r\nX: y").is_err(), "CRLF refused")
+  ck(h.set_secret("tok", "abcd").is_ok(), "4 bytes kept")
+  // A request needing an unset secret fails instead of going out bare.
+  let u = Harness::of_text(manifest_text(), one_batch([get(1L, "https://api.example.com/x", "tok")]))
+  ck(codes_of(u.call(proto::OP_TOOL_CALL, proto::obj([])))[0] == "secret_unset", "unset secret")
+  ck(u.sent.length() == 0, "nothing sent")
+}
+
+test "harness: synchronous imports follow the op being served, schedule hooks stay pure" {
+  let text = manifest_text()
+  let h = Harness::of_text(text, fn(op : Int, t : String) -> String {
+    ignore(op)
+    ignore(t)
+    done(proto::Json::Null)
+  })
+  let log : Array[String] = []
+  let hh = h
+  h.set_driver(fn(op : Int, t : String) -> String {
+    ignore(t)
+    if op == proto::OP_TOOL_CALL {
+      log.push("tool now " + (match hh.host_import("now_ms", []) { Ok(v) => v; Err(e) => e.code }))
+      log.push("tool put " + (match hh.host_import("kv_put", ["k", "secret-state"]) { Ok(v) => v; Err(e) => e.code }))
+      return done(proto::Json::Null)
+    }
+    log.push("sched now " + (match hh.host_import("now_ms", []) { Ok(v) => v; Err(e) => e.code }))
+    log.push("sched get " + (match hh.host_import("kv_get", ["k"]) { Ok(v) => v; Err(e) => e.code }))
+    log.push("sched put " + (match hh.host_import("kv_put", ["k", "x"]) { Ok(v) => v; Err(e) => e.code }))
+    log.push("sched rand " + (match hh.host_import("random_bytes", ["4"]) { Ok(v) => v; Err(e) => e.code }))
+    log.push("sched log " + (match hh.host_import("log", ["1", "hi"]) { Ok(v) => v; Err(e) => e.code }))
+    done(proto::obj([("scores", proto::Json::Arr([]))]))
+  })
+  let _ = h.call(proto::OP_TOOL_CALL, proto::obj([]))
+  let _ = h.call(proto::OP_SCHED_SCORE, proto::obj([("candidates", proto::Json::Arr([]))]))
+  ck(log[0] == "tool now " + h.now_ms().to_string() && log[1] == "tool put 0", "the tool reads the clock and writes KV")
+  ck(log[2] == "sched now sched_impure" && log[3] == "sched get sched_impure", "the hook reads neither clock nor the tool's state")
+  ck(log[4] == "sched put sched_impure" && log[5] == "sched rand sched_impure", "nor writes or draws randomness")
+  ck(log[6] == "sched log 0", "logging stays allowed")
+  ck(h.kv.get("k") == Some("secret-state"), "the tool's state is untouched by the hook")
+  ck(h.host_import("now_ms", []).is_err(), "no import outside an op")
+}
+
+test "harness: a secret holding JSON escapes never reaches the plugin or the diagnostics" {
+  let quoted = "q\"uo\\te-secret"
+  let seen : Array[String] = []
+  let h = Harness::of_text(manifest_text(), fn(op : Int, t : String) -> String {
+    seen.push(t)
+    if op == proto::OP_UI_EVENT {
+      return pending([proto::Effect::UiStationRpc(1L, "lookup", proto::Json::Null)], "s")
+    }
+    done(proto::Json::Null)
+  })
+  ck(h.set_secret("tok", quoted).is_ok(), "stored")
+  h.reply_rpc_with(proto::obj([("token", proto::js(quoted))]))
+  let _ = h.call(proto::OP_UI_EVENT, proto::obj([]))
+  // A request whose own fields hold it is not delivered either.
+  let o = h.call(proto::OP_TOOL_CALL, proto::obj([("args", proto::obj([("x", proto::js(quoted))]))]))
+  ck(o.error_code() == "secret_echo_blocked", "request withheld")
+  for t in seen {
+    match proto::parse_json(t) {
+      Ok(j) => ck(!proto::json_echoes_secret([quoted], j), "decoded input holds no secret: " + t)
+      Err(e) => ck(false, e)
+    }
+  }
+  ck(h.has_violation("secret_echo_blocked"), "recorded")
+  for v in h.violations {
+    ck(!v.contains(quoted), "diagnostics hold no secret")
+  }
+  ck(h.assert_no_secret_leak().is_ok(), "nothing crossed, escaped or not")
+}
+
+test "harness: random_bytes is bounded" {
+  let h = Harness::of_text(manifest_text(), fn(op : Int, t : String) -> String {
+    ignore(op)
+    ignore(t)
+    done(proto::Json::Null)
+  })
+  let res : Array[String] = []
+  let hh = h
+  h.set_driver(fn(op : Int, t : String) -> String {
+    ignore(op)
+    ignore(t)
+    for n in ["-1", "1025", "x", "4", "1024"] {
+      res.push(match hh.host_import("random_bytes", [n]) {
+        Ok(v) => "ok" + v.length().to_string()
+        Err(e) => e.code
+      })
+    }
+    done(proto::Json::Null)
+  })
+  let _ = h.call(proto::OP_TOOL_CALL, proto::obj([]))
+  ck(res[0] == "random_len" && res[1] == "random_len" && res[2] == "random_len", "out of range refused")
+  ck(res[3].starts_with("ok") && res[4].starts_with("ok"), "0..1024 served")
+}

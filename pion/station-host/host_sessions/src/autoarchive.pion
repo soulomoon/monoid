@@ -1,0 +1,439 @@
+import "base_codec"
+import "builders_requested"
+import "host_runtime"
+import "readops_chats"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+let AUTO_ARCHIVE_PER_PASS : Int = 8
+let AUTO_ARCHIVE_CONTINUE_MS : Int64 = 5000L
+let AUTO_ARCHIVE_PAGE_SIZE : Int = 32
+let AUTO_ARCHIVE_MAX_PAGES : Int = 16
+let UNREAD_HOLDS_MS : Int64 = 7L * 86400000L
+let SAID_BATCH_SIZE : Int = 64
+
+fn reads_here(starter : String) -> Bool {
+  !starter.contains(":")
+}
+
+fn read_position_for_archive(db : sql_db::Db, viewer : String, thread : Int64) -> Result[Int64, sql_db::SqlError] {
+  match db.first("SELECT n FROM reads WHERE viewer = ?1 AND thread = ?2", [base_codec::json_str(viewer), sql_db::int64_to_json(thread)])? {
+    Some(r) => match sql_db::row_val(r, "n") {
+      Num(v, _) => Ok(v.to_int64())
+      _ => Ok(0L)
+    }
+    None => Ok(0L)
+  }
+}
+
+/// Single-snapshot unread check matching Node `store.ts` `unreadForArchive(viewer, thread)`:
+/// `Ok(None)` when the unread boundary is unknown and needs background `said_step` preparation.
+fn unread_for_archive(db : sql_db::Db, viewer : String, thread : Int64) -> Result[Option[Bool], sql_db::SqlError] {
+  db.savepoint_err("archive_unread", fn(t : sql_db::Db) -> Result[Option[Bool], sql_db::SqlError] {
+    let read_n = read_position_for_archive(t, viewer, thread)?
+    let tid = sql_db::int64_to_json(thread)
+    let use_legacy = t.has_schema("table", "legacy_said_meta")? && !t.has_schema("index", "entries_said")?
+    let latest_opt = if use_legacy {
+      match builders_requested::legacy_said_head(t, tid) {
+        Ok((false, _)) => return Ok(None)
+        Ok((true, row)) => row
+        Err(builders_core::StepError::Sql(e)) => return Err(e)
+        Err(_) => return Ok(None)
+      }
+    } else {
+      t.first("SELECT n, author_kind, author FROM entries WHERE thread = ?1 AND kind = 'message' AND letter IS NULL ORDER BY n DESC LIMIT 1", [tid])?
+    }
+    let latest = match latest_opt {
+      Some(r) => r
+      None => return Ok(Some(false))
+    }
+    let latest_n = match sql_db::row_val(latest, "n") { Num(v, _) => v.to_int64(); _ => 0L }
+    if latest_n <= read_n { return Ok(Some(false)) }
+    if text_column(latest, "author_kind") != "person" || text_column(latest, "author") != viewer {
+      return Ok(Some(true))
+    }
+    if t.has_schema("table", "thread_state")? {
+      match t.first("SELECT said_n, said_other_n, said_other_known FROM thread_state WHERE thread = ?1", [tid])? {
+        Some(st) => {
+          let sn = match sql_db::row_val(st, "said_n") { Num(v, _) => v.to_int64(); _ => -1L }
+          let known = match sql_db::row_val(st, "said_other_known") { Num(v, _) => v.to_int64() == 1L; _ => false }
+          if sn == latest_n && known {
+            let other = match sql_db::row_val(st, "said_other_n") { Num(v, _) => Some(v.to_int64()); _ => None }
+            return Ok(Some(match other { Some(o) => o > read_n; None => false }))
+          }
+        }
+        None => ()
+      }
+    }
+    let scan_sql = if use_legacy {
+      "SELECT n, author_kind, author FROM legacy_said WHERE thread = ?1 AND n < ?2 ORDER BY n DESC LIMIT ?3"
+    } else {
+      "SELECT n, author_kind, author FROM entries WHERE thread = ?1 AND kind = 'message' AND letter IS NULL AND n < ?2 ORDER BY n DESC LIMIT ?3"
+    }
+    let prev = t.all(scan_sql, [tid, sql_db::int64_to_json(latest_n), base_codec::json_int(SAID_BATCH_SIZE)])?
+    for p in prev {
+      let pn = match sql_db::row_val(p, "n") { Num(v, _) => v.to_int64(); _ => 0L }
+      if pn > read_n && (text_column(p, "author_kind") != "person" || text_column(p, "author") != viewer) {
+        return Ok(Some(true))
+      }
+    }
+    if prev.length() < SAID_BATCH_SIZE {
+      return Ok(Some(false))
+    }
+    let tail_n = match sql_db::row_val(prev[prev.length() - 1], "n") { Num(v, _) => v.to_int64(); _ => 0L }
+    if tail_n <= read_n { return Ok(Some(false)) }
+    Ok(None)
+  }, fn(e : sql_db::SqlError) -> sql_db::SqlError { e })
+}
+
+fn thread_unread_blocks_archive(
+  db : sql_db::Db,
+  thread_id : Int64,
+  surface : String,
+  created_by : String,
+  quiet_since : Int64,
+  now : Int64,
+) -> Bool {
+  if created_by == "" || surface != station_store::STILLFAIL_SURFACE || !reads_here(created_by) {
+    return false
+  }
+  match unread_for_archive(db, created_by, thread_id) {
+    Ok(Some(false)) => false
+    Ok(Some(true)) => now - quiet_since < UNREAD_HOLDS_MS
+    Ok(None) | Err(_) => true
+  }
+}
+
+fn session_has_up_job_for_archive(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  key : String,
+  on_need_up_jobs : (String) -> Unit = fn(_k : String) -> Unit {},
+) -> Bool {
+  for j in jobs.list(Some(key)) {
+    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() { return true }
+  }
+  if db.has_schema("table", "session_up_job_meta").unwrap_or(false) {
+    match readops_chats::session_up_jobs_ready(db, base_codec::json_str(key)) {
+      Ok(true) => match db.first("SELECT 1 FROM session_up_job_rows WHERE session = ?1 LIMIT 1", [base_codec::json_str(key)]) {
+        Ok(Some(_)) => return true
+        Ok(None) => return false
+        Err(_) => return true
+      }
+      Ok(false) => {
+        on_need_up_jobs(key)
+        return true
+      }
+      Err(_) => return true
+    }
+  }
+  match station_store::up_job_ids(db, key) {
+    Ok(ids) => ids.length() > 0
+    Err(_) => true
+  }
+}
+
+fn session_has_kept_thread(db : sql_db::Db, key : String) -> Bool {
+  let k = base_codec::json_str(key)
+  match db.first("SELECT 1 FROM thread_sessions ts JOIN archive_keep_rows k ON k.thread = ts.thread WHERE ts.session = ?1 LIMIT 1", [k]) {
+    Ok(Some(_)) => return true
+    Ok(None) => ()
+    Err(_) => return true
+  }
+  match db.first("SELECT 1 FROM threads th JOIN archive_keep_rows k ON k.thread = th.id WHERE th.home = ?1 LIMIT 1", [k]) {
+    Ok(Some(_)) => true
+    Ok(None) => false
+    Err(_) => true
+  }
+}
+
+fn autoarchive_turn_blocks(db : sql_db::Db, k : base_codec::Json) -> Result[Bool, sql_db::SqlError] {
+  match db.first("SELECT ended_at, declared FROM turns WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1", [k])? {
+    Some(tr) => {
+      if sql_db::is_json_null(sql_db::row_val(tr, "ended_at")) { return Ok(true) }
+      let dec = text_column(tr, "declared")
+      Ok(dec == "block" || dec == "need_help" || dec == "need_human" || dec == "need_decision")
+    }
+    None => Ok(false)
+  }
+}
+
+fn autoarchive_has_pending_delivery(db : sql_db::Db, k : base_codec::Json) -> Result[Bool, sql_db::SqlError] {
+  let del_sql = if db.has_schema("index", "deliveries_pending")? {
+    "SELECT 1 FROM deliveries INDEXED BY deliveries_pending WHERE session = ?1 AND delivered_at IS NULL LIMIT 1"
+  } else {
+    "SELECT 1 FROM deliveries WHERE session = ?1 AND delivered_at IS NULL LIMIT 1"
+  }
+  if db.first(del_sql, [k])?.is_some() { return Ok(true) }
+  if db.has_schema("table", "letter_deliveries")? {
+    let let_sql = if db.has_schema("index", "letter_deliveries_pending")? {
+      "SELECT 1 FROM letter_deliveries INDEXED BY letter_deliveries_pending WHERE session = ?1 AND delivered_at IS NULL LIMIT 1"
+    } else {
+      "SELECT 1 FROM letter_deliveries WHERE session = ?1 AND delivered_at IS NULL LIMIT 1"
+    }
+    if db.first(let_sql, [k])?.is_some() { return Ok(true) }
+  }
+  Ok(false)
+}
+
+fn enqueue_autoarchive_key(key : String, on_need_prep : () -> Unit) -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([key])
+    None => ()
+  }
+  on_need_prep()
+}
+
+fn autoarchive_member_eligible(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  key : String,
+  cutoff : Int64,
+  on_need_up_jobs : (String) -> Unit = fn(_k : String) -> Unit {},
+) -> Bool {
+  if key == "" || owner.active.contains(key) || owner.warm.contains(key) || owner.rooms.held(key) || has_auth_recheck_waiter(owner, key) { return false }
+  let k = base_codec::json_str(key)
+  match db.first("SELECT 1 FROM sessions WHERE key = ?1 AND archived_at IS NULL AND COALESCE(running,0) = 0 AND last_active_at <= ?2 AND COALESCE(shown_at,0) <= ?2", [k, base_codec::json_int64(cutoff)]) {
+    Ok(Some(_)) => ()
+    _ => return false
+  }
+  if session_is_pinned_for_archive(db, key) || session_has_kept_thread(db, key) { return false }
+  match station_store::session_has_binding(db, key) {
+    Ok(false) => ()
+    _ => return false
+  }
+  if session_has_up_job_for_archive(db, jobs, key, on_need_up_jobs=on_need_up_jobs) { return false }
+  match autoarchive_turn_blocks(db, k) {
+    Ok(false) => ()
+    _ => return false
+  }
+  match autoarchive_has_pending_delivery(db, k) {
+    Ok(false) => true
+    _ => false
+  }
+}
+
+fn archive_last_at_for_autoarchive(db : sql_db::Db, tid : Int64) -> (Bool, Option[Int64]) {
+  if readops_chats::archive_last_installed(db).unwrap_or(false) {
+    match readops_chats::archive_last_read(db, sql_db::int64_to_json(tid)) {
+      Ok((known, Num(v, _))) => return (known, Some(v.to_int64()))
+      Ok((known, _)) => return (known, None)
+      Err(_) => return (false, None)
+    }
+  }
+  let rows = match db.all("SELECT kind, at FROM entries WHERE thread = ?1 ORDER BY n DESC LIMIT 65", [sql_db::int64_to_json(tid)]) {
+    Ok(rs) => rs
+    Err(_) => return (false, None)
+  }
+  for r in rows {
+    if text_column(r, "kind") == "message" {
+      match sql_db::row_val(r, "at") {
+        Num(v, _) => return (true, Some(v.to_int64()))
+        _ => return (true, None)
+      }
+    }
+  }
+  if rows.length() < 65 { (true, None) } else { (false, None) }
+}
+
+/// Node `lifecycle.ts` `busy(key)` predicate for own-chat member checks:
+/// an already-archived (or deleted) session is not busy; an active/warm/held, running,
+/// up-job, unended/blocked-turn, or pending-delivery live session blocks hiding.
+fn autoarchive_session_busy(db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, key : String) -> Bool {
+  if key == "" { return false }
+  if owner.active.contains(key) || owner.warm.contains(key) || owner.rooms.held(key) || has_auth_recheck_waiter(owner, key) { return true }
+  let k = base_codec::json_str(key)
+  match db.first("SELECT running, archived_at FROM sessions WHERE key = ?1", [k]) {
+    Ok(None) => return false
+    Ok(Some(r)) => {
+      if !sql_db::is_json_null(sql_db::row_val(r, "archived_at")) {
+        return false
+      }
+      let running = match sql_db::row_val(r, "running") { Num(v, _) => v.to_int64() != 0L; _ => false }
+      if running { return true }
+    }
+    Err(_) => return true
+  }
+  if session_has_up_job_for_archive(db, jobs, key) { return true }
+  match autoarchive_turn_blocks(db, k) {
+    Ok(false) => ()
+    _ => return true
+  }
+  match autoarchive_has_pending_delivery(db, k) {
+    Ok(false) => false
+    _ => true
+  }
+}
+
+fn autoarchive_hide_own_threads(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  cutoff : Int64,
+  now : Int64,
+  start_count : Int,
+  on_need_archive_last : (Int64) -> Unit = fn(_tid : Int64) -> Unit {},
+) -> (Int, Bool) {
+  let surf_param = base_codec::json_str(station_store::STILLFAIL_SURFACE)
+  let first_page_sql = "SELECT id, surface, created_by, created_at, shown_at FROM threads WHERE surface = ?1 AND home IS NULL AND hidden_at IS NULL AND NOT EXISTS (SELECT 1 FROM archive_keep_rows k WHERE k.thread = threads.id) ORDER BY created_at ASC, id ASC LIMIT 32"
+  let next_page_sql = "SELECT id, surface, created_by, created_at, shown_at FROM threads WHERE surface = ?1 AND home IS NULL AND hidden_at IS NULL AND (created_at > ?2 OR (created_at = ?2 AND id > ?3)) AND NOT EXISTS (SELECT 1 FROM archive_keep_rows k WHERE k.thread = threads.id) ORDER BY created_at ASC, id ASC LIMIT 32"
+  let mut count = start_count
+  let mut has_cursor = false
+  let mut cursor_at = 0L
+  let mut cursor_id = 0L
+  for _page in 0..<AUTO_ARCHIVE_MAX_PAGES {
+    let rows = if has_cursor {
+      match db.all(next_page_sql, [surf_param, sql_db::int64_to_json(cursor_at), sql_db::int64_to_json(cursor_id)]) {
+        Ok(rs) => rs
+        Err(_) => break
+      }
+    } else {
+      match db.all(first_page_sql, [surf_param]) {
+        Ok(rs) => rs
+        Err(_) => break
+      }
+    }
+    if rows.length() == 0 { break }
+    for r in rows {
+      let tid = match sql_db::row_val(r, "id") { Num(v, _) => v.to_int64(); _ => -1L }
+      let created_at = match sql_db::row_val(r, "created_at") { Num(v, _) => v.to_int64(); _ => 0L }
+      has_cursor = true
+      cursor_at = created_at
+      cursor_id = tid
+      if tid < 0L { continue }
+      let surface = text_column(r, "surface")
+      let created_by = text_column(r, "created_by")
+      let shown_at = match sql_db::row_val(r, "shown_at") { Num(v, _) => v.to_int64(); _ => 0L }
+      let (known, last_at_opt) = archive_last_at_for_autoarchive(db, tid)
+      if !known {
+        on_need_archive_last(tid)
+        continue
+      }
+      let mut quiet = created_at
+      if shown_at > quiet { quiet = shown_at }
+      match last_at_opt {
+        Some(la) if la > quiet => quiet = la
+        _ => ()
+      }
+      if quiet > cutoff { continue }
+      if thread_unread_blocks_archive(db, tid, surface, created_by, quiet, now) { continue }
+      let ts_rows = match db.all("SELECT session FROM thread_sessions WHERE thread = ?1", [sql_db::int64_to_json(tid)]) {
+        Ok(xs) => xs
+        Err(_) => continue
+      }
+      let mut blocked = false
+      for tr in ts_rows {
+        let sk = text_column(tr, "session")
+        if sk != "" && (session_is_pinned_for_archive(db, sk) || autoarchive_session_busy(db, jobs, owner, sk)) {
+          blocked = true
+          break
+        }
+      }
+      if blocked { continue }
+      if count >= AUTO_ARCHIVE_PER_PASS {
+        return (count, true)
+      }
+      let hid = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+        if t.first(
+          "SELECT 1 FROM threads WHERE id = ?1 AND surface = ?2 AND home IS NULL AND hidden_at IS NULL",
+          [sql_db::int64_to_json(tid), surf_param],
+        )?.is_none() {
+          return Ok(false)
+        }
+        if t.first("SELECT 1 FROM archive_keep_rows WHERE thread = ?1 LIMIT 1", [sql_db::int64_to_json(tid)])?.is_some() {
+          return Ok(false)
+        }
+        let n = t.run(
+          "UPDATE threads SET hidden_at = ?1, hidden_by = ?2 WHERE id = ?3 AND surface = ?4 AND home IS NULL AND hidden_at IS NULL",
+          [sql_db::int64_to_json(now), base_codec::json_str(station_store::AUTO), sql_db::int64_to_json(tid), surf_param],
+        )?
+        Ok(n > 0)
+      })
+      if hid is Ok(true) {
+        count += 1
+      }
+    }
+    if rows.length() < AUTO_ARCHIVE_PAGE_SIZE { break }
+  }
+  (count, false)
+}
+
+/// Coordinates auto-archive timer retry, pacing (`AUTO_ARCHIVE_CONTINUE_MS`), and cancellation
+/// when `session_binding_rows` or `archive_mark_meta` preparation is pending
+/// (matching `station/src/sessions/lifecycle.ts` `startAutoArchiveTimer`).
+pub struct AutoArchiveTimer {
+  mut next_delay_ms : Option[Int64]
+  mut prep_in_flight : Bool
+  mut prep_calls : Int
+  mut stopped : Bool
+  cancel : host_runtime::CancelToken
+}
+
+pub fn AutoArchiveTimer::new() -> AutoArchiveTimer {
+  AutoArchiveTimer::{
+    next_delay_ms: Some(60000L),
+    prep_in_flight: false,
+    prep_calls: 0,
+    stopped: false,
+    cancel: host_runtime::CancelToken::new(),
+  }
+}
+
+pub fn AutoArchiveTimer::fire(
+  self : AutoArchiveTimer,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  days : Double,
+  now : Int64,
+  start_prep : (host_runtime::CancelToken) -> Bool,
+) -> Unit {
+  if self.stopped { return }
+  self.next_delay_ms = None
+  let mut needed = false
+  let more = autoarchive_pass_core(db, jobs, owner, days, false, now, fn() -> Unit { needed = true })
+  if needed && !self.prep_in_flight {
+    if start_prep(self.cancel) {
+      self.prep_in_flight = true
+      self.prep_calls += 1
+    }
+  }
+  if !self.stopped && self.next_delay_ms.is_none() {
+    self.next_delay_ms = Some(if more { AUTO_ARCHIVE_CONTINUE_MS } else { 600000L })
+  }
+}
+
+pub fn AutoArchiveTimer::on_bindings_ready(self : AutoArchiveTimer) -> Unit {
+  self.prep_in_flight = false
+  if !self.stopped {
+    self.next_delay_ms = Some(0L)
+  }
+}
+
+pub fn AutoArchiveTimer::on_bindings_failed(self : AutoArchiveTimer) -> Unit {
+  self.prep_in_flight = false
+}
+
+pub fn AutoArchiveTimer::stop(self : AutoArchiveTimer) -> Unit {
+  self.stopped = true
+  self.next_delay_ms = None
+  host_runtime::cancel(self.cancel)
+}
+
+fn autoarchive_commit_tx(t : sql_db::Db, anchor : String, members : Array[String], cutoff : Int64, now : Int64) -> Result[Option[station_store::ArchiveOutcome], sql_db::SqlError] {
+  let tx_members = station_store::members_of(t, anchor)?
+  if tx_members.length() == 0 { return Ok(None) }
+  for m in tx_members {
+    if !members.contains(m) { return Ok(None) }
+    let mj = base_codec::json_str(m)
+    if t.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL AND COALESCE(running,0)=0 AND last_active_at <= ?2 AND COALESCE(shown_at,0) <= ?2 AND NOT EXISTS (SELECT 1 FROM archive_pin_rows p WHERE p.session = sessions.key)", [mj, base_codec::json_int64(cutoff)])?.is_none() { return Ok(None) }
+    if t.first("SELECT 1 FROM thread_sessions ts JOIN archive_keep_rows k ON k.thread = ts.thread WHERE ts.session = ?1 LIMIT 1", [mj])?.is_some() { return Ok(None) }
+    if t.first("SELECT 1 FROM threads th JOIN archive_keep_rows k ON k.thread = th.id WHERE th.home = ?1 LIMIT 1", [mj])?.is_some() { return Ok(None) }
+    if autoarchive_has_pending_delivery(t, mj)? { return Ok(None) }
+    if autoarchive_turn_blocks(t, mj)? { return Ok(None) }
+  }
+  let outcome = station_store::archive_session(t, anchor, now, by=station_store::AUTO)?
+  Ok(Some(outcome))
+}

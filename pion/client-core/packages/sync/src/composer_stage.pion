@@ -69,21 +69,37 @@ fn file_with_ref(f : ComposerFile, r : ComposerRef, sent : Option[Int64], done :
     waits: false,
     pasted: f.pasted,
     ref_: Some(r),
+    drive: f.drive,
     link: f.link,
     quote: f.quote,
   }
 }
 
 fn ref_moded(r : ComposerRef, mode : String) -> ComposerRef {
-  ComposerRef::{ station: r.station, station_name: r.station_name, path: r.path, dir: r.dir, mode, drive: r.drive }
+  ComposerRef::{
+    station: r.station,
+    station_name: r.station_name,
+    path: r.path,
+    dir: r.dir,
+    mode,
+    drive: r.drive,
+    held_station: r.held_station,
+  }
 }
 
 /// `composer.mode` to a file: a file dragged in from a station's drive goes up (its station copies it); one whose content
 /// came with it (`held`: `#held`) goes up of that, too big said so; one with neither, whose bytes this core never held
 /// (a path's), says on its card that it has nothing to send (`upload_missing`, `mode`'s `!held`); a folder with none
-/// stays a path.
-fn ComposerManager::mode_file(self : ComposerManager, key : String, id : String, lang : String = "zh", held : Bool = false) -> Result[Int, String] {
-  let s = self.state_for(key)
+/// (or on another station's drive) stays a path.
+fn ComposerManager::mode_file(self : ComposerManager, key : String, id : String, lang : String = "zh", held : Bool = false) -> Result[Int, protocol::CoreError] {
+  let s = match self.try_state_for(key) {
+    Some(s) => s
+    None => return Err(protocol::CoreError::{ code: "sql_error", message: "draft read failed" })
+  }
+  let fallback_st = match draft_at_key(key) {
+    Some((kst, _)) => if is_fresh_key(key) { "" } else { kst }
+    None => ""
+  }
   let mut updated = false
   for i in 0..<s.files.length() {
     let f = s.files[i]
@@ -93,6 +109,10 @@ fn ComposerManager::mode_file(self : ComposerManager, key : String, id : String,
     match f.ref_ {
       Some(r) => {
         if r.mode == "file" {
+          return Ok(s.version)
+        }
+        let target_st = if r.held_station.length() > 0 { r.held_station } else { fallback_st }
+        if r.dir && !is_zippable_drive(r.drive, target_st) {
           return Ok(s.version)
         }
         if r.drive.is_none() {
@@ -124,6 +144,10 @@ fn ComposerManager::mode_file(self : ComposerManager, key : String, id : String,
 
 /// The size read of a file of any composer (`sizeOf`).
 fn ComposerManager::size_of(self : ComposerManager, id : String) -> Option[(Int, Int)] {
+  match (self.sizes_of)(id) {
+    Some(sz) => return Some(sz)
+    None => ()
+  }
   match self.file_of(id) {
     Some(f) => match (f.width, f.height) {
       (Some(w), Some(h)) => Some((w, h))
@@ -133,18 +157,21 @@ fn ComposerManager::size_of(self : ComposerManager, id : String) -> Option[(Int,
   }
 }
 
-/// Where file `f` is in its station's drive, where it is sent as a file (`mode: "file"`, `FileIn.drive`).
-fn drive_of(f : ComposerFile) -> Option[(ComposerRef, ComposerDrive)] {
+/// Where file `f` is in its station's drive, where it is sent as a file (`mode: "file"` or direct `FileIn.drive`).
+fn drive_of(f : ComposerFile) -> Option[(Option[ComposerRef], ComposerDrive)] {
   match f.ref_ {
     Some(r) => if r.mode == "file" {
       match r.drive {
-        Some(d) => Some((r, d))
+        Some(d) => Some((Some(r), d))
         None => None
       }
     } else {
       None
     }
-    None => None
+    None => match f.drive {
+      Some(d) => Some((None, d))
+      None => None
+    }
   }
 }
 
@@ -153,7 +180,10 @@ fn drive_of(f : ComposerFile) -> Option[(ComposerRef, ComposerDrive)] {
 /// the draft waits (`wait`: a new chat's, or its station down), waiting with it instead (`waits: true`), staged as its
 /// station is reached or its message names it (`composer_go`).
 fn ClientCore::composer_stage_due(self : ClientCore, key : String, st : String, wait : Bool) -> Unit {
-  let s = self.composers.state_for(key)
+  let s = match self.composers.try_state_for(key) {
+    Some(s) => s
+    None => return
+  }
   let mut waiting = false
   for j in 0..<s.files.length() {
     let f = s.files[j]
@@ -176,14 +206,74 @@ fn ClientCore::composer_stage_due(self : ClientCore, key : String, st : String, 
   }
 }
 
+/// `composer.ts` `remoteSource`: stream a file from station `from`'s drive a part at a time via `drive_part_k`,
+/// caching an initial `<= 64 KiB` prefix read at offset 0 so header probing never duplicates small-file reads.
+fn ClientCore::remote_upload_source(
+  self : ClientCore,
+  from : String,
+  root : String,
+  path : String,
+  size : Int64,
+) -> UploadSource {
+  let size_i = if size > COMPOSER_MAX_FILE_BYTES { 0 } else { size.to_int() }
+  let head_cache : Array[Option[Bytes]] = [None]
+  UploadSource::{
+    size: size_i,
+    beside: false,
+    read_k: fn(start : Int, end : Int, k : (Result[Bytes, String]) -> Unit) -> Unit {
+      match head_cache[0] {
+        Some(hb) => if start >= 0 && end <= hb.length() {
+          k(Ok(hb.slice(start, end)))
+          return
+        }
+        None => ()
+      }
+      if !self.station_read_open(from) {
+        k(Err("msg:" + self.gate_err().message))
+        return
+      }
+      let want = (end - start).to_int64()
+      if want <= 0L {
+        k(Ok(Bytes::new(0)))
+        return
+      }
+      self.drive_part_k(from, root, path, start.to_int64(), want, None, true, fn(got : Result[(PartHead, Bytes), FileFail]) -> Unit {
+        match got {
+          Ok((_, bytes)) => {
+            if bytes.length() == 0 {
+              k(Err("msg:" + i18n_file_unreadable(self.lang)))
+              return
+            }
+            if start == 0 && head_cache[0].is_none() && bytes.length() <= 65536 {
+              head_cache[0] = Some(bytes)
+            }
+            k(Ok(bytes))
+          }
+          Err(f) => {
+            let unr = f.status == 0 && (f.error.code == "mesh" || f.error.code == "timeout" || f.error.code == "host" || f.error.code == "offline")
+            if unr {
+              k(Err("unreached:" + f.error.message))
+            } else {
+              k(Err("msg:" + f.error.message))
+            }
+          }
+        }
+      })
+    },
+    hash_k: None,
+    release: fn() -> Unit { head_cache[0] = None },
+  }
+}
+
 /// `#upload` of a drive's file: one of station `st`'s drive staged among its uploads (`POST /drive/stage`), a standard
 /// upload of `composer_uploads` (its turn, who waits for it, let go of with its station or its message): its card
 /// `sent` its size and `done` the station's answer once it is; one of another station's drive read from there a part at
-/// a time and sent up as one picked here is (`composer_remote_step`), a station from before staging (`no route`) said
+/// a time and sent up as one picked here is (`remote_upload_source`), a station from before staging (`no route`) said
 /// so, a refusal said as it is; its station not reached and down, waiting again (`#defer`), staged again as it is
 /// reached.
-fn ClientCore::composer_stage(self : ClientCore, st : String, f : ComposerFile, r : ComposerRef, d : ComposerDrive) -> ComposerUpload {
+fn ClientCore::composer_stage(self : ClientCore, st : String, f : ComposerFile, r_opt : Option[ComposerRef], d : ComposerDrive) -> ComposerUpload {
   let id = f.id
+  let is_dir = match r_opt { Some(r) => r.dir; None => false }
   self.composer_uploads.turn += 1
   let turn = self.composer_uploads.turn
   let upload = ComposerUpload::{ station: st, name: f.name, size: f.size, source: None, turn, done: None, error: None, waiters: [] }
@@ -231,24 +321,22 @@ fn ClientCore::composer_stage(self : ClientCore, st : String, f : ComposerFile, 
     Some(from) => if from != st {
       // (another station's file: read from there a part at a time, then sent up as one picked here is, `remoteSource`)
       match self.write_refused(st) {
-        Some(e) => failed(e, false)
-        None =>
-        self.composer_remote_step(RemoteRead::{
-          st,
-          from,
-          id,
-          name: f.name,
-          size: f.size,
-          root: d.root,
-          path: d.path,
-          pieces: [],
-          at: 0L,
-          upload,
-          stands,
-          failed,
-        })
+        Some(e) => {
+          failed(e, false)
+          return upload
+        }
+        None => ()
       }
-      return upload
+      if !self.station_read_open(from) {
+        failed(self.gate_err(), false)
+        return upload
+      }
+      let mime = media_mime_of(if f.name.length() > 0 { f.name } else { d.path })
+      self.composer_uploads.types.set(id, mime)
+      self.composer_uploads.probe_ids.set(id, true)
+      self.composer_uploads.remote_ids.set(id, true)
+      let rsrc = self.remote_upload_source(from, d.root, d.path, f.size)
+      return self.composer_upload(st, id, f.name, rsrc, keep_whole=false)
     }
     None => ()
   }
@@ -267,7 +355,7 @@ fn ClientCore::composer_stage(self : ClientCore, st : String, f : ComposerFile, 
     }
   }
   let fs : Array[(String, base_codec::Json)] = [("root", base_codec::json_str(d.root)), ("path", base_codec::json_str(d.path))]
-  if r.dir {
+  if is_dir {
     fs.push(("zip", base_codec::json_bool(true)))
   }
   let body = base_codec::json_stringify(base_codec::json_obj(fs)).to_bytes()
@@ -290,7 +378,10 @@ fn ClientCore::composer_stage(self : ClientCore, st : String, f : ComposerFile, 
             upload.done = Some(said)
             let sized = composer_done_size(said)
             match sized {
-              Some((w, h)) => self.local_outbox.upload_changed(id, [("width", base_codec::json_int(w)), ("height", base_codec::json_int(h))])
+              Some((w, h)) => {
+                self.composer_uploads.sizes.set(id, (w, h))
+                self.local_outbox.upload_changed(id, [("width", base_codec::json_int(w)), ("height", base_codec::json_int(h))])
+              }
               None => ()
             }
             change(fn(x : ComposerFile) -> ComposerFile {

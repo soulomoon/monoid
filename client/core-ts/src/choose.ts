@@ -14,10 +14,11 @@ import * as present from "./present.ts";
 import type { Owner } from "./core/routing.ts";
 import { topicKey, type Topic } from "./protocol.ts";
 import * as model from "./shapes/model.ts";
-import { Marks } from "./reactive.ts";
+import { computed, Marks, type Derived } from "./reactive.ts";
+import { timed } from "./spent.ts";
 import type { Store, Value } from "./store.ts";
-import { arr as arrU, equal, get as getU, isObject } from "./util.ts";
-import { borrowable, effortDefault, lends, models, quotaLine, servingIn, sourced, stationModels, subsetEfforts } from "./views/models.ts";
+import { arr as arrU, equal, get as getU, isObject, sharedValue } from "./util.ts";
+import { borrowable, effortDefault, hasBorrowable, lends, overageCredits, quotaLine, servingIn, sourced, stationModels, subsetEfforts } from "./views/models.ts";
 import { type SafeModeBlock, type StationSafeGuard, safeModeBlockFor } from "./views/lock.ts";
 import { profileServes } from "./views/profile-scope.ts";
 import { pendingKeyMade } from "./views/local.ts";
@@ -42,6 +43,10 @@ function offersUltrafast(overview: unknown, modelId: unknown, accounts: J[], all
 const TABLE = "choice";
 /// Sentinel kept in `ws:<scope>:last` when new chats are automatically load-balanced across allowlisted stations.
 const AUTO_STATION = "__auto__";
+
+/// Where `newChat.place` put a new chat (choose-place.ts): the station's address, whether the workspace's scheduler
+/// chose it, and what was picked for it on the station the page showed.
+export type Placement = { station: string; policy: boolean; gen: number; carry?: J };
 /// Relative glyph advance widths for printable ASCII (32..126) measured in SF Pro 11pt, scaled to CJK = 100.
 const ASCII_WIDTHS = [
   29, 32, 49, 64, 64, 94, 72, 30, 39, 39, 48, 64, 30, 48, 30, 31,
@@ -94,8 +99,17 @@ const contextOf = (v: J): number | null => {
 export type Saved = { done: J } | { op: ops.Request; notice?: string };
 
 /// (`connect:<id>`: what a connect runs on; `connect-worker:<id>`: what a Comma connect's Workers run on, theirs or else
-/// the connect's)
-type Of = { kind: "new" } | { kind: "board"; id: string } | { kind: "session"; key: string } | { kind: "connect"; id: string; worker: boolean } | { kind: "connectNew"; form: string };
+/// the connect's; `connect-tier:<id>:<tier>` and `connect-worker-tier:<id>:<tier>`: a tier of their automatic run,
+/// station sessions/model-tiers.ts)
+type Tier = "low" | "medium" | "high";
+type Of = { kind: "new" } | { kind: "board"; id: string } | { kind: "session"; key: string } | { kind: "connect"; id: string; worker: boolean; tier?: Tier } | { kind: "connectNew"; form: string };
+
+/// `<id>:<tier>` of a tier's pick.
+function tierOf(rest: string, worker: boolean): Of | null {
+  const at = rest.lastIndexOf(":");
+  const [id, tier] = [rest.slice(0, at), rest.slice(at + 1)];
+  return at > 0 && (tier === "low" || tier === "medium" || tier === "high") ? { kind: "connect", id, worker, tier } : null;
+}
 
 function of(o: string): Of {
   const at = o.indexOf(":");
@@ -109,6 +123,8 @@ function of(o: string): Of {
     if (head === "board" && rest !== "") return { kind: "board", id: rest };
     if (head === "connect" && rest !== "") return { kind: "connect", id: rest, worker: false };
     if (head === "connect-worker" && rest !== "") return { kind: "connect", id: rest, worker: true };
+    const tiered = head === "connect-tier" ? tierOf(rest, false) : head === "connect-worker-tier" ? tierOf(rest, true) : null;
+    if (tiered !== null) return tiered;
   }
   throw CoreError.invalid(t("core-logic.choose.error.no_such", { of: o }));
 }
@@ -139,19 +155,185 @@ const linkUp = (v: Value | undefined): boolean => {
 const linkOldOf = (v: Value | undefined): string | null =>
   v !== undefined && "ok" in v ? text(get(v.ok, "old")) : null;
 
-/// A station's overview as a model's choice reads another station's (views/models.ts `borrowable`, `sourced` and
-/// `#likedFirst`), of its profiles decorated as its page has them (`stationPart` `profiles`, the same objects): what
-/// they read of the whole decorated overview (its `sharing` and its profiles; the rest it has no field of in the
-/// overview's shape), null where that is none (not read, or not readable here). The same object while both are.
-const shownOverviews = new WeakMap<object, { sharing: boolean; overview: J }>();
-function shownOverview(raw: J, profiles: J): J {
+/// The fields of a station's overview that model choice (`newChat` and `pick`) reads: projected via `store.select` so
+/// volatile overview ticks (`counts.running`, `interrupted`, `move`, `jobs`, `slackUsers`, `connects`, …) keep the
+/// same selected reference and wake neither `pick` nor `newChat`.
+const MODEL_OVERVIEW_FIELDS = [
+  "profiles",
+  "sharing",
+  "modelMakers",
+  "contextCaps",
+  "accountSubsets",
+  "modelSpeeds",
+  "claudeTui",
+  "sessionRuntimeChange",
+  "connectRuntimeChange",
+  "updates",
+  // (the workspace's scheduling policy in force: where automatic assignment's new chat is asked with none on the
+  // allowlist, choose-place.ts)
+  "schedulingEnforced",
+] as const;
+
+const overviewConnects = (v: Value | undefined): J =>
+  v !== undefined && "ok" in v ? arr(get(v.ok, "connects")) : [];
+
+const modelOverviewCache = new WeakMap<object, J>();
+const modelOverviewOf = (v: Value | undefined): J => {
+  if (v === undefined || !("ok" in v)) return undefined;
+  const o = v.ok;
+  if (!isObject(o)) return o;
+  const immutable = Object.isFrozen(o);
+  if (immutable) {
+    const cached = modelOverviewCache.get(o);
+    if (cached !== undefined) return cached;
+  }
+  const out: Record<string, unknown> = {};
+  for (const k of MODEL_OVERVIEW_FIELDS) {
+    if (k in o) out[k] = (o as Record<string, unknown>)[k];
+  }
+  if (!immutable) return out;
+  const kept = Object.freeze(out);
+  modelOverviewCache.set(o, kept);
+  return kept;
+};
+
+/// A station's overview as a model's choice reads another station's (views/models.ts `borrowable`, `hasBorrowable`,
+/// `sourced` and `#likedFirst`), projected from its sharing flag and profiles (`stationPart` `profiles`) to ONLY the
+/// fields model choice and borrowing read: volatile quota percentages (<100%), `checkedAt`, `pace`, `login`, etc. are
+/// stripped so normal quota ticks on other stations keep an equal object and never wake `pick`.
+function projectBorrowQuota(q: J): J {
+  if (!isObject(q) || q.state !== "ok" || overageCredits(q)) return null;
+  const rawWindows = arr(get(q, "windows"));
+  const hasGroupScope = rawWindows.some((w) => {
+    const sc = text(get(w, "scope"));
+    return sc === "gemini" || sc === "3p";
+  });
+  const fullOf = (list: unknown): J[] => {
+    const out: J[] = [];
+    for (const w of arr(list)) {
+      if (typeof get(w, "usedPercent") !== "number" || w.usedPercent < 100) continue;
+      const scope = text(get(w, "scope"));
+      const resetsAt = get(w, "resetsAt");
+      out.push({
+        ...(scope !== null ? { scope } : {}),
+        usedPercent: 100,
+        ...(typeof resetsAt === "number" ? { resetsAt } : {}),
+      });
+    }
+    return out;
+  };
+  const windows = fullOf(rawWindows);
+  const scoped = fullOf(get(q, "scoped"));
+  if (windows.length === 0 && scoped.length === 0) return null;
+  // Preserve `quotaFor`'s `hasGroupScope` flag if raw windows had a `gemini`/`3p` scope while only a non-group
+  // scoped window reached 100% (otherwise `quotaFor` would treat that non-group window as applying to all models).
+  if (hasGroupScope && windows.some((w) => typeof w.scope === "string") && !windows.some((w) => w.scope === "gemini" || w.scope === "3p")) {
+    windows.push({ scope: "gemini", usedPercent: 0 });
+  }
+  return { state: "ok", windows, ...(scoped.length > 0 ? { scoped } : {}) };
+}
+
+const NOT_SHARING_BORROW_OVERVIEW: J = Object.freeze({ sharing: false, profiles: Object.freeze([]) });
+
+function projectBorrowProfile(p: J): J {
+  if (!isObject(p)) return p;
+  const id = typeof get(p, "id") === "string" ? p.id : "";
+  const name = typeof get(p, "name") === "string" ? p.name : present.profileName(p);
+  const planText = typeof get(p, "planText") === "string" ? p.planText : present.profilePlanText(p);
+  const access = get(p, "access");
+  const share = get(p, "share");
+  const checkEfforts = get(get(p, "check"), "modelEfforts");
+  const quota = projectBorrowQuota(get(p, "quota"));
+  const out: Record<string, unknown> = {
+    id,
+    name,
+    enabled: get(p, "enabled") !== false,
+    runtimes: [...arr(get(p, "runtimes"))],
+    models: [...arr(get(p, "models"))],
+    planText,
+  };
+  const named = get(p, "named");
+  if (Array.isArray(named)) out.named = [...named];
+  if (isObject(share)) {
+    const sh: Record<string, unknown> = {};
+    if (share.id !== undefined) sh.id = share.id;
+    if (share.role !== undefined) sh.role = share.role;
+    if (share.allow !== undefined) sh.allow = Array.isArray(share.allow) ? [...share.allow] : share.allow;
+    out.share = sh;
+  } else if (share !== undefined) {
+    out.share = share;
+  }
+  if (isObject(access)) {
+    const a: Record<string, unknown> = {};
+    if (access.kind !== undefined) {
+      a.kind = access.kind === "env" && typeof access.provider === "string" ? "api-provider" : access.kind;
+    }
+    if (access.login !== undefined) a.login = access.login;
+    out.access = a;
+  }
+  if (typeof get(p, "priority") === "number") out.priority = p.priority;
+  if (typeof get(p, "model") === "string") out.model = p.model;
+  if (typeof get(p, "contextDefault") === "number") out.contextDefault = p.contextDefault;
+  if (isObject(checkEfforts)) out.check = { modelEfforts: checkEfforts };
+  if (quota !== null) out.quota = quota;
+  return out;
+}
+
+export function projectBorrowOverview(sharing: boolean, profiles: J): J {
   if (!Array.isArray(profiles)) return null;
-  const sharing = get(raw, "sharing") === true;
-  const was = shownOverviews.get(profiles);
-  if (was !== undefined && was.sharing === sharing) return was.overview;
-  const overview = Object.freeze({ sharing, profiles });
-  shownOverviews.set(profiles, { sharing, overview });
-  return overview;
+  return { sharing, profiles: profiles.map(projectBorrowProfile) };
+}
+
+/// Project an internal model option (which carries full `accounts`, `efforts`, `contexts`, `borrow`, etc.) to only
+/// the `ModelOption` fields exposed by `PickView`, eliminating megabytes of stripped data from `Output.shape` & `Store.share`.
+function pickOptionView(opt: J, extra?: { usual: J; usualText: string | null; usualMost: string | null; liked: boolean }): J {
+  const out: Record<string, unknown> = {
+    model: opt.model,
+    name: opt.name,
+    ids: opt.ids,
+    runtimes: opt.runtimes,
+  };
+  if (opt.shortName !== undefined) out.shortName = opt.shortName;
+  if (opt.family !== undefined) out.family = opt.family;
+  if (opt.maker !== undefined) out.maker = opt.maker;
+  if (opt.spent !== undefined) out.spent = opt.spent;
+  if (opt.availability !== undefined) out.availability = opt.availability;
+  if (opt.fromText !== undefined) out.fromText = opt.fromText;
+  if (opt.fromStation !== undefined) out.fromStation = opt.fromStation;
+  if (extra !== undefined) {
+    out.usual = extra.usual;
+    out.usualText = extra.usualText;
+    out.usualMost = extra.usualMost;
+    out.liked = extra.liked;
+  }
+  return out;
+}
+
+/// Build a single-pass map from model id to newest history entry (with legacy tier effort filled), matching `#usual`.
+function buildHistoryNewest(history: J[]): Map<string, J> {
+  const out = new Map<string, J>();
+  const put = (key: string, candidate: J) => {
+    const prev = out.get(key);
+    if (prev === undefined || (candidate.last ?? 0) > (prev.last ?? 0)) out.set(key, candidate);
+  };
+  for (const h of history) {
+    const hm = get(h, "model");
+    if (typeof hm !== "string") continue;
+    put(hm, h);
+    const hrt = get(h, "runtime");
+    if (hrt === "agy") {
+      const split = model.splitAgyTier(hm);
+      if (split !== null && split.model !== hm) {
+        put(split.model, text(get(h, "effort")) === null ? { ...h, effort: split.effort } : h);
+      }
+    } else if (hrt === "devin") {
+      const fusion = model.splitDevinFusion(hm);
+      if (fusion !== null && fusion.leadEffort !== null && fusion.model !== hm) {
+        put(fusion.model, text(get(h, "effort")) === null ? { ...h, effort: fusion.leadEffort } : h);
+      }
+    }
+  }
+  return out;
 }
 
 /// A preset's concise summary, model mark, and first folder metadata for the preset picker rows.
@@ -258,9 +440,14 @@ function boundChoice(pm: J, base: J): J {
   };
 }
 
-/// A model's whole window as a model control offers it: 完整 · 1M (just 完整 where its window is not known).
-const wholeWindow = (option: J): string =>
-  typeof get(option, "contextWindow") === "number" ? t("core-logic.choose.context.whole_of", { window: format.compactNumber(option.contextWindow) }) : t("core-logic.choose.context.whole");
+/// What a chat that chose no most context runs with on `runtime`, as a model control offers it: its profiles' default
+/// where they keep one (默认 · 400K; just 默认 where they differ), else the model's whole window (完整 · 1M; just 完整
+/// where its window is not known).
+const wholeWindow = (option: J, runtime: string): string => {
+  const d = get(get(option, "contextDefaults"), runtime);
+  if (typeof d === "number") return d > 0 ? t("core-logic.choose.context.default_of", { window: format.compactNumber(d) }) : t("core-logic.choose.context.default");
+  return typeof get(option, "contextWindow") === "number" ? t("core-logic.choose.context.whole_of", { window: format.compactNumber(option.contextWindow) }) : t("core-logic.choose.context.whole");
+};
 
 /// Whether `runtime` is installed on a station according to its overview's `updates` list.
 /// Older stations or unloaded overviews that omit the entry are treated as installed.
@@ -353,12 +540,7 @@ function resolveAccounts(accounts: J[], asked: string[], multi: boolean): { prof
 /// A choice as the station has it now.
 export type Resolved = { entry: J; runtime: string | null; effort: string | null; fast: boolean | null; speed?: ModelSpeed; tui?: boolean; context: number | null; profile: string | null; profiles: string[] | null; efforts: J[]; contexts: number[]; accounts: J[] };
 
-export function resolve(options: J[], choice: J, subsets = true): Resolved {
-  const rawModel = typeof get(choice, "model") === "string" ? choice.model : null;
-  const rawRt = get(choice, "runtime");
-  const tiered = rawRt === "agy" || rawRt === "devin" || rawRt === undefined || rawRt === "" || rawRt === null ? matchTiered(options, rawModel) : null;
-  const useTiered = tiered !== null && (rawRt === tiered.runtime || rawRt === undefined || rawRt === "" || rawRt === null);
-  const entry = (useTiered ? tiered.entry : optionOf(options, rawModel)) ?? options[0];
+function resolveEntry(entry: J, choice: J, subsets = true, fallbackEffort: string | null = null): Resolved {
   const runtimes = entry !== undefined ? arr(entry.runtimes) : [];
   const rt = runtimes.find((r) => equal(r, get(choice, "runtime"))) ?? runtimes[0];
   const runtime = typeof rt === "string" ? rt : null;
@@ -378,7 +560,7 @@ export function resolve(options: J[], choice: J, subsets = true): Resolved {
     const subset = accounts.filter((a) => profiles.includes(a.id));
     if (subset.length > 0) efforts = subsetEfforts(subset, runtime);
   }
-  const e = text(get(choice, "effort")) ?? (useTiered && runtime === tiered.runtime ? tiered.effort : null);
+  const e = text(get(choice, "effort")) ?? fallbackEffort;
   const effort = e !== null && efforts.some((x) => x === e) ? e : null;
   const speed = fastRuntime(runtime) ? modelSpeed(get(choice, "speed")) : null;
   const fast = speed !== null ? speed !== "standard" : typeof get(choice, "fast") === "boolean" && fastRuntime(runtime) ? choice.fast : null;
@@ -386,6 +568,18 @@ export function resolve(options: J[], choice: J, subsets = true): Resolved {
   const c = contextOf(get(choice, "context"));
   const context = c !== null && contexts.includes(c) ? c : null;
   return { entry: entry === undefined ? null : entry, runtime, effort, fast, ...speedFields({ speed }), ...(runtime === "claude" ? tuiFields(choice) : {}), context, profile, profiles, efforts, contexts, accounts };
+}
+
+export function resolve(options: J[], choice: J, subsets = true): Resolved {
+  const rawModel = typeof get(choice, "model") === "string" ? choice.model : null;
+  const rawRt = get(choice, "runtime");
+  const tiered = rawRt === "agy" || rawRt === "devin" || rawRt === undefined || rawRt === "" || rawRt === null ? matchTiered(options, rawModel) : null;
+  const useTiered = tiered !== null && (rawRt === tiered.runtime || rawRt === undefined || rawRt === "" || rawRt === null);
+  const entry = (useTiered ? tiered.entry : optionOf(options, rawModel)) ?? options[0];
+  const runtimes = entry !== undefined ? arr(entry.runtimes) : [];
+  const rt = runtimes.find((r) => equal(r, rawRt)) ?? runtimes[0];
+  const runtime = typeof rt === "string" ? rt : null;
+  return resolveEntry(entry, choice, subsets, useTiered && runtime === tiered.runtime ? tiered.effort : null);
 }
 
 function picked(r: Resolved): J {
@@ -560,6 +754,8 @@ export type ChooseEnv = {
   now: () => number;
   /// An agent as a chat's view has it (views.ts `agent`).
   agent: (station: string, key: string) => J;
+  /// Whether `station`'s overview is read and unreadable by this core (views.ts `overviewUnreadable`).
+  overviewUnreadable?: (station: string) => boolean;
   /// Who the device is in a workspace (views/presets.ts `whoIn`); null while no account reaches it.
   who?: (scope: string) => Who | null;
   /// Someone else's preset of a workspace as last read (views/presets.ts `othersFound`).
@@ -599,6 +795,18 @@ export class Choose implements Owner {
   /// The station automatic assignment last showed per workspace: kept while another is not a whole step less busy, so a
   /// CPU sample crossing a quarter (every 10 s) does not swap the station, and with it the model, under the person.
   readonly #autoShown = new Map<string, string>();
+  /// Where `newChat.place` put a new chat (choose-place.ts), by the key it is to be made under: the station's address,
+  /// whether the workspace's scheduler chose it (`policy`) and what was picked for it on the station shown (`carry`).
+  /// Taken by `newChat.create` of that key on that station alone.
+  readonly #placements = new Map<string, Placement>();
+  /// Per-station borrow-relevant overview projections (`computed` with `equal` reference preservation, LRU-capped):
+  /// shields `pick` from normal quota/pace/checkedAt ticks on other stations in the workspace.
+  readonly #borrowOverviews = new Map<string, Derived<J>>();
+  /// Per-station overview readability booleans (`computed`), used when `ChooseEnv.overviewUnreadable` is omitted.
+  readonly #unreadable = new Map<string, Derived<boolean>>();
+  /// Per-station default liked model keys (`computed` with `equal` reference preservation), used by `#likedFirst`
+  /// only when `ws:<scope>:liked` has never been saved so volatile remote quota ticks never wake `pick`.
+  readonly #likedKeys = new Map<string, Derived<readonly string[]>>();
 
   /// The preference on this device. A chat or preset with a model keeps its own choice.
   setDefaultTui(on: boolean): void {
@@ -625,11 +833,24 @@ export class Choose implements Owner {
     this.#chosen.read();
     try {
       if (topic.topic === "newChat") return { ok: this.#newChat(topic.scope as string) };
-      return this.#pick(topic, topic.station as string, topic.of as string);
+      return timed("pick.make", () => this.#pick(topic, topic.station as string, topic.of as string));
     } catch (e) {
       if (!(e instanceof CoreError)) throw e;
       return { err: e };
     }
+  }
+
+  #modelOverview(station: string): J {
+    if (typeof this.#env.store.select === "function") return this.#env.store.select({ topic: "overview", station }, modelOverviewOf);
+    const v = this.#env.store.get({ topic: "overview", station });
+    return modelOverviewOf(v === undefined ? undefined : { ok: v });
+  }
+
+  /// A station's profiled overview slice (`sharing`, `profiles`, …), read from `data.overviewProfiled` so other
+  /// stations in the workspace never read full overviews from SQLite just for sharing/borrowing checks.
+  #profiledOverview(station: string): J {
+    if (typeof this.#env.data.overviewProfiled === "function") return this.#env.data.overviewProfiled(station);
+    return this.#modelOverview(station);
   }
 
   #changed(): void {
@@ -647,7 +868,7 @@ export class Choose implements Owner {
     const pm = this.#bound(scope)?.model;
     if (pm !== null && pm !== undefined) return boundChoice(pm, kept);
     const station = address(scope, id);
-    const supported = get(this.#env.store.get({ topic: "overview", station }), "claudeTui") === true;
+    const supported = get(this.#modelOverview(station), "claudeTui") === true;
     return { ...kept, tui: supported && (this.#next.get(scope)?.tui ?? (this.#record("defaultTui") === true)) };
   }
 
@@ -673,7 +894,7 @@ export class Choose implements Owner {
   #runsBound(addr: string, pm: J): boolean {
     const entry = optionOf(this.#stationOptions(addr), text(get(pm, "model")));
     if (entry === undefined) return false;
-    const overview = this.#env.store.get({ topic: "overview", station: addr });
+    const overview = this.#modelOverview(addr);
     const rt = text(get(pm, "runtime"));
     if (pm.tui === true && ((rt !== null && rt !== "claude") || !arr(entry.runtimes).includes("claude") || get(overview, "claudeTui") !== true)) return false;
     if (pm.speed === "ultrafast") {
@@ -764,7 +985,7 @@ export class Choose implements Owner {
     const station = this.#pickBest(allowlisted, scope, pm);
     if (station === undefined || typeof station.station !== "string" || typeof station.id !== "string") return station;
     const addr = station.station;
-    const raw: J = this.#env.store.get({ topic: "overview", station: addr });
+    const raw: J = this.#modelOverview(addr);
     const updates = arr(get(raw, "updates"));
     if (updates.length === 0 || !updates.some((u) => get(u, "installed") === false)) return station;
     const shownProfiles = this.#profilesShown(addr);
@@ -776,7 +997,7 @@ export class Choose implements Owner {
     if (wanted === null || runtimeInstalled(raw, wanted)) return station;
     const installedPool = allowlisted.filter((s) => {
       if (typeof s.station !== "string" || s.station === addr) return false;
-      const ov = this.#env.store.get({ topic: "overview", station: s.station });
+      const ov = this.#modelOverview(s.station);
       return runtimeInstalled(ov, wanted);
     });
     return this.#pickBest(installedPool, scope, pm) ?? station;
@@ -789,7 +1010,7 @@ export class Choose implements Owner {
     const kept = this.#kept(scope);
     if (kept === AUTO_STATION) return true;
     const presetAuto = picked !== undefined && get(picked.p, "autoStation") === true;
-    return kept === "" && (this.#allowlisted(online).length > 0 || presetAuto);
+    return kept === "" && (this.#autoPool(online, this.#allowlisted(online)).length > 0 || presetAuto);
   }
 
   /// The scope's stations up now, each its row (StationRow); an error (null: not known yet; a string: why it failed).
@@ -821,14 +1042,15 @@ export class Choose implements Owner {
     const [online, any] = found;
     view.any = any;
     const allowlisted = this.#allowlisted(online);
-    view.autoPoolCount = allowlisted.length;
+    view.autoPoolCount = this.#autoPool(online, allowlisted).length;
     const picked = this.#pickedOne(scope);
     const binds = picked === undefined ? null : presetBinds(picked.p);
     const autoMode = this.#isAutoMode(scope, online, picked);
     view.autoStation = autoMode;
     let station: J;
     if (autoMode) {
-      station = this.#pickBest(allowlisted, scope, binds?.model ?? null);
+      // (none on the allowlist, but the workspace's scheduling policy in force: every station up, `#autoPool`)
+      station = this.#pickBest(this.#autoPool(online, allowlisted), scope, binds?.model ?? null);
       view.down = false;
       view.stations = online;
     } else {
@@ -861,9 +1083,9 @@ export class Choose implements Owner {
     // what it runs is worked out from the one it starts on alone: its overview's profiles as its page has them (none
     // while its overview is not read or not readable here; never its page, which its machine's every reading makes
     // again), the models it serves this workspace (not every station's, by the minute).
+    let raw: J = this.#modelOverview(addr);
     let shownProfiles = this.#profilesShown(addr);
     let overview = Array.isArray(shownProfiles) ? { profiles: shownProfiles } : null;
-    let raw: J = this.#env.store.get({ topic: "overview", station: addr });
     let served = servingIn(raw, scope, station.joined === true);
     let options = overview !== null ? stationModels(served, this.#env.now()) as J[] : [];
     let r = resolve(options, this.#choice(scope, id), raw !== undefined ? get(raw, "accountSubsets") === true : true);
@@ -871,7 +1093,7 @@ export class Choose implements Owner {
       const wanted = r.runtime;
       const installedPool = allowlisted.filter((s) => {
         if (typeof s.station !== "string" || s.station === addr) return false;
-        const ov = this.#env.store.get({ topic: "overview", station: s.station });
+        const ov = this.#modelOverview(s.station);
         return runtimeInstalled(ov, wanted);
       });
       const alt = this.#pickBest(installedPool, scope, binds?.model ?? null);
@@ -880,9 +1102,9 @@ export class Choose implements Owner {
         id = typeof station.id === "string" ? station.id : "";
         name = typeof station.name === "string" ? station.name : "";
         addr = typeof station.station === "string" ? station.station : "";
+        raw = this.#modelOverview(addr);
         shownProfiles = this.#profilesShown(addr);
         overview = Array.isArray(shownProfiles) ? { profiles: shownProfiles } : null;
-        raw = this.#env.store.get({ topic: "overview", station: addr });
         served = servingIn(raw, scope, station.joined === true);
         options = overview !== null ? stationModels(served, this.#env.now()) as J[] : [];
         r = resolve(options, this.#choice(scope, id), raw !== undefined ? get(raw, "accountSubsets") === true : true);
@@ -999,7 +1221,7 @@ export class Choose implements Owner {
   }
 
   #onStation(addr: string): [J[], Resolved] {
-    const overview = this.#env.store.get({ topic: "overview", station: addr });
+    const overview = this.#modelOverview(addr);
     const options = this.#stationOptions(addr);
     const subsets = overview === undefined || get(overview, "accountSubsets") === true;
     return [options, resolve(options, this.#choice(ofAddress(addr), stationId(addr)), subsets)];
@@ -1008,7 +1230,7 @@ export class Choose implements Owner {
   /// The models station `addr` runs for its workspace's chats (`#onStation`'s, without what is picked there), the same
   /// list while its overview and the minute are (`servingIn`, `stationModels`).
   #stationOptions(addr: string): J[] {
-    const overview = this.#env.store.get({ topic: "overview", station: addr });
+    const overview = this.#modelOverview(addr);
     const scope = ofAddress(addr);
     const ws = this.#env.store.value({ topic: "workspace", workspace: scope });
     const row = ws !== undefined && "ok" in ws ? arr(get(ws.ok, "stations")).find((s) => get(s, "id") === stationId(addr)) : undefined;
@@ -1034,7 +1256,7 @@ export class Choose implements Owner {
 
   #onStationFor(addr: string, oName: string): [J[], Resolved] {
     if (oName === "new") return this.#onStation(addr);
-    const overview = this.#env.store.get({ topic: "overview", station: addr });
+    const overview = this.#modelOverview(addr);
     const options = stationModels(overview, this.#env.now()) as J[];
     const subsets = overview === undefined || get(overview, "accountSubsets") === true;
     return [options, resolve(options, this.#choiceOf(addr, oName), subsets)];
@@ -1047,7 +1269,7 @@ export class Choose implements Owner {
   /// topic, asked as it opens: every option annotated, the workspace's other stations' models after them, made for
   /// the panel, never for the page. None while the station's overview is not read (`pick`'s none).
   #face(station: string, options: J[]): J {
-    const overview = this.#env.store.get({ topic: "overview", station });
+    const overview = this.#modelOverview(station);
     if (overview === undefined) return null;
     const r = resolve(options, this.#choice(ofAddress(station), stationId(station)), get(overview, "accountSubsets") === true);
     const value = picked(r);
@@ -1066,7 +1288,7 @@ export class Choose implements Owner {
   /// of the scope's stations' rows and the overviews of those up, as they are kept, none of their models made.
   #lends(scope: string, here: string): boolean {
     const v = this.#env.store.value({ topic: "stations", scope });
-    return lends(v !== undefined && "ok" in v ? v.ok : [], here, (station) => this.#env.store.get({ topic: "overview", station }));
+    return lends(v !== undefined && "ok" in v ? v.ok : [], here, (station) => this.#profiledOverview(station));
   }
 
   /// The scope's stations as listed (StationRow), up or not.
@@ -1100,7 +1322,7 @@ export class Choose implements Owner {
       const canUpdate =
         isTooOld &&
         this.#env.store.select({ topic: "link", station: stationAddr }, linkUp) &&
-        arr(get(this.#env.store.get({ topic: "overview", station: stationAddr }), "updates")).some(
+        arr(get(this.#modelOverview(stationAddr), "updates")).some(
           (u) => get(u, "id") === "station" && get(u, "updatable") === true,
         );
       return safeModeBlockFor(guard, id, version, linkOld, canUpdate);
@@ -1109,20 +1331,118 @@ export class Choose implements Owner {
     return isObject(fromRow) ? (fromRow as SafeModeBlock) : null;
   }
 
-  /// The scope's stations as a model's choice reads them (views/models.ts `StationOf`: its address, id, name and mark,
-  /// whether it is up and joined, its overview as `shownOverview` has it), each as the `stations` topic has it, of the
-  /// workspace's list, its link's being up and its overview alone. Never of a station's page nor its row, which its
-  /// machine's readings (`host`) and how it is reached (`way`) make again every few seconds: a panel open read the
-  /// workspace's every page with the models each could run (`stationsWhole`), made again as any of them came, 42 times
-  /// in a row and 3.16 s on a phone (0.1.10130, 2026-11-18).
-  #stationsForModels(scope: string): J[] {
+  /// Whether `station`'s overview is read and unreadable by this core, using persisted `KEPT.overviewFit` without
+  /// starting a `stationPart` view or decorating profiles. Wrapped in a `computed` boolean so `overviewFit` rewrites
+  /// that keep the same verdict never wake `pick`.
+  #isOverviewUnreadable(station: string): boolean {
+    if (this.#env.overviewUnreadable !== undefined) return this.#env.overviewUnreadable(station);
+    let cell = this.#unreadable.get(station);
+    if (cell === undefined) {
+      cell = computed(() => {
+        if (typeof this.#env.data.overviewFit === "function") {
+          const verdict = this.#env.data.overviewFit(station);
+          if (verdict === undefined) return false;
+          if (verdict !== null) return !verdict;
+        }
+        return this.#profilesShown(station) === null && this.#profiledOverview(station) !== undefined;
+      });
+      this.#unreadable.set(station, cell);
+      while (this.#unreadable.size > 512) this.#unreadable.delete(this.#unreadable.keys().next().value!);
+    } else {
+      this.#unreadable.delete(station);
+      this.#unreadable.set(station, cell);
+    }
+    return cell.get();
+  }
+
+  /// Memoized default liked model keys for `station` (`#likedFirst`), isolating `pick` from volatile quota ticks on
+  /// other stations when `ws:<scope>:liked` has never been saved.
+  #stationLikedKeysOf(station: string): readonly string[] {
+    let cell = this.#likedKeys.get(station);
+    if (cell === undefined) {
+      let prev: readonly string[] | undefined;
+      cell = computed(() => {
+        const next: string[] = [];
+        if (!this.#isOverviewUnreadable(station)) {
+          const prof = this.#profiledOverview(station);
+          const seenRaw = new Set<string>();
+          const seenKey = new Set<string>();
+          for (const p of present.sortOverviewProfiles(arr(get(prof, "profiles")))) {
+            const named = Array.isArray(get(p, "named")) ? p.named : arr(get(p, "models"));
+            for (const m of named) {
+              if (typeof m !== "string" || seenRaw.has(m)) continue;
+              seenRaw.add(m);
+              const k = model.key(m);
+              if (!seenKey.has(k)) {
+                seenKey.add(k);
+                next.push(k);
+              }
+            }
+          }
+        }
+        if (prev !== undefined && equal(prev, next)) return prev;
+        prev = Object.freeze(next);
+        return prev;
+      });
+      this.#likedKeys.set(station, cell);
+      while (this.#likedKeys.size > 512) this.#likedKeys.delete(this.#likedKeys.keys().next().value!);
+    } else {
+      this.#likedKeys.delete(station);
+      this.#likedKeys.set(station, cell);
+    }
+    return cell.get();
+  }
+
+  /// Projected borrow-relevant overview of `station` read directly from `data.overviewProfiled` + readability check
+  /// (never starting a `stationPart(profiles)` view or decorating full profiles), memoized via `computed` + `equal`
+  /// reference preservation so volatile quota/checkedAt/pace updates on other stations keep the same frozen reference.
+  #stationBorrowOverviewOf(station: string): J {
+    let cell = this.#borrowOverviews.get(station);
+    if (cell === undefined) {
+      let prev: J = undefined;
+      cell = computed(() => {
+        if (this.#isOverviewUnreadable(station)) {
+          prev = null;
+          return null;
+        }
+        const prof = this.#profiledOverview(station);
+        const profiles = get(prof, "profiles");
+        const next = !Array.isArray(profiles)
+          ? null
+          : get(prof, "sharing") !== true
+            ? NOT_SHARING_BORROW_OVERVIEW
+            : projectBorrowOverview(true, present.sortOverviewProfiles(profiles));
+        if (prev !== undefined && equal(prev, next)) return prev;
+        prev = next === null ? null : Object.freeze(next);
+        return prev;
+      });
+      this.#borrowOverviews.set(station, cell);
+      while (this.#borrowOverviews.size > 512) this.#borrowOverviews.delete(this.#borrowOverviews.keys().next().value!);
+    } else {
+      this.#borrowOverviews.delete(station);
+      this.#borrowOverviews.set(station, cell);
+    }
+    return cell.get();
+  }
+
+  /// Borrow-overview resolver for `station`: reuses `here`'s already-loaded overview (skipping `overviewProfiled` read)
+  /// and lazily projects other stations on demand via `#stationBorrowOverviewOf`.
+  #borrowOverviewFor(here: string, hereOverview: J): (st: string) => J {
+    return (st: string) => (st === here ? (this.#isOverviewUnreadable(here) ? null : hereOverview) : this.#stationBorrowOverviewOf(st));
+  }
+
+  /// The scope's stations metadata without reading any station overviews (`sourced`, lazy `hasBorrowable`/`borrowable`).
+  #stationMetas(scope: string): J[] {
     const ws = this.#env.store.value({ topic: "workspace", workspace: scope });
     if (ws === undefined || !("ok" in ws)) return [];
     const guard = this.#env.guard?.(scope) ?? null;
-    return arr(get(ws.ok, "stations")).flatMap((s) => {
+    const prefix = `${scope}/`;
+    const active = new Set<string>();
+    const rows = arr(get(ws.ok, "stations")).flatMap((s) => {
       const id = get(s, "id");
       if (typeof id !== "string") return [];
       const station = address(scope, id);
+      active.add(station);
       const name = get(s, "name");
       return [{
         station,
@@ -1133,9 +1453,18 @@ export class Choose implements Owner {
         online: this.#env.store.select({ topic: "link", station }, linkUp),
         joined: get(s, "joined") === true,
         ...(guard !== null && !guard.protects(id) ? { unprotected: true } : {}),
-        overview: shownOverview(this.#env.store.get({ topic: "overview", station }), this.#profilesShown(station)),
       }];
     });
+    for (const st of this.#borrowOverviews.keys()) {
+      if (st.startsWith(prefix) && !active.has(st)) this.#borrowOverviews.delete(st);
+    }
+    for (const st of this.#unreadable.keys()) {
+      if (st.startsWith(prefix) && !active.has(st)) this.#unreadable.delete(st);
+    }
+    for (const st of this.#likedKeys.keys()) {
+      if (st.startsWith(prefix) && !active.has(st)) this.#likedKeys.delete(st);
+    }
+    return rows;
   }
 
   /// What station `address` from before lists (its `presets` topic, as it said them last), where the device holds it
@@ -1244,7 +1573,7 @@ export class Choose implements Owner {
     const online = found[0];
     const picked = this.#pickedOne(scope);
     const current = this.#isAutoMode(scope, online, picked)
-      ? this.#pickAuto(this.#allowlisted(online), scope, picked === undefined ? null : presetBinds(picked.p).model)
+      ? this.#pickAuto(this.#autoPool(online, this.#allowlisted(online)), scope, picked === undefined ? null : presetBinds(picked.p).model)
       : (this.#held(scope) ?? online[0]);
     if (current === undefined) throw CoreError.invalid(t(this.#isAutoMode(scope, online, picked) ? "core-logic.choose.error.auto_empty" : "core-logic.choose.error.none_online"));
     return typeof current.id === "string" ? current.id : "";
@@ -1375,8 +1704,8 @@ export class Choose implements Owner {
   /// Guard `newChat.create` in automatic assignment mode: never silently swap `station` (the UI sends attachments,
   /// optimistic chat.send, and chat open to the displayed station in parallel), but refuse if `station` is no longer
   /// in the workspace's online allowlist.
-  assertCreateStation(station: string, oName = "new"): void {
-    if (oName !== "new") return;
+  assertCreateStation(station: string, oName = "new", placed?: Placement): void {
+    if (oName !== "new" || placed?.policy === true) return;
     const scope = ofAddress(station);
     const found = this.#online(scope);
     if (!Array.isArray(found)) return;
@@ -1384,22 +1713,107 @@ export class Choose implements Owner {
     const picked = this.#pickedOne(scope);
     if (!this.#isAutoMode(scope, online, picked)) return;
     const sid = stationId(station);
-    const ok = this.#allowlisted(online).some((s) => s.station === station || s.id === sid);
+    const ok = this.#autoPool(online, this.#allowlisted(online)).some((s) => s.station === station || s.id === sid);
     if (!ok) {
       throw CoreError.invalid(t("core-logic.choose.error.auto_empty"));
     }
   }
 
+  /// Whether station `s` (a StationRow) says its workspace's scheduling policy is in force (its overview's
+  /// `schedulingEnforced`).
+  enforcing(s: J): boolean {
+    return typeof s?.station === "string" && get(this.#modelOverview(s.station), "schedulingEnforced") === true;
+  }
+
+  /// The stations automatic assignment picks among: the allowlist; none on it but the workspace's scheduling policy in
+  /// force (a station up says so), every station up that takes chats, those with a profile shown first, the policy
+  /// placing the chat where it will (choose-place.ts); else none.
+  #autoPool(online: J[], allowlisted: J[]): J[] {
+    if (allowlisted.length > 0) return allowlisted;
+    const full = online.filter((s) => s.mode !== "tasks" && typeof s.station === "string");
+    if (!full.some((s) => this.enforcing(s))) return [];
+    const runs = full.filter((s) => arr(this.#profilesShown(s.station)).length > 0);
+    return runs.length > 0 ? runs : full;
+  }
+
+  /// Whether `scope`'s new chats are placed by automatic assignment now (choose-place.ts asks its scheduler then).
+  autoMode(scope: string): boolean {
+    const found = this.#online(scope);
+    return Array.isArray(found) && this.#isAutoMode(scope, found[0], this.#pickedOne(scope));
+  }
+
+  /// The station of `scope` that is up and takes chats (never a task-only one) by its id, else the first such (`id`
+  /// null; `enforcing`: of those saying the policy is in force): where the scheduler is asked, or where it put a chat.
+  upIn(scope: string, id: string | null, enforcing = false): J | undefined {
+    const found = this.#online(scope);
+    if (!Array.isArray(found)) return undefined;
+    return found[0].find((s) => s.mode !== "tasks" && typeof s.station === "string" && (id === null || s.id === id) && (!enforcing || this.enforcing(s)));
+  }
+
+  /// The station the scope's last new chat by automatic assignment started on (`prefer.stickyStation`), if any.
+  autoRecent(scope: string): string | undefined {
+    return this.#autoRecent.get(scope);
+  }
+
+  /// What a new chat on `station` would be asked to be made with, as picked there, changing nothing: null where that
+  /// cannot be said (no model there, the station not read yet).
+  preview(station: string, oName = "new"): J | null {
+    try {
+      return this.#askOn(station, oName);
+    } catch {
+      return null;
+    }
+  }
+
+  /// The preset picked for `scope`'s new chats now, as `create` reads it (none: null): what a placement carries.
+  pickedNow(scope: string): J {
+    return this.#pickedOne(scope) ?? null;
+  }
+
+  /// Whether `station` lists profile `id` of its own (one the scheduler named may be asked for there).
+  hasProfile(station: string, id: string): boolean {
+    return arr(this.#profilesShown(station)).some((p) => get(p, "id") === id);
+  }
+
+  /// A new chat by key `key` placed on `placement.station` (choose-place.ts `placeNew`).
+  place(key: string, placement: Placement): void {
+    this.#placements.set(key, placement);
+  }
+
+  /// Where `newChat.place` put the new chat of key `key`, taken, where that is `station` under the workspace's
+  /// permissions it was placed under (`gen`; undefined: never placed there, or placed under others).
+  placedTaken(key: string, station: string, gen: number): Placement | undefined {
+    const p = this.#placements.get(key);
+    if (p === undefined) return undefined;
+    this.#placements.delete(key);
+    return p.station === station && p.gen === gen ? p : undefined;
+  }
+
   /// `newChat.create`: what a new chat on `station` is asked to be made with, as picked there: in the new chat's own
   /// control (`new`), or in a board draft's (`board:<id>`, as picked for that draft).
-  create(station: string, oName = "new"): J {
+  create(station: string, oName = "new", carry?: J): J {
+    const ask = this.#askOn(station, oName, carry);
+    const scope = ofAddress(station);
+    const sid = stationId(station);
+    const foundForKeep = this.#online(scope);
+    const keepAuto = Array.isArray(foundForKeep) && this.#isAutoMode(scope, foundForKeep[0], this.#pickedOne(scope));
+    if (keepAuto) this.#autoRecent.set(scope, sid);
+    else this.#keepStation(scope, sid);
+    this.#changed();
+    return ask;
+  }
+
+  /// What `create` asks for, changing nothing. `carry`: what was picked on the station the page showed, made here
+  /// where the scheduler put the chat, there or on another (runtime, model, effort, fast, speed, context; the policy's
+  /// account only where this station has it, else none, this station picking by the same policy).
+  #askOn(station: string, oName = "new", carry?: J): J {
     if (oName !== "new" && of(oName).kind !== "board") throw CoreError.invalid(t("core-logic.choose.error.no_such", { of: oName }));
     const scope = ofAddress(station);
     const sid = stationId(station);
     const lent = this.#lentFor(station, oName);
     if (lent !== undefined) throw CoreError.invalid(t("core-logic.choose.borrow.coming", { model: model.name(String(lent.model)) }));
     const overview = this.#env.store.get({ topic: "overview", station });
-    const [, r] = this.#onStationFor(station, oName);
+    const [options, r] = this.#onStationFor(station, oName);
     let runtime = r.runtime;
     let chosenModel: string | null = r.entry?.model ?? null;
     let effort = r.effort;
@@ -1423,12 +1837,25 @@ export class Choose implements Owner {
       tui = saved.tui === true;
       speed = modelSpeed(get(saved, "speed")) ?? undefined;
       context = typeof get(saved, "context") === "number" ? Number(get(saved, "context")) : null;
-    } else if (r.entry === null || runtime === null) {
+    } else if ((r.entry === null || runtime === null) && carry === undefined) {
       throw CoreError.invalid(t("core-logic.choose.error.enable_models"));
+    }
+    if (carry !== undefined) {
+      runtime = text(get(carry, "runtime")) ?? runtime;
+      chosenModel = text(get(carry, "model")) ?? chosenModel;
+      effort = text(get(carry, "effort"));
+      fast = typeof get(carry, "fast") === "boolean" ? Boolean(carry.fast) : null;
+      tui = carry.tui === true;
+      context = typeof get(carry, "context") === "number" ? Number(carry.context) : null;
+      // (its speed as carried alone, never this station's own beside a carried `fast`)
+      speed = modelSpeed(get(carry, "speed")) ?? undefined;
+      profile = text(get(carry, "profile"));
+      profiles = null;
     }
     if (speed === "ultrafast") {
       if (get(overview, "modelSpeeds") !== true) throw CoreError.invalid(t("core-logic.choose.error.station_model_speeds"));
-      if (runtime !== "codex" || !offersUltrafast(overview, chosenModel, r.accounts, profiles ?? (profile ? [profile] : null))) {
+      const accounts = carry !== undefined ? arr(get(get(optionOf(options, chosenModel), "accounts"), "codex")) : r.accounts;
+      if (runtime !== "codex" || !offersUltrafast(overview, chosenModel, accounts, profiles ?? (profile ? [profile] : null))) {
         throw CoreError.invalid(t("core-logic.choose.error.ultrafast_unavailable"));
       }
     }
@@ -1442,11 +1869,14 @@ export class Choose implements Owner {
     else if (profiles !== null && profiles.length > 1) ask.profiles = profiles;
     if (fast !== null) ask.fast = fast;
     if (context !== null) ask.context = context;
+    if (text(get(carry, "placedTier")) !== null) ask.placedTier = carry.placedTier;
     // The preset picked: all of it as the device holds it (`presetCopy`: each folder of this station's as it is, another
     // station's said to be there by its name), with what it binds for the station to hold the chat to, so the chat is
     // opened with the newest whether or not this station was brought it yet; by its id only on a station from before
     // that lists it (as before: one from before `presetCopy` opens the chat with none).
-    const bound = this.#bound(scope);
+    // (the preset picked as the scheduler was asked, where it was: carried, never what is picked meanwhile)
+    const picked = carry !== undefined && "picked" in carry ? (carry.picked as { p: J; station: string; before: string | null } | null) ?? undefined : this.#pickedOne(scope);
+    const bound = picked === undefined ? undefined : { name: text(get(picked.p, "name")) ?? "", ...presetBinds(picked.p) };
     if (bound !== undefined && bound.stations !== null && !bound.stations.includes(sid)) {
       throw CoreError.invalid(t("core-logic.choose.error.preset_station", { name: bound.name }));
     }
@@ -1454,7 +1884,6 @@ export class Choose implements Owner {
       throw CoreError.invalid(t("core-logic.choose.error.preset_model_station", { name: bound.name, model: model.name(String(bound.model.model)) }));
     }
     const online = this.#listed(scope);
-    const picked = this.#pickedOne(scope);
     if (picked !== undefined) {
       const id = text(get(picked.p, "id"));
       const before = heldOf(this.#env.data, scope).before;
@@ -1478,11 +1907,6 @@ export class Choose implements Owner {
         };
       }
     }
-    const foundForKeep = this.#online(scope);
-    const keepAuto = Array.isArray(foundForKeep) && this.#isAutoMode(scope, foundForKeep[0], picked);
-    if (keepAuto) this.#autoRecent.set(scope, sid);
-    else this.#keepStation(scope, sid);
-    this.#changed();
     return ask;
   }
 
@@ -1533,7 +1957,7 @@ export class Choose implements Owner {
   /// What a control runs on now: its options, its value, the account it is on, whether its runtime is fixed, whether it
   /// names its account only when asked to, and how many accounts could run it (a chat's: its runtime's with its model).
   #now(station: string, o: Of): [J[], J, J, boolean, boolean, number] | undefined {
-    const overview = () => this.#env.store.get({ topic: "overview", station });
+    const overview = () => this.#modelOverview(station);
     const now = this.#env.now();
     switch (o.kind) {
       case "new": {
@@ -1555,19 +1979,26 @@ export class Choose implements Owner {
           const r = saved !== undefined ? resolve(options, saved, get(ov, "accountSubsets") === true) : base;
           return [options, saved !== undefined ? picked(r) : { ...picked(r), model: null, tui: undefined }, null, false, true, 0];
         }
-        const options = models(ov, now);
+        const options = stationModels(ov, now) as J[];
         const r = resolve(options, this.#adding.get(`${station}\u0001${o.form}`) ?? {}, get(ov, "accountSubsets") === true);
         return [options, picked(r), null, false, false, 0];
       }
       case "connect": {
         const ov = overview();
         if (ov === undefined) return undefined;
-        const connect = arr(get(ov, "connects")).find((c) => c.id === o.id);
+        const connects = typeof this.#env.store.select === "function"
+          ? this.#env.store.select({ topic: "overview", station }, overviewConnects)
+          : (() => {
+              const v = this.#env.store.get({ topic: "overview", station });
+              return overviewConnects(v === undefined ? undefined : { ok: v });
+            })();
+        const connect = arr(connects).find((c) => c.id === o.id);
         if (connect === undefined) throw new CoreError("http_404", t("core-logic.choose.error.no_connect"), 404);
-        const bind = (o.worker ? connect.workerBind : null) ?? connect.bind;
+        const own = (o.worker ? connect.workerBind : null) ?? connect.bind;
+        const bind = o.tier !== undefined ? (get(get(get(own, "auto"), "tiers"), o.tier) ?? own) : own;
         // (a station from before keeps a connect on the runtime it was made with)
         const switchable = get(ov, "connectRuntimeChange") === true;
-        const options = models(ov, now).filter((m) => switchable || runsOn(m, get(bind, "runtime")));
+        const options = stationModels(ov, now).filter((m) => switchable || runsOn(m, get(bind, "runtime")));
         const bProfiles = normProfiles(get(bind, "profiles"));
         const bProfile = bProfiles !== null && bProfiles.length === 1 ? bProfiles[0]! : text(get(bind, "profile"));
         const bMulti = bProfile === null && bProfiles !== null && bProfiles.length > 1 ? bProfiles : null;
@@ -1591,10 +2022,7 @@ export class Choose implements Owner {
         const current = isObject(agent.account) ? agent.account : null;
         const ov = overview();
         const switchable = get(ov, "sessionRuntimeChange") === true;
-        const scope = ofAddress(station);
-        const stationView = this.#stationsForModels(scope).find((s) => s.id === stationId(station));
-        const available = servingIn(ov, scope, get(stationView, "joined") === true);
-        const list = switchable ? models(available, now) : arr(agent.choices);
+        const list = switchable ? this.#stationOptions(station) : arr(agent.choices);
         normalizeTieredValue(list, value);
         return [list, value, current, !switchable, false, arr(agent.profiles).length];
       }
@@ -1604,10 +2032,10 @@ export class Choose implements Owner {
   /// What a station's own options are, said where their accounts are, and the models the workspace's other stations
   /// could lend it after them (of `runtime` alone where it cannot change).
   #withWorkspace(station: string, own: J[], runtime: string | null): J[] {
-    // (every station's names and overviews, none of their models made but those another could lend: `borrowable`)
-    const stations = this.#stationsForModels(ofAddress(station));
-    const overview = this.#env.store.get({ topic: "overview", station });
-    return [...sourced(own, overview, stations), ...borrowable(stations, station, own, runtime, this.#env.now())];
+    // (every station's names, lazily loading overviews only for online eligible lenders: `borrowable`)
+    const stations = this.#stationMetas(ofAddress(station));
+    const overview = this.#modelOverview(station);
+    return [...sourced(own, overview, stations), ...borrowable(stations, station, own, runtime, this.#env.now(), this.#borrowOverviewFor(station, overview))];
   }
 
   /// Whether the viewer may have another station share a profile with this one (managers).
@@ -1643,22 +2071,54 @@ export class Choose implements Owner {
     const now = this.#now(station, o);
     if (now === undefined) return undefined;
     const [own, value, current, fixed, quiet, runnable] = now;
-    const options = this.#withWorkspace(station, own, fixed && typeof value.runtime === "string" ? value.runtime : null);
+    const key = topicKey(topic);
+    const scope = ofAddress(station);
+    const fixedRt = fixed && typeof value.runtime === "string" ? value.runtime : null;
     const isPreset = o.kind === "connectNew" && o.form === "preset";
+    const otherStations = this.#otherStations.has(key);
+    const overview = this.#modelOverview(station);
+    const stations = this.#stationMetas(scope);
+    const hereOptions = sourced(own, overview, stations);
     // (a model borrowed from it on its way here: picked in it still, `#lent`)
-    const draft = { ...this.#lentFor(station, oName), ...this.#drafts.get(topicKey(topic)) };
+    const lent = this.#lent.has(key) ? this.#lentFor(station, oName) : undefined;
+    const draft = { ...lent, ...this.#drafts.get(key) };
     const pickedOf = (field: string) => text(field in draft ? draft[field] : get(value, field));
-    const rawM = pickedOf("model") ?? (isPreset ? (text(get(this.#onStation(station)[1].entry, "model")) ?? text(get(options[0], "model"))) : null);
+    const draftModelRaw = pickedOf("model");
+    const presetFallbackModel = draftModelRaw === null && isPreset ? text(get(this.#onStation(station)[1].entry, "model")) : null;
     const runtime = pickedOf("runtime");
+    const checkM = draftModelRaw ?? presetFallbackModel;
+    const checkFusion = checkM !== null ? model.splitDevinFusion(checkM) : null;
+    const checkLeadM = checkFusion !== null && runtime !== null && runtime !== "devin" ? checkFusion.lead : checkM;
+    const valueModelStr = typeof value.model === "string" && value.model !== "" ? value.model : null;
+    // Build full borrowable options only when the user opened "other stations", a borrowable model is
+    // drafted/active/lent, or a preset has no local options to fall back on; otherwise a lazy O(1)-exit check suffices.
+    const needBorrowable =
+      otherStations ||
+      (draftModelRaw === null && isPreset && presetFallbackModel === null && hereOptions.length === 0) ||
+      (checkM !== null && optionOf(hereOptions, checkM) === undefined) ||
+      (checkLeadM !== null && checkLeadM !== checkM && optionOf(hereOptions, checkLeadM) === undefined) ||
+      (valueModelStr !== null && optionOf(hereOptions, valueModelStr) === undefined);
+    const borrowOvOf = this.#borrowOverviewFor(station, overview);
+    let options: J[];
+    let hasOtherStations: boolean;
+    if (needBorrowable) {
+      const borrowed = borrowable(stations, station, own, fixedRt, this.#env.now(), borrowOvOf);
+      options = borrowed.length > 0 ? [...hereOptions, ...borrowed] : hereOptions;
+      hasOtherStations = borrowed.length > 0;
+    } else {
+      options = hereOptions;
+      hasOtherStations = hasBorrowable(stations, station, own, fixedRt, borrowOvOf);
+    }
+    const rawM = draftModelRaw ?? (isPreset ? (presetFallbackModel ?? text(get(options[0], "model"))) : null);
     const rawFusion = rawM !== null ? model.splitDevinFusion(rawM) : null;
     const leadM = rawFusion !== null && runtime !== null && runtime !== "devin" ? rawFusion.lead : rawM;
-    const scope = ofAddress(station);
     const history = arr(this.#record(`ws:${scope}:frequent`));
+    const historyNewest = buildHistoryNewest(history);
     // The model a runtime picked alone runs where the one picked does not run on it: the one a new chat here last
     // started on with it, else its first (as a model picked alone takes its first runtime where it does not run on the
     // one picked). None of another station's: that is borrowed first.
     const modelOn = (rt: string): J => {
-      const runs = options.filter((opt: J) => opt.availability !== "borrowable" && runsOn(opt, rt));
+      const runs = hereOptions.filter((opt: J) => runsOn(opt, rt));
       let newest: J;
       let last: J;
       for (const h of history) {
@@ -1733,7 +2193,6 @@ export class Choose implements Owner {
     const cPicked = contextOf("context" in draft ? draft.context : get(value, "context"));
     const context = cPicked !== null && contexts.includes(cPicked) ? cPicked : null;
     const nextModel = option !== undefined && (valueOption === undefined || valueOption.model !== option.model) ? option.model : (value.model ?? null);
-    const overview = this.#env.store.get({ topic: "overview", station });
     const allowedIds: string[] | null = profiles ?? (profile !== null ? [profile] : null);
     const fastAvailable =
       fastRuntime(onName) &&
@@ -1745,11 +2204,16 @@ export class Choose implements Owner {
     const newTui = o.kind === "new" && offersTui && !this.#bound(ofAddress(station))?.model
       ? this.#next.get(ofAddress(station))?.tui ?? deviceTui : undefined;
     const tui = claudeModeAvailable && ("tui" in draft ? draft.tui : newTui ?? value.tui) === true;
-    const ultrafastOffered = (id: string) => {
-      const candidates = arr(get(get(optionOf(options, id), "accounts"), "codex"));
+    const optionByModel = new Map<string, J>();
+    for (const opt of options) {
+      if (typeof opt.model === "string" && !optionByModel.has(opt.model)) optionByModel.set(opt.model, opt);
+    }
+    const ultrafastOfferedFor = (opt: J, id: string) => {
+      const candidates = arr(get(get(opt, "accounts"), "codex"));
       const selected = resolveAccounts(candidates, asked, multi);
       return offersUltrafast(overview, id, candidates, selected.profiles ?? (selected.profile !== null ? [selected.profile] : null));
     };
+    const ultrafastOffered = (id: string) => ultrafastOfferedFor(optionByModel.get(id) ?? optionOf(options, id), id);
     const ultrafastAvailable = fastAvailable && onName === "codex" && offersUltrafast(overview, nextModel, accounts, allowedIds);
     // How fast it runs where none is picked: its account's own (the one drafted, else the one it is on), said as what
     // it is rather than as 跟随订阅 (2026-11-02 用户「谁知道订阅是什么，应该直接显示具体值」).
@@ -1843,16 +2307,25 @@ export class Choose implements Owner {
     const borrow = option !== undefined && option.availability === "borrowable" ? this.#borrowView(station, option) : null;
     // Each model as it would run picked in the panel (`usual`: what it last ran with here, the one picked as it is
     // drafted now).
-    const rawLikedKeys = this.#liked(scope, station);
-    const optionKeys = new Set(options.map((opt: J) => model.key(String(opt.model ?? ""))));
-    const agyOptionKeys = new Set(options.filter((opt: J) => arr(opt.runtimes).includes("agy")).map((opt: J) => model.key(String(opt.model ?? ""))));
+    const rawLikedKeys = this.#liked(scope, station, stations);
+    const optionKeys = new Set<string>();
+    const agyOptionKeys = new Set<string>();
+    for (const opt of options) {
+      const k = model.key(String(opt.model ?? ""));
+      optionKeys.add(k);
+      if (arr(opt.runtimes).includes("agy")) agyOptionKeys.add(k);
+    }
     const likedKeys: string[] = [];
+    const likedKeySet = new Set<string>();
     for (const k of rawLikedKeys) {
       const split = !optionKeys.has(k) ? model.splitAgyTier(k) : null;
       const nk = split !== null && agyOptionKeys.has(model.key(split.model)) ? model.key(split.model) : k;
-      if (!likedKeys.includes(nk)) likedKeys.push(nk);
+      if (!likedKeySet.has(nk)) {
+        likedKeySet.add(nk);
+        likedKeys.push(nk);
+      }
     }
-    const hand = this.#hand.get(topicKey(topic));
+    const hand = this.#hand.get(key);
     // What a model never run here takes of what was set by hand in the panel: a runtime among those it runs on, how
     // hard it thinks among that runtime's levels, how fast and how much context where that runtime has them; none,
     // nothing of it.
@@ -1864,7 +2337,7 @@ export class Choose implements Owner {
       const has = (field: string) => (typeof at === "string" ? arr(get(get(opt, field), at)) : []);
       const e = text(hand.effort);
       const c = contextOf(hand.context);
-      const fallbackSpeed = fastRuntime(at) && hand.speed === "ultrafast" && (at !== "codex" || !ultrafastOffered(opt.model));
+      const fallbackSpeed = fastRuntime(at) && hand.speed === "ultrafast" && (at !== "codex" || !ultrafastOfferedFor(opt, opt.model));
       const took = {
         runtime: rt,
         effort: e !== null && has("efforts").some((x) => x === e) ? e : null,
@@ -1875,8 +2348,7 @@ export class Choose implements Owner {
       };
       return took.runtime === null && took.effort === null && took.fast === null && took.tui === undefined && took.speed === undefined && took.context === null ? undefined : took;
     };
-    const otherStations = this.#otherStations.has(topicKey(topic));
-    const here = options.filter((opt: J) => opt.availability !== "borrowable");
+    const here = hereOptions;
     const listed = otherStations ? options : here;
     const multiRuntime = !fixed && new Set(listed.flatMap((opt: J) => arr(opt.runtimes))).size > 1;
     // Every runtime a model of this station runs on, in the order they are offered: what it can be set to run on
@@ -1986,17 +2458,19 @@ export class Choose implements Owner {
       (switchRts.includes("codex") && fastAvailableFor("codex") && sweeps.some((s) => offersUltrafast(overview, s.id, arr(get(get(s.opt, "accounts"), "codex")), null))) ||
       hand?.speed === "ultrafast";
     work.annotated += shown.length;
+    const annotatedByKey = new Map<string, J>();
     const annotated = shown.map((opt: J) => {
       const id = typeof opt.model === "string" ? opt.model : "";
+      const idKey = model.key(id);
       const currentOption = id === m || id === panelOption;
-      const hist = this.#usual(scope, id, history);
+      const hist = this.#usual(scope, id, history, historyNewest);
       // (as it last ran here, but on the runtime set by hand in the panel where it runs on that one too: as set by hand)
       const handed = handRuntime !== null && hist !== undefined && hist.runtime !== handRuntime && runsOn(opt, handRuntime);
       const last = currentOption || handed ? undefined : hist;
       const ran = currentOption ? { runtime: on ?? null, effort, fast, ...speedFields({ speed }), ...tuiFields({ tui }), context } : (last ?? byHand(opt));
-      const r = ran === undefined ? null : resolve(options, { model: id, runtime: fixed ? value.runtime : ran.runtime, effort: ran.effort, fast: ran.fast, ...speedFields(ran), ...(offersTui ? tuiFields(currentOption || newTui === undefined ? ran : { tui: newTui }) : {}), context: ran.context });
+      const r = ran === undefined ? null : resolveEntry(opt, { model: id, runtime: fixed ? value.runtime : ran.runtime, effort: ran.effort, fast: ran.fast, ...speedFields(ran), ...(offersTui ? tuiFields(currentOption || newTui === undefined ? ran : { tui: newTui }) : {}), context: ran.context });
       const optCodexAccts = arr(get(get(opt, "accounts"), "codex"));
-      const optUltrafast = optCodexAccts.length > 0 && ultrafastOffered(id);
+      const optUltrafast = optCodexAccts.length > 0 && ultrafastOfferedFor(opt, id);
       const handFallback = !currentOption && last === undefined && hand?.speed === "ultrafast" && r !== null && r.speed === "standard";
       const usualText = formatUsual(opt, r, handFallback, optUltrafast);
       const codexCanUltrafast = optUltrafast || (optCodexAccts.length > 0 && offersUltrafast(overview, id, optCodexAccts, null));
@@ -2006,7 +2480,7 @@ export class Choose implements Owner {
       let usualMost: string | null = currentOption ? null : usualText;
       if (hist !== undefined) {
         const hr = currentOption
-          ? resolve(options, { model: id, runtime: fixed ? value.runtime : hist.runtime, effort: hist.effort, fast: hist.fast, ...speedFields(hist), ...(offersTui ? tuiFields(newTui === undefined ? hist : { tui: newTui }) : {}), context: hist.context })
+          ? resolveEntry(opt, { model: id, runtime: fixed ? value.runtime : hist.runtime, effort: hist.effort, fast: hist.fast, ...speedFields(hist), ...(offersTui ? tuiFields(newTui === undefined ? hist : { tui: newTui }) : {}), context: hist.context })
           : r;
         if (hr !== null) {
           usualMost = widerUsual(usualMost, formatUsual(opt, hr, false, optUltrafast));
@@ -2088,7 +2562,9 @@ export class Choose implements Owner {
         }
       }
       const usual = r === null ? null : { runtime: r.runtime, effort: r.effort, fast: r.fast, ...speedFields(r), ...tuiFields(r), context: canContext ? r.context : null };
-      return { ...opt, usual, usualText, usualMost, liked: likedKeys.includes(model.key(id)) };
+      const shownOpt = pickOptionView(opt, { usual, usualText, usualMost, liked: likedKeySet.has(idKey) });
+      if (!annotatedByKey.has(idKey)) annotatedByKey.set(idKey, shownOpt);
+      return shownOpt;
     });
     // Two things, apart (the user, 2026-11-10: 「收藏跟常用不一样」「常用包括了思考深度和速度还有上下文长度」「是一种
     // 配置」): the configurations new chats here started on most (`combos`: a model with how it runs, the same model
@@ -2097,7 +2573,7 @@ export class Choose implements Owner {
     // not. Then every model, by its maker (`makers`).
     const draftNow: Resolved = { entry: value.model !== null || "model" in draft ? (option ?? null) : null, runtime: typeof on === "string" ? on : null, effort, fast, ...speedFields({ speed }), ...tuiFields({ tui }), context, profile, profiles, efforts, contexts, accounts };
     const combos = o.kind === "new" || o.kind === "board" || o.kind === "session" || isPreset
-      ? frequentCombos(history, options, draftNow, fixed && typeof value.runtime === "string" ? value.runtime : narrowed, multiRuntime, ultrafastOffered, offersTui).map((c: J) => ({
+      ? frequentCombos(history, here, draftNow, fixed && typeof value.runtime === "string" ? value.runtime : narrowed, multiRuntime, ultrafastOffered, offersTui).map((c: J) => ({
           model: c.model,
           runtime: c.runtime,
           effort: c.effort,
@@ -2110,7 +2586,7 @@ export class Choose implements Owner {
         }))
       : [];
     const liked = likedKeys.flatMap((k) => {
-      const found = annotated.find((x: J) => model.key(x.model) === k);
+      const found = annotatedByKey.get(k);
       return found !== undefined ? [found.model] : [];
     });
     const makers = this.#makers(annotated);
@@ -2157,7 +2633,7 @@ export class Choose implements Owner {
         fastPlan,
         fastText,
         options: annotated,
-        ...(options.some((opt: J) => opt.availability === "borrowable") ? { otherStations } : {}),
+        ...(hasOtherStations ? { otherStations } : {}),
         // The borrow call needs the drafted option even after the list is filtered back to this station. Internal
         // to the core (not in PickView's shape); filtering what is listed never changes the draft or its checks.
         borrowOption: borrow !== null ? option : null,
@@ -2167,7 +2643,7 @@ export class Choose implements Owner {
         runtimeFixed: fixed,
         ...(multiRuntime ? { showRuntime: true } : {}),
         value,
-        valueOption: valueOption ?? null,
+        valueOption: valueOption !== undefined ? pickOptionView(valueOption) : null,
         account: accountView,
         draft: { model: m, runtime: on ?? null, effort, profile, ...(nonePicked ? { profiles: [] } : profiles !== null ? { profiles } : {}), fast, ...speedFields({ speed }), ...tuiFields({ tui }), context },
         option: panelOption,
@@ -2175,7 +2651,7 @@ export class Choose implements Owner {
         ...(sidekicks.length > 0 ? { sidekicks, sidekickNow } : {}),
         efforts,
         // The most context it can be kept to, each said ("" its whole window, first), and the one picked.
-        contexts: contexts.length === 0 ? [] : [{ id: "", text: wholeWindow(option) }, ...contexts.map((n) => ({ id: String(n), text: format.compactNumber(n) }))],
+        contexts: contexts.length === 0 ? [] : [{ id: "", text: wholeWindow(option, onName) }, ...contexts.map((n) => ({ id: String(n), text: format.compactNumber(n) }))],
         contextNow: context === null ? "" : String(context),
         accounts,
         dropped: dropped ? t("core-logic.choose.dropped", { model: optionName ?? (typeof next.model === "string" ? next.model : "") }) : null,
@@ -2218,22 +2694,47 @@ export class Choose implements Owner {
   /// The models starred in `scope` (`ws:<scope>:liked`, kept on this device and carried to the workspace's stations as
   /// its person's: views/presets.ts), by key, the first starred first (presets-kept.ts `starredKeys`). None ever starred
   /// here nor on any station: the defaults (`#likedFirst`), kept once one is starred or unstarred.
-  #liked(scope: string, station: string | null = null): string[] {
+  #liked(scope: string, station: string | null = null, stations?: J[]): string[] {
     const kept = starsHeld(this.#record(`ws:${scope}:liked`));
-    return kept !== null ? starredKeys(kept) : this.#likedFirst(scope, station);
+    return kept !== null ? starredKeys(kept) : this.#likedFirst(scope, station, stations);
   }
 
   /// What a device that never starred shows starred: those the workspace's profiles name in config.json, ticked on
   /// before every model a profile's check found ran (2026-11-02 用户「以前的模型选择变成已经点过的勾」).
-  #likedFirst(scope: string, station: string | null): string[] {
+  #likedFirst(scope: string, station: string | null, stations?: J[]): string[] {
     const out: string[] = [];
-    // (the control's own station's overview first, then the workspace's others' profiles as their pages have them)
-    const overviews = [station !== null ? this.#env.store.get({ topic: "overview", station }) : undefined, ...this.#stationsForModels(scope).map((s) => get(s, "overview"))];
-    for (const ov of overviews) {
+    const seenRaw = new Set<string>();
+    const seenKey = new Set<string>();
+    const pushOverview = (ov: J) => {
       for (const p of arr(get(ov, "profiles"))) {
         // (a station of before `named`: what it ran was what was ticked on)
         const named = Array.isArray(get(p, "named")) ? p.named : arr(get(p, "models"));
-        for (const m of named) if (typeof m === "string" && !out.includes(model.key(m))) out.push(model.key(m));
+        for (const m of named) {
+          if (typeof m !== "string" || seenRaw.has(m)) continue;
+          seenRaw.add(m);
+          const k = model.key(m);
+          if (!seenKey.has(k)) {
+            seenKey.add(k);
+            out.push(k);
+          }
+        }
+      }
+    };
+    // (the control's own station's overview first, then the workspace's others' memoized default liked keys)
+    if (station !== null) pushOverview(this.#modelOverview(station));
+    const stationList = stations ?? this.#stationMetas(scope);
+    for (const s of stationList) {
+      const st = typeof s.station === "string" ? s.station : "";
+      if (st === "" || st === station) continue;
+      if (s.overview !== undefined) {
+        pushOverview(s.overview);
+      } else {
+        for (const k of this.#stationLikedKeysOf(st)) {
+          if (!seenKey.has(k)) {
+            seenKey.add(k);
+            out.push(k);
+          }
+        }
       }
     }
     return out;
@@ -2271,8 +2772,8 @@ export class Choose implements Owner {
     if (text(get(choice, "model")) === null) throw CoreError.invalid(t("core-misc.params.missing", { field: "model" }));
     const key = `ws:${ofAddress(station)}:frequent`;
     const history = arr(this.#record(key));
-    const overview = this.#env.store.get({ topic: "overview", station });
-    const opts = overview !== undefined ? models(overview, this.#env.now()) : [];
+    const overview = this.#modelOverview(station);
+    const opts = overview !== undefined ? (stationModels(overview, this.#env.now()) as J[]) : [];
     const normEntry = (v: J): J => {
       const rt = get(v, "runtime");
       if (typeof get(v, "model") !== "string") return v;
@@ -2357,19 +2858,23 @@ export class Choose implements Owner {
 
   /// What model `model` last ran with here (`ws:<scope>:usual:<model>`, kept as it is saved and as a new chat starts on
   /// it), else as the newest new chat on it started; none, never used here.
-  #usual(scope: string, m: string, history: J[]): J {
+  #usual(scope: string, m: string, history: J[], byModel?: Map<string, J>): J {
     const kept = this.#record(`ws:${scope}:usual:${m}`);
     if (isObject(kept)) return kept;
     let newest: J;
-    for (const h of history) {
-      const hm = get(h, "model");
-      const hrt = get(h, "runtime");
-      const agySplit = hrt === "agy" && typeof hm === "string" && hm !== m ? model.splitAgyTier(hm) : null;
-      const fusionSplit = hrt === "devin" && typeof hm === "string" && hm !== m ? model.splitDevinFusion(hm) : null;
-      const splitModel = agySplit !== null ? agySplit.model : fusionSplit !== null && fusionSplit.leadEffort !== null ? fusionSplit.model : null;
-      const splitEffort = agySplit !== null ? agySplit.effort : (fusionSplit?.leadEffort ?? null);
-      if ((hm === m || splitModel === m) && (newest === undefined || (h.last ?? 0) > (newest.last ?? 0))) {
-        newest = splitEffort !== null && text(get(h, "effort")) === null ? { ...h, effort: splitEffort } : h;
+    if (byModel !== undefined) {
+      newest = byModel.get(m);
+    } else {
+      for (const h of history) {
+        const hm = get(h, "model");
+        const hrt = get(h, "runtime");
+        const agySplit = hrt === "agy" && typeof hm === "string" && hm !== m ? model.splitAgyTier(hm) : null;
+        const fusionSplit = hrt === "devin" && typeof hm === "string" && hm !== m ? model.splitDevinFusion(hm) : null;
+        const splitModel = agySplit !== null ? agySplit.model : fusionSplit !== null && fusionSplit.leadEffort !== null ? fusionSplit.model : null;
+        const splitEffort = agySplit !== null ? agySplit.effort : (fusionSplit?.leadEffort ?? null);
+        if ((hm === m || splitModel === m) && (newest === undefined || (h.last ?? 0) > (newest.last ?? 0))) {
+          newest = splitEffort !== null && text(get(h, "effort")) === null ? { ...h, effort: splitEffort } : h;
+        }
       }
     }
     return newest === undefined ? undefined : { runtime: newest.runtime ?? null, effort: text(newest.effort), fast: comboFast(newest), ...speedFields(newest), ...tuiFields(newest), context: null };
@@ -2521,6 +3026,20 @@ export class Choose implements Owner {
         // (Workers' own run always names its runtime: none may be kept yet; picked back to the connect's own, they
         // follow it again)
         if (o.worker || next.runtime !== v.value.runtime) bind.runtime = next.runtime;
+        if (o.tier !== undefined) {
+          // (a tier of its automatic run: this one alone, the station putting it on the run as it is then, so two pages
+          // changing two tiers both stand; `medium`'s put above by the station)
+          bind.runtime = next.runtime;
+          const connect = arr(get(overview, "connects")).find((c) => get(c, "id") === o.id);
+          const own = (o.worker ? get(connect, "workerBind") : null) ?? get(connect, "bind");
+          const auto = get(own, "auto");
+          if (!isObject(auto)) throw CoreError.invalid("connect.put");
+          const run = { decisionModel: get(auto, "decisionModel"), tiers: { [o.tier]: bind } };
+          const op = ops.request("connect.put", { station, id: o.id, input: o.worker ? { workerBind: { auto: run } } : { bind: { auto: run } } });
+          if (op === null) throw CoreError.invalid("connect.put");
+          saved = { op };
+          break;
+        }
         const follows = o.worker ? this.#now(station, { kind: "connect", id: o.id, worker: false }) : undefined;
         const input = !o.worker ? { bind } : follows !== undefined && sameRun(next, follows[1]) ? { workerBind: null } : { workerBind: bind };
         const op = ops.request("connect.put", { station, id: o.id, input });
@@ -2629,7 +3148,7 @@ export class Choose implements Owner {
     // explicit allow list: `among` on an unshared profile could otherwise turn on sharing for every station.
     const sourceStation = text(b.station);
     if (sourceStation === null) throw CoreError.invalid(t("core-logic.choose.borrow.nothing"));
-    const source = arr(this.#profilesShown(sourceStation)).find((p) => get(p, "id") === b.profile);
+    const source = arr(get(this.#profiledOverview(sourceStation), "profiles")).find((p) => get(p, "id") === b.profile);
     const shared = typeof get(get(source, "share"), "id") === "string";
     const op = ops.request("profile.share", { station: b.station, id: b.profile, on: true, allow, ...(shared ? { among: [stationId(station)] } : {}) });
     if (op === null) throw CoreError.invalid("profile.share");

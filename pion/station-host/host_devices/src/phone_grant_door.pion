@@ -2,6 +2,7 @@ import "host_runtime"
 import "net"
 import "proc"
 import "sqlite_ffi"
+import "station_sys"
 
 extern "C" fn socket(domain : Int, socktype : Int, protocol : Int) -> Int
 extern "C" fn connect(fd : Int, addr : Ptr, addrlen : Int) -> Int
@@ -44,7 +45,7 @@ pub fn unix_connect_path(sock_path : String) -> Int {
 }
 
 fn make_private_adb_dir(tag : String) -> Option[String] {
-  let dir = "/tmp/sf-adb-" + tag + "-" + os_self_pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let dir = station_sys::tmpdir() + "/sf-adb-" + tag + "-" + os_self_pid().to_string() + "-" + clock_monotonic_us().to_string()
   let rc = mkdir(dir.as_cstr(), 448) // 0700 owner-only private directory
   let _ = dir.length()
   if rc == 0 { Some(dir) } else { None }
@@ -130,29 +131,81 @@ fn run_adb_cli_with_socket(
 // Mirrors Node `station/src/adb/activity.ts`: observes client->phone unencrypted ADB frames
 // to keep `lastUsedAt` renewed during real commands/data without counting CNXN, maintenance,
 // or unrecognizable opaque/STLS encrypted traffic.
+let ADB_KEEP_LENDING : String = "STILLFAIL_ADB_KEEP=1"
+let ADB_KEEP_TCP : String = "STILLFAIL_ADB_KEEP=1 sh -c 'cat /proc/sys/kernel/random/boot_id; getprop service.adb.tcp.port'"
+let ADB_DISPLAY_MARK : String = "STILLFAIL_ADB_KEEP=1 STILLFAIL_ADB_DISPLAY=1"
+
+fn is_lower_hex8(s : String) -> Bool {
+  if s.length() != 8 { return false }
+  for i in 0..<8 {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+fn adb_shell_command_of(svc : String) -> Option[String] {
+  if !svc.starts_with("shell") { return None }
+  let n = svc.length()
+  if n == 5 { return None }
+  let c5 = svc.code_unit_at(5)
+  if c5 == 58 { // ':'
+    return Some(svc.slice(6, n))
+  }
+  if c5 == 44 { // ','
+    for i in 6..<n {
+      if svc.code_unit_at(i) == 58 {
+        return Some(svc.slice(i + 1, n))
+      }
+    }
+    return None
+  }
+  None
+}
+
+fn is_adb_maintenance_service(svc : String, pkg : String) -> Bool {
+  if svc == "tcpip:5555" { return true }
+  if svc.starts_with("localabstract:scrcpy_") && is_lower_hex8(svc.slice(21, svc.length())) {
+    return true
+  }
+  match adb_shell_command_of(svc) {
+    Some(cmd) => {
+      if cmd == ADB_KEEP_TCP || cmd.starts_with(ADB_DISPLAY_MARK + " ") {
+        return true
+      }
+      if pkg != "" {
+        if cmd == ADB_KEEP_LENDING + " pm grant " + pkg + " android.permission.WRITE_SECURE_SETTINGS" ||
+        cmd == ADB_KEEP_LENDING + " cmd deviceidle whitelist +" + pkg {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
 struct AdbActivityTracker {
-  grant_id : String
-  actor_mailbox : host_runtime::Mailbox[DeviceCommand]
+  pkg : String
+  on_used : (Bool) -> Unit
   header : Bytes
   mut header_len : Int
   mut remaining : Int
   mut opaque : Bool
-  mut last_touch_us : Int64
   active_ids : Map[Int, Bool]
   mut service_buf : Array[Byte]
   mut capturing_service : Bool
   mut service_id : Int
 }
 
-fn AdbActivityTracker::new(grant_id : String, actor_mailbox : host_runtime::Mailbox[DeviceCommand]) -> AdbActivityTracker {
+fn AdbActivityTracker::with_callback(pkg : String, on_used : (Bool) -> Unit) -> AdbActivityTracker {
   AdbActivityTracker::{
-    grant_id: grant_id,
-    actor_mailbox: actor_mailbox,
+    pkg: pkg,
+    on_used: on_used,
     header: Bytes::new(24),
     header_len: 0,
     remaining: 0,
     opaque: false,
-    last_touch_us: 0L,
     active_ids: Map::new(),
     service_buf: [],
     capturing_service: false,
@@ -160,13 +213,20 @@ fn AdbActivityTracker::new(grant_id : String, actor_mailbox : host_runtime::Mail
   }
 }
 
+fn AdbActivityTracker::new(grant_id : String, pkg : String, actor_mailbox : host_runtime::Mailbox[DeviceCommand]) -> AdbActivityTracker {
+  let mut last_touch_us = 0L
+  AdbActivityTracker::with_callback(pkg, fn(force : Bool) -> Unit {
+    let now_us = clock_monotonic_us()
+    if !force && last_touch_us != 0L && now_us - last_touch_us < 1000000L {
+      return
+    }
+    last_touch_us = now_us
+    let _ = actor_mailbox.send(DeviceCommand::TouchPhoneGrant(own_str(grant_id)))
+  })
+}
+
 fn AdbActivityTracker::touch(self : AdbActivityTracker, force : Bool) -> Unit {
-  let now_us = clock_monotonic_us()
-  if !force && self.last_touch_us != 0L && now_us - self.last_touch_us < 1000000L {
-    return
-  }
-  self.last_touch_us = now_us
-  let _ = self.actor_mailbox.send(DeviceCommand::TouchPhoneGrant(own_str(self.grant_id)))
+  (self.on_used)(force)
 }
 
 fn AdbActivityTracker::finish_service(self : AdbActivityTracker) -> Unit {
@@ -180,7 +240,7 @@ fn AdbActivityTracker::finish_service(self : AdbActivityTracker) -> Unit {
   for i in 0..<n { bs[i] = self.service_buf[i] }
   self.service_buf.clear()
   let svc = bs.to_string()
-  if svc.contains("STILLFAIL_ADB_KEEP=1") || svc == "tcpip:5555" {
+  if is_adb_maintenance_service(svc, self.pkg) {
     return
   }
   self.active_ids.set(self.service_id, true)
@@ -255,6 +315,7 @@ fn pump_adb_grant_duplex(
   client_fd : Int,
   rfd : Int,
   grant_id : String,
+  pkg : String,
   actor_mailbox : host_runtime::Mailbox[DeviceCommand],
   idle_timeout_ms : Int,
 ) -> Result[Unit, String] {
@@ -270,7 +331,7 @@ fn pump_adb_grant_duplex(
   }
   let local_s = host_runtime::Stream::new(client_fd)
   let remote_s = host_runtime::Stream::new(rfd)
-  let tracker = AdbActivityTracker::new(grant_id, actor_mailbox)
+  let tracker = AdbActivityTracker::new(grant_id, pkg, actor_mailbox)
   let mut local_eof = false
   let mut remote_eof = false
   let mut remote_wr_shut = false
@@ -418,6 +479,7 @@ fn run_reverse_grant_door_loop(
   w : World,
   listen_fd : Int,
   phone_key : String,
+  package_name : String,
   workspace : String,
   session_key : String,
   grant_id : String,
@@ -474,6 +536,7 @@ fn run_reverse_grant_door_loop(
                 }
               }
               let pk = own_str(phone_key)
+              let pkg = own_str(package_name)
               let ws = own_str(workspace)
               let sk = own_str(session_key)
               let gid = own_str(grant_id)
@@ -495,7 +558,7 @@ fn run_reverse_grant_door_loop(
                 }
                 match await_reverse_tunnel_ready(w, local_fd, child_tok, ready, 10000L) {
                   Ok((rfd, rtok)) => {
-                    let res = pump_adb_grant_duplex(w, rtok, client_fd, rfd, gid, actor_mailbox, 300000)
+                    let res = pump_adb_grant_duplex(w, rtok, client_fd, rfd, gid, pkg, actor_mailbox, 300000)
                     if res.is_err() {
                       host_runtime::cancel(rtok)
                     }
@@ -652,7 +715,7 @@ fn start_dedicated_grant_adb_server(
   actor_mailbox : host_runtime::Mailbox[DeviceCommand],
   grant_server_pids : Mutex[Map[String, Int]],
   parent_door_token : host_runtime::CancelToken,
-) -> Option[(Int, Int, host_runtime::CancelToken)] {
+) -> Option[(Int, Int, host_runtime::CancelToken, String)] {
   let priv_dir = match make_private_adb_dir("g") {
     Some(d) => d
     None => return None
@@ -752,5 +815,5 @@ fn start_dedicated_grant_adb_server(
     let _ = run_adb_cli_with_socket(w, bin_copy, ["connect", ser_copy], sock_conn, adb_door_tok, 5000L)
   })
 
-  Some((adb_door_port, cpid, adb_door_tok))
+  Some((adb_door_port, cpid, adb_door_tok, priv_dir))
 }

@@ -1,5 +1,5 @@
 // Station overviews, rows, host telemetry, updates, networking, move/retire, permissions, archiving, and automatic decisions.
-import { map, opt, struct, vec, type Shape } from "./dsl.ts";
+import { map, opt, struct, vec, words, type Shape } from "./dsl.ts";
 
 export const STATION_SHAPES: Record<string, Shape> = {
   Overview: struct([
@@ -18,7 +18,9 @@ export const STATION_SHAPES: Record<string, Shape> = {
     ["slackApps", vec("MadeSlackApp"), { default: true }],
     ["comma", opt("bool"), { doc: "The station has the Comma connect: Comma is offered as a platform. Absent from one without it." }],
     ["group", opt("bool"), { doc: "The station has the group connect: Group is offered as a platform. Absent from one without it." }],
+    ["weixin", opt("bool"), { doc: "The station has the WeChat connect: WeChat is offered as a platform. Absent from one without it." }],
     ["feishuRegistrations", opt(vec("FeishuRegistration")), { doc: "The Feishu bots the viewer is making by scanning. Absent from a station without the Feishu\nconnect, which is then not offered." }],
+    ["weixinRegistrations", opt(vec("WeixinRegistration")), { doc: "The WeChat bindings the viewer is scanning. Absent from a station without the WeChat connect." }],
     ["disk", opt("DiskRoom")],
     ["logins", vec("PendingLogin")],
     ["machineLogins", vec("MachineLogin"), { default: true, doc: "This machine's own logins (none from a station older than them)." }],
@@ -114,6 +116,7 @@ export const STATION_SHAPES: Record<string, Shape> = {
     ["stations", vec("String"), { doc: "Selected peer station ids when mode is manual." }],
     ["acceptOthers", "bool", { doc: "Whether this station accepts backups from other stations in the workspace." }],
     ["uploadMbps", opt("f64"), { doc: "The most its backup uploads take of the uplink, in megabits a second (0: no limit). Absent from stations before it." }],
+    ["evictArchivedAfterDays", opt("f64"), { doc: "Days an archived chat stays on disk once its cloud archive holds it, then let go (0: kept). Absent from stations before the cloud archive." }],
     ["peers", vec("CopyPeerChoice"), { doc: "Other stations in the workspace available as backup targets." }],
     ["s3", vec("CopyS3Target"), { doc: "Configured external R2/S3 backup targets and their sync status." }],
     ["settingsSummary", "String", { doc: "Concise one-line summary of this station's current backup configuration." }],
@@ -426,6 +429,7 @@ export const STATION_SHAPES: Record<string, Shape> = {
     ["stale", opt("bool"), { doc: "Whether this station build is older than 7 days (`STALE_BUILD_MS`). Absent otherwise." }],
     ["percent", opt("i64"), { client: opt("I54"), doc: "Under way, how much of it is in (0–100) where the station says." }],
     ["canUpdate", "bool", { doc: "Its press updates it now (it is up and not under way)." }],
+    ["canAuto", "bool", { default: true, doc: "Whether auto-update can be turned on from here (online, currently off, not locally overridden)." }],
   ], { doc: "A station of `stationUpdates`." }),
   SafeModeBlock: struct([
     ["reason", "String", { doc: "Why safe mode pauses cross-station sharing and remote tasks for this station: `unprotected` or `tooOld` (update required before protecting)." }],
@@ -531,6 +535,7 @@ export const STATION_SHAPES: Record<string, Shape> = {
   StationContext: struct([
     ["afreshWhenCold", "bool", { doc: "A person's message to an agent at rest whose large context's prompt cache is over starts it afresh (its\ncontext cleared, told to read back what it needs), as 换新上下文 does by hand (`context.setAfresh`)." }],
     ["afreshAbove", opt("f64"), { doc: "The estimated USD cost of rereading a cold context at or above which the station starts it afresh.\nAbsent on an older station, whose on/off setting applies regardless of cost." }],
+    ["agyColdAfterHour", opt("bool"), { doc: "An Antigravity CLI chat's prompt cache is taken to be over an hour after its last call (Gemini says\nnothing of it); off (the default, and absent on an older station), it is never taken to be over (`context.setAfresh`)." }],
   ], { doc: "How a station goes on with a session whose prompt cache is over (`Overview.context`)." }),
   StationDiagnostics: struct([
     ["logs", "bool", { doc: "It sends its log to still.fail, scrubbed (no paths under home directories, emails, keys, quoted text or what\npeople wrote), for problems to be found from our side (`diagnostics.setLogs`)." }],
@@ -639,9 +644,21 @@ export const STATION_SHAPES: Record<string, Shape> = {
     ["hub", opt("bool"), { doc: "True when the primary station link goes via a Hub rather than directly over P2P (iroh)." }],
     ["p2p", opt("StationNetP2p"), { doc: "Live P2P (iroh) link reading when primary traffic goes via a Hub (remote desktop, terminals, previews, and bulk transfers still use P2P). Absent otherwise or before P2P connects." }],
   ], { doc: "This device's connection to a station, in words (its card's network line): how it goes, its round trip now and\nover the last minute, and what goes over it (the `stationNet` view: sampled while shown; none before a connection\nof its own is open)." }),
+  HubView: struct([
+    ["host", "String", { doc: "Where the Hub is (hub.monoid.build)." }],
+    ["online", "bool", { doc: "This device's link to the Hub is up." }],
+    ["reconnecting", "bool", { default: true, doc: "Not up now but on its way back (a handshake under way or a retry waiting)." }],
+    ["net", opt("StationNet"), { doc: "The Hub link's own figures (its round trip, what goes over it); none while it is not up." }],
+    ["routedStations", "u32", { doc: "How many of the workspace's stations the Hub reaches now." }],
+    ["routedStationIds", vec("String"), { default: true, doc: "Their addresses (`<workspace>/<station>`, as the stations list names them), in order." }],
+    ["connectorsAvailable", "bool", { default: true, doc: "The Hub runs connects for this workspace." }],
+    ["connectsCount", "u32", { default: true, doc: "How many connects the Hub runs for this workspace." }],
+  ], { doc: "The workspace's Monoid Hub as a row of its own on the stations list and its own page (the `hub` view): one\nlink carries every station of the workspace, so its round trip is told here once, not on each station's row." }),
+  NetP2pVia: words(["direct", "relay", "choosing", "standby"]),
   StationNetP2p: struct([
+    ["standby", opt("bool")],
     ["path", "String", { doc: "How the P2P (iroh) link reaches this station (direct, Tailscale, relay, or choosing route)." }],
-    ["via", opt("NetVia"), { doc: "The same as a word to tell apart (`direct`, `relay`, `choosing`)." }],
+    ["via", opt("NetP2pVia"), { doc: "How the P2P route goes, or standby after idle release." }],
     ["rtt", opt("NetFigure"), { doc: "Round trip on the P2P link, when known." }],
     ["loss", opt("NetFigure"), { doc: "Packets lost on the P2P link over the last minute, when some were." }],
   ], { doc: "P2P (iroh) link metrics beside a Hub connection, used by remote desktop and station detail latency display." }),

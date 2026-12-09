@@ -1,45 +1,243 @@
 import "base_codec"
+import "host_connects"
 import "host_http"
+import "host_plugins"
 import "sql_db"
+import "station_drivers"
 import "station_store"
 
-fn guarded_post(w : World, db : sql_db::Db, owner : TurnOwner, session : String, args : base_codec::Json) -> base_codec::Json {
-  let send = field(args,"send")
+enum PostGuard {
+  Immediate(base_codec::Json)
+  Dispatch(base_codec::Json, Option[String])
+}
+
+fn strip_post_state_fields(args : base_codec::Json) -> base_codec::Json {
+  match args {
+    Obj(items) => {
+      let kept : Array[(String, base_codec::Json)] = []
+      for pair in items {
+        let (name, _) = pair
+        match name {
+          "kind" | "need" | "done" | "about" | "for" | "seconds" | "watch" => ()
+          _ => kept.push(pair)
+        }
+      }
+      base_codec::json_obj(kept)
+    }
+    _ => args
+  }
+}
+
+fn resolve_post_thread_id(db : sql_db::Db, session : String, to : String) -> Option[Int64] {
+  if to == "" { return None }
+  match db.first(
+    "SELECT t.id FROM thread_sessions m JOIN sessions s ON s.key=m.session JOIN threads t ON t.id=m.thread WHERE m.session=?1 AND m.left_at IS NULL AND s.archived_at IS NULL AND t.channel||'/'||t.thread_ts=?2 AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",
+    [base_codec::json_str(session), base_codec::json_str(to)],
+  ) {
+    Ok(Some(row)) => match sql_db::row_val(row, "id") {
+      Num(d, repr) => Some(sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64()))
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn hold_or_resolve_post(db : sql_db::Db, owner : TurnOwner, session : String, args : base_codec::Json, pre_staged : Option[PreStagedPost] = None) -> PostGuard {
+  if field(args, "withdraw").trim() != "" {
+    return PostGuard::Dispatch(args, None)
+  }
+  let send = field(args, "send")
   match owner.active.get(session) {
     Some(run) => {
-      if run.unread {
+      let target_tid = resolve_post_thread_id(db, session, field(args, "to").trim())
+      let should_hold = match target_tid {
+        Some(tid) => run.has_unread_in(tid)
+        None => false
+      }
+      if should_hold {
         // (a held post sent again before the message is read is held again under its own id: conversations.ts
-        // `held.id ?? hold`)
-        if send != "" {
-          if !run.held.contains(send) { return text_result("unknown held post",true) }
-          return text_result("Not posted: a new message arrived. Held as "+send+".",false)
+        // `held.id ?? hold`; state fields are stripped on hold so releasing without `kind` never declares a state)
+        let eff_send = match pre_staged { Some(ps) if ps.send_id != "" => ps.send_id; _ => send }
+        if eff_send != "" {
+          if !run.held.contains(eff_send) { return PostGuard::Immediate(text_result("unknown held post", true)) }
+          return PostGuard::Immediate(text_result("Not posted: a new message arrived. Held as " + eff_send + ".", false))
         }
-        if run.held.length() >= 8 { return text_result("Not posted: read the new message before posting.",false) }
-        run.next_held = run.next_held+1
-        let id = "held-"+run.next_held.to_string()
-        run.held.set(id,args)
-        return text_result("Not posted: a new message arrived. Held as "+id+".",false)
+        if run.held.length() >= 8 {
+          return PostGuard::Immediate(text_result("Not posted: read the new message before posting.", false))
+        }
+        run.next_held = run.next_held + 1
+        let id = "held-" + run.next_held.to_string()
+        run.held.set(id, strip_post_state_fields(args))
+        return PostGuard::Immediate(text_result("Not posted: a new message arrived. Held as " + id + ".", false))
+      }
+      if let Some(ps) = pre_staged {
+        if ps.send_id != "" {
+          if !run.held.contains(ps.send_id) { return PostGuard::Immediate(text_result("unknown held post", true)) }
+          return PostGuard::Dispatch(args, Some(ps.send_id))
+        }
       }
       if send != "" {
-        let original = match run.held.get(send) { Some(a) => a; None => return text_result("unknown held post",true) }
-        if field(args,"to") != field(original,"to") { return text_result("held post belongs to a different conversation",true) }
-        let fields = match original { Obj(items) => items.copy(); _ => return text_result("invalid held post",true) }
-        match args { Obj(pairs) => { for pair in pairs {
-          let (name,value) = pair
-          match name {
-            "send" | "to" => ()
-            "kind" | "done" | "need" | "for" | "seconds" | "watch" | "about" => base_codec::json_obj_set(fields,name,value)
-            _ => return text_result("send takes only the destination and state of the held post",true)
+        let original = match run.held.get(send) {
+          Some(a) => a
+          None => return PostGuard::Immediate(text_result("unknown held post", true))
+        }
+        if field(args, "to") != field(original, "to") {
+          return PostGuard::Immediate(text_result("held post belongs to a different conversation", true))
+        }
+        let fields = match original {
+          Obj(items) => items.copy()
+          _ => return PostGuard::Immediate(text_result("invalid held post", true))
+        }
+        match args {
+          Obj(pairs) => {
+            for pair in pairs {
+              let (name, value) = pair
+              match name {
+                "send" | "to" => ()
+                "kind" | "done" | "need" | "for" | "seconds" | "watch" | "about" =>
+                base_codec::json_obj_set(fields, name, value)
+                _ =>
+                return PostGuard::Immediate(
+                  text_result("send takes only the destination and state of the held post", true),
+                )
+              }
+            }
           }
-        } }; _ => return text_result("invalid held post",true) }
-        let posted = post_state(w,db,owner,session,base_codec::json_obj(fields),true)
-        if !(prop(posted,"isError") is Bool(true)) { let _ = run.held.remove(send) }
-        return posted
+          _ => return PostGuard::Immediate(text_result("invalid held post", true))
+        }
+        return PostGuard::Dispatch(base_codec::json_obj(fields), Some(send))
       }
     }
-    None => if send != "" { return text_result("unknown held post",true) }
+    None => if send != "" { return PostGuard::Immediate(text_result("unknown held post", true)) }
   }
-  post_state(w,db,owner,session,args,true)
+  PostGuard::Dispatch(args, None)
+}
+
+fn clear_held_post(owner : TurnOwner, session : String, held_id : Option[String]) -> Unit {
+  match (held_id, owner.active.get(session)) {
+    (Some(id), Some(run)) => { let _ = run.held.remove(id) }
+    _ => ()
+  }
+}
+
+fn guarded_post(w : World, db : sql_db::Db, owner : TurnOwner, session : String, args : base_codec::Json, drive_state : Option[host_connects::DriveHttpState] = None, pre_staged : Option[PreStagedPost] = None) -> base_codec::Json {
+  let _ = drive_state
+  guarded_post_at(db, owner, session, args, owner.wall_ms(w), now_mono_ms=owner.mono_ms(), places=None, pre_staged=pre_staged)
+}
+
+fn guarded_post_at(db : sql_db::Db, owner : TurnOwner, session : String, args : base_codec::Json, now_ms : Int64, now_mono_ms : Int64 = -1L, places : Option[host_connects::Places] = None, pre_staged : Option[PreStagedPost] = None) -> base_codec::Json {
+  match hold_or_resolve_post(db, owner, session, args, pre_staged=pre_staged) {
+    PostGuard::Immediate(res) => res
+    PostGuard::Dispatch(resolved, held_id) => {
+      let posted = post_state_at(db, owner, session, resolved, true, now_ms, now_mono_ms=now_mono_ms, places=places, pre_staged=pre_staged)
+      if !(prop(posted, "isError") is Bool(true)) { clear_held_post(owner, session, held_id) }
+      posted
+    }
+  }
+}
+
+fn dispatch_chat_post_with(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  session : String,
+  args : base_codec::Json,
+  login_check : (base_codec::Json) -> Result[Unit, String],
+  connect_dispatch : (base_codec::Json) -> Option[Option[base_codec::Json]],
+  local_post : (base_codec::Json) -> base_codec::Json,
+) -> Option[base_codec::Json] {
+  match hold_or_resolve_post(db, owner, session, args) {
+    PostGuard::Immediate(res) => Some(res)
+    PostGuard::Dispatch(resolved, held_id) => {
+      match login_check(resolved) {
+        Err(e) => return Some(text_result(e, true))
+        Ok(_) => ()
+      }
+      match connect_dispatch(resolved) {
+        Some(Some(res)) => {
+          if !(prop(res, "isError") is Bool(true)) { clear_held_post(owner, session, held_id) }
+          Some(res)
+        }
+        Some(None) => {
+          clear_held_post(owner, session, held_id)
+          None
+        }
+        None => {
+          let posted = local_post(resolved)
+          if !(prop(posted, "isError") is Bool(true)) { clear_held_post(owner, session, held_id) }
+          Some(posted)
+        }
+      }
+    }
+  }
+}
+
+fn dispatch_chat_post(
+  w : World,
+  stop : host_runtime::CancelToken,
+  connect_pool : WaitPool,
+  waits : WaitPool,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  remoting : Remoting,
+  session : String,
+  workspace : Option[String],
+  id : base_codec::Json,
+  args : base_codec::Json,
+  done : host_http::Pending,
+  plane : Option[host_mesh::PlaneInbox] = None,
+) -> Option[base_codec::Json] {
+  match hold_or_resolve_post(db, owner, session, args) {
+    PostGuard::Immediate(res) => Some(res)
+    PostGuard::Dispatch(resolved, held_id) => {
+      match check_login_card_live(remoting.logins, remoting.cloud_state(), workspace.unwrap_or(""), resolved) {
+        Err(e) => return Some(text_result(e, true))
+        Ok(_) => ()
+      }
+      match try_post_connect_async(
+        w,
+        stop,
+        connect_pool,
+        db,
+        owner,
+        session,
+        workspace,
+        id,
+        resolved,
+        done,
+        plane=plane,
+        stands=Some(remoting.connect_stands),
+        logins=Some(remoting.logins),
+        own_station=field(remoting.cloud_state(), "station"),
+        drive_state=remoting.connects_drive,
+      ) {
+        Some(Some(res)) => {
+          if !(prop(res, "isError") is Bool(true)) { clear_held_post(owner, session, held_id) }
+          Some(res)
+        }
+        Some(None) => {
+          clear_held_post(owner, session, held_id)
+          None
+        }
+        None => {
+          match try_stage_post_files(db, waits, owner, session, resolved, base_codec::json_stringify(id), done, remoting.connects_drive, send_id=held_id.unwrap_or("")) {
+            Some(Some(res)) => return Some(res)
+            Some(None) => return None
+            None => ()
+          }
+          match post_state_async(w, stop, waits, db, owner, session, id, resolved, done, post=true) {
+            Some(posted) => {
+              if !(prop(posted, "isError") is Bool(true)) { clear_held_post(owner, session, held_id) }
+              Some(posted)
+            }
+            None => {
+              clear_held_post(owner, session, held_id)
+              None
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 let SYSTEM_CARD_AT_SQL : String =
@@ -60,10 +258,10 @@ pub let CLOSED_CARD_AFTER_SQL : String =
 " OR EXISTS(SELECT 1 FROM entries WHERE thread = ?1 AND n > ?2 AND kind = 'message' AND options IS NOT NULL) AS ended"
 
 pub let UNTOLD_CARD_CHOICES_SQL : String =
-"SELECT thread, n, viewer, option FROM card_choices INDEXED BY card_choices_untold WHERE session = ?1 AND told_at IS NULL ORDER BY at LIMIT 20"
+"SELECT thread, n, ts, viewer, option, at FROM card_choices INDEXED BY card_choices_untold WHERE session = ?1 AND told_at IS NULL ORDER BY at LIMIT 20"
 
 let UNTOLD_CARD_CHOICES_FALLBACK_SQL : String =
-"SELECT thread, n, viewer, option FROM card_choices WHERE session = ?1 AND told_at IS NULL ORDER BY at LIMIT 20"
+"SELECT thread, n, ts, viewer, option, at FROM card_choices WHERE session = ?1 AND told_at IS NULL ORDER BY at LIMIT 20"
 
 fn card_posts_ready_in_tx(t : sql_db::Db, thread_j : base_codec::Json) -> Result[Bool, sql_db::SqlError] {
   if !t.has_schema("table", "card_post_meta")? || !t.has_schema("table", "card_post_scopes")? {
@@ -94,35 +292,126 @@ fn card_ended_after_in_tx(t : sql_db::Db, thread_j : base_codec::Json, n_j : bas
   }
 }
 
-fn close_card_in_tx_db(db : sql_db::Db, tid_i64 : Int64, n_i64 : Int64, label : String, viewer : String, now_ms : Int64) -> Result[String, sql_db::SqlError] {
+/// Returns `Some((n, card_json, viewer))` when `(thread, n)` is recorded in `closed_cards`
+/// and has not been superseded by a later person message or card (`store.ts` `closedCard`).
+/// Returns `None` immediately for unclosed posts without scanning later entries.
+fn closed_card_in_db(
+  db : sql_db::Db,
+  thread : Int64,
+  n : Int64,
+) -> Result[Option[(Int64, String, String)], sql_db::SqlError] {
+  let tj = sql_db::int64_to_json(thread)
+  let nj = sql_db::int64_to_json(n)
+  let closed_row = match db.first("SELECT viewer FROM closed_cards WHERE thread = ?1 AND n = ?2", [tj, nj])? {
+    Some(r) => r
+    None => return Ok(None)
+  }
+  let viewer = text_column(closed_row, "viewer")
+  let entry = match db.first("SELECT card, options FROM entries WHERE thread = ?1 AND n = ?2 AND kind = 'message'", [tj, nj])? {
+    Some(r) => r
+    None => return Ok(None)
+  }
+  match db.first(CLOSED_CARD_AFTER_SQL, [tj, nj])? {
+    Some(r) => match sql_db::row_val(r, "ended") {
+      Num(v, _) if v.to_int64() != 0L => return Ok(None)
+      _ => ()
+    }
+    None => ()
+  }
+  let card = text_column(entry, "card")
+  Ok(Some((n, card, viewer)))
+}
+
+// Matches a closing option on an `options` card (station/src/store/card-choice.ts `matchCloseCardOption`):
+// when any closing option carries an `id`, a non-empty `option_id` decides alone (never falling back to label);
+// otherwise `label` decides and returns the card's own label.
+pub fn match_close_card_option(card : base_codec::Json, option : String, option_id : Option[String]) -> Option[(String, Option[String])] {
+  if field(card, "type") != "options" { return None }
+  let opts = match base_codec::json_get(card, "options") { Some(Arr(xs)) => xs; _ => return None }
+  let closers : Array[(String, Option[String])] = []
+  let mut any_id = false
+  for o in opts {
+    if field(o, "action") != "close" { continue }
+    let lbl = field(o, "label").trim()
+    if lbl == "" { continue }
+    let oid = match base_codec::json_get(o, "id") {
+      Some(Str(s)) if s.trim() != "" => { any_id = true; Some(s.trim()) }
+      _ => None
+    }
+    closers.push((lbl, oid))
+  }
+  let want_id = match option_id { Some(s) if s.trim() != "" => Some(s.trim()); _ => None }
+  let want_label = option.trim()
+  if any_id {
+    match want_id {
+      Some(id) => {
+        for c in closers { if c.1 == Some(id) { return Some(c) } }
+        return None
+      }
+      None => ()
+    }
+  }
+  if want_label == "" { return None }
+  for c in closers {
+    if c.0 == want_label { return Some((c.0, if any_id { c.1 } else { None })) }
+  }
+  None
+}
+
+fn close_card_in_tx_db(db : sql_db::Db, tid_i64 : Int64, n_i64 : Int64, option : String, viewer : String, now_ms : Int64) -> Result[String, sql_db::SqlError] {
+  match close_card_in_tx_db_matched(db, tid_i64, n_i64, option, viewer, now_ms, None) {
+    Ok((card_ts, _, _)) => Ok(card_ts)
+    Err(e) => Err(e)
+  }
+}
+
+// A card closed with a choice, the choice kept for its session (`card_choices`) and, once committed, told to the plugins'
+// hooks (`hooks`) when this closed it.
+fn close_card_in_tx_db_matched(db : sql_db::Db, tid_i64 : Int64, n_i64 : Int64, option : String, viewer : String, now_ms : Int64, option_id : Option[String], hooks : Option[HookFeed] = None) -> Result[(String, String, Option[String]), sql_db::SqlError] {
   let id = sql_db::int64_to_json(tid_i64)
   let n = sql_db::int64_to_json(n_i64)
-  let chosen = base_codec::json_str(label)
-  db.tx(fn(t : sql_db::Db) -> Result[String, sql_db::SqlError] {
-    let row = match t.first("SELECT e.author,e.ts FROM entries e WHERE e.thread=?1 AND e.n=?2 AND e.kind='message' AND e.author_kind='agent' AND json_extract(e.card,'$.type')='options' AND EXISTS (SELECT 1 FROM json_each(e.card,'$.options') WHERE json_extract(value,'$.action')='close' AND json_extract(value,'$.label')=?3)", [id, n, chosen])? {
+  let r = db.tx(fn(t : sql_db::Db) -> Result[(String, String, Option[String]), sql_db::SqlError] {
+    let row = match t.first("SELECT e.author,e.ts,e.card FROM entries e WHERE e.thread=?1 AND e.n=?2 AND e.kind='message' AND e.author_kind='agent'", [id, n])? {
       Some(row) => row
       None => return Err(reject("card does not offer that choice"))
     }
-    if t.first("SELECT 1 FROM closed_cards WHERE thread=?1 AND n=?2", [id, n])?.is_some() { return Ok("") }
+    let card = match base_codec::json_parse(text_column(row, "card")) { Ok(c) => c; Err(_) => return Err(reject("card does not offer that choice")) }
+    let (matched_label, matched_id) = match match_close_card_option(card, option, option_id) {
+      Some(m) => m
+      None => return Err(reject("card does not offer that choice"))
+    }
+    if t.first("SELECT 1 FROM closed_cards WHERE thread=?1 AND n=?2", [id, n])?.is_some() { return Ok(("", matched_label, matched_id)) }
     if card_ended_after_in_tx(t, id, n)? { return Err(reject("the card has changed")) }
     let now = sql_db::int64_to_json(now_ms)
     let author = sql_db::row_val(row, "author")
     let card_ts = text_column(row, "ts")
     let who = base_codec::json_str(viewer)
+    let chosen = base_codec::json_str(matched_label)
     let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,?4,?3)", [id, n, now, who])?
     let _ = t.run("INSERT INTO card_choices(thread,n,session,ts,viewer,option,at) VALUES(?1,?2,?3,?4,?7,?5,?6)", [id, n, author, sql_db::row_val(row, "ts"), chosen, now, who])?
     let _ = t.run("UPDATE turns SET declared=CASE WHEN ended_at IS NULL THEN declared ELSE 'final' END,need=?1,wait_seconds=NULL WHERE id=(SELECT id FROM turns WHERE session_key=?2 ORDER BY started_at DESC LIMIT 1) AND about_thread=?3 AND about_n=?4 AND declared IN ('need_human','block','need_help','need_decision')", [chosen, author, id, n])?
-    Ok(card_ts)
+    Ok((card_ts, matched_label, matched_id))
   })
+  match (r, hooks) {
+    (Ok((card_ts, label, _)), Some(h)) if card_ts != "" =>
+    h.emit(host_plugins::HookEvent::{ ..host_plugins::hook_event("card.answered", now_ms), card_thread: tid_i64, card_n: n_i64, option: label })
+    _ => ()
+  }
+  r
 }
 
-fn close_card(w : World, db : sql_db::Db, thread : String, body : String, viewer : String, owner : Option[TurnOwner] = None, role : String = "owner", ws : Option[String] = None) -> host_http::Reply {
+fn close_card(w : World, db : sql_db::Db, thread : String, body : String, viewer : String, owner : Option[TurnOwner] = None, role : String = "owner", ws : Option[String] = None, hooks : Option[HookFeed] = None) -> host_http::Reply {
   let tid_i64 = match sql_db::parse_int64_strict(thread) { Some(n) if n>0L => n; _ => return reply(400,"invalid thread") }
   let id = sql_db::int64_to_json(tid_i64)
-  let args = match ChooseCard::from_json(body) { Ok(j) => j; Err(e) => return reply(400,e) }
-  let n = sql_db::int64_to_json(args.n)
-  let label = args.option.trim()
-  if label == "" { return reply(400,"missing option") }
+  let parsed = match base_codec::json_parse(body) { Ok(j) => j; Err(_) => return reply(400,"invalid JSON") }
+  let n_i64 = match base_codec::json_get(parsed,"n") {
+    Some(Num(v,_)) if v >= 1.0 && v.to_int64().to_double() == v => v.to_int64()
+    _ => return reply(400,"invalid n")
+  }
+  let n = sql_db::int64_to_json(n_i64)
+  let label = match base_codec::json_get(parsed,"option") { Some(Str(s)) => s.trim(); _ => "" }
+  let option_id = match base_codec::json_get(parsed,"optionId") { Some(Str(x)) if x.trim() != "" => Some(x.trim()); _ => None }
+  if label == "" && option_id is None { return reply(400,"missing option") }
   // (a part's own card, the managed MCP servers' (`mcpServer`): who may choose on it is the part's to say, marks.ts)
   let mcp_card : Option[(McpServers, base_codec::Json, String)] = match owner {
     Some(o) => match o.mcp {
@@ -141,18 +430,51 @@ fn close_card(w : World, db : sql_db::Db, thread : String, body : String, viewer
     Some((m,c,ts)) => match m.may(c,role,ws,tid_i64,ts) { Some(why) => return reply(403,base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(why))]))); None => () }
     None => ()
   }
-  let r = close_card_in_tx_db(db, tid_i64, args.n, label, viewer, clock_now_ms(w))
+  let move_card : Option[(base_codec::Json, String)] = match owner {
+    Some(_) => match db.first("SELECT card, ts FROM entries WHERE thread=?1 AND n=?2 AND kind='message'", [id, n]) {
+      Ok(Some(r)) => match base_codec::json_parse(text_column(r, "card")) {
+        Ok(c) if base_codec::json_get(c, "move") is Some(Obj(_)) => Some((c, text_column(r, "ts")))
+        _ => None
+      }
+      _ => None
+    }
+    None => None
+  }
+  match (move_card, owner) {
+    (Some((c, ts)), Some(o)) => match move_card_may(o.data, c, role, ws, tid_i64, ts) { Some(why) => return reply(403, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(why))]))); None => () }
+    _ => ()
+  }
+  let r = close_card_in_tx_db_matched(db, tid_i64, n_i64, label, viewer, clock_now_ms(w), option_id, hooks=hooks)
   match r {
-    Ok(card_ts) => {
+    Ok((card_ts, kept_label, matched_id)) => {
       match (mcp_card, owner) {
         (Some((m,c,ts)),Some(o)) if card_ts != "" => {
-          let option_id = match base_codec::json_parse(body) { Ok(b) => match base_codec::json_get(b,"optionId") { Some(Str(x)) if x.trim() != "" => Some(x.trim()); _ => None }; Err(_) => None }
-          m.chosen(w,db,o.data,c,viewer,label,tid_i64,ts,option_id)
+          m.chosen(w,db,o.data,c,viewer,kept_label,tid_i64,ts,matched_id)
           o.inbox_changed = true
         }
         _ => ()
       }
+      match (move_card, owner) {
+        (Some((c, ts)), Some(o)) if card_ts != "" => {
+          let lang = host_upkeep::config_lang(w, o.data)
+          if move_card_chosen(
+            o.data, lang, c, viewer, kept_label, tid_i64, ts, matched_id,
+            fn(sess : String, text : String) -> Unit { notify_session(w, db, sess, text) },
+            fn(ws_id : String, to_id : String, to_name : String, sess : String, by : String, wait_busy : Bool) -> Result[Unit, String] {
+              match o.moves {
+                Some(m) => m.confirm_whole_later(ws_id, to_id, to_name, sess, by, wait_busy=wait_busy)
+                None => Err("mover not available")
+              }
+            },
+          ) {
+            o.inbox_changed = true
+          }
+        }
+        _ => ()
+      }
       if card_ts != "" {
+        // (in a connect plugin's thread its plugin is told the choice: plugin_connect_peer.pion)
+        match owner { Some(o) => plugin_card_answered(db, home_workspace(w, o.data).unwrap_or(""), tid_i64, n_i64, kept_label); None => () }
         match owner {
           Some(o) => group_notify_card_ended(o.group_bridge, db, home_workspace(w, o.data).unwrap_or(""), tid_i64, card_ts)
           None => ()
@@ -164,11 +486,80 @@ fn close_card(w : World, db : sql_db::Db, thread : String, body : String, viewer
   }
 }
 
-fn choices(db : sql_db::Db, key : base_codec::Json) -> Result[(String,Array[Map[String,base_codec::Json]]),String] {
+fn resolve_choice_author(
+  viewer : String,
+  resolve_author : Option[(String) -> Result[Option[String], String]],
+) -> String {
+  if viewer == "" { return "" }
+  match resolve_author {
+    Some(f) => match f(viewer) {
+      Ok(Some(name)) if name != "" => name + " (" + viewer + ")"
+      _ => viewer
+    }
+    None => viewer
+  }
+}
+
+fn choices(
+  db : sql_db::Db,
+  key : base_codec::Json,
+  now_ms : Int64,
+  resolve_author : Option[(String) -> Result[Option[String], String]] = None,
+) -> Result[(String, Array[Map[String, base_codec::Json]]), String] {
   let has_idx = match db.has_schema("index", "card_choices_untold") { Ok(b) => b; Err(_) => false }
   let sql = if has_idx { UNTOLD_CARD_CHOICES_SQL } else { UNTOLD_CARD_CHOICES_FALLBACK_SQL }
-  let rows = match db.all(sql,[key]) { Ok(xs) => xs; Err(e) => return Err(e.message) }
-  let text = StringBuilder()
-  for row in rows { text.write_string("<card-choice>"+text_column(row,"viewer")+" chose "+text_column(row,"option")+"</card-choice>\n") }
-  Ok((text.to_string(),rows))
+  let rows = match db.all(sql, [key]) { Ok(xs) => xs; Err(e) => return Err(e.message) }
+  if rows.length() == 0 {
+    return Ok(("", rows))
+  }
+  let items : Array[station_drivers::CardChoiceInput] = []
+  for row in rows {
+    let tid = sql_db::row_val(row, "thread")
+    let n_val = sql_db::row_val(row, "n")
+    let where_opt : Option[(String, String)] = match db.first("SELECT channel, thread_ts FROM threads WHERE id = ?1", [tid]) {
+      Ok(Some(tr)) => Some((text_column(tr, "channel"), text_column(tr, "thread_ts")))
+      _ => None
+    }
+    let question_opt : Option[String] = match db.first("SELECT text FROM entries WHERE thread = ?1 AND n = ?2 AND kind = 'message'", [tid, n_val]) {
+      Ok(Some(pr)) => match sql_db::row_val(pr, "text") { Str(s) => Some(s); _ => None }
+      _ => None
+    }
+    let ts_opt : Option[String] = match sql_db::row_val(row, "ts") { Str(s) => Some(s); _ => None }
+    let at_ms = int_column(row, "at")
+    let by = resolve_choice_author(text_column(row, "viewer"), resolve_author)
+    items.push(station_drivers::CardChoiceInput::{
+      where: where_opt,
+      ts: ts_opt,
+      question: question_opt,
+      by: by,
+      option: text_column(row, "option"),
+      at: at_ms,
+    })
+  }
+  Ok((station_drivers::format_card_choices(items, now_ms), rows))
+}
+
+fn prepare_and_format_choices(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  keyarg : base_codec::Json,
+  row_connect : String,
+  row_ws : String,
+  now_ms : Int64,
+) -> Result[Option[(String, Array[Map[String, base_codec::Json]])], String] {
+  if owner.data != "" && row_connect != "" {
+    if remote_meta_prepare_choices(db, keyarg, owner.stop, owner.data, row_ws, row_connect, owner.box) {
+      return Ok(None)
+    }
+  }
+  // Pure in-memory cache lookup on the sessions actor (zero disk or network I/O).
+  let choice_lookup : Option[(String) -> Result[Option[String], String]] = if owner.data != "" && row_connect != "" {
+    Some(fn(u : String) -> Result[Option[String], String] {
+      Ok(remote_meta_cache_get_user_name(row_connect, u))
+    })
+  } else {
+    None
+  }
+  let res = choices(db, keyarg, now_ms, resolve_author=choice_lookup)?
+  Ok(Some(res))
 }

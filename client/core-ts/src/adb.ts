@@ -104,6 +104,7 @@ export type AdbEnv = {
   runner: Runner;
   store: Store;
   mesh: () => Effect.Effect<Mesh, CoreError>;
+  hubRouted?: (station: StationAddr) => boolean;
   credentials: (workspace: string) => CredentialSource;
   /// The relays a workspace has of its own, the ways it turned off (`Mesh.link`).
   relays: (workspace: string) => string[];
@@ -1204,6 +1205,15 @@ export class Adb {
     })));
   }
 
+  /// Every station of `sub`'s read of their lock (none skipped for the Hub carrying it), then what it lets this phone
+  /// lend for said again.
+  #readPersonalWhole(sub: string): void {
+    this.#env.runner.fork(Effect.ensuring(Effect.ignore(this.#env.personal.refresh(sub), { log: "Unhandled", message: "personal lock read for a grant" }), Effect.sync(() => {
+      this.#recheck();
+      this.#sync();
+    })));
+  }
+
   #keepRevoked(): void {
     const now = this.#env.host.nowMs() / 1000;
     for (const [id, until] of this.#revoked) if (until <= now) this.#revoked.delete(id);
@@ -1234,18 +1244,31 @@ export class Adb {
     const effectiveCap = this.#stationGrants.capabilityFor(station, capOrGen, expectedSub);
     if (effectiveCap === null || !effectiveCap.isValid()) return;
     this.#retold.told(station, "adb-grant", d, effectiveCap.wsAuthGen);
+    const hadGrant = this.hasActiveGrant(station);
+    const wasGranted = this.#grantsOf(station)?.get(d.id)?.status === "granted";
     if (!this.#stationGrants.putGrant(effectiveCap, station, d)) return;
+    // (a grant of a station the Hub carries asked for or given: a decision the person's own lock makes, whose stations
+    // are not read for a stream opening any more, every one of them read now, not only the one that wants it lent)
+    if (effectiveCap.sub !== null && this.#env.hubRouted?.(StationAddr.parse(station)) === true &&
+      ((!hadGrant && this.hasActiveGrant(station)) || (!wasGranted && d.status === "granted"))) this.#readPersonalWhole(effectiveCap.sub);
     this.#keep();
     this.#sync();
   }
 
   /// A station's grants read whole, as it is reached (one from before grants answers with none).
-  readGrants(station: string): Effect.Effect<void, CoreError> {
-    return Effect.suspend(() => {
+  readGrants(station: string, background = false): Effect.Effect<void, CoreError> {
+    return Effect.gen({ self: this }, function* () {
       const cap = this.#stationGrants.capability(station);
+      // (the person's own lock as it is reached, what it lets this phone lend for: asked of the one judgement of a
+      // background read, `views/lock.ts` `backgroundRead`, as Pion's station opening asks `personal_read_soon`: of a
+      // station the Hub carries, nothing dialed but for a grant of it live or the lock or vaults shown, the cloud's
+      // word asked once a run over HTTPS)
+      const hubRouted = this.#env.hubRouted?.(StationAddr.parse(station)) === true;
       if (cap !== null && cap.sub !== null) this.#readPersonal(cap.sub, station);
+      // Hub streams already carry grant changes. A held grant still needs the iroh snapshot and revocation check.
+      if (background && !this.hasActiveGrant(station) && hubRouted) return;
       const read = this.#retold.asked();
-      return Effect.map(Effect.orElseSucceed(this.#legacy.askAt(station, { op: "grants" }), () => null), (r) => {
+      yield* Effect.map(Effect.orElseSucceed(this.#legacy.askAt(station, { op: "grants" }), () => null), (r) => {
         if (cap === null || cap.sub === null || !cap.isValid()) return;
         const list = Array.isArray((r as J)?.grants) ? ((r as J).grants as J[]) : null;
         if (list === null) return;
@@ -1261,6 +1284,14 @@ export class Adb {
         this.#sync();
       }).pipe(Effect.ensuring(Effect.sync(() => this.#retold.over(read))));
     });
+  }
+
+  hasActiveGrant(station: string): boolean {
+    const now = this.#env.host.nowMs() / 1000;
+    for (const grant of this.#grantsOf(station)?.values() ?? []) {
+      if (!this.#revoked.has(grant.id) && (grant.status === "pending" || (grant.status === "granted" && (grant.exp ?? 0) > now))) return true;
+    }
+    return false;
   }
 
   /// The grants live now and the requests waiting, every station's: `{station, id, chat, reason, status, scope, exp}`.
@@ -1379,6 +1410,19 @@ export class Adb {
   touched(): void {
     seenOf(this.#env.store).touch();
     if (this.#pendingRevokes.size > 0) this.#recheck();
+    // (the lock moved on, by a station's word or the cloud's: what it no longer lets this phone lend for stops now)
+    this.#stopUnwanted();
+  }
+
+  /// The lends no grant holds for any more stopped (none begun: `#sync` does that).
+  #stopUnwanted(): void {
+    if (this.#lends.size === 0) return;
+    const wanted = this.#ports === null || !this.#on || !this.#env.lends() ? [] : this.wanted();
+    for (const [station, lend] of this.#lends) {
+      if (wanted.includes(station)) continue;
+      this.#env.runner.fork(Effect.ignore(lend.run({ kind: "stop" }), { log: "Unhandled", message: "debugging lend stopped" }));
+      this.#lends.delete(station);
+    }
   }
 
   deviceTold(): void {

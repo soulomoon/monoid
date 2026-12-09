@@ -773,6 +773,60 @@ each("a_view_brings_its_frames_with_their_bytes_and_takes_acks_key_frames_and_in
   await host.settle();
   said(host, log);
   assert.equal(log.find((m) => m.id === 10)?.error?.code, "invalid_params");
+  // A phone's size, upright or turned, on a Mac (its helper's own display), at the rate asked; 60 or 120 alone, and
+  // nothing under 360 a side.
+  call(core, ui, 30, "screen.input", { view: "v", input: { t: "resolution", width: 390, height: 844, hz: 120 } });
+  await host.settle();
+  assert.deepEqual(v!.got.at(-1), { input: { t: "resolution", width: 390, height: 844, hz: 120 } });
+  call(core, ui, 31, "screen.input", { view: "v", input: { t: "resolution", width: 844, height: 390, hz: 60 } });
+  await host.settle();
+  assert.deepEqual(v!.got.at(-1), { input: { t: "resolution", width: 844, height: 390, hz: 60 } });
+  for (const [id, bad] of [[32, { width: 359, height: 800 }], [33, { width: 390, height: 844, hz: 90 }], [34, { width: 390, height: 844, hz: "120" }], [35, { width: 16385, height: 844 }]] as const) {
+    call(core, ui, id, "screen.input", { view: "v", input: { t: "resolution", ...bad } });
+    await host.settle();
+    said(host, log);
+    assert.equal(log.find((m) => m.id === id)?.error?.code, "invalid_params", JSON.stringify(bad));
+  }
+  // The Mac's privacy curtain: put up and down with the input it takes, said while driving it.
+  call(core, ui, 36, "screen.input", { view: "v", input: { t: "curtain", on: true } });
+  await host.settle();
+  assert.deepEqual(v!.got.at(-1), { input: { t: "curtain", on: true } });
+  call(core, ui, 37, "screen.input", { view: "v", input: { t: "curtain", on: "yes" } });
+  await host.settle();
+  said(host, log);
+  assert.equal(log.find((m) => m.id === 37)?.error?.code, "invalid_params");
+  v!.send(stateFrame({ curtain: { on: true } }));
+  await host.settle();
+  said(host, log);
+  assert.deepEqual(lastState(log, 1).curtain, { on: true });
+  assert.equal(lastState(log, 1).curtainEnded, undefined);
+  v!.send(stateFrame({ curtain: { on: false, reason: "nonsense" } }));
+  await host.settle();
+  said(host, log);
+  assert.deepEqual(lastState(log, 1).curtain, { on: false }, "a reason not known left out");
+  // Its helper refusing to put it up: said down, counted once.
+  v!.send(stateFrame({ curtain: { on: false, reason: "refused" } }));
+  await host.settle();
+  said(host, log);
+  assert.deepEqual(lastState(log, 1).curtain, { on: false, reason: "refused" });
+  assert.equal(lastState(log, 1).curtainRefused, 1);
+  v!.send(stateFrame({ curtain: { on: true } }));
+  await host.settle();
+  // Esc twice on the Mac: said once by its count, then the view only looks and the curtain goes with its driving.
+  v!.send(stateFrame({ curtain: { on: false, reason: "escape" } }));
+  await host.settle();
+  said(host, log);
+  assert.deepEqual(lastState(log, 1).curtain, { on: false, reason: "escape" });
+  assert.equal(lastState(log, 1).curtainEnded, 1);
+  v!.send(stateFrame({ curtain: null }));
+  await host.settle();
+  said(host, log);
+  assert.equal(lastState(log, 1).curtain, undefined, "gone as the station says none");
+  assert.equal(lastState(log, 1).curtainEnded, 1, "the count stays");
+  v!.send(stateFrame({ curtain: { on: true } }));
+  await host.settle();
+  said(host, log);
+  assert.deepEqual(lastState(log, 1).curtain, { on: true });
   // A page's passkey sign-in, said to a view that drives it; answered with what this device signed, or why not.
   const passkey = { id: "3", host: "github.com", rpId: "github.com", clientData: '{"type":"webauthn.get"}', allow: ["CQk"], userVerification: "required" };
   v!.send(stateFrame({ passkey }));
@@ -950,10 +1004,24 @@ each("another_size_asked_opens_the_view_again_with_it_the_stream_before_kept_unt
   await host.settle();
   assert.equal(views.length, 4);
   assert.equal("fps" in views[3]!.ask || "quality" in views[3]!.ask, false);
+  // Updating and clearing browser viewport fit via screen.bounds reopens with the new/cleared fit.
+  call(core, ui, 7, "screen.bounds", { view: "v", maxWidth: 1280, maxHeight: 720, fit: { width: 844, height: 390, scale: 3 } });
+  await host.settle();
+  assert.equal(views.length, 5);
+  assert.deepEqual(views[4]!.ask.fit, { width: 844, height: 390, scale: 3 });
+  // Same fit again: no reopen.
+  call(core, ui, 8, "screen.bounds", { view: "v", maxWidth: 1280, maxHeight: 720, fit: { width: 844, height: 390, scale: 3 } });
+  await host.settle();
+  assert.equal(views.length, 5);
+  // Clearing fit with null reopens without fit (desktop viewport).
+  call(core, ui, 9, "screen.bounds", { view: "v", maxWidth: 1280, maxHeight: 720, fit: null });
+  await host.settle();
+  assert.equal(views.length, 6);
+  assert.equal("fit" in views[5]!.ask, false);
   // Input goes to the new stream.
   call(core, ui, 4, "screen.input", { view: "v", input: { t: "text", text: "x" } });
   await host.settle();
-  assert.deepEqual(views[3]!.got, [{ input: { t: "text", text: "x" } }]);
+  assert.deepEqual(views[5]!.got, [{ input: { t: "text", text: "x" } }]);
   said(host, log);
   const all = states(log, 1);
   assert.equal(all.slice(all.findIndex((s: J) => s.phase === "live")).some((s: J) => s.phase !== "live"), false, "the last frame stays: no connecting in between");
@@ -1082,6 +1150,11 @@ each("a_view_taken_by_another_says_who_once_and_one_that_takes_it_says_whose_vie
   said(host, log);
   s = lastState(log, 1);
   assert.deepEqual([s.control, s.took, s.tookFrom, s.taken], [true, 1, ["Bob"], 1]);
+  // A Mac's curtain, said while driving it, goes with the stream: the view's own reopen hears it anew.
+  views[1]!.send(stateFrame({ curtain: { on: true } }));
+  await host.settle();
+  said(host, log);
+  assert.deepEqual(lastState(log, 1).curtain, { on: true });
   // Its ask spent: the view's own reopen (its link went) asks as any, never taking it back by itself.
   views[1]!.end();
   await host.settle();
@@ -1091,11 +1164,20 @@ each("a_view_taken_by_another_says_who_once_and_one_that_takes_it_says_whose_vie
   // Taken by the viewer on another device: unnamed; by an agent: as the agent. Each a take of its own.
   views[2]!.send(stateFrame({ title: "t", control: true }));
   await host.settle();
+  said(host, log);
+  assert.equal(lastState(log, 1).curtain, undefined, "not said by the stream opened again yet");
+  views[2]!.send(stateFrame({ curtain: { on: true } }));
+  await host.settle();
   views[2]!.send(stateFrame({ control: false, takenBy: "A@x.com" }));
   await host.settle();
   said(host, log);
   s = lastState(log, 1);
   assert.deepEqual([s.taken, s.takenBy, s.took], [2, [], 1]);
+  assert.equal(s.curtain, undefined, "a driver's alone: gone as it only looks");
+  views[2]!.send(stateFrame({ curtain: { on: true } }));
+  await host.settle();
+  said(host, log);
+  assert.equal(lastState(log, 1).curtain, undefined, "never said to a view that only looks");
   call(core, ui, 3, "screen.control", { view: "v", control: true });
   await host.settle();
   views[3]!.send(stateFrame({ title: "t", control: true }));

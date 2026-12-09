@@ -12,6 +12,7 @@
 import "base_codec"
 import "effect"
 import "i18n"
+import "present"
 import "protocol"
 import "sql"
 import "store"
@@ -29,6 +30,7 @@ pub struct JobsKeptState {
   // what a card's read last came to (`link.errors`): its station's status, or none where it was not answered, and the
   // `authGen` it came in (one of another counts for nothing)
   errors : Map[String, (Option[Int], protocol::CoreError, Int)]
+  resumed_jobs_read : Map[String, Bool]
   mut epoch : Int64
   station_epochs : Map[String, Int64]
 }
@@ -40,6 +42,7 @@ pub fn JobsKeptState::new() -> JobsKeptState {
     steps: 0,
     asked: Map::new(),
     errors: Map::new(),
+    resumed_jobs_read: Map::new(),
     epoch: 0L,
     station_epochs: Map::new(),
   }
@@ -52,12 +55,14 @@ pub fn JobsKeptState::clear(self : JobsKeptState) -> Unit {
   self.pruning = false
   self.asked.clear()
   self.errors.clear()
+  self.resumed_jobs_read.clear()
   self.epoch += 1L
 }
 
 /// Stations let go of: their cards' reads and answers with them.
 pub fn JobsKeptState::drop_stations(self : JobsKeptState, stations : Array[String]) -> Unit {
   for st in stations {
+    self.resumed_jobs_read.remove(st)
     let e = match self.station_epochs.get(st) { Some(v) => v; None => 0L }
     self.station_epochs.set(st, e + 1L)
     let prefix = st + "\n"
@@ -98,7 +103,37 @@ fn ClientCore::wire_jobs_kept(self : ClientCore, events : StationEvents) -> Unit
   events.closed_jobs = self.jobs_kept.count
   events.job_shown = fn(st : String, id : String) -> Bool { self.job_shown(st, id) }
   let st = events.station
-  events.on_jobs_listed = fn() -> Unit { self.job_unheld(st, None) }
+  // (a session's detail a job's event changed: what shows it told again, its chat's and its card's: `#tellSession`)
+  events.on_job_detail = fn(key : String) -> Unit { self.transcript_touch(st, key) }
+  // (an event of what its searches find: those shown asked again, `sync.ts:2826` `#searchStale`)
+  events.on_searched = fn() -> Unit { self.search_station_changed(st) }
+  events.on_jobs_listed = fn() -> Unit {
+    if !self.db.is_read_only() {
+      let _ = self.db.run(
+        "INSERT INTO list (station, list, confirmed, rev) VALUES (?, 'jobs', NULL, 1) ON CONFLICT (station, list) DO UPDATE SET rev = rev + 1",
+        params=[base_codec::json_str(st)],
+      )
+    }
+    self.job_unheld(st, None)
+    self.jobs_link_moved(st)
+  }
+}
+
+fn ClientCore::jobs_listed_in_db(self : ClientCore, st : String) -> Bool {
+  match self.db.all("SELECT 1 FROM list WHERE station = ? AND list = 'jobs'", params=[base_codec::json_str(st)]) {
+    sql::SqlResult::Ok(rows) => rows.length() > 0
+    sql::SqlResult::Err(_) => false
+  }
+}
+
+pub fn ClientCore::jobs_stream_opened(self : ClientCore, st : String, resumed : Bool) -> Unit {
+  if resumed && self.jobs_listed_in_db(st) {
+    self.jobs_kept.resumed_jobs_read.set(st, true)
+    self.job_unheld(st, None)
+    self.jobs_link_moved(st)
+  } else {
+    self.jobs_kept.resumed_jobs_read.remove(st)
+  }
 }
 
 /// The account's count of jobs over lets them go as it fills: armed as the core is made and as it starts, disarmed as
@@ -201,6 +236,26 @@ fn ClientCore::jobs_ensure_log_numbers(self : ClientCore, p : JobsPrune, from : 
     Some(next) => effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
       self.jobs_ensure_log_numbers(p, next)
     })
+    None => self.jobs_backfill_slack_said(p)
+  }
+}
+
+/// Resumable background `slack_said` `bot`/`group`/`comma` backfill, one session per turn after deferred indexes.
+fn ClientCore::jobs_backfill_slack_said(self : ClientCore, p : JobsPrune) -> Unit {
+  if !self.jobs_prune_current(p) {
+    self.jobs_prune_finish(p)
+    return
+  }
+  match store::slack_said_backfill_step(p.db, slack_read_item) {
+    Some((st, sess, changed)) => {
+      if changed {
+        self.transcripts.slack_touched.set(tk(st, sess), (st, sess))
+        self.transcripts.drop_slack_said_cache(tk(st, sess))
+      }
+      effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
+        self.jobs_backfill_slack_said(p)
+      })
+    }
     None => self.jobs_prune_step(p, 0L)
   }
 }
@@ -235,7 +290,7 @@ pub fn ClientCore::job_asked(self : ClientCore, st : String, id : String) -> Boo
 /// answer; one being read is not asked again.
 pub fn ClientCore::job_unheld(self : ClientCore, st : String, id : Option[String]) -> Unit {
   let jobs_read = match self.station_events(st) {
-    Some(ev) => ev.has_authoritative_jobs()
+    Some(ev) => ev.has_authoritative_jobs() || self.jobs_kept.resumed_jobs_read.get(st) == Some(true)
     None => false
   }
   if !jobs_read || self.station_transport_of(st).is_none() || !self.station_read_open(st) {
@@ -344,6 +399,10 @@ fn ClientCore::job_told(self : ClientCore, st : String, id : String) -> Unit {
 /// A station's link moved (up, down, let go of): its cards with nothing held told again, a card waiting on it saying it
 /// is down at once (`topics.ts` `LINKED`'s `job`).
 pub fn ClientCore::jobs_link_moved(self : ClientCore, st : String) -> Unit {
+  match self.station_links.get(st) {
+    Some(seen) if seen.state != "online" => self.jobs_kept.resumed_jobs_read.remove(st)
+    _ => ()
+  }
   self.push_subs_where(fn(t : protocol::Topic) -> Bool {
     t.name == "job" && self.job_station_is(topic_text(t, "station"), st) && store::job_held(self.db, st, topic_text(t, "id")).is_none()
   })
@@ -360,7 +419,11 @@ fn ClientCore::evaluate_job_topic(self : ClientCore, id : Int64, topic : protoco
     None => ()
   }
   match store::job_held(self.db, st, jid) {
-    Some(j) => return Some(protocol::CoreEvent::Value(id, j, None))
+    Some(j) => {
+      let clock = self.station_clock()
+      let shown = present::as_shaped("Job", present::present_times(present::job_shown(j, clock), clock))
+      return Some(protocol::CoreEvent::Value(id, shown, None))
+    }
     None => ()
   }
   let name = self.station_display_name(st)
@@ -388,7 +451,11 @@ fn ClientCore::evaluate_job_topic(self : ClientCore, id : Int64, topic : protoco
     Some((_, e)) => return Some(protocol::CoreEvent::Err(id, e))
     None => ()
   }
-  if ev.has_authoritative_jobs() {
+  let online_now = match self.station_links.get(st) {
+    Some(seen) => seen.state == "online"
+    None => self.station_transport_of(st).is_some()
+  }
+  if ev.has_authoritative_jobs() || self.jobs_kept.resumed_jobs_read.get(st) == Some(true) || (!online_now && self.jobs_listed_in_db(st)) {
     return Some(protocol::CoreEvent::Err(id, gone))
   }
   Some(protocol::CoreEvent::Waiting(id))
@@ -402,5 +469,38 @@ fn ClientCore::job_topic_shown(self : ClientCore, topic : protocol::Topic) -> Un
   if st.length() == 0 || jid.length() == 0 {
     return
   }
-  self.job_unheld(st, Some(jid))
+  if !self.station_read_open(st) || store::job_held(self.db, st, jid).is_some() {
+    return
+  }
+  match self.station_events(st) {
+    Some(ev) if ev.has_authoritative_jobs() => self.job_unheld(st, Some(jid))
+    Some(_) => match self.station_sync(st) {
+      Some(sy) => {
+        // The shown card raises the station's list ahead of its background history.
+        let _ = self.rt.fork_quiet_named("jobs-card-list:" + st, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+          if !self.job_shown(st, jid) {
+            done(effect::Exit::Succeeded(()))
+            return
+          }
+          sy.fetch_jobs_k(effect::priority_focused(), fn(_ : effect::Exit[Int]) -> Unit {
+            done(effect::Exit::Succeeded(()))
+          })
+        })
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::job_topic_hidden(self : ClientCore, topic : protocol::Topic) -> Unit {
+  let st = self.membership.canonicalize(topic_text(topic, "station"), fallback_ws=self.workspace)
+  for sub in self.router.active_subs_snapshot() {
+    let t = sub.1
+    if t.name == "job" && self.job_station_is(topic_text(t, "station"), st) { return }
+  }
+  match self.station_sync(st) {
+    Some(sy) => sy.jobs_prioritize(false)
+    None => ()
+  }
 }

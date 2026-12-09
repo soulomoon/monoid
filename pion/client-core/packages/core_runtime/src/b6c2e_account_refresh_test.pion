@@ -1,0 +1,114 @@
+// accounts.test.ts: the runtime shares a refresh, releases a silent request and retries without forgetting the account.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sync"
+
+test "B6c-2e OAuth refresh sends only a request ID and authorizes with the refresh token" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":20,\"call\":\"auth.refresh\",\"params\":{}}")
+  let url = IT_ORIGIN + "/v1/auth/refresh"
+  match rcc_take(h, "POST", url) {
+    Some(req) => {
+      rcw_must(call_header(req, "authorization") == "Bearer ref-a", "refresh bearer")
+      let body = req.bytes.unwrap_or(Bytes::new(0))
+      match base_codec::json_parse(bytes_to_str(body)) {
+        base_codec::JsonParseResult::Ok(base_codec::Json::Obj(fields)) => {
+          rcw_must(fields.length() == 1 && fields[0].0 == "request_id", "refresh request contains only the request ID")
+          match fields[0].1 {
+            base_codec::Json::Str(id) => {
+              rcw_must(id.length() == 26, "a ULID request ID")
+              for i in 0..<id.length() {
+                rcw_must("0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(id.slice(i, i + 1)), "Crockford base32")
+              }
+            }
+            _ => panic("no request ID")
+          }
+        }
+        _ => panic("refresh body is not an object")
+      }
+      h.reply(req, 503, "{}")
+    }
+    None => panic("no refresh request")
+  }
+  rcw_must(emitted("\"id\":20,\"error\"") == 1 && ac_disk().contains("\"ref-a\""), "503 keeps the account")
+}
+
+test "B6c-2e a silent OAuth refresh expires for both callers, and the next request rotates the token" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  let url = IT_ORIGIN + "/v1/auth/refresh"
+  send(h, sess, "{\"id\":21,\"call\":\"auth.refresh\",\"params\":{}}")
+  send(h, sess, "{\"id\":22,\"call\":\"auth.refresh\",\"params\":{}}")
+  rcw_must(h.fetches_of(url) == 1, "both callers share one HTTP request")
+  let silent = match h.take_fetch(url) { Some(c) => c; None => panic("no initial refresh") }
+  let _ = h.rt.advance(59999)
+  let _ = h.rt.run_ready()
+  rcw_must(emitted("\"id\":21") == 0 && emitted("\"id\":22") == 0, "waiting before the deadline")
+  let _ = h.rt.advance(1)
+  let _ = h.rt.run_ready()
+  rcw_must(emitted("\"id\":21,\"error\"") == 1 && emitted("\"id\":22,\"error\"") == 1, "both callers fail at the deadline")
+  rcw_must(ac_disk().contains("\"ref-a\""), "the account is still signed in")
+  send(h, sess, "{\"id\":23,\"call\":\"auth.refresh\",\"params\":{}}")
+  let next = match h.take_fetch(url) { Some(c) => c; None => panic("the next refresh never ran") }
+  h.reply(silent, 401, "{\"error\":\"invalid_session\"}")
+  h.reply(next, 200, "{\"subject\":\"u-a\",\"email\":\"alice@example.com\",\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_at\":2900000000}")
+  rcw_must(emitted("\"id\":23,\"ok\"") == 1 && ac_disk().contains("\"new-refresh\""), "retry rotates credentials even after a late refusal")
+}
+
+test "B6c-2e missing authentication parameters are rejected over the ABI" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":75,\"call\":\"auth.begin\",\"params\":{\"redirect_uri\":\"r\"}}")
+  rcw_must(emitted("\"id\":75,\"error\":{\"code\":\"invalid_params\"") == 1 && emitted("return_to") > 0, "auth.begin requires the return target")
+  send(h, sess, "{\"id\":76,\"call\":\"auth.signOut\",\"params\":null}")
+  send(h, sess, "{\"id\":77,\"call\":\"auth.deleteAccount\",\"params\":{}}")
+  rcw_must(emitted("\"id\":76,\"error\":{\"code\":\"invalid_params\"") == 1 &&
+    emitted("\"id\":77,\"error\":{\"code\":\"invalid_params\"") == 1, "account is required")
+}
+
+test "B6c-2e an interrupted refresh waiter leaves rotated tokens in storage" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  let url = IT_ORIGIN + "/v1/auth/refresh"
+  let waiter = h.rt.fork_quiet_named("refresh caller", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    runtime_refresh_account_outcome(sess, "u-a", fn(_ : sync::AccountRefreshOutcome) -> Unit { done(effect::Exit::Succeeded(())) })
+  })
+  let _ = h.rt.run_ready()
+  let pending = match h.take_fetch(url) { Some(c) => c; None => panic("refresh was never started") }
+  waiter.interrupt()
+  let _ = h.rt.run_ready()
+  h.reply(pending, 200, "{\"subject\":\"u-a\",\"email\":\"alice@example.com\",\"access_token\":\"next-access\",\"refresh_token\":\"next-refresh\",\"expires_at\":2900000000}")
+  let _ = h.rt.run_ready()
+  rcw_must(ac_disk().contains("\"next-refresh\"") && ac_disk().contains("\"next-access\"") && h.fetches_of(url) == 0, "the single refresh rotated both tokens after its waiter was interrupted")
+}
+
+test "B6c-2e the doing subscription follows an open Cloud write and ignores a read" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":280,\"subscribe\":{\"topic\":\"doing\"}}")
+  let initial = emitted_view(280L)
+  rcw_must(protocol::json_equal(initial, base_codec::json_obj([("doing", base_codec::json_arr([]))])), "doing starts empty")
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":281,\"call\":\"loginSession.revoke\",\"params\":{\"account\":\"u-a\",\"id\":\"s-b\",\"accessToken\":\"do-not-show\"}}")
+  send(h, sess, "{\"id\":282,\"call\":\"prefs.get\",\"params\":{}}")
+  let pending = emitted_view(280L, initial)
+  let rows = match base_codec::json_get(pending, "doing") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => panic("no doing view")
+  }
+  rcw_must(rows.length() == 1 && opt_str_param(rows[0], "call") == Some("loginSession.revoke"), "only the Cloud write is under way")
+  let params = base_codec::json_get(rows[0], "params").unwrap_or(base_codec::Json::Null)
+  rcw_must(opt_str_param(params, "account") == Some("u-a") && opt_str_param(params, "id") == Some("s-b") && opt_str_param(params, "accessToken").is_none(), "doing keeps the public parameters only")
+  let revoke = match rcc_take(h, "DELETE", IT_ORIGIN + "/v1/auth/sessions/s-b") {
+    Some(c) => c
+    None => panic("no revoke request")
+  }
+  h.reply(revoke, 200, "{}")
+  let _ = h.rt.advance(REREAD_WAIT_MS)
+  let _ = h.rt.run_ready()
+  rcw_must(protocol::json_equal(emitted_view(280L, initial), initial) && emitted("\"id\":281,\"ok\"") == 1, "doing is empty when the call answers")
+}

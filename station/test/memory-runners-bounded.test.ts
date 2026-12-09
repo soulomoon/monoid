@@ -237,7 +237,7 @@ test("runner candidates and pending changes use the same snapshot", () => {
     const observed = new Proxy(db, { get(target, property) {
       if (property === "prepare") return (sql: string) => {
         const stmt = target.prepare(sql);
-        if (!sql.startsWith("SELECT 1 FROM sandbox_name_meta")) return stmt;
+        if (!sql.includes("FROM sandbox_name_meta")) return stmt;
         return new Proxy(stmt, { get(statement, part) {
           if (part === "get") return (...args: Parameters<typeof stmt.get>) => {
             const result = statement.get(...args);

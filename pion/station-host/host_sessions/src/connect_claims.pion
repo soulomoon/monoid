@@ -1,6 +1,8 @@
 import "base_codec"
+import "host_connects"
 import "host_http"
 import "host_mesh"
+import "host_plugins"
 import "host_runtime"
 import "host_upkeep"
 
@@ -22,9 +24,12 @@ let RETRY_MOST_MS : Int64 = 300000L
 
 // The full stations of `ws` (neither task-only nor a rig, someone's own machine lent for tasks): the only ones that
 // claim a connect, are told claims or asked a directory.
-fn full_stations_in(plane : host_mesh::PlaneInbox, ws : String) -> Array[String] {
+fn full_stations_in(plane : host_mesh::PlaneInbox, ws : String) -> Array[String] { full_station_ids(plane_answer(plane,true,ws)) }
+
+// The full stations a workspace's roster (`PlaneInbox::roster_to`'s answer) names.
+fn full_station_ids(roster : base_codec::Json) -> Array[String] {
   let out : Array[String] = []
-  match base_codec::json_get(plane_answer(plane,true,ws),"stations") {
+  match base_codec::json_get(roster,"stations") {
     Some(Arr(xs)) => {
       for x in xs {
         let rig = match base_codec::json_get(x,"rig") { Some(Null) | None => false; _ => true }
@@ -50,17 +55,24 @@ fn ask_within(plane : host_mesh::PlaneInbox, ws : String, peer : String, request
   match queue.recv_timeout(ms) { Ok(Some(r)) => match r.result { Ok(a) => Some(a.json()); Err(_) => None }; _ => None }
 }
 
-// `connect.directory` asked of `peer`, `ms` at most: one whose answer is not waited for to its end keeps one of that
-// station's ordinary exchanges until it ends, so none is asked again before (None) and those slots stay for a person's
-// requests (a move's `move.open`): retries and roster changes never pile them up.
-fn MoveHandle::ask_directory(self : MoveHandle, plane : host_mesh::PlaneInbox, ws : String, peer : String, request : base_codec::Json, ms : Int64) -> Option[base_codec::Json] {
-  let held = self.unanswered.lock()
-  let still = match held.get(peer) { Some(q) => match q.try_recv() { Err(_) => true; _ => false }; None => false }
-  if !still { let _ = held.remove(peer) }
-  self.unanswered.unlock()
-  if still { return None }
+// `connect.directory` asked of `peer`, `ms` at most: background syncs guard against piling up unanswered calls via
+// `unanswered` and use background peer slots (`ask_background_to`); startup ownership fences (`background=false`)
+// bypass stale background `unanswered` entries and use foreground slots (`ask_to`) so saturated startup background
+// syncs can never prevent an old holder from yielding before starting local connects.
+fn MoveHandle::ask_directory(self : MoveHandle, plane : host_mesh::PlaneInbox, ws : String, peer : String, request : base_codec::Json, ms : Int64, background : Bool = true) -> Option[base_codec::Json] {
+  if background {
+    let held = self.unanswered.lock()
+    let still = match held.get(peer) { Some(q) => match q.try_recv() { Err(_) => true; _ => false }; None => false }
+    if !still { let _ = held.remove(peer) }
+    self.unanswered.unlock()
+    if still { return None }
+  }
   let queue = host_mesh::ReplyQueue::new(1)
-  let _ = plane.ask_to(Some(ws),peer,request,None,host_mesh::Reply::{queue:queue,token:0L,wake:0L})
+  let _ = if background {
+    plane.ask_background_to(Some(ws),peer,request,None,host_mesh::Reply::{queue:queue,token:0L,wake:0L})
+  } else {
+    plane.ask_to(Some(ws),peer,request,None,host_mesh::Reply::{queue:queue,token:0L,wake:0L})
+  }
   match queue.recv_timeout(ms) {
     Ok(Some(r)) => match r.result { Ok(a) => Some(a.json()); Err(_) => None }
     Ok(None) => None
@@ -102,8 +114,15 @@ fn yield_connects(w : World, data : String, box : host_runtime::Mailbox[Request]
   for y in yields {
     let (id,winner) = y
     let entry = match host_upkeep::connect_entry(w,data,id) { Some(e) => e; None => continue }
+    let prev_weixin : Array[host_connects::LiveConnectConfig] = []
+    if field(entry,"kind") == "weixin" {
+      for c in host_connects::read_connects_config_path(data) {
+        if c.id == id && c.kind == "weixin" { prev_weixin.push(c) }
+      }
+    }
     match host_upkeep::connect_yield(w,data,id,winner) {
       Ok(true) => {
+        for wc in prev_weixin { host_connects::cleanup_weixin_state(data,wc) }
         any = true
         let holder = field(winner,"holder")
         if !said_true(winner,"removed") && holder != here {
@@ -160,10 +179,24 @@ fn MoveHandle::refresh_directory(self : MoveHandle, w : World, data : String, pl
 // `pusher`: the station that pushed them as its own (`connect.claim`; "": a directory's).
 fn MoveHandle::merge_claims(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], ws : String, raw : base_codec::Json, pusher : String) -> Result[Unit,String] {
   let (here,home) = here_of(plane)
-  let full = full_stations_in(plane,ws)
+  self.merge_claims_with(w,data,plane,box,ws,raw,pusher,here,home,full_stations_in(plane,ws))
+}
+
+// `merge_claims` with this station's id and home and the workspace's full stations as the caller had them already.
+// Nothing merged with no station id.
+fn MoveHandle::merge_claims_with(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], ws : String, raw : base_codec::Json, pusher : String, here : String, home : String, full : Array[String]) -> Result[Unit,String] {
+  if here == "" { return Err("station identity unavailable") }
   let settled = match self.get("dirLocal") { Arr(xs) => { let out : Array[String] = []; for x in xs { match x { Str(id) => out.push(id); _ => () } }; Some(out) }; _ => None }
   let (won,yields) = host_upkeep::directory_merge_from(w,data,here,home,ws,raw,pusher,fn(s : String) -> Bool { full.contains(s) },settled=settled)?
   if won.length() > 0 { self.dir_changed() }
+  // (a connect plugin of `ws` another station holds now, by these claims or by ones taken in before whose drain was not
+  // done then: ended here before whoever sent them is answered, so that station dials out only once it has)
+  let plugins_yielded = yield_plugin_connects(data, here, ws, host_plugins::STOP_BUDGET_MS)
+  if won.length() > 0 { host_plugins::connects_changed() }
+  // (a connect plugin's another station handed here: this station's to tell, the others take its claim from it alone)
+  let given : Array[base_codec::Json] = []
+  for c in won { if pusher == "" && field(c,"holder") == here && field(prop(c,"known"),"origin") == PLUGIN_ORIGIN { given.push(c) } }
+  if given.length() > 0 { tell_claims(plane,here,given) }
   let yielded = yield_connects(w,data,box,here,home,yields)
   if yields.length() > 0 {
     // (let go: no longer config.json's, so not taken for one a person deleted)
@@ -172,37 +205,94 @@ fn MoveHandle::merge_claims(self : MoveHandle, w : World, data : String, plane :
       _ => ()
     }
   }
+  plugins_yielded?
   yielded
 }
 
 // This station's directory of each workspace it shares with `peer` exchanged with it, `ms` at most each: both merged.
 // True: every page went both ways with every workspace shared with `peer`.
 // One at a time with a station (workspace.ts `#exchange`): asked while one is under way (the fence's thread and the
-// turns' at once), it waits for that one and has its word, never dialing beside it.
-fn MoveHandle::exchange_directory(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], peer : String, ms : Int64) -> Bool {
-  let m = self.exchanging.lock()
-  let waiting = match m.get(peer) {
-    Some(ws) => {
-      let ch : Channel[Bool] = Channel::new(1)
-      ws.push(ch)
-      m.set(peer,ws)
-      Some(ch)
-    }
-    None => { m.set(peer,[]); None }
-  }
-  self.exchanging.unlock()
-  match waiting { Some(ch) => return match ch.recv() { Some(whole) => whole; None => false }; None => () }
-  let whole = self.exchange_directory_now(w,data,plane,box,peer,ms)
-  let m = self.exchanging.lock()
-  let told = m.get(peer).unwrap_or([])
-  let _ = m.remove(peer)
-  self.exchanging.unlock()
-  for ch in told { let _ = ch.send(whole) }
-  self.exchanged(w,peer,whole)
-  whole
+// turns' at once), it waits for that one and has its word, never dialing beside it. If a foreground ownership fence
+// (`background=false`) coalesces onto an in-flight background exchange that fails (e.g. local background peer
+// transport busy), it does not inherit the background failure and immediately retries in the foreground while its
+// deadline budget remains.
+pub fn MoveHandle::exchange_directory(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], peer : String, ms : Int64, background : Bool = true, on_waiter : Option[Channel[Bool]] = None) -> Bool {
+  self.exchange_directory_with_clock(w,data,plane,box,peer,ms,background=background,on_waiter=on_waiter)
 }
 
-fn MoveHandle::exchange_directory_now(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], peer : String, ms : Int64) -> Bool {
+pub fn MoveHandle::exchange_directory_with_clock(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], peer : String, ms : Int64, background : Bool = true, on_waiter : Option[Channel[Bool]] = None, fake_clock : Option[AtomicInt] = None, coalesce_wait_ms : Int64 = 0L) -> Bool {
+  let now_ms = fn() -> Int64 { match fake_clock { Some(c) => c.load().to_int64(); None => clock_now_ms(w) } }
+  let deadline = now_ms() + ms
+  while true {
+    let m = self.exchanging.lock()
+    let mut notify_waiter : Option[Channel[Bool]] = None
+    let waiting = match m.get(peer) {
+      Some(ws) => {
+        let ch : Channel[Int] = Channel::new(1)
+        ws.push(ch)
+        m.set(peer,ws)
+        let wm = self.exchanging_waiter.lock()
+        notify_waiter = wm.get(peer)
+        if notify_waiter.is_some() { let _ = wm.remove(peer) }
+        self.exchanging_waiter.unlock()
+        Some(ch)
+      }
+      None => {
+        m.set(peer,[])
+        match on_waiter {
+          Some(wch) => {
+            let wm = self.exchanging_waiter.lock()
+            wm.set(peer,wch)
+            self.exchanging_waiter.unlock()
+          }
+          None => ()
+        }
+        None
+      }
+    }
+    self.exchanging.unlock()
+    match notify_waiter { Some(wch) => { let _ = wch.send(true) }; None => () }
+    // (one under way waited for no longer than one page of it: not had whole, and asked again)
+    match waiting {
+      Some(ch) => {
+        let wait_ms = if coalesce_wait_ms > 0L {
+          coalesce_wait_ms
+        } else if background {
+          ms + 500L
+        } else {
+          let rem = deadline - now_ms()
+          if rem > 0L { rem } else { 1L }
+        }
+        // Result code: 2 = whole succeeded, 1 = foreground exchange failed, 0 = background exchange failed/timed out.
+        let code = match ch.recv_timeout(wait_ms) { Ok(Some(c)) => c; _ => 0 }
+        if code == 2 { return true }
+        if background || code == 1 { return false }
+        if deadline - now_ms() <= 0L { return false }
+        continue
+      }
+      None => ()
+    }
+    let left = deadline - now_ms()
+    let call_ms = if !background && left > 0L && left < ms { left } else { ms }
+    let whole = self.exchange_directory_now(w,data,plane,box,peer,call_ms,background=background)
+    let code = if whole { 2 } else if !background { 1 } else { 0 }
+    // Update retry state BEFORE releasing `self.exchanging` and waking coalesced waiters so an
+    // earlier failed background exchange cannot overwrite a subsequent foreground retry's `whole=true`.
+    self.exchanged_at(now_ms(),peer,whole)
+    let m = self.exchanging.lock()
+    let told = m.get(peer).unwrap_or([])
+    let _ = m.remove(peer)
+    let wm = self.exchanging_waiter.lock()
+    let _ = wm.remove(peer)
+    self.exchanging_waiter.unlock()
+    self.exchanging.unlock()
+    for ch in told { let _ = ch.send(code) }
+    return whole
+  }
+  false
+}
+
+fn MoveHandle::exchange_directory_now(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], peer : String, ms : Int64, background : Bool = true) -> Bool {
   let (_,home) = here_of(plane)
   let v = self.dir_version()
   let mut whole = true
@@ -219,7 +309,7 @@ fn MoveHandle::exchange_directory_now(self : MoveHandle, w : World, data : Strin
       let (claims,next) = host_upkeep::directory_page(w,data,ws,mine,host_upkeep::PAGE_SIZE)
       let request : Array[(String,base_codec::Json)] = [("method",base_codec::json_str("connect.directory")),("workspace",base_codec::json_str(ws)),("claims",base_codec::json_arr(claims))]
       if asked { request.push(("after",base_codec::json_str(theirs))) }
-      match self.ask_directory(plane,ws,peer,base_codec::json_obj(request),ms) {
+      match self.ask_directory(plane,ws,peer,base_codec::json_obj(request),ms,background=background) {
         Some(a) => {
           // (one not merged, or a let-go it called for that failed: not had whole, and asked again)
           match self.merge_claims(w,data,plane,box,ws,prop(a,"claims"),"") { Err(e) => { io_eprintln(w,"connects: a station's connect directory not merged: " + e); whole = false; break }; Ok(_) => () }
@@ -242,9 +332,12 @@ fn MoveHandle::exchange_directory_now(self : MoveHandle, w : World, data : Strin
 // An exchange with `peer` ended: one that failed asked again by the turns' thread (`retries_due`) `RETRY_MS` later, twice
 // as long each time it fails again (`retry:<peer>`, its wait and when it is due); one whole lets its retry go.
 fn MoveHandle::exchanged(self : MoveHandle, w : World, peer : String, whole : Bool) -> Unit {
+  self.exchanged_at(clock_now_ms(w), peer, whole)
+}
+
+fn MoveHandle::exchanged_at(self : MoveHandle, now : Int64, peer : String, whole : Bool) -> Unit {
   if whole { self.set("retry:" + peer,base_codec::json_null()); return }
   let was = self.get("retry:" + peer)
-  let now = clock_now_ms(w)
   // (one not due yet stays as it is: a failure meanwhile asks nothing sooner)
   match prop(was,"at") { Num(at,_) if at.to_int64() > now => return; _ => () }
   let wait = match prop(was,"wait") { Num(n,_) => if n.to_int64() * 2L < RETRY_MOST_MS { n.to_int64() * 2L } else { RETRY_MOST_MS }; _ => RETRY_MS }
@@ -254,7 +347,7 @@ fn MoveHandle::exchanged(self : MoveHandle, w : World, peer : String, whole : Bo
 }
 
 // The stations whose retry is due asked again (on the turns' thread): when the next is due, or -1 for none.
-fn MoveHandle::retries_due(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request]) -> Int64 {
+fn MoveHandle::retries_due_with(self : MoveHandle, now : Int64, exchange : (String) -> Unit) -> Int64 {
   let m = self.state.lock()
   let peers : Array[String] = []
   for k in m.keys() { if k.starts_with("retry:") { peers.push(k.slice(6,k.length())) } }
@@ -263,14 +356,33 @@ fn MoveHandle::retries_due(self : MoveHandle, w : World, data : String, plane : 
   for p in peers {
     let at = match prop(self.get("retry:" + p),"at") { Num(n,_) => n.to_int64(); _ => continue }
     if self.told_whole(p) { self.set("retry:" + p,base_codec::json_null()); continue }
-    if at <= clock_now_ms(w) { let _ = self.exchange_directory(w,data,plane,box,p,PROBE_MS) }
+    if at <= now { exchange(p) }
     match prop(self.get("retry:" + p),"at") { Num(n,_) if next < 0L || n.to_int64() < next => next = n.to_int64(); _ => () }
   }
   next
 }
 
-// The rosters changed: each full station never told this one's directory, and not waiting for a retry, asked now (only
-// once this station fenced: `dirLocal`).
+fn MoveHandle::retries_due(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request]) -> Int64 {
+  self.retries_due_with(clock_now_ms(w), fn(p : String) -> Unit { let _ = self.exchange_directory(w,data,plane,box,p,PROBE_MS) })
+}
+
+// Whether `peer` is to be asked for an exchange as the rosters change: not told this station's directory as it is now
+// (never, or before it last changed), and not waiting for a retry, which asks it in its time.
+fn MoveHandle::exchange_wanted(self : MoveHandle, peer : String) -> Bool { !self.told_whole(peer) && self.get("retry:" + peer) is Null }
+
+// A peer heard from on any non-directory request that was not told this station's current directory version yet:
+// noted once per `dir_version` for the turns thread to exchange directories (`workspace.ts` heard-from catch-up).
+fn MoveHandle::maybe_note_heard(self : MoveHandle, peer : String, ws : String, method : String) -> Bool {
+  if peer != "" && (self.get("dirLocal") is Arr(_)) && !self.told_whole(peer) && method != "connect.directory" && base_codec::json_stringify(self.get("tried:" + peer)) != self.dir_version().to_string() {
+    self.set("tried:" + peer,base_codec::json_int64(self.dir_version()))
+    self.note("heard:" + peer,ws)
+    return true
+  }
+  false
+}
+
+// The rosters changed: each full station not told this one's directory as it is now, and not waiting for a retry, asked
+// now (only once this station fenced: `dirLocal`).
 fn MoveHandle::rosters_changed(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request]) -> Unit {
   if !(self.get("dirLocal") is Arr(_)) { return }
   let (here,home) = here_of(plane)
@@ -278,7 +390,7 @@ fn MoveHandle::rosters_changed(self : MoveHandle, w : World, data : String, plan
   let asked : Array[String] = []
   for ws in host_upkeep::directory_workspaces(w,data,home) {
     for p in full_stations_in(plane,ws) {
-      if p == here || asked.contains(p) || !(self.get("told:" + p) is Null) || !(self.get("retry:" + p) is Null) { continue }
+      if p == here || asked.contains(p) || !self.exchange_wanted(p) { continue }
       asked.push(p)
       let _ = self.exchange_directory(w,data,plane,box,p,PROBE_MS)
     }
@@ -289,25 +401,34 @@ fn MoveHandle::rosters_changed(self : MoveHandle, w : World, data : String, plan
 // then exchanged with every other station of their workspaces at once, `FENCE_MS` at most: a connect another station took
 // meanwhile let go before it connects here. None answering: it starts as config.json says, never held.
 pub fn MoveHandle::fence(self : MoveHandle, w : World, s : Scope, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request]) -> Unit {
+  self.fence_with_clock(w,s,data,plane,box)
+}
+
+pub fn MoveHandle::fence_with_clock(self : MoveHandle, w : World, s : Scope, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], fake_clock : Option[AtomicInt] = None, coalesce_wait_ms : Int64 = 0L, join_ms : Int64 = FENCE_MS + 500L) -> Unit {
   self.refresh_directory(w,data,plane,box)
   let (here,home) = here_of(plane)
   if here == "" { return }
+  // Stations with local connects (config.json or locally held plugin claims) waiting to start keep foreground
+  // priority during startup fence so saturated background syncs cannot hide a takeover and cause dual-connect.
+  // Stations with no local connects run startup fence in background slots so foreground login/move RPCs stay clear.
+  let foreground = host_upkeep::has_connects(w, data) || host_upkeep::has_held_claims(data, here)
   let peers : Array[String] = []
   for ws in host_upkeep::directory_workspaces(w,data,home) { for p in full_stations_in(plane,ws) { if p != here && !peers.contains(p) { peers.push(p) } } }
   if peers.length() == 0 { return }
   let done : Channel[Bool] = Channel::new(peers.length())
-  for p in peers { spawn(s,fn() -> Unit { let _ = self.exchange_directory(w,data,plane,box,p,FENCE_MS); let _ = done.send(true) }) }
-  for _ in peers { match done.recv_timeout(FENCE_MS + 500L) { Ok(Some(_)) => (); _ => break } }
+  for p in peers { spawn(s,fn() -> Unit { let _ = self.exchange_directory_with_clock(w,data,plane,box,p,FENCE_MS,background=!foreground,fake_clock=fake_clock,coalesce_wait_ms=coalesce_wait_ms); let _ = done.send(true) }) }
+  for _ in peers { match done.recv_timeout(join_ms) { Ok(Some(_)) => (); _ => break } }
 }
 
 // Another station's `connect.claim`, `connect.directory` or `connect.threadsOwned` (workspace.ts).
 fn MoveHandle::claims_answer(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], req : host_mesh::PeerRequest, method : String, request : base_codec::Json) -> Result[base_codec::Json,String] {
   let (here,home) = here_of(plane)
+  let full = if req.workspace == "" || here == "" { [] } else { full_stations_in(plane,req.workspace) }
   // (a full station of the workspace alone: a task-only one or a rig claims no connect and is told none)
-  if req.workspace == "" || here == "" || !full_stations_in(plane,req.workspace).contains(req.peer) { return Err("not a full station of this workspace") }
+  if req.workspace == "" || here == "" || !full.contains(req.peer) { return Err("not a full station of this workspace") }
   if method == "connect.threadsOwned" { return host_upkeep::threads_owned_answer(w,data,here,home,req.workspace,request,host_upkeep::PAGE_SIZE) }
   // (one pushes only claims it holds; what it learnt of others goes by `connect.directory`)
-  self.merge_claims(w,data,plane,box,req.workspace,prop(request,"claims"),if method == "connect.claim" { req.peer } else { "" })?
+  self.merge_claims_with(w,data,plane,box,req.workspace,prop(request,"claims"),if method == "connect.claim" { req.peer } else { "" },here,home,full)?
   if method == "connect.claim" { return Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))])) }
   let (claims,next) = host_upkeep::directory_page(w,data,req.workspace,field(request,"after"),host_upkeep::PAGE_SIZE)
   Ok(base_codec::json_obj([("claims",base_codec::json_arr(claims)),("nextCursor",if next == "" { base_codec::json_null() } else { base_codec::json_str(next) })]))
@@ -324,16 +445,27 @@ fn MoveHandle::takeover(self : MoveHandle, w : World, s : Scope, data : String, 
     if !stations_in(plane,ws).contains(holder) { return false }
     match ask_within(plane,ws,holder,request,PROBE_MS) { Some(a) => said_true(a,"holds"); None => false }
   }
-  match host_upkeep::connect_takeover(w,data,here,home,ws,input,by,holds) {
-    Err(e) => { let (status,why) = e; move_error(status,why) }
+  // (a connect plugin's: no credentials, its module is here already)
+  let plugin = if field(input,"origin") == PLUGIN_ORIGIN { field(input,"id") } else { "" }
+  // (not started here until its threads are routed: none of its chats elsewhere is begun again here)
+  // (one this station holds already, or none knows, is refused below and left as it runs)
+  let holder = if plugin == "" { "" } else { host_upkeep::plugin_connect_holder(data,ws,plugin) }
+  if holder != "" && holder != here { pause_plugin_connect(w,ws,plugin) }
+  let taken = if plugin == "" { host_upkeep::connect_takeover(w,data,here,home,ws,input,by,holds) } else {
+    match host_upkeep::plugin_connect_takeover(data,here,ws,plugin,fn() -> Bool { host_plugins::connect_runs(w,data,ws,plugin) },holds) { Ok(c) => Ok((c,host_upkeep::plugin_route_id(ws,plugin))); Err(e) => Err(e) }
+  }
+  match taken {
+    Err(e) => { if holder != "" && holder != here { resume_plugin_connect(ws,plugin) }; let (status,why) = e; move_error(status,why) }
     Ok(done) => {
       let (claim,local) = done
       self.dir_changed()
       tell_claims(plane,here,[claim])
       let known = prop(claim,"known")
       for p in stations_in(plane,ws) { if p != here { tell_of(plane)(p,base_codec::json_obj([("method",base_codec::json_str("connect.moved")),("workspace",base_codec::json_str(ws)),("connect",known),("station",base_codec::json_str(here))])) } }
-      let _ = remote_connect_forget(data,local)
-      if box.send(Request::ConnectsChanged) { wake() }
+      if plugin == "" {
+        let _ = remote_connect_forget(data,local)
+        if box.send(Request::ConnectsChanged) { wake() }
+      }
       // (the threads its chats on the stations that answer take part in, asked of all at once)
       let peers : Array[String] = []
       for p in full_stations_in(plane,ws) { if p != here { peers.push(p) } }
@@ -373,7 +505,8 @@ fn MoveHandle::takeover(self : MoveHandle, w : World, s : Scope, data : String, 
           _ => break
         }
       }
-      move_reply(200,base_codec::json_obj([("id",base_codec::json_str(local)),("epoch",prop(claim,"epoch")),("routed",base_codec::json_int(routed))]))
+      if plugin != "" { resume_plugin_connect(ws,plugin) }
+      move_reply(200,base_codec::json_obj([("id",base_codec::json_str(if plugin != "" { plugin + "@" + PLUGIN_ORIGIN } else { local })),("epoch",prop(claim,"epoch")),("routed",base_codec::json_int(routed))]))
     }
   }
 }
@@ -402,7 +535,13 @@ fn MoveHandle::drain(self : MoveHandle, w : World, data : String, plane : host_m
         Ok(cs) => {
           for c in cs {
             let id = field(c,"id")
-            match host_upkeep::connect_move(w,data,here,home,id,to,there,stopped.get(id),fn(req : base_codec::Json) -> Result[base_codec::Json,host_upkeep::PeerFail] { ask_peer(lang,plane,ws,to,req) },tell_of(plane),stations_in(plane,ws)) {
+            if !host_upkeep::connect_asking_begin(data,id) {
+              failed.push(base_codec::json_obj([("id",base_codec::json_str(id)),("error",base_codec::json_str("connect " + id + " is moving already"))]))
+              continue
+            }
+            let r = host_upkeep::connect_move(w,data,here,home,id,to,there,stopped.get(id),fn(req : base_codec::Json) -> Result[base_codec::Json,host_upkeep::PeerFail] { ask_peer(lang,plane,ws,to,req) },tell_of(plane),stations_in(plane,ws))
+            host_upkeep::connect_asking_end(data,id)
+            match r {
               Ok(_) => { moved.push(base_codec::json_str(id)); self.dir_changed() }
               Err(e) => failed.push(base_codec::json_obj([("id",base_codec::json_str(id)),("error",base_codec::json_str(e))]))
             }
@@ -415,6 +554,9 @@ fn MoveHandle::drain(self : MoveHandle, w : World, data : String, plane : host_m
       if box.send(Request::ConnectsChanged) { wake() }
     }
   }
+  let (went,stayed) = self.move_plugin_connects(w,data,plane,box,ws,to)
+  for id in went { moved.push(base_codec::json_str(id)) }
+  for x in stayed { failed.push(base_codec::json_obj([("id",base_codec::json_str(x.0)),("error",base_codec::json_str(x.1))])) }
   self.release_turn()
   move_reply(200,base_codec::json_obj([("moved",base_codec::json_arr(moved)),("failed",base_codec::json_arr(failed))]))
 }

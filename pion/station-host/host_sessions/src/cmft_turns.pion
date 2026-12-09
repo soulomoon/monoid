@@ -1,5 +1,6 @@
 import "base_codec"
 import "host_connects"
+import "host_runtime"
 import "sql_db"
 import "station_connects"
 
@@ -221,7 +222,7 @@ fn cmft_turn_started_on(db : sql_db::Db, state : CmftState, bridge : host_connec
 
 /// `onTurnStarted`: session `key` began running (its turn of `kind`).
 fn cmft_turn_started(w : World, db : sql_db::Db, owner : TurnOwner, key : String, row : Map[String, base_codec::Json], prepared : Option[CmftPrepared]) -> Unit {
-  cmft_turn_started_on(db, owner.cmft, owner.comma_bridge, key, row, prepared, clock_now_ms(w), clock_monotonic_us() / 1000L)
+  cmft_turn_started_on(db, owner.cmft, owner.comma_bridge, key, row, prepared, owner.wall_ms(w), owner.mono_ms())
 }
 
 /// `onLiveMessage`: a step of session `key`'s turn (`{type:"step",event}`).
@@ -278,22 +279,25 @@ fn cmft_advance_turn_baseline(t : CmftTurn, reported : CmftUsage, buckets : Map[
   }
 }
 
-/// Called at the real `finish` boundary (before `deliver_pending` can start the next turn): splits the turn so a
-/// back-to-back next turn gets its own draft/idle/usage and `source_message_ids` watermark, and queues usage emission
-/// until `UsageCounter` flushes `flush_gen` for `key`.
-fn cmft_turn_ended(w : World, db : sql_db::Db, owner : TurnOwner, key : String, turn_id : String, flush_gen : Int64) -> Unit {
+fn cmft_turn_ended_at(db : sql_db::Db, owner : TurnOwner, key : String, turn_id : String, flush_gen : Int64, now : Int64, now_mono : Int64) -> Unit {
   let t = match owner.cmft.turns.get(key) { Some(t) => t; None => return }
   let _ = owner.cmft.turns.remove(key)
   match db.first("SELECT delivered_at, rowid AS rid FROM deliveries WHERE session = ?1 AND delivered_at IS NOT NULL ORDER BY delivered_at DESC, rowid DESC LIMIT 1", [base_codec::json_str(key)]) {
     Ok(Some(r)) => owner.cmft.last_delivered.set(key, (row_int(r, "delivered_at"), row_int(r, "rid")))
     _ => ()
   }
-  let now = clock_now_ms(w)
   if t.preview != "" && t.preview != t.last_sent { owner.cmft.draft(owner, t, "working", t.preview, now, None) }
   owner.cmft.draft(owner, t, "idle", "", now, None)
   let st = CmftSettling::{ turn: t, turn_id, ended_at: now, flush_gen, retry_at_mono: 0L, backoff_ms: CMFT_USAGE_RETRY_MIN_MS }
   owner.cmft.settling.push(st)
-  let _ = cmft_settle_tick_on(db, owner.cmft, owner.comma_bridge, clock_monotonic_us() / 1000L)
+  let _ = cmft_settle_tick_on(db, owner.cmft, owner.comma_bridge, now_mono)
+}
+
+/// Called at the real `finish` boundary (before `deliver_pending` can start the next turn): splits the turn so a
+/// back-to-back next turn gets its own draft/idle/usage and `source_message_ids` watermark, and queues usage emission
+/// until `UsageCounter` flushes `flush_gen` for `key`.
+fn cmft_turn_ended(w : World, db : sql_db::Db, owner : TurnOwner, key : String, turn_id : String, flush_gen : Int64) -> Unit {
+  cmft_turn_ended_at(db, owner, key, turn_id, flush_gen, owner.wall_ms(w), owner.mono_ms())
 }
 
 fn cmft_emit_settled_usage_on(db : sql_db::Db, state : CmftState, bridge : host_connects::CommaBridge, st : CmftSettling) -> Result[Unit, String] {
@@ -379,6 +383,10 @@ fn cmft_try_emit_settled(db : sql_db::Db, state : CmftState, bridge : host_conne
 /// Never emits fake final usage on counter or SQLite read failure: failed reads stay queued and retry with backoff.
 /// Returns true when at least one settling turn drained so the actor can immediately deliver any held next turn.
 fn cmft_settle_tick_on(db : sql_db::Db, state : CmftState, bridge : host_connects::CommaBridge, now_mono : Int64) -> Bool {
+  if host_runtime::cancelled(state.station_stop) {
+    state.settling.clear()
+    return false
+  }
   if state.settling.length() == 0 { return false }
   let keep : Array[CmftSettling] = []
   let blocked : Map[String, Bool] = Map::new()
@@ -429,9 +437,7 @@ fn cmft_settle_tick_on(db : sql_db::Db, state : CmftState, bridge : host_connect
   drained
 }
 
-/// Flushes pending usage retries, emits settled `cmft.usage` once `UsageCounter` has flushed, and sends active-turn heartbeats.
-/// Returns true if any settling turn finished so callers can wake `deliver_pending` for that session's next turn.
-fn cmft_turns_tick(w : World, db : sql_db::Db, owner : TurnOwner, now_mono : Int64) -> Bool {
+fn cmft_turns_tick_at(db : sql_db::Db, owner : TurnOwner, now : Int64, now_mono : Int64) -> Bool {
   owner.cmft.flush_all_pending_usage(owner)
   let mut drained = cmft_settle_tick_on(db, owner.cmft, owner.comma_bridge, now_mono)
   if owner.cmft.baseline_retry_mono > 0L && now_mono >= owner.cmft.baseline_retry_mono {
@@ -439,13 +445,13 @@ fn cmft_turns_tick(w : World, db : sql_db::Db, owner : TurnOwner, now_mono : Int
     drained = true
   }
   if owner.cmft.turns.length() == 0 { return drained }
-  let now = clock_now_ms(w)
   for key in owner.cmft.turns.keys() {
     let t = owner.cmft.turns[key]
     if !owner.active.contains(key) {
       let running = match db.first("SELECT running FROM sessions WHERE key=?1", [base_codec::json_str(key)]) { Ok(Some(r)) => row_int(r, "running") != 0L; _ => false }
       if !running {
-        cmft_turn_ended(w, db, owner, key, "", 0L)
+        let usage_gen = match owner.cmft.counter { Some(c) => c.changed_seq(key); None => 0L }
+        cmft_turn_ended_at(db, owner, key, "", usage_gen, now, now_mono)
         continue
       }
     }
@@ -458,8 +464,15 @@ fn cmft_turns_tick(w : World, db : sql_db::Db, owner : TurnOwner, now_mono : Int
   drained
 }
 
+/// Flushes pending usage retries, emits settled `cmft.usage` once `UsageCounter` has flushed, and sends active-turn heartbeats.
+/// Returns true if any settling turn finished so callers can wake `deliver_pending` for that session's next turn.
+fn cmft_turns_tick(w : World, db : sql_db::Db, owner : TurnOwner, now_mono : Int64) -> Bool {
+  cmft_turns_tick_at(db, owner, clock_now_ms(w), now_mono)
+}
+
 /// How long until a turn's heartbeat, settling flush check, failed-usage retry backoff, or pending usage retry is due (-1: none).
 fn cmft_turns_delay_on(state : CmftState, now_mono : Int64) -> Int64 {
+  if host_runtime::cancelled(state.station_stop) { return -1L }
   let mut best = -1L
   for key in state.turns.keys() {
     let t = state.turns[key]

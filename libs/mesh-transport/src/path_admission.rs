@@ -69,7 +69,9 @@ impl Admission {
             combined.insert(proof.endpoint,proof.transit);
         }
         if combined.len() > MAX_NODES { return Err("public identity capacity"); }
-        self.active.admit(&path,&control.proofs,previous,neighbor,now)?;
+        self.active.admit_with_known(&path, &control.proofs, previous, neighbor, now, |proof| {
+            proof == &self.own || self.direct.get(&proof.endpoint).is_some_and(|b| b == proof)
+        })?;
         Ok(control.frame)
     }
     /// Unknown data cannot allocate state or extend another scope's lifetimes.

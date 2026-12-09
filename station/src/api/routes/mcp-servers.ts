@@ -2,7 +2,7 @@
 // - GET /mcp-servers: masked config + live status for any workspace member
 // - PUT /mcp-servers: patch `{ servers: { [name]: entry | null } }` for workspace owners and admins (masked values preserved)
 // - POST /mcp-servers/reload (or POST /mcp-servers/:name/reload): reconnect and refresh tools for owners and admins
-import { type Answer, type Request, error, json } from "../request.ts";
+import { type Answer, type Request, error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { managesStation } from "../../mesh/credential.ts";
 import type { ConfigFile } from "../../ops/config.ts";
@@ -34,7 +34,7 @@ export const routes = ({ config, managedMcp, changed }: McpServersDeps): Route[]
         const parsed = JSON.parse(r.body.toString("utf8") || "{}");
         body = isObject(parsed) ? parsed : {};
       } catch {
-        return error(400, "invalid JSON");
+        return genericError(400, "invalid JSON");
       }
       const patch = isObject(body.servers) ? body.servers : null;
       if (patch === null) return error(400, "servers: a map of server names to configurations, or null to remove");

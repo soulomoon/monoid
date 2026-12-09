@@ -187,11 +187,10 @@ fn switch_stage_k(sess : RuntimeSession, target : AccountInfo, expired : () -> B
   })
 }
 
-/// Every runtime topic a mounted account's change changes.
+/// Every runtime topic a mounted account's change changes (`emit_account_switch_refresh`, its prefs and vaults among
+/// them).
 fn emit_account_mount_refresh(sess : RuntimeSession) -> Unit {
   emit_account_switch_refresh(sess)
-  emit_topic_refresh(sess, "prefs")
-  emit_topic_refresh(sess, "vaults")
 }
 
 /// `account.switch` of an account signed in here but not mounted: its database mounted (`switch_mounted_account_k`),
@@ -212,14 +211,29 @@ fn handle_account_switch_call(sess : RuntimeSession, id : Int64, params : base_c
     SwitchPlan::ByCore => return false
     SwitchPlan::Mount(a) => a
   }
+  // (every account running at once, each in its slot: nothing torn down, the one asked for running, `client/core-ts`
+  // has no switch; `account_slots.pion`)
+  if slots_multi(sess) || slot_of(sess, target.sub).is_some() {
+    open_account_slot_k(sess, target.sub, fn(s : Option[RuntimeSession]) -> Unit {
+      match s {
+        Some(_) => emit_reply(sess, protocol::CoreEvent::Ok(id, base_codec::json_obj([
+          ("ok", base_codec::json_bool(true)),
+          ("account", account_view_json(target)),
+        ]), None))
+        None => emit_call_err(sess, id, "sql_error", "account " + target.sub + " not opened")
+      }
+      let _ = drain_and_emit(sess)
+    })
+    return true
+  }
   switch_mounted_account_k(sess, target, fn(r : Result[Unit, (String, String)]) -> Unit {
     match r {
       Ok(_) =>
-      emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+      emit_reply(sess, protocol::CoreEvent::Ok(id, base_codec::json_obj([
         ("ok", base_codec::json_bool(true)),
         ("account", account_view_json(target)),
       ]), None))
-      Err((code, msg)) => emit_call_err(id, code, msg)
+      Err((code, msg)) => emit_call_err(sess, id, code, msg)
     }
     emit_account_mount_refresh(sess)
   })
@@ -271,7 +285,7 @@ fn handle_sign_out_call(sess : RuntimeSession, id : Int64, params : base_codec::
   let sub = match opt_str_param(params, "account") {
     Some(s) => s
     None => {
-      emit_call_err(id, "invalid_params", i18n::tr(sess_lang(sess), "core-misc.params.missing", [("field", "account")]))
+      emit_call_err(sess, id, "invalid_params", i18n::tr(sess_lang(sess), "core-misc.params.missing", [("field", "account")]))
       return
     }
   }
@@ -284,67 +298,83 @@ fn handle_sign_out_call(sess : RuntimeSession, id : Int64, params : base_codec::
   }
   match found {
     Some(acct) => sign_out_found(sess, id, acct)
-    None => emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+    None => emit_reply(sess, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
   }
 }
 
 /// Sign `acct` out as `auth.signOut` does once it is found (`accounts.ts` `signOut`): at the cloud, whatever it answers,
 /// then forgotten by its session alone, the first account left mounted in its place where it was the one mounted, its
 /// database deleted; answered `null` (`auth.deleteAccount` after the cloud deleted it too).
-fn sign_out_found(sess : RuntimeSession, id : Int64, acct : AccountInfo) -> Unit {
+fn sign_out_found(
+  sess : RuntimeSession,
+  id : Int64,
+  acct : AccountInfo,
+  reply_sess : Option[RuntimeSession] = None,
+) -> Unit {
   let sub = acct.sub
+  let reply_to = reply_sess.unwrap_or(sess)
   let req_session_gen = sess.session_gen
-  // (the account's pre-registration for a first vault taken back at once, mounted or not, never waiting on the cloud:
-  // `clearAccountPreReg`, `cc_vault_prereg.pion`; the stations told only while that account is mounted)
-  // (no pre-registration of theirs made or sent again until the sign-out is over, however it ends)
+  // Withdrawal captures the departing routes before logout can unmount the account. Each operation holds its own block.
   sess.core.prereg_block(sub)
-  sess.core.prereg_withdraw_k(sub, fn() -> Unit {
+  withdraw_sign_out_k(sess, sub, fn() -> Unit {
     let _ = drain_and_emit(sess)
   })
   cloud_logout_k(sess, acct.refresh, fn() -> Unit {
     let k_over = fn() -> Unit { sess.core.prereg_unblock(sub) }
-    if sess.stopped {
+    let dev = slot_dev(sess)
+    if dev.stopped {
       k_over()
       return
     }
-    // (signed in again while the sign-out was out: the new session is not the one signed out)
-    if session_now(sess, sub) != Some(acct.session) {
+    // (signed in again while the sign-out was out, or already evicted meanwhile: the new/absent session is not the
+    // one signed out; answer the waiting call `null` once)
+    if session_now(dev, sub) != Some(acct.session) {
       k_over()
-      emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+      emit_reply(reply_to, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
       return
     }
-    let host = runtime_make_refresh_host(sess, sub, req_session_gen, false, sess.origin)
-    sess.refresh_coord.forget_account_cas_k(host.read_accounts_k, host.write_accounts_k, sub, acct.session, fn(res : Result[sync::ForgetOutcome, String]) -> Unit {
-      if sess.stopped {
+    // (if `sess` was an acting primary slot that retired via promotion while `sub`'s session still stands, continue
+    // forgetting `sub` on the current primary `dev` while keeping `reply_to` for wire generation attribution)
+    let run = if sess.stopped { dev } else { sess }
+    let run_session_gen = if physical_equal(run, sess) { req_session_gen } else { run.session_gen }
+    let host = runtime_make_refresh_host(run, sub, run_session_gen, false, run.origin)
+    run.refresh_coord.forget_account_cas_k(host.read_accounts_k, host.write_accounts_k, sub, acct.session, fn(res : Result[sync::ForgetOutcome, String]) -> Unit {
+      let dev = slot_dev(run)
+      if dev.stopped {
         k_over()
         return
       }
       match res {
         Err(msg) => {
           k_over()
-          emit_call_err(id, "storage_error", msg)
+          if session_now(dev, sub) != Some(acct.session) {
+            emit_reply(reply_to, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+          } else {
+            emit_call_err(reply_to, id, "storage_error", msg)
+          }
           return
         }
         Ok(sync::ForgetOutcome::Replaced) => {
           k_over()
-          emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+          emit_reply(reply_to, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
           return
         }
         Ok(_) => ()
       }
-      if session_now(sess, sub) != Some(acct.session) {
+      if session_now(dev, sub) != Some(acct.session) {
         k_over()
-        emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+        emit_reply(reply_to, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
         return
       }
-      let former_ws = match account_me_kept(sess, sub) {
+      let act = if run.stopped { dev } else { run }
+      let former_ws = match account_me_kept(act, sub) {
         Ok(Some(me)) => me_workspace_ids(me)
         _ => []
       }
-      let queued = sess.core.forget_account_credentials(sub, former_ws)
-      match queued { Ok(_) => drain_credential_deletes(sess); Err(e) => log_runtime_warn(e) }
-      let (left, next) = sign_out_plan(sess.accounts, sess.core.db_account_sub, sub)
-      let _ = sess.core.auth_store.sign_out(sub)
+      let queued = act.core.forget_account_credentials(sub, former_ws)
+      match queued { Ok(_) => drain_credential_deletes(act); Err(e) => log_runtime_warn(e) }
+      let (left, next) = sign_out_plan(act.accounts, act.core.db_account_sub, sub)
+      let _ = act.core.auth_store.sign_out(sub)
       let left_stored : Array[views::StoredAccount] = []
       let left_sessions : Map[String, String] = Map::new()
       for i in 0..<left.length() {
@@ -353,32 +383,54 @@ fn sign_out_found(sess : RuntimeSession, id : Int64, acct : AccountInfo) -> Unit
           left_sessions.set(left[i].sub, left[i].session)
         }
       }
-      sync_mem_accounts_from_list(sess, left_stored, left_sessions)
+      sync_mem_accounts_from_list(act, left_stored, left_sessions)
       // (closed and deleted by the pool once nothing holds it: never while a switch to it holds it staged, never once
       // it is signed in here again)
-      let forget_db = fn() -> Unit { pool_forget_db(sess, sub) }
+      let forget_db = fn() -> Unit { pool_forget_db(act, sub) }
       let answered = fn() -> Unit {
         k_over()
-        emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
-        emit_account_mount_refresh(sess)
+        emit_reply(reply_to, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+        emit_account_mount_refresh(slot_dev(act))
+      }
+      // (one account among several each running in its own slot: its slot alone let go of, the others running on,
+      // the primary handed on where it was the primary: `account_slots.pion`)
+      if sign_out_slot(act, sub) {
+        forget_db()
+        for s in all_slots(act) {
+          persist_accounts_doc(s.db, s.core)
+        }
+        answered()
+        return
+      }
+      // (the primary mounting it now, whichever slot the call came to: handed on to the one left, or none, as the
+      // primary that mounted it then would have been)
+      let primary = slot_dev(act)
+      let (act, next) = if !physical_equal(primary, act) && primary.core.db_account_sub == Some(sub) {
+        let (_, n) = sign_out_plan(primary.accounts, Some(sub), sub)
+        (primary, n)
+      } else {
+        (act, next)
       }
       match next {
         None => {
-          // (another account signed out: the one mounted stays)
+          // (another account signed out: the one mounted stays, what this phone's adb kept of it let go of)
+          slot_dev(act).core.adb_account_left(sub)
           forget_db()
-          persist_accounts_doc(sess.db, sess.core)
+          persist_accounts_doc(act.db, act.core)
           answered()
         }
         Some(None) => {
-          runtime_switch_to_unauth_memory_db(sess, clear_desired_stations=true)
+          runtime_switch_to_unauth_memory_db(act, clear_desired_stations=true)
           forget_db()
-          persist_accounts_doc(sess.db, sess.core)
+          persist_accounts_doc(act.db, act.core)
           answered()
         }
         Some(Some(other)) => {
-          switch_mounted_account_k(sess, other, fn(r : Result[Unit, (String, String)]) -> Unit {
+          switch_mounted_account_k(act, other, fn(r : Result[Unit, (String, String)]) -> Unit {
             match r {
-              Ok(_) => ()
+              // (its own slot, opening beside the primary as the sign-out began, opened meanwhile: one session an
+              // account, that one let go of)
+              Ok(_) => retire_mounted_beside(slot_dev(act), other.sub)
               Err((code, msg)) => log_runtime_warn("auth.signOut: " + other.sub + " not mounted (" + code + "): " + msg)
             }
             answered()

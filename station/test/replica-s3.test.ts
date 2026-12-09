@@ -815,6 +815,20 @@ test("HTTP routes: /copies/settings secret redaction, key generation, secret pre
   // Verify config.json was written cleanly with backup field
   const rawOnDisk = JSON.parse(readFileSync(config.path, "utf8"));
   assert.equal(rawOnDisk.backup.s3[0].name, "Renamed R2");
+
+  // evictArchivedAfterDays: set, said back; a target holding chats' only cloud archive is refused 409 with its code,
+  // the config left as it was
+  const days = await call("PUT", "/copies/settings", { evictArchivedAfterDays: 30 });
+  assert.equal(days.status, 200);
+  assert.equal(JSON.parse(days.body.toString("utf8")).evictArchivedAfterDays, 30);
+  const held = copiesRoutes({ copies, retire: {} as any, starts: false, config, changed: () => {}, cloudStranded: (gone) => (gone.includes(targetId) ? 2 : 0) });
+  const put = held.find((x) => x.method === "PUT" && x.pattern.test("/copies/settings"))!;
+  const refused = await put.handle({ method: "PUT", path: "/copies/settings", query: new URLSearchParams(), headers: {}, body: Buffer.from(JSON.stringify({ s3: [] })), viewer: { workspace: HOME, email: "u@example.com", role: "owner", device: "dev1" }, lang: "en" } as any, null as any);
+  assert.equal(refused.status, 409);
+  const refusedBody = JSON.parse(refused.body.toString("utf8"));
+  assert.match(refusedBody.error, /^2 archived conversation\(s\) are kept only in the cloud archive/);
+  assert.deepEqual(refusedBody.errorCode, { key: "station.refused.copies.archiveHeld", args: { n: 2 } });
+  assert.equal(readBackupConfig(config.raw()).s3.length, 1, "refused: the target stays");
 });
 
 // ── 6. Persistent backup history & GET /copies/history route ──

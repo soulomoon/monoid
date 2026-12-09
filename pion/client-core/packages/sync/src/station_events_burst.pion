@@ -3,6 +3,7 @@
 import "base_codec"
 import "sql"
 import "views"
+import "store"
 
 fn upsert_shared_mark_in_burst(
   b : sql::Burst,
@@ -139,8 +140,24 @@ struct ChatPut {
   id : String
   archived : Bool
   changed : Bool
+  chat_writes : Int
   before : Option[base_codec::Json]
   after : base_codec::Json
+}
+
+/// Record a tracked `chat` upsert in the active burst: accounts for the SQL `chat` write statement
+/// and notifies `tell_row` only when an unarchived row actually changed in SQLite.
+fn StationEvents::note_chat_put(self : StationEvents, put : ChatPut) -> Unit {
+  self.rows_told_chat_writes += put.chat_writes.to_int64()
+  if put.archived && (put.changed || put.chat_writes > 0) {
+    self.rows_told_archived_touched = true
+    let (pc, tc) = views::archive_filter_delta(put.before, Some(put.after))
+    if pc { self.rows_told_archived_projects = true }
+    if tc { self.rows_told_archived_tags = true }
+  }
+  if put.changed && !put.archived {
+    self.tell_row(put.id, put.before, Some(put.after))
+  }
 }
 
 /// `#tellChat`: a sidebar row changed, put with what this burst changed already (its first `before`, its last `after`).
@@ -158,6 +175,15 @@ fn StationEvents::tell_row(self : StationEvents, id : String, before : Option[ba
 fn StationEvents::rows_told_clear(self : StationEvents) -> Unit {
   self.rows_told.clear()
   self.rows_told_at.clear()
+  self.rows_told_untracked = false
+  self.rows_told_archived_touched = false
+  self.rows_told_archived_projects = false
+  self.rows_told_archived_tags = false
+  self.rows_told_chat_writes = 0L
+  self.rows_told_chat_gen = match self.chat_gen_of {
+    Some(f) => f()
+    None => -1L
+  }
 }
 
 /// A sidebar row as the account's database holds it (`chats.ts` `#chatRow`: its record with `unread` of its column).
@@ -191,13 +217,49 @@ fn StationEvents::tell_rows_gone(self : StationEvents, b : sql::Burst, cond : St
 /// What this burst told of the rows, handed on once it committed (`data.ts` `#chatsChanged`; `first`: the station's
 /// rows read for the first time).
 fn StationEvents::take_rows_told(self : StationEvents, first : Bool) -> Unit {
-  if self.rows_told.length() == 0 {
-    return
+  let gen_before = self.rows_told_chat_gen
+  let untracked = self.rows_told_untracked
+  let archived_touched = self.rows_told_archived_touched
+  let archived_projects = self.rows_told_archived_projects
+  let archived_tags = self.rows_told_archived_tags
+  let tracked_writes = self.rows_told_chat_writes
+  let gen_after = match self.chat_gen_of {
+    Some(f) => f()
+    None => -1L
   }
   let rows = self.rows_told.copy()
   self.rows_told_clear()
-  let cb = self.on_rows_changed
-  cb(self.station, rows, first)
+  let observed_writes = gen_after - gen_before
+  // Fail-closed window invariant: only advance search caches incrementally when no untracked write
+  // occurred AND the exact count of SQL `chat` write statements observed during the burst matches
+  // the tracked writes registered through `note_chat_put` / `tell_rows_gone`.
+  if !untracked && gen_before >= 0L && observed_writes > 0L && observed_writes == tracked_writes {
+    let scb = self.on_search_rows_committed
+    scb(self.station, rows, gen_before, gen_after)
+    let ocb = self.on_opened_rows_committed
+    ocb(self.station, rows, gen_before, gen_after, archived_touched)
+  }
+  let bad_writes = untracked || (gen_before >= 0L && observed_writes > 0L && observed_writes != tracked_writes)
+  if rows.length() > 0 {
+    let cb = self.on_rows_changed
+    cb(self.station, rows, first)
+  }
+  if bad_writes {
+    (self.on_rows_untracked)(self.station)
+  } else if archived_touched {
+    (self.on_rows_archived)(self.station, archived_projects, archived_tags)
+  }
+}
+
+fn StationEvents::publish_changed_rows(self : StationEvents, ids : Array[String], first : Bool) -> Unit {
+  if ids.length() > 0 { self.outbox.tell(CoreEvent::ChatsChanged(self.station, ids)) }
+  self.take_rows_told(first)
+  if ids.length() > 0 {
+    match self.woke.on_chats_changed {
+      Some(cb) => cb(self.station, ids)
+      None => ()
+    }
+  }
 }
 
 /// Whether the station's rows were ever read whole (`list` of `chats`, `account.ts` `listed`).
@@ -209,25 +271,34 @@ fn chats_listed_in_burst(b : sql::Burst, station : String) -> sql::SqlResult[Boo
 }
 
 /// Upsert a `chat` row (`upsert_chat_in_burst`), saying it as it was and as it is now.
-fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_codec::Json) -> sql::SqlResult[ChatPut] {
+fn upsert_chat_change_in_burst(
+  b : sql::Burst,
+  station : String,
+  payload : base_codec::Json,
+  prior : Option[Array[base_codec::Json]] = None,
+  place : Option[Double] = None,
+  replace : Bool = false,
+) -> sql::SqlResult[ChatPut] {
   let cid = j_str(payload, "id")
-  let archived = match base_codec::json_get(payload, "archived") {
+  let archived = if replace { 1 } else { match base_codec::json_get(payload, "archived") {
     Some(base_codec::Json::Bool(true)) => 1
     Some(base_codec::Json::Obj(_)) => 1
     Some(base_codec::Json::Num(v, _)) => if v != 0.0 { 1 } else { 0 }
     _ => 0
-  }
+  } }
   let read = if archived == 0 && b.db.verified_tables.contains("chat_row") {
     "SELECT c.ord,c.unread,c.mine,c.pinned_at,c.running,c.tone,c.asks,c.desk,c.json,r.key FROM chat c LEFT JOIN chat_row r ON r.station=c.station AND r.id=c.id WHERE c.station=? AND c.archived=? AND c.id=?"
   } else { "SELECT ord, unread, mine, pinned_at, running, tone, asks, desk, json FROM chat WHERE station = ? AND archived = ? AND id = ?" }
-  let existing = match b.all(read,
-    params=[base_codec::json_str(station), base_codec::json_int(archived), base_codec::json_str(cid)],
-  ) {
-    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(rows) => if rows.length() > 0 { Some(rows[0]) } else { None }
+  let existing = match prior {
+    Some(row) => Some(row)
+    None => match b.all(read, params=[base_codec::json_str(station), base_codec::json_int(archived), base_codec::json_str(cid)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => if rows.length() > 0 { Some(rows[0]) } else { None }
+    }
   }
+  let inherited = if replace { None } else { existing }
   let mut merged = payload
-  match existing {
+  match inherited {
     Some(r) => {
       match base_codec::json_parse(sql::col_text(r, 8)) {
         base_codec::JsonParseResult::Ok(prev_j) => {
@@ -247,11 +318,14 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
         base_codec::JsonParseResult::Err(_) => ()
       }
     }
-    None => ()
+    _ => ()
   }
-  let ord = match base_codec::json_get(merged, "ord") {
-    Some(base_codec::Json::Num(v, _)) => v
-    _ => match existing { Some(r) => sql::col_double(r, 0); None => 0.0 }
+  let ord = match place {
+    Some(value) => value
+    None => match base_codec::json_get(merged, "ord") {
+      Some(base_codec::Json::Num(v, _)) => v
+      _ => match existing { Some(r) => sql::col_double(r, 0); None => 0.0 }
+    }
   }
   let thread = j_opt_int64(merged, "thread")
   let session = j_opt_str(merged, "session")
@@ -266,7 +340,7 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
     None =>
     match j_opt_int64(merged, "pinnedAt") {
       Some(v) => Some(v)
-      None => match existing { Some(r) => sql::col_opt_int64(r, 3); None => None }
+      None => match inherited { Some(r) => sql::col_opt_int64(r, 3); None => None }
     }
   }
   let unread = match base_codec::json_get(merged, "unread") {
@@ -274,12 +348,12 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
     Some(base_codec::Json::Bool(false)) => Some(0.to_int64())
     Some(base_codec::Json::Num(v, _)) => Some(v.to_int64())
     Some(base_codec::Json::Null) => None
-    _ => match existing { Some(r) => sql::col_opt_int64(r, 1); None => None }
+    _ => match inherited { Some(r) => sql::col_opt_int64(r, 1); None => None }
   }
   let mine = match base_codec::json_get(merged, "mine") {
     Some(base_codec::Json::Bool(b)) => if b { 1 } else { 0 }
     Some(base_codec::Json::Num(v, _)) => v.to_int()
-    _ => match existing { Some(r) => sql::col_int(r, 2); None => 0 }
+    _ => match inherited { Some(r) => sql::col_int(r, 2); None => 0 }
   }
   let running = match base_codec::json_get(merged, "running") {
     Some(base_codec::Json::Bool(b)) => if b { 1 } else { 0 }
@@ -288,7 +362,7 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
     if base_codec::json_get(merged, "agents").is_some() {
       if agents_has_running(merged) { 1 } else { 0 }
     } else {
-      match existing { Some(r) => sql::col_int(r, 4); None => 0 }
+      match inherited { Some(r) => sql::col_int(r, 4); None => 0 }
     }
   }
   // Single source of truth: reuse `views::{is_led_subchat, undecided_of_row, row_state}` directly
@@ -299,6 +373,8 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
     Some(base_codec::Json::Arr(xs)) => Some(xs)
     _ => None
   }
+  let agents = agents_opt.unwrap_or([])
+  let state = store::row_state(agents)
   let has_agents = agents_opt.is_some()
   let has_ask_fields = base_codec::json_get(merged, "card").is_some() ||
   base_codec::json_get(merged, "decision").is_some() ||
@@ -329,12 +405,8 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
       _ => {
         let prev_tone : Option[String] = match existing { Some(r) => sql::col_opt_text(r, 5); None => None }
         let is_unread_one = match unread { Some(u) => u != 0.to_int64(); None => false }
-        let st_opt = match agents_opt {
-          Some(ags) => views::row_state(ags)
-          None => None
-        }
-        let is_failed = match st_opt { Some("failed") => true; _ => false }
-        let is_run_or_block = running != 0 || (match st_opt { Some("run") | Some("block") => true; _ => false })
+        let is_failed = match state { Some("failed") => true; _ => false }
+        let is_run_or_block = running != 0 || (match state { Some("run") | Some("block") => true; _ => false })
         if mine != 1 {
           None
         } else if is_failed {
@@ -352,7 +424,7 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
   let desk = match base_codec::json_get(merged, "desk") {
     Some(base_codec::Json::Bool(b)) => if b { 1 } else { 0 }
     Some(base_codec::Json::Num(v, _)) => v.to_int()
-    _ => match existing { Some(r) => sql::col_int(r, 7); None => 0 }
+    _ => match inherited { Some(r) => sql::col_int(r, 7); None => 0 }
   }
   // Strictly strip `"unread"` from `chat.json` (1:1 with `client/core-ts/src/db/chats.ts:128-129`).
   let raw = base_codec::json_stringify(j_without_keys(merged, ["unread"]))
@@ -367,7 +439,6 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
   let same_row = match existing {
     Some(r) =>
     sql::col_text(r, 8) == raw &&
-    sql::col_double(r, 0) == ord &&
     sql::col_opt_int64(r, 1) == unread &&
     sql::col_int(r, 2) == mine &&
     sql::col_opt_int64(r, 3) == pinned_at &&
@@ -378,7 +449,23 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
     None => false
   }
   if same_row {
-    return sql::SqlResult::Ok(ChatPut::{ id: cid, archived: archived != 0, changed: false, before, after })
+    let mut changed = false
+    let mut chat_writes = 0
+    match existing {
+      Some(r) if sql::col_double(r, 0) != ord => {
+        match b.run("UPDATE chat SET ord = ? WHERE station = ? AND archived = ? AND id = ?", params=[
+          base_codec::json_num(ord), base_codec::json_str(station), base_codec::json_int(archived), base_codec::json_str(cid),
+        ]) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(n) => {
+            changed = n > 0
+            chat_writes = 1
+          }
+        }
+      }
+      _ => ()
+    }
+    return sql::SqlResult::Ok(ChatPut::{ id: cid, archived: archived != 0, changed, chat_writes, before, after })
   }
   match b.run(sql_chat_upsert(), params=[
     base_codec::json_str(station),
@@ -397,17 +484,21 @@ fn upsert_chat_change_in_burst(b : sql::Burst, station : String, payload : base_
     base_codec::json_int(asks),
     base_codec::json_int(desk),
     base_codec::json_str(raw),
+    opt_str_json(state),
+    base_codec::json_int(if store::has_active_watch(agents) { 1 } else { 0 }),
   ]) {
     sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(_) => {
-      match existing {
-        Some(r) if r.length() > 9 => match views::rewrite_kept_chat(b.db,station,cid,sql::col_text(r,9),merged,pinned_at,last_active,unread) {
-          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(writes) => {
+      if writes > 0 {
+        match existing {
+          Some(r) if r.length() > 9 => match views::rewrite_kept_chat(b.db, station, cid, sql::col_text(r, 9), merged, pinned_at, last_active, unread) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            _ => ()
+          }
           _ => ()
         }
-        _ => ()
       }
-      sql::SqlResult::Ok(ChatPut::{ id: cid, archived: archived != 0, changed: true, before, after })
+      sql::SqlResult::Ok(ChatPut::{ id: cid, archived: archived != 0, changed: writes > 0, chat_writes: 1, before, after })
     }
   }
 }
@@ -423,16 +514,18 @@ fn put_thread_in_burst(
     Some(v) => v.to_int()
     None => return sql::SqlResult::Ok(())
   }
-  let existing_listed = match b.all("SELECT listed FROM thread WHERE station = ? AND id = ?", params=[
-    base_codec::json_str(station),
-    base_codec::json_int(id),
-  ]) {
-    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(rows) => if rows.length() > 0 { Some(sql::col_int(rows[0], 0)) } else { None }
-  }
   let is_listed = match listed_override {
     Some(l) => l
-    None => match existing_listed { Some(l) => l; None => 0 }
+    None => {
+      let existing_listed = match b.all("SELECT listed FROM thread WHERE station = ? AND id = ?", params=[
+        base_codec::json_str(station),
+        base_codec::json_int(id),
+      ]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(rows) => if rows.length() > 0 { Some(sql::col_int(rows[0], 0)) } else { None }
+      }
+      match existing_listed { Some(l) => l; None => 0 }
+    }
   }
   let last_col = j_opt_u64(view, "last")
   let read_col = j_opt_u64(view, "read")
@@ -658,57 +751,28 @@ fn set_read_in_burst(
       }
     }
   }
-  // Mirror `ChatsStore.readRows`: clear unread on matching active `chat` rows when `n >= last.seq`.
-  match b.all("SELECT id, json FROM chat WHERE station = ? AND archived = 0 AND thread = ? AND unread = 1", params=[
-    base_codec::json_str(station),
-    base_codec::json_int(thread),
-  ]) {
-    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(crows) => {
-      for i in 0..<crows.length() {
-        let cid = sql::col_text(crows[i], 0)
-        let cjson = sql::col_text(crows[i], 1)
-        match base_codec::json_parse(cjson) {
-          base_codec::JsonParseResult::Ok(cj) => {
-            let last_seq = match base_codec::json_get(cj, "last") {
-              Some(lm) => j_opt_u64(lm, "seq")
-              None => None
-            }
-            let skip = match last_seq {
-              Some(ls) => n.to_int64() < ls
-              None => false
-            }
-            if !skip {
-              let updated = j_without_keys(cj, ["unread"])
-              match b.run("UPDATE chat SET unread = 0, json = ? WHERE station = ? AND archived = 0 AND id = ?", params=[
-                base_codec::json_str(base_codec::json_stringify(updated)),
-                base_codec::json_str(station),
-                base_codec::json_str(cid),
-              ]) {
-                sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-                sql::SqlResult::Ok(_) => ()
-              }
-            }
-          }
-          base_codec::JsonParseResult::Err(_) => ()
-        }
-      }
-    }
+  match store::clear_thread_chat_unread(b, station, thread, n) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(result_pos)
   }
-  sql::SqlResult::Ok(result_pos)
 }
 
 /// Update a boolean field (`hidden` or `muted`) on all `chat` rows of `(station, thread)`.
-fn patch_chats_for_thread_bool_in_burst(
+/// Marks `rows_told_untracked = true` whenever any `chat` row is updated so active search caches fail closed.
+fn StationEvents::patch_chats_for_thread_bool_in_burst(
+  self : StationEvents,
   b : sql::Burst,
-  station : String,
   thread : Int,
   field : String,
   flag_val : Bool,
+  only_unshared : Bool = false,
 ) -> sql::SqlResult[Array[String]] {
   let changed : Array[String] = []
-  match b.all("SELECT archived, id, json FROM chat WHERE station = ? AND thread = ?", params=[
-    base_codec::json_str(station),
+  let legacy = if only_unshared {
+    " AND NOT EXISTS (SELECT 1 FROM shared_sidecar WHERE station = chat.station AND id = chat.id)"
+  } else { "" }
+  match b.all("SELECT archived, id, json FROM chat WHERE station = ? AND thread = ?" + legacy, params=[
+    base_codec::json_str(self.station),
     base_codec::json_int(thread),
   ]) {
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
@@ -718,15 +782,19 @@ fn patch_chats_for_thread_bool_in_burst(
         let cid = sql::col_text(rows[i], 1)
         match base_codec::json_parse(sql::col_text(rows[i], 2)) {
           base_codec::JsonParseResult::Ok(cj) => {
+            if j_opt_bool(cj, field) == Some(flag_val) { continue }
             let updated = j_set_field(cj, field, base_codec::json_bool(flag_val))
             match b.run("UPDATE chat SET json = ? WHERE station = ? AND archived = ? AND id = ?", params=[
               base_codec::json_str(base_codec::json_stringify(updated)),
-              base_codec::json_str(station),
+              base_codec::json_str(self.station),
               base_codec::json_int(arch),
               base_codec::json_str(cid),
             ]) {
               sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-              sql::SqlResult::Ok(_) => changed.push(cid)
+              sql::SqlResult::Ok(_) => {
+                self.rows_told_untracked = true
+                changed.push(cid)
+              }
             }
           }
           base_codec::JsonParseResult::Err(_) => ()

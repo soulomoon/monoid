@@ -783,6 +783,20 @@ export function agyUpdate(update: Json): Json {
     const prefix = `Run mcp_${server}_`;
     if (update.title.startsWith(prefix)) return { ...update, title: `mcp__${server}__${update.title.slice(prefix.length)}` };
   }
+  if (update.title.startsWith("MCP Tool ")) {
+    const raw = update.rawInput;
+    if (
+      raw !== null &&
+      typeof raw === "object" &&
+      !Array.isArray(raw) &&
+      typeof raw.ServerName === "string" &&
+      raw.ServerName !== "" &&
+      typeof raw.ToolName === "string" &&
+      raw.ToolName !== ""
+    ) {
+      return { ...update, title: `mcp__${raw.ServerName}__${raw.ToolName}`, rawInput: raw.Arguments ?? {} };
+    }
+  }
   return update;
 }
 /// kiro.ts: Kiro CLI names an MCP tool `Running: @<server>/<tool>`.

@@ -10,6 +10,11 @@ export const SAID_STATE = `SELECT s.said_n, s.said_other_n, s.said_other_known,
 export const SAID_SCAN = `SELECT n, author_kind, author FROM entries INDEXED BY entries_said
   WHERE thread = ?1 AND kind = 'message' AND letter IS NULL AND n < ?2 ORDER BY n DESC LIMIT ?3`;
 export const SAID_BATCH_SIZE = 64;
+/// Whether the message at ?2 of thread ?1 is the station's own notice that asks nothing of anyone: a run change (an
+/// account, model or effort switched: `change`) or one of these codes, not a failure's (`⚠️`, `failed`). Such a notice
+/// at a chat's end leaves it read (reference/store.ts `saidOf`, stillfail-pion `said_past_station`); every other
+/// station message counts (a failure, a person's words it relays: `station.cc.said`, `station.relay.opening`).
+export const SAID_INFORMATIONAL = "SELECT 1 AS x FROM entries WHERE thread = ?1 AND n = ?2 AND kind = 'message' AND author_kind = 'station' AND COALESCE(text, '') NOT LIKE '⚠️%' AND (change IS NOT NULL OR (json_valid(notice) AND COALESCE(json_extract(notice, '$.failed'), 0) = 0 AND json_extract(notice, '$.key') IN ('station.notice.runAccountChanged', 'station.notice.runChanged', 'station.notice.compacted', 'station.notice.cleared', 'station.notice.afresh', 'station.notice.afreshCold', 'station.notice.overageCredits', 'station.notice.overageCreditsUnlimited', 'station.session.opened')))";
 
 export type Latest = { n: number; author_kind: string; author: string };
 export type State = { said_n: number | null; said_other_n: number | null; said_other_known: number | null;

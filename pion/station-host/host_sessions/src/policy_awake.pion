@@ -123,7 +123,11 @@ fn read_decision_policy(w : World, db : sql_db::Db, data : String, ws : Option[S
   ensure_archive_policy_table(db)
   let key = policy_ws_key(w, data, ws)
   let ws_param = match key { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
-  match db.first("SELECT policy FROM archive_policy WHERE ws IS ? ORDER BY id DESC LIMIT 1", [ws_param]) {
+  let policy_sql = match station_store::has_legacy_archive_policy(db) {
+    Ok(true) => station_store::LEGACY_ARCHIVE_POLICY_SQL
+    _ => station_store::ARCHIVE_POLICY_SQL
+  }
+  match db.first(policy_sql, [ws_param]) {
     Ok(Some(row)) => {
       let raw = text_column(row, "policy")
       match base_codec::json_parse(raw) {
@@ -284,59 +288,174 @@ fn mcp_archive_policy(w : World, db : sql_db::Db, data : String, session : Strin
   text_result("Saved (" + next_opts.length().to_string() + " options).", false)
 }
 
-fn expire_archived_workspaces(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, data : String, now : Int64) -> Unit {
-  let cfg = base_codec::json_obj(read_config_obj(w, data))
-  let days = match base_codec::json_get(cfg, "archivedWorkspaceDays") {
-    Some(Num(d, _)) if d > 0.0 => d
-    _ => return
+let EXPIRE_ARCHIVED_PAGE_SIZE : Int = 64
+let EXPIRE_ARCHIVED_MAX_WAIT_MS : Int64 = 3600000L
+
+struct ExpireArchivedCursor {
+  mut active : Bool
+  mut at : Int64
+  mut key : String
+}
+
+fn ExpireArchivedCursor::new() -> ExpireArchivedCursor {
+  ExpireArchivedCursor::{ active: false, at: 0L, key: "" }
+}
+
+fn ExpireArchivedCursor::reset(self : ExpireArchivedCursor) -> Unit {
+  self.active = false
+  self.at = 0L
+  self.key = ""
+}
+
+fn archived_workspace_days_from_cfg(cfg : base_codec::Json) -> Double {
+  match base_codec::json_get(cfg, "archivedWorkspaceDays") {
+    Some(Num(d, _)) => if d > 0.0 { d } else { 0.0 }
+    _ => 7.0
   }
-  let cutoff = now - (days * 86400000.0).to_int64()
-  let rows = match db.all(
-    "SELECT key, workspace, archived_at FROM sessions WHERE archived_at IS NOT NULL AND archived_at <= ? ORDER BY archived_at ASC LIMIT 64",
-    [base_codec::json_int64(cutoff)],
-  ) {
-    Ok(rs) => rs
-    Err(_) => return
+}
+
+fn next_expire_archived_at(now : Int64, due : Option[Int64]) -> Int64 {
+  let cap = now + EXPIRE_ARCHIVED_MAX_WAIT_MS
+  match due {
+    Some(x) => if x < cap { x } else { cap }
+    None => cap
   }
+}
+
+fn expire_archived_workspaces_step_with_days(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  data : String,
+  days : Double,
+  now : Int64,
+  cursor : ExpireArchivedCursor,
+  empty_room : (String, String) -> Unit,
+  empty_room_async : Option[(String, String, String) -> Bool] = None,
+) -> Option[Int64] {
+  if days <= 0.0 {
+    cursor.reset()
+    return None
+  }
+  let after_ms = (days * 86400000.0).to_int64()
+  if after_ms <= 0L {
+    cursor.reset()
+    return None
+  }
+  let cutoff = now - after_ms
+  let idx_clause = if db.has_schema("index", "sessions_put_away").unwrap_or(false) {
+    " INDEXED BY sessions_put_away"
+  } else {
+    ""
+  }
+  let first_page_sql = "SELECT key, workspace, archived_at FROM sessions" + idx_clause +
+  " WHERE archived_at IS NOT NULL AND archived_at <= ?1 ORDER BY archived_at ASC, key ASC LIMIT 64"
+  let next_page_sql = "SELECT key, workspace, archived_at FROM sessions" + idx_clause +
+  " WHERE archived_at IS NOT NULL AND archived_at <= ?1 AND (archived_at, key) > (?2, ?3) ORDER BY archived_at ASC, key ASC LIMIT 64"
+  let prev_active = cursor.active
+  let prev_at = cursor.at
+  let prev_key = cursor.key
+  let rows = if prev_active {
+    match db.all(next_page_sql, [
+      base_codec::json_int64(cutoff),
+      base_codec::json_int64(prev_at),
+      base_codec::json_str(prev_key),
+    ]) {
+      Ok(rs) => rs
+      Err(_) => {
+        cursor.reset()
+        return None
+      }
+    }
+  } else {
+    match db.all(first_page_sql, [base_codec::json_int64(cutoff)]) {
+      Ok(rs) => rs
+      Err(_) => {
+        cursor.reset()
+        return None
+      }
+    }
+  }
+  let mut last_at = prev_at
+  let mut last_key = prev_key
   for r in rows {
     let key = text_column(r, "key")
     let ws = text_column(r, "workspace")
     let archived_at = match sql_db::row_val(r, "archived_at") { Num(v, _) => v.to_int64(); _ => -1L }
+    last_at = archived_at
+    last_key = key
     if key == "" || archived_at < 0L { continue }
     if !lease_room(db, jobs, owner, key, archived_at, true) { continue }
+    let mut handed_off = false
     if exclusive_paths(db, key) {
       match session_room_under_data(data, ws) {
-        Some(room) => {
-          let ws_dir = room + "/workspace"
-          let canonical_ok = match station_sys::realpath(ws) {
-            Some(real_ws) => real_ws == ws_dir
-            None => !fs_exists(w, ws_dir)
-          }
-          if canonical_ok {
-            if fs_exists(w, ws_dir) {
-              let real_data = station_sys::realpath(data).unwrap_or(data)
-              let mount_tok = host_runtime::CancelToken::new()
-              for entry in fs_list_dir(w, ws_dir) {
-                let target = ws_dir + "/" + entry
-                let rm_root = if target.starts_with(real_data + "/") { real_data } else { data }
-                if host_upkeep::check_mounts(w, mount_tok, target).is_err() {
-                  io_eprintln(w, "expire_archived_workspaces: refusing mount point " + target)
-                } else if host_upkeep::remove_tree_under_root(rm_root, target).is_err() {
-                  io_eprintln(w, "expire_archived_workspaces: failed to remove " + target)
-                }
-              }
-            }
-            let archive = room + "/workspace.tar.zst"
-            if fs_exists(w, archive) && !fs_remove(w, archive) {
-              io_eprintln(w, "expire_archived_workspaces: failed to remove " + archive)
-            }
-          }
+        Some(room) => match empty_room_async {
+          Some(dispatch) => { handed_off = dispatch(key, room, ws) }
+          None => empty_room(room, ws)
         }
         None => ()
       }
     }
+    if handed_off {
+      // At most 1 EmptyWorkspace job in flight at a time so shared WaitPool is never saturated;
+      // return None (not Some(now)) so the actor never busy-spins at wait_ms=0 while tar runs —
+      // EmptyWorkspace sets `empty_finished` and wakes the actor via `release_room` on completion.
+      cursor.active = true
+      cursor.at = archived_at
+      cursor.key = key
+      return None
+    }
     owner.rooms.end(key)
   }
+  let advanced = !prev_active || last_at > prev_at || (last_at == prev_at && last_key > prev_key)
+  if rows.length() == EXPIRE_ARCHIVED_PAGE_SIZE && advanced {
+    cursor.active = true
+    cursor.at = last_at
+    cursor.key = last_key
+    return Some(now)
+  }
+  cursor.reset()
+  let next_sql = "SELECT archived_at FROM sessions" + idx_clause +
+  " WHERE archived_at > ?1 ORDER BY archived_at ASC, key ASC LIMIT 1"
+  match db.first(next_sql, [base_codec::json_int64(cutoff)]) {
+    Ok(Some(row)) => match sql_db::row_val(row, "archived_at") {
+      Num(v, _) => Some(v.to_int64() + after_ms)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn expire_archived_workspaces(
+  w : World,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  data : String,
+  now : Int64,
+  cursor : ExpireArchivedCursor,
+  waits : WaitPool,
+) -> Option[Int64] {
+  if waits.empty_inflight.load() != 0 { return None }
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  let days = archived_workspace_days_from_cfg(cfg)
+  // Never run `empty_workspace` (`tar --zstd`) synchronously on the sessions actor, and keep at most
+  // 1 `EmptyWorkspace` job in flight on `waits` so agent MCP/tool calls are never starved.
+  let dispatch_async = fn(key : String, room : String, ws : String) -> Bool {
+    let ws_dir = room + "/workspace"
+    let canonical_ok = match station_sys::realpath(ws) {
+      Some(real_ws) => real_ws == ws_dir
+      None => !fs_exists(w, ws_dir)
+    }
+    if !canonical_ok || !host_upkeep::holds_more(room) { return false }
+    waits.try_submit_empty_workspace(owner.stop, data, key, room, del_dirname(ws), owner.box, owner.rooms)
+  }
+  let noop_cb = fn(_room : String, _ws : String) -> Unit { () }
+  let next_due = expire_archived_workspaces_step_with_days(db, jobs, owner, data, days, now, cursor, noop_cb, empty_room_async=Some(dispatch_async))
+  if waits.empty_inflight.load() == 0 {
+    let _ = relieve_archived_if_low(w, db, jobs, owner, data, days, noop_cb, empty_room_async=Some(dispatch_async))
+  }
+  next_due
 }
 
 fn autoarchive_interval_ms(w : World, data : String) -> Int64 {
@@ -376,72 +495,163 @@ fn session_is_pinned_for_archive(db : sql_db::Db, key : String) -> Bool {
   }
 }
 
-fn autoarchive_pass(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, data : String, now : Int64) -> Unit {
+fn autoarchive_config(w : World, data : String) -> (Double, Bool) {
   let cfg = base_codec::json_obj(read_config_obj(w, data))
   let days = match base_codec::json_get(cfg, "autoArchiveDays") {
     Some(Num(d, _)) if d > 0.0 => d
-    _ => return
+    _ => 0.0
   }
   let reviewed = match base_codec::json_get(cfg, "autoArchiveReviewed") {
     Some(Bool(b)) => b
     _ => false
   }
-  autoarchive_pass_with_days(db, jobs, owner, days, reviewed, now)
+  (days, reviewed)
+}
+
+fn enqueue_autoarchive_prep_with_cancel(db : sql_db::Db, cancel : host_runtime::CancelToken) -> Bool {
+  if !archive_pin_index_ready(db) {
+    enqueue_archive_marks_with_cancel(cancel)
+  } else {
+    enqueue_session_bindings_with_cancel(cancel)
+  }
 }
 
 fn autoarchive_pass_with_days(db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, days : Double, reviewed : Bool, now : Int64) -> Unit {
-  if days <= 0.0 || reviewed { return }
+  autoarchive_pass_with_hooks(db, jobs, owner, days, reviewed, now, fn() -> Unit {
+    if !archive_pin_index_ready(db) {
+      enqueue_archive_marks()
+    } else {
+      enqueue_session_bindings()
+    }
+  })
+}
+
+pub fn autoarchive_pass_with_hooks(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  days : Double,
+  reviewed : Bool,
+  now : Int64,
+  on_need_bindings : () -> Unit,
+) -> Unit {
+  let _ = autoarchive_pass_core(db, jobs, owner, days, reviewed, now, on_need_bindings)
+}
+
+fn archive_marks_handover_open() -> Bool {
+  match active_read_index_builder() {
+    Some(b) => b.handover_open.load() != 0
+    None => true
+  }
+}
+
+/// Computes the sessions-actor wait delay (ms) for the auto-archive timer.
+/// Returns `-1L` while `!serving` (handover) or disabled (`auto_iv <= 0L`) so
+/// `engine.wait` never busy-spins with a `0L` deadline before serving begins.
+fn autoarchive_wait_delay_ms(serving : Bool, auto_iv : Int64, auto_next_at : Int64, now_tick : Int64) -> Int64 {
+  if !serving || auto_iv <= 0L { return -1L }
+  if auto_next_at > now_tick { auto_next_at - now_tick } else { 0L }
+}
+
+fn autoarchive_pass_core(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  days : Double,
+  reviewed : Bool,
+  now : Int64,
+  on_need_prep : () -> Unit,
+) -> Bool {
+  if days <= 0.0 || reviewed { return false }
   if !archive_pin_index_ready(db) {
+    if !archive_marks_handover_open() {
+      on_need_prep()
+      return false
+    }
     let _ = station_store::install_archive_mark_index(db)
     if !archive_pin_index_ready(db) {
       let _ = builders_core::archive_marks_step(db, limit=256)
       if !archive_pin_index_ready(db) {
-        return
+        on_need_prep()
+        return false
       }
     }
   }
   let cutoff = now - (days * 86400000.0).to_int64()
-  let candidate_sql = "SELECT key FROM sessions WHERE archived_at IS NULL AND COALESCE(running,0)=0 AND last_active_at <= ?1 AND NOT EXISTS (SELECT 1 FROM archive_pin_rows p WHERE p.session = sessions.key) ORDER BY last_active_at ASC LIMIT 32"
-  let rows = match db.all(candidate_sql, [base_codec::json_int64(cutoff)]) {
-    Ok(rs) => rs
-    Err(_) => return
+  // Wait for session_binding_rows before archiving sessions so we never guess which sessions are bound.
+  if !(db.has_schema("table", "session_binding_meta").unwrap_or(false)) {
+    let _ = station_store::install_session_binding_index(db)
   }
-  for r in rows {
-    let key = text_column(r, "key")
-    if key == "" || owner.active.contains(key) || owner.warm.contains(key) || owner.rooms.held(key) { continue }
-    if session_is_pinned_for_archive(db, key) { continue }
-    let mut has_up_job = false
-    for j in jobs.list(Some(key)) {
-      if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() {
-        has_up_job = true
-        break
+  let bindings_ready = match station_store::session_bindings_ready(db) {
+    Ok(true) => true
+    Ok(false) => { on_need_prep(); false }
+    Err(_) => false
+  }
+  let first_page_sql = "SELECT key, last_active_at FROM sessions WHERE archived_at IS NULL AND COALESCE(running,0)=0 AND last_active_at <= ?1 AND COALESCE(shown_at,0) <= ?1 AND NOT EXISTS (SELECT 1 FROM archive_pin_rows p WHERE p.session = sessions.key) ORDER BY last_active_at ASC, key ASC LIMIT 32"
+  let next_page_sql = "SELECT key, last_active_at FROM sessions WHERE archived_at IS NULL AND COALESCE(running,0)=0 AND last_active_at <= ?1 AND COALESCE(shown_at,0) <= ?1 AND (last_active_at > ?2 OR (last_active_at = ?2 AND key > ?3)) AND NOT EXISTS (SELECT 1 FROM archive_pin_rows p WHERE p.session = sessions.key) ORDER BY last_active_at ASC, key ASC LIMIT 32"
+  let seen_anchors : Map[String, Bool] = Map::new()
+  let mut archived_count = 0
+  let mut more = false
+  let mut has_cursor = false
+  let mut cursor_at = 0L
+  let mut cursor_key = ""
+  if bindings_ready {
+    for _page in 0..<AUTO_ARCHIVE_MAX_PAGES {
+      if more { break }
+      let rows = if has_cursor {
+        match db.all(next_page_sql, [base_codec::json_int64(cutoff), base_codec::json_int64(cursor_at), base_codec::json_str(cursor_key)]) {
+          Ok(rs) => rs
+          Err(_) => break
+        }
+      } else {
+        match db.all(first_page_sql, [base_codec::json_int64(cutoff)]) {
+          Ok(rs) => rs
+          Err(_) => break
+        }
       }
+      if rows.length() == 0 { break }
+      for r in rows {
+        let key = text_column(r, "key")
+        let row_at = match sql_db::row_val(r, "last_active_at") { Num(v, _) => v.to_int64(); _ => cursor_at }
+        has_cursor = true
+        cursor_at = row_at
+        cursor_key = key
+        if key == "" { continue }
+        let anchor = match station_store::conversation_of(db, key) { Ok(a) => a; Err(_) => continue }
+        if seen_anchors.contains(anchor) { continue }
+        seen_anchors.set(anchor, true)
+        let members = match station_store::members_of(db, anchor) { Ok(ms) => ms; Err(_) => continue }
+        if members.length() == 0 { continue }
+        let mut all_ok = true
+        for m in members {
+          if !autoarchive_member_eligible(db, jobs, owner, m, cutoff, on_need_up_jobs=fn(sk : String) -> Unit { enqueue_autoarchive_key(KEY_SESSION_PREFIX + sk, on_need_prep) }) { all_ok = false; break }
+        }
+        if !all_ok { continue }
+        if archived_count >= AUTO_ARCHIVE_PER_PASS { more = true; break }
+        let archived_tx = db.tx(fn(t : sql_db::Db) -> Result[Option[station_store::ArchiveOutcome], sql_db::SqlError] {
+          autoarchive_commit_tx(t, anchor, members, cutoff, now)
+        })
+        match archived_tx {
+          Ok(Some(outcome)) => {
+            archived_count += 1
+            for leader in outcome.leaders { told_session(owner, leader) }
+            for ak in outcome.sessions { told_session(owner, ak); owner.archived.push(ak) }
+            let change_rows = archive_change_rows(outcome.threads, outcome.sessions, outcome.leaders)
+            if change_rows.length() > 0 {
+              match owner.told { Some(tell) => tell(change_rows); None => () }
+            }
+          }
+          _ => ()
+        }
+      }
+      if rows.length() < AUTO_ARCHIVE_PAGE_SIZE { break }
     }
-    if has_up_job { continue }
-    let archived_tx = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
-      let n = t.run(
-        "UPDATE sessions SET archived_at=?1, archived_by='auto' WHERE key=?2 AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM archive_pin_rows p WHERE p.session = sessions.key)",
-        [base_codec::json_int64(now), base_codec::json_str(key)],
-      )?
-      if n <= 0 {
-        return Ok(false)
-      }
-      let has_pw = t.first("SELECT 1 FROM sqlite_master WHERE type='table' AND name='password_requests'", [])?.is_some()
-      if has_pw {
-        let now_sec = now / 1000L
-        let _ = t.run(
-          "UPDATE password_requests SET status='withdrawn', body=json_set(body, '$.status', 'withdrawn', '$.decidedAt', ?2, '$.archivePendingNotify', 1) WHERE session=?1 AND status='pending'",
-          [base_codec::json_str(key), base_codec::json_int64(now_sec)],
-        )?
-        let _ = t.run(
-          "UPDATE password_requests SET body=json_set(body, '$.revokedAt', ?2) WHERE session=?1 AND status='granted' AND json_extract(body, '$.revokedAt') IS NULL",
-          [base_codec::json_str(key), base_codec::json_int64(now_sec)],
-        )?
-      }
-      Ok(true)
-    })
-    match archived_tx { Ok(true) => { told_session(owner, key); owner.archived.push(key) }; _ => () }
   }
+  if !more {
+    let (_, own_more) = autoarchive_hide_own_threads(db, jobs, owner, cutoff, now, archived_count, on_need_archive_last=fn(tid : Int64) -> Unit { enqueue_autoarchive_key(KEY_ARCHIVE_LAST_PREFIX + tid.to_string(), on_need_prep) })
+    if own_more { more = true }
+  }
+  more
 }
 
 extern "C" fn host_awake_spawn(use_systemd : Int) -> Int
@@ -457,73 +667,6 @@ struct AwakeHolder {
 
 fn AwakeHolder::new() -> AwakeHolder {
   AwakeHolder::{ pid: 0, last_work_ms: None, last_check_mono_ms: None, last_unheld_mono_ms: None, unheld: false }
-}
-
-let AWAKE_CHECK_EVERY_MS : Int64 = 20000L
-let AWAKE_LINGER_MS : Int64 = 60000L
-let AWAKE_JOB_SPAN_MS : Int64 = 7200000L
-
-fn awake_last_turn_since(db_opt : Option[sql_db::Db], session : String, fallback : Int64, now_ms : Int64) -> Int64 {
-  match db_opt {
-    None => fallback
-    Some(db) => match db.first(
-      "SELECT l.started_at, l.ended_at FROM sessions s LEFT JOIN turns l ON l.id = (SELECT id FROM turns t2 WHERE t2.session_key = s.key ORDER BY t2.started_at DESC, t2.rowid DESC LIMIT 1) WHERE s.key = ?1",
-      [base_codec::json_str(session)],
-    ) {
-      Ok(Some(row)) => {
-        if sql_db::is_json_null(sql_db::row_val(row, "started_at")) {
-          fallback
-        } else if sql_db::is_json_null(sql_db::row_val(row, "ended_at")) {
-          now_ms
-        } else {
-          match sql_db::row_val(row, "ended_at") {
-            Num(n, _) => n.to_int64()
-            _ => fallback
-          }
-        }
-      }
-      _ => fallback
-    }
-  }
-}
-
-fn AwakeHolder::needs_hold_at(jobs : station_jobs::JobManager, owner : TurnOwner, now_ms : Int64) -> Bool {
-  if owner.active.length() > 0 { return true }
-  let active_jobs : Array[station_jobs::JobRecord] = []
-  for j in jobs.list() {
-    if (j.watch || j.port.is_none()) && station_jobs::job_state_is_up(j.state) {
-      active_jobs.push(j)
-    }
-  }
-  if active_jobs.length() == 0 {
-    return false
-  }
-  let db_path = owner.data + "/stillfail.db"
-  let db_opt : Option[sql_db::Db] = if station_sys::stat_raw(db_path).is_some() {
-    match sql_db::Db::attach(db_path, 50) {
-      Ok(db) => Some(db)
-      Err(_) => None
-    }
-  } else {
-    None
-  }
-  let mut hold = false
-  for j in active_jobs {
-    let since = awake_last_turn_since(db_opt, j.session, j.started_at, now_ms)
-    if now_ms - since < AWAKE_JOB_SPAN_MS {
-      hold = true
-      break
-    }
-  }
-  match db_opt {
-    Some(db) => db.close()
-    None => ()
-  }
-  hold
-}
-
-fn AwakeHolder::needs_hold(jobs : station_jobs::JobManager, owner : TurnOwner) -> Bool {
-  AwakeHolder::needs_hold_at(jobs, owner, host_shim::wall_ms())
 }
 
 // The jobs whose process runs now (jobs.ts `runningCount`).
@@ -611,7 +754,11 @@ fn AwakeHolder::sync(self : AwakeHolder, w : World, data : String, jobs : statio
     wall_ms,
     mono_ms,
     owner.active.length(),
-    fn(now : Int64) -> Bool { AwakeHolder::needs_hold_at(jobs, owner, now) },
+    fn(now : Int64) -> Bool {
+      awake_check_needs_hold(jobs, owner, now, fn(msg : String) -> Unit {
+        io_eprintln(w, "awake check failed: " + msg)
+      })
+    },
     fn() -> Int {
       // (Windows holds it by a power request of the process's own, runner_socket.c: no program to find)
       let use_systemd = if station_sys::os_name() == "win32" {

@@ -861,12 +861,24 @@ try {
     vDev.build = `0.1.${ROOT_OUT_FROM_BUILD}`;
     await vDev.restart();
     for (const id of both()) log(`  A sees ${id === fifthId ? "the first" : "the second"}: ${short(await inThree(vDev, id, (s) => s.state !== "online" && s.state !== "connecting" && s.cause === "lock"))}`);
-    // (told by the stations that her lock was begun anew: the warning a device of the log left behind is to show)
-    await vDev.personal((p) => p.standing === "replaced", 60_000);
     // (as locks.ts round 5's A installed anew before it joins: no vault)
     const o = await vDev.call("vault.open", { workspace: three, item: aliceVault.item }).then((o) => o, (x) => x as Error);
     log(`  A's vault.open: ${o instanceof Error ? o.message.slice(0, 200) : "opened"}`);
     if (!(o instanceof Error)) throw new Error(`A opened alice's item: ${JSON.stringify(o)?.slice(0, 200)}`);
+  });
+  // A may remember the third station as a keeper of the old log. N joined after it was taken out,
+  // so both of N's keepers can report the new log and N must show the replacement warning.
+  await check("N, also on alice's old log, learns her lock was replaced from both keepers", async () => {
+    nDev.build = `0.1.${ROOT_OUT_FROM_BUILD}`;
+    await nDev.restart();
+    try {
+      for (const id of both()) await inThree(nDev, id, (s) => s.state !== "online" && s.state !== "connecting" && s.cause === "lock");
+      await nDev.personal((p) => p.standing === "replaced", 60_000);
+      const o = await nDev.call("vault.open", { workspace: three, item: aliceVault.item }).then((o) => o, (x) => x as Error);
+      if (!(o instanceof Error)) throw new Error(`N opened alice's item: ${JSON.stringify(o)?.slice(0, 200)}`);
+    } finally {
+      await nDev.close();
+    }
   });
   // An app of a release that takes a moved chain but reads a removal of the root's person as nothing: told to update
   // (请更新) where she is out of `~root`, never refused for the lock; in again once it says a release that reads it.

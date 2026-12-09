@@ -6,10 +6,10 @@
 # (Frameworks/hermes.framework, React Native 0.81.4's, as Android's; scripts/core.sh hermes-apple), its icon
 # (scripts/mac-icon.swift, its variant's), an Info.plist of its own. Signed with MAC_SIGN_IDENTITY (CI: still.fail's,
 # imported by .github/mac_signing.py), else ad hoc; checked with codesign's strict verify. Signed with a Developer ID,
-# it is notarized before it is zipped (mac_signing.py notarize): Gatekeeper lets it open downloaded. Its ticket is not
-# stapled: stapling fetches it from Apple's CloudKit, whose connection from CI's Mac dropped in most of main's runs
-# (Error 68, the app notarized), and nothing needs it there: a download is opened online (Gatekeeper asks Apple for the
-# ticket then), and the app's own updates are not quarantined.
+# it is notarized together with its DMG in a single pass (mac-dmg.sh -> mac_signing.py notarize --best-effort-staple,
+# or mac_signing.py notarize --no-staple on the app when MBUI_SKIP_DMG=1): Apple notarizes both the DMG and inner .app
+# by CDHash in one round-trip, and stapling the DMG is best-effort (retried then downgraded to a warning on transient
+# CloudKit errors so Gatekeeper falls back to online ticket lookup without breaking releases).
 #   pion/app/scripts/mac-app.sh            build and bundle it, then sign it (below)
 #   pion/app/scripts/mac-app.sh build      build and bundle it only (signed ad hoc)
 #   pion/app/scripts/mac-app.sh sign       sign it (MAC_SIGN_IDENTITY, else ad hoc), check it, zip it:
@@ -110,6 +110,7 @@ OUT=$A/out/mac
 [ "$STILLFAIL_CORE" = ts ] || OUT=$A/out/mac-pion
 APPDIR="$OUT/$NAME.app"
 ZIP=$OUT/$ZIP_NAME-$N-arm64-mac.zip
+DMG=$OUT/$ZIP_NAME-$N-arm64-mac.dmg
 mkdir -p "$OUT"
 t0=$(now)
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$MAC_MIN_VERSION}
@@ -161,9 +162,15 @@ with open(sys.argv[1], "wb") as f:
   codesign --force --sign "${MAC_SIGN_IDENTITY:--}" "${app[@]}" "$APPDIR"
   codesign --verify --deep --strict --verbose=2 "$APPDIR" 2>&1 | sed 's/^/codesign: /'
   codesign -dvv "$APPDIR" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature|Format)=' | sed 's/^/codesign: /'
-  case "${MAC_SIGN_IDENTITY:-}" in "Developer ID Application:"*) python3 "$SF_SRC/.github/mac_signing.py" notarize "$APPDIR" --no-staple ;; esac
+  rm -f "$ZIP" "$DMG"
+  if [ -z "${MBUI_SKIP_DMG:-}" ]; then
+    # Single-pass Apple notarization: mac-dmg.sh builds, signs, and submits the .dmg (containing the signed .app)
+    # to notarytool once, which notarizes both the .dmg and inner .app by CDHash in one round-trip, then staples the .dmg.
+    SF_SRC="$SF_SRC" bash "$D/mac-dmg.sh" "$APPDIR" "$DMG" "$NAME"
+  else
+    case "${MAC_SIGN_IDENTITY:-}" in "Developer ID Application:"*) python3 "$SF_SRC/.github/mac_signing.py" notarize "$APPDIR" --no-staple ;; esac
+  fi
   spctl --assess --type execute -vv "$APPDIR" 2>&1 | sed 's/^/spctl: /' || true
-  rm -f "$ZIP"
   (cd "$OUT" && ditto -c -k --sequesterRsrc --keepParent "$NAME.app" "$(basename "$ZIP")")
   echo "mac-app.sh: $(basename "$ZIP") $(wc -c < "$ZIP" | tr -d ' ') bytes, signed and zipped in $(secs $t) s"
 }
@@ -192,7 +199,7 @@ if [ -n "${MBUI_MAC_FROM:-}" ]; then
   [ "$their_build" = "$N" ] || { echo "mac-app.sh: $MBUI_MAC_FROM is build $their_build, not $N" >&2; exit 1; }
   case $their_id in *.beta) their_face=beta ;; *) their_face=stable ;; esac
   [ "$their_face" = "$FACE" ] || { echo "mac-app.sh: $MBUI_MAC_FROM ($their_id) has the $their_face face, not $FACE" >&2; exit 1; }
-  rm -rf "$APPDIR" "$ZIP"
+  rm -rf "$APPDIR" "$ZIP" "$DMG"
   ditto "$from" "$APPDIR"
   rm -rf "$OUT/from" "$APPDIR/Contents/_CodeSignature"
   their_exe=$(plutil -extract CFBundleExecutable raw "$APPDIR/Contents/Info.plist")
@@ -267,7 +274,7 @@ else
       && [ -f "$ICON.assets/Assets.car" ] || { cat "$ICON.assets/actool.log" >&2; rm -rf "$ICON.assets"; exit 1; }
   fi
 
-  rm -rf "$APPDIR" "$ZIP"
+  rm -rf "$APPDIR" "$ZIP" "$DMG"
   mkdir -p "$APPDIR/Contents/MacOS" "$APPDIR/Contents/Resources" "$APPDIR/Contents/Frameworks" "$APPDIR/Contents/Helpers"
   cp "$BIN" "$APPDIR/Contents/MacOS/$EXE"
   # Only the copies in the app are trimmed, before signing: the build keeps its symbols for diagnostics.

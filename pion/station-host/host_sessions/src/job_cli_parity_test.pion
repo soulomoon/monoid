@@ -1,0 +1,183 @@
+// Parity test for `station/test/job-cli.test.ts`:
+// Installs the real `stillfail-cli` (`STILLFAIL_CLI`) as `stillfail-job` via
+// `station_jobs::JobManager::install_command` and executes `notify` (special shell/cmd characters
+// and multi-arg words), `screen`, `show`, unset `STILLFAIL_JOB_SCREEN` passthrough, and no-arg
+// usage exit code 2 against a live loopback `/jobs/notify` + `/jobs/screen` server.
+
+import "host_native"
+import "host_shim"
+import "station_common"
+import "station_jobs"
+import "station_sys"
+
+fn jcli_serve_one(lfd : Int64, heard : Array[String]) -> Bool {
+  let cfd = match host_native::sock_accept(lfd, -1, 5000) {
+    Ok(fd) => fd
+    Err(_) => return false
+  }
+  let mut raw = ""
+  for _ in 0..<16 {
+    match host_native::sock_read(cfd, -1, 200) {
+      Ok(b) if b.length() > 0 => {
+        raw = raw + b.to_string()
+        if raw.contains("\r\n\r\n") { break }
+      }
+      _ => break
+    }
+  }
+  let sep = raw.index_of("\r\n\r\n")
+  if sep >= 0 {
+    let head = raw.slice(0, sep)
+    let mut body = raw.slice(sep + 4, raw.length())
+    let mut want_len = 0
+    for line in head.split("\r\n") {
+      let low = station_common::ascii_lower(line)
+      if low.starts_with("content-length:") {
+        want_len = sql_db::parse_int64_strict(low.slice(15, low.length()).trim()).unwrap_or(0L).to_int()
+      }
+    }
+    while body.to_bytes().length() < want_len {
+      match host_native::sock_read(cfd, -1, 500) {
+        Ok(b) if b.length() > 0 => body = body + b.to_string()
+        _ => break
+      }
+    }
+    let first_line = head.split("\r\n")[0]
+    let path = if first_line.contains(" /jobs/screen ") { "/jobs/screen" } else { "/jobs/notify" }
+    debug_assert(station_common::ascii_lower(head).contains("authorization: bearer tok-1"), "missing Bearer tok-1: " + head)
+    heard.push(path + " " + body)
+    let resp_body = if path == "/jobs/screen" {
+      if body.starts_with("take ") { "{\"screen\":\"yours\"}" } else { "{\"screen\":\"given\"}" }
+    } else {
+      "{\"ok\":true}"
+    }
+    let http = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+    resp_body.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + resp_body
+    let _ = host_native::sock_write(cfd, http.to_bytes(), -1, 500)
+  }
+  host_native::sock_close(cfd)
+  true
+}
+
+fn jcli_run_cmd(
+  eid : Int64,
+  bin_dir : String,
+  base : String,
+  args : Array[String],
+  lfd : Option[Int64],
+  heard : Array[String],
+  expect_reqs : Int,
+  screen_override~ : Option[String] = None,
+) -> (Int, String, String) {
+  let old_path = station_sys::env_get("PATH").unwrap_or("/usr/bin:/bin")
+  let screen_val = match screen_override { Some(v) => v; None => base + "/jobs/screen" }
+  let env : Array[String] = [
+    "PATH=" + bin_dir + ":" + old_path,
+    "STILLFAIL_JOB_TOKEN=tok-1",
+    "STILLFAIL_JOB_NOTIFY=" + base + "/jobs/notify",
+    "STILLFAIL_JOB_SCREEN=" + screen_val,
+  ]
+  let opts = station_sys::SpawnOptions::{
+    program: bin_dir + "/stillfail-job",
+    args: args,
+    env: Some(env),
+    cwd: bin_dir,
+    new_pgid: false,
+    strip_malloc_space_efficient: true,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  let child = match station_sys::proc_spawn(eid, opts) {
+    Ok(c) => c
+    Err(e) => panic("proc_spawn stillfail-job: " + e)
+  }
+  let mut served = 0
+  match lfd {
+    Some(fd) => {
+      while served < expect_reqs {
+        debug_assert(jcli_serve_one(fd, heard), "expected HTTP request #" + served.to_string())
+        served = served + 1
+      }
+    }
+    None => ()
+  }
+  let mut out = ""
+  let mut err = ""
+  let mut code = -1
+  let mut exited = false
+  let mut out_eof = false
+  let mut err_eof = false
+  let deadline = host_shim::now_ms() + 10000L
+  while !(exited && out_eof && err_eof) && host_shim::now_ms() < deadline {
+    match host_shim::wait(100L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == eid => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(b)) => out = out + b.to_string()
+          Some(station_sys::SysEvent::ProcStderr(b)) => err = err + b.to_string()
+          Some(station_sys::SysEvent::ProcStdoutEof) => out_eof = true
+          Some(station_sys::SysEvent::ProcStderrEof) => err_eof = true
+          Some(station_sys::SysEvent::ProcExit(st)) => { code = st.code; exited = true }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  child.close()
+  (code, out, err)
+}
+
+test "parity(job-cli): real stillfail-job notify special chars, screen/show exit codes, unset screen passthrough, and usage exit 2" {
+  if station_sys::os_name() == "win32" { return }
+  let cli = match station_sys::env_get("STILLFAIL_CLI") {
+    Some(p) if p != "" && station_sys::stat_raw_err(p).is_ok() => p
+    _ => panic("STILLFAIL_CLI does not name the station's stillfail-cli (node scripts/native.ts run cli -- ...)")
+  }
+  let dir = scratch("job-cli-parity")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let (lfd, port) = match host_native::sock_listen_local() {
+    Ok(p) => p
+    Err(e) => panic("sock_listen_local: " + e)
+  }
+  let base = "http://127.0.0.1:" + port.to_string()
+  let jobs = station_jobs::JobManager::new(
+    dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    base + "/jobs/notify",
+    fn(_s : String, _t : String) -> Unit {},
+    fn(_j : station_jobs::JobRecord) -> Unit {},
+  )
+  debug_assert(jobs.install_command(cli, false), "install stillfail-job")
+  let bin_dir = dir + "/jobs/bin"
+  let heard : Array[String] = []
+
+  // 1) notify with shell/cmd special characters & multi-arg words.
+  let special = "direct & 100% \"ok\" ^ <done> | $HOME `id` \\ 'q'"
+  let (c1, _, e1) = jcli_run_cmd(9101L, bin_dir, base, ["notify", special], Some(lfd), heard, 1)
+  debug_assert(c1 == 0 && e1 == "", "notify special exit=" + c1.to_string() + " err=" + e1)
+  let (c2, _, e2) = jcli_run_cmd(9102L, bin_dir, base, ["notify", "half", "way"], Some(lfd), heard, 1)
+  debug_assert(c2 == 0 && e2 == "", "notify multi exit=" + c2.to_string() + " err=" + e2)
+  debug_assert(heard.length() == 2 && heard[0] == "/jobs/notify " + special && heard[1] == "/jobs/notify half way", "notify heard mismatch")
+
+  // 2) screen and show pass child exit codes 3 and 4, take & give screen; unset screen runs command directly (exit 5).
+  heard.clear()
+  let (c3, _, _) = jcli_run_cmd(9103L, bin_dir, base, ["screen", "sh", "-c", "exit 3"], Some(lfd), heard, 2)
+  debug_assert(c3 == 3 && heard.length() == 2 && heard[0].starts_with("/jobs/screen take ") && heard[1].starts_with("/jobs/screen give "), "screen exit 3 + take/give")
+
+  heard.clear()
+  let (c4, _, _) = jcli_run_cmd(9104L, bin_dir, base, ["show", "sh", "-c", "exit 4"], Some(lfd), heard, 2)
+  debug_assert(c4 == 4 && heard.length() == 2 && heard[0].starts_with("/jobs/screen take ") && heard[1].starts_with("/jobs/screen give "), "show exit 4 + take/give")
+
+  let (c5, _, _) = jcli_run_cmd(9105L, bin_dir, base, ["screen", "sh", "-c", "exit 5"], None, heard, 0, screen_override=Some(""))
+  debug_assert(c5 == 5, "unset STILLFAIL_JOB_SCREEN exit 5, got " + c5.to_string())
+
+  // 3) No args prints exact usage and exits 2.
+  let (cu, _, eu) = jcli_run_cmd(9106L, bin_dir, base, [], None, heard, 0)
+  debug_assert(cu == 2 && eu.trim() == "usage: stillfail-job notify <words> | stillfail-job screen <command>... | stillfail-job show <command>...", "usage mismatch: code=" + cu.to_string() + " err=" + eu)
+
+  host_native::sock_close(lfd)
+  host_native::release_shell()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+}

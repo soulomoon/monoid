@@ -31,7 +31,7 @@ pub fn is_rig_ungated_method(method : String) -> Bool {
   method == "describe" || method == "task.get" || method == "task.gets" ||
   method == "task.log" || method == "task.list" || method == "task.stop" ||
   method == "task.files" || method == "task.collected" || method == "task.mirrors" ||
-  method == "task.clean" || method == "file.get" || method == "sync.changes" ||
+  method == "task.clean" || method == "file.get" || method == "sync.abort" || method == "sync.changes" ||
   method == "session.close" || method == "session.size" || method == "vault.capabilities" ||
   method == "vault.revoke"
 }
@@ -379,6 +379,32 @@ fn[Q] RigRemoting::serve_rig_only(self : RigRemoting[Q], w : World, req : host_m
 
 /// Lightweight pure-rig `RemoteHost` + shell pump actor: reuses `SessionEngine` (`#remote` + `#jobs`),
 /// `RemoteHost`, and `JobsHost` with no agent runners, connects, or local vault.
+fn attach_rig_jobs_ends(desk : RemoteJobsEndsDesk) -> WaitPool {
+  let waits = WaitPool::new(2, 16)
+  desk.waits = Some(waits)
+  waits
+}
+
+fn open_rig_remoting(
+  w : World,
+  engine : SessionEngine,
+  data : String,
+  mcp_port : Int,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  notices : InboxNotices,
+  plane : Option[host_mesh::PlaneInbox],
+  requests : host_runtime::Mailbox[Request],
+  dummy_admin : host_runtime::Mailbox[host_http::Publication],
+  comma_bridge : host_connects::CommaBridge,
+  devices : Option[host_devices::DevicesService] = None,
+) -> (Remoting, WaitPool) {
+  let remoting = open_remoting(w, engine, data, "", mcp_port, db, jobs, notices, plane, requests, dummy_admin, None, comma_bridge, devices=devices, rig_only=true)
+  let waits = attach_rig_jobs_ends(remoting.jobs_ends)
+  remoting.place_waits = Some(waits)
+  (remoting, waits)
+}
+
 pub fn run_rig_remoting(
   w : World,
   data : String,
@@ -403,15 +429,18 @@ pub fn run_rig_remoting(
     None => { engine.close(); requests.release(w); dummy_admin.release(w); let _ = ready.send(false); return Err("rig database closed") }
   }
   let _ = devices.sync_rigs_from_cloud_json(data)
-  let schedule = JobSchedule::{ adopted: Map::new(), stop_waiters: Map::new(), next_check: 0L, through: -1L }
+  let schedule = JobSchedule::{ adopted: Map::new(), stop_waiters: Map::new(), pending_starts: [], next_check: 0L, through: -1L, hooks: None }
   let notices = InboxNotices::new()
-  let jobs = open_jobs(w, data, mcp_port, db, schedule, notices)
+  let fence_probe = JobFenceProbeTask::new()
+  let jobs = open_jobs(w, data, mcp_port, db, schedule, notices, resolve_fence=Some(fn() -> Option[station_jobs::JobFence] { fence_probe.resolve(w, stop) }))
   let comma_bridge = host_connects::CommaBridge::new()
-  let remoting = open_remoting(w, engine, data, "", mcp_port, db, jobs, notices, Some(plane), requests, dummy_admin, None, comma_bridge, devices=Some(devices.clone()), rig_only=true)
+  let (remoting, waits) = open_rig_remoting(w, engine, data, mcp_port, db, jobs, notices, Some(plane), requests, dummy_admin, comma_bridge, devices=Some(devices.clone()))
+  jobs.fence_pending = !jobs.fence_resolved
   let dev_ev = host_devices::DeviceEventsQueue::new()
   devices.subscribe_device_events(dev_ev)
   let mut last_reconcile = 0L
   scope(w, fn(s : Scope) -> Unit {
+    waits.start(w, s, None)
     let (spool_ch, spool_gate) = spawn_rig_spool_checker(w, s, data, Some(devices.clone()))
     let sent : Mutex[Map[String,Sent]] = Mutex::new(Map::new())
     let commands : Channel[IncomingGrant] = Channel::new(8)
@@ -430,6 +459,12 @@ pub fn run_rig_remoting(
     }
     remoting.start_rig(Some(spool_gate))
     let _ = ready.send(true)
+    if jobs.fence_pending {
+      spawn(s, fn() -> Unit {
+        let _ = fence_probe.resolve(w, stop)
+        if requests.send(Request::JobFenceReady) { wake() }
+      })
+    }
     spawn(s, fn() -> Unit {
       while true {
         match dev_ev.wait() {
@@ -450,10 +485,18 @@ pub fn run_rig_remoting(
       let due = remoting.delay(now)
       let active = remoting.has_active_rig_jobs()
       let base_wait = if active { if due >= 0L && due < 250L { due } else { 250L } } else { due }
-      let wait_ms = schedule.delay(jobs, clock_now_ms(w), base_wait)
+      let wait_ms = schedule.delay(jobs, clock_now_ms(w), base_wait, on_adopted_ended=Some(fn() -> Unit { remoting.resume_jobs_queue() }))
       match engine.wait(wait_ms) {
         None => ()
-        Some(Sys(id, _)) if id == 1L => drain_rig_notices(remoting, requests)
+        Some(Sys(id, _)) if id == 1L => drain_rig_notices(remoting, requests, on_fence=fn() -> Unit {
+          match fence_probe.ready_result() {
+            Ready(f) => {
+              remoting.set_job_fence(f)
+              let _ = jobs.tick_restarts(clock_now_ms(w))
+            }
+            Cancelled | Pending => ()
+          }
+        })
         Some(Sys(id, _)) if id == MESH_WAKE => {
           while true {
             match remoting.peer_out.try_recv() {
@@ -487,9 +530,17 @@ pub fn run_rig_remoting(
         Some(ev) => engine.app.host.dispatch_event(ev)
       }
     }
+    host_runtime::cancel(stop)
+    waits.stop()
     requests.stop()
-    while requests.receive() is Some(Http(_, done)) {
-      let _ = done.send(reply(503, "the rig is stopping"))
+    while true {
+      match requests.receive() {
+        Some(Http(_, done)) => { let _ = done.send(reply(503, "the rig is stopping")) }
+        Some(RemoteJobsEndsDone(req_id, _)) => remoting.finish_jobs_ends(req_id, Err("the rig is stopping"))
+        Some(PlaceDrain) => remoting.drain_place_checks()
+        None => break
+        Some(_) => ()
+      }
     }
     host_runtime::cancel(stop)
     commands.close()

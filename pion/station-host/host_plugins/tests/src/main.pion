@@ -1,0 +1,194 @@
+// `pionc run pion/station-host/host_plugins/tests` (from the repository's root): a plugin's agent tool over real TLS,
+// then the plugins' gates on a lock that changes (gates.pion) and a connect plugin's WebSocket (connect.pion).
+// The real `tool_linear_demo` module is installed in a temporary workspace and its tool called through
+// `PluginTools`; the tracker is a TLS server on this machine whose certificate for `api.linear.app` a test CA made
+// here signed. The resolver answers a public address, which `check_resolved` passes as any; the dialer takes that
+// address to the local server, verifying the name against the test CA. Nothing of the host's policy is opened for
+// loopback. Prints one JSON line; exit 0 passed, 1 failed.
+
+import "host_native"
+import "host_plugins"
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_sys"
+import "station_vault"
+
+let WS : String = "ws_tools_tls"
+let TOKEN : String = "lin_api_tls_5e4d3c2b1a"
+let PUBLIC_IP : String = "93.184.216.34"
+
+// The tracker: `n` connections, each one GET answered as the demo's API would, what it heard kept in `seen`.
+fn serve(listener : Int64, cert_pem : String, key_pem : String, n : Int, seen : Mutex[Array[String]]) -> Unit {
+  for _ in 0..<n {
+    let c = match host_native::sock_accept(listener, -1, 10000) {
+      Ok(raw) =>
+      match host_native::sock_tls_accept(raw, cert_pem, key_pem, Bytes::new(0), -1, 5000) {
+        Ok(c) => c
+        Err(_) => continue
+      }
+      Err(_) => return
+    }
+    let sb = StringBuilder::new()
+    while sb.to_string().index_of("\r\n\r\n") < 0 {
+      match host_native::sock_read(c, -1, 5000) {
+        Ok(piece) if piece.length() > 0 => sb.write_string(piece.to_string())
+        _ => break
+      }
+    }
+    seen.lock().push(sb.to_string())
+    seen.unlock()
+    let body = "{\"title\":\"Fix login\",\"state\":\"In Progress\"}"
+    let _ = host_native::sock_write(c, ("HTTP/1.1 200 OK\r\ncontent-length: " + body.length().to_string() + "\r\n\r\n" + body).to_bytes(), -1, 5000)
+    host_native::sock_end(c)
+    host_native::sock_close(c)
+  }
+}
+
+// A tracker that takes the request and never answers, keeping what it heard, until the caller lets go.
+fn stall(listener : Int64, cert_pem : String, key_pem : String, heard : Mutex[Array[String]]) -> Unit {
+  let c = match host_native::sock_accept(listener, -1, 10000) {
+    Ok(raw) =>
+    match host_native::sock_tls_accept(raw, cert_pem, key_pem, Bytes::new(0), -1, 5000) {
+      Ok(c) => c
+      Err(_) => return
+    }
+    Err(_) => return
+  }
+  let sb = StringBuilder::new()
+  while sb.to_string().index_of("\r\n\r\n") < 0 {
+    match host_native::sock_read(c, -1, 5000) {
+      Ok(piece) if piece.length() > 0 => sb.write_string(piece.to_string())
+      _ => break
+    }
+  }
+  heard.lock().push(sb.to_string())
+  heard.unlock()
+  let _ = host_native::sock_read(c, -1, 20000)
+  host_native::sock_close(c)
+}
+
+// A network whose one read is entered with the station told to stop: the read itself must be ended by `wake` (a
+// plain TCP connection to a listener that never answers when `tls` is false, else TLS to `port`). Each read is counted.
+fn stopping_net(port : Int, ca_pem : String, tls : Bool, stop : host_runtime::CancelToken, wake : Int, reads : Array[Int]) -> host_plugins::Net {
+  host_plugins::Net::{
+    resolve: fn(_host, _ms) { Ok([PUBLIC_IP]) },
+    dial: fn(_ip, _port, sni, _ca, ms) {
+      let h = if tls { host_native::sock_tls_dial("127.0.0.1", port, sni, ca_pem, wake, ms)? } else { host_native::sock_dial("127.0.0.1", port, wake, ms)? }
+      Ok(host_plugins::Conn::{
+        write: fn(b, ms) { host_native::sock_write(h, b, wake, ms) },
+        read: fn(ms) {
+          reads.push(ms)
+          host_runtime::cancel(stop)
+          host_native::sock_read(h, wake, ms)
+        },
+        close: fn() { host_native::sock_close(h) },
+      })
+    },
+  }
+}
+
+// A call whose read is entered with the station stopping: (what it answered, reads, ms it took). Without the wake
+// the read would wait out its 15 s.
+fn stop_in_read(world : World, tools : host_plugins::PluginTools, get : String, secret : (String, String, String) -> Result[host_plugins::Secret, proto::PolicyError], port : Int, ca_pem : String, tls : Bool, now : Int64) -> (String, Int, Int64) {
+  let stop = host_runtime::CancelToken::new()
+  let wake = host_runtime::subscribe(stop)
+  let reads : Array[Int] = []
+  let t0 = clock_monotonic_us()
+  let a = tools.call(WS, reg::SafeModePolicy::Open, get, "{\"id\":\"ENG-9\"}", host_plugins::CallEnv::{ secret, net: stopping_net(port, ca_pem, tls, stop, wake, reads), stop, now_ms: now, clock: host_plugins::wall_clock })
+  let took = (clock_monotonic_us() - t0) / 1000L
+  if wake >= 0 {
+    host_runtime::unsubscribe(world, stop, wake)
+  }
+  ((if wake < 0 { "no wake: " } else { "" }) + a.text, reads.length(), took)
+}
+
+fn net_to(port : Int, ca_pem : String, dialed : Array[String], wake : Int = -1) -> host_plugins::Net {
+  host_plugins::Net::{
+    resolve: fn(_host, _ms) { Ok([PUBLIC_IP]) },
+    dial: fn(ip, _port, sni, ca, ms) {
+      dialed.push(ip + " " + sni + " " + ca)
+      let h = host_native::sock_tls_dial("127.0.0.1", port, sni, ca_pem, wake, ms)?
+      Ok(host_plugins::Conn::{ write: fn(b, ms) { host_native::sock_write(h, b, wake, ms) }, read: fn(ms) { host_native::sock_read(h, wake, ms) }, close: fn() { host_native::sock_close(h) } })
+    },
+  }
+}
+
+fn run(world : World) -> Result[String, String] {
+  let data = station_sys::tmpdir() + "/host-plugins-tls-" + clock_monotonic_us().to_string()
+  let manifest = fs_read(world, "pion/plugin_sdk/examples/tool_linear_demo/manifest.json")?
+  let wasm = fs_read_bytes(world, "pion/station-host/host_plugins/testdata/tool_linear_demo.wasm")?
+  let e = reg::entry_of_request(reg::build_approval_request(WS, manifest, wasm)?, "sub_member", None)
+  host_plugins::write_blob(data, WS, e.wasm_sha256, wasm)?
+  host_plugins::save_registry(data, reg::install_entry(reg::empty_registry(WS), e)?)?
+  let now = clock_now_ms(world)
+  let ca = station_vault::make_ca(now - 60000L, "plugin tools test CA", "plugin-tools-test-ca-key-entropy".to_bytes(), "ca-serial-entropy".to_bytes())?
+  let leaf = station_vault::make_leaf(ca, "api.linear.app", now - 60000L, "plugin-tools-test-leaf-key-bytes".to_bytes(), "leaf-serial-bytes".to_bytes())?
+  let (listener, port) = host_native::sock_listen_local()?
+  let seen : Mutex[Array[String]] = Mutex::new([])
+  let tools = host_plugins::PluginTools::new(data, host_plugins::SyncBox::new())
+  let get = host_plugins::tool_name("monoid.example.tool-linear", "linear_get_issue")
+  let secret = fn(plugin : String, key : String, host : String) -> Result[host_plugins::Secret, proto::PolicyError] {
+    if plugin == "monoid.example.tool-linear" && key == "api_token" && host == "api.linear.app" { Ok(host_plugins::Secret::{ value: TOKEN, active: fn() { true } }) } else { Err(proto::policy_err("secret_unset", key)) }
+  }
+  let dialed : Array[String] = []
+  let env = fn(ca : String) { host_plugins::CallEnv::{ secret, net: net_to(port, ca, dialed), stop: host_runtime::CancelToken::new(), now_ms: now, clock: host_plugins::wall_clock } }
+  let mut ok = host_plugins::ToolAnswer::{ text: "", is_error: true }
+  let mut untrusted = ok
+  scope(world, fn(s : Scope) -> Unit {
+    let (sv, cert, key) = (seen, leaf.cert_pem(), leaf.key_pem())
+    spawn(s, fn() -> Unit { serve(listener, cert, key, 2, sv) })
+    ok = tools.call(WS, reg::SafeModePolicy::Open, get, "{\"id\":\"ENG-7\"}", env(ca.cert_pem()))
+    // (a certificate no root here signed: refused before anything is sent)
+    untrusted = tools.call(WS, reg::SafeModePolicy::Open, get, "{\"id\":\"ENG-8\"}", env(""))
+  })
+  // (the station told to stop as the call reads the tracker's answer: the wake ends the read at once, over TLS to a
+  // tracker that heard the request, and over a plain connection to a listener that never answers)
+  let heard : Mutex[Array[String]] = Mutex::new([])
+  let mut over_tls = ("", 0, 0L)
+  scope(world, fn(s : Scope) -> Unit {
+    let (cert, key, hv) = (leaf.cert_pem(), leaf.key_pem(), heard)
+    spawn(s, fn() -> Unit { stall(listener, cert, key, hv) })
+    over_tls = stop_in_read(world, tools, get, secret, port, ca.cert_pem(), true, now)
+  })
+  let (quiet, quiet_port) = host_native::sock_listen_local()?
+  let plain = stop_in_read(world, tools, get, secret, quiet_port, "", false, now)
+  host_native::sock_listen_close(quiet)
+  let tracker = heard.lock()
+  let stalled = if tracker.length() == 1 { tracker[0] } else { "" }
+  heard.unlock()
+  host_native::sock_listen_close(listener)
+  let heard = seen.lock()
+  let req = if heard.length() == 1 { heard[0] } else { "" }
+  seen.unlock()
+  if ok.is_error || !ok.text.contains("Fix login") || ok.text.contains(TOKEN) {
+    Err("the call over TLS: " + ok.text)
+  } else if !req.starts_with("GET /v1/issues/ENG-7 ") || !req.contains("Authorization: Bearer " + TOKEN) {
+    Err("the tracker heard: " + req)
+  } else if !untrusted.is_error || dialed != [PUBLIC_IP + " api.linear.app ", PUBLIC_IP + " api.linear.app "] {
+    Err("an untrusted certificate or another address was taken: " + untrusted.text)
+  } else if !stalled.starts_with("GET /v1/issues/ENG-9 ") {
+    Err("the stalled tracker heard: " + stalled)
+  } else if over_tls.0 != "stopped: the station is stopping" || over_tls.1 != 1 || over_tls.2 >= 5000L {
+    Err("a TLS read as the station stops: " + over_tls.0 + ", " + over_tls.1.to_string() + " reads in " + over_tls.2.to_string() + " ms")
+  } else if plain.0 != "stopped: the station is stopping" || plain.1 != 1 || plain.2 >= 5000L {
+    Err("a plain read as the station stops: " + plain.0 + ", " + plain.1.to_string() + " reads in " + plain.2.to_string() + " ms")
+  } else {
+    Ok(ok.text)
+  }
+}
+
+pub fn main(world : World) -> Int {
+  // (the claims and the connect run on experimental points: on for this run, as `STILLFAIL_PLUGIN_ALPHA=1` turns them on)
+  host_plugins::set_station_alpha_for_test(Some(true))
+  let (ok, said) = match run(world) {
+    Ok(a) =>
+    match (match gates_e2e(world) { Ok(_) => connect_e2e(world); Err(e) => Err("gates: " + e) }) {
+      Ok(c) => (true, ("answer", proto::js(a + "\n" + c)))
+      Err(e) => (false, ("error", proto::js("connect: " + e)))
+    }
+    Err(e) => (false, ("error", proto::js(e)))
+  }
+  io_println(world, proto::json_text(proto::obj([("ok", proto::Json::Bool(ok)), said])))
+  if ok { 0 } else { 1 }
+}

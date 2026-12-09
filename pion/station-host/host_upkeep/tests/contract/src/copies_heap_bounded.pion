@@ -1,0 +1,277 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_native"
+import "host_shim"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_sys"
+
+// Full 96 MB (100 threads x 120 messages x 8000 B = 96,000,000 B, > 3 x 24 MiB)
+// export -> whole fold -> restore memory-bounded parity test
+// (station/test/replica-heap-bounded.test.ts:11-15,32-43).
+//
+// Platform measurement note:
+// - Linux (`hwm_reset = true`): trims glibc arenas (`malloc_trim`) and resets the
+//   kernel high-water mark via `/proc/self/clear_refs` ("5\n"), then reads `VmHWM`
+//   from `/proc/self/status` — measuring the TRUE instantaneous kernel peak delta
+//   across export, whole fold, and restore.
+// - macOS (`hwm_reset = false`): `/proc` does not exist; samples `ri_phys_footprint`
+//   via `station_sys::process_usage_json` between passes / phases (inter-pass
+//   resident footprint, not sub-pass instantaneous HWM).
+
+let HB_LIMIT_BYTES : Int64 = 25165824L // 24 MiB (24 * 1024 * 1024)
+
+fn hb_read_proc_status_kb(w : World, field : String) -> Option[Int64] {
+  match fs_read(w, "/proc/self/status") {
+    Err(_) => None
+    Ok(text) => {
+      let lines = text.split("\n")
+      for line in lines {
+        if line.starts_with(field) {
+          let rest = line.slice(field.length(), line.length()).trim()
+          let parts = rest.split(" ")
+          if parts.length() > 0 {
+            match base_codec::parse_int64_str(parts[0]) {
+              Some(kb) => return Some(kb * 1024L)
+              None => ()
+            }
+          }
+        }
+      }
+      None
+    }
+  }
+}
+
+fn hb_reset_hwm_linux(w : World) -> Bool {
+  if station_sys::os_name() != "linux" {
+    return false
+  }
+  host_shim::malloc_trim()
+  match fs_write(w, "/proc/self/clear_refs", "5\n") {
+    Ok(_) => true
+    Err(e) => panic("linux /proc/self/clear_refs reset failed: " + e)
+  }
+}
+
+fn hb_macos_footprint_bytes() -> Int64 {
+  let raw = station_sys::process_usage_json([host_shim::pid()])
+  match base_codec::json_parse(raw) {
+    Ok(base_codec::Json::Arr(xs)) => {
+      if xs.length() > 0 {
+        match base_codec::json_get(xs[0], "footprint") {
+          Some(base_codec::Json::Num(n, _)) => n.to_int64()
+          _ => host_shim::rss_bytes()
+        }
+      } else {
+        host_shim::rss_bytes()
+      }
+    }
+    _ => host_shim::rss_bytes()
+  }
+}
+
+fn hb_sample_mem_bytes(w : World, hwm_reset : Bool) -> Int64 {
+  if hwm_reset {
+    match hb_read_proc_status_kb(w, "VmHWM:") {
+      Some(b) => b
+      None => panic("linux /proc/self/status missing VmHWM")
+    }
+  } else if station_sys::os_name() == "darwin" {
+    hb_macos_footprint_bytes()
+  } else {
+    host_shim::rss_bytes()
+  }
+}
+
+fn hb_baseline_mem_bytes(w : World, hwm_reset : Bool) -> Int64 {
+  if hwm_reset {
+    match hb_read_proc_status_kb(w, "VmRSS:") {
+      Some(b) => b
+      None => panic("linux /proc/self/status missing VmRSS")
+    }
+  } else if station_sys::os_name() == "darwin" {
+    hb_macos_footprint_bytes()
+  } else {
+    host_shim::rss_bytes()
+  }
+}
+
+fn test_heap_bounded_stream(w : World, root : String) -> Unit {
+  let t0 = clock_monotonic_us()
+  let src = root + "/hb-src"
+  let dst = root + "/hb-dst"
+  debug_assert(station_sys::mkdir_p(src + "/replica") && station_sys::mkdir_p(dst), "mkdir hb")
+  let db = cl_init_db(src + "/stillfail.db")
+  let _ = db.exec("PRAGMA synchronous = OFF;")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:big','chat','thread','claude','cc','/w','t-big',1,1,NULL)",
+      [],
+    ).is_ok(),
+    "insert chat:big",
+  )
+  let base_words = "the quick brown fox jumps over the lazy dog "
+  let sb = StringBuilder::new()
+  for _ in 0..<182 {
+    sb.write_string(base_words)
+  }
+  let text8000 = sb.to_string().slice(0, 8000)
+  debug_assert(text8000.length() == 8000, "8000-char payload")
+
+  let threads = 100
+  let each = 120
+  let raw_bytes : Int64 = threads.to_int64() * each.to_int64() * 8000L
+  debug_assert(raw_bytes > 3L * HB_LIMIT_BYTES, "raw copy is >3x the 24 MiB ceiling")
+
+  let res_seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for ti in 0..<threads {
+      let _ = t.run("INSERT INTO threads(surface,channel,thread_ts,title,created_at) VALUES('ember','C',?1,?2,1)", [
+        base_codec::json_str("big-" + ti.to_string()),
+        base_codec::json_str("Big " + ti.to_string()),
+      ])?
+      let tid = match t.first("SELECT last_insert_rowid() AS id", [])? {
+        Some(r) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+        None => 0L
+      }
+      let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'chat:big','chat',1)", [sql_db::int64_to_json(tid)])?
+      for n in 1..<(each + 1) {
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','lin@example.com',?3,1)",
+          [sql_db::int64_to_json(tid), sql_db::int64_to_json(n.to_int64()), base_codec::json_str(ti.to_string() + "." + n.to_string() + " " + text8000)],
+        )?
+      }
+    }
+    Ok(())
+  })
+  debug_assert(res_seed.is_ok(), "seeded 12,000 x 8000 B (96 MB) messages")
+  db.close()
+
+  let t_seed_ms = (clock_monotonic_us() - t0) / 1000L
+  // Trim arenas and establish clean kernel baseline after seeding.
+  let hwm_reset = hb_reset_hwm_linux(w)
+  let mem_before = hb_baseline_mem_bytes(w, hwm_reset)
+  let mut mem_peak = mem_before
+
+  let mut now_ms = 1000.0
+  let exp = match builders_replica::Exporter::new(
+    builders_core::ShellClient::new(), "/", src + "/stillfail.db", src + "/replica", src, CL_ORIGIN,
+    fn() -> Double { now_ms = now_ms + 1.0; now_ms },
+    batch_bytes=1048576,
+  ) { Ok(e) => e; Err(e) => panic("open hb exporter: " + e) }
+  let places = match js_json::parse("{\"home\":\"" + CL_HOME + "\",\"workspaces\":[{\"workspace\":\"" + CL_HOME + "\",\"name\":\"big\"}]}") { Ok(v) => v; Err(e) => panic(e) }
+  exp.set_places(places)
+  let empty_told = js_json::JValue::Obj([])
+  let mut last_pass = match exp.pass(empty_told) { Ok(v) => v; Err(e) => panic("hb pass 0: " + e) }
+  let mem_pass0 = hb_sample_mem_bytes(w, hwm_reset)
+  if mem_pass0 > mem_peak { mem_peak = mem_pass0 }
+  let mut passes = 1
+  while cl_jbool(last_pass, "more") {
+    last_pass = match exp.pass(empty_told) { Ok(v) => v; Err(e) => panic("hb pass: " + e) }
+    passes = passes + 1
+    let m = hb_sample_mem_bytes(w, hwm_reset)
+    if m > mem_peak { mem_peak = m }
+  }
+  let t_exp_ms = (clock_monotonic_us() - t0) / 1000L
+  let mem_after_exp = hb_sample_mem_bytes(w, hwm_reset)
+  if mem_after_exp > mem_peak { mem_peak = mem_after_exp }
+
+  let head_json = match base_codec::json_parse(js_json::stringify(last_pass)) {
+    Ok(v) => base_codec::json_get(base_codec::json_get(v, "heads").unwrap_or(base_codec::json_null()), CL_HOME).unwrap_or(base_codec::json_null())
+    Err(e) => panic(e)
+  }
+  let head1 = match station_replica::as_head(head_json) { Some(h) => h; None => panic("hb head1") }
+  debug_assert(head1.batches.length() > 10, "export produced >10 bounded batches: " + head1.batches.length().to_string())
+  debug_assert(head1.messages == threads * each, "export messages == 12000")
+
+  // Whole fold (matching replica-heap-worker.ts: removedSessions triggers whole generation fold).
+  let fold_told = match js_json::parse("{\"removedSessions\":[{\"key\":\"chat:none\",\"ws\":null}]}") { Ok(v) => v; Err(e) => panic(e) }
+  let mut fold_pass = match exp.pass(fold_told) { Ok(v) => v; Err(e) => panic("hb fold: " + e) }
+  while cl_jbool(fold_pass, "more") {
+    fold_pass = match exp.pass(empty_told) { Ok(v) => v; Err(e) => panic("hb fold more: " + e) }
+  }
+  exp.close()
+  let t_fold_ms = (clock_monotonic_us() - t0) / 1000L
+  let mem_after_fold = hb_sample_mem_bytes(w, hwm_reset)
+  if mem_after_fold > mem_peak { mem_peak = mem_after_fold }
+
+  let fold_head_json = match base_codec::json_parse(js_json::stringify(fold_pass)) {
+    Ok(v) => base_codec::json_get(base_codec::json_get(v, "heads").unwrap_or(base_codec::json_null()), CL_HOME).unwrap_or(base_codec::json_null())
+    Err(e) => panic(e)
+  }
+  let head2 = match station_replica::as_head(fold_head_json) { Some(h) => h; None => panic("hb head2") }
+  debug_assert(head2.batches.length() > 10, "whole fold writes >10 batches: " + head2.batches.length().to_string())
+  debug_assert(head2.messages == threads * each, "folded messages == 12000")
+
+  let dst_db = cl_init_db(dst + "/stillfail.db")
+  dst_db.close()
+  cl_stage_restore(src + "/replica/own/" + CL_HOME + "/" + head2.gen, dst, CL_HOME, CL_ORIGIN, head2.gen, head2)
+  let _ = match builders_replica::take_back(builders_core::ShellClient::new(), "/", dst, dst + "/stillfail.db", 2000.0) {
+    Ok(Some(r)) => r
+    Ok(None) => panic("hb restore None")
+    Err(e) => panic("hb restore: " + e)
+  }
+  let t_restore_ms = (clock_monotonic_us() - t0) / 1000L
+  let mem_after_restore = hb_sample_mem_bytes(w, hwm_reset)
+  if mem_after_restore > mem_peak { mem_peak = mem_after_restore }
+
+  let verify_db = match sql_db::Db::attach(dst + "/stillfail.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let count_entries = match verify_db.first("SELECT COUNT(*) AS n FROM entries", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+  verify_db.close()
+  debug_assert(count_entries == threads * each, "every message taken back: " + count_entries.to_string())
+
+  let mem_delta = if mem_peak > mem_before { mem_peak - mem_before } else { 0L }
+  let pass0_delta = if mem_pass0 > mem_before { mem_pass0 - mem_before } else { 0L }
+  let exp_delta = if mem_after_exp > mem_before { mem_after_exp - mem_before } else { 0L }
+  let fold_delta = if mem_after_fold > mem_before { mem_after_fold - mem_before } else { 0L }
+  let restore_delta = if mem_after_restore > mem_before { mem_after_restore - mem_before } else { 0L }
+  io_println(
+    w,
+    "[heap-bounded] hwm_reset=" +
+    hwm_reset.to_string() +
+    " raw_bytes=" +
+    raw_bytes.to_string() +
+    " passes=" +
+    passes.to_string() +
+    " batches=" +
+    head1.batches.length().to_string() +
+    " folded_batches=" +
+    head2.batches.length().to_string() +
+    " before=" +
+    mem_before.to_string() +
+    " peak=" +
+    mem_peak.to_string() +
+    " delta=" +
+    mem_delta.to_string() +
+    " pass0_delta=" +
+    pass0_delta.to_string() +
+    " exp_delta=" +
+    exp_delta.to_string() +
+    " fold_delta=" +
+    fold_delta.to_string() +
+    " restore_delta=" +
+    restore_delta.to_string() +
+    " seed_ms=" +
+    t_seed_ms.to_string() +
+    " exp_ms=" +
+    t_exp_ms.to_string() +
+    " fold_ms=" +
+    t_fold_ms.to_string() +
+    " total_ms=" +
+    t_restore_ms.to_string(),
+  )
+  debug_assert(mem_delta < HB_LIMIT_BYTES, "96 MB export->fold->restore peak memory delta exceeded 24 MiB: " + mem_delta.to_string())
+}
+
+fn copies_heap_bounded_only(w : World, root : String) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(root + "/shell")
+  let _ = host_native::acquire_shell(root + "/shell")
+  test_heap_bounded_stream(w, root)
+  host_native::release_shell()
+  Ok(())
+}

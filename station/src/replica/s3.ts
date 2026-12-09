@@ -307,6 +307,17 @@ export class S3Client {
     return buf;
   }
 
+  /// Whether `key` is there, and its size (`HEAD`): `null` for 404; any other failure (403, a credential refused, the
+  /// network) throws, so a caller deciding on it fails closed.
+  async headObject(key: string): Promise<{ size: number } | null> {
+    const res = await this.#fetch("HEAD", key, {}, Buffer.alloc(0));
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 404) return null;
+    if (!res.ok) throw new S3HttpError(res.status, `S3 HEAD ${key} failed (${res.status})`);
+    const size = Number(res.headers.get("content-length") ?? "");
+    return { size: Number.isFinite(size) ? size : -1 };
+  }
+
   async getObjectStream(key: string): Promise<AsyncIterable<Buffer>> {
     const res = await this.#fetch("GET", key, {}, Buffer.alloc(0));
     if (!res.ok) {

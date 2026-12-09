@@ -1,0 +1,556 @@
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "host_native"
+import "readops_core"
+import "readops_local"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+
+// Parity tests for:
+// - station/test/usage-fill.test.ts
+// - station/test/usage-old-schema-no-fill.test.ts
+// - station/test/usage-replay-writes.test.ts
+// - station/test/usage-thread-read.test.ts
+// - station/test/usage-timing-bounded.test.ts
+
+let UF_HOUR : Int64 = 3600000L
+
+fn uf_from_before(db : sql_db::Db, now : Int64) -> Unit {
+  let trigs = match db.all("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'usage_15m_%'", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for i in 0..<trigs.length() {
+    let _ = db.exec("DROP TRIGGER \"" + text_column(trigs[i], "name") + "\"")
+  }
+  let _ = db.exec(
+    "DROP TABLE usage_15m; DROP TABLE usage_quarter_totals; DROP TABLE usage_scope_totals; DROP TABLE usage_15m_meta;" +
+    " DROP TABLE usage_15m_replace; UPDATE usage SET rollup_counted = 0;",
+  )
+  debug_assert(station_store::install_usage_15m(db, now).is_ok(), "install_usage_15m")
+}
+
+fn uf_old_station(hours : Int = 200) -> sql_db::Db {
+  let db = ucp_open(":memory:")
+  ucp_strip_compact(db)
+  uc_ins_session(db, "a", Some("A"))
+  uc_ins_session(db, "h", None)
+  let acalls : Array[(builders_usage::Call, builders_usage::For)] = []
+  for i in 0..<hours {
+    let mut c = ucp_call("a" + i.to_string(), (i.to_int64() * UF_HOUR).to_double(), "m", Some(100.0))
+    c = builders_usage::Call::{
+      id: c.id, at: c.at, model: c.model, subagent: false, fast: false, input: (i + 1).to_double(),
+      cache_read: 0.0, cache_write: 0.0, cache_write_long: 0.0, output: 1.0, calls: 1.0,
+      context: Some(100.0), window: Some(1000.0), gen_ms: 0.0,
+    }
+    acalls.push((c, ucp_for()))
+  }
+  let _ = ucp_record(db, "a", hours.to_double(), "m", acalls)
+  let hcalls : Array[(builders_usage::Call, builders_usage::For)] = []
+  for i in 0..<(hours / 2) {
+    let c = builders_usage::Call::{
+      id: "h" + i.to_string(), at: (i.to_int64() * 2L * UF_HOUR + 60000L).to_double(), model: Some("m"),
+      subagent: false, fast: false, input: (1000 + i).to_double(), cache_read: 0.0, cache_write: 0.0,
+      cache_write_long: 0.0, output: 1.0, calls: 1.0, context: Some(100.0), window: Some(1000.0), gen_ms: 0.0,
+    }
+    hcalls.push((c, ucp_for()))
+  }
+  let _ = ucp_record(db, "h", (hours / 2).to_double(), "m", hcalls)
+  let now = hours.to_int64() * UF_HOUR
+  uf_from_before(db, now)
+  debug_assert(station_store::install_compact_usage(db).is_ok(), "install_compact_usage")
+  let after_call = builders_usage::Call::{
+    id: "after", at: (now + UF_HOUR).to_double(), model: Some("m"), subagent: false, fast: false, input: 5.0,
+    cache_read: 0.0, cache_write: 0.0, cache_write_long: 0.0, output: 1.0, calls: 1.0,
+    context: Some(100.0), window: Some(1000.0), gen_ms: 0.0,
+  }
+  let _ = ucp_record(db, "a", (hours + 1).to_double(), "m", [(after_call, ucp_for())])
+  db
+}
+
+fn uf_fill_all(db : sql_db::Db, batch : Int = 16) -> Int {
+  let mut steps = 0
+  while true {
+    match builders_core::usage_retire_fill_step(db, batch=batch) {
+      Ok(true) => break
+      Ok(false) => {
+        steps = steps + 1
+        debug_assert(steps < 200, "fill converges")
+      }
+      Err(_) => panic("fill step failed")
+    }
+  }
+  steps
+}
+
+fn uf_truth_days(db : sql_db::Db, ws : Option[String] = None) -> String {
+  let sql = match ws {
+    None =>
+    "SELECT strftime('%Y-%m-%d', u.at / 1000, 'unixepoch') AS day, SUM(u.calls) AS calls, SUM(u.input + u.output) AS tokens FROM usage u JOIN sessions s ON s.key = u.session GROUP BY 1 ORDER BY 1"
+    Some(_) =>
+    "SELECT strftime('%Y-%m-%d', u.at / 1000, 'unixepoch') AS day, SUM(u.calls) AS calls, SUM(u.input + u.output) AS tokens FROM usage u JOIN sessions s ON s.key = u.session WHERE s.ws = ?1 GROUP BY 1 ORDER BY 1"
+  }
+  let params = match ws { None => []; Some(w) => [base_codec::json_str(w)] }
+  let rows = match db.all(sql, params) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut out = ""
+  for i in 0..<rows.length() {
+    if i > 0 { out = out + ";" }
+    let calls = match sql_db::row_val(rows[i], "calls") { Num(v, _) => v.to_int64(); _ => 0L }
+    let toks = match sql_db::row_val(rows[i], "tokens") { Num(v, _) => v.to_int64(); _ => 0L }
+    out = out + text_column(rows[i], "day") + ":" + calls.to_string() + ":" + toks.to_string()
+  }
+  out
+}
+
+fn uf_history_days(db : sql_db::Db, ws : Option[String] = None, home : Bool = false) -> (Option[Int64], String) {
+  let h = match readops_usage::usage_history(db, 0L, uc_viewer(ws, home), None) {
+    Ok(j) => j
+    Err(e) => panic(read_err(e))
+  }
+  let since = match base_codec::json_get(h, "since") { Some(Num(v, _)) => Some(v.to_int64()); _ => None }
+  let days = match base_codec::json_get(h, "days") { Some(Arr(xs)) => xs; _ => [] }
+  let mut out = ""
+  for i in 0..<days.length() {
+    if i > 0 { out = out + ";" }
+    out = out + field(days[i], "day") + ":" + ad_num(days[i], "calls").to_string() + ":" + ad_num(days[i], "tokens").to_string()
+  }
+  (since, out)
+}
+
+fn uf_outflow_days(db : sql_db::Db, from : Int64, to : Int64) -> String {
+  let ask = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("from", base_codec::json_int64(from)),
+      ("to", base_codec::json_int64(to)),
+      ("tz", base_codec::json_int(0)),
+      ("ws", base_codec::json_obj([("workspace", base_codec::json_str("A")), ("home", base_codec::json_bool(false))])),
+    ])),
+  ])
+  let res = match readops_usage::outflow_usage(db, readops_core::ReaderState::new(builders_core::ShellClient::new(), "/"), "/tmp", ask) {
+    Ok(j) => j
+    Err(e) => panic(read_err(e))
+  }
+  let rows = match base_codec::json_get(res, "rows") { Some(Arr(xs)) => xs; _ => [] }
+  let m : Map[String, (Int64, Int64)] = Map::new()
+  for i in 0..<rows.length() {
+    let d = field(rows[i], "day")
+    let (c, t) = m.get(d).unwrap_or((0L, 0L))
+    m.set(d, (c + ad_num(rows[i], "calls"), t + ad_num(rows[i], "input") + ad_num(rows[i], "output")))
+  }
+  let keys : Array[String] = []
+  for k in m.keys() { keys.push(k) }
+  for i in 1..<keys.length() {
+    let cur = keys[i]
+    let mut j = i - 1
+    while j >= 0 && keys[j] > cur { keys[j + 1] = keys[j]; j = j - 1 }
+    keys[j + 1] = cur
+  }
+  let mut out = ""
+  for i in 0..<keys.length() {
+    if i > 0 { out = out + ";" }
+    let (c, t) = m.get(keys[i]).unwrap_or((0L, 0L))
+    out = out + keys[i] + ":" + c.to_string() + ":" + t.to_string()
+  }
+  out
+}
+
+test "usage-fill: old station gets historical days back in bounded batches with concurrent writes, viewer isolation, rollback safety, and context retention" {
+  // 1. Full backfill + scope totals + outflow + idempotent final step
+  let db = uf_old_station(200)
+  let (s0, _) = uf_history_days(db)
+  debug_assert(s0 == Some(200L * UF_HOUR), "initial since = 200h")
+  debug_assert(uf_outflow_days(db, 0L, 201L * UF_HOUR + 1L) == "1970-01-09:1:6", "only call after quarters began")
+  let steps = uf_fill_all(db, batch=16)
+  debug_assert(steps > 3, "filled in >3 batches")
+  let (s1, d1) = uf_history_days(db)
+  debug_assert(s1 == None, "since is None once complete")
+  debug_assert(d1 == uf_truth_days(db), "history days match SQL truth")
+  debug_assert(uf_outflow_days(db, 0L, 201L * UF_HOUR + 1L) == uf_truth_days(db, ws=Some("A")), "outflow matches ws A truth")
+  debug_assert(match builders_core::usage_retire_fill_step(db) { Ok(true) => true; _ => false }, "idempotent done=true")
+  // Viewer isolation
+  let (_, da) = uf_history_days(db, ws=Some("A"), home=false)
+  debug_assert(da == uf_truth_days(db, ws=Some("A")), "viewer A sees only ws A")
+  db.close()
+
+  // 2. Concurrent late writes/updates/deletes before & after reached cursor + context retention
+  let db2 = uf_old_station(200)
+  let ctx_before = uc_str(db2, "SELECT COALESCE(context_uncertain,0) || ':' || COALESCE(context_runtime,'') || ':' || COALESCE(context_model,'') AS s FROM usage_minute_scope WHERE session = 'a'")
+  debug_assert(ucp_ctx_ats(db2, "a", 5) == (201L * UF_HOUR).to_string(), "1 context before fill")
+  debug_assert(match builders_core::usage_retire_fill_step(db2, batch=16) { Ok(false) => true; _ => false }, "first batch not done")
+  let (reached_opt, _) = uf_history_days(db2)
+  let reached = match reached_opt { Some(v) => v; None => panic("expected reached") }
+  debug_assert(reached < 200L * UF_HOUR && reached % 900000L == 0L, "cursor moves back on whole quarter")
+  let mk = fn(id : String, at : Int64, inp : Double, outp : Double) -> builders_usage::Call {
+    builders_usage::Call::{
+      id: id, at: at.to_double(), model: Some("m"), subagent: false, fast: false, input: inp,
+      cache_read: 0.0, cache_write: 0.0, cache_write_long: 0.0, output: outp, calls: 1.0,
+      context: Some(100.0), window: Some(1000.0), gen_ms: 0.0,
+    }
+  }
+  let _ = ucp_record(db2, "a", 250.0, "m", [(mk("late-old", 3L * UF_HOUR + 5L, 7.0, 1.0), ucp_for()), (mk("a10", 10L * UF_HOUR, 11.0, 50.0), ucp_for())])
+  let _ = db2.run("DELETE FROM usage WHERE id = 'a20'", [])
+  let _ = ucp_record(db2, "a", 251.0, "m", [(mk("late-new", reached + 5L, 9.0, 1.0), ucp_for()), (mk("a199", 199L * UF_HOUR, 200.0, 60.0), ucp_for())])
+  let _ = db2.run("DELETE FROM usage WHERE id = 'a198'", [])
+  let _ = uf_fill_all(db2, batch=16)
+  let (_, d2) = uf_history_days(db2)
+  debug_assert(d2 == uf_truth_days(db2), "concurrent writes during fill match truth")
+  debug_assert(uf_outflow_days(db2, 0L, 201L * UF_HOUR + 1L) == uf_truth_days(db2, ws=Some("A")), "concurrent outflow matches truth")
+  let _ = ucp_record(db2, "a", 252.0, "m", [(mk("after-all", 2L * UF_HOUR, 3.0, 1.0), ucp_for())])
+  let _ = db2.run("DELETE FROM usage WHERE id = 'h4'", [])
+  let (_, d3) = uf_history_days(db2)
+  debug_assert(d3 == uf_truth_days(db2), "post-fill writes match truth")
+  db2.close()
+
+  // 3. Failed batch rollback leaves everything unchanged + context preserved
+  let db3 = uf_old_station(200)
+  let before_counted = uc_i64(db3, "SELECT COUNT(*) AS n FROM usage WHERE rollup_counted = 1")
+  let (before_since, before_days) = uf_history_days(db3)
+  let _ = db3.exec("CREATE TRIGGER fail_fill BEFORE INSERT ON usage_15m BEGIN SELECT RAISE(ABORT, 'no room'); END")
+  debug_assert(builders_core::usage_retire_fill_step(db3, batch=16).is_err(), "trigger aborts fill step")
+  let _ = db3.exec("DROP TRIGGER fail_fill")
+  let (after_fail_since, after_fail_days) = uf_history_days(db3)
+  debug_assert(after_fail_since == before_since && after_fail_days == before_days, "failed batch rolled back")
+  debug_assert(uc_i64(db3, "SELECT COUNT(*) AS n FROM usage WHERE rollup_counted = 1") == before_counted, "rollup_counted unchanged")
+  let _ = uf_fill_all(db3, batch=16)
+  let (_, final_days) = uf_history_days(db3)
+  debug_assert(final_days == uf_truth_days(db3), "recovery fill matches truth")
+  let ctx_after = uc_str(db3, "SELECT COALESCE(context_uncertain,0) || ':' || COALESCE(context_runtime,'') || ':' || COALESCE(context_model,'') AS s FROM usage_minute_scope WHERE session = 'a'")
+  debug_assert(ctx_after == ctx_before, "session context preserved across historical fill")
+  db3.close()
+}
+
+test "usage-old-schema-no-fill: upgrading old usage schema installs incremental source without reading old calls and never presents incomplete old totals" {
+  // 1. Incremental source installs on old DB with pre-existing usage row without aggregating it
+  for recursive in ["OFF", "ON"] {
+    let dir = uc_tmp_dir("usage-old-totals-" + recursive)
+    let path = dir + "/stillfail.db"
+    let db = ucp_open(path)
+    ucp_strip_compact(db)
+    uc_ins_session(db, "old", Some("A"))
+    let _ = ucp_record(db, "old", 1.0, "m", [(ucp_call("before", 100.0, "m", None, output=2.0), ucp_for())])
+    let _ = db.run("INSERT OR REPLACE INTO session_usage(session,usage) VALUES('old','{\"modelCalls\":1,\"inputTokens\":10}')", [])
+    let _ = db.exec("DROP TRIGGER usage_totals_add; DROP TRIGGER usage_totals_drop; DROP TRIGGER usage_totals_grow; DROP TABLE usage_totals")
+    db.close()
+
+    // Reopen as an existing v13 store (without re-running init_schema) and observe every SQL statement
+    // during read_indexes / install_incremental_usage_totals: must NEVER scan historical `usage` columns.
+    let db2 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    let mut bad_usage_scans = 0
+    db2.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+      if uc_sql_reads_table(sql, "usage") {
+        let low = station_common::ascii_lower(sql)
+        // Only the O(1) existence check `SELECT 1 FROM usage LIMIT 1` is permitted.
+        if !low.contains("select 1 from usage limit 1") {
+          bad_usage_scans += 1
+        }
+      }
+    }))
+    debug_assert(station_store::install_incremental_usage_totals(db2).is_ok(), "install_incremental_usage_totals")
+    db2.set_query_observer(None)
+    debug_assert(bad_usage_scans == 0, "install must not scan historical usage rows (scans=" + bad_usage_scans.to_string() + ")")
+    let _ = db2.exec("PRAGMA recursive_triggers = " + recursive)
+    debug_assert(uc_i64(db2, "SELECT COUNT(*) AS n FROM usage_totals") == 0L, "old call was not aggregated")
+    debug_assert(!uc_ok_bool(station_store::usage_totals_complete(db2, "old")), "old session totals incomplete")
+    debug_assert(match usage_of_session(db2, "old") { Ok(xs) => xs.length() == 0; Err(_) => false }, "usage_of_session returns [] for incomplete old")
+
+    let _ = ucp_record(db2, "old", 2.0, "m", [(ucp_call("after", 200.0, "m", None, output=4.0), ucp_for())])
+    let _ = db2.exec(
+      "UPDATE usage SET output = 9 WHERE id = 'before';" +
+      " INSERT OR REPLACE INTO usage SELECT * FROM usage WHERE id = 'before';" +
+      " DELETE FROM usage WHERE id = 'before';" +
+      " INSERT OR REPLACE INTO usage SELECT * FROM usage WHERE id = 'after'",
+    )
+    debug_assert(uc_i64(db2, "SELECT calls AS n FROM usage_totals WHERE session = 'old'") == 1L, "only 1 post-upgrade call in usage_totals (" + recursive + ")")
+    debug_assert(uc_i64(db2, "SELECT output AS n FROM usage_totals WHERE session = 'old'") == 4L, "output=4 (" + recursive + ")")
+    debug_assert(match usage_of_session(db2, "old") { Ok(xs) => xs.length() == 0; Err(_) => false }, "still not presented as complete")
+    // Production save_count must NOT write partial counts, and public admin_get_session_detail must return usage: null!
+    let rstate = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+    debug_assert(db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "old") }).is_ok(), "save_count old")
+    debug_assert(uc_str(db2, "SELECT usage AS s FROM session_usage WHERE session = 'old'") == "{\"modelCalls\":1,\"inputTokens\":10}", "save_count left stale row untouched without writing partial output=4")
+    let detail_old = admin_session_detail_reply(db2, "old")
+    debug_assert(detail_old.status == 200 && detail_old.body.contains("\"usage\":null"), "public session detail hides stale/incomplete usage as null: " + detail_old.body)
+
+    uc_ins_session(db2, "new", Some("A"))
+    let _ = ucp_record(db2, "new", 1.0, "m", [(ucp_call("new", 300.0, "m", None, output=5.0), ucp_for())])
+    debug_assert(uc_ok_bool(station_store::usage_totals_complete(db2, "new")), "new session totals complete")
+    let ng = match usage_of_session(db2, "new") { Ok(xs) => xs; Err(e) => panic(e.message) }
+    debug_assert(ng.length() == 1 && ng[0].calls == 1.0 && ng[0].input == 10.0 && ng[0].output == 5.0, "new session usage complete")
+    debug_assert(db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "new") }).is_ok(), "save_count new")
+    let detail_new = admin_session_detail_reply(db2, "new")
+    debug_assert(detail_new.status == 200 && detail_new.body.contains("\"outputTokens\":5"), "new complete session exposed in detail: " + detail_new.body)
+    db2.close()
+
+    let db3 = ucp_open(path)
+    let ng2 = match usage_of_session(db3, "new") { Ok(xs) => xs; Err(e) => panic(e.message) }
+    debug_assert(ng2.length() == 1 && ng2[0].output == 5.0, "survives reopen")
+    debug_assert(!uc_ok_bool(station_store::usage_totals_complete(db3, "old")), "old still incomplete after reopen")
+    db3.close()
+    uc_rm_rf(dir)
+  }
+}
+
+test "usage-replay-writes: replaying unchanged usage writes zero total_changes before and after index retirement" {
+  for retired in [false, true] {
+    let db = ucp_open(":memory:")
+    uc_ins_session(db, "a", Some("A"))
+    if retired {
+      debug_assert(station_store::install_compact_usage(db).is_ok(), "compact")
+      ucp_retire_all(db)
+    }
+    let c = ucp_call("one", 60000.0, "m", None, output=1.0)
+    let own = ucp_for()
+    let _ = ucp_record(db, "a", 1.0, "m", [(c, own)])
+    let before = uc_i64(db, "SELECT total_changes() AS n")
+    let added = ucp_record(db, "a", 1.0, "m", [(c, own)])
+    let after = uc_i64(db, "SELECT total_changes() AS n")
+    debug_assert(added == 0, "replay returns 0 added")
+    debug_assert(after == before, "unchanged replay writes zero total_changes (retired=" + retired.to_string() + ")")
+
+    let c2 = ucp_call("one", 60000.0, "m", None, output=4.0)
+    let added2 = ucp_record(db, "a", 2.0, "m", [(c2, own)])
+    debug_assert(added2 == 0, "grow returns 0 added")
+    let gs = match usage_of_session(db, "a") { Ok(xs) => xs; Err(e) => panic(e.message) }
+    debug_assert(gs.length() == 1 && gs[0].calls == 1.0 && gs[0].input == 10.0 && gs[0].output == 4.0, "grown output reflected")
+    debug_assert(uc_i64(db, "SELECT offset AS n FROM usage_files WHERE path = '/a'") == 2L, "offset updated to 2")
+    db.close()
+  }
+}
+
+test "usage-thread-read: usage_page names still.fail chats without querying first message while reading first message for untitled Slack chats" {
+  let dir = uc_tmp_dir("usage-thread-read")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = ur_db()
+  uc_ins_session(db, "s1", None)
+  let own = uc_open_thread(db, "chat", "CHAT", "1")
+  let slack = uc_open_thread(db, "slack:T1", "C1", "2")
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person','a','private first message',1)", [sql_db::int64_to_json(own)])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person','a','Slack title',1)", [sql_db::int64_to_json(slack)])
+  let t0 = 1795860000000L
+  let _ = db.run(
+    "INSERT INTO usage(id,at,session,thread,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls) VALUES('c1',?1,'s1',?2,'a','cc','claude','opus',0,0,10,0,0,0,5,1)",
+    [sql_db::int64_to_json(t0 + 1000L), sql_db::int64_to_json(own)],
+  )
+  let _ = db.run(
+    "INSERT INTO usage(id,at,session,thread,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls) VALUES('c2',?1,'s1',?2,'a','cc','claude','opus',0,0,10,0,0,0,5,1)",
+    [sql_db::int64_to_json(t0 + 2000L), sql_db::int64_to_json(slack)],
+  )
+  let ask = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("from", base_codec::json_int64(t0)),
+      ("to", base_codec::json_int64(t0 + 900000L)),
+      ("tz", base_codec::json_int(0)),
+      ("reading", base_codec::json_bool(false)),
+      ("words", base_codec::json_obj([("untitled", base_codec::json_str("Untitled")), ("directMessage", base_codec::json_str("DM"))])),
+    ])),
+  ])
+  let mut first_msg_reads = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    let low = station_common::ascii_lower(sql)
+    if low.contains("join merged") || low.contains("from merged") { first_msg_reads += 1 }
+  }))
+  let raw = match readops_usage::usage_page_json_str(db, readops_core::ReaderState::new(builders_core::ShellClient::new(), "/"), dir, ask) {
+    Ok(s) => s
+    Err(e) => panic(read_err(e))
+  }
+  db.set_query_observer(None)
+  debug_assert(first_msg_reads == 1, "only Slack needs its first message read (got " + first_msg_reads.to_string() + ")")
+  let parsed = match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => panic(e) }
+  let threads_obj = match base_codec::json_get(parsed, "threads") { Some(j) => j; None => panic("no threads") }
+  let own_row = match base_codec::json_get(threads_obj, own.to_string()) { Some(j) => j; None => panic("no own thread") }
+  let slack_row = match base_codec::json_get(threads_obj, slack.to_string()) { Some(j) => j; None => panic("no slack thread") }
+  debug_assert(field(own_row, "title") == "Untitled", "own chat never uses first message as title")
+  debug_assert(field(slack_row, "title") == "Slack title", "untitled Slack chat uses first message as title")
+  // Own-only range must issue 0 first-message queries even with `merged` intact
+  let mut own_only_reads = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    let low = station_common::ascii_lower(sql)
+    if low.contains("join merged") || low.contains("from merged") { own_only_reads += 1 }
+  }))
+  let ask_own_only = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("from", base_codec::json_int64(t0)),
+      ("to", base_codec::json_int64(t0 + 1500L)),
+      ("tz", base_codec::json_int(0)),
+      ("reading", base_codec::json_bool(false)),
+      ("words", base_codec::json_obj([("untitled", base_codec::json_str("Untitled")), ("directMessage", base_codec::json_str("DM"))])),
+    ])),
+  ])
+  let raw2 = match readops_usage::usage_page_json_str(db, readops_core::ReaderState::new(builders_core::ShellClient::new(), "/"), dir, ask_own_only) {
+    Ok(s) => s
+    Err(e) => panic("own-only should not touch merged: " + read_err(e))
+  }
+  db.set_query_observer(None)
+  debug_assert(own_only_reads == 0, "own-only issued 0 first-message queries (got " + own_only_reads.to_string() + ")")
+  debug_assert(raw2.contains("\"Untitled\"") && !raw2.contains("private first message"), "own-only never reads first message")
+  db.close()
+  host_native::release_shell()
+  uc_rm_rf(dir)
+}
+
+test "usage-timing-bounded: recent_timing_candidates uses turns_ended index seeks without scanning usage_files and paginates 2700 running/same-ms/after turns linearly" {
+  let db = ucp_open(":memory:")
+  let plans : Array[(String, String)] = [
+    ("running", uc_plan(db, builders_usage::RECENT_RUNNING_TURNS_SQL, [base_codec::json_int(0)])),
+    ("ended-first", uc_plan(db, builders_usage::RECENT_ENDED_FIRST_SQL, [base_codec::json_int(1000)])),
+    ("ended-same", uc_plan(db, builders_usage::RECENT_ENDED_SAME_SQL, [base_codec::json_int(1000), base_codec::json_int(0)])),
+    ("ended-after", uc_plan(db, builders_usage::RECENT_ENDED_AFTER_SQL, [base_codec::json_int(1000)])),
+  ]
+  for i in 0..<plans.length() {
+    let (name, pl) = plans[i]
+    debug_assert(pl.contains("SEARCH turns USING INDEX turns_ended"), name + " uses turns_ended: " + pl)
+    debug_assert(!pl.contains("SCAN "), name + " has no SCAN: " + pl)
+    debug_assert(!pl.contains("usage_files"), name + " does not touch usage_files: " + pl)
+  }
+  debug_assert(plans[0].1.contains("ended_at=?") && plans[0].1.contains("rowid>?"), "running 2-col seek: " + plans[0].1)
+  debug_assert(plans[2].1.contains("ended_at=?") && plans[2].1.contains("rowid>?"), "same-ms 2-col seek: " + plans[2].1)
+
+  let now = 1795132800000L
+  let time_from = now - 7L * 24L * 3600000L
+  let same_ts = time_from + 50000L
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<2000 {
+      let k = "old-" + i.to_string()
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,created_by,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','chat','a@x','agy','ag','/w','t-' || ?1,?2,?2)", [base_codec::json_str(k), sql_db::int64_to_json(time_from - 10000000L)])?
+      let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('turn-' || ?1,?1,'input',?2,?3)", [base_codec::json_str(k), sql_db::int64_to_json(time_from - 10000000L), sql_db::int64_to_json(time_from - 1000L - i.to_int64())])?
+      let _ = t.run("INSERT INTO usage_files(path,session,offset,model,speed) VALUES('/data/transcripts/agy/' || ?1 || '.jsonl',?1,100,'gemini-4-neon',',,,')", [base_codec::json_str(k)])?
+    }
+    for i in 0..<300 {
+      let k = "run-" + i.to_string()
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,created_by,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','chat','a@x','agy','ag','/w','t-' || ?1,?2,?3)", [base_codec::json_str(k), sql_db::int64_to_json(now - 1000L), sql_db::int64_to_json(now)])?
+      let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('turn-' || ?1,?1,'input',?2,NULL)", [base_codec::json_str(k), sql_db::int64_to_json(now - 1000L)])?
+    }
+    for i in 0..<2100 {
+      let k = "same-" + i.to_string()
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,created_by,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','chat','a@x','agy','ag','/w','t-' || ?1,?2,?3)", [base_codec::json_str(k), sql_db::int64_to_json(same_ts - 100L), sql_db::int64_to_json(same_ts)])?
+      let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('turn-' || ?1,?1,'input',?2,?3)", [base_codec::json_str(k), sql_db::int64_to_json(same_ts - 100L), sql_db::int64_to_json(same_ts)])?
+    }
+    for i in 0..<300 {
+      let k = "after-" + i.to_string()
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,created_by,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','chat','a@x','agy','ag','/w','t-' || ?1,?2,?3)", [base_codec::json_str(k), sql_db::int64_to_json(same_ts + 1000L + i.to_int64()), sql_db::int64_to_json(same_ts + 2000L + i.to_int64())])?
+      let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('turn-' || ?1,?1,'input',?2,?3)", [base_codec::json_str(k), sql_db::int64_to_json(same_ts + 1000L + i.to_int64()), sql_db::int64_to_json(same_ts + 2000L + i.to_int64())])?
+    }
+    Ok(())
+  })
+  let got = match builders_usage::recent_timing_candidates(db, time_from.to_double()) {
+    Ok(xs) => xs
+    Err(e) => panic("recent_timing_candidates: " + e)
+  }
+  debug_assert(got.length() == 2700, "exact 300+2100+300=2700 sessions, got " + got.length().to_string())
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<got.length() { seen.set(got[i], true) }
+  debug_assert(seen.length() == 2700, "no duplicates")
+  debug_assert(!seen.contains("old-0") && !seen.contains("old-1999"), "out-of-window excluded")
+  debug_assert(seen.contains("run-0") && seen.contains("run-299"), "running included")
+  debug_assert(seen.contains("same-0") && seen.contains("same-1000") && seen.contains("same-2099"), "all 2100 same-ms included")
+  debug_assert(seen.contains("after-0") && seen.contains("after-299"), "all after included")
+  db.close()
+}
+
+test "usage-timing-bounded: agy-only startup backfill skips Codex and untracked/upgraded agy files while upgrading legacy agy once" {
+  let data = uc_tmp_dir("utb-data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db = ucp_open(":memory:")
+  let t0 = 1795075200000L
+  let time_from = t0 - 7L * 24L * 3600000L
+  // Pure codex, mixed codex->agy, untracked plain agy, and already-upgraded v1 agy
+  let add_sess = fn(k : String, rt : String, prof : String, rsid : String, runs : Array[(String, String, String)]) -> Unit {
+    let _ = db.run(
+      "INSERT INTO sessions(key,connect,scope,created_by,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id) VALUES(?1,'ember','chat','a@x',?2,?3,'/w/' || ?1,'tok-' || ?1,?4,?5,?6)",
+      [base_codec::json_str(k), base_codec::json_str(rt), base_codec::json_str(prof), sql_db::int64_to_json(t0 - 1000L), sql_db::int64_to_json(t0), base_codec::json_str(rsid)],
+    )
+    for i in 0..<runs.length() {
+      let (id, r, p) = runs[i]
+      let _ = db.run(
+        "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES(?1,?2,?3,?4,?5)",
+        [base_codec::json_str(k), base_codec::json_str(id), base_codec::json_str(p), sql_db::int64_to_json(t0 - 500L + i.to_int64()), base_codec::json_str(r)],
+      )
+    }
+    let _ = db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,profile,person) VALUES('t-' || ?1,?1,'input',?2,?3,?4,'a@x')",
+      [base_codec::json_str(k), sql_db::int64_to_json(t0), sql_db::int64_to_json(t0 + 5000L), base_codec::json_str(prof)],
+    )
+  }
+  add_sess("pure-codex", "codex", "cx", "cx-pure", [("cx-pure", "codex", "cx")])
+  add_sess("codex-to-agy", "agy", "ag", "agy-c2a", [("cx-c2a", "codex", "cx"), ("agy-c2a", "agy", "ag")])
+  add_sess("agy-to-codex", "codex", "cx", "cx-a2c", [("agy-a2c", "agy", "ag"), ("cx-a2c", "codex", "cx")])
+  add_sess("untracked-agy", "agy", "ag", "agy-un", [("agy-un", "agy", "ag")])
+  add_sess("upgraded-v1", "agy", "ag", "agy-v1", [("agy-v1", "agy", "ag")])
+
+  let agy_turn = fn(run_id : String, base : Int64) -> String {
+    "{\"type\":\"user\",\"time\":" + base.to_string() + "}\n" +
+    "{\"type\":\"tool\",\"startedAt\":" + (base + 500L).to_string() + ",\"time\":" + (base + 1500L).to_string() + "}\n" +
+    "{\"type\":\"usage\",\"run\":\"" + run_id + "\",\"time\":" + (base + 3000L).to_string() + ",\"model\":\"gemini-4-neon\",\"calls\":1,\"usage\":{\"inputTokens\":10,\"outputTokens\":100}}\n" +
+    "{\"type\":\"end\",\"time\":" + (base + 3100L).to_string() + "}\n"
+  }
+  let agy_dir = data + "/transcripts/agy"
+  let codex_dir = data + "/transcripts/codex/2026/11/20"
+  debug_assert(station_sys::mkdir_p(agy_dir) && station_sys::mkdir_p(codex_dir), "mkdir transcripts")
+  let c2a_path = agy_dir + "/agy-c2a.jsonl"
+  let a2c_path = agy_dir + "/agy-a2c.jsonl"
+  let un_path = agy_dir + "/agy-un.jsonl"
+  let v1_path = agy_dir + "/agy-v1.jsonl"
+  let cx_path = codex_dir + "/rollout-2026-11-20T08-00-00-cx-pure.jsonl"
+  let c2a_body = agy_turn("r-c2a", t0 + 2000L)
+  let a2c_body = agy_turn("r-a2c", t0 + 2000L)
+  let v1_first = agy_turn("r-v1", t0 + 2000L)
+  debug_assert(station_sys::write_file_atomic(c2a_path, c2a_body.to_bytes()), "write c2a")
+  debug_assert(station_sys::write_file_atomic(a2c_path, a2c_body.to_bytes()), "write a2c")
+  debug_assert(station_sys::write_file_atomic(un_path, agy_turn("r-un", t0 + 2000L).to_bytes()), "write un")
+  debug_assert(station_sys::write_file_atomic(v1_path, (v1_first + agy_turn("r-v1-appended", t0 + 10000L)).to_bytes()), "write v1")
+  let cx_body = "{\"timestamp\":\"2026-11-20T08:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-pure\"}}\n" +
+  "{\"timestamp\":\"2026-11-20T08:00:01.000Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}\n" +
+  "{\"timestamp\":\"2026-11-20T08:00:02.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":0,\"output_tokens\":21},\"total_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":0,\"output_tokens\":21}}}}\n"
+  debug_assert(station_sys::write_file_atomic(cx_path, cx_body.to_bytes()), "write cx")
+
+  // Seed legacy ',,,' on codex-to-agy & agy-to-codex and already-upgraded 'v1:' on upgraded-v1; advance usage_counter past all turns.
+  let c2a_len = c2a_body.to_bytes().length()
+  let a2c_len = a2c_body.to_bytes().length()
+  let v1_first_len = v1_first.to_bytes().length()
+  let _ = db.run(
+    "INSERT INTO usage(id,at,session,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,gen_ms,gen_output,rollup_counted) VALUES('agy:r-c2a',?1,'codex-to-agy','ag','agy','gemini-4-neon',0,0,10,0,0,0,100,1,0,0,1)",
+    [sql_db::int64_to_json(t0 + 5000L)],
+  )
+  let _ = db.run(
+    "INSERT INTO usage(id,at,session,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,gen_ms,gen_output,rollup_counted) VALUES('agy:r-a2c',?1,'agy-to-codex','ag','agy','gemini-4-neon',0,0,10,0,0,0,100,1,0,0,1)",
+    [sql_db::int64_to_json(t0 + 5000L)],
+  )
+  let _ = db.run(
+    "INSERT INTO usage_files(path,session,offset,model,speed,counter_cutoff,counter_anchor) VALUES(?1,'codex-to-agy',?2,'gemini-4-neon',',,,',?2,NULL)",
+    [base_codec::json_str(c2a_path), base_codec::json_int(c2a_len)],
+  )
+  let _ = db.run(
+    "INSERT INTO usage_files(path,session,offset,model,speed,counter_cutoff,counter_anchor) VALUES(?1,'agy-to-codex',?2,'gemini-4-neon',',,,',?2,NULL)",
+    [base_codec::json_str(a2c_path), base_codec::json_int(a2c_len)],
+  )
+  let _ = db.run(
+    "INSERT INTO usage_files(path,session,offset,model,speed,counter_cutoff,counter_anchor) VALUES(?1,'upgraded-v1',?2,'gemini-4-neon','v1:',?2,NULL)",
+    [base_codec::json_str(v1_path), base_codec::json_int(v1_first_len)],
+  )
+  let _ = db.run("UPDATE usage_counter SET since = ?1, through = ?2 WHERE id = 1", [sql_db::int64_to_json(t0 + 60000L), sql_db::int64_to_json(t0 + 120000L)])
+
+  let counter = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  // Use the real host startup ask builder (proves host startup passes `timeFrom`).
+  let ask = build_usage_counter_ask(data, t0 + 120000L, [], [""], true)
+  let ans = match counter.read(ask) { Ok(j) => j; Err(e) => panic("counter.read: " + e) }
+  debug_assert(ad_num(ans, "added") == 0L, "no new calls added on agy-only startup backfill")
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM usage_files WHERE path = ?1", [base_codec::json_str(cx_path)]) == 0L, "pure-codex never located or read")
+  debug_assert(uc_i64(db, "SELECT gen_ms AS n FROM usage WHERE id = 'agy:r-c2a'") == 2000L, "legacy codex-to-agy backfilled to 2000ms")
+  debug_assert(uc_i64(db, "SELECT gen_ms AS n FROM usage WHERE id = 'agy:r-a2c'") == 2000L, "legacy agy-to-codex backfilled to 2000ms")
+  debug_assert(uc_str(db, "SELECT speed AS s FROM usage_files WHERE path = ?1", [base_codec::json_str(c2a_path)]) == "v1:", "legacy agy upgraded to v1:")
+  debug_assert(uc_str(db, "SELECT speed AS s FROM usage_files WHERE path = ?1", [base_codec::json_str(a2c_path)]) == "v1:", "legacy agy-to-codex upgraded to v1:")
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM usage_files WHERE path = ?1", [base_codec::json_str(un_path)]) == 0L, "untracked agy skipped")
+  debug_assert(uc_i64(db, "SELECT offset AS n FROM usage_files WHERE path = ?1", [base_codec::json_str(v1_path)]) == v1_first_len.to_int64(), "already-v1 agy offset untouched")
+
+  // Second startup: upgraded v1 agy is NOT re-timed
+  let _ = db.exec("UPDATE usage SET gen_ms = 0, gen_output = 0")
+  let counter2 = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  let ans2 = match counter2.read(ask) { Ok(j) => j; Err(e) => panic("counter2.read: " + e) }
+  debug_assert(ad_num(ans2, "added") == 0L, "second startup adds 0")
+  debug_assert(uc_i64(db, "SELECT gen_ms AS n FROM usage WHERE id = 'agy:r-c2a'") == 0L, "upgraded v1 agy not re-timed on second startup")
+  debug_assert(uc_i64(db, "SELECT gen_ms AS n FROM usage WHERE id = 'agy:r-a2c'") == 0L, "upgraded v1 agy-to-codex not re-timed on second startup")
+  db.close()
+  host_native::release_shell()
+  uc_rm_rf(data)
+}

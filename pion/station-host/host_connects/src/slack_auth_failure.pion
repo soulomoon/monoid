@@ -1,0 +1,98 @@
+import "base_codec"
+import "connects_proto"
+
+// Slack `auth.test` failure classification, retry loop, and `overview_dirty` notification helper.
+// Kept in a small dedicated file so `live_connects.pion` stays concise and fatal auth
+// failures immediately wake overview subscribers before the worker exits.
+
+let SLACK_BOT_IDS : Mutex[Map[String, String]] = Mutex::new(Map::new())
+
+fn slack_set_bot_id(connect_id : String, bot_id : String) -> Unit {
+  let m = SLACK_BOT_IDS.lock()
+  m.set(connect_id, bot_id)
+  SLACK_BOT_IDS.unlock()
+}
+
+fn slack_bot_id_of(connect_id : String) -> String {
+  let m = SLACK_BOT_IDS.lock()
+  let v = m.get(connect_id).unwrap_or("")
+  SLACK_BOT_IDS.unlock()
+  v
+}
+
+fn slack_auth_test_failure_event(body : String) -> (SocketEvent, Bool) {
+  match base_codec::json_parse(body) {
+    Ok(j) => {
+      let code = j_str(j, "error")
+      let msg = if code != "" { "slack auth.test: " + code } else { "auth.test failed" }
+      if code != "" && is_fatal_auth_error(connects_proto::ConnectKind::Slack, code) {
+        (SocketEvent::AuthFailed(msg), true)
+      } else {
+        (SocketEvent::TransientError(msg), false)
+      }
+    }
+    _ => (SocketEvent::TransientError("auth.test failed"), false)
+  }
+}
+
+fn slack_apply_auth_failure(
+  apply : (SocketEvent) -> Bool,
+  body : String,
+  on_change : Channel[Bool],
+) -> Bool {
+  let (ev, fatal) = slack_auth_test_failure_event(body)
+  let _ = apply(ev)
+  let _ = on_change.send(true)
+  fatal
+}
+
+fn slack_auth_test_loop(
+  connect_id : String,
+  base : String,
+  bot_token : String,
+  initial_backoff : Int64,
+  stop : host_runtime::CancelToken,
+  on_change : Channel[Bool],
+  apply : (SocketEvent) -> Bool,
+  http_post : (String, Array[(String, String)], String, Int) -> Result[(Int, String, String), String],
+  now_ms : () -> Int64,
+  sleep_fn : (Int64) -> Unit,
+) -> Option[(String, String, String, String, Int64)] {
+  let mut backoff = initial_backoff
+  while !host_runtime::cancelled(stop) {
+    let auth_res = http_post(
+      base + "/auth.test",
+      [
+        ("Authorization", "Bearer " + bot_token),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+      ],
+      "",
+      15000,
+    )
+    if host_runtime::cancelled(stop) { return None }
+    match auth_res {
+      Ok((st, body, resp_headers)) if st >= 200 && st < 300 => {
+        let _ = slack_record_date_header(connect_id, resp_headers, now_ms())
+        match base_codec::json_parse(body) {
+          Ok(j) if j_bool(j, "ok", false) => {
+            slack_set_bot_id(connect_id, j_str(j, "bot_id"))
+            return Some((j_str(j, "team_id"), j_str(j, "team"), j_str(j, "user_id"), j_str(j, "user"), backoff))
+          }
+          _ => {
+            if slack_apply_auth_failure(apply, body, on_change) { return None }
+            sleep_fn(backoff)
+            backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+            continue
+          }
+        }
+      }
+      _ => {
+        let _ = apply(SocketEvent::TransientError("auth.test unreachable"))
+        sleep_fn(backoff)
+        backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+        continue
+      }
+    }
+  }
+  None
+}

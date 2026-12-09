@@ -90,10 +90,18 @@ export function formerAccountCases(Core, Loopback, signedIn, untilFile, keptWork
     const restartOffline = scenario !== "live";
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "former-revoked-"));
     const cloud = await new Loopback().listen();
-    cloud.cloudDown = true;
     signedIn(dir, cloud);
+    const storage = key => path.join(dir, encodeURIComponent(key));
+    const [account] = JSON.parse(fs.readFileSync(storage("accounts")));
+    const roster = await fetch(cloud.origin + "/v1/workspaces/" + keptWorkspace, {
+      headers: { Authorization: "Bearer " + account.access },
+    });
+    assert.equal(roster.status, 200);
+    const [keptStation] = (await roster.json()).stations;
+    // The kept station remains in the authoritative roster during the import.
+    cloud.cloudDown = true;
     const removed = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
-    const gone = removed + "/old", kept = keptWorkspace + "/old";
+    const gone = removed + "/" + keptStation.id, kept = keptWorkspace + "/" + keptStation.id;
     const source = new DatabaseSync(path.join(dir, "core.db"));
     source.exec("CREATE TABLE records(tbl TEXT,key TEXT,value BLOB,PRIMARY KEY(tbl,key))");
     const insert = source.prepare("INSERT INTO records VALUES(?,?,?)");
@@ -102,13 +110,12 @@ export function formerAccountCases(Core, Loopback, signedIn, untilFile, keptWork
     put("me", "u-live", {sub: "u-live", workspaces: [{id: removed}, {id: keptWorkspace}]});
     for (const station of [gone, kept]) {
       const ws = station.split("/")[0];
-      put("workspace", ws, {id: ws, stations: [{id: "old"}]});
+      put("workspace", ws, {id: ws, stations: [{id: keptStation.id}]});
       for (let n = 1; n <= 129; n++) put("entry", [station, "7", n].join("\x01"), {n});
       put("transcript", [station, "s", 0].join("\x01"), {kind: "user"});
     }
     source.exec("COMMIT");
     source.close();
-    const storage = key => path.join(dir, encodeURIComponent(key));
     const logs = [gone, kept].map(station => "transcript/" + station + "/s");
     fs.writeFileSync(storage("kept"), JSON.stringify({[logs[0]]:{station: gone}, [logs[1]]:{station: kept}}));
     for (const log of logs) fs.writeFileSync(storage(log + "/meta"), JSON.stringify({first: 1, last: 129}));
@@ -159,7 +166,6 @@ export function formerAccountCases(Core, Loopback, signedIn, untilFile, keptWork
     fs.closeSync(writer);
     writer = undefined;
     if (scenario === "pendingMe") {
-      const [account] = JSON.parse(fs.readFileSync(storage("accounts")));
       cloud.cloudDown = false;
       const response = await fetch(cloud.origin + "/v1/me", {headers: {Authorization: "Bearer " + account.access}});
       assert.equal(response.status, 200);

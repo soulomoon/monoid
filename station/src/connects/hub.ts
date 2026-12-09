@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { runtimeKind } from "../agents/runtime.ts";
 import { Refused } from "../api/request.ts";
@@ -14,20 +15,176 @@ import { type Described, type Known, RemoteSurface } from "./remote.ts";
 
 type ConnectorConfig = Record<string, any>;
 
-export function hubConfigFromStation(entry: ConnectorConfig, here: string): ConnectorConfig {
-  const kind = entry.kind ?? "slack";
-  const { appToken, botToken, appId, appSecret, domain, botName, botImage, team, threads, directThreads } = entry[kind] ?? {};
-  const settings = kind === "slack" ? { botName, botImage, team } : { threads, directThreads };
+const HUB_TOKEN_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export function isHubConnectId(value: unknown): boolean {
+  return typeof value === "string" && HUB_TOKEN_RE.test(value);
+}
+
+/// Deterministic Hub-valid connector ID (`[a-zA-Z0-9_-]{1,128}`) for any Station local connect ID.
+/// Already-valid IDs pass through unchanged; legacy/moved IDs (`<id>@<origin>`, spaces, dots, Unicode, >128 chars)
+/// map to `<sanitized-stem>-<sha256-16>` (or `c-<sha256-16>` if no ASCII stem remains).
+export function hubConnectIdFor(localId: string): string {
+  if (localId === "") return "";
+  if (isHubConnectId(localId)) return localId;
+  const at = localId.indexOf("@");
+  const rawStem = at >= 0 ? localId.slice(0, at) : localId;
+  const stem = rawStem
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "")
+    .slice(0, 48)
+    .replace(/[-_]+$/, "");
+  const digest = createHash("sha256").update(`hub-connect-id\n${localId}`, "utf8").digest("hex").slice(0, 16);
+  return stem !== "" ? `${stem}-${digest}` : `c-${digest}`;
+}
+
+export function bareStationId(value: string): string {
+  const trimmed = value.trim();
+  const slash = trimmed.lastIndexOf("/");
+  return slash >= 0 ? trimmed.slice(slash + 1).trim() : trimmed;
+}
+
+function normalizeAllowlist(stations: unknown, station: unknown, here?: string): string[] {
+  const seen = new Set<string>();
+  const collect = (raw: unknown[]) => {
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      const bare = bareStationId(item);
+      if (isHubConnectId(bare)) seen.add(bare);
+    }
+  };
+  if (Array.isArray(stations)) collect(stations);
+  if (seen.size === 0 && typeof station === "string") collect([station]);
+  if (seen.size === 0 && typeof here === "string") collect([here]);
+  return [...seen];
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
+function rawNonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function normalizeTeam(raw: unknown): { id?: string; name?: string } | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const team = raw as Record<string, unknown>;
+  const id = nonEmptyString(team.id);
+  const name = nonEmptyString(team.name);
+  if (id === undefined && name === undefined) return undefined;
+  return { ...(id !== undefined ? { id } : {}), ...(name !== undefined ? { name } : {}) };
+}
+
+function normalizeTenantAsTeam(raw: unknown): { id?: string; name?: string } | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const tenant = raw as Record<string, unknown>;
+  const id = nonEmptyString(tenant.key) ?? nonEmptyString(tenant.id);
+  const name = nonEmptyString(tenant.name);
+  if (id === undefined && name === undefined) return undefined;
+  return { ...(id !== undefined ? { id } : {}), ...(name !== undefined ? { name } : {}) };
+}
+
+function normalizeDescribedTeam(described?: Described | null): { id?: string; name?: string } | undefined {
+  if (described == null) return undefined;
+  const id = nonEmptyString(described.identity?.teamId) ?? nonEmptyString(described.team);
+  const name = nonEmptyString(described.identity?.team);
+  if (id === undefined && name === undefined) return undefined;
+  return { ...(id !== undefined ? { id } : {}), ...(name !== undefined ? { name } : {}) };
+}
+
+function normalizeBindForHub(raw: unknown): ConnectorConfig {
+  const b = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const runtime = runtimeKind(b.runtime) ?? "claude";
+  const model = nonEmptyString(b.model);
+  const effort = nonEmptyString(b.effort);
+  const profile = nonEmptyString(b.profile);
+  const profiles = Array.isArray(b.profiles)
+    ? [...new Set(b.profiles.map(nonEmptyString).filter((x): x is string => x !== undefined))]
+    : [];
   return {
-    kind: kind === "feishu" && domain === "lark" ? "lark" : kind,
+    runtime,
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(profile !== undefined ? { profile } : {}),
+    ...(profiles.length > 0 ? { profiles } : {}),
+  };
+}
+
+export function hasRequiredCredentials(kind: string, own: unknown): boolean {
+  const obj = own !== null && typeof own === "object" && !Array.isArray(own) ? (own as Record<string, unknown>) : {};
+  if (kind === "feishu") return rawNonEmpty(obj.appId) !== undefined && rawNonEmpty(obj.appSecret) !== undefined;
+  return rawNonEmpty(obj.appToken) !== undefined && rawNonEmpty(obj.botToken) !== undefined;
+}
+
+export function describeFromEntry(entry: ConnectorConfig, workspace: string): Described {
+  const kind = entry.kind === "feishu" ? "feishu" : "slack";
+  const own = entry[kind] !== null && typeof entry[kind] === "object" ? (entry[kind] as Record<string, unknown>) : {};
+  const mode = entry.mode === "single-session" ? "single-session" : "multi-session";
+  const requireMention = mode === "multi-session" ? true : entry.requireMention !== false;
+  const bind = normalizeBindForHub(entry.bind);
+  const botName = nonEmptyString(own.botName) ?? "";
+  const team = kind === "slack" ? (normalizeTeam(own.team)?.id ?? null) : (normalizeTenantAsTeam(own.tenant)?.id ?? null);
+  return {
+    kind,
+    workspace,
+    mode,
+    requireMention,
+    ...(kind === "slack" && botName !== "" ? { botNameSaid: botName } : {}),
+    bind: {
+      runtime: bind.runtime,
+      ...(typeof bind.model === "string" ? { model: bind.model } : {}),
+      ...(typeof bind.effort === "string" ? { effort: bind.effort } : {}),
+    },
+    botUserId: "",
+    botName,
+    identity: null,
+    platform: kind === "feishu" && own.domain === "lark" ? "lark" : kind,
+    team,
+    cards: kind === "slack",
+    loginCards: kind === "slack",
+    mention: kind === "feishu" ? ['<at user_id="', '"></at>'] : ["<@", ">"],
+    link: null,
+    has: [],
+  };
+}
+
+export function hubConfigFromStation(entry: ConnectorConfig, here: string, described?: Described | null): ConnectorConfig {
+  const kind = entry.kind === "feishu" ? "feishu" : "slack";
+  const own = entry[kind] !== null && typeof entry[kind] === "object" ? (entry[kind] as Record<string, unknown>) : {};
+  const isLark = kind === "feishu" && own.domain === "lark";
+  const mode = entry.mode === "single-session" ? "single-session" : "multi-session";
+  const botName = nonEmptyString(own.botName) ?? nonEmptyString(described?.identity?.botName) ?? nonEmptyString(described?.botName);
+  const botImage = nonEmptyString(own.botImage) ?? nonEmptyString(described?.identity?.botImage);
+  const team = (kind === "feishu" ? normalizeTenantAsTeam(own.tenant) : undefined)
+    ?? normalizeTeam(own.team)
+    ?? normalizeDescribedTeam(described);
+  const settings = kind === "slack"
+    ? {
+      ...(botName !== undefined ? { botName } : {}),
+      ...(botImage !== undefined ? { botImage } : {}),
+      ...(team !== undefined ? { team } : {}),
+    }
+    : {
+      domain: isLark ? "lark" : "feishu",
+      threads: own.threads === true,
+      directThreads: own.directThreads === true,
+      ...(botName !== undefined ? { botName } : {}),
+      ...(botImage !== undefined ? { botImage } : {}),
+      ...(team !== undefined ? { team } : {}),
+    };
+  return {
+    kind: isLark ? "lark" : kind,
     enabled: false,
-    credentials: kind === "slack" ? { appToken, botToken } : { appId, appSecret },
+    credentials: kind === "slack"
+      ? { appToken: rawNonEmpty(own.appToken) ?? "", botToken: rawNonEmpty(own.botToken) ?? "" }
+      : { appId: rawNonEmpty(own.appId) ?? "", appSecret: rawNonEmpty(own.appSecret) ?? "" },
     settings,
-    bind: entry.bind,
-    mode: entry.mode ?? "multi-session",
-    requireMention: entry.requireMention !== false,
+    bind: normalizeBindForHub(entry.bind),
+    mode,
+    requireMention: mode === "multi-session" ? true : entry.requireMention !== false,
     autoStation: entry.autoStation === true,
-    allowlist: entry.stations ?? [entry.station ?? here],
+    allowlist: normalizeAllowlist(entry.stations, entry.station, here),
   };
 }
 
@@ -36,21 +193,46 @@ export function stationConfigFromHub(raw: ConnectorConfig | null, id: string, wo
     throw new Refused(400, "Export the stopped Hub connector before importing it");
   }
   const kind = raw.kind === "slack" ? "slack" : "feishu";
-  const credentials = raw.credentials ?? {};
-  const nonempty = (value: unknown) => typeof value === "string" && value.length > 0;
-  const settings = raw.settings ?? {};
+  const credentials = raw.credentials !== null && typeof raw.credentials === "object" ? (raw.credentials as Record<string, unknown>) : {};
+  const settings = raw.settings !== null && typeof raw.settings === "object" ? (raw.settings as Record<string, unknown>) : {};
+  const botName = nonEmptyString(settings.botName);
+  const botImage = nonEmptyString(settings.botImage);
+  const team = normalizeTeam(settings.team);
+  const feishuTeam = team ?? normalizeTenantAsTeam(settings.tenant);
   const own = kind === "slack"
-    ? { appToken: credentials.appToken, botToken: credentials.botToken, botName: settings.botName, botImage: settings.botImage }
-    : { appId: credentials.appId, appSecret: credentials.appSecret, domain: raw.kind === "lark" ? "lark" : "feishu", threads: settings.threads === true, directThreads: settings.directThreads === true };
-  const required = kind === "slack" ? [credentials.appToken, credentials.botToken] : [credentials.appId, credentials.appSecret];
-  if (!required.every(nonempty)) throw new Refused(400, "The Hub connector export is missing its credentials");
+    ? {
+      appToken: rawNonEmpty(credentials.appToken) ?? "",
+      botToken: rawNonEmpty(credentials.botToken) ?? "",
+      ...(botName !== undefined ? { botName } : {}),
+      ...(botImage !== undefined ? { botImage } : {}),
+      ...(team !== undefined ? { team } : {}),
+    }
+    : {
+      appId: rawNonEmpty(credentials.appId) ?? "",
+      appSecret: rawNonEmpty(credentials.appSecret) ?? "",
+      domain: raw.kind === "lark" || settings.domain === "lark" ? "lark" : "feishu",
+      threads: settings.threads === true,
+      directThreads: settings.directThreads === true,
+      ...(botName !== undefined ? { botName } : {}),
+      ...(botImage !== undefined ? { botImage } : {}),
+      ...(feishuTeam?.id !== undefined ? { tenant: { key: feishuTeam.id, name: feishuTeam.name ?? "" } } : {}),
+    };
+  if (!hasRequiredCredentials(kind, own)) throw new Refused(400, "The Hub connector export is missing its credentials");
+  const mode = raw.mode === "single-session" ? "single-session" : "multi-session";
+  const model = nonEmptyString(raw.bind.model);
+  const effort = nonEmptyString(raw.bind.effort);
+  const allowlist = normalizeAllowlist(raw.allowlist, undefined);
   return {
     id, workspace, kind, enabled: true, [kind]: own,
-    bind: { runtime: raw.bind.runtime, model: raw.bind.model, effort: raw.bind.effort },
-    mode: raw.mode === "single-session" ? "single-session" : "multi-session",
-    requireMention: raw.requireMention !== false,
+    bind: {
+      runtime: raw.bind.runtime,
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+    },
+    mode,
+    requireMention: mode === "multi-session" ? true : raw.requireMention !== false,
     ...(raw.autoStation === true ? { autoStation: true } : {}),
-    ...(Array.isArray(raw.allowlist) && raw.allowlist.every((id: unknown) => typeof id === "string") ? { stations: raw.allowlist } : {}),
+    ...(raw.autoStation !== true && allowlist.length > 0 ? { stations: allowlist } : {}),
   };
 }
 

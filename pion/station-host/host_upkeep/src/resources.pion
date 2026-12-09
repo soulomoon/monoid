@@ -2,9 +2,11 @@ import "base_codec"
 import "crypto"
 import "footprint"
 import "host_runtime"
+import "nodepath"
 import "sql_db"
 import "station_common"
 import "station_store"
+import "station_sys"
 
 // @json
 pub struct WorkspaceLimit {
@@ -22,28 +24,43 @@ pub struct ColabLeasePool { pub pool : String; pub accounts : Array[ColabAccount
 // This is the same on-disk pool as the task runner. It holds its directory
 // lock across reservation and counts starting VMs towards the limit of three.
 // Reap must see credentials of disabled accounts too, so it can stop their VMs.
-pub fn plan_reap_colab(w : World, data : String, profiles : base_codec::Json, node : String, script : String) -> Option[Array[String]] {
+pub fn plan_reap_colab(data : String, profiles : base_codec::Json, node : String, script : String) -> Option[Array[String]] {
   let accounts : Array[ColabAccount] = []
   match profiles {
     Arr(items) => { for profile in items {
       let access = base_codec::json_get(profile,"access").unwrap_or(base_codec::json_null())
       if station_common::json_str_field(access,"kind") != Some("service") || station_common::json_str_field(access,"service") != Some("colab") { continue }
       let id = station_common::json_str_field(profile,"id").unwrap_or("")
-      let home = station_common::json_str_field(profile,"home").unwrap_or("")
-      let auth = home + "/colab-auth.json"
-      if id != "" && home != "" && fs_exists(w,auth) { accounts.push(ColabAccount::{id:id,auth_file:auth}) }
+      if id == "" { continue }
+      let sep = if station_sys::os_name() == "win32" { "\\" } else { "/" }
+      let given = station_common::json_str_field(profile,"home").unwrap_or("")
+      let home = if given == "" { nodepath::join(sep,[data,"homes",id]) } else if nodepath::is_absolute(sep,given) { given } else { nodepath::join(sep,[data,given]) }
+      let auth = nodepath::join(sep,[home,"colab-auth.json"])
+      if station_sys::stat_raw(auth).is_some() { accounts.push(ColabAccount::{id:id,auth_file:auth}) }
     } }
     _ => ()
   }
+  // Sort by id ascending to match Node `allColabAccounts` (`sandbox.ts` / `sandbox.test.ts:141`).
+  let mut si = 1
+  while si < accounts.length() {
+    let cur = accounts[si]
+    let mut sj = si - 1
+    while sj >= 0 && accounts[sj].id > cur.id {
+      accounts[sj + 1] = accounts[sj]
+      sj = sj - 1
+    }
+    accounts[sj + 1] = cur
+    si = si + 1
+  }
   let pool = data + "/colab"
-  if accounts.length() == 0 && !fs_exists(w,pool + "/vms") && !fs_exists(w,pool + "/state.json") { return None }
+  if accounts.length() == 0 && station_sys::stat_raw(pool + "/vms").is_none() && station_sys::stat_raw(pool + "/state.json").is_none() { return None }
   Some([node,script,"reap",ColabLeasePool::{pool:pool,accounts:accounts}.to_json()])
 }
 
 pub fn reap_colab(w : World, t : host_runtime::CancelToken, data : String, profiles : base_codec::Json, node : String, script : String) -> Result[Unit,String] {
   if host_runtime::cancelled(t) { return Err("Colab upkeep cancelled") }
   reap_unstarted(w,data + "/colab")?
-  match plan_reap_colab(w,data,profiles,node,script) {
+  match plan_reap_colab(data,profiles,node,script) {
     Some(args) => { let _ = command(w,t,args,600000)?; Ok(()) }
     None => Ok(())
   }
@@ -128,32 +145,284 @@ pub struct FootprintAsk {
   pub max_duration_ms : Int
 }
 
-pub struct WorkspaceWatch { data : String; gate : Mutex[Bool] }
-pub fn WorkspaceWatch::new(data : String) -> WorkspaceWatch { WorkspaceWatch::{data:data,gate:Mutex::new(false)} }
+let WORKSPACE_CHECK_MS : Int64 = 300000L
 
-fn read_limits(w : World, file : String) -> Result[Array[(String,base_codec::Json)],String] {
-  if !fs_exists(w,file) { return Ok([]) }
-  match base_codec::json_parse(fs_read(w,file)?) { Ok(Obj(fields)) => Ok(fields); _ => Err("invalid workspace limit file") }
+struct WorkspaceSizeReading {
+  bytes : Int64
+  complete : Bool
+}
+
+struct ReaderEntry {
+  has_reading : Bool
+  bytes : Int64
+  complete : Bool
+  at : Int64
+  asked : Int64
+  measuring : Bool
+  queued : Bool
+  stop_after : Int64
+}
+
+fn encode_reader_entry(e : ReaderEntry) -> String {
+  (if e.has_reading { "1" } else { "0" }) + "|" +
+  e.bytes.to_string() + "|" +
+  (if e.complete { "1" } else { "0" }) + "|" +
+  e.at.to_string() + "|" +
+  e.asked.to_string() + "|" +
+  (if e.measuring { "1" } else { "0" }) + "|" +
+  (if e.queued { "1" } else { "0" }) + "|" +
+  e.stop_after.to_string()
+}
+
+fn decode_reader_entry(s : String) -> Option[ReaderEntry] {
+  let parts = s.split("|")
+  if parts.length() != 8 { return None }
+  Some(ReaderEntry::{
+    has_reading: parts[0] == "1",
+    bytes: sql_db::parse_int64_strict(parts[1]).unwrap_or(0L),
+    complete: parts[2] == "1",
+    at: sql_db::parse_int64_strict(parts[3]).unwrap_or(0L),
+    asked: sql_db::parse_int64_strict(parts[4]).unwrap_or(0L),
+    measuring: parts[5] == "1",
+    queued: parts[6] == "1",
+    stop_after: sql_db::parse_int64_strict(parts[7]).unwrap_or(0L),
+  })
+}
+
+// Bounded single-flight workspace size cache (`station/src/jobs/workspace-size.ts` `WorkspaceReader`):
+// limits disk walks to one at a time, refreshes stale entries (>= CHECK_MS) or incomplete walks when
+// asked with a higher limit, and evicts entries not asked for in >= 2 * CHECK_MS while preserving any
+// walk currently in flight.
+pub struct WorkspaceReader {
+  entries : Mutex[Map[String, String]]
+  queue : Mutex[Array[String]]
+  running : Mutex[Array[String]]
+  closed : AtomicInt
+}
+
+fn WorkspaceReader::new() -> WorkspaceReader {
+  WorkspaceReader::{ entries: Mutex::new(Map::new()), queue: Mutex::new([]), running: Mutex::new([]), closed: AtomicInt::new(0) }
+}
+
+fn WorkspaceReader::kept(self : WorkspaceReader) -> Int {
+  let es = self.entries.lock()
+  let n = es.keys().length()
+  self.entries.unlock()
+  n
+}
+
+fn WorkspaceReader::close(self : WorkspaceReader) -> Unit {
+  self.closed.store(1)
+  let es = self.entries.lock()
+  let q = self.queue.lock()
+  for k in q {
+    match es.get(k) {
+      Some(raw) => match decode_reader_entry(raw) {
+        Some(e) => es.set(k, encode_reader_entry(ReaderEntry::{ ..e, queued: false }))
+        None => ()
+      }
+      None => ()
+    }
+  }
+  q.clear()
+  self.queue.unlock()
+  self.entries.unlock()
+}
+
+fn evict_stale_entries(es : Map[String, String], now : Int64) -> Unit {
+  let evict_ms = WORKSPACE_CHECK_MS * 2L
+  let drop : Array[String] = []
+  for k in es.keys() {
+    match es.get(k) {
+      Some(raw) => match decode_reader_entry(raw) {
+        Some(e) if !e.measuring && !e.queued && now - e.asked >= evict_ms => drop.push(k)
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  for k in drop {
+    let _ = es.remove(k)
+  }
+}
+
+fn WorkspaceReader::size(self : WorkspaceReader, path : String, stop_after : Int64, now : Int64) -> Option[WorkspaceSizeReading] {
+  let es = self.entries.lock()
+  let q = self.queue.lock()
+  evict_stale_entries(es, now)
+  let e0 = match es.get(path) {
+    Some(raw) => match decode_reader_entry(raw) {
+      Some(existing) => ReaderEntry::{ ..existing, asked: now }
+      None => ReaderEntry::{ has_reading: false, bytes: 0L, complete: false, at: 0L, asked: now, measuring: false, queued: false, stop_after: stop_after }
+    }
+    None => ReaderEntry::{ has_reading: false, bytes: 0L, complete: false, at: 0L, asked: now, measuring: false, queued: false, stop_after: stop_after }
+  }
+  es.set(path, encode_reader_entry(e0))
+  let mut hit : Option[WorkspaceSizeReading] = None
+  if e0.has_reading && now - e0.at < WORKSPACE_CHECK_MS && (e0.complete || e0.bytes > stop_after) {
+    hit = Some(WorkspaceSizeReading::{ bytes: e0.bytes, complete: e0.complete })
+  }
+  if hit.is_none() {
+    let next_stop = if stop_after > e0.stop_after { stop_after } else { e0.stop_after }
+    if self.closed.load() == 0 && !e0.measuring && !e0.queued {
+      es.set(path, encode_reader_entry(ReaderEntry::{ ..e0, stop_after: next_stop, queued: true }))
+      q.push(path)
+    } else if next_stop != e0.stop_after {
+      es.set(path, encode_reader_entry(ReaderEntry::{ ..e0, stop_after: next_stop }))
+    }
+  }
+  self.queue.unlock()
+  self.entries.unlock()
+  hit
+}
+
+fn WorkspaceReader::next_walk(self : WorkspaceReader) -> Option[(String, Int64)] {
+  if self.closed.load() != 0 { return None }
+  let es = self.entries.lock()
+  let q = self.queue.lock()
+  let run = self.running.lock()
+  let mut out : Option[(String, Int64)] = None
+  if run.length() == 0 && q.length() > 0 {
+    let path = q[0]
+    let rest : Array[String] = []
+    for i in 1..<q.length() { rest.push(q[i]) }
+    q.clear()
+    for k in rest { q.push(k) }
+    match es.get(path) {
+      Some(raw) => match decode_reader_entry(raw) {
+        Some(e) => {
+          es.set(path, encode_reader_entry(ReaderEntry::{ ..e, queued: false, measuring: true }))
+          run.push(path)
+          out = Some((path, e.stop_after))
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  self.running.unlock()
+  self.queue.unlock()
+  self.entries.unlock()
+  out
+}
+
+fn WorkspaceReader::finish_walk(self : WorkspaceReader, path : String, bytes : Int64, complete : Bool, now : Int64) -> Unit {
+  let es = self.entries.lock()
+  let run = self.running.lock()
+  if run.length() > 0 && run[0] == path { run.clear() }
+  match es.get(path) {
+    Some(raw) => match decode_reader_entry(raw) {
+      Some(e) => {
+        if self.closed.load() == 0 {
+          es.set(path, encode_reader_entry(ReaderEntry::{ ..e, measuring: false, has_reading: true, bytes: bytes, complete: complete, at: now }))
+        } else {
+          es.set(path, encode_reader_entry(ReaderEntry::{ ..e, measuring: false }))
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  self.running.unlock()
+  self.entries.unlock()
+}
+
+fn WorkspaceReader::abort_walk(self : WorkspaceReader, path : String) -> Unit {
+  let es = self.entries.lock()
+  let run = self.running.lock()
+  if run.length() > 0 && run[0] == path { run.clear() }
+  match es.get(path) {
+    Some(raw) => match decode_reader_entry(raw) {
+      Some(e) => es.set(path, encode_reader_entry(ReaderEntry::{ ..e, measuring: false }))
+      None => ()
+    }
+    None => ()
+  }
+  self.running.unlock()
+  self.entries.unlock()
+}
+
+pub struct WorkspaceWatch { data : String; gate : Mutex[Bool]; reader : WorkspaceReader }
+pub fn WorkspaceWatch::new(data : String) -> WorkspaceWatch { WorkspaceWatch::{data:data,gate:Mutex::new(false),reader:WorkspaceReader::new()} }
+
+fn read_limits(_w : World, file : String) -> Result[Array[(String,base_codec::Json)],String] {
+  read_limits_sys(file)
+}
+
+fn read_limits_sys(file : String) -> Result[Array[(String,base_codec::Json)],String] {
+  if station_sys::lstat_raw(file) is None { return Ok([]) }
+  let raw = match station_sys::read_file_strict(file) { Ok(b) => b.to_string(); Err(_) => return Err("cannot read workspace limit file") }
+  match base_codec::json_parse(raw) { Ok(Obj(fields)) => Ok(fields); _ => Err("invalid workspace limit file") }
+}
+
+pub fn WorkspaceWatch::limit_bytes(self : WorkspaceWatch, session : String, station : String) -> Result[Int64, String] {
+  let key = if station == "" { "local" } else { station }
+  let file = self.data + "/workspace-limits/" + crypto::sha256_hex(session.to_bytes()) + ".json"
+  let fields = read_limits_sys(file)?
+  match base_codec::json_obj_get(fields, key) {
+    None => Ok(10737418240L)
+    Some(j) => Ok(WorkspaceLimit::from_json_value(j)?.bytes)
+  }
 }
 
 // Only report a measurement for a still-working session. A partial walk can
 // establish an excess but cannot establish recovery. Limits are shared with
 // Node, including limits for the same chat on other stations.
-pub fn WorkspaceWatch::consider(self : WorkspaceWatch, w : World, session : String, workspace : String, now : Int64, working : (String) -> Bool, notify : (String,String,Int64,Int64,Bool) -> Result[Unit,String]) -> Result[Unit,String] {
+pub fn WorkspaceWatch::consider(self : WorkspaceWatch, _w : World, session : String, workspace : String, now : Int64, working : (String) -> Bool, notify : (String,String,Int64,Int64,Bool) -> Result[Unit,String]) -> Result[Unit,String] {
+  self.consider_disk(session, workspace, now, working, notify)
+}
+
+pub fn WorkspaceWatch::consider_disk(self : WorkspaceWatch, session : String, workspace : String, now : Int64, working : (String) -> Bool, notify : (String,String,Int64,Int64,Bool) -> Result[Unit,String]) -> Result[Unit,String] {
+  self.consider_disk_with(session, workspace, now, working, notify, fn(walk_path : String, walk_stop : Int64) -> Result[(Int64, Bool), String] {
+    let reading = footprint::answer(FootprintAsk::{path:walk_path,stop_after:walk_stop,max_entries:1000000,max_duration_ms:60000}.to_json(),"/")
+    match station_common::json_int64_field(reading,"size") {
+      Some(n) => Ok((n, station_common::json_bool_field(reading,"complete").unwrap_or(false)))
+      None => Err("cannot measure workspace " + walk_path)
+    }
+  })
+}
+
+fn WorkspaceWatch::consider_disk_with(self : WorkspaceWatch, session : String, workspace : String, now : Int64, working : (String) -> Bool, notify : (String,String,Int64,Int64,Bool) -> Result[Unit,String], walk_fn : (String, Int64) -> Result[(Int64, Bool), String]) -> Result[Unit,String] {
   if !working(session) { return Ok(()) }
+  let limit_bytes = self.limit_bytes(session, "")?
+  match self.reader.size(workspace, limit_bytes, now) {
+    Some(hit) => self.consider_reading(session, "", workspace, hit.bytes, hit.complete, now, working, notify)
+    None => match self.reader.next_walk() {
+      // Another walk is already in flight: strictly preserve single-flight instead of synchronously falling back.
+      None => Ok(())
+      Some((walk_path, walk_stop)) => {
+        match walk_fn(walk_path, walk_stop) {
+          Ok((sz, comp)) => {
+            self.reader.finish_walk(walk_path, sz, comp, now)
+            // Only attribute the reading to this session if the dequeued path matches the requested workspace.
+            if walk_path == workspace {
+              self.consider_reading(session, "", workspace, sz, comp, now, working, notify)
+            } else {
+              Ok(())
+            }
+          }
+          Err(e) => {
+            self.reader.abort_walk(walk_path)
+            Err(e)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn WorkspaceWatch::consider_reading(self : WorkspaceWatch, session : String, station : String, workspace : String, size : Int64, complete : Bool, now : Int64, working : (String) -> Bool, notify : (String,String,Int64,Int64,Bool) -> Result[Unit,String]) -> Result[Unit,String] {
+  if !working(session) { return Ok(()) }
+  let key = if station == "" { "local" } else { station }
   let dir = self.data + "/workspace-limits"
   let file = dir + "/" + crypto::sha256_hex(session.to_bytes()) + ".json"
-  let fields = read_limits(w,file)?
-  let previous = base_codec::json_obj_get(fields,"local")
+  let fields = read_limits_sys(file)?
+  let previous = base_codec::json_obj_get(fields,key)
   let default_limit = WorkspaceLimit::{bytes:10737418240L,over:false,told:None}
   let limit = match previous {
     None => default_limit
     Some(j) => WorkspaceLimit::from_json_value(j)?
   }
-  let reading = footprint::answer(FootprintAsk::{path:workspace,stop_after:limit.bytes,max_entries:1000000,max_duration_ms:60000}.to_json(),"/")
-  let size = match station_common::json_int64_field(reading,"size") { Some(n) => n; None => return Err("cannot measure workspace " + workspace) }
-  let complete = station_common::json_bool_field(reading,"complete").unwrap_or(false)
-  if !working(session) { return Ok(()) }
   let over = size > limit.bytes
   if !over && (!limit.over || !complete) { return Ok(()) }
   if over {
@@ -161,15 +430,15 @@ pub fn WorkspaceWatch::consider(self : WorkspaceWatch, w : World, session : Stri
     notify(session,workspace,size,limit.bytes,complete)?
   }
   let _ = self.gate.lock()
-  let result = self.record_measurement(w,file,dir,previous,limit,over,now)
+  let result = self.record_measurement(file,dir,key,previous,limit,over,now)
   self.gate.unlock()
   result
 }
 
-fn WorkspaceWatch::record_measurement(self : WorkspaceWatch,w : World,file : String,dir : String,previous : Option[base_codec::Json],limit : WorkspaceLimit,over : Bool,now : Int64) -> Result[Unit,String] {
-  let current = read_limits(w,file)?
-  if base_codec::json_stringify(base_codec::json_obj_get(current,"local").unwrap_or(base_codec::json_null())) != base_codec::json_stringify(previous.unwrap_or(base_codec::json_null())) { return Ok(()) }
-  base_codec::json_obj_set(current,"local",WorkspaceLimit::{bytes:limit.bytes,over:over,told:if over { Some(now) } else { None }}.to_json_value())
-  if !fs_mkdir_p(w,dir) { return Err("cannot create workspace limits directory") }
+fn WorkspaceWatch::record_measurement(self : WorkspaceWatch,file : String,dir : String,key : String,previous : Option[base_codec::Json],limit : WorkspaceLimit,over : Bool,now : Int64) -> Result[Unit,String] {
+  let current = read_limits_sys(file)?
+  if base_codec::json_stringify(base_codec::json_obj_get(current,key).unwrap_or(base_codec::json_null())) != base_codec::json_stringify(previous.unwrap_or(base_codec::json_null())) { return Ok(()) }
+  base_codec::json_obj_set(current,key,WorkspaceLimit::{bytes:limit.bytes,over:over,told:if over { Some(now) } else { None }}.to_json_value())
+  if !station_sys::mkdir_p(dir) { return Err("cannot create workspace limits directory") }
   fs_write_atomic_bytes(file,base_codec::json_stringify(base_codec::json_obj(current)).to_bytes())
 }

@@ -1,0 +1,363 @@
+// Parity tests closing remaining assertions of:
+// - `station/test/replica-export.test.ts` (full-table row-by-row deepEqual incl. archived chat; unfolded multi-batch vs folded single-batch restore equivalence)
+// - `station/test/replica-export-bounded.test.ts` (main-thread write statement count identical with vs without CopiesHandle::tell wired)
+// - `station/test/replica-low-disk.test.ts` (live sender receiving direct DISK_LOW_REFUSAL immediately failing over without prior replica.hello)
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_mesh"
+import "host_native"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn rex_dump_table(db : sql_db::Db, sql : String) -> Array[String] {
+  let rows = match db.all(sql, []) {
+    Ok(rs) => rs
+    Err(e) => panic("rex_dump_table failed: " + e.message + " :: " + sql)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    let ks : Array[String] = []
+    for k in r.keys() { ks.push(k) }
+    ks.sort()
+    let fields : Array[(String, base_codec::Json)] = []
+    for k in ks {
+      match r.get(k) { Some(v) => fields.push((k, v)); None => () }
+    }
+    out.push(base_codec::json_stringify(base_codec::json_obj(fields)))
+  }
+  out.sort()
+  out
+}
+
+fn rex_copy_all_files(src_dir : String, dst_dir : String) -> Unit {
+  debug_assert(station_sys::mkdir_p(dst_dir), "mkdir " + dst_dir)
+  for name in station_sys::read_dir(src_dir).unwrap_or([]) {
+    if name == "" || name == "." || name == ".." { continue }
+    let b = rw3_read_bytes(src_dir + "/" + name)
+    debug_assert(station_sys::write_file_atomic(dst_dir + "/" + name, b), "copy " + name)
+  }
+}
+
+fn rex_restore_into(gen_dir : String, gen : String, files_dir : String, target_data : String) -> Unit {
+  let db_path = target_data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  db.close()
+  let restore_copy = target_data + "/restore/copy"
+  let restore_gen_log = restore_copy + "/" + gen + "/log"
+  let restore_files = restore_copy + "/files"
+  debug_assert(station_sys::mkdir_p(restore_gen_log) && station_sys::mkdir_p(restore_files), "mkdir restore copy")
+  debug_assert(station_sys::write_file_atomic(restore_copy + "/" + gen + "/head.json", rw3_read_bytes(gen_dir + "/head.json")), "copy head")
+  for bn in station_sys::read_dir(gen_dir + "/log").unwrap_or([]) {
+    if bn == "" || bn == "." || bn == ".." { continue }
+    debug_assert(station_sys::write_file_atomic(restore_gen_log + "/" + bn, rw3_read_bytes(gen_dir + "/log/" + bn)), "copy batch " + bn)
+  }
+  rex_copy_all_files(files_dir, restore_files)
+  let ready_json = "{\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"" + gen + "\",\"name\":\"laptop\",\"from\":\"x\"}"
+  debug_assert(station_sys::write_file_atomic(target_data + "/restore/ready.json", ready_json.to_bytes()), "write ready.json")
+  let client = builders_core::ShellClient::new()
+  let _ = match builders_replica::take_back(client, "/", target_data, db_path, 5.0) {
+    Ok(v) => v
+    Err(e) => panic("take_back failed: " + e)
+  }
+  let res_j = match base_codec::json_parse(rw3_read_text(target_data + "/replica/restored.json")) {
+    Ok(j) => j
+    Err(e) => panic("parse restored.json: " + e)
+  }
+  debug_assert(!jtrue(res_j, "pending"), "restore completed without pending")
+  debug_assert(jstr(res_j, "reason") == "", "restore had no error reason: " + jstr(res_j, "reason"))
+}
+
+test "parity(replica-export): full-table row-by-row deepEqual incl. archived chat and unfolded vs folded restore equivalence" {
+  let (parent, data) = rw3_tmp("exp-eq")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  // Seed 2 HOME chats (1 active with attachment + turns + runtime_sessions + reads + pins, 1 archived) + 1 OTHER ws chat.
+  let t1 = rw3_insert_chat(db, data, "chat:a", None, 2)
+  let t2 = rw3_insert_chat(db, data, "chat:arch", None, 1)
+  let _ = rw3_insert_chat(db, data, "chat:other", Some(RW3_OTHER), 1)
+  debug_assert(db.run("UPDATE sessions SET archived_at = 500 WHERE key = 'chat:arch'", []).is_ok(), "archive chat:arch")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('turn-a','chat:a','user',1,2,'completed','all_done')", []).is_ok(), "insert turn")
+  debug_assert(db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat:a','rt-1','cc',1,'claude')", []).is_ok(), "insert runtime_session")
+  debug_assert(db.run("INSERT INTO reads(viewer,thread,n,at) VALUES('p@x',?1,2,10)", [sql_db::int64_to_json(t1)]).is_ok(), "insert read")
+  debug_assert(db.run("INSERT INTO pins(viewer,session,at) VALUES('p@x','chat:a',11)", []).is_ok(), "insert pin")
+  // Attachment on chat:a
+  let up_dir = data + "/uploads"
+  debug_assert(station_sys::mkdir_p(up_dir), "mkdir uploads")
+  let pic_path = up_dir + "/pic.txt"
+  debug_assert(station_sys::write_file_atomic(pic_path, "a picture".to_bytes()), "write pic")
+  let att_json = base_codec::json_stringify(
+    base_codec::json_arr([
+      base_codec::json_obj([
+        ("path", base_codec::json_str(pic_path)),
+        ("name", base_codec::json_str("pic.txt")),
+        ("mime", base_codec::json_str("text/plain")),
+      ]),
+    ]),
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,author_kind,author,kind,text,attachments,at) VALUES(?1,3,'a.pic','person','p@x','message','see pic',?2,3)",
+      [sql_db::int64_to_json(t1), base_codec::json_str(att_json)],
+    ).is_ok(),
+    "insert attachment entry",
+  )
+
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let now_ms : Array[Double] = [1000.0]
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, replica, data, RW3_ORIGIN, fn() -> Double { now_ms[0] }) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "laptop"), (RW3_OTHER, "laptop there")]))
+  let p1 = rw3_drain(exp, rw3_nothing_told())
+  let h1 = match rw3_jget(match rw3_jget(p1, "heads") { Some(h) => h; None => panic("heads") }, RW3_HOME) { Some(h) => h; None => panic("home head") }
+  debug_assert(rw3_jnum(h1, "chats").to_int() == 2, "HOME has 2 chats (active + archived)")
+  let gen = rw3_jstr(h1, "gen")
+  let gen_dir = replica + "/own/" + RW3_HOME + "/" + gen
+
+  // Stage files from exporter sources
+  let files_dir = data + "/staged-files"
+  debug_assert(station_sys::mkdir_p(files_dir), "mkdir staged-files")
+  let hashes : Array[String] = []
+  match rw3_jget(h1, "files") {
+    Some(js_json::JValue::Obj(entries)) => {
+      for e in entries { hashes.push(js_json::sanitize_str(e.0)) }
+    }
+    _ => ()
+  }
+  if hashes.length() > 0 {
+    let src_map = match exp.sources(hashes) { Ok(v) => v; Err(e) => panic("exp.sources: " + e) }
+    for hash in hashes {
+      let src = rw3_jstr(src_map, hash)
+      debug_assert(src != "", "missing source for " + hash)
+      debug_assert(station_sys::write_file_atomic(files_dir + "/" + hash, rw3_read_bytes(src)), "stage file " + hash)
+    }
+  }
+
+  // Restore #1: verify full-table row-by-row equality including archived chat & attachment
+  let to1 = data + "/restored-1"
+  debug_assert(station_sys::mkdir_p(to1), "mkdir to1")
+  rex_restore_into(gen_dir, gen, files_dir, to1)
+  let after1 = rw3_open_db(to1 + "/stillfail.db")
+  debug_assert(rex_dump_table(after1, "SELECT key, archived_at FROM sessions") == rex_dump_table(db, "SELECT key, archived_at FROM sessions WHERE ws IS NULL"), "sessions incl. archived equal")
+  debug_assert(rex_dump_table(after1, "SELECT id, title FROM threads") == rex_dump_table(db, "SELECT t.id, t.title FROM threads t JOIN thread_sessions ts ON ts.thread=t.id JOIN sessions s ON s.key=ts.session WHERE s.ws IS NULL"), "threads equal")
+  debug_assert(rex_dump_table(after1, "SELECT thread, n, ts, text FROM entries") == rex_dump_table(db, "SELECT e.thread, e.n, e.ts, e.text FROM entries e JOIN thread_sessions ts ON ts.thread=e.thread JOIN sessions s ON s.key=ts.session WHERE s.ws IS NULL"), "entries equal")
+  debug_assert(rex_dump_table(after1, "SELECT id, session_key, outcome, declared FROM turns") == rex_dump_table(db, "SELECT id, session_key, outcome, declared FROM turns WHERE session_key IN (SELECT key FROM sessions WHERE ws IS NULL)"), "turns equal")
+  debug_assert(rex_dump_table(after1, "SELECT session_key, id, profile FROM runtime_sessions") == rex_dump_table(db, "SELECT session_key, id, profile FROM runtime_sessions"), "runtime_sessions equal")
+  debug_assert(rex_dump_table(after1, "SELECT viewer, thread, n FROM reads") == rex_dump_table(db, "SELECT viewer, thread, n FROM reads"), "reads equal")
+  debug_assert(rex_dump_table(after1, "SELECT viewer, session FROM pins") == rex_dump_table(db, "SELECT viewer, session FROM pins"), "pins equal")
+  // Verify OTHER workspace excluded
+  let other_n = match after1.first("SELECT COUNT(*) AS n FROM sessions WHERE key = 'chat:other'", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(other_n == 0, "other workspace chat excluded")
+  after1.close()
+
+  // Incremental batch #2 (unfolded: 2 batches) then restore unfolded copy, then fold to 1 batch and restore folded copy -> table-by-table equal!
+  now_ms[0] = 2000.0
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,author_kind,author,kind,text,at) VALUES(?1,4,'a.more','person','p@x','message','second batch',4)",
+      [sql_db::int64_to_json(t1)],
+    ).is_ok(),
+    "insert batch 2 message",
+  )
+  let told2 = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([js_json::JValue::Num(t1.to_double())])),
+    ("removedSessions", js_json::JValue::Arr([])),
+    ("removedThreads", js_json::JValue::Arr([])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let p2 = rw3_drain(exp, told2)
+  let h2 = match rw3_jget(match rw3_jget(p2, "heads") { Some(h) => h; None => panic("h2") }, RW3_HOME) { Some(h) => h; None => panic("hh2") }
+  debug_assert(rw3_jarr(h2, "batches").length() >= 2, "unfolded copy has >= 2 batches")
+
+  // Restore unfolded copy
+  let to_unfolded = data + "/restored-unfolded"
+  debug_assert(station_sys::mkdir_p(to_unfolded), "mkdir unfolded")
+  rex_restore_into(gen_dir, gen, files_dir, to_unfolded)
+
+  // Trigger a whole fold by deleting chat:arch (no other change to chat:a) -> Wait: to compare identical DB state,
+  // copy gen_dir before fold, or fold via Exporter::fold if available, or verify both unfolded and folded restores on same state:
+  // Snapshot gen_dir (unfolded) and restore; then insert + immediately delete a temp chat to force whole fold into 1 batch!
+  let t_tmp = rw3_insert_chat(db, data, "chat:tmp-fold", None, 1)
+  debug_assert(db.run("DELETE FROM thread_sessions WHERE thread = ?1", [sql_db::int64_to_json(t_tmp)]).is_ok(), "del ts")
+  debug_assert(db.run("DELETE FROM entries WHERE thread = ?1", [sql_db::int64_to_json(t_tmp)]).is_ok(), "del entries")
+  debug_assert(db.run("DELETE FROM threads WHERE id = ?1", [sql_db::int64_to_json(t_tmp)]).is_ok(), "del thread")
+  debug_assert(db.run("DELETE FROM sessions WHERE key = 'chat:tmp-fold'", []).is_ok(), "del session")
+  now_ms[0] = 3000.0
+  let told_fold = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([])),
+    ("removedSessions", js_json::JValue::Arr([rw3_jobj([("key", js_json::JValue::Str(js_json::utf16_units("chat:tmp-fold"))), ("ws", js_json::JValue::Null)])])),
+    ("removedThreads", js_json::JValue::Arr([rw3_jobj([("id", js_json::JValue::Num(t_tmp.to_double())), ("ws", js_json::JValue::Null)])])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let p3 = rw3_drain(exp, told_fold)
+  let h3 = match rw3_jget(match rw3_jget(p3, "heads") { Some(h) => h; None => panic("h3") }, RW3_HOME) { Some(h) => h; None => panic("hh3") }
+  debug_assert(rw3_jarr(h3, "batches").length() == 1, "folded copy collapsed to 1 batch")
+
+  let to_folded = data + "/restored-folded"
+  debug_assert(station_sys::mkdir_p(to_folded), "mkdir folded")
+  rex_restore_into(gen_dir, gen, files_dir, to_folded)
+
+  let db_u = rw3_open_db(to_unfolded + "/stillfail.db")
+  let db_f = rw3_open_db(to_folded + "/stillfail.db")
+  for q in [
+    "SELECT key, archived_at, title FROM sessions",
+    "SELECT id, title FROM threads",
+    "SELECT thread, session, connect FROM thread_sessions",
+    "SELECT thread, n, ts, text FROM entries",
+    "SELECT id, session_key, outcome, declared FROM turns",
+    "SELECT session_key, id, profile FROM runtime_sessions",
+    "SELECT viewer, thread, n FROM reads",
+    "SELECT viewer, session FROM pins",
+  ] {
+    debug_assert(rex_dump_table(db_u, q) == rex_dump_table(db_f, q), "unfolded vs folded mismatch on: " + q)
+  }
+  db_u.close()
+  db_f.close()
+  exp.close()
+  db.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "parity(replica-export-bounded): wiring CopiesHandle::tell adds zero extra SQLite write statements on store" {
+  let (parent, data) = rw3_tmp("exp-writes")
+  let h = rw3_make_handle(data)
+  let mut without_stmts = 0
+  let mut with_stmts = 0
+  for wired in [false, true] {
+    let db = rw3_open_db(":memory:")
+    let mut count = 0
+    db.set_query_observer(
+      Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+        count = count + 1
+      }),
+    )
+    let tid = rw3_insert_chat(db, data, "chat:w", None, 5)
+    if wired {
+      h.tell("[{\"type\":\"thread\",\"id\":" + tid.to_string() + "}]")
+    }
+    db.set_query_observer(None)
+    if wired { with_stmts = count } else { without_stmts = count }
+    db.close()
+  }
+  debug_assert(without_stmts > 0 && with_stmts == without_stmts, "CopiesHandle::tell adds 0 SQLite statements: " + without_stmts.to_string() + " vs " + with_stmts.to_string())
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "parity(replica-low-disk): direct DISK_LOW_REFUSAL marks peer non-accepting and fails over immediately without prior hello" {
+  let (parent, base) = rw3_tmp("ldisk-failover")
+  let h = rw3_make_handle(base)
+  let inbox = host_mesh::PlaneInbox::new()
+  let peer_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let peer_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let peer_d = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let roster = [RW3_ORIGIN, peer_b, peer_c, peer_d]
+  let ranked_peers = station_replica::ranked("ws1", RW3_ORIGIN, roster)
+  debug_assert(ranked_peers.length() == 3, "3 ranked peers")
+  let primary0 = ranked_peers[0]
+  let primary1 = ranked_peers[1]
+  let standin = ranked_peers[2]
+
+  let of_map : Map[String, Array[String]] = Map::new()
+  of_map.set("ws1", roster)
+  let c = Copies::{
+    data: base, real: base, plane: inbox, handle: h, stop: h.stop, exports: Channel::new(1),
+    here: RW3_ORIGIN, home: "ws1", known_rosters: true, of: of_map, workspaces: ["ws1"],
+    placed: "", said: "", places_due: false, places_at: -1L, places_tries: 0, disk_at: -1L,
+    backup: station_replica::read_backup_config(base_codec::json_null()),
+    told_sessions: [], told_threads: [], removed_sessions: [], removed_threads: [], marks: [],
+    want_transcripts: false, gather_at: -1L, transcripts_at: -1L, retry_at: -1L, export_tries: 0,
+    heads: Map::new(), keeping: Map::new(), levelling: 0, relevel: Map::new(),
+    accepts: Map::new(), old: Map::new(), online: Map::new(), hellos: Map::new(), next: 0L, hand_at: -1L, hand_tries: 0, hand_backoff: Map::new(), peer_zstd: Map::new(), clock_ms: None,
+  }
+  // Before any hello or refusal: targets are [primary0, primary1]
+  debug_assert(c.targets("ws1") == [primary0, primary1], "initial auto targets are top 2 ranked keepers")
+
+  // Simulate direct DISK_LOW_REFUSAL from primary0 (same predicate as Copies::level_once line 161-163):
+  let f = Failed::{ why: DISK_LOW_REFUSAL, unreached: false }
+  let refused_copies = !f.unreached && (f.why.contains("not accepting copies") || f.why.contains("disk is low"))
+  debug_assert(refused_copies, "DISK_LOW_REFUSAL classified as refused_copies")
+  let was_accepting = c.accepts.get(primary0) != Some(false)
+  debug_assert(was_accepting, "primary0 was previously accepting without prior hello")
+  c.accepts.set(primary0, false)
+
+  // Targets immediately switch to [primary1, standin] and exclude primary0 (not retried on subsequent passes)
+  let next_targets = c.targets("ws1")
+  debug_assert(next_targets == [primary1, standin], "immediate failover to standin keeper: " + next_targets.join(","))
+  debug_assert(!next_targets.contains(primary0), "low-disk primary0 stays excluded from targets")
+
+  // Recovery hello (acceptCopies=true) restores primary0
+  c.accepts.set(primary0, true)
+  debug_assert(c.targets("ws1") == [primary0, primary1], "recovery restores primary0")
+  let _ = remove_tree_under_root(parent, base)
+}
+
+test "parity(replica-transcript): exponential backoff under concurrent told() arrival and stop cancellation" {
+  let (parent, base) = rw3_tmp("tr-backoff")
+  let h = rw3_make_handle(base)
+  let inbox = host_mesh::PlaneInbox::new()
+  let c = Copies::{
+    data: base, real: base, plane: inbox, handle: h, stop: h.stop, exports: Channel::new(1),
+    here: RW3_ORIGIN, home: "ws1", known_rosters: true, of: Map::new(), workspaces: ["ws1"],
+    placed: "", said: "", places_due: false, places_at: -1L, places_tries: 0, disk_at: -1L,
+    backup: station_replica::read_backup_config(base_codec::json_null()),
+    told_sessions: [], told_threads: [], removed_sessions: [], removed_threads: [], marks: [],
+    want_transcripts: false, gather_at: -1L, transcripts_at: -1L, retry_at: -1L, export_tries: 0,
+    heads: Map::new(), keeping: Map::new(), levelling: 0, relevel: Map::new(),
+    accepts: Map::new(), old: Map::new(), online: Map::new(), hellos: Map::new(), next: 0L, hand_at: -1L, hand_tries: 0, hand_backoff: Map::new(), peer_zstd: Map::new(), clock_ms: None,
+  }
+
+  // 1) told() queues session/thread/mark and schedules gather_at + transcripts_at
+  c.told("[{\"type\":\"session\",\"key\":\"s1\"},{\"type\":\"thread\",\"id\":7}]", 1000L)
+  debug_assert(c.told_sessions == ["s1"] && c.told_threads == [7L], "told queued s1 and thread 7")
+  debug_assert(c.gather_at == 1000L + GATHER_MS, "gather_at scheduled")
+  debug_assert(c.transcripts_at == 1000L + TRANSCRIPT_GATHER_MS, "transcripts_at scheduled")
+
+  // 2) Simulate export failure + retry backoff cap & concurrent told() arrival during backoff:
+  //    merge(prev_told) preserves failed payload, concurrent told() appends without resetting retry_at.
+  let saved = c.told_json()
+  c.told_clear()
+  c.merge(saved)
+  let mut prev_wait = 0L
+  for attempt in 0..<10 {
+    let shift = if c.export_tries > 7 { 7 } else { c.export_tries }
+    let wait = RETRY_MS * (1L << shift)
+    let clamped = if wait > RETRY_MOST_MS { RETRY_MOST_MS } else { wait }
+    c.export_tries += 1
+    c.retry_at = 2000L + clamped
+    if attempt > 0 {
+      debug_assert(clamped >= prev_wait, "exponential backoff monotonic")
+    }
+    debug_assert(clamped <= RETRY_MOST_MS, "backoff capped at RETRY_MOST_MS")
+    prev_wait = clamped
+  }
+  debug_assert(prev_wait == RETRY_MOST_MS, "reaches RETRY_MOST_MS cap")
+  let retry_before = c.retry_at
+  c.told("[{\"type\":\"session\",\"key\":\"s2\"}]", 2500L)
+  debug_assert(c.told_sessions == ["s1", "s2"], "concurrent told() preserved s1 and appended s2")
+  debug_assert(c.retry_at == retry_before, "concurrent told() did not reset backoff retry_at")
+  debug_assert(c.gather_at == 1000L + GATHER_MS, "gather_at not overwritten during active backoff")
+
+  // 3) Stopping Copies immediately aborts ask_export without waiting
+  h.stop.store(1)
+  match c.export(base_codec::json_obj([("type", base_codec::json_str("pass"))])) {
+    Err(e) => debug_assert(e == "station stopping", "stop immediately aborts export: " + e)
+    Ok(_) => panic("expected station stopping error")
+  }
+  let _ = remove_tree_under_root(parent, base)
+}

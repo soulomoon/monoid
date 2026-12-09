@@ -1,0 +1,751 @@
+// Wave 8 Track 5 live World / HubTestRig parity suites:
+// 1. wave8-system-cards-live:
+//    - system-cards-e2e.test.ts: full 5-kind matrix (adb, password, rig, vault, signin) driven through
+//      live host_sessions::run -> SystemCardsClock -> Remoting::system_cards -> real DevicesService::expire_pending,
+//      PasswordsService::expire_due, VaultDoor::expire_pending_request, signin_expire_due, and CardOutcomeWorker.
+//    - vault-card-deadline.test.ts:151: <24h LOST_SAVE startup expiry through live host_sessions::run + VaultDoor
+//      notifying agent even during quiet startup pass, while typed save stays pending.
+// 2. wave8-chat-handover-cards:
+//    - chat-handover-cards.test.ts: live host_sessions::run Request::Moved closes stranded system cards
+//      whose request stayed on the previous station and notifies the agent before waking, while keeping
+//      cards whose request is present here and leaving other chats untouched.
+// 3. wave8-vault-finish-handover:
+//    - vault-reboxed-bounded.test.ts: end-to-end recovery through production VaultDoor::carry_handover +
+//      VaultDoor::finish_handover facade over real with_vault + on-disk personal lock / box cert.
+
+import "base_codec"
+import "builders_vault"
+import "crypto"
+import "host_devices"
+import "host_http"
+import "host_mesh"
+import "host_passwords"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "host_vault"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn w8_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json] = []) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") {
+      Some(Num(n, _)) => n.to_int64()
+      _ => -1L
+    }
+    _ => -1L
+  }
+}
+
+fn w8_text(db : sql_db::Db, sql : String, args : Array[base_codec::Json] = []) -> String {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("v") {
+      Some(Str(s)) => s
+      _ => ""
+    }
+    _ => ""
+  }
+}
+
+fn w8_drain_pubs(s : Scope, mb : host_runtime::Mailbox[host_http::Publication], notify : host_runtime::Mailbox[Unit]) -> Unit {
+  spawn(s, fn() -> Unit {
+    while true {
+      match mb.recv_timeout(1000L) {
+        Ok(Some(_)) => { let _ = notify.try_send(()) }
+        Ok(None) => break
+        Err(_) => ()
+      }
+    }
+  })
+}
+
+fn w8_wait_cond(
+  notify : host_runtime::Mailbox[Unit],
+  label : String,
+  max_steps : Int,
+  check : () -> Bool,
+  on_retry : () -> Unit = fn() -> Unit { () },
+) -> Unit {
+  for _ in 0..<max_steps {
+    if check() { return }
+    on_retry()
+    let _ = notify.recv_timeout(50L)
+  }
+  if check() { return }
+  panic("timeout waiting for: " + label)
+}
+
+fn w8_seed_cloud_and_config(data : String) -> Unit {
+  rig_assert(station_sys::mkdir_p(data + "/mesh"), "mkdir mesh")
+  rig_assert(station_sys::mkdir_p(data + "/run"), "mkdir run")
+  rig_assert(station_sys::mkdir_p(data + "/homes/cc"), "mkdir homes/cc")
+  let cloud_json = "{\"origin\":\"https://stillfail.test\",\"station\":\"st-w8\",\"workspace\":\"ws\",\"workspace_name\":\"W\",\"name\":\"w8\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}"
+  rig_assert(station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()), "write cloud.json")
+  rig_assert(station_sys::write_file_atomic(data + "/config.json", hub_rig_default_config(data).to_bytes()), "write config.json")
+}
+
+fn w8_prompts_of(launched : Mutex[Array[(String, String)]], key : String) -> Array[String] {
+  let xs = launched.lock()
+  let out : Array[String] = []
+  for pair in xs {
+    if pair.0 == key { out.push(pair.1) }
+  }
+  launched.unlock()
+  out
+}
+
+fn w8_launched_keys(launched : Mutex[Array[(String, String)]]) -> String {
+  let xs = launched.lock()
+  let ks : Array[String] = []
+  for pair in xs { ks.push(pair.0) }
+  launched.unlock()
+  ks.join(",")
+}
+
+fn w8_any_contains(xs : Array[String], needle : String) -> Bool {
+  for x in xs {
+    if x.contains(needle) { return true }
+  }
+  false
+}
+
+fn w8_init_live_db(db_path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  rig_assert(db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").is_ok(), "wal")
+  rig_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  rig_assert(station_store::install_card_outbox(db).is_ok(), "install_card_outbox")
+  rig_assert(
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS vault_requests(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, thread INTEGER, card_ts TEXT, PRIMARY KEY(ws, id));" +
+      "CREATE TABLE IF NOT EXISTS vaults(ws TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws, id));" +
+      "CREATE TABLE IF NOT EXISTS vault_items(ws TEXT NOT NULL, vault TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws, vault, id));" +
+      "CREATE TABLE IF NOT EXISTS vault_boxes(ws TEXT NOT NULL, device TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws, device));" +
+      "CREATE TABLE IF NOT EXISTS vault_plain(ws TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, PRIMARY KEY(ws, id));" +
+      "CREATE TABLE IF NOT EXISTS vault_plain_lasts(ws TEXT NOT NULL, owner TEXT NOT NULL, lasts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(ws, owner));" +
+      "CREATE TABLE IF NOT EXISTS vault_grants(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws, id));" +
+      "CREATE TABLE IF NOT EXISTS vault_audit(ws TEXT NOT NULL, at INTEGER NOT NULL, request TEXT NOT NULL, vault TEXT NOT NULL, item TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS password_requests(id TEXT PRIMARY KEY, ws TEXT NOT NULL, session TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS signin_asks(id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS rig_requests(id TEXT PRIMARY KEY, ws TEXT NOT NULL, session TEXT NOT NULL, rig TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS adb_requests(id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);",
+    ).is_ok(),
+    "system card tables",
+  )
+  db
+}
+
+fn w8_seed_session_thread(db : sql_db::Db, data : String, key : String, tid : Int, now_ms : Int64) -> Unit {
+  let ws_dir = data + "/sessions/chat/" + key + "/workspace"
+  rig_assert(station_sys::mkdir_p(ws_dir), "mkdir workspace " + key)
+  rig_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,title,ws,workspace,runtime,profile,token,created_by,created_at,last_active_at) VALUES(?1,'ember',?1,'Chat','ws',?2,'claude','cc',?1,'lin@example.com',?3,?3)",
+      [base_codec::json_str(key), base_codec::json_str(ws_dir), base_codec::json_int64(now_ms)],
+    ).is_ok(),
+    "session " + key,
+  )
+  rig_assert(
+    db.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(?1,'ember','CHAT',?2,'Chat',?3)",
+      [base_codec::json_int(tid), base_codec::json_str("t-" + tid.to_string()), base_codec::json_int64(now_ms)],
+    ).is_ok(),
+    "thread " + tid.to_string(),
+  )
+  rig_assert(
+    db.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',?3)",
+      [base_codec::json_int(tid), base_codec::json_str(key), base_codec::json_int64(now_ms)],
+    ).is_ok(),
+    "join " + key,
+  )
+}
+
+fn suite_wave8_system_cards_live(w : World) -> Unit {
+  let data = station_sys::tmpdir() + "/sf-w8-syscards-" + station_sys::random_hex(6).unwrap_or("0") + "-" + HUB_RIG_SEQ.fetch_add(1).to_string()
+  w8_seed_cloud_and_config(data)
+  let db_path = data + "/stillfail.db"
+  let hour = 3600L * 1000L
+  let day = 24L * hour
+  // Deterministic virtual clock shared between ActorClock and DevicesService (zero real wall-clock dependency).
+  let t_start = 1800000000000L
+  let t0 = t_start - 25L * hour
+  let t_start_sec = t_start / 1000L
+  let old_sec = t_start_sec - 25L * 3600L
+  let live_sec = t_start_sec - 13L * 3600L
+  let lost_sec = t_start_sec - 3600L
+
+  let db = w8_init_live_db(db_path)
+  // 5 kinds x 4 sessions (a=old stranded, b=pre-expired, c=live, d=fresh stranded) + 2 sessions for LOST_SAVE & typed_save.
+  let kinds = ["adb", "password", "rig", "vault", "signin"]
+  let mut tid = 1
+  for kind in kinds {
+    for role in ["a", "b", "c", "d"] {
+      let skey = kind + "_" + role
+      w8_seed_session_thread(db, data, skey, tid, t0)
+      let req_id = "r_" + kind + "_" + role
+      let card_at = if role == "a" || role == "b" { t0 } else { t0 + 12L * hour }
+      let card_ts = "9." + tid.to_string()
+      let card_json = if kind == "signin" {
+        "{\"type\":\"options\",\"options\":[],\"signin\":{\"id\":\"" + req_id + "\",\"site\":\"e2e.test\"}}"
+      } else {
+        "{\"type\":\"options\",\"options\":[],\"" + kind + "\":{\"request\":\"" + req_id + "\"}}"
+      }
+      rig_assert(
+        db.run(
+          "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES(?1,1,?2,'message','agent',?3,'card',?4,?5)",
+          [base_codec::json_int(tid), base_codec::json_str(card_ts), base_codec::json_str(skey), base_codec::json_int64(card_at), base_codec::json_str(card_json)],
+        ).is_ok(),
+        "card " + skey,
+      )
+      if role == "b" || role == "c" {
+        let at_sec = if role == "b" { old_sec } else { live_sec }
+        if kind == "adb" {
+          let body = "{\"id\":\"" + req_id + "\",\"session\":\"" + skey + "\",\"chat\":\"CHAT/" + tid.to_string() + "\",\"owner\":\"lin@example.com\",\"reason\":\"dbg\",\"at\":" + at_sec.to_string() + ",\"status\":\"pending\",\"thread\":" + tid.to_string() + ",\"cardTs\":\"" + card_ts + "\"}"
+          rig_assert(db.run("INSERT INTO adb_requests(id,session,owner,status,body) VALUES(?1,?2,'lin@example.com','pending',?3)", [base_codec::json_str(req_id), base_codec::json_str(skey), base_codec::json_str(body)]).is_ok(), "adb " + req_id)
+        } else if kind == "password" {
+          let body = "{\"id\":\"" + req_id + "\",\"ws\":\"ws\",\"session\":\"" + skey + "\",\"owner\":\"lin@example.com\",\"name\":\"Secret\",\"mode\":\"env\",\"hosts\":[],\"reason\":\"pw\",\"at\":" + at_sec.to_string() + ",\"status\":\"pending\",\"thread\":" + tid.to_string() + ",\"cardTs\":\"" + card_ts + "\"}"
+          rig_assert(db.run("INSERT INTO password_requests(id,ws,session,owner,status,at,body) VALUES(?1,'ws',?2,'lin@example.com','pending',?3,?4)", [base_codec::json_str(req_id), base_codec::json_str(skey), base_codec::json_int64(at_sec), base_codec::json_str(body)]).is_ok(), "pw " + req_id)
+        } else if kind == "rig" {
+          let body = "{\"id\":\"" + req_id + "\",\"ws\":\"ws\",\"session\":\"" + skey + "\",\"rig\":\"r1\",\"owner\":\"lin@example.com\",\"reason\":\"rig\",\"at\":" + at_sec.to_string() + ",\"status\":\"pending\",\"thread\":" + tid.to_string() + ",\"cardTs\":\"" + card_ts + "\"}"
+          rig_assert(db.run("INSERT INTO rig_requests(id,ws,session,rig,owner,status,body) VALUES(?1,'ws',?2,'r1','lin@example.com','pending',?3)", [base_codec::json_str(req_id), base_codec::json_str(skey), base_codec::json_str(body)]).is_ok(), "rig " + req_id)
+        } else if kind == "vault" {
+          let body = "{\"ws\":\"ws\",\"id\":\"" + req_id + "\",\"session\":\"" + skey + "\",\"vault\":\"plain\",\"owner\":\"lin@example.com\",\"item\":\"Prod\",\"at\":" + at_sec.to_string() + ",\"status\":\"pending\"}"
+          rig_assert(db.run("INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('ws',?1,?2,'pending',?3,?4,?5)", [base_codec::json_str(req_id), base_codec::json_str(skey), base_codec::json_str(body), base_codec::json_int(tid), base_codec::json_str(card_ts)]).is_ok(), "vault " + req_id)
+        } else {
+          let body = "{\"id\":\"" + req_id + "\",\"session\":\"" + skey + "\",\"owner\":\"lin@example.com\",\"site\":\"e2e.test\",\"thread\":" + tid.to_string() + ",\"cardTs\":\"" + card_ts + "\",\"status\":\"pending\",\"at\":" + at_sec.to_string() + "}"
+          rig_assert(db.run("INSERT INTO signin_asks(id,session,owner,status,body) VALUES(?1,?2,'lin@example.com','pending',?3)", [base_codec::json_str(req_id), base_codec::json_str(skey), base_codec::json_str(body)]).is_ok(), "signin " + req_id)
+        }
+      }
+      tid = tid + 1
+    }
+  }
+
+  // Vault LOST_SAVE (<24h lost plain save, card >=24h old) + typed_save (<24h typed save, must stay pending).
+  let tid_lost = tid
+  w8_seed_session_thread(db, data, "vault_lost", tid_lost, t0)
+  rig_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES(?1,1,'c-kept','message','agent','vault_lost','save?',?2,'{\"type\":\"options\",\"vault\":{\"request\":\"kept\"}}')",
+      [base_codec::json_int(tid_lost), base_codec::json_int64(t_start - day)],
+    ).is_ok(),
+    "lost save card",
+  )
+  let kept_body = "{\"ws\":\"ws\",\"id\":\"kept\",\"session\":\"vault_lost\",\"vault\":\"plain\",\"owner\":\"lin@example.com\",\"item\":\"i\",\"mode\":\"env\",\"at\":" + lost_sec.to_string() + ",\"status\":\"pending\",\"save\":{\"kind\":\"token\",\"name\":\"Deploy Key\",\"modes\":[\"env\"],\"hosts\":[]}}"
+  rig_assert(
+    db.run("INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('ws','kept','vault_lost','pending',?1,?2,'c-kept')", [base_codec::json_str(kept_body), base_codec::json_int(tid_lost)]).is_ok(),
+    "lost save req",
+  )
+  let tid_typed = tid + 1
+  w8_seed_session_thread(db, data, "vault_typed", tid_typed, t0)
+  rig_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES(?1,1,'c-typed','message','agent','vault_typed','save?',?2,'{\"type\":\"options\",\"vault\":{\"request\":\"typed_save\"}}')",
+      [base_codec::json_int(tid_typed), base_codec::json_int64(t_start - 3600000L)],
+    ).is_ok(),
+    "typed save card",
+  )
+  let typed_body = "{\"ws\":\"ws\",\"id\":\"typed_save\",\"session\":\"vault_typed\",\"vault\":\"plain\",\"owner\":\"lin@example.com\",\"item\":\"i\",\"mode\":\"env\",\"at\":" + lost_sec.to_string() + ",\"status\":\"pending\",\"save\":{\"kind\":\"token\",\"name\":\"Typed Key\",\"typed\":true,\"modes\":[\"env\"],\"hosts\":[]}}"
+  rig_assert(
+    db.run("INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('ws','typed_save','vault_typed','pending',?1,?2,'c-typed')", [base_codec::json_str(typed_body), base_codec::json_int(tid_typed)]).is_ok(),
+    "typed save req",
+  )
+  db.close()
+
+  let clock = host_sessions::ActorClock::new(t_start, 0L)
+  let dev_clock = host_devices::DevicesClock::new(t_start)
+  let stop = host_runtime::CancelToken::new()
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+  let admin = match admin_r { Ok(b) => b; Err(e) => panic(e) }
+  let events_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+  let events = match events_r { Ok(b) => b; Err(e) => panic(e) }
+  let box_r : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(256)
+  let box = match box_r { Ok(b) => b; Err(e) => panic(e) }
+  let ready : Channel[Bool] = Channel::new(1)
+  let actor_done : Channel[Result[Unit, String]] = Channel::new(1)
+  let launch_ch : Channel[host_sessions::ActorRunnerRequest] = Channel::new(32)
+  let notify_r : Result[host_runtime::Mailbox[Unit], String] = host_runtime::Mailbox::new(4)
+  let notify_ch = match notify_r { Ok(b) => b; Err(e) => panic(e) }
+  let hooks = host_sessions::ActorHooks::{ clock: Some(clock), runner_launches: Some(launch_ch) }
+
+  let vault_res = host_vault::with_vault(w, db_path, fn(vault_actor : host_vault::VaultActor) -> Unit {
+    let vault_door = host_vault::VaultDoor::{ actor: vault_actor, station: "st-w8", stop: stop, data: data }
+    let pw_svc = host_passwords::PasswordsService::new(db_path, data, "st-w8", stop)
+    scope(w, fn(s : Scope) -> Unit {
+      let dev_cfg = host_devices::DevicesConfig::{ db_path: db_path, home_workspace: "ws", self_pid: 1 }
+      let dev_svc = match host_devices::DevicesService::start(w, s, dev_cfg, stop, clock=Some(dev_clock)) {
+        Ok(d) => d
+        Err(e) => panic("DevicesService::start: " + e)
+      }
+      let dev_for_actor = dev_svc.clone()
+      let launched : Mutex[Array[(String, String)]] = Mutex::new([])
+      w8_drain_pubs(s, admin, notify_ch)
+      w8_drain_pubs(s, events, notify_ch)
+      // Record every woken session's launch prompt and reply Ok(()) so actor never blocks.
+      spawn(s, fn() -> Unit {
+        while true {
+          match launch_ch.recv() {
+            None => break
+            Some(req) => {
+              let xs = launched.lock()
+              xs.push((req.launch.key, req.launch.prompt))
+              launched.unlock()
+              let _ = req.reply.send(Ok(()))
+              let _ = notify_ch.try_send(())
+            }
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let res = host_sessions::run(
+          w, data, "", 1, admin, events, box, ready, stop,
+          vault=Some(vault_door), passwords=Some(pw_svc), devices=Some(move dev_for_actor), hooks=Some(hooks),
+        )
+        let _ = actor_done.send(res)
+      })
+      rig_assert(match ready.recv_timeout(10000L) { Ok(Some(true)) => true; _ => false }, "actor ready")
+
+      let check_db = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      // Before Serving: all 22 system cards still wait.
+      rig_assert(w8_count(check_db, "SELECT COUNT(*) AS n FROM pending_system_cards") == 22L, "all 22 cards wait before Serving")
+
+      // Trigger startup quiet pass (Request::Serving).
+      rig_assert(box.send(host_sessions::Request::Serving), "send Serving")
+      host_sessions::wake()
+
+      // Wait event-driven for all 16 startup cards to close + outbox to drain + LOST_SAVE & 5 fresh 'd' notices.
+      let pump_outbox = fn() -> Unit {
+        if w8_count(check_db, "SELECT COUNT(*) AS n FROM card_outbox_head") > 0L {
+          // Deterministically expire any CARD_OUTBOX_RETRY_MS (250ms) transient SQLITE_BUSY deferral.
+          clock.advance(300L)
+          dev_clock.advance(300L)
+          let _ = box.try_send(host_sessions::Request::ReplaySiteSignins)
+          host_sessions::wake()
+        }
+      }
+      w8_wait_cond(notify_ch, "startup settle", 200, fn() -> Bool {
+        let mut all_d = true
+        for kind in kinds {
+          if w8_prompts_of(launched, kind + "_d").length() == 0 { all_d = false }
+        }
+        w8_count(check_db, "SELECT COUNT(*) AS n FROM pending_system_cards") == 6L &&
+        w8_count(check_db, "SELECT COUNT(*) AS n FROM card_outbox_head") == 0L &&
+        w8_prompts_of(launched, "vault_lost").length() > 0 &&
+        all_d
+      }, on_retry=pump_outbox)
+
+      // Verify pre-expired 'b' rows settled by REAL services with card_outbox replayed to edit entries!
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM adb_requests WHERE id='r_adb_b'") == "denied", "adb_b denied via DevicesService")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM password_requests WHERE id='r_password_b'") == "expired", "password_b expired via PasswordsService")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM rig_requests WHERE id='r_rig_b'") == "denied", "rig_b denied via DevicesService")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM vault_requests WHERE id='r_vault_b'") == "expired", "vault_b expired via VaultDoor")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM signin_asks WHERE id='r_signin_b'") == "expired", "signin_b expired via signin_expire_due")
+
+      // Verify LOST_SAVE ('kept') expired on quiet startup, closed via outbox, AND woke its agent with Deploy Key + lost as the station restarted!
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM vault_requests WHERE id='kept'") == "expired", "LOST_SAVE expired on quiet start")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM vault_requests WHERE id='typed_save'") == "pending", "typed_save stayed pending")
+      let lost_prompts = w8_prompts_of(launched, "vault_lost")
+      rig_assert(
+        w8_any_contains(lost_prompts, "Deploy Key") && w8_any_contains(lost_prompts, "lost as the station restarted"),
+        "LOST_SAVE notified on quiet start",
+      )
+
+      // Verify old stranded ('a') and pre-expired ('b') stayed quiet (0 launches), while fresh stranded ('d') woke with notice.
+      for kind in kinds {
+        rig_assert(w8_prompts_of(launched, kind + "_a").length() == 0, kind + "_a stayed quiet on startup")
+        rig_assert(w8_prompts_of(launched, kind + "_b").length() == 0, kind + "_b stayed quiet on startup")
+        let d_prompts = w8_prompts_of(launched, kind + "_d")
+        rig_assert(w8_any_contains(d_prompts, "r_" + kind + "_d was closed"), kind + "_d notified on startup")
+      }
+
+      // Deterministically advance BOTH ActorClock and DevicesClock by 12h so all 5 live 'c' requests reach 24h!
+      dev_clock.advance(12L * hour + 5000L)
+      clock.advance(12L * hour + 5000L)
+      host_sessions::wake()
+
+      w8_wait_cond(notify_ch, "post-start 24h", 200, fn() -> Bool {
+        w8_count(check_db, "SELECT COUNT(*) AS n FROM pending_system_cards") == 1L &&
+        w8_count(check_db, "SELECT COUNT(*) AS n FROM card_outbox_head") == 0L
+      }, on_retry=pump_outbox)
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM adb_requests WHERE id='r_adb_c'") == "denied", "adb_c denied at 24h")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM password_requests WHERE id='r_password_c'") == "expired", "password_c expired at 24h")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM rig_requests WHERE id='r_rig_c'") == "denied", "rig_c denied at 24h")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM vault_requests WHERE id='r_vault_c'") == "expired", "vault_c expired at 24h")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM signin_asks WHERE id='r_signin_c'") == "expired", "signin_c expired at 24h")
+
+      check_db.close()
+      host_runtime::cancel(stop)
+      dev_svc.stop()
+      admin.stop()
+      events.stop()
+      launch_ch.close()
+      host_sessions::wake()
+      rig_assert(match actor_done.recv_timeout(10000L) { Ok(Some(Ok(()))) => true; _ => false }, "actor stopped cleanly")
+    })
+  }, previous_gone=true)
+  rig_assert(vault_res.is_ok(), "with_vault")
+  box.stop()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), data)
+}
+
+fn suite_wave8_handover_late_carried(w : World) -> Unit {
+  let data = station_sys::tmpdir() + "/sf-w8-late-carried-" + station_sys::random_hex(6).unwrap_or("0") + "-" + HUB_RIG_SEQ.fetch_add(1).to_string()
+  w8_seed_cloud_and_config(data)
+  let db_path = data + "/stillfail.db"
+  let t_start = 1800000000000L
+  let lost_sec = t_start / 1000L - 3600L
+
+  let db = w8_init_live_db(db_path)
+  w8_seed_session_thread(db, data, "s_carried", 1, t_start - 7200000L)
+  w8_seed_session_thread(db, data, "s_lost", 2, t_start - 7200000L)
+  w8_seed_session_thread(db, data, "s_barrier", 3, t_start - 7200000L)
+  rig_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES" +
+      "(1,1,'c-car','message','agent','s_carried','save?',?1,'{\"type\":\"options\",\"vault\":{\"request\":\"save_carried\"}}')," +
+      "(2,1,'c-lst','message','agent','s_lost','save?',?1,'{\"type\":\"options\",\"vault\":{\"request\":\"save_lost\"}}')," +
+      "(3,1,'c-bar','message','agent','s_barrier','bar?',?1,'{\"type\":\"options\",\"vault\":{\"request\":\"bar_stranded\"}}')",
+      [base_codec::json_int64(t_start - 3600000L)],
+    ).is_ok(),
+    "seed late-carried cards",
+  )
+  let car_body = "{\"ws\":\"ws\",\"id\":\"save_carried\",\"session\":\"s_carried\",\"vault\":\"plain\",\"owner\":\"lin@example.com\",\"item\":\"i\",\"mode\":\"env\",\"at\":" + lost_sec.to_string() + ",\"status\":\"pending\",\"save\":{\"kind\":\"token\",\"name\":\"Carried Key\",\"modes\":[\"env\"],\"hosts\":[]}}"
+  let lst_body = "{\"ws\":\"ws\",\"id\":\"save_lost\",\"session\":\"s_lost\",\"vault\":\"plain\",\"owner\":\"lin@example.com\",\"item\":\"i\",\"mode\":\"env\",\"at\":" + lost_sec.to_string() + ",\"status\":\"pending\",\"save\":{\"kind\":\"token\",\"name\":\"Lost Key\",\"modes\":[\"env\"],\"hosts\":[]}}"
+  rig_assert(
+    db.run("INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('ws','save_carried','s_carried','pending',?1,1,'c-car'),('ws','save_lost','s_lost','pending',?2,2,'c-lst')", [base_codec::json_str(car_body), base_codec::json_str(lst_body)]).is_ok(),
+    "seed late-carried reqs",
+  )
+  db.close()
+
+  let clock = host_sessions::ActorClock::new(t_start, 0L)
+  let stop = host_runtime::CancelToken::new()
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin = match admin_r { Ok(b) => b; Err(e) => panic(e) }
+  let events_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let events = match events_r { Ok(b) => b; Err(e) => panic(e) }
+  let box_r : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(128)
+  let box = match box_r { Ok(b) => b; Err(e) => panic(e) }
+  let ready : Channel[Bool] = Channel::new(1)
+  let actor_done : Channel[Result[Unit, String]] = Channel::new(1)
+  let launch_ch : Channel[host_sessions::ActorRunnerRequest] = Channel::new(16)
+  let notify_r : Result[host_runtime::Mailbox[Unit], String] = host_runtime::Mailbox::new(4)
+  let notify_ch = match notify_r { Ok(b) => b; Err(e) => panic(e) }
+  let hooks = host_sessions::ActorHooks::{ clock: Some(clock), runner_launches: Some(launch_ch) }
+
+  // Start with previous_gone=false (takeover expecting --launcher-carries "carried").
+  let vault_res = host_vault::with_vault(w, db_path, fn(vault_actor : host_vault::VaultActor) -> Unit {
+    let vault_door = host_vault::VaultDoor::{ actor: vault_actor, station: "st-w8", stop: stop, data: data }
+    scope(w, fn(s : Scope) -> Unit {
+      let launched : Mutex[Array[(String, String)]] = Mutex::new([])
+      w8_drain_pubs(s, admin, notify_ch)
+      w8_drain_pubs(s, events, notify_ch)
+      spawn(s, fn() -> Unit {
+        while true {
+          match launch_ch.recv() {
+            None => break
+            Some(req) => {
+              let xs = launched.lock()
+              xs.push((req.launch.key, req.launch.prompt))
+              launched.unlock()
+              let _ = req.reply.send(Ok(()))
+              let _ = notify_ch.try_send(())
+            }
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let res = host_sessions::run(w, data, "", 1, admin, events, box, ready, stop, vault=Some(vault_door), hooks=Some(hooks))
+        let _ = actor_done.send(res)
+      })
+      rig_assert(match ready.recv_timeout(10000L) { Ok(Some(true)) => true; _ => false }, "actor ready")
+
+      // 1) Request::Serving runs the quiet startup pass while previous_gone == 0 (coming() window).
+      rig_assert(box.send(host_sessions::Request::Serving), "send Serving")
+      host_sessions::wake()
+
+      let check_db = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      // Wait for Serving's first quiet pass to finish (proven by s_barrier's stranded card closing).
+      w8_wait_cond(notify_ch, "Serving quiet pass completed", 200, fn() -> Bool {
+        w8_count(check_db, "SELECT COUNT(*) AS n FROM closed_cards WHERE thread=3 AND n=1") == 1L
+      })
+      // Both <24h saves MUST remain pending during coming() window (neither expired nor notified).
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM vault_requests WHERE id='save_carried'") == "pending", "save_carried preserved during coming()")
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM vault_requests WHERE id='save_lost'") == "pending", "save_lost preserved during coming()")
+      rig_assert(w8_prompts_of(launched, "s_carried").length() == 0 && w8_prompts_of(launched, "s_lost").length() == 0, "no premature LOST_SAVE notices")
+
+      // 2) Late "carried" arrives AFTER Serving (carrying only save_carried), then finish_handover + RecheckSystemCards!
+      let payload = base_codec::json_obj([
+        ("keeper", base_codec::json_obj([("boxes", base_codec::json_arr([])), ("held", base_codec::json_arr([]))])),
+        ("unsaved", base_codec::json_arr([
+          base_codec::json_arr([
+            base_codec::json_str("save_carried"),
+            base_codec::json_obj([("value", base_codec::json_str("carried-secret"))]),
+            base_codec::json_arr([base_codec::json_obj([("ws", base_codec::json_str("ws")), ("owner", base_codec::json_str("lin@example.com"))])]),
+          ]),
+        ])),
+      ])
+      vault_door.carry_handover(w, payload)
+      vault_door.finish_handover(w)
+      host_sessions::request_recheck_system_cards()
+
+      // Without advancing clock to 24h, save_lost MUST expire immediately and wake s_lost; save_carried MUST stay pending!
+      w8_wait_cond(notify_ch, "late carried RecheckSystemCards settle", 200, fn() -> Bool {
+        w8_text(check_db, "SELECT status AS v FROM vault_requests WHERE id='save_lost'") == "expired" &&
+        w8_count(check_db, "SELECT COUNT(*) AS n FROM card_outbox_head") == 0L &&
+        w8_prompts_of(launched, "s_lost").length() > 0
+      }, on_retry=fn() -> Unit {
+        if w8_count(check_db, "SELECT COUNT(*) AS n FROM card_outbox_head") > 0L {
+          clock.advance(300L)
+          let _ = box.try_send(host_sessions::Request::ReplaySiteSignins)
+          host_sessions::wake()
+        }
+      })
+      rig_assert(w8_text(check_db, "SELECT status AS v FROM vault_requests WHERE id='save_carried'") == "pending", "save_carried stayed pending after late carried")
+      rig_assert(w8_prompts_of(launched, "s_carried").length() == 0, "s_carried not woken")
+      let lost_prompts = w8_prompts_of(launched, "s_lost")
+      rig_assert(w8_any_contains(lost_prompts, "Lost Key") && w8_any_contains(lost_prompts, "lost as the station restarted"), "s_lost woken with LOST_SAVE")
+
+      check_db.close()
+      host_runtime::cancel(stop)
+      admin.stop()
+      events.stop()
+      launch_ch.close()
+      host_sessions::wake()
+      rig_assert(match actor_done.recv_timeout(10000L) { Ok(Some(Ok(()))) => true; _ => false }, "actor stopped")
+    })
+  }, previous_gone=false)
+  rig_assert(vault_res.is_ok(), "with_vault late carried")
+  box.stop()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), data)
+}
+
+fn suite_wave8_chat_handover_cards(w : World) -> Unit {
+  let data = station_sys::tmpdir() + "/sf-w8-handover-cards-" + station_sys::random_hex(6).unwrap_or("0") + "-" + HUB_RIG_SEQ.fetch_add(1).to_string()
+  w8_seed_cloud_and_config(data)
+  let db_path = data + "/stillfail.db"
+  let now_ms = 1800000000000L
+  let now_sec = now_ms / 1000L
+
+  let db = w8_init_live_db(db_path)
+  w8_seed_session_thread(db, data, "s_moved", 1, now_ms - 60000L)
+  w8_seed_session_thread(db, data, "s_other", 2, now_ms - 60000L)
+  // s_moved has 2 vault cards: 'left-behind' (no request row) and 'kept-there' (live pending request row).
+  rig_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,card) VALUES" +
+      "(1,1,'9.1','message','agent','s_moved','approve?',?1,'{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}],\"vault\":{\"request\":\"left-behind\"}}')," +
+      "(1,2,'9.2','message','agent','s_moved','approve?',?1,'{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}],\"vault\":{\"request\":\"kept-there\"}}')," +
+      "(2,1,'8.1','message','agent','s_other','approve?',?1,'{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}],\"vault\":{\"request\":\"other-stranded\"}}')",
+      [base_codec::json_int64(now_ms - 60000L)],
+    ).is_ok(),
+    "seed moved cards",
+  )
+  let kept_body = "{\"ws\":\"ws\",\"id\":\"kept-there\",\"session\":\"s_moved\",\"vault\":\"plain\",\"owner\":\"lin@example.com\",\"item\":\"KEY\",\"at\":" + (now_sec - 60L).to_string() + ",\"status\":\"pending\"}"
+  rig_assert(
+    db.run("INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('ws','kept-there','s_moved','pending',?1,1,'9.2')", [base_codec::json_str(kept_body)]).is_ok(),
+    "seed kept-there",
+  )
+  db.close()
+
+  let clock = host_sessions::ActorClock::new(now_ms, 0L)
+  let stop = host_runtime::CancelToken::new()
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin = match admin_r { Ok(b) => b; Err(e) => panic(e) }
+  let events_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let events = match events_r { Ok(b) => b; Err(e) => panic(e) }
+  let box_r : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(128)
+  let box = match box_r { Ok(b) => b; Err(e) => panic(e) }
+  let ready : Channel[Bool] = Channel::new(1)
+  let actor_done : Channel[Result[Unit, String]] = Channel::new(1)
+  let launch_ch : Channel[host_sessions::ActorRunnerRequest] = Channel::new(16)
+  let notify_r : Result[host_runtime::Mailbox[Unit], String] = host_runtime::Mailbox::new(4)
+  let notify_ch = match notify_r { Ok(b) => b; Err(e) => panic(e) }
+  let hooks = host_sessions::ActorHooks::{ clock: Some(clock), runner_launches: Some(launch_ch) }
+
+  let vault_res = host_vault::with_vault(w, db_path, fn(vault_actor : host_vault::VaultActor) -> Unit {
+    let vault_door = host_vault::VaultDoor::{ actor: vault_actor, station: "st-w8", stop: stop, data: data }
+    scope(w, fn(s : Scope) -> Unit {
+      let launched : Mutex[Array[(String, String)]] = Mutex::new([])
+      w8_drain_pubs(s, admin, notify_ch)
+      w8_drain_pubs(s, events, notify_ch)
+      spawn(s, fn() -> Unit {
+        while true {
+          match launch_ch.recv() {
+            None => break
+            Some(req) => {
+              let xs = launched.lock()
+              xs.push((req.launch.key, req.launch.prompt))
+              launched.unlock()
+              let _ = req.reply.send(Ok(()))
+              let _ = notify_ch.try_send(())
+            }
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let res = host_sessions::run(w, data, "", 1, admin, events, box, ready, stop, vault=Some(vault_door), hooks=Some(hooks))
+        let _ = actor_done.send(res)
+      })
+      rig_assert(match ready.recv_timeout(10000L) { Ok(Some(true)) => true; _ => false }, "actor ready")
+
+      // Send Request::Moved("s_moved") before Serving so only s_moved is settled!
+      rig_assert(box.send(host_sessions::Request::Moved("s_moved")), "send Moved")
+      host_sessions::wake()
+
+      let check_db = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      w8_wait_cond(notify_ch, "Moved to close left-behind card and wake s_moved", 200, fn() -> Bool {
+        w8_count(check_db, "SELECT COUNT(*) AS n FROM closed_cards WHERE thread=1 AND n=1") == 1L &&
+        w8_prompts_of(launched, "s_moved").length() > 0
+      })
+      // kept-there stays waiting in thread 1; s_other's stranded card in thread 2 is untouched.
+      rig_assert(w8_count(check_db, "SELECT COUNT(*) AS n FROM pending_system_cards WHERE thread=1 AND n=2") == 1L, "kept-there still waits")
+      rig_assert(w8_count(check_db, "SELECT COUNT(*) AS n FROM pending_system_cards WHERE thread=2 AND n=1") == 1L, "other chat untouched")
+      rig_assert(w8_any_contains(w8_prompts_of(launched, "s_moved"), "vault request left-behind was closed"), "moved chat agent told")
+      rig_assert(w8_prompts_of(launched, "s_other").length() == 0, "other chat not woken")
+
+      check_db.close()
+      host_runtime::cancel(stop)
+      admin.stop()
+      events.stop()
+      launch_ch.close()
+      host_sessions::wake()
+      rig_assert(match actor_done.recv_timeout(10000L) { Ok(Some(Ok(()))) => true; _ => false }, "actor stopped")
+    })
+  }, previous_gone=true)
+  rig_assert(vault_res.is_ok(), "with_vault")
+  box.stop()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), data)
+}
+
+fn w8_personal_chain_entry(seed : Bytes, dev_id : String, sub : String, at : Int64, label : String) -> (String, String) {
+  let sign_key_id = "ed25519:" + dev_id
+  let body = "{\"device\":{\"id\":\"" + dev_id + "\",\"key\":\"" + sign_key_id + "\",\"label\":\"" + label + "\",\"sign_key\":\"" + sign_key_id + "\"},\"sub\":\"" + sub + "\"}"
+  let unsigned = "{\"at\":" + at.to_string() + ",\"body\":" + body + ",\"kind\":\"genesis\",\"prev\":null,\"seq\":0,\"v\":1,\"ws\":\"person:" + sub + "\"}"
+  let digest = crypto::sha256(("stillfail-lock/1\n" + unsigned).to_bytes())
+  let gen_hash = base_codec::hex_encode(digest)
+  let msg = match base_codec::hex_decode(base_codec::hex_encode("stillfail-lock/1 sig\u{0}".to_bytes()) + gen_hash) {
+    Some(b) => b
+    None => panic("hex_decode")
+  }
+  let sig_hex = match crypto::ed25519_sign(seed, msg) { Ok(s) => base_codec::hex_encode(s); Err(_) => panic("sign person chain") }
+  let signed = "{\"at\":" + at.to_string() + ",\"body\":" + body + ",\"kind\":\"genesis\",\"prev\":null,\"seq\":0,\"sig\":{\"alg\":\"Ed25519\",\"key\":\"" + sign_key_id + "\",\"sig\":\"" + sig_hex + "\"},\"v\":1,\"ws\":\"person:" + sub + "\"}"
+  (gen_hash, signed)
+}
+
+fn suite_wave8_vault_finish_handover(w : World) -> Unit {
+  // Run BOTH paths over a PERSONAL-LOCK workspace (NO lock.json!) with 2 competing personal chains:
+  // Chain A (older, endorsed by vaults + vault_boxes in SQLite) vs Chain B (newer, unendorsed).
+  // Without db=Some(db) in vault_lock, choose_person_log picks Chain B (dev_other) and sealing FAILS!
+  for prev_gone in [false, true] {
+    let data = station_sys::tmpdir() + "/sf-w8-finish-ho-" + station_sys::random_hex(6).unwrap_or("0") + "-" + HUB_RIG_SEQ.fetch_add(1).to_string()
+    let st_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    rig_assert(station_sys::mkdir_p(data + "/mesh"), "mkdir mesh")
+    rig_assert(station_sys::mkdir_p(data + "/run"), "mkdir run")
+    let cloud_json = "{\"origin\":\"https://stillfail.test\",\"station\":\"" + st_id + "\",\"workspace\":\"ws\",\"workspace_name\":\"W\",\"name\":\"w8\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}"
+    rig_assert(station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()), "write cloud.json")
+    rig_assert(station_sys::write_file_atomic(data + "/config.json", hub_rig_default_config(data).to_bytes()), "write config.json")
+    let db_path = data + "/stillfail.db"
+    let db = w8_init_live_db(db_path)
+
+    // Chain A (older, at=1700000000): dev_id endorsed by vaults + vault_boxes in SQLite.
+    let sign_seed = crypto::sha256("wave8-sign-seed-lin".to_bytes())
+    let sign_pk = match crypto::ed25519_public_key(sign_seed) { Ok(k) => k; Err(_) => panic("ed25519 pk") }
+    let dev_id = base_codec::hex_encode(sign_pk)
+    let sign_key_id = "ed25519:" + dev_id
+    let box_seed = crypto::sha256("wave8-box-seed-lin".to_bytes())
+    let box_pk = match crypto::x25519_public_key(box_seed) { Ok(k) => k; Err(_) => panic("x25519 pk") }
+    let box_pk_hex = base_codec::hex_encode(box_pk)
+
+    // Chain B (newer, at=1700000100): dev_other has NO vault/box endorsement in SQLite.
+    let other_seed = crypto::sha256("wave8-sign-seed-other".to_bytes())
+    let other_pk = match crypto::ed25519_public_key(other_seed) { Ok(k) => k; Err(_) => panic("other pk") }
+    let other_dev = base_codec::hex_encode(other_pk)
+
+    let (gen_a, entry_a) = w8_personal_chain_entry(sign_seed, dev_id, "sub_lin", 1700000000L, "OwnerApp")
+    let (gen_b, entry_b) = w8_personal_chain_entry(other_seed, other_dev, "sub_lin", 1700000100L, "UnendorsedApp")
+    let pc_json = "{\"chains\":{\"" + gen_a + "\":[" + entry_a + "],\"" + gen_b + "\":[" + entry_b + "]}}"
+    rig_assert(station_sys::write_file_atomic(data + "/mesh/person-chains.json", pc_json.to_bytes()), "write person-chains.json")
+
+    let seen_json = "[{\"workspace\":\"ws\",\"sub\":\"sub_lin\",\"email\":\"lin@example.com\",\"role\":\"owner\",\"device\":\"" + dev_id + "\",\"base\":\"" + dev_id + "\",\"last_seen\":1000}]"
+    rig_assert(station_sys::write_file_atomic(data + "/mesh/seen-devices.json", seen_json.to_bytes()), "seen-devices.json")
+
+    let tag_msg = fn(tag : String, canon : String) -> Bytes {
+      let digest = crypto::sha256(canon.to_bytes())
+      let hex_all = base_codec::hex_encode((tag + "\u{0}").to_bytes()) + base_codec::hex_encode(digest)
+      match base_codec::hex_decode(hex_all) { Some(b) => b; None => panic("hex_decode") }
+    }
+    let cert_body = "{\"at\":1700000010,\"box\":\"x25519:" + box_pk_hex + "\",\"device\":\"" + dev_id + "\",\"v\":1,\"ws\":\"ws\"}"
+    let cert_sig = match crypto::ed25519_sign(sign_seed, tag_msg("stillfail-vault-box/1", cert_body)) { Ok(s) => base_codec::hex_encode(s); Err(_) => panic("sign cert") }
+    let cert_full = "{\"at\":1700000010,\"box\":\"x25519:" + box_pk_hex + "\",\"device\":\"" + dev_id + "\",\"sig\":{\"alg\":\"Ed25519\",\"key\":\"" + sign_key_id + "\",\"sig\":\"" + cert_sig + "\"},\"v\":1,\"ws\":\"ws\"}"
+    rig_assert(db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('ws',?1,?2)", [base_codec::json_str(dev_id), base_codec::json_str(cert_full)]).is_ok(), "ins box")
+
+    let vault_body = "{\"at\":1700000010,\"id\":\"v1\",\"members\":[\"sub_lin\"],\"name\":\"Personal\",\"owner\":\"sub_lin\",\"v\":1,\"version\":0,\"ws\":\"ws\"}"
+    let vault_sig = match crypto::ed25519_sign(sign_seed, tag_msg("stillfail-vault/1", vault_body)) { Ok(s) => base_codec::hex_encode(s); Err(_) => panic("sign vault") }
+    let vault_full = "{\"at\":1700000010,\"id\":\"v1\",\"members\":[\"sub_lin\"],\"name\":\"Personal\",\"owner\":\"sub_lin\",\"sig\":{\"alg\":\"Ed25519\",\"key\":\"" + sign_key_id + "\",\"sig\":\"" + vault_sig + "\"},\"v\":1,\"version\":0,\"ws\":\"ws\"}"
+    rig_assert(db.run("INSERT INTO vaults(ws,id,body) VALUES('ws','v1',?1)", [base_codec::json_str(vault_full)]).is_ok(), "ins vault")
+
+    let put_save = fn(id : String, status : String) -> Unit {
+      let body = "{\"ws\":\"ws\",\"id\":\"" + id + "\",\"session\":\"s1\",\"vault\":\"v1\",\"owner\":\"lin@example.com\",\"at\":1000,\"item\":\"i\",\"mode\":\"env\",\"status\":\"" + status + "\",\"box\":\"old\",\"save\":{\"kind\":\"token\",\"name\":\"" + id + "\",\"modes\":[\"env\"],\"hosts\":[]},\"sealed\":[]}"
+      rig_assert(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('ws',?1,'s1',?2,?3)", [base_codec::json_str(id), base_codec::json_str(status), base_codec::json_str(body)]).is_ok(), "ins " + id)
+    }
+    put_save("r_z", "pending")
+    put_save("r_a", "pending")
+    put_save("r_gone", "denied")
+    for i in 0..<40 { put_save("r_decided_" + i.to_string(), "granted") }
+
+    db.close()
+    rig_assert(host_vault::with_vault(w, db_path, fn(_a : host_vault::VaultActor) -> Unit { () }).is_ok(), "init vault schema")
+    let bdb = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let mut done = false
+    while !done {
+      done = match builders_vault::backfill_rebox(bdb, 64) { Ok(b) => b; Err(_) => panic("backfill_rebox failed") }
+    }
+    bdb.close()
+
+    let res = host_vault::with_vault(w, db_path, fn(actor : host_vault::VaultActor) -> Unit {
+      let door = host_vault::VaultDoor::{ actor: actor, station: st_id, stop: host_runtime::CancelToken::new(), data: data }
+      let payload = base_codec::json_obj([
+        ("keeper", base_codec::json_obj([("boxes", base_codec::json_arr([])), ("held", base_codec::json_arr([]))])),
+        ("unsaved", base_codec::json_arr([
+          base_codec::json_arr([
+            base_codec::json_str("r_z"),
+            base_codec::json_obj([("value", base_codec::json_str("sec-z"))]),
+            base_codec::json_arr([base_codec::json_obj([("ws", base_codec::json_str("ws")), ("owner", base_codec::json_str("lin@example.com"))])]),
+          ]),
+          base_codec::json_arr([
+            base_codec::json_str("r_a"),
+            base_codec::json_obj([("value", base_codec::json_str("sec-a"))]),
+          ]),
+          base_codec::json_arr([
+            base_codec::json_str("r_gone"),
+            base_codec::json_obj([("value", base_codec::json_str("sec-gone"))]),
+            base_codec::json_arr([base_codec::json_obj([("ws", base_codec::json_str("ws")), ("owner", base_codec::json_str("lin@example.com"))])]),
+          ]),
+        ])),
+      ])
+      door.carry_handover(w, payload)
+
+      let cdb = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      if !prev_gone {
+        // Before finish_handover (previous_gone == 0): carried saves must NOT be sealed yet.
+        rig_assert(w8_text(cdb, "SELECT body AS v FROM vault_requests WHERE ws='ws' AND id='r_a'").contains("\"sealed\":[]"), "r_a not sealed before finish_handover")
+        rig_assert(w8_text(cdb, "SELECT body AS v FROM vault_requests WHERE ws='ws' AND id='r_z'").contains("\"sealed\":[]"), "r_z not sealed before finish_handover")
+        door.finish_handover(w)
+      }
+
+      // Both previous_gone=false (via finish_handover) and previous_gone=true (via carry_handover) MUST seal to dev_id using personal-lock db=Some(db)!
+      let ra_body = w8_text(cdb, "SELECT body AS v FROM vault_requests WHERE ws='ws' AND id='r_a'")
+      let rz_body = w8_text(cdb, "SELECT body AS v FROM vault_requests WHERE ws='ws' AND id='r_z'")
+      let rg_body = w8_text(cdb, "SELECT body AS v FROM vault_requests WHERE ws='ws' AND id='r_gone'")
+      rig_assert(!ra_body.contains("\"sealed\":[]") && ra_body.contains("\"device\":\"" + dev_id + "\""), "r_a sealed (prev_gone=" + prev_gone.to_string() + "): " + ra_body)
+      rig_assert(!rz_body.contains("\"sealed\":[]") && rz_body.contains("\"device\":\"" + dev_id + "\""), "r_z sealed (prev_gone=" + prev_gone.to_string() + "): " + rz_body)
+      rig_assert(rg_body.contains("\"sealed\":[]"), "r_gone denied save stayed unsealed")
+      cdb.close()
+    }, previous_gone=prev_gone)
+    rig_assert(res.is_ok(), "with_vault finish_handover")
+    let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), data)
+  }
+}

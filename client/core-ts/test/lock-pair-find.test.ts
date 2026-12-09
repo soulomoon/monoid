@@ -636,7 +636,7 @@ test("where its person bound a lock of their own that this device is not on, it 
   inner.adb.personal = () => ({
     makeKey: () => Effect.succeed(`ed25519:${"11".repeat(32)}`),
     approvers: () => [{ id: PHONE_APP, label: "phone" }],
-    standing: () => standing, root: () => null, entries: () => [], chain: () => null,
+    standing: () => standing, root: () => null, entries: () => [], chain: () => null, pinnedOf: () => [],
     // (views/lock.ts `ownLockFor` reads these of it as the locks are read: it begins nothing here)
     refresh: () => Effect.void, mayBeginQuietly: () => false,
     // (and what is pending of it, on the lock's topic, as the workspace's view changes)
@@ -683,7 +683,7 @@ test("its person's lock begun anew here while the workspace's lock binds the one
   inner.adb.personal = () => ({
     makeKey: () => Effect.succeed(`ed25519:${"11".repeat(32)}`),
     approvers: () => [], standing: () => "member", root: () => "cd".repeat(32), entries: () => [], chain: () => null,
-    refresh: () => Effect.void, mayBeginQuietly: () => false, signerUnsaid: () => false, pinnedOf: () => null,
+    refresh: () => Effect.void, mayBeginQuietly: () => false, signerUnsaid: () => false, pinnedOf: () => [],
     pendingShown: () => [], stationsChanged: () => {},
   }) as never;
   await signedIn(w, "device", { id: ME, sub: "s1", kind: "app", label: "this", sign_key: signerOf(inner) });

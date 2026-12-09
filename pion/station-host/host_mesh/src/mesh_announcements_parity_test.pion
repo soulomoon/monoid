@@ -1,0 +1,646 @@
+// Incremental parity tests for `station/test/mesh-announcements.test.ts`:
+// 1. Canonical workspace scope equivalence (`app.monoid.build` == `app.still.fail`, trailing slashes, negative controls).
+// 2. Global bootstrap relay validation, off-filtering, duplicate/conflict rejection, and separation from workspace announcements.
+// 3. Paged directory exchange (`meshScopes.exchange`): summary, bounded `want` page, >16 refusal, unknown node refusal, removed scope refusal.
+
+import "base_codec"
+import "station_common"
+
+test "parity(mesh-announcements): app.monoid.build and app.still.fail share canonical workspace scope" {
+  let ws = "01M3HNG540559HJG7H4RCWW0TE"
+  let still = workspace_scope("https://app.still.fail", ws)
+  debug_assert(is_mesh_key(still), "workspace scope is 64-hex")
+  debug_assert(workspace_scope("https://app.monoid.build", ws) == still, "monoid.build matches still.fail")
+  debug_assert(workspace_scope("https://app.monoid.build/", ws) == still, "trailing slash normalized")
+  debug_assert(workspace_scope("https://app.still.fail//", ws) == still, "double trailing slash normalized")
+  debug_assert(workspace_scope("https://example.test", ws) != still, "different origin produces different scope")
+  debug_assert(workspace_scope("https://app.monoid.build", "other") != still, "different workspace produces different scope")
+}
+
+test "parity(mesh-announcements): global bootstrap records validate, filter, reject conflicts, and stay out of announcements" {
+  let g_node = mpe_hex_rep("cd")
+  let g_rec = base_codec::json_obj([
+    ("node", base_codec::json_str(g_node)),
+    ("name", base_codec::json_str("global")),
+    ("generation", base_codec::json_int64(2L)),
+    ("revision", base_codec::json_int64(3L)),
+    ("address", base_codec::json_obj([
+      ("id", base_codec::json_str(g_node)),
+      ("addrs", base_codec::json_arr([base_codec::json_obj([("Ip", base_codec::json_str("127.0.0.1:4567"))])])),
+    ])),
+  ])
+  // Valid single global relay
+  match global_relays(base_codec::json_arr([g_rec]), []) {
+    Ok(Arr(xs)) => debug_assert(xs.length() == 1, "1 global relay accepted")
+    _ => panic("valid global relay rejected")
+  }
+  // Null -> empty
+  match global_relays(base_codec::json_null(), []) {
+    Ok(Arr(xs)) => debug_assert(xs.length() == 0, "null -> empty")
+    _ => panic("null global relays failed")
+  }
+  // `off: ["ours"]` and `off: ["mesh:<node>"]` filter out global relays
+  match global_relays(base_codec::json_arr([g_rec]), ["ours"]) {
+    Ok(Arr(xs)) => debug_assert(xs.length() == 0, "off=ours disables global relays")
+    _ => panic("off=ours failed")
+  }
+  match global_relays(base_codec::json_arr([g_rec]), ["mesh:" + g_node]) {
+    Ok(Arr(xs)) => debug_assert(xs.length() == 0, "off=mesh:<node> disables that relay")
+    _ => panic("off=mesh:<node> failed")
+  }
+  // Duplicate global relay node rejected
+  debug_assert(global_relays(base_codec::json_arr([g_rec, g_rec]), []).is_err(), "duplicate global relay rejected")
+  // Mismatched address.id rejected
+  let bad_addr = base_codec::json_obj([
+    ("node", base_codec::json_str(g_node)),
+    ("address", base_codec::json_obj([("id", base_codec::json_str(mpe_hex_rep("ef")))])),
+  ])
+  debug_assert(global_relays(base_codec::json_arr([bad_addr]), []).is_err(), "mismatched address.id rejected")
+
+  // Conflicting global relay matching station's own node rejected by apply_rosters,
+  // and valid global relay does not enter workspace announcements.
+  let a = md_station(51, "global-sep")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let make_rosters = fn(globals : base_codec::Json) -> base_codec::Json {
+    base_codec::json_obj([
+      ("station", base_codec::json_str(a.dir.id)), ("current", base_codec::json_bool(true)),
+      ("scopes", base_codec::json_arr([base_codec::json_obj([
+        ("workspace", base_codec::json_str(MD_WS)), ("scope", base_codec::json_str(sid)),
+        ("nodes", base_codec::json_arr([base_codec::json_str(a.dir.id)])),
+        ("relayUrls", base_codec::json_arr([])), ("off", base_codec::json_arr([])),
+        ("globals", globals),
+        ("endpoint", base_codec::json_obj([("id", base_codec::json_str(a.dir.id))])),
+      ])])),
+    ])
+  }
+  let conflict_rec = base_codec::json_obj([
+    ("node", base_codec::json_str(a.dir.id)),
+    ("address", base_codec::json_obj([("id", base_codec::json_str(a.dir.id))])),
+  ])
+  a.dir.last_rosters = make_rosters(base_codec::json_arr([conflict_rec]))
+  match a.dir.apply_rosters() {
+    Err(e) => debug_assert(e.contains("conflicting"), "conflicting global relay rejected: " + e)
+    Ok(_) => panic("conflicting global relay must be rejected")
+  }
+  a.dir.last_rosters = make_rosters(base_codec::json_arr([g_rec]))
+  debug_assert(a.dir.apply_rosters().is_ok(), "non-conflicting global relay applied")
+  a.dir.publish(sid, md_descriptor(a.seed, sid, 1L))
+  let recs = a.dir.records(sid)
+  debug_assert(recs.length() == 1 && recs[0].node() == a.dir.id, "global relay does not enter workspace announcements")
+  a.dir.db.close()
+  mep_cleanup_md_db("global-sep")
+}
+
+test "parity(mesh-announcements): paged meshScopes.exchange enforces want<=16, membership, and scope removal" {
+  let a = md_station(52, "paged-a")
+  let peer_id = md_id(md_seed(53))
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters([a.dir.id, peer_id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "rosters applied")
+  a.dir.publish(sid, md_descriptor(a.seed, sid, 1L))
+
+  let ask_exchange = fn(req_body : base_codec::Json) -> Result[base_codec::Json, String] {
+    a.dir.serve(PeerRequest::local(MD_WS, peer_id, base_codec::json_stringify(req_body), a.plane), 1000L)
+    match md_answered(a.plane) {
+      Ok(ans) => match base_codec::json_parse(ans.result) {
+        Ok(v) => Ok(v)
+        Err(e) => Err("parse answer: " + e)
+      }
+      Err(e) => Err(e)
+    }
+  }
+
+  // 1) Summary request (no want) -> returns versions map and empty records.
+  match ask_exchange(base_codec::json_obj([("method", base_codec::json_str("meshScopes.exchange"))])) {
+    Ok(ans) => {
+      let recs = match base_codec::json_get(ans, "records") { Some(Arr(xs)) => xs; _ => panic("records") }
+      let ver = match base_codec::json_get(base_codec::json_get(ans, "versions").unwrap_or(base_codec::json_null()), a.dir.id) { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+      debug_assert(recs.length() == 0 && ver == 1L, "summary returns version=1 and empty records")
+    }
+    Err(e) => panic("summary failed: " + e)
+  }
+
+  // 2) Paged want=[a.dir.id] -> returns 1 signed record.
+  match ask_exchange(base_codec::json_obj([
+    ("method", base_codec::json_str("meshScopes.exchange")),
+    ("want", base_codec::json_arr([base_codec::json_str(a.dir.id)])),
+  ])) {
+    Ok(ans) => {
+      let recs = match base_codec::json_get(ans, "records") { Some(Arr(xs)) => xs; _ => panic("records") }
+      debug_assert(recs.length() == 1, "want returns 1 record")
+    }
+    Err(e) => panic("want page failed: " + e)
+  }
+
+  // 3) want with 17 items (>16 limit) rejected.
+  let too_many : Array[base_codec::Json] = []
+  for _ in 0..<17 { too_many.push(base_codec::json_str(a.dir.id)) }
+  match ask_exchange(base_codec::json_obj([
+    ("method", base_codec::json_str("meshScopes.exchange")),
+    ("want", base_codec::json_arr(too_many)),
+  ])) {
+    Err(e) => debug_assert(e.contains("invalid"), "want>16 refused: " + e)
+    Ok(_) => panic("want>16 must be refused")
+  }
+
+  // 4) want with foreign node rejected.
+  match ask_exchange(base_codec::json_obj([
+    ("method", base_codec::json_str("meshScopes.exchange")),
+    ("want", base_codec::json_arr([base_codec::json_str(mpe_hex_rep("cd"))])),
+  ])) {
+    Err(e) => debug_assert(e.contains("invalid"), "foreign want refused: " + e)
+    Ok(_) => panic("foreign want must be refused")
+  }
+
+  // 5) After removing scope, exchange is refused.
+  a.dir.last_rosters = base_codec::json_obj([
+    ("station", base_codec::json_str(a.dir.id)), ("current", base_codec::json_bool(true)),
+    ("scopes", base_codec::json_arr([])),
+  ])
+  debug_assert(a.dir.apply_rosters().is_ok(), "empty rosters applied")
+  match ask_exchange(base_codec::json_obj([
+    ("method", base_codec::json_str("meshScopes.exchange")),
+    ("want", base_codec::json_arr([base_codec::json_str(a.dir.id)])),
+  ])) {
+    Err(_) => ()
+    Ok(_) => panic("removed scope exchange must be refused")
+  }
+
+  a.dir.db.close()
+  mep_cleanup_md_db("paged-a")
+}
+
+test "parity(mesh-announcements): cross-language announcement.json fixture, tamper rejection, and generation floor" {
+  // Exact fixture from libs/mesh-transport/tests/fixtures/announcement.json (mesh-announcements.test.ts:480-486).
+  let body = "{\"scope\":\"5454545454545454545454545454545454545454545454545454545454545454\",\"node\":\"f80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0\",\"revision\":7,\"descriptor\":{\"binding\":{\"scope\":[84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84,84],\"endpoint\":[248,12,204,220,228,174,28,7,174,32,138,42,223,153,163,16,174,66,7,224,48,111,160,35,97,16,176,104,39,187,184,208],\"neighbor\":[159,73,67,158,157,176,149,188,65,17,237,37,211,87,149,216,49,188,85,160,71,244,177,215,246,174,227,119,123,180,18,32],\"generation\":3,\"transit\":true,\"signature\":[12,102,248,13,137,39,182,227,219,4,230,47,209,82,31,16,42,59,127,30,162,181,237,106,96,178,102,178,152,149,207,120,187,125,119,207,244,9,227,144,197,139,217,14,252,209,179,14,210,229,194,17,168,152,15,230,159,197,175,226,252,65,98,11],\"policy\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},\"address\":{\"id\":\"9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220\",\"addrs\":[{\"Ip\":\"127.0.0.1:1234\"}]}}}"
+  let sig = "cbd703cd476cd29adea8be62904d2620526b9753a84397c41af6d3d9b098ac8f2fef2106f1f39bdb9e5cdb6f5fca6fd9cf30fcdc1cc91964b3392a0a4214f303"
+  let rec = SignedRecord::{ body: body, signature: sig }
+  let sid = "5454545454545454545454545454545454545454545454545454545454545454"
+  let node = "f80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0"
+
+  match announcement_of(rec, sid, [node], 3L) {
+    Ok(ann) => debug_assert(ann.revision == 7L && ann.node == node, "fixture verified with revision=7")
+    Err(e) => panic("fixture should verify at min_gen=3: " + e)
+  }
+  match announcement_of(rec, sid, [node], 4L) {
+    Err(e) => debug_assert(e.contains("binding") || e.contains("generation"), "min_gen=4 rejected: " + e)
+    Ok(_) => panic("min_gen=4 must reject generation=3 fixture")
+  }
+  // Foreign scope, removed identity, tampered body, and >256 allowed nodes all rejected.
+  debug_assert(announcement_of(rec, mpe_hex_rep("cd"), [node], 0L).is_err(), "foreign scope rejected")
+  debug_assert(announcement_of(rec, sid, [], 0L).is_err(), "removed identity rejected")
+  let tampered = SignedRecord::{ body: body.replace("1234", "1235"), signature: sig }
+  debug_assert(announcement_of(tampered, sid, [node], 0L).is_err(), "tampered body rejected")
+  let too_many : Array[String] = []
+  for i in 0..<257 { too_many.push(i.to_string()) }
+  debug_assert(announcement_of(rec, sid, too_many, 0L).is_err(), ">256 allowed nodes rejected")
+}
+
+test "parity(mesh-announcements): multi-hop transit sync A<-B<-C and partial-roster selective sync" {
+  // Case 1: Partial roster — A admits {A, B}; B and C admit {A, B, C}.
+  let a = md_station(61, "hop-a")
+  let b = md_station(62, "hop-b")
+  let c = md_station(63, "hop-c")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+
+  a.dir.last_rosters = md_rosters([a.dir.id, b.dir.id])
+  b.dir.last_rosters = md_rosters([b.dir.id, a.dir.id, c.dir.id])
+  c.dir.last_rosters = md_rosters([c.dir.id, a.dir.id, b.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok() && b.dir.apply_rosters().is_ok() && c.dir.apply_rosters().is_ok(), "apply rosters")
+  md_carry([b, c])
+  md_carry([a, b])
+  let a_nodes_partial : Array[String] = []
+  for r in a.dir.records(sid) { a_nodes_partial.push(r.node()) }
+  debug_assert(a_nodes_partial.contains(a.dir.id) && a_nodes_partial.contains(b.dir.id) && !a_nodes_partial.contains(c.dir.id), "A keeps {A, B} only when C not on A's roster")
+  let b_nodes : Array[String] = []
+  for r in b.dir.records(sid) { b_nodes.push(r.node()) }
+  debug_assert(b_nodes.contains(a.dir.id) && b_nodes.contains(b.dir.id) && b_nodes.contains(c.dir.id), "B holds {A, B, C}")
+
+  // Case 2: Multi-hop transit — A2 admits {A2, B2, C2}, B2 syncs with C2, then A2 syncs ONLY with B2 (never C2) and receives C2 through B2!
+  let a2 = md_station(64, "hop-a2")
+  let b2 = md_station(65, "hop-b2")
+  let c2 = md_station(66, "hop-c2")
+  a2.dir.last_rosters = md_rosters([a2.dir.id, b2.dir.id, c2.dir.id])
+  b2.dir.last_rosters = md_rosters([b2.dir.id, a2.dir.id, c2.dir.id])
+  c2.dir.last_rosters = md_rosters([c2.dir.id, a2.dir.id, b2.dir.id])
+  debug_assert(a2.dir.apply_rosters().is_ok() && b2.dir.apply_rosters().is_ok() && c2.dir.apply_rosters().is_ok(), "apply full rosters")
+  md_carry([b2, c2])
+  md_carry([a2, b2])
+  let a2_nodes : Array[String] = []
+  for r in a2.dir.records(sid) { a2_nodes.push(r.node()) }
+  debug_assert(a2_nodes.contains(a2.dir.id) && a2_nodes.contains(b2.dir.id) && a2_nodes.contains(c2.dir.id), "A2 reaches C2 through B2")
+
+  a.dir.db.close()
+  b.dir.db.close()
+  c.dir.db.close()
+  a2.dir.db.close()
+  b2.dir.db.close()
+  c2.dir.db.close()
+  mep_cleanup_md_db("hop-a")
+  mep_cleanup_md_db("hop-b")
+  mep_cleanup_md_db("hop-c")
+  mep_cleanup_md_db("hop-a2")
+  mep_cleanup_md_db("hop-b2")
+  mep_cleanup_md_db("hop-c2")
+}
+
+test "parity(mesh-announcements): in-flight meshConfigure vs scope removal, unack removal, inherited stale scope, and hydration race" {
+  let st = md_station(71, "inflight")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let inherited = mpe_hex_rep("cd")
+
+  // 1) In-flight meshConfigure vs scope removal: remove scope while Configure is pending.
+  st.dir.last_rosters = md_rosters([st.dir.id])
+  debug_assert(st.dir.apply_rosters().is_ok(), "apply roster")
+  debug_assert(st.dir.configuring, "meshConfigure in-flight")
+  let mut cfg_token = -1L
+  for t in st.dir.asks.keys() {
+    match st.dir.asks[t] { Configure(s, _) if s == sid => cfg_token = t; _ => () }
+  }
+  debug_assert(cfg_token > 0L, "Configure ask recorded")
+  // Remove scope before Configure completes.
+  st.dir.last_rosters = base_codec::json_obj([("station", base_codec::json_str(st.dir.id)), ("current", base_codec::json_bool(true)), ("scopes", base_codec::json_arr([]))])
+  debug_assert(st.dir.apply_rosters().is_ok(), "remove scope while Configure in-flight")
+  let cfg_ask = st.dir.asks[cfg_token]
+  let _ = st.dir.asks.remove(cfg_token)
+  // Late Configure completes: must NOT publish or mark applied, and must issue meshRemove!
+  let desc = md_descriptor(st.seed, sid, 1234L)
+  st.dir.heard(cfg_ask, PeerReply::{ token: cfg_token, result: Ok(PeerAnswer::of(desc, None)), unreached: false, stopped: false, stopping: false, no_bytes: false }, 100L)
+  debug_assert(!st.dir.applied.contains(sid), "late completion must not mark removed scope applied")
+  debug_assert(st.dir.records(sid).length() == 0, "late completion must not publish removed scope")
+  let mut saw_remove = false
+  for t in st.dir.asks.keys() {
+    match st.dir.asks[t] { Remove(s) if s == sid => saw_remove = true; _ => () }
+  }
+  debug_assert(saw_remove, "in-flight configure followed by scope removal issues meshRemove")
+
+  // 2) Unacknowledged scope creation failure + inherited stale scope reconciled via scopes_said.
+  let st2 = md_station(72, "stale")
+  st2.dir.scopes_said(Ok(PeerAnswer::of(base_codec::json_obj([("scopes", base_codec::json_arr([base_codec::json_obj([("scope", base_codec::json_str(inherited)), ("descriptor", md_descriptor(st2.seed, inherited, 1235L))])]))]), None)))
+  debug_assert(st2.dir.known.contains(inherited), "inherited stale scope tracked in known")
+  let mut saw_remove_inherited = false
+  for t in st2.dir.asks.keys() {
+    match st2.dir.asks[t] { Remove(s) if s == inherited => saw_remove_inherited = true; _ => () }
+  }
+  debug_assert(saw_remove_inherited, "inherited stale scope triggers meshRemove")
+
+  // 3) Production MeshDir::apply_rosters wires retain_scopes & hydrate:
+  //    removing a scope clears MeshDir.cache, and hydration never overwrites a newer live revision.
+  st.dir.last_rosters = md_rosters([st.dir.id])
+  debug_assert(st.dir.apply_rosters().is_ok(), "re-apply roster for cache test")
+  let old_rec = match sign_announcement(sid, st.dir.id, 1L, md_descriptor(st.seed, sid, 1234L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let new_rec = match sign_announcement(sid, st.dir.id, 2L, md_descriptor(st.seed, sid, 1235L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  debug_assert(st.dir.take_announcements(sid, [new_rec]).is_ok(), "MeshDir::take_announcements rev=2")
+  let live : Map[String, Array[String]] = Map::new()
+  live.set(sid, [st.dir.id])
+  st.dir.cache.hydrate(sid, [old_rec], live)
+  match st.dir.cache.entries.get(cache_key(sid, st.dir.id)) {
+    Some((rev, _, _)) => debug_assert(rev == 2L, "hydration must not overwrite newer live rev=2 with rev=1")
+    None => panic("expected cached rev=2")
+  }
+  // Remove scope via production apply_rosters -> retain_scopes must evict st.dir.cache!
+  st.dir.last_rosters = base_codec::json_obj([("station", base_codec::json_str(st.dir.id)), ("current", base_codec::json_bool(true)), ("scopes", base_codec::json_arr([]))])
+  debug_assert(st.dir.apply_rosters().is_ok(), "remove scope via apply_rosters")
+  debug_assert(st.dir.cache.entries.length() == 0, "apply_rosters retain_scopes must evict removed scope from MeshDir.cache")
+  let empty_live : Map[String, Array[String]] = Map::new()
+  st.dir.cache.hydrate(sid, [new_rec], empty_live)
+  debug_assert(st.dir.cache.entries.length() == 0, "late hydration cannot repopulate removed scope")
+
+  st.dir.db.close()
+  st2.dir.db.close()
+  mep_cleanup_md_db("inflight")
+  mep_cleanup_md_db("stale")
+}
+
+test "parity(mesh-announcements): old front one-shot without retry, peer backoff 5s..10m vs 1s..60s, and hub-only exchange" {
+  let st = md_station(73, "backoff")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let peer = mpe_hex_rep("05")
+
+  // 1) Old front (`no operation meshConfigure`) logs once and never schedules retry timer.
+  st.dir.front_failed("no operation meshConfigure", 1000L)
+  debug_assert(st.dir.old_front, "old_front latched")
+  debug_assert(st.dir.roster_due == -1L, "no retry timer for old front")
+  debug_assert(st.dir.said.length() == 1 && st.dir.said[0].contains("before meshConfigure"), "logged once")
+  st.dir.front_failed("no operation meshConfigure", 2000L)
+  debug_assert(st.dir.said.length() == 1, "second old-front refusal does not log again")
+
+  // 2) Old peer from before directory exchange: no retry timer, marked done, no warning.
+  for refusal in ["session and task key are required (at most 256 / 128 bytes)", "unsupported peer method meshRelays.exchange"] {
+    let j = DirJob::{ key: "old:" + refusal, workspace: MD_WS, sid, peer, word: "w", done: None, running: true, run: 1, phase: 0, stage: 0, theirs: base_codec::json_null(), pages: [], asked: [], gives: [], due: 0L, wait: 0L, hub_gen: 0, run_hub_gen: 0 }
+    st.dir.active = 1
+    let before_said = st.dir.said.length()
+    st.dir.exchange_failed(j, refusal, true, 1000L)
+    debug_assert(j.done == Some("w") && j.wait == 0L, "old peer marked done without retry: " + refusal)
+    debug_assert(st.dir.said.length() == before_said, "old peer logs no warning")
+  }
+
+  // 3) Unreachable peer: INFO message, backoff 5s -> 10s -> 20s -> 40s -> 80s -> 160s -> 320s -> 600s -> 600s.
+  let expected_peer : Array[Int64] = [5000L, 10000L, 20000L, 40000L, 80000L, 160000L, 320000L, 600000L, 600000L]
+  let jp = DirJob::{ key: "peer", workspace: MD_WS, sid, peer, word: "w", done: None, running: true, run: 1, phase: 0, stage: 0, theirs: base_codec::json_null(), pages: [], asked: [], gives: [], due: 0L, wait: 0L, hub_gen: 0, run_hub_gen: 0 }
+  for w in expected_peer {
+    jp.running = true
+    st.dir.active = 1
+    st.dir.exchange_failed(jp, "peer request timed out", true, 1000L)
+    debug_assert(jp.wait == w && jp.due == 1000L + w, "peer backoff expected " + w.to_string() + ", got " + jp.wait.to_string())
+  }
+  debug_assert(st.dir.said[st.dir.said.length() - 1].contains("a station's mesh directory was not brought level"), "peer failure logged with INFO phrasing")
+
+  // 4) Own directory failure: WARN phrasing, backoff 1s -> 2s -> 4s -> 8s -> 16s -> 32s -> 60s -> 60s.
+  let expected_own : Array[Int64] = [1000L, 2000L, 4000L, 8000L, 16000L, 32000L, 60000L, 60000L]
+  let jo = DirJob::{ key: "own", workspace: MD_WS, sid, peer, word: "w", done: None, running: true, run: 1, phase: 0, stage: 0, theirs: base_codec::json_null(), pages: [], asked: [], gives: [], due: 0L, wait: 0L, hub_gen: 0, run_hub_gen: 0 }
+  for w in expected_own {
+    jo.running = true
+    st.dir.active = 1
+    st.dir.exchange_failed(jo, "ack lost", false, 1000L)
+    debug_assert(jo.wait == w && jo.due == 1000L + w, "own backoff expected " + w.to_string() + ", got " + jo.wait.to_string())
+  }
+  debug_assert(st.dir.said[st.dir.said.length() - 1].contains("mesh directory update failed"), "own failure logged with WARN phrasing")
+
+  // 5) Hub-only exchange: with viaHub=true, jobs target HUB_PEER alone (not individual stations) and hub_changed resets due.
+  let st_hub = md_station(74, "hubdir")
+  let p1 = mpe_hex_rep("05")
+  let p2 = mpe_hex_rep("06")
+  let p3 = mpe_hex_rep("07")
+  st_hub.dir.last_rosters = base_codec::json_obj([
+    ("station", base_codec::json_str(st_hub.dir.id)),
+    ("current", base_codec::json_bool(true)),
+    ("scopes", base_codec::json_arr([base_codec::json_obj([
+      ("workspace", base_codec::json_str(MD_WS)),
+      ("scope", base_codec::json_str(workspace_scope(MD_ORIGIN, MD_WS))),
+      ("viaHub", base_codec::json_bool(true)),
+      ("nodes", base_codec::json_arr([base_codec::json_str(st_hub.dir.id), base_codec::json_str(p1), base_codec::json_str(p2), base_codec::json_str(p3)])),
+      ("relayUrls", base_codec::json_arr([])),
+      ("off", base_codec::json_arr([])),
+      ("globals", base_codec::json_arr([])),
+      ("endpoint", base_codec::json_obj([("id", base_codec::json_str(st_hub.dir.id))])),
+    ])])),
+  ])
+  debug_assert(st_hub.dir.apply_rosters().is_ok(), "apply hub roster")
+  debug_assert(st_hub.dir.jobs.length() == 1, "hub mode creates exactly 1 job (not 3 per-station jobs)")
+  for k in st_hub.dir.jobs.keys() {
+    let hj = st_hub.dir.jobs[k]
+    debug_assert(hj.peer == "hub", "job targets hub peer alone, got " + hj.peer)
+    hj.done = Some(hj.word)
+    let before_gen = hj.hub_gen
+    st_hub.dir.hub_changed(MD_WS)
+    debug_assert(hj.hub_gen == before_gen + 1 && hj.done.is_none(), "hub_changed schedules re-exchange")
+  }
+
+  st.dir.db.close()
+  st_hub.dir.db.close()
+  mep_cleanup_md_db("backoff")
+  mep_cleanup_md_db("hubdir")
+}
+
+test "parity(mesh-announcements): >8 underlay address bounding and AnnouncementCache short-circuit under BEGIN IMMEDIATE" {
+  let st = md_station(75, "bound")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  st.dir.last_rosters = md_rosters([st.dir.id])
+  debug_assert(st.dir.apply_rosters().is_ok(), "apply roster")
+
+  // 1) <= 8 addrs untouched and un-reordered.
+  let base_d = md_descriptor(st.seed, sid, 4000L)
+  let nid = station_common::json_str_field(base_codec::json_get(base_d, "address").unwrap_or(base_codec::json_null()), "id").unwrap_or("")
+  let binding = base_codec::json_get(base_d, "binding").unwrap_or(base_codec::json_null())
+  let make_d = fn(addrs : Array[base_codec::Json]) -> base_codec::Json {
+    base_codec::json_obj([
+      ("binding", binding),
+      ("address", base_codec::json_obj([("id", base_codec::json_str(nid)), ("addrs", base_codec::json_arr(addrs))])),
+    ])
+  }
+  let small_addrs = [
+    base_codec::json_obj([("Ip", base_codec::json_str("127.0.0.1:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("192.168.1.10:4000"))]),
+    base_codec::json_obj([("Relay", base_codec::json_str("https://relay-z.example"))]),
+  ]
+  st.dir.publish(sid, make_d(small_addrs))
+  let first = match announcement_of(st.dir.records(sid)[0], sid, [st.dir.id]) { Ok(a) => a; Err(e) => panic(e) }
+  let first_addrs = base_codec::json_get(base_codec::json_get(first.descriptor, "address").unwrap_or(base_codec::json_null()), "addrs").unwrap_or(base_codec::json_null())
+  debug_assert(base_codec::json_eq(first_addrs, base_codec::json_arr(small_addrs)), "<= 8 addrs untouched")
+
+  // 2) > 8 addrs bounded to exact 8 ranked entries.
+  let many_addrs = [
+    base_codec::json_obj([("Ip", base_codec::json_str("[::1]:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("127.0.0.1:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("[fe80::1]:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("169.254.1.1:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("[fd00::1]:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("192.168.1.10:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("172.17.0.1:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("100.64.0.1:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("[2606:4700:4700::1111]:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("[2001:4860:4860::8888]:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("8.8.8.8:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("1.2.3.4:4000"))]),
+    base_codec::json_obj([("Relay", base_codec::json_str("https://relay-b.example"))]),
+    base_codec::json_obj([("Relay", base_codec::json_str("https://relay-a.example"))]),
+  ]
+  st.dir.publish(sid, make_d(many_addrs))
+  let bounded = match announcement_of(st.dir.records(sid)[0], sid, [st.dir.id]) { Ok(a) => a; Err(e) => panic(e) }
+  let expected_addrs = base_codec::json_arr([
+    base_codec::json_obj([("Relay", base_codec::json_str("https://relay-a.example"))]),
+    base_codec::json_obj([("Relay", base_codec::json_str("https://relay-b.example"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("1.2.3.4:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("8.8.8.8:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("[2001:4860:4860::8888]:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("[2606:4700:4700::1111]:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("100.64.0.1:4000"))]),
+    base_codec::json_obj([("Ip", base_codec::json_str("172.17.0.1:4000"))]),
+  ])
+  let got_addrs = base_codec::json_get(base_codec::json_get(bounded.descriptor, "address").unwrap_or(base_codec::json_null()), "addrs").unwrap_or(base_codec::json_null())
+  debug_assert(base_codec::json_eq(got_addrs, expected_addrs), "bounded addrs mismatch: " + base_codec::json_stringify(got_addrs))
+
+  // 3) Custom underlay address in >8 set rejected (not silently stripped).
+  let with_custom : Array[base_codec::Json] = []
+  for i in 1..<10 { with_custom.push(base_codec::json_obj([("Ip", base_codec::json_str("192.168.1." + i.to_string() + ":4000"))])) }
+  with_custom.push(base_codec::json_obj([("Custom", base_codec::json_obj([("id", base_codec::json_int(1))]))]))
+  let before_said = st.dir.said.length()
+  st.dir.publish(sid, make_d(with_custom))
+  debug_assert(st.dir.said.length() == before_said + 1, "Custom underlay address refused and logged")
+  debug_assert(descriptor_of(make_d(with_custom), sid, st.dir.id).is_err(), "descriptor_of rejects Custom")
+
+  // 4) Production MeshDir::apply_rosters (hydrate) + MeshDir::take_announcements + MeshDir::publish
+  //    short-circuit under SQLite BEGIN IMMEDIATE (zero SQLITE_BUSY), while still noticing handover DB advance.
+  let lock_path = station_sys::tmpdir() + "/mesh-ann-lock-" + station_sys::random_hex(6).unwrap_or("000000") + ".db"
+  let target = match sql_db::Db::create(lock_path, wait_ms=1) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(target.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "schema")
+  let blocker = match sql_db::Db::attach(lock_path, wait_ms=1) { Ok(d) => d; Err(e) => panic(e.message) }
+  let rev1 = match sign_announcement(sid, st.dir.id, 1L, md_descriptor(st.seed, sid, 1234L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let rev2 = match sign_announcement(sid, st.dir.id, 2L, md_descriptor(st.seed, sid, 1235L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let rev3 = match sign_announcement(sid, st.dir.id, 3L, md_descriptor(st.seed, sid, 1236L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+
+  // Pre-seed rev2 in DB, then construct a fresh MeshDir and call apply_rosters() so hydrate populates dir.cache!
+  debug_assert(announcement_take(blocker, rev2, sid, [st.dir.id], 0L) == Ok(true), "pre-seed rev2 in DB")
+  let ldir = MeshDir::{ ..st.dir, db: target, cache: AnnouncementCache::new(), said: [], scopes: Map::new(), by_ws: Map::new(), applied: Map::new(), known: [], jobs: Map::new(), asks: Map::new(), watchers: Map::new() }
+  ldir.last_rosters = md_rosters([ldir.id])
+  debug_assert(ldir.apply_rosters().is_ok(), "apply_rosters hydrates cache from DB")
+  debug_assert(ldir.cache.entries.contains(cache_key(sid, ldir.id)), "apply_rosters hydrated rev2 into ldir.cache")
+
+  // Hold SQLite write lock from blocker: production MeshDir::take_announcements and MeshDir::publish MUST short-circuit!
+  debug_assert(blocker.exec("BEGIN IMMEDIATE").is_ok(), "blocker BEGIN IMMEDIATE")
+  debug_assert(ldir.take_announcements(sid, [rev2]).is_ok(), "MeshDir::take_announcements rev2 short-circuits under lock")
+  debug_assert(ldir.take_announcements(sid, [rev1]).is_ok(), "MeshDir::take_announcements rev1 short-circuits under lock")
+  let before_locked_said = ldir.said.length()
+  ldir.publish(sid, md_descriptor(st.seed, sid, 1235L))
+  debug_assert(ldir.said.length() == before_locked_said, "MeshDir::publish no-op short-circuits under lock without SQLITE_BUSY")
+  // Validation still runs before short-circuit!
+  let bad_sig = SignedRecord::{ body: rev2.body, signature: mpe_hex_rep("00") + mpe_hex_rep("00") }
+  debug_assert(ldir.take_announcements(sid, [bad_sig]).is_err(), "bad signature rejected even under cache")
+  debug_assert(blocker.exec("ROLLBACK").is_ok(), "blocker ROLLBACK")
+
+  // Unlocked: strictly newer take & changed publish persist normally through MeshDir.
+  debug_assert(ldir.take_announcements(sid, [rev3]).is_ok(), "MeshDir::take_announcements rev3")
+  ldir.publish(sid, md_descriptor(st.seed, sid, 1237L))
+  debug_assert(ldir.records(sid)[0].number("revision") == 4L, "MeshDir::publish bumped to rev 4")
+
+  // Handover peer advances DB rev 4 -> 5 with a different descriptor -> MeshDir::publish notices and advances to rev 6!
+  let (peer_rev5, _) = match announcement_publish(blocker, sid, ldir.id, md_descriptor(st.seed, sid, 1238L), st.seed) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(peer_rev5.number("revision") == 5L, "handover peer advanced to rev 5")
+  ldir.publish(sid, md_descriptor(st.seed, sid, 1237L))
+  debug_assert(ldir.records(sid)[0].number("revision") == 6L, "MeshDir::publish after handover advance bumps to rev 6")
+
+  blocker.close()
+  target.close()
+  let _ = station_sys::unlink(lock_path)
+  let _ = station_sys::unlink(lock_path + "-wal")
+  let _ = station_sys::unlink(lock_path + "-shm")
+  st.dir.db.close()
+  mep_cleanup_md_db("bound")
+}
+
+test "parity(mesh-announcements): late persisted hydration cannot overwrite newer live announcement or repopulate removed scope" {
+  // Mirrors station/test/mesh-announcements.test.ts:217-248.
+  let st = md_station(61, "hydr")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let node = st.dir.id
+  let allowed = [node]
+  let rev1 = match sign_announcement(sid, node, 1L, md_descriptor(st.seed, sid, 1234L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let rev2 = match sign_announcement(sid, node, 2L, md_descriptor(st.seed, sid, 1235L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+
+  let live : Map[String, Array[String]] = Map::new()
+  live.set(sid, allowed)
+
+  // 1) Newer live announcement (rev2) taken before stale persisted read (rev1) finishes hydrating.
+  let cache1 = AnnouncementCache::new()
+  debug_assert(announcement_take_cached(cache1, st.dir.db, rev2, sid, allowed, 0L) == Ok(true), "take live rev2")
+  cache1.hydrate(sid, [rev1], live)
+  match cache1.entries.get(cache_key(sid, node)) {
+    Some((rev, rec, _)) => debug_assert(rev == 2L && rec.body == rev2.body, "rev1 hydration must not overwrite live rev2")
+    None => panic("expected rev2 in cache")
+  }
+  // Subsequent scope removal clears the entry.
+  cache1.retain_scopes(Map::new())
+  debug_assert(cache1.entries.length() == 0, "retain_scopes({}) clears cache")
+
+  // 2) Scope removed before late persisted read finishes hydrating -> cannot repopulate.
+  let cache2 = AnnouncementCache::new()
+  cache2.retain_scopes(Map::new())
+  cache2.hydrate(sid, [rev1], Map::new())
+  debug_assert(cache2.entries.length() == 0, "late hydration must not repopulate removed scope")
+
+  st.dir.db.close()
+  mep_cleanup_md_db("hydr")
+}
+
+test "parity(mesh-announcements): live MeshDir::apply_rosters async suspended disk-read hydration race (:217, :237)" {
+  let st = md_station(62, "hydr-live")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let node = st.dir.id
+  let rev1 = match sign_announcement(sid, node, 1L, md_descriptor(st.seed, sid, 1234L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let rev2 = match sign_announcement(sid, node, 2L, md_descriptor(st.seed, sid, 1235L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+
+  // Wire a live HydrateSlot onto MeshDir so apply_rosters() enqueues async hydration without blocking
+  // (coalescing per scope), mirroring Announcements' async off-thread load(scope, allowed).
+  let hyd = HydrateSlot::new(true)
+  let dir = MeshDir::{ ..st.dir, hydrate: hyd }
+
+  // Case 1 (:217): apply_rosters() suspends disk read -> live take_announcements(rev2) arrives -> stale [rev1] completes.
+  dir.last_rosters = md_rosters([node])
+  debug_assert(dir.apply_rosters().is_ok(), "apply_rosters dispatches async hydration")
+  let batch1 = hyd.take_pending()
+  debug_assert(batch1.length() == 1 && batch1[0].0 == sid && batch1[0].1 == node, "hydration queued for (sid, node)")
+  debug_assert(dir.take_announcements(sid, [rev2]).is_ok(), "live take_announcements rev2 while disk read suspended")
+  let _ = hyd.put_done(sid, encode_signed_records([rev1]))
+  dir.drain_hydrated()
+  let recs1 = dir.records(sid)
+  debug_assert(recs1.length() == 1 && recs1[0].number("revision") == 2L, "late disk hydration rev1 must not overwrite live rev2")
+
+  // Case 2 (:237): apply_rosters() suspends disk read -> second apply_rosters() removes scope -> late [rev1] completes.
+  dir.last_rosters = md_rosters([node])
+  debug_assert(dir.apply_rosters().is_ok(), "re-apply roster queues hydration")
+  let _ = hyd.take_pending()
+  dir.last_rosters = base_codec::json_obj([("station", base_codec::json_str(node)), ("current", base_codec::json_bool(true)), ("scopes", base_codec::json_arr([]))])
+  debug_assert(dir.apply_rosters().is_ok(), "remove scope via apply_rosters while hydration suspended")
+  let _ = hyd.put_done(sid, encode_signed_records([rev1]))
+  dir.drain_hydrated()
+  debug_assert(dir.cache.entries.length() == 0, "late disk hydration must not repopulate removed scope")
+  debug_assert(dir.records(sid).length() == 0, "removed scope has no records after late hydration")
+
+  // Case 3 (fail-open): 100 rapid apply_rosters() calls with no consumer never block (coalesced per scope).
+  dir.last_rosters = md_rosters([node])
+  for _ in 0..<100 { debug_assert(dir.apply_rosters().is_ok(), "rapid apply_rosters never blocks") }
+  debug_assert(hyd.take_pending().length() == 1, "100 rapid enqueues coalesce to 1 per scope")
+
+  hyd.close()
+  st.dir.db.close()
+  mep_cleanup_md_db("hydr-live")
+}
+
+test "parity(mesh-announcements): cold-cache read-only short-circuit under SQLite write lock and batched take_announcements" {
+  let st = md_station(63, "d158")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let node = st.dir.id
+  let lock_path = station_sys::tmpdir() + "/mesh-ann-d158-" + station_sys::random_hex(6).unwrap_or("000000") + ".db"
+  let target = match sql_db::Db::create(lock_path, wait_ms=1) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(target.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "schema")
+  let blocker = match sql_db::Db::attach(lock_path, wait_ms=1) { Ok(d) => d; Err(e) => panic(e.message) }
+
+  let rev1 = match sign_announcement(sid, node, 1L, md_descriptor(st.seed, sid, 1234L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let rev2 = match sign_announcement(sid, node, 2L, md_descriptor(st.seed, sid, 1235L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  debug_assert(announcement_take(blocker, rev2, sid, [node], 0L) == Ok(true), "pre-seed rev2 in DB")
+
+  // 1) Cold cache (NO prior hydrate): under blocker BEGIN IMMEDIATE, read-only DB check must avoid SQLITE_BUSY and warm cache.
+  let cold = AnnouncementCache::new()
+  debug_assert(blocker.exec("BEGIN IMMEDIATE").is_ok(), "blocker BEGIN IMMEDIATE")
+  debug_assert(announcement_take_cached(cold, target, rev2, sid, [node], 0L) == Ok(false), "cold-cache rev2 short-circuits under write lock via read-only DB check")
+  debug_assert(cold.entries.contains(cache_key(sid, node)), "cold-cache read-only hit warms cache with DB rev2")
+  debug_assert(announcement_take_cached(cold, target, rev1, sid, [node], 0L) == Ok(false), "cold-cache rev1 hits warmed cache")
+  debug_assert(blocker.exec("ROLLBACK").is_ok(), "blocker ROLLBACK")
+
+  // 2) Batched MeshDir::take_announcements: 2 distinct peers + duplicate lower/higher rev in one batch + bad-sig atomic rejection.
+  let st2 = md_station(64, "d158-p2")
+  let p2 = st2.dir.id
+  let p2_r1 = match sign_announcement(sid, p2, 1L, md_descriptor(st2.seed, sid, 2234L), st2.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let p2_r2 = match sign_announcement(sid, p2, 2L, md_descriptor(st2.seed, sid, 2235L), st2.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let rev3 = match sign_announcement(sid, node, 3L, md_descriptor(st.seed, sid, 1236L), st.seed) { Ok(r) => r; Err(e) => panic(e) }
+  let ldir = MeshDir::{ ..st.dir, db: target, cache: AnnouncementCache::new(), said: [], scopes: Map::new(), by_ws: Map::new(), applied: Map::new(), known: [], jobs: Map::new(), asks: Map::new(), watchers: Map::new() }
+  ldir.last_rosters = md_rosters([node, p2])
+  debug_assert(ldir.apply_rosters().is_ok(), "apply_rosters")
+
+  // Atomic refusal: bad sig on second record leaves DB & cache untouched (node stays at rev2, p2 absent).
+  let bad = SignedRecord::{ body: p2_r1.body, signature: mpe_hex_rep("00") + mpe_hex_rep("00") }
+  debug_assert(ldir.take_announcements(sid, [rev3, bad]).is_err(), "bad signature rejects entire batch")
+  debug_assert(ldir.records(sid).length() == 1 && ldir.records(sid)[0].number("revision") == 2L, "rejected batch persisted nothing")
+
+  // Dedup + batch write: [p2_r1, rev3, p2_r2] persists node@3 and p2@2 cleanly.
+  debug_assert(ldir.take_announcements(sid, [p2_r1, rev3, p2_r2]).is_ok(), "batched take_announcements succeeds")
+  let db_rows = match announcements(target, sid, [node, p2]) { Ok(xs) => xs; Err(e) => panic(e) }
+  let db_revs : Map[String, Int64] = Map::new()
+  for r in db_rows { db_revs.set(r.node(), r.number("revision")) }
+  debug_assert(db_rows.length() == 2 && db_revs.get(node) == Some(3L) && db_revs.get(p2) == Some(2L), "DB has node@3 and p2@2")
+  let cache_rows = ldir.records(sid)
+  let cache_revs : Map[String, Int64] = Map::new()
+  for r in cache_rows { cache_revs.set(r.node(), r.number("revision")) }
+  debug_assert(cache_rows.length() == 2 && cache_revs.get(node) == Some(3L) && cache_revs.get(p2) == Some(2L), "cache has node@3 and p2@2")
+
+  blocker.close()
+  target.close()
+  let _ = station_sys::unlink(lock_path)
+  let _ = station_sys::unlink(lock_path + "-wal")
+  let _ = station_sys::unlink(lock_path + "-shm")
+  st2.dir.db.close()
+  st.dir.db.close()
+  mep_cleanup_md_db("d158-p2")
+  mep_cleanup_md_db("d158")
+}

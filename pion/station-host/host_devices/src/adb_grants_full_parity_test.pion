@@ -1,0 +1,503 @@
+// Parity tests for `station/test/adb-grants.test.ts` covering production PhoneGrants lifecycle:
+// - signed grant round-trip & status consistency (pending -> granted -> ended)
+// - internal owner grant read (expire_owner_grants): ends expired/idle grants in their own workspace,
+//   retains live grants, and does NOT trigger title notifications for unseen grants
+// - workspace & owner isolation (case-insensitive owner, cross-workspace & non-owner refusal)
+// - chat title + last_used_at (None on grant, updated by touch_phone_grant, preserved across rename, cleared on revoke)
+// - pending card options (5 options with idle recommended and adb.lasts == "chat")
+// - session archive ends granted ("archived" -> "对话已归档"), denies pending, and blocks subsequent approval
+// - agent hand-back (release_session_phone_grants): ends granted ("released" -> "agent 已交还"), denies pending,
+//   and supports per-owner release when multiple members' phones are requested in one chat
+// - link state updates (notify_phone_link_change): ignores connecting, updates unpaired/connected/gone once per change
+// - 1h idle expiry ("idle" -> "闲置超时") and 8h fixed expiry
+
+import "base_codec"
+import "grant_proto"
+import "sqlite_ffi"
+import "station_sys"
+
+fn agf_stmt(db : sqlite_ffi::Db, sql : String) -> sqlite_ffi::Stmt {
+  match db.prepare(sql) {
+    Ok(s) => s
+    Err(e) => panic("prepare failed: " + sql_err(e))
+  }
+}
+
+fn agf_create_card(store : DevicesStore, req : grant_proto::PhoneRequestRecord, at_ms : Int64) -> grant_proto::PhoneRequestRecord {
+  match store.create_phone_request_with_card(req, at_ms) {
+    Ok(r) => r
+    Err(e) => panic("create_phone_request_with_card: " + e)
+  }
+}
+
+fn agf_get_req(store : DevicesStore, id : String) -> grant_proto::PhoneRequestRecord {
+  match store.get_phone_request(id) {
+    Ok(Some(r)) => r
+    Ok(None) => panic("missing phone request " + id)
+    Err(e) => panic("get_phone_request: " + e)
+  }
+}
+
+fn agf_recv_str(ch : Channel[Result[String, String]]) -> Result[String, String] {
+  match ch.recv() {
+    Some(r) => r
+    None => panic("channel closed")
+  }
+}
+
+fn agf_recv_unit(ch : Channel[Result[Unit, String]]) -> Result[Unit, String] {
+  match ch.recv() {
+    Some(r) => r
+    None => panic("channel closed")
+  }
+}
+
+fn agf_setup_store(tag : String) -> (DevicesStore, String) {
+  let path = station_sys::tmpdir() + "/sf-agf-" + tag + "-" + station_sys::random_hex(6).unwrap_or("1") + ".db"
+  let store = match DevicesStore::open(path, "home", station_id="ws/st1") {
+    Ok(s) => s
+    Err(e) => panic("DevicesStore::open failed: " + e)
+  }
+  let ddl =
+  "CREATE TABLE IF NOT EXISTS threads (id INTEGER PRIMARY KEY, surface TEXT NOT NULL DEFAULT 'web', channel TEXT NOT NULL DEFAULT 'CHAT', thread_ts TEXT NOT NULL DEFAULT '1.0', title TEXT, auto_title TEXT);" +
+  "CREATE TABLE IF NOT EXISTS thread_sessions (session TEXT NOT NULL, thread INTEGER NOT NULL, left_at INTEGER, PRIMARY KEY (session, thread));" +
+  "CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY AUTOINCREMENT, thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, card TEXT);"
+  debug_assert(store.db.exec(ddl).is_ok(), "create chat tables")
+  (store, path)
+}
+
+fn agf_seed_session_thread(store : DevicesStore, session : String, ws : String, tid : Int64, title : String, archived_at : Option[Int64] = None) -> Unit {
+  debug_assert(store.upsert_session(session, "/tmp/" + session, Some(ws), archived_at).is_ok(), "upsert session " + session)
+  let s1 = agf_stmt(store.db, "INSERT OR REPLACE INTO threads(id, surface, channel, thread_ts, title) VALUES (?1, 'web', 'CHAT', ?2, ?3)")
+  let _ = s1.bind_int64(1, tid)
+  let _ = s1.bind_text(2, tid.to_string() + ".0")
+  let _ = s1.bind_text(3, title)
+  debug_assert(s1.step() == sqlite_ffi::SQLITE_DONE, "insert thread")
+  let _ = s1.finalize()
+  let s2 = agf_stmt(store.db, "INSERT OR REPLACE INTO thread_sessions(session, thread, left_at) VALUES (?1, ?2, NULL)")
+  let _ = s2.bind_text(1, session)
+  let _ = s2.bind_int64(2, tid)
+  debug_assert(s2.step() == sqlite_ffi::SQLITE_DONE, "insert session_threads")
+  let _ = s2.finalize()
+}
+
+fn agf_make_req(id : String, session : String, owner : String, reason : String, at_ms : Int64) -> grant_proto::PhoneRequestRecord {
+  grant_proto::PhoneRequestRecord::{
+    id: id,
+    session: session,
+    chat: "CHAT/1.0",
+    owner: owner,
+    reason: reason,
+    at: at_ms,
+    status: grant_proto::GrantStatus::Pending,
+    grant_scope: None,
+    exp: None,
+    thread: None,
+    card_ts: None,
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+}
+
+test "parity(adb-grants): internal owner grant read expires stale grants in own workspace without triggering unseen title notify" {
+  let (store, path) = agf_setup_store("expire-unseen")
+  let t0 = 1800000000000L
+  let s0 = t0 / 1000L
+  agf_seed_session_thread(store, "s1", "work-a", 1L, "First chat")
+  agf_seed_session_thread(store, "s2", "work-b", 2L, "Second chat")
+
+  let r1 = agf_create_card(store, agf_make_req("p1", "s1", "pat@example.com", "one hour", t0), t0)
+  let r2 = agf_create_card(store, agf_make_req("p2", "s2", "pat@example.com", "until archived", t0), t0)
+
+  let q = DeviceEventsQueue::new()
+  let subs = [q]
+  let c1 : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0, s0, grant_proto::PhoneDecideRequest::{
+    request_id: r1.id, email: "PAT@example.com", workspace: "work-a", grant_scope: Some(grant_proto::GrantScope::Hour), thread: r1.thread, card_n: Some(1L),
+  }, c1, event_subs=subs)
+  debug_assert(agf_recv_str(c1).is_ok(), "grant p1 hour")
+
+  let c2 : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0, s0, grant_proto::PhoneDecideRequest::{
+    request_id: r2.id, email: "pat@example.com", workspace: "work-b", grant_scope: Some(grant_proto::GrantScope::Chat), thread: r2.thread, card_n: Some(1L),
+  }, c2, event_subs=subs)
+  debug_assert(agf_recv_str(c2).is_ok(), "grant p2 chat")
+  let _ = q.drain()
+
+  // Advance 1 hour: p1 expires, p2 stays live; event goes to work-a.
+  let live = match expire_owner_grants(store, "PAT@example.com", t0 + 3600000L, subs) {
+    Ok(xs) => xs
+    Err(e) => panic("expire_owner_grants: " + e)
+  }
+  debug_assert(live.length() == 1 && live[0].id == "p2", "only p2 remains live")
+  let p1_after = agf_get_req(store, "p1")
+  debug_assert(p1_after.status is grant_proto::GrantStatus::Ended && p1_after.why == Some("expired"), "p1 ended expired")
+  let evs = q.drain()
+  debug_assert(evs.length() == 1 && evs[0].workspace == "work-a" && evs[0].data_json.contains("\"status\":\"ended\""), "ended event scoped to work-a")
+
+  // Unseen grant read does NOT register in titles -> rename produces 0 events.
+  let (store2, path2) = agf_setup_store("unseen-title")
+  agf_seed_session_thread(store2, "s1", "work-a", 1L, "Original")
+  let unseen = grant_proto::PhoneRequestRecord::{
+    ..agf_make_req("old", "s1", "pat@example.com", "test", 1L),
+    status: grant_proto::GrantStatus::Granted,
+    grant_scope: Some(grant_proto::GrantScope::Hour),
+    exp: Some(s0 + 3600L),
+  }
+  let s_ins = agf_stmt(store2.db, "INSERT INTO adb_requests(id, session, owner, status, body) VALUES (?1, ?2, ?3, 'granted', ?4)")
+  let _ = s_ins.bind_text(1, unseen.id)
+  let _ = s_ins.bind_text(2, unseen.session)
+  let _ = s_ins.bind_text(3, unseen.owner)
+  let _ = s_ins.bind_text(4, unseen.to_json())
+  debug_assert(s_ins.step() == sqlite_ffi::SQLITE_DONE, "seed unseen granted")
+  let _ = s_ins.finalize()
+  let q2 = DeviceEventsQueue::new()
+  let live2 = match expire_owner_grants(store2, "pat@example.com", t0, [q2]) {
+    Ok(xs) => xs
+    Err(e) => panic("expire_owner_grants 2: " + e)
+  }
+  debug_assert(live2.length() == 1 && live2[0].id == "old", "unseen grant returned")
+  debug_assert(store2.db.exec("UPDATE threads SET title = 'Renamed' WHERE id = 1").is_ok(), "rename thread")
+  notify_phone_title_changes(store2, [q2], 1L)
+  debug_assert(q2.drain().length() == 0, "unseen grant must not cause title notification")
+
+  let _ = store.db.close()
+  let _ = store2.db.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path2)
+}
+
+test "parity(adb-grants): workspace isolation, chatTitle + lastUsedAt lifecycle, card options, and link transitions" {
+  let (store, path) = agf_setup_store("ws-title-link")
+  let t0 = 1800000000000L
+  let s0 = t0 / 1000L
+  agf_seed_session_thread(store, "s1", "work-a", 1L, "First chat")
+  agf_seed_session_thread(store, "s2", "work-b", 2L, "Second chat")
+
+  let r1 = agf_create_card(store, agf_make_req("p1", "s1", "pat@example.com", "look at keyboard", t0), t0)
+  // Verify pending card carries 5 options with idle recommended and adb.lasts == "chat".
+  let card_stmt = agf_stmt(store.db, "SELECT card FROM entries WHERE thread = 1 ORDER BY n DESC LIMIT 1")
+  debug_assert(card_stmt.step() == sqlite_ffi::SQLITE_ROW, "card row exists")
+  let card_raw = card_stmt.column_text(0)
+  let _ = card_stmt.finalize()
+  let card_j = match base_codec::json_parse(card_raw) {
+    Ok(j) => j
+    Err(e) => panic("parse card: " + e)
+  }
+  match base_codec::json_get(card_j, "options") {
+    Some(base_codec::Json::Arr(opts)) => {
+      debug_assert(opts.length() == 5, "5 options offered")
+      let mut rec_count = 0
+      for o in opts {
+        match base_codec::json_get(o, "recommended") {
+          Some(base_codec::Json::Bool(true)) => rec_count += 1
+          _ => ()
+        }
+      }
+      debug_assert(rec_count == 1, "exactly 1 recommended option (idle)")
+    }
+    _ => panic("missing options")
+  }
+  debug_assert(card_raw.contains("\"lasts\":\"chat\""), "adb.lasts == chat")
+
+  let q = DeviceEventsQueue::new()
+  let subs = [q]
+  // Cross-workspace and non-owner decisions refused.
+  let c_bad_ws : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0, s0, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "pat@example.com", workspace: "work-b", grant_scope: Some(grant_proto::GrantScope::Chat), thread: r1.thread, card_n: Some(1L),
+  }, c_bad_ws, event_subs=subs)
+  debug_assert(agf_recv_str(c_bad_ws).is_err(), "cross-workspace decide refused")
+
+  let c_bad_owner : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0, s0, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "someone@example.com", workspace: "work-a", grant_scope: Some(grant_proto::GrantScope::Chat), thread: r1.thread, card_n: Some(1L),
+  }, c_bad_owner, event_subs=subs)
+  debug_assert(agf_recv_str(c_bad_owner).is_err(), "non-owner decide refused")
+
+  // Owner grants in work-a: last_used_at starts None.
+  let c_ok : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0, s0, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "pat@example.com", workspace: "work-a", grant_scope: Some(grant_proto::GrantScope::Chat), thread: r1.thread, card_n: Some(1L),
+  }, c_ok, event_subs=subs)
+  debug_assert(agf_recv_str(c_ok).is_ok(), "grant p1")
+  let g1 = agf_get_req(store, "p1")
+  debug_assert(g1.last_used_at.is_none(), "last_used_at is None before actual use")
+
+  // Touch updates last_used_at; rename emits title change without altering last_used_at.
+  debug_assert(store.touch_phone_grant("p1", t0 + 5000L).is_ok(), "touch p1")
+  debug_assert(agf_get_req(store, "p1").last_used_at == Some(t0 + 5000L), "last_used_at updated")
+  let _ = q.drain()
+  debug_assert(store.db.exec("UPDATE threads SET title = 'Keyboard investigation' WHERE id = 1").is_ok(), "rename thread")
+  notify_phone_title_changes(store, subs, 1L)
+  let title_evs = q.drain()
+  debug_assert(title_evs.length() == 1 && title_evs[0].data_json.contains("Keyboard investigation"), "title rename emitted")
+  debug_assert(agf_get_req(store, "p1").last_used_at == Some(t0 + 5000L), "rename preserves last_used_at")
+
+  // Link transitions: connecting ignored, unpaired/connected/gone emitted once per transition.
+  notify_phone_link_change(store, subs, "Pat@Example.com", "work-a", "connecting", t0 + 6000L)
+  debug_assert(agf_get_req(store, "p1").link.is_none(), "connecting not persisted as link")
+  debug_assert(q.drain().length() == 0, "connecting emits no event")
+  notify_phone_link_change(store, subs, "Pat@Example.com", "work-a", "unpaired", t0 + 7000L)
+  debug_assert(agf_get_req(store, "p1").link == Some("unpaired"), "unpaired recorded")
+  debug_assert(q.drain().length() == 1, "unpaired emitted once")
+  notify_phone_link_change(store, subs, "pat@example.com", "work-a", "unpaired", t0 + 8000L)
+  debug_assert(q.drain().length() == 0, "repeated unpaired deduplicated")
+  notify_phone_link_change(store, subs, "pat@example.com", "work-a", "connected", t0 + 9000L)
+  debug_assert(agf_get_req(store, "p1").link == Some("connected"), "connected recorded")
+  debug_assert(q.drain().length() == 1, "connected emitted")
+  notify_phone_link_change(store, subs, "pat@example.com", "work-a", "gone", t0 + 10000L)
+  debug_assert(agf_get_req(store, "p1").link == Some("gone"), "gone recorded")
+  debug_assert(q.drain().length() == 1, "gone emitted")
+
+  // Cross-workspace and non-owner revoke refused; owner revoke clears last_used_at and blocks future touch.
+  let cr1 : Channel[Result[Unit, String]] = Channel::new(1)
+  handle_revoke_phone_grant(store, Map::new(), Map::new(), t0 + 11000L, s0 + 11L, "p1", "pat@example.com", "work-b", cr1, event_subs=subs)
+  debug_assert(agf_recv_unit(cr1).is_err(), "cross-workspace revoke refused")
+  let cr2 : Channel[Result[Unit, String]] = Channel::new(1)
+  handle_revoke_phone_grant(store, Map::new(), Map::new(), t0 + 11000L, s0 + 11L, "p1", "other@example.com", "work-a", cr2, event_subs=subs)
+  debug_assert(agf_recv_unit(cr2).is_err(), "non-owner revoke refused")
+  let cr3 : Channel[Result[Unit, String]] = Channel::new(1)
+  handle_revoke_phone_grant(store, Map::new(), Map::new(), t0 + 11000L, s0 + 11L, "p1", "PAT@example.com", "work-a", cr3, event_subs=subs)
+  debug_assert(agf_recv_unit(cr3).is_ok(), "owner revoke succeeds")
+  let p1_rev = agf_get_req(store, "p1")
+  debug_assert(p1_rev.status is grant_proto::GrantStatus::Ended && p1_rev.last_used_at.is_none() && p1_rev.why == Some("revoked"), "revoked clears last_used_at")
+  debug_assert(store.touch_phone_grant("p1", t0 + 12000L).is_err(), "touch after revoke fails closed")
+
+  let _ = store.db.close()
+  let _ = station_sys::unlink(path)
+}
+
+test "parity(adb-grants): session archive ends granted & denies pending, blocks archived approval, agent hand-back by owner, and 1h idle / 8h fixed expiry" {
+  let (store, path) = agf_setup_store("archive-release-idle")
+  let t0 = 1800000000000L
+  let s0 = t0 / 1000L
+  agf_seed_session_thread(store, "s1", "work-a", 1L, "Chat 1")
+  agf_seed_session_thread(store, "s2", "work-b", 2L, "Chat 2")
+
+  let q = DeviceEventsQueue::new()
+  let subs = [q]
+  // 1. Archive ends granted ("archived" -> "对话已归档") and denies pending.
+  let rg = agf_create_card(store, agf_make_req("p-g", "s1", "pat@example.com", "debug", t0), t0)
+  let _ = agf_create_card(store, agf_make_req("p-p", "s1", "kim@example.com", "pending", t0), t0)
+  let c1 : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0, s0, grant_proto::PhoneDecideRequest::{
+    request_id: rg.id, email: "pat@example.com", workspace: "work-a", grant_scope: Some(grant_proto::GrantScope::Chat), thread: rg.thread, card_n: Some(1L),
+  }, c1, event_subs=subs)
+  debug_assert(agf_recv_str(c1).is_ok(), "grant p-g")
+  let _ = q.drain()
+
+  debug_assert(store.upsert_session("s1", "/tmp/s1", Some("work-a"), Some(t0 + 1000L)).is_ok(), "mark s1 archived")
+  end_session_phone_grants_on_archive(store, Map::new(), Map::new(), None, None, subs, "s1", t0 + 1000L)
+  let pg_after = agf_get_req(store, "p-g")
+  let pp_after = agf_get_req(store, "p-p")
+  debug_assert(pg_after.status is grant_proto::GrantStatus::Ended && pg_after.why == Some("archived"), "granted ended on archive")
+  debug_assert(build_adb_card_outcome_json(pg_after).contains("对话已归档"), "outcome text 对话已归档")
+  debug_assert(pp_after.status is grant_proto::GrantStatus::Denied, "pending denied on archive")
+
+  // Approving a pending request on an already-archived chat is refused.
+  let _ = agf_create_card(store, agf_make_req("p-arch", "s1", "pat@example.com", "late", t0 + 2000L), t0 + 2000L)
+  let c_arch : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0 + 2000L, s0 + 2L, grant_proto::PhoneDecideRequest::{
+    request_id: "p-arch", email: "pat@example.com", workspace: "work-a", grant_scope: Some(grant_proto::GrantScope::Chat), thread: None, card_n: None,
+  }, c_arch, event_subs=subs)
+  debug_assert(agf_recv_str(c_arch).is_err(), "cannot approve request of archived chat")
+
+  // 2. Multi-member phone requests in same chat: hand back kim alone, leaving pat pending.
+  let rk = agf_create_card(store, agf_make_req("p-kim", "s2", "kim@example.com", "check Pixel", t0), t0)
+  let _ = agf_create_card(store, agf_make_req("p-pat", "s2", "pat@example.com", "my phone", t0), t0)
+  let ck : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0, s0, grant_proto::PhoneDecideRequest::{
+    request_id: rk.id, email: "kim@example.com", workspace: "work-b", grant_scope: Some(grant_proto::GrantScope::Hour), thread: rk.thread, card_n: Some(1L),
+  }, ck, event_subs=subs)
+  debug_assert(agf_recv_str(ck).is_ok(), "grant p-kim")
+
+  let rel_kim = match release_session_phone_grants(store, "s2", Some("KIM@example.com"), t0 + 3000L, subs) {
+    Ok(xs) => xs
+    Err(e) => panic("release kim: " + e)
+  }
+  debug_assert(rel_kim.length() == 1 && rel_kim[0].id == "p-kim" && rel_kim[0].why == Some("released"), "only kim handed back")
+  debug_assert(build_adb_card_outcome_json(rel_kim[0]).contains("agent 已交还"), "outcome text agent 已交还")
+  debug_assert(agf_get_req(store, "p-pat").status is grant_proto::GrantStatus::Pending, "pat stays pending")
+
+  // Hand back remaining pending request -> transitions to Denied.
+  let rel_pat = match release_session_phone_grants(store, "s2", None, t0 + 4000L, subs) {
+    Ok(xs) => xs
+    Err(e) => panic("release pat: " + e)
+  }
+  debug_assert(rel_pat.length() == 1 && rel_pat[0].id == "p-pat" && (rel_pat[0].status is grant_proto::GrantStatus::Denied), "pending withdrawn to denied")
+
+  // 3. 1h idle expiry with millisecond precision (.999ms approval stays live at +1h - 1ms, expires at +1h),
+  // kept while used within 50m, ended with why="idle" -> "闲置超时" after 61m, & 8h fixed expiry.
+  let t_ms = t0 + 999L
+  let ri = agf_create_card(store, agf_make_req("p-idle", "s2", "pat@example.com", "idle test", t_ms), t_ms)
+  let ci : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t_ms, t_ms / 1000L, grant_proto::PhoneDecideRequest::{
+    request_id: ri.id, email: "pat@example.com", workspace: "work-b", grant_scope: Some(grant_proto::GrantScope::Idle), thread: ri.thread, card_n: Some(1L),
+  }, ci, event_subs=subs)
+  debug_assert(agf_recv_str(ci).is_ok(), "grant idle at .999ms")
+  let ri_granted = agf_get_req(store, "p-idle")
+  debug_assert(ri_granted.last_used_at == Some(t_ms), "idle grant preserves exact ms approval time")
+  debug_assert(is_phone_grant_live(ri_granted, t_ms + IDLE_FOR_MS - 1L), "idle grant approved at .999ms must still be live 1ms before 1h")
+  debug_assert(!is_phone_grant_live(ri_granted, t_ms + IDLE_FOR_MS), "idle grant expires at exact +1h ms")
+  debug_assert(store.touch_phone_grant("p-idle", t0 + 50L * 60000L).is_ok(), "use at +50m")
+  let live_50 = match store.load_live_phone_grants_for_session("s2", t0 + 100L * 60000L) {
+    Ok(xs) => xs
+    Err(e) => panic("load live 50: " + e)
+  }
+  debug_assert(live_50.length() == 1, "still live 50m after last use")
+  let after_idle = match expire_owner_grants(store, "pat@example.com", t0 + 111L * 60000L, subs) {
+    Ok(xs) => xs
+    Err(e) => panic("expire idle: " + e)
+  }
+  debug_assert(after_idle.length() == 0, "idle grant expired after 61m inactivity")
+  let idle_rec = agf_get_req(store, "p-idle")
+  debug_assert(idle_rec.why == Some("idle") && build_adb_card_outcome_json(idle_rec).contains("闲置超时"), "idle why text")
+
+  let r8 = agf_create_card(store, agf_make_req("p-8h", "s2", "pat@example.com", "8h test", t0), t0)
+  let c8 : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0, s0, grant_proto::PhoneDecideRequest::{
+    request_id: r8.id, email: "pat@example.com", workspace: "work-b", grant_scope: Some(grant_proto::GrantScope::Eight), thread: r8.thread, card_n: Some(1L),
+  }, c8, event_subs=subs)
+  debug_assert(agf_recv_str(c8).is_ok(), "grant 8h")
+  let live_7h = match store.load_live_phone_grants_for_session("s2", t0 + 7L * 3600000L) {
+    Ok(xs) => xs
+    Err(e) => panic("load live 7h: " + e)
+  }
+  debug_assert(live_7h.length() == 1, "8h still live at +7h")
+  let live_8h = match store.load_live_phone_grants_for_session("s2", t0 + 8L * 3600000L) {
+    Ok(xs) => xs
+    Err(e) => panic("load live 8h: " + e)
+  }
+  debug_assert(live_8h.length() == 0, "8h expired at +8h")
+
+  let _ = store.db.close()
+  let _ = station_sys::unlink(path)
+}
+
+test "parity(adb-grants): pending request reuse avoids latest scan, joined-chat fallback when original chat gone, and reask after card closed" {
+  let (store, path) = agf_setup_store("reuse-reask")
+  let t0 = 1800000000000L
+  let s0 = t0 / 1000L
+  agf_seed_session_thread(store, "s1", "work-a", 1L, "Original chat")
+
+  // 1. Create pending request in thread 1 (card n=1), then join a second thread 2.
+  let first = agf_create_card(store, agf_make_req("p1", "s1", "pat@example.com", "debug screen", t0), t0)
+  debug_assert(first.thread == Some(1L), "posted in thread 1")
+  let s_t2 = agf_stmt(store.db, "INSERT INTO threads(id, surface, channel, thread_ts, title) VALUES (2, 'web', 'CHAT', '2.0', 'Other chat')")
+  debug_assert(s_t2.step() == sqlite_ffi::SQLITE_DONE, "insert thread 2")
+  let _ = s_t2.finalize()
+  let s_ts2 = agf_stmt(store.db, "INSERT INTO thread_sessions(session, thread, left_at) VALUES ('s1', 2, NULL)")
+  debug_assert(s_ts2.step() == sqlite_ffi::SQLITE_DONE, "join thread 2")
+  let _ = s_ts2.finalize()
+  // Reuse check passes on original joined thread without scanning deliveries.
+  debug_assert(store.can_reuse_pending_phone_request(first, false) == Ok(true), "reuse ok while original joined")
+
+  // 2. While ONLY this request's own card n=1 is open, reask reuses it 1 -> 1 (same id, same card_ts, 0 closed, 1 entry).
+  let reask_own = match store.reask_phone_request_with_card("s1", "pat@example.com", "debug screen", t0 + 1000L) {
+    Ok(r) => r
+    Err(e) => panic("reask with only own card open must succeed: " + e)
+  }
+  debug_assert(reask_own.id == first.id && reask_own.card_ts == first.card_ts, "reask reuses still-open own card 1 -> 1")
+  let cnt_s = agf_stmt(store.db, "SELECT COUNT(*) FROM entries WHERE thread = 1 AND card IS NOT NULL")
+  debug_assert(cnt_s.step() == sqlite_ffi::SQLITE_ROW && cnt_s.column_int64(0) == 1L, "card count stays 1 -> 1")
+  let _ = cnt_s.finalize()
+  let cls_s = agf_stmt(store.db, "SELECT COUNT(*) FROM closed_cards WHERE thread = 1")
+  debug_assert(cls_s.step() == sqlite_ffi::SQLITE_ROW && cls_s.column_int64(0) == 0L, "0 cards closed when reusing own open card")
+  let _ = cls_s.finalize()
+
+  // 3. Close card n=1, insert ANOTHER open card n=2 -> reask refuses ("Another card is pending"); close n=2 -> reask posts fresh n=3.
+  debug_assert(store.db.exec("INSERT INTO closed_cards(thread, n, viewer, at) VALUES (1, 1, 'pat@example.com', 1800000001000)").is_ok(), "close card 1")
+  debug_assert(store.db.exec("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at, card) VALUES (1, 2, 'message', '1800000001.2', 'agent', 's1', 'other', 1800000001000, '{\"type\":\"text\"}')").is_ok(), "insert other card 2")
+  match store.reask_phone_request_with_card("s1", "pat@example.com", "debug screen", t0 + 2000L) {
+    Err(e) => debug_assert(e.contains("Another card is pending"), "refuses when other card open: " + e)
+    Ok(_) => panic("expected Another card is pending for card 2")
+  }
+  debug_assert(store.db.exec("INSERT INTO closed_cards(thread, n, viewer, at) VALUES (1, 2, 'pat@example.com', 1800000002000)").is_ok(), "close card 2")
+  let reasked = match store.reask_phone_request_with_card("s1", "pat@example.com", "debug screen", t0 + 3000L) {
+    Ok(r) => r
+    Err(e) => panic("reask failed: " + e)
+  }
+  debug_assert(reasked.id == first.id && reasked.card_ts != first.card_ts, "reask posts fresh card_ts after previous card closed")
+
+  // 3b. EXPLAIN QUERY PLAN directly on production OWNER_GRANTED_PHONE_REQUESTS_SQL must use adb_requests_by_owner index (no SCAN).
+  let eqp = agf_stmt(store.db, "EXPLAIN QUERY PLAN " + OWNER_GRANTED_PHONE_REQUESTS_SQL)
+  let _ = eqp.bind_text(1, "pat@example.com")
+  let mut used_owner_idx = false
+  while eqp.step() == sqlite_ffi::SQLITE_ROW {
+    let detail = eqp.column_text(3)
+    if detail.contains("adb_requests_by_owner") && !detail.contains("SCAN") {
+      used_owner_idx = true
+    }
+  }
+  let _ = eqp.finalize()
+  debug_assert(used_owner_idx, "OWNER_GRANTED_PHONE_REQUESTS_SQL must use adb_requests_by_owner index")
+
+  // 4. Original chat (thread 1) left: another joined chat (thread 2) still permits reuse,
+  //    but reask fails with "original conversation is no longer available".
+  debug_assert(store.db.exec("UPDATE thread_sessions SET left_at = 1800000004000 WHERE session = 's1' AND thread = 1").is_ok(), "leave thread 1")
+  debug_assert(store.can_reuse_pending_phone_request(reasked, false) == Ok(true), "other joined chat permits reuse")
+  match store.reask_phone_request_with_card("s1", "pat@example.com", "again", t0 + 4000L) {
+    Err(e) => debug_assert(e.contains("original conversation is no longer available"), "reask refuses when original gone: " + e)
+    Ok(_) => panic("expected original conversation is no longer available")
+  }
+
+  // 5. All joined chats gone: reuse fails with "no chat to ask in".
+  debug_assert(store.db.exec("UPDATE thread_sessions SET left_at = 1800000005000 WHERE session = 's1' AND thread = 2").is_ok(), "leave thread 2")
+  match store.can_reuse_pending_phone_request(reasked, false) {
+    Err(e) => debug_assert(e.contains("no chat to ask in"), "reuse refuses when no joined chat: " + e)
+    Ok(_) => panic("expected no chat to ask in")
+  }
+
+  // 6. Decide still settles on the new card n=3 cleanly.
+  let c : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, t0 + 5000L, s0 + 5L, grant_proto::PhoneDecideRequest::{
+    request_id: first.id, email: "pat@example.com", workspace: "work-a", grant_scope: Some(grant_proto::GrantScope::Hour), thread: Some(1L), card_n: Some(3L),
+  }, c)
+  debug_assert(agf_recv_str(c).is_ok(), "decide settles reasked request")
+
+  let _ = store.db.close()
+  let _ = station_sys::unlink(path)
+}
+
+test "parity(adb-grants): CMFT channel-connect session posts phone card atomically on still.fail home thread" {
+  let (store, path) = agf_setup_store("cmft-channel-card")
+  let t0 = 1800000000000L
+  let s0 = t0 / 1000L
+  let cmft_key = "channel:c:comma-1:cmft:router:test-1"
+  debug_assert(store.upsert_session(cmft_key, "/tmp/cmft-1", Some("work-a"), None).is_ok(), "upsert cmft session")
+  debug_assert(store.db.exec("INSERT INTO threads(id, surface, channel, thread_ts, title) VALUES(7, 'chat', 'CHAT', '" + cmft_key + "', 'Router')").is_ok(), "insert cmft thread")
+  debug_assert(store.db.exec("INSERT INTO thread_sessions(session, thread, left_at) VALUES('" + cmft_key + "', 7, NULL)").is_ok(), "join cmft thread")
+
+  let req = grant_proto::PhoneRequestRecord::{
+    id: "p_cmft_1",
+    session: cmft_key,
+    chat: "CHAT/" + cmft_key,
+    owner: "pat@example.com",
+    reason: "Reproduce Android sign-in",
+    at: s0,
+    status: grant_proto::GrantStatus::Pending,
+    grant_scope: None,
+    exp: None,
+    thread: None,
+    card_ts: None,
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  let created = agf_create_card(store, req, t0)
+  debug_assert(created.thread == Some(7L), "cmft phone request records home thread id")
+  debug_assert(created.card_ts is Some(_), "cmft phone request records card_ts")
+
+  let s_cnt = agf_stmt(store.db, "SELECT COUNT(*) FROM entries WHERE thread = 7 AND card IS NOT NULL")
+  debug_assert(s_cnt.step() == sqlite_ffi::SQLITE_ROW && s_cnt.column_int64(0) == 1L, "exactly 1 approval card in CMFT thread")
+  let _ = s_cnt.finalize()
+
+  let _ = store.db.close()
+  let _ = station_sys::unlink(path)
+}

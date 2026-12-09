@@ -26,7 +26,7 @@ export const RULES_FUNCTIONS = [
   "admit_one_js", "copied_js", "stepped_js", "fold_held_js", "person_fold_js", "admit_person_js", "cert_ok_js",
   "vault_ok_js", "item_ok_js", "browser_listing_ok_js", "signer_of_js", "signers_of_js", "vault_supersedes_js", "item_supersedes_js",
   "tie_of_js", "fork_before_js", "lock_chain_js", "person_chain_js", "roster_js", "carried_js", "roster_carried_js",
-  "roster_moved_js", "state4_js", "state4_carried_js", "state4_moved_js", "bind_digest_js", "ws_tag_js",
+  "roster_moved_js", "state4_js", "state4_carried_js", "state4_moved_js", "linear_js", "bind_digest_js", "ws_tag_js",
   "body_hash_js", "body_refusal_js",
 ] as const;
 
@@ -236,6 +236,7 @@ export const roster_moved_js = own.roster_moved_js;
 export const state4_js = own.state4_js;
 export const state4_carried_js = own.state4_carried_js;
 export const state4_moved_js = own.state4_moved_js;
+export const linear_js = own.linear_js;
 export const bind_digest_js = own.bind_digest_js;
 export const ws_tag_js = own.ws_tag_js;
 export const body_hash_js = own.body_hash_js;

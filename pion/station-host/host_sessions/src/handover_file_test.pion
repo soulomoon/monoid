@@ -1,4 +1,5 @@
 import "base_codec"
+import "builders_replica"
 import "host_passwords"
 import "host_shim"
 import "sql_db"
@@ -154,7 +155,7 @@ test "a followed turn's end and where its runner went are one request, in the ma
   followed_end(fn(r : Request) -> Bool {
     // (what one waiting on `joined` would find: nothing yet, as it is told)
     let early = match joined.try_recv() { Ok(Some(_)) => true; _ => false }
-    told.push(match r { FollowedEnded(_, t, true, false, None) => "ended kept " + t; _ => "other" } + (if early { " after joined" } else { "" }))
+    told.push(match r { FollowedEnded(_, t, true, false, None, _) => "ended kept " + t; _ => "other" } + (if early { " after joined" } else { "" }))
     true
   }, joined, "k", "t1", Ok(()), true, false)
   debug_assert(told.length() == 1 && told[0] == "ended kept t1", "one request, before joined: " + told.length().to_string())
@@ -286,4 +287,196 @@ test "Round 3 #6: handover strips password item username and custom field values
   ].join("\n")
   let red_u = redact_password_notice_for_handover(raw_u)
   debug_assert(!red_u.contains("ops-user") && !red_u.contains("Injected second line") && !red_u.contains("Injected unicode sep"), "R4 #4: zero username fragments in handover: " + red_u)
+}
+
+test "handover-claim parity: preserves claimed file before settle and on read error, reconciles canonical vs older dead claim by mtime" {
+  // 1) Preserves claimed handover file on disk until settle() is called (never deletes before adopt finishes).
+  let d1 = scratch("handover-claim-preserve")
+  let run1 = d1 + "/run"
+  debug_assert(station_sys::mkdir_p(run1), "run1 dir")
+  debug_assert(station_sys::write_file_mode(run1 + "/handover.json", "{\"sessions\":[{\"key\":\"k1\",\"turn\":{\"id\":\"t1\"}}]}".to_bytes(), 384, false), "write handover.json")
+  let (claimed1, said1) = claim_handover_file(run1)
+  debug_assert(said1.is_none() && claimed1.claimed != "", "claimed cleanly")
+  // Simulate adopt failing before settle(): claimed file must remain on disk.
+  let remaining1 = station_sys::read_dir(run1).unwrap_or([])
+  debug_assert(remaining1.length() == 1 && remaining1[0] == claimed1.claimed, "claimed snapshot preserved before settle")
+  claimed1.settle()
+  debug_assert(station_sys::read_dir(run1).unwrap_or([]).length() == 0, "cleaned after settle")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(d1)
+
+  // 2) Preserves handover file on non-ENOENT I/O read error (chmod 000, skipped when running as root).
+  if station_sys::geteuid() != 0 {
+    let d2 = scratch("handover-claim-ioerr")
+    let run2 = d2 + "/run"
+    debug_assert(station_sys::mkdir_p(run2), "run2 dir")
+    let ho2 = run2 + "/handover.json"
+    debug_assert(station_sys::write_file_mode(ho2, "{\"sessions\":[]}".to_bytes(), 384, false), "write ho2")
+    debug_assert(chmod(ho2.as_cstr(), 0) == 0, "chmod 000")
+    let (claimed2, said2) = claim_handover_file(run2)
+    debug_assert(said2.is_some() && !claimed2.has_snapshot, "read error reported and not adopted")
+    let remaining2 = station_sys::read_dir(run2).unwrap_or([])
+    debug_assert(remaining2.length() >= 1, "handover file must survive on non-ENOENT read error")
+    for name in remaining2 {
+      let _ = chmod((run2 + "/" + name).as_cstr(), 384)
+    }
+    let _ = (station_jobs::sys_fs().remove_dir_all)(d2)
+  }
+
+  // 3) Reconciles canonical handover.json (newer mtime) vs older dead-PID claim by mtime and cleans both on settle().
+  let d3 = scratch("handover-claim-reconcile")
+  let run3 = d3 + "/run"
+  debug_assert(station_sys::mkdir_p(run3), "run3 dir")
+  let dead_name = "handover.claimed-99999998-1700000000000.json"
+  let dead_path = run3 + "/" + dead_name
+  let canon_path = run3 + "/handover.json"
+  debug_assert(station_sys::write_file_mode(dead_path, "{\"sessions\":[{\"key\":\"k\",\"turn\":{\"id\":\"old\"}}]}".to_bytes(), 384, false), "write dead claim")
+  debug_assert(builders_replica::c_utimes(dead_path, 1700000000.0) == 0, "set older mtime on dead claim")
+  debug_assert(station_sys::write_file_mode(canon_path, "{\"sessions\":[{\"key\":\"k\",\"turn\":{\"id\":\"new\"}}]}".to_bytes(), 384, false), "write canonical handover")
+  debug_assert(builders_replica::c_utimes(canon_path, 1700000100.0) == 0, "set newer mtime on canonical handover")
+  let (claimed3, said3) = claim_handover_file(run3)
+  debug_assert(said3.is_none() && claimed3.has_snapshot, "canonical winner claimed cleanly")
+  debug_assert(claimed3.turns.get("k") == Some("new"), "newer canonical handover.json wins over older dead claim")
+  debug_assert(claimed3.superseded.length() == 1 && claimed3.superseded[0] == dead_name, "older dead claim tracked as superseded")
+  debug_assert(station_sys::lstat_raw(run3 + "/" + claimed3.claimed).is_some(), "winner claim preserved before settle")
+  debug_assert(station_sys::lstat_raw(dead_path).is_some(), "superseded dead claim preserved until settle")
+  claimed3.settle()
+  debug_assert(station_sys::read_dir(run3).unwrap_or([]).length() == 0, "both winner claim and superseded dead claim cleaned after settle")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(d3)
+
+  // 4) Reverse mtime: dead-PID claim newer than canonical handover.json MUST win and supersede canonical.
+  let d4 = scratch("handover-claim-reconcile-rev")
+  let run4 = d4 + "/run"
+  debug_assert(station_sys::mkdir_p(run4), "run4 dir")
+  let dead_name4 = "handover.claimed-99999997-1700000000000.json"
+  let dead_path4 = run4 + "/" + dead_name4
+  let canon_path4 = run4 + "/handover.json"
+  debug_assert(station_sys::write_file_mode(canon_path4, "{\"sessions\":[{\"key\":\"k\",\"turn\":{\"id\":\"canon-older\"}}]}".to_bytes(), 384, false), "write older canonical handover")
+  debug_assert(builders_replica::c_utimes(canon_path4, 1700000000.0) == 0, "set older mtime on canonical handover")
+  debug_assert(station_sys::write_file_mode(dead_path4, "{\"sessions\":[{\"key\":\"k\",\"turn\":{\"id\":\"dead-newer\"}}]}".to_bytes(), 384, false), "write newer dead claim")
+  debug_assert(builders_replica::c_utimes(dead_path4, 1700000200.0) == 0, "set newer mtime on dead claim")
+  let (claimed4, said4) = claim_handover_file(run4)
+  debug_assert(said4.is_none() && claimed4.has_snapshot, "newer dead claim claimed cleanly")
+  debug_assert(claimed4.turns.get("k") == Some("dead-newer"), "newer dead claim must win over older canonical handover.json")
+  debug_assert(claimed4.superseded.length() == 1 && claimed4.superseded[0] == "handover.json", "older canonical handover.json tracked as superseded")
+  debug_assert(station_sys::lstat_raw(run4 + "/" + claimed4.claimed).is_some(), "winner dead claim preserved before settle")
+  debug_assert(station_sys::lstat_raw(canon_path4).is_some(), "superseded canonical handover preserved until settle")
+  claimed4.settle()
+  debug_assert(station_sys::read_dir(run4).unwrap_or([]).length() == 0, "both winner dead claim and superseded canonical cleaned after settle")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(d4)
+}
+
+test "handover-kept-sends parity: write_handover_file leaves target dir untouched on rename failure with zero .tmp leftovers" {
+  let d = scratch("handover-atomic-dir")
+  let run = d + "/run"
+  let target_dir = run + "/handover.json"
+  debug_assert(station_sys::mkdir_p(target_dir), "mkdir handover.json as directory")
+  debug_assert(station_sys::write_file_mode(target_dir + "/keep", "ok".to_bytes(), 384, false), "seed keep file")
+
+  let snap = left_snapshot("chat:a", "claude", 10L, base_codec::json_null(), None)
+  debug_assert(write_handover_file(run, [snap]).is_err(), "write_handover_file refuses when target is a directory")
+  debug_assert(station_sys::lstat_raw(target_dir + "/keep").is_some(), "existing directory contents untouched")
+  for name in station_sys::read_dir(run).unwrap_or([]) {
+    debug_assert(!name.ends_with(".tmp") && !name.contains(".part"), "no temporary file left after failed publish: " + name)
+  }
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(target_dir)
+  debug_assert(write_handover_file(run, [snap]).is_ok(), "write_handover_file succeeds once target cleared")
+  for name in station_sys::read_dir(run).unwrap_or([]) {
+    debug_assert(!name.ends_with(".tmp") && !name.contains(".part"), "no temporary file left after success: " + name)
+  }
+  let _ = (station_jobs::sys_fs().remove_dir_all)(d)
+}
+
+test "parity(handover-undeclared-end): production MCP chat_state post_state_at rejects late declaration after turn end and preserves DB state" {
+  let d = scratch("hue-mcp-late-state")
+  let db = wt_setup_db(d)
+  let owner = wt_test_owner(d)
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','cl','s1','claude','cc','/w/s1','tok',100,100)").is_ok(),
+    "seed session s1",
+  )
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need) VALUES('t1','s1','message',100,200,'completed','all_done','initial done')").is_ok(),
+    "seed completed turn t1",
+  )
+  let late_args = base_codec::json_obj([
+    ("kind", base_codec::json_str("need_human")),
+    ("need", base_codec::json_str("late overwrite")),
+  ])
+  let res = post_state_at(db, owner, "s1", late_args, false, 300L)
+  debug_assert(prop(res, "isError") is Bool(true), "late MCP chat_state must fail with isError=true")
+  let res_str = base_codec::json_stringify(res)
+  debug_assert(res_str.contains("no active turn"), "late MCP chat_state explains no active turn: " + res_str)
+  // Verify DB turn declaration was not overwritten.
+  match db.first("SELECT declared, need FROM turns WHERE id='t1'", []) {
+    Ok(Some(r)) => {
+      debug_assert(text_column(r, "declared") == "all_done", "original declared preserved")
+      debug_assert(text_column(r, "need") == "initial done", "original need/done preserved")
+    }
+    _ => panic("turn t1 must remain intact")
+  }
+  db.close()
+}
+
+test "parity(handover-kept-sends): write_handover_file fails closed on EACCES, ENOTDIR, EISDIR, and symlink target with zero .tmp leftovers" {
+  if station_sys::os_name() == "win32" { return }
+  let base = scratch("handover-atomic-fail")
+  let run = base + "/run"
+  debug_assert(station_sys::mkdir_p(run), "mkdir run")
+
+  // Seed valid existing handover.json.
+  let orig = "{\"sessions\":[{\"key\":\"chat:keep\"}]}"
+  debug_assert(station_sys::write_file_mode(run + "/handover.json", orig.to_bytes(), 384, false), "seed handover.json")
+
+  // 1) Read-only directory (EACCES when non-root): write_handover_file fails closed, preserves existing file, zero .tmp files.
+  if station_sys::geteuid() != 0 {
+    debug_assert(station_sys::chmod(run, 365), "chmod 0555 run")
+    debug_assert(write_handover_file(run, []).is_err(), "EACCES must fail closed")
+    debug_assert(station_sys::chmod(run, 493), "restore 0755 run")
+    let kept = match station_sys::read_file_strict(run + "/handover.json") { Ok(b) => b.to_string(); Err(_) => "" }
+    debug_assert(kept == orig, "existing handover.json preserved after EACCES")
+  }
+
+  // 2) Parent path is a regular file (ENOTDIR): fails closed cleanly.
+  let file_parent = base + "/not-a-dir"
+  debug_assert(station_sys::write_file_mode(file_parent, "x".to_bytes(), 384, false), "seed file_parent")
+  debug_assert(write_handover_file(file_parent, []).is_err(), "ENOTDIR must fail closed")
+
+  // 3) Target is a directory (EISDIR): fails closed, directory and its contents stay intact, zero .tmp leftovers.
+  let dir_run = base + "/dir-target"
+  debug_assert(station_sys::mkdir_p(dir_run + "/handover.json"), "mkdir target dir")
+  debug_assert(station_sys::write_file_mode(dir_run + "/handover.json/keep", "v".to_bytes(), 384, false), "seed keep")
+  debug_assert(write_handover_file(dir_run, []).is_err(), "EISDIR must fail closed")
+  debug_assert(station_sys::stat_raw_err(dir_run + "/handover.json/keep").is_ok(), "directory target untouched")
+  match station_sys::read_dir(dir_run) {
+    Some(names) => {
+      for n in names { debug_assert(!n.contains(".tmp"), "no .tmp left after EISDIR: " + n) }
+    }
+    None => panic("read_dir dir_run failed")
+  }
+
+  // 4) Symlink target: write_handover_file never follows symlink into outside file and leaves zero .tmp leftovers.
+  let sym_run = base + "/sym-run"
+  let outside = base + "/outside.json"
+  debug_assert(station_sys::mkdir_p(sym_run), "mkdir sym_run")
+  debug_assert(station_sys::write_file_mode(outside, orig.to_bytes(), 384, false), "seed outside")
+  debug_assert(station_sys::symlink(outside, sym_run + "/handover.json"), "symlink handover.json -> outside")
+  let _ = write_handover_file(sym_run, [])
+  let outside_after = match station_sys::read_file_strict(outside) { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(outside_after == orig, "outside symlink target must stay untouched")
+  match station_sys::read_dir(sym_run) {
+    Some(names) => {
+      for n in names { debug_assert(!n.contains(".tmp"), "no .tmp left in sym_run: " + n) }
+    }
+    None => panic("read_dir sym_run failed")
+  }
+
+  // 5) Zero .tmp leftovers in run dir.
+  match station_sys::read_dir(run) {
+    Some(names) => {
+      for n in names { debug_assert(!n.contains(".tmp"), "no .tmp left in run: " + n) }
+    }
+    None => panic("read_dir run failed")
+  }
+  let _ = (station_jobs::sys_fs().remove_dir_all)(base)
 }

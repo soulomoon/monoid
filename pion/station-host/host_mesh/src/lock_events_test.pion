@@ -1,0 +1,719 @@
+import "base_codec"
+import "crypto"
+import "form"
+import "lock"
+import "station_cloud"
+import "station_rules_bridge"
+
+// Unit & integration tests for 1:1 port of `station/src/mesh/lock-events.ts` (`tellLocks`)
+// and Node-aligned `GET /lock` & `GET /lock/person` `serves` + unconditional `builds`.
+
+fn le_str_field(j : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(j, key) { Some(base_codec::Json::Str(s)) => Some(s); _ => None }
+}
+
+fn le_int_field(j : base_codec::Json, key : String) -> Option[Int] {
+  match base_codec::json_get(j, key) { Some(base_codec::Json::Num(n, _)) => Some(n.to_int()); _ => None }
+}
+
+fn le_is_null_field(j : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(j, key) { Some(base_codec::Json::Null) => true; _ => false }
+}
+
+fn le_serves_list(body_str : String) -> Array[String] {
+  let out : Array[String] = []
+  let parsed = match base_codec::json_parse(body_str) { Ok(v) => v; Err(e) => panic(e) }
+  match base_codec::json_get(parsed, "serves") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs {
+        match x { base_codec::Json::Str(s) => out.push(s); _ => () }
+      }
+    }
+    _ => panic("missing serves array: " + body_str)
+  }
+  out
+}
+
+fn le_drain_told(q : MemberQueue) -> Array[(String, String, String, String)] {
+  let out : Array[(String, String, String, String)] = []
+  while true {
+    match q.try_take() {
+      Some(MemberNote::ToldTo(name, data, to_j, key)) => out.push((name, data, to_j, key))
+      Some(_) => ()
+      None => break
+    }
+  }
+  out
+}
+
+fn le_store_two_ws(st_seed : Bytes, st_id : String) -> (FaultFs, station_cloud::CloudStore) {
+  let fs = FaultFs::new()
+  let cloud_json = base_codec::json_stringify(base_codec::json_obj([
+    ("origin", base_codec::json_str("https://app.still.fail")),
+    ("station", base_codec::json_str(st_id)),
+    ("workspace", base_codec::json_str("ws-home")),
+    ("workspaceName", base_codec::json_str("Home")),
+    ("name", base_codec::json_str("s1")),
+    ("peers", base_codec::json_arr([])),
+    ("joined", base_codec::json_arr([
+      base_codec::json_obj([
+        ("workspace", base_codec::json_str("ws-joined")),
+        ("workspaceName", base_codec::json_str("Joined")),
+        ("name", base_codec::json_str("s1")),
+        ("peers", base_codec::json_arr([])),
+      ]),
+    ])),
+  ]))
+  fs.files.set("/data/mesh/cloud.json", cloud_json)
+  fs.files.set("/data/mesh/secret.key", st_seed.to_string())
+  (fs, station_cloud::CloudStore::open("/data", fs.as_fs()))
+}
+
+test "lock-events parity: workspace lock pin/extend/reset, moved force_word change, person lock, and cross-workspace isolation" {
+  let st_seed = lp_seed(1111)
+  let st_id = lp_pub_hex(st_seed)
+  let (fs, store) = le_store_two_ws(st_seed, st_id)
+  let secs = 1700000100L
+  let le = LockEvents::new()
+  le.seed(store, secs)
+  let told : Array[(String, String, String, String)] = []
+  let collect = fn(name : String, data : String, to_j : String, key : String) -> Unit {
+    told.push((name, data, to_j, key))
+  }
+  // 1) No change after seed -> zero events.
+  le.look(store, secs, collect)
+  debug_assert(told.length() == 0, "seed baseline emits nothing")
+
+  // 2) Pin workspace lock on ws-home -> emits `lock` for ws-home ONLY (never ws-joined).
+  let alice_seed = lp_seed(1121)
+  let alice_pub = lp_pub_hex(alice_seed)
+  let g0 = lrp_genesis(
+    "ws-home",
+    [lrp_member_j("alice", "owner")],
+    [lrp_device_j(alice_pub, "alice", "ed25519:" + alice_pub)],
+    [st_id],
+    alice_seed,
+  )
+  match store.keep_lock([g0], Some(secs.to_double()), ws=None, fork=false) {
+    Ok(t) => debug_assert(t.taken == 1, "g0 pinned")
+    Err(e) => panic(e)
+  }
+  le.look(store, secs, collect)
+  debug_assert(told.length() == 1, "pin emits exactly 1 lock event, got " + told.length().to_string())
+  let (n0, d0, t0, k0) = told[0]
+  debug_assert(n0 == "lock", "event name is lock")
+  debug_assert(k0 == "lock\u{0}ws-home", "key matches lock\\0ws-home")
+  debug_assert(t0 == "{\"workspace\":\"ws-home\"}", "to scopes strictly to ws-home: " + t0)
+  let dj0 = match base_codec::json_parse(d0) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(le_str_field(dj0, "workspace") == Some("ws-home"), "data.workspace == ws-home")
+  match base_codec::json_get(dj0, "head") {
+    Some(h) => debug_assert(le_int_field(h, "seq") == Some(0), "head.seq == 0")
+    None => panic("missing head")
+  }
+  // Re-looking without changes emits nothing.
+  told.clear()
+  le.look(store, secs, collect)
+  debug_assert(told.length() == 0, "no-op look emits nothing")
+
+  // 3) Move ws-home to alice's personal log, then mutate moved state (open -> off) while chain head stays unchanged!
+  let pg0 = lp_person_genesis("alice", alice_seed, "alice")
+  let pgen = station_cloud::hash_of_entry(pg0)
+  let g0_h = station_cloud::hash_of_entry(g0)
+  let e_moved = l3_sign_ws_entry(
+    "ws-home",
+    1L,
+    Some(g0_h),
+    "moved",
+    form::Json::Obj([("root", form::Json::Str(pgen))]),
+    alice_seed,
+  )
+  match store.keep_lock([e_moved], Some((secs + 1L).to_double()), ws=None, fork=false) {
+    Ok(t) => debug_assert(t.taken == 1, "moved entry taken")
+    Err(e) => panic(e)
+  }
+  le.look(store, secs + 1L, collect)
+  debug_assert(told.length() == 1 && told[0].0 == "lock", "moved entry emits lock event")
+  let moved_head_hash = station_cloud::hash_of_entry(e_moved)
+  told.clear()
+
+  // Bring alice's personal log with an `open` statement body -> changes both person log AND ws-home force_word!
+  let (pg1, open_body) = lp_person_say(
+    "alice",
+    alice_seed,
+    pg0,
+    pg0,
+    1L,
+    "ws-home",
+    "open",
+    [
+      ("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])),
+      ("rp_id", form::Json::Str("stillfail.test")),
+      ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])),
+      ("email", form::Json::Str("alice@example.com")),
+    ],
+    None,
+    lrp_rep("11", 16),
+  )
+  let open_h = match station_rules_bridge::body_hash(open_body) { Some(h) => h; None => panic("open body_hash") }
+  match take_person_chain(store, "alice", "ws-home", [pg0, pg1], false, (secs + 2L).to_double()) {
+    Ok(_) => ()
+    Err((_, e)) => panic(e)
+  }
+  match take_lock_bodies(store, None, [open_body], (secs + 2L).to_double()) {
+    Ok((n, _)) => debug_assert(n == 1, "open body taken")
+    Err(e) => panic(e)
+  }
+  le.look(store, secs + 2L, collect)
+  let mut saw_lock = false
+  let mut saw_person = false
+  for ev in told {
+    if ev.0 == "lock" {
+      saw_lock = true
+      debug_assert(ev.2 == "{\"workspace\":\"ws-home\"}", "force_word lock event scoped to ws-home")
+      let dj = match base_codec::json_parse(ev.1) { Ok(v) => v; Err(e) => panic(e) }
+      let hh = match base_codec::json_get(dj, "head") { Some(h) => le_str_field(h, "hash"); None => None }
+      debug_assert(hh == Some(moved_head_hash), "force_word change keeps moved chain head")
+    } else if ev.0 == "person" {
+      saw_person = true
+      debug_assert(ev.3 == "person\u{0}" + pgen, "person key == person\\0genesis")
+      debug_assert(ev.2 == "{\"subs\":[\"alice\"]}", "person event targets subs:[alice] only: " + ev.2)
+      let dj = match base_codec::json_parse(ev.1) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(le_str_field(dj, "genesis") == Some(pgen), "person genesis")
+      debug_assert(le_int_field(dj, "length") == Some(2), "person length == 2")
+      debug_assert(le_str_field(dj, "head") == Some(station_cloud::hash_of_entry(pg1)), "person head == hash of its last entry")
+    }
+  }
+  debug_assert(saw_lock && saw_person, "moved open emits both lock (force_word) and person events")
+  told.clear()
+
+  // 4) Change ws-home moved state from `on` to `off` via body -> chain head STILL unchanged, force_word changes -> lock event emitted!
+  let (pg2, off_body) = lp_person_say(
+    "alice",
+    alice_seed,
+    pg0,
+    pg1,
+    2L,
+    "ws-home",
+    "off",
+    [],
+    Some(open_h),
+    lrp_rep("22", 16),
+  )
+  match take_person_chain(store, "alice", "ws-home", [pg0, pg1, pg2], false, (secs + 3L).to_double()) {
+    Ok(_) => ()
+    Err((_, e)) => panic(e)
+  }
+  // Look before body arrives: person length=3 emitted.
+  le.look(store, secs + 3L, collect)
+  let mut saw_p3 = false
+  for ev in told {
+    if ev.0 == "person" && ev.1.contains("\"length\":3") {
+      saw_p3 = true
+    }
+  }
+  debug_assert(saw_p3, "person length=3 emitted before body arrives")
+  told.clear()
+  // Now take off_body: person unchanged, ws-home force_word changes (on -> off) -> ONLY lock event emitted!
+  match take_lock_bodies(store, None, [off_body], (secs + 3L).to_double()) {
+    Ok((n, _)) => debug_assert(n == 1, "off body taken")
+    Err(e) => panic(e)
+  }
+  le.look(store, secs + 3L, collect)
+  debug_assert(told.length() == 1 && told[0].0 == "lock", "body changing force_word emits lock event even when chain head unchanged")
+  debug_assert(told[0].2 == "{\"workspace\":\"ws-home\"}", "force_word lock event never leaks to ws-joined")
+  told.clear()
+
+  // 5) Reset ws-home lock -> emits lock event with head: null.
+  let kfs = l3_key_fs_for(fs)
+  debug_assert(station_cloud::reset_lock("/data", fs.as_fs(), secs + 4L, key_fs=Some(kfs)), "home reset_lock succeeds")
+  let _ = store.reload_lock_if_changed((secs + 4L).to_double())
+  le.look(store, secs + 4L, collect)
+  debug_assert(told.length() == 1 && told[0].0 == "lock", "reset emits lock event")
+  let dj_r = match base_codec::json_parse(told[0].1) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(le_is_null_field(dj_r, "head"), "reset lock event carries head: null")
+}
+
+test "GET /lock and GET /lock/person serves 1:1 parity with Node (including rootout, told, unconditional builds) and Plane MemberQueue push" {
+  let st_seed = lp_seed(1131)
+  let st_id = lp_pub_hex(st_seed)
+  let (_, store) = le_store_two_ws(st_seed, st_id)
+  let secs = 1700000200L
+  let plane = lrp_plane(store, st_seed, st_id)
+  let q = MemberQueue::new()
+  plane.install_members(q, 0L)
+  plane.members.lock_events.seed(store, secs)
+  let alice_seed = lp_seed(1132)
+  let alice_pub = lp_pub_hex(alice_seed)
+  let v_home = lrp_viewer("ws-home", "alice", "owner", alice_pub, home=true)
+
+  // 1) Unpinned GET /lock: exact 12 Node serves entries AND unconditional builds object!
+  let (st_unpinned, body_unpinned) = plane.lock_route(v_home, "GET", "", "", secs * 1000L, secs)
+  debug_assert(st_unpinned == 200, "unpinned GET /lock == 200")
+  let s_unpinned = le_serves_list(body_unpinned)
+  let expected_lock = ["person", "devices", "device-keys", "told", "forks", "bodies", "logs", "builds", "carried", "bind", "rootout", "heads"]
+  debug_assert(s_unpinned == expected_lock, "unpinned GET /lock serves exact 1:1 with Node")
+  let ju = match base_codec::json_parse(body_unpinned) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(base_codec::json_get(ju, "builds").is_some(), "unpinned GET /lock includes unconditional builds")
+
+  // 2) GET /lock/person: exact 6 Node serves entries!
+  let (st_person, body_person) = plane.lock_person_route(v_home, "GET", "", secs)
+  debug_assert(st_person == 200, "GET /lock/person == 200")
+  let s_person = le_serves_list(body_person)
+  let expected_person = ["logs", "builds", "carried", "bind", "rootout", "device-keys"]
+  debug_assert(s_person == expected_person, "GET /lock/person serves exact 1:1 with Node")
+
+  // 3) POST /lock (pin) + POST /lock (extend) before draining coalesce in MemberQueue keeping ONLY the latest seq: 1!
+  let g0 = lrp_genesis(
+    "ws-home",
+    [lrp_member_j("alice", "owner")],
+    [lrp_device_j(alice_pub, "alice", "ed25519:" + alice_pub)],
+    [st_id],
+    alice_seed,
+  )
+  let post0 = base_codec::json_stringify(base_codec::json_obj([("entries", base_codec::json_arr([station_rules_bridge::form_to_base(g0)]))]))
+  let (st_p0, _) = plane.lock_route(v_home, "POST", "", post0, secs * 1000L, secs)
+  debug_assert(st_p0 == 200, "POST /lock pin == 200")
+
+  let e1 = l3_sign_ws_entry(
+    "ws-home",
+    1L,
+    Some(station_cloud::hash_of_entry(g0)),
+    "member",
+    form::Json::Obj([("sub", form::Json::Str("bob")), ("email", form::Json::Str("bob@example.com")), ("role", form::Json::Str("member"))]),
+    alice_seed,
+  )
+  let post1 = base_codec::json_stringify(base_codec::json_obj([("entries", base_codec::json_arr([station_rules_bridge::form_to_base(e1)]))]))
+  let (st_p1, _) = plane.lock_route(v_home, "POST", "", post1, (secs + 1L) * 1000L, secs + 1L)
+  debug_assert(st_p1 == 200, "POST /lock extend == 200")
+
+  let evs = le_drain_told(q)
+  debug_assert(evs.length() == 1, "two consecutive POST /lock updates coalesce into 1 MemberQueue item, got " + evs.length().to_string())
+  debug_assert(evs[0].0 == "lock", "coalesced event is lock")
+  debug_assert(evs[0].1.contains("\"seq\":1"), "coalesced lock event carries latest seq 1: " + evs[0].1)
+
+  // 4) Pinned GET /lock includes "rootout" (lock-root-out.test.ts:191) and "told".
+  let (st_pinned, body_pinned) = plane.lock_route(v_home, "GET", "", "", (secs + 1L) * 1000L, secs + 1L)
+  debug_assert(st_pinned == 200, "pinned GET /lock == 200")
+  let s_pinned = le_serves_list(body_pinned)
+  debug_assert(s_pinned.contains("rootout") && s_pinned.contains("told"), "pinned GET /lock serves rootout and told")
+
+  // 5) POST /lock/person enqueues person ToldTo targeting subs:["alice"].
+  let pg0 = lp_person_genesis("alice", alice_seed, "alice")
+  let pgen = station_cloud::hash_of_entry(pg0)
+  let post_p = base_codec::json_stringify(base_codec::json_obj([("chain", base_codec::json_arr([station_rules_bridge::form_to_base(pg0)]))]))
+  let (st_pp, _) = plane.lock_person_route(v_home, "POST", post_p, secs + 2L)
+  debug_assert(st_pp == 200, "POST /lock/person == 200")
+  let pevs = le_drain_told(q)
+  debug_assert(pevs.length() == 1 && pevs[0].0 == "person", "POST /lock/person emits person event")
+  debug_assert(pevs[0].2 == "{\"subs\":[\"alice\"]}", "person event scoped to subs:[alice]")
+  debug_assert(pevs[0].3 == "person\u{0}" + pgen, "person event key")
+}
+
+test "R2 regressions: joined CLI reset reload, POST /lock/person partial-write event, join_completed baseline, moved email force_word" {
+  let st_seed = lp_seed(1141)
+  let st_id = lp_pub_hex(st_seed)
+  let (fs, store) = le_store_two_ws(st_seed, st_id)
+  let secs = 1700000300L
+  let plane = lrp_plane(store, st_seed, st_id)
+  let q = MemberQueue::new()
+  plane.install_members(q, 0L)
+  plane.members.lock_events.seed(store, secs)
+
+  let alice_seed = lp_seed(1142)
+  let alice_pub = lp_pub_hex(alice_seed)
+  let v_joined = lrp_viewer("ws-joined", "alice", "owner", alice_pub, home=false)
+  let v_home = lrp_viewer("ws-home", "alice", "owner", alice_pub, home=true)
+
+  // 1) Pin ws-joined, drain event, then CLI reset_lock on ws-joined -> GET /lock detects joined lock change,
+  //    returns head: null + reset receipt, AND pushes event: lock (head: null) scoped to ws-joined!
+  let gj0 = lrp_genesis(
+    "ws-joined",
+    [lrp_member_j("alice", "owner")],
+    [lrp_device_j(alice_pub, "alice", "ed25519:" + alice_pub)],
+    [st_id],
+    alice_seed,
+  )
+  let post_j = base_codec::json_stringify(base_codec::json_obj([("entries", base_codec::json_arr([station_rules_bridge::form_to_base(gj0)]))]))
+  let (st_pj, _) = plane.lock_route(v_joined, "POST", "", post_j, secs * 1000L, secs)
+  debug_assert(st_pj == 200, "ws-joined POST /lock pin == 200")
+  let _ = le_drain_told(q)
+
+  match station_cloud::name_joined_lock("/data", fs.as_fs(), "ws-joined", lrp_rep("aa", 32), true, secs + 1L, key=Some(plane.client.key)) {
+    Ok(r) => debug_assert(r == "set aside", "ws-joined CLI reset sets aside joined lock: " + r)
+    Err(e) => panic(e)
+  }
+  // Clear pending file so ws-joined stays in full_memberships (plain CLI reset without pending hash).
+  fs.files.remove("/data/mesh/locks/ws-joined.pending.json")
+  let (st_gj, body_gj) = plane.lock_route(v_joined, "GET", "", "", (secs + 1L) * 1000L, secs + 1L)
+  debug_assert(st_gj == 200, "ws-joined GET /lock after CLI reset == 200")
+  let gj_json = match base_codec::json_parse(body_gj) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(le_is_null_field(gj_json, "head"), "ws-joined GET /lock after CLI reset has head: null")
+  debug_assert(base_codec::json_get(gj_json, "reset").is_some(), "ws-joined GET /lock after CLI reset includes reset receipt")
+  let evs_j = le_drain_told(q)
+  debug_assert(evs_j.length() == 1 && evs_j[0].0 == "lock", "ws-joined CLI reset emits lock event")
+  debug_assert(evs_j[0].2 == "{\"workspace\":\"ws-joined\"}", "ws-joined reset event scoped to ws-joined")
+  let dj_j = match base_codec::json_parse(evs_j[0].1) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(le_is_null_field(dj_j, "head"), "ws-joined reset event carries head: null")
+
+  // 2) POST /lock/person partial success: person chain saves, body write fails with FaultFs -> 500 AND still emits person event!
+  let gh0 = lrp_genesis(
+    "ws-home",
+    [lrp_member_j("alice", "owner")],
+    [lrp_device_j(alice_pub, "alice", "ed25519:" + alice_pub)],
+    [st_id],
+    alice_seed,
+  )
+  let pg0 = lp_person_genesis("alice", alice_seed, "alice")
+  let pgen = station_cloud::hash_of_entry(pg0)
+  let e_moved = l3_sign_ws_entry(
+    "ws-home",
+    1L,
+    Some(station_cloud::hash_of_entry(gh0)),
+    "moved",
+    form::Json::Obj([("root", form::Json::Str(pgen))]),
+    alice_seed,
+  )
+  match store.keep_lock([gh0, e_moved], Some((secs + 2L).to_double()), ws=None, fork=false) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  plane.members_changed(secs + 2L)
+  let _ = le_drain_told(q)
+
+  let (pg1, open_body) = lp_person_say(
+    "alice",
+    alice_seed,
+    pg0,
+    pg0,
+    1L,
+    "ws-home",
+    "open",
+    [
+      ("origins", form::Json::Arr([form::Json::Str("https://stillfail.test")])),
+      ("rp_id", form::Json::Str("stillfail.test")),
+      ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])),
+      ("email", form::Json::Str("alice@example.com")),
+    ],
+    None,
+    lrp_rep("33", 16),
+  )
+  let open_h = match station_rules_bridge::body_hash(open_body) { Some(h) => h; None => panic("open_h") }
+  fs.fail_suffix = ".bodies.json"
+  let post_partial = base_codec::json_stringify(base_codec::json_obj([
+    ("chain", base_codec::json_arr([station_rules_bridge::form_to_base(pg0), station_rules_bridge::form_to_base(pg1)])),
+    ("bodies", base_codec::json_arr([station_rules_bridge::form_to_base(open_body)])),
+  ]))
+  let (st_part, _) = plane.lock_person_route(v_home, "POST", post_partial, secs + 3L)
+  fs.fail_suffix = ""
+  debug_assert(st_part == 500, "body write failure returns 500")
+  let evs_part = le_drain_told(q)
+  let mut saw_partial_person = false
+  for ev in evs_part {
+    if ev.0 == "person" && ev.2 == "{\"subs\":[\"alice\"]}" && ev.1.contains("\"length\":2") {
+      saw_partial_person = true
+    }
+  }
+  debug_assert(saw_partial_person, "partial-success POST /lock/person still emits person event before returning 500")
+
+  // 3) Moved workspace member email-only change changes force_word and emits event: lock!
+  match take_lock_bodies(store, None, [open_body], (secs + 3L).to_double()) {
+    Ok((n, _)) => debug_assert(n == 1, "open_body taken")
+    Err(e) => panic(e)
+  }
+  let bob_seed = lp_seed(1143)
+  let bob_pg0 = lp_person_genesis("bob", bob_seed, "bob")
+  let bob_pgen = station_cloud::hash_of_entry(bob_pg0)
+  let (pg2, bob_body1) = lp_person_say(
+    "alice",
+    alice_seed,
+    pg0,
+    pg1,
+    2L,
+    "ws-home",
+    "member",
+    [
+      ("sub", form::Json::Str("bob")),
+      ("email", form::Json::Str("bob1@example.com")),
+      ("lock", form::Json::Str(bob_pgen)),
+      ("role", form::Json::Str("member")),
+    ],
+    Some(open_h),
+    lrp_rep("44", 16),
+  )
+  let bob1_h = match station_rules_bridge::body_hash(bob_body1) { Some(h) => h; None => panic("bob1_h") }
+  match take_person_chain(store, "alice", "ws-home", [pg0, pg1, pg2], false, (secs + 3L).to_double()) {
+    Ok(_) => ()
+    Err((_, e)) => panic(e)
+  }
+  match take_lock_bodies(store, None, [bob_body1], (secs + 3L).to_double()) {
+    Ok((n, _)) => debug_assert(n == 1, "bob_body1 taken")
+    Err(e) => panic(e)
+  }
+  plane.members_changed(secs + 3L)
+  let _ = le_drain_told(q)
+
+  // Replace bob's admit with the same (sub, role, lock) and ONLY a new email -> force_word changes -> lock event!
+  let (pg3, bob_rm) = lp_person_say(
+    "alice",
+    alice_seed,
+    pg0,
+    pg2,
+    3L,
+    "ws-home",
+    "member.remove",
+    [
+      ("sub", form::Json::Str("bob")),
+      ("cancels", form::Json::Arr([form::Json::Str(bob1_h)])),
+    ],
+    Some(bob1_h),
+    lrp_rep("55", 16),
+  )
+  let bob_rm_h = match station_rules_bridge::body_hash(bob_rm) { Some(h) => h; None => panic("bob_rm_h") }
+  let (pg4, bob_body2) = lp_person_say(
+    "alice",
+    alice_seed,
+    pg0,
+    pg3,
+    4L,
+    "ws-home",
+    "member",
+    [
+      ("sub", form::Json::Str("bob")),
+      ("email", form::Json::Str("bob2@example.com")),
+      ("lock", form::Json::Str(bob_pgen)),
+      ("role", form::Json::Str("member")),
+    ],
+    Some(bob_rm_h),
+    lrp_rep("66", 16),
+  )
+  match take_person_chain(store, "alice", "ws-home", [pg0, pg1, pg2, pg3, pg4], false, (secs + 4L).to_double()) {
+    Ok(_) => ()
+    Err((_, e)) => panic(e)
+  }
+  plane.members_changed(secs + 4L)
+  let _ = le_drain_told(q)
+  match take_lock_bodies(store, None, [bob_rm, bob_body2], (secs + 4L).to_double()) {
+    Ok((n, _)) => debug_assert(n == 2, "bob_rm + bob_body2 taken")
+    Err(e) => panic(e)
+  }
+  plane.members_changed(secs + 4L)
+  let evs_email = le_drain_told(q)
+  debug_assert(evs_email.length() == 1 && evs_email[0].0 == "lock", "member email-only change in moved workspace emits lock event")
+  debug_assert(evs_email[0].2 == "{\"workspace\":\"ws-home\"}", "email-only lock event scoped to ws-home")
+
+  // 4) join_completed baseline: newly joined workspace ws-new gets baseline via reload_state_if_changed + members_changed,
+  //    so its very first pin reliably emits event: lock!
+  let cloud_with_new = base_codec::json_stringify(base_codec::json_obj([
+    ("origin", base_codec::json_str("https://app.still.fail")),
+    ("station", base_codec::json_str(st_id)),
+    ("workspace", base_codec::json_str("ws-home")),
+    ("workspaceName", base_codec::json_str("Home")),
+    ("name", base_codec::json_str("s1")),
+    ("peers", base_codec::json_arr([])),
+    ("joined", base_codec::json_arr([
+      base_codec::json_obj([
+        ("workspace", base_codec::json_str("ws-joined")),
+        ("workspaceName", base_codec::json_str("Joined")),
+        ("name", base_codec::json_str("s1")),
+        ("peers", base_codec::json_arr([])),
+      ]),
+      base_codec::json_obj([
+        ("workspace", base_codec::json_str("ws-new")),
+        ("workspaceName", base_codec::json_str("New")),
+        ("name", base_codec::json_str("s1")),
+        ("peers", base_codec::json_arr([])),
+      ]),
+    ])),
+  ]))
+  fs.files.set("/data/mesh/cloud.json", cloud_with_new)
+  debug_assert(store.reload_state_if_changed(), "reload_state_if_changed picks up ws-new")
+  plane.members_changed(secs + 5L)
+  let _ = le_drain_told(q)
+  let g_new = lrp_genesis(
+    "ws-new",
+    [lrp_member_j("alice", "owner")],
+    [lrp_device_j(alice_pub, "alice", "ed25519:" + alice_pub)],
+    [st_id],
+    alice_seed,
+  )
+  let v_new = lrp_viewer("ws-new", "alice", "owner", alice_pub, home=false)
+  let post_new = base_codec::json_stringify(base_codec::json_obj([("entries", base_codec::json_arr([station_rules_bridge::form_to_base(g_new)]))]))
+  let (st_pnew, _) = plane.lock_route(v_new, "POST", "", post_new, (secs + 6L) * 1000L, secs + 6L)
+  debug_assert(st_pnew == 200, "ws-new first pin POST /lock == 200")
+  let evs_new = le_drain_told(q)
+  debug_assert(evs_new.length() == 1 && evs_new[0].0 == "lock", "very first pin on newly joined ws-new emits lock event")
+  debug_assert(evs_new[0].2 == "{\"workspace\":\"ws-new\"}", "ws-new first pin scoped to ws-new")
+}
+
+test "R3 P1: reload_lock_if_changed 3-state fail-closed EIO -> broken lock denies admission -> recovery with identical bytes restores admission (home & joined)" {
+  let st_seed = lp_seed(1151)
+  let st_id = lp_pub_hex(st_seed)
+  let (fs, store) = le_store_two_ws(st_seed, st_id)
+  let secs = 1700000400L
+  let plane = lrp_plane(store, st_seed, st_id)
+  let q = MemberQueue::new()
+  plane.install_members(q, 0L)
+  plane.members.lock_events.seed(store, secs)
+
+  let alice_seed = lp_seed(1152)
+  let alice_pub = lp_pub_hex(alice_seed)
+  let g_home = lrp_genesis(
+    "ws-home",
+    [lrp_member_j("alice", "owner")],
+    [lrp_device_j(alice_pub, "alice", "ed25519:" + alice_pub)],
+    [st_id],
+    alice_seed,
+  )
+  let g_joined = lrp_genesis(
+    "ws-joined",
+    [lrp_member_j("alice", "owner")],
+    [lrp_device_j(alice_pub, "alice", "ed25519:" + alice_pub)],
+    [st_id],
+    alice_seed,
+  )
+  match store.keep_lock([g_home], Some(secs.to_double()), ws=None, fork=false) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match store.keep_lock([g_joined], Some(secs.to_double()), ws=Some("ws-joined"), fork=false) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  plane.members_changed(secs)
+  let _ = le_drain_told(q)
+
+  let lc = station_rules_bridge::lock_crypto()
+  let check_admit = fn(ws_opt : Option[String]) -> Bool {
+    match store.locked(secs.to_double(), ws=ws_opt) {
+      Some(eff) => match eff.state {
+        Some(st) => lock::admit(st, "alice", alice_pub, None, None, secs.to_double(), lc) is Ok(_)
+        None => false
+      }
+      None => true
+    }
+  }
+
+  // ── Joined workspace 3-phase EIO test ──
+  // Phase 1: normal read -> admission allowed, reload unchanged.
+  debug_assert(check_admit(Some("ws-joined")), "joined Phase 1: normal admission passes")
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "joined Phase 1: unchanged reload returns false")
+
+  // Phase 2: sustained EIO on locks/ws-joined.json -> first reload transitions to broken lock & denies admission;
+  //          second reload returns false (no duplicate notification spam).
+  fs.fail_read_suffix = "ws-joined.json"
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "joined Phase 2: first EIO reload returns true")
+  plane.lock_reloaded(secs * 1000L, secs)
+  match store.chain(ws=Some("ws-joined")) {
+    Some(kl) => debug_assert(kl.state is None, "joined Phase 2: broken lock has state == None")
+    None => panic("joined Phase 2: expected broken lock, got None")
+  }
+  debug_assert(!check_admit(Some("ws-joined")), "joined Phase 2: admission DENIED on broken lock")
+  let evs_j_eio = le_drain_told(q)
+  debug_assert(evs_j_eio.length() == 1 && evs_j_eio[0].0 == "lock", "joined Phase 2: emits lock event once on transition to broken")
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "joined Phase 2: sustained EIO does not repeat reload/notify")
+
+  // Phase 3: clear EIO (exact same bytes on disk as Phase 1) -> reload detects recovery from ReadErr and restores admission!
+  fs.fail_read_suffix = ""
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "joined Phase 3: recovery from ReadErr returns true even with identical bytes")
+  plane.lock_reloaded(secs * 1000L, secs)
+  debug_assert(check_admit(Some("ws-joined")), "joined Phase 3: normal admission RESTORED")
+  let evs_j_rec = le_drain_told(q)
+  debug_assert(evs_j_rec.length() == 1 && evs_j_rec[0].0 == "lock", "joined Phase 3: recovery emits lock event")
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "joined Phase 3: steady-state reload returns false")
+
+  // ── Home workspace 3-phase EIO test ──
+  // Phase 1: normal read -> admission allowed.
+  debug_assert(check_admit(None), "home Phase 1: normal admission passes")
+
+  // Phase 2: sustained EIO on lock.json -> first reload transitions to broken lock & denies admission; second returns false.
+  fs.fail_read_suffix = "/lock.json"
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "home Phase 2: first EIO reload returns true")
+  plane.lock_reloaded(secs * 1000L, secs)
+  match store.chain(ws=None) {
+    Some(kl) => debug_assert(kl.state is None, "home Phase 2: broken lock has state == None")
+    None => panic("home Phase 2: expected broken lock, got None")
+  }
+  debug_assert(!check_admit(None), "home Phase 2: admission DENIED on broken lock")
+  let _ = le_drain_told(q)
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "home Phase 2: sustained EIO does not repeat reload/notify")
+
+  // Phase 3: clear EIO (exact same bytes on disk as Phase 1) -> reload detects recovery from ReadErr and restores admission!
+  fs.fail_read_suffix = ""
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "home Phase 3: recovery from ReadErr returns true even with identical bytes")
+  plane.lock_reloaded(secs * 1000L, secs)
+  debug_assert(check_admit(None), "home Phase 3: normal admission RESTORED")
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "home Phase 3: steady-state reload returns false")
+
+  // ── R4 P1: Intermittent recovery via lock_of interleaved with reload_lock_if_changed (home & joined) ──
+  // A) Joined: EIO -> reload (broken) -> transient clear + lock_of recovers cache -> re-EIO -> reload MUST return true & deny!
+  fs.fail_read_suffix = "ws-joined.json"
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "joined R4: initial EIO reload returns true")
+  debug_assert(!check_admit(Some("ws-joined")), "joined R4: admission denied on EIO")
+  // Transient recovery observed by lock_of BEFORE reload_lock_if_changed runs:
+  fs.fail_read_suffix = ""
+  debug_assert(check_admit(Some("ws-joined")), "joined R4: transient lock_of observes recovered healthy lock")
+  // Disk enters sustained EIO again before reload runs:
+  fs.fail_read_suffix = "ws-joined.json"
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "joined R4: re-EIO after transient lock_of recovery MUST return true")
+  plane.lock_reloaded(secs * 1000L, secs)
+  debug_assert(!check_admit(Some("ws-joined")), "joined R4: final admission DENIED (broken) after re-EIO")
+  // Now clear EIO, observe recovery via lock_of FIRST while disk stays healthy -> reload MUST still return true (never swallow recovery)!
+  fs.fail_read_suffix = ""
+  debug_assert(check_admit(Some("ws-joined")), "joined R4: lock_of observes healthy recovery")
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "joined R4: reload after lock_of recovery MUST still return true")
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "joined R4: steady-state reload returns false")
+
+  // B) Home: exact same interleaving (EIO -> transient lock_of recovery -> re-EIO -> reload fails closed; then recovery not swallowed)
+  fs.fail_read_suffix = "/lock.json"
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "home R4: initial EIO reload returns true")
+  debug_assert(!check_admit(None), "home R4: admission denied on EIO")
+  fs.fail_read_suffix = ""
+  debug_assert(check_admit(None), "home R4: transient lock_of observes recovered healthy lock")
+  fs.fail_read_suffix = "/lock.json"
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "home R4: re-EIO after transient lock_of recovery MUST return true")
+  plane.lock_reloaded(secs * 1000L, secs)
+  debug_assert(!check_admit(None), "home R4: final admission DENIED (broken) after re-EIO")
+  fs.fail_read_suffix = ""
+  debug_assert(check_admit(None), "home R4: lock_of observes healthy recovery")
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "home R4: reload after lock_of recovery MUST still return true")
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "home R4: steady-state reload returns false")
+
+  // ── R5 P1: Identical corrupt JSON interleaving via lock_of (home & joined) ──
+  // A) Joined: valid -> corrupt JSON (reload true, deny) -> transient valid + lock_of recovers cache ->
+  //    exact same corrupt JSON written back -> reload MUST return true & deny -> steady-state reload returns false!
+  let joined_path = "/data/mesh/locks/ws-joined.json"
+  let valid_joined_raw = match fs.files.get(joined_path) { Some(t) => t; None => panic("missing valid joined lock") }
+  let corrupt_json = "{corrupt-lock-json"
+  debug_assert(check_admit(Some("ws-joined")), "joined R5: normal admission passes")
+  fs.files.set(joined_path, corrupt_json)
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "joined R5: corrupt JSON reload returns true")
+  debug_assert(!check_admit(Some("ws-joined")), "joined R5: admission denied on corrupt JSON")
+  fs.files.set(joined_path, valid_joined_raw)
+  debug_assert(check_admit(Some("ws-joined")), "joined R5: transient lock_of observes recovered healthy lock")
+  fs.files.set(joined_path, corrupt_json)
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "joined R5: identical corrupt JSON after lock_of recovery MUST return true")
+  plane.lock_reloaded(secs * 1000L, secs)
+  debug_assert(!check_admit(Some("ws-joined")), "joined R5: final admission DENIED (broken) on identical corrupt JSON")
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "joined R5: steady-state corrupt JSON reload returns false (no spam)")
+  fs.files.set(joined_path, valid_joined_raw)
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "joined R5: recovery from corrupt JSON returns true")
+  debug_assert(check_admit(Some("ws-joined")), "joined R5: admission restored")
+
+  // B) Home: exact same identical corrupt JSON interleaving!
+  let home_path = "/data/mesh/lock.json"
+  let valid_home_raw = match fs.files.get(home_path) { Some(t) => t; None => panic("missing valid home lock") }
+  debug_assert(check_admit(None), "home R5: normal admission passes")
+  fs.files.set(home_path, corrupt_json)
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "home R5: corrupt JSON reload returns true")
+  debug_assert(!check_admit(None), "home R5: admission denied on corrupt JSON")
+  fs.files.set(home_path, valid_home_raw)
+  debug_assert(check_admit(None), "home R5: transient lock_of observes recovered healthy lock")
+  fs.files.set(home_path, corrupt_json)
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "home R5: identical corrupt JSON after lock_of recovery MUST return true")
+  plane.lock_reloaded(secs * 1000L, secs)
+  debug_assert(!check_admit(None), "home R5: final admission DENIED (broken) on identical corrupt JSON")
+  debug_assert(!store.reload_lock_if_changed(secs.to_double()), "home R5: steady-state corrupt JSON reload returns false (no spam)")
+  fs.files.set(home_path, valid_home_raw)
+  debug_assert(store.reload_lock_if_changed(secs.to_double()), "home R5: recovery from corrupt JSON returns true")
+  debug_assert(check_admit(None), "home R5: admission restored")
+}

@@ -409,11 +409,34 @@ function fit(v: unknown, ty: Ty): unknown {
   // (one a view shaped as another struct: made as this one once, kept as it went out)
   const other = shaped.has(obj);
   const out: Record<string, unknown> = {};
-  for (const f of shape.fields) {
+  for (let i = 0; i < shape.fields.length; i++) {
+    const f = shape.fields[i]!;
+    const fty = f.ty;
     let value: unknown;
-    if (has.call(obj, f.name)) value = fit(obj[f.name], f.ty);
-    else if (f.default || shape.default) value = defaultOf(f.ty);
-    else if (typeof f.ty === "object" && "opt" in f.ty) value = null;
+    if (has.call(obj, f.name)) {
+      const raw = obj[f.name];
+      if (fty === "String") {
+        if (typeof raw !== "string") throw MISFIT;
+        value = raw;
+      } else if (fty === "bool") {
+        if (typeof raw !== "boolean") throw MISFIT;
+        value = raw;
+      } else if (typeof fty === "object" && "opt" in fty) {
+        if (raw === null || raw === undefined) value = null;
+        else if (fty.opt === "String") {
+          if (typeof raw !== "string") throw MISFIT;
+          value = raw;
+        } else if (fty.opt === "bool") {
+          if (typeof raw !== "boolean") throw MISFIT;
+          value = raw;
+        } else {
+          value = fit(raw, fty.opt);
+        }
+      } else {
+        value = fit(raw, fty);
+      }
+    } else if (f.default || shape.default) value = defaultOf(fty);
+    else if (typeof fty === "object" && "opt" in fty) value = null;
     else throw MISFIT;
     if (value === null && f.skipNone) continue;
     out[f.name] = value;

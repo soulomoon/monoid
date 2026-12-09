@@ -1,0 +1,285 @@
+// Seeded chaos over a real `StationEvents` `/events` loop: a scripted station serves numbered events split at random
+// byte boundaries (bursts past the slice limit included), streams end or fail, opens fail, old streams keep talking,
+// the serving link is swapped, wakes and freezes come and the clock jumps. Checked with panics (kept under --release):
+// the cursor never goes back nor past what was served, a stream the core let go of never moves it, and once the
+// station is healthy again the stream comes back and catches up without looping.
+import "effect"
+import "outbox"
+
+let CE_WS : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+struct CeStream {
+  no : Int
+  path : String
+  since : Int
+  on_chunk : (Bytes) -> Unit
+  k : (effect::Exit[Unit]) -> Unit
+  mut ended : Bool
+  mut next_id : Int
+  pieces : Array[Bytes]
+  // where each event written ends among the stream's bytes, and its id; how many bytes were written and handed over
+  ends : Array[(Int, Int)]
+  mut written : Int
+  mut handed : Int
+}
+
+struct Ce {
+  rt : effect::Runtime
+  ev : StationEvents
+  streams : Array[CeStream]
+  violations : Array[String]
+  wall : Array[Int64]
+  link_uid : Array[Int]
+  mut served : Int
+  mut prev_cursor : Int
+  mut wakes : Int
+  log : Array[String]
+}
+
+fn ce_since(path : String) -> Int {
+  let at = path.index_of("since=")
+  if at < 0 { return 0 }
+  let rest = path.slice(at + 6, path.length())
+  let end = rest.index_of("&")
+  let text = if end < 0 { rest } else { rest.slice(0, end) }
+  ce_num(text)
+}
+
+fn ce_num(text : String) -> Int {
+  if text.length() == 0 { return -1 }
+  let mut n = 0
+  let bs = text.to_bytes()
+  for i in 0..<bs.length() {
+    let d = bs[i].to_int() - 48
+    if d < 0 || d > 9 { return -1 }
+    n = n * 10 + d
+  }
+  n
+}
+
+fn ce_cursor(ev : StationEvents) -> Int {
+  match ev.last_event_id {
+    Some(id) => ce_num(id)
+    None => 0
+  }
+}
+
+fn Ce::new(seed : Int) -> Ce {
+  let rt = effect::Runtime::new_seeded(seed)
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-chaos-events") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let streams : Array[CeStream] = []
+  let tr = StationTransport::{
+    request_k: fn(_ : String, _ : String, _ : Array[(String, String)], _ : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: Bytes::new(0) }))
+    },
+    stream_k: fn(path : String, _ : Array[(String, String)], on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      let since = ce_since(path)
+      streams.push(CeStream::{ no: streams.length(), path, since, on_chunk, k, ended: false, next_id: since + 1, pieces: [], ends: [], written: 0, handed: 0 })
+    },
+  }
+  let ev = StationEvents::new(CE_WS, CE_WS + "/st1", db, outbox::FrameOutbox::new(fn() -> Unit {}), tr)
+  let link_uid = [1]
+  ev.set_serving_link_getter(Some(fn() -> (Int, Int64) { (link_uid[0], 1L) }))
+  let wall : Array[Int64] = [0L]
+  ev.set_wall_clock(fn() -> Int64 { rt.now() + wall[0] })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  Ce::{ rt, ev, streams, violations: [], wall, link_uid, served: 0, prev_cursor: 0, wakes: 0, log: [] }
+}
+
+fn Ce::check(self : Ce, what : String) -> Unit {
+  let c = ce_cursor(self.ev)
+  if c < 0 { self.violations.push(what + ": unreadable cursor") }
+  if c < self.prev_cursor { self.violations.push(what + ": cursor went back " + self.prev_cursor.to_string() + " -> " + c.to_string()) }
+  if c > self.served { self.violations.push(what + ": cursor " + c.to_string() + " past served " + self.served.to_string()) }
+  self.prev_cursor = c
+  for s in self.streams {
+    if s.since > self.served { self.violations.push("stream " + s.no.to_string() + " asked since=" + s.since.to_string() + " never served") }
+  }
+}
+
+fn Ce::latest(self : Ce) -> Option[CeStream] {
+  if self.streams.length() == 0 { None } else { Some(self.streams[self.streams.length() - 1]) }
+}
+
+/// Queues `n` numbered events on `s`, cut into pieces at random byte boundaries.
+fn Ce::queue_events(self : Ce, s : CeStream, n : Int) -> Unit {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    let id = s.next_id
+    s.next_id += 1
+    // (CRLF or LF lines, multi-byte words cut anywhere by the pieces)
+    let nl = if self.rt.rng.chance(0.3) { "\r\n" } else { "\n" }
+    let ev = "event: workload" + nl + "id: " + id.to_string() + nl + "data: {\"t\":\"负载 ✓ 🚀\"}" + nl + nl
+    sb.write_string(ev)
+    s.written += ev.to_bytes().length()
+    s.ends.push((s.written, id))
+  }
+  if self.rt.rng.chance(0.2) {
+    sb.write_string(": ping\n\n")
+    s.written += 8
+  }
+  let all = sb.to_string().to_bytes()
+  let mut at = 0
+  while at < all.length() {
+    let size = if self.rt.rng.chance(0.5) { all.length() - at } else { self.rt.rng.between(1, all.length() - at) }
+    self.pieces_push(s, all.slice(at, at + size))
+    at += size
+  }
+}
+
+fn Ce::pieces_push(self : Ce, s : CeStream, b : Bytes) -> Unit {
+  ignore(self)
+  s.pieces.push(b)
+}
+
+/// Gives `s` its next piece; an event counts as served once its last byte (its blank line) is handed over.
+fn Ce::deliver(self : Ce, s : CeStream) -> Unit {
+  if s.ended || s.pieces.length() == 0 { return }
+  let b = s.pieces[0]
+  let rest : Array[Bytes] = []
+  for i in 1..<s.pieces.length() { rest.push(s.pieces[i]) }
+  s.pieces.clear()
+  for r in rest { s.pieces.push(r) }
+  s.handed += b.length()
+  for e in s.ends {
+    if e.0 <= s.handed && e.1 < 1000000 && e.1 > self.served { self.served = e.1 }
+  }
+  let stale = match self.latest() { Some(l) => l.no != s.no; None => true }
+  let before = ce_cursor(self.ev)
+  (s.on_chunk)(b)
+  let _ = self.rt.run_ready()
+  if stale && ce_cursor(self.ev) != before {
+    self.violations.push("stream " + s.no.to_string() + " (let go of; latest " + (self.streams.length() - 1).to_string() + ") moved the cursor " + before.to_string() + " -> " + ce_cursor(self.ev).to_string())
+  }
+}
+
+fn Ce::end(self : Ce, s : CeStream, fail : Bool) -> Unit {
+  if s.ended { return }
+  s.ended = true
+  if fail { (s.k)(effect::Exit::Failed(effect::EffectError::Custom("stream reset"))) } else { (s.k)(effect::Exit::Succeeded(())) }
+  let _ = self.rt.run_ready()
+}
+
+fn Ce::step(self : Ce) -> Unit {
+  let rng = self.rt.rng
+  let roll = rng.below(100)
+  let n = self.streams.length()
+  if roll < 30 {
+    match self.latest() {
+      Some(s) => if !s.ended {
+        let count = if rng.chance(0.15) { rng.between(17, 60) } else { rng.between(1, 5) }
+        self.queue_events(s, count)
+      }
+      None => ()
+    }
+  } else if roll < 60 {
+    // any stream with something to say, the stale ones too
+    if n > 0 {
+      let s = if rng.chance(0.75) { self.streams[n - 1] } else { self.streams[rng.below(n)] }
+      if s.no != n - 1 && !s.ended && rng.chance(0.5) {
+        // a stream let go of still talking: ids no live stream serves (a commit of one shows past served)
+        if s.next_id < 1000000 { s.next_id = 1000000 + s.no * 1000 }
+        self.queue_events(s, if rng.chance(0.3) { rng.between(17, 40) } else { rng.between(1, 4) })
+      }
+      self.deliver(s)
+    }
+  } else if roll < 66 {
+    if n > 0 { self.end(self.streams[if rng.chance(0.7) { n - 1 } else { rng.below(n) }], rng.chance(0.5)) }
+  } else if roll < 80 {
+    self.rt.advance(rng.between(1, if rng.chance(0.1) { 60000 } else { 4000 }))
+  } else if roll < 84 {
+    self.wakes += 1
+    self.ev.note_wake(self.rt, self.wakes, rng.chance(0.7))
+  } else if roll < 86 {
+    // a freeze the runtime's clock did not see
+    self.wall[0] = self.wall[0] + rng.between(1000, 90000).to_int64()
+  } else if roll < 89 {
+    // the mesh replaced the link under the stream
+    self.link_uid[0] = self.link_uid[0] + 1
+  } else {
+    let _ = self.rt.run_ready()
+  }
+  let _ = self.rt.run_ready()
+  self.check("step")
+}
+
+fn ce_dump(ce : Ce) -> String {
+  let parts : Array[String] = []
+  for s in ce.streams {
+    parts.push("#" + s.no.to_string() + " since=" + s.since.to_string() + " next=" + s.next_id.to_string() + " ended=" + s.ended.to_string() + " pieces=" + s.pieces.length().to_string())
+  }
+  "cursor=" + ce_cursor(ce.ev).to_string() + " served=" + ce.served.to_string() + " t=" + ce.rt.now().to_string() + " state=" + (match ce.ev.connection_state() { ConnectionState::Connected => "connected"; ConnectionState::Connecting => "connecting"; ConnectionState::Reconnecting(d) => "reconnecting " + d.to_string(); ConnectionState::Disconnected(w) => "disconnected " + w; _ => "other" }) + " streams: " + parts.join("; ")
+}
+
+fn ce_run(seed : Int, steps : Int) -> Option[String] {
+  let ce = Ce::new(seed)
+  for _ in 0..<steps {
+    ce.step()
+    if ce.violations.length() > 0 { return Some(ce.violations.join(" | ") + "\n" + ce_dump(ce)) }
+  }
+  // Healthy from here: every piece written, the newest stream fed, ended ones opened again.
+  let opened_before = ce.streams.length()
+  let mut caught = false
+  for _ in 0..<900 {
+    match ce.latest() {
+      Some(s) => if !s.ended {
+        while s.pieces.length() > 0 { ce.deliver(s) }
+        let heard = match ce.ev.connection_state() { ConnectionState::Connected => true; _ => false }
+        if !heard || s.next_id - 1 < ce.served || ce_cursor(ce.ev) < s.next_id - 1 {
+          // (one more event so a fresh stream is heard)
+          ce.queue_events(s, 1)
+          while s.pieces.length() > 0 { ce.deliver(s) }
+        }
+        if ce_cursor(ce.ev) == ce.served && ce_cursor(ce.ev) == s.next_id - 1 {
+          match ce.ev.connection_state() {
+            ConnectionState::Connected => { caught = true; break }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    ce.rt.advance(1000)
+    ce.check("healing")
+    if ce.violations.length() > 0 { return Some(ce.violations.join(" | ") + "\n" + ce_dump(ce)) }
+  }
+  if !caught {
+    return Some("never caught up while the station was healthy for 900 s: " + ce_dump(ce))
+  }
+  let reopened = ce.streams.length() - opened_before
+  if reopened > 3 {
+    return Some("opened " + reopened.to_string() + " streams while healthy: " + ce_dump(ce))
+  }
+  // A healthy stream heard every 20 s is kept: no loop of opens.
+  let held = ce.streams.length()
+  for _ in 0..<30 {
+    match ce.latest() {
+      Some(s) => {
+        ce.queue_events(s, 1)
+        while s.pieces.length() > 0 { ce.deliver(s) }
+      }
+      None => ()
+    }
+    ce.rt.advance(20000)
+  }
+  if ce.streams.length() != held {
+    return Some("a stream heard every 20 s was opened again " + (ce.streams.length() - held).to_string() + " times: " + ce_dump(ce))
+  }
+  ce.ev.dispose()
+  let _ = ce.rt.run_ready()
+  let after = ce.streams.length()
+  ce.rt.advance(OFFLINE_RETRY_MS * 2)
+  if ce.streams.length() != after { return Some("opened a stream after dispose") }
+  if ce.violations.length() > 0 { return Some(ce.violations.join(" | ")) }
+  None
+}
+
+test "chaos station events: cursor monotonic, stale streams silent, healthy station caught up without loops" {
+  effect::for_seeds_with(40, CHAOS_SEED, fn(seed : Int) -> Option[String] { ce_run(seed, 500) })
+  effect::for_seeds_with(10, CHAOS_SEED, fn(seed : Int) -> Option[String] { ce_run(seed + 1000, 2000) })
+}

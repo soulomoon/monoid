@@ -27,9 +27,13 @@ import { LockStation } from "./lock-station.ts";
 import { grant, pipe, rig, withoutMesh } from "./lock-rig.ts";
 import { signIn } from "./helpers.ts";
 
-/// The device's clock as each test begins: thirty days past HAND_OVER_FROM, since when chains are handed over by
-/// themselves (a genesis of before counts its fourteen days from then, `mayHandOver`).
-export const T0 = HAND_OVER_FROM! + 30 * 86400;
+/// The date chains were handed over by themselves from while HAND_OVER_FROM was one (2026-11-14): no app's host hands
+/// one over now (it is null), so the worlds here that do are hosts made for tests saying `handOverAuto`.
+export const LEGACY_HAND_OVER_FROM = 1794614400;
+if (HAND_OVER_FROM !== null) throw new Error("HAND_OVER_FROM is a date again: these worlds stand for a host that never hands over by its clock");
+/// The device's clock as each test begins: thirty days past that date (a genesis of before counts its fourteen days
+/// from the genesis, `mayHandOver`).
+export const T0 = LEGACY_HAND_OVER_FROM + 30 * 86400;
 
 export const MINE = 7001;
 export const seedOf = (n: number) => {
@@ -49,11 +53,13 @@ export type Opts = {
   /// s1 an admin (s0 the owner, its genesis signer); this device on the chain with another signer; s1's log not pinned;
   /// s1 a second owner (`second`: s0 the first, its genesis signer, bound to a log of their own as the others).
   mine?: "admin" | "otherKey" | "unpinned" | "second";
-  /// Chains handed over by themselves here (`Host.handOverAuto`; off by default: they are all the same, the device's
-  /// clock past HAND_OVER_FROM).
+  /// Chains handed over by themselves here (`Host.handOverAuto`) though the device's clock is an early one.
   auto?: boolean;
-  /// The device's clock before HAND_OVER_FROM (2026-10-06), where chains are not handed over by themselves.
+  /// The device's clock an early one (2026-10-06) and chains not handed over by themselves (no `handOverAuto`); without
+  /// it the clock is T0 and the host says `handOverAuto`, as a workspace moved while HAND_OVER_FROM was a date.
   early?: boolean;
+  /// An app's own host: neither `handOverByTests` nor `handOverAuto`, whatever the clock (T0 without `early`).
+  production?: boolean;
   /// The genesis's `at` (unix seconds; 1000 by default).
   genesisAt?: number;
   /// With `second`: s0 made an admin by s1 after the bindings (the genesis's person no owner any more).
@@ -128,11 +134,11 @@ export async function setUp(o: Opts = {}) {
     const by = o.mine === "admin" ? s0.signer : o.mine === "second" ? first.app.signer : o.mine === "otherKey" ? other : null;
     return { ws: by === null ? signer.sign(e) : (signed(e as Omit<StationEntry, "sig">, by) as unknown as Entry) };
   }, (host) => {
-    // (the device's clock thirty days past HAND_OVER_FROM, T0 below: chains are handed over by themselves from it)
+    // (the device's clock at T0: chains are handed over by themselves there only as the host says `handOverAuto`)
     // (signed in again then: the account's token runs an hour from when it was signed in)
     if (o.early !== true) host.advance(T0 * 1000 - host.nowMs()), signIn(host);
-    host.handOverByTests = o.flag !== false;
-    host.handOverAuto = o.auto === true;
+    host.handOverByTests = o.production !== true && o.flag !== false;
+    host.handOverAuto = o.production !== true && (o.auto === true || o.early !== true);
     now = Math.floor(host.nowMs() / 1000);
     if (o.mine === "unpinned" || o.noLog === true) return;
     host.storage.set(`personal-lock-${hex(utf8("s1"))}`, utf8(JSON.stringify(myLog)));

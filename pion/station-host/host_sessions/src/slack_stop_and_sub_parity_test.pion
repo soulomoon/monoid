@@ -1,0 +1,110 @@
+// Parity tests for `slack-stop.test.ts:195-264` (live Date-header `local_at_ms` clock offset,
+// cross-station `build_forward_connect_event` -> `handle_remote_slack_stop_reply` `localAt` passthrough,
+// & startup queued stop race).
+
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+test "parity(slack-stop): live local and cross-station forwarded stops honor Date-header localAt and cancel startup turn" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let sk = "sl:C1:1700000000.000100"
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'sl','all','T','U1','claude','p1','/tmp','tok',100,100,'ws-1')", [base_codec::json_str(sk)]).is_ok(), "seed session")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'slack:T1','C1','1700000000.000100','T','U1',100,?1)", [base_codec::json_str(sk)]).is_ok(), "seed thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'sl',100)", [base_codec::json_str(sk)]).is_ok(), "seed membership")
+  // Turn 2 started at local_ms = 1700000020000 (station clock ahead).
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES('turn-2',?1,'message',1700000020000)", [base_codec::json_str(sk)]).is_ok(), "seed turn-2")
+
+  let owner = wt_test_owner("/tmp/sf-slack-stop")
+  let input_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let input_box = match input_r { Ok(m) => m; Err(e) => panic(e) }
+  let stop_tok = host_runtime::CancelToken::new()
+  owner.active.set(sk, Running::{
+    progress_post: false, progress_seq: 0L,
+    pending: None,
+    tried: [],
+    profile: "p1",
+    prompt: "",
+    steerable: false,
+    input: input_box,
+    unread: false, unread_threads: Map::new(),
+    held: Map::new(),
+    next_held: 1,
+    stop: stop_tok,
+    turn: "turn-2",
+    thread_id: 1L,
+    trigger_ts: "1700000000.000100", opening: false,
+  })
+
+  let mut stopped_count = 0
+  let stop_fn = fn(_k : String) -> Bool {
+    stopped_count = stopped_count + 1
+    host_runtime::cancel(stop_tok)
+    true
+  }
+
+  // 1. Local: late stop whose Date-header local_at (1700000011000) < turn-2 started_at (1700000020000) MUST NOT stop turn-2.
+  let early_ev = host_connects::ConnectInboundEvent::{
+    kind: "slack-stop",
+    connect_id: "sl",
+    workspace: "ws-1",
+    surface: "slack:T1",
+    channel: "C1",
+    thread_ts: "1700000000.000100",
+    message_ts: "1700000001.000000",
+    author: "U1",
+    text: "1700000011000",
+    attachments: None,
+    is_mention: false,
+    bind_runtime: "claude",
+    bind_profile: "p1",
+    explicit_runtime: "",
+    explicit_model: "",
+    ack: None,
+    files_json: "",
+    quoted: "",
+    from_bot: false,
+  }
+  debug_assert(apply_slack_stop_in_db(db, owner, early_ev, "ws-1", stop_fn), "early local stop ACKed")
+  debug_assert(stopped_count == 0 && !host_runtime::cancelled(stop_tok), "early local_at stop does not interrupt later turn-2")
+
+  // 2. Cross-station forward: build_forward_connect_event preserves localAt (not null!), and
+  // handle_remote_slack_stop_reply enforces local_at_ms on the receiving station!
+  let entry = host_connects::LiveConnectConfig::{
+    id: "sl", name: "sl", bot_name: "Bot", kind: "slack", workspace: "ws-1", enabled: true,
+    hub_transfer_pending: false, mode: "socket", require_mention: true, bind_json: base_codec::json_obj([]),
+    bind_runtime: "claude", bind_profile: "p1", slack_app_token: "", slack_bot_token: "",
+    feishu_app_id: "", feishu_app_secret: "", feishu_domain: "", feishu_threads: false,
+    feishu_direct_threads: false, feishu_bot_open_id: "", comma_server: "", comma_token: "",
+    comma_product: "", comma_tenant_name: "", comma_group_name: "", group_server: "",
+    group_relays: [], group_ips: [], group_key: "", group_code: "", group_bound: "",
+    group_bot_name: "", group_member_id: "", group_name: "", weixin_bot_token: "",
+    weixin_bot_id: "", weixin_user_id: "", weixin_base_url: "", weixin_cdn_base_url: "",
+    weixin_route_tag: "", weixin_bot_name: "", weixin_binding_id: "", owner_email: "",
+    starts_on: None, starts_on_stations: None, starts_on_auto: false,
+  }
+  let fwd_early = build_forward_connect_event("st-sender", "ws-1", entry, "UBOT", early_ev)
+  let fwd_ev_obj = prop(fwd_early, "event")
+  let fwd_lat = match prop(fwd_ev_obj, "localAt") {
+    Num(n, _) => Some(n.to_int64())
+    _ => None
+  }
+  debug_assert(fwd_lat == Some(1700000011000L), "build_forward_connect_event must forward non-null localAt")
+  let r_remote_early = handle_remote_slack_stop_reply(db, owner, "sl", "slack:T1", "C1", "1700000000.000100", "1700000002.000000", "ws-1", "ws-1", stop_fn, local_at_override=fwd_lat)
+  debug_assert(r_remote_early.is_ok(), "remote early stop ACKed")
+  debug_assert(stopped_count == 0 && !host_runtime::cancelled(stop_tok), "remote early localAt stop must not interrupt later turn-2")
+
+  // 3. Real stop during runtime startup (steerable=false, localAt >= turn-2 started_at): interrupts turn-2.
+  let live_ev = host_connects::ConnectInboundEvent::{ ..early_ev, message_ts: "1700000015.000000", text: "1700000025000" }
+  let fwd_live = build_forward_connect_event("st-sender", "ws-1", entry, "UBOT", live_ev)
+  let fwd_live_lat = match prop(prop(fwd_live, "event"), "localAt") { Num(n, _) => Some(n.to_int64()); _ => None }
+  debug_assert(fwd_live_lat == Some(1700000025000L), "live forwarded localAt preserved")
+  let r_remote_live = handle_remote_slack_stop_reply(db, owner, "sl", "slack:T1", "C1", "1700000000.000100", "1700000015.000000", "ws-1", "ws-1", stop_fn, local_at_override=fwd_live_lat)
+  debug_assert(r_remote_live.is_ok(), "live stop ACKed")
+  debug_assert(stopped_count == 1 && host_runtime::cancelled(stop_tok), "startup turn interrupted and CancelToken cancelled")
+
+  db.close()
+}

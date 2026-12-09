@@ -1,0 +1,169 @@
+// Parity tests for `station/test/workspace-up-jobs-reader.test.ts`:
+// `openJobs` answers during handover while write lock is held, triggers `ReadSignals.prepare_workspace_up_jobs`
+// once into `ReadIndexBuilder`, and once handover completes `workspace_up_meta.ready == 1` with no further prepares.
+
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn wuj_test_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-sessions-wuj-" + tag + "-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir wuj test dir")
+  dir
+}
+
+fn wuj_drop_workspace_up(db : sql_db::Db) -> Unit {
+  let trs = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'workspace_up_%'", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for r in trs {
+    debug_assert(db.exec("DROP TRIGGER " + text_column(r, "name")).is_ok(), "drop trigger")
+  }
+  debug_assert(
+    db.exec("DROP TABLE workspace_up_session_replaced; DROP TABLE workspace_up_sessions; DROP TABLE workspace_up_meta").is_ok(),
+    "drop workspace_up tables",
+  )
+}
+
+fn wuj_open_jobs_ids(raw : String) -> Array[String] {
+  let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) => xs; _ => panic("expected array: " + raw) }
+  let out : Array[String] = []
+  for x in arr { out.push(field(x, "id")) }
+  out
+}
+
+test "workspace-up-jobs-reader parity: openJobs answers during handover and prepares workspace_up_jobs once" {
+  let dir = wuj_test_dir("reader")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+
+  wuj_drop_workspace_up(db)
+  for pair in [("mine", "A"), ("other", "B")] {
+    let (key, ws) = pair
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES(?1,'ember','thread','claude','cc','/w',?1,?2,1,1)",
+        [base_codec::json_str(key), base_codec::json_str(ws)],
+      ).is_ok(),
+      "insert session " + key,
+    )
+    debug_assert(
+      db.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES(?1,?2,'job','true','/',NULL,?3,'running',NULL,NULL,1,NULL,0,'/dev/null',0)",
+        [base_codec::json_str("job-" + key), base_codec::json_str(key), base_codec::json_str("job-token-" + key)],
+      ).is_ok(),
+      "insert job " + key,
+    )
+  }
+  debug_assert(db.exec("DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0").is_ok(), "clear session_up_job_rows")
+  debug_assert(station_store::install_workspace_up_jobs(db).is_ok(), "reinstall workspace_up_jobs")
+  debug_assert(
+    match db.first("SELECT ready FROM workspace_up_meta WHERE id=1", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "ready") { Num(n, _) => n.to_int() == 0; _ => false }
+      _ => false
+    },
+    "workspace_up_meta starts not ready",
+  )
+
+  let viewer = base_codec::json_obj([
+    ("sub", base_codec::json_str("u")),
+    ("email", base_codec::json_str("u@example.com")),
+    ("name", base_codec::json_str("U")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str("A")),
+    ("device", base_codec::json_str("d")),
+    ("home", base_codec::json_bool(false)),
+  ])
+  let open_args = [("viewer", viewer), ("lang", base_codec::json_str("en")), ("chats", base_codec::json_bool(false))]
+
+  let bg = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  set_active_read_index_builder(Some(bg))
+  bg.finish_work(ReadIndexWork::JobEnds)
+  let holder = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let bg_db = match sql_db::Db::attach(path, wait_ms=1) { Ok(d) => d; Err(e) => panic(e.message) }
+
+  let mut body1 = ""
+  match holder.tx_err(
+    fn(_t : sql_db::Db) -> Result[Unit, String] {
+      // 1. First openJobs during handover answers immediately and enqueues WorkspaceUp.
+      let r1 = answer_read_at(db, dir, Map::new(), "en", "openJobs", open_args, 1000L)
+      debug_assert(r1.status == 200, "first openJobs status 200")
+      body1 = r1.body
+      debug_assert(wuj_open_jobs_ids(r1.body) == ["job-mine"], "first openJobs ids: " + r1.body)
+      // While handover_open == false (previous station still active), next_work holds WorkspaceUp.
+      match bg.next_work() {
+        NoneWork => ()
+        _ => panic("expected NoneWork while handover gate is closed")
+      }
+      bg.release_handover()
+      match bg.next_work() {
+        WorkspaceUp => ()
+        _ => panic("expected WorkspaceUp enqueued once handover gate opens")
+      }
+      // 2. Background step hits SQLITE_BUSY under handover lock and keeps work queued.
+      match bg.step_one(bg_db) {
+        Err(e) => debug_assert(is_step_busy(e), "expected SQLITE_BUSY under lock")
+        Ok(_) => panic("expected busy under lock")
+      }
+      // 3. Second openJobs while still locked answers identically and coalesces the queued key.
+      let r2 = answer_read_at(db, dir, Map::new(), "en", "openJobs", open_args, 1001L)
+      debug_assert(r2.status == 200 && r2.body == body1, "second openJobs matches")
+      debug_assert(
+        match db.first("SELECT ready FROM workspace_up_meta WHERE id=1", []) {
+          Ok(Some(r)) => match sql_db::row_val(r, "ready") { Num(n, _) => n.to_int() == 0; _ => false }
+          _ => false
+        },
+        "still not ready while previous station holds write lock",
+      )
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  ) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+
+  // 4. After handover lock releases, ReadIndexBuilder drains WorkspaceUp to ready=1.
+  let mut steps = 0
+  while steps < 64 {
+    match bg.step_one(bg_db) {
+      Ok(true) => steps += 1
+      Ok(false) => break
+      Err(_) => panic("unexpected bg step error")
+    }
+  }
+  debug_assert(steps > 0 && steps < 64, "workspace_up_jobs converged")
+  debug_assert(
+    match db.first("SELECT ready FROM workspace_up_meta WHERE id=1", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "ready") { Num(n, _) => n.to_int() == 1; _ => false }
+      _ => false
+    },
+    "workspace_up_meta ready=1",
+  )
+
+  // 5. Subsequent openJobs answers identically and does NOT re-enqueue WorkspaceUp.
+  let r3 = answer_read_at(db, dir, Map::new(), "en", "openJobs", open_args, 1002L)
+  debug_assert(r3.status == 200 && r3.body == body1, "post-ready openJobs matches")
+  match bg.next_work() {
+    NoneWork => ()
+    _ => panic("no repeat prepare signal once ready")
+  }
+  debug_assert(
+    db.first("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='workspace_up_copy_moved'", []).unwrap_or(None).is_none(),
+    "workspace_up_copy_moved trigger dropped once ready",
+  )
+
+  bg.stop()
+  bg_db.close()
+  holder.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

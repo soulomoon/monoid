@@ -1,0 +1,212 @@
+// Parity tests for `station/test/accounts-console.test.ts` (renewal, persistence ordering,
+// error propagation, sign-out refusal, and concurrent manual-key write-race guard) against
+// production `accounts_console.pion` (`read_console`, `write_console`, `renew_console_profile_core`).
+
+import "base_codec"
+import "station_sys"
+
+struct MockConsoleState {
+  mut signed_out : Bool
+  mut seq : Int
+  mut valid : String
+  mut refresh : String
+  asked_grant_types : Array[String]
+}
+
+fn ac_parse_form(body : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for pair in body.split("&") {
+    let eq = pair.index_of("=")
+    if eq >= 0 {
+      out.set(http_decode(pair.slice(0, eq)), http_decode(pair.slice(eq + 1, pair.length())))
+    }
+  }
+  out
+}
+
+fn ac_make_http(
+  st : MockConsoleState,
+  on_refresh : Option[() -> Unit] = None,
+) -> (String, String, Array[(String, String)], String) -> Result[(Int, String), String] {
+  fn(method : String, url : String, _hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    if method == "POST" && url.ends_with("/console/auth/device/token") {
+      let form = ac_parse_form(body)
+      let gt = form.get("grant_type").unwrap_or("")
+      st.asked_grant_types.push(gt)
+      if gt == "refresh_token" {
+        match on_refresh { Some(f) => f(); None => () }
+        if st.signed_out || form.get("refresh_token").unwrap_or("") != st.refresh {
+          return Ok((400, "{\"error\":\"invalid_grant\"}"))
+        }
+        st.seq += 1
+        st.valid = "st_" + st.seq.to_string()
+        st.refresh = "rt_" + st.seq.to_string()
+        return Ok((200, "{\"access_token\":\"" + st.valid + "\",\"refresh_token\":\"" + st.refresh + "\",\"expires_in\":2592000,\"org_id\":\"wrk_1\",\"token_type\":\"bearer\"}"))
+      }
+    }
+    Ok((404, "{}"))
+  }
+}
+
+fn ac_update_config_file(data : String, f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+  let cfg = read_config_fields_local(data)
+  let changed = f(cfg)?
+  if changed {
+    let text = base_codec::json_stringify(base_codec::json_obj(cfg)) + "\n"
+    if !station_sys::write_file_atomic(data + "/config.json", text.to_bytes()) {
+      return Err("write config.json failed")
+    }
+  }
+  Ok(())
+}
+
+fn ac_find_profile(data : String, id : String) -> base_codec::Json {
+  let cfg = base_codec::json_obj(read_config_fields_local(data))
+  match prop(cfg, "profiles") {
+    Arr(ps) => {
+      for p in ps { if field(p, "id") == id { return p } }
+      base_codec::json_null()
+    }
+    _ => base_codec::json_null()
+  }
+}
+
+fn ac_cleanup(dir : String, homes : Array[String]) -> Unit {
+  for h in homes {
+    let _ = station_sys::unlink(dir + "/homes/" + h + "/" + CONSOLE_FILE)
+    let _ = station_sys::rmdir(dir + "/homes/" + h)
+  }
+  let _ = station_sys::rmdir(dir + "/homes")
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(accounts-console): token renewal persists refresh token to home before config update, propagates config errors, and refuses when signed out" {
+  let suffix = station_sys::random_hex(6).unwrap_or("000002")
+  let dir = station_sys::tmpdir() + "/console-accounts-" + suffix
+  let home = dir + "/homes/opencode-go"
+  let _ = station_sys::mkdir_p(home)
+  let st = MockConsoleState::{ signed_out: false, seq: 1, valid: "st_1", refresh: "rt_1", asked_grant_types: [] }
+  let http_fn = ac_make_http(st)
+  let base = "http://127.0.0.1:18080/console"
+  let now = 1700000000000L
+  debug_assert(write_console(home, ConsoleLogin::{ access: "st_1", refresh: "rt_1", expires_at: now + 60000L, org: Some("wrk_1"), email: Some("go@example.com"), workspace: Some("Personal") }).is_ok(), "seed console file")
+  let cfg_init = "{\"profiles\":[{\"id\":\"opencode-go\",\"name\":\"go@example.com\",\"access\":{\"kind\":\"opencode-go\",\"key\":\"st_1\",\"login\":true},\"home\":\"homes/opencode-go\",\"env\":{},\"maxConcurrentSessions\":8,\"newAccountProtection\":true}]}\n"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_init.to_bytes()), "seed config.json")
+  // Verify home refresh token is already persisted BEFORE update_fn executes, and update_fn errors propagate.
+  let mut saw_rt2_before_config = false
+  let failing_updater = fn(_f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+    saw_rt2_before_config = match read_console(home) { Some(c) => c.refresh == "rt_2"; None => false }
+    Err("disk full")
+  }
+  match renew_console_profile_core(dir, "opencode-go", base, now, http_fn, failing_updater) {
+    Err(Transient(msg)) => debug_assert(msg == "disk full", "update_fn error propagated: " + msg)
+    _ => panic("expected Transient(disk full)")
+  }
+  debug_assert(saw_rt2_before_config, "single-use refresh token rt_2 must be persisted to home before config update")
+  // Succeeding renewal from persisted rt_2 rotates to st_3 / rt_3 in both home and config.json.
+  let updater = fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] { ac_update_config_file(dir, f) }
+  match renew_console_profile_core(dir, "opencode-go", base, now, http_fn, updater) {
+    Ok(true) => ()
+    _ => panic("expected renewal Ok(true)")
+  }
+  debug_assert(field(prop(ac_find_profile(dir, "opencode-go"), "access"), "key") == "st_3", "config key updated to st_3")
+  debug_assert(prop(prop(ac_find_profile(dir, "opencode-go"), "access"), "login") is Bool(true), "login flag preserved")
+  let after_home = match read_console(home) { Some(c) => c; None => panic("missing home") }
+  debug_assert(after_home.refresh == "rt_3" && after_home.access == "st_3", "home file rotated to rt_3/st_3")
+  // Signed out on Console: renewal refused, existing key untouched.
+  st.signed_out = true
+  match renew_console_profile_core(dir, "opencode-go", base, now, http_fn, updater) {
+    Err(Refused(400, msg, code)) => debug_assert(msg == "invalid_grant" && field(code, "key") == "station.quota.signInExpiredSaying", "refused invalid_grant: " + msg)
+    _ => panic("expected Refused(400, invalid_grant)")
+  }
+  debug_assert(field(prop(ac_find_profile(dir, "opencode-go"), "access"), "key") == "st_3", "key stays st_3 after refused renewal")
+  ac_cleanup(dir, ["opencode-go"])
+}
+
+test "parity(accounts-console): manual key given during in-flight renewal is not overwritten" {
+  let suffix = station_sys::random_hex(6).unwrap_or("000003")
+  let dir = station_sys::tmpdir() + "/console-race-" + suffix
+  let home = dir + "/homes/go"
+  let _ = station_sys::mkdir_p(home)
+  let now = 1700000000000L
+  debug_assert(write_console(home, ConsoleLogin::{ access: "st_1", refresh: "rt_1", expires_at: now + 60000L, org: Some("wrk_1"), email: Some("go@example.com"), workspace: None }).is_ok(), "seed console file")
+  let cfg_init = "{\"profiles\":[{\"id\":\"go\",\"name\":\"Go\",\"access\":{\"kind\":\"opencode-go\",\"key\":\"st_1\",\"login\":true},\"home\":\"homes/go\",\"env\":{}}]}\n"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_init.to_bytes()), "seed config.json")
+  let st = MockConsoleState::{ signed_out: false, seq: 1, valid: "st_1", refresh: "rt_1", asked_grant_types: [] }
+  let concurrent_edit = fn() -> Unit {
+    let edited = "{\"profiles\":[{\"id\":\"go\",\"name\":\"Go\",\"access\":{\"kind\":\"opencode-go\",\"key\":\"sk-instead\"},\"home\":\"homes/go\",\"env\":{}}]}\n"
+    let _ = station_sys::write_file_atomic(dir + "/config.json", edited.to_bytes())
+  }
+  let http_fn = ac_make_http(st, on_refresh=Some(concurrent_edit))
+  let updater = fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] { ac_update_config_file(dir, f) }
+  match renew_console_profile_core(dir, "go", "http://127.0.0.1:18080/console", now, http_fn, updater) {
+    Ok(false) => ()
+    _ => panic("expected write-race guard Ok(false)")
+  }
+  debug_assert(st.asked_grant_types.length() == 1, "renewed once")
+  let acc = prop(ac_find_profile(dir, "go"), "access")
+  debug_assert(field(acc, "key") == "sk-instead", "manual key preserved: " + field(acc, "key"))
+  debug_assert(prop(acc, "login") is Null, "login flag not re-added")
+  ac_cleanup(dir, ["go"])
+}
+
+test "parity(accounts-console): normal profile check recovers persisted token after config write failure without overwriting manual key" {
+  let suffix = station_sys::random_hex(6).unwrap_or("000004")
+  let dir = station_sys::tmpdir() + "/console-recover-" + suffix
+  let home = dir + "/homes/go"
+  let _ = station_sys::mkdir_p(home)
+  let now = 1700000000000L
+  let base = "http://127.0.0.1:18080/console"
+  debug_assert(write_console(home, ConsoleLogin::{ access: "st_1", refresh: "rt_1", expires_at: now + 60000L, org: Some("wrk_1"), email: Some("go@example.com"), workspace: None }).is_ok(), "seed console file")
+  let cfg_init = "{\"profiles\":[{\"id\":\"go\",\"name\":\"Go\",\"access\":{\"kind\":\"opencode-go\",\"key\":\"st_1\",\"login\":true},\"home\":\"homes/go\",\"env\":{}}]}\n"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_init.to_bytes()), "seed config.json")
+  let st = MockConsoleState::{ signed_out: false, seq: 1, valid: "st_1", refresh: "rt_1", asked_grant_types: [] }
+  let http_fn = ac_make_http(st)
+  let failing_updater = fn(_f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] { Err("disk full") }
+
+  // 1. First normal check hits renewal window: home persists st_2/rt_2 (fresh 30d expiresAt), but config write fails -> returns old key st_1.
+  let first_key = match maybe_renew_console_before_check_core(dir, "go", home, "st_1", base, now, http_fn, failing_updater) { Ok(k) => k; Err(_) => panic("transient write fail should return Ok") }
+  debug_assert(first_key == "st_1", "returns old key when config write fails")
+  debug_assert(st.asked_grant_types.length() == 1, "one refresh HTTP call made")
+  let persisted = match read_console(home) { Some(c) => c; None => panic("missing persisted home") }
+  debug_assert(persisted.access == "st_2" && persisted.refresh == "rt_2" && persisted.expires_at - now > CONSOLE_RENEW_BEFORE_MS, "home persisted fresh st_2/rt_2")
+  debug_assert(field(prop(ac_find_profile(dir, "go"), "access"), "key") == "st_1", "config still holds stale st_1")
+
+  // 2. Storage recovers: next normal profile check (outside renewal window) syncs st_2 into config.json with ZERO extra HTTP calls.
+  let updater = fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] { ac_update_config_file(dir, f) }
+  let recovered_key = match maybe_renew_console_before_check_core(dir, "go", home, "st_1", base, now + 5000L, http_fn, updater) { Ok(k) => k; Err(_) => panic("recovery should return Ok") }
+  debug_assert(recovered_key == "st_2", "normal check recovers and returns st_2: " + recovered_key)
+  debug_assert(st.asked_grant_types.length() == 1, "recovery sync makes zero extra refresh HTTP calls")
+  let acc = prop(ac_find_profile(dir, "go"), "access")
+  debug_assert(field(acc, "key") == "st_2" && (prop(acc, "login") is Bool(true)), "config.json now consistent with st_2 and login:true")
+
+  // 3. Concurrent manual key edit: if user replaced access with a manual key while home still has a newer token, recovery MUST NOT overwrite it.
+  let manual_cfg = "{\"profiles\":[{\"id\":\"go\",\"name\":\"Go\",\"access\":{\"kind\":\"opencode-go\",\"key\":\"sk-manual\"},\"home\":\"homes/go\",\"env\":{}}]}\n"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", manual_cfg.to_bytes()), "write manual key")
+  let after_manual = match maybe_renew_console_before_check_core(dir, "go", home, "st_1", base, now + 10000L, http_fn, updater) { Ok(k) => k; Err(_) => panic("manual key guard should return Ok") }
+  debug_assert(after_manual == "st_1", "guarded recovery does not claim synced when config switched to manual key")
+  let acc_manual = prop(ac_find_profile(dir, "go"), "access")
+  debug_assert(field(acc_manual, "key") == "sk-manual" && (prop(acc_manual, "login") is Null), "manual key untouched by recovery path")
+  ac_cleanup(dir, ["go"])
+}
+
+test "parity(accounts-console): profile_view_with reads opencode-console.json email for opencode-go login profiles" {
+  let suffix = station_sys::random_hex(6).unwrap_or("000009")
+  let dir = station_sys::tmpdir() + "/console-view-" + suffix
+  let home = dir + "/homes/opencode-go"
+  let _ = station_sys::mkdir_p(home)
+  debug_assert(write_console(home, ConsoleLogin::{ access: "st_1", refresh: "rt_1", expires_at: 1800000000000L, org: Some("wrk_1"), email: Some("go@example.com"), workspace: Some("Personal") }).is_ok(), "write opencode-console.json")
+  let p = match base_codec::json_parse("{\"id\":\"opencode-go\",\"name\":\"go@example.com\",\"access\":{\"kind\":\"opencode-go\",\"key\":\"st_1\",\"login\":true},\"home\":\"homes/opencode-go\",\"env\":{}}") { Ok(j) => j; Err(e) => panic(e) }
+  let read_fn = fn(path : String) -> Result[base_codec::Json, String] {
+    match station_sys::read_file_strict(path) {
+      Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => Ok(j); Err(e) => Err(e) }
+      Err(_) => Err("missing")
+    }
+  }
+  let v = profile_view_with(dir, p, base_codec::json_null(), base_codec::json_null(), base_codec::json_null(), [], None, None, read_fn, fn(path : String) -> Bool { station_sys::read_file_strict(path).is_ok() })
+  debug_assert(prop(prop(v, "access"), "login") is Bool(true), "access.login == true")
+  debug_assert(field(v, "email") == "go@example.com", "email read from opencode-console.json, got: " + field(v, "email"))
+  debug_assert(field(v, "loginCommand") == "", "loginCommand empty for opencode-go")
+  ac_cleanup(dir, ["opencode-go"])
+}

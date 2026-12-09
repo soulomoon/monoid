@@ -1,0 +1,647 @@
+// Parity tests for `station/test/workspace-up-jobs-index.test.ts`:
+// Covers all 12 test cases on real production `station_store::install_workspace_up_jobs`,
+// `builders_index::workspace_up_jobs_step`, and `readops_views` `openJobs`:
+// - recursive_triggers OFF/ON session & job replacements, rollbacks, and updates
+// - bounded batch backfill while jobs move between cursor ranges
+// - old-job rowid batch & same-port batch indexed seek + constant VM steps across 40/400/4000 rows
+// - unusual stored identities (NUL bytes, invalid UTF-8 bytes)
+// - 64-bit rowids (-5, 2^53+1, INT64_MAX) and SQLite cursor port types (TEXT, BLOB, negative, NULL)
+// - replacing a session by rowid / _rowid_ / oid
+// - concurrent new up jobs, new services between old ports, and continuous services over inactive jobs
+// - prepared workspace lookup ignoring other workspaces and idle sessions (constant VM steps across 40/400/4000)
+// - multi-connection handover survival while another writer updates jobs and replaces sessions between batches
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "host_shim"
+import "readops_chats"
+import "readops_local"
+import "readops_views"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn wuji_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn wuji_run(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, args) {
+    Ok(_) => ()
+    Err(e) => panic("run failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn wuji_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  match read_indexes(db) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  db
+}
+
+fn wuji_session(db : sql_db::Db, key : String, ws : Option[String], token : String = "") -> Unit {
+  let tok = if token == "" { key } else { token }
+  let ws_j = match ws {
+    Some(w) => base_codec::json_str(w)
+    None => base_codec::json_null()
+  }
+  wuji_run(
+    db,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES(?1,'ember','thread','claude','cc','/w',?2,?3,1,1)",
+    [base_codec::json_str(key), base_codec::json_str(tok), ws_j],
+  )
+}
+
+fn wuji_job(db : sql_db::Db, key : String, port : Option[Int] = None, state : String = "running") -> Unit {
+  let port_j = match port {
+    Some(p) => base_codec::json_int(p)
+    None => base_codec::json_null()
+  }
+  wuji_run(
+    db,
+    "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES(?1,?2,'job','true','/',?3,?4,?5,NULL,NULL,1,NULL,0,'/dev/null',0)",
+    [
+      base_codec::json_str("job-" + key),
+      base_codec::json_str(key),
+      port_j,
+      base_codec::json_str("token-" + key),
+      base_codec::json_str(state),
+    ],
+  )
+}
+
+fn wuji_drop_workspace_index(db : sql_db::Db) -> Unit {
+  let trs = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'workspace_up_%'", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for r in trs {
+    wuji_exec(db, "DROP TRIGGER " + text_column(r, "name"))
+  }
+  wuji_exec(db, "DROP TABLE workspace_up_session_replaced; DROP TABLE workspace_up_sessions; DROP TABLE workspace_up_meta")
+}
+
+fn wuji_ready(db : sql_db::Db) -> Bool {
+  match db.first("SELECT ready FROM workspace_up_meta WHERE id=1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "ready") { Num(n, _) => n.to_int() == 1; _ => false }
+    Ok(None) => false
+    Err(e) => panic(e.message)
+  }
+}
+
+fn wuji_has_copy_moved_trigger(db : sql_db::Db) -> Bool {
+  match db.first("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='workspace_up_copy_moved'", []) {
+    Ok(Some(_)) => true
+    Ok(None) => false
+    Err(e) => panic(e.message)
+  }
+}
+
+fn wuji_step(db : sql_db::Db, limit : Int) -> (Bool, Int) {
+  let done = match builders_index::workspace_up_jobs_step(db, limit=limit) {
+    Ok(d) => d
+    Err(builders_core::StepError::Sql(e)) => panic("workspace_up_jobs_step sql failed: " + e.message)
+    Err(builders_core::StepError::App(m)) => panic("workspace_up_jobs_step app failed: " + m)
+    Err(builders_core::StepError::Fallback) => panic("workspace_up_jobs_step failed: fallback")
+  }
+  let visited = match db.first("SELECT COUNT(*) AS n FROM temp.workspace_up_batch", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => panic("batch count not num") }
+    Ok(None) => 0
+    Err(e) => panic("query temp.workspace_up_batch failed: " + e.message)
+  }
+  (done, visited)
+}
+
+fn wuji_sort(xs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for x in xs { out.push(x) }
+  let n = out.length()
+  for i in 0..<n {
+    let mut j = i + 1
+    while j < n {
+      if out[j] < out[i] {
+        let tmp = out[i]
+        out[i] = out[j]
+        out[j] = tmp
+      }
+      j += 1
+    }
+  }
+  out
+}
+
+// Verify workspace_up_sessions + session_up_job_rows agrees with production readops_local::JOBS_UP_SQL
+// filtered by production readops_chats::sees / readops_views::sees_missing across workspaces A/B and home false/true.
+fn wuji_agrees(db : sql_db::Db) -> Unit {
+  let sess_rows = match db.all("SELECT CAST(key AS BLOB) AS kb, ws FROM sessions", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let sess_ws : Map[String, base_codec::Json] = Map::new()
+  for r in sess_rows {
+    let kb = base_codec::json_stringify(sql_db::row_val(r, "kb"))
+    sess_ws.set(kb, sql_db::row_val(r, "ws"))
+  }
+  let raw = match db.all(readops_local::JOBS_UP_SQL, []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let raw_kbs = match db.all("SELECT id, CAST(session_key AS BLOB) AS kb FROM jobs", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let job_kb : Map[String, String] = Map::new()
+  for r in raw_kbs {
+    job_kb.set(text_column(r, "id"), base_codec::json_stringify(sql_db::row_val(r, "kb")))
+  }
+  for ws in ["A", "B"] {
+    for home in [false, true] {
+      let viewer = base_codec::json_obj([
+        ("sub", base_codec::json_str("a@x")),
+        ("email", base_codec::json_str("a@x")),
+        ("name", base_codec::json_str("A")),
+        ("role", base_codec::json_str("member")),
+        ("workspace", base_codec::json_str(ws)),
+        ("home", base_codec::json_bool(home)),
+        ("device", base_codec::json_str("dev")),
+      ])
+      let visible = fn(kb : String, key_str : String) -> Bool {
+        match sess_ws.get(kb) {
+          Some(ws_val) => readops_chats::sees(viewer, ws_val)
+          None => readops_views::sees_missing(viewer, key_str)
+        }
+      }
+      let expected : Array[String] = []
+      for r in raw {
+        let id = text_column(r, "id")
+        let key_str = text_column(r, "session_key")
+        let kb = job_kb.get(id).unwrap_or("")
+        if visible(kb, key_str) {
+          expected.push(id)
+        }
+      }
+      let indexed = match db.all(
+        "SELECT j.id, j.session_key, CAST(j.session_key AS BLOB) AS kb FROM workspace_up_sessions p CROSS JOIN session_up_job_rows u ON u.session=p.session CROSS JOIN jobs j ON j.rowid=u.job_rowid WHERE (p.scope=0 AND p.ws=?1) OR (p.scope=1 AND p.ws='' AND ?2) OR (p.scope=2 AND p.ws='')",
+        [base_codec::json_str(ws), base_codec::json_int(if home { 1 } else { 0 })],
+      ) {
+        Ok(rs) => rs
+        Err(e) => panic(e.message)
+      }
+      let actual : Array[String] = []
+      for r in indexed {
+        let kb = base_codec::json_stringify(sql_db::row_val(r, "kb"))
+        let key_str = text_column(r, "session_key")
+        if visible(kb, key_str) {
+          actual.push(text_column(r, "id"))
+        }
+      }
+      let exp_sorted = wuji_sort(expected)
+      let act_sorted = wuji_sort(actual)
+      debug_assert(
+        exp_sorted == act_sorted,
+        "agrees mismatch ws=" + ws + " home=" + home.to_string() + " exp=" + exp_sorted.join(",") + " act=" + act_sorted.join(","),
+      )
+    }
+  }
+}
+
+fn wuji_explain(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message)
+  }
+  let parts : Array[String] = []
+  for r in rows { parts.push(text_column(r, "detail")) }
+  parts.join(" | ")
+}
+
+test "workspace-up-jobs-index parity: triggers follow session and job replacements under recursive_triggers OFF and ON" {
+  for recursive in [false, true] {
+    let db = wuji_open_mem()
+    wuji_exec(db, if recursive { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" })
+    match station_store::install_workspace_up_jobs(db) {
+      Ok(_) => ()
+      Err(e) => panic(e.message)
+    }
+    debug_assert(wuji_ready(db), "ready on empty store")
+    debug_assert(!wuji_has_copy_moved_trigger(db), "no copy_moved trigger when ready")
+
+    wuji_session(db, "old", Some("B"), token="old-token")
+    wuji_session(db, "mine", Some("A"), token="mine-token")
+    for key in ["old", "mine", "ghost"] { wuji_job(db, key) }
+    wuji_agrees(db)
+
+    wuji_exec(db, "INSERT OR REPLACE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) SELECT 'replacement',connect,scope,runtime,profile,workspace,token,created_at,last_active_at,'A' FROM sessions WHERE key='old'")
+    wuji_agrees(db)
+
+    wuji_session(db, "ghost", Some("B"), token="ghost-token")
+    wuji_agrees(db)
+
+    wuji_exec(db, "UPDATE OR REPLACE sessions SET key='mine',ws='B' WHERE key='ghost'")
+    wuji_agrees(db)
+
+    wuji_exec(db, "INSERT OR IGNORE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) SELECT 'ignored',connect,scope,runtime,profile,workspace,token,created_at,last_active_at,'A' FROM sessions WHERE key='mine'")
+    wuji_exec(db, "UPDATE sessions SET ws='A' WHERE key='mine'")
+    wuji_agrees(db)
+
+    wuji_session(db, "fresh", Some("A"), token="fresh-token")
+    wuji_agrees(db)
+
+    // Delete inside a transaction that rolls back; triggers must stay consistent before & after rollback.
+    let rb : Result[Unit, String] = db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, String] {
+        match t.exec("DELETE FROM sessions WHERE key='mine'") {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+        wuji_agrees(t)
+        Err("intentional rollback")
+      },
+      fn(e : sql_db::SqlError) -> String { e.message },
+    )
+    debug_assert(rb.is_err(), "rollback occurred")
+    wuji_agrees(db)
+
+    wuji_exec(db, "DELETE FROM sessions WHERE key='mine'")
+    wuji_agrees(db)
+
+    wuji_exec(db, "UPDATE jobs SET state='exited',port=NULL WHERE id='job-old'")
+    wuji_agrees(db)
+    wuji_exec(db, "UPDATE jobs SET state='running' WHERE id='job-old'")
+    wuji_agrees(db)
+
+    wuji_exec(db, "INSERT OR REPLACE INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) SELECT 'replacement-job','fresh',name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch FROM jobs WHERE id='job-old'")
+    wuji_agrees(db)
+
+    wuji_session(db, "nested-a", Some("A"))
+    wuji_session(db, "nested-b", Some("B"))
+    wuji_job(db, "nested-a")
+    wuji_job(db, "nested-b")
+    wuji_exec(db, "UPDATE OR REPLACE sessions SET token='nested-b',runtime='codex' WHERE key='nested-a'")
+    wuji_agrees(db)
+
+    db.close()
+  }
+}
+
+test "workspace-up-jobs-index parity: replacing a session by rowid, _rowid_, and oid keeps both jobs visibility" {
+  for alias in ["rowid", "_rowid_", "oid"] {
+    let db = wuji_open_mem()
+    wuji_exec(db, "PRAGMA recursive_triggers=OFF")
+    match station_store::install_workspace_up_jobs(db) {
+      Ok(_) => ()
+      Err(e) => panic(e.message)
+    }
+    wuji_session(db, "first", Some("A"))
+    wuji_session(db, "second", Some("B"))
+    wuji_job(db, "first")
+    wuji_job(db, "second")
+    wuji_agrees(db)
+    wuji_exec(db, "UPDATE OR REPLACE sessions SET " + alias + "=(SELECT " + alias + " FROM sessions WHERE key='second') WHERE key='first'")
+    wuji_agrees(db)
+    db.close()
+  }
+}
+
+test "workspace-up-jobs-index parity: bounded batches while jobs move between cursor ranges and 64-bit rowids/types" {
+  // Part 1: bounded batches while jobs move between cursor ranges.
+  let db = wuji_open_mem()
+  wuji_drop_workspace_index(db)
+  for i in 0..<8 {
+    let k = "s-" + i.to_string()
+    wuji_session(db, k, Some(if i % 2 == 1 { "B" } else { "A" }))
+    wuji_job(db, k, port=Some(100 + i), state=if i < 4 { "running" } else { "exited" })
+  }
+  wuji_exec(db, "DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0")
+  match station_store::install_workspace_up_jobs(db) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  debug_assert(!wuji_ready(db), "starts not ready")
+  let (d0, v0) = wuji_step(db, 2)
+  debug_assert(!d0 && v0 == 2, "first batch visited == 2: " + v0.to_string())
+  wuji_exec(db, "UPDATE jobs SET port=NULL WHERE id='job-s-3'")
+  let mut p0_steps = 0
+  while p0_steps < 32 {
+    let phase = match db.first("SELECT phase FROM workspace_up_meta WHERE id=1", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "phase") { Num(n, _) => n.to_int(); _ => panic("phase") }
+      _ => panic("missing phase")
+    }
+    if phase != 0 { break }
+    let (_dp0, vp0) = wuji_step(db, 2)
+    debug_assert(vp0 <= 2, "phase 0 batch visited <= 2: " + vp0.to_string())
+    p0_steps += 1
+  }
+  debug_assert(p0_steps < 32, "phase 0 converged")
+  let (_d1, v1) = wuji_step(db, 2)
+  debug_assert(v1 == 2, "first phase 1 batch visited == 2: " + v1.to_string())
+  wuji_exec(db, "UPDATE jobs SET state='running',port=NULL WHERE id='job-s-7'")
+  let mut steps = 0
+  while !wuji_ready(db) && steps < 64 {
+    let (_ds, vs) = wuji_step(db, 2)
+    debug_assert(vs <= 2, "phase 1 batch visited <= 2: " + vs.to_string())
+    steps += 1
+  }
+  debug_assert(wuji_ready(db), "backfill converged")
+  wuji_agrees(db)
+  db.close()
+
+  // Part 2: unusual stored identities (NUL bytes, invalid UTF-8) remain candidates.
+  let db2 = wuji_open_mem()
+  match station_store::install_workspace_up_jobs(db2) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  for pair in [("normal", "A"), ("nul\u{0}tail", "B"), ("workspace-nul", "A\u{0}tail"), ("invalid-ws", "B"), ("invalid-key", "A")] {
+    wuji_session(db2, pair.0, Some(pair.1))
+    wuji_job(db2, pair.0)
+  }
+  wuji_exec(db2, "UPDATE sessions SET ws=CAST(x'80' AS TEXT) WHERE key='invalid-ws'; UPDATE sessions SET key=CAST(x'62616480' AS TEXT) WHERE key='invalid-key'; UPDATE jobs SET session_key=CAST(x'62616480' AS TEXT) WHERE id='job-invalid-key'")
+  wuji_agrees(db2)
+  db2.close()
+
+  // Part 3: 64-bit rowids (-5, 2^53+1, INT64_MAX) and SQLite cursor port types.
+  let db3 = wuji_open_mem()
+  wuji_drop_workspace_index(db3)
+  for i in 0..<12 {
+    wuji_job(db3, "wide-" + i.to_string(), port=Some(100), state=if i < 8 { "running" } else { "exited" })
+  }
+  wuji_exec(
+    db3,
+    "UPDATE jobs SET rowid=-5 WHERE id='job-wide-0';" +
+    "UPDATE jobs SET rowid=9007199254740993 WHERE id='job-wide-1';" +
+    "UPDATE jobs SET rowid=9223372036854775807 WHERE id='job-wide-2';" +
+    "UPDATE jobs SET port=CAST(x'80' AS TEXT) WHERE id='job-wide-3';" +
+    "UPDATE jobs SET port=CAST(x'ff' AS BLOB) WHERE id='job-wide-4';" +
+    "UPDATE jobs SET port=-9 WHERE id='job-wide-5';" +
+    "UPDATE jobs SET port=NULL WHERE id='job-wide-6';" +
+    "DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0",
+  )
+  match station_store::install_workspace_up_jobs(db3) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  let mut wsteps = 0
+  while !wuji_ready(db3) && wsteps < 64 {
+    let (_dw, vw) = wuji_step(db3, 2)
+    debug_assert(vw <= 2, "64-bit rowid batch visited <= 2: " + vw.to_string())
+    wsteps += 1
+  }
+  debug_assert(wuji_ready(db3), "64-bit rowid copy converged")
+  let missing = match db3.all(
+    "SELECT CAST(j.rowid AS TEXT) AS id FROM jobs j WHERE (j.state='running' OR (j.state='exited' AND j.port IS NOT NULL)) AND NOT EXISTS (SELECT 1 FROM session_up_job_rows u WHERE u.session=j.session_key AND u.job_rowid=j.rowid)",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  debug_assert(missing.length() == 0, "zero missing 64-bit rowid jobs")
+  let count_n = match db3.first("SELECT COUNT(*) AS n FROM workspace_up_sessions", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => panic("n") }
+    _ => panic("missing count")
+  }
+  debug_assert(count_n == 12, "all 12 wide jobs indexed: " + count_n.to_string())
+  db3.close()
+}
+
+test "workspace-up-jobs-index parity: concurrent new jobs and services do not keep copy from finishing" {
+  // 1. New up jobs during copy.
+  let db1 = wuji_open_mem()
+  wuji_drop_workspace_index(db1)
+  wuji_job(db1, "old-a", port=Some(10))
+  wuji_job(db1, "old-b", port=Some(10))
+  wuji_exec(db1, "DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0")
+  match station_store::install_workspace_up_jobs(db1) { Ok(_) => (); Err(e) => panic(e.message) }
+  for i in 0..<12 {
+    if wuji_ready(db1) { break }
+    let (_d, v) = wuji_step(db1, 2)
+    debug_assert(v <= 2, "new up jobs batch visited <= 2: " + v.to_string())
+    wuji_job(db1, "new-" + i.to_string() + "-a", port=Some(1000 + 2 * i))
+    wuji_job(db1, "new-" + i.to_string() + "-b", port=Some(1001 + 2 * i))
+  }
+  debug_assert(wuji_ready(db1), "new up jobs did not keep copy from finishing")
+  wuji_agrees(db1)
+  db1.close()
+
+  // 2. New services between remaining old ports.
+  let db2 = wuji_open_mem()
+  wuji_drop_workspace_index(db2)
+  wuji_job(db2, "old-low", port=Some(10), state="exited")
+  wuji_job(db2, "old-high", port=Some(100000), state="exited")
+  wuji_exec(db2, "DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0")
+  match station_store::install_workspace_up_jobs(db2) { Ok(_) => (); Err(e) => panic(e.message) }
+  for i in 0..<24 {
+    if wuji_ready(db2) { break }
+    let (_d, v) = wuji_step(db2, 2)
+    debug_assert(v <= 2, "between-ports batch visited <= 2: " + v.to_string())
+    wuji_job(db2, "between-" + i.to_string() + "-a", port=Some(100 + 2 * i), state="exited")
+    wuji_job(db2, "between-" + i.to_string() + "-b", port=Some(101 + 2 * i), state="exited")
+  }
+  debug_assert(wuji_ready(db2), "new services between old ports did not keep copy from finishing")
+  wuji_agrees(db2)
+  db2.close()
+
+  // 3. Continuous services over old inactive jobs.
+  let db3 = wuji_open_mem()
+  wuji_drop_workspace_index(db3)
+  match db3.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<32 {
+      t.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES(?1,?2,'job','true','/',NULL,?3,'exited',NULL,NULL,1,NULL,0,'/dev/null',0)",
+        [base_codec::json_str("job-inactive-" + i.to_string()), base_codec::json_str("inactive-" + i.to_string()), base_codec::json_str("token-inactive-" + i.to_string())],
+      )?
+    }
+    Ok(())
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+  wuji_job(db3, "old-low", port=Some(10), state="exited")
+  wuji_job(db3, "old-high", port=Some(1000000), state="exited")
+  wuji_exec(db3, "DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0")
+  match station_store::install_workspace_up_jobs(db3) { Ok(_) => (); Err(e) => panic(e.message) }
+  let mut steps = 0
+  while !wuji_ready(db3) && steps < 200 {
+    let (_d, v) = wuji_step(db3, 2)
+    debug_assert(v <= 2, "continuous services batch visited <= 2: " + v.to_string())
+    wuji_job(db3, "added-" + steps.to_string() + "-a", port=Some(100 + 2 * steps), state="exited")
+    wuji_job(db3, "added-" + steps.to_string() + "-b", port=Some(101 + 2 * steps), state="exited")
+    steps += 1
+  }
+  debug_assert(wuji_ready(db3), "continuous services did not prevent copy through inactive jobs")
+  wuji_agrees(db3)
+  db3.close()
+}
+
+test "workspace-up-jobs-index parity: old-job rowid, same-port, and prepared workspace lookup seek in O(1) VM steps across 40/400/4000" {
+  // 1. Old-job rowid batch seek: mirrors private `builders_index::workspace_old_rowids("guard_last", "guard_end", false)`
+  //    (exact SQL string pinned by `builders_index/src/builders_index_test.pion`).
+  let old_vms : Array[Int] = []
+  let old_sql = "SELECT j.rowid,NULL FROM jobs j INDEXED BY jobs_state WHERE j.state=? AND j.rowid<=(SELECT guard_end FROM workspace_up_meta WHERE id=1) AND j.rowid>(SELECT guard_last FROM workspace_up_meta WHERE id=1) ORDER BY j.rowid LIMIT ?"
+  for count in [40, 400, 4000] {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    wuji_exec(db, "CREATE TABLE jobs(state TEXT,port INTEGER); CREATE INDEX jobs_state ON jobs(state); CREATE TABLE workspace_up_meta(id INTEGER PRIMARY KEY,last_rowid INTEGER,running_end INTEGER,guard_last INTEGER,guard_end INTEGER);")
+    wuji_run(db, "INSERT INTO workspace_up_meta VALUES(1,?1,?2,?1,?2)", [base_codec::json_int(count - 2), base_codec::json_int(count)])
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for _i in 0..<(count * 2) {
+        t.run("INSERT INTO jobs(state,port) VALUES('exited',NULL)", [])?
+      }
+      Ok(())
+    }) { Ok(_) => (); Err(e) => panic(e.message) }
+    let plan = wuji_explain(db, old_sql, [base_codec::json_str("exited"), base_codec::json_int(2)])
+    debug_assert(plan.contains("rowid>?") && plan.contains("rowid<?"), "old_rowids seek plan: " + plan)
+    let vm = [0]
+    db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { vm[0] = vm[0] + v }))
+    let rows = match db.all(old_sql, [base_codec::json_str("exited"), base_codec::json_int(2)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+    db.set_query_observer(None)
+    debug_assert(rows.length() == 2, "2 old rowids returned")
+    let r0 = match sql_db::row_val(rows[0], "rowid") { Num(n, _) => n.to_int(); _ => panic("r0") }
+    let r1 = match sql_db::row_val(rows[1], "rowid") { Num(n, _) => n.to_int(); _ => panic("r1") }
+    debug_assert(r0 == count - 1 && r1 == count, "exact rowids [count-1, count]")
+    old_vms.push(vm[0])
+    db.close()
+  }
+  debug_assert(old_vms[2] == old_vms[0], "old_rowids VM steps constant across 40 vs 4000: " + old_vms[0].to_string() + " vs " + old_vms[2].to_string())
+
+  // 2. Same-port batch seek: mirrors private same-port batch query in `builders_index/src/upjobs.pion:239`
+  //    (paired with `builders_index_test.pion`'s `workspace_old_rowids` pin).
+  let port_vms : Array[Int] = []
+  let same_port_sql = "SELECT j.rowid,j.port FROM jobs j INDEXED BY jobs_up WHERE j.state=? AND j.port=(SELECT last_port FROM workspace_up_meta WHERE id=1) AND j.rowid>(SELECT last_rowid FROM workspace_up_meta WHERE id=1) ORDER BY j.rowid LIMIT ?"
+  for count in [40, 400, 4000] {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    wuji_exec(db, "CREATE TABLE jobs(state TEXT,port INTEGER); CREATE INDEX jobs_up ON jobs(state,port); CREATE TABLE workspace_up_meta(id INTEGER PRIMARY KEY,last_port,last_rowid INTEGER);")
+    wuji_run(db, "INSERT INTO workspace_up_meta VALUES(1,100,?1)", [base_codec::json_int(count - 2)])
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for _i in 0..<count {
+        t.run("INSERT INTO jobs(state,port) VALUES('running',100)", [])?
+      }
+      Ok(())
+    }) { Ok(_) => (); Err(e) => panic(e.message) }
+    let plan = wuji_explain(db, same_port_sql, [base_codec::json_str("running"), base_codec::json_int(2)])
+    debug_assert(plan.contains("rowid>?"), "same_port seek plan: " + plan)
+    let vm = [0]
+    db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { vm[0] = vm[0] + v }))
+    let rows = match db.all(same_port_sql, [base_codec::json_str("running"), base_codec::json_int(2)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+    db.set_query_observer(None)
+    debug_assert(rows.length() == 2, "2 same-port rowids returned")
+    let r0 = match sql_db::row_val(rows[0], "rowid") { Num(n, _) => n.to_int(); _ => panic("r0") }
+    let r1 = match sql_db::row_val(rows[1], "rowid") { Num(n, _) => n.to_int(); _ => panic("r1") }
+    debug_assert(r0 == count - 1 && r1 == count, "exact same-port rowids")
+    port_vms.push(vm[0])
+    db.close()
+  }
+  debug_assert(port_vms[2] == port_vms[0], "same_port VM steps constant across 40 vs 4000: " + port_vms[0].to_string() + " vs " + port_vms[2].to_string())
+
+  // 3. Prepared workspace lookup via production answer_read_at('openJobs') ignores other workspaces & idle sessions.
+  let db3 = wuji_open_mem()
+  wuji_session(db3, "mine", Some("A"))
+  wuji_job(db3, "mine")
+  let viewer = base_codec::json_obj([
+    ("sub", base_codec::json_str("u")),
+    ("email", base_codec::json_str("u@example.com")),
+    ("name", base_codec::json_str("U")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str("A")),
+    ("device", base_codec::json_str("d")),
+    ("home", base_codec::json_bool(false)),
+  ])
+  let open_args = [("viewer", viewer), ("lang", base_codec::json_str("en")), ("chats", base_codec::json_bool(false))]
+  let mut added = 0
+  let lookup_vms : Array[Int] = []
+  for total in [40, 400, 4000] {
+    match db3.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      while added < total {
+        let k = "other-" + added.to_string()
+        t.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES(?1,'ember','thread','claude','cc','/w',?1,'B',1,1)",
+          [base_codec::json_str(k)],
+        )?
+        t.run(
+          "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES(?1,?2,'job','true','/',NULL,?3,'running',NULL,NULL,1,NULL,0,'/dev/null',0)",
+          [base_codec::json_str("job-" + k), base_codec::json_str(k), base_codec::json_str("token-" + k)],
+        )?
+        t.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES(?1,'ember','thread','claude','cc','/w',?1,'A',1,1)",
+          [base_codec::json_str("idle-" + added.to_string())],
+        )?
+        added += 1
+      }
+      Ok(())
+    }) { Ok(_) => (); Err(e) => panic(e.message) }
+    let vm = [0]
+    db3.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, v : Int) -> Unit { vm[0] = vm[0] + v }))
+    let r = answer_read_at(db3, ".", Map::new(), "en", "openJobs", open_args, 1000L)
+    db3.set_query_observer(None)
+    debug_assert(r.status == 200, "openJobs 200")
+    debug_assert(wuj_open_jobs_ids(r.body) == ["job-mine"], "only job-mine returned: " + r.body)
+    lookup_vms.push(vm[0])
+  }
+  debug_assert(lookup_vms[2] <= lookup_vms[0] + 64, "openJobs VM steps bounded across 40 vs 4000: " + lookup_vms[0].to_string() + " vs " + lookup_vms[2].to_string())
+  db3.close()
+}
+
+test "workspace-up-jobs-index parity: backfill survives another connection changing jobs and replacing sessions between batches" {
+  let dir = station_sys::tmpdir() + "/host-sessions-wuji-handover-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir handover dir")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+  let writer = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let backfill = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+
+  wuji_drop_workspace_index(db)
+  wuji_session(db, "a", Some("A"), token="a-token")
+  wuji_session(db, "b", Some("B"), token="b-token")
+  wuji_session(db, "c", Some("A"), token="c-token")
+  wuji_job(db, "a", port=Some(100))
+  wuji_job(db, "b", port=Some(200), state="exited")
+  wuji_job(db, "c", port=None, state="exited")
+  wuji_exec(db, "DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0")
+  match station_store::install_workspace_up_jobs(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  debug_assert(wuji_has_copy_moved_trigger(db), "copy_moved trigger installed while not ready")
+  let (d_ho0, v_ho0) = wuji_step(backfill, 1)
+  debug_assert(!d_ho0 && v_ho0 == 1, "first handover batch visited == 1: " + v_ho0.to_string())
+
+  wuji_exec(writer, "PRAGMA recursive_triggers=OFF")
+  match writer.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.exec(
+      "UPDATE jobs SET state='exited',port=50 WHERE id='job-a';" +
+      "UPDATE jobs SET port=300 WHERE id='job-b';" +
+      "UPDATE jobs SET port=400 WHERE id='job-c';" +
+      "INSERT OR REPLACE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) SELECT 'new-b',connect,scope,runtime,profile,workspace,token,created_at,last_active_at,'A' FROM sessions WHERE key='b';",
+    )
+  }) { Ok(_) => (); Err(e) => panic(e.message) }
+
+  let mut steps = 0
+  while !wuji_ready(db) && steps < 30 {
+    let (_d_ho, v_ho) = wuji_step(backfill, 1)
+    debug_assert(v_ho <= 1, "handover batch visited <= 1: " + v_ho.to_string())
+    steps += 1
+  }
+  debug_assert(wuji_ready(db), "backfill converged after writer mutations")
+  debug_assert(!wuji_has_copy_moved_trigger(db), "copy_moved trigger dropped once ready")
+  wuji_agrees(db)
+
+  wuji_run(writer, "UPDATE jobs SET port=?1 WHERE id='job-a'", [base_codec::json_null()])
+  wuji_agrees(db)
+  wuji_run(writer, "UPDATE jobs SET port=?1 WHERE id='job-a'", [base_codec::json_int(999)])
+  wuji_agrees(db)
+
+  backfill.close()
+  writer.close()
+  db.close()
+  debug_assert((station_jobs::sys_fs().remove_dir_all)(dir), "cleanup handover dir")
+  debug_assert(!(station_jobs::sys_fs().exists)(dir), "handover dir removed")
+}

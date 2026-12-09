@@ -1,0 +1,779 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "station_common"
+import "station_drivers"
+import "station_ops"
+import "station_sys"
+
+// Local model server discovery and recipes (station/src/agents/model-servers.ts: Portato, Ollama, llama.cpp, LM Studio, Splash)
+// and overview `apiProviders` projection (station/src/accounts/index.ts `apiProviders`).
+// Probing always runs off the sessions actor with a strict 1 s timeout so startup and overview reads never block.
+
+let MODEL_SERVER_OFFERED_MS : Int64 = 30000L
+let MODEL_SERVER_PROBE_TIMEOUT_MS : Int = 1000
+let PORTATO_APP_PATH : String = "/Applications/Portato.app"
+let SPLASH_APP_PATH : String = "/Applications/Splash.app"
+
+struct ModelServerWords {
+  key : String
+  args : Array[(String, String)]
+}
+
+fn model_server_words_tr(words : ModelServerWords, lang : String) -> String {
+  let l = match lang {
+    "zh" | "zh-CN" | "zh-Hans" => station_ops::Lang::Zh
+    "zh-TW" | "zh-Hant" | "zh-HK" => station_ops::Lang::ZhTw
+    "ja" => station_ops::Lang::Ja
+    "ko" => station_ops::Lang::Ko
+    _ => station_ops::Lang::En
+  }
+  station_ops::tr(l, words.key, words.args)
+}
+
+/// What a person is told where a server has no model: how to get one, in that server's own way.
+fn no_models_key(id : String) -> String {
+  match id {
+    "ollama-local" => "station.modelServer.noModels.ollama"
+    "llama-cpp" => "station.modelServer.noModels.llamaCpp"
+    "lmstudio" => "station.modelServer.noModels.lmStudio"
+    "splash" => "station.modelServer.noModels.splash"
+    _ => "station.modelServer.noModels"
+  }
+}
+
+struct ModelServerCommand {
+  program : String
+  args : Array[String]
+  env : Array[(String, String)]
+}
+
+struct ModelServerRecipe {
+  id : String
+  name : String
+  health : String
+  missing : () -> Option[ModelServerWords]
+  command : Option[(Int, Option[String]) -> Option[ModelServerCommand]]
+  external : Option[() -> Option[Int]]
+  closed : Option[ModelServerWords]
+}
+
+struct ModelServerProbe {
+  probe : (String, Int) -> Option[(Int, String)]
+  exists : (String) -> Bool
+  read_text : (String) -> Option[String]
+  readdir : (String) -> Array[String]
+  home : String
+  dirs : Array[String]
+  os : String
+  arch : String
+  ollama_base : String
+  lmstudio_host : String
+  splash_data_dir : Option[String]
+}
+
+struct ModelServerStatus {
+  id : String
+  offered : Bool
+  external_port : Option[Int]
+}
+
+struct ModelServersCache {
+  offered : Map[String, Bool]
+  external_ports : Map[String, Int]
+  mut checked_at_ms : Int64
+}
+
+let MODEL_SERVERS_CACHE : Mutex[ModelServersCache] = Mutex::new(ModelServersCache::{
+  offered: Map::new(),
+  external_ports: Map::new(),
+  checked_at_ms: 0L,
+})
+
+fn model_server_dirs(path_env : String) -> Array[String] {
+  let out : Array[String] = []
+  let sep = if station_sys::os_name() == "win32" { ";" } else { ":" }
+  for part in path_env.split(sep) {
+    let trimmed = part.trim()
+    if trimmed != "" && !out.contains(trimmed) { out.push(trimmed) }
+  }
+  for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+    if !out.contains(extra) { out.push(extra) }
+  }
+  out
+}
+
+fn program_in_dirs(name : String, dirs : Array[String], exists : (String) -> Bool) -> Option[String] {
+  for dir in dirs {
+    let full = if dir.ends_with("/") || dir.ends_with("\\") { dir + name } else { dir + "/" + name }
+    if exists(full) { return Some(full) }
+  }
+  None
+}
+
+fn default_model_server_probe(w : World, stop : host_runtime::CancelToken) -> ModelServerProbe {
+  let path_env = env_get(w, "PATH").unwrap_or("")
+  let home = env_get(w, "HOME").unwrap_or(env_get(w, "USERPROFILE").unwrap_or(""))
+  ModelServerProbe::{
+    probe: fn(url : String, timeout_ms : Int) -> Option[(Int, String)] {
+      match host_connects::http_request_cancel(w, stop, "GET", url, [], "", timeout_ms) {
+        Ok((status, body, _)) => Some((status, body))
+        Err(_) => None
+      }
+    },
+    exists: fn(path : String) -> Bool {
+      station_sys::stat_raw(path).is_some()
+    },
+    read_text: fn(path : String) -> Option[String] {
+      match station_sys::read_file_strict(path) { Ok(b) => Some(b.to_string()); Err(_) => None }
+    },
+    readdir: fn(path : String) -> Array[String] {
+      station_sys::read_dir(path).unwrap_or([])
+    },
+    home,
+    dirs: model_server_dirs(path_env),
+    os: station_sys::os_name(),
+    arch: station_sys::arch_name(),
+    ollama_base: "http://127.0.0.1:11434",
+    lmstudio_host: "http://127.0.0.1",
+    splash_data_dir: env_get(w, "SPLASH_DATA_DIR"),
+  }
+}
+
+/// Non-redirecting HTTP GET probe (`station/src/agents/model-servers.ts` `probeAt`):
+/// 3xx redirects are never followed and return `Some((false, ""))` so another service cannot spoof a local server.
+fn probe_at_http(w : World, stop : host_runtime::CancelToken, url : String, timeout_ms~ : Int = MODEL_SERVER_PROBE_TIMEOUT_MS) -> Option[(Bool, String)] {
+  match host_connects::http_request_cancel(w, stop, "GET", url, [], "", timeout_ms) {
+    Ok((status, body, _)) => {
+      if status >= 200 && status < 300 {
+        Some((true, body))
+      } else {
+        Some((false, ""))
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn probe_ollama_external(p : ModelServerProbe) -> Option[Int] {
+  let (st, text) = match (p.probe)(p.ollama_base + "/", MODEL_SERVER_PROBE_TIMEOUT_MS) {
+    Some(r) => r
+    None => return None
+  }
+  if st < 200 || st >= 300 || !text.contains("Ollama is running") { return None }
+  let (vst, vtext) = match (p.probe)(p.ollama_base + "/api/version", MODEL_SERVER_PROBE_TIMEOUT_MS) {
+    Some(r) => r
+    None => return None
+  }
+  if vst < 200 || vst >= 300 { return None }
+  match base_codec::json_parse(vtext) {
+    Ok(j) => match station_common::json_str_field(j, "version") {
+      Some(_) => Some(11434)
+      None => None
+    }
+    Err(_) => None
+  }
+}
+
+fn probe_ollama_local(p : ModelServerProbe) -> ModelServerStatus {
+  let dirs : Array[String] = []
+  for d in p.dirs { dirs.push(d) }
+  dirs.push("/Applications/Ollama.app/Contents/Resources")
+  let has_bin = program_in_dirs("ollama", dirs, p.exists).is_some()
+  let ext = probe_ollama_external(p)
+  ModelServerStatus::{ id: "ollama-local", offered: has_bin || ext.is_some(), external_port: ext }
+}
+
+fn probe_llama_cpp(p : ModelServerProbe) -> ModelServerStatus {
+  let has_bin = program_in_dirs("llama-server", p.dirs, p.exists).is_some()
+  ModelServerStatus::{ id: "llama-cpp", offered: has_bin, external_port: None }
+}
+
+fn lmstudio_config_port(p : ModelServerProbe) -> Option[Int] {
+  if p.home == "" { return None }
+  let paths = [
+    p.home + "/.cache/lm-studio/.internal/http-server-config.json",
+    p.home + "/.lmstudio/.internal/http-server-config.json",
+  ]
+  for path in paths {
+    match (p.read_text)(path) {
+      Some(text) => {
+        match base_codec::json_parse(text) {
+          Ok(j) => match base_codec::json_get(j, "port") {
+            Some(Num(n, _)) if n == n.floor() && n > 0.0 && n < 65536.0 => return Some(n.to_int())
+            _ => return Some(1234)
+          }
+          Err(_) => return Some(1234)
+        }
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+fn probe_lmstudio(p : ModelServerProbe) -> ModelServerStatus {
+  let port = match lmstudio_config_port(p) {
+    Some(port) => port
+    None => return ModelServerStatus::{ id: "lmstudio", offered: false, external_port: None }
+  }
+  let ext = match (p.probe)(p.lmstudio_host + ":" + port.to_string() + "/lmstudio-greeting", MODEL_SERVER_PROBE_TIMEOUT_MS) {
+    Some((st, text)) if st >= 200 && st < 300 => match base_codec::json_parse(text) {
+      Ok(j) => match base_codec::json_get(j, "lmstudio") { Some(Bool(true)) => Some(port); _ => None }
+      Err(_) => None
+    }
+    _ => None
+  }
+  ModelServerStatus::{ id: "lmstudio", offered: true, external_port: ext }
+}
+
+fn probe_portato(p : ModelServerProbe) -> ModelServerStatus {
+  if (p.os != "darwin" && p.os != "macos") || p.arch != "arm64" {
+    return ModelServerStatus::{ id: "portato", offered: false, external_port: None }
+  }
+  let bin = PORTATO_APP_PATH + "/Contents/MacOS/Portato"
+  ModelServerStatus::{ id: "portato", offered: (p.exists)(bin), external_port: None }
+}
+
+fn is_splash_status(text : String) -> Bool {
+  match base_codec::json_parse(text) {
+    Ok(j) => {
+      let has_ver = match base_codec::json_get(j, "schema_version") {
+        Some(Num(_, _)) => true
+        _ => false
+      }
+      let has_transport = match base_codec::json_get(j, "transport") {
+        Some(Obj(_)) => true
+        _ => false
+      }
+      let has_caps = match base_codec::json_get(j, "capabilities") {
+        Some(Obj(_)) => true
+        _ => false
+      }
+      has_ver && has_transport && has_caps
+    }
+    Err(_) => false
+  }
+}
+
+fn probe_splash_external(p : ModelServerProbe) -> Option[Int] {
+  let base = p.lmstudio_host + ":8000"
+  let (rst, _) = match (p.probe)(base + "/ready", MODEL_SERVER_PROBE_TIMEOUT_MS) {
+    Some(r) => r
+    None => return None
+  }
+  if rst < 200 || rst >= 300 { return None }
+  match (p.probe)(base + "/status", MODEL_SERVER_PROBE_TIMEOUT_MS) {
+    Some((st, text)) if st >= 200 && st < 300 && is_splash_status(text) => Some(8000)
+    _ => None
+  }
+}
+
+fn probe_splash(p : ModelServerProbe) -> ModelServerStatus {
+  if (p.os != "darwin" && p.os != "macos") || p.arch != "arm64" {
+    return ModelServerStatus::{ id: "splash", offered: false, external_port: None }
+  }
+  let has_bin = program_in_dirs("splash", p.dirs, p.exists).is_some()
+  let has_app = (p.exists)(SPLASH_APP_PATH + "/Contents/Resources/splash/python/bin/python3") &&
+  (p.exists)(SPLASH_APP_PATH + "/Contents/Resources/splash/install/launcher.py")
+  let ext = probe_splash_external(p)
+  ModelServerStatus::{ id: "splash", offered: has_bin || has_app || ext.is_some(), external_port: ext }
+}
+
+fn discover_local_model_servers(p : ModelServerProbe) -> Array[ModelServerStatus] {
+  [
+    probe_portato(p),
+    probe_ollama_local(p),
+    probe_llama_cpp(p),
+    probe_lmstudio(p),
+    probe_splash(p),
+  ]
+}
+
+fn refresh_model_servers_cache_with(p : ModelServerProbe, now_ms : Int64) -> (Array[ModelServerStatus], Bool) {
+  let results = discover_local_model_servers(p)
+  let c = MODEL_SERVERS_CACHE.lock()
+  let mut changed = false
+  for r in results {
+    if c.offered.get(r.id).unwrap_or(false) != r.offered {
+      changed = true
+    }
+  }
+  c.offered.clear()
+  c.external_ports.clear()
+  for r in results {
+    c.offered.set(r.id, r.offered)
+    match r.external_port {
+      Some(port) => c.external_ports.set(r.id, port)
+      None => ()
+    }
+  }
+  c.checked_at_ms = now_ms
+  MODEL_SERVERS_CACHE.unlock()
+  (results, changed)
+}
+
+fn maybe_refresh_model_servers_bg(w : World, stop : host_runtime::CancelToken, now_ms : Int64) -> Bool {
+  if host_runtime::cancelled(stop) { return false }
+  let stale = {
+    let c = MODEL_SERVERS_CACHE.lock()
+    let s = c.checked_at_ms == 0L || now_ms - c.checked_at_ms >= MODEL_SERVER_OFFERED_MS
+    MODEL_SERVERS_CACHE.unlock()
+    s
+  }
+  if !stale { return false }
+  let (_, changed) = refresh_model_servers_cache_with(default_model_server_probe(w, stop), now_ms)
+  changed
+}
+
+fn model_server_offered(id : String) -> Bool {
+  let c = MODEL_SERVERS_CACHE.lock()
+  let res = c.offered.get(id).unwrap_or(false)
+  MODEL_SERVERS_CACHE.unlock()
+  res
+}
+
+fn provider_group_of(id : String, served : Bool) -> String {
+  if id == "openrouter" || id == "vercel-ai-gateway" || id == "opencode" || id == "opencode-go" ||
+  id == "command-code" || id == "open-design" || id == "cloudflare-ai-gateway" {
+    return "gateways"
+  }
+  if id == "azure-openai" || id == "groq" || id == "together" || id == "fireworks" ||
+  id == "cerebras" || id == "huggingface" || id == "nvidia" || id == "baseten" ||
+  id == "cloudflare-workers-ai" {
+    return "hosted"
+  }
+  if id == "ollama" || id == "custom" || served {
+    return "local"
+  }
+  "labs"
+}
+
+fn is_legacy_provider_id(id : String) -> Bool {
+  id == "anthropic" || id == "opencode-go"
+}
+
+/// Overview `apiProviders` list (accounts/index.ts `apiProviders`): non-legacy sources,
+/// including local model servers (`ollama-local`, `llama-cpp`, `lmstudio`, `portato`) only when offered.
+fn api_providers_overview_json() -> Array[base_codec::Json] {
+  let offered : Map[String, Bool] = Map::new()
+  {
+    let c = MODEL_SERVERS_CACHE.lock()
+    for k in c.offered.keys() { offered.set(k, c.offered[k]) }
+    MODEL_SERVERS_CACHE.unlock()
+  }
+  match active_model_servers() {
+    Some(ms) => {
+      let b = ms.snap.lock()
+      for k in b.by_id.keys() { offered.set(k, b.by_id[k].offered) }
+      ms.snap.unlock()
+    }
+    None => ()
+  }
+  let out : Array[base_codec::Json] = []
+  for s in station_drivers::provider_sources() {
+    if is_legacy_provider_id(s.id) { continue }
+    if s.served && !offered.get(s.id).unwrap_or(false) { continue }
+    out.push(base_codec::json_obj([
+      ("id", base_codec::json_str(s.id)),
+      ("name", base_codec::json_str(s.name)),
+      ("group", base_codec::json_str(provider_group_of(s.id, s.served))),
+    ]))
+  }
+  out
+}
+
+fn expand_home_path(path : String, home : String) -> String {
+  if path == "~" {
+    home
+  } else if path.starts_with("~/") {
+    home + "/" + path.slice(2, path.length())
+  } else {
+    path
+  }
+}
+
+fn is_mac_arm64(os : String, arch : String) -> Bool {
+  (os == "darwin" || os == "macos") && arch == "arm64"
+}
+
+fn parse_serve_port_filename(name : String) -> Option[Int] {
+  if !name.starts_with("serve-") || !name.ends_with(".json") { return None }
+  let mid = name.slice(6, name.length() - 5)
+  if mid.length() == 0 { return None }
+  let mut acc = 0
+  for i in 0..<mid.length() {
+    let ch = mid.to_bytes()[i].to_int() & 0xFF
+    if ch < 48 || ch > 57 { return None }
+    acc = acc * 10 + (ch - 48)
+    if acc >= 65536 { return None }
+  }
+  if acc > 0 && acc < 65536 { Some(acc) } else { None }
+}
+
+fn portato_recipe(app : String, os : String, arch : String, exists : (String) -> Bool) -> ModelServerRecipe {
+  let program = app + "/Contents/MacOS/Portato"
+  ModelServerRecipe::{
+    id: "portato",
+    name: "Portato",
+    health: "/health",
+    missing: fn() -> Option[ModelServerWords] {
+      if !is_mac_arm64(os, arch) {
+        return Some(ModelServerWords::{ key: "station.modelServer.macOnly", args: [("name", "Portato")] })
+      }
+      if exists(program) {
+        None
+      } else {
+        Some(ModelServerWords::{ key: "station.modelServer.notInstalled", args: [("name", "Portato")] })
+      }
+    },
+    command: Some(fn(port : Int, _model : Option[String]) -> Option[ModelServerCommand] {
+      Some(ModelServerCommand::{
+        program: program,
+        args: [
+          app + "/Contents/Resources/app/node_modules/@mlx-node/cli/dist/cli.js",
+          "serve",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          port.to_string(),
+          "--idle-release",
+          "5m",
+        ],
+        env: [
+          ("ELECTRON_RUN_AS_NODE", "1"),
+          ("MLX_CORE_NATIVE_LIBRARY_PATH", app + "/Contents/Resources/native/mlx-core.darwin-arm64.node"),
+        ],
+      })
+    }),
+    external: None,
+    closed: None,
+  }
+}
+
+fn ollama_recipe(p : ModelServerProbe) -> ModelServerRecipe {
+  let found_prog : Array[Option[String]] = [None]
+  let dirs : Array[String] = []
+  for d in p.dirs { dirs.push(d) }
+  dirs.push("/Applications/Ollama.app/Contents/Resources")
+  ModelServerRecipe::{
+    id: "ollama-local",
+    name: "Ollama",
+    health: "/",
+    missing: fn() -> Option[ModelServerWords] {
+      found_prog[0] = program_in_dirs("ollama", dirs, p.exists)
+      if found_prog[0].is_some() || probe_ollama_external(p).is_some() {
+        None
+      } else {
+        Some(ModelServerWords::{ key: "station.modelServer.notInstalled", args: [("name", "Ollama")] })
+      }
+    },
+    command: Some(fn(port : Int, _model : Option[String]) -> Option[ModelServerCommand] {
+      let prog = match found_prog[0] {
+        Some(s) => s
+        None => program_in_dirs("ollama", dirs, p.exists).unwrap_or("ollama")
+      }
+      Some(ModelServerCommand::{
+        program: prog,
+        args: ["serve"],
+        env: [
+          ("OLLAMA_HOST", "127.0.0.1:" + port.to_string()),
+          ("OLLAMA_CONTEXT_LENGTH", "65536"),
+        ],
+      })
+    }),
+    external: Some(fn() -> Option[Int] { probe_ollama_external(p) }),
+    closed: None,
+  }
+}
+
+fn llama_cpp_recipe(p : ModelServerProbe) -> ModelServerRecipe {
+  let found_prog : Array[Option[String]] = [None]
+  ModelServerRecipe::{
+    id: "llama-cpp",
+    name: "llama.cpp",
+    health: "/health",
+    missing: fn() -> Option[ModelServerWords] {
+      found_prog[0] = program_in_dirs("llama-server", p.dirs, p.exists)
+      if found_prog[0].is_some() {
+        None
+      } else {
+        Some(ModelServerWords::{ key: "station.modelServer.notInstalled", args: [("name", "llama.cpp")] })
+      }
+    },
+    command: Some(fn(port : Int, _model : Option[String]) -> Option[ModelServerCommand] {
+      let prog = match found_prog[0] {
+        Some(s) => s
+        None => program_in_dirs("llama-server", p.dirs, p.exists).unwrap_or("llama-server")
+      }
+      Some(ModelServerCommand::{
+        program: prog,
+        args: ["--host", "127.0.0.1", "--port", port.to_string(), "--jinja", "--sleep-idle-seconds", "300"],
+        env: [],
+      })
+    }),
+    external: None,
+    closed: None,
+  }
+}
+
+fn lmstudio_recipe(p : ModelServerProbe) -> ModelServerRecipe {
+  ModelServerRecipe::{
+    id: "lmstudio",
+    name: "LM Studio",
+    health: "/health",
+    missing: fn() -> Option[ModelServerWords] {
+      if lmstudio_config_port(p).is_some() {
+        None
+      } else {
+        Some(ModelServerWords::{ key: "station.modelServer.notInstalled", args: [("name", "LM Studio")] })
+      }
+    },
+    command: None,
+    external: Some(fn() -> Option[Int] { probe_lmstudio(p).external_port }),
+    closed: Some(ModelServerWords::{ key: "station.modelServer.lmstudioClosed", args: [("name", "LM Studio")] }),
+  }
+}
+
+fn splash_external_port(p : ModelServerProbe) -> Option[Int] {
+  let support = p.home + "/Library/Application Support/Splash"
+  let runtime_dir = support + "/runtime"
+  let ports : Array[Int] = []
+  let add_port = fn(port : Int) -> Unit {
+    if port > 0 && port < 65536 && !ports.contains(port) { ports.push(port) }
+  }
+  let names = (p.readdir)(runtime_dir)
+  names.sort()
+  for name in names {
+    let fname_port = match parse_serve_port_filename(name) { Some(fp) => fp; None => continue }
+    let text = match (p.read_text)(runtime_dir + "/" + name) { Some(t) => t; None => continue }
+    match base_codec::json_parse(text) {
+      Ok(rec) => {
+        if station_common::json_str_field(rec, "phase") != Some("ready") { continue }
+        match station_common::json_str_field(rec, "host") {
+          Some(h) if h != "127.0.0.1" && h != "localhost" => continue
+          _ => ()
+        }
+        let rec_port = match base_codec::json_get(rec, "port") {
+          Some(Num(n, _)) if n == n.floor() && n > 0.0 && n < 65536.0 => n.to_int()
+          _ => fname_port
+        }
+        add_port(rec_port)
+      }
+      Err(_) => ()
+    }
+  }
+  add_port(8000)
+  for port in ports {
+    let base = p.lmstudio_host + ":" + port.to_string()
+    let ready_ok = match (p.probe)(base + "/ready", MODEL_SERVER_PROBE_TIMEOUT_MS) {
+      Some((st, _)) => st >= 200 && st < 300
+      None => false
+    }
+    if !ready_ok { continue }
+    match (p.probe)(base + "/status", MODEL_SERVER_PROBE_TIMEOUT_MS) {
+      Some((st, text)) if st >= 200 && st < 300 && is_splash_status(text) => return Some(port)
+      _ => ()
+    }
+  }
+  None
+}
+
+fn splash_recipe(p : ModelServerProbe, app : String) -> ModelServerRecipe {
+  let support = p.home + "/Library/Application Support/Splash"
+  let launcher = fn() -> Option[(String, Array[String])] {
+    match program_in_dirs("splash", p.dirs, p.exists) {
+      Some(bin) => return Some((bin, []))
+      None => ()
+    }
+    let py = app + "/Contents/Resources/splash/python/bin/python3"
+    let script = app + "/Contents/Resources/splash/install/launcher.py"
+    if (p.exists)(py) && (p.exists)(script) {
+      return Some((py, ["-s", "-u", script]))
+    }
+    None
+  }
+  let installed_models = fn() -> Array[String] {
+    let splash_dir = match p.splash_data_dir {
+      Some(raw) => {
+        let trimmed = raw.trim()
+        if trimmed != "" && (trimmed.starts_with("/") || trimmed == "~" || trimmed.starts_with("~/")) {
+          expand_home_path(trimmed, p.home)
+        } else {
+          support
+        }
+      }
+      None => support
+    }
+    let models_dir = splash_dir + "/models"
+    let out : Array[String] = []
+    let owners = (p.readdir)(models_dir)
+    owners.sort()
+    for owner in owners {
+      if owner.starts_with(".") { continue }
+      let repos = (p.readdir)(models_dir + "/" + owner)
+      repos.sort()
+      for repo in repos {
+        if repo.starts_with(".") { continue }
+        if (p.exists)(models_dir + "/" + owner + "/" + repo + "/model.json") {
+          out.push(owner + "/" + repo)
+        }
+      }
+    }
+    out
+  }
+  let found_launcher : Array[Option[(String, Array[String])]] = [None]
+  ModelServerRecipe::{
+    id: "splash",
+    name: "Splash",
+    health: "/ready",
+    missing: fn() -> Option[ModelServerWords] {
+      if !is_mac_arm64(p.os, p.arch) {
+        return Some(ModelServerWords::{ key: "station.modelServer.macOnly", args: [("name", "Splash")] })
+      }
+      found_launcher[0] = launcher()
+      if found_launcher[0].is_some() || splash_external_port(p).is_some() {
+        None
+      } else {
+        Some(ModelServerWords::{ key: "station.modelServer.notInstalled", args: [("name", "Splash")] })
+      }
+    },
+    command: Some(fn(port : Int, model : Option[String]) -> Option[ModelServerCommand] {
+      let run = match found_launcher[0] {
+        Some(r) => r
+        None => match launcher() { Some(r) => r; None => return None }
+      }
+      let models = installed_models()
+      let chosen = match model {
+        Some(m) if models.contains(m) => m
+        _ => if models.length() > 0 { models[0] } else { return None }
+      }
+      let args : Array[String] = []
+      for a in run.1 { args.push(a) }
+      for a in ["serve", "--model", chosen, "--host", "127.0.0.1", "--port", port.to_string(), "--offline", "--idle-release", "5m", "--no-webui"] {
+        args.push(a)
+      }
+      Some(ModelServerCommand::{
+        program: run.0,
+        args: args,
+        env: [("PYTHONDONTWRITEBYTECODE", "1")],
+      })
+    }),
+    external: Some(fn() -> Option[Int] { splash_external_port(p) }),
+    closed: Some(ModelServerWords::{ key: "station.modelServer.noModels.splash", args: [("name", "Splash")] }),
+  }
+}
+
+fn default_model_server_recipes(w : World, stop : host_runtime::CancelToken) -> Array[ModelServerRecipe] {
+  let p = default_model_server_probe(w, stop)
+  [
+    portato_recipe(PORTATO_APP_PATH, p.os, p.arch, p.exists),
+    ollama_recipe(p),
+    llama_cpp_recipe(p),
+    lmstudio_recipe(p),
+    splash_recipe(p, SPLASH_APP_PATH),
+  ]
+}
+
+let MODEL_SERVER_ERRORS_KEPT : Int = 2000
+
+fn model_server_ports_file(data : String) -> String {
+  data + "/run/model-servers.json"
+}
+
+/// Reads `<data>/run/model-servers.json`: `(own_ports, given_at_ports)`.
+fn read_model_server_ports(data : String) -> (Map[String, Int], Map[String, Int]) {
+  let ports : Map[String, Int] = Map::new()
+  let given : Map[String, Int] = Map::new()
+  let raw = match station_sys::read_file_strict(model_server_ports_file(data)) {
+    Ok(b) => b.to_string()
+    Err(_) => return (ports, given)
+  }
+  match base_codec::json_parse(raw) {
+    Ok(Obj(entries)) => {
+      for kv in entries {
+        if kv.0 == "at" {
+          match kv.1 {
+            Obj(at_entries) => {
+              for akv in at_entries {
+                match valid_port_json(akv.1) {
+                  Some(p) => given.set(akv.0, p)
+                  None => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        } else {
+          match valid_port_json(kv.1) {
+            Some(p) => ports.set(kv.0, p)
+            None => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  (ports, given)
+}
+
+fn write_model_server_ports(data : String, ports : Map[String, Int], given : Map[String, Int]) -> Result[Unit, String] {
+  let fields : Array[(String, base_codec::Json)] = []
+  let pkeys = ports.keys()
+  pkeys.sort()
+  for k in pkeys { fields.push((k, base_codec::json_int(ports[k]))) }
+  let at_fields : Array[(String, base_codec::Json)] = []
+  let gkeys = given.keys()
+  gkeys.sort()
+  for k in gkeys { at_fields.push((k, base_codec::json_int(given[k]))) }
+  fields.push(("at", base_codec::json_obj(at_fields)))
+  write_json_0600_atomic(data, model_server_ports_file(data), base_codec::json_obj(fields))
+}
+
+fn is_machine_proxy_var(name : String) -> Bool {
+  let low = station_common::ascii_lower(name)
+  low == "http_proxy" || low == "https_proxy" || low == "all_proxy" || low == "no_proxy"
+}
+
+fn server_env_without_proxy(base_env : Array[(String, String)], recipe_env : Array[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let seen : Map[String, Int] = Map::new()
+  for kv in base_env {
+    if is_machine_proxy_var(kv.0) { continue }
+    match seen.get(kv.0) {
+      Some(idx) => out[idx] = kv
+      None => {
+        seen.set(kv.0, out.length())
+        out.push(kv)
+      }
+    }
+  }
+  for kv in recipe_env {
+    match seen.get(kv.0) {
+      Some(idx) => out[idx] = kv
+      None => {
+        seen.set(kv.0, out.length())
+        out.push(kv)
+      }
+    }
+  }
+  out
+}
+
+fn model_server_last_line(text : String) -> String {
+  let trimmed = text.trim()
+  if trimmed == "" { return "" }
+  let lines = trimmed.split("\n")
+  let last = lines[lines.length() - 1]
+  if last.length() > 300 { last.slice(0, 300) } else { last }
+}
+
+fn append_server_error_tail(prev : String, line : String) -> String {
+  let combined = prev + line + "\n"
+  if combined.length() > MODEL_SERVER_ERRORS_KEPT {
+    combined.slice(combined.length() - MODEL_SERVER_ERRORS_KEPT, combined.length())
+  } else {
+    combined
+  }
+}

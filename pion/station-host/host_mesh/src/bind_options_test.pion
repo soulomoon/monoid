@@ -1,4 +1,10 @@
 import "base_codec"
+import "crypto"
+import "host_native"
+import "host_runtime"
+import "host_shim"
+import "station_common"
+import "station_sys"
 
 fn hex_list(names : Array[String]) -> String {
   let out : Array[base_codec::Json] = []
@@ -11,15 +17,32 @@ test "the station's bind is Node's: its protocols in Node's order, defaults left
   let bind = station_bind(Bytes::new(32), ["https://relay.example/"], env, "bbr", "")
   debug_assert(bind.op == "iroh.bind", bind.op)
   // (front.ts `FrontEndpoint.bind`: no `dht` but false, no `relayOnly`, no `bindAddr` unset, no `dscp` unset)
-  let want = "{\"alpns\":" + hex_list(["stillfail/admin/1", "stillfail/http/1", "stillfail/station/2", "stillfail/station/1", "comma/tools/1", "stillfail/mesh-enrollment/1"]) + ",\"relayUrls\":[\"https://relay.example/\"],\"discovery\":true,\"congestion\":\"bbr\"}"
+  let want = "{\"alpns\":" + hex_list(["stillfail/admin/1", "stillfail/http/1", "stillfail/station/2", "stillfail/station/1", "comma/tools/1", "stillfail/mesh-enrollment/1"]) + ",\"relayUrls\":[\"https://relay.example/\"],\"discovery\":true,\"congestion\":\"bbr\",\"backupKeepAliveMs\":5000,\"backupIdleMs\":15000}"
   let got = base_codec::json_stringify(bind.args)
   debug_assert(got == want, got)
+}
+
+test "STILLFAIL_NO_BACKUP_SLOW_TIMING and network.backupSlowTiming disable slow backup timing" {
+  let env_off = BindEnv::of(None, None, None, None, no_backup_slow=Some("1"))
+  let got_env_off = base_codec::json_stringify(station_bind(Bytes::new(32), ["https://relay.example/"], env_off, "bbr", "").args)
+  debug_assert(!got_env_off.contains("backupKeepAliveMs") && !got_env_off.contains("backupIdleMs"), got_env_off)
+  let env_on = BindEnv::of(None, None, None, None, no_backup_slow=Some("0"))
+  let got_cfg_off = base_codec::json_stringify(station_bind(Bytes::new(32), ["https://relay.example/"], env_on, "bbr", "", backup_slow=backup_slow_timing_of("{\"network\":{\"backupSlowTiming\":false}}")).args)
+  debug_assert(!got_cfg_off.contains("backupKeepAliveMs") && !got_cfg_off.contains("backupIdleMs"), got_cfg_off)
+  debug_assert(backup_slow_timing_of("{}"), "default backup_slow_timing_of true")
+  debug_assert(backup_slow_timing_of("{\"network\":{\"backupSlowTiming\":true}}"), "explicit true")
+  debug_assert(!backup_slow_timing_of("{\"network\":{\"backupSlowTiming\":false}}"), "explicit false")
+  debug_assert(station_channel_of("{}", "beta") == "beta", "CHANNEL=beta enables")
+  debug_assert(station_channel_of("{}", "stable") == "stable", "CHANNEL=stable stays stable")
+  debug_assert(station_channel_of("{}", "") == "stable", "missing CHANNEL stays stable")
+  debug_assert(station_channel_of("{\"updateChannel\":\"beta\"}", "stable") == "beta", "config updateChannel overrides CHANNEL")
+  debug_assert(station_channel_of("{\"updateChannel\":\"stable\"}", "beta") == "stable", "config updateChannel=stable disables beta")
 }
 
 test "what the environment says is bound as Node binds it" {
   let env = BindEnv::of(Some("1"), Some("1"), Some("127.0.0.1:4100"), Some("46"))
   let got = base_codec::json_stringify(station_bind(Bytes::new(32), [], env, "cubic", "tok").args)
-  for part in ["\"discovery\":false", "\"dht\":false", "\"bindAddr\":\"127.0.0.1:4100\"", "\"congestion\":\"cubic\"", "\"dscp\":46", "\"relayToken\":\"tok\""] {
+  for part in ["\"discovery\":false", "\"dht\":false", "\"bindAddr\":\"127.0.0.1:4100\"", "\"congestion\":\"cubic\"", "\"dscp\":46", "\"relayToken\":\"tok\"", "\"backupKeepAliveMs\":5000", "\"backupIdleMs\":15000"] {
     debug_assert(got.contains(part), got + " lacks " + part)
   }
   debug_assert(!got.contains("relayOnly"), got)
@@ -27,7 +50,7 @@ test "what the environment says is bound as Node binds it" {
   // (an empty address is none, as Node takes it; no DSCP named is none)
   let plain = BindEnv::of(Some("0"), Some("0"), Some(""), None)
   let unset = base_codec::json_stringify(station_bind(Bytes::new(32), [], plain, "bbr", "").args)
-  debug_assert(plain.dscp_refused == "" && !unset.contains("bindAddr") && !unset.contains("dscp") && !unset.contains("dht") && unset.contains("\"discovery\":true"), unset)
+  debug_assert(plain.dscp_refused == "" && !unset.contains("bindAddr") && !unset.contains("dscp") && !unset.contains("dht") && unset.contains("\"discovery\":true") && unset.contains("\"backupKeepAliveMs\":5000"), unset)
 }
 
 test "a DSCP the environment names wrong refuses the bind, as Node's does" {
@@ -43,6 +66,244 @@ test "a DSCP the environment names wrong refuses the bind, as Node's does" {
   }
 }
 
+test "parity(mesh-dscp): live ws.open rejects bad DSCP, marks TCP fd with DSCP 43, times out stalled TLS handshake, and cancels cleanly" {
+  let (stalled_lid, stalled_port) = match host_native::sock_listen_local() {
+    Ok(p) => p
+    Err(e) => panic("sock_listen_local: " + e)
+  }
+  // 1) Shell rejects out-of-range DSCP 0 and 64 before connecting.
+  for bad in [0, 64] {
+    let args = "{\"url\":\"ws://127.0.0.1:" + stalled_port.to_string() + "/v1/hub/ws\",\"dscp\":" + bad.to_string() + "}"
+    match host_native::shell_run("ws.open", args, None, -1, 500) {
+      Ok(_) => panic("expected ws.open to reject dscp=" + bad.to_string())
+      Err(e) => debug_assert(e.contains("1 to 63"), "expected 1 to 63 error, got: " + e)
+    }
+  }
+  // 2) Stalled TLS handshake over DSCP=43 marked TCP socket times out cleanly within budget.
+  let t0 = clock_monotonic_us() / 1000L
+  let tls_args = "{\"url\":\"wss://127.0.0.1:" + stalled_port.to_string() + "/v1/hub/ws\",\"dscp\":43}"
+  let tls_res = host_native::shell_run("ws.open", tls_args, None, -1, 150)
+  let elapsed = clock_monotonic_us() / 1000L - t0
+  debug_assert(tls_res.is_err(), "stalled TLS handshake over DSCP-marked TCP fd must fail/timeout")
+  debug_assert(elapsed < 2500L, "stalled TLS handshake timeout bounded, elapsed=" + elapsed.to_string())
+
+  // 3) Cancelled mid-dial via signalled CancelToken wake fd aborts immediately without leaking handle.
+  let tok = host_runtime::CancelToken::new()
+  let wake_fd = host_runtime::subscribe(tok)
+  host_runtime::cancel(tok)
+  let t1 = clock_monotonic_us() / 1000L
+  let cancel_args = "{\"url\":\"ws://127.0.0.1:" + stalled_port.to_string() + "/v1/hub/ws\",\"dscp\":43}"
+  let cancel_res = host_native::shell_run("ws.open", cancel_args, None, wake_fd, 5000)
+  let cancel_elapsed = clock_monotonic_us() / 1000L - t1
+  host_native::sock_listen_close(stalled_lid)
+  debug_assert(cancel_res.is_err(), "cancelled mid-dial ws.open returns error")
+  debug_assert(cancel_elapsed < 1000L, "cancelled mid-dial returns immediately, elapsed=" + cancel_elapsed.to_string())
+}
+
+fn dscp_ws_accept_key(key : String) -> String {
+  let digest_hex = crypto::sha1_hex((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes())
+  match base_codec::hex_decode(digest_hex) {
+    Some(b) => base_codec::base64_encode(b)
+    None => panic("sha1 hex_decode failed")
+  }
+}
+
+fn dscp_ws_unmask_frame(buf : Bytes, off : Int) -> Option[(Int, Bytes, Int)] {
+  if off + 2 > buf.length() { return None }
+  let opcode = buf[off].to_int() & 0x0F
+  let b1 = buf[off + 1].to_int() & 0xFF
+  let masked = (b1 & 0x80) != 0
+  let plen = b1 & 0x7F
+  if plen >= 126 { return None }
+  let mut pos = off + 2
+  let mask = Bytes::new(4)
+  if masked {
+    if pos + 4 > buf.length() { return None }
+    for i in 0..<4 { mask[i] = buf[pos + i] }
+    pos += 4
+  }
+  if pos + plen > buf.length() { return None }
+  let payload = Bytes::new(plen)
+  for i in 0..<plen {
+    let raw = buf[pos + i].to_int() & 0xFF
+    let v = if masked { raw ^ (mask[i % 4].to_int() & 0xFF) } else { raw }
+    payload[i] = v as Byte
+  }
+  Some((opcode, payload, pos + plen))
+}
+
+fn dscp_ws_encode_frame(opcode : Int, payload : Bytes) -> Bytes {
+  let n = payload.length()
+  let out = Bytes::new(2 + n)
+  out[0] = (0x80 | (opcode & 0x0F)) as Byte
+  out[1] = (n & 0x7F) as Byte
+  for i in 0..<n { out[2 + i] = payload[i] }
+  out
+}
+
+test "parity(mesh-dscp): live ws:// over DSCP=43 marked TCP fd echoes text and binary frames" {
+  if !host_shim::shell_active() {
+    let _ = host_shim::start(station_sys::tmpdir(), false)
+  }
+  let mut seq = 720001L
+  let next_id = fn() -> Int64 { let v = seq; seq += 1L; v }
+
+  // 1. Bind a local TCP listener through the shell.
+  let listen_id = next_id()
+  host_shim::shell_call(listen_id, "tcp.listen", "{\"host\":\"127.0.0.1\",\"port\":0}", None)
+  let mut lid = -1L
+  let mut port = 0
+  for _ in 0..<200 {
+    match host_shim::wait(100L) {
+      Some(ShellDone(d)) if d.id == listen_id => {
+        debug_assert(d.error == "", "tcp.listen failed: " + d.error)
+        let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+        lid = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+        port = station_common::json_int64_field(j, "port").unwrap_or(0L).to_int()
+        break
+      }
+      _ => ()
+    }
+  }
+  debug_assert(lid >= 0L && port > 0, "tcp.listen bound local port")
+
+  // 2. Accept on server and concurrently open ws:// with dscp=43.
+  let acc_id = next_id()
+  let open_id = next_id()
+  host_shim::shell_call(acc_id, "tcp.accept", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(lid))])), None)
+  host_shim::shell_call(open_id, "ws.open", base_codec::json_stringify(base_codec::json_obj([
+    ("url", base_codec::json_str("ws://127.0.0.1:" + port.to_string() + "/v1/hub/ws")),
+    ("dscp", base_codec::json_int(43)),
+    ("binary", base_codec::json_bool(true)),
+  ])), None)
+
+  let mut srv_conn = -1L
+  let mut srv_read_id = -1L
+  let mut ws_id = -1L
+  let mut ws_read_id = -1L
+  let mut handshake_done = false
+  let mut req_buf = ""
+  let mut frame_buf = Bytes::new(0)
+  let mut send1_id = -1L
+  let mut send2_id = -1L
+  let mut sent_client = false
+  let mut got_text = ""
+  let mut got_bin = Bytes::new(0)
+  let mut rx_count = 0
+  let mut last_ws_json = ""
+  let mut srv_ops : Array[Int] = []
+
+  for _ in 0..<80 {
+    if rx_count >= 2 { break }
+    match host_shim::wait(50L) {
+      Some(ShellDone(d)) => {
+        if d.id == acc_id {
+          debug_assert(d.error == "", "tcp.accept: " + d.error)
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+          srv_conn = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+          srv_read_id = next_id()
+          host_shim::shell_call(srv_read_id, "tcp.read", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_conn))])), None)
+        } else if d.id == open_id {
+          debug_assert(d.error == "", "ws.open dscp=43 failed: " + d.error)
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+          ws_id = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+          debug_assert(ws_id >= 0L, "ws handle")
+          if !sent_client {
+            sent_client = true
+            send1_id = next_id()
+            host_shim::shell_call(send1_id, "ws.send", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id)), ("text", base_codec::json_str("hello-hub"))])), None)
+            ws_read_id = next_id()
+            host_shim::shell_call(ws_read_id, "ws.next", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id))])), None)
+          }
+        } else if d.id == send1_id {
+          debug_assert(d.error == "", "ws.send text failed: " + d.error)
+          let bin = Bytes::new(4)
+          bin[0] = 1 as Byte; bin[1] = 2 as Byte; bin[2] = 3 as Byte; bin[3] = 4 as Byte
+          send2_id = next_id()
+          host_shim::shell_call(send2_id, "ws.send", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id))])), Some(bin))
+        } else if d.id == send2_id {
+          debug_assert(d.error == "", "ws.send bin failed: " + d.error)
+        } else if d.id == srv_read_id {
+          match d.bytes {
+            Some(b) if b.length() > 0 => {
+              if !handshake_done {
+                req_buf = req_buf + b.to_string()
+                if req_buf.contains("\r\n\r\n") {
+                  handshake_done = true
+                  let mut ws_key = ""
+                  let lines = req_buf.split("\r\n")
+                  for line in lines {
+                    if station_common::ascii_lower(line).starts_with("sec-websocket-key:") {
+                      ws_key = line.slice(18, line.length()).trim()
+                    }
+                  }
+                  debug_assert(ws_key.length() > 0, "Sec-WebSocket-Key present")
+                  let accept_val = dscp_ws_accept_key(ws_key)
+                  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept_val + "\r\n\r\n"
+                  host_shim::shell_call(next_id(), "tcp.write", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_conn))])), Some(resp.to_bytes()))
+                }
+              } else {
+                // Append incoming WS frame bytes and echo text / binary frames back.
+                let merged = Bytes::new(frame_buf.length() + b.length())
+                for i in 0..<frame_buf.length() { merged[i] = frame_buf[i] }
+                for i in 0..<b.length() { merged[frame_buf.length() + i] = b[i] }
+                let mut off = 0
+                while true {
+                  match dscp_ws_unmask_frame(merged, off) {
+                    Some((op, payload, next_off)) => {
+                      off = next_off
+                      srv_ops.push(op)
+                      if op == 1 {
+                        let out = dscp_ws_encode_frame(1, ("echo:" + payload.to_string()).to_bytes())
+                        host_shim::shell_call(next_id(), "tcp.write", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_conn))])), Some(out))
+                      } else if op == 2 {
+                        let out = dscp_ws_encode_frame(2, payload)
+                        host_shim::shell_call(next_id(), "tcp.write", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_conn))])), Some(out))
+                      }
+                    }
+                    None => break
+                  }
+                }
+                let rem = merged.length() - off
+                let tail = Bytes::new(rem)
+                for i in 0..<rem { tail[i] = merged[off + i] }
+                frame_buf = tail
+              }
+              srv_read_id = next_id()
+              host_shim::shell_call(srv_read_id, "tcp.read", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_conn))])), None)
+            }
+            _ => ()
+          }
+        } else if d.id == ws_read_id {
+          debug_assert(d.error == "", "ws.next failed: " + d.error)
+          last_ws_json = d.json
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+          match station_common::json_str_field(j, "text") {
+            Some(t) => { got_text = t; rx_count += 1 }
+            None => match d.bytes {
+              Some(b) if b.length() > 0 => { got_bin = b; rx_count += 1 }
+              _ => ()
+            }
+          }
+          if rx_count < 2 {
+            ws_read_id = next_id()
+            host_shim::shell_call(ws_read_id, "ws.next", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id))])), None)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+
+  debug_assert(rx_count == 2, "expected 2 echoed WS frames (text + binary), got " + rx_count.to_string() + " text=" + got_text + " last=" + last_ws_json + " srv_ops=" + srv_ops.length().to_string() + " op0=" + (if srv_ops.length() > 0 { srv_ops[0].to_string() } else { "-" }) + " op1=" + (if srv_ops.length() > 1 { srv_ops[1].to_string() } else { "-" }))
+  debug_assert(got_text == "echo:hello-hub", "text frame echoed: " + got_text)
+  debug_assert(got_bin.length() == 4 && got_bin[0].to_int() == 1 && got_bin[1].to_int() == 2 && got_bin[2].to_int() == 3 && got_bin[3].to_int() == 4, "binary frame echoed")
+
+  if ws_id >= 0L { host_shim::shell_call(next_id(), "ws.close", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id))])), None) }
+  if srv_conn >= 0L { host_shim::shell_call(next_id(), "tcp.close", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_conn))])), None) }
+  if lid >= 0L { host_shim::shell_call(next_id(), "tcp.close", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(lid))])), None) }
+}
+
 test "the congestion controller as config.json's network says it" {
   debug_assert(congestion_of("{\"network\":{\"congestion\":\"cubic\"}}") == "cubic", "cubic")
   debug_assert(congestion_of("{\"network\":{\"congestion\":\"reno\"}}") == "bbr", "reno")
@@ -51,10 +312,7 @@ test "the congestion controller as config.json's network says it" {
 }
 
 test "the protocols Node alone serves are told apart, as hex or as they are" {
-  for p in ["stillfail/station/1", "comma/tools/1"] {
-    debug_assert(unserved_alpn(p) && unserved_alpn(base_codec::hex_encode(p.to_bytes())), p)
-  }
-  for p in ["stillfail/admin/1", "stillfail/http/1", "stillfail/station/2", "stillfail/mesh-enrollment/1"] {
+  for p in ["stillfail/admin/1", "stillfail/http/1", "stillfail/station/2", "stillfail/station/1", "comma/tools/1", "stillfail/mesh-enrollment/1"] {
     debug_assert(!unserved_alpn(p) && !unserved_alpn(base_codec::hex_encode(p.to_bytes())), p)
   }
 }
@@ -92,4 +350,184 @@ test "a link whose streams' socket stopped while its control socket opened is no
   plane.front_tick(f.again_at)
   debug_assert(calls_listen(f) && f.opening, "listened on anew once due")
   debug_assert(plane.said.join("\n").contains("stopped taking streams: accept failed"), plane.said.join("\n"))
+}
+
+test "parity(mesh-dscp): custom-CA wss:// over DSCP=43 marked TCP fd verifies TLS, echoes text+binary, rejects untrusted CA, and closes late mid-dial handle on cancel" {
+  // Mirrors station/test/mesh-dscp.test.ts:103-186:
+  // 1) Custom-CA wss:// over DSCP=43 marked TCP fd upgrades TLS, echoes text + binary frames.
+  // 2) Without trusting the test CA, TLS verification rejects the connection.
+  // 3) Mid-dial cancellation closes a late-resolved ws.open handle via ws.close without opening.
+  ct_ensure_shell()
+  let seq = CtSeq::{ n: 740001L }
+  let (lid, port) = ct_listen(seq)
+
+  let acc_id = seq.next()
+  let open_id = seq.next()
+  host_shim::shell_call(acc_id, "tcp.accept", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(lid))])), None)
+  host_shim::shell_call(open_id, "ws.open", base_codec::json_stringify(base_codec::json_obj([
+    ("url", base_codec::json_str("wss://localhost:" + port.to_string() + "/v1/hub/ws")),
+    ("entry", base_codec::json_obj([("host", base_codec::json_str("127.0.0.1")), ("port", base_codec::json_int(port))])),
+    ("dscp", base_codec::json_int(43)),
+    ("caPem", base_codec::json_str(CT_TEST_CA)),
+    ("binary", base_codec::json_bool(true)),
+  ])), None)
+
+  let mut tls_up_id = -1L
+  let mut srv_tls = -1L
+  let mut srv_read_id = -1L
+  let mut ws_id = -1L
+  let mut ws_read_id = -1L
+  let mut handshake_done = false
+  let mut req_buf = ""
+  let mut frame_buf = Bytes::new(0)
+  let mut send1_id = -1L
+  let mut send2_id = -1L
+  let mut got_text = ""
+  let mut got_bin = Bytes::new(0)
+  let mut rx_count = 0
+
+  for _ in 0..<120 {
+    if rx_count >= 2 { break }
+    match host_shim::wait(50L) {
+      Some(ShellDone(d)) => {
+        if d.id == acc_id {
+          debug_assert(d.error == "", "tcp.accept: " + d.error)
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+          let raw_conn = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+          tls_up_id = seq.next()
+          host_shim::shell_call(tls_up_id, "tls.upgrade_server", ct_tls_upgrade_args(raw_conn), None)
+        } else if d.id == tls_up_id {
+          debug_assert(d.error == "", "tls.upgrade_server: " + d.error)
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+          srv_tls = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+          srv_read_id = seq.next()
+          host_shim::shell_call(srv_read_id, "tcp.read", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_tls))])), None)
+        } else if d.id == open_id {
+          debug_assert(d.error == "", "custom-CA wss:// ws.open dscp=43 failed: " + d.error)
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+          ws_id = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+          debug_assert(ws_id >= 0L, "wss handle valid")
+          send1_id = seq.next()
+          host_shim::shell_call(send1_id, "ws.send", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id)), ("text", base_codec::json_str("secure"))])), None)
+          ws_read_id = seq.next()
+          host_shim::shell_call(ws_read_id, "ws.next", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id))])), None)
+        } else if d.id == send1_id {
+          debug_assert(d.error == "", "wss send text: " + d.error)
+          let bin = Bytes::new(3)
+          bin[0] = 9 as Byte; bin[1] = 8 as Byte; bin[2] = 7 as Byte
+          send2_id = seq.next()
+          host_shim::shell_call(send2_id, "ws.send", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id))])), Some(bin))
+        } else if d.id == send2_id {
+          debug_assert(d.error == "", "wss send bin: " + d.error)
+        } else if d.id == srv_read_id {
+          match d.bytes {
+            Some(b) if b.length() > 0 => {
+              if !handshake_done {
+                req_buf = req_buf + b.to_string()
+                if req_buf.contains("\r\n\r\n") {
+                  handshake_done = true
+                  let mut ws_key = ""
+                  for line in req_buf.split("\r\n") {
+                    if station_common::ascii_lower(line).starts_with("sec-websocket-key:") {
+                      ws_key = line.slice(18, line.length()).trim()
+                    }
+                  }
+                  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + dscp_ws_accept_key(ws_key) + "\r\n\r\n"
+                  host_shim::shell_call(seq.next(), "tcp.write", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_tls))])), Some(resp.to_bytes()))
+                }
+              } else {
+                let merged = Bytes::new(frame_buf.length() + b.length())
+                for i in 0..<frame_buf.length() { merged[i] = frame_buf[i] }
+                for i in 0..<b.length() { merged[frame_buf.length() + i] = b[i] }
+                let mut off = 0
+                while true {
+                  match dscp_ws_unmask_frame(merged, off) {
+                    Some((op, payload, next_off)) => {
+                      off = next_off
+                      if op == 1 {
+                        let out = dscp_ws_encode_frame(1, ("tls:" + payload.to_string()).to_bytes())
+                        host_shim::shell_call(seq.next(), "tcp.write", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_tls))])), Some(out))
+                      } else if op == 2 {
+                        let out = dscp_ws_encode_frame(2, payload)
+                        host_shim::shell_call(seq.next(), "tcp.write", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_tls))])), Some(out))
+                      }
+                    }
+                    None => break
+                  }
+                }
+                frame_buf = merged.slice(off, merged.length())
+              }
+              srv_read_id = seq.next()
+              host_shim::shell_call(srv_read_id, "tcp.read", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_tls))])), None)
+            }
+            _ => ()
+          }
+        } else if d.id == ws_read_id {
+          debug_assert(d.error == "", "wss ws.next: " + d.error)
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+          match station_common::json_str_field(j, "text") {
+            Some(t) => { got_text = t; rx_count += 1 }
+            None => match d.bytes {
+              Some(b) if b.length() > 0 => { got_bin = b; rx_count += 1 }
+              _ => ()
+            }
+          }
+          if rx_count < 2 {
+            ws_read_id = seq.next()
+            host_shim::shell_call(ws_read_id, "ws.next", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id))])), None)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(got_text == "tls:secure", "custom-CA wss text echo, got " + got_text)
+  debug_assert(got_bin.length() == 3 && got_bin[0].to_int() == 9 && got_bin[1].to_int() == 8 && got_bin[2].to_int() == 7, "custom-CA wss binary echo")
+  if ws_id >= 0L { host_shim::shell_call(seq.next(), "ws.close", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(ws_id))])), None) }
+  if srv_tls >= 0L { host_shim::shell_call(seq.next(), "tcp.close", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(srv_tls))])), None) }
+
+  // 2) Without trusting CT_TEST_CA, TLS verification must reject the connection.
+  let acc2_id = seq.next()
+  let untrusted_id = seq.next()
+  host_shim::shell_call(acc2_id, "tcp.accept", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(lid))])), None)
+  host_shim::shell_call(untrusted_id, "ws.open", base_codec::json_stringify(base_codec::json_obj([
+    ("url", base_codec::json_str("wss://localhost:" + port.to_string() + "/v1/hub/ws")),
+    ("entry", base_codec::json_obj([("host", base_codec::json_str("127.0.0.1")), ("port", base_codec::json_int(port))])),
+    ("dscp", base_codec::json_int(43)),
+  ])), None)
+  let mut untrusted_failed = false
+  let mut tls_up2_id = -1L
+  for _ in 0..<80 {
+    if untrusted_failed { break }
+    match host_shim::wait(50L) {
+      Some(ShellDone(d)) => {
+        if d.id == acc2_id && d.error == "" {
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+          let raw2 = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+          tls_up2_id = seq.next()
+          host_shim::shell_call(tls_up2_id, "tls.upgrade_server", ct_tls_upgrade_args(raw2), None)
+        } else if d.id == untrusted_id {
+          debug_assert(d.error != "", "untrusted CA must fail TLS handshake")
+          untrusted_failed = true
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(untrusted_failed, "untrusted CA rejected")
+  host_shim::shell_call(seq.next(), "tcp.unlisten", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(lid))])), None)
+
+  // 3) Mid-dial cancellation closing late TCP/WS handle via production Plane::hub_completed.
+  let p = stream_test_plane("/mesh-dscp-late-cancel", "", false)
+  p.hub.opening = -777L
+  p.hub.stale_open = true
+  let serial_before = p.serial
+  let handled = p.hub_completed(host_shim::ShellDone::{ id: -777L, error: "", json: "{\"id\":999}", bytes: None }, 1000L, 1700000000L)
+  debug_assert(handled, "late cancelled ws.open completion handled")
+  debug_assert(p.hub.handle.is_none(), "late cancelled ws.open never opens hub handle")
+  debug_assert(p.serial == serial_before - 1L, "late cancelled ws.open immediately issues ws.close")
+  // Late error after cancel must not crash or trigger disconnect.
+  p.hub.opening = -778L
+  p.hub.stale_open = true
+  debug_assert(p.hub_completed(host_shim::ShellDone::{ id: -778L, error: "closed", json: "{}", bytes: None }, 1001L, 1700000000L), "late cancelled err ignored")
 }

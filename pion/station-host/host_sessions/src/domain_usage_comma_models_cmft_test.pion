@@ -1,0 +1,351 @@
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "host_connects"
+import "host_native"
+import "sql_db"
+import "station_connects"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+fn d2_cmft_install_schema(db : sql_db::Db) -> Unit {
+  match db.exec(station_connects::CLOUD_CHANNEL_SCHEMA_SQL) {
+    Ok(_) => ()
+    Err(e) => panic("CLOUD_CHANNEL_SCHEMA_SQL failed: " + e.message)
+  }
+  for sql in station_connects::CLOUD_CHANNEL_OUTBOX_MIGRATE_SQLS {
+    match db.exec(sql) {
+      Ok(_) => ()
+      Err(e) => {
+        if !e.message.contains("duplicate column") {
+          panic("CLOUD_CHANNEL_OUTBOX_MIGRATE_SQLS failed: " + e.message + " on " + sql)
+        }
+      }
+    }
+  }
+}
+
+test "domain2(cmft-host-isolation): launch_instructions isolates mcp_only sessions from host memory/rules while keeping ordinary sessions intact" {
+  let root = lrm_tmp_dir("d2-iso")
+  let data = root + "/data"
+  let agent = data + "/agent"
+  let iso_ws = root + "/iso-ws"
+  let normal_ws = root + "/normal-ws"
+  debug_assert(station_sys::mkdir_p(data + "/mesh"), "mkdir mesh")
+  debug_assert(station_sys::mkdir_p(agent + "/skills/team-build"), "mkdir team-build")
+  debug_assert(station_sys::mkdir_p(agent + "/skills/machines"), "mkdir machines")
+  debug_assert(station_sys::mkdir_p(agent + "/skills/people"), "mkdir people")
+  debug_assert(station_sys::mkdir_p(iso_ws), "mkdir iso_ws")
+  debug_assert(station_sys::mkdir_p(normal_ws), "mkdir normal_ws")
+  debug_assert(station_sys::write_file_atomic(data + "/mesh/cloud.json", "{\"name\":\"gt1\"}".to_bytes()), "write cloud.json")
+  debug_assert(station_sys::write_file_atomic(agent + "/MEMORY.md", "- HOST_GLOBAL_RULE: never open subagents\n".to_bytes()), "write MEMORY.md")
+  debug_assert(station_sys::write_file_mode(agent + "/skills/team-build/SKILL.md", "---\nname: team-build\ndescription: build notes\n---\nTEAM_BUILD_SKILL\n".to_bytes(), 420, false), "write team-build")
+  debug_assert(station_sys::write_file_mode(agent + "/skills/machines/gt1.md", "HOST_MACHINE_MEM\n".to_bytes(), 420, false), "write gt1.md")
+  debug_assert(station_sys::write_file_mode(agent + "/skills/people/alice@example.com.md", "HOST_PERSON_MEM\n".to_bytes(), 420, false), "write alice.md")
+
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  d2_cmft_install_schema(db)
+
+  let iso_key = "channel:c:comma-1:cmft:worker:p1:a1"
+  let out_key = "channel:legacy:v1"
+  let normal_key = "ember:CHAT:1.0"
+  let owner_contract = "## CMFT runtime\nAnswer only through im_api.* tools."
+  let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO cloud_channel_sessions(chat_key, thread_key, outbound_mode, context_rev, system_instructions, session_mcp_json, meta_json, transport, connect_id, updated_at) VALUES (?1, 'cmft:worker:p1:a1', 'mcp_only', 1, ?2, '{}', '{}', 'connect', 'comma-1', 1000)",
+      [base_codec::json_str(iso_key), base_codec::json_str(owner_contract)],
+    )?
+    let _ = t.run(
+      "INSERT INTO cloud_channel_sessions(chat_key, thread_key, outbound_mode, context_rev, system_instructions, session_mcp_json, meta_json, transport, connect_id, updated_at) VALUES (?1, 'legacy:v1', 'channel_outbound', 1, '', '{}', '{}', 'station', '', 1000)",
+      [base_codec::json_str(out_key)],
+    )?
+    Ok(())
+  })
+  debug_assert(seed_r.is_ok(), "seed cloud_channel_sessions")
+
+  debug_assert(cmft_host_isolated(db, iso_key), "mcp_only is host isolated")
+  debug_assert(!cmft_host_isolated(db, out_key), "channel_outbound is not host isolated")
+  debug_assert(!cmft_host_isolated(db, normal_key), "ordinary session is not host isolated")
+
+  let iso_row : Map[String, base_codec::Json] = Map::new()
+  iso_row.set("key", base_codec::json_str(iso_key))
+  iso_row.set("workspace", base_codec::json_str(iso_ws))
+  iso_row.set("cwd", base_codec::json_null())
+  iso_row.set("created_by", base_codec::json_str("alice@example.com"))
+  iso_row.set("ws", base_codec::json_null())
+  let iso_inst = match launch_instructions(db, data, iso_row, iso_ws, None, "") {
+    Ok(s) => s
+    Err(e) => panic("iso launch_instructions failed: " + e)
+  }
+  let expected_iso = station_drivers::isolated_session_instructions(iso_ws, data + "/repos", "gt1", station_sys::os_name()) + "\n\n" + owner_contract
+  debug_assert(iso_inst == expected_iso, "isolated instructions match isolated_session_instructions + owner contract byte for byte")
+  for absent in ["HOST_GLOBAL_RULE", "HOST_MACHINE_MEM", "HOST_PERSON_MEM", "<memory", "Route memory into four layers", "Only chat_post reaches people", "options card", "project_manage", "chat_configure"] {
+    debug_assert(!iso_inst.contains(absent), "isolated instructions must not contain: " + absent)
+  }
+  for present in ["Session workspace: " + iso_ws, "Shared repository cache: " + data + "/repos", "Station: gt1", "skill_read", "chat_state", owner_contract] {
+    debug_assert(iso_inst.contains(present), "isolated instructions must contain: " + present)
+  }
+  debug_assert(iso_inst.ends_with(owner_contract), "owner contract comes last")
+  debug_assert(station_sys::lstat_raw(iso_ws + "/.stillfail-instructions.md").is_none(), "no still.fail instructions file written for isolated session")
+
+  // Isolated sessions still link workspace skills when opened without an explicit project cwd.
+  match launch_workspace_skills(data, iso_row, None) {
+    Ok(Some(sd)) => debug_assert(sd == agent + "/skills", "isolated session links workspace skills: " + sd)
+    _ => panic("isolated session must still link workspace skills")
+  }
+  let cwd_row : Map[String, base_codec::Json] = Map::new()
+  cwd_row.set("key", base_codec::json_str(iso_key))
+  cwd_row.set("cwd", base_codec::json_str(iso_ws))
+  cwd_row.set("ws", base_codec::json_null())
+  match launch_workspace_skills(data, cwd_row, None) {
+    Ok(None) => ()
+    _ => panic("session with explicit cwd must not link workspace skills")
+  }
+
+  // Ordinary chat on the same station keeps full host rules, global/machine/person memory, and skills.
+  let norm_row : Map[String, base_codec::Json] = Map::new()
+  norm_row.set("key", base_codec::json_str(normal_key))
+  norm_row.set("workspace", base_codec::json_str(normal_ws))
+  norm_row.set("cwd", base_codec::json_null())
+  norm_row.set("created_by", base_codec::json_str("alice@example.com"))
+  norm_row.set("ws", base_codec::json_null())
+  let norm_inst = match launch_instructions(db, data, norm_row, normal_ws, None, "") {
+    Ok(s) => s
+    Err(e) => panic("normal launch_instructions failed: " + e)
+  }
+  for kept in ["Only chat_post reaches people", "Route memory into four layers", "project_manage", "<memory path=", "HOST_GLOBAL_RULE", "HOST_MACHINE_MEM", "HOST_PERSON_MEM"] {
+    debug_assert(norm_inst.contains(kept), "ordinary instructions must keep: " + kept)
+  }
+
+  // Shared agent_root fails closed when config.json exists but is corrupt (never silently falls back).
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", "{bad json".to_bytes()), "write bad config.json")
+  debug_assert(agent_root(data).is_err(), "corrupt existing config.json must return Err")
+  db.close()
+  host_native::release_shell()
+  lrm_rm_dir(root)
+}
+
+test "domain2(pion-cmft-sqlite): CLOUD_CHANNEL_SCHEMA_SQL idempotent migration, 5-case trigger matrix, watermark union, and startup hydrate" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  // Fresh unrelated station DB has no cloud_channel_sessions table.
+  let probe_before = match db.first("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'cloud_channel_sessions' LIMIT 1", []) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(probe_before.is_none(), "fresh DB has no cloud_channel_sessions table")
+
+  // Install schema + migrations twice to prove idempotency.
+  d2_cmft_install_schema(db)
+  d2_cmft_install_schema(db)
+
+  let trig_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    // 1. mcp_only station session -> 0 rows
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at, home) VALUES (1, 'channel', 'ch', '1', 1000, 'channel:cmft:router:p1')", [])?
+    let _ = t.run("INSERT INTO cloud_channel_sessions(chat_key, thread_key, outbound_mode, context_rev, system_instructions, session_mcp_json, meta_json, transport, connect_id, updated_at) VALUES ('channel:cmft:router:p1', 'cmft:router:p1', 'mcp_only', 100, 'sys', '{}', '{}', 'station', '', 1000)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (1, 1, '1001', 'message', 'agent', 'a', 'internal thought', 1001)", [])?
+    // 2. mcp_only connect-namespaced session -> 0 rows
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at, home) VALUES (2, 'channel', 'ch', '2', 1000, 'channel:c:conn-1:cmft:router:p1')", [])?
+    let _ = t.run("INSERT INTO cloud_channel_sessions(chat_key, thread_key, outbound_mode, context_rev, system_instructions, session_mcp_json, meta_json, transport, connect_id, updated_at) VALUES ('channel:c:conn-1:cmft:router:p1', 'cmft:router:p1', 'mcp_only', 100, 'sys', '{}', '{}', 'connect', 'conn-1', 1000)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (2, 1, '1002', 'message', 'agent', 'a', 'connect internal thought', 1002)", [])?
+    // 3. legacy v1 channel_outbound session -> 1 row with canonical thread_key
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at, home) VALUES (3, 'channel', 'ch', '3', 1000, 'channel:legacy:v1')", [])?
+    let _ = t.run("INSERT INTO cloud_channel_sessions(chat_key, thread_key, outbound_mode, context_rev, system_instructions, session_mcp_json, meta_json, transport, connect_id, updated_at) VALUES ('channel:legacy:v1', 'legacy:v1', 'channel_outbound', 1, '', '{}', '{}', 'station', '', 1000)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (3, 1, '1003', 'message', 'agent', 'a', 'legacy reply', 1003)", [])?
+    // 4. legacy channel:* with no cloud_channel_sessions row -> 1 row
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at, home) VALUES (4, 'channel', 'ch', '4', 1000, 'channel:legacy:norow')", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (4, 1, '1004', 'message', 'agent', 'a', 'norow reply', 1004)", [])?
+    // 5. personal non-channel session -> 0 rows
+    let _ = t.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at, home) VALUES (5, 'chat', 'CHAT', '5', 1000, 'chat:personal-1')", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (5, 1, '1005', 'message', 'agent', 'a', 'personal reply', 1005)", [])?
+    Ok(())
+  })
+  debug_assert(trig_r.is_ok(), "trigger matrix inserts")
+
+  let outbox = match db.all("SELECT thread_key, chat_key, text FROM cloud_channel_outbox ORDER BY at ASC", []) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  debug_assert(outbox.length() == 2, "exactly 2 outbox rows: " + outbox.length().to_string())
+  debug_assert(text_column(outbox[0], "thread_key") == "legacy:v1" && text_column(outbox[0], "chat_key") == "channel:legacy:v1" && text_column(outbox[0], "text") == "legacy reply", "row 0")
+  debug_assert(text_column(outbox[1], "thread_key") == "legacy:norow" && text_column(outbox[1], "chat_key") == "channel:legacy:norow" && text_column(outbox[1], "text") == "norow reply", "row 1")
+
+  // Mid-turn steer provenance union: strict (delivered_at, rowid) watermark excludes prior turn even at identical ms.
+  let ck = "channel:c:conn-1:cmft:router:p1"
+  let wm_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO cloud_channel_inbound(id, chat_key, thread_key, metadata_json, at) VALUES ('m-prev', ?1, 'cmft:router:p1', '{\"source_message_id\":\"src-prev\",\"project_id\":\"p1\"}', 1000)", [base_codec::json_str(ck)])?
+    let _ = t.run("INSERT INTO cloud_channel_inbound(id, chat_key, thread_key, metadata_json, at) VALUES ('m-1', ?1, 'cmft:router:p1', '{\"source_message_id\":\"src-1\",\"project_id\":\"p1\"}', 1000)", [base_codec::json_str(ck)])?
+    let _ = t.run("INSERT INTO cloud_channel_inbound(id, chat_key, thread_key, metadata_json, at) VALUES ('m-2', ?1, 'cmft:router:p1', '{\"source_message_id\":\"src-2\",\"project_id\":\"p1\"}', 1050)", [base_codec::json_str(ck)])?
+    let _ = t.run("INSERT INTO cloud_channel_inbound(id, chat_key, thread_key, metadata_json, at) VALUES ('m-pend', ?1, 'cmft:router:p1', '{\"source_message_id\":\"src-undelivered\",\"project_id\":\"p1\"}', 1090)", [base_codec::json_str(ck)])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (2, 10, 'm-prev', 'message', 'person', 'p', 'old', 1000)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (2, 11, 'm-1', 'message', 'person', 'p', 'turn start', 1000)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (2, 12, 'm-2', 'message', 'person', 'p', 'mid-turn steer', 1050)", [])?
+    let _ = t.run("INSERT INTO entries(thread, n, ts, kind, author_kind, author, text, at) VALUES (2, 13, 'm-pend', 'message', 'person', 'p', 'not yet', 1090)", [])?
+    let _ = t.run("INSERT INTO deliveries(thread, n, session, delivered_at) VALUES (2, 10, ?1, 1000)", [base_codec::json_str(ck)])?
+    Ok(())
+  })
+  debug_assert(wm_r.is_ok(), "seed watermark rows")
+  let wm = match db.first("SELECT delivered_at, rowid AS rid FROM deliveries WHERE session = ?1 AND delivered_at IS NOT NULL ORDER BY delivered_at DESC, rowid DESC LIMIT 1", [base_codec::json_str(ck)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing watermark")
+  }
+  let wm_at = count_number(wm, "delivered_at").to_int64()
+  let wm_rid = count_number(wm, "rid").to_int64()
+  debug_assert(wm_at == 1000L, "watermark at == 1000")
+  let deliv_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO deliveries(thread, n, session, delivered_at) VALUES (2, 11, ?1, 1000)", [base_codec::json_str(ck)])?
+    let _ = t.run("INSERT INTO deliveries(thread, n, session, delivered_at) VALUES (2, 12, ?1, 1050)", [base_codec::json_str(ck)])?
+    let _ = t.run("INSERT INTO deliveries(thread, n, session, delivered_at) VALUES (2, 13, ?1, NULL)", [base_codec::json_str(ck)])?
+    Ok(())
+  })
+  debug_assert(deliv_r.is_ok(), "deliver turn 2 rows")
+  let union_rows = match db.all(
+    "SELECT c.metadata_json FROM entries e JOIN deliveries d ON d.thread = e.thread AND d.n = e.n JOIN cloud_channel_inbound c ON c.id = e.ts WHERE d.session = ?1 AND d.delivered_at IS NOT NULL AND (d.delivered_at > ?2 OR (d.delivered_at = ?2 AND d.rowid > ?3)) ORDER BY e.n ASC",
+    [base_codec::json_str(ck), sql_db::int64_to_json(wm_at), sql_db::int64_to_json(wm_rid)],
+  ) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  debug_assert(union_rows.length() == 2, "union has 2 rows: " + union_rows.length().to_string())
+  debug_assert(text_column(union_rows[0], "metadata_json").contains("src-1"), "first is src-1")
+  debug_assert(text_column(union_rows[1], "metadata_json").contains("src-2"), "second is src-2")
+
+  // Startup hydrate skips transport='connect' and archived sessions.
+  let hyd_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, archived_at) VALUES ('channel:cmft:router:p1', 'channel', 'channel', 'claude', 'p1', '/w', 't1', 1000, 1000, 'ws-1', NULL)", [])?
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, archived_at) VALUES ('channel:cmft:worker:archived', 'channel', 'channel', 'claude', 'p1', '/w', 't2', 1000, 1000, 'ws-1', 1500)", [])?
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, archived_at) VALUES ('channel:c:conn-1:cmft:router:p2', 'channel', 'channel', 'claude', 'p1', '/w', 't3', 1000, 1000, 'ws-1', NULL)", [])?
+    let _ = t.run("UPDATE cloud_channel_sessions SET session_mcp_json = '{\"cft\":{\"type\":\"http\",\"url\":\"https://cue.example/mcp\"}}' WHERE chat_key = 'channel:cmft:router:p1'", [])?
+    let _ = t.run("INSERT INTO cloud_channel_sessions(chat_key, thread_key, outbound_mode, context_rev, system_instructions, session_mcp_json, meta_json, transport, connect_id, updated_at) VALUES ('channel:cmft:worker:archived', 'cmft:worker:archived', 'mcp_only', 1, '', '{\"cft\":{\"type\":\"http\",\"url\":\"https://cue.example/mcp\"}}', '{}', 'station', '', 1000)", [])?
+    let _ = t.run("INSERT INTO cloud_channel_sessions(chat_key, thread_key, outbound_mode, context_rev, system_instructions, session_mcp_json, meta_json, transport, connect_id, updated_at) VALUES ('channel:c:conn-1:cmft:router:p2', 'cmft:router:p2', 'mcp_only', 1, '', '{\"cft\":{\"type\":\"http\",\"url\":\"https://cue.example/mcp\"}}', '{}', 'connect', 'conn-1', 1000)", [])?
+    Ok(())
+  })
+  debug_assert(hyd_r.is_ok(), "seed hydrate rows")
+  let hydrated = match db.all(
+    "SELECT c.chat_key, c.transport FROM cloud_channel_sessions c JOIN sessions s ON s.key = c.chat_key WHERE c.transport != 'connect' AND s.archived_at IS NULL AND length(c.session_mcp_json) > 2",
+    [],
+  ) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  debug_assert(hydrated.length() == 1 && text_column(hydrated[0], "chat_key") == "channel:cmft:router:p1" && text_column(hydrated[0], "transport") == "station", "only active station session hydrates")
+  db.close()
+}
+
+test "domain2(pion-cmft-sqlite): real builders_usage::Counter deduplicates streaming Claude message.id and increments turn 2 delta" {
+  let root = lrm_tmp_dir("d2-cmft-usage")
+  let data_dir = root + "/data"
+  let home_dir = root + "/home"
+  let ws_dir = root + "/ws"
+  let claude_home = home_dir + "/.claude"
+  let mut slug = ""
+  for i in 0..<ws_dir.length() {
+    let ch = ws_dir.code_unit_at(i)
+    let is_alnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+    slug = slug + (if is_alnum { ws_dir.slice(i, i + 1) } else { "-" })
+  }
+  let proj_dir = claude_home + "/projects/" + slug
+  debug_assert(station_sys::mkdir_p(data_dir), "mkdir data")
+  debug_assert(station_sys::mkdir_p(ws_dir), "mkdir ws")
+  debug_assert(station_sys::mkdir_p(proj_dir), "mkdir proj")
+  debug_assert(host_native::acquire_shell(data_dir), "acquire_shell")
+
+  let db = match sql_db::Db::create(data_dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let ck = "channel:cmft:router:p1"
+  let sid = "claude-sid-cmft-e2e"
+  let seed_r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.exec("CREATE TABLE IF NOT EXISTS usage_counter (id INTEGER PRIMARY KEY CHECK(id=1), since INTEGER NOT NULL, through INTEGER NOT NULL)")?
+    let _ = t.exec("ALTER TABLE usage_files ADD COLUMN counter_cutoff INTEGER")?
+    let _ = t.exec("ALTER TABLE usage_files ADD COLUMN counter_anchor TEXT")?
+    let _ = t.exec("ALTER TABLE usage_files ADD COLUMN speed TEXT")?
+    let _ = t.run("INSERT OR REPLACE INTO usage_counter(id, since, through) VALUES (1, 0, 1796180000000)", [])?
+    let _ = t.run("INSERT INTO sessions(key, connect, scope, runtime, profile, model, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at) VALUES (?1, 'channel', 'channel', 'claude', 'p1', 'claude-sonnet-4-5', ?2, ?3, ?4, 'tok', 0, 1796180000000, 1796180000000)", [base_codec::json_str(ck), base_codec::json_str(ws_dir), base_codec::json_str(ws_dir), base_codec::json_str(sid)])?
+    let _ = t.run("INSERT INTO runtime_sessions(session_key, id, profile, at, runtime) VALUES (?1, ?2, 'p1', 1796180000000, 'claude')", [base_codec::json_str(ck), base_codec::json_str(sid)])?
+    let _ = t.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, profile) VALUES ('t-1', ?1, 'user', 1796180000000, 1796180005000, 'p1')", [base_codec::json_str(ck)])?
+    Ok(())
+  })
+  match seed_r { Ok(_) => (); Err(e) => panic("seed usage session: " + e.message) }
+
+  let tr_path = proj_dir + "/" + sid + ".jsonl"
+  let turn1_lines = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"check status\"},\"timestamp\":\"2026-12-02T05:00:00.000Z\"}\n" +
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-12-02T05:00:01.000Z\",\"message\":{\"id\":\"msg_turn1_dup\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"Checking...\"}],\"usage\":{\"input_tokens\":1200,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":200,\"output_tokens\":110}}}\n" +
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-12-02T05:00:02.000Z\",\"message\":{\"id\":\"msg_turn1_dup\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"cft__im_api_send\",\"input\":{}}],\"usage\":{\"input_tokens\":1200,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":200,\"output_tokens\":340}}}\n"
+  debug_assert(station_sys::write_file_atomic(tr_path, turn1_lines.to_bytes()), "write turn1 jsonl")
+
+  let counter = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  let ask1 = base_codec::json_obj([
+    ("id", base_codec::json_int(1)),
+    ("dataDir", base_codec::json_str(data_dir)),
+    ("started", base_codec::json_num(1796180006000.0)),
+    ("homes", base_codec::json_arr([base_codec::json_str(claude_home)])),
+    ("only", base_codec::json_arr([base_codec::json_str(ck)])),
+  ])
+  match counter.read(ask1) {
+    Ok(ans1) => debug_assert(count_number(match ans1 { Obj(fs) => { let m : Map[String, base_codec::Json] = Map::new(); for p in fs { m.set(p.0, p.1) }; m }; _ => Map::new() }, "added") >= 1.0, "turn 1 added >= 1")
+    Err(e) => panic("counter turn 1 failed: " + e)
+  }
+  let row1 = match db.first("SELECT COALESCE(SUM(input), 0) AS inp, COALESCE(SUM(output), 0) AS outp, COALESCE(SUM(cache_read), 0) AS cr, COALESCE(SUM(cache_write + cache_write_long), 0) AS cw FROM usage_totals WHERE session = ?1", [base_codec::json_str(ck)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing usage_totals row1")
+  }
+  debug_assert(count_number(row1, "inp") == 1200.0 && count_number(row1, "outp") == 340.0 && count_number(row1, "cr") == 500.0 && count_number(row1, "cw") == 200.0, "zero double-counting on duplicate message.id")
+
+  let turn2_line = "{\"type\":\"assistant\",\"timestamp\":\"2026-12-02T05:00:10.000Z\",\"message\":{\"id\":\"msg_turn2\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}],\"usage\":{\"input_tokens\":800,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":50,\"output_tokens\":160}}}\n"
+  debug_assert(station_sys::write_file_atomic(tr_path, (turn1_lines + turn2_line).to_bytes()), "append turn2 jsonl")
+  let ask2 = base_codec::json_obj([
+    ("id", base_codec::json_int(2)),
+    ("dataDir", base_codec::json_str(data_dir)),
+    ("started", base_codec::json_num(1796180015000.0)),
+    ("homes", base_codec::json_arr([base_codec::json_str(claude_home)])),
+    ("only", base_codec::json_arr([base_codec::json_str(ck)])),
+  ])
+  debug_assert(counter.read(ask2).is_ok(), "counter turn 2 ok")
+  let row2 = match db.first("SELECT COALESCE(SUM(input), 0) AS inp, COALESCE(SUM(output), 0) AS outp, COALESCE(SUM(cache_read), 0) AS cr, COALESCE(SUM(cache_write + cache_write_long), 0) AS cw FROM usage_totals WHERE session = ?1", [base_codec::json_str(ck)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing usage_totals row2")
+  }
+  debug_assert(count_number(row2, "inp") - 1200.0 == 800.0 && count_number(row2, "outp") - 340.0 == 160.0 && count_number(row2, "cr") - 500.0 == 100.0 && count_number(row2, "cw") - 200.0 == 50.0, "exact turn 2 incremental delta")
+  db.close()
+  host_native::release_shell()
+  lrm_rm_dir(root)
+}
+
+test "domain2(comma-relay): posted_file slot serving, target restart persistence, and local leave/fetched invariants" {
+  let root = lrm_tmp_dir("d2-comma-relay")
+  let shot = root + "/shot.png"
+  debug_assert(station_sys::write_file_atomic(shot, "png!!".to_bytes()), "write shot.png")
+
+  // Target restart persistence: relayed connect record survives reload with relayStation + workspace + runtime.
+  let target_tasks_path = root + "/target-tasks.json"
+  let start = host_connects::CommaTaskStart::{ requester: "u_ada", title: "", runtime: Some("claude"), model: None, memory: None, extra: [] }
+  debug_assert(host_connects::comma_tasks_invited(target_tasks_path, "cm@st_relay", "cnv_1", start, 0L, None, workspace="ws_1", place=[("relayStation", base_codec::json_str("st_relay"))]).is_ok(), "invite on target")
+  debug_assert(host_connects::comma_tasks_given(target_tasks_path, "cm@st_relay", "cnv_1", Some(2L), None, None).is_ok(), "given 2 on target")
+  let raw_target = match station_sys::read_file_strict(target_tasks_path) { Ok(b) => b.to_string(); Err(_) => panic("read target tasks") }
+  debug_assert(raw_target.contains("\"relayStation\":\"st_relay\"") && raw_target.contains("\"workspace\":\"ws_1\"") && raw_target.contains("\"fetched\":2"), "target tasks persisted: " + raw_target)
+
+  // Relay-side local leave marks left=true without touching fetched (unreachable target leaves locally).
+  let relay_tasks_path = root + "/relay-tasks.json"
+  debug_assert(host_connects::comma_tasks_invited(relay_tasks_path, "cm", "cnv_1", start, 0L, None, workspace="ws_1", place=[("targetStation", base_codec::json_str("st_target"))]).is_ok(), "invite on relay")
+  debug_assert(host_connects::comma_tasks_mark_left(relay_tasks_path, "cm", "cnv_1").is_ok(), "mark left on relay")
+  let raw_relay = match station_sys::read_file_strict(relay_tasks_path) { Ok(b) => b.to_string(); Err(_) => panic("read relay tasks") }
+  debug_assert(raw_relay.contains("\"targetStation\":\"st_target\"") && raw_relay.contains("\"left\":true") && raw_relay.contains("\"fetched\":0"), "relay local leave persisted: " + raw_relay)
+
+  // RELAYED_POSTING + read_range_path serves posted attachment bytes accurately for task.posted_file.
+  let slot = "cm@st_relay\npost-k1"
+  let f = host_connects::CommaOutFile::{ index: 0, name: "shot.png", path: shot, size: 5L }
+  let m = RELAYED_POSTING.lock()
+  m.set(slot, ("cnv_1", [f]))
+  RELAYED_POSTING.unlock()
+  match host_connects::read_range_path(shot, 0L, COMMA_PART_BYTES) {
+    Ok((chunk, total, _)) => debug_assert(total == 5L && base_codec::base64_encode(chunk) == base_codec::base64_encode("png!!".to_bytes()), "posted_file range read matches")
+    Err(e) => panic("read_range_path failed: " + e.to_string())
+  }
+  let m2 = RELAYED_POSTING.lock()
+  let _ = m2.remove(slot)
+  RELAYED_POSTING.unlock()
+  lrm_rm_dir(root)
+}

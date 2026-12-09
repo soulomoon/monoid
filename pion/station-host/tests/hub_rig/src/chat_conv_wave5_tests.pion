@@ -1,0 +1,684 @@
+// Wave 5 Chat / Conversation / Handover parity suites:
+// - Component-level ReadIndexBuilder + answer_read_at_with_cancel suites (World + Scope):
+//   - chat-history-pending-card.test.ts:115-144 (concurrent handover-gated card_posts cancel sharing)
+//   - chat-history-reader.test.ts:96-108 (concurrent handover-gated page_letters cancel sharing)
+//   - chat-list-index-reader.test.ts:39-139 & chat-list-worker.test.ts (handover wait, abandoned cancel, shared prep, retry)
+// - Live HubTestRig actor suites:
+//   - conversation-extra.test.ts:157-166 (two-agent conversation cc posting once to picked Slack thread only)
+//   - handover-recovery.test.ts:218-274 (launcher handover / handover.json auto-resume + pending merge vs crash manual resume + plan-error fallback)
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+extern "C" fn setenv(name : Ptr, value : Ptr, overwrite : Int) -> Int
+extern "C" fn unsetenv(name : Ptr) -> Int
+
+let W5_CUT_OFF_NOTICE : String = "the station started again and could not take up the agent's process; its turn was ended"
+
+fn w5_http_read(w : World, fd : Int) -> (String, String, String) {
+  let mut acc = ""
+  while !acc.contains("\r\n\r\n") && acc.length() < 32768 {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { break }
+    acc = acc + chunk
+  }
+  let hdr_end = acc.index_of("\r\n\r\n")
+  if hdr_end < 0 { return ("", "", "") }
+  let head = acc.slice(0, hdr_end)
+  let mut body = acc.slice(hdr_end + 4, acc.length())
+  let lines = head.split("\r\n")
+  let mut method = ""
+  let mut target = ""
+  if lines.length() > 0 {
+    let parts = lines[0].split(" ")
+    if parts.length() >= 2 { method = parts[0]; target = parts[1] }
+  }
+  let mut content_len = 0
+  for i in 1..<lines.length() {
+    let line = lines[i]
+    let colon = line.index_of(":")
+    if colon > 0 {
+      let k = line.slice(0, colon).trim()
+      if k == "Content-Length" || k == "content-length" {
+        content_len = base_codec::parse_int64_str(line.slice(colon + 1, line.length()).trim()).unwrap_or(0L).to_int()
+      }
+    }
+  }
+  while body.length() < content_len {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { break }
+    body = body + chunk
+  }
+  (method, target, body)
+}
+
+fn w5_http_send(w : World, fd : Int, status : Int, body : String) -> Unit {
+  let msg = "HTTP/1.1 " + status.to_string() + " OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+  let _ = tcp_write(w, fd, msg)
+}
+
+fn w5_seed_recent_fixture(db : sql_db::Db) -> Unit {
+  rig_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('here','ember','all','claude','cc','/work','here',1,1,'here')",
+      [],
+    ).is_ok(),
+    "seed here session",
+  )
+  rig_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('away','ember','all','claude','cc','/work','away',1,1,'away')",
+      [],
+    ).is_ok(),
+    "seed away session",
+  )
+  rig_assert(
+    db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(1,'ember','CHAT','named','Named','here',1)", []).is_ok(),
+    "seed named thread",
+  )
+  rig_assert(
+    db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(2,'ember','CHAT','shared','Shared',NULL,1)", []).is_ok(),
+    "seed shared thread",
+  )
+  rig_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'here','ember',1)", []).is_ok(), "join here")
+  rig_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'missing','ember',1)", []).is_ok(), "join missing")
+  rig_assert(
+    db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(3,'ember','CHAT','orphan','Orphan',NULL,1)", []).is_ok(),
+    "seed orphan thread",
+  )
+  rig_assert(
+    db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(4,'ember','CHAT','away','Away','away',1)", []).is_ok(),
+    "seed away thread",
+  )
+}
+
+// 1. Component-level chat-history-pending-card.test.ts:115-144:
+// Concurrent historyPendingCard readers share old card_posts preparation after handover when one cancels.
+fn suite_wave5_chat_history_pending_card(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, path, db) = wave3_fresh_db("hist-card-w5")
+    let card_json = "{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}"
+    rig_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','1.1',1)", []).is_ok(), "t1")
+    rig_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'ember','CHAT','2.1',1)", []).is_ok(), "t2")
+    let _ = host_sessions::read_indexes(db)
+    rig_assert(db.run("DELETE FROM card_post_scopes WHERE thread=1", []).is_ok(), "unprepare t1")
+    let _ = db.exec("BEGIN")
+    rig_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,text,card,at) VALUES(1,1,'message',NULL,'1.1','agent','worker','ask',?1,1)",
+        [base_codec::json_str(card_json)],
+      ).is_ok(),
+      "card msg",
+    )
+    for n in 2..<152 {
+      rig_assert(
+        db.run(
+          "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,text,card,at) VALUES(1,?1,'edit',1,NULL,'agent','worker','ask',?2,?1)",
+          [base_codec::json_int(n), base_codec::json_str(card_json)],
+        ).is_ok(),
+        "seed edit",
+      )
+    }
+    let _ = db.exec("COMMIT")
+
+    let parent = host_runtime::CancelToken::new()
+    let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+    let cancel_abandoned = host_runtime::CancelToken::new()
+    let cancel_kept = host_runtime::CancelToken::new()
+    let started_ch : Channel[Unit] = Channel::new(2)
+    let abandoned_ch : Channel[host_http::Reply] = Channel::new(1)
+    let kept_ch : Channel[host_http::Reply] = Channel::new(1)
+
+    spawn(s, fn() -> Unit {
+      let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+      let _ = started_ch.send(())
+      let rep = host_sessions::answer_read_at_with_cancel(
+        rdb, dir, Map::new(), "en", "historyPendingCard",
+        [("thread", base_codec::json_int(1))],
+        1700000000000L, cancel_abandoned, bring_cancel=Some(cancel_abandoned),
+      )
+      rdb.close()
+      let _ = abandoned_ch.send(rep)
+    })
+    spawn(s, fn() -> Unit {
+      let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+      let _ = started_ch.send(())
+      let rep = host_sessions::answer_read_at_with_cancel(
+        rdb, dir, Map::new(), "en", "historyPendingCard",
+        [("thread", base_codec::json_int(1))],
+        1700000000000L, cancel_kept, bring_cancel=Some(cancel_kept),
+      )
+      rdb.close()
+      let _ = kept_ch.send(rep)
+    })
+    let _ = started_ch.recv_timeout(5000L)
+    let _ = started_ch.recv_timeout(5000L)
+
+    let short_rep = host_sessions::answer_read_at_with_cancel(
+      db, dir, Map::new(), "en", "historyPendingCard",
+      [("thread", base_codec::json_int(2))],
+      1700000000000L, host_runtime::CancelToken::new(),
+    )
+    rig_assert(short_rep.status == 200 && short_rep.body.trim() == "null", "short thread returned null: " + short_rep.body)
+
+    host_runtime::cancel(cancel_abandoned)
+    let ab_rep = match abandoned_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout abandoned historyPendingCard") }
+    rig_assert(ab_rep.status == 503 && ab_rep.body.contains("read cancelled"), "abandoned cancelled: " + ab_rep.body)
+
+    b.release_handover()
+    let kp_rep = match kept_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout kept historyPendingCard") }
+    rig_assert(kp_rep.status == 200 && kp_rep.body.trim() == "1", "kept returned 1: status=" + kp_rep.status.to_string() + " body=" + kp_rep.body)
+
+    b.stop()
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 2. Component-level chat-history-reader.test.ts:96-108:
+// Concurrent chatHistoryMessages readers share bounded old-letter preparation after handover when one cancels.
+fn suite_wave5_chat_history_reader(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, path, db) = wave3_fresh_db("hist-reader-w5")
+    rig_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','1.1',1)", []).is_ok(), "t1")
+    rig_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'ember','CHAT','2.1',1)", []).is_ok(), "t2")
+    let _ = db.exec("BEGIN")
+    rig_assert(
+      db.run("INSERT INTO entries(thread,n,kind,ts,letter,author_kind,author,text,at) VALUES(1,1,'message','1.1',NULL,'agent','worker','kept',1)", []).is_ok(),
+      "kept msg",
+    )
+    for n in 2..<152 {
+      let ts_j = if n == 2 { base_codec::json_str("edit.1") } else { base_codec::json_null() }
+      rig_assert(
+        db.run(
+          "INSERT INTO entries(thread,n,kind,ts,letter,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'letter','agent','worker',?3,?1)",
+          [base_codec::json_int(n), ts_j, base_codec::json_str("other-" + n.to_string())],
+        ).is_ok(),
+        "seed letter edit",
+      )
+    }
+    rig_assert(
+      db.run("INSERT INTO entries(thread,n,kind,ts,letter,author_kind,author,text,at) VALUES(2,1,'message','short.1',NULL,'agent','worker','short',1)", []).is_ok(),
+      "short msg",
+    )
+    let _ = db.exec("COMMIT")
+
+    let parent = host_runtime::CancelToken::new()
+    let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+    let cancel_abandoned = host_runtime::CancelToken::new()
+    let cancel_kept = host_runtime::CancelToken::new()
+    let started_ch : Channel[Unit] = Channel::new(2)
+    let abandoned_ch : Channel[host_http::Reply] = Channel::new(1)
+    let kept_ch : Channel[host_http::Reply] = Channel::new(1)
+
+    spawn(s, fn() -> Unit {
+      let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+      let _ = started_ch.send(())
+      let rep = host_sessions::answer_read_at_with_cancel(
+        rdb, dir, Map::new(), "en", "chatHistoryMessages",
+        [("thread", base_codec::json_int(1)), ("before", base_codec::json_null()), ("limit", base_codec::json_int(1))],
+        1700000000000L, cancel_abandoned, bring_cancel=Some(cancel_abandoned),
+      )
+      rdb.close()
+      let _ = abandoned_ch.send(rep)
+    })
+    spawn(s, fn() -> Unit {
+      let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+      let _ = started_ch.send(())
+      let rep = host_sessions::answer_read_at_with_cancel(
+        rdb, dir, Map::new(), "en", "chatHistoryMessages",
+        [("thread", base_codec::json_int(1)), ("before", base_codec::json_null()), ("limit", base_codec::json_int(1))],
+        1700000000000L, cancel_kept, bring_cancel=Some(cancel_kept),
+      )
+      rdb.close()
+      let _ = kept_ch.send(rep)
+    })
+    let _ = started_ch.recv_timeout(5000L)
+    let _ = started_ch.recv_timeout(5000L)
+
+    let short_rep = host_sessions::answer_read_at_with_cancel(
+      db, dir, Map::new(), "en", "chatHistoryMessages",
+      [("thread", base_codec::json_int(2)), ("before", base_codec::json_null()), ("limit", base_codec::json_int(1))],
+      1700000000000L, host_runtime::CancelToken::new(),
+    )
+    rig_assert(short_rep.status == 200 && short_rep.body.contains("\"short\""), "short thread returned short: " + short_rep.body)
+
+    let edit_rep = host_sessions::answer_read_at_with_cancel(
+      db, dir, Map::new(), "en", "chatHistoryMessages",
+      [("thread", base_codec::json_int(1)), ("before", base_codec::json_str("edit.1")), ("limit", base_codec::json_int(1))],
+      1700000000000L, host_runtime::CancelToken::new(),
+    )
+    rig_assert(edit_rep.status == 200 && edit_rep.body.trim() == "null", "before=edit.1 returned null: " + edit_rep.body)
+
+    host_runtime::cancel(cancel_abandoned)
+    let ab_rep = match abandoned_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout abandoned chatHistoryMessages") }
+    rig_assert(ab_rep.status == 503 && ab_rep.body.contains("read cancelled"), "abandoned cancelled: " + ab_rep.body)
+
+    b.release_handover()
+    let kp_rep = match kept_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout kept chatHistoryMessages") }
+    rig_assert(kp_rep.status == 200 && kp_rep.body.contains("\"kept\""), "kept returned kept: status=" + kp_rep.status.to_string() + " body=" + kp_rep.body)
+
+    b.stop()
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 3. Component-level chat-list-index-reader.test.ts:39-139 & chat-list-worker.test.ts:
+// ReadIndexBuilder Scope worker handover gating, abandoned cancel avoiding prep,
+// shared prep when one cancels, and retry after error.
+fn suite_wave5_chat_list_reader_worker(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // (a) Two concurrent recentChatList readers share handover-gated build while limit=0 answers immediately.
+    {
+      let (dir, path, db) = wave3_fresh_db("recent-share-w5")
+      w5_seed_recent_fixture(db)
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let started_ch : Channel[Unit] = Channel::new(2)
+      let ch1 : Channel[host_http::Reply] = Channel::new(1)
+      let ch2 : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let tok = host_runtime::CancelToken::new()
+        let _ = started_ch.send(())
+        let rep = host_sessions::answer_read_at_with_cancel(
+          rdb, dir, Map::new(), "en", "recentChatList",
+          [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+          1700000000000L, tok, bring_cancel=Some(tok),
+        )
+        rdb.close()
+        let _ = ch1.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let tok = host_runtime::CancelToken::new()
+        let _ = started_ch.send(())
+        let rep = host_sessions::answer_read_at_with_cancel(
+          rdb, dir, Map::new(), "en", "recentChatList",
+          [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+          1700000000000L, tok, bring_cancel=Some(tok),
+        )
+        rdb.close()
+        let _ = ch2.send(rep)
+      })
+      let _ = started_ch.recv_timeout(5000L)
+      let _ = started_ch.recv_timeout(5000L)
+
+      let empty_rep = host_sessions::answer_read_at_with_cancel(
+        db, dir, Map::new(), "en", "recentChatList",
+        [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(0))],
+        1700000000000L, host_runtime::CancelToken::new(),
+      )
+      rig_assert(empty_rep.status == 200 && empty_rep.body.contains("\"total\":0"), "limit=0 returned empty: " + empty_rep.body)
+      rig_assert(wave3_i64(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name='recent_scope_tracked'", []) == 0L, "recent_scope_tracked absent before handover")
+
+      b.release_handover()
+      let r1 = match ch1.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout recent 1") }
+      let r2 = match ch2.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout recent 2") }
+      rig_assert(r1.status == 200 && r2.status == 200, "both recentChatList succeeded")
+      rig_assert(r1.body == r2.body && r1.body.contains("\"Named\""), "shared recentChatList equal with Named: " + r1.body)
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (b) Abandoned recentChatList does NOT prepare 'here' after handover.
+    {
+      let (dir, path, db) = wave3_fresh_db("recent-aband-w5")
+      w5_seed_recent_fixture(db)
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let cancel_ab = host_runtime::CancelToken::new()
+      let started_ch : Channel[Unit] = Channel::new(1)
+      let ab_ch : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb ab: " + e.message) }
+        let _ = started_ch.send(())
+        let rep = host_sessions::answer_read_at_with_cancel(
+          rdb, dir, Map::new(), "en", "recentChatList",
+          [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+          1700000000000L, cancel_ab, bring_cancel=Some(cancel_ab),
+        )
+        rdb.close()
+        let _ = ab_ch.send(rep)
+      })
+      let _ = started_ch.recv_timeout(5000L)
+      host_runtime::cancel(cancel_ab)
+      let ab_rep = match ab_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout abandoned recent") }
+      rig_assert(ab_rep.status == 503 && ab_rep.body.contains("read cancelled"), "abandoned recent cancelled: " + ab_rep.body)
+      b.release_handover()
+      // Deterministic worker-loop barrier: prepare an unrelated scope ('away') so the worker loop has
+      // processed any post-handover queue items, then assert 'here' was never tracked.
+      let tok_away = host_runtime::CancelToken::new()
+      let away_rep = host_sessions::answer_read_at_with_cancel(
+        db, dir, Map::new(), "en", "recentChatList",
+        [("ws", base_codec::json_str("away")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+        1700000000000L, tok_away, bring_cancel=Some(tok_away),
+      )
+      rig_assert(away_rep.status == 200, "barrier away succeeded")
+      rig_assert(wave3_i64(db, "SELECT COUNT(*) AS n FROM recent_scope_tracked WHERE ws='here'", []) == 0L, "abandoned recent did not prepare 'here'")
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (c) One cancelled + one kept concurrent recentChatList: kept still finishes after handover.
+    {
+      let (dir, path, db) = wave3_fresh_db("recent-onecancel-w5")
+      w5_seed_recent_fixture(db)
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      let cancel_ab = host_runtime::CancelToken::new()
+      let cancel_kp = host_runtime::CancelToken::new()
+      let started_ch : Channel[Unit] = Channel::new(2)
+      let ab_ch : Channel[host_http::Reply] = Channel::new(1)
+      let kp_ch : Channel[host_http::Reply] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+        let _ = started_ch.send(())
+        let rep = host_sessions::answer_read_at_with_cancel(
+          rdb, dir, Map::new(), "en", "recentChatList",
+          [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+          1700000000000L, cancel_ab, bring_cancel=Some(cancel_ab),
+        )
+        rdb.close()
+        let _ = ab_ch.send(rep)
+      })
+      spawn(s, fn() -> Unit {
+        let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+        let _ = started_ch.send(())
+        let rep = host_sessions::answer_read_at_with_cancel(
+          rdb, dir, Map::new(), "en", "recentChatList",
+          [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+          1700000000000L, cancel_kp, bring_cancel=Some(cancel_kp),
+        )
+        rdb.close()
+        let _ = kp_ch.send(rep)
+      })
+      let _ = started_ch.recv_timeout(5000L)
+      let _ = started_ch.recv_timeout(5000L)
+      host_runtime::cancel(cancel_ab)
+      let ab_rep = match ab_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout ab") }
+      rig_assert(ab_rep.status == 503 && ab_rep.body.contains("read cancelled"), "first cancelled")
+      b.release_handover()
+      let kp_rep = match kp_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout kp") }
+      rig_assert(kp_rep.status == 200 && kp_rep.body.contains("\"Named\""), "kept succeeded with Named: " + kp_rep.body)
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (d) Failed worker preparation attempt retries cleanly on subsequent request.
+    {
+      let (dir, path, db) = wave3_fresh_db("recent-retry-w5")
+      w5_seed_recent_fixture(db)
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, true)
+      let tok0 = host_runtime::CancelToken::new()
+      let rep0 = host_sessions::answer_read_at_with_cancel(
+        db, dir, Map::new(), "en", "recentChatList",
+        [("ws", base_codec::json_str("away")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+        1700000000000L, tok0, bring_cancel=Some(tok0),
+      )
+      rig_assert(rep0.status == 200, "prime away scope: " + rep0.body)
+      rig_assert(
+        db.exec("CREATE TRIGGER fail_recent_w5 BEFORE INSERT ON recent_scope_tracked BEGIN SELECT RAISE(ABORT, 'recent boom'); END").is_ok(),
+        "plant trigger",
+      )
+      let tok1 = host_runtime::CancelToken::new()
+      let rep1 = host_sessions::answer_read_at_with_cancel(
+        db, dir, Map::new(), "en", "recentChatList",
+        [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+        1700000000000L, tok1, bring_cancel=Some(tok1),
+      )
+      rig_assert(rep1.status == 503, "first attempt failed cleanly under trigger: " + rep1.body)
+      rig_assert(db.exec("DROP TRIGGER fail_recent_w5").is_ok(), "drop trigger")
+      let tok2 = host_runtime::CancelToken::new()
+      let rep2 = host_sessions::answer_read_at_with_cancel(
+        db, dir, Map::new(), "en", "recentChatList",
+        [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))],
+        1700000000000L, tok2, bring_cancel=Some(tok2),
+      )
+      rig_assert(rep2.status == 200 && rep2.body.contains("\"Named\""), "retry succeeded with Named: " + rep2.body)
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+  })
+}
+
+// 4. Live HubTestRig conversation-extra.test.ts:157-166:
+// Two-agent conversation sharing a Slack thread + second Slack thread on member 2:
+// cc picking only [slackThread.id] posts ONCE to C1/600.1 via real HTTP Slack API and sends nothing to C2/600.9.
+fn suite_wave5_conversation_extra_cc(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    rig_assert(lfd >= 0, "tcp_listen mock slack")
+    let port = tcp_local_port(w, lfd)
+    let origin = "http://127.0.0.1:" + port.to_string()
+    let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), origin.as_cstr(), 1)
+
+    let posted_ch : Channel[String] = Channel::new(8)
+    let posted_cnt = AtomicInt::new(0)
+    let done_flag = AtomicInt::new(0)
+    spawn(s, fn() -> Unit {
+      while done_flag.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        if done_flag.load() != 0 { tcp_close(w, cfd); break }
+        let (method, target, body) = w5_http_read(w, cfd)
+        if method == "" { tcp_close(w, cfd); continue }
+        if target == "/users.lookupByEmail" {
+          w5_http_send(w, cfd, 200, "{\"ok\":true,\"user\":{\"id\":\"UADA\"}}")
+        } else if target == "/chat.postMessage" {
+          let _ = posted_cnt.fetch_add(1)
+          w5_http_send(w, cfd, 200, "{\"ok\":true,\"ts\":\"600.99\"}")
+          let _ = posted_ch.send(body)
+        } else {
+          w5_http_send(w, cfd, 404, "{\"ok\":false,\"error\":\"unknown\"}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let rig = HubTestRig::start(w, s)
+    let cfg_json = "{\"lang\":\"en\",\"workspace\":\"ws\",\"connects\":[{\"id\":\"cl\",\"kind\":\"slack\",\"workspace\":\"ws\",\"slack\":{\"botToken\":\"xoxb-cl-test\",\"appToken\":\"xapp-test\"},\"bind\":{\"runtime\":\"claude\"}},{\"id\":\"gpt\",\"kind\":\"slack\",\"workspace\":\"ws\",\"slack\":{\"botToken\":\"xoxb-gpt-test\",\"appToken\":\"xapp-test\"},\"bind\":{\"runtime\":\"codex\"}}]}"
+    rig_assert(station_sys::write_file_atomic(rig.data + "/config.json", cfg_json.to_bytes()), "write config.json")
+
+    let db = rig.db()
+    let k1 = "cl:C1:600.1"
+    let k2 = "gpt:C1:600.1"
+    rig_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,conv,ws) VALUES(?1,'cl','thread','claude','cc',?2,'t1',100,100,?1,'ws')",
+        [base_codec::json_str(k1), base_codec::json_str(rig.data + "/w1")],
+      ).is_ok(),
+      "insert k1",
+    )
+    rig_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,conv,ws) VALUES(?1,'gpt','thread','codex','cx',?2,'t2',200,200,?3,'ws')",
+        [base_codec::json_str(k2), base_codec::json_str(rig.data + "/w2"), base_codec::json_str(k1)],
+      ).is_ok(),
+      "insert k2",
+    )
+    let slack_tid = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','C1','600.1',100) RETURNING id", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+      _ => 0L
+    }
+    let other_tid = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','C2','600.9',100) RETURNING id", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+      _ => 0L
+    }
+    let home_tid = match db.first("INSERT INTO threads(surface,channel,thread_ts,home,created_at) VALUES('ember','CHAT',?1,?1,100) RETURNING id", [base_codec::json_str(k1)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+      _ => 0L
+    }
+    rig_assert(slack_tid > 0L && other_tid > 0L && home_tid > 0L, "created 3 threads")
+    rig_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'cl',100)", [sql_db::int64_to_json(slack_tid), base_codec::json_str(k1)]).is_ok(), "k1 in slack")
+    rig_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'gpt',200)", [sql_db::int64_to_json(slack_tid), base_codec::json_str(k2)]).is_ok(), "k2 in slack")
+    rig_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'gpt',210)", [sql_db::int64_to_json(other_tid), base_codec::json_str(k2)]).is_ok(), "k2 in other")
+    rig_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',220)", [sql_db::int64_to_json(home_tid), base_codec::json_str(k1)]).is_ok(), "k1 in home")
+    rig_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',230)", [sql_db::int64_to_json(home_tid), base_codec::json_str(k2)]).is_ok(), "k2 in home")
+    db.close()
+
+    let body = "{\"text\":\"update for C1 only\",\"cc\":[" + slack_tid.to_string() + "]}"
+    let (st, rep_body) = rig.member_post("/threads/" + home_tid.to_string() + "/messages", body)
+    rig_assert(st == 200, "member_post cc status=" + st.to_string() + " body=" + rep_body)
+
+    let first_post = match posted_ch.recv_timeout(5000L) {
+      Ok(Some(b)) => b
+      _ => panic("timeout waiting for Slack chat.postMessage")
+    }
+    rig_assert(posted_cnt.load() == 1, "expected exactly 1 Slack chat.postMessage, got " + posted_cnt.load().to_string())
+    rig_assert(first_post.contains("channel=C1") && first_post.contains("thread_ts=600.1"), "posted to C1/600.1: " + first_post)
+    rig_assert(first_post.contains("update+for+C1+only") || first_post.contains("update%20for%20C1%20only"), "posted text matches: " + first_post)
+
+    // Synchronize via actor mailbox round-trips (zero sleep_ms) until Request::CcDone has persisted the station notice.
+    let mut picked_n = 0L
+    for _ in 0..<200 {
+      let _ = rig.member_post("/sessions/dismiss-interrupted", "{}")
+      let cdb = rig.db()
+      picked_n = wave3_i64(cdb, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND author_kind='station'", [sql_db::int64_to_json(slack_tid)])
+      cdb.close()
+      if picked_n >= 1L { break }
+    }
+    let cdb2 = rig.db()
+    let other_n = wave3_i64(cdb2, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1", [sql_db::int64_to_json(other_tid)])
+    cdb2.close()
+    rig_assert(picked_n >= 1L, "cc station notice stored in picked slackThread")
+    rig_assert(other_n == 0L, "unpicked otherThread received nothing, got " + other_n.to_string())
+    rig_assert(posted_cnt.load() == 1, "still exactly 1 Slack chat.postMessage after drain")
+
+    done_flag.store(1)
+    let wake_fd = tcp_connect(w, "127.0.0.1", port)
+    if wake_fd >= 0 { tcp_close(w, wake_fd) }
+    tcp_close(w, lfd)
+    let _ = unsetenv("STILLFAIL_SLACK_API".as_cstr())
+    rig.close()
+  })
+}
+
+fn w5_seed_cut_off_chat(w : World, s : Scope, title : String) -> (String, String, String) {
+  let rig1 = HubTestRig::start(w, s)
+  let data = rig1.data
+  let (key, tid) = rig1.open_chat(runtime="claude", title=title)
+  rig_assert(rig1.send_message(tid, "active before restart").status == 200, "send msg " + title)
+  let t1 = rig1.wait_turn()
+  t1.mark_written()
+  t1.complete()
+  rig1.stop_keep_dir()
+  let db_fix = match sql_db::Db::attach(data + "/stillfail.db", 5000) { Ok(d) => d; Err(e) => panic("db_fix: " + e.message) }
+  rig_assert(db_fix.run("UPDATE sessions SET running=1 WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "re-mark running")
+  rig_assert(db_fix.run("UPDATE turns SET ended_at=NULL, outcome=NULL WHERE session_key=?1", [base_codec::json_str(key)]).is_ok(), "re-open turn")
+  db_fix.close()
+  (data, key, tid)
+}
+
+// 5. Live HubTestRig handover-recovery.test.ts:218-274 + P1-1 + P2-4:
+// - Case 1: launcher_handed_over=true without handover.json -> auto-resumes with RESUME_AFTER_RESTART + merged pending msg, 0 cut-off notices, 0 interrupted.
+// - Case 2: launcher_handed_over=false without handover.json -> crash restart does NOT auto-spawn, binds exact RESTART_CUT_OFF_NOTICE, interrupted=1.
+// - Case 3 (P1-1): launcher_handed_over=false WITH handover.json -> auto-resumes with RESUME_AFTER_RESTART, 0 cut-off notices, 0 interrupted.
+// - Case 4 (P2-4): launcher_handed_over=true with broken profile -> resume_turn fails and falls back to exact RESTART_CUT_OFF_NOTICE + interrupted=1.
+fn suite_wave5_handover_recovery_launcher(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // Case 1: launcher handover without handover.json + pending message merge.
+    {
+      let (data, key, tid) = w5_seed_cut_off_chat(w, s, "ho-launcher-1")
+      let _ = station_sys::unlink_under_nofollow(data + "/run", "handover.json")
+      let db_p = match sql_db::Db::attach(data + "/stillfail.db", 5000) { Ok(d) => d; Err(e) => panic("db_p: " + e.message) }
+      rig_assert(db_p.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,99,'message','99.1','person','alice@example.com','queued before update',1700000005)", [base_codec::json_str(tid)]).is_ok(), "seed pending entry")
+      rig_assert(db_p.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,99,?2)", [base_codec::json_str(tid), base_codec::json_str(key)]).is_ok(), "seed pending delivery")
+      db_p.close()
+
+      let rig2 = HubTestRig::start_in_dir(w, s, data, launcher_handed_over=true)
+      let t2 = rig2.wait_turn()
+      rig_assert(t2.key == key, "case1: auto-resumed turn key matches")
+      rig_assert(t2.prompt.contains("restarted while you were in the middle of a turn"), "case1: auto-resume prompt: " + t2.prompt)
+      rig_assert(t2.prompt.contains("queued before update"), "case1: merged pending message into resume prompt: " + t2.prompt)
+      let (dst, dbody) = rig2.member_post("/sessions/dismiss-interrupted", "{}")
+      rig_assert(dst == 200 && dbody.contains("\"dismissed\":0"), "case1: interrupted must be 0, got " + dbody)
+      let db2 = rig2.db()
+      let notice_cnt = wave3_i64(db2, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND author_kind='station' AND text=?2", [base_codec::json_str(tid), base_codec::json_str(W5_CUT_OFF_NOTICE)])
+      db2.close()
+      rig_assert(notice_cnt == 0L, "case1: launcher handover must not post RESTART_CUT_OFF_NOTICE, got " + notice_cnt.to_string())
+      t2.mark_written()
+      let _ = rig2.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([
+        ("kind", base_codec::json_str("all_done")),
+        ("done", base_codec::json_str("resumed after launcher handover")),
+      ]))
+      t2.complete()
+      rig2.wait_idle(key)
+      rig2.close()
+    }
+
+    // Case 2: unexpected crash (launcher_handed_over=false, no handover.json) -> no auto-spawn, exact notice=1, interrupted=1.
+    {
+      let (data, key, tid) = w5_seed_cut_off_chat(w, s, "ho-crash-2")
+      let _ = station_sys::unlink_under_nofollow(data + "/run", "handover.json")
+
+      let rig2 = HubTestRig::start_in_dir(w, s, data, launcher_handed_over=false)
+      let (dst, dbody) = rig2.member_post("/sessions/dismiss-interrupted", "{}")
+      rig_assert(dst == 200 && dbody.contains("\"dismissed\":1"), "case2: crash restart must record interrupted=1, got " + dbody)
+      rig_assert(!(rig2.launch_ch.try_recv() is Ok(Some(_))), "case2: crash restart must not auto-spawn agent")
+      let db2 = rig2.db()
+      let running_after = wave3_i64(db2, "SELECT running AS n FROM sessions WHERE key=?1", [base_codec::json_str(key)])
+      let notice_cnt = wave3_i64(db2, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND author_kind='station' AND text=?2", [base_codec::json_str(tid), base_codec::json_str(W5_CUT_OFF_NOTICE)])
+      db2.close()
+      rig_assert(running_after == 0L, "case2: crash restart clears running=0")
+      rig_assert(notice_cnt == 1L, "case2: crash restart posts exact RESTART_CUT_OFF_NOTICE, got " + notice_cnt.to_string())
+      rig2.close()
+    }
+
+    // Case 3 (P1-1): handover.json present with launcher_handed_over=false -> still auto-resumes (found == true).
+    {
+      let (data, key, tid) = w5_seed_cut_off_chat(w, s, "ho-file-3")
+      rig_assert(station_sys::write_file_atomic(data + "/run/handover.json", "{\"sessions\":[]}".to_bytes()), "write handover.json")
+
+      let rig2 = HubTestRig::start_in_dir(w, s, data, launcher_handed_over=false)
+      let t2 = rig2.wait_turn()
+      rig_assert(t2.key == key, "case3: handover.json auto-resumed turn key matches")
+      rig_assert(t2.prompt.contains("restarted while you were in the middle of a turn"), "case3: auto-resume prompt: " + t2.prompt)
+      let (dst, dbody) = rig2.member_post("/sessions/dismiss-interrupted", "{}")
+      rig_assert(dst == 200 && dbody.contains("\"dismissed\":0"), "case3: interrupted must be 0, got " + dbody)
+      let db2 = rig2.db()
+      let notice_cnt = wave3_i64(db2, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND author_kind='station' AND text=?2", [base_codec::json_str(tid), base_codec::json_str(W5_CUT_OFF_NOTICE)])
+      db2.close()
+      rig_assert(notice_cnt == 0L, "case3: handover.json must not post RESTART_CUT_OFF_NOTICE, got " + notice_cnt.to_string())
+      t2.mark_written()
+      let _ = rig2.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([
+        ("kind", base_codec::json_str("all_done")),
+        ("done", base_codec::json_str("resumed from handover.json")),
+      ]))
+      t2.complete()
+      rig2.wait_idle(key)
+      rig2.close()
+    }
+
+    // Case 4 (P2-4): auto-resume plan failure falls back to exact RESTART_CUT_OFF_NOTICE + interrupted=1.
+    {
+      let (data, key, tid) = w5_seed_cut_off_chat(w, s, "ho-fallback-4")
+      let _ = station_sys::unlink_under_nofollow(data + "/run", "handover.json")
+      let db_bad = match sql_db::Db::attach(data + "/stillfail.db", 5000) { Ok(d) => d; Err(e) => panic("db_bad: " + e.message) }
+      rig_assert(db_bad.run("UPDATE sessions SET profile='nonexistent-profile' WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "break profile")
+      db_bad.close()
+
+      let rig2 = HubTestRig::start_in_dir(w, s, data, launcher_handed_over=true)
+      let (dst, dbody) = rig2.member_post("/sessions/dismiss-interrupted", "{}")
+      rig_assert(dst == 200 && dbody.contains("\"dismissed\":1"), "case4: plan-error fallback must record interrupted=1, got " + dbody)
+      rig_assert(!(rig2.launch_ch.try_recv() is Ok(Some(_))), "case4: failed plan must not spawn agent")
+      let db2 = rig2.db()
+      let notice_cnt = wave3_i64(db2, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND author_kind='station' AND text=?2", [base_codec::json_str(tid), base_codec::json_str(W5_CUT_OFF_NOTICE)])
+      db2.close()
+      rig_assert(notice_cnt == 1L, "case4: plan-error fallback must post exact RESTART_CUT_OFF_NOTICE, got " + notice_cnt.to_string())
+      rig2.close()
+    }
+  })
+}

@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { niced } from "../ops/nice.ts";
 import { withShellCommand } from "../ops/shell-path.ts";
 import { platform } from "../platform/index.ts";
-import { runnerBinary } from "../platform/processes.ts";
+import { runnerBinary, runnerBinarySoon } from "../platform/processes.ts";
 import { log } from "../ops/log.ts";
 import { wall } from "../ops/fibers.ts";
 
@@ -37,7 +37,7 @@ export type RunnerInfo = {
 export type Exit = { code: number | null; signal: string | null };
 
 /// The runner binary: STILLFAIL_RUNNER, else beside the station's code in a release, else where cargo built it.
-export { runnerBinary };
+export { runnerBinary, runnerBinarySoon };
 
 export const runnersDir = (data: string) => join(data, "run", "runners");
 
@@ -70,9 +70,10 @@ export async function startRunner(data: string, id: string, program: string, arg
   // Looked for as the runner would (its PATH is `env`'s): one not there is told apart from a runner that failed.
   env = await withShellCommand(program, env);
   if (!/[\\/]/.test(program) && (await platform.findCommandSoon(program, env)) === null) return Promise.reject(new CommandMissing(program));
+  const binary = await runnerBinarySoon();
   return new Promise((resolve, reject) => {
     // Lower than the station (ops/nice.ts), the runtime it starts and what that starts too.
-    const [command, given] = niced(runnerBinary(), ["--dir", dir, "--id", id, "--cwd", cwd, ...(pty ? ["--pty", `${pty.cols}x${pty.rows}`] : []), "--", program, ...args]);
+    const [command, given] = niced(binary, ["--dir", dir, "--id", id, "--cwd", cwd, ...(pty ? ["--pty", `${pty.cols}x${pty.rows}`] : []), "--", program, ...args]);
     const child = spawn(command, given, {
       env,
       stdio: ["ignore", "pipe", "pipe"],

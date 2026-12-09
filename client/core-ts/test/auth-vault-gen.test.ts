@@ -1601,16 +1601,25 @@ describe("PR-B2s authGen / vaultGen boundaries and sensitive ceiling", () => {
       "id=0 client.syncAuth must not emit a spurious { id: 0, ok: null } reply",
     );
 
-    // Now composer.take with the synced auth succeeds
+    // Now composer.take with the synced auth succeeds (both normal chat keys and board `new:<ws>:board:<id>` keys)
     core.receiveRaw(c, {
       id: 11,
       call: "composer.take",
       params: { key: "ws-ahead/s1:c1" },
       auth: { conn: connId, workspace: "ws-ahead", authGen: 2 },
     });
+    core.receiveRaw(c, {
+      id: 13,
+      call: "composer.take",
+      params: { key: "new:ws-ahead:board:card-99", station: "ws-ahead/s1" },
+      auth: { conn: connId, workspace: "ws-ahead", authGen: 2 },
+    });
     await host.time.pass(10);
-    const okTake = host.takeEmitted().find(([cl, m]) => cl === c && "id" in m && m.id === 11) as [number, { ok?: unknown }] | undefined;
+    const afterTake = host.takeEmitted();
+    const okTake = afterTake.find(([cl, m]) => cl === c && "id" in m && m.id === 11) as [number, { ok?: unknown }] | undefined;
     assert.ok(okTake && "ok" in okTake[1], "composer.take must succeed after client.syncAuth resync");
+    const okBoardTake = afterTake.find(([cl, m]) => cl === c && "id" in m && m.id === 13) as [number, { ok?: unknown; error?: { code?: string } }] | undefined;
+    assert.ok(okBoardTake && "ok" in okBoardTake[1], `board composer.take must match workspace ws-ahead without auth_stale, got ${JSON.stringify(okBoardTake)}`);
 
     // Calling client.syncAuth with id > 0 emits both snapshot and { id, ok: null }
     core.receiveRaw(c, { id: 12, call: "client.syncAuth", params: {} });

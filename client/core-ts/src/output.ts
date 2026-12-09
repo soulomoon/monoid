@@ -14,18 +14,19 @@ import { current as lang } from "./i18n.ts";
 import * as present from "./present.ts";
 import type { Topic } from "./protocol.ts";
 import { computed, observe, type Derived } from "./reactive.ts";
-import { equal, isObject, shaped, sharedValue } from "./util.ts";
+import { equal, isObject, shaped, shapedAs, sharedValue } from "./util.ts";
 import { walked, work } from "./work.ts";
 
 /// An item of a keyed list as it goes out: what it was made from, its key, what is made of it, and the keyed lists it
 /// holds as they went out (an item holding them: a chat list's day); `still`, what was made where making it read
 /// nothing that can change (no time in words, no list of its own): taken as it is, its computed not read again.
-type Memo = { raw: unknown; key: string; out: Derived<unknown>; lists: Lists; still?: { out: unknown } };
+type Memo = { raw: unknown; key: string; out: Derived<unknown> | null; lists: Lists; still?: { out: unknown } };
 /// A keyed list as it went out: the array it was made of, what is made of it (its items as they go out), and its
 /// items by the object each was made of and by their key.
 type Made = { raw: unknown[]; out: Derived<unknown[]>; byItem: Map<unknown, Memo>; byKey: Map<string, Memo> };
 /// The keyed lists of a value or of an item, by the fields that lead to each from it.
 type Lists = Map<string, Made>;
+const EMPTY_LISTS: Lists = new Map();
 
 /// One topic's keyed lists and their items as they last went out. (Its own: what one topic made of an object is never
 /// another's, whose shape may differ.)
@@ -141,7 +142,17 @@ export class Output {
           const here = `${path}[${i}]`;
           if (spec.item) m = this.#holder(topic, item, key, spec.item, itemTy, here, had, onDrop);
           else if (had !== undefined && (had.raw === item || equal(had.raw, item))) m = had;
-          else m = { raw: item, key, out: this.#made(topic, () => item, itemTy, here, onDrop), lists: new Map() };
+          else if (
+            topic.topic !== "sessions" &&
+            item !== null &&
+            typeof item === "object" &&
+            shaped.has(item) &&
+            (itemTy === undefined || shapedAs.get(item) === undefined || shapedAs.get(item) === itemTy)
+          ) {
+            m = { raw: item, key, out: null, lists: EMPTY_LISTS, still: { out: item } };
+          } else if (!present.ticks(topic) && itemTy !== undefined && keptShape(item, itemTy) !== undefined) {
+            m = { raw: item, key, out: null, lists: EMPTY_LISTS, still: { out: keptShape(item, itemTy) } };
+          } else m = { raw: item, key, out: this.#made(topic, () => item, itemTy, here, onDrop), lists: new Map() };
         }
         memos[i] = m;
         byItem.set(item, m);
@@ -157,8 +168,8 @@ export class Output {
           if (m.still !== undefined) items.push(m.still.out);
           else {
             try {
-              const v = m.out.get();
-              if (m.out.deps === undefined) m.still = { out: v };
+              const v = m.out!.get();
+              if (m.out!.deps === undefined) m.still = { out: v };
               items.push(v);
             } catch (e) {
               if (onDrop !== undefined && e instanceof ItemWrong) {

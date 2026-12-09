@@ -1,0 +1,436 @@
+import "base_codec"
+import "host_runtime"
+import "proc"
+import "station_common"
+import "station_devices"
+import "station_sys"
+
+// `exec` and `runtime.probe` device tools mirroring `station/src/device/tools.ts` (contract v1 §8).
+
+let DEVICE_TOOL_OUTPUT_CAP : Int = 1048576
+let DEVICE_TOOL_EXEC_TIMEOUT_MS : Int64 = 120000L
+let DEVICE_TOOL_EXEC_TIMEOUT_MAX_MS : Int64 = 600000L
+let DEVICE_TOOL_PROBE_TIMEOUT_MS : Int64 = 10000L
+
+fn pt_spawn_argv(
+  argv : Array[String],
+  cwd : String,
+  env_keys : ImmArray[String],
+  env_vals : ImmArray[String],
+) -> Result[Int64, String] {
+  if argv.length() == 0 { return Err("empty argv") }
+  let argv_ptr = pt_alloc_cstrs(argv)
+  let ek : Array[String] = []
+  let ev : Array[String] = []
+  for i in 0..<env_keys.length() {
+    ek.push(env_keys[i])
+    ev.push(env_vals[i])
+  }
+  let ek_ptr = pt_alloc_cstrs(ek)
+  let ev_ptr = pt_alloc_cstrs(ev)
+  let cwd_ptr = if cwd.length() > 0 { cwd.as_cstr() } else { ptr_null() }
+  let err_buf = ptr_alloc(256L)
+  let h = pt_proc_spawn(argv_ptr, argv.length(), cwd_ptr, ek_ptr, ev_ptr, ek.length(), ptr_null(), 0, 0, err_buf, 256)
+  pt_free_if_nonnull(argv_ptr)
+  pt_free_if_nonnull(ek_ptr)
+  pt_free_if_nonnull(ev_ptr)
+  if h == 0L {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(err_buf)
+    return Err(if msg.length() > 0 { msg } else { "spawn failed" })
+  }
+  ptr_free(err_buf)
+  Ok(h)
+}
+
+fn pt_cap_append(chunks : Array[Bytes], cur_size : Int, cur_cut : Bool, chunk : Bytes, cap : Int) -> (Int, Bool) {
+  let clen = chunk.length()
+  if clen == 0 { return (cur_size, cur_cut) }
+  if cur_size >= cap { return (cur_size, true) }
+  let room = cap - cur_size
+  if clen > room {
+    let cut = Bytes::new(room)
+    for i in 0..<room { cut[i] = chunk[i] }
+    chunks.push(cut)
+    (cap, true)
+  } else {
+    chunks.push(chunk)
+    (cur_size + clen, cur_cut)
+  }
+}
+
+fn pt_drain_capped(
+  h : Int64,
+  stream : Int,
+  chunks : Array[Bytes],
+  cur_size : Int,
+  cur_cut : Bool,
+  cap : Int,
+) -> (Int, Bool) {
+  let mut sz = cur_size
+  let mut cut = cur_cut
+  for _ in 0..<64 {
+    match pt_read_stream(h, stream, 65536, 0) {
+      Ok(Data(chunk)) if chunk.length() > 0 => {
+        let (nsz, ncut) = pt_cap_append(chunks, sz, cut, chunk, cap)
+        sz = nsz
+        cut = ncut
+      }
+      _ => break
+    }
+  }
+  (sz, cut)
+}
+
+fn pt_merge_env(
+  env_override : Option[Map[String, String]],
+  extra : Option[Array[(String, String)]],
+) -> (ImmArray[String], ImmArray[String]) {
+  let merged : Map[String, String] = Map::new()
+  match env_override {
+    Some(m) => {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(v) => merged.set(k, v)
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  match extra {
+    Some(pairs) => {
+      for kv in pairs { merged.set(kv.0, kv.1) }
+    }
+    None => ()
+  }
+  let ek : Array[String] = []
+  let ev : Array[String] = []
+  for k in merged.keys() {
+    match merged.get(k) {
+      Some(v) => {
+        ek.push(k)
+        ev.push(v)
+      }
+      None => ()
+    }
+  }
+  (ek.to_imm(), ev.to_imm())
+}
+
+fn pt_exec_now_ms(clock_ms : Option[AtomicInt]) -> Int64 {
+  match clock_ms {
+    Some(c) => c.load().to_int64()
+    None => clock_monotonic_us() / 1000L
+  }
+}
+
+fn pt_run_captured(
+  h : Int64,
+  timeout_ms : Int64,
+  cap : Int,
+  stopping : AtomicInt,
+  clock_ms : Option[AtomicInt] = None,
+  on_tick : Option[(Bool, Bool) -> Unit] = None,
+) -> (Option[Int], Bytes, Bytes, Bool, Bool) {
+  pt_proc_close_stdin(h)
+  let pid = pt_proc_pid(h)
+  let deadline_ms = pt_exec_now_ms(clock_ms) + timeout_ms
+  let out_chunks : Array[Bytes] = []
+  let err_chunks : Array[Bytes] = []
+  let mut out_sz = 0
+  let mut err_sz = 0
+  let mut out_cut = false
+  let mut err_cut = false
+  let mut out_eof = false
+  let mut err_eof = false
+  let mut timed_out = false
+  let mut killed = false
+  let mut killed_at_ms = 0L
+  // Phase 1: keep the group leader unreaped (zombie holds PID & PGID) until both pipes reach EOF or timeout/stop
+  // kills the process group, eliminating any PID/PGID reuse window before SIGKILL.
+  while !(out_eof && err_eof) {
+    let now_ms = pt_exec_now_ms(clock_ms)
+    if !killed && (now_ms >= deadline_ms || stopping.load() != 0) {
+      if now_ms >= deadline_ms { timed_out = true }
+      killed = true
+      killed_at_ms = clock_monotonic_us() / 1000L
+      let _ = station_sys::proc_kill(pid, station_sys::SIG_KILL, true)
+      let _ = station_sys::proc_kill(pid, station_sys::SIG_KILL, false)
+      pt_signal_tree_force(h)
+    }
+    if !out_eof {
+      match pt_read_stream(h, 0, 65536, 15) {
+        Ok(Data(chunk)) if chunk.length() > 0 => {
+          let (nsz, ncut) = pt_cap_append(out_chunks, out_sz, out_cut, chunk, cap)
+          out_sz = nsz
+          out_cut = ncut
+        }
+        Ok(Data(_)) | Ok(Timeout) => ()
+        Ok(Eof) | Err(_) => { out_eof = true }
+      }
+    }
+    if !err_eof {
+      match pt_read_stream(h, 1, 65536, if out_eof { 15 } else { 0 }) {
+        Ok(Data(chunk)) if chunk.length() > 0 => {
+          let (nsz, ncut) = pt_cap_append(err_chunks, err_sz, err_cut, chunk, cap)
+          err_sz = nsz
+          err_cut = ncut
+        }
+        Ok(Data(_)) | Ok(Timeout) => ()
+        Ok(Eof) | Err(_) => { err_eof = true }
+      }
+    }
+    if killed && clock_monotonic_us() / 1000L - killed_at_ms >= 250L {
+      // Bounded escape hatch if a detached setsid grandchild still holds an inherited pipe after PGID SIGKILL.
+      break
+    }
+    match on_tick { Some(f) => f(out_eof, err_eof); None => () }
+  }
+  // Phase 2: reap the group leader (still honoring deadline/stopping if it closed stdio early and kept running).
+  let mut exit_code : Option[Int] = None
+  let mut reaped = false
+  while !reaped {
+    let now_ms = pt_exec_now_ms(clock_ms)
+    if !killed && (now_ms >= deadline_ms || stopping.load() != 0) {
+      if now_ms >= deadline_ms { timed_out = true }
+      killed = true
+      killed_at_ms = clock_monotonic_us() / 1000L
+      let _ = station_sys::proc_kill(pid, station_sys::SIG_KILL, true)
+      let _ = station_sys::proc_kill(pid, station_sys::SIG_KILL, false)
+      pt_signal_tree_force(h)
+    }
+    match pt_try_wait(h) {
+      Ok(Some(status)) => {
+        reaped = true
+        exit_code = match status {
+          proc::ExitStatus::Exited(c) => Some(c)
+          proc::ExitStatus::Signaled(_) => None
+        }
+      }
+      Ok(None) => {
+        // timer: bounded wait for an already-closed-stdio child to exit or be reaped after SIGKILL
+        let _ = usleep(10000)
+      }
+      Err(_) => {
+        reaped = true
+      }
+    }
+  }
+  let (nsz, ncut) = pt_drain_capped(h, 0, out_chunks, out_sz, out_cut, cap)
+  out_sz = nsz
+  out_cut = ncut
+  let (esz, ecut) = pt_drain_capped(h, 1, err_chunks, err_sz, err_cut, cap)
+  err_sz = esz
+  err_cut = ecut
+  pt_proc_close(h)
+  let stdout_bytes = station_common::bytes_concat_all(out_chunks)
+  let stderr_bytes = station_common::bytes_concat_all(err_chunks)
+  (exit_code, stdout_bytes, stderr_bytes, out_cut || err_cut, timed_out)
+}
+
+fn pt_tool_shell_sys(env_keys : ImmArray[String], env_vals : ImmArray[String]) -> Result[String, String] {
+  if !pt_is_win() { return Ok("/bin/sh") }
+  let given : Map[String, String] = Map::new()
+  for i in 0..<env_keys.length() { given.set(station_common::ascii_lower(env_keys[i]), env_vals[i]) }
+  let value = fn(name : String) -> String {
+    match given.get(station_common::ascii_lower(name)) {
+      Some(v) => v
+      None => station_sys::env_get(name).unwrap_or("")
+    }
+  }
+  let there = fn(path : String) -> Bool {
+    match station_sys::stat_raw_err(path) {
+      Ok(raw) => raw.starts_with("file|")
+      Err(_) => false
+    }
+  }
+  match host_runtime::git_shell(value, there) {
+    Some(sh) => Ok(sh)
+    None => Err("jobs and commands on Windows run under Git Bash: install Git for Windows (git-scm.com), or set CLAUDE_CODE_GIT_BASH_PATH")
+  }
+}
+
+fn pt_exec(
+  args : base_codec::Json,
+  home : String,
+  data_dir : String,
+  env_override : Option[Map[String, String]],
+  protect_extra : Array[String],
+  stopping : AtomicInt,
+  exec_clock_ms : Option[AtomicInt] = None,
+  exec_on_tick : Option[(Bool, Bool) -> Unit] = None,
+) -> base_codec::Json {
+  let cmd = match pt_need_str(args, "command") { Ok(v) => v; Err(e) => return e }
+  let extra_env = match station_devices::dt_parse_env_entries(args) {
+    Ok(v) => v
+    Err(err_j) => return err_j
+  }
+  let req_timeout = pt_nonneg_int64(args, "timeout_ms").unwrap_or(DEVICE_TOOL_EXEC_TIMEOUT_MS)
+  let timeout_ms = if req_timeout < DEVICE_TOOL_EXEC_TIMEOUT_MAX_MS {
+    req_timeout
+  } else {
+    DEVICE_TOOL_EXEC_TIMEOUT_MAX_MS
+  }
+  let raw_cwd = match station_common::json_str_field(args, "cwd") {
+    Some(s) => s
+    None => home
+  }
+  let cwd = match pt_allowed(home, data_dir, env_override, protect_extra, raw_cwd) {
+    Ok(v) => v
+    Err(e) => return e
+  }
+  let (env_keys, env_vals) = pt_merge_env(env_override, extra_env)
+  let sh = match pt_tool_shell_sys(env_keys, env_vals) {
+    Ok(s) => s
+    Err(e) => return station_devices::dt_err("failed", e)
+  }
+  let h = match pt_spawn_sh(sh, cmd, cwd, env_keys, env_vals) {
+    Ok(v) => v
+    Err(e) => return station_devices::dt_err("failed", e)
+  }
+  let (exit_code, stdout_b, stderr_b, truncated, timed_out) = pt_run_captured(
+    h,
+    timeout_ms,
+    DEVICE_TOOL_OUTPUT_CAP,
+    stopping,
+    clock_ms=exec_clock_ms,
+    on_tick=exec_on_tick,
+  )
+  let ec_j = match exit_code {
+    Some(c) => base_codec::json_int(c)
+    None => base_codec::json_null()
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("exit_code", ec_j),
+    ("stdout", base_codec::json_str(stdout_b.to_string())),
+    ("stderr", base_codec::json_str(stderr_b.to_string())),
+    ("truncated", base_codec::json_bool(truncated)),
+  ]
+  if timed_out {
+    fields.push(("timed_out", base_codec::json_bool(true)))
+  }
+  station_devices::dt_ok(base_codec::json_obj(fields))
+}
+
+/// Mirrors `station/src/updates/versions.ts` `versionIn` (`host_upkeep/src/versions.pion` `version_in`).
+fn pt_version_in(text : String) -> Option[String] {
+  let words : Array[String] = []
+  let mut from = 0
+  for i in 0..<(text.length() + 1) {
+    let c = if i < text.length() { text.code_unit_at(i) } else { 32 }
+    if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 || c == 40 || c == 41 || c == 44 {
+      words.push(text.slice(from, i))
+      from = i + 1
+    }
+  }
+  for raw in words {
+    let mut at = 0
+    while at < raw.length() && raw.code_unit_at(at) == 118 { at = at + 1 }
+    let word = raw.slice(at, raw.length())
+    if !word.contains(".") { continue }
+    let mut each = true
+    for part in word.split(".") {
+      if part.length() == 0 || part.code_unit_at(0) < 48 || part.code_unit_at(0) > 57 {
+        each = false
+        break
+      }
+    }
+    if each { return Some(word) }
+  }
+  None
+}
+
+fn pt_find_command_with(
+  path_env : String,
+  cmd : String,
+  is_win : Bool,
+  is_file : (String) -> Bool,
+) -> Option[String] {
+  if path_env.length() == 0 { return None }
+  let delim = if is_win { ";" } else { ":" }
+  let exts : Array[String] = if is_win { [".exe", ".cmd", ".bat", ""] } else { [""] }
+  for raw_dir in path_env.split(delim) {
+    let dir = raw_dir.trim()
+    if dir.length() == 0 { continue }
+    for ext in exts {
+      let cand = pt_join_path(dir, cmd + ext, is_win)
+      if is_file(cand) {
+        return Some(cand)
+      }
+    }
+  }
+  None
+}
+
+fn pt_find_command(path_env : String, cmd : String, is_win : Bool) -> Option[String] {
+  pt_find_command_with(path_env, cmd, is_win, fn(cand : String) -> Bool {
+    match station_sys::stat_raw_err(cand) {
+      Ok(raw) if raw.starts_with("file|") => is_win || station_sys::is_executable(cand)
+      _ => false
+    }
+  })
+}
+
+fn pt_runtime_signed_in(
+  kind : String,
+  home : String,
+  env_override : Option[Map[String, String]],
+  is_win : Bool,
+) -> Bool {
+  if kind == "codex" {
+    return station_sys::stat_raw_err(pt_codex_auth_file(home, env_override, is_win)).is_ok()
+  }
+  if pt_env_val(env_override, "ANTHROPIC_API_KEY").unwrap_or("").length() > 0 {
+    return true
+  }
+  match station_sys::read_file_strict(pt_claude_credentials_file(home, is_win)) {
+    Ok(b) => b.to_string().contains("accessToken")
+    Err(_) => false
+  }
+}
+
+fn pt_runtime_probe(
+  home : String,
+  env_override : Option[Map[String, String]],
+  stopping : AtomicInt,
+) -> base_codec::Json {
+  let is_win = pt_is_win()
+  let path_env = pt_env_val(env_override, "PATH").unwrap_or("")
+  let (env_keys, env_vals) = pt_merge_env(env_override, None)
+  let runtimes : Array[base_codec::Json] = []
+  for kind in ["claude", "codex"] {
+    let found = match pt_find_command(path_env, kind, is_win) {
+      Some(p) => p
+      None => continue
+    }
+    let lower_found = station_common::ascii_lower(found)
+    let argv : Array[String] = if is_win && (lower_found.ends_with(".cmd") || lower_found.ends_with(".bat")) {
+      ["cmd.exe", "/c", found, "--version"]
+    } else {
+      [found, "--version"]
+    }
+    let mut said = ""
+    match pt_spawn_argv(argv, "", env_keys, env_vals) {
+      Ok(h) => {
+        let (_, stdout_b, _, _, _) = pt_run_captured(h, DEVICE_TOOL_PROBE_TIMEOUT_MS, 65536, stopping)
+        said = stdout_b.to_string()
+      }
+      Err(_) => ()
+    }
+    let ver_j = match pt_version_in(said) {
+      Some(v) => base_codec::json_str(v)
+      None => base_codec::json_null()
+    }
+    let signed = pt_runtime_signed_in(kind, home, env_override, is_win)
+    runtimes.push(
+      base_codec::json_obj([
+        ("kind", base_codec::json_str(kind)),
+        ("path", base_codec::json_str(found)),
+        ("version", ver_j),
+        ("signed_in", base_codec::json_bool(signed)),
+      ]),
+    )
+  }
+  station_devices::dt_ok(base_codec::json_obj([("runtimes", base_codec::json_arr(runtimes))]))
+}

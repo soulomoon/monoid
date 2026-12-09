@@ -1,0 +1,165 @@
+// Where the machine's traffic leaves for the internet (`station/src/api/egress.ts`):
+// parses Cloudflare's `/cdn-cgi/trace` response, retains the last-good reading
+// across transient failures, and attaches it to host samples once known.
+
+import "base_codec"
+import "station_common"
+
+pub let EGRESS_TRACE_URL : String = "https://www.cloudflare.com/cdn-cgi/trace"
+pub let EGRESS_EVERY_MS : Int64 = 1800000L
+pub let EGRESS_WAIT_MS : Int = 10000
+
+pub struct Egress {
+  pub country : String
+  pub colo : Option[String]
+}
+
+pub fn Egress::json(self : Egress) -> base_codec::Json {
+  base_codec::json_obj([
+    ("country", base_codec::json_str(self.country)),
+    ("colo", match self.colo { Some(c) => base_codec::json_str(c); None => base_codec::json_null() }),
+  ])
+}
+
+fn is_ascii_upper_word(s : String, expected_len : Int) -> Bool {
+  if s.length() != expected_len { return false }
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    if b < 65 || b > 90 { return false }
+  }
+  true
+}
+
+fn trace_field(trace : String, key : String) -> String {
+  let prefix = key + "="
+  for raw_line in trace.split("\n") {
+    let line = raw_line.trim()
+    if line.starts_with(prefix) {
+      return line.slice(prefix.length(), line.length()).trim()
+    }
+  }
+  ""
+}
+
+fn ascii_to_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    if b >= 97 && b <= 122 {
+      sb.write_byte((b - 32).to_byte())
+    } else {
+      sb.write_byte(b.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+/// Parses a Cloudflare trace body into `{ country, colo }`.
+/// Returns `None` when `loc` is missing, malformed, `XX`, or `T1` (Tor).
+pub fn egress_of(trace : String) -> Option[Egress] {
+  let country = ascii_to_upper(trace_field(trace, "loc"))
+  if !is_ascii_upper_word(country, 2) || country == "XX" || country == "T1" {
+    return None
+  }
+  let colo_raw = ascii_to_upper(trace_field(trace, "colo"))
+  let colo = if is_ascii_upper_word(colo_raw, 3) { Some(colo_raw) } else { None }
+  Some(Egress::{ country: country, colo: colo })
+}
+
+struct EgressState {
+  mut seen : Option[Egress]
+  mut looking : Bool
+  mut last_look_ms : Int64
+  mut looked : Bool
+}
+
+pub struct EgressLook {
+  state : Mutex[EgressState]
+  ask : () -> Result[String, String]
+}
+
+pub fn EgressLook::new(ask : () -> Result[String, String]) -> EgressLook {
+  EgressLook::{
+    state: Mutex::new(EgressState::{ seen: None, looking: false, last_look_ms: 0L, looked: false }),
+    ask: ask,
+  }
+}
+
+pub fn EgressLook::default_cloudflare() -> EgressLook {
+  EgressLook::new(fn() -> Result[String, String] {
+    let empty = Bytes::new(0)
+    let out = ptr_alloc(8L)
+    ptr_write_i32(out, 0L, 0)
+    ptr_write_i32(out, 4L, 0)
+    let raw = hn_http_bytes("GET".as_cstr(), EGRESS_TRACE_URL.as_cstr(), "".as_cstr(), bytes_data_ptr(empty), 0, -1, EGRESS_WAIT_MS, 65536, out, ptr_offset(out, 4L))
+    let status = ptr_read_i32(out, 0L)
+    let n = ptr_read_i32(out, 4L)
+    ptr_free(out)
+    if ptr_is_null(raw) {
+      return Err("trace failed")
+    }
+    let body = bytes_from_ptr(raw, n).to_string()
+    ptr_free(raw)
+    if status < 200 || status >= 300 {
+      return Err("trace " + status.to_string())
+    }
+    Ok(body)
+  })
+}
+
+pub fn EgressLook::now(self : EgressLook) -> Option[Egress] {
+  let st = self.state.lock()
+  let out = st.seen
+  self.state.unlock()
+  out
+}
+
+/// Claims a background lookup slot if never checked or `EGRESS_EVERY_MS` (30m) has elapsed.
+/// Returns `true` when the caller should run `run_started()` asynchronously off the request thread.
+pub fn EgressLook::start_if_due(self : EgressLook, now_ms : Int64) -> Bool {
+  let st = self.state.lock()
+  let due = !st.looked || (now_ms - st.last_look_ms) >= EGRESS_EVERY_MS
+  if !due || st.looking {
+    self.state.unlock()
+    return false
+  }
+  st.looking = true
+  st.last_look_ms = now_ms
+  st.looked = true
+  self.state.unlock()
+  true
+}
+
+/// Completes a lookup claimed by `start_if_due`; a failed lookup retains the last-good reading.
+pub fn EgressLook::run_started(self : EgressLook) -> Unit {
+  let res = (self.ask)()
+  let st = self.state.lock()
+  match res {
+    Ok(body) => st.seen = egress_of(body)
+    Err(_) => ()
+  }
+  st.looking = false
+  self.state.unlock()
+}
+
+/// Runs one lookup at a time; a failed lookup retains the last-good reading.
+pub fn EgressLook::look(self : EgressLook) -> Unit {
+  let st = self.state.lock()
+  if st.looking {
+    self.state.unlock()
+    return
+  }
+  st.looking = true
+  st.looked = true
+  self.state.unlock()
+
+  let res = (self.ask)()
+
+  let st2 = self.state.lock()
+  match res {
+    Ok(body) => st2.seen = egress_of(body)
+    Err(_) => ()
+  }
+  st2.looking = false
+  self.state.unlock()
+}

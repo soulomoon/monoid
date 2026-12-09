@@ -169,7 +169,7 @@ test("the reader finds a file a session names as the worker does", { skip: binar
       if (p === "docs/guide") assert.equal(gotProg.dir, true);
     }
 
-    // Advance upstream to v3 and fetch: tree listing cache must invalidate immediately on the new ref OID.
+    // Advance upstream to v3 and fetch: tree listing and ref-fingerprint caches must invalidate immediately.
     put(join(work, "src", "added_in_v3.ts"), "export const v = 3;\n");
     git(work, "add", "-A");
     commitAt(work, "v3", 1700000300);
@@ -180,6 +180,34 @@ test("the reader finds a file a session names as the worker does", { skip: binar
     assert.deepEqual(v3Prog, v3Work);
     assert.equal(v3Prog.status, undefined);
     assert.equal(v3Prog.mtime, 1700000300 * 1000);
+
+    // Pack all refs into packed-refs, then advance upstream to v4 and fetch both stale and bare clones:
+    // packed-refs + loose ref fingerprint must still invalidate immediately.
+    git(staleRepo, "pack-refs", "--all");
+    git(bareRepo, "pack-refs", "--all");
+    put(join(work, "src", "added_in_v4.ts"), "export const v = 4;\n");
+    git(work, "add", "-A");
+    commitAt(work, "v4", 1700000400);
+    git(work, "push", "-q", "origin", "HEAD:main");
+    git(staleRepo, "fetch", "-q", "origin");
+    git(bareRepo, "fetch", "-q", "origin");
+    for (const p of ["stale/src/added_in_v4.ts", "bare-proj/src/added_in_v4.ts"]) {
+      const v4Prog = await read(program, { key: "empty", path: p, lang: "en" }, "en");
+      const v4Work = await read(worker, { key: "empty", path: p, lang: "en" }, "en");
+      assert.deepEqual(v4Prog, v4Work, p);
+      assert.equal(v4Prog.status, undefined, `expected ${p} after pack-refs + fetch`);
+      assert.equal(v4Prog.mtime, 1700000400 * 1000);
+    }
+
+    // Shared <data>/repos repo without origin refs (`listed` path): staging a new file must invalidate the index
+    // fingerprint immediately even for a bare filename that bypasses direct-path lookup.
+    put(join(data, "repos", "new", "src", "staged_later.ts"), "export const staged = true;\n");
+    git(join(data, "repos", "new"), "add", "src/staged_later.ts");
+    const stagedProg = await read(program, { key: "empty", path: "staged_later.ts", lang: "en" }, "en");
+    const stagedWork = await read(worker, { key: "empty", path: "staged_later.ts", lang: "en" }, "en");
+    assert.deepEqual(stagedProg, stagedWork);
+    assert.equal(stagedProg.status, undefined);
+    assert.ok(String(stagedProg.path).endsWith("src/staged_later.ts"));
 
     // Session whose cwd is inside a repo subdirectory resolves repo-relative paths inside cwd,
     // while still refusing sibling files outside cwd with 403 outside.
@@ -337,12 +365,29 @@ test("sessionPlace resolves uncommitted files in external git repos touched by t
       assert.equal(gp.status, undefined, `expected ${p} after cache refresh, got ${JSON.stringify(gp)}`);
     }
 
-    // 5. Background job cwd repo resolves relative and absolute untracked files.
+    // 5. Background job cwd repo resolves relative and absolute untracked files,
+    // and inserting a new job after a miss immediately invalidates the input-sig cache.
     for (const p of ["src/job_untracked.ts", join(extJobRepo, "src", "job_untracked.ts")]) {
       const gp = await read(program, { key: "job-s", path: p, lang: "en" });
       const gw = await read(worker, { key: "job-s", path: p, lang: "en" });
       assert.deepEqual(gp, gw, p);
       assert.equal(gp.status, undefined, `expected job repo ${p}, got ${JSON.stringify(gp)}`);
+    }
+    const missProg = await read(program, { key: "job-s", path: "src/no_such_job_file.ts", lang: "en" });
+    const missWork = await read(worker, { key: "job-s", path: "src/no_such_job_file.ts", lang: "en" });
+    assert.deepEqual(missProg, missWork);
+    assert.equal(missProg.status, 404);
+    const extJobRepo2 = join(away, "ext-job-repo-2");
+    repo(extJobRepo2, ["src/job2_file.ts"]);
+    put(join(extJobRepo2, "src", "job2_untracked.ts"), "from job repo 2\n");
+    store.db.prepare(
+      "INSERT INTO jobs (id, session_key, name, command, cwd, port, token, state, started_at, log) VALUES (?, ?, ?, ?, ?, NULL, ?, 'exited', 20, ?)",
+    ).run("j-ext-2", "job-s", "build2", "echo ok", extJobRepo2, "tok2", join(data, "j-ext-2.log"));
+    for (const p of ["src/job2_untracked.ts", join(extJobRepo2, "src", "job2_untracked.ts")]) {
+      const gp = await read(program, { key: "job-s", path: p, lang: "en" });
+      const gw = await read(worker, { key: "job-s", path: p, lang: "en" });
+      assert.deepEqual(gp, gw, p);
+      assert.equal(gp.status, undefined, `expected new job repo ${p} after cache invalidation, got ${JSON.stringify(gp)}`);
     }
 
     // 6. Security isolation checks: escaping symlink, non-git dir, other session's repo, untouched repo, and sub-cwd sibling all stay 403 outside.

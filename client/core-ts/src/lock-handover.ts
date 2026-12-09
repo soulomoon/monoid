@@ -53,14 +53,15 @@ export type HandOverPlan =
   | { target: Target; asIf: AsIf };
 
 /// From when (unix seconds, by this device's clock) a workspace's chain is handed over by itself (views/lock.ts
-/// `handsOver`): the day this was written (2026-11-14), so on every build from this one. Not a date anyone waits for (the
-/// user, 2026-11-14: 无感迁移, no date, no switch, nobody told to update): what holds a workspace back is what uses it,
-/// each station of its chain saying it serves what a moved chain is made of (no app device is waited for: one on a build
-/// that does not take a moved chain is told to update by its stations as it next asks). It is only
-/// where `mayHandOver`'s fourteen days count from for a chain begun before it.
-export const HAND_OVER_FROM: number | null = 1794614400;
+/// `handsOver`): null, never. A workspace's lock stays the one chain the cloud's CAS keeps in line, so no app's host
+/// hands a chain over whatever its clock says, and `lock.handOver` is no call there; the cloud takes no new `moved`
+/// either (cloud/src/directory/locks.ts `handover_disabled`). Workspaces that moved while it was a date (1794614400,
+/// 2026-11-14) are read as moved until their compat window ends, and only a host made for tests still hands one over
+/// (`Host.handOverAuto`, `Host.handOverByTests`). Where it is a date, `mayHandOver`'s fourteen days count from it for
+/// a chain begun before it.
+export const HAND_OVER_FROM: number | null = null;
 /// How long the person who turned safe mode on has to hand the chain over before another owner's device does (the
-/// owner, 2026-11-14): from `HAND_OVER_FROM` or the genesis, whichever is later.
+/// owner, 2026-11-14): from `HAND_OVER_FROM` (where it is a date) or the genesis, whichever is later.
 export const HAND_OVER_FIRST_SECS = 14 * 86400;
 
 

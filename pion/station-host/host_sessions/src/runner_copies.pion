@@ -1,0 +1,585 @@
+// Windows runner copy staging and stale-copy pruning (platform/processes.ts `RunnerCopies`,
+// `keepRunnerIn`). Copies `stillfail-runner.exe` (and sibling `ghostty-vt.dll` when present)
+// into `<data>/run/bin` under a content-hashed name so the desktop NSIS installer's sweep of the
+// release directory leaves running agent runners untouched.
+
+import "crypto"
+import "host_connects"
+import "host_runtime"
+import "host_shim"
+import "net"
+import "nodepath"
+import "station_sys"
+
+let RUNNER_DLL_NAME : String = "ghostty-vt.dll"
+let g_runner_copy_cache : Mutex[Map[String, String]] = Mutex::new(Map::new())
+let g_runner_pruned_dirs : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+fn runner_exe_name(is_windows : Bool) -> String {
+  if is_windows { "stillfail-runner.exe" } else { "stillfail-runner" }
+}
+
+fn runner_cache_dir(data : String) -> String {
+  data + "/run/bin"
+}
+
+fn runner_parent_dir(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 { last = i }
+  }
+  if last <= 0 { "." } else { path.slice(0, last) }
+}
+
+fn rc_is_hex(s : String) -> Bool {
+  if s.length() == 0 { return false }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok { return false }
+  }
+  true
+}
+
+fn rc_is_digits(s : String) -> Bool {
+  if s.length() == 0 { return false }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return false }
+  }
+  true
+}
+
+fn rc_strip_part_suffix(s : String) -> String {
+  if !s.ends_with(".part") { return s }
+  let stem = s.slice(0, s.length() - 5)
+  let mut dot = -1
+  for i in 0..<stem.length() {
+    if stem.code_unit_at(i) == 46 { dot = i }
+  }
+  if dot <= 0 { return s }
+  let pid_str = stem.slice(dot + 1, stem.length())
+  if rc_is_digits(pid_str) { stem.slice(0, dot) } else { s }
+}
+
+// Matches `^stillfail-runner-[0-9a-f]+\.exe(\.\d+\.part)?$`.
+fn is_stale_runner_copy_file(name : String) -> Bool {
+  let base = rc_strip_part_suffix(name)
+  if !base.starts_with("stillfail-runner-") || !base.ends_with(".exe") { return false }
+  let hex = base.slice(17, base.length() - 4)
+  rc_is_hex(hex)
+}
+
+// Matches `^stillfail-runner-[0-9a-f]+(\.\d+\.part)?$`.
+fn is_stale_runner_copy_dir(name : String) -> Bool {
+  let base = rc_strip_part_suffix(name)
+  if !base.starts_with("stillfail-runner-") || base.ends_with(".exe") { return false }
+  let hex = base.slice(17, base.length())
+  rc_is_hex(hex)
+}
+
+fn rc_is_safe_name(name : String) -> Bool {
+  if name == "" || name == "." || name == ".." { return false }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 47 || c == 92 { return false }
+  }
+  true
+}
+
+// Strict no-follow type checks (rejects symlinks and Windows reparse points / junctions).
+fn rc_is_plain_dir(path : String) -> Bool {
+  match station_sys::lstat_raw(path) {
+    Some(st) => st.starts_with("dir|")
+    None => false
+  }
+}
+
+fn rc_is_plain_file(path : String) -> Bool {
+  match station_sys::lstat_raw(path) {
+    Some(st) => st.starts_with("file|")
+    None => false
+  }
+}
+
+// Removes a flat staging/cache directory only if `dir` is a plain directory (never a symlink
+// or junction) and contains only plain regular files; skips removal if any entry is unexpected.
+fn rc_remove_flat_dir_nofollow(dir : String) -> Bool {
+  if !rc_is_plain_dir(dir) { return false }
+  let names = match station_sys::read_dir(dir) {
+    Some(xs) => xs
+    None => return false
+  }
+  for name in names {
+    if !rc_is_safe_name(name) { return false }
+    let child = dir + "/" + name
+    if !rc_is_plain_file(child) { return false }
+  }
+  for name in names {
+    let child = dir + "/" + name
+    if !station_sys::unlink(child) { return false }
+  }
+  station_sys::rmdir(dir)
+}
+
+fn rc_copy_with_dll(bin_dir : String, source : String, dll_bytes : Bytes) -> Result[String, String] {
+  let src_bytes = match station_sys::read_file_strict(source) {
+    Ok(b) => b
+    Err(_) => return Err("read runner source failed")
+  }
+  let combined = Bytes::new(src_bytes.length() + dll_bytes.length())
+  for i in 0..<src_bytes.length() { combined[i] = src_bytes[i] }
+  for i in 0..<dll_bytes.length() { combined[src_bytes.length() + i] = dll_bytes[i] }
+  let hash = crypto::sha256_hex(combined).slice(0, 16)
+  let home = bin_dir + "/stillfail-runner-" + hash
+  let copy = home + "/stillfail-runner.exe"
+  let cached_dll = home + "/" + RUNNER_DLL_NAME
+  if rc_is_plain_dir(home) && rc_is_plain_file(copy) && rc_is_plain_file(cached_dll) {
+    return Ok(copy)
+  }
+  // If a partial/corrupt cache directory exists without its DLL, remove it cleanly before re-staging.
+  if station_sys::lstat_raw(home).is_some() {
+    if !rc_remove_flat_dir_nofollow(home) { return Err("corrupt runner cache dir") }
+  }
+  if !station_sys::mkdir_p(bin_dir) || !rc_is_plain_dir(bin_dir) { return Err("invalid runner cache dir") }
+  let part = home + "." + host_shim::pid().to_string() + ".part"
+  if station_sys::lstat_raw(part).is_some() { let _ = rc_remove_flat_dir_nofollow(part) }
+  if !station_sys::mkdir_p(part) || !rc_is_plain_dir(part) { return Err("mkdir part failed") }
+  if !station_sys::write_file_mode(part + "/stillfail-runner.exe", src_bytes, 493, false) {
+    let _ = rc_remove_flat_dir_nofollow(part)
+    return Err("write runner exe failed")
+  }
+  if !station_sys::write_file_mode(part + "/" + RUNNER_DLL_NAME, dll_bytes, 420, false) {
+    let _ = rc_remove_flat_dir_nofollow(part)
+    return Err("write runner dll failed")
+  }
+  if !station_sys::rename(part, home) {
+    if !(rc_is_plain_dir(home) && rc_is_plain_file(copy) && rc_is_plain_file(cached_dll)) {
+      let _ = rc_remove_flat_dir_nofollow(part)
+      return Err("rename runner dir failed")
+    }
+    let _ = rc_remove_flat_dir_nofollow(part)
+  }
+  Ok(copy)
+}
+
+// Copies `source` (and sibling `ghostty-vt.dll` when present) into `bin_dir` under a content-hashed
+// path. Fails closed on non-ENOENT DLL read errors or staging errors so callers never launch an
+// incomplete binary or prune working copies.
+fn copy_runner_into(bin_dir : String, source : String) -> Result[String, String] {
+  if station_sys::lstat_raw(bin_dir).is_some() && !rc_is_plain_dir(bin_dir) {
+    return Err("runner cache dir is not a plain directory")
+  }
+  let dll = runner_parent_dir(source) + "/" + RUNNER_DLL_NAME
+  match station_sys::read_file_strict(dll) {
+    Ok(dll_bytes) => return rc_copy_with_dll(bin_dir, source, dll_bytes)
+    Err(station_sys::StrictReadErr::NotFound) => ()
+    Err(_) => return Err("cannot read runner DLL")
+  }
+  let src_bytes = match station_sys::read_file_strict(source) {
+    Ok(b) => b
+    Err(_) => return Err("cannot read runner binary")
+  }
+  let hash = crypto::sha256_hex(src_bytes).slice(0, 16)
+  let copy = bin_dir + "/stillfail-runner-" + hash + ".exe"
+  if rc_is_plain_file(copy) { return Ok(copy) }
+  if !station_sys::mkdir_p(bin_dir) || !rc_is_plain_dir(bin_dir) { return Err("cannot prepare runner cache dir") }
+  let part = copy + "." + host_shim::pid().to_string() + ".part"
+  if !station_sys::write_file_mode(part, src_bytes, 493, false) {
+    let _ = station_sys::unlink(part)
+    return Err("cannot stage runner binary")
+  }
+  if !station_sys::rename(part, copy) {
+    if !rc_is_plain_file(copy) {
+      let _ = station_sys::unlink(part)
+      return Err("cannot publish runner binary")
+    }
+    let _ = station_sys::unlink(part)
+  }
+  Ok(copy)
+}
+
+// Removes stale runner copies from `bin_dir` (except `keep_path` when non-empty).
+// Refuses to traverse symlinks/junctions or delete entries with uncertain identity.
+fn prune_runner_copies(bin_dir : String, keep_path : String = "") -> Unit {
+  if !rc_is_plain_dir(bin_dir) { return }
+  let names = match station_sys::read_dir(bin_dir) {
+    Some(xs) => xs
+    None => return
+  }
+  let keep_dir = if keep_path != "" { runner_parent_dir(keep_path) } else { "" }
+  for name in names {
+    if !rc_is_safe_name(name) { continue }
+    let full = bin_dir + "/" + name
+    if full == keep_path || (keep_dir != "" && full == keep_dir) { continue }
+    if is_stale_runner_copy_file(name) {
+      if rc_is_plain_file(full) { let _ = station_sys::unlink(full) }
+    } else if is_stale_runner_copy_dir(name) {
+      if !rc_is_plain_dir(full) { continue }
+      let exe = full + "/stillfail-runner.exe"
+      match station_sys::lstat_raw(exe) {
+        Some(st) if st.starts_with("file|") => {
+          if !station_sys::unlink(exe) { continue }
+        }
+        Some(_) => continue
+        None => ()
+      }
+      let _ = rc_remove_flat_dir_nofollow(full)
+    }
+  }
+}
+
+// Stages `source` into `bin_dir` once per `(bin_dir, source)` and prunes stale copies once per
+// `bin_dir`. Cache hits return immediately with zero file reads, hashing, or directory scans.
+fn keep_runner_in(bin_dir : String, source : String) -> Result[String, String] {
+  let cache_key = bin_dir + "\u{0}" + source
+  let m = g_runner_copy_cache.lock()
+  let cached = m.get(cache_key)
+  g_runner_copy_cache.unlock()
+  if let Some(path) = cached { return Ok(path) }
+  let staged = copy_runner_into(bin_dir, source)?
+  let p = g_runner_pruned_dirs.lock()
+  let already_pruned = p.contains(bin_dir)
+  if !already_pruned { p.set(bin_dir, true) }
+  g_runner_pruned_dirs.unlock()
+  if !already_pruned { prune_runner_copies(bin_dir, keep_path=staged) }
+  let m2 = g_runner_copy_cache.lock()
+  m2.set(cache_key, staged)
+  g_runner_copy_cache.unlock()
+  Ok(staged)
+}
+
+// Startup hook for `actor.pion`: refreshes connect bots and pre-stages the Windows runner copy
+// into `<data>/run/bin` before serving so hot turn/prewarm launches never hash or scan disk.
+fn prepare_actor_startup(
+  w : World,
+  owner : TurnOwner,
+  data : String,
+  connects : Option[host_connects::ConnectsHandle],
+) -> Unit {
+  refresh_connect_bots(owner, data, connects)
+  sync_agent_home_skills(w, data, owner.assets)
+  if station_sys::os_name() == "win32" {
+    let _ = runner_binary(w, owner.assets, data=data)
+  }
+}
+
+// --- Startup-warmed Windows RunnerCopies & deferred launch coordination ---
+
+fn rc_is_file(path : String) -> Bool {
+  match station_sys::stat_raw_err(path) {
+    Ok(raw) => raw.starts_with("file|")
+    Err(_) => false
+  }
+}
+
+fn rc_dir_of(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 && path.code_unit_at(i) != 47 && path.code_unit_at(i) != 92 { i = i - 1 }
+  if i < 0 { return "." }
+  if i == 0 { return path.slice(0, 1) }
+  path.slice(0, i)
+}
+
+fn rc_join(dir : String, name : String) -> String {
+  if dir.ends_with("/") || dir.ends_with("\\") { dir + name } else { dir + "/" + name }
+}
+
+enum RunnerSourceState {
+  RunnerPending
+  RunnerFound(String)
+  RunnerMissing
+}
+
+pub struct RunnerCopies {
+  dir : String
+  copies : Mutex[Map[String, String]]
+  source_state : Mutex[RunnerSourceState]
+  ready_waiters : Mutex[Array[Channel[RunnerSourceState]]]
+  in_flight : Mutex[Map[String, Array[Channel[String]]]]
+  prune_lock : Mutex[Unit]
+  next_part : AtomicInt
+}
+
+pub fn RunnerCopies::new(dir : String) -> RunnerCopies {
+  RunnerCopies::{
+    dir,
+    copies: Mutex::new(Map::new()),
+    source_state: Mutex::new(RunnerSourceState::RunnerPending),
+    ready_waiters: Mutex::new([]),
+    in_flight: Mutex::new(Map::new()),
+    prune_lock: Mutex::new(()),
+    next_part: AtomicInt::new(1),
+  }
+}
+
+fn RunnerCopies::set_source_state(self : RunnerCopies, st : RunnerSourceState) -> Unit {
+  let _ = self.source_state.lock()
+  self.source_state.set(st)
+  let ws = self.ready_waiters.lock()
+  let wake = ws.copy()
+  ws.clear()
+  self.ready_waiters.unlock()
+  self.source_state.unlock()
+  for ch in wake { let _ = ch.send(st) }
+}
+
+fn RunnerCopies::get_source_state(self : RunnerCopies) -> RunnerSourceState {
+  let v = self.source_state.lock()
+  self.source_state.unlock()
+  v
+}
+
+fn RunnerCopies::wait_source_state(self : RunnerCopies) -> RunnerSourceState {
+  let v = self.source_state.lock()
+  if !(v is RunnerSourceState::RunnerPending) {
+    self.source_state.unlock()
+    return v
+  }
+  let ch : Channel[RunnerSourceState] = Channel::new(1)
+  let ws = self.ready_waiters.lock()
+  ws.push(ch)
+  self.ready_waiters.unlock()
+  self.source_state.unlock()
+  match ch.recv() {
+    Some(st) => st
+    None => self.get_source_state()
+  }
+}
+
+fn take_cancelled_runner_ready(
+  owner : TurnOwner,
+  key : String,
+  turn : String,
+  release_steer : (host_runtime::Mailbox[String]) -> Unit,
+) -> (Option[DeferredRunnerLaunch], Option[Option[String]]) {
+  let dl = match owner.failover.deferred_runner_launches.get(key) {
+    Some(d) if d.turn == turn => {
+      let _ = owner.failover.deferred_runner_launches.remove(key)
+      d
+    }
+    _ => return (None, None)
+  }
+  match owner.active.get(key) {
+    Some(cur) if cur.turn == turn => ()
+    _ => { release_steer(dl.steer); return (None, None) }
+  }
+  if host_runtime::cancelled(dl.stop) {
+    release_steer(dl.steer)
+    return (None, Some(None))
+  }
+  (Some(dl), None)
+}
+
+fn drain_cancelled_deferred_launches_with(
+  owner : TurnOwner,
+  on_ready : (String, String) -> Option[Option[String]],
+  settle : (String, String, Option[String], TurnFailKind) -> Unit,
+) -> Unit {
+  for sk in owner.failover.deferred_runner_launches.keys() {
+    match owner.failover.deferred_runner_launches.get(sk) {
+      Some(dl) if host_runtime::cancelled(dl.stop) => {
+        if let Some(err_opt) = on_ready(sk, dl.turn) {
+          settle(sk, dl.turn, err_opt, TurnFailKind::Other)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn drain_cancelled_deferred_launches(
+  w : World,
+  s : Scope,
+  owner : TurnOwner,
+  settle : (String, String, Option[String], TurnFailKind) -> Unit,
+) -> Unit {
+  drain_cancelled_deferred_launches_with(
+    owner,
+    fn(sk : String, turn : String) -> Option[Option[String]] {
+      handle_runner_ready(w, s, owner, sk, turn, None)
+    },
+    settle,
+  )
+}
+
+fn run_runner_copies_startup_warm(
+  w : World,
+  rc : RunnerCopies,
+  assets : String,
+) -> Unit {
+  // Prune old copies BEFORE publishing source or copying so startup prune never races with first launch.
+  rc.prune()
+  match raw_runner_binary(w, assets) {
+    Some(src) => {
+      let _ = rc.copy_of(src)
+      rc.set_source_state(RunnerSourceState::RunnerFound(src))
+    }
+    None => rc.set_source_state(RunnerSourceState::RunnerMissing)
+  }
+}
+
+/// Returns a content-addressed copy of `source` inside `self.dir`:
+/// - Hot hit: returns cached path when it still exists on disk.
+/// - Cold copy or missing-copy repair: hashes `source` (and `ghostty-vt.dll` if present beside it),
+///   writes atomically via `<target>.<pid>.part` -> rename, caches and returns the copy path.
+/// - Falls back to `source` on I/O error.
+pub fn RunnerCopies::copy_of(self : RunnerCopies, source : String) -> String {
+  let _ = self.prune_lock.lock()
+  let m = self.copies.lock()
+  let known = m.get(source)
+  self.copies.unlock()
+  match known {
+    Some(p) if rc_is_file(p) => {
+      self.prune_lock.unlock()
+      return p
+    }
+    _ => ()
+  }
+  self.prune_lock.unlock()
+  // Coalesce concurrent copies for the same source so only one worker copies/publishes at a time.
+  let fl = self.in_flight.lock()
+  match fl.get(source) {
+    Some(waiters) => {
+      let ch : Channel[String] = Channel::new(1)
+      waiters.push(ch)
+      self.in_flight.unlock()
+      return match ch.recv() { Some(p) if p != "" => p; _ => source }
+    }
+    None => {
+      fl.set(source, [])
+      self.in_flight.unlock()
+    }
+  }
+  let res = self.copy_of_uncached(source)
+  let fl2 = self.in_flight.lock()
+  let wake = fl2.get(source).unwrap_or([])
+  fl2.remove(source)
+  self.in_flight.unlock()
+  for ch in wake { let _ = ch.send(res) }
+  res
+}
+
+fn RunnerCopies::copy_of_uncached(self : RunnerCopies, source : String) -> String {
+  let _ = self.prune_lock.lock()
+  let m = self.copies.lock()
+  let known = m.get(source)
+  self.copies.unlock()
+  match known {
+    Some(p) if rc_is_file(p) => {
+      self.prune_lock.unlock()
+      return p
+    }
+    _ => ()
+  }
+  let src_bytes = match station_sys::read_file_strict(source) {
+    Ok(b) => b
+    Err(_) => {
+      self.prune_lock.unlock()
+      return source
+    }
+  }
+  let dll = rc_join(rc_dir_of(source), RUNNER_DLL_NAME)
+  let copied = if rc_is_file(dll) {
+    self.copy_with_dll(source, src_bytes, dll)
+  } else {
+    self.copy_single(source, src_bytes)
+  }
+  let out = match copied {
+    Some(p) => {
+      let m2 = self.copies.lock()
+      m2.set(source, p)
+      self.copies.unlock()
+      p
+    }
+    None => source
+  }
+  self.prune_lock.unlock()
+  out
+}
+
+fn RunnerCopies::copy_single(self : RunnerCopies, _source : String, src_bytes : Bytes) -> Option[String] {
+  let hash = crypto::sha256_hex(src_bytes).slice(0, 16)
+  let copy = rc_join(self.dir, "stillfail-runner-" + hash + ".exe")
+  if !rc_is_file(copy) {
+    if !station_sys::mkdir_p(self.dir) { return None }
+    let seq = self.next_part.fetch_add(1)
+    let part = copy + "." + host_shim::pid().to_string() + "-" + seq.to_string() + ".part"
+    if !station_sys::write_file_mode(part, src_bytes, mode=493) { return None }
+    if !station_sys::rename(part, copy) {
+      let _ = station_sys::unlink(part)
+      if !rc_is_file(copy) { return None }
+    }
+  }
+  Some(copy)
+}
+
+fn RunnerCopies::copy_with_dll(self : RunnerCopies, _source : String, src_bytes : Bytes, dll : String) -> Option[String] {
+  let dll_bytes = match station_sys::read_file_strict(dll) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let combined = Bytes::new(src_bytes.length() + dll_bytes.length())
+  for i in 0..<src_bytes.length() { combined[i] = src_bytes[i] }
+  for i in 0..<dll_bytes.length() { combined[src_bytes.length() + i] = dll_bytes[i] }
+  let hash = crypto::sha256_hex(combined).slice(0, 16)
+  let home = rc_join(self.dir, "stillfail-runner-" + hash)
+  let copy = rc_join(home, "stillfail-runner.exe")
+  if !rc_is_file(copy) {
+    let seq = self.next_part.fetch_add(1)
+    let part = home + "." + host_shim::pid().to_string() + "-" + seq.to_string() + ".part"
+    if !station_sys::mkdir_p(part) { return None }
+    if !station_sys::write_file_mode(rc_join(part, "stillfail-runner.exe"), src_bytes, mode=493) ||
+    !station_sys::write_file_mode(rc_join(part, RUNNER_DLL_NAME), dll_bytes, mode=420) {
+      let _ = station_sys::unlink(rc_join(part, "stillfail-runner.exe"))
+      let _ = station_sys::unlink(rc_join(part, RUNNER_DLL_NAME))
+      let _ = station_sys::rmdir(part)
+      return None
+    }
+    if !station_sys::rename(part, home) {
+      let _ = station_sys::unlink(rc_join(part, "stillfail-runner.exe"))
+      let _ = station_sys::unlink(rc_join(part, RUNNER_DLL_NAME))
+      let _ = station_sys::rmdir(part)
+      if !rc_is_file(copy) { return None }
+    }
+  }
+  Some(copy)
+}
+
+/// Best-effort removal of old unused `stillfail-runner-*` copies in `self.dir`, serialized with `copy_of`
+/// and never deleting any copy already delivered in `self.copies`.
+pub fn RunnerCopies::prune(self : RunnerCopies) -> Unit {
+  let _ = self.prune_lock.lock()
+  let active : Array[String] = []
+  let cm = self.copies.lock()
+  for k in cm.keys() {
+    if let Some(p) = cm.get(k) { active.push(p) }
+  }
+  self.copies.unlock()
+  let names = match station_sys::read_dir(self.dir) {
+    Some(xs) => xs
+    None => { self.prune_lock.unlock(); return }
+  }
+  for name in names {
+    if !name.starts_with("stillfail-runner-") { continue }
+    let full = rc_join(self.dir, name)
+    let mut in_use = false
+    for a in active {
+      if a == full || a.starts_with(full + "/") || a.starts_with(full + "\\") {
+        in_use = true
+        break
+      }
+    }
+    if in_use { continue }
+    if name.contains(".exe") {
+      let _ = station_sys::unlink(full)
+    } else {
+      let inner = rc_join(full, "stillfail-runner.exe")
+      let _ = station_sys::unlink(inner)
+      let _ = station_sys::unlink(rc_join(full, RUNNER_DLL_NAME))
+      let _ = station_sys::rmdir(full)
+    }
+  }
+  self.prune_lock.unlock()
+}

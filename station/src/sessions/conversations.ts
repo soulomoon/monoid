@@ -376,6 +376,10 @@ export async function chatPost(hub: Hub, key: string, args: Args, held: Held = {
   const wait = args.kind === "waiting" ? waitingArg(hub, key, args) : null;
   const given: ReturnType<typeof stateArg> = wait ? [wait.kind, "now"] : stateArg(args.kind);
   const card = cardArg(args.card, args.options);
+  // A login card waits on its login: one this station does not run (unknown, or ended) would wait for ever.
+  if (card !== null && card.type === "login" && hub.logins?.live && !hub.logins.live(card.login, card.station ?? null)) {
+    throw new Error(`login ${card.login} is not under way on ${card.station ? "that station" : "this station"} (unknown, or ended): start it with login, then post its card`);
+  }
   if (wait && card !== null) throw new Error('a card waits on a person: end with kind "need_human"');
   // need_decision, as said before cards: a post with a card that ends the turn need_help.
   if (given?.[1] === "decision" && card === null) {
@@ -543,7 +547,7 @@ export async function chatPost(hub: Hub, key: string, args: Args, held: Held = {
       }
     } else {
       if (paths.length > 0) text = placeFigures(text, files);
-      const row = store.openThread(surface, begun.thread.channel, begun.thread.threadTs, null, key);
+      const row = store.openThread(surface, begun.thread.channel, begun.thread.threadTs, null, sessionThreadCreator(store, key));
       store.joinThread(row.id, key, connect);
       thread = { thread: row, connect };
       posted = begun.ts;
@@ -1054,7 +1058,7 @@ export async function slackApi(hub: Hub, key: string, method: string, params: Re
     // (a new message's channel as Slack says it: a person's id given opens their direct message, where replies come)
     const where = threadTs === null && typeof result?.channel === "string" && result.channel !== "" ? (result.channel as string) : channel;
     if (root !== null) {
-      const thread = store.openThread(surface, where, root, null, key);
+      const thread = store.openThread(surface, where, root, null, sessionThreadCreator(store, key));
       if (store.joinThread(thread.id, key, connect)) log.info("hub", "session took part in a thread through slack_api", { session: key, channel, threadTs: root, method });
       if (resultTs !== null && method === "chat.postMessage") {
         const [n] = store.insertMessage({ thread: thread.id, ts: resultTs, authorKind: "agent", author: key, text: postedText, agentIdentity: identity });
@@ -1066,4 +1070,10 @@ export async function slackApi(hub: Hub, key: string, method: string, params: Re
   const text = JSON.stringify(saved === null ? result : { saved_files: saved.attachments.map(({ name, path, size }) => ({ name, path, size })), not_saved: saved.text, ...result });
   const chars = Array.from(text);
   return chars.length > 60_000 ? `${chars.slice(0, 60_000).join("")}… (cut at 60000 characters; ask for less, e.g. a smaller limit)` : text;
+}
+
+/// The human starter to record on a new platform thread opened by agent session `key` (never `key` itself).
+function sessionThreadCreator(store: Hub["store"], key: string): string | null {
+  const by = store.getSession(key)?.createdBy ?? null;
+  return by !== null && by !== "" && by !== key ? by : null;
 }

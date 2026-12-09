@@ -1,0 +1,617 @@
+import "base_codec"
+import "station_sys"
+
+// Parity tests for managed model-server lifecycle (station/test/model-servers.test.ts:111-843, 946-1313).
+// Drives production `ModelServers` directly with deterministic virtual clock (zero sleep_ms).
+
+struct FakeMsProc {
+  gen : Int64
+  mut ended : Bool
+  mut detached : Bool
+  mut said : String
+  mut stuck : Bool
+  mut end_pending : Bool
+  mut ends : Int
+  mut is_gone : Bool
+  exit_cbs : Array[() -> Unit]
+}
+
+fn FakeMsProc::new() -> FakeMsProc {
+  FakeMsProc::{
+    gen: next_server_proc_gen(),
+    ended: false,
+    detached: false,
+    said: "",
+    stuck: false,
+    end_pending: false,
+    ends: 0,
+    is_gone: false,
+    exit_cbs: [],
+  }
+}
+
+fn FakeMsProc::gone(self : FakeMsProc) -> Unit {
+  if self.is_gone { return }
+  self.is_gone = true
+  let cbs : Array[() -> Unit] = []
+  for cb in self.exit_cbs { cbs.push(cb) }
+  self.exit_cbs.clear()
+  for cb in cbs { cb() }
+}
+
+fn FakeMsProc::as_server_process(self : FakeMsProc) -> ServerProcess {
+  ServerProcess::{
+    gen: self.gen,
+    is_exited: fn() -> Bool { self.is_gone },
+    on_exit: fn(cb : () -> Unit) -> Unit {
+      if self.is_gone { cb() } else { self.exit_cbs.push(cb) }
+    },
+    end: fn() -> Result[Unit, String] {
+      self.ends = self.ends + 1
+      if self.stuck { return Err("the model server did not end") }
+      self.ended = true
+      if !self.end_pending { self.gone() }
+      Ok(())
+    },
+    detach: fn() -> Unit { self.detached = true },
+    errors: fn() -> String { self.said },
+  }
+}
+
+struct MsHarness {
+  mut now_ms : Int64
+  mut users : Int
+  mut missing : Option[ModelServerWords]
+  mut healthy : Bool
+  taken : Map[Int, Bool]
+  found : Array[(FakeMsProc, Int, Int64)]
+  started : Array[(Int, FakeMsProc)]
+  mut start_pending : Bool
+  mut next_start_token : Int64
+  mut last_start_token : Int64
+  mut changes : Int
+  moved : Array[String]
+  mut next_port : Int
+  mut external : Option[Int]
+  mut startable : Bool
+  dir : String
+}
+
+fn make_ms_harness(dir : String) -> (MsHarness, ModelServers) {
+  let h = MsHarness::{
+    now_ms: 1000L,
+    users: 0,
+    missing: None,
+    healthy: true,
+    taken: Map::new(),
+    found: [],
+    started: [],
+    start_pending: false,
+    next_start_token: 1L,
+    last_start_token: 0L,
+    changes: 0,
+    moved: [],
+    next_port: 41000,
+    external: None,
+    startable: true,
+    dir: dir,
+  }
+  let r = ModelServerRecipe::{
+    id: "portato",
+    name: "Portato",
+    health: "/health",
+    missing: fn() -> Option[ModelServerWords] { h.missing },
+    command: Some(fn(port : Int, _m : Option[String]) -> Option[ModelServerCommand] {
+      if !h.startable { return None }
+      Some(ModelServerCommand::{ program: "/nowhere/Portato", args: ["serve", "--port", port.to_string()], env: [] })
+    }),
+    external: Some(fn() -> Option[Int] { h.external }),
+    closed: Some(ModelServerWords::{ key: "station.modelServer.lmstudioClosed", args: [("name", "LM Studio")] }),
+  }
+  let ms = ModelServers::new(ModelServersDeps::{
+    data: dir,
+    now_ms: fn() -> Int64 { h.now_ms },
+    recipes: [r],
+    users: fn(_id : String) -> Int { h.users },
+    query_users: None,
+    changed: Some(fn() -> Unit { h.changes = h.changes + 1 }),
+    moved: Some(fn(id : String) -> Unit { h.moved.push(id) }),
+    start: fn(_r : ModelServerRecipe, port : Int, _c : Option[ModelServerCommand]) -> StartOutcome {
+      let proc = FakeMsProc::new()
+      h.started.push((port, proc))
+      if h.start_pending {
+        let tok = h.next_start_token
+        h.next_start_token = tok + 1L
+        h.last_start_token = tok
+        StartOutcome::Pending(tok)
+      } else {
+        StartOutcome::Done(Ok(proc.as_server_process()))
+      }
+    },
+    end_proc: Some(fn(_id : String, p : ServerProcess) -> EndOutcome {
+      // Find matching FakeMsProc by gen to honor `end_pending` without blocking.
+      for pair in h.started {
+        let fp = pair.1
+        if fp.gen == p.gen && !fp.is_gone && fp.end_pending && !fp.stuck {
+          if !fp.ended {
+            fp.ends = fp.ends + 1
+            fp.ended = true
+          }
+          return EndOutcome::Pending
+        }
+      }
+      match (p.end)() { Ok(()) => EndOutcome::Done; Err(e) => EndOutcome::Failed(e) }
+    }),
+    found: fn(_r : ModelServerRecipe) -> Array[FoundModelServer] {
+      let out : Array[FoundModelServer] = []
+      for item in h.found {
+        out.push(FoundModelServer::{ process: item.0.as_server_process(), port: item.1, started_at: item.2 })
+      }
+      out
+    },
+    healthy: fn(_r : ModelServerRecipe, _port : Int) -> Bool { h.healthy },
+    port_free: fn(port : Int) -> Bool { !h.taken.contains(port) },
+    free_port: fn() -> Result[Int, String] {
+      let p = h.next_port
+      h.next_port = p + 1
+      Ok(p)
+    },
+    warm_ms: MODEL_SERVER_WARM_MS,
+    ready_ms: MODEL_SERVER_READY_MS,
+  })
+  (h, ms)
+}
+
+fn ms_advance(h : MsHarness, ms : ModelServers, delta_ms : Int64) -> Unit {
+  let target = h.now_ms + delta_ms
+  while h.now_ms < target {
+    let due = ms.next_due_ms()
+    if due < 0L || due > target {
+      h.now_ms = target
+      ms.tick()
+      break
+    }
+    h.now_ms = if due > h.now_ms { due } else { h.now_ms + 1L }
+    ms.tick()
+  }
+}
+
+fn ms_view_state(ms : ModelServers, id : String) -> String {
+  match ms.view(id) { Some(v) => v.state; None => "" }
+}
+
+fn ms_view_err(ms : ModelServers, id : String, lang : String) -> String {
+  match ms.view(id, lang=lang) { Some(v) => v.error.unwrap_or(""); None => "" }
+}
+
+test "parity(model-servers): concurrent opens coalesce into one start, failure tells all waiters, and READY_MS timeout/exit are enforced" {
+  let dir = lrm_tmp_dir("ms-coalesce")
+  let (h, ms) = make_ms_harness(dir)
+  ms.settled()
+  h.start_pending = true
+  let got_a : Array[String] = []
+  let got_b : Array[String] = []
+  ms.ensure_begin("portato", fn(r) -> Unit { match r { Ok(a) => got_a.push(a); Err(_) => () } })
+  ms.ensure_begin("portato", fn(r) -> Unit { match r { Ok(a) => got_b.push(a); Err(_) => () } })
+  debug_assert(h.started.length() == 1, "one start for both concurrent opens")
+  debug_assert(ms_view_state(ms, "portato") == "starting", "starting while pending")
+  debug_assert(ms.running("portato").is_none(), "not running until healthy")
+  ms.complete_start("portato", h.last_start_token, Ok(h.started[0].1.as_server_process()))
+  debug_assert(got_a.length() == 1 && got_a[0] == "http://127.0.0.1:41000", "waiter A got address")
+  debug_assert(got_b.length() == 1 && got_b[0] == "http://127.0.0.1:41000", "waiter B got address")
+  h.users = 2
+  ms.used()
+  debug_assert(ms_view_state(ms, "portato") == "using", "using with 2 users")
+  debug_assert(ms.ensure("portato").unwrap_or("") == "http://127.0.0.1:41000", "3rd joins running")
+  debug_assert(h.started.length() == 1, "still only 1 start")
+  ms.close()
+
+  // Start failure tells every waiter, then succeeds once installed.
+  let dir2 = lrm_tmp_dir("ms-fail")
+  let (h2, ms2) = make_ms_harness(dir2)
+  h2.missing = Some(ModelServerWords::{ key: "station.modelServer.notInstalled", args: [("name", "Portato")] })
+  ms2.settled()
+  let errs : Array[String] = []
+  ms2.ensure_begin("portato", fn(r) -> Unit { match r { Err(e) => errs.push(e.message("zh")); Ok(_) => () } })
+  ms2.ensure_begin("portato", fn(r) -> Unit { match r { Err(e) => errs.push(e.message("zh")); Ok(_) => () } })
+  debug_assert(errs.length() == 2 && errs[0].contains("Portato") && errs[1].contains("Portato"), "both waiters told why")
+  debug_assert(h2.started.length() == 0, "nothing started when missing")
+  debug_assert(ms_view_state(ms2, "portato") == "failed" && ms_view_err(ms2, "portato", "zh").contains("没装 Portato"), "failed view in zh")
+  h2.missing = None
+  debug_assert(ms2.ensure("portato").unwrap_or("") == "http://127.0.0.1:41000", "starts once installed")
+  debug_assert(ms_view_state(ms2, "portato") == "warm", "warm with 0 users")
+  ms2.close()
+
+  // READY_MS timeout + immediate exit with last error + hanging start late cleanup.
+  let dir3 = lrm_tmp_dir("ms-ready")
+  let (h3, ms3) = make_ms_harness(dir3)
+  h3.healthy = false
+  ms3.settled()
+  let slow_err : Array[String] = []
+  ms3.ensure_begin("portato", fn(r) -> Unit { match r { Err(e) => slow_err.push(e.message("zh")); Ok(_) => () } })
+  ms_advance(h3, ms3, MODEL_SERVER_READY_MS - 1L)
+  debug_assert(ms_view_state(ms3, "portato") == "starting" && slow_err.length() == 0, "still starting at READY_MS - 1")
+  ms_advance(h3, ms3, 1L)
+  debug_assert(slow_err.length() == 1 && slow_err[0].contains("120"), "rejected at READY_MS with 120s")
+  debug_assert(h3.started[0].1.ended && ms_view_state(ms3, "portato") == "failed", "unready process ended")
+
+  // Exits as it starts -> immediate failure with last error line.
+  h3.start_pending = true
+  let crash_err : Array[String] = []
+  ms3.ensure_begin("portato", fn(r) -> Unit { match r { Err(e) => crash_err.push(e.message("zh")); Ok(_) => () } })
+  h3.started[1].1.said = "Error: model weights not found\n"
+  h3.started[1].1.gone()
+  ms3.complete_start("portato", h3.last_start_token, Ok(h3.started[1].1.as_server_process()))
+  debug_assert(crash_err.length() == 1 && crash_err[0].contains("model weights not found"), "reports last stderr line")
+
+  // Hanging start times out at READY_MS and late completion ends the unheld process.
+  let hang_err : Array[String] = []
+  ms3.ensure_begin("portato", fn(r) -> Unit { match r { Err(e) => hang_err.push(e.message("zh")); Ok(_) => () } })
+  let hang_tok = h3.last_start_token
+  ms_advance(h3, ms3, MODEL_SERVER_READY_MS - 1L)
+  debug_assert(ms_view_state(ms3, "portato") == "starting" && hang_err.length() == 0, "hanging start waits READY_MS - 1")
+  ms_advance(h3, ms3, 1L)
+  debug_assert(hang_err.length() == 1 && hang_err[0].contains("120"), "hanging start times out at READY_MS")
+  ms3.complete_start("portato", hang_tok, Ok(h3.started[2].1.as_server_process()))
+  debug_assert(h3.started[2].1.ended, "late-arriving process ended immediately")
+  ms3.close()
+  lrm_rm_dir(dir); lrm_rm_dir(dir2); lrm_rm_dir(dir3)
+}
+
+test "parity(model-servers): 5m WARM_MS idle teardown, ensure-while-stopping wait, and port persistence with moved notification" {
+  let dir = lrm_tmp_dir("ms-warm")
+  let (h, ms) = make_ms_harness(dir)
+  ms.settled()
+  h.users = 1
+  let _ = ms.ensure("portato")
+  let first = h.started[0].1
+  ms_advance(h, ms, 60L * 60000L)
+  debug_assert(!first.ended, "kept while in use for 60m")
+  h.users = 0
+  ms.used()
+  debug_assert(ms_view_state(ms, "portato") == "warm", "warm at 0 users")
+  ms_advance(h, ms, MODEL_SERVER_WARM_MS - 1L)
+  debug_assert(!first.ended, "still alive at 4:59.999")
+  h.users = 1
+  let _ = ms.ensure("portato")
+  ms_advance(h, ms, MODEL_SERVER_WARM_MS)
+  debug_assert(!first.ended, "session opened meanwhile kept it")
+  h.users = 0
+  ms.used()
+  ms_advance(h, ms, MODEL_SERVER_WARM_MS - 1L)
+  debug_assert(!first.ended, "restarted 5m timer")
+  ms_advance(h, ms, 1L)
+  debug_assert(first.ended && ms_view_state(ms, "portato") == "cold" && ms.running("portato").is_none(), "ended at exact 5m")
+  ms.close()
+
+  // Session opening while server is being ended waits for end and gets new one at same address.
+  let dir2 = lrm_tmp_dir("ms-stopping")
+  let (h2, ms2) = make_ms_harness(dir2)
+  ms2.settled()
+  let _ = ms2.ensure("portato")
+  let p0 = h2.started[0].1
+  p0.end_pending = true
+  ms_advance(h2, ms2, MODEL_SERVER_WARM_MS)
+  debug_assert(p0.ended, "end requested")
+  let got : Array[String] = []
+  ms2.ensure_begin("portato", fn(r) -> Unit { match r { Ok(a) => got.push(a); Err(_) => () } })
+  debug_assert(got.length() == 0 && h2.started.length() == 1, "waits for end without starting a second")
+  p0.gone()
+  ms2.on_process_exited("portato")
+  debug_assert(got.length() == 1 && got[0] == "http://127.0.0.1:41000" && h2.started.length() == 2, "new server started at same port once old gone")
+  ms2.close()
+
+  // Port chosen once & persisted; taken port replaced with moved notification.
+  let dir3 = lrm_tmp_dir("ms-ports")
+  let (h3a, ms3a) = make_ms_harness(dir3)
+  ms3a.settled()
+  debug_assert(ms3a.ensure("portato").unwrap_or("") == "http://127.0.0.1:41000", "first port 41000")
+  debug_assert(h3a.moved.length() == 0, "first port moves nobody")
+  ms3a.close()
+  let (h3b, ms3b) = make_ms_harness(dir3)
+  h3b.next_port = 42000
+  ms3b.settled()
+  debug_assert(ms3b.ensure("portato").unwrap_or("") == "http://127.0.0.1:41000", "same port reused across restart")
+  debug_assert(h3b.moved.length() == 0, "same port moves nobody")
+  ms3b.close()
+  let (h3c, ms3c) = make_ms_harness(dir3)
+  h3c.next_port = 42000
+  h3c.taken.set(41000, true)
+  ms3c.settled()
+  debug_assert(ms3c.ensure("portato").unwrap_or("") == "http://127.0.0.1:42000", "taken port replaced with 42000")
+  debug_assert(h3c.moved.length() == 1 && h3c.moved[0] == "portato", "moved notified on port change")
+  ms3c.close()
+  lrm_rm_dir(dir); lrm_rm_dir(dir2); lrm_rm_dir(dir3)
+}
+
+test "parity(model-servers): memory-pressure eviction, 3x crash restart backoff + circuit breaker, stuck end, and use() reader lock" {
+  // Memory pressure eviction + PRESSED_MS window.
+  let dir = lrm_tmp_dir("ms-evict")
+  let (h, ms) = make_ms_harness(dir)
+  ms.settled()
+  let _ = ms.ensure("portato")
+  debug_assert(ms.evict_idle() == 1 && h.started[0].1.ended && ms_view_state(ms, "portato") == "cold", "idle evicted immediately")
+  h.users = 1
+  let _ = ms.ensure("portato")
+  debug_assert(ms.evict_idle() == 0 && !h.started[1].1.ended, "in-use never evicted")
+  h.users = 0
+  ms.used()
+  debug_assert(h.started[1].1.ended, "in-use evicted immediately when last user leaves within PRESSED_MS")
+  h.users = 1
+  let _ = ms.ensure("portato")
+  debug_assert(ms.evict_idle() == 0, "pressed again")
+  ms_advance(h, ms, 2L * 60000L)
+  h.users = 0
+  ms.used()
+  debug_assert(!h.started[2].1.ended, "kept warm after PRESSED_MS expired")
+  ms_advance(h, ms, MODEL_SERVER_WARM_MS)
+  debug_assert(h.started[2].1.ended, "ended after WARM_MS")
+  ms.close()
+
+  // 3x crash restart backoff (1s, 5s, 30s), circuit breaker -> failed, 60s healthy run resets counter, 0 users -> cold.
+  let dir2 = lrm_tmp_dir("ms-crash")
+  let (h2, ms2) = make_ms_harness(dir2)
+  ms2.settled()
+  h2.users = 1
+  let _ = ms2.ensure("portato")
+  ms_advance(h2, ms2, 10L * 60000L)
+  h2.started[0].1.said = "Error: out of memory\n"
+  h2.started[0].1.gone()
+  ms2.on_process_exited("portato")
+  debug_assert(h2.started.length() == 1 && ms_view_state(ms2, "portato") == "starting", "waits 1s before 1st restart")
+  ms_advance(h2, ms2, 1000L)
+  debug_assert(h2.started.length() == 2 && h2.started[1].0 == h2.started[0].0 && ms_view_state(ms2, "portato") == "using", "1st restart at same port")
+  h2.started[1].1.gone(); ms2.on_process_exited("portato")
+  ms_advance(h2, ms2, 4999L)
+  debug_assert(h2.started.length() == 2, "not before 5s")
+  ms_advance(h2, ms2, 1L)
+  debug_assert(h2.started.length() == 3, "2nd restart at 5s")
+  h2.started[2].1.gone(); ms2.on_process_exited("portato")
+  ms_advance(h2, ms2, 30000L)
+  debug_assert(h2.started.length() == 4, "3rd restart at 30s")
+  h2.started[3].1.said = "Error: out of memory\n"
+  h2.started[3].1.gone(); ms2.on_process_exited("portato")
+  ms_advance(h2, ms2, 10L * 60000L)
+  debug_assert(h2.started.length() == 4, "no 4th auto-restart")
+  debug_assert(ms_view_state(ms2, "portato") == "failed" && ms_view_err(ms2, "portato", "zh").contains("out of memory"), "circuit-broken to failed")
+  // Manual ensure retries; running 60s resets retry counter.
+  let _ = ms2.ensure("portato")
+  debug_assert(h2.started.length() == 5, "manual ensure retries")
+  ms_advance(h2, ms2, MODEL_SERVER_RESTART_AFTER_MS)
+  h2.started[4].1.gone(); ms2.on_process_exited("portato")
+  ms_advance(h2, ms2, 1000L)
+  debug_assert(h2.started.length() == 6, "restarts reset after 60s healthy run")
+  // 0 users -> goes cold without restarting.
+  h2.users = 0; ms2.used()
+  h2.started[5].1.gone(); ms2.on_process_exited("portato")
+  ms_advance(h2, ms2, 10L * 60000L)
+  debug_assert(h2.started.length() == 6 && ms_view_state(ms2, "portato") == "cold", "no restart with 0 users")
+  ms2.close()
+
+  // Failed restart attempts also count toward the 3 tries, and restart onto a new port notifies moved.
+  let dir3 = lrm_tmp_dir("ms-crash-fail")
+  let (h3, ms3) = make_ms_harness(dir3)
+  ms3.settled()
+  h3.users = 1
+  let _ = ms3.ensure("portato")
+  ms_advance(h3, ms3, 10L * 60000L)
+  h3.taken.set(41000, true)
+  h3.started[0].1.gone(); ms3.on_process_exited("portato")
+  ms_advance(h3, ms3, 1000L)
+  debug_assert(h3.started.length() == 2 && h3.started[1].0 == 41001 && h3.moved.length() == 1, "restart onto new port notifies moved")
+  h3.healthy = false
+  h3.started[1].1.gone(); ms3.on_process_exited("portato")
+  ms_advance(h3, ms3, 5000L)
+  h3.started[2].1.gone(); ms3.on_process_exited("portato")
+  ms_advance(h3, ms3, 30000L)
+  h3.started[3].1.gone(); ms3.on_process_exited("portato")
+  ms_advance(h3, ms3, 10L * 60000L)
+  debug_assert(h3.started.length() == 4 && ms_view_state(ms3, "portato") == "failed", "failed restart tries exhaust 3-try budget")
+  ms3.close()
+
+  // Stuck end stays failed (`没能结束`), refuses ensure without starting a 2nd, recovers to cold on exit; use() holds reading.
+  let dir4 = lrm_tmp_dir("ms-stuck-use")
+  let (h4, ms4) = make_ms_harness(dir4)
+  ms4.settled()
+  let _ = ms4.ensure("portato")
+  let s0 = h4.started[0].1
+  s0.stuck = true
+  ms_advance(h4, ms4, MODEL_SERVER_WARM_MS)
+  debug_assert(s0.ends == 1 && ms4.running("portato").is_none(), "stuck end not running")
+  debug_assert(ms_view_state(ms4, "portato") == "failed" && ms_view_err(ms4, "portato", "zh").contains("没能结束"), "stuck end says 没能结束")
+  debug_assert(ms4.ensure("portato").is_err() && h4.started.length() == 1, "refuses ensure without starting a 2nd")
+  s0.gone(); ms4.on_process_exited("portato")
+  debug_assert(ms_view_state(ms4, "portato") == "cold", "cold once stuck process exits")
+  let got_use : Array[String] = []
+  ms4.use_begin("portato", fn(r) -> Unit { match r { Ok(a) => got_use.push(a); Err(_) => () } })
+  debug_assert(got_use.length() == 1 && ms_view_state(ms4, "portato") == "using", "use() holds reading -> using")
+  debug_assert(ms4.evict_idle() == 0, "not evicted during use()")
+  ms_advance(h4, ms4, MODEL_SERVER_WARM_MS * 2L)
+  debug_assert(!h4.started[1].1.ended, "not idle-ended during use()")
+  ms4.use_end("portato")
+  debug_assert(!h4.started[1].1.ended, "kept warm after use() ends")
+  ms_advance(h4, ms4, MODEL_SERVER_WARM_MS)
+  debug_assert(h4.started[1].1.ended, "ended WARM_MS after use() ends")
+  ms4.close()
+  lrm_rm_dir(dir); lrm_rm_dir(dir2); lrm_rm_dir(dir3); lrm_rm_dir(dir4)
+}
+
+test "parity(model-servers): handover take_up/settled/spares, close detach, offered/changed, and external servers" {
+  // Handover adoption: ends nothing before settled, keeps unready adopted while !ready or users > 0, ends when idle.
+  let dir = lrm_tmp_dir("ms-adopt")
+  let kept = FakeMsProc::new()
+  let (h, ms) = make_ms_harness(dir)
+  h.found.push((kept, 41234, 1L))
+  ms.take_up()
+  debug_assert(ms.offered("portato"), "offered known immediately after take_up")
+  debug_assert(ms.running("portato") == Some("http://127.0.0.1:41234") && h.started.length() == 0, "adopted without starting")
+  debug_assert(ms.evict_idle() == 0, "no eviction before settled")
+  ms_advance(h, ms, 60L * 60000L)
+  debug_assert(!kept.ended, "not ended before settled")
+  h.users = 1; ms.settled()
+  ms_advance(h, ms, MODEL_SERVER_WARM_MS * 2L)
+  debug_assert(!kept.ended, "kept while used")
+  let told_before = h.changes
+  for _ in 0..<5 { ms.used() }
+  debug_assert(h.changes == told_before, "changed does not fire when state unchanged")
+  h.users = 0; ms.used()
+  debug_assert(h.changes == told_before + 1, "changed fires on using -> warm")
+  ms_advance(h, ms, MODEL_SERVER_WARM_MS)
+  debug_assert(kept.ended, "ended WARM_MS after last user gone")
+  ms.close()
+
+  // Close detaches without ending.
+  let dir2 = lrm_tmp_dir("ms-detach")
+  let (h2, ms2) = make_ms_harness(dir2)
+  ms2.settled(); h2.users = 1
+  let _ = ms2.ensure("portato")
+  ms2.close()
+  debug_assert(h2.started[0].1.detached && !h2.started[0].1.ended, "close detaches without ending")
+
+  // Two servers found: keeps port-matching one (41000), ends spare only once settled & 0 users.
+  let dir3 = lrm_tmp_dir("ms-spares")
+  let _ = station_sys::mkdir_p(dir3 + "/run")
+  let _ = station_sys::write_file_atomic(dir3 + "/run/model-servers.json", "{\"portato\":41000}".to_bytes(), 384)
+  let older = FakeMsProc::new()
+  let newer = FakeMsProc::new()
+  let (h3, ms3) = make_ms_harness(dir3)
+  h3.found.push((newer, 42000, 2L))
+  h3.found.push((older, 41000, 1L))
+  ms3.take_up()
+  debug_assert(ms3.running("portato") == Some("http://127.0.0.1:41000") && !older.ended && !newer.ended, "keeps port-matching, spares held")
+  h3.users = 1; ms3.settled()
+  debug_assert(!newer.ended && !older.ended, "spare kept while users > 0")
+  h3.users = 0; ms3.used()
+  debug_assert(newer.ended && !older.ended, "spare ended once users == 0")
+  ms3.close()
+
+  // Adopted server that never answers health check: kept while !ready or users > 0; ended after READY_MS if ready & 0 users.
+  let dir4 = lrm_tmp_dir("ms-adopt-slow")
+  let busy = FakeMsProc::new()
+  let (h4, ms4) = make_ms_harness(dir4)
+  h4.healthy = false; h4.users = 1
+  h4.found.push((busy, 41234, 1L))
+  ms4.take_up(); ms4.settled()
+  ms_advance(h4, ms4, MODEL_SERVER_READY_MS * 2L)
+  debug_assert(!busy.ended && ms4.address("portato") == Some("http://127.0.0.1:41234"), "unready adopted kept under active session")
+  h4.users = 0; ms4.used()
+  ms_advance(h4, ms4, MODEL_SERVER_WARM_MS)
+  debug_assert(busy.ended, "ended once session left")
+  ms4.close()
+
+  let dir5 = lrm_tmp_dir("ms-adopt-dead")
+  let dead = FakeMsProc::new()
+  let (h5, ms5) = make_ms_harness(dir5)
+  h5.healthy = false
+  h5.found.push((dead, 41234, 1L))
+  ms5.take_up(); ms5.settled()
+  ms_advance(h5, ms5, MODEL_SERVER_READY_MS)
+  debug_assert(dead.ended && ms_view_state(ms5, "portato") == "failed", "unready adopted with 0 users ended at READY_MS")
+  ms5.close()
+
+  // External server: used as-is, never evicted/restarted, cold at 0 users, switches to station's own with moved;
+  // plus non-startable (LM Studio) closed error + given/unplaced moved semantics across restart.
+  let dir6 = lrm_tmp_dir("ms-external")
+  let (h6, ms6) = make_ms_harness(dir6)
+  h6.external = Some(11434)
+  ms6.settled(); h6.users = 1
+  debug_assert(ms6.ensure("portato").unwrap_or("") == "http://127.0.0.1:11434" && h6.started.length() == 0, "external used directly")
+  debug_assert(ms6.evict_idle() == 0, "external never evicted")
+  h6.users = 0; ms6.used()
+  debug_assert(ms_view_state(ms6, "portato") == "cold", "external cold when 0 users")
+  h6.users = 1; let _ = ms6.ensure("portato")
+  h6.external = None
+  debug_assert(ms6.ensure("portato").unwrap_or("") == "http://127.0.0.1:41000" && h6.started.length() == 1, "starts station's own once external gone")
+  debug_assert(h6.moved.length() == 1 && h6.moved[0] == "portato", "moved notified when switching off external")
+  // Station's own crashes after person opened theirs -> restart switches to theirs + moved.
+  h6.external = Some(11434)
+  ms_advance(h6, ms6, 10L * 60000L)
+  h6.started[0].1.gone(); ms6.on_process_exited("portato")
+  ms_advance(h6, ms6, 1000L)
+  debug_assert(h6.started.length() == 1 && ms6.address("portato") == Some("http://127.0.0.1:11434") && h6.moved.length() == 2, "crash restart adopts external + moved")
+  ms6.close()
+
+  // Restart remembers external port in `at` and notifies moved if gone; unplaced adopted sessions also notify moved.
+  let (h6b, ms6b) = make_ms_harness(dir6)
+  h6b.users = 1
+  ms6b.take_up(); ms6b.settled()
+  debug_assert(ms6b.ensure("portato").unwrap_or("") == "http://127.0.0.1:41000", "restarted onto station port")
+  debug_assert(h6b.moved.length() == 1 && h6b.moved[0] == "portato", "remembers external 11434 from model-servers.json `at`")
+  ms6b.close()
+
+  // Non-startable (LM Studio): fails with closed message, then uses external once running.
+  let dir7 = lrm_tmp_dir("ms-lmstudio")
+  let (h7, ms7) = make_ms_harness(dir7)
+  h7.startable = false
+  ms7.settled()
+  debug_assert(ms7.ensure("portato").is_err() && ms_view_err(ms7, "portato", "zh").contains("本地服务"), "non-startable reports closed")
+  h7.external = Some(1234); h7.users = 1
+  debug_assert(ms7.ensure("portato").unwrap_or("") == "http://127.0.0.1:1234" && ms_view_state(ms7, "portato") == "using", "uses external once running")
+  ms7.close()
+
+  // Unplaced sessions taken up with no port on record trigger moved; fresh sessions do not.
+  let dir8 = lrm_tmp_dir("ms-unplaced")
+  let (h8, ms8) = make_ms_harness(dir8)
+  h8.users = 1
+  ms8.take_up(); ms8.settled()
+  let _ = ms8.ensure("portato")
+  debug_assert(h8.moved.length() == 1, "unplaced adopted session triggers moved")
+  ms8.close()
+
+  // P1-1: Two adopted servers (mine + spare) -> settled ends spare -> spare's ProcessExited(proc_gen=spare.gen)
+  // MUST NOT clobber held `mine` or trigger a crash restart (`started` stays 0, `mine` stays Up).
+  let dir9 = lrm_tmp_dir("ms-spare-gen")
+  let (h9, ms9) = make_ms_harness(dir9)
+  let mine9 = FakeMsProc::new()
+  let spare9 = FakeMsProc::new()
+  h9.found.push((mine9, 41234, 200L))
+  h9.found.push((spare9, 41235, 100L))
+  ms9.take_up()
+  ms9.settled()
+  debug_assert(spare9.ended && !mine9.ended, "settled ends spare only")
+  ms9.on_process_exited("portato", proc_gen=spare9.gen, err_text="spare exited")
+  debug_assert(ms9.running("portato") == Some("http://127.0.0.1:41234"), "held mine stays Up after spare exit")
+  debug_assert(ms_view_state(ms9, "portato") == "warm", "view stays warm after spare exit")
+  debug_assert(h9.started.length() == 0, "no spurious restart after spare exit")
+  ms9.close()
+
+  // P2-1 & P2-5: Async end_proc (Stopping) makes running() == None immediately and waits for on_end_finished;
+  // close() detaches pending_ready process without ending it.
+  let dir10 = lrm_tmp_dir("ms-async-end-close")
+  let (h10, ms10) = make_ms_harness(dir10)
+  ms10.settled()
+  let _ = ms10.ensure("portato")
+  let p10 = h10.started[0].1
+  p10.end_pending = true
+  let evicted10 = ms10.evict_idle()
+  debug_assert(evicted10 == 1 && ms10.running("portato").is_none(), "Stopping server immediately hides running()")
+  let ens10 : Array[Option[Result[String, ModelServerError]]] = [None]
+  ms10.ensure_begin("portato", fn(r) -> Unit { ens10[0] = Some(r) })
+  debug_assert(ens10[0].is_none() && h10.started.length() == 1, "ensure waits while Stopping")
+  p10.gone()
+  ms10.on_end_finished("portato", p10.gen, Ok(()))
+  debug_assert(ens10[0].is_some() && h10.started.length() == 2, "on_end_finished starts fresh server")
+  // Now start an unready process and close() while pending_ready is active: must detach, never end.
+  h10.healthy = false
+  let _ = ms10.evict_idle()
+  h10.started[1].1.gone()
+  ms10.on_end_finished("portato", h10.started[1].1.gen, Ok(()))
+  ms10.ensure_begin("portato", fn(_r) -> Unit { () })
+  let p10_pending = h10.started[2].1
+  ms10.close()
+  debug_assert(p10_pending.detached && !p10_pending.ended, "close() detaches pending_ready process")
+
+  // P2-1: Late start completion arriving after close() detaches without killing the newly-started server.
+  let dir11 = lrm_tmp_dir("ms-close-late-start")
+  let (h11, ms11) = make_ms_harness(dir11)
+  h11.start_pending = true
+  ms11.settled()
+  ms11.ensure_begin("portato", fn(_r) -> Unit { () })
+  let late_tok = h11.last_start_token
+  let late_proc = FakeMsProc::new()
+  ms11.close()
+  ms11.complete_start("portato", late_tok, Ok(late_proc.as_server_process()))
+  debug_assert(late_proc.detached && !late_proc.ended, "P2-1: late start after close() detaches without killing")
+
+  lrm_rm_dir(dir); lrm_rm_dir(dir2); lrm_rm_dir(dir3); lrm_rm_dir(dir4); lrm_rm_dir(dir5); lrm_rm_dir(dir6); lrm_rm_dir(dir7); lrm_rm_dir(dir8); lrm_rm_dir(dir9); lrm_rm_dir(dir10); lrm_rm_dir(dir11)
+}

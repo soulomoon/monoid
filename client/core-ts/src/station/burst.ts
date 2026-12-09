@@ -73,6 +73,7 @@ function between(burst: readonly Heard[]): ([string, string] | null)[] {
   if (patches.length < 2) return out;
   const set = new Map<string, unknown>();
   const del = new Set<string>();
+  const profilesPatch = new Map<string, unknown>();
   for (const i of patches) {
     let data: unknown;
     try {
@@ -88,6 +89,7 @@ function between(burst: readonly Heard[]): ([string, string] | null)[] {
       for (const [k, v] of Object.entries(s)) {
         set.set(k, v);
         del.delete(k);
+        if (k === "profiles") profilesPatch.clear();
       }
     }
     if (Array.isArray(d)) {
@@ -95,10 +97,39 @@ function between(burst: readonly Heard[]): ([string, string] | null)[] {
         if (typeof k !== "string") continue;
         del.add(k);
         set.delete(k);
+        if (k === "profiles") profilesPatch.clear();
+      }
+    }
+    const pp = data.profilesPatch;
+    if (pp !== undefined) {
+      if (!isObject(pp) || !Array.isArray(pp.set)) return out;
+      const items: [string, unknown][] = [];
+      for (const item of pp.set) {
+        if (!isObject(item) || typeof item.id !== "string" || item.id === "") return out;
+        items.push([item.id, item]);
+      }
+      if (items.length > 0) {
+        if (del.has("profiles")) return out;
+        if (set.has("profiles")) {
+          const base = set.get("profiles");
+          if (!Array.isArray(base)) return out;
+          const arr = base.slice();
+          for (const [id, item] of items) {
+            const idx = arr.findIndex((x) => isObject(x) && x.id === id);
+            if (idx < 0) return out;
+            arr[idx] = item;
+          }
+          set.set("profiles", arr);
+          profilesPatch.clear();
+        } else {
+          for (const [id, item] of items) profilesPatch.set(id, item);
+        }
       }
     }
   }
-  out[patches[0]!] = ["overview-patch", JSON.stringify({ set: Object.fromEntries(set), del: [...del] })];
+  const merged: Record<string, unknown> = { set: Object.fromEntries(set), del: [...del] };
+  if (profilesPatch.size > 0) merged.profilesPatch = { set: [...profilesPatch.values()] };
+  out[patches[0]!] = ["overview-patch", JSON.stringify(merged)];
   for (const i of patches.slice(1)) out[i] = null;
   return out;
 }

@@ -28,5 +28,7 @@ test("the_hint_by_review_says_what_the_stations_reviews_mean", () => {
 
 test("the_settings_say_how_the_person_s_agents_are_asked_for_progress", () => {
   const v = settingsView({ minutes: 30, strength: "remind" }, []);
-  assert.deepEqual([v.progressMinutes, v.progressStrength], [30, "remind"]);
+  assert.deepEqual([v.progressMinutes, v.progressStrength, v.progressDuringTurn], [30, "remind", false]);
+  const v2 = settingsView({ minutes: 10, strength: "require", duringTurn: true }, []);
+  assert.deepEqual([v2.progressMinutes, v2.progressStrength, v2.progressDuringTurn], [10, "require", true]);
 });

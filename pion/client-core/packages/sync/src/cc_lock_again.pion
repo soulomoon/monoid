@@ -1,0 +1,230 @@
+// Replay this device's acts after a verified workspace fork displaces them (views/lock.ts: hold, Lock.again).
+import "base_codec"
+import "effect"
+import "form"
+import "lock"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+struct WorkspaceLockReplay {
+  ws : String
+  root : String
+  epoch : Int64
+  key : String
+  entries : Array[(form::Json, String)]
+  earlier : Map[String, Bool]
+  part : LockReadPart
+}
+
+fn lock_signer_of_entry(e : form::Json) -> Option[String] {
+  match form::json_field(form::json_field(Some(e), "sig"), "key") {
+    Some(form::Json::Str(key)) => Some(key)
+    _ => None
+  }
+}
+
+fn ClientCore::replay_displaced_lock_acts(self : ClientCore, ws : String, root : String, aside : Array[form::Json]) -> Unit {
+  let key = match self.device_sign_key {
+    Some(key) => key
+    None => return
+  }
+  let part = self.lock_read_part(ws)
+  let c = native_lock_crypto()
+  let lost : Array[(form::Json, String)] = []
+  for entry in aside {
+    if lock_signer_of_entry(entry) != Some(key) || form_str(entry, "kind") == Some("moved") {
+      continue
+    }
+    let hash = lock_entry_hash(entry, c)
+    if part.replayed.contains(hash) {
+      continue
+    }
+    part.replayed.set(hash, true)
+    // The stored aside can contain branches held at different times. Keep their order at the same sequence.
+    let seq = lock_entry_seq(entry)
+    let mut i = lost.length()
+    lost.push((entry, hash))
+    while i > 0 && lock_entry_seq(lost[i - 1].0) > seq {
+      lost[i] = lost[i - 1]
+      i -= 1
+    }
+    lost[i] = (entry, hash)
+  }
+  if lost.length() == 0 {
+    return
+  }
+  let batch = WorkspaceLockReplay::{ ws, root, epoch: self.account_epoch, key, entries: lost, earlier: Map::new(), part }
+  let _ = self.rt.fork_quiet_named("lock-again:" + ws, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.replay_lock_act_k(batch, 0, fn() -> Unit { k(effect::Exit::Succeeded(())) })
+  })
+}
+
+fn ClientCore::replay_lock_act_k(self : ClientCore, batch : WorkspaceLockReplay, i : Int, done : () -> Unit) -> Unit {
+  if i >= batch.entries.length() {
+    done()
+    return
+  }
+  self.in_lock_turn(batch.ws, fn(turn_done : () -> Unit) -> Unit {
+    self.replay_lock_act_in_turn_k(batch, i, turn_done, done)
+  })
+}
+
+fn ClientCore::replay_lock_act_in_turn_k(
+  self : ClientCore,
+  batch : WorkspaceLockReplay,
+  i : Int,
+  turn_done : () -> Unit,
+  done : () -> Unit,
+) -> Unit {
+  let ws = batch.ws
+  if self.account_epoch != batch.epoch || !self.can_read_workspace(ws) || self.device_sign_key != Some(batch.key) {
+    turn_done()
+    done()
+    return
+  }
+  let held = self.lock_was(ws)
+  if held.off || held.moved || self.held_genesis_of(ws) != Some(batch.root) {
+    turn_done()
+    done()
+    return
+  }
+  let c = native_lock_crypto()
+  let (entry, hash) = batch.entries[i]
+  let (original, tries) = batch.part.replay_of.get(hash).unwrap_or((hash, 0))
+  let before = fn(e : form::Json) -> Bool {
+    let h = lock_entry_hash(e, c)
+    batch.earlier.contains(h) || (match batch.part.replay_of.get(h) {
+      Some((of, _)) => batch.earlier.contains(of)
+      None => false
+    })
+  }
+  let next = fn() -> Unit {
+    batch.earlier.set(original, true)
+    turn_done()
+    self.replay_lock_act_k(batch, i + 1, done)
+  }
+  match views::again_of(held.entries, held.aside, entry, lock_subject_of, tries, c, before=before) {
+    views::AgainDecision::Done | views::AgainDecision::Unmoved => next()
+    views::AgainDecision::Exhausted => {
+      self.show_failed_lock_replay(ws, original, entry, None)
+      next()
+    }
+    views::AgainDecision::Otherwise => {
+      let peer_subject = fn(e : form::Json) -> Option[String] {
+        if lock_signer_of_entry(e) == Some(batch.key) && lock_entry_hash(e, c) != hash {
+          None
+        } else {
+          lock_subject_of(e)
+        }
+      }
+      if views::again_of(held.entries, held.aside, entry, peer_subject, tries, c, before=before) is views::AgainDecision::Otherwise {
+        self.show_failed_lock_replay(ws, original, entry, None)
+      }
+      next()
+    }
+    views::AgainDecision::ReSign => {
+      let kind = form_str(entry, "kind").unwrap_or("")
+      let body = form::json_field(Some(entry), "body").unwrap_or(form::Json::Null)
+      let fence = self.lock_fence(ws, self.membership.effective_sub())
+      self.lock_signed_k(fence, kind, fn(_ : lock::LockState) -> Result[form::Json, protocol::CoreError] { Ok(body) }, [], tries + 1,
+        fn(result : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+          if self.account_epoch == batch.epoch && self.can_read_workspace(ws) && self.held_genesis_of(ws) == Some(batch.root) {
+            match result {
+              Err(err) => {
+                let changed = self.lock_changed_err(ws, entry)
+                self.show_failed_lock_replay(ws, original, entry, if err.message == changed.message { None } else { Some(err.message) })
+              }
+              Ok(_) => ()
+            }
+          }
+          next()
+        }, replay_of=original)
+    }
+  }
+}
+
+/// Use the TypeScript core's list so an app upgraded after a committed act can still show its failure.
+fn ClientCore::asked_lock_entries(self : ClientCore, ws : String) -> Result[Array[String], Unit] {
+  match store::get_workspace_pref(self.db, ws, "lockAsked") {
+    sql::SqlResult::Ok(None) => Ok([])
+    sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(base_codec::Json::Arr(items)) => {
+        let hashes : Array[String] = []
+        for item in items {
+          match item {
+            base_codec::Json::Str(hash) => hashes.push(hash)
+            _ => ()
+          }
+        }
+        Ok(hashes)
+      }
+      _ => Err(())
+    }
+    sql::SqlResult::Err(_) => Err(())
+  }
+}
+
+fn ClientCore::note_asked_lock_entry(self : ClientCore, ws : String, hash : String) -> Unit {
+  match self.asked_lock_entries(ws) {
+    Ok(items) => {
+      if items.contains(hash) { return }
+      let kept : Array[base_codec::Json] = []
+      let start = if items.length() > 63 { items.length() - 63 } else { 0 }
+      for i in start..<items.length() {
+        kept.push(base_codec::json_str(items[i]))
+      }
+      kept.push(base_codec::json_str(hash))
+      let _ = store::put_workspace_pref(self.db, ws, "lockAsked", base_codec::json_stringify(base_codec::json_arr(kept)))
+    }
+    Err(_) => ()
+  }
+}
+
+fn ClientCore::show_failed_lock_replay(self : ClientCore, ws : String, original : String, entry : form::Json, why : Option[String]) -> Unit {
+  let asked = match self.asked_lock_entries(ws) {
+    Ok(items) => items.contains(original)
+    Err(_) => false
+  }
+  if !asked {
+    return
+  }
+  let body = form::json_field(Some(entry), "body").unwrap_or(form::Json::Null)
+  let role = form_str(body, "role").unwrap_or("")
+  let act = match form_str(entry, "kind").unwrap_or("") {
+    "device.remove" => Some("removeDevice")
+    "device" => {
+      let id = form_str(body, "id").unwrap_or("")
+      let renew = form::json_field(Some(body), "exp").is_some() &&
+      (self.held_lock_state(ws) is Some(st) && st.devices.contains(id))
+      Some(if renew { "renew" } else { "approve" })
+    }
+    "member" => Some(if self.held_lock_state(ws) is Some(s) && s.members.contains(form_str(body, "sub").unwrap_or("")) { "setRole" } else { "addMember" })
+    "member.remove" => Some("removeMember")
+    "station" => Some("protectStation")
+    "station.remove" => Some("removeStation")
+    "disable" => Some("disable")
+    "settings" => Some("switchToMonoid")
+    _ => None
+  }
+  let name = self.lock_what_of(ws, entry)
+  let at = match form::json_field(Some(entry), "at") {
+    Some(form::Json::Num(time)) => (time * 1000.0).to_int64()
+    _ => 0L
+  }
+  match self.lock_pending_read_pair_checked(ws) {
+    Ok((items, took)) => {
+      let kept : Array[LockPendingItem] = []
+      for item in items {
+        if item.id != original {
+          kept.push(item)
+        }
+      }
+      kept.push(LockPendingItem::{ id: original, entry, act, name, role, at_ms: at, state: "failed",
+        what: if why.is_none() { Some(name) } else { None }, why, shown_as: "", sent: true, tries: 0 })
+      self.put_lock_pending(ws, kept, took)
+    }
+    Err(_) => ()
+  }
+}

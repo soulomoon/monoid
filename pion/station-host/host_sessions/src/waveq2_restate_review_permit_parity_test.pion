@@ -1,0 +1,365 @@
+// Real-SQLite + real production parity tests for WaveQ remaining items:
+// - `station/test/restate-card-concurrent-write.test.ts`
+// - `station/test/restate-card-live-repair.test.ts`
+// - `station/test/review-pending-card-reader.test.ts`
+// - `station/test/requested-builder-permit.test.ts`
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn wq2_tmp_db(tag : String) -> (String, String) {
+  let dir = lrm_tmp_dir(tag)
+  (dir, dir + "/station.db")
+}
+
+fn wq2_open(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("create: " + e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(station_store::install_card_outbox(db).is_ok(), "install_card_outbox")
+  db
+}
+
+fn wq2_attach(path : String) -> sql_db::Db {
+  match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach: " + e.message) }
+}
+
+fn wq2_queue(db : sql_db::Db, tid : Int64, ts : String, field_name : String, outcome_json : String, close : Bool = true) -> station_store::CardOutcome {
+  debug_assert(
+    station_store::save_with_card_outcome(
+      db, tid, ts, "a", field_name, close, outcome_json,
+      fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) },
+    ).is_ok(),
+    "save_with_card_outcome",
+  )
+  let heads = match station_store::card_outcome_heads(db, "0") { Ok(h) => h; Err(e) => panic(e.message) }
+  heads[heads.length() - 1]
+}
+
+fn wq2_last_entry(db : sql_db::Db, tid : Int64) -> (String, String, String, String) {
+  match db.first("SELECT text,attachments,quotes,card FROM entries WHERE thread=?1 ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(r)) => (
+      lwg_row_str(r, "text", ""),
+      lwg_row_str(r, "attachments", ""),
+      lwg_row_str(r, "quotes", ""),
+      lwg_row_str(r, "card", ""),
+    )
+    _ => ("", "", "", "")
+  }
+}
+
+test "parity(restate-card-concurrent-write): concurrent edit, post delete, dropped guard trigger, and rowid replace" {
+  // 1) Concurrent edit committed after read snapshot (native & legacy, with & without card edit)
+  let bools = [false, true]
+  for legacy in bools {
+    for edited_card in bools {
+      let (dir, path) = wq2_tmp_db("rcw-edit")
+      let db = wq2_open(path)
+      let writer = wq2_attach(path)
+      let tid = lwg_open_thread(db, "concurrent")
+      lwg_run(
+        db,
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(?1,1,'message','card','agent','a','old text',1,?2)",
+        [sql_db::int64_to_json(tid), base_codec::json_str("{\"type\":\"text\",\"adb\":{\"reason\":\"original\"}}")],
+      )
+      if legacy {
+        lwg_exec(db, "CREATE INDEX entries_target ON entries(thread,target) WHERE target IS NOT NULL; DROP INDEX entries_edits")
+        debug_assert(station_store::install_legacy_edits(db, prefer_native=false).is_ok(), "install_legacy_edits")
+      }
+      let att = "[{\"name\":\"new.txt\",\"path\":\"/new.txt\",\"size\":3}]"
+      let quo = "[{\"author\":\"person\",\"text\":\"new quote\",\"comment\":\"\"}]"
+      let item = wq2_queue(db, tid, "card", "adb", "{\"status\":\"granted\"}")
+      let mut wrote = false
+      let res = station_store::restate_queued_card(
+        db, item, 10L,
+        on_after_read=Some(fn() -> Unit {
+          if !wrote {
+            wrote = true
+            let card_val = if edited_card {
+              base_codec::json_str("{\"type\":\"text\",\"adb\":{\"reason\":\"updated\"},\"extra\":\"kept\"}")
+            } else {
+              base_codec::json_null()
+            }
+            lwg_run(
+              writer,
+              "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,attachments,quotes,at,card) VALUES(?1,2,'edit',1,'agent','a','new text',?2,?3,2,?4)",
+              [sql_db::int64_to_json(tid), base_codec::json_str(att), base_codec::json_str(quo), card_val],
+            )
+          }
+        }),
+      )
+      debug_assert(match res { Ok(station_store::RestateResult::Applied(_)) => true; _ => false }, "restate applied")
+      debug_assert(wrote, "competing connection committed edit")
+      let (text, got_att, got_quo, got_card) = wq2_last_entry(db, tid)
+      debug_assert(text == "new text" && got_att == att && got_quo == quo, "kept concurrent edit fields")
+      let cj = match base_codec::json_parse(got_card) { Ok(v) => v; Err(_) => panic("bad card json") }
+      let adb = prop(cj, "adb")
+      debug_assert(field(prop(adb, "outcome"), "status") == "granted", "outcome merged")
+      let want_reason = if edited_card { "updated" } else { "original" }
+      debug_assert(field(adb, "reason") == want_reason, "reason preserved: " + field(adb, "reason"))
+      if edited_card { debug_assert(field(cj, "extra") == "kept", "extra kept") }
+      debug_assert(lrm_count(db, "SELECT COUNT(*) AS n FROM restate_guard", []) == 0L, "restate_guard drained")
+      writer.close()
+      db.close()
+      lrm_rm_dir(dir)
+    }
+  }
+
+  // 2) Post removed before write -> outcome discarded, post NOT recreated
+  let (dir2, path2) = wq2_tmp_db("rcw-rm")
+  let db2 = wq2_open(path2)
+  let writer2 = wq2_attach(path2)
+  let tid2 = lwg_open_thread(db2, "rm-card")
+  lwg_run(db2, "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(?1,1,'message','card','agent','a','q',1,'{\"type\":\"text\",\"adb\":{}}')", [sql_db::int64_to_json(tid2)])
+  let item2 = wq2_queue(db2, tid2, "card", "adb", "{\"status\":\"granted\"}")
+  let mut removed = false
+  let res2 = station_store::restate_queued_card(
+    db2, item2, 10L,
+    on_after_read=Some(fn() -> Unit {
+      if !removed {
+        removed = true
+        lwg_run(writer2, "DELETE FROM entries WHERE thread=?1 AND n=1", [sql_db::int64_to_json(tid2)])
+      }
+    }),
+  )
+  debug_assert(removed && res2.is_ok(), "removed post handled cleanly")
+  debug_assert(lrm_count(db2, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1", [sql_db::int64_to_json(tid2)]) == 0L, "deleted post not recreated")
+  debug_assert(lrm_count(db2, "SELECT COUNT(*) AS n FROM restate_guard", []) == 0L, "restate_guard empty")
+  writer2.close()
+  db2.close()
+  lrm_rm_dir(dir2)
+
+  // 3) Dropped guard trigger is restored before write and concurrent edit is preserved
+  let (dir3, path3) = wq2_tmp_db("rcw-drop")
+  let db3 = wq2_open(path3)
+  let writer3 = wq2_attach(path3)
+  let tid3 = lwg_open_thread(db3, "drop-guard")
+  lwg_run(db3, "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(?1,1,'message','card','agent','a','old text',1,'{\"type\":\"text\",\"adb\":{}}')", [sql_db::int64_to_json(tid3)])
+  let item3 = wq2_queue(db3, tid3, "card", "adb", "{\"status\":\"granted\"}")
+  let mut dropped = false
+  let res3 = station_store::restate_queued_card(
+    db3, item3, 10L,
+    on_after_read=Some(fn() -> Unit {
+      if !dropped {
+        dropped = true
+        lwg_exec(writer3, "DROP TRIGGER restate_guard_add")
+        lwg_run(writer3, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,2,'edit',1,'agent','a','new text',2)", [sql_db::int64_to_json(tid3)])
+      }
+    }),
+  )
+  debug_assert(dropped && (match res3 { Ok(station_store::RestateResult::Applied(_)) => true; _ => false }), "restored dropped trigger")
+  let (t3, _, _, _) = wq2_last_entry(db3, tid3)
+  debug_assert(t3 == "new text", "edit preserved after dropped trigger: " + t3)
+  debug_assert(db3.sqlite_master_sql("trigger", "restate_guard_add").unwrap_or(None).is_some(), "restate_guard_add restored")
+  debug_assert(lrm_count(db3, "SELECT COUNT(*) AS n FROM restate_guard", []) == 0L, "restate_guard empty")
+  writer3.close()
+  db3.close()
+  lrm_rm_dir(dir3)
+
+  // 4) Rowid INSERT OR REPLACE / UPDATE OR REPLACE in another thread invalidates pending restatement
+  for recursive in bools {
+    for use_update in bools {
+      let (dir4, path4) = wq2_tmp_db("rcw-rep")
+      let db4 = wq2_open(path4)
+      let writer4 = wq2_attach(path4)
+      lwg_exec(writer4, "PRAGMA recursive_triggers=" + (if recursive { "1" } else { "0" }))
+      let tid4 = lwg_open_thread(db4, "card")
+      let other4 = lwg_open_thread(db4, "other")
+      lwg_run(db4, "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(?1,1,'message','card','agent','a','old',1,'{\"type\":\"text\",\"adb\":{}}')", [sql_db::int64_to_json(tid4)])
+      if use_update {
+        lwg_run(db4, "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person','p','replacement',1)", [sql_db::int64_to_json(other4)])
+      }
+      let rid4 = match db4.first("SELECT rowid FROM entries WHERE thread=?1 AND n=1", [sql_db::int64_to_json(tid4)]) {
+        Ok(Some(r)) => lwg_row_i64(r, "rowid")
+        _ => panic("missing rowid")
+      }
+      let item4 = wq2_queue(db4, tid4, "card", "adb", "{\"status\":\"granted\"}")
+      let mut replaced = false
+      let res4 = station_store::restate_queued_card(
+        db4, item4, 10L,
+        on_after_read=Some(fn() -> Unit {
+          if !replaced {
+            replaced = true
+            if use_update {
+              lwg_run(writer4, "UPDATE OR REPLACE entries SET rowid=?1 WHERE thread=?2 AND n=1", [sql_db::int64_to_json(rid4), sql_db::int64_to_json(other4)])
+            } else {
+              lwg_run(writer4, "INSERT OR REPLACE INTO entries(rowid,thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,1,'message','person','p','replacement',1)", [sql_db::int64_to_json(rid4), sql_db::int64_to_json(other4)])
+            }
+          }
+        }),
+      )
+      debug_assert(replaced && res4.is_ok(), "rowid replace handled")
+      debug_assert(lrm_count(db4, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1", [sql_db::int64_to_json(tid4)]) == 0L, "displaced card not recreated")
+      debug_assert(lrm_count(db4, "SELECT COUNT(*) AS n FROM restate_guard", []) == 0L, "restate_guard empty")
+      writer4.close()
+      db4.close()
+      lrm_rm_dir(dir4)
+    }
+  }
+}
+
+test "parity(restate-card-live-repair): survives removed native entries_edits index and post-snapshot entries_target drop" {
+  // 1) Native edit index `entries_edits` removed before/after repair
+  let bools = [false, true]
+  for repaired in bools {
+    let (dir, path) = wq2_tmp_db("rlr-native")
+    let db = wq2_open(path)
+    let writer = wq2_attach(path)
+    let tid = lwg_open_thread(db, "old")
+    lwg_run(db, "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(?1,1,'message','card','agent','a','question',1,'{\"type\":\"text\",\"adb\":{\"reason\":\"base\"}}')", [sql_db::int64_to_json(tid)])
+    lwg_run(db, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(?1,2,'edit',1,'agent','a','latest question',2,'{\"type\":\"text\",\"adb\":{\"reason\":\"retained\"}}')", [sql_db::int64_to_json(tid)])
+    lwg_exec(writer, "DROP INDEX entries_edits")
+    if repaired {
+      debug_assert(station_store::install_legacy_edits(writer, prefer_native=false).is_ok(), "repair legacy")
+    }
+    let item = wq2_queue(db, tid, "card", "adb", "{\"status\":\"granted\"}")
+    let res = station_store::restate_queued_card(db, item, 10L)
+    debug_assert(match res { Ok(station_store::RestateResult::Applied(_)) => true; _ => false }, "restate applied after entries_edits drop")
+    let (text, _, _, card) = wq2_last_entry(writer, tid)
+    debug_assert(text == "latest question", "kept latest question: " + text)
+    let cj = match base_codec::json_parse(card) { Ok(v) => v; Err(_) => panic("bad card") }
+    debug_assert(field(prop(cj, "adb"), "reason") == "retained" && field(prop(prop(cj, "adb"), "outcome"), "status") == "granted", "kept retained + granted")
+    writer.close()
+    db.close()
+    lrm_rm_dir(dir)
+  }
+
+  // 2) Old edit index `entries_target` removed after read snapshot
+  let (dir2, path2) = wq2_tmp_db("rlr-after")
+  let db2 = wq2_open(path2)
+  let writer2 = wq2_attach(path2)
+  let tid2 = lwg_open_thread(db2, "old2")
+  for n in 1..<81 {
+    lwg_run(db2, "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','p','other',?2)", [sql_db::int64_to_json(tid2), sql_db::int64_to_json(n.to_int64())])
+  }
+  lwg_run(db2, "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(?1,81,'message','card','agent','a','question',81,'{\"type\":\"text\",\"adb\":{\"reason\":\"base\"}}')", [sql_db::int64_to_json(tid2)])
+  lwg_exec(db2, "CREATE INDEX entries_target ON entries(thread,target) WHERE target IS NOT NULL; DROP INDEX entries_edits")
+  debug_assert(station_store::install_legacy_edits(db2, prefer_native=false).is_ok(), "install legacy")
+  let item2 = wq2_queue(db2, tid2, "card", "adb", "{\"status\":\"granted\"}")
+  let mut dropped = false
+  let res2 = station_store::restate_queued_card(
+    db2, item2, 10L,
+    on_after_read=Some(fn() -> Unit {
+      if !dropped {
+        dropped = true
+        lwg_exec(writer2, "DROP INDEX entries_target")
+        debug_assert(station_store::install_legacy_edits(writer2, prefer_native=false).is_ok(), "repair after drop")
+      }
+    }),
+  )
+  debug_assert(dropped && (match res2 { Ok(station_store::RestateResult::Pending) => true; _ => false }), "restate returned Pending on post-snapshot entries_target drop")
+  let mut done_scan = false
+  let mut scan_steps = 0
+  while !done_scan && scan_steps < 32 {
+    scan_steps += 1
+    match builders_legacy::edits_step(db2) {
+      Ok(d) => done_scan = d
+      Err(_) => panic("edits_step failed")
+    }
+  }
+  debug_assert(done_scan, "legacy_edit_meta scanned")
+  let res2b = station_store::restate_queued_card(db2, item2, 10L)
+  debug_assert(match res2b { Ok(station_store::RestateResult::Applied(_)) => true; _ => false }, "restate applied after legacy_edit scan")
+  let (text2, _, _, card2) = wq2_last_entry(writer2, tid2)
+  debug_assert(text2 == "question", "kept question")
+  let cj2 = match base_codec::json_parse(card2) { Ok(v) => v; Err(_) => panic("bad card2") }
+  debug_assert(field(prop(cj2, "adb"), "reason") == "base" && field(prop(prop(cj2, "adb"), "outcome"), "status") == "granted", "kept base + granted")
+  writer2.close()
+  db2.close()
+  lrm_rm_dir(dir2)
+}
+
+test "parity(review-pending-card-reader): dec_pending_card, dec_build_thread_evidence, decision_request_json, and parse_decision_response carry edited pendingCard" {
+  let db = lrm_open_mem()
+  let tid = lwg_open_thread(db, "rev-1")
+  lwg_run(
+    db,
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(?1,1,'message','9000.0001','agent','cl:C1:t1','original request',1,?2)",
+    [sql_db::int64_to_json(tid), base_codec::json_str("{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}")],
+  )
+  lwg_run(
+    db,
+    "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,2,'edit',1,'agent','cl:C1:t1','edited request',2)",
+    [sql_db::int64_to_json(tid)],
+  )
+  match dec_pending_card(db, tid) {
+    Ok(Some((ts, text))) => debug_assert(ts == "9000.0001" && text == "edited request", "dec_pending_card: " + ts + " / " + text)
+    other => panic("unexpected dec_pending_card")
+  }
+  let conv = match dec_build_thread_evidence(db, tid) {
+    Ok((_, c)) => {
+      let pc = prop(c, "pendingCard")
+      debug_assert(field(pc, "ts") == "9000.0001" && field(pc, "text") == "edited request", "evidence pendingCard mismatch")
+      c
+    }
+    Err(e) => panic("dec_build_thread_evidence failed: " + e)
+  }
+  db.close()
+
+  // Verify the exact serialized review model request carries edited pendingCard and response parsing selects "answered".
+  let state = base_codec::json_obj([("conversations", base_codec::json_arr([conv]))])
+  let cfg = DecisionConfig::{
+    provider: "jev",
+    endpoint: "http://127.0.0.1:18080/v1/decisions",
+    model: "test-jev",
+    api_key: "profile-test-key",
+    session_header: false,
+    threshold: 0.85,
+  }
+  let q = completion_question()
+  let req_json = match decision_request_json(cfg, q, state) { Ok(j) => j; Err(e) => panic("decision_request_json: " + e) }
+  let parsed_state = match base_codec::json_parse(field(req_json, "state")) { Ok(j) => j; Err(e) => panic("parse state: " + e) }
+  let convs = match prop(parsed_state, "conversations") { Arr(xs) => xs; _ => panic("missing conversations") }
+  debug_assert(convs.length() == 1, "1 conversation sent")
+  let sent_pc = prop(convs[0], "pendingCard")
+  debug_assert(field(sent_pc, "ts") == "9000.0001" && field(sent_pc, "text") == "edited request", "request body carried edited pendingCard")
+
+  let resp_json = match base_codec::json_parse("{\"model\":\"test-jev\",\"answers\":{\"decision\":{\"type\":\"choice\",\"probabilities\":{\"complete\":0.96,\"agent_work\":0.01,\"human_needed\":0.02,\"uncertain\":0.01}}}}") {
+    Ok(j) => j
+    Err(e) => panic("parse resp: " + e)
+  }
+  match parse_decision_response(cfg, q, resp_json) {
+    Ok(res) => {
+      debug_assert(res.selected == "complete", "selected complete, got " + res.selected)
+      debug_assert(res.model == "test-jev", "model preserved")
+    }
+    Err(e) => panic("parse_decision_response failed: " + e)
+  }
+}
+
+test "parity(requested-builder-permit): Permit take_with/give_with/release_implicit and deferred FIFO request preservation" {
+  let is_req = fn(j : base_codec::Json) -> Bool {
+    match base_codec::json_get(j, "session") { Some(Str(_)) => true; _ => false }
+  }
+  let q = builders_core::LineQueue::new()
+  let permit = builders_core::Permit::new(q, is_req)
+  let sent : Array[String] = []
+
+  // First acquire & explicit give_with release
+  let lines1 = ["{\"permit\":true}"]
+  let mut idx1 = 0
+  let took1 = permit.take_with(
+    fn() -> Option[String] { if idx1 < lines1.length() { let s = lines1[idx1]; idx1 += 1; Some(s) } else { None } },
+    fn(s : String) -> Bool { sent.push(s); true },
+  )
+  debug_assert(took1 && permit.is_holding(), "acquired permit")
+  permit.give_with(fn(s : String) -> Bool { sent.push(s); true })
+  debug_assert(!permit.is_holding(), "released permit")
+
+  // Re-acquire while requests arrive before permit grant; verify FIFO deferred-request preservation
+  let lines2 = ["{\"session\":\"a\"}", "{\"session\":\"b\"}", "{\"permit\":true}"]
+  let mut idx2 = 0
+  let took2 = permit.take_with(
+    fn() -> Option[String] { if idx2 < lines2.length() { let s = lines2[idx2]; idx2 += 1; Some(s) } else { None } },
+    fn(s : String) -> Bool { sent.push(s); true },
+  )
+  debug_assert(took2 && permit.is_holding(), "re-acquired permit")
+  debug_assert(permit.next_line_with(fn() -> Option[String] { None }) == Some("{\"session\":\"a\"}"), "first deferred request preserved")
+  debug_assert(permit.next_line_with(fn() -> Option[String] { None }) == Some("{\"session\":\"b\"}"), "second deferred request preserved")
+  permit.release_implicit()
+  debug_assert(!permit.is_holding(), "release_implicit clears held state")
+  debug_assert(sent.length() == 3 && sent[0] == "{\"take\":true}" && sent[1] == "{\"give\":true}" && sent[2] == "{\"take\":true}", "take/give wire frames")
+}

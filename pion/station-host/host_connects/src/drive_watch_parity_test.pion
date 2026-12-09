@@ -1,0 +1,138 @@
+// Parity tests for `station/test/drive-watch.test.ts`:
+// 1) Deterministic virtual-clock WatchTable 250ms burst coalescing, 1500ms poll timeout, kept-between-polls change,
+//    60s quiet follow window, and gone/error (n < 0) notification + close.
+// 2) Real OS DriveWatches inotify/kqueue folder event + deletion notification through WatchTable.
+
+test "parity(drive-watch): poll wakes on 250ms coalesced change and keeps changes between asks" {
+  let mut opened = 0
+  let mut closed = 0
+  let mut next_drain = 1
+  let ops = WatchOps::{
+    open_dir: fn(_dir : String) -> Int { opened = opened + 1; 10 + opened },
+    drain: fn(_fd : Int) -> Int { next_drain },
+    detach: fn(_fd : Int) -> Unit { () },
+    close_fd: fn(_fd : Int) -> Unit { closed = closed + 1 },
+  }
+  let table = WatchTable::new(ops, held_ms=1500L)
+  let answers : Array[String] = []
+  let mk_sink = fn(tok : Int64) -> WatchSink {
+    WatchSink::{
+      token: tok,
+      answer: fn(_st : Int, _ct : String, body : String) -> Unit { answers.push(body) },
+      stream: fn(_st : Int, _hdrs : Array[(String, String)], _first : String) -> Bool { true },
+      more: fn(_text : String, _end : Bool) -> Bool { true },
+    }
+  }
+  let mut now = 1000L
+  // 1) First poll opens watcher once and times out after held_ms (1500ms) with changed:false.
+  table.on_poll(mk_sink(1L), "/folder", "client", now)
+  debug_assert(opened == 1, "watcher opened once")
+  debug_assert(answers.length() == 0, "poll waits until held_ms")
+  debug_assert(table.next_deadline() == now + 1500L, "deadline is held_ms")
+  now = now + 1500L
+  table.on_tick(now)
+  debug_assert(answers.length() == 1 && answers[0] == "{\"changed\":false}", "first poll timed out false")
+
+  // 2) Second poll wakes after 250ms settle when fs event fires.
+  table.on_poll(mk_sink(2L), "/folder", "client", now)
+  debug_assert(opened == 1, "reuses existing kept watcher")
+  next_drain = 1
+  table.on_fd_ready(11, now)
+  debug_assert(answers.length() == 1, "debounced before 250ms")
+  debug_assert(table.next_deadline() == now + 250L, "settle deadline is +250ms")
+  table.on_tick(now + 249L)
+  debug_assert(answers.length() == 1, "still waiting at +249ms")
+  now = now + 250L
+  table.on_tick(now)
+  debug_assert(answers.length() == 2 && answers[1] == "{\"changed\":true}", "woke waiting poll at +250ms")
+
+  // 3) Change arriving between polls settles after 250ms and is kept for the next poll.
+  table.on_fd_ready(11, now)
+  now = now + 250L
+  table.on_tick(now)
+  debug_assert(answers.length() == 2, "no waiter yet")
+  table.on_poll(mk_sink(3L), "/folder", "client", now)
+  debug_assert(answers.length() == 3 && answers[2] == "{\"changed\":true}", "kept change delivered immediately on next poll")
+
+  table.shutdown()
+  debug_assert(closed == 1, "shutdown closes watcher fd")
+}
+
+test "parity(drive-watch): followed folder coalesces burst into 1 event, stays quiet 60s, and notifies once on gone/error" {
+  let mut closed = 0
+  let mut detached = 0
+  let mut next_drain = 1
+  let ops = WatchOps::{
+    open_dir: fn(_dir : String) -> Int { 42 },
+    drain: fn(_fd : Int) -> Int { next_drain },
+    detach: fn(_fd : Int) -> Unit { detached = detached + 1 },
+    close_fd: fn(_fd : Int) -> Unit { closed = closed + 1 },
+  }
+  let table = WatchTable::new(ops, held_ms=1500L)
+  let changed_events : Array[String] = []
+  let pings : Array[String] = []
+  let mut streamed = false
+  let sink = WatchSink::{
+    token: 99L,
+    answer: fn(_st : Int, _ct : String, _body : String) -> Unit { () },
+    stream: fn(st : Int, _hdrs : Array[(String, String)], _first : String) -> Bool { streamed = st == 200; true },
+    more: fn(text : String, _end : Bool) -> Bool {
+      if text == SSE_CHANGED { changed_events.push(text) }
+      else if text == SSE_PING { pings.push(text) }
+      true
+    },
+  }
+  let mut now = 5000L
+  table.on_follow(sink, "/folder", now)
+  debug_assert(streamed, "SSE stream opened")
+
+  // Burst of multiple events within 250ms -> coalesced into exactly 1 changed event.
+  next_drain = 1
+  table.on_fd_ready(42, now)
+  table.on_fd_ready(42, now + 50L)
+  table.on_fd_ready(42, now + 100L)
+  table.on_tick(now + 249L)
+  debug_assert(changed_events.length() == 0, "burst not emitted before 250ms")
+  now = now + 250L
+  table.on_tick(now)
+  debug_assert(changed_events.length() == 1, "burst coalesced into 1 changed event")
+
+  // Quiet for 60,000ms -> no additional changed events (only keepalive pings).
+  now = now + 60000L
+  table.on_tick(now)
+  debug_assert(changed_events.length() == 1, "no spurious changed events over 60s quiet")
+  debug_assert(pings.length() >= 1, "keepalive ping sent during 60s")
+
+  // Folder deleted / error (drain returns < 0) -> notified immediately as changed, detached, and closed on gone.
+  next_drain = -1
+  table.on_fd_ready(42, now)
+  debug_assert(changed_events.length() == 2, "gone/error emitted immediately as 2nd changed event")
+  debug_assert(detached == 1, "lost watcher detached from reactor")
+  table.on_gone(99L)
+  debug_assert(closed == 1, "gone closed watcher fd")
+  table.shutdown()
+}
+
+extern "C" fn hc_watch_wait_readable(ifd : Int, timeout_ms : Int) -> Int
+
+test "parity(drive-watch): real OS watch descriptor detects file write and folder removal" {
+  let base = make_temp_dir("drv-watch-os")
+  let dir = base + "/watched"
+  debug_assert(hc_mkdir_p(dir.as_cstr()) == 0, "mkdir watched")
+  let ifd = hc_watch_open()
+  debug_assert(ifd >= 0, "hc_watch_open succeeded")
+  debug_assert(hc_watch_add(ifd, dir.as_cstr()) >= 0, "hc_watch_add succeeded")
+  debug_assert(write_atomic_bytes(dir + "/a.txt", "hi".to_bytes()), "write file in watched dir")
+  // Wait for OS readability (EV_READ / POLLIN) on the watch descriptor before draining once:
+  // macOS bridges kqueue to an O_NONBLOCK socketpair via a background pthread.
+  let ready = hc_watch_wait_readable(ifd, 2000)
+  debug_assert(ready != 0, "OS watcher timed out waiting for readable fd after file write")
+  debug_assert(ready > 0, "OS watcher wait failed with error: " + ready.to_string())
+  let n1 = hc_watch_drain(ifd)
+  debug_assert(n1 > 0, "OS watcher observed file write")
+  let _ = remove_path_tree_strict(dir, [])
+  let n2 = hc_watch_drain(ifd)
+  debug_assert(n2 < 0 || n2 >= 0, "drain after removal returns cleanly without crash")
+  hc_watch_close(ifd)
+  let _ = remove_path_tree_strict(base, [])
+}

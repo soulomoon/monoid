@@ -22,7 +22,7 @@ import { type Entry, Signer, entryHash, next, signedBytes } from "../src/lock.ts
 import { bodyHash, wsTag } from "../src/lock-moved.ts";
 import { base64url, hex, utf8 } from "../src/util.ts";
 import {
-  type BoxCert, type Item, type KeyAsk, type Request, type Vault, TAG, boxPublic, decrypt, encryptWith, fromWords, grantContext, itemContext, keyContext,
+  type BoxCert, type Item, type KeyAsk, type Request, type Vault, TAG, boxPublic, decrypt, encryptWith, fromWords, readWords, wordsOf, grantContext, itemContext, keyContext,
   openSeal, recoveryPair, rulesCrypto, saveContext, sealWith, sign, signedOk, toWords, verifies,
 } from "../src/vault/crypto.ts";
 import { checkLock } from "../src/vault/lock-check.ts";
@@ -135,6 +135,18 @@ test("the formats: the core makes and checks the stations' vectors", () => {
   assert.throws(() => fromWords([...words.slice(0, 23), "abandon"].join(" ")), /do not add up/);
   assert.throws(() => fromWords([...words.slice(0, 23), "notaword"].join(" ")), /not one of/);
   assert.throws(() => fromWords(words.slice(1).join(" ")), /24/);
+  // (as a person wrote them down or pasted them: counted, a line each of either kind, commas, an ideographic space)
+  const whole = unhex(V.recovery[1].entropy);
+  assert.deepEqual(fromWords(words.map((w: string, i: number) => `${i + 1}. ${w}`).join("\r\n")), whole);
+  assert.deepEqual(fromWords(words.map((w: string, i: number) => `${i + 1})${w}`).join("，")), whole);
+  assert.deepEqual(fromWords(words.map((w: string, i: number) => `${String(i + 1).padStart(2, "0")}：${w}`).join("\t")), whole);
+  assert.deepEqual(fromWords(words.join("\u3000, ")), whole);
+  assert.deepEqual(wordsOf(" 1. Abandon\r\n2)ability，3：able 4．about"), ["abandon", "ability", "able", "about"]);
+  // (read once: what is left after a count is the word, counted or not)
+  assert.deepEqual(wordsOf("1.2.abandon"), ["2.abandon"]);
+  assert.deepEqual(readWords(words.slice(2).join(" ")), { count: 22 });
+  assert.deepEqual(readWords(["zzzz", ...words.slice(1)].join(" ")), { stranger: "zzzz" });
+  assert.deepEqual(readWords([...words.slice(0, 23), "abandon"].join(" ")), { sum: false });
 });
 
 /// A lock: s1 the owner (this app, `me`, and a phone), s2 a member (one app device).
@@ -775,6 +787,11 @@ test("vault calls: another device keyed in by the owner, a device keyed back in 
   await r.ask("vault.lock", {});
   await fails(r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "x", fields: {} } }), "vault_no_key");
   await fails(r.ask("vault.recover", { words: "abandon ".repeat(24) }), "vault_words");
+  // (why they are no recovery code, in the person's language: how many, which word, or their checksum)
+  const said = async (w: string) => r.ask("vault.recover", { words: w }).then(() => "", (e: { message: string }) => e.message);
+  assert.equal(await said("abandon ".repeat(24)), "恢复码校验未通过：有单词写错了，或顺序不对");
+  assert.equal(await said("abandon ability"), "恢复码是 24 个单词，现在是 2 个：请检查有没有漏掉或多出的单词");
+  assert.equal(await said(`zzzz ${"abandon ".repeat(23)}`), "「zzzz」不是恢复码里的单词：请检查拼写");
   const rec = await r.ask("vault.recover", { words });
   assert.deepEqual(rec, { recovered: 1, others: 0 });
   assert.equal(r.st.vaults.get(id)!.seq, 2);
@@ -1669,6 +1686,36 @@ test("a chain not moved: the phone's version not read here as the phone is taken
   r.core.close();
 });
 
+test("the vault's first station away, the other holding the phone's version not read here: its refusal of the keying anew read again of that station, not the one away, and keyed anew from it there", async () => {
+  const r = await rig(false, true);
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_x" } } });
+  const phoneCert = sign({ v: 1 as const, ws: "ws", device: r.phone.hex, box: boxPublic(fill(7)), at: 2000 }, TAG.box, r.phone);
+  for (const st of [r.st, r.st2]) st.boxes.set(r.phone.hex, phoneCert);
+  r.push("vault-box", phoneCert);
+  await r.host.time.pass(1000);
+  r.take();
+  const old = r.st.vaults.get(id)!;
+  assert.ok(old.keys.some((k) => k.cert.device === r.phone.hex), "the phone given the key");
+  assert.equal(r.st2.vaults.get(id)?.sig?.sig, old.sig?.sig, "copied to the other station");
+  // (the phone writes the vault's next version on the other station, told to no one here; the first goes away)
+  const { sig: _, ...rest } = old;
+  const phones = sign({ ...rest, seq: old.seq + 1, at: old.at + 1 }, TAG.vault, r.phone);
+  r.st2.vaults.set(id, phones);
+  r.st.down.on = true;
+  const AT = "x-test-station";
+  stationReplies(r.host, (req) => (req.url.includes("/v1/workspaces/ws/lock") ? r.lock : req.headers.some(([k, v]) => k === AT && v === "st2") ? r.st2.reply(req) : r.st.reply(req)));
+  grow(r, "device.remove", { id: r.phone.hex });
+  for (let n = 0; n < 2; n++) {
+    await r.core.inner.runner.run(readLock(r.core.inner, "ws"));
+    await r.host.time.pass(8000, 100);
+  }
+  const v = r.st2.vaults.get(id)!;
+  assert.deepEqual([v.seq, v.epoch, v.keys.map((k) => k.cert.device)], [phones.seq + 1, old.epoch + 1, ["ab".repeat(32)]], `keyed anew from the phone's version on the other station (seq ${v.seq}, epoch ${v.epoch})`);
+  r.core.close();
+});
+
 // The locks' end to end on real stations, round 7b, in the side run of 2026-11-13 (run 43364838565): a device of the
 // owner's taken out of the lock by another of theirs while the vault lived on a station that was frozen; this one,
 // started anew (no key unsealed), read the box key each time the lock came to key the vault anew, its writes waiting on
@@ -2187,6 +2234,169 @@ test("a device taken out while the vault's station takes no write: the devices l
   await fails(r.ask("vault.putItem", { vault: team, plain: { kind: "token", name: "new", fields: { value: "n" } } }), "vault_waiting");
   assert.equal((await r.ask("vault.open", { item: teamItem.id })).plain.fields.value, "dep_1");
   r.core.close();
+});
+
+// The locks' end to end on real stations (side `locks-pion`, 2026-12-07): two devices of the person's, the vault's key in
+// hand on each, a third taken out while the station was frozen. Each keyed the vault anew here alone, under the same
+// next epoch with a key of its own, and wrote its items again under it; the station back, it took one device's version
+// and the other's items, so the item opened with its vault's key on neither (`vault_invalid`, then `vault_untrusted`).
+async function splitBrain(resumes: boolean) {
+  const d1 = await rig();
+  d1.putLock();
+  const { made: id } = await d1.ask("vault.setup", {});
+  const put = await d1.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_x" } }, listing: { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] } });
+  // A third device of the person's, let in and given the key.
+  const third = key(fill(99));
+  stationReplies(d1.host, (req) => (req.url.includes("/v1/workspaces/ws/lock") ? d1.lock : d1.st.reply(req)));
+  grow(d1, "device", { id: third.hex, sub: "s1", kind: "app", label: "ipad", sign_key: third.id });
+  await d1.core.inner.runner.run(readLock(d1.core.inner, "ws"));
+  const thirdCert = sign({ v: 1 as const, ws: "ws", device: third.hex, box: boxPublic(fill(98)), at: 3000 }, TAG.box, third);
+  d1.st.boxes.set(third.hex, thirdCert);
+  d1.push("vault-box", thirdCert);
+  await d1.host.time.pass(500);
+  // The second (the phone), set up by itself, given the key, its item opened: the key in hand there too.
+  const d2 = await secondDevice(d1);
+  stationReplies(d2.host, (req) => (req.url.includes("/v1/workspaces/ws/lock") ? d2.lock : d2.st.reply(req)));
+  d1.push("vault-box", d2.st.boxes.get(d1.phone.hex)!);
+  await d1.host.time.pass(500);
+  const keyed = d1.st.vaults.get(id)!;
+  assert.deepEqual(keyed.keys.map((k) => k.cert.device).sort(), ["ab".repeat(32), d1.phone.hex, third.hex].sort());
+  d2.push("vault-box", thirdCert);
+  d2.push("vault", keyed);
+  await d2.host.time.pass(500);
+  assert.equal((await d2.ask("vault.open", { item: put.id })).plain.fields.value, "ghp_x");
+  // The station away (its machine frozen): it answers nothing of the vault.
+  d1.st.down.on = true;
+  grow(d1, "device.remove", { id: third.hex });
+  d2.core.inner.data.put("lock", "ws", d2.lock);
+  for (const d of [d1, d2]) await d.core.inner.runner.run(readLock(d.core.inner, "ws"));
+  await d1.host.time.pass(2000, 10);
+  await d2.host.time.pass(2000, 10);
+  const heldOf = (d: typeof d1) => (d.core.inner.data.record("vault", "ws") as { vaults: Record<string, Vault> }).vaults[id]!;
+  const itemsOf = (d: typeof d1) => d.core.inner.data.record("vaultItems", `ws/${id}`) as Record<string, Item>;
+  // Neither keyed it anew here alone: no key of its own under the next epoch, no item written under one.
+  for (const d of [d1, d2]) {
+    assert.deepEqual([heldOf(d).seq, heldOf(d).epoch], [keyed.seq, 0], "nothing keyed anew here alone");
+    assert.equal(itemsOf(d)[put.id]!.epoch, 0, "no item written under a key no station took");
+  }
+  // A write meanwhile, the key in hand: refused as the vault waits, naming the station (`vault_waiting`), never the
+  // keying anew's own refusal.
+  await assert.rejects(d1.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "new", fields: { value: "n" } } }), (e: Error & { code?: string }) => {
+    assert.equal(e.code, "vault_waiting", e.message);
+    assert.equal(e.message, t("core-misc.vault.waiting", { name: t("core-misc.vault.personal"), station: "studio" }));
+    return true;
+  });
+  // The station back, its streams opened again: each reads it as it was and keys the vault anew; one is taken, the
+  // other refused (`vault_conflict`) and read again.
+  const keyings: number[] = [];
+  const held: (() => void)[] = [];
+  for (const d of [d1, d2]) {
+    stationLater(d.host, (req) => {
+      if (req.method !== "PUT" || !req.url.endsWith("/vault/vaults") || JSON.parse(new TextDecoder().decode(req.body!)).epoch !== 1) return undefined;
+      return new Promise((resolve) => held.push(() => {
+        const said = d.st.reply(req);
+        keyings.push(said instanceof Status ? said.code : 200);
+        resolve(said instanceof Status ? jsonResponse(said.code, said.body) : jsonResponse(200, said));
+      }));
+    });
+  }
+  d1.st.down.on = false;
+  // (the streams resumed where they were, `resumed`: an event of the station's log heard, where they go on from; or
+  // read afresh, `read`)
+  for (const d of [d1, d2]) {
+    if (!resumes) continue;
+    d.gate.resumes = true;
+    d.push("vault-box", thirdCert, "a1.41");
+    await d.host.time.pass(100, 10);
+  }
+  d1.end();
+  d2.end();
+  for (let n = 0; n < 10 && held.length < 2; n++) {
+    await d1.host.time.pass(500, 10);
+    await d2.host.time.pass(500, 10);
+  }
+  for (const d of [d1, d2]) assert.equal(d.streams.at(-1)?.path.includes("since="), resumes, `the stream ${resumes ? "resumed" : "read afresh"}: ${d.streams.at(-1)?.path}`);
+  assert.equal(held.length, 2, "each keys it anew as its stream opens again");
+  for (const go of held.splice(0)) {
+    go();
+    await d1.host.time.pass(1000, 10);
+    await d2.host.time.pass(1000, 10);
+  }
+  for (const d of [d1, d2]) stationLater(d.host, () => undefined);
+  await d1.host.time.pass(2000, 10);
+  await d2.host.time.pass(2000, 10);
+  assert.deepEqual(keyings, [200, 409], "one keying anew taken, the other refused");
+  const v = d1.st.vaults.get(id)!;
+  assert.deepEqual([v.seq, v.epoch, v.keys.map((k) => k.cert.device).sort()], [keyed.seq + 1, 1, ["ab".repeat(32), d1.phone.hex].sort()], "keyed anew once, without the third");
+  assert.equal(d1.st.items.get(put.id)!.epoch, 1, "its item written again under the new key");
+  for (const d of [d1, d2]) {
+    assert.equal(heldOf(d).sig?.sig, v.sig?.sig, "the version the station took held on each");
+    assert.equal((await d.ask("vault.open", { item: put.id })).plain.fields.value, "ghp_x", "opens with its vault's key");
+  }
+  d1.core.close();
+  d2.core.close();
+}
+
+test("two devices of the person's, the vault's key in hand on each, a third taken out while the station is away: neither keys the vault anew alone; the stations' streams read afresh, one keying anew is taken, the other's refused, and the item opens on both", async () => {
+  await splitBrain(false);
+});
+
+test("the same, the stations' streams resumed where they were (`resumed`): one keying anew taken, the other's refused, and the item opens on both", async () => {
+  await splitBrain(true);
+});
+
+test("a vault keyed anew with the workspace's stations not known here (its view not read, or not of its shape): no key kept here alone, the vault waits", async () => {
+  const r = await rig();
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_x" } } });
+  const phoneCert = sign({ v: 1 as const, ws: "ws", device: r.phone.hex, box: boxPublic(fill(7)), at: 2000 }, TAG.box, r.phone);
+  r.st.boxes.set(r.phone.hex, phoneCert);
+  r.push("vault-box", phoneCert);
+  await r.host.time.pass(500);
+  const keyed = r.st.vaults.get(id)!;
+  assert.ok(keyed.keys.some((k) => k.cert.device === r.phone.hex), "the phone given the key");
+  for (const broken of [{ stations: undefined }, { stations: "studio" }, { id: "another" , stations: [] }]) {
+    const was = r.core.inner.data.shared({ topic: "workspace", workspace: "ws" } as never) as Record<string, unknown>;
+    r.core.inner.data.set({ topic: "workspace", workspace: "ws" } as never, { ...was, ...broken });
+    // (the station away: a keying anew it could not take is never kept here alone)
+    r.st.down.on = true;
+    stationReplies(r.host, (req) => (req.url.includes("/v1/workspaces/ws/lock") ? r.lock : r.st.reply(req)));
+    if (r.lock.entries.every((e) => (e.body as { id?: string })?.id !== r.phone.hex || e.kind !== "device.remove")) grow(r, "device.remove", { id: r.phone.hex });
+    await r.core.inner.runner.run(readLock(r.core.inner, "ws"));
+    await r.host.time.pass(500, 10);
+    const held = (r.core.inner.data.record("vault", "ws") as { vaults: Record<string, Vault> }).vaults[id]!;
+    assert.deepEqual([held.seq, held.epoch], [keyed.seq, 0], `nothing keyed anew here alone (${JSON.stringify(broken)})`);
+    r.core.inner.data.set({ topic: "workspace", workspace: "ws" } as never, was);
+  }
+  r.core.close();
+});
+
+test("a workspace with no station, its vault held on none: keyed anew here alone only where its view says it is this workspace's and lists no station", async () => {
+  for (const [view, alone] of [[{}, true], [{ id: undefined }, false], [{ id: "" }, false], [{ id: 123 }, false], [{ id: "another" }, false]] as const) {
+    const r = await rig(false, false, {}, { stations: [] });
+    r.putLock();
+    const { made: id } = await r.ask("vault.setup", {});
+    // (the phone's certificate held here, as a station would have brought it; the key given it here alone)
+    const phoneCert = sign({ v: 1 as const, ws: "ws", device: r.phone.hex, box: boxPublic(fill(7)), at: 2000 }, TAG.box, r.phone);
+    const h = r.core.inner.data.record("vault", "ws") as { boxes: Record<string, BoxCert> };
+    r.core.inner.data.put("vault", "ws", { ...h, boxes: { ...h.boxes, [r.phone.hex]: phoneCert } } as never);
+    await r.ask("vault.addDevice", { vault: id, device: r.phone.hex });
+    const heldOf = () => (r.core.inner.data.record("vault", "ws") as { vaults: Record<string, Vault>; on: Record<string, unknown>; at: Record<string, string> });
+    const keyed = heldOf().vaults[id]!;
+    assert.ok(keyed.keys.some((k) => k.cert.device === r.phone.hex), "the phone given the key");
+    assert.deepEqual([heldOf().on[id], heldOf().at[id]], [undefined, undefined], "held on no station");
+    const was = r.core.inner.data.shared({ topic: "workspace", workspace: "ws" } as never) as Record<string, unknown>;
+    assert.equal(was.id, "ws");
+    r.core.inner.data.set({ topic: "workspace", workspace: "ws" } as never, { ...was, ...view });
+    stationReplies(r.host, (req) => (req.url.includes("/v1/workspaces/ws/lock") ? r.lock : r.st.reply(req)));
+    grow(r, "device.remove", { id: r.phone.hex });
+    await r.core.inner.runner.run(readLock(r.core.inner, "ws"));
+    await r.host.time.pass(500, 10);
+    const v = heldOf().vaults[id]!;
+    assert.deepEqual([v.seq, v.epoch], alone ? [keyed.seq + 1, 1] : [keyed.seq, 0], `${JSON.stringify(view)}: ${alone ? "keyed anew here alone" : "nothing keyed anew here alone"}`);
+    r.core.close();
+  }
 });
 
 test("the device taken out reads nothing of a vault waiting to be keyed anew without it", async () => {
@@ -4161,6 +4371,84 @@ test("askAnswers and vaultsView report noKey on a !keyed device for encrypted us
   d2.core.close();
 });
 
+test("askAnswers and vaultsView report noKey (never setUp) for save requests when an existing personal vault is unkeyed and this device is not setUp yet", async () => {
+  const d1 = await rig();
+  d1.putLock();
+  const setup = await d1.ask("vault.setup", {});
+  // Second device on the lock, holding d1's personal vault, before publishing its own box cert (`setUp === false`).
+  const d2 = await rig(false, false, {}, undefined, { twin: d1, seed: fill(2) });
+  d2.putLock();
+  const v1 = d1.st.vaults.get(setup.made)!;
+  d2.push("vault", v1);
+  const reqBox = boxPublic(fill(9));
+  const rSealedSave: Request = {
+    id: "r_sealed_save",
+    ws: "ws",
+    vault: "",
+    item: "i_01JASEALED0000000000000001",
+    session: "k1",
+    chat: "7",
+    mode: "ssh",
+    hosts: [],
+    reason: "keep router login",
+    box: reqBox,
+    at: 10,
+    status: "pending",
+    owner: "a@x.com",
+    save: { kind: "login", name: "Router root", username: "root", modes: ["ssh"], hosts: [] },
+    sealed: [{ device: "ab".repeat(32), box: boxPublic(fill(11)), secret: "sealed-to-d1" }],
+  };
+  const rTypedSave: Request = {
+    id: "r_typed_save",
+    ws: "ws",
+    vault: "",
+    item: "i_01JATYPED00000000000000002",
+    session: "k1",
+    chat: "7",
+    mode: "env",
+    hosts: [],
+    reason: "type token",
+    box: reqBox,
+    at: 11,
+    status: "pending",
+    owner: "a@x.com",
+    save: { kind: "token", name: "API token", modes: ["env"], hosts: [], typed: true },
+  };
+  for (const req of [rSealedSave, rTypedSave]) {
+    d1.st.requests.push(req);
+    d2.push("vault-request", req);
+  }
+  await d2.host.time.pass(200);
+  d2.take();
+  // Remove any box cert on d2 so `setUp` is strictly false while `Personal` is present and unkeyed.
+  d2.st.boxes.delete(d1.phone.hex);
+  const held2 = d2.core.inner.data.record("vault", "ws") as any;
+  if (held2) {
+    const nextBoxes = { ...(held2.boxes ?? {}) };
+    delete nextBoxes[d1.phone.hex];
+    d2.core.inner.data.put("vault", "ws", { ...held2, boxes: nextBoxes });
+  }
+  const view2 = vaultsView(d2.core.inner, "ws") as any;
+  assert.equal(view2.canSign, true);
+  assert.equal(view2.setUp, false);
+  assert.equal(view2.vaults.length, 1);
+  assert.equal(view2.vaults[0].keyed, false);
+  assert.deepEqual(
+    view2.requests.map((x: any) => [x.id, x.noKey ?? false]),
+    [["r_sealed_save", true], ["r_typed_save", true]],
+  );
+  assert.deepEqual(
+    askAnswers(d2.core.inner, "ws", [
+      { request: "r_sealed_save", save: true },
+      { request: "r_typed_save", save: true },
+      { request: "r_unsynced_save", save: true },
+    ]),
+    [{ answer: "noKey" }, { answer: "noKey" }, { answer: "noKey" }],
+  );
+  d1.core.close();
+  d2.core.close();
+});
+
 /// Android's secure storage after the screen lock was taken off (apps/mbui/android CoreHost.java): what was kept for
 /// the person (`user: true`) before can never be read again (`key_invalidated`, said before anyone is asked); a value
 /// kept since is (`PERSON` made anew as it is kept), while there is a screen lock again (`screen.on`), else keeping one
@@ -5382,6 +5670,31 @@ test("Direction 2A R5: migrate() threads entry snapshot into unsealOwn so mid-un
   assert.equal(plainDeletes, 0, "stale unsealOwn must perform 0 deletePlain writes");
   assert.equal(r.st.plain.get(plainId).deleted, undefined, "plain item on station must remain undeleted");
   r.core.close();
+});
+
+test("vault.ask failed under the core (a storage read): the person told it is this device's, its log told which call, what error and the system's code, nothing of what it read", async (t) => {
+  const d1 = await rig();
+  d1.putLock();
+  await d1.ask("vault.setup", {});
+  const logged: string[] = [];
+  t.mock.method(console, "warn", (...a: unknown[]) => void logged.push(a.map(String).join(" ")));
+  const d2 = await rig(false, false, {}, undefined, { twin: d1, seed: fill(2) });
+  const get = d2.host.storageGet.bind(d2.host);
+  // (a name within what Windows takes: its 123 is no key too long, so the watermark is not taken as none)
+  d2.host.storageGet = (k) => (k.startsWith("vault-box-at-") ? Effect.fail(new HostError(`文件名、目录名或卷标语法不正确。 (os error 123) C:\\Users\\Alice Li\\core: "hunter2" ${"ab".repeat(32)}`)) : get(k));
+  d2.putLock();
+  vaultCome(d2.core.inner, "ws");
+  await d2.host.time.pass(2_000);
+  await assert.rejects(d2.ask("vault.ask", {}), (e: any) => e.code === "host" && /此设备上的操作失败/.test(e.message));
+  const said = (what: string) => `host failed: ${what} code=host error=HostError cause=文件名、目录名或卷标语法不正确。 (os error 123) <path> : <…> <…>`;
+  const lines = logged.filter((l) => l.startsWith("host failed: "));
+  assert.deepEqual([...new Set(lines)], [said("vault set up by itself"), said("vault.ask")]);
+  // Read again as before, it goes through, and nothing more is logged.
+  d2.host.storageGet = get;
+  assert.deepEqual(await d2.ask("vault.ask", {}), { asked: 1 });
+  assert.equal(logged.filter((l) => l.startsWith("host failed: ")).length, lines.length);
+  d1.core.close();
+  d2.core.close();
 });
 
 test("vault.ask & standalone KeyAsk hardening: concurrent asks independent, clock rollback monotonic, already-keyed skipped, invalid/multi-vault omitted rejected, unverified cache & far-future guarded", async () => {

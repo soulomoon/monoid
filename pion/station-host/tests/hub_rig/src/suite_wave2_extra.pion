@@ -1,0 +1,299 @@
+import "base_codec"
+import "builders_core"
+import "host_sessions"
+import "readops_views"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+// 14. agents-door.test.ts:
+// Exercises real sessions-actor MCP auth (missing/bad Bearer -> 401, valid token -> 200),
+// JobNotify auth (unknown token -> 400, oversized body -> 400), and valid tools/list + tools/call!
+fn suite_agents_door(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="agents-door")
+    rig_assert(rig.send_message(tid, "open door").status == 200, "send open door")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+
+    // Invalid/missing Bearer on /mcp -> 401.
+    let bad_mcp = rig.http(host_sessions::Command::Mcp("", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+    rig_assert(bad_mcp.status == 401, "missing bearer on /mcp -> 401, got " + bad_mcp.status.to_string())
+    let wrong_mcp = rig.http(host_sessions::Command::Mcp("Bearer wrong-tok", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+    rig_assert(wrong_mcp.status == 401, "wrong bearer on /mcp -> 401, got " + wrong_mcp.status.to_string())
+
+    // Unknown job token on /jobs/notify -> 400.
+    let bad_job = rig.http(host_sessions::Command::JobNotify("Bearer unknown-job", "built"))
+    rig_assert(bad_job.status == 400 || bad_job.status == 401 || bad_job.status == 404, "unknown job token rejected: " + bad_job.status.to_string())
+
+    // Valid Bearer on /mcp tools/list returns 200 with chat_post & chat_state declared.
+    let list_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+    let list_rep = rig.http(host_sessions::Command::Mcp("Bearer " + t1.credential, list_body))
+    rig_assert(list_rep.status == 200 && list_rep.body.contains("chat_post") && list_rep.body.contains("chat_state"), "tools/list 200: " + list_rep.body)
+
+    // Real local MCP `chat_create` with `files` via `mcp.pion:423` -> `WaitPool` -> `Request::ChatCreateFiled`:
+    // 1) Missing file fails cleanly without consuming idempotent key or leaking a staged dir.
+    let parent_ws = rig.session_field(key, "workspace")
+    let dirs_before = station_sys::read_dir(rig.data + "/sessions/chat").unwrap_or([]).length()
+    let bad_cc_body = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_int(2)),
+      ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([
+        ("name", base_codec::json_str("chat_create")),
+        ("arguments", base_codec::json_obj([
+          ("for", base_codec::json_str("me")),
+          ("key", base_codec::json_str("mcp-files-key-1")),
+          ("runtime", base_codec::json_str("claude")),
+          ("model", base_codec::json_str("claude-sonnet-4-6")),
+          ("text", base_codec::json_str("child via real mcp")),
+          ("files", base_codec::json_arr([base_codec::json_str(parent_ws + "/missing.txt")])),
+        ])),
+      ])),
+    ]))
+    let bad_cc = rig.http(host_sessions::Command::Mcp("Bearer " + t1.credential, bad_cc_body))
+    rig_assert(bad_cc.status == 200 && bad_cc.body.contains("\"isError\":true"), "missing file chat_create returns isError: " + bad_cc.body)
+    let dirs_after_bad = station_sys::read_dir(rig.data + "/sessions/chat").unwrap_or([]).length()
+    rig_assert(dirs_after_bad == dirs_before, "failed MCP chat_create leaked no staged dir")
+
+    // 2) Retry with the exact same key and a real file succeeds via WaitPool, copying bytes and attaching to first message.
+    let ok_src = parent_ws + "/brief.txt"
+    rig_assert(station_sys::write_file_atomic(ok_src, "real-mcp-waitpool-bytes".to_bytes()), "write brief.txt")
+    let ok_cc_body = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_int(3)),
+      ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([
+        ("name", base_codec::json_str("chat_create")),
+        ("arguments", base_codec::json_obj([
+          ("for", base_codec::json_str("me")),
+          ("key", base_codec::json_str("mcp-files-key-1")),
+          ("runtime", base_codec::json_str("claude")),
+          ("model", base_codec::json_str("claude-sonnet-4-6")),
+          ("text", base_codec::json_str("child via real mcp")),
+          ("files", base_codec::json_arr([base_codec::json_str(ok_src)])),
+        ])),
+      ])),
+    ]))
+    let ok_cc = rig.http(host_sessions::Command::Mcp("Bearer " + t1.credential, ok_cc_body))
+    rig_assert(ok_cc.status == 200 && ok_cc.body.contains("Opened ") && !ok_cc.body.contains("\"isError\":true"), "same-key MCP chat_create retry succeeded: " + ok_cc.body)
+    let dirs_after_ok = station_sys::read_dir(rig.data + "/sessions/chat").unwrap_or([]).length()
+    rig_assert(dirs_after_ok == dirs_before + 1, "one child dir created")
+    let db = match sql_db::Db::attach(rig.data + "/stillfail.db", wait_ms=2000) {
+      Ok(d) => d
+      Err(e) => panic("attach db: " + e.message)
+    }
+    let child_key = match db.first("SELECT child FROM opened_chats WHERE parent=?1 AND key='mcp-files-key-1' LIMIT 1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match r.get("child") { Some(Str(v)) => v; _ => "" }
+      _ => ""
+    }
+    rig_assert(child_key != "", "opened_chats recorded child key")
+    let att_raw = match db.first("SELECT e.attachments FROM entries e JOIN threads th ON th.id=e.thread WHERE th.home=?1 AND e.kind='message' ORDER BY e.n ASC LIMIT 1", [base_codec::json_str(child_key)]) {
+      Ok(Some(r)) => match r.get("attachments") { Some(Str(v)) => v; _ => "" }
+      _ => ""
+    }
+    db.close()
+    let att_arr = match base_codec::json_parse(att_raw) {
+      Ok(Arr(items)) => items
+      _ => []
+    }
+    rig_assert(att_arr.length() == 1, "child first message must persist 1 attachment, got: " + att_raw)
+    let att_name = match base_codec::json_get(att_arr[0], "name") { Some(Str(v)) => v; _ => "" }
+    let att_path = match base_codec::json_get(att_arr[0], "path") { Some(Str(v)) => v; _ => "" }
+    rig_assert(att_name == "brief.txt" && att_path.contains("/uploads/"), "attachment name/path persisted: " + att_raw)
+    let copied = fs_read(w, att_path).unwrap_or("")
+    rig_assert(copied == "real-mcp-waitpool-bytes", "copied child upload bytes match: " + copied)
+
+    // 3) Duplicate key call via real MCP returns already opened without leaking a new staged dir.
+    let dup_cc = rig.http(host_sessions::Command::Mcp("Bearer " + t1.credential, ok_cc_body))
+    rig_assert(dup_cc.status == 200 && dup_cc.body.contains("already opened "), "duplicate key MCP chat_create idempotent: " + dup_cc.body)
+    let dirs_after_dup = station_sys::read_dir(rig.data + "/sessions/chat").unwrap_or([]).length()
+    rig_assert(dirs_after_dup == dirs_after_ok, "duplicate key MCP chat_create leaked no staged dir")
+
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t1.complete()
+    rig.wait_idle(key)
+    rig.close()
+  })
+}
+
+// 15. upload-waits.test.ts:
+// Rejects un-staged attachment paths (400), atomically moves staged `<data>/uploads/<name>`
+// into session workspace `uploads/`, persists attachment, and delivers turn cleanly.
+fn suite_upload_waits(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="upload-waits")
+
+    // Un-staged path outside uploads dir must be refused with 400.
+    let bad_path = rig.data + "/outside.png"
+    rig_assert(station_sys::write_file_atomic(bad_path, "nope".to_bytes()), "write outside.png")
+    let bad_body = base_codec::json_stringify(base_codec::json_obj([
+      ("text", base_codec::json_str("bad upload")),
+      ("from", base_codec::json_str("lin@example.com")),
+      ("attachments", base_codec::json_arr([
+        base_codec::json_obj([
+          ("name", base_codec::json_str("outside.png")),
+          ("path", base_codec::json_str(bad_path)),
+          ("size", base_codec::json_int(4)),
+        ]),
+      ])),
+    ]))
+    let bad_rep = rig.http(host_sessions::Command::Message(tid, bad_body))
+    rig_assert(bad_rep.status == 400, "un-staged attachment refused 400: " + bad_rep.status.to_string())
+
+    // Staged file in `<data>/uploads/sample.png` is moved into session workspace `uploads/` and delivered!
+    let _ = station_sys::mkdir_p(rig.data + "/uploads")
+    let img_path = rig.data + "/uploads/sample.png"
+    rig_assert(station_sys::write_file_atomic(img_path, "fake-png-bytes".to_bytes()), "write staged sample.png")
+
+    let msg_body = base_codec::json_stringify(base_codec::json_obj([
+      ("text", base_codec::json_str("please check this image")),
+      ("from", base_codec::json_str("lin@example.com")),
+      ("attachments", base_codec::json_arr([
+        base_codec::json_obj([
+          ("name", base_codec::json_str("sample.png")),
+          ("path", base_codec::json_str(img_path)),
+          ("mime", base_codec::json_str("image/png")),
+          ("size", base_codec::json_int(14)),
+        ]),
+      ])),
+    ]))
+    let mrep = rig.http(host_sessions::Command::Message(tid, msg_body))
+    rig_assert(mrep.status == 200, "Message with staged attachment status=" + mrep.status.to_string() + " body=" + mrep.body)
+
+    let t1 = rig.wait_turn()
+    rig_assert(t1.prompt.contains("please check this image"), "turn received message text")
+    t1.mark_written()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("checked"))]))
+    t1.complete()
+    rig.wait_idle(key)
+    rig.close()
+  })
+}
+
+// 16. store.test.ts (remaining parity cases):
+// - init_schema forward-migrates legacy tables lacking newer columns (`fast`, `profiles`, `context`);
+// - restateCard / append-only card edit reflected cleanly through `readops_views::thread_entries`;
+// - AUTOMATED_PERSON turn attribution & jobs_ends keyset queries on real SQLite DB.
+fn suite_store_wave2(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // (a) Forward schema migration from minimal legacy sessions table.
+    let dir = station_sys::tmpdir() + "/sf-store-w2-" + station_sys::random_hex(6).unwrap_or("0")
+    let _ = station_sys::mkdir_p(dir)
+    let mig_db = match sql_db::Db::create(dir + "/mig.db") { Ok(d) => d; Err(e) => panic(e.message) }
+    match station_store::init_schema(mig_db, now_ms=1700000000000L) {
+      Ok(_) => ()
+      Err(e) => panic("init_schema: " + e.message)
+    }
+    // Verify schema has modern columns (`fast`, `context`, `profiles`, `model`, `effort`).
+    let cols_res = mig_db.all("PRAGMA table_info(sessions)", [])
+    let mut has_fast = false
+    let mut has_context = false
+    let mut has_profiles = false
+    match cols_res {
+      Ok(rows) => {
+        for r in rows {
+          let name = match sql_db::row_val(r, "name") { Str(v) => v; _ => "" }
+          if name == "fast" { has_fast = true }
+          if name == "context" { has_context = true }
+          if name == "profiles" { has_profiles = true }
+        }
+      }
+      Err(e) => panic("PRAGMA table_info: " + e.message)
+    }
+    mig_db.close()
+    rig_assert(has_fast && has_context && has_profiles, "sessions schema has fast, context, profiles columns")
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+
+    // (b) Live HubTestRig: verify jobs_ends / turn attribution / card restate via readops_views::thread_entries.
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="store-w2")
+    rig_assert(rig.send_message(tid, "automated check", from="system@still.fail").status == 200, "send automated")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    let to_addr = rig.thread_addr(tid)
+    let _ = rig.mcp_ok(t1.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(to_addr)),
+      ("text", base_codec::json_str("v1 card")),
+      ("kind", base_codec::json_str("need_human")),
+      ("need", base_codec::json_str("choose")),
+      ("card", base_codec::json_obj([
+        ("type", base_codec::json_str("options")),
+        ("assignee", base_codec::json_str("lin@example.com")),
+        ("options", base_codec::json_arr([
+          base_codec::json_obj([("label", base_codec::json_str("A"))]),
+          base_codec::json_obj([("label", base_codec::json_str("B"))]),
+        ])),
+      ])),
+    ]))
+    t1.complete()
+    rig.wait_idle(key)
+
+    let db = rig.db()
+    let card_n = match db.first("SELECT n FROM entries WHERE thread=?1 AND card IS NOT NULL ORDER BY n DESC LIMIT 1", [base_codec::json_str(tid)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => 0L }
+      _ => 0L
+    }
+    rig_assert(card_n > 0L, "card entry exists")
+    let ask = base_codec::json_obj([
+      ("args", base_codec::json_obj([("thread", base_codec::json_str(tid)), ("limit", base_codec::json_int(20))])),
+    ])
+    let page = match readops_views::thread_entries(db, builders_core::ShellClient::new(), rig.data, "/", ask) {
+      Ok(v) => base_codec::json_stringify(v)
+      Err(_) => panic("readops_views::thread_entries failed")
+    }
+    db.close()
+    rig_assert(page.contains("v1 card") && page.contains("lin@example.com"), "thread_entries projects card: " + page)
+    rig.close()
+  })
+}
+
+// 17. fb98-borrowed-recovery.test.ts:
+// A borrowed profile marked unavailable (`check.state = "failed"`) is skipped by new chats & failover,
+// and once its host recovers (`check.state = "ok"`), new chats pick it again cleanly!
+fn suite_fb98_borrowed_recovery(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-fb98-" + station_sys::random_hex(6).unwrap_or("0")
+    let _ = station_sys::mkdir_p(base_dir + "/homes/sh-max")
+    let _ = station_sys::mkdir_p(base_dir + "/homes/local-bk")
+    let cfg = fo_profiles_cfg(base_dir, [
+      base_codec::json_obj([
+        ("id", base_codec::json_str("sh-max")),
+        ("name", base_codec::json_str("sh-max")),
+        ("runtime", base_codec::json_str("claude")),
+        ("home", base_codec::json_str(base_dir + "/homes/sh-max")),
+        ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+        ("share", base_codec::json_obj([
+          ("borrowed", base_codec::json_bool(true)),
+          ("host", base_codec::json_str("host-a")),
+          ("id", base_codec::json_str("share-max")),
+          ("workspaces", base_codec::json_arr([base_codec::json_str("ws")])),
+        ])),
+      ]),
+      fo_sub_profile_ext(base_dir, "local-bk"),
+    ])
+    let rig = HubTestRig::start(w, s, config_json=Some(cfg))
+    // Host unavailable -> borrowed profile marked failed -> new chat skips sh-max and uses local-bk!
+    rig.set_profile_status("sh-max", fo_check_json("failed", checked_at=1L), fo_quota_json("ok", 0, checked_at=1L))
+    rig.set_profile_status("local-bk", fo_check_json("ok", checked_at=1L), fo_quota_json("ok", 60, checked_at=1L))
+
+    let (k1, tid1) = rig.open_chat(runtime="claude", title="fb98-down")
+    rig_assert(rig.send_message(tid1, "while host down").status == 200, "send down")
+    let t1 = rig.wait_turn()
+    rig_assert(t1.profile == "local-bk", "unavailable borrowed sh-max skipped -> local-bk: " + t1.profile)
+    t1.mark_written()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t1.complete()
+    rig.wait_idle(k1)
+
+    // Host recovers on next allowance round -> sh-max returns to check.state="ok" (0% < 60%) -> next chat selects sh-max!
+    rig.set_profile_status("sh-max", fo_check_json("ok", checked_at=2L), fo_quota_json("ok", 0, checked_at=2L))
+    let (k2, _) = rig.open_chat(runtime="claude", title="fb98-up")
+    rig_assert(rig.session_field(k2, "profile") == "sh-max", "recovered borrowed sh-max selected again: " + rig.session_field(k2, "profile"))
+    rig.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}

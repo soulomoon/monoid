@@ -1,0 +1,165 @@
+import "base_codec"
+import "host_connects"
+import "sql_db"
+import "station_sys"
+
+test "comma-workspace-restart: new home resets old copy with empty rows before first build completes and never leaks old titles" {
+  let dir = age_test_tmp("comma-ws-restart-unit")
+  comma_indexes_dir(dir)
+  let mk_chat = fn(title : String) -> StationRows {
+    StationRows::{ station: None, usage: None, chats: [base_codec::json_obj([("thread", base_codec::json_int(17)), ("title", base_codec::json_str(title)), ("surface", base_codec::json_str("stillfail")), ("createdAt", base_codec::json_int(1)), ("lastActiveAt", base_codec::json_int(2)), ("agents", base_codec::json_arr([]))])] }
+  }
+  // Seed legacy unscoped DB and old-home DB
+  let leg_db = match sql_db::Db::create(dir + "/comma-stats.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let leg_t = match RevIndex::open(leg_db, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+  match leg_db.tx_err(fn(_t : sql_db::Db) -> Result[Int, String] { leg_t.write(comma_task_rows_of(mk_chat("unscoped old title")), fn(_r : base_codec::Json) -> Bool { true }) }, index_db_err) { Ok(_) => (); Err(e) => panic(e) }
+  leg_db.close()
+
+  let old_db = match sql_db::Db::create(comma_index_path(dir, "old-home"), wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let old_t = match RevIndex::open(old_db, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+  match old_db.tx_err(fn(_t : sql_db::Db) -> Result[Int, String] { old_t.write(comma_task_rows_of(mk_chat("old home title")), fn(_r : base_codec::Json) -> Bool { true }) }, index_db_err) { Ok(_) => (); Err(e) => panic(e) }
+  old_db.close()
+
+  // New-home opens empty BEFORE its first build completes
+  let new_db = match sql_db::Db::create(comma_index_path(dir, "new-home"), wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let new_tasks = match RevIndex::open(new_db, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+  let sync = IndexSync::new(new_tasks)
+  let wire = fn(row : IndexRow) -> Option[base_codec::Json] { comma_task_wire(row, "new-home", "st-self") }
+
+  // Comma reports it holds { epoch: "old", through: 1 } -> immediate reset with empty rows!
+  let reset_page = match sync.next(new_tasks, IndexHeld::{ epoch: Some("old"), through: 1L }, wire, omit_tombstone_body=true) {
+    Ok(Some(p)) => p
+    Ok(None) => panic("expected immediate reset page")
+    Err(e) => panic(e)
+  }
+  debug_assert(!reset_page.contains("unscoped old title") && !reset_page.contains("old home title"), "no old title leaked")
+  let rp = match base_codec::json_parse(reset_page) { Ok(j) => j; Err(e) => panic(e) }
+  let new_ep = field(rp, "epoch")
+  debug_assert(prop(rp, "reset") is Bool(true), "reset must be true")
+  debug_assert(match prop(rp, "rows") { Arr(rs) => rs.length() == 0; _ => false }, "reset rows must be empty")
+  debug_assert(age_json_i64(prop(rp, "through")) == Some(0L), "reset through == 0")
+
+  // First build completes -> next page carries new home title and never old titles
+  match new_db.tx_err(fn(_t : sql_db::Db) -> Result[Int, String] { new_tasks.write(comma_task_rows_of(mk_chat("new home title")), fn(_r : base_codec::Json) -> Bool { true }) }, index_db_err) { Ok(_) => (); Err(e) => panic(e) }
+  let next_page = match sync.next(new_tasks, IndexHeld::{ epoch: Some(new_ep), through: 0L }, wire, omit_tombstone_body=true) {
+    Ok(Some(p)) => p
+    Ok(None) => panic("expected new home title page")
+    Err(e) => panic(e)
+  }
+  debug_assert(next_page.contains("new home title"), "new home title delivered")
+  debug_assert(!next_page.contains("unscoped old title") && !next_page.contains("old home title"), "no old title leaked after build")
+  new_db.close()
+  age_test_rm(dir)
+}
+
+test "comma-workspace-inflight: scope change invalidates workspace and locked index guard defers safely" {
+  let dir = age_test_tmp("comma-ws-inflight-unit")
+  scope_test_write_cloud(dir, "ws-old", "st-self", [])
+  let (in1, eff1) = host_connects::comma_workspace_in_scope(dir, "")
+  debug_assert(in1 && eff1 == "ws-old", "initially in ws-old")
+  // Flip workspace to ws-new -> scope immediately changes
+  scope_test_write_cloud(dir, "ws-new", "st-self", [])
+  let (in2, eff2) = host_connects::comma_workspace_in_scope(dir, "")
+  debug_assert(in2 && eff2 == "ws-new" && eff2 != eff1, "workspace flipped to ws-new")
+  // Explicit connect workspace "ws-old" is now out of scope!
+  let (in_old, _) = host_connects::comma_workspace_in_scope(dir, "ws-old")
+  debug_assert(!in_old, "ws-old connect is now out of scope")
+
+  // Locked index DB: guard_prunes returns false under BEGIN IMMEDIATE, and succeeds once released
+  let db_path = dir + "/locked.db"
+  let db = match sql_db::Db::create(db_path, wait_ms=20) { Ok(d) => d; Err(e) => panic(e.message) }
+  let stats = match RevIndex::open(db, "stats_index") { Ok(v) => v; Err(e) => panic(e) }
+  let blocker = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = blocker.tx_err(fn(_t : sql_db::Db) -> Result[Unit, String] {
+    debug_assert(!stats.guard_prunes(), "guard_prunes must return false while BEGIN IMMEDIATE is held")
+    Err("release")
+  }, index_db_err)
+  debug_assert(stats.guard_prunes(), "guard_prunes succeeds after lock released")
+  blocker.close()
+  db.close()
+  age_test_rm(dir)
+}
+
+test "comma-adaptive-surface: multi-page adaptive sync with 32 chats bounds <= PAGE_BYTES, retries rate_limited unchanged, and converges all 32 rows" {
+  let db = age_mem_db()
+  let stats = match RevIndex::open(db, "stats_index") { Ok(v) => v; Err(e) => panic(e) }
+  let big_buf = Bytes::new(16384)
+  for i in 0..<16384 { big_buf[i] = 120.to_byte() }
+  let big_title = big_buf.to_string()
+  let chats : Array[base_codec::Json] = []
+  for i in 0..<32 {
+    let title = if i < 12 { big_title } else { "small" }
+    chats.push(base_codec::json_obj([("thread", base_codec::json_int(i + 1)), ("title", base_codec::json_str(title)), ("agents", base_codec::json_arr([]))]))
+  }
+  let sr = StationRows::{ station: None, usage: None, chats: chats }
+  match db.tx_err(fn(_t : sql_db::Db) -> Result[Int, String] {
+    stats.write(comma_stats_rows_of(sr, "0000-01-01"), fn(_r : base_codec::Json) -> Bool { true })
+  }, index_db_err) { Ok(_) => (); Err(e) => panic(e) }
+
+  let sync = IndexSync::new(stats)
+  let copy : Map[String, Int] = Map::new()
+  let pages : Array[String] = []
+  let mut held_epoch : Option[String] = None
+  let mut held_through : Int64 = 0L
+  let mut refused = false
+  let mut steps = 0
+  while steps < 50 {
+    steps = steps + 1
+    let page_opt = match sync.next(stats, IndexHeld::{ epoch: held_epoch, through: held_through }, index_stats_wire, omit_tombstone_body=true) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    match page_opt {
+      None => break
+      Some(page_str) => {
+        let p = match base_codec::json_parse(page_str) { Ok(j) => j; Err(e) => panic(e) }
+        let rows_arr = match prop(p, "rows") { Arr(rs) => rs; _ => [] }
+        let rows_bytes = base_codec::json_stringify(prop(p, "rows")).to_bytes().length()
+        debug_assert(rows_arr.length() <= 200 && rows_bytes <= INDEX_PAGE_BYTES, "page within bounds")
+        pages.push(page_str)
+        if !refused && rows_arr.length() > 0 {
+          refused = true
+          // Simulate rate_limited: receiver does NOT advance held; sender retries exact same page_str
+          pages.push(page_str)
+        }
+        let pe = field(p, "epoch")
+        let pt = age_json_i64(prop(p, "through")).unwrap_or(0L)
+        let preset = prop(p, "reset") is Bool(true)
+        if preset { copy.clear() }
+        for r in rows_arr {
+          let rk = field(r, "key")
+          if prop(r, "removed") is Bool(true) {
+            let _ = copy.remove(rk)
+          } else {
+            copy.set(rk, age_json_i64(prop(prop(r, "row"), "thread")).unwrap_or(0L).to_int())
+          }
+        }
+        held_epoch = Some(pe)
+        held_through = pt
+      }
+    }
+  }
+  debug_assert(held_through == stats.rev(), "converged to stats.rev()")
+  debug_assert(refused && pages.length() > 2, "multi-page adaptive sync with rate_limited")
+  debug_assert(pages[1] == pages[0], "rate_limited page retried unchanged")
+  debug_assert(copy.keys().length() == 32, "all 32 rows converged")
+  let seen : Map[Int, Bool] = Map::new()
+  for k in copy.keys() { seen.set(copy[k], true) }
+  for i in 1..<33 { debug_assert(seen.contains(i), "thread " + i.to_string() + " present") }
+  db.close()
+}
+
+test "comma-surface-scope: out-of-scope or removed station omits stillfail_workspace in capabilities" {
+  let dir = age_test_tmp("comma-surface-scope-unit")
+  // Removed station -> stillfail_workspace omitted (None)
+  let _ = station_sys::mkdir_p(dir + "/mesh")
+  let removed_cloud = "{\"workspace\":\"ws-1\",\"station\":\"st-1\",\"removed_at\":\"2026-12-01T00:00:00Z\",\"peers\":[]}"
+  let _ = station_sys::write_file_atomic(dir + "/mesh/cloud.json", removed_cloud.to_bytes())
+  let (in_sc, _) = host_connects::comma_workspace_in_scope(dir, "ws-1")
+  debug_assert(!in_sc, "removed station is out of scope")
+  // Non-member workspace -> out of scope
+  scope_test_write_cloud(dir, "ws-1", "st-1", [])
+  let (in_other, _) = host_connects::comma_workspace_in_scope(dir, "ws-other")
+  debug_assert(!in_other, "unjoined workspace is out of scope")
+  age_test_rm(dir)
+}

@@ -14,11 +14,11 @@ export { LoginLimiter };
 class Losing {
   #asked = 0;
   #losing = 0;
-  #overloaded = false;
+  #kind: "lost" | "overloaded" | "type_error" = "lost";
   /** The next `times` calls fail. */
-  lose(times: number, overloaded = false) {
+  lose(times: number, overloaded = false, kind?: "lost" | "overloaded" | "type_error") {
     this.#losing = times;
-    this.#overloaded = overloaded;
+    this.#kind = kind ?? (overloaded ? "overloaded" : "lost");
     this.#asked = 0;
   }
   /** How often it was called since `lose`. */
@@ -29,7 +29,9 @@ class Losing {
     this.#asked++;
     if (this.#losing === 0) return;
     this.#losing--;
-    throw this.#overloaded ? Object.assign(new Error("Durable Object is overloaded. Too many requests queued."), { overloaded: true }) : new Error("Network connection lost.");
+    if (this.#kind === "overloaded") throw Object.assign(new Error("Durable Object is overloaded. Too many requests queued."), { overloaded: true, retryable: true });
+    if (this.#kind === "type_error") throw new TypeError('The RPC receiver does not implement the method "verifyHubLoad".');
+    throw new Error("Network connection lost.");
   }
 }
 
@@ -54,6 +56,16 @@ export class RelayLoad extends ProductionRelayLoad {
       pods: sql.exec("SELECT COUNT(*) AS n FROM hub_pods").one().n,
       slots: sql.exec("SELECT COUNT(*) AS n FROM hub_slots").one().n,
     };
+  }
+  clientMetricsRows() {
+    const sql = this.ctx.storage.sql;
+    return {
+      slots: sql.exec("SELECT slot, data FROM client_metrics_slots ORDER BY slot").toArray(),
+      dims: sql.exec("SELECT bucket, kind, dim, data FROM client_metrics_dims ORDER BY bucket, kind, dim").toArray(),
+    };
+  }
+  relayLoadDue() {
+    return this.ctx.storage.sql.exec("SELECT kind, due FROM alarm_due ORDER BY due, kind").toArray();
   }
   hubAlarmAt() {
     return this.ctx.storage.getAlarm();
@@ -151,9 +163,44 @@ export class Directory extends ProductionDirectory {
     this.#losing.call();
     return super.isStation(station);
   }
+  #readLosing = new Losing();
+  /** The next calls of `workspace`, `credentialDevice` and `me` fail. */
+  loseRead(times: number, overloaded?: boolean) {
+    this.#readLosing.lose(times, overloaded);
+  }
+  loseReadTypeError(times = 1) {
+    this.#readLosing.lose(times, false, "type_error");
+  }
+  readAskedSince() {
+    return this.#readLosing.askedSince();
+  }
+  override workspace(...args: Parameters<ProductionDirectory["workspace"]>) {
+    this.#readLosing.call();
+    return super.workspace(...args);
+  }
+  override credentialDevice(...args: Parameters<ProductionDirectory["credentialDevice"]>) {
+    this.#readLosing.call();
+    return super.credentialDevice(...args);
+  }
+  override me(...args: Parameters<ProductionDirectory["me"]>) {
+    this.#readLosing.call();
+    return super.me(...args);
+  }
   /** The console's made-up cloud in use (console-seed.ts), its admin the account given. */
   seedConsole(admin: { sub: string; email: string }) {
     this.ctx.storage.transactionSync(() => seedConsole(this.ctx.storage.sql, nowSeconds(), admin));
+  }
+  /** A workspace's lock chain as kept from before (a chain that moved while the cloud still took `moved`): its rows put as they were. */
+  plantLock(workspace: string, rows: { seq: number; hash: string; entry: string }[]) {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM lock_entries WHERE workspace = ?", workspace);
+      for (const r of rows) this.ctx.storage.sql.exec("INSERT INTO lock_entries (workspace, seq, hash, entry) VALUES (?, ?, ?, ?)", workspace, r.seq, r.hash, r.entry);
+    });
+  }
+  /** How many rows `workspace`'s lock keeps on its chain and aside. */
+  lockRowsFor(workspace: string) {
+    const count = (table: string) => Number(this.ctx.storage.sql.exec(`SELECT COUNT(*) AS n FROM ${table} WHERE workspace = ?`, workspace).one().n);
+    return { chain: count("lock_entries"), aside: count("lock_aside") };
   }
   /** A member left while the Directory still kept their unused rig enrollment tokens. */
   leaveWithRigTokenFromBefore(workspace: string, sub: string) {
@@ -331,6 +378,157 @@ export class Directory extends ProductionDirectory {
   expireAdminKey(id: string) {
     this.ctx.storage.sql.exec("UPDATE admin_keys SET expires_at = ? WHERE id = ?", nowSeconds() - 1, id);
   }
+  /** `n` keys asked of this object at once (each awaits its hash between its count and its insert): the outcomes' codes. */
+  async provisionKeysAtOnce(sub: string, workspace: string, n: number): Promise<string[]> {
+    const made = await Promise.allSettled(Array.from({ length: n }, (_, i) => this.createProvisionKey(sub, workspace, `at once ${i}`)));
+    return made.map((m) => (m.status === "fulfilled" ? "made" : (m.reason as Error).message));
+  }
+  async adminKeysAtOnce(sub: string, email: string, n: number): Promise<string[]> {
+    const made = await Promise.allSettled(Array.from({ length: n }, (_, i) => this.createAdminKey(sub, email, `at once ${i}`)));
+    return made.map((m) => (m.status === "fulfilled" ? "made" : (m.reason as Error).message));
+  }
+  /** Starts `createAdminKey` (passes pre-await check, suspends at `await digest`), then blocks `sub` before it resumes. */
+  async raceCreateAdminKeyWithBlock(sub: string, email: string): Promise<string> {
+    const pending = this.createAdminKey(sub, email, "In-Flight");
+    this.setBlocked(sub, true);
+    try {
+      await pending;
+      return "made";
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+  /** Starts `createAdminKey`, then deletes `sub`'s account before `await digest` resolves. */
+  async raceCreateAdminKeyWithDelete(sub: string, email: string): Promise<string> {
+    const pending = this.createAdminKey(sub, email, "In-Flight Delete");
+    const deleting = this.deleteAccount(sub);
+    let outcome = "made";
+    try {
+      await pending;
+    } catch (error) {
+      outcome = (error as Error).message;
+    }
+    await deleting;
+    return outcome;
+  }
+  /** Starts `createProvisionKey`, then blocks `sub` before `await digest` resolves. */
+  async raceCreateProvisionKeyWithBlock(sub: string, workspace: string): Promise<string> {
+    const pending = this.createProvisionKey(sub, workspace, "In-Flight Provision", undefined, true);
+    this.setBlocked(sub, true);
+    try {
+      await pending;
+      return "made";
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+  /** Installs or removes a trigger that aborts any `INSERT INTO admin_audit`, to verify transactional rollback. */
+  failAuditInsert(on: boolean): void {
+    if (on) {
+      this.ctx.storage.sql.exec("CREATE TRIGGER IF NOT EXISTS test_fail_audit_insert BEFORE INSERT ON admin_audit BEGIN SELECT RAISE(ABORT, 'audit_failed'); END");
+    } else {
+      this.ctx.storage.sql.exec("DROP TRIGGER IF EXISTS test_fail_audit_insert");
+    }
+  }
+  clearAdminKeyScopes(id: string) {
+    this.ctx.storage.sql.exec("UPDATE admin_keys SET scopes = NULL WHERE id = ?", id);
+  }
+  corruptAdminKeyScopes(id: string, value: string) {
+    this.ctx.storage.sql.exec("UPDATE admin_keys SET scopes = ? WHERE id = ?", value, id);
+  }
+  /** Inserts a pre-upgrade `scopes IS NULL` admin key for `sub` (creating a `users` row if absent) to test legacy key hardening. */
+  seedLegacyAdminKey(sub: string, email: string, name: string, keyHash: string, prefix: string): string {
+    const now = nowSeconds();
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO users (sub, email, name, picture, created_at) VALUES (?, ?, ?, '', ?)",
+      sub, email, name, now,
+    );
+    const id = `ak_legacy_${sub}`;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO admin_keys (id, name, prefix, key_hash, scopes, created_by, created_by_email, created_at, expires_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, NULL)",
+      id, name, prefix, keyHash, sub, email, now,
+    );
+    return id;
+  }
+  /** Inserts a legacy `admin_audit` row directly (e.g. a pre-upgrade unredacted `code.create` row). */
+  seedLegacyAuditRow(actor: string, action: string, target: string, detail: string): void {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO admin_audit (id, created_at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?, ?)",
+      `legacy_${Math.random().toString(36).slice(2)}`, nowSeconds(), actor, action, target, detail,
+    );
+  }
+  /** Inserts an additional `users` row (e.g. second login provider sharing an email) for multi-sub seat-cap tests. */
+  seedUserRow(sub: string, email: string, name: string): void {
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO users (sub, email, name, picture, created_at) VALUES (?, ?, ?, '', ?)",
+      sub, email, name, nowSeconds(),
+    );
+  }
+  #verifyAdminKeyCalls = 0;
+  #verifyProvisionKeyCalls = 0;
+  #adminRpcSkew: "off" | "omit_scopes" | "missing_scoped_create" | "mismatch_scopes" | "mismatch_revoke_failed" | "omit_removed" = "off";
+  /** Simulates older Directory DO RPC shapes and missing methods to test Worker/DO version skew handling end-to-end. */
+  setAdminRpcSkew(mode: "off" | "omit_scopes" | "missing_scoped_create" | "mismatch_scopes" | "mismatch_revoke_failed" | "omit_removed") {
+    this.#adminRpcSkew = mode;
+  }
+  /** Direct SQLite row counts for `admin_keys` (total rows and active unrevoked/unexpired rows). */
+  adminKeyCounts() {
+    const now = nowSeconds();
+    const total = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM admin_keys").one().n);
+    const active = Number(
+      this.ctx.storage.sql
+        .exec("SELECT COUNT(*) AS n FROM admin_keys WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)", now)
+        .one().n,
+    );
+    return { total, active };
+  }
+  override verifyAdminKey(keyHash: string) {
+    this.#verifyAdminKeyCalls++;
+    const found = super.verifyAdminKey(keyHash);
+    if (found && this.#adminRpcSkew === "omit_scopes") {
+      const { scopes: _omitted, ...legacy } = found;
+      return legacy as typeof found;
+    }
+    return found;
+  }
+  override async createScopedAdminKey(sub: string, email: string, name: unknown, days: unknown, scopes: readonly import("../src/types").AdminKeyScope[]) {
+    if (this.#adminRpcSkew === "missing_scoped_create") {
+      throw new TypeError('The RPC receiver does not implement the method "createScopedAdminKey".');
+    }
+    const made = await super.createScopedAdminKey(sub, email, name, days, scopes);
+    if (this.#adminRpcSkew === "omit_scopes") {
+      const { scopes: _omitted, ...legacy } = made;
+      return legacy as typeof made;
+    }
+    if (this.#adminRpcSkew === "mismatch_scopes" || this.#adminRpcSkew === "mismatch_revoke_failed") {
+      return { ...made, scopes: ["*"] as typeof made.scopes };
+    }
+    return made;
+  }
+  override revokeAdminKey(id: unknown, auditBy?: string) {
+    if (this.#adminRpcSkew === "mismatch_revoke_failed") {
+      throw new Error("simulated revoke failure");
+    }
+    return super.revokeAdminKey(id, auditBy);
+  }
+  override removePending(email: unknown) {
+    const done = super.removePending(email);
+    if (this.#adminRpcSkew === "omit_removed") {
+      return { ok: true } as typeof done;
+    }
+    return done;
+  }
+  override verifyProvisionKey(keyHash: string) {
+    this.#verifyProvisionKeyCalls++;
+    return super.verifyProvisionKey(keyHash);
+  }
+  keyVerifyCounts() {
+    return { admin: this.#verifyAdminKeyCalls, provision: this.#verifyProvisionKeyCalls };
+  }
+  resetKeyVerifyCounts() {
+    this.#verifyAdminKeyCalls = 0;
+    this.#verifyProvisionKeyCalls = 0;
+  }
   expireProvisionKey(id: string) {
     this.ctx.storage.sql.exec("UPDATE provision_keys SET expires_at = ? WHERE id = ?", nowSeconds() - 1, id);
   }
@@ -380,19 +578,21 @@ export class Directory extends ProductionDirectory {
     this.ctx.storage.sql.exec("UPDATE users SET admitted = NULL WHERE sub = ?", sub);
   }
   /** An account that created its workspaces before the free plan, admitted as `admitted` then; the plan's change runs again. */
+  /** A company's station limit as the console wrote it while every workspace shared one cap; the floor's migration runs again. */
+  beforeStationCapFloor(workspace: string, stations: number) {
+    this.ctx.storage.sql.exec("UPDATE workspaces SET max_stations = ? WHERE id = ?", stations, workspace);
+    this.ctx.storage.sql.exec("DELETE FROM migrations WHERE name = 'station-cap-floor'");
+    this.migrateStationCapFloor();
+  }
+  /** The migrations as a restart runs them (each done once). */
+  restartMigrations() {
+    this.migrateFreePlan();
+    this.migrateStationCapFloor();
+  }
   beforeFreePlan(sub: string, admitted: string | null) {
     this.ctx.storage.sql.exec("UPDATE users SET admitted = ? WHERE sub = ?", admitted, sub);
     this.ctx.storage.sql.exec("DELETE FROM migrations WHERE name = 'free-plan'");
     this.migrateFreePlan();
-  }
-  /** A station limit from before the shared cap, kept as an existing workspace's setting. */
-  legacyStationLimit(workspace: string, limit: number) {
-    this.ctx.storage.sql.exec("UPDATE workspaces SET max_stations = ? WHERE id = ?", limit, workspace);
-  }
-  /** A station already enrolled before the shared cap was introduced. */
-  previouslyEnrolledStation(workspace: string, station: string, by: string) {
-    this.ctx.storage.sql.exec("INSERT INTO stations (id, last_seen, version) VALUES (?, ?, ?)", station, nowSeconds(), "0.3.1");
-    this.ctx.storage.sql.exec("INSERT INTO station_members (workspace, station, name, enrolled_at, enrolled_by) VALUES (?, ?, ?, ?, ?)", workspace, station, "earlier", nowSeconds(), by);
   }
   /**
    * The stations as they were kept before a station could be in several workspaces: one table, a row each (with
@@ -523,6 +723,18 @@ export class Station extends ProductionStation {
     this.#losing.call();
     return super.isStation(station);
   }
+  #connectLosing = new Losing();
+  /** The next calls of `fetch` (station presence socket opening) fail. */
+  loseConnect(times: number, overloaded?: boolean) {
+    this.#connectLosing.lose(times, overloaded);
+  }
+  connectAskedSince() {
+    return this.#connectLosing.askedSince();
+  }
+  override async fetch(request: Request): Promise<Response> {
+    this.#connectLosing.call();
+    return super.fetch(request);
+  }
   /** The presence alarm's check, as if it ran at `ms`. */
   sweepAt(ms: number) {
     return this.sweep(ms);
@@ -579,28 +791,58 @@ export class Station extends ProductionStation {
 
 export class Account extends ProductionAccount {
   #losing = new Losing();
-  /** The next calls of `signedIn` and `live` fail. */
-  lose(times: number, overloaded?: boolean) {
+  #liveLate = false;
+  #liveLateAdvanceMs = 0;
+  /** The next calls of `signedIn` and `live` fail: before, or (`late`) after `live` ran (as an answer lost after charging), optionally advancing the test clock before failing. */
+  lose(times: number, overloaded?: boolean, late = false, advanceMs = 0) {
     this.#losing.lose(times, overloaded);
+    this.#liveLate = late;
+    this.#liveLateAdvanceMs = advanceMs;
   }
   askedSince() {
     return this.#losing.askedSince();
   }
   override async live(...args: Parameters<ProductionAccount["live"]>) {
-    this.#losing.call();
-    return super.live(...args);
+    if (!this.#liveLate) this.#losing.call();
+    const answer = await super.live(...args);
+    if (this.#liveLate) {
+      if (this.#liveLateAdvanceMs > 0) {
+        later += this.#liveLateAdvanceMs;
+        this.#liveLateAdvanceMs = 0;
+      }
+      this.#losing.call();
+    }
+    return answer;
   }
   override signedIn(claims: { sub: string; sid: string }): boolean {
     this.#losing.call();
     return super.signedIn(claims);
   }
+  async spendQuota(claims: Parameters<ProductionAccount["live"]>[0], times: number) {
+    let ok = 0;
+    for (let i = 0; i < times; i++) {
+      if ((await super.live(claims, false, false)) === true) ok++;
+    }
+    return ok;
+  }
   #personLockLosing = new Losing();
   losePersonLock(times: number, overloaded = false) {
     this.#personLockLosing.lose(times, overloaded);
   }
+  personLockAskedSince() {
+    return this.#personLockLosing.askedSince();
+  }
   override personalLockState(root?: string, genesis?: string, after?: number) {
     this.#personLockLosing.call();
     return super.personalLockState(root, genesis, after);
+  }
+  #eventsLosing = new Losing();
+  /** The next calls of `fetch` (device events socket opening) fail. */
+  loseEvents(times: number, overloaded?: boolean) {
+    this.#eventsLosing.lose(times, overloaded);
+  }
+  eventsAskedSince() {
+    return this.#eventsLosing.askedSince();
   }
   #authLosing = new Losing();
   #authLate = false;
@@ -638,7 +880,16 @@ export class Account extends ProductionAccount {
   letOpen() {
     this.#late.go();
   }
+  #openedLosing = new Losing();
+  /** The next calls of `opened` (`Directory.seen` during `/v1/events`, after `charge`) fail. */
+  loseOpened(times: number, overloaded?: boolean) {
+    this.#openedLosing.lose(times, overloaded);
+  }
+  openedAskedSince() {
+    return this.#openedLosing.askedSince();
+  }
   protected override opened(sub: string) {
+    this.#openedLosing.call();
     return this.#late.through(super.opened(sub));
   }
   /** Events sockets asked for so far, and those waiting for a count of them (`asked`). */
@@ -650,6 +901,7 @@ export class Account extends ProductionAccount {
   }
   override fetch(request: Request) {
     if (new URL(request.url).pathname === "/events") {
+      this.#eventsLosing.call();
       this.#asked++;
       for (const w of this.#askedWaiting.filter((w) => w.n <= this.#asked)) w.resolve();
       this.#askedWaiting = this.#askedWaiting.filter((w) => w.n > this.#asked);
@@ -901,6 +1153,17 @@ export default {
       offline = !offline;
       return reply({ offline });
     }
+    if (path === "/__test/moving") {
+      const { moving } = (await readJson(request)) as { moving: boolean };
+      movingOverride = Boolean(moving);
+      return reply({ moving: movingOverride });
+    }
+    if (path === "/__test/logs") {
+      return reply({ logs: capturedLogs.splice(0) });
+    }
+    if (movingOverride !== null) {
+      env = { ...env, MOVING: movingOverride ? "1" : undefined };
+    }
     if (path === "/__test/lose-refresh-response") {
       loseRefreshResponse = true;
       return reply({ armed: true });
@@ -939,7 +1202,20 @@ export default {
   scheduled: worker.scheduled,
 };
 let offline = false;
+let movingOverride: boolean | null = null;
 let loseRefreshResponse = false;
+
+const capturedLogs: { level: "log" | "warn"; text: string }[] = [];
+const origLog = console.log;
+const origWarn = console.warn;
+console.log = (...args: unknown[]) => {
+  if (capturedLogs.length < 500) capturedLogs.push({ level: "log", text: args.map(String).join(" ") });
+  origLog(...args);
+};
+console.warn = (...args: unknown[]) => {
+  if (capturedLogs.length < 500) capturedLogs.push({ level: "warn", text: args.map(String).join(" ") });
+  origWarn(...args);
+};
 
 let googleCut = false;
 let googleFetchesCut = 0;

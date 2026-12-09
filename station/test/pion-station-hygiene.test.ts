@@ -115,3 +115,58 @@ test("a ratchet raised or added to by hand is refused against its base", (t) => 
   assert.match(run(root, "--base", "HEAD").out, /prod_test_hooks .*lib\.pion raised from 1 to 2/);
   assert.equal(run(root, "--base", "nosuchref").code, 2);
 });
+
+test("prod_test_hooks transfers across git-verified file extraction without allowing increases or duplication", (t) => {
+  const body = [
+    "fn run_smoke_a() -> Unit {",
+    ...Array.from({ length: 20 }, (_, i) => `  let a${i} = ${i}`),
+    "}",
+    "fn run_smoke_b() -> Unit {",
+    ...Array.from({ length: 20 }, (_, i) => `  let b${i} = ${i}`),
+    "}",
+    "",
+  ].join("\n");
+  const root = tree(t, { "pion/station/packages/smoke/src/main.pion": body });
+  const git = (...a: string[]) => {
+    const r = spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-q", "-m", "base");
+
+  // Extract smoke/src/main.pion into reader_cli/src/reader_cli.pion and leave a small delegating stub.
+  const extracted = join(root, "pion/station/packages/reader_cli/src/reader_cli.pion");
+  mkdirSync(dirname(extracted), { recursive: true });
+  writeFileSync(extracted, body);
+  writeFileSync(join(root, "pion/station/packages/smoke/src/main.pion"), "fn main() -> Unit { run_reader_cli() }\n");
+  const movedRatchet = ratchetOf(root);
+  delete movedRatchet.prod_test_hooks["pion/station/packages/smoke/src/main.pion"];
+  movedRatchet.prod_test_hooks["pion/station/packages/reader_cli/src/reader_cli.pion"] = 2;
+  writeFileSync(join(root, RATCHET), JSON.stringify(movedRatchet, null, 2) + "\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "extract");
+
+  const ok = run(root, "--base", "HEAD~1");
+  assert.equal(ok.code, 0, ok.out);
+
+  // Copying/duplicating hooks across both old and new files must be refused (total 3 > base 2).
+  writeFileSync(join(root, "pion/station/packages/smoke/src/main.pion"), "fn run_smoke_extra() -> Unit {}\n");
+  const dupRatchet = ratchetOf(root);
+  dupRatchet.prod_test_hooks["pion/station/packages/smoke/src/main.pion"] = 1;
+  writeFileSync(join(root, RATCHET), JSON.stringify(dupRatchet, null, 2) + "\n");
+  const dup = run(root, "--base", "HEAD~1");
+  assert.equal(dup.code, 1, dup.out);
+  assert.match(dup.out, /moved from .*smoke\/src\/main\.pion raised from 2 to 3/);
+
+  // Raising hook count in the extracted file itself must also be refused (3 > base 2).
+  writeFileSync(join(root, "pion/station/packages/smoke/src/main.pion"), "fn main() -> Unit { run_reader_cli() }\n");
+  writeFileSync(extracted, body + "fn run_smoke_c() -> Unit {}\n");
+  const grownRatchet = ratchetOf(root);
+  delete grownRatchet.prod_test_hooks["pion/station/packages/smoke/src/main.pion"];
+  grownRatchet.prod_test_hooks["pion/station/packages/reader_cli/src/reader_cli.pion"] = 3;
+  writeFileSync(join(root, RATCHET), JSON.stringify(grownRatchet, null, 2) + "\n");
+  const grown = run(root, "--base", "HEAD~1");
+  assert.equal(grown.code, 1, grown.out);
+  assert.match(grown.out, /moved from .*smoke\/src\/main\.pion raised from 2 to 3/);
+});

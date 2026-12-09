@@ -1,6 +1,7 @@
 // What a station tells its members' devices of the locks, on their event streams (GET /events): `lock`, the head of a
 // workspace's lock moved (`{workspace, head}`, to that workspace's members), and `person`, a person's own lock's did
-// (`{genesis, length}`, to that person's devices): on, or to another branch the fork choice gives
+// (`{genesis, length, head}`, `head` the hash of its last entry, to that person's devices: one whose pinned chain has
+// that genesis, length and head reads nothing): on, or to another branch the fork choice gives
 // (cloud/log-keep.ts). Where a workspace's chain moved to its people's logs, `lock` is told also each time the state in
 // force there changes (a member's log moved, a body came: Cloud `forceWord`), its head the chain's as before. A device
 // reads the lock of the station when told, as it reads anything it is told changed; it does not ask the cloud (the
@@ -9,6 +10,8 @@ import type { Cloud } from "../cloud/state.ts";
 import type { To } from "../api/events.ts";
 import type { PersonChains } from "./person-chains.ts";
 import { subOf } from "./person-chains.ts";
+import { hashOf } from "../../../shared/log-keep.ts";
+import type { Entry } from "../../../shared/lock.ts";
 import { lockHead } from "./serve.ts";
 
 export type Tell = (event: string, data: unknown, of: string, to: To) => void;
@@ -32,7 +35,7 @@ export function tellLocks(cloud: Cloud, chains: PersonChains, tell: Tell): () =>
   const unlistenChains = chains.listen((genesis) => {
     const chain = chains.kept(genesis);
     const sub = chain === null ? null : subOf(chain);
-    if (chain !== null && sub !== null) tell("person", { genesis, length: chain.length }, `person\0${genesis}`, { subs: [sub] });
+    if (chain !== null && chain.length > 0 && sub !== null) tell("person", { genesis, length: chain.length, head: hashOf(chain[chain.length - 1] as Entry) }, `person\0${genesis}`, { subs: [sub] });
   });
   return () => {
     unlistenCloud();

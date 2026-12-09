@@ -1,0 +1,851 @@
+///| Parity tests for station/test/remote-budget.test.ts.
+/// Exercises real `RemoteCtx::expire_k` (500-item `jobsEnds` batching, incoming + outgoing expiry)
+/// and `RemoteCtx::budget_k` (mirror-first eviction, oldest-unused room, running/recent preservation, zero-freed re-check).
+
+import "base_codec"
+import "effect"
+import "sessions_core"
+
+fn rbp_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("remote-budget parity failed: " + msg)
+  }
+}
+
+fn rbp_pump_with_mtimes(
+  host : sessions_core::SessionHost,
+  gen : sessions_core::HubGen,
+  mem : sessions_core::MemHostTransport,
+  fs : MemFs,
+  cur : PumpCursor,
+  mtimes : Map[String, Double],
+  rpc : (String, Array[base_codec::Json]) -> base_codec::Json,
+) -> Unit {
+  let mut rounds = 0
+  while rounds < 500 {
+    rounds = rounds + 1
+    host.tick()
+    let mut progressed = false
+    while cur.shell_cursor < mem.shell_calls.length() {
+      let call = mem.shell_calls[cur.shell_cursor]
+      cur.shell_cursor = cur.shell_cursor + 1
+      let (json, err) = if call.op == "fs.lstat" || call.op == "fs.meta" {
+        let a_json = match sessions_core::parse_json_strict(call.json) {
+          Ok(v) => v
+          Err(_) => base_codec::json_null()
+        }
+        let p = sessions_core::text_of(a_json, "path")
+        match mtimes.get(p) {
+          Some(mt) => {
+            let is_f = fs.files.contains(p)
+            let is_d = fs.dirs.contains(p)
+            if is_f || is_d {
+              (
+                base_codec::json_stringify(
+                  base_codec::json_obj([
+                    ("kind", sessions_core::jstr(if is_d { "dir" } else { "file" })),
+                    ("mtimeMs", sessions_core::jnum(mt)),
+                    ("size", sessions_core::jint(1)),
+                  ]),
+                ),
+                "",
+              )
+            } else {
+              fs.handle_shell(call)
+            }
+          }
+          None => fs.handle_shell(call)
+        }
+      } else {
+        fs.handle_shell(call)
+      }
+      host.dispatch_event(
+        host_shim::HostEvent::ShellDone(host_shim::ShellDone::{
+          id: call.id,
+          error: err,
+          json: json,
+          bytes: None,
+        }),
+      )
+      progressed = true
+    }
+    while cur.stdout_cursor < mem.stdout_lines.length() {
+      let line = mem.stdout_lines[cur.stdout_cursor]
+      cur.stdout_cursor = cur.stdout_cursor + 1
+      match sessions_core::parse_json_strict(line) {
+        Ok(msg) => {
+          match sessions_core::jget(msg, "rpc") {
+            Some(base_codec::Json::Num(id_f, _)) => {
+              let f = sessions_core::text_of(msg, "fn")
+              let args = match sessions_core::field_of(msg, "args") {
+                base_codec::Json::Arr(a) => a
+                _ => []
+              }
+              let reply_v = rpc(f, args)
+              gen.handle_answer(host, id_f.to_int(), base_codec::json_obj([("value", reply_v)]))
+              progressed = true
+            }
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if !progressed && host.rt.idle() {
+      break
+    }
+  }
+}
+
+fn rbp_run_expire(
+  host : sessions_core::SessionHost,
+  gen : sessions_core::HubGen,
+  mem : sessions_core::MemHostTransport,
+  fs : MemFs,
+  cur : PumpCursor,
+  ctx : RemoteCtx,
+  now : Double,
+  mtimes : Map[String, Double],
+  rpc : (String, Array[base_codec::Json]) -> base_codec::Json,
+) -> Int {
+  let out : Array[Option[Int]] = [None]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.expire_k(now, fn(ex : effect::Exit[Int]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(n) => out[0] = Some(n)
+        effect::Exit::Failed(e) => panic("expire_k failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("expire_k interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let mut rounds = 0
+  while out[0] is None && rounds < 30 {
+    rounds = rounds + 1
+    rbp_pump_with_mtimes(host, gen, mem, fs, cur, mtimes, rpc)
+  }
+  match out[0] {
+    Some(n) => n
+    None => panic("expire_k produced no result")
+  }
+}
+
+test "remote-budget parity: expire_k batches 550 incoming dirs as [500, 50] via jobsEnds without getJob" {
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let gen = sessions_core::HubGen::new(host, 1)
+  let state = RemoteState::new_with_fmt(test_fmt_num)
+  state.root = "/data/remote"
+  let fs = MemFs::new("/")
+  let cur = PumpCursor::new()
+  let dirsync = make_fake_dirsync(Map::new(), Map::new(), [])
+  let ctx = RemoteCtx::new(host, gen, "/", state, sessions_core::SessionDispatch::stub(), dirsync)
+
+  let now = 1_800_000_000_000.0
+  let expired_at = now - TASKS_KEPT_MS - 60_000.0
+  let kept_at = now - 60_000.0
+  let ends_map : Map[String, base_codec::Json] = Map::new()
+  for i in 0..<550 {
+    let name = "task" + i.to_string()
+    let dir = "/data/remote/incoming/" + name
+    fs.add_file(dir + "/task.json", "{}")
+    let ended = if i < 10 { expired_at } else { kept_at }
+    ends_map.set(
+      "remote_" + name,
+      base_codec::json_obj([("state", sessions_core::jstr("exited")), ("endedAt", sessions_core::jnum(ended))]),
+    )
+  }
+
+  let get_job_calls = [0]
+  let batch_sizes : Array[Int] = []
+  let rpc = fn(f : String, args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "store.jobsUp" {
+      base_codec::json_arr([])
+    } else if f == "store.getJob" {
+      get_job_calls[0] = get_job_calls[0] + 1
+      base_codec::json_null()
+    } else if f == "store.jobsEnds" {
+      let ids = match args[0] {
+        base_codec::Json::Arr(a) => a
+        _ => []
+      }
+      batch_sizes.push(ids.length())
+      let pairs : Array[(String, base_codec::Json)] = []
+      for i in 0..<ids.length() {
+        let id = sessions_core::str_of(Some(ids[i])).unwrap_or("")
+        match ends_map.get(id) {
+          Some(v) => pairs.push((id, v))
+          None => ()
+        }
+      }
+      base_codec::json_obj(pairs)
+    } else {
+      base_codec::json_null()
+    }
+  }
+
+  let gone = rbp_run_expire(host, gen, mem, fs, cur, ctx, now, Map::new(), rpc)
+  rbp_must(gone == 10, "expected gone == 10, got " + gone.to_string())
+  rbp_must(get_job_calls[0] == 0, "expire must use jobsEnds, never per-dir getJob")
+  rbp_must(batch_sizes.length() == 2, "expected 2 batches, got " + batch_sizes.length().to_string())
+  let hi = if batch_sizes[0] >= batch_sizes[1] { batch_sizes[0] } else { batch_sizes[1] }
+  let lo = if batch_sizes[0] >= batch_sizes[1] { batch_sizes[1] } else { batch_sizes[0] }
+  rbp_must(hi == 500 && lo == 50, "expected batch sizes [500, 50], got [" + hi.to_string() + ", " + lo.to_string() + "]")
+  for i in 0..<10 {
+    rbp_must(!fs.files.contains("/data/remote/incoming/task" + i.to_string() + "/task.json"), "expired task" + i.to_string() + " removed")
+  }
+  for i in 10..<550 {
+    rbp_must(fs.files.contains("/data/remote/incoming/task" + i.to_string() + "/task.json"), "kept task" + i.to_string() + " preserved")
+  }
+}
+
+test "remote-budget parity: expire_k batches 520 incoming dirs as [500, 20] and handles outgoing delivered vs untold" {
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let gen = sessions_core::HubGen::new(host, 1)
+  let state = RemoteState::new_with_fmt(test_fmt_num)
+  state.root = "/data/remote"
+  let fs = MemFs::new("/")
+  let cur = PumpCursor::new()
+  let dirsync = make_fake_dirsync(Map::new(), Map::new(), [])
+  let ctx = RemoteCtx::new(host, gen, "/", state, sessions_core::SessionDispatch::stub(), dirsync)
+
+  let now = 1_800_000_000_000.0
+  let expired_at = now - TASKS_KEPT_MS - 60_000.0
+  let kept_at = now - 60_000.0
+  let ends_map : Map[String, base_codec::Json] = Map::new()
+  for i in 0..<520 {
+    let name = "t" + i.to_string()
+    fs.add_file("/data/remote/incoming/" + name + "/task.json", "{}")
+    let is_live = i == 519
+    let ended = if i < 5 { expired_at } else { kept_at }
+    if is_live {
+      ends_map.set("remote_" + name, base_codec::json_obj([("state", sessions_core::jstr("running")), ("endedAt", base_codec::json_null())]))
+    } else {
+      ends_map.set("remote_" + name, base_codec::json_obj([("state", sessions_core::jstr("exited")), ("endedAt", sessions_core::jnum(ended))]))
+    }
+  }
+  let mtimes : Map[String, Double] = Map::new()
+  let long_ago = now - TASKS_KEPT_MS - 60_000.0
+  // Unrecorded old incoming dir ("gone"): absent from store.jobsEnds, removed by lstat mtime
+  let gone_name = "t_gone"
+  fs.add_file("/data/remote/incoming/" + gone_name + "/task.json", "{}")
+  mtimes.set("/data/remote/incoming/" + gone_name + "/task.json", long_ago)
+  mtimes.set("/data/remote/incoming/" + gone_name, long_ago)
+
+  // Outgoing receipts: told (old + delivered -> deleted), untold (old + !delivered -> kept), fresh (recent + delivered -> kept)
+  fs.add_file("/data/remote/outgoing/told.json", "{\"workspace\":\"ws\",\"session\":\"s\",\"station\":\"peer-a\",\"key\":\"told\",\"delivered\":true}")
+  mtimes.set("/data/remote/outgoing/told.json", long_ago)
+  fs.add_file("/data/remote/outgoing/untold.json", "{\"workspace\":\"ws\",\"session\":\"s\",\"station\":\"peer-a\",\"key\":\"untold\",\"delivered\":false}")
+  mtimes.set("/data/remote/outgoing/untold.json", long_ago)
+  fs.add_file("/data/remote/outgoing/fresh.json", "{\"workspace\":\"ws\",\"session\":\"s\",\"station\":\"peer-a\",\"key\":\"fresh\",\"delivered\":true}")
+  mtimes.set("/data/remote/outgoing/fresh.json", now)
+
+  let batch_sizes : Array[Int] = []
+  let rpc = fn(f : String, args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "store.jobsUp" {
+      base_codec::json_arr([])
+    } else if f == "store.jobsEnds" {
+      let ids = match args[0] {
+        base_codec::Json::Arr(a) => a
+        _ => []
+      }
+      batch_sizes.push(ids.length())
+      let pairs : Array[(String, base_codec::Json)] = []
+      for i in 0..<ids.length() {
+        let id = sessions_core::str_of(Some(ids[i])).unwrap_or("")
+        match ends_map.get(id) {
+          Some(v) => pairs.push((id, v))
+          None => ()
+        }
+      }
+      base_codec::json_obj(pairs)
+    } else {
+      base_codec::json_null()
+    }
+  }
+
+  let gone = rbp_run_expire(host, gen, mem, fs, cur, ctx, now, mtimes, rpc)
+  rbp_must(gone == 7, "expected 5 expired incoming + 1 unrecorded old incoming + 1 delivered outgoing = 7, got " + gone.to_string())
+  rbp_must(batch_sizes.length() == 2, "expected 2 batches for 521 dirs")
+  let hi = if batch_sizes[0] >= batch_sizes[1] { batch_sizes[0] } else { batch_sizes[1] }
+  let lo = if batch_sizes[0] >= batch_sizes[1] { batch_sizes[1] } else { batch_sizes[0] }
+  rbp_must(hi == 500 && lo == 21, "expected [500, 21], got [" + hi.to_string() + ", " + lo.to_string() + "]")
+  rbp_must(!fs.files.contains("/data/remote/incoming/" + gone_name + "/task.json"), "unrecorded old incoming dir removed via lstat")
+  rbp_must(!fs.files.contains("/data/remote/outgoing/told.json"), "old delivered outgoing removed")
+  rbp_must(fs.files.contains("/data/remote/outgoing/untold.json"), "old untold outgoing preserved")
+  rbp_must(fs.files.contains("/data/remote/outgoing/fresh.json"), "recent delivered outgoing preserved")
+  rbp_must(fs.files.contains("/data/remote/incoming/t519/task.json"), "running incoming task preserved")
+  rbp_must(fs.files.contains("/data/remote/incoming/t10/task.json"), "lately ended incoming task preserved initially")
+
+  // Second round a week after lately ended: lately ended tasks go, running t519 stays
+  let week_later = kept_at + TASKS_KEPT_MS + 1.0
+  let gone2 = rbp_run_expire(host, gen, mem, fs, cur, ctx, week_later, mtimes, rpc)
+  rbp_must(gone2 == 514, "week later expires remaining 514 ended incoming dirs (519-5), got " + gone2.to_string())
+  rbp_must(!fs.files.contains("/data/remote/incoming/t10/task.json"), "lately ended task expired on second round")
+  rbp_must(fs.files.contains("/data/remote/incoming/t519/task.json"), "running incoming task still preserved after a week")
+}
+
+test "remote-budget parity: budget_k evicts oldest unused room while keeping running and recent rooms" {
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let gen = sessions_core::HubGen::new(host, 1)
+  let state = RemoteState::new_with_fmt(test_fmt_num)
+  state.root = "/data/remote"
+  let fs = MemFs::new("/")
+  let cur = PumpCursor::new()
+  let dirsync = make_fake_dirsync(Map::new(), Map::new(), [])
+  let ctx = RemoteCtx::new(host, gen, "/", state, sessions_core::SessionDispatch::stub(), dirsync)
+
+  let now = 1_800_000_000_000.0
+  let mib = 1024.0 * 1024.0
+  let h_old = ctx.rhash(base_codec::json_arr([sessions_core::jstr("ws"), sessions_core::jstr("peer-a"), sessions_core::jstr("old")]))
+  let h_older = ctx.rhash(base_codec::json_arr([sessions_core::jstr("ws"), sessions_core::jstr("peer-a"), sessions_core::jstr("older")]))
+  let h_recent = ctx.rhash(base_codec::json_arr([sessions_core::jstr("ws"), sessions_core::jstr("peer-a"), sessions_core::jstr("recent")]))
+
+  let dir_old = "/data/remote/sessions/" + h_old
+  let dir_older = "/data/remote/sessions/" + h_older
+  let dir_recent = "/data/remote/sessions/" + h_recent
+  fs.add_file(dir_old + "/session.json", "{\"workspace\":\"ws\",\"station\":\"peer-a\",\"session\":\"old\",\"seen\":" + (now - 3.0 * 86_400_000.0).to_int64().to_string() + "}")
+  fs.add_file(dir_older + "/session.json", "{\"workspace\":\"ws\",\"station\":\"peer-a\",\"session\":\"older\",\"seen\":" + (now - 5.0 * 86_400_000.0).to_int64().to_string() + "}")
+  fs.add_file(dir_recent + "/session.json", "{\"workspace\":\"ws\",\"station\":\"peer-a\",\"session\":\"recent\",\"seen\":" + (now - ROOM_RECENT_MS / 2.0).to_int64().to_string() + "}")
+
+  // Task running in "older"
+  let task_h = ctx.rhash(base_codec::json_arr([sessions_core::jstr("ws"), sessions_core::jstr("peer-a"), sessions_core::jstr("older"), sessions_core::jstr("k")]))
+  fs.add_file("/data/remote/incoming/" + task_h + "/task.json", "{\"workspace\":\"ws\",\"station\":\"peer-a\",\"session\":\"older\",\"key\":\"k\",\"layout\":\"session\",\"spec\":{\"command\":\"x\"}}")
+
+  let removed_rooms : Array[String] = []
+  let removed_set : Map[String, Bool] = Map::new()
+  let rpc = fn(f : String, args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "node.diskLow" {
+      sessions_core::jbool(false)
+    } else if f == "node.roomInfo" {
+      let p = sessions_core::str_of(Some(args[0])).unwrap_or("")
+      if removed_set.contains(p) {
+        base_codec::json_obj([("bytes", sessions_core::jnum(0.0))])
+      } else if p == dir_old {
+        base_codec::json_obj([("bytes", sessions_core::jnum(4.0 * mib)), ("seenAt", sessions_core::jnum(now - 3.0 * 86_400_000.0))])
+      } else if p == dir_older {
+        base_codec::json_obj([("bytes", sessions_core::jnum(2.0 * mib)), ("seenAt", sessions_core::jnum(now - 5.0 * 86_400_000.0))])
+      } else if p == dir_recent {
+        base_codec::json_obj([("bytes", sessions_core::jnum(2.0 * mib)), ("seenAt", sessions_core::jnum(now - ROOM_RECENT_MS / 2.0))])
+      } else {
+        base_codec::json_obj([("bytes", sessions_core::jnum(0.0))])
+      }
+    } else if f == "store.jobsRunning" || f == "store.jobsUp" {
+      base_codec::json_arr([
+        base_codec::json_obj([("id", sessions_core::jstr("remote_" + task_h)), ("state", sessions_core::jstr("running"))]),
+      ])
+    } else if f == "store.jobsEnds" {
+      let arr = match args[0] { base_codec::Json::Arr(a) => a; _ => [] }
+      let pairs : Array[(String, base_codec::Json)] = []
+      let run_id = "remote_" + task_h
+      for i in 0..<arr.length() {
+        if sessions_core::str_of(Some(arr[i])).unwrap_or("") == run_id {
+          pairs.push((run_id, base_codec::json_obj([("state", sessions_core::jstr("running")), ("endedAt", base_codec::json_null())])))
+        }
+      }
+      base_codec::json_obj(pairs)
+    } else if f == "node.closeRoom" {
+      let rdir = sessions_core::str_of(Some(args[0])).unwrap_or("")
+      let gone = rdir + ".gone-12345678"
+      removed_set.set(rdir, true)
+      fs.remove_path(rdir, true)
+      base_codec::json_obj([("room", sessions_core::jstr(gone))])
+    } else if f == "node.removeTask" {
+      let p = sessions_core::str_of(Some(args[0])).unwrap_or("")
+      removed_rooms.push(p)
+      base_codec::json_null()
+    } else {
+      base_codec::json_null()
+    }
+  }
+
+  let run_budget = fn(limit : Double) -> Double {
+    let out : Array[Option[Double]] = [None]
+    fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      ctx.budget_k(now, limit, fn(ex : effect::Exit[Double]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(n) => out[0] = Some(n)
+          effect::Exit::Failed(e) => panic("budget_k failed: " + sessions_core::error_message(e))
+          effect::Exit::Interrupted => panic("budget_k interrupted")
+        }
+        fk(effect::Exit::Succeeded(()))
+      })
+    })
+    let mut rounds = 0
+    while out[0] is None && rounds < 20 {
+      rounds = rounds + 1
+      pump_all(host, gen, mem, fs, cur, rpc)
+    }
+    match out[0] {
+      Some(v) => v
+      None => panic("budget_k produced no result")
+    }
+  }
+
+  let freed1 = run_budget(4.5 * mib)
+  rbp_must(freed1 >= 4.0 * mib, "expected freed >= 4 MiB, got " + freed1.to_string())
+  rbp_must(removed_rooms.length() == 1 && removed_rooms[0].starts_with(dir_old), "only old unused room evicted")
+  rbp_must(fs.files.contains(dir_older + "/session.json"), "running room older stays")
+  rbp_must(fs.files.contains(dir_recent + "/session.json"), "recent room stays")
+  let freed2 = run_budget(4.5 * mib)
+  rbp_must(freed2 == 0.0, "within budget: second call frees 0, got " + freed2.to_string())
+  // Over budget (1 MiB) when only running + recent rooms remain: still frees 0 and preserves both
+  let freed3 = run_budget(1.0 * mib)
+  rbp_must(freed3 == 0.0, "only running + recent rooms over 1 MiB budget frees 0, got " + freed3.to_string())
+  rbp_must(fs.files.contains(dir_older + "/session.json"), "running room still stays under tight 1 MiB budget")
+  rbp_must(fs.files.contains(dir_recent + "/session.json"), "recent room still stays under tight 1 MiB budget")
+}
+
+test "remote-budget parity: mirrors_of_k, slot_busy_reason_k, room_has_exclusive_lease_k and revoke_k batch via jobsEnds with zero getJob" {
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let gen = sessions_core::HubGen::new(host, 1)
+  let fs = MemFs::new("/")
+  let stopped_jobs : Array[String] = []
+  let base_disp = sessions_core::SessionDispatch::stub()
+  let dispatch = sessions_core::SessionDispatch::{
+    mirror_actor: base_disp.mirror_actor,
+    live_event: base_disp.live_event,
+    live_end: base_disp.live_end,
+    live_called: base_disp.live_called,
+    jobs_called_k: fn(op : String, args : Array[base_codec::Json], k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+      if op == "stop" {
+        match sessions_core::str_of(Some(args[0])) {
+          Some(id) => stopped_jobs.push(id)
+          None => ()
+        }
+      }
+      k(effect::Exit::Succeeded(base_codec::json_null()))
+    },
+    jstore_get_job_k: base_disp.jstore_get_job_k,
+    remote_called_k: base_disp.remote_called_k,
+    remote_changed_k: base_disp.remote_changed_k,
+    queue_of_locked_k: base_disp.queue_of_locked_k,
+    agents_told: base_disp.agents_told,
+    agents_take: base_disp.agents_take,
+    handle_due: base_disp.handle_due,
+    is_stub: base_disp.is_stub,
+  }
+  let state = RemoteState::new_with_fmt(test_fmt_num)
+  state.root = "/data/remote"
+  let dirsync = make_fake_dirsync(Map::new(), Map::new(), [])
+  let ctx = RemoteCtx::new(host, gen, "/", state, dispatch, dirsync)
+  let cur = PumpCursor::new()
+  let now = 2_000_000_000.0
+  let ws = "ws"
+  let peer = "peer-a"
+  let sess = "sess-1"
+  let room = ctx.room(ws, peer, sess)
+
+  // Three mirrors in one room: m-run (running task), m-uncol (exited safe uncollected task), m-idle (exited collected task + unstarted recent upload slot).
+  fs.add_dir(room + "/work")
+  fs.add_dir(room + "/mirrors")
+  fs.add_file(room + "/mirrors/m-run.json", "{\"dir\":\"/repo/a\"}")
+  fs.add_file(room + "/mirrors/m-uncol.json", "{\"dir\":\"/repo/b\"}")
+  fs.add_file(room + "/mirrors/m-idle.json", "{\"dir\":\"/repo/c\"}")
+  fs.add_dir(room + "/slots")
+  fs.add_file(
+    room + "/slots/m-idle.json",
+    "{\"pool\":\"p1\",\"gen\":1,\"ownerKey\":\"k-up\",\"ownerDir\":\"/repo/c\",\"assignedAt\":" + (now - 1000.0).to_int64().to_string() + ",\"uploadAt\":" + (now - 1000.0).to_int64().to_string() + "}",
+  )
+
+  let add_task = fn(key : String, mirror : String, safe : Bool, collected : Bool) -> String {
+    let tid = ctx.rhash(base_codec::json_arr([sessions_core::jstr(ws), sessions_core::jstr(peer), sessions_core::jstr(sess), sessions_core::jstr(key)]))
+    let s_str = if safe { "true" } else { "false" }
+    let c_str = if collected { "true" } else { "false" }
+    fs.add_file(
+      "/data/remote/incoming/" + tid + "/task.json",
+      "{\"workspace\":\"" + ws + "\",\"station\":\"" + peer + "\",\"session\":\"" + sess + "\",\"key\":\"" + key + "\",\"mirror\":\"" + mirror + "\",\"safe\":" + s_str + ",\"collected\":" + c_str + "}",
+    )
+    "remote_" + tid
+  }
+
+  let id_run = add_task("k-run", "m-run", false, false)
+  let id_uncol = add_task("k-uncol", "m-uncol", true, false)
+  let id_done = add_task("k-done", "m-idle", false, true)
+  let _id_up = add_task("k-up", "m-idle", false, false)
+  // Non-mirror task in the same room must be skipped by mirrors_of_k (zero wasted jobsEnds lookups).
+  let plain_tid = ctx.rhash(base_codec::json_arr([sessions_core::jstr(ws), sessions_core::jstr(peer), sessions_core::jstr(sess), sessions_core::jstr("k-plain")]))
+  fs.add_file(
+    "/data/remote/incoming/" + plain_tid + "/task.json",
+    "{\"workspace\":\"" + ws + "\",\"station\":\"" + peer + "\",\"session\":\"" + sess + "\",\"key\":\"k-plain\"}",
+  )
+
+  let ends_by_id : Map[String, base_codec::Json] = Map::new()
+  ends_by_id.set(id_run, base_codec::json_obj([("state", sessions_core::jstr("running")), ("endedAt", base_codec::json_null())]))
+  ends_by_id.set(id_uncol, base_codec::json_obj([("state", sessions_core::jstr("exited")), ("endedAt", sessions_core::jnum(now - 5000.0))]))
+  ends_by_id.set(id_done, base_codec::json_obj([("state", sessions_core::jstr("exited")), ("endedAt", sessions_core::jnum(now - 2000.0))]))
+
+  let get_job_calls : Array[Int] = [0]
+  let batch_sizes : Array[Int] = []
+  let batch_interactive : Array[Bool] = []
+  let rpc = fn(f : String, args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "store.getJob" {
+      get_job_calls[0] = get_job_calls[0] + 1
+      base_codec::json_null()
+    } else if f == "store.jobsEnds" {
+      let arr = match args[0] { base_codec::Json::Arr(a) => a; _ => [] }
+      batch_sizes.push(arr.length())
+      let is_inter = args.length() >= 2 && (match args[1] { base_codec::Json::Bool(true) => true; _ => false })
+      batch_interactive.push(is_inter)
+      let pairs : Array[(String, base_codec::Json)] = []
+      for i in 0..<arr.length() {
+        let jid = sessions_core::str_of(Some(arr[i])).unwrap_or("")
+        match ends_by_id.get(jid) {
+          Some(v) => pairs.push((jid, v))
+          None => ()
+        }
+      }
+      base_codec::json_obj(pairs)
+    } else {
+      base_codec::json_null()
+    }
+  }
+
+  // 1. Background mirrors_of_k loads tasks + jobsEnds ONCE across all 3 mirrors (no O(M*N) getJob loop) with background priority.
+  let mirrors_out : Array[Option[Array[MirrorUse]]] = [None]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.mirrors_of_k(ws, peer, sess, now, false, fn(ex : effect::Exit[Array[MirrorUse]]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(v) => mirrors_out[0] = Some(v)
+        effect::Exit::Failed(e) => panic("mirrors_of_k failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("mirrors_of_k interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  pump_all(host, gen, mem, fs, cur, rpc)
+  let ms = match mirrors_out[0] { Some(v) => v; None => panic("mirrors_of_k produced no result") }
+  rbp_must(get_job_calls[0] == 0, "mirrors_of_k must never call store.getJob")
+  rbp_must(batch_sizes.length() == 1 && batch_sizes[0] == 4, "mirrors_of_k must make 1 batched jobsEnds call for 4 tasks, got " + batch_sizes.length().to_string())
+  rbp_must(batch_interactive.length() == 1 && !batch_interactive[0], "background mirrors_of_k must use background priority")
+  rbp_must(ms.length() == 3, "expected 3 mirrors")
+  for i in 0..<ms.length() {
+    rbp_must(ms[i].busy, "expected mirror " + ms[i].name + " to be busy (running / uncollected / upload lease)")
+  }
+
+  // 1b. Foreground manual `task.mirrors` and `task.clean` call mirrors_of_k with interactive=true (args[1] == true).
+  fs.add_file(room + "/session.json", "{\"workspace\":\"" + ws + "\",\"station\":\"" + peer + "\",\"session\":\"" + sess + "\",\"seen\":" + now.to_int64().to_string() + "}")
+  batch_sizes.clear()
+  batch_interactive.clear()
+  let tm_out : Array[Option[base_codec::Json]] = [None]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.remote_called_k(
+      "handle",
+      [
+        sessions_core::jstr(ws),
+        sessions_core::jstr(peer),
+        base_codec::json_obj([("method", sessions_core::jstr("task.mirrors")), ("session", sessions_core::jstr(sess))]),
+      ],
+      fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(v) => tm_out[0] = Some(v)
+          effect::Exit::Failed(e) => panic("task.mirrors failed: " + sessions_core::error_message(e))
+          effect::Exit::Interrupted => panic("task.mirrors interrupted")
+        }
+        fk(effect::Exit::Succeeded(()))
+      },
+    )
+  })
+  pump_all(host, gen, mem, fs, cur, rpc)
+  rbp_must(tm_out[0] is Some(_), "task.mirrors returned result")
+  rbp_must(batch_interactive.length() == 1 && batch_interactive[0], "manual task.mirrors must send interactive=true jobsEnds RPC")
+
+  batch_sizes.clear()
+  batch_interactive.clear()
+  let tc_out : Array[Option[base_codec::Json]] = [None]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.remote_called_k(
+      "handle",
+      [
+        sessions_core::jstr(ws),
+        sessions_core::jstr(peer),
+        base_codec::json_obj([
+          ("method", sessions_core::jstr("task.clean")),
+          ("session", sessions_core::jstr(sess)),
+          ("mirror", sessions_core::jstr("no-such-mirror")),
+        ]),
+      ],
+      fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(v) => tc_out[0] = Some(v)
+          effect::Exit::Failed(e) => panic("task.clean failed: " + sessions_core::error_message(e))
+          effect::Exit::Interrupted => panic("task.clean interrupted")
+        }
+        fk(effect::Exit::Succeeded(()))
+      },
+    )
+  })
+  pump_all(host, gen, mem, fs, cur, rpc)
+  rbp_must(tc_out[0] is Some(_), "task.clean returned result")
+  rbp_must(batch_interactive.length() == 1 && batch_interactive[0], "manual task.clean must send interactive=true jobsEnds RPC")
+
+  // 2. room_has_exclusive_lease_k makes 1 jobsEnds call and detects active/slot lease without getJob.
+  batch_sizes.clear()
+  batch_interactive.clear()
+  ends_by_id.set(id_run, base_codec::json_obj([("state", sessions_core::jstr("exited")), ("endedAt", sessions_core::jnum(now - 9000.0))]))
+  ends_by_id.set(id_uncol, base_codec::json_obj([("state", sessions_core::jstr("exited")), ("endedAt", sessions_core::jnum(now - 9000.0))]))
+  // Mark k-uncol collected so only m-idle's unstarted upload slot holds the exclusive lease.
+  let uncol_tid = id_uncol.slice(7, id_uncol.length())
+  fs.add_file(
+    "/data/remote/incoming/" + uncol_tid + "/task.json",
+    "{\"workspace\":\"" + ws + "\",\"station\":\"" + peer + "\",\"session\":\"" + sess + "\",\"key\":\"k-uncol\",\"mirror\":\"m-uncol\",\"safe\":true,\"collected\":true}",
+  )
+  let lease_out : Array[Option[Bool]] = [None]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.room_has_exclusive_lease_k(ws, peer, sess, now, fn(ex : effect::Exit[Bool]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(v) => lease_out[0] = Some(v)
+        effect::Exit::Failed(e) => panic("room_has_exclusive_lease_k failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("room_has_exclusive_lease_k interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  pump_all(host, gen, mem, fs, cur, rpc)
+  rbp_must(lease_out[0] == Some(true), "unstarted upload slot must keep exclusive room lease")
+  rbp_must(get_job_calls[0] == 0, "room_has_exclusive_lease_k must never call store.getJob")
+  rbp_must(batch_sizes.length() == 1 && batch_sizes[0] == 5, "room_has_exclusive_lease_k must reuse single jobsEnds batch for all 5 room tasks")
+  rbp_must(batch_interactive.length() == 1 && !batch_interactive[0], "room_has_exclusive_lease_k must use background priority")
+
+  // 3. slot_busy_reason_k reports upload lease for another requester via 1 interactive batched jobsEnds call.
+  batch_sizes.clear()
+  batch_interactive.clear()
+  let reason_out : Array[Option[Option[String]]] = [None]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.slot_busy_reason_k(ws, peer, sess, "m-idle", "other-req", "/repo/other", now, true, fn(ex : effect::Exit[Option[String]]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(v) => reason_out[0] = Some(v)
+        effect::Exit::Failed(e) => panic("slot_busy_reason_k failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("slot_busy_reason_k interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  pump_all(host, gen, mem, fs, cur, rpc)
+  match reason_out[0] {
+    Some(Some(msg)) => rbp_must(msg.contains("uploaded inputs"), "expected upload lease reason, got: " + msg)
+    _ => panic("expected busy reason for m-idle upload lease")
+  }
+  rbp_must(get_job_calls[0] == 0, "slot_busy_reason_k must never call store.getJob")
+  rbp_must(batch_sizes.length() == 1, "slot_busy_reason_k must make 1 jobsEnds call")
+  rbp_must(batch_interactive.length() == 1 && batch_interactive[0], "slot_busy_reason_k must use interactive priority")
+
+  // 3b. Non-object jobsEnds response (e.g., legacy array) must fail loudly rather than report idle.
+  let bad_shape_err : Array[Option[String]] = [None]
+  let bad_rpc = fn(f : String, _args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "store.jobsEnds" { base_codec::json_arr([]) } else { base_codec::json_null() }
+  }
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.slot_busy_reason_k(ws, peer, sess, "m-idle", "other-req", "/repo/other", now, true, fn(ex : effect::Exit[Option[String]]) -> Unit {
+      match ex {
+        effect::Exit::Failed(e) => bad_shape_err[0] = Some(sessions_core::error_message(e))
+        effect::Exit::Succeeded(_) => panic("non-object store.jobsEnds must fail, not succeed")
+        effect::Exit::Interrupted => panic("unexpected interrupt")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  pump_all(host, gen, mem, fs, cur, bad_rpc)
+  match bad_shape_err[0] {
+    Some(msg) => rbp_must(msg.contains("non-object"), "expected non-object protocol error, got: " + msg)
+    None => panic("expected error from non-object store.jobsEnds")
+  }
+
+  // 4. select_pool_mirror_k loads tasks + jobsEnds ONCE across multiple pool members (no O(M*N) getJob loop).
+  fs.add_file(
+    room + "/slots/m-run.json",
+    "{\"pool\":\"p1\",\"gen\":1,\"ownerKey\":\"k-run\",\"ownerDir\":\"/repo/a\",\"assignedAt\":" + (now - 5000.0).to_int64().to_string() + "}",
+  )
+  fs.add_file(
+    room + "/slots/m-uncol.json",
+    "{\"pool\":\"p1\",\"gen\":1,\"ownerKey\":\"k-uncol\",\"ownerDir\":\"/repo/b\",\"assignedAt\":" + (now - 5000.0).to_int64().to_string() + "}",
+  )
+  batch_sizes.clear()
+  batch_interactive.clear()
+  let pick_out : Array[Option[(String, Int)]] = [None]
+  fork_test(host, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.select_pool_mirror_k(ws, peer, sess, "/repo/new", "p1", "proj", "k-new", now, fn(ex : effect::Exit[(String, Int)]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(v) => pick_out[0] = Some(v)
+        effect::Exit::Failed(e) => panic("select_pool_mirror_k failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("select_pool_mirror_k interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  pump_all(host, gen, mem, fs, cur, rpc)
+  match pick_out[0] {
+    Some((chosen, _)) => rbp_must(chosen == "m-run" || chosen == "m-uncol", "expected idle pool mirror reuse, got " + chosen)
+    None => panic("select_pool_mirror_k produced no result")
+  }
+  rbp_must(get_job_calls[0] == 0, "select_pool_mirror_k must never call store.getJob")
+  rbp_must(batch_sizes.length() == 1 && batch_sizes[0] == 5, "select_pool_mirror_k must make 1 batched jobsEnds call across all pool members, got " + batch_sizes.length().to_string())
+  rbp_must(batch_interactive.length() == 1 && batch_interactive[0], "select_pool_mirror_k must use interactive priority")
+
+  // 5. revoke_k batches 520 unauthorized incoming tasks as [500, 20] via jobsEnds and stops only running ones.
+  let mem2 = sessions_core::MemHostTransport::new()
+  let host2 = sessions_core::SessionHost::for_test(mem2)
+  let gen2 = sessions_core::HubGen::new(host2, 1)
+  let fs2 = MemFs::new("/")
+  let state2 = RemoteState::new_with_fmt(test_fmt_num)
+  state2.root = "/data/remote"
+  let dirsync2 = make_fake_dirsync(Map::new(), Map::new(), [])
+  let ctx2 = RemoteCtx::new(host2, gen2, "/", state2, dispatch, dirsync2)
+  let cur2 = PumpCursor::new()
+  let rev_ends : Map[String, base_codec::Json] = Map::new()
+  for i in 0..<520 {
+    let name = "rev_" + i.to_string()
+    fs2.add_file("/data/remote/incoming/" + name + "/task.json", "{\"workspace\":\"ws\",\"station\":\"gone-peer\"}")
+    let st = if i == 5 || i == 510 { "running" } else { "exited" }
+    rev_ends.set("remote_" + name, base_codec::json_obj([("state", sessions_core::jstr(st)), ("endedAt", base_codec::json_null())]))
+  }
+  // Allowed peer task must be ignored.
+  fs2.add_file("/data/remote/incoming/rev_ok/task.json", "{\"workspace\":\"ws\",\"station\":\"kept-peer\"}")
+  rev_ends.set("remote_rev_ok", base_codec::json_obj([("state", sessions_core::jstr("running")), ("endedAt", base_codec::json_null())]))
+  let rev_batches : Array[Int] = []
+  let rev_get_jobs : Array[Int] = [0]
+  let rev_rpc = fn(f : String, args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "store.getJob" {
+      rev_get_jobs[0] = rev_get_jobs[0] + 1
+      base_codec::json_null()
+    } else if f == "store.jobsEnds" {
+      let arr = match args[0] { base_codec::Json::Arr(a) => a; _ => [] }
+      rev_batches.push(arr.length())
+      let pairs : Array[(String, base_codec::Json)] = []
+      for i in 0..<arr.length() {
+        let jid = sessions_core::str_of(Some(arr[i])).unwrap_or("")
+        match rev_ends.get(jid) {
+          Some(v) => pairs.push((jid, v))
+          None => ()
+        }
+      }
+      base_codec::json_obj(pairs)
+    } else {
+      base_codec::json_null()
+    }
+  }
+  let rev_done : Array[Bool] = [false]
+  let rosters = base_codec::json_arr([
+    base_codec::json_obj([("workspace", sessions_core::jstr("ws")), ("peers", base_codec::json_arr([sessions_core::jstr("kept-peer")]))]),
+  ])
+  fork_test(host2, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx2.revoke_k(rosters, true, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => rev_done[0] = true
+        effect::Exit::Failed(e) => panic("revoke_k failed: " + sessions_core::error_message(e))
+        effect::Exit::Interrupted => panic("revoke_k interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let mut rev_rounds = 0
+  while !rev_done[0] && rev_rounds < 10 {
+    rev_rounds = rev_rounds + 1
+    pump_all(host2, gen2, mem2, fs2, cur2, rev_rpc)
+  }
+  rbp_must(rev_done[0], "revoke_k finished")
+  rbp_must(rev_get_jobs[0] == 0, "revoke_k must never call store.getJob")
+  rbp_must(rev_batches.length() == 2 && rev_batches[0] == 500 && rev_batches[1] == 20, "revoke_k must batch 520 ids as [500, 20]")
+  rbp_must(stopped_jobs.length() == 2, "revoke_k must stop exactly 2 running unauthorized jobs, got " + stopped_jobs.length().to_string())
+
+  // 6. revoke_k stops running jobs from batch 1 even when batch 2's jobsEnds fails, and still propagates batch 2's error.
+  stopped_jobs.clear()
+  let mem3 = sessions_core::MemHostTransport::new()
+  let host3 = sessions_core::SessionHost::for_test(mem3)
+  let gen3 = sessions_core::HubGen::new(host3, 1)
+  let fs3 = MemFs::new("/")
+  let state3 = RemoteState::new_with_fmt(test_fmt_num)
+  state3.root = "/data/remote"
+  let dirsync3 = make_fake_dirsync(Map::new(), Map::new(), [])
+  let ctx3 = RemoteCtx::new(host3, gen3, "/", state3, dispatch, dirsync3)
+  let cur3 = PumpCursor::new()
+  for i in 0..<520 {
+    let name = "pfail_" + i.to_string()
+    fs3.add_file("/data/remote/incoming/" + name + "/task.json", "{\"workspace\":\"ws\",\"station\":\"gone-peer\"}")
+  }
+  let rev3_calls = [0]
+  let rev3_batch1_running : Array[String] = [""]
+  let rev3_err : Array[Option[String]] = [None]
+  fork_test(host3, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx3.revoke_k(rosters, true, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Failed(e) => rev3_err[0] = Some(sessions_core::error_message(e))
+        effect::Exit::Succeeded(_) => panic("revoke_k must fail when batch 2 fails")
+        effect::Exit::Interrupted => panic("revoke_k interrupted")
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let mut rev3_rounds = 0
+  while rev3_err[0] is None && rev3_rounds < 10 {
+    rev3_rounds = rev3_rounds + 1
+    let mut inner = 0
+    while inner < 500 {
+      inner = inner + 1
+      host3.tick()
+      let mut prog = false
+      while cur3.shell_cursor < mem3.shell_calls.length() {
+        let call = mem3.shell_calls[cur3.shell_cursor]
+        cur3.shell_cursor = cur3.shell_cursor + 1
+        let (json, err) = fs3.handle_shell(call)
+        host3.dispatch_event(
+          host_shim::HostEvent::ShellDone(host_shim::ShellDone::{
+            id: call.id,
+            error: err,
+            json: json,
+            bytes: None,
+          }),
+        )
+        prog = true
+      }
+      while cur3.stdout_cursor < mem3.stdout_lines.length() {
+        let line = mem3.stdout_lines[cur3.stdout_cursor]
+        cur3.stdout_cursor = cur3.stdout_cursor + 1
+        match sessions_core::parse_json_strict(line) {
+          Ok(msg) => {
+            match sessions_core::jget(msg, "rpc") {
+              Some(base_codec::Json::Num(id_f, _)) => {
+                let f = sessions_core::text_of(msg, "fn")
+                if f == "store.jobsEnds" {
+                  rev3_calls[0] = rev3_calls[0] + 1
+                  let args = match sessions_core::field_of(msg, "args") { base_codec::Json::Arr(a) => a; _ => [] }
+                  if rev3_calls[0] == 1 {
+                    let arr = match args[0] { base_codec::Json::Arr(a) => a; _ => [] }
+                    let pairs : Array[(String, base_codec::Json)] = []
+                    for i in 0..<arr.length() {
+                      let jid = sessions_core::str_of(Some(arr[i])).unwrap_or("")
+                      if i == 0 {
+                        rev3_batch1_running[0] = jid
+                        pairs.push((jid, base_codec::json_obj([("state", sessions_core::jstr("running")), ("endedAt", base_codec::json_null())])))
+                      } else {
+                        pairs.push((jid, base_codec::json_obj([("state", sessions_core::jstr("exited")), ("endedAt", base_codec::json_null())])))
+                      }
+                    }
+                    gen3.handle_answer(host3, id_f.to_int(), base_codec::json_obj([("value", base_codec::json_obj(pairs))]))
+                  } else {
+                    gen3.handle_answer(host3, id_f.to_int(), base_codec::json_obj([("error", base_codec::json_obj([("message", sessions_core::jstr("database is locked"))]))]))
+                  }
+                } else {
+                  gen3.handle_answer(host3, id_f.to_int(), base_codec::json_obj([("value", base_codec::json_null())]))
+                }
+                prog = true
+              }
+              _ => ()
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      if !prog { break }
+    }
+  }
+  rbp_must(rev3_calls[0] == 2, "expected 2 jobsEnds batch calls before batch 2 failed")
+  rbp_must(rev3_batch1_running[0] != "" && stopped_jobs.length() == 1 && stopped_jobs[0] == rev3_batch1_running[0], "batch 1 running job must be stopped before batch 2 fails")
+  match rev3_err[0] {
+    Some(msg) => rbp_must(msg.contains("database is locked"), "expected batch 2 error propagated, got: " + msg)
+    None => panic("expected batch 2 error")
+  }
+}

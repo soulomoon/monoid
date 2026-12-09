@@ -283,13 +283,21 @@ export class SessionsThreadsStore {
       delete rest.threads;
       rest.threadIds = threads.flatMap((t: J) => (u64(get(t, "id")) === null ? [] : [t.id]));
       const json = JSON.stringify(rest);
-      const r = this.#env.sql.all("SELECT detail IS NOT NULL FROM session WHERE station = ? AND key = ?", [station, key])[0];
+      const r = this.#env.sql.all("SELECT detail IS NOT NULL, listed, ord, summary FROM session WHERE station = ? AND key = ?", [station, key])[0];
       if (!r) this.#env.run("INSERT INTO session (station, key, listed, ord) VALUES (?, ?, 0, 0)", [station, key]);
       const prev = this.#readDetailRaw(station, key);
       const changed = prev !== json;
       if (changed || (r?.[0] === 1 && this.#detailTable)) this.#writeDetailRaw(station, key, json, r?.[0] === 1);
       for (const view of threads) this.#upsertThread(station, view, false);
-      if (changed) this.#tellSession(station, key);
+      let summaryUpdated = false;
+      if (isObject(answer.session) && (!r || r[1] === 0)) {
+        const sumJson = JSON.stringify(answer.session);
+        if (r?.[3] !== sumJson) {
+          this.#putSummary(station, key, answer.session, sumJson, 0, (r?.[2] as number | undefined) ?? 0);
+          summaryUpdated = true;
+        }
+      }
+      if (changed && !summaryUpdated) this.#tellSession(station, key);
     });
   }
 

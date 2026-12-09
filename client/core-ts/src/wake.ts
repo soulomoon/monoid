@@ -215,6 +215,8 @@ export class WakingHost<Message = never> implements HostOf<Message> {
   readonly verify?: HostOf<Message>["verify"];
   readonly argon2id?: HostOf<Message>["argon2id"];
   readonly pbkdf2Sha256?: HostOf<Message>["pbkdf2Sha256"];
+  readonly mldsa87Keygen?: HostOf<Message>["mldsa87Keygen"];
+  readonly mldsa87Sign?: HostOf<Message>["mldsa87Sign"];
   readonly websocketDuplex?: HostOf<Message>["websocketDuplex"];
 
   constructor(inner: HostOf<Message>, wakes: Wakes, hedge?: string) {
@@ -249,6 +251,8 @@ export class WakingHost<Message = never> implements HostOf<Message> {
     if (inner.verify) this.verify = (alg, key, signature, message) => inner.verify!(alg, key, signature, message);
     if (inner.argon2id) this.argon2id = (password, salt, opts) => inner.argon2id!(password, salt, opts);
     if (inner.pbkdf2Sha256) this.pbkdf2Sha256 = (password, salt, iterations, length) => inner.pbkdf2Sha256!(password, salt, iterations, length);
+    if (inner.mldsa87Keygen) this.mldsa87Keygen = (seed) => inner.mldsa87Keygen!(seed);
+    if (inner.mldsa87Sign) this.mldsa87Sign = (seed, message) => inner.mldsa87Sign!(seed, message);
     if (inner.websocketDuplex) this.websocketDuplex = (url, protocols) => Effect.suspend(() => unlessDropped(this.wakes, this.inner.nowMs(), inner.websocketDuplex!(url, protocols)));
   }
 

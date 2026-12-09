@@ -610,9 +610,11 @@ function resolveCreator(hub: Hub, key: string, raw: string): string {
     if (key === "") return "";
     let creator: string | null = null;
     try {
-      creator = sessionThreadOf(hub, key).thread.createdBy;
+      const fromThread = sessionThreadOf(hub, key).thread.createdBy;
+      if (fromThread !== null && fromThread !== "" && fromThread !== key) creator = fromThread;
     } catch {}
-    creator ??= hub.store.getSession(key)?.createdBy ?? null;
+    const fromSession = hub.store.getSession(key)?.createdBy ?? null;
+    creator ??= fromSession !== null && fromSession !== "" && fromSession !== key ? fromSession : null;
     if (!creator) throw new Error("cannot determine who started this chat: pass an email in created_by");
     return creator;
   }
@@ -855,6 +857,8 @@ export async function chatRead(hub: Hub, key: string, args: Args, seen: Attachme
     if (others.length > 0) note = `\n(Session ${what.key} also takes part in ${others.join(", ")}; read them with chat_read chat=<address>.)`;
   }
   const address = threadAddress(thread.channel, thread.threadTs);
+  // A chat let go to its cloud archive is read back first (replica/cloud-archive.ts).
+  await hub.cloudArchive?.chats([thread.id]);
   const text = await threadHistory(hub, key, thread, connect, address, args, seen);
   const agents = hub.store.threadSessions(thread.id).map((m) => m.session);
   const link = agents[0] ? hub.link(agents[0]) : undefined;
@@ -891,6 +895,7 @@ export async function sessionHistory(hub: Hub, args: Args, ws: string | null): P
   if (!row) throw new Error(`unknown session ${session}`);
   // It spans every conversation the session takes part in, where a share gives one chat (shareThreadOf).
   if (ws !== null && !hub.inWorkspace(session, ws)) throw new Error(`${reference} is a chat of another workspace: its execution history is not shared with your workspace; read the chat itself with chat_read`);
+  await hub.cloudArchive?.transcripts([session]);
   const read = await hub.live.page(session, before, limit);
   if (!read || read.end === 0) return `Session ${session} has no execution history yet.`;
   const { start, entries, end: total } = read;

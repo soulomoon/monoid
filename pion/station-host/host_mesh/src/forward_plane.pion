@@ -13,6 +13,7 @@ import "station_mesh"
 let FORWARD_IDLE_MS : Int64 = 1800000L
 let TUNNEL_MS : Int64 = 20000L
 let PROBE_MS : Int64 = 5000L
+let DOWN_MS : Int64 = 10000L
 
 struct Forward {
   session : String
@@ -20,12 +21,15 @@ struct Forward {
   station : String
   name : String
   port : Int
+  job : String
   mut local : Int
   mut listener : Int64
   mut connections : Int
   mut served : Int
   mut quiet_since : Int64
   mut failed : String
+  mut down_until : Int64
+  mut cancelled : Bool
 }
 
 enum TunnelStep { TConnect; TOpen; THead; TFinish; TRead }
@@ -34,6 +38,7 @@ enum TunnelStep { TConnect; TOpen; THead; TFinish; TRead }
 // be taken (`tcp` -1, `told` waiting for the answer).
 struct Tunnel {
   peer : String
+  name : String
   workspace : String
   port : Int
   local : Int
@@ -58,6 +63,8 @@ struct Served {
   conn : Int64
   mut stream : Int64
   mut tcp : Int64
+  mut port : Int
+  mut tried_v6 : Bool
   mut stage : ServeStep
   mut deadline : Int64
   frame : Frame
@@ -81,7 +88,7 @@ struct Pump {
   mut failed : String
 }
 
-enum ForwardCall { Listening(Forward,Reply,String); Accepting(Int, Int64); AcceptingPeer(Int64); Tunneling(Tunnel); Serving(Served); UpRead(Pump); UpWrite(Pump); DownRead(Pump); DownWrite(Pump); Drained(Int64) }
+enum ForwardCall { Listening(Int64,Forward,Reply,String,Int); Accepting(Int, Int64); AcceptingPeer(Int64); Tunneling(Tunnel); Serving(Served); UpRead(Pump); UpWrite(Pump); DownRead(Pump); DownWrite(Pump); Drained(Int64) }
 
 struct Forwards {
   by_local : Map[Int,Forward]
@@ -89,9 +96,47 @@ struct Forwards {
   // Active inbound `stillfail/http/1` control connections (`conn -> peer station id`),
   // kept alive across multiple concurrent bi-streams until the peer closes or leaves the workspace.
   conns : Map[Int64,String]
+  // In-flight forwards (during probe / tcp.listen) tracked until completion or failure so `job_ended`
+  // cancels each matching pending forward directly without any bounded eviction table.
+  pending : Map[Int64,Forward]
+  mut next_pending : Int64
 }
 
-fn Forwards::new() -> Forwards { Forwards::{by_local:Map::new(),calls:Map::new(),conns:Map::new()} }
+fn Forwards::new() -> Forwards { Forwards::{by_local:Map::new(),calls:Map::new(),conns:Map::new(),pending:Map::new(),next_pending:1L} }
+
+fn Forwards::track_pending(self : Forwards, f : Forward) -> Int64 {
+  let pid = self.next_pending
+  self.next_pending += 1L
+  self.pending.set(pid, f)
+  pid
+}
+
+fn Forwards::untrack_pending(self : Forwards, pid : Int64) -> Unit {
+  let _ = self.pending.remove(pid)
+}
+
+fn Forwards::mark_job_ended(self : Forwards, job_id : String) -> Array[Int] {
+  if job_id != "" {
+    for pid in self.pending.keys() {
+      let p = self.pending[pid]
+      if p.job == job_id { p.cancelled = true }
+    }
+  }
+  let to_shut : Array[Int] = []
+  for local in self.by_local.keys() {
+    if self.by_local[local].job == job_id { to_shut.push(local) }
+  }
+  to_shut
+}
+
+fn Forwards::finish_pending_listening(self : Forwards, pid : Int64, f : Forward, handle : Int64, local_port : Int) -> Bool {
+  let _ = self.pending.remove(pid)
+  if f.cancelled { return false }
+  f.listener = handle
+  f.local = local_port
+  self.by_local.set(f.local, f)
+  true
+}
 
 fn shell_op(op : String, fields : Array[(String,base_codec::Json)], bytes : Option[Bytes]) -> mesh_door::ShellEnvelope {
   mesh_door::ShellEnvelope::{op:op,args:base_codec::json_obj(fields),bytes:bytes}
@@ -100,11 +145,13 @@ fn shell_op(op : String, fields : Array[(String,base_codec::Json)], bytes : Opti
 fn id_arg(id : Int64) -> Array[(String,base_codec::Json)] { [("id",base_codec::json_int64(id))] }
 
 fn Forward::view(self : Forward) -> base_codec::Json {
-  base_codec::json_obj([
+  let fields : Array[(String,base_codec::Json)] = [
     ("local",base_codec::json_str("127.0.0.1:"+self.local.to_string())),("url",base_codec::json_str("http://127.0.0.1:"+self.local.to_string()+"/")),
     ("station",base_codec::json_str(self.name)),("port",base_codec::json_int(self.port)),
     ("connections",base_codec::json_int(self.connections)),("served",base_codec::json_int(self.served)),
-  ])
+  ]
+  if self.job != "" { fields.push(("job",base_codec::json_str(self.job))) }
+  base_codec::json_obj(fields)
 }
 
 fn Plane::fwd_issue(self : Plane, call : ForwardCall, op : mesh_door::ShellEnvelope) -> Unit {
@@ -119,6 +166,12 @@ fn Plane::forward(self : Plane, raw : String, to : Reply, now : Int64, secs : In
   let req=decoded(raw)
   let session=station_common::json_str_field(req,"session").unwrap_or("")
   let num=fn(k : String) -> Int { match base_codec::json_get(req,k) { Some(Num(n,_)) => n.to_int(); _ => 0 } }
+  let ended_job=station_common::trim_ascii(station_common::json_str_field(req,"job_ended").unwrap_or(""))
+  if ended_job!="" {
+    for local in self.forwards.mark_job_ended(ended_job) { self.shut(local) }
+    to.tell(Ok(PeerAnswer::of(base_codec::json_null(),None)))
+    return
+  }
   if station_common::json_bool_field(req,"archived").unwrap_or(false) {
     for local in self.forwards.by_local.keys() { if self.forwards.by_local[local].session==session { self.shut(local) } }
     to.tell(Ok(PeerAnswer::of(base_codec::json_null(),None)))
@@ -145,23 +198,33 @@ fn Plane::forward(self : Plane, raw : String, to : Reply, now : Int64, secs : In
   let id=station_common::json_str_field(row,"id").unwrap_or("")
   let name=station_common::json_str_field(row,"name").unwrap_or(id)
   if id=="" || id==self.client.key.id { to.tell(Err("forward a port of another station: this one's ports are here already")); return }
+  let job=station_common::trim_ascii(station_common::json_str_field(req,"job").unwrap_or(""))
+  let local_port=num("local_port")
+  if local_port != 0 && (local_port < 1 || local_port > 65535) { to.tell(Err("local_port must be 1..65535")); return }
   for local in self.forwards.by_local.keys() {
     let f=self.forwards.by_local[local]
-    if f.session==session && f.workspace==ws && f.station==id && f.port==port {
+    if f.session==session && f.workspace==ws && f.station==id && f.port==port && f.job==job {
       let v=f.view()
       match v { Obj(fields) => base_codec::json_obj_set(fields,"note",base_codec::json_str("already forwarded")); _ => () }
       to.tell(Ok(PeerAnswer::of(v,None)))
       return
     }
   }
-  let f=Forward::{session:session,workspace:ws,station:id,name:name,port:port,local:0,listener:-1L,connections:0,served:0,quiet_since:now,failed:""}
+  if local_port != 0 && self.forwards.by_local.contains(local_port) {
+    to.tell(Err("127.0.0.1:"+local_port.to_string()+" is taken here"))
+    return
+  }
+  let f=Forward::{session:session,workspace:ws,station:id,name:name,port:port,job:job,local:0,listener:-1L,connections:0,served:0,quiet_since:now,failed:"",down_until:0L,cancelled:false}
+  let pid=self.forwards.track_pending(f)
   // That station takes it (a forward to that port) asked first, so what would fail every connection fails here.
   self.probe(ws,id,port,fn(ok : Bool, why : String) -> Unit {
-    if !ok { to.tell(Err(why)); return }
-    let wanted=if self.forwards.by_local.contains(port) { 0 } else { port }
+    if !ok { self.forwards.untrack_pending(pid); to.tell(Err(why)); return }
+    if f.cancelled { self.forwards.untrack_pending(pid); to.tell(Err("job "+f.job+" has ended")); return }
+    let wanted=if local_port != 0 { local_port } else if self.forwards.by_local.contains(port) { 0 } else { port }
     self.inbox.listener_starting()
-    self.fwd_issue(Listening(f,to,if wanted==0 { "port "+port.to_string()+" is taken here, so it is at " } else { "" }),shell_op("tcp.listen",[("port",base_codec::json_int(wanted))],None))
-  },now,secs)
+    let note=if local_port == 0 && wanted==0 { "port "+port.to_string()+" is taken here, so it is at " } else { "" }
+    self.fwd_issue(Listening(pid,f,to,note,local_port),shell_op("tcp.listen",[("port",base_codec::json_int(wanted))],None))
+  },now,secs,name=name)
 }
 
 fn Plane::list_forwards(self : Plane, session : String, to : Reply, now : Int64, secs : Int64) -> Unit {
@@ -172,15 +235,17 @@ fn Plane::list_forwards(self : Plane, session : String, to : Reply, now : Int64,
   let left=[mine.length()]
   for f in mine {
     self.probe(f.workspace,f.station,f.port,fn(ok : Bool, why : String) -> Unit {
+      if ok { f.down_until=0L }
       let v=f.view()
       match v { Obj(fields) => {
-        base_codec::json_obj_set(fields,"station_state",base_codec::json_str(if ok { "online" } else { "offline: "+why }))
+        let state = if ok { "online" } else if why.starts_with("offline") { why } else { "offline: "+why }
+        base_codec::json_obj_set(fields,"station_state",base_codec::json_str(state))
         if f.failed!="" { base_codec::json_obj_set(fields,"last_error",base_codec::json_str(f.failed)) }
       }; _ => () }
       views.push(v)
       left[0]=left[0]-1
       if left[0]==0 { to.tell(Ok(PeerAnswer::of(base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(views))),None))) }
-    },now,secs)
+    },now,secs,name=f.name)
   }
 }
 
@@ -205,7 +270,9 @@ fn Plane::forwards_tick(self : Plane, now : Int64) -> Unit {
       // A connect or an open still under way keeps its slot (peer_rpc.pion's way): what it gives late is closed.
       Tunneling(t) if t.deadline<=now && !t.gone => {
         if t.stage is TConnect && t.conn<0L { t.gone=true } else { let _=self.forwards.calls.remove(id) }
-        self.end_tunnel(t,"the other station did not take the connection in time")
+        let label = if t.name != "" { t.name } else { t.peer }
+        let secs_s = ((if t.tcp < 0L { PROBE_MS } else { TUNNEL_MS }) / 1000L).to_string()
+        self.end_tunnel(t,"station "+label+" did not answer within "+secs_s+" s: it is offline, or cannot be reached from here",timed_out=true,now=now)
       }
       Serving(s) if s.deadline<=now && !s.gone => {
         if s.stage is SOpen && s.tcp<0L { s.gone=true } else { let _=self.forwards.calls.remove(id) }
@@ -217,11 +284,11 @@ fn Plane::forwards_tick(self : Plane, now : Int64) -> Unit {
 }
 
 // Whether `station` would take a forwarded connection to `port`.
-fn Plane::probe(self : Plane, ws : String, station : String, port : Int, told : (Bool,String) -> Unit, now : Int64, secs : Int64) -> Unit {
-  self.tunnel(ws,station,port,0,-1L,Some(told),now,secs)
+fn Plane::probe(self : Plane, ws : String, station : String, port : Int, told : (Bool,String) -> Unit, now : Int64, secs : Int64, name : String = "") -> Unit {
+  self.tunnel(ws,station,port,0,-1L,Some(told),now,secs,name=name)
 }
 
-fn Plane::tunnel(self : Plane, ws : String, station : String, port : Int, local : Int, tcp : Int64, told : Option[(Bool,String) -> Unit], now : Int64, secs : Int64, greet : Bool = false) -> Unit {
+fn Plane::tunnel(self : Plane, ws : String, station : String, port : Int, local : Int, tcp : Int64, told : Option[(Bool,String) -> Unit], now : Int64, secs : Int64, greet : Bool = false, name : String = "") -> Unit {
   let store=self.client.store
   let refuse=fn(why : String) -> Unit {
     match told { Some(t) => t(false,why); None => () }
@@ -230,28 +297,37 @@ fn Plane::tunnel(self : Plane, ws : String, station : String, port : Int, local 
   }
   let peer=match eligible(store,ws,station,secs) { Some(p) => p; None => { refuse("station has no current admitted peer"); return } }
   if self.net.endpoint<0L { refuse("this station is not on the mesh yet; try again shortly"); return }
-  let ips : Array[String]=[]
-  match base_codec::json_get(peer,"ips") { Some(Arr(values)) => { for v in values { match v { Str(s) => ips.push(s); _ => () } } }; _ => () }
+  let ips = collect_peer_ips(store, Some(ws), station, secs)
   let addr=self.dial_addr(ws,station,secs)
-  let t=Tunnel::{peer:station,workspace:ws,port:port,local:local,tcp:tcp,told:told,conn:-1L,stream:-1L,stage:TConnect,deadline:now+(if tcp<0L { PROBE_MS } else { TUNNEL_MS }),frame:Frame::new(),gone:false,greet:greet}
-  self.fwd_issue(Tunneling(t),mesh_door::direct_iroh_connect(self.net.endpoint,station,station_mesh::PEER_HTTP_ALPN,[],addr.relays,ips=ips,disabled_relays=addr.disabled_relays))
+  let t=Tunnel::{peer:station,name:name,workspace:ws,port:port,local:local,tcp:tcp,told:told,conn:-1L,stream:-1L,stage:TConnect,deadline:now+(if tcp<0L { PROBE_MS } else { TUNNEL_MS }),frame:Frame::new(),gone:false,greet:greet}
+  self.dial_peer_tunnel(t,addr.relays,ips,secs)
 }
 
-fn Plane::end_tunnel(self : Plane, t : Tunnel, why : String) -> Unit {
+fn Plane::end_tunnel(self : Plane, t : Tunnel, why : String, timed_out : Bool = false, unreachable : Bool = false, now : Int64 = 0L) -> Unit {
   match t.told { Some(told) => { t.told=None; told(why=="",why) }; None => () }
-  if t.greet && why!="" { let _=self.issue(shell_op("tcp.write",id_arg(t.tcp),Some(("no "+why+"\n").to_bytes()))) }
+  if t.greet && why!="" {
+    let prefix = if timed_out { "timeout " } else { "no " }
+    let _=self.issue(shell_op("tcp.write",id_arg(t.tcp),Some((prefix+why+"\n").to_bytes())))
+  }
   if t.tcp>=0L { let _=self.issue(shell_op("tcp.close",id_arg(t.tcp),None)) }
   if t.conn>=0L { let _=self.issue(mesh_door::direct_conn_close(t.conn,0,"forward done")) }
-  if t.tcp>=0L { self.forward_ended(t.local,why) }
+  if t.tcp>=0L { self.forward_ended(t.local,why,mark_down=timed_out || unreachable,now=now) }
 }
 
-fn Plane::forward_ended(self : Plane, local : Int, why : String) -> Unit {
+fn Plane::forward_ended(self : Plane, local : Int, why : String, mark_down : Bool = false, now : Int64 = 0L) -> Unit {
   match self.forwards.by_local.get(local) {
     Some(f) => {
       f.connections-=1
       if f.connections<0 { f.connections=0 }
-      f.quiet_since=clock_monotonic_us()/1000L
-      if why!="" { f.failed=why } else { f.served+=1 }
+      let ts=if now>0L { now } else { clock_monotonic_us()/1000L }
+      f.quiet_since=ts
+      if why!="" {
+        f.failed=why
+        if mark_down { f.down_until=ts+DOWN_MS }
+      } else {
+        f.served+=1
+        f.down_until=0L
+      }
     }
     None => ()
   }
@@ -272,7 +348,7 @@ fn Plane::pumped(self : Plane, call : ForwardCall, d : host_shim::ShellDone) -> 
     let _=self.issue(mesh_door::direct_istream_reset(p.stream,0))
     let _=self.issue(shell_op("tcp.close",id_arg(p.tcp),None))
     if !p.served {
-      let _=self.issue(mesh_door::direct_conn_close(p.conn,0,"forward failed"))
+      self.release_accepted_conn(p.conn); let _=self.issue(mesh_door::direct_conn_close(p.conn,0,"forward failed"))
     }
     if p.local!=0 { self.forward_ended(p.local,d.error) }
     return
@@ -305,7 +381,7 @@ fn Plane::pump_over(self : Plane, p : Pump) -> Unit {
   // For served multi-stream `stillfail/http/1` connections, single-stream dual-FIN
   // reclaims only this stream; the control connection stays open for other streams.
   if !p.served {
-    let _=self.issue(mesh_door::direct_conn_close(p.conn,0,"forward done"))
+    self.release_accepted_conn(p.conn); let _=self.issue(mesh_door::direct_conn_close(p.conn,0,"forward done"))
   }
   if p.local!=0 { self.forward_ended(p.local,"") }
 }
@@ -332,17 +408,32 @@ fn Plane::forward_completed(self : Plane, d : host_shim::ShellDone, now : Int64,
   let value=decoded(d.json)
   let handle=read_handle(value)
   match call {
-    Listening(f,to,note) => {
+    Listening(pid,f,to,note,explicit_local) => {
       if d.error!="" || handle<0L {
         self.inbox.listener_started(0)
+        if f.cancelled {
+          self.forwards.untrack_pending(pid)
+          to.tell(Err("job " + f.job + " has ended"))
+          return true
+        }
+        if explicit_local != 0 {
+          self.forwards.untrack_pending(pid)
+          to.tell(Err("127.0.0.1:"+explicit_local.to_string()+" is taken here"))
+          return true
+        }
         // The same port taken here (something listens on it already): any free one, said so.
-        if note=="" { self.inbox.listener_starting(); self.fwd_issue(Listening(f,to,"port "+f.port.to_string()+" is taken here, so it is at "),shell_op("tcp.listen",[("port",base_codec::json_int(0))],None)); return true }
+        if note=="" { self.inbox.listener_starting(); self.fwd_issue(Listening(pid,f,to,"port "+f.port.to_string()+" is taken here, so it is at ",0),shell_op("tcp.listen",[("port",base_codec::json_int(0))],None)); return true }
+        self.forwards.untrack_pending(pid)
         to.tell(Err("no port could be had on 127.0.0.1: "+d.error))
         return true
       }
-      f.listener=handle
-      f.local=station_common::json_int_field(value,"port").unwrap_or(0)
-      self.forwards.by_local.set(f.local,f)
+      let local_port = station_common::json_int_field(value,"port").unwrap_or(0)
+      if !self.forwards.finish_pending_listening(pid, f, handle, local_port) {
+        self.inbox.listener_started(0)
+        let _ = self.issue(shell_op("listen.close", id_arg(handle), None))
+        to.tell(Err("job " + f.job + " has ended"))
+        return true
+      }
       self.inbox.listener_started(f.local)
       let v=f.view()
       if note!="" { match v { Obj(fields) => base_codec::json_obj_set(fields,"note",base_codec::json_str(note+f.local.to_string())); _ => () } }
@@ -352,8 +443,13 @@ fn Plane::forward_completed(self : Plane, d : host_shim::ShellDone, now : Int64,
     Accepting(local,listener) => {
       let f=match self.forwards.by_local.get(local) { Some(f) if f.listener==listener => f; _ => { if handle>=0L { let _=self.issue(shell_op("tcp.close",id_arg(handle),None)) }; return true } }
       if d.error!="" || handle<0L { self.shut(local); return true }
-      f.connections+=1
-      self.tunnel(f.workspace,f.station,f.port,local,handle,None,now,secs)
+      if f.down_until>now {
+        let _=self.issue(shell_op("tcp.close",id_arg(handle),None))
+      } else {
+        f.down_until=0L
+        f.connections+=1
+        self.tunnel(f.workspace,f.station,f.port,local,handle,None,now,secs,name=f.name)
+      }
       self.fwd_issue(Accepting(local,listener),shell_op("tcp.accept",id_arg(listener),None))
     }
     AcceptingPeer(conn) => {
@@ -361,16 +457,16 @@ fn Plane::forward_completed(self : Plane, d : host_shim::ShellDone, now : Int64,
       if d.error!="" || handle<0L {
         let _=self.forwards.conns.remove(conn)
         self.peer_duplex_conn_closed(conn)
-        let _=self.issue(mesh_door::direct_conn_close(conn,0,"http served"))
+        self.release_accepted_conn(conn); let _=self.issue(mesh_door::direct_conn_close(conn,0,"http served"))
         return true
       }
       // Keep the control-connection accept loop running concurrently with this stream.
       self.fwd_issue(AcceptingPeer(conn),mesh_door::direct_conn_accept_bi(conn))
-      let s=Served::{peer:peer,conn:conn,stream:handle,tcp:-1L,stage:SRead,deadline:now+TUNNEL_MS,frame:Frame::new(),gone:false}
+      let s=Served::{peer:peer,conn:conn,stream:handle,tcp:-1L,port:0,tried_v6:false,stage:SRead,deadline:now+TUNNEL_MS,frame:Frame::new(),gone:false}
       self.fwd_issue(Serving(s),mesh_door::direct_istream_read(handle))
     }
     Tunneling(t) => self.tunnel_step(t,d,handle,now),
-    Drained(conn) => { let _=self.issue(mesh_door::direct_conn_close(conn,0,"forward done")) }
+    Drained(conn) => { self.release_accepted_conn(conn); let _=self.issue(mesh_door::direct_conn_close(conn,0,"forward done")) }
     Serving(s) => self.served_step(s,d,handle,secs),
     other => self.pumped(other,d),
   }
@@ -381,7 +477,9 @@ fn Plane::tunnel_step(self : Plane, t : Tunnel, d : host_shim::ShellDone, handle
   if t.gone { if handle>=0L { let _=self.issue(mesh_door::direct_conn_close(handle,0,"forward given up")) }; return }
   if t.stage is TConnect { t.conn=handle }
   if d.error!="" || t.conn<0L {
-    self.end_tunnel(t,if t.stage is TConnect { "the other station could not be reached: "+d.error } else { "the other station's connection was gone" })
+    let label = if t.name != "" { t.name } else { t.peer }
+    let why = if t.stage is TConnect { "station "+label+" cannot be reached: "+d.error } else { "station "+label+" cannot be reached: connection was gone" }
+    self.end_tunnel(t,why,unreachable=true,now=now)
     return
   }
   match t.stage {
@@ -397,19 +495,19 @@ fn Plane::tunnel_step(self : Plane, t : Tunnel, d : host_shim::ShellDone, handle
     TFinish => { t.stage=TRead; self.fwd_issue(Tunneling(t),mesh_door::direct_istream_read(t.stream)) }
     TRead => {
       match d.bytes {
-        Some(b) => match t.frame.feed(b) { Err(e) => { self.end_tunnel(t,e); return }; Ok(_) => () }
+        Some(b) => match t.frame.feed(b) { Err(e) => { self.end_tunnel(t,e,now=now); return }; Ok(_) => () }
         None => t.frame.eof=true
       }
       match t.frame.head {
-        None => if t.frame.eof { self.end_tunnel(t,"the other station ended the connection without an answer") } else { self.fwd_issue(Tunneling(t),mesh_door::direct_istream_read(t.stream)) }
+        None => if t.frame.eof { self.end_tunnel(t,"the other station ended the connection without an answer",now=now) } else { self.fwd_issue(Tunneling(t),mesh_door::direct_istream_read(t.stream)) }
         Some(head) => {
           let status=station_common::json_int_field(head,"status").unwrap_or(502)
           if status!=200 {
             let said=t.frame.body().to_string()
-            self.end_tunnel(t,if said!="" { said } else { "that station refused it (" + status.to_string() + ")" })
+            self.end_tunnel(t,if said!="" { said } else { "that station refused it (" + status.to_string() + ")" },now=now)
             return
           }
-          if t.tcp<0L { self.end_tunnel(t,""); return }
+          if t.tcp<0L { self.end_tunnel(t,"",now=now); return }
           if t.greet { let _=self.issue(shell_op("tcp.write",id_arg(t.tcp),Some("ok\n".to_bytes()))) }
           self.pump(t.tcp,t.stream,t.conn,t.local,t.frame.body())
         }
@@ -474,10 +572,17 @@ fn Plane::served_step(self : Plane, s : Served, d : host_shim::ShellDone, handle
         self.fwd_issue(Serving(s),mesh_door::direct_istream_write(s.stream,head_line(status_line(200))))
         return
       }
+      s.port=port
+      s.tried_v6=false
       s.stage=SOpen
       self.fwd_issue(Serving(s),shell_op("tcp.open",[("port",base_codec::json_int(port))],None))
     }
     SOpen => {
+      if (d.error!="" || handle<0L) && !s.tried_v6 && s.port > 0 {
+        s.tried_v6=true
+        self.fwd_issue(Serving(s),shell_op("tcp.dial",[("host",base_codec::json_str("::1")),("port",base_codec::json_int(s.port))],None))
+        return
+      }
       if d.error!="" || handle<0L { self.refuse_served(s,502,"nothing takes connections at that port there: "+d.error); return }
       s.tcp=handle
       s.stage=SAnswer

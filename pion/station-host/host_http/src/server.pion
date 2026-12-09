@@ -17,6 +17,8 @@ struct Client {
   mut cursor : Int64
   deadline : Int64
   mut streaming : Bool
+  mut status_watch : Bool
+  mut next_status : String
   mut response : String
   mut offset : Int
   mut read_eof : Bool
@@ -24,9 +26,14 @@ struct Client {
   mut json_reply : Bool
   // The request a `Later` handler holds open (its serial), 0 when none.
   mut held : Int64
+  // Set to 1 when the HTTP connection is confirmed dropped while a `Later` request is pending.
+  mut gone : Option[AtomicInt]
+  // Cancelled when the client disconnects or drain grace elapses while a `Later` request is pending.
+  mut cancel : Option[host_runtime::CancelToken]
 }
 
 let max_hijacks : Int = 64
+let status_settle_us : Int64 = 500000L
 
 fn reply(c : Client, status : String, body : String) -> Unit {
   write_reply(c,status,[],body)
@@ -53,7 +60,7 @@ fn write_reply(c : Client, status : String, headers : Array[(String, String)], b
 }
 
 struct Server {
-  reactor : host_runtime::Reactor[Source]
+  mut reactor : host_runtime::Reactor[Source]
   answers : host_runtime::Mailbox[Answered]
   mut serial : Int64
   clients : Map[Int, Client]
@@ -64,6 +71,14 @@ struct Server {
   token : host_runtime::CancelToken
   active_hijacks : AtomicInt
   mut last_overview : Option[String]
+  mut status_dirty : Bool
+  mut status_due_us : Int64
+  mut last_status_sent : String
+  mut closing : Bool
+  // AgentsDoor mirrors Node's `httpAllowHalfOpen: false` so client FIN (`n == 0`) while a `Later`
+  // request is held cancels `Pending::cancel_token()`. Admin/LocalStatus keep TCP half-open
+  // (`SHUT_WR`) alive for `Handler::Later` per `tests/streams/src/http.pion`.
+  close_on_eof : Bool
 }
 
 fn Server::detach_client(self : Server, w : World, fd : Int) -> Unit {
@@ -72,6 +87,10 @@ fn Server::detach_client(self : Server, w : World, fd : Int) -> Unit {
 }
 
 fn Server::answer(self : Server, w : World, workers : Scope, fd : Int, c : Client, req : http1::Request, leftover : Bytes, status : () -> String) -> Bool {
+  if self.closing {
+    write_reply(c, "503 Service Unavailable", [("Content-Type", "application/json")], "{\"error\":\"station is closing; retry on the new process\"}")
+    return false
+  }
   let is_preview = req.path.starts_with("/preview/") || req.path.starts_with("/admin-api/preview/")
   if self.port > 0 && !allowed(req, self.port) && !(self.shown > 0 && allowed(req, self.shown)) && !(is_preview && local_host_only(req)) { reply(c, "403 Forbidden", "local requests only\n"); return false }
   let target = request(req)
@@ -103,7 +122,23 @@ fn Server::answer(self : Server, w : World, workers : Scope, fd : Int, c : Clien
       }
     }
     Health => reply(c, "200 OK", "ok\n")
-    Status => reply(c, "200 OK", status())
+    Status => {
+      let watch = match target.params.get("watch") {
+        Some(v) => v != "0" && v != "false"
+        None => false
+      }
+      let text = status()
+      if watch {
+        c.answered = true
+        c.streaming = true
+        c.status_watch = true
+        c.next_status = ""
+        self.last_status_sent = text
+        c.response = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + text + "\n"
+      } else {
+        write_reply(c, "200 OK", [("Content-Type", "application/json"), ("Cache-Control", "no-store")], text + "\n")
+      }
+    }
     Events | SessionEvents => {
       let is_session = match route {
         SessionEvents => {
@@ -129,6 +164,8 @@ fn Server::answer(self : Server, w : World, workers : Scope, fd : Int, c : Clien
 fn Server::drop_client(self : Server, w : World, fd : Int) -> Unit {
   self.reactor.remove(w, fd)
   if self.clients.get(fd) is Some(c) {
+    if let Some(g) = c.gone { g.store(1) }
+    if let Some(tok) = c.cancel { host_runtime::cancel(tok) }
     match c.stream_close { Some(f) => f(); None => () }
     if (c.body is Some(body)) && (body.handler is Consume(sink)) { sink.close() }
   }
@@ -136,14 +173,71 @@ fn Server::drop_client(self : Server, w : World, fd : Int) -> Unit {
   tcp_close(w, fd)
 }
 
+fn Server::has_status_watchers(self : Server) -> Bool {
+  for fd in self.clients.keys() {
+    if self.clients[fd].status_watch { return true }
+  }
+  false
+}
+
+fn stage_status_watch(clients : Map[Int, Client], last_status_sent : String, status : () -> String) -> Option[String] {
+  let mut has_watcher = false
+  for fd in clients.keys() {
+    if clients[fd].status_watch {
+      has_watcher = true
+      break
+    }
+  }
+  if !has_watcher { return None }
+  let text = status()
+  if text == last_status_sent { return None }
+  let line = text + "\n"
+  for fd in clients.keys() {
+    let c = clients[fd]
+    if c.status_watch {
+      if c.response == "" {
+        c.response = line
+        c.offset = 0
+      } else {
+        c.next_status = line
+      }
+    }
+  }
+  Some(text)
+}
+
+fn Server::flush_status_watch(self : Server, w : World, status : () -> String) -> Unit {
+  self.status_dirty = false
+  match stage_status_watch(self.clients, self.last_status_sent, status) {
+    None => ()
+    Some(text) => {
+      self.last_status_sent = text
+      for fd in self.clients.keys() {
+        let c = self.clients[fd]
+        if c.status_watch { self.update(w, fd, c) }
+      }
+    }
+  }
+}
+
 fn Server::update(self : Server, w : World, fd : Int, c : Client) -> Unit {
   c.offset = c.offset + c.out.enqueue_from(c.response, c.offset)
-  let has_suffix = c.offset < c.response.length()
+  let mut has_suffix = c.offset < c.response.length()
   if !has_suffix {
     c.response = ""
     c.offset = 0
+    if c.status_watch && c.next_status != "" {
+      c.response = c.next_status
+      c.next_status = ""
+      c.offset = c.out.enqueue_from(c.response, 0)
+      has_suffix = c.offset < c.response.length()
+      if !has_suffix {
+        c.response = ""
+        c.offset = 0
+      }
+    }
   }
-  if c.streaming && !has_suffix {
+  if c.streaming && !c.status_watch && !has_suffix {
     while true {
       match self.history.next(c.cursor) {
         None => break
@@ -162,7 +256,7 @@ fn Server::update(self : Server, w : World, fd : Int, c : Client) -> Unit {
     }
   }
   if !c.out.drain(w) || (c.answered && !c.streaming && !has_suffix && c.out.pending() == 0) ||
-  !self.reactor.interest(w, fd, !c.read_eof && ((!c.answered && !has_suffix && c.out.pending() == 0) || c.streaming), has_suffix || c.out.pending() > 0 || (c.streaming && c.cursor != self.history.last)) { self.drop_client(w, fd) }
+  !self.reactor.interest(w, fd, !c.read_eof && ((!c.answered && !has_suffix && c.out.pending() == 0) || c.streaming), has_suffix || c.out.pending() > 0 || (c.streaming && !c.status_watch && c.cursor != self.history.last) || (c.status_watch && c.next_status != "")) { self.drop_client(w, fd) }
 }
 
 fn Server::client_ready(self : Server, w : World, workers : Scope, fd : Int, mask : Int, status : () -> String) -> Unit {
@@ -172,7 +266,7 @@ fn Server::client_ready(self : Server, w : World, workers : Scope, fd : Int, mas
     let buf = StringBuilder()
     let n = tcp_read_nb(w, fd, buf, 4096)
     if n == 0 { c.read_eof = true }
-    if (n == 0 && !c.answered && c.held == 0L) || (n < 0 && n != net::IO_AGAIN) || ((c.answered || c.held != 0L) && n > 0) { self.drop_client(w, fd); return }
+    if (n == 0 && (!c.answered || c.status_watch) && (c.held == 0L || self.close_on_eof)) || (n < 0 && n != net::IO_AGAIN) || ((c.answered || c.held != 0L) && n > 0) { self.drop_client(w, fd); return }
     if n > 0 {
       if c.body.is_some() {
         self.serial = self.serial + 1L
@@ -200,15 +294,17 @@ fn Server::client_ready(self : Server, w : World, workers : Scope, fd : Int, mas
 }
 
 fn Server::accept(self : Server, w : World, listener : Int) -> Unit {
-  let fd = tcp_accept_nb(w, listener)
-  if fd < 0 { return }
-  let _ = host_runtime::keep_from_children(fd)
-  if self.clients.length() >= 128 || !self.watch_client(w, fd, 15000000L) { tcp_close(w, fd) }
+  while true {
+    let fd = tcp_accept_nb(w, listener)
+    if fd < 0 { break }
+    let _ = host_runtime::keep_from_children(fd)
+    if self.clients.length() >= 128 || !self.watch_client(w, fd, 15000000L) { tcp_close(w, fd) }
+  }
 }
 
 fn Server::watch_client(self : Server, w : World, fd : Int, until_us : Int64) -> Bool {
   if !self.reactor.add(w, fd, Client(fd), net::EV_READ) { return false }
-  self.clients.set(fd, Client::{live:None, body: None, stream_close: None, buf: StringBuilder(), out: host_runtime::Stream::new(fd), cursor: 0L, deadline: clock_monotonic_us() + until_us, answered: false, json_reply: false, streaming: false, response: "", offset: 0, read_eof: false, held: 0L})
+  self.clients.set(fd, Client::{live:None, body: None, stream_close: None, buf: StringBuilder(), out: host_runtime::Stream::new(fd), cursor: 0L, deadline: clock_monotonic_us() + until_us, answered: false, json_reply: false, streaming: false, status_watch: false, next_status: "", response: "", offset: 0, read_eof: false, held: 0L, gone: None, cancel: None})
   true
 }
 
@@ -219,6 +315,8 @@ fn Server::answered(self : Server, w : World) -> Unit {
       Ok(Some(a)) => match self.clients.get(a.client) {
         Some(c) if c.held == a.serial => {
           c.held = 0L
+          c.gone = None
+          c.cancel = None
           if a.headers.length() > 0 {
             reply_raw(c, a.reply.status, a.headers.to_array(), a.reply.body)
           } else {
@@ -238,6 +336,14 @@ fn Server::run(self : Server, w : World, workers : Scope, listener : Int, inbox 
   let _ = ready.send(true)
   while true {
     let mut timeout = -1
+    if self.status_dirty {
+      let left = ((self.status_due_us - clock_monotonic_us()) / 1000L).to_int()
+      if left <= 0 {
+        self.flush_status_watch(w, status)
+      } else if timeout < 0 || left < timeout {
+        timeout = left
+      }
+    }
     for fd in self.clients.keys() {
       let c = self.clients[fd]
       if !c.streaming && c.stream_close.is_none() && c.held == 0L {
@@ -248,7 +354,7 @@ fn Server::run(self : Server, w : World, workers : Scope, listener : Int, inbox 
     for event in self.reactor.wait(w, timeout)? {
       match event {
         Cancelled => return Ok(())
-        Timeout => ()
+        Timeout => if self.status_dirty && clock_monotonic_us() >= self.status_due_us { self.flush_status_watch(w, status) }
         Source(Listen, _) => self.accept(w, listener)
         Source(Client(fd), mask) => self.client_ready(w, workers, fd, mask, status)
         // Replies given later: each to its client if it is still there, waiting for that request.
@@ -257,13 +363,17 @@ fn Server::run(self : Server, w : World, workers : Scope, listener : Int, inbox 
           None => return Ok(())
           Some(p) => {
             if p.name == "overview" { self.last_overview = Some(p.data) }
+            if self.has_status_watchers() && !self.status_dirty {
+              self.status_dirty = true
+              self.status_due_us = clock_monotonic_us() + status_settle_us
+            }
             match self.history.publish(p.name, p.data) {
               Err(_) => continue
               Ok(_) => ()
             }
             for fd in self.clients.keys() {
               let c = self.clients[fd]
-              if c.streaming {
+              if c.streaming && !c.status_watch {
                 self.update(w, fd, c)
               }
             }
@@ -275,13 +385,141 @@ fn Server::run(self : Server, w : World, workers : Scope, listener : Int, inbox 
   Ok(())
 }
 
+fn Server::has_held(self : Server) -> Bool {
+  for fd in self.clients.keys() {
+    if self.clients[fd].held != 0L { return true }
+  }
+  false
+}
+
+fn Server::has_flushing(self : Server) -> Bool {
+  for fd in self.clients.keys() {
+    let c = self.clients[fd]
+    if c.response != "" || c.out.pending() > 0 { return true }
+  }
+  false
+}
+
+fn Server::drain(self : Server, w : World, workers : Scope, status : () -> String, drain_ms : Int64) -> Unit {
+  self.closing = true
+  if !self.has_held() { return }
+  let drain_token = host_runtime::CancelToken::new()
+  let opened : Result[host_runtime::Reactor[Source], String] = host_runtime::Reactor::open(w, drain_token)
+  let drain_reactor = match opened { Ok(r) => r; Err(_) => return }
+  let old_reactor = self.reactor
+  self.reactor = drain_reactor
+  if !self.reactor.add(w, self.answers.fd, Answers, net::EV_READ) {
+    self.reactor = old_reactor
+    drain_reactor.close(w)
+    return
+  }
+  for fd in self.clients.keys() {
+    let c = self.clients[fd]
+    let mut peeked = false
+    if c.held == 0L && c.buf.to_string().length() == 0 && !c.answered && c.body.is_none() {
+      let peek = StringBuilder()
+      let pn = tcp_read_nb(w, fd, peek, 4096)
+      if pn > 0 {
+        c.buf.write_string(peek.to_string())
+        peeked = true
+      }
+    }
+    let partial = c.buf.to_string().length() > 0 || c.body.is_some()
+    let flushing = c.response != "" || c.out.pending() > 0
+    if c.held == 0L && !partial && !flushing {
+      old_reactor.remove(w, fd)
+      self.clients.remove(fd)
+      tcp_close(w, fd)
+    } else {
+      old_reactor.remove(w, fd)
+      let want_read = !c.read_eof && (!c.answered || c.held != 0L)
+      let want_write = flushing
+      let mask = (if want_read { net::EV_READ } else { 0 }) | (if want_write { net::EV_WRITE } else { 0 })
+      if !self.reactor.add(w, fd, Client(fd), mask) {
+        self.drop_client(w, fd)
+      } else if peeked {
+        let raw = c.buf.to_string()
+        match http1::parse_request(raw.to_bytes()) {
+          Ok(Complete(req, used)) => {
+            c.buf = StringBuilder()
+            let leftover = raw.slice(used, raw.length()).to_bytes()
+            if !self.answer(w, workers, fd, c, req, leftover, status) {
+              self.update(w, fd, c)
+            }
+          }
+          Ok(Partial) => ()
+          Err(_) => {
+            reply(c, "400 Bad Request", "")
+            self.update(w, fd, c)
+          }
+        }
+      }
+    }
+  }
+  let deadline_us = clock_monotonic_us() + drain_ms * 1000L
+  while self.has_held() || self.has_flushing() {
+    let left_ms = ((deadline_us - clock_monotonic_us() + 999L) / 1000L).to_int()
+    if left_ms <= 0 { break }
+    match self.reactor.wait(w, left_ms) {
+      Err(_) => break
+      Ok(events) => {
+        for event in events {
+          match event {
+            Source(Client(fd), mask) => self.client_ready(w, workers, fd, mask, status)
+            Source(Answers, _) => self.answered(w)
+            _ => ()
+          }
+        }
+      }
+    }
+  }
+  // Grace elapsed: cancel any still-wedged held requests and answer them with 503 + Connection: close.
+  let mut any_503 = false
+  for fd in self.clients.keys() {
+    let c = self.clients[fd]
+    if c.held != 0L {
+      if let Some(g) = c.gone { g.store(1) }
+      if let Some(tok) = c.cancel { host_runtime::cancel(tok) }
+      c.held = 0L
+      c.gone = None
+      c.cancel = None
+      write_reply(c, "503 Service Unavailable", [("Content-Type", "application/json")], "{\"error\":\"station is closing; retry on the new process\"}")
+      self.update(w, fd, c)
+      any_503 = true
+    }
+  }
+  if any_503 {
+    let flush_deadline_us = clock_monotonic_us() + 500000L
+    while self.clients.length() > 0 {
+      let left_ms = ((flush_deadline_us - clock_monotonic_us() + 999L) / 1000L).to_int()
+      if left_ms <= 0 { break }
+      match self.reactor.wait(w, left_ms) {
+        Err(_) => break
+        Ok(events) => {
+          for event in events {
+            match event {
+              Source(Client(fd), mask) => self.client_ready(w, workers, fd, mask, status)
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+  }
+  for fd in self.clients.keys() { self.drop_client(w, fd) }
+  self.reactor = old_reactor
+  drain_reactor.close(w)
+}
+
 pub fn serve(w : World, carry : Option[String], token : host_runtime::CancelToken, listener : Int, door : Door, inbox : host_runtime::Mailbox[Publication], status : () -> String, ready : Channel[Bool]) -> Result[Unit, String] {
   serve_routes(w,carry,token,listener,door,inbox,status,ready,Routes::new())
 }
 
 // `shown`: the port a launcher holding this door's listening socket is reached on (Windows' launcher carries its
 // connections here), taken as this door's authority too.
-pub fn serve_routes(w : World, carry : Option[String], token : host_runtime::CancelToken, listener : Int, door : Door, inbox : host_runtime::Mailbox[Publication], status : () -> String, ready : Channel[Bool], routes : Routes, shown : Int = -1) -> Result[Unit, String] {
+// `unix_socket`: when true, `listener` is a station-owned `0600` AF_UNIX socket (such as `<data>/run/mcp.sock`) so
+// TCP loopback port checks are skipped and only the caller's explicitly registered routes are served.
+pub fn serve_routes(w : World, carry : Option[String], token : host_runtime::CancelToken, listener : Int, door : Door, inbox : host_runtime::Mailbox[Publication], status : () -> String, ready : Channel[Bool], routes : Routes, shown : Int = -1, unix_socket : Bool = false, drain_ms : Int64 = 0L) -> Result[Unit, String] {
   let history = match carry {
     Some(path) => if fs_exists(w,path) {
       let loaded = match fs_read(w,path) { Ok(text) => from_snapshot(text); Err(_) => Err("cannot read event snapshot") }
@@ -289,22 +527,28 @@ pub fn serve_routes(w : World, carry : Option[String], token : host_runtime::Can
     } else { History::new() }
     None => History::new()
   }
-  routes.get("/health", Health)
-  routes.get("/healthz", Health)
-  match door {
-    Admin => routes.get("/admin-api/events", Events)
-    LocalStatus => routes.get("/v1/status", Status)
-    Agents => ()
+  if !unix_socket {
+    routes.get("/health", Health)
+    routes.get("/healthz", Health)
+    match door {
+      Admin => routes.get("/admin-api/events", Events)
+      LocalStatus => routes.get("/v1/status", Status)
+      Agents => ()
+    }
   }
-  let port = match door {
-    LocalStatus => 0
-    _ => {
-      let bound = tcp_local_port(w, listener)
-      if bound <= 0 {
-        let _ = ready.send(false)
-        return Err("cannot determine listener port")
+  let port = if unix_socket {
+    0
+  } else {
+    match door {
+      LocalStatus => 0
+      _ => {
+        let bound = tcp_local_port(w, listener)
+        if bound <= 0 {
+          let _ = ready.send(false)
+          return Err("cannot determine listener port")
+        }
+        bound
       }
-      bound
     }
   }
   let opened : Result[host_runtime::Reactor[Source], String] = host_runtime::Reactor::open(w, token)
@@ -313,8 +557,9 @@ pub fn serve_routes(w : World, carry : Option[String], token : host_runtime::Can
   let answers = match opened_answers { Ok(b) => b; Err(e) => { reactor.close(w); let _ = ready.send(false); return Err(e) } }
   let mut result : Result[Unit, String] = Ok(())
   scope(w, fn(workers : Scope) -> Unit {
-    let s = Server::{ reactor: reactor, answers: answers, serial: 0L, clients: Map::new(), routes: routes, history: history, port: port, shown: shown, token: token, active_hijacks: AtomicInt::new(0), last_overview: None }
+    let s = Server::{ reactor: reactor, answers: answers, serial: 0L, clients: Map::new(), routes: routes, history: history, port: port, shown: shown, token: token, active_hijacks: AtomicInt::new(0), last_overview: None, status_dirty: false, status_due_us: 0L, last_status_sent: "", closing: false, close_on_eof: door is Agents }
     result = s.run(w, workers, listener, inbox, status, ready)
+    if drain_ms > 0L { s.drain(w, workers, status, drain_ms) }
     for fd in s.clients.keys() { s.drop_client(w, fd) }
     answers.stop()
     host_runtime::cancel(token)

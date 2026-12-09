@@ -1,0 +1,533 @@
+import "base_codec"
+import "station_sys"
+
+extern "C" fn hd_free_loopback_port() -> Int
+extern "C" fn hd_sleep_ms(ms : Int) -> Unit
+extern "C" fn hd_close_sock(fd : Int) -> Int
+
+struct KeptAdbServer {
+  pid : Int
+  port : Int
+  mut started : Option[Int64]
+  dir : Option[String]
+}
+
+struct GrantServer {
+  grant_id : String
+  port : Int
+  pid : Int
+  child : Option[station_sys::ChildProcess]
+}
+
+struct PendingRecordRename {
+  tmp_path : String
+  record_path : String
+}
+
+struct GrantServers {
+  adb_fn : () -> Result[Option[String], String]
+  record_path : Option[String]
+  // Returns: 1 = renamed, 0 = held/deferred (retry later), -1 = failed (unlink tmp & propagate error).
+  rename_fn : (String, String) -> Int
+  servers : Map[String, GrantServer]
+  kept : Map[Int, KeptAdbServer]
+  retained_unverified : Array[KeptAdbServer]
+  pending_renames : Array[PendingRecordRename]
+  mut record_corrupt_or_unreadable : Option[String]
+  mut last_write_error : Option[String]
+  mut record_seq : Int64
+  mut next_event_id : Int64
+}
+
+fn GrantServers::new(
+  adb_fn : () -> Result[Option[String], String],
+  record_path : Option[String],
+) -> GrantServers {
+  GrantServers::with_rename(adb_fn, record_path, fn(from : String, to : String) -> Int {
+    if station_sys::rename(from, to) { 1 } else { -1 }
+  })
+}
+
+fn GrantServers::with_rename(
+  adb_fn : () -> Result[Option[String], String],
+  record_path : Option[String],
+  rename_fn : (String, String) -> Int,
+) -> GrantServers {
+  GrantServers::{
+    adb_fn: adb_fn,
+    record_path: record_path,
+    rename_fn: rename_fn,
+    servers: Map::new(),
+    kept: Map::new(),
+    retained_unverified: [],
+    pending_renames: [],
+    record_corrupt_or_unreadable: None,
+    last_write_error: None,
+    record_seq: 0L,
+    next_event_id: 900001L,
+  }
+}
+
+fn adb_servers_record_path(db_path : String) -> Option[String] {
+  if db_path == "" || db_path == ":memory:" { return None }
+  let mut last_sep = -1
+  let mut i = 0
+  while i < db_path.length() {
+    let ch = db_path.code_unit_at(i)
+    if ch == 47 || ch == 92 { last_sep = i }
+    i = i + 1
+  }
+  if last_sep <= 0 { return None }
+  let parent = db_path.slice(0, last_sep)
+  let run_dir = parent + "/run"
+  let _ = station_sys::mkdir_p(run_dir)
+  Some(run_dir + "/adb-servers.json")
+}
+
+fn abs_i64(v : Int64) -> Int64 {
+  if v < 0L { 0L - v } else { v }
+}
+
+// Verifies that `dir` is a flat private ADB socket directory directly under `station_sys::tmpdir()`
+// with prefix `sf-adb-` and zero traversal segments, before `reap()` ever sends SIGTERM or removes it.
+fn is_owned_adb_dir(dir : String) -> Bool {
+  if dir == "" || dir.contains("..") || dir.contains("\x00") { return false }
+  let tmp = station_sys::tmpdir()
+  let pfx = tmp + "/sf-adb-"
+  if dir.starts_with(pfx) {
+    let rest = dir.slice(pfx.length(), dir.length())
+    if rest.length() > 0 && !rest.contains("/") && !rest.contains("\\") {
+      return true
+    }
+  }
+  false
+}
+
+fn kept_entry_json(k : KeptAdbServer) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("pid", base_codec::json_int(k.pid)),
+    ("port", base_codec::json_int(k.port)),
+    (
+      "started",
+      match k.started {
+        Some(ms) => base_codec::json_int64(ms)
+        None => base_codec::json_null()
+      },
+    ),
+  ]
+  match k.dir {
+    Some(d) if d != "" => fields.push(("dir", base_codec::json_str(d)))
+    _ => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+fn kept_servers_to_json(kept : Map[Int, KeptAdbServer], retained : Array[KeptAdbServer]) -> String {
+  let items : Array[base_codec::Json] = []
+  for pid in kept.keys() {
+    match kept.get(pid) {
+      Some(k) => items.push(kept_entry_json(k))
+      None => ()
+    }
+  }
+  for r in retained {
+    if !kept.contains(r.pid) {
+      items.push(kept_entry_json(r))
+    }
+  }
+  base_codec::json_stringify(base_codec::json_arr(items))
+}
+
+fn parse_kept_servers_json(raw : String) -> Array[KeptAdbServer] {
+  let out : Array[KeptAdbServer] = []
+  match base_codec::json_parse(raw) {
+    Ok(Arr(items)) => {
+      for it in items {
+        let pid = match base_codec::json_get(it, "pid") {
+          Some(Num(f, _)) => {
+            let n = f.to_int()
+            if n.to_double() == f && n > 0 { n } else { 0 }
+          }
+          _ => 0
+        }
+        if pid <= 0 { continue }
+        let port = match base_codec::json_get(it, "port") {
+          Some(Num(f, _)) => f.to_int()
+          _ => 0
+        }
+        let started : Option[Int64] = match base_codec::json_get(it, "started") {
+          Some(Num(f, _)) => {
+            let ms = f.to_int64()
+            if ms > 0L { Some(ms) } else { None }
+          }
+          _ => None
+        }
+        let dir : Option[String] = match base_codec::json_get(it, "dir") {
+          Some(Str(s)) if s != "" => Some(s)
+          _ => None
+        }
+        out.push(KeptAdbServer::{ pid: pid, port: port, started: started, dir: dir })
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn GrantServers::drain_pending_renames(self : GrantServers) -> Result[Bool, String] {
+  let remaining : Array[PendingRecordRename] = []
+  let mut blocked = false
+  let mut err : Option[String] = None
+  for item in self.pending_renames {
+    if blocked {
+      remaining.push(item)
+      continue
+    }
+    let res = (self.rename_fn)(item.tmp_path, item.record_path)
+    if res == 0 {
+      blocked = true
+      remaining.push(item)
+    } else if res < 0 {
+      let _ = station_sys::unlink(item.tmp_path)
+      let msg = "failed to rename adb-servers record: " + item.tmp_path + " -> " + item.record_path
+      self.last_write_error = Some(msg)
+      err = Some(msg)
+    }
+  }
+  self.pending_renames.clear()
+  for r in remaining {
+    self.pending_renames.push(r)
+  }
+  match err {
+    Some(e) => Err(e)
+    None => Ok(self.pending_renames.length() == 0)
+  }
+}
+
+fn GrantServers::write_record(self : GrantServers) -> Result[Unit, String] {
+  let record = match self.record_path {
+    Some(p) if p != "" => p
+    _ => return Ok(())
+  }
+  match self.record_corrupt_or_unreadable {
+    Some(msg) => return Err(msg)
+    None => ()
+  }
+  self.record_seq = self.record_seq + 1L
+  let payload = kept_servers_to_json(self.kept, self.retained_unverified)
+  let temp = record + "." + hd_self_pid().to_string() + "." + self.record_seq.to_string() + ".tmp"
+  if station_sys::write_file_mode(temp, payload.to_bytes(), 384) {
+    self.pending_renames.push(PendingRecordRename::{ tmp_path: temp, record_path: record })
+    let _ = self.drain_pending_renames()?
+    Ok(())
+  } else {
+    let _ = station_sys::unlink(temp)
+    let msg = "failed to write temp adb-servers record: " + temp
+    self.last_write_error = Some(msg)
+    Err(msg)
+  }
+}
+
+// Waits until all queued record writes have finished renaming on disk, propagating any write/rename failure.
+fn GrantServers::written(self : GrantServers, max_wait_ms : Int64 = 10000L) -> Result[Unit, String] {
+  let deadline = clock_monotonic_us() + max_wait_ms * 1000L
+  while true {
+    let done = self.drain_pending_renames()?
+    if done { break }
+    if clock_monotonic_us() >= deadline {
+      return Err("timed out waiting for adb-servers record rename")
+    }
+    hd_sleep_ms(5)
+  }
+  match self.last_write_error {
+    Some(e) => {
+      self.last_write_error = None
+      Err(e)
+    }
+    None => Ok(())
+  }
+}
+
+// Reaps ADB servers left behind by a prior station process.
+// - Non-ENOENT read errors or corrupt JSON preserve the existing record untouched and return Err.
+// - Missing/unverifiable `started`, non-ESRCH start-time query failure, start-time mismatch (>2000 ms),
+//   or unowned `dir` (checked BEFORE SIGTERM): NEVER kills PID, NEVER removes dir, retains record!
+// - Confirmed ESRCH (exited process): removes verified owned `dir` without sending SIGTERM.
+fn GrantServers::reap(self : GrantServers) -> Result[Int, String] {
+  let record = match self.record_path {
+    Some(p) if p != "" => p
+    _ => return Ok(0)
+  }
+  let raw = match station_sys::read_file_strict(record) {
+    Ok(b) => b.to_string()
+    Err(station_sys::StrictReadErr::NotFound) => {
+      self.record_corrupt_or_unreadable = None
+      return Ok(0)
+    }
+    Err(_) => {
+      let msg = "failed to read adb-servers record: " + record
+      self.record_corrupt_or_unreadable = Some(msg)
+      return Err(msg)
+    }
+  }
+  if raw.trim() == "" {
+    let msg = "empty/corrupt adb-servers record: " + record
+    self.record_corrupt_or_unreadable = Some(msg)
+    return Err(msg)
+  }
+  match base_codec::json_parse(raw) {
+    Ok(Arr(_)) => {
+      self.record_corrupt_or_unreadable = None
+    }
+    _ => {
+      let msg = "invalid adb-servers record JSON: " + record
+      self.record_corrupt_or_unreadable = Some(msg)
+      return Err(msg)
+    }
+  }
+  let left = parse_kept_servers_json(raw)
+  let retained : Array[KeptAdbServer] = []
+  let mut stopped = 0
+  for k in left {
+    if self.kept.contains(k.pid) { continue }
+    let dir_ok = match k.dir {
+      Some(d) => is_owned_adb_dir(d)
+      None => true
+    }
+    if !dir_ok {
+      // Unowned or tampered directory path: check BEFORE SIGTERM, never touch or kill, retain record!
+      retained.push(k)
+      continue
+    }
+    let actual_opt = station_sys::proc_start_time_ms(k.pid)
+    match (k.started, actual_opt) {
+      // Missing expected start time: cannot verify process identity -> NEVER kill, NEVER delete dir, retain record!
+      (None, _) => {
+        retained.push(k)
+        continue
+      }
+      // `proc_start_time_ms` returned None: distinguish confirmed ESRCH (dead) vs alive/unreadable query failure!
+      (Some(_), None) => {
+        let probe_rc = station_sys::proc_kill(k.pid, 0, false)
+        if station_sys::proc_kill_is_esrch(probe_rc) {
+          match k.dir {
+            Some(d) => cleanup_private_adb_dir(d, d + "/s")
+            None => ()
+          }
+        } else {
+          retained.push(k)
+        }
+        continue
+      }
+      // Live process with mismatched start time (PID reused): NEVER kill, NEVER delete dir, retain record!
+      (Some(expected), Some(actual)) if abs_i64(actual - expected) > 2000L => {
+        retained.push(k)
+        continue
+      }
+      // Verified identity & verified dir ownership: send SIGTERM, then clean up owned socket dir.
+      (Some(_), Some(_)) => {
+        let rc = station_sys::proc_kill(k.pid, 15, false)
+        if rc == 0 {
+          stopped = stopped + 1
+          match k.dir {
+            Some(d) => cleanup_private_adb_dir(d, d + "/s")
+            None => ()
+          }
+        } else {
+          retained.push(k)
+        }
+      }
+    }
+  }
+  self.retained_unverified.clear()
+  for r in retained { self.retained_unverified.push(r) }
+  self.write_record()?
+  Ok(stopped)
+}
+
+// Registers a dedicated grant ADB server started by `phone_grant_door.pion` into the single
+// `<data>/run/adb-servers.json` source of truth so restarts cleanly reap it after a crash.
+fn GrantServers::register_running(
+  self : GrantServers,
+  grant_id : String,
+  pid : Int,
+  port : Int,
+  dir : Option[String],
+) -> Result[Unit, String] {
+  if pid <= 0 { return Ok(()) }
+  match self.record_corrupt_or_unreadable {
+    Some(msg) => return Err(msg)
+    None => ()
+  }
+  let started = station_sys::proc_start_time_ms(pid)
+  self.servers.set(
+    own_str(grant_id),
+    GrantServer::{ grant_id: own_str(grant_id), port: port, pid: pid, child: None },
+  )
+  self.kept.set(pid, KeptAdbServer::{ pid: pid, port: port, started: started, dir: dir })
+  self.write_record()
+}
+
+fn GrantServers::unregister_running(self : GrantServers, grant_id : String, pid : Int) -> Unit {
+  match self.servers.get(grant_id) {
+    Some(cur) if cur.pid == pid => { self.servers.remove(grant_id) }
+    _ => ()
+  }
+  if self.kept.contains(pid) {
+    self.kept.remove(pid)
+    let _ = self.write_record()
+  }
+}
+
+fn probe_loopback_ready(port : Int) -> Bool {
+  let fd = hd_tcp_connect_nb("127.0.0.1".as_cstr(), port)
+  if fd < 0 { return false }
+  let mut tries = 0
+  while tries < 10 {
+    if hd_tcp_connect_finish(fd) == 0 {
+      let _ = hd_close_sock(fd)
+      return true
+    }
+    hd_sleep_ms(5)
+    tries = tries + 1
+  }
+  let _ = hd_close_sock(fd)
+  false
+}
+
+fn pid_is_alive(pid : Int) -> Bool {
+  if pid <= 0 { return false }
+  !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, 0, false))
+}
+
+fn GrantServers::prune_exited(self : GrantServers) -> Unit {
+  let gone_ids : Array[String] = []
+  let gone_pids : Array[Int] = []
+  for id in self.servers.keys() {
+    match self.servers.get(id) {
+      Some(gs) => {
+        if !pid_is_alive(gs.pid) {
+          gone_ids.push(id)
+          gone_pids.push(gs.pid)
+          match gs.child {
+            Some(ch) => { let _ = ch.close() }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if gone_ids.length() == 0 { return }
+  for id in gone_ids { self.servers.remove(id) }
+  let mut removed_kept = false
+  for pid in gone_pids {
+    if self.kept.contains(pid) {
+      self.kept.remove(pid)
+      removed_kept = true
+    }
+  }
+  if removed_kept {
+    let _ = self.write_record()
+  }
+}
+
+fn GrantServers::ensure(self : GrantServers, id : String) -> Result[Option[GrantServer], String] {
+  self.prune_exited()
+  match self.servers.get(id) {
+    Some(existing) => return Ok(Some(existing))
+    None => ()
+  }
+
+  let adb_opt = (self.adb_fn)()?
+  let adb_bin = match adb_opt {
+    Some(b) if b != "" => b
+    _ => return Ok(None)
+  }
+
+  let mut attempt = 0
+  while attempt < 3 {
+    attempt = attempt + 1
+    let port = hd_free_loopback_port()
+    if port <= 0 { continue }
+    self.next_event_id = self.next_event_id + 1L
+    let opts = station_sys::SpawnOptions::{
+      program: adb_bin,
+      args: ["-P", port.to_string(), "server", "nodaemon"],
+      env: None,
+      cwd: "",
+      new_pgid: false,
+      strip_malloc_space_efficient: false,
+      pipe_stdin: false,
+      pipe_stdout: false,
+      pipe_stderr: false,
+    }
+    let child = match station_sys::proc_spawn(self.next_event_id, opts) {
+      Ok(c) => c
+      Err(_) => continue
+    }
+    let cpid = child.pid
+
+    let deadline = clock_monotonic_us() + 5000000L
+    let mut up = false
+    while clock_monotonic_us() < deadline {
+      if !pid_is_alive(cpid) { break }
+      if probe_loopback_ready(port) {
+        up = true
+        break
+      }
+      hd_sleep_ms(25)
+    }
+
+    if up {
+      let started = station_sys::proc_start_time_ms(cpid)
+      let gs = GrantServer::{
+        grant_id: own_str(id),
+        port: port,
+        pid: cpid,
+        child: Some(child),
+      }
+      self.servers.set(own_str(id), gs)
+      self.kept.set(cpid, KeptAdbServer::{ pid: cpid, port: port, started: started, dir: None })
+      let _ = self.write_record()
+      return Ok(Some(gs))
+    }
+
+    let _ = child.kill(9, false)
+    let _ = child.close()
+  }
+  Ok(None)
+}
+
+fn GrantServers::ids(self : GrantServers) -> Array[String] {
+  self.prune_exited()
+  self.servers.keys()
+}
+
+fn GrantServers::stop(self : GrantServers, id : String) -> Unit {
+  match self.servers.get(id) {
+    Some(gs) => {
+      self.servers.remove(id)
+      match gs.child {
+        Some(ch) => {
+          let _ = ch.kill(15, false)
+          let _ = ch.close()
+        }
+        None => {
+          let _ = station_sys::proc_kill(gs.pid, 15, false)
+        }
+      }
+      if self.kept.contains(gs.pid) {
+        self.kept.remove(gs.pid)
+        let _ = self.write_record()
+      }
+    }
+    None => ()
+  }
+}
+
+fn GrantServers::close(self : GrantServers) -> Unit {
+  for id in self.servers.keys() {
+    self.stop(id)
+  }
+}

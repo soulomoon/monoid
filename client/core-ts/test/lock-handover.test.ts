@@ -26,7 +26,7 @@ import type { CoreError } from "../src/error.ts";
 import { type Entry, canonical, entryHash, next } from "../src/lock.ts";
 import { hex } from "../src/util.ts";
 import { ownBuild, setOwnBuild } from "../src/station/oldest.ts";
-import { handOver, handOverState, held, inForceOf, lockView, pendingHeld, read } from "../src/views/lock.ts";
+import { handOver, handOverState, handingOver, handsOver, held, inForceOf, lockView, pendingHeld, read } from "../src/views/lock.ts";
 import { serveTrusted, tryOne } from "../src/views/pair.ts";
 import { pipe } from "./lock-rig.ts";
 import { jsonResponse } from "../src/testing.ts";
@@ -150,7 +150,7 @@ for (const mine of ["admin", "otherKey", "unpinned"] as const) {
   });
 }
 
-test("without the host's flag, the device's clock before HAND_OVER_FROM: lock.handOver is no call", async () => {
+test("without the host's flags: lock.handOver is no call", async () => {
   const w = await setUp({ flag: false, early: true });
   const out = await w.run(Effect.tryPromise({ try: () => w.r.ask("lock.handOver", { workspace: "ws" }), catch: (e) => e as CoreError }));
   assert.equal(out.error?.code, "unknown_call", out.error?.message);
@@ -161,10 +161,32 @@ test("without the host's flag, the device's clock before HAND_OVER_FROM: lock.ha
   assert.equal((await on.stations.A.chain(null))?.state?.moved, on.gMe, "with it: handed over");
 });
 
-// An app's own host, which says neither `handOverByTests` nor `handOverAuto` (the hold of 2026-11-14 taken out, what the
-// locks' rounds showed a moved workspace doing wrong mended): past HAND_OVER_FROM its chain is handed over by itself as
-// the lock is read, nothing said in anyone's log and nobody asked.
-test("on a host not made for tests, past HAND_OVER_FROM: handed over by itself as the lock is read, nothing said, nobody asked", async () => {
+// An app's own host, which says neither `handOverByTests` nor `handOverAuto`: HAND_OVER_FROM is null, so whatever its
+// clock says (2030 here) its chain is never handed over by itself, nothing is planned or signed, and `lock.handOver`
+// is no call.
+test("on an app's own host, its clock in 2030: never handed over by itself, lock.handOver no call, nothing moved", async () => {
+  assert.equal(HAND_OVER_FROM, null);
+  const w = await setUp({ production: true });
+  w.r.host.advance(1_900_000_000_000 - w.r.host.nowMs()); // 2030-03-17
+  signIn(w.r.host);
+  assert.equal(handsOver(w.inner), false, "not handed over by themselves here");
+  assert.equal(handingOver(w.inner, "ws", "s1"), false);
+  assert.equal(handOverState(w.inner, "ws"), null, "nothing of a handover shown");
+  await w.run(read(w.inner, "ws"));
+  await w.run(read(w.inner, "ws"));
+  assert.deepEqual(await movedAt(w), [null, null], "nothing moved");
+  const out = await w.run(Effect.tryPromise({ try: () => w.r.ask("lock.handOver", { workspace: "ws" }), catch: (e) => e as CoreError }));
+  assert.equal(out.error?.code, "unknown_call", out.error?.message);
+  await w.run(read(w.inner, "ws"));
+  assert.deepEqual(await movedAt(w), [null, null], "nor after the call");
+  assert.equal(held(w.inner, "ws")?.entries.some((e) => e.kind === "moved"), false);
+  assert.deepEqual(w.said(), [], "nothing said");
+  assert.equal(w.asked(), 0, "nobody asked");
+});
+
+// A host made for tests that says `handOverAuto` and no `handOverByTests` (as a workspace moved while HAND_OVER_FROM was
+// a date): its chain is handed over by itself as the lock is read, nothing said in anyone's log and nobody asked.
+test("on a host saying handOverAuto alone: handed over by itself as the lock is read, nothing said, nobody asked", async () => {
   const w = await setUp({ flag: false });
   await w.run(read(w.inner, "ws"));
   await w.run(read(w.inner, "ws"));
@@ -280,7 +302,7 @@ for (const wins of ["bob", "this device"] as const) {
 
 // Handed over by itself (views/lock.ts `handsOver`, `movedBySelf`): nobody calls `lock.handOver` and nobody is asked;
 // the `moved` is signed with no key in hand as the lock is held, once nothing holds it back. On every host from
-// HAND_OVER_FROM (the device's clock here past it, no `handOverAuto`): what holds a workspace back is what uses it.
+// a host saying `handOverAuto` (the worlds here without `early`): what holds a workspace back is what uses it.
 const DAY = 86400;
 
 // No app device but the one that moves the chain holds a handover back (the user, 2026-11-14: a phone of his own he no
@@ -439,7 +461,7 @@ test("a member with only a web page, moved by itself, the page run out: their fi
   assert.equal(w.asked(), 1, "nothing more asked of the owner");
 });
 
-test("the switch off (the device's clock before HAND_OVER_FROM): nothing moved", async () => {
+test("the switch off (no handOverAuto): nothing moved", async () => {
   const w = await setUp({ early: true });
   assert.equal(handOverState(w.inner, "ws"), null, "not this device's to hand over by itself");
   await w.run(read(w.inner, "ws"));

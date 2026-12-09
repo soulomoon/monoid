@@ -34,6 +34,7 @@ struct sqlite3_stmt {
     int bound_mask;
     int reset_count;
     int clear_count;
+    int vm_steps;
 };
 
 typedef struct sqlite3 sqlite3;
@@ -87,6 +88,10 @@ const char *sqlite3_errstr(int rc) {
 
 int sqlite3_changes(sqlite3 *db) {
     return db != NULL ? db->changes : 0;
+}
+
+int64_t sqlite3_total_changes64(sqlite3 *db) {
+    return db != NULL ? (int64_t)db->changes : 0;
 }
 
 int sqlite3_get_autocommit(sqlite3 *db) {
@@ -145,11 +150,21 @@ int sqlite3_clear_bindings(sqlite3_stmt *stmt) {
 
 int sqlite3_step(sqlite3_stmt *stmt) {
     if (stmt == NULL) return 21;
+    stmt->vm_steps++;
     return 101; // SQLITE_DONE
 }
 
 int sqlite3_stmt_readonly(sqlite3_stmt *stmt) {
     return stmt != NULL ? stmt->readonly : 0;
+}
+
+int sqlite3_stmt_status(sqlite3_stmt *stmt, int op, int resetFlg) {
+    if (stmt == NULL) return 0;
+    int val = (op == 4) ? stmt->vm_steps : 0;
+    if (resetFlg && op == 4) {
+        stmt->vm_steps = 0;
+    }
+    return val;
 }
 
 int sqlite3_bind_parameter_count(sqlite3_stmt *stmt) {
@@ -522,6 +537,25 @@ int main(void) {
                 }
             }
         }
+    }
+
+    // Verify stq_stmt_status count, reset, and invalid-handle safety.
+    {
+        int64_t sdb = stq_open(":memory:", 6, 0);
+        REQUIRE(sdb > 0);
+        int32_t prc = 0;
+        const char *q = "SELECT 1";
+        int64_t ss = stq_prepare(sdb, q, (int32_t)strlen(q), &prc);
+        REQUIRE(ss > 0 && prc == 0);
+        REQUIRE(stq_stmt_status(ss, 4, 0) == 0);
+        REQUIRE(stq_step(ss) == 101);
+        REQUIRE(stq_step(ss) == 101);
+        REQUIRE(stq_stmt_status(ss, 4, 0) == 2);
+        REQUIRE(stq_stmt_status(ss, 4, 1) == 2);
+        REQUIRE(stq_stmt_status(ss, 4, 0) == 0);
+        REQUIRE(stq_finalize(ss) == 0);
+        REQUIRE(stq_stmt_status(ss, 4, 0) == 0);
+        REQUIRE(stq_close(sdb) == 0);
     }
 
     printf("station_sqlite_test: ALL PASSED\n");

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CPU_EVERY_MS, CPU_SPAN_MS, CpuWindow, Host } from "../src/api/host.ts";
 import { Gpus, type Run, appleGpu, runOn, macDiscreteGpus, nvidiaGpus, windowsAmdGpus } from "../src/jobs/gpu.ts";
+import { sandboxDescribed } from "../src/agents/sandbox.ts";
 import { Net, OLDER, detailed, measure, summary } from "../src/jobs/load.ts";
 
 test("the CPUs' recent business is an average over about the last minute, not the moment's", () => {
@@ -201,6 +202,10 @@ test("measured from the host page's sample, and said in one line; what a station
   assert.equal(summary(null), OLDER);
   assert.equal(summary({ unavailable: "not measured within 1 s" }), "unknown (not measured within 1 s)");
   assert.deepEqual(detailed({ protocol: 1, tasks: true }), { protocol: 1, tasks: true, load: OLDER });
+  // A sandbox has no load of its own: it is no older station.
+  for (const box of [{ name: "colab-l4", kind: "colab" as const, gpu: "L4" as const }, { name: "linux", target: "{name}.w@sandbox.example.com" }]) {
+    assert.deepEqual(detailed(sandboxDescribed(box)), sandboxDescribed(box));
+  }
 });
 
 test("unknown memory is never reported as all available", async () => {

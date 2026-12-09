@@ -44,8 +44,17 @@ async function until(_what: string, check: () => boolean) {
 
 /// A machine whose memory and input the test says. (Its CPUs are nothing to the queue: none of these says them.)
 type State = { pressure: Pressure; idle?: number };
-function machine(state: State): Machine {
-  return { pressure: async () => state.pressure, inputIdle: async () => state.idle ?? null };
+function machine(state: State, counts: { pressure: number; idle: number }): Machine {
+  return {
+    pressure: async () => {
+      counts.pressure++;
+      return state.pressure;
+    },
+    inputIdle: async () => {
+      counts.idle++;
+      return state.idle ?? null;
+    },
+  };
 }
 
 function rig(state: State, store?: Store, data?: string) {
@@ -56,11 +65,12 @@ function rig(state: State, store?: Store, data?: string) {
   const s = store ?? Store.open(":memory:");
   const clock = testClock();
   const told: string[] = [];
-  const jobs = new Jobs({ store: s, data: dir, notify: (_s, t) => void told.push(t), link: () => null, clock, machine: machine(state) });
+  const counts = { pressure: 0, idle: 0 };
+  const jobs = new Jobs({ store: s, data: dir, notify: (_s, t) => void told.push(t), link: () => null, clock, machine: machine(state, counts) });
   all.push(jobs);
   const start = (id: string, session: string, command: string, screen = false, small = false) =>
     jobs.startId(`remote:${session}`, id, command, work, null, false, `remote_${id}`, false, { screen, small });
-  return { jobs, store: s, clock, start, dir, told };
+  return { jobs, store: s, clock, start, dir, told, counts };
 }
 
 /// Stops a job. Its group may outlive its leader a moment (what it ran not yet reaped), and the stop's grace looks again
@@ -163,6 +173,15 @@ describe("the queue", { skip: WINDOWS && "jobs' groups and sh" }, () => {
     assert.equal((await r.jobs.queueOf(second.id))!.why, "memory");
     assert.deepEqual((await r.jobs.queueOf(second.id))!.decision, { memoryPressure: "high" });
     state.pressure = "normal";
+    // A single normal look after pressure is not memory to spare: wait until the look reads pressure and advances to
+    // inputIdle (meaning `note_pressure("normal")` has been processed), then verify the ordinary task stays queued.
+    const beforePressure = r.counts.pressure;
+    const beforeIdle = r.counts.idle;
+    await r.clock.move(LOOK_MS);
+    await until("first normal look processed", () => r.counts.pressure > beforePressure && r.counts.idle > beforeIdle);
+    assert.equal((await r.jobs.queueOf(second.id))!.why, "memory");
+    assert.deepEqual((await r.jobs.queueOf(second.id))!.decision, { memoryPressure: "high" });
+    assert.equal(r.store.getJob(second.id)!.queued, true, "one normal look must not release ordinary task");
     await looks(r.clock, () => r.store.getJob(second.id)!.queued !== true);
   });
 

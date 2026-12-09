@@ -1,0 +1,224 @@
+// Production SQL builders and bounded job-scope lookup for `ReadingStepper`,
+// extracted from `search_docs.pion` so tests inspect the exact production SQL strings.
+
+import "base_codec"
+import "host_shim"
+import "sql_db"
+
+fn message_keys_sql(range : String, limit : String, legacy : Bool) -> String {
+  let from = if legacy { "legacy_said" } else { "entries INDEXED BY entries_said" }
+  let extra = if legacy { "" } else { " AND kind = 'message' AND letter IS NULL" }
+  "\n  SELECT n FROM " +
+  from +
+  "\n    WHERE thread = ?1 AND " +
+  range +
+  extra +
+  "\n  UNION ALL\n  SELECT n FROM entries\n    WHERE thread = ?1 AND " +
+  range +
+  " AND kind = 'message' AND letter IS NOT NULL\n  ORDER BY n LIMIT " +
+  limit
+}
+
+fn messages_sql(range : String, limit : String, legacy : Bool) -> String {
+  "SELECT n, author_kind, author, text, attachments, agent_identity, created_at FROM merged WHERE thread = ?1 AND n IN (" +
+  message_keys_sql(range, limit, legacy) +
+  "\n) ORDER BY n"
+}
+
+fn message_times_sql(range : String, limit : String, legacy : Bool) -> String {
+  "SELECT n, at FROM entries WHERE thread = ?1 AND kind = 'message' AND n IN (" +
+  message_keys_sql(range, limit, legacy) +
+  "\n) ORDER BY n"
+}
+
+pub fn search_first_messages_sql(legacy : Bool = false) -> String {
+  messages_sql("n <= ?2", "?3", legacy)
+}
+
+pub fn search_next_messages_sql(legacy : Bool = false) -> String {
+  messages_sql("n > ?2 AND n <= ?3", "?4", legacy)
+}
+
+pub fn search_first_message_times_sql(legacy : Bool = false) -> String {
+  message_times_sql("n <= ?2", "?3", legacy)
+}
+
+pub fn search_next_message_times_sql(legacy : Bool = false) -> String {
+  message_times_sql("n > ?2 AND n <= ?3", "?4", legacy)
+}
+
+pub fn job_scope_sessions_sql() -> String {
+  "SELECT session, instr(session, char(0)) AS nul FROM session_list_rows WHERE kind = ? AND ws = ?\n  ORDER BY archived, connect, session LIMIT ?"
+}
+
+pub fn job_scope_nul_workspaces_sql() -> String {
+  "SELECT session, instr(session, char(0)) AS nul FROM session_list_rows\n  WHERE kind = 1 AND ws >= (?1 || char(0)) AND ws < (?1 || char(1)) ORDER BY ws, archived, connect, session LIMIT ?2"
+}
+
+pub fn search_job_batch_first_sql() -> String {
+  "SELECT rowid AS seq, id, name, command, cwd, port, state, started_at FROM jobs WHERE session_key = ? AND rowid <= ? ORDER BY rowid LIMIT ?"
+}
+
+pub fn search_job_batch_next_sql() -> String {
+  "SELECT rowid AS seq, id, name, command, cwd, port, state, started_at FROM jobs WHERE session_key = ? AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?"
+}
+
+pub fn search_job_session_first_sql(end_expr : String) -> String {
+  "SELECT session_key, CAST(session_key AS BLOB) AS bytes, typeof(session_key) AS storage FROM jobs INDEXED BY jobs_by_session\n              WHERE session_key <= " +
+  end_expr +
+  " ORDER BY session_key LIMIT 1"
+}
+
+pub fn search_job_session_next_sql(after_expr : String, end_expr : String) -> String {
+  "SELECT session_key, CAST(session_key AS BLOB) AS bytes, typeof(session_key) AS storage FROM jobs INDEXED BY jobs_by_session\n              WHERE session_key > " +
+  after_expr +
+  " AND session_key <= " +
+  end_expr +
+  "\n              ORDER BY session_key LIMIT 1"
+}
+
+pub fn small_job_scope_of(
+  db : sql_db::Db,
+  asker : Asker,
+  end : String,
+) -> Result[(Option[Array[String]], Bool), String] {
+  if !is_ascii_printable(asker.workspace) || !is_ascii_printable(end) {
+    return Ok((None, false))
+  }
+  let mut pending = false
+  let res = db.savepoint_swallow_err(
+    "search_job_scope",
+    fn(sp_db : sql_db::Db) -> Result[Option[Array[String]], String] {
+      let db = sp_db
+      let has_meta = match db_exists(db, "table", "session_list_meta") {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      if !has_meta {
+        return Ok(None)
+      }
+      let meta = match db_one(db, "SELECT version, complete FROM session_list_meta WHERE id = 1", []) {
+        Ok(Some(m)) => m
+        Ok(None) => return Ok(None)
+        Err(e) => return Err(e)
+      }
+      match meta.get("version") {
+        Some(base_codec::Json::Num(v, _)) => if v != 1.0 { return Ok(None) }
+        _ => return Ok(None)
+      }
+      match meta.get("complete") {
+        Some(base_codec::Json::Num(v, _)) => {
+          if v != 1.0 {
+            pending = true
+            return Ok(None)
+          }
+        }
+        _ => {
+          pending = true
+          return Ok(None)
+        }
+      }
+      let scopes : Array[(Int, String)] = [(1, asker.workspace)]
+      if asker.workspace != "*" {
+        scopes.push((1, "*"))
+      }
+      if asker.home {
+        scopes.push((0, ""))
+      }
+      let limit = 64
+      let keys : Array[String] = []
+      let mut read = 0
+      let take = fn(rows : Array[Map[String, base_codec::Json]]) -> Bool {
+        read = read + rows.length()
+        if read > limit {
+          return false
+        }
+        for i in 0..<rows.length() {
+          let r = rows[i]
+          let s = match row_field(r, "session") {
+            base_codec::Json::Str(v) => v
+            _ => return false
+          }
+          let nul_ok = match row_field(r, "nul") {
+            base_codec::Json::Num(v, _) => v == 0.0
+            _ => false
+          }
+          if !is_ascii_printable(s) || !nul_ok {
+            return false
+          }
+          if !host_shim::str_arr_contains(keys, s) {
+            keys.push(s)
+          }
+        }
+        true
+      }
+      for i in 0..<scopes.length() {
+        let (sk, sw) = scopes[i]
+        let rows = match db.all(
+          job_scope_sessions_sql(),
+          [base_codec::json_int(sk), base_codec::json_str(sw), base_codec::json_int(limit + 1 - read)],
+        ) {
+          Ok(rs) => rs
+          Err(e) => return Err(e.message)
+        }
+        if !take(rows) {
+          return Ok(None)
+        }
+        if sk == 1 {
+          let rows2 = match db.all(
+            job_scope_nul_workspaces_sql(),
+            [base_codec::json_str(sw), base_codec::json_int(limit + 1 - read)],
+          ) {
+            Ok(rs) => rs
+            Err(e) => return Err(e.message)
+          }
+          if !take(rows2) {
+            return Ok(None)
+          }
+        }
+      }
+      let has_audit = match db_exists(db, "table", "search_job_session_audit") {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      if !has_audit {
+        pending = true
+        return Ok(None)
+      }
+      let audit = match db_one(db, "SELECT version, complete FROM search_job_session_audit WHERE id = 1", []) {
+        Ok(Some(a)) => a
+        Ok(None) => return Ok(None)
+        Err(e) => return Err(e)
+      }
+      match audit.get("version") {
+        Some(base_codec::Json::Num(v, _)) => if v != 1.0 { return Ok(None) }
+        _ => return Ok(None)
+      }
+      match audit.get("complete") {
+        Some(base_codec::Json::Num(v, _)) => {
+          if v != 1.0 {
+            pending = true
+            return Ok(None)
+          }
+        }
+        _ => {
+          pending = true
+          return Ok(None)
+        }
+      }
+      let out : Array[String] = []
+      for i in 0..<keys.length() {
+        if compare_units(keys[i], end) <= 0 {
+          out.push(keys[i])
+        }
+      }
+      sort_by(out, compare_units)
+      Ok(Some(out))
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  )
+  match res {
+    Ok(v) => Ok((v, pending))
+    Err(e) => Err(e)
+  }
+}

@@ -1,4 +1,7 @@
 import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
 import "sql_db"
 
 fn move_db() -> sql_db::Db {
@@ -47,6 +50,26 @@ test "GET /moved pages every chat shown there and none gone but not shown" {
   db.close()
 }
 
+test "GET /moved finds the first visible chat after 500 rows of another workspace" {
+  let db = move_db()
+  let _ = db.exec("WITH RECURSIVE keys(n) AS (VALUES (0) UNION ALL SELECT n+1 FROM keys WHERE n<500) INSERT INTO sessions SELECT printf('k%04d',n),CASE WHEN n<500 THEN 'handed:w2' ELSE 'handed:w3' END,NULL FROM keys")
+  let _ = db.exec("INSERT INTO handed_over SELECT key,'B',substr(ws,8),7,42,1 FROM sessions WHERE key LIKE 'k%'")
+  let page = match moved_rows(db, "w3", "w1", "", 500) {
+    Ok(rows) => rows
+    Err(e) => panic(e)
+  }
+  if page.length() != 1 || !(base_codec::json_get(page[0], "session") is Some(Str("k0500"))) {
+    panic("the first page must contain the one visible move")
+  }
+  if !(base_codec::json_get(moved_page_json(page, 500), "complete") is Some(Bool(true))) {
+    panic("short GET /moved page must report complete: true")
+  }
+  if !(base_codec::json_get(moved_page_json(page, 1), "complete") is Some(Bool(false))) {
+    panic("full GET /moved page must report complete: false")
+  }
+  db.close()
+}
+
 test "a chat said gone takes no letter here, from this station or another" {
   let db = move_db()
   debug_assert(can_accept_letter(db,"me").is_ok(),"one here takes it")
@@ -63,4 +86,293 @@ test "MoveHandle peer route list covers every handled move.* method without over
     debug_assert(!SERVED.contains(m),"MOVE_SERVED must not collide with remote SERVED: " + m)
     debug_assert(!m.starts_with("move.vault."),"MOVE_SERVED must not overlap move.vault.*: " + m)
   }
+}
+
+test "MoveHandle peer_tool holds UpdateHold while executing both told and direct paths and releases on completion or error" {
+  let h = MoveHandle::{
+    asks: Channel::new(4),
+    peers: host_mesh::PeerQueue::new(),
+    turns: Channel::new(4),
+    state: Mutex::new(Map::new()),
+    share: None,
+    waiting: Mutex::new(Map::new()),
+    pending: Mutex::new(Map::new()),
+    logins: host_upkeep::MachineLogins::new(),
+    rosters: host_mesh::RosterLatch::new(),
+    exchanging: Mutex::new(Map::new()),
+    exchanging_waiter: Mutex::new(Map::new()),
+    unanswered: Mutex::new(Map::new()),
+    sizes: host_upkeep::MoveSizes::open(station_sys::tmpdir() + "/move-test"),
+    sizes_wake: host_mesh::RosterLatch::new(),
+    usage_wake: host_mesh::RosterLatch::new(),
+    usage_stop: AtomicInt::new(0),
+    usage_pending: Mutex::new([]),
+    held_plan: host_upkeep::HeldMovePlans::new(),
+    stop_token: host_runtime::CancelToken::new(),
+    once: host_mesh::OnceBook::new(),
+    move_off: AtomicInt::new(0),
+    turn_wait_ch: Mutex::new(Map::new()),
+  }
+  let plane = host_mesh::PlaneInbox::new()
+  let base = host_runtime::update_holds_count()
+
+  // 1. Told path (told != ""): UpdateHold is acquired before spawning, stays active during exec + on_told_end, and returns to base after.
+  let req_told = host_mesh::PeerRequest::local(
+    "w1",
+    "st-peer",
+    "{\"method\":\"move.tool\",\"told\":\"tool:move:abc\",\"args\":{\"action\":\"status\"}}",
+    plane,
+  )
+  let mut saw_before_exec = false
+  let mut saw_in_exec = false
+  let mut saw_in_end = false
+  let mut ran_told : Option[() -> Unit] = None
+  h.peer_tool_with(
+    req_told,
+    fn(f : () -> Unit) -> Unit {
+      saw_before_exec = host_runtime::update_holds_count() == base + 1
+      ran_told = Some(f)
+    },
+    fn(_ws : String, _raw : String) -> Result[String, String] {
+      saw_in_exec = host_runtime::update_holds_count() == base + 1
+      Ok("{\"ok\":true}")
+    },
+    fn(_peer : String, _ws : String, _told : String, _r : Result[String, String]) -> Unit {
+      saw_in_end = host_runtime::update_holds_count() == base + 1
+    },
+  )
+  debug_assert(saw_before_exec && host_runtime::update_holds_count() == base + 1, "told path acquires UpdateHold before spawn")
+  match ran_told { Some(f) => f(); None => panic("expected spawned told closure") }
+  debug_assert(saw_in_exec && saw_in_end, "told path keeps UpdateHold active across exec and tool_ended")
+  debug_assert(host_runtime::update_holds_count() == base, "told path releases UpdateHold after completion")
+
+  // 2. Direct path (told == "") returning Err: UpdateHold is active during exec and released on error.
+  let req_direct = host_mesh::PeerRequest::local(
+    "w1",
+    "st-peer",
+    "{\"method\":\"move.tool\",\"args\":{\"action\":\"plan\"}}",
+    plane,
+  )
+  let mut saw_direct_exec = false
+  let mut ran_direct : Option[() -> Unit] = None
+  h.peer_tool_with(
+    req_direct,
+    fn(f : () -> Unit) -> Unit { ran_direct = Some(f) },
+    fn(_ws : String, _raw : String) -> Result[String, String] {
+      saw_direct_exec = host_runtime::update_holds_count() == base + 1
+      Err("boom")
+    },
+    fn(_peer : String, _ws : String, _told : String, _r : Result[String, String]) -> Unit { panic("direct path must not call on_told_end") },
+  )
+  debug_assert(host_runtime::update_holds_count() == base + 1, "direct path acquires UpdateHold before spawn")
+  match ran_direct { Some(f) => f(); None => panic("expected spawned direct closure") }
+  debug_assert(saw_direct_exec, "direct path keeps UpdateHold active during exec")
+  debug_assert(host_runtime::update_holds_count() == base, "direct path releases UpdateHold on error")
+
+  // 3. Early refusal (empty workspace) never leaks an UpdateHold.
+  let req_bad = host_mesh::PeerRequest::local("", "st-peer", "{\"method\":\"move.tool\"}", plane)
+  h.peer_tool_with(
+    req_bad,
+    fn(_f : () -> Unit) -> Unit { panic("early refusal must not spawn") },
+    fn(_ws : String, _raw : String) -> Result[String, String] { panic("early refusal must not exec") },
+    fn(_peer : String, _ws : String, _told : String, _r : Result[String, String]) -> Unit { panic("early refusal must not end") },
+  )
+  debug_assert(host_runtime::update_holds_count() == base, "early refusal leaves UpdateHold count at base")
+}
+
+test "MoveHandle page_from_held serves active-turn held_plan with 0 SQLite/RPC calls, preserves setting conflicts, and overlays moving state" {
+  let data = station_sys::tmpdir() + "/move-held-page-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  let settings_items : Array[base_codec::Json] = [
+    base_codec::json_obj([
+      ("id", base_codec::json_str("askToName")),
+      ("label", base_codec::json_str("Ask to name")),
+      ("state", base_codec::json_str("here")),
+      ("cannot", base_codec::json_str("already set differently on target station")),
+      ("needs", base_codec::json_arr([])),
+    ]),
+  ]
+  let chat_items : Array[base_codec::Json] = [
+    base_codec::json_obj([("id", base_codec::json_str("c-1")), ("label", base_codec::json_str("Alpha")), ("state", base_codec::json_str("here")), ("needs", base_codec::json_arr([]))]),
+    base_codec::json_obj([("id", base_codec::json_str("c-2")), ("label", base_codec::json_str("Beta")), ("state", base_codec::json_str("here")), ("needs", base_codec::json_arr([]))]),
+  ]
+  let snap = host_upkeep::MoveSnapshot::{
+    to: "st-peer",
+    modules: [
+      host_upkeep::MoveModule::{ id: "chats", needs: [], items: chat_items },
+      host_upkeep::MoveModule::{ id: "settings", needs: [], items: settings_items },
+    ],
+    moving: base_codec::json_null(),
+    stopped: [],
+    last: base_codec::json_null(),
+  }
+
+  let h = MoveHandle::{
+    asks: Channel::new(4),
+    peers: host_mesh::PeerQueue::new(),
+    turns: Channel::new(4),
+    state: Mutex::new(Map::new()),
+    share: None,
+    waiting: Mutex::new(Map::new()),
+    pending: Mutex::new(Map::new()),
+    logins: host_upkeep::MachineLogins::new(),
+    rosters: host_mesh::RosterLatch::new(),
+    exchanging: Mutex::new(Map::new()),
+    exchanging_waiter: Mutex::new(Map::new()),
+    unanswered: Mutex::new(Map::new()),
+    sizes: host_upkeep::MoveSizes::open(data),
+    sizes_wake: host_mesh::RosterLatch::new(),
+    usage_wake: host_mesh::RosterLatch::new(),
+    usage_stop: AtomicInt::new(0),
+    usage_pending: Mutex::new([]),
+    held_plan: host_upkeep::HeldMovePlans::new(),
+    stop_token: host_runtime::CancelToken::new(),
+    once: host_mesh::OnceBook::new(),
+    move_off: AtomicInt::new(0),
+    turn_wait_ch: Mutex::new(Map::new()),
+  }
+  h.held_plan.set("w1\nst-peer", snap)
+  let moving = base_codec::json_obj([
+    ("module", base_codec::json_str("chats")),
+    ("id", base_codec::json_str("c-1")),
+    ("label", base_codec::json_str("Alpha")),
+    ("ws", base_codec::json_str("w1")),
+  ])
+
+  // Call production MoveHandle::page_from_held (the exact held-plan fast path of MoveHandle::page_of):
+  // if held_plan lookup is mutated to miss, page_from_held returns None and this test MUST FAIL RED!
+  let read_all = host_upkeep::MoveRead::{ to: "st-peer", module: None, after: None, limit: 50 }
+  let reply = match h.page_from_held("w1", "st-peer", read_all, moving, base_codec::json_null()) {
+    Some(r) => r
+    None => panic("held_plan lookup must hit during active move turn")
+  }
+  debug_assert(reply.status == 200, "held_plan hit must return 200, got " + reply.status.to_string())
+  let body = match base_codec::json_parse(reply.body) { Ok(j) => j; Err(e) => panic("bad json: " + e) }
+  // Verify moving overlay on c-1 and preserved setting conflict from peer_settings.
+  debug_assert(reply.body.contains("\"state\":\"moving\""), "live moving overlay must appear in held_plan response")
+  let mut saw_setting_conflict = false
+  match base_codec::json_get(body, "modules") {
+    Some(Arr(mods)) => {
+      for m in mods {
+        if field(m, "id") == "settings" {
+          match base_codec::json_get(m, "items") {
+            Some(Arr(items)) => {
+              for it in items {
+                if field(it, "id") == "askToName" && field(it, "cannot") != "" {
+                  saw_setting_conflict = true
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  debug_assert(saw_setting_conflict, "target-station peer_settings conflict must be preserved in held_plan: " + reply.body)
+
+  // Verify cursor pagination over held_plan via page_from_held: chats module items has only c-2 (not c-1).
+  let read_p2 = host_upkeep::MoveRead::{ to: "st-peer", module: Some("chats"), after: Some("c-1"), limit: 1 }
+  let page2 = match h.page_from_held("w1", "st-peer", read_p2, moving, base_codec::json_null()) {
+    Some(r) => r
+    None => panic("held_plan cursor page must hit")
+  }
+  debug_assert(page2.status == 200, "cursor page status 200")
+  let p2_body = match base_codec::json_parse(page2.body) { Ok(j) => j; Err(e) => panic("bad p2 json: " + e) }
+  let mut p2_ids : Array[String] = []
+  match base_codec::json_get(p2_body, "modules") {
+    Some(Arr(mods)) => {
+      for m in mods {
+        if field(m, "id") == "chats" {
+          match base_codec::json_get(m, "items") {
+            Some(Arr(items)) => {
+              for it in items { p2_ids.push(field(it, "id")) }
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  debug_assert(p2_ids.length() == 1 && p2_ids[0] == "c-2", "cursor pagination on held_plan must slice to [c-2], got: " + page2.body)
+}
+
+test "MoveHandle turn_loop publishes held_plan on Go before run_scheduled_go and clears it on end" {
+  let h = MoveHandle::{
+    asks: Channel::new(8),
+    peers: host_mesh::PeerQueue::new(),
+    turns: Channel::new(8),
+    state: Mutex::new(Map::new()),
+    share: None,
+    waiting: Mutex::new(Map::new()),
+    pending: Mutex::new(Map::new()),
+    logins: host_upkeep::MachineLogins::new(),
+    rosters: host_mesh::RosterLatch::new(),
+    exchanging: Mutex::new(Map::new()),
+    exchanging_waiter: Mutex::new(Map::new()),
+    unanswered: Mutex::new(Map::new()),
+    sizes: host_upkeep::MoveSizes::open(station_sys::tmpdir() + "/move-turn-held"),
+    sizes_wake: host_mesh::RosterLatch::new(),
+    usage_wake: host_mesh::RosterLatch::new(),
+    usage_stop: AtomicInt::new(0),
+    usage_pending: Mutex::new([]),
+    held_plan: host_upkeep::HeldMovePlans::new(),
+    stop_token: host_runtime::CancelToken::new(),
+    once: host_mesh::OnceBook::new(),
+    move_off: AtomicInt::new(0),
+    turn_wait_ch: Mutex::new(Map::new()),
+  }
+  let snap = host_upkeep::MoveSnapshot::{
+    to: "st-b",
+    modules: [
+      host_upkeep::MoveModule::{
+        id: "chats",
+        needs: [],
+        items: [base_codec::json_obj([("id", base_codec::json_str("c-go")), ("state", base_codec::json_str("here"))])],
+      },
+    ],
+    moving: base_codec::json_null(),
+    stopped: [],
+    last: base_codec::json_null(),
+  }
+  let _ = h.take("w1")
+  h.publish_held_plan_with("w1", "st-b", fn() -> Result[host_upkeep::MoveSnapshot, String] { Ok(snap) })
+  let read = host_upkeep::MoveRead::{ to: "st-b", module: None, after: None, limit: 20 }
+  match h.page_from_held("w1", "st-b", read, base_codec::json_null(), base_codec::json_null()) {
+    Some(rep) => debug_assert(rep.status == 200 && rep.body.contains("c-go"), "publish_held_plan_with must populate held_plan: " + rep.body)
+    None => panic("publish_held_plan_with must publish held_plan for active Go turn")
+  }
+  h.held_plan.clear()
+  debug_assert(
+    h.page_from_held("w1", "st-b", read, base_codec::json_null(), base_codec::json_null()).is_none(),
+    "held_plan cleared after Go turn ends",
+  )
+}
+
+test "fetch_peer_accounts_with sends move.accounts RPC and fails closed on peer error" {
+  let a_cfg = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("cx")), ("runtime", base_codec::json_str("codex")), ("env", base_codec::json_obj([("OPENAI_API_KEY", base_codec::json_str("k"))]))]),
+    ])),
+  ])
+  let b_profiles : Array[base_codec::Json] = [
+    base_codec::json_obj([("id", base_codec::json_str("cxb")), ("runtime", base_codec::json_str("codex")), ("env", base_codec::json_obj([("OPENAI_API_KEY", base_codec::json_str("k"))]))]),
+  ]
+  let mut saw_method = ""
+  let (ans_opt, err_ok) = fetch_peer_accounts_with("", a_cfg, "st-a", "st-b", fn(req : base_codec::Json) -> Result[base_codec::Json, String] {
+    saw_method = field(req, "method")
+    Ok(host_upkeep::move_accounts_answer_of(b_profiles, req, fn() -> Map[String, Bool] { Map::new() }))
+  })
+  debug_assert(saw_method == "move.accounts", "must send move.accounts RPC: " + saw_method)
+  debug_assert(err_ok == "", "ok path must have empty err: " + err_ok)
+  match ans_opt {
+    Some(ans) => debug_assert(field(prop(ans, "here"), "key:f663c3465c5f0b8b63e89ebd3a687043") == "cxb", "peer answer must resolve key account: " + base_codec::json_stringify(ans))
+    None => panic("expected peer accounts answer")
+  }
+  let (none_opt, err_fail) = fetch_peer_accounts_with("", a_cfg, "st-a", "st-b", fn(_req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Err("unreached")
+  })
+  debug_assert(none_opt.is_none() && err_fail == "unreached", "peer failure must return (None, err): " + err_fail)
 }

@@ -1,0 +1,130 @@
+// Unit tests for `host_upkeep` ShareEventQueue non-blocking routing:
+// - `Sharing::serve("share.status")` forwards `recheck` + `restricted` asynchronously as `ShareEvent::HostStatusAsk`
+// - `Sharing::not_lent_for` emits `ShareEvent::BorrowUnavailable(id)` (coalesced, never dropped)
+// - `Sharing::note_host_reachability_seq` emits `ShareEvent::HostRecovered(host)` on unreachable -> reachable transition
+// - Full `status_asks` queue fails open to cached `status_answer` without blocking while preserving coalesced events
+
+import "base_codec"
+import "host_mesh"
+import "station_sys"
+
+test "share_status_events: serve share.status routes HostStatusAsk async, not_lent emits BorrowUnavailable, recovery emits HostRecovered, and full queue fails open" {
+  let root = "/tmp/stillfail-share-ev-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(root + "/share"), "mkdir root")
+  let cfg = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([base_codec::json_obj([
+      ("id", base_codec::json_str("diana")),
+      ("runtime", base_codec::json_str("claude")),
+      ("home", base_codec::json_str("homes/diana")),
+      ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+      ("share", base_codec::json_obj([
+        ("id", base_codec::json_str("sh-diana")),
+        ("allow", base_codec::json_arr([base_codec::json_str("st-b")])),
+        ("workspaces", base_codec::json_arr([base_codec::json_str("w1")])),
+      ])),
+    ])])),
+  ])
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config")
+  let c_ex = CopilotExchanger::{ jobs: Channel::new(1), stopping: host_runtime::CancelToken::new() }
+  let sharing = Sharing::{
+    data: root,
+    plane: host_mesh::PlaneInbox::new(),
+    answers: host_mesh::ReplyQueue::new(4),
+    state: empty_state(),
+    rosters: parse_rosters(share_json("{\"current\":true,\"station\":\"st-host\",\"home\":\"w1\",\"workspaces\":[{\"workspace\":\"w1\",\"stations\":[\"st-host\",\"st-b\"]}]}")),
+    asks: Map::new(),
+    next: 0L,
+    passing: false,
+    again: false,
+    outstanding: 0,
+    pending: false,
+    retry_at: -1L,
+    retry_ms: 0L,
+    checked: Map::new(),
+    gens: Map::new(),
+    lending: Lending::new(),
+    agy: AgyRenewer::{ asks: Channel::new(1), stopping: host_runtime::CancelToken::new() },
+    sessions: None,
+    auto_said: "",
+    auto_untold: Map::new(),
+    auto_told: Map::new(),
+    auto_peers_checked: Map::new(),
+    auto_peers_gen: Map::new(),
+    auto_describing: Map::new(),
+    seen: Mutex::new(Map::new()),
+    statuses: None,
+    copilot_leases: CopilotLeases::new(),
+    copilot_exchanger: c_ex,
+    borrowed_copilot: BorrowedCopilotLeases::new(),
+    slots: SlotBook::new(),
+    local_active: Mutex::new(Map::new()),
+    slots_view: Mutex::new(Map::new()),
+    slot_freed: AtomicInt::new(0),
+    skill_watch: None,
+    watched: Map::new(),
+    sel: ShareSelectors::new(),
+  }
+  let ev_q = ShareEventQueue::new()
+  sharing.lending.events = Some(ev_q)
+
+  // 1. Incoming `share.status` with `restricted` emits `ShareEvent::HostStatusAsk` without blocking Sharing.
+  let ans_plane = host_mesh::PlaneInbox::new()
+  let body = "{\"method\":\"share.status\",\"id\":\"sh-diana\",\"restricted\":\"Verification Portal\"}"
+  let req = host_mesh::PeerRequest::local("w1", "st-b", body, ans_plane)
+  sharing.serve(None, req)
+  let evs1 = ev_q.drain()
+  debug_assert(evs1.length() == 1, "1 HostStatusAsk queued")
+  match evs1[0] {
+    ShareEvent::HostStatusAsk(pid, recheck, restricted, preq) => {
+      debug_assert(pid == "diana" && !recheck && restricted == "Verification Portal", "HostStatusAsk fields match")
+      answer_json(preq, base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+    }
+    _ => panic("expected HostStatusAsk event")
+  }
+  match ans_plane.input.try_recv() {
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(_), _))) => ()
+    _ => panic("expected PeerRequest answered asynchronously")
+  }
+
+  // 2. `not_lent_for` emits `ShareEvent::BorrowUnavailable` (coalesced).
+  let _ = sharing.not_lent_for(None, "sh-a0")
+  let _ = sharing.not_lent_for(None, "sh-a0")
+  let evs2 = ev_q.drain()
+  debug_assert(evs2.length() == 1, "BorrowUnavailable coalesced")
+  match evs2[0] {
+    ShareEvent::BorrowUnavailable(pid) => debug_assert(pid == "sh-a0", "BorrowUnavailable id matches")
+    _ => panic("expected BorrowUnavailable event")
+  }
+
+  // 3. Unreachable -> reachable emits `ShareEvent::HostRecovered(host)` once.
+  sharing.note_host_reachability("st-host", true)
+  debug_assert(ev_q.drain().length() == 0, "going down emits no HostRecovered")
+  sharing.note_host_reachability("st-host", false)
+  let evs3 = ev_q.drain()
+  debug_assert(evs3.length() == 1, "HostRecovered emitted once")
+  match evs3[0] {
+    ShareEvent::HostRecovered(h) => debug_assert(h == "st-host", "HostRecovered host matches")
+    _ => panic("expected HostRecovered event")
+  }
+  sharing.note_host_reachability("st-host", false)
+  debug_assert(ev_q.drain().length() == 0, "steady reachable emits no duplicate HostRecovered")
+
+  // 4. P1-6: When status_asks reaches SHARE_STATUS_ASK_CAP (64), overflow fails open to cached status_answer
+  //    without blocking, while BorrowUnavailable and HostRecovered are never dropped.
+  let overflow_plane = host_mesh::PlaneInbox::new()
+  for i in 0..<SHARE_STATUS_ASK_CAP {
+    let p_i = host_mesh::PlaneInbox::new()
+    sharing.serve(None, host_mesh::PeerRequest::local("w1", "st-b", "{\"method\":\"share.status\",\"id\":\"sh-diana\"}", p_i))
+    let _ = i
+  }
+  sharing.serve(None, host_mesh::PeerRequest::local("w1", "st-b", "{\"method\":\"share.status\",\"id\":\"sh-diana\"}", overflow_plane))
+  match overflow_plane.input.try_recv() {
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(_), _))) => ()
+    _ => panic("overflow share.status must answer immediately via cached status_answer without blocking")
+  }
+  let _ = sharing.not_lent_for(None, "sh-never-lost")
+  sharing.note_host_reachability("st-host", true)
+  sharing.note_host_reachability("st-host", false)
+  let drained = ev_q.drain()
+  debug_assert(drained.length() == SHARE_STATUS_ASK_CAP + 2, "all 64 status asks + coalesced BorrowUnavailable + HostRecovered preserved")
+}

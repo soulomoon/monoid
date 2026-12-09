@@ -1,0 +1,210 @@
+// Station-side `cpu-profile.request` handler (`station/src/ops/cpu-profile.ts`):
+// claims `<data>/run/cpu-profile.request` atomically via rename, validates/clamps seconds (1..300) and
+// request id (`^[A-Za-z0-9._-]{1,64}$`), enforces single-flight concurrency (`a cpu profile is already running`),
+// handles station-stopping abort, and writes 0600 latest-only `.cpuprofile` retention.
+// Pion has no V8 `node:inspector`, so the default production backend returns the explicit Node-only error
+// while preserving full station-side request/answer protocol parity.
+
+import "base_codec"
+import "station_sys"
+
+let CPU_PROFILE_REQUEST : String = "cpu-profile.request"
+let CPU_PROFILE_ANSWER : String = "cpu-profile.answer"
+let CPU_PROFILE_DEFAULT_SECONDS : Int = 30
+let CPU_PROFILE_MIN_SECONDS : Int = 1
+let CPU_PROFILE_MAX_SECONDS : Int = 300
+let CPU_PROFILE_ALREADY_RUNNING : String = "a cpu profile is already running"
+let CPU_PROFILE_NODE_ONLY_ERR : String = "V8 CPU profiling is only supported on the Node station engine"
+
+fn is_valid_cpu_profile_id(id : String) -> Bool {
+  let n = id.length()
+  if n < 1 || n > 64 { return false }
+  for i in 0..<n {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45
+    if !ok { return false }
+  }
+  true
+}
+
+fn clamp_cpu_profile_seconds(raw : Double) -> Int {
+  // Reject NaN, +Inf, and -Inf (raw - raw != 0.0 is true for all non-finite IEEE-754 doubles).
+  if raw != raw || raw - raw != 0.0 { return CPU_PROFILE_DEFAULT_SECONDS }
+  if raw <= CPU_PROFILE_MIN_SECONDS.to_double() { return CPU_PROFILE_MIN_SECONDS }
+  if raw >= CPU_PROFILE_MAX_SECONDS.to_double() { return CPU_PROFILE_MAX_SECONDS }
+  let rounded = (raw + 0.5).to_int()
+  if rounded < CPU_PROFILE_MIN_SECONDS { CPU_PROFILE_MIN_SECONDS }
+  else if rounded > CPU_PROFILE_MAX_SECONDS { CPU_PROFILE_MAX_SECONDS }
+  else { rounded }
+}
+
+fn parse_cpu_profile_request(raw : String) -> (Int, Option[String]) {
+  let trimmed = raw.trim()
+  if trimmed == "" { return (CPU_PROFILE_DEFAULT_SECONDS, None) }
+  let doc = match base_codec::json_parse(trimmed) {
+    Ok(v) => v
+    Err(_) => return (CPU_PROFILE_DEFAULT_SECONDS, None)
+  }
+  match doc {
+    Num(d, _) => (clamp_cpu_profile_seconds(d), None)
+    Obj(_) => {
+      let seconds = match base_codec::json_get(doc, "seconds") {
+        Some(Num(d, _)) => clamp_cpu_profile_seconds(d)
+        _ => CPU_PROFILE_DEFAULT_SECONDS
+      }
+      let id = match base_codec::json_get(doc, "id") {
+        Some(Str(s)) if is_valid_cpu_profile_id(s) => Some(s)
+        _ => None
+      }
+      (seconds, id)
+    }
+    _ => (CPU_PROFILE_DEFAULT_SECONDS, None)
+  }
+}
+
+fn cpu_profile_answer_path(dir : String, id : Option[String]) -> String {
+  match id {
+    Some(s) => dir + "/" + CPU_PROFILE_ANSWER + "." + s
+    None => dir + "/" + CPU_PROFILE_ANSWER
+  }
+}
+
+fn write_cpu_profile_answer(
+  dir : String,
+  id : Option[String],
+  payload : base_codec::Json,
+  log_err : (String) -> Unit = fn(_ : String) -> Unit { () },
+) -> Unit {
+  let path = cpu_profile_answer_path(dir, id)
+  match fs_write_private_atomic_bytes(path, base_codec::json_stringify(payload).to_bytes()) {
+    Ok(_) => ()
+    Err(e) => log_err("cpu-profile answer write failed: " + e)
+  }
+}
+
+fn remove_older_cpu_profiles(dir : String, keep_name : String) -> Unit {
+  let entries = match station_sys::read_dir(dir) {
+    Some(xs) => xs
+    None => return
+  }
+  for name in entries {
+    if name != keep_name && name.starts_with("cpu-") && name.ends_with(".cpuprofile") {
+      let _ = station_sys::unlink(dir + "/" + name)
+    }
+  }
+}
+
+struct CpuProfileCapture {
+  body : String
+  samples : Int
+  ms : Int64
+}
+
+struct CpuProfileCoordinator {
+  active : Mutex[Bool]
+  stopped : AtomicInt
+  claim_seq : AtomicInt
+}
+
+fn CpuProfileCoordinator::new() -> CpuProfileCoordinator {
+  CpuProfileCoordinator::{
+    active: Mutex::new(false),
+    stopped: AtomicInt::new(0),
+    claim_seq: AtomicInt::new(0),
+  }
+}
+
+fn CpuProfileCoordinator::mark_stopping(self : CpuProfileCoordinator) -> Unit {
+  self.stopped.store(1)
+}
+
+let g_cpu_profile : CpuProfileCoordinator = CpuProfileCoordinator::new()
+
+fn CpuProfileCoordinator::claim_and_answer_with(
+  self : CpuProfileCoordinator,
+  dir : String,
+  pid : Int,
+  now_ms : () -> Int64,
+  capture : (Int) -> Result[CpuProfileCapture, String],
+  log_err : (String) -> Unit = fn(_ : String) -> Unit { () },
+) -> Bool {
+  let req = dir + "/" + CPU_PROFILE_REQUEST
+  let seq = self.claim_seq.fetch_add(1) + 1
+  let claimed = req + "." + pid.to_string() + "." + seq.to_string()
+  if !station_sys::rename(req, claimed) { return false }
+  let raw = match station_sys::read_file_strict(claimed) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  let _ = station_sys::unlink(claimed)
+  let (seconds, id) = parse_cpu_profile_request(raw)
+  if self.stopped.load() != 0 {
+    write_cpu_profile_answer(dir, id, base_codec::json_obj([("error", base_codec::json_str("station stopping"))]), log_err=log_err)
+    return true
+  }
+  let already = self.active.lock()
+  if already {
+    self.active.unlock()
+    write_cpu_profile_answer(dir, id, base_codec::json_obj([("error", base_codec::json_str(CPU_PROFILE_ALREADY_RUNNING))]), log_err=log_err)
+    return true
+  }
+  self.active.set(true)
+  self.active.unlock()
+
+  let outcome = capture(seconds)
+  let _ = self.active.lock()
+  self.active.set(false)
+  self.active.unlock()
+
+  if self.stopped.load() != 0 {
+    write_cpu_profile_answer(dir, id, base_codec::json_obj([("error", base_codec::json_str("station stopping"))]), log_err=log_err)
+    return true
+  }
+  match outcome {
+    Ok(cap) => {
+      let stamp = now_ms()
+      let file_name = "cpu-" + stamp.to_string() + ".cpuprofile"
+      let path = dir + "/" + file_name
+      let bytes = cap.body.to_bytes()
+      if fs_write_private_atomic_bytes(path, bytes).is_err() {
+        // Never unlink `path`: an earlier valid profile at the same millisecond may still live there.
+        write_cpu_profile_answer(dir, id, base_codec::json_obj([("error", base_codec::json_str("failed to write cpu profile"))]), log_err=log_err)
+        return true
+      }
+      remove_older_cpu_profiles(dir, file_name)
+      let ms = if cap.ms < 0L { 0L } else { cap.ms }
+      write_cpu_profile_answer(dir, id, base_codec::json_obj([
+        ("path", base_codec::json_str(path)),
+        ("bytes", base_codec::json_int64(bytes.length().to_int64())),
+        ("ms", base_codec::json_int64(ms)),
+        ("seconds", base_codec::json_int(seconds)),
+        ("samples", base_codec::json_int(cap.samples)),
+      ]), log_err=log_err)
+      true
+    }
+    Err(msg) => {
+      write_cpu_profile_answer(dir, id, base_codec::json_obj([("error", base_codec::json_str(msg))]), log_err=log_err)
+      true
+    }
+  }
+}
+
+fn cpu_profile_request_at(
+  coord : CpuProfileCoordinator,
+  dir : String,
+  pid : Int,
+  now_ms : () -> Int64,
+  log_err : (String) -> Unit = fn(_ : String) -> Unit { () },
+) -> Bool {
+  coord.claim_and_answer_with(
+    dir,
+    pid,
+    now_ms,
+    fn(_seconds : Int) -> Result[CpuProfileCapture, String] { Err(CPU_PROFILE_NODE_ONLY_ERR) },
+    log_err=log_err,
+  )
+}
+
+fn cpu_profile_request(w : World, dir : String, coord : CpuProfileCoordinator = g_cpu_profile) -> Unit {
+  let _ = cpu_profile_request_at(coord, dir, getpid(), fn() -> Int64 { clock_now_ms(w) }, log_err=fn(msg : String) -> Unit { io_eprintln(w, msg) })
+}

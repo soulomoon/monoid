@@ -1,0 +1,509 @@
+// Full `station/test/slack-e2e.test.ts:32-145` E2E test:
+// Real `stillfail-runner` + fake `claude` (`station/test/fake/claude`) + real MCP door (`host_http::serve_routes` +
+// `host_sessions::register_mcp`) + real `host_sessions::run` + real `host_connects::start_live_connects` over
+// FakeSlack HTTP & Socket Mode WS.
+// Verifies:
+// 1. `app_mention` `<@UBOT> post:hello from the agent` -> ACK -> fake `claude` calls `chat_post` over MCP door ->
+//    `chat.postMessage` (channel, thread_ts, text, blocks, unfurl_links, Bearer auth) -> `chat.update` standsAt
+//    (`✓ 已完成`) -> `agents.sessions.setStatus` `not_authorized` -> manifest upgrade (`agent_view`) -> retry ->
+//    `active` clear -> SQLite session/entries/turn (`completed` / `all_done`).
+// 2. Follow-up `message` `<@UBOT> test-hold:1` -> `agents.sessions.setStatus` `processing` >= 2 ->
+//    `agent_session_stopped` -> `env-stop` ACKed -> real runner interrupts fake `claude` -> `aborted` ->
+//    stop notice `已停止当前任务` + `\u{2063}` -> `agents.sessions.setStatus` `active` >= 2 -> 2 turns total.
+
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "net"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+struct RunnerSlackState {
+  ws_port : Int
+  mut manifest_json : String
+  mut next_post_seq : Int
+  mut assistant_status_calls : Int
+  mut processing_ok : Int
+  mut active_ok : Int
+  posts : Array[(String, String, String, String, String, String)]
+  updates : Array[(String, String, String)]
+  set_status_threads : Array[(String, String)]
+  post_ev : Channel[Int]
+  update_ev : Channel[Int]
+  proc_ev : Channel[Int]
+  active_ev : Channel[Int]
+}
+
+fn find_fake_bin_dir(w : World) -> Option[String] {
+  let cwd = station_sys::getcwd().unwrap_or(".")
+  let candidates = [
+    cwd + "/station/test/fake",
+    cwd + "/../station/test/fake",
+    cwd + "/../../station/test/fake",
+    cwd + "/../../../station/test/fake",
+    cwd + "/../../../../station/test/fake",
+  ]
+  for c in candidates {
+    if fs_exists(w, c + "/claude") { return Some(c) }
+  }
+  None
+}
+
+fn cleanup_test_runners(w : World, data : String) -> Unit {
+  let runners = data + "/run/runners"
+  if !fs_exists(w, runners) { return }
+  for name in fs_list_dir(w, runners) {
+    if !name.ends_with(".json") && !name.ends_with(".who") { continue }
+    match station_sys::read_file_strict(runners + "/" + name) {
+      Ok(b) => match base_codec::json_parse(b.to_string()) {
+        Ok(j) => {
+          for k in ["runner", "pid", "child"] {
+            match base_codec::json_get(j, k) {
+              Some(Num(n, _)) if n.to_int() > 1 => {
+                let p = n.to_int()
+                let _ = station_sys::proc_kill(p, station_sys::SIG_TERM, true)
+                let _ = station_sys::proc_kill(p, station_sys::SIG_KILL, true)
+                let _ = station_sys::proc_kill(p, station_sys::SIG_KILL, false)
+              }
+              _ => ()
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+}
+
+fn test_slack_real_runner_mcp_e2e(w : World, _base : String) -> Result[Unit, String] {
+  let runner = match env_get(w, "STILLFAIL_RUNNER") {
+    Some(p) if p != "" && fs_exists(w, p) => p
+    _ => return Err("STILLFAIL_RUNNER not set or missing")
+  }
+  let fake_dir = match find_fake_bin_dir(w) {
+    Some(d) => d
+    None => return Err("station/test/fake/claude not found from cwd " + station_sys::getcwd().unwrap_or("."))
+  }
+  // Short data dir so runner Unix sockets stay <= 104 bytes on macOS.
+  let data = "/tmp/se-" + getpid().to_string() + "-" + station_sys::random_hex(4).unwrap_or("0000")
+  if !station_sys::mkdir_p(data + "/homes/cc") || !station_sys::mkdir_p(data + "/mesh") {
+    return Err("mkdir " + data)
+  }
+  let _ = station_sys::write_file_atomic(data + "/homes/cc/.credentials.json", "{}".to_bytes())
+  let _ = station_sys::write_file_atomic(
+    data + "/mesh/cloud.json",
+    "{\"origin\":\"https://cloud.test\",\"station\":\"st-e2e\",\"workspace\":\"ws-e2e\",\"workspace_name\":\"Acme\",\"name\":\"s0\"}".to_bytes(),
+  )
+  let init_db = match sql_db::Db::create(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => return Err("create db: " + e.message)
+  }
+  let _ = station_store::init_schema(init_db)
+  init_db.close()
+
+  let now_ms = clock_now_ms(w)
+  let cfg = "{\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}],\"maxNudges\":1,\"connects\":[{\"id\":\"ds\",\"kind\":\"slack\",\"mode\":\"multi-session\",\"bind\":{\"runtime\":\"claude\"},\"createdBy\":{\"id\":\"lin@example.com\"},\"slack\":{\"appToken\":\"xapp-1-e2e\",\"botToken\":\"xoxb-e2e\",\"appId\":\"A1\",\"team\":{\"id\":\"T1\",\"name\":\"Acme\"}}}],\"slackConfigTokens\":[{\"by\":\"lin@example.com\",\"teamId\":\"T1\",\"accessToken\":\"test\",\"refreshToken\":\"refresh\",\"expiresAt\":" + (now_ms + 3600000L).to_string() + "}]}"
+  let _ = station_sys::write_file_atomic(data + "/config.json", cfg.to_bytes())
+
+  let ws_listener = tcp_listen(w, "127.0.0.1", 0)
+  if ws_listener < 0 { return Err("runner e2e ws listen failed") }
+  let ws_port = tcp_local_port(w, ws_listener)
+  let _ = tcp_set_nonblock(w, ws_listener, true)
+
+  let http_listener = tcp_listen(w, "127.0.0.1", 0)
+  if http_listener < 0 { tcp_close(w, ws_listener); return Err("runner e2e http listen failed") }
+  let http_port = tcp_local_port(w, http_listener)
+  let _ = tcp_set_nonblock(w, http_listener, true)
+
+  let mcp_listener = tcp_listen(w, "127.0.0.1", 0)
+  if mcp_listener < 0 { tcp_close(w, ws_listener); tcp_close(w, http_listener); return Err("runner e2e mcp listen failed") }
+  let mcp_port = tcp_local_port(w, mcp_listener)
+
+  let post_ev : Channel[Int] = Channel::new(8)
+  let update_ev : Channel[Int] = Channel::new(8)
+  let proc_ev : Channel[Int] = Channel::new(8)
+  let active_ev : Channel[Int] = Channel::new(8)
+  let ack_ev : Channel[String] = Channel::new(16)
+  let send_q : Channel[String] = Channel::new(16)
+  let sock_ev : Channel[Bool] = Channel::new(2)
+  let st_mu = Mutex::new(RunnerSlackState::{
+    ws_port,
+    manifest_json: base_codec::json_stringify(w7_make_base_manifest("e2e", false, true)),
+    next_post_seq: 0,
+    assistant_status_calls: 0,
+    processing_ok: 0,
+    active_ok: 0,
+    posts: [],
+    updates: [],
+    set_status_threads: [],
+    post_ev,
+    update_ev,
+    proc_ev,
+    active_ev,
+  })
+
+  let old_path = env_get(w, "PATH").unwrap_or("")
+  let _ = setenv("PATH".as_cstr(), (fake_dir + ":" + old_path).as_cstr(), 1)
+  let _ = setenv("STILLFAIL_RUNNER".as_cstr(), runner.as_cstr(), 1)
+  let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), ("http://127.0.0.1:" + http_port.to_string()).as_cstr(), 1)
+
+  let stop = host_runtime::CancelToken::new()
+  let mut err_opt : Option[String] = None
+
+  scope(w, fn(s : Scope) -> Unit {
+    // 1) Fake Slack Web API
+    spawn(s, fn() -> Unit {
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+      let r = match opened { Ok(x) => x; Err(_) => { tcp_close(w, http_listener); return } }
+      if !r.add(w, http_listener, 1, net::EV_READ) { r.close(w); tcp_close(w, http_listener); return }
+      while !host_runtime::cancelled(stop) {
+        let evs = match r.wait(w, 50) { Ok(xs) => xs; Err(_) => break }
+        for ev in evs {
+          match ev {
+            Cancelled => break
+            Source(_, _) => {
+              let fd = tcp_accept(w, http_listener)
+              if fd < 0 { continue }
+              spawn(s, fn() -> Unit {
+                let (path, head, body_b) = slack_e2e_read_http_req(w, fd)
+                let body = body_b.to_string()
+                let auth = slack_e2e_header_val(head, "authorization")
+                let st = st_mu.lock()
+                let mut sig_post = -1
+                let mut sig_upd = -1
+                let mut sig_proc = -1
+                let mut sig_act = -1
+                let resp_body = if path == "/auth.test" {
+                  "{\"ok\":true,\"team\":\"Acme\",\"team_id\":\"T1\",\"user_id\":\"UBOT\",\"bot_id\":\"B1\"}"
+                } else if path == "/bots.info" {
+                  "{\"ok\":true,\"bot\":{\"app_id\":\"A1\"}}"
+                } else if path == "/apps.connections.open" {
+                  "{\"ok\":true,\"url\":\"ws://127.0.0.1:" + st.ws_port.to_string() + "/socket\"}"
+                } else if path == "/apps.manifest.export" {
+                  "{\"ok\":true,\"manifest\":" + st.manifest_json + "}"
+                } else if path == "/apps.manifest.validate" {
+                  "{\"ok\":true}"
+                } else if path == "/apps.manifest.update" {
+                  let m = w7_form_param(body, "manifest")
+                  if m != "" { st.manifest_json = m }
+                  "{\"ok\":true}"
+                } else if path == "/assistant.threads.setStatus" {
+                  st.assistant_status_calls += 1
+                  "{\"ok\":true}"
+                } else if path == "/agents.sessions.setStatus" {
+                  let sv = match base_codec::json_parse(body) {
+                    Ok(j) => w7_json_str(j, "status")
+                    Err(_) => w7_form_param(body, "status")
+                  }
+                  let tts = match base_codec::json_parse(body) {
+                    Ok(j) => w7_json_str(j, "thread_ts")
+                    Err(_) => w7_form_param(body, "thread_ts")
+                  }
+                  st.set_status_threads.push((sv, tts))
+                  if st.manifest_json.contains("\"agent_view\"") {
+                    if sv == "processing" {
+                      st.processing_ok += 1
+                      sig_proc = st.processing_ok
+                    } else if sv == "active" {
+                      st.active_ok += 1
+                      sig_act = st.active_ok
+                    }
+                    "{\"ok\":true}"
+                  } else {
+                    "{\"ok\":false,\"error\":\"not_authorized\"}"
+                  }
+                } else if path == "/chat.postMessage" {
+                  st.next_post_seq += 1
+                  let ts = "800000" + st.next_post_seq.to_string() + ".000100"
+                  st.posts.push((
+                    w7_form_param(body, "channel"),
+                    w7_form_param(body, "thread_ts"),
+                    w7_form_param(body, "text"),
+                    w7_form_param(body, "blocks"),
+                    w7_form_param(body, "unfurl_links"),
+                    auth,
+                  ))
+                  sig_post = st.posts.length()
+                  "{\"ok\":true,\"ts\":\"" + ts + "\"}"
+                } else if path == "/chat.update" {
+                  st.updates.push((w7_form_param(body, "ts"), w7_form_param(body, "text"), w7_form_param(body, "blocks")))
+                  sig_upd = st.updates.length()
+                  "{\"ok\":true}"
+                } else {
+                  "{\"ok\":true}"
+                }
+                let pev = st.post_ev
+                let uev = st.update_ev
+                let prev = st.proc_ev
+                let aev = st.active_ev
+                st_mu.unlock()
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + resp_body.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + resp_body
+                let _ = tcp_write(w, fd, resp)
+                tcp_close(w, fd)
+                if sig_post > 0 { let _ = pev.send(sig_post) }
+                if sig_upd > 0 { let _ = uev.send(sig_upd) }
+                if sig_proc > 0 { let _ = prev.send(sig_proc) }
+                if sig_act > 0 { let _ = aev.send(sig_act) }
+              })
+            }
+            Timeout => ()
+          }
+        }
+      }
+      r.close(w)
+      tcp_close(w, http_listener)
+    })
+
+    // 2) Fake Slack Socket Mode WS
+    spawn(s, fn() -> Unit {
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+      let r = match opened { Ok(x) => x; Err(_) => { tcp_close(w, ws_listener); return } }
+      if !r.add(w, ws_listener, 1, net::EV_READ) { r.close(w); tcp_close(w, ws_listener); return }
+      while !host_runtime::cancelled(stop) {
+        let evs = match r.wait(w, 50) { Ok(xs) => xs; Err(_) => break }
+        for ev in evs {
+          match ev {
+            Cancelled => break
+            Source(_, _) => {
+              let fd = tcp_accept(w, ws_listener)
+              if fd < 0 { continue }
+              let _ = tcp_set_nonblock(w, fd, false)
+              spawn(s, fn() -> Unit {
+                let req = tcp_read(w, fd, 4096)
+                let mut ws_key = ""
+                for line in req.split("\r\n") {
+                  if w15_ascii_lower(line).starts_with("sec-websocket-key:") {
+                    ws_key = line.slice(18, line.length()).trim()
+                  }
+                }
+                let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + w15_ws_accept_key(ws_key) + "\r\n\r\n"
+                let _ = tcp_write(w, fd, resp)
+                let send_txt = fn(txt : String) -> Unit {
+                  let f = w15_ws_encode_frame(1, txt.to_bytes())
+                  let _ = tcp_write(w, fd, f.to_string())
+                }
+                send_txt("{\"type\":\"hello\"}")
+                let _ = sock_ev.send(true)
+                let _ = tcp_set_nonblock(w, fd, true)
+                let cr : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+                let rr = match cr { Ok(x) => x; Err(_) => { tcp_close(w, fd); return } }
+                let _ = rr.add(w, fd, 1, net::EV_READ)
+                let mut buf = Bytes::new(0)
+                while !host_runtime::cancelled(stop) {
+                  while true {
+                    match send_q.try_recv() {
+                      Ok(Some(msg)) => send_txt(msg)
+                      _ => break
+                    }
+                  }
+                  let cevs = match rr.wait(w, 15) { Ok(xs) => xs; Err(_) => break }
+                  let mut closed = false
+                  for ce in cevs {
+                    match ce {
+                      Cancelled => { closed = true; break }
+                      Source(_, _) => {
+                        let chunk = tcp_read(w, fd, 8192)
+                        if chunk == "" { closed = true; break }
+                        let cb = chunk.to_bytes()
+                        let merged = Bytes::new(buf.length() + cb.length())
+                        for i in 0..<buf.length() { merged[i] = buf[i] }
+                        for i in 0..<cb.length() { merged[buf.length() + i] = cb[i] }
+                        let mut off = 0
+                        while true {
+                          match w15_ws_unmask_frame(merged, off) {
+                            Some((op, payload, next_off)) => {
+                              off = next_off
+                              if op == 1 {
+                                match base_codec::json_parse(payload.to_string()) {
+                                  Ok(j) => { let eid = w7_json_str(j, "envelope_id"); if eid != "" { let _ = ack_ev.send(eid) } }
+                                  Err(_) => ()
+                                }
+                              }
+                            }
+                            None => break
+                          }
+                        }
+                        buf = merged.slice(off, merged.length())
+                      }
+                      Timeout => ()
+                    }
+                  }
+                  if closed { break }
+                }
+                rr.close(w)
+                tcp_close(w, fd)
+              })
+            }
+            Timeout => ()
+          }
+        }
+      }
+      r.close(w)
+      tcp_close(w, ws_listener)
+    })
+
+    // 3) Real MCP door (`host_http::serve_routes` + `host_sessions::register_mcp`) + real `host_sessions::run` + real `host_connects::with_connects`
+    let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+    let admin_box = match admin_res { Ok(b) => b; Err(e) => { err_opt = Some(e); tcp_close(w, mcp_listener); host_runtime::cancel(stop); return } }
+    let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+    let events_box = match events_res { Ok(b) => b; Err(e) => { err_opt = Some(e); admin_box.release(w); tcp_close(w, mcp_listener); host_runtime::cancel(stop); return } }
+    let mcp_pub_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let mcp_pub_box = match mcp_pub_res { Ok(b) => b; Err(e) => { err_opt = Some(e); admin_box.release(w); events_box.release(w); tcp_close(w, mcp_listener); host_runtime::cancel(stop); return } }
+    let sess_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(128)
+    let sess_box = match sess_res { Ok(b) => b; Err(e) => { err_opt = Some(e); admin_box.release(w); events_box.release(w); mcp_pub_box.release(w); tcp_close(w, mcp_listener); host_runtime::cancel(stop); return } }
+
+    let mcp_ready : Channel[Bool] = Channel::new(1)
+    let mcp_routes = host_http::Routes::new()
+    host_sessions::register_mcp(mcp_routes, sess_box)
+    spawn(s, fn() -> Unit {
+      let _ = host_http::serve_routes(w, None, stop, mcp_listener, host_http::Door::Agents, mcp_pub_box, fn() -> String { "{}" }, mcp_ready, move mcp_routes)
+    })
+    let _ = mcp_ready.recv_timeout(5000L)
+
+    let _ = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+      let sess_ready : Channel[Bool] = Channel::new(1)
+      let sess_done : Channel[Bool] = Channel::new(1)
+      let hc_for_actor = h.clone()
+      spawn(s, fn() -> Unit {
+        let _ = host_sessions::run(w, data, "", mcp_port, admin_box, events_box, sess_box, sess_ready, stop, connects=Some(move hc_for_actor))
+        let _ = sess_done.send(true)
+      })
+      let fail_e2e = fn(msg : String) -> Unit {
+        err_opt = Some(msg)
+        host_runtime::cancel(stop)
+        let _ = sess_done.recv_timeout(10000L)
+      }
+      if sess_ready.recv_timeout(10000L) != Ok(Some(true)) {
+        fail_e2e("host_sessions::run did not become ready")
+        return
+      }
+      if sock_ev.recv_timeout(10000L) != Ok(Some(true)) {
+        fail_e2e("Slack Socket Mode WS did not connect")
+        return
+      }
+
+      // Turn 1: app_mention -> real runner + fake claude calls chat_post over MCP door -> chat.postMessage + chat.update standsAt + status clear
+      let _ = send_q.send("{\"type\":\"events_api\",\"envelope_id\":\"env-1\",\"payload\":{\"team_id\":\"T1\",\"event\":{\"type\":\"app_mention\",\"channel\":\"C1\",\"user\":\"U42\",\"ts\":\"1700000000.000100\",\"text\":\"<@UBOT> post:hello from the agent\"}}}")
+      if ack_ev.recv_timeout(10000L) != Ok(Some("env-1")) { fail_e2e("env-1 not ACKed"); return }
+      if post_ev.recv_timeout(20000L) != Ok(Some(1)) { fail_e2e("turn 1 chat.postMessage not received from fake claude MCP chat_post"); return }
+      if update_ev.recv_timeout(15000L) != Ok(Some(1)) { fail_e2e("turn 1 chat.update standsAt not received"); return }
+      if active_ev.recv_timeout(15000L) != Ok(Some(1)) { fail_e2e("turn 1 agents.sessions.setStatus active clear not received"); return }
+
+      let st1 = st_mu.lock()
+      let p0 = st1.posts[0]
+      let u0 = st1.updates[0]
+      let p_cnt1 = st1.posts.length()
+      let asst_cnt1 = st1.assistant_status_calls
+      let has_av = st1.manifest_json.contains("\"agent_view\"")
+      let first_st_tts = if st1.set_status_threads.length() > 0 { st1.set_status_threads[0].1 } else { "" }
+      st_mu.unlock()
+      if p_cnt1 != 1 || p0.0 != "C1" || p0.1 != "1700000000.000100" || p0.2 != "hello from the agent" || p0.3 != "[{\"type\":\"markdown\",\"text\":\"hello from the agent\"}]" || p0.4 != "false" || p0.5 != "Bearer xoxb-e2e" {
+        fail_e2e("turn 1 chat.postMessage mismatch: ch=" + p0.0 + " tts=" + p0.1 + " txt=" + p0.2 + " blk=" + p0.3 + " auth=" + p0.5)
+        return
+      }
+      if u0.0 != "8000001.000100" || !u0.2.contains("✓ 已完成") || !u0.2.contains("\"context\"") {
+        fail_e2e("turn 1 chat.update standsAt mismatch: ts=" + u0.0 + " blk=" + u0.2)
+        return
+      }
+      if !has_av || asst_cnt1 != 0 || first_st_tts != "1700000000.000100" {
+        fail_e2e("turn 1 status/manifest mismatch: agent_view=" + has_av.to_string() + " asst=" + asst_cnt1.to_string() + " tts=" + first_st_tts)
+        return
+      }
+
+      // Turn 2: hold inside fake claude -> native agent_session_stopped -> interrupt -> aborted + stop confirmation + status clear
+      let _ = send_q.send("{\"type\":\"events_api\",\"envelope_id\":\"env-2\",\"payload\":{\"team_id\":\"T1\",\"event\":{\"type\":\"message\",\"channel\":\"C1\",\"user\":\"U42\",\"thread_ts\":\"1700000000.000100\",\"ts\":\"1700000001.000100\",\"text\":\"<@UBOT> test-hold:1\"}}}")
+      if ack_ev.recv_timeout(10000L) != Ok(Some("env-2")) { fail_e2e("env-2 not ACKed"); return }
+      let mut got_proc2 = false
+      for _ in 0..<4 {
+        let st_p = st_mu.lock()
+        let pc = st_p.processing_ok
+        st_mu.unlock()
+        if pc >= 2 { got_proc2 = true; break }
+        match proc_ev.recv_timeout(15000L) {
+          Ok(Some(n)) if n >= 2 => { got_proc2 = true; break }
+          Ok(Some(_)) => ()
+          _ => break
+        }
+      }
+      if !got_proc2 { fail_e2e("turn 2 did not reach agents.sessions.setStatus processing >= 2"); return }
+      let stop_ts = (clock_now_ms(w) / 1000L).to_string() + ".000500"
+      let _ = send_q.send("{\"type\":\"events_api\",\"envelope_id\":\"env-stop\",\"payload\":{\"team_id\":\"T1\",\"event\":{\"type\":\"agent_session_stopped\",\"channel\":\"C1\",\"thread_ts\":\"1700000000.000100\",\"event_ts\":\"" + stop_ts + "\",\"user\":\"U42\"}}}")
+      if ack_ev.recv_timeout(15000L) != Ok(Some("env-stop")) { fail_e2e("env-stop not ACKed"); return }
+      if post_ev.recv_timeout(15000L) != Ok(Some(2)) { fail_e2e("turn 2 stop confirmation chat.postMessage not received"); return }
+      let mut got_act2 = false
+      for _ in 0..<4 {
+        let st_a = st_mu.lock()
+        let ac = st_a.active_ok
+        st_mu.unlock()
+        if ac >= 2 { got_act2 = true; break }
+        match active_ev.recv_timeout(15000L) {
+          Ok(Some(n)) if n >= 2 => { got_act2 = true; break }
+          Ok(Some(_)) => ()
+          _ => break
+        }
+      }
+      if !got_act2 { fail_e2e("turn 2 stop did not clear agents.sessions.setStatus active >= 2"); return }
+
+      let st2 = st_mu.lock()
+      let stop_txt = if st2.posts.length() >= 2 { st2.posts[1].2 } else { "" }
+      st_mu.unlock()
+      if !stop_txt.contains("已停止当前任务") || !stop_txt.ends_with("\u{2063}") {
+        fail_e2e("turn 2 stop confirmation notice mismatch: " + stop_txt)
+        return
+      }
+
+      // Verify SQLite state: session exists, entries recorded with Slack ts, 2 turns (turn 1 completed/final, turn 2 aborted).
+      match sql_db::Db::attach(data + "/stillfail.db") {
+        Ok(db) => {
+          let rows = match db.all("SELECT outcome, declared FROM turns WHERE session_key = 'ds:C1:1700000000.000100' ORDER BY started_at ASC, rowid ASC", []) {
+            Ok(rs) => rs
+            Err(e) => { err_opt = Some("query turns failed: " + e.message); [] }
+          }
+          if err_opt.is_none() {
+            if rows.length() != 2 {
+              err_opt = Some("expected 2 turns in SQLite, got " + rows.length().to_string())
+            } else {
+              let o0 = match rows[0].get("outcome") { Some(Str(s)) => s; _ => "" }
+              let d0 = match rows[0].get("declared") { Some(Str(s)) => s; _ => "" }
+              let o1 = match rows[1].get("outcome") { Some(Str(s)) => s; _ => "" }
+              if o0 != "completed" || (d0 != "final" && d0 != "all_done") || o1 != "aborted" {
+                err_opt = Some("SQLite turns mismatch: t0=" + o0 + "/" + d0 + " t1=" + o1)
+              }
+            }
+          }
+          if err_opt.is_none() {
+            match db.all("SELECT author_kind, text, ts FROM entries WHERE author = 'ds:C1:1700000000.000100' AND author_kind = 'agent' ORDER BY n ASC", []) {
+              Ok(erows) => {
+                if erows.length() < 1 {
+                  err_opt = Some("expected agent entry in SQLite")
+                } else {
+                  let etxt = match erows[0].get("text") { Some(Str(s)) => s; _ => "" }
+                  let ets = match erows[0].get("ts") { Some(Str(s)) => s; _ => "" }
+                  if etxt != "hello from the agent" || ets != "8000001.000100" {
+                    err_opt = Some("SQLite agent entry mismatch: text=" + etxt + " ts=" + ets)
+                  }
+                }
+              }
+              Err(e) => err_opt = Some("query entries failed: " + e.message)
+            }
+          }
+          db.close()
+        }
+        Err(e) => err_opt = Some("attach stillfail.db failed: " + e.message)
+      }
+      host_runtime::cancel(stop)
+      let _ = sess_done.recv_timeout(10000L)
+    })
+    host_runtime::cancel(stop)
+  })
+  cleanup_test_runners(w, data)
+  let _ = setenv("PATH".as_cstr(), old_path.as_cstr(), 1)
+  let _ = unsetenv("STILLFAIL_SLACK_API".as_cstr())
+  let _ = host_upkeep::remove_tree_under_root("/tmp", data)
+  match err_opt { Some(e) => Err(e); None => Ok(()) }
+}

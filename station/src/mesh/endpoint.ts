@@ -119,7 +119,7 @@ export type Endpoint = {
 /// through a relay). `dht`: false leaves the DHT out of `discovery`, mDNS kept (on when not said). `dscp`: the DSCP
 /// (1 to 63) every packet of the process's iroh is marked with from this bind on. `relayToken`: given every relay from
 /// the first connect (`insertRelay`'s `token`).
-export type Bind = { secretKey: Buffer; alpns: Buffer[]; relayUrls: string[]; relayEntries?: { entry: string; relay: string }[]; discovery?: boolean; dht?: boolean; bindAddr?: string; relayOnly?: boolean; congestion?: "cubic" | "bbr"; dscp?: number; relayToken?: string };
+export type Bind = { secretKey: Buffer; alpns: Buffer[]; relayUrls: string[]; relayEntries?: { entry: string; relay: string }[]; discovery?: boolean; dht?: boolean; bindAddr?: string; relayOnly?: boolean; congestion?: "cubic" | "bbr"; dscp?: number; relayToken?: string; backupKeepAliveMs?: number; backupIdleMs?: number };
 /// What binds endpoints: the addon, or what stands in for it (a test's mesh in memory).
 export type Endpoints = { bind(options: Bind): Promise<Endpoint> };
 

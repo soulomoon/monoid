@@ -1,0 +1,364 @@
+// Only the records and file presence needed by this page's last draw. Both a hit and
+// a miss last until the station writes its list or a file is kept or evicted.
+import "base_codec"
+import "i18n"
+import "present"
+import "sql"
+import "store"
+import "views"
+
+pub struct DrawReads {
+  mut opened : Map[String, Option[store::ChatNamed]]
+  mut opened_cache_id : Int64
+  mut opened_chat_gen : Int64
+  mut lineage : Map[String, Option[store::ChatNamed]]
+  mut linked : Map[String, Option[store::ChatNamed]]
+  mut stations : Map[String, String]
+  mut held : Map[String, Bool]
+}
+
+fn DrawReads::new() -> DrawReads {
+  DrawReads::{ stations: Map::new(), opened: Map::new(), opened_cache_id: 0L, opened_chat_gen: -1L, lineage: Map::new(), linked: Map::new(), held: Map::new() }
+}
+
+fn DrawReads::named(self : DrawReads, db : sql::Sql, targets : Array[(String, String)], links : Bool, failed : Option[Array[Bool]] = None) -> Map[String, store::ChatNamed] {
+  let prior = if links { self.linked } else { self.opened }
+  let next : Map[String, Option[store::ChatNamed]] = Map::new()
+  let out : Map[String, store::ChatNamed] = Map::new()
+  let missing : Array[(String, String)] = []
+  for pair in targets {
+    let (st, id) = pair
+    let k = st + "\u{1}" + id
+    match prior.get(k) {
+      Some(v) => next.set(k, v)
+      None => missing.push((st, id))
+    }
+  }
+  if missing.length() > 0 {
+    match store::chat_named_many(db, missing, false, columns_only=links) {
+      sql::SqlResult::Ok(read) => { for pair in missing {
+        let (st, id) = pair
+        let k = st + "\u{1}" + id
+        next.set(k, read.get(k))
+      } }
+      sql::SqlResult::Err(_) => match failed {
+        Some(f) => if f.length() > 0 { f[0] = true }
+        None => ()
+      }
+    }
+  }
+  for k in next.keys() {
+    match next.get(k) { Some(Some(hit)) => out.set(k, hit); _ => () }
+  }
+  if links { self.linked = next } else { self.opened = next }
+  out
+}
+
+fn ClientCore::forget_drawn_named_pages(self : ClientCore, prefix : String) -> Map[String, Bool] {
+  self.opened_kept_dirty_prefix(prefix)
+  let touched : Map[String, Bool] = Map::new()
+  for page_key in self.chat_pages.keys() {
+    let page = match self.chat_pages.get(page_key) { Some(v) => v; None => continue }
+    for facts in [page.draw.opened, page.draw.linked, page.draw.lineage] {
+      for key in facts.keys() {
+        if key.starts_with(prefix) {
+          facts.remove(key)
+          if physical_equal(facts, page.draw.opened) {
+            page.draw.opened_cache_id = 0L
+          }
+          touched.set(page_key, true)
+        }
+      }
+    }
+  }
+  touched
+}
+
+fn ClientCore::forget_drawn_named(self : ClientCore, prefix : String) -> Unit {
+  let _ = self.forget_drawn_named_pages(prefix)
+}
+
+fn ClientCore::forget_drawn_workspace(self : ClientCore, ws : String) -> Unit {
+  self.forget_drawn_named(ws + "/")
+  self.forget_drawn_stations(ws)
+}
+
+fn ClientCore::forget_drawn_stations(self : ClientCore, ws : String) -> Unit {
+  for key in self.chat_pages.keys() {
+    match self.chat_pages.get(key) {
+      Some(page) => { for origin in page.draw.stations.keys() {
+        if origin.starts_with(ws + "/") { page.draw.stations.remove(origin) }
+      } }
+      None => ()
+    }
+  }
+}
+
+pub fn ClientCore::forget_drawn_chats(self : ClientCore, st : String, ids : Array[String]) -> Unit {
+  let touched = self.forget_drawn_chats_pages(st, ids)
+  self.stash_pending_drawn_pages(st, touched)
+}
+
+fn ClientCore::stash_pending_drawn_pages(self : ClientCore, st : String, touched : Map[String, Bool]) -> Unit {
+  let ks = touched.keys()
+  if ks.length() == 0 {
+    return
+  }
+  let canon = self.membership.canonicalize(st, fallback_ws=self.workspace)
+  let bkey = if canon.length() > 0 { canon } else { st }
+  let bucket = match self.pending_drawn_pages_by_station.get(bkey) {
+    Some(m) => m
+    None => {
+      let m : Map[String, Bool] = Map::new()
+      self.pending_drawn_pages_by_station.set(bkey, m)
+      m
+    }
+  }
+  for pk in ks {
+    bucket.set(pk, true)
+  }
+}
+
+fn ClientCore::take_pending_drawn_pages(self : ClientCore, st : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  let canon = self.membership.canonicalize(st, fallback_ws=self.workspace)
+  for bkey in [st, canon] {
+    if bkey.length() == 0 {
+      continue
+    }
+    match self.pending_drawn_pages_by_station.get(bkey) {
+      Some(m) => {
+        for pk in m.keys() {
+          out.set(pk, true)
+        }
+        self.pending_drawn_pages_by_station.remove(bkey)
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+fn ClientCore::forget_drawn_chats_pages(self : ClientCore, st : String, ids : Array[String]) -> Map[String, Bool] {
+  self.rows_memo.archive_counts.remove(st)
+  self.rows_memo.archive_search.remove(st)
+  let prefix = st + "\u{1}"
+  if ids.length() == 0 {
+    self.rows_memo.archive_filters.remove(st)
+    return self.forget_drawn_named_pages(prefix)
+  }
+  let touched : Map[String, Bool] = Map::new()
+  let changed : Map[String, Bool] = Map::new()
+  let params : Array[base_codec::Json] = []
+  for id in ids {
+    changed.set(id, true)
+    params.push(kj_str(id))
+  }
+  // namedMany.of depends on the row ID and its session. The old winner gives us
+  // deletions and renames. A new session can also replace a miss or an alias.
+  let mut sessions : Option[Map[String, Bool]] = None
+  for page_key in self.chat_pages.keys() {
+    let page = match self.chat_pages.get(page_key) { Some(v) => v; None => continue }
+    for facts in [page.draw.opened, page.draw.linked, page.draw.lineage] {
+      for key in facts.keys() {
+        if !key.starts_with(prefix) { continue }
+        let asked = key.slice(prefix.length(), key.length())
+        let hit = facts.get(key).unwrap_or(None)
+        if changed.contains(asked) || (match hit { Some(v) => changed.contains(v.id); None => false }) {
+          facts.remove(key)
+          if physical_equal(facts, page.draw.opened) {
+            page.draw.opened_cache_id = 0L
+          }
+          touched.set(page_key, true)
+          continue
+        }
+        // A listed direct ID precedes every session match.
+        match hit { Some(v) if !v.archived && v.id == asked => continue; _ => () }
+        if sessions.is_none() {
+          let names : Map[String, Bool] = Map::new()
+          match self.db.all("SELECT c.session FROM json_each(?1) k CROSS JOIN chat c WHERE c.station=?2 AND c.archived IN (0,1) AND c.id=k.value", params=[kj_str(base_codec::json_stringify(base_codec::json_arr(params))), kj_str(st)]) {
+            sql::SqlResult::Ok(rows) => {
+              for row in rows { match sql::col_opt_text(row, 0) { Some(v) => names.set(v,true); None => () } }
+              sessions = Some(names)
+            }
+            sql::SqlResult::Err(_) => return self.forget_drawn_named_pages(prefix)
+          }
+        }
+        match sessions {
+          Some(names) if names.contains(asked) => {
+            facts.remove(key)
+            if physical_equal(facts, page.draw.opened) {
+              page.draw.opened_cache_id = 0L
+            }
+            touched.set(page_key, true)
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  for okey in self.opened_kept.entries.keys() {
+    let entry = match self.opened_kept.entries.get(okey) { Some(e) => e; None => continue }
+    if entry.dirty { continue }
+    for key in entry.dep_targets.keys() {
+      if !key.starts_with(prefix) { continue }
+      let asked = key.slice(prefix.length(), key.length())
+      let hit = entry.dep_targets.get(key).unwrap_or(None)
+      if changed.contains(asked) || (match hit { Some(v) => changed.contains(v.id); None => false }) {
+        entry.dirty_targets.set(key, true)
+        continue
+      }
+      match hit { Some(v) if !v.archived && v.id == asked => continue; _ => () }
+      if sessions.is_none() {
+        let names : Map[String, Bool] = Map::new()
+        match self.db.all("SELECT c.session FROM json_each(?1) k CROSS JOIN chat c WHERE c.station=?2 AND c.archived IN (0,1) AND c.id=k.value", params=[kj_str(base_codec::json_stringify(base_codec::json_arr(params))), kj_str(st)]) {
+          sql::SqlResult::Ok(rows) => {
+            for row in rows { match sql::col_opt_text(row, 0) { Some(v) => names.set(v,true); None => () } }
+            sessions = Some(names)
+          }
+          sql::SqlResult::Err(_) => {
+            self.opened_kept_dirty_prefix(prefix)
+            return touched
+          }
+        }
+      }
+      match sessions {
+        Some(names) if names.contains(asked) => entry.dirty_targets.set(key, true)
+        _ => ()
+      }
+    }
+  }
+  touched
+}
+
+fn ClientCore::forget_drawn_file(self : ClientCore, st : String, session : String, name : Option[String]) -> Unit {
+  let prefix = st + "\u{1}" + session + "\u{1}"
+  for page_key in self.chat_pages.keys() {
+    let page = match self.chat_pages.get(page_key) { Some(v) => v; None => continue }
+    match name {
+      Some(n) => page.draw.held.remove(prefix + n)
+      None => { for k in page.draw.held.keys() { if k.starts_with(prefix) { page.draw.held.remove(k) } } }
+    }
+  }
+}
+
+fn hrefs_in(text : String) -> Array[String] {
+  let out : Array[String] = []
+  if !text.contains("/chats/") && !text.contains("/o/") { return out }
+  let mut at = 0
+  while at < text.length() {
+    let from = text.slice(at, text.length()).index_of("](")
+    if from < 0 { break }
+    at += from + 2
+    let end = text.slice(at, text.length()).index_of(")")
+    if end < 0 { break }
+    let href = text.slice(at, at + end)
+    if !tl_has_space(href) && views::is_chat_link(href) && !out.contains(href) { out.push(href); at += end + 1 }
+  }
+  for href in views::bare_link_urls(text) {
+    if views::is_chat_link(href) && !out.contains(href) { out.push(href) }
+  }
+  out
+}
+
+fn ClientCore::draw_files_and_links(self : ClientCore, view : base_codec::Json, station : String, memo : DrawReads, lang : String) -> base_codec::Json {
+  let agents = present::hw_arr(view, "agents")
+  let parts : Array[(String, String)] = []
+  let linked : Map[String, String] = Map::new()
+  let stations : Map[String, String] = Map::new()
+  let messages = present::hw_arr(view, "messages")
+  let refs : Array[Array[String]] = []
+  for m in messages {
+    let urls = hrefs_in(present::hw_str(m, "text").unwrap_or(""))
+    refs.push(urls)
+    for href in urls {
+      if linked.contains(href) { continue }
+      let (origin, id) = match chat_link_target(href, station) { Some(t) => t; None => continue }
+      let st = match stations.get(origin) {
+        Some(s) => s
+        None => {
+          match memo.stations.get(origin) {
+            Some(s) => { stations.set(origin, s); s }
+            None => match views::read_station_now(self.db, origin) {
+              sql::SqlResult::Ok(s) => { stations.set(origin, s); s }
+              sql::SqlResult::Err(_) => origin
+            }
+          }
+        }
+      }
+      if self.can_read_workspace(choose_scope_of(st)) && self.can_read_station(st) && self.can_read_station_key(st, "chats:" + st) {
+        linked.set(href, st + "\u{1}" + id)
+        parts.push((st, id))
+      }
+    }
+  }
+  let found = memo.named(self.db, parts, true)
+  let held : Map[String, Bool] = Map::new()
+  let mut out = view
+  for field in ["messages", "outbox"] {
+    let list = present::hw_arr(view, field)
+    let drawn = list.copy()
+    let mut changed = false
+    for i in 0..<list.length() {
+      let m = list[i]
+      let mut item = m
+      let author = if present::hw_str(m, "authorKind") == Some("agent") { present::hw_str(m, "author") } else { None }
+      let files = present::hw_arr(m, "attachments")
+      if files.length() > 0 {
+        let owned = files.copy()
+        let mut files_changed = false
+        for j in 0..<files.length() {
+          let path = present::hw_str(files[j], "path")
+          let p = path.unwrap_or("")
+          let upload = present::hw_str(files[j], "upload")
+          match upload { Some(id) if p == "upload:" + id => continue; _ => () }
+          if p.length() > 0 && upload.is_none() {
+            match self.upload_of(station, p) {
+              Some(uid) if uid.length() > 0 => {
+                owned[j] = present::cj_with(owned[j], "upload", base_codec::json_str(uid))
+                files_changed = true
+              }
+              _ => ()
+            }
+          }
+          let owner = match present::attachment_owner(agents, path, author) { Some(s) => s; None => continue }
+          owned[j] = present::cj_with(owned[j], "owner", base_codec::json_str(owner))
+          files_changed = true
+          if p.length() == 0 { continue }
+          let name = views::chat_file_name(p)
+          let key = station + "\u{1}" + owner + "\u{1}" + name
+          let was = match held.get(key) { Some(b) => Some(b); None => memo.held.get(key) }
+          let kept = match was {
+            Some(b) => b
+            None => match self.db.all(FILE_KEPT_HAS, [kj_str(station), kj_str(owner), kj_str(name)]) {
+              sql::SqlResult::Ok(rs) => rs.length() > 0
+              sql::SqlResult::Err(e) => if e.to_string().contains("no such table") { false } else { continue }
+            }
+          }
+          held.set(key, kept)
+          if kept { owned[j] = present::cj_with(owned[j], "held", base_codec::json_bool(true)) }
+        }
+        if files_changed { item = present::cj_with(item, "attachments", base_codec::json_arr(owned)) }
+      }
+      if field == "messages" && refs[i].length() > 0 {
+        let chats : Array[base_codec::Json] = []
+        for href in refs[i] {
+          let k = match linked.get(href) { Some(s) => s; None => continue }
+          let c = match found.get(k) { Some(c) => c; None => continue }
+          if c.archived && !c.marked { continue }
+          let title = c.title.unwrap_or("")
+          let fields : Array[(String, base_codec::Json)] = [("href", kj_str(href)), ("title", kj_str(if title == "" { i18n::tr(lang, "core-views.new_chat") } else { title }))]
+          match c.thread { Some(t) => fields.push(("thread", base_codec::json_int(t))); None => () }
+          if c.archived { fields.push(("archived", base_codec::json_bool(true))); fields.push(("note", kj_str(i18n::tr(lang, "core-views.search.archived")))) }
+          chats.push(base_codec::json_obj(fields))
+        }
+        if chats.length() > 0 { item = present::cj_with(item, "chats", base_codec::json_arr(chats)) }
+      }
+      if !physical_equal(item, m) { drawn[i] = item; changed = true }
+    }
+    if changed { out = present::cj_with(out, field, base_codec::json_arr(drawn)) }
+  }
+  memo.stations = stations
+  memo.held = held
+  out
+}

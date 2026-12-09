@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { conform } from "../src/conform.ts";
+import { reprojectChatRow, rowFor, sidecarOf } from "../src/chat-row.ts";
 import { holdLanguage } from "../src/i18n.ts";
 import type { Topic } from "../src/protocol.ts";
 import { work, workSince } from "../src/work.ts";
@@ -90,7 +91,10 @@ test("a_chat_list_is_made_with_no_rows_menu_swipe_question_or_watch", async () =
   // (main: 8 menus, 8 swipes' questions, 1 watch: every row's, the list's)
   assert.deepEqual([made.rowMenus, made.swipeAsks, made.watches], [0, 0, 0]);
   // Nor what a row's whole row says besides: none of it goes out on the list.
-  for (const i of items(u.value)) for (const k of ["swipeAsk", "watch", "decision", "mayShare", "mayPublish", "mayMove", "slackUrl", "slackApp", "feishuUrl", "kept", "muted", "time", "xshare"]) assert.equal(i[k], undefined, `${i.id}.${k}`);
+  for (const i of items(u.value)) for (const k of ["swipeAsk", "watch", "decision", "mayShare", "mayPublish", "mayMove", "slackUrl", "slackApp", "feishuUrl", "kept", "time", "xshare"]) assert.equal(i[k], undefined, `${i.id}.${k}`);
+  // (silenced by the viewer: said on its row, and only there; one heard carries nothing for it)
+  for (const i of items(u.value)) assert.ok(i.muted === undefined || i.muted === true, `${i.id}.muted`);
+  assert.ok(items(u.value).some((i) => i.muted === true));
 });
 
 test("a_lists_rows_are_made_again_by_what_they_draw_alone", async () => {
@@ -165,10 +169,11 @@ test("a_minute_passing_sends_nothing_of_a_chat_list", async () => {
 });
 
 /// The list's rows as it sent them before its rows were what a row draws (main b7906dd23: `chats`, this fixture, the
-/// test's clock), by id: what a chat's whole row is.
+/// test's clock), by id: what a chat's whole row is. (Since: `slack`, unread and someone else's (`mine` false), lights no
+/// blue mark: decisions.ts attention. `card` names the post waiting on the viewer: `askSeq`.)
 const OLD: Record<string, J> = {
-  "card": {"id":"card","session":"card","thread":13,"title":"合并","agents":[{"runtime":"claude","agentText":"Opus 5.5","maker":{"id":"anthropic"}}],"last":{"seq":9,"by":{"mine":false},"preview":"要合吗？"},"unread":true,"station":"ws/a","stationName":"alpha","stationEmoji":"🍁","state":"block","time":{"lastActiveAt":{"ago":"3 分钟前","full":"10/6 08:56:57"}},"people":[{"id":"me@x.com","email":"me@x.com","shown":{"name":"我","mine":true}},{"id":"ana@x.com","email":"ana@x.com","shown":{"name":"Ana Lee","picture":"https://x/ana.png","mine":false}}],"creator":{"id":"me@x.com"},"peopleText":"你 发起 · Ana Lee","pinned":true,"decision":{"seq":9,"options":[{"label":"先不改","detail":"留到下周"},{"label":"合","recommended":true}],"card":{"assignee":"me@x.com","type":"options","options":[{"label":"先不改","detail":"留到下周"},{"label":"合","recommended":true}]},"text":"待处理 · card 要合吗？"},"swipeArchive":true,"stateText":"待处理 · card 要合吗？","stateLead":"decision","stateLeadText":"待处理","stateRest":" · card 要合吗？","tone":"wait","mayPublish":true,"stage":"wait"},
-  "slack": {"id":"slack","session":"slack","thread":11,"title":"部署","agents":[{"runtime":"claude","agentText":"Opus 5.5","maker":{"id":"anthropic"}}],"last":{"seq":5,"by":{"mine":false},"preview":"看一下"},"unread":true,"connect":"c1","station":"ws/a","stationName":"alpha","stationEmoji":"🍁","originText":"Slack · AFK · #ops","originKind":"slack","time":{"lastActiveAt":{"ago":"1 分钟前","full":"10/6 08:58:59"}},"people":[{"id":"ana@x.com","email":"ana@x.com","shown":{"name":"Ana Lee","picture":"https://x/ana.png","mine":false}},{"id":"me@x.com","email":"me@x.com","shown":{"name":"我","mine":true}}],"creator":{"id":"ana@x.com"},"peopleText":"Ana Lee 发起 · 你","swipeArchive":true,"swipeAsk":"这是Ana Lee发起的对话。归档后，workspace 里所有人的列表都不再显示它，agent 也不再接收新消息。只想从自己的列表移走，可以长按选「隐藏」。","kept":true,"hidden":false,"muted":false,"tone":"done","mayPublish":true,"slackUrl":"https://afk.slack.com/archives/C1/p12","slackApp":"slack://channel?team=T1&id=C1&message=1.2"},
+  "card": {"id":"card","session":"card","thread":13,"title":"合并","agents":[{"runtime":"claude","agentText":"Opus 5.5","maker":{"id":"anthropic"}}],"last":{"seq":9,"by":{"mine":false},"preview":"要合吗？"},"unread":true,"station":"ws/a","stationName":"alpha","stationEmoji":"🍁","state":"block","time":{"lastActiveAt":{"ago":"3 分钟前","full":"10/6 08:56:57"}},"people":[{"id":"me@x.com","email":"me@x.com","shown":{"name":"我","mine":true}},{"id":"ana@x.com","email":"ana@x.com","shown":{"name":"Ana Lee","picture":"https://x/ana.png","mine":false}}],"creator":{"id":"me@x.com"},"peopleText":"你 发起 · Ana Lee","pinned":true,"decision":{"seq":9,"options":[{"label":"先不改","detail":"留到下周"},{"label":"合","recommended":true}],"card":{"assignee":"me@x.com","type":"options","options":[{"label":"先不改","detail":"留到下周"},{"label":"合","recommended":true}]},"text":"待处理 · card 要合吗？"},"askSeq":9,"swipeArchive":true,"stateText":"待处理 · card 要合吗？","stateLead":"decision","stateLeadText":"待处理","stateRest":" · card 要合吗？","tone":"wait","mayPublish":true,"stage":"wait"},
+  "slack": {"id":"slack","session":"slack","thread":11,"title":"部署","agents":[{"runtime":"claude","agentText":"Opus 5.5","maker":{"id":"anthropic"}}],"last":{"seq":5,"by":{"mine":false},"preview":"看一下"},"unread":true,"connect":"c1","station":"ws/a","stationName":"alpha","stationEmoji":"🍁","originText":"Slack · AFK · #ops","originKind":"slack","time":{"lastActiveAt":{"ago":"1 分钟前","full":"10/6 08:58:59"}},"people":[{"id":"ana@x.com","email":"ana@x.com","shown":{"name":"Ana Lee","picture":"https://x/ana.png","mine":false}},{"id":"me@x.com","email":"me@x.com","shown":{"name":"我","mine":true}}],"creator":{"id":"ana@x.com"},"peopleText":"Ana Lee 发起 · 你","swipeArchive":true,"swipeAsk":"这是Ana Lee发起的对话。归档后，workspace 里所有人的列表都不再显示它，agent 也不再接收新消息。只想从自己的列表移走，可以长按选「隐藏」。","kept":true,"hidden":false,"muted":false,"mayPublish":true,"slackUrl":"https://afk.slack.com/archives/C1/p12","slackApp":"slack://channel?team=T1&id=C1&message=1.2"},
   "watch": {"id":"watch","session":"watch","thread":12,"title":"盯 CI","agents":[{"runtime":"claude","agentText":"Opus 5.5","maker":{"id":"anthropic"}}],"last":{"seq":3,"by":{"mine":false},"preview":"还在跑"},"unread":false,"station":"ws/a","stationName":"alpha","stationEmoji":"🍁","time":{"lastActiveAt":{"ago":"2 分钟前","full":"10/6 08:57:58"}},"people":[{"id":"me@x.com","email":"me@x.com","shown":{"name":"我","mine":true}}],"creator":{"id":"me@x.com"},"peopleText":"你 发起","watch":{"text":"监控中：CI","ask":"「CI」仍在监控。归档会停止监控。"},"swipeArchive":true,"swipeAsk":"「CI」仍在监控。归档会停止监控。","hidden":false,"muted":true,"mayPublish":true,"stage":"watch"},
   "run": {"id":"run","session":"run","thread":14,"title":"重构","agents":[{"runtime":"claude","agentText":"Opus 5.5","maker":{"id":"anthropic"}}],"last":{"seq":4,"by":{"mine":true},"preview":"继续"},"unread":false,"station":"ws/a","stationName":"alpha","stationEmoji":"🍁","state":"run","time":{"lastActiveAt":{"ago":"4 分钟前","full":"10/6 08:55:56"}},"people":[{"id":"me@x.com","email":"me@x.com","shown":{"name":"我","mine":true}}],"creator":{"id":"me@x.com"},"peopleText":"你 发起","swipeArchive":true,"swipeAsk":"此对话正在进行中。归档后，agent 完成当前回复即停止，等待中的任务也会停止。","tone":"busy","xshare":{"to":["w2"],"write":false},"mayPublish":true,"stage":"run"},
   "feishu": {"id":"feishu","session":"feishu","thread":15,"title":"飞书群","agents":[{"runtime":"claude","agentText":"Opus 5.5","maker":{"id":"anthropic"}}],"unread":false,"connect":"c2","station":"ws/a","stationName":"alpha","stationEmoji":"🍁","originText":"飞书 · 群","originKind":"feishu","time":{"lastActiveAt":{"ago":"5 分钟前","full":"10/6 08:54:55"}},"swipeArchive":true,"mayPublish":true,"feishuUrl":"https://applink.larksuite.com/client/chat/open?openChatId=oc_1"},
@@ -189,7 +194,10 @@ test("a_chats_whole_row_is_what_the_lists_row_was_and_its_lean_row_that_cut_to_t
     assert.deepEqual(whole, OLD[i.id], `${i.id}: its whole row is the list's row as it was`);
     const cut = conform("ListedChat", whole);
     assert.ok("ok" in cut);
-    assert.deepEqual(i, cut.ok, `${i.id}: its list's row is its whole row cut to ListedChat`);
+    // (`muted` on a list's row only where the viewer silenced it: views.ts listedSent)
+    const lean = { ...(cut.ok as J) };
+    if (lean.muted !== true) delete lean.muted;
+    assert.deepEqual(i, lean, `${i.id}: its list's row is its whole row cut to ListedChat`);
   }
   // None such: null.
   const none = ui();
@@ -247,3 +255,38 @@ test("a_lists_row_is_made_as_what_it_holds_its_records_values_shared_none_cloned
 /// its viewer, chat-stage.ts `stage`: 待处理's card, the watch and the run, 2026-11-16; 242 since one ended that the viewer
 /// may put away with 归档已读 says so, `archiveRead`, 2026-11-17).
 const LEAVES = 242;
+
+test("external_connect_row_without_chat_thread_projects_hidden_from_origin_thread", async () => {
+  const shared = {
+    id: "wx:user1:t1",
+    session: "wx:user1:t1",
+    thread: null,
+    title: "微信会话",
+    agents: [agent("wx:user1:t1")],
+    last: null,
+    lastActiveAt: 1_000,
+    connect: "c3",
+    origin: { thread: 27, surface: "weixin:c3", channel: "user1@im.wechat", channelName: "微信好友", threadTs: "t1", teamName: null },
+    mineOf: [],
+    said: { n: 0, authorKind: "agent", author: "", other: 0 },
+    answeredBy: [],
+  };
+  const ownVisible = { mine: () => false, reads: new Map(), dismissed: new Set<string>(), kept: new Set<number>(), hidden: new Set<number>(), muted: new Set<number>(), pins: new Map<string, number>() };
+  const ownHidden = { ...ownVisible, hidden: new Set([27]) };
+  const visibleRow = rowFor(shared, ownVisible);
+  assert.equal(visibleRow.hidden, false);
+  const hiddenRow = rowFor(shared, ownHidden);
+  assert.equal(hiddenRow.hidden, true);
+  const reprojected = reprojectChatRow(visibleRow, sidecarOf(shared, "d1"), ownHidden, { untitled: "未命名", directMessage: "私聊", quotedOnly: "引用", admin: "管理员" });
+  assert.equal(reprojected.hidden, true);
+
+  const { t, u } = await listed();
+  const now = t.host.nowMs();
+  t.set(rows("ws/a"), [...chatsOf(now), visibleRow]);
+  await t.read(u, 1);
+  const wx = (items(u.value) as J[]).find((r) => r.id === "wx:user1:t1");
+  assert.equal(wx.thread, undefined);
+  assert.equal(wx.originThread, 27);
+  assert.equal(wx.hidden, false);
+});
+

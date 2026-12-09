@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -22,6 +23,15 @@
 #endif
 
 enum { HOST_UNCERTAIN = -1, HOST_GONE = 0, HOST_VERIFIED = 1 };
+
+// station_sys owns the wait and holds the PID until its handle is closed.
+int32_t hc_farview_child_exited(int32_t pid, int32_t block) {
+    siginfo_t info = {0};
+    int rc;
+    do { rc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT | (block ? 0 : WNOHANG)); }
+    while (rc < 0 && errno == EINTR);
+    return rc < 0 || info.si_pid != 0;
+}
 
 static int same_inode(const struct stat *a, const struct stat *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
@@ -60,7 +70,8 @@ int32_t hc_farview_host_state(int32_t pid, const char *cwd, const char *exe) {
     char binary[PROC_PIDPATHINFO_MAXSIZE];
     if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &paths, sizeof paths) != (int)sizeof paths) return HOST_UNCERTAIN;
     if (!same_vnode(&paths.pvi_cdir.vip_vi.vi_stat, &directory)) return HOST_GONE;
-    if (getsid(pid) != pid || stat(exe, &expected) < 0 || proc_pidpath(pid, binary, sizeof binary) <= 0 ||
+    // Node starts a new session. Pion starts a new process group in its own session.
+    if (getpgid(pid) != pid || stat(exe, &expected) < 0 || proc_pidpath(pid, binary, sizeof binary) <= 0 ||
         stat(binary, &actual) < 0 || !same_inode(&actual, &expected) || !maps_executable(pid, &expected)) return HOST_UNCERTAIN;
 #else
     char path[64];
@@ -68,7 +79,7 @@ int32_t hc_farview_host_state(int32_t pid, const char *cwd, const char *exe) {
     if (stat(path, &actual) < 0) return errno == ENOENT || errno == ESRCH ? HOST_GONE : HOST_UNCERTAIN;
     if (!same_inode(&actual, &directory)) return HOST_GONE;
     snprintf(path, sizeof path, "/proc/%d/exe", pid);
-    if (getsid(pid) != pid || stat(exe, &expected) < 0 || stat(path, &actual) < 0 || !same_inode(&actual, &expected)) return HOST_UNCERTAIN;
+    if (getpgid(pid) != pid || stat(exe, &expected) < 0 || stat(path, &actual) < 0 || !same_inode(&actual, &expected)) return HOST_UNCERTAIN;
 #endif
     return HOST_VERIFIED;
 }
@@ -144,6 +155,12 @@ int32_t hc_end_inherited_farview(int32_t pid, const char *cwd, const char *exe) 
     return result;
 }
 #else
+int32_t hc_farview_child_exited(int32_t pid, int32_t block) {
+    (void)pid;
+    (void)block;
+    return 1;
+}
+
 int32_t hc_farview_window_id(int32_t pid, char *id, int32_t cap) {
     (void)pid;
     (void)id;

@@ -1,0 +1,817 @@
+// Outbound network policy: URL templates, strict URL parsing, SSRF address classes, secret
+// injection and redirect re-checks. Pure functions; every host (station, client, harness) runs
+// the same decisions.
+//
+// - A URL is parsed strictly and ambiguities are refused, never normalised into something the
+//   template author did not mean: userinfo, fragments, backslashes, non-ASCII, `%` in hosts,
+//   trailing-dot hosts, dot segments and encoded `/` `\` `.` in paths.
+// - Hosts that end in a number are read as WHATWG IPv4 (`127.1`, `0x7f.0.0.1`, `2130706433` all
+//   mean 127.0.0.1), so a numeric spelling cannot slip past the address check.
+// - Loopback, unspecified, link-local (cloud metadata), multicast, documentation and reserved
+//   addresses are never reachable; private ranges (RFC 1918, CGNAT, ULA) only with
+//   `allowPrivateIp`. IPv6 forms that embed IPv4 (mapped, compatible, NAT64, 6to4) are judged by
+//   the IPv4 inside; Teredo is refused outright.
+// - A secret is injected only over TLS to a host its `inject.hosts` names exactly, and a redirect
+//   carrying a secret may not leave that host.
+
+pub enum NetKind {
+  Http
+  Ws
+}
+
+pub struct PolicyError {
+  pub code : String
+  pub message : String
+}
+
+pub fn policy_err(code : String, message : String) -> PolicyError {
+  PolicyError::{ code, message }
+}
+
+pub enum IpAddr {
+  V4(Int64)
+  V6(Array[Int])
+}
+
+pub struct UrlTemplate {
+  pub scheme : String
+  /// Lowercase host; for a wildcard template the suffix after `*.`.
+  pub host : String
+  pub wildcard : Bool
+  pub port : Int
+  pub path : String
+  pub prefix : Bool
+}
+
+pub struct ParsedUrl {
+  pub scheme : String
+  /// Lowercase host; IPv4 in canonical dotted form, IPv6 without brackets.
+  pub host : String
+  pub port : Int
+  pub path : String
+  pub query : String
+  pub ip : Option[IpAddr]
+}
+
+pub struct InjectPlan {
+  pub secret_key : String
+  pub header : String
+  pub prefix : String
+}
+
+fn default_port(scheme : String) -> Int {
+  if scheme == "https" || scheme == "wss" {
+    443
+  } else {
+    80
+  }
+}
+
+fn is_dec(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn is_hex(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+/// Lowercase DNS host name: labels `[a-z0-9-]{1,63}` not led or ended by `-`, at most 253 bytes.
+pub fn is_valid_hostname(h : String) -> Bool {
+  let n = h.length()
+  if n == 0 || n > 253 {
+    return false
+  }
+  let mut label_start = 0
+  for i in 0..=n {
+    let c = if i < n { h.code_unit_at(i) & 0xFF } else { 46 }
+    if c == 46 {
+      let len = i - label_start
+      if len == 0 || len > 63 {
+        return false
+      }
+      if (h.code_unit_at(label_start) & 0xFF) == 45 || (h.code_unit_at(i - 1) & 0xFF) == 45 {
+        return false
+      }
+      label_start = i + 1
+    } else if !((c >= 97 && c <= 122) || is_dec(c) || c == 45) {
+      return false
+    }
+  }
+  true
+}
+
+fn label_count(h : String) -> Int {
+  h.split(".").length()
+}
+
+fn ends_in_number(h : String) -> Bool {
+  let parts = h.split(".")
+  let last = parts[parts.length() - 1]
+  if last.length() == 0 {
+    return false
+  }
+  let mut all_dec = true
+  for i in 0..<last.length() {
+    if !is_dec(last.code_unit_at(i) & 0xFF) {
+      all_dec = false
+    }
+  }
+  if all_dec {
+    return true
+  }
+  if last.length() >= 2 && (last.starts_with("0x") || last.starts_with("0X")) {
+    for i in 2..<last.length() {
+      if !is_hex(last.code_unit_at(i) & 0xFF) {
+        return false
+      }
+    }
+    return true
+  }
+  false
+}
+
+fn whatwg_v4_part(s : String) -> Int64 {
+  // -1 on failure
+  let n = s.length()
+  if n == 0 {
+    return -1L
+  }
+  let mut radix = 10L
+  let mut start = 0
+  if n >= 2 && (s.starts_with("0x") || s.starts_with("0X")) {
+    radix = 16L
+    start = 2
+  } else if n >= 2 && (s.code_unit_at(0) & 0xFF) == 48 {
+    radix = 8L
+    start = 1
+  }
+  let mut v = 0L
+  for i in start..<n {
+    let c = s.code_unit_at(i) & 0xFF
+    let d = if is_dec(c) {
+      (c - 48).to_int64()
+    } else if c >= 97 && c <= 102 {
+      (c - 87).to_int64()
+    } else if c >= 65 && c <= 70 {
+      (c - 55).to_int64()
+    } else {
+      99L
+    }
+    if d >= radix {
+      return -1L
+    }
+    v = v * radix + d
+    if v > 0xFFFFFFFFL {
+      return -1L
+    }
+  }
+  v
+}
+
+/// WHATWG IPv4 host parser (1–4 parts, decimal, octal or hex).
+pub fn parse_whatwg_ipv4(h : String) -> Option[Int64] {
+  let parts = h.split(".")
+  if parts.length() > 4 {
+    return None
+  }
+  let nums : Array[Int64] = []
+  for p in parts {
+    let v = whatwg_v4_part(p)
+    if v < 0L {
+      return None
+    }
+    nums.push(v)
+  }
+  let k = nums.length()
+  for i in 0..<(k - 1) {
+    if nums[i] > 255L {
+      return None
+    }
+  }
+  let mut limit = 1L
+  for _ in 0..<(5 - k) {
+    limit = limit * 256L
+  }
+  if nums[k - 1] >= limit {
+    return None
+  }
+  let mut v = nums[k - 1]
+  for i in 0..<(k - 1) {
+    v = v + (nums[i] << (8 * (3 - i)).to_int64())
+  }
+  Some(v)
+}
+
+/// Strict dotted-quad IPv4 (`a.b.c.d`, decimal, no leading zeros), as resolvers report them.
+pub fn parse_ipv4_strict(s : String) -> Option[Int64] {
+  let parts = s.split(".")
+  if parts.length() != 4 {
+    return None
+  }
+  let mut v = 0L
+  for p in parts {
+    if p.length() == 0 || p.length() > 3 || (p.length() > 1 && (p.code_unit_at(0) & 0xFF) == 48) {
+      return None
+    }
+    let mut x = 0L
+    for i in 0..<p.length() {
+      let c = p.code_unit_at(i) & 0xFF
+      if !is_dec(c) {
+        return None
+      }
+      x = x * 10L + (c - 48).to_int64()
+    }
+    if x > 255L {
+      return None
+    }
+    v = v * 256L + x
+  }
+  Some(v)
+}
+
+fn v6_groups(s : String, out : Array[Int], allow_v4_tail : Bool) -> Bool {
+  if s.length() == 0 {
+    return true
+  }
+  let parts = s.split(":")
+  for i, p in parts {
+    if i == parts.length() - 1 && allow_v4_tail && p.index_of(".") >= 0 {
+      match parse_ipv4_strict(p) {
+        Some(v) => {
+          out.push(((v >> 16L) & 0xFFFFL).to_int())
+          out.push((v & 0xFFFFL).to_int())
+          continue
+        }
+        None => return false
+      }
+    }
+    if p.length() == 0 || p.length() > 4 {
+      return false
+    }
+    let mut g = 0
+    for k in 0..<p.length() {
+      let c = p.code_unit_at(k) & 0xFF
+      if !is_hex(c) {
+        return false
+      }
+      let d = if is_dec(c) {
+        c - 48
+      } else if c >= 97 {
+        c - 87
+      } else {
+        c - 55
+      }
+      g = g * 16 + d
+    }
+    out.push(g)
+  }
+  true
+}
+
+/// IPv6 text (RFC 4291 §2.2, with `::` and a trailing dotted IPv4); zone ids are refused.
+pub fn parse_ipv6(s : String) -> Option[Array[Int]] {
+  if s.length() == 0 || s.length() > 45 || s.index_of("%") >= 0 {
+    return None
+  }
+  let dbl = s.index_of("::")
+  if dbl >= 0 {
+    let left = s.slice(0, dbl)
+    let right = s.slice(dbl + 2, s.length())
+    if right.index_of("::") >= 0 {
+      return None
+    }
+    let l : Array[Int] = []
+    let r : Array[Int] = []
+    if !v6_groups(left, l, false) || !v6_groups(right, r, true) {
+      return None
+    }
+    if l.length() + r.length() > 7 {
+      return None
+    }
+    let out : Array[Int] = []
+    for g in l {
+      out.push(g)
+    }
+    for _ in 0..<(8 - l.length() - r.length()) {
+      out.push(0)
+    }
+    for g in r {
+      out.push(g)
+    }
+    return Some(out)
+  }
+  let out : Array[Int] = []
+  if !v6_groups(s, out, true) || out.length() != 8 {
+    return None
+  }
+  Some(out)
+}
+
+/// An address as a resolver or URL host spells it: strict IPv4 or IPv6 (optionally bracketed).
+pub fn parse_ip(s : String) -> Option[IpAddr] {
+  if s.starts_with("[") && s.ends_with("]") {
+    return match parse_ipv6(s.slice(1, s.length() - 1)) {
+      Some(g) => Some(IpAddr::V6(g))
+      None => None
+    }
+  }
+  match parse_ipv4_strict(s) {
+    Some(v) => Some(IpAddr::V4(v))
+    None =>
+    if s.index_of(":") >= 0 {
+      match parse_ipv6(s) {
+        Some(g) => Some(IpAddr::V6(g))
+        None => None
+      }
+    } else {
+      None
+    }
+  }
+}
+
+fn in4(v : Int64, base : Int64, bits : Int) -> Bool {
+  let shift = (32 - bits).to_int64()
+  (v >> shift) == (base >> shift)
+}
+
+fn v4_of(a : Int, b : Int, c : Int, d : Int) -> Int64 {
+  (a.to_int64() << 24L) | (b.to_int64() << 16L) | (c.to_int64() << 8L) | d.to_int64()
+}
+
+fn v4_always_blocked(v : Int64) -> Bool {
+  in4(v, v4_of(0, 0, 0, 0), 8) || in4(v, v4_of(127, 0, 0, 0), 8) || in4(v, v4_of(169, 254, 0, 0), 16) ||
+  in4(v, v4_of(192, 0, 0, 0), 24) || in4(v, v4_of(192, 0, 2, 0), 24) || in4(v, v4_of(198, 51, 100, 0), 24) ||
+  in4(v, v4_of(203, 0, 113, 0), 24) || in4(v, v4_of(224, 0, 0, 0), 4) || in4(v, v4_of(240, 0, 0, 0), 4)
+}
+
+fn v4_private(v : Int64) -> Bool {
+  in4(v, v4_of(10, 0, 0, 0), 8) || in4(v, v4_of(172, 16, 0, 0), 12) || in4(v, v4_of(192, 168, 0, 0), 16) ||
+  in4(v, v4_of(100, 64, 0, 0), 10) || in4(v, v4_of(198, 18, 0, 0), 15)
+}
+
+/// The IPv4 addresses an IPv6 address carries in a fixed layout: mapped `::ffff:0:0/96`, SIIT
+/// `::ffff:0:0:0/96`, compatible `::/96`, well-known NAT64 `64:ff9b::/96`, and 6to4 `2002::/16`.
+/// (Local-use NAT64 `64:ff9b:1::/48` has no fixed layout and is always blocked instead.)
+pub fn embedded_v4s(g : Array[Int]) -> Array[Int64] {
+  let tail = (g[6].to_int64() << 16L) | g[7].to_int64()
+  if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && (g[5] == 0xFFFF || g[5] == 0) {
+    if g[5] == 0 && g[6] == 0 && (g[7] == 0 || g[7] == 1) {
+      return []
+    }
+    return [tail]
+  }
+  if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0xFFFF && g[5] == 0 {
+    return [tail]
+  }
+  if g[0] == 0x64 && g[1] == 0xFF9B && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 {
+    return [tail]
+  }
+  if g[0] == 0x2002 {
+    return [(g[1].to_int64() << 16L) | g[2].to_int64()]
+  }
+  []
+}
+
+/// Never reachable by any plugin: loopback, unspecified, link-local, multicast, documentation,
+/// reserved, Teredo, local-use NAT64 (RFC 8215: its operator picks where the IPv4 sits, so none
+/// can be checked); and any IPv6 form carrying such an IPv4.
+pub fn is_always_blocked_ip(ip : IpAddr) -> Bool {
+  match ip {
+    IpAddr::V4(v) => v4_always_blocked(v)
+    IpAddr::V6(g) => {
+      if g[0] == 0x64 && g[1] == 0xFF9B && g[2] == 1 {
+        return true
+      }
+      let vs = embedded_v4s(g)
+      if vs.length() > 0 {
+        for v in vs {
+          if v4_always_blocked(v) {
+            return true
+          }
+        }
+        return false
+      }
+      let all_zero_head = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0
+      if all_zero_head && (g[7] == 0 || g[7] == 1) {
+        return true
+      }
+      (g[0] & 0xFFC0) == 0xFE80 || (g[0] & 0xFF00) == 0xFF00 || (g[0] == 0x2001 && g[1] == 0x0DB8) ||
+      (g[0] == 0x2001 && g[1] == 0) || (g[0] == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0)
+    }
+  }
+}
+
+/// Private ranges, reachable only with `allowPrivateIp`: RFC 1918, CGNAT, benchmarking, ULA,
+/// site-local.
+pub fn is_private_ip(ip : IpAddr) -> Bool {
+  match ip {
+    IpAddr::V4(v) => v4_private(v)
+    IpAddr::V6(g) => {
+      let vs = embedded_v4s(g)
+      if vs.length() > 0 {
+        for v in vs {
+          if v4_private(v) {
+            return true
+          }
+        }
+        return false
+      }
+      (g[0] & 0xFE00) == 0xFC00 || (g[0] & 0xFFC0) == 0xFEC0
+    }
+  }
+}
+
+pub fn ip_blocked(ip : IpAddr, allow_private : Bool) -> Bool {
+  is_always_blocked_ip(ip) || (!allow_private && is_private_ip(ip))
+}
+
+pub fn ip_text(ip : IpAddr) -> String {
+  match ip {
+    IpAddr::V4(v) =>
+    ((v >> 24L) & 255L).to_string() + "." + ((v >> 16L) & 255L).to_string() + "." + ((v >> 8L) & 255L).to_string() + "." +
+    (v & 255L).to_string()
+    IpAddr::V6(g) => {
+      let sb = StringBuilder::new()
+      for i, x in g {
+        if i > 0 {
+          sb.write_string(":")
+        }
+        sb.write_string(x.to_string(radix=16))
+      }
+      sb.to_string()
+    }
+  }
+}
+
+fn bad_path(path : String) -> Option[String] {
+  let low = ascii_lower(path)
+  if low.index_of("%2f") >= 0 || low.index_of("%5c") >= 0 || low.index_of("%00") >= 0 {
+    return Some("encoded `/`, `\\` or NUL in path")
+  }
+  for seg in low.split("/") {
+    if seg == "." || seg == ".." || seg == "%2e" || seg == "%2e%2e" || seg == ".%2e" || seg == "%2e." {
+      return Some("dot segment in path")
+    }
+  }
+  None
+}
+
+fn check_ascii_url(s : String) -> Option[String] {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i) & 0xFF
+    if c <= 32 || c >= 127 {
+      return Some("whitespace, control or non-ASCII byte (use punycode and percent-encoding)")
+    }
+    if c == 92 {
+      return Some("backslash")
+    }
+  }
+  None
+}
+
+fn parse_authority(auth : String, scheme : String) -> Result[(String, Int, Option[IpAddr]), String] {
+  if auth.length() == 0 {
+    return Err("missing host")
+  }
+  if auth.index_of("@") >= 0 {
+    return Err("userinfo is not allowed")
+  }
+  let mut host = ""
+  let mut port_text = ""
+  let mut has_port = false
+  if auth.starts_with("[") {
+    let close = auth.index_of("]")
+    if close < 0 {
+      return Err("unterminated IPv6 literal")
+    }
+    host = auth.slice(1, close)
+    let rest = auth.slice(close + 1, auth.length())
+    if rest.length() > 0 {
+      if !rest.starts_with(":") {
+        return Err("bad authority")
+      }
+      port_text = rest.slice(1, rest.length())
+      has_port = true
+    }
+    return match parse_ipv6(host) {
+      Some(g) => {
+        let port = parse_port(port_text, has_port, scheme)?
+        let ip = IpAddr::V6(g)
+        Ok((ip_text(ip), port, Some(ip)))
+      }
+      None => Err("bad IPv6 literal")
+    }
+  }
+  let colon = auth.index_of(":")
+  if colon >= 0 {
+    host = auth.slice(0, colon)
+    port_text = auth.slice(colon + 1, auth.length())
+    has_port = true
+  } else {
+    host = auth
+  }
+  let port = parse_port(port_text, has_port, scheme)?
+  host = ascii_lower(host)
+  if host.length() == 0 {
+    return Err("missing host")
+  }
+  if host.index_of("%") >= 0 {
+    return Err("percent-encoding in host")
+  }
+  if host.ends_with(".") {
+    return Err("trailing dot in host")
+  }
+  if ends_in_number(host) {
+    return match parse_whatwg_ipv4(host) {
+      Some(v) => {
+        let ip = IpAddr::V4(v)
+        Ok((ip_text(ip), port, Some(ip)))
+      }
+      None => Err("host ends in a number but is not an IPv4 address")
+    }
+  }
+  if !is_valid_hostname(host) {
+    return Err("invalid host name")
+  }
+  Ok((host, port, None))
+}
+
+fn parse_port(t : String, has : Bool, scheme : String) -> Result[Int, String] {
+  if !has {
+    return Ok(default_port(scheme))
+  }
+  if t.length() == 0 || t.length() > 5 {
+    return Err("bad port")
+  }
+  let mut p = 0
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i) & 0xFF
+    if !is_dec(c) {
+      return Err("bad port")
+    }
+    p = p * 10 + (c - 48)
+  }
+  if p < 1 || p > 65535 {
+    return Err("bad port")
+  }
+  Ok(p)
+}
+
+fn split_scheme(s : String) -> Result[(String, String), String] {
+  let i = s.index_of("://")
+  if i <= 0 {
+    return Err("missing scheme")
+  }
+  let scheme = ascii_lower(s.slice(0, i))
+  if scheme != "https" && scheme != "wss" && scheme != "http" && scheme != "ws" {
+    return Err("scheme `" + scheme + "` is not allowed")
+  }
+  Ok((scheme, s.slice(i + 3, s.length())))
+}
+
+/// Parses an absolute `http(s)://` / `ws(s)://` URL strictly.
+pub fn parse_url(url : String) -> Result[ParsedUrl, String] {
+  if url.length() == 0 || url.length() > 4096 {
+    return Err("URL length must be 1..4096")
+  }
+  match check_ascii_url(url) {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if url.index_of("#") >= 0 {
+    return Err("fragments are not allowed")
+  }
+  let (scheme, rest) = split_scheme(url)?
+  let mut end = rest.length()
+  let slash = rest.index_of("/")
+  let q = rest.index_of("?")
+  if slash >= 0 && slash < end {
+    end = slash
+  }
+  if q >= 0 && q < end {
+    end = q
+  }
+  let (host, port, ip) = parse_authority(rest.slice(0, end), scheme)?
+  let tail = rest.slice(end, rest.length())
+  let qi = tail.index_of("?")
+  let mut path = if qi >= 0 { tail.slice(0, qi) } else { tail }
+  let query = if qi >= 0 { tail.slice(qi + 1, tail.length()) } else { "" }
+  if path.length() == 0 {
+    path = "/"
+  }
+  match bad_path(path) {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  Ok(ParsedUrl::{ scheme, host, port, path, query, ip })
+}
+
+/// Parses an outbound template `https://host[:port]/path[*]` (`wss://` for WebSockets). The host
+/// may be `*.<domain>` (subdomains only, at least two labels after `*.`); `*` elsewhere, bare
+/// `*`, queries, userinfo and IPv4 shorthand are refused.
+pub fn parse_template(t : String) -> Result[UrlTemplate, String] {
+  if t.length() == 0 || t.length() > 512 {
+    return Err("template length must be 1..512")
+  }
+  match check_ascii_url(t) {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if t.index_of("?") >= 0 || t.index_of("#") >= 0 || t.index_of("%") >= 0 {
+    return Err("templates carry no query, fragment or percent-encoding")
+  }
+  let (scheme, rest) = split_scheme(t)?
+  if scheme != "https" && scheme != "wss" {
+    return Err("only https:// and wss:// may be allowed")
+  }
+  let slash = rest.index_of("/")
+  if slash < 0 {
+    return Err("name a path (`/*` for every path)")
+  }
+  let auth = rest.slice(0, slash)
+  let raw_path = rest.slice(slash, rest.length())
+  let mut wildcard = false
+  let mut auth2 = auth
+  if auth.starts_with("*.") {
+    wildcard = true
+    auth2 = auth.slice(2, auth.length())
+  }
+  if auth2.index_of("*") >= 0 {
+    return Err("`*` is allowed only as a leading `*.` label")
+  }
+  let (host, port, ip) = parse_authority(auth2, scheme)?
+  if wildcard && (ip.is_some() || label_count(host) < 2 || is_shared_suffix(host)) {
+    return Err("a wildcard covers subdomains of a registrable domain (`*.example.com`), never a bare or shared suffix")
+  }
+  if ip.is_none() && label_count(host) < 2 {
+    return Err("name a fully qualified host")
+  }
+  let star = raw_path.index_of("*")
+  let mut prefix = false
+  let mut path = raw_path
+  if star >= 0 {
+    if star != raw_path.length() - 1 {
+      return Err("`*` is allowed only at the end of the path")
+    }
+    prefix = true
+    path = raw_path.slice(0, star)
+  }
+  match bad_path(path) {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  Ok(UrlTemplate::{ scheme, host, wildcard, port, path, prefix })
+}
+
+/// Multi-label suffixes under which unrelated parties register names (country second levels and
+/// shared hosting), which a wildcard may never cover whole.
+pub let SHARED_SUFFIXES : Array[String] = [
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "com.au", "net.au", "org.au", "co.jp",
+  "ne.jp", "or.jp", "co.kr", "com.br", "com.tw", "com.hk", "com.sg", "co.in", "co.nz", "github.io", "gitlab.io",
+  "pages.dev", "workers.dev", "vercel.app", "netlify.app", "herokuapp.com", "appspot.com", "web.app", "firebaseapp.com",
+  "azurewebsites.net", "cloudfront.net", "amazonaws.com", "googleusercontent.com", "blogspot.com", "fly.dev",
+]
+
+pub fn is_shared_suffix(host : String) -> Bool {
+  for x in SHARED_SUFFIXES {
+    if host == x {
+      return true
+    }
+  }
+  // Region-style shared hosts (`s3.us-east-1.amazonaws.com`) are shared too.
+  host.ends_with(".amazonaws.com") || host.ends_with(".cloudfront.net") || host.ends_with(".googleusercontent.com")
+}
+
+pub fn host_matches(tp : UrlTemplate, host : String) -> Bool {
+  if tp.wildcard {
+    host.length() > tp.host.length() + 1 && host.ends_with("." + tp.host)
+  } else {
+    host == tp.host
+  }
+}
+
+pub fn template_matches(tp : UrlTemplate, u : ParsedUrl) -> Bool {
+  if tp.scheme != u.scheme || tp.port != u.port || !host_matches(tp, u.host) {
+    return false
+  }
+  if tp.prefix {
+    u.path.starts_with(tp.path)
+  } else {
+    u.path == tp.path
+  }
+}
+
+fn net_of(m : Manifest, kind : NetKind) -> NetCap {
+  match kind {
+    NetKind::Http => m.capabilities.http
+    NetKind::Ws => m.capabilities.ws
+  }
+}
+
+/// Decides whether the plugin may open `url`; on success the parsed URL to connect to.
+pub fn check_outbound(m : Manifest, kind : NetKind, url : String) -> Result[ParsedUrl, PolicyError] {
+  let u = match parse_url(url) {
+    Ok(u) => u
+    Err(e) => return Err(policy_err("bad_url", e))
+  }
+  let want = match kind {
+    NetKind::Http => "https"
+    NetKind::Ws => "wss"
+  }
+  if u.scheme != want {
+    return Err(policy_err("scheme", "only " + want + ":// is allowed"))
+  }
+  let net = net_of(m, kind)
+  match u.ip {
+    Some(ip) => if ip_blocked(ip, net.allow_private_ip) {
+      return Err(policy_err("ssrf_blocked", "address " + u.host + " is not reachable by plugins"))
+    }
+    None => ()
+  }
+  for t in net.outbound {
+    match parse_template(t) {
+      Ok(tp) => if template_matches(tp, u) { return Ok(u) }
+      Err(_) => ()
+    }
+  }
+  Err(policy_err("not_allowed", u.scheme + "://" + u.host + " is outside the manifest's outbound list"))
+}
+
+/// Checks an address the host resolved for an allowed URL, right before connecting.
+pub fn check_resolved(m : Manifest, kind : NetKind, ip_text : String) -> Result[Unit, PolicyError] {
+  match parse_ip(ip_text) {
+    Some(ip) =>
+    if ip_blocked(ip, net_of(m, kind).allow_private_ip) {
+      Err(policy_err("ssrf_blocked", "resolved address " + ip_text + " is not reachable by plugins"))
+    } else {
+      Ok(())
+    }
+    None => Err(policy_err("ssrf_blocked", "unreadable resolved address"))
+  }
+}
+
+/// How to inject secret `secret_ref` into a request to `u`, if the manifest allows it.
+pub fn plan_secret(m : Manifest, secret_ref : String, u : ParsedUrl) -> Result[InjectPlan, PolicyError] {
+  for s in m.capabilities.secrets {
+    if s.key != secret_ref {
+      continue
+    }
+    let spec = match s.inject {
+      Some(i) => i
+      None => return Err(policy_err("secret_raw", "secret `" + secret_ref + "` is not an injected secret"))
+    }
+    if u.scheme != "https" && u.scheme != "wss" {
+      return Err(policy_err("secret_plaintext", "secrets go only over TLS"))
+    }
+    for h in spec.hosts {
+      if h == u.host && u.ip.is_none() {
+        return Ok(InjectPlan::{ secret_key: s.key, header: spec.header, prefix: spec.prefix })
+      }
+    }
+    return Err(policy_err("secret_host", "secret `" + secret_ref + "` may not be sent to " + u.host))
+  }
+  Err(policy_err("secret_unknown", "no secret `" + secret_ref + "` in the manifest"))
+}
+
+/// Re-checks a redirect from `from` to `location`. Relative-path locations are refused; a
+/// redirect may not change scheme, and one carrying a secret may not change host or port.
+pub fn check_redirect(
+  m : Manifest,
+  kind : NetKind,
+  from : ParsedUrl,
+  location : String,
+  secret_ref : String,
+) -> Result[ParsedUrl, PolicyError] {
+  let origin = from.scheme + "://" + (if from.host.index_of(":") >= 0 { "[" + from.host + "]" } else { from.host }) +
+  ":" +
+  from.port.to_string()
+  let abs = if location.starts_with("//") {
+    from.scheme + ":" + location
+  } else if location.starts_with("/") {
+    origin + location
+  } else if location.index_of("://") > 0 {
+    location
+  } else {
+    return Err(policy_err("redirect_relative", "relative redirect locations are not followed"))
+  }
+  let u = match parse_url(abs) {
+    Ok(u) => u
+    Err(e) => return Err(policy_err("bad_url", "redirect: " + e))
+  }
+  if u.scheme != from.scheme {
+    return Err(policy_err("redirect_scheme", "a redirect may not change scheme"))
+  }
+  let checked = check_outbound(m, kind, abs)?
+  if secret_ref.length() > 0 && (checked.host != from.host || checked.port != from.port) {
+    return Err(policy_err("secret_cross_origin", "a request carrying a secret may not be redirected to another host"))
+  }
+  Ok(checked)
+}
+
+/// Full URL text of a parsed URL.
+pub fn url_text(u : ParsedUrl) -> String {
+  let host = if u.host.index_of(":") >= 0 { "[" + u.host + "]" } else { u.host }
+  let port = if u.port == default_port(u.scheme) { "" } else { ":" + u.port.to_string() }
+  let q = if u.query.length() > 0 { "?" + u.query } else { "" }
+  u.scheme + "://" + host + port + u.path + q
+}

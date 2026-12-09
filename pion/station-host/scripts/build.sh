@@ -32,6 +32,7 @@ trap 'rm -rf "$work"' EXIT
 # The host's compiler is the revision its pion.lock pins for std/net (as pion-station-main.yml's jobs take it).
 node -e 'const m = require("fs").readFileSync(process.argv[1], "utf8").match(/name = "net"\n[\s\S]*?rev = "([0-9a-f]{40})"/);
   if (!m) process.exit(1); console.log(m[1]);' "$HOST_DIR/pion.lock" > "$work/toolchain"
+PION_SHA="$(cat "$work/toolchain")"
 ENV_OUT="$(PION_TOOLCHAIN_FILE="$work/toolchain" sh "$ROOT/pion/station/scripts/ensure-pionc.sh" --print-env)" || exit $?
 eval "$ENV_OUT"
 
@@ -91,7 +92,7 @@ case "$target" in
     cc_extra=(-ffunction-sections -fdata-sections)
     part="shell-apple-station"
     libs=(-framework CoreServices -framework SystemConfiguration -framework Security -framework CoreFoundation
-      -framework Foundation -liconv -lobjc -lpthread -lm -Wl,-dead_strip)
+      -framework Foundation -framework CoreGraphics -framework ImageIO -liconv -lobjc -lpthread -lm -Wl,-dead_strip)
     ;;
   linux-x64|linux-arm64)
     zig="$(ensure_zig)" || exit 1
@@ -122,6 +123,8 @@ case "$target" in
     ;;
 esac
 
+cc_extra+=(-DSTH_TARGET_NAME="\"$target\"" -DSTH_PION_SHA="\"$PION_SHA\"")
+
 if [ -n "${SHELL_LIB:-}" ]; then
   shell_lib="$SHELL_LIB"
 else
@@ -145,6 +148,7 @@ if [ "$target" = "linux-x64" ] || [ "$target" = "win32-x64" ]; then rt_extra+=('
 "${cc[@]}" -std=c11 -O2 "${cc_extra[@]}" ${rt_extra[@]+"${rt_extra[@]}"} -I"$PION_RT_DIR" -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
 mkdir -p "$(dirname "$out")"
 "${cc[@]}" -O2 "${cc_extra[@]}" -o "$out" "$work/libhost.a" "$work/pion_rt.o" "$shell_lib" "${libs[@]}"
+if [ "$target" = "darwin-arm64" ]; then strip "$out"; fi
 
 # What the binary links: the system's alone.
 fail() { echo "build.sh: $out $1" >&2; rm -f "$out"; exit 1; }

@@ -49,6 +49,7 @@
 #include "listen_api.h"
 #include "electron_sealed.h"
 #include "apple_collate.h"
+#include "engine/fatal.h"
 #include "engine/ready_queue.h"
 
 namespace jsi = facebook::jsi;
@@ -207,9 +208,10 @@ struct Core {
   std::condition_variable wake;
   ReadyQueue<Task> queue;
   bool stopping = false;
-  bool dead = false;
+  std::atomic<bool> dead{false};  // set from any thread (fatalNoThrow)
   std::atomic<mb_core_message_fn> on_message{nullptr};  // set after ctx: a core started for a push is taken while it runs
   bool alone = false;  // started for a push (mb_core_start_alone), no app's yet; under alone_mutex
+  int alone_users = 0; // active push leases holding the core; under alone_mutex
   void *ctx = nullptr;
   std::string dataDir, cloud;
   bool beta = false;
@@ -229,13 +231,35 @@ void say(const char *json, size_t len, const uint8_t *bytes, size_t blen) {
   if (mb_core_message_fn on_message = C.on_message.load(std::memory_order_acquire)) on_message(json, len, bytes, blen, C.ctx);
 }
 
-void fatal(const std::string &reason) {
-  if (C.dead) return;
-  C.dead = true;
-  fprintf(stderr, "[core] fatal: %s\n", reason.c_str());
-  std::string json = "{\"fatal\":" + quote(reason.empty() ? "the core failed" : reason) + "}";
-  say(json.data(), json.size(), nullptr, 0);
+/// `{"fatal": …}` (cut to 256 bytes) with nothing allocated, straight to the app (a fatal is no push's or microphone's
+/// answer).
+void say_fatal_fixed(const char *reason) noexcept {
+  if (!reason || !*reason) reason = "the core failed";
+  char buf[256];
+  size_t n = sf_fatal_json(buf, sizeof buf, reason);
+  fprintf(stderr, "[core] fatal: %s\n", reason);
+  if (mb_core_message_fn on_message = C.on_message.load(std::memory_order_acquire)) on_message(buf, n, nullptr, 0, C.ctx);
 }
+
+/// The core ended (any thread, under any shortage): said from a fixed buffer, once (as engine.cpp's fatalNoThrow).
+void fatalNoThrow(const char *reason) noexcept {
+  if (C.dead.exchange(true)) return;
+  say_fatal_fixed(reason);
+}
+
+/// The core ended with `reason`, said in full; where that cannot be allocated, as fatalNoThrow says it.
+void fatal(const char *reason) noexcept {
+  if (C.dead.exchange(true)) return;
+  if (!reason || !*reason) reason = "the core failed";
+  bool said = sf_guard([&] {
+    fprintf(stderr, "[core] fatal: %s\n", reason);
+    std::string json = "{\"fatal\":" + quote(reason) + "}";
+    say(json.data(), json.size(), nullptr, 0);
+  }, [](const char *) {});
+  if (!said) say_fatal_fixed(reason);
+}
+
+void fatal(const std::string &reason) noexcept { fatal(reason.c_str()); }
 
 /// A task for the core's thread, in order with the others; from any thread. Dropped once the core is stopping.
 void post(Task task) {
@@ -284,21 +308,29 @@ void completed(uint64_t id, std::string json, std::string error, std::string byt
   });
 }
 
-void on_complete(void *ctx, uint64_t id, const uint8_t *json, size_t jl, const uint8_t *error, size_t el, const uint8_t *bytes, size_t bl, uint8_t has) {
+/// (on the shell's threads, from Rust: nothing thrown may leave it; an answer that cannot be kept ends the core)
+void on_complete(void *ctx, uint64_t id, const uint8_t *json, size_t jl, const uint8_t *error, size_t el, const uint8_t *bytes, size_t bl, uint8_t has) noexcept {
   auto *gate = static_cast<Gate *>(ctx);
-  std::lock_guard<std::mutex> lock(gate->mutex);
-  if (!gate->open) return;
-  completed(id, std::string(reinterpret_cast<const char *>(json), jl), std::string(reinterpret_cast<const char *>(error), el),
-            has ? std::string(reinterpret_cast<const char *>(bytes), bl) : std::string(), has != 0);
+  sf_guard([&] {
+    std::lock_guard<std::mutex> lock(gate->mutex);
+    if (!gate->open) return;
+    sf_guard([&] {
+      completed(id, std::string(reinterpret_cast<const char *>(json), jl), std::string(reinterpret_cast<const char *>(error), el),
+                has ? std::string(reinterpret_cast<const char *>(bytes), bl) : std::string(), has != 0);
+    }, [](const char *what) { fatalNoThrow(what); });
+  }, [](const char *) {});
 }
 
 /// What the shell says to the app itself (a remote screen's picture and sound: client/shell `istream.tap`), from its
 /// threads, as the core says it; nothing once the core is stopping.
-void shell_say(void *ctx, const uint8_t *json, size_t jl, const uint8_t *bytes, size_t bl) {
+/// (from Rust: nothing thrown may leave it)
+void shell_say(void *ctx, const uint8_t *json, size_t jl, const uint8_t *bytes, size_t bl) noexcept {
   auto *gate = static_cast<Gate *>(ctx);
-  std::lock_guard<std::mutex> lock(gate->mutex);
-  if (!gate->open) return;
-  say(reinterpret_cast<const char *>(json), jl, bytes, bl);
+  sf_guard([&] {
+    std::lock_guard<std::mutex> lock(gate->mutex);
+    if (!gate->open) return;
+    say(reinterpret_cast<const char *>(json), jl, bytes, bl);
+  }, [](const char *) {});
 }
 
 /// Where a remote screen's records are offered before they are said (mb_core_route_media): the app's host's.
@@ -306,13 +338,18 @@ std::atomic<mb_core_media_fn> media_take{nullptr};
 
 /// A remote screen's record the shell reads itself, offered to the app's host first (client/shell `Media`): whether it
 /// took it (decoded, played and acknowledged there; nothing said); nothing once the core is stopping.
-uint8_t shell_media(void *ctx, uint64_t call, uint8_t kind, uint8_t key, uint64_t seq, uint64_t ts, const uint8_t *bytes, size_t len) {
+/// (from Rust: nothing thrown may leave it; a record that could not be offered is the app's queue's, as untaken)
+uint8_t shell_media(void *ctx, uint64_t call, uint8_t kind, uint8_t key, uint64_t seq, uint64_t ts, const uint8_t *bytes, size_t len) noexcept {
   mb_core_media_fn take = media_take.load(std::memory_order_acquire);
   if (!take) return 0;
   auto *gate = static_cast<Gate *>(ctx);
-  std::lock_guard<std::mutex> lock(gate->mutex);
-  if (!gate->open) return 0;
-  return take(call, kind, key, seq, ts, bytes, len) ? 1 : 0;
+  uint8_t took = 0;
+  sf_guard([&] {
+    std::lock_guard<std::mutex> lock(gate->mutex);
+    if (!gate->open) return;
+    took = take(call, kind, key, seq, ts, bytes, len) ? 1 : 0;
+  }, [](const char *) {});
+  return took;
 }
 
 }  // namespace
@@ -326,9 +363,12 @@ static NSData *const_json(const char *s) { return [NSData dataWithBytes:s length
 static std::string std_of(NSData *d) { return d ? std::string(static_cast<const char *>(d.bytes), d.length) : std::string(); }
 
 // An answer, later on the core's thread, as the shell's come.
+// From GCD's blocks and the host's threads: an answer that cannot be kept ends the core, nothing thrown out of it.
 static void answer_later(double cid, NSData *json, NSString *error, NSData *bytes) {
-  completed(uint64_t(cid), error ? std::string() : std_of(json), error ? std::string(error.UTF8String ?: "error") : std::string(), std_of(bytes),
-            !error && bytes != nil);
+  sf_guard([&] {
+    completed(uint64_t(cid), error ? std::string() : std_of(json), error ? std::string(error.UTF8String ?: "error") : std::string(),
+              std_of(bytes), !error && bytes != nil);
+  }, [](const char *what) { fatalNoThrow(what); });
 }
 
 // ── secure.* (still.fail hosts/bridge.ts; Android's Keystore) ──
@@ -1120,8 +1160,7 @@ __attribute__((constructor)) static void read_prewarm(void) {
 }
 
 // The core's thread: the shell, the runtime, the script, then the loop until stopped.
-static void run(void) {
-  std::unique_ptr<facebook::hermes::HermesRuntime> rt;
+static void run_in(std::unique_ptr<facebook::hermes::HermesRuntime> &rt) {
   @autoreleasepool {
     secure_dir = [@(C.dataDir.c_str()) stringByAppendingPathComponent:@"secure"];
     // (the process's own start alone: not a core started again in it, nor one a push started before any app, nor a
@@ -1144,16 +1183,17 @@ static void run(void) {
     if (C.shell && !script) fatal(std::string("no core script (MB_CORE_BUNDLE, or core.hbc in the app): ") + (path ? path.UTF8String : "-"));
     if (!C.dead) {
       auto config = ::hermes::vm::RuntimeConfig::Builder().withMicrotaskQueue(true).withEnableBlockScoping(true).withIntl(true).build();
-      rt = facebook::hermes::makeHermesRuntime(config);
-      // (on macOS always registered so MemoryWatch can sample on demand with zero idle overhead;
-      // on iOS only when MBUI_PROBE_JS is set)
-#if !TARGET_OS_IPHONE
-      rt->registerForProfiling();
-#else
-      if (probe_js_seconds() > 0) rt->registerForProfiling();
-#endif
       double t1 = clock_ms(CLOCK_MONOTONIC), t2 = t1;
       try {
+        rt = facebook::hermes::makeHermesRuntime(config);
+        // (on macOS always registered so MemoryWatch can sample on demand with zero idle overhead;
+        // on iOS only when MBUI_PROBE_JS is set)
+#if !TARGET_OS_IPHONE
+        rt->registerForProfiling();
+#else
+        if (probe_js_seconds() > 0) rt->registerForProfiling();
+#endif
+        t1 = clock_ms(CLOCK_MONOTONIC);
         install(*rt);
         rt->evaluateJavaScript(std::make_shared<Bytes>(std_of(script)), path.lastPathComponent.UTF8String ?: "core.hbc");
         t2 = clock_ms(CLOCK_MONOTONIC);
@@ -1166,8 +1206,15 @@ static void run(void) {
                           jsi::String::createFromAscii(*rt, boot));
         C.client = sf.getPropertyAsFunction(*rt, "connect").callWithThis(*rt, sf).asNumber();
         rt->drainMicrotasks();
+      } catch (const std::bad_alloc &e) {
+        fatalNoThrow(e.what());
       } catch (const std::exception &e) {
-        fatal(std::string("the core did not start: ") + e.what());
+        // (on the stack: nothing allocated inside a catch)
+        char why[256];
+        snprintf(why, sizeof why, "the core did not start: %s", e.what());
+        fatal(why);
+      } catch (...) {
+        fatalNoThrow("the core did not start: unknown exception");
       }
       fprintf(stderr, "[core] Hermes: shell %.1f ms, script %.1f ms (%lu bytes), start %.1f ms\n", t1 - t0, t2 - t1, (unsigned long)script.length,
               clock_ms(CLOCK_MONOTONIC) - t2);
@@ -1201,22 +1248,42 @@ static void run(void) {
         if (task) task(*rt);
         else rt->global().getPropertyAsFunction(*rt, "__stillfail_timer").call(*rt, jsi::Value(double(timer)));
         rt->drainMicrotasks();
+      } catch (const std::bad_alloc &e) {
+        fatalNoThrow(e.what());
       } catch (const std::exception &e) {
         fatal(e.what());
+      } catch (...) {
+        fatalNoThrow("unknown exception");
       }
     }
-    if (perf) perf_tally(perf_task, clock_ms(CLOCK_MONOTONIC) - perf_t0);
-    else if (!perf_ops.empty()) perf_ops.clear();
+    // (the record's own shortage drops the record, never the core)
+    sf_guard([&] {
+      if (perf) perf_tally(perf_task, clock_ms(CLOCK_MONOTONIC) - perf_t0);
+      else if (!perf_ops.empty()) perf_ops.clear();
+    }, [](const char *) {});
   }
+}
 
+// run_in, and what ends it whatever it let out: its listeners closed and its runtime let go of (after a failure, once
+// mb_core_stop asks: the app, told the core failed, stops it and starts another).
+static void run(void) {
+  std::unique_ptr<facebook::hermes::HermesRuntime> rt;
+  if (!sf_guard([&] { run_in(rt); }, [](const char *what) { fatalNoThrow(what); })) {
+    sf_guard([] {
+      std::unique_lock<std::mutex> lock(C.mutex);
+      while (!C.stopping) C.wake.wait(lock);
+    }, [](const char *) {});
+  }
   @autoreleasepool {
-    core_listen_close_all();
+    sf_guard([] { core_listen_close_all(); }, [](const char *) {});
+    sf_guard([&] {
 #if !TARGET_OS_IPHONE
-    if (rt) rt->unregisterForProfiling();
+      if (rt) rt->unregisterForProfiling();
 #else
-    if (rt && probe_js_seconds() > 0) rt->unregisterForProfiling();
+      if (rt && probe_js_seconds() > 0) rt->unregisterForProfiling();
 #endif
-    rt.reset();
+    }, [](const char *) {});
+    sf_guard([&] { rt.reset(); }, [](const char *) {});
   }
 }
 
@@ -1284,16 +1351,22 @@ extern "C" char *mb_core_shell_stats(size_t *out_len) {
 // Returns 1 if sampled, 0 if core is not running or another sampling session is already active.
 extern "C" int mb_core_sample_js(int seconds, const char *path) {
   if (!C.running || C.dead || !path || !*path || seconds <= 0) return 0;
-  auto *root = jsi::castInterface<facebook::hermes::IHermesRootAPI>(facebook::hermes::makeHermesRootAPI());
-  if (!root) return 0;
-  bool expected = false;
-  if (!js_sampling.compare_exchange_strong(expected, true)) return 0;
-  root->enableSamplingProfiler();
-  std::this_thread::sleep_for(std::chrono::seconds(seconds));
-  root->dumpSampledTraceToFile(std::string(path));
-  root->disableSamplingProfiler();
-  js_sampling.store(false);
-  return 1;
+  int sampled = 0;
+  sf_guard([&] {
+    auto *root = jsi::castInterface<facebook::hermes::IHermesRootAPI>(facebook::hermes::makeHermesRootAPI());
+    if (!root) return;
+    bool expected = false;
+    if (!js_sampling.compare_exchange_strong(expected, true)) return;
+    // (whatever fails, the profiler is turned off and the next sampling let in)
+    sampled = sf_guard([&] {
+      root->enableSamplingProfiler();
+      std::this_thread::sleep_for(std::chrono::seconds(seconds));
+      root->dumpSampledTraceToFile(std::string(path));
+    }, [](const char *) {}) ? 1 : 0;
+    sf_guard([&] { root->disableSamplingProfiler(); }, [](const char *) {});
+    js_sampling.store(false);
+  }, [](const char *) {});
+  return sampled;
 }
 #endif
 
@@ -1598,7 +1671,7 @@ static std::mutex alone_mutex;
 static void core_stop_now(void);
 static void core_start_now(const char *data_dir, const char *cloud_origin, int beta, mb_core_message_fn on_message, void *ctx);
 
-void mb_core_start(const char *data_dir, const char *cloud_origin, int beta, mb_core_message_fn on_message, void *ctx) {
+static void core_start(const char *data_dir, const char *cloud_origin, int beta, mb_core_message_fn on_message, void *ctx) {
   std::lock_guard<std::mutex> alone_lock(alone_mutex);
   if (C.running && C.alone && on_message) {
     // One started for a push: the app's from now on, unless it failed (it says so to no one), when one starts anew.
@@ -1643,18 +1716,45 @@ static void core_start_now(const char *data_dir, const char *cloud_origin, int b
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setstacksize(&attr, 8 << 20);
-  pthread_create(&C.thread, &attr, [](void *) -> void * {
+  int failed = pthread_create(&C.thread, &attr, [](void *) -> void * {
     pthread_setname_np("still.fail core");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-    run();
+    // (an exception out of a thread's function is std::terminate: what the loop let out ends the core, said)
+    sf_guard([] { run(); }, [](const char *what) { fatalNoThrow(what); });
     return nullptr;
   }, nullptr);
   pthread_attr_destroy(&attr);
+  if (failed) {
+    // (no thread to join: not running, the app told the core failed, which starts another)
+    {
+      std::lock_guard<std::mutex> lock(C.mutex);
+      C.running = false;
+      C.queue.clear();
+    }
+    fatalNoThrow("the core's thread did not start");
+  }
+}
+
+// The C entries the app calls: no exception leaves them into the app's C (std::terminate there).
+void mb_core_start(const char *data_dir, const char *cloud_origin, int beta, mb_core_message_fn on_message, void *ctx) {
+  sf_guard([&] { core_start(data_dir, cloud_origin, beta, on_message, ctx); }, [on_message, ctx](const char *what) {
+    // (no core to end: the app told it did not start, as a core that failed at once)
+    char buf[256];
+    size_t n = sf_fatal_json(buf, sizeof buf, what);
+    fprintf(stderr, "[core] did not start: %s\n", what);
+    if (on_message) on_message(buf, n, nullptr, 0, ctx);
+  });
 }
 
 static void screen_mic_from_app(const char *json, size_t len);
+static void core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen);
 
 void mb_core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen) {
+  // (a message that cannot be kept ends the core: the app starts another)
+  sf_guard([&] { core_send(json, len, bytes, blen); }, [](const char *what) { fatalNoThrow(what); });
+}
+
+static void core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen) {
   screen_mic_from_app(json, len);
   std::string j(json, len);
   bool has = bytes != nullptr;
@@ -1730,7 +1830,16 @@ extern "C" int mb_core_tap_line(int who, char *out, size_t n) {
 
 // What the core's thread spent its time on since last asked (the record's, perf_tally), the 6 longest, as
 // `busy=N% tasks=N 120ms/30 shell:fetch | 80ms/2 app:chat.send | …` over `span_ms`; taken (counted anew from here). Its length (0: nothing ran).
+static int perf_line(double span_ms, char *out, size_t n);
+
 extern "C" int mb_core_perf_line(double span_ms, char *out, size_t n) {
+  if (n) out[0] = 0;
+  int said = 0;
+  sf_guard([&] { said = perf_line(span_ms, out, n); }, [](const char *) {});
+  return said;
+}
+
+static int perf_line(double span_ms, char *out, size_t n) {
   std::vector<std::pair<std::string, std::pair<long, double>>> all;
   {
     std::lock_guard<std::mutex> lock(perf_tasks.mutex);
@@ -1771,48 +1880,74 @@ static void probe_taps(void) {
 }
 
 void mb_core_stop(void) {
-  std::lock_guard<std::mutex> alone_lock(alone_mutex);
-  core_stop_now();
-  C.alone = false;
+  sf_guard([] {
+    std::lock_guard<std::mutex> alone_lock(alone_mutex);
+    core_stop_now();
+    C.alone = false;
+  }, [](const char *what) { fprintf(stderr, "[core] stop: %s\n", what); });
 }
 
 // The core a push needs: the one running, else one with no app's client yet, which the app takes if it starts meanwhile.
 // 1 when one runs.
 extern "C" int mb_core_start_alone(const char *data_dir, const char *cloud_origin, int beta) {
-  std::lock_guard<std::mutex> alone_lock(alone_mutex);
-  if (C.running) return 1;
-  core_start_now(data_dir, cloud_origin, beta, nullptr, nullptr);
-  C.alone = C.running;
-  return C.running ? 1 : 0;
+  int runs = 0;
+  sf_guard([&] {
+    std::lock_guard<std::mutex> alone_lock(alone_mutex);
+    if (!C.running) {
+      core_start_now(data_dir, cloud_origin, beta, nullptr, nullptr);
+      C.alone = C.running;
+    }
+    if (C.running) {
+      C.alone_users++;
+      runs = 1;
+    }
+  }, [](const char *what) { fprintf(stderr, "[core] start for a push: %s\n", what); });
+  return runs;
 }
 
-// The push handled: the core started for it stopped, unless the app has taken it.
+// The push handled: the core started for it stopped once the last push lease releases, unless the app has taken it.
 extern "C" void mb_core_stop_alone(void) {
-  std::lock_guard<std::mutex> alone_lock(alone_mutex);
-  if (C.running && C.alone) core_stop_now();
-  C.alone = false;
+  sf_guard([] {
+    std::lock_guard<std::mutex> alone_lock(alone_mutex);
+    if (C.alone_users > 0) C.alone_users--;
+    if (C.alone_users == 0 && C.running && C.alone) {
+      core_stop_now();
+      C.alone = false;
+    }
+  }, [](const char *what) { fprintf(stderr, "[core] stop after a push: %s\n", what); });
 }
 
 // `call` asked of the core with `params` (JSON) on the UI's client under an id of a push's; `done(1)` when it answered
 // well, `done(0)` when it failed or the core stopped first. On the core's thread, or the caller's when no core runs.
 extern "C" void mb_core_ask(const char *call, const char *params, void (^done)(int)) {
-  double id;
-  {
-    std::lock_guard<std::mutex> lock(asks_mutex);
-    id = next_ask;
-    next_ask = next_ask + 1 >= kMicFirst ? kPushFirst : next_ask + 1;
-    asks[id] = [done copy];
-  }
-  char head[96];
-  snprintf(head, sizeof head, "{\"id\":%.0f,\"call\":\"%s\",\"params\":", id, call);
-  std::string json = std::string(head) + params + "}";
-  bool running;
-  {
-    std::lock_guard<std::mutex> lock(C.mutex);
-    running = C.running && !C.stopping;
-  }
-  if (running) mb_core_send(json.data(), json.size(), nullptr, 0);
-  else asks_failed();
+  double id = -1;
+  sf_guard([&] {
+    {
+      std::lock_guard<std::mutex> lock(asks_mutex);
+      double next = next_ask;
+      asks[next] = [done copy];
+      id = next;
+      next_ask = next_ask + 1 >= kMicFirst ? kPushFirst : next_ask + 1;
+    }
+    char head[96];
+    snprintf(head, sizeof head, "{\"id\":%.0f,\"call\":\"%s\",\"params\":", id, call);
+    std::string json = std::string(head) + params + "}";
+    bool running;
+    {
+      std::lock_guard<std::mutex> lock(C.mutex);
+      running = C.running && !C.stopping;
+    }
+    if (running) mb_core_send(json.data(), json.size(), nullptr, 0);
+    else asks_failed();
+  }, [&](const char *) {
+    // (not asked: this one failed, if it is still waiting, and nothing else)
+    bool waiting = id < 0;
+    if (id >= 0) {
+      std::lock_guard<std::mutex> lock(asks_mutex);
+      waiting = asks.erase(id) > 0;
+    }
+    if (waiting && done) done(0);
+  });
 }
 
 static void core_stop_now(void) {
@@ -1869,8 +2004,7 @@ static const char *ios_core_data_dir(void) {
 
 // How long a push's work may take: iOS gives a woken app about 30 s, and suspends or ends one that has not said it is done.
 static const int64_t PUSH_BRING_NS = 25 * NSEC_PER_SEC;
-// Pushes being brought (main thread): the core started for them goes once the last is done.
-static int pushes_bringing;
+// Push notifications bring one session's latest updates while the app is not open (active leases counted in C.alone_users under alone_mutex).
 
 // Whether the core's files can be read: not before the device's first unlock, when a core started would find its
 // database and Keychain closed and take them for empty. An empty directory has no account to bring anything for.
@@ -1915,7 +2049,6 @@ extern "C" void mb_core_pushed(NSString *workspace, NSString *station, NSString 
     finish(NO);
     return;
   }
-  pushes_bringing++;
   uint64_t began = clock_gettime_nsec_np(CLOCK_MONOTONIC);
   __block BOOL ended = NO;
   void (^end)(BOOL, const char *) = ^(BOOL brought, const char *how) {
@@ -1924,10 +2057,9 @@ extern "C" void mb_core_pushed(NSString *workspace, NSString *station, NSString 
     char line[80];
     snprintf(line, sizeof line, "push: bring %s %.0f ms", how, (clock_gettime_nsec_np(CLOCK_MONOTONIC) - began) / 1e6);
     mb_perf_note(line);
-    BOOL last = --pushes_bringing == 0;
     // (stopping waits for the core's thread: off the main thread, the handler called once its files are let go)
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-      if (last) mb_core_stop_alone();
+      mb_core_stop_alone();
       dispatch_async(dispatch_get_main_queue(), ^{ finish(brought); });
     });
   };

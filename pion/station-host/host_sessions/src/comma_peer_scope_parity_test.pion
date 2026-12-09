@@ -1,0 +1,192 @@
+// Parity tests for `station/test/comma-peer-scope.test.ts` (lines 19-93):
+// - A -> B -> A home change during peer read rejects with "workspace changed"
+// - Peer removed while read is running or before body is consumed rejects with "peer removed"
+// - Removed peer cannot read a message created after target changes home (real SQLite + handle_peer_outflow_read)
+
+import "base_codec"
+import "host_native"
+import "host_upkeep"
+import "sql_db"
+import "station_cloud"
+import "station_store"
+import "station_sys"
+
+fn cps_cloud_fs() -> station_cloud::CloudFs {
+  station_cloud::CloudFs::{
+    read_text: host_native::read_text_strict,
+    write_private_text: fn(p : String, text : String) -> Result[Unit, String] {
+      if station_sys::write_file_atomic(p, text.to_bytes()) { Ok(()) } else { Err("cannot write " + p) }
+    },
+    remove_file: host_native::remove_file_strict,
+    rename_file: fn(a : String, b : String) -> Result[Unit, String] { if station_sys::rename(a, b) { Ok(()) } else { Err("cannot rename " + a) } },
+    mkdir_p: fn(p : String) -> Result[Unit, String] { if station_sys::mkdir_p(p) { Ok(()) } else { Err("cannot create " + p) } },
+    exists: fn(p : String) -> Bool { station_sys::lstat_raw_err(p).is_ok() },
+    with_lock: Some(fn(path : String, f : () -> Result[Unit, String]) -> Result[Unit, String] { station_ops::with_file_lock(path, f) }),
+  }
+}
+
+fn cps_scratch(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/comma-peer-scope-" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir " + dir + "/mesh")
+  dir
+}
+
+fn cps_write_cloud(data : String, ws : String) -> Unit {
+  let raw = "{\"workspace\":\"" + ws + "\",\"station\":\"st-target\",\"peers\":[]}"
+  debug_assert(station_sys::write_file_mode(data + "/mesh/cloud.json", raw.to_bytes(), 384, false), "write cloud.json")
+}
+
+test "parity(comma-peer-scope): peer read does not cross a home change even if previous home returns" {
+  let data = cps_scratch("aba")
+  cps_write_cloud(data, "old")
+  let store = station_cloud::CloudStore::open(data, cps_cloud_fs())
+  let gen_start = station_cloud::home_workspace_gen(data)
+  let res = peer_outflow_read_guarded(
+    "peer-1",
+    "old",
+    fn() -> String { home_ws_from_disk(data) },
+    fn() -> Int64 { station_cloud::home_workspace_gen(data) },
+    fn(_p : String, _ws : String) -> Result[Unit, String] { Ok(()) },
+    fn() -> Result[String, String] {
+      // Home changes old -> new -> old via authoritative CloudStore::reload_state_if_changed
+      // with ZERO reader sampling during "new" and without calling rosters_changed.
+      cps_write_cloud(data, "new")
+      debug_assert(store.reload_state_if_changed(), "reload picks up new")
+      cps_write_cloud(data, "old")
+      debug_assert(store.reload_state_if_changed(), "reload picks up old")
+      Ok("{}")
+    },
+  )
+  match res {
+    Err(e) => debug_assert(e == "workspace changed", "expected workspace changed, got " + e)
+    Ok(_) => panic("A -> B -> A home transition with zero reader sampling during B must reject")
+  }
+  debug_assert(home_ws_from_disk(data) == "old" && station_cloud::home_workspace_gen(data) == gen_start + 2L, "returned to old with bumped station_cloud home_workspace_gen")
+
+  // Atomic cloud.json homeGen: real station_cloud::write_state toggles old -> new -> old
+  // between reload ticks; reading home_workspace_gen before store.reload_state_if_changed()
+  // rejects the in-flight peer read AND still leaves store.reload_state_if_changed() returning true.
+  let gen_xproc = station_cloud::home_workspace_gen(data)
+  let fs_wr = cps_cloud_fs()
+  let res_xproc = peer_outflow_read_guarded(
+    "peer-1",
+    "old",
+    fn() -> String { home_ws_from_disk(data) },
+    fn() -> Int64 { station_cloud::home_workspace_gen(data) },
+    fn(_p : String, _ws : String) -> Result[Unit, String] { Ok(()) },
+    fn() -> Result[String, String] {
+      let cur = match station_cloud::read_state(data, fs_wr) {
+        Ok(Some(s)) => s
+        _ => panic("read_state old")
+      }
+      let st_new = station_cloud::CloudState::{ ..cur, workspace: "new" }
+      debug_assert(station_cloud::write_state(data, st_new, fs_wr).is_ok(), "write_state new")
+      let st_old2 = station_cloud::CloudState::{ ..st_new, workspace: "old" }
+      debug_assert(station_cloud::write_state(data, st_old2, fs_wr).is_ok(), "write_state old again")
+      Ok("{}")
+    },
+  )
+  match res_xproc {
+    Err(e) => debug_assert(e == "workspace changed", "expected workspace changed across atomic A -> B -> A, got " + e)
+    Ok(_) => panic("atomic A -> B -> A without intermediate reload must reject")
+  }
+  debug_assert(station_cloud::home_workspace_gen(data) >= gen_xproc + 2L, "persisted atomic homeGen visible to peer guard")
+  debug_assert(store.reload_state_if_changed(), "CloudStore::reload_state_if_changed still detects A -> B -> A after home_workspace_gen query")
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), data)
+}
+
+test "parity(comma-peer-scope): peer removed while read is running or before body check receives nothing" {
+  let allowed : Array[Bool] = [true]
+  let check = fn(_p : String, _ws : String) -> Result[Unit, String] {
+    if allowed[0] { Ok(()) } else { Err("peer removed") }
+  }
+  // 1. Removed while read is running -> rejected before returning body.
+  let res1 = peer_outflow_read_guarded(
+    "peer-1",
+    "old",
+    fn() -> String { "old" },
+    fn() -> Int64 { 0L },
+    check,
+    fn() -> Result[String, String] {
+      allowed[0] = false
+      Ok("private")
+    },
+  )
+  match res1 {
+    Err(e) => debug_assert(e == "peer removed", "expected peer removed, got " + e)
+    Ok(_) => panic("peer removed mid-read must fail")
+  }
+
+  // 2. Removed before second check / body consumption -> rejected.
+  allowed[0] = true
+  let res2 = peer_outflow_read_guarded(
+    "peer-1",
+    "old",
+    fn() -> String { "old" },
+    fn() -> Int64 { 0L },
+    check,
+    fn() -> Result[String, String] { Ok("private") },
+  )
+  debug_assert(res2 == Ok("private"), "admitted peer receives body")
+  allowed[0] = false
+  match check("peer-1", "old") {
+    Err(e) => debug_assert(e == "peer removed", "post-revoke body gate rejects")
+    Ok(_) => panic("expected post-revoke rejection")
+  }
+}
+
+test "parity(comma-peer-scope): removed peer cannot read a message created after target changes home" {
+  let data = cps_scratch("home-msg")
+  cps_write_cloud(data, "old")
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create :memory:: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  debug_assert(db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','thread','claude','cc','/w/a','a',1,1,NULL)",
+    [],
+  ).is_ok(), "insert home session a")
+  debug_assert(db.run(
+    "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'chat','CHAT','100.1','A chat','ann@x',1,'a')",
+    [],
+  ).is_ok(), "insert thread 1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", []).is_ok(), "join thread 1")
+
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("outflow.read")),
+    ("op", base_codec::json_str("outflowMessages")),
+    ("args", base_codec::json_obj([("thread", base_codec::json_int(1))])),
+  ])
+
+  // During the in-flight read, target switches home to "new" and a new-home-only message is written.
+  let res = peer_outflow_read_guarded(
+    "peer-source",
+    "old",
+    fn() -> String { home_ws_from_disk(data) },
+    fn() -> Int64 { station_cloud::home_workspace_gen(data) },
+    fn(_p : String, _ws : String) -> Result[Unit, String] { Ok(()) },
+    fn() -> Result[String, String] {
+      cps_write_cloud(data, "new")
+      debug_assert(db.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'100.2','message','person','ann@x','new home only',2)",
+        [],
+      ).is_ok(), "insert new-home-only message")
+      match handle_peer_outflow_read(db, data, "old", req) {
+        Ok((_, Some(raw))) => {
+          // Even before the outer guard fires, SQLite workspace check returns null for "old".
+          debug_assert(raw.to_string() == "null", "handle_peer_outflow_read under old ws must return null, got " + raw.to_string())
+          Ok(raw.to_string())
+        }
+        Ok((_, None)) => Ok("null")
+        Err(e) => Err(e)
+      }
+    },
+  )
+  match res {
+    Err(e) => debug_assert(e == "workspace changed", "expected workspace changed, got " + e)
+    Ok(_) => panic("in-flight read across home change must fail with workspace changed")
+  }
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), data)
+}

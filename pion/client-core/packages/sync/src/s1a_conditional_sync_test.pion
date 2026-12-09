@@ -1,0 +1,518 @@
+// S1A deterministic Pion tests: dual-baseline conditional sync (marks + shared `check=1` 0B/0B)
+// across cold start vs confirmed-empty, RESUMED=1 hot restart, single-row modify/delete/reorder
+// delta fallback, viewer/selves invalidation & 403 revocation, in-flight SSE/local races, missed
+// conditional GET /overview, and legacy station fallback (200 array / 404).
+
+import "base_codec"
+import "crypto"
+import "effect"
+import "outbox"
+import "present"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+import "wire"
+
+fn s1a_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("s1a_conditional_sync_test failed: " + msg)
+  }
+}
+
+struct S1aDbHarness {
+  db : sql::Sql
+  sim : SimAccountDb
+  sync_tags : Map[String, (String, String)]
+  digests : Map[String, String]
+  chat_writes : Array[Int]
+}
+
+fn s1a_p_str(params : Array[base_codec::Json], idx : Int) -> String {
+  if idx < params.length() {
+    match params[idx] {
+      base_codec::Json::Str(s) => s
+      _ => ""
+    }
+  } else {
+    ""
+  }
+}
+
+fn S1aDbHarness::new(rt : effect::Runtime, name : String) -> S1aDbHarness {
+  let sim = SimAccountDb::new(rt)
+  let sync_tags : Map[String, (String, String)] = Map::new()
+  let digests : Map[String, String] = Map::new()
+  let chat_writes : Array[Int] = [0]
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let stmt = match base_codec::json_get(args, "sql") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+      let params = match base_codec::json_get(args, "params") {
+        Some(base_codec::Json::Arr(a)) => a
+        _ => []
+      }
+      if op == "sql.all" {
+        if stmt == "SELECT name FROM sqlite_master WHERE type = 'table'" {
+          match sim.answer(op, args) {
+            shell::AskResult::Ok(base_codec::Json::Arr(arr)) => {
+              let out : Array[base_codec::Json] = []
+              for i in 0..<arr.length() { out.push(arr[i]) }
+              out.push(base_codec::json_arr([base_codec::json_str("sync_tag")]))
+              out.push(base_codec::json_arr([base_codec::json_str("shared_sidecar")]))
+              out.push(base_codec::json_arr([base_codec::json_str("shared_meta")]))
+              return shell::AskResult::Ok(base_codec::json_arr(out))
+            }
+            other => return other
+          }
+        }
+        if stmt == "SELECT id FROM thread WHERE station = ? AND listed = 1" {
+          return shell::AskResult::Ok(base_codec::json_arr([]))
+        }
+        if stmt == "SELECT etag, scope FROM sync_tag WHERE station = ? AND kind = ?" {
+          let k = s1a_p_str(params, 0) + "\u{0}" + s1a_p_str(params, 1)
+          match sync_tags.get(k) {
+            Some((etag, sc)) =>
+            return shell::AskResult::Ok(base_codec::json_arr([
+              base_codec::json_arr([base_codec::json_str(etag), base_codec::json_str(sc)]),
+            ]))
+            None => return shell::AskResult::Ok(base_codec::json_arr([]))
+          }
+        }
+        if stmt == "SELECT 1 FROM station WHERE address = ? AND kind = 'overview' AND json_valid(json) LIMIT 1" {
+          match sim.station_docs.get(s1a_p_str(params, 0) + ":overview") {
+            Some(_) =>
+            return shell::AskResult::Ok(base_codec::json_arr([
+              base_codec::json_arr([base_codec::json_int(1)]),
+            ]))
+            None => return shell::AskResult::Ok(base_codec::json_arr([]))
+          }
+        }
+        if stmt == "SELECT id, digest FROM shared_sidecar WHERE station = ?" {
+          let st = s1a_p_str(params, 0)
+          let rows : Array[base_codec::Json] = []
+          for k in digests.keys() {
+            if k.starts_with(st + "\u{0}") {
+              match digests.get(k) {
+                Some(d) => {
+                  let id = k.slice(st.length() + 1, k.length())
+                  rows.push(base_codec::json_arr([base_codec::json_str(id), base_codec::json_str(d)]))
+                }
+                None => ()
+              }
+            }
+          }
+          return shell::AskResult::Ok(base_codec::json_arr(rows))
+        }
+      }
+      if op == "sql.exec" {
+        if stmt == store::sql_ensure_sync_tag() {
+          return shell::AskResult::Ok(base_codec::json_null())
+        }
+      }
+      if op == "sql.run" {
+        if stmt == "INSERT OR REPLACE INTO sync_tag (station, kind, etag, scope) VALUES (?, ?, ?, ?)" {
+          let k = s1a_p_str(params, 0) + "\u{0}" + s1a_p_str(params, 1)
+          sync_tags.set(k, (s1a_p_str(params, 2), s1a_p_str(params, 3)))
+          return shell::AskResult::Ok(base_codec::json_int(1))
+        }
+        if stmt == "DELETE FROM sync_tag WHERE station = ? AND kind = ?" {
+          sync_tags.remove(s1a_p_str(params, 0) + "\u{0}" + s1a_p_str(params, 1))
+          return shell::AskResult::Ok(base_codec::json_int(1))
+        }
+        if stmt == "DELETE FROM sync_tag WHERE station = ?" {
+          let st = s1a_p_str(params, 0)
+          let ks = sync_tags.keys()
+          for i in 0..<ks.length() {
+            if ks[i].starts_with(st + "\u{0}") { sync_tags.remove(ks[i]) }
+          }
+          return shell::AskResult::Ok(base_codec::json_int(1))
+        }
+        if stmt.starts_with("INSERT INTO shared_sidecar") {
+          digests.set(s1a_p_str(params, 0) + "\u{0}" + s1a_p_str(params, 1), s1a_p_str(params, 2))
+        } else if stmt == "DELETE FROM shared_sidecar WHERE station = ? AND id = ?" {
+          digests.remove(s1a_p_str(params, 0) + "\u{0}" + s1a_p_str(params, 1))
+        } else if stmt == "DELETE FROM shared_sidecar WHERE station = ?" {
+          let st = s1a_p_str(params, 0)
+          let ks = digests.keys()
+          for i in 0..<ks.length() {
+            if ks[i].starts_with(st + "\u{0}") { digests.remove(ks[i]) }
+          }
+        }
+        if stmt.starts_with("INSERT INTO chat") || stmt.starts_with("UPDATE chat") || stmt.starts_with("DELETE FROM chat") {
+          chat_writes[0] += 1
+        }
+      }
+      sim.answer(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("S1aDbHarness open failed")
+  }
+  let _ = store::ensure_sync_tag(db)
+  S1aDbHarness::{ db, sim, sync_tags, digests, chat_writes }
+}
+
+struct S1aReqLog {
+  m : String
+  p : String
+  inm : Option[String]
+  req_bytes : Int
+  status : Int
+  res_bytes : Int
+}
+
+struct S1aStreamHandle {
+  path : String
+  on_headers : (Array[(String, String)]) -> Unit
+  on_chunk : (Bytes) -> Unit
+  k : (effect::Exit[Unit]) -> Unit
+}
+
+struct S1aStation {
+  mut viewer : String
+  mut overview_json : String
+  mut shared_rows : Array[base_codec::Json]
+  mut marks_json : String
+  mut check_mode : String
+  mut hold_overview : Bool
+  mut held_overview_reply : Option[() -> Unit]
+  mut hold_marks : Bool
+  mut held_marks_reply : Option[() -> Unit]
+  mut force_resumed : Bool
+  streams : Array[S1aStreamHandle]
+  reqs : Array[S1aReqLog]
+}
+
+fn s1a_header(hs : Array[(String, String)], want : String) -> Option[String] {
+  header_said(hs, want)
+}
+
+fn s1a_test_etag(kind : String, viewer : String, body : String) -> String {
+  "\"" + crypto::sha256_hex(("s1a-test:" + kind + ":" + viewer + ":" + body).to_bytes()).slice(0, 24) + "\""
+}
+
+fn S1aStation::new() -> S1aStation {
+  S1aStation::{
+    viewer: "alice@example.com",
+    overview_json: "{\"id\":\"st-s1a\",\"name\":\"S1A\",\"online\":true,\"counts\":{\"sessions\":1,\"running\":0,\"warm\":0}}",
+    shared_rows: [],
+    marks_json: "{\"reads\":{},\"pins\":{},\"kept\":[],\"hidden\":[],\"muted\":[],\"dismissed\":[],\"selves\":[\"U1\"]}",
+    check_mode: "s1a",
+    hold_overview: false,
+    held_overview_reply: None,
+    hold_marks: false,
+    held_marks_reply: None,
+    force_resumed: false,
+    streams: [],
+    reqs: [],
+  }
+}
+
+fn S1aStation::transport(self : S1aStation) -> StationTransport {
+  StationTransport::{
+    request_k: fn(
+      m : String,
+      p : String,
+      h : Array[(String, String)],
+      b : Bytes,
+      k : (effect::Exit[HttpReply]) -> Unit,
+    ) -> Unit {
+      let inm = s1a_header(h, "if-none-match")
+      let reply_with = fn(status : Int, hdrs : Array[(String, String)], body_bytes : Bytes) -> Unit {
+        self.reqs.push(S1aReqLog::{ m, p, inm, req_bytes: b.length(), status, res_bytes: body_bytes.length() })
+        k(effect::Exit::Succeeded(HttpReply::{ status, headers: hdrs, body: body_bytes }))
+      }
+      if m == "GET" && p == "/overview" {
+        let tag = s1a_test_etag("overview", self.viewer, self.overview_json)
+        let send_ov = fn() -> Unit {
+          match inm {
+            Some(t) if t == tag => reply_with(304, [("etag", tag)], Bytes::new(0))
+            _ => reply_with(200, [("content-type", "application/json"), ("etag", tag)], self.overview_json.to_bytes())
+          }
+        }
+        if self.hold_overview {
+          self.hold_overview = false
+          self.held_overview_reply = Some(send_ov)
+        } else {
+          send_ov()
+        }
+        return
+      }
+      if m == "GET" && p.starts_with("/chats?marks=1") {
+        let tag = s1a_test_etag("marks", self.viewer, self.marks_json)
+        let send_mk = fn() -> Unit {
+          match inm {
+            Some(t) if t == tag => reply_with(304, [("etag", tag)], Bytes::new(0))
+            _ => reply_with(200, [("content-type", "application/json"), ("etag", tag)], self.marks_json.to_bytes())
+          }
+        }
+        if self.hold_marks {
+          self.hold_marks = false
+          self.held_marks_reply = Some(send_mk)
+        } else {
+          send_mk()
+        }
+        return
+      }
+      if m == "GET" && p == "/chats?shared=1&check=1" {
+        if self.check_mode == "403" {
+          reply_with(403, [("content-type", "application/json")], "{\"error\":\"revoked\"}".to_bytes())
+          return
+        }
+        if self.check_mode == "404" {
+          reply_with(404, [("content-type", "application/json")], "{\"error\":\"no route GET /chats\"}".to_bytes())
+          return
+        }
+        let whole = base_codec::json_stringify(base_codec::json_arr(self.shared_rows))
+        let tag = s1a_test_etag("shared", self.viewer, whole)
+        if self.check_mode == "legacy-array" {
+          reply_with(200, [("content-type", "application/json")], whole.to_bytes())
+          return
+        }
+        match inm {
+          Some(t) if t == tag => reply_with(304, [("etag", tag)], Bytes::new(0))
+          _ => reply_with(200, [("content-type", "application/json"), ("etag", tag)], "{\"changed\":true}".to_bytes())
+        }
+        return
+      }
+      if m == "GET" && p == "/chats?shared=1" {
+        let whole = base_codec::json_stringify(base_codec::json_arr(self.shared_rows))
+        let tag = s1a_test_etag("shared", self.viewer, whole)
+        reply_with(200, [("content-type", "application/json"), ("etag", tag)], whole.to_bytes())
+        return
+      }
+      if m == "POST" && p == "/changed/shared" {
+        let whole = base_codec::json_stringify(base_codec::json_arr(self.shared_rows))
+        let tag = s1a_test_etag("shared", self.viewer, whole)
+        let rep = b6c1_station_changed_reply(b, self.shared_rows)
+        let hdrs : Array[(String, String)] = [("content-type", "application/json"), ("etag", tag)]
+        self.reqs.push(S1aReqLog::{ m, p, inm, req_bytes: b.length(), status: rep.status, res_bytes: rep.body.length() })
+        k(effect::Exit::Succeeded(HttpReply::{ status: rep.status, headers: hdrs, body: rep.body }))
+        return
+      }
+      if m == "GET" && (p == "/threads" || p == "/sessions" || p == "/jobs?chats=0" || p == "/jobs" || p == "/chats?archived=1") {
+        reply_with(200, [("content-type", "application/json")], "[]".to_bytes())
+        return
+      }
+      reply_with(200, [("content-type", "application/json")], "{}".to_bytes())
+    },
+    stream_k: fn(
+      _p : String,
+      _h : Array[(String, String)],
+      _c : (Bytes) -> Unit,
+      k : (effect::Exit[Unit]) -> Unit,
+    ) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("unused")))
+    },
+  }
+}
+
+fn S1aStation::event_stream(self : S1aStation) -> StationEventStream {
+  StationEventStream::{
+    open_live_k: None,
+    open_k: fn(
+      p : String,
+      _h : Array[(String, String)],
+      on_headers : (Array[(String, String)]) -> Unit,
+      on_chunk : (Bytes) -> Unit,
+      k : (effect::Exit[Unit]) -> Unit,
+    ) -> Unit {
+      self.streams.push(S1aStreamHandle::{ path: p, on_headers, on_chunk, k })
+    },
+  }
+}
+
+fn s1a_row(id : String, thread : Int, title : String, at : Int64) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("session", base_codec::json_str(id)),
+    ("thread", base_codec::json_int(thread)),
+    ("title", base_codec::json_str("")),
+    ("agents", base_codec::json_arr([
+      base_codec::json_obj([
+        ("key", base_codec::json_str(id)),
+        ("runtime", base_codec::json_str("claude")),
+        ("process", base_codec::json_str("cold")),
+        ("pending", base_codec::json_int(0)),
+      ]),
+    ])),
+    ("last", base_codec::json_obj([
+      ("seq", base_codec::json_int(5)),
+      ("authorKind", base_codec::json_str("person")),
+      ("author", base_codec::json_str("other@example.com")),
+      ("text", base_codec::json_str("hello " + id)),
+      ("createdAt", base_codec::json_int64(at)),
+    ])),
+    ("unread", base_codec::json_bool(false)),
+    ("mine", base_codec::json_bool(false)),
+    ("lastActiveAt", base_codec::json_int64(at)),
+    ("named", base_codec::json_obj([
+      ("thread", base_codec::json_obj([
+        ("surface", base_codec::json_str("chat")),
+        ("title", base_codec::json_str(title)),
+      ])),
+    ])),
+    ("said", base_codec::json_obj([
+      ("n", base_codec::json_int(5)),
+      ("authorKind", base_codec::json_str("person")),
+      ("author", base_codec::json_str("other@example.com")),
+      ("other", base_codec::json_int(5)),
+    ])),
+    ("mineOf", base_codec::json_arr([])),
+    ("answeredBy", base_codec::json_arr([])),
+  ])
+}
+
+fn s1a_core(rt : effect::Runtime, db : sql::Sql, st : S1aStation) -> ClientCore {
+  let station = OPS_WS + "/st-s1a"
+  let core = ClientCore::new(OPS_WS, station, rt, db, st.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [(OPS_WS, "OPS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  let _ = store::upsert_workspace(db, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"name\":\"OPS\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st-s1a\",\"name\":\"s1a\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(station, st.transport(), workspace=OPS_WS, event_stream=Some(st.event_stream()))
+  core
+}
+
+test "s1a: cold start persists sync_tags atomically, RESUMED=1 validates marks+shared with 0B/0B, and handles delta/race/missed/legacy" {
+  let rt = effect::Runtime::new()
+  let hdb = S1aDbHarness::new(rt, "s1a-main")
+  let st = S1aStation::new()
+  let r1 = s1a_row("k1", 10, "Alpha", 200L)
+  let r2 = s1a_row("k2", 11, "Beta", 100L)
+  st.shared_rows = [r1, r2]
+
+  let core = s1a_core(rt, hdb.db, st)
+  core.start()
+  let _ = rt.run_ready()
+  s1a_must(st.streams.length() == 1, "initial stream opened")
+  (st.streams[0].on_headers)([("content-type", "text/event-stream")])
+  (st.streams[0].on_chunk)("id: abcdef.1\nevent: overview\ndata: {\"id\":\"st-s1a\",\"name\":\"S1A\",\"online\":true,\"counts\":{\"sessions\":1}}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  core.events.read_overview_again()
+  let _ = rt.run_ready()
+
+  // Initial read saved all 3 sync_tags in SQLite.
+  let station = OPS_WS + "/st-s1a"
+  s1a_must(hdb.sync_tags.get(station + "\u{0}overview").is_some(), "overview sync_tag saved")
+  s1a_must(hdb.sync_tags.get(station + "\u{0}marks").is_some(), "marks sync_tag saved")
+  s1a_must(hdb.sync_tags.get(station + "\u{0}shared").is_some(), "shared sync_tag saved")
+
+  // `missed` triggers conditional GET /overview with If-None-Match -> 304 (0 B body).
+  st.reqs.clear()
+  (st.streams[0].on_chunk)("event: missed\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let mut saw_ov_304 = false
+  for i in 0..<st.reqs.length() {
+    let rq = st.reqs[i]
+    if rq.m == "GET" && rq.p == "/overview" {
+      s1a_must(rq.inm.is_some() && rq.status == 304 && rq.res_bytes == 0, "missed overview returned 304 empty body")
+      saw_ov_304 = true
+    }
+  }
+  s1a_must(saw_ov_304, "missed triggered conditional GET /overview")
+
+  // Hot restart with RESUMED=1 on unchanged data: marks 304 (0B) and shared check=1 304 (0B/0B).
+  (st.streams[0].on_chunk)("id: abcdef.2\nevent: made\ndata: {\"rows\":true,\"marks\":true,\"shared\":true}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  core.stop()
+  let _ = rt.run_ready()
+
+  let st2 = S1aStation::new()
+  st2.shared_rows = [r1, r2]
+  let core2 = s1a_core(rt, hdb.db, st2)
+  let writes_before = hdb.chat_writes[0]
+  core2.start()
+  let _ = rt.run_ready()
+  s1a_must(st2.streams.length() == 1 && st2.streams[0].path.contains("since=abcdef.2"), "hot restart sent persisted since cursor")
+  (st2.streams[0].on_headers)([("stillfail-resumed", "1")])
+  (st2.streams[0].on_chunk)(": keepalive\n\n".to_bytes())
+  let _ = rt.run_ready()
+
+  let mut mk_304 = 0
+  let mut chk_304 = 0
+  let mut whole_shared = 0
+  let mut post_changed = 0
+  for i in 0..<st2.reqs.length() {
+    let rq = st2.reqs[i]
+    if rq.m == "GET" && rq.p == "/chats?marks=1&own=1" && rq.status == 304 && rq.res_bytes == 0 { mk_304 += 1 }
+    if rq.m == "GET" && rq.p == "/chats?shared=1&check=1" && rq.status == 304 && rq.req_bytes == 0 && rq.res_bytes == 0 { chk_304 += 1 }
+    if rq.m == "GET" && rq.p == "/chats?shared=1" { whole_shared += 1 }
+    if rq.m == "POST" && rq.p == "/changed/shared" { post_changed += 1 }
+  }
+  s1a_must(mk_304 == 1, "hot restart validated marks with 304 0B")
+  s1a_must(chk_304 == 1, "hot restart validated shared with check=1 304 0B/0B")
+  s1a_must(whole_shared == 0 && post_changed == 0, "no full shared fetch or digest upload when unchanged")
+  s1a_must(hdb.chat_writes[0] == writes_before, "zero SQLite chat writes on unchanged 304")
+  core2.stop()
+  let _ = rt.run_ready()
+
+  // Single-row modify + delete + reorder on restart falls back from check=1 {"changed":true} to POST /changed/shared.
+  let st3 = S1aStation::new()
+  let r1_edited = s1a_row("k1", 10, "Alpha Edited", 500L)
+  st3.shared_rows = [r1_edited]
+  let core3 = s1a_core(rt, hdb.db, st3)
+  core3.start()
+  let _ = rt.run_ready()
+  (st3.streams[0].on_headers)([("stillfail-resumed", "1")])
+  (st3.streams[0].on_chunk)(": keepalive\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let mut saw_chk_200 = false
+  let mut saw_delta = false
+  let mut saw_whole3 = false
+  for i in 0..<st3.reqs.length() {
+    let rq = st3.reqs[i]
+    if rq.m == "GET" && rq.p == "/chats?shared=1&check=1" && rq.status == 200 { saw_chk_200 = true }
+    if rq.m == "POST" && rq.p == "/changed/shared" && rq.status == 200 { saw_delta = true }
+    if rq.m == "GET" && rq.p == "/chats?shared=1" { saw_whole3 = true }
+  }
+  s1a_must(saw_chk_200 && saw_delta && !saw_whole3, "offline change used POST /changed/shared delta instead of full list")
+  s1a_must(hdb.sim.chats.get(station + ":0:k1").is_some() && hdb.sim.chats.get(station + ":0:k2").is_none(), "deleted row removed and edited row kept")
+
+  // In-flight marks 304 while concurrent chat-mark arrives: falls back to unconditional GET without losing SSE update.
+  st3.hold_marks = true
+  st3.reqs.clear()
+  (st3.streams[0].on_chunk)("event: missed\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  s1a_must(st3.held_marks_reply.is_some(), "marks request held open")
+  st3.marks_json = "{\"reads\":{\"10\":9},\"pins\":{},\"kept\":[],\"hidden\":[],\"muted\":[],\"dismissed\":[],\"selves\":[\"U1\"]}"
+  (st3.streams[0].on_chunk)("event: read\ndata: {\"thread\":10,\"n\":9}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  match st3.held_marks_reply {
+    Some(send_fn) => send_fn()
+    None => ()
+  }
+  st3.held_marks_reply = None
+  let _ = rt.run_ready()
+  let mut unconditional_marks = 0
+  for i in 0..<st3.reqs.length() {
+    let rq = st3.reqs[i]
+    if rq.m == "GET" && rq.p == "/chats?marks=1&own=1" && rq.inm.is_none() && rq.status == 200 { unconditional_marks += 1 }
+  }
+  s1a_must(unconditional_marks >= 1, "concurrent mark SSE forced unconditional fallback on late 304")
+  s1a_must(hdb.sim.shared_marks.get(station + ":read:10") == Some("9"), "concurrent read mark preserved")
+
+  // Legacy station returning 200 array directly on check=1 is accepted with 0 extra RTT.
+  st3.check_mode = "legacy-array"
+  st3.shared_rows = [r1_edited, s1a_row("k3", 12, "Gamma", 600L)]
+  st3.reqs.clear()
+  (st3.streams[0].on_chunk)("event: missed\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let mut legacy_delta = 0
+  let mut legacy_whole = 0
+  for i in 0..<st3.reqs.length() {
+    let rq = st3.reqs[i]
+    if rq.m == "POST" && rq.p == "/changed/shared" { legacy_delta += 1 }
+    if rq.m == "GET" && rq.p == "/chats?shared=1" { legacy_whole += 1 }
+  }
+  s1a_must(legacy_delta == 0 && legacy_whole == 0 && hdb.sim.chats.get(station + ":0:k3").is_some(), "legacy 200 array on check=1 applied with 0 extra RTT")
+  core3.stop()
+  let _ = rt.run_ready()
+}

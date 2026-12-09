@@ -16,6 +16,7 @@ import { MOVED_FROM_BUILD } from "../../../shared/moved-from.ts";
 import { RUNTIME_KINDS } from "../agents/runtime.ts";
 import { READS_PENDING } from "../read/pool.ts";
 import { LAST_KNOWN } from "../store/store.ts";
+import { codedError, thrownAnswer } from "../api/request.ts";
 
 /// The routes answered there (api/routes/chats.ts, sessions.ts), every one a read moved to the reader; `*` a segment.
 export const SERVED_ROUTES = [
@@ -285,7 +286,8 @@ export class Served {
       handled = viewer === null ? { status: 502, headers: { "content-type": "application/json" }, body: Buffer.from('{"error":"the connection is gone"}') }
         : await this.#answer(viewer, said.head, Buffer.from(said.body ?? ""));
     } catch (e) {
-      handled = { status: 500, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify({ error: (e as Error).message })) };
+      // (a 500 with its words, as before codes, and the code the error carries, if any)
+      handled = { status: 500, headers: { "content-type": "application/json" }, body: thrownAnswer(e, 500).body as Buffer };
     }
     server.process.postMessage({ answered: said.fallback, status: handled.status, headers: handled.headers, text: handled.body.toString() });
   }
@@ -301,7 +303,7 @@ export class Served {
       answer = await this.#stream(viewer, said.head, Buffer.from(said.body ?? ""));
     } catch (e) {
       post({ answered: n, status: 500, headers: { "content-type": "application/json" } });
-      post({ chunk: n, text: JSON.stringify({ error: (e as Error).message }) });
+      post({ chunk: n, text: (thrownAnswer(e, 500).body as Buffer).toString() });
       return post({ done: n });
     }
     post({ answered: n, status: answer.status, headers: answer.headers });
@@ -389,7 +391,7 @@ export class Served {
     const viewer = this.#viewerOf(Number(said.conn));
     const give = (m: Record<string, unknown>) => server.process.postMessage({ claimed: n, ...m });
     const text = (h: Handled) => ({ status: h.status, headers: h.headers, text: h.body.toString() });
-    if (viewer === null || this.says === undefined) return give({ refused: { status: 503, headers: { "content-type": "application/json" }, text: '{"error":"station starting"}' } });
+    if (viewer === null || this.says === undefined) return give({ refused: text(codedError(503, "station starting", "station.refused.station.starting") as Handled) });
     try {
       const got = await this.says.claim(viewer, said.path, said.key ?? null, langOf(said.lang));
       if ("kept" in got) return give({ kept: text(got.kept) });
@@ -401,7 +403,7 @@ export class Served {
       claims.set(n, got.settle);
       give({ ts: got.ts });
     } catch (e) {
-      give({ refused: { status: 500, headers: { "content-type": "application/json" }, text: JSON.stringify({ error: (e as Error).message }) } });
+      give({ refused: { status: 500, headers: { "content-type": "application/json" }, text: (thrownAnswer(e, 500).body as Buffer).toString() } });
     }
   }
 

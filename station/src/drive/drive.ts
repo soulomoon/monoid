@@ -273,8 +273,36 @@ export const stationDrive = (config: ConfigFile, more: () => string[], files: Pr
 
 export class Drive {
   private deps: DriveDeps;
-  constructor(deps: DriveDeps) {
+  private locks: Map<string, Promise<void>>;
+  constructor(deps: DriveDeps, locks = new Map<string, Promise<void>>()) {
     this.deps = deps;
+    this.locks = locks;
+  }
+
+  /// Serialize mutating operations touching the same normalized path(s) in deterministic key order so concurrent
+  /// `upload(replace=false)` and `rename` requests cannot race past each other's existence check.
+  async #withPathLocks<T>(paths: string[], run: () => Promise<T>): Promise<T> {
+    const keys = [...new Set(paths.map(key))].sort();
+    const releases: (() => void)[] = [];
+    for (const k of keys) {
+      const prev = this.locks.get(k) ?? Promise.resolve();
+      let release!: () => void;
+      const tail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const next = prev.then(() => tail);
+      this.locks.set(k, next);
+      await prev;
+      releases.push(() => {
+        if (this.locks.get(k) === next) this.locks.delete(k);
+        release();
+      });
+    }
+    try {
+      return await run();
+    } finally {
+      for (const rel of releases) rel();
+    }
   }
 
   roots(): Promise<RootView[]> {
@@ -338,7 +366,7 @@ export class Drive {
     return new Drive({ ...this.deps, config: () => {
       const raw = this.deps.config() ?? {};
       return { ...raw, drive: { ...(raw.drive ?? {}), roots: rootsOf(raw, workspace) } };
-    } });
+    } }, this.locks);
   }
 
   /// What is protected, as named and as found (links followed): asked once a request.
@@ -487,8 +515,23 @@ export class Drive {
         if (written.short) throw new DriveError("upload_lost", "a part before this one is missing", written.size);
         if (!final) return { have: written.size, entry: null };
         last = true;
-        await taken();
-        await fs.rename(part, at.found);
+        await this.#withPathLocks([at.found], async () => {
+          await taken();
+          if (!replace && fs.renameNoReplace) {
+            try {
+              await fs.renameNoReplace(part, at.found);
+            } catch (e) {
+              if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+                const s = await fs.stat(at.found).catch(() => null);
+                if (s?.dir) throw new DriveError("is_a_directory", "there is a folder by that name");
+                throw new DriveError("exists", "there is already a file by that name");
+              }
+              throw e;
+            }
+          } else {
+            await fs.rename(part, at.found);
+          }
+        });
       } catch (e) {
         if (last) await fs.unlink(part).catch(() => {});
         throw failed(e);
@@ -531,11 +574,18 @@ export class Drive {
       // Both ends one way: through still.fail Helper, told both roots, when either is in a folder only it may open.
       const fs = a.fs.helper || b.fs.helper ? this.deps.files!.fs({ roots: [...new Set([a.scope, b.scope])], protect: await this.protectedNow() }) : direct;
       try {
-        await fs.lstat(a.entry);
-        const there = await fs.lstat(b.entry).then(() => true, () => false);
-        if (there && key(a.entry) !== key(b.entry)) throw new DriveError("exists", "there is already one by that name");
-        await fs.mkdir(dirname(b.entry), true);
-        await fs.rename(a.entry, b.entry);
+        await this.#withPathLocks([a.entry, b.entry], async () => {
+          await fs.lstat(a.entry);
+          const caseOnly = key(a.entry) === key(b.entry);
+          const there = await fs.lstat(b.entry).then(() => true, () => false);
+          if (there && !caseOnly) throw new DriveError("exists", "there is already one by that name");
+          await fs.mkdir(dirname(b.entry), true);
+          if (!caseOnly && fs.renameNoReplace) {
+            await fs.renameNoReplace(a.entry, b.entry);
+          } else {
+            await fs.rename(a.entry, b.entry);
+          }
+        });
       } catch (e) {
         throw failed(e);
       }

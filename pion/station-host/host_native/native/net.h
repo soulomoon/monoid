@@ -70,7 +70,8 @@ typedef struct {
   size_t body_len;
   int64_t timeout_ms;       // the whole request's (0: none)
   int follow;
-  const char *proxy;        // "" or NULL: the environment's
+  int direct;               // non-zero: force direct connection, never fall back to process env_proxy
+  const char *proxy;        // "" or NULL: the environment's (unless direct != 0)
   const char *ca_pem;       // "" or NULL: hn_env_ca's
   const char *connect_to;   // curl's CONNECT_TO "host:port:entry-host:entry-port" ("" or NULL: none)
   int wake;                 // -1: none

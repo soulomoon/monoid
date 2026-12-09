@@ -173,6 +173,10 @@ pub fn sql_md_by_use() -> String {
   "SELECT station, key, size FROM md_kept ORDER BY used"
 }
 
+pub fn sql_md_by_use_limit() -> String {
+  "SELECT station, key, size FROM md_kept WHERE used >= ? ORDER BY used LIMIT ?"
+}
+
 pub struct Kept {
   pub used : Int64
   pub json : String
@@ -294,20 +298,72 @@ pub fn MdStores::for_station(self : MdStores, station : String) -> MdStore {
   }
 }
 
-/// Flush pending `md_kept` / `log_use` writes across every registered station `MdStore`.
+/// Flush pending `md_kept` / `log_use` writes for the given station list in one `Burst` transaction.
+pub fn MdStores::flush_stations(self : MdStores, stations : Array[String]) -> sql::SqlResult[Bool] {
+  let pending_stores : Array[MdStore] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<stations.length() {
+    let st = stations[i]
+    let ms = self.for_station(st)
+    if seen.get(ms.station).is_some() {
+      continue
+    }
+    seen.set(ms.station, true)
+    ms.drain_evicted()
+    ms.asked_later = false
+    if ms.pending() {
+      pending_stores.push(ms)
+    }
+  }
+  if pending_stores.length() == 0 {
+    return sql::SqlResult::Ok(false)
+  }
+  if pending_stores.length() == 1 {
+    let res = pending_stores[0].flush_turn()
+    match res {
+      sql::SqlResult::Err(_) => self.budget.size = None
+      _ => ()
+    }
+    return res
+  }
+  let kept_before : Array[Bool] = []
+  for i in 0..<pending_stores.length() {
+    kept_before.push(pending_stores[i].kept_there)
+  }
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Bool] {
+    let mut wrote = false
+    for i in 0..<pending_stores.length() {
+      match pending_stores[i].flush_in_burst(b) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(w) => if w { wrote = true }
+      }
+    }
+    sql::SqlResult::Ok(wrote)
+  })
+  match res {
+    sql::SqlResult::Err(_) => {
+      self.budget.size = None
+      for i in 0..<pending_stores.length() {
+        pending_stores[i].kept_there = kept_before[i]
+      }
+    }
+    _ => ()
+  }
+  res
+}
+
+/// Flush pending `md_kept` / `log_use` writes across every registered station `MdStore` in one transaction.
 pub fn MdStores::flush_all(self : MdStores) -> Unit {
-  let _ = self.default_store.flush_turn()
+  let stations : Array[String] = [self.default_store.station]
   let ks = self.stores.keys()
   for i in 0..<ks.length() {
     let st = ks[i]
-    if st == self.default_store.station {
-      continue
-    }
-    match self.stores.get(st) {
-      Some(ms) => { let _ = ms.flush_turn() }
-      None => ()
+    if st != self.default_store.station {
+      stations.push(st)
     }
   }
+  let _ = self.flush_stations(stations)
 }
 
 /// Clear all in-memory caches and drop non-default station stores (account switch / sign-out).
@@ -723,16 +779,13 @@ fn read_size_of(b : sql::Burst, station : base_codec::Json, key : String) -> sql
   }
 }
 
-/// Flush all pending `log_use`, touch, and `md_kept` writes in a single `Burst` transaction.
-pub fn MdStore::flush_turn(self : MdStore, burst : Option[sql::Burst] = None) -> sql::SqlResult[Bool] {
+/// Flush all pending `log_use`, touch, and `md_kept` writes using an already-open `Burst`
+/// (caller owns `in_tx` commit/rollback).
+pub fn MdStore::flush_in_burst(self : MdStore, b : sql::Burst) -> sql::SqlResult[Bool] {
   self.drain_evicted()
   self.asked_later = false
   if !self.pending() {
     return sql::SqlResult::Ok(false)
-  }
-  let b_inst = match burst {
-    Some(b) => b
-    None => sql::Burst::new(self.db)
   }
   let station = base_codec::json_str(self.station)
 
@@ -777,104 +830,129 @@ pub fn MdStore::flush_turn(self : MdStore, burst : Option[sql::Burst] = None) ->
   self.touch_order = []
   self.put_order = []
 
-  let res = b_inst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
-    for i in 0..<uses.length() {
-      let u = uses[i]
-      match b.run(sql_note_opened(), params=[
-        base_codec::json_str(u.kind),
-        station,
-        base_codec::json_str(u.id),
-        base_codec::json_int64(u.at),
-      ]) {
+  for i in 0..<uses.length() {
+    let u = uses[i]
+    match b.run(sql_note_opened(), params=[
+      base_codec::json_str(u.kind),
+      station,
+      base_codec::json_str(u.id),
+      base_codec::json_int64(u.at),
+    ]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  if touches.length() == 0 && puts.length() == 0 {
+    return sql::SqlResult::Ok(true)
+  }
+  if !self.kept_there {
+    match b.exec(sql_md_make()) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => {
+        self.kept_there = true
+      }
+    }
+  }
+  for i in 0..<touches.length() {
+    let (tk, tat) = touches[i]
+    if put_keys.get(tk).is_none() {
+      match b.run(sql_md_touch(), params=[base_codec::json_int64(tat), station, base_codec::json_str(tk)]) {
         sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
         sql::SqlResult::Ok(_) => ()
       }
     }
-    if touches.length() == 0 && puts.length() == 0 {
-      return sql::SqlResult::Ok(())
+  }
+  if puts.length() == 0 {
+    return sql::SqlResult::Ok(true)
+  }
+  let mut size = match self.budget.size {
+    Some(s) => s
+    None =>
+    match b.all(sql_md_total()) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => if rows.length() > 0 { sql::col_int(rows[0], 0) } else { 0 }
     }
-    if !self.kept_there {
-      match b.exec(sql_md_make()) {
-        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-        sql::SqlResult::Ok(_) => {
-          self.kept_there = true
+  }
+  for i in 0..<puts.length() {
+    let p = puts[i]
+    let was = match read_size_of(b, station, p.key) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(s) => s
+    }
+    match p.replaces {
+      Some(r) => {
+        if r != p.key {
+          let old = match read_size_of(b, station, r) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(s) => s
+          }
+          match b.run(sql_md_drop(), params=[station, base_codec::json_str(r)]) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => ()
+          }
+          size -= old
         }
       }
+      None => ()
     }
-    for i in 0..<touches.length() {
-      let (tk, tat) = touches[i]
-      if put_keys.get(tk).is_none() {
-        match b.run(sql_md_touch(), params=[base_codec::json_int64(tat), station, base_codec::json_str(tk)]) {
-          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-          sql::SqlResult::Ok(_) => ()
-        }
-      }
+    let psize = p.json.length()
+    match b.run(sql_md_put(), params=[
+      station,
+      base_codec::json_str(p.key),
+      base_codec::json_str(p.of_),
+      base_codec::json_int(psize),
+      base_codec::json_int64(p.at),
+      base_codec::json_str(p.json),
+    ]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
     }
-    if puts.length() == 0 {
-      return sql::SqlResult::Ok(())
-    }
-    let mut size = match self.budget.size {
-      Some(s) => s
-      None =>
-      match b.all(sql_md_total()) {
-        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-        sql::SqlResult::Ok(rows) => if rows.length() > 0 { sql::col_int(rows[0], 0) } else { 0 }
-      }
-    }
-    for i in 0..<puts.length() {
-      let p = puts[i]
-      let was = match read_size_of(b, station, p.key) {
-        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-        sql::SqlResult::Ok(s) => s
-      }
-      match p.replaces {
-        Some(r) => {
-          if r != p.key {
-            let old = match read_size_of(b, station, r) {
+    size += psize - was
+  }
+  if size > md_kept_most() {
+    let target = md_kept_most().to_int64() * md_kept_to_percent().to_int64()
+    let mut use_paged = true
+    let mut done_evict = false
+    while size.to_int64() * 100.to_int64() > target && !done_evict {
+      let page_rows = if use_paged {
+        match b.all(sql_md_by_use_limit(), params=[base_codec::json_int64(-9007199254740991L), base_codec::json_int(256)]) {
+          sql::SqlResult::Ok(r) if r.length() > 0 => r
+          _ => {
+            use_paged = false
+            match b.all(sql_md_by_use()) {
               sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-              sql::SqlResult::Ok(s) => s
+              sql::SqlResult::Ok(r) => r
             }
-            match b.run(sql_md_drop(), params=[station, base_codec::json_str(r)]) {
-              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-              sql::SqlResult::Ok(_) => ()
-            }
-            size -= old
           }
         }
-        None => ()
+      } else {
+        match b.all(sql_md_by_use()) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(r) => r
+        }
       }
-      let psize = p.json.length()
-      match b.run(sql_md_put(), params=[
-        station,
-        base_codec::json_str(p.key),
-        base_codec::json_str(p.of_),
-        base_codec::json_int(psize),
-        base_codec::json_int64(p.at),
-        base_codec::json_str(p.json),
-      ]) {
-        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-        sql::SqlResult::Ok(_) => ()
+      if page_rows.length() == 0 {
+        break
       }
-      size += psize - was
-    }
-    if size > md_kept_most() {
-      let all_rows = match b.all(sql_md_by_use()) {
-        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-        sql::SqlResult::Ok(r) => r
-      }
-      let target = md_kept_most().to_int64() * md_kept_to_percent().to_int64()
-      for i in 0..<all_rows.length() {
+      let evict_by_st : Map[String, Array[String]] = Map::new()
+      let evict_sts : Array[String] = []
+      let mut evicted_count = 0
+      for i in 0..<page_rows.length() {
         if size.to_int64() * 100.to_int64() <= target {
           break
         }
-        let r = all_rows[i]
-        match b.run(sql_md_drop(), params=[r[0], r[1]]) {
-          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-          sql::SqlResult::Ok(_) => ()
-        }
-        size -= sql::col_int(r, 2)
+        let r = page_rows[i]
         let ev_st = sql::col_text(r, 0)
         let ev_key = sql::col_text(r, 1)
+        size -= sql::col_int(r, 2)
+        evicted_count += 1
+        match evict_by_st.get(ev_st) {
+          Some(xs) => xs.push(ev_key)
+          None => {
+            evict_sts.push(ev_st)
+            evict_by_st.set(ev_st, [ev_key])
+          }
+        }
         if ev_st == self.station {
           self.read.remove(ev_key)
         } else {
@@ -884,12 +962,73 @@ pub fn MdStore::flush_turn(self : MdStore, burst : Option[sql::Burst] = None) ->
           }
         }
       }
+      if evicted_count == 0 {
+        break
+      }
+      if use_paged {
+        // Delete up to 200 keys per station per SQL statement on real SQLite.
+        for si in 0..<evict_sts.length() {
+          let ev_st = evict_sts[si]
+          let keys = evict_by_st.get(ev_st).unwrap_or([])
+          let mut off = 0
+          while off < keys.length() {
+            let end = if off + 200 < keys.length() { off + 200 } else { keys.length() }
+            let n = end - off
+            let params : Array[base_codec::Json] = [base_codec::json_str(ev_st)]
+            for ki in off..<end {
+              params.push(base_codec::json_str(keys[ki]))
+            }
+            let del_sql = "DELETE FROM md_kept WHERE station = ? AND key IN (" + sql::placeholders(n) + ")"
+            match b.run(del_sql, params=params) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => ()
+            }
+            off = end
+          }
+        }
+        if page_rows.length() < 256 {
+          done_evict = true
+        }
+      } else {
+        for si in 0..<evict_sts.length() {
+          let ev_st = evict_sts[si]
+          let keys = evict_by_st.get(ev_st).unwrap_or([])
+          for ki in 0..<keys.length() {
+            match b.run(sql_md_drop(), params=[base_codec::json_str(ev_st), base_codec::json_str(keys[ki])]) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => ()
+            }
+          }
+        }
+        done_evict = true
+      }
     }
-    self.budget.size = Some(size)
-    sql::SqlResult::Ok(())
+  }
+  self.budget.size = Some(size)
+  sql::SqlResult::Ok(true)
+}
+
+/// Flush all pending `log_use`, touch, and `md_kept` writes in a single `Burst` transaction.
+pub fn MdStore::flush_turn(self : MdStore, burst : Option[sql::Burst] = None) -> sql::SqlResult[Bool] {
+  self.drain_evicted()
+  self.asked_later = false
+  if !self.pending() {
+    return sql::SqlResult::Ok(false)
+  }
+  let kept_before = self.kept_there
+  let b_inst = match burst {
+    Some(b) => b
+    None => sql::Burst::new(self.db)
+  }
+  let res = b_inst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Bool] {
+    self.flush_in_burst(b)
   })
   match res {
-    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(true)
+    sql::SqlResult::Err(_) => {
+      self.kept_there = kept_before
+      self.budget.size = None
+    }
+    _ => ()
   }
+  res
 }

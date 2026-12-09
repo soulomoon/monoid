@@ -40,6 +40,9 @@ export type BackupConfig = {
   s3?: S3TargetConfig[];
   /// The most every backup upload together may take of the uplink, in megabits a second (0: no limit).
   uploadMbps?: number;
+  /// Days a conversation stays archived before its chat, transcripts and uploads leave the disk, once a
+  /// transcript-carrying S3/R2 target holds its immutable cloud archive (replica/cloud-archive.ts; 0: never).
+  evictArchivedAfterDays?: number;
 };
 
 export type NormalizedBackupConfig = {
@@ -49,6 +52,8 @@ export type NormalizedBackupConfig = {
   s3: NormalizedS3Target[];
   /// `readBackupConfig` always sets it (DEFAULT_UPLOAD_MBPS unless configured).
   uploadMbps?: number;
+  /// `readBackupConfig` always sets it (DEFAULT_EVICT_ARCHIVED_AFTER_DAYS unless configured).
+  evictArchivedAfterDays?: number;
 };
 
 export type S3TargetStatus = {
@@ -90,6 +95,8 @@ export type BackupView = {
   s3: S3TargetView[];
   /// The most backup uploads take of the uplink, in megabits a second (0: no limit).
   uploadMbps: number;
+  /// Days archived before a conversation held by a cloud archive leaves the disk (0: never).
+  evictArchivedAfterDays: number;
 };
 
 export const S3_ID = /^[a-z0-9_-]{1,32}$/;
@@ -99,8 +106,14 @@ export const DEFAULT_PREFIX = "stillfail-backup";
 export const DEFAULT_REGION = "auto";
 /// What backups take of the uplink unless set: a first copy of many GB must not fill a home line (replica/pace.ts).
 export const DEFAULT_UPLOAD_MBPS = 8;
+/// Days an archived conversation stays on the disk once a cloud archive holds it, unless set ("没有在云端归档的，不删").
+export const DEFAULT_EVICT_ARCHIVED_AFTER_DAYS = 15;
+/// The most `evictArchivedAfterDays` may be (ten years).
+export const MAX_EVICT_ARCHIVED_AFTER_DAYS = 3650;
 
 const isMbps = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const isEvictDays = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= MAX_EVICT_ARCHIVED_AFTER_DAYS;
+const EVICT_DAYS_ERROR = `must be a whole number of days from 0 to ${MAX_EVICT_ARCHIVED_AFTER_DAYS} (0: never)`;
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 
@@ -185,6 +198,9 @@ export function checkBackupConfig(raw: unknown): void {
   if (raw.uploadMbps !== undefined && raw.uploadMbps !== null && !isMbps(raw.uploadMbps)) {
     throw new Error("backup.uploadMbps must be a non-negative number (0: no limit)");
   }
+  if (raw.evictArchivedAfterDays !== undefined && raw.evictArchivedAfterDays !== null && !isEvictDays(raw.evictArchivedAfterDays)) {
+    throw new Error(`backup.evictArchivedAfterDays ${EVICT_DAYS_ERROR}`);
+  }
   if (raw.s3 !== undefined && raw.s3 !== null) {
     if (!Array.isArray(raw.s3)) throw new Error("backup.s3 must be an array");
     const seen = new Set<string>();
@@ -199,7 +215,7 @@ export function checkBackupConfig(raw: unknown): void {
 /// Reads and normalizes `backup` from a raw config object (tolerating absent or partial fields safely).
 export function readBackupConfig(rawConfig: unknown): NormalizedBackupConfig {
   const b = isObject(rawConfig) && isObject(rawConfig.backup) ? rawConfig.backup : null;
-  if (b === null) return { mode: "auto", stations: [], acceptOthers: true, s3: [], uploadMbps: DEFAULT_UPLOAD_MBPS };
+  if (b === null) return { mode: "auto", stations: [], acceptOthers: true, s3: [], uploadMbps: DEFAULT_UPLOAD_MBPS, evictArchivedAfterDays: DEFAULT_EVICT_ARCHIVED_AFTER_DAYS };
   const isManual = Array.isArray(b.stations);
   const stations = isManual
     ? [...new Set((b.stations as unknown[]).filter((s): s is string => typeof s === "string" && STATION.test(s)))]
@@ -221,7 +237,8 @@ export function readBackupConfig(rawConfig: unknown): NormalizedBackupConfig {
     }
   }
   const uploadMbps = isMbps(b.uploadMbps) ? b.uploadMbps : DEFAULT_UPLOAD_MBPS;
-  return { mode: isManual ? "manual" : "auto", stations, acceptOthers, s3, uploadMbps };
+  const evictArchivedAfterDays = isEvictDays(b.evictArchivedAfterDays) ? b.evictArchivedAfterDays : DEFAULT_EVICT_ARCHIVED_AFTER_DAYS;
+  return { mode: isManual ? "manual" : "auto", stations, acceptOthers, s3, uploadMbps, evictArchivedAfterDays };
 }
 
 /// Applies a `PUT /copies/settings` payload onto the existing backup config.
@@ -260,6 +277,12 @@ export function applyBackupUpdate(
   if (input.uploadMbps !== undefined) {
     if (!isMbps(input.uploadMbps)) throw new Error("uploadMbps must be a non-negative number (0: no limit)");
     uploadMbps = input.uploadMbps;
+  }
+
+  let evictArchivedAfterDays = cur.evictArchivedAfterDays ?? DEFAULT_EVICT_ARCHIVED_AFTER_DAYS;
+  if (input.evictArchivedAfterDays !== undefined) {
+    if (!isEvictDays(input.evictArchivedAfterDays)) throw new Error(`evictArchivedAfterDays ${EVICT_DAYS_ERROR}`);
+    evictArchivedAfterDays = input.evictArchivedAfterDays;
   }
 
   const generatedKeys: Record<string, string> = {};
@@ -322,6 +345,7 @@ export function applyBackupUpdate(
     acceptOthers,
     s3,
     ...(uploadMbps !== DEFAULT_UPLOAD_MBPS ? { uploadMbps } : {}),
+    ...(evictArchivedAfterDays !== DEFAULT_EVICT_ARCHIVED_AFTER_DAYS ? { evictArchivedAfterDays } : {}),
   };
   return { backup, generatedKeys };
 }
@@ -338,6 +362,7 @@ export function buildBackupView(
     acceptOthers: config.acceptOthers,
     peers,
     uploadMbps: config.uploadMbps ?? DEFAULT_UPLOAD_MBPS,
+    evictArchivedAfterDays: config.evictArchivedAfterDays ?? DEFAULT_EVICT_ARCHIVED_AFTER_DAYS,
     s3: config.s3.map((t) => {
       const st = s3Status(t.id);
       return {
@@ -358,4 +383,14 @@ export function buildBackupView(
       };
     }),
   };
+}
+
+/// The targets of `before` that `after` removes or points elsewhere (another endpoint, bucket, prefix or key): what a
+/// conversation let go to them could no longer be read back from.
+export function targetsMoved(before: NormalizedBackupConfig, after: BackupConfig): string[] {
+  const now = new Map((after.s3 ?? []).map((t) => [t.id, t]));
+  return before.s3.filter((t) => {
+    const n = now.get(t.id);
+    return n === undefined || validateEndpoint(n.endpoint) !== t.endpoint || n.bucket !== t.bucket || normalizePrefix(n.prefix) !== t.prefix || n.encryptionKey !== t.encryptionKey;
+  }).map((t) => t.id);
 }

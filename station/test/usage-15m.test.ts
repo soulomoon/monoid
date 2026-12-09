@@ -16,6 +16,7 @@ import { makeStore, remoteRunsSince, usageGroups } from "./reference/store.ts";
 import { configProfiles, usage, usageHistory } from "./reference/usage.ts";
 import { Store } from "../src/store/store.ts";
 import { installUsage15m, usage15mQuery } from "../src/store/usage-15m.ts";
+import { USAGE_CACHE_DROP_OLD } from "../src/store/usage-cache.ts";
 import { fillUsage15mStep } from "./reference/backfill/usage-retire.ts";
 import { drainUsageChats } from "../src/usage/module.ts";
 import type { InWorkspace } from "../src/store/rows.ts";
@@ -281,7 +282,8 @@ test("a database from before is opened without reading its calls and takes them 
     store.recordUsage("/a", { session: "a", offset: 1, model: "m" }, "claude", Array.from({ length: 40 }, (_, n) => [{ id: `a${n}`, at: n * Q,
       model: "m", subagent: true, fast: false, input: n, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0, output: 1, calls: 1, context: null,
       window: null }, of]) as never);
-    // As a station from before the quarters left it.
+    // As a station from before the quarters left it (and the cache statistic after them, usage-cache.ts).
+    store.db.exec(USAGE_CACHE_DROP_OLD);
     for (const { name } of store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'usage_15m_%'").all() as { name: string }[])
       store.db.exec(`DROP TRIGGER "${name}"`);
     store.db.exec(`DROP TABLE usage_15m; DROP TABLE usage_quarter_totals; DROP TABLE usage_scope_totals; DROP TABLE usage_15m_meta;

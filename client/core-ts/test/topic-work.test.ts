@@ -37,6 +37,7 @@
 // there): a cause is measured on the rig as the causes before it left it (its core warmed by them, what they changed
 // changed), so a cause inserted in the middle can move the numbers of those after it.
 import assert from "node:assert/strict";
+import { availableParallelism, totalmem } from "node:os";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import type { Found, Measured } from "./topic-work-measure.ts";
@@ -75,8 +76,8 @@ const NOT_HELD_ASKS: Record<string, string> = {
 /// reads, KB rounded up to a multiple of 8.
 const OVER_READ: Record<string, number> = {
   "stationPart archiving": 16,
-  // (+profileDisabledModels on station overviews crossed 32.0 KB, 2026-12-01)
-  "stationPart machineLogins": 40,
+  // (profiles / machineLogins read overviewProfiled instead of whole overview, 40 -> 24 KB, 2026-12-07)
+  "stationPart machineLogins": 24,
   "stationPart logins": 40,
   "stationPart updates": 40,
   chats: 80,
@@ -90,8 +91,8 @@ const OVER_READ: Record<string, number> = {
   connect: 216,
   connectCandidates: 112,
   newChat: 40,
-  // (+disabledRuntimes on station overviews crossed 144.0 KB, 2026-11-26)
-  pick: 152,
+  // (other stations read overviewProfiled instead of whole overview, 152 -> 96 KB, 2026-12-07)
+  pick: 96,
   settings: 40,
   // (+the chat's agent in the Slack thread it posts to, a second thread in its session's detail, real-size.ts `detailOf`:
   // what makes its chat read what it said there from its history; crossed 40.0 KB, 2026-12-03)
@@ -107,9 +108,8 @@ const OVER_READ: Record<string, number> = {
   // (merged #7744 acceptAutoChats + #7730 startsOnStations on station 0's c-slack-1 crossed 176.0 KB, 2026-11-20)
   search: 184,
   chatSearch: 128,
-  // (its people's messages and their edits alone read, account.ts peopleEntries: 672 before, 2026-11-18; +39 B
-  // startsOnStations on station 0's c-slack-1 crossed 224.0 KB, 2026-11-20)
-  chatOutline: 232,
+  // (covering index entry_person + #viewerOf: 672 -> 232 -> 16 KB, 2026-12-08)
+  chatOutline: 16,
   "driveBrowse phone": 40,
   "driveBrowse columns": 40,
   // (the vault of the workspace with no safe mode its person's own, encrypted, its items' records read beside it; the
@@ -117,12 +117,14 @@ const OVER_READ: Record<string, number> = {
   // 2026-11-27)
   vaults: 224,
   vaultItems: 224,
-  chatThings: 48,
-  "chatThings q": 48,
+  // (each connect's autoModels and the first Slack connect's automatic run on station overviews crossed 48 KB to
+  // 48.2 KB and 472 KB to 472.3 KB, 2026-12-05)
+  chatThings: 56,
+  "chatThings q": 56,
   "start 小屏/waited": 472,
   "start 小屏/idle": 472,
-  "start 大屏/waited": 472,
-  "start 大屏/idle": 472,
+  "start 大屏/waited": 480,
+  "start 大屏/idle": 480,
   "switch 大屏 to 新对话/waited": 128,
   "place vault/waited": 224,
   "place vault/idle": 224,
@@ -147,7 +149,7 @@ const GROWS: Record<string, Partial<Record<Knob, number>>> = {
   "start 大屏/idle": { chats: 1144, stations: 1192 },
   "stationPart archiving": { people: 16 },
   "stationPart automaticDecisions": { people: 16 },
-  "stationPart machineLogins": { profiles: 64 },
+  "stationPart machineLogins": { profiles: 48 },
   "stationPart logins": { profiles: 64 },
   "stationPart updates": { profiles: 64 },
   profiles: { profiles: 80, stations: 96 },
@@ -155,9 +157,8 @@ const GROWS: Record<string, Partial<Record<Knob, number>>> = {
   profile: { profiles: 200, stations: 216 },
   "profile key": { profiles: 200, stations: 216 },
   newChat: { profiles: 64 },
-  // (merged #7744 acceptAutoChats + #7730 startsOnStations across 15 station overviews crossed 416.0 KB, 2026-11-20;
-  // +mcpServers on station overviews crossed 424.0 KB to 424.3 KB, 2026-11-26)
-  pick: { profiles: 272, stations: 432 },
+  // (other stations read overviewProfiled instead of whole overview, 280/440 -> 216/240 KB, 2026-12-07)
+  pick: { profiles: 216, stations: 240 },
   settings: { stations: 96 },
   history: { profiles: 72 },
   agentCard: { profiles: 72 },
@@ -204,9 +205,6 @@ const GROWS_WRITE: Record<string, Partial<Record<Knob, number>>> = {
   "machine alone": { profiles: 48 },
   "login alone": { profiles: 48 },
   "login held": { profiles: 48 },
-  // (as it reads 15.9 → 21.1 KB with the chats three times, as before; what it writes and sends with them fell from
-  // 22.2 → 34.4 KB (× 1.55) to × 0.93 as 待处理's items went by key, workspaceMarks a keyed list, 2026-11-16)
-  "card held": { stations: 24, chats: 24 },
 };
 
 // ── measuring ──
@@ -215,19 +213,65 @@ const GROWS_WRITE: Record<string, Partial<Record<Knob, number>>> = {
 function measure(realSize: Partial<Size>): Promise<Found> {
   return new Promise((resolve, reject) => {
     const w = new Worker(new URL("./topic-work-measure.ts", import.meta.url), { workerData: { topicWork: true, realSize, skip: Object.keys(NOT_HELD), step } });
+    let settled = false;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      // Wait for the worker isolate to tear down before the pool starts the next one so peak RSS stays bounded.
+      void w.terminate().catch(() => {}).finally(cb);
+    };
     w.once("message", (m) => {
-      void w.terminate();
       const e = (m as { error?: string }).error;
-      if (e !== undefined) reject(new Error(e));
-      else resolve(m as Found);
+      finish(() => (e !== undefined ? reject(new Error(e)) : resolve(m as Found)));
     });
-    w.once("error", reject);
+    w.once("error", (err) => finish(() => reject(err)));
+    w.once("exit", (code) => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`topic-work worker exited (${code}) without a result`));
+      }
+    });
   });
+}
+
+/// Concurrent worker cap for `everySize()`: each real-size worker peaks at ~2.3-2.6 GiB RSS, so launching all 6 at once
+/// spikes to ~14-15 GiB and OOM-kills 16 GiB CI runners running sibling test files in `run-files.mjs`. Cap by both RAM
+/// (~4.5 GiB per worker slot -> 3 workers on 16 GiB runners, ~7.5 GiB peak RSS in 2 waves instead of 3) and CPUs
+/// (`availableParallelism - 1`, leaving 1 core for the OS and sibling files).
+function workerLimit(count: number): number {
+  const env = Number(process.env.TOPIC_WORK_WORKERS);
+  if (Number.isInteger(env) && env >= 1) return Math.min(count, env);
+  const byMem = Math.max(1, Math.floor(totalmem() / (4.5 * 1024 ** 3)));
+  const byCpu = Math.max(1, availableParallelism() - 1);
+  return Math.min(count, byMem, byCpu);
+}
+
+async function pool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (!failed && next < items.length) {
+        const i = next++;
+        try {
+          out[i] = await fn(items[i]!);
+        } catch (err) {
+          failed = true;
+          throw err;
+        }
+      }
+    }),
+  );
+  return out;
 }
 
 /// Every size measured (k = 1, then each knob's), once for both tests.
 let found: Promise<Found[]> | undefined;
-const everySize = () => (found ??= Promise.all([measure({}), ...Object.values(KNOBS).map((size) => measure(size))]));
+const everySize = () => {
+  const sizes: Partial<Size>[] = [{}, ...Object.values(KNOBS)];
+  return (found ??= pool(sizes, workerLimit(sizes.length), measure));
+};
 /// Each size's measures by name, `k = 1` first.
 const bySize = (found: Found[], names: (f: Found) => Map<string, Measured>) =>
   new Map<string, Map<string, Measured>>([["k = 1", names(found[0]!)], ...Object.keys(KNOBS).map((k, i): [string, Map<string, Measured>] => [k, names(found[i + 1]!)])]);

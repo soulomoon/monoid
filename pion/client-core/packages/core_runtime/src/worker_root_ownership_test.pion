@@ -1,0 +1,142 @@
+// Deterministic tests for the worker-owned `WorkerRoot` slot (`session.pion` / `core_worker_slot.h`):
+// 1. In MT mode, installing `RuntimeSession`, storing a `secure_call` closure that captures `sess`,
+//    and promoting a secondary slot never freezes (`owner_tid == cur_tid`, `!frozen`) the live heap.
+// 2. `promote_slot` replaces `primary` in place on the same `WorkerRoot` without dropping pending
+//    device-level `secure_waiting` calls or `shadow_held` state.
+// 3. `stop_runtime_session` settles `settle_on_close` callbacks exactly once and clears `WorkerRoot`
+//    (`pion_core_worker_root_has() == 0`) while process-lifetime `g_last_device_conn_seq` stays
+//    strictly monotonic across restarts even when disk persistence fails under a fixed clock.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "sync"
+
+extern "C" fn pion_enter_mt() -> Unit
+
+fn wr_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("worker_root check failed: " + msg)
+  }
+}
+
+test "worker_root: MT session, secure_call capture, and promote_slot stay thread-owned and unfrozen" {
+  pion_enter_mt()
+  clear_worker_root()
+  wr_must(pion_core_worker_root_has() == 0, "worker root starts empty after clear")
+
+  let h = Harness::new()
+  let a = sl_account("personal")
+  let b = sl_account("company")
+  let sess_a = sl_session(h, a, [a, b])
+  let cur_tid = pion_core_cur_tid()
+  wr_must(cur_tid > 0L, "MT cur_tid is positive: " + cur_tid.to_string())
+  wr_must(session_owner_tid(sess_a) == cur_tid, "sess_a owner_tid matches worker tid")
+  wr_must(!session_is_frozen(sess_a), "sess_a must not be frozen by WorkerRoot install")
+
+  // Register a `secure_call` closure capturing `sess_a` (`settle_on_close=true`) and a shadow topic.
+  let settled : Array[Int] = [0]
+  let cid = secure_call(fn(_f : SecureFrame) -> Unit {
+    // Reading `sess_a.stopped` forces the closure to capture `sess_a`.
+    if sess_a.stopped {
+      settled[0] = settled[0] + 1
+    } else {
+      settled[0] = settled[0] + 10
+    }
+  }, settle_on_close=true)
+  wr_must(cid > 0L, "secure_call allocated id")
+  wr_must(!session_is_frozen(sess_a), "secure_call capturing sess_a must not freeze sess_a")
+  wr_must(session_owner_tid(sess_a) == cur_tid, "sess_a retains worker owner_tid after secure_call")
+
+  shadow_hold()
+  shadow_said("doing")
+
+  // Promote slot B directly (without stepping upstream `effect-v0.1.0`'s process-global `current_box`,
+  // which separately freezes stepped tasks until `effect` moves to per-thread storage):
+  // WorkerRoot stays intact (preserving `secure_waiting` & `shadow_held`), while `primary` switches
+  // to `sess_b` and neither session is frozen.
+  let sess_b = match new_slot_session(sess_a) {
+    Ok(s) => s
+    Err(e) => panic("new_slot_session failed: " + e)
+  }
+  sess_a.slots.others.push(sess_b)
+  promote_slot(sess_a, sess_b)
+  wr_must(!session_is_frozen(sess_a), "sess_a must stay unfrozen across promote_slot")
+  wr_must(match current_session() { Some(cur) => physical_equal(cur, sess_b); None => false }, "current_session promoted to sess_b")
+  wr_must(!session_is_frozen(sess_b), "promoted sess_b must stay unfrozen")
+  wr_must(session_owner_tid(sess_b) == cur_tid, "promoted sess_b owner_tid matches worker tid")
+  wr_must(secure_waiting().contains(cid), "device-level secure_waiting survives promote_slot")
+  wr_must(ensure_worker_root().shadow_held.contains("doing"), "shadow_held survives promote_slot")
+
+  // Stop primary session: `settle_on_close` fires once and WorkerRoot is cleared for the next worker.
+  stop_runtime_session(sess_b)
+  wr_must(settled[0] == 1, "settle_on_close settled exactly once on stop, got " + settled[0].to_string())
+  wr_must(pion_core_worker_root_has() == 0, "WorkerRoot cleared after stop_runtime_session")
+  wr_must(current_session().is_none(), "current_session is None after stop")
+}
+
+fn wr_failing_storage_shell() -> (shell::Shell, sql::Sql) {
+  let rt = effect::Runtime::live(fn() -> Int64 { 1700000000000L })
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_id : Int64, _op : String, _args : base_codec::Json, _bytes : Option[Bytes]) -> Unit {},
+    fn(op : String, _args : base_codec::Json) -> shell::AskResult {
+      if op == "storage.set" {
+        return shell::AskResult::Err(shell::ShellError::{ message: "ENOSPC" })
+      }
+      if op == "sql.open" {
+        return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+      }
+      if op == "sql.all" {
+        return shell::AskResult::Ok(base_codec::json_arr([]))
+      }
+      shell::AskResult::Ok(base_codec::Json::Null)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, "acct-1.db") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic(e.to_string())
+  }
+  (sh, db)
+}
+
+test "worker_root: process-level conn_seq high-water survives clear_worker_root when persist fails on fixed clock" {
+  let saved_seq = g_last_device_conn_seq[0]
+  let saved_err = g_last_conn_seq_persist_err[0]
+  g_last_device_conn_seq[0] = 0L
+  g_last_conn_seq_persist_err[0] = None
+  clear_worker_root()
+
+  let reads = BootReads::{
+    pending: 0,
+    prefs: None,
+    notice: None,
+    personal: None,
+    notify_late: None,
+    device_docs: Map::new(),
+    prefs_late: None,
+  }
+  let (sh1, db1) = wr_failing_storage_shell()
+  let seq1 = match startup_device_conn_seq(sh1, db1, reads) {
+    Ok(v) => v
+    Err(e) => panic("first startup_device_conn_seq failed: " + e)
+  }
+  wr_must(g_last_conn_seq_persist_err[0].is_some(), "persist failure recorded on first startup")
+
+  // Simulate full worker teardown + fresh worker restart with the same fixed clock and unwritable storage.
+  clear_worker_root()
+  wr_must(pion_core_worker_root_has() == 0, "worker root cleared between restarts")
+
+  let (sh2, db2) = wr_failing_storage_shell()
+  let seq2 = match startup_device_conn_seq(sh2, db2, reads) {
+    Ok(v) => v
+    Err(e) => panic("second startup_device_conn_seq failed: " + e)
+  }
+  wr_must(seq2 > seq1, "restarted worker conn_seq must be strictly greater even when persist fails on fixed clock: " + seq1.to_string() + " -> " + seq2.to_string())
+
+  g_last_device_conn_seq[0] = saved_seq
+  g_last_conn_seq_persist_err[0] = saved_err
+  clear_worker_root()
+}

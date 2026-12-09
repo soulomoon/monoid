@@ -1,0 +1,685 @@
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "host_http"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn rs_git(w : World, dir : String, args : Array[String]) -> Result[String, String] {
+  let full : Array[String] = ["git", "-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+  for a in args { full.push(a) }
+  host_upkeep::command(w, host_runtime::CancelToken::new(), full, 15000)
+}
+
+fn rs_init_repo(w : World, dir : String, remote_bare : String = "", remote_url : String = "") -> Result[String, String] {
+  let _ = fs_mkdir_p(w, dir)
+  let _ = rs_git(w, dir, ["init", "-q", "-b", "main"])?
+  let _ = fs_write(w, dir + "/README.md", "hello\n")
+  let _ = rs_git(w, dir, ["add", "README.md"])?
+  let _ = rs_git(w, dir, ["commit", "-q", "-m", "init"])?
+  if remote_bare != "" {
+    let _ = fs_mkdir_p(w, remote_bare)
+    let _ = rs_git(w, remote_bare, ["init", "-q", "--bare", "-b", "main"])?
+    let _ = rs_git(w, dir, ["remote", "add", "origin", remote_bare])?
+    let _ = rs_git(w, dir, ["push", "-q", "-u", "origin", "main"])?
+    if remote_url != "" {
+      let _ = rs_git(w, dir, ["remote", "set-url", "origin", remote_url])?
+    }
+  }
+  Ok(dir)
+}
+
+fn rs_set_repo_mtime(w : World, repo : String, ms : Int64) -> Result[Unit, String] {
+  let sec = (ms / 1000L).to_string()
+  let py =
+  "import os, sys\n" +
+  "repo, t = sys.argv[1], int(sys.argv[2])\n" +
+  "for rel in ['.git/HEAD', '.git/FETCH_HEAD', '.git/index', '.git/logs/HEAD']:\n" +
+  "  p = os.path.join(repo, rel)\n" +
+  "  if os.path.exists(p): os.utime(p, (t, t))\n"
+  let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["python3", "-c", py, repo, sec], 10000)?
+  Ok(())
+}
+
+fn rs_set_mtime(w : World, path : String, ms : Int64) -> Result[Unit, String] {
+  let sec = (ms / 1000L).to_string()
+  let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["python3", "-c", "import os,sys; os.utime(sys.argv[1], (int(sys.argv[2]), int(sys.argv[2])))", path, sec], 10000)?
+  Ok(())
+}
+
+// 1) deleteSession inline worktree cleanup (internal + external user repo), exclusive transcripts
+//    (.jsonl/.zst/subagents/tool-results), shared/external transcript preservation, and usage tail flush.
+fn test_delete_session_worktrees_transcripts_and_usage_flush(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/rs-del"
+  let data = root + "/data"
+  let ext_root = root + "/ext"
+  let user_home = root + "/user-prof-home"
+  if !station_sys::mkdir_p(data + "/mesh") || !station_sys::mkdir_p(data + "/homes/cc") || !station_sys::mkdir_p(ext_root) || !station_sys::mkdir_p(user_home) {
+    return Err("mkdir rs-del")
+  }
+  let _ = station_sys::write_file_atomic(data + "/mesh/cloud.json", "{\"station\":\"st-rs\",\"workspace\":\"ws1\"}".to_bytes())
+  // Phase 1 runs with archivedWorkspaceDays=0 so background low-disk relief (`relieve_archived_if_low`)
+  // cannot empty archived `s2` on runners with < 20 GiB free disk while testing `DELETE /sessions/s1`.
+  let cfg_base =
+  "\"profiles\":[" +
+  "{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"" + data + "/homes/cc\"}," +
+  "{\"id\":\"user-cc\",\"runtime\":\"claude\",\"home\":\"" + user_home + "\"}" +
+  "],\"connects\":[]}"
+  let cfg_phase1 = "{\"lang\":\"en\",\"archivedWorkspaceDays\":0," + cfg_base
+  let cfg_phase2 = "{\"lang\":\"en\",\"archivedWorkspaceDays\":7," + cfg_base
+  let _ = station_sys::write_file_atomic(data + "/config.json", cfg_phase1.to_bytes())
+
+  let internal_repo = rs_init_repo(w, data + "/repos/internal")?
+  let user_repo = rs_init_repo(w, ext_root + "/user-repo")?
+
+  // Unrelated stale worktree in external user repo -> MUST NOT be deleted.
+  let ext_stale_wt = ext_root + "/gone-external-wt"
+  let _ = rs_git(w, user_repo, ["worktree", "add", "-q", "-b", "ext-stale", ext_stale_wt])?
+  let _ = host_upkeep::remove_tree_under_root(ext_root, ext_stale_wt)
+  let ext_stale_admin = user_repo + "/.git/worktrees/gone-external-wt"
+  if !fs_exists(w, ext_stale_admin) { return Err("ext_stale_admin missing") }
+
+  // Session s1: internal wt + external user wt + foreign-locked wt.
+  let room1 = data + "/sessions/cl/s1"
+  let ws1 = room1 + "/workspace"
+  let _ = fs_mkdir_p(w, ws1)
+  let _ = rs_git(w, internal_repo, ["worktree", "add", "-q", "-b", "wt-s1-int", ws1 + "/int-wt"])?
+  let _ = rs_git(w, user_repo, ["worktree", "add", "-q", "-b", "wt-s1-user", ws1 + "/user-wt"])?
+  let _ = rs_git(w, internal_repo, ["worktree", "add", "-q", "-b", "wt-s1-lock", ws1 + "/locked-wt"])?
+  let foreign_lock_admin = internal_repo + "/.git/worktrees/locked-wt"
+  let _ = fs_write(w, foreign_lock_admin + "/locked", "locked by user on purpose\n")
+
+  // Session s2: archived & packed -> MUST NOT be touched when s1 is deleted.
+  let room2 = data + "/sessions/cl/s2"
+  let ws2 = room2 + "/workspace"
+  let _ = fs_mkdir_p(w, ws2)
+  let _ = rs_git(w, internal_repo, ["worktree", "add", "-q", "-b", "wt-s2-arch", ws2 + "/s2-wt"])?
+  let _ = host_upkeep::pack_workspace(w, host_runtime::CancelToken::new(), data, ws2, fn() -> Bool { true })?
+  let s2_admin = internal_repo + "/.git/worktrees/s2-wt"
+  if !fs_exists(w, s2_admin + "/locked") { return Err("s2 packed lock missing") }
+
+  // Session exclusive: .jsonl + subagents .jsonl + subagents .jsonl.zst + tool-results under <data>/homes/cc/projects/p1.
+  let ws_ex = data + "/sessions/cl/exclusive/workspace"
+  let _ = fs_mkdir_p(w, ws_ex)
+  let ex_dir = data + "/homes/cc/projects/p1"
+  let _ = fs_mkdir_p(w, ex_dir + "/ex-1/subagents")
+  let _ = fs_mkdir_p(w, ex_dir + "/ex-1/tool-results")
+  let ex_main = ex_dir + "/ex-1.jsonl"
+  let ex_sub = ex_dir + "/ex-1/subagents/sub1.jsonl"
+  let ex_sub_zst = ex_dir + "/ex-1/subagents/sub2.jsonl.zst"
+  let ex_tool = ex_dir + "/ex-1/tool-results/x.txt"
+  let _ = fs_write(w, ex_main, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n")
+  let _ = fs_write(w, ex_sub, "{\"type\":\"user\",\"message\":{\"content\":\"sub\"}}\n")
+  let _ = fs_write(w, ex_sub_zst, "zst-bytes")
+  let _ = fs_write(w, ex_tool, "tool output\n")
+
+  // Sessions shared-a & shared-b (archived): shared transcript sh-1.jsonl -> MUST NOT be deleted.
+  let ws_sha = data + "/sessions/cl/shared-a/workspace"
+  let ws_shb = data + "/sessions/cl/shared-b/workspace"
+  let _ = fs_mkdir_p(w, ws_sha)
+  let _ = fs_mkdir_p(w, ws_shb)
+  let sh_main = ex_dir + "/sh-1.jsonl"
+  let _ = fs_write(w, sh_main, "{\"type\":\"user\",\"message\":{\"content\":\"shared\"}}\n")
+
+  // Session user-prof: transcript in external profile home OUTSIDE <data> -> MUST NOT be deleted.
+  let ws_up = data + "/sessions/cl/user-prof/workspace"
+  let _ = fs_mkdir_p(w, ws_up)
+  let user_tr = user_home + "/projects/u/user-1.jsonl"
+  let _ = fs_mkdir_p(w, user_home + "/projects/u")
+  let _ = fs_write(w, user_tr, "{\"type\":\"user\",\"message\":{\"content\":\"mine\"}}\n")
+
+  // Session u1 (unpacked .jsonl) & u2 (real zstd-packed .jsonl.zst): unread usage tails MUST be flushed
+  // via UsageCounter + usage_shell_id (non-blocking on sessions actor) before transcript deletion.
+  let ws_u1 = data + "/sessions/cl/u1/workspace"
+  let ws_u2 = data + "/sessions/cl/u2/workspace"
+  let _ = fs_mkdir_p(w, ws_u1)
+  let _ = fs_mkdir_p(w, ws_u2)
+  let now_ms = clock_now_ms(w)
+  let real_ws_u1 = station_sys::realpath(ws_u1).unwrap_or(ws_u1)
+  let real_ws_u2 = station_sys::realpath(ws_u2).unwrap_or(ws_u2)
+  let u1_tr_dir = data + "/transcripts/claude/" + builders_usage::claude_project(real_ws_u1)
+  let u2_tr_dir = data + "/transcripts/claude/" + builders_usage::claude_project(real_ws_u2)
+  let _ = fs_mkdir_p(w, u1_tr_dir)
+  let _ = fs_mkdir_p(w, u2_tr_dir)
+  let u1_tr = u1_tr_dir + "/usage-tail-1.jsonl"
+  let u2_tr_raw = u2_tr_dir + "/usage-tail-2.jsonl"
+  let u2_tr_zst = u2_tr_dir + "/usage-tail-2.jsonl.zst"
+
+  // Session exp-packed: expired (>7d archived) packed workspace.tar.zst with uploads/keep-async.txt + scratch.txt;
+  // Serving dispatches empty_workspace onto WaitPool off the sessions actor while keeping actor responsive.
+  let exp_room = data + "/sessions/cl/exp-packed"
+  let ws_exp = exp_room + "/workspace"
+  let _ = fs_mkdir_p(w, ws_exp + "/uploads")
+  let _ = fs_write(w, ws_exp + "/uploads/keep-async.txt", "keep-async")
+  let _ = fs_write(w, ws_exp + "/scratch.txt", "drop-async")
+  let _ = host_upkeep::pack_workspace(w, host_runtime::CancelToken::new(), data, ws_exp, fn() -> Bool { true })?
+  let _ = fs_write(w, exp_room + "/cold", "1")
+  if !fs_exists(w, exp_room + "/workspace.tar.zst") { return Err("exp-packed workspace.tar.zst missing") }
+
+  let db_path = data + "/stillfail.db"
+  let st = match station_store::Store::open(db_path) { Ok(x) => x; Err(e) => return Err(e.message) }
+  let seed_session = fn(k : String, prof : String, ws : String, sid : String, archived : Bool) -> Unit {
+    let _ = st.db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,runtime_session_id,token,ws,created_at,last_active_at,archived_at,archived_by) VALUES(?1,'cl','thread','claude',?2,?3,?4,?5,'ws1',?6,?6,?7,?8)",
+      [
+        base_codec::json_str(k), base_codec::json_str(prof), base_codec::json_str(ws),
+        if sid == "" { base_codec::json_null() } else { base_codec::json_str(sid) },
+        base_codec::json_str("tok-" + k), sql_db::int64_to_json(now_ms - 5000L),
+        if archived { sql_db::int64_to_json(now_ms - 1000L) } else { base_codec::json_null() },
+        if archived { base_codec::json_str("manual") } else { base_codec::json_null() },
+      ],
+    )
+    if sid != "" {
+      let _ = st.db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES(?1,?2,?3,?4,'claude')", [base_codec::json_str(k), base_codec::json_str(sid), base_codec::json_str(prof), sql_db::int64_to_json(now_ms - 5000L)])
+    }
+  }
+  let _ = st.db.exec("CREATE TABLE IF NOT EXISTS usage_counter (id INTEGER PRIMARY KEY CHECK(id=1), since INTEGER NOT NULL, through INTEGER NOT NULL)")
+  let _ = st.db.run("INSERT OR REPLACE INTO usage_counter(id, since, through) VALUES (1, ?1, ?1)", [sql_db::int64_to_json(now_ms - 10000L)])
+  seed_session("s1", "cc", ws1, "", false)
+  seed_session("s2", "cc", ws2, "", true)
+  seed_session("exclusive", "cc", ws_ex, "ex-1", false)
+  seed_session("shared-a", "cc", ws_sha, "sh-1", false)
+  seed_session("shared-b", "cc", ws_shb, "sh-1", true)
+  seed_session("user-prof", "user-cc", ws_up, "user-1", false)
+  seed_session("u1", "cc", real_ws_u1, "usage-tail-1", false)
+  seed_session("u2", "cc", real_ws_u2, "usage-tail-2", false)
+  let _ = st.db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at,archived_at,archived_by) VALUES('exp-packed','cl','thread','claude','cc',?1,'tok-exp','ws1',?2,?2,?3,'manual')",
+    [base_codec::json_str(ws_exp), sql_db::int64_to_json(now_ms - 50L * 86400000L), sql_db::int64_to_json(now_ms - 40L * 86400000L)],
+  )
+  let _ = st.db.run("INSERT INTO turns(id,session_key,kind,started_at,profile) VALUES('t-u1','u1','user',?1,'cc')", [sql_db::int64_to_json(now_ms - 4000L)])
+  let _ = st.db.run("INSERT INTO turns(id,session_key,kind,started_at,profile) VALUES('t-u2','u2','user',?1,'cc')", [sql_db::int64_to_json(now_ms - 4000L)])
+  // Prime usage counter install timestamp before writing unread usage tail (reclaim-storage.test.ts:324).
+  if host_native::acquire_shell(data + "/shell") {
+    let prime = builders_usage::Counter::new(builders_core::ShellClient::new(), st.db, "/")
+    let _ = prime.read(base_codec::json_obj([
+      ("id", base_codec::json_int(1)),
+      ("dataDir", base_codec::json_str(station_sys::realpath(data).unwrap_or(data))),
+      ("started", base_codec::json_num((now_ms - 10000L).to_double())),
+      ("homes", base_codec::json_arr([])),
+    ]))
+    host_native::release_shell()
+  }
+  st.close()
+
+  let iso_now = host_upkeep::command(w, host_runtime::CancelToken::new(), ["python3", "-c", "import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z'), end='')"], 5000)?
+  let usage_line =
+  "{\"type\":\"assistant\",\"timestamp\":\"" + iso_now + "\",\"isSidechain\":false,\"message\":{\"id\":\"msg_tail_1\",\"model\":\"claude-sonnet-4-5-20250929\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":300}}}\n"
+
+  // Start real host_sessions::run and invoke DELETE /sessions/<key> for each session!
+  let admin_box = match w7b_pub_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let events_box = match w7b_pub_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let req_box = match w7b_req_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop_actor = host_runtime::CancelToken::new()
+  let plane = host_mesh::PlaneInbox::new()
+  let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop_actor
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c))
+    })
+    let res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      if ready.recv() != Some(true) { return Err("host_sessions::run not ready") }
+      let _ = req_box.send(host_sessions::Request::Serving)
+      host_sessions::wake()
+      let (mq_opt, _) = w7b_drain_plane_queues(w, plane)
+      let (mq, mq_wid) = match mq_opt { Some(pair) => pair; None => return Err("missing MemberQueue") }
+      let viewer = host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "owner", workspace: "ws1", device: "d1", home: true, lock_base: None, lock_proof: None }
+      let hdrs = "{\"stillfail-lang\":\"en\"}"
+      let mut tok = 500L
+      let del_session = fn(k : String) -> Result[Unit, String] {
+        let t = tok
+        tok += 1L
+        let ask = host_mesh::MemberAsk::new(viewer, "DELETE", "/sessions/" + k, hdrs, "", t, plane)
+        let _ = mq.put(host_mesh::MemberNote::Asked(ask))
+        w7b_wake_mesh(mq_wid)
+        match ssr_await_member_told(plane, t) {
+          Some((st_code, _)) if st_code == 200 => Ok(())
+          Some((st_code, b)) => Err("DELETE /sessions/" + k + " returned " + st_code.to_string() + ": " + b)
+          None => Err("DELETE /sessions/" + k + " timed out")
+        }
+      }
+
+      del_session("s1")?
+      if fs_exists(w, room1) { return Err("s1 room still exists") }
+      if fs_exists(w, internal_repo + "/.git/worktrees/int-wt") { return Err("s1 internal worktree registration not removed") }
+      if fs_exists(w, user_repo + "/.git/worktrees/user-wt") { return Err("s1 external user repo worktree registration not removed") }
+      if !fs_exists(w, ext_stale_admin) { return Err("unrelated stale external worktree registration was deleted") }
+      if !fs_exists(w, foreign_lock_admin) { return Err("foreign-locked worktree registration was deleted") }
+      if !fs_exists(w, s2_admin + "/locked") { return Err("s2 archived locked worktree registration was deleted") }
+
+      del_session("exclusive")?
+      if fs_exists(w, ex_main) || fs_exists(w, ex_sub) || fs_exists(w, ex_sub_zst) || fs_exists(w, ex_tool) || fs_exists(w, ex_dir + "/ex-1") {
+        return Err("exclusive transcripts/subagents/tool-results were not deleted")
+      }
+
+      del_session("shared-a")?
+      if !fs_exists(w, sh_main) { return Err("transcript shared with archived session was deleted") }
+
+      del_session("user-prof")?
+      if !fs_exists(w, user_tr) { return Err("transcript in external user profile home was deleted") }
+
+      // Write unread usage tail right before DELETE /sessions/u1 so only delete_session's pre-delete flush can count it.
+      let _ = fs_write(w, u1_tr, usage_line)
+      let chk0 = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+      let pre_urow = chk0.first("SELECT input, output FROM usage WHERE session='u1'", [])
+      chk0.close()
+      match pre_urow {
+        Ok(None) => ()
+        _ => return Err("u1 usage already populated before DELETE")
+      }
+      del_session("u1")?
+      if fs_exists(w, u1_tr) { return Err("u1 exclusive transcript was not deleted after usage flush") }
+      let chk = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+      let urow = chk.first("SELECT input, output FROM usage WHERE session='u1'", [])
+      chk.close()
+      match urow {
+        Ok(Some(r)) => {
+          let inp = match sql_db::row_val(r, "input") { Num(n, _) => n.to_int(); _ => 0 }
+          let outp = match sql_db::row_val(r, "output") { Num(n, _) => n.to_int(); _ => 0 }
+          if inp != 1200 || outp != 300 {
+            return Err("flushed usage mismatch: input=" + inp.to_string() + " output=" + outp.to_string())
+          }
+        }
+        _ => return Err("unread usage tail was not flushed before transcript deletion")
+      }
+
+      // Real zstd-packed .jsonl.zst transcript usage flush via UsageCounter + usage_shell_id before DELETE /sessions/u2.
+      let usage_line_zst =
+      "{\"type\":\"assistant\",\"timestamp\":\"" + iso_now + "\",\"isSidechain\":false,\"message\":{\"id\":\"msg_tail_zst_2\",\"model\":\"claude-sonnet-4-5-20250929\",\"usage\":{\"input_tokens\":2400,\"output_tokens\":600}}}\n"
+      let _ = fs_write(w, u2_tr_raw, usage_line_zst)
+      let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["zstd", "-q", "-f", "--rm", u2_tr_raw, "-o", u2_tr_zst], 10000)?
+      if !fs_exists(w, u2_tr_zst) { return Err("failed to create real .jsonl.zst transcript") }
+      del_session("u2")?
+      if fs_exists(w, u2_tr_zst) { return Err("u2 exclusive .jsonl.zst transcript was not deleted after usage flush") }
+      let chk_z = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+      let urow_z = chk_z.first("SELECT input, output FROM usage WHERE session='u2'", [])
+      chk_z.close()
+      match urow_z {
+        Ok(Some(r)) => {
+          let inp = match sql_db::row_val(r, "input") { Num(n, _) => n.to_int(); _ => 0 }
+          let outp = match sql_db::row_val(r, "output") { Num(n, _) => n.to_int(); _ => 0 }
+          if inp != 2400 || outp != 600 {
+            return Err("flushed zst usage mismatch: input=" + inp.to_string() + " output=" + outp.to_string())
+          }
+        }
+        _ => return Err("unread .jsonl.zst usage tail was not flushed before transcript deletion")
+      }
+      // Under archivedWorkspaceDays=0, exp-packed (archive and cold marker) must stay untouched during Phase 1.
+      if !fs_exists(w, exp_room + "/workspace.tar.zst") || !fs_exists(w, exp_room + "/cold") {
+        return Err("exp-packed was emptied while archivedWorkspaceDays=0")
+      }
+      Ok(())
+    })()
+    host_runtime::cancel(stop_actor)
+    req_box.stop()
+    host_sessions::wake()
+    let _ = outcome.send(res)
+  })
+  match outcome.try_recv() {
+    Ok(Some(Ok(()))) => ()
+    Ok(Some(Err(e))) => return Err(e)
+    _ => return Err("delete_session scope produced no outcome")
+  }
+
+  // Phase 2: enable archivedWorkspaceDays=7 and verify async WaitPool expire_archived_workspaces
+  // empties exp-packed off the sessions actor while preserving uploads/.
+  let _ = station_sys::write_file_atomic(data + "/config.json", cfg_phase2.to_bytes())
+  let admin_box2 = match w7b_pub_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let events_box2 = match w7b_pub_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let req_box2 = match w7b_req_box() { Ok(b) => b; Err(e) => return Err(e) }
+  let ready2 : Channel[Bool] = Channel::new(1)
+  let stop_actor2 = host_runtime::CancelToken::new()
+  let plane2 = host_mesh::PlaneInbox::new()
+  let empty_done : host_runtime::BoundedChan[String] = host_runtime::BoundedChan::new(8)
+  let outcome2 : Channel[Result[Unit, String]] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    let data_c = data
+    let admin_c = admin_box2
+    let events_c = events_box2
+    let req_c = req_box2
+    let ready_c = ready2
+    let stop_c = stop_actor2
+    let plane_c = plane2
+    let empty_done_c = empty_done
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c), on_empty_done=Some(empty_done_c))
+    })
+    let res2 : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      if ready2.recv() != Some(true) { return Err("host_sessions::run phase 2 not ready") }
+      let _ = req_box2.send(host_sessions::Request::Serving)
+      host_sessions::wake()
+      let (mq_opt, _) = w7b_drain_plane_queues(w, plane2)
+      let (mq, mq_wid) = match mq_opt { Some(pair) => pair; None => return Err("phase 2 missing MemberQueue") }
+      let viewer = host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "owner", workspace: "ws1", device: "d1", home: true, lock_base: None, lock_proof: None }
+      let hdrs = "{\"stillfail-lang\":\"en\"}"
+      // Verify the sessions actor stays responsive on a synchronous actor route (GET /tools/access,
+      // independent of background list-index builders or external CLI probes) while EmptyWorkspace runs on WaitPool.
+      let ping = host_mesh::MemberAsk::new(viewer, "GET", "/tools/access", hdrs, "", 900L, plane2)
+      let _ = mq.put(host_mesh::MemberNote::Asked(ping))
+      w7b_wake_mesh(mq_wid)
+      match ssr_await_member_told(plane2, 900L) {
+        Some((st_code, _)) if st_code == 200 => ()
+        Some((st_code, b)) => return Err("phase 2 GET /tools/access returned " + st_code.to_string() + ": " + b)
+        None => return Err("phase 2 GET /tools/access timed out")
+      }
+      // Event-driven wait for exp-packed EmptyWorkspace completion (no polling or race with worker speed).
+      let mut got_exp = false
+      for _ in 0..<8 {
+        match empty_done.recv_timeout(15000L) {
+          Ok(Some(k)) if k == "exp-packed" => { got_exp = true; break }
+          Ok(Some(_)) => continue
+          _ => break
+        }
+      }
+      if !got_exp {
+        return Err("async WaitPool expire_archived_workspaces did not signal completion for exp-packed")
+      }
+      if fs_exists(w, exp_room + "/workspace.tar.zst") || fs_exists(w, ws_exp + "/scratch.txt") || fs_exists(w, exp_room + "/cold") {
+        return Err("async WaitPool expire_archived_workspaces did not empty exp-packed")
+      }
+      if fs_read(w, ws_exp + "/uploads/keep-async.txt").unwrap_or("") != "keep-async" {
+        return Err("async WaitPool expire_archived_workspaces did not preserve uploads/keep-async.txt")
+      }
+      Ok(())
+    })()
+    empty_done.close()
+    host_runtime::cancel(stop_actor2)
+    req_box2.stop()
+    host_sessions::wake()
+    let _ = outcome2.send(res2)
+  })
+  match outcome2.try_recv() {
+    Ok(Some(r)) => r
+    _ => Err("expire_archived phase 2 scope produced no outcome")
+  }
+}
+
+// 2) empty_workspace (packed & unpacked), relieve_repos_now low-water stop,
+//    clean_dedicated_caches real OS flock protection, and host_upkeep::run_repo_packs_upkeep wiring.
+fn test_empty_workspace_relieve_low_water_and_real_os_flock(w : World, base : String) -> Result[Unit, String] {
+  if station_sys::os_name() == "win32" { return Ok(()) }
+  let root = base + "/rs-upkeep"
+  let data = root + "/data"
+  let remotes = root + "/remotes"
+  let home_dir = root + "/home"
+  let _ = fs_mkdir_p(w, data)
+  let _ = fs_mkdir_p(w, remotes)
+  let _ = fs_mkdir_p(w, home_dir)
+
+  // A) empty_workspace for packed and unpacked rooms: preserves uploads/ (from archive & workspace.retiring) while removing worktrees & scratch.
+  let repo = rs_init_repo(w, data + "/repos/r")?
+  let room_packed = data + "/sessions/cl/packed"
+  let ws_packed = room_packed + "/workspace"
+  let _ = fs_mkdir_p(w, ws_packed + "/uploads")
+  let _ = fs_write(w, ws_packed + "/uploads/from-archive.txt", "keep-packed")
+  let _ = fs_write(w, ws_packed + "/scratch.txt", "drop-me")
+  let _ = rs_git(w, repo, ["worktree", "add", "-q", "-b", "b-packed", ws_packed + "/wt-packed"])?
+  let _ = host_upkeep::pack_workspace(w, host_runtime::CancelToken::new(), data, ws_packed, fn() -> Bool { true })?
+  if !fs_exists(w, repo + "/.git/worktrees/wt-packed/locked") { return Err("packed worktree lock missing") }
+  let _ = fs_mkdir_p(w, room_packed + "/workspace.retiring/uploads")
+  let _ = fs_write(w, room_packed + "/workspace.retiring/uploads/from-retiring.txt", "keep-retiring")
+  host_upkeep::empty_workspace(w, host_runtime::CancelToken::new(), data, room_packed)?
+  if fs_exists(w, repo + "/.git/worktrees/wt-packed") { return Err("packed worktree registration not removed by empty_workspace") }
+  if fs_exists(w, room_packed + "/workspace.tar.zst") || fs_exists(w, room_packed + "/workspace.retiring") || fs_exists(w, ws_packed + "/scratch.txt") {
+    return Err("packed archive, retiring dir, or scratch file survived empty_workspace")
+  }
+  if fs_read(w, ws_packed + "/uploads/from-archive.txt").unwrap_or("") != "keep-packed" || fs_read(w, ws_packed + "/uploads/from-retiring.txt").unwrap_or("") != "keep-retiring" {
+    return Err("packed empty_workspace did not preserve uploads/ from archive and workspace.retiring")
+  }
+
+  let room_live = data + "/sessions/cl/live"
+  let ws_live = room_live + "/workspace"
+  let _ = fs_mkdir_p(w, ws_live + "/uploads")
+  let _ = fs_write(w, ws_live + "/uploads/keep-live.txt", "keep-live")
+  let _ = fs_write(w, ws_live + "/scratch.txt", "drop-live")
+  let _ = rs_git(w, repo, ["worktree", "add", "-q", "-b", "b-live", ws_live + "/wt-live"])?
+  host_upkeep::empty_workspace(w, host_runtime::CancelToken::new(), data, room_live)?
+  if fs_exists(w, repo + "/.git/worktrees/wt-live") || fs_exists(w, ws_live + "/scratch.txt") {
+    return Err("unpacked worktree registration or scratch not removed by empty_workspace")
+  }
+  if fs_read(w, ws_live + "/uploads/keep-live.txt").unwrap_or("") != "keep-live" {
+    return Err("unpacked empty_workspace did not preserve uploads/")
+  }
+
+  // B) relieve_repos_now oldest-first & stops at low-water mark (reclaim-storage.test.ts:382).
+  let rel_data = root + "/rel-data"
+  let _ = fs_mkdir_p(w, rel_data + "/repos")
+  let st = match station_store::Store::open(rel_data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+  let now = 1800000000000L
+  let older_ms = now - 23L * 86400000L
+  let old_ms = now - 13L * 86400000L
+  let e1 = rs_init_repo(w, rel_data + "/repos/eligible-oldest", remote_bare=remotes + "/e1.git", remote_url="https://github.com/example/e1.git")?
+  let e2 = rs_init_repo(w, rel_data + "/repos/eligible-second", remote_bare=remotes + "/e2.git", remote_url="https://github.com/example/e2.git")?
+  let unp = rs_init_repo(w, rel_data + "/repos/unpushed", remote_bare=remotes + "/unp.git", remote_url="https://github.com/example/unp.git")?
+  let _ = fs_write(w, unp + "/local.txt", "unpushed\n")
+  let _ = rs_git(w, unp, ["add", "local.txt"])?
+  let _ = rs_git(w, unp, ["commit", "-q", "-m", "local only"])?
+  rs_set_repo_mtime(w, e1, older_ms)?
+  rs_set_repo_mtime(w, e2, old_ms)?
+  rs_set_repo_mtime(w, unp, older_ms)?
+  let low = 1000000000L
+  let removed = host_upkeep::relieve_repos_now(
+    w,
+    host_runtime::CancelToken::new(),
+    st.db,
+    rel_data,
+    now,
+    low,
+    free_probe=Some(fn() -> Option[Int64] {
+      // Once eligible-oldest is gone, free disk rises >= low so relieve_repos_now stops before eligible-second.
+      if fs_exists(w, e1) { Some(low - 1L) } else { Some(low) }
+    }),
+  )?
+  st.close()
+  if removed.length() != 1 || removed[0] != "eligible-oldest" {
+    return Err("relieve_repos_now low-water stop expected [eligible-oldest], got " + removed.length().to_string())
+  }
+  if fs_exists(w, e1) || !fs_exists(w, e2) || !fs_exists(w, unp) {
+    return Err("relieve_repos_now low-water preservation mismatch")
+  }
+
+  // C) clean_dedicated_caches real OS flock protection (reclaim-storage.test.ts:713).
+  let u_idle = "aa0123456789abcdef0123456789abcdef012345"
+  let u_locked = "aa11111111111111111111111111111111111111"
+  let bucket_aa = home_dir + "/stillfail-ci/mbui/mbc/aa"
+  let _ = fs_mkdir_p(w, bucket_aa + "/" + u_idle)
+  let _ = fs_mkdir_p(w, bucket_aa + "/" + u_locked)
+  let _ = fs_write(w, bucket_aa + "/" + u_idle + "/obj", "idle-payload")
+  let _ = fs_write(w, bucket_aa + "/" + u_locked + "/obj", "locked-payload")
+  let idle_lock = bucket_aa + "/" + u_idle + ".lock"
+  let held_lock = bucket_aa + "/" + u_locked + ".lock"
+  let _ = fs_write(w, idle_lock, "")
+  let _ = fs_write(w, held_lock, "")
+  let old_mbc_ms = now - station_jobs::MBC_IDLE_OK_MS - 3600000L
+  rs_set_mtime(w, bucket_aa + "/" + u_idle, old_mbc_ms)?
+  rs_set_mtime(w, idle_lock, old_mbc_ms)?
+  rs_set_mtime(w, bucket_aa + "/" + u_locked, old_mbc_ms)?
+  rs_set_mtime(w, held_lock, old_mbc_ms)?
+
+  let idle_target = home_dir + "/.cache/idle-target"
+  let pion_cas = home_dir + "/.cache/pion/cas"
+  let _ = fs_mkdir_p(w, idle_target)
+  let _ = fs_mkdir_p(w, pion_cas)
+  let _ = fs_write(w, pion_cas + "/index.tsv", "entry\n")
+
+  let ready_fifo = root + "/flock_ready.fifo"
+  let done_fifo = root + "/flock_done.fifo"
+  let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["mkfifo", ready_fifo, done_fifo], 5000)?
+  let py_lock =
+  "import fcntl, sys\n" +
+  "f = open(sys.argv[1], 'r+')\n" +
+  "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n" +
+  "open(sys.argv[2], 'w').write('locked\\n')\n" +
+  "open(sys.argv[3], 'r').read()\n" +
+  "fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n"
+  let mut flock_err : Option[String] = None
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["python3", "-c", py_lock, held_lock, ready_fifo, done_fifo], 15000)
+    })
+    let _ = fs_read(w, ready_fifo)
+    let sys_ports = station_jobs::sys_dedicated_cache_ports()
+    let ports = station_jobs::DedicatedCachePorts::{ ..sys_ports, homedir: fn() -> Option[String] { Some(home_dir) } }
+    let fs = station_jobs::sys_fs()
+    let no_gain : Array[Int64] = [0L]
+
+    let run_ded = fn(is_dedicated : Bool) -> Int {
+      match station_jobs::begin_dedicated_mbc_cursor(fs, data, is_dedicated, "low", now, no_gain, ports) {
+        None => 0
+        Some(cur) => {
+          let mut removed_n = 0
+          while true {
+            match station_jobs::step_dedicated_mbc_cursor(fs, data, cur, no_gain) {
+              Some(res) => { removed_n = res.mbc_units_removed; break }
+              None => ()
+            }
+          }
+          removed_n
+        }
+      }
+    }
+
+    // 1. personal role: strictly 0 deletions.
+    let r_personal = run_ded(false)
+    if r_personal != 0 || !fs_exists(w, bucket_aa + "/" + u_idle) {
+      flock_err = Some("personal role touched dedicated cache")
+    } else {
+      // 2. dedicated role: evicts u_idle (preserving u_idle.lock), skips u_locked under real OS flock, preserves ~/.cache.
+      let r_ded = run_ded(true)
+      if r_ded != 1 || fs_exists(w, bucket_aa + "/" + u_idle) || !fs_exists(w, idle_lock) {
+        flock_err = Some("dedicated cache did not evict u_idle cleanly: removed=" + r_ded.to_string())
+      } else if !fs_exists(w, bucket_aa + "/" + u_locked + "/obj") {
+        flock_err = Some("real OS flock did not protect u_locked from clean_dedicated_caches")
+      } else if !fs_exists(w, idle_target) || !fs_exists(w, pion_cas + "/index.tsv") {
+        flock_err = Some("uncontracted ~/.cache dirs were touched")
+      }
+    }
+    let _ = fs_write(w, done_fifo, "go\n")
+  })
+  if let Some(e) = flock_err { return Err(e) }
+
+  // D) host_upkeep::run_repo_packs_upkeep production wiring with REAL failing git subprocess (no mock repo_git):
+  //    captures real git stderr, redacts real local path to <path>, throttles within 10m REPO_UPKEEP_EVERY_MS,
+  //    and uses real monotonic clock without holding state_lock across git execution.
+  let gc_data = root + "/gc-real"
+  let gc_repo = rs_init_repo(w, gc_data + "/repos/secretuser-repo")?
+  let gc_pack_dir = gc_repo + "/.git/objects/pack"
+  let _ = fs_mkdir_p(w, gc_pack_dir)
+  for pi in 0..<51 {
+    let _ = fs_write(w, gc_pack_dir + "/pack-" + pi.to_string() + ".pack", "")
+    let _ = fs_write(w, gc_pack_dir + "/pack-" + pi.to_string() + ".idx", "")
+  }
+  let _ = station_sys::chmod(gc_repo + "/.git", 365) // 0555: real git gc --auto fails creating gc.pid.lock with real path in stderr
+  let warns : Array[String] = []
+  let pack_state = host_upkeep::RepoPackState::new()
+  let state_lock : Mutex[Int] = Mutex::new(0)
+  let ran1 = host_upkeep::run_repo_packs_upkeep(
+    w,
+    host_runtime::CancelToken::new(),
+    pack_state,
+    gc_data,
+    now,
+    state_lock,
+    fn(m : String) -> Unit { warns.push(m) },
+  )
+  let _ = station_sys::chmod(gc_repo + "/.git", 493) // 0755 restore for cleanup
+  if !ran1 { return Err("run_repo_packs_upkeep first call should not be throttled") }
+  let warn_prefix = "git gc --auto failed in shared clone secretuser-repo: "
+  if warns.length() == 0 || !warns[0].starts_with(warn_prefix) || !(warns[0].contains("fatal:") || warns[0].contains("error:")) || !warns[0].contains("<path>") || warns[0].contains(gc_repo) || warns[0].length() > warn_prefix.length() + station_jobs::REPO_GIT_ERR_SUMMARY_MAX {
+    return Err("run_repo_packs_upkeep real git stderr redaction mismatch: " + (if warns.length() > 0 { warns[0] } else { "<none>" }))
+  }
+  let ran2 = host_upkeep::run_repo_packs_upkeep(
+    w,
+    host_runtime::CancelToken::new(),
+    pack_state,
+    gc_data,
+    now + 60000L,
+    state_lock,
+    fn(m : String) -> Unit { warns.push(m) },
+  )
+  if ran2 { return Err("run_repo_packs_upkeep should throttle within 10m REPO_UPKEEP_EVERY_MS") }
+  Ok(())
+}
+
+fn test_reclaim_storage_parity_e2e(w : World, base : String) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(base)
+  let real_base = station_sys::realpath(base).unwrap_or(base)
+  test_delete_session_worktrees_transcripts_and_usage_flush(w, real_base)?
+  test_empty_workspace_relieve_low_water_and_real_os_flock(w, real_base)?
+  Ok(())
+}
+
+fn run_q_parity_flag(w : World, base : String, flag : String) -> Option[Int] {
+  if flag == "--screen-sim-relay" {
+    return Some(match test_screen_sim_relay_parity_e2e(w, base) {
+      Ok(_) => { io_println(w, "PASS: screen_sim_relay_parity_e2e"); 0 }
+      Err(e) => fail(w, e)
+    })
+  }
+  if flag == "--reclaim-storage" {
+    return Some(match test_reclaim_storage_parity_e2e(w, base) {
+      Ok(_) => { io_println(w, "PASS: reclaim_storage_parity_e2e"); 0 }
+      Err(e) => fail(w, e)
+    })
+  }
+  if flag == "--browser-farview-computer" {
+    if let Err(e) = test_computer_browser_parity_e2e(w, base) { return Some(fail(w, e)) }
+    io_println(w, "PASS: computer_browser_parity_e2e")
+    if let Err(e) = test_chrome_computer_parity_e2e(w, base) { return Some(fail(w, e)) }
+    io_println(w, "PASS: chrome_computer_parity_e2e")
+    if let Err(e) = test_farview_screen_bridge_and_lifecycle_e2e(w, base) { return Some(fail(w, e)) }
+    io_println(w, "PASS: farview_screen_bridge_and_lifecycle_e2e")
+    return Some(0)
+  }
+  if flag == "--screens-parity" {
+    return Some(match test_screens_parity_live_e2e(w, base) {
+      Ok(_) => { io_println(w, "PASS: screens_parity_live_e2e"); 0 }
+      Err(e) => fail(w, e)
+    })
+  }
+  if flag == "--x11-desktop-e2e" {
+    return Some(match test_x11_desktop_parity_e2e(w, base, require_tools=true) {
+      Ok(true) => { io_println(w, "PASS: x11_desktop_parity_e2e"); 0 }
+      Ok(false) => { io_println(w, "SKIP: x11_desktop_parity_e2e (non-linux)"); 0 }
+      Err(e) => fail(w, e)
+    })
+  }
+  None
+}
+
+fn run_q_parity_all(w : World, base : String) -> Result[Unit, String] {
+  test_screen_sim_relay_parity_e2e(w, base)?
+  io_println(w, "PASS: screen_sim_relay_parity_e2e")
+  test_reclaim_storage_parity_e2e(w, base)?
+  io_println(w, "PASS: reclaim_storage_parity_e2e")
+  test_computer_browser_parity_e2e(w, base)?
+  io_println(w, "PASS: computer_browser_parity_e2e")
+  test_chrome_computer_parity_e2e(w, base)?
+  io_println(w, "PASS: chrome_computer_parity_e2e")
+  test_farview_screen_bridge_and_lifecycle_e2e(w, base)?
+  io_println(w, "PASS: farview_screen_bridge_and_lifecycle_e2e")
+  test_screens_parity_live_e2e(w, base)?
+  io_println(w, "PASS: screens_parity_live_e2e")
+  if test_x11_desktop_parity_e2e(w, base)? {
+    io_println(w, "PASS: x11_desktop_parity_e2e")
+  } else {
+    io_println(w, "SKIP: x11_desktop_parity_e2e (Xvfb/ffmpeg/xdotool not all installed)")
+  }
+  Ok(())
+}

@@ -4,7 +4,7 @@
 //
 // Written with its members in this order, an absent one left out (never `null`); `args` in the order the en template
 // names its placeholders. A code is valid only whole: `key` is a `station.` key of the station catalog
-// (client/i18n/catalog/<lang>/station.json), `args` names exactly that key's en placeholders, each a string of at most
+// (client/i18n/catalog/<lang>/station.json or station.refused.json), `args` names exactly that key's en placeholders, each a string of at most
 // 4,000 UTF-16 units, a finite number, a `{list}` of at most 100 strings, or a code itself (at most 4 deep, valid by the
 // same rules). A client given one that is not says the station's text as before.
 //

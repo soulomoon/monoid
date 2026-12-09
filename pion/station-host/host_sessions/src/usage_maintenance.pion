@@ -1,0 +1,284 @@
+// Background usage index recovery, dirty draining, bounded backfill, and legacy retirement.
+// Mirrors Node `station/src/usage/module.ts` (`retireAfterPrevious`, `drainUsageChatDirty`)
+// and `run_remote_runs_backfill` in `member_reads.pion`:
+// - Preserves non-blocking hot handover when a former writer still holds `BEGIN IMMEDIATE`.
+// - Retries DDL install on `SQLITE_BUSY` until the former writer releases the lock.
+// - Installs compact usage and drops retired per-call triggers (`stop_usage_indexes`) so main
+//   calls add zero extra WAL pages compared to subagent calls.
+// - Drains `usage_chat_dirty`, backfills `usage_chat_stats` and `usage_compactions`, frees
+//   retired usage tables, backfills historical 15-minute quarters, and notifies readers.
+
+import "builders_core"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+struct UsageMaintSlot {
+  woken : AtomicInt
+  stop : host_runtime::CancelToken
+}
+
+let USAGE_MAINT_SLOT : Mutex[Array[UsageMaintSlot]] = Mutex::new([])
+
+fn set_usage_maint_slot(slot : Option[UsageMaintSlot]) -> Unit {
+  let cur = USAGE_MAINT_SLOT.lock()
+  cur.clear()
+  match slot {
+    Some(s) => cur.push(s)
+    None => ()
+  }
+  USAGE_MAINT_SLOT.unlock()
+}
+
+/// Wake the background usage maintenance worker (e.g. after workspace/session moves dirty chat stats).
+/// Strictly lock-free (`AtomicInt`), so callers can never block or deadlock.
+pub fn enqueue_usage_maintenance() -> Unit {
+  let cur = USAGE_MAINT_SLOT.lock()
+  let slot = if cur.length() > 0 { Some(cur[0]) } else { None }
+  USAGE_MAINT_SLOT.unlock()
+  match slot {
+    Some(s) => {
+      let _ = s.woken.fetch_add(1)
+    }
+    None => ()
+  }
+}
+
+/// Stop the active usage maintenance worker on station shutdown.
+pub fn stop_usage_maintenance() -> Unit {
+  let cur = USAGE_MAINT_SLOT.lock()
+  let slot = if cur.length() > 0 { Some(cur[0]) } else { None }
+  cur.clear()
+  USAGE_MAINT_SLOT.unlock()
+  match slot {
+    Some(s) => host_runtime::cancel(s.stop)
+    None => ()
+  }
+}
+
+let MAINT_RETIRED_TABLES_WHERE : String = "(name = 'usage_detail' OR name GLOB 'usage_detail_*' OR name = 'usage_main_calls' OR name = 'usage_minute' OR name IN ('usage_minute_all', 'usage_minute_seen', 'usage_minute_sessions') OR name IN ('usage_day_quarters', 'usage_quarters') OR name = 'usage_compact' OR name GLOB 'usage_compact_*' OR name GLOB 'usage_summary_*' OR name = 'usage_history' OR name GLOB 'usage_history_*' OR name = 'usage_retired_detail')"
+
+let MAINT_RETIRED_TRIGGERS_WHERE : String = "(name GLOB 'usage_detail_*' OR name GLOB 'usage_daily_detail_*' OR name GLOB 'usage_main_calls_*' OR name = 'usage_compactions_add' OR name GLOB 'usage_minute_*' OR name GLOB 'usage_quarters_*' OR name GLOB 'usage_compact_*' OR name GLOB 'usage_summary_*' OR name GLOB 'usage_history_*')"
+
+fn usage_maint_install_all(db : sql_db::Db, now_ms : Int64) -> Result[Bool, sql_db::SqlError] {
+  let has_retired_triggers = db.first(
+    "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND " + MAINT_RETIRED_TRIGGERS_WHERE + " LIMIT 1",
+    [],
+  )?.is_some()
+  let had_all = db.has_schema("table", "card_outcomes")? &&
+  db.has_schema("table", "usage_chat_progress")? &&
+  db.has_schema("table", "usage_contexts")? &&
+  db.has_schema("table", "usage_totals")? &&
+  db.has_schema("table", "usage_15m_meta")? &&
+  db.has_schema("table", "usage_files_session_meta")? &&
+  station_store::has_compact_usage(db)? &&
+  !has_retired_triggers
+  if had_all {
+    return Ok(false)
+  }
+  station_store::install_usage_15m(db, now_ms)?
+  station_store::install_usage_files_session(db)?
+  station_store::install_card_outcomes(db)?
+  station_store::install_usage_chat_stats(db)?
+  station_store::install_incremental_usage_totals(db)?
+  station_store::install_usage_compactions(db)?
+  match station_store::install_compact_usage(db) {
+    Ok(_) => ()
+    Err(e) => if sql_db::is_busy(e) { return Err(e) }
+  }
+  station_store::stop_usage_indexes(db)?
+  Ok(true)
+}
+
+fn usage_files_session_needs_backfill(db : sql_db::Db) -> Bool {
+  match station_store::usage_files_session_ready(db) {
+    Ok(ready) => !ready
+    Err(_) => false
+  }
+}
+
+fn usage_chat_needs_backfill(db : sql_db::Db) -> Bool {
+  match db.first("SELECT done FROM usage_chat_progress WHERE id = 1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "done") { Num(v, _) => v == 0.0; _ => true }
+    _ => false
+  }
+}
+
+fn has_retired_usage_tables(db : sql_db::Db) -> Bool {
+  match db.first("SELECT 1 FROM sqlite_master WHERE type = 'table' AND " + MAINT_RETIRED_TABLES_WHERE + " LIMIT 1", []) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn needs_usage_15m_fill(db : sql_db::Db) -> Bool {
+  match db.first("SELECT since FROM usage_15m_meta WHERE id = 1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "since") { Num(_, _) => true; _ => false }
+    _ => false
+  }
+}
+
+fn usage_maint_step_busy(e : builders_core::StepError) -> Bool {
+  match e {
+    Sql(se) => sql_db::is_busy(se)
+    _ => false
+  }
+}
+
+/// Single-pass, cancellable, busy-tolerant usage maintenance loop:
+/// 1. Idempotently installs usage_15m + all usage tables/triggers + compact usage + stops retired triggers.
+/// 2. Drains `usage_chat_dirty` in bounded 32-row batches.
+/// 3. Backfills `usage_chat_stats` (and `usage_compactions` only if not replaced by compact usage).
+/// 4. Drops retired usage tables and backfills historical `usage_15m` quarters in 256-row batches.
+/// 5. Invokes `on_ready` when summaries/quarters become ready or updated.
+pub fn usage_maintenance_loop(
+  db : sql_db::Db,
+  token : host_runtime::CancelToken,
+  on_busy : () -> Unit,
+  on_ready : () -> Unit,
+  now_ms : Int64 = 0L,
+) -> Unit {
+  let mut changed = false
+  while !host_runtime::cancelled(token) {
+    match usage_maint_install_all(db, now_ms) {
+      Ok(installed_new) => {
+        if installed_new { changed = true }
+        break
+      }
+      Err(e) => if sql_db::is_busy(e) { on_busy() } else { return }
+    }
+  }
+  if host_runtime::cancelled(token) {
+    return
+  }
+  // 1. Drain any pending usage_chat_dirty rows (read-only pre-check avoids write lock when empty).
+  if has_usage_chat_dirty(db) {
+    while !host_runtime::cancelled(token) {
+      match station_store::drain_usage_chat_dirty(db, limit=32) {
+        Ok((true, n)) => {
+          if n > 0 { changed = true }
+          break
+        }
+        Ok((false, n)) => {
+          if n > 0 { changed = true }
+        }
+        Err(e) => if sql_db::is_busy(e) { on_busy() } else { break }
+      }
+    }
+  }
+  // 2. Backfill historical chat/card statistics in bounded batches (read-only pre-check).
+  if usage_chat_needs_backfill(db) {
+    while !host_runtime::cancelled(token) {
+      match station_store::backfill_usage_chat_stats(db, limit=32) {
+        Ok((true, n)) => {
+          if n > 0 { changed = true }
+          break
+        }
+        Ok((false, n)) => {
+          if n > 0 { changed = true }
+        }
+        Err(e) => if sql_db::is_busy(e) { on_busy() } else { break }
+      }
+    }
+  }
+  // 3. Backfill compaction events only when compact usage has NOT replaced usage_main_calls.
+  let skip_compactions = match station_store::has_compact_usage(db) { Ok(b) => b; Err(_) => false }
+  if !skip_compactions {
+    while !host_runtime::cancelled(token) {
+      match station_store::backfill_usage_compactions(db, limit=32) {
+        Ok((true, _)) => break
+        Ok((false, _)) => ()
+        Err(e) => if sql_db::is_busy(e) { on_busy() } else { break }
+      }
+    }
+  }
+  // 4. Free retired usage tables (e.g. usage_main_calls) in bounded PK batches (read-only pre-check).
+  if has_retired_usage_tables(db) {
+    while !host_runtime::cancelled(token) {
+      match builders_core::usage_retire_drop_step(db, batch=256) {
+        Ok(true) => break
+        Ok(false) => { changed = true }
+        Err(e) => if usage_maint_step_busy(e) { on_busy() } else { break }
+      }
+    }
+  }
+  // 5. Backfill historical 15-minute quarters from pre-15m usage rows (read-only pre-check).
+  if needs_usage_15m_fill(db) {
+    while !host_runtime::cancelled(token) {
+      match builders_core::usage_retire_fill_step(db, batch=256) {
+        Ok(true) => break
+        Ok(false) => { changed = true }
+        Err(e) => if usage_maint_step_busy(e) { on_busy() } else { break }
+      }
+    }
+  }
+  // 6. Backfill usage_files_by_session lookup table in bounded 64-row batches (read-only pre-check).
+  if usage_files_session_needs_backfill(db) {
+    while !host_runtime::cancelled(token) {
+      match station_store::backfill_usage_files_session_step(db, limit=64) {
+        Ok((true, _)) => break
+        Ok((false, _)) => ()
+        Err(e) => if sql_db::is_busy(e) { on_busy() } else { break }
+      }
+    }
+  }
+  if !host_runtime::cancelled(token) && changed {
+    on_ready()
+  }
+}
+
+fn has_usage_chat_dirty(db : sql_db::Db) -> Bool {
+  match db.first("SELECT 1 FROM usage_chat_dirty LIMIT 1", []) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+/// Cancellable background worker spawned by `host_main` alongside `run_remote_runs_backfill`.
+pub fn run_usage_maintenance(
+  w : World,
+  db_path : String,
+  token : host_runtime::CancelToken,
+  on_ready : () -> Unit,
+) -> Unit {
+  if host_runtime::cancelled(token) { return }
+  let db = match sql_db::Db::attach(db_path, wait_ms=250) {
+    Ok(d) => d
+    Err(_) => return
+  }
+  let slot = UsageMaintSlot::{
+    woken: AtomicInt::new(0),
+    stop: host_runtime::CancelToken::new(),
+  }
+  set_usage_maint_slot(Some(slot))
+  let on_busy = fn() -> Unit { sleep_ms(w, 100) }
+  usage_maintenance_loop(db, token, on_busy, on_ready, now_ms=clock_now_ms(w))
+  // Watch for subsequent runtime dirty writes (both in-process `enqueue_usage_maintenance`
+  // wakes and external SQLite `sessions.ws` updates) without holding write locks when idle.
+  // Always consume pending wake signals on every cycle.
+  while !host_runtime::cancelled(token) && !host_runtime::cancelled(slot.stop) {
+    slot.woken.store(0)
+    if has_usage_chat_dirty(db) {
+      let mut drained = false
+      while !host_runtime::cancelled(token) && !host_runtime::cancelled(slot.stop) {
+        match station_store::drain_usage_chat_dirty(db, limit=32) {
+          Ok((true, n)) => {
+            if n > 0 { drained = true }
+            break
+          }
+          Ok((false, n)) => {
+            if n > 0 { drained = true }
+          }
+          Err(e) => if sql_db::is_busy(e) { on_busy() } else { break }
+        }
+      }
+      if drained && !host_runtime::cancelled(token) {
+        on_ready()
+      }
+    } else {
+      sleep_ms(w, 200)
+    }
+  }
+  set_usage_maint_slot(None)
+  db.close()
+}

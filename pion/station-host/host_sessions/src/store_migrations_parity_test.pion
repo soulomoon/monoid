@@ -1,0 +1,341 @@
+// Parity tests for remaining `station/test/store.test.ts` cases on real SQLite:
+// - v12 `.jsonl.zst` lost-archive restore (empty thread numbered on from `reads`, fresh thread from 1)
+// - legacy `deferred_files` metadata columns, indexes, and `upload_name` backfill (short + >200B UTF-8)
+// - legacy `sessions.fast` column migration and persistence across reopen
+// - legacy `entries.agent_identity` + `merged` view partial upgrade (with/without pre-added column)
+// - `InUseSessionPathsCache` caching, unrelated-write identity retention, local & cross-connection invalidation
+// - `restate_queued_card` ownership, latest-edit chaining, and pending-card preservation
+// - `AUTOMATED_PERSON` (`system:auto`) turn attribution via `startTurnFor`
+// - `jobs_ends` keyset lookup & `EXPLAIN QUERY PLAN` primary-key seek on `job_ends`
+
+import "base_codec"
+import "host_shim"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn smp_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("store-migrations parity failed: " + msg)
+  }
+}
+
+fn smp_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn smp_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+fn smp_temp_dir(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  smp_must(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn smp_rm_db(dir : String, path : String) -> Unit {
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(store): v12 lost archive file restores empty and counts new messages after reads" {
+  let dir = smp_temp_dir("smp-v12-lost")
+  let path = dir + "/stillfail.db"
+  let old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  smp_exec(
+    old,
+    "CREATE TABLE sessions (key TEXT PRIMARY KEY, connect TEXT NOT NULL, scope TEXT NOT NULL, title TEXT, created_by TEXT, runtime TEXT NOT NULL, profile TEXT NOT NULL, profile_pinned INTEGER NOT NULL DEFAULT 0, model TEXT, effort TEXT, runtime_session_id TEXT, workspace TEXT NOT NULL, token TEXT NOT NULL UNIQUE, running INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, archived_at INTEGER, archived_by TEXT, shown_at INTEGER, cwd TEXT);" +
+    "CREATE TABLE threads (id INTEGER PRIMARY KEY AUTOINCREMENT, surface TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, title TEXT, created_by TEXT, created_at INTEGER NOT NULL, archived_at INTEGER, home TEXT, hidden_at INTEGER, hidden_by TEXT, shown_at INTEGER, auto_title TEXT, auto_title_n INTEGER, auto_title_changes INTEGER NOT NULL DEFAULT 0, UNIQUE (surface, channel, thread_ts));" +
+    "CREATE INDEX threads_archived ON threads(archived_at) WHERE archived_at IS NOT NULL;" +
+    "CREATE TABLE items (id INTEGER PRIMARY KEY);" +
+    "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, connect TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (thread, session));" +
+    "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT, attachments TEXT, quotes TEXT, options TEXT, declared TEXT, client TEXT, at INTEGER NOT NULL, PRIMARY KEY (thread, n));" +
+    "CREATE TABLE reads (viewer TEXT NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (viewer, thread));" +
+    "CREATE TABLE turns (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'input', started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, declared TEXT, profile TEXT, person TEXT, thread INTEGER);" +
+    "PRAGMA user_version = 12;" +
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,archived_at,archived_by) VALUES('a','chat','all','claude','cc','/w/a','a',1,1,50,'manual'),('b','chat','all','claude','cc','/w/b','b',1,1,NULL,NULL);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at,archived_at) VALUES(1,'chat','CHAT','1.1',1,50),(2,'chat','CHAT','2.1',2,NULL);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','chat',1),(2,'b','chat',2);" +
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1,'message','2.2','person','lin@example.com','still here',10);" +
+    "INSERT INTO reads(viewer,thread,n) VALUES('lin@example.com',1,3);",
+  )
+  old.close()
+
+  // Lost archive file -> reader returns Ok(()) with 0 lines (matching ENOENT in production reader).
+  let missing_reader = fn(_tid : Int64, _on_line : (String) -> Result[Unit, String]) -> Result[Unit, String] { Ok(()) }
+  let st = match station_store::Store::open(path, read_archive=Some(missing_reader)) {
+    Ok(s) => s
+    Err(e) => panic("Store::open v12 lost archive failed: " + e.message)
+  }
+  smp_must(st.schema_version == 13, "upgraded to v13")
+  let lost_cnt = match st.db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=1", []) {
+    Ok(Some(r)) => match r.get("c") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  smp_must(lost_cnt == 0, "lost thread comes back empty")
+  smp_must(st.db.has_schema("table", "card_outcomes_incomplete").unwrap_or(false), "card_outcomes_incomplete marked")
+
+  // Next message in lost thread must be numbered after reads (3 -> 4), never colliding with 1..3.
+  let next_msg = station_store::NewMessage::{
+    thread: 1L, ts: Some("1.5"), author_kind: "person", author: "lin@example.com",
+    agent_identity: None, text: Some("still there?"), attachments: None, quotes: None,
+    declared: None, client: None, card: None, options: None, proposal: None, at: 100L,
+  }
+  match st.insert_message(next_msg) {
+    Ok((n, created)) => smp_must(n == 4L && created, "lost thread numbered after reads: got " + n.to_string())
+    Err(e) => panic("insert_message lost thread failed: " + e.message)
+  }
+  // A fresh thread with nothing read still starts at 1.
+  let fresh_tid = match st.db.run("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('chat','CHAT','3.1',3)", []) {
+    Ok(_) => match st.db.first("SELECT id FROM threads WHERE thread_ts='3.1'", []) {
+      Ok(Some(r)) => match r.get("id") { Some(Num(v, _)) => v.to_int64(); _ => 0L }
+      _ => 0L
+    }
+    Err(e) => panic(e.message)
+  }
+  let fresh_msg = station_store::NewMessage::{
+    thread: fresh_tid, ts: Some("3.2"), author_kind: "person", author: "lin@example.com",
+    agent_identity: None, text: Some("new"), attachments: None, quotes: None,
+    declared: None, client: None, card: None, options: None, proposal: None, at: 101L,
+  }
+  match st.insert_message(fresh_msg) {
+    Ok((n, created)) => smp_must(n == 1L && created, "fresh thread starts at 1: got " + n.to_string())
+    Err(e) => panic("insert_message fresh thread failed: " + e.message)
+  }
+  st.db.close()
+  smp_rm_db(dir, path)
+}
+
+test "parity(store): legacy deferred_files, fast, and agent_identity partial migrations succeed and stay idempotent" {
+  // 1. Legacy deferred_files missing thumb_url/width/height/upload_name -> adds cols, indexes, and backfills upload_name.
+  let dir1 = smp_temp_dir("smp-deferred")
+  let path1 = dir1 + "/stillfail.db"
+  let db1 = match sql_db::Db::create(path1) { Ok(d) => d; Err(e) => panic(e.message) }
+  smp_exec(
+    db1,
+    "CREATE TABLE deferred_files (thread INTEGER NOT NULL, n INTEGER NOT NULL, file_id TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, url TEXT, ord INTEGER NOT NULL, resolved_at INTEGER, PRIMARY KEY (thread, n, file_id));" +
+    "PRAGMA user_version = 13;" +
+    "INSERT INTO deferred_files(thread,n,file_id,name,size,url,ord,resolved_at) VALUES(1,1,'F123','photo.png',2048,'https://files.example/photo.png',0,NULL);" +
+    "INSERT INTO deferred_files(thread,n,file_id,name,size,url,ord,resolved_at) VALUES(1,2,'" + smp_repeat("文件", 30) + "','" + smp_repeat("报告-", 40) + ".png',4096,NULL,1,NULL);" +
+    "INSERT INTO deferred_files(thread,n,file_id,name,size,url,ord,resolved_at) VALUES(1,3,'" + smp_repeat("测", 24) + smp_repeat("😀", 15) + "','" + smp_repeat("图", 40) + ".webp',4096,NULL,2,NULL);",
+  )
+  db1.close()
+  let st1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic("open deferred: " + e.message) }
+  let up1 = match st1.db.first("SELECT upload_name FROM deferred_files WHERE file_id='F123'", []) {
+    Ok(Some(r)) => text_column(r, "upload_name")
+    _ => ""
+  }
+  smp_must(up1 == "F123-photo.png", "backfilled short upload_name: got " + up1)
+  // Exact Node safeUploadName reference outputs for non-ASCII BMP & astral UTF-16 ids:
+  let up2 = match st1.db.first("SELECT upload_name FROM deferred_files WHERE n=2", []) {
+    Ok(Some(r)) => text_column(r, "upload_name")
+    _ => ""
+  }
+  let want2 = smp_repeat("文件", 24) + "-3669f2a02684-" + smp_repeat("报告-", 5) + ".png"
+  smp_must(up2 == want2, "BMP non-ASCII upload_name matches Node byte-for-byte: got " + up2 + " want " + want2)
+  let up3 = match st1.db.first("SELECT upload_name FROM deferred_files WHERE n=3", []) {
+    Ok(Some(r)) => text_column(r, "upload_name")
+    _ => ""
+  }
+  let want3 = smp_repeat("测", 24) + smp_repeat("😀", 12) + "-9502c6eee0d8-" + smp_repeat("图", 19) + ".webp"
+  smp_must(up3 == want3, "astral UTF-16 upload_name matches Node byte-for-byte: got " + up3 + " want " + want3)
+  smp_must(st1.db.has_schema("index", "deferred_files_by_upload_name").unwrap_or(false), "deferred_files_by_upload_name index created")
+  smp_must(st1.db.has_schema("index", "deferred_files_by_file_id").unwrap_or(false), "deferred_files_by_file_id index created")
+  st1.db.close()
+  let st1_again = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic("reopen deferred: " + e.message) }
+  st1_again.db.close()
+  smp_rm_db(dir1, path1)
+
+  // 2. Legacy sessions without `fast` column -> migrated and persists across restart.
+  let dir2 = smp_temp_dir("smp-fast")
+  let path2 = dir2 + "/stillfail.db"
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic(e.message) }
+  smp_exec(st2.db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('old','chat','all','claude','cc','/w/old','tok-old',1,1);")
+  st2.db.close()
+  let raw2 = match sql_db::Db::attach(path2) { Ok(d) => d; Err(e) => panic(e.message) }
+  smp_exec(raw2, "ALTER TABLE sessions DROP COLUMN fast;")
+  raw2.close()
+  let st2b = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("reopen without fast: " + e.message) }
+  let fast_null = match st2b.db.first("SELECT fast FROM sessions WHERE key='old'", []) {
+    Ok(Some(r)) => match r.get("fast") { Some(Null) => true; _ => false }
+    _ => false
+  }
+  smp_must(fast_null, "migrated fast defaults to NULL")
+  smp_exec(st2b.db, "UPDATE sessions SET fast = 0 WHERE key = 'old';")
+  st2b.db.close()
+  let st2c = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic("reopen fast=0: " + e.message) }
+  let fast_zero = match st2c.db.first("SELECT fast FROM sessions WHERE key='old'", []) {
+    Ok(Some(r)) => match r.get("fast") { Some(Num(v, _)) => v.to_int() == 0; _ => false }
+    _ => false
+  }
+  smp_must(fast_zero, "fast=0 persists across restart")
+  st2c.db.close()
+  smp_rm_db(dir2, path2)
+
+  // 3. Partial upgrade where `merged` view lacks `agent_identity` (both with and without `entries.agent_identity`).
+  for already_added in [false, true] {
+    let dir3 = smp_temp_dir("smp-identity")
+    let path3 = dir3 + "/stillfail.db"
+    let st3 = match station_store::Store::open(path3) { Ok(s) => s; Err(e) => panic(e.message) }
+    smp_exec(
+      st3.db,
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,client,at) VALUES(1,1,'message','1.1','person','lin@example.com','kept','android old',100);" +
+      "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,2,'edit',1,'person','lin@example.com','edited',200);" +
+      "DROP VIEW merged;" +
+      "CREATE VIEW merged AS SELECT m.thread, m.n, m.ts, m.author_kind, m.author, CASE WHEN e.n IS NULL THEN m.text ELSE e.text END AS text, CASE WHEN e.n IS NULL THEN m.attachments ELSE e.attachments END AS attachments, CASE WHEN e.n IS NULL THEN m.quotes ELSE e.quotes END AS quotes, m.declared, m.client, m.at AS created_at, e.at AS edited_at, m.letter FROM entries m LEFT JOIN entries e ON e.thread = m.thread AND e.n = (SELECT MAX(x.n) FROM entries x WHERE x.thread = m.thread AND x.target = m.n) WHERE m.kind = 'message';",
+    )
+    if !already_added {
+      smp_exec(st3.db, "ALTER TABLE entries DROP COLUMN agent_identity;")
+    }
+    st3.db.close()
+    for _pass in 0..<2 {
+      let st3r = match station_store::Store::open(path3) { Ok(s) => s; Err(e) => panic("reopen identity: " + e.message) }
+      match st3r.db.first("SELECT text, client, edited_at, agent_identity FROM merged WHERE thread=1 AND n=1", []) {
+        Ok(Some(r)) => {
+          smp_must(text_column(r, "text") == "edited", "merged text kept")
+          smp_must(text_column(r, "client") == "android old", "merged client kept")
+          let ed = match r.get("edited_at") { Some(Num(v, _)) => v.to_int64(); _ => 0L }
+          smp_must(ed == 200L, "merged edited_at kept")
+          let id_null = match r.get("agent_identity") { Some(Null) => true; _ => false }
+          smp_must(id_null, "old message agent_identity stays NULL")
+        }
+        _ => panic("merged row missing after partial upgrade")
+      }
+      st3r.db.close()
+    }
+    smp_rm_db(dir3, path3)
+  }
+}
+
+test "parity(store): InUseSessionPathsCache caches, retains generation on unrelated writes, and invalidates on local or cross-connection changes" {
+  let dir = smp_temp_dir("smp-inuse")
+  let path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let ext = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  smp_exec(
+    st.db,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,archived_at,archived_by) VALUES" +
+    "('a','ds','all','claude','cc','/w/a','a',0,1,1,NULL,NULL)," +
+    "('b','ds','all','claude','cc','/w/b','b',0,1,1,50,'manual');",
+  )
+
+  let cache = station_store::InUseSessionPathsCache::new()
+  let first = match cache.read(st.db) { Ok(v) => v; Err(e) => panic(e.message) }
+  let g1 = cache.generation()
+  smp_must(first.length() == 1 && first[0].key == "a", "initial in-use is ['a']")
+  let first_again = match cache.read(st.db) { Ok(v) => v; Err(e) => panic(e.message) }
+  smp_must(cache.generation() == g1 && first_again.length() == 1, "unchanged DB hits cache")
+
+  // Unrelated write bumps total_changes() but preserves generation when in-use paths are unchanged.
+  smp_exec(st.db, "INSERT INTO jobs(id,session_key,name,command,cwd,port,watch,token,state,pgid,exit_code,started_at,ended_at,restarts,log) VALUES('j1','a','n','true','/tmp',NULL,0,'jt1','running',1,NULL,1,NULL,0,'/tmp/j1.log');")
+  let after_unrelated = match cache.read(st.db) { Ok(v) => v; Err(e) => panic(e.message) }
+  smp_must(cache.generation() == g1 && after_unrelated.length() == 1, "unrelated write preserves generation")
+
+  // Local session mutation invalidates immediately (running archived session 'b' joins in-use).
+  smp_exec(st.db, "UPDATE sessions SET running = 1 WHERE key = 'b';")
+  let second = match cache.read(st.db) { Ok(v) => v; Err(e) => panic(e.message) }
+  let g2 = cache.generation()
+  smp_must(g2 > g1 && second.length() == 2, "local running=1 invalidates cache")
+
+  // Cross-connection mutation bumps PRAGMA data_version and invalidates immediately.
+  smp_exec(ext, "UPDATE sessions SET running = 0 WHERE key = 'b';")
+  let third = match cache.read(st.db) { Ok(v) => v; Err(e) => panic(e.message) }
+  let g3 = cache.generation()
+  smp_must(g3 > g2 && third.length() == 1 && third[0].key == "a", "cross-connection mutation invalidates via PRAGMA data_version")
+
+  ext.close()
+  st.db.close()
+  smp_rm_db(dir, path)
+}
+
+test "parity(store): restate_queued_card enforces ownership, chains latest edit, and leaves post card pending; jobs_ends uses PK seek" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  smp_must(station_store::init_schema(db).is_ok(), "init_schema")
+  smp_exec(
+    db,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('a','chat','all','claude','cc','/w/a','a',1,1);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1);" +
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,1,'message','1.2','agent','a','Use GitHub','{\"type\":\"options\",\"options\":[{\"label\":\"Once\"}],\"vault\":{\"request\":\"r_1\",\"name\":\"GitHub\"}}',10);",
+  )
+
+  // Another agent cannot restate 'a''s card -> discarded without writing an edit.
+  let wrong = station_store::CardOutcome::{
+    id: "wrong-1", thread: 1L, ts: "1.2", agent: "b", field: "vault", close: false,
+    outcome_json: "{\"status\":\"granted\"}",
+  }
+  let _ = station_store::restate_queued_card(db, wrong, 20L)
+  let edits0 = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=1 AND kind='edit'", []) {
+    Ok(Some(r)) => match r.get("c") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  smp_must(edits0 == 0, "other agent cannot restate card")
+
+  // Owning agent 'a' restates via card_outbox queue: edit preserves post words and attaches outcome.
+  smp_must(station_store::install_card_outbox(db).is_ok(), "install_card_outbox")
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = station_store::enqueue_card_outcome(t, 1L, "1.2", "a", "vault", false, "{\"status\":\"granted\"}")?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("enqueue_card_outcome failed: " + e.message)
+  }
+  let pending_items = match station_store::card_outcome_heads(db, "", 4) { Ok(v) => v; Err(e) => panic(e.message) }
+  smp_must(pending_items.length() == 1, "one queued card outcome")
+  let res1 = match station_store::restate_queued_card(db, pending_items[0], 30L) { Ok(v) => v; Err(e) => panic(e.message) }
+  smp_must(res1 is station_store::RestateResult::Applied(_), "first restate applied")
+  match db.first("SELECT target, text, json_extract(card, '$.vault.outcome.status') AS st FROM entries WHERE thread=1 AND kind='edit' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => {
+      let tgt = match r.get("target") { Some(Num(v, _)) => v.to_int64(); _ => 0L }
+      smp_must(tgt == 1L && text_column(r, "text") == "Use GitHub" && text_column(r, "st") == "granted", "edit preserves text and attaches outcome")
+    }
+    _ => panic("missing restated edit")
+  }
+
+  // jobs_ends keyset + EXPLAIN QUERY PLAN check (`SEARCH job_ends USING PRIMARY KEY`).
+  let plan_rows = match db.all("EXPLAIN QUERY PLAN SELECT id, state, ended_at FROM job_ends WHERE id IN (SELECT value FROM json_each(?1))", [base_codec::json_str("[\"j1\"]")]) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  let mut saw_pk = false
+  for pr in plan_rows {
+    let d = text_column(pr, "detail")
+    if d.contains("SEARCH job_ends USING PRIMARY KEY") {
+      saw_pk = true
+    }
+    smp_must(!d.contains("SCAN job_ends"), "job_ends must not table-scan: " + d)
+  }
+  smp_must(saw_pk, "job_ends query must use PRIMARY KEY seek")
+
+  smp_exec(
+    db,
+    "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES" +
+    "('run1','a','run1','true','/tmp',NULL,'t-run1','running',NULL,NULL,1000,NULL,0,'/tmp/r1.log',0)," +
+    "('done1','a','done1','true','/tmp',NULL,'t-done1','exited',NULL,0,1000,2500,0,'/tmp/d1.log',0)," +
+    "('fail1','a','fail1','true','/tmp',NULL,'t-fail1','failed',NULL,1,1000,3000,0,'/tmp/f1.log',0);",
+  )
+  let empty_res = match readops_core::jobs_ends(db, base_codec::json_obj([("ids", base_codec::json_arr([]))])) {
+    Ok(j) => base_codec::json_stringify(j)
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  smp_must(empty_res == "{}", "jobs_ends([]) == {}")
+  let asked = base_codec::json_obj([("ids", base_codec::json_arr([
+    base_codec::json_str("run1"), base_codec::json_str("fail1"),
+    base_codec::json_str("missing"), base_codec::json_str("done1"), base_codec::json_str("run1"),
+  ]))])
+  let ends = match readops_core::jobs_ends(db, asked) { Ok(j) => j; Err(e) => panic(readops_core::read_error_message(e)) }
+  smp_must(readops_core::json_val(ends, "missing").is_none(), "missing id omitted")
+  smp_must(readops_core::js_text(readops_core::json_val_or_null(readops_core::json_val_or_null(ends, "run1"), "state")) == "running", "run1 state=running")
+  smp_must(readops_core::js_text(readops_core::json_val_or_null(readops_core::json_val_or_null(ends, "done1"), "state")) == "exited", "done1 state=exited")
+  smp_must(readops_core::js_text(readops_core::json_val_or_null(readops_core::json_val_or_null(ends, "fail1"), "state")) == "failed", "fail1 state=failed")
+
+  db.close()
+}

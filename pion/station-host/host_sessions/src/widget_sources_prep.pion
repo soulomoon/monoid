@@ -1,0 +1,253 @@
+import "builders_core"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+// Non-blocking background scheduler for preparing old threads' `widget_source_rows`
+// (aligned with `station/src/read/widget-sources-builder.ts` `WidgetSourcesBuilder`):
+// - Waits for any handover gate before touching `widget_source_scopes`.
+// - Advances active threads in round-robin 128-row batches so a short thread finishes
+//   before a long thread.
+// - Supports per-request cancellation without cancelling other waiters on the same thread.
+// - Never blocks the sessions actor thread; wakes it via `Request::Notified("")` when ready.
+
+struct WidgetPrepWaiter {
+  threads : Array[Int64]
+  cancel : Option[host_runtime::CancelToken]
+  reply : Channel[Result[Unit, String]]
+}
+
+pub struct WidgetSourcesScheduler {
+  db_path : String
+  pub gate_open : AtomicInt
+  waiters : Mutex[Array[WidgetPrepWaiter]]
+  order : Mutex[Array[Int64]]
+  stop : host_runtime::CancelToken
+}
+
+pub fn WidgetSourcesScheduler::new(
+  db_path : String,
+  stop : host_runtime::CancelToken,
+  wait_for_gate : Bool = false,
+) -> WidgetSourcesScheduler {
+  WidgetSourcesScheduler::{
+    db_path: db_path,
+    gate_open: AtomicInt::new(if wait_for_gate { 0 } else { 1 }),
+    waiters: Mutex::new([]),
+    order: Mutex::new([]),
+    stop: stop,
+  }
+}
+
+pub fn WidgetSourcesScheduler::release_gate(self : WidgetSourcesScheduler) -> Unit {
+  self.gate_open.store(1)
+}
+
+pub fn WidgetSourcesScheduler::request(
+  self : WidgetSourcesScheduler,
+  threads : Array[Int64],
+  cancel : Option[host_runtime::CancelToken] = None,
+) -> Channel[Result[Unit, String]] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if threads.length() == 0 {
+    let _ = reply.send(Ok(()))
+    return reply
+  }
+  match cancel {
+    Some(tok) if host_runtime::cancelled(tok) => {
+      let _ = reply.send(Err("read cancelled"))
+      return reply
+    }
+    _ => ()
+  }
+  let ws = self.waiters.lock()
+  ws.push(WidgetPrepWaiter::{ threads: threads, cancel: cancel, reply: reply })
+  self.waiters.unlock()
+  let ord = self.order.lock()
+  for tid in threads {
+    if !ord.contains(tid) { ord.push(tid) }
+  }
+  self.order.unlock()
+  reply
+}
+
+fn ws_prune_waiters(self : WidgetSourcesScheduler, done_threads : Map[Int64, Bool]) -> Bool {
+  let ws = self.waiters.lock()
+  let kept : Array[WidgetPrepWaiter] = []
+  let mut any_resolved = false
+  for w in ws {
+    let cancelled = match w.cancel {
+      Some(tok) => host_runtime::cancelled(tok)
+      None => false
+    }
+    if cancelled {
+      let _ = w.reply.send(Err("read cancelled"))
+      continue
+    }
+    let mut all_done = true
+    for tid in w.threads {
+      if !done_threads.contains(tid) { all_done = false; break }
+    }
+    if all_done {
+      let _ = w.reply.send(Ok(()))
+      any_resolved = true
+    } else {
+      kept.push(w)
+    }
+  }
+  ws.clear()
+  for k in kept { ws.push(k) }
+  self.waiters.unlock()
+  any_resolved
+}
+
+fn ws_has_live_waiters(self : WidgetSourcesScheduler) -> Bool {
+  let ws = self.waiters.lock()
+  let mut live = false
+  for w in ws {
+    let cancelled = match w.cancel {
+      Some(tok) => host_runtime::cancelled(tok)
+      None => false
+    }
+    if !cancelled { live = true; break }
+  }
+  self.waiters.unlock()
+  live
+}
+
+fn ws_fail_all_waiters(self : WidgetSourcesScheduler, msg : String) -> Unit {
+  let ws = self.waiters.lock()
+  for w in ws {
+    let _ = w.reply.send(Err(msg))
+  }
+  ws.clear()
+  self.waiters.unlock()
+}
+
+/// Drive the scheduler on a background thread using `step_fn` (defaulting to
+/// `builders_core::widget_sources_step` on a fresh connection per worker run).
+pub fn WidgetSourcesScheduler::run(
+  self : WidgetSourcesScheduler,
+  sleep : (Int) -> Unit,
+  on_progress : () -> Unit,
+  step_override : Option[(sql_db::Db, Int64, Int) -> Result[Bool, builders_core::StepError]] = None,
+) -> Unit {
+  let step_fn = match step_override {
+    Some(f) => f
+    None => fn(d : sql_db::Db, tid : Int64, lim : Int) -> Result[Bool, builders_core::StepError] {
+      builders_core::widget_sources_step(d, tid, limit=lim)
+    }
+  }
+  let done_threads : Map[Int64, Bool] = Map::new()
+  // Wait for handover gate before writing widget_source_scopes.
+  while self.gate_open.load() == 0 && !host_runtime::cancelled(self.stop) {
+    let _ = ws_prune_waiters(self, done_threads)
+    // timer: poll gate/cancellation at 5ms while handover gate is closed
+    sleep(5)
+  }
+  if host_runtime::cancelled(self.stop) {
+    ws_fail_all_waiters(self, "read cancelled")
+    return
+  }
+  let mut backoff_ms = 20
+  let mut cursor = 0
+  while !host_runtime::cancelled(self.stop) {
+    let _ = ws_prune_waiters(self, done_threads)
+    let ord = self.order.lock()
+    let pending : Array[Int64] = []
+    for tid in ord {
+      if !done_threads.contains(tid) { pending.push(tid) }
+    }
+    ord.clear()
+    for tid in pending { ord.push(tid) }
+    self.order.unlock()
+    if pending.length() == 0 {
+      if !ws_has_live_waiters(self) { break }
+      // timer: wait for new thread requests
+      sleep(5)
+      continue
+    }
+    if cursor >= pending.length() { cursor = 0 }
+    let tid = pending[cursor]
+    cursor = (cursor + 1) % pending.length()
+    let bg_db = match sql_db::Db::attach(self.db_path, wait_ms=250) {
+      Ok(d) => d
+      Err(e) if sql_db::is_busy(e) => {
+        // timer: SQLITE_BUSY backoff attaching DB for widget sources prep
+        sleep(backoff_ms)
+        if backoff_ms < 200 { backoff_ms = backoff_ms * 2 }
+        continue
+      }
+      Err(e) => {
+        ws_fail_all_waiters(self, e.message)
+        return
+      }
+    }
+    let step_res = step_fn(bg_db, tid, 128)
+    bg_db.close()
+    match step_res {
+      Ok(true) => {
+        backoff_ms = 20
+        done_threads.set(tid, true)
+        if ws_prune_waiters(self, done_threads) {
+          on_progress()
+        }
+      }
+      Ok(false) => {
+        backoff_ms = 20
+      }
+      Err(builders_core::StepError::Sql(e)) if sql_db::is_busy(e) => {
+        // timer: SQLITE_BUSY backoff during widget_sources_step
+        sleep(backoff_ms)
+        if backoff_ms < 200 { backoff_ms = backoff_ms * 2 }
+      }
+      Err(builders_core::StepError::App(msg)) if msg.contains("worker exited") => {
+        // Transient worker exit: resume the requested thread on the next iteration.
+        backoff_ms = 20
+      }
+      Err(e) => {
+        let msg = match e {
+          builders_core::StepError::Sql(se) => se.message
+          builders_core::StepError::App(m) => m
+          builders_core::StepError::Fallback => "widget sources preparation fell back"
+        }
+        ws_fail_all_waiters(self, msg)
+        return
+      }
+    }
+  }
+  if host_runtime::cancelled(self.stop) {
+    ws_fail_all_waiters(self, "read cancelled")
+  }
+}
+
+let WIDGET_SOURCES_PREP_RUNNING : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+fn start_widget_sources_prep(
+  w : World,
+  s : Scope,
+  db_path : String,
+  threads : Array[Int64],
+  stop : host_runtime::CancelToken,
+  box : host_runtime::Mailbox[Request],
+) -> Unit {
+  if db_path == "" || threads.length() == 0 { return }
+  let active = WIDGET_SOURCES_PREP_RUNNING.lock()
+  let already = active.contains(db_path)
+  if !already { active.set(db_path, true) }
+  WIDGET_SOURCES_PREP_RUNNING.unlock()
+  if already { return }
+  let tids = threads.to_imm()
+  spawn(s, fn() -> Unit {
+    let sched = WidgetSourcesScheduler::new(db_path, stop, wait_for_gate=false)
+    let _ = sched.request(tids.to_array())
+    sched.run(
+      fn(ms : Int) -> Unit { sleep_ms(w, ms) },
+      fn() -> Unit { notify_legacy_edits_ready(box) },
+    )
+    let done = WIDGET_SOURCES_PREP_RUNNING.lock()
+    let _ = done.remove(db_path)
+    WIDGET_SOURCES_PREP_RUNNING.unlock()
+    notify_legacy_edits_ready(box)
+  })
+}

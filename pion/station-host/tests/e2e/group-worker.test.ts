@@ -109,6 +109,8 @@ test("Group iroh im/2 Worker full E2E on real Pion ELF (handshake, mention/threa
     fakeClaude,
     `#!/usr/bin/env node
 const fs = require("node:fs");
+const readline = require("node:readline");
+readline.createInterface({ input: process.stdin }).on("line", () => process.stdout.write(JSON.stringify({ type: "system", subtype: "status", status: "requesting" }) + "\\n"));
 let cfgPath = "";
 for (let i = 0; i < process.argv.length - 1; i++) {
   if (process.argv[i] === "--mcp-config") cfgPath = process.argv[i + 1];
@@ -387,13 +389,12 @@ setTimeout(main, 120);
 
     // Follow-up in same thread without @mention routes to the same session.
     server.say(spaceId, ada, "follow-up detail without mention");
-    await waitFor("follow-up message recorded in same thread", () => {
+    await waitFor("follow-up message recorded, delivered, and turn settled", () => {
       const db = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 5000 });
-      const rows = db
-        .prepare("SELECT text FROM entries e JOIN threads t ON t.id=e.thread WHERE t.channel=? AND t.thread_ts=? ORDER BY e.n ASC")
-        .all(spaceId, spaceId) as { text: string }[];
+      const row = db.prepare("SELECT d.delivered_at FROM entries e JOIN threads t ON t.id=e.thread JOIN deliveries d ON d.thread=e.thread AND d.n=e.n AND d.session=? WHERE t.channel=? AND t.thread_ts=? AND e.text='follow-up detail without mention' LIMIT 1").get(sessInfo.key, spaceId, spaceId) as { delivered_at: number | null } | undefined;
+      const open = db.prepare("SELECT COUNT(*) AS c FROM turns WHERE session_key=? AND ended_at IS NULL").get(sessInfo.key) as { c: number };
       db.close();
-      return rows.some((r) => r.text === "follow-up detail without mention");
+      return Boolean(row && row.delivered_at !== null && open.c === 0);
     });
 
     // 3. Outbound chat_post, edit, card (decision.ask + decision.resolve), file upload & O_NOFOLLOW symlink rejection, inbound file fetch.
@@ -494,19 +495,18 @@ setTimeout(main, 120);
       return Boolean(r) && h.hidden_at !== null;
     });
     server.say(spaceId, ada, "Hey @Claude please wake up");
-    await waitFor("mention restores manually hidden thread", () => {
+    await waitFor("mention restores manually hidden thread and settles turn", () => {
       const db = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 5000 });
       const h = db.prepare("SELECT hidden_at FROM threads WHERE id=?").get(threadRow!.id) as { hidden_at: number | null };
+      const del = db.prepare("SELECT d.delivered_at FROM entries e JOIN deliveries d ON d.thread=e.thread AND d.n=e.n AND d.session=? WHERE e.thread=? AND e.text='Hey @Claude please wake up' LIMIT 1").get(sessInfo.key, threadRow!.id) as { delivered_at: number | null } | undefined;
+      const open = db.prepare("SELECT COUNT(*) AS c FROM turns WHERE session_key=? AND ended_at IS NULL").get(sessInfo.key) as { c: number };
       db.close();
-      return h.hidden_at === null;
+      return h.hidden_at === null && Boolean(del && del.delivered_at !== null && open.c === 0);
     });
 
     // Verify P1-1: 4,000 Chinese chars (12,000 bytes) split cleanly on UTF-8 boundary and pass anchor signature verification.
     const longZh = "汉".repeat(4000);
-    const zhPostRes = await mcpCall(host.mcpPort, sessInfo.token, "chat_post", {
-      to: toThread,
-      text: longZh,
-    });
+    const zhPostRes = await mcpCall(host.mcpPort, sessInfo.token, "chat_post", { to: toThread, text: longZh });
     assert.notEqual(zhPostRes.result?.isError, true, `4000-char Chinese chat_post failed: ${JSON.stringify(zhPostRes)}`);
     await waitFor("4000 Chinese chars accepted by ImServer", () => {
       const joined = server

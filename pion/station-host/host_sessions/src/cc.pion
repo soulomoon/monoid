@@ -1,0 +1,525 @@
+// Asynchronous CC forwarding for `POST /threads/:id/messages` (Node `station/src/sessions/cc.ts`).
+// Resolves linked Slack/Feishu threads, looks up sender email -> platform mention off-actor on `connect_pool`,
+// uploads files before posting, and records station-authored entries (or `station.cc.failed` notices) on the actor.
+
+import "base_codec"
+import "builders_requested"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+struct CcDestination {
+  thread_id : Int64
+  surface : String
+  channel : String
+  thread_ts : String
+  connect : String
+}
+
+pub enum CcTargetOutcome {
+  Sent(Int64, String, String, String, Option[String])
+  Failed(String, String)
+}
+
+pub struct CcDone {
+  origin_thread : Int64
+  lang_code : String
+  outcomes : ImmArray[CcTargetOutcome]
+}
+
+struct CcSendJob {
+  stop : host_runtime::CancelToken
+  plane : Option[host_mesh::PlaneInbox]
+  session : String
+  data : String
+  home_ws : String
+  want_ws : String
+  lang_code : String
+  origin_thread : Int64
+  who : String
+  email : String
+  text : String
+  files : ImmArray[(String, String, Int64)]
+  files_json : Option[String]
+  to_ids : ImmArray[Int64]
+  box : host_runtime::Mailbox[Request]
+}
+
+fn cc_utf16_len(s : String) -> Int {
+  let mut n = 0
+  for cp in js_json::points(s) {
+    n = n + (if cp.to_bytes().length() == 4 { 2 } else { 1 })
+  }
+  n
+}
+
+fn cc_coded(words : host_upkeep::Words, who : String, said : String) -> (String, base_codec::Json) {
+  let head = words.tr("station.cc.said", [("who", who)])
+  let args = base_codec::json_obj([("who", base_codec::json_str(who))])
+  if said == "" {
+    let notice = base_codec::json_obj([
+      ("key", base_codec::json_str("station.cc.said")),
+      ("args", args),
+    ])
+    return (head, notice)
+  }
+  let notice = base_codec::json_obj([
+    ("key", base_codec::json_str("station.cc.said")),
+    ("args", args),
+    ("restAt", base_codec::json_int(cc_utf16_len(head) + 2)),
+  ])
+  (head + "\n\n" + said, notice)
+}
+
+fn cc_failed_notice(words : host_upkeep::Words, place : String, error : String) -> (String, base_codec::Json) {
+  let note = words.tr("station.cc.failed", [("place", place), ("error", error)])
+  let place_arg = if place == "group" {
+    base_codec::json_obj([("key", base_codec::json_str("station.cc.group"))])
+  } else {
+    base_codec::json_str(place)
+  }
+  let notice = station_ops::notice_code(
+    "station.cc.failed",
+    args=[("place", place_arg), ("error", station_ops::notice_reason_of(error, None))],
+  )
+  (note, notice)
+}
+
+fn cc_place_of_surface(surface : String) -> String {
+  if surface.starts_with("feishu:") { "Feishu" }
+  else if surface.starts_with("comma:") { "Comma" }
+  else if surface.starts_with("group:") { "group" }
+  else if surface.starts_with("weixin:") { "WeChat" }
+  else { "Slack" }
+}
+
+fn cc_who_display(mention : Option[String], surface : String, who : String, email : String) -> String {
+  match mention {
+    Some(uid) if uid != "" => if surface.starts_with("feishu:") { "<at id=" + uid + "></at>" } else { "<@" + uid + ">" }
+    _ => {
+      let clean_who = who.trim()
+      let clean_email = email.trim()
+      if clean_who == "" || clean_who == clean_email { clean_email }
+      else if clean_email == "" { clean_who }
+      else { clean_who + " (" + clean_email + ")" }
+    }
+  }
+}
+
+fn cc_parse_ids(body : String) -> Array[Int64] {
+  let out : Array[Int64] = []
+  let parsed = match base_codec::json_parse(body) { Ok(j) => j; Err(_) => return out }
+  match base_codec::json_get(parsed, "cc") {
+    Some(Arr(items)) => {
+      for item in items {
+        match item {
+          Num(n, _) if n > 0.0 => {
+            let id = n.to_int64()
+            if !out.contains(id) { out.push(id) }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn cc_parse_files_meta(files_json : Option[String]) -> Array[(String, String, Int64)] {
+  let out : Array[(String, String, Int64)] = []
+  match files_json {
+    Some(raw) if raw != "" => match base_codec::json_parse(raw) {
+      Ok(Arr(items)) => {
+        for item in items {
+          let path = field(item, "path")
+          let name = field(item, "name")
+          let size = match prop(item, "size") { Num(n, _) => n.to_int64(); _ => 0L }
+          if path != "" && name != "" { out.push((path, name, size)) }
+        }
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+  out
+}
+
+// Queries pending sessions for `thread` whose cc_index has not been built yet,
+// calls `prepare_fn` in a loop (catching sessions newly joined during preparation),
+// and returns the linked Slack/Feishu destinations filtered to `to_ids`.
+fn cc_prepare_and_pick(
+  db : sql_db::Db,
+  thread : Int64,
+  to_ids : Array[Int64],
+  prepare_fn : (Array[String]) -> Result[Unit, String],
+) -> Result[Array[CcDestination], String] {
+  if to_ids.length() == 0 { return Ok([]) }
+  let tid = sql_db::int64_to_json(thread)
+  let mut has_cc_index = false
+  match db.first("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cc_sessions' LIMIT 1", []) {
+    Ok(Some(_)) => has_cc_index = true
+    _ => ()
+  }
+  if has_cc_index {
+    for _ in 0..<16 {
+      let srows = match db.all(
+        "SELECT session FROM thread_sessions WHERE thread=?1 AND left_at IS NULL ORDER BY session",
+        [tid],
+      ) {
+        Ok(rs) => rs
+        Err(e) => return Err(e.message)
+      }
+      let pending : Array[String] = []
+      for r in srows {
+        let sk_json = r.get("session").unwrap_or(base_codec::json_null())
+        let sk = text_column(r, "session")
+        if sk == "" { continue }
+        match builders_requested::cc_ready(db, sk_json) {
+          Ok(true) => ()
+          Ok(false) => if !pending.contains(sk) { pending.push(sk) }
+          Err(_) => if !pending.contains(sk) { pending.push(sk) }
+        }
+      }
+      if pending.length() == 0 { break }
+      prepare_fn(pending)?
+    }
+  }
+  let rows = if has_cc_index {
+    // Match `readops_views/src/threadviews.pion:344` (`cc_threads`) 1:1 so sent destinations
+    // use the exact same indexed NULL-preserving ordering and `LIMIT 20` window as the UI menu.
+    let srows = match db.all("SELECT session FROM thread_sessions WHERE thread=?1 AND left_at IS NULL ORDER BY session", [tid]) {
+      Ok(rs) => rs
+      Err(e) => return Err(e.message)
+    }
+    let candidates : Array[base_codec::Json] = []
+    let seen_t : Map[String, Bool] = Map::new()
+    for sr in srows {
+      let s_json = sr.get("session").unwrap_or(base_codec::json_null())
+      let c_rows = match db.all(readops_core::CC_SESSION_KEYS_SQL, [s_json]) {
+        Ok(rs) => rs
+        Err(e) => return Err(e.message)
+      }
+      for cr in c_rows {
+        let t_json = cr.get("thread").unwrap_or(base_codec::json_null())
+        let tk = text_column(cr, "thread")
+        if tk != "" && !seen_t.contains(tk) {
+          seen_t.set(tk, true)
+          candidates.push(base_codec::json_arr([t_json, s_json]))
+        }
+      }
+    }
+    if candidates.length() == 0 {
+      []
+    } else {
+      match db.all(
+        readops_core::CC_INDEXED_THREADS_SQL,
+        [base_codec::json_str(sql_db::stringify_json(base_codec::json_arr(candidates)))],
+      ) {
+        Ok(rs) => rs
+        Err(e) => return Err(e.message)
+      }
+    }
+  } else {
+    match db.all(
+      "SELECT t.id, t.surface, t.channel, t.thread_ts, MAX(m2.connect) AS connect " +
+      "FROM thread_sessions m1 " +
+      "JOIN thread_sessions m2 ON m2.session = m1.session AND m2.left_at IS NULL " +
+      "JOIN threads t ON t.id = m2.thread " +
+      "WHERE m1.thread = ?1 AND m1.left_at IS NULL AND t.id <> ?1 " +
+      "AND (t.surface LIKE 'slack:%' OR t.surface LIKE 'feishu:%' OR t.surface = 'feishu') " +
+      "GROUP BY t.id, t.surface, t.channel, t.thread_ts, t.created_at " +
+      "ORDER BY (SELECT e.at FROM thread_state st JOIN entries e ON e.thread = st.thread AND e.n = st.last_n WHERE st.thread = t.id) DESC, t.created_at DESC, t.id DESC " +
+      "LIMIT 20",
+      [tid],
+    ) {
+      Ok(rs) => rs
+      Err(e) => return Err(e.message)
+    }
+  }
+  let picked : Array[CcDestination] = []
+  let seen : Array[Int64] = []
+  for r in rows {
+    let dest_id = match row_id(r, "id") { Ok(v) => v; Err(_) => continue }
+    let surf = text_column(r, "surface")
+    let is_supported = surf.starts_with("slack:") || surf.starts_with("feishu:") || surf == "feishu"
+    if dest_id == thread || !is_supported || !to_ids.contains(dest_id) || seen.contains(dest_id) { continue }
+    seen.push(dest_id)
+    picked.push(CcDestination::{
+      thread_id: dest_id,
+      surface: surf,
+      channel: text_column(r, "channel"),
+      thread_ts: text_column(r, "thread_ts"),
+      connect: text_column(r, "connect"),
+    })
+  }
+  Ok(picked)
+}
+
+fn cc_prepare_sessions_in_db(db : sql_db::Db, sessions : Array[String]) -> Result[Unit, String] {
+  let worker = builders_requested::Cc::new()
+  for sk in sessions {
+    for _ in 0..<256 {
+      match worker.step(db, sk) {
+        Ok(done) => if done { break }
+        Err(_) => return Err("cc index preparation failed")
+      }
+    }
+  }
+  Ok(())
+}
+
+fn cc_send_one_via(
+  w : Option[World],
+  job : CcSendJob,
+  words : host_upkeep::Words,
+  dest : CcDestination,
+  remote_user_of : (String, String) -> Option[String],
+  remote_post : (String, String, String, String, Array[String]) -> Option[Result[String, String]],
+) -> CcTargetOutcome {
+  let is_feishu = dest.surface.starts_with("feishu:") || dest.surface == "feishu"
+  let place = cc_place_of_surface(dest.surface)
+  if host_runtime::cancelled(job.stop) {
+    return CcTargetOutcome::Failed(place, "station stopping")
+  }
+  let is_remote = dest.connect != "" && remote_connect_of(job.data, dest.connect).is_some()
+  let mention = if job.email == "" {
+    None
+  } else if is_remote {
+    remote_user_of(dest.connect, job.email)
+  } else {
+    match w {
+      Some(world) => if is_feishu {
+        host_connects::feishu_user_of(world, job.data, dest.connect, job.want_ws, job.home_ws, job.email)
+      } else {
+        host_connects::slack_user_of(world, job.data, dest.connect, job.want_ws, job.home_ws, job.email)
+      }
+      None => None
+    }
+  }
+  let who_display = cc_who_display(mention, dest.surface, job.who, job.email)
+  let (body_text, notice_json) = cc_coded(words, who_display, job.text)
+  let post_res = if is_remote {
+    let paths : Array[String] = []
+    for f in job.files { paths.push(f.0) }
+    match remote_post(dest.connect, dest.channel, dest.thread_ts, body_text, paths) {
+      Some(r) => r
+      None => Err("remote connect unavailable")
+    }
+  } else {
+    match w {
+      None => Err("world unavailable")
+      Some(world) => if is_feishu {
+        let paths : Array[String] = []
+        for f in job.files { paths.push(f.0) }
+        let reply_ts = if dest.thread_ts != "" { Some(dest.thread_ts) } else { None }
+        host_connects::feishu_post_message(world, job.data, dest.connect, job.want_ws, job.home_ws, dest.channel, reply_ts, body_text, paths, None)
+      } else {
+        let file_arr : Array[(String, String, Int64)] = []
+        for f in job.files { file_arr.push(f) }
+        let uploaded = if file_arr.length() > 0 {
+          match host_connects::slack_upload_external(world, job.data, dest.connect, job.want_ws, job.home_ws, file_arr, channel=dest.channel) {
+            Ok(u) => u
+            Err(e) => return CcTargetOutcome::Failed(place, e)
+          }
+        } else {
+          []
+        }
+        match host_connects::slack_post_message(world, job.data, dest.connect, job.want_ws, job.home_ws, dest.channel, dest.thread_ts, body_text) {
+          Ok(ts) => {
+            if uploaded.length() > 0 {
+              match host_connects::slack_complete_external(world, job.data, dest.connect, job.want_ws, job.home_ws, dest.channel, dest.thread_ts, uploaded) {
+                Ok(_) => Ok(ts)
+                Err(e) => Err(e)
+              }
+            } else {
+              Ok(ts)
+            }
+          }
+          Err(e) => Err(e)
+        }
+      }
+    }
+  }
+  match post_res {
+    Ok(ts) => CcTargetOutcome::Sent(dest.thread_id, ts, body_text, base_codec::json_stringify(notice_json), job.files_json)
+    Err(e) => CcTargetOutcome::Failed(place, e)
+  }
+}
+
+fn cc_send_one(
+  w : Option[World],
+  job : CcSendJob,
+  words : host_upkeep::Words,
+  dest : CcDestination,
+) -> CcTargetOutcome {
+  cc_send_one_via(
+    w,
+    job,
+    words,
+    dest,
+    fn(connect : String, email : String) -> Option[String] {
+      remote_connect_meta_lookup(job.stop, job.plane, job.data, job.want_ws, connect, "userOf", email)
+    },
+    fn(connect : String, channel : String, thread_ts : String, body_text : String, paths : Array[String]) -> Option[Result[String, String]] {
+      remote_connect_post(job.stop, job.plane, job.data, job.want_ws, connect, channel, thread_ts, body_text, None, paths, session=job.session)
+    },
+  )
+}
+
+fn CcSendJob::run_with(self : CcSendJob, w : Option[World]) -> Unit {
+  let base_words = match w {
+    Some(world) => host_upkeep::config_lang(world, self.data)
+    None => host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  }
+  let words = if self.lang_code != "" { base_words.in_lang(self.lang_code) } else { base_words }
+  let to_ids : Array[Int64] = []
+  for id in self.to_ids { to_ids.push(id) }
+  let dests_res : Result[Array[CcDestination], String] = match sql_db::Db::attach(self.data + "/stillfail.db", HOST_DB_BUSY_TIMEOUT_MS) {
+    Ok(db) => {
+      let r = cc_prepare_and_pick(db, self.origin_thread, to_ids, fn(sessions : Array[String]) -> Result[Unit, String] { cc_prepare_sessions_in_db(db, sessions) })
+      db.close()
+      r
+    }
+    Err(e) => Err(e.message)
+  }
+  let outcomes : Array[CcTargetOutcome] = []
+  match dests_res {
+    Err(e) => outcomes.push(CcTargetOutcome::Failed("Slack/Feishu", e))
+    Ok(dests) => {
+      for dest in dests {
+        outcomes.push(cc_send_one(w, self, words, dest))
+      }
+    }
+  }
+  if outcomes.length() == 0 { return }
+  let done = CcDone::{ origin_thread: self.origin_thread, lang_code: self.lang_code, outcomes: outcomes.to_imm() }
+  if self.box.send(Request::CcDone(done)) { wake() }
+}
+
+fn CcSendJob::run(self : CcSendJob, w : World) -> Unit {
+  self.run_with(Some(w))
+}
+
+fn insert_station_notice_with_code(
+  db : sql_db::Db,
+  thread_id : Int64,
+  ts : Option[String],
+  text : String,
+  attachments : Option[String],
+  notice_json_str : String,
+  at : Int64,
+) -> Result[Int64, sql_db::SqlError] {
+  db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    let msg = station_store::NewMessage::{
+      thread: thread_id,
+      ts: ts,
+      author_kind: "station",
+      author: "station",
+      agent_identity: None,
+      text: Some(text),
+      attachments: attachments,
+      quotes: None,
+      declared: None,
+      client: None,
+      card: None,
+      options: None,
+      proposal: None,
+      at: at,
+    }
+    let (n, _) = station_store::insert_message_in_tx(t, msg, deliver_to=[])?
+    let _ = t.run(
+      "UPDATE entries SET notice=?1 WHERE thread=?2 AND n=?3",
+      [base_codec::json_str(notice_json_str), sql_db::int64_to_json(thread_id), sql_db::int64_to_json(n)],
+    )?
+    Ok(n)
+  })
+}
+
+fn apply_cc_done(w : World, db : sql_db::Db, data : String, events : Option[MemberEvents], done : CcDone) -> Unit {
+  let base_words = host_upkeep::config_lang(w, data)
+  let words = if done.lang_code != "" { base_words.in_lang(done.lang_code) } else { base_words }
+  let at = clock_now_ms(w)
+  let changed : Array[base_codec::Json] = []
+  for outcome in done.outcomes {
+    match outcome {
+      Sent(dest_tid, ts, body_text, notice_str, files_json) => {
+        let ts_opt = if ts != "" { Some(ts) } else { None }
+        match insert_station_notice_with_code(db, dest_tid, ts_opt, body_text, files_json, notice_str, at) {
+          Ok(_) => changed.push(base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", sql_db::int64_to_json(dest_tid))]))
+          Err(e) => io_eprintln(w, "cc: failed to store copied message: " + e.message)
+        }
+      }
+      Failed(place, err_msg) => {
+        let (note, notice_json) = cc_failed_notice(words, place, err_msg)
+        match insert_station_notice_with_code(db, done.origin_thread, None, note, None, base_codec::json_stringify(notice_json), at) {
+          Ok(_) => changed.push(base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", sql_db::int64_to_json(done.origin_thread))]))
+          Err(e) => io_eprintln(w, "cc: failed to store failure notice: " + e.message)
+        }
+      }
+    }
+  }
+  if changed.length() > 0 {
+    match events {
+      Some(ev) => ev.changed(changed)
+      None => ()
+    }
+  }
+}
+
+fn dispatch_cc_for_message(
+  w : World,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  connect_pool : Option[WaitPool],
+  events : Option[MemberEvents],
+  thread_id : Int64,
+  body : String,
+  who : String,
+  email : String,
+  want_ws : String,
+  lang_code : String,
+  files_json : Option[String],
+) -> Unit {
+  let to_ids = cc_parse_ids(body)
+  if to_ids.length() == 0 { return }
+  let text = match IncomingMessage::from_json(body) { Ok(v) => v.text.trim(); _ => "" }
+  let plane = match remote_meta_runtime_of(owner.data) { Some(rt) => rt.plane; None => None }
+  let session = match db.first(
+    "SELECT session FROM thread_sessions WHERE thread=?1 AND left_at IS NULL ORDER BY session LIMIT 1",
+    [sql_db::int64_to_json(thread_id)],
+  ) {
+    Ok(Some(r)) => text_column(r, "session")
+    _ => ""
+  }
+  let job = CcSendJob::{
+    stop: owner.stop,
+    plane: plane,
+    session: session,
+    data: owner.data,
+    home_ws: home_workspace(w, owner.data).unwrap_or(""),
+    want_ws: want_ws,
+    lang_code: lang_code,
+    origin_thread: thread_id,
+    who: who,
+    email: email,
+    text: text,
+    files: cc_parse_files_meta(files_json).to_imm(),
+    files_json: files_json,
+    to_ids: to_ids.to_imm(),
+    box: owner.box,
+  }
+  match connect_pool {
+    Some(pool) => {
+      if !pool.submit(Job::CcSend(job)) {
+        apply_cc_done(w, db, owner.data, events, CcDone::{ origin_thread: thread_id, lang_code: job.lang_code, outcomes: [CcTargetOutcome::Failed("Slack/Feishu", "connect pool busy")].to_imm() })
+      }
+    }
+    None => job.run(w)
+  }
+}

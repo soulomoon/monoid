@@ -212,6 +212,8 @@ export const NOTES: [number, string][] = [
   [205, "New tool session_usage: this session's own model usage (tokens, calls, list-price cost estimate) in all and by the person each turn worked for; asked how usage is counted, read the attribution rules in skill stillfail-chats. A chat you open with chat_create now goes to the person your current turn works for, not the chat's first starter."],
   [206, "password_use/password_run now carry Bitwarden custom fields: visible custom fields appear in the approval notice and as STILLFAIL_FIELD_<NAME>; hidden custom fields are exported as STILLFAIL_FIELD_<NAME> (and redacted in output) only in env mode when at least 4 UTF-8 bytes long, never in proxy/ssh/file modes."],
   [207, "chat_create accepts runtime codebuddy for a CodeBuddy account configured on the station."],
+  [208, "Messages can come from personal WeChat (ClawBot / iLink) chats, via=\"weixin\": a direct chat's thread is its user id twice (<user>@im.wechat/<user>@im.wechat); options cards show there as numbered plain text, and attachments appear under Unfetched files for chat_history fetch."],
+  [209, "Inside long jobs, scripts in Node, Python, Go, etc. can invoke stillfail-job directly (native stillfail-job.exe on Windows alongside the POSIX script) or POST plain text to $STILLFAIL_JOB_NOTIFY with Authorization: Bearer $STILLFAIL_JOB_TOKEN (see skill stillfail-jobs)."],
 ];
 
 /// The last note that replaces every one before it (the instructions rewritten whole): a session behind it hears only

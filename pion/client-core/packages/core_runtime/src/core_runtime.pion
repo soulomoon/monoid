@@ -13,10 +13,12 @@
 import "base_codec"
 import "core_abi"
 import "protocol"
+import "sync"
 
 extern "C" fn mb_core_emit(json : Ptr, len : Int64, bytes : Ptr, blen : Int64) -> Int
 extern "C" fn pion_core_wall_now_ms() -> Int64
 extern "C" fn pion_core_utc_offset_min(ms : Int64) -> Int
+extern "C" fn pion_core_dscp_supported() -> Int
 extern "C" fn pion_core_log_warn(msg : Ptr, len : Int64) -> Unit
 
 fn log_runtime_warn(msg : String) -> Unit {
@@ -25,12 +27,9 @@ fn log_runtime_warn(msg : String) -> Unit {
   let _ = bs.length()
 }
 
+/// `b`'s bytes as they are (no UTF-8 check or replacement), copied at once.
 fn bytes_to_str(b : Bytes) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<b.length() {
-    sb.write_byte(b[i])
-  }
-  sb.to_string()
+  b.to_string()
 }
 
 fn ptr_to_string(p : Ptr, n : Int64) -> String {
@@ -40,7 +39,50 @@ fn ptr_to_string(p : Ptr, n : Int64) -> String {
   bytes_to_str(bytes_from_ptr(p, n.to_int()))
 }
 
-fn emit_wire(json_text : String, payload : Option[Bytes] = None) -> Unit {
+/// `ev`, encoded as `j` / `b`, sent the app. Only an `ok` or an `error` can finish a call: a frame of any other event
+/// (a subscription's value, delta, wait, sameness or end, a fatal) has neither at its top whichever way it was encoded
+/// (`protocol::encode_sub_event_with_auth`, `encode_core_event`), so it goes out without being read again for one.
+fn emit_event_wire(ev : protocol::CoreEvent, j : String, b : Option[Bytes]) -> Unit {
+  let answers = match ev {
+    protocol::CoreEvent::Ok(_, _, _) | protocol::CoreEvent::Err(_, _) => true
+    _ => false
+  }
+  emit_wire(j, payload=b, answers=answers)
+}
+
+/// `json_text` sent the app. `answers`: it may answer a call, so a call it finishes is let go of (`false` only for a
+/// frame known to answer none, `emit_event_wire`).
+fn emit_wire(json_text : String, payload : Option[Bytes] = None, answers : Bool = true) -> Unit {
+  // (what another account's slot says to its shadow of a topic of every account's is never the app's: the primary's
+  // subscriptions to it said again whole, `slot_peers.pion`)
+  match shadow_frame(json_text) {
+    Some(name) => {
+      shadow_said(name)
+      return
+    }
+    None => ()
+  }
+  if answers {
+    match current_session() {
+      Some(sess) if sess.slots.calls.length() > 0 =>
+      if json_text.contains("\"ok\":") || json_text.contains("\"error\":") {
+        match base_codec::json_parse(json_text) {
+          base_codec::JsonParseResult::Ok(j) =>
+          if base_codec::json_get(j, "ok").is_some() || base_codec::json_get(j, "error").is_some() {
+            match base_codec::json_get(j, "id") {
+              Some(base_codec::Json::Num(n, repr)) => {
+                let cid = match base_codec::parse_int64_str(repr) { Some(v) => v; None => n.to_int64() }
+                forget_finished_call(slot_dev(sess), cid)
+              }
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
   let jb = json_text.to_bytes()
   let jptr = bytes_data_ptr(jb)
   let jlen = jb.length().to_int64()
@@ -65,49 +107,84 @@ fn emit_fatal(reason : String) -> Unit {
   emit_wire(frame.json, payload=frame.bytes)
 }
 
-/// Emit one answer to a call (`ok` / `error`), outside any subscription envelope.
-fn emit_reply(ev : protocol::CoreEvent) -> Unit {
+/// Emit one answer to a call (`ok` / `error`), outside any subscription envelope, stamped with the
+/// call's captured `WireOutGen` on `sess.core` when the connection is handshaked.
+fn emit_reply(sess : RuntimeSession, ev : protocol::CoreEvent) -> Unit {
+  let (out_j, out_b) = sess.core.encode_call_event(ev)
+  emit_wire(out_j, payload=out_b)
+}
+
+/// Emit an unadorned call reply (`client.syncAuth`, `verify_call_auth`, or ingress rejection)
+/// without consuming or altering any in-flight `call_wire_gens` entry for that id.
+fn emit_plain_reply(ev : protocol::CoreEvent) -> Unit {
   let (out_j, out_b) = protocol::encode_core_event(ev)
   emit_wire(out_j, payload=out_b)
 }
 
-/// Answer call `id` with the error `code` and `message`.
-fn emit_call_err(id : Int64, code : String, message : String) -> Unit {
-  emit_reply(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: code, message: message }))
+/// Answer call `id` on `sess` with the error `code` and `message`.
+fn emit_call_err(sess : RuntimeSession, id : Int64, code : String, message : String) -> Unit {
+  emit_reply(sess, protocol::CoreEvent::Err(id, protocol::CoreError::{ code: code, message: message }))
+}
+
+/// Admit a call on slot `sess` at ingress (before any cross-slot fan-out or dispatch): records its
+/// request auth, checks `verify_call_auth`, and captures its per-call `WireOutGen`.
+fn admit_call(sess : RuntimeSession, raw : base_codec::Json, id : Int64, call_name : String, params : base_codec::Json) -> Bool {
+  sess.core.note_call_auth(raw)
+  match sess.core.verify_call_auth(call_name, params) {
+    Some(e) => {
+      emit_plain_reply(protocol::CoreEvent::Err(id, e))
+      return false
+    }
+    None => ()
+  }
+  match sess.core.begin_call_wire_gen(id, call_name, params) {
+    Some(e) => {
+      emit_plain_reply(protocol::CoreEvent::Err(id, e))
+      return false
+    }
+    None => ()
+  }
+  true
 }
 
 /// Native event-driven wake callback registered via `mb_core_register_wake`:
 /// non-blockingly drains `shell_native` completions, advances `effect::Runtime` ready fibers/timers,
 /// emits live `FrameOutbox` deltas, and returns the relative delay in ms until the next timer (`-1` if none).
 pub extern "C" fn pion_core_runtime_on_wake() -> Int64 {
-  match g_session[0] {
+  match current_session() {
     None => (-1).to_int64()
     Some(sess) => {
       let mut next_due = drain_and_emit(sess)
       flush_credential_receipts(sess)
-      // Keep Markdown and list rows once queued foreground requests have yielded.
-      if !sess.stopped { flush_session_md_stores(sess) }
-      // Pre-parse at most one cooperative batch (8 items) of queued Markdown AFTER all pending
-      // `FrameOutbox` updates and topic refreshes have been emitted; return relative `0L`
-      // (matching TS `laterSleep(0)`) while backlog remains — `core_pion.c` alternates
-      // `last_ran_wake` with `g_head` so any queued UI message runs before the next batch,
-      // `pion_core_runtime_send` never blocks on background Markdown, and `stop()` leaves 0 timers.
-      let cache_ready = !sess.stopped && sess.core.cache_usage_turn()
-      let history_ready = !sess.stopped && runtime_former_history_turn(sess)
-      if !sess.stopped && sess.core.md_ahead_has_work() {
-        let more = sess.core.md_ahead_step()
-        if more || sess.core.outbox.waiting() > 0 { return 0L }
-      }
-      if !sess.stopped {
-        match sess.core.md_upgrade_turn() {
+      // (each account's slot's own Markdown and rows, the primary's first: `account_slots.pion`)
+      let mut ready = false
+      for s in all_slots(sess) {
+        if s.stopped {
+          continue
+        }
+        // Keep Markdown and list rows once queued foreground requests have yielded.
+        flush_session_md_stores(s)
+        // Pre-parse at most one cooperative batch (8 items) of queued Markdown AFTER all pending
+        // `FrameOutbox` updates and topic refreshes have been emitted; return relative `0L`
+        // (matching TS `laterSleep(0)`) while backlog remains — `core_pion.c` alternates
+        // `last_ran_wake` with `g_head` so any queued UI message runs before the next batch,
+        // `pion_core_runtime_send` never blocks on background Markdown, and `stop()` leaves 0 timers.
+        if s.core.cache_usage_turn() { ready = true }
+        if s.core.md_ahead_has_work() {
+          let more = s.core.md_ahead_step()
+          if more || s.core.outbox.waiting() > 0 { return 0L }
+        }
+        match s.core.md_upgrade_turn() {
           Some(delay) => {
-            let due = sess.sh.rt.now() + delay
+            let due = s.sh.rt.now() + delay
             if due <= next_due.unwrap_or(due) { next_due = Some(due) }
           }
           None => ()
         }
       }
-      if history_ready || cache_ready { return 0L }
+      // (the former records of every account's database, one pool: once a wake)
+      if !sess.stopped && runtime_former_history_turn(sess) { ready = true }
+      if ready { return 0L }
       match next_due {
         None => (-1).to_int64()
         Some(due_ms) => {
@@ -155,7 +232,7 @@ pub extern "C" fn pion_core_runtime_send(
   bytes : Ptr,
   blen : Int64,
 ) -> Unit {
-  let sess = match g_session[0] {
+  let sess = match current_session() {
     Some(s) => s
     None => {
       emit_fatal("core runtime not started")
@@ -163,10 +240,13 @@ pub extern "C" fn pion_core_runtime_send(
     }
   }
   let json_text = ptr_to_string(json, len)
-  let payload = if !ptr_is_null(bytes) && blen > 0.to_int64() {
+  // (bytes beside it, none of them too: an empty file's, `hostBytes: [0, 0]`; NULL alone is none)
+  let payload = if ptr_is_null(bytes) {
+    None
+  } else if blen > 0.to_int64() {
     Some(bytes_from_ptr(bytes, blen.to_int()))
   } else {
-    None
+    Some(Bytes::new(0))
   }
   let raw = match base_codec::json_parse(json_text) {
     base_codec::JsonParseResult::Err(_) => return
@@ -179,18 +259,16 @@ pub extern "C" fn pion_core_runtime_send(
     }
     protocol::ParseRequestResult::Ok(r) => r
   }
-  sess.core.note_call_auth(raw)
-  // (what a call says it was asked under, checked as it comes, before anything of it is done: `cc_call_auth.pion`)
+  route_request(sess, raw, req)
+}
+
+/// One message from the app as slot `sess` answers it (`slot_routing.pion` chose it): the subscriptions and calls the
+/// runtime answers itself by name, everything else by `sess.core` (`dispatch_to_core`).
+fn deliver_request(sess : RuntimeSession, raw : base_codec::Json, req : protocol::CoreRequest) -> Unit {
   match req {
-    protocol::CoreRequest::Call(id, call_name, params, _) =>
-    match sess.core.verify_call_auth(call_name, params) {
-      Some(e) => {
-        emit_reply(protocol::CoreEvent::Err(id, e))
-        return
-      }
-      None => ()
-    }
-    _ => ()
+    // Calls are admitted once in `route_request` (`admit_call`) before any cross-slot fan-out.
+    protocol::CoreRequest::Call(_, _, _, _) => ()
+    _ => sess.core.note_call_auth(raw)
   }
   match req {
     protocol::CoreRequest::Subscribe(id, topic, keyed, from_id, have, gen) => {
@@ -212,7 +290,7 @@ pub extern "C" fn pion_core_runtime_send(
         let _ = drain_and_emit(sess)
         return
       }
-      if call_name == "auth.begin" || call_name == "auth.cancel" {
+      if call_name == "auth.cancel" || (call_name == "auth.begin" && sync::auth_begin_params(params).is_ok()) {
         // Unify `login_gen` lifecycle: every new `auth.begin` or `auth.cancel` immediately
         // invalidates any in-flight `auth.complete` (token exchange, DB staging, or accounts write)!
         sess.login_gen += 1L
@@ -257,13 +335,23 @@ pub extern "C" fn pion_core_runtime_send(
     _ => ()
   }
   dispatch_to_core(sess, req)
+  match req {
+    protocol::CoreRequest::Call(_, "auth.begin", _, _) => {
+      match sess.core.login_flow.pending_oauth() {
+        Some((st, ver, redir, ret)) => persist_pending_login(sess, st, ver, redir, ret)
+        None => ()
+      }
+    }
+    protocol::CoreRequest::Call(_, "auth.cancel", _, _) => clear_persisted_login(sess)
+    _ => ()
+  }
 }
 
 /// Stop the Pion `ClientCore`, `CloudSync`, all `MeshStationTransport` instances,
 /// close SQLite, and stop the native Rust shell handle cleanly.
 pub extern "C" fn pion_core_runtime_stop() -> Unit {
-  match g_session[0] {
+  match current_session() {
     Some(sess) => stop_runtime_session(sess)
-    None => ()
+    None => clear_worker_root()
   }
 }

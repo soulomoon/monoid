@@ -1,0 +1,545 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Wave 11 Track A E2E integration tests (run in CI via `pionc run pion/station-host/host_connects/tests`):
+// 1. `test_wave11_signin_interleaved_waitpool_e2e` (`station/test/vault-signin-latest-bounded.test.ts`):
+//    Two concurrent MCP `sign_in` requests flow through real `host_sessions::run` -> `site_signin_mcp` ->
+//    `WaitPool` (`SiteSigninLookup::run`) -> off-actor bounded `prepare_signin_latest_thread_on` across 70
+//    unprepared thread memberships -> deterministic `threading.Barrier(2)` inside live loopback CDP ->
+//    `Request::SiteSigninFound` actor delivery -> dedup to exactly 1 `signin_asks` row & 1 card on latest thread.
+// 2. `test_wave11_signin_slack_external_http_e2e` (`station/test/vault-signin.test.ts:312-317`):
+//    Live World/HTTP external Slack non-card post pipeline via real MCP `sign_in` -> `site_signin_found` ->
+//    `signin_post_external` -> `try_post_connect_async` -> `Job::ConnectPost` -> loopback HTTP `/chat.postMessage`
+//    (verifying Bearer auth, channel, thread_ts, `screen/browser%3AT1` link, zero card/blocks, plus HTTP failure
+//    rollback via `Request::SiteSigninPostFailed` -> `status='ended'`).
+
+fn w11_extract_signin_id(body : String) -> String {
+  let idx = body.index_of("g_")
+  if idx < 0 { return "" }
+  let rest = body.slice(idx, body.length())
+  let end = rest.index_of(")")
+  if end < 0 { return "" }
+  rest.slice(0, end)
+}
+
+fn w11_write_fake_chrome(w : World, path : String, state_path : String, barrier_count : Int) -> Result[Unit, String] {
+  let py =
+  "#!/usr/bin/env python3\n" +
+  "import base64, hashlib, json, os, socket, struct, sys, threading\n" +
+  "profile = ''\n" +
+  "for a in sys.argv[1:]:\n" +
+  "  if a.startswith('--user-data-dir='):\n" +
+  "    profile = a.split('=', 1)[1]\n" +
+  "state_path = " + base_codec::json_stringify(base_codec::json_str(state_path)) + "\n" +
+  "barrier = threading.Barrier(" + barrier_count.to_string() + ", timeout=10.0) if " + barrier_count.to_string() + " > 1 else None\n" +
+  "def read_url():\n" +
+  "  try:\n" +
+  "    return json.loads(open(state_path).read()).get('url', 'https://example.com/login')\n" +
+  "  except Exception:\n" +
+  "    return 'https://example.com/login'\n" +
+  "def send_txt(c, obj):\n" +
+  "  b = json.dumps(obj).encode()\n" +
+  "  if len(b) < 126: hdr = bytes([0x81, len(b)])\n" +
+  "  elif len(b) < 65536: hdr = bytes([0x81, 126]) + struct.pack('!H', len(b))\n" +
+  "  else: hdr = bytes([0x81, 127]) + struct.pack('!Q', len(b))\n" +
+  "  c.sendall(hdr + b)\n" +
+  "def recv_txt(c):\n" +
+  "  def rx(n):\n" +
+  "    buf = b''\n" +
+  "    while len(buf) < n:\n" +
+  "      ch = c.recv(n - len(buf))\n" +
+  "      if not ch: return b''\n" +
+  "      buf += ch\n" +
+  "    return buf\n" +
+  "  while True:\n" +
+  "    h = rx(2)\n" +
+  "    if not h: return None\n" +
+  "    op = h[0] & 0x0f\n" +
+  "    ln = h[1] & 0x7f\n" +
+  "    if ln == 126: ln = struct.unpack('!H', rx(2))[0]\n" +
+  "    elif ln == 127: ln = struct.unpack('!Q', rx(8))[0]\n" +
+  "    m = rx(4) if (h[1] & 0x80) else b''\n" +
+  "    p = rx(ln)\n" +
+  "    if m: p = bytes(p[i] ^ m[i % 4] for i in range(ln))\n" +
+  "    if op == 8: return None\n" +
+  "    if op == 9:\n" +
+  "      c.sendall(bytes([0x8a, len(p)]) + p)\n" +
+  "      continue\n" +
+  "    return json.loads(p.decode())\n" +
+  "def handle(c):\n" +
+  "  try:\n" +
+  "    c.settimeout(12.0)\n" +
+  "    req = b''\n" +
+  "    while b'\\r\\n\\r\\n' not in req:\n" +
+  "      ch = c.recv(4096)\n" +
+  "      if not ch: return\n" +
+  "      req += ch\n" +
+  "    lines = req.decode('latin1').split('\\r\\n')\n" +
+  "    hdrs = {}\n" +
+  "    for l in lines[1:]:\n" +
+  "      if ':' in l:\n" +
+  "        k, v = l.split(':', 1)\n" +
+  "        hdrs[k.strip().lower()] = v.strip()\n" +
+  "    if 'sec-websocket-key' not in hdrs:\n" +
+  "      body = json.dumps({'webSocketDebuggerUrl': ws_url}).encode()\n" +
+  "      c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(body)).encode() + b'\\r\\n\\r\\n' + body)\n" +
+  "      return\n" +
+  "    acc = base64.b64encode(hashlib.sha1((hdrs['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()\n" +
+  "    c.sendall(('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + acc + '\\r\\n\\r\\n').encode())\n" +
+  "    while True:\n" +
+  "      msg = recv_txt(c)\n" +
+  "      if msg is None: break\n" +
+  "      mid = msg.get('id')\n" +
+  "      meth = msg.get('method', '')\n" +
+  "      params = msg.get('params') or {}\n" +
+  "      sid = msg.get('sessionId')\n" +
+  "      cur_url = read_url()\n" +
+  "      reply = {'id': mid}\n" +
+  "      if sid: reply['sessionId'] = sid\n" +
+  "      if meth == 'Target.createBrowserContext':\n" +
+  "        reply['result'] = {'browserContextId': 'ctx-1'}\n" +
+  "      elif meth == 'Target.createTarget':\n" +
+  "        reply['result'] = {'targetId': 'T1'}\n" +
+  "      elif meth == 'Target.getTargets':\n" +
+  "        reply['result'] = {'targetInfos': [{'targetId': 'T1', 'type': 'page', 'title': 'Login', 'url': cur_url, 'browserContextId': 'ctx-1'}]}\n" +
+  "      elif meth == 'Target.attachToTarget':\n" +
+  "        reply['result'] = {'sessionId': 'S1'}\n" +
+  "      elif meth == 'Page.getFrameTree':\n" +
+  "        reply['result'] = {'frameTree': {'frame': {'id': 'F1', 'url': cur_url}}}\n" +
+  "      elif meth == 'Page.createIsolatedWorld':\n" +
+  "        reply['result'] = {'executionContextId': 11}\n" +
+  "      elif meth == 'Runtime.evaluate':\n" +
+  "        expr = params.get('expression', '')\n" +
+  "        if 'location.href' in expr:\n" +
+  "          if barrier is not None:\n" +
+  "            barrier.wait()\n" +
+  "          reply['result'] = {'result': {'value': {'url': cur_url, 'username': True, 'password': True, 'code': False, 'blocked': False}}}\n" +
+  "        else:\n" +
+  "          reply['result'] = {'result': {'value': True}}\n" +
+  "      else:\n" +
+  "        reply['result'] = {}\n" +
+  "      send_txt(c, reply)\n" +
+  "  except Exception:\n" +
+  "    pass\n" +
+  "  finally:\n" +
+  "    try: c.close()\n" +
+  "    except Exception: pass\n" +
+  "srv = socket.socket()\n" +
+  "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n" +
+  "srv.bind(('127.0.0.1', 0))\n" +
+  "srv.listen(32)\n" +
+  "port = srv.getsockname()[1]\n" +
+  "ws_path = '/devtools/browser/11111111-2222-3333-4444-555555555555'\n" +
+  "ws_url = f'ws://127.0.0.1:{port}{ws_path}'\n" +
+  "os.makedirs(profile, exist_ok=True)\n" +
+  "open(os.path.join(profile, 'DevToolsActivePort'), 'w').write(f'{port}\\n{ws_path}\\n')\n" +
+  "while True:\n" +
+  "  c, _ = srv.accept()\n" +
+  "  threading.Thread(target=handle, args=(c,), daemon=True).start()\n"
+  if fs_write(w, path, py).is_err() { return Err("write " + path + " failed") }
+  if chmod(path.as_cstr(), 493) != 0 { return Err("chmod " + path + " failed") }
+  Ok(())
+}
+
+fn test_wave11_signin_interleaved_waitpool_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w11-signin-interleaved"
+  let sess_ws = data + "/sessions/chat/w11-lb/workspace"
+  for d in [data + "/browser", data + "/mesh", sess_ws] {
+    if !station_sys::mkdir_p(d) { return Err("mkdir " + d) }
+  }
+  if fs_write(w, data + "/browser/contexts.json", "{\"ws\":\"\",\"contexts\":{}}\n").is_err() {
+    return Err("write contexts.json failed")
+  }
+  let cloud_json = "{\"origin\":\"https://still.fail\",\"station\":\"st-w11-lb\",\"workspace\":\"ws-w11\",\"workspaceName\":\"Team\",\"name\":\"w11\",\"token\":\"tok\",\"relayUrls\":[],\"peers\":[]}"
+  if !station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()) {
+    return Err("write cloud.json failed")
+  }
+  let state_path = data + "/cdp_state.json"
+  let fake_chrome = data + "/fake_chrome.py"
+  w11_write_fake_chrome(w, fake_chrome, state_path, 2)?
+  if fs_write(w, state_path, "{\"url\":\"https://example.com/login\"}").is_err() {
+    return Err("write cdp_state.json failed")
+  }
+  let cfg = base_codec::json_stringify(base_codec::json_obj([
+    ("browser", base_codec::json_obj([
+      ("engine", base_codec::json_str("chrome")),
+      ("binary", base_codec::json_str(fake_chrome)),
+    ])),
+  ]))
+  if fs_write(w, data + "/config.json", cfg).is_err() { return Err("write config.json failed") }
+
+  // Seed 70 unprepared thread memberships (>64 cc_latest_step batch size):
+  // thread 1 has older delivery (at=1), thread 2 ("old-0") has newer delivery (at=2).
+  match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => {
+      let _ = st.db.exec("CREATE TABLE IF NOT EXISTS signin_asks (id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS signin_asks_by_session ON signin_asks(session, status);")
+      if let Err(e) = st.db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,created_by,ws) VALUES('chat:w11-lb','ember','chat:w11-lb','claude','cc','m',?1,'tok-w11-lb',0,100,100,'pat@example.com','ws-w11')",
+        [base_codec::json_str(sess_ws)],
+      ) { st.close(); return Err("insert session: " + e.message) }
+      let _ = st.db.exec("BEGIN")
+      let _ = st.db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','first',1)", [])
+      let _ = st.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:w11-lb','ember',1)", [])
+      let _ = st.db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'chat:w11-lb',1)", [])
+      for i in 0..<70 {
+        let tid = i + 2
+        let ts = "old-" + i.to_string()
+        let _ = st.db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,1)", [base_codec::json_int(tid), base_codec::json_str(ts)])
+        let _ = st.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'chat:w11-lb','ember',?2)", [base_codec::json_int(tid), base_codec::json_int(i + 2)])
+      }
+      let _ = st.db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,'chat:w11-lb',2)", [])
+      let _ = st.db.exec("DELETE FROM latest_thread_scopes WHERE session='chat:w11-lb'; DELETE FROM latest_thread_rows WHERE session='chat:w11-lb'; DELETE FROM latest_thread_members WHERE session='chat:w11-lb';")
+      let _ = st.db.exec("COMMIT")
+      st.close()
+    }
+    Err(e) => return Err("Store::open: " + e.message)
+  }
+
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let admin = admin_r?
+  let events_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let events = events_r?
+  let req_r : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+  let req_box = req_r?
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let mut err_msg : Option[String] = None
+
+  let wc_res = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    if let Err(e) = h.chrome_open("chat:w11-lb") {
+      err_msg = Some("chrome_open failed: " + e)
+      return
+    }
+    let h_sess = h.clone()
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_sessions::run(w, data, "", 0, admin, events, req_box, ready, stop, connects=Some(move h_sess))
+      })
+      match ready.recv_timeout(15000L) {
+        Ok(Some(true)) => ()
+        _ => { err_msg = Some("host_sessions::run not ready"); host_runtime::cancel(stop); return }
+      }
+      // Dispatch TWO concurrent MCP sign_in requests simultaneously; fake_chrome's Barrier(2)
+      // guarantees both are concurrently in-flight inside WaitPool::SiteSigninLookup::run!
+      let ch1 = r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-w11-lb", r2_mcp_body(1, "sign_in", [("site", base_codec::json_str("example.com")), ("reason", base_codec::json_str("one"))])))
+      let ch2 = r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-w11-lb", r2_mcp_body(2, "sign_in", [("site", base_codec::json_str("example.com")), ("reason", base_codec::json_str("two"))])))
+      let r1 = match r2_wait_reply(ch1, 15000L, "interleaved sign_in 1") {
+        Ok(r) => r
+        Err(e) => { err_msg = Some(e); host_runtime::cancel(stop); return }
+      }
+      let r2 = match r2_wait_reply(ch2, 15000L, "interleaved sign_in 2") {
+        Ok(r) => r
+        Err(e) => { err_msg = Some(e); host_runtime::cancel(stop); return }
+      }
+      if r1.status != 200 || r1.body.contains("\"isError\":true") {
+        err_msg = Some("sign_in 1 failed: " + r1.status.to_string() + " " + r1.body)
+        host_runtime::cancel(stop); return
+      }
+      if r2.status != 200 || r2.body.contains("\"isError\":true") {
+        err_msg = Some("sign_in 2 failed: " + r2.status.to_string() + " " + r2.body)
+        host_runtime::cancel(stop); return
+      }
+      let id1 = w11_extract_signin_id(r1.body)
+      let id2 = w11_extract_signin_id(r2.body)
+      if id1 == "" || !id1.starts_with("g_") || id1 != id2 {
+        err_msg = Some("interleaved sign_in must share one g_ id, got id1=" + id1 + " id2=" + id2 + " b1=" + r1.body + " b2=" + r2.body)
+        host_runtime::cancel(stop); return
+      }
+      let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+        Ok(d) => d
+        Err(e) => { err_msg = Some("attach db: " + e.message); host_runtime::cancel(stop); return }
+      }
+      let asks = db.all("SELECT id FROM signin_asks WHERE session='chat:w11-lb'", []).unwrap_or([])
+      if asks.length() != 1 {
+        err_msg = Some("expected exactly 1 signin_asks row, got " + asks.length().to_string())
+        db.close(); host_runtime::cancel(stop); return
+      }
+      let cards = db.all("SELECT thread FROM entries WHERE card IS NOT NULL", []).unwrap_or([])
+      if cards.length() != 1 {
+        err_msg = Some("expected exactly 1 posted card, got " + cards.length().to_string())
+        db.close(); host_runtime::cancel(stop); return
+      }
+      let card_tid = match sql_db::row_val(cards[0], "thread") { Num(n, _) => n.to_int64(); _ => -1L }
+      if card_tid != 2L {
+        err_msg = Some("expected sign-in card on latest delivered thread 2 (old-0), got thread " + card_tid.to_string())
+        db.close(); host_runtime::cancel(stop); return
+      }
+      let scope_row = db.first("SELECT complete FROM latest_thread_scopes WHERE session='chat:w11-lb'", []).unwrap_or(None)
+      let complete = match scope_row { Some(r) => match sql_db::row_val(r, "complete") { Num(n, _) => n == 1.0; _ => false }; None => false }
+      if !complete {
+        err_msg = Some("expected latest_thread_scopes.complete = 1 after WaitPool preparation")
+      }
+      db.close()
+      host_runtime::cancel(stop)
+    })
+  })
+  let _ = host_upkeep::remove_tree_under_root(base, data)
+  if let Err(e) = wc_res { return Err("with_connects failed: " + e) }
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}
+
+fn w11_ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 { b[i] = (c + 32).to_byte() }
+  }
+  b.to_string()
+}
+
+fn w11_parse_int(s : String) -> Int {
+  let t = s.trim()
+  let mut v = 0
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c < 48 || c > 57 { return v }
+    v = v * 10 + (c - 48)
+  }
+  v
+}
+
+fn w11_http_read_req(w : World, fd : Int) -> String {
+  let mut raw = ""
+  let mut header_end = -1
+  let mut content_len = 0
+  for _ in 0..<64 {
+    let chunk = tcp_read(w, fd, 8192)
+    if chunk == "" { break }
+    raw = raw + chunk
+    if header_end < 0 {
+      header_end = raw.index_of("\r\n\r\n")
+      if header_end >= 0 {
+        let head = raw.slice(0, header_end)
+        for line in head.split("\r\n") {
+          let lower = w11_ascii_lower(line)
+          if lower.starts_with("content-length:") {
+            content_len = w11_parse_int(line.slice(15, line.length()))
+          }
+        }
+      }
+    }
+    if header_end >= 0 && raw.length() - (header_end + 4) >= content_len { break }
+  }
+  raw
+}
+
+fn test_wave11_signin_slack_external_http_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w11-signin-slack"
+  let sess_ws = data + "/sessions/slack/w11-sl/workspace"
+  for d in [data + "/browser", data + "/mesh", sess_ws] {
+    if !station_sys::mkdir_p(d) { return Err("mkdir " + d) }
+  }
+  if fs_write(w, data + "/browser/contexts.json", "{\"ws\":\"\",\"contexts\":{}}\n").is_err() {
+    return Err("write contexts.json failed")
+  }
+  let cloud_json = "{\"origin\":\"https://still.fail\",\"station\":\"st-w11-sl\",\"workspace\":\"ws-w11\",\"workspaceName\":\"Team\",\"name\":\"w11\",\"token\":\"tok\",\"relayUrls\":[],\"peers\":[]}"
+  if !station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()) {
+    return Err("write cloud.json failed")
+  }
+  let state_path = data + "/cdp_state.json"
+  let fake_chrome = data + "/fake_chrome.py"
+  w11_write_fake_chrome(w, fake_chrome, state_path, 1)?
+  if fs_write(w, state_path, "{\"url\":\"https://github.com/login\"}").is_err() {
+    return Err("write cdp_state.json failed")
+  }
+  let cfg = base_codec::json_stringify(base_codec::json_obj([
+    ("language", base_codec::json_str("zh")),
+    ("browser", base_codec::json_obj([
+      ("engine", base_codec::json_str("chrome")),
+      ("binary", base_codec::json_str(fake_chrome)),
+    ])),
+    ("connects", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("sl-w11")),
+        ("kind", base_codec::json_str("slack")),
+        ("workspace", base_codec::json_str("ws-w11")),
+        ("enabled", base_codec::json_bool(true)),
+        ("slack", base_codec::json_obj([
+          ("botToken", base_codec::json_str("xoxb-w11-signin")),
+          ("teamId", base_codec::json_str("T_W11")),
+        ])),
+      ]),
+    ])),
+  ]))
+  if fs_write(w, data + "/config.json", cfg).is_err() { return Err("write config.json failed") }
+
+  match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => {
+      let _ = st.db.exec("CREATE TABLE IF NOT EXISTS signin_asks (id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS signin_asks_by_session ON signin_asks(session, status);")
+      if let Err(e) = st.db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,created_by,ws) VALUES('slack:w11-sl','sl-w11','slack:w11-sl','claude','cc','m',?1,'tok-w11-sl',0,100,100,'pat@example.com','ws-w11')",
+        [base_codec::json_str(sess_ws)],
+      ) { st.close(); return Err("insert slack session: " + e.message) }
+      let _ = st.db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(10,'slack:T_W11','C_W11','1700000000.000100',1)", [])
+      let _ = st.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'slack:w11-sl','sl-w11',1)", [])
+      st.close()
+    }
+    Err(e) => return Err("Store::open: " + e.message)
+  }
+
+  // Start local loopback Slack HTTP stub serving 2 requests:
+  // #1 succeeds with {"ok":true,"ts":"1700000001.000001"}; #2 fails with {"ok":false,"error":"channel_not_found"}.
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  if listener < 0 { return Err("tcp_listen slack stub failed") }
+  let slack_port = tcp_local_port(w, listener)
+  let captured_reqs : Channel[String] = Channel::new(4)
+  let stub_stop = AtomicInt::new(0)
+  let stop_stub = fn() -> Unit {
+    if stub_stop.fetch_add(1) == 0 {
+      let wake_fd = tcp_connect(w, "127.0.0.1", slack_port)
+      if wake_fd >= 0 { tcp_close(w, wake_fd) }
+    }
+  }
+  let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), ("http://127.0.0.1:" + slack_port.to_string()).as_cstr(), 1)
+
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let admin = admin_r?
+  let events_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let events = events_r?
+  let req_r : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+  let req_box = req_r?
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let mut err_msg : Option[String] = None
+
+  let wc_res = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    if let Err(e) = h.chrome_open("slack:w11-sl") {
+      err_msg = Some("chrome_open failed: " + e)
+      return
+    }
+    let h_sess = h.clone()
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        for req_idx in 0..<2 {
+          if stub_stop.load() != 0 { break }
+          let cfd = tcp_accept(w, listener)
+          if cfd < 0 { break }
+          if stub_stop.load() != 0 { tcp_close(w, cfd); break }
+          let raw = w11_http_read_req(w, cfd)
+          let _ = captured_reqs.send(raw)
+          let body = if req_idx == 0 {
+            "{\"ok\":true,\"ts\":\"1700000001.000001\"}"
+          } else {
+            "{\"ok\":false,\"error\":\"channel_not_found\"}"
+          }
+          let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+          let _ = tcp_write(w, cfd, resp)
+          tcp_close(w, cfd)
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let _ = host_sessions::run(w, data, "", 0, admin, events, req_box, ready, stop, connects=Some(move h_sess))
+      })
+      match ready.recv_timeout(15000L) {
+        Ok(Some(true)) => ()
+        _ => { err_msg = Some("host_sessions::run not ready"); host_runtime::cancel(stop); stop_stub(); return }
+      }
+
+      // (1) Live external Slack non-card sign_in post -> real HTTP POST /chat.postMessage
+      let r1 = match r2_wait_reply(
+        r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-w11-sl", r2_mcp_body(1, "sign_in", [("site", base_codec::json_str("github.com")), ("reason", base_codec::json_str("看 PR"))]))),
+        15000L, "slack sign_in 1",
+      ) {
+        Ok(r) => r
+        Err(e) => { err_msg = Some(e); host_runtime::cancel(stop); stop_stub(); return }
+      }
+      if r1.status != 200 || r1.body.contains("\"isError\":true") || !r1.body.contains("Asked pat@example.com to sign in to github.com") {
+        err_msg = Some("slack sign_in 1 unexpected reply: " + r1.status.to_string() + " " + r1.body)
+        host_runtime::cancel(stop); stop_stub(); return
+      }
+      let http1 = match captured_reqs.recv_timeout(5000L) {
+        Ok(Some(v)) => v
+        _ => { err_msg = Some("missing Slack HTTP POST #1"); host_runtime::cancel(stop); stop_stub(); return }
+      }
+      let http1_lower = w11_ascii_lower(http1)
+      if !http1.starts_with("POST /chat.postMessage ") {
+        err_msg = Some("expected POST /chat.postMessage, got: " + http1)
+        host_runtime::cancel(stop); stop_stub(); return
+      }
+      if !http1_lower.contains("authorization: bearer xoxb-w11-signin") {
+        err_msg = Some("missing Slack Bearer auth header: " + http1)
+        host_runtime::cancel(stop); stop_stub(); return
+      }
+      let body1 = match http1.index_of("\r\n\r\n") { i if i >= 0 => http1.slice(i + 4, http1.length()); _ => "" }
+      if !body1.contains("channel=C_W11") || !body1.contains("thread_ts=1700000000.000100") {
+        err_msg = Some("missing channel/thread_ts in Slack POST body: " + body1)
+        host_runtime::cancel(stop); stop_stub(); return
+      }
+      if !body1.contains("screen%2Fbrowser%253AT1") && !body1.contains("screen/browser%3AT1") {
+        err_msg = Some("missing screen/browser%3AT1 link in Slack POST body: " + body1)
+        host_runtime::cancel(stop); stop_stub(); return
+      }
+      // Node `station/src/slack/surface.ts:472-495` sends plain markdown blocks for non-card posts (never interactive card/actions/button blocks).
+      let blocks1 = w7_form_param(body1, "blocks")
+      let mut only_markdown_blocks = false
+      match base_codec::json_parse(blocks1) {
+        Ok(Arr(bs)) if bs.length() > 0 => {
+          only_markdown_blocks = true
+          for b in bs {
+            if w7_json_str(b, "type") != "markdown" { only_markdown_blocks = false }
+          }
+        }
+        _ => ()
+      }
+      if !only_markdown_blocks || blocks1.contains("\"actions\"") || blocks1.contains("\"button\"") || body1.contains("\"signin\"") {
+        err_msg = Some("Slack sign_in must post plain markdown blocks without interactive card/actions: " + body1)
+        host_runtime::cancel(stop); stop_stub(); return
+      }
+
+      // (2) Live Slack HTTP failure -> ConnectPost sends Request::SiteSigninPostFailed -> status='ended' rollback!
+      let _ = fs_write(w, state_path, "{\"url\":\"https://gitlab.com/login\"}")
+      let r2 = match r2_wait_reply(
+        r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-w11-sl", r2_mcp_body(2, "sign_in", [("site", base_codec::json_str("gitlab.com")), ("reason", base_codec::json_str("CI"))]))),
+        15000L, "slack sign_in 2 rollback",
+      ) {
+        Ok(r) => r
+        Err(e) => { err_msg = Some(e); host_runtime::cancel(stop); stop_stub(); return }
+      }
+      if r2.status != 200 || !r2.body.contains("\"isError\":true") {
+        err_msg = Some("expected isError:true on Slack post failure, got: " + r2.body)
+        host_runtime::cancel(stop); stop_stub(); return
+      }
+      let _ = captured_reqs.recv_timeout(5000L)
+      // Synchronize with actor via a quick MCP call so Request::SiteSigninPostFailed is processed deterministically.
+      let _ = r2_wait_reply(
+        r2_send_cmd(req_box, host_sessions::Command::Mcp("Bearer tok-w11-sl", r2_mcp_body(3, "sign_in", [("site", base_codec::json_str("gitlab.com")), ("cancel", base_codec::json_bool(true))]))),
+        10000L, "sync after rollback",
+      )
+      let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+        Ok(d) => d
+        Err(e) => { err_msg = Some("attach db: " + e.message); host_runtime::cancel(stop); stop_stub(); return }
+      }
+      let non_card_entries = db.all("SELECT card FROM entries WHERE thread=10", []).unwrap_or([])
+      if non_card_entries.length() != 1 || !(sql_db::row_val(non_card_entries[0], "card") is Null) {
+        err_msg = Some("expected 1 non-card entry on Slack thread 10, got " + non_card_entries.length().to_string())
+        db.close(); host_runtime::cancel(stop); stop_stub(); return
+      }
+      let gh_status = match db.first("SELECT status FROM signin_asks WHERE session='slack:w11-sl' AND json_extract(body,'$.site')='github.com'", []).unwrap_or(None) {
+        Some(r) => match sql_db::row_val(r, "status") { Str(v) => v; _ => "" }
+        None => ""
+      }
+      let gl_status = match db.first("SELECT status FROM signin_asks WHERE session='slack:w11-sl' AND json_extract(body,'$.site')='gitlab.com'", []).unwrap_or(None) {
+        Some(r) => match sql_db::row_val(r, "status") { Str(v) => v; _ => "" }
+        None => ""
+      }
+      if gh_status != "pending" || gl_status != "ended" {
+        err_msg = Some("expected github.com=pending & gitlab.com=ended, got gh=" + gh_status + " gl=" + gl_status)
+      }
+      db.close()
+      host_runtime::cancel(stop)
+      stop_stub()
+    })
+  })
+  tcp_close(w, listener)
+  let _ = unsetenv("STILLFAIL_SLACK_API".as_cstr())
+  let _ = host_upkeep::remove_tree_under_root(base, data)
+  if let Err(e) = wc_res { return Err("with_connects failed: " + e) }
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}

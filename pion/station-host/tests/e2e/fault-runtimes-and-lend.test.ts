@@ -14,7 +14,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { createSocket } from "node:dgram";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as httpServer, request } from "node:http";
 import { type AddressInfo, createServer as netServer, type Server, type Socket } from "node:net";
@@ -115,14 +114,6 @@ const readJson = (p: string) => {
   }
 };
 const linesOf = (p: string): string[] => (existsSync(p) ? readFileSync(p, "utf8").split("\n").filter((l) => l !== "") : []);
-
-async function freeUdpPort(): Promise<number> {
-  const socket = createSocket("udp4");
-  await new Promise<void>((r) => socket.bind(0, "127.0.0.1", () => r()));
-  const port = socket.address().port;
-  await new Promise<void>((r) => socket.close(() => r()));
-  return port;
-}
 
 const TOOLS = ["sh", "ps", "mv", "cat", "curl", "sleep", "echo", "printf", "env", "git", "ls", "find", "sort", "rm", "mkdir", "cp", "dirname", "basename", "sed", "tr", "head", "wc", "uname", "lsof", "pwd", "touch", "date"];
 
@@ -334,6 +325,7 @@ const cloudJson = (data: string, o: { origin: string; id: string; name: string; 
 /// The control plane of the test's: its HTTP answered `{}`, its presence socket given each station's state and held.
 async function plane(stateOf: (station: string) => object) {
   const sockets: WebSocket[] = [];
+  const byStation = new Map<string, WebSocket>();
   const server = httpServer((req, res) => {
     req.resume();
     req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
@@ -342,11 +334,16 @@ async function plane(stateOf: (station: string) => object) {
   server.on("upgrade", (req, socket, head) => {
     if (!req.url?.startsWith("/v1/stations/connect")) return void socket.destroy();
     wss.handleUpgrade(req, socket, head, (ws) => {
+      const id = String(req.headers["x-stillfail-station"] ?? "");
       sockets.push(ws);
+      byStation.set(id, ws);
+      ws.on("close", () => {
+        if (byStation.get(id) === ws) byStation.delete(id);
+      });
       ws.on("message", (m) => {
         if (String(m) === "ping") ws.send("pong");
       });
-      ws.send(JSON.stringify({ type: "state", relay_urls: [], revocations: [], ...stateOf(String(req.headers["x-stillfail-station"] ?? "")) }));
+      ws.send(JSON.stringify({ type: "state", relay_urls: [], revocations: [], ...stateOf(id) }));
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
@@ -356,10 +353,16 @@ async function plane(stateOf: (station: string) => object) {
     server.closeAllConnections();
     server.close();
   });
-  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+  const connected = (id: string) => byStation.get(id)?.readyState === 1;
+  const pushAll = () => {
+    for (const [id, ws] of byStation) {
+      if (ws.readyState === 1) ws.send(JSON.stringify({ type: "state", relay_urls: [], revocations: [], ...stateOf(id) }));
+    }
+  };
+  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, connected, pushAll };
 }
 
-type Launched = { child: ChildProcess; door: number; stop: () => Promise<void>; err: () => string; alive: () => boolean };
+type Launched = { child: ChildProcess; door: number; stop: () => Promise<void>; err: () => string; meshPort: () => number | null; alive: () => boolean };
 
 /// `stillfail-reader run` under a launcher of the test's (its descriptors: the agents' door, the loopback port and its
 /// channel), ready and its door open.
@@ -391,6 +394,11 @@ async function launch(data: string, app: string, env: Record<string, string>): P
   child.stderr!.on("data", (d) => (err += d));
   const ended = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
   const tail = () => err.slice(-4000);
+  const meshPort = (): number | null => {
+    let port: number | null = null;
+    for (const m of err.matchAll(/mesh listening[^\n]*?sockets=[^\n]*?127\.0\.0\.1:(\d+)/g)) port = Number(m[1]);
+    return port;
+  };
   await given("the station ready", () => said.some((m) => m.ready === true), () => `said=${JSON.stringify(said)}; ${tail()}`);
   const door = (await given("the agents' door", () => said.find((m) => m.serving === "mcp"), tail)).port as number;
   const alive = () => child.exitCode === null && child.signalCode === null;
@@ -399,7 +407,7 @@ async function launch(data: string, app: string, env: Record<string, string>): P
     channel.write(`${JSON.stringify({ op: "stop" })}\n`);
     assert.equal(await ended, 0, tail());
   };
-  return { child, door, stop, err: tail, alive };
+  return { child, door, stop, err: tail, meshPort, alive };
 }
 
 type Answer = { status: number; text: string; json: any };
@@ -659,16 +667,28 @@ type Two = {
 async function twoStations(profilesA: object[], profilesB: object[], scripts: Record<string, string>, before: (a: string, b: string) => void = () => {}): Promise<Two> {
   const [a, b] = [stationDir({ language: "en", updateChannel: "beta", profiles: profilesA, maxNudges: 0 }), stationDir({ language: "en", updateChannel: "beta", profiles: profilesB, maxNudges: 0 })];
   before(a.data, b.data);
-  const [portA, portB] = [await freeUdpPort(), await freeUdpPort()];
-  const peers = [{ id: a.id, name: "alpha", ips: [`127.0.0.1:${portA}`] }, { id: b.id, name: "beta", ips: [`127.0.0.1:${portB}`] }];
+  let peers: { id: string; name: string; ips: string[] }[] = [];
   const p = await plane((station) => ({ workspace: "w1", workspace_name: "团队", name: station === a.id ? "alpha" : "beta", peers }));
   cloudJson(a.data, { origin: p.origin, id: a.id, name: "alpha", peers });
   cloudJson(b.data, { origin: p.origin, id: b.id, name: "beta", peers });
   const out = fresh("out");
-  const alpha = await launch(a.data, a.app, { PATH: toolsPath(scripts), FAKE_OUT: out, FAKE_STATION: "alpha", STILLFAIL_MESH_BIND_ADDR: `127.0.0.1:${portA}` });
-  const beta = await launch(b.data, b.app, { PATH: toolsPath(scripts), FAKE_OUT: out, FAKE_STATION: "beta", STILLFAIL_MESH_BIND_ADDR: `127.0.0.1:${portB}` });
+  const alpha = await launch(a.data, a.app, { PATH: toolsPath(scripts), FAKE_OUT: out, FAKE_STATION: "alpha", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
+  const beta = await launch(b.data, b.app, { PATH: toolsPath(scripts), FAKE_OUT: out, FAKE_STATION: "beta", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
   const both = () => `alpha: ${alpha.err()}\nbeta: ${beta.err()}`;
-  for (const d of [a.data, b.data]) await given("online at the plane", () => readJson(join(d, "run", "presence.json"))?.online === true, both);
+  const [portA, portB] = [
+    await given("alpha mesh listening", () => alpha.meshPort(), both),
+    await given("beta mesh listening", () => beta.meshPort(), both),
+  ];
+  const expectedIps = new Map([[a.id, `127.0.0.1:${portA}`], [b.id, `127.0.0.1:${portB}`]]);
+  peers = [{ id: a.id, name: "alpha", ips: [expectedIps.get(a.id)!] }, { id: b.id, name: "beta", ips: [expectedIps.get(b.id)!] }];
+  for (const s of [a, b]) await given("online at the plane", () => readJson(join(s.data, "run", "presence.json"))?.online === true && p.connected(s.id), both);
+  p.pushAll();
+  for (const d of [a.data, b.data]) {
+    await given("peers updated with bound ports", () => {
+      const ps = readJson(join(d, "mesh", "cloud.json"))?.peers;
+      return Array.isArray(ps) && ps.length === 2 && ps.every((x: any) => Array.isArray(x.ips) && x.ips.length === 1 && x.ips[0] === expectedIps.get(x.id));
+    }, both);
+  }
   const page = async (to = b.id) => (await http(alpha.door, `/admin-api/move?to=${to}`)).json;
   return { a, b, alpha, beta, out, both, page };
 }

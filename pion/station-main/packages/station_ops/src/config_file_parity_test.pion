@@ -1,0 +1,285 @@
+// Full parity tests for `station/test/config-file.test.ts` (lines 1-196) against production
+// `station_ops::ConfigFile` (open, raw, update, update_soon, flush_next_write, flush_all_writes,
+// watch/on_fs_event, external edits, corrupt/encrypted refusal, write failure recovery, and
+// update-during-update_soon race preservation).
+
+import "base_codec"
+import "station_sys"
+
+fn cf_str_field(v : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(v, key) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+
+fn cf_int_field(v : base_codec::Json, key : String) -> Int {
+  match base_codec::json_get(v, key) {
+    Some(Num(n, _)) => n.to_int()
+    _ => -1
+  }
+}
+
+fn cf_bool_field(v : base_codec::Json, key : String) -> Bool {
+  base_codec::json_get(v, key) is Some(Bool(true))
+}
+
+fn cf_mem_text(mem : MemFs, path : String) -> String {
+  match mem.ops().read_text(path) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+}
+
+fn cf_set(v : base_codec::Json, key : String, v2 : base_codec::Json) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = match v {
+    Obj(fs) => fs
+    _ => []
+  }
+  base_codec::json_obj_set(fields, key, v2)
+  base_codec::json_obj(fields)
+}
+
+fn cf_counting_fs(mem : MemFs, counter : Array[Int], fail_rename : Array[Bool]) -> OpsFs {
+  let base = mem.ops()
+  OpsFs::{
+    ..base,
+    read_bytes: fn(p : String) -> Result[Bytes, FsErr] {
+      counter[0] = counter[0] + 1
+      (base.read_bytes)(p)
+    },
+    rename: fn(from : String, to : String) -> Result[Unit, FsErr] {
+      if fail_rename[0] {
+        return Err(FsErr::Other("ENOTEMPTY: directory in the way"))
+      }
+      (base.rename)(from, to)
+    },
+    stat: fn(p : String) -> Result[FileMeta, FsErr] {
+      counter[0] = counter[0] + 1
+      (base.stat)(p)
+    },
+  }
+}
+
+test "parity(config-file): unreadable initial config and external edit refused without clobbering, recovery works" {
+  let mem = MemFs::new()
+  let path = "/d/config.json"
+  let corrupt = "%TSD-Header-###%secret"
+  let _ = mem.put_text(path, corrupt)
+  let i18n = I18nState::new()
+  let _ = i18n.set_station_lang(Some("en"))
+  match ConfigFile::open(mem.ops(), "/d", i18n=i18n) {
+    Ok(_) => panic("expected unreadable initial config to fail")
+    Err(e) => {
+      let msg = config_err_msg(e)
+      assert_true(msg.contains(path), "error must include file path: " + msg)
+      assert_true(msg.contains("encrypt") || msg.contains("Encrypt"), "error must mention encryption: " + msg)
+      assert_true(!msg.contains("secret"), "error must not leak file secret: " + msg)
+    }
+  }
+  assert_true(cf_mem_text(mem, path) == corrupt, "corrupt initial file untouched")
+
+  // Unreadable external edit keeps last settings, refuses update, recovers when valid JSON returns.
+  let _ = mem.put_text(path, "{\"language\":\"en\",\"profiles\":[]}")
+  let cfg = match ConfigFile::open(mem.ops(), "/d", i18n=i18n) { Ok(c) => c; Err(e) => panic(config_err_msg(e)) }
+  let cipher = "%TSD-Header-###%ciphertext"
+  let _ = mem.put_text(path, cipher)
+  assert_true(cf_str_field(cfg.raw(), "language") == "en", "keeps last good language")
+  match cfg.update(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "language", base_codec::json_str("zh")) }) {
+    Ok(_) => panic("update must refuse encrypted external edit")
+    Err(e) => {
+      let msg = config_err_msg(e)
+      assert_true(msg.contains("encrypt") || msg.contains("Encrypt"), "update error mentions encrypt: " + msg)
+    }
+  }
+  assert_true(cf_mem_text(mem, path) == cipher, "encrypted file untouched")
+  let _ = mem.put_text(path, "{\"language\":\"zh\"}")
+  assert_true(cf_str_field(cfg.raw(), "language") == "zh", "recovers when valid JSON written back")
+}
+
+test "parity(config-file): watched update_soon makes zero sync FS reads, coalesces in order, detects external rename and writeback" {
+  let mem = MemFs::new()
+  let path = "/w/config.json"
+  let _ = mem.put_text(path, "{\"kept\":true}")
+  let sync_reads = [0]
+  let fail_rename = [false]
+  let fs = cf_counting_fs(mem, sync_reads, fail_rename)
+  let cfg = match ConfigFile::open(fs, "/w") { Ok(c) => c; Err(e) => panic(config_err_msg(e)) }
+  cfg.enable_virtual_watch()
+  let told : Array[base_codec::Json] = []
+  let _ = cfg.listen(fn(raw : base_codec::Json) -> Unit { told.push(raw) })
+
+  // Reset sync read counter: watched `update_soon`, `raw()`, watch callbacks (`on_fs_event_defer`),
+  // external atomic rename, and external writeback must do ZERO sync stat/read calls on the main thread.
+  sync_reads[0] = 0
+  let (_, edited) = match cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "a", base_codec::json_int(1)) }) {
+    Ok(v) => v
+    Err(e) => panic(config_err_msg(e))
+  }
+  assert_true(cf_int_field(edited, "a") == 1, "edited has a=1")
+  assert_true(cf_int_field(cfg.raw(), "a") == 1, "raw() has a=1")
+  // Watch event arriving while `writing > 0` must NOT be dropped: sets `reload_again = true` and defers!
+  assert_true(!cfg.on_fs_event_defer(station_sys::FsChangeKind::Change, "config.json"), "watch event deferred while writing > 0")
+  assert_true(cfg.reload_again, "reload_again preserved when watch event arrives mid-write")
+  let flushed = cfg.flush_all_writes()
+  assert_true(flushed.length() == 1 && flushed[0].1.is_ok(), "flush write ok")
+  // Own write read back via off-thread reload must NOT notify listeners again.
+  let own_text = cf_mem_text(mem, path)
+  let _ = cfg.apply_async_reload("stamp-own", Some(own_text))
+  assert_true(told.length() == 1, "own write read back is not re-notified, told=" + told.length().to_string())
+
+  // External atomic write beside + rename into place: watch callback defers (0 sync I/O), off-thread read applies.
+  let ext_text = "{\"kept\":true,\"a\":1,\"b\":2}\n"
+  let _ = mem.put_text(path, ext_text)
+  assert_true(cfg.on_fs_event_defer(station_sys::FsChangeKind::Rename, "config.json.tmp"), "external rename schedules off-thread reload")
+  assert_true(cfg.apply_async_reload("stamp-ext-1", Some(ext_text)) is Ok(true), "off-thread reload applied external rename")
+  assert_true(cf_int_field(cfg.raw(), "b") == 2, "raw() reflects b=2")
+  assert_true(told.length() == 2, "external edit notified")
+
+  // Written back elsewhere to the exact text this process wrote earlier: still noticed and told!
+  let back_text = format_config_json(edited)
+  let _ = mem.put_text(path, back_text)
+  assert_true(cfg.on_fs_event_defer(station_sys::FsChangeKind::Change, "config.json"), "writeback schedules off-thread reload")
+  assert_true(cfg.apply_async_reload("stamp-ext-2", Some(back_text)) is Ok(true), "external writeback to same text must still be detected")
+  assert_true(base_codec::json_get(cfg.raw(), "b") is None, "b removed after writeback")
+  assert_true(told.length() == 3, "told has 3 notifications: own + external + writeback")
+  // Entire watched block (update_soon, raw, own write, external rename, external writeback): ZERO sync stat/read calls!
+  assert_true(sync_reads[0] == 0, "entire watched lifecycle must do 0 sync stat/read calls on main thread, got " + sync_reads[0].to_string())
+}
+
+test "parity(config-file): concurrent update_soon edits coalesce in order, bad check changes nothing, and write failure recovers" {
+  let mem = MemFs::new()
+  let path = "/q/config.json"
+  let _ = mem.put_text(path, "{\"n\":[]}")
+  let sync_reads = [0]
+  let fail_rename = [false]
+  let fs = cf_counting_fs(mem, sync_reads, fail_rename)
+  let cfg = match ConfigFile::open(fs, "/q") { Ok(c) => c; Err(e) => panic(config_err_msg(e)) }
+  cfg.check = fn(raw : base_codec::Json, _data : String) -> Option[String] {
+    if cf_bool_field(raw, "bad") { Some("bad is refused") } else { None }
+  }
+  cfg.enable_virtual_watch()
+
+  let push_k = fn(k : Int) -> base_codec::Json {
+    match cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json {
+      let arr : Array[base_codec::Json] = match base_codec::json_get(raw, "n") {
+        Some(Arr(xs)) => xs
+        _ => []
+      }
+      arr.push(base_codec::json_int(k))
+      cf_set(raw, "n", base_codec::json_arr(arr))
+    }) {
+      Ok((_, v)) => v
+      Err(e) => panic(config_err_msg(e))
+    }
+  }
+  let v1 = push_k(1)
+  let v2 = push_k(2)
+  let v3 = push_k(3)
+  assert_true(base_codec::json_stringify(base_codec::json_get(v1, "n").unwrap_or(base_codec::json_null())) == "[1]", "v1=[1]")
+  assert_true(base_codec::json_stringify(base_codec::json_get(v2, "n").unwrap_or(base_codec::json_null())) == "[1,2]", "v2=[1,2]")
+  assert_true(base_codec::json_stringify(base_codec::json_get(v3, "n").unwrap_or(base_codec::json_null())) == "[1,2,3]", "v3=[1,2,3]")
+  let flushed = cfg.flush_all_writes()
+  assert_true(flushed.length() == 3 && flushed[0].1.is_ok() && flushed[1].1.is_ok() && flushed[2].1.is_ok(), "all 3 queued writes settled")
+  let disk_before = cf_mem_text(mem, path)
+  assert_true(disk_before.contains("1") && disk_before.contains("2") && disk_before.contains("3"), "disk holds [1,2,3]")
+
+  // Failed check leaves memory and disk unchanged.
+  match cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "bad", base_codec::json_bool(true)) }) {
+    Ok(_) => panic("bad check must reject")
+    Err(e) => assert_true(config_err_msg(e).contains("bad is refused"), "check error message")
+  }
+  assert_true(cf_mem_text(mem, path) == disk_before, "disk unchanged on check failure")
+  assert_true(base_codec::json_get(cfg.raw(), "bad") is None, "memory unchanged on check failure")
+
+  // Write failure (directory in the way) is reported to its callers; subsequent edit succeeds once cleared.
+  fail_rename[0] = true
+  let _ = cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "m", base_codec::json_int(1)) })
+  let r_fail1 = cfg.flush_next_write()
+  assert_true(match r_fail1 { Some((_, Err(_))) => true; _ => false }, "first failed write reported")
+  let _ = cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "m", base_codec::json_int(2)) })
+  let r_fail2 = cfg.flush_next_write()
+  assert_true(match r_fail2 { Some((_, Err(_))) => true; _ => false }, "second failed write reported")
+  fail_rename[0] = false
+  let _ = cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "m", base_codec::json_int(3)) })
+  let r_ok = cfg.flush_next_write()
+  assert_true(match r_ok { Some((_, Ok(_))) => true; _ => false }, "subsequent write succeeds after obstacle cleared")
+  assert_true(cf_mem_text(mem, path).contains("\"m\": 3"), "disk holds m=3")
+}
+
+test "parity(config-file): unwatched update_soon picks up external edits and refuses corrupt file until valid" {
+  let mem = MemFs::new()
+  let path = "/u/config.json"
+  let i18n = I18nState::new()
+  let _ = i18n.set_station_lang(Some("en"))
+  let _ = mem.put_text(path, "{\"language\":\"en\"}")
+  let cfg = match ConfigFile::open(mem.ops(), "/u", i18n=i18n) { Ok(c) => c; Err(e) => panic(config_err_msg(e)) }
+
+  let _ = mem.put_text(path, "{\"language\":\"en\",\"elsewhere\":true}")
+  assert_true(cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "here", base_codec::json_bool(true)) }).is_ok(), "unwatched update_soon ok")
+  let _ = cfg.flush_all_writes()
+  let stored = cf_mem_text(mem, path)
+  assert_true(stored.contains("\"elsewhere\": true") && stored.contains("\"here\": true"), "kept elsewhere + here")
+
+  let cipher = "%TSD-Header-###%ciphertext"
+  let _ = mem.put_text(path, cipher)
+  match cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "language", base_codec::json_str("zh")) }) {
+    Ok(_) => panic("unwatched update_soon must refuse encrypted file")
+    Err(e) => assert_true(config_err_msg(e).contains("encrypt") || config_err_msg(e).contains("Encrypt"), "mentions encrypt")
+  }
+  assert_true(cf_mem_text(mem, path) == cipher, "encrypted file untouched")
+  assert_true(cf_str_field(cfg.raw(), "language") == "en", "last good raw() kept while file invalid")
+
+  let _ = mem.put_text(path, "{\"language\":\"zh\"}")
+  assert_true(cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "again", base_codec::json_bool(true)) }).is_ok(), "recovers after valid json")
+  let _ = cfg.flush_all_writes()
+  let final_disk = cf_mem_text(mem, path)
+  assert_true(final_disk.contains("\"language\": \"zh\"") && final_disk.contains("\"again\": true"), "disk holds zh + again")
+  assert_true(cf_str_field(cfg.raw(), "language") == "zh", "raw() holds zh")
+
+  // Reload I/O failure (e.g. EACCES) in unwatched `update_soon` must fail closed and never clobber disk with stale snapshot.
+  let fail_io = [false]
+  let base_io = mem.ops()
+  let io_fs = OpsFs::{
+    ..base_io,
+    stat: fn(p : String) -> Result[FileMeta, FsErr] {
+      if fail_io[0] { Err(FsErr::PermissionDenied(p)) } else { (base_io.stat)(p) }
+    },
+  }
+  let cfg_io = match ConfigFile::open(io_fs, "/u") { Ok(c) => c; Err(e) => panic(config_err_msg(e)) }
+  fail_io[0] = true
+  match cfg_io.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "stale", base_codec::json_bool(true)) }) {
+    Ok(_) => panic("reload I/O failure must reject update_soon instead of clobbering with stale snapshot")
+    Err(ConfigError::Io(FsErr::PermissionDenied(_))) => ()
+    Err(e) => panic("expected PermissionDenied, got " + config_err_msg(e))
+  }
+  assert_true(!cf_mem_text(mem, path).contains("stale"), "disk must not be clobbered on reload I/O error")
+}
+
+test "parity(config-file): update while update_soon is in-flight keeps both edits in memory and on disk (unwatched and watched)" {
+  for watched in [false, true] {
+    let mem = MemFs::new()
+    let path = "/r/config.json"
+    let _ = mem.put_text(path, "{\"kept\":true}")
+    let cfg = match ConfigFile::open(mem.ops(), "/r") { Ok(c) => c; Err(e) => panic(config_err_msg(e)) }
+    if watched { cfg.enable_virtual_watch() }
+
+    // 1. `update_soon` takes `{ team: "T1" }` in memory, write still in-flight (not flushed yet).
+    assert_true(cfg.update_soon(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "team", base_codec::json_str("T1")) }).is_ok(), "update_soon team")
+    // 2. Synchronous `update` takes `{ tokens: { cl: "x" } }` while `update_soon` is still writing.
+    let tok = base_codec::json_obj([("cl", base_codec::json_str("x"))])
+    assert_true(cfg.update(fn(raw : base_codec::Json) -> base_codec::Json { cf_set(raw, "tokens", tok) }).is_ok(), "update tokens")
+    // 3. Flush all queued writes (simulating the in-flight write and follow-up write finishing).
+    let flushed = cfg.flush_all_writes()
+    assert_true(flushed.length() >= 2, "follow-up write queued after sync update during update_soon")
+    for item in flushed { assert_true(item.1.is_ok(), "flushed ok") }
+    // 4. Verify BOTH `team: "T1"` and `tokens: { cl: "x" }` survived on disk and in `raw()`.
+    let on_disk = match base_codec::json_parse(cf_mem_text(mem, path)) { Ok(j) => j; Err(e) => panic(e) }
+    assert_true(cf_bool_field(on_disk, "kept"), "on disk kept")
+    assert_true(cf_str_field(on_disk, "team") == "T1", "on disk team=T1")
+    assert_true(base_codec::json_get(on_disk, "tokens") is Some(_), "on disk tokens")
+    let in_mem = cfg.raw()
+    assert_true(cf_str_field(in_mem, "team") == "T1", "in memory team=T1")
+    assert_true(base_codec::json_get(in_mem, "tokens") is Some(_), "in memory tokens")
+  }
+}

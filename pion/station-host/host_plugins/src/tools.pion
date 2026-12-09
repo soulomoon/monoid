@@ -1,0 +1,563 @@
+// The workspace's plugins' agent tools on this station: what a chat's `tools/list` shows of them and a `tools/call`
+// of one, run off the sessions actor (host_sessions' wait pool), for a workspace this station is a full station of.
+//
+// A tool is listed, and called, only from the same reckoning: its name is its plugin's, the first in the registry's
+// order to have it, and the plugin loads (`load_plugin`: the registry's head and the entry's approval taken by the
+// policy in force, its module hashing to its name, not quarantined here), its grants naming `tool:<name>`. Each reads
+// the registry once (`reckon`): listing reads no module, a call reads and checks its own plugin's alone. Every check of what a call may do is
+// made against the plugin's effective manifest (`proto::effective_manifest`), never the one it asked with. A tool's
+// name is `p_<first 8 hex of sha256(plugin id)>_<tool>`: `[A-Za-z0-9_-]`, no `__`, and short enough that a runtime's
+// `mcp__<server>__` before it keeps it within 64.
+//
+// A call runs in an instance of its own, made for it and let go of as it ends whatever happened
+// (`release_memory`, its memory then 0): the module's ABI checked and its init run, the plugin invoked, each effect it
+// asks for checked and performed by the host, and it resumed with their results (`OP_ASYNC_COMPLETE`) until it
+// answers, within the manifest's limits held to the host's (fuel per invoke, memory pages, steps), `CALL_DEADLINE_MS`
+// and the station's stop. Nothing echoing a secret given for the call is handed to the plugin. What a call came to
+// (a trap, or a clean run) goes through the `SyncBox` for the thread holding the workspace to write in
+// `local-state.json`, where three traps within a minute quarantine the plugin here.
+
+import "host_runtime"
+import "host_shim"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "wasm_vm"
+
+/// Longest tool name: 64 less a runtime's `mcp__stillfail__`.
+pub let MAX_TOOL_NAME : Int = 47
+/// The host's own limits, whatever a manifest says (memory: the 16 MiB sandbox's 256 pages).
+pub let HOST_FUEL_MOST : Int64 = 100000000L
+pub let HOST_STEPS_MOST : Int64 = 16L
+pub let CALL_DEADLINE_MS : Int64 = 60000L
+/// Most text a call answers an agent with (as a managed MCP server's tool).
+pub let MAX_TOOL_TEXT : Int = 262144
+
+pub struct PluginTools {
+  data : String
+  box : SyncBox
+  // (one plugin KV write at a time: kv.pion)
+  kv : Mutex[Map[String, Int]]
+  // (what its reckonings read)
+  tally : DiskTally
+  // (what its plugins signalled to the scheduler: signals.pion)
+  pub signals : SignalStore
+  // (a test's ear: each op's request as a plugin was handed it; None in production)
+  heard : Option[Mutex[Array[(Int, String)]]]
+}
+
+pub fn PluginTools::new(data : String, box : SyncBox) -> PluginTools {
+  PluginTools::{ data, box, kv: Mutex::new(Map::new()), tally: DiskTally::new(), signals: SignalStore::new(), heard: None }
+}
+
+// What a test listening hears of op `op`'s request (`req`, as the plugin is handed it).
+fn PluginTools::hear(self : PluginTools, op : Int, req : proto::Json) -> Unit {
+  match self.heard {
+    Some(h) => {
+      let xs = h.lock()
+      xs.push((op, proto::json_text(req)))
+      h.unlock()
+    }
+    None => ()
+  }
+}
+
+/// The policy in force here for workspace `ws` (`policy_of`), or None where this is not a full station of it now.
+pub fn PluginTools::policy(self : PluginTools, w : World, ws : String) -> Option[reg::SafeModePolicy] {
+  let store = store_of(w, self.data)
+  if is_full_here(store, ws) {
+    Some(policy_of(store, ws, now_secs()))
+  } else {
+    None
+  }
+}
+
+/// A tool as an agent is told it (`input_schema` as JSON text).
+pub struct PluginTool {
+  pub name : String
+  pub description : String
+  pub input_schema : String
+}
+
+pub fn tool_name(plugin_id : String, tool : String) -> String {
+  "p_" + reg::sha256_text(plugin_id).slice(0, 8) + "_" + tool
+}
+
+/// Whether `name` is spelled as a plugin's tool.
+pub fn is_tool_name(name : String) -> Bool {
+  if name.length() <= 11 || name.length() > MAX_TOOL_NAME || !name.starts_with("p_") || name.code_unit_at(10) != 95 || name.contains("__") {
+    return false
+  }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45) {
+      return false
+    }
+  }
+  true
+}
+
+struct Named {
+  entry : reg::InstalledPlugin
+  m : proto::Manifest
+  tool : proto::ToolContrib
+  name : String
+  /// Why the plugin's tools do not run here at the version its manifest says ("": they do; `api_refusal`).
+  api : String
+}
+
+// Entry `e`'s manifest cut to its grants (None: either cannot be read).
+fn effective_of(e : reg::InstalledPlugin) -> Option[proto::Manifest] {
+  match proto::parse_manifest(e.manifest_json) {
+    Ok(m) =>
+    match proto::effective_of_grants(m, e.granted_caps) {
+      Ok(eff) => Some(eff)
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+// Every granted tool of registry `r` under its name, the first in the registry's order owning a name (no module read).
+fn named(r : reg::PluginRegistry) -> Array[Named] {
+  let out : Array[Named] = []
+  let seen : Map[String, Bool] = Map::new()
+  for e in r.entries {
+    let m = match effective_of(e) {
+      Some(m) => m
+      None => continue
+    }
+    let api = api_refusal(m, "tools")
+    for t in m.contributes.tools {
+      let name = tool_name(e.id, t.name)
+      if is_tool_name(name) && !seen.contains(name) {
+        seen.set(name, true)
+        out.push(Named::{ entry: e, m, tool: t, name, api })
+      }
+    }
+  }
+  out
+}
+
+/// The tools a chat of workspace `ws` is shown, but for names `taken` by the station's own or other servers' tools:
+/// one reckoning (the registry read and its head checked once), each plugin judged once from it, no module read.
+pub fn PluginTools::list(self : PluginTools, ws : String, policy : reg::SafeModePolicy, taken : (String) -> Bool) -> Array[PluginTool] {
+  let out : Array[PluginTool] = []
+  let rk = match reckon(self.data, ws, policy, tally=Some(self.tally)) {
+    Ok(rk) => rk
+    Err(_) => return out
+  }
+  let usable : Map[String, Bool] = Map::new()
+  for n in named(rk.registry) {
+    if taken(n.name) || n.api != "" {
+      continue
+    }
+    if !usable.contains(n.entry.id) {
+      usable.set(n.entry.id, rk.usable(n.entry.id) is Ok(_))
+    }
+    if usable.get(n.entry.id) == Some(true) {
+      out.push(PluginTool::{ name: n.name, description: n.tool.description + " (plugin " + n.entry.id + ")", input_schema: proto::json_text(n.tool.input_schema) })
+    }
+  }
+  out
+}
+
+/// What a call answered: its text and whether it is an error.
+pub struct ToolAnswer {
+  pub text : String
+  pub is_error : Bool
+}
+
+fn said(text : String, is_error : Bool) -> ToolAnswer {
+  let b = text.to_bytes()
+  if b.length() <= MAX_TOOL_TEXT {
+    return ToolAnswer::{ text, is_error }
+  }
+  // (cut at a character's start, so what is left is UTF-8)
+  let mut n = MAX_TOOL_TEXT
+  while n > 0 && (b[n].to_int() & 0xC0) == 0x80 {
+    n = n - 1
+  }
+  let head = Bytes::new(n)
+  b.blit_to(head, 0, 0, n)
+  ToolAnswer::{ text: head.to_string() + "\n[cut at " + MAX_TOOL_TEXT.to_string() + " bytes]", is_error }
+}
+
+/// What one call runs with: the vault's word on a plugin's secret `(plugin, key, host)`, the network, the station's
+/// stop, when the call began (as the plugin is told it), and the clock every deadline of the call is read from
+/// (`wall_clock` here; tests hold their own).
+pub struct CallEnv {
+  pub secret : (String, String, String) -> Result[Secret, proto::PolicyError]
+  pub net : Net
+  pub stop : host_runtime::CancelToken
+  pub now_ms : Int64
+  pub clock : () -> Int64
+}
+
+/// The station's clock for a call's deadlines.
+pub fn wall_clock() -> Int64 {
+  host_shim::wall_ms()
+}
+
+// Tool `name` of workspace `ws` and its module, from one reckoning: the registry read once, the module of the plugin
+// owning the name alone read and checked (`load_entry`). A name no plugin has is `unknown tool`; one whose plugin may
+// not run here says why (needing approval, disabled, quarantined, its module missing or changed).
+fn PluginTools::found(self : PluginTools, ws : String, policy : reg::SafeModePolicy, name : String) -> Result[(Named, Bytes), String] {
+  let rk = match reckon(self.data, ws, policy, tally=Some(self.tally)) {
+    Ok(rk) => rk
+    Err(why) => return Err("the workspace's plugins cannot be read here: " + why)
+  }
+  for n in named(rk.registry) {
+    if n.name == name {
+      if n.api != "" {
+        return Err("the plugin " + n.entry.id + " cannot run here: " + n.api)
+      }
+      return match load_entry(self.data, rk, n.entry.id) {
+        Ok((_, b)) => Ok((n, b))
+        Err(why) => Err("the plugin " + n.entry.id + " cannot run here: " + why)
+      }
+    }
+  }
+  Err("unknown tool: " + name)
+}
+
+/// Calls tool `name` of workspace `ws` with `args` (JSON text).
+pub fn PluginTools::call(self : PluginTools, ws : String, policy : reg::SafeModePolicy, name : String, args : String, env : CallEnv) -> ToolAnswer {
+  let (n, wasm) = match self.found(ws, policy, name) {
+    Ok(f) => f
+    Err(why) => return said(why, true)
+  }
+  let a = match proto::parse_json_limited(if args == "" { "{}" } else { args }, proto::JSON_MAX_NODES) {
+    Ok(j) => j
+    Err(e) => return said("bad_args: " + e, true)
+  }
+  let id = n.entry.id
+  let run = Run::{ tools: self, ws, id, m: n.m, cls: proto::OpClass::Tool, op: proto::OP_TOOL_CALL, env, given: [], deadline: (env.clock)() + CALL_DEADLINE_MS, signalled: 0, fx: None }
+  match self.kept(ws, id, n.entry.wasm_sha256, run.go(wasm, proto::obj([("tool", proto::js(n.tool.name)), ("args", a)]))) {
+    Ran::Trapped(why) => said("the plugin " + id + " failed: " + why, true)
+    Ran::Answered(r) =>
+    match r {
+      proto::InvokeResult::Done(j) => said(proto::json_text(j), false)
+      proto::InvokeResult::Err(code, msg) => said(code + ": " + msg, true)
+      proto::InvokeResult::Pending(_, _) => said("the plugin did not answer", true)
+    }
+  }
+}
+
+// What a run of plugin `id` (its module `sha`) came to, handed to the `SyncBox` for the thread holding `ws` to keep: a
+// trap, or a clean run (kept at the time it ended, so runs ending in another order are counted as they ended).
+fn PluginTools::kept(self : PluginTools, ws : String, id : String, sha : String, ran : Ran) -> Ran {
+  let end = host_shim::wall_ms()
+  match ran {
+    Ran::Trapped(why) => self.ran(ws, TrapRec::{ id, wasm_sha256: sha, at_ms: end, reason: why, ok: false })
+    Ran::Answered(_) => self.ran(ws, TrapRec::{ id, wasm_sha256: sha, at_ms: end, reason: "", ok: true })
+  }
+  ran
+}
+
+enum Ran {
+  Answered(proto::InvokeResult)
+  Trapped(String)
+}
+
+fn least(a : Int64, b : Int64) -> Int64 {
+  if a < b {
+    a
+  } else {
+    b
+  }
+}
+
+fn answered(code : String, msg : String) -> Ran {
+  Ran::Answered(proto::InvokeResult::Err(code, msg))
+}
+
+// The `monoid` imports a module may name, each answering without effect: logs dropped, the clock, any other refused
+// (a status of 1). Network, KV and the rest are effects.
+fn linker(m : proto::Manifest, cls : proto::OpClass, now_ms : Int64) -> wasm_vm::HostLinker {
+  let l = wasm_vm::HostLinker::new()
+  for h in proto::HOST_IMPORTS {
+    let ty = fn(s : String) -> Array[Int] {
+      let out : Array[Int] = []
+      for i in 0..<s.length() {
+        out.push(if s.code_unit_at(i) == 73 { wasm_vm::T_I64 } else { wasm_vm::T_I32 })
+      }
+      out
+    }
+    let name = h.name
+    let results = h.results
+    let ok = proto::import_allowed_in(m, cls, name).is_ok()
+    l.define_func_raw(proto::HOST_MODULE, name, ty(h.params), ty(results), fn(i) {
+      if results != "" {
+        i.host_set_result(0, if name == "now_ms" && ok { now_ms } else { 1L })
+      }
+      0
+    })
+  }
+  l
+}
+
+// One run of plugin `id` under way: op `op` of class `cls` (a tool's call, a hook's event), its effects checked
+// against `m`, the plugin's effective manifest.
+struct Run {
+  tools : PluginTools
+  ws : String
+  id : String
+  m : proto::Manifest
+  cls : proto::OpClass
+  op : Int
+  env : CallEnv
+  given : Array[String]
+  deadline : Int64
+  // (the schedule signals this run asked for, every continuation's together)
+  mut signalled : Int
+  // (a connect's own effects and sockets: connect_driver.pion; None for any other run)
+  fx : Option[ConnectFx]
+}
+
+/// What a connect's run does with its sockets, timers and messages, and the sockets it holds now (`wsConns`).
+pub struct ConnectFx {
+  perform : (proto::Effect) -> proto::AsyncResult
+  conns : () -> Array[Int64]
+}
+
+fn Run::with_conns(self : Run, req : proto::Json) -> proto::Json {
+  match (self.fx, req) {
+    (Some(fx), proto::Json::Obj(fs)) => {
+      let ids : Array[proto::Json] = []
+      for c in (fx.conns)() {
+        ids.push(proto::ji(c))
+      }
+      fs.push(("wsConns", proto::Json::Arr(ids)))
+      proto::Json::Obj(fs)
+    }
+    _ => req
+  }
+}
+
+fn is_connect_effect(e : proto::Effect) -> Bool {
+  match e {
+    proto::Effect::WsConnect(_, _, _) | proto::Effect::WsSend(_, _, _) | proto::Effect::WsClose(_, _) | proto::Effect::SetTimer(_, _) | proto::Effect::EmitConnectMessage(_, _, _, _) => true
+    _ => false
+  }
+}
+
+fn Run::fuel(self : Run) -> Int64 {
+  least(self.m.limits.fuel_per_call, HOST_FUEL_MOST)
+}
+
+// `req` is the op's own request (`tool`/`args`, `event`/`body`); the clock and configuration are added here.
+fn Run::go(self : Run, wasm : Bytes, req : proto::Json) -> Ran {
+  match self.start(wasm) {
+    Ok(inst) => release(inst, self.drive(inst, req))
+    Err(r) => r
+  }
+}
+
+// The call's own instance of the module.
+fn Run::start(self : Run, wasm : Bytes) -> Result[wasm_vm::WasmInstance, Ran] {
+  // (the VM holds memory to the sandbox's 4 or 16 MiB; the manifest's own limit is held after every invoke)
+  let cfg = if self.m.limits.max_memory_pages <= 64L { wasm_vm::WasmConfig::sandbox_4mib() } else { wasm_vm::WasmConfig::sandbox_16mib() }
+  let module = match wasm_vm::compile(wasm, cfg) {
+    Ok(m) => m
+    Err(e) => return Err(Ran::Trapped("the module does not load: " + e))
+  }
+  match wasm_vm::instantiate(module, linker(self.m, self.cls, self.env.now_ms), cfg) {
+    Ok(i) => Ok(i)
+    Err(e) => Err(Ran::Trapped("the module does not start: " + e))
+  }
+}
+
+// The instance's memory goes as the call ends, whatever happened.
+fn release(inst : wasm_vm::WasmInstance, out : Ran) -> Ran {
+  match inst.release_memory() {
+    Ok(_) if inst.memory_size() == 0L => out
+    _ => answered("host", "the plugin's memory could not be let go of")
+  }
+}
+
+fn Run::drive(self : Run, inst : wasm_vm::WasmInstance, op_req : proto::Json) -> Ran {
+  inst.set_fuel(self.fuel())
+  match inst.call("monoid_plugin_abi", []) {
+    Ok(r) if r == [1L] => ()
+    Ok(_) => return answered("abi", "the module speaks another monoid-plugin ABI")
+    Err(t) => return Ran::Trapped(t.to_string())
+  }
+  match self.invoke(inst, "monoid_plugin_init", [], proto::obj([])) {
+    Ok(a) =>
+    match proto::parse_result(a) {
+      Ok(proto::InvokeResult::Done(_)) => ()
+      Ok(proto::InvokeResult::Err(code, msg)) => return answered(code, msg)
+      _ => return answered("bad_init", "the plugin's init did not answer")
+    }
+    Err(r) => return r
+  }
+  let req = match op_req {
+    proto::Json::Obj(fs) => {
+      let all = fs.copy()
+      all.push(("nowMs", proto::ji(self.env.now_ms)))
+      all.push(("config", proto::obj([])))
+      // (the op that begins a surface's work is told what it runs under here: fields a plugin built before ignores)
+      match proto::op_wire(self.op) {
+        Some(w) if w.request.contains("hostApi") => {
+          for f in handshake(self.m, self.op) {
+            all.push(f)
+          }
+        }
+        _ => ()
+      }
+      self.with_conns(proto::Json::Obj(all))
+    }
+    j => j
+  }
+  self.tools.hear(self.op, req)
+  let mut answer = match self.invoke(inst, "monoid_plugin_invoke", [self.op.to_int64()], req) {
+    Ok(a) => a
+    Err(r) => return r
+  }
+  let steps_most = least(self.m.limits.max_async_steps, HOST_STEPS_MOST)
+  let mut steps = 0L
+  while true {
+    let (effects, state) = match proto::parse_result(answer) {
+      Ok(proto::InvokeResult::Pending(es, st)) => (es, st)
+      Ok(r) => return Ran::Answered(r)
+      Err(e) => return answered("bad_result", e)
+    }
+    // (no effect is made for a continuation that may not run)
+    if state != "" && steps >= steps_most {
+      return answered("max_async_steps", "more than " + steps_most.to_string() + " continuations")
+    }
+    let (results, _) = proto::withhold_secret_echoes(self.given, self.perform_all(effects))
+    if state == "" {
+      return Ran::Answered(proto::InvokeResult::Done(proto::Json::Null))
+    }
+    steps = steps + 1L
+    let next = match proto::async_request_json(state, results, self.env.now_ms) {
+      proto::Json::Obj(fs) => {
+        fs.push(("config", proto::obj([])))
+        proto::Json::Obj(fs)
+      }
+      j => j
+    }
+    answer = match self.invoke(inst, "monoid_plugin_invoke", [proto::OP_ASYNC_COMPLETE.to_int64()], next) {
+      Ok(a) => a
+      Err(r) => return r
+    }
+  }
+  answered("unreachable", "")
+}
+
+fn Run::over(self : Run) -> Option[Ran] {
+  if host_runtime::cancelled(self.env.stop) {
+    Some(answered("stopped", "the station is stopping"))
+  } else if (self.env.clock)() >= self.deadline {
+    Some(answered("timeout", "the call took longer than " + CALL_DEADLINE_MS.to_string() + " ms"))
+  } else {
+    None
+  }
+}
+
+// One call of export `name` (`args`, then the request's address and length) on a full tank of fuel; nothing echoing
+// a secret given is handed in.
+fn Run::invoke(self : Run, inst : wasm_vm::WasmInstance, name : String, args : Array[Int64], req : proto::Json) -> Result[String, Ran] {
+  match self.over() {
+    Some(r) => return Err(r)
+    None => ()
+  }
+  let text = proto::json_text(req)
+  if proto::json_echoes_secret(self.given, req) || proto::echoes_secret(self.given, text) {
+    return Err(answered("secret_echo_blocked", "a request carrying a secret was not delivered"))
+  }
+  inst.set_fuel(self.fuel())
+  let b = text.to_bytes()
+  let p = match inst.put_bytes(b) {
+    Ok(p) => p
+    Err(t) => return Err(Ran::Trapped(t.to_string()))
+  }
+  let all = args.copy()
+  all.push(p)
+  all.push(b.length().to_int64())
+  let r = match inst.call(name, all) {
+    Ok(r) => r
+    Err(t) => return Err(Ran::Trapped(t.to_string()))
+  }
+  if inst.memory_size() > self.m.limits.max_memory_pages * 65536L {
+    return Err(Ran::Trapped("memory grew past the manifest's " + self.m.limits.max_memory_pages.to_string() + " pages"))
+  }
+  if r.length() != 1 {
+    return Err(Ran::Trapped(name + " answered no value"))
+  }
+  let at = (r[0] >> 32) & 0xFFFFFFFFL
+  let n = (r[0] & 0xFFFFFFFFL).to_int()
+  if n > proto::MAX_RESULT_BYTES {
+    return Err(answered("result_too_large", "the plugin answered more than the host takes"))
+  }
+  let out = match inst.read_mem(at, n) {
+    Ok(o) => o
+    Err(e) => return Err(Ran::Trapped(e))
+  }
+  let _ = inst.free_ptr(at)
+  Ok(out.to_string())
+}
+
+fn Run::perform_all(self : Run, effects : Array[proto::Effect]) -> Array[proto::AsyncResult] {
+  let m = self.m
+  let results : Array[proto::AsyncResult] = []
+  let mut awaiting = 0L
+  let id_of = self.id
+  let secret = fn(key : String, host : String) { (self.env.secret)(id_of, key, host) }
+  for e in effects {
+    let id = proto::effect_id(e)
+    let checked = match self.over() {
+      Some(_) => Err(proto::policy_err("stopped", "the call is over"))
+      None => proto::check_effect(m, self.cls, e)
+    }
+    // (a hook has no session behind it, so no lease a secret could be read under: one asked for is refused before
+    // anything is resolved or dialed)
+    let checked = match (checked, e) {
+      (Ok(_), proto::Effect::HttpRequest(_, _, _, _, _, secret_ref)) if self.cls == proto::OpClass::Hook && secret_ref != "" =>
+      Err(proto::policy_err("secret_forbidden", "a hook is given no secret"))
+      _ => checked
+    }
+    let refused = match checked {
+      Err(pe) => Some(pe)
+      Ok(_) =>
+      if proto::effect_awaits(e) {
+        awaiting = awaiting + 1L
+        if awaiting > m.limits.max_concurrent_ops { Some(proto::policy_err("concurrency", "too many operations in flight")) } else { None }
+      } else {
+        None
+      }
+    }
+    let r = match (refused, e) {
+      (Some(pe), _) => proto::AsyncResult::Failed(id, pe.code, pe.message)
+      (None, _) if is_connect_effect(e) =>
+      match self.fx {
+        Some(fx) => (fx.perform)(e)
+        None => proto::AsyncResult::Failed(id, "effect_forbidden", "a " + proto::op_class_name(self.cls) + " may not ask for `" + proto::effect_kind(e) + "`")
+      }
+      (None, proto::Effect::HttpRequest(_, method, url, hs, body, secret_ref)) =>
+      match fetch(m, method, url, hs, body, secret_ref, secret, self.env.net, self.given, self.deadline, self.env.stop, self.env.clock) {
+        Ok((status, rh, rb)) => proto::AsyncResult::HttpResponse(id, status, rh, rb)
+        Err(pe) => proto::AsyncResult::Failed(id, pe.code, pe.message)
+      }
+      (None, proto::Effect::KvGet(_, _)) | (None, proto::Effect::KvPut(_, _, _)) | (None, proto::Effect::KvDel(_, _)) => kv_effect(self.tools.kv, self.tools.data, self.ws, m, e)
+      (None, proto::Effect::EmitSchedSignal(_, target, key, value, ttl)) => {
+        self.signalled = self.signalled + 1
+        let kept = if self.signalled > MAX_SIGNAL_EMITS_PER_RUN {
+          Err(proto::policy_err("signal_quota", "at most " + MAX_SIGNAL_EMITS_PER_RUN.to_string() + " schedule signals a run"))
+        } else {
+          self.tools.signals.put(self.ws, self.id, target, key, value, ttl, (self.env.clock)())
+        }
+        match kept {
+          Ok(_) => proto::AsyncResult::Ack(id)
+          Err(pe) => proto::AsyncResult::Failed(id, pe.code, pe.message)
+        }
+      }
+      _ => proto::AsyncResult::Failed(id, "effect_forbidden", "a " + proto::op_class_name(self.cls) + " may not ask for `" + proto::effect_kind(e) + "`")
+    }
+    if id != 0L {
+      results.push(r)
+    }
+  }
+  results
+}

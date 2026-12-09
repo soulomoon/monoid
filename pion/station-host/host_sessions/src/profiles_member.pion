@@ -23,6 +23,9 @@ let PROBE_EVERY_MS : Int64 = 3600000L
 // How often the allowances are asked again while someone follows the station (accounts/index.ts QUOTA_EVERY_MS).
 let QUOTA_EVERY_MS : Int64 = 300000L
 
+// How long an `ok` allowance reading stands while its provider gives no answer (accounts/index.ts QUOTA_STANDS_MS).
+let QUOTA_STANDS_MS : Int64 = 1800000L
+
 // A new Claude subscription's cap of chats at once (accounts/index.ts DEFAULT_NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS).
 let NEW_SUBSCRIPTION_MOST : Int = 8
 
@@ -36,19 +39,25 @@ struct TokenQuotas {
   probed_at : Map[String,(String,Int64)]
   told : Map[String,Int]
   checks : Map[String,Int64]
+  quotas : Map[String,Int64]
+  quota_in_flight : Map[String,Int64]
+  quota_waiters : Map[Int64,Array[host_mesh::MemberAsk]]
+  login_gens : Map[String,Int64]
   seen : Map[String,Bool]
   mut tickets : Int64
+  suppress_bg_io : Bool
+  borrowed : BorrowedRecovery
 }
 
-fn TokenQuotas::new() -> TokenQuotas { TokenQuotas::{probing:Map::new(),probed_at:Map::new(),told:Map::new(),checks:Map::new(),seen:Map::new(),tickets:0L} }
+fn TokenQuotas::new(suppress_bg_io~ : Bool = false) -> TokenQuotas { TokenQuotas::{probing:Map::new(),probed_at:Map::new(),told:Map::new(),checks:Map::new(),quotas:Map::new(),quota_in_flight:Map::new(),quota_waiters:Map::new(),login_gens:Map::new(),seen:Map::new(),tickets:0L,suppress_bg_io:suppress_bg_io,borrowed:BorrowedRecovery::new()} }
 
 fn TokenQuotas::ticket(self : TokenQuotas) -> Int64 { self.tickets = self.tickets + 1L; self.tickets }
 
 // A check of profile `id` begun: its ticket, the latest, and the one it went in place of (to put back when the pool
 // does not take it, so the check taken before still counts).
 fn TokenQuotas::begin_check(self : TokenQuotas, id : String) -> (Int64,Option[Int64]) {
-  let before = self.checks.get(id)
-  let t = self.ticket()
+  let (before, t) = (self.checks.get(id), self.ticket())
+  let _ = begin_profile_check_ticket(id)
   self.checks.set(id,t)
   (t,before)
 }
@@ -59,6 +68,36 @@ fn TokenQuotas::undo_check(self : TokenQuotas, id : String, before : Option[Int6
 
 // Whether check `ticket` of profile `id` is its latest.
 fn TokenQuotas::check_current(self : TokenQuotas, id : String, ticket : Int64) -> Bool { self.checks.get(id) == Some(ticket) }
+
+fn TokenQuotas::begin_quota(self : TokenQuotas, id : String) -> (Int64,Option[Int64]) {
+  let before = self.quotas.get(id)
+  let t = self.ticket()
+  self.quotas.set(id,t)
+  (t,before)
+}
+
+fn TokenQuotas::undo_quota(self : TokenQuotas, id : String, before : Option[Int64]) -> Unit {
+  match before { Some(t) => self.quotas.set(id,t); None => { let _ = self.quotas.remove(id) } }
+}
+
+fn TokenQuotas::quota_current(self : TokenQuotas, id : String, ticket : Int64) -> Bool {
+  ticket > 0L && self.quotas.get(id) == Some(ticket)
+}
+
+// Logical per-profile login generation: starts at 1, increments only on sign-in, credential replacement,
+// or deletion (never on routine OAuth token refresh inside a probe).
+fn TokenQuotas::login_generation_of(self : TokenQuotas, id : String) -> Int64 {
+  self.login_gens.get(id).unwrap_or(1L)
+}
+
+fn TokenQuotas::bump_login_generation(self : TokenQuotas, id : String) -> Int64 {
+  let next = self.login_generation_of(id) + 1L
+  self.login_gens.set(id, next)
+  let _ = self.checks.remove(id)
+  let _ = self.quotas.remove(id)
+  let _ = self.quota_in_flight.remove(id)
+  next
+}
 
 // A probe of profile `id`'s login `generation` begun at `now`: its ticket, and when it was probed before (to put back
 // when the pool does not take it: a probe that never ran holds no wait).
@@ -104,6 +143,7 @@ fn TokenQuotas::forget(self : TokenQuotas, owner : TurnOwner, id : String) -> Un
   let _ = owner.quota_generation.remove(id)
   let _ = self.probing.remove(id)
   let _ = self.probed_at.remove(id)
+  let _ = self.bump_login_generation(id)
   self.told.set(id,self.count(id) + 1)
 }
 
@@ -139,6 +179,8 @@ struct ProfileDoor {
   logins : ProfileLogins
   machine : Logins
   tokens : TokenQuotas
+  // Per-(workspace, profile) 4-hour manager push cooldown for expired/restricted logins.
+  login_cooldown : ProfileLoginCooldown
   // The members whose requests wait on a job, by the token the job names them by.
   asks : Map[Int64,host_mesh::MemberAsk]
   // Parked member read/write requests waiting for `session_counts` backfill to complete.
@@ -146,11 +188,16 @@ struct ProfileDoor {
   mut next : Int64
   // When the allowances are next asked again (0: at the first look).
   mut next_round : Int64
+  // Periodic Kimi Code token renewal schedule & failure backoff (`accounts/index.ts` `renewKimis`).
+  mut next_kimi_renew : Int64
+  mut kimi_scan_in_flight : Bool
+  kimi_backoff : Map[String, (Int, Int64)]
 }
 
 fn said_json(status : Int, words : String) -> host_http::Reply { reply(status,base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(words))]))) }
 
 fn ProfileDoor::submit(self : ProfileDoor, work : ProfileWork, ask : Option[host_mesh::MemberAsk]) -> Bool {
+  if self.tokens.suppress_bg_io && ask.is_none() { return true }
   let token = match ask { Some(a) => { self.next = self.next + 1L; self.asks.set(self.next,a); self.next }; None => 0L }
   if self.pool.submit(Profile(ProfileJob::{work:work,data:self.data,stop:self.stop,box:self.box,share:self.share,ask:token})) { return true }
   let _ = self.asks.remove(token)
@@ -189,12 +236,93 @@ fn status_of(db : sql_db::Db, id : String) -> (Option[base_codec::Json],Option[b
   (parsed("check_json"),parsed("quota_json"))
 }
 
-fn keep_check(w : World, db : sql_db::Db, id : String, check : base_codec::Json) -> Unit {
-  let _ = db.run("INSERT INTO profile_status(profile,check_json,checked_at) VALUES(?1,?2,?3) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json,checked_at=excluded.checked_at",[base_codec::json_str(id),base_codec::json_str(base_codec::json_stringify(check)),sql_db::int64_to_json(clock_now_ms(w))])
+fn check_without_checked_at(v : base_codec::Json) -> String {
+  match v {
+    Obj(fs) => {
+      let kept : Array[(String, base_codec::Json)] = []
+      for kv in fs {
+        if kv.0 != "checkedAt" { kept.push(kv) }
+      }
+      base_codec::json_stringify(base_codec::json_obj(kept))
+    }
+    _ => base_codec::json_stringify(v)
+  }
+}
+
+fn same_check_ignoring_at(before : Option[base_codec::Json], next : base_codec::Json) -> Bool {
+  match before {
+    Some(prev) => check_without_checked_at(prev) == check_without_checked_at(next)
+    None => false
+  }
+}
+
+fn keep_check(w : World, db : sql_db::Db, id : String, check : base_codec::Json, ticket~ : Int64 = 0L, started_at~ : Int64 = 0L) -> Unit {
+  account_summary_due()
+  let _ = keep_profile_check_at(db, id, check, clock_now_ms(w), ticket=ticket, started_at=started_at)
+}
+
+// A check kept as it answers (`Checked`), with the allowance it read on its way (`quota_text`, "" for none): a signed-out
+// or blocked agy login's, kept at once as `Accounts.check` keeps it, never a borrowed profile's (its host's is kept).
+fn keep_checked_at(db : sql_db::Db, id : String, check : base_codec::Json, quota_text : String, borrowed : Bool, now_ms : Int64) -> Unit {
+  let _ = keep_profile_check_at(db, id, check, now_ms)
+  if quota_text == "" || borrowed { return }
+  match base_codec::json_parse(quota_text) {
+    Ok(Obj(fs)) => {
+      let _ = db.run("INSERT INTO profile_status(profile,quota_json,quota_at) VALUES(?1,?2,?3) ON CONFLICT(profile) DO UPDATE SET quota_json=excluded.quota_json,quota_at=excluded.quota_at",[base_codec::json_str(id),base_codec::json_str(base_codec::json_stringify(base_codec::json_obj(fs))),sql_db::int64_to_json(now_ms)])
+    }
+    _ => ()
+  }
 }
 
 fn keep_quota(w : World, db : sql_db::Db, id : String, quota : base_codec::Json) -> Unit {
+  account_summary_due()
   let _ = db.run("INSERT INTO profile_status(profile,quota_json,quota_at) VALUES(?1,?2,?3) ON CONFLICT(profile) DO UPDATE SET quota_json=excluded.quota_json,quota_at=excluded.quota_at",[base_codec::json_str(id),base_codec::json_str(base_codec::json_stringify(quota)),sql_db::int64_to_json(clock_now_ms(w))])
+}
+
+// Keep a borrowed profile's check and/or quota in at most one SQLite write, skipping unchanged columns.
+// Returns Ok(true) when either stored value changed, Ok(false) when unchanged, or Err on SQLite write failure.
+fn keep_check_and_quota_at(db : sql_db::Db, id : String, check : Option[base_codec::Json], quota : Option[base_codec::Json], now_ms : Int64) -> Result[Bool, sql_db::SqlError] {
+  let (prev_check, prev_quota) = status_of(db, id)
+  let next_check = match check {
+    Some(c) if !same_check_ignoring_at(prev_check, c) => Some(c)
+    _ => None
+  }
+  let next_quota = match quota {
+    Some(q) => match prev_quota {
+      Some(pq) if base_codec::json_stringify(pq) == base_codec::json_stringify(q) => None
+      _ => Some(q)
+    }
+    None => None
+  }
+  let now = sql_db::int64_to_json(now_ms)
+  match (next_check, next_quota) {
+    (Some(c), Some(q)) => match db.run(
+      "INSERT INTO profile_status(profile,check_json,checked_at,quota_json,quota_at) VALUES(?1,?2,?3,?4,?3) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json,checked_at=excluded.checked_at,quota_json=excluded.quota_json,quota_at=excluded.quota_at",
+      [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(c)), now, base_codec::json_str(base_codec::json_stringify(q))],
+    ) {
+      Ok(_) => Ok(true)
+      Err(e) => Err(e)
+    }
+    (Some(c), None) => match db.run(
+      "INSERT INTO profile_status(profile,check_json,checked_at) VALUES(?1,?2,?3) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json,checked_at=excluded.checked_at",
+      [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(c)), now],
+    ) {
+      Ok(_) => Ok(true)
+      Err(e) => Err(e)
+    }
+    (None, Some(q)) => match db.run(
+      "INSERT INTO profile_status(profile,quota_json,quota_at) VALUES(?1,?2,?3) ON CONFLICT(profile) DO UPDATE SET quota_json=excluded.quota_json,quota_at=excluded.quota_at",
+      [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(q)), now],
+    ) {
+      Ok(_) => Ok(true)
+      Err(e) => Err(e)
+    }
+    (None, None) => Ok(false)
+  }
+}
+
+fn keep_check_and_quota(w : World, db : sql_db::Db, id : String, check : Option[base_codec::Json], quota : Option[base_codec::Json]) -> Result[Bool, sql_db::SqlError] {
+  keep_check_and_quota_at(db, id, check, quota, clock_now_ms(w))
 }
 
 // Whether an allowance kept anew changed what its copies on other stations go by (accounts/index.ts `#keepTold`):
@@ -203,7 +331,9 @@ fn quota_moved(before : Option[base_codec::Json], after : base_codec::Json) -> B
   let full = fn(q : base_codec::Json) -> Bool {
     match prop(q,"windows") { Arr(ws) => { for w in ws { if prop(w,"usedPercent") is Num(u,_) && u >= 100.0 { return true } }; false }; _ => false }
   }
-  match before { Some(b) if field(b,"state") == "ok" => full(b) != full(after); _ => true }
+  let after_st = field(after, "state")
+  if after_st == "unavailable" { return false }
+  match before { Some(b) if field(b,"state") == "ok" && after_st == "ok" => full(b) != full(after); _ => true }
 }
 
 fn ProfileDoor::status_moved(self : ProfileDoor, id : String) -> Unit {
@@ -262,17 +392,10 @@ fn ProfileDoor::route(self : ProfileDoor, w : World, db : sql_db::Db, owner : Tu
     if changed { publish() }
     return Some(Some(r))
   }
-  if action == "login" {
-    if ask.method == "POST" {
-      let r = self.login_profile(w,id,profile_login_words(words,ask),workspace=ask.viewer.workspace)
-      if r.status == 200 { publish() }
-      return Some(Some(r))
-    }
-    if config_profile(w,self.data,id).is_none() { return Some(Some(said(404,"unknown profile "+id))) }
-    let r = self.logins.drop_login(id,workspace=Some(ask.viewer.workspace))
-    if r.status == 403 { return Some(Some(r)) }
+  if action == "login" && ask.method == "POST" {
+    let r = self.login_profile(id,profile_login_words(words,ask),workspace=ask.viewer.workspace)
     if r.status == 200 { publish() }
-    return Some(Some(reply(200,"{\"job\":null}")))
+    return Some(Some(r))
   }
   if parts.length() != 4 || ask.method != "POST" { return None }
   if action != "login-token" && action != "check" && action != "quota" && action != "reset-quota" && action != "share" { return None }
@@ -287,20 +410,24 @@ fn ProfileDoor::route(self : ProfileDoor, w : World, db : sql_db::Db, owner : Tu
       Some(self.later(GiveToken(id,home_of_profile(self.data,p),field(body,"token")),ask))
     }
     "check" => {
-      if is_borrowed(p) && field(prop(p,"access"),"kind") == "subscription" { return Some(self.later(AskHost(id,true),ask)) }
+      if is_borrowed(p) && field(prop(p,"access"),"kind") == "subscription" {
+        return Some(if self.submit_ask_host(id,true,Some(ask)) { None } else { Some(said_json(503,"the station is busy; try again shortly")) })
+      }
       if claude_subscription(p) && !(prop(p,"machine") is Bool(true)) { return Some(if self.check(w,id,home_of_profile(self.data,p),false,Some(ask)) { None } else { Some(said_json(503,"the station is busy; try again shortly")) }) }
       let (ticket,before) = self.tokens.begin_check(id)
-      let recheck = prop(body,"recheck") is Bool(true)
-      if self.submit(CheckAny(id,base_codec::json_stringify(p),recheck,ticket,""),Some(ask)) { return Some(None) }
+      if self.submit(profile_check_work_from_body(id,p,body,ticket,prev_check_json=prev_check_json_of(db,id)),Some(ask)) { return Some(None) }
       self.tokens.undo_check(id,before)
       Some(Some(said_json(503,"the station is busy; try again shortly")))
     }
     "quota" => {
-      if is_borrowed(p) && field(prop(p,"access"),"kind") == "subscription" { return Some(self.later(AskHost(id,false),ask)) }
+      if is_borrowed(p) && field(prop(p,"access"),"kind") == "subscription" {
+        return Some(if self.submit_ask_host(id,false,Some(ask)) { None } else { Some(said_json(503,"the station is busy; try again shortly")) })
+      }
       if claude_subscription(p) && !(prop(p,"machine") is Bool(true)) {
         match setup_token(w,home_of_profile(self.data,p)) { Ok(Some(_)) => return Some(self.token_quota(w,db,owner,id,true,Some(ask))); _ => () }
       }
-      Some(self.later(QuotaAny(id,base_codec::json_stringify(p)),ask))
+      if self.submit_quota(id,p,Some(ask)) { return Some(None) }
+      Some(Some(said_json(503,"the station is busy; try again shortly")))
     }
     "reset-quota" => {
       let hdr_key = match base_codec::json_parse(ask.headers) {
@@ -359,16 +486,85 @@ fn ProfileDoor::reading(self : ProfileDoor, owner : TurnOwner, id : String, gene
   match stored { Some(q) if field(q,"state") == "ok" && owner.quota_generation.get(id) == Some(generation) => Some(q); _ => None }
 }
 
-// How long until the allowances are asked again.
-fn ProfileDoor::round_delay(self : ProfileDoor, now : Int64) -> Int64 { if self.next_round <= now { 0L } else { self.next_round - now } }
+// How long until the next periodic Kimi token renewal check.
+// Returns `None` while a scan is in flight so the actor waits for `KimiScanDone` instead of busy-looping at 0ms.
+fn ProfileDoor::kimi_renew_delay(self : ProfileDoor, now : Int64) -> Option[Int64] {
+  if self.kimi_scan_in_flight { return None }
+  Some(if self.next_kimi_renew <= now { 0L } else { self.next_kimi_renew - now })
+}
+
+// Every KIMI_RENEW_EVERY_MS (1 min, timer: external Kimi OAuth tokens have no push),
+// dispatches a single off-actor `ScanRenewKimis` job on `WaitPool` (zero disk I/O on sessions actor).
+fn ProfileDoor::kimi_renew_round(self : ProfileDoor, _w : World, now : Int64) -> Unit {
+  self.kimi_renew_round_local(now)
+}
+
+fn ProfileDoor::kimi_renew_round_local(self : ProfileDoor, now : Int64) -> Unit {
+  if now < self.next_kimi_renew || self.kimi_scan_in_flight { return }
+  self.next_kimi_renew = now + KIMI_RENEW_EVERY_MS
+  let skip_arr : Array[base_codec::Json] = []
+  for id in self.kimi_backoff.keys() {
+    let (_, retry_at) = self.kimi_backoff[id]
+    if now < retry_at { skip_arr.push(base_codec::json_str(id)) }
+  }
+  self.kimi_scan_in_flight = true
+  if !self.submit(ScanRenewKimis(now, base_codec::json_stringify(base_codec::json_arr(skip_arr))), None) {
+    self.kimi_scan_in_flight = false
+  }
+}
+
+fn ProfileDoor::apply_interactive_login_finished(
+  self : ProfileDoor,
+  id : String,
+  run_id : Int64,
+  res : Result[LoginSettled, (String, String)],
+) -> Bool {
+  self.apply_interactive_login_finished_with(id, run_id, res, fn(pid : String) -> Unit {
+    match self.share {
+      Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::LoginUpdated(pid)) }
+      None => ()
+    }
+  })
+}
+
+fn ProfileDoor::apply_interactive_login_finished_with(
+  self : ProfileDoor,
+  id : String,
+  run_id : Int64,
+  res : Result[LoginSettled, (String, String)],
+  notify_share_fn : (String) -> Unit,
+) -> Bool {
+  let (changed, settled_opt) = self.logins.on_interactive_finished(id, run_id, res)
+  match settled_opt {
+    Some((pid, notify_share)) => {
+      self.login_cooldown.clear(pid)
+      let _ = self.kimi_backoff.remove(pid)
+      if notify_share { notify_share_fn(pid) }
+      let (ticket, before) = self.tokens.begin_check(pid)
+      if !self.submit(CheckAny(pid, "", false, ticket, "", ""), None) {
+        self.tokens.undo_check(pid, before)
+      }
+    }
+    None => ()
+  }
+  changed
+}
+
+// How long until the allowances are asked again (or a host lent-health 5s gate fires).
+fn ProfileDoor::round_delay(self : ProfileDoor, now : Int64) -> Int64 {
+  let r = if self.next_round <= now { 0L } else { self.next_round - now }
+  let g = self.lent_health_delay(now)
+  if g >= 0L && g < r { g } else { r }
+}
 
 // Every QUOTA_EVERY_MS, while someone follows the station (accounts/index.ts `refreshQuotas`; timer: provider quotas
-// have no push): each local token login's allowance asked as it is due (probed hourly, a login kept from before this
-// run included), each copy's check and allowance asked of its host. Whether any was looked at.
+// have no push): each local token login's allowance asked as it is due, each copy's check and allowance asked of its host.
+// When nobody follows, recheck `borrow_failed` profiles so Slack/Feishu-only stations recover automatically (FB-98).
 fn ProfileDoor::round(self : ProfileDoor, w : World, db : sql_db::Db, owner : TurnOwner, now : Int64, followed : Bool) -> Bool {
-  if now < self.next_round { return false }
-  self.next_round = now + QUOTA_EVERY_MS
-  if !followed { return false }
+  cloud_notify_tick(w, self.stop, self.pool, self.box, self.data, self.share, db, owner, now)
+  if !followed { return self.round_unfollowed(db, now) }
+  let _ = self.tick_lent_health(db, now)
+  if now < self.next_round { return false }; self.next_round = now + QUOTA_EVERY_MS
   let ps = match disk_json(w,self.data + "/config.json") { Ok(cfg) => match prop(cfg,"profiles") { Arr(ps) => ps; _ => [] }; Err(_) => [] }
   let mut any = false
   for p in ps {
@@ -376,15 +572,15 @@ fn ProfileDoor::round(self : ProfileDoor, w : World, db : sql_db::Db, owner : Tu
     let id = field(p,"id")
     let kind = field(prop(p,"access"),"kind")
     if kind == "subscription" {
-      if is_borrowed(p) { let _ = self.submit(AskHost(id,false),None); continue }
+      if is_borrowed(p) { let _ = self.submit_ask_host(id,false,None); continue }
       if claude_subscription(p) && !(prop(p,"machine") is Bool(true)) {
         match setup_token(w,home_of_profile(self.data,p)) { Ok(Some(_)) => { any = true; let _ = self.token_quota(w,db,owner,id,false,None); continue }; _ => () }
       }
       any = true
-      let _ = self.submit(QuotaAny(id,base_codec::json_stringify(p)),None)
+      let _ = self.submit_quota(id,p,None)
     } else if kind == "opencode-go" || (kind == "api-provider" && (field(prop(p,"access"),"provider") == "kimi-code" || field(prop(p,"access"),"provider") == "minimax-cn" || field(prop(p,"access"),"provider") == "zai-coding-cn")) {
       any = true
-      let _ = self.submit(QuotaAny(id,base_codec::json_stringify(p)),None)
+      let _ = self.submit_quota(id,p,None)
     }
   }
   any
@@ -411,8 +607,106 @@ fn answer_json(ask : Option[host_mesh::MemberAsk], v : base_codec::Json) -> Unit
 // A subscription signed in (made, or given a token): checked, then its allowance asked (accounts `afterSignIn`),
 // and notify sharing so borrowed copies re-fetch (`accounts/index.ts:559, 1741`).
 fn ProfileDoor::after_sign_in(self : ProfileDoor, w : World, id : String) -> Unit {
+  let _ = self.tokens.bump_login_generation(id)
+  self.login_cooldown.clear(id)
   match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::LoginUpdated(id)) }; None => () }
   match config_profile(w,self.data,id) { Some(p) => { let _ = self.check(w,id,home_of_profile(self.data,p),true,None) }; None => () }
+}
+
+// Processes a `ProfileLogins` sys event and advances the profile's logical login generation when an
+// existing (or newly created) profile finishes signing in successfully.
+fn ProfileDoor::handle_login_sys(self : ProfileDoor, w : World, logins : ProfileLogins, event_id : Int64, bytes : Bytes) -> (Bool, Bool) {
+  self.handle_login_sys_with(logins, fn(p : ProfileLogin) -> Unit { logins.settle_done(w, p) }, event_id, bytes)
+}
+
+fn ProfileDoor::handle_login_sys_with(
+  self : ProfileDoor,
+  logins : ProfileLogins,
+  settle : (ProfileLogin) -> Unit,
+  event_id : Int64,
+  bytes : Bytes,
+) -> (Bool, Bool) {
+  let (handled, changed, signed_in) = logins.on_sys_with(settle, event_id, bytes)
+  match signed_in {
+    Some(pid) => { let _ = self.tokens.bump_login_generation(pid) }
+    None => ()
+  }
+  (handled, changed)
+}
+
+// Notifies managers of each workspace served by `profile` when its subscription login expires,
+// subject to `self.login_cooldown` (4-hour per-workspace dedup, cleared on recovery, rolled back on pool refusal).
+fn ProfileDoor::notify_profile_login_lost_with(
+  self : ProfileDoor,
+  id : String,
+  profile : base_codec::Json,
+  cloud : base_codec::Json,
+  words : host_upkeep::Words,
+  at : Int64,
+  restricted : Bool,
+) -> Result[Bool, String] {
+  if prop(profile,"enabled") is Bool(false) { return Ok(false) }
+  if field(prop(profile,"access"),"kind") != "subscription" { return Ok(false) }
+  let home = field(cloud,"workspace")
+  let workspaces : Array[String] = []
+  for ws in cloud_full_workspaces(cloud) {
+    if profile_allowed_in_workspace(profile,ws,home) { workspaces.push(ws) }
+  }
+  if workspaces.length() == 0 { return Ok(false) }
+  let host_name = if is_borrowed(profile) { field(prop(profile,"share"),"hostName") } else { "" }
+  let station_name = if host_name != "" { host_name } else if field(cloud,"name") != "" { field(cloud,"name") } else { "still.fail" }
+  let info = ProfileLoginNoticeInfo::{
+    workspaces: workspaces,
+    profile_id: id,
+    profile: field(profile,"name"),
+    runtime_title: runtime_title_of(field(profile,"runtime")),
+    station_name: station_name,
+    at: at,
+    restricted: restricted,
+  }
+  let (batches, rollback) = plan_profile_login_notices_with_rollback(cloud,info,words,self.login_cooldown)
+  if batches.length() == 0 { return Ok(false) }
+  if !self.submit(PushLoginNotices(batches),None) {
+    for rb in rollback { self.login_cooldown.restore(rb.0,id,rb.1) }
+    return Err("notify: profile login notices dropped: wait pool busy")
+  }
+  Ok(true)
+}
+
+fn ProfileDoor::notify_profile_login_lost(self : ProfileDoor, w : World, id : String, profile : base_codec::Json, restricted : Bool) -> Unit {
+  let cloud = match disk_json(w,self.data + "/mesh/cloud.json") { Ok(c) => c; Err(_) => return }
+  match self.notify_profile_login_lost_with(id,profile,cloud,host_upkeep::config_lang(w,self.data),clock_now_ms(w),restricted) {
+    Ok(_) => ()
+    Err(e) => io_eprintln(w,e)
+  }
+}
+
+// Applies a profile check transition (`Checked` arm of `ProfileDoor::done`) for login-loss notification and recovery clear.
+fn ProfileDoor::on_checked_transition(
+  self : ProfileDoor,
+  id : String,
+  prev_state : String,
+  had_quota : Bool,
+  next_state : String,
+  profile : Option[base_codec::Json],
+  cloud : Option[base_codec::Json],
+  words : host_upkeep::Words,
+  at : Int64,
+) -> Result[Bool, String] {
+  if next_state == "login" && prev_state != "login" {
+    match (profile, cloud) {
+      (Some(p), Some(c)) if !is_borrowed(p) && (prev_state == "ok" || had_quota) =>
+      return self.notify_profile_login_lost_with(id,p,c,words,at,false)
+      _ => ()
+    }
+  } else if next_state == "ok" && prev_state != "ok" {
+    self.login_cooldown.clear(id)
+    match profile {
+      Some(p) if !is_borrowed(p) => match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::LoginUpdated(id)) }; None => () }
+      _ => ()
+    }
+  }
+  Ok(false)
 }
 
 // The generation of the login kept in config directory `home` (its access token's SHA-256; "": none).
@@ -431,19 +725,107 @@ fn ProfileDoor::check(self : ProfileDoor, w : World, id : String, home : String,
   false
 }
 
-// What a job came to, kept and answered: whether the overview changed.
-fn ProfileDoor::done(self : ProfileDoor, w : World, db : sql_db::Db, owner : TurnOwner, done : ProfileDone, overview_for : (Option[host_mesh::Viewer]) -> OverviewBuild) -> Bool {
+// Profile `id`'s allowance asked off-actor, stamped with a monotonic ticket (> 0) and logical login generation
+// so out-of-order or stale-credential results cannot overwrite a fresh sign-in while routine OAuth refresh succeeds.
+fn ProfileDoor::submit_quota(self : ProfileDoor, id : String, p : base_codec::Json, ask : Option[host_mesh::MemberAsk]) -> Bool {
+  match ask {
+    Some(a) => match self.tokens.quota_in_flight.get(id) {
+      Some(t) if self.tokens.quota_current(id,t) => {
+        match self.tokens.quota_waiters.get(t) {
+          Some(ws) => ws.push(a)
+          None => self.tokens.quota_waiters.set(t,[a])
+        }
+        return true
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  let (ticket,before) = self.tokens.begin_quota(id)
+  let login_gen = self.tokens.login_generation_of(id)
+  let prev_in_flight = self.tokens.quota_in_flight.get(id)
+  match ask {
+    Some(_) => self.tokens.quota_in_flight.set(id,ticket)
+    None => { let _ = self.tokens.quota_in_flight.remove(id) }
+  }
+  if self.submit(QuotaAny(id,base_codec::json_stringify(p),ticket,login_gen),ask) { return true }
+  match prev_in_flight { Some(t) => self.tokens.quota_in_flight.set(id,t); None => { let _ = self.tokens.quota_in_flight.remove(id) } }
+  self.tokens.undo_quota(id,before)
+  false
+}
+
+// Asks a borrowed profile's host (or refreshes a local hosted profile's quota on `as_check == false`),
+// allocating a real quota ticket (> 0) and logical login generation whenever `!as_check`.
+fn ProfileDoor::submit_ask_host(self : ProfileDoor, id : String, as_check : Bool, ask : Option[host_mesh::MemberAsk]) -> Bool {
+  self.submit_ask_host_limited(id, as_check, ask)
+}
+
+// Unchecks outdated models on profiles whose latest check lists a newer sibling (`accounts/index.ts` `uncheckOutdated`),
+// persisting the union of unchecked base keys in `config.json`'s sorted `outdatedUnchecked` array.
+fn apply_uncheck_outdated_config(
+  raw : base_codec::Json,
+  found : (String) -> Option[Array[String]],
+) -> (base_codec::Json, Array[station_drivers::UncheckedProfile]) {
+  let done : Map[String, Bool] = Map::new()
+  let merged : Array[String] = []
+  for k in string_items(prop(raw, "outdatedUnchecked")) {
+    if !done.contains(k) {
+      done.set(k, true)
+      merged.push(k)
+    }
+  }
+  let (updated, changes, newly_unchecked) = station_drivers::uncheck_outdated_models(raw, found, done)
+  if changes.length() == 0 { return (raw, []) }
+  for k in newly_unchecked {
+    if !done.contains(k) {
+      done.set(k, true)
+      merged.push(k)
+    }
+  }
+  merged.sort()
+  let persisted : Array[base_codec::Json] = []
+  for k in merged { persisted.push(base_codec::json_str(k)) }
+  match updated {
+    Obj(fs) => {
+      let next_fs : Array[(String, base_codec::Json)] = []
+      for kv in fs { next_fs.push(kv) }
+      base_codec::json_obj_set(next_fs, "outdatedUnchecked", base_codec::json_arr(persisted))
+      (base_codec::json_obj(next_fs), changes)
+    }
+    _ => (updated, changes)
+  }
+}
+
+fn ProfileDoor::uncheck_outdated_for(self : ProfileDoor, w : World, id : String, listed : Array[String]) -> Unit {
+  if listed.length() == 0 { return }
+  let _ = host_upkeep::update_config(w, self.data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let raw = base_codec::json_obj(fields)
+    let (updated, changes) = apply_uncheck_outdated_config(raw, fn(pid : String) -> Option[Array[String]] {
+      if pid == id { Some(listed) } else { None }
+    })
+    if changes.length() == 0 { return Ok(false) }
+    match updated {
+      Obj(next_fields) => {
+        for kv in next_fields {
+          base_codec::json_obj_set(fields, kv.0, kv.1)
+        }
+        Ok(true)
+      }
+      _ => Ok(false)
+    }
+  })
+}
+
+fn ProfileDoor::done(self : ProfileDoor, w : World, db : sql_db::Db, owner : TurnOwner, done : ProfileDone, overview_for : (Option[host_mesh::Viewer]) -> OverviewBuild, deadline_fn~ : (String) -> Option[Int64] = fn(_ : String) -> Option[Int64] { None }) -> Bool {
   let overview = fn(ask : Option[host_mesh::MemberAsk]) -> OverviewBuild { overview_for(match ask { Some(a) => Some(a.viewer); None => None }) }
   match done {
     LoginPageOpened(token,id,generation,screen,nothing) => {
       if id.starts_with("machine:") { self.machine_page_opened(id.slice(8,id.length()),generation,token,screen,nothing); false }
       else { self.page_opened(id,generation,token,screen,nothing) }
     }
-    Refused(token,status,words) => { answer_refused(self.asker(token),status,words); false }
-    SessionCountsReady(_, err) => {
-      self.pending_overviews.drain(overview_for, err)
-      err == ""
-    }
+    Refused(token,status,words) => { self.release_borrowed_host_slot(token); answer_refused(self.asker(token),status,words); false }
+    SessionCountsReady(_, err) => self.pending_overviews.finish_session_counts(overview_for, err)
+    CloudNoticesReady(raw, now_ms) => { cloud_notify_apply_ready(Some(w), db, self.data, owner, raw, now_ms, deadline_fn); false }
     Made(token,trial,login) => {
       let ask = self.asker(token)
       match self.made(w,trial) {
@@ -470,97 +852,245 @@ fn ProfileDoor::done(self : ProfileDoor, w : World, db : sql_db::Db, owner : Tur
       self.after_sign_in(w,id)
       true
     }
-    Checked(token,id,text,then,ticket,generation) => {
+    Checked(token,id,text,then,ticket,generation,quota_text) => {
       let ask = self.asker(token)
       // (a check asked before another, or of the login before the one kept now, is older news: what stands answers)
       let home = match config_profile(w,self.data,id) { Some(p) => home_of_profile(self.data,p); None => "" }
-      if !self.tokens.check_current(id,ticket) || home == "" || (generation != "" && login_generation(w,home) != generation) {
-        let (kept,_) = status_of(db,id)
-        answer_json(ask,kept.unwrap_or(base_codec::json_null()))
-        return false
+      let gen_stale = home != "" && check_generation_stale(w,self.tokens,id,home,generation)
+      match self.checked_stale_or_missing(db, id, ticket, home, gen_stale, owner.wall_ms(w)) {
+        Some(kept) => { answer_json(ask, kept); return false }
+        None => ()
       }
-      let (prev_check,_) = status_of(db,id)
-      let check = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
-      keep_check(w,db,id,check)
-      let was_ok = match prev_check { Some(c) => field(c,"state") == "ok"; None => false }
-      if !was_ok && field(check,"state") == "ok" {
-        match config_profile(w,self.data,id) {
-          Some(p) if !is_borrowed(p) => match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::LoginUpdated(id)) }; None => () }
-          _ => ()
+      let (prev_check,prev_quota) = status_of(db,id)
+      let raw_check = preserve_prior_models(prev_check, match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() })
+      let prof_opt = config_profile(w,self.data,id)
+      let borrowed = match prof_opt { Some(p) => is_borrowed(p); None => false }
+      let cloud_opt = match disk_json(w,self.data + "/mesh/cloud.json") { Ok(c) => Some(c); Err(_) => None }
+      let words = host_upkeep::config_lang(w,self.data)
+      let (check0, skip_keep, skip_notify) = self.apply_checked_fb44(db,id,text,quota_text,borrowed,ticket,prev_check,raw_check,prof_opt,cloud_opt,words,clock_now_ms(w))
+      let check = stamp_check_models_plan(check0, prev_check, prev_quota, prof_opt=prof_opt, fresh_models=string_items(prop(raw_check, "models")).length() > 0)
+      let next_state = field(check,"state")
+      if !skip_keep { keep_checked_at(db,id,check,quota_text,borrowed,clock_now_ms(w)) }
+      let prev_state = match prev_check { Some(c) => field(c,"state"); None => "" }
+      if !skip_notify { match self.on_checked_transition(id,prev_state,prev_quota.is_some(),next_state,prof_opt,cloud_opt,words,clock_now_ms(w)) { Ok(_) => (); Err(e) => io_eprintln(w,e) } }
+      if next_state == "ok" {
+        self.recover_restricted_on_check(w, db, id, ask.is_some(), borrowed, prev_quota)
+        let prev_models = match prev_check { Some(c) => string_items(prop(c, "models")); None => [] }
+        let found_models = string_items(prop(check, "models"))
+        if found_models.length() > 0 && (prev_check.is_none() || prev_models != found_models) {
+          self.uncheck_outdated_for(w, id, found_models)
         }
       }
       answer_json(ask,check)
-      if then && field(check,"state") == "ok" { let _ = self.token_quota(w,db,owner,id,false,None) }
+      self.settle_lent_health_for(db, id, true, owner.wall_ms(w))
+      if then && next_state == "ok" { let _ = self.token_quota(w,db,owner,id,false,None) }
       true
     }
     QuotaResetDone(token,id,key,status,body_text,quota_text,notify_share) => {
+      self.apply_quota_reset_done(Some(w),db,owner,token,id,key,status,body_text,quota_text,notify_share)
+    }
+    QuotaChecked(token,id,text,ticket,login_gen) => {
+      self.release_borrowed_host_slot(token)
       let ask = self.asker(token)
-      if quota_text != "" {
-        match base_codec::json_parse(quota_text) {
-          Ok(q) => keep_quota(w,db,id,q)
-          Err(_) => ()
+      match self.tokens.quota_in_flight.get(id) {
+        Some(t) if t == ticket => { let _ = self.tokens.quota_in_flight.remove(id) }
+        _ => ()
+      }
+      let prof_opt = config_profile(w,self.data,id)
+      let cloud_opt = match disk_json(w,self.data + "/mesh/cloud.json") { Ok(c) => Some(c); Err(_) => None }
+      let explicit_refresh = ask.is_some() || match self.tokens.quota_waiters.get(ticket) { Some(ws) => ws.length() > 0; None => false }
+      let (_, prev_q) = status_of(db, id)
+      let (changed, out, notify_err) = self.apply_quota_checked(db, id, text, owner.wall_ms(w), ticket, login_gen, prof_opt, cloud_opt, host_upkeep::config_lang(w, self.data), stands=!explicit_refresh)
+      self.on_explicit_quota_recovery(id, explicit_refresh, prev_q, out)
+      match notify_err { Some(e) => io_eprintln(w, e); None => () }
+      on_quota_updated(w, db, owner, id)
+      self.settle_lent_health_for(db, id, false, owner.wall_ms(w))
+      answer_json(ask, out)
+      match self.tokens.quota_waiters.get(ticket) {
+        Some(ws) => {
+          let _ = self.tokens.quota_waiters.remove(ticket)
+          for w_ask in ws { answer_json(Some(w_ask), out) }
         }
-      }
-      if notify_share {
-        match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::QuotaReset(id,key)) }; None => () }
-      }
-      match ask {
-        Some(a) => a.answer(status,"application/json",body_text)
         None => ()
       }
-      notify_share
-    }
-    QuotaChecked(token,id,text) => {
-      let ask = self.asker(token)
-      let (_,stored) = status_of(db,id)
-      let quota = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
-      let unanswered = prop(quota,"unanswered") is Bool(true)
-      let signed_out = prop(quota,"signedOut") is Bool(true)
-      let now = clock_now_ms(w)
-      // `QUOTA_STANDS_MS` (5 min): keep a recent `ok` reading across transient network/unanswered blips.
-      let keep_standing = match stored {
-        Some(prev) if field(prev,"state") == "ok" && !signed_out && (unanswered || field(quota,"state") == "unavailable") => {
-          let checked_at = match prop(prev,"checkedAt") { Num(n,_) => n.to_int64(); _ => 0L }
-          unanswered || (checked_at > 0L && now - checked_at < 300000L)
-        }
-        _ => unanswered
-      }
-      if !keep_standing {
-        keep_quota(w,db,id,quota)
-        if quota_moved(stored,quota) { self.status_moved(id) }
-      }
-      let out = if keep_standing { stored.unwrap_or(quota) } else { quota }
-      answer_json(ask,out)
-      !keep_standing
+      changed
     }
     Probed(token,id,generation,info,kind,ticket) => self.probed(w,db,owner,self.asker(token),id,generation,info,kind,ticket)
-    HostSaid(token,id,as_check,text,why) => {
-      let ask = self.asker(token)
-      match if why == "" { Ok(text) } else { Err(why) } {
-        Ok(text) => {
-          let said = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
-          match prop(said,"check") { Obj(f) => keep_check(w,db,id,base_codec::json_obj(f)); _ => () }
-          match prop(said,"quota") { Obj(f) => keep_quota(w,db,id,base_codec::json_obj(f)); _ => () }
-          answer_json(ask,prop(said,if as_check { "check" } else { "quota" }))
-          true
-        }
-        Err(e) => { io_eprintln(w,"profiles: the host of copy " + id + " did not say what it knows of its account: " + e); answer_refused(ask,502,e); false }
-      }
-    }
+    HostSaid(token,id,as_check,text,why,_) => self.handle_host_said(w, db, token, id, as_check, text, why)
     Shared(token,_) => { match self.asker(token) { Some(a) => self.answer_overview(a, Direct, overview_for(Some(a.viewer))); None => () }; true }
+    ProfileMoved(token,there) => self.finish_profile_move(token, Ok(there), overview_for)
     SkillShared(token) => { answer_json(self.asker(token),base_codec::json_obj([])); false }
+    KimiScanDone(results_json) => {
+      self.kimi_scan_in_flight = false
+      self.next_kimi_renew = clock_now_ms(w) + KIMI_RENEW_EVERY_MS
+      let items = match base_codec::json_parse(results_json) { Ok(Arr(xs)) => xs; _ => [] }
+      for item in items {
+        let id = field(item, "id")
+        let status = field(item, "status")
+        let safe_err = field(item, "err")
+        if id == "" { continue }
+        if status == "ok" {
+          let _ = self.kimi_backoff.remove(id)
+        } else if status == "refused" {
+          let _ = self.kimi_backoff.remove(id)
+          io_eprintln(w,"accounts: Kimi token renewal refused for " + id + ": " + safe_err)
+          let (ticket, before) = self.tokens.begin_check(id)
+          if !self.submit(CheckAny(id, "", false, ticket, "", prev_check_json_of(db, id)), None) {
+            self.tokens.undo_check(id, before)
+          }
+        } else {
+          let prev_n = match self.kimi_backoff.get(id) { Some((n, _)) => n; None => 0 }
+          let next_n = prev_n + 1
+          let wait = kimi_backoff_ms(next_n)
+          self.kimi_backoff.set(id, (next_n, clock_now_ms(w) + wait))
+          io_eprintln(w,"accounts: Kimi token renewal transient failure for " + id + " (attempt " + next_n.to_string() + "): " + safe_err)
+        }
+      }
+      false
+    }
+    LoginDeviceStarted(id,run_id,res) => self.logins.on_interactive_started(id, run_id, res)
+    LoginPolled(id,run_id,outcome) => self.logins.on_interactive_polled(id, run_id, outcome)
+    LoginFinished(id,run_id,res) => self.apply_interactive_login_finished(id, run_id, res)
   }
+}
+
+fn ProfileDoor::apply_quota_reset_done(
+  self : ProfileDoor,
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  token : Int64,
+  id : String,
+  key : String,
+  status : Int,
+  body_text : String,
+  quota_text : String,
+  notify_share : Bool,
+) -> Bool {
+  let ask = self.asker(token)
+  // Only clear spent/credit strikes when the provider confirmed an actual reset or re-read open headroom (`notify_share == true`, accounts/index.ts:2870).
+  if status >= 200 && status < 300 && notify_share {
+    let acc_key = stored_account_key(db, id).unwrap_or("")
+    owner.failover.reset_allowance(db, id, account_key=acc_key)
+  }
+  if quota_text != "" {
+    match base_codec::json_parse(quota_text) {
+      Ok(q) => match w_opt {
+        Some(w) => keep_quota(w, db, id, q)
+        None => {
+          let _ = db.run(
+            "INSERT INTO profile_status(profile,quota_json,quota_at) VALUES(?1,?2,0) ON CONFLICT(profile) DO UPDATE SET quota_json=excluded.quota_json",
+            [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(q))],
+          )
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  if notify_share {
+    match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::QuotaReset(id, key)) }; None => () }
+  }
+  match ask {
+    Some(a) => a.answer(status, "application/json", body_text)
+    None => ()
+  }
+  notify_share
+}
+
+fn same_profile_quota(before : Option[base_codec::Json], after : base_codec::Json, prev_check : Option[base_codec::Json], now : Int64) -> Bool {
+  match before {
+    None => false
+    Some(prev) => {
+      let prev_at = match prop(prev, "checkedAt") { Num(n, _) => n.to_int64(); _ => 0L }
+      if prev_at <= 0L { return false }
+      let after_at = match prop(after, "checkedAt") { Num(n, _) => n.to_int64(); _ => 0L }
+      if prev_at / 3600000L != after_at / 3600000L { return false }
+      match prev_check {
+        Some(chk) => match prop(chk, "checkedAt") {
+          Num(cn, _) => {
+            let check_at = cn.to_int64()
+            if (prev_at > check_at) != (after_at > check_at) { return false }
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      base_codec::json_stringify(without_key(normalize_quota_comparable_fields(prev, Some(now)), "checkedAt")) ==
+      base_codec::json_stringify(without_key(normalize_quota_comparable_fields(after, Some(now)), "checkedAt"))
+    }
+  }
+}
+
+fn ProfileDoor::apply_quota_checked(
+  self : ProfileDoor,
+  db : sql_db::Db,
+  id : String,
+  text : String,
+  now : Int64,
+  ticket : Int64,
+  login_gen : Int64,
+  profile : Option[base_codec::Json],
+  cloud : Option[base_codec::Json],
+  words : host_upkeep::Words,
+  stands~ : Bool = true,
+) -> (Bool, base_codec::Json, Option[String]) {
+  let (prev_check, stored) = status_of(db, id)
+  if !self.tokens.quota_current(id, ticket) || login_gen != self.tokens.login_generation_of(id) {
+    return (false, stored.unwrap_or(base_codec::json_null()), None)
+  }
+  if stands && stored_is_restricted_blocked(stored) {
+    return (false, stored.unwrap_or(base_codec::json_null()), None)
+  }
+  let quota = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let unanswered = prop(quota, "unanswered") is Bool(true)
+  let signed_out = prop(quota, "signedOut") is Bool(true)
+  let clean_quota = strip_quota_internal(quota)
+  let keep_standing = quota_keep_standing(stored, signed_out, unanswered, now)
+  let quota_unchanged = stands && same_profile_quota(stored, clean_quota, prev_check, now)
+  let mut notify_err : Option[String] = None
+  if signed_out {
+    let prev_state = match prev_check { Some(c) => field(c, "state"); None => "" }
+    let detail = field(clean_quota, "detail")
+    let revoked = base_codec::json_obj([
+      ("state", base_codec::json_str("login")),
+      ("detail", base_codec::json_str(detail)),
+      ("models", base_codec::json_null()),
+      ("checkedAt", sql_db::int64_to_json(now)),
+    ])
+    let _ = db.run(
+      "INSERT INTO profile_status(profile,check_json) VALUES(?1,?2) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json",
+      [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(revoked))],
+    )
+    match self.on_checked_transition(id, prev_state, stored.is_some(), "login", profile, cloud, words, now) {
+      Ok(_) => ()
+      Err(e) => notify_err = Some(e)
+    }
+  }
+  if !keep_standing {
+    let was_blocked = match stored { Some(q) => field(q, "state") == "blocked"; None => false }
+    let _ = db.run(
+      "INSERT INTO profile_status(profile,quota_json) VALUES(?1,?2) ON CONFLICT(profile) DO UPDATE SET quota_json=excluded.quota_json",
+      [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(clean_quota))],
+    )
+    if was_blocked && field(clean_quota, "state") == "ok" { self.login_cooldown.clear(id) }
+    if quota_moved(stored, clean_quota) { self.status_moved(id) }
+  }
+  self.sync_auth_revoked_on_quota(id, clean_quota, unanswered, signed_out)
+  let _ = self.on_quota_checked_followups(id, profile, prev_check, clean_quota, prop(quota, "recheck") is Bool(true), signed_out)
+  let out = if keep_standing { stored.unwrap_or(clean_quota) } else { clean_quota }
+  ((!keep_standing && !quota_unchanged) || signed_out, out, notify_err)
 }
 
 // A probe ended (accounts/index.ts `#tokenQuota` after its probe): what it told kept where nothing newer came meanwhile.
 fn ProfileDoor::probed(self : ProfileDoor, w : World, db : sql_db::Db, owner : TurnOwner, ask : Option[host_mesh::MemberAsk], id : String, generation : String, info : String, kind : String, ticket : Int64) -> Bool {
   let (_,stored) = status_of(db,id)
-  // (only the probe on its way is settled: one begun since, for a login signed in anew, stays on its way)
-  let (of,count) = match self.tokens.end_probe(id,ticket) { Some(p) => p; None => { answer_json(ask,stored.unwrap_or(base_codec::json_null())); return false } }
-  let p = match config_profile(w,self.data,id) { Some(p) => p; None => { answer_json(ask,base_codec::json_null()); return false } }
-  let now_generation = match setup_token(w,home_of_profile(self.data,p)) { Ok(Some(t)) => crypto::sha256_hex(t.to_bytes()); _ => "" }
-  // (signed in anew meanwhile, or told since by its turns, newer than the probe)
-  if of != generation || now_generation != generation || self.tokens.count(id) != count { answer_json(ask,stored.unwrap_or(base_codec::json_null())); return false }
+  let prof_opt = config_profile(w,self.data,id)
+  let now_generation = match prof_opt { Some(p) => match setup_token(w,home_of_profile(self.data,p)) { Ok(Some(t)) => crypto::sha256_hex(t.to_bytes()); _ => "" }; None => "" }
+  match self.probed_early_exit(db, id, ticket, generation, prof_opt.is_some(), now_generation, ask.is_some(), clock_now_ms(w)) {
+    Some(ans) => { match ans { Some(j) => answer_json(ask, j); None => () }; return false }
+    None => ()
+  }
+  let p = match prof_opt { Some(p) => p; None => return false }
   let reading = self.reading(owner,id,generation,stored)
   if kind == "told" {
     match RateLimitInfo::from_json(info) {
@@ -570,6 +1100,7 @@ fn ProfileDoor::probed(self : ProfileDoor, w : World, db : sql_db::Db, owner : T
           keep_quota(w,db,id,kept)
           self.tokens.told_now(owner,id,generation)
           if quota_moved(stored,kept) { self.status_moved(id) }
+          self.settle_lent_health_for(db, id, false, clock_now_ms(w))
           answer_json(ask,kept)
           return true
         }
@@ -582,6 +1113,7 @@ fn ProfileDoor::probed(self : ProfileDoor, w : World, db : sql_db::Db, owner : T
   let (check,_) = status_of(db,id)
   if kind == "failed" && (match check { Some(c) => field(c,"state") == "ok"; None => false }) { let _ = self.check(w,id,home_of_profile(self.data,p),false,None) }
   let q = match reading { Some(q) => q; None => self.not_told(w,db,id,stored) }
+  self.settle_lent_health_for(db, id, false, clock_now_ms(w))
   answer_json(ask,q)
   true
 }

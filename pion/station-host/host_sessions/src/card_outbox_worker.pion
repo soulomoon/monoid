@@ -1,0 +1,463 @@
+// Durable card outcome outbox worker matching `station/src/store/card-outbox-worker.ts`.
+// Writes durable card results after handover (`ready == true`), retrying busy writes on
+// the actor's clock (`250 ms`), paging long cards through up to 4 bounded reader scan slots
+// without delaying ready cards, publishing real edit & close events to subscribers, and
+// releasing scan guards on success, failure, cancellation, or shutdown.
+
+import "base_codec"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+pub let CARD_OUTBOX_RETRY_MS : Int64 = 250L
+pub let CARD_OUTBOX_IDLE_MS : Int64 = 30000L
+pub let CARD_OUTBOX_SCANS : Int = 4
+
+pub struct CardScanFinished {
+  pub key : String
+  pub item : station_store::CardOutcome
+  pub scan : station_store::CardEditScan
+  pub prepared : Option[station_store::CardEditPrepared]
+  pub ok : Bool
+}
+
+pub struct CardOutcomeWorker {
+  pub mut ready : Bool
+  pub mut closed : Bool
+  pub mut cursor : String
+  pub mut again : Bool
+  pub mut next_at : Int64
+  pub mut outbox_schema : Option[(Int64, Bool)]
+  pub deferred : Map[String, Int64]
+  pub scanning : Map[String, Bool]
+  pub active_scans : Map[String, station_store::CardEditScan]
+  pub finished : Channel[CardScanFinished]
+}
+
+pub fn CardOutcomeWorker::new() -> CardOutcomeWorker {
+  CardOutcomeWorker::{
+    ready: false,
+    closed: false,
+    cursor: "0",
+    again: false,
+    next_at: 0L,
+    outbox_schema: None,
+    deferred: Map::new(),
+    scanning: Map::new(),
+    active_scans: Map::new(),
+    finished: Channel::new(64),
+  }
+}
+
+pub fn CardOutcomeWorker::set_ready(self : CardOutcomeWorker, ready : Bool, now : Int64) -> Unit {
+  if self.closed {
+    return
+  }
+  self.ready = ready
+  if ready {
+    self.wake(now)
+  }
+}
+
+pub fn CardOutcomeWorker::wake(self : CardOutcomeWorker, now : Int64) -> Unit {
+  if self.closed || !self.ready {
+    return
+  }
+  self.again = true
+  self.next_at = now
+}
+
+/// Close the worker and release any active `card_scan_guard` rows owned by its tokens.
+pub fn CardOutcomeWorker::close(self : CardOutcomeWorker, db : Option[sql_db::Db] = None) -> Unit {
+  self.closed = true
+  self.outbox_schema = None
+  self.deferred.clear()
+  match db {
+    Some(d) => {
+      for k in self.active_scans.keys() {
+        match self.active_scans.get(k) {
+          Some(sc) => { let _ = station_store::end_card_edit_scan(d, sc) }
+          None => ()
+        }
+      }
+      while true {
+        match self.finished.try_recv() {
+          Ok(Some(done)) => { let _ = station_store::end_card_edit_scan(d, done.scan) }
+          _ => break
+        }
+      }
+    }
+    None => ()
+  }
+  self.active_scans.clear()
+}
+
+fn card_item_key(item : station_store::CardOutcome) -> String {
+  item.thread.to_string() + ":" + item.ts
+}
+
+fn CardOutcomeWorker::defer_key(self : CardOutcomeWorker, key : String, now : Int64) -> Unit {
+  if self.closed || self.deferred.contains(key) {
+    return
+  }
+  self.deferred.set(key, now + CARD_OUTBOX_RETRY_MS)
+}
+
+fn CardOutcomeWorker::expire_deferred(self : CardOutcomeWorker, now : Int64) -> Unit {
+  let expired : Array[String] = []
+  for k in self.deferred.keys() {
+    match self.deferred.get(k) {
+      Some(due) if due <= now => expired.push(k)
+      _ => ()
+    }
+  }
+  if expired.length() > 0 {
+    for k in expired {
+      let _ = self.deferred.remove(k)
+    }
+    self.again = true
+    if self.next_at > now {
+      self.next_at = now
+    }
+  }
+}
+
+fn CardOutcomeWorker::min_delay(self : CardOutcomeWorker, now : Int64) -> Int64 {
+  let mut best = if self.next_at <= now { 0L } else { self.next_at - now }
+  for k in self.deferred.keys() {
+    match self.deferred.get(k) {
+      Some(due) => {
+        let d = if due <= now { 0L } else { due - now }
+        if d < best {
+          best = d
+        }
+      }
+      None => ()
+    }
+  }
+  best
+}
+
+/// Publish a committed card outcome edit (and newly closed card number, if any) to thread subscribers.
+/// Discarded outcomes for deleted posts emit no edit event.
+pub fn publish_restate_applied(
+  box : Option[host_runtime::Mailbox[Request]],
+  applied : station_store::RestateApplied,
+) -> Unit {
+  if applied.discarded {
+    return
+  }
+  let parsed_card = match base_codec::json_parse(applied.card_json) {
+    Ok(c) => c
+    Err(_) => base_codec::json_null()
+  }
+  let entry = card_thread_entry(
+    applied.thread,
+    applied.edit_n,
+    "",
+    applied.author,
+    applied.text,
+    parsed_card,
+    applied.at,
+    target=Some(applied.target_n),
+  )
+  thread_told(box, applied.thread, [entry], closed=applied.closed_n)
+}
+
+/// Drain any completed background card scans, applying each prepared restate or
+/// releasing the scan's own guard on failure, cancellation, or shutdown.
+pub fn CardOutcomeWorker::drain_finished(
+  self : CardOutcomeWorker,
+  db : sql_db::Db,
+  now : Int64,
+  restate_prepared : (station_store::CardOutcome, station_store::CardEditPrepared) -> Result[station_store::RestateResult, sql_db::SqlError],
+) -> Unit {
+  while true {
+    match self.finished.try_recv() {
+      Ok(None) | Err(_) => break
+      Ok(Some(done)) => {
+        let _ = self.scanning.remove(done.key)
+        let _ = self.active_scans.remove(done.key)
+        if self.closed {
+          let _ = station_store::end_card_edit_scan(db, done.scan)
+          continue
+        }
+        let applied = match done.prepared {
+          Some(p) if done.ok => match restate_prepared(done.item, p) {
+            Ok(station_store::RestateResult::Applied(_)) => true
+            Ok(station_store::RestateResult::AlreadyDone) => true
+            Ok(station_store::RestateResult::Pending) => false
+            Err(_) => false
+          }
+          _ => {
+            let _ = station_store::end_card_edit_scan(db, done.scan)
+            false
+          }
+        }
+        if !applied {
+          self.defer_key(done.key, now)
+        }
+        self.wake(now)
+      }
+    }
+  }
+}
+
+fn CardOutcomeWorker::has_outbox(
+  self : CardOutcomeWorker,
+  db : sql_db::Db,
+) -> Result[Bool, sql_db::SqlError] {
+  let schema = match db.schema_version()? {
+    base_codec::Json::Num(d, repr) => sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64())
+    _ => return station_store::has_card_outbox(db)
+  }
+  match self.outbox_schema {
+    Some((cached_schema, present)) if cached_schema == schema => {
+      if !present {
+        return Ok(false)
+      }
+      // A version change is a row update and does not change SQLite's schema cookie.
+      let _ = station_store::check_card_outbox_version(db)?
+      return Ok(true)
+    }
+    _ => ()
+  }
+  let present = station_store::has_card_outbox(db)?
+  // Never cache schema observations made inside an uncommitted transaction/savepoint:
+  // a rollback can release its temporary schema_version cookie for reuse by later unrelated DDL.
+  if db.autocommit() {
+    self.outbox_schema = Some((schema, present))
+  }
+  Ok(present)
+}
+
+/// Run one deterministic step of the outbox worker using caller-supplied `restate_fn`
+/// and `start_scan_fn` callbacks. Returns the next delay in milliseconds.
+pub fn CardOutcomeWorker::tick(
+  self : CardOutcomeWorker,
+  db : sql_db::Db,
+  now : Int64,
+  restate_fn : (station_store::CardOutcome) -> Result[station_store::RestateResult, sql_db::SqlError],
+  restate_prepared : (station_store::CardOutcome, station_store::CardEditPrepared) -> Result[station_store::RestateResult, sql_db::SqlError],
+  start_scan_fn : (String, station_store::CardOutcome) -> Bool,
+) -> Int64 {
+  if self.closed || !self.ready {
+    return CARD_OUTBOX_IDLE_MS
+  }
+  self.drain_finished(db, now, restate_prepared)
+  self.expire_deferred(now)
+  if self.next_at > now {
+    return self.min_delay(now)
+  }
+  let installed = match self.has_outbox(db) {
+    Ok(b) => b
+    Err(_) => {
+      self.cursor = "0"
+      self.next_at = now + CARD_OUTBOX_RETRY_MS
+      return self.min_delay(now)
+    }
+  }
+  if !installed {
+    self.cursor = "0"
+    self.next_at = now + CARD_OUTBOX_IDLE_MS
+    return self.min_delay(now)
+  }
+  let heads = match station_store::card_outcome_heads(db, self.cursor, limit=1, check_installed=false) {
+    Ok(hs) => hs
+    Err(_) => {
+      self.cursor = "0"
+      self.next_at = now + CARD_OUTBOX_RETRY_MS
+      return self.min_delay(now)
+    }
+  }
+  if heads.length() == 0 {
+    self.cursor = "0"
+    if self.again {
+      self.again = false
+      self.next_at = now
+    } else {
+      self.next_at = now + CARD_OUTBOX_IDLE_MS
+    }
+    return self.min_delay(now)
+  }
+  let item = heads[0]
+  self.cursor = item.id
+  let key = card_item_key(item)
+  if !self.scanning.contains(key) && !self.deferred.contains(key) {
+    match restate_fn(item) {
+      Ok(station_store::RestateResult::Applied(_)) => ()
+      Ok(station_store::RestateResult::AlreadyDone) => ()
+      Ok(station_store::RestateResult::Pending) => {
+        if self.scanning.length() < CARD_OUTBOX_SCANS {
+          if start_scan_fn(key, item) {
+            self.scanning.set(key, true)
+          } else {
+            self.defer_key(key, now)
+          }
+        }
+      }
+      Err(_) => self.defer_key(key, now)
+    }
+  }
+  self.next_at = now
+  0L
+}
+
+/// Page `readops_core::card_message_page` and `readops_core::card_edit_page` on a
+/// read connection until both finish or `stop` is cancelled.
+pub fn run_card_scan_pages(
+  read_db : sql_db::Db,
+  scan : station_store::CardEditScan,
+  stop : host_runtime::CancelToken,
+  legacy_ready : Bool,
+) -> Option[station_store::CardEditPrepared] {
+  let tj = sql_db::int64_to_json(scan.thread)
+  let mut edit_opt : Option[Option[String]] = None
+  if !legacy_ready {
+    let mut before : base_codec::Json = base_codec::json_null()
+    let mut found_edit : Option[String] = None
+    while true {
+      if host_runtime::cancelled(stop) {
+        return None
+      }
+      let page = match readops_core::card_message_page(
+        read_db,
+        base_codec::json_obj([("thread", tj), ("target", base_codec::json_str(scan.target)), ("before", before)]),
+      ) {
+        Ok(p) => p
+        Err(_) => return None
+      }
+      match field(page, "kind") {
+        "found" => {
+          found_edit = Some(field(page, "n"))
+          break
+        }
+        "end" => break
+        _ => before = prop(page, "before")
+      }
+    }
+    edit_opt = Some(found_edit)
+  }
+  let mut before_card : base_codec::Json = base_codec::json_null()
+  let mut found_card : Option[String] = None
+  while true {
+    if host_runtime::cancelled(stop) {
+      return None
+    }
+    let page = match readops_core::card_edit_page(
+      read_db,
+      base_codec::json_obj([("thread", tj), ("target", base_codec::json_str(scan.target)), ("before", before_card)]),
+    ) {
+      Ok(p) => p
+      Err(_) => return None
+    }
+    match field(page, "kind") {
+      "found" => {
+        found_card = Some(field(page, "card"))
+        break
+      }
+      "end" => break
+      _ => before_card = prop(page, "before")
+    }
+  }
+  if host_runtime::cancelled(stop) {
+    return None
+  }
+  Some(station_store::CardEditPrepared::{ scan: scan, card: found_card, edit: edit_opt })
+}
+
+/// Production host step called from `host_sessions/src/actor.pion` on each actor tick.
+/// Only runs after `ready` (handover complete). Long scans run in `s` on a separate
+/// SQLite read connection so the sessions actor never blocks.
+pub fn CardOutcomeWorker::step_host(
+  self : CardOutcomeWorker,
+  spawn_fn : (() -> Unit) -> Unit,
+  db : sql_db::Db,
+  db_path : String,
+  now : Int64,
+  stop : host_runtime::CancelToken,
+  box : host_runtime::Mailbox[Request],
+) -> Int64 {
+  let restate_fn = fn(item : station_store::CardOutcome) -> Result[station_store::RestateResult, sql_db::SqlError] {
+    let res = station_store::restate_queued_card(db, item, now)?
+    match res {
+      station_store::RestateResult::Applied(info) => publish_restate_applied(Some(box), info)
+      _ => ()
+    }
+    Ok(res)
+  }
+  let restate_prepared = fn(
+    item : station_store::CardOutcome,
+    prepared : station_store::CardEditPrepared,
+  ) -> Result[station_store::RestateResult, sql_db::SqlError] {
+    let res = station_store::restate_queued_card(db, item, now, prepared=Some(prepared))?
+    match res {
+      station_store::RestateResult::Applied(info) => publish_restate_applied(Some(box), info)
+      _ => ()
+    }
+    Ok(res)
+  }
+  let finished_ch = self.finished
+  let active_map = self.active_scans
+  let start_scan_fn = fn(key : String, item : station_store::CardOutcome) -> Bool {
+    let scan = match station_store::begin_card_edit_scan(db, item) {
+      Ok(Some(sc)) => sc
+      _ => return false
+    }
+    active_map.set(key, scan)
+    let legacy_ready = station_store::legacy_merged_read_ready(db).unwrap_or(true)
+    spawn_fn(fn() -> Unit {
+      let prepared = match sql_db::Db::attach(db_path) {
+        Ok(rdb) => {
+          let p = run_card_scan_pages(rdb, scan, stop, legacy_ready)
+          rdb.close()
+          p
+        }
+        Err(_) => None
+      }
+      let ok = prepared.is_some()
+      let _ = finished_ch.send(CardScanFinished::{ key: key, item: item, scan: scan, prepared: prepared, ok: ok })
+      if box.try_send(Request::ReplaySiteSignins) {
+        wake()
+      }
+    })
+    true
+  }
+  self.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+}
+
+/// Actor-level post-handover card tick called directly from `actor.pion`:
+/// 1. Idempotently installs `card_outcomes` on legacy v13 stores without blocking on busy locks;
+/// 2. Enables `card_worker` once `serving` is true and advances `card_worker.step_host(...)`.
+/// Returns `(outcomes_ready_now, next_wait_ms)`.
+pub fn actor_card_tick(
+  spawn_fn : (() -> Unit) -> Unit,
+  db : sql_db::Db,
+  db_path : String,
+  now_tick : Int64,
+  serving : Bool,
+  outcomes_ready : Bool,
+  card_worker : CardOutcomeWorker,
+  stop : host_runtime::CancelToken,
+  box : host_runtime::Mailbox[Request],
+) -> (Bool, Int64) {
+  if !serving {
+    return (outcomes_ready, CARD_OUTBOX_IDLE_MS)
+  }
+  let mut next_outcomes = outcomes_ready
+  let mut outcomes_wait = CARD_OUTBOX_IDLE_MS
+  if !next_outcomes {
+    match station_store::add_card_outcomes_nonblocking(db) {
+      Ok(true) => next_outcomes = true
+      Ok(false) => outcomes_wait = CARD_OUTBOX_RETRY_MS
+      Err(_) => outcomes_wait = CARD_OUTBOX_RETRY_MS
+    }
+  }
+  if !card_worker.ready {
+    card_worker.set_ready(true, now_tick)
+  }
+  let card_wait = card_worker.step_host(spawn_fn, db, db_path, now_tick, stop, box)
+  let wait = if outcomes_wait < card_wait { outcomes_wait } else { card_wait }
+  (next_outcomes, wait)
+}

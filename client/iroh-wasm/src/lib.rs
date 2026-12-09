@@ -56,6 +56,12 @@ struct Options {
     /// Congestion controller ("bbr" by default; "cubic" supported for rollback).
     #[serde(default)]
     congestion: Option<String>,
+    /// A slower keep-alive and idle timeout for `Backup` paths, in milliseconds: both or neither (the default, every
+    /// path keeping `transport`'s).
+    #[serde(default)]
+    backup_keep_alive_ms: Option<u32>,
+    #[serde(default)]
+    backup_idle_ms: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +121,7 @@ pub fn bind(options: JsValue) -> Promise {
         // (its mesh scopes' endpoints carry its relay token too, handed on to their own keys)
         mesh.set_relay_token(&SecretKey::from_bytes(&bytes), relay_token.clone()).await;
         let transport_config = transport(options.congestion.as_deref().unwrap_or("bbr"))?;
+        let backup_timing = mesh_transport::backup_timing::backup_timing(options.backup_keep_alive_ms, options.backup_idle_ms).map_err(failed)?;
         let mut builder = IrohEndpoint::builder(Minimal)
             .add_custom_transport(mesh.hub.clone())
             .path_selector(Arc::new(mesh_transport::selection::Selector::new(mesh.hub.clone())))
@@ -123,6 +130,9 @@ pub fn bind(options: JsValue) -> Promise {
             .home_on_every_relay()
             .net_report_config(iroh::NetReportConfig::minimal())
             .transport_config(transport_config);
+        if let Some((keep_alive, idle)) = backup_timing {
+            builder = builder.backup_path_timing(keep_alive, idle);
+        }
         if let Some(urls) = options.relay_allowlist {
             let mut allowlist: Vec<RelayUrl> = urls.iter().map(|u| relay_url(u)).collect::<Result<_, _>>()?;
             allowlist.extend(entries.iter().flat_map(|(entry, relay)| [entry.clone(), relay.clone()]));

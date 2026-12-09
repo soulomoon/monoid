@@ -29,7 +29,8 @@
 //     listen.close {id} — a login's loopback listener, answered by the app (Kotlin:
 //  Loopback.kt, where the app keeps itself running while it listens), not the shell
 //   picked.read {file, start, end} → bytes; picked.hash {file} → {sha256}; picked.release {file} — a file picked in
-//     the app, read a part at a time as it goes up (`composer.add` with `blob: {hostFile, size, type}`) and named by
+//     the app, read a part at a time as it goes up (`composer.add` with `blob: {hostFile, size, type}`; a drive's
+//     `drive.upload.part` with it, let go of by `drive.upload.release`) and named by
 //  its content first (a station that has it already copies its own), answered by the app.
 //     Or held whole by the app and handed over with the call, its bytes beside it (`blob: {hostBytes: [start,
 //     length], type, sha256}`: mbui's app, whose picked files are read whole), read from those as it goes up
@@ -98,6 +99,7 @@ export class Bridge {
   readonly #waiting = new Map<number, Waiting>();
   readonly #orphanedBinds = new Set<number>();
   readonly #orphanedStreams = new Set<number>();
+  readonly #orphanedWs = new Set<number>();
 
   constructor(native: Native) {
     this.native = native;
@@ -122,6 +124,7 @@ export class Bridge {
             if (op === "fetch" || op === "iroh.connect") cancel();
             else if (op === "iroh.bind") this.#orphanedBinds.add(id);
             else if (op === "conn.openBi" || op === "conn.openUni" || op === "conn.acceptBi") this.#orphanedStreams.add(id);
+            else if (op === "ws.open") this.#orphanedWs.add(id);
           }
         });
       });
@@ -161,6 +164,15 @@ export class Bridge {
           }
         } catch {
           // Ignore malformed JSON from a late orphaned stream answer.
+        }
+      } else if (this.#orphanedWs.delete(id) && error === null && json !== null && json !== "") {
+        try {
+          const parsed = JSON.parse(json) as { id?: unknown };
+          if (typeof parsed?.id === "number") {
+            this.native.call(this.#next++, "ws.close", JSON.stringify({ id: parsed.id }), null);
+          }
+        } catch {
+          // Ignore malformed JSON from a late orphaned ws.open answer.
         }
       }
       return;
@@ -299,6 +311,32 @@ export class BridgeHost implements Host {
     return null;
   }
 
+  /// The shell's ML-DSA-87 (`crypto.mldsa87Keygen` / `crypto.mldsa87Sign`), until it says it has none.
+  #mldsa87 = true;
+  mldsa87Keygen(seed: Uint8Array): Uint8Array | null {
+    if (!this.#mldsa87) return null;
+    try {
+      const out = this.#bridge.sync("crypto.mldsa87Keygen", { seed: hex(seed) }) as J;
+      if (typeof out?.publicKey === "string") return unhex(out.publicKey);
+    } catch {
+      // A shell from before it.
+    }
+    this.#mldsa87 = false;
+    return null;
+  }
+
+  mldsa87Sign(seed: Uint8Array, message: Uint8Array): Uint8Array | null {
+    if (!this.#mldsa87) return null;
+    try {
+      const out = this.#bridge.sync("crypto.mldsa87Sign", { seed: hex(seed), message: hex(message) }) as J;
+      if (typeof out?.signature === "string") return unhex(out.signature);
+    } catch {
+      // A shell from before it.
+    }
+    this.#mldsa87 = false;
+    return null;
+  }
+
   cloudOrigin(): string {
     return this.#origin;
   }
@@ -353,9 +391,10 @@ export class BridgeHost implements Host {
 
   websocketDuplex(url: string, protocols: string[]): Effect.Effect<DuplexSocket, HostError, Scope.Scope> {
     const bridge = this.#bridge;
-    return Effect.gen(function* () {
-      const opened = yield* Effect.acquireRelease(bridge.call("ws.open", { url, protocols, binary: true }), (a) => Effect.ignore(bridge.call("ws.close", { id: (a.json as J).id }), { log: "Unhandled", message: "socket closed" }));
+    return Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+      const opened = yield* restore(bridge.call("ws.open", { url, protocols, binary: true }));
       const id = (opened.json as J).id as number;
+      yield* Effect.addFinalizer(() => Effect.ignore(bridge.call("ws.close", { id }), { log: "Unhandled", message: "socket closed" }));
       return {
         take: Effect.map(bridge.call("ws.next", { id }), ({ json, bytes }) => {
           const frame = json as J;
@@ -365,7 +404,7 @@ export class BridgeHost implements Host {
         }),
         send: (frame) => Effect.asVoid(typeof frame === "string" ? bridge.call("ws.send", { id, text: frame }) : bridge.call("ws.send", { id }, frame)),
       };
-    });
+    }));
   }
 
   resetConnections(): void {
@@ -851,9 +890,12 @@ export function bridgeIroh(bridge: Bridge, now?: () => number): Iroh {
             ...(o.allowPublicRelays === true ? { allowPublicRelays: true } : {}),
             lookup: o.lookup,
             ...(o.dht === false ? { dht: false } : {}),
+            ...(o.dscp !== undefined ? { dscp: o.dscp } : {}),
             relayOnly: o.relayOnly,
             alpns: (o.alpns ?? []).map(hex),
             ...(o.relayToken ? { relayToken: o.relayToken } : {}),
+            ...(o.backupKeepAliveMs !== undefined ? { backupKeepAliveMs: o.backupKeepAliveMs } : {}),
+            ...(o.backupIdleMs !== undefined ? { backupIdleMs: o.backupIdleMs } : {}),
           },
           o.secretKey,
         ),
@@ -885,6 +927,18 @@ export function startBridged(native: Native, cloudOrigin: string, beta: boolean,
   let next = 1;
   let closing: Promise<void> | null = null;
   let chain: Promise<unknown> = ready;
+  // A file picked in the app as the core reads it: a part at a time (`picked.read`), let go of (`picked.release`),
+  // named by its content where the app says it (`picked.hash`, `hashed`).
+  const pickedSource = (file: number, size: number, type: string, hashed: boolean) => new FileSource(size, type,
+    (start, end) => Effect.runPromise(Effect.map(bridge.call("picked.read", { file, start, end }), (a) => {
+      const got = a.bytes ?? new Uint8Array(0);
+      return (got.buffer as ArrayBuffer).slice(got.byteOffset, got.byteOffset + got.byteLength);
+    })),
+    () => { Effect.runFork(Effect.ignore(bridge.call("picked.release", { file }))); },
+    hashed ? () => Effect.runPromise(Effect.orElseSucceed(Effect.map(bridge.call("picked.hash", { file }), (a) => {
+      const sha = (a.json as { sha256?: unknown } | null)?.sha256;
+      return typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha) ? sha : null;
+    }), () => null)) : undefined);
   const later = (job: (core: Core) => void) => {
     chain = chain.then(() => ready.then((core) => !dead && job(core))).catch(fatal);
   };
@@ -917,19 +971,19 @@ export function startBridged(native: Native, cloudOrigin: string, beta: boolean,
               continue;
             }
             if (!b || !Number.isSafeInteger(b.hostFile) || !Number.isSafeInteger(b.size) || (b.size as number) < 0) continue;
-            const file = b.hostFile as number;
-            (f as { blob: unknown }).blob = new FileSource(b.size as number, typeof b.type === "string" ? b.type : "",
-              (start, end) => Effect.runPromise(Effect.map(bridge.call("picked.read", { file, start, end }), (a) => {
-                const got = a.bytes ?? new Uint8Array(0);
-                return (got.buffer as ArrayBuffer).slice(got.byteOffset, got.byteOffset + got.byteLength);
-              })),
-              () => { Effect.runFork(Effect.ignore(bridge.call("picked.release", { file }))); },
-              () => Effect.runPromise(Effect.orElseSucceed(Effect.map(bridge.call("picked.hash", { file }), (a) => {
-                const sha = (a.json as { sha256?: unknown } | null)?.sha256;
-                return typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha) ? sha : null;
-              }), () => null)));
+            (f as { blob: unknown }).blob = pickedSource(b.hostFile as number, b.size as number, typeof b.type === "string" ? b.type : "", true);
           }
           later((core) => core.receiveRaw(client, raw, held ? undefined : bytes));
+          return;
+        }
+        // A file picked in the app going up into a drive a part at a time (`drive.upload.part`), and let go of
+        // (`drive.upload.release`): its parts read from the app as each goes, as a composer's are.
+        const call = (raw as { call?: unknown } | null)?.call;
+        const params = (raw as { params?: { blob?: unknown } } | null)?.params;
+        const b = params?.blob as { hostFile?: unknown; size?: unknown; type?: unknown } | undefined;
+        if ((call === "drive.upload.part" || call === "drive.upload.release") && params && b && Number.isSafeInteger(b.hostFile) && Number.isSafeInteger(b.size) && (b.size as number) >= 0) {
+          params.blob = pickedSource(b.hostFile as number, b.size as number, typeof b.type === "string" ? b.type : "", false);
+          later((core) => core.receiveRaw(client, raw, bytes));
           return;
         }
       }

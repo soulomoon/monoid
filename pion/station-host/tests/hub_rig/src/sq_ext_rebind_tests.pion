@@ -1,0 +1,435 @@
+// Live fake-Slack barrier tests for external connect rebind windows:
+// 1) rebind A->B while waiting on opening-fold legacy edits prep -> 0 edit calls, 0 normal calls;
+// 2) rebind A->B during failed chat.update -> 1 edit attempt, 0 fallback chat.postMessage calls;
+// 3) rebind A->B during successful chat.postMessage -> message preserved, original turn state unchanged.
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn run_sq_ext_rebind_tests(w : World, s : Scope) -> Unit {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  rig_assert(listener >= 0, "tcp_listen fake slack rebind")
+  let port = tcp_local_port(w, listener)
+  w5_set_env("STILLFAIL_SLACK_API", "http://127.0.0.1:" + port.to_string())
+
+  let post_calls = AtomicInt::new(0)
+  let update_calls = AtomicInt::new(0)
+  let pause_post = AtomicInt::new(0)
+  let pause_update = AtomicInt::new(0)
+  let post_started : Channel[Bool] = Channel::new(2)
+  let post_release : Channel[Bool] = Channel::new(2)
+  let upd_started : Channel[Bool] = Channel::new(2)
+  let upd_release : Channel[Bool] = Channel::new(2)
+  let routes = host_http::Routes::new()
+  routes.add("POST", "/chat.postMessage", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(_body : String) -> host_http::Reply {
+      let n = post_calls.fetch_add(1) + 1
+      if pause_post.load() == 1 {
+        let _ = post_started.send(true)
+        rig_assert(post_release.recv_timeout(15000L) is Ok(Some(true)), "post release barrier")
+      }
+      host_http::Reply::{ status: 200, body: "{\"ok\":true,\"ts\":\"1700." + (500 + n).to_string() + "\"}" }
+    })
+  }))
+  routes.add("POST", "/chat.update", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(body : String) -> host_http::Reply {
+      // Only count and gate opening-fold edits on ts=1700.2 so async card-close / standsAt updates
+      // on other message timestamps never race with the opening-fold barrier.
+      if body.contains("ts=1700.2") {
+        let _ = update_calls.fetch_add(1)
+        if pause_update.load() == 1 {
+          let _ = upd_started.send(true)
+          rig_assert(upd_release.recv_timeout(15000L) is Ok(Some(true)), "update release barrier")
+        }
+      }
+      host_http::Reply::{ status: 200, body: "{\"ok\":false,\"error\":\"cant_update_message\"}" }
+    })
+  }))
+  let pub_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let pub_box = match pub_res { Ok(b) => b; Err(e) => panic(e) }
+  let http_ready : Channel[Bool] = Channel::new(1)
+  let http_stop = host_runtime::CancelToken::new()
+  spawn(s, fn() -> Unit {
+    let _ = host_http::serve_routes(w, None, http_stop, listener, host_http::Door::Admin, pub_box, fn() -> String { "{}" }, http_ready, move routes)
+  })
+  rig_assert(http_ready.recv_timeout(15000L) is Ok(Some(true)), "fake slack rebind ready")
+
+  let rig = HubTestRig::start(w, s)
+  let slack_cfg = "{\"connects\":[{\"id\":\"slack-a\",\"kind\":\"slack\",\"workspace\":\"\",\"slack\":{\"appId\":\"A1\",\"botToken\":\"xoxb-a\",\"appToken\":\"xapp-a\"}}]}"
+  rig_assert(station_sys::write_file_atomic(rig.data + "/config.json", slack_cfg.to_bytes()), "write slack-a config")
+  let (key, tid) = rig.open_chat(runtime="claude", title="sq-ext-rebind")
+  let db_path = rig.data + "/stillfail.db"
+  let db_seed = rig.db()
+  rig_assert(
+    db_seed.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(910,'slack:slack-a','C910','1700.1','Rebind',1000,'" + key + "');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(910,'" + key + "','slack-a',1000);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(910,1,'message','1700.1','person','lin@example.com','go',1001);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(910,2,'message','1700.2','agent','" + key + "','Opening',1002);",
+    ).is_ok(),
+    "seed slack thread 910",
+  )
+  db_seed.close()
+
+  rig_assert(rig.send_message(tid, "work").status == 200, "start turn")
+  let t1 = rig.wait_turn()
+  t1.mark_written()
+  // Synchronize `Request::Written` SQLite commit on the sessions actor before `wdb.tx(...)` acquires the write lock.
+  let _ = rig.mcp(t1.credential, "chat_list", base_codec::json_obj([]))
+
+  // (1) Rebind A->B during opening-fold legacy-edits preparation -> 0 edit calls and 0 normal post calls!
+  {
+    let lk : Channel[Bool] = Channel::new(1)
+    let rl : Channel[Bool] = Channel::new(1)
+    let wd : Channel[Bool] = Channel::new(1)
+    let d_drop = rig.db()
+    rig_assert(
+      d_drop.exec(
+        "DROP TRIGGER IF EXISTS legacy_edit_before_insert; DROP TRIGGER IF EXISTS legacy_edit_before_insert_conflict; " +
+        "DROP TRIGGER IF EXISTS legacy_edit_before_update; DROP TRIGGER IF EXISTS legacy_edit_before_delete; " +
+        "DROP TABLE IF EXISTS legacy_edit_meta; DROP TABLE IF EXISTS legacy_edit_build; " +
+        "DROP TABLE IF EXISTS legacy_edit_dirty; DROP TABLE IF EXISTS legacy_edit_targets; " +
+        "DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target; " +
+        "WITH RECURSIVE seq(x) AS (SELECT 3 UNION ALL SELECT x+1 FROM seq WHERE x < 72) " +
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) SELECT 910, x, 'message', '1700.pad'||x, 'person', 'lin@example.com', 'pad', 1000+x FROM seq;",
+      ).is_ok(),
+      "drop legacy edit state and seed >=65 tail rows to deterministically force fold prep wait",
+    )
+    d_drop.close()
+    host_sessions::register_relay_opening(910L, key, "1700.2", "Opening", "")
+    spawn(s, fn() -> Unit {
+      let wdb = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      let r = wdb.tx(fn(wt : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = lk.send(true)
+        rig_assert(rl.recv_timeout(15000L) is Ok(Some(true)), "fold prep lock release")
+        let _ = wt.run("UPDATE thread_sessions SET connect='slack-b' WHERE thread=910 AND session=?1", [base_codec::json_str(key)])?
+        Ok(())
+      })
+      wdb.close()
+      let _ = wd.send(r.is_ok())
+    })
+    rig_assert(lk.recv_timeout(15000L) is Ok(Some(true)), "writer holds lock while fold prepares")
+    let ch1 : Channel[host_http::Reply] = Channel::new(1)
+    let b1 = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")), ("id", base_codec::json_int(1)), ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([("name", base_codec::json_str("chat_post")), ("arguments", base_codec::json_obj([("to", base_codec::json_str("C910/1700.1")), ("text", base_codec::json_str("fold body"))]))])),
+    ]))
+    rig_assert(rig.box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer " + t1.credential, b1), host_http::Pending::waiting(ch1))), "dispatch fold post")
+    host_sessions::wake()
+    let _ = rig.mcp(t1.credential, "chat_list", base_codec::json_obj([]))
+    let _ = rl.send(true)
+    rig_assert(wd.recv_timeout(15000L) is Ok(Some(true)), "rebind committed")
+    let rep1 = match ch1.recv_timeout(15000L) { Ok(Some(r)) => r; _ => panic("timeout fold rebind") }
+    rig_assert(rep1.body.contains("unknown chat"), "rebind during fold prep refused: " + rep1.body)
+    rig_assert(update_calls.load() == 0 && post_calls.load() == 0, "0 edit calls and 0 normal calls after fold-prep rebind")
+    let d_clean = rig.db()
+    rig_assert(
+      d_clean.exec(
+        "DELETE FROM entries WHERE thread=910 AND n >= 3; " +
+        "CREATE INDEX IF NOT EXISTS entries_edits ON entries(thread, target, n) WHERE target IS NOT NULL;",
+      ).is_ok(),
+      "clean pad rows and restore entries_edits after (1)",
+    )
+    rig_assert(station_store::install_legacy_edits(d_clean, prefer_native=true).is_ok(), "restore native merged view after (1)")
+    d_clean.close()
+  }
+
+  // Restore connect to slack-a for (2): rebind A->B during failed chat.update -> 1 edit attempt, 0 fallback chat.postMessage!
+  {
+    let d_fix = rig.db()
+    rig_assert(d_fix.exec("UPDATE thread_sessions SET connect='slack-a' WHERE thread=910 AND session='" + key + "'").is_ok(), "restore slack-a")
+    d_fix.close()
+    pause_update.store(1)
+    let ch2 : Channel[host_http::Reply] = Channel::new(1)
+    let b2 = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")), ("id", base_codec::json_int(2)), ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([("name", base_codec::json_str("chat_post")), ("arguments", base_codec::json_obj([("to", base_codec::json_str("C910/1700.1")), ("text", base_codec::json_str("fallback body"))]))])),
+    ]))
+    rig_assert(rig.box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer " + t1.credential, b2), host_http::Pending::waiting(ch2))), "dispatch fallback post")
+    host_sessions::wake()
+    rig_assert(upd_started.recv_timeout(15000L) is Ok(Some(true)), "fake slack entered chat.update")
+    let d_rb = rig.db()
+    rig_assert(d_rb.exec("UPDATE thread_sessions SET connect='slack-b' WHERE thread=910 AND session='" + key + "'").is_ok(), "rebind during chat.update")
+    d_rb.close()
+    pause_update.store(0)
+    let _ = upd_release.send(true)
+    let rep2 = match ch2.recv_timeout(15000L) { Ok(Some(r)) => r; _ => panic("timeout fallback rebind") }
+    rig_assert(rep2.body.contains("unknown chat"), "rebind during failed edit refused before fallback: " + rep2.body)
+    rig_assert(update_calls.load() == 1 && post_calls.load() == 0, "1 edit attempt and 0 normal fallback calls after rebind")
+  }
+
+  // Restore connect to slack-a for (3): rebind A->B during successful chat.postMessage -> message saved, original waiting state unchanged!
+  {
+    let d_fix2 = rig.db()
+    rig_assert(d_fix2.exec("UPDATE thread_sessions SET connect='slack-a' WHERE thread=910 AND session='" + key + "'").is_ok(), "restore slack-a for (3)")
+    d_fix2.close()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("waiting")), ("for", base_codec::json_str("orig")), ("seconds", base_codec::json_int(60))]))
+    pause_post.store(1)
+    let ch3 : Channel[host_http::Reply] = Channel::new(1)
+    let b3 = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")), ("id", base_codec::json_int(3)), ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([("name", base_codec::json_str("chat_post")), ("arguments", base_codec::json_obj([
+        ("to", base_codec::json_str("C910/1700.1")), ("text", base_codec::json_str("need human after rebind")),
+        ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str("1700.2")),
+      ]))])),
+    ]))
+    rig_assert(rig.box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer " + t1.credential, b3), host_http::Pending::waiting(ch3))), "dispatch post rebind")
+    host_sessions::wake()
+    rig_assert(post_started.recv_timeout(15000L) is Ok(Some(true)), "fake slack entered chat.postMessage")
+    let d_rb2 = rig.db()
+    rig_assert(d_rb2.exec("UPDATE thread_sessions SET connect='slack-b' WHERE thread=910 AND session='" + key + "'").is_ok(), "rebind during chat.postMessage")
+    d_rb2.close()
+    pause_post.store(0)
+    let _ = post_release.send(true)
+    let rep3 = match ch3.recv_timeout(15000L) { Ok(Some(r)) => r; _ => panic("timeout post rebind") }
+    rig_assert(rep3.body.contains("Posted to C910/1700.1") && rep3.body.contains("state was not recorded"), "post rebind kept msg & refused state: " + rep3.body)
+    let d_chk = rig.db()
+    let saved = match d_chk.first("SELECT text FROM entries WHERE thread=910 AND ts='1700.501'", []) { Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(v) => v; _ => "" }; _ => "" }
+    let decl = match d_chk.first("SELECT declared FROM turns WHERE id=?1", [base_codec::json_str(t1.turn)]) { Ok(Some(r)) => match sql_db::row_val(r, "declared") { Str(v) => v; _ => "" }; _ => "" }
+    d_chk.close()
+    rig_assert(saved == "need human after rebind", "delivered message persisted: " + saved)
+    rig_assert(decl == "waiting", "original waiting declaration preserved: " + decl)
+  }
+
+  // (4) SQLite write-lock barrier: seed a real card in thread 910 and clear card_post_scopes so
+  //     readops_core::state_pending_card returns CARD_POSTS_PENDING and the off-actor
+  //     connect_post_check_about_off_actor path must run prepare_card_posts_off_actor (a write tx
+  //     that genuinely blocks on BEGIN IMMEDIATE in WAL mode, unlike read-only WAL SELECTs) ->
+  //     end turn & commit -> off-actor re-check observes ended_at != NULL with 0 Slack HTTP calls!
+  {
+    let posts_before = post_calls.load()
+    let d_fix3 = rig.db()
+    rig_assert(d_fix3.exec("UPDATE thread_sessions SET connect='slack-a' WHERE thread=910 AND session='" + key + "'").is_ok(), "restore slack-a for (4)")
+    rig_assert(
+      d_fix3.exec(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(910,9,'message','1700.9','agent','" + key + "','Barrier card?','{\"type\":\"options\",\"options\":[{\"label\":\"Go\"}]}',1009);",
+      ).is_ok(),
+      "seed real card in thread 910 so has_cards is true",
+    )
+    rig_assert(d_fix3.exec("DELETE FROM card_post_scopes WHERE thread=910").is_ok(), "unprepare card_post_scopes for deterministic write-lock barrier")
+    let _ = station_store::install_card_post_index(d_fix3)
+    let pending_check = readops_core::state_pending_card(d_fix3, base_codec::json_obj([("threads", base_codec::json_arr([sql_db::int64_to_json(910L)]))]))
+    rig_assert(
+      match pending_check {
+        Err(readops_core::ReadError::Refused(_, m)) => m.starts_with(readops_core::CARD_POSTS_PENDING)
+        _ => false
+      },
+      "deleting card_post_scopes on a thread with a real card must trigger CARD_POSTS_PENDING",
+    )
+    d_fix3.close()
+    let d_end = rig.db()
+    rig_assert(d_end.exec("BEGIN IMMEDIATE").is_ok(), "acquire SQLite write lock before dispatch")
+    let ch4 : Channel[host_http::Reply] = Channel::new(1)
+    let b4 = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")), ("id", base_codec::json_int(4)), ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([("name", base_codec::json_str("chat_post")), ("arguments", base_codec::json_obj([
+        ("to", base_codec::json_str("C910/1700.1")), ("text", base_codec::json_str("stale turn need_human")),
+        ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")),
+      ]))])),
+    ]))
+    rig_assert(rig.box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer " + t1.credential, b4), host_http::Pending::waiting(ch4))), "dispatch omitted-about need_human")
+    host_sessions::wake()
+    // Synchronous read-only ListJobs guarantees the actor accepted b4 while ended_at IS NULL and
+    // dispatched ConnectPostJob off-actor (which blocks in prepare_card_posts_off_actor on BEGIN IMMEDIATE).
+    rig_assert(rig.http(host_sessions::Command::ListJobs).status == 200, "ListJobs FIFO barrier must return 200 while write lock held")
+    rig_assert(!(ch4.try_recv() is Ok(Some(_))), "ConnectPostJob stays blocked on SQLite write lock before Slack send")
+    // End the captured turn and release the SQLite write lock so the off-actor pre-send check observes ended_at != NULL.
+    rig_assert(d_end.exec("UPDATE turns SET ended_at=999999, outcome='completed' WHERE id='" + t1.turn + "'").is_ok(), "end captured turn under SQLite lock")
+    rig_assert(d_end.exec("COMMIT").is_ok(), "commit ended turn")
+    d_end.close()
+    let rep4 = match ch4.recv_timeout(15000L) { Ok(Some(r)) => r; _ => panic("timeout ended-turn check") }
+    rig_assert(rep4.body.contains("turn ended before the message was posted"), "ended turn refused off-actor before platform send: " + rep4.body)
+    rig_assert(post_calls.load() == posts_before, "0 fake Slack calls when captured turn ended before final check")
+    // Restore ended_at=NULL and remove temporary barrier card so (5) and t1.complete() start cleanly.
+    let d_rest = rig.db()
+    rig_assert(d_rest.exec("UPDATE turns SET ended_at=NULL, outcome=NULL WHERE id='" + t1.turn + "'").is_ok(), "restore turn for clean shutdown")
+    rig_assert(d_rest.exec("DELETE FROM entries WHERE thread=910 AND n=9").is_ok(), "clean temporary barrier card")
+    rig_assert(d_rest.exec("DELETE FROM card_post_scopes WHERE thread=910").is_ok(), "reset card_post_scopes after barrier cleanup")
+    d_rest.close()
+  }
+
+  // (5) Opening-fold chat.update fails (cant_update_message):
+  //     (a) explicit `about` card closed during chat.update -> 1 edit, 0 normal posts, original waiting state kept;
+  //     (b) explicit `about` card still valid during chat.update -> 1 edit, 1 normal post succeeds!
+  {
+    let d5 = rig.db()
+    rig_assert(
+      d5.exec(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(910,10,'message','1700.10','agent','" + key + "','Approve A?','{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}',1010);",
+      ).is_ok(),
+      "seed card 1700.10 for 5a",
+    )
+    d5.close()
+    // (5a) Close card 1700.10 during chat.update -> 1 edit, 0 fallback chat.postMessage!
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("waiting")), ("for", base_codec::json_str("keep")), ("seconds", base_codec::json_int(60))]))
+    let u5a = update_calls.load()
+    let p5a = post_calls.load()
+    host_sessions::register_relay_opening(910L, key, "1700.2", "Opening", "")
+    pause_update.store(1)
+    let ch5a : Channel[host_http::Reply] = Channel::new(1)
+    let b5a = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")), ("id", base_codec::json_int(5)), ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([("name", base_codec::json_str("chat_post")), ("arguments", base_codec::json_obj([
+        ("to", base_codec::json_str("C910/1700.1")), ("text", base_codec::json_str("follow up closed")),
+        ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str("1700.10")),
+      ]))])),
+    ]))
+    rig_assert(rig.box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer " + t1.credential, b5a), host_http::Pending::waiting(ch5a))), "dispatch 5a")
+    host_sessions::wake()
+    match upd_started.recv_timeout(15000L) {
+      Ok(Some(true)) => ()
+      _ => {
+        let r5 = match ch5a.recv_timeout(2000L) { Ok(Some(r)) => r.body; _ => "<no reply>" }
+        panic("5a entered chat.update: u=" + update_calls.load().to_string() + " p=" + post_calls.load().to_string() + " rep=" + r5)
+      }
+    }
+    let d5_ans = rig.db()
+    rig_assert(
+      d5_ans.exec(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(910,11,'message','1700.11','person','lin@example.com','done',1011);" +
+        "INSERT INTO deliveries(session,thread,n) VALUES('" + key + "',910,11);",
+      ).is_ok(),
+      "close 1700.10 during chat.update",
+    )
+    d5_ans.close()
+    pause_update.store(0)
+    let _ = upd_release.send(true)
+    let rep5a = match ch5a.recv_timeout(15000L) { Ok(Some(r)) => r; _ => panic("timeout 5a") }
+    rig_assert(rep5a.body.contains("no longer pending"), "5a refused fallback for closed question: " + rep5a.body)
+    rig_assert(update_calls.load() == u5a + 1 && post_calls.load() == p5a, "5a: 1 edit, 0 fallback posts")
+    let d5_chk = rig.db()
+    let decl5a = match d5_chk.first("SELECT declared FROM turns WHERE id=?1", [base_codec::json_str(t1.turn)]) { Ok(Some(r)) => match sql_db::row_val(r, "declared") { Str(v) => v; _ => "" }; _ => "" }
+    d5_chk.close()
+    rig_assert(decl5a == "waiting", "5a preserved original waiting declaration: " + decl5a)
+
+    // (5b) Seed newer card 1700.12 after 5a so 1700.10 was the sole latest pending card during 5a,
+    //      and 1700.12 stays valid during failed chat.update -> 1 edit, 1 normal fallback post succeeds!
+    let d5b = rig.db()
+    rig_assert(
+      d5b.exec(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(910,12,'message','1700.12','agent','" + key + "','Approve B?','{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}',1012);",
+      ).is_ok(),
+      "seed card 1700.12 for 5b",
+    )
+    d5b.close()
+    let u5b = update_calls.load()
+    let p5b = post_calls.load()
+    host_sessions::register_relay_opening(910L, key, "1700.2", "Opening", "")
+    let rep5b = rig.mcp_ok(t1.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str("C910/1700.1")), ("text", base_codec::json_str("follow up valid")),
+      ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str("1700.12")),
+    ]))
+    rig_assert(rep5b.body.contains("recorded state need_human"), "5b fallback succeeded: " + rep5b.body)
+    rig_assert(update_calls.load() == u5b + 1 && post_calls.load() == p5b + 1, "5b: 1 edit, 1 normal fallback post")
+  }
+
+  // (6) Internal CHAT/... 16,500-entry legacy thread with BOTH native card indexes dropped:
+  //     first omitted-about chat_post(kind=need_human) prepares off-actor while chat_list stays responsive,
+  //     inserts exactly 1 message, keeps exactly 1 attachment copy, points to card #16500 (or NULL when no card).
+  {
+    let d_ws = rig.db()
+    let ws_dir = match d_ws.first("SELECT workspace FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "workspace") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    d_ws.close()
+    rig_assert(ws_dir != "", "session workspace present")
+    let att_path = ws_dir + "/report.txt"
+    rig_assert(station_sys::write_file_atomic(att_path, "evidence".to_bytes()), "write attachment file")
+    let d6 = rig.db()
+    rig_assert(
+      d6.exec(
+        "DELETE FROM entries WHERE thread=" + tid.to_string() + ";" +
+        "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x < 16499) " +
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) SELECT " + tid.to_string() + ", x, 'message', '2000.'||x, 'agent', '" + key + "', 'm', 2000+x FROM seq;" +
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(" + tid.to_string() + ",16500,'message','2000.16500','agent','" + key + "','Approve internal?','{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}',30000);" +
+        "DROP INDEX IF EXISTS entries_options; DROP INDEX IF EXISTS entries_cards;" +
+        "DELETE FROM card_post_scopes WHERE thread=" + tid + "; DELETE FROM card_posts WHERE thread=" + tid + ";",
+      ).is_ok(),
+      "seed 16,500-entry internal CHAT thread without card indexes",
+    )
+    d6.close()
+    let ch6 : Channel[host_http::Reply] = Channel::new(1)
+    let b6 = base_codec::json_stringify(base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")), ("id", base_codec::json_int(6)), ("method", base_codec::json_str("tools/call")),
+      ("params", base_codec::json_obj([("name", base_codec::json_str("chat_post")), ("arguments", base_codec::json_obj([
+        ("to", base_codec::json_str(rig.thread_addr(tid))), ("text", base_codec::json_str("internal explain with file")),
+        ("files", base_codec::json_arr([base_codec::json_str(att_path)])),
+        ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("approve")),
+      ]))])),
+    ]))
+    rig_assert(rig.box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer " + t1.credential, b6), host_http::Pending::waiting(ch6))), "dispatch internal 16500 post")
+    host_sessions::wake()
+    // Actor stays responsive to chat_list while card_posts backfills off-actor!
+    rig_assert(rig.mcp(t1.credential, "chat_list", base_codec::json_obj([])).status == 200, "chat_list responsive during internal card_posts prep")
+    let rep6 = match ch6.recv_timeout(15000L) { Ok(Some(r)) => r; _ => panic("timeout internal 16500 post") }
+    rig_assert(!rep6.body.contains("isError") && rep6.body.contains("recorded state need_human"), "internal 16500 post succeeded: " + rep6.body)
+    let d6c = rig.db()
+    let cnt6 = match d6c.first("SELECT COUNT(*) AS c FROM entries WHERE thread=" + tid, []) { Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(v, _) => v.to_int64(); _ => 0L }; _ => 0L }
+    let an6 = match d6c.first("SELECT about_n FROM turns WHERE id=?1", [base_codec::json_str(t1.turn)]) { Ok(Some(r)) => match sql_db::row_val(r, "about_n") { Num(v, _) => v.to_int64(); _ => 0L }; _ => 0L }
+    let att_json = match d6c.first("SELECT COALESCE(attachments,'') AS a FROM entries WHERE thread=" + tid + " AND n=16501", []) { Ok(Some(r)) => match sql_db::row_val(r, "a") { Str(v) => v; _ => "" }; _ => "" }
+    d6c.close()
+    rig_assert(cnt6 == 16501L, "exactly 1 message inserted on internal 16500 thread: " + cnt6.to_string())
+    rig_assert(an6 == 16500L, "internal 16500 post points to pending card #16500: " + an6.to_string())
+    let att_dir = match base_codec::json_parse(att_json) {
+      Ok(Arr(xs)) if xs.length() == 1 => match xs[0] {
+        Obj(pairs) => {
+          let mut p = ""
+          for pair in pairs { if pair.0 == "path" { match pair.1 { Str(s) => p = s; _ => () } } }
+          let mut sl = -1
+          for i in 0..<p.length() { if p.slice(i, i + 1) == "/" { sl = i } }
+          if sl > 0 { p.slice(0, sl) } else { "" }
+        }
+        _ => ""
+      }
+      _ => ""
+    }
+    rig_assert(att_dir != "", "attachment copied path present in entry 16501: " + att_json)
+    let mut copy_cnt = 0
+    if let Some(entries) = station_sys::read_dir(att_dir) {
+      for e in entries { if e.contains("report") { copy_cnt += 1 } }
+    }
+    rig_assert(copy_cnt == 1, "exactly 1 attachment copy after retry: " + copy_cnt.to_string())
+
+    // (6b) Close card #16500, drop card indexes again -> plain internal need_human leaves all 3 about columns NULL!
+    let d6b = rig.db()
+    rig_assert(
+      d6b.exec(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(" + tid.to_string() + ",16502,'message','2000.16502','person','lin@example.com','ok',30002);" +
+        "DELETE FROM card_post_scopes WHERE thread=" + tid + "; DELETE FROM card_posts WHERE thread=" + tid + ";",
+      ).is_ok(),
+      "close internal card and drop card_post tables",
+    )
+    d6b.close()
+    let rep6b = rig.mcp_ok(t1.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(rig.thread_addr(tid))), ("text", base_codec::json_str("internal plain no card")),
+      ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("answer")),
+    ]))
+    rig_assert(rep6b.body.contains("recorded state need_human"), "internal plain no-card succeeded: " + rep6b.body)
+    let d6bc = rig.db()
+    let r6b = match d6bc.first("SELECT about_thread, about_n, about_ts FROM turns WHERE id=?1", [base_codec::json_str(t1.turn)]) { Ok(Some(r)) => r; _ => panic("turn 6b") }
+    d6bc.close()
+    rig_assert(
+      sql_db::row_val(r6b, "about_thread") is base_codec::Json::Null &&
+      sql_db::row_val(r6b, "about_n") is base_codec::Json::Null &&
+      sql_db::row_val(r6b, "about_ts") is base_codec::Json::Null,
+      "internal plain need_human with no pending card writes NULL about columns",
+    )
+    let d6_done = rig.db()
+    let _ = d6_done.exec("UPDATE deliveries SET delivered_at=30003 WHERE session='" + key + "' AND delivered_at IS NULL")
+    d6_done.close()
+  }
+
+  let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done"))]))
+  t1.complete()
+  rig.wait_idle(key)
+  rig.close()
+  host_runtime::cancel(http_stop)
+  w5_unset_env("STILLFAIL_SLACK_API")
+}

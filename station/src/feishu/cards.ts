@@ -68,16 +68,16 @@ export function answeredCard(text: string, who: string, said: string, lang: Lang
   const elements: Json[] = [];
   if (text.trim() !== "") elements.push(markdown(text));
   elements.push(note(tr(lang, "station.feishu.answered", { name: who, answer: said })));
-  return card(elements);
+  return card(elements, undefined, { title: plain(tr(lang, "station.feishu.sent")), template: "green" });
 }
 
 /// A question's card that stopped waiting other than by its buttons (connects/card-ends.ts): its text, and why it is
 /// closed; nothing to press any more.
-export function endedCard(text: string, words: string): Json {
+export function endedCard(text: string, words: string, template: "grey" | "green" = "grey"): Json {
   const elements: Json[] = [];
   if (text.trim() !== "") elements.push(markdown(text));
   elements.push(note(words));
-  return card(elements);
+  return card(elements, undefined, { title: plain(words), template });
 }
 
 /// How long a turn took, in words.

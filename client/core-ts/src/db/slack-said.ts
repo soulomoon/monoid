@@ -3,26 +3,43 @@ import { readItem, type Said } from "../elsewhere.ts";
 import type { SqlRow, SqlValue } from "../host.ts";
 import { equal } from "../util.ts";
 import { type DbEnv, HEARD, type J, K, parse, slackId } from "./collection.ts";
-import { type SchemaSnapshot, ensureSlackSaid, ensureSlackWho } from "./schema.ts";
+import { SLACK_SAID_BOT_BACKFILL_DONE, SLACK_SAID_BOT_BACKFILL_KEY, type SchemaSnapshot, ensureSlackSaidOnOpen, ensureSlackWho } from "./schema.ts";
+
+export type SlackSaidRange = { own?: string | null; minAt?: number | null; maxAt?: number | null };
+
+const EMPTY_SAID: readonly Said[] = Object.freeze([]);
+const SAID_CACHE_MOST = 64;
+type SaidCacheEntry = {
+  own: string | null;
+  minAt: number | null;
+  maxAt: number | null;
+  rows: readonly Said[];
+  lastSub?: { minAt: number | null; maxAt: number | null; rows: readonly Said[] };
+};
 
 export class SlackSaidStore {
   readonly #env: DbEnv;
   #slackSaidMade: boolean | undefined;
+  #slackSaidHasBot: boolean | undefined;
   /// Whether `slack_who` is there (made as the database opens).
   #slackWhoMade = false;
   #fillingSaid = false;
   #slackNames = new Map<string, [string, string][]>();
   #slackNamesStale = new Set<string>();
+  /// Bounded LRU of the last `slack_said` window read per `(station, session)`, reused across chat streaming ticks
+  /// and monotonic window slides (`minAt` advancing / `maxAt` tightening) until `slack_said` changes for that session.
+  #saidCache = new Map<string, SaidCacheEntry>();
 
   constructor(env: DbEnv) {
     this.#env = env;
   }
 
-  open(snapshot?: SchemaSnapshot): void {
+  open(snapshot?: SchemaSnapshot, botBackfillDone?: boolean): { deferAtIndex: boolean; backfillBot: boolean } {
     const sql = this.#env.sql;
     try {
-      const said = ensureSlackSaid(sql, snapshot);
+      const { fillNow, deferAtIndex, backfillBot } = ensureSlackSaidOnOpen(sql, snapshot, botBackfillDone);
       this.#slackSaidMade = true;
+      this.#slackSaidHasBot = true;
       let who = false;
       try {
         who = ensureSlackWho(sql, snapshot);
@@ -31,20 +48,101 @@ export class SlackSaidStore {
         // No room to make it: who was heard is read of slack_said, as before it was.
         this.#slackWhoMade = false;
       }
-      if (said) this.#fillSlackSaid();
-      if (this.#slackWhoMade && (said || who)) this.#fillSlackWho();
+      if (fillNow) this.#fillSlackSaid();
+      if (this.#slackWhoMade && (fillNow || who)) this.#fillSlackWho();
+      return { deferAtIndex, backfillBot };
     } catch {
       // No room to make it: what agents said in Slack is not shown in their chats this time.
+      return { deferAtIndex: false, backfillBot: false };
     }
+  }
+
+  /// Processes one `(station, session)` of the resumable background `slack_said` `bot` / `group` / `comma` upgrade
+  /// outside any active write transaction. Uses O(log N) PK seeks on `transcript` (never `SELECT DISTINCT`) and SQL
+  /// pre-filtering so unrelated tool outputs never cross SQLite into JS, persisting cursor progress in `meta`.
+  backfillBotStep(): { status: "done" | "more"; changed: [string, string] | null } {
+    if (!this.hasSlackSaid()) return { status: "done", changed: null };
+    const sql = this.#env.sql;
+    let rawCursor: SqlValue | undefined;
+    try {
+      rawCursor = sql.all("SELECT value FROM meta WHERE key = ? LIMIT 1", [SLACK_SAID_BOT_BACKFILL_KEY])[0]?.[0];
+    } catch {
+      return { status: "done", changed: null };
+    }
+    if (rawCursor === SLACK_SAID_BOT_BACKFILL_DONE) return { status: "done", changed: null };
+    const cursor = typeof rawCursor === "string" ? rawCursor : "";
+    let nextRow: SqlRow | undefined;
+    if (cursor === "") {
+      nextRow = sql.all("SELECT station, session FROM transcript WHERE station >= '' ORDER BY station, session LIMIT 1")[0];
+    } else {
+      let prev: unknown = null;
+      try {
+        prev = JSON.parse(cursor);
+      } catch {
+        prev = null;
+      }
+      if (Array.isArray(prev) && typeof prev[0] === "string" && typeof prev[1] === "string") {
+        nextRow =
+          sql.all("SELECT station, session FROM transcript WHERE station = ? AND session > ? ORDER BY station, session LIMIT 1", [prev[0], prev[1]])[0] ??
+          sql.all("SELECT station, session FROM transcript WHERE station > ? ORDER BY station, session LIMIT 1", [prev[0]])[0];
+      } else {
+        nextRow = sql.all("SELECT station, session FROM transcript WHERE station >= '' ORDER BY station, session LIMIT 1")[0];
+      }
+    }
+    if (nextRow === undefined) {
+      sql.exec("BEGIN IMMEDIATE");
+      try {
+        sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [SLACK_SAID_BOT_BACKFILL_KEY, SLACK_SAID_BOT_BACKFILL_DONE]);
+        sql.exec("COMMIT");
+      } catch (e) {
+        try {
+          sql.exec("ROLLBACK");
+        } catch {
+          // Rolled back already.
+        }
+        throw e;
+      }
+      return { status: "done", changed: null };
+    }
+    const station = String(nextRow[0]);
+    const session = String(nextRow[1]);
+    let changed = false;
+    sql.exec("BEGIN IMMEDIATE");
+    try {
+      const items = sql
+        .all(
+          "SELECT i, json FROM transcript WHERE station = ? AND session = ? AND instr(json, '<message ') > 0 AND json_valid(json) AND json_extract(json, '$.kind') = 'user' ORDER BY i",
+          [station, session],
+        )
+        .map((r) => [r[0] as number, parse(r[1])] as [number, J]);
+      if (items.length > 0) changed = this.readSlackSaid(station, session, items);
+      sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [SLACK_SAID_BOT_BACKFILL_KEY, JSON.stringify([station, session])]);
+      sql.exec("COMMIT");
+    } catch (e) {
+      try {
+        sql.exec("ROLLBACK");
+      } catch {
+        // Rolled back already.
+      }
+      this.onRollback();
+      throw e;
+    }
+    return { status: "more", changed: changed ? [station, session] : null };
   }
 
   onRollback(): void {
     this.#slackNames.clear();
+    this.#saidCache.clear();
   }
 
   onSlackTold(station: string): void {
     // (slack_who, where it is kept, says when its names change: #heardWho)
     if (!this.#slackWhoMade) this.#slackNames.delete(station);
+  }
+
+  #dropSaidStation(station: string): void {
+    const prefix = K(station, "");
+    for (const k of this.#saidCache.keys()) if (k.startsWith(prefix)) this.#saidCache.delete(k);
   }
 
   forgetStation(station: string, tellSlack: (session: string) => void): void {
@@ -56,11 +154,17 @@ export class SlackSaidStore {
     }
     if (this.#slackWhoMade) this.#env.sql.run("DELETE FROM slack_who WHERE station = ?", [station]);
     this.#slackNames.delete(station);
+    this.#dropSaidStation(station);
   }
 
   hasSlackSaid(): boolean {
     this.#slackSaidMade ??= this.#env.sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'slack_said'").length > 0;
     return this.#slackSaidMade;
+  }
+
+  #hasBotColumn(): boolean {
+    this.#slackSaidHasBot ??= this.#env.sql.all("PRAGMA table_info(slack_said)").some((c) => String(c[1]) === "bot");
+    return this.#slackSaidHasBot;
   }
 
   /// Whether slack_said's rows written are kept in slack_who as they are (not while slack_said is filled whole: it is
@@ -85,8 +189,8 @@ export class SlackSaidStore {
             if (was !== undefined && (s.out || was[0] !== s.user || was[1] !== s.who || was[2] !== s.at)) again.add(slackId(String(was[0])));
           }
           this.#env.sql.run(
-            "INSERT OR REPLACE INTO slack_said (station, session, i, k, out, call, user, who, at, dest, text, failed, agent_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-            [station, session, n, s.k, s.out ? 1 : 0, s.call, s.user, s.who, s.at, s.to, s.text, s.agentIdentity !== null && s.agentIdentity !== undefined ? JSON.stringify(s.agentIdentity) : null],
+            "INSERT OR REPLACE INTO slack_said (station, session, i, k, out, call, user, who, at, dest, text, failed, agent_identity, bot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            [station, session, n, s.k, s.out ? 1 : 0, s.call, s.user, s.who, s.at, s.to, s.text, s.agentIdentity !== null && s.agentIdentity !== undefined ? JSON.stringify(s.agentIdentity) : null, s.bot ? 1 : 0],
           );
           if (this.#keepWho && !s.out && s.user && s.who) this.#heardWho(station, slackId(s.user), s.who, s.at);
           changed = true;
@@ -96,7 +200,7 @@ export class SlackSaidStore {
       const r = read.result;
       // Its call by its id, else the item just before it.
       const where = r.call !== null ? "call = ?" : "i = ?";
-      const row = this.#env.sql.all(`SELECT i, dest, failed, refused FROM slack_said WHERE station = ? AND session = ? AND out = 1 AND ${where}`, [station, session, r.call ?? n - 1])[0];
+      const row = this.#env.sql.all(`SELECT i, dest, failed, refused FROM slack_said WHERE station = ? AND session = ? AND out = 1 AND ${where} ORDER BY i, k`, [station, session, r.call ?? n - 1])[0];
       if (row === undefined) continue;
       const dest = String(row[1]);
       // A message of its own in a channel: Slack's answer says its thread.
@@ -106,6 +210,7 @@ export class SlackSaidStore {
       changed = true;
     }
     for (const user of again) this.#whoAgain(station, user);
+    if (changed) this.#saidCache.delete(K(station, session));
     return changed;
   }
 
@@ -162,6 +267,8 @@ export class SlackSaidStore {
       if (was === undefined || (lo as number) <= (was[0] as number) || (hi as number) >= (was[1] as number)) again.add(user);
     }
     for (const user of again) this.#whoAgain(station, user);
+    if (where.startsWith("session = ?") && typeof params[0] === "string") this.#saidCache.delete(K(station, params[0]));
+    else this.#dropSaidStation(station);
     return true;
   }
 
@@ -201,7 +308,11 @@ export class SlackSaidStore {
   /// `slack_said` made now: filled from the transcripts held.
   #fillSlackSaid(): void {
     const sessions = this.#env.sql.all("SELECT DISTINCT station, session FROM transcript");
-    if (sessions.length === 0) return;
+    const hasMeta = this.#env.sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").length > 0;
+    if (sessions.length === 0) {
+      if (hasMeta) this.#env.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [SLACK_SAID_BOT_BACKFILL_KEY, SLACK_SAID_BOT_BACKFILL_DONE]);
+      return;
+    }
     this.#env.sql.exec("BEGIN IMMEDIATE");
     this.#fillingSaid = true;
     try {
@@ -209,6 +320,7 @@ export class SlackSaidStore {
         const items = this.#env.sql.all("SELECT i, json FROM transcript WHERE station = ? AND session = ? ORDER BY i", [station as string, session as string]).map((r) => [r[0] as number, parse(r[1])] as [number, J]);
         this.readSlackSaid(station as string, session as string, items);
       }
+      if (hasMeta) this.#env.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [SLACK_SAID_BOT_BACKFILL_KEY, SLACK_SAID_BOT_BACKFILL_DONE]);
       this.#env.sql.exec("COMMIT");
     } catch (e) {
       try {
@@ -219,22 +331,89 @@ export class SlackSaidStore {
       throw e;
     } finally {
       this.#fillingSaid = false;
+      this.#saidCache.clear();
     }
+  }
+
+  /// What a session said in Slack and heard from it within an optional `(own, minAt, maxAt)` filter, in transcript
+  /// `(i, k)` order. Uses `slack_said_at (station, session, at, dest)` so older history and `dest = own` rows never
+  /// touch table pages, and caches the last window per `(station, session)` across streaming ticks.
+  slackSaidRange(station: string, session: string, opts?: SlackSaidRange): readonly Said[] {
+    if (!this.hasSlackSaid()) return EMPTY_SAID;
+    const own = opts?.own ?? null;
+    const minAt = opts?.minAt ?? null;
+    const maxAt = opts?.maxAt ?? null;
+    const cacheKey = K(station, session);
+    const hit = this.#saidCache.get(cacheKey);
+    if (hit !== undefined && hit.own === own) {
+      this.#saidCache.delete(cacheKey);
+      this.#saidCache.set(cacheKey, hit);
+      if (hit.minAt === minAt && hit.maxAt === maxAt) return hit.rows;
+      const withinMin = hit.minAt === null || (minAt !== null && minAt >= hit.minAt);
+      const withinMax = hit.maxAt === null || (maxAt !== null && maxAt <= hit.maxAt);
+      if (withinMin && withinMax) {
+        if (hit.rows.length === 0) return EMPTY_SAID;
+        if (hit.lastSub !== undefined && hit.lastSub.minAt === minAt && hit.lastSub.maxAt === maxAt) return hit.lastSub.rows;
+        let allMatch = true;
+        for (let idx = 0; idx < hit.rows.length; idx++) {
+          const at = hit.rows[idx]!.at;
+          if ((minAt !== null && at < minAt) || (maxAt !== null && at >= maxAt)) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) return hit.rows;
+        const narrowed = hit.rows.filter((s) => (minAt === null || s.at >= minAt) && (maxAt === null || s.at < maxAt));
+        const res: readonly Said[] = narrowed.length === 0 ? EMPTY_SAID : narrowed;
+        if (hit.rows.length > 256) this.#saidCache.set(cacheKey, { own, minAt, maxAt, rows: res });
+        else hit.lastSub = { minAt, maxAt, rows: res };
+        return res;
+      }
+    }
+    const hasBot = this.#hasBotColumn();
+    let query = hasBot
+      ? "SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity, bot FROM slack_said WHERE station = ? AND session = ?"
+      : "SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity FROM slack_said WHERE station = ? AND session = ?";
+    const params: SqlValue[] = [station, session];
+    let filtered = false;
+    if (minAt !== null) {
+      query += " AND at >= ?";
+      params.push(minAt);
+      filtered = true;
+    }
+    if (maxAt !== null) {
+      query += " AND at < ?";
+      params.push(maxAt);
+      filtered = true;
+    }
+    if (own !== null) {
+      query += " AND dest != ?";
+      params.push(own);
+      filtered = true;
+    }
+    if (!filtered) query += " ORDER BY i, k";
+    const rows: Said[] = this.#env.sql.all(query, params).map((r) => {
+      const rawIdentity = typeof r[11] === "string" ? parse(r[11]) : null;
+      const agentIdentity = rawIdentity !== null && typeof rawIdentity === "object" && !Array.isArray(rawIdentity) ? rawIdentity : null;
+      return {
+        i: r[0] as number, k: r[1] as number, out: r[2] === 1, call: (r[3] as string | null) ?? null, user: (r[4] as string | null) ?? null,
+        who: (r[5] as string | null) ?? null, at: r[6] as number, to: r[7] as string, text: r[8] as string, failed: r[9] === 1,
+        refused: r[10] === 1, agentIdentity, bot: hasBot && r[12] === 1,
+      };
+    });
+    if (filtered && rows.length > 1) rows.sort((a, b) => (a.i - b.i) || (a.k - b.k));
+    const result: readonly Said[] = rows.length === 0 ? EMPTY_SAID : rows;
+    if (this.#saidCache.size >= SAID_CACHE_MOST && !this.#saidCache.has(cacheKey)) {
+      const oldest = this.#saidCache.keys().next().value;
+      if (oldest !== undefined) this.#saidCache.delete(oldest);
+    }
+    this.#saidCache.set(cacheKey, { own, minAt, maxAt, rows: result });
+    return result;
   }
 
   /// What a session said in Slack and heard from it, in the order of its transcript.
   slackSaid(station: string, session: string): Said[] {
-    if (!this.hasSlackSaid()) return [];
-    return this.#env.sql.all("SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity FROM slack_said WHERE station = ? AND session = ? ORDER BY i, k", [station, session])
-      .map((r) => {
-        const rawIdentity = typeof r[11] === "string" ? parse(r[11]) : null;
-        const agentIdentity = rawIdentity !== null && typeof rawIdentity === "object" && !Array.isArray(rawIdentity) ? rawIdentity : null;
-        return {
-          i: r[0] as number, k: r[1] as number, out: r[2] === 1, call: (r[3] as string | null) ?? null, user: (r[4] as string | null) ?? null,
-          who: (r[5] as string | null) ?? null, at: r[6] as number, to: r[7] as string, text: r[8] as string, failed: r[9] === 1,
-          refused: r[10] === 1, agentIdentity,
-        };
-      });
+    return [...this.slackSaidRange(station, session)];
   }
 
   /// The Slack people a station's agents were given messages from, by Slack id: their names as last heard (a bot is said

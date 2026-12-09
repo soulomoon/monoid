@@ -1,7 +1,8 @@
 // The admin API (the Rust station's admin/mod.rs `route`): a table of routes, each a method, a path pattern and what answers
 // it, gathered from src/api/routes (one module a part of the API). Reads go to the readers (off the main thread); what
 // is not here answers 404 as an unknown route does.
-import { runtimeCompatible } from "./runtime-compat.ts";
+import { clientProfileServices, clientRuntimes, runtimeCompatible } from "./runtime-compat.ts";
+import { matchesIfNoneMatch, s1aTag, sortedRuntimesCsv } from "./s1a-tag.ts";
 import { BUILD_HEADER, stationBuild } from "./oldest.ts";
 import { join } from "node:path";
 import type { ConfigFile } from "../ops/config.ts";
@@ -11,9 +12,8 @@ import { USER_TAB_ID } from "../screens/source.ts";
 import type { SimDebug } from "../screens/sim-debug.ts";
 import type { Readers } from "../read/pool.ts";
 import type { PackedProgram } from "../sessions/packed-mb.ts";
-import { HttpError } from "../read/views.ts";
 import { toEntry } from "../store/rows.ts";
-import { type Answer, type Request, error, json, queryPairs } from "./request.ts";
+import { type Answer, type Request, Refused, codedError, error, genericError, json, param, queryPairs, refusedAnswer, thrownAnswer } from "./request.ts";
 import { routes as chats } from "./routes/chats.ts";
 import { routes as projectRoutes } from "./routes/projects.ts";
 import { routes as usage } from "./routes/usage.ts";
@@ -56,7 +56,7 @@ import { previewTarget, proxyPreview } from "../jobs/preview.ts";
 import type { Clock } from "effect";
 import { liveClock } from "../ops/fibers.ts";
 import { readOnly } from "../mesh/credential.ts";
-import { elsewhere, screenSeen, went } from "./seen.ts";
+import { elsewhere, notHere, screenSeen, went } from "./seen.ts";
 import { reviewUndecided } from "../sessions/review.ts";
 import { tr } from "../ops/i18n.ts";
 
@@ -139,11 +139,54 @@ const SEND_PATH = /^\/*threads\/+([^/]+)\/+messages(?:\/.*)?$/;
 /// A key's first write: its answer once there (none: not kept), and when it was kept.
 type Slot = { at: number | null; bodyHash?: string; answer: Promise<Kept | null> };
 
+const NOT_MODIFIED_EMPTY = Buffer.alloc(0);
+
+function applyS1aTag(r: Request, projected: Answer, sharedChangedTag: string | undefined): Answer {
+  if (projected.status !== 200 || !Buffer.isBuffer(projected.body)) return projected;
+  const keepBase = () => {
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(projected.headers)) {
+      const low = k.toLowerCase();
+      if (low === "stillfail-idempotent" || low === BUILD_HEADER) headers[k] = v;
+    }
+    return headers;
+  };
+  if (r.method === "GET" && r.path === "/overview") {
+    const compat = `${sortedRuntimesCsv(clientRuntimes(r.headers))}|${clientProfileServices(r.headers) ? "1" : "0"}`;
+    const tag = s1aTag("overview", r.viewer, compat, projected.body);
+    if (matchesIfNoneMatch(r.headers, tag)) return { status: 304, headers: { ...keepBase(), etag: tag }, body: NOT_MODIFIED_EMPTY };
+    return { ...projected, headers: { ...projected.headers, etag: tag } };
+  }
+  if (r.method === "GET" && r.path === "/chats") {
+    const some = r.query.some(([k]) => k === "session" || k === "thread");
+    if (!some && param(r, "archived") !== "1") {
+      if (param(r, "marks") === "1" && param(r, "own") === "1") {
+        const tag = s1aTag("marks", r.viewer, r.lang, projected.body);
+        if (matchesIfNoneMatch(r.headers, tag)) return { status: 304, headers: { ...keepBase(), etag: tag }, body: NOT_MODIFIED_EMPTY };
+        return { ...projected, headers: { ...projected.headers, etag: tag } };
+      }
+      if (param(r, "shared") === "1") {
+        const tag = s1aTag("shared", r.viewer, `${r.lang}\0${sortedRuntimesCsv(clientRuntimes(r.headers))}`, projected.body);
+        if (matchesIfNoneMatch(r.headers, tag)) return { status: 304, headers: { ...keepBase(), etag: tag }, body: NOT_MODIFIED_EMPTY };
+        if (param(r, "check") === "1") {
+          return { status: 200, headers: { ...keepBase(), "content-type": "application/json", etag: tag }, body: Buffer.from('{"changed":true}') };
+        }
+        return { ...projected, headers: { ...projected.headers, etag: tag } };
+      }
+    }
+  }
+  if (r.method === "POST" && r.path === "/changed/shared" && sharedChangedTag !== undefined) {
+    return { ...projected, headers: { ...projected.headers, etag: sharedChangedTag } };
+  }
+  return projected;
+}
+
 export class Admin {
   private slots = new Map<string, Slot>();
   private routes: Route[];
   /// What the routes are given; the station's parts' too (parts.ts).
   private tools: Tools;
+  private sharedChangedTags = new WeakMap<Request, string>();
   readonly readers: Readers;
 
   readonly host: Host;
@@ -163,11 +206,12 @@ export class Admin {
       read: async (r, op, args) => {
         try {
           const signal = r.method === "GET" || (r.method === "POST" && READS.test(r.path)) ? r.signal : undefined;
-          const options = { background: r.background === true, signal };
+          const onTag = op === "changed" && (args as { op?: unknown } | null)?.op === "sharedChats" ? (tag: string) => { this.sharedChangedTags.set(r, tag); } : undefined;
+          const options = { background: r.background === true, signal, ...(onTag ? { onTag } : {}) };
           // (as bytes, passed on as the reader gave them; a test's stand-in for the readers may give text alone)
           return json(200, "readBytes" in this.readers ? await this.readers.readBytes(op, args, r.lang, options) : await (this.readers as Readers).read(op, args, r.lang, options));
         } catch (e) {
-          return error(e instanceof HttpError ? e.status : 500, (e as Error).message);
+          return thrownAnswer(e, 500);
         }
       },
       host: this.host,
@@ -285,7 +329,7 @@ export class Admin {
     if (r.viewer.name !== "") this.readers.names.set(r.viewer.email, r.viewer.name);
     // Check read-only before idempotency replay so a revoked/read-only viewer never replays a previously cached write.
     if (readOnly(r.viewer) && !readOnlyMay(r) && this.deps.parts?.mayView(r) !== true) {
-      const denied = error(403, "read-only members cannot change this station");
+      const denied = codedError(403, "read-only members cannot change this station", "station.refused.readOnly");
       denied.headers["stillfail-idempotent"] = "1";
       denied.headers[BUILD_HEADER] = stationBuild();
       return runtimeCompatible(r, denied);
@@ -305,7 +349,7 @@ export class Admin {
     const hidden = this.deps.store ? elsewhere(this.deps.store, r.path, r.viewer) : null;
     if (hidden !== null) {
       const there = r.method === "GET" || r.method === "HEAD" ? null : went(this.deps.store!, r.path, r.viewer);
-      const denied = there !== null ? json(409, JSON.stringify({ error: tr(r.lang, "station.move.movedThere"), moved: there })) : error(404, hidden);
+      const denied = there !== null ? json(409, JSON.stringify({ error: tr(r.lang, "station.move.movedThere"), moved: there })) : notHere(r.path, hidden);
       denied.headers["stillfail-idempotent"] = "1";
       denied.headers[BUILD_HEADER] = stationBuild();
       return runtimeCompatible(r, denied);
@@ -326,7 +370,10 @@ export class Admin {
     // Every answer says this station keeps writes to once, and its build (api/oldest.ts).
     answer.headers["stillfail-idempotent"] = "1";
     answer.headers[BUILD_HEADER] = stationBuild();
-    return runtimeCompatible(r, answer);
+    const projected = runtimeCompatible(r, answer);
+    const sharedTag = this.sharedChangedTags.get(r);
+    this.sharedChangedTags.delete(r);
+    return applyS1aTag(r, projected, sharedTag);
   }
 
   /// The messages written under a key to threads `threads` here (each to its id on the station it went to), as a
@@ -413,7 +460,7 @@ export class Admin {
     const refused = (status: number, message: string) => ({ refused: error(status, message) as Kept });
     const agents = typeof this.deps.agents === "function" ? this.deps.agents() : this.deps.agents;
     const store = this.deps.store ?? agents?.hub.store;
-    if (store === undefined || agents === undefined) return refused(503, "station starting");
+    if (store === undefined || agents === undefined) return { refused: codedError(503, "station starting", "station.refused.station.starting") as Kept };
     const keyed = key !== null && key !== "" && key.length <= 200;
     if (keyed) await agents.takenUp;
     if (viewer.workspace !== null && agents.hub.quietIn(viewer.workspace)) return refused(503, tr(lang, "station.retire.moving"));
@@ -472,7 +519,7 @@ export class Admin {
       const slot = this.slots.get(key);
       if (slot === undefined) break;
       if (bodyHash !== undefined && slot.bodyHash !== undefined && slot.bodyHash !== bodyHash) {
-        return error(409, "idempotency key already used with different request body");
+        return genericError(409, "idempotency key already used with different request body");
       }
       const kept = await slot.answer;
       if (kept !== null) return { status: kept.status, headers: { ...kept.headers }, body: kept.body };
@@ -510,14 +557,14 @@ export class Admin {
   private async answer(r: Request): Promise<Answer> {
     // A viewer reads: no message sent, nothing changed (previews included); a module says what of its own a viewer
     // changes too (their reading progress, say: its manifest's `viewerWrites`).
-    if (readOnly(r.viewer) && !readOnlyMay(r) && this.deps.parts?.mayView(r) !== true) return error(403, "read-only members cannot change this station");
+    if (readOnly(r.viewer) && !readOnlyMay(r) && this.deps.parts?.mayView(r) !== true) return codedError(403, "read-only members cannot change this station", "station.refused.readOnly");
     if (r.method === "POST" && /^\/*batch$/.test(r.path)) return this.batch(r);
     // A session, chat or job of another workspace than the viewer's is none for them (api/seen.ts).
     const hidden = this.deps.store ? elsewhere(this.deps.store, r.path, r.viewer) : null;
     if (hidden !== null) {
       // (a write to a chat handed to another station: answered where it went, as a message to it is; a read stays not there)
       const there = r.method === "GET" || r.method === "HEAD" ? null : went(this.deps.store!, r.path, r.viewer);
-      return there !== null ? json(409, JSON.stringify({ error: tr(r.lang, "station.move.movedThere"), moved: there })) : error(404, hidden);
+      return there !== null ? json(409, JSON.stringify({ error: tr(r.lang, "station.move.movedThere"), moved: there })) : notHere(r.path, hidden);
     }
     // A web service on this machine, through its preview's path: any method, its answer as it comes.
     const preview = previewTarget(r.path);
@@ -531,9 +578,16 @@ export class Admin {
     }
     for (const route of [...this.routes, ...(this.deps.parts?.allRoutes(this.tools) ?? [])]) {
       const found = r.method === route.method ? route.pattern.exec(r.path) : null;
-      if (found) return route.handle(r, found.slice(1));
+      if (found) {
+        try {
+          return await route.handle(r, found.slice(1));
+        } catch (e) {
+          if (e instanceof Refused) return refusedAnswer(e);
+          throw e;
+        }
+      }
     }
-    return error(404, `no route ${r.method} ${r.path}`);
+    return genericError(404, `no route ${r.method} ${r.path}`, { method: r.method, path: r.path });
   }
 
   /// Several reads in one (POST /batch `{ gets }`, each a path with its query): each answered as its GET is, all in one
@@ -542,16 +596,16 @@ export class Admin {
   /// compressed on its own (and not at all under 512 bytes). Only the reads in BATCHED. A client that accepts
   /// `application/x-ndjson` is given each answer as a line of its own as soon as it is read (`batchLines`).
   private async batch(r: Request): Promise<Answer> {
-    if (r.body.length > 1_000_000) return error(413, "request too large");
+    if (r.body.length > 1_000_000) return genericError(413, "request too large");
     let gets: unknown;
     try {
       gets = (JSON.parse(r.body.toString("utf8")) as { gets?: unknown }).gets;
     } catch {
       gets = undefined;
     }
-    if (!Array.isArray(gets) || gets.length > BATCH_MOST || gets.some((g) => typeof g !== "string")) return error(400, `gets: at most ${BATCH_MOST} paths to read`);
+    if (!Array.isArray(gets) || gets.length > BATCH_MOST || gets.some((g) => typeof g !== "string")) return genericError(400, `gets: at most ${BATCH_MOST} paths to read`);
     const paths = gets as string[];
-    if (r.signal?.aborted) return error(503, "read cancelled");
+    if (r.signal?.aborted) return genericError(503, "read cancelled");
     const accept = Object.entries(r.headers).find(([k]) => k.toLowerCase() === "accept")?.[1] ?? "";
     const streamType = batchStreamType(accept);
     if (streamType !== null) return this.batchLines(r, paths, streamType);
@@ -565,7 +619,7 @@ export class Admin {
     };
     await Promise.all(Array.from({ length: Math.min(BATCH_AT_ONCE, paths.length) }, work));
     // A cancelled batch has no answer to keep; a retry must read its pages again.
-    if (r.signal?.aborted) return error(503, "read cancelled");
+    if (r.signal?.aborted) return genericError(503, "read cancelled");
     return json(200, `{"answers":[${answers.join(",")}]}`);
   }
 
@@ -608,7 +662,7 @@ export class Admin {
   private async batchRead(r: Request, p: string, signal: AbortSignal | undefined): Promise<Answer> {
     const at = p.indexOf("?");
     const path = pathOf(p);
-    if (!BATCHED.some((b) => b.test(path))) return error(400, `not read in a batch: ${path}`);
+    if (!BATCHED.some((b) => b.test(path))) return genericError(400, `not read in a batch: ${path}`);
     return this.answer({ ...r, signal, background: true, method: "GET", path, query: at < 0 ? [] : queryPairs(p.slice(at + 1)), search: at < 0 ? "" : p.slice(at), body: Buffer.alloc(0) });
   }
 }
@@ -643,6 +697,7 @@ export function agentsRoutes(agents: AgentsParts, deps: { store?: Store; events?
           config: agents.config,
           data: agents.hub.config().dataDir,
           hub: () => agents.hub,
+          decisionModels: (ws) => agents.accounts?.decisionModels(ws) ?? [],
           overview: (viewer, lang) => agents.overview(viewer, lang),
           place: () => agents.place(),
           entry: (kind) => agents.connectKinds?.get(kind)?.entry,

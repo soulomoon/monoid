@@ -1,0 +1,192 @@
+// The pass over the system cards still waiting (system_cards.pion), run by the sessions actor as it serves and again
+// as the earliest day of a request still waiting ends: cards whose request no longer waits here closed and their
+// agent told (sessions/system-cards.ts `settle`), requests whose day ended let go by their own part (their card closed,
+// their outcome queued, their agent told: secrets.ts, passwords.ts, rigs/requests.ts, adb/grants.ts, signin.ts
+// `#expireDue`).
+import "base_codec"
+import "host_devices"
+import "host_passwords"
+import "host_runtime"
+import "host_vault"
+import "sql_db"
+
+/// Monotonic counter bumped by `request_recheck_system_cards()` so handover finish never drops a recheck when mailbox is full.
+let SYSTEM_CARDS_RECHECK_SEQ : AtomicInt = AtomicInt::new(0)
+
+/// Signal the sessions actor to re-run its system-cards pass immediately without depending on mailbox capacity.
+pub fn request_recheck_system_cards() -> Unit {
+  let _ = SYSTEM_CARDS_RECHECK_SEQ.fetch_add(1)
+  wake()
+}
+
+/// A pass one of whose requests could not be let go is tried again after this (ms).
+let SYSTEM_CARD_RETRY_MS : Int64 = 60000L
+
+/// What a pass needs of the station: its store, the kinds whose parts run here (a kind of none is left alone), and
+/// how each part's request is let go.
+struct SystemCardsDeps {
+  db : sql_db::Db
+  home : String
+  station : String
+  kinds : Array[String]
+  // Whether this station runs the login `id` (its runs are in memory).
+  login_runs : (String) -> Bool
+  // Whether a pending vault save lost its in-memory secret across a restart.
+  vault_save_lost : (String, String, base_codec::Json) -> Bool
+  // A request whose day ended let go by its part (its card closed, its agent told): whether it was, or was asked to be.
+  expire : (WaitingCard, Int64) -> Bool
+  // A card closed here, told to the devices following its chat.
+  closed : (WaitingCard) -> Unit
+  // A station notice to an agent (none to one archived), none in the start's quiet pass.
+  notify : (String, String) -> Unit
+  // The start's pass (sessions/system-cards.ts `start`): a card left a day or more closed with no word to its agent.
+  quiet : Bool
+  // A station notice to an agent, quiet or not (a card posted within the day: its agent may wait on it).
+  tell : (String, String) -> Unit
+}
+
+/// What a pass did: cards closed, requests let go, and when the next is due (ms).
+struct SystemCardsSettled {
+  closed : Int
+  expired : Int
+  next_at : Int64
+}
+
+/// Looks at each waiting card of `thread` (None: all), a page at a time: those whose request does not wait here
+/// closed, those whose request's day ended let go.
+fn settle_system_cards(d : SystemCardsDeps, now_ms : Int64, thread : Option[Int64] = None) -> SystemCardsSettled {
+  let mut closed = 0
+  let mut expired = 0
+  // (a card posted after this pass waits a day at least)
+  let mut next_at = now_ms + SYSTEM_CARD_DAY_SECS * 1000L
+  let mut after = match thread { Some(t) => (t, -1L); None => (-1L, -1L) }
+  while true {
+    let (cards, count, last) = match waiting_system_cards(d.db, after, thread) {
+      Ok(page) => page
+      Err(_) => { next_at = now_ms + SYSTEM_CARD_RETRY_MS; break }
+    }
+    for card in cards {
+      if !d.kinds.contains(card.request.kind) { continue }
+      match card_standing(d.db, d.home, d.station, card, now_ms, d.login_runs, d.vault_save_lost) {
+        Waits(at) => if at >= 0L && at < next_at { next_at = at }
+        Due => if (d.expire)(card, now_ms) { expired += 1 } else if now_ms + SYSTEM_CARD_RETRY_MS < next_at { next_at = now_ms + SYSTEM_CARD_RETRY_MS }
+        Gone => if close_stranded_card(d.db, card, now_ms) {
+          closed += 1
+          (d.closed)(card)
+          // (quiet as the station starts for a card left a day or more; one posted since is its agent's to hear of)
+          if !d.quiet || now_ms - card.at < SYSTEM_CARD_DAY_SECS * 1000L { (d.tell)(card.author, stranded_notice(card)) }
+        }
+        Unknown => ()
+      }
+    }
+    if count < SYSTEM_CARDS_PAGE { break }
+    after = last
+  }
+  SystemCardsSettled::{ closed: closed, expired: expired, next_at: next_at }
+}
+
+/// When the next pass is due (ms): at once as the station starts serving.
+struct SystemCardsClock {
+  mut next_at : Int64
+}
+
+fn SystemCardsClock::new() -> SystemCardsClock {
+  SystemCardsClock::{ next_at: 0L }
+}
+
+// timer: a deadline (the earliest waiting request's day, else a day on)
+fn SystemCardsClock::delay(self : SystemCardsClock, now_ms : Int64) -> Int64 {
+  if self.next_at <= now_ms { 0L } else { self.next_at - now_ms }
+}
+
+/// Whether no pass ran yet (the first is quiet: `Remoting::system_cards`).
+fn SystemCardsClock::first(self : SystemCardsClock) -> Bool {
+  self.next_at == 0L
+}
+
+/// Force the next pass to run immediately without resetting the first/quiet flag (e.g. after handover finishes).
+fn SystemCardsClock::recheck(self : SystemCardsClock) -> Unit {
+  if self.next_at > 1L { self.next_at = 1L }
+}
+
+fn SystemCardsClock::tick(self : SystemCardsClock, d : SystemCardsDeps, now_ms : Int64) -> SystemCardsSettled {
+  if now_ms < self.next_at { return SystemCardsSettled::{ closed: 0, expired: 0, next_at: self.next_at } }
+  let settled = settle_system_cards(d, now_ms)
+  self.next_at = settled.next_at
+  settled
+}
+
+/// A sign-in nobody answered within a day let go (signin.ts `#letGo`): its card closed, its agent told. Whether it was.
+fn signin_expire_due(db : sql_db::Db, now_ms : Int64, id : String, box : host_runtime::Mailbox[Request], notify : (String, String) -> Unit) -> Bool {
+  let row = match db.first("SELECT body FROM signin_asks WHERE id=?1 LIMIT 1", [base_codec::json_str(id)]) {
+    Ok(Some(r)) => match base_codec::json_parse(text_column(r, "body")) { Ok(b) => b; Err(_) => return false }
+    _ => return false
+  }
+  if !signin_expired(row, now_ms) { return false }
+  if signin_record_state(db, now_ms, row, "expired", close=true, box=Some(box)).is_err() { return false }
+  notify(field(row, "session"), "The sign-in to " + field(row, "site") + " (" + id + ") was let go: " + field(row, "owner") + " did not answer its card within a day. Ask again with sign_in only if it is still needed.")
+  true
+}
+
+/// The station's parts as a pass needs them.
+/// `quiet`: the first pass, as the station starts serving (sessions/system-cards.ts `start`): what it closes and lets
+/// go was left before and is no one's to answer now, so no agent is told and no chat woken.
+fn Remoting::system_cards(self : Remoting, passwords : Option[host_passwords::PasswordsService], vault : Option[host_vault::VaultDoor], quiet~ : Bool = false) -> SystemCardsDeps {
+  let home = home_of(self.data).unwrap_or("")
+  let kinds = ["login", "signin"]
+  if vault.is_some() { kinds.push("vault") }
+  if passwords.is_some() { kinds.push("password") }
+  if self.devices.is_some() { kinds.push("rig"); kinds.push("adb") }
+  if self.plugins.is_some() { kinds.push("plugin") }
+  let notify = fn(session : String, text : String) -> Unit { if !quiet { self.notify(session, text) } }
+  SystemCardsDeps::{
+    db: self.db,
+    home: home,
+    station: self.logins.here().0,
+    kinds: kinds,
+    login_runs: fn(id : String) -> Bool { match self.logins.manager.get(id) { Some(v) => v.ended_at.is_none(); None => false } },
+    vault_save_lost: fn(ws : String, id : String, body : base_codec::Json) -> Bool {
+      match vault { Some(v) => v.is_save_lost(ws, id, body); None => false }
+    },
+    expire: fn(card : WaitingCard, now_ms : Int64) -> Bool {
+      let id = card.request.id
+      match (card.request.kind, passwords, self.devices) {
+        ("vault", _, _) => match (vault, session_ws(self.db, home, card.author)) {
+          (Some(v), Ok(ws)) => match v.expire_pending_request(self.db, ws, id, now_ms) {
+            Some((text, always_notify)) => {
+              if always_notify { self.notify(card.author, text) } else { notify(card.author, text) }
+              true
+            }
+            None => false
+          }
+          _ => false
+        }
+        ("password", Some(pw), _) => pw.expire_due(id, now_ms, quiet=quiet)
+        ("signin", _, _) => signin_expire_due(self.db, now_ms, id, self.box, notify)
+        ("rig", _, Some(dev)) | ("adb", _, Some(dev)) => dev.expire_pending(card.request.kind, id, quiet=quiet)
+        // (its card closed and its outcome queued with it; its chat told by a station message kept with it, not quiet)
+        ("plugin", _, _) => plugin_ask_expire_due(self.db, self.data, self.box, id, now_ms, quiet)
+        _ => false
+      }
+    },
+    closed: fn(card : WaitingCard) -> Unit { thread_told(Some(self.box), card.thread, [], closed=Some(card.n)) },
+    notify: notify,
+    quiet: quiet,
+    tell: fn(session : String, text : String) -> Unit { self.notify(session, text) },
+  }
+}
+
+/// The chats of sessions `keys` (one a line) come here by a hand-over: their waiting cards whose request is not here
+/// closed, their agents told, before they wake (replica/handover.ts `#show`).
+fn settle_moved_cards(db : sql_db::Db, d : SystemCardsDeps, keys : String, now_ms : Int64) -> Unit {
+  for key in keys.split("\n") {
+    if key == "" { continue }
+    let rows = match db.all("SELECT DISTINCT thread FROM thread_sessions WHERE session=?1 LIMIT 256", [base_codec::json_str(key)]) { Ok(rs) => rs; Err(_) => continue }
+    for r in rows {
+      match sql_db::row_val(r, "thread") {
+        Num(t, _) => { let _ = settle_system_cards(d, now_ms, thread=Some(t.to_int64())) }
+        _ => ()
+      }
+    }
+  }
+}

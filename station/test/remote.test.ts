@@ -883,11 +883,18 @@ describe("remote", { concurrency: true }, () => {
     const sync = join(room, "sync", "idle");
     mkdirSync(sync, { recursive: true });
     await assert.rejects(use("station_task", { station: "B", action: "clean", mirror: "idle" }), (e: Error) => e.message.startsWith("mirror is in use by a task or sync: "));
+    // A sync whose lease was renewed (state.json.updatedAt recent) stays busy even when the sync directory itself is old.
     const old = new Date(Date.now() - 2 * 3600 * 1000);
+    writeFileSync(join(sync, "state.json"), JSON.stringify({ id: "active-sync", updatedAt: Date.now() }));
     utimesSync(sync, old, old);
     const syncing = await use("station_task", { station: "B", action: "mirrors" });
-    assert.equal(syncing.mirrors.find((m: Json) => m.name === "idle").busy, true, "even an old sync is not safe to interrupt");
+    assert.equal(syncing.mirrors.find((m: Json) => m.name === "idle").busy, true, "a sync with a live lease stays busy");
     await assert.rejects(use("station_task", { station: "B", action: "clean", mirror: "idle" }), /in use/);
+    // Once abandoned past SYNC_LEASE_MS without renewal, it no longer wedges the mirror.
+    writeFileSync(join(sync, "state.json"), JSON.stringify({ id: "stale-sync", updatedAt: old.getTime() }));
+    utimesSync(sync, old, old);
+    const expired = await use("station_task", { station: "B", action: "mirrors" });
+    assert.equal(expired.mirrors.find((m: Json) => m.name === "idle").busy, false, "an abandoned sync past its lease expires");
     rmSync(sync, { recursive: true });
     assert.equal((await use("station_task", { station: "B", action: "clean", mirror: "manual" })).removed, false);
     assert.equal((await use("station_task", { station: "B", action: "clean", mirror: "../manual" })).removed, false);

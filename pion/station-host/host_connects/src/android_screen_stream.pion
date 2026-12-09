@@ -1,0 +1,217 @@
+import "base_codec"
+import "host_runtime"
+import "host_mesh"
+import "host_upkeep"
+import "net"
+import "proc"
+import "station_common"
+import "station_sys"
+
+// Keep this version with station/assets/screens/scrcpy-server.
+let ANDROID_SCRCPY_VERSION : String = "5.0.1"
+let ANDROID_ROTATE : String = "case \"$(wm user-rotation)\" in \"lock 1\") n=2;; \"lock 2\") n=3;; \"lock 3\") n=0;; *) n=1;; esac; wm user-rotation lock $n"
+
+pub fn android_screen_id(raw : String) -> Option[String] {
+  let id = osc_percent_decode(raw)
+  if !id.starts_with("android:") || id.length() <= 8 || id.length() > 264 { return None }
+  for i in 8..<id.length() {
+    let c = id.code_unit_at(i)
+    if c <= 32 || c == 127 || c == 47 || c == 92 || c == 63 || c == 35 { return None }
+  }
+  Some(id)
+}
+
+fn AndroidScreens::find(self : AndroidScreens, id : String) -> Option[AndroidScreen] {
+  self.asked()
+  for screen in self.shown() { if screen.id == id { return Some(screen) } }
+  None
+}
+
+fn android_video_args(options : DesktopVideoOptions) -> Array[String] {
+  let requested = if options.width > options.height { options.width } else { options.height }
+  let minimum = if options.peek { requested } else if requested < 1280 { 1280 } else { requested }
+  let side = (if minimum > 2560 { 2560 } else { minimum }) & -8
+  let bitrate = if options.peek { 300000 } else if side <= 480 { 2000000 } else if side <= 720 { 3000000 }
+  else if side <= 1080 { 5000000 } else if side <= 1440 { 7000000 } else { 8000000 }
+  let fps = if options.peek { 2 } else if options.fps > 0 { options.fps } else { 60 }
+  ["max_size="+side.to_string(),"video_bit_rate="+bitrate.to_string(),"max_fps="+fps.to_string(),
+    "power_on="+(if options.peek { "false" } else { "true" })]
+}
+
+fn android_socket(w : World, stop : host_runtime::CancelToken, port : Int, use : (SocketStream) -> Result[Unit,String]) -> Result[Unit,String] {
+  let fd = tcp_connect(w,"127.0.0.1",port)
+  if fd < 0 { return Err("cannot open the adb screen forward") }
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  let result = match opened {
+    Ok(reactor) => {
+      let result = if tcp_set_nonblock(w,fd,true) && reactor.add(w,fd,0,net::EV_READ) {
+        use(SocketStream::{fd,reactor,stream:host_runtime::Stream::new(fd),stop,received:"",eof:false})
+      } else { Err("cannot watch the adb screen forward") }
+      reactor.close(w)
+      result
+    }
+    Err(e) => Err(e)
+  }
+  tcp_close(w,fd)
+  result
+}
+
+fn AndroidScreen::size_changed(self : AndroidScreen, views : ScreenViews, width : Int, height : Int) -> Unit {
+  if width == 0 || height == 0 { return }
+  let (before_w,before_h) = self.size.lock()
+  let changed = before_h == 0 || (width.to_double()/height.to_double()-before_w.to_double()/before_h.to_double()).abs() >= 0.02
+  if changed { self.size.set((width,height)) }
+  self.size.unlock()
+  if changed { views.changed() }
+}
+
+fn android_frames(w : World, video : SocketStream, control : SocketStream, device : AndroidScreen, views : ScreenViews, child : proc::Child, use : (ScreenCapture) -> Result[Unit,String]) -> Result[Unit,String] {
+  let decoder = AndroidVideo::new()
+  let input = AndroidInput::{finger:false}
+  let pending : Array[ScreenVideo] = []
+  let mut pos = 0
+  let next = fn(first : Bool, force : Bool) -> Result[Option[ScreenVideo],String] {
+    if force && !first {
+      pending.clear()
+      pos = 0
+      decoder.need_key = true
+      control.write(w,17.unsafe_to_char().to_string())?
+    }
+    if pos < pending.length() {
+      let frame = pending[pos]
+      pos += 1
+      return Ok(Some(frame))
+    }
+    pending.clear()
+    pos = 0
+    let until = clock_monotonic_us()+8000000L
+    while !host_runtime::cancelled(video.stop) && !host_runtime::cancelled(device.stop) {
+      let _ = proc::child_read_stdout_timeout(w,child,4096,0)
+      let _ = proc::child_read_stderr_timeout(w,child,4096,0)
+      control.wait_input(w,0)?
+      control.received = ""
+      if control.eof { return Err("the Android control channel closed") }
+      video.wait_input(w,if first { 100 } else { 0 })?
+      let data = video.received.to_bytes()
+      video.received = ""
+      if video.eof && data.length() == 0 { return Err("the Android video channel closed") }
+      for frame in decoder.feed(data)? { pending.push(frame) }
+      device.size_changed(views,decoder.width,decoder.height)
+      if pending.length() > 30 {
+        pending.clear()
+        decoder.need_key = true
+        control.write(w,17.unsafe_to_char().to_string())?
+      }
+      if pending.length() > 0 { pos = 1; return Ok(Some(pending[0])) }
+      if !first || clock_monotonic_us() >= until { return Ok(None) }
+    }
+    Err("the Android screen disconnected")
+  }
+  let capture = ScreenCapture::{
+    next,input:fn(_mac : base_codec::Json,_linux : base_codec::Json,doc : base_codec::Json) -> Result[Unit,String] {
+      if host_runtime::cancelled(device.stop) { return Err("the Android screen disconnected") }
+      if tab_string(doc,"t") == "device" && tab_string(doc,"name") == "rotate" {
+        let _ = android_adb_output(w,video.stop,device.adb,device.serial,["shell",ANDROID_ROTATE],timeout=2000L)
+        return Ok(())
+      }
+      for message in input.messages(doc,decoder.width,decoder.height) { control.write(w,message.to_string())? }
+      Ok(())
+    },volume:Some(fn(level : Option[Int]) -> Option[base_codec::Json] { device.media_volume(w,video.stop,level) }),
+    desktop:None,browser_clip:None,browser_mic:None,browser_login:None,browser_passkeys:None,rate:None,screen:device.id,title:device.title,address:"",owner:"",farview:false,
+  }
+  use(capture)
+}
+
+fn android_attach(w : World, stop : host_runtime::CancelToken, device : AndroidScreen, views : ScreenViews, port : Int, child : proc::Child, use : (ScreenCapture) -> Result[Unit,String]) -> Result[Unit,String] {
+  let until = clock_monotonic_us()+8000000L
+  while clock_monotonic_us() < until && !host_runtime::cancelled(stop) && !host_runtime::cancelled(device.stop) {
+    let mut connected = false
+    let result = android_socket(w,stop,port,fn(video : SocketStream) -> Result[Unit,String] {
+      video.wait_input(w,250)?
+      if video.received == "" { return Err("the Android video channel is not ready") }
+      connected = true
+      android_socket(w,stop,port,fn(control : SocketStream) -> Result[Unit,String] {
+        android_frames(w,video,control,device,views,child,use)
+      })
+    })
+    if connected { return result }
+    if proc::child_try_wait(w,child)? is Some(_) { break }
+    let _ = proc::child_read_stderr_timeout(w,child,4096,0)
+    // timer: adb forwards accept before scrcpy's server listens on the device.
+    let _ = sleep_ms(w,100)
+  }
+  Err("scrcpy did not open the Android screen")
+}
+
+fn android_capture(w : World, stop : host_runtime::CancelToken, device : AndroidScreen, views : ScreenViews, assets : String, options : DesktopVideoOptions, use : (ScreenCapture) -> Result[Unit,String]) -> Result[Unit,String] {
+  let file = assets+"/scrcpy-server"
+  if !fs_exists(w,file) { return Err("the bundled scrcpy server is not installed") }
+  let scid = "1"+station_sys::random_hex(4)?.slice(0,7)
+  let jar = "/data/local/tmp/stillfail-scrcpy-"+scid+".jar"
+  let adb = device.adb
+  let serial = device.serial
+  let cleanup = host_runtime::CancelToken::new()
+  let result = fn() -> Result[Unit,String] {
+    let _ = android_adb_output(w,stop,adb,serial,["push",file,jar])?
+    let forward = android_adb_output(w,stop,adb,serial,["forward","tcp:0","localabstract:scrcpy_"+scid])?.trim()
+    let port = base_codec::parse_int64_str(forward).unwrap_or(0L)
+    if port < 1L || port > 65535L { return Err("adb did not give a port for the Android screen") }
+    let shell = ["CLASSPATH="+jar,"app_process","/","com.genymobile.scrcpy.Server",ANDROID_SCRCPY_VERSION,
+      "scid="+scid,"log_level=warn","audio=false","control=true","tunnel_forward=true","cleanup=false","video_codec=h264"]
+    for arg in android_video_args(options) { shell.push(arg) }
+    let result = host_runtime::with_child(w,[adb,"-s",serial,"shell",shell.join(" ")],android_adb_options(),fn(child : proc::Child) -> Result[Unit,String] {
+      proc::child_close_stdin(w,child)
+      android_attach(w,stop,device,views,port.to_int(),child,use)
+    })
+    let _ = android_adb_output(w,cleanup,adb,serial,["forward","--remove","tcp:"+forward],timeout=2000L)
+    result
+  }
+  let outcome = result()
+  let _ = android_adb_output(w,cleanup,adb,serial,["shell","rm","-f",jar],timeout=2000L)
+  outcome
+}
+
+pub fn ConnectsHandle::serve_android_screen(self : ConnectsHandle, w : World, stop : host_runtime::CancelToken, fd : Int, assets : String, id : String, reader : ScreenReader, ask : String, read_only : Bool, datagrams : Int64 = 0L, paths : Option[host_mesh::MemberScreenPaths] = None) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  if let Ok(reactor) = opened {
+    if tcp_set_nonblock(w,fd,true) && reactor.add(w,fd,0,net::EV_READ) {
+      let link = SocketStream::{fd,reactor,stream:host_runtime::Stream::new(fd),stop,received:"",eof:false}
+      let _ = self.android_screen_link(w,link,assets,id,reader,ask,read_only,datagrams,paths)
+    }
+    reactor.close(w)
+  }
+  tcp_close(w,fd)
+}
+
+fn ConnectsHandle::android_screen_link(self : ConnectsHandle, w : World, link : SocketStream, assets : String, id : String, reader : ScreenReader, ask : String, read_only : Bool, datagrams : Int64, paths : Option[host_mesh::MemberScreenPaths]) -> Result[Unit,String] {
+  let android = match self.android_screens { Some(screens) => screens; None => return screen_failure(link,w,404,"no such Android screen") }
+  let device = match android.find(id) { Some(screen) => screen; None => return screen_failure(link,w,404,"no such Android screen") }
+  let doc = match base_codec::json_parse(ask) { Ok(doc) => doc; Err(_) => base_codec::json_null() }
+  let options = desktop_video_options(doc)
+  let words = host_upkeep::config_lang(w,self.data_dir)
+  if options.codecs.length() == 0 { return screen_failure(link,w,400,"screen.codecs: one of h265, h264, jpeg") }
+  if !options.codecs.contains("h264") { return screen_failure(link,w,415,words.tr("station.screen.codec",[("codec","H.264")])) }
+  if options.peek && android.previews.fetch_add(1) >= 2 {
+    let _ = android.previews.fetch_add(-1)
+    return screen_failure(link,w,503,words.tr("station.screen.failed",[("said","at most 2 Android screens are previewed at once")]))
+  }
+  let views = self.screen_views
+  let control = !read_only && !options.peek && station_common::json_bool_field(doc,"control").unwrap_or(false)
+  let taken = station_common::json_bool_field(doc,"taken").unwrap_or(false)
+  let mut started = false
+  let outcome = android_capture(w,link.stop,device,views,assets,options,fn(capture : ScreenCapture) -> Result[Unit,String] {
+    let first = capture.first_picture()?
+    screen_reply(link,w,datagrams)?
+    started = true
+    let view = if options.peek { None } else { Some(views.join(id,reader,control,taken,hc_wall_ms())) }
+    let result = run_screen_stream(w,link,views,view,capture,first,options,if options.peek { 500 } else { 16 },words,ScreenLinkStats::new(paths))
+    if let Some(v) = view { views.leave(v.id) }
+    result
+  })
+  if options.peek { let _ = android.previews.fetch_add(-1) }
+  match outcome {
+    Err(e) if !started && !host_runtime::cancelled(link.stop) => screen_failure(link,w,503,"The Android screen could not be opened: "+e)
+    Err(_) if started && !host_runtime::cancelled(link.stop) => link.write(w,screen_ended("gone"))
+    other => other
+  }
+}

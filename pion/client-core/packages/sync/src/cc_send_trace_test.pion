@@ -1,0 +1,308 @@
+import "base_codec"
+import "effect"
+import "present"
+import "sql"
+import "wire"
+
+fn traced_sends(core : ClientCore) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for span in core.take_client_spans() {
+    if present::hw_s(span, "name") == "chat.send.e2e" {
+      out.push(span)
+    }
+  }
+  out
+}
+
+fn span_attrs(span : base_codec::Json) -> base_codec::Json {
+  base_codec::json_get(span, "attrs").unwrap_or(base_codec::Json::Null)
+}
+
+fn send_trace_call(core : ClientCore, st : String, id : Int, thread : Int, session : String) -> Unit {
+  let _ = ch_ok(core, id, "chat.send", b6b_params(st, fields=",\"thread\":" + thread.to_string() + ",\"session\":\"" + session + "\",\"text\":\"private words\",\"idem\":\"msg-" + id.to_string() + "\""))
+  let _ = core.rt.run_ready()
+}
+
+fn send_trace_live(core : ClientCore, st : String, key : String) -> Unit {
+  let events = core.station_events(st).unwrap_or(core.events)
+  let event = wire::Event::{ id: None, name: "live", data: "{\"key\":\"" + key + "\",\"type\":\"step\",\"event\":{\"kind\":\"phase\",\"phase\":\"thinking\"}}" }
+  match events.apply_sse_batch([event]) {
+    sql::SqlResult::Err(e) => panic(e.to_string())
+    _ => ()
+  }
+}
+
+test "chat.send.e2e records acknowledgement, first live, failure, supersede, timeout and opt-out" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  core.attach_station_transport(st, station.transport())
+
+  send_trace_call(core, st, 1, 7, "session-a")
+  rt.advance(120)
+  station.answer("POST", "/threads/7/messages", 200, "{\"n\":4}")
+  rt.advance(380)
+  send_trace_live(core, st, "session-a")
+  let spans = traced_sends(core)
+  ch_must(spans.length() == 1, "one span for the first live event")
+  let live = span_attrs(spans[0])
+  ch_must(j_str(live, "stillfail.station") == "st1" && j_str(live, "stillfail.outcome") == "live", base_codec::json_stringify(live))
+  ch_must(present::hw_num(live, "stillfail.ack_ms") == Some(120.0) && present::hw_num(live, "stillfail.first_live_ms") == Some(500.0), base_codec::json_stringify(live))
+  ch_must(!base_codec::json_stringify(spans[0]).contains("private words"), "message contents stay local")
+
+  send_trace_call(core, st, 2, 8, "session-b")
+  station.answer("POST", "/threads/8/messages", 503, "{}")
+  let failed = traced_sends(core)
+  ch_must(failed.length() == 1 && j_str(span_attrs(failed[0]), "stillfail.outcome") == "failed" && present::hw_num(failed[0], "status_code") == Some(2.0), "one failed POST trace")
+
+  send_trace_call(core, st, 3, 9, "session-c")
+  station.answer("POST", "/threads/9/messages", 200, "{\"n\":1}")
+  send_trace_call(core, st, 4, 9, "session-c")
+  let replaced = traced_sends(core)
+  ch_must(replaced.length() == 1 && j_str(span_attrs(replaced[0]), "stillfail.outcome") == "superseded", "only the earlier send is superseded")
+  station.answer("POST", "/threads/9/messages", 200, "{\"n\":2}")
+  rt.advance(29999)
+  ch_must(traced_sends(core).length() == 0, "the trace still waits at 29,999 ms")
+  rt.advance(1)
+  let timed = traced_sends(core)
+  ch_must(timed.length() == 1 && j_str(span_attrs(timed[0]), "stillfail.outcome") == "timeout", "deadline is 30 seconds")
+  send_trace_live(core, st, "session-c")
+  let _ = ch_ok(core, 5, "client.reports", "{\"on\":false}")
+  send_trace_call(core, st, 6, 10, "session-d")
+  station.answer("POST", "/threads/10/messages", 200, "{\"n\":1}")
+  send_trace_live(core, st, "session-d")
+  rt.advance(30000)
+  ch_must(traced_sends(core).length() == 0, "late live events and opted-out sends record nothing")
+  core.stop()
+}
+
+test "chat.send.e2e follows a MOVED response and ignores the source session" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let target = ChStation::new()
+  let core = ch_core(rt, source)
+  let from = ch_st("st1")
+  let to = ch_st("st2")
+  core.attach_station_transport(from, source.transport())
+  core.attach_station_transport(to, target.transport())
+  send_trace_call(core, from, 1, 7, "moved-session")
+  rt.advance(35)
+  source.answer("POST", "/threads/7/messages", 409, "{\"error\":\"moved\",\"moved\":" + b6b_moved_row("moved-session", "st2", 7, 42) + "}")
+  let _ = rt.run_ready()
+  target.answer("POST", "/threads/42/messages", 200, "{\"n\":4}")
+  send_trace_live(core, from, "moved-session")
+  ch_must(traced_sends(core).length() == 0, "source event does not end the trace")
+  send_trace_live(core, to, "moved-session")
+  let spans = traced_sends(core)
+  ch_must(spans.length() == 1, "a single destination span")
+  let attrs = span_attrs(spans[0])
+  ch_must(j_str(attrs, "stillfail.station") == "st2" && j_str(attrs, "stillfail.outcome") == "live", base_codec::json_stringify(attrs))
+  ch_must(present::hw_num(attrs, "stillfail.ack_ms") == Some(35.0), "destination POST acknowledged")
+  rt.advance(30000)
+  ch_must(traced_sends(core).length() == 0, "ended once")
+  core.stop()
+}
+
+fn send_trace_event(core : ClientCore, st : String, id : String, name : String, data : String) -> Unit {
+  let events = core.station_events(st).unwrap_or(core.events)
+  let event = wire::Event::{ id: Some(id), name, data }
+  match events.apply_sse_batch([event]) {
+    sql::SqlResult::Err(e) => panic(e.to_string())
+    _ => ()
+  }
+}
+
+test "chat.send.e2e binds a pending chat at creation or reconciliation and closes failed or discarded sends" {
+  for mode in 0..<4 {
+    let rt = effect::Runtime::new()
+    let station = ChStation::new()
+    let core = ch_core(rt, station)
+    let st = ch_st("st1")
+    core.attach_station_transport(st, station.transport())
+    let created = ch_ok(core, 1, "chat.create", b6b_params(st, fields=",\"runtime\":\"codex\""))
+    let pending = j_str(created, "session", fallback=j_str(created, "key"))
+    ch_must(pending.starts_with("new:"), base_codec::json_stringify(created))
+    let sent = ch_ok(core, 2, "chat.send", b6b_params(st, fields=",\"session\":\"" + pending + "\",\"text\":\"queued\""))
+    let _ = rt.run_ready()
+    ch_must(station.count("POST", "/threads/7/messages") == 0, "the send waits for the chat")
+    rt.advance(25)
+    if mode == 0 {
+      station.answer("POST", "/sessions", 200, "{\"key\":\"made\",\"thread\":{\"id\":7}}")
+    } else if mode == 1 {
+      send_trace_event(core, st, "ab.1", "chat-shared", "{\"id\":\"made\",\"session\":\"made\",\"thread\":7,\"clientKey\":\"" + pending + "\",\"said\":{}}")
+    } else if mode == 2 {
+      station.answer("POST", "/sessions", 403, "{}")
+    } else {
+      let _ = ch_ok(core, 3, "chat.discard", b6b_params(st, fields=",\"session\":\"" + pending + "\",\"id\":\"" + j_str(sent, "id") + "\""))
+    }
+    let _ = rt.run_ready()
+    if mode < 2 {
+      ch_must(station.count("POST", "/threads/7/messages") == 1, "the message uses the real thread")
+      station.answer("POST", "/threads/7/messages", 200, "{\"n\":4}")
+      send_trace_event(core, st, "ab.2", "session", "{\"key\":\"made\",\"running\":true}")
+    }
+    let spans = traced_sends(core)
+    ch_must(spans.length() == 1, "one completed span in mode " + mode.to_string())
+    let attrs = span_attrs(spans[0])
+    if mode < 2 {
+      ch_must(j_str(attrs, "stillfail.outcome") == "live" && present::hw_num(attrs, "stillfail.ack_ms") == Some(25.0), base_codec::json_stringify(attrs))
+    } else {
+      ch_must(j_str(attrs, "stillfail.outcome") == "failed" && station.count("POST", "/threads/7/messages") == 0, base_codec::json_stringify(attrs))
+    }
+    core.stop()
+  }
+}
+
+test "chat.send.e2e waits through resume replay and takes each live assistant signal" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  core.attach_station_transport(st, station.transport())
+  let events = core.station_events(st).unwrap_or(core.events)
+  for i in 0..<6 {
+    let key = "session-" + i.to_string()
+    let th = i + 10
+    let path = "/threads/" + th.to_string() + "/messages"
+    send_trace_call(core, st, i + 1, th, key)
+    station.answer("POST", path, 200, "{\"n\":4}")
+    let (name, data) = if i < 2 {
+      let running = if i == 0 { "\"running\":true" } else { "\"process\":\"running\"" }
+      ("session", "{\"key\":\"" + key + "\"," + running + "}")
+    } else {
+      let tag = ["\"role\":\"assistant\"", "\"from\":\"agent\"", "\"kind\":\"assistant\"", "\"authorKind\":\"agent\""][i - 2]
+      ("thread", "{\"id\":" + th.to_string() + ",\"entries\":[{\"n\":5," + tag + "}]}")
+    }
+    let seen = "ab." + (2 * i + 1).to_string()
+    let fresh = "ab." + (2 * i + 2).to_string()
+    events.woke.told_head = Some(seen)
+    send_trace_event(core, st, seen, name, data)
+    ch_must(traced_sends(core).length() == 0, "resume replay is not live: " + data)
+    send_trace_event(core, st, fresh, name, data.replace("\"n\":5", "\"n\":6"))
+    let spans = traced_sends(core)
+    ch_must(spans.length() == 1 && j_str(span_attrs(spans[0]), "stillfail.outcome") == "live", "fresh activity ends trace: " + data)
+  }
+  core.stop()
+}
+
+test "chat.send.e2e keeps the source acknowledgement when SSE moves a send in flight" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let core = ch_core(rt, source)
+  let from = ch_st("st1")
+  let to = ch_st("st2")
+  core.attach_station_transport(from, source.transport())
+  core.attach_station_transport(to, ChStation::new().transport())
+  send_trace_call(core, from, 1, 7, "chat")
+  rt.advance(25)
+  b6b_event(core, "chat-moved", b6b_moved_row("chat", "st2", 7, 42))
+  source.answer("POST", "/threads/7/messages", 200, "{\"n\":4}")
+  send_trace_live(core, from, "chat")
+  ch_must(traced_sends(core).length() == 0, "old station stays unindexed")
+  send_trace_live(core, to, "chat")
+  let spans = traced_sends(core)
+  ch_must(spans.length() == 1, "one trace at the destination")
+  let attrs = span_attrs(spans[0])
+  ch_must(j_str(attrs, "stillfail.station") == "st2" && present::hw_num(attrs, "stillfail.ack_ms") == Some(25.0), base_codec::json_stringify(attrs))
+  core.stop()
+}
+
+test "chat.send.e2e follows all hops of a 409 response" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let target = ChStation::new()
+  let core = ch_core(rt, source)
+  let from = ch_st("st1")
+  let via = ch_st("st2")
+  let to = ch_st("st3")
+  core.attach_station_transport(from, source.transport())
+  core.attach_station_transport(via, ChStation::new().transport())
+  core.attach_station_transport(to, target.transport())
+  send_trace_event(core, via, "ab.1", "chat-moved", b6b_moved_row("chat", "st3", 42, 77))
+  send_trace_call(core, from, 1, 7, "chat")
+  rt.advance(25)
+  source.answer("POST", "/threads/7/messages", 409, "{\"error\":\"moved\",\"moved\":" + b6b_moved_row("chat", "st2", 7, 42) + "}")
+  let _ = rt.run_ready()
+  target.answer("POST", "/threads/77/messages", 200, "{\"n\":4}")
+  send_trace_live(core, via, "chat")
+  ch_must(traced_sends(core).length() == 0, "the intermediate station stays unindexed")
+  send_trace_live(core, to, "chat")
+  let spans = traced_sends(core)
+  ch_must(spans.length() == 1 && j_str(span_attrs(spans[0]), "stillfail.station") == "st3" &&
+    present::hw_num(span_attrs(spans[0]), "stillfail.ack_ms") == Some(25.0), "the final station closes the acknowledged trace")
+  core.stop()
+}
+
+test "chat.send.e2e ends before POST when the station is offline or has no transport" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  core.note_station_link(st, ConnectionState::Reconnecting(2000))
+  send_trace_call(core, st, 1, 7, "offline")
+  send_trace_call(core, ch_st("st2"), 2, 8, "unmounted")
+  let spans = traced_sends(core)
+  ch_must(spans.length() == 2 && station.count("POST", "/threads/7/messages") == 0, "both blocked sends end immediately")
+  for span in spans {
+    ch_must(j_str(span_attrs(span), "stillfail.outcome") == "failed", base_codec::json_stringify(span))
+  }
+  core.stop()
+}
+
+test "chat.send.e2e ends when an inline words upload fails or is refused" {
+  for status in [403, 503] {
+    let rt = effect::Runtime::new()
+    let st = AgStation::new()
+    let core = ag_core(rt, SimAccountDb::new(rt), st, "agy", true)
+    ag_send(core, 1, "words file")
+    let _ = rt.run_ready()
+    st.answer("POST", "/uploads/parts?", status, "{}")
+    let _ = rt.run_ready()
+    let spans = traced_sends(core)
+    ch_must(spans.length() == 1 && j_str(span_attrs(spans[0]), "stillfail.outcome") == "failed" &&
+      st.count("POST", "/threads/4/messages") == 0, "upload failure completes the trace before POST")
+    core.stop()
+  }
+}
+
+test "chat.send.e2e observes a decision reply and an option answered in chat" {
+  let rt = effect::Runtime::new()
+  let db = SimAccountDb::new(rt)
+  lc_put_row(db, 42, lc_card(3, lc_ship_card, "t-3", "Ship?"))
+  lc_put_row(db, 43, lc_card(4, "{\"type\":\"text\"}", "t-4", "Which branch?"))
+  let (core, station) = lc_core(rt, db, "decision-trace")
+  let _ = lc_call(core, 1L, "decision.answer", lc_answer(42, 3, "ship"))
+  let _ = lc_call(core, 2L, "decision.reply", base_codec::json_obj([
+    ("station", base_codec::json_str("st1")),
+    ("thread", base_codec::json_int(43)),
+    ("seq", base_codec::json_int(4)),
+    ("text", base_codec::json_str("main")),
+  ]))
+  rt.advance(40)
+  send_trace_event(core, "st1", "ab.1", "thread", "{\"id\":42,\"entries\":[{\"n\":8,\"role\":\"assistant\"}]}")
+  send_trace_event(core, "st1", "ab.2", "thread", "{\"id\":43,\"entries\":[{\"n\":8,\"role\":\"assistant\"}]}")
+  let spans = traced_sends(core)
+  ch_must(lc_asked(station, 42).length() > 0 && lc_asked(station, 43).length() > 0 && spans.length() == 2, "each card sends one traced message")
+  for span in spans {
+    ch_must(j_str(span_attrs(span), "stillfail.outcome") == "live", "card replies follow assistant activity")
+  }
+  core.stop()
+}
+
+test "core-flows: discarding an offline first message ends its send trace before the deadline" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let addr = ch_st("st1")
+  core.set_online(false)
+  let first = ch_ok(core, 71, "chat.send", b6b_params(addr, fields=",\"session\":\"uncached\",\"text\":\"offline\""))
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/threads") == 0 && traced_sends(core).length() == 0, "the offline first send is still waiting")
+  let _ = ch_ok(core, 72, "chat.discard", b6b_params(addr, fields=",\"session\":\"uncached\",\"id\":\"" + ch_s(first, "id") + "\""))
+  let ended = traced_sends(core)
+  ch_must(ended.length() == 1 && j_str(span_attrs(ended[0]), "stillfail.outcome") == "failed", "discard settles the first message's trace immediately")
+  rt.advance(SEND_TRACE_TIMEOUT_MS + 1)
+  ch_must(traced_sends(core).length() == 0, "the discarded first message emits no timeout span")
+  core.stop()
+}

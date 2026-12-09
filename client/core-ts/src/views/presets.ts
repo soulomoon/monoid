@@ -31,6 +31,7 @@ import { CoreError } from "../error.ts";
 import { hasEligibleProjectsStation, isProjectsStationEligible, viewerRoleIn } from "./projects.ts";
 import { stationHasCapability } from "../features.ts";
 import { t } from "../i18n.ts";
+import { noRoute } from "../notice-code.ts";
 import * as ops from "../ops.ts";
 import {
   type KeptRecord,
@@ -84,7 +85,7 @@ const stationId = (address: string) => address.slice(address.lastIndexOf("/") + 
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
 
 /// Whether a station's refusal says it has no such route: a station from before it (station/requests.ts).
-export const fromBeforeRoute = (e: CoreError) => e.status === 404 && e.message.startsWith("no route ");
+export const fromBeforeRoute = (e: CoreError) => e.status === 404 && noRoute(e);
 
 /// The `choice` record the stars are kept in.
 export const likedKey = (ws: string) => `ws:${ws}:liked`;

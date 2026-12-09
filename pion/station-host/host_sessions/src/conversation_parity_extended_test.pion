@@ -1,0 +1,357 @@
+// Extended conversation parity tests for:
+// - station/test/conversation-settle.test.ts (true DB reopen startup repair, backfill_conversations_step + index plans)
+// - station/test/conversation-review-fixes.test.ts (Review #1 outer-tx join_thread hot path, Review #3 backfill_conversations_step)
+// - station/test/conversation-archive.test.ts (multi-member autoArchive all-members-idle gate, protection flags, home hide, Slack bringBack, show_session)
+
+import "base_codec"
+import "builders_legacy"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+fn conv_mk_thread(db : sql_db::Db, surface : String, ch : String, ts : String, title : Option[String], home : Option[String], at : Int64) -> Int64 {
+  br_run(
+    db,
+    "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES(?1,?2,?3,?4,'U1',?5,?6)",
+    [base_codec::json_str(surface), base_codec::json_str(ch), base_codec::json_str(ts), br_opt_text(title), sql_db::int64_to_json(at), br_opt_text(home)],
+  )
+  match db.first("SELECT id FROM threads WHERE surface=?1 AND channel=?2 AND thread_ts=?3", [base_codec::json_str(surface), base_codec::json_str(ch), base_codec::json_str(ts)]) {
+    Ok(Some(r)) => br_i64(sql_db::row_val(r, "id"))
+    _ => panic("conv_mk_thread lookup failed")
+  }
+}
+
+test "parity(conversation-settle): true DB reopen startup repair and backfill_conversations_step" {
+  // 1. True file-backed DB close/reopen triggers startup repair_conversations via Store::open -> init_schema.
+  let dir = br_tmp_dir("conv-settle-reopen")
+  let path = dir + "/stillfail.db"
+  let s1 = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open1: " + e.message) }
+  let t = conv_mk_thread(s1.db, "slack:T1", "C1", "500.1", Some("T"), None, 1000L)
+  mk_sess(s1.db, "r1:C1:500.1", "r1", 1000L)
+  mk_sess(s1.db, "r2:C1:500.1", "r2", 2000L)
+  mk_sess(s1.db, "r3:C1:500.1", "r3", 3000L)
+  debug_assert(s1.join_thread(t, "r1:C1:500.1", "r1", 1000L).is_ok(), "join r1")
+  debug_assert(s1.join_thread(t, "r2:C1:500.1", "r2", 2000L).is_ok(), "join r2")
+  debug_assert(s1.join_thread(t, "r3:C1:500.1", "r3", 3000L).is_ok(), "join r3")
+  let home = conv_mk_thread(s1.db, "chat", "CHAT", "500.99", Some("H"), Some("r1:C1:500.1"), 1000L)
+  debug_assert(s1.join_thread(home, "r1:C1:500.1", "ember", 1000L).is_ok(), "join h1")
+  debug_assert(s1.join_thread(home, "r2:C1:500.1", "ember", 2000L).is_ok(), "join h2")
+  debug_assert(s1.join_thread(home, "r3:C1:500.1", "ember", 3000L).is_ok(), "join h3")
+
+  // Simulate downgrade: r1 manually archived, r2 auto-archived, r3 live, home hidden.
+  br_run(s1.db, "UPDATE sessions SET archived_at = 5000, archived_by = 'manual' WHERE key = 'r1:C1:500.1'", [])
+  br_run(s1.db, "UPDATE sessions SET archived_at = 6000, archived_by = 'auto' WHERE key = 'r2:C1:500.1'", [])
+  br_run(s1.db, "UPDATE threads SET hidden_at = 5000, hidden_by = 'manual' WHERE id = ?1", [sql_db::int64_to_json(home)])
+  s1.close()
+
+  // Reopen triggers Store::open -> init_schema -> repair_conversations automatically.
+  let s2 = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open2: " + e.message) }
+  debug_assert(station_store::conversation_of(s2.db, "r1:C1:500.1") is Ok("r1:C1:500.1"), "r1 detached")
+  debug_assert(
+    match s2.db.first("SELECT archived_by FROM sessions WHERE key = 'r1:C1:500.1'", []) {
+      Ok(Some(r)) => br_str(r, "archived_by") == "manual"
+      _ => false
+    },
+    "r1 stays manual archived",
+  )
+  debug_assert(station_store::conversation_of(s2.db, "r2:C1:500.1") is Ok("r2:C1:500.1"), "r2 becomes anchor")
+  debug_assert(station_store::conversation_of(s2.db, "r3:C1:500.1") is Ok("r2:C1:500.1"), "r3 follows r2")
+  debug_assert(
+    match s2.db.first("SELECT archived_at FROM sessions WHERE key = 'r2:C1:500.1'", []) {
+      Ok(Some(r)) => sql_db::is_json_null(sql_db::row_val(r, "archived_at"))
+      _ => false
+    },
+    "r2 auto-archive restored",
+  )
+  debug_assert(
+    match s2.db.first("SELECT home, hidden_at FROM threads WHERE id = ?1", [sql_db::int64_to_json(home)]) {
+      Ok(Some(r)) => br_str(r, "home") == "r2:C1:500.1" && sql_db::is_json_null(sql_db::row_val(r, "hidden_at"))
+      _ => false
+    },
+    "home re-homed to r2 and unhidden",
+  )
+
+  s2.close()
+  br_rm_dir(dir)
+
+  // 2. backfill_conversations_step execution + sessions_conv / sessions_conv_todo / sessions_conv_grouped index plans.
+  let db3 = conv_db()
+  let p_members = plan_text(db3, "SELECT key FROM sessions WHERE conv = ?1 UNION SELECT key FROM sessions WHERE key = ?1", [base_codec::json_str("a")])
+  debug_assert(p_members.contains("sessions_conv") && !p_members.contains("SCAN sessions"), "p_members=" + p_members)
+  let p_repair = plan_text(db3, "SELECT key, conv FROM sessions INDEXED BY sessions_conv WHERE conv IS NOT NULL", [])
+  debug_assert(p_repair.contains("sessions_conv"), "p_repair=" + p_repair)
+
+  let t6 = conv_mk_thread(db3, "slack:T1", "C1", "600.1", Some("T"), None, 1000L)
+  mk_sess(db3, "bf1:C1:600.1", "bf1", 1000L)
+  mk_sess(db3, "bf2:C1:600.1", "bf2", 2000L)
+  br_run(db3, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'bf1:C1:600.1','bf1',1000),(?1,'bf2:C1:600.1','bf2',2000)", [sql_db::int64_to_json(t6)])
+  debug_assert(station_store::conversation_of(db3, "bf2:C1:600.1") is Ok("bf2:C1:600.1"), "before backfill ungrouped")
+  debug_assert(
+    builders_legacy::backfill_conversations_step(db3, sql_db::int64_to_json(3000L), limit=32) is Ok(true),
+    "backfill_conversations_step done",
+  )
+  debug_assert(station_store::conversation_of(db3, "bf2:C1:600.1") is Ok("bf1:C1:600.1"), "after backfill grouped to bf1")
+  debug_assert(
+    br_count(db3, "SELECT COUNT(*) AS n FROM sessions INDEXED BY sessions_conv_todo WHERE scope = 'thread' AND conv IS NULL") == 0,
+    "sessions_conv_todo drained to 0",
+  )
+  debug_assert(
+    br_count(db3, "SELECT COUNT(*) AS n FROM sessions INDEXED BY sessions_conv_grouped WHERE conv IS NOT NULL AND conv != key") == 1,
+    "sessions_conv_grouped has exactly bf2",
+  )
+  db3.close()
+}
+
+test "parity(conversation-review-fixes): Review #1 outer-tx join_thread hot path and Review #3 backfill convergence" {
+  let s = match station_store::Store::open(":memory:") { Ok(st) => st; Err(e) => panic(e.message) }
+  mk_sess(s.db, "single-1", "cl", 100L, sc="all")
+  mk_sess(s.db, "cl:C1:10.1", "cl", 100L, sc="thread")
+  let t1 = conv_mk_thread(s.db, "slack:T1", "C1", "10.1", None, None, 100L)
+  let t2 = conv_mk_thread(s.db, "slack:T1", "C2", "99.9", None, None, 100L)
+  // Hot path: Store::join_thread works inside an outer db.tx (using savepoint, no nested BEGIN IMMEDIATE).
+  let tx_res = s.db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    s.join_thread(t1, "single-1", "cl", 100L)?;
+    s.join_thread(t2, "cl:C1:10.1", "cl", 100L)
+  })
+  debug_assert(tx_res.is_ok(), "outer tx join_thread succeeded without nested BEGIN")
+
+  // Review #3: app session stays conv=NULL, lone thread session gets conv=key, pair shares anchor.
+  mk_sess(s.db, "chat:app1", "ember", 100L, sc="all")
+  mk_sess(s.db, "cl:C1:1.1", "cl", 100L, sc="thread")
+  mk_sess(s.db, "cl:C2:2.2", "cl", 100L, sc="thread")
+  mk_sess(s.db, "gpt:C2:2.2", "gpt", 200L, sc="thread")
+  let ta = conv_mk_thread(s.db, "slack:T1", "C1", "1.1", None, None, 100L)
+  let tb = conv_mk_thread(s.db, "slack:T1", "C2", "2.2", None, None, 100L)
+  br_run(s.db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'cl:C1:1.1','cl',100),(?2,'cl:C2:2.2','cl',100),(?2,'gpt:C2:2.2','gpt',200)", [sql_db::int64_to_json(ta), sql_db::int64_to_json(tb)])
+  debug_assert(builders_legacy::backfill_conversations_step(s.db, sql_db::int64_to_json(500L), limit=32) is Ok(true), "backfill done")
+  debug_assert(
+    match s.db.first("SELECT conv FROM sessions WHERE key = 'chat:app1'", []) {
+      Ok(Some(r)) => sql_db::is_json_null(sql_db::row_val(r, "conv"))
+      _ => false
+    },
+    "app session conv stays NULL",
+  )
+  debug_assert(
+    match s.db.first("SELECT conv FROM sessions WHERE key = 'cl:C1:1.1'", []) {
+      Ok(Some(r)) => br_str(r, "conv") == "cl:C1:1.1"
+      _ => false
+    },
+    "lone thread session gets conv=key",
+  )
+  debug_assert(station_store::conversation_of(s.db, "gpt:C2:2.2") is Ok("cl:C2:2.2"), "pair grouped")
+  s.close()
+}
+
+test "parity(conversation-archive): autoArchive all-members-idle gate, protection flags, atomic archive, and home chat hide" {
+  let dir = br_tmp_dir("conv-autoarchive-gate")
+  let st = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  let told_threads : Array[Int64] = []
+  let owner = wt_test_owner(
+    dir,
+    told=Some(fn(rows : Array[base_codec::Json]) -> Unit {
+      for row in rows {
+        if field(row, "type") == "thread" {
+          match base_codec::json_get(row, "id") {
+            Some(Num(v, _)) => told_threads.push(v.to_int64())
+            _ => ()
+          }
+        }
+      }
+    }),
+  )
+  let jobs = station_jobs::JobManager::new(
+    dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+
+  // Multi-member conversation sharing Slack thread + home chat.
+  let slack = conv_mk_thread(db, "slack:T1", "C1", "200.1", Some("T"), None, 1000L)
+  mk_sess(db, "b1:C1:200.1", "b1", 1000L, last_active=1000L)
+  mk_sess(db, "b2:C1:200.1", "b2", 1000L, last_active=1000L)
+  debug_assert(st.join_thread(slack, "b1:C1:200.1", "b1", 1000L).is_ok(), "join b1")
+  debug_assert(st.join_thread(slack, "b2:C1:200.1", "b2", 1000L).is_ok(), "join b2")
+  let home = conv_mk_thread(db, "chat", "CHAT", "200.99", Some("Home"), Some("b1:C1:200.1"), 1000L)
+  debug_assert(st.join_thread(home, "b1:C1:200.1", "ember", 1000L).is_ok(), "join home b1")
+  debug_assert(st.join_thread(home, "b2:C1:200.1", "ember", 1000L).is_ok(), "join home b2")
+  debug_assert(station_store::conversation_of(db, "b2:C1:200.1") is Ok("b1:C1:200.1"), "b2 grouped under b1")
+
+  let now = 1000L + 30L * 86400000L
+  let assert_both_live = fn(label : String) -> Unit {
+    debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('b1:C1:200.1','b2:C1:200.1') AND archived_at IS NULL") == 2, label + ": both live")
+    debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = " + home.to_string() + " AND hidden_at IS NULL") == 1, label + ": home visible")
+  }
+
+  // 1. b2 running=1 -> neither archived.
+  br_run(db, "UPDATE sessions SET running = 1 WHERE key = 'b2:C1:200.1'", [])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("b2 running")
+
+  // 2. b2 not yet past cutoff -> neither archived.
+  br_run(db, "UPDATE sessions SET running = 0, last_active_at = ?1 WHERE key = 'b2:C1:200.1'", [sql_db::int64_to_json(now - 1000L)])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("b2 recent last_active_at")
+
+  // 3. b2 recently shown -> neither archived.
+  br_run(db, "UPDATE sessions SET last_active_at = 1000, shown_at = ?1 WHERE key = 'b2:C1:200.1'", [sql_db::int64_to_json(now - 1000L)])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("b2 recent shown_at")
+
+  // 4. b2 pinned -> neither archived.
+  br_run(db, "UPDATE sessions SET shown_at = NULL WHERE key = 'b2:C1:200.1'", [])
+  br_run(db, "INSERT INTO pins(viewer,session,at) VALUES('ada@example.com','b2:C1:200.1',1000)", [])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("b2 pinned")
+
+  // 5. home thread kept -> neither archived.
+  br_run(db, "DELETE FROM pins WHERE session = 'b2:C1:200.1'", [])
+  br_run(db, "INSERT INTO kept_chats(viewer,thread) VALUES('ada@example.com',?1)", [sql_db::int64_to_json(home)])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("home kept")
+
+  // 6. b2 has active job -> neither archived.
+  br_run(db, "DELETE FROM kept_chats WHERE thread = ?1", [sql_db::int64_to_json(home)])
+  let j_busy = stored_job(station_store::JobRecord::{
+    id: "j-b2-busy",
+    session_key: "b2:C1:200.1",
+    name: "work",
+    command: "true",
+    cwd: "/",
+    port: None,
+    token: "tj-b2",
+    state: "running",
+    pgid: None,
+    exit_code: None,
+    started_at: 1000L,
+    ended_at: None,
+    restarts: 0L,
+    log: "/dev/null",
+    watch: false,
+    queued: None,
+    screen: None,
+    size: None,
+    small: None,
+    ran_at: None,
+  })
+  jobs.jobs.set(j_busy.id, j_busy)
+  jobs.job_ids.push(j_busy.id)
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("b2 active job")
+
+  // 7. b2 latest turn declared='block' or 'need_help' -> neither archived.
+  let _ = jobs.jobs.remove(j_busy.id)
+  jobs.job_ids.clear()
+  br_run(db, "INSERT INTO turns(id,session_key,kind,outcome,declared,started_at,ended_at) VALUES('t-blk','b2:C1:200.1','message','completed','block',1000,1100)", [])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("b2 declared=block")
+  br_run(db, "UPDATE turns SET declared = 'need_help' WHERE id = 't-blk'", [])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("b2 declared=need_help")
+
+  // 8. b2 has undelivered delivery -> neither archived.
+  br_run(db, "UPDATE turns SET declared = 'done' WHERE id = 't-blk'", [])
+  br_run(db, "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,1,'message','200.2','person','U1','hi',1000)", [sql_db::int64_to_json(slack)])
+  br_run(db, "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,1,'b2:C1:200.1',NULL)", [sql_db::int64_to_json(slack)])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  assert_both_live("b2 pending delivery")
+
+  // 9. All members pass (even with expired waiting turn / armed owner.waiting, matching Node busy semantics) ->
+  // BOTH archived atomically with identical archived_at and home chat hidden.
+  br_run(db, "UPDATE deliveries SET delivered_at = 1200 WHERE thread = ?1 AND session = 'b2:C1:200.1'", [sql_db::int64_to_json(slack)])
+  br_run(db, "UPDATE turns SET declared = 'waiting' WHERE id = 't-blk'", [])
+  owner.waiting.set("b2:C1:200.1", WaitingTimer::{ due_mono_ms: 999999L, seconds: 60L })
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('b1:C1:200.1','b2:C1:200.1') AND archived_at = " + now.to_string() + " AND archived_by = 'auto'") == 2, "both auto-archived with same archived_at")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = " + home.to_string() + " AND hidden_at = " + now.to_string() + " AND hidden_by = 'auto'") == 1, "home chat auto-hidden")
+  debug_assert(owner.archived.contains("b1:C1:200.1") && owner.archived.contains("b2:C1:200.1"), "both pushed to owner.archived")
+  debug_assert(told_threads.contains(home), "home thread notified via owner.told")
+
+  // 10. Legacy anchor (conv=NULL on anchor, conv=anchor on member) also gates all members & hides home chat.
+  mk_sess(db, "leg1:C1:301.1", "b1", 1000L, last_active=1000L)
+  mk_sess(db, "leg2:C1:301.1", "b2", 1000L, last_active=1000L)
+  br_run(db, "UPDATE sessions SET conv = NULL WHERE key = 'leg1:C1:301.1'", [])
+  br_run(db, "UPDATE sessions SET conv = 'leg1:C1:301.1', running = 1 WHERE key = 'leg2:C1:301.1'", [])
+  let leg_home = conv_mk_thread(db, "chat", "CHAT", "301.99", Some("LegHome"), Some("leg1:C1:301.1"), 1000L)
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('leg1:C1:301.1','leg2:C1:301.1') AND archived_at IS NULL") == 2, "legacy pair blocked while leg2 running")
+  br_run(db, "UPDATE sessions SET running = 0 WHERE key = 'leg2:C1:301.1'", [])
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('leg1:C1:301.1','leg2:C1:301.1') AND archived_at = " + now.to_string() + " AND archived_by = 'auto'") == 2, "legacy pair auto-archived together")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = " + leg_home.to_string() + " AND hidden_at = " + now.to_string() + " AND hidden_by = 'auto'") == 1, "legacy home auto-hidden")
+
+  // 11. P1-1 regression: >32 oldest blocked sessions must never starve a newer eligible session (keyset pagination).
+  for i in 0..<35 {
+    let k = "blk-old-" + (if i < 10 { "0" } else { "" }) + i.to_string()
+    let at = 100L + i.to_int64()
+    mk_sess(db, k, "ember", at, sc="all", last_active=at)
+    br_run(db, "INSERT INTO turns(id,session_key,kind,outcome,declared,started_at,ended_at) VALUES(?1,?2,'message','completed','block',?3,?3)", [base_codec::json_str("t-" + k), base_codec::json_str(k), sql_db::int64_to_json(at)])
+  }
+  mk_sess(db, "elig-after-35", "ember", 500L, sc="all", last_active=500L)
+  autoarchive_pass_with_days(db, jobs, owner, 30.0, false, now)
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key = 'elig-after-35' AND archived_at = " + now.to_string() + " AND archived_by = 'auto'") == 1, "36th eligible session must be archived past 35 oldest blocked sessions")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key LIKE 'blk-old-%' AND archived_at IS NULL") == 35, "all 35 blocked sessions stay unarchived")
+
+  st.close()
+  br_rm_dir(dir)
+}
+
+test "parity(conversation-archive): Slack bringBack restores entire conversation and show_session unarchives both members" {
+  let dir = br_tmp_dir("conv-bringback-show")
+  let st = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  let slack = conv_mk_thread(db, "slack:T1", "C1", "100.1", Some("T"), None, 1000L)
+  mk_sess(db, "b1:C1:100.1", "b1", 1000L, last_active=1000L)
+  mk_sess(db, "b2:C1:100.1", "b2", 2000L, last_active=2000L)
+  debug_assert(st.join_thread(slack, "b1:C1:100.1", "b1", 1000L).is_ok(), "join b1")
+  debug_assert(st.join_thread(slack, "b2:C1:100.1", "b2", 2000L).is_ok(), "join b2")
+  let home = conv_mk_thread(db, "chat", "CHAT", "100.99", Some("Home"), Some("b1:C1:100.1"), 1000L)
+  debug_assert(st.join_thread(home, "b1:C1:100.1", "ember", 1000L).is_ok(), "join h1")
+  debug_assert(st.join_thread(home, "b2:C1:100.1", "ember", 2000L).is_ok(), "join h2")
+
+  // Auto-archive via non-anchor archives BOTH members and hides home chat.
+  debug_assert(station_store::archive_session(db, "b2:C1:100.1", 5000L, by=station_store::AUTO).is_ok(), "auto archive via b2")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('b1:C1:100.1','b2:C1:100.1') AND archived_at = 5000") == 2, "both auto-archived")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = " + home.to_string() + " AND hidden_at = 5000") == 1, "home hidden")
+
+  // New person message in Slack thread brings back ENTIRE conversation and unhides home chat.
+  let ins = st.insert_message(station_store::NewMessage::{
+    thread: slack,
+    ts: Some("100.2"),
+    author_kind: "person",
+    author: "U1",
+    agent_identity: None,
+    text: Some("wake up"),
+    attachments: None,
+    quotes: None,
+    declared: None,
+    client: None,
+    card: None,
+    options: None,
+    proposal: None,
+    at: 6000L,
+  })
+  debug_assert(ins.is_ok(), "insert_message bringBack")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('b1:C1:100.1','b2:C1:100.1') AND archived_at IS NULL") == 2, "bringBack restored both members")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = " + home.to_string() + " AND hidden_at IS NULL") == 1, "bringBack unhid home chat")
+
+  // Manual archive + show_session via anchor and via non-anchor both restore full conversation immediately.
+  debug_assert(station_store::archive_session(db, "b1:C1:100.1", 7000L, by=station_store::MANUAL).is_ok(), "manual archive via b1")
+  let shown1 = match host_upkeep::show_session(db, "b1:C1:100.1", 8000L) { Ok(v) => v; Err(e) => panic("show1: " + e.message) }
+  debug_assert(shown1.sessions.contains("b1:C1:100.1") && shown1.sessions.contains("b2:C1:100.1"), "show1 returned both members")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('b1:C1:100.1','b2:C1:100.1') AND archived_at IS NULL") == 2, "show1 unarchived both")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = " + home.to_string() + " AND hidden_at IS NULL") == 1, "show1 unhid home")
+
+  debug_assert(station_store::archive_session(db, "b1:C1:100.1", 9000L, by=station_store::MANUAL).is_ok(), "re-archive")
+  let shown2 = match host_upkeep::show_session(db, "b2:C1:100.1", 10000L) { Ok(v) => v; Err(e) => panic("show2: " + e.message) }
+  debug_assert(shown2.sessions.contains("b1:C1:100.1") && shown2.sessions.contains("b2:C1:100.1"), "show2 via non-anchor returned both")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('b1:C1:100.1','b2:C1:100.1') AND archived_at IS NULL") == 2, "show2 unarchived both")
+  debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = " + home.to_string() + " AND hidden_at IS NULL") == 1, "show2 unhid home")
+
+  st.close()
+  br_rm_dir(dir)
+}

@@ -1,0 +1,395 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_sys"
+
+// Pure-Pion loopback RFC 6455 WebSocket integration tests driving real
+// `host_connects::run_comma_worker` + `host_sessions::run_comma_indexes`
+// (zero external subprocesses).
+
+struct E2eWsBuf {
+  fd : Int
+  buf : Array[Int]
+  mut pos : Int
+}
+
+fn E2eWsBuf::new(fd : Int) -> E2eWsBuf {
+  E2eWsBuf::{ fd: fd, buf: [], pos: 0 }
+}
+
+fn E2eWsBuf::read_exact(self : E2eWsBuf, w : World, n : Int) -> Option[Bytes] {
+  while self.buf.length() - self.pos < n {
+    let chunk = tcp_read(w, self.fd, 4096)
+    let raw = chunk.to_bytes()
+    if raw.length() == 0 { return None }
+    for i in 0..<raw.length() { self.buf.push(raw[i].to_int() & 0xFF) }
+  }
+  let out = Bytes::new(n)
+  for i in 0..<n { out[i] = self.buf[self.pos + i].to_byte() }
+  self.pos = self.pos + n
+  if self.pos > 4096 && self.pos >= self.buf.length() {
+    self.buf.clear()
+    self.pos = 0
+  }
+  Some(out)
+}
+
+fn e2e_ws_handshake(w : World, conn : E2eWsBuf) -> Bool {
+  let mut req = ""
+  while !req.contains("\r\n\r\n") && req.length() < 16384 {
+    let chunk = tcp_read(w, conn.fd, 1024)
+    if chunk.to_bytes().length() == 0 { return false }
+    req = req + chunk
+  }
+  let parts = req.split("\r\n\r\n")
+  if parts.length() < 2 { return false }
+  if parts.length() > 1 {
+    let rest = req.slice(parts[0].length() + 4, req.length()).to_bytes()
+    for i in 0..<rest.length() { conn.buf.push(rest[i].to_int() & 0xFF) }
+  }
+  let mut ws_key = ""
+  for line in parts[0].split("\r\n") {
+    if line.length() > 18 {
+      let pref = line.slice(0, 18)
+      if pref == "Sec-WebSocket-Key:" || pref == "sec-websocket-key:" {
+        ws_key = line.slice(18, line.length()).trim()
+      }
+    }
+  }
+  if ws_key == "" { return false }
+  let sha_hex = crypto::sha1_hex((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes())
+  let sha_bytes = match base_codec::hex_decode(sha_hex) { Some(b) => b; None => return false }
+  let accept = base_codec::base64_encode(sha_bytes)
+  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+  tcp_write(w, conn.fd, resp) > 0
+}
+
+fn e2e_ws_send(w : World, fd : Int, text : String) -> Bool {
+  let payload = text.to_bytes()
+  let n = payload.length()
+  let hdr_len = if n < 126 { 2 } else if n <= 65535 { 4 } else { 10 }
+  let frame = Bytes::new(hdr_len + n)
+  frame[0] = 0x81.to_byte()
+  if n < 126 {
+    frame[1] = n.to_byte()
+  } else if n <= 65535 {
+    frame[1] = 126.to_byte()
+    frame[2] = ((n >> 8) & 0xFF).to_byte()
+    frame[3] = (n & 0xFF).to_byte()
+  } else {
+    frame[1] = 127.to_byte()
+    for i in 0..<4 { frame[2 + i] = 0.to_byte() }
+    frame[6] = ((n >> 24) & 0xFF).to_byte()
+    frame[7] = ((n >> 16) & 0xFF).to_byte()
+    frame[8] = ((n >> 8) & 0xFF).to_byte()
+    frame[9] = (n & 0xFF).to_byte()
+  }
+  for i in 0..<n { frame[hdr_len + i] = payload[i] }
+  tcp_write(w, fd, frame.to_string()) == frame.length()
+}
+
+fn e2e_ws_recv(w : World, conn : E2eWsBuf) -> Option[String] {
+  while true {
+    let h2 = match conn.read_exact(w, 2) { Some(b) => b; None => return None }
+    let op = h2[0].to_int() & 0x0F
+    let masked = (h2[1].to_int() & 0x80) != 0
+    let len0 = h2[1].to_int() & 0x7F
+    let plen = if len0 < 126 {
+      len0
+    } else if len0 == 126 {
+      let b2 = match conn.read_exact(w, 2) { Some(b) => b; None => return None }
+      ((b2[0].to_int() & 0xFF) << 8) | (b2[1].to_int() & 0xFF)
+    } else {
+      let b8 = match conn.read_exact(w, 8) { Some(b) => b; None => return None }
+      ((b8[4].to_int() & 0xFF) << 24) | ((b8[5].to_int() & 0xFF) << 16) | ((b8[6].to_int() & 0xFF) << 8) | (b8[7].to_int() & 0xFF)
+    }
+    let mask = if masked { match conn.read_exact(w, 4) { Some(b) => b; None => return None } } else { Bytes::new(4) }
+    let body = if plen > 0 { match conn.read_exact(w, plen) { Some(b) => b; None => return None } } else { Bytes::new(0) }
+    if masked {
+      for i in 0..<plen { body[i] = ((body[i].to_int() & 0xFF) ^ (mask[i & 3].to_int() & 0xFF)).to_byte() }
+    }
+    if op == 8 { return None }
+    if op == 9 {
+      let pong = Bytes::new(2)
+      pong[0] = 0x8A.to_byte()
+      pong[1] = 0.to_byte()
+      let _ = tcp_write(w, conn.fd, pong.to_string())
+      continue
+    }
+    if op == 1 { return Some(body.to_string()) }
+  }
+  None
+}
+
+fn e2e_jstr(j : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(j, k) { Some(Str(s)) => s; _ => "" }
+}
+
+fn e2e_write_cloud(data : String, ws : String) -> Unit {
+  let _ = station_sys::mkdir_p(data + "/mesh")
+  let doc = "{\"workspace\":\"" + ws + "\",\"workspace_name\":\"Test\",\"name\":\"\",\"station\":\"st-e2e\",\"peers\":[],\"revocations\":[],\"joined\":[]}"
+  let _ = station_sys::write_file_atomic(data + "/mesh/cloud.json", doc.to_bytes())
+}
+
+fn e2e_write_comma_cfg(data : String, ws : String, connect_id : String, port : Int) -> Unit {
+  e2e_write_cloud(data, ws)
+  let cfg = "{\"connects\":[{\"id\":\"" + connect_id + "\",\"kind\":\"comma\",\"enabled\":true,\"comma\":{\"server\":\"http://127.0.0.1:" + port.to_string() + "\",\"token\":\"" + connect_id + "_tok_123\"}}]}"
+  let _ = station_sys::write_file_atomic(data + "/config.json", cfg.to_bytes())
+  let _ = station_sys::write_file_atomic(data + "/comma-tasks.json", "{}".to_bytes())
+}
+
+// Live WS test for `comma-workspace-inflight` + `comma-workspace-restart` + `comma-surface-scope`
+// against real `host_connects::run_comma_worker` and real `host_sessions::run_comma_indexes`.
+fn test_comma_ws_inflight_and_surface_scope(w : World, base : String) -> Result[Unit, String] {
+  // 1. Live WS `comma-workspace-inflight`: probe held -> workspace flips -> probe replies arrive -> old index never sent!
+  let dir1 = base + "/comma-ws-inflight"
+  let _ = station_sys::mkdir_p(dir1)
+  let lfd1 = tcp_listen(w, "127.0.0.1", 0)
+  if lfd1 < 0 { return Err("tcp_listen inflight") }
+  let port1 = tcp_local_port(w, lfd1)
+  e2e_write_comma_cfg(dir1, "ws-old", "one", port1)
+  // Create empty stillfail.db so run_comma_indexes doesn't fail on attach
+  let sdb1 = match sql_db::Db::create(dir1 + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  sdb1.close()
+
+  let pages1 : Mutex[Array[String]] = Mutex::new([])
+  let probes1 = AtomicInt::new(0)
+  let rel1 : Channel[Bool] = Channel::new(1)
+  let stop1 = host_runtime::CancelToken::new()
+  let mut err1 : Option[String] = None
+
+  let wc1 = host_connects::with_connects(w, dir1, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    let bridge = host_connects::CommaBridge::new()
+    let on_change : Channel[Bool] = Channel::new(16)
+    let cfg = match host_connects::find_connect_cfg(w, dir1, "comma", "one", "ws-old", "ws-old") { Ok(c) => c; Err(e) => { err1 = Some(e); return } }
+    let _ = bridge.index_kept.fetch_add(1)
+    scope(w, fn(s : Scope) -> Unit {
+      let bk = bridge.clone()
+      spawn(s, fn() -> Unit { host_sessions::run_comma_indexes(w, s, dir1, bk, None) })
+      let br = bridge.clone()
+      spawn(s, fn() -> Unit {
+        while true {
+          match br.rpc_in.recv() {
+            Some(rpc) => { let _ = rpc.reply.send(Ok("{}")) }
+            None => break
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let cfd = tcp_accept(w, lfd1)
+        if cfd < 0 { return }
+        let conn = E2eWsBuf::new(cfd)
+        if !e2e_ws_handshake(w, conn) { tcp_close(w, cfd); return }
+        let _ = e2e_ws_send(w, cfd, "{\"type\":\"connected\",\"connector_run_id\":\"one\",\"device_id\":\"one\"}")
+        let held : Array[String] = []
+        while !host_runtime::cancelled(stop1) {
+          let raw = match e2e_ws_recv(w, conn) { Some(t) => t; None => break }
+          let msg = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+          if e2e_jstr(msg, "type") != "request" { continue }
+          let m = e2e_jstr(msg, "method")
+          let id = e2e_jstr(msg, "id")
+          if m == "stats.index" || m == "task.index" {
+            let p = base_codec::json_get(msg, "params").unwrap_or(base_codec::json_null())
+            pages1.lock().push(base_codec::json_stringify(p))
+            pages1.unlock()
+            if held.length() < 2 {
+              held.push(id)
+              let _ = probes1.fetch_add(1)
+              if held.length() == 2 {
+                let _ = rel1.recv()
+                for pid in held {
+                  let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + pid + "\",\"type\":\"response\",\"result\":{\"epoch\":\"old-ep\",\"through\":1}}")
+                }
+              }
+              continue
+            }
+          }
+          let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{}}")
+        }
+        tcp_close(w, cfd)
+      })
+      let h = connects.clone()
+      let bw = bridge.clone()
+      spawn(s, fn() -> Unit {
+        host_connects::run_comma_worker(w, dir1, move cfg, host_connects::CommaHostInfo::default(), move h, move bw, on_change, stop1)
+      })
+      let mut waited = 0
+      while probes1.load() < 2 && waited < 500 {
+        sleep_ms(w, 10)
+        waited = waited + 1
+      }
+      if probes1.load() < 2 {
+        err1 = Some("expected 2 initial probes, got " + probes1.load().to_string())
+      } else {
+        e2e_write_cloud(dir1, "ws-new")
+        let _ = rel1.send(true)
+        sleep_ms(w, 450)
+      }
+      host_runtime::cancel(stop1)
+      bridge.index_in.close()
+      bridge.rpc_in.close()
+      tcp_close(w, lfd1)
+    })
+  })
+  match wc1 { Err(e) => return Err(e); Ok(_) => () }
+  match err1 { Some(e) => return Err(e); None => () }
+  let ps1 = pages1.lock()
+  let n1 = ps1.length()
+  pages1.unlock()
+  if n1 != 2 { return Err("comma-workspace-inflight: expected only 2 initial probes, got " + n1.to_string()) }
+
+  // 2. Live WS `comma-surface-scope`: unchanged task.read succeeds; workspace flip mid-read returns error without leaking;
+  //    old socket disconnect mid-read never delivers reply to replacement socket!
+  let dir2 = base + "/comma-ws-surface-scope"
+  let _ = station_sys::mkdir_p(dir2)
+  let lfd2 = tcp_listen(w, "127.0.0.1", 0)
+  if lfd2 < 0 { return Err("tcp_listen surface-scope") }
+  let port2 = tcp_local_port(w, lfd2)
+  e2e_write_comma_cfg(dir2, "ws-1", "one", port2)
+
+  let ok_rep : Mutex[Array[String]] = Mutex::new([])
+  let sc_rep : Mutex[Array[String]] = Mutex::new([])
+  let s2_rep : Mutex[Array[String]] = Mutex::new([])
+  let sc_entered : Channel[Bool] = Channel::new(1)
+  let sc_gate : Channel[Bool] = Channel::new(1)
+  let st_entered : Channel[Bool] = Channel::new(2)
+  let st_gate : Channel[Bool] = Channel::new(2)
+  let s2_up : Channel[Bool] = Channel::new(1)
+  let stop2 = host_runtime::CancelToken::new()
+  let mut err2 : Option[String] = None
+
+  let wc2 = host_connects::with_connects(w, dir2, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    let bridge = host_connects::CommaBridge::new()
+    let on_change : Channel[Bool] = Channel::new(16)
+    let cfg = match host_connects::find_connect_cfg(w, dir2, "comma", "one", "ws-1", "ws-1") { Ok(c) => c; Err(e) => { err2 = Some(e); return } }
+    scope(w, fn(s : Scope) -> Unit {
+      let br = bridge.clone()
+      spawn(s, fn() -> Unit {
+        while true {
+          match br.rpc_in.recv() {
+            Some(rpc) => match rpc.kind {
+              host_connects::CommaRpcKind::RouterRead(_, task_ref, _, _) => {
+                if task_ref == "ok-1" {
+                  let _ = rpc.reply.send(Ok("{\"messages\":[{\"text\":\"synthetic private message\"}]}"))
+                } else if task_ref == "scope-1" {
+                  let _ = sc_entered.send(true)
+                  let _ = sc_gate.recv()
+                  let _ = rpc.reply.send(Ok("{\"messages\":[{\"text\":\"synthetic private message\"}]}"))
+                } else if task_ref == "stale-err" {
+                  let rep = rpc.reply
+                  spawn(s, fn() -> Unit {
+                    let _ = st_entered.send(true)
+                    let _ = st_gate.recv()
+                    let _ = rep.send(Err("read failed"))
+                  })
+                } else {
+                  let rep = rpc.reply
+                  spawn(s, fn() -> Unit {
+                    let _ = st_entered.send(true)
+                    let _ = st_gate.recv()
+                    let _ = rep.send(Ok("{\"messages\":[{\"text\":\"stale socket private\"}]}"))
+                  })
+                }
+              }
+              _ => { let _ = rpc.reply.send(Ok("{}")) }
+            }
+            None => break
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        // Socket 1: unchanged read + stale read across disconnect
+        let cfd1 = tcp_accept(w, lfd2)
+        if cfd1 < 0 { return }
+        let c1 = E2eWsBuf::new(cfd1)
+        if !e2e_ws_handshake(w, c1) { tcp_close(w, cfd1); return }
+        let _ = e2e_ws_send(w, cfd1, "{\"type\":\"connected\",\"connector_run_id\":\"r1\",\"device_id\":\"d1\"}")
+        let _ = e2e_ws_send(w, cfd1, "{\"id\":\"req-ok\",\"type\":\"request\",\"method\":\"task.read\",\"params\":{\"task\":\"ok-1\"}}")
+        let mut got_ok = false
+        while !host_runtime::cancelled(stop2) && !got_ok {
+          let raw = match e2e_ws_recv(w, c1) { Some(t) => t; None => break }
+          let msg = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+          let id = e2e_jstr(msg, "id")
+          if e2e_jstr(msg, "type") == "request" {
+            let _ = e2e_ws_send(w, cfd1, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{}}")
+          } else if id == "req-ok" {
+            ok_rep.lock().push(raw)
+            ok_rep.unlock()
+            got_ok = true
+          }
+        }
+        let _ = e2e_ws_send(w, cfd1, "{\"id\":\"req-stale\",\"type\":\"request\",\"method\":\"task.read\",\"params\":{\"task\":\"stale-1\"}}")
+        let _ = e2e_ws_send(w, cfd1, "{\"id\":\"req-stale-err\",\"type\":\"request\",\"method\":\"task.read\",\"params\":{\"task\":\"stale-err\"}}")
+        let _ = st_entered.recv()
+        let _ = st_entered.recv()
+        tcp_close(w, cfd1)
+
+        // Socket 2: replacement socket -> release stale ok & err replies (must NOT be sent), then test workspace flip mid-read!
+        let cfd2 = tcp_accept(w, lfd2)
+        if cfd2 < 0 { return }
+        let c2 = E2eWsBuf::new(cfd2)
+        if !e2e_ws_handshake(w, c2) { tcp_close(w, cfd2); return }
+        let _ = e2e_ws_send(w, cfd2, "{\"type\":\"connected\",\"connector_run_id\":\"r2\",\"device_id\":\"d2\"}")
+        let _ = s2_up.send(true)
+        let _ = st_gate.send(true)
+        let _ = st_gate.send(true)
+        let _ = e2e_ws_send(w, cfd2, "{\"id\":\"req-scope\",\"type\":\"request\",\"method\":\"task.read\",\"params\":{\"task\":\"scope-1\"}}")
+        while !host_runtime::cancelled(stop2) {
+          let raw = match e2e_ws_recv(w, c2) { Some(t) => t; None => break }
+          let msg = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+          let id = e2e_jstr(msg, "id")
+          if e2e_jstr(msg, "type") == "request" {
+            let _ = e2e_ws_send(w, cfd2, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{}}")
+          } else if id == "req-scope" {
+            sc_rep.lock().push(raw)
+            sc_rep.unlock()
+            break
+          } else {
+            s2_rep.lock().push(raw)
+            s2_rep.unlock()
+          }
+        }
+        tcp_close(w, cfd2)
+      })
+      let h = connects.clone()
+      let bw = bridge.clone()
+      spawn(s, fn() -> Unit {
+        host_connects::run_comma_worker(w, dir2, move cfg, host_connects::CommaHostInfo::default(), move h, move bw, on_change, stop2)
+      })
+      let _ = s2_up.recv()
+      let _ = sc_entered.recv()
+      e2e_write_cloud(dir2, "ws-2")
+      let _ = sc_gate.send(true)
+      let mut waited = 0
+      while waited < 400 {
+        let n = sc_rep.lock().length()
+        sc_rep.unlock()
+        if n > 0 { break }
+        sleep_ms(w, 10)
+        waited = waited + 1
+      }
+      host_runtime::cancel(stop2)
+      bridge.rpc_in.close()
+      tcp_close(w, lfd2)
+    })
+  })
+  match wc2 { Err(e) => return Err(e); Ok(_) => () }
+  match err2 { Some(e) => return Err(e); None => () }
+  let oks = ok_rep.lock()
+  let ok_good = oks.length() == 1 && oks[0].contains("\"type\":\"response\"") && oks[0].contains("synthetic private message")
+  ok_rep.unlock()
+  if !ok_good { return Err("comma-surface-scope: unchanged task.read failed") }
+  let scs = sc_rep.lock()
+  let sc_good = scs.length() == 1 && scs[0].contains("\"type\":\"error\"") && !scs[0].contains("synthetic private message")
+  sc_rep.unlock()
+  if !sc_good { return Err("comma-surface-scope: workspace-changed task.read leaked or did not error") }
+  let s2s = s2_rep.lock()
+  let mut stale_leaked = false
+  for r in s2s { if r.contains("stale socket private") || r.contains("req-stale") || r.contains("read failed") { stale_leaked = true } }
+  s2_rep.unlock()
+  if stale_leaked { return Err("comma-surface-scope: old socket reply leaked to replacement socket") }
+  test_comma_ws_wave6_parity(w, base)
+}

@@ -117,6 +117,7 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
     },
   },
   net: LIVE,
+  hubNet: LIVE,
   way: LIVE,
   threads: LIVE,
   thread: LIVE,
@@ -135,11 +136,13 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   adminOverview: SENSITIVE,
   adminRelays: SENSITIVE,
   adminHubLoad: SENSITIVE,
+  adminClientMetrics: SENSITIVE,
   chats: HOME_LASTING,
   projects: viewKept(8),
   project: viewKept(16),
   tags: viewKept(8),
   chatRow: viewKept(32),
+  chatWatch: { retention: "live", unseen: true },
   stations: LASTING,
   station: viewKept(16),
   stationPart: {
@@ -160,6 +163,7 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   profiles: LASTING,
   profile: viewKept(16),
   profilesOverview: { retention: "swr", keep: 4, showKept: true, lazyWhenIdle: true, topicPolicy: true },
+  modelCache: { retention: "swr", keep: 4, showKept: true, lazyWhenIdle: true, topicPolicy: true },
   connects: LASTING,
   connect: viewKept(16),
   connectCandidates: viewKept(8),
@@ -167,6 +171,7 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   history: LIVE,
   agentCard: viewKept(16),
   stationNet: LASTING,
+  hub: LASTING,
   stationDiag: LIVE,
   status: LIVE,
   notices: LIVE,
@@ -176,19 +181,19 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   notify: { retention: "live", unseen: true },
   chatSearch: { retention: "live", askedByWords: true },
   archivedRows: LIVE,
-  archive: LASTING,
+  archive: { ...LASTING, lazyWhenIdle: true },
   search: { retention: "live", askedByWords: true },
   stationSearch: { retention: "live", askedByWords: true },
   linkPreview: LIVE,
   filePeek: LIVE,
   messagePeek: LIVE,
   chatPeek: LIVE,
-  newChat: LIVE,
+  newChat: { ...LIVE, lazyWhenIdle: true },
   preset: LIVE,
   otherPresets: viewKeptPolicy(8),
   boardDrafts: LIVE,
   shareIn: LIVE,
-  pick: viewKept(12),
+  pick: { ...viewKept(12), lazyWhenIdle: true },
   chatJobs: viewKept(16),
   chatLetters: LIVE,
   chatFeedback: { retention: "delta", keep: 8, topicPolicy: true },
@@ -200,10 +205,10 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   stationUsage: LIVE,
   stationWorkload: LIVE,
   stationRates: LIVE,
-  usage: LASTING,
-  usageWorkload: viewKeptPolicy(8),
-  agentRates: viewKept(4),
-  fleet: LIVE,
+  usage: { ...LASTING, lazyWhenIdle: true },
+  usageWorkload: { ...viewKeptPolicy(8), lazyWhenIdle: true },
+  agentRates: { ...viewKept(4), lazyWhenIdle: true },
+  fleet: { ...LIVE, lazyWhenIdle: true },
   stationUpdates: LASTING,
   settings: LIVE,
   stationResources: LIVE,
@@ -237,9 +242,14 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   screenCard: LIVE,
   terminalCard: LIVE,
   lockDraft: SENSITIVE,
+  // (what it says is only that it is shown: let go of as nothing shows it, never kept, so a page closed is no longer
+  // a decision shown, views/lock.ts `backgroundRead`)
+  lockLive: LIVE,
   lockPrompts: SENSITIVE,
   vaults: SENSITIVE,
   passwords: SENSITIVE,
+  plugins: SENSITIVE,
+  plugin: SENSITIVE,
   vaultItems: SENSITIVE,
   driveTransfers: { retention: "live", unseen: true },
   driveBrowse: LIVE,
@@ -271,6 +281,11 @@ export const DEVICE_GLOBAL_TOPIC_SET: ReadonlySet<string> = new Set(DEVICE_GLOBA
 
 export function isKnownTopic(name: string): name is TopicName {
   return Object.hasOwn(TOPICS, name);
+}
+
+/** The web operator console's topics are released when their last view leaves. */
+export function isAdminTopic(name: string): boolean {
+  return name.startsWith("admin") && isKnownTopic(name);
 }
 
 export function topicsWhere(predicate: (policy: TopicPolicy, name: TopicName) => boolean): ReadonlySet<TopicName> {

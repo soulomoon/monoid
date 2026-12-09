@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import collections
 import json
+import os
 import posixpath
 import re
 from pathlib import Path
@@ -29,6 +30,11 @@ LEDGER_DIRS = (
     "pion/station-host/scripts/parity_audit_lib",
     "pion/station-host/tests",
 )
+BLACKBOX_MANIFEST_REL = "pion/station-host/e2e/blackbox-suites.json"
+BLACKBOX_MANIFEST_STATUSES = ("ported_new", "partial")
+BLACKBOX_RUNNER_E2E_DIR = "pion/station-host/tests/e2e"
+BLACKBOX_PRESERVED_STATUSES = frozenset({"ported_new", "covered_existing", "node_only"})
+BLACKBOX_UPGRADEABLE_STATUSES = frozenset({"partial", "deferred_gap", "deferred_parity4"})
 
 _NOT_LAUNCH = re.compile(r"^(?:assert\w*|ok|equal|notEqual|strictEqual|deepEqual|notStrictEqual|existsSync|statSync|String|skip|log|warn|error|basename|dirname|join|resolve|t\.skip|JSON\.stringify)$")
 
@@ -287,15 +293,297 @@ def _parse_pion_ref(item: Any) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _is_runner_executed_blackbox_suite(sf_rel: str) -> bool:
+    """Matches `pion/station-host/tests/run-node-http-blackbox.mjs`: direct `blackbox-http-*.test.ts` files under
+    `pion/station-host/tests/e2e`."""
+    p = Path(sf_rel)
+    return (
+        p.parent.as_posix() == BLACKBOX_RUNNER_E2E_DIR
+        and p.name.startswith("blackbox-http-")
+        and p.name.endswith(".test.ts")
+    )
+
+
+def _extract_manifest_entries(data: Any, fname: str, errors: list[str]) -> list[dict[str, Any]]:
+    raw: Any = None
+    if isinstance(data, list):
+        raw = data
+    elif isinstance(data, dict):
+        raw = data.get("suites")
+        if raw is None:
+            raw = data.get("entries")
+    if not isinstance(raw, list):
+        errors.append(f"{fname}: expected top-level list or dict with 'suites'/'entries' list")
+        return []
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            errors.append(f"{fname}[{i}]: expected entry object, got {type(item).__name__}")
+            continue
+        out.append(item)
+    return out
+
+
+def _has_symlink_component(repo: Path, rel_path: str) -> bool:
+    """Return True if any path segment under `repo` leading to (or including) `rel_path` is a symlink."""
+    cur = repo
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _merge_missing_assertions(base: list[str], overlay: list[str], resolved: set[str] | None = None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in base:
+        if resolved and item in resolved:
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    for item in overlay:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _apply_blackbox_manifest(
+    repo: Path,
+    manifest_path: Path,
+    valid_node_tests: set[str],
+    entries_by_test: dict[str, dict[str, Any]],
+    declared_names_fn: Any,
+    errors: list[str],
+    auto_preserved_statuses: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Overlay optional `pion/station-host/e2e/blackbox-suites.json` onto `entries_by_test` with anti-spoof checks."""
+    mf_name = rel(repo, manifest_path)
+    raw = read_text(manifest_path)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        errors.append(f"{mf_name}: invalid JSON ({exc})")
+        return {"file": mf_name, "entries": 0, "upgraded": 0}
+
+    entries = _extract_manifest_entries(data, mf_name, errors)
+    seen_manifest: set[str] = set()
+    upgraded = 0
+    runner_dir = repo / BLACKBOX_RUNNER_E2E_DIR
+    runner_real = runner_dir.resolve()
+    station_test_real = (repo / "station" / "test").resolve()
+    preserved_auto = auto_preserved_statuses or {}
+
+    for idx, e in enumerate(entries):
+        entry_ok = True
+        ts_raw = e.get("ts_file")
+        if not isinstance(ts_raw, str) or not ts_raw.strip():
+            errors.append(f"{mf_name}[{idx}]: missing ts_file")
+            continue
+        ts_clean = ts_raw.strip()
+        ts_path = ts_clean if ts_clean.startswith("station/test/") else f"station/test/{ts_clean}"
+        if ts_path in seen_manifest:
+            errors.append(f"{mf_name}: duplicate ts_file {ts_path} in blackbox manifest")
+            entry_ok = False
+        else:
+            seen_manifest.add(ts_path)
+        if ts_path not in valid_node_tests:
+            errors.append(f"{mf_name}: ts_file {ts_path} does not exist in station/test/*.test.ts")
+            entry_ok = False
+
+        status = e.get("status", "")
+        if not isinstance(status, str) or status not in BLACKBOX_MANIFEST_STATUSES:
+            errors.append(f"{mf_name}: {ts_path} has invalid status {status!r} (expected one of {list(BLACKBOX_MANIFEST_STATUSES)})")
+            entry_ok = False
+
+        missing_assertions_raw = e.get("missing_assertions")
+        missing_assertions: list[str] = []
+        resolved_missing_raw = e.get("resolved_missing_assertions")
+        resolved_missing: list[str] = []
+        if status == "partial":
+            if (
+                not isinstance(missing_assertions_raw, list)
+                or not missing_assertions_raw
+                or not all(isinstance(x, str) and x.strip() for x in missing_assertions_raw)
+            ):
+                errors.append(f"{mf_name}: {ts_path} with status 'partial' must include non-empty string list missing_assertions")
+                entry_ok = False
+            else:
+                missing_assertions = [x.strip() for x in missing_assertions_raw]
+            if resolved_missing_raw is not None:
+                if (
+                    not isinstance(resolved_missing_raw, list)
+                    or not all(isinstance(x, str) and x.strip() for x in resolved_missing_raw)
+                ):
+                    errors.append(f"{mf_name}: {ts_path} resolved_missing_assertions must be a list of non-empty strings")
+                    entry_ok = False
+                else:
+                    resolved_missing = [x.strip() for x in resolved_missing_raw]
+        elif status == "ported_new" and missing_assertions_raw is not None:
+            if not isinstance(missing_assertions_raw, list) or len(missing_assertions_raw) > 0:
+                errors.append(f"{mf_name}: {ts_path} with status 'ported_new' cannot have non-empty missing_assertions")
+                entry_ok = False
+
+        sf_raw = e.get("suite_file")
+        sf_rel = ""
+        target: Path | None = None
+        if not isinstance(sf_raw, str) or not sf_raw.strip():
+            errors.append(f"{mf_name}: {ts_path} missing suite_file")
+            entry_ok = False
+        else:
+            sf_clean = sf_raw.strip()
+            if ".." in Path(sf_clean).parts or sf_clean.startswith("/"):
+                errors.append(f"{mf_name}: {ts_path} has non-canonical suite_file path {sf_clean}")
+                entry_ok = False
+            else:
+                sf_rel = posixpath.normpath(sf_clean)
+                if not _is_runner_executed_blackbox_suite(sf_rel):
+                    errors.append(
+                        f"{mf_name}: {ts_path} cites suite_file {sf_rel} not executed by run-node-http-blackbox.mjs "
+                        f"(expected {BLACKBOX_RUNNER_E2E_DIR}/blackbox-http-*.test.ts)"
+                    )
+                    entry_ok = False
+                else:
+                    cand = repo / sf_rel
+                    if _has_symlink_component(repo, sf_rel):
+                        errors.append(f"{mf_name}: {ts_path} cites symlinked suite_file path {sf_rel}")
+                        entry_ok = False
+                    elif not cand.is_file():
+                        errors.append(f"{mf_name}: {ts_path} cites missing suite_file {sf_rel}")
+                        entry_ok = False
+                    else:
+                        cand_real = cand.resolve()
+                        ts_target = repo / ts_path
+                        same_as_ts = ts_target.is_file() and os.path.samefile(cand_real, ts_target)
+                        if (
+                            cand_real.parent != runner_real
+                            or cand_real == station_test_real
+                            or station_test_real in cand_real.parents
+                            or same_as_ts
+                        ):
+                            errors.append(
+                                f"{mf_name}: {ts_path} suite_file {sf_rel} resolves outside {BLACKBOX_RUNNER_E2E_DIR} "
+                                f"or aliases station/test"
+                            )
+                            entry_ok = False
+                        else:
+                            target = cand
+
+        cited_names: list[str] = []
+        has_suite_name = "suite_name" in e and e["suite_name"] is not None
+        has_test_names = "test_names" in e and e["test_names"] is not None
+        if has_suite_name:
+            sn = e["suite_name"]
+            if not isinstance(sn, str) or not sn.strip():
+                errors.append(f"{mf_name}: {ts_path} suite_name must be a non-empty string")
+                entry_ok = False
+            else:
+                cited_names.append(sn.strip())
+        if has_test_names:
+            tns = e["test_names"]
+            if not isinstance(tns, list) or not tns or not all(isinstance(x, str) and x.strip() for x in tns):
+                errors.append(f"{mf_name}: {ts_path} test_names must be a non-empty list of non-empty strings")
+                entry_ok = False
+            else:
+                for x in tns:
+                    xs = x.strip()
+                    if xs not in cited_names:
+                        cited_names.append(xs)
+        if not has_suite_name and not has_test_names:
+            errors.append(f"{mf_name}: {ts_path} must declare suite_name and/or test_names")
+            entry_ok = False
+
+        if target is not None and cited_names:
+            declared = declared_names_fn(target)
+            for tn in cited_names:
+                if tn not in declared:
+                    errors.append(f"{mf_name}: {ts_path} cites missing test {tn!r} in {sf_rel}")
+                    entry_ok = False
+
+        if not entry_ok:
+            continue
+
+        existing = entries_by_test.get(ts_path)
+        if existing is not None:
+            orig_status = existing["status"]
+            if orig_status in BLACKBOX_PRESERVED_STATUSES:
+                if status == "partial" and orig_status != "ported_new":
+                    errors.append(f"{mf_name}: {ts_path} cannot downgrade existing status {orig_status!r} to 'partial'")
+                    continue
+                suites_list = existing.setdefault("blackbox_suites", [])
+                if sf_rel not in suites_list:
+                    suites_list.append(sf_rel)
+                existing["pion_refs_count"] = existing.get("pion_refs_count", 0) + len(cited_names)
+            elif orig_status in BLACKBOX_UPGRADEABLE_STATUSES:
+                base_missing = list(existing.get("missing_assertions") or [])
+                if status == "partial" and resolved_missing:
+                    unknown_resolved = [x for x in resolved_missing if x not in base_missing]
+                    if unknown_resolved:
+                        errors.append(
+                            f"{mf_name}: {ts_path} resolved_missing_assertions cites item(s) absent from base ledger: {unknown_resolved}"
+                        )
+                        continue
+                suites_list = existing.setdefault("blackbox_suites", [])
+                if sf_rel not in suites_list:
+                    suites_list.append(sf_rel)
+                existing["pion_refs_count"] = existing.get("pion_refs_count", 0) + len(cited_names)
+                existing["manifest"] = mf_name
+                if status == "ported_new":
+                    existing["status"] = "ported_new"
+                    existing["upgraded_from"] = orig_status
+                    existing["missing_assertions"] = []
+                    upgraded += 1
+                else:
+                    existing["status"] = "partial"
+                    existing["missing_assertions"] = _merge_missing_assertions(
+                        base_missing, missing_assertions, set(resolved_missing) if resolved_missing else None
+                    )
+        else:
+            if status == "partial" and resolved_missing:
+                errors.append(
+                    f"{mf_name}: {ts_path} resolved_missing_assertions cites item(s) absent from base ledger: {resolved_missing}"
+                )
+                continue
+            auto_orig = preserved_auto.get(ts_path)
+            if auto_orig in BLACKBOX_PRESERVED_STATUSES:
+                if status == "partial":
+                    errors.append(
+                        f"{mf_name}: {ts_path} cannot downgrade auto-classified status {auto_orig!r} to 'partial'"
+                    )
+                    continue
+                entries_by_test[ts_path] = {
+                    "status": auto_orig,
+                    "ledger": mf_name,
+                    "pion_refs_count": len(cited_names),
+                    "blackbox_suites": [sf_rel],
+                }
+                continue
+            new_entry: dict[str, Any] = {
+                "status": status,
+                "ledger": mf_name,
+                "pion_refs_count": len(cited_names),
+                "blackbox_suites": [sf_rel],
+            }
+            if status == "partial":
+                new_entry["missing_assertions"] = list(missing_assertions)
+            entries_by_test[ts_path] = new_entry
+
+    return {"file": mf_name, "entries": len(entries), "upgraded": upgraded}
+
+
 def validate_ledgers(
     repo: Path,
     valid_node_tests: set[str],
     ledger_files: list[Path] | None = None,
     pion_covered_node_tests: set[str] | None = None,
+    blackbox_manifest: Path | None = None,
+    auto_preserved_statuses: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Machine-check all `test_coverage_*.json` ledgers: <= 800 lines, no duplicate node_test, every node_test exists
-    in `station/test/*.test.ts`, and every cited `pion_ref` (file + test name) exists in the repo and is not a
-    Node-only self-citation."""
+    """Machine-check all `test_coverage_*.json` ledgers (<= 800 lines, no duplicate node_test, every node_test exists
+    in `station/test/*.test.ts`, and every cited `pion_ref` exists in the repo and is not a Node-only self-citation),
+    then overlay optional `pion/station-host/e2e/blackbox-suites.json`."""
     files = discover_ledger_files(repo) if ledger_files is None else ledger_files
     errors: list[str] = []
     seen_tests: dict[str, str] = {}
@@ -401,16 +689,39 @@ def validate_ledgers(
                 elif not declared:
                     errors.append(f"{fname}: {ts_path} cites {pf} which declares no tests")
             if ts_path not in entries_by_test and status in LEDGER_STATUSES:
-                entries_by_test[ts_path] = {"status": status, "ledger": fname, "pion_refs_count": len(refs)}
+                entry: dict[str, Any] = {"status": status, "ledger": fname, "pion_refs_count": len(refs)}
+                if status in BLACKBOX_UPGRADEABLE_STATUSES:
+                    raw_ma = e.get("missing_assertions")
+                    if isinstance(raw_ma, list):
+                        base_ma = [x.strip() for x in raw_ma if isinstance(x, str) and x.strip()]
+                        if base_ma:
+                            entry["missing_assertions"] = base_ma
+                entries_by_test[ts_path] = entry
+
+    manifest_path = (repo / BLACKBOX_MANIFEST_REL) if blackbox_manifest is None else blackbox_manifest
+    manifest_summary: dict[str, Any] | None = None
+    if manifest_path.is_file():
+        manifest_summary = _apply_blackbox_manifest(
+            repo,
+            manifest_path,
+            valid_node_tests,
+            entries_by_test,
+            _declared_names,
+            errors,
+            auto_preserved_statuses=auto_preserved_statuses,
+        )
 
     by_status = {st: sum(1 for v in entries_by_test.values() if v["status"] == st) for st in LEDGER_STATUSES}
-    return {
+    res: dict[str, Any] = {
         "files": file_summaries,
         "total_entries": len(entries_by_test),
         "by_status": by_status,
         "errors": errors,
         "entries_by_test": entries_by_test,
     }
+    if manifest_summary is not None:
+        res["blackbox_manifest"] = manifest_summary
+    return res
 
 
 def audit_station_tests(repo: Path) -> dict[str, Any]:
@@ -421,7 +732,18 @@ def audit_station_tests(repo: Path) -> dict[str, Any]:
     rows = [classify(p.name, read_text(p), resolvers, e2e) for p in tests]
     valid_paths = {r["path"] for r in rows}
     pion_covered = {r["path"] for r in rows if r["sub_status"] in ("already_runs_pion_bin", "runs_pion_reader_bin")}
-    ledger = validate_ledgers(repo, valid_paths, pion_covered_node_tests=pion_covered)
+    auto_preserved: dict[str, str] = {}
+    for r in rows:
+        if r["pion_status"] == "ALREADY_COVERED_ON_PION":
+            auto_preserved[r["path"]] = "covered_existing"
+        elif r["pion_status"] == "NODE_ONLY":
+            auto_preserved[r["path"]] = "node_only"
+    ledger = validate_ledgers(
+        repo,
+        valid_paths,
+        pion_covered_node_tests=pion_covered,
+        auto_preserved_statuses=auto_preserved,
+    )
     by_test = ledger.pop("entries_by_test")
     bucket_counts: dict[str, int] = {b: 0 for b in BURNDOWN_BUCKETS}
     for r in rows:
@@ -430,6 +752,10 @@ def audit_station_tests(repo: Path) -> dict[str, Any]:
             bucket = le["status"]
             r["ledger_status"] = le["status"]
             r["ledger_file"] = le["ledger"]
+            if le.get("blackbox_suites"):
+                r["blackbox_suites"] = le["blackbox_suites"]
+            if le["status"] == "partial" and le.get("missing_assertions"):
+                r["missing_assertions"] = le["missing_assertions"]
         elif r["pion_status"] == "ALREADY_COVERED_ON_PION":
             bucket = "covered_existing"
         elif r["pion_status"] == "NODE_ONLY":

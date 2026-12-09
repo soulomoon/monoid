@@ -14,6 +14,7 @@ import "views"
 
 struct RuntimeSub {
   id : Int64
+  mut opening : Option[ChatOpeningTrace]
   topic : protocol::Topic
   keyed : Bool
   mut last_val : Option[base_codec::Json]
@@ -21,6 +22,8 @@ struct RuntimeSub {
   mut walks : protocol::DiffWork
   // the refusal last said of it (its code and words), so one that did not change is not said again
   mut last_err : Option[String]
+  mut unseen_change : Bool
+  mut kept_token : Option[String]
   // the `authGen` / `vaultGen` its `last_val` went under (`store.ts` `Entry.authGen` / `vaultGen`), so a `from` of
   // it held under others is not taken (`#firstFrom`)
   mut auth_gen : Int64
@@ -36,6 +39,17 @@ struct DesiredMeshStation {
   relays : Array[String]
 }
 
+struct AccountRoutes {
+  transports : Array[sync::MeshStationTransport]
+  hub : Option[sync::HubClientPool]
+  mesh : Option[sync::StationMesh]
+}
+
+struct SignOutRoutes {
+  mut pending : Int
+  mut detached : Option[AccountRoutes]
+}
+
 struct RuntimeSession {
   device_writes : DeviceWrites
   dir : String
@@ -46,22 +60,26 @@ struct RuntimeSession {
   /// Every database the session holds open, one a signed-in account and the signed-out one (`account_pool.pion`).
   pool : AccountDbPool
   core : sync::ClientCore
+  telemetry : ClientTelemetry
+  mut startup_trace : Option[ClientStartupTrace]
   refresh_coord : sync::AccountRefreshCoordinator
   accounts : Array[AccountInfo]
   prefs : Map[String, base_codec::Json]
+  prefs_unread : Array[Bool]
+  prefs_pending_calls : Array[(RuntimeSession, protocol::CoreRequest, Bool)]
+  prefs_reread_in_flight : Array[Bool]
+  prefs_reread_gen : Array[Int]
   station_online : Map[String, Bool]
   runtime_subs : Array[RuntimeSub]
-  kept_vals : Map[String, base_codec::Json]
-  kept_topics : Map[String, protocol::Topic]
-  kept_order : Array[String]
   md_stores : Map[String, store::MdStore]
   mesh_transports : Map[String, sync::MeshStationTransport]
+  sign_out_routes : Map[Int64, SignOutRoutes]
   mut hub_pool : Option[sync::HubClientPool]
-  /// The one mesh every station's transport is on (`mesh-wire.ts` `meshWire`, `mesh_attach.pion`), made as the first is
-  /// attached; closed only as the session stops or its ephemeral caches are let go of, never by a station's transport.
-  mut station_mesh : Option[sync::StationMesh]
-  // which of them is the session's now (a pairing endpoint's streams taken only while theirs is)
-  mut station_mesh_gen : Int
+  /// Every account signed in here and what the device holds once for them, shared by each account's slot
+  /// (`account_slots.pion`): among it the one mesh every station's transport is on (`mesh-wire.ts` `meshWire`,
+  /// `mesh_attach.pion`), made as the first is attached; closed only as the session stops or the last account's
+  /// ephemeral caches are let go of, never by a station's transport.
+  slots : SlotSet
   desired_mesh_stations : Map[String, DesiredMeshStation]
   /// The stations linked because the cloud lists them (`station_autodial.pion`), by what they were dialled
   /// with; `station.connect`'s are in `desired_mesh_stations` instead.
@@ -71,13 +89,18 @@ struct RuntimeSession {
   autodial_waiting : Map[String, Int]
   mut autodial_wait_turn : Int
   /// The workspaces whose `/v1/workspaces/<ws>` is being read after a `/v1/me`, as `<session_gen>|<ws>` (`station_autodial.pion`).
-  ws_detail_inflight : Map[String, Bool]
+  // the reads of each workspace's view out, by `<session gen>|<ws>`: each its sequence (`next_cloud_seq`)
+  ws_detail_inflight : Map[String, Array[Int64]]
+  /// The workspaces whose `/v1/workspaces/<ws>` committed fresh in this session, as `<session_gen>|<ws>` (`station_autodial.pion`).
+  ws_detail_fetched : Map[String, Bool]
   /// The workspaces read again of the cloud (`trigger_workspace_confirm_fetch`), each with who waits for its end.
   inflight_ws_confirm : Map[String, Array[() -> Unit]]
   pending_live_ws_replay_seq : Map[String, Int64]
   ws_confirm_401_rotated_count : Map[String, Int]
   ws_confirm_401_inflight_gen : Map[String, Int64]
   ws_confirm_401_transient_count : Map[String, Int]
+  ws_confirm_retry_attempt : Map[String, Int]
+  ws_confirm_retry_pending : Map[String, Bool]
   rejected_tuples_in_memory : Map[String, (String, String)]
   mut comma : Option[CommaProvider]
   mut cloud : Option[sync::CloudSync]
@@ -106,9 +129,112 @@ struct RuntimeSession {
   mut wakes : Int
   // what this run read of each account's sign-ins, by its sub (login_sessions.pion)
   login_sessions : Map[String, LoginSessionsRead]
+  // `(sub + ":" + ws_id)` whose disk `cred:<ws>` deletion/overwrite failed; survives `account.switch` A -> B -> A.
+  cred_disk_delete_failed : Map[String, Bool]
 }
 
-let g_session : Array[Option[RuntimeSession]] = [None]
+struct WorkerRoot {
+  mut session : Option[RuntimeSession]
+  secure_waiting : Map[Int64, SecureCall]
+  mut secure_next : Int64
+  mut shadow_saying : Bool
+  mut shadow_holding : Bool
+  shadow_held : Map[String, Bool]
+}
+
+extern "C" fn pion_core_worker_root_has() -> Int
+extern "C" fn pion_core_worker_root_set_from(slot_ptr : Ptr) -> Unit
+extern "C" fn pion_core_worker_root_read_into(slot_ptr : Ptr) -> Int
+extern "C" fn pion_core_worker_root_clear() -> Unit
+extern "C" fn pion_core_slot_owner_tid(slot_ptr : Ptr) -> Int64
+extern "C" fn pion_core_slot_is_frozen(slot_ptr : Ptr) -> Int
+extern "C" fn pion_core_cur_tid() -> Int64
+
+fn new_worker_root() -> WorkerRoot {
+  WorkerRoot::{
+    session: None,
+    secure_waiting: Map::new(),
+    secure_next: 0L,
+    shadow_saying: false,
+    shadow_holding: false,
+    shadow_held: Map::new(),
+  }
+}
+
+// Read-only sentinel used only to seed the 1-slot local transfer array before C overwrites it.
+let s_empty_worker_root : WorkerRoot = new_worker_root()
+
+fn worker_root_opt() -> Option[WorkerRoot] {
+  if pion_core_worker_root_has() != 0 {
+    let slot : Array[WorkerRoot] = [s_empty_worker_root]
+    let ok = pion_core_worker_root_read_into(array_data_ptr(slot))
+    if ok != 0 { Some(slot[0]) } else { None }
+  } else {
+    None
+  }
+}
+
+fn ensure_worker_root() -> WorkerRoot {
+  match worker_root_opt() {
+    Some(r) => r
+    None => {
+      let r = new_worker_root()
+      let slot : Array[WorkerRoot] = [r]
+      pion_core_worker_root_set_from(array_data_ptr(slot))
+      let _ = slot.length()
+      r
+    }
+  }
+}
+
+fn session_owner_tid(sess : RuntimeSession) -> Int64 {
+  let slot : Array[RuntimeSession] = [sess]
+  let tid = pion_core_slot_owner_tid(array_data_ptr(slot))
+  let _ = slot.length()
+  tid
+}
+
+fn session_is_frozen(sess : RuntimeSession) -> Bool {
+  let slot : Array[RuntimeSession] = [sess]
+  let frozen = pion_core_slot_is_frozen(array_data_ptr(slot))
+  let _ = slot.length()
+  frozen != 0
+}
+
+fn current_session() -> Option[RuntimeSession] {
+  match worker_root_opt() {
+    Some(r) => r.session
+    None => None
+  }
+}
+
+fn set_current_session(sess : Option[RuntimeSession]) -> Unit {
+  match sess {
+    Some(_) => {
+      let r = ensure_worker_root()
+      r.session = sess
+    }
+    None => match worker_root_opt() {
+      Some(r) => r.session = None
+      None => ()
+    }
+  }
+}
+
+fn clear_worker_root() -> Unit {
+  match worker_root_opt() {
+    Some(r) => {
+      r.session = None
+      r.secure_waiting.clear()
+      r.shadow_saying = false
+      r.shadow_holding = false
+      r.shadow_held.clear()
+    }
+    None => ()
+  }
+  pion_core_worker_root_clear()
+}
+
 let g_last_device_conn_seq : Array[Int64] = [0L]
 let g_last_conn_seq_persist_err : Array[Option[String]] = [None]
 
@@ -148,7 +274,12 @@ fn effect_err_msg(e : effect::EffectError) -> String {
   }
 }
 
+extern "C" fn pion_core_e2e_use_mesh() -> Int
+
 fn is_loopback_http_url(url : String) -> Bool {
+  if pion_core_e2e_use_mesh() != 0 {
+    return false
+  }
   url.starts_with("http://127.0.0.1:") ||
   url.starts_with("http://127.0.0.1/") ||
   url.starts_with("http://localhost:") ||
@@ -170,22 +301,97 @@ fn flush_session_md_stores(sess : RuntimeSession) -> Unit {
   }
 }
 
+fn take_account_routes(sess : RuntimeSession) -> AccountRoutes {
+  let transports : Array[sync::MeshStationTransport] = []
+  for addr in sess.mesh_transports.keys() {
+    transports.push(sess.mesh_transports[addr])
+  }
+  sess.mesh_transports.clear()
+  // (the stations' one mesh is the device's: let go of with the last account's routes alone, the primary's, never by a
+  // slot let go of beside it, which no longer counts itself among the slots and would take the mesh the primary runs on)
+  let mesh = if !is_primary_slot(sess) || all_slots(sess).length() > 1 { None } else { take_station_mesh(sess) }
+  AccountRoutes::{ transports, hub: take_hub_pool(sess), mesh }
+}
+
+fn AccountRoutes::close(self : AccountRoutes) -> Unit {
+  for tr in self.transports {
+    tr.close_k(fn(_ : effect::Exit[Unit]) -> Unit {})
+  }
+  if self.hub is Some(hub) { hub.close() }
+  if self.mesh is Some(mesh) { mesh.close_k(fn(_ : effect::Exit[Unit]) -> Unit {}) }
+}
+
+fn close_sign_out_routes(sess : RuntimeSession, epoch : Int64) -> Unit {
+  if sess.sign_out_routes.get(epoch) is Some(entry) {
+    sess.sign_out_routes.remove(epoch)
+    if entry.detached is Some(routes) {
+      entry.detached = None
+      routes.close()
+    }
+  }
+  slot_left(sess)
+}
+
+/// A slot let go of whose last withdrawal's routes closed no longer held among those leaving (`retire_slot`): nothing
+/// of it kept past its last answer.
+fn slot_left(sess : RuntimeSession) -> Unit {
+  if !sess.stopped || sess.sign_out_routes.keys().length() > 0 {
+    return
+  }
+  let leaving = sess.slots.leaving
+  if !slots_contain(leaving, sess) {
+    return
+  }
+  let kept : Array[RuntimeSession] = []
+  for s in leaving {
+    if !physical_equal(s, sess) {
+      kept.push(s)
+    }
+  }
+  leaving.clear()
+  for s in kept {
+    leaving.push(s)
+  }
+}
+
+/// A withdrawal captures the mounted transports before its first storage read.
+/// Multiple sign-outs for the same mount share its routes until the last withdrawal finishes.
+fn withdraw_sign_out_k(sess : RuntimeSession, sub : String, k : () -> Unit) -> Unit {
+  if sess.core.db_account_sub != Some(sub) {
+    sess.core.prereg_withdraw_k(sub, k)
+    return
+  }
+  let epoch = sess.core.account_epoch
+  let entry = match sess.sign_out_routes.get(epoch) {
+    Some(entry) => entry
+    None => {
+      let entry = SignOutRoutes::{ pending: 0, detached: None }
+      sess.sign_out_routes.set(epoch, entry)
+      entry
+    }
+  }
+  entry.pending += 1
+  sess.core.prereg_withdraw_k(sub, fn() -> Unit {
+    entry.pending -= 1
+    if entry.pending == 0 { close_sign_out_routes(sess, epoch) }
+    k()
+  })
+}
+
+fn retire_sign_out_routes(sess : RuntimeSession) -> Unit {
+  if sess.sign_out_routes.get(sess.core.account_epoch) is Some(entry) {
+    entry.detached = Some(take_account_routes(sess))
+  }
+}
+
 fn clear_runtime_ephemeral_caches(sess : RuntimeSession) -> Unit {
   // (approving face to face is the account's: its try given up, the new devices showing its code let go)
   sess.core.pair_let_go()
-  let mkeys = sess.mesh_transports.keys()
-  for i in 0..<mkeys.length() {
-    match sess.mesh_transports.get(mkeys[i]) {
-      Some(ctrl) => ctrl.close_k(fn(_ : effect::Exit[Unit]) -> Unit {})
-      None => ()
-    }
-  }
-  sess.mesh_transports.clear()
-  clear_hub_pool(sess)
-  close_station_mesh(sess)
+  take_account_routes(sess).close()
   sess.autodialed.clear()
   autodial_waits_let_go(sess)
   sess.ws_detail_inflight.clear()
+  sess.ws_detail_fetched.clear()
   ws_confirm_let_go(sess)
   clear_all_ws_confirm_401_state(sess)
   let mdks = sess.md_stores.keys()
@@ -197,9 +403,11 @@ fn clear_runtime_ephemeral_caches(sess : RuntimeSession) -> Unit {
   }
   sess.md_stores.clear()
   sess.station_online.clear()
-  kept_purge_where(sess, fn(_ : protocol::Topic) -> Bool { true })
+  sess.core.router.invalidate_kept_where(fn(_ : protocol::Topic) -> Bool { true })
   for i in 0..<sess.runtime_subs.length() {
     sess.runtime_subs[i].last_val = None
+    sess.runtime_subs[i].kept_token = None
+    sess.runtime_subs[i].last_err = None
     sess.runtime_subs[i].source = None
     sess.runtime_subs[i].walks = protocol::DiffWork::new()
     sess.runtime_subs[i].asked = None
@@ -208,9 +416,12 @@ fn clear_runtime_ephemeral_caches(sess : RuntimeSession) -> Unit {
 
 fn bump_runtime_session_gen(sess : RuntimeSession) -> Int64 {
   sess.session_gen += 1L
-  // Retire every old socket. A same-account sign-in can reuse the pool and its attached station wrappers.
+  sess.core.clear_client_spans()
+  sess.telemetry.clear(sess.core.client_trace_generation())
+  // Retire every old socket. A same-account sign-in can reuse the pool and its attached station wrappers, which stay
+  // told of the Hub's presence (`retire`, never `close`).
   match sess.hub_pool {
-    Some(pool) => pool.close()
+    Some(pool) => pool.retire()
     None => ()
   }
   clear_all_ws_confirm_401_state(sess)
@@ -270,7 +481,11 @@ fn is_station_online(sess : RuntimeSession, addr : String) -> Bool {
 /// Stop the session: cancel the startup retry, close every `MeshStationTransport` and `CloudSync`,
 /// stop `ClientCore`, close SQLite and `secure.*`, stop the native shell and release `<dir>/.core.lock`.
 fn stop_runtime_session(sess : RuntimeSession) -> Unit {
+  // (the other accounts' slots first: the device's own is let go of last, by the primary)
+  stop_other_slots(sess)
   sess.stopped = true
+  sess.core.clear_call_wire_gens()
+  sess.startup_trace = None
   match sess.comma { Some(comma) => { sess.comma = None; comma.stop() }; None => () }
   // (approving face to face ends with the session: its connections let go, its endpoint the stations' one mesh)
   sess.core.pair_let_go()
@@ -279,22 +494,16 @@ fn stop_runtime_session(sess : RuntimeSession) -> Unit {
   sess.live_sync_enabled = false
   sess.desired_live_sync = false
   sess.desired_mesh_stations.clear()
-  let mkeys = sess.mesh_transports.keys()
-  for i in 0..<mkeys.length() {
-    let st = mkeys[i]
-    match sess.mesh_transports.get(st) {
-      Some(ctrl) => {
-        sess.core.detach_station_transport(st)
-        ctrl.close_k(fn(_ : effect::Exit[Unit]) -> Unit {})
-      }
-      None => ()
-    }
+  for addr in sess.mesh_transports.keys() {
+    sess.core.detach_station_transport(addr)
   }
-  sess.mesh_transports.clear()
-  clear_hub_pool(sess)
-  close_station_mesh(sess)
+  take_account_routes(sess).close()
+  for epoch in sess.sign_out_routes.keys() {
+    close_sign_out_routes(sess, epoch)
+  }
   sess.autodialed.clear()
   sess.ws_detail_inflight.clear()
+  sess.ws_detail_fetched.clear()
   ws_confirm_let_go(sess)
   clear_all_ws_confirm_401_state(sess)
   match sess.cloud {
@@ -318,7 +527,8 @@ fn stop_runtime_session(sess : RuntimeSession) -> Unit {
   secure_close()
   shell_native::stop()
   pion_core_dir_owner_lock_release(sess.owner_lock_handle)
-  g_session[0] = None
+  sess.slots.primary = None
+  clear_worker_root()
 }
 
 /// Every database the session holds closed as it stops: each account's and the signed-out one, once each, by the
@@ -345,11 +555,15 @@ fn new_runtime_session(
   startup_sync_pending : Bool,
   checked_db : Bool = false,
   device_writes : Option[DeviceWrites] = None,
+  cred_disk_delete_failed : Option[Map[String, Bool]] = None,
+  prefs_unread : Array[Bool] = [false],
 ) -> RuntimeSession {
+  wire_request_wakes(sh)
+  wire_former_chat_places(core, sh)
   let refresh_coord = sync::AccountRefreshCoordinator::new()
   let pool = AccountDbPool::new(dir=dir)
   pool.adopt(core.db_account_sub, db, checked=checked_db)
-  RuntimeSession::{
+  let sess = RuntimeSession::{
     device_writes: match device_writes { Some(w) => w; None => DeviceWrites::new(sh) },
     dir: dir,
     owner_lock_handle: owner_lock,
@@ -357,29 +571,35 @@ fn new_runtime_session(
     db: db,
     pool: pool,
     core: core,
+    telemetry: ClientTelemetry::new(),
+    startup_trace: None,
     refresh_coord: refresh_coord,
     accounts: accounts,
     prefs: prefs_map,
+    prefs_unread: prefs_unread,
+    prefs_pending_calls: [],
+    prefs_reread_in_flight: [false],
+    prefs_reread_gen: [0],
     station_online: Map::new(),
     runtime_subs: [],
-    kept_vals: Map::new(),
-    kept_topics: Map::new(),
-    kept_order: [],
     md_stores: Map::new(),
     mesh_transports: Map::new(),
+    sign_out_routes: Map::new(),
     hub_pool: None,
-    station_mesh: None,
-    station_mesh_gen: 0,
+    slots: SlotSet::new(),
     desired_mesh_stations: Map::new(),
     autodialed: Map::new(),
     autodial_waiting: Map::new(),
     autodial_wait_turn: 0,
     ws_detail_inflight: Map::new(),
+    ws_detail_fetched: Map::new(),
     inflight_ws_confirm: Map::new(),
     pending_live_ws_replay_seq: Map::new(),
     ws_confirm_401_rotated_count: Map::new(),
     ws_confirm_401_inflight_gen: Map::new(),
     ws_confirm_401_transient_count: Map::new(),
+    ws_confirm_retry_attempt: Map::new(),
+    ws_confirm_retry_pending: Map::new(),
     rejected_tuples_in_memory: Map::new(),
     comma: None,
     cloud: cloud_opt,
@@ -403,7 +623,11 @@ fn new_runtime_session(
     device_seed: DeviceSeed::new(),
     wakes: 0,
     login_sessions: Map::new(),
+    cred_disk_delete_failed: match cred_disk_delete_failed { Some(m) => m; None => Map::new() },
   }
+  sess.slots.primary = Some(sess)
+  wire_workspaces_merge(sess)
+  sess
 }
 
 /// The viewer's role in the active workspace as the membership says, `member` when it says none or an unknown one.
@@ -423,7 +647,14 @@ fn persist_accounts_doc(db : sql::Sql, core : sync::ClientCore) -> Unit {
   )
 }
 
-/// Refresh every runtime topic an account mount, switch or sign-out changes.
+/// Refresh every runtime topic an account mount, switch or sign-out changes: with them the device's prefs and the
+/// vaults, which are read of the database mounted, so a sign-out the cloud forced (a `401`, the session gone) that
+/// leaves the signed-out database in its place says them again as a mount does.
 fn emit_account_switch_refresh(sess : RuntimeSession) -> Unit {
   emit_refresh_for(sess, sync::RefreshCause::AccountSwitch)
+  emit_topic_refresh(sess, "prefs")
+  emit_topic_refresh(sess, "vaults")
+  // (the pages of a workspace no account reaches now refused, those one reaches again taken up: `workspaceError` read
+  // again as the accounts change, one running or several)
+  slots_accounts_moved(sess)
 }

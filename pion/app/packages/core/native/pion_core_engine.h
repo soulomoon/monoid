@@ -39,6 +39,7 @@ static inline void pion_mbc_attach_core_api(
     g_pion_core_api_engine.screen_ack = screen_ack_fn;
     g_pion_core_api_engine.auth_scheme = auth_scheme_fn;
     g_pion_core_api_engine.screen_input = screen_input_fn;
+    g_pion_core_api_engine.web_auth_take_pending = NULL;
     pion_mbc_use(&g_pion_core_api_engine);
 }
 

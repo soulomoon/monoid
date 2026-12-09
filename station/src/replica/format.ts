@@ -65,8 +65,9 @@ export function isHex64(s: string): boolean {
 }
 
 function allHex64Keys(obj: Record<string, unknown>): boolean {
-  for (const k in obj) {
-    if (Object.hasOwn(obj, k) && !isHex64(k)) return false;
+  const keys = Object.keys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    if (!isHex64(keys[i]!)) return false;
   }
   return true;
 }

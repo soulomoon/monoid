@@ -2,7 +2,7 @@
 // after each turn ends and as a session at work writes more (usage/counter.ts), recorded once (store/usage.ts). Every
 // way it is shown is added up from that record: a chat's execution details and agent card (told as more is recorded,
 // on its live stream and in its session's summary, `usage`) and the usage page (GET /usage).
-import { Clock, Effect, Layer } from "effect";
+import { Clock, Effect, Layer, Queue } from "effect";
 import { MbBackfill } from "../read/mb-reader.ts";
 import { wall } from "../ops/fibers.ts";
 import { usageRoutes } from "../api/routes/usage.ts";
@@ -13,7 +13,8 @@ import type { LiveHub } from "../sessions/live.ts";
 import { Parts, Paths, Previous, Readers, StationConfig, Store } from "../services.ts";
 import { log } from "../ops/log.ts";
 import type { Store as StationStore } from "../store/store.ts";
-import { giveBackfill, takeBackfill } from "../store/backfill.ts";
+import { BACKFILL_PAUSE_MS, giveBackfill, takeBackfill } from "../store/backfill.ts";
+import { CACHE_PRUNE_EVERY_MS, CACHE_WAKE_AFTER_MS } from "../store/usage-cache.ts";
 import { stopUsageIndexes, usageIndexesLeft } from "../store/usage-retire.ts";
 import { installCompactUsage } from "../store/usage-compact.ts";
 import { usage15mSince } from "../store/usage-15m.ts";
@@ -186,6 +187,80 @@ function retireByProgram(store: StationStore, mb: string | undefined, path: stri
   );
 }
 
+/// The cache statistic's sessions made again a step at a time by the reader's builder (`cacheByProgram`), never on the
+/// station's thread: as the station starts until done; then as calls are written (the store's `usage` change: what the
+/// usage counter and a hand-over record, CACHE_WAKE_AFTER_MS after the first of a burst), and at the latest each hour, to
+/// let go of what grew past 9 days (store/usage-cache.ts `CACHE_PRUNE_EVERY_MS`). Nothing is looked at while nothing is
+/// written: a read makes the sessions still noted itself. A round that fails is tried again after a backoff.
+export function fillUsageCache(store: StationStore, binary?: string) {
+  return Effect.scoped(Effect.gen(function* () {
+    const path = store.db.location();
+    const wake = yield* Queue.dropping<void>(1);
+    yield* Effect.acquireRelease(
+      Effect.sync(() => store.subscribe((change) => { if (change.type === "usage") Queue.offerUnsafe(wake, undefined); })),
+      (stop) => Effect.sync(stop),
+    );
+    // (until woken, or an hour on; then a burst of calls let settle)
+    const until = Effect.gen(function* () {
+      const woken = yield* Effect.raceFirst(Queue.take(wake).pipe(Effect.as(true)), Effect.sleep(CACHE_PRUNE_EVERY_MS).pipe(Effect.as(false)));
+      // timer: burst debouncing, the calls written together made once
+      if (woken) yield* Effect.sleep(CACHE_WAKE_AFTER_MS);
+      yield* Queue.clear(wake);
+    });
+    // (no builder opens a database in memory: its reads make every noted session in memory, none ever let go of)
+    if (path === null) {
+      log.warn("usage", "the cache statistic's steps need a file-backed store");
+      return;
+    }
+    let failures = 0;
+    for (;;) {
+      const done = yield* cacheByProgram(store, binary, path).pipe(Effect.orElseSucceed(() => false));
+      if (done) {
+        failures = 0;
+        yield* until;
+        continue;
+      }
+      if (++failures === 5) log.warn("usage", "the cache statistic's sessions could not be made again");
+      // timer: a retry after a failure, backing off
+      yield* Effect.sleep(Math.min(CACHE_PRUNE_EVERY_MS, 1_000 * 2 ** failures));
+    }
+  }));
+}
+
+/// The cache statistic's steps by the reader (`--builder usage-cache`, builders_usage `usage_cache_step`), off the main
+/// thread, the backfills' permit taken for each (store/backfill.ts): until none is left noted. Owned by
+/// `acquireUseRelease`, so a fiber interrupted on shutdown ends and reaps the child before the scope closes.
+function cacheByProgram(store: StationStore, mb: string | undefined, path: string) {
+  return Effect.acquireUseRelease(
+    Effect.try({
+      try: () => {
+        const program = new MbBackfill(mb, ["--builder", "usage-cache", "--db", path], store.backfillPriority, BACKFILL_PAUSE_MS);
+        program.on("error", (error: Error) => log.warn("usage", "the cache statistic's program failed", { error: error.message }));
+        return program;
+      },
+      catch: (error) => error,
+    }),
+    (program) => Effect.gen(function* () {
+      for (;;) {
+        const now = yield* Clock.currentTimeMillis;
+        const answer = yield* Effect.callback<{ done: boolean; error?: string }, Error>((resume) => {
+          const exit = (code: number) => { program.off("message", onMessage); resume(Effect.fail(new Error(`usage cache stopped (exit ${code})`))); };
+          const onMessage = (said: { done: boolean; error?: string }) => {
+            program.off("exit", exit);
+            resume(said.error ? Effect.fail(new Error(said.error)) : Effect.succeed(said));
+          };
+          program.once("exit", exit);
+          program.once("message", onMessage);
+          program.postMessage({ now });
+          return Effect.sync(() => { program.off("exit", exit); program.off("message", onMessage); });
+        });
+        if (answer.done) return true;
+      }
+    }),
+    (program) => Effect.sync(() => { void program.terminate(); }),
+  );
+}
+
 /// Retry temporary installation or cleanup failures after stopping the old writers.
 export function retireUntilComplete(store: StationStore, exited: Promise<void>, binary?: string) {
   return Effect.gen(function* () {
@@ -247,6 +322,7 @@ export const UsageLive = Layer.effectDiscard(
     const previous = yield* Previous;
     const readers = yield* Readers;
     yield* Effect.forkScoped(retireUntilComplete(store, previous.exited).pipe(Effect.provideService(Clock.Clock, hub.clock)));
+    yield* Effect.forkScoped(fillUsageCache(store).pipe(Effect.provideService(Clock.Clock, hub.clock)));
     yield* Effect.acquireRelease(
       Effect.sync(() => drainUsageChats(store, previous.exited)),
       (drain) => Effect.sync(() => drain.stop()),

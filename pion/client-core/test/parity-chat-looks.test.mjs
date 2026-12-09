@@ -16,6 +16,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import * as looks from "../../../client/core-ts/src/looks.ts";
+import { codeWords, errorSaid, keptCode } from "../../../client/core-ts/src/notice-code.ts";
 import * as features from "../../../client/core-ts/src/features.ts";
 import { holdLanguage, setCurrent } from "../../../client/core-ts/src/i18n.ts";
 
@@ -126,8 +127,17 @@ function linkOf(r) {
       "",
     ]);
   if (r.chance(0.6)) link.cause = r.pick(["lock", "network", "unreached", "updating", "other"]);
+  if (r.chance(0.3)) link.old = r.pick(["app", "station"]);
   return link;
 }
+
+/// Codes an outbox entry may keep (`errorCode`): valid, one not valid, and a no-route one.
+const ERROR_CODES = [
+  { key: "station.refused.readOnly" },
+  { key: "station.refused.failed", args: { status: 500 } },
+  { key: "station.refused.noRoute", args: { method: "GET", path: "/x" } },
+  { key: "station.refused.nowhere" },
+];
 
 function outboxOf(r) {
   const n = r.int(0, 4);
@@ -139,6 +149,8 @@ function outboxOf(r) {
     if (r.chance(0.6)) e.unreached = r.chance(0.6);
     if (r.chance(0.3)) e.final = r.chance(0.5);
     if (r.chance(0.5)) e.error = "refused";
+    // (a failure kept as its station's code: held with the rest of the failure it goes with, `outboxHeld`)
+    if (e.error !== undefined && r.chance(0.5)) e.errorCode = r.pick(ERROR_CODES);
     out.push(e);
   }
   return out;
@@ -187,6 +199,54 @@ for (const lang of LANGS) {
       const got = await rpc.call("looks.outbox", { lang, outbox, ...(ts !== null ? { notice: ts } : {}), offline });
       assert.deepEqual(sent(got), sent(want), `outbox ${JSON.stringify(outbox)} ${JSON.stringify(ts)} offline=${offline}`);
     }
+  });
+
+  test(`chat looks: an outbox entry's errorCode said in the reader's language, the field dropped, as errorSaid says it (${lang})`, async () => {
+    setCurrent(lang);
+    for (const code of [...ERROR_CODES, undefined]) {
+      for (const error of ["refused", undefined]) {
+        const item = { id: "o1", text: "m", state: "failed", ...(error !== undefined ? { error } : {}), ...(code !== undefined ? { errorCode: code } : {}) };
+        const got = await rpc.call("looks.outgoing", { lang, item });
+        const want = errorSaid(item);
+        assert.equal(got.errorCode, undefined, `no errorCode shown ${JSON.stringify(item)}`);
+        assert.equal(got.error, want.error, `error ${JSON.stringify(item)}`);
+      }
+    }
+  });
+
+  test(`chat looks: a failed outbox, pending or first-message row whose failure is a no-route refusal keeps its text; another code is said in the language of the moment (${lang})`, async () => {
+    setCurrent(lang);
+    const words = "no route GET /nope";
+    const noRoute = { key: "station.refused.noRoute", args: { method: "GET", path: "/nope" } };
+    const coded = { key: "station.refused.readOnly" };
+    // what a core keeps of a failure (`keptCode`): none for a no-route one, the code for any other
+    assert.equal(keptCode({ coded: noRoute }), undefined);
+    assert.deepEqual(keptCode({ coded }), coded);
+    assert.equal(keptCode({}), undefined);
+    // a row that carries a no-route code anyway (one kept by a core from before this): its text stays, in each language
+    const row = { id: "o1", text: "m", state: "failed", error: words, errorCode: noRoute };
+    assert.equal((await rpc.call("looks.outgoing", { lang, item: row })).error, words);
+    assert.equal(errorSaid(row).error, words);
+    const pending = await rpc.call("looks.pending", { lang, queue: [row], failed: words, failedCode: noRoute });
+    assert.equal(pending.failed, words);
+    assert.equal(pending.outbox[0].error, words);
+    assert.equal(pending.outbox[0].errorCode, undefined);
+    assert.equal(codeWords(noRoute), null);
+    // a row kept with no code (what is kept now): the same text, whatever language
+    const plain = { id: "o2", text: "m", state: "failed", error: words };
+    assert.equal((await rpc.call("looks.outgoing", { lang, item: plain })).error, words);
+    assert.equal((await rpc.call("looks.pending", { lang, queue: [plain], failed: words })).failed, words);
+    // another code: its words in the language of the moment, on the row, the pending chat and what waits in it
+    const said = codeWords(coded, lang);
+    assert.notEqual(said, null);
+    const coded1 = { id: "o3", text: "m", state: "failed", error: "refused", errorCode: coded };
+    assert.equal((await rpc.call("looks.outgoing", { lang, item: coded1 })).error, said);
+    const p2 = await rpc.call("looks.pending", { lang, queue: [coded1], failed: "refused", failedCode: coded });
+    assert.equal(p2.failed, said);
+    assert.equal(p2.outbox[0].error, said);
+    // a text-only failure after a coded one: the new text (no code is kept with it)
+    const p3 = await rpc.call("looks.pending", { lang, queue: [{ ...coded1, error: "boom", errorCode: undefined }], failed: "boom" });
+    assert.equal(p3.failed, "boom");
   });
 
   test(`chat looks: movingOf and moveFailedOf as looks.ts says them (${lang})`, async () => {

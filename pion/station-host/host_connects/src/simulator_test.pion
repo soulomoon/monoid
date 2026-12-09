@@ -1,4 +1,5 @@
 import "base_codec"
+import "host_runtime"
 import "station_sys"
 
 test "CoreSimulator publishes only booted UUIDs and gives visionOS its public name" {
@@ -45,4 +46,359 @@ test "CoreSimulator drops the original upload if install or launch fails" {
     debug_assert(station_sys::lstat_raw(path).is_none(),"remove the original upload")
   }
   let _ = station_sys::rmdir(folder)
+}
+
+test "CoreSimulator logs retain the newest lines and include the requested sequence" {
+  let feed = SimulatorLogFeed::{udid:"device",state:Mutex::new(SimulatorLogState::{next:0L,until:0L,following:true}),lines:Mutex::new([]),stop:host_runtime::CancelToken::new()}
+  feed.record("{\"eventMessage\":\"a system process\",\"processImagePath\":\"/usr/bin/log\"}")
+  for i in 0..<LOGS_HELD+3 {
+    feed.record(base_codec::json_stringify(base_codec::json_obj([
+      input_word("timestamp","t"),input_word("messageType","Default"),input_word("eventMessage",i.to_string()),
+      input_word("processImagePath","/data/Containers/Bundle/Application/id/Test.app/Test"),
+    ])))
+  }
+  let read = fn(after : Int64) -> base_codec::Json {
+    match base_codec::json_parse(feed.page(after)) { Ok(doc) => doc; Err(_) => panic("simulator logs did not return JSON") }
+  }
+  let latest = read(0L)
+  let rows = login_rows(latest,"lines")
+  debug_assert(rows.length() == LOGS_SENT,"at most 500 lines leave the ring")
+  debug_assert(tab_string(rows[0],"text") == (LOGS_HELD+3-LOGS_SENT).to_string(),"the newest page survives wraparound")
+  debug_assert(tab_string(rows[0],"app") == "Test","the process name comes from the installed image")
+  let next = LOGS_HELD.to_int64()+3L
+  debug_assert(member_num(latest,"next") == Some(next.to_double()),"the next cursor follows the newest line")
+  debug_assert(login_rows(read(next-1L),"lines").length() == 1,"after includes the named sequence")
+  debug_assert(login_rows(read(next),"lines").length() == 0,"a caught-up client gets no repeats")
+}
+
+fn sim_test_be32(buf : Bytes, off : Int, v : Int64) -> Unit {
+  buf[off] = ((v >> 24) & 255L).to_int().to_byte()
+  buf[off + 1] = ((v >> 16) & 255L).to_int().to_byte()
+  buf[off + 2] = ((v >> 8) & 255L).to_int().to_byte()
+  buf[off + 3] = (v & 255L).to_int().to_byte()
+}
+
+fn sim_test_read_i32_be(buf : Bytes, off : Int) -> Int64 {
+  let u =
+  (buf[off].to_int().to_int64() << 24) |
+  (buf[off + 1].to_int().to_int64() << 16) |
+  (buf[off + 2].to_int().to_int64() << 8) |
+  buf[off + 3].to_int().to_int64()
+  if u >= 2147483648L { u - 4294967296L } else { u }
+}
+
+fn sim_test_box(kind : String, parts : Array[Bytes]) -> Bytes {
+  let mut body_len = 0
+  for p in parts { body_len += p.length() }
+  let total = body_len + 8
+  let out = Bytes::new(total)
+  sim_test_be32(out, 0, total.to_int64())
+  let kb = kind.to_bytes()
+  for i in 0..<4 { out[4 + i] = kb[i] }
+  let mut off = 8
+  for p in parts {
+    for i in 0..<p.length() { out[off + i] = p[i] }
+    off += p.length()
+  }
+  out
+}
+
+test "parity(sim-debug): log decoding, installed/running apps sorting, and log stream lifecycle" {
+  // 1. decode_simulator_log
+  let good = "{\"eventMessage\":\"hello\",\"messageType\":\"Error\",\"timestamp\":\"2026-11-02 13:23:11.123456+0800\",\"processImagePath\":\"/Users/x/Devices/U/data/Containers/Bundle/Application/A/Demo.app/Demo\"}"
+  match decode_simulator_log(good) {
+    Some(l) => {
+      debug_assert(l.at == "2026-11-02 13:23:11.123456+0800", "log timestamp")
+      debug_assert(l.level == "Error", "log level")
+      debug_assert(l.app == "Demo", "log app name")
+      debug_assert(l.text == "hello", "log text")
+    }
+    None => debug_assert(false, "valid app log must decode")
+  }
+  debug_assert(decode_simulator_log("Filtering the log data using \"x\"").is_none(), "non-json line ignored")
+  debug_assert(decode_simulator_log("{\"finished\":1}").is_none(), "finished marker ignored")
+
+  // 2. parse_simulator_apps: user apps only, display name fallback, running sorted first
+  let installed = "{\"com.apple.Preferences\":{\"ApplicationType\":\"System\",\"CFBundleDisplayName\":\"Settings\"},\"fail.still.b\":{\"ApplicationType\":\"User\",\"CFBundleDisplayName\":\"Beta\"},\"fail.still.a\":{\"ApplicationType\":\"User\",\"CFBundleName\":\"Alpha\"},\"fail.still.c\":{\"ApplicationType\":\"User\"}}"
+  let launchctl = "1\t0\tUIKitApplication:fail.still.b[ff42][rb-legacy]\n2\t0\tUIKitApplication:com.apple.Preferences[1][rb-legacy]\n"
+  let apps = match parse_simulator_apps(installed, launchctl) {
+    Ok(a) => a
+    Err(e) => { debug_assert(false, "parse_simulator_apps failed: " + e); return }
+  }
+  debug_assert(apps.length() == 3, "only User apps listed")
+  debug_assert(tab_string(apps[0], "id") == "fail.still.b" && tab_string(apps[0], "name") == "Beta" && base_codec::json_get(apps[0], "running") is Some(Bool(true)), "running app sorted first")
+  debug_assert(tab_string(apps[1], "id") == "fail.still.a" && tab_string(apps[1], "name") == "Alpha" && base_codec::json_get(apps[1], "running") is Some(Bool(false)), "CFBundleName fallback")
+  debug_assert(tab_string(apps[2], "id") == "fail.still.c" && tab_string(apps[2], "name") == "fail.still.c" && base_codec::json_get(apps[2], "running") is Some(Bool(false)), "id fallback")
+
+  // 3. SimulatorDebug::read single stream enqueue, incremental cursor, restart after end, forget_logs
+  let dbg = match SimulatorDebug::new() { Ok(d) => d; Err(e) => { debug_assert(false, e); return } }
+  let r0 = match dbg.read("U", 0L) { Ok(s) => s; Err(e) => { debug_assert(false, e); return } }
+  debug_assert(r0.contains("\"next\":0") && r0.contains("\"lines\":[]"), "first read empty")
+  let _ = dbg.read("U", 0L)
+  let first_work = dbg.work.receive()
+  debug_assert(first_work is Some(FollowLogs(_)), "first read enqueues FollowLogs")
+  debug_assert(dbg.work.receive() is None, "second read does not enqueue duplicate FollowLogs")
+  let feed = match first_work { Some(FollowLogs(f)) => f; _ => return }
+  feed.record("Filtering the log data")
+  feed.record("{\"eventMessage\":\"one\",\"messageType\":\"Default\",\"timestamp\":\"t1\",\"processImagePath\":\"/Containers/Bundle/Application/A/Demo.app/Demo\"}")
+  feed.record("{\"eventMessage\":\"two\",\"messageType\":\"Default\",\"timestamp\":\"t2\",\"processImagePath\":\"/Containers/Bundle/Application/A/Demo.app/Demo\"}")
+  let p1 = match base_codec::json_parse(feed.page(0L)) { Ok(j) => j; Err(_) => return }
+  let rows1 = login_rows(p1, "lines")
+  debug_assert(rows1.length() == 2 && tab_string(rows1[0], "text") == "one" && tab_string(rows1[1], "text") == "two", "two lines recorded")
+  debug_assert(member_num(p1, "next") == Some(2.0), "next cursor is 2")
+  feed.record("{\"eventMessage\":\"three\",\"messageType\":\"Default\",\"timestamp\":\"t3\",\"processImagePath\":\"/Containers/Bundle/Application/A/Demo.app/Demo\"}")
+  let p2 = match base_codec::json_parse(feed.page(2L)) { Ok(j) => j; Err(_) => return }
+  let rows2 = login_rows(p2, "lines")
+  debug_assert(rows2.length() == 1 && tab_string(rows2[0], "text") == "three", "incremental cursor returns only new line")
+  // Simulate stream ending by itself -> following resets to false -> next read re-enqueues
+  let held = feed.state.lock()
+  feed.state.set(SimulatorLogState::{..held, following: false})
+  feed.state.unlock()
+  let _ = dbg.read("U", 2L)
+  debug_assert(dbg.work.receive() is Some(FollowLogs(_)), "ended stream restarts on next read")
+  dbg.forget_logs("U")
+  debug_assert(host_runtime::cancelled(feed.stop), "forget_logs cancels feed stop token")
+}
+
+test "parity(sim-debug): URL/location/settings/biometrics/install validation and symlink escape refusal" {
+  // URL validation
+  debug_assert(!simulator_url("--help"), "flag rejected as URL")
+  debug_assert(!simulator_url("not a link"), "plain text rejected as URL")
+  debug_assert(simulator_url("myapp://open/3"), "custom scheme accepted")
+  // Location validation
+  for bad in ["", "shanghai", "91,0", "0,181", "1,2,3", "--help"] {
+    debug_assert(simulator_point(bad).is_none(), "invalid location rejected: " + bad)
+  }
+  debug_assert(simulator_point(" 31.23, -121.47 ") == Some("31.23,-121.47"), "trimmed lat/lon accepted")
+  // Bundle ID validation
+  debug_assert(!simulator_bundle_id("--help") && !simulator_bundle_id("") && simulator_bundle_id("fail.still.demo"), "bundle id rules")
+
+  // Install path validation & symlink escape refusal via with_simulator_upload (O_NOFOLLOW)
+  let folder = make_temp_dir("sim-actions")
+  let outside_dir = make_temp_dir("sim-outside")
+  let outside_file = outside_dir + "/secret.ipa"
+  debug_assert(write_atomic_bytes(outside_file, "secret".to_bytes()), "write outside secret.ipa")
+  let link = folder + "/escape.ipa"
+  debug_assert(station_sys::symlink(outside_file, link), "create escape symlink")
+  let mut invoked = false
+  let sym_res = with_simulator_upload(folder, "escape.ipa", fn(_ : station_sys::ReadOnlyFile) -> Result[Option[String], String] {
+    invoked = true
+    Ok(Some("fail.still.bad"))
+  })
+  debug_assert(sym_res == Ok(None) && !invoked, "symlink pointing outside installFolder rejected before consume")
+  debug_assert(station_sys::lstat_raw(outside_file).is_some(), "outside target must not be deleted")
+  let _ = station_sys::unlink(link)
+  let _ = station_sys::unlink(outside_file)
+  let _ = station_sys::rmdir(outside_dir)
+  // simulator_app_in finds Payload/Demo.app and ignores __MACOSX
+  debug_assert(station_sys::mkdir_p(folder + "/__MACOSX/Fake.app"), "mkdir __MACOSX")
+  debug_assert(station_sys::mkdir_p(folder + "/Payload/Demo.app"), "mkdir Payload/Demo.app")
+  debug_assert(simulator_app_in(folder, "", 5) == Some("Payload/Demo.app"), "finds Payload/Demo.app skipping __MACOSX")
+  let _ = station_sys::rmdir(folder + "/__MACOSX/Fake.app")
+  let _ = station_sys::rmdir(folder + "/__MACOSX")
+  let _ = station_sys::rmdir(folder + "/Payload/Demo.app")
+  let _ = station_sys::rmdir(folder + "/Payload")
+  let _ = station_sys::rmdir(folder)
+}
+
+test "parity(sim-debug): panel turn parsing, MP4 tkhd rotation matrix, and recording isolation/coalesce" {
+  // 1. simulator_panel_turn
+  let said = "Device Name: primary\n  UI Orientation: Portrait\nDevice Name: primary-1\n  UI Orientation: Landscape Left\n"
+  debug_assert(simulator_panel_turn(said) == 1, "primary-1 Landscape Left -> 1")
+  debug_assert(simulator_panel_turn("Device Name: primary-1\n  UI Orientation: Portrait Upside Down\n") == 2, "Upside Down -> 2")
+  debug_assert(simulator_panel_turn("Device Name: primary-1\n  UI Orientation: Landscape Right\n") == 3, "Landscape Right -> 3")
+  debug_assert(simulator_panel_turn("Device Name: primary\n  UI Orientation: Landscape Left\n") == 0, "primary-only returns 0")
+
+  // 2. finish_simulator_movie rewrites tkhd rotation matrix in MP4
+  let tkhd = Bytes::new(84)
+  sim_test_be32(tkhd, 76, 2006L * 65536L)
+  sim_test_be32(tkhd, 80, 2852L * 65536L)
+  let hdlr = Bytes::new(24)
+  let vide = "vide".to_bytes()
+  for i in 0..<4 { hdlr[8 + i] = vide[i] }
+  let movie = sim_test_box("ftyp", [Bytes::new(8)])
+  let mdat = sim_test_box("mdat", [Bytes::new(16)])
+  let moov = sim_test_box("moov", [
+    sim_test_box("mvhd", [Bytes::new(100)]),
+    sim_test_box("trak", [
+      sim_test_box("tkhd", [tkhd]),
+      sim_test_box("mdia", [sim_test_box("hdlr", [hdlr])]),
+    ]),
+  ])
+  let full = Bytes::new(movie.length() + mdat.length() + moov.length())
+  let mut off = 0
+  for part in [movie, mdat, moov] {
+    for i in 0..<part.length() { full[off + i] = part[i] }
+    off += part.length()
+  }
+  let dir = make_temp_dir("sim-movie")
+  let file = dir + "/m.mp4"
+  debug_assert(write_atomic_bytes(file, full), "write mp4")
+  debug_assert(finish_simulator_movie(file, 1).is_ok(), "finish_simulator_movie turn=1 ok")
+  let (out, _, _) = match read_range_path(file, 0L, full.length().to_int64()) {
+    Ok(r) => r
+    Err(e) => { debug_assert(false, "read_range_path failed: " + e.to_string()); return }
+  }
+  // Find "tkhd" tag offset + 4 + 40
+  let mut tkhd_at = -1
+  for i in 0..<(out.length() - 4) {
+    if out[i].to_int() == 116 && out[i + 1].to_int() == 107 && out[i + 2].to_int() == 104 && out[i + 3].to_int() == 100 {
+      tkhd_at = i + 4 + 40
+      break
+    }
+  }
+  debug_assert(tkhd_at > 0, "tkhd located")
+  debug_assert(sim_test_read_i32_be(out, tkhd_at) == 0L, "matrix[0]")
+  debug_assert(sim_test_read_i32_be(out, tkhd_at + 4) == 65536L, "matrix[1]")
+  debug_assert(sim_test_read_i32_be(out, tkhd_at + 12) == -65536L, "matrix[3]")
+  debug_assert(sim_test_read_i32_be(out, tkhd_at + 16) == 0L, "matrix[4]")
+  debug_assert(sim_test_read_i32_be(out, tkhd_at + 24) == 2852L * 65536L, "matrix[6] tx=height")
+  debug_assert(sim_test_read_i32_be(out, tkhd_at + 28) == 0L, "matrix[7]")
+  debug_assert(sim_test_read_i32_be(out, tkhd_at + 32) == 1073741824L, "matrix[8] w=0x40000000")
+  // Turn 2 and 3 matrices also succeed
+  debug_assert(finish_simulator_movie(file, 2).is_ok(), "finish_simulator_movie turn=2 ok")
+  debug_assert(finish_simulator_movie(file, 3).is_ok(), "finish_simulator_movie turn=3 ok")
+  debug_assert(finish_simulator_movie(file, 0).is_ok(), "finish_simulator_movie turn=0 ok")
+  // Empty file -> refused
+  debug_assert(write_atomic_bytes(file, Bytes::new(0)), "truncate mp4")
+  debug_assert(finish_simulator_movie(file, 0).is_err(), "empty recording refused")
+  let _ = station_sys::unlink(file)
+  let _ = station_sys::rmdir(dir)
+
+  // 3. SimulatorDebug real start_recording / start_recording_on / stop_recording lifecycle,
+  //    worker ready Ok/Err handshake, parameter forwarding, concurrent 2-sim isolation,
+  //    same-sim coalesce, finishing-race refusal, and cleanup
+  let dbg = match SimulatorDebug::new() { Ok(d) => d; Err(e) => { debug_assert(false, e); return } }
+  debug_assert(dbg.stop_recording("SIM-NONE") == Ok("{}"), "idle stop_recording returns {}")
+  let home = make_temp_dir("sim-rec-home")
+  let dev1 = SimulatorScreen::{
+    id: "simulator:11111111-1111-1111-1111-111111111111",
+    udid: "SIM-1111-AAAA",
+    title: "iPhone 1",
+    model: "iPhone",
+    type_id: "",
+    details: None,
+    since: 0L,
+    install_folder: "",
+  }
+  let dev2 = SimulatorScreen::{ ..dev1, id: "simulator:22222222-2222-2222-2222-222222222222", udid: "SIM-2222-BBBB", title: "iPhone 2" }
+  debug_assert(dbg.start_recording("", dev1, "inner", 1).is_err(), "empty HOME refused by start_recording")
+
+  // Worker error handshake: start_recording_on surfaces Err and forgets recording
+  let mut err_seen = false
+  let fail_res = dbg.start_recording_on(home, dev1, "inner", 1, fn() -> Unit {
+    match dbg.work.receive() {
+      Some(Record(j)) => {
+        err_seen = j.udid == dev1.udid && j.panel == "inner" && j.turn == 1
+        j.finished.store(1)
+        let _ = j.ready.send(Err("simctl exited before starting"))
+      }
+      _ => ()
+    }
+  })
+  debug_assert(err_seen && fail_res == Err("simctl exited before starting"), "worker ready Err propagated")
+  debug_assert(!dbg.recording(dev1.udid), "failed start forgets recording")
+
+  // Start recording #1 on dev1 through start_recording_on -> worker sends ready Ok(()) -> caller gets Ok("{}")
+  let j1_box : Array[Option[SimulatorRecording]] = [None]
+  let start1 = dbg.start_recording_on(home, dev1, "inner", 1, fn() -> Unit {
+    match dbg.work.receive() {
+      Some(Record(j)) => {
+        j1_box[0] = Some(j)
+        let _ = j.ready.send(Ok(()))
+      }
+      _ => ()
+    }
+  })
+  debug_assert(start1 == Ok("{}"), "start_recording dev1 succeeds on worker ready Ok")
+  let j1 = match j1_box[0] {
+    Some(j) => j
+    None => { debug_assert(false, "dev1 worker did not receive Record(job)"); return }
+  }
+  debug_assert(j1.udid == dev1.udid && j1.panel == "inner" && j1.turn == 1, "dev1 worker params forwarded")
+  let (argv1, path1) = simulator_recording_argv(j1)
+  debug_assert(
+    argv1.contains("recordVideo") && argv1.contains("--codec=h264") && argv1.contains("--display=3") &&
+    !argv1.contains("--display=1") && argv1.contains("--force") && argv1.contains(path1),
+    "inner panel recording argv passes --display=3 and output path",
+  )
+  debug_assert(dbg.recording(dev1.udid), "dev1 reports recording")
+  // Coalesce: second start_recording on already-recording dev1 succeeds immediately without new job
+  debug_assert(dbg.start_recording(home, dev1, "inner", 1) == Ok("{}"), "same-sim start_recording coalesces")
+  debug_assert(dbg.work.receive() is None, "coalesced start_recording does not enqueue second job")
+
+  // Start recording #2 on dev2 concurrently through start_recording_on -> isolated folder, dev1 undisturbed
+  let j2_box : Array[Option[SimulatorRecording]] = [None]
+  let start2 = dbg.start_recording_on(home, dev2, "cover", 0, fn() -> Unit {
+    match dbg.work.receive() {
+      Some(Record(j)) => {
+        j2_box[0] = Some(j)
+        let _ = j.ready.send(Ok(()))
+      }
+      _ => ()
+    }
+  })
+  debug_assert(start2 == Ok("{}"), "start_recording dev2 succeeds on worker ready Ok")
+  let j2 = match j2_box[0] {
+    Some(j) => j
+    None => { debug_assert(false, "dev2 worker did not receive Record(job)"); return }
+  }
+  debug_assert(j2.udid == dev2.udid && j2.panel == "cover" && j2.turn == 0, "dev2 worker params forwarded")
+  let (argv2, path2) = simulator_recording_argv(j2)
+  debug_assert(
+    argv2.contains("--display=1") && !argv2.contains("--display=3") && argv2.contains(path2),
+    "cover panel recording argv passes --display=1 and output path",
+  )
+  debug_assert(j1.folder != j2.folder, "two simulators get isolated recording folders")
+  let f1 = j1.folder + "/" + j1.name
+  let f2 = j2.folder + "/" + j2.name
+  debug_assert(write_atomic_bytes(f1, "movie1".to_bytes()) && write_atomic_bytes(f2, "movie2".to_bytes()), "write both recordings")
+
+  // Stop dev1: simulate worker finishing movie -> stop_recording returns {root, path}
+  let _ = j1.ended.send(Ok(()))
+  let stop1 = match dbg.stop_recording(dev1.udid) {
+    Ok(body) => body
+    Err(e) => { debug_assert(false, "stop_recording dev1 failed: " + e); return }
+  }
+  debug_assert(stop1.contains(j1.folder) && stop1.contains(j1.name), "stop_recording returns root and path")
+  debug_assert(!dbg.recording(dev1.udid) && dbg.recording(dev2.udid), "dev1 stopped while dev2 stays recording")
+  // 1. While j1 is still stopping (claimed==1, finished==0) and j1.done has NOT been sent yet,
+  //    start_recording MUST genuinely wait (RECORD_FINISH_US = 15s) rather than failing immediately or skipping wait;
+  //    if j1 never finishes within the wait window, f1 stays intact and no second recorder job is enqueued.
+  let t0_wait = clock_monotonic_us()
+  let still_res = dbg.start_recording(home, dev1, "cover", 0)
+  let wait_ms = (clock_monotonic_us() - t0_wait) / 1000L
+  debug_assert(still_res == Err("the last recording is still finishing"), "unreleased stop times out after wait")
+  debug_assert(wait_ms >= 1000L, "start_recording must genuinely wait on old.done, not timeout=0 (waited " + wait_ms.to_string() + "ms)")
+  debug_assert(station_sys::lstat_raw(f1).is_some(), "old recording file stays intact while old recording has not finished")
+  debug_assert(dbg.work.receive() is None, "no second recorder job enqueued while old recording has not finished")
+
+  // 2. Once j1 signals done, start_recording_on consumes j1.done, marks j1.finished==1, cleans f1, and starts j1b.
+  let _ = j1.done.send(())
+  let j1b_box : Array[Option[SimulatorRecording]] = [None]
+  let start1b = dbg.start_recording_on(home, dev1, "cover", 0, fn() -> Unit {
+    debug_assert(j1.finished.load() == 1, "second start waited for old recording to finish before enqueuing")
+    debug_assert(station_sys::lstat_raw(f1).is_none(), "old recording file cleaned before new start enqueued")
+    match dbg.work.receive() {
+      Some(Record(j)) => {
+        j1b_box[0] = Some(j)
+        let _ = j.ready.send(Ok(()))
+      }
+      _ => ()
+    }
+  })
+  debug_assert(start1b == Ok("{}") && j1b_box[0] is Some(_), "second start during stop waits for old recording and succeeds")
+  debug_assert(j1.finished.load() == 1, "old recording marked finished after wait")
+  let done_left = match j1.done.recv_timeout(0L) { Ok(Some(_)) => true; _ => false }
+  debug_assert(!done_left, "start_recording_on must consume old.done during wait")
+  debug_assert(station_sys::lstat_raw(f1).is_none(), "previous recording file cleaned on new start")
+  debug_assert(station_sys::lstat_raw(f2).is_some(), "dev2 recording survives dev1 restart")
+  // drop_recordings cleans remaining active recordings (close race)
+  dbg.drop_recordings()
+  debug_assert(!dbg.recording(dev1.udid) && !dbg.recording(dev2.udid), "drop_recordings clears active state")
+  debug_assert(station_sys::lstat_raw(f2).is_none(), "drop_recordings cleans remaining")
+  let _ = station_sys::rmdir(home + "/.cache/stillfail/sim-recordings")
+  let _ = station_sys::rmdir(home + "/.cache/stillfail")
+  let _ = station_sys::rmdir(home + "/.cache")
+  let _ = station_sys::rmdir(home)
 }

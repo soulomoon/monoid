@@ -1928,3 +1928,63 @@ test("Wave 6C-2 E2E (Astra R13 P1 #2): verified old-root envelope sealed under l
     peer.s.core.close();
   }
 });
+
+test("vault.recover surfaces secure-storage key-read error during distinct-key pin migration instead of returning recovered=0", async () => {
+  const aliceSub = "alice";
+  const aDev = edKey(fill(191)).hex;
+  const aSig = fill(192);
+  const aPer = fill(193);
+  const rootA = makePersonalChain(aliceSub, aDev, aPer, edKey(aSig).id, 1000);
+  const st1 = makeRealNodeStation("ws", aliceSub);
+  st1.addChain(rootA.genesis, rootA.entries);
+
+  const dA = await bootDevice({
+    sub: aliceSub,
+    email: "alice@example.com",
+    devId: aDev,
+    signerSeed: aSig,
+    personalSeed: aPer,
+    chain: rootA.entries,
+    st: st1,
+  });
+  try {
+    await dA.sync();
+    const s1 = await dA.ask("vault.setup");
+    const words1 = s1.words as string;
+    const v1Cur = st1.vaults.vault("ws", s1.made)!;
+
+    // Replace the only vault with a legacy distinct-key vault keyed to dA's BoxCert.
+    const words2 = (await import("../src/vault/crypto.ts")).toWords(fill(194, 32));
+    const rec2 = recoveryPair(fromWords(words2));
+    const v2Key = fill(195, 32);
+    const v2Id = "v_01H00000000000000000000999";
+    const myBox = st1.vaults.boxes("ws").find((b) => b.device === aDev)!;
+    const v2Raw: Vault = sign(
+      {
+        v: 1 as const, ws: "ws", id: v2Id, seq: 0, owner: aliceSub, name: "Legacy Distinct",
+        members: [aliceSub], epoch: 0,
+        keys: [{ cert: myBox, wrapped: sealWith(myBox.box, v2Key, keyContext("ws", v2Id, 0), fill(196, 32)) }],
+        recovery: sealWith(rec2.pub, v2Key, keyContext("ws", v2Id, 0), fill(197, 32)),
+        recoveryPub: rec2.pub,
+        recoveryEpoch: 0,
+        at: v1Cur.at + 10,
+      },
+      TAG.vault,
+      edKey(aSig),
+    );
+    assert.equal((await st1.callRoute("PUT", "/vault/vaults", utf8(JSON.stringify(v2Raw)), aDev)).status, 200);
+    await dA.ask("vault.lock");
+    await dA.sync();
+
+    // Fail secure-storage reads for the device's vault box key.
+    const { HostError } = await import("../src/host.ts");
+    const origSecureGet = dA.s.host.secureGet!;
+    dA.s.host.secureGet = (k, opts) =>
+      k === "vault-box" ? Effect.fail(new HostError("keystore denied")) : origSecureGet.call(dA.s.host, k, opts);
+
+    const res = await dA.askRaw("vault.recover", { words: words1 });
+    assert.ok(res.error !== undefined, "vault.recover must fail when secure storage rejects key read during pin migration");
+  } finally {
+    dA.s.core.close();
+  }
+});

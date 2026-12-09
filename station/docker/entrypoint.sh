@@ -5,7 +5,7 @@
 #                                     workspace, so the same `docker run` line starts the container again unchanged
 #   STILLFAIL_ORIGIN                  the cloud, https://app.still.fail unless said (another product's, a self-hosted one)
 #   STILLFAIL_CHANNEL=beta            the test channel's release, on the first install
-#   STILLFAIL_LANG=en                 the installer's words (zh unless said)
+#   STILLFAIL_LANG=en                 the installer's words: en, zh-TW, ja or ko (zh unless said)
 # The release, the station's data and the agents' homes are all in the volume ($HOME): the installer puts the release in
 # ~/.stillfail/app, and from then on the station updates itself there (cloud/src/install.ts, STILLFAIL_CONTAINER).
 set -eu
@@ -23,7 +23,7 @@ fi
 # The installer from the cloud, as the machine's own command does it: the release for this machine, its Node, joining.
 install() {
   mkdir -p "$data"
-  case "${STILLFAIL_LANG:-zh}" in en) lang=en ;; *) lang=zh ;; esac
+  case "${STILLFAIL_LANG:-zh}" in en|zh-TW|ja|ko) lang=$STILLFAIL_LANG ;; *) lang=zh ;; esac
   curl -fsSL --retry 5 --retry-all-errors "$origin/install.sh?lang=$lang" -o "$data/install.sh.part"
   mv "$data/install.sh.part" "$data/install.sh"
   STILLFAIL_DATA="$data" sh "$data/install.sh" "$@"

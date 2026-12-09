@@ -1,0 +1,534 @@
+// Wave 7 parity tests for `station/test/reader-cancel.test.ts` through top-level production
+// entrypoints (`batch_open_at`, `batch_next_at`, `OnceBook::take`,
+// `member_read_view_at`, `answer_read_at_with_cancel`, and `runtime_compatible_reply`).
+
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+fn rcp_json(s : String) -> base_codec::Json {
+  match base_codec::json_parse(s) {
+    Ok(j) => j
+    Err(_) => panic("invalid json: " + s)
+  }
+}
+
+fn rcp_int(j : base_codec::Json, k : String) -> Int {
+  match prop(j, k) {
+    Num(n, _) => n.to_int()
+    _ => -1
+  }
+}
+
+fn rcp_viewer() -> host_mesh::Viewer {
+  host_mesh::Viewer::{
+    sub: "u1",
+    email: "lin@example.com",
+    name: "Lin",
+    role: "owner",
+    workspace: "w1",
+    device: "d1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+}
+
+fn rcp_drain_batch_stream(inbox : host_mesh::PlaneInbox) -> (Int, String, Array[(String, Bool)]) {
+  let mut status = 0
+  let mut hdrs = ""
+  let chunks : Array[(String, Bool)] = []
+  let mut keep = true
+  while keep {
+    match inbox.input.try_recv() {
+      Ok(Some(Streamed(_, st, h, _, _))) => {
+        status = st
+        hdrs = h
+      }
+      Ok(Some(More(_, data, last))) => chunks.push((data, last))
+      Ok(Some(ReadyForMore(_))) => ()
+      Ok(Some(_)) => ()
+      _ => keep = false
+    }
+  }
+  (status, hdrs, chunks)
+}
+
+test "w7 reader-cancel: streaming POST /batch content-type negotiation, 426 runtime compat parity, and abandon/cancel" {
+  let dir = scratch("reader-cancel-batch")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('cc', 'ember', 'cc', 'claude', 'p1', '/w/cc', 't1', 100, 200, 'w1'), ('hm', 'ember', 'hm', 'hermes', 'p2', '/w/hm', 't2', 100, 150, 'w1')").is_ok(),
+    "seed sessions",
+  )
+  for i in 1..<9 {
+    debug_assert(
+      db.exec("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at) VALUES (" + i.to_string() + ", 'web', 'CHAT', 'ts-" + i.to_string() + "', 't" + i.to_string() + "', 'lin@example.com', 100)").is_ok(),
+      "seed thread " + i.to_string(),
+    )
+    debug_assert(
+      db.exec("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (" + i.to_string() + ", 'cc', 'ember', 100)").is_ok(),
+      "seed thread_sessions " + i.to_string(),
+    )
+  }
+
+  let batches : Map[Int64, MemberBatch] = Map::new()
+  let names : Map[String, String] = Map::new()
+  let viewer = rcp_viewer()
+  let moved = fn() -> String { "moved" }
+  let body = "{\"gets\":[\"/sessions/cc\",\"/sessions/hm\",\"/nope\"]}"
+
+  // 1. Legacy client streaming Accept: application/x-ndjson matches whole JSON batch line-for-line (incl. 426 for hermes and 400 for /nope).
+  let inbox1 = host_mesh::PlaneInbox::new()
+  let ask_ndjson = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"accept\":\"application/x-ndjson\"}", body, 101L, inbox1)
+  debug_assert(batch_open_at(batches, db, "", names, ask_ndjson, 1000L, moved).is_none(), "ndjson batch streams asynchronously")
+  debug_assert(batches.contains(101L), "streaming batch registered")
+  batch_next_at(batches, db, "", names, 101L, 1000L, moved)
+  batch_next_at(batches, db, "", names, 101L, 1000L, moved)
+  batch_next_at(batches, db, "", names, 101L, 1000L, moved)
+  debug_assert(!batches.contains(101L), "streaming batch removed after final line")
+  let (st1, hdr1, chunks1) = rcp_drain_batch_stream(inbox1)
+  debug_assert(st1 == 200, "ndjson status 200")
+  debug_assert(hdr1.contains("\"content-type\":\"application/x-ndjson\"") && hdr1.contains("\"cache-control\":\"no-store\""), "ndjson headers: " + hdr1)
+  debug_assert(chunks1.length() == 3, "3 streamed lines")
+  debug_assert(!chunks1[0].1 && !chunks1[1].1 && chunks1[2].1, "only final chunk marks last=true")
+  let l0 = rcp_json(chunks1[0].0)
+  let l1 = rcp_json(chunks1[1].0)
+  let l2 = rcp_json(chunks1[2].0)
+  debug_assert(rcp_int(l0, "status") == 200 && (field(prop(prop(l0, "body"), "session"), "key") == "cc" || field(prop(l0, "body"), "key") == "cc"), "line 0: cc 200, got " + chunks1[0].0)
+  debug_assert(rcp_int(l1, "status") == 426, "line 1: legacy hermes 426, got " + chunks1[1].0)
+  debug_assert(rcp_int(l2, "status") == 400 && field(prop(l2, "body"), "error") == "not read in a batch: /nope", "line 2: /nope 400")
+
+  // Whole-JSON batch with empty headers must equal the streamed lines exactly.
+  let ask_whole = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{}", body, 102L, inbox1)
+  let whole_rep = match batch_open_at(batches, db, "", names, ask_whole, 1000L, moved) {
+    Some(r) => runtime_compatible_reply("/batch", "{}", body, r)
+    None => panic("whole batch must answer synchronously")
+  }
+  debug_assert(whole_rep.status == 200, "whole batch 200")
+  match prop(rcp_json(whole_rep.body), "answers") {
+    Arr(ans) => {
+      debug_assert(ans.length() == 3, "whole batch 3 answers")
+      debug_assert(rcp_int(ans[0], "status") == 200 && rcp_int(ans[1], "status") == 426 && rcp_int(ans[2], "status") == 400, "whole batch matches streamed statuses")
+    }
+    _ => panic("whole batch answers array")
+  }
+
+  // 2. Content-type negotiation: vnd.stillfail.batch-lines+json + modern stillfail-runtimes returns 200 for hermes.
+  let inbox2 = host_mesh::PlaneInbox::new()
+  let modern_vnd_hdr = "{\"accept\":\"application/vnd.stillfail.batch-lines+json, application/json\",\"stillfail-runtimes\":\"" + KNOWN_RUNTIME_KINDS.join(",") + "\"}"
+  let ask_vnd = host_mesh::MemberAsk::new(viewer, "POST", "/batch", modern_vnd_hdr, body, 103L, inbox2)
+  debug_assert(batch_open_at(batches, db, "", names, ask_vnd, 1000L, moved).is_none(), "vnd batch streams")
+  batch_next_at(batches, db, "", names, 103L, 1000L, moved)
+  batch_next_at(batches, db, "", names, 103L, 1000L, moved)
+  batch_next_at(batches, db, "", names, 103L, 1000L, moved)
+  let (st2, hdr2, chunks2) = rcp_drain_batch_stream(inbox2)
+  debug_assert(st2 == 200 && hdr2.contains("\"content-type\":\"application/vnd.stillfail.batch-lines+json\""), "vnd content-type echoed")
+  debug_assert(chunks2.length() == 3 && rcp_int(rcp_json(chunks2[1].0), "status") == 200, "modern client reads hermes 200")
+
+  // Accept: application/x-ndjson, application/json -> x-ndjson; Accept: application/json -> whole JSON.
+  let inbox3 = host_mesh::PlaneInbox::new()
+  let ask_old_mix = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"accept\":\"application/x-ndjson, application/json\"}", "{\"gets\":[\"/sessions/cc\"]}", 104L, inbox3)
+  debug_assert(batch_open_at(batches, db, "", names, ask_old_mix, 1000L, moved).is_none(), "x-ndjson, application/json streams")
+  batch_next_at(batches, db, "", names, 104L, 1000L, moved)
+  let (_, hdr3, _) = rcp_drain_batch_stream(inbox3)
+  debug_assert(hdr3.contains("\"content-type\":\"application/x-ndjson\""), "x-ndjson chosen over application/json")
+  let ask_json_only = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"accept\":\"application/json\"}", "{\"gets\":[\"/sessions/cc\"]}", 105L, inbox3)
+  debug_assert(batch_open_at(batches, db, "", names, ask_json_only, 1000L, moved).is_some(), "application/json returns whole JSON")
+
+  // 3. Abandoning a streaming batch via MemberQueue + actor_member_stream_note(Gone(token)) cancels its
+  //    request-level CancelToken, aborts in-flight page reads (503), and stops remaining pages (4 of 8);
+  //    retrying with the same idempotency-key reads all 8 pages (cumulative 12 pages).
+  let eight_paths : Array[String] = []
+  for i in 1..<9 { eight_paths.push("\"/threads/" + i.to_string() + "/entries\"") }
+  let eight_body = "{\"gets\":[" + eight_paths.join(",") + "]}"
+  let feed_note = fn(note : host_mesh::MemberNote) -> Unit {
+    let _ = actor_member_stream_note(note, batches, db, "", names, 1000L, moved, fn(_ : Int64) -> Unit { () }, fn(_ : Int64) -> Unit { () })
+  }
+  let inbox4 = host_mesh::PlaneInbox::new()
+  let ask_abandon = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"accept\":\"application/x-ndjson\",\"idempotency-key\":\"lines\"}", eight_body, 106L, inbox4)
+  debug_assert(batch_open_at(batches, db, "", names, ask_abandon, 1000L, moved).is_none(), "8-page stream opened")
+  let held_batch = match batches.get(106L) { Some(b) => b; None => panic("batch 106 must be registered") }
+  debug_assert(!host_runtime::cancelled(held_batch.cancel), "batch cancel token starts uncancelled")
+  for _ in 0..<4 { feed_note(host_mesh::MemberNote::Ready(106L)) }
+  // Device disconnects / lets go: Plane emits Gone(106L); actor_member_stream_note handles it.
+  feed_note(host_mesh::MemberNote::Gone(106L))
+  debug_assert(host_runtime::cancelled(held_batch.cancel), "actor Gone(token) must cancel request-level batch CancelToken")
+  debug_assert(!batches.contains(106L), "actor Gone(token) must remove batch token")
+  // Confirm batch_line_at threads batch.cancel into member_read_view_at -> 503 once cancelled.
+  let cancelled_line = rcp_json(batch_line_at(db, "", names, held_batch, "/threads/5/entries", 1000L, moved))
+  debug_assert(rcp_int(cancelled_line, "status") == 503, "cancelled batch_line_at returns 503, got " + base_codec::json_stringify(cancelled_line))
+  // Subsequent Ready(106L) notes must be no-ops (pages 5..8 never started).
+  for _ in 0..<4 { feed_note(host_mesh::MemberNote::Ready(106L)) }
+  let (_, _, chunks4) = rcp_drain_batch_stream(inbox4)
+  debug_assert(chunks4.length() == 4 && !chunks4[3].1, "abandoned stream emitted only 4 pages and stopped, got " + chunks4.length().to_string())
+
+  // Retry with the same idempotency-key reads all 8 pages (cumulative 4 + 8 = 12 pages).
+  let inbox5 = host_mesh::PlaneInbox::new()
+  let ask_retry = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"accept\":\"application/x-ndjson\",\"idempotency-key\":\"lines\"}", eight_body, 107L, inbox5)
+  debug_assert(batch_open_at(batches, db, "", names, ask_retry, 1000L, moved).is_none(), "retry stream opened")
+  for _ in 0..<8 { feed_note(host_mesh::MemberNote::Ready(107L)) }
+  let (_, _, chunks5) = rcp_drain_batch_stream(inbox5)
+  debug_assert(chunks5.length() == 8 && chunks5[7].1, "retry read all 8 pages to completion")
+  debug_assert(chunks4.length() + chunks5.length() == 12, "cumulative 12 pages read across abandon + retry")
+
+  db.close()
+  host_native::release_shell()
+}
+
+test "w7 reader-cancel: POST /batch & /changed/sessions never cache under idempotency-key; cancelled read 503 retries; keyed write finishes once" {
+  let dir = scratch("reader-cancel-once")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('s1', 'ember', 's1', 'claude', 'p1', '/w/s1', 't1', 100, 200, 'w1')").is_ok(),
+    "seed s1",
+  )
+
+  let book = host_mesh::OnceBook::new()
+  let inbox = host_mesh::PlaneInbox::new()
+  let viewer = rcp_viewer()
+  let modern_key_hdr = "{\"idempotency-key\":\"same\",\"stillfail-runtimes\":\"" + KNOWN_RUNTIME_KINDS.join(",") + "\"}"
+
+  // 1. POST /batch and POST /changed/sessions are NEVER cached by OnceBook under idempotency-key.
+  for path in ["/batch", "/changed/sessions"] {
+    let ask1 = host_mesh::MemberAsk::new(viewer, "POST", path, modern_key_hdr, "{\"held\":{}}", 201L, inbox)
+    let ask2 = host_mesh::MemberAsk::new(viewer, "POST", path, modern_key_hdr, "{\"held\":{}}", 202L, inbox)
+    debug_assert(book.take(ask1, path).is_some(), path + " first ask executes")
+    debug_assert(book.take(ask2, path).is_some(), path + " second ask with same key also executes (never cached)")
+  }
+  // Confirm /changed/sessions actually re-reads fresh DB mutations between calls.
+  let r1 = match member_read_view_at(db, "", Map::new(), viewer, modern_key_hdr, "/changed/sessions", "", 1000L, changed=Some("{\"held\":{}}")) {
+    Some(r) => r
+    None => panic("first /changed/sessions")
+  }
+  debug_assert(r1.status == 200 && r1.body.contains("\"s1\"") && !r1.body.contains("\"s2\""), "first /changed/sessions sees s1 only")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('s2', 'ember', 's2', 'claude', 'p1', '/w/s2', 't2', 100, 250, 'w1')").is_ok(),
+    "seed s2",
+  )
+  let r2 = match member_read_view_at(db, "", Map::new(), viewer, modern_key_hdr, "/changed/sessions", "", 1001L, changed=Some("{\"held\":{}}")) {
+    Some(r) => r
+    None => panic("second /changed/sessions")
+  }
+  debug_assert(r2.status == 200 && r2.body.contains("\"s2\""), "second /changed/sessions reads fresh s2")
+
+  // 2. Cancelled read returns 503 and is NOT cached; retry with fresh CancelToken returns 200.
+  let cancelled = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled)
+  let fields : Array[(String, base_codec::Json)] = [("viewer", viewer_json(viewer)), ("key", base_codec::json_str("s1"))]
+  let aborted_rep = answer_read_at_with_cancel(db, "", Map::new(), "en", "session", fields, 1000L, cancelled, bring_cancel=Some(cancelled))
+  debug_assert(aborted_rep.status == 503, "pre-cancelled read returns 503, got " + aborted_rep.status.to_string())
+  let fresh = host_runtime::CancelToken::new()
+  let ok_rep = answer_read_at_with_cancel(db, "", Map::new(), "en", "session", fields, 1001L, fresh, bring_cancel=Some(fresh))
+  debug_assert(ok_rep.status == 200 && ok_rep.body.contains("\"s1\""), "retry with fresh token returns 200")
+
+  // 3. Keyed write finishes and caches 200 even if its caller stops waiting; retry gets cached answer without re-executing.
+  let mut writes = 0
+  let w_hdr = "{\"idempotency-key\":\"write-k1\"}"
+  let w1 = host_mesh::MemberAsk::new(viewer, "POST", "/threads/1/messages", w_hdr, "{\"text\":\"hi\"}", 301L, inbox)
+  match book.take(w1, "/threads/1/messages") {
+    Some(a) => {
+      writes = writes + 1
+      a.answer(200, "application/json", "{\"ok\":true,\"n\":1}")
+    }
+    None => panic("first keyed write must execute")
+  }
+  let w2 = host_mesh::MemberAsk::new(viewer, "POST", "/threads/1/messages", w_hdr, "{\"text\":\"hi\"}", 302L, inbox)
+  debug_assert(book.take(w2, "/threads/1/messages").is_none(), "second keyed write hits cache")
+  debug_assert(writes == 1, "keyed write executed exactly once")
+  let (t1, s1, b1) = rc_take_told(inbox)
+  let (t2, s2, b2) = rc_take_told(inbox)
+  debug_assert(t1 == 301L && s1 == 200 && b1 == "{\"ok\":true,\"n\":1}", "first write reply 200")
+  debug_assert(t2 == 302L && s2 == 200 && b2 == "{\"ok\":true,\"n\":1}", "cached retry reply 200")
+  db.close()
+  host_native::release_shell()
+}
+
+test "w15 reader-cancel: read_refusal passes valid station.refused.* codes, drops invalid keys, and adds none to uncoded refusals" {
+  // 1. Valid coded refusal without args -> passed through
+  let r_coded = read_refusal(
+    readops_core::ReadError::RefusedCoded(
+      404,
+      "unknown session s1",
+      base_codec::json_obj([("key", base_codec::json_str("station.refused.chat.gone"))]),
+    ),
+  )
+  debug_assert(r_coded.status == 404, "coded 404")
+  debug_assert(
+    r_coded.body == "{\"error\":\"unknown session s1\",\"errorCode\":{\"key\":\"station.refused.chat.gone\"}}",
+    "coded body: " + r_coded.body,
+  )
+
+  // 2. Valid coded refusal with args -> passed through with exact args
+  let r_args = read_refusal(
+    readops_core::ReadError::RefusedCoded(
+      400,
+      "too long",
+      base_codec::json_obj([
+        ("key", base_codec::json_str("station.refused.search.tooLong")),
+        ("args", base_codec::json_obj([("limit", base_codec::json_int(200))])),
+      ]),
+    ),
+  )
+  debug_assert(r_args.status == 400, "args 400")
+  debug_assert(
+    r_args.body == "{\"error\":\"too long\",\"errorCode\":{\"key\":\"station.refused.search.tooLong\",\"args\":{\"limit\":200}}}",
+    "args body: " + r_args.body,
+  )
+
+  // 3. Invalid errorCode key (`not.a.key`) -> dropped cleanly by station_ops::valid_code
+  let r_invalid = read_refusal(
+    readops_core::ReadError::RefusedCoded(
+      404,
+      "unknown session s2",
+      base_codec::json_obj([("key", base_codec::json_str("not.a.key"))]),
+    ),
+  )
+  debug_assert(r_invalid.status == 404, "invalid 404")
+  debug_assert(r_invalid.body == "{\"error\":\"unknown session s2\"}", "invalid key dropped: " + r_invalid.body)
+
+  // 4. Uncoded refusal -> no errorCode made up
+  let r_uncoded = read_refusal(readops_core::ReadError::Refused(404, "unknown session s3"))
+  debug_assert(r_uncoded.status == 404, "uncoded 404")
+  debug_assert(r_uncoded.body == "{\"error\":\"unknown session s3\"}", "uncoded stays text only: " + r_uncoded.body)
+}
+
+test "w15 reader-cancel: batch_open_at and single GET honor ask.cancel (pre-cancelled 503, mid-batch stop, streaming disconnect)" {
+  let dir = scratch("reader-cancel-ask-cancel")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('cc', 'ember', 'cc', 'claude', 'p1', '/w/cc', 't1', 100, 200, 'w1')").is_ok(),
+    "seed session",
+  )
+  debug_assert(
+    db.exec("INSERT INTO threads(id, surface, channel, thread_ts, title, created_by, created_at) VALUES (1, 'web', 'CHAT', 'ts-1', 't1', 'lin@example.com', 100)").is_ok(),
+    "seed threads",
+  )
+  debug_assert(
+    db.exec("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 'cc', 'ember', 100)").is_ok(),
+    "seed thread_sessions",
+  )
+
+  let batches : Map[Int64, MemberBatch] = Map::new()
+  let names : Map[String, String] = Map::new()
+  let viewer = rcp_viewer()
+  let inbox = host_mesh::PlaneInbox::new()
+  let body1 = "{\"gets\":[\"/threads/1/entries\"]}"
+
+  // 1. Pre-cancelled whole-JSON POST /batch returns 503 immediately; fresh retry returns 200.
+  let ask_pre = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"idempotency-key\":\"batch\"}", body1, 401L, inbox)
+  host_runtime::cancel(ask_pre.cancel)
+  let rep_pre = match batch_open_at(batches, db, "", names, ask_pre, 1000L, fn() -> String { "moved" }) {
+    Some(r) => r
+    None => panic("pre-cancelled whole batch must return 503")
+  }
+  debug_assert(rep_pre.status == 503, "pre-cancelled whole batch returns 503, got " + rep_pre.status.to_string())
+  let ask_ok = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"idempotency-key\":\"batch\"}", body1, 402L, inbox)
+  let rep_ok = match batch_open_at(batches, db, "", names, ask_ok, 1000L, fn() -> String { "moved" }) {
+    Some(r) => r
+    None => panic("fresh retry whole batch must return 200")
+  }
+  debug_assert(rep_ok.status == 200, "fresh retry whole batch returns 200")
+
+  // 2. Pre-cancelled streaming POST /batch returns 503 immediately and registers nothing in batches.
+  let ask_stream_pre = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"accept\":\"application/x-ndjson\"}", body1, 403L, inbox)
+  host_runtime::cancel(ask_stream_pre.cancel)
+  let rep_stream_pre = match batch_open_at(batches, db, "", names, ask_stream_pre, 1000L, fn() -> String { "moved" }) {
+    Some(r) => r
+    None => panic("pre-cancelled streaming batch must return 503")
+  }
+  debug_assert(rep_stream_pre.status == 503 && !batches.contains(403L), "pre-cancelled streaming batch returns 503 without registering")
+
+  // 3. Streaming POST /batch stops immediately when ask.cancel is fired directly by member disconnect (before Gone).
+  let ask_s = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{\"accept\":\"application/x-ndjson\"}", "{\"gets\":[\"/threads/1/entries\",\"/threads/1/entries\",\"/threads/1/entries\"]}", 405L, inbox)
+  debug_assert(batch_open_at(batches, db, "", names, ask_s, 1000L, fn() -> String { "moved" }).is_none(), "streaming batch opened")
+  batch_next_at(batches, db, "", names, 405L, 1000L, fn() -> String { "moved" })
+  host_runtime::cancel(ask_s.cancel)
+  batch_next_at(batches, db, "", names, 405L, 1000L, fn() -> String { "moved" })
+  debug_assert(!batches.contains(405L), "streaming batch removed when ask.cancel fired")
+  let (_, _, s_chunks) = rcp_drain_batch_stream(inbox)
+  debug_assert(s_chunks.length() == 1 && !s_chunks[0].1, "only 1 page emitted before ask.cancel stopped stream")
+
+  // 4. Mid-batch whole-JSON cancellation via production `batch_collect_pages`:
+  //    reads page 1, fires `ask.cancel`, immediately returns 503 and never reads pages 2..4.
+  let ask_mid = host_mesh::MemberAsk::new(viewer, "POST", "/batch", "{}", "{\"gets\":[\"/threads/1/entries\",\"/threads/1/entries\",\"/threads/1/entries\",\"/threads/1/entries\"]}", 408L, inbox)
+  let mid_batch = MemberBatch::{
+    ask: ask_mid,
+    paths: ["/threads/1/entries", "/threads/1/entries", "/threads/1/entries", "/threads/1/entries"],
+    at: 0,
+    cancel: host_runtime::CancelToken::any(ask_mid.cancel, active_read_cancel()),
+  }
+  let mut pages_read = 0
+  let rep_mid = batch_collect_pages(mid_batch.paths, mid_batch.cancel, fn(p : String) -> String {
+    let line = batch_line_at(db, "", names, mid_batch, p, 1000L, fn() -> String { "moved" })
+    pages_read = pages_read + 1
+    host_runtime::cancel(ask_mid.cancel)
+    line
+  })
+  debug_assert(rep_mid.status == 503, "mid-batch cancelled whole JSON returns 503, got " + rep_mid.status.to_string())
+  debug_assert(pages_read == 1, "remaining 3 pages were never read after mid-batch cancel, got " + pages_read.to_string())
+
+  // 5. Single GET through top-level `member_read_at` (no manual cancel arg) honors both `ask.cancel` and station shutdown `active_read_cancel()`.
+  let get_cancelled = host_mesh::MemberAsk::new(viewer, "GET", "/sessions/cc", "{}", "", 406L, inbox)
+  host_runtime::cancel(get_cancelled.cancel)
+  let get_rep_503 = match member_read_at(db, "", names, get_cancelled, "/sessions/cc", "", 1000L) {
+    Some(r) => r
+    None => panic("single GET cancelled")
+  }
+  debug_assert(get_rep_503.status == 503, "cancelled single GET via member_read_at returns 503")
+  let get_fresh = host_mesh::MemberAsk::new(viewer, "GET", "/sessions/cc", "{}", "", 407L, inbox)
+  let get_rep_200 = match member_read_at(db, "", names, get_fresh, "/sessions/cc", "", 1000L) {
+    Some(r) => r
+    None => panic("single GET fresh")
+  }
+  debug_assert(get_rep_200.status == 200 && get_rep_200.body.contains("\"cc\""), "fresh single GET via member_read_at returns 200")
+
+  // Station shutdown token (`active_read_cancel`) cancels both `member_read_at` and `batch_open_at`.
+  let shutdown_tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(shutdown_tok)
+  set_active_read_cancel(Some(shutdown_tok))
+  let get_sd = match member_read_at(db, "", names, get_fresh, "/sessions/cc", "", 1000L) {
+    Some(r) => r
+    None => panic("single GET shutdown")
+  }
+  let batch_sd = match batch_open_at(batches, db, "", names, ask_ok, 1000L, fn() -> String { "moved" }) {
+    Some(r) => r
+    None => panic("batch shutdown")
+  }
+  set_active_read_cancel(None)
+  debug_assert(get_sd.status == 503, "station shutdown cancels single GET via member_read_at")
+  debug_assert(batch_sd.status == 503, "station shutdown cancels batch_open_at")
+
+  db.close()
+  host_native::release_shell()
+}
+
+test "w15 reader-cancel: member_read_at never blocks actor on SAID_PENDING (handover closed) or LEGACY_EDITS_PENDING" {
+  let dir = scratch("reader-cancel-nonblock")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES ('s0', 'chat', 's0', 'claude', 'p1', '/w/s0', 't0', 100, 200, 'w1')").is_ok(),
+    "seed session",
+  )
+  debug_assert(
+    db.exec("INSERT INTO threads(id, surface, channel, thread_ts, title, home, created_by, created_at) VALUES (1, 'chat', 'CHAT', 'ts-1', 'T1', 's0', 'lin@example.com', 100)").is_ok(),
+    "seed thread",
+  )
+  debug_assert(
+    db.exec("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 's0', 'chat', 100)").is_ok(),
+    "seed thread_sessions",
+  )
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread, n, kind, author_kind, author, ts, at) VALUES (1, 1, 'message', 'agent', 's0', 'm1', 1)", [])?
+      for n in 2..<151 {
+        let _ = t.run(
+          "INSERT INTO entries(thread, n, kind, author_kind, author, ts, at) VALUES (1, ?1, 'message', 'person', 'lin@example.com', ?2, ?1)",
+          [sql_db::int64_to_json(n.to_int64()), base_codec::json_str("m" + n.to_string())],
+        )?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 150 entries",
+  )
+  debug_assert(db.exec("UPDATE thread_state SET said_other_known = 0 WHERE thread = 1").is_ok(), "mark said_other_known=0")
+
+  let stop = host_runtime::CancelToken::new()
+  let builder = ReadIndexBuilder::new(db_path, stop, handover_open=false)
+  builder.finish_work(ReadIndexWork::JobEnds)
+  set_active_read_index_builder(Some(builder))
+
+  // 1. SAID_PENDING with handover gate closed: member_read_at MUST return 503 immediately (never block actor)
+  //    and defer_said_pending_reply MUST hand it off to WaitPool.
+  let viewer = rcp_viewer()
+  let inbox = host_mesh::PlaneInbox::new()
+  let ask_chats = host_mesh::MemberAsk::new(viewer, "GET", "/chats?shared=1", "{}", "", 501L, inbox)
+  let rep_said = match member_read_at(db, dir, Map::new(), ask_chats, "/chats", "shared=1", 1000L) {
+    Some(r) => r
+    None => panic("GET /chats?shared=1 must return 503 SAID_PENDING")
+  }
+  debug_assert(rep_said.status == 503, "member_read_at returns 503 SAID_PENDING without blocking, got " + rep_said.status.to_string())
+  let deferred_tids = match parse_said_pending_from_reply_body(rep_said.body) {
+    Some(ts) => ts
+    None => panic("expected SAID_PENDING thread list in body: " + rep_said.body)
+  }
+  debug_assert(deferred_tids.contains(1L), "deferred SAID_PENDING includes thread 1")
+  let pool = WaitPool::new(1, 4)
+  debug_assert(
+    defer_said_pending_reply(dir, Map::new(), stop, pool, ask_chats, "/chats", "shared=1", rep_said).is_none(),
+    "defer_said_pending_reply hands off SAID_PENDING to WaitPool",
+  )
+  let queued = match pool.queue.recv_timeout(100L) {
+    Ok(Some(Job::MemberSaidRead(j))) => j
+    _ => panic("expected Job::MemberSaidRead in WaitPool")
+  }
+  debug_assert(queued.threads.contains(1L), "queued MemberSaidRead carries thread 1")
+
+  // 2. LEGACY_EDITS_PENDING with LegacyEditsCoordinator registered: member_read_at MUST return 503 immediately
+  //    (never block actor waiting for coordinator), even with handover ready.
+  let prev_handover = legacy_edits_handover_ready()
+  set_legacy_edits_handover_ready(true)
+  let db_path2 = dir + "/legacy.db"
+  let db2 = match sql_db::Db::create(db_path2) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db2, 1).is_ok(), "init_schema db2")
+  debug_assert(read_indexes(db2).is_ok(), "read_indexes db2")
+  debug_assert(station_store::install_card_post_index(db2).is_ok(), "install_card_post_index db2")
+  debug_assert(
+    db2.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','ts-legacy',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,1,'message','1.1','agent','s0','question','{\"type\":\"text\"}',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','2.1','person','lin@example.com','answer',1000);" +
+      "DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;",
+    ).is_ok(),
+    "seed legacy card answer",
+  )
+  debug_assert(
+    db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 3..<83 {
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','s0','other',?1)",
+          [base_codec::json_int(n), base_codec::json_int(n + 1000)],
+        )?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 80 legacy edits",
+  )
+  debug_assert(station_store::install_legacy_edits(db2, prefer_native=false).is_ok(), "install_legacy_edits db2")
+  let coord = LegacyEditsCoordinator::new(db_path2, stop)
+  set_active_legacy_edits_coordinator(Some(coord))
+  let ask_marks = host_mesh::MemberAsk::new(viewer, "GET", "/chats?marks=1&thread=1", "{}", "", 502L, inbox)
+  let rep_edits = match member_read_at(db2, dir, Map::new(), ask_marks, "/chats", "marks=1&thread=1", 1000L) {
+    Some(r) => r
+    None => panic("GET /chats?marks=1&thread=1 must return 503 LEGACY_EDITS_PENDING")
+  }
+  debug_assert(
+    rep_edits.status == 503 && rep_edits.body.contains(readops_core::LEGACY_EDITS_PENDING),
+    "member_read_at returns 503 LEGACY_EDITS_PENDING without blocking, got " + rep_edits.status.to_string() + " " + rep_edits.body,
+  )
+
+  set_active_legacy_edits_coordinator(None)
+  set_legacy_edits_handover_ready(prev_handover)
+  set_active_read_index_builder(None)
+  host_runtime::cancel(stop)
+  db2.close()
+  db.close()
+  host_native::release_shell()
+}

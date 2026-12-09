@@ -1,0 +1,137 @@
+// Parity tests for MCP tool span recording (sync + map-less async Pending::with_observer + drain_mcp_traces + non-blocking export)
+// matching station/test/traces.test.ts:226-280 (exact attribute keys/values, zero secret/argument/path leakage, zero retained state on overflow).
+import "base_codec"
+import "host_http"
+import "host_mesh"
+
+struct McpTraceClock {
+  mut ns : Int64
+}
+
+fn mcp_attr_pair(attr : base_codec::Json) -> (String, String) {
+  let k = match base_codec::json_get(attr, "key") { Some(Str(s)) => s; _ => "" }
+  let v = match base_codec::json_get(attr, "value") {
+    Some(vo) => match base_codec::json_get(vo, "stringValue") { Some(Str(s)) => s; _ => "" }
+    None => ""
+  }
+  (k, v)
+}
+
+test "parity(traces): async and sync mcp.tool spans record exact tool/runtime/error.type without leaking session, args, or paths" {
+  let clk = McpTraceClock::{ ns: 1000L }
+  let tr = host_mesh::Traces::new(true, tail_only=true, slow_ms=1000, mono_ns=fn() -> Int64 { clk.ns })
+  let obs = host_http::TraceObserver::new(cap=16)
+
+  // 1. Async chat_post completing after >= 500ms slowMs threshold via map-less Pending::with_observer.
+  let sp1 = match tr.start_root() { Some(s) => s; None => panic("expected sp1") }
+  let reply_ch1 : Channel[host_http::Reply] = Channel::new(1)
+  let pending1 = host_http::Pending::waiting(reply_ch1).with_observer(obs, "chat_post", "claude", sp1.wall_ns, sp1.started_ns)
+  let ok_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok private body sess-secret-key\"}]}}"
+  debug_assert(pending1.send(host_http::Reply::{ status: 200, body: ok_body }), "async chat_post reply sent")
+
+  // 2. Async secret_run failing (kept because isError=true) with secret path & key in error text.
+  let sp2 = match tr.start_root() { Some(s) => s; None => panic("expected sp2") }
+  let reply_ch2 : Channel[host_http::Reply] = Channel::new(1)
+  let pending2 = host_http::Pending::waiting(reply_ch2).with_observer(obs, "secret_run", "claude", sp2.wall_ns, sp2.started_ns)
+  let err_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"failed at /Users/secret/path with sk_live_123\"}],\"isError\":true}}"
+  debug_assert(pending2.send(host_http::Reply::{ status: 200, body: err_body }), "async secret_run error reply sent")
+
+  // Drain observed async completions on actor loop (zero external inflight map).
+  drain_mcp_traces(tr, obs)
+  debug_assert(obs.drain().length() == 0, "observer queue empty after drain")
+  debug_assert(tr.spans.length() == 2, "both slow ok and quick failed mcp.tool spans recorded")
+
+  let raw = base_codec::json_stringify(base_codec::json_arr(tr.spans))
+  debug_assert(!raw.contains("sess-secret-key"), "session key not leaked")
+  debug_assert(!raw.contains("private body"), "arguments/reply body not leaked")
+  debug_assert(!raw.contains("sk_live_123"), "secret token not leaked")
+  debug_assert(!raw.contains("/Users/secret/path"), "error path not leaked")
+
+  let ok_span = tr.spans[0]
+  debug_assert(base_codec::json_get(ok_span, "name") is Some(Str("mcp.tool")), "ok span name")
+  debug_assert(base_codec::json_get(base_codec::json_get(ok_span, "status").unwrap_or(base_codec::json_null()), "code") is Some(Num(n, _)) && n == 1.0, "ok status 1")
+  let ok_attrs = match base_codec::json_get(ok_span, "attributes") { Some(Arr(xs)) => xs; _ => panic("ok attrs") }
+  debug_assert(ok_attrs.length() == 2, "ok span has 2 attrs")
+  debug_assert(mcp_attr_pair(ok_attrs[0]) == ("stillfail.tool", "chat_post"), "ok attr 0 exact")
+  debug_assert(mcp_attr_pair(ok_attrs[1]) == ("stillfail.runtime", "claude"), "ok attr 1 exact")
+
+  let err_span = tr.spans[1]
+  debug_assert(base_codec::json_get(err_span, "name") is Some(Str("mcp.tool")), "err span name")
+  debug_assert(base_codec::json_get(base_codec::json_get(err_span, "status").unwrap_or(base_codec::json_null()), "code") is Some(Num(n, _)) && n == 2.0, "err status 2")
+  let err_attrs = match base_codec::json_get(err_span, "attributes") { Some(Arr(xs)) => xs; _ => panic("err attrs") }
+  debug_assert(err_attrs.length() == 3, "err span has 3 attrs")
+  debug_assert(mcp_attr_pair(err_attrs[0]) == ("stillfail.tool", "secret_run"), "err attr 0 exact")
+  debug_assert(mcp_attr_pair(err_attrs[1]) == ("stillfail.runtime", "claude"), "err attr 1 exact")
+  debug_assert(mcp_attr_pair(err_attrs[2]) == ("error.type", "error"), "err attr 2 exact")
+
+  debug_assert(mcp_reply_is_error("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"bad\"}}"), "JSON-RPC error object detected")
+  debug_assert(!mcp_reply_is_error(ok_body), "normal JSON-RPC result is not error")
+  tr.close()
+}
+
+test "parity(traces): observer overflow and stalled trace exporter deliver every reply with zero retained tracking state" {
+  // 1. Overflow TraceObserver (cap=2) with 5 async Pending completions: all 5 real replies deliver immediately,
+  //    only 2 samples are buffered, and after drain zero tracking state remains anywhere.
+  let clk = McpTraceClock::{ ns: 1000L }
+  let tr = host_mesh::Traces::new(true, tail_only=true, slow_ms=1000, mono_ns=fn() -> Int64 { clk.ns })
+  let small_obs = host_http::TraceObserver::new(cap=2)
+  let err_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"err\"}],\"isError\":true}}"
+  for i in 0..<5 {
+    let sp = match tr.start_root() { Some(s) => s; None => panic("sp") }
+    let reply_ch : Channel[host_http::Reply] = Channel::new(1)
+    let pending = host_http::Pending::waiting(reply_ch).with_observer(small_obs, "tool_" + i.to_string(), "claude", sp.wall_ns, sp.started_ns)
+    debug_assert(pending.send(host_http::Reply::{ status: 200, body: err_body }), "reply delivered despite observer overflow")
+    match reply_ch.try_recv() {
+      Ok(Some(r)) => debug_assert(r.status == 200 && r.body == err_body, "real reply intact on overflow")
+      _ => panic("expected real reply immediately")
+    }
+  }
+  drain_mcp_traces(tr, small_obs)
+  debug_assert(tr.spans.length() == 2, "bounded observer kept first 2 samples and dropped 3 without leaking")
+  debug_assert(small_obs.drain().length() == 0, "zero retained tracking state after drain")
+
+  // 2. Stalled/full background TraceExportQueue (capacity 1): flush() never blocks and concurrent MCP spans still record.
+  let stalled_tx = TraceExportQueue::new(1)
+  debug_assert(stalled_tx.try_push("[]", 0, 0L), "fill trace export queue")
+  tr.spans.clear()
+  tr.export_to(fn(batch : Array[base_codec::Json]) -> Result[Unit, String] {
+    let spans_json = base_codec::json_stringify(base_codec::json_arr(batch))
+    if stalled_tx.try_push(spans_json, batch.length(), 1000L) { Ok(()) } else { Err("trace export queue full") }
+  })
+  let sp1 = match tr.start_root() { Some(s) => s; None => panic("sp1") }
+  host_mesh::record_mcp_tool_span(Some(tr), Some(sp1), "chat_post", "claude", true)
+  tr.flush()
+  debug_assert(tr.spans.length() == 1, "span retained for retry when queue full")
+  let sp2 = match tr.start_root() { Some(s) => s; None => panic("sp2") }
+  host_mesh::record_mcp_tool_span(Some(tr), Some(sp2), "chat_read", "claude", true)
+  debug_assert(tr.spans.length() == 2, "concurrent MCP span recorded while exporter stalled")
+  tr.close()
+}
+
+test "parity(traces): unified sync MCP settlement records error span on early failure returns and defers async None" {
+  let clk = McpTraceClock::{ ns: 1000L }
+  let tr = host_mesh::Traces::new(true, tail_only=true, slow_ms=1000, mono_ns=fn() -> Int64 { clk.ns })
+
+  // Simulate early synchronous refusal (e.g. feedback_send when feedback=false, or vault unavailable).
+  let sp1 = match tr.start_root() { Some(s) => s; None => panic("sp1") }
+  let r1 = mcp_finish_sync_tool_call(
+    Some(tr),
+    Some(sp1),
+    "feedback_send",
+    "claude",
+    Some(failure(base_codec::json_int(1), -32602, "unknown tool: feedback_send")),
+  )
+  debug_assert(r1.is_some(), "sync failure reply returned")
+  debug_assert(tr.spans.length() == 1, "exactly 1 failed span recorded")
+  let span1 = tr.spans[0]
+  debug_assert(base_codec::json_get(base_codec::json_get(span1, "status").unwrap_or(base_codec::json_null()), "code") is Some(Num(n, _)) && n == 2.0, "early failure status.code=2")
+  let attrs1 = match base_codec::json_get(span1, "attributes") { Some(Arr(xs)) => xs; _ => panic("attrs1") }
+  debug_assert(attrs1.length() == 3 && mcp_attr_pair(attrs1[0]) == ("stillfail.tool", "feedback_send") && mcp_attr_pair(attrs1[2]) == ("error.type", "error"), "early failure attrs exact")
+
+  // Simulate async handoff (None): does not prematurely record span.
+  let sp2 = match tr.start_root() { Some(s) => s; None => panic("sp2") }
+  let r2 = mcp_finish_sync_tool_call(Some(tr), Some(sp2), "chat_post", "claude", None)
+  debug_assert(r2.is_none(), "async handoff returns None")
+  debug_assert(tr.spans.length() == 1, "async handoff does not prematurely record span")
+  tr.close()
+}

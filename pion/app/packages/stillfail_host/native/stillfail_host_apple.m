@@ -138,6 +138,8 @@ void stillfail_host_apple_web_auth(
       done(NULL, "not a URL", ctx);
       return;
     }
+    static uint64_t g_pion_auth_gen = 0;
+    uint64_t my_gen = ++g_pion_auth_gen;
     if (g_pion_auth_session) {
       [g_pion_auth_session cancel];
     }
@@ -149,7 +151,9 @@ void stillfail_host_apple_web_auth(
           dispatch_async(dispatch_get_main_queue(), ^{
             if (ended) return;
             ended = 1;
-            g_pion_auth_session = nil;
+            if (g_pion_auth_gen == my_gen) {
+              g_pion_auth_session = nil;
+            }
             if (callback) {
               done(callback.absoluteString.UTF8String, NULL, ctx);
             } else {
@@ -180,7 +184,9 @@ void stillfail_host_apple_web_auth(
     }
     g_pion_auth_session = session;
     if (![session start]) {
-      g_pion_auth_session = nil;
+      if (g_pion_auth_gen == my_gen) {
+        g_pion_auth_session = nil;
+      }
       ended = 1;
       done(NULL, "the browser session did not start", ctx);
     }

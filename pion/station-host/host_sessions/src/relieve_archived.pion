@@ -1,0 +1,158 @@
+// Low-disk archived workspace reclamation (`station/src/sessions/lifecycle.ts` `relieveArchived`):
+// Empties archived workspaces oldest-first in bounded 64-row pages up to the last archive present
+// when the sweep began, using the shared `station_ops::disk_low(total)` (`min(20 GiB, total / 10)`)
+// threshold and rechecking free space before reading pages, before inspecting each room, and again
+// after `holds_more` before emptying.
+
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+
+let RELIEVE_ARCHIVED_PAGE_SIZE : Int = 64
+
+fn relieve_disk_is_low(probe : () -> Option[(Int64, Int64)]) -> Bool {
+  match probe() {
+    Some((free, total)) => total > 0L && free < station_ops::disk_low(total)
+    None => false
+  }
+}
+
+fn last_archived_session(db : sql_db::Db) -> Option[(Int64, String)] {
+  let idx_clause = if db.has_schema("index", "sessions_put_away").unwrap_or(false) {
+    " INDEXED BY sessions_put_away"
+  } else {
+    ""
+  }
+  let sql = "SELECT key, archived_at FROM sessions" + idx_clause +
+  " WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, key DESC LIMIT 1"
+  match db.first(sql, []) {
+    Ok(Some(row)) => {
+      let key = text_column(row, "key")
+      let at = match sql_db::row_val(row, "archived_at") { Num(v, _) => v.to_int64(); _ => -1L }
+      if key != "" && at >= 0L { Some((at, key)) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn relieve_archived_workspaces_with(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  data : String,
+  days : Double,
+  disk_probe : () -> Option[(Int64, Int64)],
+  holds_more : (String, String) -> Bool,
+  empty_room : (String, String, String) -> Unit,
+  empty_room_async : Option[(String, String, String) -> Bool] = None,
+) -> Int {
+  if days <= 0.0 { return 0 }
+  if !relieve_disk_is_low(disk_probe) { return 0 }
+  let (through_at, through_key) = match last_archived_session(db) {
+    Some(pair) => pair
+    None => return 0
+  }
+  let idx_clause = if db.has_schema("index", "sessions_put_away").unwrap_or(false) {
+    " INDEXED BY sessions_put_away"
+  } else {
+    ""
+  }
+  let first_sql = "SELECT key, workspace, archived_at FROM sessions" + idx_clause +
+  " WHERE archived_at IS NOT NULL AND (archived_at, key) <= (?1, ?2) ORDER BY archived_at ASC, key ASC LIMIT 64"
+  let next_sql = "SELECT key, workspace, archived_at FROM sessions" + idx_clause +
+  " WHERE archived_at IS NOT NULL AND (archived_at, key) <= (?1, ?2) AND (archived_at, key) > (?3, ?4) ORDER BY archived_at ASC, key ASC LIMIT 64"
+
+  let mut emptied = 0
+  let mut has_cursor = false
+  let mut cur_at = 0L
+  let mut cur_key = ""
+  while relieve_disk_is_low(disk_probe) {
+    let rows = if has_cursor {
+      match db.all(next_sql, [
+        base_codec::json_int64(through_at),
+        base_codec::json_str(through_key),
+        base_codec::json_int64(cur_at),
+        base_codec::json_str(cur_key),
+      ]) {
+        Ok(rs) => rs
+        Err(_) => break
+      }
+    } else {
+      match db.all(first_sql, [
+        base_codec::json_int64(through_at),
+        base_codec::json_str(through_key),
+      ]) {
+        Ok(rs) => rs
+        Err(_) => break
+      }
+    }
+    if rows.length() == 0 { break }
+    let mut advanced = false
+    for r in rows {
+      if !relieve_disk_is_low(disk_probe) { return emptied }
+      let key = text_column(r, "key")
+      let ws = text_column(r, "workspace")
+      let archived_at = match sql_db::row_val(r, "archived_at") { Num(v, _) => v.to_int64(); _ => -1L }
+      if !has_cursor || archived_at > cur_at || (archived_at == cur_at && key > cur_key) {
+        cur_at = archived_at
+        cur_key = key
+        has_cursor = true
+        advanced = true
+      }
+      if key == "" || archived_at < 0L { continue }
+      if !lease_room(db, jobs, owner, key, archived_at, true) { continue }
+      let mut handed_off = false
+      if exclusive_paths(db, key) {
+        match session_room_under_data(data, ws) {
+          Some(room) => {
+            if holds_more(key, room) && relieve_disk_is_low(disk_probe) {
+              match empty_room_async {
+                Some(dispatch) => {
+                  if dispatch(key, room, ws) {
+                    handed_off = true
+                    emptied += 1
+                  }
+                }
+                None => {
+                  empty_room(key, room, ws)
+                  emptied += 1
+                }
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      if handed_off { return emptied }
+      owner.rooms.end(key)
+    }
+    if rows.length() < RELIEVE_ARCHIVED_PAGE_SIZE || !advanced { break }
+  }
+  emptied
+}
+
+fn relieve_archived_if_low(
+  w : World,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  data : String,
+  days : Double,
+  empty_room : (String, String) -> Unit,
+  empty_room_async : Option[(String, String, String) -> Bool] = None,
+) -> Int {
+  let _ = w
+  relieve_archived_workspaces_with(
+    db,
+    jobs,
+    owner,
+    data,
+    days,
+    fn() -> Option[(Int64, Int64)] { host_upkeep::disk_space(data) },
+    fn(_key : String, room : String) -> Bool { host_upkeep::holds_more(room) },
+    fn(_key : String, room : String, ws : String) -> Unit { empty_room(room, ws) },
+    empty_room_async=empty_room_async,
+  )
+}

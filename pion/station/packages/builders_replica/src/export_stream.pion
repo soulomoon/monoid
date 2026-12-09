@@ -1,0 +1,639 @@
+// Streaming low-memory serialization and batch iteration helpers for `builders_replica`.
+// Keeps `PAGE_SIZE = 500` unchanged while eliminating the ~8.6x `Array[JValue]` /
+// UTF-16 `Array[Int]` amplification on bulk log pages (`entries`, `letters`),
+// `Folded::each_row`, and batch decompression during `fold_gen` / `restore`.
+
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "js_json"
+import "sql_db"
+
+fn small_tables() -> Array[String] {
+  [
+    "sessions",
+    "threads",
+    "thread_sessions",
+    "runtime_sessions",
+    "closed_cards",
+    "entry_proposals",
+    "proposal_outcomes",
+    "deferred_files",
+    "reads",
+    "hidden_chats",
+    "muted_chats",
+    "kept_chats",
+    "dismissed",
+    "pins",
+    "opened_chats",
+    "shown_chats",
+  ]
+}
+
+fn thread_marks() -> Array[String] {
+  ["reads", "hidden_chats", "muted_chats", "kept_chats", "dismissed", "shown_chats"]
+}
+
+fn page_of(table : String) -> String {
+  "SELECT rowid AS _rowid, * FROM " + table + " WHERE rowid > ? ORDER BY rowid LIMIT ?"
+}
+
+fn marks_of(table : String, column : String) -> String {
+  "WITH RECURSIVE viewers(viewer) AS (\n  SELECT (SELECT viewer FROM " +
+  table +
+  " ORDER BY viewer LIMIT 1)\n  UNION ALL SELECT (SELECT viewer FROM " +
+  table +
+  " WHERE viewer > v.viewer ORDER BY viewer LIMIT 1) FROM viewers v WHERE v.viewer IS NOT NULL\n) SELECT m.* FROM viewers v CROSS JOIN " +
+  table +
+  " m ON m.viewer = v.viewer AND m." +
+  column +
+  " = ? WHERE v.viewer IS NOT NULL"
+}
+
+fn by_key(table : String, cols : Array[String]) -> String {
+  let parts : Array[String] = []
+  for i in 0..<cols.length() {
+    parts.push(cols[i] + " = ?")
+  }
+  "SELECT * FROM " + table + " WHERE " + str_join(parts, " AND ")
+}
+
+fn row_digest(row : js_json::JValue) -> String {
+  str_slice(sha1_hex(js_json::stringify(row)), 0, 16)
+}
+
+fn rec2(k1 : String, v1 : js_json::JValue, k2 : String, v2 : js_json::JValue) -> js_json::JValue {
+  jval_obj([(k1, v1), (k2, v2)])
+}
+
+fn parse_double_or(s : String, fallback : Double) -> Double {
+  match js_json::parse(js_json::trim_js(s)) {
+    Ok(js_json::JValue::Num(d)) => d
+    _ => fallback
+  }
+}
+
+fn utf8_ffff() -> String {
+  let sb = StringBuilder::new()
+  sb.write_byte(0xEF as Byte)
+  sb.write_byte(0xBF as Byte)
+  sb.write_byte(0xBF as Byte)
+  sb.to_string()
+}
+
+fn stream_hex_lower(n : Int) -> Byte {
+  let v = n & 0xF
+  (if v < 10 { 0x30 + v } else { 0x61 + v - 10 }) as Byte
+}
+
+/// Write the escaped inner contents of a valid UTF-8 string (without surrounding quotes).
+fn write_js_utf8_inner(sb : StringBuilder, s : String) -> Unit {
+  let n = s.length()
+  let mut i = 0
+  let mut seg = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b == 0x22 || b == 0x5C || b < 0x20 {
+      if i > seg {
+        sb.write_substring(s, seg, i)
+      }
+      if b == 0x22 {
+        sb.write_string("\\\"")
+      } else if b == 0x5C {
+        sb.write_string("\\\\")
+      } else if b == 0x08 {
+        sb.write_string("\\b")
+      } else if b == 0x0C {
+        sb.write_string("\\f")
+      } else if b == 0x0A {
+        sb.write_string("\\n")
+      } else if b == 0x0D {
+        sb.write_string("\\r")
+      } else if b == 0x09 {
+        sb.write_string("\\t")
+      } else {
+        sb.write_string("\\u00")
+        sb.write_byte(stream_hex_lower((b >> 4) & 0xF))
+        sb.write_byte(stream_hex_lower(b & 0xF))
+      }
+      i = i + 1
+      seg = i
+    } else {
+      i = i + 1
+    }
+  }
+  if seg < n {
+    if seg == 0 {
+      sb.write_string(s)
+    } else {
+      sb.write_substring(s, seg, n)
+    }
+  }
+}
+
+/// Write a valid UTF-8 string as a JS `JSON.stringify` string literal without
+/// allocating an intermediate UTF-16 `Array[Int]`.
+fn write_js_utf8_str(sb : StringBuilder, s : String) -> Unit {
+  sb.write_byte(0x22 as Byte)
+  write_js_utf8_inner(sb, s)
+  sb.write_byte(0x22 as Byte)
+}
+
+fn write_js_base_json_with(sb : StringBuilder, v : base_codec::Json, fmt_num : (Double) -> String) -> Unit {
+  match v {
+    base_codec::Json::Null => sb.write_string("null")
+    base_codec::Json::Bool(b) => sb.write_string(if b { "true" } else { "false" })
+    base_codec::Json::Num(d, _) => {
+      if sql_db::is_nan_or_inf(d) {
+        sb.write_string("null")
+      } else {
+        sb.write_string(fmt_num(d))
+      }
+    }
+    base_codec::Json::Str(s) => write_js_utf8_str(sb, s)
+    base_codec::Json::Arr(xs) => {
+      sb.write_byte(0x5B as Byte)
+      for i in 0..<xs.length() {
+        if i > 0 {
+          sb.write_byte(0x2C as Byte)
+        }
+        write_js_base_json_with(sb, xs[i], fmt_num)
+      }
+      sb.write_byte(0x5D as Byte)
+    }
+    base_codec::Json::Obj(_) => sb.write_string(js_json::stringify_with_num(jval_of_json(v), fmt_num))
+  }
+}
+
+/// Serialize `{"r":table,"row":<cols without _rowid>}` with a caller-provided finite-number
+/// formatter (enables pure-Pion byte-for-byte parity tests without linking `sqlite_ffi`).
+fn ordered_row_record_line_with(
+  table : String,
+  cols : Array[(String, base_codec::Json)],
+  fmt_num : (Double) -> String,
+) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"r\":")
+  write_js_utf8_str(sb, table)
+  sb.write_string(",\"row\":{")
+  let mut first = true
+  for i in 0..<cols.length() {
+    let k = cols[i].0
+    if k == "_rowid" {
+      continue
+    }
+    if !first {
+      sb.write_byte(0x2C as Byte)
+    }
+    first = false
+    write_js_utf8_str(sb, k)
+    sb.write_byte(0x3A as Byte)
+    write_js_base_json_with(sb, cols[i].1, fmt_num)
+  }
+  sb.write_string("}}")
+  sb.to_string()
+}
+
+/// Serialize `{"r":table,"row":<cols without _rowid>}` directly from ordered SQL columns,
+/// matching `js_json::stringify(rec2("r", jval_str(table), "row", jval_without(row, "_rowid")))`
+/// byte-for-byte without materializing `JValue::Str(Array[Int])`.
+fn ordered_row_record_line(table : String, cols : Array[(String, base_codec::Json)]) -> String {
+  ordered_row_record_line_with(table, cols, js_json::num_text)
+}
+
+fn ordered_col_num(cols : Array[(String, base_codec::Json)], name : String) -> Double {
+  for i in 0..<cols.length() {
+    if cols[i].0 == name {
+      return match cols[i].1 {
+        base_codec::Json::Num(d, _) => d
+        _ => 0.0
+      }
+    }
+  }
+  0.0
+}
+
+fn ordered_col_str(cols : Array[(String, base_codec::Json)], name : String) -> Option[String] {
+  for i in 0..<cols.length() {
+    if cols[i].0 == name {
+      return match cols[i].1 {
+        base_codec::Json::Str(s) => Some(s)
+        _ => None
+      }
+    }
+  }
+  None
+}
+
+fn ordered_attached_paths(cols : Array[(String, base_codec::Json)]) -> Array[String] {
+  let a = match ordered_col_str(cols, "attachments") {
+    Some(s) => s
+    None => return []
+  }
+  if a == "" || a == "[]" {
+    return []
+  }
+  let list = match js_json::parse(a) {
+    Ok(v) => v
+    Err(_) => return []
+  }
+  let items = match list {
+    js_json::JValue::Arr(xs) => xs
+    _ => return []
+  }
+  let out : Array[String] = []
+  for i in 0..<items.length() {
+    match text_of(jval_get(items[i], "path")) {
+      Some(p) => if p.length() > 0 { out.push(p) }
+      None => ()
+    }
+  }
+  out
+}
+
+fn record_export_attached_ordered(
+  db : sql_db::Db,
+  files : Files,
+  data_dir : String,
+  thread_roots : Map[String, Array[String]],
+  files_said : Array[(String, Array[String])],
+  files_said_roots : Map[String, Array[String]],
+  ws : String,
+  cols : Array[(String, base_codec::Json)],
+) -> Unit {
+  let paths = ordered_attached_paths(cols)
+  if paths.length() == 0 {
+    return
+  }
+  let troots = export_thread_roots(db, files, data_dir, thread_roots, ordered_col_num(cols, "thread"))
+  for pi in 0..<paths.length() {
+    let path = paths[pi]
+    let rkey = ws + "\u{0}" + path
+    let existing = match files_said_roots.get(rkey) {
+      Some(xs) => xs
+      None => {
+        let xs : Array[String] = []
+        files_said_roots.set(rkey, xs)
+        xs
+      }
+    }
+    for ri in 0..<troots.length() {
+      arr_push_unique_str(existing, troots[ri])
+    }
+    let mut found_idx = -1
+    for i in 0..<files_said.length() {
+      if files_said[i].0 == ws {
+        found_idx = i
+        break
+      }
+    }
+    if found_idx < 0 {
+      files_said.push((ws, [path]))
+    } else if !arr_contains_str(files_said[found_idx].1, path) {
+      files_said[found_idx].1.push(path)
+    }
+  }
+}
+
+let SPOOL_PREFIX : String = ".pass-spool-"
+let SPOOL_THRESHOLD : Int = 262144
+
+fn c_open_append_existing(path : String) -> Int {
+  let rc = sfc_open(path.as_cstr(), 3)
+  let _ = path.length()
+  rc
+}
+
+fn cleanup_run_spools(files : Files, replica : String, run_id : String) -> Unit {
+  let prefix = SPOOL_PREFIX + run_id + "-"
+  match files.names(replica) {
+    Some(names) => {
+      for i in 0..<names.length() {
+        if str_has_prefix(names[i], prefix) {
+          let _ = files.remove(files.join([replica, names[i]]))
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn out_flush_spool_with(
+  open_fn : (String, Bool) -> Int,
+  write_fn : (Int, Bytes) -> Int,
+  close_fn : (Int) -> Int,
+  remove_fn : (String) -> Unit,
+  path : String,
+  is_first : Bool,
+  out : Out,
+) -> Unit {
+  if is_first {
+    remove_fn(path)
+  }
+  let fd = open_fn(path, !is_first)
+  if fd < 0 {
+    out.lines = []
+    out.buf_bytes = 0
+    out.spool_err = Some("pass spool open failed: " + path)
+    return
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<out.lines.length() {
+    sb.write_string(out.lines[i])
+    sb.write_byte(10 as Byte)
+  }
+  let rc = write_fn(fd, sb.to_string().to_bytes())
+  let close_rc = close_fn(fd)
+  if rc < 0 || close_rc != 0 {
+    remove_fn(path)
+    out.lines = []
+    out.buf_bytes = 0
+    out.spool_path = None
+    out.spool_err = Some(if rc < 0 { "pass spool write failed: " + path } else { "pass spool close failed: " + path })
+    return
+  }
+  out.lines = []
+  out.buf_bytes = 0
+  out.spool_path = Some(path)
+}
+
+fn out_flush_spool(files : Files, replica : String, run_id : String, ws_idx : Int, out : Out) -> Unit {
+  if out.lines.length() == 0 || out.spool_err.is_some() {
+    return
+  }
+  let path = match out.spool_path {
+    Some(p) => p
+    None => files.join([replica, SPOOL_PREFIX + run_id + "-" + ws_idx.to_string() + ".ndjson"])
+  }
+  let is_first = out.spool_path.is_none()
+  out_flush_spool_with(
+    fn(p : String, append : Bool) -> Int { if append { c_open_append_existing(p) } else { c_open(p, false) } },
+    c_write,
+    c_close,
+    fn(p : String) -> Unit { let _ = files.remove(p) },
+    path,
+    is_first,
+    out,
+  )
+}
+
+fn out_push_line(files : Files, replica : String, run_id : String, ws_idx : Int, out : Out, line : String) -> Unit {
+  if out.spool_err.is_some() {
+    return
+  }
+  let b = utf8_length(line) + 1
+  out.lines.push(line)
+  out.bytes = out.bytes + b
+  out.buf_bytes = out.buf_bytes + b
+  out.line_count = out.line_count + 1
+  if out.buf_bytes >= SPOOL_THRESHOLD && files.client.is_local() {
+    out_flush_spool(files, replica, run_id, ws_idx, out)
+  }
+}
+
+fn spool_each_line_with(
+  read_slice : (String, Int64, Option[Int64]) -> host_shim::FileSlice,
+  fallback_each_line : (String, (String) -> Result[Unit, String]) -> Result[Unit, String],
+  sp : String,
+  f : (String) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let mut offset : Int64 = 0L
+  let mut carry = ""
+  while true {
+    match read_slice(sp, offset, Some(262144L)) {
+      host_shim::FileSlice::Ok(chunk) => {
+        if chunk.length() == 0 {
+          break
+        }
+        offset = offset + chunk.length().to_int64()
+        let buf = if carry.length() == 0 { chunk.to_string() } else { carry + chunk.to_string() }
+        let n = buf.length()
+        let mut at = 0
+        while at < n {
+          match str_find_byte(buf, 10, at) {
+            Some(end) => {
+              if end > at {
+                match f(buf.slice(at, end)) {
+                  Ok(()) => ()
+                  Err(e) => return Err(e)
+                }
+              }
+              at = end + 1
+            }
+            None => break
+          }
+        }
+        carry = if at < n { buf.slice(at, n) } else { "" }
+      }
+      host_shim::FileSlice::Missing => return Err("ENOENT: missing pass spool " + sp)
+      host_shim::FileSlice::Fallback => {
+        if offset == 0L {
+          return fallback_each_line(sp, f)
+        }
+        return Err("pass spool slice read failed mid-stream at offset " + offset.to_string() + ": " + sp)
+      }
+    }
+  }
+  if carry.length() > 0 {
+    return f(carry)
+  }
+  Ok(())
+}
+
+fn spool_each_line(files : Files, sp : String, f : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  spool_each_line_with(
+    host_shim::read_file_slice,
+    fn(p : String, cb : (String) -> Result[Unit, String]) -> Result[Unit, String] { files.each_line(p, cb) },
+    sp,
+    f,
+  )
+}
+
+fn out_drain_runs_with(
+  remove_fn : (String) -> Unit,
+  each_line_fn : (String, (String) -> Result[Unit, String]) -> Result[Unit, String],
+  out : Out,
+  runs : Runs,
+) -> Result[Unit, String] {
+  match out.spool_err {
+    Some(e) => {
+      match out.spool_path {
+        Some(sp) => {
+          out.spool_path = None
+          remove_fn(sp)
+        }
+        None => ()
+      }
+      out.lines = []
+      out.buf_bytes = 0
+      return Err(e)
+    }
+    None => ()
+  }
+  match out.spool_path {
+    Some(sp) => {
+      out.spool_path = None
+      let res = each_line_fn(sp, fn(line : String) -> Result[Unit, String] { runs.push(line) })
+      remove_fn(sp)
+      match res {
+        Ok(()) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    None => ()
+  }
+  for i in 0..<out.lines.length() {
+    let line = out.lines[i]
+    out.lines[i] = ""
+    match runs.push(line) {
+      Ok(()) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  out.lines = []
+  out.buf_bytes = 0
+  Ok(())
+}
+
+fn out_drain_runs(files : Files, out : Out, runs : Runs) -> Result[Unit, String] {
+  out_drain_runs_with(
+    fn(p : String) -> Unit { let _ = files.remove(p) },
+    fn(sp : String, cb : (String) -> Result[Unit, String]) -> Result[Unit, String] { spool_each_line(files, sp, cb) },
+    out,
+    runs,
+  )
+}
+
+/// Encode the `fs.write` JSON-RPC request directly from `lines` into one `StringBuilder`
+/// (clearing each `lines[i]` as it is serialized), avoiding an intermediate `batch_text`
+/// string + `base_codec::Json` wrapper copy before calling `host_shim::shell_sync("fs.write", ...)`.
+fn write_batch_direct(
+  files : Files,
+  writing : String,
+  gen : String,
+  from : Int64,
+  to : Int64,
+  made : Double,
+  lines : Array[String],
+) -> Result[String, String] {
+  match files.looked {
+    Some(seen) => seen.push(("fs.write", writing))
+    None => ()
+  }
+  let header = jval_obj([
+    ("v", jval_num(REPLICA_VERSION.to_double())),
+    ("gen", jval_str(gen)),
+    ("from", jval_num(from.to_double())),
+    ("to", jval_num(to.to_double())),
+    ("made", jval_num(made)),
+  ])
+  let sb = StringBuilder::new()
+  sb.write_string("{\"path\":")
+  write_js_utf8_str(sb, writing)
+  sb.write_string(",\"text\":\"")
+  write_js_utf8_inner(sb, js_json::stringify(header))
+  sb.write_string("\\n")
+  for i in 0..<lines.length() {
+    let line = lines[i]
+    lines[i] = ""
+    write_js_utf8_inner(sb, line)
+    sb.write_string("\\n")
+  }
+  sb.write_string("\",\"zstd\":true}")
+  let payload = sb.to_string()
+  let raw = host_shim::shell_sync("fs.write", payload)
+  host_shim::malloc_trim()
+  match builders_core::parse_shell_sync_answer(raw) {
+    Ok(v) => {
+      match builders_core::json_get_last(v, "sha256") {
+        Some(base_codec::Json::Str(h)) => Ok(h)
+        _ => Err("the shell wrote nothing")
+      }
+    }
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Stream a compressed NDJSON batch line-by-line into `f` without allocating an
+/// intermediate `Array[String]` or spawning async shell threads.
+fn each_batch_line(files : Files, path : String, f : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  let text = match files.read(path, zstd=true) {
+    Ok(Some(t)) => t
+    Ok(None) => return Err("ENOENT: no such file or directory, open '" + path + "'")
+    Err(e) => return Err(e)
+  }
+  let n = text.length()
+  let first = match str_find_byte(text, 10, 0) {
+    Some(i) => i
+    None => n
+  }
+  let header = match js_json::parse(text.slice(0, first)) {
+    Ok(h) => h
+    Err(e) => return Err(e)
+  }
+  let ver = match header {
+    js_json::JValue::Obj(_) => {
+      match jval_get(header, "v") {
+        Some(js_json::JValue::Num(v)) => v
+        _ => return Err("not a batch")
+      }
+    }
+    _ => return Err("not a batch")
+  }
+  if ver > REPLICA_VERSION.to_double() {
+    return Err("a batch of format " + js_json::stringify(jval_num(ver)) + ", newer than this station's " + REPLICA_VERSION.to_string())
+  }
+  let mut at = if first < n { first + 1 } else { n }
+  while at < n {
+    let end = match str_find_byte(text, 10, at) {
+      Some(i) => i
+      None => n
+    }
+    if end > at {
+      match f(text.slice(at, end)) {
+        Ok(()) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    at = end + 1
+  }
+  Ok(())
+}
+
+/// Stream `Folded` rows via `Db::each_row` (`LIMIT PAGE_SIZE`), holding 1 row in
+/// memory at a time instead of materializing 500 `Map[String, Json]` rows per page.
+fn folded_each_row_stream(db : sql_db::Db, f : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  let mut tbl = -1.0
+  let mut seq = 0.0
+  while true {
+    let mut count = 0
+    let mut cb_err : Option[String] = None
+    match db.each_row(
+      "SELECT tbl, seq, line FROM rows WHERE tbl > ?1 OR (tbl = ?1 AND seq > ?2) ORDER BY tbl, seq LIMIT ?3",
+      [sql_db::double_to_json(tbl), sql_db::double_to_json(seq), base_codec::json_int(PAGE_SIZE)],
+      fn(cur : sql_db::RowCursor) -> Unit {
+        if cb_err.is_some() {
+          return
+        }
+        count = count + 1
+        tbl = cur.raw_i64(0).to_double()
+        seq = cur.raw_i64(1).to_double()
+        match f(cur.str(2)) {
+          Ok(()) => ()
+          Err(e) => cb_err = Some(e)
+        }
+      },
+    ) {
+      Ok(()) => ()
+      Err(e) => return Err(e.message)
+    }
+    match cb_err {
+      Some(e) => return Err(e)
+      None => ()
+    }
+    if count < PAGE_SIZE {
+      break
+    }
+  }
+  Ok(())
+}

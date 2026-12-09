@@ -1,8 +1,335 @@
 import "base_codec"
+import "builders_core"
+import "host_connects"
+import "readops_core"
 import "sql_db"
 import "station_store"
+import "station_sys"
 
-fn post_state(w : World, db : sql_db::Db, owner : TurnOwner, key : String, args : base_codec::Json, post : Bool) -> base_codec::Json {
+fn post_state(w : World, db : sql_db::Db, owner : TurnOwner, key : String, args : base_codec::Json, post : Bool, drive_state : Option[host_connects::DriveHttpState] = None, pre_staged : Option[PreStagedPost] = None) -> base_codec::Json {
+  let _ = drive_state
+  post_state_at(db, owner, key, args, post, owner.wall_ms(w), now_mono_ms=owner.mono_ms(), places=None, pre_staged=pre_staged)
+}
+
+fn apply_state_write_post_commit(
+  owner : TurnOwner,
+  key : String,
+  turn_id : String,
+  kind : String,
+  wait_secs : Int64,
+  is_watch : Bool,
+  now_mono_ms : Int64,
+  set_progress : Bool,
+  is_progress : Bool,
+  decl_seq : Int64 = 0L,
+  progress_seq : Int64 = 0L,
+  db : Option[sql_db::Db] = None,
+) -> Unit {
+  if turn_id == "" {
+    return
+  }
+  let active_matches = match owner.active.get(key) {
+    Some(run) => run.turn == turn_id
+    None => false
+  }
+  if !active_matches {
+    return
+  }
+  if kind == "waiting" {
+    match owner.active.get(key) {
+      Some(run) => {
+        let still_waiting = match db {
+          Some(d) => if decl_seq > 0L {
+            match d.first(
+              "SELECT 1 FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL AND declared='waiting' AND state_seq=?3",
+              [base_codec::json_str(run.turn), base_codec::json_str(key), sql_db::int64_to_json(decl_seq)],
+            ) {
+              Ok(Some(_)) => true
+              _ => false
+            }
+          } else {
+            match d.first("SELECT declared FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL", [base_codec::json_str(run.turn), base_codec::json_str(key)]) {
+              Ok(Some(r)) => text_column(r, "declared") == "waiting"
+              _ => false
+            }
+          }
+          None => true
+        }
+        if still_waiting && wait_secs > 0L {
+          let eff_mono = if now_mono_ms >= 0L { now_mono_ms } else { owner.mono_ms() }
+          arm_mid_turn_wait(owner, key, run.turn, wait_secs, eff_mono, watch=is_watch, decl_seq=decl_seq)
+        }
+      }
+      None => ()
+    }
+  } else if kind == "all_done" || kind == "need_human" {
+    cancel_mid_turn_wait(owner, key, decl_seq=decl_seq)
+  }
+  if set_progress {
+    match owner.active.get(key) {
+      Some(run) => if progress_seq > run.progress_seq || (progress_seq == 0L && run.progress_seq == 0L) {
+        if progress_seq > run.progress_seq { run.progress_seq = progress_seq }
+        run.progress_post = is_progress
+      }
+      None => ()
+    }
+  }
+}
+
+pub struct StateWriteRetryJob {
+  stop : host_runtime::CancelToken
+  data : String
+  session : String
+  turn_id : String
+  post : Bool
+  args_str : String
+  rid : String
+  box : host_runtime::Mailbox[Request]
+  done : host_http::Pending
+  busy_wait_ms : Int
+  deadline_ms : Int64
+  on_busy : Option[() -> Unit]
+}
+
+fn StateWriteRetryJob::run(self : StateWriteRetryJob, w : World) -> Unit {
+  self.run_with_clock(fn() -> Int64 { clock_now_ms(w) })
+}
+
+fn StateWriteRetryJob::run_with_clock(self : StateWriteRetryJob, now_fn : () -> Int64) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    answer(self.rid, Err("station stopping"), self.done)
+    return
+  }
+  let args = match base_codec::json_parse(self.args_str) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  let kind = field(args, "kind")
+  let is_watch = prop(args, "watch") is Bool(true)
+  let raw_secs = match prop(args, "seconds") {
+    Num(n, _) if n > 0.0 => clamp_wait_seconds(n)
+    _ => if is_watch { WATCH_WAIT_SECONDS } else { 0L }
+  }
+  let db_path = self.data + "/stillfail.db"
+  let started_at = now_fn()
+  let deadline_at = started_at + (if self.deadline_ms > 0L { self.deadline_ms } else { 30000L })
+  let wait_ms = if self.busy_wait_ms > 0 { self.busy_wait_ms } else { 5000 }
+  let mut reply_body : Option[base_codec::Json] = None
+  let mut prep_attempts = 0
+  while true {
+    if host_runtime::cancelled(self.stop) {
+      reply_body = Some(text_result("station stopping", true))
+      break
+    }
+    let wdb = match sql_db::Db::attach(db_path, wait_ms=wait_ms) {
+      Ok(d) => d
+      Err(e) => {
+        if sql_db::is_busy(e) && now_fn() < deadline_at {
+          continue
+        }
+        reply_body = Some(text_result(e.message, true))
+        break
+      }
+    }
+    let seq_out : Array[Int64] = []
+    let res = post_state_core(
+      wdb,
+      None,
+      self.data,
+      self.session,
+      args,
+      self.post,
+      now_fn(),
+      now_mono_ms=-1L,
+      try_now=false,
+      expected_turn=self.turn_id,
+      allow_sync_prep=false,
+      out_seq=Some(seq_out),
+    )
+    wdb.close()
+    match res {
+      Ok(body) => {
+        if !(prop(body, "isError") is Bool(true)) {
+          let rpc = RpcResult::{
+            jsonrpc: "2.0",
+            id: match base_codec::json_parse(self.rid) { Ok(v) => v; Err(_) => base_codec::json_null() },
+            result: body,
+          }
+          let rep = reply(200, rpc.to_json())
+          let decl_seq = if seq_out.length() > 0 { seq_out[0] } else { 0L }
+          let prog_seq = if seq_out.length() > 1 { seq_out[1] } else { 0L }
+          // Deliver the HTTP 200 strictly through the actor after `apply_state_write_post_commit`
+          // arms/cancels `MID_TURN_WAITS` and updates `progress_post`, falling back to direct send
+          // only if the actor mailbox has already stopped.
+          if self.box.send(Request::StateWriteDone(self.session, self.turn_id, kind, raw_secs, is_watch, field(args, "withdraw") == "", decl_seq, prog_seq, Some((self.done, rep)))) {
+            wake()
+            return
+          }
+          let _ = self.done.send(rep)
+          return
+        }
+        reply_body = Some(body)
+        break
+      }
+      Err(why) if why == "SQLITE_BUSY" => {
+        match self.on_busy { Some(cb) => cb(); None => () }
+        if now_fn() >= deadline_at {
+          reply_body = Some(text_result("database is busy; ask again shortly", true))
+          break
+        }
+      }
+      Err(why) if why == "PENDING_PREP:ENSURE_TURN_SEQ_COLS" => {
+        if prep_attempts >= 4 {
+          reply_body = Some(text_result("turn sequence columns are not ready", true))
+          break
+        }
+        prep_attempts += 1
+        match sql_db::Db::attach(db_path, wait_ms=wait_ms) {
+          Ok(pdb) => {
+            let ensure_res = station_store::ensure_turn_seq_columns(pdb)
+            pdb.close()
+            match ensure_res {
+              Ok(()) => ()
+              Err(e) if sql_db::is_busy(e) && now_fn() < deadline_at => ()
+              Err(e) => {
+                reply_body = Some(text_result(e.message, true))
+                break
+              }
+            }
+          }
+          Err(e) if sql_db::is_busy(e) && now_fn() < deadline_at => ()
+          Err(e) => {
+            reply_body = Some(text_result(e.message, true))
+            break
+          }
+        }
+      }
+      Err(why) if why == "PENDING_PREP:INSTALL_CARD_POSTS" => {
+        if prep_attempts >= 4 {
+          reply_body = Some(text_result("card lookup is not ready", true))
+          break
+        }
+        prep_attempts += 1
+        if let Ok(pdb) = sql_db::Db::attach(db_path, wait_ms=wait_ms) {
+          let _ = station_store::install_card_post_index(pdb)
+          pdb.close()
+        }
+      }
+      Err(why) if why.starts_with("PENDING_PREP:" + readops_core::CARD_POSTS_PENDING) => {
+        if prep_attempts >= 4 {
+          reply_body = Some(text_result("card lookup is not ready", true))
+          break
+        }
+        prep_attempts += 1
+        let raw_ids = why.slice(("PENDING_PREP:" + readops_core::CARD_POSTS_PENDING).length(), why.length())
+        match base_codec::json_parse(raw_ids) {
+          Ok(Arr(xs)) => {
+            let mut prep_err : Option[String] = None
+            for x in xs {
+              let tid = match x { Num(d, _) => d.to_int64(); _ => 0L }
+              if tid > 0L {
+                match prepare_card_posts_off_actor(self.data, tid, self.stop, self.stop) {
+                  Ok(()) => ()
+                  Err(e) => { prep_err = Some(e); break }
+                }
+              }
+            }
+            match prep_err { Some(e) => { reply_body = Some(text_result(e, true)); break }; None => () }
+          }
+          _ => { reply_body = Some(text_result("card lookup is not ready", true)); break }
+        }
+      }
+      Err(why) if why == "PENDING_PREP:" + readops_core::LEGACY_EDITS_PENDING => {
+        if prep_attempts >= 4 {
+          reply_body = Some(text_result("legacy edit lookup pending", true))
+          break
+        }
+        prep_attempts += 1
+        match prepare_legacy_edits_for_fold(db_path, Some(self.stop)) {
+          Ok(()) => ()
+          Err(e) => { reply_body = Some(text_result(e, true)); break }
+        }
+      }
+      Err(why) => { reply_body = Some(text_result(why, true)); break }
+    }
+  }
+  let body = reply_body.unwrap_or(text_result("state not recorded", true))
+  let rpc = RpcResult::{
+    jsonrpc: "2.0",
+    id: match base_codec::json_parse(self.rid) { Ok(v) => v; Err(_) => base_codec::json_null() },
+    result: body,
+  }
+  let _ = self.done.send(reply(200, rpc.to_json()))
+}
+
+fn post_state_async(
+  w : World,
+  stop : host_runtime::CancelToken,
+  waits : WaitPool,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  id : base_codec::Json,
+  args : base_codec::Json,
+  done : host_http::Pending,
+  post : Bool = false,
+) -> Option[base_codec::Json] {
+  let turn_id = match owner.active.get(key) {
+    Some(run) => run.turn
+    None => match db.first("SELECT id FROM turns WHERE session_key=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => text_column(r, "id")
+      _ => ""
+    }
+  }
+  if (!post || field(args, "kind") != "") && turn_id == "" {
+    return Some(text_result("no active turn", true))
+  }
+  match post_state_core(db, Some(owner), owner.data, key, args, post, owner.wall_ms(w), now_mono_ms=owner.mono_ms(), try_now=true, expected_turn=turn_id, allow_sync_prep=false) {
+    Ok(res) => Some(res)
+    Err(why) if why == "SQLITE_BUSY" || why.starts_with("PENDING_PREP:") => {
+      let job = StateWriteRetryJob::{
+        stop: stop,
+        data: owner.data,
+        session: key,
+        turn_id: turn_id,
+        post: post,
+        args_str: base_codec::json_stringify(args),
+        rid: base_codec::json_stringify(id),
+        box: owner.box,
+        done: done,
+        busy_wait_ms: 5000,
+        deadline_ms: 30000L,
+        on_busy: None,
+      }
+      if waits.submit(Job::StateWriteRetry(job)) {
+        return None
+      }
+      Some(text_result("the station is busy; ask again shortly", true))
+    }
+    Err(why) => Some(text_result(why, true))
+  }
+}
+
+fn post_state_at(db : sql_db::Db, owner : TurnOwner, key : String, args : base_codec::Json, post : Bool, now_ms : Int64, now_mono_ms : Int64 = -1L, places : Option[host_connects::Places] = None, pre_staged : Option[PreStagedPost] = None) -> base_codec::Json {
+  match post_state_core(db, Some(owner), owner.data, key, args, post, now_ms, now_mono_ms=now_mono_ms, try_now=false, expected_turn="", allow_sync_prep=true, places=places, pre_staged=pre_staged) {
+    Ok(res) => res
+    Err(why) => text_result(why, true)
+  }
+}
+
+fn post_state_core(
+  db : sql_db::Db,
+  owner_opt : Option[TurnOwner],
+  owner_data : String,
+  key : String,
+  args : base_codec::Json,
+  post : Bool,
+  now_ms : Int64,
+  now_mono_ms : Int64 = -1L,
+  try_now : Bool = false,
+  expected_turn : String = "",
+  allow_sync_prep : Bool = true,
+  out_seq : Option[Array[Int64]] = None,
+  places : Option[host_connects::Places] = None,
+  pre_staged : Option[PreStagedPost] = None,
+) -> Result[base_codec::Json, String] {
   let sender = base_codec::json_str(key)
   let to = field(args,"to")
   let text = field(args,"text")
@@ -13,94 +340,392 @@ fn post_state(w : World, db : sql_db::Db, owner : TurnOwner, key : String, args 
     "need_human" => "need_help"
     "waiting" => "waiting"
     "" if post => ""
-    _ => return text_result("declare all_done, need_human or waiting",true)
+    _ => return Ok(text_result("declare all_done, need_human or waiting",true))
   }
   let why = field(args,match kind { "need_human" => "need"; "waiting" => "for"; _ => "done" })
-  if kind != "" && why.trim() == "" { return text_result("give a reason for this state",true) }
+  if kind != "" && why.trim() == "" { return Ok(text_result("give a reason for this state",true)) }
   let wait_seconds = if kind == "waiting" {
     let watch = prop(args,"watch") is Bool(true)
     match prop(args,"seconds") {
       Num(n,_) if n > 0.0 && n <= 43200.0 => base_codec::json_int64(clamp_wait_seconds(n))
       Null if watch => base_codec::json_int64(WATCH_WAIT_SECONDS)
-      _ => return text_result("give a wait in seconds",true)
+      _ => return Ok(text_result("give a wait in seconds",true))
     }
   } else { prop(args,"seconds") }
   let about = match prop(args,"about") {
     Null => None
     Str(ts) if kind!="" && ts.trim()!="" => Some(ts.trim())
-    _ => return text_result("about needs a state and a message timestamp",true)
+    _ => return Ok(text_result("about needs a state and a message timestamp",true))
   }
-  let result = db.tx(fn(t : sql_db::Db) -> Result[String,sql_db::SqlError] {
-    let turn = t.first("SELECT id FROM turns WHERE session_key=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",[sender])?
-    if kind != "" && turn.is_none() { return Err(reject("no active turn")) }
-    if kind=="waiting" && prop(args,"watch") is Bool(true) {
-      if !station_store::has_session_active_watch(t,key)? { return Err(reject("start a watch job before waiting with watch: true")) }
-    }
-    let mut thread = base_codec::json_null()
-    let mut number = base_codec::json_null()
-    let mut stamp = base_codec::json_null()
-    if post {
-      let th = match t.first("SELECT t.id,s.model,s.effort,s.runtime FROM thread_sessions m JOIN sessions s ON s.key=m.session JOIN threads t ON t.id=m.thread WHERE m.session=?1 AND m.left_at IS NULL AND s.archived_at IS NULL AND t.channel||'/'||t.thread_ts=?2 AND t.surface='chat' AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",[sender,base_codec::json_str(to)])? {
-        Some(row) => row
-        None => return Err(reject("unknown chat"))
-      }
-      let tid = sql_db::row_val(th,"id")
-      let num = match tid { Num(d,repr) => sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64()); _ => return Err(reject("invalid thread id")) }
-      let withdraw = field(args,"withdraw")
-      if withdraw != "" {
-        let changed = t.run("INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) SELECT thread,n,?1,?2 FROM entries WHERE thread=?3 AND ts=?4 AND author_kind='agent' AND author=?1 AND (card IS NOT NULL OR options IS NOT NULL)",[sender,sql_db::int64_to_json(clock_now_ms(w)),tid,base_codec::json_str(withdraw)])?
-        if changed == 0 { return Err(reject("no open card at that message")) }
-        return Ok("Card withdrawn.")
-      }
-      // (a card goes with the words that ask it: conversations.ts)
-      if text.trim() == "" { return Err(reject(if prop(args,"card") is Null { "a post needs text" } else { "text is required with a card: what it asks and the facts it turns on, so it can be answered from this message alone" })) }
-      let identity = base_codec::json_stringify(base_codec::json_obj([("model",sql_db::row_val(th,"model")),("effort",sql_db::row_val(th,"effort")),("runtime",sql_db::row_val(th,"runtime"))]))
-      let card = match prop(args,"card") {
-        Null => None
-        value => {
-          let card = match ConversationCard::from_json_value(value) { Ok(c) => c; Err(e) => return Err(reject(e)) }
-          if card.kind == "options" {
-            let opts = card.options.unwrap_or([])
-            if opts.length() < 1 || opts.length() > 6 { return Err(reject("choose between one and six options")) }
-            for opt in opts {
-              if opt.label.trim() == "" || (opt.action.is_some() && opt.action != Some("reply") && opt.action != Some("close")) { return Err(reject("invalid option")) }
+  if post && field(args,"reply_to").trim() != "" {
+    return Ok(text_result("reply_to is for an existing Feishu conversation: the ts of a message in it",true))
+  }
+  if kind == "need_human" && !try_now {
+    let _ = station_store::install_card_post_index(db)
+  }
+  let copied_files : Array[String] = []
+  let seq_box : Array[Int64] = []
+  let turn_box : Array[String] = []
+  let mut result : Result[String, sql_db::SqlError] = Err(reject("state not recorded"))
+  let mut ensured_turn_seq = false
+  let mut prepped_cards = false
+  for _attempt in 0..<3 {
+    copied_files.clear()
+    seq_box.clear()
+    turn_box.clear()
+    let run_tx = fn() -> Result[String, sql_db::SqlError] {
+      db.tx(fn(t : sql_db::Db) -> Result[String,sql_db::SqlError] {
+        let turn = if expected_turn != "" {
+          t.first("SELECT id FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL LIMIT 1",[base_codec::json_str(expected_turn),sender])?
+        } else {
+          t.first("SELECT id FROM turns WHERE session_key=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",[sender])?
+        }
+        if kind != "" && turn.is_none() {
+          return Err(reject(if expected_turn != "" { "the turn ended while checking the question" } else { "no active turn" }))
+        }
+        if kind=="waiting" && prop(args,"watch") is Bool(true) {
+          if !station_store::has_session_active_watch(t,key)? { return Err(reject("start a watch job before waiting with watch: true")) }
+        }
+        let mut thread = base_codec::json_null()
+        let mut number = base_codec::json_null()
+        let mut stamp = base_codec::json_null()
+        let mut post_tid = base_codec::json_null()
+        let mut post_num = 0L
+        let mut post_identity = ""
+        let mut post_card : Option[String] = None
+        let mut post_text = ""
+        let mut post_ws = ""
+        let mut post_paths : Array[String] = []
+        if post {
+          let slash = to.index_of("/")
+          if slash <= 0 || slash + 1 >= to.length() { return Err(reject("unknown chat")) }
+          let to_ch = to.slice(0, slash)
+          let to_ts = to.slice(slash + 1, to.length())
+          let th = match t.first("SELECT t.id,s.model,s.effort,s.runtime,s.workspace FROM threads t JOIN thread_sessions m ON m.thread=t.id AND m.session=?1 AND m.left_at IS NULL JOIN sessions s ON s.key=m.session AND s.archived_at IS NULL WHERE t.surface='chat' AND t.channel=?2 AND t.thread_ts=?3 AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",[sender,base_codec::json_str(to_ch),base_codec::json_str(to_ts)])? {
+            Some(row) => row
+            None => return Err(reject("unknown chat"))
+          }
+          let tid = sql_db::row_val(th,"id")
+          let num = match tid { Num(d,repr) => sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64()); _ => return Err(reject("invalid thread id")) }
+          let withdraw = field(args,"withdraw")
+          if withdraw != "" {
+            let changed = t.run("INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) SELECT thread,n,?1,?2 FROM entries WHERE thread=?3 AND ts=?4 AND author_kind='agent' AND author=?1 AND (card IS NOT NULL OR options IS NOT NULL)",[sender,sql_db::int64_to_json(now_ms),tid,base_codec::json_str(withdraw)])?
+            if changed == 0 { return Err(reject("no open card at that message")) }
+            return Ok("Card withdrawn.")
+          }
+          // (a card goes with the words that ask it: conversations.ts)
+          if text.trim() == "" { return Err(reject(if prop(args,"card") is Null { "a post needs text" } else { "text is required with a card: what it asks and the facts it turns on, so it can be answered from this message alone" })) }
+          let identity = base_codec::json_stringify(base_codec::json_obj([("model",sql_db::row_val(th,"model")),("effort",sql_db::row_val(th,"effort")),("runtime",sql_db::row_val(th,"runtime"))]))
+          let card = match prop(args,"card") {
+            Null => None
+            value => {
+              if field(value,"type") == "login" {
+                if field(value,"login").trim() == "" { return Err(reject("login card requires login id")) }
+                Some(base_codec::json_stringify(value))
+              } else {
+                let card = match ConversationCard::from_json_value(value) { Ok(c) => c; Err(e) => return Err(reject(e)) }
+                if card.kind == "options" {
+                  let opts = card.options.unwrap_or([])
+                  if opts.length() < 1 || opts.length() > 6 { return Err(reject("choose between one and six options")) }
+                  for opt in opts {
+                    if opt.label.trim() == "" || (opt.action.is_some() && opt.action != Some("reply") && opt.action != Some("close")) { return Err(reject("invalid option")) }
+                  }
+                } else if card.kind != "text" { return Err(reject("unsupported conversational card")) }
+                Some(card.to_json())
+              }
             }
-          } else if card.kind != "text" { return Err(reject("unsupported conversational card")) }
-          Some(card.to_json())
+          }
+          let ws_dir = text_column(th, "workspace")
+          let (final_text, final_paths) = match pre_staged {
+            Some(ps) => (ps.text, [])
+            None => {
+              let raw_paths = match letter_paths(args) { Ok(ps) => ps; Err(e) => return Err(reject(e)) }
+              match prepare_local_links(text, raw_paths, ws_dir) {
+                Ok(res) => res
+                Err(e) => return Err(reject(e))
+              }
+            }
+          }
+          if final_paths.length() > LETTER_FILES_MOST {
+            return Err(reject("at most 10 files per message"))
+          }
+          if card.is_some() && about.is_some() {
+            return Err(reject("omit about when posting a new card"))
+          }
+          post_tid = tid
+          post_num = num
+          post_identity = identity
+          post_card = card
+          post_text = final_text
+          post_ws = ws_dir
+          post_paths = final_paths
+          thread = tid
+        }
+        let mut about_target : Option[Map[String,base_codec::Json]] = None
+        if kind != "" {
+          about_target = match about {
+            Some(ts) => {
+              if kind == "need_human" {
+                let tids : Array[base_codec::Json] = []
+                if post {
+                  tids.push(thread)
+                } else {
+                  let (told_threads, _) = threads_told_of(t, key)?
+                  for item in told_threads { tids.push(sql_db::int64_to_json(item.0)) }
+                }
+                let sq_args = base_codec::json_obj([
+                  ("key", sender),
+                  ("threads", base_codec::json_arr(tids)),
+                  ("ts", base_codec::json_str(ts)),
+                ])
+                match readops_core::state_question(t, sq_args) {
+                  Ok(v) => match field(v, "kind") {
+                    "missing" => return Err(reject("about must be the ts of a message in your conversation"))
+                    "proposal" => return Err(reject("a project proposal is not a blocking question; do not end with need_human about it"))
+                    "invalid" => return Err(reject("about must point to your visible question"))
+                    "answered" => return Err(reject("that question is no longer pending"))
+                    "found" => match prop(v, "about") {
+                      Arr(xs) if xs.length() == 3 => {
+                        let m : Map[String, base_codec::Json] = Map::new()
+                        m.set("thread", xs[0])
+                        m.set("n", xs[1])
+                        m.set("ts", xs[2])
+                        Some(m)
+                      }
+                      _ => return Err(reject("about must point to your visible question"))
+                    }
+                    _ => return Err(reject("about must point to your visible question"))
+                  }
+                  Err(readops_core::ReadError::Refused(_, msg)) => return Err(reject(msg))
+                  Err(e) => return Err(reject(readops_core::read_error_message(e)))
+                }
+              } else {
+                let found = if post {
+                  t.first("SELECT e.thread,e.n,e.ts,e.author_kind,e.author,e.proposal FROM entries e WHERE e.thread=?1 AND e.ts=?2 AND e.kind='message' ORDER BY e.at DESC LIMIT 1",[thread,base_codec::json_str(ts)])?
+                } else {
+                  let (told_threads, _) = threads_told_of(t, key)?
+                  let id_arr : Array[base_codec::Json] = []
+                  for item in told_threads { id_arr.push(sql_db::int64_to_json(item.0)) }
+                  t.first("SELECT e.thread,e.n,e.ts,e.author_kind,e.author,e.proposal FROM entries e WHERE e.thread IN (SELECT CAST(value AS INTEGER) FROM json_each(?1)) AND e.ts=?2 AND e.kind='message' ORDER BY e.at DESC LIMIT 1",[base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(id_arr))),base_codec::json_str(ts)])?
+                }
+                match found {
+                  None => return Err(reject("about must be the ts of a message in your conversation"))
+                  Some(r) => Some(r)
+                }
+              }
+            }
+            None if !post && kind=="need_human" => {
+              let (told_threads, _) = threads_told_of(t, key)?
+              let tids : Array[base_codec::Json] = []
+              for item in told_threads { tids.push(sql_db::int64_to_json(item.0)) }
+              match readops_core::state_pending_card(t, base_codec::json_obj([("threads", base_codec::json_arr(tids))])) {
+                Ok(Arr(xs)) if xs.length() == 3 => {
+                  let m : Map[String, base_codec::Json] = Map::new()
+                  m.set("thread", xs[0])
+                  m.set("n", xs[1])
+                  m.set("ts", xs[2])
+                  Some(m)
+                }
+                Ok(_) => return Err(reject("need_human requires a visible question: post what you need with chat_post kind=need_human, or give about pointing to your question (a pending answer card is used by default). need alone is not a message to the person"))
+                Err(readops_core::ReadError::Refused(_, msg)) => return Err(reject(msg))
+                Err(e) => return Err(reject(readops_core::read_error_message(e)))
+              }
+            }
+            _ => None
+          }
+        }
+        let mut clear_about_null = false
+        if post && kind == "need_human" && about.is_none() && post_card.is_none() {
+          match readops_core::state_pending_card(t, base_codec::json_obj([("threads", base_codec::json_arr([post_tid]))])) {
+            Ok(Arr(xs)) if xs.length() == 3 => {
+              let m : Map[String, base_codec::Json] = Map::new()
+              m.set("thread", xs[0])
+              m.set("n", xs[1])
+              m.set("ts", xs[2])
+              about_target = Some(m)
+            }
+            Ok(_) => clear_about_null = true
+            Err(readops_core::ReadError::Refused(_, msg)) => return Err(reject(msg))
+            Err(e) => return Err(reject(readops_core::read_error_message(e)))
+          }
+        }
+        if post {
+          let final_attachments : Option[String] = match pre_staged {
+            Some(ps) => if ps.attachments_json != "" { Some(ps.attachments_json) } else { None }
+            None => if post_paths.length() > 0 && post_ws != "" {
+              let uploads_real = match uploads_of(owner_data, post_ws) {
+                Some(u) => {
+                  let _ = station_sys::mkdir_p(u)
+                  match uploads_of(owner_data, post_ws) {
+                    Some(r) => r
+                    None => return Err(reject("cannot use chat uploads directory"))
+                  }
+                }
+                None => return Err(reject("cannot use chat uploads directory"))
+              }
+              let post_places = match places {
+                Some(p) => p
+                None => host_connects::Places::new(station_sys::os_name() == "darwin", "", own=owner_data)
+              }
+              match copy_attachments(post_ws, uploads_real, post_paths, now_ms, post_places) {
+                Ok(items) => {
+                  for item in items {
+                    let p = field(item, "path")
+                    if p != "" { copied_files.push(p) }
+                  }
+                  Some(base_codec::json_stringify(base_codec::json_arr(items)))
+                }
+                Err(e) => return Err(reject(e))
+              }
+            } else {
+              None
+            }
+          }
+          let msg = station_store::NewMessage::{thread:post_num,ts:None,author_kind:"agent",author:key,agent_identity:Some(post_identity),text:Some(post_text),attachments:final_attachments,quotes:None,declared:optional(state),client:None,card:post_card,options:None,proposal:None,at:now_ms}
+          let (n,_) = station_store::insert_message_in_tx(t,msg)?
+          thread = post_tid
+          number = sql_db::int64_to_json(n)
+          stamp = base_codec::json_str(station_store::format_message_ts(msg.at,n))
+        }
+        if kind != "" {
+          let turn_row = match turn { Some(r) => r; None => return Err(reject("no active turn")) }
+          let id = sql_db::row_val(turn_row, "id")
+          if let Some(ps) = pre_staged {
+            match ps.expected_turn {
+              TurnExpectation::ActiveTurn(exp) => if text_column(turn_row, "id") != exp {
+                return Err(reject("turn already ended"))
+              }
+              TurnExpectation::NoActiveTurn => return Err(reject("no active turn"))
+            }
+          }
+          turn_box.push(text_column(turn_row, "id"))
+          match about_target {
+            Some(r) => { thread=sql_db::row_val(r,"thread"); number=sql_db::row_val(r,"n"); stamp=sql_db::row_val(r,"ts") }
+            None if clear_about_null => {
+              thread = base_codec::json_null()
+              number = base_codec::json_null()
+              stamp = base_codec::json_null()
+            }
+            None => ()
+          }
+          match t.first("UPDATE turns SET declared=?1,need=?2,wait_seconds=?3,wait_for=?4,wait_watch=?5,about_thread=?6,about_n=?7,about_ts=?8,state_seq=COALESCE(state_seq,0)+1,progress_seq=COALESCE(progress_seq,0)+1 WHERE id=?9 AND ended_at IS NULL RETURNING state_seq,progress_seq",[base_codec::json_str(state),base_codec::json_str(why),wait_seconds,prop(args,"for"),prop(args,"watch"),thread,number,stamp,id])? {
+            Some(sr) => {
+              seq_box.push(match sql_db::row_val(sr, "state_seq") { Num(d, _) => d.to_int64(); _ => 0L })
+              seq_box.push(match sql_db::row_val(sr, "progress_seq") { Num(d, _) => d.to_int64(); _ => 0L })
+            }
+            None => return Err(reject("no active turn"))
+          }
+        } else if post {
+          match turn {
+            Some(r) => {
+              turn_box.push(text_column(r, "id"))
+              match t.first("UPDATE turns SET progress_seq=COALESCE(progress_seq,0)+1 WHERE id=?1 AND ended_at IS NULL RETURNING progress_seq", [sql_db::row_val(r, "id")])? {
+                Some(sr) => {
+                  seq_box.push(0L)
+                  seq_box.push(match sql_db::row_val(sr, "progress_seq") { Num(d, _) => d.to_int64(); _ => 0L })
+                }
+                None => ()
+              }
+            }
+            None => ()
+          }
+        }
+        if post { Ok("Posted to "+to+ (if kind == "" { "." } else { ", and recorded state "+kind+"." })) } else { Ok("Recorded state "+kind+".") }
+      })
+    }
+    result = if try_now { station_store::try_now_db(db, run_tx) } else { run_tx() }
+    match result {
+      Err(e) if sql_db::is_busy(e) => {
+        for p in copied_files { let _ = station_sys::unlink(p) }
+        return Err("SQLITE_BUSY")
+      }
+      Err(e) if !allow_sync_prep && is_missing_turn_seq_col_err(e) => {
+        for p in copied_files { let _ = station_sys::unlink(p) }
+        return Err("PENDING_PREP:ENSURE_TURN_SEQ_COLS")
+      }
+      Err(e) if allow_sync_prep && !ensured_turn_seq && is_missing_turn_seq_col_err(e) => {
+        for p in copied_files { let _ = station_sys::unlink(p) }
+        copied_files.clear()
+        ensured_turn_seq = true
+        match station_store::ensure_turn_seq_columns(db) {
+          Ok(()) => ()
+          Err(me) if sql_db::is_busy(me) => return Err("SQLITE_BUSY")
+          Err(me) => {
+            result = Err(me)
+            break
+          }
         }
       }
-      let msg = station_store::NewMessage::{thread:num,ts:None,author_kind:"agent",author:key,agent_identity:Some(identity),text:Some(text),attachments:None,quotes:None,declared:optional(state),client:None,card:card,options:None,proposal:None,at:clock_now_ms(w)}
-      let (n,_) = station_store::insert_message_in_tx(t,msg)?
-      thread = tid
-      number = sql_db::int64_to_json(n)
-      stamp = base_codec::json_str(station_store::format_message_ts(msg.at,n))
-    }
-    if kind != "" {
-      let id = match turn { Some(r) => sql_db::row_val(r,"id"); None => return Err(reject("no active turn")) }
-      let target = match about {
-        Some(ts) => {
-          let found = t.first("SELECT e.thread,e.n,e.ts FROM thread_sessions m JOIN entries e ON e.thread=m.thread WHERE m.session=?1 AND m.left_at IS NULL AND e.ts=?2 AND e.kind='message' AND (?3 IS NULL OR e.thread=?3) ORDER BY e.at DESC LIMIT 1",[sender,base_codec::json_str(ts),thread])?
-          if found.is_none() { return Err(reject("about must name a message in your conversation")) }
-          found
+      Err(e) if !allow_sync_prep && e.message.contains("no such table: card_post_meta") => {
+        for p in copied_files { let _ = station_sys::unlink(p) }
+        return Err("PENDING_PREP:INSTALL_CARD_POSTS")
+      }
+      Err(e) if !allow_sync_prep && (e.message.starts_with(readops_core::CARD_POSTS_PENDING) || e.message == readops_core::LEGACY_EDITS_PENDING) => {
+        for p in copied_files { let _ = station_sys::unlink(p) }
+        return Err("PENDING_PREP:" + e.message)
+      }
+      Err(e) if allow_sync_prep && !prepped_cards && e.message.starts_with(readops_core::CARD_POSTS_PENDING) => {
+        for p in copied_files { let _ = station_sys::unlink(p) }
+        copied_files.clear()
+        prepped_cards = true
+        let raw_ids = e.message.slice(readops_core::CARD_POSTS_PENDING.length(), e.message.length())
+        match base_codec::json_parse(raw_ids) {
+          Ok(Arr(xs)) => {
+            for x in xs {
+              let tid = match x { Num(d, _) => d.to_int64(); _ => 0L }
+              if tid > 0L {
+                while true {
+                  match builders_core::card_posts_step(db, tid, limit=64) {
+                    Ok(true) => break
+                    Ok(false) => ()
+                    Err(_) => break
+                  }
+                }
+              }
+            }
+          }
+          _ => break
         }
-        None if !post && kind=="need_human" => t.first("SELECT e.thread,e.n,e.ts FROM thread_sessions m JOIN pending_cards c ON c.thread=m.thread JOIN entries e ON e.thread=c.thread AND e.n=c.n WHERE m.session=?1 AND m.left_at IS NULL AND e.author_kind='agent' AND e.author=?1 ORDER BY e.at DESC,e.n DESC LIMIT 1",[sender])?
-        _ => None
       }
-      match target {
-        Some(r) => { thread=sql_db::row_val(r,"thread"); number=sql_db::row_val(r,"n"); stamp=sql_db::row_val(r,"ts") }
-        None => ()
-      }
-      let _ = t.run("UPDATE turns SET declared=?1,need=?2,wait_seconds=?3,wait_for=?4,wait_watch=?5,about_thread=?6,about_n=?7,about_ts=?8 WHERE id=?9 AND ended_at IS NULL",[base_codec::json_str(state),base_codec::json_str(why),wait_seconds,prop(args,"for"),prop(args,"watch"),thread,number,stamp,id])?
+      _ => break
     }
-    if post { Ok("Posted to "+to+ (if kind == "" { "." } else { ", and recorded state "+kind+"." })) } else { Ok("Recorded state "+kind+".") }
-  })
+  }
   match result {
     Ok(s) => {
-      if field(args,"withdraw")=="" {
-        match owner.active.get(key) { Some(run) => run.progress_post = kind==""; None => () }
+      let committed_seq = if seq_box.length() > 0 { seq_box[0] } else { 0L }
+      let committed_prog_seq = if seq_box.length() > 1 { seq_box[1] } else { 0L }
+      let committed_turn = if turn_box.length() > 0 { turn_box[0] } else { expected_turn }
+      match out_seq { Some(a) => { a.push(committed_seq); a.push(committed_prog_seq) }; None => () }
+      let no_turn_staged = match pre_staged { Some(ps) => ps.expected_turn is TurnExpectation::NoActiveTurn; None => false }
+      match owner_opt {
+        Some(owner) => {
+          let is_watch = prop(args, "watch") is Bool(true)
+          let raw_secs = match prop(args, "seconds") {
+            Num(n, _) if n > 0.0 => clamp_wait_seconds(n)
+            _ => if is_watch { WATCH_WAIT_SECONDS } else { 0L }
+          }
+          apply_state_write_post_commit(
+            owner,
+            key,
+            committed_turn,
+            kind,
+            raw_secs,
+            is_watch,
+            now_mono_ms,
+            !no_turn_staged && field(args, "withdraw") == "",
+            kind == "",
+            decl_seq=committed_seq,
+            progress_seq=committed_prog_seq,
+            db=Some(db),
+          )
+        }
+        None => ()
       }
-      text_result(s,false)
+      Ok(text_result(s,false))
     }
-    Err(e) => text_result(e.message,true)
+    Err(e) => {
+      for p in copied_files { let _ = station_sys::unlink(p) }
+      Ok(text_result(e.message,true))
+    }
   }
 }

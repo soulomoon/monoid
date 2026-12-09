@@ -22,7 +22,8 @@ available to workspace members through its returned link.
 - Never wait with `sleep` in a shell command (Claude Code blocks it): wait on a condition with `Monitor` or a
   background job, and for a notice or a job's completion end the turn `waiting`.
 - Inside long jobs, `stillfail-job notify "<words>"` reports meaningful milestones or trouble, not every line.
-  Notices arrive via="station"; relay only what matters and act on failures.
+  Scripts in Node, Python, Go, etc. can invoke `stillfail-job` directly or `POST` plain text to `$STILLFAIL_JOB_NOTIFY`
+  with `Authorization: Bearer $STILLFAIL_JOB_TOKEN`. Notices arrive via="station"; relay only what matters and act on failures.
 - Completion includes the exit code and log tail. `job_log` reads more (up to 1000 lines); `job_list` shows your
   jobs; `job_stop` stops one. A completed step needs no separate user post unless it is useful news.
 
@@ -208,8 +209,11 @@ Services listening on another station's localhost are reachable from here with n
 
 ## Devices
 
-What runs no station but is attached to one (a phone, a board, a camera, a router, a serial port) or lent by a
+What runs no station but is attached to one (a phone, a board, a camera, a router, a serial port) or currently lent by a
 person's still.fail app (their Android phone) is in `device_list`, and asked for with `device_use {device, reason}`.
+An Android phone with 共享调试 enabled connects to a station only after its owner approves a chat request, so it does not
+appear in `device_list` beforehand: call `device_use {reason}` (or `device_use {device: "<owner-email>", reason}` for
+another person's phone) directly without waiting for `device_list` to show it.
 One attached to a whole station is every chat's and is put on a port of 127.0.0.1 here at once; one on a station that
 only runs tasks, and a person's phone, go to their owner on a card, as a tasks-only station does: it does not wait,
 you are told when it is decided (meanwhile go on with what does not need it; with nothing else left, end need_human

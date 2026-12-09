@@ -1,0 +1,247 @@
+import "base_codec"
+import "form"
+import "lock"
+import "sql_db"
+import "station_vault"
+
+test "p3(vault-grant-forget-bounded): O(1) total_changes == 1 across 40 and 400 other workspaces and 0 DELETE on encrypted grant" {
+  let deltas : Array[Int] = []
+  for others in [40, 400] {
+    let db = lc_db()
+    p3_ok_sql(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<others {
+        let ows = "other-" + i.to_string()
+        let oid = "g-" + i.to_string()
+        p3_ok_sql(db.run("INSERT INTO vault_grants(ws,id,session,body) VALUES(?,?,'s','{}')", [text(ows), text(oid)]), "seed sql")
+      }
+      Ok(())
+    }), "tx")
+    lc_seed_plain_grant(db, "w1", "mine", "s1", "alice@x.test", "i1", "chat", 5000L, 5000L, 0L)
+    p3_ok_sql(db.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w1','enc1','s1',?)", [text("{\"request\":{\"owner\":\"alice@x.test\"},\"grant\":{\"vault\":\"v_enc\"}}")]), "sql")
+    let before = mi_total_changes(db)
+    debug_assert(match revoke_plain(db, "w1", "mine", "alice@x.test") { Ok(true) => true; _ => false }, "revoke plain")
+    let after = mi_total_changes(db)
+    deltas.push(after - before)
+    // Encrypted grant drop via revoke_plain does 0 DELETEs
+    let before_enc = mi_total_changes(db)
+    debug_assert(match revoke_plain(db, "w1", "enc1", "alice@x.test") { Ok(false) => true; _ => false }, "enc grant untouched")
+    debug_assert(mi_total_changes(db) - before_enc == 0, "zero SQLite changes on encrypted grant")
+    db.close()
+  }
+  debug_assert(deltas == [1, 1], "revoke_plain total_changes stays exactly 1 for 40 and 400 other workspaces")
+}
+
+test "p3(vault-once-handover): dual-connection one-use claim race and write-failure retry preservation" {
+  let (dir, path) = p3_wal_dir("once_ho")
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db1.exec("PRAGMA journal_mode=WAL"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, text TEXT, card TEXT, at INTEGER)"), "sql")
+  debug_assert(ensure_vault_use_index_schema(db1).is_ok(), "schema")
+  let db2 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+
+  p3_ok_sql(db1.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@x.test',NULL)", []), "sql")
+  p3_ok_sql(db1.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x.test',0,?)", [text("{\"id\":\"i1\",\"owner\":\"alice@x.test\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_once_ho\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")]), "sql")
+  lc_seed_plain_grant(db1, "w1", "g_race", "s1", "alice@x.test", "i1", "once", 5000L, 5000L, 0L)
+  lc_seed_plain_grant(db1, "w1", "g_retry", "s1", "alice@x.test", "i1", "once", 5000L, 5000L, 0L)
+
+  let c1 = Caller::{ token: "tok1", workspace: "w1" }
+  // 1. Write-failure on g_retry leaves grant available to retry cleanly
+  p3_ok_sql(db1.exec("CREATE TRIGGER fail_once_upd BEFORE UPDATE ON vault_grants WHEN NEW.id='g_retry' BEGIN SELECT RAISE(ABORT,'disk full'); END"), "sql")
+  debug_assert(claim_plain(db1, c1, "w1", "g_retry", "env", 1000L, fn() -> Bool { true }).is_err(), "failed write refuses claim")
+  p3_ok_sql(db1.exec("DROP TRIGGER fail_once_upd"), "sql")
+  let ok_retry = claim_plain(db2, c1, "w1", "g_retry", "env", 1001L, fn() -> Bool { true })
+  debug_assert(match ok_retry { Ok(r) => r.secret == "sk_once_ho"; Err(_) => false }, "retry succeeds on db2 after failed write")
+
+  // 2. Two connections competing on g_race: db1 wins, db2 immediately refused with 403 one use
+  let win = claim_plain(db1, c1, "w1", "g_race", "env", 1000L, fn() -> Bool { true })
+  debug_assert(win.is_ok(), "db1 claims g_race")
+  let lose = claim_plain(db2, c1, "w1", "g_race", "env", 1000L, fn() -> Bool { true })
+  debug_assert(match lose { Err(Refused(403, m)) => m.contains("one use"); _ => false }, "db2 refused after db1 spent one-use grant")
+
+  db2.close()
+  db1.close()
+  p3_wal_cleanup(dir, path)
+}
+
+test "p3(vault-restore-startup): dual-connection concurrent renewal survives cleanup and deleted item invalidates restored grant" {
+  let (dir, path) = p3_wal_dir("restore_race")
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db1.exec("PRAGMA journal_mode=WAL"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, text TEXT, card TEXT, at INTEGER)"), "sql")
+  debug_assert(ensure_vault_use_index_schema(db1).is_ok(), "schema")
+  let db2 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+
+  p3_ok_sql(db1.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@x.test',NULL)", []), "sql")
+  p3_ok_sql(db1.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x.test',0,?)", [text("{\"id\":\"i1\",\"owner\":\"alice@x.test\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_live\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")]), "sql")
+  p3_ok_sql(db1.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<40 {
+      lc_seed_plain_grant(db1, "w1", "exp_" + mi_pad3(i), "s1", "alice@x.test", "i1", "hour", 500L, 500L, 0L)
+    }
+    lc_seed_plain_grant(db1, "w1", "renewed", "s1", "alice@x.test", "i1", "hour", 500L, 500L, 600L)
+    Ok(())
+  }), "tx")
+  // Step first batch on db1; concurrently db2 renews "renewed" to until=5000L before second batch reaches it
+  let after1 = match restore_plain_batch(db1, 1000L, 0L) { Ok(n) => n; Err(e) => panic(e.message) }
+  lc_seed_plain_grant(db2, "w1", "renewed", "s1", "alice@x.test", "i1", "hour", 5000L, 5000L, 600L)
+  let mut cur = after1
+  for _step in 0..<10 {
+    let next = match restore_plain_batch(db1, 1000L, cur) { Ok(n) => n; Err(e) => panic(e.message) }
+    if next <= cur { break }
+    cur = next
+  }
+  debug_assert(db1.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='renewed'", []).unwrap_or(None).is_some(), "concurrently renewed grant survives cleanup")
+  debug_assert(db1.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='exp_000'", []).unwrap_or(None).is_none(), "expired grants removed")
+
+  // Deleted item on db2 invalidates claiming the restored grant
+  p3_ok_sql(db2.run("UPDATE vault_plain SET body=? WHERE ws='w1' AND id='i1'", [text("{\"id\":\"i1\",\"owner\":\"alice@x.test\",\"kind\":\"token\",\"name\":\"API\",\"deleted\":true,\"fields\":{},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")]), "sql")
+  let c1 = Caller::{ token: "tok1", workspace: "w1" }
+  debug_assert(claim_plain(db1, c1, "w1", "renewed", "env", 1000L, fn() -> Bool { true }).is_err(), "deleted item invalidates restored grant")
+
+  db2.close()
+  db1.close()
+  p3_wal_cleanup(dir, path)
+}
+
+test "p3(vault-joins-bounded): atomic join approval updates vault members and converges join tombstone" {
+  let seed = test_seed32(121)
+  let (st, _, dev_id, _) = test_make_signed_genesis("w", "alice", "alice@example.test", p_rep("77", 32), seed)
+  let (db, store) = p_db()
+  let vid = "v_01HZZZZZZZZZZZZZZZZZZZZZ71"
+  let v0 = p_make_vault("w", vid, 0.0, "alice", "Shared", ["alice"], 0.0, 100.0, seed, vscope="workspace")
+  debug_assert(store.put_vault(v0).is_ok(), "seed v0")
+  let snap0 = match store.vault_snapshot("w", vid) { Ok(Some(s)) => s; _ => panic("snap0") }
+  // Seed a pending join request from bob
+  let bp = p_box_pub(7)
+  let join_body = form::Json::Obj([
+    ("v", form::Json::Num(1.0)),
+    ("ws", form::Json::Str("w")),
+    ("vault", form::Json::Str(vid)),
+    ("sub", form::Json::Str("bob")),
+    ("state", form::Json::Str("pending")),
+    ("device", form::Json::Str(p_rep("b", 64))),
+    ("box", form::Json::Str(bp)),
+    ("at", form::Json::Num(110.0)),
+    ("sig", form::Json::Obj([("key", form::Json::Str("ed25519:" + p_rep("c", 64))), ("alg", form::Json::Str("Ed25519")), ("sig", form::Json::Str(p_rep("d", 128)))])),
+  ])
+  let jres = store.put_join_if(join_body, snap0.body, None, false)
+  debug_assert(match jres { Ok(true) => true; _ => false }, "put pending join")
+
+  // Atomically approve join while updating vault members to ["alice", "bob"] with wrapped key for bob's device
+  let v1 = p_sign(
+    form::Json::Obj([
+      ("v", form::Json::Num(1.0)),
+      ("ws", form::Json::Str("w")),
+      ("id", form::Json::Str(vid)),
+      ("seq", form::Json::Num(1.0)),
+      ("owner", form::Json::Str("alice")),
+      ("name", form::Json::Str("Shared")),
+      ("members", form::Json::Arr([form::Json::Str("alice"), form::Json::Str("bob")])),
+      ("epoch", form::Json::Num(1.0)),
+      (
+        "keys",
+        form::Json::Arr([
+          form::Json::Obj([
+            ("cert", form::Json::Obj([("device", form::Json::Str(p_rep("b", 64))), ("box", form::Json::Str(bp))])),
+            ("wrapped", form::Json::Str("AAAA")),
+          ]),
+        ]),
+      ),
+      ("scope", form::Json::Str("workspace")),
+      ("at", form::Json::Num(120.0)),
+    ]),
+    station_vault::TAG_VAULT,
+    seed,
+  )
+  let spec = station_vault::ApproveJoinSpec::{
+    sub: "bob",
+    at: 110L,
+    device: p_rep("b", 64),
+    box_key: bp,
+    sig: p_rep("d", 128),
+  }
+  let approved = store.put_vault_checked(v1, Some(snap0.body), added_subs=["bob"], approve_join=Some(spec))
+  debug_assert(match approved { station_vault::VaultWriteResult::Saved => true; _ => false }, "atomic join approval saved")
+  debug_assert(store.in_vault("w", "bob", vid), "bob is now a member of vault")
+  // Pending join converged via joined_up_to >= at so handle_get_joins returns empty
+  let jsnap = match store.join_snapshot("w", vid, "bob") { Ok(Some(s)) => s; _ => panic("jsnap") }
+  debug_assert(jsnap.joined_up_to == 110L, "joined_up_to watermark advanced to 110")
+  let ctx = p_ctx(store, fn(_w : String) -> Option[lock::LockState] { Some(st) })
+  let r_joins = station_vault::handle_get_joins(ctx, p_viewer("w", "alice", "owner", dev_id))
+  debug_assert(r_joins.status == 200 && !form::json_stringify(r_joins.body).contains("\"bob\""), "approved join no longer returned as pending")
+  db.close()
+}
+
+test "p3(vault-outcome-outbox): failed grant or typed save write rolls back atomically and allows clean retry" {
+  let db = lc_db()
+  p3_ok_sql(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@x.test',NULL)", []), "sql")
+  p3_ok_sql(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x.test',0,?)", [text("{\"id\":\"i1\",\"owner\":\"alice@x.test\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_ok\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")]), "sql")
+  let c1 = Caller::{ token: "tok1", workspace: "w1" }
+  let plain = fn() -> Bool { true }
+  let req = UseRequest::{ id: "r_out", item: "i1", mode: "env", hosts: [], reason: "test", command: "", timeout: ("idle", 3600) }
+  debug_assert(request_plain(db, c1, "w1", req, 1000L, plain).is_ok(), "request_plain")
+
+  // 1. Trigger failure on vault_grants insert rolls back request status change so no partial grant/decision remains
+  p3_ok_sql(db.exec("CREATE TRIGGER fail_grant_ins BEFORE INSERT ON vault_grants BEGIN SELECT RAISE(ABORT,'outbox fail'); END"), "sql")
+  debug_assert(decide_plain(db, "w1", "w1", "alice@x.test", "r_out", Once, 1001L, plain).is_err(), "failed grant decision returns Err")
+  p3_ok_sql(db.exec("DROP TRIGGER fail_grant_ins"), "sql")
+  let st_after_fail = match db.first("SELECT status FROM vault_requests WHERE ws='w1' AND id='r_out'", []) { Ok(Some(r)) => row_text(r, "status"); _ => "" }
+  debug_assert(st_after_fail == "pending", "request rolled back to pending after grant write failure")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='r_out'", []).unwrap_or(None).is_none(), "no grant left behind")
+
+  // 2. Retry succeeds cleanly once fault clears
+  debug_assert(decide_plain(db, "w1", "w1", "alice@x.test", "r_out", Once, 1002L, plain).is_ok(), "retry decide_plain succeeds")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='r_out'", []).unwrap_or(None).is_some(), "grant persisted after retry")
+  db.close()
+}
+
+test "p3(vault-uses-index): ready page reads while foreground writer holds lock and post-wait membership check" {
+  let (dir, path) = p3_wal_dir("uses_lock")
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db1.exec("PRAGMA journal_mode=WAL"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER, title TEXT)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, title TEXT, auto_title TEXT)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)"), "sql")
+  p3_ok_sql(db1.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, text TEXT, card TEXT, at INTEGER)"), "sql")
+  debug_assert(ensure_vault_use_index_schema(db1).is_ok(), "schema")
+  let db2 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+
+  up_put_req(db1, "w", "r1", "granted", "{\"ws\":\"w\",\"id\":\"r1\",\"vault\":\"v1\",\"item\":\"i1\",\"at\":10,\"mode\":\"env\",\"status\":\"granted\"}")
+  while match builders_vault::backfill_use_preparation(db1, text("w")) { Ok(d) => !d; Err(_) => panic("bf") } {}
+
+  // Ready page read on db2 succeeds without blocking while db1 holds BEGIN IMMEDIATE write transaction
+  let tx_ok = db1.tx(fn(w : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = w.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w','g_hold','s','{}')", [])?
+    let q = builders_vault::UseRead::{
+      ws: text("w"),
+      vault: js_json::utf16_units("v1"),
+      owner: None,
+      limit: base_codec::json_int(10),
+    }
+    let rows = match builders_vault::try_read_uses_with_status(db2, q) {
+      Ok(Some(rs)) => rs
+      _ => panic("ready read under writer lock failed")
+    }
+    debug_assert(rows.length() == 1 && rows[0].1.contains("\"i1\""), "ready page served while foreground writer holds lock")
+    Ok(())
+  })
+  debug_assert(tx_ok.is_ok(), "foreground writer tx committed")
+
+  // Post-wait membership check in UseCompletion::finish returns empty page when member_allowed flips false
+  let comp = UseCompletion::{
+    request_id: 1,
+    query: UsesQuery::{ workspace: "w", vault: "v1", email: "a@x.test", limit: 10 },
+    page: VaultReply::{ status: 200, body: "{\"uses\":[{\"item\":\"i1\"}]}" },
+  }
+  let denied_reply = comp.finish(fn() -> Bool { false })
+  debug_assert(denied_reply.status == 200 && !denied_reply.body.contains("i1"), "post-wait revoked membership returns empty page without leaking uses")
+
+  db2.close()
+  db1.close()
+  p3_wal_cleanup(dir, path)
+}

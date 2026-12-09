@@ -1,0 +1,381 @@
+// Full parity tests for:
+// - station/test/chat-list-home-batching.test.ts
+// - station/test/chat-list-home-index.test.ts
+// - station/test/chat-list-home-interleaved.test.ts
+// - station/test/chat-list-home-source.test.ts
+// - station/test/chat-list-home-overlap.test.ts (core + multi-round churn)
+
+import "base_codec"
+import "builders_core"
+import "builders_recent"
+import "sql_db"
+
+test "parity(chat-list-home-batching): single-bounded-batch completion and second-half failure full-batch rollback + retry" {
+  // 1. 40 ordinary old chats fit in one bounded home batch (limit=64).
+  let db1 = recent_db()
+  br_sess(db1, "away", Some("away"))
+  for i in 0..<20 {
+    let _ = br_thread(db1, "away-" + i.to_string(), home=Some("away"))
+    let _ = br_thread(db1, "orphan-" + i.to_string(), home=None)
+  }
+  let prep1 = match builders_recent::Preparation::new(db1, limit=64) { Ok(p) => p; Err(_) => panic("prep1") }
+  let steps1 = prep_all(prep1, Some("home"), Some("home"), max_steps=16)
+  debug_assert(steps1 <= 8, "40 simple chats finish in bounded steps, got " + steps1.to_string())
+  debug_assert(br_count(db1, "SELECT total AS n FROM recent_home_meta WHERE id = 1") == 20, "home total=20")
+  db1.close()
+
+  // 2. 20 shared overlap chats fit in one bounded overlap batch (limit=64).
+  let db2 = recent_db()
+  br_sess(db2, "here", Some("here"))
+  for i in 0..<20 {
+    let tid = br_thread(db2, "shared-" + i.to_string(), home=None)
+    br_join(db2, tid, "here")
+    br_join(db2, tid, "missing")
+  }
+  let prep2 = match builders_recent::Preparation::new(db2, limit=64) { Ok(p) => p; Err(_) => panic("prep2") }
+  let steps2 = prep_all(prep2, Some("here"), Some("here"), max_steps=20)
+  debug_assert(steps2 <= 12, "20 overlap chats finish in bounded steps, got " + steps2.to_string())
+  debug_assert(br_count(db2, "SELECT total AS n FROM recent_home_overlap_totals WHERE ws = 'here'") == 20, "overlap total=20")
+  br_page_eq(br_page_opt(db2, Some("here"), Some("here"), 5), br_ref_ids(db2, Some("here"), Some("here"), 5), "home overlap page")
+  db2.close()
+
+  // 3. Second-half failure on recent_home_rows rolls back entire batch (rows, total, work, dirty) + retry succeeds.
+  let db3 = recent_db()
+  let _ = br_thread(db3, "first", home=None)
+  let second = br_thread(db3, "second", home=None)
+  debug_assert(builders_recent::install_home(db3).is_ok(), "install_home")
+  br_exec(
+    db3,
+    "CREATE TRIGGER fail_later_home BEFORE INSERT ON recent_home_rows WHEN NEW.thread = " + second.to_string() + " BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+  )
+  let prep3 = match builders_recent::Preparation::new(db3, limit=64) { Ok(p) => p; Err(_) => panic("prep3") }
+  let mut failed = false
+  for _ in 0..<10 {
+    match prep3.step(Some("home"), Some("home")) {
+      Err(_) => {
+        failed = true
+        break
+      }
+      Ok(_) => ()
+    }
+  }
+  debug_assert(failed, "fail_later_home trigger must abort batch")
+  debug_assert(br_count(db3, "SELECT COUNT(*) AS n FROM recent_home_rows") == 0, "0 home rows after rollback")
+  debug_assert(br_count(db3, "SELECT total AS n FROM recent_home_meta WHERE id = 1") == 0, "home total=0 after rollback")
+  debug_assert(br_count(db3, "SELECT COUNT(*) AS n FROM recent_home_dirty") == 2, "both chats stay dirty")
+  debug_assert(br_count(db3, "SELECT COUNT(*) AS n FROM recent_home_work") == 0, "0 home work after rollback")
+  br_exec(db3, "DROP TRIGGER fail_later_home;")
+  let _ = prep_all(prep3, Some("home"), Some("home"))
+  debug_assert(br_count(db3, "SELECT total AS n FROM recent_home_meta WHERE id = 1") == 2, "home total=2 after retry")
+  db3.close()
+
+  // 4. Second-half failure on recent_home_overlap_rows rolls back entire batch + retry succeeds.
+  let db4 = recent_db()
+  br_sess(db4, "here", Some("here"))
+  let t_a = br_thread(db4, "ov-first", home=None)
+  br_join(db4, t_a, "here")
+  br_join(db4, t_a, "missing")
+  let t_b = br_thread(db4, "ov-second", home=None)
+  br_join(db4, t_b, "here")
+  br_join(db4, t_b, "missing")
+  debug_assert(builders_recent::install_overlap(db4).is_ok(), "install_overlap")
+  br_exec(
+    db4,
+    "CREATE TRIGGER fail_later_overlap BEFORE INSERT ON recent_home_overlap_rows WHEN NEW.thread = " + t_b.to_string() + " BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+  )
+  let prep4 = match builders_recent::Preparation::new(db4, limit=64) { Ok(p) => p; Err(_) => panic("prep4") }
+  let mut ov_failed = false
+  for _ in 0..<20 {
+    match prep4.step(Some("here"), Some("here")) {
+      Err(_) => {
+        ov_failed = true
+        break
+      }
+      Ok(_) => ()
+    }
+  }
+  debug_assert(ov_failed, "fail_later_overlap trigger must abort batch")
+  debug_assert(br_count(db4, "SELECT COUNT(*) AS n FROM recent_home_overlap_rows") == 0, "0 overlap rows after rollback")
+  debug_assert(br_count(db4, "SELECT COUNT(*) AS n FROM recent_home_overlap_totals") == 0, "0 overlap totals after rollback")
+  debug_assert(br_count(db4, "SELECT COUNT(*) AS n FROM recent_home_overlap_dirty") == 2, "2 overlap dirty")
+  debug_assert(br_count(db4, "SELECT COUNT(*) AS n FROM recent_home_overlap_work") == 0, "0 overlap work")
+  br_exec(db4, "DROP TRIGGER fail_later_overlap;")
+  let _ = prep_all(prep4, Some("here"), Some("here"))
+  debug_assert(br_count(db4, "SELECT total AS n FROM recent_home_overlap_totals WHERE ws = 'here'") == 2, "overlap total=2 after retry")
+  db4.close()
+}
+
+test "parity(chat-list-home-index): cursor behind-arrival, session moves, named non-delay, and replacement matrix (recursive ON/OFF)" {
+  for recursive in [false, true] {
+    // 1. Named-to-named move and members of chat with a home do not delay default home.
+    let db = recent_db()
+    br_exec(db, if recursive { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" })
+    br_sess(db, "a", Some("a"))
+    br_sess(db, "b", Some("b"))
+    let named = br_thread(db, "named", home=Some("a"))
+    let missing_home = br_thread(db, "missing-h", home=Some("missing"))
+    let prep = match builders_recent::Preparation::new(db, limit=2) { Ok(p) => p; Err(_) => panic("prep") }
+    let _ = prep_all(prep, Some("fallback"), Some("fallback"))
+    br_page_eq(br_page_opt(db, Some("fallback"), Some("fallback"), 5), ([missing_home], 1), "initial fallback")
+
+    // Moving between two named workspaces does not invalidate fallback home.
+    br_run(db, "UPDATE threads SET home = 'b' WHERE id = ?1", [sql_db::int64_to_json(named)])
+    br_page_eq(br_page_opt(db, Some("fallback"), Some("fallback"), 5), ([missing_home], 1), "named->named no delay")
+
+    // Joining/removing member on a chat with an explicit home does not invalidate fallback home.
+    br_join(db, named, "a")
+    br_page_eq(br_page_opt(db, Some("fallback"), Some("fallback"), 5), ([missing_home], 1), "join named-home no delay")
+    br_run(db, "DELETE FROM thread_sessions WHERE thread = ?1 AND session = 'a'", [sql_db::int64_to_json(named)])
+    br_page_eq(br_page_opt(db, Some("fallback"), Some("fallback"), 5), ([missing_home], 1), "remove named-home no delay")
+
+    // Moving to unknown home invalidates fallback and adds it after prep.
+    br_run(db, "UPDATE threads SET home = 'missing' WHERE id = ?1", [sql_db::int64_to_json(named)])
+    debug_assert(br_page_opt(db, Some("fallback"), Some("fallback"), 5) is None, "unknown home invalidates")
+    let _ = prep_all(prep, Some("fallback"), Some("fallback"))
+    br_page_eq(br_page_opt(db, Some("fallback"), Some("fallback"), 5), br_ref_ids(db, Some("fallback"), Some("fallback"), 5), "unknown home added")
+
+    // 2. Membership change behind home scan cursor is not lost.
+    let many = br_thread(db, "many", home=None)
+    for i in 0..<8 {
+      let k = "ag-" + i.to_string()
+      br_sess(db, k, Some("work"))
+      br_join(db, many, k)
+    }
+    step_ok(prep, Some("fallback"), Some("fallback"), "home-index behind-cursor step")
+    br_join(db, many, "000-missing")
+    let _ = prep_all(prep, Some("fallback"), Some("fallback"))
+    debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM recent_home_rows WHERE thread = ?1", [sql_db::int64_to_json(many)]) == 1, "many included")
+    br_run(db, "DELETE FROM thread_sessions WHERE thread = ?1 AND session = '000-missing'", [sql_db::int64_to_json(many)])
+    let _ = prep_all(prep, Some("fallback"), Some("fallback"))
+    debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM recent_home_rows WHERE thread = ?1", [sql_db::int64_to_json(many)]) == 0, "many removed")
+
+    // 3. Session moving between named and NULL repeatedly while marking reconciles all 8 chats.
+    br_sess(db, "mover", Some("work"))
+    for i in 0..<8 {
+      let tid = br_thread(db, "mv-" + i.to_string(), home=if i < 4 { Some("mover") } else { None })
+      if i >= 4 { br_join(db, tid, "mover") }
+    }
+    let _ = prep_all(prep, Some("fallback"), Some("fallback"))
+    br_run(db, "UPDATE sessions SET ws = NULL WHERE key = 'mover'", [])
+    step_ok(prep, Some("fallback"), Some("fallback"), "home-index mover step")
+    br_run(db, "UPDATE sessions SET ws = 'work' WHERE key = 'mover'", [])
+    br_run(db, "UPDATE sessions SET ws = NULL WHERE key = 'mover'", [])
+    let _ = prep_all(prep, Some("fallback"), Some("fallback"))
+    br_page_eq(br_page_opt(db, Some("fallback"), Some("fallback"), 50), br_ref_ids(db, Some("fallback"), Some("fallback"), 50), "mover reconciled")
+    db.close()
+
+    // 4. Replacing number / timestamp / timestamp update / thread_state keeps default home exact.
+    for how in ["number", "timestamp", "timestamp update", "state"] {
+      let dbr = recent_db()
+      br_exec(dbr, if recursive { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" })
+      let chat = br_thread(dbr, "chat", created_at=100L)
+      let other = br_thread(dbr, "other", created_at=50L)
+      let _ = other
+      br_msg(dbr, chat, 1, 1L, ts=Some("same"))
+      if how == "timestamp update" {
+        br_msg(dbr, chat, 2, 2L, kind="edit", ts=Some("different"))
+      }
+      let pr = match builders_recent::Preparation::new(dbr, limit=2) { Ok(p) => p; Err(_) => panic("pr") }
+      let _ = prep_all(pr, Some("home"), Some("home"))
+      br_page_eq(br_page_opt(dbr, Some("home"), Some("home"), 5), br_ref_ids(dbr, Some("home"), Some("home"), 5), "pre " + how)
+      if how == "number" {
+        br_run(dbr, "INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'edit','person','p','edit',2)", [sql_db::int64_to_json(chat)])
+      } else if how == "timestamp" {
+        br_run(dbr, "INSERT OR REPLACE INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,2,'edit','same','person','p','edit',2)", [sql_db::int64_to_json(chat)])
+      } else if how == "timestamp update" {
+        br_run(dbr, "UPDATE OR REPLACE entries SET ts = 'same' WHERE thread = ?1 AND n = 2", [sql_db::int64_to_json(chat)])
+      } else {
+        br_run(dbr, "INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,1,NULL,NULL,0)", [sql_db::int64_to_json(chat)])
+      }
+      debug_assert(br_page_opt(dbr, Some("home"), Some("home"), 5) is None, "invalidated after " + how)
+      let _ = prep_all(pr, Some("home"), Some("home"))
+      br_page_eq(br_page_opt(dbr, Some("home"), Some("home"), 5), br_ref_ids(dbr, Some("home"), Some("home"), 5), "post " + how)
+      dbr.close()
+    }
+  }
+}
+
+test "parity(chat-list-home-source): 8 visibility rules, 131-member bounded scan, and covering index EXPLAIN QUERY PLAN" {
+  let db = recent_db()
+  br_sess(db, "named", Some("work"))
+  br_sess(db, "no-ws", None)
+  br_sess(db, "", Some("work"))
+  let cases : Array[(String, Option[String], Array[String])] = [
+    ("named-home", Some("named"), ["no-ws"]),
+    ("missing-home", Some("missing"), ["named"]),
+    ("default-home", Some("no-ws"), []),
+    ("empty-home-key", Some(""), []),
+    ("orphan", None, []),
+    ("named-members", None, ["named"]),
+    ("unknown-member", None, ["named", "missing"]),
+    ("default-member", None, ["named", "no-ws"]),
+  ]
+  for i in 0..<cases.length() {
+    let (name, h, ms) = cases[i]
+    let tid = br_thread(db, name, home=h, created_at=(i + 1).to_int64())
+    for m in ms { br_join(db, tid, m) }
+  }
+  let prep = match builders_recent::Preparation::new(db, limit=1) { Ok(p) => p; Err(_) => panic("prep") }
+  let _ = prep_all(prep, Some("fallback"), Some("fallback"))
+  br_page_eq(br_page_opt(db, Some("fallback"), Some("fallback"), 100), br_ref_ids(db, Some("fallback"), Some("fallback"), 100), "8 visibility cases")
+
+  // 131-member chat (130 named + 1 zzz-unknown) scanned in bounded limit=3 steps (>40 steps).
+  let many = br_thread(db, "many-131", home=None, created_at=999L)
+  let seed_ok = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<130 {
+      let pad = if i < 10 { "00" } else if i < 100 { "0" } else { "" }
+      let k = "agent-" + pad + i.to_string()
+      br_sess(t, k, Some("work"))
+      br_join(t, many, k)
+    }
+    br_join(t, many, "zzz-unknown")
+    Ok(())
+  })
+  debug_assert(seed_ok.is_ok(), "seed 131 members")
+  let prep3 = match builders_recent::Preparation::new(db, limit=3) { Ok(p) => p; Err(_) => panic("prep3") }
+  let steps = prep_all(prep3, Some("fallback"), Some("fallback"), max_steps=200)
+  debug_assert(steps > 40, "131 members at limit=3 requires >40 bounded steps, got " + steps.to_string())
+  br_page_eq(br_page_opt(db, Some("fallback"), Some("fallback"), 100), br_ref_ids(db, Some("fallback"), Some("fallback"), 100), "131-member included")
+
+  // EXPLAIN QUERY PLAN on exact FIRST/NEXT home chat member seek queries uses covering index without TEMP B-TREE.
+  let q1 = "SELECT session FROM thread_sessions WHERE thread = CAST(?1 AS INTEGER) ORDER BY session LIMIT ?2"
+  let q2 = "SELECT session FROM thread_sessions WHERE thread = CAST(?1 AS INTEGER) AND session > ?2 ORDER BY session LIMIT ?3"
+  let p1 = plan_text(db, q1, [sql_db::int64_to_json(many), base_codec::json_int(3)])
+  let p2 = plan_text(db, q2, [sql_db::int64_to_json(many), base_codec::json_str("agent-010"), base_codec::json_int(3)])
+  debug_assert(p1.contains("COVERING INDEX sqlite_autoindex_thread_sessions_1") && !p1.contains("TEMP B-TREE"), "p1=" + p1)
+  debug_assert(p2.contains("COVERING INDEX sqlite_autoindex_thread_sessions_1") && !p2.contains("TEMP B-TREE"), "p2=" + p2)
+  db.close()
+}
+
+test "parity(chat-list-home-interleaved): 2 recursive x 2 prep modes x 200 deterministic writes vs reference" {
+  for recursive in [false, true] {
+    for partial in [false, true] {
+      let db = recent_db()
+      br_exec(db, if recursive { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" })
+      br_sess(db, "one", Some("A"))
+      br_sess(db, "two", Some("B"))
+      br_sess(db, "default", None)
+
+      let mut seed : Int64 = 0x845ab613L
+      let pick = fn(n : Int) -> Int {
+        seed = (seed ^ ((seed << 13) & 0xFFFFFFFFL)) & 0xFFFFFFFFL
+        seed = (seed ^ (seed >> 17)) & 0xFFFFFFFFL
+        seed = (seed ^ ((seed << 5) & 0xFFFFFFFFL)) & 0xFFFFFFFFL
+        (seed % n.to_int64()).to_int()
+      }
+      let mut name_seq = 0
+      let add_chat = fn() -> Int64 {
+        let ts = "chat-" + name_seq.to_string()
+        name_seq += 1
+        br_thread(db, ts, created_at=pick(20).to_int64())
+      }
+      for i in 0..<10 {
+        let tid = add_chat()
+        if i % 3 == 0 {
+          let h = if i % 2 == 0 { "one" } else { "missing" }
+          br_run(db, "UPDATE threads SET home = ?1 WHERE id = ?2", [base_codec::json_str(h), sql_db::int64_to_json(tid)])
+        } else {
+          br_join(db, tid, if i % 2 == 0 { "one" } else { "two" })
+        }
+      }
+      let prep = match builders_recent::Preparation::new(db, limit=3) { Ok(p) => p; Err(_) => panic("prep") }
+      let _ = prep_all(prep, Some("A"), Some("A"))
+      let _ = prep_all(prep, Some("B"), Some("B"))
+
+      let check_all = fn(step : Int) -> Unit {
+        for ws in ["A", "B"] {
+          for lim in [1, 3, 20] {
+            match br_page_opt(db, Some(ws), Some("fallback"), lim) {
+              Some(got) => br_page_eq(Some(got), br_ref_ids(db, Some(ws), Some("fallback"), lim), "ws " + ws + " step " + step.to_string())
+              None => ()
+            }
+            match br_page_opt(db, Some(ws), Some(ws), lim) {
+              Some(got) => br_page_eq(Some(got), br_ref_ids(db, Some(ws), Some(ws), lim), "home " + ws + " step " + step.to_string())
+              None => ()
+            }
+          }
+        }
+      }
+      let sessions = ["one", "two", "default", "missing"]
+      for step in 0..<200 {
+        let rows = match db.all("SELECT id FROM threads ORDER BY id", []) { Ok(r) => r; Err(e) => panic(e.message) }
+        let tid = if rows.length() > 0 { br_i64(sql_db::row_val(rows[pick(rows.length())], "id")) } else { add_chat() }
+        let act = pick(8)
+        if act == 0 {
+          let hs : Array[Option[String]] = [None, Some("one"), Some("two"), Some("missing")]
+          br_run(db, "UPDATE threads SET home = ?1 WHERE id = ?2", [br_opt_text(hs[pick(4)]), sql_db::int64_to_json(tid)])
+        } else if act == 1 {
+          br_join(db, tid, sessions[pick(4)])
+        } else if act == 2 {
+          br_run(db, "DELETE FROM thread_sessions WHERE thread = ?1 AND session = ?2", [sql_db::int64_to_json(tid), base_codec::json_str(sessions[pick(4)])])
+        } else if act == 3 {
+          br_run(db, "INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','p','hi',?3)", [sql_db::int64_to_json(tid), base_codec::json_int(1 + pick(4)), base_codec::json_int(pick(100))])
+        } else if act == 4 {
+          br_run(db, "UPDATE entries SET at = ?1 WHERE thread = ?2 AND n = ?3", [base_codec::json_int(pick(100)), sql_db::int64_to_json(tid), base_codec::json_int(1 + pick(4))])
+        } else if act == 5 {
+          let wvals : Array[Option[String]] = [None, Some("A"), Some("B")]
+          br_run(db, "UPDATE sessions SET ws = ?1 WHERE key = ?2", [br_opt_text(wvals[pick(3)]), base_codec::json_str(sessions[pick(3)])])
+        } else if act == 6 {
+          if rows.length() > 3 {
+            br_run(db, "DELETE FROM threads WHERE id = ?1", [sql_db::int64_to_json(tid)])
+          } else {
+            let _ = add_chat()
+          }
+        } else {
+          let _ = add_chat()
+        }
+        check_all(step)
+        if partial {
+          let nsteps = pick(5)
+          for _ in 0..<nsteps {
+            let ws_pick = if pick(2) == 0 { "A" } else { "B" }
+            debug_assert(prep.step(Some(ws_pick), Some(ws_pick)).is_ok(), "partial step")
+            check_all(step)
+          }
+        } else {
+          let _ = prep_all(prep, Some("A"), Some("A"))
+          let _ = prep_all(prep, Some("B"), Some("B"))
+        }
+        check_all(step)
+      }
+      let _ = prep_all(prep, Some("A"), Some("A"))
+      let _ = prep_all(prep, Some("B"), Some("B"))
+      check_all(200)
+      db.close()
+    }
+  }
+}
+
+test "parity(chat-list-home-overlap): multi-round overlap churn, new scope behind cursor, and repeated home toggles" {
+  for recursive in [false, true] {
+    let db = recent_db()
+    br_exec(db, if recursive { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" })
+    let shared = br_thread(db, "shared-many", home=None)
+    let wss = ["w00", "w01", "w02", "w03", "w04", "w05", "w06", "w07"]
+    for w in wss {
+      br_sess(db, w, Some(w))
+      br_join(db, shared, w)
+    }
+    br_sess(db, "000-new", Some("000-new"))
+    br_join(db, shared, "000-new")
+    br_join(db, shared, "zzz-missing")
+    let prep = match builders_recent::Preparation::new(db, limit=2) { Ok(p) => p; Err(_) => panic("prep") }
+    for w in wss {
+      let _ = prep_all(prep, Some(w), Some(w))
+      debug_assert(br_count(db, "SELECT total AS n FROM recent_home_overlap_totals WHERE ws = ?1", [base_codec::json_str(w)]) == 1, "ov 1 for " + w)
+    }
+    // Add 000-new behind cursor, then toggle zzz-missing out and back in.
+    let _ = prep_all(prep, Some("000-new"), Some("000-new"))
+    debug_assert(br_count(db, "SELECT total AS n FROM recent_home_overlap_totals WHERE ws = '000-new'") == 1, "000-new ov=1")
+    br_run(db, "DELETE FROM thread_sessions WHERE thread = ?1 AND session = 'zzz-missing'", [sql_db::int64_to_json(shared)])
+    step_ok(prep, Some("w00"), Some("w00"), "home-overlap toggle step")
+    br_join(db, shared, "zzz-missing")
+    for w in ["w00", "w01", "w02", "w03", "w04", "w05", "w06", "w07", "000-new"] {
+      let _ = prep_all(prep, Some(w), Some(w))
+      debug_assert(br_count(db, "SELECT total AS n FROM recent_home_overlap_totals WHERE ws = ?1", [base_codec::json_str(w)]) == 1, "final ov=1 for " + w)
+      br_page_eq(br_page_opt(db, Some(w), Some(w), 5), br_ref_ids(db, Some(w), Some(w), 5), "final page " + w)
+    }
+    debug_assert(br_count(db, "SELECT COUNT(*) AS n FROM recent_home_overlap_rows WHERE thread = ?1", [sql_db::int64_to_json(shared)]) == 9, "9 overlap rows")
+    db.close()
+  }
+}

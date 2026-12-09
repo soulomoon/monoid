@@ -1,0 +1,516 @@
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "station_sys"
+
+// Parity tests for `station/test/sending-pack.test.ts` (all 5 cases) and `station/test/handover-bounded.test.ts` (jobs.json -> jobs.log migration & truncation).
+
+fn sp_tmp(tag : String) -> String {
+  let dir = "/tmp/host-upkeep-sp-" + tag + "-" + random_hex(6)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  dir
+}
+
+fn sp_write(path : String, data : Bytes) -> String {
+  debug_assert(station_sys::write_file_atomic(path, data), "write " + path)
+  crypto::sha256_hex(data)
+}
+
+fn sp_read(path : String) -> Bytes {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => b
+    Err(_) => panic("read failed: " + path)
+  }
+}
+
+fn sp_has_tmp(dir : String) -> Bool {
+  match station_sys::read_dir_under_nofollow(dir, ".") {
+    Some(entries) => {
+      for e in entries { if e.0.ends_with(".tmp") { return true } }
+      false
+    }
+    None => false
+  }
+}
+
+fn sp_lacking(there : String, hashes : Array[String], packs : Bool) -> base_codec::Json {
+  let missing : Array[base_codec::Json] = []
+  for h in hashes {
+    if station_sys::stat_raw_err(there + "/" + h).is_err() {
+      missing.push(base_codec::json_str(h))
+    }
+  }
+  let fs : Array[(String, base_codec::Json)] = [("lacking", base_codec::json_arr(missing))]
+  if packs { fs.push(("pack", base_codec::json_str(PACK_ENCODING))) }
+  base_codec::json_obj(fs)
+}
+
+fn sp_receive_ro(there : String, req : base_codec::Json, ro : station_sys::ReadOnlyFile, scratch : String) -> Result[base_codec::Json, String] {
+  // Copy ReadOnlyFile into a spool file on disk, then invoke production `receive_pack_put` or single-file put.
+  let spool_name = "spool-" + random_hex(6) + ".bin"
+  let fd = match station_sys::create_excl_open_under_nofollow(scratch, spool_name, 384) {
+    Ok(h) => h
+    Err(rc) => { let _ = ro.close(); return Err("spool create err " + rc.to_string()) }
+  }
+  let sha = crypto::Sha256::new()
+  let mut off = 0L
+  while off < ro.size {
+    let rem = ro.size - off
+    let want = if rem > 262144L { 262144L } else { rem }
+    match ro.pread(off, want) {
+      Ok(c) => {
+        if c.length() == 0 { break }
+        sha.update(c)
+        match station_sys::file_pwrite(fd, off, c) { Ok(_) => (); Err(rc) => { let _ = station_sys::file_rw_close(fd); let _ = ro.close(); return Err("spool write " + rc.to_string()) } }
+        off = off + c.length().to_int64()
+      }
+      Err(rc) => { let _ = station_sys::file_rw_close(fd); let _ = ro.close(); return Err("ro read " + rc.to_string()) }
+    }
+  }
+  let _ = station_sys::file_rw_close(fd)
+  let _ = ro.close()
+  let spath = scratch + "/" + spool_name
+  if jstr(req, "pack") == PACK_ENCODING {
+    let sp = host_mesh::Spooled::{ path: spath, sha256: sha.finalize_hex(), error: "" }
+    return receive_pack_put(there, req, None, Some(sp))
+  }
+  let name = jstr(req, "name")
+  let got_sha = sha.finalize_hex()
+  if got_sha != name {
+    let _ = station_sys::unlink(spath)
+    return Err(CHANGED_THERE)
+  }
+  let _ = station_sys::mkdir_p(there)
+  if !station_sys::rename(spath, there + "/" + name) {
+    let _ = station_sys::unlink(spath)
+    return Err("rename failed")
+  }
+  Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+}
+
+test "parity(sending-pack): 500 small files go in 1 zstd pack (<30% wire bytes), byte-for-byte, zero .tmp" {
+  let base = sp_tmp("500")
+  let room = base + "/room"
+  let scratch = base + "/scratch"
+  let there = base + "/there"
+  debug_assert(station_sys::mkdir_p(room) && station_sys::mkdir_p(scratch) && station_sys::mkdir_p(there), "mkdirs")
+  let entries : Array[PackEntry] = []
+  let mut raw_total = 0L
+  for i in 0..<500 {
+    let p = room + "/notes-" + i.to_string() + ".md"
+    let sb = StringBuilder::new()
+    sb.write_string("# Note " + i.to_string() + "\n\n")
+    for _ in 0..<(20 + (i % 7)) {
+      sb.write_string("What the agent did in step " + (i % 17).to_string() + ": read the file, ran the tests, wrote the change.\n")
+    }
+    let data = sb.to_string().to_bytes()
+    raw_total = raw_total + data.length().to_int64()
+    let h = sp_write(p, data)
+    entries.push(PackEntry::{ hash: h, path: p, size: data.length().to_int64() })
+  }
+  let mut put_calls = 0
+  let mut wire_bytes = 0L
+  let ask = fn(req : base_codec::Json, _raw : Option[String]) -> Result[base_codec::Json, String] {
+    if jstr(req, "method") == "handover.lacking" { return Ok(sp_lacking(there, strs(jget(req, "hashes")), true)) }
+    Err("unexpected " + jstr(req, "method"))
+  }
+  let ask_file = fn(req : base_codec::Json, ro : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+    put_calls = put_calls + 1
+    wire_bytes = wire_bytes + ro.size
+    debug_assert(jstr(req, "pack") == PACK_ENCODING, "sent as zstd pack")
+    sp_receive_ro(there, req, ro, scratch)
+  }
+  let took = match send_pack_batch(scratch, entries, true, ask, ask_file, "") { Ok(t) => t; Err(e) => panic("500 pack failed: " + e) }
+  debug_assert(put_calls == 1, "500 files went in 1 pack request, got " + put_calls.to_string())
+  debug_assert(took.length() == 500, "all 500 reported took")
+  debug_assert(wire_bytes * 10L < raw_total * 3L, "compressed <30%: " + wire_bytes.to_string() + " of " + raw_total.to_string())
+  for e in entries {
+    debug_assert(crypto::sha256_hex(sp_read(there + "/" + e.hash)) == e.hash, "file byte-for-byte: " + e.path)
+  }
+  debug_assert(!sp_has_tmp(there), "no .tmp left in there")
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), base.as_cstr(), -1, 30000)
+}
+
+test "parity(sending-pack): non-strict aborts truncated/rewritten/gone files mid-pack and keeps neighbors; strict fails with WENT/CHANGED" {
+  let base = sp_tmp("mut")
+  let room = base + "/room"
+  let scratch = base + "/scratch"
+  let there = base + "/there"
+  debug_assert(station_sys::mkdir_p(room) && station_sys::mkdir_p(scratch) && station_sys::mkdir_p(there), "mkdirs")
+  let p_first = room + "/a-first.md"
+  let p_short = room + "/b-shorter.bin"
+  let p_rewr = room + "/c-rewritten.bin"
+  let p_gone = room + "/d-gone.bin"
+  let p_last = room + "/e-last.md"
+  let h_first = sp_write(p_first, "before the others\n".to_bytes())
+  let big = Bytes::new(600000)
+  for i in 0..<600000 { big[i] = ((i * 31 + 7) & 255).to_byte() }
+  let h_short = sp_write(p_short, big)
+  let med = Bytes::new(100000)
+  for i in 0..<100000 { med[i] = ((i * 17 + 3) & 255).to_byte() }
+  let h_rewr = sp_write(p_rewr, med)
+  let h_gone = sp_write(p_gone, "will be deleted".to_bytes())
+  let h_last = sp_write(p_last, "after the others\n".to_bytes())
+
+  // Mutate before/during non-strict pack: rewrite p_rewr, delete p_gone, rewrite p_short to different content.
+  let med2 = Bytes::new(100000)
+  for i in 0..<100000 { med2[i] = ((i * 29 + 11) & 255).to_byte() }
+  let _ = sp_write(p_rewr, med2)
+  let _ = station_sys::unlink(p_gone)
+  let short2 = Bytes::new(50000)
+  for i in 0..<50000 { short2[i] = ((i * 13 + 5) & 255).to_byte() }
+  let _ = sp_write(p_short, short2)
+
+  let entries = [
+    PackEntry::{ hash: h_first, path: p_first, size: 18L },
+    PackEntry::{ hash: h_short, path: p_short, size: 600000L },
+    PackEntry::{ hash: h_rewr, path: p_rewr, size: 100000L },
+    PackEntry::{ hash: h_gone, path: p_gone, size: 15L },
+    PackEntry::{ hash: h_last, path: p_last, size: 17L },
+  ]
+  let ask = fn(req : base_codec::Json, _raw : Option[String]) -> Result[base_codec::Json, String] {
+    Ok(sp_lacking(there, strs(jget(req, "hashes")), true))
+  }
+  let ask_file = fn(req : base_codec::Json, ro : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+    sp_receive_ro(there, req, ro, scratch)
+  }
+  let took = match send_pack_batch(scratch, entries, false, ask, ask_file, "") { Ok(t) => t; Err(e) => panic("non-strict failed: " + e) }
+  debug_assert(took.length() == 2 && took[0].hash == h_first && took[1].hash == h_last, "only intact neighbors took")
+  debug_assert(station_sys::stat_raw_err(there + "/" + h_first).is_ok() && station_sys::stat_raw_err(there + "/" + h_last).is_ok(), "neighbors written")
+  debug_assert(station_sys::stat_raw_err(there + "/" + h_short).is_err() && station_sys::stat_raw_err(there + "/" + h_rewr).is_err() && station_sys::stat_raw_err(there + "/" + h_gone).is_err(), "changed/gone omitted")
+  debug_assert(!sp_has_tmp(there), "no .tmp left")
+
+  // Strict: changed file fails with CHANGED; gone file fails with WENT.
+  let err_changed = send_pack_batch(scratch, [PackEntry::{ hash: h_rewr, path: p_rewr, size: 100000L }], true, ask, ask_file, "")
+  match err_changed { Err(e) => debug_assert(e == CHANGED, "strict changed fails with CHANGED, got: " + e); Ok(_) => panic("expected CHANGED") }
+  let err_gone = send_pack_batch(scratch, [PackEntry::{ hash: h_gone, path: p_gone, size: 15L }], true, ask, ask_file, "")
+  match err_gone { Err(e) => debug_assert(e == WENT, "strict gone fails with WENT, got: " + e); Ok(_) => panic("expected WENT") }
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), base.as_cstr(), -1, 30000)
+}
+
+test "parity(sending-pack): partial pack disconnect retries only what peer still lacks; legacy peer falls back to per-file put" {
+  let base = sp_tmp("retry")
+  let room = base + "/room"
+  let scratch = base + "/scratch"
+  let there = base + "/there"
+  debug_assert(station_sys::mkdir_p(room) && station_sys::mkdir_p(scratch) && station_sys::mkdir_p(there), "mkdirs")
+  let entries : Array[PackEntry] = []
+  for i in 0..<8 {
+    let p = room + "/part-" + i.to_string() + ".bin"
+    let b = Bytes::new(4096)
+    for k in 0..<4096 { b[k] = ((i * 53 + k * 7) & 255).to_byte() }
+    let h = sp_write(p, b)
+    entries.push(PackEntry::{ hash: h, path: p, size: 4096L })
+  }
+  let mut pack_attempts = 0
+  let mut second_count = 0
+  let ask = fn(req : base_codec::Json, _raw : Option[String]) -> Result[base_codec::Json, String] {
+    Ok(sp_lacking(there, strs(jget(req, "hashes")), true))
+  }
+  let ask_file = fn(req : base_codec::Json, ro : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+    pack_attempts = pack_attempts + 1
+    if pack_attempts == 1 {
+      // Simulate peer having committed the first 3 files before the connection dropped.
+      let _ = ro.close()
+      for i in 0..<3 {
+        let _ = sp_write(there + "/" + entries[i].hash, sp_read(entries[i].path))
+      }
+      return Err("no-answer-retry")
+    }
+    second_count = match base_codec::json_get(req, "count") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+    sp_receive_ro(there, req, ro, scratch)
+  }
+  let took = match send_pack_batch(scratch, entries, true, ask, ask_file, "no-answer-retry") { Ok(t) => t; Err(e) => panic("retry failed: " + e) }
+  debug_assert(pack_attempts == 2, "retried once")
+  debug_assert(second_count == 5, "second pack carried only 5 remaining files, got " + second_count.to_string())
+  debug_assert(took.length() == 8, "all 8 accounted took")
+  for e in entries { debug_assert(station_sys::stat_raw_err(there + "/" + e.hash).is_ok(), "present: " + e.hash) }
+
+  // Legacy station fallback (lacking omits `pack`): sends 1 file per request without `pack`.
+  let there_legacy = base + "/there-legacy"
+  debug_assert(station_sys::mkdir_p(there_legacy), "mkdir legacy")
+  let mut legacy_puts = 0
+  let ask_legacy = fn(req : base_codec::Json, _raw : Option[String]) -> Result[base_codec::Json, String] {
+    Ok(sp_lacking(there_legacy, strs(jget(req, "hashes")), false))
+  }
+  let ask_file_legacy = fn(req : base_codec::Json, ro : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+    legacy_puts = legacy_puts + 1
+    debug_assert(jstr(req, "pack") == "", "legacy put has no pack field")
+    sp_receive_ro(there_legacy, req, ro, scratch)
+  }
+  let leg_entries = [entries[0], entries[1], entries[2]]
+  let leg_took = match send_pack_batch(scratch, leg_entries, true, ask_legacy, ask_file_legacy, "") { Ok(t) => t; Err(e) => panic("legacy failed: " + e) }
+  debug_assert(legacy_puts == 3 && leg_took.length() == 3, "3 per-file puts for legacy station")
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), base.as_cstr(), -1, 30000)
+}
+
+test "parity(sending-pack): 40 MiB file streams in bounded pieces, compresses <60%, arrives byte-for-byte" {
+  let base = sp_tmp("40m")
+  let room = base + "/room"
+  let scratch = base + "/scratch"
+  let there = base + "/there"
+  debug_assert(station_sys::mkdir_p(room) && station_sys::mkdir_p(scratch) && station_sys::mkdir_p(there), "mkdirs")
+  let large_path = room + "/large.bin"
+  // Write 40 MiB (20 MiB pseudo-random + 20 MiB zeros) in 1 MiB streaming chunks (never 40 MiB in RAM at once).
+  let fd = match station_sys::create_excl_open_under_nofollow(room, "large.bin", 384) { Ok(h) => h; Err(rc) => panic("create large: " + rc.to_string()) }
+  let sha = crypto::Sha256::new()
+  let mut state : Int64 = 0x123456789ABCDEF1L
+  let one_mb = 1048576
+  let mut off = 0L
+  for mb in 0..<40 {
+    let blk = Bytes::new(one_mb)
+    if mb < 20 {
+      for i in 0..<one_mb {
+        state = state * 6364136223846793005L + 1442695040888963407L
+        blk[i] = ((state >> 24) & 255L).to_int().to_byte()
+      }
+    }
+    sha.update(blk)
+    debug_assert(station_sys::file_pwrite(fd, off, blk).is_ok(), "pwrite large")
+    off = off + one_mb.to_int64()
+  }
+  let _ = station_sys::file_rw_close(fd)
+  let large_hash = sha.finalize_hex()
+  let total_size = 41943040L
+  let mut wire_bytes = 0L
+  let mut chunks_seen = 0
+  let ask = fn(req : base_codec::Json, _raw : Option[String]) -> Result[base_codec::Json, String] {
+    Ok(sp_lacking(there, strs(jget(req, "hashes")), true))
+  }
+  let ask_file = fn(req : base_codec::Json, ro : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+    wire_bytes = ro.size
+    debug_assert(jstr(req, "pack") == PACK_ENCODING && jstr(req, "name") == large_hash, "single-file pack carries name")
+    sp_receive_ro(there, req, ro, scratch)
+  }
+  let took = match send_pack_batch(scratch, [PackEntry::{ hash: large_hash, path: large_path, size: total_size }], true, ask, ask_file, "", on_chunk=Some(fn(n : Int) -> Unit { chunks_seen = n })) {
+    Ok(t) => t
+    Err(e) => panic("40 MiB pack failed: " + e)
+  }
+  debug_assert(took.length() == 1, "40 MiB file took")
+  debug_assert(chunks_seen > 10, "streamed across multiple zstd chunks, got " + chunks_seen.to_string())
+  debug_assert(wire_bytes * 10L < total_size * 6L, "zeros compressed <60%: " + wire_bytes.to_string() + " of " + total_size.to_string())
+  // Stream-verify received 40 MiB file hash without loading whole file into RAM.
+  let ro_check = match station_sys::file_open_ro(there + "/" + large_hash) { Ok(r) => r; Err(rc) => panic("open received: " + rc.to_string()) }
+  debug_assert(ro_check.size == total_size, "received exact 40 MiB size")
+  let sha2 = crypto::Sha256::new()
+  let mut coff = 0L
+  while coff < ro_check.size {
+    let rem = ro_check.size - coff
+    let want = if rem > 262144L { 262144L } else { rem }
+    let c = match ro_check.pread(coff, want) { Ok(b) => b; Err(rc) => panic("pread check: " + rc.to_string()) }
+    sha2.update(c)
+    coff = coff + c.length().to_int64()
+  }
+  let _ = ro_check.close()
+  debug_assert(sha2.finalize_hex() == large_hash, "40 MiB file arrived byte-for-byte")
+  debug_assert(!sp_has_tmp(there), "no .tmp left after 40 MiB")
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), base.as_cstr(), -1, 30000)
+}
+
+test "parity(handover-bounded): move/jobs.json migrates to jobs.log, unlinks legacy json, and survives truncated tail line" {
+  let base = sp_tmp("jobslog")
+  let mdir = base + "/move"
+  debug_assert(station_sys::mkdir_p(mdir), "mkdir move")
+  let legacy = "{\"kept\":[{\"session\":\"chat:k1\",\"name\":\"kept\",\"command\":\"npm run dev\",\"cwd\":\"/w\",\"port\":null,\"watch\":false}],\"moved\":[{\"job\":{\"session\":\"chat:k1\",\"name\":\"moved\",\"command\":\"npm run dev\",\"cwd\":\"/w\",\"port\":null,\"watch\":false},\"to\":\"B\"}]}"
+  debug_assert(station_sys::write_file_atomic(mdir + "/jobs.json", legacy.to_bytes()), "write jobs.json")
+  let loaded = move_jobs_load(base)
+  debug_assert(loaded.length() == 2, "migrated 2 jobs from jobs.json")
+  debug_assert(station_sys::stat_raw_err(mdir + "/jobs.log").is_ok(), "jobs.log created on migration")
+  debug_assert(station_sys::stat_raw_err(mdir + "/jobs.json").is_err(), "legacy jobs.json removed after migration")
+  // Append truncated tail line as if station crashed mid-write.
+  let raw = sp_read(mdir + "/jobs.log").to_string()
+  debug_assert(station_sys::write_file_atomic(mdir + "/jobs.log", (raw + "{\"k\":\"chat:k1#kept\"").to_bytes()), "append truncated line")
+  let after_trunc = move_jobs_load(base)
+  debug_assert(after_trunc.length() == 2, "truncated tail line ignored, earlier lines kept")
+  debug_assert(move_jobs_delete(base, "chat:k1#kept").is_ok(), "delete kept after truncation")
+  let after_del = move_jobs_load(base)
+  debug_assert(after_del.length() == 1 && after_del[0].0 == "chat:k1#moved", "change after truncation persisted cleanly")
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), base.as_cstr(), -1, 30000)
+}
+
+test "parity(handover-bounded): move/jobs.log appends O(1) bytes across 30 vs 300 jobs and failed_outs_by_key indexes newest failure once" {
+  let job_json = fn(sess : String) -> base_codec::Json {
+    base_codec::json_obj([
+      ("session", base_codec::json_str(sess)),
+      ("name", base_codec::json_str("dev")),
+      ("command", base_codec::json_str("npm run dev")),
+      ("cwd", base_codec::json_str("/w/" + sess)),
+      ("port", base_codec::json_null()),
+      ("watch", base_codec::json_bool(false)),
+    ])
+  }
+  let measure_jobs_delta = fn(n : Int) -> (Int64, Int64, Int64) {
+    let base = sp_tmp("jobs-bounded-" + n.to_string())
+    let mdir = base + "/move"
+    debug_assert(station_sys::mkdir_p(mdir), "mkdir move")
+    let sb = StringBuilder::new()
+    for i in 0..<n {
+      let k = "kept-" + i.to_string()
+      let m = "moved-" + i.to_string()
+      sb.write_string(station_replica::KeptLog::new().set(k + "#dev", base_codec::json_stringify(base_codec::json_obj([("kept", job_json(k))]))))
+      sb.write_string(station_replica::KeptLog::new().set(m + "#dev", base_codec::json_stringify(base_codec::json_obj([("moved", job_json(m)), ("to", base_codec::json_str("B"))]))))
+    }
+    let log_path = mdir + "/jobs.log"
+    debug_assert(station_sys::write_file_atomic(log_path, sb.to_string().to_bytes()), "seed jobs.log")
+    let sz0 = file_size(log_path)
+    debug_assert(move_jobs_set_kept(base, "fresh#dev", job_json("fresh")).is_ok(), "set kept")
+    let sz1 = file_size(log_path)
+    debug_assert(move_jobs_set_moved(base, "fresh#dev", job_json("fresh"), "B").is_ok(), "set moved")
+    let sz2 = file_size(log_path)
+    debug_assert(move_jobs_delete(base, "fresh#dev").is_ok(), "delete job")
+    let sz3 = file_size(log_path)
+    debug_assert(move_jobs_get(base, "fresh#dev").is_none(), "deleted job absent")
+    let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), base.as_cstr(), -1, 30000)
+    (sz1 - sz0, sz2 - sz1, sz3 - sz2)
+  }
+  let (k30, m30, d30) = measure_jobs_delta(30)
+  let (k300, m300, d300) = measure_jobs_delta(300)
+  debug_assert(k30 > 0L && m30 > 0L && d30 > 0L, "each mutation appends non-zero JSONL line")
+  debug_assert(k30 == k300 && m30 == m300 && d30 == d300, "O(1) append bytes identical at 30 vs 300 jobs")
+
+  // Single-scan failed_outs_by_key resolves newest failure per chat across 300 kept handover records.
+  let hbase = sp_tmp("failed-outs-300")
+  let odir = hbase + "/replica/handover/out"
+  debug_assert(station_sys::mkdir_p(odir), "mkdir out")
+  for i in 0..<300 {
+    let rec = base_codec::json_obj([
+      ("id", base_codec::json_str("ho-" + i.to_string())),
+      ("to", base_codec::json_str("B")),
+      ("keys", station_common::json_str_arr(["other-" + i.to_string()])),
+      ("step", base_codec::json_str("done")),
+      ("at", base_codec::json_int(100 + i)),
+    ])
+    debug_assert(station_sys::write_file_atomic(odir + "/ho-" + i.to_string() + ".json", base_codec::json_stringify(rec).to_bytes()), "seed done record")
+  }
+  let fail_old = base_codec::json_obj([
+    ("id", base_codec::json_str("ho-target-1")),
+    ("to", base_codec::json_str("B")),
+    ("keys", station_common::json_str_arr(["target"])),
+    ("step", base_codec::json_str("failed")),
+    ("error", base_codec::json_str("old disk full")),
+    ("at", base_codec::json_int(500)),
+  ])
+  let fail_new = base_codec::json_obj([
+    ("id", base_codec::json_str("ho-target-2")),
+    ("to", base_codec::json_str("B")),
+    ("keys", station_common::json_str_arr(["target"])),
+    ("step", base_codec::json_str("failed")),
+    ("error", base_codec::json_str("peer unreachable")),
+    ("at", base_codec::json_int(600)),
+  ])
+  let recovered = base_codec::json_obj([
+    ("id", base_codec::json_str("ho-ok-2")),
+    ("to", base_codec::json_str("B")),
+    ("keys", station_common::json_str_arr(["recovered"])),
+    ("step", base_codec::json_str("done")),
+    ("at", base_codec::json_int(700)),
+  ])
+  let recovered_fail = base_codec::json_obj([
+    ("id", base_codec::json_str("ho-ok-1")),
+    ("to", base_codec::json_str("B")),
+    ("keys", station_common::json_str_arr(["recovered"])),
+    ("step", base_codec::json_str("failed")),
+    ("error", base_codec::json_str("transient")),
+    ("at", base_codec::json_int(400)),
+  ])
+  debug_assert(station_sys::write_file_atomic(odir + "/ho-target-1.json", base_codec::json_stringify(fail_old).to_bytes()), "fail_old")
+  debug_assert(station_sys::write_file_atomic(odir + "/ho-target-2.json", base_codec::json_stringify(fail_new).to_bytes()), "fail_new")
+  debug_assert(station_sys::write_file_atomic(odir + "/ho-ok-1.json", base_codec::json_stringify(recovered_fail).to_bytes()), "recovered_fail")
+  debug_assert(station_sys::write_file_atomic(odir + "/ho-ok-2.json", base_codec::json_stringify(recovered).to_bytes()), "recovered")
+  let idx = LazyFailedOuts::new(hbase, "B")
+  debug_assert(idx.scans == 0, "0 directory scans when no failure is queried")
+  debug_assert(idx.get("target") == Some("peer unreachable"), "newest failure wins")
+  debug_assert(idx.scans == 1, "first failure query scans directory once")
+  debug_assert(idx.get("recovered").is_none(), "newer done clears earlier failure")
+  debug_assert(idx.get("other-0").is_none(), "done records not reported failed")
+  debug_assert(idx.scans == 1, "subsequent lookups reuse cached index without rescanning")
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), hbase.as_cstr(), -1, 30000)
+
+  // Bounded auto-compaction: exceeding threshold compacts to live entries only, preserves 0600 mode, and stays readable.
+  let cbase = sp_tmp("jobs-compact")
+  let clog = cbase + "/move/jobs.log"
+  debug_assert(move_jobs_set_kept(cbase, "live#dev", job_json("live")).is_ok(), "create jobs.log via set_kept")
+  if station_sys::os_name() != "win32" {
+    match station_sys::stat_raw(clog) {
+      Some(s) => {
+        let parts = s.split("|")
+        debug_assert(parts.length() >= 7 && parts[6] == "384", "new jobs.log mode must be 0600 (384), got " + s)
+      }
+      None => panic("stat_raw jobs.log failed")
+    }
+  }
+  // Append redundant churn then trigger compaction with a small 256-byte threshold.
+  for i in 0..<8 {
+    debug_assert(move_jobs_set_kept(cbase, "churn#dev", job_json("churn-" + i.to_string())).is_ok(), "churn set")
+    debug_assert(move_jobs_delete(cbase, "churn#dev").is_ok(), "churn del")
+  }
+  let before_compact = file_size(clog)
+  debug_assert(before_compact > 256L, "log grew past 256B before compaction")
+  let live_val = base_codec::json_stringify(base_codec::json_obj([("kept", job_json("live"))]))
+  debug_assert(append_jobs_mutation(cbase, "live#dev", Some(live_val), compact_bytes=256L).is_ok(), "compact above threshold")
+  let after_compact = file_size(clog)
+  debug_assert(after_compact < before_compact, "auto-compaction shrunk jobs.log")
+  debug_assert(move_jobs_get(cbase, "live#dev").is_some(), "live entry still readable after auto-compaction")
+  debug_assert(move_jobs_get(cbase, "churn#dev").is_none(), "deleted churn absent after auto-compaction")
+  if station_sys::os_name() != "win32" {
+    match station_sys::stat_raw(clog) {
+      Some(s) => {
+        let parts = s.split("|")
+        debug_assert(parts.length() >= 7 && parts[6] == "384", "compacted jobs.log mode must remain 0600 (384), got " + s)
+      }
+      None => panic("stat_raw compacted jobs.log failed")
+    }
+  }
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), cbase.as_cstr(), -1, 30000)
+
+  // Corrupt legacy jobs.json propagates migration error instead of swallowing it.
+  let ebase = sp_tmp("jobs-migrate-err")
+  debug_assert(station_sys::mkdir_p(ebase + "/move"), "mkdir move")
+  debug_assert(station_sys::write_file_atomic(ebase + "/move/jobs.json", "{corrupt".to_bytes()), "write corrupt jobs.json")
+  debug_assert(move_jobs_set_kept(ebase, "k#dev", job_json("k")).is_err(), "corrupt legacy jobs.json surfaces error")
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), ebase.as_cstr(), -1, 30000)
+
+  // P1 #1 regression: unreadable (0200) truncated jobs.log must fail before writing instead of splicing broken JSONL.
+  if station_sys::os_name() != "win32" && station_sys::geteuid() != 0 {
+    let pbase = sp_tmp("jobs-tail-eacces")
+    let plog = pbase + "/move/jobs.log"
+    debug_assert(station_sys::mkdir_p(pbase + "/move"), "mkdir move for tail probe")
+    debug_assert(station_sys::write_file_atomic(plog, "{cut".to_bytes(), mode=384), "seed truncated jobs.log")
+    debug_assert(station_sys::chmod(plog, 128), "chmod 0200 jobs.log")
+    debug_assert(move_jobs_set_kept(pbase, "new#dev", job_json("new")).is_err(), "0200 jobs.log must fail tail probe before appending")
+    debug_assert(station_sys::chmod(plog, 384), "restore 0600 jobs.log")
+    debug_assert(sp_read(plog).to_string() == "{cut", "0200 jobs.log must remain untouched with zero spliced bytes")
+    debug_assert(move_jobs_set_kept(pbase, "new#dev", job_json("new")).is_ok(), "set_kept succeeds once readable")
+    debug_assert(move_jobs_get(pbase, "new#dev").is_some(), "new key readable after clean newline guard")
+    let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), pbase.as_cstr(), -1, 30000)
+  }
+
+  // P1 #2 regression: temporarily unreadable jobs.log must never fall back to legacy jobs.json migration and overwrite jobs.log.
+  let legacy_other = "{\"kept\":[{\"session\":\"legacy\",\"name\":\"dev\",\"command\":\"npm run dev\",\"cwd\":\"/w\",\"port\":null,\"watch\":false}],\"moved\":[]}"
+  if station_sys::os_name() != "win32" && station_sys::geteuid() != 0 {
+    let mbase = sp_tmp("jobs-nomigrate-eacces")
+    let mlog = mbase + "/move/jobs.log"
+    let mleg = mbase + "/move/jobs.json"
+    debug_assert(move_jobs_set_kept(mbase, "orig#dev", job_json("orig")).is_ok(), "seed valid jobs.log")
+    debug_assert(station_sys::write_file_atomic(mleg, legacy_other.to_bytes(), mode=384), "seed leftover jobs.json")
+    debug_assert(station_sys::chmod(mlog, 0), "chmod 0000 jobs.log")
+    debug_assert(load_jobs_log(mbase).is_err(), "load_jobs_log returns Err on unreadable jobs.log")
+    debug_assert(move_jobs_get(mbase, "orig#dev").is_none(), "move_jobs_get returns None without migrating")
+    debug_assert(move_jobs_load(mbase).length() == 0, "move_jobs_load returns empty without migrating")
+    debug_assert(move_jobs_set_kept(mbase, "next#dev", job_json("next")).is_err(), "set_kept fails on unreadable jobs.log without migrating")
+    debug_assert(station_sys::stat_raw_err(mleg).is_ok(), "leftover jobs.json must not be migrated/unlinked")
+    debug_assert(station_sys::chmod(mlog, 384), "restore 0600 jobs.log")
+    debug_assert(move_jobs_get(mbase, "orig#dev").is_some(), "original key intact after restoring jobs.log readability")
+    debug_assert(move_jobs_get(mbase, "legacy#dev").is_none(), "legacy jobs.json must not overwrite existing jobs.log")
+    let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), mbase.as_cstr(), -1, 30000)
+  }
+
+  // Non-ENOENT path (directory at jobs.log, works even as root/Windows) must also fail without migrating legacy jobs.json.
+  let dbase = sp_tmp("jobs-eisdir")
+  debug_assert(station_sys::mkdir_p(dbase + "/move/jobs.log"), "create directory at jobs.log")
+  debug_assert(station_sys::write_file_atomic(dbase + "/move/jobs.json", legacy_other.to_bytes(), mode=384), "seed jobs.json beside dir")
+  debug_assert(load_jobs_log(dbase).is_err(), "load_jobs_log returns Err when jobs.log is a directory")
+  debug_assert(move_jobs_set_kept(dbase, "k#dev", job_json("k")).is_err(), "set_kept returns Err when jobs.log is a directory")
+  debug_assert(station_sys::stat_raw_err(dbase + "/move/jobs.json").is_ok(), "jobs.json untouched when jobs.log is non-ENOENT")
+  let _ = upkeep_rm_rf_one_fs("/tmp".as_cstr(), dbase.as_cstr(), -1, 30000)
+}

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { keyPart, sandboxName } from "../src/agents/sandbox-name.ts";
-import { disableSandboxIndex, enableSandboxIndex, SANDBOX_SESSION, sandboxIndexReady, sandboxIndexStep, sandboxSessions } from "./reference/backfill/sandbox-index.ts";
+import { disableSandboxIndex, enableSandboxIndex, readRunnerNameSessions, readRunnerTakeUpSessions, SANDBOX_SESSION, sandboxIndexEnabled, sandboxIndexReady, sandboxIndexState, sandboxIndexStep, sandboxSessions } from "./reference/backfill/sandbox-index.ts";
 
 const schema = `CREATE TABLE sessions (key TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, last_active_at INTEGER NOT NULL)`;
 const add = `INSERT INTO sessions (key, token, last_active_at) VALUES (?, ?, ?)`;
@@ -235,7 +235,7 @@ test("the readiness check and sandbox ownership use one snapshot", () => {
     const observed = new Proxy(db, { get(target, property) {
       if (property === "prepare") return (sql: string) => {
         const stmt = target.prepare(sql);
-        if (!sql.startsWith("SELECT 1 FROM sandbox_name_meta")) return stmt;
+        if (!sql.includes("FROM sandbox_name_meta")) return stmt;
         return new Proxy(stmt, { get(statement, part) {
           if (part === "get") return (...args: Parameters<typeof stmt.get>) => {
             const result = statement.get(...args);
@@ -254,4 +254,50 @@ test("the readiness check and sandbox ownership use one snapshot", () => {
     finish(db);
     assert.deepEqual(sandboxSessions(db, [name("session")]), new Map());
   } finally { old.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("sandbox index reads never scan sqlite_master when sandbox_name_meta is missing or present", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE sessions (key TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, last_active_at INTEGER NOT NULL, archived_at INTEGER)`);
+    const preparedSql: string[] = [];
+    const tracked = new Proxy(db, {
+      get(target, property) {
+        if (property === "prepare") {
+          return (sql: string) => {
+            preparedSql.push(sql);
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    // Missing sandbox_name_meta: all read helpers return cleanly without querying sqlite_master.
+    assert.equal(sandboxIndexEnabled(tracked), false);
+    assert.equal(sandboxIndexReady(tracked), false);
+    assert.equal(sandboxIndexState(tracked), null);
+    assert.equal(sandboxSessions(tracked, [name("s")]), null);
+    assert.deepEqual(readRunnerNameSessions(tracked, [{ id: "r1", part: "s" }]), { sessions: null, dirty: false });
+    assert.deepEqual(readRunnerTakeUpSessions(tracked, ["s"]), { sessions: null, dirty: false });
+    assert.equal(preparedSql.some((s) => s.includes("sqlite_master")), false, `unexpected sqlite_master query: ${preparedSql.join(" | ")}`);
+
+    // Present sandbox_name_meta: read helpers return results without querying sqlite_master.
+    db.prepare(add).run("s", "tok", 1);
+    enableSandboxIndex(db);
+    finish(db);
+    preparedSql.length = 0;
+    assert.equal(sandboxIndexEnabled(tracked), true);
+    assert.equal(sandboxIndexReady(tracked), true);
+    assert.deepEqual(sandboxIndexState(tracked), { enabled: true, ready: true });
+    assert.deepEqual(sandboxSessions(tracked, [name("s")]), new Map([[name("s"), "s"]]));
+    assert.deepEqual(readRunnerNameSessions(tracked, [{ id: "r1", part: "s" }]), { sessions: new Map([["r1", "s"]]), dirty: false });
+    assert.equal(preparedSql.some((s) => s.includes("sqlite_master")), false, `unexpected sqlite_master query: ${preparedSql.join(" | ")}`);
+
+    // Incompatible version still throws on direct meta read.
+    db.exec("UPDATE sandbox_name_meta SET version = 999");
+    assert.throws(() => sandboxIndexEnabled(tracked), /incompatible/);
+  } finally {
+    db.close();
+  }
 });

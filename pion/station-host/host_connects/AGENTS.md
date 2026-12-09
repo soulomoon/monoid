@@ -28,7 +28,7 @@ and directory watching, Screens enumeration, and member PTY Terminals.
 - The browser actor owns browser startup and CDP operations independently of the connects registry. On cancellation it refuses queued requests before joining its processes.
 - Profile sign-ins open a separate Chrome context. Only the opening workspace can list or view its page. The
   page saves its cookies and passkeys to the profile home before its context is disposed.
-- Chrome opens at most one station-owned process. The agents’ browser door admits an unarchived session and gates DevTools target, context and cookie commands to it. Never hand an agent the station browser’s upstream address.
+- Chrome opens at most one station-owned process. On launcher handover it leaves the live browser running. The next host checks the process, its private profile and DevTools identity, then reconciles inherited contexts and vault grants before exposing them. The agents’ browser door admits an unarchived session and gates DevTools target, context and cookie commands to it. Never hand an agent the station browser’s upstream address.
 - Farview honors the station's `browser.farview`, `engine` and `sessions`, and stores the chat's choice in Node's
   `browser/farview/<chat>/engine`. The pinned release is checked before extraction and published by rename. The host
   gets `FV_STATE_DIR`, `FV_PROFILE_DIR`, `FV_TAB_ID` and a loopback bind; `host.json` must match the child before the
@@ -41,7 +41,19 @@ and directory watching, Screens enumeration, and member PTY Terminals.
 - Shared screen lists and events carry a browser's site. Only a view that opened the tab gets its address, up to 2048
   UTF-16 units. Chrome installs a chat tab’s virtual passkey authenticator before its first script. A breakpoint in an
   isolated world lets the station restore it before scripts run in a new top-level document. The chat’s tabs share its keys.
+- Chrome and Farview transcode their JPEG pictures with the macOS Helper or FFmpeg. FFmpeg receives complete Matroska
+  blocks so the first or last static picture does not wait for a later JPEG. A keyframe request keeps working on a static tab.
+  Before capture opens, the browser view samples the member's current mesh path. Node's startup rate sets both
+  the encoder and pacer. The member's bitrate setting remains the ceiling for later adaptation.
+- Browser-mode vault grants install state only in the approved chat and sites. `<data>/browser/contexts.json` keeps grant metadata.
+  On restart the vault rechecks each kept grant before browser access. Expiry may write back refreshed state only to the
+  original item under its original authority. Revocation, failed cleanup, and ambiguous state suppress writeback.
 - Screen views share one control registry with the desktop MCP tools. Read-only views never inject input. A view releases its held pointer buttons and keys before leaving or changing to watch only.
+- A desktop clipboard is watched only while its member drives. Private clips use frame 9 only with `privateClip`.
+  Ending or giving up control discards any queued clip. The system audio queue holds at most one packet per view.
+- The macOS permissions overview reads a cache. The Helper's authenticated watch refreshes the cache when the Helper comes back or reports a grant change. A request for an older overview refreshes on that thread and tells members through their existing overview stream.
+- Simulator listings, screen events, and MCP share geometry read from CoreSimulator device types. Device cases use only the local Xcode DeviceKit PDF assets. The station sends composed PNGs without copying the source PDFs into its data directory or release.
+- Android screens follow ready USB, explicitly connected network and emulator devices through the machine's adb, with automatic mDNS connections disabled. Use the bundled scrcpy server and a per-view forward over loopback. Only an emulator can be closed through the member door. Only its current driver can change or read media volume through the view.
 - Windows screen-service setup runs the bundled installer on a dedicated worker. It binds installation to the station's Windows user and asks through UAC when the user is a limited administrator. Agents' computer control never uses the LocalSystem service.
 - Interactive member PTY sessions are served via `serve_terminal_duplex` (taking
   an already-authenticated `TerminalViewer` and duplex fd, entering a cancellable

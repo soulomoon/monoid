@@ -204,7 +204,12 @@ export async function controlPlane() {
   closers.push(close);
   const connected = (station: string) => of.get(station)?.readyState === 1;
   const push = (station: string, frame: unknown) => of.get(station)!.send(JSON.stringify(frame));
-  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, peers, names, close, asked, catalog, connected, push };
+  const pushPeers = () => {
+    for (const [id, ws] of of) {
+      if (ws.readyState === 1) ws.send(JSON.stringify({ type: "state", workspace: "w1", workspace_name: "团队", name: names.get(id) ?? "mac", peers, relay_urls: [] }));
+    }
+  };
+  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, peers, names, close, asked, catalog, connected, push, pushPeers };
 }
 
 /// A fake Claude Code (stream-json in and out, /bin/sh and curl alone). Each prompt's text says what it does: a line
@@ -395,11 +400,10 @@ export class Twins {
     else rmSync(join(app, "station", "main.js"), { force: true });
   }
 
-  /// `o.port`: its mesh on a port of its own, a peer of the others' at it (a move's), and its login an environment all
-  /// have (known by one key on every station, move/station.ts `accountOf`);
-  /// `o.later`: laid out, not launched yet (every peer known before any station starts: the plane tells each its peers
-  /// as it connects).
-  async station(kind: "node" | "pion", o: { port?: number; later?: boolean } = {}): Promise<Station> {
+  /// `o.peer`: a peer of the others' (a move's), its mesh bound on `127.0.0.1:0` and announced via `wirePeers()`, and
+  /// its login an environment all have (known by one key on every station, move/station.ts `accountOf`);
+  /// `o.later`: laid out, not launched yet.
+  async station(kind: "node" | "pion", o: { peer?: boolean; later?: boolean } = {}): Promise<Station> {
     const app = fresh(`app-${kind}`);
     Twins.layOut(app, kind);
     const bin = fresh(`bin-${kind}`);
@@ -414,20 +418,43 @@ export class Twins {
     }));
     mkdirSync(join(data, "homes", "cc"), { recursive: true });
     writeFileSync(join(data, "homes", "cc", ".credentials.json"), "{}");
+    const isPeer = o.peer === true;
     writeFileSync(join(data, "config.json"), JSON.stringify({
       engine: "pion",
       language: "en",
-      profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", ...(o.port !== undefined ? { env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_API_KEY: "sk-ant-cross-engine" } } : {}) }],
+      profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", ...(isPeer ? { env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_API_KEY: "sk-ant-cross-engine" } } : {}) }],
       maxNudges: 1,
     }));
     const s = new Station({ kind, app, data, out, id, bin });
-    if (o.port !== undefined) {
-      s.bind = `127.0.0.1:${o.port}`;
-      this.plane.peers.push({ id, name: kind, ips: [s.bind] });
+    if (isPeer) {
       this.plane.names.set(id, kind);
     }
     if (o.later !== true) await this.launch(s);
     return s;
+  }
+
+  /// Wait for every peer station to come online at the plane, publish their OS-assigned `:0` mesh ports to `plane.peers`,
+  /// push the updated state to every station, and wait until each station's `cloud.json` reflects all exact peer addresses.
+  async wirePeers(stations: Station[]) {
+    for (const s of stations) {
+      await until(`${s.kind}: online at the plane`, () => readJson(join(s.data, "run", "presence.json"))?.online === true && this.plane.connected(s.id), s.tail, 30_000, s.exited);
+    }
+    const expectedIps = new Map<string, string>();
+    const entries = stations.map((s) => {
+      const port = s.meshPorts().at(-1);
+      assert.ok(port !== undefined, `${s.kind}: no mesh listening port found\n${s.tail()}`);
+      const addr = `127.0.0.1:${port}`;
+      expectedIps.set(s.id, addr);
+      return { id: s.id, name: s.kind, ips: [addr] };
+    });
+    this.plane.peers.splice(0, this.plane.peers.length, ...entries);
+    this.plane.pushPeers();
+    for (const s of stations) {
+      await until(`${s.kind}: peers updated`, () => {
+        const ps = readJson(join(s.data, "mesh", "cloud.json"))?.peers;
+        return Array.isArray(ps) && ps.length === stations.length && ps.every((p: any) => Array.isArray(p.ips) && p.ips.length === 1 && p.ips[0] === expectedIps.get(p.id));
+      }, s.tail, 30_000, s.exited);
+    }
   }
 
   /// The launcher started on a station's release and data, and a member let in to it on the mesh.
@@ -440,6 +467,8 @@ export class Twins {
       STILLFAIL_NODE: process.execPath, STILLFAIL_MESH_NATIVE: meshNative,
       STILLFAIL_MB_READER: binary!, STILLFAIL_RUNNER: join(s.app, "station", "stillfail-runner"),
       STILLFAIL_PION_READER: this.front ? binary! : "",
+      // (each job's stillfail-job, pion/cli, as the release has it beside the station)
+      ...(process.env.STILLFAIL_CLI ? { STILLFAIL_CLI: process.env.STILLFAIL_CLI } : {}),
       ...this.env,
     };
     s.said = "";

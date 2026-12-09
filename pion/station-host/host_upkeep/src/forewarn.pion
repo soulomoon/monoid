@@ -1,0 +1,210 @@
+// Periodic resource forewarning (`station/src/ops/forewarn.ts`):
+// warns on low disk (<2 GiB or <5%), large WAL (>256 MiB), high open fds (>=2048),
+// and relay key conflict (once per episode).
+
+import "base_codec"
+import "host_shim"
+import "station_sys"
+
+pub let FOREWARN_MIB : Int64 = 1048576L
+pub let LOW_DISK_BYTES : Int64 = 2048L * 1048576L
+pub let LOW_DISK_SHARE : Double = 0.05
+pub let LARGE_WAL_BYTES : Int64 = 256L * 1048576L
+pub let MANY_FDS : Int = 2048
+pub let SAY_AGAIN_MS : Int64 = 600000L
+
+pub struct ForewarnLook {
+  pub mut disk_free : Option[Int64]
+  pub mut disk_total : Option[Int64]
+  pub mut wal_bytes : Int64
+  pub mut open_fds : Option[Int]
+  pub mut rss : Option[Int64]
+  pub mut relay_conflict : Bool
+}
+
+pub struct ForewarnWarning {
+  pub at : String
+  pub message : String
+  pub fields : Map[String, Double]
+}
+
+/// Formats a forewarn warning with all structured numeric fields preserved for patrol logs.
+pub fn forewarn_format_warning(warn : ForewarnWarning) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(warn.at)
+  sb.write_string(": ")
+  sb.write_string(warn.message)
+  for k in warn.fields.keys() {
+    sb.write_string(" ")
+    sb.write_string(k)
+    sb.write_string("=")
+    sb.write_string(warn.fields[k].to_string())
+  }
+  sb.to_string()
+}
+
+/// Converts a forewarn warning's numeric fields into structured station log fields.
+pub fn forewarn_warning_fields(warn : ForewarnWarning) -> Array[(String, base_codec::Json)] {
+  let out : Array[(String, base_codec::Json)] = []
+  for k in warn.fields.keys() {
+    out.push((k, base_codec::json_num(warn.fields[k])))
+  }
+  out
+}
+
+/// Evaluates one forewarn patrol cycle for `data` at `now_ms`, emitting due warnings via `on_warn`.
+pub fn forewarn_patrol_tick(
+  forewarn : Forewarn,
+  data : String,
+  relay_conflict : () -> Bool,
+  now_ms : Int64,
+  on_warn : (ForewarnWarning) -> Unit,
+) -> Int {
+  let warns = forewarn.look(forewarn_look_at(data, relay_conflict()), now_ms)
+  for warn in warns {
+    on_warn(warn)
+  }
+  warns.length()
+}
+
+pub fn forewarn_mb(bytes : Int64) -> Double {
+  ((bytes.to_double() / FOREWARN_MIB.to_double()) + 0.5).to_int64().to_double()
+}
+
+pub struct Forewarn {
+  said : Map[String, Int64]
+}
+
+pub fn Forewarn::new() -> Forewarn {
+  Forewarn::{ said: Map::new() }
+}
+
+fn Forewarn::check_held(
+  self : Forewarn,
+  out : Array[ForewarnWarning],
+  kind : String,
+  on : Bool,
+  again : Bool,
+  now : Int64,
+  make_warning : () -> ForewarnWarning,
+) -> Unit {
+  if !on {
+    let _ = self.said.remove(kind)
+    return
+  }
+  match self.said.get(kind) {
+    Some(at) => {
+      if !again || (now - at) < SAY_AGAIN_MS {
+        return
+      }
+    }
+    None => ()
+  }
+  self.said.set(kind, now)
+  out.push(make_warning())
+}
+
+/// Evaluates `look` at timestamp `now` (ms) and returns newly-due warnings.
+pub fn Forewarn::look(self : Forewarn, look : ForewarnLook, now : Int64) -> Array[ForewarnWarning] {
+  let out : Array[ForewarnWarning] = []
+  let disk_low = match (look.disk_free, look.disk_total) {
+    (Some(free), Some(total)) =>
+    total > 0L && (free < LOW_DISK_BYTES || free.to_double() < total.to_double() * LOW_DISK_SHARE)
+    _ => false
+  }
+  self.check_held(out, "disk", disk_low, true, now, fn() -> ForewarnWarning {
+    let free = look.disk_free.unwrap_or(0L)
+    let total = look.disk_total.unwrap_or(1L)
+    let pct = ((free.to_double() / total.to_double()) * 1000.0 + 0.5).to_int64().to_double() / 10.0
+    let fields : Map[String, Double] = Map::new()
+    fields.set("diskFreeMb", forewarn_mb(free))
+    fields.set("diskTotalMb", forewarn_mb(total))
+    fields.set("freePct", pct)
+    ForewarnWarning::{ at: "station", message: "low disk space on data directory", fields: fields }
+  })
+
+  self.check_held(out, "wal", look.wal_bytes > LARGE_WAL_BYTES, true, now, fn() -> ForewarnWarning {
+    let fields : Map[String, Double] = Map::new()
+    fields.set("walMb", forewarn_mb(look.wal_bytes))
+    ForewarnWarning::{ at: "store", message: "database WAL file is large", fields: fields }
+  })
+
+  let fds_high = match look.open_fds {
+    Some(n) => n >= MANY_FDS
+    None => false
+  }
+  self.check_held(out, "fds", fds_high, true, now, fn() -> ForewarnWarning {
+    let fields : Map[String, Double] = Map::new()
+    fields.set("openFds", look.open_fds.unwrap_or(0).to_double())
+    match look.rss {
+      Some(r) => fields.set("rssMb", forewarn_mb(r))
+      None => ()
+    }
+    ForewarnWarning::{ at: "station", message: "high open file descriptor count", fields: fields }
+  })
+
+  self.check_held(out, "relay", look.relay_conflict, false, now, fn() -> ForewarnWarning {
+    ForewarnWarning::{ at: "mesh", message: "relay reports another endpoint with this station key", fields: Map::new() }
+  })
+  out
+}
+
+fn forewarn_open_fds() -> Option[Int] {
+  let os = station_sys::os_name()
+  let dir = if os == "linux" { "/proc/self/fd" } else if os == "darwin" { "/dev/fd" } else { "" }
+  if dir == "" { return None }
+  match station_sys::read_dir(dir) {
+    Some(entries) => {
+      let n = entries.length() - 1
+      Some(if n < 0 { 0 } else { n })
+    }
+    None => None
+  }
+}
+
+fn forewarn_own_rss() -> Option[Int64] {
+  let pid = host_shim::pid()
+  if pid <= 0 { return None }
+  match base_codec::json_parse(station_sys::process_usage_json([pid])) {
+    Ok(Arr(items)) if items.length() > 0 => {
+      match base_codec::json_get(items[0], "footprint") {
+        Some(Num(d, _)) if d.to_int64() > 0L => Some(d.to_int64())
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn forewarn_parse_i64(s : String) -> Int64 {
+  let mut acc = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 48 && c <= 57 { acc = acc * 10L + (c - 48).to_int64() }
+  }
+  acc
+}
+
+/// Samples disk space, `stillfail.db-wal` size, open file descriptors, and own RSS for `data`.
+pub fn forewarn_look_at(data : String, relay_conflict : Bool) -> ForewarnLook {
+  let (disk_free, disk_total) = match disk_space(data) {
+    Some((f, t)) => (Some(f), Some(t))
+    None => (None, None)
+  }
+  let wal_bytes = match station_sys::stat_raw_err(data + "/stillfail.db-wal") {
+    Ok(raw) => {
+      // sts_stat format: kind|size|exec|mtime_ms|dev|ino|mode_07777|uid
+      let parts = raw.split("|")
+      if parts.length() >= 2 { forewarn_parse_i64(parts[1]) } else { 0L }
+    }
+    Err(_) => 0L
+  }
+  ForewarnLook::{
+    disk_free: disk_free,
+    disk_total: disk_total,
+    wal_bytes: wal_bytes,
+    open_fds: forewarn_open_fds(),
+    rss: forewarn_own_rss(),
+    relay_conflict: relay_conflict,
+  }
+}

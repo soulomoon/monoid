@@ -4,6 +4,7 @@
 // taken without being shown, or one its owner types in on the card. Nothing waits on time: a request's answer is awaited
 // only once it is decided.
 import assert from "node:assert/strict";
+import { requestRefusalCode, vaultRefusalCode } from "../src/vault/refusal-codes.ts";
 import { createPublicKey, generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -323,6 +324,7 @@ test("a secret kept for and used by the person the agent names, who wrote in the
     const request = h.cards[0]!.card.vault.request;
     assert.equal(h.cards[0]!.card.assignee, "bob@x.com", "the card is bob's to decide");
     assert.match(h.secrets.savedPlain(WS, null, "alice@x.com", { request }) as string, /only the person it is kept for/);
+    assert.equal(requestRefusalCode(h.secrets.savedPlain(WS, null, "alice@x.com", { request }) as string)?.key, "station.refused.request.notYours");
     assert.notEqual(typeof h.secrets.savedPlain(WS, null, "bob@x.com", { request }), "string");
 
     // His, not the starter's: listed and asked for only by naming him.
@@ -487,6 +489,7 @@ test("a secret to keep in a vault: sealed to its owner's devices, decided by the
     assert.deepEqual(h.secrets.listings("s1").map((l) => l.listing.name), ["测试服务登录"]);
     assert.deepEqual(await h.secrets.uses(WS, w.state, VAULT, { sub: "alice", email: "alice@x.com" }), []);
     assert.match(h.secrets.saved(w.state, "alice", { request: r.id, vault: VAULT })!, /the request is granted/);
+    assert.equal(vaultRefusalCode("vault_refused", h.secrets.saved(w.state, "alice", { request: r.id, vault: VAULT })!)?.key, "station.refused.request.granted");
 
     // Turned down from one of her devices, signed; not by bob.
     const again = h.secrets.save("s1", { name: "Other", kind: "token", reason: "y", value: "tok", cwd: h.dir });
@@ -1688,6 +1691,7 @@ test("an item renamed in the plain library: its card says what would change, its
     // No grant of the item comes of it, nor anyone's but its owner's word.
     assert.match(h.secrets.grantPlain(WS, null, "bob@x.com", { request: r!.id, scope: "once" })!, /grants nothing/);
     assert.match(h.secrets.describedPlain(WS, null, "carol@x.com", { request: r!.id }) as string, /only the item's owner/);
+    assert.equal(requestRefusalCode(h.secrets.describedPlain(WS, null, "carol@x.com", { request: r!.id }) as string)?.key, "station.refused.request.notYours");
     const kept = h.secrets.describedPlain(WS, null, "bob@x.com", { request: r!.id });
     assert.ok(typeof kept !== "string");
     assert.deepEqual([kept.version, kept.name, kept.notes, kept.listing!.name, kept.listing!.about, kept.fields], [1, "UniFi 后台登录态", "经 Studio 转发", "UniFi 后台登录态", "经 Studio 转发", { value: "t-1" }]);
@@ -1718,7 +1722,9 @@ test("an item of a vault renamed: decided by its vault's members, taken once the
     assert.equal(h.cards.at(-1)!.card.assignee, "alice@x.com");
     assert.match(h.secrets.grant(w.state, "alice", { request: r.id } as never)!, /grants nothing/);
     assert.match(h.secrets.described(w.state, "bob", { request: r.id })!, /vault's members/);
+    assert.equal(requestRefusalCode(h.secrets.described(w.state, "bob", { request: r.id })!)?.key, "station.refused.request.notYours");
     assert.match(h.secrets.described(w.state, "alice", { request: r.id })!, /bring its copy first/);
+    assert.equal(vaultRefusalCode("vault_refused", h.secrets.described(w.state, "alice", { request: r.id })!)?.key, "station.refused.vault.copyFirst");
     h.vaults.putItem(item(1, "UniFi 后台登录态", "经 Studio 转发"));
     assert.equal(h.secrets.described(w.state, "alice", { request: r.id }), null);
     assert.match(await decided(h, asked), /Changed: .*「UniFi 后台登录态」/);
@@ -1748,6 +1754,7 @@ test("an item deleted from the plain library: its card names it, its owner's app
     assert.deepEqual(card.vault.remove, { name: "旧的管理员密码" });
     assert.match(h.secrets.grantPlain(WS, null, "bob@x.com", { request: r!.id, scope: "once" })!, /grants nothing/);
     assert.match(h.secrets.removedPlain(WS, "carol@x.com", { request: r!.id }) as string, /only the item's owner/);
+    assert.equal(requestRefusalCode(h.secrets.removedPlain(WS, "carol@x.com", { request: r!.id }) as string)?.key, "station.refused.request.notYours");
     const gone = h.secrets.removedPlain(WS, "bob@x.com", { request: r!.id });
     assert.ok(typeof gone !== "string");
     assert.deepEqual([gone.deleted, gone.version, gone.fields], [true, 1, {}]);
@@ -1779,6 +1786,7 @@ test("an item of a vault deleted: decided by its vault's members, taken once the
     assert.match(h.secrets.grant(w.state, "alice", { request: r.id } as never)!, /grants nothing/);
     assert.match(h.secrets.removed(w.state, "bob", { request: r.id })!, /vault's members/);
     assert.match(h.secrets.removed(w.state, "alice", { request: r.id })!, /bring its copy first/);
+    assert.equal(vaultRefusalCode("vault_refused", h.secrets.removed(w.state, "alice", { request: r.id })!)?.key, "station.refused.vault.copyFirst");
     h.vaults.putItem(signed({ v: 1 as const, ws: WS, vault: VAULT, id, version: 1, epoch: 0, deleted: true as const, ct: "", at: 1001 }, TAG.item, w.alice.signer));
     assert.equal(h.secrets.removed(w.state, "alice", { request: r.id }), null);
     assert.match(await decided(h, asked), /Deleted: 「branded」/);

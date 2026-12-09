@@ -5,6 +5,7 @@ import "builders_core"
 import "locate"
 import "sql_db"
 import "station_conv"
+import "station_store"
 import "station_sys"
 
 // A session shown again by hand (store.ts `#setArchived(key, false, MANUAL)` with lifecycle.ts `archiveBy`): it and the
@@ -77,15 +78,22 @@ pub fn conversation_members(db : sql_db::Db, key : String) -> Array[String] {
 }
 
 // The profiles' homes as the locator takes them: by id, each as config.json names it (relative ones under the data).
-fn profile_homes(w : World, data : String) -> Array[(String,String)] {
-  let out : Array[(String,String)] = []
-  let cfg = match fs_read(w,data + "/config.json") { Ok(text) => match base_codec::json_parse(text) { Ok(j) => j; Err(_) => return out }; Err(_) => return out }
-  match base_codec::json_get(cfg,"profiles") {
+fn profile_homes_from_disk(data : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let text = match station_sys::read_file_strict(data + "/config.json") {
+    Ok(bytes) => bytes.to_string()
+    Err(_) => return out
+  }
+  let cfg = match base_codec::json_parse(text) {
+    Ok(j) => j
+    Err(_) => return out
+  }
+  match base_codec::json_get(cfg, "profiles") {
     Some(Arr(entries)) => {
       for e in entries {
-        let id = match base_codec::json_get(e,"id") { Some(Str(s)) => s; _ => continue }
-        let home = match base_codec::json_get(e,"home") { Some(Str(s)) if s != "" => s; _ => continue }
-        out.push((id,if home.starts_with("/") { home } else { data + "/" + home }))
+        let id = match base_codec::json_get(e, "id") { Some(Str(s)) => s; _ => continue }
+        let home = match base_codec::json_get(e, "home") { Some(Str(s)) if s != "" => s; _ => continue }
+        out.push((id, if home.starts_with("/") { home } else { data + "/" + home }))
       }
     }
     _ => ()
@@ -93,50 +101,189 @@ fn profile_homes(w : World, data : String) -> Array[(String,String)] {
   out
 }
 
-// The transcripts of the runtime session a session goes on from (cold.ts `historyFilesSoon` with `ofRuntimeSession`):
-// found where the live view finds them (the locator), only those in the station's storage, Claude's subagents' files
-// beside it too. Those it went on from before stay packed (`packLeft`), read as they are.
-pub fn current_transcripts(w : World, db : sql_db::Db, data : String, key : String) -> Result[Array[String],String] {
-  let row = match db.first("SELECT runtime_session_id, workspace, cwd FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+// Resolve `sources` using the process location-hint cache, discarding any batch whose
+// `merge_location_hints` returns false (a newer report arrived while locating) and re-scanning.
+// Exhausting all 3 attempts returns `Err` so `restore_session` never thaws an un-restored room.
+fn locate_sources_with_hints_via(
+  data : String,
+  profiles : Array[(String, String)],
+  sources : Array[locate::Source],
+  places : Array[String],
+  scan : (base_codec::Json) -> (Array[(String, String)], base_codec::Json),
+) -> Result[Array[(String, String)], String] {
+  for _ in 0..<3 {
+    let snap = snapshot_location_hints(data, profiles, sources)
+    let (paths, found_hints) = scan(snap.value)
+    if merge_location_hints(snap, found_hints) {
+      return Ok(paths)
+    }
+  }
+  Err("location hints changed while locating transcripts")
+}
+
+fn locate_sources_with_hints(
+  data : String,
+  profiles : Array[(String, String)],
+  sources : Array[locate::Source],
+  places : Array[String],
+) -> Result[Array[(String, String)], String] {
+  if !host_native::acquire_shell(data + "/shell") { return Err("this station's shell is not available") }
+  let res = locate_sources_with_hints_via(data, profiles, sources, places, fn(hints : base_codec::Json) -> (Array[(String, String)], base_codec::Json) {
+    let finder = locate::Finder::new(builders_core::ShellClient::new(), "/")
+    finder.use_hints(hints)
+    let (paths, _) = finder.sources(data, profiles, sources, places)
+    (paths, finder.hints())
+  })
+  host_native::release_shell()
+  res
+}
+
+// Walk `dir` for logical `.jsonl` transcripts (including `.jsonl.zst`), refusing any symlink at the root
+// or any descendant and strictly confining every visited directory and file under `trusted_root`.
+fn jsonl_files_under_dir(dir : String, trusted_root : String, out : Array[String]) -> Unit {
+  match lstat_fields(dir) {
+    Some(f) if f[0] == "dir" => ()
+    _ => return
+  }
+  let root_dir = match real(dir) {
+    Some(r) if within(r, trusted_root) => r
+    _ => return
+  }
+  let queue = [root_dir]
+  let mut at = 0
+  let mut seen = 0
+  while at < queue.length() && seen < 100000 {
+    let here = queue[at]
+    at += 1
+    let names = match station_sys::read_dir(here) { Some(n) => n; None => continue }
+    names.sort()
+    for name in names {
+      seen += 1
+      let path = here + "/" + name
+      match lstat_fields(path) {
+        Some(f) if f[0] == "dir" => {
+          match real(path) {
+            Some(r) if within(r, trusted_root) => queue.push(r)
+            _ => ()
+          }
+        }
+        Some(f) if f[0] == "file" => {
+          match real(path) {
+            Some(r) if within(r, trusted_root) => {
+              let logical = if r.ends_with(".zst") { r.slice(0, r.length() - 4) } else { r }
+              if logical.ends_with(".jsonl") && !out.contains(logical) { out.push(logical) }
+            }
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+// Resolve a session's transcripts through a single locator call (`cold.ts` `historyFilesSoon`):
+// - `for_pack`: skips the whole session if any source is still in use by another shown/running session.
+// - `current_only`: restricts to `sessions.runtime_session_id` (used when restoring a thawed session).
+// - Confines results under `data`'s canonical root, refuses symlinked subagent roots/children, skips vanished
+//   directories, and walks Claude subagents discovering both plain `.jsonl` and packed `.jsonl.zst` files.
+fn session_history_files_via(
+  db : sql_db::Db,
+  data : String,
+  key : String,
+  for_pack : Bool,
+  current_only : Bool,
+  locate_fn : (Array[locate::Source], Array[String]) -> Result[Array[(String, String)], String],
+) -> Result[Array[String], String] {
+  let row = match db.first("SELECT runtime_session_id, workspace, cwd FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
     Ok(Some(r)) => r
     Ok(None) => return Ok([])
     Err(e) => return Err(e.message)
   }
-  let current = row_text(row,"runtime_session_id")
-  if current == "" { return Ok([]) }
+  let current = row_text(row, "runtime_session_id")
+  if current_only && current == "" { return Ok([]) }
   let sources : Array[locate::Source] = []
-  match locate::history_sources(db,base_codec::json_str(key)) {
-    Ok(all) => { for s in all { match s { Some(src) if src.id == current => sources.push(src); _ => () } } }
+  match locate::history_sources(db, base_codec::json_str(key)) {
+    Ok(all) => {
+      for s in all {
+        match s {
+          Some(src) => if !current_only || src.id == current { sources.push(src) }
+          None => ()
+        }
+      }
+    }
     Err(e) => return Err(e.message)
   }
   if sources.length() == 0 { return Ok([]) }
-  let workspace = row_text(row,"workspace")
-  let cwd = row_text(row,"cwd")
-  let places = if cwd != "" && cwd != workspace { [cwd,workspace] } else { [workspace] }
-  if !host_native::acquire_shell(data + "/shell") { return Err("this station's shell is not available") }
-  let finder = locate::Finder::new(builders_core::ShellClient::new(),"/")
-  let (paths,_) = finder.sources(data,profile_homes(w,data),sources,places)
-  host_native::release_shell()
+  if for_pack {
+    for src in sources {
+      match station_store::transcript_in_use(db, src.runtime, src.id, key) {
+        Ok(true) => return Ok([])
+        Ok(false) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+  }
+  let workspace = row_text(row, "workspace")
+  let cwd = row_text(row, "cwd")
+  let places = if cwd != "" && cwd != workspace { [cwd, workspace] } else { [workspace] }
+  let paths = locate_fn(sources, places)?
   let root = real(data).unwrap_or(data)
   let files : Array[String] = []
   for found in paths {
-    let (path,runtime) = found
+    let (path, runtime) = found
     let parent = match real(parent_of(path)) { Some(p) => p; None => continue }
-    if !within(parent,root) { continue }
-    let name = path.slice(parent_of(path).length() + 1,path.length())
+    if !within(parent, root) { continue }
+    let name = seg_basename(path)
+    if name == "" || name.contains("/") || (uses_backslash_sep(path) && name.contains("\\")) || name.contains("..") { continue }
     let at = parent + "/" + name
+    if for_pack {
+      match lstat_fields(at) {
+        Some(f) if f[0] == "link" => continue
+        _ => ()
+      }
+    }
     if !files.contains(at) { files.push(at) }
-    if runtime == "claude" && at.ends_with(".jsonl") { jsonl_files_under(w,at.slice(0,at.length()-6),files) }
+    if runtime == "claude" && at.ends_with(".jsonl") { jsonl_files_under_dir(at.slice(0, at.length() - 6), root, files) }
   }
-  let ours : Array[String] = []
-  for p in files { if p.contains(current) { ours.push(p) } }
-  Ok(ours)
+  if current_only {
+    let ours : Array[String] = []
+    for p in files { if p.contains(current) { ours.push(p) } }
+    return Ok(ours)
+  }
+  Ok(files)
+}
+
+pub fn session_history_files(db : sql_db::Db, data : String, key : String, for_pack : Bool) -> Result[Array[String], String] {
+  session_history_files_via(db, data, key, for_pack, false, fn(sources : Array[locate::Source], places : Array[String]) -> Result[Array[(String, String)], String] {
+    locate_sources_with_hints(data, profile_homes_from_disk(data), sources, places)
+  })
+}
+
+// The transcripts of the runtime session a session goes on from (cold.ts `historyFilesSoon` with `ofRuntimeSession`):
+// found where the live view finds them (the locator), only those in the station's storage, Claude's subagents' files
+// beside it too. Those it went on from before stay packed (`packLeft`), read as they are.
+pub fn current_transcripts(_w : World, db : sql_db::Db, data : String, key : String) -> Result[Array[String], String] {
+  session_history_files_via(db, data, key, false, true, fn(sources : Array[locate::Source], places : Array[String]) -> Result[Array[(String, String)], String] {
+    locate_sources_with_hints(data, profile_homes_from_disk(data), sources, places)
+  })
 }
 
 // Everything of an archived session's files brought back (cold.ts `restore`, with lifecycle.ts `archiveBy`'s removal of
 // its transcript copy): only while it is still shown (`onlyIfUnarchived`), under its room's `archive.lock`; its `cold`
 // mark taken away once all of it is back. The caller holds the session's room.
 pub fn restore_session(w : World, t : host_runtime::CancelToken, data : String, key : String) -> Result[Unit,String] {
+  // (what went to its cloud archive first, as hub.ts `restoreArchive` brings it back: one not reached keeps its runtime
+  // from starting, its reason said, never one resumed without what it ran by)
+  if cloud_away(data, [key]) {
+    match cloud_back_ask([], [key], true, t) {
+      Ok(_) => ()
+      Err(e) => {
+        station_log_warn(w, "hub", "an archived conversation not brought back from its cloud archive", [("session", base_codec::json_str(key)), ("error", base_codec::json_str(e))])
+        return Err(e)
+      }
+    }
+  }
   let db = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
   let result = fn() -> Result[Unit,String] {
     let row = match db.first("SELECT workspace, archived_at FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {

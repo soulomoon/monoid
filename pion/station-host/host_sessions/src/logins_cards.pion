@@ -1,0 +1,252 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+
+// A login card waits on a login that runs in one station's memory alone (logins/card-sync.ts): what a login here tells
+// another station's agent (`login.told`) is told again with a backoff until taken, and at once as that station is
+// heard from; as another station is heard from, the cards here waiting on its logins are asked of it (`login.state`)
+// and those it says ended or does not know are closed, their agents told; cards waiting on a station no longer of the
+// workspace are closed then too. A login here says of itself what it is (`login.state`).
+
+// A told end not taken yet tried again after this (doubling, up to LOGIN_TOLD_MOST_MS), at most LOGIN_TOLD_TRIES times.
+let LOGIN_TOLD_MS : Int64 = 1000L
+let LOGIN_TOLD_MOST_MS : Int64 = 300000L
+let LOGIN_TOLD_TRIES : Int = 12
+// A station heard from has the cards waiting on its logins asked of it at most this often.
+let LOGIN_ASKED_EVERY_MS : Int64 = 600000L
+
+// What is still to be told another station's agent of a login here.
+struct LoginOwed {
+  peer : LoginPeer
+  request : base_codec::Json
+  // Which telling this is (a newer one of the same login replaces it: an answer to the older is dropped).
+  seq : Int64
+  mut tries : Int
+  // When it is tried again (-1: under way).
+  mut due : Int64
+}
+
+// Whether `card` names a login under way here (or on a station in the workspace's roster, `card-sync.ts` `holds`).
+fn known_roster_stations(cloud : base_codec::Json) -> Array[String] {
+  let known : Array[String] = []
+  let add = fn(list : base_codec::Json) { match list { Arr(a) => { for p in a { let id = field(p,"id"); if id != "" && !known.contains(id) { known.push(id) } } }; _ => () } }
+  add(prop(cloud,"peers"))
+  add(prop(cloud,"rigs"))
+  match prop(cloud,"joined") { Arr(js) => { for j in js { add(prop(j,"peers")); add(prop(j,"rigs")) } }; _ => () }
+  known
+}
+
+fn check_login_card_live(logins : Logins, cloud : base_codec::Json, ws : String, args : base_codec::Json) -> Result[Unit, String] {
+  let card = prop(args, "card")
+  if field(card, "type") != "login" { return Ok(()) }
+  let id = field(card, "login").trim()
+  let station = field(card, "station").trim()
+  let me = field(cloud, "station")
+  if station != "" && station != me {
+    let known = known_roster_stations(cloud)
+    if known.length() > 0 && !known.contains(station) {
+      return Err("login " + id + " is not under way on that station (unknown, or ended): start it with login, then post its card")
+    }
+    return Ok(())
+  }
+  // Intentionally stricter than Node's `live(id, station)`: `state_of(id, ws)` also scopes local logins to workspace `ws`.
+  if id != "" && logins.state_of(id, ws) == "live" { return Ok(()) }
+  Err("login " + id + " is not under way on this station (unknown, or ended): start it with login, then post its card")
+}
+
+// What a login here says of itself to another station asking (card-sync.ts `loginState`).
+fn Logins::state_of(self : Logins, id : String, ws : String) -> String {
+  match self.manager.get(id) {
+    Some(v) => {
+      // (asked in another workspace than its own: not said, so a card of it is never closed for that)
+      match v.workspace { Some(w) if ws != "" && w != "" && w != ws => return "elsewhere"; _ => () }
+      return if v.ended_at is Some(_) { "ended" } else { "live" }
+    }
+    None => ()
+  }
+  for h in self.history {
+    if field(h,"id") == id {
+      let w = field(h,"workspace")
+      return if ws != "" && w != "" && w != ws { "elsewhere" } else { "ended" }
+    }
+  }
+  "unknown"
+}
+
+// Tells another station's agent of a login here, again with a backoff until it is taken.
+fn login_tell_with(
+  logins : Logins,
+  p : LoginPeer,
+  request : base_codec::Json,
+  now_ms : () -> Int64,
+  ask : (Option[String], String, base_codec::Json, (Result[host_mesh::PeerAnswer, String]) -> Unit, Option[(String) -> Unit]) -> Unit,
+  log : (String) -> Unit,
+) -> Unit {
+  let key = p.station + "\u{0}" + field(request,"login") + "\u{0}" + (if prop(request,"ended") is Bool(true) { "1" } else { "0" })
+  logins.told_seq = logins.told_seq + 1L
+  logins.owed.set(key,LoginOwed::{peer:p,request:request,seq:logins.told_seq,tries:0,due:-1L})
+  login_told_try_with(logins,key,now_ms,ask,log)
+}
+
+fn login_told_try_with(
+  logins : Logins,
+  key : String,
+  now_ms : () -> Int64,
+  ask : (Option[String], String, base_codec::Json, (Result[host_mesh::PeerAnswer, String]) -> Unit, Option[(String) -> Unit]) -> Unit,
+  log : (String) -> Unit,
+) -> Unit {
+  let o = match logins.owed.get(key) { Some(o) => o; None => return }
+  o.due = -1L
+  o.tries = o.tries + 1
+  let seq = o.seq
+  // (taken or refused there: told no more; a refusal is that station's word, never asked again)
+  ask(Some(o.peer.workspace),o.peer.station,o.request,fn(r : Result[host_mesh::PeerAnswer,String]) -> Unit {
+    match logins.owed.get(key) { Some(x) if x.seq == seq => (); _ => return }
+    let _ = logins.owed.remove(key)
+    match r { Err(e) => log("logins: another station refused to be told of its login " + field(o.request,"login") + ": " + e); Ok(_) => () }
+  },Some(fn(e : String) -> Unit {
+    let now = match logins.owed.get(key) { Some(x) if x.seq == seq => x; _ => return }
+    if now.tries >= LOGIN_TOLD_TRIES {
+      let _ = logins.owed.remove(key)
+      log("logins: another station's agent was not told of its login " + field(now.request,"login") + ": " + e)
+      return
+    }
+    let mut wait = LOGIN_TOLD_MS
+    for _ in 1..<now.tries { if wait < LOGIN_TOLD_MOST_MS { wait = wait * 2L } }
+    if wait > LOGIN_TOLD_MOST_MS { wait = LOGIN_TOLD_MOST_MS }
+    now.due = now_ms() + wait
+  }))
+}
+
+fn login_owed_tick_with(
+  logins : Logins,
+  now : Int64,
+  now_ms : () -> Int64,
+  ask : (Option[String], String, base_codec::Json, (Result[host_mesh::PeerAnswer, String]) -> Unit, Option[(String) -> Unit]) -> Unit,
+  log : (String) -> Unit,
+) -> Unit {
+  let due : Array[String] = []
+  for k in logins.owed.keys() { let o = logins.owed[k]; if o.due >= 0L && o.due <= now { due.push(k) } }
+  for k in due { login_told_try_with(logins,k,now_ms,ask,log) }
+}
+
+fn login_heard_with(
+  logins : Logins,
+  peer : String,
+  now_ms : () -> Int64,
+  ask : (Option[String], String, base_codec::Json, (Result[host_mesh::PeerAnswer, String]) -> Unit, Option[(String) -> Unit]) -> Unit,
+  log : (String) -> Unit,
+  on_cards : (String) -> Unit,
+) -> Unit {
+  let due : Array[String] = []
+  for k in logins.owed.keys() { let o = logins.owed[k]; if o.peer.station == peer && o.due >= 0L { due.push(k) } }
+  for k in due { login_told_try_with(logins,k,now_ms,ask,log) }
+  let now = now_ms()
+  match logins.asked_at.get(peer) { Some(at) if now - at < LOGIN_ASKED_EVERY_MS => return; _ => () }
+  logins.asked_at.set(peer,now)
+  on_cards(peer)
+}
+
+fn Remoting::login_tell(self : Remoting, p : LoginPeer, request : base_codec::Json) -> Unit {
+  login_tell_with(self.logins,p,request,login_now,fn(ws,peer,req,done,unreached) { self.ask(ws,peer,req,None,done,unreached=unreached) },fn(m) { io_eprintln(self.world(),m) })
+}
+
+// How long until a told end is tried again (-1: none waits).
+fn Logins::owed_delay(self : Logins, now : Int64) -> Int64 {
+  let mut best = -1L
+  for k in self.owed.keys() {
+    let o = self.owed[k]
+    if o.due < 0L { continue }
+    let left = if o.due - now < 0L { 0L } else { o.due - now }
+    if best < 0L || left < best { best = left }
+  }
+  best
+}
+
+// Told ends whose backoff ran out, tried again.
+fn Remoting::login_owed_tick(self : Remoting, now : Int64) -> Unit {
+  login_owed_tick_with(self.logins,now,login_now,fn(ws,peer,req,done,unreached) { self.ask(ws,peer,req,None,done,unreached=unreached) },fn(m) { io_eprintln(self.world(),m) })
+}
+
+// Another station was heard from: what is owed to it told now, and the cards here waiting on its logins asked of it.
+fn Remoting::login_heard(self : Remoting, peer : String) -> Unit {
+  login_heard_with(self.logins,peer,login_now,fn(ws,peer_s,req,done,unreached) { self.ask(ws,peer_s,req,None,done,unreached=unreached) },fn(m) { io_eprintln(self.world(),m) },fn(p) {
+    self.login_cards_gone()
+    self.login_cards_ask(p)
+  })
+}
+
+// The login cards waiting here on another station's logins (`station`: that station's alone; "": every other's).
+fn waiting_login_cards(db : sql_db::Db, station : String) -> Array[(base_codec::Json,base_codec::Json,String,String,String)] {
+  let out : Array[(base_codec::Json,base_codec::Json,String,String,String)] = []
+  let rows = match db.all("SELECT s.thread,s.n,e.author,json_extract(e.card,'$.login') AS login,json_extract(e.card,'$.station') AS station FROM pending_system_cards s JOIN entries e ON e.thread=s.thread AND e.n=s.n AND e.kind='message' AND e.author_kind='agent' WHERE json_valid(e.card) AND json_extract(e.card,'$.type')='login' AND COALESCE(json_extract(e.card,'$.station'),'')!='' AND (?1='' OR json_extract(e.card,'$.station')=?1) LIMIT 256",[base_codec::json_str(station)]) {
+    Ok(rs) => rs
+    Err(_) => return out
+  }
+  for r in rows { out.push((sql_db::row_val(r,"thread"),sql_db::row_val(r,"n"),text_column(r,"author"),text_column(r,"login"),text_column(r,"station"))) }
+  out
+}
+
+// Closes a login card whose login no longer runs, its agent told (system-cards.ts `close`, `strandedNotice`).
+fn Remoting::login_card_close(self : Remoting, thread : base_codec::Json, n : base_codec::Json, author : String, login : String) -> Unit {
+  let closed = match self.db.run("INSERT OR IGNORE INTO closed_cards (thread,n,viewer,at) VALUES (?1,?2,?3,?4)",[thread,n,base_codec::json_str(author),sql_db::int64_to_json(login_now())]) {
+    Ok(c) => c > 0
+    Err(_) => false
+  }
+  if !closed { return }
+  // (its devices told it closed: their dots go at once)
+  match thread { Num(t, _) => match n { Num(k, _) => thread_told(Some(self.box), t.to_int64(), [], closed=Some(k.to_int64())); _ => () }; _ => () }
+  match self.db.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL",[base_codec::json_str(author)]) {
+    Ok(Some(_)) => self.notify(author,"Your card for login " + login + " was closed: what it asked no longer waits on this station (it ended or expired, or was lost as the station restarted or the chat moved). Ask again, with a new card, only if it is still needed.")
+    _ => ()
+  }
+}
+
+// Cards waiting on a station no longer of this station's workspaces are closed: it will never say its login ended.
+fn Remoting::login_cards_gone(self : Remoting) -> Unit {
+  for c in gone_login_cards(self.db,self.cloud_state()) { self.login_card_close(c.0,c.1,c.2,c.3) }
+}
+
+// The login cards waiting on a station `cloud` (mesh/cloud.json) no longer names among this station's workspaces' (none
+// while it names none: stations not known), never this station's own.
+fn gone_login_cards(db : sql_db::Db, cloud : base_codec::Json) -> Array[(base_codec::Json,base_codec::Json,String,String,String)] {
+  let known : Array[String] = []
+  let add = fn(list : base_codec::Json) { match list { Arr(a) => { for p in a { let id = field(p,"id"); if id != "" { known.push(id) } } }; _ => () } }
+  add(prop(cloud,"peers"))
+  add(prop(cloud,"rigs"))
+  match prop(cloud,"joined") { Arr(js) => { for j in js { add(prop(j,"peers")); add(prop(j,"rigs")) } }; _ => () }
+  let out : Array[(base_codec::Json,base_codec::Json,String,String,String)] = []
+  if known.length() == 0 { return out }
+  let me = field(cloud,"station")
+  for c in waiting_login_cards(db,"") { if c.4 != me && !known.contains(c.4) { out.push(c) } }
+  out
+}
+
+// Asks `peer` of the logins the cards here wait on there; closes those it says ended or does not know (a station from
+// before answers no `login.state`: its cards wait as before).
+fn Remoting::login_cards_ask(self : Remoting, peer : String) -> Unit {
+  for c in waiting_login_cards(self.db,peer) {
+    let ws = match self.db.first("SELECT COALESCE(ws,'') AS ws FROM sessions WHERE key=?1",[base_codec::json_str(c.2)]) { Ok(Some(r)) => text_column(r,"ws"); _ => "" }
+    let request = base_codec::json_obj([("method",base_codec::json_str("login.state")),("workspace",base_codec::json_str(ws)),("login",base_codec::json_str(c.3))])
+    self.ask(if ws == "" { None } else { Some(ws) },peer,request,None,fn(r : Result[host_mesh::PeerAnswer,String]) -> Unit {
+      match r {
+        Ok(a) => {
+          let state = field(a.json(),"state")
+          if state == "ended" || state == "unknown" { self.login_card_close(c.0,c.1,c.2,c.3) }
+        }
+        Err(_) => ()
+      }
+    })
+  }
+}
+
+// Tells the sessions actor each time the workspaces' stations may have changed (`RostersChanged`): login cards waiting
+// on a station gone are closed then, not only as another is heard from. The latch is closed as the actor stops.
+fn watch_rosters_for_cards(s : Scope, plane : Option[host_mesh::PlaneInbox], box : host_runtime::Mailbox[Request]) -> Option[host_mesh::RosterLatch] {
+  let p = match plane { Some(p) => p; None => return None }
+  let latch = host_mesh::RosterLatch::new()
+  if !p.watch_rosters_latch(latch) { return None }
+  spawn(s, fn() -> Unit { while latch.wait() { if box.send(Request::RostersChanged) { wake() } } })
+  Some(latch)
+}

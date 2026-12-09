@@ -1,0 +1,265 @@
+// Domain 4 parity tests (Part 1): pending-handed-bounded, pending-existence,
+// close-card-bounded, closed-card-bounded, inbound-existing-lookup, state-default-card-reader.
+
+extern "C" fn sqlite3_bind_text(stmt : Ptr, index : Int, txt : Ptr, n : Int, destr : Ptr) -> Int
+
+fn d4_open_temp_store(tag : String) -> (String, String, station_store::Store) {
+  let dir = station_sys::tmpdir() + "/sf-d4-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir temp dir")
+  let path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(path) {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+  debug_assert(station_store::install_card_post_index(store.db).is_ok(), "install_card_post_index")
+  (dir, path, store)
+}
+
+fn d4_open_temp_db(tag : String) -> (String, String, sql_db::Db) {
+  let (dir, path, store) = d4_open_temp_store(tag)
+  (dir, path, store.db)
+}
+
+fn d4_cleanup_dir(dir : String, path : String) -> Unit {
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::rmdir(dir)
+}
+
+fn d4_explain(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message)
+  }
+  let sb = StringBuilder()
+  for i in 0..<rows.length() {
+    if i > 0 { sb.write_string(" | ") }
+    sb.write_string(text_column(rows[i], "detail"))
+  }
+  sb.to_string()
+}
+
+/// Measure `(fullscan_steps, vm_steps)` via `sqlite3_stmt_status` on a real SQLite connection.
+fn d4_measure_steps(
+  path : String,
+  sql : String,
+  bind_fn : (Ptr) -> Unit,
+) -> (Int, Int) {
+  let db_out = ptr_alloc(8L)
+  ptr_write_i64(db_out, 0L, 0L)
+  let rc_open = sqlite3_open_v2(path.as_cstr(), db_out, 1, ptr_null())
+  let raw_db = ptr_read_ptr(db_out, 0L)
+  ptr_free(db_out)
+  debug_assert(rc_open == 0 && !ptr_is_null(raw_db), "sqlite3_open_v2 failed")
+
+  let stmt_out = ptr_alloc(8L)
+  ptr_write_i64(stmt_out, 0L, 0L)
+  let rc_prep = sqlite3_prepare_v2(raw_db, sql.as_cstr(), -1, stmt_out, ptr_null())
+  let raw_stmt = ptr_read_ptr(stmt_out, 0L)
+  ptr_free(stmt_out)
+  debug_assert(rc_prep == 0 && !ptr_is_null(raw_stmt), "sqlite3_prepare_v2 failed")
+
+  bind_fn(raw_stmt)
+  let mut step_count = 0
+  while step_count < 100000 {
+    step_count = step_count + 1
+    let rc = sqlite3_step(raw_stmt)
+    if rc == 100 {
+      continue
+    }
+    break
+  }
+  let fullscan = sqlite3_stmt_status(raw_stmt, 1, 0)
+  let vm_steps = sqlite3_stmt_status(raw_stmt, 4, 0)
+  let _ = sqlite3_finalize(raw_stmt)
+  let _ = sqlite3_close(raw_db)
+  (fullscan, vm_steps)
+}
+
+fn d4_setup_session(store : station_store::Store, session : String) -> Int64 {
+  let _ = match store.insert_session(station_store::NewSession::{
+    key: session,
+    connect: "ember",
+    sess_scope: "thread",
+    title: None,
+    created_by: None,
+    created_by_sub: None,
+    runtime: "claude",
+    profile: "cc",
+    model: None,
+    effort: None,
+    workspace: "/w/" + session,
+    cwd: None,
+    token: session,
+    created_at: 1L,
+    last_active_at: 1L,
+    ws: None,
+    told_notes: 0L,
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("insert_session failed: " + e.message)
+  }
+  let tid = match store.ensure_thread("ember", "CHAT", "chat-" + session, None, None, 1L) {
+    Ok(t) => t
+    Err(e) => panic("ensure_thread failed: " + e.message)
+  }
+  debug_assert(store.join_thread(tid, session, "ember", 1L).is_ok(), "join_thread")
+  tid
+}
+
+test "domain(close-and-closed-card-bounded): 5000-row SQLite VM/fullscan step bound, closed_card_in_db tuple, and all 7+6 cases" {
+  let (dir, path, db) = d4_open_temp_db("cc-5k")
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"yes\",\"action\":\"close\"}]}"
+  let tx1 = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','close',1)", [])?
+    let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,1,'message','one','agent','a','choose',1,?1)", [base_codec::json_str(card)])?
+    for n in 2..<5002 {
+      let nj = base_codec::json_int(n)
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,?1,'message',?2,'agent','a','work',?1,NULL)", [nj, base_codec::json_str("m-" + n.to_string())])?
+    }
+    Ok(())
+  })
+  debug_assert(tx1.is_ok(), "seed 5000 entries")
+
+  // Close card 1 across 5000 ordinary entries -> succeeds, and CLOSED_CARD_AFTER_SQL has 0 fullscan steps & bounded VM steps.
+  debug_assert(close_card_in_tx_db(db, 1L, 1L, "yes", "person", 6000L).is_ok(), "close_card across 5000 entries")
+  let (fs_cc, vm_cc) = d4_measure_steps(path, CLOSED_CARD_AFTER_SQL, fn(s : Ptr) {
+    let _ = sqlite3_bind_int64(s, 1, 1L)
+    let _ = sqlite3_bind_int64(s, 2, 1L)
+  })
+  debug_assert(fs_cc == 0 && vm_cc <= 120, "CLOSED_CARD_AFTER_SQL bounded across 5000 entries: fs=" + fs_cc.to_string() + " vm=" + vm_cc.to_string())
+
+  // closed_card_in_db returns full (n, card, viewer) tuple for closed post 1 and None for unclosed post 2,
+  // and resolve_slack_card_ended_reason routes through closed_card_in_db ("closed" vs "withdrawn").
+  match closed_card_in_db(db, 1L, 1L) {
+    Ok(Some((n, c, viewer))) => debug_assert(n == 1L && c == card && viewer == "person", "closed_card_in_db tuple")
+    _ => panic("expected Some closed card")
+  }
+  debug_assert(resolve_slack_card_ended_reason(db, 1L, 1L, "a") == Some(("closed", "")), "slack ended reason closed via closed_card_in_db")
+  debug_assert(resolve_slack_card_ended_reason(db, 1L, 1L, "person") == Some(("withdrawn", "")), "slack ended reason withdrawn via closed_card_in_db")
+  match closed_card_in_db(db, 1L, 2L) {
+    Ok(None) => ()
+    _ => panic("expected None for unclosed post 2")
+  }
+  debug_assert(resolve_slack_card_ended_reason(db, 1L, 2L, "a").is_none(), "unclosed post returns None")
+
+  // All 6 after-card cases for closed_card_in_db.
+  let cases : Array[(String, String, Option[String], Option[String], Bool)] = [
+    ("message", "person", None, None, true),
+    ("message", "agent", Some("{}"), None, true),
+    ("message", "agent", None, Some("[]"), true),
+    ("edit", "agent", Some("{}"), None, false),
+    ("edit", "person", None, None, false),
+    ("message", "agent", None, None, false),
+  ]
+  for i in 0..<cases.length() {
+    let (kind, author, next_card, next_opts, ended) = cases[i]
+    let tid = (10 + i).to_int64()
+    let tj = sql_db::int64_to_json(tid)
+    let tx_c = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,1)", [tj, base_codec::json_str("c-" + i.to_string())])?
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,options) VALUES(?1,1,'message','card','agent','a','choose',1,?2,NULL)", [tj, base_codec::json_str(card)])?
+      let cj = match next_card { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      let oj = match next_opts { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,options) VALUES(?1,2,?2,'next',?3,'someone','next',2,?4,?5)", [tj, base_codec::json_str(kind), base_codec::json_str(author), cj, oj])?
+      let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,1,'person',3)", [tj])?
+      Ok(())
+    })
+    debug_assert(tx_c.is_ok(), "seed closed_card case")
+    let res = closed_card_in_db(db, tid, 1L).unwrap_or(None)
+    debug_assert(res.is_none() == ended, "closed_card_in_db case " + i.to_string())
+  }
+  db.close()
+  d4_cleanup_dir(dir, path)
+}
+
+test "domain(inbound-existing-lookup): deferred_files by_id/unresolved and downloaded_files PK/prune EQP and runtime" {
+  let (dir, path, db) = d4_open_temp_db("inbound-df")
+  let scope_key = base_codec::json_str("ws:slack:T1")
+  let tx_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack','C1','1.1',1)", [])?
+    let _ = t.run("INSERT INTO deferred_files(thread,n,ord,file_id,name,size,url,resolved_at) VALUES(1,1,0,'F1','note.txt',7,'https://files.slack.com/F1',NULL)", [])?
+    let _ = t.run("INSERT INTO downloaded_files(scope,file_id,name,size,path,at) VALUES(?1,'F1','note.txt',7,'/tmp/note.txt',100),(?1,'F2','new.txt',3,'/tmp/new.txt',500)", [scope_key])?
+    Ok(())
+  })
+  debug_assert(tx_res.is_ok(), "seed deferred/downloaded files")
+
+  let by_id_sql = "SELECT n, file_id, name, size, url, resolved_at FROM deferred_files WHERE thread = ?1 AND file_id = ?2 ORDER BY n, ord LIMIT 500"
+  let by_id_plan = d4_explain(db, by_id_sql, [sql_db::int64_to_json(1L), base_codec::json_str("F1")])
+  debug_assert(by_id_plan.contains("deferred_files_by_id") && !by_id_plan.contains("TEMP B-TREE"), "by_id_plan: " + by_id_plan)
+  let by_id_rows = db.all(by_id_sql, [sql_db::int64_to_json(1L), base_codec::json_str("F1")]).unwrap_or([])
+  debug_assert(by_id_rows.length() == 1, "deferred file recorded once")
+
+  let by_ns_plan = d4_explain(db, readops_views::DEFERRED_FILES_BY_NS_META_SQL, [sql_db::int64_to_json(1L), base_codec::json_str("[1]")])
+  debug_assert(by_ns_plan.contains("deferred_files_unresolved"), "by_ns_plan: " + by_ns_plan)
+
+  let dl_sql = "SELECT name, size, path FROM downloaded_files WHERE scope = ?1 AND file_id = ?2"
+  let dl_plan = d4_explain(db, dl_sql, [scope_key, base_codec::json_str("F1")])
+  debug_assert(dl_plan.contains("sqlite_autoindex_downloaded_files_1"), "dl_plan: " + dl_plan)
+
+  let prune_sql = "DELETE FROM downloaded_files WHERE at < ?1"
+  let prune_plan = d4_explain(db, prune_sql, [sql_db::int64_to_json(200L)])
+  debug_assert(prune_plan.contains("downloaded_files_at"), "prune_plan: " + prune_plan)
+  debug_assert(db.run(prune_sql, [sql_db::int64_to_json(200L)]).unwrap_or(0) == 1, "pruned 1 old downloaded_files row")
+  debug_assert(db.first(dl_sql, [scope_key, base_codec::json_str("F1")]).unwrap_or(None).is_none(), "F1 pruned")
+  debug_assert(db.first(dl_sql, [scope_key, base_codec::json_str("F2")]).unwrap_or(None).is_some(), "F2 kept")
+  db.close()
+  d4_cleanup_dir(dir, path)
+}
+
+test "domain(state-default-card-reader): ordering, missing ts, options fallback, closed/answered, and unprepared index recovery" {
+  let (dir, path, db) = d4_open_temp_db("sdcr")
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}"
+  let tx1 = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','a',1),(2,'chat','CHAT','b',1)", [])?
+    let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(1,1,'message',NULL,'agent','worker','ask',?1,NULL,2)", [base_codec::json_str(card)])?
+    let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(2,1,'message','b1','agent','worker','ask','{','[{\"label\":\"yes\"}]',2)", [])?
+    Ok(())
+  })
+  debug_assert(tx1.is_ok(), "seed state_pending_card")
+
+  let ask_ab = base_codec::json_obj([("threads", base_codec::json_arr([sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]))])
+  let ask_ba = base_codec::json_obj([("threads", base_codec::json_arr([sql_db::int64_to_json(2L), sql_db::int64_to_json(1L)]))])
+  let r_ba = match readops_core::state_pending_card(db, ask_ba) {
+    Ok(v) => base_codec::json_stringify(v)
+    Err(e) => panic("state_pending_card ba: " + readops_core::read_error_message(e))
+  }
+  debug_assert(r_ba == "[1,1,\"\"]", "tiebreak [b,a] picks last in order with empty ts: " + r_ba)
+  let r_ab = match readops_core::state_pending_card(db, ask_ab) {
+    Ok(v) => base_codec::json_stringify(v)
+    Err(e) => panic("state_pending_card ab: " + readops_core::read_error_message(e))
+  }
+  debug_assert(r_ab == "[2,1,\"b1\"]", "tiebreak [a,b] picks b1: " + r_ab)
+
+  // Close b:1 -> now only a:1 remains; add newer card b:2 -> b:2 wins; person answers b:3 -> a:1 wins again.
+  debug_assert(db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(2,1,'person',4)", []).is_ok(), "close b:1")
+  let after_close = base_codec::json_stringify(readops_core::state_pending_card(db, ask_ab).unwrap_or(base_codec::json_null()))
+  debug_assert(after_close == "[1,1,\"\"]", "after closing b:1: " + after_close)
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(2,2,'message','b2','agent','worker','ask',?1,5)", [base_codec::json_str(card)]).is_ok(), "add b:2")
+  let after_b2 = base_codec::json_stringify(readops_core::state_pending_card(db, ask_ab).unwrap_or(base_codec::json_null()))
+  debug_assert(after_b2 == "[2,2,\"b2\"]", "after b:2: " + after_b2)
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,3,'message','answer','person','p','yes',6)", []).is_ok(), "person answers b")
+  let after_ans = base_codec::json_stringify(readops_core::state_pending_card(db, ask_ab).unwrap_or(base_codec::json_null()))
+  debug_assert(after_ans == "[1,1,\"\"]", "after person answer: " + after_ans)
+
+  // Unprepared thread with dropped entries_cards index -> CARD_POSTS_PENDING, then card_posts_step prepares and succeeds.
+  debug_assert(db.run("DELETE FROM card_post_scopes WHERE thread = 1", []).is_ok(), "unprepare thread 1")
+  debug_assert(db.exec("DROP INDEX entries_cards").is_ok(), "drop entries_cards")
+  let ask_1 = base_codec::json_obj([("threads", base_codec::json_arr([sql_db::int64_to_json(1L)]))])
+  match readops_core::state_pending_card(db, ask_1) {
+    Err(e) => debug_assert(readops_core::read_error_message(e).contains(readops_core::CARD_POSTS_PENDING), "expected card posts pending")
+    Ok(v) => panic("expected card_posts_pending, got: " + base_codec::json_stringify(v))
+  }
+  let mut done = false
+  while !done {
+    done = match builders_core::card_posts_step(db, 1L, limit=64) {
+      Ok(d) => d
+      Err(_) => panic("card_posts_step failed")
+    }
+  }
+  let after_prep = base_codec::json_stringify(readops_core::state_pending_card(db, ask_1).unwrap_or(base_codec::json_null()))
+  debug_assert(after_prep == "[1,1,\"\"]", "recovered after card_posts_step: " + after_prep)
+  db.close()
+  d4_cleanup_dir(dir, path)
+}

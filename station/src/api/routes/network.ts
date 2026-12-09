@@ -1,6 +1,6 @@
 // An operator's network choice (the congestion controller). Saved, and taken by the running mesh as saved (mesh.ts
 // applyNetwork); a station started again (below) has it from its start.
-import { error, json } from "../request.ts";
+import { error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import type { Cloud } from "../../cloud/state.ts";
 import type { ConfigFile } from "../../ops/config.ts";
@@ -23,7 +23,7 @@ export const routes = ({ config, cloud, changed, restart }: { config: ConfigFile
     if (!managesStation(r.viewer)) return error(403, tr(r.lang, "station.network.managersOnly"));
     let body: any;
     try { body = JSON.parse(r.body.toString("utf8")); }
-    catch { return error(400, "invalid JSON"); }
+    catch { return genericError(400, "invalid JSON"); }
     const set: { congestion?: "cubic" | "bbr" } = {};
     if (body !== null && typeof body === "object" && "congestion" in body) {
       if (body.congestion !== "cubic" && body.congestion !== "bbr") return error(400, "congestion: expected cubic or bbr");
@@ -56,7 +56,7 @@ export const routes = ({ config, cloud, changed, restart }: { config: ConfigFile
     if (!managesStation(r.viewer) || r.viewer.home === false) return error(403, tr(r.lang, "station.cloudOrigin.managersOnly"));
     let body: any;
     try { body = JSON.parse(r.body.toString("utf8")); }
-    catch { return error(400, "invalid JSON"); }
+    catch { return genericError(400, "invalid JSON"); }
     if (body === null || typeof body !== "object" || body.origin !== MONOID_ORIGIN) {
       return error(400, `origin: expected ${MONOID_ORIGIN}`);
     }

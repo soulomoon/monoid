@@ -1,0 +1,339 @@
+import "base_codec"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+fn setup_offline_shims(w : World) -> String {
+  let _ = setenv("STILLFAIL_ANTHROPIC_API".as_cstr(), "http://127.0.0.1:1".as_cstr(), 0)
+  let _ = setenv("STILLFAIL_CLAUDE_TOKEN_URL".as_cstr(), "http://127.0.0.1:1/v1/oauth/token".as_cstr(), 0)
+  let _ = setenv("STILLFAIL_CHATGPT_API".as_cstr(), "http://127.0.0.1:1".as_cstr(), 0)
+  let bin_dir = station_sys::tmpdir() + "/sf-hub-rig-bin-" + station_sys::random_hex(6).unwrap_or("0")
+  if !station_sys::mkdir_p(bin_dir) { return "" }
+  let stub = "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo '2.0.0 (Claude Code)'; exit 0; fi\necho '{\"loggedIn\":false}'\n"
+  let claude_path = bin_dir + "/claude"
+  if !station_sys::write_file_mode(claude_path, stub.to_bytes(), 493, false) { return bin_dir }
+  let old_path = env_get(w, "PATH").unwrap_or("/usr/bin:/bin")
+  let new_path = bin_dir + ":" + old_path
+  let _ = setenv("PATH".as_cstr(), new_path.as_cstr(), 1)
+  bin_dir
+}
+
+fn run_smoke(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="smoke")
+    let mrep = rig.send_message(tid, "hello rig")
+    rig_assert(mrep.status == 200, "send_message status=" + mrep.status.to_string())
+
+    let t1 = rig.wait_turn()
+    rig_assert(t1.key == key, "turn key matches")
+    rig_assert(t1.runtime == "claude", "turn runtime is claude")
+    rig_assert(t1.prompt.contains("hello rig"), "prompt contains user message")
+    t1.set_runtime_id("claude-smoke-1")
+    t1.mark_written()
+
+    let to_addr = if key.starts_with("chat:") { "CHAT/" + key.slice(5, key.length()) } else { "CHAT/" + tid }
+    let post_rep = rig.mcp(t1.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(to_addr)),
+      ("text", base_codec::json_str("working on it")),
+    ]))
+    rig_assert(post_rep.status == 200, "chat_post status=" + post_rep.status.to_string() + " body=" + post_rep.body)
+    let state_rep = rig.mcp(t1.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("waiting")),
+      ("for", base_codec::json_str("background check")),
+      ("seconds", base_codec::json_int(60)),
+    ]))
+    rig_assert(state_rep.status == 200, "chat_state status=" + state_rep.status.to_string() + " body=" + state_rep.body)
+
+    t1.complete()
+    rig.wait_idle(key)
+
+    rig.advance_ms(59000L)
+    rig_assert(rig.try_wait_turn(timeout_ms=50L).is_none(), "no waitOver at 59s")
+    rig.advance_ms(1000L)
+    let t2 = rig.wait_turn()
+    rig_assert(t2.key == key, "waitOver turn key matches")
+    rig_assert(t2.prompt.contains("60 seconds"), "waitOver prompt mentions 60 seconds: " + t2.prompt)
+    rig_assert(t2.resume == "claude-smoke-1", "waitOver resumes runtime_session_id: " + t2.resume)
+    t2.mark_written()
+    let done_rep = rig.mcp(t2.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("all_done")),
+      ("done", base_codec::json_str("verified via HubTestRig")),
+    ]))
+    rig_assert(done_rep.status == 200, "chat_state all_done status=" + done_rep.status.to_string())
+    t2.complete()
+    rig.wait_idle(key)
+
+    let db = rig.db()
+    let cnt = match db.first("SELECT COUNT(*) AS c FROM turns WHERE session_key=?1 AND outcome='completed'", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => 0 }
+      _ => 0
+    }
+    db.close()
+    rig_assert(cnt == 2, "expected 2 completed turns, got " + cnt.to_string())
+    rig.close()
+  })
+}
+
+fn parse_nonneg_int(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 9 {
+    return None
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < s.length() {
+    let d = match s.slice(i, i + 1) {
+      "0" => 0
+      "1" => 1
+      "2" => 2
+      "3" => 3
+      "4" => 4
+      "5" => 5
+      "6" => 6
+      "7" => 7
+      "8" => 8
+      "9" => 9
+      _ => return None
+    }
+    acc = acc * 10 + d
+    i += 1
+  }
+  Some(acc)
+}
+
+fn parse_shard_spec(spec : String) -> Result[(Int, Int), String] {
+  let parts = spec.split("/")
+  if parts.length() != 2 {
+    return Err("invalid --shard value '" + spec + "': expected <idx>/<total> with 0 <= idx < total")
+  }
+  let idx = match parse_nonneg_int(parts[0]) {
+    Some(v) => v
+    None => return Err("invalid --shard index in '" + spec + "': expected non-negative integer")
+  }
+  let total = match parse_nonneg_int(parts[1]) {
+    Some(v) => v
+    None => return Err("invalid --shard total in '" + spec + "': expected positive integer")
+  }
+  if total <= 0 || idx < 0 || idx >= total {
+    return Err("invalid --shard range '" + spec + "': expected 0 <= idx < total and total >= 1")
+  }
+  Ok((idx, total))
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  let mut filter = ""
+  let mut shard_idx = 0
+  let mut shard_total = 1
+  let mut has_shard = false
+  let mut ai = 1
+  while ai < args.length() {
+    let a = args[ai]
+    if a == "--filter" {
+      if ai + 1 >= args.length() {
+        io_eprintln(w, "hub_rig: missing value for --filter")
+        return 1
+      }
+      filter = args[ai + 1]
+      ai += 2
+    } else if a.starts_with("--filter=") {
+      filter = a.slice(9, a.length())
+      ai += 1
+    } else if a == "--shard" {
+      if ai + 1 >= args.length() {
+        io_eprintln(w, "hub_rig: missing value for --shard (expected <idx>/<total>)")
+        return 1
+      }
+      match parse_shard_spec(args[ai + 1]) {
+        Ok((idx, total)) => {
+          shard_idx = idx
+          shard_total = total
+          has_shard = true
+        }
+        Err(msg) => {
+          io_eprintln(w, "hub_rig: " + msg)
+          return 1
+        }
+      }
+      ai += 2
+    } else if a.starts_with("--shard=") {
+      match parse_shard_spec(a.slice(8, a.length())) {
+        Ok((idx, total)) => {
+          shard_idx = idx
+          shard_total = total
+          has_shard = true
+        }
+        Err(msg) => {
+          io_eprintln(w, "hub_rig: " + msg)
+          return 1
+        }
+      }
+      ai += 1
+    } else {
+      io_eprintln(w, "hub_rig: unknown argument '" + a + "' (supported: --filter <substr>, --shard <idx>/<total>)")
+      return 1
+    }
+  }
+  let suites : Array[(String, (World) -> Unit)] = [
+    ("smoke", run_smoke),
+    ("notice-code-e2e", suite_notice_code_e2e),
+    ("long-chat", suite_long_chat),
+    ("actor-afresh-source", suite_actor_afresh_source),
+    ("background-work-read", suite_background_work_read),
+    ("many-threads-bounded", suite_many_threads_bounded),
+    ("pending-existence", suite_pending_existence),
+    ("lifecycle-waits", suite_lifecycle_waits),
+    ("review-pending-card-reader", suite_review_pending_card),
+    ("actor-card-state-reader", suite_actor_card_state),
+    ("waiting-progress", suite_waiting_progress),
+    ("open-stuck", suite_open_stuck),
+    ("handover-recovery", suite_handover_recovery),
+    ("handover-kept-sends", suite_handover_kept_sends),
+    ("orphan-runners", suite_orphan_runners),
+    ("agent-start-errors", suite_agent_start_errors),
+    ("regenerate-title", suite_regenerate_title),
+    ("cold-shutdown", suite_cold_shutdown),
+    ("state-question-reader", suite_state_question_reader),
+    ("conversation-extra", suite_conversation_extra),
+    ("conversation-review-fixes", suite_conversation_review_fixes),
+    ("default-visibility", suite_default_visibility),
+    ("manual-archive-mention", suite_manual_archive_mention),
+    ("wave3-legacy-decision-session-dropped", suite_wave3_legacy_decision_session_dropped),
+    ("wave3-legacy-decision-session-store", suite_wave3_legacy_decision_session_store),
+    ("wave3-chat-share-index", suite_wave3_chat_share_index),
+    ("wave3-actor-card-state-reader", suite_wave3_actor_card_state_reader),
+    ("wave3-many-threads-bounded", suite_wave3_many_threads_bounded),
+    ("wave3-pending-existence", suite_wave3_pending_existence),
+    ("wave3-state-question-reader", suite_wave3_state_question_reader),
+    ("wave3-review-pending-card-reader", suite_wave3_review_pending_card_reader),
+    ("wave3-cold-hub", suite_wave3_cold_hub),
+    ("wave3-cold-archive", suite_wave3_cold_archive),
+    ("wave3-conversation-archive", suite_wave3_conversation_archive),
+    ("wave3-manual-archive-mention", suite_wave3_manual_archive_mention),
+    ("wave3-upkeep-state-and-foreign-worktrees", suite_wave3_upkeep_state_and_foreign_worktrees),
+    ("wave3-reclaim-rebuildable-orphans", suite_wave3_reclaim_rebuildable_orphans),
+    ("wave3-reclaim-storage", suite_wave3_reclaim_storage),
+    ("wave3-repo-branch-cleanup", suite_wave3_repo_branch_cleanup),
+    ("wave3-storage-classes", suite_wave3_storage_classes),
+    ("wave3-projects-classification", suite_wave3_projects_classification),
+    ("wave3-autoarchive-jobs-bounded", suite_wave3_autoarchive_jobs_bounded),
+    ("wave3-worktree-cow", suite_wave3_worktree_cow),
+    ("wave3-handover-recovery", suite_wave3_handover_recovery),
+    ("wave3-handover-kept-sends", suite_wave3_handover_kept_sends),
+    ("fb39-warm-auth-concurrency", suite_fb39_warm_auth),
+    ("fb44-auth-failover", suite_fb44_auth_failover),
+    ("fb68-account-restricted", suite_fb68_restricted),
+    ("api-key-priority", suite_api_key_priority),
+    ("multi-account", suite_multi_account),
+    ("pool-repick", suite_pool_repick),
+    ("new-account-cap", suite_new_account_cap),
+    ("session-admit", suite_session_admit),
+    ("circuit-breaker", suite_circuit_breaker),
+    ("fb44-accounts-revoked", suite_fb44_accounts_revoked),
+    ("multi-workspace-agents", suite_multi_workspace_agents),
+    ("context", suite_context_compact),
+    ("context-compaction", suite_context_compaction),
+    ("runner-takeup-responsive", suite_runner_takeup_responsive),
+    ("agent-start-errors-restart", suite_agent_start_errors_restart),
+    ("waiting-handover", suite_waiting_handover),
+    ("agents-door", suite_agents_door),
+    ("upload-waits", suite_upload_waits),
+    ("store-wave2", suite_store_wave2),
+    ("fb98-borrowed-recovery", suite_fb98_borrowed_recovery),
+    ("replica-handoff-e2e", suite_replica_handoff),
+    ("peer-handover-nonblocking", suite_peer_handover_nonblocking),
+    ("slack-stop-wave4", suite_slack_stop_wave4),
+    ("slack-routes-wave4", suite_slack_routes_wave4),
+    ("replica-handoff-wave4", suite_replica_handoff_wave4),
+    ("xshare-live-actor-wave4", suite_xshare_live_actor_wave4),
+    ("relay-conversation-wave4", suite_relay_conversation_wave4),
+    ("hub-tools-live-wave4", suite_hub_tools_live_wave4),
+    ("hub-routes-live-wave4", suite_hub_routes_live_wave4),
+    ("wave5-chat-history-pending-card", suite_wave5_chat_history_pending_card),
+    ("wave5-chat-history-reader", suite_wave5_chat_history_reader),
+    ("wave5-chat-list-reader-worker", suite_wave5_chat_list_reader_worker),
+    ("wave5-conversation-extra-cc", suite_wave5_conversation_extra_cc),
+    ("wave5-handover-recovery-launcher", suite_wave5_handover_recovery_launcher),
+    ("telemetry-live-http-wave5", suite_telemetry_live_http),
+    ("updates-routes-live-wave5", suite_updates_routes_live),
+    ("accounts-console-live-wave5", suite_accounts_console_live),
+    ("accounts-kimi-live-wave5", suite_accounts_kimi_live),
+    ("slack-subscription-live-wave5", suite_slack_subscription_live),
+    ("legacy-store-live-retry", suite_legacy_store_live_retry),
+    ("messages-page-legacy-live", suite_messages_page_legacy_live),
+    ("notice-bounded-live", suite_notice_bounded_live),
+    ("wave6-memory-builder", suite_wave6_memory_builder),
+    ("wave6-card-posts-live", suite_wave6_card_posts_live),
+    ("wave6-reclaim-rebuildable-orphans", suite_wave6_reclaim_rebuildable_orphans),
+    ("wave6-reclaim-storage", suite_wave6_reclaim_storage),
+    ("wave6-repo-branch-cleanup", suite_wave6_repo_branch_cleanup),
+    ("wave6-resources-watch-follower", suite_wave6_resources_watch_follower),
+    ("wave6-review-pending-card-reader", suite_wave6_review_pending_card_reader),
+    ("wave6-clone-excl-race", suite_wave6_clone_excl_race),
+    ("wave6-context-lower-cap", suite_wave6_context_lower_cap),
+    ("wave6-agent-start-errors-steer", suite_wave6_agent_start_errors_steer),
+    ("wave7-stats-reads-live", suite_wave7_stats_reads_live),
+    ("wave7-waiting-progress-midturn", suite_wave7_waiting_progress_midturn),
+    ("wave7-wal-upkeep-patrol", suite_wave7_wal_upkeep_patrol),
+    ("wave7-archive-marks-async", suite_wave7_archive_marks_async),
+    ("wave7-recent-chat-worker", suite_wave7_recent_chat_worker),
+    ("wave7-turn-counts-worker", suite_wave7_turn_counts_worker),
+    ("wave7-default-visibility-live", suite_wave7_default_visibility_live),
+    ("wave7-adb-ask-latest-bounded", suite_wave7_adb_ask_latest_bounded),
+    ("wave7-cold-hub-policy", suite_wave7_cold_hub_policy),
+    ("wave7-cold-archive-cancel", suite_wave7_cold_archive_cancel),
+    ("wave8-agent-env-tls-tunnel", suite_wave8_agent_env_tls_tunnel),
+    ("wave8-context-parity", suite_wave8_context_parity),
+    ("wave8-colab-actor-waitpool", suite_wave8_colab_actor_waitpool),
+    ("wave8-codex-model-failover", suite_wave8_codex_model_failover),
+    ("wave8-system-cards-live", suite_wave8_system_cards_live),
+    ("wave8-handover-late-carried", suite_wave8_handover_late_carried),
+    ("wave8-chat-handover-cards", suite_wave8_chat_handover_cards),
+    ("wave8-vault-finish-handover", suite_wave8_vault_finish_handover),
+    ("wave8-reclaim-rebuildable-orphans", suite_wave8_reclaim_rebuildable_orphans),
+    ("wave8-repo-branch-cleanup", suite_wave8_repo_branch_cleanup),
+    ("hub-e2e-live", suite_hub_e2e_live),
+    ("hub-tools-cards-live", suite_hub_tools_cards_live),
+    ("hub-routes-gitpeek-live", suite_hub_routes_gitpeek_live),
+    ("hub-routes-infer-exdev-timeline-live", suite_hub_routes_infer_exdev_timeline_live),
+    ("hub-tools-cards-notice-auth-live", suite_hub_tools_cards_notice_auth_live),
+    ("hub-tools-unheard-live", suite_hub_tools_unheard_live),
+    ("hub-single-session-connects-live", suite_hub_single_session_connects_live),
+    ("hub-workspace-leave-rejoin-live", suite_hub_workspace_leave_rejoin_live),
+    ("hub-warm-evict-real-proc-live", suite_hub_warm_evict_real_proc_live),
+    ("hub-e2e-dsh-handover-crash-live", suite_hub_e2e_dsh_handover_crash_live),
+    ("model-server-live-e2e", suite_model_server_live_e2e),
+    ("open-stuck-actor-live", suite_open_stuck_actor_live),
+    ("updates-cancel-and-registry-live", suite_updates_cancel_and_registry_live),
+    ("worktree-cow-reclaim", suite_worktree_cow_reclaim),
+    ("steer-ack", suite_steer_ack),
+  ]
+  let shim_dir = setup_offline_shims(w)
+  let mut matched = 0
+  let mut ran = 0
+  let mut idx = 0
+  for item in suites {
+    let (name, f) = item
+    if filter == "" || name.contains(filter) {
+      matched = matched + 1
+      if !has_shard || idx % shard_total == shard_idx {
+        io_println(w, "run " + name)
+        f(w)
+        io_println(w, "ok " + name)
+        ran = ran + 1
+      }
+    }
+    idx = idx + 1
+  }
+  if shim_dir != "" { let _ = (station_jobs::sys_fs().remove_dir_all)(shim_dir) }
+  if matched == 0 {
+    io_eprintln(w, "hub_rig: no suite matched filter: " + filter)
+    return 1
+  }
+  if has_shard {
+    io_println(w, "hub_rig: " + ran.to_string() + " suite(s) passed (shard " + shard_idx.to_string() + "/" + shard_total.to_string() + ")")
+  } else {
+    io_println(w, "hub_rig: " + ran.to_string() + " suite(s) passed")
+  }
+  0
+}

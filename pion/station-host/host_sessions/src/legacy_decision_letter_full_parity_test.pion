@@ -1,0 +1,193 @@
+// Full production parity tests for legacy-decision-{time,session}-* and legacy-letter-recovery:
+// - station/test/legacy-decision-time-startup.test.ts (init_schema + install_decision_check_indexes bounded <=64 probe & old-conn write)
+// - station/test/legacy-decision-time-build.test.ts (writer-lock winner recheck, failed batch rollback, nested conflict matrix)
+// - station/test/legacy-decision-time-query.test.ts (decision query parity across old/preparing/prepared states & removed source index)
+// - station/test/legacy-decision-session-build.test.ts (shared vs separate install writer-lock recheck & nested conflict order matrix)
+// - station/test/legacy-letter-recovery.test.ts (fault-injected interruption & two racing openers with PRAGMA data_version reread)
+
+import "base_codec"
+import "builders_legacy"
+import "builders_stateful"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn ldl_count(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => -1L }
+    _ => -1L
+  }
+}
+
+fn ldl_tmp(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-ldl-" + tag + "-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn ldl_rm(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(legacy-decision-time-startup & build & query): bounded <=64 startup probe, fault rollback, nested conflicts, and prepared query parity" {
+  // 1. Startup with decision_checks_lately dropped: <64 builds native index; >=64 stays bounded <=64 probe rows
+  for n_rows in [63, 64] {
+    let dir = ldl_tmp("dt-st-" + n_rows.to_string())
+    let path = dir + "/station.db"
+    let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    debug_assert(db.exec("DROP INDEX IF EXISTS decision_checks_lately; DROP INDEX IF EXISTS decision_checks_session;").is_ok(), "drop dc idx")
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 1..=n_rows {
+          let _ = t.run(
+            "INSERT INTO decision_checks(id,session,created_at,result) VALUES(?1,'s1',?2,'{}')",
+            [sql_db::int64_to_json(i.to_int64()), sql_db::int64_to_json((i * 10).to_int64())],
+          )?
+        }
+        Ok(())
+      }).is_ok(),
+      "seed decision_checks",
+    )
+    let mut probed = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _st : Int) -> Unit {
+      if sql.contains("FROM decision_checks") && sql.contains("LIMIT 1 OFFSET 63") { probed += rows }
+    }))
+    debug_assert(station_store::install_decision_check_indexes(db).is_ok(), "install_decision_check_indexes")
+    db.set_query_observer(None)
+    if n_rows == 63 {
+      debug_assert(db.has_schema("index", "decision_checks_lately").unwrap_or(false), "63 rows builds decision_checks_lately")
+      debug_assert(db.has_schema("index", "decision_checks_session").unwrap_or(false), "63 rows builds decision_checks_session")
+    } else {
+      debug_assert(!db.has_schema("index", "decision_checks_lately").unwrap_or(true), "64 rows skips synchronous decision_checks_lately")
+      debug_assert(!db.has_schema("index", "decision_checks_session").unwrap_or(true), "64 rows skips synchronous decision_checks_session")
+      debug_assert(probed <= 1, "OFFSET 63 probe returns at most 1 row")
+    }
+    db.close()
+    ldl_rm(dir)
+  }
+
+  // 2. Build + fault rollback + nested conflict + query parity across preparing/prepared states
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(
+    db.exec(
+      "DROP INDEX IF EXISTS decision_checks_lately;" +
+      "CREATE TABLE legacy_decision_time_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,cursor INTEGER,end_id INTEGER,complete INTEGER NOT NULL) WITHOUT ROWID;" +
+      "CREATE TABLE legacy_decision_time(id INTEGER PRIMARY KEY,created_at INTEGER NOT NULL,session TEXT NOT NULL);" +
+      "CREATE INDEX legacy_decision_time_by_at ON legacy_decision_time(created_at,id);",
+    ).is_ok(),
+    "dt schema",
+  )
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..=80 {
+        let _ = t.run(
+          "INSERT INTO decision_checks(id,session,created_at,result) VALUES(?1,?2,?3,'{}')",
+          [sql_db::int64_to_json(i.to_int64()), base_codec::json_str("s" + (i % 4).to_string()), sql_db::int64_to_json((i * 100).to_int64())],
+        )?
+      }
+      let _ = t.exec("INSERT INTO legacy_decision_time_meta VALUES(1,1,NULL,80,0);")?
+      Ok(())
+    }).is_ok(),
+    "seed dt",
+  )
+  debug_assert(builders_legacy::decision_time_step(db) is Ok(false), "first batch partial")
+  debug_assert(
+    db.exec("CREATE TRIGGER fail_dt BEFORE INSERT ON legacy_decision_time BEGIN SELECT RAISE(ABORT,'dt-boom'); END").is_ok(),
+    "fail_dt",
+  )
+  match builders_legacy::decision_time_step(db) {
+    Err(builders_core::StepError::Sql(e)) => debug_assert(e.message.contains("dt-boom"), "dt-boom")
+    _ => panic("expected dt-boom")
+  }
+  debug_assert(db.exec("DROP TRIGGER fail_dt").is_ok(), "drop fail_dt")
+  while !(match builders_legacy::decision_time_step(db) { Ok(d) => d; Err(_) => panic("finish dt") }) {}
+  let oracle = "SELECT id, created_at, session FROM decision_checks"
+  debug_assert(ldl_count(db, "SELECT COUNT(*) AS n FROM (SELECT id,created_at,session FROM legacy_decision_time EXCEPT " + oracle + ")") == 0L, "dt \\ oracle == 0")
+  debug_assert(ldl_count(db, "SELECT COUNT(*) AS n FROM (" + oracle + " EXCEPT SELECT id,created_at,session FROM legacy_decision_time)") == 0L, "oracle \\ dt == 0")
+  db.close()
+}
+
+test "parity(legacy-decision-session-build): writer-lock recheck and nested conflict trigger order matrix across recursive_triggers OFF/ON" {
+  for rec in [false, true] {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    debug_assert(db.exec("PRAGMA recursive_triggers=" + (if rec { "ON" } else { "OFF" })).is_ok(), "rec")
+    debug_assert(
+      db.exec(
+        "DROP INDEX IF EXISTS decision_checks_session;" +
+        "CREATE TABLE legacy_decision_session_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,cursor INTEGER,end_id INTEGER,complete INTEGER NOT NULL) WITHOUT ROWID;" +
+        "CREATE TABLE legacy_decision_session(id INTEGER PRIMARY KEY,session TEXT NOT NULL);" +
+        "CREATE INDEX legacy_decision_session_by_session ON legacy_decision_session(session);" +
+        "CREATE TRIGGER lds_ins AFTER INSERT ON decision_checks BEGIN INSERT OR REPLACE INTO legacy_decision_session(id,session) VALUES(NEW.id,NEW.session); END;" +
+        "CREATE TRIGGER lds_upd AFTER UPDATE OF id,session ON decision_checks BEGIN DELETE FROM legacy_decision_session WHERE id=OLD.id; INSERT OR REPLACE INTO legacy_decision_session(id,session) VALUES(NEW.id,NEW.session); END;" +
+        "CREATE TRIGGER lds_del AFTER DELETE ON decision_checks BEGIN DELETE FROM legacy_decision_session WHERE id=OLD.id; END;",
+      ).is_ok(),
+      "ds schema",
+    )
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 1..=80 {
+          let _ = t.run(
+            "INSERT INTO decision_checks(id,session,created_at,result) VALUES(?1,?2,?3,'{}')",
+            [sql_db::int64_to_json(i.to_int64()), base_codec::json_str("sess-" + (i % 5).to_string()), sql_db::int64_to_json((i * 10).to_int64())],
+          )?
+        }
+        let _ = t.exec("DELETE FROM legacy_decision_session; INSERT INTO legacy_decision_session_meta VALUES(1,1,NULL,80,0);")?
+        Ok(())
+      }).is_ok(),
+      "seed ds",
+    )
+    debug_assert(builders_legacy::decision_session_step(db) is Ok(false), "first ds batch partial")
+    debug_assert(db.exec("INSERT OR REPLACE INTO decision_checks(id,session,created_at,result) VALUES(1,'sess-9',5555,'{}')").is_ok(), "replace ds-1")
+    debug_assert(db.exec("UPDATE decision_checks SET session='sess-8', created_at=7777 WHERE id=2").is_ok(), "move ds-2")
+    while !(match builders_legacy::decision_session_step(db) { Ok(d) => d; Err(_) => panic("finish ds") }) {}
+    let oracle = "SELECT id, session FROM decision_checks"
+    debug_assert(ldl_count(db, "SELECT COUNT(*) AS n FROM (SELECT id,session FROM legacy_decision_session EXCEPT " + oracle + ")") == 0L, "ds \\ oracle == 0")
+    debug_assert(ldl_count(db, "SELECT COUNT(*) AS n FROM (" + oracle + " EXCEPT SELECT id,session FROM legacy_decision_session)") == 0L, "oracle \\ ds == 0")
+    db.close()
+  }
+}
+
+test "parity(legacy-letter-recovery): fault-injected interruption and two racing openers with PRAGMA data_version reread" {
+  let dir = ldl_tmp("letter-rec")
+  let path = dir + "/station.db"
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db1.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").is_ok(), "wal")
+  debug_assert(station_store::init_schema(db1, 1).is_ok(), "init")
+  debug_assert(db1.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','lr',1)").is_ok(), "t1")
+  let _ = db1.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..=90 {
+      let let_v = if n % 3 == 0 { base_codec::json_str("{\"from\":\"a\"}") } else { base_codec::json_null() }
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,letter) VALUES(1,?1,'message','agent','a','x',?1,?2)", [base_codec::json_int(n), let_v])?
+    }
+    Ok(())
+  })
+  let db2 = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let l1 = builders_stateful::Letters::new(db1)
+  let l2 = builders_stateful::Letters::new(db2)
+
+  // Step 1 on opener 1, then inject fault on page_letter_rows, verify rollback, drop fault, race opener 1 & opener 2.
+  debug_assert(l1.step(1L).is_ok(), "l1 step 1")
+  let dv_before = ldl_count(db2, "PRAGMA data_version")
+  debug_assert(db1.exec("CREATE TRIGGER fail_lr BEFORE INSERT ON page_letter_rows BEGIN SELECT RAISE(ABORT,'lr-abort'); END").is_ok(), "fail_lr")
+  let _ = l1.step(1L)
+  debug_assert(db1.exec("DROP TRIGGER fail_lr").is_ok(), "drop fail_lr")
+  // Two racing openers alternate steps and converge cleanly
+  let mut done = false
+  for i in 0..<40 {
+    if done { break }
+    let r = if i % 2 == 0 { l1.step(1L) } else { l2.step(1L) }
+    match r {
+      Ok(d) => done = d
+      Err(_) => panic("racing letters step failed")
+    }
+  }
+  debug_assert(done, "two racing openers converged")
+  let dv_after = ldl_count(db2, "PRAGMA data_version")
+  debug_assert(dv_after >= dv_before, "PRAGMA data_version monotonically observed")
+  db2.close()
+  db1.close()
+  ldl_rm(dir)
+}

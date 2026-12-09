@@ -3,6 +3,8 @@
 // blockmaps of the zip it has and the new one, and asks for what changed as up to a thousand ranges in a request,
 // answered as multipart/byteranges. The bucket reads one range at a time, so ranges near each other are read as one.
 
+import { TUI_ARCHIVE } from "./install-tui.ts";
+
 /** The part of R2Bucket this needs. */
 export interface ReleaseBucket {
   head(key: string): Promise<{ size: number; httpEtag: string } | null>;
@@ -15,8 +17,43 @@ type Range = { start: number; end: number };
 /** Reads that would be more than this many are made from ranges further apart, reading the bytes between. */
 const MAX_READS = 40;
 
-/** A file named by its version (a build's zip or installer and its blockmap, raw form and deltas, an apk and its deltas, a Linux build's deltas, a Node, a module's package, a face's, the site's film) or by its content (the station's archives kept under their own names, their deltas) never changes; the rest do (the feeds, the station's). */
-export const VERSIONED = /^fonts\/|-[0-9.]+-(arm64-mac\.zip|(x64|arm64)-win\.exe)(\.blockmap|\.raw\.zst|\.from-[0-9]+\.delta)?$|^desktop\/web\/stillfail-beta-web-[0-9.]+\.tar\.gz$|-[0-9]+\.apk(\.from-[0-9]+\.delta)?$|^linux\/stillfail-mbui-[0-9]+-(x64|arm64)-linux\.tar\.gz\.from-[0-9]+\.delta$|^station\/archive\/(stable|beta)\/[0-9]+-[0-9a-f]{64}-|^node\/node-v[0-9.]+-[a-z0-9-]+\.(tar\.gz|zip)(\.sha256)?$|^modules\/[a-z][a-z0-9]*\/[a-z][a-z0-9]*-0\.1\.[0-9]+(-[a-z0-9-]+)?\.tar\.gz$|^site\/film-[a-z]+-[0-9]+\.mp4$/;
+/** A file named by its version (a build's zip or installer and its blockmap, raw form and deltas, an apk and its deltas, a Linux build's deltas, a Node, a module's package, a face's, the site's film) or by its content (the station's archives kept under their own names, their deltas, prebuilt natives) never changes; the rest do (the feeds, the station's). */
+export const VERSIONED = /^(fonts|natives)\/|-[0-9.]+-(arm64-mac\.zip|(x64|arm64)-win\.exe)(\.blockmap|\.raw\.zst|\.from-[0-9]+\.delta)?$|^desktop\/web\/stillfail-beta-web-[0-9.]+\.tar\.gz$|-[0-9]+\.apk(\.from-[0-9]+\.delta)?$|^linux\/stillfail-mbui-[0-9]+-(x64|arm64)-linux\.tar\.gz\.from-[0-9]+\.delta$|^station\/archive\/(stable|beta)\/[0-9]+-[0-9a-f]{64}-|^node\/node-v[0-9.]+-[a-z0-9-]+\.(tar\.gz|zip)(\.sha256)?$|^modules\/[a-z][a-z0-9]*\/[a-z][a-z0-9]*-0\.1\.[0-9]+(-[a-z0-9-]+)?\.tar\.gz$|^site\/film-[a-z]+-[0-9]+\.mp4$/;
+
+/** Whether `file` is immutable (content- or version-addressed) and safe to cache at Cloudflare's edge. */
+export const isImmutableRelease = (file: string): boolean => VERSIONED.test(file) || TUI_ARCHIVE.test(file);
+
+/**
+ * Serves an immutable release through Cloudflare's edge cache (`caches.default`) when available, so repeated downloads
+ * (CI fetching `natives/*`, updaters fetching builds) hit the edge cache instead of re-reading R2 or `RELEASES_UPSTREAM`.
+ * Only full `200 OK` `GET` responses are stored; `HEAD` and `Range` requests still match a cached `200` when present.
+ */
+export async function cachedRelease(
+  request: Request,
+  ctx: Pick<ExecutionContext, "waitUntil"> | undefined,
+  file: string,
+  load: () => Promise<Response>,
+): Promise<Response> {
+  if (!VERSIONED.test(file) || request.headers.has("range") || (request.method !== "GET" && request.method !== "HEAD")) return load();
+  const cache = typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
+  if (!cache) return load();
+  const url = new URL(request.url);
+  url.search = "";
+  const cacheKey = new Request(url.toString(), { method: "GET" });
+  const hit = await cache.match(cacheKey).catch(() => undefined);
+  if (hit) {
+    if (request.method === "HEAD") {
+      await hit.body?.cancel().catch(() => undefined);
+      return new Response(null, { status: hit.status, headers: hit.headers });
+    }
+    return hit;
+  }
+  const response = await load();
+  if (response.status === 200 && request.method === "GET" && ctx) {
+    ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => undefined));
+  }
+  return response;
+}
 
 /** What the response of another cloud's releases (RELEASES_UPSTREAM) says that is passed on. */
 const PASSED = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "cache-control"];
@@ -57,10 +94,11 @@ export class Unavailable extends Error {
 
 /** `file` from another cloud's releases (`upstream`, its /releases), the range asked for passed on; its 404 when it has none. */
 export async function upstreamRelease(request: Request, upstream: string, file: string): Promise<Response> {
-  const range = request.headers.get("range");
-  const condition = request.headers.get("if-range");
+  const method = request.method === "HEAD" ? "HEAD" : "GET";
+  const range = method === "HEAD" ? null : request.headers.get("range");
+  const condition = method === "HEAD" ? null : request.headers.get("if-range");
   const got = await retryRead(async () => {
-    const answer = await fetch(`${upstream.replace(/\/+$/, "")}/${file}`, { headers: range ? { range, ...(condition !== null ? { "if-range": condition } : {}) } : {} });
+    const answer = await fetch(`${upstream.replace(/\/+$/, "")}/${file}`, { method, headers: range ? { range, ...(condition !== null ? { "if-range": condition } : {}) } : {} });
     if (answer.status >= 500) {
       await answer.body?.cancel().catch(() => {});
       throw new Error(`upstream answered ${answer.status}`);
@@ -86,10 +124,17 @@ export async function serveRelease(request: Request, bucket: ReleaseBucket | und
   const headers: Record<string, string> = {
     "content-type": type,
     "accept-ranges": "bytes",
-    "cache-control": VERSIONED.test(file) ? "public, max-age=31536000, immutable" : "no-store",
+    "cache-control": isImmutableRelease(file) ? "public, max-age=31536000, immutable" : "no-store",
   };
   // A face is fetched by pages of other origins too: the desktop app's (app://), the test channel's.
   if (file.startsWith("fonts/")) headers["access-control-allow-origin"] = "*";
+  if (request.method === "HEAD") {
+    const gotHead = await retryRead(async () => bucket?.head(file));
+    if (!gotHead.ok) return unavailable(file, gotHead.error);
+    const head = gotHead.value;
+    if (!head) return notFound();
+    return new Response(null, { status: 200, headers: { ...headers, etag: head.httpEtag, "content-length": String(head.size) } });
+  }
   const asked = request.headers.get("range");
   if (!asked) {
     const got = await retryRead(async () => bucket?.get(file));
@@ -278,8 +323,11 @@ function feedFile(feed: string, text: string): string | null {
     return file ? `desktop/${file}` : null;
   }
   try {
-    const file = (JSON.parse(text) as { file?: unknown }).file;
-    return typeof file === "string" ? file : null;
+    const parsed = JSON.parse(text) as { dmg?: unknown; file?: unknown };
+    // Prefer the macOS drag-to-Applications DMG for first-time website downloads when offered;
+    // in-app self-updaters read `file` (.zip) directly from the feed JSON.
+    if (feed.startsWith("mac/") && typeof parsed.dmg === "string" && parsed.dmg.length > 0) return parsed.dmg;
+    return typeof parsed.file === "string" ? parsed.file : null;
   } catch {
     return null;
   }

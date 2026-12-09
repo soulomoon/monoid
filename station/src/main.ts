@@ -22,7 +22,7 @@ import { AgentsLive } from "./sessions/agents.ts";
 import { Browser } from "./browser/service.ts";
 import { dataDir, flag, ownData, positionals } from "./ops/files.ts";
 import { setStationLang, stationLang, tr } from "./ops/i18n.ts";
-import { type Control, launcher } from "./ops/launcher.ts";
+import { SLEEP_EXIT, type Control, launcher, sleepAction } from "./ops/launcher.ts";
 import { HELD, heldBy } from "./ops/held.ts";
 import { hearErrors, hearLines, log } from "./ops/log.ts";
 import { recordNodeCrash, reportLauncherEvents, reportNodeCrash } from "./ops/launcher-events.ts";
@@ -57,6 +57,7 @@ import { SlackLive } from "./slack/module.ts";
 import { FeishuLive } from "./feishu/module.ts";
 import { CommaLive } from "./comma/module.ts";
 import { GroupLive } from "./group/module.ts";
+import { WeixinLive } from "./weixin/module.ts";
 import { WorkspaceConnectsLive } from "./connects/workspace.ts";
 import { ModelsLive } from "./models/module.ts";
 import { CopiesLive } from "./replica/module.ts";
@@ -64,6 +65,7 @@ import { MovesLive } from "./move/live.ts";
 import { takeBackSoon } from "./replica/restore.ts";
 import { PROVIDERS, type Provider } from "./cloud/provider.ts";
 import { wall } from "./ops/fibers.ts";
+import { protectSelfOomScore } from "./jobs/linux-cgroup.ts";
 import {
   LOOP_LAG_RESOLUTION_MS,
   PEER_PROBE_HEARTBEAT_MS,
@@ -115,7 +117,7 @@ const command =
     ? "worktree"
     : args.find((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1].startsWith("--") && args[i - 1] !== "--with-parent"));
 /// Flags that take a value: what follows them is no command's argument.
-const VALUED = ["--data", "--provider", "--lock", "--rig", "--workspace", "--person"];
+const VALUED = ["--data", "--provider", "--lock", "--rig", "--workspace", "--person", "--token-file"];
 /// How often the main thread's longest hold is looked at, and from how long a hold is said.
 const HELD_EVERY_MS = 10_000;
 const HELD_MS = 1_000;
@@ -231,6 +233,8 @@ function run() {
   });
   // Runners (agents', jobs') from copies under the data directory on Windows, out of reach of the app's installer.
   keepRunnerIn(join(data, "run", "bin"));
+  // Linux: the station less likely taken by the OOM killer than what its agents run (jobs/linux-cgroup.ts).
+  void protectSelfOomScore();
   // Error lines to still.fail's error tracking, while config.json says so (telemetry.errors) and the build has a key.
   // The station's id as cloud.json says it, held here: read once before the station serves, then as the control plane's
   // state says it changed (`main`). Read from the disk at each of the log's batches (every 5 s), a file of 3 KB held the
@@ -257,7 +261,8 @@ function run() {
     (restored) => { if (restored !== null) log.info("copies", "a lost station's chats taken back", { station: restored.origin, from: restored.from }); },
     (e: Error) => log.error("copies", "a lost station's chats not taken back", { error: e.message }),
   );
-  const paths = Layer.succeed(Paths)({ data, app, beforeStore, ...(control.restartFront ? { restartFront: control.restartFront } : {}) });
+  const onHubSleep = sleepAction(control, () => stop("sleep approved by the hub", SLEEP_EXIT));
+  const paths = Layer.succeed(Paths)({ data, app, beforeStore, onHubSleep, ...(control.restartFront ? { restartFront: control.restartFront } : {}) });
   // still.fail Helper, one for the screens and the drive, and one look at its grants.
   const configLayer = StationPacked.layer.pipe(Layer.provideMerge(StationConfig.layer));
   const base = Layer.mergeAll(Key.layer, ReadersAndStore, MeshNative.layer, Up.layer, ScreenRegistry.layer.pipe(Layer.provideMerge(Grants.layer), Layer.provideMerge(Helper.layer))).pipe(Layer.provideMerge(configLayer), Layer.provideMerge(Previous.layer), Layer.provideMerge(paths));
@@ -276,7 +281,7 @@ function run() {
   );
   const station = Layer.mergeAll(MeshLive, Loopback(control), StatusLive, AwakeLive, CheckpointsLive, BecameRig).pipe(
     // The station's parts in its own process (parts.ts), made before the mesh answers anyone: each says what it adds.
-    Layer.provideMerge(Layer.mergeAll(VaultLive, PasswordsLive, AdbLive, BrowserLive, LinksLive, FeedbackLive, AgentHomeLive, LoginsLive, GitIdentityLive, DriveTransfersLive, UsageLive, ElevationLive, ScreenServiceLive, ResourcesLive, SearchLive, SlackLive, FeishuLive, CommaLive, GroupLive, WorkspaceConnectsLive, ModelsLive, RigsLive, MixedRigLive, DevicesLive, CopiesLive, MovesLive, TerminalsLive, FeaturesLive)),
+    Layer.provideMerge(Layer.mergeAll(VaultLive, PasswordsLive, AdbLive, BrowserLive, LinksLive, FeedbackLive, AgentHomeLive, LoginsLive, GitIdentityLive, DriveTransfersLive, UsageLive, ElevationLive, ScreenServiceLive, ResourcesLive, SearchLive, SlackLive, FeishuLive, CommaLive, GroupLive, WeixinLive, WorkspaceConnectsLive, ModelsLive, RigsLive, MixedRigLive, DevicesLive, CopiesLive, MovesLive, TerminalsLive, FeaturesLive)),
     Layer.provideMerge(AdminApi.layer),
     Layer.provideMerge(AgentsLive(control)),
     Layer.provideMerge(RigSide.layer),
@@ -584,15 +589,16 @@ function run() {
   const fiber = Effect.runFork(main);
 
   let stopping = false;
-  const stop = (why: string) => {
+  function stop(why: string, exitCode = 0) {
     if (stopping) return;
     stopping = true;
     healthSaid = false;
     // No more heartbeats or samples while it stops: the launcher may have closed the channel already.
     timers.splice(0).forEach((stopTimer) => stopTimer());
     log.info("station", "stopping", { why });
-    Effect.runFork(Fiber.interrupt(fiber)).addObserver(() => void Promise.all([reports.shutdown(), stationLog.shutdown()]).finally(() => process.exit(0)));
-  };
+    process.exitCode = exitCode;
+    Effect.runFork(Fiber.interrupt(fiber)).addObserver(() => void Promise.all([reports.shutdown(), stationLog.shutdown()]).finally(() => process.exit()));
+  }
   control.on("stop", () => stop("asked to stop"));
   control.on("handover", () => {
     // (what the parts carry is given first: some is asked of the sessions' program, which answers at once)
@@ -618,7 +624,10 @@ const held = wall.hold();
 try {
 switch (command) {
   case "enroll": {
-    const [, origin, token] = positionals(args, VALUED);
+    const [, origin, suppliedToken] = positionals(args, VALUED);
+    const tokenFile = flag(args, "--token-file");
+    if (suppliedToken && tokenFile !== undefined) usage();
+    const token = tokenFile ? readFileSync(tokenFile, "utf8").trim() : suppliedToken; // sync: the enrollment command before the station starts
     const provider = (flag(args, "--provider") ?? "stillfail") as Provider;
     const lock = flag(args, "--lock");
     // A rig (a station that only runs tasks): its person's own lock's hash, which the command that adds it names.

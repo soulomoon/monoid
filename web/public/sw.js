@@ -6,13 +6,37 @@
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
+/**
+ * How long a page is given to say it takes a notice (src/mbui/core.ts answers as soon as its app runs): one that says
+ * nothing (the sign-in page, a page whose app has not started, one frozen) is not the app's.
+ */
+const NOTICE_ANSWER_MS = 1000;
+
+/** Asks a page of this origin `message` about a notice: its answer, or null when it gave none in NOTICE_ANSWER_MS. */
+function noticeAsk(page, message) {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => resolve(null), NOTICE_ANSWER_MS);
+    channel.port1.onmessage = (event) => { clearTimeout(timer); resolve(event.data ?? null); };
+    try {
+      page.postMessage(message, [channel.port2]);
+    } catch {
+      clearTimeout(timer);
+      resolve(null);
+    }
+  });
+}
+
 self.addEventListener("push", (event) => {
   let notice = null;
   try { notice = event.data?.json() ?? null; } catch { /* not ours */ }
   if (!notice || notice.type !== "notice") return;
   event.waitUntil((async () => {
     const pages = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    if (pages.some((page) => page.visibilityState === "visible")) return;
+    // (shown by a page of the app looked at, which shows its notices itself: only one whose app says so)
+    const looked = pages.filter((page) => page.visibilityState === "visible");
+    const answers = await Promise.all(looked.map((page) => noticeAsk(page, { stillfailShowing: 1 })));
+    if (answers.some((answer) => answer?.showing === true)) return;
     await self.registration.showNotification(notice.title, { body: notice.body, tag: notice.tag, icon: "/icon-192.png", data: { url: notice.url } });
   })());
 });
@@ -22,10 +46,19 @@ self.addEventListener("notificationclick", (event) => {
   const path = event.notification.data?.url ?? "/";
   event.waitUntil((async () => {
     const pages = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const page = pages.find((p) => p.focused) ?? pages[0];
-    if (page) {
-      await page.focus();
-      page.postMessage({ stillfailNavigate: path });
+    // (the pages whose app runs, asked all at once, so the click's moment to open a window is not spent waiting on
+    // pages that never answer, the sign-in page among them; the focused one first, it is told to open the chat)
+    const answers = await Promise.all(pages.map((page) => noticeAsk(page, { stillfailShowing: 1 })));
+    const ready = pages.filter((_, i) => answers[i] !== null);
+    const focused = ready.find((p) => p.focused);
+    const candidates = focused ? [focused, ...ready.filter((p) => p !== focused)] : ready;
+    for (const page of candidates) {
+      // Chromium consumes the click's window interaction even if focus fails.
+      const live = await self.clients.get(page.id);
+      if (!live) continue;
+      const target = await live.focus().catch(() => self.clients.get(page.id));
+      if (!target) continue;
+      target.postMessage({ stillfailNavigate: path });
       return;
     }
     await self.clients.openWindow(path);

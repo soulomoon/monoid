@@ -1,0 +1,659 @@
+// Seeded chaos over the real Hub wire (HubClientPool / SharedHubLink / HubWrappedStation): a scripted Hub on the
+// shell's stand-in answers handshakes, rosters and streams while acks are held and reordered, sockets drop, RSTs and
+// 401s arrive and the virtual clock jumps. Invariants are checked with panics (kept under --release).
+import "base_codec"
+import "effect"
+import "shell"
+
+/// The one seed every chaos test of this package runs alone where set (`Some(n)`), to replay what a failure names
+/// (`replay: SEED=n`); `None`: each runs its own seeds.
+let CHAOS_SEED : Option[Int] = None
+
+struct CxCall {
+  id : Int64
+  op : String
+  args : base_codec::Json
+  bytes : Option[Bytes]
+}
+
+struct CxSock {
+  handle : Int64
+  mut reader : Int64
+  queue : Array[(base_codec::Json, Option[Bytes])]
+  mut told_close : Bool
+  mut ended : Bool
+  mut last_open : Int64
+  // OPENed streams the scripted Hub has not ended (sid, sse)
+  opens : Array[(Int64, Bool)]
+  // streams that got a head but not FIN yet
+  partial : Array[Int64]
+  // each OPEN's request head as sent (`hub_open_payload` meta), and the streams the client reset
+  metas : Map[Int64, String]
+  reset : Map[Int64, Bool]
+}
+
+/// An `/events` stream the Hub could not carry, open on the P2P link until the test ends it (or the core lets it go).
+struct CxP2pEvents {
+  path : String
+  on_headers : (Array[(String, String)]) -> Unit
+  on_piece : (Bytes) -> Unit
+  k : (effect::Exit[Unit]) -> Unit
+  open : effect::Deferred[Unit]
+  // why the Hub could not carry it (`HUB_FALLBACK_HEADER`)
+  code : String
+  // let go of by the core (its read interrupted): a mesh stream says nothing more after
+  mut dead : Bool
+}
+
+struct CxReq {
+  id : Int
+  kind : String
+  mut done : Int
+  mut result : String
+  // a head came (a read's or a stream's): what fails after it cannot go on the P2P link
+  mut headed : Bool
+}
+
+struct Cx {
+  rt : effect::Runtime
+  sh : shell::Shell
+  pool : HubClientPool
+  station : HubWrappedStation
+  calls : Array[CxCall]
+  mut scanned : Int
+  socks : Map[Int64, CxSock]
+  pending_opens : Array[Int64]
+  pending_sends : Array[(Int64, Int64)]
+  reqs : Array[CxReq]
+  mut next_handle : Int64
+  violations : Array[String]
+  mut fallbacks : Int
+  log : Array[String]
+  p2p_events : Array[CxP2pEvents]
+  fallen : Map[Int, Bool]
+  // told each binary frame as it is handed to the client
+  mut on_delivered : (Bytes) -> Unit
+}
+
+fn cx_json(text : String) -> base_codec::Json {
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => panic("bad cx json " + text)
+  }
+}
+
+fn cx_res(sid : Int64, flags : Int, meta : String, body : Bytes) -> Bytes {
+  let json = meta.to_bytes()
+  let payload = Bytes::new(4 + json.length() + body.length())
+  hub_put_be(payload, 0, 4, json.length().to_int64())
+  hub_copy(payload, 4, json)
+  hub_copy(payload, 4 + json.length(), body)
+  match hub_encode(HubFrame::{ kind: HUB_RES, flags: flags, sid: sid, payload: payload }) {
+    Some(b) => b
+    None => panic("cx res encode")
+  }
+}
+
+fn cx_frame(kind : Int, sid : Int64, flags : Int, body : Bytes) -> Bytes {
+  match hub_encode(HubFrame::{ kind: kind, flags: flags, sid: sid, payload: body }) {
+    Some(b) => b
+    None => panic("cx frame encode")
+  }
+}
+
+fn cx_take[T](xs : Array[T], i : Int) -> T {
+  let v = xs[i]
+  let rest : Array[T] = []
+  for j in 0..<xs.length() {
+    if j != i { rest.push(xs[j]) }
+  }
+  xs.clear()
+  for x in rest { xs.push(x) }
+  v
+}
+
+fn Cx::new(seed : Int, hold_events : Bool = false, slow_tokens : Bool = false) -> Cx {
+  let rt = effect::Runtime::new_seeded(seed)
+  let calls : Array[CxCall] = []
+  let sh = shell::Shell::stood_in(rt, fn(id : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Unit {
+    calls.push(CxCall::{ id: id, op: op, args: args, bytes: bytes })
+  }, fn(op : String, _args : base_codec::Json) -> shell::AskResult {
+    if op == "crypto.mldsa87Keygen" {
+      return shell::AskResult::Ok(base_codec::json_obj([
+        ("seed", base_codec::json_str(base_codec::hex_encode(Bytes::new(32)))),
+        ("publicKey", base_codec::json_str(base_codec::hex_encode(Bytes::new(2592)))),
+      ]))
+    }
+    if op == "crypto.mldsa87Sign" {
+      return shell::AskResult::Ok(base_codec::json_obj([
+        ("signature", base_codec::json_str(base_codec::hex_encode(Bytes::new(4627)))),
+      ]))
+    }
+    shell::AskResult::Ok(base_codec::json_obj([]))
+  }, fn(n : Int) -> Bytes { Bytes::new(n) })
+  // (harsh: the cloud's grant slow past `HUB_TOKEN_MS` at times, or refused)
+  let knobs : Array[Int] = [if slow_tokens { 25000 } else { 0 }]
+  let fails : Array[Double] = [if slow_tokens { 0.1 } else { 0.0 }]
+  let pool = HubClientPool::new(sh, fn(_hash : String, _may : () -> Bool, _on_abort : (() -> Unit) -> Unit, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+    let grant = cx_json("{\"hub_url\":\"wss://hub.example.com/v1/hub/ws\",\"client_id\":\"c\",\"token\":\"t\",\"workspaces\":[\"a\"]}")
+    let failing = fails[0] > 0.0 && rt.rng.chance(fails[0])
+    let delay = if knobs[0] > 0 { rt.rng.between(0, knobs[0]) } else { 0 }
+    if delay == 0 {
+      if failing { k(effect::Exit::Failed(effect::EffectError::Custom("cloud_down"))) } else { k(effect::Exit::Succeeded(grant)) }
+    } else {
+      rt.after(delay, fn() -> Unit {
+        if failing { k(effect::Exit::Failed(effect::EffectError::Custom("cloud_down"))) } else { k(effect::Exit::Succeeded(grant)) }
+      })
+    }
+  })
+  let routes : Map[String, String] = Map::new()
+  routes.set("a", "wss://hub.example.com/v1/hub/ws")
+  pool.configure(routes)
+  let fb : Array[Int] = [0]
+  // the requests (`r=<id>` in their paths) asked on the P2P link
+  let fallen : Map[Int, Bool] = Map::new()
+  let note_fallen = fn(path : String) -> Unit {
+    let at = path.index_of("r=")
+    if at >= 0 {
+      let rest = path.slice(at + 2, path.length())
+      let end = rest.index_of("&")
+      let id = cx_num(if end < 0 { rest } else { rest.slice(0, end) })
+      if id >= 0 { fallen.set(id, true) }
+    }
+  }
+  let tr = StationTransport::{
+    request_k: fn(_m : String, p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      fb[0] += 1
+      note_fallen(p)
+      k(effect::Exit::Succeeded(HttpReply::{ status: 299, headers: [], body: "mesh".to_bytes() }))
+    },
+    stream_k: fn(p : String, _h : Array[(String, String)], _piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      fb[0] += 1
+      note_fallen(p)
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+  let p2p_events : Array[CxP2pEvents] = []
+  let events = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(p : String, hs : Array[(String, String)], head : (Array[(String, String)]) -> Unit, piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      fb[0] += 1
+      note_fallen(p)
+      if hold_events {
+        let open : effect::Deferred[Unit] = effect::Deferred::new()
+        let rec = CxP2pEvents::{ path: p, on_headers: head, on_piece: piece, k, open, code: header_said(hs, HUB_FALLBACK_HEADER).unwrap_or(""), dead: false }
+        p2p_events.push(rec)
+        open.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+          rec.dead = true
+          k(ex)
+        })
+      } else {
+        k(effect::Exit::Succeeded(()))
+      }
+    },
+  }
+  let station = HubWrappedStation::new(pool, "a", "s", fn() -> Bool { true },
+    fn(fresh : Bool, k : (effect::Exit[String]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(if fresh { "fresh" } else { "cred" }))
+    }, tr, streams_over(tr), events)
+  let cx = Cx::{
+    rt, sh, pool, station, calls, scanned: 0, socks: Map::new(), pending_opens: [], pending_sends: [], reqs: [],
+    next_handle: 100L, violations: [], fallbacks: 0, log: [], p2p_events, fallen, on_delivered: fn(_ : Bytes) -> Unit {},
+  }
+  cx
+}
+
+fn Cx::sock(self : Cx, handle : Int64) -> Option[CxSock] {
+  self.socks.get(handle)
+}
+
+fn Cx::on_text(self : Cx, s : CxSock, text : String) -> Unit {
+  let j = cx_json(text)
+  match j_str(j, "type") {
+    "hello" => s.queue.push((base_codec::json_obj([("text", base_codec::json_str("{\"type\":\"welcome\",\"caps\":[\"streams-v1\"]}"))]), None))
+    "client.stations" => {
+      let ws = j_str(j, "workspace")
+      let t = "{\"type\":\"client.stations.ok\",\"id\":\"s:" + ws + "\",\"workspace\":\"" + ws + "\",\"stations\":[{\"station\":\"s\",\"status\":\"online\"}]}"
+      s.queue.push((base_codec::json_obj([("text", base_codec::json_str(t))]), None))
+    }
+    "ping" => {
+      let t = "{\"type\":\"pong\",\"id\":\"" + j_str(j, "id") + "\"}"
+      s.queue.push((base_codec::json_obj([("text", base_codec::json_str(t))]), None))
+    }
+    _ => ()
+  }
+}
+
+fn Cx::on_binary(self : Cx, s : CxSock, data : Bytes) -> Unit {
+  let f = match hub_decode(data) {
+    Some(f) => f
+    None => {
+      self.violations.push("client sent undecodable frame")
+      return
+    }
+  }
+  if f.kind == HUB_OPEN {
+    if f.sid <= s.last_open {
+      self.violations.push("OPEN sid " + f.sid.to_string() + " not above " + s.last_open.to_string() + " on handle " + s.handle.to_string())
+    }
+    s.last_open = f.sid
+    let sse = (f.flags & HUB_SSE_PRIO) != 0
+    s.opens.push((f.sid, sse))
+    match hub_open_payload(f.payload) {
+      Some(o) => s.metas.set(f.sid, o.meta.text)
+      None => ()
+    }
+  } else if f.kind == HUB_RST {
+    s.reset.set(f.sid, true)
+    let kept : Array[(Int64, Bool)] = []
+    for o in s.opens { if o.0 != f.sid { kept.push(o) } }
+    s.opens.clear()
+    for o in kept { s.opens.push(o) }
+  }
+}
+
+/// Reads every new shell call.
+fn Cx::scan(self : Cx) -> Unit {
+  while self.scanned < self.calls.length() {
+    let call = self.calls[self.scanned]
+    self.scanned += 1
+    match call.op {
+      "ws.open" => {
+        self.log.push(self.rt.now().to_string() + " ws.open asked")
+        self.pending_opens.push(call.id)
+      }
+      "ws.next" => {
+        let h = j_int64(call.args, "id")
+        match self.sock(h) {
+          Some(s) => {
+            if s.reader != 0L { self.violations.push("two readers on handle " + h.to_string()) }
+            if s.told_close {
+              self.sh.answer(call.id, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+            } else {
+              s.reader = call.id
+            }
+          }
+          None => self.violations.push("ws.next on unknown handle " + h.to_string())
+        }
+      }
+      "ws.send" => {
+        let h = j_int64(call.args, "id")
+        match self.sock(h) {
+          Some(s) => {
+            if s.told_close {
+              self.violations.push("ws.send on handle " + h.to_string() + " after ws.close (" + (match call.bytes { Some(b) => match hub_decode(b) { Some(f) => "kind " + f.kind.to_string() + " sid " + f.sid.to_string(); None => "bad" }; None => "text " + j_str(call.args, "text") }) + ")")
+              self.sh.refuse(call.id, "closed")
+            } else {
+              match call.bytes {
+                Some(b) => self.on_binary(s, b)
+                None => self.on_text(s, j_str(call.args, "text"))
+              }
+              self.pending_sends.push((call.id, h))
+            }
+          }
+          None => {
+            self.violations.push("ws.send on unknown handle " + h.to_string())
+            self.sh.refuse(call.id, "no such socket")
+          }
+        }
+      }
+      "ws.close" => {
+        let h = j_int64(call.args, "id")
+        match self.sock(h) {
+          Some(s) => {
+            self.log.push(self.rt.now().to_string() + " ws.close " + h.to_string())
+            if s.told_close { self.violations.push("ws.close twice on handle " + h.to_string()) }
+            s.told_close = true
+            if s.reader != 0L {
+              let r = s.reader
+              s.reader = 0L
+              self.sh.answer(r, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+            }
+          }
+          None => self.violations.push("ws.close of unknown handle " + h.to_string())
+        }
+      }
+      "zstd.unpack" => self.sh.refuse(call.id, "no zstd")
+      "fetch.cancel" => ()
+      other => self.violations.push("unexpected shell op " + other)
+    }
+  }
+}
+
+fn Cx::pump(self : Cx) -> Unit {
+  for _ in 0..<200 {
+    let _ = self.rt.run_ready()
+    let before = self.scanned
+    self.scan()
+    if self.scanned == before && self.rt.idle() { return }
+  }
+}
+
+fn Cx::live_socks(self : Cx) -> Array[CxSock] {
+  let out : Array[CxSock] = []
+  for h in self.socks.keys() {
+    let s = self.socks[h]
+    if !s.ended && !s.told_close { out.push(s) }
+  }
+  out
+}
+
+fn Cx::answer_open(self : Cx, ok : Bool) -> Unit {
+  if self.pending_opens.length() == 0 { return }
+  let i = self.rt.rng.below(self.pending_opens.length())
+  let id = cx_take(self.pending_opens, i)
+  if ok {
+    self.next_handle += 1L
+    let h = self.next_handle
+    let s = CxSock::{ handle: h, reader: 0L, queue: [], told_close: false, ended: false, last_open: 0L, opens: [], partial: [], metas: Map::new(), reset: Map::new() }
+    s.queue.push((base_codec::json_obj([("text", base_codec::json_str("{\"type\":\"challenge\",\"nonce\":\"n" + h.to_string() + "\"}"))]), None))
+    self.socks.set(h, s)
+    self.sh.answer(id, base_codec::json_obj([("id", base_codec::json_int64(h))]))
+  } else {
+    self.sh.refuse(id, "dial failed")
+  }
+}
+
+fn Cx::ack_send(self : Cx, ok : Bool, any : Bool) -> Unit {
+  if self.pending_sends.length() == 0 { return }
+  let i = if any { self.rt.rng.below(self.pending_sends.length()) } else { 0 }
+  let (id, _) = cx_take(self.pending_sends, i)
+  if ok { self.sh.answer(id, base_codec::json_obj([])) } else { self.sh.refuse(id, "socket write failed") }
+}
+
+fn Cx::deliver(self : Cx, s : CxSock) -> Bool {
+  if s.reader == 0L || s.queue.length() == 0 || s.ended { return false }
+  let (j, b) = cx_take(s.queue, 0)
+  let r = s.reader
+  s.reader = 0L
+  // (a head handed to the client: what its request fails with after it can go nowhere else)
+  match b {
+    Some(data) => {
+      match hub_decode(data) {
+        Some(f) => if f.kind == HUB_RES { self.headed(s, f) }
+        None => ()
+      }
+      (self.on_delivered)(data)
+    }
+    None => ()
+  }
+  self.sh.answer(r, j, bytes=b)
+  true
+}
+
+/// The request whose stream `f` heads (its OPEN's path says `r=<id>`) marked headed, a 401 the core asks again aside.
+fn Cx::headed(self : Cx, s : CxSock, f : HubFrame) -> Unit {
+  let status = match hub_meta_at(f.payload, 0) {
+    Some(m) => match base_codec::json_parse(m.text) { base_codec::JsonParseResult::Ok(j) => j_int(j, "status"); _ => 0 }
+    None => 0
+  }
+  if status == 401 { return }
+  let path = match base_codec::json_parse(s.metas.get(f.sid).unwrap_or("")) {
+    base_codec::JsonParseResult::Ok(j) => j_str(j, "path")
+    _ => return
+  }
+  let at = path.index_of("r=")
+  if at < 0 { return }
+  let rest = path.slice(at + 2, path.length())
+  let end = rest.index_of("&")
+  let id = cx_num(if end < 0 { rest } else { rest.slice(0, end) })
+  if id >= 0 && id < self.reqs.length() { self.reqs[id].headed = true }
+}
+
+fn cx_num(text : String) -> Int {
+  if text.length() == 0 { return -1 }
+  let bs = text.to_bytes()
+  let mut n = 0
+  for i in 0..<bs.length() {
+    let d = bs[i].to_int() - 48
+    if d < 0 || d > 9 { return -1 }
+    n = n * 10 + d
+  }
+  n
+}
+
+fn Cx::respond(self : Cx, s : CxSock, chaos : Bool) -> Unit {
+  // finish a partial first
+  if s.partial.length() > 0 && (!chaos || self.rt.rng.chance(0.5)) {
+    let sid = cx_take(s.partial, 0)
+    s.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(cx_frame(HUB_DATA, sid, HUB_FIN, "tail".to_bytes()))))
+    return
+  }
+  if s.opens.length() == 0 { return }
+  let i = if chaos { self.rt.rng.below(s.opens.length()) } else { 0 }
+  let (sid, sse) = cx_take(s.opens, i)
+  let lane = if sse { HUB_SSE_PRIO } else { 0 }
+  let roll = if chaos { self.rt.rng.below(100) } else { 0 }
+  if roll < 50 {
+    s.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(cx_res(sid, lane | HUB_FIN, "{\"status\":200,\"headers\":[]}", "ok".to_bytes()))))
+  } else if roll < 62 {
+    s.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(cx_res(sid, lane | HUB_FIN, "{\"status\":401,\"headers\":[]}", Bytes::new(0)))))
+  } else if roll < 80 {
+    let codes = [1, 3, 4, 6, 7, 9, 0]
+    let code = codes[self.rt.rng.below(codes.length())]
+    s.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(cx_frame(HUB_RST, sid, lane, hub_number(code.to_int64(), 2)))))
+  } else {
+    let body = if sse { "event: made\ndata: {}\n\n".to_bytes() } else { "head".to_bytes() }
+    s.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(cx_res(sid, lane, "{\"status\":200,\"headers\":[]}", body))))
+    s.partial.push(sid)
+  }
+}
+
+fn Cx::remote_end(self : Cx, s : CxSock, error : Bool) -> Unit {
+  if s.reader == 0L || s.ended { return }
+  let r = s.reader
+  s.reader = 0L
+  s.ended = true
+  if error { self.sh.refuse(r, "connection reset") } else { self.sh.answer(r, base_codec::json_obj([("end", base_codec::json_bool(true))])) }
+  // the scripted Hub forgets what it was asked on that socket
+  s.opens.clear()
+  s.partial.clear()
+}
+
+fn Cx::launch(self : Cx) -> Unit {
+  let id = self.reqs.length()
+  let roll = self.rt.rng.below(100)
+  let kind = if roll < 30 { "get" } else if roll < 45 { "post" } else if roll < 55 { "post-idem" } else if roll < 70 { "read" } else if roll < 85 { "events-cold" } else { "events-since" }
+  let req = CxReq::{ id, kind, done: 0, result: "", headed: false }
+  self.reqs.push(req)
+  let settle = fn(what : String) -> Unit {
+    req.done += 1
+    req.result = what
+    self.log.push(self.rt.now().to_string() + " req" + id.to_string() + " " + kind + " -> " + what)
+    if req.done > 1 { self.violations.push("request " + id.to_string() + " (" + kind + ") settled twice: " + what) }
+  }
+  let tr = self.station.transport()
+  let streams = self.station.streams()
+  let ev = self.station.event_stream()
+  let _ = self.rt.fork_quiet_named("cx-req", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    match kind {
+      "get" | "post" | "post-idem" => {
+        let m = if kind == "get" { "GET" } else { "POST" }
+        let hs : Array[(String, String)] = if kind == "post-idem" { [("idempotency-key", "k" + id.to_string())] } else { [] }
+        (tr.request_k)(m, "/overview?r=" + id.to_string(), hs, "b".to_bytes(), fn(ex : effect::Exit[HttpReply]) -> Unit {
+          settle(match ex { effect::Exit::Succeeded(r) => "status " + r.status.to_string(); effect::Exit::Failed(e) => "failed " + effect::effect_error_to_string(e); effect::Exit::Interrupted => "interrupted" })
+          k(effect::Exit::Succeeded(()))
+        })
+      }
+      "read" => (streams.read_k)("GET", "/transcript?r=" + id.to_string(), [], Bytes::new(0), fn(_s, _h) {}, fn(_p) {}, fn(ex : effect::Exit[Unit]) -> Unit {
+        settle(match ex { effect::Exit::Succeeded(_) => "ok"; effect::Exit::Failed(e) => "failed " + effect::effect_error_to_string(e); effect::Exit::Interrupted => "interrupted" })
+        k(effect::Exit::Succeeded(()))
+      })
+      _ => {
+        let path = if kind == "events-cold" { "/events?r=" + id.to_string() } else { "/events?since=5&r=" + id.to_string() }
+        (ev.open_k)(path, [], fn(_h) {}, fn(_p) {}, fn(ex : effect::Exit[Unit]) -> Unit {
+          settle(match ex { effect::Exit::Succeeded(_) => "ok"; effect::Exit::Failed(e) => "failed " + effect::effect_error_to_string(e); effect::Exit::Interrupted => "interrupted" })
+          k(effect::Exit::Succeeded(()))
+        })
+      }
+    }
+  })
+}
+
+fn Cx::step(self : Cx, launch_ok : Bool, harsh : Bool) -> Unit {
+  let rng = self.rt.rng
+  let roll = rng.below(100)
+  if roll < 8 {
+    self.answer_open(rng.chance(if harsh { 0.85 } else { 0.97 }))
+  } else if roll < 30 {
+    self.ack_send(rng.chance(if harsh { 0.93 } else { 0.995 }), true)
+  } else if roll < 55 {
+    let live = self.live_socks()
+    if live.length() > 0 { let _ = self.deliver(live[rng.below(live.length())]) }
+  } else if roll < 70 {
+    let live = self.live_socks()
+    if live.length() > 0 { self.respond(live[rng.below(live.length())], true) }
+  } else if roll < 72 {
+    let live = self.live_socks()
+    if live.length() > 0 && (harsh || rng.chance(0.2)) { self.remote_end(live[rng.below(live.length())], rng.chance(0.5)) }
+  } else if roll < 82 {
+    self.rt.advance(rng.between(1, if rng.chance(if harsh { 0.1 } else { 0.02 }) { 40000 } else if harsh { 3000 } else { 400 }))
+  } else if roll < 84 {
+    if rng.chance(0.8) {
+      self.pool.note_wake(rng.chance(0.5), rng.chance(0.5))
+    } else {
+      // the Hub drops this client by a control frame (a newer session, an operator)
+      let live = self.live_socks()
+      if live.length() > 0 && (harsh || rng.chance(0.3)) {
+        live[rng.below(live.length())].queue.push((base_codec::json_obj([("text", base_codec::json_str("{\"type\":\"kicked\"}"))]), None))
+      }
+    }
+  } else if roll < 96 {
+    if launch_ok { self.launch() }
+  } else {
+    let _ = self.rt.run_ready()
+  }
+  self.pump()
+}
+
+fn Cx::open_reqs(self : Cx) -> Array[String] {
+  let out : Array[String] = []
+  for r in self.reqs {
+    if r.done == 0 { out.push(r.id.to_string() + ":" + r.kind) }
+  }
+  out
+}
+
+/// Lets everything finish: every ack given, every reply sent, time moving on.
+fn Cx::settle_all(self : Cx, rounds : Int) -> Unit {
+  for _ in 0..<rounds {
+    self.pump()
+    while self.pending_opens.length() > 0 { self.answer_open(true); self.pump() }
+    while self.pending_sends.length() > 0 { self.ack_send(true, false); self.pump() }
+    for s in self.live_socks() {
+      while s.opens.length() > 0 || s.partial.length() > 0 { self.respond(s, false) }
+      while self.deliver(s) { self.pump() }
+    }
+    if self.open_reqs().length() == 0 && self.pending_sends.length() == 0 { return }
+    self.rt.advance(1000)
+  }
+}
+
+fn Cx::dump(self : Cx) -> String {
+  let parts : Array[String] = []
+  for h in self.socks.keys() {
+    let s = self.socks[h]
+    parts.push("h" + h.to_string() + "{reader=" + s.reader.to_string() + " q=" + s.queue.length().to_string() + " opens=" + s.opens.length().to_string() + " partial=" + s.partial.length().to_string() + " ended=" + s.ended.to_string() + " told_close=" + s.told_close.to_string() + "}")
+  }
+  for url in self.pool.links.keys() {
+    let l = self.pool.links[url]
+    parts.push(cx_link_report(l) + " welcomed=" + l.welcomed.to_string() + " rosters=" + l.pending_rosters.to_string() + " handle=" + l.handle.to_string() + " reader=" + l.reader.is_some().to_string())
+  }
+  parts.push("pending_sends=" + self.pending_sends.length().to_string() + " pending_opens=" + self.pending_opens.length().to_string())
+  parts.join(" ")
+}
+
+fn cx_link_report(link : SharedHubLink) -> String {
+  "link closed=" + link.closed.to_string() + " streams=" + link.streams.keys().length().to_string() + " outgoing=" + link.outgoing.available().to_string() + " cold=" + link.cold_events.available().to_string()
+}
+
+/// An idempotent request (GET, a read, an events stream) the Hub could not carry goes on the P2P link (`hub-wire.ts`
+/// `HUB_FALLBACK`: every socket loss is `hub_down`); only a stream reset the station itself meant ends it.
+fn cx_fallback_parity(cx : Cx) -> Option[String] {
+  let bad : Array[String] = []
+  // (a stream reset the station or the Hub meant ends it, and a socket lost after a head was handed to the client can
+  // carry it nowhere else; anything else ends on the P2P link)
+  let meant = ["failed Custom(hub_rst:0)", "failed Custom(hub_rst:3)", "failed Custom(hub_rst:7)", "failed Custom(hub_rst:8)", "failed Custom(hub_rst:9)"]
+  for r in cx.reqs {
+    // (nothing here gives a request up: one interrupted was dropped, never answered by either way)
+    if r.result == "interrupted" {
+      bad.push("req" + r.id.to_string() + " " + r.kind + " interrupted")
+      continue
+    }
+    // (the P2P link's answer only where the request was asked on it)
+    if r.result == "status 299" && cx.fallen.get(r.id).is_none() {
+      bad.push("req" + r.id.to_string() + " " + r.kind + " answered as by the P2P link it was never asked on")
+      continue
+    }
+    if r.kind == "post" || !r.result.starts_with("failed") { continue }
+    if meant.contains(r.result) || r.result.starts_with("failed Custom(events stream status ") { continue }
+    if r.headed && (r.result == "failed Custom(hub_unavailable)" || r.result == "failed Custom(hub_timeout)") { continue }
+    bad.push("req" + r.id.to_string() + " " + r.kind + (if r.headed { " (headed) " } else { " (no head) " }) + r.result)
+  }
+  if bad.length() > 0 { Some("idempotent requests failed instead of falling back to P2P: " + bad.join(", ")) } else { None }
+}
+
+fn cx_run(seed : Int, steps : Int, harsh : Bool, parity : Bool = false) -> Option[String] {
+  let cx = Cx::new(seed, slow_tokens=harsh)
+  for _ in 0..<steps {
+    cx.step(cx.reqs.length() < 40, harsh)
+    if cx.violations.length() > 0 { return Some("during chaos: " + cx.violations.join(" | ")) }
+  }
+  cx.settle_all(400)
+  if cx.violations.length() > 0 { return Some("settling: " + cx.violations.join(" | ")) }
+  let open = cx.open_reqs()
+  if parity {
+    match cx_fallback_parity(cx) {
+      Some(e) => return Some(e + "\n" + cx.log.join("\n"))
+      None => ()
+    }
+  }
+  if open.length() > 0 {
+    let links : Array[String] = []
+    for url in cx.pool.links.keys() { links.push(cx_link_report(cx.pool.links[url])) }
+    return Some("requests never settled after the Hub answered everything: " + open.join(",") + " links: " + links.join(";") + " t=" + cx.rt.now().to_string() + " " + cx.dump())
+  }
+  // every link's books balance once all is settled
+  for url in cx.pool.links.keys() {
+    let link = cx.pool.links[url]
+    if link.streams.keys().length() != 0 || link.outgoing.available() != 1 || link.cold_events.available() != 8 {
+      return Some("leaked after settle: " + cx_link_report(link))
+    }
+  }
+  for link in cx.pool.draining {
+    if link.streams.keys().length() != 0 { return Some("draining link leaked: " + cx_link_report(link)) }
+  }
+  cx.pool.close()
+  cx.settle_all(50)
+  cx.rt.advance(200000)
+  cx.pump()
+  if cx.violations.length() > 0 { return Some("closing: " + cx.violations.join(" | ")) }
+  for h in cx.socks.keys() {
+    let s = cx.socks[h]
+    if !s.told_close && !s.ended { return Some("socket " + h.to_string() + " never closed after pool.close") }
+  }
+  if cx.rt.defects.length() > 0 { return Some("defects: " + cx.rt.defects.join(" | ")) }
+  None
+}
+
+test "chaos hub wire: seeded acks, drops, RSTs, 401s and clock jumps settle every request" {
+  effect::for_seeds_with(40, CHAOS_SEED, fn(seed : Int) -> Option[String] { cx_run(seed, 600, false) })
+  effect::for_seeds_with(40, CHAOS_SEED, fn(seed : Int) -> Option[String] { cx_run(seed, 600, true) })
+}
+
+test "chaos hub wire calm sanity" {
+  let cx = Cx::new(1)
+  for _ in 0..<6 { cx.launch() }
+  cx.pump()
+  cx.settle_all(50)
+  let rs : Array[String] = []
+  for r in cx.reqs { rs.push(r.kind + "=" + r.result) }
+  // (the harness itself: with nothing going wrong, the Hub serves every one over one socket)
+  if cx.socks.keys().length() != 1 || cx.violations.length() > 0 || !rs.contains("get=status 200") || cx.open_reqs().length() > 0 {
+    panic("calm run not served by the Hub: " + rs.join(", ") + " v=" + cx.violations.join("|"))
+  }
+}
+
+test "chaos hub wire: an idempotent request the Hub lost falls back to P2P as the TypeScript core's does" {
+  effect::for_seeds_with(40, CHAOS_SEED, fn(seed : Int) -> Option[String] { cx_run(seed, 600, false, parity=true) })
+}

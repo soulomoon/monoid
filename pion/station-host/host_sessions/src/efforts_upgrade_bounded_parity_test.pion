@@ -1,0 +1,272 @@
+// Parity tests for `station/test/efforts-upgrade-bounded.test.ts`:
+// bounded small-store `sessions_efforts` index installation, multi-connection
+// fallback while another writer updates sessions, concurrent growth guard,
+// interrupted install rollback/retry, existing index preservation, bounded
+// fallback scan, and randomized equivalence + EXPLAIN QUERY PLAN verification.
+
+fn eub_assert(cond : Bool, msg : String) -> Unit {
+  if !cond { panic(msg) }
+}
+
+fn eub_new_session(
+  key : String,
+  created_by : String,
+  model : Option[String],
+  effort : Option[String],
+  at : Int64,
+) -> station_store::NewSession {
+  station_store::NewSession::{
+    key: key,
+    connect: "ember",
+    sess_scope: "thread",
+    title: None,
+    created_by: Some(created_by),
+    created_by_sub: None,
+    runtime: "codex",
+    profile: "cc",
+    model: model,
+    effort: effort,
+    workspace: "/w/" + key,
+    cwd: None,
+    token: key,
+    created_at: at,
+    last_active_at: at,
+    ws: None,
+    told_notes: 0L,
+  }
+}
+
+fn eub_counts_eq(a : Array[station_store::EffortCount], b : Array[(String, Int64)]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    let (e, n) = b[i]
+    if a[i].effort != e || a[i].n != n { return false }
+  }
+  true
+}
+
+fn eub_counts_same(a : Array[station_store::EffortCount], b : Array[station_store::EffortCount]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i].effort != b[i].effort || a[i].n != b[i].n { return false }
+  }
+  true
+}
+
+test "parity(efforts-upgrade-bounded): opening an older database does not build sessions_efforts in one unbounded write" {
+  let vm_by_count : Array[Int] = []
+  for count in [40, 400, 1000] {
+    let store = match station_store::Store::open(":memory:") {
+      Ok(s) => s
+      Err(e) => panic("open: " + e.message)
+    }
+    eub_assert(store.db.exec("DROP INDEX sessions_efforts").is_ok(), "drop index")
+    for i in 0..<count {
+      let s = eub_new_session("s" + i.to_string(), "person", Some("model"), Some("high"), i.to_int64())
+      eub_assert(store.insert_session(s).is_ok(), "insert session")
+    }
+    let mut obs_vm = 0
+    let mut saw_create = false
+    store.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+      obs_vm += vm
+      if sql.contains("CREATE INDEX") && sql.contains("sessions_efforts") {
+        saw_create = true
+      }
+    }))
+    eub_assert(station_store::add_effort_index(store.db).is_ok(), "add_effort_index")
+    store.db.set_query_observer(None)
+    eub_assert(obs_vm > 0 && obs_vm <= 8192, "add_effort_index vm_steps out of (0,8192] for count=" + count.to_string() + ": " + obs_vm.to_string())
+    vm_by_count.push(obs_vm)
+    let has_idx = store.db.has_schema("index", "sessions_efforts").unwrap_or(false)
+    if count <= 64 {
+      eub_assert(has_idx && saw_create, "small store (" + count.to_string() + ") installs sessions_efforts")
+    } else {
+      eub_assert(!has_idx && !saw_create, "large store (" + count.to_string() + ") skips unbounded sessions_efforts build")
+    }
+    store.close()
+  }
+  eub_assert(vm_by_count[1] <= 2500 && vm_by_count[1] < vm_by_count[0], "400-row skip probe stays strictly bounded and below 40-row create: " + vm_by_count[1].to_string() + " vs " + vm_by_count[0].to_string())
+  eub_assert(vm_by_count[1] == vm_by_count[2], "skip probe vm_steps must stay invariant across 400 vs 1000 rows: " + vm_by_count[1].to_string() + " vs " + vm_by_count[2].to_string())
+}
+
+test "parity(efforts-upgrade-bounded): an old large store answers effort choices while another connection changes sessions" {
+  let dir = station_sys::tmpdir() + "/eub-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir)
+  let path = dir + "/store.sqlite"
+
+  let s1 = match station_store::Store::open(path) {
+    Ok(s) => s
+    Err(e) => panic("open1: " + e.message)
+  }
+  for i in 0..<70 {
+    let row = eub_new_session("f" + i.to_string(), "other", Some("model"), Some("low"), i.to_int64())
+    eub_assert(s1.insert_session(row).is_ok(), "insert filler")
+  }
+  eub_assert(s1.insert_session(eub_new_session("a", "person", None, Some("high"), 100L)).is_ok(), "insert a")
+  eub_assert(s1.insert_session(eub_new_session("b", "person", None, Some("max"), 101L)).is_ok(), "insert b")
+  eub_assert(s1.insert_session(eub_new_session("c", "person", None, Some("max"), 102L)).is_ok(), "insert c")
+  eub_assert(s1.insert_session(eub_new_session("d", "person", Some("other-model"), Some("low"), 103L)).is_ok(), "insert d")
+  eub_assert(s1.insert_session(eub_new_session("e", "person", None, Some("low"), 99L)).is_ok(), "insert e")
+  eub_assert(s1.db.exec("DROP INDEX sessions_efforts").is_ok(), "drop index")
+  s1.close()
+
+  let store = match station_store::Store::open(path) {
+    Ok(s) => s
+    Err(e) => panic("open2: " + e.message)
+  }
+  let old_writer = match sql_db::Db::attach(path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("attach old_writer: " + e.message)
+  }
+  eub_assert(!store.db.has_schema("index", "sessions_efforts").unwrap_or(true), "index not installed on >64 store")
+  eub_assert(!store.efforts_index, "store.efforts_index is false")
+  let r1 = store.efforts_used_by("person", "codex", None, 100L).unwrap_or([])
+  eub_assert(eub_counts_eq(r1, [("max", 2L), ("high", 1L)]), "initial fallback result")
+
+  eub_assert(old_writer.run("UPDATE sessions SET effort = ?1 WHERE key = ?2", [base_codec::json_str("high"), base_codec::json_str("c")]).is_ok(), "update c")
+  let r2 = store.efforts_used_by("person", "codex", None, 100L).unwrap_or([])
+  eub_assert(eub_counts_eq(r2, [("high", 2L), ("max", 1L)]), "updated fallback result")
+
+  // A previous station may finish creating its own index after this station chose its fallback.
+  eub_assert(old_writer.exec("CREATE INDEX sessions_efforts ON sessions (created_by, runtime, model, created_at, effort)").is_ok(), "concurrent create index")
+  let r3 = store.efforts_used_by("person", "codex", None, 100L).unwrap_or([])
+  eub_assert(eub_counts_eq(r3, [("high", 2L), ("max", 1L)]), "still consistent after concurrent index creation")
+
+  old_writer.close()
+  store.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(efforts-upgrade-bounded): a store that already has the effort index keeps it as sessions grow, and small->large recheck stays bounded" {
+  let store = match station_store::Store::open(":memory:") {
+    Ok(s) => s
+    Err(e) => panic("open: " + e.message)
+  }
+  for i in 0..<70 {
+    eub_assert(store.insert_session(eub_new_session("s" + i.to_string(), "person", Some("m"), Some("high"), i.to_int64())).is_ok(), "insert")
+  }
+  eub_assert(station_store::add_effort_index(store.db).is_ok(), "re-run add_effort_index")
+  eub_assert(store.db.has_schema("index", "sessions_efforts").unwrap_or(false), "existing index kept")
+  let r = store.efforts_used_by("person", "codex", Some("m"), 0L).unwrap_or([])
+  eub_assert(eub_counts_eq(r, [("high", 70L)]), "counts 70")
+
+  // Drop index on 65-row store: add_effort_index must NOT rebuild it.
+  eub_assert(store.db.exec("DROP INDEX sessions_efforts").is_ok(), "drop")
+  eub_assert(station_store::add_effort_index(store.db).is_ok(), "add_effort_index on 70 rows")
+  eub_assert(!store.db.has_schema("index", "sessions_efforts").unwrap_or(true), "must not rebuild on 70 rows")
+
+  // Shrink back to <= 64 rows: add_effort_index installs cleanly and can be retried after rollback.
+  eub_assert(store.db.exec("DELETE FROM sessions WHERE key >= 's60'").is_ok(), "shrink")
+  eub_assert(station_store::add_effort_index(store.db).is_ok(), "install on small store")
+  eub_assert(store.db.has_schema("index", "sessions_efforts").unwrap_or(false), "installed after shrink")
+  store.close()
+}
+
+test "parity(efforts-upgrade-bounded): fallback and installed effort index agree across interleaved changes and EXPLAIN QUERY PLAN uses sessions_models" {
+  let store = match station_store::Store::open(":memory:") {
+    Ok(s) => s
+    Err(e) => panic("open: " + e.message)
+  }
+  let models : Array[Option[String]] = [None, Some("m"), Some("other")]
+  let efforts : Array[Option[String]] = [None, Some(""), Some("low"), Some("max")]
+  let mut seed : Int64 = 208737L // 0x32f61
+  let mut saw_choice = false
+  let next_rand = fn(n : Int) -> Int {
+    seed = (seed * 1664525L + 1013904223L) & 4294967295L
+    ((seed * n.to_int64()) / 4294967296L).to_int()
+  }
+  for _ in 0..<160 {
+    let id = "s" + next_rand(31).to_string()
+    let at = next_rand(20).to_int64()
+    let rt = if next_rand(2) != 0 { "codex" } else { "claude" }
+    let cb = if next_rand(2) != 0 { "person" } else { "other" }
+    let md = models[next_rand(models.length())]
+    let ef = efforts[next_rand(efforts.length())]
+    let _ = store.db.run(
+      "INSERT OR REPLACE INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_by, model, effort, created_at, last_active_at) VALUES (?1, 'ember', 'thread', ?2, 'cc', '/', ?1, ?3, ?4, ?5, ?6, ?6)",
+      [
+        base_codec::json_str(id),
+        base_codec::json_str(rt),
+        base_codec::json_str(cb),
+        match md { Some(v) => base_codec::json_str(v); None => base_codec::json_null() },
+        match ef { Some(v) => base_codec::json_str(v); None => base_codec::json_null() },
+        sql_db::int64_to_json(at),
+      ],
+    )
+    for m in models {
+      let expected = station_store::efforts_used_by_db(store.db, true, "person", "codex", m, 10L).unwrap_or([])
+      let actual = station_store::efforts_used_by_db(store.db, false, "person", "codex", m, 10L).unwrap_or([])
+      if expected.length() > 0 { saw_choice = true }
+      eub_assert(eub_counts_same(actual, expected), "fallback must match indexed query")
+    }
+  }
+  eub_assert(saw_choice, "the changing rows included a matching effort")
+
+  // Verify EXPLAIN QUERY PLAN uses sessions_models (created_by=? AND created_at>?) on fallback
+  let plan = store.db.all(
+    "EXPLAIN QUERY PLAN " + station_store::EFFORTS_USED_BY_BEFORE_INDEX,
+    [base_codec::json_str("person"), base_codec::json_str("codex"), base_codec::json_null(), sql_db::int64_to_json(10L)],
+  ).unwrap_or([])
+  let mut uses_models_idx = false
+  for row in plan {
+    let detail = text_column(row, "detail")
+    if detail.contains("SEARCH sessions USING INDEX sessions_models (created_by=? AND created_at>?)") {
+      uses_models_idx = true
+    }
+  }
+  eub_assert(uses_models_idx, "fallback EXPLAIN QUERY PLAN must use sessions_models (created_by=? AND created_at>?)")
+
+  // Also verify EXPLAIN QUERY PLAN uses sessions_efforts on indexed query
+  let plan_idx = store.db.all(
+    "EXPLAIN QUERY PLAN " + station_store::EFFORTS_USED_BY,
+    [base_codec::json_str("person"), base_codec::json_str("codex"), base_codec::json_null(), sql_db::int64_to_json(10L)],
+  ).unwrap_or([])
+  let mut uses_efforts_idx = false
+  for row in plan_idx {
+    let detail = text_column(row, "detail")
+    if detail.contains("SEARCH sessions USING COVERING INDEX sessions_efforts") || detail.contains("SEARCH sessions USING INDEX sessions_efforts") {
+      uses_efforts_idx = true
+    }
+  }
+  eub_assert(uses_efforts_idx, "indexed EXPLAIN QUERY PLAN must use sessions_efforts")
+
+  // Verify fallback does not visit older or other-person sessions across 40 vs 400 rows (Db::set_query_observer vm_steps invariance).
+  let fb_vm : Array[Int] = []
+  for count in [40, 400] {
+    let s2 = match station_store::Store::open(":memory:") {
+      Ok(s) => s
+      Err(e) => panic("open fb: " + e.message)
+    }
+    eub_assert(s2.insert_session(eub_new_session("mine", "person", Some("m"), Some("max"), 100L)).is_ok(), "insert mine")
+    for i in 0..<count {
+      eub_assert(s2.insert_session(eub_new_session("other-" + i.to_string(), "other", Some("m"), Some("max"), 100L)).is_ok(), "insert other")
+      eub_assert(s2.insert_session(eub_new_session("old-" + i.to_string(), "person", Some("m"), Some("max"), 1L)).is_ok(), "insert old")
+    }
+    let mut obs_vm = 0
+    let mut obs_calls = 0
+    s2.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+      if sql == station_store::EFFORTS_USED_BY_BEFORE_INDEX {
+        obs_calls += 1
+        obs_vm += vm
+      }
+    }))
+    let res = station_store::efforts_used_by_db(s2.db, false, "person", "codex", Some("m"), 100L).unwrap_or([])
+    s2.db.set_query_observer(None)
+    eub_assert(res.length() == 1 && res[0].effort == "max" && res[0].n == 1L, "fallback returns only mine")
+    eub_assert(obs_calls == 1 && obs_vm > 0 && obs_vm <= 512, "fallback vm_steps out of (0,512]: " + obs_vm.to_string())
+    fb_vm.push(obs_vm)
+    s2.close()
+  }
+  eub_assert(fb_vm[0] == fb_vm[1], "fallback vm_steps must stay invariant across 40 vs 400 unrelated sessions: " + fb_vm[0].to_string() + " vs " + fb_vm[1].to_string())
+
+  // Verify usual_effort production helper wires into efforts_used_by_db
+  let ue = usual_effort(store.db, "person", "codex", None, 20L).unwrap_or(None)
+  let top = station_store::efforts_used_by_db(store.db, true, "person", "codex", None, 20L - MODEL_CHOICE_USED_WITHIN_MS).unwrap_or([])
+  if top.length() > 0 {
+    eub_assert(ue == Some(top[0].effort), "usual_effort returns top effort")
+  }
+  store.close()
+}

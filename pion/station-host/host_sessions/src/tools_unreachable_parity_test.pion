@@ -1,0 +1,498 @@
+// FB-66 parity tests exercising live MCP heard-count tracking (`mcp(...)`), 3-miss
+// tools-unreachable immediate restart -> 5s backoff -> same-runtime / cross-runtime failover,
+// 1h `tools_out` pass-over (2 profiles pass whole runtime over), paid-to-billed guard,
+// 4h once-per-session `station.notice.toolsOutOfReach` notice, and single-miss recovery.
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn fb66_cfg(agy_ids : Array[String], billed_cc : Bool) -> base_codec::Json {
+  let profs : Array[base_codec::Json] = []
+  if billed_cc {
+    profs.push(base_codec::json_obj([
+      ("id", base_codec::json_str("cc")),
+      ("name", base_codec::json_str("OpenRouter")),
+      ("runtime", base_codec::json_str("claude")),
+      ("home", base_codec::json_str("homes/cc")),
+      ("access", base_codec::json_obj([
+        ("kind", base_codec::json_str("api-provider")),
+        ("provider", base_codec::json_str("openrouter")),
+        ("key", base_codec::json_str("k")),
+      ])),
+      ("models", base_codec::json_arr([base_codec::json_str("gemini-4-argon")])),
+    ]))
+  } else {
+    profs.push(base_codec::json_obj([
+      ("id", base_codec::json_str("cc")),
+      ("name", base_codec::json_str("cc")),
+      ("runtime", base_codec::json_str("claude")),
+      ("home", base_codec::json_str("homes/cc")),
+      ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+      ("models", base_codec::json_arr([base_codec::json_str("gemini-4-argon")])),
+    ]))
+  }
+  for id in agy_ids {
+    profs.push(base_codec::json_obj([
+      ("id", base_codec::json_str(id)),
+      ("name", base_codec::json_str(id)),
+      ("runtime", base_codec::json_str("agy")),
+      ("home", base_codec::json_str("homes/" + id)),
+      ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+      ("models", base_codec::json_arr([base_codec::json_str("gemini-4-argon")])),
+    ]))
+  }
+  base_codec::json_obj([
+    ("language", base_codec::json_str("zh")),
+    ("profiles", base_codec::json_arr(profs)),
+  ])
+}
+
+fn fb66_seed_session(db : sql_db::Db, key : String, _token : String, runtime : String, profile : String, pinned : Bool) -> Unit {
+  fo_seed_session(db, key, runtime, profile, if pinned { 1 } else { 0 }, "NULL", "gemini-4-argon")
+}
+
+fn fb66_session_rt_prof(db : sql_db::Db, key : String) -> (String, String) {
+  match db.first("SELECT runtime,profile FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => (text_column(r, "runtime"), text_column(r, "profile"))
+    _ => ("", "")
+  }
+}
+
+fn fb66_station_texts(db : sql_db::Db, key : String) -> Array[String] {
+  let out : Array[String] = []
+  let rows = match db.all(
+    "SELECT e.text FROM entries e JOIN threads t ON t.id=e.thread WHERE t.home=?1 AND e.author_kind='station' ORDER BY e.n ASC",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(xs) => xs
+    Err(e) => panic("fb66_station_texts: " + e.message)
+  }
+  for r in rows { out.push(text_column(r, "text")) }
+  out
+}
+
+fn fb66_misses_thrice(
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  initial_turn : String,
+  t_wall : Int64,
+  t_mono : Int64,
+  launches : Array[(String, String, String)],
+) -> Int64 {
+  let on_start = Some(fn(srow : Map[String, base_codec::Json], turn : String, prompt : String, _tried : Array[String]) -> Result[Unit, String] {
+    let rt = text_column(srow, "runtime")
+    let pid = text_column(srow, "profile")
+    launches.push((rt, pid, turn))
+    owner.failover.tools.note_process_opened(key, rt)
+    owner.active.set(key, r2_make_run(pid, turn, [pid]))
+    let _ = prompt
+    Ok(())
+  })
+  // Miss 1: immediate restart
+  let before = launches.length()
+  let h1 = actor_handle_ended_with(None, None, engine, db, owner, key, initial_turn, None, owner.data, t_wall, t_mono, on_start=on_start)
+  debug_assert(h1, "miss 1 handled")
+  debug_assert(launches.length() == before + 1, "miss 1 restarts immediately")
+  let t2 = launches[launches.length() - 1].2
+  // Miss 2: waits out 5s backoff
+  let h2 = actor_handle_ended_with(None, None, engine, db, owner, key, t2, None, owner.data, t_wall + 100L, t_mono + 100L, on_start=on_start)
+  debug_assert(h2, "miss 2 handled")
+  debug_assert(launches.length() == before + 1, "miss 2 waits out 5s backoff")
+  debug_assert(owner.failover.tools.next_retry_delay_ms(t_mono + 100L) == 5000L, "backoff is 5000ms")
+  debug_assert(fire_due_tools_retry_with(None, None, engine, db, owner, t_wall + 5099L, t_mono + 5099L, on_start=on_start) == 0, "not before 5s")
+  debug_assert(fire_due_tools_retry_with(None, None, engine, db, owner, t_wall + 5100L, t_mono + 5100L, on_start=on_start) == 1, "fires at 5s")
+  debug_assert(launches.length() == before + 2, "miss 2 starts 3rd process after 5s")
+  let t3 = launches[launches.length() - 1].2
+  // Miss 3: marks tools_out and fails over (or posts pinned notice)
+  let _ = actor_handle_ended_with(None, None, engine, db, owner, key, t3, None, owner.data, t_wall + 5200L, t_mono + 5200L, on_start=on_start)
+  t_mono + 5200L
+}
+
+test "parity(fb66-tools-unreachable): live MCP heard tracking, 3-miss cross-runtime failover, 1h pass-over, and expiry" {
+  let dir = rl_temp_dir("fb66-cross")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(fb66_cfg(["ag"], false)).to_bytes(), mode=384), "write config")
+  fb66_seed_session(db, "s1", "tok-s1", "agy", "ag", false)
+  fb66_seed_session(db, "s2", "tok-s2", "agy", "ag", false)
+  fb66_seed_session(db, "s3", "tok-s3", "agy", "ag", false)
+
+  let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin = match admin_res { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = mbw_make_owner(dir)
+  r2_seed_turn(db, "s1", "t1", "ag", "message", 1000L)
+  owner.failover.tools.note_process_opened("s1", "agy")
+  owner.active.set("s1", r2_make_run("ag", "t1", ["ag"]))
+
+  let launches : Array[(String, String, String)] = []
+  let t_end = fb66_misses_thrice(engine, db, owner, "s1", "t1", 10000L, 10000L, launches)
+  // Expect 3 launches total from missesThrice: restart #1 (agy/ag), restart #2 after 5s (agy/ag), failover #3 (claude/cc)
+  debug_assert(launches.length() == 3, "2 agy restarts + 1 claude failover launch")
+  debug_assert(launches[0].0 == "agy" && launches[0].1 == "ag", "restart 1 on agy/ag")
+  debug_assert(launches[1].0 == "agy" && launches[1].1 == "ag", "restart 2 on agy/ag")
+  debug_assert(launches[2].0 == "claude" && launches[2].1 == "cc", "failover on claude/cc")
+  let (rt1, p1) = fb66_session_rt_prof(db, "s1")
+  debug_assert(rt1 == "claude" && p1 == "cc", "session moved to claude/cc")
+  let texts = fb66_station_texts(db, "s1")
+  let mut saw_switched = false
+  for t in texts { if t.starts_with("已切换") { saw_switched = true } }
+  debug_assert(saw_switched, "posted 已切换 notice")
+
+  // Live MCP heard tracking via production `mcp_note_method_heard` (called by `mcp.pion`):
+  // `ping` and `initialize` do NOT increment; `tools/list` and `tools/call` DO increment.
+  mcp_note_method_heard(owner, "s1", "ping")
+  mcp_note_method_heard(owner, "s1", "initialize")
+  debug_assert(owner.failover.tools.heard_of("s1") == 0, "ping/initialize do not increment tools heard")
+  mcp_note_method_heard(owner, "s1", "tools/list")
+  debug_assert(owner.failover.tools.heard_of("s1") == 1, "tools/list increments live MCP heard count")
+  mcp_note_method_heard(owner, "s1", "tools/call")
+  debug_assert(owner.failover.tools.heard_of("s1") == 2, "tools/call increments live MCP heard count")
+
+  // Turn declares all_done on claude/cc -> completes cleanly.
+  let t_cc = launches[2].2
+  let _ = db.run("UPDATE turns SET declared='all_done' WHERE id=?1", [base_codec::json_str(t_cc)])
+  let h_cc = actor_handle_ended_with(None, None, engine, db, owner, "s1", t_cc, None, dir, 20000L, t_end + 1000L)
+  debug_assert(!h_cc, "declared turn finishes cleanly")
+
+  // Another chat bound to agy is immediately moved to claude/cc before opening agy.
+  let cfg = fb66_cfg(["ag"], false)
+  let s2_row = match db.first("SELECT * FROM sessions WHERE key='s2'", []) { Ok(Some(r)) => r; _ => panic("s2") }
+  let (s2_rt, s2_prof) = maybe_failover_before_turn_with_config(None, db, owner, cfg, None, 21000L, s2_row, "s2", "agy", "ag", false)
+  debug_assert(s2_rt == "claude" && s2_prof == "cc", "2nd chat bound to agy starts on claude/cc while tools_out")
+
+  // After 1 hour + 1ms, agy is no longer passed over.
+  let s3_row = match db.first("SELECT * FROM sessions WHERE key='s3'", []) { Ok(Some(r)) => r; _ => panic("s3") }
+  let after_1h = 10000L + 5200L + TOOLS_OUT_FOR_MS + 1L
+  let (s3_rt, s3_prof) = maybe_failover_before_turn_with_config(None, db, owner, cfg, None, after_1h, s3_row, "s3", "agy", "ag", false)
+  debug_assert(s3_rt == "agy" && s3_prof == "ag", "3rd chat tries agy again after 1h")
+  store.close()
+}
+
+test "parity(fb66-tools-unreachable): same-runtime profile tried first, 2 profiles pass whole runtime over, paid-to-billed guard, pinned once-notice, and single-miss recovery" {
+  // Part A: same-runtime profile tried first; 2 profiles missing pass whole runtime over.
+  let dir = rl_temp_dir("fb66-same")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(fb66_cfg(["ag", "ag2"], false)).to_bytes(), mode=384), "write config")
+  fb66_seed_session(db, "s1", "tok-s1", "agy", "ag", false)
+  let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin = match admin_res { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = mbw_make_owner(dir)
+  r2_seed_turn(db, "s1", "t1", "ag", "message", 1000L)
+  owner.failover.tools.note_process_opened("s1", "agy")
+  owner.active.set("s1", r2_make_run("ag", "t1", ["ag"]))
+  let launches : Array[(String, String, String)] = []
+  let t1_end = fb66_misses_thrice(engine, db, owner, "s1", "t1", 10000L, 10000L, launches)
+  debug_assert(fb66_session_rt_prof(db, "s1") == ("agy", "ag2"), "same-runtime ag2 tried before claude")
+  let t_ag2 = launches[launches.length() - 1].2
+  let _ = fb66_misses_thrice(engine, db, owner, "s1", t_ag2, 20000L, t1_end + 1000L, launches)
+  debug_assert(fb66_session_rt_prof(db, "s1") == ("claude", "cc"), "both agy profiles missed -> claude/cc")
+  debug_assert(owner.failover.tools.is_tools_out("ag3", "agy", 26000L), "2 profiles missing passes whole agy runtime over")
+  store.close()
+
+  // Part B: paid subscription session is NEVER taken to another runtime's billed-per-use key.
+  let dir_b = rl_temp_dir("fb66-billed")
+  let store_b = match station_store::Store::open(dir_b + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db_b = store_b.db
+  let cfg_b = fb66_cfg(["ag", "ag2"], true)
+  debug_assert(station_sys::write_file_atomic(dir_b + "/config.json", base_codec::json_stringify(cfg_b).to_bytes(), mode=384), "write billed config")
+  fb66_seed_session(db_b, "s1", "tok-b1", "agy", "ag", false)
+  let engine_b = r2_test_engine(dir_b, admin)
+  let owner_b = mbw_make_owner(dir_b)
+  r2_seed_turn(db_b, "s1", "tb1", "ag", "message", 1000L)
+  owner_b.failover.tools.note_process_opened("s1", "agy")
+  owner_b.active.set("s1", r2_make_run("ag", "tb1", ["ag"]))
+  let launches_b : Array[(String, String, String)] = []
+  let tb_end = fb66_misses_thrice(engine_b, db_b, owner_b, "s1", "tb1", 10000L, 10000L, launches_b)
+  debug_assert(fb66_session_rt_prof(db_b, "s1") == ("agy", "ag2"), "moves to ag2 subscription")
+  let tb_ag2 = launches_b[launches_b.length() - 1].2
+  let _ = fb66_misses_thrice(engine_b, db_b, owner_b, "s1", tb_ag2, 20000L, tb_end + 1000L, launches_b)
+  debug_assert(fb66_session_rt_prof(db_b, "s1").0 == "agy", "never moves to billed OpenRouter claude key")
+  let sb_row = match db_b.first("SELECT * FROM sessions WHERE key='s1'", []) { Ok(Some(r)) => r; _ => panic("sb") }
+  let (sb_rt, _) = maybe_failover_before_turn_with_config(None, db_b, owner_b, cfg_b, None, 26000L, sb_row, "s1", "agy", "ag2", false)
+  debug_assert(sb_rt == "agy", "asked again while agy passed over: still not billed key")
+  store_b.close()
+
+  // Part C: pinned session stays and is told once per 4h.
+  let dir_p = rl_temp_dir("fb66-pin")
+  let store_p = match station_store::Store::open(dir_p + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db_p = store_p.db
+  debug_assert(station_sys::write_file_atomic(dir_p + "/config.json", base_codec::json_stringify(fb66_cfg(["ag"], false)).to_bytes(), mode=384), "write pin config")
+  fb66_seed_session(db_p, "s1", "tok-p1", "agy", "ag", true)
+  let engine_p = r2_test_engine(dir_p, admin)
+  let owner_p = mbw_make_owner(dir_p)
+  r2_seed_turn(db_p, "s1", "tp1", "ag", "message", 1000L)
+  owner_p.failover.tools.note_process_opened("s1", "agy")
+  owner_p.active.set("s1", r2_make_run("ag", "tp1", ["ag"]))
+  let launches_p : Array[(String, String, String)] = []
+  let tp_end = fb66_misses_thrice(engine_p, db_p, owner_p, "s1", "tp1", 10000L, 10000L, launches_p)
+  debug_assert(fb66_session_rt_prof(db_p, "s1") == ("agy", "ag"), "pinned session never moves")
+  let mut told_count = 0
+  for t in fb66_station_texts(db_p, "s1") { if t.contains("连不上 station 的工具") && t.contains("换") { told_count += 1 } }
+  debug_assert(told_count == 1, "pinned session told once")
+  // Asked again within 4h -> toolsOutOfReach still told only once, and noResult fallback keeps user informed (P1-8).
+  r2_seed_turn(db_p, "s1", "tp2", "ag", "message", 30000L)
+  owner_p.failover.tools.note_process_opened("s1", "agy")
+  owner_p.active.set("s1", r2_make_run("ag", "tp2", ["ag"]))
+  let _ = fb66_misses_thrice(engine_p, db_p, owner_p, "s1", "tp2", 30000L, tp_end + 1000L, launches_p)
+  let mut told_count2 = 0
+  let mut no_result_count = 0
+  for t in fb66_station_texts(db_p, "s1") {
+    if t.contains("连不上 station 的工具") { told_count2 += 1 }
+    if t.contains("未产出结果") || t.contains("no result") { no_result_count += 1 }
+  }
+  debug_assert(told_count2 == 1, "not told a second time within 4h")
+  debug_assert(no_result_count == 1, "P1-8: 4h deduped give-up posts noResult instead of silence")
+  store_p.close()
+
+  // Part D: single miss is only a restart; reaching tools keeps profile and does NOT pass it over.
+  let dir_s = rl_temp_dir("fb66-single")
+  let store_s = match station_store::Store::open(dir_s + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db_s = store_s.db
+  debug_assert(station_sys::write_file_atomic(dir_s + "/config.json", base_codec::json_stringify(fb66_cfg(["ag"], false)).to_bytes(), mode=384), "write single config")
+  fb66_seed_session(db_s, "s1", "tok-s", "agy", "ag", false)
+  let engine_s = r2_test_engine(dir_s, admin)
+  let owner_s = mbw_make_owner(dir_s)
+  r2_seed_turn(db_s, "s1", "ts1", "ag", "message", 1000L)
+  owner_s.failover.tools.note_process_opened("s1", "agy")
+  owner_s.active.set("s1", r2_make_run("ag", "ts1", ["ag"]))
+  let launches_s : Array[(String, String, String)] = []
+  let on_start_s = Some(fn(srow : Map[String, base_codec::Json], turn : String, _p : String, _tr : Array[String]) -> Result[Unit, String] {
+    let rt = text_column(srow, "runtime")
+    let pid = text_column(srow, "profile")
+    launches_s.push((rt, pid, turn))
+    owner_s.failover.tools.note_process_opened("s1", rt)
+    owner_s.active.set("s1", r2_make_run(pid, turn, [pid]))
+    Ok(())
+  })
+  debug_assert(actor_handle_ended_with(None, None, engine_s, db_s, owner_s, "s1", "ts1", None, dir_s, 10000L, 10000L, on_start=on_start_s), "1st miss restarts")
+  debug_assert(launches_s.length() == 1, "restarted once")
+  owner_s.failover.tools.note_mcp_heard("s1")
+  let ts2 = launches_s[0].2
+  let _ = db_s.run("UPDATE turns SET declared='all_done' WHERE id=?1", [base_codec::json_str(ts2)])
+  debug_assert(!actor_handle_ended_with(None, None, engine_s, db_s, owner_s, "s1", ts2, None, dir_s, 11000L, 11000L, on_start=on_start_s), "ends cleanly")
+  debug_assert(!owner_s.failover.tools.is_tools_out("ag", "agy", 12000L), "single miss does not pass profile over")
+  debug_assert(fb66_session_rt_prof(db_s, "s1") == ("agy", "ag"), "profile stays agy/ag")
+  store_s.close()
+}
+
+test "parity(fb66-tools-unreachable): warm process reuse, pre-warm, adopted process, stop during 5s backoff, rooms.held defer, and handover snapshot" {
+  let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin = match admin_res { Ok(m) => m; Err(e) => panic(e) }
+
+  // 1. Probe A (P0-1): warm process that listed its tools on turn 1, later text-only turn 2 is NOT restarted as TOOLS_LOST.
+  let dir_a = rl_temp_dir("fb66-warm-a")
+  debug_assert(station_sys::write_file_atomic(dir_a + "/config.json", base_codec::json_stringify(fb66_cfg(["ag"], false)).to_bytes(), mode=384), "cfg")
+  let store_a = match station_store::Store::open(dir_a + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db_a = store_a.db
+  let engine_a = r2_test_engine(dir_a, admin)
+  let owner_a = mbw_make_owner(dir_a)
+  fb66_seed_session(db_a, "s1", "t", "claude", "cc", false)
+  let starts_a : Array[String] = []
+  let on_start_a = Some(fn(srow : Map[String, base_codec::Json], turn : String, _p : String, _t : Array[String]) -> Result[Unit, String] {
+    starts_a.push(turn)
+    owner_a.failover.tools.note_process_opened("s1", text_column(srow, "runtime"))
+    owner_a.active.set("s1", r2_make_run("cc", turn, ["cc"]))
+    Ok(())
+  })
+  // Turn 1 opens a new warm process, lists & calls tools, declares all_done.
+  r2_seed_turn(db_a, "s1", "t1", "cc", "message", 1000L)
+  owner_a.failover.tools.note_warm_process_opened("s1", "claude", false)
+  owner_a.active.set("s1", r2_make_run("cc", "t1", ["cc"]))
+  mcp_note_method_heard(owner_a, "s1", "tools/list")
+  mcp_note_method_heard(owner_a, "s1", "tools/call")
+  let _ = db_a.run("UPDATE turns SET declared='all_done' WHERE id='t1'", [])
+  let _ = actor_handle_ended_with(None, None, engine_a, db_a, owner_a, "s1", "t1", None, dir_a, 2000L, 2000L, on_start=on_start_a)
+  // Turn 2 reuses the same warm process (warm_start does NOT re-call note_warm_process_opened) and ends text-only.
+  r2_seed_turn(db_a, "s1", "t2", "cc", "message", 3000L)
+  owner_a.active.set("s1", r2_make_run("cc", "t2", ["cc"]))
+  let _ = actor_handle_ended_with(None, None, engine_a, db_a, owner_a, "s1", "t2", None, dir_a, 4000L, 4000L, on_start=on_start_a)
+  debug_assert(starts_a.length() == 0, "P0-1: warm process that reached tools is not restarted as TOOLS_LOST on turn 2")
+
+  // 2. P0-1 pre-warmed process (`warm_now`): lists tools before turn 1 -> turn 1 text-only is NOT restarted.
+  fb66_seed_session(db_a, "s2", "t2", "claude", "cc", false)
+  owner_a.failover.tools.note_warm_process_opened("s2", "claude", false)
+  mcp_note_method_heard(owner_a, "s2", "tools/list")
+  r2_seed_turn(db_a, "s2", "tw1", "cc", "message", 5000L)
+  owner_a.active.set("s2", r2_make_run("cc", "tw1", ["cc"]))
+  let _ = actor_handle_ended_with(None, None, engine_a, db_a, owner_a, "s2", "tw1", None, dir_a, 6000L, 6000L, on_start=on_start_a)
+  debug_assert(starts_a.length() == 0, "P0-1: pre-warmed process that listed tools before turn 1 is not restarted")
+
+  // 3. P0-1 & P2-1 (Probe G): adopted process without toolsUnheard -> NOT restarted;
+  //    WITH toolsUnheard seeded before adoption (actor.pion order) -> keeps baseline & restarts on miss.
+  fb66_seed_session(db_a, "s3", "t3", "claude", "cc", false)
+  owner_a.failover.tools.note_warm_process_opened("s3", "claude", true)
+  r2_seed_turn(db_a, "s3", "ta1", "cc", "message", 7000L)
+  owner_a.active.set("s3", r2_make_run("cc", "ta1", ["cc"]))
+  let _ = actor_handle_ended_with(None, None, engine_a, db_a, owner_a, "s3", "ta1", None, dir_a, 8000L, 8000L, on_start=on_start_a)
+  debug_assert(starts_a.length() == 0, "P0-1: adopted process without toolsUnheard snapshot is not restarted")
+
+  fb66_seed_session(db_a, "s4", "t4", "agy", "ag", false)
+  let unheard_g : Map[String, Bool] = Map::new()
+  unheard_g.set("s4", true)
+  let handed_g = ClaimedHandover::{ ..ClaimedHandover::none(dir_a + "/run"), tools_unheard: unheard_g }
+  seed_handed_tools_unheard(owner_a, handed_g)
+  owner_a.failover.tools.note_warm_process_opened("s4", "agy", true)
+  restore_handed(db_a, owner_a, handed_g, 8500L, 8500L)
+  debug_assert(owner_a.failover.tools.is_process_unheard("s4"), "P2-1 Probe G: toolsUnheard of a followed turn keeps its baseline")
+  r2_seed_turn(db_a, "s4", "ta2", "ag", "message", 8600L)
+  owner_a.active.set("s4", r2_make_run("ag", "ta2", ["ag"]))
+  let _ = actor_handle_ended_with(None, None, engine_a, db_a, owner_a, "s4", "ta2", None, dir_a, 8700L, 8700L, on_start=on_start_a)
+  debug_assert(starts_a.length() == 1, "P2-1 Probe G: adopted process WITH toolsUnheard restarts on miss")
+  store_a.close()
+
+  // 4. Probe B (P1-2): stop during 5s backoff cancels retry_due, sets running=0, posts stopped notice, and never fires.
+  let dir_b = rl_temp_dir("fb66-stop-b")
+  debug_assert(station_sys::write_file_atomic(dir_b + "/config.json", base_codec::json_stringify(fb66_cfg(["ag"], false)).to_bytes(), mode=384), "cfg")
+  let store_b = match station_store::Store::open(dir_b + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db_b = store_b.db
+  let engine_b = r2_test_engine(dir_b, admin)
+  let owner_b = mbw_make_owner(dir_b)
+  fb66_seed_session(db_b, "s1", "t", "agy", "ag", false)
+  let starts_b : Array[String] = []
+  let on_start_b = Some(fn(srow : Map[String, base_codec::Json], turn : String, _p : String, _t : Array[String]) -> Result[Unit, String] {
+    starts_b.push(turn)
+    owner_b.failover.tools.note_process_opened("s1", text_column(srow, "runtime"))
+    owner_b.active.set("s1", r2_make_run("ag", turn, ["ag"]))
+    Ok(())
+  })
+  r2_seed_turn(db_b, "s1", "t1", "ag", "message", 1000L)
+  owner_b.failover.tools.note_process_opened("s1", "agy")
+  owner_b.active.set("s1", r2_make_run("ag", "t1", ["ag"]))
+  let _ = actor_handle_ended_with(None, None, engine_b, db_b, owner_b, "s1", "t1", None, dir_b, 2000L, 2000L, on_start=on_start_b)
+  let _ = actor_handle_ended_with(None, None, engine_b, db_b, owner_b, "s1", starts_b[0], None, dir_b, 2100L, 2100L, on_start=on_start_b)
+  debug_assert(starts_b.length() == 1 && owner_b.failover.tools.retry_due.contains("s1"), "in 5s backoff")
+
+  // P2-1: handover snapshot preserves toolsRestarts + toolsRetryMs and restores them cleanly.
+  let snaps = left_running(db_b, dir_b, 2150L, [], Map::new(), now_mono=2150L, tools=Some(owner_b.failover.tools))
+  let (tu, tr, tm) = handed_tools_state(snaps)
+  debug_assert(tr.get("s1") == Some(2) && tm.get("s1") == Some(4950L), "P2-1: handover preserves toolsRestarts=2 & remaining toolsRetryMs")
+  let _ = tu
+
+  // P2-1: rooms.held defers retry without dropping it.
+  let _ = owner_b.rooms.start("s1", true)
+  debug_assert(fire_due_tools_retry_with(None, None, engine_b, db_b, owner_b, 9000L, 9000L, on_start=on_start_b) == 0, "held session does not fire")
+  debug_assert(owner_b.failover.tools.retry_due.contains("s1"), "held session keeps retry_due armed")
+  owner_b.rooms.end("s1")
+
+  // P1-2: stopping during backoff cancels retry, clears running=0, posts stopped notice.
+  let mut stopped_notice = 0
+  let jobs = station_jobs::JobManager::new(dir_b, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  debug_assert(stop_session_at(db_b, owner_b, "s1", jobs, 2200L, fn() { stopped_notice += 1; Ok(()) }).is_ok(), "stopped during backoff")
+  debug_assert(stopped_notice == 1, "stopped notice posted")
+  let n_after = fire_due_tools_retry_with(None, None, engine_b, db_b, owner_b, 9000L, 9000L, on_start=on_start_b)
+  debug_assert(n_after == 0, "P1-2: stopped session does not restart after backoff")
+  store_b.close()
+}
+
+test "parity(fb66-tools-unreachable): restart after miss never re-adopts cancelled runner and spawns a new OS PID via warm_start" {
+  // 1. Probe F: keeping `owner.warm` entry on cancel ensures `previous.is_some()`, so `resolve_left_runner_from` spawns fresh.
+  let dir_f = rl_temp_dir("f66-f")
+  debug_assert(station_sys::write_file_atomic(dir_f + "/config.json", base_codec::json_stringify(fb66_cfg(["ag"], false)).to_bytes(), mode=384), "cfg f")
+  let store_f = match station_store::Store::open(dir_f + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db_f = store_f.db
+  let ar_f : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin_f = match ar_f { Ok(m) => m; Err(e) => panic(e) }
+  let engine_f = r2_test_engine(dir_f, admin_f)
+  let owner_f = mbw_make_owner(dir_f)
+  fb66_seed_session(db_f, "s1", "t", "agy", "ag", false)
+  let runners_f = station_drivers::runners_dir(dir_f, "/")
+  let _ = station_sys::mkdir_p(runners_f)
+  let id_f = station_drivers::runner_id(station_drivers::RuntimeKind::Agy, "s1")
+  let doc_f = "{\"runner\":" + station_sys::proc_ppid().to_string() + ",\"socket\":\"" + runners_f + "/x.sock\"}"
+  debug_assert(station_sys::write_file_atomic(runners_f + "/" + id_f + ".json", doc_f.to_bytes(), mode=384), "runner file")
+  let wr_f : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox_f = match wr_f { Ok(m) => m; Err(e) => panic(e) }
+  owner_f.warm.set("s1", WarmRunner::{ id: id_f, stamp: "t1", signature: "sig", box: wbox_f, stop: host_runtime::CancelToken::new(), leave: host_runtime::CancelToken::new(), joined: Channel::new(1), told: Channel::new(1), idle_at: 0L, no_local_tools: false , lease: None })
+  owner_f.failover.tools.note_warm_process_opened("s1", "agy", false)
+  let mut took_up_old = false
+  let on_start_f = Some(fn(_r : Map[String, base_codec::Json], turn : String, _p : String, _t : Array[String]) -> Result[Unit, String] {
+    let previous = owner_f.warm.get("s1")
+    match resolve_left_runner_from(owner_f, runners_f, id_f, 0L, previous.is_none(), fn() -> Bool { true }, fn(_s : String, _p2 : Int) -> Result[Int, String] { Ok(1) }) {
+      Ok(Adopted(_)) => took_up_old = true
+      _ => ()
+    }
+    owner_f.active.set("s1", r2_make_run("ag", turn, ["ag"]))
+    Ok(())
+  })
+  r2_seed_turn(db_f, "s1", "t1", "ag", "message", 1000L)
+  owner_f.active.set("s1", r2_make_run("ag", "t1", ["ag"]))
+  debug_assert(actor_handle_ended_with(None, None, engine_f, db_f, owner_f, "s1", "t1", None, dir_f, 2000L, 2000L, on_start=on_start_f), "restarted")
+  debug_assert(!took_up_old, "Probe F: cancelled runner must never be re-adopted as fresh")
+  store_f.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir_f)
+
+  // 2. Live OS `stillfail-runner`: cancelling warm runner on FB-66 miss keeps `previous.is_some()` so
+  //    `resolve_left_runner_from` returns `SpawnFresh` (never `Adopted`), and launching the fresh runner gets a new OS PID.
+  if station_sys::os_name() == "win32" { return }
+  let bin = match rl_runner_bin() { Some(b) => b; None => return }
+  let dir_live = rl_temp_dir("f66-pid")
+  let runners_l = station_drivers::runners_dir(dir_live, "/")
+  debug_assert(station_sys::write_file_atomic(dir_live + "/config.json", base_codec::json_stringify(fb66_cfg(["ag"], false)).to_bytes(), mode=384), "cfg live")
+  let store_l = match station_store::Store::open(dir_live + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db_l = store_l.db
+  let ar_l : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin_l = match ar_l { Ok(m) => m; Err(e) => panic(e) }
+  let engine_l = r2_test_engine(dir_live, admin_l)
+  let owner_l = mbw_make_owner(dir_live)
+  fb66_seed_session(db_l, "s1", "t", "claude", "cc", false)
+  let (id1, ready1) = mbw_spawn_runner_script(bin, dir_live, station_drivers::RuntimeKind::Claude, "s1", "#!/bin/sh\nsleep 30\n", 950001L)
+  let wr_l : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox_l = match wr_l { Ok(m) => m; Err(e) => panic(e) }
+  owner_l.warm.set("s1", WarmRunner::{ id: id1, stamp: "t1", signature: "sig", box: wbox_l, stop: host_runtime::CancelToken::new(), leave: host_runtime::CancelToken::new(), joined: Channel::new(1), told: Channel::new(1), idle_at: 0L, no_local_tools: false , lease: None })
+  owner_l.failover.tools.note_warm_process_opened("s1", "claude", false)
+  let mut pid2 = 0
+  let mut ready2_opt : Option[RunnerReady] = None
+  let on_start_l = Some(fn(_r : Map[String, base_codec::Json], turn : String, _p : String, _t : Array[String]) -> Result[Unit, String] {
+    let previous = owner_l.warm.get("s1")
+    debug_assert(previous.is_some(), "previous warm runner must still be present so warm_start waits & spawns fresh")
+    match previous { Some(old) => debug_assert(host_runtime::cancelled(old.stop), "old warm runner stop cancelled"); None => () }
+    match resolve_left_runner_from(owner_l, runners_l, id1, 0L, previous.is_none(), fn() -> Bool { true }, fn(_s : String, _p2 : Int) -> Result[Int, String] { Ok(1) }) {
+      Ok(SpawnFresh) => ()
+      _ => panic("must spawn fresh, never adopt cancelled runner")
+    }
+    // Close runner 1 (as `old.joined` completes) and spawn fresh runner 2.
+    let fd1 = host_runner_connect(ready1.socket.as_cstr(), ready1.runner)
+    if fd1 >= 0 {
+      let eh1 = host_runner_exit_handle(fd1)
+      rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n" + RunnerCommand::{ op: "signal", signal: Some("KILL"), group: Some(true) }.to_json() + "\n" + RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
+      host_runner_wait_exit(eh1)
+      let _ = close(fd1)
+    }
+    let _ = wait_pid_exited(ready1.runner, 3000L)
+    let (_, r2) = mbw_spawn_runner_script(bin, dir_live, station_drivers::RuntimeKind::Claude, "s1", "#!/bin/sh\nsleep 30\n", 950002L)
+    pid2 = r2.runner
+    ready2_opt = Some(r2)
+    owner_l.active.set("s1", r2_make_run("cc", turn, ["cc"]))
+    Ok(())
+  })
+  r2_seed_turn(db_l, "s1", "t1", "cc", "message", 1000L)
+  owner_l.active.set("s1", r2_make_run("cc", "t1", ["cc"]))
+  debug_assert(actor_handle_ended_with(None, None, engine_l, db_l, owner_l, "s1", "t1", None, dir_live, 2000L, 2000L, on_start=on_start_l), "fb66 restart triggered")
+  debug_assert(pid2 > 0 && pid2 != ready1.runner, "second launch after FB-66 miss must have a new OS PID: " + ready1.runner.to_string() + " vs " + pid2.to_string())
+  match ready2_opt {
+    Some(r2) => {
+      let fd2 = host_runner_connect(r2.socket.as_cstr(), r2.runner)
+      if fd2 >= 0 {
+        let eh2 = host_runner_exit_handle(fd2)
+        rl_send(fd2, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n" + RunnerCommand::{ op: "signal", signal: Some("KILL"), group: Some(true) }.to_json() + "\n" + RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
+        host_runner_wait_exit(eh2)
+        let _ = close(fd2)
+      }
+      let _ = wait_pid_exited(r2.runner, 3000L)
+    }
+    None => ()
+  }
+  store_l.close()
+  rl_rm_tree(dir_live)
+}

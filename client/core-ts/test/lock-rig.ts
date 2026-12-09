@@ -27,9 +27,9 @@ export const withoutMesh = (device: string) => Effect.succeed({
 } as never);
 
 /// A workspace's lock: s1 the owner, `signer` (this device's key, when it is in) their app; s2 a member; `more` devices.
-export function genesis(ws: string, signer: { id: string; signBytes(b: Uint8Array): string }, withMe: boolean, stations: { key: string; name: string }[] = [], cloudKeys: unknown = {}, me = ME, more: Record<string, unknown>[] = []): Entry {
+export function genesis(ws: string, signer: { id: string; signBytes(b: Uint8Array): string }, withMe: boolean, stations: { key: string; name: string }[] = [], cloudKeys: unknown = {}, me = ME, more: Record<string, unknown>[] = [], origins = ["https://stillfail.test"], rpId = "stillfail.test"): Entry {
   const e = next(ws, null, 1000, "genesis", {
-    owner: "s1", origins: ["https://stillfail.test"], rp_id: "stillfail.test", cloud_keys: cloudKeys,
+    owner: "s1", origins, rp_id: rpId, cloud_keys: cloudKeys,
     members: [{ sub: "s1", email: "a@x.com", role: "owner" }, { sub: "s2", email: "b@x.com", role: "member" }],
     devices: [...(withMe ? [{ id: me, sub: "s1", kind: "app", label: "this", sign_key: signer.id }] : []), ...more],
     passkeys: [], stations, gateways: [],

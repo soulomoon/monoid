@@ -5,18 +5,26 @@ import "shell"
 import "wire"
 
 struct HubStream {
-  sid : Int64
+  mut sid : Int64
   lane : Int
   inbox : effect::Queue[(HubFrame, Int64)]
+  mut remote_ended : Bool
   mut error : Option[effect::EffectError]
   mut queued_bytes : Int
   mut send_credit : Int
   mut read_granted_total : Int64
   mut read_decoded_total : Int64
   mut read_wire_credit : Int
+  mut pending_win_decoded : Int64
+  mut pending_win_wire : Int
+  mut win_flushing : Bool
   mut send_wakeup : effect::Deferred[Unit]
+  stopped : effect::Deferred[effect::Exit[Unit]]
+  head_arrived : effect::Deferred[Unit]
   mut sent_open : Bool
+  mut opened_at : Int64
   mut sent_fin : Bool
+  mut received_head : Bool
   mut received_fin : Bool
 }
 
@@ -26,6 +34,25 @@ fn HubStream::stop(self : HubStream, why : effect::EffectError) -> Unit {
   }
   self.inbox.shutdown()
   let _ = self.send_wakeup.fail(why)
+  let _ = self.stopped.succeed(effect::Exit::Failed(why))
+}
+
+fn HubStream::eof(self : HubStream) -> Unit {
+  if self.error.is_none() {
+    self.remote_ended = true
+    // Keep all received frames ahead of the terminal event, even while zstd is pending.
+    self.inbox.shutdown()
+    let _ = self.send_wakeup.succeed(())
+  }
+}
+
+/// A write the shell failed: the socket is gone, and so is what it carried (`HUB_UNAVAILABLE`, `hub-wire.ts` `#send`'s
+/// `hub_down`). A link already closed is left as it closed: a failure told after a remote end never cuts short what
+/// the end let drain (a FIN queued before it).
+fn SharedHubLink::write_lost(self : SharedHubLink) -> Unit {
+  if !self.closed {
+    self.close(HUB_UNAVAILABLE)
+  }
 }
 
 fn hub_reset_error(code : Int) -> effect::EffectError {
@@ -38,26 +65,101 @@ fn SharedHubLink::send_binary_k(
   may_send : () -> Bool,
   k : (effect::Exit[Unit]) -> Unit,
 ) -> Unit {
-  self.outgoing.with_permit_k(fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
-    if self.closed || self.handle == 0L {
-      done(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
-      return
+  self.send_binary_made_k(fn() -> Result[HubFrame, effect::EffectError] { Ok(frame) }, may_send, k)
+}
+
+fn SharedHubLink::send_binary_made_k(
+  self : SharedHubLink,
+  make : () -> Result[HubFrame, effect::EffectError],
+  may_send : () -> Bool,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  let permit_held : Array[Bool] = [false]
+  let release_permit = fn() -> Unit {
+    if permit_held[0] {
+      permit_held[0] = false
+      self.outgoing.release()
     }
-    if effect::is_interrupted() || !may_send() {
-      done(effect::Exit::Interrupted)
-      return
-    }
-    match hub_encode(frame) {
-      Some(data) => {
-        self.tx_bytes += data.length().to_int64()
-        // An interrupted sender cannot release the write turn before shell has enqueued its frame.
-        effect::uninterruptible_k(fn(taken : (effect::Exit[Unit]) -> Unit) -> Unit {
-          self.sh.ws_send_bytes_k(self.handle, data, taken)
-        }, done)
+  }
+  self.outgoing.acquire_k(fn(acq : effect::Exit[Unit]) -> Unit {
+    match acq {
+      effect::Exit::Succeeded(_) => {
+        permit_held[0] = true
+        if self.closed || self.handle == 0L {
+          release_permit()
+          k(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
+          return
+        }
+        if effect::is_interrupted() || !may_send() {
+          release_permit()
+          k(effect::Exit::Interrupted)
+          return
+        }
+        let frame = match make() {
+          Ok(frame) => frame
+          Err(e) => {
+            release_permit()
+            k(effect::Exit::Failed(e))
+            return
+          }
+        }
+        match hub_encode(frame) {
+          Some(data) => {
+            self.tx_bytes += data.length().to_int64()
+            // Hand frame to the shell synchronously while holding `outgoing`, then bound a lost local write ack
+            // so a permanently stalled ack cannot wedge `outgoing` for subsequent traffic on this link.
+            let send_ack = self.sh.start_ws_send_bytes(self.handle, data)
+            let send_done : effect::Deferred[effect::Exit[Unit]] = effect::Deferred::new()
+            let ack_done : Array[Bool] = [false]
+            let wd = self.sh.rt.fork_quiet_named("hub-send-ack-wd", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+              // timer: release `outgoing` once if a local ws.send acknowledgement never returns.
+              effect::sleep_k(60000, fn(ex : effect::Exit[Unit]) -> Unit {
+                match ex {
+                  effect::Exit::Succeeded(_) if !ack_done[0] => {
+                    release_permit()
+                    let _ = send_done.succeed(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
+                  }
+                  _ => ()
+                }
+                done(effect::Exit::Succeeded(()))
+              })
+            })
+            let _ = self.sh.rt.fork_quiet_named("hub-send-ack", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+              effect::uninterruptible_k(fn(taken : (effect::Exit[shell::Answer]) -> Unit) -> Unit {
+                send_ack.wait_k(taken)
+              }, fn(ack_ex : effect::Exit[shell::Answer]) -> Unit {
+                ack_done[0] = true
+                wd.interrupt()
+                release_permit()
+                let res : effect::Exit[Unit] = match ack_ex {
+                  effect::Exit::Succeeded(_) => effect::Exit::Succeeded(())
+                  effect::Exit::Failed(_) => {
+                    self.write_lost()
+                    effect::Exit::Failed(hub_error(HUB_UNAVAILABLE))
+                  }
+                  effect::Exit::Interrupted => effect::Exit::Interrupted
+                }
+                let _ = send_done.succeed(res)
+                done(effect::Exit::Succeeded(()))
+              })
+            })
+            send_done.wait_k(fn(waited : effect::Exit[effect::Exit[Unit]]) -> Unit {
+              match waited {
+                effect::Exit::Succeeded(inner) => k(inner)
+                effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+                effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+              }
+            })
+          }
+          None => {
+            release_permit()
+            k(effect::Exit::Failed(hub_reset_error(HUB_PROTOCOL_ERROR)))
+          }
+        }
       }
-      None => done(effect::Exit::Failed(hub_reset_error(HUB_PROTOCOL_ERROR)))
+      other => k(other)
     }
-  }, k)
+  })
 }
 
 fn SharedHubLink::reset_stream(self : SharedHubLink, stream : HubStream, code : Int) -> Unit {
@@ -70,7 +172,7 @@ fn SharedHubLink::reset_stream(self : SharedHubLink, stream : HubStream, code : 
         payload: hub_number(code.to_int64(), 2),
       }, fn() -> Bool { true }, fn(ex : effect::Exit[Unit]) -> Unit {
         match ex {
-          effect::Exit::Failed(_) => self.close(HUB_UNAVAILABLE)
+          effect::Exit::Failed(_) => self.write_lost()
           _ => ()
         }
         k(effect::Exit::Succeeded(()))
@@ -150,6 +252,13 @@ fn SharedHubLink::dispatch_binary(self : SharedHubLink, data : Bytes) -> Bool {
   if st.queued_bytes + bytes > 8 * 1024 * 1024 || !st.inbox.try_offer((frame, st.read_granted_total)) {
     self.reject_stream(st, HUB_OVERFLOW)
   } else {
+    if frame.kind == HUB_RES {
+      st.received_head = true
+      let _ = st.head_arrived.succeed(())
+      if self.probe_sent_at >= 0L && st.opened_at >= self.probe_sent_at {
+        self.note_roundtrip(self.sh.rt.now())
+      }
+    }
     st.queued_bytes += bytes
   }
   true
@@ -267,28 +376,51 @@ fn HubRead::body_k(
         if (flags & HUB_FIN) != 0 {
           st.received_fin = true
           k(effect::Exit::Succeeded(()))
-        } else if st.lane == 0 && consumed > 0L {
-          self.link.send_binary_k(HubFrame::{
-            kind: HUB_WIN, flags: 0, sid: st.sid, payload: hub_number(consumed, 4),
-          }, fn() -> Bool {
-            if st.error.is_some() || !self.may_send() {
-              return false
-            }
-            // WIN replenishes the peer's window in decoded bytes.
-            st.read_granted_total += consumed
-            st.read_wire_credit += body.length()
-            true
-          }, fn(sent : effect::Exit[Unit]) -> Unit {
-            match sent {
-              effect::Exit::Succeeded(_) => self.next_k(k)
-              other => k(other)
-            }
-          })
         } else {
+          // Replenish receive credit asynchronously without blocking consumption of already-authorized
+          // frames sitting in `st.inbox` (including DATA + FIN within the initial window).
+          if !st.remote_ended && st.lane == 0 && consumed > 0L {
+            st.pending_win_decoded += consumed
+            st.pending_win_wire += body.length()
+            self.flush_win()
+          }
           self.next_k(k)
         }
       }
     }
+  })
+}
+
+fn HubRead::flush_win(self : HubRead) -> Unit {
+  let st = self.stream
+  if st.win_flushing || st.pending_win_decoded <= 0L || st.remote_ended || st.received_fin || st.error.is_some() {
+    return
+  }
+  st.win_flushing = true
+  let _ = self.link.sh.rt.fork_quiet_named("hub-win-send", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.link.send_binary_made_k(fn() -> Result[HubFrame, effect::EffectError] {
+      let dec = st.pending_win_decoded
+      let wire = st.pending_win_wire
+      st.pending_win_decoded = 0L
+      st.pending_win_wire = 0
+      // WIN replenishes the peer's window in decoded bytes at send time, preserving `granted_at_arrival` checks.
+      st.read_granted_total += dec
+      st.read_wire_credit += wire
+      Ok(HubFrame::{ kind: HUB_WIN, flags: 0, sid: st.sid, payload: hub_number(dec, 4) })
+    }, fn() -> Bool {
+      !st.remote_ended && !st.received_fin && st.error.is_none() && self.may_send() && st.pending_win_decoded > 0L
+    }, fn(sent : effect::Exit[Unit]) -> Unit {
+      st.win_flushing = false
+      let can_continue = match sent {
+        effect::Exit::Succeeded(_) => true
+        effect::Exit::Failed(effect::EffectError::Custom(why)) => why == HUB_TIMEOUT && !self.link.closed
+        _ => false
+      }
+      if can_continue && st.pending_win_decoded > 0L && !st.received_fin && !st.remote_ended && st.error.is_none() && self.may_send() {
+        self.flush_win()
+      }
+      done(effect::Exit::Succeeded(()))
+    })
   })
 }
 
@@ -345,6 +477,7 @@ fn HubRead::next_k(self : HubRead, k : (effect::Exit[Unit]) -> Unit) -> Unit {
         self.link.reject_stream(st, HUB_PROTOCOL_ERROR)
         k(effect::Exit::Failed(hub_reset_error(HUB_PROTOCOL_ERROR)))
       }
+      effect::Exit::Failed(_) if st.remote_ended => k(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
       effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
       effect::Exit::Interrupted => k(effect::Exit::Interrupted)
     }
@@ -370,6 +503,10 @@ fn HubUpload::step_k(self : HubUpload, offset : Int, k : (effect::Exit[Unit]) ->
       return
     }
     None => ()
+  }
+  if st.remote_ended {
+    k(effect::Exit::Succeeded(()))
+    return
   }
   let credit = if st.lane != 0 { HUB_CHUNK } else { st.send_credit }
   if credit == 0 {
@@ -413,99 +550,405 @@ fn SharedHubLink::exchange_k(
   started : Array[Bool],
   may_send : () -> Bool,
   k : (effect::Exit[Unit]) -> Unit,
+  head_timeout_ms : Option[Int] = None,
 ) -> Unit {
   if self.closed || self.next_sid == HUB_U32_MAX {
     k(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
     return
   }
-  if self.online.get(req.workspace + "/" + req.station) != Some(true) {
+  if !self.is_online(req.workspace + "/" + req.station) {
     k(effect::Exit::Failed(hub_reset_error(HUB_STATION_OFFLINE)))
     return
   }
-  let headers : Array[base_codec::Json] = []
-  for pair in req.headers {
-    headers.push(base_codec::json_arr([base_codec::json_str(pair.0), base_codec::json_str(pair.1)]))
-  }
-  let fields = base_codec::json_obj([
-    ("method", base_codec::json_str(req.method_name)),
-    ("path", base_codec::json_str(req.path)),
-    ("headers", base_codec::json_arr(headers)),
-    ("credential", base_codec::json_str(credential)),
-    ("sse", base_codec::json_bool(req.sse)),
-  ])
-  let meta = base_codec::json_stringify(fields)
-  let whole = hub_make_open(req.workspace, req.station, meta, req.body)
-  let all_sent = whole.is_some()
-  let initial = match whole {
-    Some(payload) => payload
-    None => match hub_make_open(req.workspace, req.station, meta, Bytes::new(0)) {
-      Some(payload) => payload
-      None => {
-        k(effect::Exit::Failed(hub_reset_error(HUB_UNSUPPORTED)))
-        return
-      }
-    }
-  }
-  self.next_sid += 1L
   let st = HubStream::{
-    sid: self.next_sid,
+    sid: 0L,
     lane: if req.sse { HUB_SSE_PRIO } else { 0 },
     inbox: effect::Queue::bounded(1024),
+    remote_ended: false,
     error: None,
     queued_bytes: 0,
-    send_credit: HUB_WINDOW - (if all_sent { req.body.length() } else { 0 }),
+    send_credit: HUB_WINDOW,
     read_granted_total: HUB_WINDOW.to_int64(),
     read_decoded_total: 0L,
     read_wire_credit: HUB_WINDOW,
+    pending_win_decoded: 0L,
+    pending_win_wire: 0,
+    win_flushing: false,
     send_wakeup: effect::Deferred::new(),
+    stopped: effect::Deferred::new(),
+    head_arrived: effect::Deferred::new(),
     sent_open: false,
-    sent_fin: all_sent,
+    opened_at: -1L,
+    sent_fin: false,
+    received_head: false,
     received_fin: false,
   }
-  self.streams.set(st.sid, st)
-  let open = HubFrame::{
-    kind: HUB_OPEN, flags: st.lane | (if all_sent { HUB_FIN } else { 0 }), sid: st.sid, payload: initial,
-  }
-  self.send_binary_k(open, fn() -> Bool {
-    if may_send() {
-      started[0] = true
-      st.sent_open = true
-      true
-    } else {
-      false
+  let timed_out : Array[Bool] = [false]
+  let aborted : Array[Bool] = [false]
+  let permit_held : Array[Bool] = [false]
+  let release_permit = fn() -> Unit {
+    if permit_held[0] {
+      permit_held[0] = false
+      self.outgoing.release()
     }
-  }, fn(ex : effect::Exit[Unit]) -> Unit {
-    match ex {
-      effect::Exit::Succeeded(_) => {
-        let upload = if all_sent { None } else {
-          let run = HubUpload::{ link: self, stream: st, body: req.body, may_send: may_send }
-          Some(self.sh.rt.fork_quiet_named("hub-upload", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
-            run.step_k(0, fn(sent : effect::Exit[Unit]) -> Unit {
-              match sent {
-                effect::Exit::Failed(e) => st.stop(e)
+  }
+  let permit_ready : effect::Deferred[effect::Exit[Unit]] = effect::Deferred::new()
+  let write_done : effect::Deferred[effect::Exit[Unit]] = effect::Deferred::new()
+  let open_finished : Array[Bool] = [false]
+  let acquire_fiber_ref : Array[Option[effect::Fiber[Unit]]] = [None]
+  let deadline_ref : Array[Option[effect::Fiber[Unit]]] = [None]
+  let body_timer_ref : Array[Option[effect::Fiber[Unit]]] = [None]
+  let open_stall_ref : Array[Option[effect::Fiber[Unit]]] = [None]
+  let body_timer_gen : Array[Int] = [0]
+  let cancel_open_stall = fn() -> Unit {
+    match open_stall_ref[0] {
+      Some(f) => {
+        open_stall_ref[0] = None
+        f.interrupt()
+      }
+      None => ()
+    }
+  }
+  let cancel_body_timer = fn() -> Unit {
+    cancel_open_stall()
+    body_timer_gen[0] += 1
+    match body_timer_ref[0] {
+      Some(f) => {
+        body_timer_ref[0] = None
+        f.interrupt()
+      }
+      None => ()
+    }
+  }
+  let arm_body_timer = fn() -> Unit {
+    if req.body_idle_ms <= 0 || st.received_fin || st.error.is_some() || st.remote_ended || aborted[0] {
+      return
+    }
+    cancel_body_timer()
+    let my_gen = body_timer_gen[0]
+    let f = self.sh.rt.fork_quiet_named("hub-body-idle", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: bound silence after response head on a finite buffered Hub request.
+      effect::sleep_k(req.body_idle_ms, fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(_) => if body_timer_gen[0] == my_gen && !st.received_fin && st.error.is_none() && !aborted[0] {
+            st.stop(hub_error(if st.remote_ended { HUB_UNAVAILABLE } else { HUB_TIMEOUT }))
+            if open_finished[0] && !st.remote_ended {
+              self.reset_stream(st, HUB_CANCEL)
+            }
+          }
+          _ => ()
+        }
+        done(effect::Exit::Succeeded(()))
+      })
+    })
+    body_timer_ref[0] = Some(f)
+  }
+  let on_head_cancel = fn(code : Int, headers : Array[(String, String)]) -> Bool {
+    match deadline_ref[0] {
+      Some(f) => f.interrupt()
+      None => ()
+    }
+    let keep = on_head(code, headers)
+    if keep {
+      arm_body_timer()
+    }
+    keep
+  }
+  let on_piece_reset = fn(piece : Bytes) -> Bool {
+    if piece.length() > 0 {
+      arm_body_timer()
+    }
+    on_piece(piece)
+  }
+  let read = HubRead::{ link: self, stream: st, may_send: may_send, on_head: on_head_cancel, on_piece: on_piece_reset, headed: false }
+  // (a stream's own deadline for its response head, `hub-wire.ts` `HUB_REQ_TIMEOUT_MS`: started before waiting for the
+  // outgoing write turn so write queueing counts toward the 30 s budget. The timer only signals timeout—the caller's
+  // own fiber always checks cancellation before encoding OPEN and drives cleanup/fallback, while the ws.send fiber
+  // releases `outgoing` independently on delayed write acks.)
+  let deadline = self.sh.rt.fork_quiet_named("hub-head-deadline", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: a deadline for one stream's response head.
+    let eff_head_ms = match head_timeout_ms {
+      Some(ms) => if ms > 0 { ms } else { 1 }
+      None => self.req_timeout_ms
+    }
+    effect::sleep_k(eff_head_ms, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => if !st.received_head && !read.headed && st.error.is_none() && !st.remote_ended && !aborted[0] {
+          timed_out[0] = true
+          st.stop(hub_error(HUB_TIMEOUT))
+          if self.welcomed && !self.closed && self.probe_sent_at < 0L {
+            let now = self.sh.rt.now()
+            self.probe_sent_at = now
+            self.send_probe(now)
+          }
+          if open_finished[0] {
+            self.reset_stream(st, HUB_CANCEL)
+          } else {
+            match acquire_fiber_ref[0] {
+              Some(f) => f.interrupt()
+              None => ()
+            }
+            let _ = permit_ready.succeed(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
+            let _ = write_done.succeed(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
+          }
+        } else if !open_finished[0] && req.body_idle_ms > 0 && st.error.is_none() && !aborted[0] {
+          let stall = self.sh.rt.fork_quiet_named("hub-open-stall", fn(done2 : (effect::Exit[Unit]) -> Unit) -> Unit {
+            // timer: bound a permanently stalled local OPEN write ack even after the station already answered RES.
+            effect::sleep_k(req.body_idle_ms, fn(ex2 : effect::Exit[Unit]) -> Unit {
+              match ex2 {
+                effect::Exit::Succeeded(_) => if !open_finished[0] && st.error.is_none() && !aborted[0] {
+                  timed_out[0] = true
+                  st.stop(hub_error(HUB_TIMEOUT))
+                  let _ = write_done.succeed(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
+                }
                 _ => ()
               }
-              done(sent)
+              done2(effect::Exit::Succeeded(()))
             })
-          }))
+          })
+          open_stall_ref[0] = Some(stall)
         }
-        let read = HubRead::{ link: self, stream: st, may_send: may_send, on_head: on_head, on_piece: on_piece, headed: false }
-        read.next_k(fn(end : effect::Exit[Unit]) -> Unit {
-          self.streams.remove(st.sid)
-          match upload {
-            Some(f) => f.interrupt()
-            None => ()
+        _ => ()
+      }
+      done(effect::Exit::Succeeded(()))
+    })
+  })
+  deadline_ref[0] = Some(deadline)
+  let finish_open_err = fn(other : effect::Exit[Unit]) -> Unit {
+    open_finished[0] = true
+    deadline.interrupt()
+    cancel_body_timer()
+    if st.sid != 0L {
+      self.streams.remove(st.sid)
+    }
+    self.stream_ended()
+    st.inbox.shutdown()
+    self.reset_stream(st, HUB_CANCEL)
+    k(other)
+  }
+  let acquire_fiber = self.sh.rt.fork_quiet_named("hub-open-wait", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.outgoing.acquire_k(fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => {
+          if timed_out[0] || aborted[0] {
+            self.outgoing.release()
+            let _ = permit_ready.succeed(if timed_out[0] { effect::Exit::Failed(hub_error(HUB_TIMEOUT)) } else { effect::Exit::Interrupted })
+          } else {
+            permit_held[0] = true
+            let _ = permit_ready.succeed(effect::Exit::Succeeded(()))
           }
-          if st.error.is_none() && (!st.sent_fin || !st.received_fin) {
-            self.reset_stream(st, HUB_CANCEL)
+        }
+        other => {
+          let _ = permit_ready.succeed(other)
+        }
+      }
+      done(effect::Exit::Succeeded(()))
+    })
+  })
+  acquire_fiber_ref[0] = Some(acquire_fiber)
+  permit_ready.wait_k(fn(waited : effect::Exit[effect::Exit[Unit]]) -> Unit {
+    let perm_ex = match waited {
+      effect::Exit::Succeeded(ex) => ex
+      effect::Exit::Failed(e) => effect::Exit::Failed(e)
+      effect::Exit::Interrupted => {
+        aborted[0] = true
+        acquire_fiber.interrupt()
+        effect::Exit::Interrupted
+      }
+    }
+    match perm_ex {
+      effect::Exit::Succeeded(_) => {
+        if self.closed || self.handle == 0L {
+          release_permit()
+          finish_open_err(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
+          return
+        }
+        if effect::is_interrupted() || aborted[0] || !may_send() {
+          aborted[0] = true
+          release_permit()
+          finish_open_err(effect::Exit::Interrupted)
+          return
+        }
+        if timed_out[0] {
+          release_permit()
+          finish_open_err(effect::Exit::Failed(hub_error(HUB_TIMEOUT)))
+          return
+        }
+        if self.next_sid == HUB_U32_MAX {
+          self.close(HUB_UNAVAILABLE)
+          release_permit()
+          finish_open_err(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
+          return
+        }
+        if !self.is_online(req.workspace + "/" + req.station) {
+          release_permit()
+          finish_open_err(effect::Exit::Failed(hub_reset_error(HUB_STATION_OFFLINE)))
+          return
+        }
+        let headers : Array[base_codec::Json] = []
+        for pair in req.headers_now() {
+          headers.push(base_codec::json_arr([base_codec::json_str(pair.0), base_codec::json_str(pair.1)]))
+        }
+        let fields = base_codec::json_obj([
+          ("method", base_codec::json_str(req.method_name)),
+          ("path", base_codec::json_str(req.path)),
+          ("headers", base_codec::json_arr(headers)),
+          ("credential", base_codec::json_str(credential)),
+          ("sse", base_codec::json_bool(req.sse)),
+        ])
+        let meta = base_codec::json_stringify(fields)
+        let whole = hub_make_open(req.workspace, req.station, meta, req.body)
+        let all_sent = whole.is_some()
+        let initial = match whole {
+          Some(payload) => payload
+          None => match hub_make_open(req.workspace, req.station, meta, Bytes::new(0)) {
+            Some(payload) => payload
+            None => {
+              release_permit()
+              finish_open_err(effect::Exit::Failed(hub_reset_error(HUB_UNSUPPORTED)))
+              return
+            }
           }
-          k(end)
-        })
+        }
+        // Allocate and register the stream ID while holding the exclusive outgoing write permit so
+        // concurrent OPEN frames always leave the socket in strictly increasing stream-ID order.
+        self.next_sid += 1L
+        st.sid = self.next_sid
+        self.streams.set(st.sid, st)
+        if all_sent { st.send_credit -= req.body.length() }
+        st.sent_fin = all_sent
+        started[0] = true
+        st.sent_open = true
+        st.opened_at = self.sh.rt.now()
+        let frame = HubFrame::{ kind: HUB_OPEN, flags: st.lane | (if all_sent { HUB_FIN } else { 0 }), sid: st.sid, payload: initial }
+        match hub_encode(frame) {
+          None => {
+            release_permit()
+            finish_open_err(effect::Exit::Failed(hub_reset_error(HUB_PROTOCOL_ERROR)))
+          }
+          Some(data) => {
+            self.tx_bytes += data.length().to_int64()
+            // Hand OPEN to the shell synchronously in the same indivisible turn as the cancellation
+            // and handle checks above, while awaiting the ack and releasing `outgoing` independently.
+            let send_ack = self.sh.start_ws_send_bytes(self.handle, data)
+            let open_ack_done : Array[Bool] = [false]
+            let open_ack_wd_ref : Array[Option[effect::Fiber[Unit]]] = [None]
+            let _ = self.sh.rt.fork_quiet_named("hub-open-ack", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+              effect::uninterruptible_k(fn(taken : (effect::Exit[shell::Answer]) -> Unit) -> Unit {
+                send_ack.wait_k(taken)
+              }, fn(ack_ex : effect::Exit[shell::Answer]) -> Unit {
+                open_ack_done[0] = true
+                match open_ack_wd_ref[0] {
+                  Some(f) => f.interrupt()
+                  None => ()
+                }
+                release_permit()
+                let send_ex : effect::Exit[Unit] = match ack_ex {
+                  effect::Exit::Succeeded(_) => effect::Exit::Succeeded(())
+                  // (the OPEN not written: the socket is gone, `hub-wire.ts` `#send`'s `hub_down`)
+                  effect::Exit::Failed(_) => {
+                    self.write_lost()
+                    effect::Exit::Failed(hub_error(HUB_UNAVAILABLE))
+                  }
+                  effect::Exit::Interrupted => effect::Exit::Interrupted
+                }
+                let _ = write_done.succeed(send_ex)
+                done(effect::Exit::Succeeded(()))
+              })
+            })
+            let open_stop_watch = self.sh.rt.fork_quiet_named("hub-open-stop", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+              st.stopped.wait_k(fn(ex : effect::Exit[effect::Exit[Unit]]) -> Unit {
+                if !open_finished[0] {
+                  match ex {
+                    effect::Exit::Succeeded(inner) => { let _ = write_done.succeed(inner) }
+                    effect::Exit::Failed(e) => { let _ = write_done.succeed(effect::Exit::Failed(e)) }
+                    effect::Exit::Interrupted => { let _ = write_done.succeed(effect::Exit::Interrupted) }
+                  }
+                }
+                done(effect::Exit::Succeeded(()))
+              })
+            })
+            let open_head_watch = self.sh.rt.fork_quiet_named("hub-open-head", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+              st.head_arrived.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+                match ex {
+                  effect::Exit::Succeeded(_) if !open_finished[0] => {
+                    // The peer already answered this stream, proving OPEN left in order; start reading
+                    // immediately and release `outgoing` once without waiting on a stalled local ack.
+                    let _ = write_done.succeed(effect::Exit::Succeeded(()))
+                  }
+                  _ => ()
+                }
+                done(effect::Exit::Succeeded(()))
+              })
+            })
+            write_done.wait_k(fn(sent_waited : effect::Exit[effect::Exit[Unit]]) -> Unit {
+              open_finished[0] = true
+              open_stop_watch.interrupt()
+              open_head_watch.interrupt()
+              cancel_open_stall()
+              let open_ex = match sent_waited {
+                effect::Exit::Succeeded(ex) => ex
+                effect::Exit::Failed(e) => effect::Exit::Failed(e)
+                effect::Exit::Interrupted => {
+                  aborted[0] = true
+                  effect::Exit::Interrupted
+                }
+              }
+              if !(open_ex is effect::Exit::Interrupted) && (st.received_head || (!timed_out[0] && st.error.is_some())) {
+                // The peer already answered or reset this stream (or open-stall timed it out), proving OPEN
+                // left in order; release `outgoing` once now so subsequent Hub traffic is never blocked.
+                release_permit()
+              } else if !open_ack_done[0] {
+                open_ack_wd_ref[0] = Some(self.sh.rt.fork_quiet_named("hub-open-ack-wd", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+                  // timer: bound a permanently lost local OPEN ack after head-deadline or caller cancellation.
+                  effect::sleep_k(60000, fn(ex : effect::Exit[Unit]) -> Unit {
+                    match ex {
+                      effect::Exit::Succeeded(_) if !open_ack_done[0] => release_permit()
+                      _ => ()
+                    }
+                    done(effect::Exit::Succeeded(()))
+                  })
+                }))
+              }
+              match open_ex {
+                effect::Exit::Succeeded(_) => {
+                  let upload = if st.sent_fin { None } else {
+                    let run = HubUpload::{ link: self, stream: st, body: req.body, may_send: may_send }
+                    Some(self.sh.rt.fork_quiet_named("hub-upload", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+                      run.step_k(0, fn(sent : effect::Exit[Unit]) -> Unit {
+                        match sent {
+                          effect::Exit::Failed(e) if !st.remote_ended => st.stop(e)
+                          _ => ()
+                        }
+                        done(sent)
+                      })
+                    }))
+                  }
+                  read.next_k(fn(end : effect::Exit[Unit]) -> Unit {
+                    deadline.interrupt()
+                    cancel_body_timer()
+                    self.streams.remove(st.sid)
+                    self.stream_ended()
+                    st.inbox.shutdown()
+                    match upload {
+                      Some(f) => f.interrupt()
+                      None => ()
+                    }
+                    if st.error.is_none() && (!st.sent_fin || !st.received_fin) {
+                      self.reset_stream(st, HUB_CANCEL)
+                    }
+                    k(end)
+                  })
+                }
+                other => finish_open_err(other)
+              }
+            })
+          }
+        }
       }
       other => {
-        self.streams.remove(st.sid)
-        self.reset_stream(st, HUB_CANCEL)
-        k(other)
+        release_permit()
+        finish_open_err(other)
       }
     }
   })

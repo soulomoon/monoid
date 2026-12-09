@@ -415,3 +415,21 @@ test("pi_is_named_pi_everywhere_and_thinks_up_to_max_its_model_clamping_it", () 
   assert.deepEqual(available("pi", "deepseek-v4", { dsh: { "deepseek-v4": ["low"] } }), fallback("pi"));
   assert.deepEqual(available("pi", "deepseek-v4", { pi: { "deepseek-v4": ["low", "high"] } }), ["low", "high"]);
 });
+
+test("weixin_thread_addresses_parse_consistently", () => {
+  assert.equal(f.isWeixinChat("o9cq80_abc@im.wechat"), true);
+  assert.equal(f.isWeixinChat("wxid_abc123"), true);
+  assert.equal(f.isWeixinChat("wx_legacy_bad"), false);
+  assert.equal(f.isWeixinChat("bad user@im.wechat"), false);
+  assert.deepEqual(f.splitThread("o9cq80_abc@im.wechat/o9cq80_abc@im.wechat"), ["o9cq80_abc@im.wechat", "o9cq80_abc@im.wechat"]);
+  assert.deepEqual(f.splitThread("o9cq80_abc@im.wechat/o9cq80_abc@im.wechat.wxreg_abc"), ["o9cq80_abc@im.wechat", "o9cq80_abc@im.wechat.wxreg_abc"]);
+  assert.deepEqual(f.splitThread("alice@im.wechat/alice@im.wechat.reg-1"), ["alice@im.wechat", "alice@im.wechat.reg-1"]);
+  assert.deepEqual(f.splitThread("o9cq80_abc@im.wechat/msg.123"), ["o9cq80_abc@im.wechat", "msg.123"]);
+  assert.deepEqual(f.splitThread("wxid_abc123/wxid_abc123"), ["wxid_abc123", "wxid_abc123"]);
+  assert.deepEqual(f.splitThread("wxid_abc123/wxid_abc123.reg-1"), ["wxid_abc123", "wxid_abc123.reg-1"]);
+  assert.equal(f.splitThread("o9cq80_abc@im.wechat/other@im.wechat"), null);
+  assert.equal(f.splitThread("alice@im.wechat/bob@im.wechat.reg-1"), null);
+  assert.equal(f.splitThread("alice@im.wechat/alice@im.wechat."), null);
+  assert.equal(f.splitThread("wxid_abc123/wxid_other999"), null);
+  assert.equal(f.splitThread("wx_legacy_bad/wx_legacy_bad"), null);
+});

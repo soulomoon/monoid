@@ -105,6 +105,7 @@ test "station-marks parity: mark_name, mark_emoji, mark_icon, and normalize_mark
     rename_file: fn(_ : String, _ : String) -> Result[Unit, String] { Ok(()) },
     mkdir_p: fn(_ : String) -> Result[Unit, String] { Ok(()) },
     exists: fn(_ : String) -> Bool { true },
+    with_lock: None,
   }
   let loaded = load_hub_marks(fs, "/tmp")
   match loaded.get("st1") {
@@ -148,4 +149,268 @@ test "station-marks parity: mark_name, mark_emoji, mark_icon, and normalize_mark
     ("at", base_codec::json_int64(0L)),
   ])
   debug_assert(!hub_valid_mark(bad_at), "non-positive at rejected")
+}
+
+fn sm_cloud(me : String, peer : String) -> String {
+  "{\"origin\":\"https://app.still.fail\",\"station\":\"" + me + "\",\"workspace\":\"w1\",\"workspace_name\":\"Team\",\"name\":\"studio\"," +
+  "\"relay_url\":\"" + WR_R1 + "\",\"relay_urls\":[\"" + WR_R1 + "\"],\"stillfail_relays\":[\"" + WR_R1 + "\"]," +
+  "\"grant_keys\":{\"keys\":[]},\"peers\":[{\"id\":\"" + peer + "\",\"name\":\"peer\",\"ips\":[]}],\"revocations\":[]}"
+}
+
+fn sm_plane(me : String, peer : String) -> Plane {
+  wr_plane(sm_cloud(me, peer), key=Some(station_cloud::StationKey::{ seed: Bytes::new(32), id: me }))
+}
+
+fn sm_viewer(role : String) -> Viewer {
+  Viewer::{
+    sub: "ana",
+    email: "ana@example.com",
+    name: "Ana",
+    role: role,
+    workspace: "w1",
+    device: "d1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+}
+
+test "station-marks parity: two stations followMarks peer sync, offline retry backoff, and unknown-method suppression" {
+  let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let a = sm_plane(id_a, id_b)
+  let b = sm_plane(id_b, id_a)
+  let mut off_a = false
+
+  let pump = fn(src : Plane, dst : Plane, now : Int64) -> Unit {
+    for _ in 0..<4 {
+      let sent : Array[(Int64, Result[base_codec::Json, String])] = []
+      src.marks_sync_step_with(now, WR_SECS, fn(ws : String, peer : String, req : base_codec::Json, token : Int64) -> Result[Unit, String] {
+        if peer == id_a && off_a {
+          return Err("station unreachable")
+        }
+        match dst.hub_marks_peer(ws, req, WR_SECS) {
+          Some(res) => {
+            sent.push((token, res))
+            Ok(())
+          }
+          None => Err("unknown method")
+        }
+      })
+      if sent.length() == 0 { break }
+      for item in sent {
+        src.marks_sync_handle_reply(item.0, item.1, now, WR_SECS)
+      }
+    }
+  }
+
+  // A sets its mark -> syncs to B.
+  let (st_a, _) = a.hub_marks_route(sm_viewer("admin"), "PUT", "/station-marks/self", "{\"name\":\"A's\",\"emoji\":\"🦊\",\"icon\":\"\"}")
+  debug_assert(st_a == 200, "A PUT 200")
+  pump(a, b, 1000L)
+  match b.hub.marks.get(id_a) {
+    Some(m) => debug_assert(hub_text(m, "name") == "A's" && hub_text(m, "emoji") == "🦊", "B keeps A's mark")
+    None => panic("B must have A's mark")
+  }
+
+  // B sets its mark -> syncs to A.
+  let (st_b, _) = b.hub_marks_route(sm_viewer("admin"), "PUT", "/station-marks/self", "{\"name\":\"B's\",\"emoji\":\"\",\"icon\":\"glyph:server\"}")
+  debug_assert(st_b == 200, "B PUT 200")
+  pump(b, a, 2000L)
+  match a.hub.marks.get(id_b) {
+    Some(m) => debug_assert(hub_text(m, "name") == "B's" && hub_text(m, "icon") == "glyph:server", "A keeps B's mark")
+    None => panic("A must have B's mark")
+  }
+
+  // A goes offline: B still serves both A and B on GET /station-marks.
+  off_a = true
+  let (st_get, body_get) = b.hub_marks_route(sm_viewer("member"), "GET", "/station-marks", "")
+  debug_assert(st_get == 200 && body_get.contains(id_a) && body_get.contains(id_b), "B serves both marks while A is offline")
+
+  // B mutates while A is offline -> fails and schedules retry backoff.
+  let (st_b2, _) = b.hub_marks_route(sm_viewer("admin"), "PUT", "/station-marks/self", "{\"name\":\"B again\"}")
+  debug_assert(st_b2 == 200, "B second PUT 200")
+  pump(b, a, 3000L)
+  match a.hub.marks.get(id_b) {
+    Some(m) => debug_assert(hub_text(m, "name") == "B's", "A still has old B mark while offline")
+    None => panic("A must still have old B mark")
+  }
+  let rk = marks_sync_key("w1", id_a)
+  debug_assert(b.hub.marks_sync.retries.contains(rk), "retry scheduled after offline failure")
+
+  // Before retry deadline, pump does not retry even after A returns; at deadline, A receives B's new mark.
+  off_a = false
+  pump(b, a, 3000L + MARKS_SYNC_RETRY_MS - 1L)
+  match a.hub.marks.get(id_b) {
+    Some(m) => debug_assert(hub_text(m, "name") == "B's", "does not retry before backoff expires")
+    None => panic("old mark")
+  }
+  pump(b, a, 3000L + MARKS_SYNC_RETRY_MS)
+  match a.hub.marks.get(id_b) {
+    Some(m) => debug_assert(hub_text(m, "name") == "B again", "A receives B again after backoff retry")
+    None => panic("A must have B again")
+  }
+  debug_assert(!b.hub.marks_sync.retries.contains(rk), "retry cleared on success")
+
+  // Older peer returning unknown method: asked once, suppressed until local mark changes.
+  let c = sm_plane(id_a, id_b)
+  let (st_c, _) = c.hub_marks_route(sm_viewer("admin"), "PUT", "/station-marks/self", "{\"name\":\"x\"}")
+  debug_assert(st_c == 200, "C PUT 200")
+  let mut asked = 0
+  let ask_old = fn(now : Int64) -> Unit {
+    let pending : Array[Int64] = []
+    c.marks_sync_step_with(now, WR_SECS, fn(_ws : String, _peer : String, _req : base_codec::Json, token : Int64) -> Result[Unit, String] {
+      asked += 1
+      pending.push(token)
+      Ok(())
+    })
+    for tok in pending {
+      c.marks_sync_handle_reply(tok, Err("unknown method"), now, WR_SECS)
+    }
+  }
+  ask_old(1000L)
+  let was = asked
+  debug_assert(was == 1, "older peer asked once")
+  c.hub.marks_sync.dirty = true
+  ask_old(2000L)
+  debug_assert(asked == was, "not asked again until local record changes")
+}
+
+test "station-marks parity: followMarks syncs local mutation arriving while earlier stationMarks.put is in flight" {
+  let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let a = sm_plane(id_a, id_b)
+  let b = sm_plane(id_b, id_a)
+  let inflight : Array[(Int64, String, base_codec::Json)] = []
+
+  let step_a = fn(now : Int64) -> Unit {
+    a.marks_sync_step_with(now, WR_SECS, fn(ws : String, _peer : String, req : base_codec::Json, token : Int64) -> Result[Unit, String] {
+      inflight.push((token, ws, req))
+      Ok(())
+    })
+  }
+
+  // Complete initial GET pull first so subsequent local mutations issue stationMarks.put.
+  step_a(900L)
+  debug_assert(inflight.length() == 1, "initial stationMarks.get sent")
+  let (tok0, ws0, req0) = inflight[0]
+  inflight.clear()
+  let res0 = match b.hub_marks_peer(ws0, req0, WR_SECS) { Some(r) => r; None => Err("none") }
+  a.marks_sync_handle_reply(tok0, res0, 901L, WR_SECS)
+
+  // First local mutation -> first stationMarks.put is in flight.
+  let (st1, _) = a.hub_marks_route(sm_viewer("admin"), "PUT", "/station-marks/self", "{\"name\":\"first\"}")
+  debug_assert(st1 == 200, "first PUT 200")
+  step_a(1000L)
+  debug_assert(inflight.length() == 1, "first stationMarks.put is in flight")
+
+  // Second local mutation arrives while first put is still in flight.
+  let (st2, _) = a.hub_marks_route(sm_viewer("admin"), "PUT", "/station-marks/self", "{\"name\":\"second\"}")
+  debug_assert(st2 == 200, "second PUT 200")
+  step_a(1001L)
+  debug_assert(inflight.length() == 1, "does not overlap a second put while first is in flight")
+
+  // First put completes -> triggers second put carrying "second".
+  let (tok1, ws1, req1) = inflight[0]
+  inflight.clear()
+  let res1 = match b.hub_marks_peer(ws1, req1, WR_SECS) { Some(r) => r; None => Err("none") }
+  a.marks_sync_handle_reply(tok1, res1, 1002L, WR_SECS)
+  step_a(1002L)
+  debug_assert(inflight.length() == 1, "second stationMarks.put must be sent after in-flight mutation")
+
+  let (tok2, ws2, req2) = inflight[0]
+  inflight.clear()
+  let res2 = match b.hub_marks_peer(ws2, req2, WR_SECS) { Some(r) => r; None => Err("none") }
+  a.marks_sync_handle_reply(tok2, res2, 1003L, WR_SECS)
+  match b.hub.marks.get(id_a) {
+    Some(m) => debug_assert(hub_text(m, "name") == "second", "B converges to second mutation")
+    None => panic("B must have A's second mark")
+  }
+}
+
+test "station-marks parity: roster-ready trigger and stale-restarted A driving alone pulls newer disk mark from B then pushes delta" {
+  let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let a = sm_plane(id_a, id_b)
+  let b = sm_plane(id_b, id_a)
+
+  // A starts with peers_current=false, holding stale B (at=100) and newer A (at=150).
+  // B holds newer B on disk (at=200) and older A (at=100).
+  a.client.store.peers_current = false
+  a.hub.marks.set(id_b, base_codec::json_obj([("name", base_codec::json_str("B-stale")), ("emoji", base_codec::json_str("")), ("icon", base_codec::json_str("")), ("at", base_codec::json_int64(100L))]))
+  a.hub.marks.set(id_a, base_codec::json_obj([("name", base_codec::json_str("A-newer")), ("emoji", base_codec::json_str("")), ("icon", base_codec::json_str("")), ("at", base_codec::json_int64(150L))]))
+  b.hub.marks.set(id_b, base_codec::json_obj([("name", base_codec::json_str("B-newer-on-disk")), ("emoji", base_codec::json_str("🦊")), ("icon", base_codec::json_str("")), ("at", base_codec::json_int64(200L))]))
+  b.hub.marks.set(id_a, base_codec::json_obj([("name", base_codec::json_str("A-old")), ("emoji", base_codec::json_str("")), ("icon", base_codec::json_str("")), ("at", base_codec::json_int64(100L))]))
+
+  let methods : Array[String] = []
+  let put_payloads : Array[base_codec::Json] = []
+  let pump_a_only = fn(now : Int64) -> Unit {
+    for _ in 0..<4 {
+      let sent : Array[(Int64, Result[base_codec::Json, String])] = []
+      a.marks_sync_step_with(now, WR_SECS, fn(ws : String, _peer : String, req : base_codec::Json, token : Int64) -> Result[Unit, String] {
+        let m = hub_text(req, "method")
+        methods.push(m)
+        if m == "stationMarks.put" { put_payloads.push(req) }
+        match b.hub_marks_peer(ws, req, WR_SECS) {
+          Some(res) => { sent.push((token, res)); Ok(()) }
+          None => Err("unknown method")
+        }
+      })
+      if sent.length() == 0 { break }
+      for item in sent { a.marks_sync_handle_reply(item.0, item.1, now, WR_SECS) }
+    }
+  }
+
+  // While peers_current=false, nothing is sent AND dirty must NOT be cleared.
+  pump_a_only(1000L)
+  debug_assert(methods.length() == 0, "no RPC sent before peers_current")
+
+  // Once roster becomes current, driving ONLY A pulls B-newer-on-disk via GET then pushes ONLY A-newer delta via PUT.
+  a.client.store.peers_current = true
+  pump_a_only(2000L)
+  debug_assert(methods.length() == 2 && methods[0] == "stationMarks.get" && methods[1] == "stationMarks.put", "GET-then-PUT sequence")
+  debug_assert(put_payloads.length() == 1, "exactly one delta PUT sent")
+  match base_codec::json_get(put_payloads[0], "marks") {
+    Some(Obj(entries)) => {
+      debug_assert(entries.length() == 1 && entries[0].0 == id_a, "PUT sends only locally newer delta id_a, not id_b")
+    }
+    _ => panic("expected marks object in PUT")
+  }
+  match a.hub.marks.get(id_b) {
+    Some(m) => debug_assert(hub_text(m, "name") == "B-newer-on-disk" && hub_number(m, "at") == 200L, "A recovered newer B mark from disk")
+    None => panic("A must have B-newer-on-disk")
+  }
+  match b.hub.marks.get(id_a) {
+    Some(m) => debug_assert(hub_text(m, "name") == "A-newer" && hub_number(m, "at") == 150L, "B received A-newer delta")
+    None => panic("B must have A-newer")
+  }
+}
+
+test "station-marks parity: restarted A holding stale self at=50 pulls newer self at=100 from B when driving only A" {
+  let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let a = sm_plane(id_a, id_b)
+  let b = sm_plane(id_b, id_a)
+
+  a.hub.marks.set(id_a, base_codec::json_obj([("name", base_codec::json_str("A-stale-50")), ("emoji", base_codec::json_str("")), ("icon", base_codec::json_str("")), ("at", base_codec::json_int64(50L))]))
+  b.hub.marks.set(id_a, base_codec::json_obj([("name", base_codec::json_str("A-newer-100")), ("emoji", base_codec::json_str("⚡")), ("icon", base_codec::json_str("")), ("at", base_codec::json_int64(100L))]))
+
+  let methods : Array[String] = []
+  for _ in 0..<4 {
+    let sent : Array[(Int64, Result[base_codec::Json, String])] = []
+    a.marks_sync_step_with(3000L, WR_SECS, fn(ws : String, _peer : String, req : base_codec::Json, token : Int64) -> Result[Unit, String] {
+      methods.push(hub_text(req, "method"))
+      match b.hub_marks_peer(ws, req, WR_SECS) {
+        Some(res) => { sent.push((token, res)); Ok(()) }
+        None => Err("unknown method")
+      }
+    })
+    if sent.length() == 0 { break }
+    for item in sent { a.marks_sync_handle_reply(item.0, item.1, 3000L, WR_SECS) }
+  }
+  debug_assert(methods.length() == 1 && methods[0] == "stationMarks.get", "GET alone suffices when B already holds newer self mark")
+  match a.hub.marks.get(id_a) {
+    Some(m) => debug_assert(hub_text(m, "name") == "A-newer-100" && hub_number(m, "at") == 100L, "A recovered its own newer mark at=100 from B")
+    None => panic("A must have recovered its own newer mark")
+  }
 }

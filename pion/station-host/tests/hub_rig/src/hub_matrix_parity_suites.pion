@@ -1,0 +1,632 @@
+// Live `host_sessions::run` parity suites closing remaining `hub.test.ts` and `hub-e2e.test.ts` gaps:
+// - `hub-tools-unheard-live`: toolsUnheard 0ms -> 5s backoff -> give_up, cancel on new msg / stop, handover toolsRestarts+toolsRetryMs
+// - `hub-single-session-connects-live`: single-session Slack & Feishu routing, requireMention=false, bind_single to fresh & cross-connect session
+// - `hub-workspace-leave-rejoin-live`: mid-turn WorkspaceLeft suspend (aborted/cut_off, running=1, 0 notices) + WorkspaceBack auto-resume
+// - `hub-warm-evict-real-proc-live`: real `stillfail-runner` + OS child process termination on LRU cap, grace expiry, and running-turn protection
+// - `hub-e2e-dsh-handover-crash-live`: real `host_sessions::run` + `stillfail-runner` DSH handover & crash (no handover.json) adoption + steer-to-end
+
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_sessions"
+import "host_shim"
+import "proc"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+fn hm_pause(ms : Int64) -> Unit {
+  let ch : Channel[Int] = Channel::new(1)
+  let _ = ch.recv_timeout(ms)
+}
+
+fn hm_wait_pid_state(pid : Int, want_alive : Bool, timeout_ms : Int64) -> Bool {
+  let deadline = host_shim::now_ms() + timeout_ms
+  while host_shim::now_ms() < deadline {
+    let alive = station_sys::proc_kill(pid, station_sys::SIG_PROBE, false) == 0
+    if alive == want_alive { return true }
+    hm_pause(20L)
+  }
+  station_sys::proc_kill(pid, station_sys::SIG_PROBE, false) == 0 == want_alive
+}
+
+fn hm_read_pid_file(path : String, timeout_ms : Int64) -> Int {
+  let deadline = host_shim::now_ms() + timeout_ms
+  while host_shim::now_ms() < deadline {
+    match station_sys::read_file_strict(path) {
+      Ok(b) => {
+        let s = b.to_string().trim()
+        if s != "" {
+          match base_codec::json_parse(s) {
+            Ok(Num(n, _)) if n > 1.0 => return n.to_int()
+            _ => ()
+          }
+        }
+      }
+      Err(_) => ()
+    }
+    hm_pause(20L)
+  }
+  panic("timeout reading pid from " + path)
+}
+
+fn hm_wait_file_contains(path : String, needle : String, timeout_ms : Int64) -> String {
+  let deadline = host_shim::now_ms() + timeout_ms
+  while host_shim::now_ms() < deadline {
+    match station_sys::read_file_strict(path) {
+      Ok(b) => {
+        let s = b.to_string()
+        if s.contains(needle) { return s }
+      }
+      Err(_) => ()
+    }
+    hm_pause(20L)
+  }
+  panic("timeout waiting for " + needle + " in " + path)
+}
+
+fn hm_wait_turn_count(rig : HubTestRig, key : String, want : Int, timeout_ms : Int64) -> Unit {
+  let deadline = host_shim::now_ms() + timeout_ms
+  while host_shim::now_ms() < deadline {
+    if hps_count_turns(rig, key) >= want && !rig.is_running(key) { return }
+    hm_pause(20L)
+  }
+  panic("timeout waiting for " + want.to_string() + " settled turns for " + key + " (have " + hps_count_turns(rig, key).to_string() + ")")
+}
+
+fn hm_turn_outcomes(rig : HubTestRig, key : String) -> Array[String] {
+  let db = rig.db()
+  let out : Array[String] = []
+  match db.all("SELECT outcome FROM turns WHERE session_key=?1 ORDER BY started_at ASC, rowid ASC", [base_codec::json_str(key)]) {
+    Ok(rows) => {
+      for r in rows {
+        match sql_db::row_val(r, "outcome") { Str(s) => out.push(s); _ => out.push("") }
+      }
+    }
+    Err(e) => panic("hm_turn_outcomes: " + e.message)
+  }
+  db.close()
+  out
+}
+
+fn hm_no_turn_arrives(rig : HubTestRig, ms : Int64) -> Bool {
+  match rig.turns_ch.recv_timeout(ms) {
+    Ok(Some(_)) => false
+    _ => true
+  }
+}
+
+fn suite_hub_tools_unheard_live(w : World) -> Unit {
+  // Case 1: 1st unheard -> 0ms TOOLS_LOST; 2nd -> 5s backoff (4999ms none, +1ms TOOLS_LOST); 3rd -> give up + fallback; new msg -> fresh turn.
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="tu-1")
+    rig_assert(rig.send_message(tid, "hello unheard").status == 200, "say tu-1")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    let _ = rig.box.send(host_sessions::Request::Answer(key, t1.turn, "no tools 1"))
+    host_sessions::wake()
+    t1.complete()
+
+    // 1st unheard restarts immediately with TOOLS_LOST.
+    let t2 = rig.wait_turn()
+    rig_assert(t2.key == key && t2.prompt.contains(station_drivers::TOOLS_LOST), "1st unheard -> immediate TOOLS_LOST: " + t2.prompt)
+    t2.mark_written()
+    t2.complete()
+    rig.wait_idle(key)
+
+    // 2nd unheard waits 5000ms before starting 3rd attempt.
+    rig.clock.advance(4999L)
+    host_sessions::wake()
+    rig_assert(hm_no_turn_arrives(rig, 120L), "must not start 3rd attempt before 5000ms")
+
+    rig.clock.advance(1L)
+    host_sessions::wake()
+    let t3 = rig.wait_turn()
+    rig_assert(t3.key == key && t3.prompt.contains(station_drivers::TOOLS_LOST), "2nd unheard -> 5s backoff -> TOOLS_LOST: " + t3.prompt)
+    t3.mark_written()
+    t3.complete()
+    rig.wait_idle(key)
+
+    // 3rd unheard gave up and forwarded fallback reply.
+    let texts = rig.entries_texts(tid)
+    let joined = texts.join("\n")
+    rig_assert(joined.contains("no tools 1"), "3rd unheard forwarded fallback reply: " + joined)
+
+    // New user message starts a fresh turn (#4) cleanly.
+    rig_assert(rig.send_message(tid, "try again").status == 200, "new msg after give_up")
+    let t4 = rig.wait_turn()
+    rig_assert(t4.prompt.contains("try again"), "fresh turn after give_up")
+    t4.mark_written()
+    let _ = rig.mcp_ok(t4.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("recovered"))]))
+    t4.complete()
+    rig.wait_idle(key)
+    rig.close()
+  })
+
+  // Case 2: new user message during 5s backoff cancels the backoff timer.
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="tu-2")
+    rig_assert(rig.send_message(tid, "start 2").status == 200, "say tu-2")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    t1.complete()
+    let t2 = rig.wait_turn()
+    t2.mark_written()
+    t2.complete()
+    rig.wait_idle(key)
+
+    rig_assert(rig.send_message(tid, "new input during backoff").status == 200, "new input cancels backoff")
+    let t3 = rig.wait_turn()
+    rig_assert(t3.prompt.contains("new input during backoff"), "t3 got new input")
+    t3.mark_written()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("handled"))]))
+    t3.complete()
+    rig.wait_idle(key)
+
+    rig.clock.advance(10000L)
+    host_sessions::wake()
+    rig_assert(hm_no_turn_arrives(rig, 120L), "backoff timer cancelled by new message")
+    rig.close()
+  })
+
+  // Case 3: Stop during 5s backoff cancels the backoff timer.
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="tu-3")
+    rig_assert(rig.send_message(tid, "start 3").status == 200, "say tu-3")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    t1.complete()
+    let t2 = rig.wait_turn()
+    t2.mark_written()
+    t2.complete()
+    rig.wait_idle(key)
+
+    let (st_stop, _) = rig.member_req("POST", "/sessions/" + key + "/stop", "")
+    rig_assert(st_stop == 200, "stop during backoff 200")
+    rig.clock.advance(10000L)
+    host_sessions::wake()
+    rig_assert(hm_no_turn_arrives(rig, 120L), "backoff timer cancelled by stop")
+    rig.close()
+  })
+
+  // Case 4: handover during 5s backoff writes toolsRestarts=2 & toolsRetryMs=3000; Station 2 resumes at exact remaining delay.
+  scope(w, fn(s : Scope) -> Unit {
+    let rig1 = HubTestRig::start(w, s, initial_wall_ms=1700000000000L, initial_mono_ms=10000L)
+    let data = rig1.data
+    let (key, tid) = rig1.open_chat(runtime="claude", title="tu-4")
+    rig_assert(rig1.send_message(tid, "start 4").status == 200, "say tu-4")
+    let t1 = rig1.wait_turn()
+    t1.mark_written()
+    t1.complete()
+    let t2 = rig1.wait_turn()
+    t2.mark_written()
+    t2.complete()
+    rig1.wait_idle(key)
+
+    rig1.clock.advance(2000L)
+    host_sessions::wake()
+    rig1.stop_keep_dir()
+
+    let ho_raw = match station_sys::read_file_strict(data + "/run/handover.json") {
+      Ok(b) => b.to_string()
+      Err(_) => panic("handover.json missing after station 1 close")
+    }
+    rig_assert(ho_raw.contains("\"toolsRestarts\":2") && ho_raw.contains("\"toolsRetryMs\":3000"), "handover carries toolsRestarts=2 and toolsRetryMs=3000: " + ho_raw)
+
+    let rig2 = HubTestRig::start_in_dir(w, s, data, initial_wall_ms=1700000002000L, initial_mono_ms=50000L)
+    rig2.clock.advance(2999L)
+    host_sessions::wake()
+    rig_assert(hm_no_turn_arrives(rig2, 120L), "station 2 must not fire before remaining 3000ms")
+
+    rig2.clock.advance(1L)
+    host_sessions::wake()
+    let t3 = rig2.wait_turn()
+    rig_assert(t3.key == key && t3.prompt.contains(station_drivers::TOOLS_LOST), "station 2 resumed TOOLS_LOST at exact 3000ms")
+    t3.mark_written()
+    let _ = rig2.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("resumed after handover"))]))
+    t3.complete()
+    rig2.wait_idle(key)
+    rig2.close()
+  })
+}
+
+fn suite_hub_single_session_connects_live(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    rig_install_counts(rig)
+    let cfg_path = rig.data + "/config.json"
+    let base_cfg = match station_sys::read_file_strict(cfg_path) { Ok(b) => b.to_string(); Err(_) => panic("read config") }
+    let cfg_fs = match base_codec::json_parse(base_cfg) { Ok(Obj(fs)) => fs; _ => panic("parse config") }
+    let connects_arr = base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("cl")),
+        ("enabled", base_codec::json_bool(true)),
+        ("kind", base_codec::json_str("slack")),
+        ("mode", base_codec::json_str("multi-session")),
+        ("requireMention", base_codec::json_bool(true)),
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("profile", base_codec::json_str("cc"))])),
+      ]),
+      base_codec::json_obj([
+        ("id", base_codec::json_str("team")),
+        ("enabled", base_codec::json_bool(true)),
+        ("kind", base_codec::json_str("slack")),
+        ("mode", base_codec::json_str("single-session")),
+        ("requireMention", base_codec::json_bool(true)),
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("profile", base_codec::json_str("cc"))])),
+      ]),
+      base_codec::json_obj([
+        ("id", base_codec::json_str("team-open")),
+        ("enabled", base_codec::json_bool(true)),
+        ("kind", base_codec::json_str("slack")),
+        ("mode", base_codec::json_str("single-session")),
+        ("requireMention", base_codec::json_bool(false)),
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("profile", base_codec::json_str("cc"))])),
+      ]),
+      base_codec::json_obj([
+        ("id", base_codec::json_str("fs-single")),
+        ("enabled", base_codec::json_bool(true)),
+        ("kind", base_codec::json_str("feishu")),
+        ("mode", base_codec::json_str("single-session")),
+        ("requireMention", base_codec::json_bool(false)),
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("profile", base_codec::json_str("cc"))])),
+      ]),
+    ])
+    base_codec::json_obj_set(cfg_fs, "connects", connects_arr)
+    rig_assert(station_sys::write_file_atomic(cfg_path, base_codec::json_stringify(base_codec::json_obj(cfg_fs)).to_bytes()), "write connects config")
+
+    // 1) Single-session Slack connect gathers C1 & C2 into 1 scope='all' session, ignores unmentioned C2 chatter, steers follow-up in C1.
+    rig.send_connect_inbound(mk_slack_inbound("team", "slack:T1", "C1", "1700000001.000100", "1700000001.000100", "U1", "<@UTEAM> build A"))
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    let bound_key = t1.key
+    rig_assert(rig.session_field(bound_key, "scope") == "all", "single-session scope is all")
+
+    // Unmentioned chatter on C2 is ignored; mentioned message on C2 steers into the same session.
+    rig.send_connect_inbound(mk_slack_inbound("team", "slack:T1", "C2", "1700000002.000100", "1700000002.000100", "U1", "unrelated chatter", is_mention=false))
+    rig.send_connect_inbound(mk_slack_inbound("team", "slack:T1", "C2", "1700000003.000100", "1700000003.000100", "U1", "<@UTEAM> build B", is_mention=true))
+    let st1 = match t1.take_steer(w) { Some(s) => s; None => panic("expected steer for C2 build B") }
+    rig_assert(st1.contains("build B") && !st1.contains("unrelated chatter"), "steer carried build B without unrelated chatter: " + st1)
+    t1.mark_written()
+    t1.mark_read()
+
+    // Follow-up reply in C1 needs no mention and steers into the same session.
+    rig.send_connect_inbound(mk_slack_inbound("team", "slack:T1", "C1", "1700000001.000100", "1700000004.000100", "U1", "and tests too", is_mention=false))
+    let st2 = match t1.take_steer(w) { Some(s) => s; None => panic("expected steer for C1 follow-up") }
+    rig_assert(st2.contains("and tests too"), "C1 follow-up steered without mention")
+    t1.mark_written()
+    t1.mark_read()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("A and B done"))]))
+    t1.complete()
+    rig.wait_idle(bound_key)
+
+    // 2) Single-session Slack & Feishu connects with requireMention=false hear unmentioned messages.
+    rig.send_connect_inbound(mk_slack_inbound("team-open", "slack:T1", "C3", "1700000005.000100", "1700000005.000100", "U1", "anyone around?", is_mention=false))
+    let to1 = rig.wait_turn()
+    rig_assert(to1.prompt.contains("anyone around?"), "team-open requireMention=false heard unmentioned Slack msg")
+    to1.mark_written()
+    let _ = rig.mcp_ok(to1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    to1.complete()
+    rig.wait_idle(to1.key)
+
+    rig.send_connect_inbound(mk_slack_inbound("fs-single", "feishu:A1", "oc_1", "om_1", "om_1", "ou_1", "feishu no mention", is_mention=false, kind="feishu"))
+    let fs1 = rig.wait_turn()
+    rig_assert(fs1.prompt.contains("feishu no mention"), "fs-single requireMention=false heard unmentioned Feishu msg")
+    fs1.mark_written()
+    let _ = rig.mcp_ok(fs1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    fs1.complete()
+    rig.wait_idle(fs1.key)
+
+    // 3) bind_single to a fresh titled session AND to an existing session started by another connect (`cl`).
+    let bind_fresh = rig.http(host_sessions::Command::Connects("POST", "/connects/team/session", "", "en", "{\"title\":\"OnCall\"}"))
+    rig_assert(bind_fresh.status == 200 && bind_fresh.body.contains("\"session\""), "bind fresh 200: " + bind_fresh.body)
+    let fresh_key = match base_codec::json_parse(bind_fresh.body) {
+      Ok(j) => match base_codec::json_get(j, "session") { Some(Str(v)) => v; _ => "" }
+      _ => ""
+    }
+    rig_assert(fresh_key != "" && fresh_key != bound_key, "fresh binding differs from old")
+    rig_assert(rig.session_field(fresh_key, "title") == "OnCall", "fresh session title OnCall")
+
+    // Multi-session `cl` starts its own session; rebind `team` to `cl`'s session -> `team` C7 routes into `cl`'s session!
+    rig.send_connect_inbound(mk_slack_inbound("cl", "slack:T1", "C5", "1700000006.000100", "1700000006.000100", "U1", "<@UBOT> from cl"))
+    let tcl = rig.wait_turn()
+    let cl_key = tcl.key
+    tcl.mark_written()
+    let _ = rig.mcp_ok(tcl.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("cl ok"))]))
+    tcl.complete()
+    rig.wait_idle(cl_key)
+
+    let bind_cl = rig.http(host_sessions::Command::Connects("POST", "/connects/team/session", "", "en", "{\"session\":\"" + cl_key + "\"}"))
+    rig_assert(bind_cl.status == 200, "bind team to cl_key 200: " + bind_cl.body)
+    rig.send_connect_inbound(mk_slack_inbound("team", "slack:T1", "C7", "1700000007.000100", "1700000007.000100", "U1", "<@UTEAM> via team"))
+    let t_via = rig.wait_turn()
+    rig_assert(t_via.key == cl_key && t_via.prompt.contains("via team"), "rebound team routed C7 into cl_key: got " + t_via.key)
+    t_via.mark_written()
+    let _ = rig.mcp_ok(t_via.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("via team ok"))]))
+    t_via.complete()
+    rig.wait_idle(cl_key)
+
+    // Non-single-session connect rejects bind.
+    let bind_bad = rig.http(host_sessions::Command::Connects("POST", "/connects/cl/session", "", "en", "{}"))
+    rig_assert(bind_bad.status >= 400 && bind_bad.body.contains("not single-session"), "cl bind rejected: " + bind_bad.body)
+    rig.close()
+  })
+}
+
+fn suite_hub_workspace_leave_rejoin_live(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let init_db = rig.db()
+    rig_assert(host_sessions::read_indexes(init_db).is_ok(), "read_indexes for workspace_activity")
+    init_db.close()
+    rig_assert(station_sys::mkdir_p(rig.data + "/mesh"), "mkdir mesh")
+    let cloud_both = base_codec::json_stringify(base_codec::json_obj([
+      ("workspace", base_codec::json_str("ws")),
+      ("station", base_codec::json_str("st-1")),
+      ("joined", base_codec::json_arr([base_codec::json_obj([("workspace", base_codec::json_str("ws2"))])])),
+    ]))
+    rig_assert(station_sys::write_file_atomic(rig.data + "/mesh/cloud.json", cloud_both.to_bytes()), "write cloud.json both")
+
+    let (key, tid) = rig.open_chat(runtime="claude", title="ws-rejoin")
+    let db_ws = rig.db()
+    rig_assert(db_ws.run("UPDATE sessions SET ws='ws2' WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "set session ws2")
+    db_ws.close()
+
+    rig_assert(rig.send_message(tid, "work in ws2").status == 200, "say in ws2")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+
+    // Leave ws2 mid-turn -> cancels running turn, records aborted/cut_off, keeps running=1, 0 failure notices.
+    rig_assert(rig.box.send(host_sessions::Request::WorkspaceLeft("ws2")), "send WorkspaceLeft")
+    host_sessions::wake()
+    let deadline = host_shim::now_ms() + 5000L
+    while !t1.is_stopped() && host_shim::now_ms() < deadline { hm_pause(10L) }
+    rig_assert(t1.is_stopped(), "WorkspaceLeft cancelled active turn")
+    t1.fail("agent stopped")
+
+    // Wait until turn 1 ends in DB with aborted / cut_off and sessions.running stays 1.
+    let d2 = host_shim::now_ms() + 5000L
+    let mut suspended_ok = false
+    while host_shim::now_ms() < d2 {
+      let db = rig.db()
+      let row = db.first("SELECT outcome, detail, ended_at FROM turns WHERE id=?1", [base_codec::json_str(t1.turn)])
+      let srow = db.first("SELECT running FROM sessions WHERE key=?1", [base_codec::json_str(key)])
+      db.close()
+      match (row, srow) {
+        (Ok(Some(tr)), Ok(Some(sr))) => {
+          let ended = !(sql_db::row_val(tr, "ended_at") is Null)
+          let out = match sql_db::row_val(tr, "outcome") { Str(v) => v; _ => "" }
+          let det = match sql_db::row_val(tr, "detail") { Str(v) => v; _ => "" }
+          let running = match sql_db::row_val(sr, "running") { Num(n, _) => n != 0.0; _ => false }
+          if ended && out == "aborted" && det.contains("left its workspace") && running {
+            suspended_ok = true
+            break
+          }
+        }
+        _ => ()
+      }
+      hm_pause(15L)
+    }
+    rig_assert(suspended_ok, "WorkspaceLeft ended turn aborted/cut_off while keeping running=1")
+
+    let db_n = rig.db()
+    let notices_cnt = match db_n.first("SELECT COUNT(*) AS c FROM entries WHERE thread=?1 AND author_kind='station'", [base_codec::json_str(tid)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => -1 }
+      _ => -1
+    }
+    db_n.close()
+    rig_assert(notices_cnt == 0, "WorkspaceLeft emitted 0 failure notices, got " + notices_cnt.to_string())
+
+    // Rejoin ws2 -> WorkspaceBack automatically resumes the suspended session with RESUME_AFTER_RESTART!
+    rig_assert(rig.box.send(host_sessions::Request::WorkspaceBack("ws2")), "send WorkspaceBack")
+    host_sessions::wake()
+    let t2 = rig.wait_turn()
+    rig_assert(t2.key == key && t2.prompt.contains(station_drivers::RESUME_AFTER_RESTART), "WorkspaceBack resumed turn with RESUME_AFTER_RESTART: " + t2.prompt)
+    t2.mark_written()
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("resumed after rejoin"))]))
+    t2.complete()
+    rig.wait_idle(key)
+    rig.close()
+  })
+}
+
+fn hm_write_fake_dsh(bin_dir : String, state_dir : String) -> Unit {
+  let script =
+  "#!/bin/sh\n" +
+  "echo $$ >> '" + state_dir + "/pids.log'\n" +
+  "while IFS= read -r line; do\n" +
+  "  id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"op\":\"open\"'*)\n" +
+  "      printf '{\"id\":\"%s\",\"session\":\"dsh-%s\"}\\n' \"$id\" \"$$\"\n" +
+  "      ;;\n" +
+  "    *'\"op\":\"prompt\"'*)\n" +
+  "      printf '{\"id\":\"%s\"}\\n' \"$id\"\n" +
+  "      printf '{\"ev\":\"event\",\"type\":\"turn/start\",\"data\":{}}\\n'\n" +
+  "      case \"$line\" in\n" +
+  "        *'test-hold'*)\n" +
+  "          printf '{\"ev\":\"event\",\"type\":\"text\",\"data\":{\"text\":\"holding\"}}\\n'\n" +
+  "          echo $$ > '" + state_dir + "/held.pid'\n" +
+  "          echo holding > '" + state_dir + "/holding.flag'\n" +
+  "          ;;\n" +
+  "        *'pid-tag:'*)\n" +
+  "          tag=$(printf '%s\\n' \"$line\" | sed -n 's/.*pid-tag:\\([a-z0-9_-]*\\).*/\\1/p')\n" +
+  "          echo $$ > '" + state_dir + "/pid-'\"$tag\"'.txt'\n" +
+  "          while [ ! -f '" + state_dir + "/release-'\"$tag\"'.flag' ]; do sleep 0.02; done\n" +
+  "          printf '{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":{\"reason\":\"stop\"}}\\n'\n" +
+  "          ;;\n" +
+  "        *)\n" +
+  "          printf '{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":{\"reason\":\"stop\"}}\\n'\n" +
+  "          ;;\n" +
+  "      esac\n" +
+  "      ;;\n" +
+  "    *'\"op\":\"steer\"'*)\n" +
+  "      printf '{\"id\":\"%s\"}\\n' \"$id\"\n" +
+  "      printf 'steer:%s\\n' \"$line\" >> '" + state_dir + "/steers.log'\n" +
+  "      printf '{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":{\"reason\":\"stop\"}}\\n'\n" +
+  "      ;;\n" +
+  "    *)\n" +
+  "      if [ -n \"$id\" ]; then printf '{\"id\":\"%s\"}\\n' \"$id\"; fi\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+  rig_assert(station_sys::write_file_mode(bin_dir + "/dsh", script.to_bytes(), 493, false), "write fake dsh")
+}
+
+fn hm_dsh_config(data : String, bin_dir : String, max_warm : Int, warm_minutes : Double, max_nudges : Int) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws")),
+    ("workspaces", base_codec::json_arr([base_codec::json_str("ws")])),
+    ("language", base_codec::json_str("en")),
+    ("askToName", base_codec::json_bool(false)),
+    ("maxNudges", base_codec::json_int(max_nudges)),
+    ("maxWarmClaude", base_codec::json_int(max_warm)),
+    ("warmMinutes", base_codec::json_num(warm_minutes)),
+    ("autoArchiveKeep", base_codec::json_int(0)),
+    ("telemetry", base_codec::json_obj([("traces", base_codec::json_bool(false))])),
+    ("profiles", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("pd")),
+        ("runtime", base_codec::json_str("dsh")),
+        ("home", base_codec::json_str(data + "/homes/pd")),
+        ("env", base_codec::json_obj([("PATH", base_codec::json_str(bin_dir + ":/usr/bin:/bin"))])),
+      ]),
+    ])),
+  ]))
+}
+
+fn hm_init_dsh_dir(data : String, max_warm : Int, warm_minutes : Double, max_nudges : Int) -> String {
+  let bin_dir = data + "/bin"
+  let state_dir = data + "/state"
+  rig_assert(station_sys::mkdir_p(bin_dir) && station_sys::mkdir_p(state_dir) && station_sys::mkdir_p(data + "/mesh"), "mkdir dsh dirs")
+  hm_write_fake_dsh(bin_dir, state_dir)
+  let cfg = hm_dsh_config(data, bin_dir, max_warm, warm_minutes, max_nudges)
+  rig_assert(station_sys::write_file_atomic(data + "/config.json", cfg.to_bytes()), "write dsh config")
+  let cloud = base_codec::json_stringify(base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws")),
+    ("station", base_codec::json_str("st-1")),
+  ]))
+  rig_assert(station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud.to_bytes()), "write dsh cloud.json")
+  let init_db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  rig_assert(station_store::init_schema(init_db, now_ms=1700000000000L).is_ok(), "init schema")
+  init_db.close()
+  state_dir
+}
+
+fn suite_hub_warm_evict_real_proc_live(w : World) -> Unit {
+  if station_sys::os_name() == "win32" { return }
+  // Case A: maxWarmClaude=1, warmMinutes=0 -> 2nd idle session evicts 1st session's real OS child process!
+  scope(w, fn(s : Scope) -> Unit {
+    let data = "/tmp/hr-wev-" + host_shim::pid().to_string() + "-" + host_shim::now_ms().to_string()
+    let state_dir = hm_init_dsh_dir(data, 1, 0.0, 0)
+
+    let rig = HubTestRig::start_in_dir(w, s, data, real_runners=true)
+    let (k1, tid1) = rig.open_chat(runtime="dsh", title="wev-1")
+    let (k2, tid2) = rig.open_chat(runtime="dsh", title="wev-2")
+    rig_assert(rig.send_message(tid1, "pid-tag:s1").status == 200, "say s1")
+    let pid1 = hm_read_pid_file(state_dir + "/pid-s1.txt", 10000L)
+    let _ = rig.mcp_ok(rig.session_field(k1, "token"), "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("s1 ok"))]))
+    rig_assert(station_sys::write_file_atomic(state_dir + "/release-s1.flag", "go".to_bytes()), "release s1")
+    hm_wait_turn_count(rig, k1, 1, 10000L)
+    rig_assert(hm_wait_pid_state(pid1, true, 1000L), "s1 real OS process alive while within warm limit")
+
+    rig.clock.advance(100L)
+    host_sessions::wake()
+    rig_assert(rig.send_message(tid2, "pid-tag:s2").status == 200, "say s2")
+    let pid2 = hm_read_pid_file(state_dir + "/pid-s2.txt", 10000L)
+    let _ = rig.mcp_ok(rig.session_field(k2, "token"), "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("s2 ok"))]))
+    rig_assert(station_sys::write_file_atomic(state_dir + "/release-s2.flag", "go".to_bytes()), "release s2")
+    hm_wait_turn_count(rig, k2, 1, 10000L)
+    rig_assert(hm_wait_pid_state(pid1, false, 10000L), "oldest idle real OS process pid1 terminated on LRU eviction")
+    rig_assert(hm_wait_pid_state(pid2, true, 1000L), "newer idle real OS process pid2 kept warm")
+    rig.close()
+  })
+
+  // Case B: maxWarmClaude=1, warmMinutes=0.05 (3000ms grace) -> real OS process evicted at grace deadline, not before.
+  scope(w, fn(s : Scope) -> Unit {
+    let data = "/tmp/hr-wgr-" + host_shim::pid().to_string() + "-" + host_shim::now_ms().to_string()
+    let state_dir = hm_init_dsh_dir(data, 1, 0.05, 0)
+
+    let rig = HubTestRig::start_in_dir(w, s, data, real_runners=true)
+    let (k1, tid1) = rig.open_chat(runtime="dsh", title="wgr-1")
+    rig_assert(rig.send_message(tid1, "pid-tag:g1").status == 200, "say g1")
+    let pid1 = hm_read_pid_file(state_dir + "/pid-g1.txt", 10000L)
+    let _ = rig.mcp_ok(rig.session_field(k1, "token"), "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("g1 ok"))]))
+    rig_assert(station_sys::write_file_atomic(state_dir + "/release-g1.flag", "go".to_bytes()), "release g1")
+    hm_wait_turn_count(rig, k1, 1, 10000L)
+    rig.clock.advance(2999L)
+    host_sessions::wake()
+    hm_pause(80L)
+    rig_assert(hm_wait_pid_state(pid1, true, 500L), "real OS process alive before 3000ms grace")
+    rig.clock.advance(5L)
+    host_sessions::wake()
+    rig_assert(hm_wait_pid_state(pid1, false, 10000L), "real OS process terminated after 3000ms grace")
+    rig.close()
+  })
+
+  // Case C: maxWarmClaude=0, warmMinutes=0 -> running turn is NEVER evicted while active!
+  scope(w, fn(s : Scope) -> Unit {
+    let data = "/tmp/hr-wrun-" + host_shim::pid().to_string() + "-" + host_shim::now_ms().to_string()
+    let state_dir = hm_init_dsh_dir(data, 0, 0.0, 0)
+
+    let rig = HubTestRig::start_in_dir(w, s, data, real_runners=true)
+    let (k1, tid1) = rig.open_chat(runtime="dsh", title="wrun-1")
+    rig_assert(rig.send_message(tid1, "test-hold").status == 200, "say test-hold")
+    let pid1 = hm_read_pid_file(state_dir + "/held.pid", 10000L)
+    let _ = hm_wait_file_contains(state_dir + "/holding.flag", "holding", 10000L)
+    let _ = rig.mcp_ok(rig.session_field(k1, "token"), "chat_list", base_codec::json_obj([]))
+    rig.clock.advance(60000L)
+    host_sessions::wake()
+    hm_pause(100L)
+    rig_assert(hm_wait_pid_state(pid1, true, 500L), "running turn process is never evicted")
+    rig_assert(rig.send_message(tid1, "go on").status == 200, "steer to end")
+    hm_wait_turn_count(rig, k1, 1, 10000L)
+    rig_assert(hm_wait_pid_state(pid1, false, 10000L), "after turn ends with maxWarmClaude=0, process is evicted")
+    rig.close()
+  })
+}
+
+fn suite_hub_e2e_dsh_handover_crash_live(w : World) -> Unit {
+  if station_sys::os_name() == "win32" { return }
+  for crashed in [false, true] {
+    scope(w, fn(s : Scope) -> Unit {
+      let tag = if crashed { "crash" } else { "ho" }
+      let data = "/tmp/hr-dsh-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::now_ms().to_string()
+      let state_dir = hm_init_dsh_dir(data, 4, 30.0, 1)
+
+      let rig1 = HubTestRig::start_in_dir(w, s, data, real_runners=true)
+      let (key, tid) = rig1.open_chat(runtime="dsh", title="dsh-" + tag)
+      rig_assert(rig1.send_message(tid, "test-hold").status == 200, "say test-hold")
+      let pid1 = hm_read_pid_file(state_dir + "/held.pid", 10000L)
+      let _ = hm_wait_file_contains(state_dir + "/holding.flag", "holding", 10000L)
+      let _ = rig1.mcp_ok(rig1.session_field(key, "token"), "chat_list", base_codec::json_obj([]))
+      // Wait until Station 1 has acknowledged delivery and recorded runtime_session_id.
+      let d_wait = host_shim::now_ms() + 10000L
+      while host_shim::now_ms() < d_wait {
+        if rig1.session_field(key, "runtime_session_id") != "" && hps_count_pending_deliveries(rig1, key) == 0 { break }
+        hm_pause(20L)
+      }
+      rig_assert(rig1.is_running(key), "station 1 running before " + tag)
+      rig1.stop_keep_dir()
+      rig_assert(hm_wait_pid_state(pid1, true, 1000L), "real dsh process survived station 1 stop (" + tag + ")")
+      if crashed {
+        let _ = fs_remove(w, data + "/run/handover.json")
+      }
+
+      // Station 2 starts on the same data dir and adopts the live runner + running turn!
+      let rig2 = HubTestRig::start_in_dir(w, s, data, real_runners=true)
+      rig_assert(rig2.is_running(key), "station 2 adopted running dsh turn (" + tag + ")")
+      rig_assert(hm_wait_pid_state(pid1, true, 1000L), "same dsh PID still alive after station 2 adoption (" + tag + ")")
+      rig_assert(rig2.send_message(tid, "go on").status == 200, "steer go on into adopted dsh turn")
+      let _ = hm_wait_file_contains(state_dir + "/steers.log", "go on", 10000L)
+      // Both original adopted turn and the nudge turn complete cleanly, once each!
+      hm_wait_turn_count(rig2, key, 2, 15000L)
+      let outcomes = hm_turn_outcomes(rig2, key)
+      rig_assert(outcomes.length() == 2 && outcomes[0] == "completed" && outcomes[1] == "completed", "dsh " + tag + " outcomes=" + outcomes.join(","))
+      rig2.close()
+    })
+  }
+}

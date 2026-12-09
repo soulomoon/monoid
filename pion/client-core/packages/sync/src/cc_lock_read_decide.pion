@@ -226,12 +226,17 @@ fn ClientCore::lock_read_decide_k(
     }
   }
   let resets : Map[String, LockResetReceipt] = Map::new()
-  if is_moved_was && lr_hex64(was_g) {
+  // (of a linear lock: a station it names that answered none with a forged receipt ends nothing on this read; one
+  // giving none, or a true one of its own for an earlier lock, gives none of this one: `linear_reset_forged`)
+  let mut forged_reset = false
+  if was.head.is_some() && lr_hex64(was_g) {
     for i in 0..<served.length() {
       if served[i].head.is_none() {
         match verify_lock_reset_receipt(ws, served[i].id, was_g, served[i].reset) {
           Some(r) => resets.set(served[i].id, r)
-          None => ()
+          None => if !is_moved_was && named.contains(served[i].id) && linear_reset_forged(ws, served[i].id, was_g, served[i].reset) {
+            forged_reset = true
+          }
         }
       }
     }
@@ -259,6 +264,20 @@ fn ClientCore::lock_read_decide_k(
   } else {
     None
   }
+  // (of a linear lock, every station it names giving its receipt: sent with the cloud's conditional DELETE, which then
+  // checks them; any from before giving none, none sent)
+  let linear_resets : Option[Array[base_codec::Json]] = if !is_moved_was && every_named_reset {
+    let out : Array[base_codec::Json] = []
+    for i in 0..<named.length() {
+      match resets.get(named[i]) {
+        Some(r) => out.push(lock_reset_receipt_json(r))
+        None => ()
+      }
+    }
+    Some(out)
+  } else {
+    None
+  }
   let mut every_named_none = named.length() > 0
   for i in 0..<named.length() {
     if none.get(named[i]).is_none() {
@@ -275,7 +294,7 @@ fn ClientCore::lock_read_decide_k(
       }
     }
   }
-  let ended_all = making_err.is_none() && all_none && (was.head.is_none() || (every_named_none && (!is_moved_was || moved_resets.is_some())))
+  let ended_all = !forged_reset && making_err.is_none() && all_none && (was.head.is_none() || (every_named_none && (!is_moved_was || moved_resets.is_some())))
   if ended_all {
     if changed {
       k(LockReadOut::{ got: true, err: None, cloud: false })
@@ -300,7 +319,8 @@ fn ClientCore::lock_read_decide_k(
       k(LockReadOut::{ got: true, err: ended, cloud: false })
       return
     }
-    self.lock_read_end_k(f, was, named, reset_ids, moved_resets, fn() -> Unit {
+    let sent_resets = if is_moved_was { moved_resets } else { linear_resets }
+    self.lock_read_end_k(f, was, named, reset_ids, sent_resets, fn() -> Unit {
       self.lock_accept_empty_served(ws, served, is_moved_was, reset_ids, refusal_rev, off_before)
     }, k)
     return
@@ -344,7 +364,10 @@ fn ClientCore::lock_read_decide_k(
     None => ()
   }
   let stay_cloud_only = head.is_some() && confirmed.length() == 0 && was.cloud_only
-  let (err, held_ok) = match self.lock_read_hold(ws, was, head, entries, parted, stay_cloud_only) {
+  // (a chain of the root held moving in this read, what it is made of read with it: held with it in one write, its
+  // state in force made of that from the first, never `waiting` meanwhile, `readLockOnce`'s `givenOf` before `hold`)
+  let moving_kept = if !is_moved_was && head.is_some() && mv_has_moved(entries) { self.moved_kept_of(ws, served) } else { None }
+  let (err, held_ok) = match self.lock_read_hold(ws, was, head, entries, parted, stay_cloud_only, kept=moving_kept) {
     Ok(b) => (None, b)
     Err(e) => (Some(e), false)
   }
@@ -365,7 +388,9 @@ fn ClientCore::lock_read_decide_k(
   if err.is_none() && !(!changed && is_moved_was) {
     match head {
       Some(h) => {
-        let mf = self.moved_read_fence(ws, h.genesis)
+        // (`adopt_read_fence`: keeps bound member logs read for an owner's unmoved chain before `movedBySelf` as well as
+        // a newly held moved chain's logs and bodies, matching `lock.ts` `keepLogs` + `keepBodies` when `head !== null`)
+        let mf = self.adopt_read_fence(ws, h.genesis)
         if self.moved_read_stands(mf) {
           let logs : Array[base_codec::Json] = []
           let bodies : Array[base_codec::Json] = []
@@ -416,6 +441,7 @@ fn ClientCore::lock_read_decide_k(
       self.lock_carry(f, may_carry, served)
       self.lock_carry_bodies(f, may_carry, served)
       self.lock_bring_moved(f, may_carry, served)
+      self.deliver_lock_pending(ws)
     }
     k(LockReadOut::{ got: true, err: kept_err[0], cloud: false })
   })
@@ -447,6 +473,7 @@ fn ClientCore::lock_read_hold(
   entries : Array[form::Json],
   parted : Array[form::Json],
   stay_cloud_only : Bool,
+  kept : Option[MovedKept] = None,
 ) -> Result[Bool, String] {
   let h = match head {
     Some(h) => h
@@ -461,7 +488,7 @@ fn ClientCore::lock_read_hold(
     for i in 0..<parted.length() {
       all.push(parted[i])
     }
-    match self.apply_lock_chain_for_workspace(ws, all, h.genesis, cloud_only=stay_cloud_only, from_station=!stay_cloud_only) {
+    match self.apply_lock_chain_for_workspace(ws, all, h.genesis, cloud_only=stay_cloud_only, from_station=!stay_cloud_only, kept=kept) {
       Ok(_) => ()
       Err(msg) => {
         if msg.contains("failed to persist lock state") || msg.contains("persisted lock state unreadable") {
@@ -470,11 +497,62 @@ fn ClientCore::lock_read_hold(
         return Ok(false)
       }
     }
+  } else if self.lock_pending_read_pair(ws).0.length() > 0 {
+    let c = native_lock_crypto()
+    let p = self.lock_read_part(ws)
+    let hashes : Array[String] = []
+    for i in 0..<was.entries.length() {
+      p.unchanged_hold_hashes += 1
+      hashes.push(lock_entry_hash(was.entries[i], c))
+    }
+    let st_opt = self.held_lock_state(ws)
+    let disabled = match st_opt { Some(s) => s.disabled; None => was.off }
+    let station_cnt = match st_opt { Some(s) => s.stations.length(); None => 0 }
+    self.reconcile_lock_pending_on_hold(ws, was.entries, hashes, disabled, station_cnt)
   }
   if !stay_cloud_only {
     self.clear_reset_genesis(ws)
   }
   Ok(true)
+}
+
+/// The person logs and bodies a read's stations gave, taken with those kept (`keepLogs`, `keepBodies` as they would
+/// take them, nothing written): what a chain moving in that read is held with in the same write. None where none was
+/// given, or what is kept could not be read (then the chain is held alone, and what was given taken after it).
+fn ClientCore::moved_kept_of(self : ClientCore, ws : String, served : Array[LockServed]) -> Option[MovedKept] {
+  let logs : Array[base_codec::Json] = []
+  let bodies : Array[base_codec::Json] = []
+  for i in 0..<served.length() {
+    for j in 0..<served[i].logs.length() {
+      logs.push(served[i].logs[j])
+    }
+    for j in 0..<served[i].bodies.length() {
+      bodies.push(served[i].bodies[j])
+    }
+  }
+  if logs.length() == 0 && bodies.length() == 0 {
+    return None
+  }
+  let next_logs = match self.moved_logs_next(ws, logs) {
+    Ok(l) => l
+    Err(_) => return None
+  }
+  let all_logs = match next_logs {
+    Some(l) => l
+    None => match self.moved_logs_held(ws) {
+      Ok(l) => l
+      Err(_) => return None
+    }
+  }
+  let all_bodies = match self.moved_bodies_next(ws, bodies, next_logs) {
+    Ok(Some(b)) => b
+    Ok(None) => match self.moved_bodies_held(ws) {
+      Ok(b) => b
+      Err(_) => return None
+    }
+    Err(_) => return None
+  }
+  Some(MovedKept::{ logs: all_logs, bodies: all_bodies })
 }
 
 /// The devices that came, as `read_seen_k` read them, written beside the lock record kept where they changed (`seen`):
@@ -555,7 +633,7 @@ enum SeenKept {
 /// The lock held ended once the cloud ended it too (`readLockOnce`'s end): only where every station it names was seen
 /// keeping it (or, where the chain moved, gave a receipt that holds), no open of it here waits on an answer not known;
 /// an owner's conditional `DELETE /v1/workspaces/:ws/lock?genesis=&head=` (with the receipts, `{ resets }`, where it
-/// moved), another's read of the cloud saying no head; what is held looked at again as the cloud answers (the same
+/// moved, or where every station of a linear lock gave one), another's read of the cloud saying no head; what is held looked at again as the cloud answers (the same
 /// head, still covered). A lock turned off ends here alone. A lost or failed answer of the cloud keeps the lock held,
 /// its cleanup kept to finish later (`resetGenesis`); a refusal keeps it and nothing.
 fn ClientCore::lock_accept_empty_served(
@@ -768,7 +846,8 @@ fn ClientCore::lock_read_given_later_k(
     let a = served[i]
     match (a.given_later, a.head) {
       (Some(serves), Some(h)) => {
-        let mf = self.moved_read_fence(ws, h.genesis)
+        let is_mv = self.moved_held(ws).is_some()
+        let mf = if is_mv { self.moved_read_fence(ws, h.genesis) } else { self.adopt_read_fence(ws, h.genesis) }
         if !self.moved_read_stands(mf) {
           skipped.set(a.id, true)
           continue
@@ -776,6 +855,11 @@ fn ClientCore::lock_read_given_later_k(
         left[0] += 1
         self.moved_given_of_k(mf, a.id, serves.contains("heads"), serves.contains("bodies"), serves.contains("logs"), true, fn(g : MovedGiven) -> Unit {
           if self.moved_read_stands(mf) {
+            if !is_mv {
+              let _ = self.keep_moved_given(mf, g.logs, g.bodies)
+              one_done()
+              return
+            }
             // (what was read kept even where not all of it came; one not read whole is a failure all the same)
             let why = match self.keep_moved_given(mf, g.logs, g.bodies) {
               Err(e) => Some(e)

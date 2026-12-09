@@ -111,7 +111,7 @@ test("a Slack card goes out as Block Kit and a press answers it, acknowledged, s
     connects: [{ id: "s1", kind: "slack", enabled: true, bind: { runtime: "claude", profile: "local" }, slack: { appToken: "xapp-1-test", botToken: "xoxb-test" } }],
   }));
   const child = spawn(process.argv[2], ["run", "--data", root, "--app", root], {
-    env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_SLACK_API: `http://127.0.0.1:${apiPort}/api`, PATH: "/usr/bin:/bin" },
+    env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_JOB_CGROUP: "0", STILLFAIL_SLACK_API: `http://127.0.0.1:${apiPort}/api`, PATH: "/usr/bin:/bin" },
     stdio: ["ignore", "inherit", "inherit"],
   });
   const ended = once(child, "exit");

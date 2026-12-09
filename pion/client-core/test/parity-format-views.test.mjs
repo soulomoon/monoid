@@ -78,6 +78,7 @@ base_codec = { workspace = true }
 effect = { workspace = true }
 outbox = { workspace = true }
 present = { workspace = true }
+protocol = { workspace = true }
 shell = { workspace = true }
 sql = { workspace = true }
 store = { workspace = true }
@@ -90,6 +91,7 @@ wire = { workspace = true }
 import "effect"
 import "outbox"
 import "present"
+import "protocol"
 import "shell"
 import "sql"
 import "store"
@@ -151,7 +153,7 @@ fn make_mem_db(
         }
         return shell::AskResult::Ok(base_codec::json_arr(rows))
       }
-      if stmt == "SELECT id, last_active, json, unread FROM chat WHERE station = ? AND archived = 0 AND (tone IS NOT NULL OR asks = 1)" {
+      if stmt == "SELECT id, last_active, json, unread FROM chat WHERE station = ? AND archived = 0 AND coalesce(led, 0) = 0 AND (tone IS NOT NULL OR asks = 1)" || stmt == "SELECT id, last_active, json, unread FROM chat WHERE station = ? AND archived = 0 AND (tone IS NOT NULL OR asks = 1)" {
         for i in 0..<chats.length() {
           if chats[i].0 == p0 {
             rows.push(base_codec::json_arr([
@@ -161,6 +163,12 @@ fn make_mem_db(
               base_codec::json_int(chats[i].4),
             ]))
           }
+        }
+        return shell::AskResult::Ok(base_codec::json_arr(rows))
+      }
+      if stmt == store::sql_outbox_all() {
+        for i in 0..<outboxes.length() {
+          rows.push(base_codec::json_arr([base_codec::json_str(outboxes[i].0), base_codec::json_int(outboxes[i].1), base_codec::json_str(outboxes[i].2)]))
         }
         return shell::AskResult::Ok(base_codec::json_arr(rows))
       }
@@ -296,7 +304,7 @@ fn handle(world : World, req : base_codec::Json) -> String {
       sql::SqlResult::Ok(_) => ()
       sql::SqlResult::Err(e) => return base_codec::json_stringify(base_codec::json_obj([("err", base_codec::json_str(e.message))]))
     }
-    match db.exec("CREATE INDEX IF NOT EXISTS chat_marks ON chat (station, archived, id, tone, asks) WHERE archived = 0 AND (tone IS NOT NULL OR asks = 1); DROP INDEX IF EXISTS chat_marked;") {
+    match db.exec("CREATE INDEX IF NOT EXISTS chat_marks ON chat (station, archived, id, tone, asks) WHERE archived = 0 AND coalesce(led, 0) = 0 AND (tone IS NOT NULL OR asks = 1); DROP INDEX IF EXISTS chat_marked;") {
       sql::SqlResult::Ok(_) => ()
       sql::SqlResult::Err(e) => return base_codec::json_stringify(base_codec::json_obj([("err", base_codec::json_str(e.message))]))
     }
@@ -367,6 +375,301 @@ fn handle(world : World, req : base_codec::Json) -> String {
         ("marksBefore", marks_before),
         ("marksAfterRead", marks_after_read),
         ("marksAfterDismiss", marks_after_dismiss),
+      ])),
+    ]))
+  }
+  if op == "e2e_r5_read_reconcile" {
+    let rt = effect::Runtime::new()
+    let sh = shell::Shell::stood_in(
+      rt,
+      fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+      fn(sop : String, sargs : base_codec::Json) -> shell::AskResult {
+        io_println(world, base_codec::json_stringify(base_codec::json_obj([
+          ("sql_rpc", base_codec::json_obj([("op", base_codec::json_str(sop)), ("args", sargs)])),
+        ])))
+        match io_read_line(world) {
+          Some(line) => match base_codec::json_parse(line) {
+            base_codec::JsonParseResult::Ok(resp) => match base_codec::json_get(resp, "err") {
+              Some(base_codec::Json::Str(e)) => shell::AskResult::Err(shell::ShellError::{ message: e })
+              _ => match base_codec::json_get(resp, "ok") {
+                Some(v) => shell::AskResult::Ok(v)
+                None => shell::AskResult::Ok(base_codec::json_null())
+              }
+            }
+            base_codec::JsonParseResult::Err(e) => shell::AskResult::Err(shell::ShellError::{ message: e })
+          }
+          None => shell::AskResult::Err(shell::ShellError::{ message: "eof" })
+        }
+      },
+      fn(n : Int) -> Bytes { Bytes::new(n) },
+    )
+    let acct = match store::open_account_db(sh, "e2e-r5") {
+      sql::SqlResult::Ok(a) => a
+      sql::SqlResult::Err(e) => return base_codec::json_stringify(base_codec::json_obj([("err", base_codec::json_str(e.message))]))
+    }
+    let db = acct.db
+    let _ = store::ensure_shared_sidecar(db)
+    let ws = "01M3HNG540559HJG7H4RCWW0TF"
+    let st = "01M3HNG540559HJG7H4RCWW0TF/st-1"
+    let _ = db.run(
+      "INSERT INTO workspace (id, json, confirmed) VALUES (?, ?, 1000)",
+      params=[base_codec::json_str(ws), base_codec::json_str(jstr(args, "wsJson"))],
+    )
+    let _ = store::upsert_station_doc(db, st, "overview", jstr(args, "overviewJson"), confirmed=Some(1000L))
+    let _ = db.run("INSERT INTO list (station, list, confirmed, rev) VALUES (?, 'chats', NULL, 1)", params=[base_codec::json_str(st)])
+    let _ = db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, json) VALUES (?, 7, 1, 10, 2, 8, '{}')",
+      params=[base_codec::json_str(st)],
+    )
+    let _ = db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, json) VALUES (?, 8, 1, 10, 2, 8, '{}')",
+      params=[base_codec::json_str(st)],
+    )
+    let _ = db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, json) VALUES (?, 9, 1, 10, 2, 8, '{}')",
+      params=[base_codec::json_str(st)],
+    )
+    let ob0 : outbox::FrameOutbox[sync::CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+    let tr_idle = sync::StationTransport::{
+      request_k: fn(_m : String, _p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+        k(effect::Exit::Interrupted)
+      },
+      stream_k: fn(_p : String, _h : Array[(String, String)], _on : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        k(effect::Exit::Succeeded(()))
+      },
+    }
+    let se = sync::StationEvents::new(ws, st, db, ob0, tr_idle)
+    se.set_viewer_email("alice@example.com")
+    match se.apply_sse_batch([
+      wire::Event::{ id: Some("e-1"), name: "chat-shared", data: jstr(args, "chat7") },
+      wire::Event::{ id: Some("e-2"), name: "chat-shared", data: jstr(args, "chat9") },
+    ]) {
+      sql::SqlResult::Err(e) => return base_codec::json_stringify(base_codec::json_obj([("err", base_codec::json_str(e.message))]))
+      sql::SqlResult::Ok(_) => ()
+    }
+
+    let stream_chunks : Array[(Bytes) -> Unit] = []
+    let held_put8 : Array[(effect::Exit[sync::HttpReply]) -> Unit] = []
+    let put8_count : Array[Int] = [0]
+    let held_put9 : Array[(effect::Exit[sync::HttpReply]) -> Unit] = []
+    let chat7_raw = jstr(args, "chat7")
+    let summary7_raw = jstr(args, "summary7")
+    let chat9_raw = jstr(args, "chat9")
+    let overview_raw = jstr(args, "overviewJson")
+    let marks_raw = jstr(args, "marksJson")
+    let threads_raw = jstr(args, "threadsJson")
+    let tr_live = sync::StationTransport::{
+      request_k: fn(method_name : String, path : String, _h : Array[(String, String)], body : Bytes, k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+        if path == "/changed/shared" || path == "/batch" {
+          k(effect::Exit::Succeeded(sync::HttpReply::{ status: 404, headers: [], body: "{}".to_bytes() }))
+          return
+        }
+        if path == "/overview" {
+          k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: overview_raw.to_bytes() }))
+          return
+        }
+        if method_name == "PUT" && path == "/threads/8/read" {
+          put8_count[0] = put8_count[0] + 1
+          if put8_count[0] == 1 {
+            held_put8.push(k)
+          } else {
+            k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: body }))
+          }
+          return
+        }
+        if method_name == "PUT" && path == "/threads/9/read" {
+          held_put9.push(k)
+          return
+        }
+        if method_name == "PUT" && path == "/threads/7/read" {
+          k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: body }))
+          return
+        }
+        if path.starts_with("/chats?marks=1") {
+          k(effect::Exit::Succeeded(sync::HttpReply::{
+            status: 200,
+            headers: [("content-type", "application/json")],
+            body: marks_raw.to_bytes(),
+          }))
+          return
+        }
+        if path.starts_with("/chats?shared=1") {
+          k(effect::Exit::Succeeded(sync::HttpReply::{
+            status: 200,
+            headers: [("content-type", "application/json")],
+            body: ("[" + chat7_raw + "," + chat9_raw + "]").to_bytes(),
+          }))
+          return
+        }
+        if path == "/threads/7" && summary7_raw.length() > 0 {
+          k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: summary7_raw.to_bytes() }))
+          return
+        }
+        if path.starts_with("/threads") {
+          k(effect::Exit::Succeeded(sync::HttpReply::{
+            status: 200,
+            headers: [("content-type", "application/json")],
+            body: threads_raw.to_bytes(),
+          }))
+          return
+        }
+        k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+      },
+      stream_k: fn(_p : String, _h : Array[(String, String)], on_chunk : (Bytes) -> Unit, _k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        stream_chunks.push(on_chunk)
+        on_chunk(": ok\\n\\n".to_bytes())
+      },
+    }
+
+    let wire_frames : Array[String] = []
+    let core = sync::ClientCore::new(ws, st, rt, db, tr_live, fn() -> Unit {})
+    let _ = core.set_db_account_sub("u-alice")
+    match base_codec::json_parse(jstr(args, "meJson")) {
+      base_codec::JsonParseResult::Ok(me_j) => match sync::parse_cloud_me_strict(me_j) {
+        Ok(me) => { let _ = core.commit_cloud_me(me, req_seq=1L) }
+        Err(e) => return base_codec::json_stringify(base_codec::json_obj([("err", base_codec::json_str(e))]))
+      }
+      base_codec::JsonParseResult::Err(e) => return base_codec::json_stringify(base_codec::json_obj([("err", base_codec::json_str(e))]))
+    }
+    core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+    core.set_wire_sink(fn(txt : String, _b : Option[Bytes]) -> Unit { wire_frames.push(txt) })
+    core.attach_station_transport(st, tr_live, workspace=ws)
+    core.start()
+    let _ = rt.run_ready()
+    rt.advance(40)
+    let _ = rt.run_ready()
+
+    // Seed legacy row c-legacy (with unread: true inside json and made = 3) and verify c-partial starts with made = 3 and no $.unread!
+    io_println(world, base_codec::json_stringify(base_codec::json_obj([
+      ("sql_rpc", base_codec::json_obj([("op", base_codec::json_str("seed_legacy_and_check_initial_7")), ("args", base_codec::json_null())])),
+    ])))
+    let _ = io_read_line(world)
+
+    // 1. Subscribe to chats (unread: true) and chats (unread: true, tag: "ops").
+    let sub_unread_0 = match core.handle_wire(jstr(args, "subUnreadCmd")) {
+      Some((t, _)) => t
+      None => ""
+    }
+    let sub_tag_0 = match core.handle_wire(jstr(args, "subTagCmd")) {
+      Some((t, _)) => t
+      None => ""
+    }
+
+    // Partial read on thread 7: chat.read(seq=5) (last.seq = 10) -> keeps chat.unread = 1 & chat_tag.unread = 1!
+    let _ = core.handle_wire(jstr(args, "read7_5"))
+    let _ = rt.run_ready()
+    rt.advance(20)
+    let _ = rt.run_ready()
+    let sub_unread_after_5 = match core.router.refresh_sub_force(10L) {
+      Some((_, ev)) => (protocol::encode_core_event(ev)).0
+      None => ""
+    }
+    let sub_tag_after_5 = match core.router.refresh_sub_force(11L) {
+      Some((_, ev)) => (protocol::encode_core_event(ev)).0
+      None => ""
+    }
+    io_println(world, base_codec::json_stringify(base_codec::json_obj([
+      ("sql_rpc", base_codec::json_obj([("op", base_codec::json_str("checkpoint_after_partial_7")), ("args", base_codec::json_null())])),
+    ])))
+    let _ = io_read_line(world)
+
+    if jstr(args, "readEventFirst") == "yes" {
+      if stream_chunks.length() == 0 { panic("station stream not open") }
+      (stream_chunks[stream_chunks.length() - 1])("id: abcd.1\\nevent: read\\ndata: {\\"thread\\":7,\\"n\\":10}\\n\\n".to_bytes())
+      let _ = rt.run_ready()
+      io_println(world, "{\\"sql_rpc\\":{\\"op\\":\\"checkpoint_after_sse_read\\",\\"args\\":null}}")
+      let _ = io_read_line(world)
+    }
+    if summary7_raw.length() > 0 {
+      rt.advance(400)
+      let _ = rt.run_ready()
+      io_println(world, "{\\"sql_rpc\\":{\\"op\\":\\"checkpoint_after_summary\\",\\"args\\":null}}")
+      let _ = io_read_line(world)
+    }
+    // Full read on thread 7: chat.read(seq=10) -> clears chat.unread = 0 & chat_tag.unread = 0!
+    let _ = core.handle_wire(jstr(args, "read7_10"))
+    let _ = rt.run_ready()
+    rt.advance(20)
+    let _ = rt.run_ready()
+    let sub_unread_after_10 = match core.router.refresh_sub_force(10L) {
+      Some((_, ev)) => (protocol::encode_core_event(ev)).0
+      None => ""
+    }
+    let sub_tag_after_10 = match core.router.refresh_sub_force(11L) {
+      Some((_, ev)) => (protocol::encode_core_event(ev)).0
+      None => ""
+    }
+
+    // 2. Late PUT(5) on thread 8 after newer summary advances SQLite thread 8 to read = 8, unread = 2!
+    let _ = core.handle_wire(jstr(args, "read8_5"))
+    let _ = rt.run_ready()
+    let _ = db.run("UPDATE thread SET last = 10, read = 8, unread = 2 WHERE station = ? AND id = 8", params=[base_codec::json_str(st)])
+    if held_put8.length() > 0 {
+      (held_put8[0])(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: jstr(args, "put8Reply").to_bytes() }))
+    }
+    let _ = rt.run_ready()
+    rt.advance(20)
+    let _ = rt.run_ready()
+    let conf8_after_late_put = core.effective_read_position(st, 8).unwrap_or(-1)
+    io_println(world, base_codec::json_stringify(base_codec::json_obj([
+      ("sql_rpc", base_codec::json_obj([("op", base_codec::json_str("checkpoint_after_late_put_8")), ("args", base_codec::json_null())])),
+    ])))
+    let _ = io_read_line(world)
+
+    // Explicit chat.read(seq=8) on thread 8 MUST NOT short-circuit because confirmed_reads stayed 5!
+    let _ = core.handle_wire(jstr(args, "read8_8"))
+    let _ = rt.run_ready()
+    rt.advance(20)
+    let _ = rt.run_ready()
+    let conf8_after_explicit_8 = core.effective_read_position(st, 8).unwrap_or(-1)
+
+    // 3. Dispatch chat.read(seq=10) on thread 9, arm 1-shot SELECT fault in JS harness right before 200 reply, verify sql_error + retry clean!
+    let _ = core.handle_wire(jstr(args, "read9_10_1"))
+    let _ = rt.run_ready()
+    io_println(world, base_codec::json_stringify(base_codec::json_obj([
+      ("sql_rpc", base_codec::json_obj([("op", base_codec::json_str("arm_1shot_thread_select_fail")), ("args", base_codec::json_null())])),
+    ])))
+    let _ = io_read_line(world)
+    if held_put9.length() > 0 {
+      (held_put9[0])(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: jstr(args, "put9Reply").to_bytes() }))
+    }
+    let _ = rt.run_ready()
+    rt.advance(20)
+    let _ = rt.run_ready()
+    io_println(world, base_codec::json_stringify(base_codec::json_obj([
+      ("sql_rpc", base_codec::json_obj([("op", base_codec::json_str("checkpoint_after_select_fail_9")), ("args", base_codec::json_null())])),
+    ])))
+    let _ = io_read_line(world)
+    let conf9_after_fail = core.effective_read_position(st, 9).unwrap_or(-1)
+
+    let _ = core.handle_wire(jstr(args, "read9_10_2"))
+    let _ = rt.run_ready()
+    if held_put9.length() > 1 {
+      (held_put9[1])(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: jstr(args, "put9Reply").to_bytes() }))
+    }
+    let _ = rt.run_ready()
+    rt.advance(20)
+    let _ = rt.run_ready()
+    let conf9_after_retry = core.effective_read_position(st, 9).unwrap_or(-1)
+
+    core.stop()
+    let _ = rt.run_ready()
+    let frames_j : Array[base_codec::Json] = []
+    for f in wire_frames { frames_j.push(base_codec::json_str(f)) }
+    return base_codec::json_stringify(base_codec::json_obj([
+      ("ok", base_codec::json_obj([
+        ("subUnread0", base_codec::json_str(sub_unread_0)),
+        ("subTag0", base_codec::json_str(sub_tag_0)),
+        ("subUnreadAfter5", base_codec::json_str(sub_unread_after_5)),
+        ("subTagAfter5", base_codec::json_str(sub_tag_after_5)),
+        ("subUnreadAfter10", base_codec::json_str(sub_unread_after_10)),
+        ("subTagAfter10", base_codec::json_str(sub_tag_after_10)),
+        ("conf8AfterLatePut", base_codec::json_int(conf8_after_late_put)),
+        ("conf8AfterExplicit8", base_codec::json_int(conf8_after_explicit_8)),
+        ("put8Count", base_codec::json_int(put8_count[0])),
+        ("conf9AfterFail", base_codec::json_int(conf9_after_fail)),
+        ("conf9AfterRetry", base_codec::json_int(conf9_after_retry)),
+        ("frames", base_codec::json_arr(frames_j)),
       ])),
     ]))
   }
@@ -860,10 +1163,11 @@ test("Real SQLite 3,000-row EXPLAIN QUERY PLAN: marks_view hits chat_marks parti
       last_active INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER,
       unread INTEGER, mine INTEGER NOT NULL DEFAULT 0, running INTEGER NOT NULL DEFAULT 0,
       tone TEXT, asks INTEGER NOT NULL DEFAULT 0, desk INTEGER NOT NULL DEFAULT 0,
+      led INTEGER NOT NULL DEFAULT 0,
       json TEXT NOT NULL,
       PRIMARY KEY (station, archived, id)
     );
-    CREATE INDEX chat_marks ON chat (station, archived, id, tone, asks) WHERE archived = 0 AND (tone IS NOT NULL OR asks = 1);
+    CREATE INDEX chat_marks ON chat (station, archived, id, tone, asks) WHERE archived = 0 AND coalesce(led, 0) = 0 AND (tone IS NOT NULL OR asks = 1);
   `);
   const ins = db.prepare(
     "INSERT INTO chat (station, id, archived, ord, last_active, unread, mine, tone, asks, json) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)"
@@ -880,7 +1184,7 @@ test("Real SQLite 3,000-row EXPLAIN QUERY PLAN: marks_view hits chat_marks parti
 
   const planRows = db
     .prepare(
-      "EXPLAIN QUERY PLAN SELECT id, last_active, json, unread FROM chat WHERE station = ? AND archived = 0 AND (tone IS NOT NULL OR asks = 1)"
+      "EXPLAIN QUERY PLAN SELECT id, last_active, json, unread FROM chat WHERE station = ? AND archived = 0 AND coalesce(led, 0) = 0 AND (tone IS NOT NULL OR asks = 1)"
     )
     .all("ws/st-1");
   const planText = planRows.map((r) => r.detail).join("\n");
@@ -1055,32 +1359,12 @@ test("TS agy-file-input.ts, history.ts cleanReceivedMessageText and workspace-se
 });
 
 test("TS markdown.ts parse() vs compiled Pion parse_md_ast (16 structural vectors, 0 diffs)", () => {
-  function expandTsMd(node, source) {
-    if (typeof node === "string") return node;
-    if (Array.isArray(node) && typeof node[0] === "number" && typeof node[1] === "number") {
-      return source.slice(node[0], node[1]);
-    }
-    if (!Array.isArray(node) || node.length === 0) return node;
-    const [kind, first, second] = node;
-    const cleanAttrs = (a) => {
-      const out = {};
-      for (const [k, v] of Object.entries(a)) {
-        if (k === "drawing") continue;
-        if (Array.isArray(v) && v.length === 2 && typeof v[0] === "number" && typeof v[1] === "number") {
-          out[k] = source.slice(v[0], v[1]);
-        } else {
-          out[k] = v;
-        }
-      }
-      return out;
-    };
-    if (first === undefined) return [kind];
-    if (Array.isArray(first)) {
-      const kids = first.map((c) => expandTsMd(c, source));
-      return second !== undefined ? [kind, kids, cleanAttrs(second)] : [kind, kids];
-    }
-    return [kind, cleanAttrs(first)];
-  }
+  // (both trees as they are, each run of words `[start, end]` where it is the text's own; formulas' drawings aside)
+  const strip = (node) => {
+    if (Array.isArray(node)) return node.map(strip);
+    if (node === null || typeof node !== "object") return node;
+    return Object.fromEntries(Object.entries(node).filter(([k]) => k !== "drawing").map(([k, v]) => [k, strip(v)]));
+  };
 
   const mdVectors = [
     "Hello **bold** and *italic* and ~~strike~~ text.",
@@ -1106,8 +1390,8 @@ test("TS markdown.ts parse() vs compiled Pion parse_md_ast (16 structural vector
   const replies = callDriver(reqs);
   for (let i = 0; i < mdVectors.length; i++) {
     const src = mdVectors[i];
-    const tsExpected = parseMdTs(src).map((n) => expandTsMd(n, src));
-    const pionActual = replies[i].ok;
+    const tsExpected = strip(JSON.parse(JSON.stringify(parseMdTs(src))));
+    const pionActual = strip(replies[i].ok);
     assert.deepEqual(pionActual, tsExpected, `parse_md_ast mismatch on vector #${i}: ${JSON.stringify(src)}`);
   }
 });
@@ -1275,5 +1559,297 @@ test("W24-v5 real Station chat-shared (mine:false, unread:false, mineOf+said) + 
   assert.equal(wsAfterDismiss.alert, 1);
   assert.equal(wsAfterDismiss.wait, 1, "wait must drop from 2 to 1 after event: dismiss");
   assert.equal(wsAfterDismiss.badge, 3, "badge must be 3 (1 alert + 1 wait + 1 unread) after dismissing unread card");
+  db.close();
+});
+
+for (const readMode of ["PUT alone", "SSE before PUT", "authoritative GET"]) test(
+  `Real SQLite read reconciliation (${readMode})`,
+  async () => {
+  const readEventFirst = readMode === "SSE before PUT";
+  const summaryFirst = readMode === "authoritative GET";
+  const db = new DatabaseSync(":memory:");
+  const now = 1795460000000;
+  let afterReadEvent;
+  let afterSummary;
+  const wsId = "01M3HNG540559HJG7H4RCWW0TF";
+  const stAddr = `${wsId}/st-1`;
+  const wsJson = JSON.stringify({
+    id: wsId,
+    name: "R5 Workspace",
+    role: "owner",
+    members: [{ id: "u-alice", email: "alice@example.com", role: "owner" }],
+    stations: [{ id: "st-1", name: "Station 1", online: true }],
+  });
+  const chat7 = JSON.stringify({
+    workspace: wsId,
+    id: "c-partial",
+    session: "c-partial",
+    thread: 7,
+    title: "Partial Read Chat",
+    tags: ["ops"],
+    mine: true,
+    unread: true,
+    mineOf: [{ email: "alice@example.com" }],
+    said: { n: 10, other: 10, author: "agent-1", authorKind: "agent" },
+    last: { seq: 10, ts: "10.0", text: "msg-10", author: "agent-1", authorKind: "agent" },
+    lastActiveAt: now - 1000,
+    agents: [{ key: "s-1", runtime: "agy", model: "gemini-4-neon" }],
+    creator: { id: "u-alice", email: "alice@example.com" },
+  });
+  const chat9 = JSON.stringify({
+    workspace: wsId,
+    id: "c-fault",
+    session: "c-fault",
+    thread: 9,
+    title: "SELECT Fault Chat",
+    tags: ["ops"],
+    mine: true,
+    unread: true,
+    mineOf: [{ email: "alice@example.com" }],
+    said: { n: 10, other: 10, author: "agent-9", authorKind: "agent" },
+    last: { seq: 10, ts: "10.0", text: "msg-10", author: "agent-9", authorKind: "agent" },
+    lastActiveAt: now - 2000,
+    agents: [{ key: "s-9", runtime: "agy", model: "gemini-4-neon" }],
+    creator: { id: "u-alice", email: "alice@example.com" },
+  });
+
+  let armOneShotSelectFail = false;
+  let injectedSelectFailures = 0;
+  let snapInitial7 = null;
+  let snapAfterPartial7 = null;
+  let snapAfterLatePut8 = null;
+  let snapAfterSelectFail9 = null;
+
+  const child = spawn(driverBin, [], { stdio: ["pipe", "pipe", "pipe"] });
+  let buf = "";
+  const result = await new Promise((resolve, reject) => {
+    child.on("error", reject);
+    child.stderr.on("data", (d) => reject(new Error(`driver stderr: ${d.toString()}`)));
+    child.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.sql_rpc) {
+          const { op, args } = msg.sql_rpc;
+          try {
+            if (op === "seed_legacy_and_check_initial_7") {
+              // Pin c-partial to TS-written `made = 4` (no `$.unread` in json) to test exact `made = 4` preservation!
+              db.prepare("UPDATE chat SET made = 4 WHERE station = ? AND id = 'c-partial'").run(stAddr);
+              const legacyJson = JSON.stringify({
+                id: "c-legacy",
+                session: "c-legacy",
+                thread: 7,
+                title: "Legacy JSON Unread Chat",
+                tags: ["ops"],
+                mine: true,
+                unread: true,
+                last: { seq: 10, ts: "10.0", text: "msg-10", author: "agent-1", authorKind: "agent" },
+                lastActiveAt: now - 1500,
+                agents: [{ key: "s-leg", runtime: "agy", model: "gemini-4-neon" }],
+                creator: { id: "u-alice", email: "alice@example.com" },
+              });
+              db.prepare(
+                "INSERT INTO chat (station, id, archived, ord, thread, session, last_active, unread, mine, running, tone, asks, desk, hidden, led, watched, json, made) VALUES (?, 'c-legacy', 0, 2.0, 7, 'c-legacy', ?, 1, 1, 0, 'done', 0, 0, 0, 0, 0, ?, 4)"
+              ).run(stAddr, now - 1500, legacyJson);
+              snapInitial7 = {
+                chat7: db.prepare(`SELECT unread, tone, made, json_type(json, '$.unread') AS jsonUnreadType FROM chat WHERE station = '${stAddr}' AND id = 'c-partial'`).get(),
+                legacy7: db.prepare(`SELECT unread, tone, made, json_type(json, '$.unread') AS jsonUnreadType FROM chat WHERE station = '${stAddr}' AND id = 'c-legacy'`).get(),
+              };
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "checkpoint_after_partial_7") {
+              snapAfterPartial7 = {
+                th7: db.prepare(`SELECT last, read, unread FROM thread WHERE station = '${stAddr}' AND id = 7`).get(),
+                chat7: db.prepare(`SELECT unread, tone, made, json_type(json, '$.unread') AS jsonUnreadType FROM chat WHERE station = '${stAddr}' AND id = 'c-partial'`).get(),
+                legacy7: db.prepare(`SELECT unread, tone, made, json_type(json, '$.unread') AS jsonUnreadType FROM chat WHERE station = '${stAddr}' AND id = 'c-legacy'`).get(),
+                tag7: db.prepare(`SELECT unread FROM chat_tag WHERE station = '${stAddr}' AND id = 'c-partial' AND tag = 'ops'`).get(),
+                legacyTag7: db.prepare(`SELECT unread FROM chat_tag WHERE station = '${stAddr}' AND id = 'c-legacy' AND tag = 'ops'`).get(),
+                sm7: db.prepare(`SELECT v FROM shared_mark WHERE station = '${stAddr}' AND kind = 'read' AND k = '7'`).get(),
+              };
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "checkpoint_after_sse_read") {
+              afterReadEvent = db.prepare(
+                "SELECT id, unread, tone, made FROM chat WHERE station = ? AND id IN ('c-partial', 'c-legacy') ORDER BY id"
+              ).all(stAddr);
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "checkpoint_after_summary") {
+              const rows = (stmt) => db.prepare(stmt).all(stAddr).map((row) => Object.values(row));
+              afterSummary = {
+                thread: rows("SELECT read, unread FROM thread WHERE station = ? AND id = 7"),
+                members: rows("SELECT session FROM thread_member WHERE station = ? AND thread = 7"),
+                mark: rows("SELECT v FROM shared_mark WHERE station = ? AND kind = 'read' AND k = '7'"),
+                chat: rows("SELECT id, unread, tone FROM chat WHERE station = ? AND thread = 7 ORDER BY id"),
+                tags: rows("SELECT id, unread FROM chat_tag WHERE station = ? AND tag = 'ops' AND id IN ('c-legacy', 'c-partial') ORDER BY id"),
+              };
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "checkpoint_after_late_put_8") {
+              snapAfterLatePut8 = {
+                th8: db.prepare(`SELECT last, read, unread FROM thread WHERE station = '${stAddr}' AND id = 8`).get(),
+                sm8: db.prepare(`SELECT v FROM shared_mark WHERE station = '${stAddr}' AND kind = 'read' AND k = '8'`).get(),
+              };
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "arm_1shot_thread_select_fail") {
+              armOneShotSelectFail = true;
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "checkpoint_after_select_fail_9") {
+              snapAfterSelectFail9 = {
+                th9: db.prepare(`SELECT last, read, unread FROM thread WHERE station = '${stAddr}' AND id = 9`).get(),
+                chat9: db.prepare(`SELECT unread, tone FROM chat WHERE station = '${stAddr}' AND id = 'c-fault'`).get(),
+                sm9: db.prepare(`SELECT v FROM shared_mark WHERE station = '${stAddr}' AND kind = 'read' AND k = '9'`).get(),
+              };
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "sql.open") {
+              child.stdin.write(JSON.stringify({ ok: { id: 1 } }) + "\n");
+            } else if (op === "sql.close") {
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "sql.exec") {
+              db.exec(args.sql);
+              child.stdin.write(JSON.stringify({ ok: null }) + "\n");
+            } else if (op === "sql.run") {
+              const r = db.prepare(args.sql).run(...(args.params ?? []));
+              child.stdin.write(JSON.stringify({ ok: { changes: Number(r.changes ?? 0) } }) + "\n");
+            } else if (op === "sql.all") {
+              if (armOneShotSelectFail && typeof args.sql === "string" && args.sql.includes("FROM thread WHERE station = ? AND id = ?")) {
+                armOneShotSelectFail = false;
+                injectedSelectFailures += 1;
+                child.stdin.write(JSON.stringify({ err: "SQLITE_BUSY: injected 1-shot SELECT failure" }) + "\n");
+              } else {
+                const stmt = db.prepare(args.sql);
+                stmt.setReturnArrays(true);
+                const rows = stmt.all(...(args.params ?? []));
+                child.stdin.write(JSON.stringify({ ok: rows }) + "\n");
+              }
+            } else {
+              child.stdin.write(JSON.stringify({ err: `unknown sql op: ${op}` }) + "\n");
+            }
+          } catch (err) {
+            child.stdin.write(JSON.stringify({ err: String(err?.message ?? err) }) + "\n");
+          }
+        } else {
+          child.stdin.end();
+          resolve(msg);
+        }
+      }
+    });
+    child.stdin.write(
+      JSON.stringify({
+        op: "e2e_r5_read_reconcile",
+        args: {
+          readEventFirst: readEventFirst ? "yes" : "no",
+          summary7: summaryFirst
+            ? JSON.stringify({ id: 7, last: 10, read: 10, unread: 0, sortAt: 10, createdAt: 1, surface: "chat", sessions: [{ session: "c-partial" }] })
+            : "",
+          wsJson,
+          chat7,
+          chat9,
+          overviewJson: JSON.stringify({ id: "st-1", name: "st-1", online: true }),
+          marksJson: JSON.stringify({ reads: { "7": 2, "8": 2, "9": 2 }, pins: {}, kept: [], hidden: [], muted: [], dismissed: [], selves: [] }),
+          threadsJson: JSON.stringify([
+            { id: 7, last: 10, read: 2, unread: 1, sortAt: 10, createdAt: 1, surface: "chat" },
+            { id: 8, last: 10, read: 2, unread: 8, sortAt: 9, createdAt: 1, surface: "chat" },
+            { id: 9, last: 10, read: 2, unread: 8, sortAt: 8, createdAt: 1, surface: "chat" },
+          ]),
+          meJson: JSON.stringify({ sub: "u-alice", email: "alice@example.com", name: "Alice", workspaces: [{ id: wsId, name: "WS", role: "owner", created_at: 1000, stations: 1, members: 1 }] }),
+          subUnreadCmd: JSON.stringify({ id: 10, subscribe: { topic: "chats", scope: wsId, unread: true } }),
+          subTagCmd: JSON.stringify({ id: 11, subscribe: { topic: "chats", scope: wsId, unread: true, tag: "ops" } }),
+          read7_5: JSON.stringify({ id: 20, call: "chat.read", params: { station: stAddr, thread: 7, seq: 5 } }),
+          read7_10: JSON.stringify({ id: 21, call: "chat.read", params: { station: stAddr, thread: 7, seq: 10 } }),
+          read8_5: JSON.stringify({ id: 30, call: "chat.read", params: { station: stAddr, thread: 8, seq: 5 } }),
+          read8_8: JSON.stringify({ id: 31, call: "chat.read", params: { station: stAddr, thread: 8, seq: 8 } }),
+          put8Reply: JSON.stringify({ n: 5 }),
+          put9Reply: JSON.stringify({ n: 10 }),
+          read9_10_1: JSON.stringify({ id: 40, call: "chat.read", params: { station: stAddr, thread: 9, seq: 10 } }),
+          read9_10_2: JSON.stringify({ id: 41, call: "chat.read", params: { station: stAddr, thread: 9, seq: 10 } }),
+        },
+      }) + "\n"
+    );
+  });
+
+  assert.ok(result.ok, `e2e_r5_read_reconcile failed: ${result.err}`);
+  const out = result.ok;
+
+  // 1. R5 P1-1 + R6 P2-1 + R6 P2-3 on real SQLite (`chat_unread` + `chat_tag_unread` indexes + `chat_tag_set` & `chat_made_set` triggers):
+  assert.equal(snapInitial7.chat7.made, 4, "TS-formatted row c-partial starts with made === 4");
+  assert.equal(snapInitial7.chat7.jsonUnreadType, null, "TS-formatted row c-partial starts with no $.unread in json");
+  assert.equal(snapInitial7.legacy7.made, 4, "legacy row c-legacy starts with made === 4");
+  assert.equal(snapInitial7.legacy7.jsonUnreadType, "true", "legacy row c-legacy starts with $.unread === true in json");
+  assert.ok(out.subUnread0.includes('"c-partial"') && out.subUnread0.includes('"c-legacy"'), "initial chats(unread:true) contains c-partial and c-legacy");
+  assert.ok(out.subTag0.includes('"c-partial"') && out.subTag0.includes('"c-legacy"'), "initial chats(unread:true, tag:'ops') contains c-partial and c-legacy");
+  assert.equal(snapAfterPartial7.th7.read, 5, "partial read(5) updates thread.read to 5");
+  assert.equal(snapAfterPartial7.th7.unread, 1, "R6 P2-1: partial read(5) on last=10, unread=1 preserves thread.unread === 1 (never inflated to 5!)");
+  assert.equal(snapAfterPartial7.chat7.unread, 1, "partial read(5) keeps boolean chat.unread === 1");
+  assert.equal(snapAfterPartial7.chat7.tone, "done", "partial read(5) keeps tone === 'done'");
+  assert.equal(snapAfterPartial7.chat7.made, 4, "partial read(5) keeps c-partial made === 4");
+  assert.equal(snapAfterPartial7.tag7.unread, 1, "partial read(5) keeps chat_tag.unread === 1");
+  assert.equal(snapAfterPartial7.legacyTag7.unread, 1, "partial read(5) keeps legacy chat_tag.unread === 1");
+  assert.equal(snapAfterPartial7.sm7?.v, "5", "partial read(5) writes shared_mark = '5'");
+  assert.ok(out.subUnreadAfter5.includes('"c-partial"'), "chats(unread:true) STILL hits c-partial after partial read(5)");
+  assert.ok(out.subTagAfter5.includes('"c-partial"'), "chats(unread:true, tag:'ops') STILL hits c-partial after partial read(5)");
+
+  const th7Final = db.prepare(`SELECT read, unread FROM thread WHERE station = '${stAddr}' AND id = 7`).get();
+  const chat7Final = db.prepare(`SELECT unread, tone, made, json_type(json, '$.unread') AS jsonUnreadType FROM chat WHERE station = '${stAddr}' AND id = 'c-partial'`).get();
+  const legacy7Final = db.prepare(`SELECT unread, tone, made, json_type(json, '$.unread') AS jsonUnreadType FROM chat WHERE station = '${stAddr}' AND id = 'c-legacy'`).get();
+  const tag7Final = db.prepare(`SELECT unread FROM chat_tag WHERE station = '${stAddr}' AND id = 'c-partial' AND tag = 'ops'`).get();
+  const legacyTag7Final = db.prepare(`SELECT unread FROM chat_tag WHERE station = '${stAddr}' AND id = 'c-legacy' AND tag = 'ops'`).get();
+  if (readEventFirst) {
+    assert.deepEqual(afterReadEvent.map((row) => ({ ...row })), [
+      { id: "c-legacy", unread: 0, tone: null, made: -4 },
+      { id: "c-partial", unread: 0, tone: null, made: 4 },
+    ]);
+  }
+  if (summaryFirst) {
+    assert.deepEqual(afterSummary.thread, [[10, 0]], "GET settles the thread before the full PUT");
+    assert.deepEqual(afterSummary.members, [["c-partial"]], "GET stores thread membership with the summary");
+    assert.deepEqual(afterSummary.mark, [["10"]], "GET advances the confirmed read mark");
+    assert.deepEqual(afterSummary.chat, [["c-legacy", 0, null], ["c-partial", 0, null]], "GET clears unread chat rows before the full PUT");
+    assert.deepEqual(afterSummary.tags, [["c-legacy", 0], ["c-partial", 0]], "GET clears unread chat_tag rows before the full PUT");
+  }
+  assert.equal(th7Final.read, 10);
+  assert.equal(th7Final.unread, 0);
+  assert.equal(chat7Final.unread, 0, "full read(10) clears chat.unread to 0");
+  assert.equal(chat7Final.tone, null, "full read(10) clears tone='done' to NULL");
+  assert.equal(chat7Final.jsonUnreadType, null, "c-partial json still has no $.unread");
+  assert.equal(chat7Final.made, summaryFirst ? -4 : 4, "authoritative reconciliation keeps the normal row in the derived format");
+  assert.equal(tag7Final.unread, 0, "chat_tag_set trigger clears chat_tag.unread to 0 on full read(10)");
+  assert.equal(legacy7Final.unread, 0, "full read(10) clears legacy row unread to 0");
+  assert.equal(legacy7Final.tone, null, "full read(10) clears legacy row tone='done' to NULL");
+  assert.equal(legacy7Final.jsonUnreadType, null, "R6 P2-3: full read(10) strips $.unread from legacy row json");
+  assert.equal(legacy7Final.made, -4, "R6 P2-3: legacy row flips made 4 -> -4 (never null)");
+  assert.equal(legacyTag7Final.unread, 0, "chat_tag_set trigger clears legacy chat_tag.unread to 0");
+  assert.ok(!out.subUnreadAfter10.includes('"c-partial"') && !out.subUnreadAfter10.includes('"c-legacy"'), "chats(unread:true) removes both rows after full read(10)");
+  assert.ok(!out.subTagAfter10.includes('"c-partial"') && !out.subTagAfter10.includes('"c-legacy"'), "chats(unread:true, tag:'ops') removes both rows after full read(10)");
+
+  // 2. R5 P1-2 + R6 P1-1 on real SQLite: newer summary (`thread.read = 8`) ahead of late `PUT(5)` NEVER regresses `thread`,
+  //    AND NEVER promotes unconfirmed disk `thread.read = 8` into `shared_mark` / `confirmed_reads` (`5`), so subsequent `chat.read(8)` sends `PUT(8)`!
+  assert.equal(snapAfterLatePut8.th8.read, 8, "late PUT(5) must NOT regress thread.read from 8");
+  assert.equal(snapAfterLatePut8.th8.unread, 2, "late PUT(5) must NOT regress thread.unread from 2");
+  assert.equal(snapAfterLatePut8.sm8?.v, "5", "R6 P1-1: unconfirmed disk thread.read=8 NOT promoted into shared_mark ('5')");
+  assert.equal(out.conf8AfterLatePut, 5, "R6 P1-1: effective_read_position after late PUT(5) is 5 (NOT 8)");
+  assert.equal(out.put8Count, 2, "R6 P1-1: subsequent explicit chat.read(8) was NOT short-circuited and dispatched PUT(8)");
+  const sm8Final = db.prepare(`SELECT v FROM shared_mark WHERE station = '${stAddr}' AND kind = 'read' AND k = '8'`).get();
+  assert.equal(sm8Final?.v, "8", "explicit chat.read(8) persisted shared_mark = '8'");
+  assert.equal(out.conf8AfterExplicit8, 8, "explicit chat.read(8) advanced effective_read_position to 8");
+
+  // 3. R5 P2-1 on real SQLite: 1-shot SELECT failure rolls back Burst tx cleanly without clearing unread or advancing confirmed_reads!
+  assert.equal(injectedSelectFailures, 1, "exactly 1 SELECT fault injected");
+  assert.equal(snapAfterSelectFail9.th9.read, 2, "thread 9 read stayed 2 on SELECT failure");
+  assert.equal(snapAfterSelectFail9.th9.unread, 8, "thread 9 unread stayed 8 on SELECT failure");
+  assert.equal(snapAfterSelectFail9.chat9.unread, 1, "c-fault chat.unread stayed 1 on SELECT failure");
+  assert.equal(snapAfterSelectFail9.sm9?.v, "2", "shared_mark for thread 9 stayed at '2' (NOT '10') on SELECT failure");
+  assert.equal(out.conf9AfterFail, 2, "confirmed/effective read stayed 2 on SELECT failure");
+  assert.ok(out.frames.some((f) => f.includes('"id":40') && f.includes('"sql_error"')), "call 40 surfaced sql_error");
+
+  const th9Final = db.prepare(`SELECT read, unread FROM thread WHERE station = '${stAddr}' AND id = 9`).get();
+  const chat9Final = db.prepare(`SELECT unread, tone FROM chat WHERE station = '${stAddr}' AND id = 'c-fault'`).get();
+  const sm9Final = db.prepare(`SELECT v FROM shared_mark WHERE station = '${stAddr}' AND kind = 'read' AND k = '9'`).get();
+  assert.equal(th9Final.read, 10, "retry persisted thread 9 read = 10");
+  assert.equal(th9Final.unread, 0);
+  assert.equal(chat9Final.unread, 0, "retry cleared c-fault chat.unread = 0");
+  assert.equal(sm9Final?.v, "10", "retry persisted shared_mark = '10'");
+  assert.equal(out.conf9AfterRetry, 10);
+  assert.ok(out.frames.some((f) => f.includes('"id":41') && f.includes('"read":10')), "retry call 41 succeeded with read:10");
   db.close();
 });

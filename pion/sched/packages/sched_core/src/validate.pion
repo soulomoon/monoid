@@ -1,0 +1,743 @@
+///| `SchedulingPolicy` v1 validation and normalization.
+///|
+///| `validate_policy_json(policy)` answers `{"ok": true, "policy": <normalized>}` or
+///| `{"ok": false, "errors": [{"path", "code", "message"}]}` with every error found (in document order). Validation
+///| is strict: an unknown field is `E_UNKNOWN_FIELD`, a value of the wrong type is `E_TYPE` (never read as its
+///| default), so a typo can never widen a policy. The normalized policy has every field present with its default
+///| (a pool's `members` only where given: absent is any target, `[]` none), tolerations as objects and match values
+///| as string lists, so two spellings of one policy normalize to the same bytes.
+
+import "form"
+
+pub let workloads : Array[String] = ["chat_placement", "turn_account_route", "compute_task"]
+
+pub let scorer_names : Array[String] = [
+  "account_locality", "quota_urgency_pace", "least_turns_per_core", "least_load5m_per_core", "least_mem_pressure",
+  "prefer_hot_over_sleeping", "prefer_prepaid_over_metered", "api_key_priority", "spread_by_swarm_group_station",
+  "spread_by_swarm_group_account", "cache_affinity", "sticky_station", "least_cpu_slot_ratio", "legacy_not_full",
+  "legacy_busy_weight", "free_mem_ratio", "avoid_recent_station", "station_order",
+]
+
+pub let spillover_reasons : Array[String] = ["any", "offline", "capacity", "circuit_open", "no_candidate"]
+
+let match_list_keys : Array[String] = [
+  "kind", "source", "connectId", "presetId", "project", "channel", "requester", "runtime", "model",
+]
+
+let policy_keys : Array[String] = [
+  "version", "mode", "pools", "rules", "accountResilience", "fairShare", "accountPolicies",
+]
+
+let pool_keys : Array[String] = ["name", "members", "labels", "expr"]
+
+let rule_keys : Array[String] = [
+  "id", "match", "tolerations", "tiers", "scorers", "spilloverOn", "strictMeteredPriority", "strictScorerOrder",
+  "stationOnly",
+]
+
+let tier_keys : Array[String] = [
+  "name", "pool", "split", "allowSleeping", "allowMeteredAccounts", "allowBackfill", "constraints",
+]
+
+let resilience_keys : Array[String] = [
+  "neverMoveOnQuotaUnavailable", "neverMoveOnCrowdedShortWindow", "hostDisconnectGraceMs", "stickyMinMs",
+  "circuitOpenAfterFailures", "circuitHalfOpenAfterMs", "circuitCloseAfterSuccesses",
+]
+
+let scorer_weight_max : Double = 1000.0
+
+struct Checker {
+  errors : Array[form::Json]
+}
+
+fn Checker::err(self : Checker, path : String, code : String, msg : String) -> Unit {
+  self.errors.push(form::Json::Obj([
+    ("path", form::Json::Str(path)),
+    ("code", form::Json::Str(code)),
+    ("message", form::Json::Str(msg)),
+  ]))
+}
+
+fn at(path : String, key : String) -> String {
+  if path == "" {
+    key
+  } else {
+    path + "." + key
+  }
+}
+
+fn idx(path : String, i : Int) -> String {
+  path + "[" + i.to_string() + "]"
+}
+
+fn is_obj(v : form::Json) -> Bool {
+  match v {
+    form::Json::Obj(_) => true
+    _ => false
+  }
+}
+
+///| Whether `v` is an object (else `E_TYPE`), reporting each field not in `allowed`.
+fn Checker::object(self : Checker, v : form::Json, path : String, what : String, allowed : Array[String]) -> Bool {
+  match v {
+    form::Json::Obj(e) => {
+      let mut i = 0
+      while i < e.length() {
+        if !has_str(allowed, e[i].0) {
+          self.err(at(path, e[i].0), "E_UNKNOWN_FIELD", "unknown " + what + " field '" + e[i].0 + "'")
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => {
+      self.err(path, "E_TYPE", "a " + what + " is an object")
+      false
+    }
+  }
+}
+
+///| An optional object (absent or null is fine).
+fn Checker::opt_object(self : Checker, v : form::Json, path : String, what : String, allowed : Array[String]) -> Unit {
+  match v {
+    form::Json::Null => ()
+    _ => {
+      let _ = self.object(v, path, what, allowed)
+      ()
+    }
+  }
+}
+
+fn Checker::str_field(self : Checker, v : form::Json, path : String, key : String, dflt : String) -> String {
+  match jget(v, key) {
+    None | Some(form::Json::Null) => dflt
+    Some(form::Json::Str(s)) => s
+    Some(_) => {
+      self.err(at(path, key), "E_TYPE", key + " is a string")
+      dflt
+    }
+  }
+}
+
+fn Checker::cel(self : Checker, path : String, v : form::Json, roots : Array[String]) -> String {
+  match v {
+    form::Json::Str(s) => {
+      match cel_check_roots(s, roots) {
+        Ok(_) => ()
+        Err(e) => self.err(path, "E_" + e.code, cel_error_text(e))
+      }
+      s
+    }
+    _ => {
+      self.err(path, "E_TYPE", "an expression is a string")
+      ""
+    }
+  }
+}
+
+fn Checker::bool_field(self : Checker, v : form::Json, path : String, key : String, dflt : Bool) -> Bool {
+  match jget(v, key) {
+    None | Some(form::Json::Null) => dflt
+    Some(form::Json::Bool(b)) => b
+    Some(_) => {
+      self.err(at(path, key), "E_TYPE", key + " is a boolean")
+      dflt
+    }
+  }
+}
+
+///| A finite number >= 0 (else an error and the default).
+fn Checker::nonneg_field(self : Checker, v : form::Json, path : String, key : String, dflt : Double) -> Double {
+  match jget(v, key) {
+    None | Some(form::Json::Null) => dflt
+    Some(form::Json::Num(n)) =>
+    if !is_finite(n) {
+      self.err(at(path, key), "E_NUMBER", key + " is a finite number")
+      dflt
+    } else if n < 0.0 {
+      self.err(at(path, key), "E_NUMBER", key + " is not negative")
+      dflt
+    } else {
+      n
+    }
+    Some(_) => {
+      self.err(at(path, key), "E_TYPE", key + " is a number")
+      dflt
+    }
+  }
+}
+
+///| `nonneg_field` with an upper bound.
+fn Checker::capped_field(self : Checker, v : form::Json, path : String, key : String, dflt : Double, most : Double) -> Double {
+  let n = self.nonneg_field(v, path, key, dflt)
+  if n > most {
+    self.err(at(path, key), "E_NUMBER", key + " is at most " + form::json_stringify(form::Json::Num(most)))
+    dflt
+  } else {
+    n
+  }
+}
+
+fn Checker::str_list(self : Checker, v : form::Json, path : String) -> Array[String] {
+  match v {
+    form::Json::Null => []
+    form::Json::Str(s) => [s]
+    form::Json::Arr(xs) => {
+      let out : Array[String] = []
+      let mut i = 0
+      while i < xs.length() {
+        match xs[i] {
+          form::Json::Str(s) => out.push(s)
+          _ => self.err(idx(path, i), "E_TYPE", "a string")
+        }
+        i = i + 1
+      }
+      out
+    }
+    _ => {
+      self.err(path, "E_TYPE", "a string or a list of strings")
+      []
+    }
+  }
+}
+
+fn Checker::list(self : Checker, v : form::Json, path : String) -> Array[form::Json] {
+  match v {
+    form::Json::Null => []
+    form::Json::Arr(xs) => xs
+    _ => {
+      self.err(path, "E_TYPE", "a list")
+      []
+    }
+  }
+}
+
+fn Checker::labels(self : Checker, v : form::Json, path : String) -> form::Json {
+  match v {
+    form::Json::Null => form::Json::Obj([])
+    form::Json::Obj(e) => {
+      let out : Array[(String, form::Json)] = []
+      let mut i = 0
+      while i < e.length() {
+        match e[i].1 {
+          form::Json::Str(_) => out.push(e[i])
+          _ => self.err(at(path, e[i].0), "E_TYPE", "a label value is a string")
+        }
+        i = i + 1
+      }
+      form::Json::Obj(out)
+    }
+    _ => {
+      self.err(path, "E_TYPE", "labels are an object of strings")
+      form::Json::Obj([])
+    }
+  }
+}
+
+fn Checker::effect(self : Checker, e : String, path : String) -> Unit {
+  if e != "" && e != effect_no_schedule && e != effect_prefer_no_schedule {
+    self.err(path, "E_UNKNOWN_EFFECT", "unknown taint effect '" + e + "' (NoSchedule, PreferNoSchedule)")
+  }
+}
+
+fn Checker::tolerations(self : Checker, v : form::Json, path : String) -> form::Json {
+  let xs = self.list(v, path)
+  let out : Array[form::Json] = []
+  let mut i = 0
+  while i < xs.length() {
+    let p = idx(path, i)
+    let t = match xs[i] {
+      form::Json::Str(s) => toleration_of_text(s)
+      form::Json::Obj(_) => {
+        let _ = self.object(xs[i], p, "toleration", ["key", "value", "effect"])
+        let key = self.str_field(xs[i], p, "key", "")
+        if key == "" {
+          None
+        } else {
+          Some(Toleration::{
+            key: key,
+            value: self.str_field(xs[i], p, "value", ""),
+            effect: self.str_field(xs[i], p, "effect", ""),
+          })
+        }
+      }
+      _ => None
+    }
+    match t {
+      Some(t) => {
+        self.effect(t.effect, at(p, "effect"))
+        out.push(toleration_json(t))
+      }
+      None => self.err(p, "E_REQUIRED", "a toleration is \"key[=value][:Effect]\" or {key, value?, effect?}")
+    }
+    i = i + 1
+  }
+  form::Json::Arr(out)
+}
+
+fn Checker::matcher(self : Checker, v : form::Json, path : String) -> form::Json {
+  let entries = match v {
+    form::Json::Null => []
+    form::Json::Obj(e) => e
+    _ => {
+      self.err(path, "E_TYPE", "match is an object")
+      []
+    }
+  }
+  let out : Array[(String, form::Json)] = []
+  let mut i = 0
+  while i < entries.length() {
+    let (k, x) = entries[i]
+    let p = at(path, k)
+    if has_str(match_list_keys, k) {
+      let xs = self.str_list(x, p)
+      if k == "kind" {
+        let mut j = 0
+        while j < xs.length() {
+          if !has_str(workloads, xs[j]) {
+            self.err(p, "E_UNKNOWN_KIND", "unknown workload '" + xs[j] +
+              "' (chat_placement, turn_account_route, compute_task)")
+          }
+          j = j + 1
+        }
+      }
+      out.push((k, str_list_json(xs)))
+    } else if k == "timeWindow" {
+      let ok = self.object(x, p, "timeWindow", ["fromMinute", "toMinute"])
+      let from = self.nonneg_field(x, p, "fromMinute", 0.0)
+      let to = self.nonneg_field(x, p, "toMinute", 1440.0)
+      if ok && (from > 1440.0 || to > 1440.0 || from.floor() != from || to.floor() != to) {
+        self.err(p, "E_TIME_WINDOW", "timeWindow is {fromMinute, toMinute}: whole UTC minutes of the day, 0..1440")
+      }
+      out.push((k, form::Json::Obj([("fromMinute", form::Json::Num(from)), ("toMinute", form::Json::Num(to))])))
+    } else {
+      self.err(p, "E_UNKNOWN_FIELD", "unknown match field '" + k + "'")
+    }
+    i = i + 1
+  }
+  form::Json::Obj(out)
+}
+
+fn Checker::pool_ref(self : Checker, v : form::Json, path : String, pools : Array[String]) -> String {
+  let pool = self.str_field(v, path, "pool", "")
+  if pool != "" && !has_str(pools, pool) {
+    self.err(at(path, "pool"), "E_UNKNOWN_POOL", "no pool named '" + pool + "'")
+  }
+  pool
+}
+
+fn Checker::tier(self : Checker, v : form::Json, path : String, i : Int, pools : Array[String]) -> form::Json {
+  let _ = self.object(v, path, "tier", tier_keys)
+  let name = self.str_field(v, path, "name", "tier-" + i.to_string())
+  let pool = self.pool_ref(v, path, pools)
+  let split : Array[form::Json] = []
+  let xs = self.list(jfield(v, "split"), at(path, "split"))
+  if xs.length() > 0 && pool != "" {
+    self.err(path, "E_TIER_SHAPE", "a tier has a pool or a split, not both")
+  }
+  let mut k = 0
+  while k < xs.length() {
+    let p = idx(at(path, "split"), k)
+    let _ = self.object(xs[k], p, "split branch", ["pool", "weight"])
+    let bp = self.pool_ref(xs[k], p, pools)
+    if bp == "" {
+      self.err(at(p, "pool"), "E_UNKNOWN_POOL", "a split branch names a defined pool")
+    }
+    let w = match jget(xs[k], "weight") {
+      Some(form::Json::Num(n)) => n
+      _ => 0.0
+    }
+    if !is_finite(w) || w < 1.0 || w.floor() != w || w > 1000000.0 {
+      self.err(at(p, "weight"), "E_SPLIT_WEIGHT", "a split weight is a positive whole number (at most 1000000)")
+    }
+    split.push(form::Json::Obj([
+      ("pool", form::Json::Str(bp)),
+      ("weight", form::Json::Num(if is_finite(w) { w } else { 0.0 })),
+    ]))
+    k = k + 1
+  }
+  let cs = self.list(jfield(v, "constraints"), at(path, "constraints"))
+  let constraints : Array[form::Json] = []
+  k = 0
+  while k < cs.length() {
+    constraints.push(form::Json::Str(self.cel(idx(at(path, "constraints"), k), cs[k], cel_roots)))
+    k = k + 1
+  }
+  form::Json::Obj([
+    ("name", form::Json::Str(name)),
+    ("pool", form::Json::Str(pool)),
+    ("split", form::Json::Arr(split)),
+    ("allowSleeping", form::Json::Bool(self.bool_field(v, path, "allowSleeping", false))),
+    ("allowMeteredAccounts", form::Json::Bool(self.bool_field(v, path, "allowMeteredAccounts", true))),
+    ("allowBackfill", form::Json::Bool(self.bool_field(v, path, "allowBackfill", false))),
+    ("constraints", form::Json::Arr(constraints)),
+  ])
+}
+
+fn Checker::scorers(self : Checker, v : form::Json, path : String) -> form::Json {
+  let xs = self.list(v, path)
+  let out : Array[form::Json] = []
+  let names : Array[String] = []
+  let mut i = 0
+  while i < xs.length() {
+    let p = idx(path, i)
+    let _ = self.object(xs[i], p, "scorer", ["name", "weight"])
+    let name = self.str_field(xs[i], p, "name", "")
+    if !has_str(scorer_names, name) {
+      self.err(at(p, "name"), "E_UNKNOWN_SCORER", "unknown scorer '" + name + "'")
+    } else if has_str(names, name) {
+      self.err(at(p, "name"), "E_DUPLICATE_SCORER", "scorer '" + name + "' is listed twice")
+    }
+    names.push(name)
+    let w = match jget(xs[i], "weight") {
+      Some(form::Json::Num(n)) => n
+      _ => 0.0 / 0.0
+    }
+    if !is_finite(w) || w < 0.0 - scorer_weight_max || w > scorer_weight_max {
+      self.err(at(p, "weight"), "E_SCORER_WEIGHT", "a scorer weight is a finite number in [-1000, 1000]")
+    }
+    out.push(form::Json::Obj([
+      ("name", form::Json::Str(name)),
+      ("weight", form::Json::Num(if is_finite(w) { w } else { 0.0 })),
+    ]))
+    i = i + 1
+  }
+  form::Json::Arr(out)
+}
+
+fn Checker::rule(self : Checker, v : form::Json, path : String, ids : Array[String], pools : Array[String]) -> form::Json {
+  let _ = self.object(v, path, "rule", rule_keys)
+  let id = self.str_field(v, path, "id", "")
+  if id == "" {
+    self.err(at(path, "id"), "E_REQUIRED", "a rule has a non-empty id")
+  } else if has_str(ids, id) {
+    self.err(at(path, "id"), "E_DUPLICATE_ID", "rule id '" + id + "' is used twice")
+  }
+  ids.push(id)
+  let ts = self.list(jfield(v, "tiers"), at(path, "tiers"))
+  let tiers : Array[form::Json] = []
+  let names : Array[String] = []
+  let mut i = 0
+  while i < ts.length() {
+    let t = self.tier(ts[i], idx(at(path, "tiers"), i), i, pools)
+    let n = jstr(t, "name", "")
+    if has_str(names, n) {
+      self.err(at(idx(at(path, "tiers"), i), "name"), "E_DUPLICATE_ID", "tier name '" + n + "' is used twice")
+    }
+    names.push(n)
+    tiers.push(t)
+    i = i + 1
+  }
+  if tiers.length() == 0 {
+    tiers.push(self.tier(form::Json::Obj([("name", form::Json::Str("default"))]), idx(at(path, "tiers"), 0), 0, pools))
+  }
+  let so = match jget(v, "spilloverOn") {
+    None | Some(form::Json::Null) => ["any"]
+    Some(x) => self.str_list(x, at(path, "spilloverOn"))
+  }
+  i = 0
+  while i < so.length() {
+    if !has_str(spillover_reasons, so[i]) {
+      self.err(at(path, "spilloverOn"), "E_SPILLOVER", "unknown spillover reason '" + so[i] +
+        "' (any, offline, capacity, circuit_open, no_candidate)")
+    }
+    i = i + 1
+  }
+  let out : Array[(String, form::Json)] = [
+    ("id", form::Json::Str(id)),
+    ("match", self.matcher(jfield(v, "match"), at(path, "match"))),
+    ("tolerations", self.tolerations(jfield(v, "tolerations"), at(path, "tolerations"))),
+    ("tiers", form::Json::Arr(tiers)),
+    ("scorers", self.scorers(jfield(v, "scorers"), at(path, "scorers"))),
+    ("spilloverOn", str_list_json(so)),
+    ("strictMeteredPriority", form::Json::Bool(self.bool_field(v, path, "strictMeteredPriority", false))),
+  ]
+  // (said only where true, so every policy from before normalizes to the same bytes and hash as it did)
+  if self.bool_field(v, path, "strictScorerOrder", false) {
+    out.push(("strictScorerOrder", form::Json::Bool(true)))
+  }
+  if self.bool_field(v, path, "stationOnly", false) {
+    out.push(("stationOnly", form::Json::Bool(true)))
+  }
+  form::Json::Obj(out)
+}
+
+fn Checker::pools(self : Checker, v : form::Json) -> (form::Json, Array[String]) {
+  let xs = self.list(v, "pools")
+  let out : Array[form::Json] = []
+  let names : Array[String] = []
+  let mut i = 0
+  while i < xs.length() {
+    let p = idx("pools", i)
+    let _ = self.object(xs[i], p, "pool", pool_keys)
+    let name = self.str_field(xs[i], p, "name", "")
+    if name == "" {
+      self.err(at(p, "name"), "E_REQUIRED", "a pool has a non-empty name")
+    } else if has_str(names, name) {
+      self.err(at(p, "name"), "E_DUPLICATE_ID", "pool name '" + name + "' is used twice")
+    }
+    names.push(name)
+    let expr = match jget(xs[i], "expr") {
+      None | Some(form::Json::Null) | Some(form::Json::Str("")) => ""
+      Some(x) => self.cel(at(p, "expr"), x, cel_pool_roots)
+    }
+    let e : Array[(String, form::Json)] = [("name", form::Json::Str(name))]
+    match jget(xs[i], "members") {
+      None | Some(form::Json::Null) => ()
+      Some(form::Json::Arr(_)) => e.push(("members", str_list_json(self.str_list(jfield(xs[i], "members"), at(p, "members")))))
+      Some(_) => self.err(at(p, "members"), "E_TYPE", "members is a list of target ids")
+    }
+    e.push(("labels", self.labels(jfield(xs[i], "labels"), at(p, "labels"))))
+    e.push(("expr", form::Json::Str(expr)))
+    out.push(form::Json::Obj(e))
+    i = i + 1
+  }
+  (form::Json::Arr(out), names)
+}
+
+fn Checker::resilience(self : Checker, v : form::Json) -> form::Json {
+  let p = "accountResilience"
+  self.opt_object(v, p, "accountResilience", resilience_keys)
+  form::Json::Obj([
+    ("neverMoveOnQuotaUnavailable", form::Json::Bool(self.bool_field(v, p, "neverMoveOnQuotaUnavailable", true))),
+    ("neverMoveOnCrowdedShortWindow", form::Json::Bool(self.bool_field(v, p, "neverMoveOnCrowdedShortWindow", true))),
+    ("hostDisconnectGraceMs", form::Json::Num(self.nonneg_field(v, p, "hostDisconnectGraceMs", 600000.0))),
+    ("stickyMinMs", form::Json::Num(self.nonneg_field(v, p, "stickyMinMs", 0.0))),
+    ("circuitOpenAfterFailures", form::Json::Num(self.nonneg_field(v, p, "circuitOpenAfterFailures", 3.0))),
+    ("circuitHalfOpenAfterMs", form::Json::Num(self.nonneg_field(v, p, "circuitHalfOpenAfterMs", 60000.0))),
+    ("circuitCloseAfterSuccesses", form::Json::Num(self.nonneg_field(v, p, "circuitCloseAfterSuccesses", 2.0))),
+  ])
+}
+
+fn Checker::fair_share(self : Checker, v : form::Json) -> form::Json {
+  let p = "fairShare"
+  self.opt_object(v, p, "fairShare", ["perRequesterMaxShare", "action", "penalty"])
+  let share = match jget(v, "perRequesterMaxShare") {
+    None | Some(form::Json::Null) => 1.0
+    Some(form::Json::Num(n)) =>
+    if !is_finite(n) || n <= 0.0 || n > 1.0 {
+      self.err(at(p, "perRequesterMaxShare"), "E_FAIR_SHARE", "perRequesterMaxShare is in (0, 1]")
+      1.0
+    } else {
+      n
+    }
+    Some(_) => {
+      self.err(at(p, "perRequesterMaxShare"), "E_TYPE", "perRequesterMaxShare is a number")
+      1.0
+    }
+  }
+  let action = self.str_field(v, p, "action", "penalize")
+  if action != "penalize" && action != "limit" {
+    self.err(at(p, "action"), "E_FAIR_SHARE", "fairShare.action is penalize or limit")
+  }
+  form::Json::Obj([
+    ("perRequesterMaxShare", form::Json::Num(share)),
+    ("action", form::Json::Str(action)),
+    ("penalty", form::Json::Num(self.capped_field(v, p, "penalty", 100.0, 1000000.0))),
+  ])
+}
+
+let share_scope_keys : Array[String] = [
+  "all", "auto", "stations", "selector", "matchLabels", "matchExpressions", "egressGroup",
+]
+
+///| A share selector's parts (`selector.pion`): a label selector and an egress group, given directly or as
+///| `selector`; one given names at least one label, expression or egress group, so it never selects every station,
+///| and is refused here for whatever `matches_normalized_share_selector` would refuse at run time.
+fn Checker::share_selector(self : Checker, s : form::Json, sp : String) -> Unit {
+  let given = fn(v : form::Json, key : String) -> Bool {
+    match jget(v, key) {
+      None | Some(form::Json::Null) => false
+      Some(_) => true
+    }
+  }
+  let wrapped = given(s, "selector")
+  let direct = given(s, "matchLabels") || given(s, "matchExpressions")
+  if !wrapped && !direct && !given(s, "egressGroup") {
+    return
+  }
+  if wrapped && direct {
+    self.err(sp, "E_SELECTOR", "a share selector is given directly or as selector, not both")
+  }
+  let sel = if wrapped { jfield(s, "selector") } else { s }
+  let path = if wrapped { at(sp, "selector") } else { sp }
+  if wrapped {
+    if !self.object(sel, path, "selector", ["matchLabels", "matchExpressions", "egressGroup"]) {
+      return
+    }
+    if given(s, "egressGroup") && given(sel, "egressGroup") {
+      self.err(at(path, "egressGroup"), "E_SELECTOR", "egressGroup is given once")
+    }
+    self.selector_egress(sel, path)
+  }
+  self.selector_egress(s, sp)
+  match jget(sel, "matchLabels") {
+    None | Some(form::Json::Null) => ()
+    Some(x) => {
+      let _ = self.labels(x, at(path, "matchLabels"))
+      ()
+    }
+  }
+  match jget(sel, "matchExpressions") {
+    None | Some(form::Json::Null) => ()
+    Some(form::Json::Arr(xs)) => {
+      let mut i = 0
+      while i < xs.length() {
+        self.selector_expression(xs[i], idx(at(path, "matchExpressions"), i))
+        i = i + 1
+      }
+    }
+    Some(_) => self.err(at(path, "matchExpressions"), "E_TYPE", "matchExpressions is a list of {key, operator, values}")
+  }
+  let n = share_selector_of(s)
+  let named = jarr(n, "matchExpressions").length() +
+  (match jget(n, "matchLabels") {
+    Some(form::Json::Obj(e)) => e.length()
+    _ => 1
+  }) +
+  (match jget(n, "egressGroup") {
+    Some(form::Json::Str("")) | None => 0
+    Some(_) => 1
+  })
+  if named == 0 {
+    self.err(path, "E_SELECTOR", "a share selector names a label, an expression or an egress group")
+  }
+}
+
+///| A selector's `egressGroup`, where given: a group's name, not empty.
+fn Checker::selector_egress(self : Checker, v : form::Json, path : String) -> Unit {
+  match jget(v, "egressGroup") {
+    None | Some(form::Json::Null) => ()
+    Some(form::Json::Str("")) => self.err(at(path, "egressGroup"), "E_SELECTOR", "egressGroup names a group")
+    Some(form::Json::Str(_)) => ()
+    Some(_) => self.err(at(path, "egressGroup"), "E_TYPE", "egressGroup is a string")
+  }
+}
+
+fn Checker::selector_expression(self : Checker, x : form::Json, p : String) -> Unit {
+  if !self.object(x, p, "selector expression", ["key", "operator", "values"]) {
+    return
+  }
+  if self.str_field(x, p, "key", "") == "" {
+    self.err(at(p, "key"), "E_REQUIRED", "an expression names a label key")
+  }
+  let op = self.str_field(x, p, "operator", "")
+  if !has_str(selector_operators, op) {
+    self.err(at(p, "operator"), "E_SELECTOR", "operator is In, NotIn, Exists or DoesNotExist")
+  }
+  let values = match jget(x, "values") {
+    None | Some(form::Json::Null) => []
+    Some(form::Json::Arr(_)) => self.str_list(jfield(x, "values"), at(p, "values"))
+    Some(_) => {
+      self.err(at(p, "values"), "E_TYPE", "values is a list of strings")
+      []
+    }
+  }
+  if (op == "In" || op == "NotIn") && values.length() == 0 {
+    self.err(at(p, "values"), "E_SELECTOR", op + " takes at least one value")
+  }
+  if (op == "Exists" || op == "DoesNotExist") && values.length() > 0 {
+    self.err(at(p, "values"), "E_SELECTOR", op + " takes no values")
+  }
+}
+
+fn Checker::account_policies(self : Checker, v : form::Json) -> form::Json {
+  let xs = self.list(v, "accountPolicies")
+  let out : Array[form::Json] = []
+  let ids : Array[String] = []
+  let mut i = 0
+  while i < xs.length() {
+    let p = idx("accountPolicies", i)
+    let x = xs[i]
+    let _ = self.object(x, p, "account policy", ["profileId", "billing", "priority", "shareScope", "noBorrow"])
+    let id = self.str_field(x, p, "profileId", "")
+    if id == "" {
+      self.err(at(p, "profileId"), "E_REQUIRED", "an account policy names a profileId")
+    } else if has_str(ids, id) {
+      self.err(at(p, "profileId"), "E_DUPLICATE_ID", "profile '" + id + "' has two account policies")
+    }
+    ids.push(id)
+    let e : Array[(String, form::Json)] = [("profileId", form::Json::Str(id))]
+    let billing = self.str_field(x, p, "billing", "")
+    if billing != "" && billing != "prepaid" && billing != "local" && billing != "metered" {
+      self.err(at(p, "billing"), "E_BILLING", "billing is prepaid, local or metered")
+    }
+    if billing != "" {
+      e.push(("billing", form::Json::Str(billing)))
+    }
+    match jget(x, "priority") {
+      None | Some(form::Json::Null) => ()
+      Some(form::Json::Num(n)) =>
+      if !is_finite(n) || n < 0.0 || n.floor() != n {
+        self.err(at(p, "priority"), "E_NUMBER", "priority is a whole number >= 0 (smaller runs first)")
+      } else {
+        e.push(("priority", form::Json::Num(n)))
+      }
+      Some(_) => self.err(at(p, "priority"), "E_TYPE", "priority is a number")
+    }
+    match jget(x, "shareScope") {
+      None | Some(form::Json::Null) => ()
+      Some(s) => {
+        let sp = at(p, "shareScope")
+        match s {
+          form::Json::Str(t) =>
+          if t != "all" && t != "auto" && t != "host" {
+            self.err(sp, "E_TYPE", "shareScope is all, auto, host or {all, auto, stations, selector}")
+          }
+          form::Json::Obj(_) => {
+            let _ = self.object(s, sp, "shareScope", share_scope_keys)
+            let _ = self.bool_field(s, sp, "all", false)
+            let _ = self.bool_field(s, sp, "auto", false)
+            let _ = self.str_list(jfield(s, "stations"), at(sp, "stations"))
+            self.share_selector(s, sp)
+          }
+          _ => self.err(sp, "E_TYPE", "shareScope is all, auto, host or {all, auto, stations, selector}")
+        }
+        let (all, auto, stations) = share_scope_of(s)
+        e.push(("shareScope", share_scope_selector_json(all, auto, stations, share_selector_of(s))))
+      }
+    }
+    e.push(("noBorrow", form::Json::Bool(self.bool_field(x, p, "noBorrow", false))))
+    out.push(form::Json::Obj(e))
+    i = i + 1
+  }
+  form::Json::Arr(out)
+}
+
+pub fn validate_policy_json(policy : form::Json) -> form::Json {
+  let c = Checker::{ errors: [] }
+  if !c.object(policy, "", "policy", policy_keys) {
+    return form::Json::Obj([("ok", form::Json::Bool(false)), ("errors", form::Json::Arr(c.errors))])
+  }
+  match jget(policy, "version") {
+    Some(form::Json::Num(n)) => if n != 1.0 { c.err("version", "E_VERSION", "version is 1") }
+    _ => c.err("version", "E_VERSION", "version is 1")
+  }
+  let mode = c.str_field(policy, "", "mode", "enforce")
+  if mode != "enforce" && mode != "shadow" && mode != "off" {
+    c.err("mode", "E_MODE", "mode is enforce, shadow or off")
+  }
+  let (pools, names) = c.pools(jfield(policy, "pools"))
+  let rs = c.list(jfield(policy, "rules"), "rules")
+  let rules : Array[form::Json] = []
+  let ids : Array[String] = []
+  let mut i = 0
+  while i < rs.length() {
+    rules.push(c.rule(rs[i], idx("rules", i), ids, names))
+    i = i + 1
+  }
+  let normalized = form::Json::Obj([
+    ("version", form::Json::Num(1.0)),
+    ("mode", form::Json::Str(mode)),
+    ("pools", pools),
+    ("rules", form::Json::Arr(rules)),
+    ("accountResilience", c.resilience(jfield(policy, "accountResilience"))),
+    ("fairShare", c.fair_share(jfield(policy, "fairShare"))),
+    ("accountPolicies", c.account_policies(jfield(policy, "accountPolicies"))),
+  ])
+  if c.errors.length() > 0 {
+    form::Json::Obj([("ok", form::Json::Bool(false)), ("errors", form::Json::Arr(c.errors))])
+  } else {
+    form::Json::Obj([("ok", form::Json::Bool(true)), ("policy", normalized)])
+  }
+}

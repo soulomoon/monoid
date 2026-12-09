@@ -399,9 +399,12 @@ export class FeishuSurface extends ConnectedSurface {
     this.wasCalled(`card-${a.event}`);
     await handler({ type: "message", message: { channel: a.chat, threadTs: thread, ts: `card-${a.event}`, user: a.user, text: said, addressed: true } });
     if (asked) asked.answered = true;
+    else if (a.message !== "") this.ask(a.message, "", null, thread, true);
     const who = this.names.get(a.user)?.name || this.knownPerson(a.user)?.name || "";
-    const answer: Json = { toast: { type: "success", content: tr(lang, "station.feishu.sent") } };
-    if (asked) answer.card = { type: "raw", data: answeredCard(asked.text, who, said, lang) };
+    const answer: Json = {
+      toast: { type: "success", content: tr(lang, "station.feishu.sent") },
+      card: { type: "raw", data: answeredCard(asked?.text ?? "", who, said, lang) },
+    };
     return answer;
   }
 
@@ -437,8 +440,8 @@ export class FeishuSurface extends ConnectedSurface {
   }
 
   /// A question posted as message `id`, kept until it is answered.
-  private ask(id: string, message: string, card: Json, threadTs: string) {
-    this.asked.set(id, { text: message, card, thread: threadTs, answered: false });
+  private ask(id: string, message: string, card: Json, threadTs: string, answered = false) {
+    this.asked.set(id, { text: message, card, thread: threadTs, answered });
     // The oldest go once there are many: an answer to one of those shows as said, without its card changed.
     if (this.asked.size > 500) this.asked.delete(this.asked.keys().next().value!);
   }
@@ -607,15 +610,17 @@ export class FeishuSurface extends ConnectedSurface {
 
   /// A question that stopped waiting other than by its buttons (connects/card-ends.ts): its card changed to say why,
   /// nothing left to press. One answered by a press (its answer, a message `card-…`) shows that answer already.
-  async cardEnded(_thread: ThreadRef, ts: string, said: string, card: Json, end: CardEnd): Promise<void> {
+  async cardEnded(thread: ThreadRef, ts: string, said: string, card: Json, end: CardEnd): Promise<void> {
     if (card?.type !== "options" && card?.type !== "text") return;
     if (end.why === "message" && end.byTs.startsWith("card-")) return;
     const asked = this.asked.get(ts);
     if (asked?.answered) return;
     if (asked) asked.answered = true;
+    else if (ts !== "") this.ask(ts, said, card, thread.threadTs, true);
     const lang = stationLang();
     const who = end.why === "message" ? this.names.get(end.by)?.name || this.knownPerson(end.by)?.name || null : null;
-    await this.client.api("PATCH", `/open-apis/im/v1/messages/${encodeURIComponent(ts)}`, { content: inline(endedCard(asked?.text ?? said, endedWords(card, end, who, lang))) });
+    const template = card?.type === "text" && end.why === "message" ? "green" : "grey";
+    await this.client.api("PATCH", `/open-apis/im/v1/messages/${encodeURIComponent(ts)}`, { content: inline(endedCard(asked?.text ?? said, endedWords(card, end, who, lang), template)) });
   }
 
   /// A message changed in place (`PUT /im/v1/messages/:id`, which edits rich text), as `post` writes one.

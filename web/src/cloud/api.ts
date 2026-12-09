@@ -8,9 +8,9 @@ import { core } from "../core/react.ts";
 import { prefs, setPrefs } from "../prefs.ts";
 import { t } from "../i18n.ts";
 import type {  } from "./accounts.ts";
-import type { AddedView, AdminHubConfig, AdminHubMode, AdminHubReportToken, AdminKeyView, AdminUser, AdminWorkspace, Admission, FeedbackStatus, InvitationView, InviteCodeView, MeView, MemberView, PendingInvitation, Role, UserView, WayView, WorkspaceSummary, WorkspaceView } from "../../../cloud/src/types.ts";
+import type { AddedView, AdminHubConfig, AdminHubMode, AdminKeyScope, AdminKeyView, AdminUser, AdminWorkspace, Admission, FeedbackStatus, InvitationView, InviteCodeView, MeView, MemberView, PendingInvitation, Role, UserView, WayView, WorkspaceSummary, WorkspaceView } from "../../../cloud/src/types.ts";
 
-export type { AddedView, AdminHubConfig, AdminHubMode, AdminHubReportToken, AdminKeyView, AdminUser, AdminWorkspace, Admission, FeedbackStatus, InvitationView, InviteCodeView, MeView, MemberView, PendingInvitation, Role, UserView, WayView, WorkspaceSummary, WorkspaceView };
+export type { AddedView, AdminHubConfig, AdminHubMode, AdminKeyScope, AdminKeyView, AdminUser, AdminWorkspace, Admission, FeedbackStatus, InvitationView, InviteCodeView, MeView, MemberView, PendingInvitation, Role, UserView, WayView, WorkspaceSummary, WorkspaceView };
 
 /** Has the core do `name` (client/core-ts/src/ops.ts) on still.fail cloud as the account `sub`, with `params`. */
 const operations = (account: string) => bindCloudOperations((name, params) => core().call(name, { ...params, account }));
@@ -102,15 +102,18 @@ export const admin = {
   /** A relay, or a way into one, taken off the cloud's list. */
   relayRemove: (sub: string, url: string) => operations(sub).adminRelayRemove<{ removed: true }>({ url }),
   /** Creates an Admin API key; the plaintext `key` is returned once here. */
-  createKey: (sub: string, name: string, days?: number) =>
-    operations(sub).adminCreateKey<AdminKeyView & { key: string; origin: string; host: string }>({ name, ...(days !== undefined ? { days } : {}) }),
+  createKey: (sub: string, name: string, days?: number, scopes?: AdminKeyScope[]) =>
+    operations(sub).adminCreateKey<AdminKeyView & { key: string; origin: string; host: string }>({
+      name,
+      ...(days !== undefined ? { days } : {}),
+      ...(scopes !== undefined ? { scopes } : {}),
+    }),
   /** Revokes an Admin API key immediately. */
   revokeKey: (sub: string, id: string) => operations(sub).adminRevokeKey<{ ok: true }>({ id }),
   /** Updates Monoid Hub URL and/or rollout mode (`off` | `allowlist` | `all`). */
   hubSet: (sub: string, input: { url?: string; mode?: AdminHubMode }) => operations(sub).adminHubSet<AdminHubConfig>(input),
   /** Rotates the dynamically generated ML-DSA-87 signing seed (previous public key kept 24 h grace). */
   hubRotateKey: (sub: string) => operations(sub).adminHubRotateKey<AdminHubConfig>({}),
-  hubRotateReportToken: (sub: string) => operations(sub).adminHubRotateReportToken<AdminHubReportToken>({}),
   /** Enables or disables Monoid Hub for a workspace on the allowlist. */
   workspaceSetHub: (sub: string, workspace: string, enabled: boolean) =>
     operations(sub).adminWorkspaceSetHub<{ id: string; hub_enabled: boolean }>({ workspace, enabled }),

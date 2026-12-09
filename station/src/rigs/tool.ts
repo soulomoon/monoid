@@ -19,7 +19,8 @@ export const RIG_USE = {
         "required": ["kind", "seconds"],
         "additionalProperties": false
       },
-      "done": { "type": "boolean", "description": "Hand it back: end this chat's grant of it (or its request still pending). With no station named, every one this chat holds." }
+      "done": { "type": "boolean", "description": "Hand it back: end this chat's grant of it (or its request still pending). With no station named, every one this chat holds." },
+      "chat": { "type": "string", "description": "A direct child chat you opened (its link, key, or session id): ask for or hand back this station for it instead of your own chat." }
     },
     "additionalProperties": false
   },
@@ -27,8 +28,8 @@ export const RIG_USE = {
 
 export type RigUse = {
   /// What the agent is told of its request (asked now, or already open).
-  ask(session: string, rig: string, reason: string, timeout: Timeout | undefined, signal?: AbortSignal): Promise<string>;
-  done(session: string, rig: string): string;
+  ask(session: string, rig: string, reason: string, timeout: Timeout | undefined, signal?: AbortSignal, forChat?: string): Promise<string>;
+  done(session: string, rig: string, forChat?: string): Promise<string> | string;
 };
 
 export function rigTools(use: RigUse): Tool[] {
@@ -36,11 +37,12 @@ export function rigTools(use: RigUse): Tool[] {
     ...RIG_USE,
     run: async (session, args, signal) => {
       const rig = typeof args.station === "string" ? args.station.trim() : "";
-      if (args.done === true) return use.done(session, rig);
+      const forChat = typeof args.chat === "string" && args.chat.trim() !== "" ? args.chat.trim() : undefined;
+      if (args.done === true) return await use.done(session, rig, forChat);
       if (rig === "") throw new Error("station is required (its name from station_list)");
       const t = args.timeout as { kind?: unknown; seconds?: unknown } | undefined;
       const timeout = t !== undefined && t !== null && typeof t === "object" ? ({ kind: t.kind, seconds: t.seconds } as Timeout) : undefined;
-      return use.ask(session, rig, typeof args.reason === "string" ? args.reason : "", timeout, signal);
+      return use.ask(session, rig, typeof args.reason === "string" ? args.reason : "", timeout, signal, forChat);
     },
   }];
 }

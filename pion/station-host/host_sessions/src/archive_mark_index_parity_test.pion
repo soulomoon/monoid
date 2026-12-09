@@ -1,0 +1,285 @@
+// Parity tests for `station/test/archive-mark-index.test.ts` on real SQLite
+// against production `station_store::install_archive_mark_index`,
+// `builders_core::archive_marks_step`, and `readops_chats::archive_marks_ready`.
+
+import "base_codec"
+import "builders_core"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn ami_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("ami_exec failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn ami_run(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, args) {
+    Ok(_) => ()
+    Err(e) => panic("ami_run failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn ami_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") {
+      Some(base_codec::Json::Num(v, _)) => v.to_int64()
+      _ => panic("missing count n: " + sql)
+    }
+    Ok(None) => panic("empty count: " + sql)
+    Err(e) => panic("count failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn ami_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create :memory:: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  match station_store::install_archive_mark_index(db) {
+    Ok(_) => ()
+    Err(e) => panic("install_archive_mark_index: " + e.message)
+  }
+  db
+}
+
+fn ami_drop_index(db : sql_db::Db) -> Unit {
+  let rows = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'archive_pin_%' OR name LIKE 'archive_keep_%')", []) {
+    Ok(rs) => rs
+    Err(e) => panic("list triggers: " + e.message)
+  }
+  for r in rows {
+    let name = text_column(r, "name")
+    ami_exec(db, "DROP TRIGGER " + name)
+  }
+  ami_exec(db, "DROP TABLE IF EXISTS archive_pin_rows; DROP TABLE IF EXISTS archive_keep_rows; DROP TABLE IF EXISTS archive_pin_replaced; DROP TABLE IF EXISTS archive_keep_replaced; DROP TABLE IF EXISTS archive_mark_meta;")
+}
+
+fn ami_check_exact(db : sql_db::Db, label : String) -> Unit {
+  let pin_exp = "SELECT session AS value, CAST(rowid AS TEXT) AS position FROM pins"
+  let pin_act = "SELECT session AS value, CAST(position AS TEXT) AS position FROM archive_pin_rows"
+  debug_assert(ami_count(db, "SELECT COUNT(*) AS n FROM (" + pin_exp + " EXCEPT " + pin_act + ")", []) == 0L, label + ": pins EXCEPT archive_pin_rows")
+  debug_assert(ami_count(db, "SELECT COUNT(*) AS n FROM (" + pin_act + " EXCEPT " + pin_exp + ")", []) == 0L, label + ": archive_pin_rows EXCEPT pins")
+  let keep_exp = "SELECT thread AS value, CAST(rowid AS TEXT) AS position FROM kept_chats"
+  let keep_act = "SELECT thread AS value, CAST(position AS TEXT) AS position FROM archive_keep_rows"
+  debug_assert(ami_count(db, "SELECT COUNT(*) AS n FROM (" + keep_exp + " EXCEPT " + keep_act + ")", []) == 0L, label + ": kept_chats EXCEPT archive_keep_rows")
+  debug_assert(ami_count(db, "SELECT COUNT(*) AS n FROM (" + keep_act + " EXCEPT " + keep_exp + ")", []) == 0L, label + ": archive_keep_rows EXCEPT kept_chats")
+}
+
+fn ami_ready(db : sql_db::Db) -> Bool {
+  match readops_chats::archive_marks_ready(db) {
+    Ok(b) => b
+    Err(e) => panic("archive_marks_ready failed: " + readops_core::read_error_message(e))
+  }
+}
+
+fn ami_step(db : sql_db::Db, limit : Int) -> Bool {
+  match builders_core::archive_marks_step(db, limit) {
+    Ok(done) => done
+    Err(e) => panic("archive_marks_step failed: " + step_err(e))
+  }
+}
+
+test "parity(archive-mark-index): mixed replacements (recursive OFF/ON), rowid aliases, and ignored writes" {
+  // 1) Mixed replacements (500-step deterministic PRNG vs reference DB) with recursive_triggers OFF and ON.
+  for recursive in [false, true] {
+    let db = ami_open_mem()
+    let reference = ami_open_mem()
+    ami_drop_index(db)
+    ami_drop_index(reference)
+    let prag = if recursive { "PRAGMA recursive_triggers = ON" } else { "PRAGMA recursive_triggers = OFF" }
+    ami_exec(db, prag)
+    ami_exec(reference, prag)
+    match station_store::install_archive_mark_index(db) {
+      Ok(_) => ()
+      Err(e) => panic("install: " + e.message)
+    }
+    debug_assert(ami_ready(db), "empty DB starts ready")
+    let mut seed : Int64 = 0x12345678L
+    let next_mod = fn(n : Int64) -> Int64 {
+      seed = (seed * 1664525L + 1013904223L) & 0xFFFFFFFFL
+      seed % n
+    }
+    for i in 0..<500 {
+      let is_pin = (i % 2) == 0
+      let table = if is_pin { "pins" } else { "kept_chats" }
+      let key = if is_pin { "session" } else { "thread" }
+      let id = next_mod(17L) - 4L
+      let viewer = "v" + next_mod(9L).to_string()
+      let val_j = if is_pin { base_codec::json_str("s" + next_mod(6L).to_string()) } else { sql_db::int64_to_json(next_mod(6L)) }
+      let method = i % 5
+      let (sql, args) = if method == 0 {
+        ("DELETE FROM " + table + " WHERE rowid=?1", [sql_db::int64_to_json(id)])
+      } else if method == 1 {
+        let target = next_mod(17L) - 4L
+        ("UPDATE OR REPLACE " + table + " SET rowid=?1, viewer=?2, " + key + "=?3 WHERE rowid=?4", [sql_db::int64_to_json(id), base_codec::json_str(viewer), val_j, sql_db::int64_to_json(target)])
+      } else if is_pin {
+        ("INSERT OR REPLACE INTO pins (rowid,viewer,session,at) VALUES (?1,?2,?3,1)", [sql_db::int64_to_json(id), base_codec::json_str(viewer), val_j])
+      } else {
+        ("INSERT OR REPLACE INTO kept_chats (rowid,viewer,thread) VALUES (?1,?2,?3)", [sql_db::int64_to_json(id), base_codec::json_str(viewer), val_j])
+      }
+      let rc1 = match db.run(sql, args) { Ok(_) => 0; Err(e) => e.code }
+      let rc2 = match reference.run(sql, args) { Ok(_) => 0; Err(e) => e.code }
+      debug_assert(rc1 == rc2, "conflict parity at step " + i.to_string())
+      if (i % 10) == 0 {
+        ami_check_exact(db, "mixed step " + i.to_string())
+      }
+    }
+    ami_check_exact(db, "mixed final")
+    db.close()
+    reference.close()
+  }
+
+  // 2) Replacing old marks by rowid, _rowid_, oid aliases (recursive OFF and ON).
+  for recursive in [false, true] {
+    for alias in ["rowid", "_rowid_", "oid"] {
+      let db = ami_open_mem()
+      ami_exec(db, if recursive { "PRAGMA recursive_triggers = ON" } else { "PRAGMA recursive_triggers = OFF" })
+      ami_exec(db, "INSERT INTO pins(rowid,viewer,session,at) VALUES(1,'a','one',1),(2,'b','two',1),(3,'c','one',1)")
+      ami_exec(db, "INSERT INTO kept_chats(rowid,viewer,thread) VALUES(1,'a',1),(2,'b',2),(3,'c',1)")
+      ami_exec(db, "UPDATE OR REPLACE pins SET " + alias + "=2,viewer='c',session='one' WHERE rowid=1")
+      ami_exec(db, "UPDATE OR REPLACE kept_chats SET " + alias + "=2,viewer='c',thread=1 WHERE rowid=1")
+      ami_check_exact(db, "alias update " + alias)
+      ami_exec(db, "INSERT OR REPLACE INTO pins(" + alias + ",viewer,session,at) VALUES(2,'b','two',1)")
+      ami_exec(db, "INSERT OR REPLACE INTO kept_chats(" + alias + ",viewer,thread) VALUES(2,'b',2)")
+      ami_check_exact(db, "alias insert " + alias)
+      db.close()
+    }
+  }
+
+  // 3) Ignored mark writes leave next changes and lookups exact.
+  let db_ign = ami_open_mem()
+  ami_exec(db_ign, "INSERT INTO pins(rowid,viewer,session,at) VALUES(1,'a','one',1),(2,'b','two',1)")
+  ami_exec(db_ign, "INSERT INTO kept_chats(rowid,viewer,thread) VALUES(1,'a',1),(2,'b',2)")
+  ami_exec(db_ign, "INSERT OR IGNORE INTO pins(viewer,session,at) VALUES('a','one',2)")
+  ami_exec(db_ign, "INSERT OR IGNORE INTO kept_chats(viewer,thread) VALUES('a',1)")
+  ami_exec(db_ign, "UPDATE OR IGNORE pins SET rowid=2,viewer='b',session='two' WHERE rowid=1")
+  ami_exec(db_ign, "UPDATE OR IGNORE kept_chats SET rowid=2,viewer='b',thread=2 WHERE rowid=1")
+  ami_check_exact(db_ign, "after ignored")
+  ami_exec(db_ign, "DELETE FROM pins WHERE rowid=2; DELETE FROM kept_chats WHERE rowid=2")
+  ami_exec(db_ign, "INSERT INTO pins(rowid,viewer,session,at) VALUES(2,'c','three',1)")
+  ami_exec(db_ign, "INSERT INTO kept_chats(rowid,viewer,thread) VALUES(2,'c',3)")
+  ami_check_exact(db_ign, "after ignored + delete + insert")
+  db_ign.close()
+}
+
+test "parity(archive-mark-index): bounded batches, dual-connection WAL writers, rollback, and wide 64-bit rowids" {
+  // 1) Bounded batch preparation as writers mutate rows.
+  let db = ami_open_mem()
+  ami_drop_index(db)
+  for i in 0..<8 {
+    ami_run(db, "INSERT INTO pins(viewer,session,at) VALUES(?1,?2,1)", [base_codec::json_str("p" + i.to_string()), base_codec::json_str("s" + (i % 2).to_string())])
+    ami_run(db, "INSERT INTO kept_chats(viewer,thread) VALUES(?1,?2)", [base_codec::json_str("p" + i.to_string()), sql_db::int64_to_json((i % 2).to_int64())])
+  }
+  match station_store::install_archive_mark_index(db) {
+    Ok(_) => ()
+    Err(e) => panic("install batch: " + e.message)
+  }
+  debug_assert(!ami_ready(db), "pre-populated DB starts unready")
+  debug_assert(!ami_step(db, 2), "first batch of 2 is not done")
+  ami_exec(db, "UPDATE pins SET rowid=2000,session='moved' WHERE viewer='p3'; DELETE FROM kept_chats WHERE viewer='p4'")
+  let mut steps = 0
+  while !ami_ready(db) {
+    ami_run(db, "INSERT INTO pins(viewer,session,at) VALUES(?1,'new',1)", [base_codec::json_str("new-" + steps.to_string())])
+    let _ = ami_step(db, 2)
+    steps += 1
+    debug_assert(steps < 20, "bounded batches finish in <20 steps")
+  }
+  ami_check_exact(db, "bounded batch")
+  db.close()
+
+  // 2) Dual-connection WAL concurrent writes during and after preparation.
+  let dir = station_sys::tmpdir() + "/ami-wal-" + host_upkeep::random_hex(6)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp wal dir")
+  let path = dir + "/station.db"
+  let db_main = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db_main) { Ok(_) => (); Err(e) => panic(e.message) }
+  ami_exec(db_main, "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
+  ami_drop_index(db_main)
+  ami_exec(db_main, "INSERT INTO pins(rowid,viewer,session,at) VALUES(1,'a','one',1),(2,'b','two',1),(3,'c','three',1)")
+  ami_exec(db_main, "INSERT INTO kept_chats(rowid,viewer,thread) VALUES(1,'a',1),(2,'b',2),(3,'c',3)")
+  match station_store::install_archive_mark_index(db_main) { Ok(_) => (); Err(e) => panic(e.message) }
+  let db_old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  ami_exec(db_old, "PRAGMA busy_timeout = 5000;")
+  debug_assert(!ami_step(db_main, 1), "first step=1 not done")
+  ami_exec(db_old, "UPDATE OR REPLACE kept_chats SET rowid=-30,thread=4 WHERE viewer='b'; DELETE FROM kept_chats WHERE viewer='a'")
+  ami_exec(db_old, "UPDATE OR REPLACE pins SET rowid=1000,session='four' WHERE viewer='b'; DELETE FROM pins WHERE viewer='a'")
+  ami_exec(db_old, "INSERT INTO pins(viewer,session,at) VALUES('d','new',1); INSERT INTO kept_chats(viewer,thread) VALUES('d',5)")
+  let mut wal_steps = 0
+  while !ami_ready(db_main) {
+    let _ = ami_step(db_main, 1)
+    wal_steps += 1
+    debug_assert(wal_steps < 20, "wal steps bounded")
+  }
+  ami_check_exact(db_main, "wal after prepare")
+  ami_exec(db_old, "DELETE FROM pins WHERE viewer='c'; DELETE FROM kept_chats WHERE viewer='c'")
+  ami_exec(db_old, "INSERT OR REPLACE INTO pins(viewer,session,at) VALUES('d','new',2); UPDATE kept_chats SET thread=6 WHERE viewer='d'")
+  ami_check_exact(db_main, "wal after post-prepare mutations")
+  debug_assert(ami_count(db_main, "SELECT COUNT(*) AS n FROM archive_pin_rows WHERE session='four'", []) == 1L, "pinned four")
+  debug_assert(ami_count(db_main, "SELECT COUNT(*) AS n FROM archive_pin_rows WHERE session='three'", []) == 0L, "unpinned three")
+  debug_assert(ami_count(db_main, "SELECT COUNT(*) AS n FROM archive_keep_rows WHERE thread=6", []) == 1L, "kept 6")
+  debug_assert(ami_count(db_main, "SELECT COUNT(*) AS n FROM archive_keep_rows WHERE thread=3", []) == 0L, "unkept 3")
+  db_old.close()
+  db_main.close()
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  debug_assert(station_sys::unlink(path), "unlink station.db")
+  debug_assert(station_sys::rmdir(dir), "rmdir tmp wal dir")
+
+  // 3) Failed install mid-transaction rolls back cleanly (no partial archive_pin_*/archive_keep_*/archive_mark_meta left).
+  let db_inst = ami_open_mem()
+  ami_drop_index(db_inst)
+  // Temporarily rename kept_chats so CREATE TABLE archive_mark_meta + pins INSERT succeed, then kept INSERT aborts mid-tx.
+  ami_exec(db_inst, "ALTER TABLE kept_chats RENAME TO kept_chats_hidden;")
+  debug_assert(station_store::install_archive_mark_index(db_inst).is_err(), "install fails mid-tx when kept_chats is missing")
+  debug_assert(ami_count(db_inst, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name='archive_mark_meta' OR name LIKE 'archive_pin_%' OR name LIKE 'archive_keep_%'", []) == 0L, "failed install rolled back all meta/tables/triggers")
+  ami_exec(db_inst, "ALTER TABLE kept_chats_hidden RENAME TO kept_chats;")
+  match station_store::install_archive_mark_index(db_inst) { Ok(_) => (); Err(e) => panic("retry install: " + e.message) }
+  debug_assert(ami_ready(db_inst), "retry install succeeds and is ready")
+  db_inst.close()
+
+  // 4) Failed mark batch rolls back rows and cursor.
+  let db_fail = ami_open_mem()
+  ami_drop_index(db_fail)
+  ami_exec(db_fail, "INSERT INTO kept_chats(viewer,thread) VALUES('a',1),('b',2)")
+  match station_store::install_archive_mark_index(db_fail) { Ok(_) => (); Err(e) => panic(e.message) }
+  ami_exec(db_fail, "CREATE TRIGGER fail_archive_mark BEFORE INSERT ON archive_keep_rows WHEN NEW.thread=2 BEGIN SELECT RAISE(ABORT,'failed batch'); END")
+  match builders_core::archive_marks_step(db_fail, 10) {
+    Err(e) => debug_assert(step_err(e).contains("failed batch"), "abort surfaced: " + step_err(e))
+    Ok(_) => panic("failed batch must return Err")
+  }
+  debug_assert(ami_count(db_fail, "SELECT COUNT(*) AS n FROM archive_keep_rows", []) == 0L, "rows rolled back")
+  debug_assert(ami_count(db_fail, "SELECT COUNT(*) AS n FROM archive_mark_meta WHERE kind='kept' AND last_rowid IS NULL", []) == 1L, "cursor rolled back")
+  ami_exec(db_fail, "DROP TRIGGER fail_archive_mark")
+  debug_assert(ami_step(db_fail, 10), "retry batch completes")
+  ami_check_exact(db_fail, "after retry batch")
+  db_fail.close()
+
+  // 5) Wide 64-bit rowids (-9007199254740993, 9007199254740993) and incompatible version=2.
+  let db_wide = ami_open_mem()
+  ami_drop_index(db_wide)
+  ami_exec(db_wide, "INSERT INTO pins(rowid,viewer,session,at) VALUES(-9007199254740993,'a','one',1),(9007199254740993,'b','two',1)")
+  match station_store::install_archive_mark_index(db_wide) { Ok(_) => (); Err(e) => panic(e.message) }
+  debug_assert(!ami_step(db_wide, 1), "wide step 1 not done")
+  debug_assert(!ami_step(db_wide, 1), "wide step 2 not done")
+  debug_assert(ami_step(db_wide, 1), "wide step 3 done")
+  ami_check_exact(db_wide, "wide 64-bit rowids")
+  ami_exec(db_wide, "UPDATE archive_mark_meta SET version=2 WHERE kind='pins'")
+  match readops_chats::archive_marks_ready(db_wide) {
+    Err(e) => debug_assert(readops_core::read_error_message(e).contains("version"), "ready version err: " + readops_core::read_error_message(e))
+    Ok(_) => panic("ready must reject version=2")
+  }
+  match builders_core::archive_marks_step(db_wide, 10) {
+    Err(e) => debug_assert(step_error_text(e).contains("archive mark index version"), "step version err: " + step_error_text(e))
+    Ok(_) => panic("step must reject version=2")
+  }
+  db_wide.close()
+}

@@ -5,7 +5,7 @@
 // reads them as one (read/tail.ts ChainTail).
 import { access, mkdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { coldAfresh, coldWorth } from "../../../client/core-ts/src/cache-policy.ts";
+import { agyCacheOver, coldAfresh, coldWorth, stationAfresh, thresholdFor } from "../../../client/core-ts/src/cache-policy.ts";
 import { LONG_CHAT, afresh, cleared, longChat, resumeLost, threadAddress } from "../agents/instructions.ts";
 import type { Profile } from "../agents/runtime.ts";
 import { cloneFile } from "../ops/clone.ts";
@@ -53,9 +53,15 @@ export function goesAfresh(hub: Hub, key: string, now: number): boolean {
   if (row?.runtimeSessionId == null) return false;
   const u = usageNow(hub.store, key);
   if (u?.lastCallAt === undefined || u.cacheMs === undefined || u.lastCallAt + u.cacheMs > now) return false;
-  const { afreshWhenCold, afreshAbove } = hub.config();
-  const threshold = afreshWhenCold || row.afresh === true ? afreshAbove : undefined;
-  return coldWorth(u.contextTokens ?? 0, u.rereadCost, threshold, row.afresh, afreshWhenCold) && coldAfresh(row.afresh, afreshWhenCold, afreshAbove, u.rereadCost);
+  const { afreshWhenCold, agyColdAfterHour } = hub.config();
+  // (an Antigravity CLI chat's hour counts only where its station is set to: cache-policy.ts `agyCacheOver`)
+  if (!agyCacheOver(row.runtime, u.cacheMs, agyColdAfterHour)) return false;
+  // (an Antigravity CLI chat past its hour whatever reading it again would cost: cache-policy.ts `thresholdFor`)
+  const afreshAbove = thresholdFor(row.runtime, u.cacheMs, hub.config().afreshAbove) as number;
+  // (its station's switch: an Antigravity CLI chat's hour by its own, cache-policy.ts `stationAfresh`)
+  const on = stationAfresh(row.runtime, u.cacheMs, afreshWhenCold, agyColdAfterHour);
+  const threshold = on || row.afresh === true ? afreshAbove : undefined;
+  return coldWorth(u.contextTokens ?? 0, u.rereadCost, threshold, row.afresh, on) && coldAfresh(row.afresh, on, afreshAbove, u.rereadCost);
 }
 
 /// What a session whose runtime session could not be resumed is told as its new one starts: where its earlier

@@ -752,15 +752,21 @@ pub fn project_agent_rates(
     ""
   }
   let _ = ws_scope
-  sql::SqlResult::Ok(base_codec::json_obj([
+  let none_present = present_n == 0 && briefs.length() > 0
+  let fields : Array[(String, base_codec::Json)] = [
     ("title", base_codec::json_str(i18n::tr(lang, "core-views.rates.title"))),
-    ("total", base_codec::json_str(if present_n == 0 && briefs.length() > 0 { "—" } else { i18n::tr(lang, "core-views.rates.value", [("n", count_in_fuv(total_rate, lang))]) })),
-    ("status", base_codec::json_str(status)),
-    ("basis", base_codec::json_str(i18n::tr(lang, "core-views.rates.basis"))),
-    ("rows", base_codec::json_arr(rows_out)),
-    ("more", base_codec::json_str(more)),
-    ("notes", base_codec::json_arr(notes)),
-  ]))
+    ("total", base_codec::json_str(if none_present { "—" } else { i18n::tr(lang, "core-views.rates.value", [("n", count_in_fuv(total_rate, lang))]) })),
+  ]
+  if !none_present {
+    fields.push(("totalRate", base_codec::json_num(total_rate)))
+  }
+  fields.push(("status", base_codec::json_str(status)))
+  fields.push(("basis", base_codec::json_str(i18n::tr(lang, "core-views.rates.basis"))))
+  fields.push(("rows", base_codec::json_arr(rows_out)))
+  fields.push(("activeCount", base_codec::json_num(rows_all.length().to_double())))
+  fields.push(("more", base_codec::json_str(more)))
+  fields.push(("notes", base_codec::json_arr(notes)))
+  sql::SqlResult::Ok(base_codec::json_obj(fields))
 }
 
 fn job_tone_fuv(job : base_codec::Json) -> String {
@@ -784,21 +790,17 @@ fn job_is_service_fuv(job : base_codec::Json) -> Bool {
   j_opt_int(job, "port").is_some() || j_bool(job, "service")
 }
 
-/// Project `chatJobs` topic (`jobs.ts chatJobs`): services and background jobs of a single chat.
-/// When `authoritative_jobs == true` (populated from `GET /jobs?chats=0`, including empty `[]`),
-/// matches strictly against `open_jobs` by `session` (with `thread`/`chat` fallback) and NEVER
-/// falls back to stale `agents[].jobs` embedded in cached chat documents.
-pub fn project_chat_jobs(
+/// Collect the raw jobs of a single chat for the shared job presenter: its agents' held details' `jobs` (`views.ts` an
+/// agent's `jobs`, `get(detail, "jobs") ?? []`, never a row's inline `agents[].jobs`), unless `authoritative_jobs`,
+/// and those of `open_jobs` matching it by `session` (with `thread`/`chat` fallback).
+pub fn collect_chat_jobs(
   db : sql::Sql,
   station : String,
   thread : Int,
   open_jobs : Array[base_codec::Json],
-  now_ms : Int64,
-  summary : Bool = false,
   session : Option[String] = None,
   authoritative_jobs : Bool = false,
-  lang : String = "zh",
-) -> sql::SqlResult[base_codec::Json] {
+) -> sql::SqlResult[Array[base_codec::Json]] {
   let collected : Array[base_codec::Json] = []
   let seen_ids : Map[String, Bool] = Map::new()
   let mut target_session = match session {
@@ -806,8 +808,7 @@ pub fn project_chat_jobs(
     None => ""
   }
 
-  // 1. Look up chat metadata to resolve `session` (and ONLY read cached `agents[].jobs` when
-  //    no authoritative station `/jobs?chats=0` snapshot has been loaded yet!).
+  // 1. Look up chat metadata to resolve `session`, and its agents' details' jobs.
   match store::get_chat_by_thread(db, station, thread) {
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     sql::SqlResult::Ok(Some(rec)) => {
@@ -817,21 +818,29 @@ pub fn project_chat_jobs(
         target_session = if doc_sess.length() > 0 { doc_sess } else { rec.id }
       }
       if !authoritative_jobs {
-        let agents = j_arr(doc, "agents")
-        for i in 0..<agents.length() {
-          let jobs = j_arr(agents[i], "jobs")
-          for j in 0..<jobs.length() {
-            let job = jobs[j]
-            let jid = j_str(job, "id")
-            if jid.length() > 0 && seen_ids.get(jid).is_none() {
-              seen_ids.set(jid, true)
+        for a in j_arr(doc, "agents") {
+          let key = j_str(a, "key")
+          let jobs = if key.length() > 0 { store::session_jobs(db, station, key) } else { None }
+          // (its detail's, none where no detail is held: `views.ts` an agent's `jobs`, `get(detail, "jobs") ?? []`)
+          for job in jobs.unwrap_or([]) {
+            let job_id = j_str(job, "id")
+            if job_id.length() > 0 && seen_ids.get(job_id).is_none() {
+              seen_ids.set(job_id, true)
               collected.push(job)
             }
           }
         }
       }
     }
-    sql::SqlResult::Ok(None) => ()
+    sql::SqlResult::Ok(None) => if !authoritative_jobs && target_session.length() > 0 {
+      for job in store::session_jobs(db, station, target_session).unwrap_or([]) {
+        let job_id = j_str(job, "id")
+        if job_id.length() > 0 && seen_ids.get(job_id).is_none() {
+          seen_ids.set(job_id, true)
+          collected.push(job)
+        }
+      }
+    }
   }
 
   // 2. Include matching live/authoritative station jobs (matching `session` first, matching real
@@ -855,99 +864,7 @@ pub fn project_chat_jobs(
     }
   }
 
-  let mut has_services = false
-  let mut background_count = 0
-  let mut alarm : Option[String] = None
-  let mut service_alarm : Option[String] = None
-  let mut up_svcs = 0
-  let mut restart_svcs = 0
-  let mut live_jobs = 0
-  let jobs_out : Array[base_codec::Json] = []
-
-  for i in 0..<collected.length() {
-    let job = collected[i]
-    let st = j_str(job, "state")
-    let tn = job_tone_fuv(job)
-    let svc = job_is_service_fuv(job)
-    if tn == "off" || (!svc && tn != "live") {
-      continue
-    }
-    if svc && tn == "fail" {
-      match j_opt_int64(job, "endedAt") {
-        Some(ended) => if ended > 0L && now_ms - ended >= 86400000L { continue }
-        None => ()
-      }
-    }
-    if svc {
-      has_services = true
-      if tn == "up" {
-        up_svcs += 1
-      } else if tn == "restart" {
-        restart_svcs += 1
-      }
-    } else {
-      background_count += 1
-      if tn == "live" {
-        live_jobs += 1
-      }
-    }
-    if tn == "fail" {
-      alarm = Some("fail")
-      if svc {
-        service_alarm = Some("fail")
-      }
-    } else if tn == "restart" {
-      if alarm.is_none() {
-        alarm = Some("restart")
-      }
-      if svc && service_alarm.is_none() {
-        service_alarm = Some("restart")
-      }
-    }
-    if !summary {
-      let _ = now_ms
-      let jf : Array[(String, base_codec::Json)] = [
-        ("id", base_codec::json_str(j_str(job, "id"))),
-        ("session", base_codec::json_str(j_str(job, "session"))),
-        ("name", base_codec::json_str(match j_opt_str(job, "name") { Some(nm) => nm; None => j_str(job, "id") })),
-        ("state", base_codec::json_str(if st.length() > 0 { st } else { "running" })),
-        ("command", base_codec::json_str(j_str(job, "command"))),
-        ("restarts", base_codec::json_int(match j_opt_int(job, "restarts") { Some(n) => n; None => 0 })),
-        ("notices", base_codec::json_arr([])),
-        ("tone", base_codec::json_str(tn)),
-        ("service", base_codec::json_bool(svc)),
-      ]
-      push_opt_int(jf, "port", j_opt_int(job, "port"))
-      jobs_out.push(base_codec::json_obj(jf))
-    }
-  }
-
-  let services_parts : Array[String] = []
-  if up_svcs > 0 {
-    services_parts.push(i18n::tr(lang, "core-logic.jobs.services.up", [("n", up_svcs.to_string())]))
-  }
-  if restart_svcs > 0 {
-    services_parts.push(i18n::tr(lang, "core-logic.jobs.services.restarting", [("n", restart_svcs.to_string())]))
-  }
-  let list_sep = i18n::tr(lang, "core-logic.jobs.list_sep")
-  let mut services_note = ""
-  for i in 0..<services_parts.length() {
-    services_note = if i == 0 { services_parts[i] } else { services_note + list_sep + services_parts[i] }
-  }
-  let jobs_note = if live_jobs > 0 { i18n::tr(lang, "core-logic.jobs.live_count", [("n", live_jobs.to_string())]) } else { "" }
-  let total_cur = (if has_services { up_svcs } else { 0 }) + background_count
-  let out : Array[(String, base_codec::Json)] = [
-    ("hasJobs", base_codec::json_bool(has_services || background_count > 0)),
-    ("hasServices", base_codec::json_bool(has_services)),
-    ("backgroundCount", base_codec::json_int(background_count)),
-    ("servicesNote", base_codec::json_str(services_note)),
-    ("jobsNote", base_codec::json_str(jobs_note)),
-    ("allText", base_codec::json_str(i18n::tr(lang, "core-logic.jobs.all", [("n", total_cur.to_string())]))),
-    ("jobs", base_codec::json_arr(jobs_out)),
-  ]
-  push_opt_str(out, "alarm", alarm)
-  push_opt_str(out, "serviceAlarm", service_alarm)
-  sql::SqlResult::Ok(base_codec::json_obj(out))
+  sql::SqlResult::Ok(collected)
 }
 
 /// Project `longJobs` topic (`jobs.ts longJobs`): jobs/services running longer than 1 hour

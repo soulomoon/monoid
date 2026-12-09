@@ -78,3 +78,47 @@ test("homeChat, sessionHomeThread, and idempotent ensureConversationChat (§3.3)
     await r.close();
   }
 });
+
+test("carryHiddenFromOrigin uses immutable external birth thread and ignores scope='all' sessions", async () => {
+  const r = new Rig();
+  try {
+    const birth = r.store.openThread("weixin:bot1", "u1", "t-birth", "Birth", "u1");
+    const extra = r.store.openThread("weixin:bot1", "u1", "t-extra", "Extra", "u1");
+    r.store.insertSession({
+      key: "bot1:u1:t-birth", connect: "bot1", scope: "thread", title: "WeChat",
+      runtime: "claude", profile: "cc", workspace: "/w/wx", token: "twx", createdAt: 1000, lastActiveAt: 1000,
+    });
+    r.store.joinThread(birth.id, "bot1:u1:t-birth", "bot1");
+    r.store.joinThread(extra.id, "bot1:u1:t-birth", "bot1");
+    // Give `extra` newer activity; hiding must stay anchored on the immutable birth thread.
+    r.store.insertMessage({ thread: birth.id, authorKind: "person", author: "u1", text: "first", ts: "1", at: 1000 });
+    r.store.insertMessage({ thread: extra.id, authorKind: "person", author: "u1", text: "latest", ts: "2", at: 2000 });
+
+    // Extra thread has opposite visibility; birth thread has default_hidden=1, ada hidden, bo shown.
+    r.store.setChatHidden("bo@example.com", extra.id, true);
+    r.store.setDefaultHidden(birth.id, true);
+    r.store.setChatHidden("ada@example.com", birth.id, true);
+    r.store.setChatHidden("bo@example.com", birth.id, false);
+
+    const home = ensureConversationChat(r.hub, "bot1:u1:t-birth", "ada@example.com", null);
+    assert.notEqual(home.id, birth.id);
+    assert.notEqual(home.id, extra.id);
+    assert.equal(r.store.chatHiddenFor("ada@example.com", home.id), true, "ada stays hidden from immutable birth thread");
+    assert.equal(r.store.chatHiddenFor("bo@example.com", home.id), false, "bo stays shown via shown_chats from birth thread");
+    assert.equal(r.store.chatHiddenFor("cy@example.com", home.id), true, "third viewer inherits default_hidden from birth thread");
+
+    // Multi-thread single-session bot (`scope: 'all'`) must not inherit hidden state from an arbitrary thread.
+    const singleExt = r.store.openThread("slack:T1", "C9", "900.1", "Single", "U1");
+    r.store.insertSession({
+      key: "singlebot:C9:900.1", connect: "singlebot", scope: "all", title: "Single Bot",
+      runtime: "claude", profile: "cc", workspace: "/w/s", token: "ts", createdAt: 1000, lastActiveAt: 1000,
+    });
+    r.store.joinThread(singleExt.id, "singlebot:C9:900.1", "singlebot");
+    r.store.setDefaultHidden(singleExt.id, true);
+    r.store.setChatHidden("ada@example.com", singleExt.id, true);
+    const singleHome = ensureConversationChat(r.hub, "singlebot:C9:900.1", "ada@example.com", null);
+    assert.equal(r.store.chatHiddenFor("ada@example.com", singleHome.id), false, "scope='all' session must not inherit hidden mark");
+  } finally {
+    await r.close();
+  }
+});

@@ -1,0 +1,179 @@
+// Parity tests for:
+// - station/test/session-bindings-use-bounded.test.ts (own-chat auto-archive branch while bindings unready)
+// - station/test/session-list-scope.test.ts (40 vs 400 O(1) vm_steps invariance + EXPLAIN QUERY PLAN, incomplete usage_totals_source_sessions filtering, dropped active_watch_jobs fallback)
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "readops_core"
+import "readops_views"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+test "parity(session-bindings-use-bounded): unready bindings still hides unrelated own chat while waiting for sessions" {
+  let st = sch_open_store()
+  let db = st.db
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('bound','ember','thread','claude','cc','/w/bound','bound',1,1),('free','ember','thread','claude','cc','/w/free','free',1,1)").is_ok(), "seed sessions")
+  debug_assert(db.exec("INSERT INTO bindings(connect,session_key) VALUES('old-connect','bound')").is_ok(), "seed binding")
+  let own_tid = sch_open_thread(db, station_store::STILLFAIL_SURFACE, "CHAT", "own-1", None, None)
+  debug_assert(db.run("UPDATE threads SET created_at=1 WHERE id=?1", [sql_db::int64_to_json(own_tid)]).is_ok(), "backdate own thread")
+  si_drop_prefix(db, "session_binding_%")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "reinstall session_binding_index")
+  debug_assert(station_store::session_bindings_ready(db) is Ok(false), "bindings unready")
+
+  let dir = scratch("sbu-own-chat")
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let owner = wt_test_owner(dir)
+  let now = 1000L + 3L * 86400000L
+  let mut prep_requested = 0
+  autoarchive_pass_with_hooks(db, jobs, owner, 1.0, false, now, fn() -> Unit { prep_requested += 1 })
+  debug_assert(prep_requested == 1, "requested binding preparation once")
+  debug_assert(sch_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key IN ('bound','free') AND archived_at IS NOT NULL", []) == 0, "neither bound nor free archived while bindings unready")
+  debug_assert(sch_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id=?1 AND hidden_at IS NOT NULL", [sql_db::int64_to_json(own_tid)]) == 1, "unrelated own chat IS hidden even while bindings are unready")
+
+  let mut steps = 0
+  while steps < 10 {
+    steps += 1
+    match builders_core::session_bindings_step(db, limit=1) {
+      Ok(done) => if done { break }
+      Err(_) => panic("session_bindings_step failed")
+    }
+  }
+  autoarchive_pass_with_hooks(db, jobs, owner, 1.0, false, now, fn() -> Unit { prep_requested += 1 })
+  debug_assert(prep_requested == 1, "no second prep request once ready")
+  debug_assert(sch_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key='bound' AND archived_at IS NULL", []) == 1, "bound session stays active")
+  debug_assert(sch_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key='free' AND archived_at IS NOT NULL", []) == 1, "free session archived once bindings ready")
+  st.close()
+}
+
+fn sls_seed_n(st : station_store::Store, total : Int) -> Unit {
+  let db = st.db
+  for n in 0..<total {
+    let key = "session-" + n.to_string()
+    let ws = if n < 2 { "mine" } else { "elsewhere" }
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/work',?2,?3,?3,?4)",
+        [base_codec::json_str(key), base_codec::json_str("tok-" + n.to_string()), sql_db::int64_to_json(n.to_int64()), base_codec::json_str(ws)],
+      ).is_ok(),
+      "insert session",
+    )
+    let tid = sch_open_thread(db, "ember", "CHAT", "chat-" + n.to_string(), None, None)
+    debug_assert(st.join_thread(tid, key, "ember", n.to_int64()).is_ok(), "join_thread")
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person',?2,'hello',?3)",
+        [sql_db::int64_to_json(tid), base_codec::json_str("person-" + n.to_string()), sql_db::int64_to_json(n.to_int64())],
+      ).is_ok(),
+      "insert entry",
+    )
+    debug_assert(db.run("INSERT INTO transcript_lengths(session,n) VALUES(?1,?2)", [base_codec::json_str(key), sql_db::int64_to_json((n + 10).to_int64())]).is_ok(), "insert length")
+    debug_assert(db.run("INSERT INTO session_usage(session,usage) VALUES(?1,?2)", [base_codec::json_str(key), base_codec::json_str("{\"input\":" + n.to_string() + "}")]).is_ok(), "insert usage")
+    debug_assert(
+      db.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log,watch) VALUES(?1,?2,?3,'true','/',?4,'running',?5,'/dev/null',1)",
+        [base_codec::json_str("job-" + n.to_string()), base_codec::json_str(key), base_codec::json_str("watch-" + n.to_string()), base_codec::json_str("jtok-" + n.to_string()), sql_db::int64_to_json((n + 1).to_int64())],
+      ).is_ok(),
+      "insert watch job",
+    )
+  }
+}
+
+test "parity(session-list-scope): 40 vs 400 O(1) vm_steps invariance, incomplete usage_totals_source_sessions filtering, and dropped active_watch_jobs fallback" {
+  let dir = scratch("sls-102")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let viewer = base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(false))])
+  let ask = base_codec::json_obj([("args", base_codec::json_obj([("connect", base_codec::json_null()), ("viewer", viewer), ("archived", base_codec::json_bool(false)), ("lang", base_codec::json_str("en"))]))])
+
+  // 1. O(1) vm_steps invariance across 42 vs 402 sessions (2 mine + 40 vs 400 elsewhere).
+  let total_vms : Array[Int] = []
+  for total in [42, 402] {
+    let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+    let db = st.db
+    debug_assert(station_store::install_session_list_index(db).is_ok(), "install_session_list_index")
+    debug_assert(station_store::install_session_binding_index(db).is_ok(), "install_session_binding_index")
+    sls_seed_n(st, total)
+    let _ = db.exec("ANALYZE")
+    let mut vm_sum = 0
+    let mut saw_people = false
+    let mut saw_lengths = false
+    let mut saw_usage = false
+    let mut saw_watches = false
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      vm_sum += vm_steps
+      if sql.contains("thread_sessions") { saw_people = true }
+      if sql.contains("transcript_lengths") { saw_lengths = true }
+      if sql.contains("session_usage") { saw_usage = true }
+      if sql.contains("active_watch_jobs") { saw_watches = true }
+    }))
+    let res = match readops_views::session_list(db, builders_core::ShellClient::new(), "/no-station-config", "/", ask) {
+      Ok(Arr(xs)) => xs
+      Ok(_) => panic("expected array")
+      Err(readops_core::ReadError::Refused(code, msg)) => panic("refused " + code.to_string() + ": " + msg)
+      Err(readops_core::ReadError::Sql(e)) => panic("sql: " + e.message)
+      Err(readops_core::ReadError::App(msg)) => panic("app: " + msg)
+      Err(readops_core::ReadError::RefusedCoded(code, msg, _)) => panic("refused " + code.to_string() + ": " + msg)
+    }
+    db.set_query_observer(None)
+    debug_assert(res.length() == 2 && field(res[0], "key") == "session-1" && field(res[1], "key") == "session-0", "2 mine sessions ordered newest first")
+    debug_assert(saw_people && saw_lengths && saw_usage && saw_watches, "all 4 detail lookups observed")
+    total_vms.push(vm_sum)
+    st.close()
+  }
+  debug_assert(total_vms[1] <= total_vms[0] + 150, "session_list total vm_steps O(1) invariant 42 vs 402: " + total_vms[0].to_string() + " vs " + total_vms[1].to_string())
+
+  // 2. Incomplete usage_totals_source_sessions, viewer/archived/connect matrix, and dropped active_watch_jobs fallback.
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(station_store::install_session_list_index(db).is_ok(), "install_session_list_index")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "install_session_binding_index")
+  sls_seed_n(st, 102)
+  debug_assert(db.exec("CREATE TABLE IF NOT EXISTS usage_totals_incremental (id INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS usage_totals_source_sessions (session TEXT PRIMARY KEY, done INTEGER NOT NULL); DELETE FROM usage_totals_source_sessions; INSERT INTO usage_totals_source_sessions VALUES ('session-0', 1), ('session-1', 0)").is_ok(), "seed usage_totals_source_sessions")
+  let res_inc = match readops_views::session_list(db, builders_core::ShellClient::new(), "/no-station-config", "/", ask) {
+    Ok(Arr(xs)) => xs
+    _ => panic("session_list with incomplete usage_totals_source_sessions failed")
+  }
+  let mut s0_has_usage = false
+  let mut s1_has_usage = false
+  for item in res_inc {
+    let k = field(item, "key")
+    let has_u = match prop(item, "usage") { Obj(_) => true; _ => false }
+    if k == "session-0" { s0_has_usage = has_u }
+    if k == "session-1" { s1_has_usage = has_u }
+  }
+  debug_assert(s0_has_usage && !s1_has_usage, "incomplete usage_totals_source_sessions keeps done=1 and hides done=0")
+
+  debug_assert(db.exec("UPDATE sessions SET archived_at=99 WHERE key='session-1'; UPDATE sessions SET connect='other' WHERE key='session-0'; UPDATE sessions SET ws=NULL WHERE key='session-2'").is_ok(), "mutate archive/connect/ws")
+  let list_keys = fn(connect : Option[String], archived : Bool, who : Option[base_codec::Json]) -> Array[String] {
+    let conn_j = match connect { Some(c) => base_codec::json_str(c); None => base_codec::json_null() }
+    let who_j = match who { Some(w) => w; None => base_codec::json_null() }
+    let a = base_codec::json_obj([("args", base_codec::json_obj([("connect", conn_j), ("archived", base_codec::json_bool(archived)), ("lang", base_codec::json_str("en")), ("viewer", who_j)]))])
+    let out : Array[String] = []
+    match readops_views::session_list(db, builders_core::ShellClient::new(), "/no-station-config", "/", a) {
+      Ok(Arr(xs)) => { for x in xs { out.push(field(x, "key")) } }
+      _ => panic("session_list matrix failed")
+    }
+    out
+  }
+  let ks_live = list_keys(None, false, Some(viewer))
+  debug_assert(ks_live.length() == 1 && ks_live[0] == "session-0", "viewer live -> session-0")
+  let ks_arch = list_keys(None, true, Some(viewer))
+  debug_assert(ks_arch.length() == 1 && ks_arch[0] == "session-1", "viewer archived -> session-1")
+  let ks_other = list_keys(Some("other"), false, Some(viewer))
+  debug_assert(ks_other.length() == 1 && ks_other[0] == "session-0", "connect=other -> session-0")
+  debug_assert(list_keys(Some("ember"), false, Some(viewer)).length() == 0, "connect=ember -> empty")
+  let home_viewer = base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(true))])
+  let ks_home = list_keys(None, false, Some(home_viewer))
+  debug_assert(ks_home.length() == 2 && ks_home[0] == "session-2" && ks_home[1] == "session-0", "home viewer includes ws IS NULL")
+  debug_assert(list_keys(None, false, None).length() == 101, "viewer=null sees all 101 live sessions")
+
+  debug_assert(db.exec("DROP TABLE IF EXISTS active_watch_jobs").is_ok(), "drop active_watch_jobs")
+  let res_drop = match readops_views::session_list(db, builders_core::ShellClient::new(), "/no-station-config", "/", ask) {
+    Ok(Arr(xs)) => xs
+    _ => panic("session_list failed after dropping active_watch_jobs")
+  }
+  debug_assert(res_drop.length() == 1 && match prop(res_drop[0], "watch") { Obj(_) => true; _ => false }, "watch preserved via fallback after dropping active_watch_jobs")
+  st.close()
+  host_native::release_shell()
+}

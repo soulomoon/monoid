@@ -1,0 +1,792 @@
+// Real-subprocess E2E parity tests for Linux desktop virtual microphone, XDG portal/session discovery,
+// native helper preference/fallback, and private APT screen tools (in linux_screen_tools_e2e.pion):
+// - station/test/linux-mic.test.ts
+// - station/test/linux-portal.test.ts
+// - station/test/linux-screen-tools.test.ts
+
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "station_sys"
+
+extern "C" fn open(path : Ptr, flags : Int) -> Int
+extern "C" fn write(fd : Int, buf : Ptr, len : Int) -> Int
+extern "C" fn close(fd : Int) -> Int
+
+fn ldm_set_env(k : String, v : String) -> Unit {
+  let _ = setenv(k.as_cstr(), v.as_cstr(), 1)
+}
+
+fn ldm_unset_env(k : String) -> Unit {
+  let _ = unsetenv(k.as_cstr())
+}
+
+fn ldm_restore_env(w : World, saved : Array[(String, Option[String])]) -> Unit {
+  let _ = w
+  for item in saved {
+    match item.1 {
+      Some(v) => ldm_set_env(item.0, v)
+      None => ldm_unset_env(item.0)
+    }
+  }
+}
+
+fn ldm_save_env(w : World, keys : Array[String]) -> Array[(String, Option[String])] {
+  let out : Array[(String, Option[String])] = []
+  for k in keys { out.push((k, env_get(w, k))) }
+  out
+}
+
+fn ldm_write_exec(path : String, body : String) -> Result[Unit, String] {
+  if !station_sys::write_file_atomic(path, body.to_bytes(), mode=493) {
+    return Err("failed to write executable: " + path)
+  }
+  Ok(())
+}
+
+fn ldm_read_text(path : String) -> String {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+}
+
+struct LdmBuf {
+  mut buf : String
+}
+
+fn ldm_read_all(w : World, fd : Int) -> String {
+  let sb = StringBuilder::new()
+  while true {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { break }
+    sb.write_string(chunk)
+  }
+  sb.to_string()
+}
+
+fn ldm_read_line(w : World, fd : Int, carry : LdmBuf) -> Result[String, String] {
+  while true {
+    let at = carry.buf.index_of("\n")
+    if at >= 0 {
+      let line = carry.buf.slice(0, at)
+      carry.buf = carry.buf.slice(at + 1, carry.buf.length())
+      return Ok(line)
+    }
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { return Err("EOF before line") }
+    carry.buf = carry.buf + chunk
+  }
+  Err("unreachable")
+}
+
+fn ldm_read_frame(w : World, fd : Int, carry : LdmBuf) -> Result[(Int, Bytes), String] {
+  while carry.buf.to_bytes().length() < 5 {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { return Err("EOF before frame header") }
+    carry.buf = carry.buf + chunk
+  }
+  let hb = carry.buf.to_bytes()
+  let kind = hb[0].to_int() & 255
+  let len = ((hb[1].to_int() & 255) << 24) | ((hb[2].to_int() & 255) << 16) | ((hb[3].to_int() & 255) << 8) | (hb[4].to_int() & 255)
+  while carry.buf.to_bytes().length() < 5 + len {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { return Err("EOF before frame body") }
+    carry.buf = carry.buf + chunk
+  }
+  let all = carry.buf.to_bytes()
+  let body = all.slice(5, 5 + len)
+  carry.buf = all.slice(5 + len, all.length()).to_string()
+  Ok((kind, body))
+}
+
+fn ldm_u64_be(b : Bytes, at : Int) -> Int64 {
+  let mut v = 0L
+  for i in 0..<8 { v = (v << 8) | (b[at + i].to_int() & 255).to_int64() }
+  v
+}
+
+fn ldm_mic_pkt(epoch : Int64, pcm : String) -> String {
+  let hdr = Bytes::new(5)
+  let e = epoch.to_int()
+  hdr[0] = 0.to_byte()
+  hdr[1] = ((e >> 24) & 255).to_byte()
+  hdr[2] = ((e >> 16) & 255).to_byte()
+  hdr[3] = ((e >> 8) & 255).to_byte()
+  hdr[4] = (e & 255).to_byte()
+  host_connects::screen_packet(23, hdr.to_string() + pcm)
+}
+
+fn ldm_portal_fixture() -> String {
+  "import json, os, struct, sys, time\n" +
+  "if os.environ.get('SF_TEST_PORTAL_PIDS'):\n" +
+  "    with open(os.environ['SF_TEST_PORTAL_PIDS'], 'a') as out: out.write(f'{os.getpid()}\\n')\n" +
+  "if os.environ.get('SF_TEST_PORTAL_ENV_LOG'):\n" +
+  "    with open(os.environ['SF_TEST_PORTAL_ENV_LOG'], 'w') as out:\n" +
+  "        out.write(json.dumps({k: os.environ.get(k, '') for k in ['WAYLAND_DISPLAY','DISPLAY','XAUTHORITY','XDG_SESSION_TYPE']}))\n" +
+  "def send(kind, data):\n" +
+  "    if isinstance(data, dict): data = json.dumps(data).encode()\n" +
+  "    sys.stdout.buffer.write(struct.pack('>BI', kind, len(data)) + data)\n" +
+  "    sys.stdout.buffer.flush()\n" +
+  "send(1, {'type': 'consent'})\n" +
+  "ready_body = json.dumps({'type': 'ready', 'width': 800, 'height': 600}).encode()\n" +
+  "ready_pkt = struct.pack('>BI', 1, len(ready_body)) + ready_body\n" +
+  "if os.environ.get('SF_TEST_PORTAL_SPLIT_READY'):\n" +
+  "    sys.stdout.buffer.write(ready_pkt[:9])\n" +
+  "    sys.stdout.buffer.flush()\n" +
+  "if os.environ.get('SF_TEST_PORTAL_GO'):\n" +
+  "    with open(os.environ['SF_TEST_PORTAL_GO'], 'r') as g: g.read()\n" +
+  "if os.environ.get('SF_TEST_PORTAL_FAIL'):\n" +
+  "    send(1, {'type': 'error', 'message': 'cancelled'})\n" +
+  "    sys.exit(1)\n" +
+  "if os.environ.get('SF_TEST_PORTAL_SPLIT_READY'):\n" +
+  "    sys.stdout.buffer.write(ready_pkt[9:])\n" +
+  "    sys.stdout.buffer.flush()\n" +
+  "else:\n" +
+  "    send(1, {'type': 'ready', 'width': 800, 'height': 600})\n" +
+  "for line in sys.stdin:\n" +
+  "    item = json.loads(line)\n" +
+  "    if os.environ.get('SF_TEST_PORTAL_LOG'):\n" +
+  "        with open(os.environ['SF_TEST_PORTAL_LOG'], 'a') as out: out.write(json.dumps(item) + '\\n')\n" +
+  "    if item.get('op') == 'start':\n" +
+  "        send(1, {'type': 'picture', 'width': 400, 'height': 300})\n" +
+  "        send(2, b'\\xff\\xd8A\\xff\\xd9')\n" +
+  "    elif item.get('op') == 'input' and os.environ.get('SF_TEST_INPUT_ERROR'):\n" +
+  "        send(1, {'type': 'input_error', 'code': 'textUnsupported'})\n" +
+  "    elif item.get('op') == 'input' and item.get('event', {}).get('t') == 'key' and item.get('event', {}).get('keycode') == 30 and item.get('event', {}).get('kind') == 'up':\n" +
+  "        send(2, b'\\xff\\xd8B\\xff\\xd9')\n" +
+  "    elif item.get('op') == 'close':\n" +
+  "        if os.environ.get('SF_TEST_PORTAL_STALL_CLOSE'):\n" +
+  "            os.close(1)\n" +
+  "            time.sleep(30)\n" +
+  "        if os.environ.get('SF_TEST_PORTAL_CLEAN'):\n" +
+  "            with open(os.environ['SF_TEST_PORTAL_CLEAN'], 'a') as out: out.write('CLEAN_EXIT\\n')\n" +
+  "        break\n"
+}
+
+fn test_linux_portal_subprocess_e2e(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/linux-portal-e2e"; let assets = root + "/assets"; let data = root + "/data"
+  let _ = station_sys::mkdir_p(assets); let _ = station_sys::mkdir_p(data)
+  ldm_write_exec(assets + "/linux-portal.py", ldm_portal_fixture())?
+  let keys = ["XDG_SESSION_TYPE","WAYLAND_DISPLAY","DISPLAY","XAUTHORITY","STILLFAIL_SCREEN_LINUX","SF_TEST_PORTAL_LOG","SF_TEST_PORTAL_PIDS","SF_TEST_PORTAL_CLEAN","SF_TEST_PORTAL_GO","SF_TEST_PORTAL_FAIL","SF_TEST_INPUT_ERROR","SF_TEST_PORTAL_ENV_LOG","SF_TEST_PORTAL_SPLIT_READY","SF_TEST_PORTAL_STALL_CLOSE","PATH"]
+  let saved = ldm_save_env(w, keys)
+  ldm_set_env("XDG_SESSION_TYPE", "wayland"); ldm_set_env("WAYLAND_DISPLAY", "wayland-0")
+  ldm_unset_env("DISPLAY"); ldm_unset_env("XAUTHORITY")
+  ldm_set_env("STILLFAIL_SCREEN_LINUX", root + "/no-native-helper"); ldm_set_env("PATH", "/usr/bin:/bin")
+  ldm_unset_env("SF_TEST_PORTAL_FAIL"); ldm_unset_env("SF_TEST_INPUT_ERROR"); ldm_unset_env("SF_TEST_PORTAL_ENV_LOG")
+  // P1-4 (R4): Rapid start + immediate shutdown must never recreate watcher or hang scope join.
+  for _ in 0..<5 { let _ = host_connects::with_connects(w, data, "", fn(_c : host_connects::ConnectsHandle) -> Unit { () }) }
+  ldm_unset_env("SF_TEST_PORTAL_GO"); ldm_unset_env("SF_TEST_PORTAL_SPLIT_READY"); ldm_unset_env("SF_TEST_PORTAL_STALL_CLOSE")
+
+  // 1a. Normal portal flow: consent -> ready -> start -> JPEG -> keyframe replay -> ordered input -> single close & clean exit.
+  let log_path = root + "/input.jsonl"
+  let pids_path = root + "/pids"
+  let clean_path = root + "/clean"
+  ldm_set_env("SF_TEST_PORTAL_LOG", log_path)
+  ldm_set_env("SF_TEST_PORTAL_PIDS", pids_path)
+  ldm_set_env("SF_TEST_PORTAL_CLEAN", clean_path)
+  let reader = host_connects::ScreenReader::{ name: "Lin", device: "dev-1", client: "c-1", app: "web", self_id: "u-1" }
+  let ask = "{\"codecs\":[\"jpeg\"],\"control\":true,\"maxWidth\":400,\"maxHeight\":300,\"fps\":15}"
+  let mut err1 : Option[String] = None
+  let (sfd, cfd) = host_runtime::socketpair(false)?
+  let stop1 = host_runtime::CancelToken::new()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      host_connects::serve_desktop_screen(w, stop1, sfd, data, assets, host_connects::ScreenViews::new(), reader, ask, false)
+    })
+    let carry = LdmBuf::{ buf: "" }
+    let head = match ldm_read_line(w, cfd, carry) { Ok(l) => l; Err(e) => { err1 = Some("head: " + e); ""; } }
+    if err1.is_none() && !head.contains("\"status\":200") { err1 = Some("expected 200 head, got: " + head) }
+    let mut ts1 = 0L
+    let mut got_cfg = false
+    let mut got_frame1 = false
+    while err1.is_none() && (!got_cfg || !got_frame1) {
+      match ldm_read_frame(w, cfd, carry) {
+        Ok((1, b)) => {
+          let s = b.to_string()
+          if !s.contains("\"codec\":\"jpeg\"") || !s.contains("\"width\":400") || !s.contains("\"height\":300") {
+            err1 = Some("unexpected config: " + s)
+          }
+          got_cfg = true
+        }
+        Ok((2, b)) => {
+          if b.length() != 14 || (b[9].to_int() & 255) != 255 || (b[10].to_int() & 255) != 216 || (b[11].to_int() & 255) != 65 {
+            err1 = Some("unexpected JPEG payload len=" + b.length().to_string())
+          }
+          ts1 = ldm_u64_be(b, 1)
+          got_frame1 = true
+        }
+        Ok(_) => ()
+        Err(e) => err1 = Some("frame1: " + e)
+      }
+    }
+    if err1.is_none() {
+      let _ = tcp_write(w, cfd, host_connects::screen_packet(18, ""))
+      let mut got_kf = false
+      while err1.is_none() && !got_kf {
+        match ldm_read_frame(w, cfd, carry) {
+          Ok((2, b)) => {
+            if ldm_u64_be(b, 1) <= ts1 { err1 = Some("keyframe replay ts2 <= ts1") }
+            got_kf = true
+          }
+          Ok(_) => ()
+          Err(e) => err1 = Some("keyframe: " + e)
+        }
+      }
+    }
+    if err1.is_none() {
+      let evs = host_connects::screen_packet(16, "{\"t\":\"pointer\",\"kind\":\"move\",\"x\":0.25,\"y\":0.5,\"buttons\":0}") +
+      host_connects::screen_packet(16, "{\"t\":\"key\",\"kind\":\"down\",\"key\":\"a\",\"code\":\"KeyA\",\"mods\":2}") +
+      host_connects::screen_packet(16, "{\"t\":\"key\",\"kind\":\"up\",\"key\":\"a\",\"code\":\"KeyA\",\"mods\":0}")
+      let _ = tcp_write(w, cfd, evs)
+      let mut got_ack = false
+      while err1.is_none() && !got_ack {
+        match ldm_read_frame(w, cfd, carry) {
+          Ok((2, b)) if b.length() == 14 && (b[11].to_int() & 255) == 66 => got_ack = true
+          Ok(_) => ()
+          Err(e) => err1 = Some("input ack: " + e)
+        }
+      }
+      let _ = shutdown(cfd, 1)
+    }
+    tcp_close(w, cfd)
+  })
+  if let Some(e) = err1 { ldm_restore_env(w, saved); return Err(e) }
+  let logged = ldm_read_text(log_path)
+  let mut close_count = 0
+  for line in logged.split("\n") {
+    if line.contains("\"op\": \"close\"") { close_count += 1 }
+  }
+  if !logged.contains("\"op\": \"start\"") || !logged.contains("\"t\": \"pointer\"") ||
+  !logged.contains("\"keycode\": 29, \"kind\": \"down\"") || !logged.contains("\"keycode\": 30, \"kind\": \"down\"") ||
+  !logged.contains("\"keycode\": 29, \"kind\": \"up\"") || !logged.contains("\"keycode\": 30, \"kind\": \"up\"") ||
+  close_count != 1 || ldm_read_text(clean_path).trim() != "CLEAN_EXIT" {
+    ldm_restore_env(w, saved)
+    return Err("portal log/close mismatch (closes=" + close_count.to_string() + " clean=" + ldm_read_text(clean_path).trim() + "): " + logged)
+  }
+  let pid_str = ldm_read_text(pids_path).trim()
+  let pid = base_codec::parse_int64_str(pid_str).unwrap_or(0L).to_int()
+  if pid <= 0 || hc_pid_gone(pid) == 0 {
+    ldm_restore_env(w, saved)
+    return Err("portal helper pid still alive after close: " + pid_str)
+  }
+
+  // 1b. Controllable consent gate + split ready frame across 4s consent timeout (P2-2):
+  // pending consent returns asking=true, background watcher clears asking & updates 800x600 BEFORE 2nd open.
+  let data_gate = root + "/data-consent"
+  let _ = station_sys::mkdir_p(data_gate)
+  let go_fifo = root + "/portal-go-fifo"
+  let gate_pids = root + "/pids-consent"
+  let gate_clean = root + "/clean-consent"
+  let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["/usr/bin/mkfifo", go_fifo], 3000)?
+  ldm_set_env("SF_TEST_PORTAL_GO", go_fifo)
+  ldm_set_env("SF_TEST_PORTAL_PIDS", gate_pids)
+  ldm_set_env("SF_TEST_PORTAL_CLEAN", gate_clean)
+  ldm_set_env("SF_TEST_PORTAL_SPLIT_READY", "1")
+  let mut err_g2 : Option[String] = None
+  let _ = host_connects::with_connects(w, data_gate, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    let (sfd_g1, cfd_g1) = match host_runtime::socketpair(false) {
+      Ok(p) => p
+      Err(e) => { err_g2 = Some("1b socketpair1: " + e); return }
+    }
+    let mut head_g1 = ""
+    let views1 = connects.screen_views
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_g1, data_gate, assets, move views1, reader, ask, false)
+      })
+      head_g1 = ldm_read_all(w, cfd_g1)
+      tcp_close(w, cfd_g1)
+    })
+    if !head_g1.contains("\"status\":503") || !head_g1.contains("\"reason\":\"linuxPortalConsent\"") ||
+    !head_g1.contains("\"asking\":true") || head_g1.contains("\"help\"") {
+      err_g2 = Some("1b pending consent mismatch: " + head_g1)
+      return
+    }
+    let listing1 = base_codec::json_stringify(connects.desktop_screens())
+    if !listing1.contains("\"reason\":\"linuxPortalConsent\"") || !listing1.contains("\"asking\":true") {
+      err_g2 = Some("1b desktop_screens missing pending linuxPortalConsent: " + listing1)
+      return
+    }
+    let ver_before = connects.screen_views.version()
+    // Open consent gate (O_WRONLY unblocks parked helper's open(go_fifo, 'r')).
+    let gfd = open(go_fifo.as_cstr(), 1)
+    if gfd >= 0 { let _ = write(gfd, "ok\n".as_cstr(), 3); let _ = close(gfd) }
+    // P2-1 & P2-2: BEFORE 2nd open, background watcher MUST bump ScreenViews version (push to subscribers)
+    // and clear linuxPortalConsent + record 800x600 without polling desktop_screens!
+    let mut pushed = false
+    let r_poll : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+    if let Ok(rp) = r_poll {
+      let poll_until = clock_monotonic_us() + 3000000L
+      while clock_monotonic_us() < poll_until { if connects.screen_views.version() > ver_before { pushed = true; break }; let _ = rp.wait(w, 25) }
+      rp.close(w)
+    }
+    let listing2 = base_codec::json_stringify(connects.desktop_screens())
+    if !pushed || listing2.contains("linuxPortalConsent") || !listing2.contains("\"width\":800") || !listing2.contains("\"height\":600") {
+      err_g2 = Some("1b P2-1/P2-2: pushed=" + pushed.to_string() + " listing=" + listing2); return
+    }
+    let (sfd_g2, cfd_g2) = match host_runtime::socketpair(false) { Ok(p) => p; Err(e) => { err_g2 = Some("1b socketpair2: " + e); return } }
+    let views2 = connects.screen_views
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_g2, data_gate, assets, move views2, reader, ask, false) })
+      let carry = LdmBuf::{ buf: "" }
+      let h2 = ldm_read_line(w, cfd_g2, carry).unwrap_or("")
+      if !h2.contains("\"status\":200") { err_g2 = Some("1b retry head: " + h2) }
+      let mut got_jpeg = false
+      while err_g2.is_none() && !got_jpeg {
+        match ldm_read_frame(w, cfd_g2, carry) { Ok((2, _)) => got_jpeg = true; Ok(_) => (); Err(e) => err_g2 = Some("1b retry frame: " + e) }
+      }
+      let _ = shutdown(cfd_g2, 1); tcp_close(w, cfd_g2)
+    })
+    // P2-1 (R5): Background error clears asking, publishes linuxPortalUnavailable in desktop_screens(), and first retry launches fresh helper!
+    let fail_fifo = root + "/portal-fail-fifo"
+    let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["/usr/bin/mkfifo", fail_fifo], 3000)
+    ldm_set_env("SF_TEST_PORTAL_GO", fail_fifo); ldm_set_env("SF_TEST_PORTAL_FAIL", "1"); ldm_unset_env("SF_TEST_PORTAL_SPLIT_READY")
+    let (sfd_f1, cfd_f1) = match host_runtime::socketpair(false) { Ok(p) => p; Err(e) => { err_g2 = Some("1b fail sp1: " + e); return } }
+    let views3 = connects.screen_views
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_f1, data_gate, assets, move views3, reader, ask, false) })
+      let _ = ldm_read_all(w, cfd_f1); tcp_close(w, cfd_f1)
+    })
+    let ver_fail = connects.screen_views.version()
+    let ffd = open(fail_fifo.as_cstr(), 1)
+    if ffd >= 0 { let _ = write(ffd, "go\n".as_cstr(), 3); let _ = close(ffd) }
+    let mut fail_pushed = false
+    let r_pf : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+    if let Ok(rp) = r_pf {
+      let until_f = clock_monotonic_us() + 3000000L
+      while clock_monotonic_us() < until_f { if connects.screen_views.version() > ver_fail { fail_pushed = true; break }; let _ = rp.wait(w, 25) }
+      rp.close(w)
+    }
+    let listing_fail = base_codec::json_stringify(connects.desktop_screens())
+    if !fail_pushed || !listing_fail.contains("\"reason\":\"linuxPortalUnavailable\"") || listing_fail.contains("linuxPortalConsent") {
+      err_g2 = Some("1b P2-1 bg fail listing=" + listing_fail); return
+    }
+    ldm_unset_env("SF_TEST_PORTAL_GO"); ldm_unset_env("SF_TEST_PORTAL_FAIL")
+    let (sfd_f2, cfd_f2) = match host_runtime::socketpair(false) { Ok(p) => p; Err(e) => { err_g2 = Some("1b fail sp2: " + e); return } }
+    let views4 = connects.screen_views
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_f2, data_gate, assets, move views4, reader, ask, false) })
+      let carry = LdmBuf::{ buf: "" }
+      let hf = ldm_read_line(w, cfd_f2, carry).unwrap_or("")
+      if !hf.contains("\"status\":200") { err_g2 = Some("1b P2-1 first retry did not launch fresh helper: " + hf) }
+      let _ = shutdown(cfd_f2, 1); tcp_close(w, cfd_f2)
+    })
+    let listing_ok = base_codec::json_stringify(connects.desktop_screens())
+    if listing_ok.contains("linuxPortalUnavailable") { err_g2 = Some("1b P2-1 retry did not clear failure: " + listing_ok) }
+  })
+  // P1-4 (R4): Rapid start + immediate shutdown must never recreate watcher or hang scope join.
+  for _ in 0..<5 { let _ = host_connects::with_connects(w, data_gate, "", fn(_c : host_connects::ConnectsHandle) -> Unit { () }) }
+  ldm_unset_env("SF_TEST_PORTAL_GO"); ldm_unset_env("SF_TEST_PORTAL_FAIL"); ldm_unset_env("SF_TEST_PORTAL_SPLIT_READY")
+  if let Some(e) = err_g2 { ldm_restore_env(w, saved); return Err(e) }
+  let reused_pids : Array[String] = []
+  for line in ldm_read_text(gate_pids).trim().split("\n") { if line.trim() != "" { reused_pids.push(line.trim()) } }
+  if reused_pids.length() != 3 || !ldm_read_text(gate_clean).contains("CLEAN_EXIT") {
+    ldm_restore_env(w, saved); return Err("1b expected 3 helper PIDs (reused+failed+fresh) + CLEAN_EXIT, got pids=" + reused_pids.length().to_string())
+  }
+
+  // 1b3 (P2-3): Missing linux-portal.py on Wayland returns linuxPortalUnavailable with matching portal wording (not linuxWayland).
+  let empty_assets = root + "/empty-assets"
+  let _ = station_sys::mkdir_p(empty_assets)
+  let (sfd_miss, cfd_miss) = host_runtime::socketpair(false)?
+  let mut head_miss = ""
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_miss, data, empty_assets, host_connects::ScreenViews::new(), reader, ask, false) })
+    head_miss = ldm_read_all(w, cfd_miss); tcp_close(w, cfd_miss)
+  })
+  if !head_miss.contains("\"status\":503") || !head_miss.contains("\"reason\":\"linuxPortalUnavailable\"") || head_miss.contains("not yet supported") {
+    ldm_restore_env(w, saved); return Err("1b3 P2-3 missing portal helper reason/message mismatch: " + head_miss)
+  }
+
+  // 1b2 (P1-4): Helper closes stdout on close and stalls 30s -> MUST still be killed/reaped within 2s grace deadline.
+  let stall_pids = root + "/pids-stall-close"
+  ldm_set_env("SF_TEST_PORTAL_PIDS", stall_pids)
+  ldm_set_env("SF_TEST_PORTAL_STALL_CLOSE", "1")
+  let (sfd_st, cfd_st) = host_runtime::socketpair(false)?
+  let mut err_st : Option[String] = None
+  let stall_start = clock_monotonic_us()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_st, data, assets, host_connects::ScreenViews::new(), reader, ask, false) })
+    let carry = LdmBuf::{ buf: "" }
+    let h_st = ldm_read_line(w, cfd_st, carry).unwrap_or("")
+    if !h_st.contains("\"status\":200") { err_st = Some("1b2 head: " + h_st) }
+    let mut got_j = false
+    while err_st.is_none() && !got_j {
+      match ldm_read_frame(w, cfd_st, carry) { Ok((2, _)) => got_j = true; Ok(_) => (); Err(e) => err_st = Some("1b2 frame: " + e) }
+    }
+    let _ = shutdown(cfd_st, 1); tcp_close(w, cfd_st)
+  })
+  let stall_ms = (clock_monotonic_us() - stall_start) / 1000L
+  ldm_unset_env("SF_TEST_PORTAL_STALL_CLOSE")
+  if let Some(e) = err_st { ldm_restore_env(w, saved); return Err(e) }
+  let spid = base_codec::parse_int64_str(ldm_read_text(stall_pids).trim()).unwrap_or(0L).to_int()
+  if spid <= 0 || hc_pid_gone(spid) == 0 || stall_ms >= 5000L {
+    ldm_restore_env(w, saved); return Err("1b2 stalled-after-EOF helper not reaped within grace deadline: ms=" + stall_ms.to_string() + " pid=" + spid.to_string())
+  }
+
+  // 1c. Refused desktop portal returns 503 with linuxPortalUnavailable + help=linux-desktop.
+  ldm_set_env("SF_TEST_PORTAL_FAIL", "1")
+  let (sfd2, cfd2) = host_runtime::socketpair(false)?
+  let mut head2 = ""
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd2, data, assets, host_connects::ScreenViews::new(), reader, ask, false) })
+    head2 = ldm_read_all(w, cfd2); tcp_close(w, cfd2)
+  })
+  ldm_unset_env("SF_TEST_PORTAL_FAIL")
+  if !head2.contains("\"status\":503") || !head2.contains("cancelled") || !head2.contains("\"reason\":\"linuxPortalUnavailable\"") || !head2.contains("\"help\":\"linux-desktop\"") {
+    ldm_restore_env(w, saved); return Err("expected 503 linuxPortalUnavailable + help, got: " + head2)
+  }
+
+  // 1d. Simultaneous portal openings prepare separate sessions (2 distinct PIDs), both reaped on close.
+  let pids2 = root + "/pids-concurrent"
+  ldm_set_env("SF_TEST_PORTAL_PIDS", pids2)
+  let (sa, ca) = host_runtime::socketpair(false)?
+  let (sb, cb) = host_runtime::socketpair(false)?
+  let stop_c = host_runtime::CancelToken::new()
+  let mut conc_err : Option[String] = None
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, stop_c, sa, data, assets, host_connects::ScreenViews::new(), reader, ask, true) })
+    spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, stop_c, sb, data, assets, host_connects::ScreenViews::new(), reader, ask, true) })
+    let ca_ref = LdmBuf::{ buf: "" }
+    let cb_ref = LdmBuf::{ buf: "" }
+    let ha = ldm_read_line(w, ca, ca_ref).unwrap_or("")
+    let hb = ldm_read_line(w, cb, cb_ref).unwrap_or("")
+    if !ha.contains("\"status\":200") || !hb.contains("\"status\":200") {
+      conc_err = Some("concurrent opens failed: " + ha + " / " + hb)
+    }
+    tcp_close(w, ca)
+    tcp_close(w, cb)
+  })
+  if let Some(e) = conc_err { ldm_restore_env(w, saved); return Err(e) }
+  let conc_pids : Array[Int] = []
+  for line in ldm_read_text(pids2).trim().split("\n") {
+    if let Some(p) = base_codec::parse_int64_str(line.trim()) { conc_pids.push(p.to_int()) }
+  }
+  if conc_pids.length() != 2 || conc_pids[0] == conc_pids[1] {
+    ldm_restore_env(w, saved)
+    return Err("expected 2 distinct portal PIDs, got " + conc_pids.length().to_string())
+  }
+  for p in conc_pids {
+    if hc_pid_gone(p) == 0 { ldm_restore_env(w, saved); return Err("concurrent portal pid still alive") }
+  }
+
+  // 1e. Localized textUnsupported reaches member over serve_desktop_screen in both EN and ZH.
+  ldm_set_env("SF_TEST_INPUT_ERROR", "1")
+  let check_lang = fn(lang : String, want : String) -> Result[Unit, String] {
+    let d = root + "/data-lang-" + lang
+    let _ = station_sys::mkdir_p(d)
+    let _ = station_sys::write_file_atomic(d + "/config.json", ("{\"language\":\"" + lang + "\"}").to_bytes())
+    let (sfd_l, cfd_l) = host_runtime::socketpair(false)?
+    let mut got_end = ""
+    let mut lerr : Option[String] = None
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_l, d, assets, host_connects::ScreenViews::new(), reader, ask, false)
+      })
+      let carry = LdmBuf::{ buf: "" }
+      let hl = ldm_read_line(w, cfd_l, carry).unwrap_or("")
+      if !hl.contains("\"status\":200") { lerr = Some("lang " + lang + " head: " + hl) }
+      let mut sent_txt = false
+      while lerr.is_none() && got_end == "" {
+        match ldm_read_frame(w, cfd_l, carry) {
+          Ok((2, _)) if !sent_txt => {
+            sent_txt = true
+            let _ = tcp_write(w, cfd_l, host_connects::screen_packet(16, "{\"t\":\"text\",\"text\":\"hello\"}"))
+          }
+          Ok((3, b)) if b.to_string().contains("\"ended\"") => got_end = b.to_string()
+          Ok(_) => ()
+          Err(e) => lerr = Some("lang " + lang + " eof before end frame: " + e)
+        }
+      }
+      tcp_close(w, cfd_l)
+    })
+    if let Some(e) = lerr { return Err(e) }
+    if !got_end.contains(want) {
+      return Err("lang " + lang + " expected '" + want + "' in end frame, got: " + got_end)
+    }
+    Ok(())
+  }
+  let r_en = check_lang("en", "cannot receive that text")
+  let r_zh = if r_en.is_ok() { check_lang("zh", "当前应用无法接收这段文字") } else { r_en }
+  ldm_restore_env(w, saved)
+  r_zh
+}
+
+fn test_linux_session_discovery_and_native_fallback_e2e(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/linux-session-e2e"
+  let bin = root + "/bin"
+  let assets = root + "/assets"
+  let data = root + "/data"
+  let _ = station_sys::mkdir_p(bin)
+  let _ = station_sys::mkdir_p(assets)
+  let _ = station_sys::mkdir_p(data)
+  ldm_write_exec(assets + "/linux-portal.py", ldm_portal_fixture())?
+  let uid = station_sys::getuid().to_string()
+  let env_log = root + "/portal-env.json"
+  let native_env_log = root + "/native-env.json"
+  let native_bin = root + "/fake-screen-linux"
+  let native_script = "#!/usr/bin/python3\nimport json, os, struct, sys\n" +
+  "if sys.argv[1] == 'status':\n" +
+  "    if os.environ.get('SF_NATIVE_OK') == '1':\n" +
+  "        with open('" + native_env_log + "', 'w') as f:\n" +
+  "            f.write(json.dumps({k: os.environ.get(k, '') for k in ['DISPLAY','WAYLAND_DISPLAY','XAUTHORITY']}))\n" +
+  "        print(json.dumps({'ok': True, 'backend': 'x11', 'capture': True, 'display': {'id': 0, 'width': 640, 'height': 480}}))\n" +
+  "    else:\n" +
+  "        print(json.dumps({'ok': False, 'capture': False, 'unsupported': 'waylandNoWlr'}))\n" +
+  "    sys.exit(0)\n" +
+  "def send(k, b):\n" +
+  "    sys.stdout.buffer.write(struct.pack('>BI', k, len(b)) + b)\n" +
+  "    sys.stdout.buffer.flush()\n" +
+  "sys.stdin.readline()\n" +
+  "send(1, json.dumps({'width': 640, 'height': 480, 'codec': 'jpeg', 'regions': True}).encode())\n" +
+  "send(2, struct.pack('>II', 640, 480))\n" +
+  "send(3, struct.pack('>BQ', 1, 1000) + b'\\xff\\xd8A\\xff\\xd9')\n"
+  ldm_write_exec(native_bin, native_script)?
+
+  let keys = [
+    "PATH", "HOME", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE",
+    "STILLFAIL_SCREEN_LINUX", "SF_TEST_PORTAL_ENV_LOG", "SF_NATIVE_OK",
+    "SF_TEST_PORTAL_LOG", "SF_TEST_PORTAL_PIDS", "SF_TEST_PORTAL_CLEAN", "SF_TEST_PORTAL_GO",
+  ]
+  let saved = ldm_save_env(w, keys)
+  ldm_set_env("PATH", bin + ":/usr/bin:/bin")
+  ldm_set_env("HOME", root)
+  ldm_set_env("DISPLAY", ":old")
+  ldm_set_env("XAUTHORITY", "/stale-auth")
+  ldm_set_env("WAYLAND_DISPLAY", "wayland-old")
+  ldm_set_env("STILLFAIL_SCREEN_LINUX", native_bin)
+  ldm_set_env("SF_TEST_PORTAL_ENV_LOG", env_log)
+  ldm_unset_env("SF_TEST_PORTAL_LOG")
+  ldm_unset_env("SF_TEST_PORTAL_PIDS")
+  ldm_unset_env("SF_TEST_PORTAL_CLEAN")
+  ldm_unset_env("SF_TEST_PORTAL_GO")
+
+  // 2a. Wayland logind + systemctl -> native returns capture:false -> falls back to portal with isolated Wayland env.
+  ldm_set_env("SF_NATIVE_OK", "0")
+  ldm_write_exec(bin + "/loginctl", "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then\n  printf '7 " + uid + " lin seat0 tty2\\n'\nelse\n  printf 'User=" + uid + "\\nType=wayland\\nClass=user\\nActive=yes\\nRemote=no\\nDisplay=\\n'\nfi\n")?
+  ldm_write_exec(bin + "/systemctl", "#!/bin/sh\nprintf 'WAYLAND_DISPLAY=wayland-9\\n'\n")?
+  let res_a = host_connects::with_desktop_frames(w, host_runtime::CancelToken::new(), None, data, assets, fn(frames : host_connects::DesktopFrames) -> Result[Unit, String] {
+    let pic = frames.picture()?
+    if pic.width != 400 || pic.height != 300 { return Err("expected 400x300 portal fallback") }
+    Ok(())
+  })
+  if let Err(e) = res_a { ldm_restore_env(w, saved); return Err("wayland fallback failed: " + e) }
+  let wenv = ldm_read_text(env_log)
+  if !wenv.contains("\"WAYLAND_DISPLAY\": \"wayland-9\"") || !wenv.contains("\"DISPLAY\": \"\"") || !wenv.contains("\"XAUTHORITY\": \"\"") {
+    ldm_restore_env(w, saved)
+    return Err("wayland env not isolated: " + wenv)
+  }
+
+  // 2b. X11 logind + systemctl -> native returns capture:true -> prefers native with DISPLAY=:9 and no stale XAUTHORITY.
+  ldm_set_env("SF_NATIVE_OK", "1")
+  ldm_write_exec(bin + "/loginctl", "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then\n  printf '7 " + uid + " lin seat0 tty2\\n'\nelse\n  printf 'User=" + uid + "\\nType=x11\\nClass=user\\nActive=yes\\nRemote=no\\nDisplay=:9\\n'\nfi\n")?
+  ldm_write_exec(bin + "/systemctl", "#!/bin/sh\nprintf 'DISPLAY=:9\\n'\n")?
+  let res_b = host_connects::with_desktop_frames(w, host_runtime::CancelToken::new(), None, data, assets, fn(frames : host_connects::DesktopFrames) -> Result[Unit, String] {
+    let pic = frames.picture()?
+    if pic.width != 640 || pic.height != 480 { return Err("expected 640x480 native picture") }
+    Ok(())
+  })
+  ldm_restore_env(w, saved)
+  if let Err(e) = res_b { return Err("native preference failed: " + e) }
+  let nenv = ldm_read_text(native_env_log)
+  if !nenv.contains("\"DISPLAY\": \":9\"") || !nenv.contains("\"WAYLAND_DISPLAY\": \"\"") || nenv.contains("/stale-auth") {
+    return Err("x11 native env wrong: " + nenv)
+  }
+  Ok(())
+}
+
+fn test_linux_mic_subprocess_e2e(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/linux-mic-e2e"
+  let bin = root + "/bin"
+  let assets = root + "/assets"
+  let data = root + "/data"
+  let _ = station_sys::mkdir_p(bin)
+  let _ = station_sys::mkdir_p(assets)
+  let _ = station_sys::mkdir_p(data)
+  ldm_write_exec(assets + "/linux-portal.py", ldm_portal_fixture())?
+  let pactl_log = root + "/pactl.log"
+  let pacat_args = root + "/pacat.args"
+  let pacat_pcm = root + "/pacat.pcm"
+  let pacat_done = root + "/pacat.done"
+  let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["/usr/bin/mkfifo", pacat_done], 3000)?
+  let fake_pactl = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + pactl_log + "\"\n" +
+  "case \"$*\" in\n" +
+  "  'list short modules') printf '7\\tmodule-null-sink\\tsink_name=stillfail_mic_sink rate=48000\\n' ;;\n" +
+  "  'unload-module '*) : ;;\n" +
+  "  'load-module module-null-sink'*) printf '30\\n' ;;\n" +
+  "  'load-module module-remap-source'*) printf '31\\n' ;;\n" +
+  "  'list short sources') printf '1\\talsa_input\\tm.c\\ts16le\\tIDLE\\n2\\tstillfail_mic_sink.monitor\\tm.c\\ts16le\\tIDLE\\n3\\tstillfail_mic\\tm.c\\ts16le\\tRUNNING\\n' ;;\n" +
+  "  '-f json list source-outputs') printf '[{\"index\":9,\"source\":3,\"corked\":false,\"properties\":{\"application.process.id\":\"99999\"}}]' ;;\n" +
+  "  *) exit 1 ;;\n" +
+  "esac\n"
+  let fake_pacat = "#!/usr/bin/python3\nimport os, sys\n" +
+  "with open('" + pacat_args + "', 'w') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n" +
+  "buf = b''\n" +
+  "while b'MIC_PCM_OK' not in buf:\n" +
+  "    chunk = os.read(0, 64)\n" +
+  "    if not chunk: break\n" +
+  "    buf += chunk\n" +
+  "with open('" + pacat_pcm + "', 'wb') as f: f.write(buf)\n" +
+  "with open('" + pacat_done + "', 'w') as f: f.write('ok\\n')\n" +
+  "while os.read(0, 4096): pass\n"
+  ldm_write_exec(bin + "/pactl", fake_pactl)?
+  ldm_write_exec(bin + "/pacat", fake_pacat)?
+
+  let keys = ["PATH", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "DISPLAY", "STILLFAIL_SCREEN_LINUX", "SF_TEST_PORTAL_LOG", "SF_TEST_PORTAL_PIDS", "SF_TEST_PORTAL_CLEAN", "SF_TEST_PORTAL_GO"]
+  let saved = ldm_save_env(w, keys)
+  ldm_set_env("PATH", bin + ":/usr/bin:/bin")
+  ldm_set_env("XDG_SESSION_TYPE", "wayland")
+  ldm_set_env("WAYLAND_DISPLAY", "wayland-0")
+  ldm_unset_env("DISPLAY")
+  ldm_set_env("STILLFAIL_SCREEN_LINUX", root + "/no-native")
+  ldm_unset_env("SF_TEST_PORTAL_LOG")
+  ldm_unset_env("SF_TEST_PORTAL_PIDS")
+  ldm_unset_env("SF_TEST_PORTAL_CLEAN")
+  ldm_unset_env("SF_TEST_PORTAL_GO")
+
+  let reader = host_connects::ScreenReader::{ name: "Lin", device: "dev-1", client: "c-1", app: "web", self_id: "u-1" }
+  let ask = "{\"codecs\":[\"jpeg\"],\"control\":true,\"maxWidth\":400,\"maxHeight\":300}"
+  // 4a. Normal virtual mic: stale unload 7, load 30+31, active epoch 1, PCM forwarded, unload 31 then 30.
+  let mut err4a : Option[String] = None
+  let (sfd, cfd) = host_runtime::socketpair(false)?
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd, data, assets, host_connects::ScreenViews::new(), reader, ask, false) })
+    let carry = LdmBuf::{ buf: "" }
+    let head = ldm_read_line(w, cfd, carry).unwrap_or("")
+    if !head.contains("\"status\":200") { err4a = Some("4a head: " + head) }
+    let mut mic_active = false
+    let mut tries = 0
+    while err4a.is_none() && !mic_active && tries < 60 {
+      tries += 1
+      match ldm_read_frame(w, cfd, carry) {
+        Ok((3, b)) => {
+          let txt = b.to_string()
+          if txt.contains("\"available\":true") && txt.contains("\"active\":true") && txt.contains("\"epoch\":1") { mic_active = true }
+        }
+        Ok(_) => ()
+        Err(e) => err4a = Some("4a frame: " + e)
+      }
+    }
+    if err4a.is_none() && !mic_active { err4a = Some("4a never observed active mic epoch 1") }
+    if err4a.is_none() {
+      let _ = tcp_write(w, cfd, host_connects::screen_packet(22, "\x01") + ldm_mic_pkt(1L, "MIC_PCM_OK"))
+      // O_RDONLY (0) blocks until fake_pacat has received MIC_PCM_OK and flushed pacat.args/pacat.pcm (zero sleep).
+      let dfd = open(pacat_done.as_cstr(), 0)
+      if dfd >= 0 { let _ = close(dfd) }
+      let _ = shutdown(cfd, 1)
+    }
+    tcp_close(w, cfd)
+  })
+  if let Some(e) = err4a { ldm_restore_env(w, saved); return Err(e) }
+  let plog = ldm_read_text(pactl_log)
+  let pargs = ldm_read_text(pacat_args)
+  let ppcm = ldm_read_text(pacat_pcm)
+  if !plog.contains("unload-module 7") || !plog.contains("load-module module-null-sink") ||
+  !plog.contains("load-module module-remap-source") || !plog.contains("unload-module 31\nunload-module 30") {
+    ldm_restore_env(w, saved)
+    return Err("4a pactl ordering mismatch:\n" + plog)
+  }
+  if !pargs.contains("--playback --device=stillfail_mic_sink --format=s16le --rate=48000 --channels=1 --latency-msec=20") || !ppcm.contains("MIC_PCM_OK") {
+    ldm_restore_env(w, saved)
+    return Err("4a pacat mismatch: args=" + pargs + " pcm=" + ppcm)
+  }
+
+  // 4b. Self-exiting pacat with ZERO PCM automatically wakes, cleans feed, and emits active=false.
+  ldm_write_exec(bin + "/pacat", "#!/bin/sh\nexit 0\n")?
+  let mut err4b : Option[String] = None
+  let (sfd_b, cfd_b) = host_runtime::socketpair(false)?
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_b, data, assets, host_connects::ScreenViews::new(), reader, ask, false) })
+    let carry = LdmBuf::{ buf: "" }
+    let _ = ldm_read_line(w, cfd_b, carry)
+    let mut saw_active = false
+    let mut saw_inactive = false
+    let mut tries = 0
+    while err4b.is_none() && (!saw_active || !saw_inactive) && tries < 80 {
+      tries += 1
+      match ldm_read_frame(w, cfd_b, carry) {
+        Ok((3, b)) => {
+          let txt = b.to_string()
+          if txt.contains("\"active\":true") { saw_active = true }
+          if saw_active && txt.contains("\"active\":false") { saw_inactive = true }
+        }
+        Ok(_) => ()
+        Err(e) => err4b = Some("4b frame: " + e)
+      }
+    }
+    if err4b.is_none() && !saw_inactive { err4b = Some("4b self-exiting pacat did not emit active=false without PCM") }
+    let _ = shutdown(cfd_b, 1)
+    tcp_close(w, cfd_b)
+  })
+  if let Some(e) = err4b { ldm_restore_env(w, saved); return Err(e) }
+
+  // 4c. Recorder swap emits intermediate inactive epoch 2 then active epoch 3; query failure preserves error.
+  let poll_count = root + "/poll-count"
+  let swap_pactl = "#!/bin/sh\ncase \"$*\" in\n" +
+  "  'list short modules') : ;;\n" +
+  "  'unload-module '*) : ;;\n" +
+  "  'load-module module-null-sink'*) printf '40\\n' ;;\n" +
+  "  'load-module module-remap-source'*) printf '41\\n' ;;\n" +
+  "  'list short sources') printf '3\\tstillfail_mic\\tm.c\\ts16le\\tRUNNING\\n' ;;\n" +
+  "  '-f json list source-outputs')\n" +
+  "    n=$(cat '" + poll_count + "' 2>/dev/null || echo 0)\n" +
+  "    n=$((n + 1))\n" +
+  "    echo \"$n\" > '" + poll_count + "'\n" +
+  "    if [ \"$n\" -eq 1 ]; then\n" +
+  "      printf '[{\"index\":9,\"source\":3,\"corked\":false,\"properties\":{\"application.process.id\":\"99999\"}}]'\n" +
+  "    elif [ \"$n\" -eq 2 ]; then\n" +
+  "      printf '[{\"index\":10,\"source\":3,\"corked\":false,\"properties\":{\"application.process.id\":\"88888\"}}]'\n" +
+  "    else\n" +
+  "      echo 'daemon down' >&2; exit 1\n" +
+  "    fi ;;\n" +
+  "  *) exit 1 ;;\n" +
+  "esac\n"
+  ldm_write_exec(bin + "/pactl", swap_pactl)?
+  ldm_write_exec(bin + "/pacat", "#!/bin/sh\nexec /bin/cat > /dev/null\n")?
+  let mut err4c : Option[String] = None
+  let (sfd_c, cfd_c) = host_runtime::socketpair(false)?
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { host_connects::serve_desktop_screen(w, host_runtime::CancelToken::new(), sfd_c, data, assets, host_connects::ScreenViews::new(), reader, ask, false) })
+    let carry = LdmBuf::{ buf: "" }
+    let _ = ldm_read_line(w, cfd_c, carry)
+    let mut saw_e1 = false
+    let mut saw_e2_off = false
+    let mut saw_e3_on = false
+    let mut saw_err = false
+    let mut tries = 0
+    while err4c.is_none() && !saw_err && tries < 100 {
+      tries += 1
+      match ldm_read_frame(w, cfd_c, carry) {
+        Ok((3, b)) => {
+          let txt = b.to_string()
+          if txt.contains("\"active\":true") && txt.contains("\"epoch\":1") { saw_e1 = true }
+          if txt.contains("\"active\":false") && txt.contains("\"epoch\":2") { saw_e2_off = true }
+          if txt.contains("\"active\":true") && txt.contains("\"epoch\":3") { saw_e3_on = true }
+          if txt.contains("\"error\"") && txt.contains("\"active\":false") { saw_err = true }
+        }
+        Ok(_) => ()
+        Err(e) => err4c = Some("4c frame: " + e)
+      }
+    }
+    if err4c.is_none() && (!saw_e1 || !saw_e2_off || !saw_e3_on || !saw_err) {
+      err4c = Some("4c missing transitions: e1=" + saw_e1.to_string() + " e2=" + saw_e2_off.to_string() + " e3=" + saw_e3_on.to_string() + " err=" + saw_err.to_string())
+    }
+    let _ = shutdown(cfd_c, 1)
+    tcp_close(w, cfd_c)
+  })
+  ldm_restore_env(w, saved)
+  match err4c {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
+fn test_linux_desktop_media_e2e_all(w : World, base : String) -> Result[Unit, String] {
+  if station_sys::os_name() != "linux" { return Ok(()) }
+  test_linux_portal_subprocess_e2e(w, base)?
+  test_linux_session_discovery_and_native_fallback_e2e(w, base)?
+  test_linux_screen_tools_e2e_all(w, base)?
+  test_linux_mic_subprocess_e2e(w, base)?
+  Ok(())
+}

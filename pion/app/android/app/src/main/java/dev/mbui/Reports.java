@@ -110,6 +110,19 @@ final class Reports {
             case "hang_summary":
                 Crashes.hang(app, a, "ui_hang_summary");
                 return 0;
+            // this build fell back from the pure-Pion core to Hermes as it started (stillfail_host_android.c's
+            // core_mode_fallback, JSON: its reason and build), told once (Crashes.hang sends it as its own event)
+            case "core_pion_fallback":
+                Crashes.hang(app, a, "core_pion_fallback");
+                return 0;
+            // active core implementation for this process ("pion" or "ts", resolved after dual-core fallback)
+            case "core_kind":
+                BarTiming.setCoreKind(a);
+                return 0;
+            // cumulative JSON decode time (hundredths of ms) for the active bar switch
+            case "bar_decode":
+                BarTiming.setDecodeMs(n / 100.0);
+                return 0;
             // a place's page put on the stack: the place left ("" none), the place
             case "placed":
                 BarTiming.placed(a, b, now);

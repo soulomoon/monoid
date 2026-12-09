@@ -288,8 +288,63 @@ test("a put goes to the second direct address, then through the machine's DNS, w
     const accounts = calls.filter(([, url]) => url!.endsWith("/client/v4/accounts")).map(([at]) => at);
     const uploads = calls.filter(([, url]) => url!.includes("/objects/")).map(([at]) => at);
     assert.deepEqual(accounts, ats, "the account asked at each address in turn");
-    assert.deepEqual(uploads, ats, "the upload made at each address in turn");
+    assert.deepEqual(uploads, [ats.at(-1)!], "the upload goes directly to the working route promoted by /accounts");
+
+    // When CLOUDFLARE_ACCOUNT_ID is already set (no /accounts probe), the upload itself still fails over across ats.
+    const presetCase = join(tmp, `preset_${down.replaceAll(" ", "_")}`), presetBucket = join(presetCase, "bucket"), presetLog = join(presetCase, "log");
+    mkdirSync(join(presetCase, "made/android"), { recursive: true });
+    mkdirSync(presetBucket);
+    writeFileSync(join(presetCase, "made/android/stillfail-beta-8300.apk"), "apk");
+    const presetRes = spawnSync("sh", [join(root, "scripts/release-put.sh"), "--files", join(presetCase, "made")], {
+      cwd: root, encoding: "utf8",
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CLOUDFLARE_API_TOKEN: "fake", CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+        STILLFAIL_DIRECT_DNS: "223.5.5.5", FAKE_BUCKET: presetBucket, FAKE_LOG: presetLog, FAKE_DOWN: down },
+    });
+    assert.equal(presetRes.status, 0, presetRes.stderr);
+    const presetUploads = readFileSync(presetLog, "utf8").trim().split("\n").map((line) => line.split(" ")).filter(([, url]) => url!.includes("/objects/")).map(([at]) => at);
+    assert.deepEqual(presetUploads, ats, "without /accounts probe, the upload fails over at each address in turn");
   }
+
+  // If both direct IPs fail on /accounts (so DNS wins and becomes preferred) and later DNS fails on upload while the
+  // second direct IP recovers, cf_curl still falls back to direct IPs instead of dropping them permanently.
+  const flip = join(tmp, "dns_then_direct"), flipBucket = join(flip, "bucket"), flipLog = join(flip, "log");
+  mkdirSync(join(flip, "made/android"), { recursive: true });
+  mkdirSync(flipBucket);
+  writeFileSync(join(flip, "made/android/stillfail-beta-8300.apk"), "apk");
+  writeFileSync(join(bin, "curl"), `#!/bin/sh
+out= upload= method=GET url= at=dns
+while [ "$#" -gt 0 ]; do
+  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; -X) shift; method=$1 ;; --resolve) shift; at=\${1##*:} ;; https://*) url=$1 ;; esac
+  shift
+done
+echo "$at $url" >> "$FAKE_LOG"
+case "$url" in */client/v4/accounts)
+  [ "$at" = dns ] || exit 28
+  echo '{"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'; exit 0 ;;
+esac
+[ "$at" = "104.19.193.176" ] || exit 28
+object="$FAKE_BUCKET/$(printf %s "\${url#*/objects/}" | tr / _)"
+[ -n "$upload" ] && cp "$upload" "$object"
+`);
+  chmodSync(join(bin, "curl"), 0o755);
+  const flipRes = spawnSync("sh", [join(root, "scripts/release-put.sh"), "--files", join(flip, "made")], {
+    cwd: root, encoding: "utf8",
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CLOUDFLARE_API_TOKEN: "fake", CLOUDFLARE_ACCOUNT_ID: "",
+      STILLFAIL_DIRECT_DNS: "223.5.5.5", FAKE_BUCKET: flipBucket, FAKE_LOG: flipLog },
+  });
+  assert.equal(flipRes.status, 0, flipRes.stderr);
+  assert.equal(readFileSync(join(flipBucket, "android_stillfail-beta-8300.apk"), "utf8"), "apk");
+  const flipCalls = readFileSync(flipLog, "utf8").trim().split("\n").map((line) => line.split(" "));
+  assert.deepEqual(
+    flipCalls.filter(([, url]) => url!.endsWith("/client/v4/accounts")).map(([at]) => at),
+    ["104.19.192.176", "104.19.193.176", "dns"],
+    "/accounts probes direct IPs then succeeds on dns",
+  );
+  assert.deepEqual(
+    flipCalls.filter(([, url]) => url!.includes("/objects/")).map(([at]) => at),
+    ["dns", "104.19.192.176", "104.19.193.176"],
+    "upload prefers dns first, then still falls back to direct IPs and succeeds on the second direct IP",
+  );
 });
 
 // The account is asked again by each try while it was not found: one start without Cloudflare's API no longer leaves

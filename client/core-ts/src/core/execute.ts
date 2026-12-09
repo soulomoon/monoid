@@ -50,6 +50,8 @@ export const hooks: {
   signOutPreReg?: (inner: Inner, sub: string) => void;
   /// Block new pre-reg publishes before `DELETE /v1/me` and return a release callback if deletion fails.
   beforeDeleteAccountPreReg?: (inner: Inner, sub: string) => () => void;
+  /// Clear in-memory unlocked password-manager state when signed-in accounts change (views/passwords.ts).
+  accountsChangedPasswords?: (inner: Inner) => void;
 } = {};
 
 /// What a write to still.fail cloud changes of a workspace's roster, as its lock has one: a member out, a member's
@@ -114,6 +116,7 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
         // What is asked again as the wake fails what was under way goes on new connections.
         if (wake.suspectsConnections()) inner.host.resetConnections();
         inner.wakes.wake(wake);
+        inner.stations.onWake(wake);
         // Said always (a call this quick is not otherwise): 2026-10-30 a phone's links to its four stations all went in
         // the same second, every few minutes, which was taken for the app frozen while off screen; nothing said it was.
         const span = inner.tracer.always("client.wake", Kind.Internal);
@@ -167,6 +170,7 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
           const name = call.metricKind === "first_page" ? "app.first_page" : call.metricKind === "first_page_ready" ? "app.first_page_ready" : "ui.chat_open";
           const span = inner.tracer.always(name, Kind.Internal);
           span.set("stillfail.duration_ms", Math.round(call.durationMs));
+          if (call.metricKind === "chat_open") span.set("stillfail.fresh_at_open", inner.stations.areActiveStationsFresh());
           for (const [k, v] of Object.entries(call.attrs)) span.set(`stillfail.${k}`, v);
           // (from the core's own first step to now, the page shown just before, this told behind whatever the core was
           // doing then: duration_ms less it is about the splash's time before the core, below 0 where the core began
@@ -177,7 +181,9 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
         }
         const stalls = typeof call.attrs.stalls === "number" ? call.attrs.stalls : 0;
         const hangs = typeof call.attrs.hangs === "number" ? call.attrs.hangs : 0;
-        if (stalls > 0 || hangs >= 3) {
+        const gpuDropped = typeof call.attrs.gpu_dropped === "number" ? call.attrs.gpu_dropped : 0;
+        const gpuOver8 = typeof call.attrs.gpu_over_8 === "number" ? call.attrs.gpu_over_8 : 0;
+        if (stalls > 0 || hangs >= 3 || gpuDropped >= 3 || gpuOver8 >= 5) {
           const span = inner.tracer.always("ui.hang_summary", Kind.Internal);
           span.set("stillfail.duration_ms", Math.round(call.durationMs));
           for (const [k, v] of Object.entries(call.attrs)) span.set(`stillfail.${k}`, v);
@@ -201,7 +207,10 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
       case "signOut":
         return Effect.as(
           Effect.andThen(
-            Effect.sync(() => void hooks.signOutPreReg?.(inner, call.account)),
+            Effect.sync(() => {
+              hooks.signOutPreReg?.(inner, call.account);
+              hooks.accountsChangedPasswords?.(inner);
+            }),
             inner.accounts.signOut(call.account),
           ),
           null,
@@ -218,6 +227,7 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
             return yield* Effect.fail(del.failure);
           }
           hooks.signOutPreReg?.(inner, call.account);
+          hooks.accountsChangedPasswords?.(inner);
           yield* inner.accounts.signOut(call.account);
           return null;
         });
@@ -243,7 +253,9 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
             const wsMatch = /^\/v1\/workspaces\/([^/]+)/.exec(op.path.split("?")[0]!);
             const wsId = wsMatch ? decodeURIComponent(wsMatch[1]!) : null;
             const preReadGen = wsId !== null ? inner.store.authGen.workspaceAuthGen(wsId) : undefined;
-            const asked = inner.provider.request(sub, op.method, op.path, op.body, ctx);
+            const asked = op.path === "/v1/admin/me" && op.method === "GET"
+              ? inner.cloudSync.adminMe(sub, ctx)
+              : inner.provider.request(sub, op.method, op.path, op.body, ctx);
             const bounded = roster || adding || enrolling
               ? Effect.flatMap(Effect.timeoutOption(asked, CLOUD_WRITE_MS), (o) => (o._tag === "Some" ? Effect.succeed(o.value) : Effect.fail(cloudSilent()))) // timer: a deadline on what a call waits for
               : asked;
@@ -270,7 +282,7 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
             if (op.method !== "GET") yield* rereadAfterWrite(inner, inner.cloudSync.afterWrite(sub, op.method, op.path, written, preReadGen), ctx);
             // An answer on a bug report: its replies read again (the cloud says so too, on the events socket).
             const answered = op.method === "POST" ? /^\/v1\/workspaces\/([^/]+)\/feedback\//.exec(op.path) : null;
-            if (answered) inner.cloudSync.feedbackChanged(decodeURIComponent(answered[1]!));
+            if (answered) inner.cloudSync.feedbackChanged(decodeURIComponent(answered[1]!), true);
             return result;
           });
         }
@@ -282,10 +294,12 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
             // (what is brought after everything else goes by these two, fill.ts `bounds`: looked at again only for
             // them, not for every pref set: the workspace switched to waited on it, the chats' list behind it)
             if (isObject(call.patch) && ("fillOff" in call.patch || "fillMax" in call.patch)) inner.fill?.poke();
-            // (the DHT turned on or off: the mesh's endpoint bound anew as it now says, mesh-wire.ts `meshEnv`)
-            if (isObject(call.patch) && "dht" in call.patch) inner.meshNow()?.relook();
-            // (other workspaces followed or not: the links of the stations kept as it now says, sync.ts `links`)
-            if (isObject(call.patch) && "otherWorkspaces" in call.patch) inner.stations.reconcile();
+            // (the DHT or DSCP changed: the mesh's endpoint bound anew as it now says, mesh-wire.ts `meshEnv`)
+            if (isObject(call.patch) && ("dht" in call.patch || "meshDscp" in call.patch)) inner.meshNow()?.relook();
+            // (other workspaces followed or not, or the last workspace changed while off: links, cloud & Hub kept as it now says)
+            if (isObject(call.patch) && ("otherWorkspaces" in call.patch || ("workspace" in call.patch && !prefs.otherWorkspacesOn(inner.data)))) {
+              inner.stations.reconcile();
+            }
             return null;
           },
           catch: asCoreError,

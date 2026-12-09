@@ -1,5 +1,6 @@
 import "base_codec"
 import "host_connects"
+import "proc"
 import "sql_db"
 import "station_drivers"
 import "station_sessions"
@@ -35,24 +36,184 @@ fn has_name(names : Array[String], name : String) -> Bool {
   false
 }
 
-fn runner_binary(w : World, assets : String) -> Option[String] {
-  match env_get(w,"STILLFAIL_RUNNER") { Some(path) if path!="" => return Some(path); _ => () }
-  if fs_exists(w,assets+"/stillfail-runner") { return Some(assets+"/stillfail-runner") }
-  let exe = station_sys::readlink("/proc/self/exe").unwrap_or("")
-  if !exe.starts_with("/") { return None }
-  let parts = exe.split("/")
-  let sibling = exe.slice(0,exe.length()-parts[parts.length()-1].length())+"stillfail-runner"
-  if fs_exists(w,sibling) { Some(sibling) } else { None }
+let RUNNER_COPIES_SLOT : Mutex[Option[RunnerCopies]] = Mutex::new(None)
+let POSIX_RUNNER_CACHE : Mutex[Map[String, Option[String]]] = Mutex::new(Map::new())
+
+fn runner_exe_dir_candidates(w : World, name : String) -> Array[String] {
+  let out : Array[String] = []
+  let argv = world_args(w)
+  if argv.length() > 0 && (argv[0].contains("/") || argv[0].contains("\\")) {
+    let dir = runner_parent_dir(argv[0])
+    out.push(dir + "/" + name)
+    out.push(dir + "/../station/" + name)
+  }
+  if station_sys::os_name() == "linux" {
+    let exe = station_sys::readlink("/proc/self/exe").unwrap_or("")
+    if exe.starts_with("/") {
+      let dir = runner_parent_dir(exe)
+      out.push(dir + "/" + name)
+      out.push(dir + "/../station/" + name)
+    }
+  }
+  out
+}
+
+fn cached_posix_runner(w : World, assets : String) -> RunnerSourceState {
+  let key = env_get(w, "STILLFAIL_RUNNER").unwrap_or("") + "\u{0}" + assets
+  let m = POSIX_RUNNER_CACHE.lock()
+  let hit = m.get(key)
+  POSIX_RUNNER_CACHE.unlock()
+  let found = match hit {
+    Some(v) => v
+    None => {
+      let v = raw_runner_binary(w, assets)
+      let m2 = POSIX_RUNNER_CACHE.lock()
+      m2.set(key, v)
+      POSIX_RUNNER_CACHE.unlock()
+      v
+    }
+  }
+  match found { Some(src) if src != "" => RunnerSourceState::RunnerFound(src); _ => RunnerSourceState::RunnerMissing }
+}
+
+fn raw_runner_binary(w : World, assets : String) -> Option[String] {
+  let is_win = station_sys::os_name() == "win32"
+  let name = runner_exe_name(is_win)
+  match env_get(w,"STILLFAIL_RUNNER") {
+    Some(path) if path != "" && fs_exists(w, path) => Some(path)
+    _ => if assets != "" && fs_exists(w, assets + "/" + name) {
+      Some(assets + "/" + name)
+    } else if assets != "" && fs_exists(w, assets + "/stillfail-runner.exe") {
+      Some(assets + "/stillfail-runner.exe")
+    } else {
+      let mut hit : Option[String] = None
+      for candidate in runner_exe_dir_candidates(w, name) {
+        if fs_exists(w, candidate) { hit = Some(candidate); break }
+      }
+      hit
+    }
+  }
+}
+
+pub struct DeferredRunnerLaunch {
+  row : Map[String, base_codec::Json]
+  key : String
+  turn : String
+  profile_id : String
+  spec : station_drivers::DriverLaunchSpec
+  input : RunnerInput
+  prompt : String
+  run : Running
+  steer : host_runtime::Mailbox[String]
+  stop : host_runtime::CancelToken
+  afresh_note : Option[String]
+  pending_long : Bool
+  bin : Option[String]
+}
+
+/// Initializes `RUNNER_COPIES_SLOT` on Windows startup and warms/prunes copies completely off the sessions actor.
+pub fn start_runner_copies(
+  w : World,
+  s : Scope,
+  data : String,
+  assets : String,
+  is_win : Bool,
+  cache_dir : String = "",
+) -> Option[RunnerCopies] {
+  if !is_win {
+    let worker_assets = assets
+    spawn(s, fn() -> Unit {
+      let _ = cached_posix_runner(w, worker_assets)
+    })
+    return None
+  }
+  let dir = if cache_dir != "" { cache_dir } else { data + "/runner-copies" }
+  let rc = RunnerCopies::new(dir)
+  let _ = RUNNER_COPIES_SLOT.lock()
+  RUNNER_COPIES_SLOT.set(Some(rc))
+  RUNNER_COPIES_SLOT.unlock()
+  let worker_rc = rc
+  let worker_assets = assets
+  spawn(s, fn() -> Unit { run_runner_copies_startup_warm(w, worker_rc, worker_assets) })
+  Some(rc)
+}
+
+/// Non-blocking runner discovery state on the sessions actor:
+/// reuses cached POSIX discovery or Windows `RunnerCopies` state without repeated `fs_exists`/`readlink`.
+fn runner_binary_state(w : World, assets : String) -> RunnerSourceState {
+  let kept = RUNNER_COPIES_SLOT.lock()
+  RUNNER_COPIES_SLOT.unlock()
+  match kept {
+    Some(rc) => rc.get_source_state()
+    None => cached_posix_runner(w, assets)
+  }
+}
+
+/// Awaits Windows startup runner discovery off-actor (returns immediately if already resolved or non-Windows).
+fn wait_runner_binary_state(w : World, assets : String) -> RunnerSourceState {
+  let kept = RUNNER_COPIES_SLOT.lock()
+  RUNNER_COPIES_SLOT.unlock()
+  match kept {
+    Some(rc) => rc.wait_source_state()
+    None => cached_posix_runner(w, assets)
+  }
+}
+
+/// Non-blocking runner path lookup (returns `None` while Windows cold-start discovery is still pending
+/// or when runner is missing; never blocks the sessions actor on `fs_exists`/`readlink`).
+pub fn runner_binary(w : World, assets : String, data : String = "") -> Option[String] {
+  let is_win = station_sys::os_name() == "win32"
+  match runner_binary_state(w, assets) {
+    RunnerSourceState::RunnerFound(src) if src != "" => {
+      if is_win && data != "" {
+        let kept = RUNNER_COPIES_SLOT.lock()
+        RUNNER_COPIES_SLOT.unlock()
+        if kept.is_none() {
+          return match keep_runner_in(runner_cache_dir(data), src) {
+            Ok(staged) => Some(staged)
+            Err(_) => None
+          }
+        }
+      }
+      Some(src)
+    }
+    _ => None
+  }
+}
+
+/// Called off-actor inside `warm_start`'s spawned launch fiber right before spawning the runner process:
+/// on Windows, ensures a content-addressed copy exists (cold, hot, or repaired).
+pub fn prepare_runner_binary(_w : World, source : String) -> String {
+  if source == "" { return "" }
+  let kept = RUNNER_COPIES_SLOT.lock()
+  RUNNER_COPIES_SLOT.unlock()
+  match kept {
+    Some(rc) => rc.copy_of(source)
+    None => source
+  }
 }
 
 fn optional(s : String) -> Option[String] { if s == "" { None } else { Some(s) } }
 
 // The model a session's turn asks of its runtime: the chat's, else (Antigravity CLI: agy.ts `options.model ??
-// profileModel`) its profile's.
-fn asked_model(w : World, data : String, row : Map[String,base_codec::Json]) -> String {
+// profileModel`) its profile's effective default after live check.models filtering.
+fn asked_model_with_config(cfg : base_codec::Json, db : sql_db::Db, data : String, row : Map[String,base_codec::Json]) -> String {
   let own = text_column(row,"model")
   if own != "" || text_column(row,"runtime") != "agy" { return own }
-  match profile_config(w,data,text_column(row,"profile"),"agy") { Ok(p) => p.model.unwrap_or(""); Err(_) => "" }
+  let pid = text_column(row,"profile")
+  match parse_profile_config(cfg,data,pid,"agy") {
+    Ok(p) => apply_agy_live_catalog(p, "agy", candidate_health(db, pid).check).model.unwrap_or("")
+    Err(_) => ""
+  }
+}
+
+fn asked_model(w : World, db : sql_db::Db, data : String, row : Map[String,base_codec::Json]) -> String {
+  let own = text_column(row,"model")
+  if own != "" || text_column(row,"runtime") != "agy" { return own }
+  match disk_json(w,data + "/config.json") {
+    Ok(cfg) => asked_model_with_config(cfg,db,data,row)
+    Err(_) => ""
+  }
 }
 
 fn profile_config(w : World, data : String, id : String, runtime : String) -> Result[station_drivers::Profile,String] {
@@ -72,7 +233,7 @@ fn parse_profile_config(cfg : base_codec::Json, data : String, id : String, runt
   }
   for j in entries {
     if field(j,"id") != id { continue }
-    if field(j,"runtime") != runtime && !has_name(string_items(prop(j,"runtimes")),runtime) { return Err("session profile has a different runtime") }
+    if field(j,"runtime") != runtime && !has_name(string_items(prop(j,"runtimes")),runtime) && !resolved_profile_runtimes(j).contains(runtime) { return Err("session profile has a different runtime") }
     match prop(j,"enabled") { Bool(false) => return Err("session profile disabled"); _ => () }
     // (a borrowed copy runs on the login its host lends each process: borrow.pion)
     let access = prop(j,"access")
@@ -93,7 +254,7 @@ fn parse_profile_config(cfg : base_codec::Json, data : String, id : String, runt
     }
     let cap = match prop(j,"maxConcurrentSessions") { Num(n,_) if n>=0.0 => Some(n.to_int()); _ => None }
     let share = prop(j,"share")
-    return Ok(station_drivers::Profile::{..base,models:string_items(prop(j,"models")),disabled_models:string_items(prop(j,"disabledModels")),max_concurrent_sessions:cap,machine:prop(j,"machine") is Bool(true),borrowed:prop(share,"borrowed") is Bool(true),share_workspaces:string_items(prop(share,"workspaces")),withheld:withheld,claude_artifacts:!(prop(j,"claudeArtifacts") is Bool(false)),access_kind:station_drivers::access_kind_from_str(field(access,"kind")),access_key:field(access,"key"),access_provider:optional(field(access,"provider")),access_endpoint:optional(field(access,"endpoint")),access_protocol:optional(field(access,"protocol")),model:optional(field(j,"model")),env:env})
+    return Ok(station_drivers::Profile::{..base,models:string_items(prop(j,"models")),disabled_models:string_items(prop(j,"disabledModels")),max_concurrent_sessions:cap,machine:prop(j,"machine") is Bool(true),borrowed:prop(share,"borrowed") is Bool(true),share_workspaces:string_items(prop(share,"workspaces")),withheld:withheld,agy_fast_reset:prop(j,"agyFastReset") is Bool(true),claude_artifacts:!(prop(j,"claudeArtifacts") is Bool(false)),access_kind:station_drivers::access_kind_from_str(field(access,"kind")),access_key:field(access,"key"),access_provider:optional(field(access,"provider")),access_endpoint:optional(field(access,"endpoint")),access_protocol:optional(field(access,"protocol")),model:optional(field(j,"model")),env:env})
   }
   Err("unknown session profile")
 }
@@ -108,15 +269,28 @@ fn claude_token(w : World, profile : station_drivers::Profile) -> Result[Option[
   match optional(field(login,"accessToken")) { Some(token) => Ok(Some(token)); None => Err("missing session credential") }
 }
 
-fn setup_token(w : World, home : String) -> Result[Option[String],String] {
+fn setup_token_at(home : String, now_ms : Int64) -> Result[Option[String],String] {
   let path = home + "/.credentials.json"
-  if !fs_exists(w,path) { return Ok(None) }
-  let login = prop(disk_json(w,path)?,"claudeAiOauth")
+  let raw = match station_sys::read_file_strict(path) {
+    Ok(b) => b.to_string()
+    Err(NotFound) => return Ok(None)
+    Err(_) => return Err("cannot read " + path)
+  }
+  let doc = match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => return Err(e) }
+  let login = prop(doc,"claudeAiOauth")
   if field(login,"refreshToken") != "" { return Ok(None) }
-  setup_access(w,login)
+  setup_access_at(now_ms,login)
 }
 
-fn setup_access(w : World,login : base_codec::Json) -> Result[Option[String],String] {
+fn setup_token(w : World, home : String) -> Result[Option[String],String] {
+  setup_token_at(home, clock_now_ms(w))
+}
+
+fn setup_access(w : World, login : base_codec::Json) -> Result[Option[String],String] {
+  setup_access_at(clock_now_ms(w), login)
+}
+
+fn setup_access_at(now_ms : Int64, login : base_codec::Json) -> Result[Option[String],String] {
   match prop(login,"scopes") {
     Arr(scopes) => {
       let mut inference = false
@@ -125,18 +299,43 @@ fn setup_access(w : World,login : base_codec::Json) -> Result[Option[String],Str
     }
     _ => return Ok(None)
   }
-  match prop(login,"expiresAt") { Num(n,_) if n > clock_now_ms(w).to_double() => (); _ => return Err("session credential expired") }
+  match prop(login,"expiresAt") { Num(n,_) if n > now_ms.to_double() => (); _ => return Err("session credential expired") }
   match optional(field(login,"accessToken")) { Some(token) => Ok(Some(token)); None => Err("missing session credential") }
 }
 
 fn program_on_path(w : World, prog : String) -> Bool {
-  if prog == "" { return false }
-  if prog.contains("/") { return fs_exists(w, prog) }
-  let path = env_get(w, "PATH").unwrap_or("")
-  for dir in path.split(":") {
-    if dir != "" && fs_exists(w, dir + "/" + prog) { return true }
+  host_upkeep::program_on_path_for_os(env_get(w, "PATH").unwrap_or(""), prog, station_sys::os_name())
+}
+
+fn spec_env_path(env : Array[(String, String)], base_path : String, os : String) -> String {
+  let mut found = base_path
+  for entry in env {
+    let is_path = if os == "win32" { station_common::ascii_lower(entry.0) == "path" } else { entry.0 == "PATH" }
+    if is_path {
+      found = entry.1
+    }
   }
-  false
+  found
+}
+
+/// Checks `spec.program` against `spec.env`'s `PATH` (or `base_path`) plus any installed station-owned Node bins
+/// (`<data>/node/node-v*`) behind system PATH, and appends those bins to `spec.env`'s `PATH` so the spawned runtime
+/// process finds both its command and its Node (`station/src/updates/updates.ts` `putOwnNodes` / `putOwnNodesSoon`).
+fn apply_own_node_path_to_launch(
+  spec : station_drivers::DriverLaunchSpec,
+  runtime : String,
+  base_path : String,
+  data : String,
+  os : String,
+  arch : String,
+) -> Result[Unit, String] {
+  let path_for_check = spec_env_path(spec.env, base_path, os)
+  let effective_path = host_upkeep::path_with_own_nodes_for(path_for_check, data, os, arch)
+  if !host_upkeep::program_on_path_for_os(effective_path, spec.program, os) {
+    return Err(missing_runtime_error(runtime, spec.program))
+  }
+  host_upkeep::apply_own_nodes_to_env(spec.env, base_path, data, os, arch)
+  Ok(())
 }
 
 fn missing_runtime_error(runtime : String, prog : String) -> String {
@@ -188,25 +387,162 @@ fn profile_entry_json(w : World, data : String, id : String) -> base_codec::Json
   }
 }
 
-fn plan(w : World, db : sql_db::Db, data : String, assets : String, port : Int, site : String, row : Map[String,base_codec::Json], lent : Option[String]) -> Result[(station_drivers::DriverLaunchSpec,String,String),String] {
+extern "C" fn host_unix_socket_listening(path : Ptr) -> Int
+extern "C" fn host_unix_listen_0600(path : Ptr) -> Int
+
+/// Binds a non-blocking, FD_CLOEXEC, owner-only (`0600`) AF_UNIX listener at `path` (POSIX).
+pub fn agy_listen_unix_socket_0600(path : String) -> Result[Int, String] {
+  let fd = host_unix_listen_0600(path.as_cstr())
+  let _ = path.length()
+  if fd < 0 { Err("failed to bind 0600 unix socket at " + path) } else { Ok(fd) }
+}
+
+/// Probes `agy --version` using the single shared helper in `agy_proxy_cli.pion`.
+pub fn probe_agy_proxy_version(
+  w : World,
+  agent_env : Array[(String, String)],
+  prof_env : Array[(String, String)],
+  timeout_ms : Int64 = AGY_PROXY_VERSION_PROBE_TIMEOUT_MS,
+) -> Bool {
+  probe_agy_proxy_version_with_clock(w, agent_env, prof_env, timeout_ms=timeout_ms)
+}
+
+/// Same as `probe_agy_proxy_version` with injectable clock and poll hook for deterministic tests.
+pub fn probe_agy_proxy_version_with_clock(
+  w : World,
+  agent_env : Array[(String, String)],
+  prof_env : Array[(String, String)],
+  timeout_ms~ : Int64 = AGY_PROXY_VERSION_PROBE_TIMEOUT_MS,
+  clock~ : AgyProxyClock = AgyProxyClock::real(),
+  on_poll~ : Option[(Bool, Bool) -> Unit] = None,
+) -> Bool {
+  let merged : Array[(String, String)] = []
+  for pair in agent_env { merged.push(pair) }
+  for pair in prof_env { merged.push(pair) }
+  probe_agy_command_version(w, "agy", merged, clear_env=false, timeout_ms=timeout_ms, clock=clock, on_poll=on_poll)
+}
+
+fn agy_proxy_binary(w : World, assets : String) -> Option[String] {
+  for key in ["STILLFAIL_STATION_PION", "STILLFAIL_MB_STATION_BIN"] {
+    match env_get(w, key) {
+      Some(p) if p.trim() != "" => {
+        let clean = p.trim()
+        return if station_sys::is_executable(clean) { Some(clean) } else { None }
+      }
+      _ => ()
+    }
+  }
+  match host_self_executable() {
+    Some(exe) if exe != "" && station_sys::is_executable(exe) => {
+      let norm = exe.replace("\\", "/")
+      let parts = norm.split("/")
+      let base = if parts.length() > 0 { parts[parts.length() - 1] } else { "" }
+      if base.starts_with("stillfail-station-pion") {
+        return Some(exe)
+      }
+    }
+    _ => ()
+  }
+  let bundled = assets + "/stillfail-station-pion"
+  if assets != "" && station_sys::is_executable(bundled) { return Some(bundled) }
+  None
+}
+
+fn agy_proxy_eligible(
+  w : World,
+  data : String,
+  assets : String,
+  sep : String,
+  profile : station_drivers::Profile,
+  agent_env : Array[(String, String)],
+  text_only : Bool,
+  probe : Bool,
+) -> Option[String] {
+  if !(profile.runtime is Some(station_drivers::RuntimeKind::Agy)) ||
+  !profile.agy_fast_reset ||
+  station_sys::os_name() == "win32" ||
+  !(profile.access_kind is station_drivers::AccessKind::Subscription) ||
+  text_only || probe {
+    return None
+  }
+  let proxy_bin = match agy_proxy_binary(w, assets) {
+    Some(b) => b
+    None => return None
+  }
+  let agy_mcp_sock = station_drivers::agy_mcp_socket_path(data, sep)
+  if host_unix_socket_listening(agy_mcp_sock.as_cstr()) <= 0 {
+    return None
+  }
+  let tok_path = station_drivers::agy_token_path(profile.home, sep)
+  let is_consumer = match station_sys::read_file_strict(tok_path) {
+    Ok(raw) => station_drivers::agy_is_consumer_token(raw.to_string())
+    Err(_) => false
+  }
+  if is_consumer && probe_agy_proxy_version(w, agent_env, station_drivers::profile_env(profile, station_drivers::RuntimeKind::Agy, sep)) {
+    Some(proxy_bin)
+  } else {
+    None
+  }
+}
+
+pub fn agy_proxy_for_profile(w : World, data : String, assets : String, profile_id : String) -> Result[Bool, String] {
+  let profile = profile_config(w, data, profile_id, "agy")?
+  let agent_env = agent_env_of(disk_json(w, data + "/config.json").unwrap_or(base_codec::json_null()))
+  Ok(agy_proxy_eligible(w, data, assets, "/", profile, agent_env, false, false).is_some())
+}
+
+fn resolve_served_profile(base_profile : station_drivers::Profile, served_endpoint : Option[String]) -> station_drivers::Profile {
+  match station_drivers::served_by(base_profile) {
+    Some(sid) => {
+      let resolved = match served_endpoint {
+        Some(ep) => Some(ep)
+        None => match active_model_servers() {
+          Some(ms) => match ms.running(sid) { Some(a) => Some(a); None => ms.address(sid) }
+          None => None
+        }
+      }
+      match resolved { Some(addr) => station_drivers::served_at(base_profile, addr); None => base_profile }
+    }
+    None => base_profile
+  }
+}
+
+fn plan(w : World, db : sql_db::Db, data : String, assets : String, port : Int, site : String, row : Map[String,base_codec::Json], lent : Option[String], in_process_runner : Bool = false, served_endpoint~ : Option[String] = None) -> Result[(station_drivers::DriverLaunchSpec,String,String),String] {
   let runtime = text_column(row,"runtime")
   let profile_id = text_column(row,"profile")
-  let profile = profile_config(w,data,profile_id,runtime)?
+  let raw_profile = profile_config(w,data,profile_id,runtime)?
+  let check = candidate_health(db, profile_id).check
+  let row_pinned = match sql_db::row_val(row, "profile_pinned") { Num(n, _) => n != 0.0; _ => false }
+  match agy_live_catalog_launch_refusal(raw_profile, runtime, check, optional(text_column(row, "model")), row_pinned) {
+    Some(why) => return Err(why)
+    None => ()
+  }
+  let live_profile = apply_agy_live_catalog(raw_profile, runtime, check)
+  let profile = resolve_served_profile(live_profile, served_endpoint)
   let raw_profile = profile_entry_json(w,data,profile_id)
   let home = home_workspace(w,data)
   if !session_member(w,data,optional(text_column(row,"ws"))) { return Err("station is not a member of the session workspace") }
-  if !profile_allowed_in(raw_profile,profile,optional(text_column(row,"ws")),home) || !borrowed_serves(w,data,profile.id,optional(text_column(row,"ws")),home) { return Err("profile unavailable in this workspace") }
+  if !profile_allowed_in(raw_profile,profile,optional(text_column(row,"ws")),home) || !borrowed_serves(w,data,profile.id,optional(text_column(row,"ws")),home) {
+    let why = workspace_profile_refusal_text(Some(w),data,"",runtime,[profile.id],optional(text_column(row,"ws")),home).unwrap_or("profile unavailable in this workspace")
+    return Err(why)
+  }
   let kind = match profile.runtime { Some(k) => k; None => return Err("unknown agent runtime") }
   let external = if lent.is_some() { lent } else if runtime == "claude" { claude_token(w,profile)? } else { None }
   let cwd = resolve_session_cwd(db,data,row,home)?
   let skey = text_column(row,"key")
-  let opts = station_drivers::OpenOptions::new(skey,profile,cwd,"http://127.0.0.1:"+port.to_string()+"/mcp",text_column(row,"token"),env_get(w,"HOME").unwrap_or(""),fn(p : String) -> Bool { fs_exists(w,p) },fn() -> String { new_id(w) })
-  let instructions = launch_instructions(w, db, data, row, cwd, home, site)?
+  // (an external user's chat through a plugin's connect runs with no shell or file tool, on Claude Code alone, and is
+  // given no skills: plugin_external.pion)
+  let no_local = is_external_plugin_session(db, skey)
+  let opts = station_drivers::OpenOptions::{ ..station_drivers::OpenOptions::new(skey,profile,cwd,"http://127.0.0.1:"+port.to_string()+"/mcp",text_column(row,"token"),env_get(w,"HOME").unwrap_or(""),fn(p : String) -> Bool { fs_exists(w,p) },fn() -> String { new_id(w) }), no_local_tools: no_local }
+  let instructions = launch_instructions(db, data, row, cwd, home, site)?
   let fast = match row.get("fast") { Some(Num(n,_)) => Some(n != 0.0); _ => None }
   // (its workspace's skills, linked where the runtime reads them: none for a session opened in a folder of its own,
   // actor.ts `openOptions`)
-  let skills = if text_column(row,"cwd") != "" { None } else { match station_sessions::workspace_skills_dir(agent_root(w,data)?,optional(text_column(row,"ws")),home) { Ok(d) => Some(d); Err(_) => None } }
-  if runtime=="agy" { install_agy_hook(w,assets,profile.home)? }
+  let skills = if no_local { None } else { launch_workspace_skills(data, row, home)? }
+  match skills {
+    Some(sdir) if text_column(row, "cwd") == "" => link_workspace_skills_into(w, cwd, sdir)
+    _ => ()
+  }
   if instructions != "" && runtime == "claude" {
     let inst_path = station_drivers::claude_instructions_file_path(profile.home, skey, "/")
     let _ = station_sys::mkdir_p(profile.home + "/stillfail")
@@ -215,6 +551,9 @@ fn plan(w : World, db : sql_db::Db, data : String, assets : String, port : Int, 
     }
   }
   let node_exec = match env_get(w, "STILLFAIL_NODE") { Some(p) if p.trim() != "" => p.trim(); _ => "node" }
+  let agent_env = agent_env_of(disk_json(w, data + "/config.json").unwrap_or(base_codec::json_null()))
+  let agy_proxy_bin = agy_proxy_eligible(w, data, assets, opts.sep, profile, agent_env, opts.text_only || opts.no_local_tools, opts.probe)
+  let agy_proxy = agy_proxy_bin.is_some()
   let sdk_dir = match runtime {
     "cursor" => find_cursor_sdk(w, data)
     "copilot" => find_copilot_sdk(w, data)
@@ -232,16 +571,23 @@ fn plan(w : World, db : sql_db::Db, data : String, assets : String, port : Int, 
     ("grok", Some(sid)) => if grok_session_dir(profile.home, sid).is_some() { Some(sid) } else { None }
     (_, r) => r
   }
-  let spec = build_planned_launch_spec(
+  let wants_tui = (kind is station_drivers::RuntimeKind::Claude) && int_column(row, "tui") == 1L
+  let runner_bin_opt = if wants_tui { runner_binary(w, assets, data) } else { None }
+  let spec0 = build_planned_launch_spec(
     kind,
-    opts,
+    station_drivers::OpenOptions::{
+      ..opts,
+      runner_bin: runner_bin_opt.unwrap_or(opts.runner_bin),
+      agy_upstream_proxy: agy_proxy,
+      agy_upstream_proxy_bin: agy_proxy_bin,
+    },
     data,
     profile,
     row,
     instructions,
     skills,
     assets,
-    agent_env_of(disk_json(w, data + "/config.json").unwrap_or(base_codec::json_null())),
+    agent_env,
     node_exec,
     sdk_dir,
     ckey,
@@ -251,7 +597,34 @@ fn plan(w : World, db : sql_db::Db, data : String, assets : String, port : Int, 
     external,
     session_git_identity(data, db, row, home),
   )?
-  if !program_on_path(w, spec.program) { return Err(missing_runtime_error(runtime, spec.program)) }
+  // Pure-Pion station host handles `claude-tui` natively (`hooks_tui.pion` -> `claude_tui_run.pion`) with zero Node
+  // dependency when `assets/claude-tui.mjs` is absent (or `STILLFAIL_NODE` is not set).
+  let spec = if spec0.pty_mode && spec0.args.length() >= 4 {
+    match host_self_executable() {
+      Some(exe) if exe != "" && station_sys::is_executable(exe) && (env_get(w, "STILLFAIL_NODE").unwrap_or("").trim() == "" || !fs_exists(w, spec0.args[0])) => {
+        let native_args : Array[String] = ["claude-tui", exe]
+        for i in 2..<spec0.args.length() {
+          native_args.push(spec0.args[i])
+        }
+        station_drivers::DriverLaunchSpec::{ ..spec0, program: exe, args: native_args, bridge_script: None }
+      }
+      _ => spec0
+    }
+  } else {
+    spec0
+  }
+  let base_path = env_get(w, "PATH").unwrap_or("")
+  let os = station_sys::os_name()
+  let arch = station_sys::arch_name()
+  if !in_process_runner {
+    apply_own_node_path_to_launch(spec, runtime, base_path, data, os, arch)?
+  }
+  if (kind is station_drivers::RuntimeKind::Agy) && spec.program != "agy" {
+    let effective_path = host_upkeep::path_with_own_nodes_for(spec_env_path(spec.env, base_path, os), data, os, arch)
+    if !host_upkeep::program_on_path_for_os(effective_path, "agy", os) {
+      return Err(missing_runtime_error(runtime, "agy"))
+    }
+  }
   match kind {
     station_drivers::RuntimeKind::Dsh => dsh_prepare_launch(profile.home, skey, spec)?
     station_drivers::RuntimeKind::Cursor => cursor_prepare_launch(profile.home, skey, instructions, skills)?
@@ -281,7 +654,11 @@ fn build_planned_launch_spec(
   resume_opt : Option[String],
   external : Option[String],
   git_identity : Option[station_drivers::SessionGitIdentity],
+  station_env : Array[(String, String)] = station_environment(),
 ) -> Result[station_drivers::DriverLaunchSpec, String] {
+  if kind is station_drivers::RuntimeKind::Agy {
+    install_agy_hook_with(assets, profile.home, node_exec, station_sys::os_name())?
+  }
   let launch_model = match optional(text_column(row, "model")) {
     Some(m) => Some(m)
     None => profile.model
@@ -289,6 +666,10 @@ fn build_planned_launch_spec(
   let launch_sees_images = match launch_model {
     Some(m) => catalog_sees_images_for(data, m)
     None => None
+  }
+  let context_cap : Option[Int] = match row.get("context") {
+    Some(Num(n, _)) if n > 0.0 => Some(n.to_int())
+    _ => None
   }
   station_drivers::build_driver_launch(
     kind,
@@ -299,7 +680,7 @@ fn build_planned_launch_spec(
       os_name: station_sys::os_name(),
       assets_dir: assets,
       data_dir: data,
-      station_env: station_environment(),
+      station_env: station_env,
       agent_env: agent_env,
       node_exec: node_exec,
       sdk_dir: sdk_dir,
@@ -309,6 +690,8 @@ fn build_planned_launch_spec(
       effort: optional(text_column(row, "effort")),
       fast: fast,
       speed: optional(text_column(row, "speed")),
+      context: context_cap,
+      tui: (kind is station_drivers::RuntimeKind::Claude) && int_column(row, "tui") == 1L,
       resume: resume_opt,
       hermes_header_line: hermes_header(profile.home, text_column(row, "runtime"), resume_opt),
       external_token: external,
@@ -318,8 +701,22 @@ fn build_planned_launch_spec(
   )
 }
 
+fn link_workspace_skills_into(w : World, cwd : String, skills_dir : String) -> Unit {
+  match session_skills(cwd, skills_dir) {
+    Ok(_) => ()
+    Err(e) => io_eprintln(w, "workspace skills not linked: " + e)
+  }
+}
+
+fn launch_workspace_skills(data : String, row : Map[String, base_codec::Json], home : Option[String]) -> Result[Option[String], String] {
+  if text_column(row, "cwd") != "" { return Ok(None) }
+  let root = agent_root(data)?
+  Ok(match station_sessions::workspace_skills_dir(root, optional(text_column(row, "ws")), home) { Ok(d) => Some(d); Err(_) => None })
+}
+
 // A session continued from a terminal keeps its original prompt until its context is cleared (actor.ts).
-fn launch_instructions(w : World, db : sql_db::Db, data : String, row : Map[String, base_codec::Json], cwd : String, home : Option[String], site : String) -> Result[String, String] {
+// When `for_continued` is true, builds the full station instructions wrapped in `continued_here(...)` on its first turn.
+fn launch_instructions(db : sql_db::Db, data : String, row : Map[String, base_codec::Json], cwd : String, home : Option[String], site : String, for_continued~ : Bool = false) -> Result[String, String] {
   let key = text_column(row, "key")
   let channel = if key.starts_with("channel:") {
     db.first("SELECT outbound_mode, system_instructions FROM cloud_channel_sessions WHERE chat_key=? LIMIT 1", [base_codec::json_str(key)]).unwrap_or(None)
@@ -327,9 +724,12 @@ fn launch_instructions(w : World, db : sql_db::Db, data : String, row : Map[Stri
   let extra = match channel { Some(r) => text_column(r, "system_instructions").trim(); None => "" }
   let isolated = match channel { Some(r) => text_column(r, "outbound_mode") == "mcp_only"; None => false }
   let project = optional(text_column(row, "cwd"))
-  if !isolated && project.is_some() && !terminal_context_cleared(db, row) { return Ok(extra) }
-  let own_name = match disk_json(w, data + "/mesh/cloud.json") {
-    Ok(c) => { let n = field(c, "name").trim(); if n != "" { n } else { station_sys::hostname() } }
+  if !for_continued && !isolated && project.is_some() && !terminal_context_cleared(db, row) { return Ok(extra) }
+  let own_name = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(c) => { let n = field(c, "name").trim(); if n != "" { n } else { station_sys::hostname() } }
+      Err(_) => station_sys::hostname()
+    }
     Err(_) => station_sys::hostname()
   }
   let repos = data + "/repos"
@@ -339,14 +739,22 @@ fn launch_instructions(w : World, db : sql_db::Db, data : String, row : Map[Stri
     return Ok(if extra == "" { rules } else { rules + "\n\n" + extra })
   }
   let workspace = optional(text_column(row, "ws"))
-  let agent = station_sessions::workspace_agent_home_path(agent_root(w, data)?, workspace, home)?
-  let mem_path = agent + "/MEMORY.md"
-  let raw = match station_sys::read_file_strict(mem_path) { Ok(b) => b.to_string(); Err(_) => "" }
   let comma = match host_connects::comma_memory_by_session(data + "/comma-tasks.json", key) { Some(cm) => Some(cm.content); None => None }
   let person = if comma.is_some() { "" } else { session_person(db, row) }
-  let machine = launch_memory_entry(agent, "skills/machines", station_drivers::station_tag(own_name))
-  let personal = launch_memory_entry(agent, "skills/people", station_drivers::person_tag(person))
-  let memory = station_drivers::read_memory(mem_path, raw, launch_skills_beside(agent), own_name, machine, person, personal, "/")
+  // When a session specifies an explicit workspace but the station's home workspace is unknown (`home` is `None`),
+  // never fall back to the station's default agent home or leak its MEMORY/machine/person instructions.
+  // (nor the workspace's memory, a station's or a person's, to an external user's chat: plugin_external.pion)
+  let (mem_path, memory) = if (workspace.is_some() && home.is_none()) || is_external_plugin_session(db, key) {
+    ("", "")
+  } else {
+    let agent = station_sessions::workspace_agent_home_path(agent_root(data)?, workspace, home)?
+    let mp = agent + "/MEMORY.md"
+    let raw = match station_sys::read_file_strict(mp) { Ok(b) => b.to_string(); Err(_) => "" }
+    let machine = launch_memory_entry(agent, "skills/machines", station_drivers::station_tag(own_name))
+    let personal = launch_memory_entry(agent, "skills/people", station_drivers::person_tag(person))
+    let mem = station_drivers::read_memory(mp, raw, launch_skills_beside(agent), own_name, machine, person, personal, "/")
+    (mp, mem)
+  }
   let instructions = station_drivers::session_instructions(room, project, repos, mem_path, memory, site, own_name, true, true, person, comma_memory=comma)
   let preset = if project.is_none() {
     match station_sys::read_file_strict(cwd + "/.stillfail-preset.json") { Ok(b) => preset_copy_instructions(b.to_string()); Err(_) => "" }
@@ -357,11 +765,22 @@ fn launch_instructions(w : World, db : sql_db::Db, data : String, row : Map[Stri
 // Whom a session works for (actor.ts `personOf`): its starter's email, a platform starter's as the station knows it.
 fn session_person(db : sql_db::Db, row : Map[String, base_codec::Json]) -> String {
   let creator = text_column(row, "created_by").trim()
-  if !creator.starts_with("slack:") { return creator }
-  match db.first("SELECT email_lower FROM session_creators WHERE session_key=? LIMIT 1", [sql_db::row_val(row, "key")]) {
-    Ok(Some(r)) => text_column(r, "email_lower")
-    _ => ""
+  // (an external user's chat through a plugin's connect works for no member: plugin_external.pion)
+  if jscase::lower(creator).starts_with("plugin:") || is_external_plugin_session(db, text_column(row, "key")) {
+    return ""
   }
+  let candidate = if !creator.starts_with("slack:") {
+    creator
+  } else {
+    match db.first("SELECT email_lower FROM session_creators WHERE session_key=? LIMIT 1", [sql_db::row_val(row, "key")]) {
+      Ok(Some(r)) => {
+        let from_db = text_column(r, "email_lower").trim()
+        if from_db != "" { from_db } else { remote_meta_starter_email_cached(creator).unwrap_or("") }
+      }
+      _ => remote_meta_starter_email_cached(creator).unwrap_or("")
+    }
+  }
+  if station_drivers::person_tag(candidate) == "" { "" } else { jscase::lower(candidate) }
 }
 
 // The Git commit identity the session's member set for its workspace (ops/git-identity.ts

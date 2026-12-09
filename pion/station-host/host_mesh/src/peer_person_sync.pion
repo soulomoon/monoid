@@ -51,15 +51,17 @@ struct PersonSync {
   replies : ReplyQueue
   mut serial : Int64
   mut dirty : Bool
+  mut draining : Bool
   busy_keys : Map[String, Bool]
   level : Map[String, String]
   retries : Map[String, (Int64, Int64)]
   jobs : Map[String, PersonJob]
+  rig_jobs : Map[String, Bool]
   pending : Map[Int64, (String, PersonStep)]
 }
 
 fn PersonSync::new() -> PersonSync {
-  PersonSync::{ replies: ReplyQueue::new(128), serial: 0L, dirty: true, busy_keys: Map::new(), level: Map::new(), retries: Map::new(), jobs: Map::new(), pending: Map::new() }
+  PersonSync::{ replies: ReplyQueue::new(128), serial: 0L, dirty: true, draining: false, busy_keys: Map::new(), level: Map::new(), retries: Map::new(), jobs: Map::new(), rig_jobs: Map::new(), pending: Map::new() }
 }
 
 // ── answering ──
@@ -115,6 +117,56 @@ fn take_person_entries(store : station_cloud::CloudStore, genesis : String, raw 
 // the hub (each station it gives them to takes only those an entry it keeps commits to), to a station or device its
 // list names, or to a rig its person vouched for; to one a removal took out, that removal's and its `prev` chain;
 // none while it waits for the root.
+// Whether `peer` is a rig of `ws` vouched by its person under the workspace's active lock (`adds.holds` reads
+// `store.locked`, so turned-off/disabled workspaces return false — 1:1 with Node `rigs/adds.ts` "turned off reads none").
+// Never uses `rigs_of`, which while unlocked/off trusts the control plane's rig list alone.
+fn rig_vouched_in_ws(store : station_cloud::CloudStore, ws : String, peer : String, secs : Int64) -> Bool {
+  let self_id = match store.state { Some(s) => s.station; None => return false }
+  if peer == "" || peer == self_id { return false }
+  for m in store.memberships(secs.to_double()) {
+    if m.workspace != ws { continue }
+    if m.rig.is_some() { return false }
+    match m.rigs {
+      Some(rs) => {
+        for r in rs {
+          if r.id == peer {
+            let adds = make_mesh_rig_adds(store, secs)
+            return adds.holds(ws, r.id, r.owner)
+          }
+        }
+      }
+      None => ()
+    }
+    return false
+  }
+  false
+}
+
+// Vouched rigs of `ws` eligible for moved-lock person-sync (`station/src/mesh/person-sync.ts:320-324`):
+// filters control-plane-named rigs by `adds.holds` (never `rigs_of`, which would leak person logs to unvouched rigs when off).
+fn vouched_rigs_in_ws(store : station_cloud::CloudStore, ws : String, ws_opt : Option[String], secs : Int64) -> Array[String] {
+  let out : Array[String] = []
+  let self_id = match store.state { Some(s) => s.station; None => return out }
+  if store.locked(secs.to_double(), ws=ws_opt) is None { return out }
+  for m in store.memberships(secs.to_double()) {
+    if m.workspace != ws { continue }
+    if m.rig.is_some() { return out }
+    match m.rigs {
+      Some(rs) if rs.length() > 0 => {
+        let adds = make_mesh_rig_adds(store, secs)
+        for r in rs {
+          if r.id != "" && r.id != self_id && adds.holds(ws, r.id, r.owner) {
+            out.push(r.id)
+          }
+        }
+      }
+      _ => ()
+    }
+    return out
+  }
+  out
+}
+
 fn bodies_given(store : station_cloud::CloudStore, ws : String, peer : String, secs : Int64) -> Map[String, base_codec::Json] {
   let out : Map[String, base_codec::Json] = Map::new()
   if peer.length() == 0 { return out }
@@ -122,7 +174,7 @@ fn bodies_given(store : station_cloud::CloudStore, ws : String, peer : String, s
   let all = store.bodies(ws=ws_opt).all_entries()
   let given = if peer == station_mesh::HUB_PEER { LockGivenTo::All } else {
     match lock_given_to(store, ws, ws_opt, peer, secs.to_double()) {
-      LockGivenTo::Hashes(hs) if rigs_of(store, ws, secs).contains(peer) => { let _ = hs; LockGivenTo::All }
+      LockGivenTo::Hashes(hs) if rig_vouched_in_ws(store, ws, peer, secs) => { let _ = hs; LockGivenTo::All }
       g => g
     }
   }
@@ -194,6 +246,11 @@ fn bootstrap_promote(store : station_cloud::CloudStore, ws : String, now_d : Dou
 // heads kept (`fork: false`), only the logs that lock binds kept, the others aside until a body binds them.
 fn handle_peer_person_rpc_in_store(store : station_cloud::CloudStore, ws : String, peer : String, req : base_codec::Json, secs : Int64, bootstrap : Bool = false) -> Option[Result[(base_codec::Json, Bool), String]] {
   let method = station_common::json_str_field(req, "method").unwrap_or("")
+  // (a workspace whose chain is pinned and did not move: its people's logs are the control plane's to bring,
+  // `lock_cloud_level`; a bootstrap is a moved chain's, never one)
+  if (method.starts_with("lock.person.") || method.starts_with("lock.bodies.")) && lock_cloud_level(store, ws, off=false) {
+    return match answer_cloud_level(req) { Some(Ok(v)) => Some(Ok((v, false))); Some(Err(e)) => Some(Err(e)); None => Some(Err("unknown lock method")) }
+  }
   let now_d = secs.to_double()
   let mut changed = false
   let allowed : Option[Map[String, Bool]] = if bootstrap { Some(bootstrap_geneses(store, ws, now_d)) } else { None }
@@ -290,6 +347,7 @@ fn Plane::persons_issue(self : Plane, key : String, step : PersonStep, req : bas
     Ok(_) => self.lock_sync.persons.pending.set(token, (key, step))
     Err((why, _)) if why == PEER_TRANSPORT_BUSY => {
       let _ = self.lock_sync.persons.jobs.remove(key)
+      let _ = self.lock_sync.persons.rig_jobs.remove(key)
       self.lock_sync.persons.busy_keys.set(key, true)
     }
     Err(_) => self.persons_fail(key, now)
@@ -298,6 +356,7 @@ fn Plane::persons_issue(self : Plane, key : String, step : PersonStep, req : bas
 
 fn Plane::persons_fail(self : Plane, key : String, now : Int64) -> Unit {
   let _ = self.lock_sync.persons.jobs.remove(key)
+  let _ = self.lock_sync.persons.rig_jobs.remove(key)
   let _ = self.lock_sync.persons.busy_keys.remove(key)
   let wait = match self.lock_sync.persons.retries.get(key) {
     Some((w, _)) => if w * 2L > PERSON_SYNC_RETRY_MOST_MS { PERSON_SYNC_RETRY_MOST_MS } else { w * 2L }
@@ -313,6 +372,7 @@ fn Plane::persons_next(self : Plane, key : String, now : Int64, secs : Int64) ->
   let job = match self.lock_sync.persons.jobs.get(key) { Some(j) => j; None => return }
   if job.steps.length() == 0 {
     let _ = self.lock_sync.persons.jobs.remove(key)
+    let _ = self.lock_sync.persons.rig_jobs.remove(key)
     let _ = self.lock_sync.persons.retries.remove(key)
     self.lock_sync.persons.level.set(key, job.word)
     self.lock_sync.persons.dirty = true
@@ -507,6 +567,9 @@ fn Plane::persons_kept(self : Plane, key : String, result : Result[PeerAnswer, S
 }
 
 fn Plane::drain_persons_replies(self : Plane, now : Int64, secs : Int64) -> Unit {
+  if self.lock_sync.persons.draining { return }
+  self.lock_sync.persons.draining = true
+  let mut any_done = false
   while true {
     let reply = match self.lock_sync.persons.replies.recv_timeout(0L) { Ok(Some(r)) => r; _ => break }
     let (key, step) = match self.lock_sync.persons.pending.get(reply.token) { Some(p) => { let _ = self.lock_sync.persons.pending.remove(reply.token); p }; None => continue }
@@ -515,13 +578,16 @@ fn Plane::drain_persons_replies(self : Plane, now : Int64, secs : Int64) -> Unit
       Get(g, _) if g == "" => self.persons_kept(key, reply.result, now, secs)
       _ => self.persons_answered(key, step, reply.result, now, secs)
     }
+    if !self.lock_sync.persons.jobs.contains(key) { any_done = true }
   }
+  self.lock_sync.persons.draining = false
+  if any_done && self.lock_sync.persons.dirty { self.sync_persons_look(now, secs) }
 }
 
 // Each station of each workspace this one is in (and the vouched rigs of one whose chain moved), brought level where
 // what is heard there moved since it last was.
 fn Plane::sync_persons_look(self : Plane, now : Int64, secs : Int64) -> Unit {
-  self.drain_persons_replies(now, secs)
+  if !self.lock_sync.persons.draining { self.drain_persons_replies(now, secs) }
   let store = self.client.store
   // (none asked before the endpoint listens: looked at again once it does, `mark_lock_sync_dirty`)
   if self.net.endpoint < 0L || !store.peers_current || store.removed() {
@@ -541,20 +607,33 @@ fn Plane::sync_persons_look(self : Plane, now : Int64, secs : Int64) -> Unit {
   let mut capped = false
   for t in targets {
     let (ws, roster) = t
+    // (a workspace whose chain did not move: its lock and the logs it binds its members by are the control plane's to
+    // keep level, `lock_cloud_level`; no station of it is asked a person's log or a body there)
+    if lock_cloud_level(store, ws, off=false) { continue }
     let word = persons_word(store, ws, now_d)
     let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
-    let peers : Array[String] = []
-    for p in roster { let id = station_common::json_str_field(p, "id").unwrap_or(""); if id != "" && id != self.client.key.id { peers.push(id) } }
+    let peers : Array[(String, Bool)] = []
+    let seen_peers : Map[String, Bool] = Map::new()
+    for p in roster {
+      let id = station_common::json_str_field(p, "id").unwrap_or("")
+      if id != "" && id != self.client.key.id && !seen_peers.contains(id) { seen_peers.set(id, true); peers.push((id, false)) }
+    }
     let moved = match store.chain(ws=ws_opt) { Some(kl) => match kl.state { Some(s) => s.moved is Some(_); None => false }; None => false }
-    let mut rigs = 0
-    if moved { for r in rigs_of(store, ws, secs) { if rigs < PERSON_SYNC_RIGS_MOST && !peers.contains(r) { peers.push(r); rigs = rigs + 1 } } }
-    for peer in peers {
+    if moved {
+      for r in vouched_rigs_in_ws(store, ws, ws_opt, secs) {
+        if r != "" && r != self.client.key.id && !seen_peers.contains(r) { seen_peers.set(r, true); peers.push((r, true)) }
+      }
+    }
+    for item in peers {
+      let (peer, is_rig) = item
       let key = ws + "|" + peer
       active.set(key, true)
       if self.lock_sync.persons.jobs.contains(key) || self.lock_sync.persons.level.get(key) == Some(word) || self.lock_sync.persons.busy_keys.contains(key) { continue }
       match self.lock_sync.persons.retries.get(key) { Some((_, due)) if now < due => continue; _ => () }
+      if is_rig && self.lock_sync.persons.rig_jobs.length() >= PERSON_SYNC_RIGS_MOST { capped = true; continue }
       if self.lock_sync.persons.jobs.length() >= PERSON_SYNC_MAX_INFLIGHT { capped = true; continue }
       self.lock_sync.persons.jobs.set(key, PersonJob::{ ws: ws, peer: peer, word: word, steps: [], progress: 0, passes_left: 0, single: false, incomplete: [] })
+      if is_rig { self.lock_sync.persons.rig_jobs.set(key, true) }
       self.persons_issue(key, PersonStep::Get("", base_codec::json_null()), base_codec::json_obj([("method", base_codec::json_str("lock.person.kept"))]), now, secs)
     }
   }

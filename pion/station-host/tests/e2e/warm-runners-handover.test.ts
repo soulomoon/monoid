@@ -6,10 +6,11 @@
 // to its end, ended once, its message given once, with one process of it alive throughout; one still opening its
 // session is never taken up open, its message given once to the next.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Station, Twins, alive, settled, skip, until, type Made } from "./cross-engine-harness.ts";
+import { recordUsage } from "../../../../station/src/store/usage.ts";
+import { Station, Twins, alive, mcp, script, settled, skip, until, type Made } from "./cross-engine-harness.ts";
 
 /// A fake agent of the station's own runtimes, on Node (the test's), its lines logged in `$FAKE_OUT/<name>.log`. Each
 /// prompt names what it does (`do: <name>`): it posts in the thread it was asked in and ends its turn, once
@@ -83,6 +84,19 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   }
   if (m.method === "session/set_model") {
     log("agy", "set_model " + m.params.modelId + " pid=" + process.pid);
+    if (fs.existsSync(out + "/fail-open") && !fs.existsSync(out + "/failed-open")) {
+      fs.writeFileSync(out + "/failed-open", "");
+      return say({ id: m.id, error: { code: -32000, message: "fixture could not set the model before the first prompt" } });
+    }
+    if (fs.existsSync(out + "/failover-armed") && !fs.existsSync(out + "/failover-release")) {
+      fs.writeFileSync(out + "/failover-held", "");
+      await new Promise((resolve) => {
+        const probe = setInterval(() => {
+          if (fs.existsSync(out + "/failover-release")) { clearInterval(probe); resolve(); }
+        }, 50);
+      });
+      return say({ id: m.id, error: { code: -32602, message: "Unknown model ID: " + m.params.modelId } });
+    }
     return say({ id: m.id, result: {} });
   }
   if (m.method === "session/set_mode") return say({ id: m.id, result: {} });
@@ -91,6 +105,7 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     if (owner !== null) say({ id: owner, result: { stopReason: "cancelled" } });
     owner = m.id;
     log("agy", "prompt-id " + m.id + " pid=" + process.pid);
+    fs.writeFileSync(out + "/agy-"+ named(text) + "-prompt.txt", text);
     if (!(await act("agy", url, token, text, () => owner === m.id))) return;
     owner = null;
     say({ method: "session/update", params: { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } } } });
@@ -127,13 +142,30 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
 
 /// The station of `twins`, laid out with Antigravity CLI's and DeepSeek Harness's profiles and fakes beside Claude
 /// Code's, then launched.
-async function warmStation(twins: Twins): Promise<Station> {
-  const s = await twins.station("node", { later: true });
+async function warmStation(twins: Twins, kind: "node" | "pion" = "node", cold = false): Promise<Station> {
+  const s = await twins.station(kind, { later: true });
   for (const [name, body] of [["agy", fakeAgy], ["dsh", fakeDsh]] as const) {
     writeFileSync(join(s.bin, name), `#!${process.execPath}\n${body}`);
     chmodSync(join(s.bin, name), 0o755);
   }
   const config = JSON.parse(readFileSync(join(s.data, "config.json"), "utf8"));
+  if (cold) {
+    config.afreshWhenCold = true;
+    // (Antigravity CLI's hour counts only where it is switched on)
+    config.agyColdAfterHour = true;
+    const primary = config.profiles.find((profile: { id: string }) => profile.id === "cc");
+    primary.env = { ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_API_KEY: "sk-ant-cache-test" };
+    config.profiles.push({ id: "pa-backup", runtime: "agy", home: "homes/pa-backup", models: ["gemini-4-neon"] });
+    const claude = join(s.bin, "claude");
+    const fake = readFileSync(claude, "utf8");
+    const transcript = '>> "$CLAUDE_CONFIG_DIR/projects/$project/$sid.jsonl"';
+    assert.ok(fake.includes(transcript));
+    const step = '  [ -n "$what" ] || what=nudge';
+    assert.ok(fake.includes(step));
+    writeFileSync(claude, fake.replace(transcript, ">> /dev/null").replace(step, `${step}
+  say '{"type":"system","subtype":"status","status":"requesting"}'
+  if [ "$what" = cache-steer ]; then continue; fi`));
+  }
   config.profiles.push({ id: "pa", runtime: "agy", home: "homes/pa", models: ["gemini-4-neon"] }, { id: "pd", runtime: "dsh", home: "homes/pd" });
   writeFileSync(join(s.data, "config.json"), JSON.stringify(config));
   twins.stations.push(s);
@@ -414,6 +446,223 @@ test("a DeepSeek Harness process's settings changed: a new process for its next 
   } catch (e) {
     const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- dsh ---\n${lines(x, "dsh").join("\n")}`).join("");
     throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
+  } finally {
+    await twins.stop();
+  }
+});
+
+test("the Pion idle input and job delivery paths clear cold contexts, record one notice, and tell the next driver to read back", { skip, timeout: 120_000 }, async () => {
+  const twins = new Twins();
+  try {
+    await twins.start([]);
+    const coldAt = Date.now() - 3_600_000;
+    const s = await warmStation(twins, "pion", true);
+    writeFileSync(join(twins.scripts, "cache-job.sh"), script([
+      ["done", mcp(1, "chat_state", { kind: "all_done", done: "job notice was read and handled" })],
+    ]));
+    writeFileSync(join(twins.scripts, "cache-turn.sh"), script([
+      ["done", mcp(1, "chat_post", { to: "$TO", text: "regular turn", title: "Cache turn", kind: "all_done", done: "the prompt was handled" })],
+    ]));
+    const db = s.db(false);
+    const sendClaude = async (chat: Made) => {
+      const before = lastTurn(s, chat.key)?.id;
+      const sent = await s.ask("POST", `/threads/${chat.thread}/messages`, { text: "do: cache-turn" });
+      assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
+      await until("Claude handled the input", () => {
+        const turn = db.prepare("SELECT id, outcome, detail FROM turns WHERE session_key=? ORDER BY started_at DESC, rowid DESC LIMIT 1").get(chat.key);
+        if (turn?.id !== before) assert.notEqual(turn?.outcome, "failed", JSON.stringify(turn));
+        return turn?.id !== before && settled(s, chat.key);
+      }, s.tail);
+    };
+    try {
+      const runtimeId = (made: Made) => (db.prepare("SELECT runtime_session_id FROM sessions WHERE key=?").get(made.key) as { runtime_session_id: string | null }).runtime_session_id;
+      const notices = (made: Made) => (db.prepare("SELECT COUNT(*) AS n FROM entries WHERE thread=? AND json_extract(notice,'$.key')='station.notice.afreshCold'").get(made.thread) as { n: number }).n;
+      const seed = (made: Made, runtime: string, model: string, at: number, context: number) => {
+        const old = runtimeId(made);
+        assert.ok(old, "the first turn opened a runtime session");
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          db.prepare("UPDATE runtime_sessions SET at=0 WHERE session_key=? AND id=?").run(made.key, old);
+          recordUsage(db, `/synthetic-cache/${made.key}`, { session: made.key, offset: 1, model }, runtime, [[
+            { id: `${runtime === "agy" ? "agy:" : ""}cache-${made.key}`, at, model, subagent: false, fast: false, input: 1, cacheRead: 0, cacheWrite: runtime === "claude" ? context - 1 : 0, cacheWriteLong: 0, output: 0, calls: 1, context, window: null },
+            { turn: null, person: null, thread: null, profile: runtime === "agy" ? "pa" : "cc" },
+          ]]);
+          db.exec("COMMIT");
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+        return old;
+      };
+      const assertFresh = (made: Made, old: string, prompt: string) => {
+        const current = runtimeId(made);
+        assert.ok(current && current !== old, "the driver opened a new runtime conversation");
+        assert.ok(db.prepare("SELECT 1 FROM runtime_sessions WHERE session_key=? AND id=?").get(made.key, old));
+        assert.match(prompt, /This is a new conversation.*read back.*session_history/s);
+        assert.equal(notices(made), 1);
+      };
+      const agy = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
+      const warmed = await s.ask("POST", `/sessions/${agy.key}/warm`);
+      assert.equal(warmed.status, 202, warmed.text);
+      const sessionStarts = () => starts(s, "agy").filter((line) => line.includes(`cwd=${join(s.data, "sessions")}/`));
+      await until("the new chat's runner warmed up", () => sessionStarts().length === 1, s.tail);
+      const warmPid = /pid=(\d+)/.exec(sessionStarts()[0])?.[1];
+      assert.ok(warmPid);
+      assert.equal(runtimeId(agy), null, "warming alone leaves the runtime ID empty");
+      await asked(s, agy, "agy", "first");
+      assert.equal(runtimeId(agy), `agy-${warmPid}`, "the first input reused the prewarmed runner");
+      const oldAgy = seed(agy, "agy", "gemini-4-neon", Date.now() - 7_200_000, 1_000);
+      db.prepare("UPDATE usage_totals SET compact_context=json_remove(compact_context,'$.calls[0].runtime') WHERE session=?").run(agy.key);
+      setEffort(s,agy.key,"high");
+      writeFileSync(join(s.out, "fail-open"), "");
+      const failed = await s.ask("POST", `/threads/${agy.thread}/messages`, { text: "do: cache-input" });
+      assert.ok(failed.status >= 200 && failed.status < 300, failed.text);
+      await until("fresh driver failed before sending the prompt", () => existsSync(join(s.out, "failed-open")) && lastTurn(s, agy.key).outcome === "failed", s.tail);
+      assert.equal(notices(agy), 1);
+      assert.equal(runtimeId(agy), null, "session/new did not publish an ID before the failed model setup");
+      await asked(s, agy, "agy", "cache-input");
+      assert.equal(lines(s, "agy").filter((line) => line.startsWith("prompt ") && line.endsWith(`pid=${oldAgy.slice(4)}`)).length, 1);
+      assertFresh(agy, oldAgy, readFileSync(join(s.out, "agy-cache-input-prompt.txt"), "utf8"));
+      const freshPid = runtimeId(agy)!.replace("agy-", "");
+      assert.ok(lines(s, "agy").includes(`in session/new pid=${freshPid}`));
+      assert.ok(!lines(s, "agy").includes(`in session/load pid=${freshPid}`));
+
+      for (const [name, age, afresh] of [["hot", 1_000, null], ["disabled", 7_200_000, 0]] as const) {
+        const chat = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
+        await asked(s, chat, "agy", `seed-${name}`);
+        const old = seed(chat, "agy", "gemini-4-neon", Date.now() - age, 1_000);
+        db.prepare("UPDATE sessions SET afresh=? WHERE key=?").run(afresh, chat.key);
+        await asked(s, chat, "agy", name);
+        assert.equal(runtimeId(chat), old, name);
+        assert.equal(notices(chat), 0, name);
+      }
+
+      for (const chosen of [null, 1]) {
+        const chat = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
+        await sendClaude(chat);
+        const old = seed(chat, "claude", "claude-opus-5-5", coldAt, 100_000);
+        db.prepare("UPDATE sessions SET afresh=? WHERE key=?").run(chosen, chat.key);
+        await sendClaude(chat);
+        if (chosen === null) {
+          assert.equal(runtimeId(chat), old, "cold reread below the station's USD threshold");
+          assert.equal(notices(chat), 0);
+        } else {
+          const freshPrompt = join(s.out, `${runtimeId(chat)}-1-prompt.json`);
+          assertFresh(chat, old, readFileSync(freshPrompt, "utf8"));
+        }
+      }
+
+      const manual = await opened(s, "claude", "cc");
+      await sendClaude(manual);
+      const cleared = await s.ask("POST", `/sessions/${encodeURIComponent(manual.key)}/clear`, { readBack: true });
+      assert.equal(cleared.status, 200, cleared.text);
+      assert.equal(runtimeId(manual), null);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM entries WHERE thread=? AND json_extract(notice,'$.key')='station.notice.afresh'").get(manual.thread)?.n, 1);
+
+      const compact = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
+      await sendClaude(compact);
+      const compactId = seed(compact, "claude", "claude-opus-5-5", coldAt, 500_000);
+      const compacted = await s.ask("POST", `/sessions/${encodeURIComponent(compact.key)}/compact`);
+      assert.equal(compacted.status, 200, compacted.text);
+      await until("the compaction finished on the existing conversation", () => db.prepare(
+        "SELECT 1 FROM turns WHERE session_key=? AND kind='compact' AND outcome='completed' AND ended_at IS NOT NULL",
+      ).get(compact.key), s.tail);
+      assert.equal(runtimeId(compact), compactId);
+      assert.equal(notices(compact), 0);
+
+      const nudge = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
+      const held = join(s.out, "nudge-held");
+      const release = join(s.out, "nudge-release");
+      writeFileSync(join(twins.scripts, "cache-nudge.sh"),
+        script([["list", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })]]) +
+        `/bin/echo ready > "${held}"\nwhile [ ! -f "${release}" ]; do /bin/sleep 0.1; done\n`);
+      const sentNudge = await s.ask("POST", `/threads/${nudge.thread}/messages`, { text: "do: cache-nudge" });
+      assert.ok(sentNudge.status >= 200 && sentNudge.status < 300, sentNudge.text);
+      await until("the driver holds a turn without a declaration", () => existsSync(held) && runtimeId(nudge), s.tail);
+      const nudgedId = seed(nudge, "claude", "claude-opus-5-5", coldAt, 500_000);
+      writeFileSync(release, "");
+      await until("the nudge answered on the existing conversation", () => db.prepare(
+        "SELECT 1 FROM turns WHERE session_key=? AND kind='nudge' AND declared='all_done' AND ended_at IS NOT NULL",
+      ).get(nudge.key), s.tail);
+      assert.equal(runtimeId(nudge), nudgedId);
+      assert.equal(notices(nudge), 0);
+
+      const busy = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
+      const busyHeld = join(s.out, "busy-held");
+      const busyRelease = join(s.out, "busy-release");
+      writeFileSync(join(twins.scripts, "cache-busy.sh"),
+        `/bin/echo ready > "${busyHeld}"\nwhile [ ! -f "${busyRelease}" ]; do /bin/sleep 0.1; done\n` +
+        script([["end", mcp(1, "chat_state", { kind: "all_done", done: "the busy turn was released" })]]));
+      const started = await s.ask("POST", `/threads/${busy.thread}/messages`, { text: "do: cache-busy" });
+      assert.ok(started.status >= 200 && started.status < 300, started.text);
+      await until("the original turn is busy", () => existsSync(busyHeld) && runtimeId(busy), s.tail);
+      const busyTurn = lastTurn(s, busy.key).id;
+      const busyId = seed(busy, "claude", "claude-opus-5-5", coldAt, 500_000);
+      const steer = await s.ask("POST", `/threads/${busy.thread}/messages`, { text: "do: cache-steer" });
+      assert.ok(steer.status >= 200 && steer.status < 300, steer.text);
+      await until("both inputs were delivered to the busy turn", () => (db.prepare(
+        "SELECT COUNT(*) AS n FROM deliveries WHERE session=? AND delivered_at IS NOT NULL",
+      ).get(busy.key) as { n: number }).n === 2, s.tail);
+      assert.equal(lastTurn(s, busy.key).id, busyTurn);
+      assert.equal(runtimeId(busy), busyId);
+      assert.equal(notices(busy), 0);
+      writeFileSync(busyRelease, "");
+      await until("the busy turn settled", () => settled(s, busy.key), s.tail);
+
+      const fallback = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
+      await asked(s, fallback, "agy", "seed-failover");
+      db.prepare("UPDATE sessions SET profile_pinned=0, profiles=? WHERE key=?").run(JSON.stringify(["pa", "pa-backup"]), fallback.key);
+      setEffort(s, fallback.key, "high");
+      writeFileSync(join(s.out, "failover-armed"), "");
+      const retry = await s.ask("POST", `/threads/${fallback.thread}/messages`, { text: "do: cache-failover" });
+      assert.ok(retry.status >= 200 && retry.status < 300, retry.text);
+      await until("the primary driver is ready to report the unsupported model", () => existsSync(join(s.out, "failover-held")), s.tail);
+      const retriedTurn = lastTurn(s, fallback.key).id;
+      const failedId = seed(fallback, "agy", "gemini-4-neon", Date.now() - 7_200_000, 100_000);
+      writeFileSync(join(s.out, "failover-release"), "");
+      await until("the backup account took the same turn", () => db.prepare(
+        "SELECT 1 FROM sessions WHERE key=? AND profile='pa-backup' AND runtime_session_id<>?",
+      ).get(fallback.key, failedId) && settled(s, fallback.key), s.tail);
+      assert.equal(lastTurn(s, fallback.key).id, retriedTurn);
+      assert.equal(notices(fallback), 0);
+
+      const mcpUrl = [...s.logs().matchAll(/agents' door open url=(http:[^\s]+)/g)].at(-1)?.[1];
+      assert.ok(mcpUrl, s.tail());
+      for (const [runtime, profile, model, context] of [
+        ["claude", "cc", "claude-opus-5-5", 500_000], ["agy", "pa", "gemini-4-neon", 1_000],
+      ] as const) {
+        const chat = await opened(s, runtime, profile, { model });
+        if (runtime === "claude") await sendClaude(chat);
+        else await asked(s, chat, runtime, "seed-agy-job");
+        const { token } = db.prepare("SELECT token FROM sessions WHERE key=?").get(chat.key) as { token: string };
+        const tool = async (name: string, args: Record<string, unknown>) => {
+          const response = await fetch(mcpUrl, { method: "POST", headers: {
+            authorization: `Bearer ${token}`, "content-type": "application/json",
+          }, body: mcp(1, name, args) });
+          assert.equal(response.status, 200, await response.clone().text());
+          const answer = await response.json();
+          assert.ok(answer.result && !answer.result.isError, JSON.stringify(answer));
+        };
+        await tool("job_start", { name: "cold cache wake", command: "sleep 600", watch: true });
+        const job = db.prepare("SELECT id, token FROM jobs WHERE session_key=?").get(chat.key) as { id: string; token: string };
+        const old = seed(chat, runtime, model, Date.now() - 7_200_000, context);
+        if (runtime === "agy") {
+          db.prepare("UPDATE usage_totals SET compact_context=json_remove(compact_context,'$.calls[0].runtime') WHERE session=?").run(chat.key);
+        }
+        const notify = await fetch(new URL("/jobs/notify", mcpUrl), { method: "POST", headers: { authorization: `Bearer ${job.token}` }, body: "do: cache-job" });
+        assert.equal(notify.status, 200, await notify.text());
+        await until(`cold job notice opened another ${runtime} conversation`, () => notices(chat) === 1 && runtimeId(chat) && runtimeId(chat) !== old && settled(s, chat.key), s.tail);
+        const prompt = runtime === "agy" ? "agy-cache-job-prompt.txt" : `${runtimeId(chat)}-1-prompt.json`;
+        assertFresh(chat, old, readFileSync(join(s.out, prompt), "utf8"));
+        await tool("job_stop", { id: job.id });
+      }
+    } catch (error) {
+      const evidence = readdirSync(s.out).filter((name) => name.endsWith(".json") || name.endsWith(".out"));
+      const last = evidence.slice(-12).map((name) => `${name} ${readFileSync(join(s.out, name), "utf8").slice(0, 600)}`);
+      throw new Error(`${(error as Error).message}\n${last.join("\n")}`, { cause: error });
+    } finally {
+      db.close();
+    }
   } finally {
     await twins.stop();
   }

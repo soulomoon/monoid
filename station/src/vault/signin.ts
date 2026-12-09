@@ -17,6 +17,7 @@ import { CARD_OCCUPIED, cardPlace, postCard } from "../sessions/card-place.ts";
 import { PLATFORM_STARTER_UNKNOWN, isPlatformName, starterOf } from "../sessions/starter.ts";
 import type { CardOutcomeSaver } from "../store/card-outbox.ts";
 import { STILLFAIL_SURFACE, type SessionThread } from "../store/store.ts";
+import type { PartCards } from "../sessions/system-cards.ts";
 import type { Driven, FormAsks, FormField, FormValues } from "../browser/signin-form.ts";
 import type { LoginRule } from "../browser/login-match.ts";
 import { isPublicSuffix, isSecureAutofillUrl, sameSiteHost } from "../browser/psl.ts";
@@ -31,7 +32,12 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS signin_asks (
   status TEXT NOT NULL,
   body TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS signin_asks_by_session ON signin_asks (session, status);`;
+CREATE INDEX IF NOT EXISTS signin_asks_by_session ON signin_asks (session, status);
+CREATE INDEX IF NOT EXISTS signin_asks_pending_at ON signin_asks (json_extract(body, '$.at'), id) WHERE status = 'pending';`;
+/// The undecided asks made before a time, earliest first, a page after a place (at, id).
+const DUE = `SELECT body FROM signin_asks INDEXED BY signin_asks_pending_at WHERE status = 'pending'
+  AND json_extract(body, '$.at') < ?1 AND (json_extract(body, '$.at'), id) > (?2, ?3) ORDER BY json_extract(body, '$.at'), id LIMIT ?4`;
+const DUE_PAGE = 64;
 
 /// Where an ask is: waiting for the person (`pending`), being filled (`filling`), waiting for a code (`code`), given to
 /// the person on its screen (`person`), the page past its sign-in for the agent to look at (`left`), signed in
@@ -82,6 +88,8 @@ export type SignInDeps = {
     notify(session: string, text: string): void;
     /// The email a platform said of a session's starter (hub.ts `memberEmailOf`, sessions/starter.ts).
     memberEmailOf?(session: string): string | null;
+    /// Which waiting cards still wait here (sessions/system-cards.ts).
+    systemCards?: PartCards;
   };
   /// The chat's browser: its tabs, a tab's sign-in form.
   browser: {
@@ -149,6 +157,11 @@ export class SignIns {
   /// What each ask's app gave (by ask), and what of it was typed: in memory only, until done or HELD_MS unused.
   readonly #held = new Map<string, Held>();
   readonly #saveIndex: SigninSaveBuilder;
+  /// The earliest undecided ask's deadline (unix seconds) armed, and how to call it off.
+  #deadlineAt: number | null = null;
+  #deadlineStop: (() => void) | null = null;
+  #expiring = false;
+  #closed = false;
 
   constructor(d: SignInDeps) {
     this.#d = d;
@@ -162,6 +175,91 @@ export class SignIns {
         if (row === null || row.archivedAt != null) for (const a of this.#bySession(c.key)) if (OPEN.includes(a.status)) this.#end(a, "ended");
       }
     });
+    // A card whose ask is not here, or is over, closed (sessions/system-cards.ts); once the station has taken up what
+    // the process before left, those past their day let go quietly, then the next armed.
+    d.hub.systemCards?.holds("signin", (card) => this.#cardWaits(card.request.id));
+    if (d.hub.systemCards) d.hub.systemCards.onStart(() => this.#expireDue());
+    else this.#armDeadline();
+  }
+
+  /// The timer set to the earliest undecided ask's deadline (none: none). `again`: a pass just left one due (it
+  /// changed under it, or failed): tried again a minute on, not at once.
+  #armDeadline(again = false) {
+    if (this.#closed || this.#expiring || this.#d.hub.systemCards?.started === false) return;
+    const row = this.#d.db.prepare("SELECT json_extract(body, '$.at') AS at FROM signin_asks INDEXED BY signin_asks_pending_at WHERE status = 'pending' ORDER BY json_extract(body, '$.at'), id LIMIT 1")
+      .get() as { at: unknown } | undefined;
+    // (let go the second after its day, as #theirs finds it)
+    const due = row === undefined ? null : (typeof row.at === "number" ? row.at : 0) + PENDING_SECS + 1;
+    if (due === this.#deadlineAt && this.#deadlineStop !== null && !again) return;
+    this.#deadlineStop?.();
+    this.#deadlineStop = null;
+    this.#deadlineAt = due;
+    if (due === null) return;
+    const ms = Math.max(due * 1000 - this.#d.now(), again ? 60_000 : 0);
+    // timer: a deadline (an undecided sign-in's 24 h)
+    this.#deadlineStop = this.#d.after(ms, () => {
+      this.#deadlineStop = null;
+      this.#deadlineAt = null;
+      this.#expireDue();
+    });
+  }
+
+  /// Each undecided ask past its day let go as a person answering it late would find it, its agent told; then the
+  /// next deadline armed.
+  #expireDue() {
+    if (this.#closed) return;
+    const now = this.#secs();
+    let left = false;
+    this.#expiring = true;
+    try {
+      let after: [number, string] = [-Number.MAX_VALUE, ""];
+      for (;;) {
+        const rows = (this.#d.db.prepare(DUE).all(now - PENDING_SECS, ...after, DUE_PAGE) as { body: string }[]).map((r) => JSON.parse(r.body) as SignInAsk);
+        for (const x of rows) {
+          try {
+            if (!this.#letGo(x, now)) left = true;
+          } catch (error) {
+            left = true;
+            log.warn("signin", "a sign-in past its deadline could not be let go", { id: x.id, error: (error as Error).message });
+          }
+        }
+        if (rows.length < DUE_PAGE) break;
+        const last = rows.at(-1)!;
+        after = [typeof last.at === "number" ? last.at : 0, last.id];
+      }
+    } finally {
+      this.#expiring = false;
+    }
+    this.#armDeadline(left);
+  }
+
+  /// An undecided ask past its day let go (as #theirs lets it go), its agent told; whether it was.
+  #letGo(x: SignInAsk, now: number): boolean {
+    const current = this.get(x.id);
+    if (current === null || current.status !== "pending") return true;
+    if (current.at + PENDING_SECS >= now) return false;
+    this.#end(current, "expired");
+    const chat = this.#d.hub.store.getSession(current.session);
+    // (as the station starts, quietly: SystemCards.start)
+    if (chat !== null && chat.archivedAt == null && !this.#d.hub.systemCards?.quiet) {
+      this.#tell(current.session, `The sign-in to ${current.site} (${current.id}) was let go: ${current.owner} did not answer its card within a day. Ask again with sign_in only if it is still needed.`);
+    }
+    return true;
+  }
+
+  /// Whether a sign-in card's ask still waits here, as #end would keep its card: under way (an undecided one within its
+  /// day; one past it, let go now), or signed in with its keeping still to be approved.
+  #cardWaits(id: string): boolean {
+    const x = id === "" ? null : this.get(id);
+    if (x === null) return false;
+    if (x.status === "pending" && x.at + PENDING_SECS < this.#secs()) {
+      // (let go here: its card closed by #end, its agent told, so not again)
+      this.#letGo(x, this.#secs());
+      const now = this.get(id);
+      return now !== null && (now.status === "expired" || OPEN.includes(now.status));
+    }
+    if (OPEN.includes(x.status)) return true;
+    return x.status === "done" && x.save !== undefined && (x.kept ?? "pending") === "pending";
   }
 
   #secs(): number {
@@ -184,6 +282,7 @@ export class SignIns {
     this.#d.db
       .prepare("INSERT INTO signin_asks (id, session, owner, status, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET status = excluded.status, body = excluded.body")
       .run(a.id, a.session, a.owner, a.status, JSON.stringify(a));
+    this.#armDeadline();
   }
 
   /// The person a session works for: whoever started its chat.
@@ -573,5 +672,10 @@ export class SignIns {
     this.#saveAndRestate(x, true);
   }
 
-  async close(): Promise<void> { await this.#saveIndex.close(); }
+  async close(): Promise<void> {
+    this.#closed = true;
+    this.#deadlineStop?.();
+    this.#deadlineStop = null;
+    await this.#saveIndex.close();
+  }
 }

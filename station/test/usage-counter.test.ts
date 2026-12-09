@@ -24,7 +24,7 @@ import { installCompactUsage } from "../src/store/usage-compact.ts";
 import { retireUsageIndexes } from "./reference/backfill/usage-retire.ts";
 import { UsageCounter } from "../src/usage/counter.ts";
 import { type CallState, AGY_MAX_ID_BYTES, AGY_MAX_SPEED_BYTES, AGY_MAX_TOOLS, AGY_MAX_TPS, AGY_MAX_USAGES, GEN_MOST, callsOf, claudeFiles, claudeProject, readFrom, speedOf, speedText } from "./usage-counter-reference.ts";
-import type { UsageCall, UsageFor } from "../src/store/usage.ts";
+import type { ContextCall, UsageCall, UsageFor } from "../src/store/usage.ts";
 import { keepUsage } from "../src/usage/module.ts";
 import { testClock } from "./hub-fakes.ts";
 
@@ -1124,8 +1124,8 @@ test("asked, a working session is read before its turn ends; its execution detai
 });
 
 test("a session's usage says how long its cache lasts after its last call, by what it last wrote, and what reading it all again costs", () => {
-  const call = (at: number, cacheWrite: number, cacheWriteLong: number, fast = false) =>
-    ({ turn: "t", profile: null, model: "claude-opus-5-5", context: 200_000, window: null, at, fast, cacheWrite, cacheWriteLong });
+  const call = (at: number, cacheWrite: number, cacheWriteLong: number, fast = false): ContextCall =>
+    ({ turn: "t", profile: null, runtime: "claude", model: "claude-opus-5-5", context: 200_000, window: null, at, fast, cacheWrite, cacheWriteLong });
   const groups: UsageGroup[] = [{ day: "", session: "k", thread: null, person: null, profile: null, runtime: "claude", model: "claude-opus-5-5", fast: false, calls: 3, input: 0, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0, output: 0 }];
   const of = (calls: ReturnType<typeof call>[]) => usageNow({ usageOfSession: () => groups, lastContexts: (_, limit) => calls.slice(-limit), conversationSince: () => 0 }, "k")!;
   // An hour's write, then a call that only read: an hour from the last; all of it written for an hour again at $4 ×2.
@@ -1137,6 +1137,14 @@ test("a session's usage says how long its cache lasts after its last call, by wh
   // Nothing told of what was written (Codex): not said how long it lasts.
   const none = of([call(1000, 0, 0)]);
   assert.deepEqual([none.lastCallAt, none.cacheMs, none.rereadCost], [1000, undefined, undefined]);
+  // Same timestamp, but ordered by call id: a switch ends the segment even if the next call switches back.
+  const written = call(1000, 0, 5000);
+  const read = call(1000, 0, 0);
+  for (const switchTo of [{ model: "claude-sonnet-5" }, { profile: "example" }, { runtime: "codex" }]) {
+    assert.equal(of([written, { ...read, ...switchTo }]).cacheMs, undefined);
+    assert.equal(of([written, { ...read, ...switchTo }, read]).cacheMs, undefined);
+  }
+  assert.equal(of([{ ...written, runtime: undefined }, read]).cacheMs, undefined, "legacy writes have no runtime identity");
 });
 
 // ── against the Rust's own count, on a copy of a real station ──

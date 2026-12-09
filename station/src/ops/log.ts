@@ -4,10 +4,50 @@ import { wall } from "./fibers.ts";
 
 type Fields = Record<string, unknown>;
 
+const CLOSED_STREAM_CODES = new Set([
+  "EIO",
+  "EPIPE",
+  "EBADF",
+  "ERR_STREAM_DESTROYED",
+  "ERR_STREAM_WRITE_AFTER_END",
+]);
+
+function isClosedStreamError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" && CLOSED_STREAM_CODES.has(code);
+}
+
+const watchedStreams = new WeakSet<object>();
+const brokenStreams = new WeakSet<object>();
+
+export type LogWriteStream = {
+  write(chunk: string, cb?: (err?: Error | null) => void): unknown;
+  on(event: "error", listener: (err: unknown) => void): unknown;
+};
+
+/// Writes a line to `stream` (default `process.stderr`) without letting a disconnected TTY or closed pipe (`EIO`,
+/// `EPIPE`, `EBADF`) emit an unhandled `'error'` event (`uncaughtException`) and abort the station or its shutdown.
+export function writeStderr(text: string, stream: LogWriteStream = process.stderr): void {
+  if (brokenStreams.has(stream)) return;
+  if (!watchedStreams.has(stream)) {
+    watchedStreams.add(stream);
+    stream.on("error", (err) => {
+      if (isClosedStreamError(err)) brokenStreams.add(stream);
+    });
+  }
+  try {
+    stream.write(text, (err) => {
+      if (err && isClosedStreamError(err)) brokenStreams.add(stream);
+    });
+  } catch (err) {
+    if (isClosedStreamError(err)) brokenStreams.add(stream);
+  }
+}
+
 function line(level: Level, at: string, message: string, fields?: Fields) {
   const now = wall.now();
   const rest = fields ? Object.entries(fields).map(([k, v]) => ` ${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join("") : "";
-  process.stderr.write(`${new Date(now).toISOString()} ${level.padStart(5)} ${at}: ${message}${rest}\n`);
+  writeStderr(`${new Date(now).toISOString()} ${level.padStart(5)} ${at}: ${message}${rest}\n`);
   try {
     onLine?.({ ms: now, level, at, message, fields: fields ?? {} });
   } catch {}

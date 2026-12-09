@@ -1,0 +1,962 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "station_jobs"
+import "station_sys"
+
+// Interactive HTTP / OAuth / device-code login flows for OpenCode Console (`opencode-go`),
+// Kimi Code (`kimi-code`), GitHub Copilot (`copilot`), and Cursor (`cursor`)
+// (1:1 port of `station/src/accounts/{console,kimi,copilot,cursor,login}.ts`).
+
+let COPILOT_CLIENT_ID : String = "Iv1.b507a08c87ecfe98"
+let COPILOT_DEVICE_CODE_DEFAULT : String = "https://github.com/login/device/code"
+let COPILOT_ACCESS_TOKEN_DEFAULT : String = "https://github.com/login/oauth/access_token"
+let COPILOT_VERIFY_URL_DEFAULT : String = "https://github.com/login/device"
+let CURSOR_WEBSITE_DEFAULT : String = "https://cursor.com"
+let CURSOR_BACKEND_DEFAULT : String = "https://api2.cursor.sh"
+let CURSOR_API_DEFAULT : String = "https://api.cursor.com"
+
+struct DeviceGrant {
+  device_code : String
+  user_code : String
+  url : String
+  expires_in_ms : Int64
+  interval_ms : Int64
+}
+
+enum DevicePollAnswer {
+  Pending(Bool)
+  Token(String, String, Int64, Option[String])
+  Error(String)
+}
+
+struct CursorUrls {
+  website : String
+  backend : String
+  api : String
+}
+
+struct CursorLogin {
+  api_key : String
+  email : Option[String]
+  key_name : String
+  created_at : Int64
+}
+
+struct CursorHandshake {
+  uuid : String
+  verifier : String
+  url : String
+}
+
+enum InteractiveLoginKind {
+  Console
+  Kimi
+  Copilot
+  Cursor
+  Colab
+}
+
+// Lightweight 3-state in-memory commit gate shared between the sessions actor (cancel/timeout)
+// and `WaitPool` (`LoginFinish`). NEVER held across disk or config I/O:
+// - `0` (Open): neither side has won yet.
+// - `1` (Cancelled): actor cancelled/timed out before worker began committing; worker writes nothing.
+// - `2` (Committing): worker won the race and owns disk/config commit; actor does not delete home and
+//   confirms the resulting `Ok(LoginSettled)` receipt even if a timeout fired in the meantime.
+struct LoginCommitGate {
+  mu : Mutex[Array[Int]]
+}
+
+fn LoginCommitGate::new() -> LoginCommitGate {
+  LoginCommitGate::{ mu: Mutex::new([0]) }
+}
+
+// Microsecond in-memory attempt to cancel before commit. Returns `true` if cancelled (actor may schedule
+// off-actor home cleanup), or `false` if worker already entered `Committing`.
+fn LoginCommitGate::try_cancel(self : LoginCommitGate) -> Bool {
+  let st = self.mu.lock()
+  let ok = if st[0] == 0 {
+    st[0] = 1
+    true
+  } else {
+    st[0] == 1
+  }
+  self.mu.unlock()
+  ok
+}
+
+// Microsecond in-memory attempt by `LoginFinish` worker to claim commit ownership before touching disk.
+fn LoginCommitGate::try_begin_commit(self : LoginCommitGate, cancel : host_runtime::CancelToken) -> Bool {
+  let st = self.mu.lock()
+  let ok = if st[0] == 0 && !host_runtime::cancelled(cancel) {
+    st[0] = 2
+    true
+  } else {
+    if st[0] == 0 { st[0] = 1 }
+    false
+  }
+  self.mu.unlock()
+  ok
+}
+
+fn LoginCommitGate::is_committed(self : LoginCommitGate) -> Bool {
+  let st = self.mu.lock()
+  let yes = st[0] == 2
+  self.mu.unlock()
+  yes
+}
+
+pub enum LoginSettled {
+  Created(String)
+  Updated(String)
+}
+
+struct InteractiveLoginState {
+  kind : InteractiveLoginKind
+  provider : String
+  run_id : Int64
+  cancel : host_runtime::CancelToken
+  gate : LoginCommitGate
+  mut device_code : String
+  mut device_id : String
+  mut cursor_uuid : String
+  mut cursor_verifier : String
+  mut poll_interval_ms : Int64
+  mut next_poll_at : Int64
+  mut in_flight : Bool
+  words : Option[host_upkeep::Words]
+}
+
+pub enum InteractivePollOutcome {
+  Pending(Bool)
+  Transient
+  Denied
+  Expired
+  Failed(String)
+  Approved(String, String, Int64, Option[String])
+}
+
+fn strip_trailing_slash(s : String) -> String {
+  if s.ends_with("/") { s.slice(0, s.length() - 1) } else { s }
+}
+
+fn copilot_device_code_url(w : World) -> String {
+  env_get(w, "STILLFAIL_COPILOT_DEVICE_CODE_URL").unwrap_or(COPILOT_DEVICE_CODE_DEFAULT)
+}
+
+fn copilot_access_token_url(w : World) -> String {
+  env_get(w, "STILLFAIL_COPILOT_ACCESS_TOKEN_URL").unwrap_or(COPILOT_ACCESS_TOKEN_DEFAULT)
+}
+
+fn cursor_urls_env() -> CursorUrls {
+  CursorUrls::{
+    website: strip_trailing_slash(station_sys::env_get("STILLFAIL_CURSOR_WEBSITE").unwrap_or(CURSOR_WEBSITE_DEFAULT)),
+    backend: strip_trailing_slash(station_sys::env_get("STILLFAIL_CURSOR_BACKEND").unwrap_or(CURSOR_BACKEND_DEFAULT)),
+    api: strip_trailing_slash(station_sys::env_get("STILLFAIL_CURSOR_API").unwrap_or(CURSOR_API_DEFAULT)),
+  }
+}
+
+fn cursor_urls(_w : World) -> CursorUrls {
+  cursor_urls_env()
+}
+
+fn cursor_key_name(w : World, data : String) -> String {
+  match disk_json(w, data + "/mesh/cloud.json") {
+    Ok(c) => {
+      let name = field(c, "name").trim()
+      if name != "" { "still.fail · " + name } else { "still.fail" }
+    }
+    Err(_) => "still.fail"
+  }
+}
+
+fn url_origin(raw : String) -> String {
+  let scheme_end = raw.index_of("://")
+  if scheme_end < 0 { return raw }
+  let after = scheme_end + 3
+  let rest = raw.slice(after, raw.length())
+  let slash = rest.index_of("/")
+  if slash < 0 { raw } else { raw.slice(0, after + slash) }
+}
+
+fn console_resolve_url(base : String, target : String) -> String {
+  if target.starts_with("http://") || target.starts_with("https://") {
+    return target
+  }
+  let origin = url_origin(base)
+  if target.starts_with("/") { origin + target } else { origin + "/" + target }
+}
+
+fn start_console_device(
+  base : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DeviceGrant, String] {
+  let (status, body) = console_post_form(base, "/auth/device/code", [
+    ("client_id", CONSOLE_CLIENT_ID),
+    ("supports_org_scope", "true"),
+  ], http_fn)?
+  let device_code = match prop(body, "device_code") { Str(s) if s != "" => s; _ => "" }
+  let user_code = match prop(body, "user_code") { Str(s) if s != "" => s; _ => "" }
+  let verif = match prop(body, "verification_uri_complete") { Str(s) if s != "" => s; _ => "" }
+  if status != 200 || device_code == "" || user_code == "" || verif == "" {
+    return Err(console_error_of(status, body))
+  }
+  Ok(DeviceGrant::{
+    device_code,
+    user_code,
+    url: console_resolve_url(base, verif),
+    expires_in_ms: kimi_seconds_or(prop(body, "expires_in"), 600L) * 1000L,
+    interval_ms: kimi_seconds_or(prop(body, "interval"), 5L) * 1000L,
+  })
+}
+
+fn console_device_token(
+  base : String,
+  device_code : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DevicePollAnswer, String] {
+  let (status, body) = console_post_form(base, "/auth/device/token", [
+    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+    ("device_code", device_code),
+    ("client_id", CONSOLE_CLIENT_ID),
+  ], http_fn)?
+  if status == 200 {
+    match console_token_of(body) {
+      Some(tok) => return Ok(DevicePollAnswer::Token(tok.access, tok.refresh, tok.expires_in_ms, tok.org))
+      None => ()
+    }
+  }
+  let e = console_error_of(status, body)
+  if e == "authorization_pending" || e == "slow_down" {
+    return Ok(DevicePollAnswer::Pending(e == "slow_down"))
+  }
+  Ok(DevicePollAnswer::Error(e))
+}
+
+fn console_who_is(
+  base : String,
+  access : String,
+  org : Option[String],
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> (Option[String], Option[String]) {
+  let headers = [
+    ("authorization", "Bearer " + access),
+    ("accept", "application/json"),
+    ("user-agent", CONSOLE_AGENT),
+  ]
+  let email = match http_fn("GET", base + "/api/user", headers, "") {
+    Ok((st, text)) if st >= 200 && st < 300 => match base_codec::json_parse(text) {
+      Ok(j) => opt_non_empty(prop(j, "email"))
+      Err(_) => None
+    }
+    _ => None
+  }
+  let workspace = match org {
+    Some(want_org) => match http_fn("GET", base + "/api/orgs", headers, "") {
+      Ok((st, text)) if st >= 200 && st < 300 => match base_codec::json_parse(text) {
+        Ok(Arr(orgs)) => {
+          let mut found : Option[String] = None
+          for o in orgs {
+            if field(o, "id") == want_org {
+              found = opt_non_empty(prop(o, "name"))
+              break
+            }
+          }
+          found
+        }
+        _ => None
+      }
+      _ => None
+    }
+    None => None
+  }
+  (email, workspace)
+}
+
+fn copilot_post_form(
+  url : String,
+  form : Array[(String, String)],
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[base_codec::Json, String] {
+  let headers = [
+    ("accept", "application/json"),
+    ("content-type", "application/x-www-form-urlencoded"),
+  ]
+  let (status, text) = http_fn("POST", url, headers, console_encode_form(form))?
+  let body = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+  if status < 200 || status >= 300 {
+    let desc = match prop(body, "error_description") {
+      Str(s) if s != "" => s
+      _ => "GitHub answered " + status.to_string()
+    }
+    return Err(desc)
+  }
+  Ok(body)
+}
+
+fn start_copilot_device(
+  device_code_url : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DeviceGrant, String] {
+  let said = copilot_post_form(device_code_url, [
+    ("client_id", COPILOT_CLIENT_ID),
+    ("scope", "read:user"),
+  ], http_fn)?
+  let device_code = field(said, "device_code")
+  let user_code = field(said, "user_code")
+  if device_code == "" || user_code == "" {
+    return Err("GitHub did not give a device code")
+  }
+  let url = match prop(said, "verification_uri") {
+    Str(s) if s != "" => s
+    _ => COPILOT_VERIFY_URL_DEFAULT
+  }
+  Ok(DeviceGrant::{
+    device_code,
+    user_code,
+    url,
+    expires_in_ms: kimi_seconds_or(prop(said, "expires_in"), 900L) * 1000L,
+    interval_ms: kimi_seconds_or(prop(said, "interval"), 5L) * 1000L,
+  })
+}
+
+fn copilot_device_token(
+  access_token_url : String,
+  device_code : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DevicePollAnswer, String] {
+  let said = copilot_post_form(access_token_url, [
+    ("client_id", COPILOT_CLIENT_ID),
+    ("device_code", device_code),
+    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+  ], http_fn)?
+  let access = field(said, "access_token")
+  if access != "" {
+    return Ok(DevicePollAnswer::Token(access, "", 365L * 86400000L, None))
+  }
+  let err = match prop(said, "error") { Str(s) if s != "" => s; _ => "unknown_error" }
+  if err == "authorization_pending" { return Ok(DevicePollAnswer::Pending(false)) }
+  if err == "slow_down" { return Ok(DevicePollAnswer::Pending(true)) }
+  Ok(DevicePollAnswer::Error(err))
+}
+
+fn write_copilot_token(home : String, token : String) -> Result[Unit, String] {
+  let dir = home + "/copilot"
+  if !station_sys::mkdir_p(dir) {
+    return Err("cannot create copilot directory")
+  }
+  let path = dir + "/github-token"
+  if !station_sys::write_file_atomic(path, (token + "\n").to_bytes(), mode=384) {
+    return Err("failed to write copilot github-token")
+  }
+  let _ = station_sys::chmod(path, 384)
+  Ok(())
+}
+
+fn cursor_in(text : String) -> Option[CursorLogin] {
+  let j = match base_codec::json_parse(text) { Ok(v) => v; Err(_) => return None }
+  let api_key = match prop(j, "apiKey") { Str(s) if s != "" => s; _ => return None }
+  let email = opt_non_empty(prop(j, "email"))
+  let key_name = match prop(j, "keyName") { Str(s) => s; _ => "" }
+  let created_at = match prop(j, "createdAt") { Num(n, _) => n.to_int64(); _ => 0L }
+  Some(CursorLogin::{ api_key, email, key_name, created_at })
+}
+
+fn read_cursor(home : String) -> Option[CursorLogin] {
+  match station_sys::read_file_strict(home + "/cursor/auth.json") {
+    Ok(raw) => cursor_in(raw.to_string())
+    Err(_) => None
+  }
+}
+
+fn write_cursor(home : String, login : CursorLogin) -> Result[Unit, String] {
+  let dir = home + "/cursor"
+  if !station_sys::mkdir_p(dir) {
+    return Err("cannot create cursor directory")
+  }
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("apiKey", base_codec::json_str(login.api_key)),
+    ("email", console_opt_str_json(login.email)),
+    ("keyName", base_codec::json_str(login.key_name)),
+    ("createdAt", base_codec::json_int64(login.created_at)),
+  ])) + "\n"
+  let path = dir + "/auth.json"
+  if !station_sys::write_file_atomic(path, body.to_bytes(), mode=384) {
+    return Err("failed to write cursor auth.json")
+  }
+  let _ = station_sys::chmod(path, 384)
+  Ok(())
+}
+
+fn random_uuid_v4_with(hex_res : Result[String, String]) -> Result[String, String] {
+  let hex = match hex_res {
+    Ok(h) if h.length() >= 32 => h
+    _ => return Err("system CSPRNG unavailable")
+  }
+  // Set RFC 4122 v4 nibble ("4") and variant nibble ("8"-"b").
+  let v_ch = hex.slice(16, 17)
+  let variant = if v_ch == "0" || v_ch == "4" || v_ch == "8" || v_ch == "c" {
+    "8"
+  } else if v_ch == "1" || v_ch == "5" || v_ch == "9" || v_ch == "d" {
+    "9"
+  } else if v_ch == "2" || v_ch == "6" || v_ch == "a" || v_ch == "e" {
+    "a"
+  } else {
+    "b"
+  }
+  Ok(
+    hex.slice(0, 8) +
+    "-" +
+    hex.slice(8, 12) +
+    "-4" +
+    hex.slice(13, 16) +
+    "-" +
+    variant +
+    hex.slice(17, 20) +
+    "-" +
+    hex.slice(20, 32),
+  )
+}
+
+fn random_uuid_v4() -> Result[String, String] {
+  random_uuid_v4_with(station_sys::random_hex(16))
+}
+
+fn cursor_handshake_with(
+  urls : CursorUrls,
+  verifier_res : Result[Bytes, String],
+  uuid_hex : Result[String, String],
+) -> Result[CursorHandshake, String] {
+  let verifier_bytes = match verifier_res {
+    Ok(b) if b.length() == 32 => b
+    _ => return Err("system CSPRNG unavailable")
+  }
+  let uuid = random_uuid_v4_with(uuid_hex)?
+  let verifier = base_codec::base64url_encode(verifier_bytes)
+  let challenge = base_codec::base64url_encode(crypto::sha256(verifier.to_bytes()))
+  Ok(CursorHandshake::{
+    uuid,
+    verifier,
+    url: urls.website + "/loginDeepControl?challenge=" + challenge + "&uuid=" + uuid + "&mode=login&redirectTarget=cli",
+  })
+}
+
+fn cursor_handshake(urls : CursorUrls) -> Result[CursorHandshake, String] {
+  cursor_handshake_with(urls, station_sys::random_bytes(32), station_sys::random_hex(16))
+}
+
+// Polls Cursor login status; verifier is sent in the JSON body, never in the URL.
+fn poll_cursor(
+  urls : CursorUrls,
+  uuid : String,
+  verifier : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[Option[String], String] {
+  let headers = [
+    ("accept", "application/json"),
+    ("content-type", "application/json"),
+  ]
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("uuid", base_codec::json_str(uuid)),
+    ("verifier", base_codec::json_str(verifier)),
+  ]))
+  let (status, text) = http_fn("POST", urls.backend + "/auth/poll", headers, body)?
+  if status == 404 { return Ok(None) }
+  if status < 200 || status >= 300 { return Err("HTTP " + status.to_string()) }
+  let j = match base_codec::json_parse(text) { Ok(v) => v; Err(_) => return Err("Cursor gave no login") }
+  let tok = match prop(j, "accessToken") { Str(s) if s != "" => s; _ => return Err("Cursor gave no login") }
+  Ok(Some(tok))
+}
+
+fn cursor_dashboard_call(
+  urls : CursorUrls,
+  method : String,
+  access_token : String,
+  body : base_codec::Json,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[base_codec::Json, String] {
+  let headers = [
+    ("authorization", "Bearer " + access_token),
+    ("content-type", "application/json"),
+    ("connect-protocol-version", "1"),
+  ]
+  let (status, text) = http_fn("POST", urls.backend + "/aiserver.v1.DashboardService/" + method, headers, base_codec::json_stringify(body))?
+  if status < 200 || status >= 300 {
+    let said = match base_codec::json_parse(text) {
+      Ok(j) => match prop(j, "message") { Str(m) if m != "" => m; _ => text }
+      Err(_) => text
+    }
+    let clipped = if said.length() > 300 { said.slice(0, 300) } else { said }
+    let suffix = if clipped != "" { ": " + clipped } else { "" }
+    return Err(method + ": HTTP " + status.to_string() + suffix)
+  }
+  match base_codec::json_parse(text) {
+    Ok(j) => Ok(j)
+    Err(_) => Err(method + ": invalid JSON")
+  }
+}
+
+fn mint_cursor_key(
+  urls : CursorUrls,
+  access_token : String,
+  key_name : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[(String, Option[String]), String] {
+  let made = cursor_dashboard_call(urls, "CreateUserApiKey", access_token, base_codec::json_obj([("name", base_codec::json_str(key_name))]), http_fn)?
+  let api_key = match prop(made, "apiKey") { Str(s) if s != "" => s; _ => return Err("Cursor minted no key") }
+  let email = match cursor_dashboard_call(urls, "GetMe", access_token, base_codec::json_obj([]), http_fn) {
+    Ok(me) => opt_non_empty(prop(me, "email"))
+    Err(_) => None
+  }
+  Ok((api_key, email))
+}
+
+fn interactive_error_keys(kind : InteractiveLoginKind) -> (String, String, String) {
+  match kind {
+    Kimi => ("station.login.kimiFailed", "station.login.kimiExpired", "station.login.kimiDenied")
+    Copilot => ("station.login.copilotFailed", "station.login.copilotExpired", "station.login.copilotDenied")
+    Console => ("station.login.consoleFailed", "station.login.consoleExpired", "station.login.consoleDenied")
+    Cursor => ("station.login.cursorKeyFailed", "station.login.timedOut", "station.login.timedOut")
+    Colab => ("station.colab.oauthError", "station.login.timedOut", "station.login.timedOut")
+  }
+}
+
+fn interactive_kind_of(provider : String, runtime : String) -> Option[InteractiveLoginKind] {
+  if provider == "opencode" {
+    Some(InteractiveLoginKind::Console)
+  } else if provider == "kimi" {
+    Some(InteractiveLoginKind::Kimi)
+  } else if provider == "copilot" || runtime == "copilot" {
+    Some(InteractiveLoginKind::Copilot)
+  } else if runtime == "cursor" {
+    Some(InteractiveLoginKind::Cursor)
+  } else if provider == "colab" {
+    Some(InteractiveLoginKind::Colab)
+  } else {
+    None
+  }
+}
+
+fn interactive_http_fn(
+  w : World,
+  stop : host_runtime::CancelToken,
+) -> (String, String, Array[(String, String)], String) -> Result[(Int, String), String] {
+  fn(method : String, url : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    let (st, text, _) = host_connects::http_request_cancel(w, stop, method, url, hdrs, body, 20000)?
+    Ok((st, text))
+  }
+}
+
+// Off-actor worker step 1: prepare home directory (and reuse Kimi deviceId if present),
+// then request device code from Console / Kimi / Copilot.
+fn run_interactive_device_start(
+  w : World,
+  stop : host_runtime::CancelToken,
+  kind : InteractiveLoginKind,
+  home : String,
+) -> Result[(DeviceGrant, String), String] {
+  if !station_sys::mkdir_p(home) {
+    return Err("cannot prepare the profile's home")
+  }
+  let http_fn = interactive_http_fn(w, stop)
+  match kind {
+    Console => {
+      let g = start_console_device(console_origin(w), http_fn)?
+      Ok((g, ""))
+    }
+    Kimi => {
+      let device_id = match read_kimi(home) {
+        Some(prev) if prev.device_id != "" => prev.device_id
+        _ => new_kimi_device_id()?
+      }
+      let g = start_kimi_device(kimi_auth_origin(w), device_id, http_fn)?
+      Ok((g, device_id))
+    }
+    Copilot => {
+      let g = start_copilot_device(copilot_device_code_url(w), http_fn)?
+      Ok((g, ""))
+    }
+    Cursor => Err("cursor uses handshake, not device start")
+    Colab => Err("colab uses OAuth code flow, not device start")
+  }
+}
+
+// Off-actor worker step 2: single poll step for Console / Kimi / Copilot / Cursor.
+fn run_interactive_poll(
+  w : World,
+  stop : host_runtime::CancelToken,
+  kind : InteractiveLoginKind,
+  device_code : String,
+  device_id : String,
+  cursor_uuid : String,
+  cursor_verifier : String,
+) -> InteractivePollOutcome {
+  let http_fn = interactive_http_fn(w, stop)
+  match kind {
+    Cursor => match poll_cursor(cursor_urls(w), cursor_uuid, cursor_verifier, http_fn) {
+      Ok(None) => InteractivePollOutcome::Pending(false)
+      Ok(Some(tok)) => InteractivePollOutcome::Approved(tok, "", 0L, None)
+      Err(_) => InteractivePollOutcome::Transient
+    }
+    Console | Kimi | Copilot => {
+      let ans = match kind {
+        Console => console_device_token(console_origin(w), device_code, http_fn)
+        Kimi => kimi_device_token(kimi_auth_origin(w), device_code, device_id, http_fn)
+        Copilot => copilot_device_token(copilot_access_token_url(w), device_code, http_fn)
+        Cursor | Colab => Err("unreachable")
+      }
+      match ans {
+        Err(_) => InteractivePollOutcome::Transient
+        Ok(Pending(slow)) => InteractivePollOutcome::Pending(slow)
+        Ok(Token(access, refresh, exp_ms, org)) => InteractivePollOutcome::Approved(access, refresh, exp_ms, org)
+        Ok(Error(e)) => {
+          if e == "access_denied" {
+            InteractivePollOutcome::Denied
+          } else if e == "expired_token" {
+            InteractivePollOutcome::Expired
+          } else {
+            InteractivePollOutcome::Failed(e)
+          }
+        }
+      }
+    }
+    Colab => InteractivePollOutcome::Failed("colab uses OAuth code flow, not polling")
+  }
+}
+
+// Off-actor worker step 3: fetch account metadata (`whoIs` / `mintCursorKey`), then atomically under `gate`
+// persist credentials (0600), move fresh home, and update `config.json` — zero disk/config work on the sessions actor.
+fn run_interactive_finish_and_settle_with(
+  stop : host_runtime::CancelToken,
+  gate : LoginCommitGate,
+  data : String,
+  id : String,
+  kind : InteractiveLoginKind,
+  runtime : String,
+  home : String,
+  fresh : Bool,
+  device_id : String,
+  access : String,
+  refresh : String,
+  expires_in_ms : Int64,
+  org : Option[String],
+  now : Int64,
+  console_base : String,
+  curls : CursorUrls,
+  cur_key_name : String,
+  words : Option[host_upkeep::Words],
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+  update_fn : ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String],
+  colab_urls : Option[ColabUrls] = None,
+) -> Result[LoginSettled, (String, String)] {
+  // Phase 1: outbound network calls (outside gate lock, cancelable via `stop`).
+  let (console_who, cursor_minted, colab_auth) = match kind {
+    Console => {
+      let who = console_who_is(console_base, access, org, http_fn)
+      (Some(who), None, None)
+    }
+    Cursor => {
+      let minted = match mint_cursor_key(curls, access, cur_key_name, http_fn) {
+        Ok(res) => res
+        Err(e) => return Err(("station.login.cursorKeyFailed", e))
+      }
+      (None, Some(minted), None)
+    }
+    Colab => {
+      let c_urls = colab_urls.unwrap_or(default_colab_urls())
+      let c_words = words.unwrap_or(host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() })
+      let auth = match exchange_colab_code_with(c_urls, access, device_id, c_words, now, http_fn) {
+        Ok(a) => a
+        Err(e) => return Err(("", e))
+      }
+      (None, None, Some(auth))
+    }
+    Kimi | Copilot => (None, None, None)
+  }
+  // Phase 2: microsecond in-memory gate check (never held across disk/config I/O).
+  // If cancelled or timed out before commit, writes nothing to disk or config.
+  if !gate.try_begin_commit(stop) {
+    return Err(("station.login.homeFailed", "cancelled"))
+  }
+  if !station_sys::mkdir_p(home) {
+    return Err(("station.login.homeFailed", "cannot prepare the profile's home"))
+  }
+  match kind {
+    Console => {
+      let (email, workspace) = console_who.unwrap_or((None, None))
+      let login = ConsoleLogin::{ access, refresh, expires_at: now + expires_in_ms, org, email, workspace }
+      match write_console(home, login) {
+        Ok(_) => ()
+        Err(e) => return Err(("station.login.homeFailed", e))
+      }
+      if fresh {
+        let profile_id = unique_profile_id_local(data, "opencode-go")
+        let dest = data + "/homes/" + profile_id
+        if !station_sys::rename(home, dest) {
+          return Err(("station.login.homeFailed", "cannot move login home"))
+        }
+        let display_name = match email { Some(e) => e; None => "OpenCode Go" }
+        let made = base_codec::json_obj([
+          ("id", base_codec::json_str(profile_id)),
+          ("name", base_codec::json_str(display_name)),
+          ("access", base_codec::json_obj([
+            ("kind", base_codec::json_str("opencode-go")),
+            ("key", base_codec::json_str(access)),
+            ("login", base_codec::json_bool(true)),
+          ])),
+          ("home", base_codec::json_str("homes/" + profile_id)),
+          ("env", base_codec::json_obj([])),
+          ("maxConcurrentSessions", base_codec::json_int(NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS)),
+          ("newAccountProtection", base_codec::json_bool(true)),
+        ])
+        match append_profile_config(made, dest, update_fn) {
+          Ok(_) => Ok(LoginSettled::Created(profile_id))
+          Err(e) => Err(("station.login.saveFailed", e))
+        }
+      } else {
+        let _ = update_existing_console_config(id, access, update_fn)
+        Ok(LoginSettled::Updated(id))
+      }
+    }
+    Kimi => {
+      let login = KimiLogin::{ access, refresh, expires_at: now + expires_in_ms, life_ms: expires_in_ms, device_id }
+      match write_kimi(home, login) {
+        Ok(_) => ()
+        Err(e) => return Err(("station.login.homeFailed", e))
+      }
+      if fresh {
+        let profile_id = unique_profile_id_local(data, "kimi-code")
+        let dest = data + "/homes/" + profile_id
+        if !station_sys::rename(home, dest) {
+          return Err(("station.login.homeFailed", "cannot move login home"))
+        }
+        let made = base_codec::json_obj([
+          ("id", base_codec::json_str(profile_id)),
+          ("name", base_codec::json_str("Kimi Code")),
+          ("access", base_codec::json_obj([
+            ("kind", base_codec::json_str("api-provider")),
+            ("provider", base_codec::json_str("kimi-code")),
+            ("login", base_codec::json_bool(true)),
+          ])),
+          ("home", base_codec::json_str("homes/" + profile_id)),
+          ("env", base_codec::json_obj([])),
+          ("maxConcurrentSessions", base_codec::json_int(NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS)),
+          ("newAccountProtection", base_codec::json_bool(true)),
+        ])
+        match append_profile_config(made, dest, update_fn) {
+          Ok(_) => Ok(LoginSettled::Created(profile_id))
+          Err(e) => Err(("station.login.saveFailed", e))
+        }
+      } else {
+        Ok(LoginSettled::Updated(id))
+      }
+    }
+    Copilot => {
+      if access == "" {
+        return Err(("station.login.copilotFailed", "empty access token"))
+      }
+      match write_copilot_token(home, access) {
+        Ok(_) => ()
+        Err(e) => return Err(("station.login.homeFailed", e))
+      }
+      if fresh {
+        let slug = slugify_profile_id("copilot-subscription", 40)
+        let profile_id = unique_profile_id_local(data, if slug == "" { "copilot" } else { slug })
+        let dest = data + "/homes/" + profile_id
+        if !station_sys::rename(home, dest) {
+          return Err(("station.login.homeFailed", "cannot move login home"))
+        }
+        let made = base_codec::json_obj([
+          ("id", base_codec::json_str(profile_id)),
+          ("name", base_codec::json_str("copilot")),
+          ("runtime", base_codec::json_str(if runtime != "" { runtime } else { "copilot" })),
+          ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+          ("home", base_codec::json_str("homes/" + profile_id)),
+          ("env", base_codec::json_obj([])),
+          ("maxConcurrentSessions", base_codec::json_int(NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS)),
+          ("newAccountProtection", base_codec::json_bool(true)),
+        ])
+        match append_profile_config(made, dest, update_fn) {
+          Ok(_) => Ok(LoginSettled::Created(profile_id))
+          Err(e) => Err(("station.login.saveFailed", e))
+        }
+      } else {
+        Ok(LoginSettled::Updated(id))
+      }
+    }
+    Cursor => {
+      let (api_key, email) = match cursor_minted {
+        Some(m) => m
+        None => return Err(("station.login.cursorKeyFailed", "missing minted key"))
+      }
+      let login = CursorLogin::{ api_key, email, key_name: cur_key_name, created_at: now }
+      match write_cursor(home, login) {
+        Ok(_) => ()
+        Err(e) => return Err(("station.login.homeFailed", e))
+      }
+      if fresh {
+        let base_raw = match email { Some(e) => e; None => "cursor-subscription" }
+        let slug = slugify_profile_id(base_raw, 40)
+        let profile_id = unique_profile_id_local(data, if slug == "" { "cursor" } else { slug })
+        let dest = data + "/homes/" + profile_id
+        if !station_sys::rename(home, dest) {
+          return Err(("station.login.homeFailed", "cannot move login home"))
+        }
+        let display_name = match email {
+          Some(e) => e
+          None => interactive_tr(words, "station.profile.cursorSubscription", [])
+        }
+        let made = base_codec::json_obj([
+          ("id", base_codec::json_str(profile_id)),
+          ("name", base_codec::json_str(display_name)),
+          ("runtime", base_codec::json_str("cursor")),
+          ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+          ("home", base_codec::json_str("homes/" + profile_id)),
+          ("env", base_codec::json_obj([])),
+          ("maxConcurrentSessions", base_codec::json_int(NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS)),
+          ("newAccountProtection", base_codec::json_bool(true)),
+        ])
+        match append_profile_config(made, dest, update_fn) {
+          Ok(_) => Ok(LoginSettled::Created(profile_id))
+          Err(e) => Err(("station.login.saveFailed", e))
+        }
+      } else {
+        Ok(LoginSettled::Updated(id))
+      }
+    }
+    Colab => {
+      let auth = match colab_auth {
+        Some(a) => a
+        None => return Err(("station.login.homeFailed", "missing colab auth"))
+      }
+      if !write_colab_auth(home, auth) {
+        return Err(("station.login.homeFailed", "cannot write colab-auth.json"))
+      }
+      if fresh {
+        let slug = slugify_profile_id(auth.email.unwrap_or("colab"), 40)
+        let profile_id = unique_profile_id_local(data, if slug == "" { "colab" } else { slug })
+        let dest = data + "/homes/" + profile_id
+        if !station_sys::rename(home, dest) {
+          return Err(("station.login.homeFailed", "cannot move login home"))
+        }
+        let display_name = match auth.email { Some(e) if e != "" => e; _ => "Google Colab" }
+        let made = base_codec::json_obj([
+          ("id", base_codec::json_str(profile_id)),
+          ("name", base_codec::json_str(display_name)),
+          ("service", base_codec::json_str(COLAB_SERVICE_ID)),
+          ("access", base_codec::json_obj([
+            ("kind", base_codec::json_str("service")),
+            ("service", base_codec::json_str(COLAB_SERVICE_ID)),
+          ])),
+          ("home", base_codec::json_str("homes/" + profile_id)),
+          ("env", base_codec::json_obj([])),
+        ])
+        match append_profile_config(made, dest, update_fn) {
+          Ok(_) => Ok(LoginSettled::Created(profile_id))
+          Err(e) => Err(("station.login.saveFailed", e))
+        }
+      } else {
+        Ok(LoginSettled::Updated(id))
+      }
+    }
+  }
+}
+
+fn append_profile_config(
+  made : base_codec::Json,
+  dest : String,
+  update_fn : ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  match update_fn(fn(cfg : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let next : Array[base_codec::Json] = []
+    match base_codec::json_get(base_codec::json_obj(cfg), "profiles") {
+      Some(Arr(ps)) => { for item in ps { next.push(item) } }
+      _ => ()
+    }
+    next.push(made)
+    base_codec::json_obj_set(cfg, "profiles", base_codec::json_arr(next))
+    Ok(true)
+  }) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dest)
+      Err(e)
+    }
+  }
+}
+
+fn update_existing_console_config(
+  id : String,
+  access : String,
+  update_fn : ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  update_fn(fn(cfg : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let ps = match prop(base_codec::json_obj(cfg), "profiles") { Arr(items) => items; _ => return Ok(false) }
+    let next_ps : Array[base_codec::Json] = []
+    let mut updated = false
+    for item in ps {
+      if field(item, "id") == id && field(prop(item, "access"), "kind") == "opencode-go" {
+        let new_acc = base_codec::json_obj([
+          ("kind", base_codec::json_str("opencode-go")),
+          ("key", base_codec::json_str(access)),
+          ("login", base_codec::json_bool(true)),
+        ])
+        next_ps.push(with_key(item, "access", new_acc))
+        updated = true
+      } else {
+        next_ps.push(item)
+      }
+    }
+    if updated {
+      base_codec::json_obj_set(cfg, "profiles", base_codec::json_arr(next_ps))
+    }
+    Ok(updated)
+  })
+}
+
+fn run_interactive_finish_and_settle(
+  w : World,
+  stop : host_runtime::CancelToken,
+  gate : LoginCommitGate,
+  data : String,
+  id : String,
+  kind : InteractiveLoginKind,
+  runtime : String,
+  home : String,
+  fresh : Bool,
+  device_id : String,
+  access : String,
+  refresh : String,
+  expires_in_ms : Int64,
+  org : Option[String],
+) -> Result[LoginSettled, (String, String)] {
+  let update_fn = fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+    let _ = host_upkeep::update_config(w, data, f)?
+    Ok(())
+  }
+  run_interactive_finish_and_settle_with(
+    stop,
+    gate,
+    data,
+    id,
+    kind,
+    runtime,
+    home,
+    fresh,
+    device_id,
+    access,
+    refresh,
+    expires_in_ms,
+    org,
+    clock_now_ms(w),
+    console_origin(w),
+    cursor_urls(w),
+    cursor_key_name(w, data),
+    Some(host_upkeep::config_lang(w, data)),
+    interactive_http_fn(w, stop),
+    update_fn,
+    colab_urls=Some(colab_urls_for(w)),
+  )
+}

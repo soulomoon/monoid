@@ -1,0 +1,326 @@
+// Parity test for `station/test/cold-shared-transcripts.test.ts` (part 1: indexed `TRANSCRIPT_IN_USE`
+// plan + O(1) non-zero `vm_steps` scaling, cross-runtime non-collision, runtime-switch `NULL` guard,
+// `current-only` without `runtime_sessions` row, and real production `pack_session_history_paths`).
+
+import "base_codec"
+import "builders_usage"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn cst_run(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, args) {
+    Ok(_) => ()
+    Err(e) => panic("run failed: " + e.message)
+  }
+}
+
+fn cst_in_use(db : sql_db::Db, runtime : String, id : String, exclude : String) -> Bool {
+  match station_store::transcript_in_use(db, runtime, id, exclude) {
+    Ok(v) => v
+    Err(e) => panic("transcript_in_use failed: " + e.message)
+  }
+}
+
+fn cst_measure_in_use_vm(db : sql_db::Db, runtime : String, id : String, exclude : String) -> Int {
+  let mut vm = 0
+  db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+    vm += steps
+  }))
+  let _ = cst_in_use(db, runtime, id, exclude)
+  db.set_query_observer(None)
+  vm
+}
+
+test "parity(cold-shared-transcripts): indexed TRANSCRIPT_IN_USE plan, O(1) vm_steps, runtime switch, current-only, and real pack_session_history_paths" {
+  let dir = lrm_tmp_dir("cold-shared")
+  let ws = dir + "/sessions/arch/workspace"
+  debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+  let slug = builders_usage::claude_project(ws)
+  let tdir = dir + "/transcripts/claude/" + slug
+  debug_assert(station_sys::mkdir_p(tdir), "mkdir tdir")
+
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  // 1) Seed 50 unrelated sessions, measure real non-zero vm_steps, then scale 8x to 400 and confirm O(1) bound.
+  let seed_unrelated = fn(from : Int, to : Int) -> Unit {
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in from..<to {
+        let k = "other-" + i.to_string()
+        let _ = t.run(
+          "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, created_at, last_active_at) VALUES(?1, 'chat', 'chat', 'claude', 'cc', ?2, '/w', ?1, 1, 1)",
+          [base_codec::json_str(k), base_codec::json_str("other-id-" + i.to_string())],
+        )?
+        let _ = t.run(
+          "INSERT INTO runtime_sessions(session_key, id, runtime, profile, at) VALUES(?1, ?2, 'claude', 'cc', 1)",
+          [base_codec::json_str(k), base_codec::json_str("other-id-" + i.to_string())],
+        )?
+      }
+      Ok(())
+    })
+  }
+  seed_unrelated(0, 50)
+  let vm_50 = cst_measure_in_use_vm(db, "claude", "shared-id", "arch")
+  debug_assert(vm_50 > 0, "expected real non-zero vm_steps at 50 rows")
+  seed_unrelated(50, 400)
+  let vm_400 = cst_measure_in_use_vm(db, "claude", "shared-id", "arch")
+  debug_assert(vm_400 > 0 && vm_400 <= vm_50 + 32, "O(1) bounded vm_steps across 8x unrelated growth: " + vm_50.to_string() + " -> " + vm_400.to_string())
+
+  let plan = sbp_explain(
+    db,
+    station_store::TRANSCRIPT_IN_USE_SQL,
+    [base_codec::json_str("shared-id"), base_codec::json_str("claude"), base_codec::json_str("arch")],
+  )
+  debug_assert(plan.contains("runtime_sessions_by_id"), "uses runtime_sessions_by_id: " + plan)
+  debug_assert(plan.contains("sessions_by_runtime_id"), "uses sessions_by_runtime_id: " + plan)
+  debug_assert(!plan.contains("SCAN "), "no table SCAN: " + plan)
+
+  // 2) Same id in another runtime (`other-runtime`, codex) does NOT block `arch` (claude).
+  cst_run(
+    db,
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at, archived_at) VALUES('arch', 'chat', 'chat', 'claude', 'cc', 'shared-id', ?1, 't-arch', 0, 1, 1, 10)",
+    [base_codec::json_str(ws)],
+  )
+  cst_run(db, "INSERT INTO runtime_sessions(session_key, id, runtime, profile, at) VALUES('arch', 'shared-id', 'claude', 'cc', 1)", [])
+  cst_run(db, "INSERT INTO runtime_sessions(session_key, id, runtime, profile, at) VALUES('arch', 'arch-second-id', 'claude', 'cc', 2)", [])
+  cst_run(
+    db,
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at) VALUES('other-runtime', 'chat', 'chat', 'codex', 'cx', 'shared-id', ?1, 't-or', 0, 1, 1)",
+    [base_codec::json_str(ws)],
+  )
+  debug_assert(!cst_in_use(db, "claude", "shared-id", "arch"), "codex session with same id does not block claude")
+
+  // 3) Shown session `shown` switched runtime from claude -> codex with `runtime_sessions.runtime = NULL`.
+  cst_run(
+    db,
+    "INSERT INTO sessions(key, connect, scope, runtime, original_runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at) VALUES('shown', 'chat', 'chat', 'codex', 'claude', 'cx', 'codex-id', ?1, 't-shown', 0, 1, 1)",
+    [base_codec::json_str(ws)],
+  )
+  cst_run(db, "INSERT INTO runtime_sessions(session_key, id, runtime, profile, at) VALUES('shown', 'shared-id', NULL, 'cc', 1)", [])
+  debug_assert(!cst_in_use(db, "codex", "shared-id", "other-runtime"), "current id recorded for another runtime is not counted twice")
+  debug_assert(cst_in_use(db, "claude", "shared-id", "arch"), "shared with shown session after runtime switch")
+
+  // 4) Solo archived session `solo` owns `solo-id` exclusively.
+  cst_run(
+    db,
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at, archived_at) VALUES('solo', 'chat', 'chat', 'claude', 'cc', 'solo-id', ?1, 't-solo', 0, 1, 1, 10)",
+    [base_codec::json_str(ws)],
+  )
+  cst_run(db, "INSERT INTO runtime_sessions(session_key, id, runtime, profile, at) VALUES('solo', 'solo-id', 'claude', 'cc', 1)", [])
+  cst_run(
+    db,
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at, archived_at) VALUES('other-arch', 'chat', 'chat', 'claude', 'cc', 'solo-id', ?1, 't-oa', 0, 1, 1, 11)",
+    [base_codec::json_str(ws)],
+  )
+  debug_assert(!cst_in_use(db, "claude", "solo-id", "solo"), "archived non-running peer does not block packing")
+  db.close()
+
+  // 5) Real production `pack_session_history_paths` on real temp .jsonl files.
+  let shared_file = tdir + "/shared-id.jsonl"
+  let second_file = tdir + "/arch-second-id.jsonl"
+  let solo_file = tdir + "/solo-id.jsonl"
+  debug_assert(station_sys::write_file_atomic(shared_file, "{\"type\":\"message\",\"text\":\"shared\"}\n".to_bytes()), "write shared")
+  debug_assert(station_sys::write_file_atomic(second_file, "{\"type\":\"message\",\"text\":\"second\"}\n".to_bytes()), "write second")
+  debug_assert(station_sys::write_file_atomic(solo_file, "{\"type\":\"message\",\"text\":\"solo\"}\n".to_bytes()), "write solo")
+  let shared_rp = station_sys::realpath(shared_file).unwrap_or(shared_file)
+  let second_rp = station_sys::realpath(second_file).unwrap_or(second_file)
+  let solo_rp = station_sys::realpath(solo_file).unwrap_or(solo_file)
+
+  let db_pack = match sql_db::Db::attach(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match pack_session_history_paths(db_pack, dir, "arch") {
+    Ok(paths) => debug_assert(paths.length() == 0, "shared session packs 0 transcripts")
+    Err(e) => panic("pack_session_history_paths(arch): " + e)
+  }
+  match pack_session_history_paths(db_pack, dir, "solo") {
+    Ok(paths) => debug_assert(paths.length() == 1 && paths[0] == solo_rp, "unshared solo packs solo.jsonl")
+    Err(e) => panic("pack_session_history_paths(solo): " + e)
+  }
+
+  // 6) Archive `shown` with running=1 -> still blocked; running=0 -> unblocked.
+  cst_run(db_pack, "UPDATE sessions SET archived_at = 20, running = 1 WHERE key = 'shown'", [])
+  debug_assert(cst_in_use(db_pack, "claude", "shared-id", "arch"), "running archived peer still blocks")
+  cst_run(db_pack, "UPDATE sessions SET running = 0 WHERE key = 'shown'", [])
+  debug_assert(!cst_in_use(db_pack, "claude", "shared-id", "arch"), "archived non-running peer unblocks")
+
+  // 7) `current-only` without runtime_sessions row still blocks packing until archived.
+  cst_run(
+    db_pack,
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at) VALUES('current-only', 'chat', 'chat', 'claude', 'cc', 'shared-id', ?1, 't-co', 0, 1, 1)",
+    [base_codec::json_str(ws)],
+  )
+  match pack_session_history_paths(db_pack, dir, "arch") {
+    Ok(paths) => debug_assert(paths.length() == 0, "current-only without history row keeps transcript hot")
+    Err(e) => panic(e)
+  }
+  cst_run(db_pack, "UPDATE sessions SET archived_at = 30 WHERE key = 'current-only'", [])
+  match pack_session_history_paths(db_pack, dir, "arch") {
+    Ok(paths) => debug_assert(paths.length() == 2 && paths.contains(shared_rp) && paths.contains(second_rp), "arch unblocked after current-only archived")
+    Err(e) => panic(e)
+  }
+
+  // 8) Nested subagents (`a.jsonl`, `deep/b.jsonl`) discovered while `note.txt` is ignored.
+  let sub_deep = tdir + "/solo-id/subagents/deep"
+  debug_assert(station_sys::mkdir_p(sub_deep), "mkdir subagents/deep")
+  let sub_a = tdir + "/solo-id/subagents/a.jsonl"
+  let sub_b = sub_deep + "/b.jsonl"
+  let note_txt = tdir + "/solo-id/subagents/note.txt"
+  debug_assert(station_sys::write_file_atomic(sub_a, "{}\n".to_bytes()), "write sub_a")
+  debug_assert(station_sys::write_file_atomic(sub_b, "{}\n".to_bytes()), "write sub_b")
+  debug_assert(station_sys::write_file_atomic(note_txt, "not a transcript\n".to_bytes()), "write note.txt")
+  let sub_a_rp = station_sys::realpath(sub_a).unwrap_or(sub_a)
+  let sub_b_rp = station_sys::realpath(sub_b).unwrap_or(sub_b)
+  match pack_session_history_paths(db_pack, dir, "solo") {
+    Ok(paths) => {
+      debug_assert(paths.length() == 3, "solo packs main + 2 nested subagents")
+      debug_assert(paths.contains(solo_rp) && paths.contains(sub_a_rp) && paths.contains(sub_b_rp), "exact 3 jsonl paths")
+    }
+    Err(e) => panic("pack_session_history_paths(solo nested): " + e)
+  }
+  db_pack.close()
+  let _ = host_upkeep::remove_tree_under_root(del_dirname(dir), dir)
+}
+
+test "parity(cold-shared-transcripts): production pack_session_history_in packs segmented zst, blocks symlink escape, and preserves plain file if session turns hot mid-pack" {
+  let dir = lrm_tmp_dir("cold-shared-prod")
+  let outside = lrm_tmp_dir("cold-shared-ext")
+  let shell_dir = dir + "/shell"
+  let home = dir + "/homes/cc"
+  let ws = dir + "/sessions/chat/c-prod/workspace"
+  let slug = builders_usage::claude_project(ws)
+  let pdir = home + "/projects/" + slug
+  let sub_deep = pdir + "/main/subagents/deep"
+  debug_assert(station_sys::mkdir_p(shell_dir), "mkdir shell")
+  debug_assert(station_sys::mkdir_p(sub_deep), "mkdir subagents/deep")
+  debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+  let cfg = "{\"profiles\":[{\"id\":\"cc\",\"home\":\"" + home + "\"}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "write config.json")
+
+  let f_main = pdir + "/main.jsonl"
+  let f_a = pdir + "/main/subagents/a.jsonl"
+  let f_b = sub_deep + "/b.jsonl"
+  let ext_file = outside + "/secret.jsonl"
+  debug_assert(station_sys::write_file_atomic(f_main, "{\"type\":\"user\",\"text\":\"main\"}\n".to_bytes()), "write main")
+  debug_assert(station_sys::write_file_atomic(f_a, "{\"type\":\"assistant\",\"text\":\"a\"}\n".to_bytes()), "write a")
+  debug_assert(station_sys::write_file_atomic(f_b, "{\"type\":\"assistant\",\"text\":\"b\"}\n".to_bytes()), "write b")
+  debug_assert(station_sys::write_file_atomic(ext_file, "{\"type\":\"user\",\"text\":\"secret\"}\n".to_bytes()), "write ext")
+  debug_assert(station_sys::symlink(outside, pdir + "/main/subagents/escape"), "create symlinked subagent subdir")
+
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  cst_run(
+    db,
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at, archived_at) VALUES('target', 'chat', 'chat', 'claude', 'cc', 'main', ?1, 't-target', 0, 1, 1, 10)",
+    [base_codec::json_str(ws)],
+  )
+  cst_run(db, "INSERT INTO runtime_sessions(session_key, id, runtime, profile, at) VALUES('target', 'main', 'claude', 'cc', 1)", [])
+
+  // 1) Mid-pack ready()=false (session turns hot) MUST leave original .jsonl untouched and publish no .zst.
+  let tok = host_runtime::CancelToken::new()
+  let mut ready_calls = 0
+  let hot_res = pack_session_history_in(
+    tok,
+    db,
+    dir,
+    "target",
+    ready=fn() -> Bool {
+      ready_calls += 1
+      // Allow initial entry checks, then flip hot right before publish/unlink inside pack_transcript_file.
+      ready_calls <= 3
+    },
+    segment_bytes=32768,
+  )
+  debug_assert(hot_res == Ok(0), "turning hot mid-pack packs 0 files")
+  debug_assert(station_sys::lstat_raw(f_main).is_some() && station_sys::lstat_raw(f_main + ".zst").is_none(), "original main.jsonl preserved when session turns hot")
+
+  // 2) Normal production pack_session_history_in packs all 3 transcripts, removes plain .jsonl, and never touches symlinked outside dir.
+  let packed = match pack_session_history_in(tok, db, dir, "target", segment_bytes=32768) {
+    Ok(n) => n
+    Err(e) => panic("pack_session_history_in failed: " + e)
+  }
+  debug_assert(packed == 3, "production pack_session_history_in packed 3 transcripts, got " + packed.to_string())
+  for p in [f_main, f_a, f_b] {
+    debug_assert(station_sys::lstat_raw(p).is_none() && station_sys::lstat_raw(p + ".zst").is_some(), "packed and unlinked: " + p)
+  }
+  debug_assert(station_sys::lstat_raw(ext_file).is_some() && station_sys::lstat_raw(ext_file + ".zst").is_none(), "external symlink target untouched")
+
+  // 3) Post-pack rediscovery through production host_upkeep::session_history_files finds all 3 logical .jsonl paths.
+  match host_upkeep::session_history_files(db, dir, "target", false) {
+    Ok(found) => debug_assert(found.length() == 3, "rediscovered 3 packed transcripts, got " + found.length().to_string())
+    Err(e) => panic("post-pack session_history_files: " + e)
+  }
+
+  // 4) Main transcript that is itself a symlink to another regular file INSIDE `dir` MUST NOT be packed or deleted.
+  let in_data_target = dir + "/important-in-data.jsonl"
+  debug_assert(station_sys::write_file_atomic(in_data_target, "{\"type\":\"user\",\"text\":\"keep-me\"}\n".to_bytes()), "write in-data target")
+  let sym_main = pdir + "/sym-main.jsonl"
+  debug_assert(station_sys::symlink(in_data_target, sym_main), "create in-data symlink main transcript")
+  cst_run(
+    db,
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at, archived_at) VALUES('sym-main-sess', 'chat', 'chat', 'claude', 'cc', 'sym-main', ?1, 't-sym', 0, 1, 1, 10)",
+    [base_codec::json_str(ws)],
+  )
+  cst_run(db, "INSERT INTO runtime_sessions(session_key, id, runtime, profile, at) VALUES('sym-main-sess', 'sym-main', 'claude', 'cc', 1)", [])
+  match pack_session_history_paths(db, dir, "sym-main-sess") {
+    Ok(xs) => debug_assert(xs.length() == 0, "fallback pack_session_history_paths rejects symlinked main transcript")
+    Err(e) => panic("pack_session_history_paths(sym-main-sess): " + e)
+  }
+  let sym_packed = match pack_session_history_in(tok, db, dir, "sym-main-sess", segment_bytes=32768) {
+    Ok(n) => n
+    Err(e) => panic("pack_session_history_in(sym-main-sess): " + e)
+  }
+  debug_assert(sym_packed == 0, "symlinked main transcript packs 0 files, got " + sym_packed.to_string())
+  debug_assert(station_sys::lstat_raw(in_data_target).is_some() && station_sys::lstat_raw(in_data_target + ".zst").is_none(), "in-data symlink target preserved untouched")
+  debug_assert(station_sys::lstat_raw(sym_main + ".zst").is_none(), "no .zst created for symlinked main transcript")
+
+  // 5) Cancelled token passed into pack_session_history_in stops immediately without compressing.
+  let f_cancel = pdir + "/cancel-main.jsonl"
+  debug_assert(station_sys::write_file_atomic(f_cancel, "{\"type\":\"user\",\"text\":\"cancel\"}\n".to_bytes()), "write cancel-main")
+  cst_run(
+    db,
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, runtime_session_id, workspace, token, running, created_at, last_active_at, archived_at) VALUES('cancel-sess', 'chat', 'chat', 'claude', 'cc', 'cancel-main', ?1, 't-can', 0, 1, 1, 10)",
+    [base_codec::json_str(ws)],
+  )
+  cst_run(db, "INSERT INTO runtime_sessions(session_key, id, runtime, profile, at) VALUES('cancel-sess', 'cancel-main', 'claude', 'cc', 1)", [])
+  let cancelled_tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled_tok)
+  let cancel_res = pack_session_history_in(cancelled_tok, db, dir, "cancel-sess", segment_bytes=32768)
+  debug_assert(cancel_res == Ok(0), "cancelled token packs 0 files")
+  debug_assert(station_sys::lstat_raw(f_cancel).is_some() && station_sys::lstat_raw(f_cancel + ".zst").is_none(), "cancelled token leaves original untouched")
+
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root(del_dirname(outside), outside)
+  let _ = host_upkeep::remove_tree_under_root(del_dirname(dir), dir)
+}
+
+test "parity(cold-hub): RoomUses serializes pack/restore/close races and settle_restore_state clears or records errors" {
+  let rooms = RoomUses::new()
+  // Exclusive pack lease blocks concurrent pack, shared command, restore, and close.
+  debug_assert(rooms.start("s1", true), "acquire exclusive pack lease")
+  debug_assert(!rooms.start("s1", true), "concurrent exclusive pack serialized")
+  debug_assert(!rooms.start("s1", false), "shared command blocked during exclusive pack")
+  debug_assert(!rooms.start_restore("s1"), "restore blocked during exclusive pack")
+  debug_assert(!rooms.try_begin_close("s1"), "close refused while pack active")
+  rooms.end("s1")
+
+  // Background restore lease blocks pack and close, then releases cleanly.
+  debug_assert(rooms.start_restore("s1"), "acquire restore lease")
+  debug_assert(!rooms.start("s1", true), "pack blocked while restore active")
+  debug_assert(!rooms.try_begin_close("s1"), "close waits while restore active")
+  rooms.end("s1")
+  debug_assert(rooms.try_begin_close("s1"), "close succeeds once restore releases")
+  debug_assert(!rooms.start("s1", true), "pack refused once closing")
+  debug_assert(!rooms.start_restore("s1"), "restore refused once closing")
+
+  // settle_restore_state records error once and clears on Ok.
+  let err_seen = settle_restore_state("s-settle", Err("corrupt archive"))
+  debug_assert(err_seen == Some("corrupt archive"), "settle_restore_state returns Err payload")
+  let ok_seen = settle_restore_state("s-settle", Ok(()))
+  debug_assert(ok_seen.is_none(), "settle_restore_state clears on Ok")
+}

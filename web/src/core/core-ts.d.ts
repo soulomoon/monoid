@@ -3,7 +3,7 @@
 // this and the core is checked by its own (client/core-ts/tsconfig.json).
 declare module "@stillfail/core-ts/web" {
   /** What client/iroh-wasm's module gives. */
-  export type IrohModule = { bind(options: { secretKey: Uint8Array; relayUrls: string[] }): Promise<unknown> };
+  export type IrohModule = { bind(options: { secretKey: Uint8Array; relayUrls: string[]; backupKeepAliveMs?: number; backupIdleMs?: number }): Promise<unknown> };
   /** What the core uses of SQLite's WASM build (`@sqlite.org/sqlite-wasm`), as the worker loads it. */
   export type WasmSqlite = {
     open(path: string): never;

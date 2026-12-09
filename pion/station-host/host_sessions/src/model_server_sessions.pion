@@ -1,0 +1,596 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_drivers"
+
+// TurnOwner / Hub / Profile integration for managed local model servers
+// (`station/src/sessions/hub.ts` `served`, `modelServerUsers`, `modelServerMoved`, `evictAllIdle`
+// and `station/src/accounts/index.ts` `newKeyedProfile`, `askedCheck` `byPerson`).
+
+/// Per-`TurnOwner` model-server authority table (`station/src/sessions/hub.ts` `modelServers` + `servedSessions`):
+/// - `served_sessions`: session key -> server_id (for live/warm/opening/adopted sessions).
+/// - `served_waiting`: session key -> server_id currently awaiting `ModelServerEvent::Ready`.
+/// - `served_grants`: one-shot admission grant `session key -> (server_id, addr)` written by `Ready(Ok(addr))`
+///   and consumed by `model_server_waits_for_turn_with` so the turn proceeds to `plan` without re-triggering `EnsureAsync`.
+/// - `served_addresses`: session key -> resolved server address passed to `plan(..., served_endpoint=...)`.
+struct ModelServersHub {
+  mut handle : Option[ModelServersHandle]
+  served_sessions : Map[String, String]
+  served_waiting : Map[String, String]
+  served_grants : Map[String, (String, String)]
+  served_addresses : Map[String, String]
+}
+
+fn ModelServersHub::new() -> ModelServersHub {
+  ModelServersHub::{
+    handle: None,
+    served_sessions: Map::new(),
+    served_waiting: Map::new(),
+    served_grants: Map::new(),
+    served_addresses: Map::new(),
+  }
+}
+
+fn ModelServersHub::start(self : ModelServersHub, w : World, s : Scope, data : String, assets : String, box : host_runtime::Mailbox[Request]) -> Unit {
+  match start_model_servers_actor(w, s, data, assets, box) {
+    Ok(h) => {
+      self.handle = Some(h)
+      register_active_model_servers(Some(h))
+      h.take_up()
+    }
+    Err(e) => io_eprintln(w, "model-servers: failed to start actor: " + e)
+  }
+}
+
+fn ModelServersHub::settled(self : ModelServersHub) -> Unit {
+  match self.handle { Some(h) => h.settled(); None => () }
+}
+
+fn ModelServersHub::close(self : ModelServersHub) -> Unit {
+  register_active_model_servers(None)
+  match self.handle {
+    Some(h) => {
+      h.close()
+      self.handle = None
+    }
+    None => ()
+  }
+}
+
+/// Derives how many sessions currently have a live/warm/opening process on `server_id` (never manually counted).
+fn model_server_users_of(owner : TurnOwner, server_id : String) -> Int {
+  let mut count = 0
+  for key in owner.model_servers.served_sessions.keys() {
+    if owner.model_servers.served_sessions[key] != server_id { continue }
+    let has_left = {
+      let mut found = false
+      for lid in owner.left.keys() {
+        if owner.left[lid].key == key { found = true; break }
+      }
+      found
+    }
+    if owner.active.contains(key) || owner.warm.contains(key) || owner.model_servers.served_waiting.contains(key) || owner.model_servers.served_grants.contains(key) || has_left {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn sync_model_server_users(owner : TurnOwner) -> Unit {
+  let ms = match owner.model_servers.handle { Some(h) => h; None => return }
+  let seen : Map[String, Int] = Map::new()
+  for key in owner.model_servers.served_sessions.keys() {
+    let sid = owner.model_servers.served_sessions[key]
+    if !seen.contains(sid) {
+      seen.set(sid, model_server_users_of(owner, sid))
+    }
+  }
+  let counts : Array[(String, Int)] = []
+  for sid in seen.keys() { counts.push((sid, seen[sid])) }
+  ms.sync_users(counts)
+}
+
+/// Non-blocking turn preflight for `served` profiles:
+/// - If `Ready(Ok(addr))` has granted one-shot admission for `(key, sid)`, consumes the grant, records `addr`
+///   in `served_addresses`, and returns `false` so the turn proceeds directly to `plan(..., served_endpoint=Some(addr))`.
+/// - Otherwise sends `EnsureAsync` (verifying external-server liveness and avoiding `Stopping` servers) and returns `true`.
+fn model_server_waits_for_turn_with(
+  owner : TurnOwner,
+  cfg : base_codec::Json,
+  key : String,
+  rt : String,
+  prof_id : String,
+  row_model : Option[String],
+  lang : String,
+) -> Bool {
+  let prof = match parse_profile_config(cfg, owner.data, prof_id, rt) {
+    Ok(p) => p
+    Err(_) => return false
+  }
+  let sid = match station_drivers::served_by(prof) {
+    Some(id) => id
+    None => {
+      let mut changed = false
+      if owner.model_servers.served_sessions.contains(key) { let _ = owner.model_servers.served_sessions.remove(key); changed = true }
+      let _ = owner.model_servers.served_waiting.remove(key)
+      let _ = owner.model_servers.served_grants.remove(key)
+      let _ = owner.model_servers.served_addresses.remove(key)
+      if changed { sync_model_server_users(owner) }
+      return false
+    }
+  }
+  let ms = match owner.model_servers.handle {
+    Some(h) => h
+    None => return false
+  }
+  owner.model_servers.served_sessions.set(key, sid)
+  match owner.model_servers.served_grants.get(key) {
+    Some((grant_sid, grant_addr)) if grant_sid == sid => {
+      let _ = owner.model_servers.served_grants.remove(key)
+      owner.model_servers.served_addresses.set(key, grant_addr)
+      sync_model_server_users(owner)
+      return false
+    }
+    _ => ()
+  }
+  let already_waiting = owner.model_servers.served_waiting.get(key) == Some(sid)
+  owner.model_servers.served_waiting.set(key, sid)
+  sync_model_server_users(owner)
+  if !already_waiting {
+    let chosen_model = match row_model { Some(m) if m != "" => Some(m); _ => prof.model }
+    let _ = ms.box.send(ModelServerCmd::EnsureAsync(sid, chosen_model, lang, owner.box))
+  }
+  true
+}
+
+fn model_server_waits_for_turn(
+  w : World,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  cfg : base_codec::Json,
+  key : String,
+  rt : String,
+  prof_id : String,
+  row_model : Option[String],
+) -> Bool {
+  let _ = db
+  model_server_waits_for_turn_with(owner, cfg, key, rt, prof_id, row_model, station_lang_code(w, owner.data))
+}
+
+/// Authoritative endpoint for a session being planned/launched (`plan(..., served_endpoint=...)`).
+/// Prefers the exact `addr` granted by `ModelServerEvent::Ready(Ok(addr))`, else falls back to the
+/// live/adopted address of the session's `served_sessions` server.
+fn model_server_endpoint_for_session(owner : TurnOwner, key : String) -> Option[String] {
+  match owner.model_servers.served_addresses.get(key) {
+    Some(addr) if addr != "" => return Some(addr)
+    _ => ()
+  }
+  match owner.model_servers.served_sessions.get(key) {
+    Some(sid) => match owner.model_servers.handle {
+      Some(ms) => match ms.running(sid) {
+        Some(addr) => Some(addr)
+        None => ms.address(sid)
+      }
+      None => None
+    }
+    None => None
+  }
+}
+
+/// Registers every adopted warm/left/active session on a `served` profile into `served_sessions` and
+/// `served_addresses` BEFORE `ModelServers::settled()` runs (`station/src/sessions/hub.ts:1599`).
+fn register_adopted_served_sessions_with(db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json) -> Unit {
+  let keys : Map[String, Bool] = Map::new()
+  for lid in owner.left.keys() {
+    let k = owner.left[lid].key
+    if k != "" { keys.set(k, true) }
+  }
+  for k in owner.warm.keys() { keys.set(k, true) }
+  for k in owner.active.keys() { keys.set(k, true) }
+  if keys.length() == 0 { return }
+  let mut any_served = false
+  for key in keys.keys() {
+    let row = match db.first("SELECT runtime, profile, runtime_session_id FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => r
+      _ => continue
+    }
+    let rt = text_column(row, "runtime")
+    let prof_id = ran_on(db, key, text_column(row, "runtime_session_id"), text_column(row, "profile"))
+    let prof = match parse_profile_config(cfg, owner.data, prof_id, rt) {
+      Ok(p) => p
+      Err(_) => continue
+    }
+    match station_drivers::served_by(prof) {
+      Some(sid) => {
+        owner.model_servers.served_sessions.set(key, sid)
+        any_served = true
+        match owner.model_servers.handle {
+          Some(ms) => match ms.address(sid) {
+            Some(addr) => owner.model_servers.served_addresses.set(key, addr)
+            None => ()
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  if any_served { sync_model_server_users(owner) }
+}
+
+fn register_adopted_served_sessions(w : World, db : sql_db::Db, owner : TurnOwner) -> Unit {
+  let cfg = base_codec::json_obj(read_config_obj(w, owner.data))
+  register_adopted_served_sessions_with(db, owner, cfg)
+}
+
+/// Resolves the live or adopted model server address for `profile` (`Hub.servedNow` / `Hub.served`).
+fn model_server_address_for_profile(owner : TurnOwner, profile : station_drivers::Profile) -> Option[String] {
+  let sid = match station_drivers::served_by(profile) { Some(id) => id; None => return None }
+  match owner.model_servers.handle {
+    Some(ms) => match ms.running(sid) {
+      Some(addr) => Some(addr)
+      None => ms.address(sid)
+    }
+    None => None
+  }
+}
+
+fn handle_model_server_ready_with(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  sid : String,
+  res : Result[String, String],
+  deliver_fn : (Array[String]) -> Unit,
+  post_notice_fn : (Int64, String) -> Unit,
+) -> Unit {
+  let waiting_keys : Array[String] = []
+  for key in owner.model_servers.served_waiting.keys() {
+    if owner.model_servers.served_waiting[key] == sid { waiting_keys.push(key) }
+  }
+  for key in waiting_keys { let _ = owner.model_servers.served_waiting.remove(key) }
+  match res {
+    Ok(addr) => {
+      for key in waiting_keys {
+        owner.model_servers.served_grants.set(key, (sid, addr))
+        owner.model_servers.served_addresses.set(key, addr)
+      }
+      sync_model_server_users(owner)
+      if waiting_keys.length() > 0 {
+        deliver_fn(waiting_keys)
+        // P2-1: sweep any unconsumed one-shot grants (e.g. session archived/stopped while waiting)
+        // so a stale grant can never pin `users > 0` forever.
+        let mut dropped = false
+        for key in waiting_keys {
+          if owner.model_servers.served_grants.contains(key) {
+            let _ = owner.model_servers.served_grants.remove(key)
+            dropped = true
+          }
+        }
+        if dropped { sync_model_server_users(owner) }
+      }
+    }
+    Err(err_msg) => {
+      for key in waiting_keys {
+        let _ = owner.model_servers.served_sessions.remove(key)
+        let _ = owner.model_servers.served_grants.remove(key)
+        let _ = owner.model_servers.served_addresses.remove(key)
+        match db.first("SELECT id FROM threads WHERE home=?1 ORDER BY id ASC LIMIT 1", [base_codec::json_str(key)]) {
+          Ok(Some(r)) => match row_id(r, "id") {
+            Ok(tid) => post_notice_fn(tid, err_msg)
+            Err(_) => ()
+          }
+          _ => ()
+        }
+        match db.first("SELECT thread, n FROM deliveries WHERE session=?1 AND delivered_at IS NULL ORDER BY rowid DESC LIMIT 1", [base_codec::json_str(key)]) {
+          Ok(Some(r)) => match (r.get("thread"), r.get("n")) {
+            (Some(th), Some(nn)) => {
+              let newest = base_codec::json_stringify(base_codec::json_arr([
+                base_codec::json_arr([base_codec::json_bool(false), th, nn]),
+                base_codec::json_int64(0L),
+              ]))
+              owner.failed_input.set(key, newest)
+            }
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+      sync_model_server_users(owner)
+    }
+  }
+}
+
+fn handle_model_server_ready(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  sid : String,
+  res : Result[String, String],
+) -> Unit {
+  handle_model_server_ready_with(
+    db,
+    owner,
+    sid,
+    res,
+    fn(keys : Array[String]) -> Unit {
+      match deliver_pending(w, s, engine, db, owner, only_keys=Some(keys)) {
+        Err(e) => io_eprintln(w, e)
+        Ok(_) => ()
+      }
+    },
+    fn(tid : Int64, msg : String) -> Unit { post_retry_failure_notice(w, db, tid, msg) },
+  )
+}
+
+fn handle_model_server_query_users(owner : TurnOwner, sid : String, req_id : Int64) -> Unit {
+  match owner.model_servers.handle {
+    Some(ms) => {
+      let count = model_server_users_of(owner, sid)
+      let _ = ms.box.send(ModelServerCmd::UsersReply(sid, req_id, count))
+    }
+    None => ()
+  }
+}
+
+fn handle_model_server_event(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  ev : ModelServerEvent,
+  publish : () -> Unit,
+) -> Unit {
+  match ev {
+    ModelServerEvent::Ready(sid, res) => handle_model_server_ready(w, s, engine, db, owner, sid, res)
+    ModelServerEvent::Moved(sid) => handle_model_server_moved(owner, sid)
+    ModelServerEvent::Changed => publish()
+    ModelServerEvent::QueryUsers(sid, req_id) => handle_model_server_query_users(owner, sid, req_id)
+  }
+}
+
+fn handle_model_server_moved(owner : TurnOwner, sid : String) -> Unit {
+  for key in owner.model_servers.served_sessions.keys() {
+    if owner.model_servers.served_sessions[key] != sid { continue }
+    // P2-2: clear stale cached port so `warm_now` / next `plan` never reads the old port.
+    let _ = owner.model_servers.served_addresses.remove(key)
+    match owner.warm.get(key) {
+      Some(r) if r.idle_at >= 0L => host_runtime::cancel(r.stop)
+      _ => ()
+    }
+  }
+}
+
+/// Non-blocking memory-pressure eviction: notifies the model-server actor to end idle servers asynchronously.
+fn evict_model_servers_idle(owner : TurnOwner) -> Unit {
+  sync_model_server_users(owner)
+  match owner.model_servers.handle {
+    Some(ms) => ms.evict_idle()
+    None => ()
+  }
+}
+
+fn profile_serving_view_json(p : base_codec::Json, lang : String) -> Option[base_codec::Json] {
+  let access = prop(p, "access")
+  if field(access, "kind") != "api-provider" { return None }
+  let pid = field(access, "provider")
+  match station_drivers::find_source(pid) {
+    Some(src) if src.served => match active_model_servers() {
+      Some(ms) => Some(ms.view_json(src.id, lang))
+      None => Some(base_codec::json_obj([("state", base_codec::json_str("cold"))]))
+    }
+    _ => None
+  }
+}
+
+/// Builds `ProfileWork` for `POST /profiles/:id/check`, preserving `byPerson` so pressing Check
+/// starts or retries a station-served model server (`station/src/accounts/index.ts` `askedCheck`).
+fn profile_check_work_from_body(id : String, p : base_codec::Json, body : base_codec::Json, ticket : Int64, prev_check_json~ : String = "") -> ProfileWork {
+  let recheck = prop(body, "recheck") is Bool(true)
+  let by_person = prop(body, "byPerson") is Bool(true)
+  if by_person {
+    CheckAnyByPerson(id, base_codec::json_stringify(p), recheck, ticket, "", prev_check_json)
+  } else {
+    CheckAny(id, base_codec::json_stringify(p), recheck, ticket, "", prev_check_json)
+  }
+}
+
+/// Runs a profile check for `byPerson=true`: when the profile is on a station-served model server,
+/// starts/uses the server under `ModelServersHandle::use_blocking` (falling back to checking without
+/// an address if starting fails, matching Node `askedCheck`).
+fn check_profile_with_quota_person_with(
+  prof : base_codec::Json,
+  by_person : Bool,
+  use_fn : (String, (String) -> (base_codec::Json, Option[base_codec::Json])) -> Result[(base_codec::Json, Option[base_codec::Json]), String],
+  check_fn : () -> (base_codec::Json, Option[base_codec::Json]),
+) -> (base_codec::Json, Option[base_codec::Json]) {
+  if by_person {
+    let access = prop(prof, "access")
+    if field(access, "kind") == "api-provider" {
+      let pid = field(access, "provider")
+      match station_drivers::find_source(pid) {
+        Some(src) if src.served => match use_fn(src.id, fn(_addr : String) -> (base_codec::Json, Option[base_codec::Json]) { check_fn() }) {
+          Ok(res) => return res
+          Err(_) => return check_fn()
+        }
+        _ => ()
+      }
+    }
+  }
+  check_fn()
+}
+
+fn check_profile_with_quota_person(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  prof : base_codec::Json,
+  recheck : Bool,
+  by_person : Bool,
+  share~ : Option[host_upkeep::ShareHandle] = None,
+  assets~ : String = "",
+) -> (base_codec::Json, Option[base_codec::Json]) {
+  let lang = station_lang_code(w, data)
+  check_profile_with_quota_person_with(
+    prof,
+    by_person,
+    fn(sid : String, work : (String) -> (base_codec::Json, Option[base_codec::Json])) -> Result[(base_codec::Json, Option[base_codec::Json]), String] {
+      match active_model_servers() {
+        Some(ms) => ms.use_blocking(sid, lang, work)
+        None => Err("no model server manager")
+      }
+    },
+    fn() -> (base_codec::Json, Option[base_codec::Json]) {
+      check_profile_with_quota(w, stop, data, prof, recheck, share=share, assets=assets)
+    },
+  )
+}
+
+/// Validates and lists models for a newly created `served` provider profile (`accounts/index.ts` `newKeyedProfile`).
+fn prepare_served_profile_create_with(
+  access : base_codec::Json,
+  lang : String,
+  missing_fn : (String, String) -> Option[String],
+  use_fn : (String, (String) -> base_codec::Json) -> Result[base_codec::Json, String],
+  check_at : (String) -> base_codec::Json,
+) -> Result[Option[(base_codec::Json, Array[String], String)], String] {
+  if field(access, "kind") != "api-provider" { return Ok(None) }
+  let pid = field(access, "provider")
+  let src = match station_drivers::find_source(pid) {
+    Some(s) if s.served => s
+    _ => return Ok(None)
+  }
+  match missing_fn(src.id, lang) {
+    Some(why) => return Err(why)
+    None => ()
+  }
+  let chk = match use_fn(src.id, check_at) {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  let st = field(chk, "state")
+  let detail = field(chk, "detail")
+  let has_models_arr = prop(chk, "models") is Arr(_)
+  let models = string_items(prop(chk, "models"))
+  if st != "ok" || !has_models_arr {
+    let words = ModelServerWords::{ key: "station.modelServer.listFailed", args: [("name", src.name), ("detail", detail)] }
+    return Err(model_server_words_tr(words, lang))
+  }
+  if models.length() == 0 {
+    let words = ModelServerWords::{ key: no_models_key(src.id), args: [("name", src.name)] }
+    return Err(model_server_words_tr(words, lang))
+  }
+  // Never keep caller-supplied endpoint, key, or protocol on a station-served provider.
+  let clean_access = base_codec::json_obj([
+    ("kind", base_codec::json_str("api-provider")),
+    ("provider", base_codec::json_str(src.id)),
+  ])
+  Ok(Some((clean_access, models, models[0])))
+}
+
+fn prepare_served_profile_create(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  candidate : base_codec::Json,
+  access : base_codec::Json,
+  lang : String,
+) -> Result[Option[(base_codec::Json, Array[String], String)], String] {
+  let ms_opt = active_model_servers()
+  prepare_served_profile_create_with(
+    access,
+    lang,
+    fn(sid : String, l : String) -> Option[String] {
+      match ms_opt {
+        Some(ms) => ms.missing(sid, l)
+        None => Some(model_server_words_tr(ModelServerWords::{ key: "station.modelServer.none", args: [] }, l))
+      }
+    },
+    fn(sid : String, work : (String) -> base_codec::Json) -> Result[base_codec::Json, String] {
+      match ms_opt {
+        Some(ms) => ms.use_blocking(sid, lang, work)
+        None => Err(model_server_words_tr(ModelServerWords::{ key: "station.modelServer.none", args: [] }, lang))
+      }
+    },
+    fn(addr : String) -> base_codec::Json {
+      let patched_access = base_codec::json_obj([
+        ("kind", base_codec::json_str("api-provider")),
+        ("provider", base_codec::json_str(field(access, "provider"))),
+        ("endpoint", base_codec::json_str(addr)),
+      ])
+      let patched = base_codec::json_obj([
+        ("id", prop(candidate, "id")),
+        ("name", prop(candidate, "name")),
+        ("runtime", prop(candidate, "runtime")),
+        ("home", prop(candidate, "home")),
+        ("access", patched_access),
+      ])
+      check_profile_full(w, stop, data, patched, true)
+    },
+  )
+}
+
+/// Unified preflight for `ProfileCreateJob`: handles served local model servers as well as ordinary API/subscription checks.
+fn profile_create_preflight(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  kind : String,
+  candidate : base_codec::Json,
+  access : base_codec::Json,
+) -> Result[(base_codec::Json, Option[(Array[String], String)]), String] {
+  if kind == "env" { return Ok((access, None)) }
+  let lang = station_lang_code(w, data)
+  match prepare_served_profile_create(w, stop, data, candidate, access, lang) {
+    Ok(Some((clean_access, models, first))) => return Ok((clean_access, Some((models, first))))
+    Err(detail) => return Err(detail)
+    Ok(None) => ()
+  }
+  let chk = check_profile_full(w, stop, data, candidate, true)
+  let st = field(chk, "state")
+  let refused = if kind == "api-provider" { st == "failed" } else { st != "ok" }
+  if refused {
+    let detail = { let d = field(chk, "detail"); if d != "" { d } else { "credential check failed" } }
+    return Err(detail)
+  }
+  Ok((access, None))
+}
+
+fn apply_served_create_fields(fields : Array[(String, base_codec::Json)], served_models : Option[(Array[String], String)]) -> Unit {
+  match served_models {
+    Some((models, first)) => {
+      let arr : Array[base_codec::Json] = []
+      for m in models { arr.push(base_codec::json_str(m)) }
+      fields.push(("models", base_codec::json_arr(arr)))
+      fields.push(("model", base_codec::json_str(first)))
+    }
+    None => ()
+  }
+}
+
+fn start_actor_model_servers(
+  w : World,
+  s : Scope,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  data : String,
+  assets : String,
+  box : host_runtime::Mailbox[Request],
+) -> Unit {
+  owner.model_servers.start(w, s, data, assets, box)
+  restore_arrived_holds(db, jobs, owner, data, fn(m : String) -> Unit { io_eprintln(w, m) })
+}
+
+fn evict_idle_and_model_servers(w : World, owner : TurnOwner, evicted : Int) -> Int {
+  for _ in 0..<evicted { io_eprintln(w, "evicting idle session process") }
+  evict_model_servers_idle(owner)
+  evicted
+}
+
+fn finish_warm_closed(owner : TurnOwner, runner_id : String, key : String, retry_left : Bool) -> Unit {
+  if retry_left { owner.leave_runner(runner_id, key, owner.mono_ms()) }
+  sync_model_server_users(owner)
+}

@@ -1178,9 +1178,78 @@ test("a server with no model says how to get one, each in its own way", () => {
   assert.match(words("llama-cpp"), /llama-server -hf/);
   assert.match(words("lmstudio"), /下载/);
   assert.match(words("portato"), /下载/);
+  assert.match(words("splash"), /splash serve --model/);
   for (const lang of ["zh", "zh-TW", "en", "ja", "ko"] as const) {
-    for (const id of ["ollama-local", "llama-cpp", "lmstudio"]) assert.notEqual(tr(lang, modelServers.noModelsKey(id), { name: "X" }), modelServers.noModelsKey(id), `${lang} ${id}`);
+    for (const id of ["ollama-local", "llama-cpp", "lmstudio", "splash"]) assert.notEqual(tr(lang, modelServers.noModelsKey(id), { name: "X" }), modelServers.noModelsKey(id), `${lang} ${id}`);
   }
+});
+
+test("Splash's recipe: Apple silicon Mac only, discovers running server via /ready + /status, else serves an installed model offline with idle release", async () => {
+  const linux = modelServers.splash({ dirs: ["/bin"], exists: async () => true, readdir: async () => [], read: async () => null, probe: async () => null }, "/Applications/Splash.app", { os: "linux", arch: "arm64" });
+  assert.equal((await linux.missing())?.key, "station.modelServer.macOnly");
+
+  const home = "/home/u";
+  const files = new Set<string>(["/opt/homebrew/bin/splash", `${home}/Library/Application Support/Splash/models/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:AD-Q4_K_M/model.json`, `${home}/Library/Application Support/Splash/models/mlx-community/Qwen3.8-27B-4bit/model.json`]);
+  const dirs: Record<string, string[]> = {
+    [`${home}/Library/Application Support/Splash/models`]: [".selections", "AtomicChat", "mlx-community"],
+    [`${home}/Library/Application Support/Splash/models/AtomicChat`]: ["Qwen4-35B-A3B-Uncensored-GGUF:AD-Q4_K_M"],
+    [`${home}/Library/Application Support/Splash/models/mlx-community`]: ["Qwen3.8-27B-4bit"],
+    [`${home}/Library/Application Support/Splash/runtime`]: ["serve-8123.json"],
+  };
+  const texts: Record<string, string> = {
+    [`${home}/Library/Application Support/Splash/runtime/serve-8123.json`]: JSON.stringify({ pid: 1234, phase: "ready" }),
+  };
+  const answers: Record<string, { ok: boolean; text: string }> = {};
+  const r = modelServers.splash(
+    {
+      home,
+      dirs: ["/opt/homebrew/bin"],
+      env: {},
+      exists: async (p) => files.has(p),
+      readdir: async (p) => dirs[p] ?? [],
+      read: async (p) => texts[p] ?? null,
+      probe: async (url) => answers[url] ?? null,
+    },
+    "/Applications/Splash.app",
+    { os: "macos", arch: "arm64" },
+  );
+  assert.equal(r.id, "splash");
+  assert.equal(r.health, "/ready");
+  assert.equal(await r.missing(), null);
+  assert.equal(await r.external!(), null, "nothing running yet");
+
+  // Fake server at 8123 is rejected.
+  answers["http://127.0.0.1:8123/ready"] = { ok: true, text: "ok" };
+  answers["http://127.0.0.1:8123/status"] = { ok: true, text: '{"hello":true}' };
+  assert.equal(await r.external!(), null, "non-Splash /status is ignored");
+
+  // Real Splash status at serve-8123.json port is discovered.
+  answers["http://127.0.0.1:8123/status"] = { ok: true, text: JSON.stringify({ schema_version: 8, transport: { ready: true }, capabilities: { max_context_tokens: 131072 } }) };
+  assert.equal(await r.external!(), 8123);
+
+  // Command uses preferred model when installed, else first sorted model; offline + 5m idle release.
+  const first = await r.command!(41_500);
+  assert.equal(first?.program, "/opt/homebrew/bin/splash");
+  assert.deepEqual(first?.args, ["serve", "--model", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:AD-Q4_K_M", "--host", "127.0.0.1", "--port", "41500", "--offline", "--idle-release", "5m", "--no-webui"]);
+  const picked = await r.command!(41_500, "mlx-community/Qwen3.8-27B-4bit");
+  assert.equal(picked?.args[2], "mlx-community/Qwen3.8-27B-4bit");
+
+  // With no installed models, command returns null and closed explains how to download one.
+  const empty = modelServers.splash({ home, dirs: ["/opt/homebrew/bin"], env: {}, exists: async (p) => p === "/opt/homebrew/bin/splash", readdir: async () => [], read: async () => null, probe: async () => null }, "/Applications/Splash.app", { os: "macos", arch: "arm64" });
+  assert.equal(await empty.command!(41_500), null);
+  assert.equal(empty.closed?.key, "station.modelServer.noModels.splash");
+
+  // Splash provider exposes Claude Code, Codex, DeepSeek Harness, and Pi.
+  const source = find("splash")!;
+  assert.ok(source.served && !source.endpointRequired && source.keyOptional);
+  const profile = { id: "splash", runtime: "claude" as const, home: "/h", model: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:AD-Q4_K_M", access: { kind: "api-provider" as const, provider: "splash" } };
+  assert.equal(servedBy(profile), "splash");
+  assert.deepEqual(profileRuntimes(profile), ["claude", "codex", "dsh", "pi"]);
+  const claudeEnv = profileEnv(servedAt(profile, "http://127.0.0.1:41500"), "claude");
+  assert.equal(claudeEnv.ANTHROPIC_BASE_URL, "http://127.0.0.1:41500");
+  assert.equal(claudeEnv.CLAUDE_CODE_AUTO_MODE_SERVER, "0");
+  assert.deepEqual(endpoints(source, "http://127.0.0.1:41500", undefined), { chat: "http://127.0.0.1:41500/v1", responses: "http://127.0.0.1:41500/v1", anthropic: "http://127.0.0.1:41500" });
+  assert.match(shareRefusal({ access: { kind: "api-provider", provider: "splash" } }) ?? "", /this station's sessions alone/);
 });
 
 test("a runner's port is written down before the runner is started, and none is started where that fails", async () => {

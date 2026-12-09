@@ -124,22 +124,42 @@ pub fn gate_check(
   holders : Array[Int],
   now_ms : Int64,
   extra_allowed_pid : Int = 0,
+  allow_station_closing : Bool = false,
 ) -> Result[Unit, String] {
+  match gate_check_kind(store, ctx, grant_id, expected_workspace, holders, now_ms, extra_allowed_pid=extra_allowed_pid, allow_station_closing=allow_station_closing) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+// Returns `Ok(true)` for internal connections (`extra_allowed_pid` or station direct
+// child `ppid == ctx.self_pid && !in_any_job`), and `Ok(false)` for normal user/agent
+// connections (`runners`, `jobs`, or `cwd`). Never classifies by `allow_station_closing`!
+fn gate_check_kind(
+  store : DevicesStore,
+  ctx : GateContext,
+  grant_id : String,
+  expected_workspace : String,
+  holders : Array[Int],
+  now_ms : Int64,
+  extra_allowed_pid : Int = 0,
+  allow_station_closing : Bool = false,
+) -> Result[Bool, String] {
   let grant = match store.get_phone_request(grant_id)? {
     Some(g) => g
     None => return Err("this phone is granted to another chat: unknown grant")
   }
-  if store.is_phone_grant_revoked(grant.owner, grant_id, now_ms / 1000L)? {
-    return Err("this phone grant was revoked")
-  }
-  if !is_phone_grant_live(grant, now_ms) {
+  let revoked = store.is_phone_grant_revoked(grant.owner, grant_id, now_ms / 1000L)?
+  let live = !revoked && is_phone_grant_live(grant, now_ms)
+  if !live && !allow_station_closing {
+    if revoked { return Err("this phone grant was revoked") }
     return Err("this phone grant is expired or idle-expired")
   }
   let session = match store.get_session_info(grant.session)? {
     Some(s) => s
     None => return Err("grant session does not exist")
   }
-  if session.archived_at != None {
+  if live && session.archived_at != None {
     return Err("grant session is archived")
   }
   let session_ws = session.ws.unwrap_or(store.home_workspace)
@@ -149,9 +169,37 @@ pub fn gate_check(
   if holders.length() == 0 {
     return Err("could not tell who asks: no process holds this connection")
   }
+  if !live {
+    // Grant is revoked/ended while its virtual display is closing: admit ONLY
+    // the station's own direct child (`ppid == self_pid && !in_any_job`) to
+    // finish `am stack remove` before tearing down the grant ADB server.
+    let jobs = store.load_running_jobs()?
+    for pid in holders {
+      let ppid = match os_proc_ppid(pid) {
+        Ok(v) => v
+        Err(e) => return Err("could not tell who asks: " + e)
+      }
+      let pgid = match os_proc_pgid(pid) {
+        Ok(v) => v
+        Err(e) => return Err("could not tell who asks: " + e)
+      }
+      let mut in_any_job = false
+      for j in jobs {
+        if j.pgid == pgid {
+          in_any_job = true
+          break
+        }
+      }
+      if ppid == ctx.self_pid && !in_any_job {
+        return Ok(true)
+      }
+    }
+    if revoked { return Err("this phone grant was revoked") }
+    return Err("this phone grant is expired or idle-expired")
+  }
   if extra_allowed_pid > 0 && array_contains_int(holders, extra_allowed_pid) {
     store.touch_phone_grant(grant_id, now_ms)?
-    return Ok(())
+    return Ok(true)
   }
   let jobs = store.load_running_jobs()?
   let runners = ctx.runners.get(grant.session).unwrap_or([])
@@ -174,7 +222,7 @@ pub fn gate_check(
     }
     if ppid == ctx.self_pid && !in_any_job {
       store.touch_phone_grant(grant_id, now_ms)?
-      return Ok(())
+      return Ok(true)
     }
     let mut cur_pid = pid
     let mut cur_ppid = ppid
@@ -183,12 +231,12 @@ pub fn gate_check(
     while cur_pid > 0 && step < 256 {
       if array_contains_int(runners, cur_pid) {
         store.touch_phone_grant(grant_id, now_ms)?
-        return Ok(())
+        return Ok(false)
       }
       for j in jobs {
         if j.pgid == cur_pgid && j.session_key == grant.session {
           store.touch_phone_grant(grant_id, now_ms)?
-          return Ok(())
+          return Ok(false)
         }
       }
       if cur_ppid <= 1 || cur_ppid == cur_pid { break }
@@ -219,7 +267,7 @@ pub fn gate_check(
     match os_proc_cwd(pid) {
       Ok(cwd) => if hd_cwd_inside(cwd.as_cstr(), own.as_cstr()) == 1 {
         store.touch_phone_grant(grant_id, now_ms)?
-        return Ok(())
+        return Ok(false)
       }
       Err(_) => ()
     }
@@ -264,4 +312,38 @@ pub fn phone_port_owner(
     }
   }
   Err("connection to granted phone port from unauthorized process or workspace")
+}
+
+fn admit_grant_door_holders(
+  cfg : DevicesConfig,
+  store : DevicesStore,
+  doors : Map[String, ActiveDoor],
+  grant_server_pids : Mutex[Map[String, Int]],
+  allow_station_closing : Bool,
+  now_ms : Int64,
+  grant_id : String,
+  expected_workspace : String,
+  runners_csv : String,
+  holders : Array[Int],
+) -> Result[host_runtime::CancelToken, String] {
+  let door = match doors.get(grant_id) {
+    Some(d) => d
+    None => return Err("this grant door is closed")
+  }
+  let ctx = GateContext::new(cfg.self_pid)
+  match store.get_phone_request(grant_id) {
+    Ok(Some(g)) => ctx.set_runners(g.session, parse_pid_csv(runners_csv))
+    Ok(None) => return Err("unknown grant")
+    Err(e) => return Err(e)
+  }
+  let spid_map = grant_server_pids.lock()
+  let extra_pid = spid_map.get(grant_id).unwrap_or(0)
+  grant_server_pids.unlock()
+  let is_internal = match gate_check_kind(store, ctx, grant_id, expected_workspace, holders, now_ms, extra_allowed_pid=extra_pid, allow_station_closing=allow_station_closing) {
+    Err(e) => return Err(e)
+    Ok(v) => v
+  }
+  let child_tok = host_runtime::CancelToken::new()
+  if is_internal { door.internal_tokens.push(child_tok) } else { door.tunnel_tokens.push(child_tok) }
+  Ok(child_tok)
 }

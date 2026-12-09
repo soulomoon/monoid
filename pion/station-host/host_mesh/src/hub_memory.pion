@@ -1,0 +1,326 @@
+import "base_codec"
+import "host_native"
+import "station_cloud"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+// HubMirror memory.* peer surface for MemorySync (station/src/mesh/hub-sync.ts `HubMirror.call` memory.*).
+// Keeps workspace memory state mirrored on `HubRuntime` and performs CAS `state.put` with `expectedSeq`.
+
+// Coalescing, strictly non-blocking wakeup latch for Hub memory changes (mirrors RosterLatch).
+// Deduplicates workspace notifications and never blocks the Plane thread.
+pub struct HubMemoryLatch {
+  pending : Mutex[Array[String]]
+  wake : Channel[Bool]
+  closed : AtomicInt
+}
+
+pub fn HubMemoryLatch::new() -> HubMemoryLatch {
+  HubMemoryLatch::{ pending: Mutex::new([]), wake: Channel::new(1), closed: AtomicInt::new(0) }
+}
+
+pub fn HubMemoryLatch::close(self : HubMemoryLatch) -> Unit {
+  if self.closed.fetch_add(1) == 0 {
+    self.wake.close()
+  }
+}
+
+pub fn HubMemoryLatch::notify(self : HubMemoryLatch, ws : String) -> Unit {
+  if self.closed.load() != 0 { return }
+  let list = self.pending.lock()
+  let was_empty = list.length() == 0
+  if !list.contains(ws) { list.push(ws) }
+  self.pending.set(list)
+  if was_empty { let _ = self.wake.send(true) }
+  self.pending.unlock()
+}
+
+pub fn HubMemoryLatch::wait(self : HubMemoryLatch) -> Option[Array[String]] {
+  match self.wake.recv() {
+    None => None
+    Some(_) => {
+      let list = self.pending.lock()
+      self.pending.set([])
+      self.pending.unlock()
+      if self.closed.load() != 0 { None } else { Some(list) }
+    }
+  }
+}
+
+pub fn HubMemoryLatch::wait_timeout(self : HubMemoryLatch, timeout_ms : Int64) -> Array[String] {
+  match self.wake.recv_timeout(timeout_ms) {
+    Ok(Some(_)) => {
+      let list = self.pending.lock()
+      self.pending.set([])
+      self.pending.unlock()
+      list
+    }
+    _ => []
+  }
+}
+
+pub struct HubMemoryBridge {
+  carried : Mutex[Array[String]]
+  watch : Mutex[Option[HubMemoryLatch]]
+}
+
+pub fn HubMemoryBridge::new() -> HubMemoryBridge {
+  HubMemoryBridge::{ carried: Mutex::new([]), watch: Mutex::new(None) }
+}
+
+pub fn hub_peer_id() -> String { station_mesh::HUB_PEER }
+
+pub fn PlaneInbox::hub_carries_ws(self : PlaneInbox, ws : String) -> Bool {
+  let list = self.busy.memory.carried.lock()
+  let found = list.contains(ws)
+  self.busy.memory.carried.unlock()
+  found
+}
+
+pub fn PlaneInbox::watch_hub_memory(self : PlaneInbox, latch : HubMemoryLatch) -> Unit {
+  let _ = self.busy.memory.watch.lock()
+  self.busy.memory.watch.set(Some(latch))
+  self.busy.memory.watch.unlock()
+}
+
+struct HubMemoryPutWait {
+  ws : String
+  answer : Reply
+  mut pending : Int
+}
+
+fn Plane::hub_sync_carried(self : Plane, secs : Int64) -> Bool {
+  let out : Array[String] = []
+  for ws in self.hub.announced {
+    if self.hub_carries(ws, secs) { out.push(ws) }
+  }
+  let prev = self.inbox.busy.memory.carried.lock()
+  let mut changed = prev.length() != out.length()
+  if !changed {
+    for i in 0..<out.length() {
+      if prev[i] != out[i] { changed = true; break }
+    }
+  }
+  if changed { self.inbox.busy.memory.carried.set(out) }
+  self.inbox.busy.memory.carried.unlock()
+  changed
+}
+
+fn Plane::hub_notify_memory(self : Plane, ws : String) -> Unit {
+  let latch = match self.inbox.busy.memory.watch.lock() { Some(l) => Some(l); None => None }
+  self.inbox.busy.memory.watch.unlock()
+  match latch { Some(l) => l.notify(ws); None => () }
+}
+
+fn Plane::hub_memory_call(
+  self : Plane,
+  ws : String,
+  method : String,
+  request : base_codec::Json,
+  answer : Reply,
+  now : Int64,
+  secs : Int64,
+) -> Bool {
+  let h = self.hub
+  if !self.hub_carries(ws, secs) || !h.machine.welcomed || !h.announced.contains(ws) {
+    answer.tell_unreached("the Hub is not connected")
+    return true
+  }
+  let prefix = ws + "\nmemory\n"
+  match method {
+    "memory.get" => {
+      let files : Array[(String, base_codec::Json)] = []
+      for map_key in h.memory_state.keys() {
+        if !map_key.starts_with(prefix) { continue }
+        let path = map_key.slice(prefix.length(), map_key.length())
+        match base_codec::json_get(h.memory_state[map_key], "rec") {
+          Some(rec) if rec is Obj(_) => files.push((path, rec))
+          _ => ()
+        }
+      }
+      answer.tell(Ok(PeerAnswer::of(base_codec::json_obj([
+        ("files", base_codec::json_obj(files)),
+        ("supports", base_codec::json_arr([base_codec::json_str("PROJECTS.jsonl")])),
+      ]), None)))
+      true
+    }
+    "memory.blobs" => {
+      let want : Map[String, Bool] = Map::new()
+      match base_codec::json_get(request, "hashes") {
+        Some(Arr(xs)) => { for x in xs { match x { Str(s) => want.set(s, true); _ => () } } }
+        _ => ()
+      }
+      let blobs : Array[(String, base_codec::Json)] = []
+      let seen : Map[String, Bool] = Map::new()
+      for map_key in h.memory_state.keys() {
+        if !map_key.starts_with(prefix) { continue }
+        let item = h.memory_state[map_key]
+        let hash = match base_codec::json_get(item, "rec") {
+          Some(rec) => station_common::json_str_field(rec, "hash").unwrap_or("")
+          None => ""
+        }
+        if hash != "" && want.contains(hash) && !seen.contains(hash) {
+          match station_common::json_str_field(item, "content") {
+            Some(c) => {
+              seen.set(hash, true)
+              blobs.push((hash, base_codec::json_str(c)))
+            }
+            None => ()
+          }
+        }
+      }
+      answer.tell(Ok(PeerAnswer::of(base_codec::json_obj([("blobs", base_codec::json_obj(blobs))]), None)))
+      true
+    }
+    "memory.put" => {
+      let to_put : Array[(String, String, base_codec::Json, Int64)] = []
+      let req_blobs = base_codec::json_get(request, "blobs").unwrap_or(base_codec::json_obj([]))
+      match base_codec::json_get(request, "files") {
+        Some(Obj(fs)) => {
+          for kv in fs {
+            let (path, rec) = kv
+            let map_key = prefix + path
+            let hash = station_common::json_str_field(rec, "hash").unwrap_or("")
+            let fields : Array[(String, base_codec::Json)] = [("rec", rec)]
+            if hash != "" {
+              match station_common::json_str_field(req_blobs, hash) {
+                Some(content) => fields.push(("content", base_codec::json_str(content)))
+                None => ()
+              }
+            }
+            let expected = h.state.get(map_key).unwrap_or(0L)
+            to_put.push((path, map_key, base_codec::json_obj(fields), expected))
+          }
+        }
+        _ => ()
+      }
+      if to_put.length() == 0 {
+        answer.tell(Ok(PeerAnswer::of(base_codec::json_obj([("taken", base_codec::json_bool(true))]), None)))
+        return true
+      }
+      if h.puts.length() + to_put.length() > 4096 {
+        answer.tell(Err("the Hub state put queue is full"))
+        return true
+      }
+      self.serial -= 1L
+      let ex_id = self.serial
+      let deadline = now + HUB_REQUEST_MS
+      h.memory_puts.set(ex_id, HubMemoryPutWait::{ ws, answer, pending: to_put.length() })
+      for item in to_put {
+        if !h.memory_puts.contains(ex_id) { break }
+        let (path, map_key, value, expected) = item
+        match self.hub_state_put_tracked(ws, "memory", path, value, deadline, ex_id, HubPutConfirm::MemConfirm(map_key, value), expected_seq=Some(expected)) {
+          Some(_) => ()
+          None => {
+            if h.memory_puts.contains(ex_id) {
+              let _ = h.memory_puts.remove(ex_id)
+              answer.tell_unreached("the Hub is not connected")
+            }
+            break
+          }
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+// Drives a real `Plane` in cross-package integration tests without fake HubMirror reimplementations.
+pub struct HubPlaneDriver {
+  plane : Plane
+}
+
+pub fn HubPlaneDriver::new(id : String, ws : String, data : String) -> HubPlaneDriver {
+  let fs = station_cloud::CloudFs::{
+    read_text: host_native::read_text_strict,
+    write_private_text: fn(p : String, text : String) -> Result[Unit, String] {
+      if station_sys::write_file_atomic(p, text.to_bytes()) { Ok(()) } else { Err("cannot write " + p) }
+    },
+    remove_file: host_native::remove_file_strict,
+    rename_file: fn(a : String, b : String) -> Result[Unit, String] {
+      if station_sys::rename(a, b) { Ok(()) } else { Err("cannot rename " + a) }
+    },
+    mkdir_p: fn(p : String) -> Result[Unit, String] {
+      if station_sys::mkdir_p(p) { Ok(()) } else { Err("cannot create " + p) }
+    },
+    exists: fn(p : String) -> Bool { station_sys::lstat_raw_err(p).is_ok() },
+    with_lock: None,
+  }
+  let store = station_cloud::CloudStore::open(data, fs)
+  store.peers_current = true
+  store.reached = true
+  let fl = FrontLink::new(data + "/run/front.sock", 99)
+  let net = PeerTransport::{
+    endpoint: -1L, binding: 0L, bind_asked: 0L, bind_late: [], accepting: 0L, retry: 0L, bind_wait: 1000L,
+    active: Map::new(), waiting: Map::new(), sinks: [], spool_budget: SpoolBudget::new(),
+    data: spool_root(data), rig_ips: Map::new(), relay_sample: RelaySample::new(), outside: None, bus: PeerBus::new(), storms: StormsState::new(), pool: PeerPool::new(), accept_loop: station_accept_loop(), lan: MemberLan::new(),
+  }
+  let seed = Bytes::new(32)
+  let p = Plane::{
+    hub: HubRuntime::new(data, data + "/config.json", "", store.fs, 0L, dscp_env=None, idle_ms=1000L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: net, front: Some(fl), forwards: Forwards::new(), members: Members::new(), gate: Gate::new(),
+    inbox: PlaneInbox::new(),
+    client: station_cloud::PresenceClient::new(store, station_cloud::StationKey::{ seed, id }),
+    version: "test", serial: 0L, stale_open: false, opening: 0L, reading: 0L, sending: 0L,
+    queued: [], next: 0L, last: "", said: [], watchers: [], roster_latches: [], said_watchers: [],
+    synced_person_roots: Map::new(), person_lock_retries: station_cloud::PersonLockRetries::new(),
+    lock_sync: LockSyncState::new(), ways: station_mesh::WaysStore::new("", []), ways_sync: WaysSyncState::new(),
+    tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+  p.hub.handle = Some(1)
+  p.hub.sending = 1L
+  p.hub.settings = Some(station_mesh::HubSettings::{ url: "ws://127.0.0.1/v1/hub/ws", mode: "resident", token: None, fallback: false })
+  p.hub.workspaces = [ws]
+  p.hub.announced = [ws]
+  HubPlaneDriver::{ plane: p }
+}
+
+pub fn HubPlaneDriver::inbox(self : HubPlaneDriver) -> PlaneInbox { self.plane.inbox }
+
+pub fn HubPlaneDriver::welcome(self : HubPlaneDriver, now : Int64, secs : Int64) -> Unit {
+  self.plane.hub.machine.welcomed = true
+  self.plane.hub_input(station_mesh::HubInput::Welcome, now, secs)
+}
+
+pub fn HubPlaneDriver::deliver_frame(self : HubPlaneDriver, frame : base_codec::Json, now : Int64, secs : Int64) -> Unit {
+  self.plane.hub_peer_frame(frame, now, secs)
+}
+
+pub fn HubPlaneDriver::step_inbox(self : HubPlaneDriver, now : Int64, secs : Int64) -> Int {
+  let mut n = 0
+  while true {
+    match self.plane.inbox.input.recv_timeout(0L) {
+      Ok(Some(PlaneMessage::Ask(ws, peer, req, _, _, reply))) => {
+        n += 1
+        if !self.plane.hub_ask(ws, peer, decoded(req), None, reply, now, secs) {
+          reply.tell_unreached("not carried by hub")
+        }
+      }
+      Ok(Some(PlaneMessage::WatchRostersLatch(latch))) => {
+        n += 1
+        self.plane.roster_latches.push(latch)
+      }
+      Ok(Some(_)) => { n += 1 }
+      _ => break
+    }
+  }
+  n
+}
+
+pub fn HubPlaneDriver::drain_outbox(self : HubPlaneDriver) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let q = self.plane.hub.outbox
+  self.plane.hub.outbox = []
+  self.plane.hub.out_at = 0
+  self.plane.hub.out_bytes = 0
+  for item in q {
+    match item {
+      HubText(t) => out.push(decoded(t))
+      HubBinary(_) => ()
+    }
+  }
+  out
+}

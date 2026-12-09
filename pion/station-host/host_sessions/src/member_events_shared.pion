@@ -1,0 +1,711 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+
+// Shared chat list baseline, incremental diffing (`chat-shared` / `chat-shared-removed`),
+// workspace-move replay scoping, async WaitPool reads with baseline-race buffering, and
+// handover display-name preservation (`station/src/api/events.ts`).
+
+pub struct SharedOfDone {
+  pub seq : Int64
+  pub is_baseline : Bool
+  pub ok : Bool
+  pub body : String
+}
+
+struct SharedOfJob {
+  data : String
+  db_path : String
+  names : Array[(String, String)]
+  sessions : Array[String]
+  threads : Array[Int64]
+  whole : Bool
+  seq : Int64
+  is_baseline : Bool
+  box : host_runtime::Mailbox[Request]
+  reply : Channel[SharedOfDone]
+  cancel : host_runtime::CancelToken
+}
+
+fn SharedOfJob::deliver(self : SharedOfJob, done : SharedOfDone) -> Unit {
+  let _ = self.reply.send(
+    SharedOfDone::{
+      seq: done.seq,
+      is_baseline: done.is_baseline,
+      ok: done.ok,
+      body: own_str(done.body),
+    },
+  )
+  let _ = self.box.send(Request::SharedOfRead(done))
+  wake()
+}
+
+fn SharedOfJob::run(self : SharedOfJob, w : World) -> Unit {
+  self.execute(clock_now_ms(w))
+}
+
+fn SharedOfJob::execute(self : SharedOfJob, now_ms : Int64) -> Unit {
+  let db = match sql_db::Db::attach(self.db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => {
+      self.deliver(SharedOfDone::{ seq: self.seq, is_baseline: self.is_baseline, ok: false, body: e.message })
+      return
+    }
+  }
+  let names_map : Map[String, String] = Map::new()
+  for pair in self.names {
+    names_map.set(pair.0, pair.1)
+  }
+  let fields : Array[(String, base_codec::Json)] = if self.whole {
+    [("sessions", base_codec::json_null()), ("threads", base_codec::json_null())]
+  } else {
+    let sj : Array[base_codec::Json] = []
+    for s in self.sessions {
+      sj.push(base_codec::json_str(s))
+    }
+    let tj : Array[base_codec::Json] = []
+    for t in self.threads {
+      tj.push(base_codec::json_int64(t))
+    }
+    [("sessions", base_codec::json_arr(sj)), ("threads", base_codec::json_arr(tj))]
+  }
+  let rep = answer_read_at(db, self.data, names_map, "zh", "sharedOf", fields, now_ms, cancel=Some(self.cancel))
+  db.close()
+  let ok = rep.status == 200
+  self.deliver(SharedOfDone::{ seq: self.seq, is_baseline: self.is_baseline, ok, body: rep.body })
+}
+
+fn SharedOfJob::refuse(self : SharedOfJob) -> Unit {
+  self.deliver(SharedOfDone::{ seq: self.seq, is_baseline: self.is_baseline, ok: false, body: "station stopping" })
+}
+
+struct PendingLocalOpen {
+  query : String
+  last_id : Option[String]
+  out : host_runtime::Mailbox[String]
+  ch : Channel[Int64]
+}
+
+struct SharedEventsState {
+  mut told : Option[Map[String, String]]
+  mut reading : Bool
+  mut seq : Int64
+  mut pending_whole : Bool
+  pending_sessions : Array[String]
+  pending_threads : Array[Int64]
+  pending_opens : Array[host_mesh::MemberAsk]
+  pending_local_opens : Array[PendingLocalOpen]
+  mut pool : Option[WaitPool]
+  mut box : Option[host_runtime::Mailbox[Request]]
+  mut inflight_done : Option[Channel[SharedOfDone]]
+  mut inflight_cancel : Option[host_runtime::CancelToken]
+  names : Map[String, String]
+}
+
+fn SharedEventsState::new() -> SharedEventsState {
+  SharedEventsState::{
+    told: None,
+    reading: false,
+    seq: 0L,
+    pending_whole: false,
+    pending_sessions: [],
+    pending_threads: [],
+    pending_opens: [],
+    pending_local_opens: [],
+    pool: None,
+    box: None,
+    inflight_done: None,
+    inflight_cancel: None,
+    names: Map::new(),
+  }
+}
+
+fn MemberEvents::attach_pool(self : MemberEvents, pool : WaitPool, box : host_runtime::Mailbox[Request]) -> Unit {
+  self.shared.pool = Some(pool)
+  self.shared.box = Some(box)
+}
+
+fn shared_row_ws(row_json : String) -> base_codec::Json {
+  match base_codec::json_parse(row_json) {
+    Ok(j) => match base_codec::json_get(j, "ws") {
+      Some(base_codec::Json::Str(w)) => base_codec::json_str(w)
+      _ => base_codec::json_null()
+    }
+    Err(_) => base_codec::json_null()
+  }
+}
+
+fn shared_event_key(id : String, ws : base_codec::Json) -> String {
+  "chat-shared\u{0}" + id + "\u{0}" + base_codec::json_stringify(ws)
+}
+
+fn load_handed_shared(handed : base_codec::Json, now : Int64) -> Option[Map[String, String]] {
+  let sh = match base_codec::json_get(handed, "shared") {
+    Some(base_codec::Json::Obj(f)) => base_codec::json_obj(f)
+    _ => return None
+  }
+  match base_codec::json_get(sh, "until") {
+    Some(base_codec::Json::Num(u, _)) => {
+      if now > u.to_int64() {
+        return None
+      }
+    }
+    Some(base_codec::Json::Null) | None => ()
+    _ => return None
+  }
+  let rows = match base_codec::json_get(sh, "rows") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return None
+  }
+  let map : Map[String, String] = Map::new()
+  for pair in rows {
+    match pair {
+      base_codec::Json::Arr(items) if items.length() >= 2 => {
+        match (items[0], items[1]) {
+          (base_codec::Json::Str(id), base_codec::Json::Str(text)) => map.set(id, text)
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  Some(map)
+}
+
+fn load_handed_names(handed : base_codec::Json, names : Map[String, String]) -> Unit {
+  let pairs = match base_codec::json_get(handed, "names") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return
+  }
+  for pair in pairs {
+    match pair {
+      base_codec::Json::Arr(items) if items.length() >= 2 => {
+        match (items[0], items[1]) {
+          (base_codec::Json::Str(email), base_codec::Json::Str(name)) if !names.contains(email) => {
+            names.set(email, name)
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn encode_handed_names(names : Map[String, String]) -> Option[base_codec::Json] {
+  if names.length() == 0 {
+    return None
+  }
+  let keys = names.keys()
+  keys.sort()
+  let out : Array[base_codec::Json] = []
+  for k in keys {
+    match names.get(k) {
+      Some(v) => out.push(base_codec::json_arr([base_codec::json_str(k), base_codec::json_str(v)]))
+      None => ()
+    }
+  }
+  Some(base_codec::json_arr(out))
+}
+
+fn encode_handed_shared(shared_told : Map[String, String], until : Int64) -> base_codec::Json {
+  let keys = shared_told.keys()
+  keys.sort()
+  let rows : Array[base_codec::Json] = []
+  for k in keys {
+    match shared_told.get(k) {
+      Some(v) => rows.push(base_codec::json_arr([base_codec::json_str(k), base_codec::json_str(v)]))
+      None => ()
+    }
+  }
+  base_codec::json_obj([
+    ("rows", base_codec::json_arr(rows)),
+    ("until", base_codec::json_int64(until)),
+  ])
+}
+
+fn MemberEvents::clear_shared_pending(self : MemberEvents) -> Unit {
+  self.shared.pending_whole = false
+  self.shared.pending_sessions.clear()
+  self.shared.pending_threads.clear()
+}
+
+fn MemberEvents::shared_has_pending(self : MemberEvents) -> Bool {
+  self.shared.pending_whole || self.shared.pending_sessions.length() > 0 || self.shared.pending_threads.length() > 0
+}
+
+fn MemberEvents::shared_listening(self : MemberEvents) -> Bool {
+  self.clients.length() > 0 || self.local_clients.length() > 0 || self.listened > 0L || self.shared.pending_opens.length() > 0 || self.shared.pending_local_opens.length() > 0
+}
+
+fn MemberEvents::shared_has_work(self : MemberEvents) -> Bool {
+  self.shared.pool.is_some() && self.shared.told.is_some() && !self.shared.reading && self.shared_has_pending() && self.shared_listening()
+}
+
+fn MemberEvents::queue_shared_dirty(self : MemberEvents, sessions : Array[String], threads : Array[Int64], whole : Bool) -> Unit {
+  if whole {
+    self.shared.pending_whole = true
+  }
+  for s in sessions {
+    if !self.shared.pending_sessions.contains(s) {
+      self.shared.pending_sessions.push(s)
+    }
+  }
+  for t in threads {
+    if !self.shared.pending_threads.contains(t) {
+      self.shared.pending_threads.push(t)
+    }
+  }
+}
+
+// Drains pending and in-flight off-actor `SharedOfJob` completions before `hand_over()`
+// snapshots `run/events.json` (matching Node `events.handOver()` draining `this.reading`/`this.flushing`).
+// Waits on the per-job `reply` channel rather than the actor `Mailbox`, which is already closed on Stop,
+// and uses the job's own bounded `CancelToken` so graceful stop settles the snapshot instead of aborting it.
+// Bounded by `limit_ms`; if draining times out or fails, the token is cancelled and `hand_over()` fails closed.
+fn MemberEvents::drain_shared_for_handover(
+  self : MemberEvents,
+  limit_ms : Int64 = 2000L,
+) -> Unit {
+  self.drain_pending_opens_503()
+  let deadline = events_now() + limit_ms
+  while true {
+    if !self.shared.reading {
+      if self.shared_has_work() {
+        self.flush_shared()
+      }
+      if !self.shared.reading {
+        break
+      }
+    }
+    let ch = match self.shared.inflight_done {
+      Some(c) => c
+      None => break
+    }
+    let rem = deadline - events_now()
+    if rem <= 0L {
+      match self.shared.inflight_cancel {
+        Some(c) => host_runtime::cancel(c)
+        None => ()
+      }
+      break
+    }
+    match ch.recv_timeout(rem) {
+      Ok(Some(done)) =>
+      self.shared_read_done(done, fn(_) { None }, fn(_) { () })
+      Ok(None) | Err(_) => {
+        match self.shared.inflight_cancel {
+          Some(c) => host_runtime::cancel(c)
+          None => ()
+        }
+        break
+      }
+    }
+  }
+}
+
+fn MemberEvents::drain_pending_opens_503(self : MemberEvents) -> Unit {
+  for ask in self.shared.pending_opens {
+    ask.answer(503, "application/json", "{\"error\":\"the chat list could not be read; try again shortly\"}")
+  }
+  self.shared.pending_opens.clear()
+  for loc in self.shared.pending_local_opens {
+    let _ = loc.ch.send(0L)
+  }
+  self.shared.pending_local_opens.clear()
+}
+
+fn MemberEvents::reset_shared(self : MemberEvents) -> Unit {
+  self.shared.told = None
+  self.shared.reading = false
+  match self.shared.inflight_cancel { Some(c) => host_runtime::cancel(c); None => () }
+  self.shared.inflight_cancel = None
+  self.shared.inflight_done = None
+  self.shared.seq += 1L
+  self.clear_shared_pending()
+  self.drain_pending_opens_503()
+}
+
+fn MemberEvents::open_local_async(
+  self : MemberEvents,
+  query : String,
+  last_id : Option[String],
+  out : host_runtime::Mailbox[String],
+  ch : Channel[Int64],
+) -> Unit {
+  if self.shared.told.is_some() {
+    let _ = ch.send(self.open_local(query, last_id, out, had_shared=true))
+    return
+  }
+  self.shared.pending_local_opens.push(PendingLocalOpen::{ query, last_id, out, ch })
+  if !self.shared.reading {
+    if !self.submit_shared_job([], [], true, true) {
+      let _ = self.shared.pending_local_opens.pop()
+      let _ = ch.send(0L)
+    }
+  }
+}
+
+fn MemberEvents::fail_shared(self : MemberEvents) -> Unit {
+  self.reset_shared()
+  self.log.clear()
+  for token in self.clients.keys() {
+    let _ = self.clients[token].ask.more("", true)
+  }
+  self.clients.clear()
+  for token in self.local_clients.keys() {
+    self.local_clients[token].out.stop()
+  }
+  self.local_clients.clear()
+  self.listened = 0L
+}
+
+fn MemberEvents::submit_shared_job(
+  self : MemberEvents,
+  sessions : Array[String],
+  threads : Array[Int64],
+  whole : Bool,
+  is_baseline : Bool,
+) -> Bool {
+  let (pool, box) = match (self.shared.pool, self.shared.box) {
+    (Some(p), Some(b)) => (p, b)
+    _ => return false
+  }
+  self.shared.seq += 1L
+  let seq = self.shared.seq
+  let names_copy : Array[(String, String)] = []
+  for k in self.shared.names.keys() {
+    match self.shared.names.get(k) {
+      Some(v) => names_copy.push((own_str(k), own_str(v)))
+      None => ()
+    }
+  }
+  let s_copy : Array[String] = []
+  for s in sessions {
+    s_copy.push(own_str(s))
+  }
+  let t_copy : Array[Int64] = []
+  for t in threads {
+    t_copy.push(t)
+  }
+  let reply : Channel[SharedOfDone] = Channel::new(1)
+  let cancel = host_runtime::CancelToken::new()
+  let job = Job::SharedOf(SharedOfJob::{
+    data: own_str(self.data),
+    db_path: own_str(self.data + "/stillfail.db"),
+    names: names_copy,
+    sessions: s_copy,
+    threads: t_copy,
+    whole,
+    seq,
+    is_baseline,
+    box,
+    reply,
+    cancel,
+  })
+  if pool.submit(job) {
+    self.shared.reading = true
+    self.shared.inflight_done = Some(reply)
+    self.shared.inflight_cancel = Some(cancel)
+    true
+  } else {
+    false
+  }
+}
+
+// Dispatches at most one coalesced async `SharedOfJob` per actor round onto `WaitPool`.
+fn MemberEvents::flush_shared(self : MemberEvents) -> Unit {
+  if !self.shared_has_work() {
+    return
+  }
+  let p_whole = self.shared.pending_whole
+  let p_sessions : Array[String] = []
+  for s in self.shared.pending_sessions {
+    p_sessions.push(s)
+  }
+  let p_threads : Array[Int64] = []
+  for t in self.shared.pending_threads {
+    p_threads.push(t)
+  }
+  self.clear_shared_pending()
+  if !self.submit_shared_job(p_sessions, p_threads, p_whole, false) {
+    // Pool full or stopping: fail closed so no client misses a shared update.
+    self.fail_shared()
+  }
+}
+
+fn MemberEvents::apply_shared_baseline(self : MemberEvents, read_json : base_codec::Json) -> Map[String, String] {
+  let map : Map[String, String] = Map::new()
+  match base_codec::json_get(read_json, "rows") {
+    Some(base_codec::Json::Arr(rows)) => {
+      for row in rows {
+        let id = field(row, "id")
+        map.set(id, base_codec::json_stringify(row))
+      }
+    }
+    _ => ()
+  }
+  self.shared.told = Some(map)
+  map
+}
+
+fn MemberEvents::apply_shared_diff(self : MemberEvents, read_json : base_codec::Json) -> Unit {
+  let told = match self.shared.told {
+    Some(m) => m
+    None => return
+  }
+  let rows = match base_codec::json_get(read_json, "rows") {
+    Some(base_codec::Json::Arr(rs)) => rs
+    _ => []
+  }
+  let now_map : Map[String, String] = Map::new()
+  for row in rows {
+    let id = field(row, "id")
+    now_map.set(id, base_codec::json_stringify(row))
+  }
+  for row in rows {
+    let id = field(row, "id")
+    let serialized = match now_map.get(id) {
+      Some(s) => s
+      None => continue
+    }
+    match told.get(id) {
+      Some(prev) if prev == serialized => continue
+      Some(prev) => {
+        let ws = match base_codec::json_get(row, "ws") {
+          Some(base_codec::Json::Str(w)) => base_codec::json_str(w)
+          _ => base_codec::json_null()
+        }
+        let old_ws = shared_row_ws(prev)
+        if base_codec::json_stringify(old_ws) != base_codec::json_stringify(ws) {
+          self.tell(
+            "chat-shared-removed",
+            base_codec::json_obj([("id", base_codec::json_str(id))]),
+            base_codec::json_obj([("sees", base_codec::json_obj([("ws", old_ws)]))]),
+            Some(shared_event_key(id, old_ws)),
+          )
+        }
+        told.set(id, serialized)
+        self.tell(
+          "chat-shared",
+          row,
+          base_codec::json_obj([("sees", base_codec::json_obj([("ws", ws)]))]),
+          Some(shared_event_key(id, ws)),
+        )
+      }
+      None => {
+        let ws = match base_codec::json_get(row, "ws") {
+          Some(base_codec::Json::Str(w)) => base_codec::json_str(w)
+          _ => base_codec::json_null()
+        }
+        told.set(id, serialized)
+        self.tell(
+          "chat-shared",
+          row,
+          base_codec::json_obj([("sees", base_codec::json_obj([("ws", ws)]))]),
+          Some(shared_event_key(id, ws)),
+        )
+      }
+    }
+  }
+  let gone : Array[String] = []
+  match base_codec::json_get(read_json, "scope") {
+    Some(base_codec::Json::Arr(ids)) => {
+      for item in ids {
+        match item {
+          base_codec::Json::Str(id) if !now_map.contains(id) && told.contains(id) && !gone.contains(id) => gone.push(id)
+          _ => ()
+        }
+      }
+    }
+    _ => {
+      for id in told.keys() {
+        if !now_map.contains(id) {
+          gone.push(id)
+        }
+      }
+    }
+  }
+  for id in gone {
+    let old_ws = match told.get(id) {
+      Some(prev) => shared_row_ws(prev)
+      None => base_codec::json_null()
+    }
+    let _ = told.remove(id)
+    self.tell(
+      "chat-shared-removed",
+      base_codec::json_obj([("id", base_codec::json_str(id))]),
+      base_codec::json_obj([("sees", base_codec::json_obj([("ws", old_ws)]))]),
+      Some(shared_event_key(id, old_ws)),
+    )
+  }
+}
+
+// Handles an off-actor `SharedOfJob` completion back on the sessions actor.
+fn MemberEvents::shared_read_done(
+  self : MemberEvents,
+  done : SharedOfDone,
+  overview_of : (host_mesh::Viewer) -> Option[String],
+  on_opened : (Int64) -> Unit,
+  live_host : Option[station_sessions_host::LiveHost] = None,
+) -> Unit {
+  if done.seq != self.shared.seq {
+    return
+  }
+  self.shared.reading = false
+  self.shared.inflight_done = None
+  self.shared.inflight_cancel = None
+  if !done.ok {
+    self.fail_shared()
+    return
+  }
+  let read_json = match base_codec::json_parse(done.body) {
+    Ok(j) => j
+    Err(_) => {
+      self.fail_shared()
+      return
+    }
+  }
+  if done.is_baseline {
+    let _ = self.apply_shared_baseline(read_json)
+    let waiting : Array[host_mesh::MemberAsk] = []
+    for ask in self.shared.pending_opens {
+      waiting.push(ask)
+    }
+    self.shared.pending_opens.clear()
+    for ask in waiting {
+      if self.open_ready(ask, false, overview_of, live_host=live_host) {
+        on_opened(ask.token())
+      }
+    }
+    let waiting_local : Array[PendingLocalOpen] = []
+    for loc in self.shared.pending_local_opens {
+      waiting_local.push(loc)
+    }
+    self.shared.pending_local_opens.clear()
+    for loc in waiting_local {
+      let _ = loc.ch.send(self.open_local(loc.query, loc.last_id, loc.out, had_shared=false))
+    }
+    // Changes that arrived while the initial baseline read was in flight flush immediately.
+    self.flush_shared()
+  } else {
+    self.apply_shared_diff(read_json)
+    self.flush_shared()
+  }
+}
+
+// What the sessions program says changed in the store (store/rows.ts `StoreChange`), told as Node's streams tell it
+// where it needs nothing read; `sharedOf` diffs are coalesced per actor round and run off-actor on `WaitPool`.
+fn MemberEvents::changed(self : MemberEvents, rows : Array[base_codec::Json]) -> Unit {
+  if rows.length() > 0 {
+    self.notify_status()
+  }
+  let str = fn(j : base_codec::Json, k : String) -> base_codec::Json { base_codec::json_get(j, k).unwrap_or(base_codec::json_null()) }
+  let sees = fn(k : String, v : base_codec::Json) -> base_codec::Json { base_codec::json_obj([("sees", base_codec::json_obj([(k, v)]))]) }
+  let sessions : Array[String] = []
+  let threads : Array[Int64] = []
+  let mut whole = false
+  for c in rows {
+    match base_codec::json_get(c, "type") {
+      Some(base_codec::Json::Str("session")) => {
+        let k = field(c, "key")
+        if k != "" {
+          match base_codec::json_get(c, "ws") {
+            Some(ws) => self.samples.session_ws.set(k, ws)
+            None => ()
+          }
+          if let Some(sp) = self.status_procs {
+            sp.note_session(k)
+          }
+          if !sessions.contains(k) {
+            sessions.push(k)
+          }
+        }
+        match base_codec::json_get(c, "pending") {
+          Some(p) => self.tell("session-pending", base_codec::json_obj([("key", str(c, "key")), ("pending", p)]), sees("session", str(c, "key")), None)
+          None => ()
+        }
+      }
+      Some(base_codec::Json::Str("resync")) => {
+        self.fail_shared()
+        return
+      }
+      Some(base_codec::Json::Str("sessionRemoved")) => {
+        let k = field(c, "key")
+        if k != "" {
+          let _ = self.samples.session_ws.remove(k)
+          if let Some(sp) = self.status_procs {
+            sp.note_session_removed(k)
+          }
+          if !sessions.contains(k) {
+            sessions.push(k)
+          }
+        }
+        self.tell("session-removed", base_codec::json_obj([("key", str(c, "key"))]), sees("ws", str(c, "ws")), Some("session\u{0}" + field(c, "key")))
+      }
+      Some(base_codec::Json::Str("thread")) => {
+        match base_codec::json_get(c, "id") {
+          Some(base_codec::Json::Num(n, _)) => {
+            let tid = n.to_int64()
+            if !threads.contains(tid) {
+              threads.push(tid)
+            }
+          }
+          _ => ()
+        }
+        self.tell("chat-changed", base_codec::json_obj([("thread", str(c, "id"))]), sees("thread", str(c, "id")), None)
+      }
+      Some(base_codec::Json::Str("threadRemoved")) => {
+        whole = true
+        self.tell("thread-removed", base_codec::json_obj([("id", str(c, "id"))]), sees("ws", str(c, "ws")), None)
+      }
+      Some(base_codec::Json::Str("moved")) => {
+        let _ = self.samples.session_ws.remove(field(c, "key"))
+        whole = true
+        self.tell("chat-moved", base_codec::json_obj([("session", str(c, "key")), ("station", str(c, "station")), ("thread", str(c, "thread")), ("there", str(c, "there"))]), sees("ws", str(c, "ws")), None)
+      }
+      Some(base_codec::Json::Str("read")) => self.tell("read", base_codec::json_obj([("viewer", str(c, "viewer")), ("thread", str(c, "thread")), ("n", str(c, "n"))]), base_codec::json_obj([("email", str(c, "viewer")), ("sees", base_codec::json_obj([("thread", str(c, "thread"))]))]), None)
+      Some(base_codec::Json::Str("hidden")) => self.tell("hidden", base_codec::json_obj([("thread", str(c, "thread")), ("hidden", str(c, "hidden"))]), base_codec::json_obj([("email", str(c, "viewer")), ("sees", base_codec::json_obj([("thread", str(c, "thread"))]))]), None)
+      Some(base_codec::Json::Str("muted")) => self.tell("muted", base_codec::json_obj([("thread", str(c, "thread")), ("muted", str(c, "muted"))]), base_codec::json_obj([("email", str(c, "viewer")), ("sees", base_codec::json_obj([("thread", str(c, "thread"))]))]), None)
+      Some(base_codec::Json::Str("pins")) => match base_codec::json_get(c, "session") {
+        Some(sess) => self.tell("pin", base_codec::json_obj([("session", sess), ("at", str(c, "at"))]), base_codec::json_obj([("email", str(c, "viewer"))]), None)
+        None => ()
+      }
+      Some(base_codec::Json::Str("dismissed")) => {
+        match base_codec::json_get(c, "card") {
+          Some(card) => self.tell("dismiss", card, base_codec::json_obj([("email", str(c, "viewer")), ("sees", base_codec::json_obj([("thread", str(card, "thread"))]))]), None)
+          None => ()
+        }
+        match base_codec::json_get(c, "kept") {
+          Some(kept) => self.tell("kept", kept, base_codec::json_obj([("email", str(c, "viewer")), ("sees", base_codec::json_obj([("thread", str(kept, "thread"))]))]), None)
+          None => ()
+        }
+      }
+      Some(base_codec::Json::Str("chatMark")) => {
+        let mark_fields : Array[(String, base_codec::Json)] = []
+        match c {
+          base_codec::Json::Obj(fs) => {
+            for kv in fs {
+              if kv.0 != "type" {
+                mark_fields.push(kv)
+              }
+            }
+          }
+          _ => ()
+        }
+        let target = match base_codec::json_get(c, "thread") {
+          Some(base_codec::Json::Num(n, _)) => sees("thread", sql_db::int64_to_json(n.to_int64()))
+          _ => sees("session", str(c, "session"))
+        }
+        self.tell("chat-mark", base_codec::json_obj(mark_fields), target, None)
+      }
+      Some(base_codec::Json::Str("jobRemoved")) => self.tell("job-removed", base_codec::json_obj([("id", str(c, "id")), ("session", str(c, "session"))]), sees("session", str(c, "session")), Some("job\u{0}" + field(c, "id")))
+      _ => ()
+    }
+  }
+  if (whole || sessions.length() > 0 || threads.length() > 0) && (self.shared.told.is_some() || self.shared.reading) {
+    self.queue_shared_dirty(sessions, threads, whole)
+  }
+}

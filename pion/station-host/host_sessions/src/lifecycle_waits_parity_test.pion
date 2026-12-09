@@ -1,0 +1,316 @@
+// Non-blocking WaitPool parity tests for `station/test/lifecycle-waits.test.ts`:
+// Verifies that continuing a machine's Claude Code / Codex session (`MachineDoor` -> `WaitPool`)
+// and deleting a session across all 4 entrypoints (local, member, lease-held deferred, full-pool 503)
+// perform zero recursive filesystem discovery/copying/removal on the sessions actor thread,
+// bind async completion to an operation id (preventing duplicate-DELETE closing races),
+// clean up station-owned Claude & Codex exclusive copies while preserving shared copies,
+// TOCTOU re-referenced copies, and external originals, and keep other sessions responsive.
+
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn lw_temp_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-lw-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn lw_rm(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn lw_read(path : String) -> String {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => b.to_string()
+    Err(_) => panic("failed to read " + path)
+  }
+}
+
+fn lw_insert_session(db : sql_db::Db, key : String, rt : String, ws : String, cwd : String, sid : String) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,cwd,token,runtime_session_id,running,created_at,last_active_at) VALUES(?1,'local',?1,?2,'cc',?3,?4,?1,?5,0,1,1)",
+      [base_codec::json_str(key), base_codec::json_str(rt), base_codec::json_str(ws), base_codec::json_str(cwd), base_codec::json_str(sid)],
+    ).is_ok(),
+    "insert session " + key,
+  )
+}
+
+fn lw_mk_room(dir : String, name : String) -> String {
+  let ws = dir + "/sessions/chat/" + name + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws + "/nested"), "mkdir " + ws)
+  debug_assert(station_sys::write_file_atomic(ws + "/nested/file.txt", "hello".to_bytes()), "write " + ws)
+  ws
+}
+
+test "parity(lifecycle-waits): continueMachineSession and local delete offload copy and Claude+Codex exclusive cleanup to WaitPool" {
+  let dir = lw_temp_dir("claude-codex")
+  let root = dir + "/machine"
+  let project = root + "/app"
+  let claude_root = root + "/claude/projects"
+  let codex_root = root + "/codex/sessions"
+  let claude_dir = claude_root + "/-app"
+  let codex_dir = codex_root + "/2026/09/02"
+  debug_assert(station_sys::mkdir_p(project) && station_sys::mkdir_p(claude_dir) && station_sys::mkdir_p(codex_dir), "mkdir machine dirs")
+
+  let claude_id = "11111111-aaaa-bbbb-cccc-000000000001"
+  let claude_path = claude_dir + "/" + claude_id + ".jsonl"
+  let claude_body =
+  "{\"type\":\"user\",\"cwd\":\"" + project + "\",\"timestamp\":\"2026-09-01T00:00:02.000Z\",\"message\":{\"content\":\"fix the build\"}}\n" +
+  "{\"type\":\"assistant\",\"cwd\":\"" + project + "\",\"timestamp\":\"2026-09-01T00:00:03.000Z\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"make\"}}]}}\n" +
+  "{\"type\":\"user\",\"cwd\":\"" + project + "\",\"timestamp\":\"2026-09-01T00:00:04.000Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n" +
+  "{\"type\":\"assistant\",\"cwd\":\"" + project + "\",\"timestamp\":\"2026-09-01T00:00:06.000Z\",\"message\":{\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"Fixed.\"}]}}\n"
+  debug_assert(station_sys::write_file_atomic(claude_path, claude_body.to_bytes()), "write claude transcript")
+
+  let codex_id = "22222222-aaaa-bbbb-cccc-000000000001"
+  let codex_path1 = codex_dir + "/rollout-2026-09-02T00-00-00-" + codex_id + ".jsonl"
+  let codex_path2 = codex_dir + "/rollout-2026-09-02T01-00-00-" + codex_id + ".jsonl"
+  let codex_body1 =
+  "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" + codex_id + "\",\"cwd\":\"" + project + "\"}}\n" +
+  "{\"type\":\"response_item\",\"timestamp\":\"2026-09-02T00:00:01.000Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"add a test\"}]}}\n" +
+  "{\"type\":\"response_item\",\"timestamp\":\"2026-09-02T00:00:03.000Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Added.\"}]}}\n"
+  let codex_body2 = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" + codex_id + "\",\"cwd\":\"" + project + "\"}}\n"
+  debug_assert(station_sys::write_file_atomic(codex_path1, codex_body1.to_bytes()), "write codex rollout 1")
+  debug_assert(station_sys::write_file_atomic(codex_path2, codex_body2.to_bytes()), "write codex rollout 2")
+
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+
+  let roots_json = base_codec::json_stringify(base_codec::json_obj([
+    ("roots", base_codec::json_obj([
+      ("claude", base_codec::json_str(claude_root)),
+      ("codex", base_codec::json_str(codex_root)),
+    ])),
+  ]))
+  let cases = [
+    ("claude", claude_id, claude_path, claude_body, dir + "/transcripts/claude/-app/" + claude_id + ".jsonl"),
+    ("codex", codex_id, codex_path1, codex_body1, dir + "/transcripts/codex/2026/09/02/rollout-2026-09-02T00-00-00-" + codex_id + ".jsonl"),
+  ]
+  for c in cases {
+    let (rt, sid, src_path, src_body, expected_copy) = c
+    let pool = WaitPool::new(1, 8)
+    let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+    let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+    let stop = host_runtime::CancelToken::new()
+    let found = MachineFound::{ runtime: rt, id: sid, cwd: project, title: Some("title"), model: None, path: src_path }
+
+    // 1. Transcript copy runs strictly off-actor on WaitPool (zero sync copy on actor thread).
+    let submitted = pool.submit(Job::MachineAsked(MemberMachine::{
+      data: dir,
+      lang: "en",
+      roots: roots_json,
+      step: MachineStep::Copied(1L, MachineGoOn::BroughtHere(found, "cc", dir + "/profiles/cc", None, None, None)),
+      box: box,
+      stop: stop,
+    }))
+    debug_assert(submitted, "submit MachineAsked for " + rt)
+    debug_assert(station_sys::lstat_raw(expected_copy).is_none(), "transcript must not be copied before WaitPool runs for " + rt)
+    match pool.queue.try_recv() {
+      Ok(Some(Job::MachineAsked(job))) => {
+        match copy_transcript(job.roots, found, dir + "/transcripts/" + rt, stop) {
+          Ok(copy_path) => debug_assert(copy_path == expected_copy, "copy path for " + rt)
+          Err(e) => panic("copy_transcript failed for " + rt + ": " + e)
+        }
+      }
+      _ => panic("expected Job::MachineAsked in WaitPool for " + rt)
+    }
+    debug_assert(lw_read(expected_copy) == src_body, "copied transcript matches source for " + rt)
+    let codex_copy2 = dir + "/transcripts/codex/2026/09/02/rollout-2026-09-02T01-00-00-" + codex_id + ".jsonl"
+    if rt == "codex" {
+      debug_assert(station_sys::lstat_raw(codex_copy2).is_some(), "codex second rollout must be copied too")
+    }
+
+    // 2. Local delete offloads workspace AND exclusive station-owned Claude+Codex transcript cleanup
+    //    to WaitPool, while leaving the machine's original transcripts untouched.
+    let key = "chat:lw-" + rt
+    let ws_dir = lw_mk_room(dir, rt + "-room")
+    lw_insert_session(db, key, rt, ws_dir, project, sid)
+    let other_key = "chat:other-" + rt
+    lw_insert_session(db, other_key, rt, lw_mk_room(dir, rt + "-other"), project, "other-" + sid)
+
+    let owner = wt_test_owner(dir)
+    owner.failover.waits = Some(pool)
+    let jobs = abp_jobs(dir)
+    let done_ch : Channel[host_http::Reply] = Channel::new(1)
+    let immediate = delete_local_session_deferred_at(None, 1000L, db, jobs, owner, key, None, None, None, host_http::Pending::waiting(done_ch), waits=Some(pool))
+    debug_assert(immediate.is_none(), "DeleteSession with WaitPool must defer recursive FS deletion off-actor for " + rt)
+    debug_assert(db.first("SELECT key FROM sessions WHERE key=?1", [base_codec::json_str(key)]).unwrap_or(None).is_none(), "session row deleted on actor")
+    // Zero sync FS on actor: workspace AND exclusive station-owned transcripts still exist until WaitPool runs.
+    debug_assert(station_sys::lstat_raw(ws_dir).is_some(), "workspace must not be synchronously deleted on actor thread for " + rt)
+    debug_assert(station_sys::lstat_raw(expected_copy).is_some(), "exclusive station copy must not be synchronously deleted on actor for " + rt)
+
+    // Another session remains immediately responsive while delete is pending on WaitPool.
+    debug_assert(owner.rooms.start(other_key, false), "other session must stay responsive during pending delete")
+    owner.rooms.end(other_key)
+
+    // Duplicate concurrent DELETE on the same key joins waiters and MUST NOT clear `closing` prematurely.
+    let dup_ch : Channel[host_http::Reply] = Channel::new(1)
+    let dup_imm = delete_local_session_deferred_at(None, 1001L, db, jobs, owner, key, None, None, None, host_http::Pending::waiting(dup_ch), waits=Some(pool))
+    debug_assert(dup_imm.is_none(), "duplicate DELETE must wait on in-flight delete, never reply 404 or clear closing")
+    debug_assert(!owner.rooms.start(key, false), "closing must remain set after duplicate DELETE")
+
+    match pool.queue.try_recv() {
+      Ok(Some(Job::DeleteSessionFiles(del_job))) => del_job.run()
+      _ => panic("expected Job::DeleteSessionFiles in WaitPool for " + rt)
+    }
+    debug_assert(station_sys::lstat_raw(ws_dir).is_none(), "workspace must be gone after WaitPool finishes for " + rt)
+    debug_assert(station_sys::lstat_raw(expected_copy).is_none(), "exclusive station transcript copy must be cleaned up for " + rt)
+    if rt == "codex" {
+      debug_assert(station_sys::lstat_raw(codex_copy2).is_none(), "exclusive codex second rollout copy must be cleaned up too")
+    }
+    debug_assert(station_sys::lstat_raw(src_path).is_some(), "machine original transcript must stay untouched for " + rt)
+
+    match owner.box.try_recv() {
+      Ok(Some(Request::DeleteSessionDone(op_id, done_key, rep))) => {
+        debug_assert(done_key == key && rep.status == 200 && rep.body.contains("\"deleted\""), "DeleteSessionDone reply=" + rep.body)
+        // Stale/wrong op_id must be ignored without clearing closing or answering waiters.
+        finish_delete_session_done(owner, op_id + 999L, done_key, said(500, "stale"))
+        debug_assert(!owner.rooms.start(key, false), "stale op_id must not clear closing")
+        // Matching op_id clears closing and answers BOTH original and duplicate waiters.
+        finish_delete_session_done(owner, op_id, done_key, rep)
+        debug_assert(owner.rooms.start(key, false), "matching op_id must release closing")
+        owner.rooms.end(key)
+      }
+      _ => panic("expected Request::DeleteSessionDone for " + rt)
+    }
+    match done_ch.try_recv() {
+      Ok(Some(rep)) => debug_assert(rep.status == 200 && rep.body.contains("\"deleted\""), "caller received 200 deleted")
+      _ => panic("expected caller reply for " + rt)
+    }
+    match dup_ch.try_recv() {
+      Ok(Some(rep)) => debug_assert(rep.status == 200 && rep.body.contains("\"deleted\""), "duplicate caller received 200 deleted")
+      _ => panic("expected duplicate caller reply for " + rt)
+    }
+  }
+  db.close()
+  lw_rm(dir)
+}
+
+test "parity(lifecycle-waits): member delete, lease-held deferred delete, full-pool 503, and shared/TOCTOU transcript preservation" {
+  let dir = lw_temp_dir("delete-entries")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  let jobs = abp_jobs(dir)
+
+  // 1. Full-pool 503: refuses BEFORE deleting DB row or touching workspace, and clears closing.
+  let full_pool = WaitPool::new(1, 0)
+  let owner_full = wt_test_owner(dir)
+  owner_full.failover.waits = Some(full_pool)
+  let k_full = "chat:lw-full"
+  let ws_full = lw_mk_room(dir, "full-room")
+  lw_insert_session(db, k_full, "claude", ws_full, ws_full, "sid-full")
+  let full_ch : Channel[host_http::Reply] = Channel::new(1)
+  match delete_local_session_deferred_at(None, 1000L, db, jobs, owner_full, k_full, None, None, None, host_http::Pending::waiting(full_ch), waits=Some(full_pool)) {
+    Some(r) => debug_assert(r.status == 503, "full pool must return 503, got " + r.status.to_string())
+    None => panic("full pool must refuse immediately with 503")
+  }
+  debug_assert(db.first("SELECT key FROM sessions WHERE key=?1", [base_codec::json_str(k_full)]).unwrap_or(None).is_some(), "full pool must NOT delete DB row")
+  debug_assert(station_sys::lstat_raw(ws_full).is_some(), "full pool must NOT delete workspace")
+  debug_assert(owner_full.rooms.start(k_full, false), "full pool must clear closing lock")
+  owner_full.rooms.end(k_full)
+
+  // 2. Lease-held deferred delete -> complete_pending_closes_at offloads to owner.failover.waits (never sync on actor).
+  let pool = WaitPool::new(1, 8)
+  let owner = wt_test_owner(dir)
+  owner.failover.waits = Some(pool)
+  let k_lease = "chat:lw-lease"
+  let ws_lease = lw_mk_room(dir, "lease-room")
+  lw_insert_session(db, k_lease, "codex", ws_lease, ws_lease, "sid-lease")
+  debug_assert(owner.rooms.start(k_lease, true), "acquire exclusive lease")
+  let lease_ch : Channel[host_http::Reply] = Channel::new(1)
+  let lease_imm = delete_local_session_deferred_at(None, 1100L, db, jobs, owner, k_lease, None, None, None, host_http::Pending::waiting(lease_ch), waits=Some(pool))
+  debug_assert(lease_imm.is_none(), "delete while lease held must defer")
+  debug_assert(db.first("SELECT key FROM sessions WHERE key=?1", [base_codec::json_str(k_lease)]).unwrap_or(None).is_some(), "DB row preserved while lease held")
+  owner.rooms.end(k_lease)
+  complete_pending_closes_at(None, 1101L, db, jobs, owner, k_lease, None, None, None)
+  // After lease ends, complete_pending_closes_at deleted DB row and queued WaitPool job without sync FS deletion!
+  debug_assert(db.first("SELECT key FROM sessions WHERE key=?1", [base_codec::json_str(k_lease)]).unwrap_or(None).is_none(), "DB row deleted after lease release")
+  debug_assert(station_sys::lstat_raw(ws_lease).is_some(), "complete_pending_closes_at must NOT synchronously delete workspace on actor")
+  match pool.queue.try_recv() {
+    Ok(Some(Job::DeleteSessionFiles(del_job))) => del_job.run()
+    _ => panic("expected Job::DeleteSessionFiles from complete_pending_closes_at")
+  }
+  debug_assert(station_sys::lstat_raw(ws_lease).is_none(), "workspace deleted after WaitPool finishes")
+  match owner.box.try_recv() {
+    Ok(Some(Request::DeleteSessionDone(op_id, done_key, rep))) => finish_delete_session_done(owner, op_id, done_key, rep)
+    _ => panic("expected Request::DeleteSessionDone for lease-deferred delete")
+  }
+  match lease_ch.try_recv() {
+    Ok(Some(rep)) => debug_assert(rep.status == 200, "lease waiter answered 200")
+    _ => panic("expected lease waiter reply")
+  }
+
+  // 3. Member delete (`CloseWaiter::Member`) offloads to WaitPool (never sync on actor).
+  let k_mem = "chat:lw-member"
+  let ws_mem = lw_mk_room(dir, "member-room")
+  lw_insert_session(db, k_mem, "claude", ws_mem, ws_mem, "sid-mem")
+  let mem_inbox = host_mesh::PlaneInbox::new()
+  let mem_viewer = host_mesh::Viewer::{
+    sub: "sub-lin",
+    email: "lin@example.com",
+    name: "Lin",
+    role: "owner",
+    workspace: "ws-1",
+    device: "dev-1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+  let mem_ask = host_mesh::MemberAsk::new(mem_viewer, "DELETE", "/sessions/" + k_mem, "{}", "", 901L, mem_inbox)
+  let mem_imm = delete_session_deferred_at(None, 1200L, db, jobs, owner, k_mem, None, None, None, CloseWaiter::Member(mem_ask), waits=Some(pool))
+  debug_assert(mem_imm.is_none(), "member delete must offload to WaitPool")
+  debug_assert(station_sys::lstat_raw(ws_mem).is_some(), "member delete must NOT synchronously delete workspace on actor")
+  match pool.queue.try_recv() {
+    Ok(Some(Job::DeleteSessionFiles(del_job))) => del_job.run()
+    _ => panic("expected Job::DeleteSessionFiles for member delete")
+  }
+  debug_assert(station_sys::lstat_raw(ws_mem).is_none(), "member workspace deleted after WaitPool")
+  match owner.box.try_recv() {
+    Ok(Some(Request::DeleteSessionDone(op_id, done_key, rep))) => finish_delete_session_done(owner, op_id, done_key, rep)
+    _ => panic("expected Request::DeleteSessionDone for member delete")
+  }
+  match mem_inbox.input.try_recv() {
+    Ok(Some(Told(tok, status, _, body))) => debug_assert(tok == 901L && status == 200 && body.contains("\"ok\":true"), "member ask answered 200")
+    _ => panic("expected member reply")
+  }
+
+  // 4. Shared transcript and TOCTOU re-referenced transcript are BOTH preserved!
+  let shared_sid = "33333333-aaaa-bbbb-cccc-000000000001"
+  let toctou_sid = "44444444-aaaa-bbbb-cccc-000000000001"
+  let codex_dir = dir + "/transcripts/codex/2026/09/03"
+  debug_assert(station_sys::mkdir_p(codex_dir), "mkdir codex transcripts")
+  let shared_file = codex_dir + "/rollout-2026-09-03T00-00-00-" + shared_sid + ".jsonl"
+  let toctou_file = codex_dir + "/rollout-2026-09-03T00-00-00-" + toctou_sid + ".jsonl"
+  debug_assert(station_sys::write_file_atomic(shared_file, "{}\n".to_bytes()), "write shared")
+  debug_assert(station_sys::write_file_atomic(toctou_file, "{}\n".to_bytes()), "write toctou")
+
+  let ws_s1 = lw_mk_room(dir, "shared-1")
+  let ws_s2 = lw_mk_room(dir, "shared-2")
+  lw_insert_session(db, "chat:shared-1", "codex", ws_s1, ws_s1, shared_sid)
+  lw_insert_session(db, "chat:shared-2", "codex", ws_s2, ws_s2, shared_sid)
+  let s1_ch : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(delete_local_session_deferred_at(None, 1300L, db, jobs, owner, "chat:shared-1", None, None, None, host_http::Pending::waiting(s1_ch), waits=Some(pool)).is_none(), "shared-1 deferred")
+  match pool.queue.try_recv() { Ok(Some(Job::DeleteSessionFiles(j))) => j.run(); _ => panic("expected shared-1 job") }
+  match owner.box.try_recv() { Ok(Some(Request::DeleteSessionDone(op, k, r))) => finish_delete_session_done(owner, op, k, r); _ => panic("expected done") }
+  debug_assert(station_sys::lstat_raw(shared_file).is_some(), "shared codex copy must be preserved while chat:shared-2 references it")
+
+  let ws_t1 = lw_mk_room(dir, "toctou-1")
+  lw_insert_session(db, "chat:toctou-1", "codex", ws_t1, ws_t1, toctou_sid)
+  let t1_ch : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(delete_local_session_deferred_at(None, 1400L, db, jobs, owner, "chat:toctou-1", None, None, None, host_http::Pending::waiting(t1_ch), waits=Some(pool)).is_none(), "toctou-1 deferred")
+  // Simulate concurrent session created referencing `toctou_sid` AFTER DB delete, BEFORE worker runs!
+  lw_insert_session(db, "chat:toctou-2", "codex", lw_mk_room(dir, "toctou-2"), dir, toctou_sid)
+  match pool.queue.try_recv() { Ok(Some(Job::DeleteSessionFiles(j))) => j.run(); _ => panic("expected toctou-1 job") }
+  match owner.box.try_recv() { Ok(Some(Request::DeleteSessionDone(op, k, r))) => finish_delete_session_done(owner, op, k, r); _ => panic("expected done") }
+  debug_assert(station_sys::lstat_raw(toctou_file).is_some(), "TOCTOU re-referenced codex copy must be preserved by worker DB re-check")
+
+  db.close()
+  lw_rm(dir)
+}

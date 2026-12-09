@@ -1,0 +1,238 @@
+// Parity tests for `latest-thread-members-bounded.test.ts` on real SQLite
+// and production `station_store` / `builders_requested` / `readops_chats`.
+
+import "base_codec"
+import "builders_requested"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+let LRM_INDEXED_SQL : String = "SELECT t.*,m.connect FROM latest_thread_rows r CROSS JOIN thread_sessions m ON m.session=r.session AND m.thread=r.thread CROSS JOIN threads t ON t.id=r.thread WHERE r.session=?1 ORDER BY r.has_last DESC,r.last_delivery DESC,r.joined_at DESC,r.member_rowid DESC LIMIT 1"
+
+let LRM_ATTEMPT_SQL : String = "WITH small AS MATERIALIZED (SELECT thread FROM thread_sessions INDEXED BY thread_sessions_session WHERE session=?1 LIMIT 2), choice AS MATERIALIZED (SELECT (SELECT version FROM latest_thread_meta WHERE id=1) AS version,(SELECT COUNT(*) FROM small) AS members,COALESCE((SELECT complete FROM latest_thread_scopes WHERE session=?1),0) AS ready) SELECT p.version AS _latest_version,p.members AS _latest_members,p.ready AS _latest_ready,t.*,ts.connect FROM choice p LEFT JOIN thread_sessions ts ON ts.session=?1 AND ts.thread = CASE WHEN p.ready=1 THEN (SELECT t2.id FROM latest_thread_rows r CROSS JOIN thread_sessions m ON m.session=r.session AND m.thread=r.thread CROSS JOIN threads t2 ON t2.id=r.thread WHERE r.session=?1 ORDER BY r.has_last DESC,r.last_delivery DESC,r.joined_at DESC,r.member_rowid DESC LIMIT 1) WHEN p.members<2 THEN (SELECT thread FROM small LIMIT 1) ELSE NULL END LEFT JOIN threads t ON t.id=ts.thread"
+
+fn lrm_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create :memory:: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn lrm_tmp_dir(tag : String) -> String {
+  let dir = "/tmp/sf-" + tag + "-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn lrm_rm_dir(dir : String) -> Unit {
+  match station_sys::read_dir(dir) {
+    Some(names) => {
+      for name in names {
+        let _ = station_sys::unlink(dir + "/" + name)
+      }
+      let _ = station_sys::rmdir(dir)
+    }
+    None => ()
+  }
+}
+
+fn lrm_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message)
+  }
+}
+
+fn lrm_run(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, args) {
+    Ok(_) => ()
+    Err(e) => panic("run failed: " + e.message)
+  }
+}
+
+fn lrm_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") {
+      Some(base_codec::Json::Num(v, _)) => v.to_int64()
+      _ => panic("missing count n")
+    }
+    _ => panic("count query failed")
+  }
+}
+
+fn lrm_prepare_latest(db : sql_db::Db, session : String, limit : Int = 64) -> Unit {
+  for _ in 0..<256 {
+    match builders_requested::cc_latest_step(db, session, existing=false, limit=limit) {
+      Ok(true) => return
+      Ok(false) => ()
+      Err(e) => panic("cc_latest_step failed: " + step_err(e))
+    }
+  }
+  panic("cc_latest_step did not finish")
+}
+
+fn lrm_open_thread(db : sql_db::Db, ts : String) -> Int64 {
+  lrm_run(
+    db,
+    "INSERT INTO threads(surface, channel, thread_ts, created_at) VALUES('slack', 'C', ?1, 1)",
+    [base_codec::json_str(ts)],
+  )
+  match db.first("SELECT id FROM threads WHERE surface='slack' AND channel='C' AND thread_ts=?1", [base_codec::json_str(ts)]) {
+    Ok(Some(r)) => match r.get("id") {
+      Some(base_codec::Json::Num(v, _)) => v.to_int64()
+      _ => panic("missing thread id")
+    }
+    _ => panic("thread lookup failed")
+  }
+}
+
+fn lrm_latest_attempt_id(db : sql_db::Db, session : String) -> (Int, Int, Int, Option[Int64]) {
+  match db.first(LRM_ATTEMPT_SQL, [base_codec::json_str(session)]) {
+    Ok(Some(r)) => {
+      let ver = match r.get("_latest_version") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => -1 }
+      let members = match r.get("_latest_members") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => -1 }
+      let ready = match r.get("_latest_ready") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => -1 }
+      let tid = match r.get("id") { Some(base_codec::Json::Num(n, _)) => Some(n.to_int64()); _ => None }
+      (ver, members, ready, tid)
+    }
+    Ok(None) => panic("LRM_ATTEMPT_SQL returned no row")
+    Err(e) => panic("LRM_ATTEMPT_SQL failed: " + e.message)
+  }
+}
+
+fn lrm_recent_first_id(db : sql_db::Db, session : String) -> Option[Int64] {
+  match readops_chats::recent_threads(db, base_codec::json_str(session), 1) {
+    Ok(rows) => if rows.length() == 0 { None } else {
+      match rows[0].get("id") { Some(base_codec::Json::Num(n, _)) => Some(n.to_int64()); _ => None }
+    }
+    Err(e) => panic("recent_threads failed: " + readops_core::read_error_message(e))
+  }
+}
+
+test "parity(latest-thread-members-bounded): O(1) prepared lookup, single-chat fast path, version refusal, and two-conn snapshots" {
+  let dir = lrm_tmp_dir("latest-thread-members")
+
+  // 1) With and without delivery: prepared lookup stays O(1) as old memberships grow 40 -> 400.
+  for delivered in [false, true] {
+    let path = dir + "/grow-" + (if delivered { "del" } else { "nodel" }) + ".db"
+    let db = match sql_db::Db::create(path) {
+      Ok(d) => d
+      Err(e) => panic("create grow db: " + e.message)
+    }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    let current = lrm_open_thread(db, "current")
+    lrm_run(db, "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, 's', 'ember', 100)", [sql_db::int64_to_json(current)])
+    if delivered {
+      lrm_run(db, "INSERT INTO deliveries(thread, n, session, delivered_at) VALUES(?1, 1, 's', 1)", [sql_db::int64_to_json(current)])
+    }
+    let add_old = fn(from_i : Int, to_i : Int) -> Unit {
+      let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in from_i..<(to_i + 1) {
+          let _ = t.run("INSERT INTO threads(surface, channel, thread_ts, created_at) VALUES('slack', 'C', ?1, 1)", [base_codec::json_str("old-" + n.to_string())])?
+          let tid = match t.first("SELECT last_insert_rowid() AS id", [])? {
+            Some(r) => match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => 0L }
+            None => 0L
+          }
+          let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, 's', 'slack', 1)", [sql_db::int64_to_json(tid)])?
+        }
+        Ok(())
+      })
+    }
+    add_old(1, 40)
+    lrm_prepare_latest(db, "s", 64)
+    let plan = sbp_explain(db, LRM_INDEXED_SQL, [base_codec::json_str("s")])
+    debug_assert(plan.contains("SEARCH r USING PRIMARY KEY (session=?)"), "indexed plan: " + plan)
+    debug_assert(!plan.contains("TEMP B-TREE"), "no temp b-tree: " + plan)
+    let (_, _, r1, id1) = lrm_latest_attempt_id(db, "s")
+    debug_assert(r1 == 1 && id1 == Some(current), "prepared 40 matches current")
+    debug_assert(lrm_recent_first_id(db, "s") == Some(current), "recent_threads 40")
+
+    add_old(41, 400)
+    let (_, _, r2, id2) = lrm_latest_attempt_id(db, "s")
+    debug_assert(r2 == 1 && id2 == Some(current), "prepared 400 matches current")
+    debug_assert(lrm_recent_first_id(db, "s") == Some(current), "recent_threads 400")
+    db.close()
+  }
+
+  // 2) Single-chat needs no preparation; multi-chat returns members=2, ready=0 until prepared, then direct.
+  let db2 = lrm_open_mem()
+  let ta = lrm_open_thread(db2, "a")
+  let tb = lrm_open_thread(db2, "b")
+  lrm_run(db2, "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, 's', 'a', 1)", [sql_db::int64_to_json(ta)])
+  let (v0, m0, r0, id0) = lrm_latest_attempt_id(db2, "s")
+  debug_assert(v0 == 1 && m0 == 1 && r0 == 0 && id0 == Some(ta), "single membership needs no prepared order")
+  lrm_run(db2, "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, 's', 'b', 2)", [sql_db::int64_to_json(tb)])
+  lrm_run(db2, "INSERT INTO deliveries(thread, n, session, delivered_at) VALUES(?1, 1, 's', NULL)", [sql_db::int64_to_json(ta)])
+  let (_, m1, r1, id1) = lrm_latest_attempt_id(db2, "s")
+  debug_assert(m1 == 2 && r1 == 0 && id1 == None, "unprepared multi-chat signals preparation needed")
+  lrm_prepare_latest(db2, "s", 1)
+  lrm_run(db2, "INSERT INTO deliveries(thread, n, session, delivered_at) VALUES(?1, 1, 's', NULL)", [sql_db::int64_to_json(tb)])
+  let (_, _, r2, id2) = lrm_latest_attempt_id(db2, "s")
+  debug_assert(r2 == 1 && id2 == Some(tb), "prepared order is read directly")
+
+  // 3) Incompatible version=2 refused without preparing.
+  lrm_exec(db2, "UPDATE latest_thread_meta SET version = 2 WHERE id = 1")
+  match station_store::install_latest_thread_index(db2) {
+    Err(e) => debug_assert(e.message.contains("latest thread index version 2 is incompatible"), "version error: " + e.message)
+    Ok(_) => panic("expected incompatible version error")
+  }
+  match builders_requested::cc_latest_step(db2, "s2", existing=false, limit=64) {
+    Err(builders_core::StepError::App(msg)) => debug_assert(msg.contains("version") || msg.contains("incompatible"), "cc_latest_step version error: " + msg)
+    Err(builders_core::StepError::Sql(e)) => debug_assert(e.message.contains("version") || e.message.contains("incompatible"), "cc_latest_step sql error: " + e.message)
+    _ => panic("expected cc_latest_step version error")
+  }
+  debug_assert(lrm_count(db2, "SELECT COUNT(*) AS n FROM latest_thread_scopes WHERE session = 's2'", []) == 0L, "s2 not prepared on incompatible version")
+  db2.close()
+
+  // 4) Two-connection snapshot isolation (single-chat AND prepared) while concurrent writer commits.
+  for prepared in [false, true] {
+    let path = dir + "/snap-" + (if prepared { "prep" } else { "single" }) + ".db"
+    let rdb = match sql_db::Db::create(path) {
+      Ok(d) => d
+      Err(e) => panic("create snap db: " + e.message)
+    }
+    debug_assert(station_store::init_schema(rdb, 1).is_ok(), "init")
+    let first = lrm_open_thread(rdb, "first")
+    let second = lrm_open_thread(rdb, "second")
+    lrm_run(rdb, "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, 's', 'first', 1)", [sql_db::int64_to_json(first)])
+    if prepared {
+      lrm_run(rdb, "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, 's', 'second', 2)", [sql_db::int64_to_json(second)])
+      lrm_run(rdb, "INSERT INTO deliveries(thread, n, session, delivered_at) VALUES(?1, 1, 's', NULL)", [sql_db::int64_to_json(first)])
+      lrm_prepare_latest(rdb, "s", 64)
+    }
+    let wdb = match sql_db::Db::attach(path) {
+      Ok(d) => d
+      Err(e) => panic("attach writer: " + e.message)
+    }
+    let snap_res = rdb.read_snapshot_err(
+      fn(e : sql_db::SqlError) -> String { e.message },
+      fn() -> Result[Option[Int64], String] {
+        let (_, _, _, before_id) = lrm_latest_attempt_id(rdb, "s")
+        let _ = wdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          if !prepared {
+            let _ = t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(?1, 's', 'second', 2)", [sql_db::int64_to_json(second)])?
+          }
+          let _ = t.run("INSERT INTO deliveries(thread, n, session, delivered_at) VALUES(?1, 1, 's', NULL)", [sql_db::int64_to_json(second)])?
+          Ok(())
+        })
+        let (_, _, _, during_id) = lrm_latest_attempt_id(rdb, "s")
+        debug_assert(during_id == before_id, "snapshot stayed stable during concurrent write")
+        Ok(during_id)
+      },
+    )
+    debug_assert(snap_res == Ok(Some(first)), "snapshot returned first")
+    if prepared {
+      let (_, _, _, after_id) = lrm_latest_attempt_id(rdb, "s")
+      debug_assert(after_id == Some(second), "prepared reader sees second after snapshot")
+    } else {
+      debug_assert(lrm_recent_first_id(rdb, "s") == Some(second), "single reader sees second after snapshot")
+    }
+    wdb.close()
+    rdb.close()
+  }
+  lrm_rm_dir(dir)
+}

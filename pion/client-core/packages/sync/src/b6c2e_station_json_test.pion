@@ -1,0 +1,124 @@
+// Station flows through the normal JSON request path with a virtual clock.
+
+import "base_codec"
+import "effect"
+
+fn json_flow_call(core : ClientCore, id : Int) -> Unit {
+  let reply = cw_call(core, id, "job.get", "{\"id\":\"test-job\",\"station\":\"" + core.station + "\"}")
+  cc_calls_ops_must(reply.is_none(), "a network request answers later")
+}
+
+test "B6c-2e JSON reads time out on either silent boundary and cancel the exchange" {
+  for stalled in ["head", "body"] {
+    let rt = effect::Runtime::new()
+    let station = HeldStation::new()
+    let core = ops_core(rt, SimAccountDb::new(rt), station)
+    let cancelled = [0]
+    let streams = rq_streams(if stalled == "head" { -1 } else { 0 }, [JSON_IDLE_MS * 2], cancelled)
+    core.attach_station_transport(core.station, station.transport(), workspace=OPS_WS, streams=Some(streams))
+    json_flow_call(core, 1)
+    let _ = rt.run_ready()
+    rq_step(rt, JSON_IDLE_MS - 1)
+    cc_calls_ops_must(frame_of(ops_frames(core), 1).is_none() && cancelled[0] == 0, "still waiting for " + stalled)
+    rq_step(rt, 1)
+    cc_calls_ops_must(err_code(frame_of(ops_frames(core), 1)) == "timeout" && cancelled[0] == 1, "timeout releases " + stalled + " exactly once")
+  }
+}
+
+fn slow_json_parts(parts : Array[String], index : Int, on_piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if index == parts.length() {
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  effect::sleep_k(JSON_IDLE_MS * 3 / 4, fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(_) => {
+        on_piece(parts[index].to_bytes())
+        slow_json_parts(parts, index + 1, on_piece, k)
+      }
+      _ => k(ex)
+    }
+  })
+}
+
+test "B6c-2e bytes arriving within each idle interval keep a slow JSON read alive" {
+  let rt = effect::Runtime::new()
+  let station = HeldStation::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), station)
+  let seen : Array[String] = []
+  let streams = StationStreams::{
+    bulk_lanes: fn() -> Int { 1 },
+    read_k: fn(method : String, path : String, _headers : Array[(String, String)], _body : Bytes, head : (Int, Array[(String, String)]) -> Unit, on_piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      seen.push(method + " " + path)
+      head(200, [("content-type", "application/json")])
+      slow_json_parts(["{\"job\":", "{\"id\":\"j\"}", "}"], 0, on_piece, k)
+    },
+    duplex_k: None,
+    screen_k: None,
+  }
+  core.attach_station_transport(core.station, station.transport(), workspace=OPS_WS, streams=Some(streams))
+  json_flow_call(core, 1)
+  let _ = rt.run_ready()
+  cc_calls_ops_must(seen == ["GET /jobs/test-job"], "the wire request uses the streaming JSON path")
+  rq_step(rt, JSON_IDLE_MS * 3 / 4)
+  rq_step(rt, JSON_IDLE_MS * 3 / 4)
+  cc_calls_ops_must(frame_of(ops_frames(core), 1).is_none(), "still reading after one idle interval in total")
+  rq_step(rt, JSON_IDLE_MS * 3 / 4)
+  let value = ok_value(frame_of(ops_frames(core), 1)).unwrap_or(base_codec::Json::Null)
+  cc_calls_ops_must(base_codec::json_stringify(value) == "{\"job\":{\"id\":\"j\"}}", "the complete JSON reply")
+}
+
+test "B6c-2e a malformed station JSON reply fails, an intact retry and a 204 succeed" {
+  let rt = effect::Runtime::new()
+  let station = HeldStation::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), station)
+  json_flow_call(core, 1)
+  let _ = rt.run_ready()
+  station.answer(200, "{\"job\":")
+  let _ = rt.run_ready()
+  cc_calls_ops_must(err_code(frame_of(ops_frames(core), 1)) == "bad_response", "invalid JSON is not an empty reply")
+  json_flow_call(core, 2)
+  let _ = rt.run_ready()
+  station.answer(200, "{\"job\":{\"id\":\"test-job\"}}")
+  let _ = rt.run_ready()
+  cc_calls_ops_must(ok_value(frame_of(ops_frames(core), 2)).is_some(), "fresh request reads intact data")
+  json_flow_call(core, 3)
+  let _ = rt.run_ready()
+  station.answer(204, "")
+  let _ = rt.run_ready()
+  let value = ok_value(frame_of(ops_frames(core), 3)).unwrap_or(base_codec::Json::Null)
+  cc_calls_ops_must(base_codec::json_stringify(value) == "{}", "intentional no content is valid")
+}
+
+test "B6c-2e finite gzip JSON rejects a cut trailer and slow wire pieces reset the idle clock" {
+  let rt = effect::Runtime::new()
+  let station = HeldStation::new()
+  let streamed = SxStation::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), station)
+  core.attach_station_transport(core.station, station.transport(), workspace=OPS_WS, streams=Some(streamed.streams()))
+  // Gzip of {"job":{"id":"test-job"}}. Removing the last byte cuts the trailer after the JSON.
+  let data = "1f8b08000000000002ffab56caca4f52b2aa56ca4c51b2522a492d2ed10509d4d60200e9f74c7219000000"
+  for cut in [true, false] {
+    let id = if cut { 1 } else { 2 }
+    json_flow_call(core, id)
+    let _ = rt.run_ready()
+    let read = streamed.reads[id - 1]
+    (read.on_head)(200, [("content-type", "application/json"), ("content-encoding", "gzip")])
+    let end = data.length() - (if cut { 2 } else { 0 })
+    let parts = [data.slice(0, 20), data.slice(20, 50), data.slice(50, end)]
+    for part in parts {
+      rq_step(rt, if cut { 0 } else { JSON_IDLE_MS * 3 / 4 })
+      (read.on_piece)(base_codec::hex_decode(part).unwrap_or(Bytes::new(0)))
+      let _ = rt.run_ready()
+      cc_calls_ops_must(frame_of(ops_frames(core), id).is_none(), "finite JSON stays pending until EOF")
+    }
+    (read.k)(effect::Exit::Succeeded(()))
+    let _ = rt.run_ready()
+    let reply = frame_of(ops_frames(core), id)
+    if cut {
+      cc_calls_ops_must(err_code(reply) == "bad_response", "valid JSON in a cut frame is refused")
+    } else {
+      cc_calls_ops_must(base_codec::json_stringify(ok_value(reply).unwrap_or(base_codec::Json::Null)) == "{\"job\":{\"id\":\"test-job\"}}", "complete gzip JSON after more than one idle interval")
+    }
+  }
+}

@@ -31,6 +31,7 @@
 
 #include "station_sys.h"
 #include "../../../../station/packages/host_shim/native/station_host.h"
+#include "../../../../station/packages/host_shim/native/job_memory_fence.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1635,6 +1636,9 @@ int64_t sts_proc_spawn(
                    ((flags & STS_PROC_NEW_PGID) ? (CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED) : 0);
     BOOL ok = pipes_ok && CreateProcessW(NULL, wline, NULL, NULL, TRUE, cflags, wenv, wcwd, &siex.StartupInfo, &pi);
     DWORD err = ok ? 0 : GetLastError();
+    /* The memory fence's variable as the child has it (its environment is `wenv` whole, or this process's). */
+    char fence_buf[SF_JOB_MEMORY_ENV_CAP];
+    const char *fence_env = ok && (flags & STS_PROC_NEW_PGID) != 0 ? sf_job_memory_env_of(wenv, fence_buf) : NULL;
 
     if (attr_list != NULL) {
         DeleteProcThreadAttributeList(attr_list);
@@ -1664,6 +1668,9 @@ int64_t sts_proc_spawn(
         /* Fail-closed Job Object assignment BEFORE ResumeThread (without KILL_ON_JOB_CLOSE
          * so closing the handle or station handover never kills detached lasting jobs). */
         h_job = CreateJobObjectW(NULL, NULL);
+        /* Its memory fenced (job_memory_fence.h: the Node station's `stillfail-runner --job` the same), the fence
+         * left off where the system refuses it. */
+        if (h_job != NULL) sf_job_memory_fence(h_job, 0, fence_env);
         if (h_job == NULL || !AssignProcessToJobObject(h_job, pi.hProcess)) {
             DWORD jerr = GetLastError();
             TerminateProcess(pi.hProcess, 1);
@@ -5478,6 +5485,113 @@ int32_t sts_exec_replace(
     fprintf(stderr, "stillfail-station-pion: execv(%s) failed: %s\n", program, strerror(err));
     free(argv);
     return 127;
+#endif
+}
+
+int32_t sts_symlink_err(const char *target, const char *link_path, int32_t kind) {
+    if (!target || !link_path || !target[0] || !link_path[0]) return -1;
+#ifdef _WIN32
+    wchar_t *wtarget = utf8_to_wide(target);
+    wchar_t *wlink = utf8_to_wide(link_path);
+    if (!wtarget || !wlink) {
+        free(wtarget);
+        free(wlink);
+        return -1;
+    }
+    int32_t rc = 0;
+    if (kind == 2) {
+        if (!CreateDirectoryW(wlink, NULL)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) rc = -7;
+            else if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) rc = -2;
+            else if (err == ERROR_ACCESS_DENIED) rc = -3;
+            else rc = -1;
+        } else {
+            HANDLE h = CreateFileW(
+                wlink,
+                GENERIC_WRITE,
+                0,
+                NULL,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                NULL);
+            if (h == INVALID_HANDLE_VALUE) {
+                DWORD err = GetLastError();
+                RemoveDirectoryW(wlink);
+                rc = (err == ERROR_ACCESS_DENIED) ? -3 : -1;
+            } else {
+                size_t tlen = wcslen(wtarget);
+                const wchar_t *prefix = L"\\??\\";
+                int has_prefix = (tlen >= 4 && wcsncmp(wtarget, prefix, 4) == 0);
+                size_t sub_chars = has_prefix ? tlen : (4 + tlen);
+                size_t print_chars = tlen;
+                size_t sub_bytes = sub_chars * sizeof(wchar_t);
+                size_t print_bytes = print_chars * sizeof(wchar_t);
+                size_t data_len = 8 + sub_bytes + sizeof(wchar_t) + print_bytes + sizeof(wchar_t);
+                size_t total_len = 8 + data_len;
+                uint8_t *buf = (uint8_t *)calloc(1, total_len);
+                if (!buf) {
+                    CloseHandle(h);
+                    RemoveDirectoryW(wlink);
+                    rc = -1;
+                } else {
+                    uint32_t tag = 0xA0000003u; // IO_REPARSE_TAG_MOUNT_POINT
+                    uint16_t dlen = (uint16_t)data_len;
+                    uint16_t sub_off = 0;
+                    uint16_t sub_len = (uint16_t)sub_bytes;
+                    uint16_t prt_off = (uint16_t)(sub_bytes + sizeof(wchar_t));
+                    uint16_t prt_len = (uint16_t)print_bytes;
+                    memcpy(buf + 0, &tag, 4);
+                    memcpy(buf + 4, &dlen, 2);
+                    memcpy(buf + 8, &sub_off, 2);
+                    memcpy(buf + 10, &sub_len, 2);
+                    memcpy(buf + 12, &prt_off, 2);
+                    memcpy(buf + 14, &prt_len, 2);
+                    wchar_t *p = (wchar_t *)(buf + 16);
+                    if (!has_prefix) {
+                        memcpy(p, prefix, 4 * sizeof(wchar_t));
+                        memcpy(p + 4, wtarget, tlen * sizeof(wchar_t));
+                    } else {
+                        memcpy(p, wtarget, tlen * sizeof(wchar_t));
+                    }
+                    p[sub_chars] = L'\0';
+                    memcpy(p + sub_chars + 1, wtarget, tlen * sizeof(wchar_t));
+                    p[sub_chars + 1 + print_chars] = L'\0';
+                    DWORD returned = 0;
+                    if (!DeviceIoControl(h, 0x000900A4u /* FSCTL_SET_REPARSE_POINT */, buf, (DWORD)total_len, NULL, 0, &returned, NULL)) {
+                        DWORD err = GetLastError();
+                        CloseHandle(h);
+                        RemoveDirectoryW(wlink);
+                        rc = (err == ERROR_ACCESS_DENIED) ? -3 : -1;
+                    } else {
+                        CloseHandle(h);
+                        rc = 0;
+                    }
+                    free(buf);
+                }
+            }
+        }
+    } else {
+        DWORD flags = (kind == 1 ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | 0x2u /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */;
+        if (!CreateSymbolicLinkW(wlink, wtarget, flags)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_PRIVILEGE_NOT_HELD) rc = -9;
+            else if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) rc = -7;
+            else if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) rc = -2;
+            else if (err == ERROR_ACCESS_DENIED) rc = -3;
+            else rc = -1;
+        }
+    }
+    free(wtarget);
+    free(wlink);
+    return rc;
+#else
+    (void)kind;
+    if (symlink(target, link_path) == 0) return 0;
+    if (errno == ENOENT) return -2;
+    if (errno == EACCES || errno == EPERM) return -3;
+    if (errno == EEXIST) return -7;
+    return -1;
 #endif
 }
 

@@ -95,7 +95,10 @@ const opened = (item: J): J => {
 
 export { openOf };
 
-export function searchView(src: SearchSource, chats: J, view: Topic): Value {
+/// `outside`: with `elsewhere`, the chats of the viewer's other workspaces the words find (views.ts `#outsideFound`), put
+/// among this workspace's as the `@` menu puts them (refs.withOutside): after those whose title has the words, before the
+/// rest, at most refs.OUTSIDE_SHOWN.
+export function searchView(src: SearchSource, chats: J, view: Topic, outside: J[] = []): Value {
   const scope = view.scope as string;
   const query = String(view.query ?? "");
   const words = refs.terms(query);
@@ -233,7 +236,8 @@ export function searchView(src: SearchSource, chats: J, view: Topic): Value {
   const notes: string[] = [];
   if (older.length > 0) notes.push(t("core-views.search.older", { names: older.join("、") }));
   const offline = stations.filter((s) => !s.online).map((s) => s.name);
-  if (offline.length > 0) notes.push(t("core-views.search.offlineStations", { names: offline.join("、") }));
+  // (none of them reached: what is found is only what this device keeps, said so rather than as a station's silence)
+  if (offline.length > 0) notes.push(offline.length === stations.length ? t("core-views.search.cacheOnly") : t("core-views.search.offlineStations", { names: offline.join("、") }));
   // Those whose title has all words first, then active before archived; among non-title hits, local matches stay
   // ahead of station-only body hits; then the newest; one list across stations.
   items.sort((a, b) => {
@@ -250,11 +254,12 @@ export function searchView(src: SearchSource, chats: J, view: Topic): Value {
     }
     return (num(b.lastActiveAt) ?? 0) - (num(a.lastActiveAt) ?? 0);
   });
-  const shownItems = items.slice(0, kind === "chat" ? limit : kind ? 0 : CHATS_SHOWN).map((item) => foundChat(src.whole(item), saidOf.get(`${item.station}\u0001${item.id}`), words));
+  const ranked = wants("chat") && outside.length > 0 ? refs.withOutside(items, outside, query, scope, undefined) : items;
+  const shownItems = ranked.slice(0, kind === "chat" ? limit : kind ? 0 : CHATS_SHOWN).map((item) => foundChat(src.whole(item), saidOf.get(`${item.station}\u0001${item.id}`), words));
   return {
     ok: {
       items: shownItems,
-      chatsMore: items.length > shownItems.length || more.has("chat"),
+      chatsMore: ranked.length > shownItems.length || more.has("chat"),
       words,
       messages: messages.slice(0, limit),
       messagesMore: messages.length > limit || more.has("message"),

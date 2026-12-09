@@ -1,0 +1,194 @@
+// A message to an archived chat uses the same ordered archive operation as an explicit restore.
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+import "views"
+
+fn nonnull_field(j : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Null) | None => false
+    Some(_) => true
+  }
+}
+
+fn LocalOutbox::restore_target(self : LocalOutbox, st : String, thread : Option[Int], session : Option[String]) -> Option[String] {
+  let mut confirmed = false
+  let mut i = self.queued_overlays.length() - 1
+  while i >= 0 {
+    let change = self.queued_overlays[i]
+    if change.station == st && (change.op_kind == "chat.archive" || change.op_kind == "chat.unarchive" || change.op_kind == "archive") {
+      let same = match thread {
+        Some(th) => change.resolved_thread == Some(th)
+        None => session.is_some() && change.resolved_session == session
+      }
+      if same {
+        if change.http_method != "DELETE" {
+          return Some(session.unwrap_or(change.resolved_session.unwrap_or("")))
+        }
+        confirmed = change.done
+        break
+      }
+    }
+    i -= 1
+  }
+  if confirmed { return None }
+  match thread {
+    Some(th) => match store::get_thread(self.db, st, th) {
+      sql::SqlResult::Ok(Some(record)) => match base_codec::json_parse(record.json) {
+        base_codec::JsonParseResult::Ok(j) if nonnull_field(j, "hiddenAt") => {
+          let member = match record.first_member {
+            Some(s) => s
+            None => {
+              let sessions = members_of(j)
+              if sessions.length() > 0 { sessions[0] } else { "" }
+            }
+          }
+          return Some(session.unwrap_or(member))
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+    None => match session {
+      Some(sk) => match store::session_summary(self.db, st, sk) {
+        Some(summary) if nonnull_field(summary, "archivedAt") => return Some(sk)
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  let row = match thread {
+    Some(th) => match store::get_chat_by_thread_any(self.db, st, th) {
+      sql::SqlResult::Ok(r) => r
+      _ => None
+    }
+    None => match session {
+      Some(sk) => views::chat_record_for_session_any(self.db, st, sk)
+      None => None
+    }
+  }
+  match row {
+    Some(r) if r.archived != 0 => Some(session.unwrap_or(r.id))
+    _ => None
+  }
+}
+
+fn remember_restore_message(raw : String, key : Option[String]) -> String {
+  match key {
+    Some(k) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(j) => base_codec::json_stringify(j_set_field(j, "sendAfterRestore", base_codec::json_str(k)))
+      _ => raw
+    }
+    None => raw
+  }
+}
+
+fn restore_message_key(change : ChangingOverlay) -> Option[String] {
+  if !change.is_restore { return None }
+  match base_codec::json_parse(change.raw_json) {
+    base_codec::JsonParseResult::Ok(j) => proto_str(j, "sendAfterRestore")
+    _ => None
+  }
+}
+
+fn LocalOutbox::restore_for_send(self : LocalOutbox, rt : effect::Runtime, msg : OutboxMessage, session : String) -> Unit {
+  // A crash can leave the restore and its message in the same database. Resume the saved restore.
+  for change in self.queued_overlays {
+    if change.station == msg.station && change.resolved_thread == Some(msg.thread) && restore_message_key(change) == Some(msg.client_key) {
+      if change.done {
+        self.restore_for_send_done(rt, change, None)
+      } else {
+        self.dispatch_overlay(rt, change)
+      }
+      return
+    }
+  }
+  let params = base_codec::json_obj([
+    ("station", base_codec::json_str(msg.station)),
+    ("thread", base_codec::json_int(msg.thread)),
+    ("session", base_codec::json_str(session)),
+    ("archived", base_codec::json_bool(false)),
+  ])
+  let req = match ops_request("chat.archive", params) {
+    OpResult::Ok(r) => r
+    OpResult::Invalid(reason) => {
+      self.restore_send_failed(rt, msg, "invalid_params", reason)
+      return
+    }
+    OpResult::Unknown => {
+      self.restore_send_failed(rt, msg, "invalid_params", "chat.archive")
+      return
+    }
+  }
+  match self.apply_op(rt, req, session, "chat.archive", send_after_restore=Some(msg.client_key)) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => self.restore_send_failed(rt, msg, "sql_error", e.to_string())
+  }
+}
+
+fn LocalOutbox::restore_send_failed(self : LocalOutbox, rt : effect::Runtime, msg : OutboxMessage, code : String, reason : String, refused : Bool = false) -> Unit {
+  let lane = thread_flight_key(msg.station, msg.thread)
+  if self.in_flight_threads.get(lane) == Some(msg.client_key) {
+    self.in_flight_threads.remove(lane)
+  }
+  if refused {
+    self.send_failed(msg.station, msg.client_key)
+    msg.state = "failed"
+    msg.unreached = false
+    msg.error = Some(reason)
+    msg.raw_json = j_set_field(msg.raw_json, "restoreFailed", base_codec::json_bool(true))
+    let _ = sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+      self.write_thread_outbox_in_burst(b, msg.station, msg.thread)
+    })
+    self.outbox.tell(CoreEvent::OverlayRolledBack(msg.station, msg.client_key, "chat.send", code, reason))
+  } else {
+    msg.raw_json = j_without_keys(msg.raw_json, ["restoreFailed"])
+    self.mark_message_transient_failed(msg, code, reason)
+  }
+  self.pump_thread(rt, msg.station, msg.thread)
+}
+
+fn LocalOutbox::restore_for_send_done(self : LocalOutbox, rt : effect::Runtime, change : ChangingOverlay, failure : Option[(String, String)], refused : Bool = false) -> Unit {
+  let key = match restore_message_key(change) { Some(k) => k; None => return }
+  let thread = match change.resolved_thread { Some(th) => th; None => return }
+  let station = change.station
+  let lane = thread_flight_key(station, thread)
+  if self.in_flight_threads.get(lane) == Some(key) {
+    self.in_flight_threads.remove(lane)
+  }
+  match failure {
+    Some((code, reason)) => {
+      match self.outbox_entry(station, thread, key) {
+        Some(msg) => self.restore_send_failed(rt, msg, code, reason, refused=refused)
+        None => self.pump_thread(rt, station, thread)
+      }
+      return
+    }
+    None => ()
+  }
+  let cleared : Array[(OutboxMessage, base_codec::Json)] = []
+  for msg in self.queued_messages {
+    if msg.station == station && msg.thread == thread && proto_str(msg.raw_json, "restore").is_some() {
+      cleared.push((msg, msg.raw_json))
+      msg.raw_json = j_without_keys(msg.raw_json, ["restore"])
+    }
+  }
+  let burst = sql::Burst::new(self.db)
+  match burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    self.write_thread_outbox_in_burst(b, station, thread)
+  }) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => {
+      for item in cleared {
+        item.0.raw_json = item.1
+      }
+      match self.outbox_entry(station, thread, key) {
+        Some(msg) => self.restore_send_failed(rt, msg, "sql_error", e.to_string())
+        None => self.pump_thread(rt, station, thread)
+      }
+      return
+    }
+  }
+  self.pump_thread(rt, station, thread)
+}

@@ -1,0 +1,1790 @@
+// Minimal Pion station smoke binary (`stillfail-pion`) verifying:
+//   --version                prints version, target arch, and pinned/override pion SHA
+//   --smoke-stdio            mb-reader line JSON + binary tail framing, cancel, clean EOF
+//   --smoke-sqlite <path>    direct sqlite3_* WAL, UTF-8/NUL/int64/blob, checkpoint, UAF guards, 0 fd leak
+//   --smoke-shell [dir]      real libstillfail_shell.a start, crypto.random + storage.set/get bytes, clean stop
+//   --smoke-rc-soak [iters]  acyclic-graph RC soak over Map/closure/String/Bytes with warmup & RSS bound
+//                            (note: Pion RC does not auto-collect strong reference cycles; long-lived
+//                             station workers must break cycles via owner IDs or explicit close())
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_legacy"
+import "builders_recent"
+import "builders_replica"
+import "builders_requested"
+import "builders_search"
+import "builders_stateful"
+import "builders_usage"
+import "builders_vault"
+import "footprint"
+import "front"
+import "host_shim"
+import "js_json"
+import "locate"
+import "memory"
+import "packed"
+import "reader_data"
+import "reader_serve"
+import "reader_sessions"
+import "sql_db"
+import "sqlite_ffi"
+
+fn json_int_field(j : base_codec::Json, key : String, fallback : Int) -> Int {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(v, _)) => v.to_int()
+    _ => fallback
+  }
+}
+
+fn json_str_field(j : base_codec::Json, key : String, fallback : String) -> String {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => fallback
+  }
+}
+
+fn parse_positive_int(s : String, fallback : Int) -> Int {
+  let b = s.to_bytes()
+  if b.length() == 0 {
+    return fallback
+  }
+  let mut acc = 0
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c < 48 || c > 57 {
+      return fallback
+    }
+    acc = acc * 10 + (c - 48)
+  }
+  if acc <= 0 { fallback } else { acc }
+}
+
+fn bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn is_hex_digit(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+fn advertised_modes() -> Array[String] {
+  [
+    "footprint",
+    "packed",
+    "memory",
+    "archive-marks",
+    "session-bindings",
+    "session-counts",
+    "signin-save",
+    "post-blocks",
+    "usage-retire",
+    "widget-sources",
+    "card-posts",
+    "closed-cards",
+    "people-since",
+    "session-up-jobs",
+    "workspace-up-jobs",
+    "outflow-chats",
+    "search-scope",
+    "session-list",
+    "archive-last",
+    "page-letters",
+    "legacy-edits",
+    "legacy-said",
+    "session-backfill",
+    "recent-chat",
+    "vault-uses",
+    "turn-counts",
+    "said",
+    "cc-index",
+    "usage-check",
+    "live-locator",
+    "replica-export",
+    "replica-restore",
+    "replica-carry",
+    "replica-chat",
+    "usage-counter",
+    "usage-cache",
+    "search",
+    "forward",
+    "mesh",
+    "data",
+    "serve",
+    "sessions",
+  ]
+}
+
+fn run_version(world : World) -> Unit {
+  let modes = advertised_modes()
+  let sb = StringBuilder::new()
+  sb.write_string(host_shim::build_info())
+  sb.write_string(" modes:")
+  for i in 0..<modes.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(modes[i])
+  }
+  io_println(world, sb.to_string())
+}
+
+// Return codes for stdio line handling: 0 = continue, 1 = clean quit, -1 = stdout write failed.
+fn run_smoke_stdio() -> Unit {
+  if !host_shim::start("", true) {
+    host_shim::exit_process(1)
+  }
+  let reader = host_shim::LineReader::new()
+  let cancelled : Map[Int, Bool] = Map::new()
+  let mut running = true
+  let mut write_failed = false
+
+  while running {
+    match host_shim::wait(5000.to_int64()) {
+      None => ()
+      Some(host_shim::HostEvent::StdinEof) => {
+        match reader.flush() {
+          Some(item) => {
+            if handle_stdio_item(item, cancelled) < 0 {
+              write_failed = true
+            }
+          }
+          None => ()
+        }
+        running = false
+      }
+      Some(host_shim::HostEvent::StdinData(chunk)) => {
+        let items = reader.push(chunk)
+        for i in 0..<items.length() {
+          if !running {
+            break
+          }
+          let rc = handle_stdio_item(items[i], cancelled)
+          if rc < 0 {
+            write_failed = true
+            running = false
+          } else if rc > 0 {
+            running = false
+          }
+        }
+      }
+      Some(_) => ()
+    }
+  }
+  if write_failed {
+    host_shim::exit_process(1)
+  }
+}
+
+fn handle_stdio_item(item : host_shim::LineItem, cancelled : Map[Int, Bool]) -> Int {
+  match item {
+    host_shim::LineItem::TooLong(cap) => {
+      let msg = base_codec::json_stringify(
+        base_codec::json_obj([
+          ("ok", base_codec::json_bool(false)),
+          ("error", base_codec::json_str("line exceeds max_bytes: " + cap.to_string())),
+        ]),
+      )
+      if host_shim::write_stdout_line(msg) { 0 } else { -1 }
+    }
+    host_shim::LineItem::Line(line) => {
+      if line.length() == 0 {
+        return 0
+      }
+      handle_stdio_line(line, cancelled)
+    }
+  }
+}
+
+fn handle_stdio_line(line : String, cancelled : Map[Int, Bool]) -> Int {
+  let parsed = match base_codec::json_parse(line) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(err) => {
+      let msg = base_codec::json_stringify(
+        base_codec::json_obj([
+          ("ok", base_codec::json_bool(false)),
+          ("error", base_codec::json_str("invalid json: " + err)),
+        ]),
+      )
+      return if host_shim::write_stdout_line(msg) { 0 } else { -1 }
+    }
+  }
+  let id = json_int_field(parsed, "id", 0)
+  let op = json_str_field(parsed, "op", "")
+
+  if op == "quit" {
+    let msg = base_codec::json_stringify(
+      base_codec::json_obj([
+        ("id", base_codec::json_int(id)),
+        ("ok", base_codec::json_bool(true)),
+        ("bye", base_codec::json_bool(true)),
+      ]),
+    )
+    return if host_shim::write_stdout_line(msg) { 1 } else { -1 }
+  }
+
+  if op == "cancel" {
+    let target = json_int_field(parsed, "target", 0)
+    cancelled.set(target, true)
+    let msg = base_codec::json_stringify(
+      base_codec::json_obj([
+        ("id", base_codec::json_int(id)),
+        ("ok", base_codec::json_bool(true)),
+        ("cancelled", base_codec::json_int(target)),
+      ]),
+    )
+    return if host_shim::write_stdout_line(msg) { 0 } else { -1 }
+  }
+
+  match cancelled.get(id) {
+    Some(true) => {
+      let msg = base_codec::json_stringify(
+        base_codec::json_obj([
+          ("id", base_codec::json_int(id)),
+          ("ok", base_codec::json_bool(false)),
+          ("cancelled", base_codec::json_bool(true)),
+        ]),
+      )
+      return if host_shim::write_stdout_line(msg) { 0 } else { -1 }
+    }
+    _ => ()
+  }
+
+  if op == "echo" {
+    let text = json_str_field(parsed, "text", "")
+    let msg = base_codec::json_stringify(
+      base_codec::json_obj([
+        ("id", base_codec::json_int(id)),
+        ("ok", base_codec::json_bool(true)),
+        ("text", base_codec::json_str(text)),
+      ]),
+    )
+    return if host_shim::write_stdout_line(msg) { 0 } else { -1 }
+  }
+
+  if op == "binary" {
+    let size = json_int_field(parsed, "size", 0)
+    let fill = json_int_field(parsed, "byte", 0) & 0xFF
+    let n = if size < 0 { 0 } else { size }
+    let body = Bytes::new(n)
+    for i in 0..<n {
+      body[i] = ((fill + i) & 0xFF) as Byte
+    }
+    let ok = host_shim::write_stdout_frame(
+      [
+        ("id", base_codec::json_int(id)),
+        ("ok", base_codec::json_bool(true)),
+      ],
+      body,
+    )
+    return if ok { 0 } else { -1 }
+  }
+
+  let msg = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("id", base_codec::json_int(id)),
+      ("ok", base_codec::json_bool(false)),
+      ("error", base_codec::json_str("unknown op: " + op)),
+    ]),
+  )
+  if host_shim::write_stdout_line(msg) { 0 } else { -1 }
+}
+
+fn read_pragma_int(db : sqlite_ffi::Db, sql : String) -> Int {
+  let s = match db.prepare(sql) {
+    Ok(st) => st
+    Err(e) => panic("pragma prepare failed: " + e.message)
+  }
+  let rc = s.step()
+  let result_val = if rc == sqlite_ffi::SQLITE_ROW { s.column_int64(0).to_int() } else { -1 }
+  let _ = s.finalize()
+  result_val
+}
+
+fn run_smoke_sqlite(world : World, db_path : String) -> Unit {
+  let fd_before = host_shim::open_fd_count()
+  let db = match sqlite_ffi::Db::open(db_path, sqlite_ffi::default_rw_flags(), busy_timeout_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("sqlite open failed (" + e.code.to_string() + "): " + e.message)
+  }
+
+  // Verify PRAGMA journal_mode=WAL actually returns "wal".
+  let wal_stmt = match db.prepare("PRAGMA journal_mode=WAL") {
+    Ok(s) => s
+    Err(e) => panic("sqlite prepare WAL pragma failed: " + e.message)
+  }
+  if wal_stmt.step() != sqlite_ffi::SQLITE_ROW {
+    let _ = wal_stmt.finalize()
+    panic("sqlite PRAGMA journal_mode=WAL returned no row")
+  }
+  let journal_mode = wal_stmt.column_text(0)
+  let _ = wal_stmt.finalize()
+  if journal_mode != "wal" {
+    panic("expected journal_mode=wal, got: " + journal_mode)
+  }
+
+  match db.exec("PRAGMA synchronous=NORMAL;") {
+    Ok(_) => ()
+    Err(e) => panic("sqlite synchronous pragma failed: " + e.message)
+  }
+  match db.exec("CREATE TABLE IF NOT EXISTS kv (id INTEGER PRIMARY KEY, big INTEGER NOT NULL, label TEXT NOT NULL, nul_text TEXT NOT NULL, payload BLOB NOT NULL); DELETE FROM kv;") {
+    Ok(_) => ()
+    Err(e) => panic("sqlite schema failed: " + e.message)
+  }
+
+  // Verify prepare error preserves real SQLite error code (SQLITE_ERROR=1 on syntax error).
+  match db.prepare("SELECT * FROM nonexistent_table_xyz") {
+    Ok(s) => {
+      let _ = s.finalize()
+      panic("expected prepare error on nonexistent table")
+    }
+    Err(e) => {
+      if e.code == sqlite_ffi::SQLITE_OK || e.message.length() == 0 {
+        panic("expected real sqlite error code and message")
+      }
+    }
+  }
+
+  // Test 64-bit integer beyond IEEE-754 2^53-1 (9007199254740993 = (1 << 53) + 1),
+  // multi-byte UTF-8 (Chinese + emoji), text with embedded NUL, and binary BLOB with NULs.
+  let big_val : Int64 = (1.to_int64() << 53.to_int64()) + 1.to_int64()
+  let label_val = "你好Pion🚀"
+  let nul_text_val = Bytes::new(7)
+  nul_text_val[0] = 97 as Byte
+  nul_text_val[1] = 98 as Byte
+  nul_text_val[2] = 99 as Byte
+  nul_text_val[3] = 0 as Byte
+  nul_text_val[4] = 100 as Byte
+  nul_text_val[5] = 101 as Byte
+  nul_text_val[6] = 102 as Byte
+
+  let blob_val = Bytes::new(8)
+  blob_val[0] = 0 as Byte
+  blob_val[1] = 1 as Byte
+  blob_val[2] = 0 as Byte
+  blob_val[3] = 255 as Byte
+  blob_val[4] = 42 as Byte
+  blob_val[5] = 0 as Byte
+  blob_val[6] = 127 as Byte
+  blob_val[7] = 128 as Byte
+
+  let ins = match db.prepare("INSERT INTO kv (id, big, label, nul_text, payload) VALUES (?1, ?2, ?3, ?4, ?5)") {
+    Ok(s) => s
+    Err(e) => panic("sqlite prepare insert failed: " + e.message)
+  }
+  let _ = ins.bind_int64(1, 1.to_int64())
+  let _ = ins.bind_int64(2, big_val)
+  let _ = ins.bind_text(3, label_val)
+  let _ = ins.bind_text_bytes(4, nul_text_val)
+  let _ = ins.bind_blob(5, blob_val)
+  let ins_rc = ins.step()
+  if ins_rc != sqlite_ffi::SQLITE_DONE {
+    let _ = ins.finalize()
+    panic("sqlite insert #1 failed: step=" + ins_rc.to_string())
+  }
+  // Verify Stmt::reset preserves bindings (only re-bind PK id=2; cols 2..5 stay bound).
+  if ins.reset() != sqlite_ffi::SQLITE_OK {
+    let _ = ins.finalize()
+    panic("sqlite reset failed")
+  }
+  let _ = ins.bind_int64(1, 2.to_int64())
+  if ins.step() != sqlite_ffi::SQLITE_DONE {
+    let _ = ins.finalize()
+    panic("sqlite insert #2 after reset failed (bindings not preserved)")
+  }
+  let _ = ins.clear_bindings()
+  let fin_ins = ins.finalize()
+  if fin_ins != sqlite_ffi::SQLITE_OK {
+    panic("sqlite insert finalize failed: " + fin_ins.to_string())
+  }
+
+  // Adversarial UAF checks on finalized statement handle: must return SQLITE_MISUSE safely.
+  if ins.finalize() != sqlite_ffi::SQLITE_MISUSE {
+    panic("expected SQLITE_MISUSE on double finalize")
+  }
+  if ins.step() != sqlite_ffi::SQLITE_MISUSE {
+    panic("expected SQLITE_MISUSE on step after finalize")
+  }
+
+  let sel = match db.prepare("SELECT big, label, nul_text, payload FROM kv WHERE id = ?1") {
+    Ok(s) => s
+    Err(e) => panic("sqlite prepare select failed: " + e.message)
+  }
+  let _ = sel.bind_int64(1, 2.to_int64())
+  let sel_rc = sel.step()
+  if sel_rc != sqlite_ffi::SQLITE_ROW {
+    let _ = sel.finalize()
+    panic("sqlite select returned rc=" + sel_rc.to_string())
+  }
+  let got_big = sel.column_int64(0)
+  let got_label = sel.column_text(1)
+  let got_nul_text = sel.column_text_bytes(2)
+  let got_blob = sel.column_blob(3)
+  let fin_sel = sel.finalize()
+  if fin_sel != sqlite_ffi::SQLITE_OK {
+    panic("sqlite select finalize failed: " + fin_sel.to_string())
+  }
+
+  if got_big != big_val {
+    panic("sqlite int64 mismatch: got=" + got_big.to_string() + " want=" + big_val.to_string())
+  }
+  if got_label != label_val {
+    panic("sqlite utf8 text mismatch: got=" + got_label)
+  }
+  if !bytes_equal(got_nul_text, nul_text_val) {
+    panic("sqlite embedded-NUL text mismatch: len=" + got_nul_text.length().to_string())
+  }
+  if !bytes_equal(got_blob, blob_val) {
+    panic("sqlite blob mismatch: len=" + got_blob.length().to_string())
+  }
+
+  // Verify PASSIVE checkpoint, BUSY hard-checkpoint live busy_timeout restoration, and TRUNCATE checkpoint.
+  let ckpt_passive = db.wal_checkpoint(sqlite_ffi::CKPT_PASSIVE)
+  if ckpt_passive.rc != sqlite_ffi::SQLITE_OK || ckpt_passive.log_frames < 0 {
+    panic(
+      "sqlite passive checkpoint failed: rc=" +
+      ckpt_passive.rc.to_string() +
+      " log=" +
+      ckpt_passive.log_frames.to_string(),
+    )
+  }
+
+  // Change busy_timeout via PRAGMA to 275 ms and hold a read tx on a second connection so
+  // TRUNCATE checkpoint returns SQLITE_BUSY, verifying live busy_timeout=275 is preserved.
+  match db.exec("PRAGMA busy_timeout = 275;") {
+    Ok(_) => ()
+    Err(e) => panic("sqlite set busy_timeout failed: " + e.message)
+  }
+  let db2 = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READONLY | sqlite_ffi::OPEN_FULLMUTEX, busy_timeout_ms=100) {
+    Ok(d) => d
+    Err(e) => panic("sqlite open reader conn failed: " + e.message)
+  }
+  match db2.exec("BEGIN;") {
+    Ok(_) => ()
+    Err(e) => panic("sqlite reader BEGIN failed: " + e.message)
+  }
+  let r_stmt = match db2.prepare("SELECT id FROM kv LIMIT 1") {
+    Ok(s) => s
+    Err(e) => panic("sqlite reader prepare failed: " + e.message)
+  }
+  let _ = r_stmt.step()
+  let _ = r_stmt.finalize()
+
+  // Write a new WAL frame while db2 holds a read mark.
+  match db.exec("INSERT INTO kv (id, big, label, nul_text, payload) VALUES (3, 7, 'busy', 'ok', X'01');") {
+    Ok(_) => ()
+    Err(e) => panic("sqlite insert while reader active failed: " + e.message)
+  }
+  let ckpt_busy = db.wal_checkpoint_hard(sqlite_ffi::CKPT_TRUNCATE, temp_busy_ms=50)
+  if ckpt_busy.rc != sqlite_ffi::SQLITE_BUSY {
+    let _ = db2.exec("COMMIT;")
+    let _ = db2.close()
+    panic("expected SQLITE_BUSY during active reader checkpoint, got rc=" + ckpt_busy.rc.to_string())
+  }
+  let bt_after_busy = read_pragma_int(db, "PRAGMA busy_timeout")
+  if bt_after_busy != 275 {
+    let _ = db2.exec("COMMIT;")
+    let _ = db2.close()
+    panic("busy_timeout not restored after BUSY checkpoint: got " + bt_after_busy.to_string())
+  }
+
+  // Release reader tx & close db2; TRUNCATE checkpoint must now succeed with log_frames == 0.
+  let _ = db2.exec("COMMIT;")
+  let close_db2 = db2.close()
+  if close_db2 != sqlite_ffi::SQLITE_OK {
+    panic("sqlite reader close failed: rc=" + close_db2.to_string())
+  }
+
+  let ckpt_truncate = db.wal_checkpoint_hard(sqlite_ffi::CKPT_TRUNCATE, temp_busy_ms=1000)
+  if ckpt_truncate.rc != sqlite_ffi::SQLITE_OK || ckpt_truncate.log_frames != 0 {
+    panic(
+      "sqlite truncate checkpoint failed: rc=" +
+      ckpt_truncate.rc.to_string() +
+      " log=" +
+      ckpt_truncate.log_frames.to_string(),
+    )
+  }
+  let bt_after_ok = read_pragma_int(db, "PRAGMA busy_timeout")
+  if bt_after_ok != 275 {
+    panic("busy_timeout not restored after OK checkpoint: got " + bt_after_ok.to_string())
+  }
+
+  let close_rc = db.close()
+  if close_rc != sqlite_ffi::SQLITE_OK {
+    panic("sqlite close failed: rc=" + close_rc.to_string())
+  }
+
+  // Adversarial UAF checks on closed db handle: must return SQLITE_MISUSE safely.
+  if db.close() != sqlite_ffi::SQLITE_MISUSE {
+    panic("expected SQLITE_MISUSE on double close")
+  }
+  match db.exec("SELECT 1") {
+    Ok(_) => panic("expected error on exec after close")
+    Err(e) => {
+      if e.code != sqlite_ffi::SQLITE_MISUSE {
+        panic("expected SQLITE_MISUSE on exec after close, got " + e.code.to_string())
+      }
+    }
+  }
+
+  let fd_after = host_shim::open_fd_count()
+  if fd_before < 0 || fd_after < 0 {
+    panic(
+      "sqlite fd count unavailable: before=" +
+      fd_before.to_string() +
+      " after=" +
+      fd_after.to_string(),
+    )
+  }
+  if fd_after > fd_before {
+    panic(
+      "sqlite fd leak detected: before=" +
+      fd_before.to_string() +
+      " after=" +
+      fd_after.to_string(),
+    )
+  }
+
+  let summary = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("ok", base_codec::json_bool(true)),
+      ("journal_mode", base_codec::json_str(journal_mode)),
+      ("int64", base_codec::json_int64(got_big)),
+      ("utf8_bytes", base_codec::json_int(got_label.to_bytes().length())),
+      ("nul_text_len", base_codec::json_int(got_nul_text.length())),
+      ("blob_len", base_codec::json_int(got_blob.length())),
+      ("ckpt_passive_log", base_codec::json_int(ckpt_passive.log_frames)),
+      ("ckpt_truncate_log", base_codec::json_int(ckpt_truncate.log_frames)),
+      ("uaf_guards", base_codec::json_bool(true)),
+      ("fd_before", base_codec::json_int(fd_before)),
+      ("fd_after", base_codec::json_int(fd_after)),
+    ]),
+  )
+  io_println(world, summary)
+}
+
+fn run_smoke_shell_round(dir : String, round : Int) -> (Int, Int) {
+  if !host_shim::start(dir, false) {
+    panic("shell start failed on round " + round.to_string() + " for dir: " + dir)
+  }
+  if !host_shim::shell_active() {
+    panic("expected shell_active() == true after start on round " + round.to_string())
+  }
+
+  // 1. Sync shell call: crypto.random -> assert exact 16 bytes (32 hex chars) and non-zero.
+  let sync_raw = host_shim::shell_sync("crypto.random", "{\"bytes\":16}")
+  if sync_raw.length() == 0 {
+    host_shim::stop()
+    panic("shell_sync crypto.random returned empty response")
+  }
+  let sync_parsed = match base_codec::json_parse(sync_raw) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => {
+      host_shim::stop()
+      panic("shell_sync returned malformed json: " + e)
+    }
+  }
+  match base_codec::json_get(sync_parsed, "error") {
+    Some(err_v) => {
+      host_shim::stop()
+      panic("shell_sync crypto.random error: " + base_codec::json_stringify(err_v))
+    }
+    None => ()
+  }
+  let rand_hex = json_str_field(sync_parsed, "value", "")
+  let rand_bytes = rand_hex.to_bytes()
+  if rand_bytes.length() != 32 {
+    host_shim::stop()
+    panic("crypto.random expected 32 hex chars (16 bytes), got len=" + rand_bytes.length().to_string())
+  }
+  let mut any_nonzero = false
+  for i in 0..<rand_bytes.length() {
+    let c = rand_bytes[i].to_int()
+    if !is_hex_digit(c) {
+      host_shim::stop()
+      panic("crypto.random returned non-hex byte")
+    }
+    if c != 48 {
+      any_nonzero = true
+    }
+  }
+  if !any_nonzero {
+    host_shim::stop()
+    panic("crypto.random returned all zeros")
+  }
+
+  // 2. Async shell round-trip: storage.set with real binary payload -> storage.get byte-exact match.
+  let want_payload = ("pion-station-shell-r" + round.to_string()).to_bytes()
+  let set_id = (round * 10 + 1).to_int64()
+  let get_id = (round * 10 + 2).to_int64()
+  host_shim::shell_call(set_id, "storage.set", "{\"key\":\"smoke\"}", Some(want_payload))
+  let mut got_set = false
+  let t0 = host_shim::now_ms()
+  while !got_set && host_shim::now_ms() - t0 < 5000.to_int64() {
+    match host_shim::wait(200.to_int64()) {
+      Some(host_shim::HostEvent::ShellDone(done)) => {
+        if done.id == set_id {
+          if done.error.length() > 0 {
+            host_shim::stop()
+            panic("storage.set failed: " + done.error)
+          }
+          got_set = true
+        }
+      }
+      _ => ()
+    }
+  }
+  if !got_set {
+    host_shim::stop()
+    panic("storage.set timed out")
+  }
+
+  host_shim::shell_call(get_id, "storage.get", "{\"key\":\"smoke\"}", None)
+  let mut got_bytes : Option[Bytes] = None
+  let t1 = host_shim::now_ms()
+  while host_shim::now_ms() - t1 < 5000.to_int64() {
+    match host_shim::wait(200.to_int64()) {
+      Some(host_shim::HostEvent::ShellDone(done)) => {
+        if done.id == get_id {
+          if done.error.length() > 0 {
+            host_shim::stop()
+            panic("storage.get failed: " + done.error)
+          }
+          got_bytes = done.bytes
+          break
+        }
+      }
+      _ => ()
+    }
+  }
+  match got_bytes {
+    Some(actual) => {
+      if !bytes_equal(actual, want_payload) {
+        host_shim::stop()
+        panic(
+          "storage.get payload mismatch: got len=" +
+          actual.length().to_string() +
+          " want len=" +
+          want_payload.length().to_string(),
+        )
+      }
+    }
+    None => {
+      host_shim::stop()
+      panic("storage.get returned no bytes")
+    }
+  }
+
+  // 3. Real Rust shell ShellClient::write_atomic + read_bytes / read_bytes_range round-trip:
+  //    (a) initial longer file -> overwrite with shorter file,
+  //    (b) binary payload containing NUL bytes,
+  //    (c) empty file,
+  //    (d) ranged async read_bytes_range(from, length).
+  let client = builders_core::ShellClient::new()
+  let atomic_path = dir + "/nested-r" + round.to_string() + "/atomic.bin"
+  let long_data = "0123456789abcdefghijklmnopqrstuvwxyz-long-initial-payload".to_bytes()
+  match client.write_atomic(atomic_path, long_data) {
+    Ok(()) => ()
+    Err(e) => {
+      host_shim::stop()
+      panic("write_atomic long failed: " + e.message)
+    }
+  }
+  match client.read_bytes_range(atomic_path, from=10, length=6) {
+    Ok(Some(slice)) => {
+      if !bytes_equal(slice, "abcdef".to_bytes()) {
+        host_shim::stop()
+        panic("read_bytes_range slice mismatch")
+      }
+    }
+    Ok(None) => {
+      host_shim::stop()
+      panic("read_bytes_range returned None")
+    }
+    Err(e) => {
+      host_shim::stop()
+      panic("read_bytes_range failed: " + e.message)
+    }
+  }
+  let nul_data = Bytes::new(5)
+  nul_data[0] = 0x41 as Byte
+  nul_data[1] = 0x00 as Byte
+  nul_data[2] = 0x42 as Byte
+  nul_data[3] = 0x00 as Byte
+  nul_data[4] = 0xFF as Byte
+  match client.write_atomic(atomic_path, nul_data) {
+    Ok(()) => ()
+    Err(e) => {
+      host_shim::stop()
+      panic("write_atomic nul overwrite failed: " + e.message)
+    }
+  }
+  match client.read_bytes(atomic_path) {
+    Ok(Some(got_nul)) => {
+      if !bytes_equal(got_nul, nul_data) {
+        host_shim::stop()
+        panic("read_bytes nul overwrite mismatch: got len=" + got_nul.length().to_string())
+      }
+    }
+    Ok(None) => {
+      host_shim::stop()
+      panic("read_bytes nul returned None")
+    }
+    Err(e) => {
+      host_shim::stop()
+      panic("read_bytes nul failed: " + e.message)
+    }
+  }
+  let empty_data = Bytes::new(0)
+  match client.write_atomic(atomic_path, empty_data) {
+    Ok(()) => ()
+    Err(e) => {
+      host_shim::stop()
+      panic("write_atomic empty failed: " + e.message)
+    }
+  }
+  match client.read_bytes_range(atomic_path) {
+    Ok(Some(got_empty)) => {
+      if got_empty.length() != 0 {
+        host_shim::stop()
+        panic("read_bytes_range empty expected 0 bytes, got " + got_empty.length().to_string())
+      }
+    }
+    Ok(None) => {
+      host_shim::stop()
+      panic("read_bytes_range empty returned None")
+    }
+    Err(e) => {
+      host_shim::stop()
+      panic("read_bytes_range empty failed: " + e.message)
+    }
+  }
+
+  host_shim::stop()
+  if host_shim::shell_active() {
+    panic("expected shell_active() == false after stop")
+  }
+  (rand_bytes.length(), want_payload.length())
+}
+
+fn require_fd_count(label : String) -> Int {
+  let n = host_shim::open_fd_count()
+  if n < 0 {
+    panic("open_fd_count unavailable at " + label + ": " + n.to_string())
+  }
+  n
+}
+
+fn require_thread_count(label : String) -> Int {
+  let n = host_shim::open_thread_count()
+  if n < 1 {
+    panic("open_thread_count unavailable at " + label + ": " + n.to_string())
+  }
+  n
+}
+
+fn wait_resources_settle(
+  label : String,
+  target_fd : Int,
+  target_thr : Int,
+  max_wait_ms : Int,
+) -> (Int, Int) {
+  let mut cur_fd = require_fd_count(label)
+  let mut cur_thr = require_thread_count(label)
+  let mut waited = 0
+  while (cur_fd > target_fd || cur_thr > target_thr) && waited < max_wait_ms {
+    let _ = host_shim::wait(10.to_int64())
+    waited = waited + 10
+    cur_fd = require_fd_count(label)
+    cur_thr = require_thread_count(label)
+  }
+  (cur_fd, cur_thr)
+}
+
+fn run_smoke_shell(world : World, dir : String) -> Unit {
+  // sf_shell_stop() calls tokio::runtime::Runtime::shutdown_background(), so
+  // worker threads tear down kqueue/epoll/pipe fds and threads asynchronously.
+  // Run 1 warmup round to absorb one-time process-level initialization (e.g.
+  // rustls/OS crypto/global pools), record (fd_base, thr_base), then verify
+  // 2 full start/stop rounds strictly return to <= base for both fds and threads.
+  let fd_before = require_fd_count("before")
+  let thr_before = require_thread_count("before")
+
+  let _ = run_smoke_shell_round(dir, 0)
+  let (fd_base, thr_base) = wait_resources_settle("base", fd_before, thr_before, 1000)
+
+  let (rlen1, blen1) = run_smoke_shell_round(dir, 1)
+  let (fd_after_r1, thr_after_r1) = wait_resources_settle("r1", fd_base, thr_base, 1000)
+  if fd_after_r1 > fd_base || thr_after_r1 > thr_base {
+    panic(
+      "shell start/stop resource leak after round 1: fd base=" +
+      fd_base.to_string() +
+      " r1=" +
+      fd_after_r1.to_string() +
+      " thr base=" +
+      thr_base.to_string() +
+      " r1=" +
+      thr_after_r1.to_string(),
+    )
+  }
+
+  let (rlen2, blen2) = run_smoke_shell_round(dir, 2)
+  let (fd_after_r2, thr_after_r2) = wait_resources_settle("r2", fd_base, thr_base, 1000)
+  if fd_after_r2 > fd_base || thr_after_r2 > thr_base {
+    panic(
+      "shell start/stop resource leak after round 2: fd base=" +
+      fd_base.to_string() +
+      " r2=" +
+      fd_after_r2.to_string() +
+      " thr base=" +
+      thr_base.to_string() +
+      " r2=" +
+      thr_after_r2.to_string(),
+    )
+  }
+
+  let summary = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("ok", base_codec::json_bool(true)),
+      ("warmup_rounds", base_codec::json_int(1)),
+      ("rounds", base_codec::json_int(2)),
+      ("random_hex_len", base_codec::json_int(if rlen1 == rlen2 { rlen2 } else { 0 })),
+      ("storage_bytes_verified", base_codec::json_int(if blen1 == blen2 { blen2 } else { 0 })),
+      ("fd_before", base_codec::json_int(fd_before)),
+      ("fd_base", base_codec::json_int(fd_base)),
+      ("fd_after_r1", base_codec::json_int(fd_after_r1)),
+      ("fd_after_r2", base_codec::json_int(fd_after_r2)),
+      ("thr_before", base_codec::json_int(thr_before)),
+      ("thr_base", base_codec::json_int(thr_base)),
+      ("thr_after_r1", base_codec::json_int(thr_after_r1)),
+      ("thr_after_r2", base_codec::json_int(thr_after_r2)),
+    ]),
+  )
+  io_println(world, summary)
+}
+
+fn soak_one_step(i : Int) -> Int {
+  let m : Map[String, String] = Map::new()
+  let k1 = "chat-" + i.to_string()
+  let k2 = "thread-" + (i & 255).to_string()
+  let v1 = "payload-" + k1 + "-" + k2
+  m.set(k1, v1)
+  m.set(k2, "val-" + i.to_string())
+
+  let buf = Bytes::new(256)
+  buf[0] = (i & 0xFF) as Byte
+  buf[255] = ((i >> 8) & 0xFF) as Byte
+
+  let captured = [k1, v1]
+  let closure = fn(x : Int) -> Int {
+    let base_len = captured[0].length() + captured[1].length() + buf.length()
+    match m.get(k1) {
+      Some(s) => base_len + s.length() + x
+      None => base_len + x
+    }
+  }
+  closure(i & 7)
+}
+
+fn must_rss_bytes() -> Int64 {
+  let rss = host_shim::rss_bytes()
+  if rss <= 0.to_int64() {
+    panic("rss_bytes sampling failed: got " + rss.to_string())
+  }
+  rss
+}
+
+fn run_smoke_rc_soak(world : World, total_iters : Int) -> Unit {
+  // Warmup pass to stabilize allocator arenas before taking baseline RSS.
+  let warmup = if total_iters / 5 > 5000 { 5000 } else { total_iters / 5 }
+  let mut checksum : Int64 = 0.to_int64()
+  for w in 0..<warmup {
+    checksum = checksum + soak_one_step(w).to_int64()
+  }
+
+  let stages = 5
+  let step = if total_iters / stages > 0 { total_iters / stages } else { 1 }
+  let rss_baseline = must_rss_bytes()
+  io_println(
+    world,
+    "scope=acyclic-graph warmup=" +
+    warmup.to_string() +
+    " stage=0/" +
+    stages.to_string() +
+    " iter=0 rss_bytes=" +
+    rss_baseline.to_string() +
+    " rss_kib=" +
+    (rss_baseline / 1024.to_int64()).to_string(),
+  )
+
+  let mut rss_final = rss_baseline
+  let mut stage = 1
+  for i in 1..<(total_iters + 1) {
+    checksum = checksum + soak_one_step(i + warmup).to_int64()
+    if i == stage * step || i == total_iters {
+      let rss = must_rss_bytes()
+      rss_final = rss
+      io_println(
+        world,
+        "stage=" +
+        stage.to_string() +
+        "/" +
+        stages.to_string() +
+        " iter=" +
+        i.to_string() +
+        " rss_bytes=" +
+        rss.to_string() +
+        " rss_kib=" +
+        (rss / 1024.to_int64()).to_string(),
+      )
+      stage = stage + 1
+    }
+  }
+
+  let delta = rss_final - rss_baseline
+  let max_growth : Int64 = (2 * 1024 * 1024).to_int64()
+  if delta > max_growth {
+    panic(
+      "rc_soak RSS growth exceeded 2 MiB budget: baseline=" +
+      rss_baseline.to_string() +
+      " final=" +
+      rss_final.to_string() +
+      " delta=" +
+      delta.to_string(),
+    )
+  }
+  io_println(
+    world,
+    "rc_soak ok scope=acyclic-graph iters=" +
+    total_iters.to_string() +
+    " delta_bytes=" +
+    delta.to_string() +
+    " checksum=" +
+    checksum.to_string(),
+  )
+}
+
+fn run_builder_footprint(sep : String, keep_open : Bool) -> Unit {
+  // No Rust shell needed: footprint reads LF-terminated JSON request lines (bounded to
+  // host_shim::MAX_LINE_BYTES = 16 MiB) from stdin. Without `--keep-open`, answers one
+  // line and exits (preserving the one-shot CLI contract); with `--keep-open`, serves
+  // sequential requests on one process until stdin EOF or stdout write failure.
+  if !host_shim::start("", true) {
+    host_shim::exit_process(1)
+  }
+  let reader = host_shim::LineReader::new()
+  let mut running = true
+  let mut write_failed = false
+  let wait_ms = if keep_open { (-1).to_int64() } else { 5000.to_int64() }
+
+  while running {
+    match host_shim::wait(wait_ms) {
+      None => ()
+      Some(host_shim::HostEvent::StdinEof) => {
+        // Match MoonBit host.line(): only complete LF-terminated frames are accepted;
+        // an unterminated fragment at EOF exits 0 quietly without responding.
+        running = false
+      }
+      Some(host_shim::HostEvent::StdinData(chunk)) => {
+        let items = reader.push(chunk)
+        for i in 0..<items.length() {
+          let out = match items[i] {
+            host_shim::LineItem::Line(line) => base_codec::json_stringify(footprint::answer(line, sep))
+            host_shim::LineItem::TooLong(_) => base_codec::json_stringify(footprint::error_json("line too long", "EINVAL"))
+          }
+          if !host_shim::write_stdout_line(out) {
+            write_failed = true
+            running = false
+            break
+          }
+          if keep_open {
+            host_shim::malloc_trim()
+          } else {
+            running = false
+            break
+          }
+        }
+      }
+      Some(_) => ()
+    }
+  }
+
+  host_shim::stop()
+  host_shim::exit_process(if write_failed { 1 } else { 0 })
+}
+
+fn flag_value(argv : Array[String], name : String) -> Option[String] {
+  for i in 1..<argv.length() {
+    if argv[i] == name && i + 1 < argv.length() {
+      return Some(argv[i + 1])
+    }
+  }
+  None
+}
+
+fn flag_present(argv : Array[String], name : String) -> Bool {
+  for i in 1..<argv.length() {
+    if argv[i] == name {
+      return true
+    }
+  }
+  false
+}
+
+fn run_smoke_mux_churn(world : World, cycles : Int, shell_dir : String) -> Unit {
+  let events : Array[host_shim::HostEvent] = []
+  let mut ev_head = 0
+  let transport = builders_core::MuxTransport::{
+    call_async: fn(id : Int64, op : String, _json : String, _bytes : Option[Bytes]) -> Unit {
+      let err_text = if op == "iroh.connect" { "cancelled" } else { "" }
+      events.push(
+        host_shim::HostEvent::ShellDone(host_shim::ShellDone::{
+          id: id,
+          error: err_text,
+          json: if err_text.length() > 0 { "" } else { "{\"ok\":true}" },
+          bytes: if err_text.length() > 0 { None } else { Some("ok".to_bytes()) },
+        }),
+      )
+    },
+    call_sync: fn(_op : String, _json : String) -> String { "{\"value\":true}" },
+    write_stdout_line: fn(_line : String) -> Bool { true },
+    write_stdout_frame: fn(_head : Array[(String, base_codec::Json)], _body : Bytes) -> Bool { true },
+    now_ms: host_shim::now_ms,
+    wall_ms: host_shim::wall_ms,
+    wait: fn(_ms : Int64) -> Option[host_shim::HostEvent] {
+      if ev_head < events.length() {
+        let ev = events[ev_head]
+        ev_head = ev_head + 1
+        if ev_head == events.length() {
+          events.clear()
+          ev_head = 0
+        }
+        Some(ev)
+      } else {
+        None
+      }
+    },
+  }
+  let mux = builders_core::ShellMux::new(transport, start_stdin=false)
+  let outbox = builders_core::SerialOutbox::new()
+  let owners : Map[Int, Int] = Map::new()
+
+  let run_batch = fn(start_i : Int, count : Int) -> Unit {
+    for k in 0..<count {
+      let h = start_i + k
+      owners.set(h, h)
+      // Enqueue 2 writes on the SAME handle to exercise SerialOutbox queueing & FIFO drain.
+      let w1 = outbox.send(
+        mux,
+        h,
+        builders_core::MuxToken::Write(h),
+        "tcp.write",
+        base_codec::json_obj([("id", base_codec::json_int(h))]),
+        Some("payload-1".to_bytes()),
+      )
+      let w2 = outbox.send(
+        mux,
+        h,
+        builders_core::MuxToken::Write(h),
+        "tcp.write",
+        base_codec::json_obj([("id", base_codec::json_int(h))]),
+        Some("payload-2".to_bytes()),
+      )
+      if !(w1 is Some(_)) || !(w2 is None) {
+        let _ = host_shim::write_stderr_line("smoke-mux-churn: expected queued second write")
+        host_shim::exit_process(1)
+      }
+      // Step 1 completes w1 and dispatches queued w2; Step 2 completes w2 and retires handle.
+      let mut steps = 0
+      while owners.contains(h) && steps < 4 {
+        steps = steps + 1
+        let _ = mux.step(
+          0.to_int64(),
+          fn(_l : String) -> Unit {},
+          fn() -> Unit {},
+          fn(tok : builders_core::MuxToken, done : host_shim::ShellDone) -> Unit {
+            match tok {
+              builders_core::MuxToken::Write(owner_h) => {
+                match outbox.on_complete(mux, owner_h, done.id) {
+                  Some(_) => ()
+                  None => {
+                    outbox.close_handle(owner_h)
+                    owners.remove(owner_h)
+                  }
+                }
+              }
+              _ => ()
+            }
+          },
+        )
+      }
+      // Exercise Connect -> sync cancel (pending kept) -> ShellDone(cancelled) retirement every 10th cycle.
+      if k % 10 == 0 {
+        let cid = mux.call_async(
+          builders_core::MuxToken::Connect(h, k.to_int64()),
+          "iroh.connect",
+          base_codec::json_obj([("id", base_codec::json_int(h))]),
+          None,
+        )
+        let _ = mux.cancel(cid)
+        if !mux.has_pending(cid) {
+          let _ = host_shim::write_stderr_line("smoke-mux-churn: cancel must not delete pending")
+          host_shim::exit_process(1)
+        }
+        let mut saw_cancel = false
+        let _ = mux.step(
+          0.to_int64(),
+          fn(_l : String) -> Unit {},
+          fn() -> Unit {},
+          fn(_tok : builders_core::MuxToken, done : host_shim::ShellDone) -> Unit {
+            if done.error == "cancelled" {
+              saw_cancel = true
+            }
+          },
+        )
+        if !saw_cancel || mux.has_pending(cid) {
+          let _ = host_shim::write_stderr_line("smoke-mux-churn: cancel completion failed")
+          host_shim::exit_process(1)
+        }
+      }
+    }
+  }
+
+  // Real native loopback TCP socket FD open/close churn through libstillfail_shell.a + ShellMux::host.
+  if !host_shim::start(shell_dir, false) {
+    let _ = host_shim::write_stderr_line("smoke-mux-churn: host_shim::start failed for " + shell_dir)
+    host_shim::exit_process(1)
+  }
+  let real_mux = builders_core::ShellMux::host(start_stdin=false)
+
+  let close_listener_best_effort = fn(lid : Int64) -> Unit {
+    if lid < 0.to_int64() {
+      return
+    }
+    let lc = real_mux.call_async(
+      builders_core::MuxToken::Close(-1),
+      "listen.close",
+      base_codec::json_obj([("id", sql_db::int64_to_json(lid))]),
+      None,
+    )
+    let mut guard_steps = 0
+    while real_mux.has_pending(lc) && guard_steps < 16 {
+      guard_steps = guard_steps + 1
+      let progressed = real_mux.step(
+        1000.to_int64(),
+        fn(_l : String) -> Unit {},
+        fn() -> Unit {},
+        fn(_tok : builders_core::MuxToken, _done : host_shim::ShellDone) -> Unit {},
+      )
+      if !progressed {
+        break
+      }
+    }
+  }
+
+  let run_native_tcp_churn = fn(n_iters : Int) -> Unit {
+    let l_id_call = real_mux.call_async(
+      builders_core::MuxToken::Tagged(1, 0, 0.to_int64()),
+      "tcp.listen",
+      base_codec::json_obj([("port", base_codec::json_int(0))]),
+      None,
+    )
+    let mut listener_id : Int64 = -1.to_int64()
+    let mut port_num : Int = 0
+    let mut listen_err = ""
+    while real_mux.has_pending(l_id_call) {
+      let progressed = real_mux.step(
+        5000.to_int64(),
+        fn(_l : String) -> Unit {},
+        fn() -> Unit {},
+        fn(_tok : builders_core::MuxToken, done : host_shim::ShellDone) -> Unit {
+          if done.error.length() > 0 {
+            listen_err = done.error
+            return
+          }
+          match builders_core::decode_shell_done(done) {
+            Ok((Some(j), _)) => {
+              match j {
+                base_codec::Json::Obj(fs) => {
+                  for fi in 0..<fs.length() {
+                    let (fk, fv) = fs[fi]
+                    if fk == "id" {
+                      match fv {
+                        base_codec::Json::Num(d, _) => listener_id = d.to_int64()
+                        _ => ()
+                      }
+                    } else if fk == "port" {
+                      match fv {
+                        base_codec::Json::Num(d, _) => port_num = d.to_int()
+                        _ => ()
+                      }
+                    }
+                  }
+                }
+                _ => ()
+              }
+            }
+            Err(e) => listen_err = e.message
+            _ => ()
+          }
+        },
+      )
+      if !progressed {
+        listen_err = "timed out waiting for tcp.listen"
+        break
+      }
+    }
+    if listen_err.length() > 0 || listener_id < 0.to_int64() || port_num <= 0 {
+      let _ = host_shim::write_stderr_line("smoke-mux-churn: tcp.listen failed: " + listen_err)
+      host_shim::stop()
+      host_shim::exit_process(1)
+    }
+    for iter in 0..<n_iters {
+      let acc_call = real_mux.call_async(
+        builders_core::MuxToken::Accept(iter),
+        "tcp.accept",
+        base_codec::json_obj([("id", sql_db::int64_to_json(listener_id))]),
+        None,
+      )
+      let open_call = real_mux.call_async(
+        builders_core::MuxToken::Connect(iter, 0.to_int64()),
+        "tcp.open",
+        base_codec::json_obj([("port", base_codec::json_int(port_num))]),
+        None,
+      )
+      let mut acc_conn : Int64 = -1.to_int64()
+      let mut cli_conn : Int64 = -1.to_int64()
+      let mut fail_msg = ""
+      while (real_mux.has_pending(acc_call) || real_mux.has_pending(open_call)) && fail_msg.length() == 0 {
+        let progressed = real_mux.step(
+          5000.to_int64(),
+          fn(_l : String) -> Unit {},
+          fn() -> Unit {},
+          fn(tok : builders_core::MuxToken, done : host_shim::ShellDone) -> Unit {
+            let op_name = match tok {
+              builders_core::MuxToken::Accept(_) => "tcp.accept"
+              builders_core::MuxToken::Connect(_, _) => "tcp.open"
+              _ => "tcp.unknown"
+            }
+            if done.error.length() > 0 {
+              fail_msg = op_name + " failed at iter " + iter.to_string() + ": " + done.error
+              return
+            }
+            match builders_core::decode_shell_done(done) {
+              Ok((Some(base_codec::Json::Obj(fs)), _)) => {
+                for fi in 0..<fs.length() {
+                  let (fk, fv) = fs[fi]
+                  if fk == "id" {
+                    match fv {
+                      base_codec::Json::Num(d, _) => {
+                        match tok {
+                          builders_core::MuxToken::Accept(_) => acc_conn = d.to_int64()
+                          builders_core::MuxToken::Connect(_, _) => cli_conn = d.to_int64()
+                          _ => ()
+                        }
+                      }
+                      _ => ()
+                    }
+                  }
+                }
+              }
+              Err(e) => fail_msg = op_name + " decode failed at iter " + iter.to_string() + ": " + e.message
+              _ => fail_msg = op_name + " unexpected payload at iter " + iter.to_string()
+            }
+          },
+        )
+        if !progressed {
+          fail_msg = "timeout waiting for tcp.accept/tcp.open at iter " + iter.to_string()
+          break
+        }
+      }
+      if fail_msg.length() > 0 || acc_conn < 0.to_int64() || cli_conn < 0.to_int64() {
+        let _ = host_shim::write_stderr_line(
+          "smoke-mux-churn: " +
+          (if fail_msg.length() > 0 { fail_msg } else { "tcp.accept/open missing conn id at iter " + iter.to_string() }),
+        )
+        close_listener_best_effort(listener_id)
+        host_shim::stop()
+        host_shim::exit_process(1)
+      }
+      let c1 = real_mux.call_async(
+        builders_core::MuxToken::Close(iter * 2),
+        "tcp.close",
+        base_codec::json_obj([("id", sql_db::int64_to_json(cli_conn))]),
+        None,
+      )
+      let c2 = real_mux.call_async(
+        builders_core::MuxToken::Close(iter * 2 + 1),
+        "tcp.close",
+        base_codec::json_obj([("id", sql_db::int64_to_json(acc_conn))]),
+        None,
+      )
+      while real_mux.has_pending(c1) || real_mux.has_pending(c2) {
+        let _ = real_mux.step(
+          5000.to_int64(),
+          fn(_l : String) -> Unit {},
+          fn() -> Unit {},
+          fn(_tok : builders_core::MuxToken, done : host_shim::ShellDone) -> Unit {
+            if done.error.length() > 0 {
+              let _ = host_shim::write_stderr_line("smoke-mux-churn: tcp.close failed: " + done.error)
+              host_shim::stop()
+              host_shim::exit_process(1)
+            }
+          },
+        )
+      }
+    }
+    let lc = real_mux.call_async(
+      builders_core::MuxToken::Close(-1),
+      "listen.close",
+      base_codec::json_obj([("id", sql_db::int64_to_json(listener_id))]),
+      None,
+    )
+    while real_mux.has_pending(lc) {
+      let _ = real_mux.step(
+        5000.to_int64(),
+        fn(_l : String) -> Unit {},
+        fn() -> Unit {},
+        fn(_tok : builders_core::MuxToken, done : host_shim::ShellDone) -> Unit {
+          if done.error.length() > 0 {
+            let _ = host_shim::write_stderr_line("smoke-mux-churn: listen.close failed: " + done.error)
+            host_shim::stop()
+            host_shim::exit_process(1)
+          }
+        },
+      )
+    }
+  }
+
+  // Warmup both mock mux and real Tokio/shell runtime before baseline RSS/FD snapshot.
+  run_batch(0, 1000)
+  run_native_tcp_churn(5)
+  let rss_before = host_shim::rss_bytes()
+  let fd_before = host_shim::open_fd_count()
+  if rss_before <= 0.to_int64() || fd_before <= 0 {
+    let _ = host_shim::write_stderr_line(
+      "smoke-mux-churn: invalid baseline metrics rss_before=" +
+      rss_before.to_string() +
+      " fd_before=" +
+      fd_before.to_string(),
+    )
+    host_shim::stop()
+    host_shim::exit_process(1)
+  }
+
+  let native_fd_cycles = cycles
+  run_batch(1000, cycles)
+  run_native_tcp_churn(native_fd_cycles)
+
+  let rss_after = host_shim::rss_bytes()
+  let fd_after = host_shim::open_fd_count()
+  let rss_delta = rss_after - rss_before
+  let fd_delta = fd_after - fd_before
+  host_shim::stop()
+
+  if rss_after <= 0.to_int64() || fd_after <= 0 {
+    let _ = host_shim::write_stderr_line("smoke-mux-churn: invalid post-churn metrics")
+    host_shim::exit_process(1)
+  }
+  if mux.pending_len() != 0 ||
+  real_mux.pending_len() != 0 ||
+  outbox.in_flight_count() != 0 ||
+  outbox.queued_handles() != 0 ||
+  owners.length() != 0 {
+    let _ = host_shim::write_stderr_line(
+      "smoke-mux-churn: non-empty tables pending=" +
+      mux.pending_len().to_string() +
+      " real_pending=" +
+      real_mux.pending_len().to_string() +
+      " in_flight=" +
+      outbox.in_flight_count().to_string() +
+      " queued=" +
+      outbox.queued_handles().to_string() +
+      " owners=" +
+      owners.length().to_string(),
+    )
+    host_shim::exit_process(1)
+  }
+  if fd_delta != 0 {
+    let _ = host_shim::write_stderr_line("smoke-mux-churn: open fd delta must be 0, got " + fd_delta.to_string())
+    host_shim::exit_process(1)
+  }
+  let max_rss_delta : Int64 = (16 * 1024 * 1024).to_int64()
+  if rss_delta > max_rss_delta {
+    let _ = host_shim::write_stderr_line("smoke-mux-churn: rss grew by " + rss_delta.to_string())
+    host_shim::exit_process(1)
+  }
+  io_println(
+    world,
+    "{\"ok\":true,\"cycles\":" +
+    cycles.to_string() +
+    ",\"native_fd_cycles\":" +
+    native_fd_cycles.to_string() +
+    ",\"rss_delta\":" +
+    rss_delta.to_string() +
+    ",\"fd_delta\":" +
+    fd_delta.to_string() +
+    "}",
+  )
+}
+
+fn usage_exit() -> Unit {
+  let _ = host_shim::write_stderr_line(
+    "usage: stillfail-pion [--version | --smoke-stdio | --smoke-sqlite <db> | --smoke-shell [dir] | --smoke-rc-soak [iters] | --builder footprint [--sep <sep>] [--keep-open] | --builder memory [--shell-dir <dir>] [--sep <sep>] | --builder packed [--shell-dir <dir>] | --builder replica-export --db <file> [--replica <dir>] [--data-dir <dir>] [--origin <id>] [--sep <sep>] | --builder replica-restore --db <file> --data <dir> [--now <ms>] [--sep <sep>] | --builder replica-carry [--sep <sep>] | --builder replica-chat --dir <gen> --work <file> --thread <id> [--entries <n>] [--text <n>] [--bytes <n>] [--sep <sep>] [--shell-dir <dir>] | --builder archive-marks|session-bindings|session-counts|signin-save|post-blocks|usage-retire|widget-sources|card-posts|closed-cards|people-since|session-up-jobs|workspace-up-jobs|outflow-chats|search-scope|session-list|archive-last|page-letters|legacy-edits|legacy-said|session-backfill|recent-chat|vault-uses|turn-counts|said|cc-index|usage-check|live-locator --db <file>]",
+  )
+  host_shim::exit_process(2)
+}
+
+pub fn run_reader_cli(world : World, argv : Array[String]) -> Unit {
+  if argv.length() < 2 {
+    run_version(world)
+    return
+  }
+  let cmd = argv[1]
+  if cmd == "--version" {
+    run_version(world)
+  } else if cmd == "--smoke-stdio" {
+    run_smoke_stdio()
+  } else if cmd == "--smoke-sqlite" {
+    let db_path = if argv.length() >= 3 { argv[2] } else { "/tmp/stillfail-pion-smoke.db" }
+    run_smoke_sqlite(world, db_path)
+  } else if cmd == "--smoke-shell" {
+    let dir = if argv.length() >= 3 {
+      argv[2]
+    } else {
+      "/tmp/stillfail-pion-shell-" + host_shim::pid().to_string()
+    }
+    run_smoke_shell(world, dir)
+  } else if cmd == "--smoke-rc-soak" {
+    let iters = if argv.length() >= 3 { parse_positive_int(argv[2], 50000) } else { 50000 }
+    run_smoke_rc_soak(world, iters)
+  } else if cmd == "--smoke-mux-churn" {
+    let cycles = if argv.length() >= 3 { parse_positive_int(argv[2], 10000) } else { 10000 }
+    let shell_dir = if argv.length() >= 4 {
+      argv[3]
+    } else {
+      "/tmp/stillfail-pion-mux-" + host_shim::pid().to_string()
+    }
+    run_smoke_mux_churn(world, cycles, shell_dir)
+  } else if cmd == "--smoke-history-marks" {
+    match (flag_value(argv, "--data"), flag_value(argv, "--path"), flag_value(argv, "--runtime")) {
+      (Some(data_dir), Some(tpath), Some(rt)) => {
+        let sep = match flag_value(argv, "--sep") {
+          Some(s) => s
+          None => "/"
+        }
+        host_shim::exit_process(builders_search::run_smoke_history_marks(data_dir, tpath, rt, sep))
+      }
+      _ => usage_exit()
+    }
+  } else {
+    match flag_value(argv, "--builder") {
+      Some("footprint") => {
+        let sep = match flag_value(argv, "--sep") {
+          Some(s) => s
+          None => footprint::default_sep()
+        }
+        let keep_open = flag_present(argv, "--keep-open")
+        run_builder_footprint(sep, keep_open)
+      }
+      Some("memory") => {
+        let shell_dir = match flag_value(argv, "--shell-dir") {
+          Some(d) => d
+          None => "."
+        }
+        let sep = match flag_value(argv, "--sep") {
+          Some(s) => s
+          None => "/"
+        }
+        memory::run(shell_dir, sep)
+      }
+      Some("packed") => {
+        let shell_dir = match flag_value(argv, "--shell-dir") {
+          Some(d) => d
+          None => "."
+        }
+        host_shim::exit_process(packed::run(shell_dir))
+      }
+      Some("archive-marks") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_archive_marks(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("session-bindings") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_session_bindings(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("session-counts") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_session_counts(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("signin-save") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_signin_save(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("post-blocks") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_post_blocks(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("usage-retire") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_usage_retire(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("widget-sources") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_widget_sources(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("card-posts") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_card_posts(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("closed-cards") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_closed_cards(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("people-since") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_core::run_people_since(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("session-up-jobs") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_index::run_session_up_jobs(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("workspace-up-jobs") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_index::run_workspace_up_jobs(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("outflow-chats") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_index::run_outflow_chats(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("search-scope") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_index::run_search_scope(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("session-list") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_index::run_session_list(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("archive-last") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_stateful::run_archive_last(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("page-letters") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_stateful::run_page_letters(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("legacy-edits") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_legacy::run_legacy_edits(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("legacy-said") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_legacy::run_legacy_said(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("session-backfill") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_legacy::run_session_backfill(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("recent-chat") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_recent::run_recent_chat(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("vault-uses") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_vault::run_vault_uses(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("turn-counts") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_requested::run_turn_counts(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("said") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_requested::run_said(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("cc-index") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_requested::run_cc_index(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("usage-check") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_requested::run_usage_check(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("live-locator") => {
+        match (flag_value(argv, "--db"), flag_value(argv, "--data")) {
+          (Some(db_path), Some(data_dir)) => {
+            let sep = match flag_value(argv, "--sep") {
+              Some(s) => s
+              None => "/"
+            }
+            host_shim::exit_process(locate::run_live_locator(db_path, data_dir, sep))
+          }
+          _ => usage_exit()
+        }
+      }
+      Some("replica-export") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_replica::run_replica_export(argv, db_path))
+          None => usage_exit()
+        }
+      }
+      Some("replica-restore") => {
+        match (flag_value(argv, "--db"), flag_value(argv, "--data")) {
+          (Some(db_path), Some(data_dir)) => host_shim::exit_process(builders_replica::run_replica_restore(argv, db_path, data_dir))
+          _ => usage_exit()
+        }
+      }
+      Some("replica-carry") => {
+        host_shim::exit_process(builders_replica::run_replica_carry(argv))
+      }
+      Some("replica-chat") => {
+        host_shim::exit_process(builders_replica::run_replica_chat(argv))
+      }
+      Some("usage-cache") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => host_shim::exit_process(builders_usage::run_usage_cache(db_path))
+          None => usage_exit()
+        }
+      }
+      Some("usage-counter") => {
+        match flag_value(argv, "--db") {
+          Some(db_path) => {
+            let sep = match flag_value(argv, "--sep") {
+              Some(s) => s
+              None => "/"
+            }
+            host_shim::exit_process(builders_usage::run_usage_counter(db_path, sep))
+          }
+          None => usage_exit()
+        }
+      }
+      Some("search") => {
+        match (flag_value(argv, "--db"), flag_value(argv, "--data")) {
+          (Some(db_path), Some(data_dir)) => {
+            let sep = match flag_value(argv, "--sep") {
+              Some(s) => s
+              None => "/"
+            }
+            host_shim::exit_process(builders_search::run_search(db_path, data_dir, sep))
+          }
+          _ => usage_exit()
+        }
+      }
+      Some("forward") => {
+        let shell_dir = match flag_value(argv, "--shell-dir") {
+          Some(d) => d
+          None => "."
+        }
+        let listen_fd : Option[Int] = match flag_value(argv, "--listen-fd") {
+          Some(fd_str) => Some(builders_replica::parse_int_flag(Some(fd_str), -1))
+          None => None
+        }
+        let listen_port = builders_replica::parse_int_flag(flag_value(argv, "--listen-port"), 0)
+        let to_port = builders_replica::parse_int_flag(flag_value(argv, "--to"), 0)
+        host_shim::exit_process(front::run_forward(shell_dir, listen_fd, listen_port, to_port))
+      }
+      Some("mesh") => {
+        let shell_dir = match flag_value(argv, "--shell-dir") {
+          Some(d) => d
+          None => "."
+        }
+        let socket_path = match flag_value(argv, "--socket") {
+          Some(s) => s
+          None => "mesh.sock"
+        }
+        host_shim::exit_process(front::run_mesh(shell_dir, socket_path, sql_db::stringify_json))
+      }
+      None => {
+        match flag_value(argv, "--data") {
+          Some(data_dir) => {
+            let sep = match flag_value(argv, "--sep") {
+              Some(s) => s
+              None => "/"
+            }
+            match flag_value(argv, "--sessions") {
+              Some(_) => host_shim::exit_process(reader_sessions::run_sessions(data_dir, sep))
+              None => {
+                if flag_present(argv, "--sessions") {
+                  usage_exit()
+                } else {
+                  match flag_value(argv, "--serve") {
+                    Some(socket) => host_shim::exit_process(reader_serve::run_serve(data_dir, sep, socket))
+                    None => {
+                      if flag_present(argv, "--serve") {
+                        usage_exit()
+                      } else {
+                        host_shim::exit_process(reader_data::run_data(data_dir, sep))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          None => usage_exit()
+        }
+      }
+      _ => usage_exit()
+    }
+  }
+}

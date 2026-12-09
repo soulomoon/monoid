@@ -52,7 +52,7 @@ const PENDING = "new:";
 /// each is that session's (`#madeTo`), the page's own topic all along. `chat` and what is made of it (`chatJobs`,
 /// `chatSubchats`, `imageNear`) follow the key themselves (views.ts `pendingThread`); a topic of `TOPICS` named by `session` is one of
 /// the two (test/made-key.test.ts).
-export const OF_A_SESSION = new Set(["chatRow", "chatPeek", "chatFeedback"]);
+export const OF_A_SESSION = new Set(["chatRow", "chatWatch", "chatPeek", "chatFeedback"]);
 export const SESSION_FOLLOWS_KEY = new Set(["chat", "chatJobs", "chatSubchats", "imageNear"]);
 
 export class Router implements Source {
@@ -123,7 +123,11 @@ export class Router implements Source {
         // An account signed out: nothing of it is shown any more.
         if (!core.accounts.list().some((a) => a.sub === topic.account)) return { err: CoreError.signedOut(t("core-logic.accounts.signed_out")) };
         const error = core.cloudSync.topicError(topic);
-        return error ? { err: error } : undefined;
+        if (error) return { err: error };
+        if (topic.topic === "admin" && topic.list === "me" && core.cloudSync.isOperator(String(topic.account))) {
+          return { ok: { operator: true } };
+        }
+        return undefined;
       }
       case "status":
         return { ok: this.statusValue(typeof topic.workspace === "string" ? topic.workspace : null) };

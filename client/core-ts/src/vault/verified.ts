@@ -19,14 +19,18 @@ export function checkWith(c: Check | null): void {
 /// Where what was found is kept past this run (the device's storage), set as the core starts.
 export type Kept = { get(key: string): unknown; put(key: string, ok: boolean): void };
 let kept: Kept | null = null;
-const here = new Map<string, boolean>();
+type Entry = { ok: boolean; persisted: boolean };
+const here = new Map<string, Entry>();
 const HERE_MOST = 4096;
 
 /// How many signatures were checked in fact (not answered as checked before).
 export const verifies = { count: 0 };
 
 export function keepVerified(k: Kept | null): void {
-  kept = k;
+  if (k !== kept) {
+    kept = k;
+    for (const entry of here.values()) entry.persisted = false;
+  }
 }
 
 /// What was found this run let go of, as a run anew has none (what is kept stays): tests'.
@@ -38,18 +42,23 @@ export function forgetVerifiedHere(): void {
 function once(alg: string, pub: Uint8Array, sig: Uint8Array, msg: Uint8Array, check: () => boolean): boolean {
   const key = hex(sha256(utf8(`${alg}\u0000${hex(pub)}\u0000${hex(sig)}\u0000${hex(sha256(msg))}`)));
   const mine = here.get(key);
+  if (mine !== undefined) {
+    if (kept !== null && !mine.persisted) {
+      if (typeof kept.get(key) !== "boolean") kept.put(key, mine.ok);
+      mine.persisted = true;
+    }
+    return mine.ok;
+  }
   const stored = kept?.get(key);
-  const known = mine ?? stored;
-  if (typeof known === "boolean") {
-    here.set(key, known);
-    // (found this run before what it is kept in was given: kept now)
-    if (typeof stored !== "boolean") kept?.put(key, known);
-    return known;
+  if (typeof stored === "boolean") {
+    if (here.size >= HERE_MOST) here.delete(here.keys().next().value!);
+    here.set(key, { ok: stored, persisted: true });
+    return stored;
   }
   const ok = check();
   verifies.count++;
   if (here.size >= HERE_MOST) here.delete(here.keys().next().value!);
-  here.set(key, ok);
+  here.set(key, { ok, persisted: kept !== null });
   kept?.put(key, ok);
   return ok;
 }

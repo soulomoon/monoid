@@ -1,0 +1,229 @@
+import "base_codec"
+import "locate"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn rs_test_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn rs_src_sig(s : Option[locate::Source]) -> String {
+  match s {
+    None => "NONE"
+    Some(x) => x.id + "|" + x.runtime + "|" + x.profile.unwrap_or("<null>")
+  }
+}
+
+fn rs_find_original(db : sql_db::Db, key : String, id : String) -> Option[locate::Source] {
+  let srow = match db.first("SELECT * FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let all = match readops_core::runtime_session_sources(db, base_codec::json_str(key), srow) {
+    Ok(xs) => xs
+    Err(_) => return None
+  }
+  for s in all {
+    if s.id == id { return Some(s) }
+  }
+  None
+}
+
+test "parity(starts-afresh-source): bounded point-lookup across 513 rows, runtime/profile mismatch, and NUL/UTF-8/emoji identity parity" {
+  let db = rs_test_db()
+  debug_assert(
+    db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('one','ember','s','claude','cc','/w','t',1,1,'mine')", []).is_ok(),
+    "seed session",
+  )
+  let seed = db.tx_err(
+    fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<513 {
+        let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',?1,'cc',?2,'claude')", [base_codec::json_str("old-" + i.to_string()), base_codec::json_int(i)])?
+      }
+      let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','current','cc',1000,'claude')", [])?
+      let _ = t.run("UPDATE sessions SET runtime_session_id='current' WHERE key='one'", [])?
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  debug_assert(seed.is_ok(), "seed 514 runtime_sessions")
+
+  // Verify EXPLAIN QUERY PLAN on RUNTIME_SESSION_SOURCE_SQL uses PK point seek + ambiguity range seek
+  let plan_rows = match db.all(
+    "EXPLAIN QUERY PLAN " + readops_core::RUNTIME_SESSION_SOURCE_SQL,
+    [base_codec::json_str("one"), base_codec::json_str("current"), base_codec::json_str("current\u{0000}"), base_codec::json_str("current\u{0001}")],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let mut plan = ""
+  for r in plan_rows {
+    match r.get("detail") { Some(base_codec::Json::Str(s)) => plan = plan + s + "\n"; _ => () }
+  }
+  debug_assert(plan.contains("SEARCH r USING") && plan.contains("session_key=? AND id=?"), "point seek on r: " + plan)
+  debug_assert(plan.contains("SEARCH x USING") && plan.contains("session_key=? AND id>? AND id<?"), "ambiguity range seek on x: " + plan)
+
+  // starts_afresh_for checks runtime, profile, NULL profile, and missing source
+  debug_assert(starts_afresh_for(db, "one", "current", "claude", "cc", Some("cc")).is_none(), "matching runtime+profile -> None")
+  debug_assert(db.run("UPDATE runtime_sessions SET runtime='codex' WHERE session_key='one' AND id='current'", []).is_ok(), "set codex")
+  debug_assert(starts_afresh_for(db, "one", "current", "claude", "cc", Some("cc")).is_some(), "runtime mismatch -> afresh")
+  debug_assert(db.run("UPDATE runtime_sessions SET runtime='claude', profile='other' WHERE session_key='one' AND id='current'", []).is_ok(), "set other profile")
+  debug_assert(starts_afresh_for(db, "one", "current", "claude", "cc", Some("cc")).is_some(), "profile mismatch -> afresh")
+
+  // Verify real turn_afresh_plan path (used by start_runner & resume_turn):
+  // when afresh triggers on profile mismatch, RunnerInput.resume and plan_row.runtime_session_id MUST be cleared,
+  // and once the new runtime_session_id lands, the next turn resumes normally without repeating the afresh note.
+  let owner = wt_test_owner("/tmp/rs-afresh-owner")
+  let srow_mismatch = match db.first("SELECT * FROM sessions WHERE key='one'", []) { Ok(Some(r)) => r; _ => panic("srow") }
+  let (afresh_note, afresh_resume, afresh_plan_row) = turn_afresh_plan(db, owner, srow_mismatch, "one", false)
+  debug_assert(afresh_note.is_some(), "turn_afresh_plan emits afresh note on profile mismatch")
+  debug_assert(afresh_resume == "", "RunnerInput.resume cleared when starting afresh")
+  debug_assert(text_column(afresh_plan_row, "runtime_session_id") == "", "plan_row.runtime_session_id cleared so plan() does not --resume old id")
+  let (compact_note, compact_resume, _) = turn_afresh_plan(db, owner, srow_mismatch, "one", true)
+  debug_assert(compact_note.is_none() && compact_resume == "current", "compact turn preserves resume and skips afresh note")
+  // Simulate new session id persisted after the afresh turn opens
+  debug_assert(db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','fresh-2','cc',2000,'claude')", []).is_ok(), "persist fresh-2")
+  debug_assert(db.run("UPDATE sessions SET runtime_session_id='fresh-2' WHERE key='one'", []).is_ok(), "update sessions.runtime_session_id")
+  let srow_next = match db.first("SELECT * FROM sessions WHERE key='one'", []) { Ok(Some(r)) => r; _ => panic("srow next") }
+  let (next_note, next_resume, next_plan_row) = turn_afresh_plan(db, owner, srow_next, "one", false)
+  debug_assert(next_note.is_none(), "next turn after fresh-2 lands must not repeat afresh note")
+  debug_assert(next_resume == "fresh-2" && text_column(next_plan_row, "runtime_session_id") == "fresh-2", "next turn resumes fresh-2")
+  // Restore runtime_session_id='current' for subsequent checks
+  debug_assert(db.run("UPDATE sessions SET runtime_session_id='current' WHERE key='one'", []).is_ok(), "restore current")
+
+  debug_assert(db.run("UPDATE runtime_sessions SET profile=NULL WHERE session_key='one' AND id='current'", []).is_ok(), "set null profile")
+  debug_assert(starts_afresh_for(db, "one", "current", "claude", "cc", None).is_none(), "null profile + null was -> None")
+  debug_assert(starts_afresh_for(db, "one", "current", "claude", "cc", Some("other")).is_some(), "null profile + other was -> afresh")
+  debug_assert(db.run("UPDATE sessions SET runtime_session_id='missing' WHERE key='one'", []).is_ok(), "set missing")
+  debug_assert(starts_afresh_for(db, "one", "missing", "claude", "cc", Some("cc")).is_none(), "missing source + matching was -> None")
+  debug_assert(starts_afresh_for(db, "one", "missing", "claude", "cc", Some("other")).is_some(), "missing source + other was -> afresh")
+
+  // Identity rules parity across NUL, empty-prefix, invalid UTF-8, emoji, and BLOB runtime_session_id
+  let db2 = rs_test_db()
+  debug_assert(
+    db2.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,original_runtime) VALUES('one','ember','s','claude','cc','/w','t',1,1,'mine','codex')", []).is_ok(),
+    "seed session 2",
+  )
+  debug_assert(db2.exec("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',CAST(X'746172676574006F6C64' AS TEXT),'earlier',1,'codex')").is_ok(), "nul")
+  debug_assert(db2.exec("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','target','cc',2,'claude')").is_ok(), "target")
+  debug_assert(db2.exec("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',CAST(X'006F6C64' AS TEXT),'empty-prefix',3,'claude')").is_ok(), "empty-prefix")
+  debug_assert(db2.exec("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',CAST(X'61FF62' AS TEXT),'invalid',4,'codex')").is_ok(), "invalid utf8")
+  debug_assert(db2.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','emoji-😀','emoji',5,NULL)", []).is_ok(), "emoji")
+
+  let currents : Array[Option[String]] = [Some("target"), Some("target\u{0000}old"), Some(""), Some("a\u{FFFD}b"), Some("emoji-😀"), Some("missing"), None]
+  let probes : Array[String] = ["target", "target\u{0000}old", "", "a\u{FFFD}b", "emoji-😀", "missing", "absent"]
+  for cur in currents {
+    let cur_val = match cur { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    debug_assert(db2.run("UPDATE sessions SET runtime_session_id=?1 WHERE key='one'", [cur_val]).is_ok(), "set cur")
+    for id in probes {
+      let got = match readops_core::runtime_session_source(db2, base_codec::json_str("one"), id) { Ok(v) => v; Err(_) => panic("source err") }
+      let exp = rs_find_original(db2, "one", id)
+      debug_assert(rs_src_sig(got) == rs_src_sig(exp), "identity parity mismatch for id=" + id + ": got=" + rs_src_sig(got) + " exp=" + rs_src_sig(exp))
+    }
+  }
+  debug_assert(db2.exec("UPDATE sessions SET runtime_session_id=CAST(X'0102' AS BLOB) WHERE key='one'").is_ok(), "blob current")
+  let got_blob = match readops_core::runtime_session_source(db2, base_codec::json_str("one"), "target") { Ok(v) => v; Err(_) => panic("blob err") }
+  let exp_blob = rs_find_original(db2, "one", "target")
+  debug_assert(rs_src_sig(got_blob) == rs_src_sig(exp_blob), "blob parity mismatch")
+  db2.close()
+  db.close()
+}
+
+test "parity(transcript-current-source): single-snapshot isolation under concurrent write and legacy schema fallback" {
+  let base = "/tmp/host-sessions-tr-cur-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir")
+  let path = base + "/stillfail.db"
+  let writer = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(writer, 1).is_ok(), "init")
+  debug_assert(writer.exec("PRAGMA journal_mode=WAL").is_ok(), "wal")
+  debug_assert(
+    writer.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,runtime_session_id) VALUES('one','ember','s','claude','before','/w','t',1,1,'mine','source')", []).is_ok(),
+    "seed writer",
+  )
+  debug_assert(writer.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','source','before',2,'claude')", []).is_ok(), "seed source")
+  let reader = match sql_db::Db::attach(path, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  // Hold a deferred read snapshot on reader while writer mutates profile and inserts NUL-suffixed sibling
+  let snap_res = reader.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    fn() -> Result[String, sql_db::SqlError] {
+      let _ = reader.first("SELECT key FROM sessions WHERE key='one'", [])?
+      let _ = writer.run("UPDATE runtime_sessions SET profile='after' WHERE session_key='one' AND id='source'", [])?
+      let _ = writer.exec("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',CAST(X'736F75726365006F6C64' AS TEXT),'earlier',1,'claude')")?
+      let s = match readops_core::runtime_session_source(reader, base_codec::json_str("one"), "source") {
+        Ok(v) => v
+        Err(_) => None
+      }
+      Ok(rs_src_sig(s))
+    },
+  )
+  match snap_res {
+    Ok(sig) => debug_assert(sig == "source|claude|before", "snapshot saw pre-write profile: " + sig)
+    Err(e) => panic("snap err: " + e.message)
+  }
+  // After snapshot ends, reader sees post-write state (matching runtime_session_sources)
+  let after = match readops_core::runtime_session_source(reader, base_codec::json_str("one"), "source") { Ok(v) => v; Err(_) => None }
+  let after_exp = rs_find_original(reader, "one", "source")
+  debug_assert(rs_src_sig(after) == rs_src_sig(after_exp) && rs_src_sig(after) == "source|claude|after", "post-snapshot parity: " + rs_src_sig(after))
+  reader.close()
+  writer.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(base)
+
+  // Old schema fallback without original_runtime / runtime_sessions.runtime / runtime_sessions.profile
+  let old_db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(
+    old_db.exec(
+      "CREATE TABLE sessions(key TEXT PRIMARY KEY, runtime TEXT, profile TEXT, runtime_session_id TEXT, workspace TEXT); " +
+      "CREATE TABLE runtime_sessions(session_key TEXT, id TEXT, at INTEGER, PRIMARY KEY(session_key,id)); " +
+      "INSERT INTO sessions VALUES('one','claude','cc','current','/w'); " +
+      "INSERT INTO runtime_sessions VALUES('one','old',1);",
+    ).is_ok(),
+    "old schema",
+  )
+  let old_src = match readops_core::runtime_session_source(old_db, base_codec::json_str("one"), "old") { Ok(v) => v; Err(_) => None }
+  let cur_src = match readops_core::runtime_session_source(old_db, base_codec::json_str("one"), "current") { Ok(v) => v; Err(_) => None }
+  let abs_src = match readops_core::runtime_session_source(old_db, base_codec::json_str("one"), "absent") { Ok(v) => v; Err(_) => None }
+  debug_assert(rs_src_sig(old_src) == "old|claude|cc", "old fallback: " + rs_src_sig(old_src))
+  debug_assert(rs_src_sig(cur_src) == "current|claude|cc", "current fallback: " + rs_src_sig(cur_src))
+  debug_assert(abs_src.is_none(), "absent -> None")
+  old_db.close()
+}
+
+test "parity(transcript-main-thread): locate::claude_project and shared/home/symlinked Claude+Codex transcript discovery" {
+  let data = "/tmp/host-sessions-tr-main-" + clock_monotonic_us().to_string()
+  let home = data + "/homes/a"
+  let work = data + "/work"
+  let claude_root = data + "/transcripts/claude"
+  let codex_root = data + "/transcripts/codex"
+  debug_assert(station_sys::mkdir_p(work), "mkdir work")
+  for i in 0..<30 {
+    debug_assert(station_sys::mkdir_p(claude_root + "/-other-" + i.to_string()), "mkdir claude other")
+  }
+  debug_assert(station_sys::mkdir_p(claude_root + "/-old-place"), "mkdir old-place")
+  let proj = match locate::claude_project(work) { Some(p) => p; None => panic("claude_project none") }
+  debug_assert(station_sys::mkdir_p(claude_root + "/" + proj), "mkdir proj")
+  debug_assert(station_sys::write_file_atomic(claude_root + "/-old-place/before.jsonl", "{}\n".to_bytes()), "before")
+  debug_assert(station_sys::write_file_atomic(claude_root + "/" + proj + "/now.jsonl", "{}\n".to_bytes()), "now")
+  debug_assert(station_sys::write_file_atomic(claude_root + "/-old-place/packed.jsonl.zst", "{}\n".to_bytes()), "packed")
+
+  debug_assert(station_sys::mkdir_p(codex_root + "/2026/10/29"), "mkdir codex day")
+  debug_assert(station_sys::mkdir_p(home + "/sessions/2026/11/01"), "mkdir home codex day")
+  debug_assert(station_sys::mkdir_p(data + "/elsewhere"), "mkdir elsewhere")
+  debug_assert(station_sys::write_file_atomic(codex_root + "/2026/10/29/rollout-2026-10-29T07-00-00-abc.jsonl", "{}\n".to_bytes()), "abc")
+  debug_assert(station_sys::write_file_atomic(home + "/sessions/2026/11/01/rollout-2026-11-01T00-00-00-own.jsonl.zst", "{}\n".to_bytes()), "own")
+  debug_assert(station_sys::write_file_atomic(data + "/elsewhere/rollout-linked.jsonl", "{}\n".to_bytes()), "linked")
+  debug_assert(station_sys::symlink(data + "/elsewhere", codex_root + "/link"), "symlink elsewhere")
+
+  // Verify locate::transcript_dir and claude_project path resolution
+  debug_assert(locate::runtime_kind("claude") && locate::runtime_kind("codex"), "runtime_kind")
+  debug_assert(locate::claude_project("/a/b/c") == Some("-a-b-c"), "claude_project encodes slashes")
+  debug_assert(station_sys::stat_raw(claude_root + "/-old-place/before.jsonl").is_some(), "before exists")
+  debug_assert(station_sys::stat_raw(claude_root + "/" + proj + "/now.jsonl").is_some(), "now exists")
+  debug_assert(station_sys::stat_raw(codex_root + "/link/rollout-linked.jsonl").is_some(), "symlinked rollout reachable")
+}

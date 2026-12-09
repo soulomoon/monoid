@@ -4,8 +4,10 @@
 // (shownMessage, its words, its links) each time the chat was made. Counted, not timed.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Effect } from "effect";
 import { dbName } from "../src/data.ts";
 import { merge } from "../src/entries.ts";
+import { mentions } from "../src/present.ts";
 import type { NodeSql } from "../src/hosts/node-sql.ts";
 import type { SqlRow, SqlValue } from "../src/host.ts";
 import { holdLanguage } from "../src/i18n.ts";
@@ -249,6 +251,125 @@ test("chat_view_settles_only_mine_outbox_entries_and_marks_waiting_tail_across_m
     assert.deepEqual(u.value.outbox.map((m: J) => m.id), [keepId]);
     const waitingSeqs = u.value.messages.filter((m: J) => m.waiting === true).map((m: J) => m.seq);
     assert.deepEqual(waitingSeqs, [1199, 1200]);
+  } finally {
+    t.store.runner.shutdown();
+  }
+});
+
+test("slack_said_at_index_pushes_down_window_and_own_thread_and_caches_across_streaming_ticks", async () => {
+  const t = setup();
+  const u = ui();
+  try {
+    const sql = t.host.sqls.get(dbName("s1"))!;
+    // 1. Index exists on fresh DB and EXPLAIN QUERY PLAN uses it with zero temp B-tree.
+    const idx = sql.all("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'slack_said_at'");
+    assert.equal(idx.length, 1, "slack_said_at index created on open");
+    const planMoreOwn = sql.all("EXPLAIN QUERY PLAN SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity FROM slack_said WHERE station = ? AND session = ? AND at >= ? AND dest != ?", [ST, "k", 1000, "C0OWN/1.0"]).map((r) => String(r[3])).join(" | ");
+    assert.ok(planMoreOwn.includes("USING INDEX slack_said_at"), `expected slack_said_at, got: ${planMoreOwn}`);
+    assert.ok(!planMoreOwn.includes("TEMP B-TREE"), `unexpected temp B-tree: ${planMoreOwn}`);
+    const planOwnOnly = sql.all("EXPLAIN QUERY PLAN SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity FROM slack_said WHERE station = ? AND session = ? AND dest != ?", [ST, "k", "C0OWN/1.0"]).map((r) => String(r[3])).join(" | ");
+    assert.ok(planOwnOnly.includes("USING INDEX slack_said_at"), `expected slack_said_at for own-only, got: ${planOwnOnly}`);
+
+    // 2. Populate 500 historical Slack rows: 450 in own thread + 45 old external + 5 in-window external.
+    const items: [number, J][] = [];
+    for (let i = 0; i < 450; i++) {
+      items.push([i, { at: "1970-01-01T00:00:01Z", kind: "user", text: `<message via="slack" thread="C0OWN/1.0" from="Alice (U1)" ts="${1000 + i}">own ${i}</message>` }]);
+    }
+    for (let i = 0; i < 45; i++) {
+      items.push([450 + i, { at: "1970-01-01T00:00:01Z", kind: "user", text: `<message via="slack" thread="C0EXT/2.0" from="Bob (U2)" ts="${100 + i}">old ext ${i}</message>` }]);
+    }
+    for (let i = 0; i < 5; i++) {
+      items.push([495 + i, { at: "1970-01-01T00:00:01Z", kind: "user", text: `<message via="slack" thread="C0EXT/2.0" from="Bob (U2)" ts="${2000 + i}">recent ext ${i} <@U1></message>` }]);
+    }
+    t.data.putItems("transcript", ST, "k", items);
+
+    // Verify exact parity between slackSaidRange and full slackSaid + JS filter.
+    const allSaid = t.data.slackSaid(ST, "k");
+    assert.equal(allSaid.length, 500);
+    for (const opts of [
+      { own: "C0OWN/1.0", minAt: 2000_000, maxAt: null },
+      { own: "C0OWN/1.0", minAt: 2000_000, maxAt: 2003_000 },
+      { own: "C0OWN/1.0", minAt: null, maxAt: 120_000 },
+      { own: "C0OWN/1.0", minAt: null, maxAt: null },
+    ]) {
+      const got = t.data.slackSaidRange(ST, "k", opts);
+      const want = allSaid.filter((s) => (opts.own === null || s.to !== opts.own) && (opts.minAt === null || s.at >= opts.minAt) && (opts.maxAt === null || s.at < opts.maxAt));
+      assert.deepEqual(got, want);
+    }
+
+    // Narrowing a cached window (<= 256 rows) preserves array identity across repeated reads so #elsewhereKept hits.
+    const wide = t.data.slackSaidRange(ST, "k", { own: "C0OWN/1.0", minAt: 100_000, maxAt: null });
+    assert.equal(wide.length, 50);
+    const sub1 = t.data.slackSaidRange(ST, "k", { own: "C0OWN/1.0", minAt: 2000_000, maxAt: null });
+    const sub2 = t.data.slackSaidRange(ST, "k", { own: "C0OWN/1.0", minAt: 2000_000, maxAt: null });
+    assert.equal(sub1.length, 5);
+    assert.equal(sub1, sub2, "repeated narrowed sub-window reads reuse the same array reference");
+    // Widening back to the cached parent window still hits cache.
+    assert.equal(t.data.slackSaidRange(ST, "k", { own: "C0OWN/1.0", minAt: 100_000, maxAt: null }), wide);
+
+    // 3. Open Slack chat with `more=true` (first=10) and window starting at 2,000,000 ms.
+    const slackThread: J = { ...thread(2010_000), surface: "slack:T1", channel: "C0OWN", threadTs: "1.0" };
+    const entries: J[] = [
+      { ...message(10, "m10"), at: 2000_000 },
+      { ...message(11, "m11"), at: 2002_000 },
+      { ...message(12, "m12"), at: 2006_000 },
+    ];
+    t.subscribe(1, chatTopic);
+    t.set(threads(ST), [slackThread]);
+    t.set(pageOf, { first: 10, last: 12, entries, end: true, thread: slackThread });
+    t.set(sessionOf("k"), { session: fullSession("k", { connect: "slack:c1" }), threads: [slackThread], turns: [] });
+    t.set(overview(ST), overviewOf());
+    t.set(link(ST), { state: "online" });
+    await t.read(u, 1);
+
+    const gotElsewhere = [...u.value.elsewhere, ...u.value.messages.flatMap((m: J) => m.elsewhere ?? [])];
+    assert.equal(gotElsewhere.length, 5);
+    assert.equal(gotElsewhere[0].text, "recent ext 0 @Alice");
+    assert.deepEqual(u.value.messages.map((m: J) => (m.elsewhere ?? []).length), [2, 3, 0]);
+
+    // 4. Streaming ticks (session lastActiveAt + tail message appended past maxSaidAt): 0 slack_said SQL reads and identical output.
+    const counted = slackRows(sql);
+    const snapBefore = u.value.messages.map((m: J) => m.elsewhere ?? []);
+    for (let tick = 0; tick < 8; tick++) {
+      t.set(sessionOf("k"), { session: fullSession("k", { connect: "slack:c1", lastActiveAt: 3000 + tick }), threads: [slackThread], turns: [] });
+      if (tick === 4) {
+        t.set(pageOf, { first: 10, last: 13, entries: [...entries, { ...message(13, "m13"), at: 2010_000 }], end: true, thread: slackThread });
+      }
+      await t.read(u, 1);
+    }
+    assert.equal(counted.rows, 0, "streaming ticks and tail append past maxSaidAt must hit cache with 0 slack_said SQL rows");
+    assert.deepEqual(u.value.messages.slice(0, 3).map((m: J) => m.elsewhere ?? []), snapBefore);
+
+    // 5. New external slack_said item invalidates cache immediately and appears under m13.
+    t.data.putItems("transcript", ST, "k", [
+      [500, { at: "1970-01-01T00:00:01Z", kind: "user", text: `<message via="slack" thread="C0EXT/2.0" from="Bob (U2)" ts="2011">brand new</message>` }],
+    ]);
+    await t.read(u, 1);
+    assert.equal(u.value.messages[3].elsewhere?.length, 1);
+    assert.equal(u.value.messages[3].elsewhere[0].text, "brand new");
+
+    // 6. mentions() fast path parity on edge cases.
+    const named: [string, string][] = [["U1", ""], ["U1", "Alice"], ["U2", "@Bob"]];
+    assert.equal(mentions("plain text without mention", named, []), "plain text without mention");
+    assert.equal(mentions("hi <@U1> and <@U2> and <@> and <@u1> and <@U9", named, []), "hi @Alice and @Bob and <@> and <@u1> and <@U9");
+
+    // 7. Upgrading a non-empty DB missing slack_said_at defers index creation off cold open, then creates it in
+    // the background without touching slack_who.
+    sql.exec("DROP INDEX slack_said_at");
+    t.store.runner.shutdown();
+    const reopened = setup({ host: t.host });
+    try {
+      const idxOnOpen = sql.all("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'slack_said_at'");
+      assert.equal(idxOnOpen.length, 0, "slack_said_at deferred off cold open for non-empty slack_said");
+      // Bob's earliest ts (100) precedes Alice's (1000), so ORDER BY first puts U2 before U1.
+      assert.deepEqual(reopened.data.slackNames(ST), [["U2", "Bob"], ["U1", "Alice"]]);
+      await Effect.runPromise(reopened.data.logNumbersEnsured);
+      const idxAgain = sql.all("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'slack_said_at'");
+      assert.equal(idxAgain.length, 1, "slack_said_at recreated in background after cold open");
+      assert.deepEqual(reopened.data.slackNames(ST), [["U2", "Bob"], ["U1", "Alice"]]);
+    } finally {
+      reopened.store.runner.shutdown();
+    }
   } finally {
     t.store.runner.shutdown();
   }

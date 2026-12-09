@@ -1,0 +1,371 @@
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "host_connects"
+import "host_runtime"
+import "sql_db"
+import "station_connects"
+import "station_store"
+
+// Pending relay opening message that the relaying agent's first post should fold into (`hub.openings`).
+struct PendingOpening {
+  session : String
+  ts : String
+  text : String
+  notice_json : String
+  claimed : Bool
+}
+
+let HUB_OPENINGS : Mutex[Map[Int64,PendingOpening]] = Mutex::new(Map::new())
+
+pub fn register_relay_opening(tid : Int64, session : String, ts : String, text : String, notice_json : String) -> Unit {
+  if tid <= 0L || ts == "" { return }
+  HUB_OPENINGS.with_lock(fn(m : Map[Int64,PendingOpening]) -> Unit {
+    m.set(tid, PendingOpening::{ session: session, ts: ts, text: text, notice_json: notice_json, claimed: false })
+  })
+}
+
+/// Atomically claims the pending opening for `(tid, session)` (Node `conversations.ts:686-690`).
+/// A second post while or after the first claimed it removes the entry and returns `None` (posted as a normal reply).
+fn claim_relay_opening(tid : Int64, session : String) -> Option[PendingOpening] {
+  if tid <= 0L { return None }
+  let mut out : Option[PendingOpening] = None
+  HUB_OPENINGS.with_lock(fn(m : Map[Int64,PendingOpening]) -> Unit {
+    match m.get(tid) {
+      Some(p) if p.session == session => {
+        if p.claimed {
+          let _ = m.remove(tid)
+        } else {
+          m.set(tid, PendingOpening::{ ..p, claimed: true })
+          out = Some(p)
+        }
+      }
+      _ => ()
+    }
+  })
+  out
+}
+
+fn clear_relay_opening(tid : Int64, ts : String) -> Unit {
+  if tid <= 0L { return }
+  HUB_OPENINGS.with_lock(fn(m : Map[Int64,PendingOpening]) -> Unit {
+    match m.get(tid) {
+      Some(p) if p.ts == ts => { let _ = m.remove(tid) }
+      _ => ()
+    }
+  })
+}
+
+fn unclaim_relay_opening(tid : Int64, ts : String) -> Unit {
+  if tid <= 0L { return }
+  HUB_OPENINGS.with_lock(fn(m : Map[Int64,PendingOpening]) -> Unit {
+    match m.get(tid) {
+      Some(p) if p.ts == ts => m.set(tid, PendingOpening::{ ..p, claimed: false })
+      _ => ()
+    }
+  })
+}
+
+/// Computes the updated notice JSON for a folded opening (`restingAt(pending.notice, pending.notice.restAt ?? opening.text.length + 2)`).
+fn opening_notice_with_rest_at(notice_json : String, opening_text : String) -> Option[String] {
+  if notice_json == "" { return None }
+  match base_codec::json_parse(notice_json) {
+    Ok(Obj(fields)) => {
+      match base_codec::json_get(base_codec::json_obj(fields), "restAt") {
+        Some(Num(_, _)) => Some(notice_json)
+        _ => {
+          base_codec::json_obj_set(fields, "restAt", base_codec::json_int(utf16_len(opening_text) + 2))
+          Some(base_codec::json_stringify(base_codec::json_obj(fields)))
+        }
+      }
+    }
+    _ => None
+  }
+}
+
+enum OpeningRead {
+  Ready(Option[(Int64, String, String, String, base_codec::Json, base_codec::Json)])
+  LegacyPending
+}
+
+/// Reads the current merged text and original row metadata of an opening message in `tid` at `ts`,
+/// returning `LegacyPending` instead of scanning `entries` when legacy edits are unprepared.
+fn read_opening_message_if_ready(db : sql_db::Db, tid : Int64, ts : String) -> OpeningRead {
+  let tid_j = sql_db::int64_to_json(tid)
+  let orig = match db.first(
+    "SELECT n, author_kind, author, text, attachments, quotes FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' ORDER BY n DESC LIMIT 1",
+    [tid_j, base_codec::json_str(ts)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return OpeningRead::Ready(None)
+  }
+  let orig_n = match sql_db::row_val(orig, "n") { Num(d, _) => d.to_int64(); _ => return OpeningRead::Ready(None) }
+  let orig_n_j = sql_db::int64_to_json(orig_n)
+  let edits_ready = match builders_legacy::merged_read_ready(db) {
+    Ok(b) => b
+    Err(_) => false
+  }
+  let cur_text = if edits_ready {
+    match db.first("SELECT text FROM merged WHERE thread=?1 AND n=?2", [tid_j, orig_n_j]) {
+      Ok(Some(r)) => text_column(r, "text")
+      _ => text_column(orig, "text")
+    }
+  } else {
+    match builders_legacy::bounded_edit_key(db, tid_j, orig_n_j) {
+      Ok(builders_legacy::EditKey::Key(Some(ek))) => match db.first(
+        "SELECT text FROM entries WHERE thread=?1 AND n=CAST(?2 AS INTEGER)",
+        [tid_j, base_codec::json_str(ek)],
+      ) {
+        Ok(Some(r)) => text_column(r, "text")
+        _ => text_column(orig, "text")
+      }
+      Ok(builders_legacy::EditKey::Key(None)) => text_column(orig, "text")
+      _ => return OpeningRead::LegacyPending
+    }
+  }
+  OpeningRead::Ready(Some((
+    orig_n,
+    cur_text,
+    text_column(orig, "author_kind"),
+    text_column(orig, "author"),
+    sql_db::row_val(orig, "attachments"),
+    sql_db::row_val(orig, "quotes"),
+  )))
+}
+
+/// Prepares legacy edits off the sessions actor (via `LegacyEditsCoordinator` when active,
+/// falling back to bounded `builders_legacy::edits_step` when recording an already-visible edit through handover).
+fn prepare_legacy_edits_for_fold(db_path : String, cancel : Option[host_runtime::CancelToken]) -> Result[Unit, String] {
+  match cancel {
+    Some(tok) if host_runtime::cancelled(tok) => return Err("station stopping")
+    _ => ()
+  }
+  if let Some(coord) = active_legacy_edits_coordinator(db_path) {
+    match coord.wait_ready(cancel) {
+      Ok(()) => return Ok(())
+      Err(e) if cancel.is_some() => return Err(e)
+      Err(_) => ()
+    }
+  }
+  let wdb = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let mut res : Result[Unit, String] = Ok(())
+  while true {
+    match cancel {
+      Some(tok) if host_runtime::cancelled(tok) => { res = Err("station stopping"); break }
+      _ => ()
+    }
+    match builders_legacy::edits_step(wdb) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(builders_core::StepError::Sql(e)) => { res = Err(e.message); break }
+      Err(builders_core::StepError::Fallback) => match station_store::install_legacy_edits(wdb, prefer_native=true) {
+        Ok(_) => ()
+        Err(e) => { res = Err(e.message); break }
+      }
+      Err(_) => { res = Err("legacy edit preparation failed"); break }
+    }
+  }
+  wdb.close()
+  res
+}
+
+fn turn_still_active(db : sql_db::Db, session : String, turn_id : String) -> Result[Bool, String] {
+  if turn_id == "" { return Ok(false) }
+  match db.first("SELECT 1 FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL LIMIT 1", [base_codec::json_str(turn_id), base_codec::json_str(session)]) {
+    Ok(Some(_)) => Ok(true)
+    Ok(None) => Ok(false)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Attempts to fold the relaying agent's first post into the station's opening message (`hub.openings`),
+/// preparing legacy edits off the sessions actor (cancellable before platform edit, non-cancellable after).
+fn fold_relay_opening(w : World, job : ConnectPostJob, pending : PendingOpening, require_pending_card : Bool = false) -> Option[Result[ConnectPostCommitted, String]] {
+  let db_path = job.data + "/stillfail.db"
+  let mut waited = false
+  let mut found : Option[(Int64, String, String, String, base_codec::Json, base_codec::Json)] = None
+  let mut attempts = 0
+  while attempts < 8 {
+    attempts += 1
+    let rdb = match sql_db::Db::attach(db_path, wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => { unclaim_relay_opening(job.existing_tid, pending.ts); return Some(Err(e.message)) }
+    }
+    let read_res = read_opening_message_if_ready(rdb, job.existing_tid, pending.ts)
+    if read_res is OpeningRead::Ready(opt) {
+      if waited {
+        let archived = match rdb.first("SELECT COALESCE(hidden_by,'') AS hidden_by FROM threads WHERE id=?1", [sql_db::int64_to_json(job.existing_tid)]) {
+          Ok(Some(r)) => text_column(r, "hidden_by") == "manual"
+          _ => false
+        }
+        if archived {
+          rdb.close()
+          unclaim_relay_opening(job.existing_tid, pending.ts)
+          return Some(Err("the conversation was archived while preparing its first message; restore it first"))
+        }
+      }
+      match connect_post_dest_still_open(rdb, job) {
+        Ok(true) => ()
+        Ok(false) => {
+          rdb.close()
+          unclaim_relay_opening(job.existing_tid, pending.ts)
+          return Some(Err("unknown chat"))
+        }
+        Err(e) => {
+          rdb.close()
+          unclaim_relay_opening(job.existing_tid, pending.ts)
+          return Some(Err(e))
+        }
+      }
+      if job.kind != "" {
+        match turn_still_active(rdb, job.session, job.turn_id) {
+          Ok(true) => ()
+          Ok(false) => {
+            rdb.close()
+            clear_relay_opening(job.existing_tid, pending.ts)
+            return Some(Err("the turn ended before the message was posted; no message was posted"))
+          }
+          Err(e) => {
+            rdb.close()
+            unclaim_relay_opening(job.existing_tid, pending.ts)
+            return Some(Err(e))
+          }
+        }
+      }
+      rdb.close()
+      found = opt
+      break
+    }
+    rdb.close()
+    waited = true
+    match prepare_legacy_edits_for_fold(db_path, Some(job.stop)) {
+      Ok(()) => ()
+      Err(e) => {
+        unclaim_relay_opening(job.existing_tid, pending.ts)
+        return Some(Err(e))
+      }
+    }
+  }
+  let (_, opening_text, _, _, _, _) = match found {
+    Some(v) => v
+    None => { clear_relay_opening(job.existing_tid, pending.ts); return None }
+  }
+  if host_runtime::cancelled(job.stop) {
+    unclaim_relay_opening(job.existing_tid, pending.ts)
+    return Some(Err("station stopping"))
+  }
+  let whole = opening_text + "\n\n" + job.text
+  let notice_opt = if opening_text == pending.text {
+    opening_notice_with_rest_at(pending.notice_json, opening_text)
+  } else {
+    None
+  }
+  let edited_ok = match remote_connect_post(job.stop, job.plane, job.data, job.want_ws, job.connect_id, job.channel, job.reply_ts_opt.unwrap_or(""), whole, None, [], edit_ts=Some(pending.ts), session=job.session, reply_to=None) {
+    Some(Ok(_)) => true
+    Some(Err(e)) => {
+      io_eprintln(w, "relay opening fold (remote) fell back to reply: " + e)
+      false
+    }
+    None => if job.is_group {
+      match group_post_message(w, job.group_bridge, job.data, job.session, job.identity, job.state, job.connect_id, job.want_ws, job.channel, job.reply_ts_opt.unwrap_or(""), whole, None, [], edit_ts=Some(pending.ts)) {
+        Ok(_) => true
+        Err(e) => { io_eprintln(w, "relay opening fold (group) fell back to reply: " + e); false }
+      }
+    } else if job.is_slack {
+      let blocks = station_connects::slack_markdown_blocks(whole)
+      match host_connects::slack_edit_message(w, job.data, job.connect_id, job.want_ws, job.home_ws, job.channel, pending.ts, whole, blocks=Some(base_codec::json_arr(blocks)), stop=None) {
+        Ok(ok) => ok
+        Err(e) => { io_eprintln(w, "relay opening fold (slack) fell back to reply: " + e); false }
+      }
+    } else if !job.is_comma && !job.is_weixin {
+      match host_connects::feishu_edit_message(w, job.data, job.connect_id, job.want_ws, job.home_ws, pending.ts, whole) {
+        Ok(ok) => ok
+        Err(e) => { io_eprintln(w, "relay opening fold (feishu) fell back to reply: " + e); false }
+      }
+    } else {
+      false
+    }
+  }
+  clear_relay_opening(job.existing_tid, pending.ts)
+  if !edited_ok {
+    return None
+  }
+  // Platform edit is already visible: finish preparing legacy edits and recording even through handover.
+  if let Ok(chk) = sql_db::Db::attach(db_path, wait_ms=5000) {
+    let ready = match builders_legacy::merged_read_ready(chk) { Ok(b) => b; Err(_) => false }
+    chk.close()
+    if !ready {
+      match prepare_legacy_edits_for_fold(db_path, None) {
+        Ok(()) => ()
+        Err(e) => return Some(Err("The first message was updated on the platform, but could not be recorded here: " + e))
+      }
+    }
+  }
+  let parsed_args = match base_codec::json_parse(job.args_str) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  let now = clock_now_ms(w)
+  let db_res : Result[ConnectPostCommitted, String] = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Err(e) => Err("The first message was updated on the platform, but could not be recorded here: " + e.message)
+    Ok(wdb) => {
+      let tx_out = with_turn_seq_tx(wdb, fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+        let orig_n = match edit_opening_in_tx(t, job.existing_tid, pending.ts, whole, notice_opt, now)? {
+          Some(n) => n
+          None => return Err(reject("opening message not found"))
+        }
+        connect_post_record_turn_state_in_tx(t, job, parsed_args, job.existing_tid, orig_n, pending.ts, job.to, false, require_pending_card=require_pending_card)
+      })
+      wdb.close()
+      match tx_out {
+        Ok(c) => Ok(c)
+        Err(e) => Err("The first message was updated on the platform, but could not be recorded here: " + e.message)
+      }
+    }
+  }
+  Some(db_res)
+}
+
+/// Persists a folded opening edit into `entries` (Node `store.editMessage`), returning the original message `n`.
+fn edit_opening_in_tx(
+  t : sql_db::Db,
+  tid : Int64,
+  ts : String,
+  whole : String,
+  notice_json : Option[String],
+  now : Int64,
+) -> Result[Option[Int64], sql_db::SqlError] {
+  let tid_j = sql_db::int64_to_json(tid)
+  let orig = match t.first(
+    "SELECT n, author_kind, author, attachments, quotes FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' ORDER BY n DESC LIMIT 1",
+    [tid_j, base_codec::json_str(ts)],
+  )? {
+    Some(r) => r
+    None => return Ok(None)
+  }
+  let orig_n = match sql_db::row_val(orig, "n") { Num(d, _) => d.to_int64(); _ => return Ok(None) }
+  let next_n = match t.first("SELECT COALESCE(MAX(n),0)+1 AS next_n FROM entries WHERE thread=?1", [tid_j])? {
+    Some(r) => match sql_db::row_val(r, "next_n") { Num(d, _) => d.to_int64(); _ => orig_n + 1L }
+    None => orig_n + 1L
+  }
+  let notice_val = match notice_json {
+    Some(nj) if nj != "" => base_codec::json_str(nj)
+    _ => base_codec::json_null()
+  }
+  let _ = t.run(
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,attachments,quotes,at,target,notice) VALUES(?1,?2,'edit',NULL,?3,?4,?5,?6,?7,?8,?9,?10)",
+    [
+      tid_j,
+      sql_db::int64_to_json(next_n),
+      base_codec::json_str(text_column(orig, "author_kind")),
+      base_codec::json_str(text_column(orig, "author")),
+      base_codec::json_str(whole),
+      sql_db::row_val(orig, "attachments"),
+      sql_db::row_val(orig, "quotes"),
+      sql_db::int64_to_json(now),
+      sql_db::int64_to_json(orig_n),
+      notice_val,
+    ],
+  )?
+  Ok(Some(orig_n))
+}

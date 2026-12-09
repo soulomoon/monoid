@@ -29,7 +29,7 @@ async function start(n, ports) {
   server.listen(name);
   await once(server, "listening");
   const connected = once(server, "connection");
-  const child = spawn(binary, ["run", "--app", data, "--data", data, "--launcher-pipe", name, "--launcher-ports", ports.join(",")], {
+  const child = spawn(binary, ["run", "--app", data, "--data", data, "--launcher-pipe", name, "--launcher-ports", ports.join(","), "--launcher-carries"], {
     env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_SCREEN_SVC: join(data, "missing-screen-service.exe") },
     stdio: ["ignore", "ignore", "inherit"],
   });
@@ -111,13 +111,32 @@ try {
   step("a second station refused the held directory (exit 3)");
 
   // Handed over to the next on another pipe, carrying what the launcher gave it.
-  const carry = { "live.plans": [["a", 3]], "live.tails": [1], vault: { queued: [] } };
+  // Vault raw payload fields (rawSecretJunk) must be stripped on import, while valid vault state
+  // (keeper.boxes) must be re-exported cleanly across both Windows handovers (a -> b -> c).
+  const carriedBox = ["r_lc_box", Buffer.from("0123456789abcdef0123456789abcdef").toString("base64"), "ws_lc", Math.floor(Date.now() / 1000) + 3600];
+  const carry = {
+    "live.plans": [["a", 3]],
+    "live.tails": [1],
+    vault: {
+      keeper: { boxes: [carriedBox], held: [] },
+      unsaved: [],
+      rawSecretJunk: "must-be-stripped",
+    },
+  };
+  const expectedCarry = {
+    "live.plans": [["a", 3]],
+    "live.tails": [1],
+    vault: {
+      keeper: { boxes: [carriedBox], held: [] },
+      unsaved: [],
+    },
+  };
   a.send({ op: "carried", carried: carry });
   const b = await start(2, ports);
   assert.equal((await b.next("taking")).taking, true);
   a.send({ op: "handover" });
   const carried = (await a.next("carry")).carry;
-  assert.deepEqual(carried, carry);
+  assert.deepEqual(carried, expectedCarry, "handover must strip raw vault payload and re-export imported vault state");
   assert.deepEqual(await a.ended, [0, null]);
   // The launcher gives the next what the first handed it (run_windows.rs), which it hands on as it came at its own turn.
   b.send({ op: "carried", carried });
@@ -128,7 +147,7 @@ try {
   const c = await start(3, ports);
   assert.equal((await c.next("taking")).taking, true);
   b.send({ op: "handover" });
-  assert.deepEqual((await b.next("carry")).carry, carried);
+  assert.deepEqual((await b.next("carry")).carry, expectedCarry);
   assert.deepEqual(await b.ended, [0, null]);
   await c.next("serving");
   step("handed over again: what it was given handed on as it came");

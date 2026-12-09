@@ -1,0 +1,242 @@
+// Real-shell parity tests for `station/test/compress.test.ts` streaming batch-lines+json zstd:
+// 1. `is_zstd_compressible_type` admits `application/vnd.stillfail.batch-lines+json` and rejects `application/problem+json` / `image/png`.
+// 2. Line-by-line streaming `Plane::stream_open` + `stream_more` + `stream_zstd_pushed` flushes each line immediately
+//    through real `libstillfail_shell.a` (`zstd.stream`/`zstd.push`) and achieves >4x compression across lines.
+// 3. Normal EOF (non-empty and empty stream) finishes the zstd frame once so strict `zstd.unpack` succeeds.
+// 4. Cancel (`Plane::stream_cut`) closes `zstd_id` without a finish trailer so strict `zstd.unpack` rejects incomplete bytes.
+
+import "base_codec"
+import "host_native"
+import "host_shim"
+import "station_common"
+import "station_sys"
+
+fn mzs_wait_shell(id : Int64) -> host_shim::ShellDone {
+  for _ in 0..<200 {
+    match host_shim::wait(200L) {
+      Some(ShellDone(d)) if d.id == id => return d
+      _ => ()
+    }
+  }
+  panic("timed out waiting for shell call " + id.to_string())
+}
+
+fn mzs_call_shell(id : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> host_shim::ShellDone {
+  host_shim::shell_call(id, op, base_codec::json_stringify(args), bytes)
+  mzs_wait_shell(id)
+}
+
+fn mzs_setup_asked(p : Plane, token : Int64, conn : Int64, sid : Int64, zstd : Bool) -> Unit {
+  let viewer = Viewer::{
+    sub: "u1",
+    email: "a@example.com",
+    name: "Alice",
+    role: "owner",
+    workspace: "w1",
+    device: "d1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+  let door = Door::{
+    conn: conn,
+    device: "d1",
+    state: mesh_door::DoorConn::new(conn),
+    control: 0L,
+    writing: false,
+    queue: [],
+    viewer: Some(viewer),
+    lock_id: None,
+    named: "owner",
+    exp: 0L,
+    iat: 0L,
+    sid: "s1",
+  }
+  p.members.doors.set(conn, door)
+  p.members.asked.set(token, MemberAsked::{
+    conn: conn,
+    stream: sid,
+    key: viewer_key(viewer),
+    zstd: zstd,
+    deadline: 0L,
+    cancel: host_runtime::CancelToken::new(),
+    gone: AtomicInt::new(0),
+  })
+}
+
+fn mzs_take_step(p : Plane, want_token : Int64) -> (Int64, MemberStep) {
+  for id in p.members.calls.keys() {
+    let c = p.members.calls[id]
+    let matches = match c.step {
+      StreamZstdOpen(t) => t == want_token
+      StreamZstdPush(t, _) => t == want_token
+      _ => false
+    }
+    if matches {
+      let _ = p.members.calls.remove(id)
+      return (id, c.step)
+    }
+  }
+  panic("missing expected MemberStep for token " + want_token.to_string())
+}
+
+test "parity(compress): is_zstd_compressible_type admits batch-lines+json and rejects problem+json and media" {
+  debug_assert(is_zstd_compressible_type("application/vnd.stillfail.batch-lines+json"), "batch-lines+json compressible")
+  debug_assert(is_zstd_compressible_type("APPLICATION/VND.STILLFAIL.BATCH-LINES+JSON; charset=utf-8"), "case-insensitive + params")
+  debug_assert(is_zstd_compressible_type("application/json"), "application/json compressible")
+  debug_assert(is_zstd_compressible_type("application/x-ndjson"), "ndjson compressible")
+  debug_assert(is_zstd_compressible_type("text/event-stream"), "SSE compressible")
+  debug_assert(!is_zstd_compressible_type("application/problem+json"), "problem+json not compressed")
+  debug_assert(!is_zstd_compressible_type("image/png"), "image/png not compressed")
+  debug_assert(!is_zstd_compressible_type("application/octet-stream"), "octet-stream not compressed")
+}
+
+test "parity(compress): streaming batch-lines+json flushes line-by-line, finishes once on EOF (and empty), and omits trailer on cancel" {
+  let root = station_sys::tmpdir() + "/sf-mzs-" + station_sys::random_hex(6).unwrap_or("1")
+  let shell_dir = root + "/shell"
+  debug_assert(station_sys::mkdir_p(shell_dir), "mkdir shell")
+  debug_assert(host_native::acquire_shell(shell_dir), "acquire_shell")
+
+  let p = stream_test_plane(root, "", false)
+  let hdrs = base_codec::json_stringify(base_codec::json_obj([
+    ("content-type", base_codec::json_str("application/vnd.stillfail.batch-lines+json")),
+    ("cache-control", base_codec::json_str("no-store")),
+  ]))
+
+  // 1) Non-empty line-by-line streaming flush + normal EOF whole-frame verification.
+  let tok1 = 1001L
+  mzs_setup_asked(p, tok1, 10L, 101L, true)
+  p.stream_open(tok1, 200, hdrs, "")
+  let st1 = match p.members.streams.get(tok1) { Some(s) => s; None => panic("stream 1 missing") }
+  debug_assert(st1.zstd_opening, "batch-lines+json stream opened zstd")
+  // Hold writes in st1.queue so we inspect exact emitted wire frames and zstd chunks without istream I/O.
+  st1.writing = true
+  let (open_id, open_step) = mzs_take_step(p, tok1)
+  debug_assert(match open_step { StreamZstdOpen(_) => true; _ => false }, "issued StreamZstdOpen")
+  p.stream_zstd_opened(tok1, mzs_wait_shell(open_id))
+  debug_assert(st1.zstd_id >= 0L, "zstd handle acquired")
+  debug_assert(st1.queue.length() == 1, "response head queued")
+  let head_str = st1.queue[0].to_string()
+  debug_assert(head_str.contains("\"content-encoding\":\"zstd\""), "response head carries content-encoding:zstd: " + head_str)
+  st1.queue = []
+  st1.queued = 0
+
+  // Open a streaming zstd decoder to verify each line arrives whole immediately upon flush.
+  let dec_open = mzs_call_shell(9001L, "zstd.open", base_codec::json_obj([]), None)
+  debug_assert(dec_open.error == "", "zstd.open ok: " + dec_open.error)
+  let dec_id = match base_codec::json_get(decoded(dec_open.json), "id") {
+    Some(Num(n, _)) => n.to_int64()
+    _ => panic("zstd.open id missing")
+  }
+
+  let all_zstd : Array[Bytes] = []
+  let mut expected_text = ""
+  let mut decoded_text = ""
+  let mut raw_bytes = 0
+  let mut sent_bytes = 0
+  let mut seq = 9100L
+  for i in 0..<12 {
+    let line = "{\"status\":200,\"page\":" + i.to_string() + ",\"text\":\"部署 station 之后看日志 部署 station 之后看日志 部署 station 之后看日志 部署 station 之后看日志 item-" + i.to_string() + "\"}\n"
+    expected_text = expected_text + line
+    raw_bytes += line.to_bytes().length()
+    p.stream_more(tok1, line, false)
+    let (push_id, push_step) = mzs_take_step(p, tok1)
+    debug_assert(match push_step { StreamZstdPush(_, false) => true; _ => false }, "issued non-finish zstd.push")
+    p.stream_zstd_pushed(tok1, false, mzs_wait_shell(push_id))
+    debug_assert(st1.queue.length() == 1, "each line flushed immediately as compressed chunk")
+    let chunk = st1.queue[0]
+    st1.queue = []
+    st1.queued = 0
+    sent_bytes += chunk.length()
+    all_zstd.push(chunk)
+
+    seq += 1L
+    let dec = mzs_call_shell(seq, "zstd.push", base_codec::json_obj([("id", base_codec::json_int64(dec_id)), ("most", base_codec::json_int(1048576))]), Some(chunk))
+    debug_assert(dec.error == "", "incremental zstd.push decode failed: " + dec.error)
+    let got = match dec.bytes { Some(b) => b.to_string(); None => "" }
+    decoded_text = decoded_text + got
+    debug_assert(decoded_text == expected_text, "line " + i.to_string() + " decoded immediately without waiting for next line")
+  }
+  debug_assert(sent_bytes * 4 < raw_bytes, "streaming zstd compresses repeated batch lines >4x: " + sent_bytes.to_string() + " vs " + raw_bytes.to_string())
+  let _ = mzs_call_shell(9200L, "zstd.close", base_codec::json_obj([("id", base_codec::json_int64(dec_id))]), None)
+
+  // Normal EOF finishes the zstd frame once; full stream passes strict whole-frame zstd.unpack.
+  p.stream_more(tok1, "", true)
+  let (fin_id, fin_step) = mzs_take_step(p, tok1)
+  debug_assert(match fin_step { StreamZstdPush(_, true) => true; _ => false }, "issued finish=true zstd.push on EOF")
+  p.stream_zstd_pushed(tok1, true, mzs_wait_shell(fin_id))
+  debug_assert(st1.zstd_id == -1L && st1.zstd_finished, "zstd handle closed after finish")
+  for b in st1.queue { all_zstd.push(b) }
+  let whole_zst = station_common::bytes_concat_all(all_zstd)
+  let unpacked = mzs_call_shell(9201L, "zstd.unpack", base_codec::json_obj([("most", base_codec::json_int(1048576))]), Some(whole_zst))
+  debug_assert(unpacked.error == "", "strict zstd.unpack succeeds on finished stream: " + unpacked.error)
+  debug_assert(match unpacked.bytes { Some(b) => b.to_string() == expected_text; None => false }, "unpacked stream matches all lines")
+
+  // 2) Empty source normal EOF still produces a valid empty zstd frame.
+  let tok2 = 1002L
+  mzs_setup_asked(p, tok2, 10L, 102L, true)
+  p.stream_open(tok2, 200, hdrs, "")
+  let st2 = match p.members.streams.get(tok2) { Some(s) => s; None => panic("stream 2 missing") }
+  st2.writing = true
+  let (open2, _) = mzs_take_step(p, tok2)
+  p.stream_zstd_opened(tok2, mzs_wait_shell(open2))
+  st2.queue = []
+  st2.queued = 0
+  p.stream_more(tok2, "", true)
+  let (fin2, fin2_step) = mzs_take_step(p, tok2)
+  debug_assert(match fin2_step { StreamZstdPush(_, true) => true; _ => false }, "empty stream finishes zstd frame")
+  p.stream_zstd_pushed(tok2, true, mzs_wait_shell(fin2))
+  debug_assert(st2.queue.length() >= 1, "empty EOF emits valid zstd frame bytes")
+  let empty_zst = station_common::bytes_concat_all(st2.queue)
+  let unpacked_empty = mzs_call_shell(9202L, "zstd.unpack", base_codec::json_obj([("most", base_codec::json_int(1024))]), Some(empty_zst))
+  debug_assert(unpacked_empty.error == "", "empty zstd frame passes strict zstd.unpack: " + unpacked_empty.error)
+  debug_assert(match unpacked_empty.bytes { Some(b) => b.length() == 0; None => false }, "empty zstd frame unpacks to 0 bytes")
+
+  // 3) Cancelled stream (`stream_cut`): closes zstd handle without emitting a frame trailer, so strict zstd.unpack rejects it.
+  let tok3 = 1003L
+  mzs_setup_asked(p, tok3, 10L, 103L, true)
+  p.stream_open(tok3, 200, hdrs, "{\"status\":200,\"partial\":true}\n")
+  let st3 = match p.members.streams.get(tok3) { Some(s) => s; None => panic("stream 3 missing") }
+  st3.writing = true
+  let (open3, _) = mzs_take_step(p, tok3)
+  p.stream_zstd_opened(tok3, mzs_wait_shell(open3))
+  st3.queue = []
+  st3.queued = 0
+  let (push3, push3_step) = mzs_take_step(p, tok3)
+  debug_assert(match push3_step { StreamZstdPush(_, false) => true; _ => false }, "first line flushed")
+  p.stream_zstd_pushed(tok3, false, mzs_wait_shell(push3))
+  debug_assert(st3.queue.length() == 1, "first flushed chunk captured")
+  let partial_zst = st3.queue[0]
+  // Cancel mid-stream via Plane::stream_cut: must close zstd without issuing finish=true.
+  p.stream_cut(tok3, st3)
+  debug_assert(st3.zstd_id == -1L && !st3.zstd_finished, "stream_cut closed zstd without finish trailer")
+  debug_assert(!p.members.streams.contains(tok3), "stream removed on cancel")
+  // Strict whole-frame zstd.unpack MUST reject the incomplete frame (no fake trailer).
+  let bad = mzs_call_shell(9203L, "zstd.unpack", base_codec::json_obj([("most", base_codec::json_int(1024))]), Some(partial_zst))
+  debug_assert(bad.error != "", "strict zstd.unpack must reject cancelled incomplete zstd frame")
+
+  host_native::release_shell()
+  let _ = station_sys::unlink(shell_dir)
+}
+
+test "member_close and members_tick cancel pending MemberAsk CancelToken" {
+  let root = station_sys::tmpdir() + "/sf-mzs-cancel-" + station_sys::random_hex(6).unwrap_or("1")
+  let p = stream_test_plane(root, "", false)
+  let q = MemberQueue::new()
+  p.install_members(q, 0L)
+  mzs_setup_asked(p, 2001L, 20L, 201L, false)
+  let tok_close = p.members.asked[2001L].cancel
+  debug_assert(!host_runtime::cancelled(tok_close), "initially not cancelled")
+  let door = match p.members.doors.get(20L) { Some(d) => d; None => panic("door 20 missing") }
+  p.member_close(door, 0, "disconnect")
+  debug_assert(host_runtime::cancelled(tok_close), "member_close cancels pending MemberAsk token")
+  debug_assert(!p.members.asked.contains(2001L), "member_close removes pending ask")
+  debug_assert(match q.try_take() { Some(MemberNote::Gone(t)) if t == 2001L => true; _ => false }, "member_close emits MemberNote::Gone")
+
+  mzs_setup_asked(p, 2002L, 21L, 202L, false)
+  let tok_timeout = p.members.asked[2002L].cancel
+  debug_assert(!host_runtime::cancelled(tok_timeout), "timeout ask initially not cancelled")
+  p.members_tick(1000L, 1L)
+  debug_assert(host_runtime::cancelled(tok_timeout), "members_tick deadline cancels pending MemberAsk token")
+  debug_assert(match q.try_take() { Some(MemberNote::Gone(t)) if t == 2002L => true; _ => false }, "members_tick deadline emits MemberNote::Gone")
+}

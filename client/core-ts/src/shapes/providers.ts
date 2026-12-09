@@ -404,6 +404,20 @@ export const SOURCES: Source[] = [
   "keyOptional": true,
   "auth": "both",
   "served": true
+ },
+ {
+  "id": "splash",
+  "name": "Splash",
+  "group": "local",
+  "mark": "splash",
+  "protocols": [
+   "chat_completions",
+   "responses",
+   "anthropic"
+  ],
+  "keyOptional": true,
+  "auth": "both",
+  "served": true
  }
 ];
 
@@ -462,7 +476,16 @@ export type Endpoints = { chat: string | null; responses: string | null; anthrop
 
 /// The endpoints of a source; for one at the person's own address, derived from it and the protocol chosen.
 export function endpoints(source: Source, endpoint: string | null | undefined, protocol: string | null | undefined): Endpoints | null {
-  if (source.served) return { chat: null, responses: null, anthropic: UNSERVED, decision: null };
+  if (source.served) {
+    const protos = source.protocols ?? ["anthropic"];
+    const v1 = `${UNSERVED}/v1`;
+    return {
+      chat: protos.includes("chat_completions") ? v1 : null,
+      responses: protos.includes("responses") ? v1 : null,
+      anthropic: protos.includes("anthropic") ? UNSERVED : null,
+      decision: null,
+    };
+  }
   if (!source.endpointRequired) return { chat: source.chat ?? null, responses: source.responses ?? null, anthropic: source.anthropic ?? null, decision: source.decision ?? null };
   if (endpoint === null || endpoint === undefined) return null;
   const base = cleanEndpoint(endpoint);
@@ -494,8 +517,16 @@ export type Uses = { claude: boolean; codex: boolean; dsh: boolean; grok: boolea
 /// Claude Code speaks Anthropic's protocol, Codex the Responses API; DeepSeek Harness and Pi speak all three, chat completions
 /// too; Grok Build runs on xAI's own API alone, the Antigravity CLI on a Gemini key alone (`source`: the provider's id).
 export function uses(e: Endpoints, source?: string): Uses {
-  // (a server the station starts itself runs Claude Code alone)
-  if (source !== undefined && find(source)?.served === true) return { claude: e.anthropic !== null, codex: false, dsh: false, grok: false, agy: false, pi: false, decision: false };
+  // (a server the station starts itself runs Claude Code alone where only Anthropic is declared; Splash speaks all three)
+  const found = source === undefined ? undefined : find(source);
+  if (found?.served === true) {
+    const protos = found.protocols ?? ["anthropic"];
+    if (protos.length === 1 && protos[0] === "anthropic") {
+      return { claude: e.anthropic !== null, codex: false, dsh: false, grok: false, agy: false, pi: false, decision: false };
+    }
+    const dsh = e.chat !== null || e.responses !== null || e.anthropic !== null;
+    return { claude: e.anthropic !== null, codex: e.responses !== null, dsh, grok: false, agy: false, pi: dsh, decision: false };
+  }
   const dsh = e.chat !== null || e.responses !== null || e.anthropic !== null;
   const grok = source === "xai" && e.responses !== null;
   const agy = (source === "google" && e.chat !== null) || source === "google-vertex";

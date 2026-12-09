@@ -72,6 +72,7 @@ function makeHarness(profiles: Profile[], initialProfile: string, model: string 
       row.model = m;
     },
     setSessionContextBefore: () => {},
+    lastTurn: () => null,
   };
   const config = { profiles, disabledRuntimes: [] } as unknown as HubConfig;
   const accounts = new Accounts({
@@ -180,6 +181,16 @@ test("modelUnsupported keys negative cache by accountKey (P2-1) and handles unli
   const c2 = makeProfile("c2", "Custom 2", ["gpt-5.4"]);
   const hCustom = makeHarness([c1, c2], "c1", "gpt-custom-preview");
   assert.deepEqual(hCustom.accounts.modelUnsupported(hCustom.row.key, "c1", []), ["Custom 1", "Custom 2"]);
+
+  // FB-121: when every other profile already has a live provider check.models catalog omitting the model, fail fast
+  // instead of spawning doomed processes on every account.
+  const agy1 = { ...makeProfile("agy-1", "Agy 1", ["gemini-4-neon"]), runtime: "agy" as const, runtimes: ["agy" as const] };
+  const agy2 = { ...makeProfile("agy-2", "Agy 2", ["gemini-4-neon"]), runtime: "agy" as const, runtimes: ["agy" as const] };
+  const hAgy = makeHarness([agy1, agy2], "agy-1", "gemini-4-argon");
+  hAgy.row.runtime = "agy";
+  hAgy.healthMap.set("agy-1", { account: "acct-a1", check: { state: "ok", checkedAt: hAgy.clk.now() - 1000, models: ["gemini-4-neon"] }, quota: { state: "ok", windows: [{ usedPercent: 10 }] } });
+  hAgy.healthMap.set("agy-2", { account: "acct-a2", check: { state: "ok", checkedAt: hAgy.clk.now() - 1000, models: ["gemini-4-neon"] }, quota: { state: "ok", windows: [{ usedPercent: 10 }] } });
+  assert.equal(hAgy.accounts.modelUnsupported(hAgy.row.key, "agy-1", []), null, "skips account whose live check.models omits requested model");
 });
 
 test("modelUnsupported never loops back to already-tried profiles and fails fast when exhausted or capped", () => {
@@ -229,4 +240,90 @@ test("failureNotice formats model_unsupported with the provider message instead 
   assert.deepEqual(coded.code, { key: "station.notice.modelWhy", args: { why: msg }, failed: true });
   assert.deepEqual(codeProblems(coded.code, coded.text), []);
   assert.equal(retryable({ outcome: "failed", declared: null, detail: `model_unsupported: ${msg}` }), true);
+});
+
+test("agy closed-catalog live check.models filters out google-vertex profiles omitting the model in runOn, spend, takeAcross, and refillsAt", () => {
+  const cc = {
+    ...makeProfile("cc-sub", "Claude Sub", ["claude-opus-5-5"]),
+    runtime: "claude" as const,
+    runtimes: ["claude" as const],
+    access: { kind: "subscription" as const },
+  };
+  const agySub = {
+    ...makeProfile("agy-sub", "Agy Sub", ["claude-opus-5-5", "gemini-4-neon"]),
+    runtime: "agy" as const,
+    runtimes: ["agy" as const],
+    access: { kind: "subscription" as const },
+  };
+  const vertex = {
+    ...makeProfile("agy-vx", "Google Vertex AI", ["claude-opus-5-5", "gemini-4-neon"]),
+    runtime: "agy" as const,
+    runtimes: ["agy" as const],
+    access: { kind: "api-provider" as const, provider: "google-vertex", key: "{}" },
+  };
+
+  // 1) Cross-runtime takeAcross (from spent Claude session) must NOT route claude-opus-5-5 onto Google Vertex AI
+  //    whose ok check.models only lists Gemini models, and refillsAt must wait for Claude's reset instead of `now`.
+  const hAcross = makeHarness([cc, vertex], "cc-sub", "claude-opus-5-5");
+  hAcross.row.runtime = "claude";
+  const resetAt = hAcross.clk.now() + 60 * 60 * 1000;
+  hAcross.healthMap.set("cc-sub", {
+    account: "acct-cc",
+    check: { state: "ok", checkedAt: hAcross.clk.now() - 1000, models: ["claude-opus-5-5"] },
+    quota: { state: "ok", windows: [{ usedPercent: 100, resetsAt: resetAt, minutes: 300 }] },
+  });
+  hAcross.healthMap.set("agy-vx", {
+    account: "acct-vx",
+    check: { state: "ok", checkedAt: hAcross.clk.now() - 1000, models: ["gemini-4-neon", "gemini-4-hydrogen"] },
+    quota: null,
+  });
+  const pickedAcross = hAcross.accounts.runOn(hAcross.row.key, false, false, true);
+  assert.equal(pickedAcross.id, "cc-sub", "runOn(across=true) must not jump to agy Vertex AI whose live check omits claude-opus-5-5");
+  assert.equal(hAcross.row.runtime, "claude");
+  assert.equal(hAcross.accounts.spend(hAcross.row.key, "cc-sub"), null, "spend() must not takeAcross onto agy Vertex AI omitting model");
+  assert.equal(hAcross.row.profile, "cc-sub");
+  assert.equal(hAcross.accounts.refillsAt(hAcross.row.key), resetAt, "refillsAt must not treat model-omitting Vertex AI as runnable now");
+
+  // 2) Same-runtime agy spend() and runOn() must also skip Vertex AI omitting claude-opus-5-5 and stay on agy-sub.
+  const hSame = makeHarness([agySub, vertex], "agy-sub", "claude-opus-5-5");
+  hSame.row.runtime = "agy";
+  hSame.healthMap.set("agy-sub", {
+    account: "acct-agy-sub",
+    check: { state: "ok", checkedAt: hSame.clk.now() - 1000, models: ["claude-opus-5-5", "gemini-4-neon"] },
+    quota: { state: "ok", windows: [{ usedPercent: 100, resetsAt: resetAt, minutes: 300 }] },
+  });
+  hSame.healthMap.set("agy-vx", {
+    account: "acct-vx",
+    check: { state: "ok", checkedAt: hSame.clk.now() - 1000, models: ["gemini-4-neon", "gemini-4-hydrogen"] },
+    quota: null,
+  });
+  assert.equal(hSame.accounts.runOn(hSame.row.key, false, false, true).id, "agy-sub", "runOn must not move spent agy-sub onto Vertex AI omitting model");
+  assert.equal(hSame.accounts.spend(hSame.row.key, "agy-sub"), null, "spend must not move spent agy-sub onto Vertex AI omitting model");
+
+  // 3) When another healthy agy profile's live check DOES include claude-opus-5-5, takeAcross still picks it.
+  const agyHealthy = {
+    ...makeProfile("agy-ok", "Agy Healthy", ["claude-opus-5-5", "gemini-4-neon"]),
+    runtime: "agy" as const,
+    runtimes: ["agy" as const],
+    access: { kind: "subscription" as const },
+  };
+  const hValid = makeHarness([cc, vertex, agyHealthy], "cc-sub", "claude-opus-5-5");
+  hValid.row.runtime = "claude";
+  hValid.healthMap.set("cc-sub", {
+    account: "acct-cc",
+    check: { state: "ok", checkedAt: hValid.clk.now() - 1000, models: ["claude-opus-5-5"] },
+    quota: { state: "ok", windows: [{ usedPercent: 100, resetsAt: resetAt, minutes: 300 }] },
+  });
+  hValid.healthMap.set("agy-vx", {
+    account: "acct-vx",
+    check: { state: "ok", checkedAt: hValid.clk.now() - 1000, models: ["gemini-4-neon"] },
+    quota: null,
+  });
+  hValid.healthMap.set("agy-ok", {
+    account: "acct-agy-ok",
+    check: { state: "ok", checkedAt: hValid.clk.now() - 1000, models: ["claude-opus-5-5", "gemini-4-neon"] },
+    quota: { state: "ok", windows: [{ usedPercent: 10 }] },
+  });
+  const pickedValid = hValid.accounts.runOn(hValid.row.key, false, false, true);
+  assert.equal(pickedValid.id, "agy-ok", "takeAcross skips Vertex AI and selects healthy agy profile that offers claude-opus-5-5");
 });

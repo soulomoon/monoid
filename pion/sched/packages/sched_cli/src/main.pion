@@ -1,0 +1,723 @@
+///| `stillfail-sched`: a thin native CLI over `sched_core` for operators, debugging and cross-language parity runs.
+///|
+///|   stillfail-sched decide | validate | compile-legacy | explain | cel-check | project | policy-wire
+///|                                                                              (JSON on stdin, JSON on stdout)
+///|   stillfail-sched decide | explain [--plugin <manifest.json> <plugin.wasm>]...
+///|                                    [--shadow-plugin <manifest.json> <plugin.wasm>... | --shadow-empty]
+///|   stillfail-sched conformance <vectors.json> [--update]
+///|   stillfail-sched projection <projection.json> [--update]
+///|   stillfail-sched plugin-conformance <vectors.json> [--update | --emit]
+///|   stillfail-sched embed-vectors <vectors.json> [--check <generated.pion>]
+///|   stillfail-sched replay [<events.ndjson>] [--policy <policy.json>] [--plugin <manifest.json> <plugin.wasm>]...
+///|                          [--max-diverge-rate <0..1>] [--max-reject-rate <0..1>] [--max-p99-us <n>] [--strict]
+///|
+///| `decide` takes `{policy, world, request, nowMs, seed?}`; `validate` a policy; `compile-legacy` legacy settings;
+///| `explain` the input of `decide`, answering `{ok, lines, result}` with the trace told in words; `cel-check`
+///| `{expr}`; `project` stations' rows (`project_world_json`), answering the world `decide` takes; `policy-wire` a
+///| `{epoch, policyHash, policy}` record, answering `{ok, kept, epoch?, policyHash?, policy?}` or why it is refused.
+///| Each prints one line of JSON and exits 1 when its answer says `"ok": false`.
+///| `conformance` runs the golden vectors and `projection` the projection vectors (exit 1 on any failure); `--update`
+///| prints the file with every expected output replaced by this build's instead (review the diff before keeping it).
+///| `embed-vectors` prints the Pion source `sched_core`'s tests embed a vectors file through (`<name>.json` as
+///| `<name>_vectors_test.pion`'s `<name>_vectors_text()`), or with `--check` exits 1 when that file is out of date.
+///| `--plugin` runs `decide` with schedule plugins (`sched_plugin`, under the protocol's limits every host shares,
+///| failing open: the answer adds `pluginFaults`); with any `--shadow-plugin` (or `--shadow-empty`: no plugins at
+///| all), `decide` answers `sched_plugin::shadow_decide_json` of the `--plugin` set against that set, and `explain`
+///| tells both. With neither, every command is as before. An argument a command does not take is a usage error
+///| (exit 2).
+///| `replay` decides a log (`replay.pion`) a line at a time from the file or stdin, never holding it whole, and prints
+///| one report (`ok: false`, exit 1, only for an argument, log or `--policy` it cannot read or take); `--strict` exits 1
+///| where its verdict blocks enforcing (`--max-p99-us` 5000 by default, the rates none).
+///| `plugin-conformance` runs `sched_plugin`'s vectors (`--emit`: one line per case, `{name, args, input, output,
+///| exit}`, what `stillfail-sched <args>` must print and exit with for `input`, for `scripts/plugin_cli_parity.py`).
+
+import "form"
+import "sched_core"
+import "sched_plugin"
+
+extern "C" fn exit(code : Int) -> Unit
+extern "C" fn read(fd : Int, buf : Ptr, count : Int) -> Int
+extern "C" fn fopen(path : Ptr, mode : Ptr) -> Ptr
+extern "C" fn fdopen(fd : Int, mode : Ptr) -> Ptr
+extern "C" fn fread(buf : Ptr, size : Int64, count : Int64, f : Ptr) -> Int64
+extern "C" fn ferror(f : Ptr) -> Int
+extern "C" fn fclose(f : Ptr) -> Int
+
+///| The most stdin a command reads (4 MiB, every byte counted): a bigger input is refused, never held whole.
+let max_stdin : Int = 4194304
+
+let stdin_chunk : Int = 8192
+
+///| Stdin in fixed chunks straight from file descriptor 0, stopping as soon as it passes `max_stdin` (`Ok(None)`);
+///| a failed read is an error, never taken as its end.
+fn read_stdin() -> Result[Option[String], String] {
+  let sb = StringBuilder::new()
+  let mut size = 0
+  while true {
+    // (a fresh, unshared buffer each time: `read` writes into it)
+    let buf = Bytes::new(stdin_chunk).to_string()
+    let n = read(0, buf.as_cstr(), stdin_chunk)
+    if n == 0 {
+      break
+    }
+    if n < 0 {
+      return Err("stdin read error")
+    }
+    size = size + n
+    if size > max_stdin {
+      return Ok(None)
+    }
+    sb.write_string(buf.slice(0, n))
+  }
+  Ok(Some(sb.to_string()))
+}
+
+fn finish(w : World, out : form::Json) -> Unit {
+  io_println(w, form::json_stringify(out))
+  match out {
+    form::Json::Obj(e) => match form::json_obj_get(e, "ok") {
+      Some(form::Json::Bool(false)) => exit(1)
+      _ => ()
+    }
+    _ => ()
+  }
+}
+
+fn bad(w : World, why : String) -> Unit {
+  io_println(w, form::json_stringify(form::Json::Obj([("ok", form::Json::Bool(false)), ("error", form::Json::Str(why))])))
+  exit(1)
+}
+
+fn usage(w : World) -> Unit {
+  io_eprintln(w, "usage: stillfail-sched decide|validate|compile-legacy|explain|cel-check|project|policy-wire < input.json")
+  io_eprintln(w, "       stillfail-sched decide|explain [--plugin <manifest.json> <plugin.wasm>]... [--shadow-plugin <manifest.json> <plugin.wasm>... | --shadow-empty]")
+  io_eprintln(w, "       stillfail-sched conformance <vectors.json> [--update]")
+  io_eprintln(w, "       stillfail-sched projection <projection.json> [--update]")
+  io_eprintln(w, "       stillfail-sched plugin-conformance <vectors.json> [--update | --emit]")
+  io_eprintln(w, "       stillfail-sched embed-vectors <vectors.json> [--check <generated.pion>]")
+  io_eprintln(w, "       stillfail-sched replay [<events.ndjson>] [--policy <policy.json>] [--plugin <manifest.json> <plugin.wasm>]... [--max-diverge-rate <0..1>] [--max-reject-rate <0..1>] [--max-p99-us <n>] [--strict]")
+  exit(2)
+}
+
+fn main(w : World) -> Unit {
+  let args = world_args(w)
+  if args.length() < 2 {
+    usage(w)
+    return
+  }
+  let cmd = args[1]
+  if cmd == "replay" {
+    replay(w, args)
+    return
+  }
+  if cmd == "plugin-conformance" {
+    let mode = if args.length() == 4 { args[3] } else { "" }
+    if args.length() < 3 || args.length() > 4 || (args.length() == 4 && mode != "--update" && mode != "--emit") {
+      usage(w)
+      return
+    }
+    plugin_conformance(w, args[2], mode)
+    return
+  }
+  if cmd == "conformance" || cmd == "projection" || cmd == "embed-vectors" {
+    let fits = if cmd != "embed-vectors" {
+      args.length() == 3 || (args.length() == 4 && args[3] == "--update")
+    } else {
+      args.length() == 3 || (args.length() == 5 && args[3] == "--check")
+    }
+    if !fits {
+      usage(w)
+      return
+    }
+    let src = match fs_read(w, args[2]) {
+      Ok(s) => s
+      Err(_) => {
+        bad(w, "cannot read " + args[2])
+        return
+      }
+    }
+    if cmd == "conformance" {
+      conformance(w, src, args.length() == 4, false)
+    } else if cmd == "projection" {
+      conformance(w, src, args.length() == 4, true)
+    } else {
+      embed(w, src, vectors_name(args[2]), if args.length() == 5 { args[4] } else { "" })
+    }
+    return
+  }
+  // `--plugin` / `--shadow-plugin` pairs (decide and explain only)
+  let plugins : Array[(String, String)] = []
+  let shadow : Array[(String, String)] = []
+  let mut shadow_empty = false
+  let mut k = 2
+  while k < args.length() {
+    let flag = args[k]
+    if cmd != "decide" && cmd != "explain" {
+      usage(w)
+      return
+    }
+    if flag == "--shadow-empty" {
+      // (once, and never beside a shadow plugin: an empty set and a set are not both the shadow)
+      if shadow_empty || shadow.length() > 0 {
+        usage(w)
+        return
+      }
+      shadow_empty = true
+      k = k + 1
+      continue
+    }
+    if (flag != "--plugin" && flag != "--shadow-plugin") || k + 2 >= args.length() || (flag == "--shadow-plugin" && shadow_empty) {
+      usage(w)
+      return
+    }
+    if flag == "--plugin" {
+      plugins.push((args[k + 1], args[k + 2]))
+    } else {
+      shadow.push((args[k + 1], args[k + 2]))
+    }
+    k = k + 3
+  }
+  let text = match read_stdin() {
+    Ok(Some(t)) => t
+    Ok(None) => {
+      bad(w, "stdin is longer than " + max_stdin.to_string() + " bytes")
+      return
+    }
+    Err(e) => {
+      bad(w, e)
+      return
+    }
+  }
+  let input = match form::parse_json(text) {
+    Ok(v) => v
+    Err(e) => {
+      bad(w, "stdin is not JSON: " + e)
+      return
+    }
+  }
+  if plugins.length() > 0 || shadow.length() > 0 || shadow_empty {
+    with_plugins(w, cmd, input, plugins, shadow, shadow_empty)
+  } else if cmd == "decide" {
+    finish(w, sched_core::decide_json(input))
+  } else if cmd == "validate" {
+    finish(w, sched_core::validate_policy_json(input))
+  } else if cmd == "compile-legacy" {
+    finish(w, sched_core::compile_legacy_json(input))
+  } else if cmd == "project" {
+    io_println(w, form::json_stringify(sched_core::project_world_json(input)))
+  } else if cmd == "policy-wire" {
+    finish(w, policy_wire(input))
+  } else if cmd == "cel-check" {
+    finish(w, sched_core::cel_check_json(sched_core::jstr(input, "expr", "")))
+  } else if cmd == "explain" {
+    let out = sched_core::decide_json(input)
+    finish(
+      w,
+      form::Json::Obj([
+        ("ok", sched_core::jfield(out, "ok")),
+        ("lines", sched_core::str_list_json(sched_core::explain_lines(out))),
+        ("result", out),
+      ]),
+    )
+  } else {
+    usage(w)
+  }
+}
+
+///| The lines of `f`, each handed to `take` with its place (1-based) as it ends, a last one with no newline too, and
+///| one longer than `max_stdin` bytes as `None`: once past, its count stays there and its bytes are let go as they
+///| are read, so no line's length wraps or is held. A failed read is an error.
+fn each_line(f : Ptr, take : (Int, Option[String]) -> Unit) -> Result[Unit, String] {
+  let mut sb = StringBuilder::new()
+  let mut size = 0
+  let mut no = 1
+  while true {
+    let buf = Bytes::new(stdin_chunk).to_string()
+    let n = fread(buf.as_cstr(), 1L, stdin_chunk.to_int64(), f).to_int()
+    if n == 0 && ferror(f) != 0 {
+      return Err("read error")
+    }
+    let mut at = 0
+    let mut i = 0
+    while i <= n {
+      if i == n || buf.code_unit_at(i) == 10 {
+        size = size + (i - at)
+        if size > max_stdin {
+          size = max_stdin + 1
+          sb = StringBuilder::new()
+        } else {
+          sb.write_string(buf.slice(at, i))
+        }
+        // (a line ends at its newline, the last one at the end of the input)
+        if i < n || (n == 0 && size > 0) {
+          take(no, if size <= max_stdin { Some(sb.to_string()) } else { None })
+          sb = StringBuilder::new()
+          size = 0
+          no = no + 1
+        }
+        at = i + 1
+      }
+      i = i + 1
+    }
+    if n == 0 {
+      break
+    }
+  }
+  Ok(())
+}
+
+///| The number `flag` was given (`dflt` when none), within `0..most` (`whole`: an integer).
+fn gate(given : Map[String, String], flag : String, most : Double, whole : Bool, dflt : Double) -> Result[Double, String] {
+  let v = match given.get(flag) {
+    Some(v) => v
+    None => return Ok(dflt)
+  }
+  match form::parse_json(v) {
+    Ok(form::Json::Num(n)) => if n >= 0.0 && n <= most && (!whole || n.floor() == n) { return Ok(n) }
+    _ => ()
+  }
+  Err(flag + " takes a number within 0.." + most.to_string() + ", not " + v)
+}
+
+fn replay(w : World, args : Array[String]) -> Unit {
+  let given : Map[String, String] = Map::new()
+  let plugins : Array[(String, String)] = []
+  let mut k = 2
+  while k < args.length() {
+    let a = args[k]
+    let valued = a == "--policy" || a == "--max-diverge-rate" || a == "--max-reject-rate" || a == "--max-p99-us"
+    if a == "--plugin" && k + 2 < args.length() {
+      plugins.push((args[k + 1], args[k + 2]))
+      k = k + 3
+    } else if valued && k + 1 < args.length() && given.get(a).is_none() {
+      given.set(a, args[k + 1])
+      k = k + 2
+    } else if (a == "--strict" && given.get(a).is_none()) || (!a.starts_with("-") && a != "" && given.get("").is_none()) {
+      // (the log's path is kept under "")
+      given.set(if a == "--strict" { a } else { "" }, a)
+      k = k + 1
+    } else {
+      return usage(w)
+    }
+  }
+  let gates = match (gate(given, "--max-diverge-rate", 1.0, false, 1.0), gate(given, "--max-reject-rate", 1.0, false, 1.0), gate(given, "--max-p99-us", 2147483647.0, true, 5000.0)) {
+    (Ok(d), Ok(r), Ok(p)) => Gates::{ max_diverge_rate: d, max_reject_rate: r, max_p99_us: p.to_int() }
+    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return bad(w, e)
+  }
+  let policy = match given.get("--policy") {
+    None => None
+    Some(p) => match fs_read(w, p) {
+      Err(_) => return bad(w, "cannot read " + p)
+      Ok(text) => match form::parse_json(text) {
+        Err(e) => return bad(w, "--policy is not JSON: " + e)
+        Ok(v) => match sched_core::jget(sched_core::validate_policy_json(v), "errors") {
+          Some(errors) => return finish(w, form::Json::Obj([("ok", form::Json::Bool(false)), ("error", form::Json::Str("--policy is invalid")), ("errors", errors)]))
+          None => Some(v)
+        }
+      }
+    }
+  }
+  let rt = match runtime(w, plugins) {
+    Some(rt) => rt
+    None => return
+  }
+  let path = given.get("").unwrap_or("")
+  if path.contains(Bytes::new(1).to_string()) {
+    // (a NUL would cut the path short to some other file)
+    return bad(w, "cannot open a path holding a NUL")
+  }
+  let f = if path == "" { fdopen(0, "rb".as_cstr()) } else { fopen(path.as_cstr(), "rb".as_cstr()) }
+  if ptr_is_null(f) {
+    return bad(w, "cannot open " + (if path == "" { "stdin" } else { path }))
+  }
+  let r = Replay::new(policy)
+  let outcome = each_line(f, fn(no, line) {
+    match line {
+      None => r.error(no, "the line is longer than " + max_stdin.to_string() + " bytes")
+      Some(text) => if text.trim() != "" { r.line(no, text, fn(input) { sched_plugin::decide_json_with_plugins(input, rt) }) }
+    }
+  })
+  let _ = fclose(f)
+  match outcome {
+    Ok(_) => ()
+    Err(e) => return bad(w, "cannot read " + (if path == "" { "stdin" } else { path }) + ": " + e)
+  }
+  let report = r.report(gates)
+  io_println(w, form::json_stringify(report))
+  if given.get("--strict").is_some() && !sched_core::jbool(sched_core::jfield(report, "verdict"), "readyForEnforce", false) {
+    exit(1)
+  }
+}
+
+///| What `policy-wire` answers for a record.
+fn policy_wire(input : form::Json) -> form::Json {
+  match sched_core::validate_policy_wire(input) {
+    Ok(None) => form::Json::Obj([("ok", form::Json::Bool(true)), ("kept", form::Json::Bool(false))])
+    Ok(Some(p)) => {
+      let policy = match form::parse_json(p.text) {
+        Ok(v) => v
+        Err(_) => form::Json::Null
+      }
+      form::Json::Obj([
+        ("ok", form::Json::Bool(true)),
+        ("kept", form::Json::Bool(true)),
+        ("epoch", form::Json::Num(p.epoch.to_double())),
+        ("policyHash", form::Json::Str(p.hash)),
+        ("policy", policy),
+      ])
+    }
+    Err(e) => form::Json::Obj([("ok", form::Json::Bool(false)), ("error", form::Json::Str(e))])
+  }
+}
+
+fn load_file(path : String) -> Result[Bytes, String] {
+  match fs_mmap_ro(path) {
+    Ok(b) => Ok(b)
+    Err(e) => Err("cannot read " + path + ": " + e)
+  }
+}
+
+fn runtime(w : World, paths : Array[(String, String)]) -> Option[sched_plugin::SchedPluginRuntime] {
+  let ps : Array[sched_plugin::CompiledSchedPlugin] = []
+  let mut i = 0
+  while i < paths.length() {
+    match sched_plugin::load_plugin(paths[i], load_file) {
+      Ok(p) => ps.push(p)
+      Err(e) => {
+        bad(w, e)
+        return None
+      }
+    }
+    i = i + 1
+  }
+  match sched_plugin::SchedPluginRuntime::new(ps) {
+    Ok(rt) => Some(rt)
+    Err(e) => {
+      bad(w, e)
+      None
+    }
+  }
+}
+
+fn with_plugins(w : World, cmd : String, input : form::Json, plugins : Array[(String, String)], shadow : Array[(String, String)], shadow_empty : Bool) -> Unit {
+  let rt = match runtime(w, plugins) {
+    Some(rt) => rt
+    None => return
+  }
+  if shadow.length() == 0 && !shadow_empty {
+    let out = sched_plugin::decide_json_with_plugins(input, rt)
+    if cmd == "decide" {
+      finish(w, out)
+    } else {
+      finish(
+        w,
+        form::Json::Obj([
+          ("ok", sched_core::jfield(out, "ok")),
+          ("lines", sched_core::str_list_json(sched_core::explain_lines(out))),
+          ("result", out),
+        ]),
+      )
+    }
+    return
+  }
+  let srt = match runtime(w, shadow) {
+    Some(rt) => rt
+    None => return
+  }
+  let out = sched_plugin::shadow_decide_json(input, rt, srt)
+  if cmd == "decide" {
+    finish(w, out)
+  } else {
+    finish(
+      w,
+      form::Json::Obj([
+        ("ok", sched_core::jfield(out, "ok")),
+        ("lines", sched_core::str_list_json(sched_core::explain_lines(sched_core::jfield(out, "baseline")))),
+        ("shadowLines", sched_core::str_list_json(sched_core::explain_lines(sched_core::jfield(out, "shadow")))),
+        ("result", out),
+      ]),
+    )
+  }
+}
+
+fn plugin_conformance(w : World, path : String, mode : String) -> Unit {
+  let src = match fs_read(w, path) {
+    Ok(s) => s
+    Err(_) => {
+      bad(w, "cannot read " + path)
+      return
+    }
+  }
+  let vectors = match form::parse_json(src) {
+    Ok(v) => v
+    Err(e) => {
+      bad(w, "vectors are not JSON: " + e)
+      return
+    }
+  }
+  if mode == "--emit" {
+    let shape_ok = match (sched_core::jget(vectors, "version"), sched_core::jget(vectors, "cases")) {
+      (Some(form::Json::Num(v)), Some(form::Json::Arr(xs))) => v == 1.0 && xs.length() > 0
+      _ => false
+    }
+    if !shape_ok {
+      bad(w, "vectors are {version: 1, cases: [...]} with at least one case")
+      return
+    }
+    let cases = sched_core::jarr(vectors, "cases")
+    let mut i = 0
+    while i < cases.length() {
+      match sched_plugin::plugin_case(vectors, cases[i]) {
+        Ok(pc) => match pc.run(load_file) {
+          Ok(out) => io_println(
+            w,
+            form::json_stringify(
+              form::Json::Obj([
+                ("name", form::Json::Str(pc.name())),
+                ("args", sched_core::str_list_json(pc.cli_args())),
+                ("input", form::Json::Str(form::json_stringify(pc.input()))),
+                ("output", form::Json::Str(form::json_stringify(out))),
+                (
+                  "exit",
+                  form::Json::Num(
+                    match sched_core::jget(out, "ok") {
+                      Some(form::Json::Bool(false)) => 1.0
+                      _ => 0.0
+                    },
+                  ),
+                ),
+              ]),
+            ),
+          )
+          Err(e) => {
+            bad(w, pc.name() + ": " + e)
+            return
+          }
+        }
+        Err(e) => {
+          bad(w, e)
+          return
+        }
+      }
+      i = i + 1
+    }
+    return
+  }
+  let update = mode == "--update"
+  let report = sched_plugin::run_plugin_conformance(vectors, update, load_file)
+  if update {
+    io_println(w, pretty(sched_core::jfield(report, "vectors")))
+    match sched_core::jget(report, "ok") {
+      Some(form::Json::Bool(false)) => {
+        io_eprintln(w, form::json_stringify(sched_core::jfield(report, "failures")))
+        exit(1)
+      }
+      _ => ()
+    }
+    return
+  }
+  finish(w, report)
+}
+
+fn conformance(w : World, src : String, update : Bool, projection : Bool) -> Unit {
+  let vectors = match form::parse_json(src) {
+    Ok(v) => v
+    Err(e) => {
+      bad(w, "vectors are not JSON: " + e)
+      return
+    }
+  }
+  let report = if projection {
+    sched_core::run_projection_vectors(vectors, update)
+  } else {
+    sched_core::run_conformance(vectors, update)
+  }
+  if update {
+    io_println(w, pretty(sched_core::jfield(report, "vectors")))
+    match sched_core::jget(report, "ok") {
+      Some(form::Json::Bool(false)) => {
+        io_eprintln(w, form::json_stringify(sched_core::jfield(report, "failures")))
+        exit(1)
+      }
+      _ => ()
+    }
+    return
+  }
+  finish(w, report)
+}
+
+// ── Pretty JSON (2-space indent, as JSON.stringify(v, null, 2) lays it out) ─────────────────────────────────────────
+
+fn pretty(v : form::Json) -> String {
+  let sb = StringBuilder::new()
+  pretty_into(sb, v, 0)
+  sb.to_string()
+}
+
+fn indent(sb : StringBuilder, n : Int) -> Unit {
+  let mut i = 0
+  while i < n {
+    sb.write_string("  ")
+    i = i + 1
+  }
+}
+
+fn pretty_into(sb : StringBuilder, v : form::Json, depth : Int) -> Unit {
+  match v {
+    form::Json::Arr(xs) => {
+      if xs.length() == 0 {
+        sb.write_string("[]")
+        return
+      }
+      sb.write_string("[\n")
+      let mut i = 0
+      while i < xs.length() {
+        indent(sb, depth + 1)
+        pretty_into(sb, xs[i], depth + 1)
+        sb.write_string(if i + 1 < xs.length() { ",\n" } else { "\n" })
+        i = i + 1
+      }
+      indent(sb, depth)
+      sb.write_string("]")
+    }
+    form::Json::Obj(e) => {
+      if e.length() == 0 {
+        sb.write_string("{}")
+        return
+      }
+      sb.write_string("{\n")
+      let mut i = 0
+      while i < e.length() {
+        indent(sb, depth + 1)
+        form::write_quoted(sb, e[i].0)
+        sb.write_string(": ")
+        pretty_into(sb, e[i].1, depth + 1)
+        sb.write_string(if i + 1 < e.length() { ",\n" } else { "\n" })
+        i = i + 1
+      }
+      indent(sb, depth)
+      sb.write_string("}")
+    }
+    // A non-finite number keeps the sentinel `form::parse_json` reads back, so a vector's NaN stays a NaN.
+    form::Json::Num(n) =>
+    if sched_core::is_finite(n) {
+      sb.write_string(form::json_stringify(v))
+    } else {
+      sb.write_string("{\"$__pion_num__\": \"" + (if n != n { "NaN" } else if n > 0.0 { "Inf" } else { "-Inf" }) + "\"}")
+    }
+    _ => sb.write_string(form::json_stringify(v))
+  }
+}
+
+///| The JSON text without whitespace between tokens (strings untouched), so the bytes embedded are the file's own.
+fn minify(src : String) -> String {
+  let sb = StringBuilder::new()
+  let mut in_str = false
+  let mut i = 0
+  while i < src.length() {
+    let b = src.code_unit_at(i)
+    if in_str {
+      sb.write_byte(b.to_byte())
+      if b == 92 && i + 1 < src.length() {
+        sb.write_byte(src.code_unit_at(i + 1).to_byte())
+        i = i + 1
+      } else if b == 34 {
+        in_str = false
+      }
+    } else if b == 34 {
+      in_str = true
+      sb.write_byte(b.to_byte())
+    } else if b != 32 && b != 9 && b != 10 && b != 13 {
+      sb.write_byte(b.to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+// ── Embedded vectors for `pionc test` ────────────────────────────────────────────────────────────────────────────
+
+let chunk : Int = 100
+
+///| A vectors file's name without its directory and `.json` (`pion/sched/vectors/projection.json`: `projection`).
+fn vectors_name(path : String) -> String {
+  let mut start = 0
+  let mut i = 0
+  while i < path.length() {
+    if path.code_unit_at(i) == 47 {
+      start = i + 1
+    }
+    i = i + 1
+  }
+  let base = path.slice(start, path.length())
+  if base.length() > 5 && base.slice(base.length() - 5, base.length()) == ".json" {
+    base.slice(0, base.length() - 5)
+  } else {
+    base
+  }
+}
+
+///| The Pion source of `<name>_vectors_test.pion`: the vectors' compact JSON as string chunks of `chunk` bytes, each
+///| ending away from an escape so the literal stays exact.
+fn embed_source(src : String, name : String) -> Result[String, String] {
+  match form::parse_json(src) {
+    Ok(_) => ()
+    Err(e) => return Err("vectors are not JSON: " + e)
+  }
+  let text = minify(src)
+  let sb = StringBuilder::new()
+  sb.write_string("///| GENERATED by `stillfail-sched embed-vectors pion/sched/vectors/" + name + ".json`; do not edit.\n")
+  sb.write_string(
+    if name == "conformance" {
+      "///| The golden vectors, embedded so `pionc test` runs them with no file IO.\n\n"
+    } else {
+      "///| The " + name + " vectors, embedded so `pionc test` runs them with no file IO.\n\n"
+    },
+  )
+  sb.write_string("fn " + name + "_vectors_text() -> String {\n  let parts : Array[String] = [\n")
+  let mut at = 0
+  while at < text.length() {
+    let mut end = if at + chunk < text.length() { at + chunk } else { text.length() }
+    // (never between a character's bytes: a UTF-8 continuation byte stays with the bytes before it)
+    while end < text.length() && (text.code_unit_at(end) & 192) == 128 {
+      end = end + 1
+    }
+    sb.write_string("    \"")
+    let mut i = at
+    while i < end {
+      let b = text.code_unit_at(i)
+      if b == 34 || b == 92 {
+        sb.write_byte(92.to_byte())
+      }
+      sb.write_byte(b.to_byte())
+      i = i + 1
+    }
+    sb.write_string("\",\n")
+    at = end
+  }
+  sb.write_string("  ]\n  let sb = StringBuilder::new()\n  let mut i = 0\n  while i < parts.length() {\n")
+  sb.write_string("    sb.write_string(parts[i])\n    i = i + 1\n  }\n  sb.to_string()\n}\n")
+  Ok(sb.to_string())
+}
+
+fn embed(w : World, src : String, name : String, check : String) -> Unit {
+  let out = match embed_source(src, name) {
+    Ok(s) => s
+    Err(e) => {
+      bad(w, e)
+      return
+    }
+  }
+  if check == "" {
+    io_print(w, out)
+    return
+  }
+  match fs_read(w, check) {
+    Ok(have) => if have != out {
+      io_eprintln(w, check + " is out of date: run stillfail-sched embed-vectors pion/sched/vectors/" + name + ".json > " +
+        check)
+      exit(1)
+    }
+    Err(_) => bad(w, "cannot read " + check)
+  }
+}

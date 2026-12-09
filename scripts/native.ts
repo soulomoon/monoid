@@ -79,7 +79,7 @@ const REPO = process.env.STILLFAIL_NATIVE_REPO ?? "AFK-surf/monoid";
 const RELEASE = process.env.STILLFAIL_NATIVE_RELEASE ?? "native-artifacts";
 /// The store of the parts prebuilt on a development machine (`prebuild`): the releases bucket's natives/, served by
 /// still.fail cloud (install.ts releaseType) to anyone, as the release is by GitHub.
-const STORE = process.env.STILLFAIL_NATIVE_STORE ?? "https://app.still.fail/releases/natives";
+const STORE = process.env.STILLFAIL_NATIVE_STORE ?? "https://app.monoid.build/releases/natives";
 /// GitHub and its API, where the release is (others only for scripts/native-download-test.mjs's server of its own).
 const GITHUB = process.env.STILLFAIL_NATIVE_GITHUB ?? "https://github.com";
 const GITHUB_API = process.env.STILLFAIL_NATIVE_GITHUB_API ?? "https://api.github.com";
@@ -88,7 +88,7 @@ const GITHUB_API = process.env.STILLFAIL_NATIVE_GITHUB_API ?? "https://api.githu
 /// original Host and TLS name, and leave GitHub and any other store or redirect to the machine's usual routing.
 export async function fetchNative(at: string, init: RequestInit = {}, redirects = 0): Promise<Response> {
   const url = new URL(at), dns = process.env.STILLFAIL_DIRECT_DNS;
-  if (!dns || url.protocol !== "https:" || url.hostname !== "app.still.fail" || (init.method && init.method !== "GET")) return fetch(at, init);
+  if (!dns || url.protocol !== "https:" || (url.hostname !== "app.monoid.build" && url.hostname !== "app.still.fail") || (init.method && init.method !== "GET")) return fetch(at, init);
   if (redirects > 20) throw new Error("too many native store redirects");
   try {
     const resolver = new Resolver();
@@ -132,7 +132,7 @@ export async function fetchNative(at: string, init: RequestInit = {}, redirects 
 }
 /// still.fail Helper's icon (design/brand/make.py draws it): in its own directory, one of its inputs.
 const HELPER_ICON = "station/native/helper/icon.png";
-const VENDORED = ["vendor/iroh", "vendor/iroh-mdns-address-lookup", "vendor/n0-mainline", "vendor/noq-udp", "vendor/swarm-discovery"];
+const VENDORED = ["vendor/iroh", "vendor/iroh-mdns-address-lookup", "vendor/n0-mainline", "vendor/netwatch", "vendor/noq-udp", "vendor/swarm-discovery"];
 /// The Hermes of the core's engine: React Native's `rn` (on Android its hermes-android, libhermes.so and its headers, as
 /// pion/app/scripts/android-core.sh packs it), and on Windows, which has no prebuilt one with its C++ API,
 /// facebook/hermes at the tag that Hermes is made from.
@@ -200,6 +200,7 @@ const STATION_PION_INPUTS = [
   "pion/station/packages/live_wire",
   "pion/station/packages/pieces",
   "pion/rules/packages",
+  "pion/sched/packages/sched_core",
   "pion/base/packages/base_codec",
   "client/i18n/catalog/zh/station.json",
   "client/i18n/catalog/zh-TW/station.json",
@@ -222,6 +223,10 @@ const STATION_PION_INPUTS = [
   ":(exclude,glob)pion/rules/packages/**/AGENTS.md",
   ":(exclude,glob)pion/rules/packages/**/CLAUDE.md",
   ":(exclude,glob)pion/rules/packages/**/README.md",
+  ":(exclude,glob)pion/sched/packages/sched_core/**/*_test.pion",
+  ":(exclude,glob)pion/sched/packages/sched_core/**/AGENTS.md",
+  ":(exclude,glob)pion/sched/packages/sched_core/**/CLAUDE.md",
+  ":(exclude,glob)pion/sched/packages/sched_core/**/README.md",
   ":(exclude,glob)pion/base/packages/base_codec/**/*_test.pion",
   ":(exclude,glob)pion/base/packages/base_codec/**/AGENTS.md",
   ":(exclude,glob)pion/base/packages/base_codec/**/CLAUDE.md",
@@ -234,6 +239,10 @@ const STATION_HOST_INPUTS = [
   ...STATION_PION_INPUTS,
   "pion/station-host",
   "pion/station/packages",
+  "pion/plugin_registry/packages/plugin_registry",
+  "pion/plugin_sdk/packages/plugin_proto",
+  ":(exclude,glob)pion/plugin_registry/**/*_test.pion",
+  ":(exclude,glob)pion/plugin_sdk/**/*_test.pion",
   ":(exclude,glob)pion/station-host/**/*_test.pion",
   ":(exclude,glob)pion/station-host/**/*_test.c",
   ":(exclude,glob)pion/station-host/**/tests/**",
@@ -499,7 +508,7 @@ const PARTS: Record<string, Part> = {
   // With libghostty-vt linked (macOS, Linux, Windows), the screen of a terminal it keeps (its build.rs, src/ghostty.rs).
   runner: withGhosttyVt({ ...stationCrate("station/native/runner", exe("stillfail-runner"), exe("stillfail-runner")), targets: STATION_BINS, env: "STILLFAIL_RUNNER" }),
   // Independent out-of-band rescue daemon (station/native/rescue): minimal iroh mesh server installed outside <data>/app/.
-  rescue: { ...stationCrate("station/native/rescue", exe("stillfail-rescue"), exe("stillfail-rescue"), ["vendor/noq-udp"]), targets: STATION_BINS, env: "STILLFAIL_RESCUE" },
+  rescue: { ...stationCrate("station/native/rescue", exe("stillfail-rescue"), exe("stillfail-rescue"), ["vendor/noq-udp", "vendor/netwatch"]), targets: STATION_BINS, env: "STILLFAIL_RESCUE" },
   // Windows' display as the station's desktop screen, what still.fail Helper is on macOS,
   // with its optional LocalSystem service binary beside it for UAC / elevated windows / lock screen.
   screen: withScreenService(stationCrate("station/native/screen", () => "stillfail-screen.exe", "stillfail-screen.exe")),
@@ -513,6 +522,18 @@ const PARTS: Record<string, Part> = {
     publish: ["darwin-arm64", "linux-x64"],
   },
   "station-load": { ...stationCrate("station/tools/load", () => "station-load", "station-load", VENDORED), env: "E2E_LOAD", publish: ["darwin-arm64"] },
+  // The browser's PDF renderer worker (client/pdf-wasm): standalone Hayro wasm32 crate (does not touch client/Cargo.lock).
+  "pdf-wasm": {
+    files: () => ["pdf-worker.wasm"],
+    targets: ["wasm32"],
+    inputs: ["client/pdf-wasm"],
+    recipe: () => ({ script: "client/pdf-wasm/build.sh" }),
+    build(_t, out) {
+      const target = targetDir(join(ROOT, "client/pdf-wasm/target"), "pdf-wasm");
+      rustTarget("wasm32-unknown-unknown");
+      run("sh", [join(ROOT, "client/pdf-wasm/build.sh"), out], { env: rustEnv({ CARGO_TARGET_DIR: target }) });
+    },
+  },
   // The browser's iroh (web/src/core/iroh-pkg): wasm-bindgen's module, by client/iroh-wasm/build.sh.
   "iroh-wasm": {
     files: () => ["stillfail_iroh_wasm.js", "stillfail_iroh_wasm.d.ts", "stillfail_iroh_wasm_bg.wasm", "stillfail_iroh_wasm_bg.wasm.d.ts"],
@@ -594,6 +615,39 @@ const PARTS: Record<string, Part> = {
       const env: NodeJS.ProcessEnv = { ...process.env, SHELL_LIB: join(shell, "libstillfail_shell.a"), PION_REQUIRE_PINNED: "1" };
       for (const k of ["PIONC", "PION_QBE", "PION_RT_DIR", "PION_REPO_URL", "PION_TOOLCHAIN_FILE", "ZIG_BIN"]) delete env[k];
       run("bash", [join(ROOT, "pion/station-host/scripts/build.sh"), t, join(out, exe("stillfail-station-pion")(t))], { env });
+    },
+  },
+  // `stillfail-cli` (pion/cli), the station's one small native command: each job's `stillfail-job` on every platform
+  // (station/src/platform/processes.ts `installJobCli`) and what `stillfail` does (bin/stillfail, bin/stillfail.cmd). Pure Pion with the pinned pionc and zig (pion/cli/scripts/
+  // build.sh), on a Mac or a Linux x86-64 machine; it links nothing but the system's, no shell library.
+  cli: {
+    files: (t) => [exe("stillfail-cli")(t)],
+    targets: STATION_BINS,
+    publish: STATION_BINS,
+    env: "STILLFAIL_CLI",
+    rust: false,
+    inputs: [
+      "pion/cli",
+      "pion/station/TOOLCHAIN",
+      "pion/station/scripts/ensure-pionc.sh",
+      ":(exclude,glob)pion/cli/**/*_test.pion",
+      ":(exclude,glob)pion/cli/**/AGENTS.md",
+      ":(exclude,glob)pion/cli/**/CLAUDE.md",
+      ":(exclude,glob)pion/cli/scripts/test.sh",
+      ":(exclude,glob)pion/cli/scripts/fake_station.py",
+      ":(exclude,glob)pion/cli/scripts/parity-stillfail.sh",
+      ":(exclude,glob)pion/cli/scripts/reference-stillfail.sh",
+    ],
+    recipe: () => ({ pion: "native release" }),
+    build(t, out) {
+      const mac = osPlatform() === "darwin" && osArch() === "arm64";
+      const linux = osPlatform() === "linux" && osArch() === "x64";
+      if (!mac && !(linux && t !== "darwin-arm64")) {
+        throw new Error(`stillfail-cli for ${t} is built on an Apple Silicon Mac${t !== "darwin-arm64" ? " or a Linux x86-64 machine" : ""}`);
+      }
+      const env: NodeJS.ProcessEnv = { ...process.env, PION_REQUIRE_PINNED: "1" };
+      for (const k of ["PIONC", "PION_QBE", "PION_RT_DIR", "PION_REPO_URL", "PION_TOOLCHAIN_FILE", "ZIG_BIN", "CLI_HOST_CC"]) delete env[k];
+      run("bash", [join(ROOT, "pion/cli/scripts/build.sh"), t, join(out, exe("stillfail-cli")(t))], { env });
     },
   },
   // The core tests' stand-in station in Pion (pion/station-test-harness/packages/station_core_harness, `--builder

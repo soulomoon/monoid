@@ -1,0 +1,281 @@
+// Parity tests for `station/test/load.test.ts` (6-slot 60s rolling CPU window in `host_load.pion`)
+// and `station/test/host-info.test.ts` (concurrent in-flight `GET /host` sharing & tick-delta fallback).
+
+import "base_codec"
+import "station_jobs"
+
+fn hl_fake_probe(
+  now_ref : Array[Int64],
+  stats_ref : Array[String],
+) -> station_jobs::SysLoadProbe {
+  station_jobs::SysLoadProbe::{
+    os_name: fn() -> String { "linux" },
+    arch_name: fn() -> String { "x64" },
+    machine_stats_json: fn() -> String { stats_ref[0] },
+    disk_of_json: fn(_path : String) -> Option[String] { Some("{\"totalBytes\":80000000000,\"freeBytes\":40000000000}") },
+    psi_pressure_json: fn() -> Option[String] { None },
+    wall_ms: fn() -> Int64 { now_ref[0] },
+    gpus: fn() -> Option[Array[station_jobs::GpuLoad]] { None },
+    running: fn() -> station_jobs::RunningCounts { station_jobs::RunningCounts::{ remote_tasks: 0, jobs: 0, services: 0, turns: 0 } },
+    relay: fn() -> Option[station_jobs::RelayLoad] { None },
+  }
+}
+
+fn hl_stats_json(busy_ms : Int64, total_ms : Int64) -> String {
+  let idle_ms = if total_ms >= busy_ms { total_ms - busy_ms } else { 0L }
+  "{\"cpus\":[{\"model\":\"Test CPU\",\"times\":{\"user\":" + busy_ms.to_string() +
+  ",\"nice\":0,\"sys\":0,\"irq\":0,\"idle\":" + idle_ms.to_string() +
+  "}}],\"totalmem\":8000000000,\"freemem\":4000000000,\"loadavg\":[0.5,0.25,0.1]}"
+}
+
+test "parity(load): host_load 6-slot 60s ring window averages recent minute, evicts old half, and skips unreadable ticks" {
+  let now_ref : Array[Int64] = [0L]
+  let stats_ref : Array[String] = [hl_stats_json(0L, 100L)]
+  let probe = hl_fake_probe(now_ref, stats_ref)
+  let history : Array[station_jobs::CpuSample] = []
+  let mut next = 0
+
+  // Initial sample at t=0: no prior slot yet -> cpuBusy is None, history stores slot 0.
+  let (s0, c0, _, n0) = sample_host_load(probe, "/data", "Ubuntu", base_codec::json_null(), base_codec::json_null(), history, next)
+  next = n0
+  debug_assert(c0.is_some(), "initial sample produces CpuSample")
+  debug_assert(s0.cpu_busy is None, "initial sample has no cpuBusy yet")
+  debug_assert(history.length() == 1 && next == 0, "history has 1 slot")
+
+  // 100% busy for first 30s (at=10s, 20s, 30s), then 0% idle for next 30s (at=40s, 50s, 60s).
+  let mut busy = 0L
+  let mut total = 100L
+  let mut at = 10000L
+  let mut last_sample = s0
+  while at <= 60000L {
+    total += 10000L
+    if at <= 30000L { busy += 10000L }
+    now_ref[0] = at
+    stats_ref[0] = hl_stats_json(busy, total)
+    let (s, _, _, n) = sample_host_load(probe, "/data", "Ubuntu", base_codec::json_null(), base_codec::json_null(), history, next)
+    last_sample = s
+    next = n
+    at += 10000L
+  }
+  match last_sample.cpu_busy {
+    Some(b) => {
+      debug_assert(b.share == 0.5, "30s busy + 30s idle over 60s window => share 0.5, got " + b.share.to_string())
+      debug_assert(b.seconds == Some(60), "window span is 60s")
+    }
+    None => panic("expected cpu_busy at 60s")
+  }
+  debug_assert(history.length() == 6 && next == 1, "6-slot ring buffer wrapped slot 0 -> next=1")
+
+  // Another 60s completely idle (70s..120s): the busy half has left the 6-slot window.
+  while at <= 120000L {
+    total += 10000L
+    now_ref[0] = at
+    stats_ref[0] = hl_stats_json(busy, total)
+    let (s, _, _, n) = sample_host_load(probe, "/data", "Ubuntu", base_codec::json_null(), base_codec::json_null(), history, next)
+    last_sample = s
+    next = n
+    at += 10000L
+  }
+  match last_sample.cpu_busy {
+    Some(b) => {
+      debug_assert(b.share == 0.0, "after 60s idle, busy half left window => share 0.0, got " + b.share.to_string())
+      debug_assert(b.seconds == Some(60), "window span remains 60s")
+    }
+    None => panic("expected cpu_busy at 120s")
+  }
+
+  // Unreadable tick (empty stats JSON -> cpu=None): history and ring pointer must not advance.
+  let saved_next = next
+  let saved_at = history[saved_next].at_ms
+  now_ref[0] = 125000L
+  stats_ref[0] = "{}"
+  let (s_bad, c_bad, _, n_bad) = sample_host_load(probe, "/data", "Ubuntu", base_codec::json_null(), base_codec::json_null(), history, next)
+  debug_assert(c_bad is None, "unreadable stats produces None CpuSample")
+  debug_assert(s_bad.cpu_busy is None, "unreadable stats produces None cpuBusy")
+  debug_assert(n_bad == saved_next && history[saved_next].at_ms == saved_at, "unreadable tick must not overwrite history")
+}
+
+test "parity(host-info): HostSampleFlight shares simultaneous in-flight GET /host requests and sample_host_cpu_busy retries unmoved ticks" {
+  // 1. Unmoved ticks wait 500ms then 100ms until ticks move -> 0.5 busy.
+  let delays : Array[Int] = []
+  let mut clock = 1000L
+  let reads : Array[station_jobs::CpuSample] = [
+    station_jobs::CpuSample::{ total_ms: 20L, idle_ms: 10L, at_ms: 1500L },
+    station_jobs::CpuSample::{ total_ms: 40L, idle_ms: 20L, at_ms: 1600L },
+  ]
+  let mut read_idx = 0
+  let first = Some(station_jobs::CpuSample::{ total_ms: 20L, idle_ms: 10L, at_ms: 1000L })
+  let (busy_opt, next_seen) = sample_host_cpu_busy(
+    None,
+    None,
+    first,
+    fn() -> Int64 { clock },
+    fn() -> Option[station_jobs::CpuSample] {
+      let i = if read_idx < reads.length() { read_idx } else { reads.length() - 1 }
+      read_idx += 1
+      Some(reads[i])
+    },
+    fn(ms : Int) -> Bool {
+      delays.push(ms)
+      clock += ms.to_int64()
+      true
+    },
+  )
+  debug_assert(delays.length() == 2 && delays[0] == 500 && delays[1] == 100, "unmoved ticks wait [500, 100]")
+  debug_assert(busy_opt == Some(0.5), "delta [10/20 -> 20/40] busy is 0.5")
+  debug_assert(next_seen.is_some(), "updated cpu sample returned")
+
+  // 2. Simultaneous callers on HostSampleFlight share a single in-flight computation.
+  let flight = HostSampleFlight::new()
+  let step1 = flight.begin()
+  debug_assert(step1 is Run, "first simultaneous caller owns the in-flight sample")
+  let step2 = flight.begin()
+  let step3 = flight.begin()
+  let ch2 = match step2 { Wait(ch) => ch; Run => panic("second simultaneous caller must wait, not re-run") }
+  let ch3 = match step3 { Wait(ch) => ch; Run => panic("third simultaneous caller must wait, not re-run") }
+  let payload = "{\"cpuBusy\":0.5,\"seq\":1}"
+  flight.finish(payload)
+  debug_assert(ch2.recv() == Some(payload), "waiter 2 receives exact shared sample")
+  debug_assert(ch3.recv() == Some(payload), "waiter 3 receives exact shared sample")
+
+  // After completion, a subsequent call via run() starts a fresh sample (not stuck in inflight).
+  let mut calls = 0
+  let r4 = flight.run(fn() -> String {
+    calls += 1
+    "{\"cpuBusy\":0.25,\"seq\":2}"
+  })
+  debug_assert(calls == 1 && r4 == "{\"cpuBusy\":0.25,\"seq\":2}", "subsequent call after settle runs fresh")
+
+  // 3. Top-level production MemberHostJob path (`run_member_host_request` -> `HOST_SAMPLE_FLIGHT`):
+  //    While an in-flight GET /host request is sampling, a simultaneous caller joins the same
+  //    HOST_SAMPLE_FLIGHT and receives the exact shared JSON payload; a cancelled request returns 503.
+  let viewer = host_mesh::Viewer::{
+    sub: "u-host",
+    email: "lin@example.com",
+    name: "Lin",
+    role: "member",
+    workspace: "ws-a",
+    device: "d1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+  let inbox1 = host_mesh::PlaneInbox::new()
+  let stop_ok = host_runtime::CancelToken::new()
+  let ask1 = host_mesh::MemberAsk::new(viewer, "GET", "/host", "{}", "", 701L, inbox1)
+  let shared_payload = "{\"hostname\":\"shared-host\",\"cpuBusy\":0.42}"
+  let mut waiter_ch : Option[Channel[String]] = None
+  let mut sample_runs = 0
+  run_member_host_request(ask1, stop_ok, fn() -> String {
+    sample_runs += 1
+    match HOST_SAMPLE_FLIGHT.begin() {
+      Wait(ch) => waiter_ch = Some(ch)
+      Run => panic("simultaneous GET /host caller must join active HOST_SAMPLE_FLIGHT")
+    }
+    shared_payload
+  })
+  debug_assert(sample_runs == 1, "single in-flight sample ran once")
+  match inbox1.input.try_recv() {
+    Ok(Some(Told(tok, status, _, body))) => {
+      debug_assert(tok == 701L && status == 200 && body == shared_payload, "first GET /host answered with shared payload")
+    }
+    _ => panic("expected PlaneMessage::Told for ask1")
+  }
+  match waiter_ch {
+    Some(ch) => debug_assert(ch.recv() == Some(shared_payload), "concurrent waiter received identical shared payload")
+    None => panic("expected waiter channel from HOST_SAMPLE_FLIGHT")
+  }
+  let inbox_cancel = host_mesh::PlaneInbox::new()
+  let stop_cancelled = host_runtime::CancelToken::new()
+  host_runtime::cancel(stop_cancelled)
+  let ask_cancel = host_mesh::MemberAsk::new(viewer, "GET", "/host", "{}", "", 702L, inbox_cancel)
+  run_member_host_request(ask_cancel, stop_cancelled, fn() -> String { panic("cancelled GET /host must not sample") })
+  match inbox_cancel.input.try_recv() {
+    Ok(Some(Told(tok, status, _, _))) => debug_assert(tok == 702L && status == 503, "cancelled GET /host returns 503")
+    _ => panic("expected PlaneMessage::Told for cancelled ask")
+  }
+}
+
+test "parity(load): sample_member_gpus_cached reuses GPU reading for 10s and returns stale reading while slow probe refreshes" {
+  let cache = host_upkeep::GpuSampleCache::new()
+  let mut probes = 0
+  let mut clock = 1000L
+  let gpu_json = fn(busy : Double) -> base_codec::Json {
+    base_codec::json_arr([base_codec::json_obj([
+      ("name", base_codec::json_str("RTX 4090")),
+      ("busy", base_codec::json_num(busy)),
+    ])])
+  }
+  let busy_of = fn(j : base_codec::Json) -> Double {
+    match j {
+      Arr(xs) if xs.length() == 1 => match base_codec::json_get(xs[0], "busy") {
+        Some(Num(v, _)) => v
+        _ => -1.0
+      }
+      _ => -1.0
+    }
+  }
+
+  // 1. Cold read at t=1000ms runs probe synchronously via immediate spawner -> busy=0.25.
+  let g1 = sample_member_gpus_cached(
+    cache,
+    clock,
+    fn(job : () -> Unit) -> Unit { job() },
+    fn() -> base_codec::Json { probes += 1; gpu_json(0.25) },
+    fn() -> Int64 { clock },
+  )
+  debug_assert(probes == 1 && busy_of(g1) == 0.25, "cold probe populated cache with 0.25")
+
+  // 2. Within 10s fresh window (t=5000ms, t=10999ms): cache hits with zero new probes.
+  clock = 5000L
+  let g2 = sample_member_gpus_cached(
+    cache,
+    clock,
+    fn(_ : () -> Unit) -> Unit { panic("must not probe within 10s window") },
+    fn() -> base_codec::Json { probes += 1; gpu_json(0.99) },
+    fn() -> Int64 { clock },
+  )
+  clock = 10999L
+  let g3 = sample_member_gpus_cached(
+    cache,
+    clock,
+    fn(_ : () -> Unit) -> Unit { panic("must not probe at 9.999s") },
+    fn() -> base_codec::Json { probes += 1; gpu_json(0.99) },
+    fn() -> Int64 { clock },
+  )
+  debug_assert(probes == 1 && busy_of(g2) == 0.25 && busy_of(g3) == 0.25, "10s cache reused reading")
+
+  // 3. Past 10s (t=12000ms): slow probe deferred in background -> returns stale 0.25 immediately,
+  //    and a concurrent second call at t=12500ms does not spawn a duplicate probe.
+  let bg_jobs : Array[() -> Unit] = []
+  clock = 12000L
+  let g4 = sample_member_gpus_cached(
+    cache,
+    clock,
+    fn(job : () -> Unit) -> Unit { bg_jobs.push(job) },
+    fn() -> base_codec::Json { probes += 1; gpu_json(0.75) },
+    fn() -> Int64 { 12600L },
+  )
+  clock = 12500L
+  let g5 = sample_member_gpus_cached(
+    cache,
+    clock,
+    fn(job : () -> Unit) -> Unit { bg_jobs.push(job) },
+    fn() -> base_codec::Json { probes += 1; gpu_json(0.88) },
+    fn() -> Int64 { 12600L },
+  )
+  debug_assert(busy_of(g4) == 0.25 && busy_of(g5) == 0.25, "stale cached GPU returned immediately while slow probe runs")
+  debug_assert(bg_jobs.length() == 1 && probes == 1, "only one single-flight background refresh spawned")
+
+  // 4. Slow probe completes at t=12600ms -> subsequent call at t=13000ms sees fresh 0.75 from cache.
+  bg_jobs[0]()
+  clock = 13000L
+  let g6 = sample_member_gpus_cached(
+    cache,
+    clock,
+    fn(_ : () -> Unit) -> Unit { panic("fresh refreshed reading must not re-probe") },
+    fn() -> base_codec::Json { probes += 1; gpu_json(0.99) },
+    fn() -> Int64 { clock },
+  )
+  debug_assert(probes == 2 && busy_of(g6) == 0.75, "refreshed GPU reading 0.75 served from cache")
+}

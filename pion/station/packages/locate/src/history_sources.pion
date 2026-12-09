@@ -1,0 +1,248 @@
+// Paged runtime-session source snapshot (`historyRuntimeSources`), aligned 1:1 with
+// `station/test/reference/store.ts:265-317`:
+// - Probes with `LIMIT 129` (`HISTORY_BATCH + 1`); small histories (<= 128) stay in-memory with zero temp table.
+// - Large histories (> 128) materialize a unique temp table `history_runtime_snapshot_<id>` and page 128 rows
+//   at a time (`WHERE rowid > ? ORDER BY rowid LIMIT 128`), emitting `None` markers for skipped duplicates of
+//   `runtime_session_id` and appending the current source at the end.
+// - Falls back to direct `SOURCES_SQL` on `SQLITE_READONLY` (`PRAGMA query_only=ON`).
+// - `close()` only clears `self.table` and marks `closed = true` when `DROP TABLE` succeeds (retryable on failure).
+
+import "base_codec"
+import "sql_db"
+
+let NEXT_RUNTIME_SNAPSHOT_ID : AtomicInt = AtomicInt::new(0)
+
+pub struct HistoryRuntimeSources {
+  db : sql_db::Db
+  mut table : Option[String]
+  mut after_rowid : Int64
+  mut inline_rows : Array[Option[Source]]
+  current_id : Option[String]
+  fallback_runtime : String
+  fallback_profile : Option[String]
+  mut found_current : Option[Source]
+  mut emitted_current : Bool
+  mut done : Bool
+  mut closed : Bool
+  mut rows_read : Int
+}
+
+fn make_runtime_source(s : Map[String, base_codec::Json]) -> Source {
+  let sid = match text_opt(s.get("id")) {
+    Some(v) => v
+    None => ""
+  }
+  let srt = match text_opt(s.get("runtime")) {
+    Some(v) => v
+    None => ""
+  }
+  Source::{ id: sid, runtime: srt, profile: text_opt(s.get("profile")) }
+}
+
+pub fn HistoryRuntimeSources::open(
+  db : sql_db::Db,
+  key : base_codec::Json,
+) -> Result[HistoryRuntimeSources, sql_db::SqlError] {
+  let found = db.all("SELECT * FROM sessions WHERE key = ?", [key])?
+  if found.length() == 0 {
+    return Ok(
+      HistoryRuntimeSources::{
+        db: db,
+        table: None,
+        after_rowid: 0L,
+        inline_rows: [],
+        current_id: None,
+        fallback_runtime: "",
+        fallback_profile: None,
+        found_current: None,
+        emitted_current: true,
+        done: true,
+        closed: true,
+        rows_read: 0,
+      },
+    )
+  }
+  HistoryRuntimeSources::open_for_row(db, key, found[0])
+}
+
+fn HistoryRuntimeSources::open_for_row(
+  db : sql_db::Db,
+  key : base_codec::Json,
+  srow : Map[String, base_codec::Json],
+) -> Result[HistoryRuntimeSources, sql_db::SqlError] {
+  let current_id = text_opt(srow.get("runtime_session_id"))
+  let fallback_runtime = match text_opt(srow.get("runtime")) {
+    Some(v) => v
+    None => ""
+  }
+  let fallback_profile = text_opt(srow.get("profile"))
+  let probe = db.all(SOURCES_SQL + " LIMIT " + (HISTORY_BATCH + 1).to_string(), [key])?
+  if probe.length() <= HISTORY_BATCH {
+    let ordered = ordered_sources(srow, probe)
+    return Ok(
+      HistoryRuntimeSources::{
+        db: db,
+        table: None,
+        after_rowid: 0L,
+        inline_rows: ordered,
+        current_id: current_id,
+        fallback_runtime: fallback_runtime,
+        fallback_profile: fallback_profile,
+        found_current: None,
+        emitted_current: true,
+        done: ordered.length() == 0,
+        closed: false,
+        rows_read: probe.length(),
+      },
+    )
+  }
+  let id = NEXT_RUNTIME_SNAPSHOT_ID.fetch_add(1) + 1
+  let table = "history_runtime_snapshot_" + id.to_string()
+  match db.run("CREATE TEMP TABLE " + table + " AS " + SOURCES_SQL, [key]) {
+    Ok(_) => {
+      Ok(
+        HistoryRuntimeSources::{
+          db: db,
+          table: Some(table),
+          after_rowid: 0L,
+          inline_rows: [],
+          current_id: current_id,
+          fallback_runtime: fallback_runtime,
+          fallback_profile: fallback_profile,
+          found_current: None,
+          emitted_current: current_id is None,
+          done: false,
+          closed: false,
+          rows_read: 0,
+        },
+      )
+    }
+    Err(e) => {
+      // SQLITE_READONLY (8): PRAGMA query_only=ON forbids temp tables; fall back to direct read.
+      if (e.code & 255) == 8 {
+        let all_rows = db.all(SOURCES_SQL, [key])?
+        let ordered = ordered_sources(srow, all_rows)
+        Ok(
+          HistoryRuntimeSources::{
+            db: db,
+            table: None,
+            after_rowid: 0L,
+            inline_rows: ordered,
+            current_id: current_id,
+            fallback_runtime: fallback_runtime,
+            fallback_profile: fallback_profile,
+            found_current: None,
+            emitted_current: true,
+            done: ordered.length() == 0,
+            closed: false,
+            rows_read: all_rows.length(),
+          },
+        )
+      } else {
+        Err(e)
+      }
+    }
+  }
+}
+
+pub fn HistoryRuntimeSources::is_done(self : HistoryRuntimeSources) -> Bool {
+  self.done || self.closed
+}
+
+pub fn HistoryRuntimeSources::is_temp(self : HistoryRuntimeSources) -> Bool {
+  match self.table {
+    Some(_) => true
+    None => false
+  }
+}
+
+pub fn HistoryRuntimeSources::rows_read_count(self : HistoryRuntimeSources) -> Int {
+  self.rows_read
+}
+
+pub fn HistoryRuntimeSources::next_page(
+  self : HistoryRuntimeSources,
+) -> Result[Array[Option[Source]], sql_db::SqlError] {
+  if self.closed || self.done {
+    return Ok([])
+  }
+  match self.table {
+    None => {
+      self.done = true
+      let out = self.inline_rows
+      self.inline_rows = []
+      Ok(out)
+    }
+    Some(table) => {
+      let batch = self.db.all(
+        "SELECT rowid AS position, id, runtime, profile FROM temp." +
+        table +
+        " WHERE rowid > ?1 ORDER BY rowid LIMIT " +
+        HISTORY_BATCH.to_string(),
+        [sql_db::int64_to_json(self.after_rowid)],
+      )?
+      self.rows_read = self.rows_read + batch.length()
+      let out : Array[Option[Source]] = []
+      for i in 0..<batch.length() {
+        let row = batch[i]
+        match row.get("position") {
+          Some(base_codec::Json::Num(n, _)) => self.after_rowid = n.to_int64()
+          _ => ()
+        }
+        let s = make_runtime_source(row)
+        match self.current_id {
+          Some(cid) if s.id == cid => {
+            if self.found_current is None {
+              self.found_current = Some(s)
+            }
+            out.push(None)
+          }
+          _ => out.push(Some(s))
+        }
+      }
+      if batch.length() < HISTORY_BATCH {
+        self.done = true
+        if !self.emitted_current {
+          self.emitted_current = true
+          match self.current_id {
+            Some(cid) => {
+              let tail = match self.found_current {
+                Some(c) => c
+                None => Source::{ id: cid, runtime: self.fallback_runtime, profile: self.fallback_profile }
+              }
+              out.push(Some(tail))
+            }
+            None => ()
+          }
+        }
+      }
+      Ok(out)
+    }
+  }
+}
+
+/// Drop any temp snapshot table. Only clears `self.table` and marks `closed = true`
+/// once `DROP TABLE` succeeds so a failed drop (e.g. under `PRAGMA query_only=ON`) can be retried.
+pub fn HistoryRuntimeSources::close(self : HistoryRuntimeSources) -> Unit {
+  if self.closed {
+    return
+  }
+  match self.table {
+    Some(table) => {
+      match self.db.exec("DROP TABLE IF EXISTS temp." + table) {
+        Ok(_) => {
+          self.table = None
+          self.closed = true
+          self.done = true
+          self.inline_rows = []
+        }
+        Err(_) => ()
+      }
+    }
+    None => {
+      self.closed = true
+      self.done = true
+      self.inline_rows = []
+    }
+  }
+}

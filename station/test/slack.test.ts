@@ -439,7 +439,7 @@ describe("slack", { concurrency: true }, () => {
     }
   });
 
-  test("where a thread stands as its agent's turn ends: under the bot's last message, else a small message of its own; gone as it works again", async () => {
+  test("where a thread stands as its agent's turn ends: under the bot's last message, never a message of its own; gone as it works again", async () => {
     const fake = await FakeSlack.start();
     bot(fake);
     const surface = new SlackSurface({ appToken: "xapp-1", botToken: "xoxb-1", client: new SlackClient(fake.base), pingMs: PING, staleMs: STALE * 5 });
@@ -448,6 +448,8 @@ describe("slack", { concurrency: true }, () => {
       await surface.start(quiet);
       await fake.until("a socket", () => fake.sockets.length === 1 && surface.socket().connected);
       const thread = { channel: "C1", threadTs: "1.1" };
+      // Nothing of the bot's seen in the thread: nothing is said (no message of its own tells everyone again).
+      surface.standsAt({ channel: "C1", threadTs: "0.9" }, { kind: "done", words: null });
       // The bot's message is the thread's newest: the line goes under it, no new message (nobody is told again).
       const answer = await surface.post(thread, "讲完了", []);
       surface.standsAt(thread, { kind: "done", words: "问题已答完 <x> & y" });
@@ -468,27 +470,20 @@ describe("slack", { concurrency: true }, () => {
       surface.working(thread, "1.5", "正在思考…");
       await fake.until("the line taken back", () => fake.calls("chat.update").length === 3);
       assert.deepEqual(blocks(fake.calls("chat.update")[2]!), [{ type: "markdown", text: "讲完了。" }]);
-      // Done saying nothing: the person's message is the newest, so the line is a small message of its own.
+      // Done saying nothing: the person's message is the newest, so nothing is said, whatever the turn ended as (no
+      // message of its own: everyone following the thread would be told again of a turn that kept silent).
       surface.working(thread, null, "");
       surface.standsAt(thread, { kind: "done", words: null });
-      await fake.until("said on its own", () => fake.calls("chat.postMessage").length === 2);
-      const own = fake.calls("chat.postMessage")[1]!;
-      assert.deepEqual([own.params.thread_ts, own.params.text, blocks(own)], ["1.1", "✓ 已完成", [{ type: "context", elements: [{ type: "mrkdwn", text: "✓ 已完成" }] }]]);
-      // The next turn's end says where it stands then: the line before goes (deleted), one line at most.
       surface.standsAt(thread, { kind: "need", words: "要 Stripe 的测试 key" });
-      await fake.until("said again", () => fake.calls("chat.postMessage").length === 3);
-      assert.deepEqual(fake.calls("chat.delete").map((c) => [c.params.channel, c.params.ts]), [["C1", "8000002.000100"]]);
-      assert.equal(fake.calls("chat.postMessage")[2]!.params.text, "🔔 需要你处理：要 Stripe 的测试 key");
-      // Ended waiting: nothing is said, and what was goes.
       surface.standsAt(thread, null);
-      await fake.until("taken back", () => fake.calls("chat.delete").length === 2);
       // A question at the end says what it needs itself: no line under it.
       await surface.post(thread, "选一个", [], { type: "options", options: [{ label: "合并" }] });
       surface.standsAt(thread, { kind: "need", words: "选一个" });
       surface.standsAt(thread, { kind: "done", words: "好了" });
       await fake.until("done said", () => fake.calls("chat.update").length === 4);
       assert.deepEqual(blocks(fake.calls("chat.update")[3]!).map((b: any) => b.type), ["markdown", "actions", "context"]);
-      assert.equal(fake.calls("chat.postMessage").length, 4, "nothing posted for the question");
+      assert.equal(fake.calls("chat.postMessage").length, 2, "nothing posted but the answer and the question");
+      assert.equal(fake.calls("chat.delete").length, 0, "nothing of its own to take back");
       // Left the thread (chat_leave): said under its goodbye, whatever the turn ended as.
       const bye = await surface.post(thread, "好，需要时再 @ 我", []);
       surface.standsAt(thread, { kind: "left", words: null });
@@ -1253,6 +1248,58 @@ describe("slack", { concurrency: true }, () => {
         ["assistant.threads.setStatus", null, null],
         ["reactions.add", "1.2", "eyes"],
         ["reactions.remove", "1.2", "eyes"],
+      ],
+    );
+  });
+
+  test("the eyes reaction moves with the work: off the message before as it goes on a newer one, none left behind", async (t) => {
+    const { run, adjust, close } = fibers();
+    t.after(close);
+    const [call, calls] = recording("missing_scope");
+    const line = new ThreadStatus(call, run, "C1", "1.1");
+    line.say("正在思考…", "1.2");
+    await settle();
+    line.say("正在运行命令…", "1.3");
+    await adjust(2_000);
+    await settle();
+    line.say("", null);
+    await settle();
+    assert.deepEqual(
+      calls.filter(([m]) => m.startsWith("reactions.")).map(([m, p]) => [m, p.timestamp, p.name]),
+      [
+        ["reactions.add", "1.2", "eyes"],
+        ["reactions.remove", "1.2", "eyes"],
+        ["reactions.add", "1.3", "eyes"],
+        ["reactions.remove", "1.3", "eyes"],
+      ],
+    );
+  });
+
+  test("an eyes reaction there already, or one already gone, still comes off as the work ends", async (t) => {
+    const { run, adjust, close } = fibers();
+    t.after(close);
+    const calls: Calls = [];
+    const call = async (method: string, params: [string, string][]) => {
+      calls.push([method, Object.fromEntries(params)]);
+      if (method.endsWith(".setStatus")) throw new Error(`slack ${method}: missing_scope`);
+      if (method === "reactions.add") throw new Error("slack reactions.add: already_reacted");
+      if (method === "reactions.remove" && Object.fromEntries(params).timestamp === "1.2") throw new Error("slack reactions.remove: message_not_found");
+    };
+    const line = new ThreadStatus(call, run, "C1", "1.1");
+    line.say("正在思考…", "1.2");
+    await settle();
+    line.say("正在运行命令…", "1.3");
+    await adjust(2_000);
+    await settle();
+    line.say("", null);
+    await settle();
+    assert.deepEqual(
+      calls.filter(([m]) => m.startsWith("reactions.")).map(([m, p]) => [m, p.timestamp]),
+      [
+        ["reactions.add", "1.2"],
+        ["reactions.remove", "1.2"],
+        ["reactions.add", "1.3"],
+        ["reactions.remove", "1.3"],
       ],
     );
   });

@@ -1,0 +1,504 @@
+import "base_codec"
+import "builders_core"
+import "builders_search"
+import "host_mesh"
+import "host_native"
+import "js_json"
+import "live_wire"
+import "locate"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Parity tests for `station/test/main-thread-waits.test.ts` (PR #9152 / #9392):
+// verifies non-blocking `try_now_db` SQLITE_BUSY yield + busy_timeout restoration, production
+// `TranscriptLengthsGatherer` driven by real `builders_search::tail_read` absolute transcript lengths
+// across 2 turns + restart, actor 5s deadline scheduling, non-busy error reporting, 50-update 0-SQL
+// coalescing, exact 4-statement flush, and 2-viewer workspace migration + 50 pending burst with 0 SQL.
+
+fn mtw_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    debug_assert(false, msg)
+    panic(msg)
+  }
+}
+
+fn mtw_read_lengths(db : sql_db::Db) -> Map[String, Int64] {
+  let rows = db.all("SELECT session, n FROM transcript_lengths ORDER BY session", []).unwrap_or([])
+  let out : Map[String, Int64] = Map::new()
+  for r in rows {
+    let k = text_column(r, "session")
+    let n = int_column(r, "n")
+    out.set(k, n)
+  }
+  out
+}
+
+fn mtw_busy_timeout(db : sql_db::Db) -> Int64 {
+  match db.first("PRAGMA busy_timeout", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "timeout") {
+      Num(v, _) => v.to_int64()
+      _ => match sql_db::row_val(r, "busy_timeout") {
+        Num(v, _) => v.to_int64()
+        _ => -1L
+      }
+    }
+    _ => -1L
+  }
+}
+
+test "parity(main-thread-waits): try_now_db yields immediately with SQLITE_BUSY under external write lock and succeeds once unlocked" {
+  let tmp = station_sys::tmpdir() + "/sf-mtw-" + station_sys::random_hex(6).unwrap_or("0")
+  mtw_assert(station_sys::mkdir_p(tmp), "mkdir tmp")
+  let db_path = tmp + "/stillfail.db"
+  let store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+  let db = store.db
+  let _ = db.run("PRAGMA busy_timeout = 5000", [])
+  let before_to = mtw_busy_timeout(db)
+  mtw_assert(before_to == 5000L, "baseline busy_timeout=5000, got " + before_to.to_string())
+
+  // Open a second real SQLite connection and hold an external write lock (`BEGIN IMMEDIATE`).
+  let locker_store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("locker open failed: " + e.message)
+  }
+  let locker = locker_store.db
+  mtw_assert(locker.run("BEGIN IMMEDIATE", []).is_ok(), "locker BEGIN IMMEDIATE")
+
+  // Attempt production `write_transcript_lengths(..., try_write=true)` while locked: MUST yield immediately with SQLITE_BUSY.
+  let t0 = clock_monotonic_us()
+  let busy_res = write_transcript_lengths(db, [("s1", 10L), ("s2", 20L)], true)
+  let elapsed_ms = (clock_monotonic_us() - t0) / 1000L
+  mtw_assert(match busy_res { Err(e) => sql_db::is_busy(e); Ok(_) => false }, "try_now_db must return SQLITE_BUSY when locked")
+  mtw_assert(elapsed_ms < 2000L, "try_now_db must yield immediately without waiting on busy_timeout=5000ms, took " + elapsed_ms.to_string() + "ms")
+
+  // busy_timeout MUST be restored to 5000ms even after the busy error.
+  let after_busy_to = mtw_busy_timeout(db)
+  mtw_assert(after_busy_to == 5000L, "busy_timeout must be restored after busy yield, got " + after_busy_to.to_string())
+
+  // Nothing was written while locked.
+  mtw_assert(mtw_read_lengths(db).length() == 0, "no rows written while locked")
+
+  // Release the external write lock; retry with superseding update ("s1" -> 15) + original ("s2" -> 20) succeeds cleanly.
+  mtw_assert(locker.run("ROLLBACK", []).is_ok(), "locker ROLLBACK")
+  mtw_assert(write_transcript_lengths(db, [("s1", 15L), ("s2", 20L)], true).is_ok(), "retry after unlock must succeed")
+
+  let rows = mtw_read_lengths(db)
+  mtw_assert(rows.get("s1") == Some(15L), "s1 persisted with latest value 15")
+  mtw_assert(rows.get("s2") == Some(20L), "s2 persisted with carried value 20")
+  mtw_assert(mtw_busy_timeout(db) == 5000L, "busy_timeout restored after ok path")
+
+  let _ = locker.close()
+  let _ = db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(tmp)
+}
+
+test "parity(main-thread-waits): TranscriptLengthsGatherer real tail_read lengths across 2 turns + restart, 50-update 0-SQL coalescing, 5s actor deadline, SQLITE_BUSY retry, and error reporting" {
+  let tmp = station_sys::tmpdir() + "/sf-mtw-g-" + station_sys::random_hex(6).unwrap_or("0")
+  mtw_assert(station_sys::mkdir_p(tmp + "/projects/p1"), "mkdir tmp")
+  let db_path = tmp + "/stillfail.db"
+  let store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+  let db = store.db
+  let _ = db.run("PRAGMA busy_timeout = 5000", [])
+
+  // Real Claude JSONL transcript tailed via `builders_search::tail_read` across 2 turns + restart.
+  mtw_assert(host_native::acquire_shell(tmp), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  let tpath = tmp + "/projects/p1/s1.jsonl"
+  let mut tbuf = "{\"type\":\"user\",\"message\":{\"content\":\"turn-1-entry-1\"}}\n"
+  mtw_assert(station_sys::write_file_atomic(tpath, tbuf.to_bytes()), "write turn 1 entry 1")
+  let r1 = match builders_search::tail_read(client, "claude", base_codec::json_obj([("path", base_codec::json_str(tpath))])) {
+    Ok(v) => v
+    Err(e) => { host_native::release_shell(); panic("tail_read 1: " + e) }
+  }
+  let c1 = match base_codec::json_get(r1, "state") {
+    Some(st) => match base_codec::json_get(st, "count") { Some(Num(v, _)) => v.to_int64(); _ => -1L }
+    None => -1L
+  }
+  mtw_assert(c1 == 1L, "real tail_read count == 1, got " + c1.to_string())
+
+  let gather = TranscriptLengthsGatherer::new()
+  let mut t = 10000L
+
+  // 1) First real absolute length writes immediately (`n = 1`); non-length `step` events are ignored (0 SQL).
+  gather.note_live_payload(db, "s1", "{\"type\":\"length\",\"n\":" + c1.to_string() + "}", t)
+  mtw_assert(mtw_read_lengths(db).get("s1") == Some(1L), "first real length writes immediately")
+  mtw_assert(gather.delay(t).is_none(), "no pending timer after immediate first write")
+
+  let mut step_sql = 0
+  db.set_query_observer(Some(fn(_sql : String, _args : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit { step_sql += 1 }))
+  gather.note_live_payload(db, "s1", "{\"type\":\"step\",\"event\":{\"kind\":\"start\",\"id\":\"e1\",\"step\":\"text\"},\"key\":\"s1\"}", t)
+  gather.note_live_payload(db, "s1", "{\"type\":\"step\",\"event\":{\"kind\":\"delta\",\"id\":\"e1\",\"text\":\"chunk\"},\"key\":\"s1\"}", t)
+  db.set_query_observer(None)
+  mtw_assert(step_sql == 0 && gather.delay(t).is_none() && mtw_read_lengths(db).get("s1") == Some(1L), "non-length step events never fabricate transcript lengths")
+
+  // 2) Next 50 real transcript entries coalesce in memory with ZERO SQL until LENGTHS_GATHER_MS (5000ms).
+  let mut sql_count = 0
+  db.set_query_observer(Some(fn(_sql : String, _args : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit { sql_count += 1 }))
+  for i in 2..<52 {
+    tbuf = tbuf + "{\"type\":\"user\",\"message\":{\"content\":\"turn-1-entry-" + i.to_string() + "\"}}\n"
+    t += 50L
+    gather.note_live_payload(db, "s1", "{\"type\":\"length\",\"n\":" + i.to_string() + "}", t)
+  }
+  mtw_assert(station_sys::write_file_atomic(tpath, tbuf.to_bytes()), "write 51 entries")
+  let r51 = match builders_search::tail_read(client, "claude", base_codec::json_obj([("path", base_codec::json_str(tpath))])) {
+    Ok(v) => v
+    Err(e) => { host_native::release_shell(); panic("tail_read 51: " + e) }
+  }
+  let c51 = match base_codec::json_get(r51, "state") {
+    Some(st) => match base_codec::json_get(st, "count") { Some(Num(v, _)) => v.to_int64(); _ => -1L }
+    None => -1L
+  }
+  mtw_assert(c51 == 51L, "real tail_read count == 51, got " + c51.to_string())
+
+  // Tick just before the 5000ms deadline: still 0 SQL!
+  gather.tick(db, 10050L + LENGTHS_GATHER_MS - 1L)
+  mtw_assert(sql_count == 0, "50 coalesced updates + pre-deadline tick must run 0 SQL statements, got " + sql_count.to_string())
+  mtw_assert(gather.delay(10050L) == Some(LENGTHS_GATHER_MS), "delay schedules exact LENGTHS_GATHER_MS=5000ms")
+
+  // Verify actor_trace_and_lengths_wait_ms incorporates the 5s gatherer deadline into engine.wait(wait_ms)!
+  let traces = host_mesh::Traces::new(false)
+  let actor_wait = actor_trace_and_lengths_wait_ms(60000L, traces, gather, 10050L)
+  mtw_assert(actor_wait == LENGTHS_GATHER_MS, "actor wait_ms must clamp to LENGTHS_GATHER_MS=5000ms, got " + actor_wait.to_string())
+
+  // 3) Advance past LENGTHS_GATHER_MS: exact 4 SQLite statements (`PRAGMA busy_timeout=0`, `BEGIN IMMEDIATE`, `INSERT ... json_each`, `COMMIT` + restore).
+  gather.tick(db, 10050L + LENGTHS_GATHER_MS)
+  db.set_query_observer(None)
+  mtw_assert(sql_count == 4, "coalesced flush via try_now_db must execute exact 4 SQL statements, got " + sql_count.to_string())
+  mtw_assert(mtw_read_lengths(db).get("s1") == Some(51L), "s1 updated to 51 on gather tick")
+  mtw_assert(gather.delay(10050L + LENGTHS_GATHER_MS).is_none(), "timer cleared after flush")
+
+  // 3b) Turn 2 + simulated station restart: fresh TranscriptLengthsGatherer fed real tail_read count (54) keeps exact cumulative length (no drift!).
+  for j in 52..<55 {
+    tbuf = tbuf + "{\"type\":\"user\",\"message\":{\"content\":\"turn-2-entry-" + j.to_string() + "\"}}\n"
+  }
+  mtw_assert(station_sys::write_file_atomic(tpath, tbuf.to_bytes()), "write turn 2 entries")
+  let r54 = match builders_search::tail_read(client, "claude", base_codec::json_obj([("path", base_codec::json_str(tpath))])) {
+    Ok(v) => v
+    Err(e) => { host_native::release_shell(); panic("tail_read 54: " + e) }
+  }
+  let c54 = match base_codec::json_get(r54, "state") {
+    Some(st) => match base_codec::json_get(st, "count") { Some(Num(v, _)) => v.to_int64(); _ => -1L }
+    None => -1L
+  }
+  mtw_assert(c54 == 54L, "real tail_read turn 2 count == 54, got " + c54.to_string())
+  let gather_after_restart = TranscriptLengthsGatherer::new()
+  gather_after_restart.note_live_payload(db, "s1", "{\"type\":\"length\",\"n\":" + c54.to_string() + "}", 18000L)
+  mtw_assert(mtw_read_lengths(db).get("s1") == Some(54L), "post-restart gatherer wrote exact cumulative length 54")
+
+  // 4) Real 2-connection SQLITE_BUSY during tick re-queues deferred entries, preserves superseding updates, and retries cleanly.
+  gather.note(db, "s2", 10L, 20000L) // immediate first write for s2
+  gather.note(db, "s1", 60L, 20100L)
+  gather.note(db, "s2", 20L, 20100L)
+  let locker_store = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic("locker: " + e.message) }
+  let locker = locker_store.db
+  mtw_assert(locker.run("BEGIN IMMEDIATE", []).is_ok(), "lock db")
+  gather.tick(db, 20100L + LENGTHS_GATHER_MS)
+  // Deferred entries re-queued and rescheduled; superseding update on s1 (65) overrides 60 while s2 stays 20.
+  mtw_assert(gather.delay(20100L + LENGTHS_GATHER_MS) == Some(LENGTHS_GATHER_MS), "busy tick rescheduled")
+  gather.note(db, "s1", 65L, 20200L + LENGTHS_GATHER_MS)
+  mtw_assert(locker.run("ROLLBACK", []).is_ok(), "unlock db")
+  gather.tick(db, 20100L + LENGTHS_GATHER_MS * 2L)
+  let rows2 = mtw_read_lengths(db)
+  mtw_assert(rows2.get("s1") == Some(65L) && rows2.get("s2") == Some(20L), "superseding s1=65 and deferred s2=20 flushed after unlock")
+
+  // 5) Real `live_wire::start` step event -> authoritative on-disk transcript chain length without any GET /timeline,
+  // clear_context_in_tx preserving prior runtime_sessions history (must NOT zero out), zeroing when empty, and post-restart readback.
+  let _ = gather.note_live_payload(db, "s1", "{\"type\":\"length\",\"n\":99}", 40000L)
+  gather.flush(db, 40001L, blocking=true)
+  mtw_assert(mtw_read_lengths(db).get("s1") == Some(99L), "blocking shutdown flush wrote 99")
+
+  let live_ws = tmp + "/live_ws"
+  let live_home = tmp + "/homes/cc"
+  mtw_assert(station_sys::mkdir_p(live_ws), "mkdir live_ws")
+  let proj = match locate::claude_project(live_ws) { Some(p) => p; None => panic("claude_project") }
+  let live_pdir = live_home + "/projects/" + proj
+  mtw_assert(station_sys::mkdir_p(live_pdir), "mkdir live_pdir")
+  mtw_assert(
+    station_sys::write_file_atomic(
+      tmp + "/config.json",
+      base_codec::json_stringify(base_codec::json_obj([
+        ("profiles", base_codec::json_arr([
+          base_codec::json_obj([
+            ("id", base_codec::json_str("cc")),
+            ("runtime", base_codec::json_str("claude")),
+            ("home", base_codec::json_str(live_home)),
+          ]),
+        ])),
+      ])).to_bytes(),
+    ),
+    "write config.json for live transcript_lengths",
+  )
+  mtw_assert(
+    db.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, runtime_session_id, created_at, last_active_at) VALUES('s_live', 'chat', 'chat', 'claude', 'cc', ?1, 'tok', 'rs_live', 1000, 1000)",
+      [base_codec::json_str(live_ws)],
+    ).is_ok(),
+    "insert s_live",
+  )
+  mtw_assert(
+    db.run("INSERT INTO runtime_sessions(session_key, id, profile, at, runtime) VALUES('s_live', 'rs_live', 'cc', 1000, 'claude')", []).is_ok(),
+    "insert runtime_sessions for s_live",
+  )
+  let mk_claude_line = fn(id : String, text : String) -> String {
+    base_codec::json_stringify(base_codec::json_obj([
+      ("type", base_codec::json_str("assistant")),
+      ("timestamp", base_codec::json_str("2026-10-24T00:00:00Z")),
+      ("message", base_codec::json_obj([
+        ("id", base_codec::json_str(id)),
+        ("model", base_codec::json_str("claude-opus-5-5")),
+        ("content", base_codec::json_arr([base_codec::json_obj([("type", base_codec::json_str("text")), ("text", base_codec::json_str(text))])])),
+      ])),
+    ])) + "\n"
+  }
+  let live_jsonl = live_pdir + "/rs_live.jsonl"
+  mtw_assert(station_sys::write_file_atomic(live_jsonl, (mk_claude_line("m1", "one") + mk_claude_line("m2", "two")).to_bytes()), "write 2-entry rs_live.jsonl")
+
+  // Real `live_wire::start_u16`, `live_wire::end_event`, and `live_wire::end_event_u16` payloads wrapped in runner/bridge `{"type":"step","event":...}`:
+  let real_start_ev = js_json::stringify(live_wire::start_u16([65], "text", None, None))
+  let real_end_ev = js_json::stringify(live_wire::end_event("A"))
+  let real_end_u16_ev = js_json::stringify(live_wire::end_event_u16([65]))
+  let real_delta_ev = js_json::stringify(live_wire::delta("A", "text", "hi"))
+  let real_start_payload = "{\"type\":\"step\",\"event\":" + real_start_ev + "}"
+  let real_end_payload = "{\"type\":\"step\",\"event\":" + real_end_ev + "}"
+  let real_end_u16_payload = "{\"type\":\"step\",\"event\":" + real_end_u16_ev + "}"
+  let real_delta_payload = "{\"type\":\"step\",\"event\":" + real_delta_ev + "}"
+  mtw_assert(is_live_step_refresh_payload(real_start_payload), "real live_wire start triggers refresh")
+  mtw_assert(is_live_step_refresh_payload(real_end_payload), "real live_wire end_event triggers refresh")
+  mtw_assert(is_live_step_refresh_payload(real_end_u16_payload), "real live_wire end_event_u16 triggers refresh")
+  mtw_assert(!is_live_step_refresh_payload(real_delta_payload), "live_wire delta must not trigger refresh")
+
+  let gather_live = TranscriptLengthsGatherer::new()
+  let reader_live = TranscriptLengthsReader::new()
+  let rstate_live = readops_core::ReaderState::new(client, transcript_path_sep())
+  // Coalesce start + end requests on the same session into one pending entry at the latest version:
+  let v1 = reader_live.request(gather_live, "s_live")
+  let v2 = reader_live.request(gather_live, "s_live")
+  mtw_assert(v2 > v1, "version increments monotonically")
+  let drained1 = reader_live.drain_pending()
+  mtw_assert(drained1.length() == 1 && drained1[0].0 == "s_live" && drained1[0].1 == v2, "multiple requests coalesce to latest version")
+  // Stale version v1 must be dropped; current version v2 applies authoritative chain length 2:
+  mtw_assert(!gather_live.apply_read(db, "s_live", v1, 999L, 41000L), "stale version must be dropped")
+  let len1 = match readops_local::session_transcript_length(db, rstate_live, tmp, "s_live") { Some(n) => n; None => panic("expected length 2") }
+  mtw_assert(len1 == 2L, "disk length == 2")
+  mtw_assert(gather_live.apply_read(db, "s_live", v2, len1, 41000L), "current version applies")
+  mtw_assert(mtw_read_lengths(db).get("s_live") == Some(2L), "real live_wire start/end updates transcript_lengths to real chain length 2 without GET /timeline")
+
+  // Grow on-disk transcript to 3 entries and compress to seekable `.jsonl.zst`; read via routed ShellClient
+  // while an unrelated in-flight ShellDone on another id is also in the shell queue (must NOT be dropped!).
+  let raw_3 = live_pdir + "/rs_live.raw"
+  mtw_assert(station_sys::write_file_atomic(raw_3, (mk_claude_line("m1", "one") + mk_claude_line("m2", "two") + mk_claude_line("m3", "three")).to_bytes()), "write 3-entry raw")
+  let zst_path = live_pdir + "/rs_live.jsonl.zst"
+  let _ = rdb_pack_seekable_zst(client, raw_3, zst_path)
+  let _ = station_sys::unlink(live_jsonl)
+  let _ = station_sys::unlink(raw_3)
+  let other_shell_id : Int64 = -8999999999999999000L
+  let mut other_done_seen = false
+  let mut lengths_shell_calls = 0
+  let routed_client = builders_core::ShellClient::new(routed=Some(fn(op : String, raw : String, payload : Option[Bytes]) -> Result[host_shim::ShellDone, builders_core::ShellError] {
+    lengths_shell_calls = lengths_shell_calls + 1
+    // Fire an unrelated in-flight shell call alongside `lengths_shell_id` to verify actor-style demux never drops it.
+    if lengths_shell_calls == 1 {
+      host_shim::shell_call(other_shell_id, "fs.stat", base_codec::json_stringify(base_codec::json_obj([("path", base_codec::json_str(zst_path))])), None)
+    }
+    host_shim::shell_call(lengths_shell_id, op, raw, payload)
+    let mut got : Option[host_shim::ShellDone] = None
+    for _ in 0..<200 {
+      match host_shim::wait(50L) {
+        Some(ShellDone(d)) if d.id == lengths_shell_id => { got = Some(d); break }
+        Some(ShellDone(d)) if d.id == other_shell_id => { other_done_seen = true }
+        _ => ()
+      }
+    }
+    match got { Some(d) => Ok(d); None => Err(builders_core::shell_error("timeout waiting routed lengths shell_call")) }
+  }))
+  let rstate_zst = readops_core::ReaderState::new(routed_client, transcript_path_sep())
+  let v3 = reader_live.request(gather_live, "s_live")
+  let len_zst = match readops_local::session_transcript_length(db, rstate_zst, tmp, "s_live") { Some(n) => n; None => panic("expected compressed length 3") }
+  // Drain any still-pending other_shell_id completion if lengths_shell_id finished first.
+  if !other_done_seen {
+    for _ in 0..<50 {
+      match host_shim::wait(20L) {
+        Some(ShellDone(d)) if d.id == other_shell_id => { other_done_seen = true; break }
+        _ => ()
+      }
+    }
+  }
+  mtw_assert(lengths_shell_calls > 0, "seekable .jsonl.zst read exercised routed lengths_shell_id")
+  mtw_assert(other_done_seen, "concurrent unrelated ShellDone completion was preserved, not dropped")
+  mtw_assert(len_zst == 3L, "compressed seek-table transcript chain length == 3")
+  mtw_assert(gather_live.apply_read(db, "s_live", v3, len_zst, 41020L), "apply compressed length 3")
+  gather_live.flush(db, 41021L, blocking=true)
+  mtw_assert(mtw_read_lengths(db).get("s_live") == Some(3L), "updated compressed chain length 3 persisted")
+
+  // Direct `note()` bumps version so any earlier in-flight read is dropped:
+  let v_stale = reader_live.request(gather_live, "s_live")
+  gather_live.note(db, "s_live", 7L, 41050L)
+  mtw_assert(!gather_live.apply_read(db, "s_live", v_stale, 3L, 41060L), "read superseded by note() must be dropped")
+
+  // Clearing context (`clear_context_in_tx`) preserves prior runtime_sessions history: off-actor read MUST keep 3 (not zero!).
+  let cleared = clear_context_in_tx(db, "s_live", "rs_live", "station.notice.afresh", "cleared", 42000L)
+  mtw_assert(cleared is Ok(true), "clear_context_in_tx succeeds")
+  let gather_restarted = TranscriptLengthsGatherer::new()
+  let reader_restarted = TranscriptLengthsReader::new()
+  let v4 = reader_restarted.request(gather_restarted, "s_live")
+  let len_after_clear = match readops_local::session_transcript_length(db, rstate_zst, tmp, "s_live") { Some(n) => n; None => panic("expected length 3 after clear") }
+  mtw_assert(gather_restarted.apply_read(db, "s_live", v4, len_after_clear, 42010L), "apply length after clear")
+  gather_restarted.flush(db, 42011L, blocking=true)
+  mtw_assert(mtw_read_lengths(db).get("s_live") == Some(3L), "clear_context preserving runtime_sessions keeps transcript_lengths == 3 after restart")
+
+  // When runtime_sessions are truly empty, off-actor read zeroes out old positive value to 0:
+  mtw_assert(db.run("DELETE FROM runtime_sessions WHERE session_key='s_live'", []).is_ok(), "clear runtime_sessions")
+  let v5 = reader_restarted.request(gather_restarted, "s_live")
+  let len_empty = match readops_local::session_transcript_length(db, rstate_zst, tmp, "s_live") { Some(n) => n; None => panic("expected length 0") }
+  mtw_assert(gather_restarted.apply_read(db, "s_live", v5, len_empty, 43000L), "apply empty length 0")
+  gather_restarted.flush(db, 43001L, blocking=true)
+  mtw_assert(mtw_read_lengths(db).get("s_live") == Some(0L), "empty transcript chain clears old positive value back to 0")
+
+  // Windows absolute profile home resolution (`sep="\\"`): `D:\profiles\claude` must NOT be joined under `data`.
+  let win_cfg = "{\"profiles\":[{\"id\":\"cc\",\"home\":\"D:\\\\profiles\\\\claude\"}]}"
+  let win_data = tmp + "/win_cfg"
+  let win_cfg_path = nodepath::join("\\", [win_data, "config.json"])
+  mtw_assert(station_sys::write_file_atomic(win_cfg_path, win_cfg.to_bytes()), "write win config.json")
+  let win_homes = readops_core::profiles(client, win_data, "\\")
+  let _ = station_sys::unlink(win_cfg_path)
+  mtw_assert(win_homes.length() == 1 && win_homes[0].1 == "D:\\profiles\\claude", "Windows absolute profile home retains drive and path: " + (if win_homes.length() > 0 { win_homes[0].1 } else { "<empty>" }))
+
+  // P1-2 + P2-1: Concurrent wake coalescing on TranscriptLengthsReader never loses wakes (no lock-free counter underflow),
+  // and full-mailbox retry (`flush_undelivered_lengths`) retains latest (ver, n) until space frees.
+  let wake_r = TranscriptLengthsReader::new()
+  let wake_g = TranscriptLengthsGatherer::new()
+  let _ = wake_r.request(wake_g, "sess-a")
+  let _ = wake_r.request(wake_g, "sess-b")
+  mtw_assert(wake_r.wake.try_recv() is Ok(Some(true)), "first empty->non-empty transition sends wake")
+  let drained_ab = wake_r.drain_pending(clear_wake=true)
+  mtw_assert(drained_ab.length() == 2, "drained both coalesced sessions")
+  // Subsequent session after drain MUST send a fresh wake:
+  let _ = wake_r.request(wake_g, "sess-c")
+  mtw_assert(wake_r.wake.try_recv() is Ok(Some(true)), "next session after drain receives wake without lost signal")
+  let _ = wake_r.drain_pending(clear_wake=true)
+  let tiny_box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(1)
+  let tiny_box = match tiny_box_res { Ok(b) => b; Err(e) => panic("tiny_box: " + e) }
+  mtw_assert(tiny_box.try_send(Request::Serving), "fill 1-slot mailbox")
+  // Seed SQLite with old length 3, then simulate a completed newer length 4 stuck in reader.undelivered because mailbox is full:
+  let g_ho = TranscriptLengthsGatherer::new()
+  let v_old = g_ho.bump_version("s_live")
+  mtw_assert(g_ho.apply_read(db, "s_live", v_old, 3L, 43500L), "apply old length 3")
+  g_ho.flush(db, 43501L, blocking=true)
+  mtw_assert(mtw_read_lengths(db).get("s_live") == Some(3L), "DB starts at old length 3")
+  let v_new = g_ho.bump_version("s_live")
+  g_ho.reader.record_undelivered("s_live", v_new, 4L)
+  g_ho.reader.flush_undelivered(tiny_box)
+  mtw_assert(g_ho.reader.has_undelivered(), "full 1-slot mailbox retains undelivered length 4")
+  // Handover pre-flush drains reader.undelivered directly into gatherer and flushes SQLite to 4 (not stale 3)!
+  g_ho.reader.drain_undelivered_into(g_ho, db, 43510L)
+  g_ho.flush(db, 43511L, blocking=true)
+  mtw_assert(!g_ho.reader.has_undelivered(), "handover drain emptied undelivered map")
+  mtw_assert(mtw_read_lengths(db).get("s_live") == Some(4L), "handover flush persisted latest length 4 instead of stale 3")
+  // Also verify normal runtime retry once mailbox frees:
+  let v_retry = g_ho.bump_version("s_live")
+  g_ho.reader.record_undelivered("s_live", v_retry, 5L)
+  g_ho.reader.flush_undelivered(tiny_box)
+  mtw_assert(g_ho.reader.has_undelivered(), "full mailbox retains 5")
+  let _ = tiny_box.receive()
+  g_ho.reader.flush_undelivered(tiny_box)
+  mtw_assert(!g_ho.reader.has_undelivered(), "freed mailbox delivers retained length 5")
+  mtw_assert(match tiny_box.receive() { Some(Request::TranscriptLengthRead(sk, sv, sn)) if sk == "s_live" && sv == v_retry && sn == 5L => true; _ => false }, "delivered exact retained TranscriptLengthRead")
+
+  // 6) Non-busy SQLite write error is reported (never silently dropped).
+  mtw_assert(db.run("DROP TABLE transcript_lengths", []).is_ok(), "drop table to trigger non-busy error")
+  gather.note(db, "s3", 7L, 50000L)
+  mtw_assert(match gather.last_error { Some(m) => m.contains("transcripts' lengths not written:"); None => false }, "non-busy write error must be reported, not swallowed")
+
+  host_native::release_shell()
+  let _ = locker.close()
+  let _ = db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(tmp)
+}
+
+test "parity(main-thread-waits): 50 viewer mark changes run 0 SQL and told_resume_lost stays within bounded SQL budget" {
+  let tmp = station_sys::tmpdir() + "/sf-mtw-b-" + station_sys::random_hex(6).unwrap_or("0")
+  mtw_assert(station_sys::mkdir_p(tmp + "/mesh"), "mkdir tmp")
+  mtw_assert(station_sys::write_file_atomic(tmp + "/mesh/cloud.json", "{\"workspace\":\"ws1\"}".to_bytes()), "write cloud.json")
+  let store = match station_store::Store::open(tmp + "/stillfail.db") {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+  let db = store.db
+  let _ = db.run(
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES('s1', 'chat', 'chat', 'claude', 'cc', '/tmp/w', 'tok', 1000, 1000, 'ws1')",
+    [],
+  )
+  let _ = db.run(
+    "INSERT INTO threads(surface, channel, thread_ts, created_by, created_at) VALUES('chat', 'CHAT', '1.1', 'lin@example.com', 1000)",
+    [],
+  )
+  let _ = db.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(1, 's1', 'chat', 1000)", [])
+
+  // 1) Register a real local viewer (`open_local`) AND test TWO distinct workspace viewers (ws1 vs ws2):
+  // - Before migration: 50 `session-pending` events + 50 visibility checks run 0 SQL; ws1 sees s1, ws2 does not.
+  // - After workspace migration + `invalidate_session_ws`: visibility flips to ws2 (ws1 stops seeing s1).
+  // - After batch rig downgrade + `invalidate_all_session_ws`: visibility flips back to ws1.
+  let events = open_member_events(tmp, db, None)
+  let box1_res : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(128)
+  let box1 = match box1_res { Ok(b) => b; Err(e) => panic(e) }
+  let tok1 = events.open_local("", None, box1)
+  // Drain opening SSE headers.
+  while box1.try_recv().is_ok() {}
+
+  let v_ws1 = viewer_of("ws1", true, "member")
+  let v_ws2 = viewer_of("ws2", false, "member")
+  let sess_target = base_codec::json_obj([("session", base_codec::json_str("s1"))])
+  let change_row = base_codec::json_obj([
+    ("type", base_codec::json_str("session")),
+    ("key", base_codec::json_str("s1")),
+    ("pending", base_codec::json_bool(true)),
+  ])
+  // Warm up session workspace cache (s1 -> ws1).
+  mtw_assert(events.sees(v_ws1, sess_target) && !events.sees(v_ws2, sess_target), "before migration: ws1 sees s1, ws2 does not")
+  events.changed([change_row])
+  let mut w1_init = 0
+  while box1.try_recv().is_ok() { w1_init += 1 }
+  mtw_assert(w1_init == 1, "initial local viewer event delivered")
+
+  let mut mark_sql = 0
+  db.set_query_observer(Some(fn(_sql : String, _args : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit { mark_sql += 1 }))
+  for i in 1..<51 {
+    let _ = i
+    mtw_assert(events.sees(v_ws1, sess_target) && !events.sees(v_ws2, sess_target), "cached visibility stays ws1-only")
+    events.changed([change_row])
+  }
+  db.set_query_observer(None)
+  let mut w1_burst = 0
+  while box1.try_recv().is_ok() { w1_burst += 1 }
+  mtw_assert(w1_burst == 50, "all 50 session-pending events must reach registered viewer, got " + w1_burst.to_string())
+  mtw_assert(mark_sql == 0, "50 viewer session-pending deliveries + visibility checks must run 0 SQL statements, got " + mark_sql.to_string())
+
+  // Handover migrates s1 from ws1 -> ws2 and invalidates key cache: visibility flips to ws2!
+  mtw_assert(db.run("UPDATE sessions SET ws = 'ws2' WHERE key = 's1'", []).is_ok(), "migrate s1 to ws2")
+  events.invalidate_session_ws("s1")
+  mtw_assert(!events.sees(v_ws1, sess_target) && events.sees(v_ws2, sess_target), "after handover migration, ws1 must stop seeing s1 and ws2 must see it")
+
+  // Batch rig downgrade moves s1 back to ws1 and calls invalidate_all_session_ws: visibility flips back!
+  mtw_assert(db.run("UPDATE sessions SET ws = 'ws1' WHERE key = 's1'", []).is_ok(), "downgrade s1 back to ws1")
+  events.invalidate_all_session_ws()
+  mtw_assert(events.sees(v_ws1, sess_target) && !events.sees(v_ws2, sess_target), "after batch invalidation, visibility must flip back to ws1")
+
+  events.gone_local(tok1)
+
+  // 2) told_resume_lost executes bounded SQL (<= 5 statements) without scanning unrelated rows.
+  let mut resume_sql = 0
+  db.set_query_observer(Some(fn(_sql : String, _args : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit { resume_sql += 1 }))
+  let _ = told_resume_lost(db, "s1")
+  db.set_query_observer(None)
+  mtw_assert(resume_sql > 0 && resume_sql <= 5, "told_resume_lost SQL budget <= 5, got " + resume_sql.to_string())
+
+  let _ = db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(tmp)
+}

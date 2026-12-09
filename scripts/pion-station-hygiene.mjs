@@ -90,22 +90,81 @@ function write(now) {
   writeFileSync(ratchetPath, JSON.stringify(body, null, 2) + "\n");
 }
 
+const validCount = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
 // Why the ratchet `was` is not at or under the base's `base`: a number raised or an entry new.
-function raised(base, was) {
+// Files proven by git rename/copy detection (`movedFrom: dst -> src`) to have been moved or extracted from a
+// base-listed file share that source's hook budget (remaining hooks in `src` + extracted files <= `base[src]`).
+function raised(base, was, getMovedFrom = () => new Map()) {
   const bad = [];
   const over = (what, n, most) => {
-    if (typeof most !== "number") bad.push(`ratchet: ${what} is new in ${RATCHET}`);
+    if (!validCount(n)) bad.push(`ratchet: ${what} is invalid (${n}) in ${RATCHET}`);
+    else if (typeof most !== "number") bad.push(`ratchet: ${what} is new in ${RATCHET}`);
     else if (!(n <= most)) bad.push(`ratchet: ${what} raised from ${most} to ${n} in ${RATCHET}`);
   };
-  for (const [file, n] of Object.entries(was.prod_test_hooks ?? {})) over(`prod_test_hooks ${file}`, n, base.prod_test_hooks?.[file]);
+  const baseHooks = base.prod_test_hooks ?? {};
+  const wasHooks = was.prod_test_hooks ?? {};
+  const newFiles = Object.entries(wasHooks)
+    .filter(([file, n]) => typeof baseHooks[file] !== "number" && validCount(n))
+    .map(([file]) => file);
+  const movedFrom = newFiles.length > 0 ? getMovedFrom([...new Set([...Object.keys(baseHooks), ...newFiles])]) : new Map();
+  const lineageTotals = new Map();
+  for (const [file, n] of Object.entries(wasHooks)) {
+    if (typeof baseHooks[file] === "number") {
+      over(`prod_test_hooks ${file}`, n, baseHooks[file]);
+      continue;
+    }
+    if (!validCount(n)) {
+      over(`prod_test_hooks ${file}`, n, undefined);
+      continue;
+    }
+    const src = movedFrom.get(file);
+    if (src && typeof baseHooks[src] === "number") {
+      const srcRemaining = validCount(wasHooks[src]) ? wasHooks[src] : 0;
+      lineageTotals.set(src, (lineageTotals.get(src) ?? srcRemaining) + n);
+      continue;
+    }
+    over(`prod_test_hooks ${file}`, n, undefined);
+  }
+  for (const [src, total] of lineageTotals) {
+    const most = baseHooks[src];
+    if (!(total <= most)) {
+      bad.push(`ratchet: prod_test_hooks moved from ${src} raised from ${most} to ${total} in ${RATCHET}`);
+    }
+  }
   const waves = new Set(base.wave_files ?? []);
   for (const file of was.wave_files ?? []) if (!waves.has(file)) bad.push(`ratchet: wave_files ${file} is new in ${RATCHET}`);
   return bad;
 }
 
+// Git-verified renames/extractions from `commit` into the working tree limited to `paths` (`dst -> src`).
+function gitMovedFrom(git, commit, paths) {
+  const moved = new Map();
+  if (paths.length === 0) return moved;
+  let out = "";
+  try {
+    out = git("-c", "diff.renameLimit=0", "diff", "-z", "-B", "-M", "-C", "--find-copies-harder", "--name-status", commit, "--", ...paths);
+  } catch {
+    return moved;
+  }
+  const tokens = out.split("\0");
+  for (let i = 0; i < tokens.length; ) {
+    const status = tokens[i++];
+    if (!status) break;
+    if (status[0] === "R" || status[0] === "C") {
+      const src = tokens[i++];
+      const dst = tokens[i++];
+      if (src && dst) moved.set(dst, src);
+    } else {
+      i++;
+    }
+  }
+  return moved;
+}
+
 // The base's ratchet: of --base-ratchet, of --base's commit (none when it has none), or none.
 function baseRatchet() {
-  if (value("--base-ratchet")) return JSON.parse(readFileSync(value("--base-ratchet"), "utf8"));
+  if (value("--base-ratchet")) return { ratchet: JSON.parse(readFileSync(value("--base-ratchet"), "utf8")), getMovedFrom: () => new Map() };
   const ref = value("--base");
   if (!ref) return undefined;
   const git = (...a) => execFileSync("git", ["-C", root, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -121,7 +180,7 @@ function baseRatchet() {
   } catch {
     return undefined;
   }
-  return JSON.parse(git("show", `${commit}:${RATCHET}`));
+  return { ratchet: JSON.parse(git("show", `${commit}:${RATCHET}`)), getMovedFrom: (paths) => gitMovedFrom(git, commit, paths) };
 }
 
 const now = measure();
@@ -140,7 +199,7 @@ if (!existsSync(ratchetPath)) {
 }
 const was = JSON.parse(readFileSync(ratchetPath, "utf8"));
 const base = baseRatchet();
-const bad = [...(base ? raised(base, was) : []), ...compare(was, now)];
+const bad = [...(base ? raised(base.ratchet, was, base.getMovedFrom) : []), ...compare(was, now)];
 if (bad.length > 0) {
   console.error(`pion station hygiene: ${bad.length} problem(s)${flag("--update-ratchet") ? "; the ratchet is not raised" : ""}`);
   for (const b of bad) console.error("  " + b);

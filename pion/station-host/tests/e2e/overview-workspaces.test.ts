@@ -128,7 +128,7 @@ test("each member's overview, asked and told on a stream coming back, is of thei
       assert.equal(share.users.includes(ELSEWHERE), name === "Home", `${who}: a station of the home workspace alone shown to its members`);
       assert.deepEqual(o.profiles[0].usedBy, mine, `${who}: the connects a profile runs, of its own workspace alone`);
       assert.equal(o.autoChats.enabled, true, `${who}: takes chats assigned automatically, as config.json says`);
-      assert.deepEqual(o.features, ["terminal", "projects", "stationMove"], `${who}: advertises graduated features including projects`);
+      assert.deepEqual(o.features, ["terminal", "projects", "stationMove", "scheduling"], `${who}: advertises graduated features including projects and the scheduler`);
       assert.equal(o.autoChats.canEdit, name === "Home", `${who}: only the station's managers change it (the joined member is no manager)`);
       const { shaped, dropped } = throughCore(o);
       assert.equal(dropped, 0, `${who}: the core keeps every connect`);
@@ -188,7 +188,7 @@ test("old v13 store without session_count_meta backfills in background and waits
   const station = await launch(a.data, a.app, { PATH: binOf("a-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
   const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
   const ep = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
-  const cleanupFns: Array<() => void> = [];
+  const cleanupFns: Array<() => void | Promise<void>> = [];
   try {
     const port = await given("mesh listening", () => station.meshPort(), station.err);
     const home = await openAdminConn(ep, a.id, `127.0.0.1:${port}`, signMemberJwt("w1", ep.id()));
@@ -293,6 +293,9 @@ test("old v13 store without session_count_meta backfills in background and waits
     reviewProfilePromise.catch(() => {});
     await revSeen;
     const epFill = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
+    let epFillClosed: Promise<void> | null = null;
+    const closeEpFill = () => (epFillClosed ??= epFill.close());
+    cleanupFns.push(closeEpFill);
     const fillConn = await openAdminConn(epFill, a.id, `127.0.0.1:${port}`, signMemberJwt("w1", epFill.id()));
     let settledFill = 0;
     const fillReqs = Array.from({ length: 32 }, () => adminCall(fillConn.conn, "GET", "/overview").then((r) => { settledFill++; return r; }).catch(() => null));
@@ -303,15 +306,17 @@ test("old v13 store without session_count_meta backfills in background and waits
     assert.equal(settledFill, 1, `exactly 1 of 32 fill GETs should overflow 503 (GoneProf must leak 0 parked slots), got ${settledFill}`);
     releaseRev();
     await new Promise((r) => setTimeout(r, 120));
-    await epFill.close();
+    await closeEpFill();
     await Promise.all(fillReqs);
     mockApi.closeAllConnections();
     await new Promise<void>((r) => mockApi.close(() => r()));
     await new Promise((r) => setTimeout(r, 80));
-    // 2. While STILL locked, send GET /overview, PUT /auto-chats, POST /profiles, and POST /comma/connects (P1-1).
-    //    All 4 must park (not settle before COMMIT, not 503) while GET /jobs still answers 200 immediately.
+    // 2. While STILL locked, send member GET /overview, local GET /admin-api/overview, PUT /auto-chats, POST /profiles, and POST /comma/connects (P1-1).
+    //    All must park (not settle before COMMIT, not 503) while both member GET /jobs and local GET /admin-api/jobs still answer 200 immediately.
     let commaSettled = false;
+    let localOverviewSettled = false;
     const overviewPromise = adminCall(home.conn, "GET", "/overview");
+    const localOverviewPromise = http(station.door, "/admin-api/overview").then((r) => { localOverviewSettled = true; return r; });
     const autoChatsPromise = adminCall(home.conn, "PUT", "/auto-chats", { "content-type": "application/json" }, Buffer.from(JSON.stringify({ enabled: true })));
     const createProfilePromise = adminCall(
       home.conn,
@@ -327,13 +332,21 @@ test("old v13 store without session_count_meta backfills in background and waits
       { "content-type": "application/json" },
       Buffer.from(JSON.stringify({ line: "comma http://127.0.0.1:9999 testtoken1234", bind: { runtime: "claude" } })),
     ).then((r) => { commaSettled = true; return r; });
+    for (const pending of [overviewPromise, localOverviewPromise, autoChatsPromise, createProfilePromise, createCommaPromise]) {
+      pending.catch(() => {});
+    }
     await new Promise((r) => setTimeout(r, 120));
     const jobs = await adminCall(home.conn, "GET", "/jobs");
     assert.equal(jobs.status, 200, jobs.body);
+    const localJobs = await http(station.door, "/admin-api/jobs");
+    assert.equal(localJobs.status, 200, localJobs.text);
+    assert.equal(localOverviewSettled, false, "local GET /admin-api/overview must stay parked while DB write lock is held (no premature 503)");
     assert.equal(commaSettled, false, "POST /comma/connects must stay parked while DB write lock is held (no premature 503)");
     // Release write lock so background run_session_counts_worker completes install + backfill and drains all parked asks.
     holder.exec("COMMIT");
-    const [ov, ac, prof, comma, reviewProf] = await Promise.all([overviewPromise, autoChatsPromise, createProfilePromise, createCommaPromise, reviewProfilePromise]);
+    const [ov, localOv, ac, prof, comma, reviewProf] = await Promise.all([overviewPromise, localOverviewPromise, autoChatsPromise, createProfilePromise, createCommaPromise, reviewProfilePromise]);
+    assert.equal(localOv.status, 200, localOv.text);
+    assert.equal(localOv.json?.counts?.sessions, 40, `local overview counts.sessions == 40, got ${localOv.text}`);
     assert.equal(ov.status, 200, ov.body);
     const parsed = JSON.parse(ov.body);
     assert.equal(parsed.counts.sessions, 40, `overview counts.sessions == 40, got ${ov.body}`);
@@ -414,7 +427,7 @@ test("old v13 store without session_count_meta backfills in background and waits
     );
     assert.equal(errProf.status, 500, `version=2 POST /profiles must be 500: ${errProf.body}`);
   } finally {
-    for (const fn of cleanupFns) { try { fn(); } catch {} }
+    for (const fn of cleanupFns) { try { await fn(); } catch {} }
     try { holder.exec("ROLLBACK"); } catch {}
     holder.close();
     await ep.close();
@@ -503,7 +516,11 @@ test("old v13 store without session_count_meta backfills in background and waits
   try {
     const portC = await given("stationC mesh listening", () => stationC.meshPort(), stationC.err);
     const connC = await openAdminConn(epC, c.id, `127.0.0.1:${portC}`, signMemberJwt("w1", epC.id()));
-    const parkedGets = Array.from({ length: 31 }, () => adminCall(connC.conn, "GET", "/overview"));
+    const parkedGets = Array.from({ length: 31 }, () => {
+      const p = adminCall(connC.conn, "GET", "/overview");
+      p.catch(() => {});
+      return p;
+    });
     // Wait until a 32nd probe GET would be the last slot: wait for the 31 GETs to reach the actor (verified by 5 of 6 writes returning 503 before COMMIT).
     await new Promise((r) => setTimeout(r, 250));
     const putIds = ["c1", "c2", "c3"];
@@ -529,6 +546,9 @@ test("old v13 store without session_count_meta backfills in background and waits
       )),
     );
     const delPromises = delIds.map((id) => trackWrite(adminCall(connC.conn, "DELETE", `/connects/${id}`)));
+    for (const pending of [...putPromises, ...delPromises]) {
+      pending.catch(() => {});
+    }
     await Promise.race([
       five503Ready,
       new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`expected 5 concurrent writes to be rejected 503 before COMMIT, got ${rejectedBeforeCommit}`)), 5000)),

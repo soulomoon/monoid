@@ -1,0 +1,166 @@
+// Regression tests for PR #10340 R2 security review fixes:
+// - AuthGenTracker::handshake_json emits `vaultsAll` separately from per-vault/summary `vaults`
+// - `bound_enter` / `bound_leave` refcounting
+// - `local_outbox_pending`: reconciled `!still_queued` pending reply keeps in-memory alias without resurrecting SQLite ghost row
+// - `station_events_sse`: `chat-moved` ignores missing `station` field and only deletes on explicit `station: null`
+
+fn r2_open_db(rt : effect::Runtime) -> sql::Sql {
+  let sim_db = SimAccountDb::new(rt)
+  match sql::Sql::open(sim_db.sh, "acct-r2") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open db failed: " + e.to_string())
+  }
+}
+
+test "r2: handshake_json emits vaultsAll only for whole-workspace vault bumps" {
+  let tr = AuthGenTracker::new(conn_seq=2L)
+  let _ = tr.bump_vault("ws1", "v1")
+  let h1 = tr.handshake_json()
+  let auth1 = match base_codec::json_get(h1, "auth") {
+    Some(a) => a
+    None => panic("missing auth in handshake_json")
+  }
+  match base_codec::json_get(auth1, "vaultsAll") {
+    Some(base_codec::Json::Obj(fs)) => if fs.length() != 0 {
+      panic("single-vault bump must not populate vaultsAll")
+    }
+    _ => panic("missing vaultsAll object in handshake_json")
+  }
+  let _ = tr.bump_workspace_and_vault("ws2")
+  let h2 = tr.handshake_json()
+  let auth2 = match base_codec::json_get(h2, "auth") {
+    Some(a) => a
+    None => panic("missing auth2")
+  }
+  let va2 = match base_codec::json_get(auth2, "vaultsAll") {
+    Some(v) => v
+    None => panic("missing vaultsAll2")
+  }
+  match base_codec::json_get(va2, "ws2") {
+    Some(base_codec::Json::Num(n, _)) => if n.to_int() < 2 {
+      panic("expected ws2 vaultsAll >= 2")
+    }
+    _ => panic("expected ws2 in vaultsAll")
+  }
+  match base_codec::json_get(va2, "ws1") {
+    None => ()
+    Some(_) => panic("ws1 must not appear in vaultsAll")
+  }
+}
+
+test "r2: bound_enter and bound_leave refcount concurrent bound mutations" {
+  let rt = effect::Runtime::new()
+  let db = r2_open_db(rt)
+  let station = SimStation::new(rt)
+  let core = ClientCore::new("ws1", "ws1/st1", rt, db, station.transport(), fn() -> Unit {})
+  if core.is_bound_busy("alice") {
+    panic("expected alice not busy initially")
+  }
+  core.bound_enter("alice")
+  core.bound_enter("alice")
+  if !core.is_bound_busy("alice") {
+    panic("expected alice busy after 2 enters")
+  }
+  core.bound_leave("alice")
+  if !core.is_bound_busy("alice") {
+    panic("expected alice still busy after 1 leave of 2")
+  }
+  core.bound_leave("alice")
+  if core.is_bound_busy("alice") {
+    panic("expected alice not busy after 2nd leave")
+  }
+}
+
+test "r2: reconciled pending reply does not resurrect SQLite ghost row" {
+  let rt = effect::Runtime::new()
+  let db = r2_open_db(rt)
+  let station = SimStation::new(rt)
+  let core = ClientCore::new("ws1", "ws1/st1", rt, db, station.transport(), fn() -> Unit {})
+  let op = PendingChatOp::{
+    station: "ws1/st1",
+    client_key: "new:ck-ghost-1",
+    title: "hi",
+    created_at: 100L,
+    ask: Some(base_codec::json_obj([])),
+    made: None,
+    failed: None,
+    failed_code: None,
+    listed: false,
+    making: true,
+    unsent: false,
+    queue: [],
+  }
+  // Simulate `/chats` having already reconciled and removed `op` from `queued_pending` + SQLite
+  // before `POST /sessions` returns `{key: "s1", thread: {id: 7}}`.
+  let reply_bytes = "{\"key\":\"s1\",\"thread\":{\"id\":7}}".to_bytes()
+  core.local_outbox.pending_answered(rt, op, reply_bytes)
+  if core.local_outbox.pending_of("new:ck-ghost-1").is_some() {
+    panic("reconciled pending op must stay absent from pending_of")
+  }
+  match store::list_pending_for_station(db, "ws1/st1") {
+    sql::SqlResult::Ok(rows) => if rows.length() != 0 {
+      panic("reconciled pending op must not resurrect a ghost row in SQLite pending table")
+    }
+    sql::SqlResult::Err(e) => panic("list_pending_for_station failed: " + e.to_string())
+  }
+}
+
+test "r2: chat-moved SSE ignores missing station and deletes only on explicit null" {
+  let rt = effect::Runtime::new()
+  let db = r2_open_db(rt)
+  let station = SimStation::new(rt)
+  let core = ClientCore::new("ws1", "ws1/st1", rt, db, station.transport(), fn() -> Unit {})
+  let changed : Array[String] = []
+  let pends : Array[CoreEvent] = []
+  let missed = [false]
+  let marks : Array[(String, base_codec::Json)] = []
+  let newly_dirty : Array[Int] = []
+  let lock_payloads : Array[base_codec::Json] = []
+  let staged_jobs : Array[StagedJobOp] = []
+  // 1. Insert moved record for sess1 -> ws1/st2 there=99 (destination thread)
+  let r1 = sql::Burst::new(db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    core.events.apply_one_sse_event(b, "chat-moved", base_codec::json_obj([
+      ("session", base_codec::json_str("sess1")),
+      ("station", base_codec::json_str("st2")),
+      ("thread", base_codec::json_int(42)),
+      ("there", base_codec::json_int(99)),
+    ]), changed, pends, missed, marks, newly_dirty, lock_payloads, staged_jobs)
+  })
+  match r1 {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("insert chat-moved failed: " + e.to_string())
+  }
+  // 2. Missing `station` field must be ignored (record stays intact)
+  let r2 = sql::Burst::new(db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    core.events.apply_one_sse_event(b, "chat-moved", base_codec::json_obj([
+      ("session", base_codec::json_str("sess1")),
+    ]), changed, pends, missed, marks, newly_dirty, lock_payloads, staged_jobs)
+  })
+  match r2 {
+    sql::SqlResult::Ok(n) => if n != 0 {
+      panic("missing station field must return 0 and not mutate moved table")
+    }
+    sql::SqlResult::Err(e) => panic("missing station chat-moved errored: " + e.to_string())
+  }
+  match store::resolve_chat_now(db, "ws1/st1", "sess1") {
+    sql::SqlResult::Ok(Some(loc)) => if loc.station != "ws1/st2" || loc.thread != Some(99) {
+      panic("expected moved record intact after missing station")
+    }
+    _ => panic("expected moved record to survive missing station field")
+  }
+  // 3. Explicit `station: null` deletes moved record
+  let r3 = sql::Burst::new(db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    core.events.apply_one_sse_event(b, "chat-moved", base_codec::json_obj([
+      ("session", base_codec::json_str("sess1")),
+      ("station", base_codec::Json::Null),
+    ]), changed, pends, missed, marks, newly_dirty, lock_payloads, staged_jobs)
+  })
+  match r3 {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("null station chat-moved failed: " + e.to_string())
+  }
+  match store::resolve_chat_now(db, "ws1/st1", "sess1") {
+    sql::SqlResult::Ok(None) => ()
+    _ => panic("expected moved record deleted after explicit station: null")
+  }
+}

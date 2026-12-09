@@ -146,19 +146,39 @@ function mergeTook(dst: Took, src: Took): void {
   }
 }
 
-function speedsOf(items: J[], pace: (station: string) => J): { byPool: Map<string, { quarters: Took; hours: Took }>; refs: unknown[]; stationsKey: string } {
-  const stations = new Set<string>();
-  for (const i of items) for (const m of Array.isArray(i?.members) ? i.members : []) stations.add(str(m?.station));
-  const refs: unknown[] = [];
+function stationsOfItems(items: J[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const members = items[i]?.members;
+    if (!Array.isArray(members)) continue;
+    for (let j = 0; j < members.length; j++) {
+      const st = str(members[j]?.station);
+      if (!seen.has(st)) {
+        seen.add(st);
+        out.push(st);
+      }
+    }
+  }
+  return out;
+}
+
+function speedRefsOf(stations: readonly string[], pace: (station: string) => J): { refs: unknown[]; stationsKey: string } {
+  const refs: unknown[] = new Array(stations.length * 2);
+  for (let i = 0; i < stations.length; i++) {
+    const said = pace(stations[i]!);
+    refs[i * 2] = said?.speedQuarters;
+    refs[i * 2 + 1] = said?.speedHours;
+  }
+  return { refs, stationsKey: stations.join("\u0000") };
+}
+
+function mergeSpeeds(refs: readonly unknown[]): Map<string, { quarters: Took; hours: Took }> {
   const qParts = new Map<string, Took[]>();
   const hParts = new Map<string, Took[]>();
   const pools = new Set<string>();
-  for (const station of stations) {
-    const said = pace(station);
-    const sq = said?.speedQuarters;
-    const sh = said?.speedHours;
-    refs.push(sq, sh);
-    const aq = aggregateSpeedList(sq);
+  for (let i = 0; i < refs.length; i += 2) {
+    const aq = aggregateSpeedList(refs[i]);
     if (aq !== null) {
       for (const [pool, took] of aq) {
         pools.add(pool);
@@ -167,7 +187,7 @@ function speedsOf(items: J[], pace: (station: string) => J): { byPool: Map<strin
         list.push(took);
       }
     }
-    const ah = aggregateSpeedList(sh);
+    const ah = aggregateSpeedList(refs[i + 1]);
     if (ah !== null) {
       for (const [pool, took] of ah) {
         pools.add(pool);
@@ -198,7 +218,7 @@ function speedsOf(items: J[], pace: (station: string) => J): { byPool: Map<strin
     }
     byPool.set(pool, { quarters, hours });
   }
-  return { byPool, refs, stationsKey: [...stations].join("\u0000") };
+  return byPool;
 }
 
 /// Each window's tokens a second (to a tenth), the windows `width` long ending at each of `ends`; -1 where none was timed.
@@ -440,7 +460,122 @@ function hoursOf(item: J, pace: (station: string) => J): Hours {
 
 type PoolSpec = { title: string; slots: Slot[] };
 /// A pool's rows (what `pooled` keeps its pool by) and its slots made of them with their hours as asked (`poolOf`'s).
-type PoolRows = { title: string; items: J[]; slots: (h: (i: J) => Hours) => Slot[] };
+type PoolRows = {
+  title: string;
+  items: J[];
+  rowKeyPart: string;
+  memberStations: string[];
+  memberIds: string[];
+  slots: (h: (i: J) => Hours, now: number) => Slot[];
+};
+type PreparedOverview = { stations: string[]; pools: PoolRows[] };
+const preparedOverviewCache = new WeakMap<object, PreparedOverview>();
+
+/// Pre-extract windows once per normalized item and partition into pools without touching `now` or `pace`.
+function prepareOverviewItems(rawItems: J[]): PreparedOverview {
+  if (Object.isFrozen(rawItems)) {
+    const cached = preparedOverviewCache.get(rawItems);
+    if (cached !== undefined) return cached;
+  }
+  const stations = stationsOfItems(rawItems);
+  const mapped: J[] = new Array(rawItems.length);
+  for (let i = 0; i < rawItems.length; i++) {
+    const item = rawItems[i];
+    mapped[i] = item?.poolProfile ? { ...item, profile: item.poolProfile, look: false, state: null } : item;
+  }
+  const winMap = new Map<J, Win[]>();
+  const winsOf = (item: J): Win[] => {
+    let ws = winMap.get(item);
+    if (ws === undefined) {
+      ws = windowsOf(item);
+      winMap.set(item, ws);
+    }
+    return ws;
+  };
+  const rowReadWith = (i: J): string => {
+    const members = Array.isArray(i?.members) ? i.members : [];
+    const qState = i?.profile?.quota?.state;
+    const state = qState === "ok" || qState === "blocked" ? qState : "";
+    const windows = winsOf(i).map((w) => [w.scope, w.mark, w.label, w.used, w.resetsAt, w.minutes, w.rawKind]);
+    return JSON.stringify([str(i?.group), needsFix(i), str(i?.profile?.planText), i?.usable === true, state, windows, members.map((m: J) => [str(m?.station), str(m?.profileId)])]);
+  };
+  const makePoolRows = (title: string, items: J[], slots: (h: (i: J) => Hours, now: number) => Slot[]): PoolRows => {
+    const memberStations: string[] = [];
+    const memberIds: string[] = [];
+    const reads: string[] = new Array(items.length);
+    for (let idx = 0; idx < items.length; idx++) {
+      const it = items[idx];
+      reads[idx] = rowReadWith(it);
+      const ms = it?.members;
+      if (Array.isArray(ms)) {
+        for (let j = 0; j < ms.length; j++) {
+          memberStations.push(str(ms[j]?.station));
+          memberIds.push(str(ms[j]?.profileId));
+        }
+      }
+    }
+    return { title, items, rowKeyPart: JSON.stringify(reads), memberStations, memberIds, slots };
+  };
+  const active = mapped.filter((i) => {
+    const members = Array.isArray(i?.members) && i.members.length > 0 ? i.members : null;
+    const allDisabled = members !== null
+      ? members.every((m: J) => m?.enabled === false || m?.serves === false)
+      : i?.profile?.enabled === false || i?.profile?.serves === false;
+    return !(allDisabled && i?.usable !== true);
+  });
+  const main = (i: J): [Win | null, Win | null] => {
+    const ws = winsOf(i);
+    return [find(ws, "", "long"), find(ws, "", "short")];
+  };
+  const groupOf = (i: J) => str(i?.group);
+  const pools: PoolRows[] = [];
+  const own = (group: string, title: string) => {
+    const mine = active.filter((i) => groupOf(i) === group);
+    if (mine.length === 0) return;
+    pools.push(makePoolRows(title, mine, (h, now) => mine.map((i) => {
+      const [long, short] = main(i);
+      return slot(i, h(i), now, "", long, short);
+    })));
+  };
+  own("claude", "Claude");
+  const fableOf = (i: J): Win | null => winsOf(i).find((w) => w.scope === "Fable") ?? null;
+  const fable = active.filter((i) => fableOf(i) !== null || (groupOf(i) === "claude" && needsFix(i)));
+  if (fable.length > 0) {
+    pools.push(makePoolRows("Fable", fable, (h, now) => fable.map((i) => {
+      const mine = fableOf(i);
+      const [week, short] = main(i);
+      const locked = !gatedTogether(mine, week) && week !== null && week.used >= 100 ? Math.max(0, ((week.resetsAt ?? now) - now) / HOUR_MS) : 0;
+      return slot(i, h(i), now, "Fable", mine, short, { lockedHours: locked, gate: week });
+    })));
+  }
+  own("chatgpt", "Codex");
+  const geminiOf = (i: J): [Win | null, Win | null] => {
+    const ws = winsOf(i);
+    return [find(ws, "gemini", "long"), find(ws, "gemini", "short")];
+  };
+  const gemini = active.filter((i) => {
+    if (groupOf(i) !== "agy" || i?.profile?.access?.kind === "service") return false;
+    const [long, short] = geminiOf(i);
+    return !(long === null && short === null && i?.profile?.quota?.state === "ok" && !needsFix(i));
+  });
+  if (gemini.length > 0) {
+    pools.push(makePoolRows("Gemini", gemini, (h, now) => gemini.map((i) => {
+      const [long, short] = geminiOf(i);
+      return slot(i, h(i), now, "gemini", long, short);
+    })));
+  }
+  for (const [group, title] of [["grok", "SuperGrok"], ["kimi", "Kimi Code"], ["opencode", "OpenCode Go"], ["cursor", "Cursor"], ["devin", "Devin"], ["copilot", "GitHub Copilot"], ["kiro", "Kiro"]] as const) {
+    const mine = active.filter((i) => groupOf(i) === group);
+    if (mine.length === 0) continue;
+    pools.push(makePoolRows(title, mine, (h, now) => mine.map((i) => {
+      const [long, short] = main(i);
+      return slot(i, h(i), now, "", long, short, { weight: 1 });
+    })));
+  }
+  const prepared: PreparedOverview = { stations, pools };
+  if (Object.isFrozen(rawItems)) preparedOverviewCache.set(rawItems, prepared);
+  return prepared;
+}
 
 /// A window as the list's rows keep it (what is left, whole; no length) made exact by its account's hour kept within
 /// the last two (the same window, the same left): its length and its percent as read. None kept: as the row has it.
@@ -469,70 +604,9 @@ function slot(item: J, hours: Hours, now: number, scope: string, long: Win | nul
 const gatedTogether = (long: Win | null, gate: Win | null): boolean =>
   long !== null && gate !== null && gate.resetsAt !== null && long.resetsAt !== null && Math.abs(gate.resetsAt - long.resetsAt) < 3 * HOUR_MS;
 
-/// Each pool's accounts (`items`), and its slots made of them as asked, with their hours (`h`): a pool kept
-/// (`poolKept`) reads none of its accounts' hours.
-function poolSpecs(items: J[], now: number): PoolRows[] {
-  const active = items.filter((i) => {
-    const members = Array.isArray(i?.members) && i.members.length > 0 ? i.members : null;
-    const allDisabled = members !== null
-      ? members.every((m: J) => m?.enabled === false || m?.serves === false)
-      : i?.profile?.enabled === false || i?.profile?.serves === false;
-    return !(allDisabled && i?.usable !== true);
-  });
-  const main = (i: J): [Win | null, Win | null] => {
-    const ws = windowsOf(i);
-    return [find(ws, "", "long"), find(ws, "", "short")];
-  };
-  const groupOf = (i: J) => str(i?.group);
-  const specs: PoolRows[] = [];
-  // (an Antigravity account's Claude / GPT serve no Claude Code or Codex session: the station's pool never runs one
-  // of those on it, sessions/pool.ts, so it is none of their pools')
-  const own = (group: string, title: string) => {
-    const mine = active.filter((i) => groupOf(i) === group);
-    specs.push({ title, items: mine, slots: (h) => mine.map((i) => {
-      const [long, short] = main(i);
-      return slot(i, h(i), now, "", long, short);
-    }) });
-  };
-  own("claude", "Claude");
-  // Fable: a model's own week, on accounts whose week of their own must have room too.
-  const fableOf = (i: J): Win | null => windowsOf(i).find((w) => w.scope === "Fable") ?? null;
-  const fable = active.filter((i) => fableOf(i) !== null || (groupOf(i) === "claude" && needsFix(i)));
-  specs.push({ title: "Fable", items: fable, slots: (h) => fable.map((i) => {
-    const mine = fableOf(i);
-    const [week, short] = main(i);
-    // (its account's week reset with it is a gate, the less of the two left; one reset apart and spent holds it till then)
-    const locked = !gatedTogether(mine, week) && week !== null && week.used >= 100 ? Math.max(0, ((week.resetsAt ?? now) - now) / HOUR_MS) : 0;
-    return slot(i, h(i), now, "Fable", mine, short, { lockedHours: locked, gate: week });
-  }) });
-  own("chatgpt", "Codex");
-  const geminiOf = (i: J): [Win | null, Win | null] => {
-    const ws = windowsOf(i);
-    return [find(ws, "gemini", "long"), find(ws, "gemini", "short")];
-  };
-  const gemini = active.filter((i) => {
-    if (groupOf(i) !== "agy" || i?.profile?.access?.kind === "service") return false;
-    const [long, short] = geminiOf(i);
-    // (an allowance read that has no Gemini window: an account of none, not one to wait for)
-    return !(long === null && short === null && i?.profile?.quota?.state === "ok" && !needsFix(i));
-  });
-  specs.push({ title: "Gemini", items: gemini, slots: (h) => gemini.map((i) => {
-    const [long, short] = geminiOf(i);
-    return slot(i, h(i), now, "gemini", long, short);
-  }) });
-  for (const [group, title] of [["grok", "SuperGrok"], ["kimi", "Kimi Code"], ["opencode", "OpenCode Go"], ["cursor", "Cursor"], ["devin", "Devin"], ["copilot", "GitHub Copilot"], ["kiro", "Kiro"]] as const) {
-    const mine = active.filter((i) => groupOf(i) === group);
-    specs.push({ title, items: mine, slots: (h) => mine.map((i) => {
-      const [long, short] = main(i);
-      return slot(i, h(i), now, "", long, short, { weight: 1 });
-    }) });
-  }
-  return specs.filter((s) => s.items.length > 0);
-}
-
 /// An account's long window through the hours: its percent used `k` hours back (k = 0..HISTORY_HOURS), and in each hour
 /// what it used (a reset's refill not counted).
-type Past = { used: number[]; burn: number[]; known: number };
+type Past = { used: Float64Array; burn: Float64Array; known: number };
 
 /// Its spending between two moments (hours from now, `a` < `b`), each hour's taken by how much of it falls between: of
 /// running sums over the hours it may be asked of, made once (a reckoning asks it of every hour back, and of spans).
@@ -564,12 +638,12 @@ function spending(spend: Map<number, number> | undefined, nowHourF: number): (a:
 
 /// `w` (its long window, or its gate) counted against by what was spent of `scope`.
 function pastOf(s: Slot, now: number, w: Win | null = s.long, scope: string = s.scope): Past {
-  const used = new Array<number>(HISTORY_HOURS + 1).fill(0);
-  const burn = new Array<number>(HISTORY_HOURS).fill(0);
+  const used = new Float64Array(HISTORY_HOURS + 1);
+  const burn = new Float64Array(HISTORY_HOURS);
   if (w === null) return { used, burn, known: 0 };
   const nowHourF = now / HOUR_MS;
-  const spentBetween = spending(s.hours.spend.get(scope), now / HOUR_MS);
   const spend = s.hours.spend.get(scope);
+  const spentBetween = spending(spend, nowHourF);
   const cycle = cycleOf(w);
   const r = w.resetsAt !== null ? (w.resetsAt - now) / HOUR_MS : cycle / 2;
   // The end of the cycle a moment `t` (hours from now) is in.
@@ -665,13 +739,20 @@ function pastOf(s: Slot, now: number, w: Win | null = s.long, scope: string = s.
 }
 
 /// Percent of its week a full five hours of an account is, as its kept hours tell (what both rose by, hour to hour
-/// within one of each), or SHORT_OF_LONG.
+/// within one of each), or SHORT_OF_LONG. Cached by `(snaps, lScope, sScope)` since it does not depend on `now`.
+const shortOfLongCache = new WeakMap<Snap[], Map<string, number>>();
 function shortOfLong(s: Slot): number {
   if (s.short === null || s.long === null) return SHORT_OF_LONG;
   const snaps = s.hours.snaps;
   if (snaps.length < 2) return SHORT_OF_LONG;
   const lScope = s.long.scope;
   const sScope = s.short.scope;
+  const cacheKey = `${lScope}\u0000${sScope}`;
+  let byScope = shortOfLongCache.get(snaps);
+  if (byScope !== undefined) {
+    const cached = byScope.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
   let la: Win | undefined;
   let sa: Win | undefined;
   const w0 = snaps[0]!.windows;
@@ -699,7 +780,10 @@ function shortOfLong(s: Slot): number {
     sa = sb;
   }
   // (whole percents read: a five hours' 20 against a week's 1 is a rounding's, not a five hours of 2% of its week)
-  return ds >= 40 && dl >= 4 ? clamp((dl / ds) * 100, 8, 100) : SHORT_OF_LONG;
+  const res = ds >= 40 && dl >= 4 ? clamp((dl / ds) * 100, 8, 100) : SHORT_OF_LONG;
+  if (byScope === undefined) shortOfLongCache.set(snaps, (byScope = new Map()));
+  byScope.set(cacheKey, res);
+  return res;
 }
 
 /// An account in the simulation.
@@ -1079,11 +1163,11 @@ function poolOf(spec: PoolSpec, now: number, offsetMin: number, exactOnly = fals
   const nowStarved = !tanks.some((t) => t.lockedTill <= 0 && t.left > 0.3 && (t.short === null || t.short.used < 100));
   traj.push(clamp(nowAvail, 0, 100));
   // What the pool spent each hour back (0: the last).
-  const pastBurn: number[] = [];
+  const pastBurn = new Float64Array(HISTORY_HOURS);
   for (let j = 0; j < HISTORY_HOURS; j++) {
     let b = 0;
     for (let i = 0; i < activeLen; i++) b += (shares[i]! * pasts[i]!.burn[j]!) / 100;
-    pastBurn.push(b);
+    pastBurn[j] = b;
   }
   // The last hours' pace, and the week's.
   let recent = 0;
@@ -1091,8 +1175,15 @@ function poolOf(spec: PoolSpec, now: number, offsetMin: number, exactOnly = fals
     recent += RECENT_WEIGHTS[j]! * pastBurn[j]!;
   }
   recent /= RECENT_WEIGHT_SUM;
-  const known = Math.max(1, Math.round(Math.max(...pasts.map((p) => p.known))));
-  const meanKnown = pastBurn.slice(0, known).reduce((a, b) => a + b, 0) / known;
+  let maxKnown = -Infinity;
+  for (let i = 0; i < activeLen; i++) {
+    const kn = pasts[i]!.known;
+    if (kn > maxKnown) maxKnown = kn;
+  }
+  const known = Math.max(1, Math.round(maxKnown));
+  let knownSum = 0;
+  for (let j = 0; j < known; j++) knownSum += pastBurn[j]!;
+  const meanKnown = knownSum / known;
   let cycleAvg = 0;
   active.forEach((s, i) => {
     if (s.long === null) return;
@@ -1107,17 +1198,23 @@ function poolOf(spec: PoolSpec, now: number, offsetMin: number, exactOnly = fals
   const base = known >= 24 ? meanKnown : (known * meanKnown + (24 - known) * cycleAvg) / 24;
   // The day's shape, by the viewer's hours.
   const localHour = (ms: number) => (((Math.floor((ms + offsetMin * 60_000) / HOUR_MS) % 24) + 24) % 24);
-  const sums = new Array<number>(24).fill(0);
-  const counts = new Array<number>(24).fill(0);
+  const sums = new Float64Array(24);
+  const counts = new Float64Array(24);
   for (let j = 0; j < known; j++) {
     const lh = localHour(now - (j + 0.5) * HOUR_MS);
     sums[lh]! += pastBurn[j]!;
     counts[lh]! += 1;
   }
-  const mean = known > 0 ? pastBurn.slice(0, known).reduce((a, b) => a + b, 0) / known : 0;
-  let diurnal = sums.map((s, lh) => (mean > 0 ? clamp((s + DIURNAL_PRIOR * mean) / (counts[lh]! + DIURNAL_PRIOR) / mean, DIURNAL_MIN, DIURNAL_MAX) : 1));
-  const dm = diurnal.reduce((a, b) => a + b, 0) / 24;
-  diurnal = diurnal.map((d) => d / dm);
+  const mean = known > 0 ? meanKnown : 0;
+  const diurnal = new Float64Array(24);
+  let dSum = 0;
+  for (let lh = 0; lh < 24; lh++) {
+    const d = mean > 0 ? clamp((sums[lh]! + DIURNAL_PRIOR * mean) / (counts[lh]! + DIURNAL_PRIOR) / mean, DIURNAL_MIN, DIURNAL_MAX) : 1;
+    diurnal[lh] = d;
+    dSum += d;
+  }
+  const dm = dSum / 24;
+  for (let lh = 0; lh < 24; lh++) diurnal[lh] = diurnal[lh]! / dm;
   const demandArr = new Float64Array(FUTURE_HOURS + 1);
   for (let h = 1; h <= FUTURE_HOURS; h++) {
     const w = LEAN_WEIGHTS[h]!;
@@ -1125,8 +1222,14 @@ function poolOf(spec: PoolSpec, now: number, offsetMin: number, exactOnly = fals
   }
   const sim = simulate(tanks, demandArr);
   for (let h = 0; h < FUTURE_HOURS; h++) traj.push(clamp(sim.avail[h]!, 0, 100));
-  const willStarve = sim.avail.map((_, h) => starves(sim, h));
-  const first = willStarve.findIndex((x) => x);
+  const willStarve = new Uint8Array(FUTURE_HOURS);
+  let first = -1;
+  for (let h = 0; h < FUTURE_HOURS; h++) {
+    if (starves(sim, h)) {
+      willStarve[h] = 1;
+      if (first < 0) first = h;
+    }
+  }
   const exhaustHours = nowAvail <= 0.3 || (nowStarved && (recent > 0.05 || base > 0.05)) ? 0 : first >= 0 ? first + 1 : null;
   // The most it could spend an hour, evenly, and never go without for the week.
   // (no more than all it holds and gets back in the week spread over it: searched to a hundredth of a percent an hour)
@@ -1279,22 +1382,8 @@ function neededFor(active: Slot[], shares: number[], weight: number, tanks: Tank
   return result(hi);
 }
 
-/// What a pool made of its rows reads of each (`poolSpecs`, `slot`, `windowsOf`, `needsFix`, `planWeight`: its kind,
-/// whether it needs fixing, its plan, whether it can be used, its allowance as read, the profiles it is on), in words.
-function rowRead(i: J): string {
-  const members = Array.isArray(i?.members) ? i.members : [];
-  const qState = i?.profile?.quota?.state;
-  const state = qState === "ok" || qState === "blocked" ? qState : "";
-  const windows = windowsOf(i).map((w) => [w.scope, w.mark, w.label, w.used, w.resetsAt, w.minutes, w.rawKind]);
-  return JSON.stringify([str(i?.group), needsFix(i), str(i?.profile?.planText), i?.usable === true, state, windows, members.map((m: J) => [str(m?.station), str(m?.profileId)])]);
-}
-
-/// The pools made last (`poolOf`), each by what it was made of: its name, its rows as it reads them (`rowRead`), its
-/// accounts' hours as their stations said them (the objects: `hoursOf` reads each member's profile of its station's
-/// pace and nothing else of it), the viewer's offset and the minute of `now`. A pool none of whose accounts changed is
-/// the one made before within the minute: each station's overview or hours coming made every pool again (6-18 times
-/// in a row as stations came back, 154-903 ms each on a phone, 0.1.10103-10130), each a week's simulation searched over
-/// a dozen times. The last `POOLS_KEPT` (a few workspaces' pools).
+/// The pools made last (`poolOf`), each by what it was made of: its name, its rows as it reads them (`rowKeyPart`), its
+/// accounts' hours as their stations said them, the viewer's offset and the minute of `now`.
 type Pooled = { hours: unknown[]; pool: OverviewPool };
 const pooled = new Map<string, Pooled>();
 const POOLS_KEPT = 48;
@@ -1308,16 +1397,17 @@ function deepFreeze(v: unknown): void {
 
 /// A pool kept is frozen all through as it is kept: every call that finds it hands the same object.
 function poolKept(rows: PoolRows, pace: (station: string) => J, now: number, offsetMin: number, h: (i: J) => Hours): OverviewPool {
-  const hours: unknown[] = [];
-  for (const i of rows.items) for (const m of Array.isArray(i?.members) ? i.members : []) hours.push(pace(str(m?.station))?.profiles?.[str(m?.profileId)]);
-  const key = JSON.stringify([rows.title, Math.floor(now / 60_000), offsetMin, rows.items.map(rowRead)]);
+  const mLen = rows.memberStations.length;
+  const hours: unknown[] = new Array(mLen);
+  for (let idx = 0; idx < mLen; idx++) hours[idx] = pace(rows.memberStations[idx]!)?.profiles?.[rows.memberIds[idx]!];
+  const key = `${rows.title}\u0000${Math.floor(now / 60_000)}\u0000${offsetMin}\u0000${rows.rowKeyPart}`;
   const was = pooled.get(key);
-  if (was !== undefined && was.hours.length === hours.length && was.hours.every((x, i) => x === hours[i])) {
+  if (was !== undefined && was.hours.length === mLen && was.hours.every((x, i) => x === hours[i])) {
     pooled.delete(key);
     pooled.set(key, was);
     return was.pool;
   }
-  const pool = poolOf({ title: rows.title, slots: rows.slots(h) }, now, offsetMin);
+  const pool = poolOf({ title: rows.title, slots: rows.slots(h, now) }, now, offsetMin);
   deepFreeze(pool);
   pooled.delete(key);
   pooled.set(key, { hours, pool });
@@ -1343,7 +1433,10 @@ export function profilesOverview(items: J[], pace: (station: string) => J, nowMs
   const now = Math.floor(nowMs / 60_000) * 60_000;
   const q = Math.floor(now / QUARTER_MS);
   const hBucket = Math.floor(now / HOUR_MS);
-  const speeds = speedsOf(items, pace);
+  const prepared = prepareOverviewItems(items);
+  const { refs: speedRefs, stationsKey } = speedRefsOf(prepared.stations, pace);
+  let speedsByPool: Map<string, { quarters: Took; hours: Took }> | null = null;
+  const getSpeedsByPool = () => (speedsByPool ??= mergeSpeeds(speedRefs));
   // (an account's hours read as a pool not kept first needs them: the pools kept read none)
   const hours = new Map<J, Hours>();
   const h = (i: J): Hours => {
@@ -1352,26 +1445,26 @@ export function profilesOverview(items: J[], pace: (station: string) => J, nowMs
     return made;
   };
   return {
-    pools: poolSpecs(items.map((item) => item.poolProfile ? { ...item, profile: item.poolProfile, look: false, state: null } : item), now).map((rows) => {
-      const pool = fresh ? poolOf({ title: rows.title, slots: rows.slots(h) }, now, offsetMin) : poolKept(rows, pace, now, offsetMin, h);
+    pools: prepared.pools.map((rows) => {
+      const pool = fresh ? poolOf({ title: rows.title, slots: rows.slots(h, now) }, now, offsetMin) : poolKept(rows, pace, now, offsetMin, h);
       if (fresh) {
-        const speed = speedOf(speeds.byPool.get(rows.title), now);
+        const speed = speedOf(getSpeedsByPool().get(rows.title), now);
         return speed === undefined ? pool : Object.freeze({ ...pool, speed });
       }
-      const speedKey = `${rows.title}\u0000${speeds.stationsKey}`;
+      const speedKey = `${rows.title}\u0000${stationsKey}`;
       const prev = speedKept.get(speedKey);
-      if (prev !== undefined && prev.q === q && prev.h === hBucket && sameRefs(prev.refs, speeds.refs)) {
+      if (prev !== undefined && prev.q === q && prev.h === hBucket && sameRefs(prev.refs, speedRefs)) {
         if (prev.basePool === pool && prev.fullPool !== undefined) return prev.fullPool;
         const fullPool = prev.speed === undefined ? pool : Object.freeze({ ...pool, speed: prev.speed });
         prev.basePool = pool;
         prev.fullPool = fullPool;
         return fullPool;
       }
-      const speed = speedOf(speeds.byPool.get(rows.title), now);
+      const speed = speedOf(getSpeedsByPool().get(rows.title), now);
       if (speed !== undefined) deepFreeze(speed);
       const fullPool = speed === undefined ? pool : Object.freeze({ ...pool, speed });
       speedKept.delete(speedKey);
-      speedKept.set(speedKey, { q, h: hBucket, refs: speeds.refs, speed, basePool: pool, fullPool });
+      speedKept.set(speedKey, { q, h: hBucket, refs: speedRefs, speed, basePool: pool, fullPool });
       if (speedKept.size > POOLS_KEPT) speedKept.delete(speedKept.keys().next().value!);
       return fullPool;
     }),
@@ -1381,7 +1474,9 @@ export function profilesOverview(items: J[], pace: (station: string) => J, nowMs
 /// Unmerged reference comparison helper for differential tests of `simulateTotalUnmet` and `neededFor`.
 export function _profilesOverviewExactRef(items: J[], pace: (station: string) => J, nowMs: number, offsetMin: number): { pools: OverviewPool[] } {
   const now = Math.floor(nowMs / 60_000) * 60_000;
-  const speeds = speedsOf(items, pace);
+  const prepared = prepareOverviewItems(items);
+  const { refs: speedRefs } = speedRefsOf(prepared.stations, pace);
+  const speedsByPool = mergeSpeeds(speedRefs);
   const hours = new Map<J, Hours>();
   const h = (i: J): Hours => {
     let made = hours.get(i);
@@ -1389,9 +1484,9 @@ export function _profilesOverviewExactRef(items: J[], pace: (station: string) =>
     return made;
   };
   return {
-    pools: poolSpecs(items.map((item) => item.poolProfile ? { ...item, profile: item.poolProfile, look: false, state: null } : item), now).map((rows) => {
-      const pool = poolOf({ title: rows.title, slots: rows.slots(h) }, now, offsetMin, true);
-      const speed = speedOf(speeds.byPool.get(rows.title), now);
+    pools: prepared.pools.map((rows) => {
+      const pool = poolOf({ title: rows.title, slots: rows.slots(h, now) }, now, offsetMin, true);
+      const speed = speedOf(speedsByPool.get(rows.title), now);
       return speed === undefined ? pool : Object.freeze({ ...pool, speed });
     }),
   };

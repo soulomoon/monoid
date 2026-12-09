@@ -1,0 +1,141 @@
+// Regression tests for comma_index_io.pion pre-send workspace scope recheck.
+
+test "comma-workspace-inflight: index_tick drops page and releases follow when workspace leaves scope while waiting for keeper" {
+  let page = "{\"epoch\":\"ep1\",\"reset\":true,\"since\":0,\"through\":1,\"rows\":[]}"
+
+  // 1. SettleUntil path: keeper returns a page, then in_scope() is false right before ws_send_json.
+  let bridge1 = CommaBridge::new()
+  let reply1 : Channel[Result[String, String]] = Channel::new(1)
+  let _ = reply1.send(Ok(page))
+  let follows1 = [
+    IndexFollow::{
+      method: "stats.index",
+      token: 7L,
+      pending_follow: None,
+      pending_next: Some((INDEX_NEXT_OR_PROBE, reply1)),
+      page: "",
+      held_epoch: None,
+      held_through: 0L,
+      step: IndexStep::SettleUntil(1000L),
+      seen: 0,
+      last_refusal: "",
+      busy_tries: 0,
+    },
+  ]
+  let (nid1, ok1) = index_tick(
+    -1L,
+    bridge1,
+    "ws-old",
+    "cm",
+    follows1,
+    2000L,
+    10,
+    wait_ms=5L,
+    in_scope=fn() -> Bool { false },
+  )
+  debug_assert(!ok1, "index_tick must return false when scope changed before send")
+  debug_assert(nid1 == 10, "must not allocate request id or write to socket when out of scope")
+  debug_assert(follows1[0].step is Ended, "follow step must transition to Ended")
+  debug_assert(follows1[0].token == 0L, "follow token must be cleared after release")
+  match bridge1.index_in.try_recv() {
+    Ok(Some(Gone(ws, method, tok))) => {
+      debug_assert(ws == "ws-old" && method == "stats.index" && tok == 7L, "Gone must release exact reader token")
+    }
+    _ => panic("expected Gone sent to keeper on out-of-scope drop")
+  }
+
+  // 2. RetryAt path: keeper returns a page on retry, then in_scope() is false right before ws_send_json.
+  let bridge2 = CommaBridge::new()
+  let reply2 : Channel[Result[String, String]] = Channel::new(1)
+  let _ = reply2.send(Ok(page))
+  let follows2 = [
+    IndexFollow::{
+      method: "task.index",
+      token: 9L,
+      pending_follow: None,
+      pending_next: Some((INDEX_PROBE, reply2)),
+      page: "",
+      held_epoch: None,
+      held_through: 0L,
+      step: IndexStep::RetryAt(1000L, 1, INDEX_PROBE),
+      seen: 0,
+      last_refusal: "",
+      busy_tries: 0,
+    },
+  ]
+  let (nid2, ok2) = index_tick(
+    -1L,
+    bridge2,
+    "ws-old",
+    "cm",
+    follows2,
+    2000L,
+    20,
+    wait_ms=5L,
+    in_scope=fn() -> Bool { false },
+  )
+  debug_assert(!ok2, "RetryAt path must also drop out-of-scope page before send")
+  debug_assert(nid2 == 20, "RetryAt path must not allocate request id when out of scope")
+  debug_assert(follows2[0].step is Ended, "RetryAt follow step must transition to Ended")
+  match bridge2.index_in.try_recv() {
+    Ok(Some(Gone(ws, method, tok))) => {
+      debug_assert(ws == "ws-old" && method == "task.index" && tok == 9L, "Gone must release exact RetryAt token")
+    }
+    _ => panic("expected Gone sent to keeper on RetryAt out-of-scope drop")
+  }
+
+  // 3. Normal SQLite BUSY (0L) retries past INDEX_PROBE_RETRY_MAX (>6), then survives a single unresponsive
+  // timeout without ending (unresponsive count was reset to 0 by busy replies), and recovers once unlocked.
+  let bridge3 = CommaBridge::new()
+  let follows3 = [
+    IndexFollow::{
+      method: "stats.index",
+      token: 0L,
+      pending_follow: None,
+      pending_next: None,
+      page: "",
+      held_epoch: None,
+      held_through: 0L,
+      step: IndexStep::RetryAt(1000L, 0, INDEX_PROBE),
+      seen: 0,
+      last_refusal: "",
+      busy_tries: 1,
+    },
+  ]
+  let mut tnow = 1000L
+  for attempt in 1..<10 {
+    let ch_busy : Channel[Int64] = Channel::new(1)
+    let _ = ch_busy.send(0L)
+    follows3[0].pending_follow = Some((ch_busy, AtomicInt::new(0)))
+    let (_, ok3) = index_tick(0L, bridge3, "ws-busy", "cm", follows3, tnow, 30, wait_ms=5L, in_scope=fn() -> Bool { true })
+    debug_assert(ok3, "busy retry attempt " + attempt.to_string() + " must stay alive")
+    match follows3[0].step {
+      RetryAt(next_at, unresp, _) => {
+        debug_assert(next_at > tnow && unresp == 0, "busy retry must advance backoff and keep unresponsive count at 0")
+        tnow = next_at
+      }
+      _ => panic("busy retry attempt " + attempt.to_string() + " must remain RetryAt (not Ended)")
+    }
+  }
+  // Inject 1 transient Follow timeout (empty channel): must NOT end because unresponsive count is 0 -> 1.
+  let ch_late : Channel[Int64] = Channel::new(1)
+  follows3[0].pending_follow = Some((ch_late, AtomicInt::new(0)))
+  let (_, ok_to) = index_tick(0L, bridge3, "ws-busy", "cm", follows3, tnow, 35, wait_ms=5L, in_scope=fn() -> Bool { true })
+  debug_assert(ok_to, "single timeout after >6 busy retries must stay alive")
+  match follows3[0].step {
+    RetryAt(next_at, unresp, _) => {
+      debug_assert(next_at > tnow && unresp == 1, "timeout after busy retries must start unresponsive count at 1")
+      tnow = next_at
+    }
+    _ => panic("single timeout after >6 busy retries must NOT transition to Ended")
+  }
+  // Delayed keeper reply arrives with positive token 7L + probe page: same connection recovers and enters send path.
+  let _ = ch_late.send(7L)
+  let probe_rep : Channel[Result[String, String]] = Channel::new(1)
+  let _ = probe_rep.send(Ok(page))
+  follows3[0].pending_next = Some((INDEX_PROBE, probe_rep))
+  let (nid3, _) = index_tick(0L, bridge3, "ws-busy", "cm", follows3, tnow, 40, wait_ms=5L, in_scope=fn() -> Bool { true })
+  debug_assert(follows3[0].token == 7L && follows3[0].busy_tries == 0, "unlock must acquire positive token 7L and reset busy_tries")
+  debug_assert(follows3[0].page == page, "unlock must fetch probe page")
+  debug_assert(nid3 == 41, "unlock must allocate request id and enter send path")
+}

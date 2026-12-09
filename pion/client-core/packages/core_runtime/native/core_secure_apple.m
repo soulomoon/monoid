@@ -713,3 +713,19 @@ void pion_core_picked_release(int64_t id, int32_t file) {
     cs_answer(gen, id, "{}", NULL, NULL, 0, 0);
   });
 }
+
+#import "../../../../../client/hermes-host/apple_collate.h"
+
+void *pion_core_collate_names(const char *ask, int64_t ask_len, int64_t *out_len) {
+  *out_len = 0;
+  if (!ask || ask_len <= 0) return NULL;
+  @autoreleasepool {
+    NSData *answer = apple_collate_answer([NSData dataWithBytes:ask length:(NSUInteger)ask_len]);
+    if (!answer.length) return NULL;
+    void *out = malloc(answer.length);
+    if (!out) return NULL;
+    memcpy(out, answer.bytes, answer.length);
+    *out_len = (int64_t)answer.length;
+    return out;
+  }
+}

@@ -16,6 +16,9 @@ const noStatus = (error: string) =>
     error.includes(code),
   );
 
+/// What Slack answers when the reaction, or its message, is gone already: nothing left to take off.
+const gone = (error: string) => error.includes("no_reaction") || error.includes("message_not_found");
+
 /// A Web API call as the bot; fails with Slack's error.
 export type Call = (method: string, params: Params) => Promise<void>;
 
@@ -75,7 +78,17 @@ export class ThreadStatus extends StatusLine {
     try {
       if (status !== "") {
         if (target !== null && reacted !== target) {
-          await this.call("reactions.add", this.reaction(target));
+          // (the work moved on to a newer message: the 👀 goes with it, never left behind on the one before)
+          if (reacted !== null) {
+            this.reacted = null;
+            await this.call("reactions.remove", this.reaction(reacted)).catch((error: Error) => {
+              if (!gone(error.message)) log.warn("slack", "could not mark the agent's work in Slack", { channel: this.channel, error: error.message });
+            });
+          }
+          // (one there already is as good as one added: it goes when the work is done all the same)
+          await this.call("reactions.add", this.reaction(target)).catch((error: Error) => {
+            if (!error.message.includes("already_reacted")) throw error;
+          });
           this.reacted = target;
         }
       } else if (reacted !== null) {
@@ -84,7 +97,7 @@ export class ThreadStatus extends StatusLine {
       }
     } catch (error) {
       const said = (error as Error).message;
-      if (!said.includes("already_reacted") && !said.includes("no_reaction")) log.warn("slack", "could not mark the agent's work in Slack", { channel: this.channel, error: said });
+      if (!said.includes("already_reacted") && !gone(said)) log.warn("slack", "could not mark the agent's work in Slack", { channel: this.channel, error: said });
     }
     return true;
   }

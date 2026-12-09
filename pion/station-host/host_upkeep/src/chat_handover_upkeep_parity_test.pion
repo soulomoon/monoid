@@ -1,0 +1,563 @@
+import "base_codec"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn ch_upkeep_tmpdir(tag : String) -> String {
+  let root = station_sys::tmpdir()
+  let dir = root + "/ch-ho-upkeep-" + tag + "-" + station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmpdir: " + dir)
+  dir
+}
+
+fn ch_upkeep_cleanup(dir : String) -> Unit {
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+fn ch_en_words() -> Words {
+  Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+}
+
+test "parity(chat-handover-history): MoveSizes::history_of and history_asked threshold gating, with/without flags, and growth re-check" {
+  let dir = ch_upkeep_tmpdir("history")
+  let db_path = dir + "/stillfail.db"
+  let room = dir + "/sessions/chat/c-hist/workspace"
+  debug_assert(station_sys::mkdir_p(room), "mkdir room")
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,runtime_session_id) VALUES('chat:c-hist','chat','thread','claude','cc',?1,'tok-h',1000,1000,NULL,'claude-1')",
+      [base_codec::json_str(room)],
+    ).is_ok(),
+    "insert session",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat:c-hist','claude-1','cc',1000,'claude')",
+      [],
+    ).is_ok(),
+    "insert runtime_session",
+  )
+
+  // Compute Claude project dir matching station_store / builders_replica transcript layout:
+  // realpath(room) with non-alnum chars replaced by '-'.
+  let real_room = station_sys::realpath(room).unwrap_or(room)
+  let proj_bytes = real_room.to_bytes()
+  let proj_out = Bytes::new(proj_bytes.length())
+  for i in 0..<proj_bytes.length() {
+    let b = proj_bytes[i].to_int()
+    let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    proj_out[i] = if ok { proj_bytes[i] } else { 45.to_byte() }
+  }
+  let proj = proj_out.to_string()
+  let tdir = dir + "/transcripts/claude/" + proj
+  debug_assert(station_sys::mkdir_p(tdir), "mkdir transcript dir")
+  let tfile = tdir + "/claude-1.jsonl"
+  debug_assert(station_sys::write_file_atomic(tfile, "{\"type\":\"user\"}\n".to_bytes()), "write small transcript")
+
+  let sizes = MoveSizes::open(dir)
+  let words = ch_en_words()
+
+  // 1. Small transcript (< 100 bytes) is allowed even when ask_history=true.
+  let small_bytes = sizes.history_of(db_path, "w1", "w1", ["chat:c-hist"], fresh=true)
+  debug_assert(match small_bytes { Some(b) => b > 0.0 && b < 100.0; None => false }, "small transcript measured < 100")
+  debug_assert(history_asked(sizes, db_path, "w1", "w1", ["chat:c-hist"], "c-hist", 100.0, true, "", words, fresh=false).is_none(), "small transcript allowed")
+
+  // 2. Transcript grows on disk WITHOUT modifying DB last_active_at (identical stamp!) AND a concurrent
+  // move_plan page read calls sizes.seen() clearing stale: fresh=true measures directly via measure_keys_raw.
+  let mut big = ""
+  for _ in 0..<20 { big = big + "{\"type\":\"user\",\"text\":\"a long run of execution history\"}\n" }
+  debug_assert(station_sys::write_file_atomic(tfile, big.to_bytes()), "write large transcript")
+  sizes.seen("chat:c-hist", [("chat:c-hist", "1000//")])
+
+  match history_asked(sizes, db_path, "w1", "w1", ["chat:c-hist"], "c-hist", 100.0, true, "", words, fresh=true) {
+    Some(msg) => debug_assert(msg.contains("history") && msg.contains("c-hist"), "refusal mentions history and chat: " + msg)
+    None => panic("expected history refusal after same-stamp disk transcript growth with fresh=true")
+  }
+
+  // 3. Cross-workspace guard (P1-1): asking from another workspace ("w2") NEVER measures or leaks chat:c-hist's size.
+  debug_assert(sizes.history_of(db_path, "w1", "w2", ["chat:c-hist"], fresh=true).is_none(), "other workspace must not measure chat:c-hist")
+  debug_assert(history_asked(sizes, db_path, "w1", "w2", ["chat:c-hist"], "c-hist", 100.0, true, "", words, fresh=true).is_none(), "other workspace must not leak history size")
+
+  // 4. history="without" is now supported (allowed by history_asked and skips transcripts in handover_out); history="with" and app press allowed.
+  debug_assert(history_asked(sizes, db_path, "w1", "w1", ["chat:c-hist"], "c-hist", 100.0, true, "without", words, fresh=true).is_none(), "history=without allowed")
+  debug_assert(history_asked(sizes, db_path, "w1", "w1", ["chat:c-hist"], "c-hist", 100.0, true, "with", words, fresh=true).is_none(), "history=with allowed")
+  debug_assert(history_asked(sizes, db_path, "w1", "w1", ["chat:c-hist"], "c-hist", 100.0, false, "", words, fresh=true).is_none(), "app press (ask_history=false) allowed")
+
+  // 5. Default HISTORY_ASK_BYTES is 1 GiB (1024^3).
+  debug_assert(HISTORY_ASK_BYTES == 1073741824.0, "HISTORY_ASK_BYTES == 1 GiB")
+  debug_assert(history_asked(sizes, db_path, "w1", "w1", ["chat:c-hist"], "c-hist", HISTORY_ASK_BYTES, true, "", words, fresh=false).is_none(), "below 1 GiB allowed")
+
+  db.close()
+  ch_upkeep_cleanup(dir)
+}
+
+test "parity(chat-handover-flush): flush_once marker, coming->dropped rollback, and parse_in_meta step transitions" {
+  let dir = ch_upkeep_tmpdir("flush")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  // 1. flush_once writes flushed marker in valid directory and fails on missing directory.
+  let place_dir = dir + "/replica/handover/in/h-flush"
+  debug_assert(station_sys::mkdir_p(place_dir), "mkdir place_dir")
+  match flush_once(place_dir) {
+    Ok(ran) => debug_assert(ran && file_size(place_dir + "/flushed") == 0L, "flush_once wrote flushed marker")
+    Err(e) => panic("flush_once failed: " + e)
+  }
+  debug_assert(flush_once(dir + "/no-such-dir").is_err(), "flush_once fails on missing dir")
+
+  // 2. parse_in_meta validates required fields and all 5 step states, rejecting unknown steps.
+  let meta_coming = base_codec::json_obj([
+    ("origin", base_codec::json_str("st-a")),
+    ("ws", base_codec::json_str("w1")),
+    ("keys", base_codec::json_arr([base_codec::json_str("chat:c-f1")])),
+    ("step", base_codec::json_str("coming")),
+  ])
+  match parse_in_meta(meta_coming) {
+    Ok(im) => debug_assert(im.origin == "st-a" && im.ws == "w1" && im.keys.length() == 1 && (im.step is Coming), "coming parsed")
+    Err(e) => panic(e)
+  }
+  debug_assert(parse_in_meta(with_step(meta_coming, "shown")) is Ok(_), "shown valid")
+  debug_assert(parse_in_meta(with_step(meta_coming, "recycled")) is Ok(_), "recycled valid")
+  debug_assert(parse_in_meta(with_step(meta_coming, "done")) is Ok(_), "done valid")
+  debug_assert(parse_in_meta(with_step(meta_coming, "dropped")) is Ok(_), "dropped valid")
+  debug_assert(parse_in_meta(with_step(meta_coming, "bogus")) is Err(_), "unknown step rejected")
+
+  // 3. Staged coming rows + handover_in record rolled back completely by drop_import_in_tx + forget_import.
+  let s_row : Map[String, base_codec::Json] = Map::new()
+  s_row.set("key", base_codec::json_str("chat:c-f1"))
+  s_row.set("connect", base_codec::json_str("chat"))
+  s_row.set("scope", base_codec::json_str("thread"))
+  s_row.set("runtime", base_codec::json_str("claude"))
+  s_row.set("profile", base_codec::json_str("cc"))
+  s_row.set("workspace", base_codec::json_str("/data/a/sessions/chat/c-f1"))
+  s_row.set("token", base_codec::json_str("tok-f1"))
+  s_row.set("created_at", base_codec::json_int(1000))
+  s_row.set("last_active_at", base_codec::json_int(1000))
+  s_row.set("ws", base_codec::json_str("w1"))
+
+  let st0 = station_store::HandoverImportState::new("st-a", "/data/a", dir, "coming:w1", here_station=Some("st-b"))
+  let (_, st1) = match station_store::import_rows_tx(db, st0, "sessions", [s_row]) { Ok(p) => p; Err(e) => panic(e.message) }
+  debug_assert(station_store::save_handover_in(db, "h-flush", base_codec::json_stringify(base_codec::json_obj([("state", import_state_json(st1))]))).is_ok(), "save handover_in")
+  // live_of ignores coming: sessions.
+  debug_assert(match live_of(db, ["chat:c-f1"]) { Ok(ls) => ls.length() == 0; Err(e) => panic(e) }, "coming session not live")
+
+  // Drop restores clean empty DB (same path as HandIns::drop / HandIns::settle on restart).
+  let dropped = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let raw = match station_store::load_handover_in(t, "h-flush")? { Some(r) => r; None => panic("missing handover_in") }
+    let note = match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => panic(e) }
+    let loaded = import_state_of(jget(note, "state"))
+    station_store::drop_import_in_tx(t, loaded)?;
+    let _ = forget_import(t, "h-flush")?
+    Ok(())
+  })
+  debug_assert(dropped.is_ok(), "drop_import_in_tx ok")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='chat:c-f1'", []) is Ok(None), "session removed after drop")
+  debug_assert(station_store::load_handover_in(db, "h-flush") is Ok(None), "handover_in forgotten after drop")
+
+  db.close()
+  ch_upkeep_cleanup(dir)
+}
+
+test "parity(chat-handover-usage): take_usage_with remaps home/slack/null threads, profiles, usage_files, forwards moved chats, and handover_still_from_text" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  // Seed live chat on B with home thread (id=10) and Slack thread (id=20).
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:c-u2','chat','thread','claude','ccb','/b/w','tok',1000,1000,NULL)",
+      [],
+    ).is_ok(),
+    "insert live session",
+  )
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(10,'chat','CHAT','100.1','Home',1000,'chat:c-u2')", []).is_ok(), "home thread")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(20,'slack:T1','C1','200.1','Slack',1000,NULL)", []).is_ok(), "slack thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'chat:c-u2','chat',1000),(20,'chat:c-u2','cl',1000)", []).is_ok(), "join threads")
+
+  let configured = [
+    base_codec::json_obj([
+      ("id", base_codec::json_str("ccb")),
+      ("runtime", base_codec::json_str("claude")),
+      ("share", base_codec::json_obj([("id", base_codec::json_str("sh-cc"))])),
+    ]),
+  ]
+  let accounts = base_codec::json_obj([
+    ("cc", base_codec::json_obj([("share", base_codec::json_str("sh-cc"))])),
+  ])
+  let refs = [
+    base_codec::json_obj([("id", base_codec::json_int(1)), ("surface", base_codec::json_str("chat")), ("channel", base_codec::json_str("CHAT")), ("threadTs", base_codec::json_str("100.1"))]),
+    base_codec::json_obj([("id", base_codec::json_int(2)), ("surface", base_codec::json_str("slack:T1")), ("channel", base_codec::json_str("C1")), ("threadTs", base_codec::json_str("200.1"))]),
+  ]
+  let mk_call = fn(id : String, th : base_codec::Json, inp : Int) -> base_codec::Json {
+    base_codec::json_obj([
+      ("id", base_codec::json_str(id)),
+      ("at", base_codec::json_int(2000)),
+      ("session", base_codec::json_str("chat:c-u2")),
+      ("thread", th),
+      ("profile", base_codec::json_str("cc")),
+      ("runtime", base_codec::json_str("claude")),
+      ("model", base_codec::json_str("claude-sonnet-4-5")),
+      ("subagent", base_codec::json_int(0)),
+      ("fast", base_codec::json_int(0)),
+      ("input", base_codec::json_int(inp)),
+      ("cache_read", base_codec::json_int(0)),
+      ("cache_write", base_codec::json_int(0)),
+      ("cache_write_long", base_codec::json_int(0)),
+      ("output", base_codec::json_int(10)),
+      ("calls", base_codec::json_int(1)),
+    ])
+  }
+  let usage = [
+    mk_call("a-1", base_codec::json_int(1), 100),
+    mk_call("a-2", base_codec::json_int(2), 200),
+    mk_call("a-3", base_codec::json_null(), 300),
+  ]
+  let files = [
+    base_codec::json_obj([
+      ("path", base_codec::json_str("/data/a/transcripts/claude/one.jsonl")),
+      ("session", base_codec::json_str("chat:c-u2")),
+      ("offset", base_codec::json_int(900)),
+    ]),
+  ]
+  let req = base_codec::json_obj([
+    ("session", base_codec::json_str("chat:c-u2")),
+    ("dataDir", base_codec::json_str("/data/a")),
+    ("thread", base_codec::json_int(1)),
+    ("there", base_codec::json_int(10)),
+    ("accounts", accounts),
+    ("last", base_codec::json_bool(true)),
+  ])
+
+  let (ans1, recount1) = match take_usage_with("/data/b", db, "w1", "st-a", "w1", "chat:c-u2", usage, files, refs, req, configured) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(recount1, "recount true after adding calls")
+  debug_assert(match jget(ans1, "added") { Num(n, _) => n == 3.0; _ => false }, "added == 3")
+  debug_assert(match jget(ans1, "files") { Num(n, _) => n == 1.0; _ => false }, "files == 1")
+
+  // Verify remapped threads, profile ("ccb"), and rewritten usage_files path.
+  match db.first("SELECT thread, profile, input FROM usage WHERE id='a-1'", []) {
+    Ok(Some(r)) => debug_assert(station_store::json_i64(sql_db::row_val(r, "thread")) == Some(10L) && jstr_row(r, "profile") == "ccb", "a-1 mapped to home=10, ccb")
+    _ => panic("a-1 missing")
+  }
+  match db.first("SELECT thread, profile FROM usage WHERE id='a-2'", []) {
+    Ok(Some(r)) => debug_assert(station_store::json_i64(sql_db::row_val(r, "thread")) == Some(20L) && jstr_row(r, "profile") == "ccb", "a-2 mapped to slack=20, ccb")
+    _ => panic("a-2 missing")
+  }
+  match db.first("SELECT thread FROM usage WHERE id='a-3'", []) {
+    Ok(Some(r)) => debug_assert(sql_db::row_val(r, "thread") is Null, "a-3 stays null thread")
+    _ => panic("a-3 missing")
+  }
+  match db.first("SELECT path, offset FROM usage_files WHERE session='chat:c-u2'", []) {
+    Ok(Some(r)) => debug_assert(jstr_row(r, "path") == "/data/b/transcripts/claude/one.jsonl" && station_store::json_i64(sql_db::row_val(r, "offset")) == Some(900L), "usage_files moved_path + offset=900")
+    _ => panic("usage_files missing")
+  }
+
+  // Re-sending same page + older file offset is idempotent (added=0, files=0, offset stays 900).
+  let older_files = [
+    base_codec::json_obj([
+      ("path", base_codec::json_str("/data/a/transcripts/claude/one.jsonl")),
+      ("session", base_codec::json_str("chat:c-u2")),
+      ("offset", base_codec::json_int(400)),
+    ]),
+  ]
+  let (ans2, _) = match take_usage_with("/data/b", db, "w1", "st-a", "w1", "chat:c-u2", usage, older_files, refs, req, configured) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(match jget(ans2, "added") { Num(n, _) => n == 0.0; _ => false }, "idempotent repeat added=0")
+  debug_assert(match jget(ans2, "files") { Num(n, _) => n == 0.0; _ => false }, "older offset ignored")
+
+  // Multi-hop forward: chat handed on to st-c -> skipped: true, forwardedTo: "st-c", there: 77.
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:c-fwd','chat','thread','claude','ccb','/b/f','tok2',1000,1000,'handed:w1')",
+      [],
+    ).is_ok(),
+    "insert forwarded session",
+  )
+  debug_assert(db.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('chat:c-fwd','st-c','w1',10,77,3000)", []).is_ok(), "handed_over to st-c")
+  let (fwd_ans, fwd_recount) = match take_usage_with("/data/b", db, "w1", "st-a", "w1", "chat:c-fwd", [], [], [], req, configured) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(!fwd_recount && jtrue(fwd_ans, "skipped") && jstr(fwd_ans, "forwardedTo") == "st-c", "forwardedTo st-c")
+  debug_assert(match jget(fwd_ans, "there") { Num(n, _) => n == 77.0; _ => false }, "forwarded there == 77")
+
+  // handover_still_from_text: going=true for matching peer non-failed, false for failed / wrong peer / missing.
+  let ok_still = handover_still_from_text("st-b", Ok("{\"to\":\"st-b\",\"step\":\"copying\"}"))
+  debug_assert(jtrue(ok_still, "going"), "active handover going=true")
+  let fail_still = handover_still_from_text("st-b", Ok("{\"to\":\"st-b\",\"step\":\"failed\"}"))
+  debug_assert(!jtrue(fail_still, "going"), "failed handover going=false")
+  let other_still = handover_still_from_text("st-c", Ok("{\"to\":\"st-b\",\"step\":\"copying\"}"))
+  debug_assert(!jtrue(other_still, "going"), "wrong peer going=false")
+  let miss_still = handover_still_from_text("st-b", Err("ENOENT"))
+  debug_assert(!jtrue(miss_still, "going"), "missing file going=false")
+
+  db.close()
+}
+
+test "parity(chat-handover): rows_ours, counted, letters_for, and handover_recycle shown_note/keep_shown/shown_done" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  // 1. rows_ours admits own sessions/threads/opened_chats and rejects foreign or platform threads.
+  let threads : Map[String, Bool] = Map::new()
+  let own_t : Map[String, base_codec::Json] = Map::new()
+  own_t.set("surface", base_codec::json_str("chat"))
+  own_t.set("home", base_codec::json_str("chat:k1"))
+  debug_assert(rows_ours("threads", [own_t], ["chat:k1"], threads).is_none(), "own chat thread accepted")
+
+  let plat_t : Map[String, base_codec::Json] = Map::new()
+  plat_t.set("surface", base_codec::json_str("slack:T1"))
+  plat_t.set("home", base_codec::json_str("chat:k1"))
+  debug_assert(rows_ours("threads", [plat_t], ["chat:k1"], threads).is_some(), "platform thread rejected")
+
+  let foreign_t : Map[String, base_codec::Json] = Map::new()
+  foreign_t.set("surface", base_codec::json_str("chat"))
+  foreign_t.set("home", base_codec::json_str("chat:other"))
+  debug_assert(rows_ours("threads", [foreign_t], ["chat:k1"], threads).is_some(), "foreign thread rejected")
+
+  let own_ts : Map[String, base_codec::Json] = Map::new()
+  own_ts.set("thread", base_codec::json_int(5))
+  own_ts.set("session", base_codec::json_str("chat:k1"))
+  debug_assert(rows_ours("thread_sessions", [own_ts], ["chat:k1"], threads).is_none(), "own thread_sessions registers thread 5")
+  let entry_ok : Map[String, base_codec::Json] = Map::new()
+  entry_ok.set("thread", base_codec::json_int(5))
+  debug_assert(rows_ours("entries", [entry_ok], ["chat:k1"], threads).is_none(), "entry on registered thread 5 accepted")
+  let entry_bad : Map[String, base_codec::Json] = Map::new()
+  entry_bad.set("thread", base_codec::json_int(99))
+  debug_assert(rows_ours("entries", [entry_bad], ["chat:k1"], threads).is_some(), "entry on unregistered thread 99 rejected")
+
+  // 2. counted tallies sessions, entries by thread, and generic table rows.
+  let c1 = counted(counts_zero(), "sessions", [own_t])
+  let c2 = counted(c1, "entries", [entry_ok, entry_ok])
+  let c3 = counted(c2, "pins", [own_t])
+  debug_assert(match jget(c3, "sessions") { Num(n, _) => n == 1.0; _ => false }, "sessions count == 1")
+  debug_assert(match jget(jget(c3, "entries"), "5") { Num(n, _) => n == 2.0; _ => false }, "entries[5] == 2")
+  debug_assert(match jget(jget(c3, "rows"), "pins") { Num(n, _) => n == 1.0; _ => false }, "rows.pins == 1")
+
+  // 3. shown_note clears all UNDO_LISTS while keeping thread/profile mapping; keep_shown is idempotent; shown_done detects gone/newer.
+  let note = base_codec::json_obj([
+    ("page", base_codec::json_str("p1")),
+    ("state", base_codec::json_obj([
+      ("sessions", base_codec::json_arr([base_codec::json_str("chat:k1")])),
+      ("entries", base_codec::json_arr([base_codec::json_int(1)])),
+      ("written", base_codec::json_arr([base_codec::json_str("x")])),
+      ("threads", base_codec::json_arr([base_codec::json_obj([("r", base_codec::json_int(1)), ("l", base_codec::json_int(2))])])),
+    ])),
+  ])
+  let stripped = shown_note(note)
+  let st = jget(stripped, "state")
+  debug_assert(match jget(st, "sessions") { Arr(xs) => xs.length() == 0; _ => false }, "undo sessions cleared")
+  debug_assert(match jget(st, "entries") { Arr(xs) => xs.length() == 0; _ => false }, "undo entries cleared")
+  debug_assert(match jget(st, "written") { Arr(xs) => xs.length() == 0; _ => false }, "undo written cleared")
+  debug_assert(match jget(st, "threads") { Arr(xs) => xs.length() == 1; _ => false }, "thread mapping preserved for AFTER_SHOWN")
+
+  debug_assert(station_store::save_handover_in(db, "h-rec", base_codec::json_stringify(note)).is_ok(), "save note")
+  debug_assert(keep_shown(db, "h-rec").is_ok(), "keep_shown strips undo lists")
+  debug_assert(keep_shown(db, "h-rec").is_ok(), "keep_shown second call idempotent")
+  let after = match station_store::load_handover_in(db, "h-rec") { Ok(Some(s)) => s; _ => panic("missing h-rec") }
+  debug_assert(after == base_codec::json_stringify(stripped), "persisted note matches stripped")
+
+  let meta_shown = base_codec::json_obj([("keys", base_codec::json_arr([base_codec::json_str("chat:k1")]))])
+  debug_assert(!shown_done(meta_shown, ["chat:k1"], []), "still here and not newer -> not done")
+  debug_assert(shown_done(meta_shown, [], []), "no longer here -> done (recycle)")
+  debug_assert(shown_done(meta_shown, ["chat:k1"], ["chat:k1"]), "newer handover begun -> done (recycle)")
+
+  db.close()
+}
+
+test "parity(chat-handover-moves): move_arrive stopped.log lifecycle and move_chats_live workspace scoping" {
+  let dir = ch_upkeep_tmpdir("moves")
+  let waits = base_codec::json_obj([
+    ("module", base_codec::json_str("accounts")),
+    ("id", base_codec::json_str("own:solo@st-a")),
+    ("label", base_codec::json_str("solo")),
+    ("at", base_codec::json_str("st-a")),
+  ])
+  debug_assert(note_arrived_stopped(dir, ["chat:c-stop1", "chat:c-stop2"], "w1", waits).is_ok(), "note_arrived_stopped")
+  debug_assert(arrived_stopped(dir).length() == 2, "two stopped chats persisted")
+  match take_arrived(dir, "w1", "accounts", "own:solo@st-a") {
+    Ok(resumed) => debug_assert(resumed.length() == 2 && resumed.contains("chat:c-stop1") && resumed.contains("chat:c-stop2"), "both resumed on move.arrived")
+    Err(e) => panic(e)
+  }
+  debug_assert(arrived_stopped(dir).length() == 0, "stopped.log cleared after take_arrived")
+
+  // move_chats_live reports only live keys (excludes handed:/coming:/retired:).
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:live1','chat','thread','claude','cc','/w/1','t1',1,1,NULL),('chat:hand1','chat','thread','claude','cc','/w/2','t2',1,1,'handed:w1'),('chat:come1','chat','thread','claude','cc','/w/3','t3',1,1,'coming:w1'),('chat:ret1','chat','thread','claude','cc','/w/4','t4',1,1,'retired:w1')", [])?
+      Ok(())
+    }).is_ok(),
+    "seed sessions",
+  )
+  let req = base_codec::json_obj([
+    ("keys", base_codec::json_arr([base_codec::json_str("chat:live1"), base_codec::json_str("chat:hand1"), base_codec::json_str("chat:come1"), base_codec::json_str("chat:ret1")])),
+  ])
+  let ans = match move_chats_live(db, req, "B") { Ok(j) => j; Err(e) => panic(e) }
+  match jget(ans, "live") {
+    Arr(xs) => debug_assert(xs.length() == 1 && (xs[0] is Str("chat:live1")), "only chat:live1 reported live")
+    _ => panic("live array missing")
+  }
+  db.close()
+  ch_upkeep_cleanup(dir)
+}
+
+test "parity(conversation-settle): show_chat_in_db activates coming: member and settles conversation anchor" {
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  debug_assert(
+    db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = tx.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'slack:T1','C1','500.1','T','U1',1000)", [])?
+      let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,conv) VALUES('r2:C1:500.1','r2','thread','claude','cc','/w/r2','t2',2000,2000,NULL,'r2:C1:500.1'),('r4:C1:500.1','r4','thread','claude','cc','/w/r4','t4',4000,4000,'coming:ws1',NULL)", [])?
+      let _ = tx.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'r2:C1:500.1','r2',2000),(1,'r4:C1:500.1','r4',4000)", [])?
+      let _ = tx.run("INSERT INTO handed_over(session,station,at) VALUES('r4:C1:500.1','st-a',3500)", [])?
+      Ok(())
+    }).is_ok(),
+    "seed sessions and birth thread",
+  )
+  // Before show, coming:ws1 session is ungrouped (conv IS NULL -> conversation_of returns itself).
+  debug_assert(station_store::conversation_of(db, "r4:C1:500.1") is Ok("r4:C1:500.1"), "coming session ungrouped before show")
+
+  // Production show_chat_in_db (invoked by HandIns::show) clears coming:ws1 -> NULL, deletes handed_over, and settles conv.
+  debug_assert(show_chat_in_db(db, "ws1", "ws1", ["r4:C1:500.1"], 5000L).is_ok(), "show_chat_in_db")
+  match db.first("SELECT ws FROM sessions WHERE key = 'r4:C1:500.1'", []) {
+    Ok(Some(row)) => debug_assert(sql_db::is_json_null(sql_db::row_val(row, "ws")), "r4 ws activated to NULL")
+    _ => panic("missing r4 row")
+  }
+  match db.first("SELECT COUNT(*) AS n FROM handed_over WHERE session = 'r4:C1:500.1'", []) {
+    Ok(Some(row)) => debug_assert(match sql_db::row_val(row, "n") { Num(v, _) => v == 0.0; _ => false }, "handed_over cleared")
+    _ => panic("handed_over count")
+  }
+  debug_assert(station_store::conversation_of(db, "r4:C1:500.1") is Ok("r2:C1:500.1"), "showChat settled r4 into r2 conversation")
+
+  // Left member re-mentioned joins hidden home chat via production station_store::Store::join_thread (TS:103-116).
+  debug_assert(
+    db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = tx.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(202,'slack:T1','C1','202.1','T3','U1',1000)", [])?
+      let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('x:C1:202.1','x','thread','claude','cc','/w/x','tx',1000,1000,NULL),('y:C1:202.1','y','thread','claude','cc','/w/y','ty',2000,2000,NULL)", [])?
+      Ok(())
+    }).is_ok(),
+    "seed t3",
+  )
+  debug_assert(store.join_thread(202L, "x:C1:202.1", "x", 1000L).is_ok(), "join x")
+  debug_assert(store.join_thread(202L, "y:C1:202.1", "y", 2000L).is_ok(), "join y")
+  debug_assert(db.run("UPDATE thread_sessions SET left_at = 2500 WHERE thread = 202 AND session = 'y:C1:202.1'", []).is_ok(), "leave y")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home,hidden_at,hidden_by) VALUES(299,'chat','CHAT','202.99','Hx','U1',3000,'x:C1:202.1',5000,'auto')", []).is_ok(), "hidden hx")
+  debug_assert(store.join_thread(299L, "x:C1:202.1", "chat", 3000L).is_ok(), "join x hx")
+  match db.first("SELECT COUNT(*) AS n FROM thread_sessions WHERE thread = 299 AND session = 'y:C1:202.1' AND left_at IS NULL", []) {
+    Ok(Some(row)) => debug_assert(match sql_db::row_val(row, "n") { Num(v, _) => v == 0.0; _ => false }, "y not in hidden hx before re-mention")
+    _ => panic("count before")
+  }
+  // Re-mention y -> join_thread clears left_at and settles -> y added to hx even though hx is hidden.
+  debug_assert(store.join_thread(202L, "y:C1:202.1", "y", 6000L).is_ok(), "re-join y")
+  match db.first("SELECT COUNT(*) AS n FROM thread_sessions WHERE thread = 299 AND session = 'y:C1:202.1' AND left_at IS NULL", []) {
+    Ok(Some(row)) => debug_assert(match sql_db::row_val(row, "n") { Num(v, _) => v == 1.0; _ => false }, "y joined hidden hx on re-mention")
+    _ => panic("count after")
+  }
+  db.close()
+}
+
+test "parity(chat-handover-told): chat_items maps at/waitsFor/waitsAt with station names and move_view_live + HeldMovePlan overlay waits:turn" {
+  let dir = ch_upkeep_tmpdir("told-plan")
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(db.exec("CREATE TABLE IF NOT EXISTS vault_grants(ws TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL);").is_ok(), "vault_grants")
+  debug_assert(
+    db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:at-c','stillfail','all','claude','cc',?1,'t1',100,100,'handed:w1'),('chat:stopped','stillfail','all','claude','solo',?2,'t2',100,100,NULL),('chat:plain','stillfail','all','claude','cc',?3,'t3',100,100,NULL)", [base_codec::json_str(dir + "/sessions/chat/at-c/workspace"), base_codec::json_str(dir + "/sessions/chat/stopped/workspace"), base_codec::json_str(dir + "/sessions/chat/plain/workspace")])?
+      let _ = tx.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('chat:at-c','st-c','w1',1,1,100)", [])?
+      Ok(())
+    }).is_ok(),
+    "seed sessions",
+  )
+  let waits = base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("own:solo@st-a")), ("label", base_codec::json_str("Solo")), ("at", base_codec::json_str("st-b"))])
+  debug_assert(note_arrived_stopped(dir, ["chat:stopped"], "w1", waits).is_ok(), "note stopped")
+  let stopped_map : Map[String, base_codec::Json] = Map::new()
+  for pair in arrived_stopped(dir) { stopped_map.set(pair.0, pair.1) }
+  let name = fn(id : String) -> String { if id == "st-a" { "A" } else if id == "st-b" { "B" } else if id == "st-c" { "C" } else { id } }
+  let profiles = [
+    base_codec::json_obj([("id", base_codec::json_str("cc")), ("runtime", base_codec::json_str("claude")), ("share", base_codec::json_str("sh-cc"))]),
+    base_codec::json_obj([("id", base_codec::json_str("solo")), ("runtime", base_codec::json_str("claude"))]),
+  ]
+  let items_toward_b = match chat_items(dir, db, ch_en_words(), "st-a", "w1", "w1", "st-b", "", ("", ""), stopped_map, profiles, [], [], Map::new(), Map::new(), Map::new(), [], fn(_ : String) -> String { "" }, name=name) {
+    Ok(xs) => xs
+    Err(e) => panic("chat_items toward B: " + e)
+  }
+  let find_item = fn(xs : Array[base_codec::Json], id : String) -> base_codec::Json {
+    for x in xs { if jstr(x, "id") == id { return x } }
+    base_codec::json_null()
+  }
+  let row_c = find_item(items_toward_b, "chat:at-c")
+  debug_assert(jstr(row_c, "state") == "there" && jstr(row_c, "at") == "C", "at-c toward B has at=C: " + base_codec::json_stringify(row_c))
+  let row_stopped = find_item(items_toward_b, "chat:stopped")
+  debug_assert(jstr(row_stopped, "state") == "stopped" && jstr(row_stopped, "waitsFor") == "accounts own:solo@st-a" && jstr(row_stopped, "waitsAt") == "B", "stopped row has waitsFor + waitsAt=B: " + base_codec::json_stringify(row_stopped))
+  let row_plain = find_item(items_toward_b, "chat:plain")
+  debug_assert(base_codec::json_get(row_plain, "at").is_none() && base_codec::json_get(row_plain, "waitsAt").is_none(), "plain row has neither at nor waitsAt")
+
+  // Toward C: chat:at-c has no `at` field.
+  let items_toward_c = match chat_items(dir, db, ch_en_words(), "st-a", "w1", "w1", "st-c", "", ("", ""), stopped_map, profiles, [], [], Map::new(), Map::new(), Map::new(), [], fn(_ : String) -> String { "" }, name=name) {
+    Ok(xs) => xs
+    Err(e) => panic("chat_items toward C: " + e)
+  }
+  let row_c_toward_c = find_item(items_toward_c, "chat:at-c")
+  debug_assert(jstr(row_c_toward_c, "state") == "there" && base_codec::json_get(row_c_toward_c, "at").is_none(), "at-c toward C omits at")
+
+  // move_view_live and HeldMovePlan::page overlay waits:"turn" onto the moving item row.
+  let snap = MoveSnapshot::{
+    to: "st-b",
+    modules: [MoveModule::{ id: "chats", needs: [], items: items_toward_b }],
+    moving: base_codec::json_null(),
+    stopped: [],
+    last: base_codec::json_null(),
+  }
+  let moving_turn = base_codec::json_obj([("module", base_codec::json_str("chats")), ("id", base_codec::json_str("chat:plain")), ("label", base_codec::json_str("chat:plain")), ("progress", base_codec::json_null()), ("waits", base_codec::json_str("turn"))])
+  let read = MoveRead::{ to: "st-b", module: Some("chats"), after: None, limit: 50 }
+  let live_page = move_view_live("w1", read, snap, moving_turn, base_codec::json_null())
+  let live_row = find_item(live_page.modules[0].items, "chat:plain")
+  debug_assert(jstr(live_row, "state") == "moving" && jstr(live_row, "waits") == "turn", "move_view_live overlays waits:turn: " + base_codec::json_stringify(live_row))
+
+  let held = HeldMovePlans::new()
+  held.set("w1\nst-b", snap)
+  let held_page = match held.page("w1\nst-b", "w1", read, moving_turn, base_codec::json_null()) {
+    Some(p) => p
+    None => panic("held page")
+  }
+  let held_row = find_item(held_page.modules[0].items, "chat:plain")
+  debug_assert(jstr(held_row, "state") == "moving" && jstr(held_row, "waits") == "turn", "HeldMovePlan overlays waits:turn: " + base_codec::json_stringify(held_row))
+
+  db.close()
+  ch_upkeep_cleanup(dir)
+}
+
+test "parity(chat-handover-back): show_chat_in_db clears handed_over when returning from a third station (origin != handed_over.station)" {
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  // Chat was handed from A to st-b (handed_over.station='st-b'), then moved B -> C -> A (coming back from origin='st-c').
+  debug_assert(
+    db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:tri','chat','thread','claude','cc','/w/tri','tok-tri',1000,1000,'coming:w1')", [])?
+      let _ = tx.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('chat:tri','st-b','w1',1,2,2000)", [])?
+      Ok(())
+    }).is_ok(),
+    "seed triangular return",
+  )
+  debug_assert(show_chat_in_db(db, "w1", "w1", ["chat:tri"], 5000L).is_ok(), "show_chat_in_db triangular return")
+  match db.first("SELECT ws FROM sessions WHERE key = 'chat:tri'", []) {
+    Ok(Some(row)) => debug_assert(sql_db::is_json_null(sql_db::row_val(row, "ws")), "ws activated to NULL")
+    _ => panic("missing chat:tri")
+  }
+  match db.first("SELECT COUNT(*) AS n FROM handed_over WHERE session = 'chat:tri'", []) {
+    Ok(Some(row)) => debug_assert(match sql_db::row_val(row, "n") { Num(v, _) => v == 0.0; _ => false }, "handed_over row for st-b cleared on return from st-c")
+    _ => panic("handed_over count")
+  }
+  db.close()
+}

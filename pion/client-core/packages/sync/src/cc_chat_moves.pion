@@ -1,0 +1,503 @@
+// A station's handovers, read through GET /moved and told as chat-moved on its event stream.
+
+import "base_codec"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+
+let CHAT_MOVES_PAGE : Int = 500
+
+struct ChatMoveRead {
+  rows : Map[String, Option[store::MovedTo]]
+  newer : Map[String, Bool]
+}
+
+fn moved_thread(value : base_codec::Json, field : String) -> Option[Int] {
+  match present::pt_u64(base_codec::json_get(value, field)) {
+    Some(n) => if n <= 2147483647.0 { Some(n.to_int()) } else { None }
+    None => None
+  }
+}
+
+/// A route names its destination by station id within the source's workspace.
+fn chat_move_of(st : String, value : base_codec::Json) -> Option[(String, Option[store::MovedTo])] {
+  let session = j_str(value, "session")
+  if session.length() == 0 {
+    return None
+  }
+  match base_codec::json_get(value, "station") {
+    Some(base_codec::Json::Null) => Some((session, None))
+    Some(base_codec::Json::Str(id)) => {
+      if id.length() == 0 || id.contains("/") {
+        return None
+      }
+      let destination = choose_scope_of(st) + "/" + id
+      if destination == st {
+        return Some((session, None))
+      }
+      Some((session, Some(store::MovedTo::{
+        station: destination,
+        thread: moved_thread(value, "thread"),
+        there: moved_thread(value, "there"),
+        at: j_opt_u64(value, "at"),
+        came: false,
+      })))
+    }
+    _ => None
+  }
+}
+
+fn note_chat_move_read(reads : Map[String, ChatMoveRead], st : String, session : String) -> Unit {
+  match reads.get(st) {
+    Some(read) => read.newer.set(session, true)
+    None => ()
+  }
+}
+
+fn ClientCore::chat_move_told(self : ClientCore, st : String, value : base_codec::Json) -> Unit {
+  match chat_move_of(st, value) {
+    Some((session, dest)) => {
+      note_chat_move_read(self.chat_move_reads, st, session)
+      self.chat_move_changed(st, session, dest, moved_thread(value, "priorThread"))
+      self.refresh_chat_moves(st)
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::read_chat_moves(self : ClientCore, st : String) -> Unit {
+  let read = ChatMoveRead::{ rows: Map::new(), newer: Map::new() }
+  self.chat_move_reads.set(st, read)
+  self.read_chat_move_page(st, read, "")
+}
+
+fn ClientCore::read_chat_move_page(self : ClientCore, st : String, read : ChatMoveRead, after : String) -> Unit {
+  let current = fn() -> Bool {
+    match self.chat_move_reads.get(st) {
+      Some(active) => physical_equal(active, read)
+      None => false
+    }
+  }
+  let finish = fn() -> Unit {
+    if current() {
+      self.chat_move_reads.remove(st)
+    }
+  }
+  let path = "/moved?after=" + encode_uri_component(after) + "&limit=" + CHAT_MOVES_PAGE.to_string()
+  let sent = self.station_get_k(st, path, "chat-moves", fn(got : StationGot) -> Unit {
+    if !current() {
+      return
+    }
+    let answer = match got {
+      StationGot::Answered(status, body) if status >= 200 && status < 300 => body
+      _ => { finish(); return }
+    }
+    let page = match base_codec::json_get(answer, "moved") {
+      Some(base_codec::Json::Arr(xs)) => xs
+      _ => { finish(); return }
+    }
+    let server_complete = match base_codec::json_get(answer, "complete") {
+      Some(base_codec::Json::Bool(true)) => true
+      _ => false
+    }
+    let mut last = after
+    for entry in page {
+      match chat_move_of(st, entry) {
+        Some((session, dest)) if session > last => {
+          read.rows.set(session, dest)
+          last = session
+        }
+        _ => { finish(); return }
+      }
+    }
+    if page.length() > 0 && !server_complete {
+      self.read_chat_move_page(st, read, last)
+      return
+    }
+    finish()
+    self.reconcile_chat_moves(st, read, server_complete)
+  }, on_drop=finish, may=current)
+  if !sent {
+    finish()
+  }
+}
+
+fn ClientCore::reconcile_chat_moves(self : ClientCore, st : String, read : ChatMoveRead, server_complete : Bool) -> Unit {
+  let mut changed = false
+  for session in read.rows.keys() {
+    if !read.newer.contains(session) {
+      changed = self.keep_chat_move(st, session, read.rows.get(session).unwrap_or(None)) || changed
+    }
+  }
+  if server_complete {
+    let held = match store::list_moved_from_stations(self.db, [st]) {
+      sql::SqlResult::Ok(xs) => xs
+      sql::SqlResult::Err(_) => {
+        if changed {
+          self.refresh_chat_moves(st)
+        }
+        return
+      }
+    }
+    for item in held {
+      let (_, session) = item
+      if read.rows.contains(session) || read.newer.contains(session) {
+        continue
+      }
+      match store::get_moved(self.db, st, session) {
+        // The receiving station still supplies this direction through its shared row.
+        sql::SqlResult::Ok(Some(dest)) if dest.came =>
+        if self.chat_move_still_named(st, dest.station, session) { continue }
+        sql::SqlResult::Err(_) => continue
+        _ => ()
+      }
+      changed = self.keep_chat_move(st, session, None) || changed
+    }
+  }
+  if changed {
+    self.refresh_chat_moves(st)
+  }
+}
+
+fn ClientCore::keep_chat_move(self : ClientCore, st : String, session : String, dest : Option[store::MovedTo]) -> Bool {
+  let prior = store::get_moved(self.db, st, session)
+  match store::put_moved(self.db, st, session, dest) {
+    sql::SqlResult::Ok(changed) => {
+      if changed {
+        self.rows_memo.invalidate_station(st)
+        let thread = match prior { sql::SqlResult::Ok(Some(value)) => value.thread; _ => None }
+        self.chat_move_changed(st, session, dest, thread)
+      }
+      changed
+    }
+    sql::SqlResult::Err(_) => false
+  }
+}
+
+fn ClientCore::refresh_chat_moves(self : ClientCore, st : String) -> Unit {
+  self.outbox.tell(CoreEvent::ChatsChanged(st, []))
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+    t.name == "chats" || (topic_text(t, "station") == st && (t.name == "chat" || t.name == "chatRow" || t.name == "chatWatch"))
+  })
+}
+
+/// Aim any call's params where its moved chat now lives (`views/moved.ts` `aimed`):
+/// by `(station, thread)` -> `(dest.station, dest.thread)`; otherwise by `"session"`, `"chat"`, or
+/// (only when recorded in `moved`) `"key"` -> `dest.station`.
+fn ClientCore::aim_moved_call(self : ClientCore, params : base_codec::Json) -> base_codec::Json {
+  let st = match cj_string(params, "station") {
+    Some(s) if s.length() > 0 => s
+    _ => return params
+  }
+  if !self.can_read_station(st) {
+    return params
+  }
+  match moved_thread(params, "thread") {
+    Some(th) => {
+      let (where_now, there, _) = self.resolve_moved_chat_target(st, Some(th), cj_string(params, "session"))
+      if where_now == st || !self.can_read_station(where_now) {
+        return params
+      }
+      match there {
+        Some(n) => j_set_field(j_set_field(params, "station", base_codec::json_str(where_now)), "thread", base_codec::json_int(n))
+        None => params
+      }
+    }
+    None => {
+      for field in ["session", "chat", "key"] {
+        let session = match cj_string(params, field) {
+          Some(s) if s.length() > 0 => s
+          _ => continue
+        }
+        if field == "key" {
+          match store::get_moved(self.db, st, session) {
+            sql::SqlResult::Ok(Some(_)) => ()
+            _ => continue
+          }
+        }
+        let (where_now, _, _) = self.resolve_moved_chat_target(st, None, Some(session))
+        if where_now != st && self.can_read_station(where_now) {
+          return j_set_field(params, "station", base_codec::json_str(where_now))
+        }
+      }
+      params
+    }
+  }
+}
+
+fn ClientCore::chat_move_changed(self : ClientCore, st : String, session : String, dest : Option[store::MovedTo], prior_thread : Option[Int], batch : Option[(String, Option[Int], Bool) -> Unit] = None) -> Unit {
+  match dest {
+    Some(to) =>
+    match store::resolve_chat_now(self.db, st, session) {
+      sql::SqlResult::Ok(Some(target)) if self.station_read_open(target.station) => {
+        self.client_reports.send_moved(st, session, to.thread, target, self.rt.now())
+        if self.write_refused(target.station).is_none() {
+          let _ = self.local_outbox.move_chat_work(self.rt, st, session, to.thread, target)
+        }
+        let source_open = match to.thread {
+          Some(n) => self.has_open_chat_sub_for_thread(st, n)
+          None => false
+        }
+        match batch {
+          Some(came) => {
+            let draft = self.composers.move_draft(st, target.station, session)
+            came(target.station, target.thread, draft)
+            self.read_open_returned_chat(target.station, target.thread, source_open)
+          }
+          None => {
+            self.chat_back_at(target.station, session, target.thread, source_open=source_open)
+            if self.composers.move_draft(st, target.station, session) {
+              self.outbox.tell(CoreEvent::OverlayApplied(st, session, "draft"))
+            }
+            self.outbox.tell(CoreEvent::ChatsChanged(target.station, [session]))
+          }
+        }
+      }
+      _ => ()
+    }
+    None => {
+      self.chat_back_at(st, session, prior_thread)
+      match self.station_sync(st) {
+        Some(sy) => self.schedule_marks_read(st, sy, [], [], true, at_once=true)
+        None => ()
+      }
+    }
+  }
+}
+
+fn ClientCore::chat_back_at(self : ClientCore, st : String, session : String, thread : Option[Int], source_open : Bool = false) -> Unit {
+  let threads = match thread { Some(n) => [n]; None => [] }
+  self.handle_chat_peek_sse_invalidate(st, [session], threads, false)
+  self.read_open_returned_chat(st, thread, source_open)
+}
+
+fn ClientCore::read_open_returned_chat(self : ClientCore, st : String, thread : Option[Int], source_open : Bool) -> Unit {
+  match thread {
+    Some(n) if source_open || self.has_open_chat_sub_for_thread(st, n) => self.read_returned_chat(st, n)
+    _ => ()
+  }
+}
+
+/// Apply the Station SSE move before advancing the same transaction's event cursor.
+fn StationEvents::keep_moved_event(self : StationEvents, b : sql::Burst, payload : base_codec::Json) -> sql::SqlResult[Option[base_codec::Json]] {
+  let (session, dest) = match chat_move_of(self.station, payload) {
+    Some(moved) => moved
+    None => return sql::SqlResult::Ok(None)
+  }
+  let prior_thread = match store::get_moved(self.db, self.station, session) {
+    sql::SqlResult::Ok(Some(value)) => value.thread
+    sql::SqlResult::Ok(None) => None
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+  }
+  match store::put_moved_in_burst(b, self.station, session, dest) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => {
+      self.rows_told_untracked = true
+      let thread = match prior_thread { Some(th) => base_codec::json_int(th); None => base_codec::Json::Null }
+      sql::SqlResult::Ok(Some(j_set_field(payload, "priorThread", thread)))
+    }
+  }
+}
+
+fn ClientCore::read_returned_chat(self : ClientCore, st : String, thread : Int) -> Unit {
+  if !self.station_read_open(st) {
+    return
+  }
+  let path = "/threads/" + thread.to_string()
+  let _ = self.station_get_k(st, path, "returned-chat", fn(got : StationGot) -> Unit {
+    match got {
+      StationGot::Answered(200, summary) => {
+        let _ = sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+          put_thread_in_burst(b, st, summary, None)
+        })
+        let latest = store::history_thread_last(self.db, st, thread)
+        let read = if latest > ENTRIES_PAGE { TRead::Range(latest - ENTRIES_PAGE + 1, latest, false) } else { TRead::Latest }
+        self.read_entries_page_k(st, thread, entries_path(thread, read), fn(_ : Result[Unit, protocol::CoreError]) -> Unit {})
+      }
+      _ => ()
+    }
+  })
+}
+
+fn short_station_id(st : String) -> String {
+  let ws = choose_scope_of(st)
+  if ws.length() > 0 { st.slice(ws.length() + 1, st.length()) } else { st }
+}
+
+fn ClientCore::chat_move_still_named(self : ClientCore, st : String, dest : String, session : String) -> Bool {
+  let origin = short_station_id(st)
+  match store::session_summary(self.db, dest, session) {
+    Some(summary) if j_str(summary, "from") == origin => return true
+    _ => ()
+  }
+  match store::get_chat_by_session(self.db, dest, session) {
+    sql::SqlResult::Ok(Some(row)) => {
+      match base_codec::json_parse(row.json) {
+        base_codec::JsonParseResult::Ok(value) => j_str(value, "from") == origin
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn ClientCore::incoming_chat_move(self : ClientCore, dest : String, session : String, there : Option[Int], from : String) -> sql::SqlResult[Option[(String, store::MovedTo)]] {
+  let workspace = choose_scope_of(dest)
+  if workspace.length() == 0 || session.length() == 0 || from.length() == 0 || from.contains("/") {
+    return sql::SqlResult::Ok(None)
+  }
+  let origin = workspace + "/" + from
+  if origin == dest || !self.station_read_open(origin) {
+    return sql::SqlResult::Ok(None)
+  }
+  let known_thread = match store::get_moved(self.db, origin, session) {
+    sql::SqlResult::Ok(Some(known)) if known.came && known.station == dest && known.there.is_none() && there.is_some() => known.thread
+    sql::SqlResult::Ok(Some(_)) => return sql::SqlResult::Ok(None)
+    sql::SqlResult::Ok(None) => None
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+  }
+  let thread = match known_thread {
+    Some(_) => known_thread
+    None => match store::chat_thread_for_move(self.db, origin, session) {
+      sql::SqlResult::Ok(value) => value
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    }
+  }
+  sql::SqlResult::Ok(Some((origin, store::MovedTo::{ station: dest, thread, there, at: None, came: true })))
+}
+
+fn ClientCore::note_chat_move_came(self : ClientCore, origin : String, session : String) -> Unit {
+  self.rows_memo.invalidate_station(origin)
+  match self.chat_move_reads.get(origin) {
+    Some(read) if !read.rows.contains(session) => read.newer.set(session, true)
+    _ => ()
+  }
+}
+
+fn ClientCore::chat_move_came(self : ClientCore, dest : String, session : String, there : Option[Int], from : String) -> Unit {
+  match self.incoming_chat_move(dest, session, there, from) {
+    sql::SqlResult::Ok(Some((origin, to))) =>
+    if self.keep_chat_move(origin, session, Some(to)) {
+      self.note_chat_move_came(origin, session)
+      self.refresh_chat_moves(origin)
+    }
+    _ => ()
+  }
+}
+
+fn ClientCore::chat_moves_rows(self : ClientCore, dest : String, rows : Array[RowTold]) -> Unit {
+  for change in rows {
+    let row = match change.after { Some(value) => value; None => continue }
+    let session = j_str(row, "session")
+    if session.length() == 0 {
+      continue
+    }
+    let there = moved_thread(row, "thread")
+    let from = j_str(row, "from")
+    if from.length() > 0 {
+      self.chat_move_came(dest, session, there, from)
+    } else {
+      let old_thread = match change.before { Some(value) => moved_thread(value, "thread"); None => None }
+      if change.before.is_none() || old_thread != there {
+        match store::session_summary(self.db, dest, session) {
+          Some(summary) => self.chat_move_came(dest, session, there, j_str(summary, "from"))
+          None => ()
+        }
+      }
+    }
+  }
+}
+
+/// Commit the summaries, their incoming routes, and removal of the stale source rows together.
+fn ClientCore::keep_session_list(self : ClientCore, dest : String, list : Array[base_codec::Json]) -> Bool {
+  let changes : Array[(String, String, store::MovedTo)] = []
+  let saved = sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    match store::sessions_put_in_burst(b, dest, list) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    for summary in list {
+      let from = match j_opt_str(summary, "from") { Some(s) => s; None => continue }
+      let session = j_str(summary, "key")
+      let row = match store::get_chat_by_session(self.db, dest, session) {
+        sql::SqlResult::Ok(Some(row)) => row
+        sql::SqlResult::Ok(None) => continue
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      }
+      let value = match base_codec::json_parse(row.json) {
+        base_codec::JsonParseResult::Ok(value) => value
+        _ => continue
+      }
+      match self.incoming_chat_move(dest, session, moved_thread(value, "thread"), j_str(value, "from", fallback=from)) {
+        sql::SqlResult::Ok(Some((origin, to))) =>
+        match store::put_moved_in_burst(b, origin, session, Some(to)) {
+          sql::SqlResult::Ok(true) => changes.push((origin, session, to))
+          sql::SqlResult::Ok(false) => ()
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        }
+        sql::SqlResult::Ok(None) => ()
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      }
+    }
+    sql::SqlResult::Ok(())
+  })
+  if saved is sql::SqlResult::Err(_) {
+    return false
+  }
+  self.finish_incoming_chat_moves(changes)
+  true
+}
+
+fn ClientCore::finish_incoming_chat_moves(self : ClientCore, changes : Array[(String, String, store::MovedTo)]) -> Unit {
+  if changes.length() == 0 {
+    return
+  }
+  let affected : Map[String, Array[String]] = Map::new()
+  let peeks : Map[String, (Array[String], Array[Int])] = Map::new()
+  let drafts : Map[String, String] = Map::new()
+  for change in changes {
+    let (origin, session, to) = change
+    if !affected.contains(origin) {
+      affected.set(origin, [])
+    }
+    self.note_chat_move_came(origin, session)
+    self.chat_move_changed(origin, session, Some(to), None, batch=Some(fn(target : String, thread : Option[Int], draft : Bool) -> Unit {
+      if draft {
+        drafts.set(origin, session)
+      }
+      let (keys, threads) = peeks.get(target).unwrap_or(([], []))
+      keys.push(session)
+      match thread { Some(n) => threads.push(n); None => () }
+      peeks.set(target, (keys, threads))
+    }))
+  }
+  for station in peeks.keys() {
+    let (keys, threads) = peeks.get(station).unwrap_or(([], []))
+    self.handle_chat_peek_sse_invalidate(station, keys, threads, false)
+    if !affected.contains(station) {
+      affected.set(station, keys)
+    }
+  }
+  for station in drafts.keys() {
+    self.outbox.tell(CoreEvent::OverlayApplied(station, drafts.get(station).unwrap_or(""), "draft"))
+  }
+  for station in affected.keys() {
+    self.outbox.tell(CoreEvent::ChatsChanged(station, affected.get(station).unwrap_or([])))
+  }
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+    t.name == "chats" || ((t.name == "chat" || t.name == "chatRow") && affected.contains(topic_text(t, "station")))
+  })
+}
+
+fn ClientCore::chat_move_summary(self : ClientCore, dest : String, summary : base_codec::Json) -> Unit {
+  let session = j_str(summary, "key")
+  match store::get_chat_by_session(self.db, dest, session) {
+    sql::SqlResult::Ok(Some(row)) =>
+    match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(value) => self.chat_move_came(dest, session, moved_thread(value, "thread"), j_str(value, "from", fallback=j_str(summary, "from")))
+      _ => ()
+    }
+    _ => ()
+  }
+}

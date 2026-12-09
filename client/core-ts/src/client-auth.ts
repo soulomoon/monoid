@@ -10,6 +10,7 @@ export class ClientAuthTracker {
   #vaultGlobal = 1;
   readonly #scopes = new Map<string, number>();
   readonly #vaults = new Map<string, number>();
+  readonly #vaultsAll = new Map<string, number>();
   readonly #waiters: (() => void)[] = [];
 
   get conn(): number {
@@ -65,6 +66,11 @@ export class ClientAuthTracker {
         for (const [k, v] of Object.entries(auth.vaults!)) {
           if (typeof v === "number" && v > (this.#vaults.get(k) ?? 0)) this.#vaults.set(k, v);
         }
+        if (typeof auth.vaultsAll === "object" && auth.vaultsAll !== null) {
+          for (const [k, v] of Object.entries(auth.vaultsAll)) {
+            if (typeof v === "number" && v > (this.#vaultsAll.get(k) ?? 0)) this.#vaultsAll.set(k, v);
+          }
+        }
       } else {
         this.#global = snapGlobal;
         this.#vaultGlobal = snapVaultGlobal;
@@ -73,8 +79,14 @@ export class ClientAuthTracker {
           if (typeof v === "number") this.#scopes.set(k, v);
         }
         this.#vaults.clear();
+        this.#vaultsAll.clear();
         for (const [k, v] of Object.entries(auth.vaults!)) {
           if (typeof v === "number") this.#vaults.set(k, v);
+        }
+        if (typeof auth.vaultsAll === "object" && auth.vaultsAll !== null) {
+          for (const [k, v] of Object.entries(auth.vaultsAll)) {
+            if (typeof v === "number") this.#vaultsAll.set(k, v);
+          }
         }
       }
       if (this.#waiters.length > 0) {
@@ -150,7 +162,11 @@ export class ClientAuthTracker {
       const vault = p && typeof p.vault === "string" && p.vault !== "" ? p.vault : undefined;
       if (vault !== undefined) auth.vault = vault;
       const vKey = ws !== undefined && vault !== undefined ? `${ws}/${vault}` : ws;
-      auth.vaultGen = Math.max(this.#vaultGlobal, vKey !== undefined ? (this.#vaults.get(vKey) ?? 0) : 0);
+      auth.vaultGen = Math.max(
+        this.#vaultGlobal,
+        ws !== undefined ? (this.#vaultsAll.get(ws) ?? 0) : 0,
+        vKey !== undefined ? (this.#vaults.get(vKey) ?? 0) : 0,
+      );
     }
     return auth;
   }

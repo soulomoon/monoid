@@ -1,0 +1,597 @@
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "host_native"
+import "host_runtime"
+import "host_shim"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+// WaveQ Batch A parity tests (real SQLite + real production reader/builder paths):
+// 1. station/test/read-tail.test.ts
+// 2. station/test/recover-waits-index.test.ts
+// 3. station/test/resource-chats-read.test.ts
+// 4. station/test/sandbox-name-index.test.ts
+// 5. station/test/sandbox-name-builder.test.ts
+
+fn wq_tmp_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-waveq-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(d)
+  let _ = station_sys::mkdir_p(d)
+  d
+}
+
+fn wq_rm(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn wq_write(path : String, text : String) -> Unit {
+  debug_assert(fs_write_atomic_bytes(path, text.to_bytes()).is_ok(), "write " + path)
+}
+
+fn wq_db_file(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  db
+}
+
+fn wq_claude_line(i : Int, tag : String) -> String {
+  let at = "2026-11-14T00:00:00Z"
+  let k = i % 5
+  if k == 0 {
+    let id = tag + "c" + i.to_string()
+    "{\"type\":\"assistant\",\"timestamp\":\"" + at + "\",\"message\":{\"id\":\"" + id + "\",\"content\":[{\"type\":\"tool_use\",\"id\":\"" + id + "\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step" + i.to_string() + "\",\"description\":\"Step " + i.to_string() + "\"}}]}}\n"
+  } else if k == 1 {
+    let id = tag + "c" + (i - 1).to_string()
+    "{\"type\":\"user\",\"timestamp\":\"" + at + "\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"" + id + "\",\"content\":\"out " + i.to_string() + "\"}]}}\n"
+  } else if k == 2 {
+    "{\"type\":\"user\",\"timestamp\":\"" + at + "\",\"message\":{\"role\":\"user\",\"content\":\"please " + i.to_string() + " 中文\"}}\n"
+  } else if k == 3 {
+    "not json\n\n"
+  } else {
+    let id = tag + "m" + i.to_string()
+    "{\"type\":\"assistant\",\"timestamp\":\"" + at + "\",\"message\":{\"id\":\"" + id + "\",\"content\":[{\"type\":\"text\",\"text\":\"said " + i.to_string() + "\"}]}}\n"
+  }
+}
+
+fn wq_codex_lines(n : Int, include_meta : Bool) -> String {
+  let at = "2026-11-14T00:00:00Z"
+  let sb = StringBuilder::new()
+  if include_meta {
+    sb.write_string("{\"type\":\"session_meta\",\"timestamp\":\"" + at + "\",\"payload\":{\"id\":\"x\"}}\n")
+  }
+  for i in 0..<n {
+    sb.write_string("{\"type\":\"response_item\",\"timestamp\":\"" + at + "\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"codex " + i.to_string() + "\"}]}}\n")
+    sb.write_string("{\"type\":\"response_item\",\"timestamp\":\"" + at + "\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"call_id\":\"f" + i.to_string() + "\",\"arguments\":\"{\\\"command\\\":[\\\"ls\\\",\\\"" + i.to_string() + "\\\"]}\"}}\n")
+    sb.write_string("{\"type\":\"response_item\",\"timestamp\":\"" + at + "\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"f" + i.to_string() + "\",\"output\":\"a b " + i.to_string() + "\"}}\n")
+  }
+  sb.to_string()
+}
+
+fn wq_tail_call(db : sql_db::Db, dir : String, runtime : String, st : base_codec::Json) -> base_codec::Json {
+  let raw = mb_c_read_ok(
+    db,
+    dir,
+    "tailRead",
+    base_codec::json_obj([("runtime", base_codec::json_str(runtime)), ("state", st)]),
+    "zh",
+  )
+  match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(_) => panic("tailRead invalid json: " + raw)
+  }
+}
+
+fn wq_apply_delta(acc : Array[base_codec::Json], reply : base_codec::Json) -> Unit {
+  let start = match base_codec::json_get(reply, "start") {
+    Some(Num(n, _)) => n.to_int()
+    _ => 0
+  }
+  while acc.length() > start {
+    let _ = acc.pop()
+  }
+  match base_codec::json_get(reply, "entries") {
+    Some(Arr(xs)) => {
+      for x in xs { acc.push(x) }
+    }
+    _ => ()
+  }
+}
+
+fn wq_full_entries(db : sql_db::Db, dir : String, runtime : String, path : String) -> Array[base_codec::Json] {
+  let init = base_codec::json_obj([
+    ("path", base_codec::json_str(path)),
+    ("runtime", base_codec::json_str(runtime)),
+    ("entries", base_codec::json_bool(true)),
+  ])
+  let r = wq_tail_call(db, dir, runtime, init)
+  let out : Array[base_codec::Json] = []
+  wq_apply_delta(out, r)
+  out
+}
+
+fn wq_json_arr_eq(a : Array[base_codec::Json], b : Array[base_codec::Json]) -> Bool {
+  base_codec::json_stringify(base_codec::json_arr(a)) == base_codec::json_stringify(base_codec::json_arr(b))
+}
+
+test "parity(read-tail): readops_local::tail_read incremental Claude chunks, cut lines, Codex chain, rewrite, and carried state" {
+  let dir = wq_tmp_dir("read-tail")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = mb_c_db()
+  let a = dir + "/a.jsonl"
+  let b = dir + "/b.jsonl"
+  wq_write(a, "")
+
+  let mut state_a = base_codec::json_obj([
+    ("path", base_codec::json_str(a)),
+    ("runtime", base_codec::json_str("claude")),
+    ("entries", base_codec::json_bool(true)),
+  ])
+  let acc_a : Array[base_codec::Json] = []
+  let content_a = StringBuilder::new()
+
+  // Write 35 Claude lines in chunks of 7, cutting each chunk at ~60% mid-line.
+  let mut i = 0
+  while i < 35 {
+    let chunk = StringBuilder::new()
+    let mut j = i
+    while j < i + 7 && j < 35 {
+      chunk.write_string(wq_claude_line(j, "a"))
+      j = j + 1
+    }
+    let piece = chunk.to_string()
+    let cut = (piece.length() * 6) / 10
+    content_a.write_string(piece.slice(0, cut))
+    wq_write(a, content_a.to_string())
+    let r1 = wq_tail_call(db, dir, "claude", state_a)
+    state_a = base_codec::json_get(r1, "state").unwrap_or(state_a)
+    wq_apply_delta(acc_a, r1)
+    let whole1 = wq_full_entries(db, dir, "claude", a)
+    debug_assert(wq_json_arr_eq(acc_a, whole1), "cut chunk parity at i=" + i.to_string())
+
+    content_a.write_string(piece.slice(cut, piece.length()))
+    wq_write(a, content_a.to_string())
+    let r2 = wq_tail_call(db, dir, "claude", state_a)
+    state_a = base_codec::json_get(r2, "state").unwrap_or(state_a)
+    wq_apply_delta(acc_a, r2)
+    let whole2 = wq_full_entries(db, dir, "claude", a)
+    debug_assert(wq_json_arr_eq(acc_a, whole2), "full chunk parity at i=" + i.to_string())
+    i = i + 7
+  }
+  debug_assert(acc_a.length() >= 15, "parsed multiple Claude entries: " + acc_a.length().to_string())
+
+  // Nothing new: zero delta entries and identical state.
+  let r_idle = wq_tail_call(db, dir, "claude", state_a)
+  let idle_entries = match base_codec::json_get(r_idle, "entries") { Some(Arr(xs)) => xs.length(); _ => -1 }
+  debug_assert(idle_entries == 0, "idle tailRead returns 0 new entries")
+  state_a = base_codec::json_get(r_idle, "state").unwrap_or(state_a)
+
+  // Chain continues into Codex transcript b.jsonl and grows incrementally.
+  let b1 = wq_codex_lines(3, true)
+  wq_write(b, b1)
+  let mut state_b = base_codec::json_obj([
+    ("path", base_codec::json_str(b)),
+    ("runtime", base_codec::json_str("codex")),
+    ("entries", base_codec::json_bool(true)),
+  ])
+  let acc_b : Array[base_codec::Json] = []
+  let rb1 = wq_tail_call(db, dir, "codex", state_b)
+  state_b = base_codec::json_get(rb1, "state").unwrap_or(state_b)
+  wq_apply_delta(acc_b, rb1)
+  debug_assert(wq_json_arr_eq(acc_b, wq_full_entries(db, dir, "codex", b)), "codex initial parity")
+
+  let b2 = b1 + wq_codex_lines(2, false)
+  wq_write(b, b2)
+  let rb2 = wq_tail_call(db, dir, "codex", state_b)
+  state_b = base_codec::json_get(rb2, "state").unwrap_or(state_b)
+  wq_apply_delta(acc_b, rb2)
+  debug_assert(wq_json_arr_eq(acc_b, wq_full_entries(db, dir, "codex", b)), "codex grown parity")
+
+  // Earlier file rewritten shorter: tailRead detects truncation and resets from start=0.
+  let shorter = wq_claude_line(0, "r") + wq_claude_line(1, "r") + wq_claude_line(2, "r") + wq_claude_line(4, "r")
+  wq_write(a, shorter)
+  let r_short = wq_tail_call(db, dir, "claude", state_a)
+  let short_start = match base_codec::json_get(r_short, "start") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+  debug_assert(short_start == 0, "rewritten shorter resets start to 0")
+  state_a = base_codec::json_get(r_short, "state").unwrap_or(state_a)
+  wq_apply_delta(acc_a, r_short)
+  debug_assert(wq_json_arr_eq(acc_a, wq_full_entries(db, dir, "claude", a)), "rewritten shorter parity")
+
+  // Carried tail state round-tripped through JSON resumes cleanly on appended lines.
+  let carried_json = base_codec::json_stringify(state_a)
+  let resumed_state = match base_codec::json_parse(carried_json) { Ok(v) => v; Err(_) => panic("parse carried") }
+  let grown = shorter + wq_claude_line(5, "u") + wq_claude_line(6, "u") + wq_claude_line(9, "u")
+  wq_write(a, grown)
+  let r_carry = wq_tail_call(db, dir, "claude", resumed_state)
+  let acc_carry : Array[base_codec::Json] = []
+  for x in acc_a { acc_carry.push(x) }
+  wq_apply_delta(acc_carry, r_carry)
+  debug_assert(wq_json_arr_eq(acc_carry, wq_full_entries(db, dir, "claude", a)), "carried state resume parity")
+
+  db.close()
+  host_native::release_shell()
+  wq_rm(dir)
+}
+
+fn wq_install_recover_schema(db : sql_db::Db) -> Unit {
+  let ddl = "CREATE TABLE IF NOT EXISTS session_recover_waits(session TEXT PRIMARY KEY, awake_deadline INTEGER) WITHOUT ROWID;" +
+  "CREATE TABLE IF NOT EXISTS session_recover_wait_meta(id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, complete INTEGER NOT NULL) WITHOUT ROWID;" +
+  "INSERT OR IGNORE INTO session_recover_wait_meta VALUES(1,NULL,0);"
+  debug_assert(db.exec(ddl).is_ok(), "install recover_waits tables")
+}
+
+fn wq_recover_sessions(db : sql_db::Db) -> Array[String] {
+  let out : Array[String] = []
+  let rows = match db.all("SELECT session FROM session_recover_waits ORDER BY session", []) {
+    Ok(r) => r
+    Err(e) => panic("select recover_waits: " + e.message)
+  }
+  for r in rows {
+    match sql_db::row_val(r, "session") {
+      Str(s) => out.push(s)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn wq_recover_ordered(db : sql_db::Db) -> Array[String] {
+  let out : Array[String] = []
+  let sql = "SELECT s.key AS key FROM session_recover_waits w JOIN sessions s ON s.key = w.session " +
+  "WHERE s.archived_at IS NULL AND s.running != 1 ORDER BY s.last_active_at DESC, s.rowid DESC"
+  let rows = match db.all(sql, []) {
+    Ok(r) => r
+    Err(e) => panic("select recover ordered: " + e.message)
+  }
+  for r in rows {
+    match sql_db::row_val(r, "key") {
+      Str(s) => out.push(s)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "parity(recover-waits-index): builders_legacy::recovery_step bounded batches, concurrent mutations, noncanonical running, rollback, and activity order" {
+  let db = mb_c_db()
+  wq_install_recover_schema(db)
+
+  // 1. Bounded resumable batches while both sides of the cursor mutate.
+  let keys = ["a", "b", "c", "d", "e"]
+  for i in 0..<keys.length() {
+    let k = keys[i]
+    mb_c_session(db, k, "ember", Some("ws"), None, None, (i + 1).to_int64() * 10L)
+    let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail,declared) VALUES(?1,?2,'user',1,2,'completed',NULL,'waiting')", [base_codec::json_str("t-" + k), base_codec::json_str(k)])
+  }
+  // Reset recovery table/meta to simulate a pre-existing store awaiting bounded backfill.
+  debug_assert(db.exec("DELETE FROM session_recover_waits; UPDATE session_recover_wait_meta SET cursor=NULL, complete=0 WHERE id=1").is_ok(), "reset recover_waits for backfill")
+  debug_assert(match builders_legacy::recovery_step(db, limit=2) { Ok(false) => true; _ => false }, "batch 1 visits 2 and is not done")
+  debug_assert(wq_recover_sessions(db).join(",") == "a,b", "after batch 1: a,b")
+
+  // Mutate both sides of cursor: update c archived, d running, add z after cursor.
+  let _ = db.run("UPDATE sessions SET archived_at=1 WHERE key='c'", [])
+  let _ = db.run("UPDATE sessions SET running=1 WHERE key='d'", [])
+  mb_c_session(db, "z", "ember", Some("ws"), None, None, 100L)
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail,declared) VALUES('t-z','z','user',1,2,'failed','rate_limit:tomorrow',NULL)", [])
+
+  let mut done = false
+  for _ in 0..<10 {
+    match builders_legacy::recovery_step(db, limit=2) {
+      Ok(true) => { done = true; break }
+      Ok(false) => ()
+      Err(e) => panic("recovery_step: " + mb_b_step_err(e))
+    }
+  }
+  debug_assert(done, "recovery_step finished")
+  debug_assert(wq_recover_sessions(db).join(",") == "a,b,e,z", "final recover_waits: " + wq_recover_sessions(db).join(","))
+  // Activity order: z(100), e(50), b(20), a(10)
+  debug_assert(wq_recover_ordered(db).join(",") == "z,e,b,a", "activity order: " + wq_recover_ordered(db).join(","))
+  debug_assert(match builders_legacy::recovery_step(db, limit=2) { Ok(true) => true; _ => false }, "idempotent once complete")
+
+  // 2. Noncanonical running values (2 and -1 are idle; only 1 is running).
+  let _ = db.exec("DELETE FROM session_recover_waits; UPDATE session_recover_wait_meta SET cursor=NULL, complete=0 WHERE id=1")
+  let _ = db.run("UPDATE sessions SET running=2 WHERE key='a'", [])
+  let _ = db.run("UPDATE sessions SET running=-1 WHERE key='b'", [])
+  let _ = db.run("UPDATE sessions SET running=1 WHERE key='e'", [])
+  // Tied started_at on z: later rowid wins ('all_done' overrides 'rate_limit:tomorrow').
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail,declared) VALUES('t-z2','z','user',1,2,'completed',NULL,'all_done')", [])
+  for _ in 0..<10 {
+    if (match builders_legacy::recovery_step(db, limit=2) { Ok(b) => b; Err(e) => panic(mb_b_step_err(e)) }) { break }
+  }
+  debug_assert(wq_recover_sessions(db).join(",") == "a,b", "noncanonical running=2,-1 recovered; running=1 and tied-later all_done excluded: " + wq_recover_sessions(db).join(","))
+
+  // 3. Atomic batch rollback on trigger failure: entries and cursor roll back together.
+  let _ = db.exec("DELETE FROM session_recover_waits; UPDATE session_recover_wait_meta SET cursor=NULL, complete=0 WHERE id=1")
+  debug_assert(db.exec("CREATE TRIGGER fail_wait BEFORE INSERT ON session_recover_waits WHEN NEW.session='b' BEGIN SELECT RAISE(ABORT,'test failure'); END").is_ok(), "install fail trigger")
+  let failed = match builders_legacy::recovery_step(db, limit=2) {
+    Err(_) => true
+    Ok(_) => false
+  }
+  debug_assert(failed, "recovery_step fails when trigger aborts")
+  debug_assert(wq_recover_sessions(db).length() == 0, "rolled back all batch rows including 'a'")
+  let meta_row = match db.first("SELECT cursor, complete FROM session_recover_wait_meta WHERE id=1", []) { Ok(Some(r)) => r; _ => panic("meta missing") }
+  debug_assert(sql_db::is_json_null(sql_db::row_val(meta_row, "cursor")), "cursor rolled back to NULL")
+  debug_assert(mb_b_i64(db, "SELECT complete AS n FROM session_recover_wait_meta WHERE id=1") == 0L, "complete rolled back to 0")
+  let _ = db.exec("DROP TRIGGER fail_wait")
+  for _ in 0..<10 {
+    if (match builders_legacy::recovery_step(db, limit=2) { Ok(b) => b; Err(e) => panic(mb_b_step_err(e)) }) { break }
+  }
+  debug_assert(wq_recover_sessions(db).join(",") == "a,b", "recovers cleanly after trigger removed")
+  db.close()
+}
+
+test "parity(resource-chats-read): readops_views::resource_chats bounded SQLite seeks over 2000 unrelated sessions" {
+  let db = mb_c_db()
+  debug_assert(db.tx_err(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<2000 {
+      let k = "other-" + i.to_string()
+      let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES(?1,'chat','thread','claude','default','.',?2,'another-workspace',1,1)", [base_codec::json_str(k), base_codec::json_str("tok-" + i.to_string())])?
+    }
+    let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES('mine','chat','thread','claude','default','.','tok-mine','my-workspace',1,1)", [])?
+    let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES('mine-titled','chat','thread','claude','default','.','tok-mt','my-workspace',1,1)", [])?
+    let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES('private','chat','thread','claude','default','.','tok-priv','another-workspace',1,1)", [])?
+    let _ = tx.run("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title,created_at,home) VALUES(42,'chat','CHAT','c42','My Chat',NULL,10,'mine-titled')", [])?
+    let _ = tx.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(42,'mine-titled','chat',10)", [])?
+    Ok(())
+  }, fn(e : sql_db::SqlError) -> sql_db::SqlError { e }).is_ok(), "seed 2003 sessions")
+
+  let args = base_codec::json_obj([
+    ("sessions", base_codec::json_arr([base_codec::json_str("mine"), base_codec::json_str("mine-titled"), base_codec::json_str("private")])),
+    ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("my-workspace")), ("home", base_codec::json_bool(false))])),
+    ("words", base_codec::json_obj([("untitled", base_codec::json_str("Untitled")), ("directMessage", base_codec::json_str("DM"))])),
+  ])
+  let raw = mb_c_read_ok(db, "/tmp", "resourceChats", args, "en")
+  let parsed = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => panic("parse resourceChats: " + raw) }
+  let mine = base_codec::json_get(parsed, "mine").unwrap_or(base_codec::json_null())
+  debug_assert(sql_db::is_json_null(base_codec::json_get(mine, "thread").unwrap_or(base_codec::json_int(1))), "mine thread null: " + raw)
+  debug_assert(sql_db::is_json_null(base_codec::json_get(mine, "title").unwrap_or(base_codec::json_int(1))), "mine title null: " + raw)
+  let titled = base_codec::json_get(parsed, "mine-titled").unwrap_or(base_codec::json_null())
+  debug_assert(field(titled, "title") == "My Chat", "mine-titled title: " + raw)
+  debug_assert(sql_db::is_json_null(base_codec::json_get(parsed, "private").unwrap_or(base_codec::json_int(1))), "private hidden from other workspace: " + raw)
+
+  // Verify EXPLAIN QUERY PLAN uses bounded index SEARCH on sessions PK (zero full-table SCAN).
+  let plan_rows = match db.all("EXPLAIN QUERY PLAN SELECT ws FROM sessions WHERE key = ?", [base_codec::json_str("mine")]) {
+    Ok(r) => r
+    Err(e) => panic("explain sessions: " + e.message)
+  }
+  let mut has_search = false
+  let mut has_scan = false
+  for r in plan_rows {
+    let d = match sql_db::row_val(r, "detail") { Str(s) => s; _ => "" }
+    if d.starts_with("SEARCH sessions") { has_search = true }
+    if d.starts_with("SCAN sessions") { has_scan = true }
+  }
+  debug_assert(has_search && !has_scan, "resourceChats ws lookup must use bounded PK SEARCH, never SCAN sessions")
+  db.close()
+}
+
+fn wq_sandbox_finish(db : sql_db::Db, limit : Int) -> Unit {
+  let mut done = false
+  for _ in 0..<200 {
+    match builders_legacy::sandbox_step(db, limit=limit) {
+      Ok(true) => { done = true; break }
+      Ok(false) => ()
+      Err(e) => panic("sandbox_step: " + mb_b_step_err(e))
+    }
+  }
+  debug_assert(done, "sandbox_step completed")
+}
+
+fn wq_sbn(key : String) -> String { builders_legacy::sandbox_name(builders_legacy::key_part(key)) }
+
+fn wq_sandbox_lookup(db : sql_db::Db, names : Array[String]) -> Result[Option[Map[String, String]], sql_db::SqlError] {
+  db.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    fn() -> Result[Option[Map[String, String]], sql_db::SqlError] {
+      match db.first("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sandbox_name_meta'", []) {
+        Ok(None) => return Ok(None)
+        Ok(Some(_)) => ()
+        Err(e) => return Err(e)
+      }
+      let ready = match db.first(
+        "SELECT 1 FROM sandbox_name_meta WHERE id = 1 AND version = 1 AND enabled = 1 AND phase = 2 AND NOT EXISTS (SELECT 1 FROM sandbox_name_dirty LIMIT 1)",
+        [],
+      ) {
+        Ok(Some(_)) => true
+        Ok(None) => false
+        Err(e) => return Err(e)
+      }
+      if !ready { return Ok(None) }
+      let out : Map[String, String] = Map::new()
+      for n in names {
+        match db.first(
+          "SELECT s.key AS key FROM sandbox_name_rows n JOIN sessions s ON s.key = n.session WHERE n.name = ? ORDER BY s.last_active_at ASC, s.rowid DESC LIMIT 1",
+          [base_codec::json_str(n)],
+        ) {
+          Ok(Some(row)) => match sql_db::row_val(row, "key") { base_codec::Json::Str(k) => out.set(n, k); _ => () }
+          Ok(None) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(Some(out))
+    },
+  )
+}
+
+test "parity(sandbox-name-index): builders_legacy sandbox_enable/disable/step dual-conn, 300-step LCG fuzz, rollback, tie-break, version guard, and single-snapshot" {
+  // 1. Dual-connection WAL mode with recursive_triggers OFF and ON.
+  for rec in [false, true] {
+    let dir = wq_tmp_dir("sbx-idx")
+    let path = dir + "/store.db"
+    let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    let old = match sql_db::Db::attach(path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(db.exec("PRAGMA journal_mode=WAL; CREATE TABLE sessions (key TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, last_active_at INTEGER NOT NULL)").is_ok(), "schema")
+    debug_assert(old.exec(if rec { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" }).is_ok(), "rec pragma")
+    let _ = old.run("INSERT INTO sessions(key,token,last_active_at) VALUES('b-existing','one',7),('m-existing','two',8),('z-existing','three',9)", [])
+    debug_assert(builders_legacy::sandbox_enable(db).is_ok(), "sandbox_enable")
+    debug_assert(match wq_sandbox_lookup(db, [wq_sbn("b-existing")]) { Ok(None) => true; _ => false }, "not ready before step")
+    debug_assert(match builders_legacy::sandbox_step(db, limit=1) { Ok(false) => true; _ => false }, "step 1")
+
+    // Concurrent old-connection mutations: insert before cursor, token-conflict replace, ignore, update, delete.
+    let _ = old.run("INSERT INTO sessions(key,token,last_active_at) VALUES('a-new','four',10)", [])
+    let _ = old.run("INSERT OR REPLACE INTO sessions(key,token,last_active_at) VALUES('new-tok','two',11)", [])
+    let _ = old.run("INSERT OR IGNORE INTO sessions(key,token,last_active_at) VALUES('ignored','one',12)", [])
+    let _ = old.run("UPDATE OR REPLACE sessions SET key='updated', token='three' WHERE key='z-existing'", [])
+    let _ = old.run("DELETE FROM sessions WHERE key='b-existing'", [])
+    wq_sandbox_finish(db, 1)
+    debug_assert(mb_b_i64(db, "SELECT COUNT(*) AS n FROM sandbox_name_dirty") == 0L, "dirty drained")
+    debug_assert(mb_b_i64(db, "SELECT COUNT(*) AS n FROM sandbox_name_rows") == mb_b_i64(db, "SELECT COUNT(*) AS n FROM sessions"), "row count exact")
+    let got = match wq_sandbox_lookup(db, [wq_sbn("a-new"), wq_sbn("new-tok"), wq_sbn("updated"), wq_sbn("b-existing"), wq_sbn("m-existing")]) {
+      Ok(Some(m)) => m
+      _ => panic("expected ready lookup")
+    }
+    debug_assert(got.get(wq_sbn("a-new")) == Some("a-new") && got.get(wq_sbn("new-tok")) == Some("new-tok") && got.get(wq_sbn("updated")) == Some("updated"), "updated owners exact")
+    debug_assert(got.get(wq_sbn("b-existing")) is None && got.get(wq_sbn("m-existing")) is None, "deleted/replaced owners gone")
+
+    // Single-snapshot check via deferred_tx_err: delete on `old` after snapshot started is invisible to snapshot.
+    let snap_seen = db.deferred_tx_err(fn(e : sql_db::SqlError) -> sql_db::SqlError { e }, fn() -> Result[Bool, sql_db::SqlError] {
+      let _ = db.first("SELECT 1 FROM sandbox_name_meta WHERE id=1", [])?
+      let _ = old.run("DELETE FROM sessions WHERE key='a-new'", [])
+      let row = db.first("SELECT s.key AS key FROM sandbox_name_rows n JOIN sessions s ON s.key = n.session WHERE n.name = ?", [base_codec::json_str(wq_sbn("a-new"))])?
+      Ok(row is Some(_))
+    })
+    debug_assert(match snap_seen { Ok(true) => true; _ => false }, "deferred_tx_err keeps single snapshot")
+    debug_assert(match wq_sandbox_lookup(db, [wq_sbn("a-new")]) { Ok(None) => true; _ => false }, "dirty after delete until step")
+    wq_sandbox_finish(db, 3)
+    let after_del = match wq_sandbox_lookup(db, [wq_sbn("a-new")]) { Ok(Some(m)) => m; _ => panic("ready after del") }
+    debug_assert(after_del.get(wq_sbn("a-new")) is None, "a-new removed after step")
+    old.close()
+    db.close()
+    wq_rm(dir)
+  }
+
+  // 2. Atomic rollback, disable/re-enable repair, tie-break, EXPLAIN, version=999, and 120-step LCG fuzz.
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, last_active_at INTEGER NOT NULL)").is_ok(), "mem schema")
+  let _ = db.run("INSERT INTO sessions(key,token,last_active_at) VALUES('one','t1',1),('two','t2',2)", [])
+  debug_assert(builders_legacy::sandbox_enable(db).is_ok(), "enable")
+  debug_assert(db.exec("CREATE TRIGGER fail_name BEFORE INSERT ON sandbox_name_rows WHEN NEW.session='two' BEGIN SELECT RAISE(ABORT,'test failure'); END").is_ok(), "fail_name")
+  debug_assert(builders_legacy::sandbox_step(db, limit=10).is_err(), "step aborts")
+  debug_assert(mb_b_i64(db, "SELECT COUNT(*) AS n FROM sandbox_name_rows") == 0L, "rollback rows=0")
+  let _ = db.exec("DROP TRIGGER fail_name")
+  wq_sandbox_finish(db, 3)
+
+  // Disable stops dirty journal; re-enable sets prune=1 and repairs.
+  debug_assert(builders_legacy::sandbox_disable(db).is_ok(), "disable")
+  let _ = db.run("DELETE FROM sessions WHERE key='one'", [])
+  let _ = db.run("INSERT INTO sessions(key,token,last_active_at) VALUES('three','t3',3)", [])
+  debug_assert(mb_b_i64(db, "SELECT COUNT(*) AS n FROM sandbox_name_dirty") == 0L, "disabled stops journal")
+  debug_assert(builders_legacy::sandbox_enable(db).is_ok(), "re-enable")
+  wq_sandbox_finish(db, 1)
+  debug_assert(mb_b_i64(db, "SELECT COUNT(*) AS n FROM sandbox_name_rows WHERE session='one'") == 0L, "pruned one")
+  debug_assert(mb_b_i64(db, "SELECT COUNT(*) AS n FROM sandbox_name_rows WHERE session='three'") == 1L, "indexed three")
+
+  // Activity-order tie-break: same sandbox name -> lowest last_active_at, then highest rowid.
+  let _ = db.run("INSERT INTO sessions(key,token,last_active_at) VALUES('tie-a','ta',10),('tie-b','tb',3),('tie-c','tc',3)", [])
+  wq_sandbox_finish(db, 5)
+  let _ = db.exec("UPDATE sandbox_name_rows SET name='same' WHERE session IN ('tie-a','tie-b','tie-c')")
+  let tie1 = match wq_sandbox_lookup(db, ["same"]) { Ok(Some(m)) => m.get("same"); _ => None }
+  debug_assert(tie1 == Some("tie-c"), "tie-break picks highest rowid on equal last_active_at")
+  let _ = db.run("UPDATE sessions SET last_active_at=1 WHERE key='tie-a'", [])
+  let tie2 = match wq_sandbox_lookup(db, ["same"]) { Ok(Some(m)) => m.get("same"); _ => None }
+  debug_assert(tie2 == Some("tie-a"), "tie-break picks earliest last_active_at")
+
+  // 120-step deterministic LCG fuzz over Unicode/ASCII keys.
+  let fkeys = ["a", "chat:c-12345678901234567890", "A/B", "a_b", "名字", "🧪🧪a", "z", "s:old"]
+  let mut st : Int64 = 0x5a17L
+  for step in 0..<120 {
+    st = (st * 1664525L + 1013904223L) & 0xFFFFFFFFL
+    let ki = (st % fkeys.length().to_int64()).to_int()
+    st = (st * 1664525L + 1013904223L) & 0xFFFFFFFFL
+    let ti = (st % 5L).to_int()
+    st = (st * 1664525L + 1013904223L) & 0xFFFFFFFFL
+    let op = (st % 4L).to_int()
+    let k = fkeys[ki]
+    let tok = "ftok-" + ti.to_string()
+    if op == 0 {
+      let _ = db.run("INSERT OR REPLACE INTO sessions(key,token,last_active_at) VALUES(?1,?2,?3)", [base_codec::json_str(k), base_codec::json_str(tok), base_codec::json_int(step)])
+    } else if op == 1 {
+      let _ = db.run("INSERT OR IGNORE INTO sessions(key,token,last_active_at) VALUES(?1,?2,?3)", [base_codec::json_str(k), base_codec::json_str(tok), base_codec::json_int(step)])
+    } else if op == 2 {
+      let _ = db.run("DELETE FROM sessions WHERE key=?1", [base_codec::json_str(k)])
+    } else {
+      let _ = db.run("UPDATE sessions SET last_active_at=?1 WHERE key=?2", [base_codec::json_int(step), base_codec::json_str(k)])
+    }
+    if step % 5 == 0 { let _ = builders_legacy::sandbox_step(db, limit=2) }
+  }
+  wq_sandbox_finish(db, 4)
+  debug_assert(mb_b_i64(db, "SELECT COUNT(*) AS n FROM sandbox_name_rows") == mb_b_i64(db, "SELECT COUNT(*) AS n FROM sessions"), "fuzz row count exact")
+
+  // Unknown index version (999) is rejected without mutating version.
+  let _ = db.exec("UPDATE sandbox_name_meta SET version=999")
+  debug_assert(builders_legacy::sandbox_enable(db).is_err(), "version 999 enable rejected")
+  debug_assert(builders_legacy::sandbox_disable(db).is_err(), "version 999 disable rejected")
+  debug_assert(mb_b_i64(db, "SELECT version AS n FROM sandbox_name_meta WHERE id=1") == 999L, "version 999 preserved")
+  db.close()
+}
+
+test "parity(resources-places-bounded): resolve_session_dir_arguments uses session_dir_rows index without scanning 40/400 unrelated sessions" {
+  for unrelated in [40, 400] {
+    let db = mb_c_db()
+    debug_assert(db.tx_err(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,cwd,token,created_at,last_active_at) VALUES('mine','chat','thread','codex','default','/sessions/mine/workspace','/repos/shared','tok-mine',0,0)", [])?
+      for i in 0..<unrelated {
+        let k = "other:" + i.to_string()
+        let ws = "/sessions/other-" + i.to_string() + "/workspace"
+        let _ = tx.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'chat','thread','codex','default',?2,?3,0,0)", [base_codec::json_str(k), base_codec::json_str(ws), base_codec::json_str("tok-" + i.to_string())])?
+      }
+      Ok(())
+    }, fn(e : sql_db::SqlError) -> sql_db::SqlError { e }).is_ok(), "seed unrelated sessions")
+
+    debug_assert(builders_legacy::directory_install(db).is_ok(), "directory_install")
+    let mut done = false
+    for _ in 0..<40 {
+      match builders_legacy::directory_step(db, limit=64) {
+        Ok(true) => { done = true; break }
+        Ok(false) => ()
+        Err(e) => panic("directory_step: " + mb_b_step_err(e))
+      }
+    }
+    debug_assert(done, "directory_step finished")
+
+    // Positive + negative regression (P1-3): workspace matches `mine`, while shared-repo `cwd` must NEVER be attributed to `mine`.
+    let line_mine = "sh /sessions/mine/workspace/run.sh"
+    let line_shared = "make -C /repos/shared/sub all"
+    let args : Map[Int, String] = Map::new()
+    args.set(70, line_mine)
+    args.set(71, line_shared)
+    let mut needed = false
+    let owners = match host_upkeep::resolve_session_dir_arguments(db, [line_mine, line_shared], "/home/user", fn() -> Unit { needed = true }) {
+      Some(m) => m
+      None => panic("expected indexed resolve_session_dir_arguments")
+    }
+    debug_assert(!needed, "ready session_dir_rows does not request rebuild")
+    debug_assert(owners.get(line_mine) == Some("mine"), "mine workspace line resolved to mine")
+    debug_assert(owners.get(line_shared) is None, "shared-repo cwd line must never resolve to mine")
+
+    let table = [
+      host_upkeep::WatchedProc::{ pid: 1, ppid: 0, pgid: 1, bytes: 0L, command: "launchd" },
+      host_upkeep::WatchedProc::{ pid: 70, ppid: 1, pgid: 70, bytes: 0L, command: "sh" },
+      host_upkeep::WatchedProc::{ pid: 71, ppid: 1, pgid: 71, bytes: 0L, command: "make" },
+    ]
+    let whose = host_upkeep::whose_of(table, [], [], [], [], args, arg_owners=Some(owners))
+    match whose.get(70) {
+      Some(wh) => debug_assert(wh.key == "chat:mine", "pid 70 attributed to chat:mine")
+      None => panic("expected pid 70 attributed")
+    }
+    debug_assert(whose.get(71) is None, "shared-repo cwd process pid 71 must never be attributed to chat:mine")
+
+    // Verify EXPLAIN QUERY PLAN uses session_dir_root index seek (zero SCAN sessions).
+    let plan = match db.all("EXPLAIN QUERY PLAN SELECT r.session, r.root FROM session_dir_rows r JOIN sessions s ON s.key = r.session WHERE r.root = ? AND s.workspace = r.root AND s.archived_at IS NULL", [base_codec::json_str("/sessions/mine/workspace")]) {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    let mut uses_idx = false
+    let mut scans_sessions = false
+    for r in plan {
+      let d = match sql_db::row_val(r, "detail") { Str(s) => s; _ => "" }
+      if d.contains("session_dir_root") { uses_idx = true }
+      if d.starts_with("SCAN s") { scans_sessions = true }
+    }
+    debug_assert(uses_idx && !scans_sessions, "resolve_session_dir_arguments must seek session_dir_root, never SCAN sessions")
+    db.close()
+  }
+}

@@ -160,6 +160,14 @@ export interface HostOf<Message> extends BaseHost {
   /// JS (`@noble/hashes/pbkdf2.js`).
   pbkdf2Sha256?(password: Uint8Array, salt: Uint8Array, iterations: number, length: number): Uint8Array | null;
 
+  /// ML-DSA-87 public key derivation from a 32-byte seed (`crypto.mldsa87Keygen`), off Hermes' JS interpreter where
+  /// pure-JS `@noble/post-quantum` keygen + sign stalls startup for ~2 s. None or null falls back to JS.
+  mldsa87Keygen?(seed: Uint8Array): Uint8Array | null;
+
+  /// ML-DSA-87 deterministic signing from a 32-byte seed (`crypto.mldsa87Sign`), off Hermes' JS interpreter.
+  /// None or null falls back to JS.
+  mldsa87Sign?(seed: Uint8Array, message: Uint8Array): Uint8Array | null;
+
   /// A zstd stream taken apart by the host, open while the scope is, where it has a way of its own (a native app's
   /// shell: libzstd). None: the core's own, fzstd, in JS. Host decompression keeps this work off the core's thread.
   unzstd?(): Effect.Effect<Unzstd, HostError, Scope.Scope>;

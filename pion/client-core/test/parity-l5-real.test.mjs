@@ -25,7 +25,7 @@ import { AccountDb } from "../../../client/core-ts/src/db/account.ts";
 import { ensureSharedSidecar } from "../../../client/core-ts/src/db/schema.ts";
 import { Runner } from "../../../client/core-ts/src/runtime.ts";
 import { TestTime } from "../../../client/core-ts/src/testing.ts";
-import { sentAs as tsSentAs } from "../../../client/core-ts/src/views/local.ts";
+import { Local as TsLocal, sentAs as tsSentAs } from "../../../client/core-ts/src/views/local.ts";
 import { bodiesOf as tsBodiesOf, byHash as tsByHash, plan as tsPlan } from "../../../client/core-ts/src/lock-statements.ts";
 
 holdLanguage();
@@ -278,6 +278,8 @@ test("Gate #3: ops.ts request(name, params) 1:1 parity (target, method, path, bo
     ["station.switchToMonoid", {}],
     ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc", messageTs: "1.2", author: "lin" }],
     ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc" }],
+    ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc", messageTs: "1.2", model: "claude-haiku-4-5", runtime: "claude" }],
+    ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc", model: "gpt-5", runtime: null }],
     ["chat.selectionIntent", { station: "ws-1/st-1", selection: "abc" }],
     ["chat.skills", { station: "ws-1/st-1", session: "s/1 x" }],
     ["chat.skills", { station: "ws-1/st-1", runtime: "claude", preset: "p 1" }],
@@ -1139,6 +1141,150 @@ test("W25b-v3 P0-1: dual-order DB open (Pion->TS and TS->Pion) with real TS Acco
   }
 });
 
+test("Gate #7d: an archive asked while its station is not reached is held (`changing`'s `held`), kept across a restart, sent once as its link comes up, its refusal told, and taken back with nothing sent; the TypeScript core keeps the same record held", async () => {
+  const stA = "ws-1/st-a";
+  const stB = "ws-1/st-b";
+  const run = async (status, undo) => {
+    const time = new TestTime();
+    const sqlObj = makeNodeSql(":memory:");
+    const acct = new AccountDb("sub-1", "p7d", sqlObj, new Runner(time.clock), makeDummyDerive());
+    acct.commitNow();
+    const res = await rpc.call("l5real.archiveHeld", { stationA: stA, stationB: stB, status, undo }, { sql: sqlObj });
+    return { res, acct };
+  };
+
+  // Held: its record says so, as the TypeScript core's Change does (station, thread, session, archived, held).
+  const done = await run(200, false);
+  assert.equal(done.res.heldAfterCall.length, 1, "one record for the archive");
+  const held = done.res.heldAfterCall[0];
+  assert.deepEqual(
+    { station: held.station, thread: held.thread, session: held.session, archived: held.archived, held: held.held },
+    { station: stB, thread: 7, session: "s-1", archived: true, held: true },
+  );
+  assert.equal(done.res.heldAfterRestart, 1, "held still once started again");
+  assert.deepEqual(done.res.requests.map((r) => [r.method, r.path]), [["POST", "/threads/7/archive"]], "sent once as its link came up");
+  assert.ok(done.res.rowsAfter.every((r) => r.held !== true), "held no more once its station archived it");
+  assert.deepEqual(done.res.failed, []);
+  done.acct.close();
+
+  // Refused as its link came up: let go of (its row back) and why told as a failed call is.
+  const refused = await run(403, false);
+  assert.deepEqual(refused.res.requests.map((r) => [r.method, r.path]), [["POST", "/threads/7/archive"]]);
+  assert.deepEqual(refused.res.rowsAfter, [], "its record gone: the row back");
+  assert.equal(refused.res.failed.length, 1, "the refusal told");
+  refused.acct.close();
+
+  // Taken back before it went: gone here alone, nothing sent as its link came up.
+  const undone = await run(200, true);
+  assert.match(String(undone.res.undoAnswer), /"ok":null/, "taken back at once");
+  assert.deepEqual(undone.res.requests, [], "nothing sent");
+  assert.deepEqual(undone.res.rowsAfter, [], "nothing held");
+  undone.acct.close();
+
+  // The TypeScript core reading the record Pion held as Pion wrote it (no `id` put in): held across its restart, and
+  // let go of by the key Pion kept it under, whether its station archives it (`stationBack`) or it is taken back.
+  const changingRows = (sqlObj) => sqlObj.all("SELECT station, id, json FROM changing ORDER BY station, id").map((r) => [r[0], r[1], JSON.parse(r[2])]);
+  const pionHeld = async () => {
+    const time = new TestTime();
+    const sqlObj = makeNodeSql(":memory:");
+    const acct = new AccountDb("sub-1", "p7d-ts", sqlObj, new Runner(time.clock), makeDummyDerive());
+    acct.commitNow();
+    const res = await rpc.call("l5real.archiveHeld", { stationA: stA, stationB: stB, status: 200, undo: false, stop: true }, { sql: sqlObj });
+    const rows = changingRows(sqlObj);
+    assert.equal(rows.length, 1, "Pion left its held record");
+    const [rowStation, rowKey, record] = rows[0];
+    assert.equal(rowStation, stB);
+    assert.equal("id" in record, false, "Pion's record names no `id`");
+    assert.equal(record.opId, rowKey, "Pion keeps it under its opId");
+    assert.deepEqual(res.heldAfterCall, [record]);
+    const data = { dbs: () => [acct], of: () => acct, putLocal: (table, station, key, value) => acct.putLocal(table, station, key, value), chatOfThread: () => undefined, chatForSession: () => undefined, conversationOf: (_station, session) => session };
+    const local = new TsLocal(data, () => 0);
+    local.opened(acct);
+    local.forgetUnansweredFor(acct);
+    acct.commitNow();
+    return { sqlObj, acct, local, rowKey };
+  };
+
+  // Its station reached (`stationBack` -> `#archiveAgain`): asked by its own thread and session, done, then settled once
+  // the station's rows change; nothing kept under any other key, the original row gone.
+  {
+    const { sqlObj, acct, local, rowKey } = await pionHeld();
+    const held = local.held(stB);
+    assert.deepEqual(held.map((c) => [c.id, c.station, c.thread, c.session, c.archived, c.held]), [[rowKey, stB, 7, "s-1", true, true]], "the TypeScript core holds it by Pion's key");
+    assert.equal(local.archivedChanging(stB, 7, "s-1"), true, "its row out of the lists meanwhile");
+    local.changed(held[0].id, true, 1);
+    acct.commitNow();
+    assert.deepEqual(changingRows(sqlObj).map(([st, id, j]) => [st, id, j.done, j.held]), [[stB, rowKey, { rev: 1 }, undefined]], "done, kept under the same key");
+    local.settle(stB, 2);
+    acct.commitNow();
+    assert.deepEqual(changingRows(sqlObj), [], "settled: Pion's row gone, nothing left under another key");
+    assert.deepEqual(local.held(stB), []);
+    acct.close();
+  }
+
+  // Taken back before it went (`unhold`): Pion's row gone at once, nothing sent.
+  {
+    const { sqlObj, acct, local } = await pionHeld();
+    assert.equal(local.unhold(stB, 7, "s-1", () => false), true, "taken back here alone");
+    acct.commitNow();
+    assert.deepEqual(changingRows(sqlObj), [], "Pion's row gone");
+    assert.deepEqual(local.held(stB), []);
+    assert.equal(local.archivedChanging(stB, 7, "s-1"), null, "its row back");
+    acct.close();
+  }
+
+  // Refused as its station is reached: let go of by Pion's key too.
+  {
+    const { sqlObj, acct, local } = await pionHeld();
+    local.changed(local.held(stB)[0].id, false, 1);
+    acct.commitNow();
+    assert.deepEqual(changingRows(sqlObj), [], "refused: Pion's row gone");
+    acct.close();
+  }
+});
+
+test("Gate #7e: an archive the TypeScript core held (its record with no `method` or `path`) is held by Pion as it starts, sent once as its station's link comes up and let go of; taken back before it went, gone with nothing sent", async () => {
+  const stA = "ws-1/st-a";
+  const stB = "ws-1/st-b";
+  const run = async (status, undo) => {
+    const time = new TestTime();
+    const sqlObj = makeNodeSql(":memory:");
+    const acct = new AccountDb("sub-1", "p7e", sqlObj, new Runner(time.clock), makeDummyDerive());
+    acct.commitNow();
+    // The TypeScript core archives s-1 (thread 7) while st-b is not reached: held (local.ts `changing`, `hold`).
+    const data = { dbs: () => [acct], of: () => acct, putLocal: (table, station, key, value) => acct.putLocal(table, station, key, value), chatOfThread: () => undefined, chatForSession: () => undefined, conversationOf: (_station, session) => session };
+    const local = new TsLocal(data, () => 0);
+    local.opened(acct);
+    const id = local.changing(stB, 7, "s-1", {}, true);
+    local.hold(id);
+    acct.commitNow();
+    const kept = sqlObj.all("SELECT id, json FROM changing WHERE station = ?", [stB]).map((r) => [r[0], JSON.parse(r[1])]);
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0][1].held, true);
+    assert.equal("method" in kept[0][1] || "path" in kept[0][1], false, "the TypeScript core's record names no request");
+    const res = await rpc.call("l5real.archiveHeld", { stationA: stA, stationB: stB, status, undo, tsHeld: true }, { sql: sqlObj });
+    acct.close();
+    return { res, id };
+  };
+
+  const done = await run(200, false);
+  assert.equal(done.res.heldAfterRestart, 1, "Pion holds it as it starts (its row kept out of the lists)");
+  assert.deepEqual(done.res.heldOverlays, [{ kind: "chat.archive", method: "POST", path: "/threads/7/archive", session: "s-1", thread: 7 }]);
+  assert.deepEqual(done.res.requests.map((r) => [r.method, r.path]), [["POST", "/threads/7/archive"]], "sent once as its link came up");
+  assert.ok(done.res.rowsAfter.every((r) => r.held !== true), "held no more once its station archived it");
+  assert.deepEqual(done.res.failed, []);
+
+  const refused = await run(403, false);
+  assert.deepEqual(refused.res.requests.map((r) => [r.method, r.path]), [["POST", "/threads/7/archive"]]);
+  assert.deepEqual(refused.res.rowsAfter, [], "refused: its record gone, the row back");
+  assert.equal(refused.res.failed.length, 1, "the refusal told");
+
+  const undone = await run(200, true);
+  assert.match(String(undone.res.undoAnswer), /"ok":null/, "taken back at once");
+  assert.deepEqual(undone.res.requests, [], "nothing sent");
+  assert.deepEqual(undone.res.rowsAfter, [], "the TypeScript core's row gone");
+});
+
 test("W25b-v3 P0-2: unregistered Station B NEVER leaks HTTP to default Station A, queues in B outbox, and flushes to B once registered", async () => {
   const stA = "ws-1/st-a";
   const stB = "ws-1/st-b";
@@ -1325,5 +1471,280 @@ test("Moved writes: a statement planned and made by Pion is the TypeScript core'
     }
   } finally {
     for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(dbPath + suffix, { force: true });
+  }
+});
+
+function sharedFixture(id, thread, lastActiveAt) {
+  return {
+    id, thread, session: id, lastActiveAt, digest: `digest-${id}`,
+    named: { thread: { surface: "chat", title: id } },
+    said: { n: 5, other: 5, author: "local", authorKind: "person" },
+    last: { seq: 5, author: "local", authorKind: "person", quotedOnly: true },
+    mineOf: [{ id: "viewer@example.com", email: "viewer@example.com" }],
+    answeredBy: [{ seq: 1, by: { id: "viewer@example.com", email: "viewer@example.com" } }],
+  };
+}
+
+const sharedMarks = (reads, extra = {}) => ({ reads, pins: {}, hidden: [], muted: [], kept: [], dismissed: [], selves: [], ...extra });
+
+test("shared SQLite: cold whole marks read only a changed chat by its index at 1× and 3×", async () => {
+  for (const size of [12, 36]) {
+    const sql = makeNodeSql();
+    try {
+      const station = "ws/st";
+      const request = { station, workspace: "ws", viewerEmail: "viewer@example.com" };
+      const rows = Array.from({ length: size }, (_, i) => sharedFixture(`row-${i}`, 100 + i, i + 1));
+      const reads = Object.fromEntries(rows.map((r) => [r.thread, 1]));
+      await rpc.call("l5real.sseApply", { ...request, openAccount: true, marks: sharedMarks(reads), snapshot: rows }, { sql });
+      let chatJson = 0;
+      let wholeQueries = 0;
+      const counted = {
+        ...sql,
+        all(stmt, params) {
+          const records = sql.all(stmt, params);
+          if (/\bselect\b.*\bjson\b.*\b(?:join|from) chat\b/i.test(stmt)) {
+            chatJson += records.length;
+            if (stmt.includes("FROM shared_sidecar s CROSS JOIN chat")) wholeQueries++;
+          }
+          return records;
+        },
+      };
+      await rpc.call("l5real.sseApply", { ...request, marks: sharedMarks(reads) }, { sql: counted });
+      assert.equal(chatJson, 0, `unchanged marks at ${size} chats`);
+      await rpc.call("l5real.sseApply", { ...request, marks: sharedMarks({ ...reads, 103: 5 }) }, { sql: counted });
+      assert.equal(chatJson, 1, `one changed read mark at ${size} chats`);
+      assert.equal(wholeQueries, 0);
+      assert.deepEqual(sql.all("SELECT unread FROM chat WHERE station = ? AND thread IN (103,104) ORDER BY thread", [station]), [[0], [1]]);
+    } finally {
+      sql.close();
+    }
+  }
+});
+
+test("shared SQLite: whole marks preserve the derived row and its kept projection", async () => {
+  const sql = makeNodeSql();
+  try {
+    const station = "ws/st";
+    const request = { station, workspace: "ws", viewerEmail: "viewer@example.com", openAccount: true };
+    const reads = { 17: 1 };
+    await rpc.call("l5real.sseApply", { ...request, marks: sharedMarks(reads), snapshot: [sharedFixture("row", 17, 1000)] }, { sql });
+    const key = "pion/3/en/" + JSON.stringify({ multi: false, thread: 17, me: request.viewerEmail, online: true, name: "Station" });
+    sql.run("INSERT INTO chat_row (station, id, key, whole, sent) VALUES (?, 'row', ?, '{}', '{}')", [station, key]);
+    const readRow = () => sql.all("SELECT made, hidden, json_extract(json, '$.muted') FROM chat WHERE station = ? AND id = 'row'", [station]);
+    assert.deepEqual(readRow(), [[3, 0, 0]]);
+    const marks = sharedMarks(reads, { hidden: [17], muted: [17] });
+    await rpc.call("l5real.sseApply", { ...request, marks }, { sql });
+    assert.deepEqual(readRow(), [[-3, 1, 1]], "whole marks preserve the derived row");
+    const readCache = () => sql.all("SELECT key, whole, sent FROM chat_row WHERE station = ? AND id = 'row'", [station]);
+    const cached = readCache();
+    assert.equal(cached.length, 1, "the kept projection survives whole marks");
+    assert.equal(cached[0][0], key);
+    assert.equal(JSON.parse(cached[0][1]).archived, false);
+    assert.equal(JSON.parse(cached[0][2]).id, "row");
+    await rpc.call("l5real.sseApply", { ...request, marks }, { sql });
+    assert.deepEqual(readRow(), [[-3, 1, 1]]);
+    assert.deepEqual(readCache(), cached, "repeating the same marks keeps the cached projection");
+  } finally {
+    sql.close();
+  }
+});
+
+test("shared SQLite: minimal sidecars and an interrupted delta leave chat, sidecar, metadata and marks together", async () => {
+  const sql = makeNodeSql();
+  try {
+    const station = "ws/st";
+    const request = { station, workspace: "ws", viewerEmail: "viewer@example.com" };
+    const beforeRow = sharedFixture("before", 10, 100);
+    const afterRow = sharedFixture("after", 11, 200);
+    await rpc.call("l5real.sseApply", { ...request, openAccount: true, marks: sharedMarks({ 10: 1 }), snapshot: [beforeRow] }, { sql });
+    assert.deepEqual(sql.all("PRAGMA table_info(shared_sidecar)").map((r) => r[1]), ["station", "id", "digest", "said", "named", "quoted_only", "local_admin"]);
+    const sidecars = sql.all("SELECT id, digest, said, named, quoted_only, local_admin FROM shared_sidecar WHERE station = ?", [station]);
+    assert.equal(sidecars.length, 1);
+    assert.deepEqual([sidecars[0][0], sidecars[0][1], sidecars[0][4], sidecars[0][5]], ["before", "digest-before", 1, 1]);
+    assert.doesNotMatch(JSON.stringify(sidecars), /mineOf|answeredBy/);
+    const dump = () => [
+      sql.all("SELECT * FROM chat WHERE station = ?", [station]),
+      sql.all("SELECT * FROM shared_sidecar WHERE station = ?", [station]),
+      sql.all("SELECT * FROM shared_mark WHERE station = ?", [station]),
+      sql.all("SELECT * FROM shared_meta WHERE station = ?", [station]),
+    ];
+    const before = dump();
+    const change = { ...request, delta: { rows: [afterRow], gone: ["before"] }, marks: sharedMarks({ 11: 5 }, { pins: { after: 99 } }) };
+    const failed = await rpc.call("l5real.sseApply", change, { sql, failSqlPredicate: (op, stmt) => op === "sql.run" && stmt.startsWith("INSERT INTO shared_meta") });
+    assert.ok(failed.marksError);
+    assert.deepEqual(dump(), before, "every affected table rolled back together");
+    await rpc.call("l5real.sseApply", change, { sql });
+    assert.deepEqual(sql.all("SELECT id, unread FROM chat WHERE station = ?", [station]), [["after", 0]]);
+    assert.deepEqual(sql.all("SELECT id, digest FROM shared_sidecar WHERE station = ?", [station]), [["after", "digest-after"]]);
+    assert.deepEqual(sql.all("SELECT kind, k, v FROM shared_mark WHERE station = ? ORDER BY kind", [station]), [["pin", "after", "99"], ["read", "11", "5"]]);
+  } finally {
+    sql.close();
+  }
+});
+
+test("shared SQLite: a whole list moves legacy row places without replacing their records", async () => {
+  const sql = makeNodeSql();
+  try {
+    const station = "ws/st";
+    const request = { station, workspace: "ws", viewerEmail: "viewer@example.com", marks: sharedMarks({}) };
+    const rows = [sharedFixture("a", 10, 100), sharedFixture("b", 11, 200), sharedFixture("c", 12, 200)];
+    await rpc.call("l5real.sseApply", { ...request, openAccount: true, snapshot: rows }, { sql });
+    const wanted = sql.all("SELECT id, ord, json, made FROM chat WHERE station = ? ORDER BY ord,id", [station]);
+    assert.deepEqual(wanted.map(([id, ord]) => [id, ord]), [["b", -200], ["c", -200], ["a", -100]]);
+    sql.run("UPDATE chat SET ord = 0 WHERE station = ?", [station]);
+    const writes = [];
+    const counted = {
+      ...sql,
+      run(stmt, params) {
+        if (/^(?:INSERT INTO|UPDATE) chat\b/.test(stmt)) writes.push(stmt);
+        return sql.run(stmt, params);
+      },
+    };
+    await rpc.call("l5real.sseApply", { ...request, snapshot: rows }, { sql: counted });
+    assert.deepEqual(writes, Array(3).fill("UPDATE chat SET ord = ? WHERE station = ? AND archived = ? AND id = ?"));
+    assert.deepEqual(sql.all("SELECT id, ord, json, made FROM chat WHERE station = ? ORDER BY ord,id", [station]), wanted);
+    writes.length = 0;
+    await rpc.call("l5real.sseApply", { ...request, snapshot: rows }, { sql: counted });
+    assert.deepEqual(writes, [], "the same list moves nothing a second time");
+  } finally {
+    sql.close();
+  }
+});
+
+test("shared SQLite: viewer marks clear and language updates match a fresh projection", async () => {
+  const station = "ws/st";
+  const request = { station, workspace: "ws", viewerEmail: "viewer@example.com" };
+  const row = {
+    ...sharedFixture("quoted", 10, 100),
+    named: { thread: { surface: "chat", title: null } },
+    card: { seq: 3 }, need: { seq: 4 }, decision: { seq: 5 },
+    quotedOnly: true, localAdmin: true,
+  };
+  const marked = sharedMarks({ 10: 1 }, {
+    pins: { quoted: 123 }, hidden: [10], muted: [10], kept: [10], dismissed: ["10:3", "10:4", "10:5"],
+  });
+  const cleared = sharedMarks({ 10: 5 });
+  const old = makeNodeSql();
+  const read = (db) => {
+    const [[raw, unread]] = db.all("SELECT json, unread FROM chat WHERE station = ? AND id = ?", [station, row.id]);
+    return { ...JSON.parse(raw), unread: unread === 1 };
+  };
+  try {
+    await rpc.call("l5real.sseApply", { ...request, openAccount: true, snapshot: [row], marks: marked }, { sql: old });
+    const before = read(old);
+    assert.deepEqual([before.pinned, before.hidden, before.muted, before.archiveReminderDismissed, before.unread], [123, true, true, true, true]);
+    assert.deepEqual([before.card.dismissed, before.need.dismissed, before.decision.dismissed], [true, true, true]);
+    for (const lang of ["zh", "en", "ja"]) {
+      const fresh = makeNodeSql();
+      try {
+        await rpc.call("l5real.sseApply", { ...request, lang, marks: cleared }, { sql: old });
+        await rpc.call("l5real.sseApply", { ...request, lang, openAccount: true, snapshot: [row], marks: cleared }, { sql: fresh });
+        const actual = read(old);
+        assert.deepEqual(actual, read(fresh), lang);
+        assert.deepEqual([actual.pinned ?? null, actual.hidden, actual.muted, actual.archiveReminderDismissed, actual.unread], [null, false, false, false, false], lang);
+        assert.deepEqual([actual.card.dismissed, actual.need.dismissed, actual.decision.dismissed], [undefined, undefined, undefined], lang);
+      } finally {
+        fresh.close();
+      }
+    }
+  } finally {
+    old.close();
+  }
+});
+
+test("shared SQLite: keyed events and whole snapshots match independently rebuilt rows at both sizes", async () => {
+  const station = "ws/st";
+  const request = { station, workspace: "ws", viewerEmail: "viewer@example.com" };
+  const stored = (sql) => sql.all("SELECT id, ord, unread, json FROM chat WHERE station = ? AND archived = 0 ORDER BY ord,id", [station])
+    .map(([id, ord, unread, json]) => [id, ord, unread, JSON.parse(json)]);
+  for (const size of [12, 36]) {
+    const sql = makeNodeSql();
+    try {
+      const baseline = Array.from({ length: size }, (_, i) => ({ ...sharedFixture(`k-${i}`, i + 10, i + 1), card: { seq: 3 } }));
+      const rows = new Map(baseline.map((r) => [r.id, r]));
+      const marks = sharedMarks(Object.fromEntries(baseline.map((r) => [r.thread, 1])));
+      const changed = (i, values) => {
+        const id = `k-${i}`;
+        const row = { ...rows.get(id), ...values, digest: `changed-${i}-${JSON.stringify(values)}` };
+        rows.set(id, row);
+        return row;
+      };
+      await rpc.call("l5real.sseApply", { ...request, openAccount: true, snapshot: baseline, marks }, { sql });
+      let readRows = 0;
+      let written = 0;
+      const counted = {
+        ...sql,
+        all(stmt, params) {
+          const result = sql.all(stmt, params);
+          if (/\bselect\b.*\bjson\b.*\b(?:join|from) chat\b/i.test(stmt)) readRows += result.length;
+          return result;
+        },
+        run(stmt, params) {
+          const count = sql.run(stmt, params);
+          if (/^(?:INSERT INTO|UPDATE|DELETE FROM) chat\b/.test(stmt)) written += count;
+          return count;
+        },
+      };
+      const tell = async (updates) => {
+        const data = updates.map(([name, payload]) => `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`).join("");
+        await rpc.call("l5real.sseApply", { ...request, batches: [data] }, { sql: counted });
+      };
+      const compare = async (name) => {
+        const fresh = makeNodeSql();
+        try {
+          await rpc.call("l5real.sseApply", { ...request, openAccount: true, snapshot: [...rows.values()], marks }, { sql: fresh });
+          assert.deepEqual(stored(sql), stored(fresh), `${name}, ${size} chats`);
+        } finally {
+          fresh.close();
+        }
+      };
+      const only = async (name, updates, most = 2) => {
+        readRows = written = 0;
+        await tell(updates);
+        assert.ok(readRows <= most && written <= most, `${name}: ${readRows} reads and ${written} writes at ${size}`);
+        await compare(name);
+      };
+      await only("rename", [["chat-shared", changed(0, { named: { thread: { surface: "chat", title: "Renamed" } } })]]);
+      await only("row on top", [["chat-shared", changed(1, { lastActiveAt: 1000 })]]);
+      await only("tie", [["chat-shared", changed(2, { lastActiveAt: 1000 })]]);
+      const added = { ...sharedFixture("added", 1000, 2000), card: { seq: 3 } };
+      rows.set("added", added);
+      await only("row new", [["chat-shared", added]]);
+      rows.delete("added");
+      await only("row removed", [["chat-shared-removed", { id: "added" }]]);
+      marks.reads[15] = 5;
+      await only("read", [["read", { thread: 15, n: 5 }]]);
+      marks.pins["k-6"] = 123;
+      await only("pin", [["pin", { session: "k-6", at: 123 }]]);
+      for (const [kind, thread] of [["kept", 17], ["hidden", 18], ["muted", 19]]) {
+        marks[kind] = [thread];
+        await only(kind, [[kind, { thread, [kind]: true }]]);
+        marks[kind] = [];
+        await only(`clear ${kind}`, [[kind, { thread, [kind]: false }]]);
+      }
+      marks.dismissed = ["20:3"];
+      await only("dismiss", [["dismiss", { thread: 20, n: 3 }]]);
+      await only("summary", [["session", { key: "k-11", process: "running" }]], 0);
+      await only("turn", [["session", { key: "k-11", lastTurn: { id: "t1", kind: "chat", outcome: "done" } }]], 0);
+      for (const [name, value] of [
+        ["said", { id: 13, entries: [{ thread: 13, n: 5, kind: "message", authorKind: "person", author: "viewer@example.com", text: "Hello" }] }],
+        ["chat-mark", { session: "k-3", thread: 13 }],
+        ["chat-changed", { thread: 13 }],
+      ]) {
+        marks.reads[13] = marks.reads[13] === 5 ? 2 : 5;
+        readRows = written = 0;
+        await tell([[name, value]]);
+        await rpc.call("l5real.sseApply", {
+          ...request, marks: sharedMarks({ 13: marks.reads[13] }), scopedMarks: { threads: [13], sessions: ["k-3"] },
+        }, { sql: counted });
+        assert.ok(readRows <= 2 && written <= 2, `${name}: ${readRows} reads and ${written} writes at ${size}`);
+        await compare(name);
+      }
+      const full = changed(4, { lastActiveAt: 1100 });
+      await rpc.call("l5real.sseApply", { ...request, snapshot: [...rows.values()], marks }, { sql });
+      await compare(full.id + " whole snapshot");
+    } finally {
+      sql.close();
+    }
   }
 });

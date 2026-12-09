@@ -11,7 +11,7 @@ import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { platform } from "../src/platform/index.ts";
-import { measureRoom, measured, measuredUpTo } from "../src/sessions/footprint.ts";
+import { FootprintProgram, MEASURE_ROOM, closeFootprintProgram, measureRoom, measured, measuredUpTo } from "../src/sessions/footprint.ts";
 import { measureRoomReference, measuredReference, measuredUpToReference } from "./footprint-reference.ts";
 import { measuredMounted, noMounts } from "./footprint-mounts.ts";
 
@@ -236,6 +236,7 @@ test("strict, an error of the disk fails it as the walk's did; else what cannot 
 });
 
 test("an abort ends the program at once and fails the measure with its reason", { skip }, async () => {
+  await closeFootprintProgram();
   const root = fresh();
   for (let d = 0; d < 20; d++) for (let f = 0; f < 200; f++) write(join(root, `d${d}`, `f${f}`), 10);
   const before = new AbortController();
@@ -250,4 +251,205 @@ test("an abort ends the program at once and fails the measure with its reason", 
   assert.equal(running.at(-1)!.background, true, "the system's background work");
   during.abort();
   await assert.rejects(measuring, { name: "AbortError" });
+  // A subsequent measure starts a fresh worker and completes normally.
+  const afterAbort = await measuredUpTo(root, Number.MAX_SAFE_INTEGER);
+  assert.equal(afterAbort.complete, true);
+  assert.ok(afterAbort.bytes > 0);
+});
+
+test("FootprintProgram reuses one idle worker sequentially, isolates concurrent aborts, and trims idle", { skip }, async () => {
+  const root = fresh();
+  write(join(root, "a/one.txt"), 4_096);
+  write(join(root, "b/node_modules/pkg/index.js"), 8_192);
+  let fireIdle: (() => void) | null = null;
+  let idleArmed = 0;
+  const program = new FootprintProgram({
+    binary: binary!,
+    after: (_ms, fn) => {
+      idleArmed++;
+      fireIdle = fn;
+      return () => { if (fireIdle === fn) fireIdle = null; };
+    },
+  });
+  try {
+    const first = await program.measure(root, { finding: true, strict: false }, MEASURE_ROOM);
+    assert.equal(program.started, 1);
+    assert.equal(program.hasIdle, true);
+    const liveAfterFirst = MbProcess.live().filter((p) => p.args.includes("--keep-open"));
+    assert.equal(liveAfterFirst.length >= 1, true);
+    const pid = liveAfterFirst.at(-1)!.pid;
+
+    // 5 sequential measures (including a structured EINVAL error) reuse the same process.
+    for (let i = 0; i < 4; i++) {
+      const again = await program.measure(root, { finding: false, strict: true, stopAfter: Number.MAX_SAFE_INTEGER }, MEASURE_ROOM);
+      assert.equal(again.bytes, first.bytes);
+      assert.equal(again.complete, true);
+    }
+    await assert.rejects(
+      program.measure(`${root}\0bad`, { finding: false, strict: true }, MEASURE_ROOM),
+      (e: NodeJS.ErrnoException) => e.code === "EINVAL",
+    );
+    const afterError = await program.measure(root, { finding: false, strict: false }, MEASURE_ROOM);
+    assert.equal(afterError.bytes, first.bytes);
+    assert.equal(program.started, 1, "sequential measures including structured errors reuse one worker");
+    assert.ok(MbProcess.live().some((p) => p.pid === pid), "same worker PID remained alive");
+
+    // Concurrent calls: aborting one kills only its child; the other completes and at most 1 idle worker remains.
+    const big = fresh();
+    for (let d = 0; d < 12; d++) for (let f = 0; f < 100; f++) write(join(big, `d${d}`, `f${f}`), 16);
+    const ac = new AbortController();
+    const p1 = program.measure(big, { finding: false, strict: true }, MEASURE_ROOM, ac.signal);
+    const p2 = program.measure(root, { finding: true, strict: false }, MEASURE_ROOM);
+    ac.abort(new Error("cancel-one"));
+    await assert.rejects(p1, /cancel-one/);
+    const res2 = await p2;
+    assert.deepEqual(res2, first);
+    assert.equal(program.started, 2, "concurrent call spawned an isolated second worker");
+    assert.equal(program.hasIdle, true);
+
+    // Idle timer cleanly releases the parked worker.
+    assert.ok(idleArmed > 0 && fireIdle !== null);
+    (fireIdle as () => void)();
+    assert.equal(program.hasIdle, false);
+    assert.equal(program.trimIdle(), 0);
+
+    // Next call after idle release spawns fresh, and trimIdle() drops it returning 1.
+    const third = await program.measure(root, { finding: false, strict: false }, MEASURE_ROOM);
+    assert.equal(third.bytes, first.bytes);
+    assert.equal(program.started, 3);
+    assert.equal(program.trimIdle(), 1);
+    assert.equal(program.hasIdle, false);
+  } finally {
+    await program.close();
+  }
+});
+
+test("FootprintProgram retries once when a parked worker exits before answering (one-shot compatibility) and drops idle on binary switch", { skip: platform.os === "windows" ? "POSIX shell fake binary" : false }, async () => {
+  const dir = fresh();
+  const makeScript = (name: string, size: number) => {
+    const script = join(dir, name);
+    writeFileSync(script, `#!/bin/sh\nread _line\nprintf '{"size":${size},"complete":true}\\n'\nexit 0\n`, { mode: 0o755 });
+    return script;
+  };
+  const oneShotA = makeScript("one-shot-a.sh", 123);
+  const oneShotB = makeScript("one-shot-b.sh", 456);
+  let activeBin = oneShotA;
+  const program = new FootprintProgram({ binary: () => activeBin });
+  try {
+    const r1 = await program.measure(dir, { finding: false, strict: false }, MEASURE_ROOM);
+    assert.equal(r1.bytes, 123);
+    // Immediately ask again before/as the one-shot script exits: must transparently succeed.
+    const r2 = await program.measure(dir, { finding: false, strict: false }, MEASURE_ROOM);
+    assert.equal(r2.bytes, 123);
+    assert.ok(program.started >= 2);
+    // Switching binary must use the new binary, never the old parked worker.
+    activeBin = oneShotB;
+    const r3 = await program.measure(dir, { finding: false, strict: false }, MEASURE_ROOM);
+    assert.equal(r3.bytes, 456);
+  } finally {
+    await program.close();
+  }
+});
+
+test("FootprintProgram handles direct-spawn ENOENT racing with abort or close() without unhandled error or hang", async () => {
+  const dir = fresh();
+  const missing = join(dir, "definitely-missing-footprint-bin");
+  const origBackgrounded = platform.backgrounded;
+  // Simulate direct spawn (e.g. Windows / systems without wrapper) where spawn emits async ENOENT with pid === undefined.
+  (platform as { backgrounded: typeof platform.backgrounded }).backgrounded = (cmd, args) => [cmd, args];
+  try {
+    // 1. Race: spawn ENOENT + immediate AbortSignal abort
+    const p1 = new FootprintProgram({ binary: missing });
+    const ac = new AbortController();
+    const m1 = p1.measure(dir, { finding: false, strict: false }, MEASURE_ROOM, ac.signal);
+    ac.abort(new Error("aborted-before-enoent"));
+    await assert.rejects(m1, /aborted-before-enoent/);
+    await p1.close();
+
+    // 2. Race: spawn ENOENT + immediate close()
+    const p2 = new FootprintProgram({ binary: missing });
+    const m2 = p2.measure(dir, { finding: false, strict: false }, MEASURE_ROOM);
+    const closing = p2.close();
+    await assert.rejects(m2, /station stopping|ENOENT/);
+    // Both close() calls deterministically settle only after the async ENOENT 'error' event ran (pid === null).
+    await closing;
+  } finally {
+    (platform as { backgrounded: typeof platform.backgrounded }).backgrounded = origBackgrounded;
+  }
+});
+
+test("FootprintProgram rejects and kills persistent workers on malformed non-JSON, empty, binary-header lookalike, or capped lines while accepting large valid JSON", { skip: platform.os === "windows" ? "POSIX shell fake binary" : false }, async () => {
+  const dir = fresh();
+  const makeHangingBadHelper = (name: string, body: string) => {
+    const script = join(dir, name);
+    // Stays open reading stdin after emitting bad stdout so any parser skip/hang would deadlock forever.
+    writeFileSync(script, `#!/bin/sh\nread _line\n${body}\nwhile read _rest; do :; done\n`, { mode: 0o755 });
+    return script;
+  };
+  const nonJson = makeHangingBadHelper("bad-nonjson.sh", `printf 'not valid json\\n'`);
+  const emptyLine = makeHangingBadHelper("bad-empty.sh", `printf '\\n'`);
+  const bytesHeader = makeHangingBadHelper("bad-bytes.sh", `printf '{"bytes":999999}\\n'`);
+  const oversized = makeHangingBadHelper("bad-oversized.sh", `printf '{"size":1,"rebuild":[["%0300d",1]],"complete":true}\\n' 0`);
+
+  const withDeadline = <T>(promise: Promise<T>, label: string): Promise<T> => new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`deadline exceeded (${label})`)), 5_000);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+
+  for (const [label, script, opts] of [
+    ["non-JSON", nonJson, {}],
+    ["empty line", emptyLine, {}],
+    ["bytes frame lookalike", bytesHeader, {}],
+    ["explicit maxLineBytes", oversized, { maxLineBytes: 128 }],
+  ] as const) {
+    const program = new FootprintProgram({ binary: script, ...opts });
+    try {
+      await withDeadline(
+        assert.rejects(
+          program.measure(dir, { finding: false, strict: false }, MEASURE_ROOM),
+          /non-JSON|empty line|malformed|exceeding/,
+          `expected immediate rejection for ${label}`,
+        ),
+        label,
+      );
+      assert.equal(program.hasIdle, false, `${label} worker must not be parked idle`);
+    } finally {
+      await program.close();
+    }
+    assert.equal(
+      MbProcess.live().filter((p) => p.binary === script).length,
+      0,
+      `close() must wait until killed ${label} worker exits`,
+    );
+  }
+
+  // Without an explicit cap, valid JSON responses exceeding a small cap (e.g. long rebuild path lists) still succeed.
+  const largeOk = new FootprintProgram({ binary: oversized });
+  try {
+    const res = await withDeadline(largeOk.measure(dir, { finding: true, strict: false }, MEASURE_ROOM), "uncapped valid JSON");
+    assert.equal(res.bytes, 1);
+    assert.equal(res.complete, true);
+    assert.equal(res.rebuild?.length, 1);
+  } finally {
+    await largeOk.close();
+  }
+});
+
+test("FootprintProgram close() waits until concurrent extra workers have fully exited", { skip }, async () => {
+  const root = fresh();
+  for (let d = 0; d < 8; d++) for (let f = 0; f < 50; f++) write(join(root, `d${d}`, `f${f}`), 16);
+  const program = new FootprintProgram({ binary: binary! });
+  const beforePids = new Set(MbProcess.live().map((p) => p.pid));
+  const [r1, r2] = await Promise.all([
+    program.measure(root, { finding: false, strict: false }, MEASURE_ROOM),
+    program.measure(root, { finding: false, strict: false }, MEASURE_ROOM),
+  ]);
+  assert.equal(r1.bytes, r2.bytes);
+  assert.equal(program.started, 2);
+  await program.close();
+  const leftover = MbProcess.live().filter((p) => !beforePids.has(p.pid) && p.args.includes("--keep-open"));
+  assert.equal(leftover.length, 0, "close() must not return while any spawned worker is still in MbProcess.live()");
 });

@@ -3,6 +3,7 @@ import "grant_proto"
 import "rig_proto"
 import "rig_use_proto"
 import "host_runtime"
+import "station_ops"
 import "station_rig"
 
 fn execute_reload_rig_grants(
@@ -38,8 +39,12 @@ fn handle_command(
   actor_token : host_runtime::CancelToken,
   phones : Map[String, ActivePhone],
   retired_phones : Map[Int64, ActivePhone],
+  tcp_asked : Mutex[Map[String, Bool]],
+  product : station_ops::Product,
   doors : Map[String, ActiveDoor],
   grant_server_pids : Mutex[Map[String, Int]],
+  grant_servers : GrantServers,
+  phone_displays : PhoneDisplays,
   sends : Map[String, ActiveSend],
   rigs : Map[String, RigState],
   rig_tunnels : Map[Int64, ActiveRigTunnel],
@@ -48,15 +53,22 @@ fn handle_command(
   event_subs : Array[DeviceEventsQueue],
   seq : Int64,
   cmd : DeviceCommand,
+  now_ms_override : Option[Int64] = None,
 ) -> Unit {
-  let now_ms = clock_now_ms(w)
+  let now_ms = now_ms_override.unwrap_or(clock_now_ms(w))
   let now_secs = now_ms / 1000L
   match cmd {
     DeviceCommand::SharePhone(conn_fd, phone_key, owner_email, owner_name, workspace, transport_host, transport_port, reply) => {
       handle_share_phone(w, s, actor_mailbox, actor_token, phones, retired_phones, seq, conn_fd, phone_key, owner_email, owner_name, workspace, transport_host, transport_port, reply)
     }
     DeviceCommand::SharePhoneReverse(conn_fd, phone_key, owner_email, owner_name, workspace, handoff_ch, reply) => {
-      handle_share_phone_reverse(w, s, actor_mailbox, actor_token, phones, retired_phones, seq, conn_fd, phone_key, owner_email, owner_name, workspace, handoff_ch, reply)
+      handle_share_phone_reverse(w, s, actor_mailbox, actor_token, phones, retired_phones, tcp_asked, product, seq, conn_fd, phone_key, owner_email, owner_name, workspace, handoff_ch, reply)
+    }
+    DeviceCommand::TriggerPhoneConnect(phone_key, workspace) => {
+      handle_trigger_phone_connect(w, s, store, actor_mailbox, phones, event_subs, tcp_asked, product, phone_key, workspace, now_ms)
+    }
+    DeviceCommand::FinishPhoneConnectProbe(phone_key, probe_oid, next_adb, next_msg) => {
+      handle_finish_phone_connect_probe(w, s, store, actor_mailbox, phones, event_subs, tcp_asked, product, phone_key, probe_oid, next_adb, next_msg, now_ms)
     }
     DeviceCommand::OpenPhoneReverseTunnel(phone_key, workspace, session_key, grant_id, kind, is_internal, caller_cancel, timeout_ms, reply) => {
       handle_open_phone_reverse_tunnel(w, s, store, phones, now_ms, now_secs, phone_key, workspace, session_key, grant_id, kind, is_internal, caller_cancel, timeout_ms, reply)
@@ -65,7 +77,7 @@ fn handle_command(
       handle_resolve_authorized_phone(store, phones, now_ms, now_secs, session, workspace, device, reply)
     }
     DeviceCommand::PhoneControlOp(_phone_key, owner_email, workspace, head_json, reply) => {
-      handle_phone_control_op(store, doors, phones, event_subs, now_ms, now_secs, owner_email, workspace, head_json, reply)
+      handle_phone_control_op(store, doors, phones, event_subs, product, now_ms, now_secs, owner_email, workspace, head_json, reply, phone_displays=Some(phone_displays), grant_servers=Some(grant_servers), on_granted=fn() -> Unit { regrant_owner_phones_in_actor(w, s, store, actor_mailbox, phones, event_subs, tcp_asked, product, owner_email, workspace, now_ms) })
     }
     DeviceCommand::QueryPhoneControlMeta(phone_key, workspace, reply) => {
       match phones.get(phone_key) {
@@ -75,32 +87,38 @@ fn handle_command(
     }
     DeviceCommand::SetStationId(sid) => { store.station_id = sid }
     DeviceCommand::TouchPhoneGrant(gid) => { let _ = store.touch_phone_grant(gid, now_ms) }
+    DeviceCommand::ThreadChanged(tid) => { notify_phone_title_changes(store, event_subs, tid) }
+    DeviceCommand::SessionArchived(session, ws_opt) => {
+      end_session_phone_grants_on_archive(store, doors, phones, Some(phone_displays), Some(grant_servers), event_subs, session, now_ms, workspace=ws_opt)
+      handle_session_archived_with(store, rig_reqs, session, spawn_rig_outbox_dispatch(s, actor_mailbox))
+    }
+    DeviceCommand::ExpirePending(kind, id, quiet) => handle_expire_pending(store, rig_reqs, event_subs, kind, id, now_ms, quiet=quiet)
     DeviceCommand::ReleaseDoorTunnel(gid, tok) => {
       host_runtime::cancel(tok)
       match doors.get(gid) {
         Some(d) => {
           let kept : Array[host_runtime::CancelToken] = []
-          for ct in d.tunnel_tokens {
-            if !host_runtime::cancelled(ct) { kept.push(ct) }
-          }
+          for ct in d.tunnel_tokens { if !host_runtime::cancelled(ct) { kept.push(ct) } }
           d.tunnel_tokens.clear()
           for ct in kept { d.tunnel_tokens.push(ct) }
+          let kept_in : Array[host_runtime::CancelToken] = []
+          for ct in d.internal_tokens { if !host_runtime::cancelled(ct) { kept_in.push(ct) } }
+          d.internal_tokens.clear()
+          for ct in kept_in { d.internal_tokens.push(ct) }
         }
         None => ()
       }
     }
     DeviceCommand::ClearGrantAdbServer(gid, cpid) => {
-      let spm = grant_server_pids.lock()
-      if spm.get(gid) == Some(cpid) { let _ = spm.remove(gid) }
-      grant_server_pids.unlock()
-      match doors.get(gid) {
-        Some(d) if d.adb_server_pid == cpid => {
-          match d.adb_door_token { Some(t) => host_runtime::cancel(t); None => () }
-          d.adb_door_token = None
-          d.adb_server_port = 0
-          d.adb_server_pid = 0
-        }
-        _ => ()
+      handle_clear_grant_adb_server(doors, grant_server_pids, grant_servers, phone_displays, gid, cpid)
+    }
+    DeviceCommand::FinishDisplayOpen(gid, ws, exp_port, exp_pid, res, serial, adb_state, reply) => {
+      handle_finish_display_open(w, s, actor_token, store, doors, phone_displays, gid, ws, exp_port, exp_pid, res, serial, adb_state, now_ms, reply)
+    }
+    DeviceCommand::FinishDisplayClose(gid) => {
+      match phone_displays.finish_close(gid) {
+        Some((owner_lc, ws)) => { grant_servers.stop(gid); cut_phone_grant_tunnels(doors, phones, gid, owner_lc, ws) }
+        None => ()
       }
     }
     DeviceCommand::SubscribeDeviceEvents(q) => event_subs.push(q)
@@ -115,13 +133,7 @@ fn handle_command(
             let _ = reply.send(Err("phone not online: " + phone_key))
             return
           }
-          let ev = adb_proto::AdbStateEvent::{ serial: ph.serial, adb: adb_state, message: message, screens: None }
-          ph.state = ev
-          let q = ph.state_queue.lock()
-          q.push(own_str(ev.to_json()))
-          ph.state_queue.unlock()
-          if ph.state_wake.send(1) {
-            notify_phone_link_change(store, event_subs, ph.owner_email, ph.workspace, adb_state, now_ms)
+          if push_phone_state_locked(store, event_subs, ph, adb_state, message, now_ms) {
             let _ = reply.send(Ok(()))
           } else {
             let _ = reply.send(Err("phone share closed"))
@@ -132,35 +144,21 @@ fn handle_command(
     DeviceCommand::UnsharePhone(phone_key, reply) => {
       retire_phone_entry(phones, retired_phones, phone_key, None, reply)
     }
-    DeviceCommand::NotifyPhoneTransportClosed(phone_key, offer_id, _app_code, reply) => {
-      retire_phone_entry(phones, retired_phones, phone_key, Some(offer_id), reply)
+    DeviceCommand::NotifyPhoneTransportClosed(phone_key, offer_id, app_code, reply) => {
+      if app_code == 0 {
+        begin_phone_grace(phones, phone_key, offer_id, now_ms, reply)
+      } else {
+        retire_phone_entry(phones, retired_phones, phone_key, Some(offer_id), reply)
+      }
     }
     DeviceCommand::ReclaimRetiredPhone(phone_key, offer_id) => {
-      match retired_phones.get(offer_id) {
-        Some(ph) => {
-          ph.state_wake.release(w)
-          let _ = retired_phones.remove(offer_id)
-        }
-        None => {
-          match phones.get(phone_key) {
-            Some(ph) => {
-              if ph.offer_id == offer_id {
-                ph.alive.store(0)
-                host_runtime::cancel(ph.token)
-                ph.state_wake.stop()
-                ph.state_wake.release(w)
-                let _ = phones.remove(phone_key)
-              }
-            }
-            None => ()
-          }
-        }
-      }
+      handle_reclaim_retired_phone(w, phones, retired_phones, phone_key, offer_id, now_ms)
     }
     DeviceCommand::AdmitPhoneListenerConn(phone_key, offer_id, owner_email, expected_workspace, accepted_fd, reply) => {
       handle_admit_phone_listener_conn(store, phones, grant_server_pids, now_ms, phone_key, offer_id, owner_email, expected_workspace, accepted_fd, reply)
     }
     DeviceCommand::ListPhonesJson(ws_filter, reply) => {
+      tick_phone_links(w, s, store, actor_mailbox, phones, retired_phones, event_subs, tcp_asked, product, now_ms)
       let sb = StringBuilder()
       sb.write_string("[")
       let mut idx = 0
@@ -198,45 +196,35 @@ fn handle_command(
       let _ = reply.send(sb.to_string())
     }
     DeviceCommand::ListPhoneGrantsJson(owner_email, workspace, reply) => {
+      let _ = expire_owner_grants(store, owner_email, now_ms, event_subs)
       let body = store.list_owner_grants_and_revokes_json(owner_email, workspace, now_ms).unwrap_or("{\"grants\":[],\"revokes\":[],\"lasts\":\"chat\",\"signs\":true}")
       let _ = reply.send(body)
     }
+    DeviceCommand::ReleasePhoneGrants(session, owner_filter, at_ms, reply) => { let _ = reply.send(match release_session_phone_grants(store, session, owner_filter, at_ms, event_subs, doors=Some(doors), phones=Some(phones), phone_displays=Some(phone_displays), grant_servers=Some(grant_servers)) { Ok(xs) => Ok(xs.length()); Err(e) => Err(e) }) }
+    DeviceCommand::ReaskPhoneGrant(session, owner_email, reason, at_ms, reply) => { let _ = reply.send(match store.reask_phone_request_with_card(session, owner_email, reason, at_ms) { Ok(r) => Ok(r.to_json()); Err(e) => Err(e) }) }
     DeviceCommand::AskPhoneGrantForMcp(session, workspace, requester, device, reason, at_ms, reply) => {
-      handle_ask_phone_grant_for_mcp(w, s, actor_mailbox, store, doors, grant_server_pids, phones, event_subs, seq, session, workspace, requester, device, reason, at_ms, reply)
+      handle_ask_phone_grant_for_mcp(w, s, actor_mailbox, actor_token, store, doors, grant_server_pids, grant_servers, phone_displays, phones, event_subs, seq, session, workspace, requester, device, reason, at_ms, reply)
     }
     DeviceCommand::AskPhoneGrant(raw_req, reply) => {
       let req = match grant_proto::PhoneRequestRecord::from_json(raw_req) {
         Ok(r) => r
         Err(e) => { let _ = reply.send(Err(e)); return }
       }
-      let pending_req = grant_proto::PhoneRequestRecord::{
-        id: req.id,
-        session: req.session,
-        chat: req.chat,
-        owner: req.owner,
-        reason: req.reason,
-        at: req.at,
-        status: grant_proto::GrantStatus::Pending,
-        grant_scope: req.grant_scope,
-        exp: None,
-        thread: req.thread,
-        card_ts: req.card_ts,
-        why: None,
-        last_used_at: None,
-        signed: req.signed,
-        link: req.link,
-        told_link: req.told_link,
-      }
+      let pending_req = grant_proto::PhoneRequestRecord::{ ..req, status: grant_proto::GrantStatus::Pending, exp: None, why: None, last_used_at: None }
       match store.create_phone_request(pending_req) {
         Ok(_) => { let _ = reply.send(Ok(pending_req.to_json())) }
         Err(e) => { let _ = reply.send(Err(e)) }
       }
     }
     DeviceCommand::DecidePhoneGrant(dec, reply) => {
-      handle_decide_phone_grant(store, now_ms, now_secs, dec, reply)
+      let dec_email = dec.email
+      let dec_ws = dec.workspace
+      let granted = dec.grant_scope.is_some()
+      handle_decide_phone_grant(store, now_ms, now_secs, dec, reply, event_subs=event_subs)
+      if granted { regrant_owner_phones_in_actor(w, s, store, actor_mailbox, phones, event_subs, tcp_asked, product, dec_email, dec_ws, now_ms) }
     }
     DeviceCommand::RevokePhoneGrant(id, email, workspace, reply) => {
-      handle_revoke_phone_grant(store, doors, phones, now_ms, now_secs, id, email, workspace, reply)
+      handle_revoke_phone_grant(store, doors, phones, now_ms, now_secs, id, email, workspace, reply, phone_displays=Some(phone_displays), grant_servers=Some(grant_servers), event_subs=event_subs)
     }
     DeviceCommand::RegisterGrantServerPid(grant_id, pid, reply) => {
       let m = grant_server_pids.lock()
@@ -248,7 +236,7 @@ fn handle_command(
       handle_open_grant_door(w, s, actor_mailbox, doors, grant_id, expected_workspace, backend_port, runners_csv, reply)
     }
     DeviceCommand::AdmitGrantDoorConn(grant_id, expected_workspace, runners_csv, accepted_fd, reply) => {
-      handle_admit_grant_door_conn(cfg, store, doors, grant_server_pids, now_ms, grant_id, expected_workspace, runners_csv, accepted_fd, reply)
+      handle_admit_grant_door_conn(cfg, store, doors, grant_server_pids, phone_displays.is_closing(grant_id), now_ms, grant_id, expected_workspace, runners_csv, accepted_fd, reply)
     }
     DeviceCommand::StartPhoneSend(req, caller_stop, reply) => {
       handle_start_phone_send(w, s, actor_mailbox, store, phones, sends, seq, now_ms, req, caller_stop, reply)
@@ -270,8 +258,11 @@ fn handle_command(
     DeviceCommand::SetRigPersonChain(ws_opt, rig_id, chain_json, reply) => {
       handle_set_rig_person_chain(store, rigs, now_secs, ws_opt, rig_id, chain_json, reply)
     }
-    DeviceCommand::AttachRigDevice(ws_opt, rig_id, spec, reply) => {
-      handle_attach_rig_device(rigs, rig_tunnels, now_secs, ws_opt, rig_id, spec, reply)
+    DeviceCommand::AttachRigDevice(ws_opt, rig_id, spec_json, reply) => {
+      match rig_proto::RigDeviceSpec::from_json(spec_json) {
+        Ok(spec) => handle_attach_rig_device(rigs, rig_tunnels, now_secs, ws_opt, rig_id, spec, reply)
+        Err(e) => { let _ = reply.send(Err("invalid device spec: " + e)) }
+      }
     }
     DeviceCommand::DetachRigDevice(ws_opt, rig_id, device_id, reply) => {
       handle_detach_rig_device(rigs, rig_tunnels, ws_opt, rig_id, device_id, reply)
@@ -286,6 +277,7 @@ fn handle_command(
       }
     }
     DeviceCommand::SyncRigsFromCloud(data_dir, reply) => {
+      teardown_removed_workspace_phones_from_cloud(data_dir, phones, retired_phones, store, event_subs, now_ms)
       let sub_reply : Channel[Result[Int, String]] = Channel::new(1)
       handle_sync_rigs_from_cloud(w, cfg, store, rigs, rig_tunnels, now_secs, data_dir, sub_reply)
       rig_mod.grants.reload()
@@ -296,6 +288,7 @@ fn handle_command(
       let _ = reply.send(sub_reply.recv().unwrap_or(Err("sync_rigs_from_cloud failed")))
     }
     DeviceCommand::ClearRigWorkspace(workspace, reply) => {
+      teardown_workspace_phones(phones, retired_phones, store, event_subs, workspace, now_ms)
       handle_clear_rig_workspace(rigs, rig_tunnels, workspace, reply)
     }
     DeviceCommand::GetRigs(workspace, reply) => {
@@ -304,12 +297,13 @@ fn handle_command(
     DeviceCommand::AskStationUse(req, owner, reply) => {
       handle_ask_station_use(store, seq, now_secs, req, owner, "fixed", reply)
     }
-    DeviceCommand::AskStationUseForMcp(session, workspace, station, device, reason, timeout_kind, timeout_secs, resolved, reply) => {
-      handle_ask_station_use_for_mcp(store, rigs, rig_reqs, seq, now_secs, session, workspace, station, device, reason, timeout_kind, timeout_secs, resolved, reply)
+    DeviceCommand::AskStationUseForMcp(session, workspace, station, device, reason, timeout_kind, timeout_secs, resolved, delegate, reply) => {
+      handle_ask_station_use_for_mcp(store, rigs, rig_reqs, seq, now_secs, session, workspace, station, device, reason, timeout_kind, timeout_secs, resolved, delegate, reply)
     }
-    DeviceCommand::ReleaseStationUseMcp(session, rig_id_opt, device_opt, reply) => {
-      handle_release_station_use_mcp(store, rig_reqs, session, rig_id_opt, device_opt, reply)
+    DeviceCommand::ReleaseStationUseMcp(session, rig_id_opt, device_opt, target_station, req_id_opt, tell, reply) => {
+      handle_release_station_use_mcp(store, rig_reqs, session, rig_id_opt, device_opt, target_station, req_id_opt, tell, reply)
     }
+    DeviceCommand::AdoptDelegatedRigGrant(ws, raw_req, reply) => handle_adopt_delegated_rig_grant(store, rig_reqs, ws, raw_req, reply)
     DeviceCommand::DecideStationUse(dec_json, owner, reply) => {
       match rig_use_proto::StationUseDecision::from_json(dec_json) {
         Ok(dec) => handle_decide_station_use(cfg, store, rigs, rig_reqs, rig_mod, event_subs, now_ms, now_secs, dec, owner, reply)
@@ -327,6 +321,9 @@ fn handle_command(
     }
     DeviceCommand::ProbeRigTunnel(workspace, rig_id, station, session, device_id, reply) => {
       handle_probe_rig_tunnel(rigs, now_secs, workspace, rig_id, station, session, device_id, reply)
+    }
+    DeviceCommand::OpenRigDeviceTunnel(workspace, rig_id, station, session, device_id, cancel, reply) => {
+      handle_open_rig_device_tunnel(w, cfg, store, rigs, rig_tunnels, rig_mod, seq, now_ms, now_secs, workspace, rig_id, station, session, device_id, cancel, reply)
     }
     DeviceCommand::PrepareRigTunnel(workspace, rig_id, station, session, device_id, reply) => {
       handle_prepare_rig_tunnel(w, cfg, store, rigs, now_secs, workspace, rig_id, station, session, device_id, reply)
@@ -354,10 +351,16 @@ fn handle_command(
       install_rig_host_bridge(rig_mod, bridge)
     }
     DeviceCommand::RigHeard(ws, rig_id, describe_json) => {
-      handle_rig_heard_and_flush(store, rig_reqs, rig_reqs.outbox, ws, rig_id, describe_json, now_ms)
+      handle_rig_heard_async_with(store, rig_reqs, ws, rig_id, describe_json, now_ms, spawn_rig_outbox_dispatch(s, actor_mailbox))
     }
     DeviceCommand::RigOutboxEnqueue(ws, rig_id, kind, body_json, reply) => {
       handle_rig_outbox_enqueue_and_flush(store, rig_reqs, rig_reqs.outbox, ws, rig_id, kind, body_json, now_ms, reply)
+    }
+    DeviceCommand::RigOutboxEnqueueRecovery(ws, rig_id, body_json, reply) => {
+      handle_rig_outbox_enqueue_recovery_with(store, rig_reqs, ws, rig_id, body_json, spawn_rig_outbox_dispatch(s, actor_mailbox), reply)
+    }
+    DeviceCommand::RigOutboxAsyncDone(ws, rig_id, deleted, grant_outcomes, had_transient) => {
+      handle_rig_outbox_async_done_with(store, rig_reqs, ws, rig_id, deleted, grant_outcomes, had_transient, now_ms, spawn_rig_outbox_dispatch(s, actor_mailbox))
     }
     DeviceCommand::RigWorkspaceSnapshot(ws, rig_ids, reply) => {
       handle_rig_workspace_snapshot(store, rig_reqs, rig_reqs.outbox, ws, rig_ids, now_ms, reply)
@@ -399,6 +402,7 @@ fn handle_share_phone(
       return
     }
   }
+  let lang = phone_lang_of_head_json(head_line)
   let is_share = match ask.op {
     adb_proto::AdbOp::Share => true
     _ => false
@@ -407,12 +411,15 @@ fn handle_share_phone(
     Some(old) => {
       old.alive.store(0)
       host_runtime::cancel(old.token)
-      old.state_wake.stop()
-      retired_phones.set(old.offer_id, old)
+      host_runtime::cancel(old.link.probe_token)
+      if !old.link.state_wake_released {
+        old.state_wake.stop()
+        retired_phones.set(old.offer_id, old)
+      }
     }
     None => ()
   }
-  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  let listen_fd = bind_phone_port(w, phone_key)
   if listen_fd < 0 {
     tcp_close(w, conn_fd)
     let _ = reply.send(Err("cannot bind phone loopback listener"))
@@ -436,14 +443,16 @@ fn handle_share_phone(
   let serial = "127.0.0.1:" + listen_port.to_string()
   let initial_state = adb_proto::AdbStateEvent::{ serial: serial, adb: "connected", message: "", screens: None }
   let initial_json = initial_state.to_json()
+  let clean_dev = sanitize_phone_text(ask.device.unwrap_or(""), 80)
+  let clean_android = sanitize_phone_text(ask.android.unwrap_or(""), 20)
   let entry = ActivePhone::{
     key: phone_key,
     offer_id: offer_id,
     workspace: workspace,
     owner_email: owner_email,
     owner_name: owner_name,
-    device_name: ask.device.unwrap_or("android"),
-    android: ask.android.unwrap_or(""),
+    device_name: if clean_dev != "" { clean_dev } else { "android" },
+    android: clean_android,
     package_name: ask.package_name.unwrap_or(""),
     pair_open: ask.pair.unwrap_or(false),
     serial: serial,
@@ -457,6 +466,7 @@ fn handle_share_phone(
     token: share_token,
     alive: alive,
     tunnel_tokens: tunnel_tokens,
+    link: new_phone_link_state(lang, ask.adbd != Some(false), ask.connect, host_runtime::CancelToken::new()),
   }
   phones.set(phone_key, entry)
   let spawn_init_json = own_str(initial_json)
@@ -503,9 +513,12 @@ fn retire_phone_entry(
       }
       ph.alive.store(0)
       host_runtime::cancel(ph.token)
-      ph.state_wake.stop()
-      match ph.reverse_handoff { Some(ch) => ch.close(); None => () }
-      retired_phones.set(ph.offer_id, ph)
+      host_runtime::cancel(ph.link.probe_token)
+      match ph.reverse_handoff { Some(ch) => { ch.close(); ph.reverse_handoff = None }; None => () }
+      if !ph.link.state_wake_released {
+        ph.state_wake.stop()
+        retired_phones.set(ph.offer_id, ph)
+      }
       let _ = phones.remove(phone_key)
       let _ = reply.send(Ok(()))
     }
@@ -571,6 +584,7 @@ fn handle_admit_grant_door_conn(
   store : DevicesStore,
   doors : Map[String, ActiveDoor],
   grant_server_pids : Mutex[Map[String, Int]],
+  allow_station_closing : Bool,
   now_ms : Int64,
   grant_id : String,
   expected_workspace : String,
@@ -578,33 +592,11 @@ fn handle_admit_grant_door_conn(
   accepted_fd : Int,
   reply : Channel[Result[host_runtime::CancelToken, String]],
 ) -> Unit {
-  let door = match doors.get(grant_id) {
-    Some(d) => d
-    None => {
-      let _ = reply.send(Err("this grant door is closed"))
-      return
-    }
-  }
   let holders = match os_tcp_fd_pids(accepted_fd) {
     Ok(h) => h
     Err(e) => { let _ = reply.send(Err(e)); return }
   }
-  let ctx = GateContext::new(cfg.self_pid)
-  match store.get_phone_request(grant_id) {
-    Ok(Some(g)) => ctx.set_runners(g.session, parse_pid_csv(runners_csv))
-    Ok(None) => { let _ = reply.send(Err("unknown grant")); return }
-    Err(e) => { let _ = reply.send(Err(e)); return }
-  }
-  let spid_map = grant_server_pids.lock()
-  let extra_pid = spid_map.get(grant_id).unwrap_or(0)
-  grant_server_pids.unlock()
-  match gate_check(store, ctx, grant_id, expected_workspace, holders, now_ms, extra_allowed_pid=extra_pid) {
-    Err(e) => { let _ = reply.send(Err(e)); return }
-    Ok(_) => ()
-  }
-  let child_tok = host_runtime::CancelToken::new()
-  door.tunnel_tokens.push(child_tok)
-  let _ = reply.send(Ok(child_tok))
+  let _ = reply.send(admit_grant_door_holders(cfg, store, doors, grant_server_pids, allow_station_closing, now_ms, grant_id, expected_workspace, runners_csv, holders))
 }
 
 fn handle_open_grant_door(
@@ -632,7 +624,7 @@ fn handle_open_grant_door(
   }
   let port = tcp_local_port(w, listen_fd)
   let door_token = host_runtime::CancelToken::new()
-  doors.set(grant_id, ActiveDoor::{ grant_id: grant_id, port: port, adb_server_port: 0, adb_server_pid: 0, adb_door_token: None, token: door_token, tunnel_tokens: [] })
+  doors.set(grant_id, ActiveDoor::{ grant_id: grant_id, port: port, adb_server_port: 0, adb_server_pid: 0, adb_door_token: None, token: door_token, tunnel_tokens: [], internal_tokens: [] })
   let spawn_grant_id = own_str(grant_id)
   let spawn_ws = own_str(expected_workspace)
   let spawn_runners = own_str(runners_csv)
@@ -648,6 +640,7 @@ fn handle_decide_phone_grant(
   now_secs : Int64,
   dec : grant_proto::PhoneDecideRequest,
   reply : Channel[Result[String, String]],
+  event_subs : Array[DeviceEventsQueue] = [],
 ) -> Unit {
   let existing = match store.get_phone_request(dec.request_id) {
     Ok(Some(r)) => r
@@ -658,17 +651,22 @@ fn handle_decide_phone_grant(
     grant_proto::GrantStatus::Pending => ()
     _ => { let _ = reply.send(Err("the request is no longer pending")); return }
   }
-  let ws = match store.session_workspace(existing.session) {
-    Ok(Some(v)) => v
+  let sess = match store.get_session_info(existing.session) {
+    Ok(Some(s)) => s
     Ok(None) => { let _ = reply.send(Err("no such session")); return }
     Err(e) => { let _ = reply.send(Err(e)); return }
   }
+  let ws = sess.ws.unwrap_or(store.home_workspace)
   if ws != dec.workspace {
     let _ = reply.send(Err("cross-workspace decision denied"))
     return
   }
-  if existing.owner != dec.email {
+  if ascii_lower(existing.owner) != ascii_lower(dec.email) {
     let _ = reply.send(Err("only the owner may decide this request"))
+    return
+  }
+  if dec.grant_scope.is_some() && sess.archived_at.is_some() {
+    let _ = reply.send(Err("the chat is archived"))
     return
   }
   let updated = match dec.grant_scope {
@@ -684,7 +682,7 @@ fn handle_decide_phone_grant(
       exp: None,
       thread: existing.thread,
       card_ts: existing.card_ts,
-      why: Some("denied"),
+      why: None,
       last_used_at: None,
       signed: None,
       link: existing.link,
@@ -703,19 +701,26 @@ fn handle_decide_phone_grant(
       thread: existing.thread,
       card_ts: existing.card_ts,
       why: None,
-      last_used_at: Some(now_ms),
+      last_used_at: match sc { grant_proto::GrantScope::Idle => Some(now_ms); _ => None },
       signed: existing.signed,
       link: existing.link,
       told_link: existing.told_link,
     }
   }
   let card = match (dec.thread, dec.card_n) {
-    (Some(th), Some(cn)) => Some(ClosedCard::{ thread: th, n: cn, viewer: dec.email, at: now_ms })
+    (Some(th), Some(cn)) => Some(ClosedCard::{ thread: th, n: cn, viewer: ascii_lower(dec.email), at: now_ms })
     _ => None
   }
-  match store.settle_phone_request_atomic(updated, true, true, dec.email, now_ms, card) {
+  match store.settle_phone_request_atomic(updated, true, true, ascii_lower(dec.email), now_ms, card) {
     Ok(_) => {
       let _ = store.replay_card_outcomes(now_ms)
+      emit_device_event(event_subs, DeviceEvent::{
+        name: "adb-grant",
+        data_json: phone_request_shown_json(store, updated),
+        workspace: ws,
+        email: ascii_lower(updated.owner),
+        key: "adb-grant\u{0}" + updated.id,
+      })
       let _ = reply.send(Ok(updated.to_json()))
     }
     Err(e) => { let _ = reply.send(Err(e)) }
@@ -732,6 +737,10 @@ fn handle_revoke_phone_grant(
   email : String,
   workspace : String,
   reply : Channel[Result[Unit, String]],
+  phone_displays : Option[PhoneDisplays] = None,
+  grant_servers : Option[GrantServers] = None,
+  on_revoked : () -> Unit = fn() -> Unit { () },
+  event_subs : Array[DeviceEventsQueue] = [],
 ) -> Unit {
   let existing = match store.get_phone_request(id) {
     Ok(Some(r)) => r
@@ -747,7 +756,7 @@ fn handle_revoke_phone_grant(
     let _ = reply.send(Err("cross-workspace revoke denied"))
     return
   }
-  if existing.owner != email {
+  if ascii_lower(existing.owner) != ascii_lower(email) {
     let _ = reply.send(Err("only its owner takes a grant back"))
     return
   }
@@ -773,7 +782,15 @@ fn handle_revoke_phone_grant(
     Err(e) => { let _ = reply.send(Err(e)) }
     Ok(_) => {
       let _ = store.replay_card_outcomes(now_ms)
-      cut_phone_grant_tunnels(doors, phones, id, ascii_lower(email), workspace)
+      on_revoked()
+      let _ = revoke_grant_teardown(phone_displays, grant_servers, doors, phones, id, ascii_lower(email), workspace)
+      emit_device_event(event_subs, DeviceEvent::{
+        name: "adb-grant",
+        data_json: phone_request_shown_json(store, ended),
+        workspace: ws,
+        email: ascii_lower(ended.owner),
+        key: "adb-grant\u{0}" + ended.id,
+      })
       let _ = reply.send(Ok(()))
     }
   }

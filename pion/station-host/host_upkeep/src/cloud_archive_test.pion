@@ -1,0 +1,488 @@
+// Full end-to-end parity for `station/test/cloud-archive.test.ts` and `station/test/cloud-archive-move.test.ts`:
+// sealing, 15-day eviction, upload/HEAD failures, stale receipts on new messages, shared transcripts,
+// byte-for-byte restore & direct attachment reads, Antigravity derived cache cleanup, restored-station
+// receipt recovery without 64-starvation + 10-min cooldown, missing chunk & scoped object cache,
+// default_hidden / pending_cards preservation, external repo uploads untouched, bounded upkeep cursor,
+// and handover bring-back (reachable vs unreachable).
+
+import "base_codec"
+import "crypto"
+import "locate"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+struct CaBucket {
+  objects : Map[String, Bytes]
+  missing : Map[String, Bool]
+  multiparts : Map[String, Map[Int, Bytes]]
+  mut fail_puts : Bool
+  mut fail_gets : Bool
+  mut fail_lists : Bool
+  mut head_mode : String
+  mut puts : Int
+  mut lists : Int
+  mut multiparts_completed : Int
+}
+
+fn CaBucket::new() -> CaBucket {
+  CaBucket::{ objects: Map::new(), missing: Map::new(), multiparts: Map::new(), fail_puts: false, fail_gets: false, fail_lists: false, head_mode: "ok", puts: 0, lists: 0, multiparts_completed: 0 }
+}
+
+fn ca_query_param(url : String, name : String) -> Option[String] {
+  let parts = url.split("?")
+  if parts.length() < 2 { return None }
+  for kv in parts[1].split("&") {
+    let eq = kv.split("=")
+    if eq.length() >= 2 && eq[0] == name {
+      return Some(eq[1].replace("%2F", "/").replace("%2f", "/").replace("%3A", ":"))
+    }
+  }
+  None
+}
+
+fn CaBucket::send(self : CaBucket, bucket_name : String) -> (String, String, Map[String, String], Bytes) -> Result[station_replica::S3HttpResponse, String] {
+  fn(method : String, url : String, _h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let base = "http://127.0.0.1:9000/" + bucket_name + "/"
+    let without_q = url.split("?")[0]
+    let key = if without_q.starts_with(base) { without_q.slice(base.length(), without_q.length()) } else { "" }
+    if method == "POST" && url.contains("uploads") {
+      if self.fail_puts { return Err("put failed") }
+      let uid = "u-" + key
+      self.multiparts.set(uid, Map::new())
+      return Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: ("<InitiateMultipartUploadResult><UploadId>" + uid + "</UploadId></InitiateMultipartUploadResult>").to_bytes() })
+    }
+    if method == "POST" && url.contains("uploadId=") {
+      let uid = ca_query_param(url, "uploadId").unwrap_or("")
+      match self.multiparts.get(uid) {
+        Some(parts) => {
+          let nums = parts.keys()
+          nums.sort()
+          let arr : Array[Bytes] = []
+          let mut total = 0
+          for n in nums {
+            let b = parts[n]
+            arr.push(b)
+            total = total + b.length()
+          }
+          self.objects.set(key, bytes_concat(arr, total))
+          let _ = self.multiparts.remove(uid)
+          self.puts = self.puts + 1
+          self.multiparts_completed = self.multiparts_completed + 1
+          return Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: "<CompleteMultipartUploadResult/>".to_bytes() })
+        }
+        None => return Ok(station_replica::S3HttpResponse::{ status: 404, headers: Map::new(), body: Bytes::new(0) })
+      }
+    }
+    if method == "DELETE" && url.contains("uploadId=") {
+      let uid = ca_query_param(url, "uploadId").unwrap_or("")
+      let _ = self.multiparts.remove(uid)
+      return Ok(station_replica::S3HttpResponse::{ status: 204, headers: Map::new(), body: Bytes::new(0) })
+    }
+    if method == "PUT" {
+      if self.fail_puts { return Err("put failed") }
+      if url.contains("partNumber=") {
+        let uid = ca_query_param(url, "uploadId").unwrap_or("")
+        let pn = match base_codec::json_parse(ca_query_param(url, "partNumber").unwrap_or("0")) { Ok(base_codec::Json::Num(n, _)) => n.to_int(); _ => 0 }
+        match self.multiparts.get(uid) {
+          Some(parts) => {
+            parts.set(pn, body)
+            let hdrs : Map[String, String] = Map::new()
+            hdrs.set("etag", "\"p" + pn.to_string() + "\"")
+            return Ok(station_replica::S3HttpResponse::{ status: 200, headers: hdrs, body: Bytes::new(0) })
+          }
+          None => return Ok(station_replica::S3HttpResponse::{ status: 404, headers: Map::new(), body: Bytes::new(0) })
+        }
+      }
+      self.puts = self.puts + 1
+      self.objects.set(key, body)
+      return Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: Bytes::new(0) })
+    }
+    if method == "HEAD" {
+      if self.head_mode == "offline" { return Err("offline") }
+      if self.head_mode == "refused" { return Ok(station_replica::S3HttpResponse::{ status: 403, headers: Map::new(), body: Bytes::new(0) }) }
+      if self.head_mode == "missing" || self.missing.contains(key) {
+        return Ok(station_replica::S3HttpResponse::{ status: 404, headers: Map::new(), body: Bytes::new(0) })
+      }
+      match self.objects.get(key) {
+        Some(b) => {
+          let hdrs : Map[String, String] = Map::new()
+          hdrs.set("content-length", b.length().to_string())
+          return Ok(station_replica::S3HttpResponse::{ status: 200, headers: hdrs, body: Bytes::new(0) })
+        }
+        None => return Ok(station_replica::S3HttpResponse::{ status: 404, headers: Map::new(), body: Bytes::new(0) })
+      }
+    }
+    if method == "GET" && url.contains("list-type=2") {
+      self.lists = self.lists + 1
+      if self.fail_lists { return Err("list failed") }
+      let pfx = ca_query_param(url, "prefix").unwrap_or("")
+      let sb = StringBuilder::new()
+      sb.write_string("<ListBucketResult><IsTruncated>false</IsTruncated>")
+      let ks = self.objects.keys()
+      ks.sort()
+      for k in ks {
+        if pfx == "" || k.starts_with(pfx) {
+          sb.write_string("<Contents><Key>")
+          sb.write_string(station_replica::escape_xml(k))
+          sb.write_string("</Key></Contents>")
+        }
+      }
+      sb.write_string("</ListBucketResult>")
+      return Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: sb.to_string().to_bytes() })
+    }
+    if method == "GET" {
+      if self.fail_gets { return Err("fetch failed") }
+      if self.missing.contains(key) {
+        return Ok(station_replica::S3HttpResponse::{ status: 404, headers: Map::new(), body: Bytes::new(0) })
+      }
+      match self.objects.get(key) {
+        Some(b) => return Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: b })
+        None => return Ok(station_replica::S3HttpResponse::{ status: 404, headers: Map::new(), body: Bytes::new(0) })
+      }
+    }
+    Err("unsupported method " + method)
+  }
+}
+
+fn ca_backup_cfg(s3_on : Bool, include_transcripts : Bool, days : Int, bucket_name : String) -> station_replica::NormalizedBackupConfig {
+  let s3_arr : Array[base_codec::Json] = if s3_on {
+    [base_codec::json_obj([
+      ("id", base_codec::json_str("r2")), ("name", base_codec::json_str("R2")),
+      ("endpoint", base_codec::json_str("http://127.0.0.1:9000")), ("bucket", base_codec::json_str(bucket_name)),
+      ("prefix", base_codec::json_str("stillfail-backup")),
+      ("accessKeyId", base_codec::json_str("ak")), ("secretAccessKey", base_codec::json_str("sk")),
+      ("encryptionKey", base_codec::json_str(CB_KEY_HEX)),
+      ("includeTranscripts", base_codec::json_bool(include_transcripts)),
+    ])]
+  } else {
+    []
+  }
+  station_replica::read_backup_config(base_codec::json_obj([
+    ("backup", base_codec::json_obj([
+      ("s3", base_codec::json_arr(s3_arr)),
+      ("evictArchivedAfterDays", base_codec::json_num(days.to_double())),
+    ])),
+  ]))
+}
+
+struct CaRig {
+  root : String
+  db : sql_db::Db
+  bucket : CaBucket
+  now_ref : Array[Int64]
+  home_dir : String
+}
+
+fn CaRig::new() -> CaRig {
+  let root = "/tmp/host-upkeep-ca-" + station_sys::random_hex(8).unwrap_or("x")
+  let home_dir = root + "/homes/cc"
+  debug_assert(station_sys::mkdir_p(home_dir + "/projects/x"), "mkdir home")
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  CaRig::{ root: root, db: db, bucket: CaBucket::new(), now_ref: [0L], home_dir: home_dir }
+}
+
+fn ca_test_locate(home_dir : String) -> (Array[locate::Source], Array[String]) -> Result[Array[(String, String)], String] {
+  fn(sources : Array[locate::Source], _places : Array[String]) -> Result[Array[(String, String)], String] {
+    let out : Array[(String, String)] = []
+    for src in sources {
+      if src.runtime == "claude" {
+        let p = home_dir + "/projects/x/" + src.id + ".jsonl"
+        if station_sys::lstat_raw(p).is_some() { out.push((p, src.runtime)) }
+        else if station_sys::lstat_raw(p + ".zst").is_some() { out.push((p + ".zst", src.runtime)) }
+      } else if src.runtime == "codex" {
+        let p = home_dir + "/sessions/2026/12/08/rollout-2026-12-08T00-00-00-" + src.id + ".jsonl"
+        if station_sys::lstat_raw(p).is_some() { out.push((p, src.runtime)) }
+        else if station_sys::lstat_raw(p + ".zst").is_some() { out.push((p + ".zst", src.runtime)) }
+      }
+    }
+    Ok(out)
+  }
+}
+
+fn CaRig::cloud(
+  self : CaRig,
+  s3_on : Bool = true,
+  include_transcripts : Bool = true,
+  days : Int = 15,
+  origin : String = "st",
+  formerly : Array[String] = [],
+  bucket_name : String = "kept",
+  check_most : Int = CLOUD_CHECK_MOST,
+  seal_most : Int = CLOUD_SEAL_MOST,
+  is_stopping : () -> Bool = fn() -> Bool { false },
+  yield_asks : () -> Unit = fn() -> Unit {},
+  on_evicted : (Array[Int64], Array[String]) -> Unit = fn(_ : Array[Int64], _ : Array[String]) -> Unit {},
+  pace : () -> Option[station_replica::S3Pace] = fn() -> Option[station_replica::S3Pace] { None },
+  config_held : (() -> Result[Bool, String]) -> Result[Bool, String] = fn(f : () -> Result[Bool, String]) -> Result[Bool, String] { f() },
+) -> CloudArchive {
+  CloudArchive::new(CloudArchiveConfig::{
+    data: self.root,
+    origin: origin,
+    home: fn() -> Option[String] { Some("ws") },
+    formerly: fn() -> Array[String] { formerly },
+    backup: fn() -> station_replica::NormalizedBackupConfig { ca_backup_cfg(s3_on, include_transcripts, days, bucket_name) },
+    now: fn() -> Int64 { self.now_ref[0] },
+    send: self.bucket.send(bucket_name),
+    pace: pace,
+    config_held: config_held,
+    restoring: fn(_ : String) -> Bool { false },
+    profiles: fn() -> Array[(String, String)] { [("cc", self.home_dir)] },
+    locate_fn: ca_test_locate(self.home_dir),
+    is_stopping: is_stopping,
+    yield_asks: yield_asks,
+    on_evicted: on_evicted,
+    log_info: fn(_ : String) -> Unit {},
+    log_warn: fn(_ : String) -> Unit {},
+    check_most: check_most,
+    seal_most: seal_most,
+    evict_most: CLOUD_EVICT_MOST,
+  })
+}
+
+fn CaRig::add_archived(self : CaRig, key : String, tid : Int64, archived_at : Int64, rt_id : String) -> (String, String, String) {
+  let ws_dir = self.root + "/sessions/thread/" + key + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws_dir + "/uploads"), "mkdir uploads")
+  let upload = ws_dir + "/uploads/shot.png"
+  debug_assert(station_sys::write_file_atomic(upload, "a picture".to_bytes()), "write upload")
+  let tr_path = self.home_dir + "/projects/x/" + rt_id + ".jsonl"
+  debug_assert(station_sys::write_file_atomic(tr_path, "{\"type\":\"user\",\"text\":\"history\"}\n".to_bytes()), "write transcript")
+  cb_run(
+    self.db,
+    "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, runtime_session_id, created_at, last_active_at, archived_at) VALUES ('" +
+    key + "', 'cl', 'thread', 'claude', 'cc', '" + ws_dir + "', 'tok-" + key + "', '" + rt_id + "', 1, 1, " + archived_at.to_string() + ")",
+  )
+  cb_run(self.db, "INSERT INTO threads (id, surface, channel, thread_ts, created_at) VALUES (" + tid.to_string() + ", 'slack', 'C1', 't-" + key + "', 1)")
+  cb_run(self.db, "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (" + tid.to_string() + ", '" + key + "', 'cl', 1)")
+  cb_run(self.db, "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (" + tid.to_string() + ", 1, 'message', 'm1-" + key + "', 'person', 'lin@example.com', 'hello', 1)")
+  cb_run(self.db, "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (" + tid.to_string() + ", 2, 'message', 'm2-" + key + "', 'agent', '" + key + "', 'an answer', 2)")
+  cb_run(self.db, "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome) VALUES ('turn1-" + key + "', '" + key + "', 'prompt', 1, 2, 'completed')")
+  cb_run(self.db, "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome) VALUES ('turn2-" + key + "', '" + key + "', 'prompt', 3, 4, 'completed')")
+  (tr_path, upload, ws_dir)
+}
+
+fn ca_cleanup(root : String) -> Unit {
+  match station_sys::realpath(root) {
+    Some(r) => { let _ = ca_rm_tree_under(r, r) }
+    None => ()
+  }
+}
+
+test "parity(cloud-archive): no target / no transcripts / 14d seal / 15d evict / upload & HEAD failures / restore & attachment & re-evict" {
+  // 1. No S3 target or includeTranscripts=false -> nothing sealed or evicted.
+  for tc in [(false, true), (true, false)] {
+    let rig = CaRig::new()
+    let (tr, up, _) = rig.add_archived("s1", 1L, 1000L, "rt-1")
+    let cloud = rig.cloud(s3_on=tc.0, include_transcripts=tc.1)
+    let r = match cloud.upkeep(rig.db, 1000L + 100L * CLOUD_DAY_MS) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(r.sealed == 0 && r.evicted == 0, "no seal/evict without transcript target")
+    debug_assert(rig.bucket.objects.length() == 0, "bucket empty")
+    debug_assert(station_sys::lstat_raw(tr).is_some() && station_sys::lstat_raw(up).is_some(), "files stay")
+    rig.db.close()
+    ca_cleanup(rig.root)
+  }
+
+  // 2. Under 1 day: not sealed; at 14 days: sealed under stillfail-backup/archive/, not evicted; at 15 days: evicted.
+  let rig = CaRig::new()
+  let (tr, up, _) = rig.add_archived("s1", 1L, 1000L, "rt-1")
+  let cloud = rig.cloud()
+  rig.now_ref[0] = 1000L + CLOUD_DAY_MS / 2L
+  let r0 = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r0.sealed == 0 && r0.evicted == 0, "not sealed within 1 day")
+  rig.now_ref[0] = 1000L + 14L * CLOUD_DAY_MS
+  let r14 = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r14.sealed == 1 && r14.evicted == 0, "sealed at 14d, not evicted")
+  for k in rig.bucket.objects.keys() { debug_assert(k.starts_with("stillfail-backup/archive/"), "under archive prefix: " + k) }
+  let puts_after_seal = rig.bucket.puts
+  let r14b = match cloud.upkeep(rig.db, 1000L + 14L * CLOUD_DAY_MS + 3600000L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r14b.sealed == 0 && rig.bucket.puts == puts_after_seal, "sealed already: 0 puts")
+
+  // 3. Manifest HEAD missing / refused / offline blocks eviction; ok evicts.
+  rig.now_ref[0] = 1000L + 15L * CLOUD_DAY_MS
+  for mode in ["missing", "refused", "offline"] {
+    rig.bucket.head_mode = mode
+    let rm = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(rm.evicted == 0 && station_sys::lstat_raw(tr).is_some(), "head=" + mode + " keeps disk")
+  }
+  rig.bucket.head_mode = "ok"
+  let r15 = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r15.evicted == 1, "evicted at 15d")
+  debug_assert(station_sys::lstat_raw(tr).is_none() && station_sys::lstat_raw(up).is_none(), "transcript & upload evicted")
+  debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM entries WHERE thread = 1") == 1, "last entry kept")
+  debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM turns WHERE session_key = 's1'") == 1, "latest turn kept")
+
+  // 4. Direct attachment read without writing to disk + chat/transcript restore + BACK_KEEP_MS + 0-put re-evict.
+  match cloud.attachment(rig.db, "s1", "shot.png") {
+    Ok(Some(b)) => debug_assert(b.to_string() == "a picture", "attachment bytes match")
+    _ => panic("attachment shot.png")
+  }
+  debug_assert(station_sys::lstat_raw(up).is_none(), "attachment did not write to disk")
+  match cloud.attachment(rig.db, "s1", "none.png") { Ok(None) => (); _ => panic("none.png") }
+  let targets = ca_backup_cfg(true, true, 15, "kept").s3
+  debug_assert(cloud_bring_back(rig.root, "st", rig.db, targets, rig.bucket.send("kept"), rig.now_ref[0], "s1", true, false).is_ok(), "chat back")
+  debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM entries WHERE thread = 1") == 2, "all entries back")
+  debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM turns WHERE session_key = 's1'") == 2, "all turns back")
+  debug_assert(cloud_bring_back(rig.root, "st", rig.db, targets, rig.bucket.send("kept"), rig.now_ref[0], "s1", false, true).is_ok(), "files back")
+  debug_assert(station_sys::lstat_raw(tr).is_some() && station_sys::lstat_raw(up).is_some(), "files restored")
+  // Within BACK_KEEP_MS (1 day): not re-evicted; past it: re-evicted with 0 new PUTs.
+  let r_wait = match cloud.upkeep(rig.db, rig.now_ref[0] + CLOUD_DAY_MS / 2L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r_wait.evicted == 0, "kept for BACK_KEEP_MS")
+  let puts_before_reevict = rig.bucket.puts
+  rig.now_ref[0] = rig.now_ref[0] + CLOUD_DAY_MS + 60000L
+  let r_re = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r_re.evicted == 1 && rig.bucket.puts == puts_before_reevict, "re-evicted with 0 puts")
+
+  // 5. Upload failure writes no receipt and evicts nothing.
+  let rig2 = CaRig::new()
+  let (tr2, _, _) = rig2.add_archived("s1", 1L, 1000L, "rt-2")
+  let cloud2 = rig2.cloud()
+  rig2.bucket.fail_puts = true
+  rig2.now_ref[0] = 1000L + 30L * CLOUD_DAY_MS
+  let rf = match cloud2.upkeep(rig2.db, rig2.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(rf.sealed == 0 && rf.evicted == 0 && station_sys::lstat_raw(tr2).is_some(), "fail_puts keeps disk")
+  rig2.bucket.fail_puts = false
+  let rok = match cloud2.upkeep(rig2.db, rig2.now_ref[0] + CLOUD_DAY_MS) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(rok.sealed == 1 && rok.evicted == 1 && station_sys::lstat_raw(tr2).is_none(), "recovers after fail_puts")
+  rig.db.close()
+  rig2.db.close()
+  ca_cleanup(rig.root)
+  ca_cleanup(rig2.root)
+}
+
+test "parity(cloud-archive): shared transcript, continuing thread, derived caches, missing chunk & scoped cache, external uploads, restored recovery & cursor bounds" {
+  // 1. Shared transcript stays on disk while rest evicts; external repo uploads untouched; default_hidden preserved.
+  let rig = CaRig::new()
+  let shared_id = "aaaaaaaa-0000-4000-8000-000000000001"
+  let (tr_a, _, _) = rig.add_archived("s1", 1L, 1000L, shared_id)
+  cb_run(rig.db, "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, runtime_session_id, created_at, last_active_at) VALUES ('s-live', 'cl', 'thread', 'claude', 'cc', '/w', 'tok-live', '" + shared_id + "', 1, 1)")
+  cb_run(rig.db, "UPDATE threads SET default_hidden = 1 WHERE id = 1")
+  let own_repo = "/tmp/host-upkeep-own-" + station_sys::random_hex(6).unwrap_or("x")
+  debug_assert(station_sys::mkdir_p(own_repo + "/uploads"), "own repo")
+  debug_assert(station_sys::write_file_atomic(own_repo + "/uploads/theirs.txt", "own".to_bytes()), "write own")
+  cb_run(rig.db, "UPDATE sessions SET workspace = '" + own_repo + "' WHERE key = 's1'")
+  let cloud = rig.cloud()
+  rig.now_ref[0] = 1000L + 20L * CLOUD_DAY_MS
+  let r1 = match cloud.upkeep(rig.db, rig.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r1.evicted == 1, "rest evicted")
+  debug_assert(station_sys::lstat_raw(tr_a).is_some(), "shared transcript stays")
+  debug_assert(station_sys::lstat_raw(own_repo + "/uploads/theirs.txt").is_some(), "external repo upload stays")
+  // Platform thread continues while evicted: n=3 added -> stale receipt blocks evict_now -> upkeep brings back, re-seals, re-evicts.
+  cb_run(rig.db, "INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (1, 3, 'message', 'm3', 'person', 'lin@example.com', 'while away', 3)")
+  debug_assert(match cloud.evict_now(rig.db, "s1") { Ok(v) => !v; Err(_) => false }, "stale receipt blocks evict_now")
+  let r_cont = match cloud.upkeep(rig.db, rig.now_ref[0] + CLOUD_DAY_MS) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r_cont.sealed >= 1 && r_cont.evicted == 1, "brought back, re-sealed, re-evicted")
+  let targets = ca_backup_cfg(true, true, 15, "kept").s3
+  debug_assert(cloud_bring_back(rig.root, "st", rig.db, targets, rig.bucket.send("kept"), rig.now_ref[0], "s1", true, true).is_ok(), "bring back after cont")
+  debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM entries WHERE thread = 1") == 3, "all 3 entries preserved")
+  debug_assert(cb_count(rig.db, "SELECT default_hidden AS c FROM threads WHERE id = 1") == 1, "default_hidden preserved")
+
+  // 2. Antigravity derived caches dropped while plan.md stays.
+  let agy_id = "bbbbbbbb-0000-4000-8000-000000000002"
+  cb_run(rig.db, "INSERT INTO runtime_sessions (session_key, id, profile, at, runtime) VALUES ('s1', '" + agy_id + "', 'cc', 0, 'agy')")
+  let brain = rig.home_dir + "/.gemini/antigravity-cli/brain/" + agy_id
+  for d in CLOUD_AGY_DERIVED {
+    debug_assert(station_sys::mkdir_p(brain + "/" + d), "mkdir derived")
+    debug_assert(station_sys::write_file_atomic(brain + "/" + d + "/cache.bin", "derived".to_bytes()), "write derived")
+  }
+  debug_assert(station_sys::write_file_atomic(brain + "/plan.md", "kept".to_bytes()), "write plan")
+  let dropped = match cloud.drop_derived_caches(rig.db, "s1") { Ok(n) => n; Err(e) => panic(e) }
+  debug_assert(dropped == CLOUD_AGY_DERIVED.length(), "all derived dirs dropped")
+  debug_assert(station_sys::lstat_raw(brain + "/plan.md").is_some(), "plan.md stays")
+  rig.db.close()
+  ca_cleanup(rig.root)
+  ca_cleanup(own_repo)
+
+  // 3. Missing chunk on HEAD invalidates cache & receipt; another bucket under same id re-uploads everything.
+  let rig3 = CaRig::new()
+  let (tr3, _, _) = rig3.add_archived("s1", 1L, 1000L, "rt-3")
+  let cloud3 = rig3.cloud()
+  rig3.now_ref[0] = 1000L + 2L * CLOUD_DAY_MS
+  debug_assert(match cloud3.upkeep(rig3.db, rig3.now_ref[0]) { Ok(v) => v.sealed == 1; Err(_) => false }, "sealed")
+  let mut chunk_k = ""
+  for k in rig3.bucket.objects.keys() { if k.contains("/chunks/") { chunk_k = k } }
+  debug_assert(chunk_k != "", "found chunk key")
+  rig3.bucket.missing.set(chunk_k, true)
+  debug_assert(match cloud3.evict_now(rig3.db, "s1") { Ok(v) => !v; Err(_) => false }, "missing chunk blocks evict")
+  debug_assert(station_sys::lstat_raw(tr3).is_some(), "transcript stays")
+  let _ = rig3.bucket.missing.remove(chunk_k)
+  let _ = rig3.bucket.objects.remove(chunk_k)
+  let puts_b = rig3.bucket.puts
+  debug_assert(match cloud3.upkeep(rig3.db, rig3.now_ref[0] + CLOUD_DAY_MS) { Ok(v) => v.sealed == 1; Err(_) => false }, "re-sealed missing chunk")
+  debug_assert(rig3.bucket.objects.contains(chunk_k) && rig3.bucket.puts > puts_b, "chunk re-uploaded")
+  cb_run(rig3.db, "UPDATE cloud_archives SET has_transcripts = 0")
+  let moved_cloud = rig3.cloud(bucket_name="elsewhere")
+  let puts_m = rig3.bucket.puts
+  debug_assert(moved_cloud.seal(rig3.db, "s1", "r2").is_ok(), "sealed to elsewhere bucket")
+  debug_assert(rig3.bucket.puts - puts_m >= 3, "scoped cache re-uploaded all objects")
+  rig3.db.close()
+  ca_cleanup(rig3.root)
+
+  // 4. Restored station with 70 unreceipted fake sessions ahead finds BOTH archived conversations in 1 search + 10-min cooldown.
+  let rig4 = CaRig::new()
+  let _ = rig4.add_archived("s1", 1L, 1000L, "rt-4a")
+  let _ = rig4.add_archived("s2", 2L, 1001L, "rt-4b")
+  let c4 = rig4.cloud(origin="st")
+  rig4.now_ref[0] = 1001L + 16L * CLOUD_DAY_MS
+  let r4 = match c4.upkeep(rig4.db, rig4.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r4.evicted == 2, "both evicted")
+  for i in 0..<70 {
+    cb_run(rig4.db, "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at, cloud_evicted_at) VALUES ('aaa-" + i.to_string() + "', 'cl', 'thread', 'claude', 'cc', '/nowhere', 'tok-g-" + i.to_string() + "', 1, 1, 1, 1)")
+  }
+  cb_run(rig4.db, "DELETE FROM cloud_archives")
+  let restored = rig4.cloud(origin="st-new", formerly=["st"])
+  let found_n = match restored.recover_receipts(rig4.db) { Ok(n) => n; Err(e) => panic(e) }
+  debug_assert(found_n == 2, "both conversations recovered past 70 unreceipted")
+  let lists1 = rig4.bucket.lists
+  cb_run(rig4.db, "DELETE FROM cloud_archives")
+  let found_cool = match restored.recover_receipts(rig4.db) { Ok(n) => n; Err(e) => panic(e) }
+  debug_assert(found_cool == 0 && rig4.bucket.lists == lists1, "10-min cooldown skips re-listing")
+  rig4.now_ref[0] = rig4.now_ref[0] + 660000L
+  let found_after = match restored.recover_receipts(rig4.db) { Ok(n) => n; Err(e) => panic(e) }
+  debug_assert(found_after == 2 && rig4.bucket.lists > lists1, "re-listed after 11 minutes")
+
+  // 5. Cursor bounds: seal_most=1 across 3 conversations seals 1 per round without skipping any.
+  let rig5 = CaRig::new()
+  let _ = rig5.add_archived("s1", 1L, 1000L, "rt-5a")
+  let _ = rig5.add_archived("s2", 2L, 1001L, "rt-5b")
+  let _ = rig5.add_archived("s3", 3L, 1002L, "rt-5c")
+  let c5 = rig5.cloud(seal_most=1)
+  rig5.now_ref[0] = 1002L + 2L * CLOUD_DAY_MS
+  for round in 1..<4 {
+    let rr = match c5.upkeep(rig5.db, rig5.now_ref[0]) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(rr.sealed == 1, "round " + round.to_string() + " sealed 1")
+    debug_assert(cb_count(rig5.db, "SELECT COUNT(*) AS c FROM cloud_archives") == round, "total receipts == round")
+  }
+  rig4.db.close()
+  rig5.db.close()
+  ca_cleanup(rig4.root)
+  ca_cleanup(rig5.root)
+}
+
+test "parity(cloud-archive-move): sealed & evicted chat brought back whole before handover when reachable, refused cleanly when unreachable" {
+  for reachable in [true, false] {
+    let rig = CaRig::new()
+    let (tr, _, _) = rig.add_archived("s1", 1L, 1000L, "rt-mv")
+    let cloud = rig.cloud()
+    rig.now_ref[0] = 1000L + 2L * CLOUD_DAY_MS
+    debug_assert(cloud.seal(rig.db, "s1", "r2").is_ok(), "seal")
+    debug_assert(match cloud.evict_now(rig.db, "s1") { Ok(v) => v; Err(_) => false }, "evict_now")
+    debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM threads WHERE id = 1 AND cloud_evicted_at IS NOT NULL") == 1, "evicted")
+    rig.bucket.fail_gets = !reachable
+    let targets = ca_backup_cfg(true, true, 15, "kept").s3
+    let res = cloud_bring_back(rig.root, "st", rig.db, targets, rig.bucket.send("kept"), rig.now_ref[0], "s1", true, true)
+    if reachable {
+      debug_assert(res.is_ok(), "reachable bring_back ok")
+      debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM entries WHERE thread = 1") == 2, "all messages back")
+      debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM threads WHERE id = 1 AND cloud_evicted_at IS NOT NULL") == 0, "not evicted")
+      debug_assert(station_sys::lstat_raw(tr).is_some(), "transcript back")
+    } else {
+      debug_assert(res.is_err(), "unreachable refused")
+      debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM threads WHERE id = 1 AND cloud_evicted_at IS NOT NULL") == 1, "stays evicted")
+      debug_assert(cb_count(rig.db, "SELECT COUNT(*) AS c FROM cloud_archives WHERE conversation_key = 's1'") == 1, "receipt kept")
+    }
+    rig.db.close()
+    ca_cleanup(rig.root)
+  }
+}

@@ -1,0 +1,178 @@
+import "base_codec"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Real-thread integration test for `host_sessions::ReadIndexBuilder::start_with_gate`
+// (station/test/search-job-workspace.test.ts:259-291).
+// Runs inside `fn main(w : World)` so `ReadIndexBuilder::start_with_gate` spawns its real
+// background worker thread under `scope(w, ...)`; the test never calls `step`/`step_one_with`.
+
+fn sjbg_prop(j : base_codec::Json, k : String) -> base_codec::Json {
+  match j {
+    base_codec::Json::Obj(pairs) => {
+      for p in pairs {
+        let (pk, pv) = p
+        if pk == k { return pv }
+      }
+      base_codec::Json::Null
+    }
+    _ => base_codec::Json::Null
+  }
+}
+
+fn sjbg_hit_keys(res : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match sjbg_prop(res, "groups") {
+    base_codec::Json::Arr(gs) => {
+      for g in gs {
+        match sjbg_prop(g, "hits") {
+          base_codec::Json::Arr(hs) => {
+            for h in hs {
+              match sjbg_prop(h, "key") {
+                base_codec::Json::Str(k) => out.push(k)
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn sjbg_run_search(db : sql_db::Db, dir : String, ws : String, raw : String) -> Result[base_codec::Json, String] {
+  let stop = host_runtime::CancelToken::new()
+  let viewer = host_upkeep::UpkeepViewer::{ workspace: ws, home: false, scopes: [], email: "", lang: "en", manage: false }
+  let noop_read = fn(_p : String) -> Result[String, String] { Err("enoent") }
+  let noop_files = fn(_v : host_upkeep::UpkeepViewer, _w : Array[String], _l : Int, _t : host_runtime::CancelToken, _d : Int64) -> Result[Option[base_codec::Json], String] { Ok(None) }
+  let noop_log = fn(_m : String) -> Unit { () }
+  let out = host_upkeep::run_local_search_with(db, dir, stop, viewer, raw, noop_read, noop_files, noop_log)?
+  match base_codec::json_parse(out) {
+    Ok(j) => Ok(j)
+    Err(e) => Err("parse search result: " + e)
+  }
+}
+
+fn sjbg_int_col(db : sql_db::Db, sql : String, col : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(r)) => match r.get(col) {
+      Some(base_codec::Json::Num(n, _)) => n.to_int64()
+      _ => -1L
+    }
+    _ => -1L
+  }
+}
+
+fn test_search_job_bg_start_with_gate(w : World, base : String) -> Result[Unit, String] {
+  let dir = base + "/search-job-bg"
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+  if !station_sys::mkdir_p(dir) {
+    return Err("mkdir " + dir)
+  }
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => return Err("Db::create: " + e.message)
+  }
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err("init_schema: " + e.message) }
+  }
+  match host_sessions::read_indexes(db) {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err("read_indexes: " + e) }
+  }
+  match db.exec(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s','ember','thread','claude','cc','/work','s',1,1,'mine');" +
+    "INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('job','s','needle','run','/work','job','exited',1,'');" +
+    "DELETE FROM session_list_rows; UPDATE session_list_meta SET complete=0, last_rowid=NULL, end_rowid=(SELECT MAX(rowid) FROM sessions) WHERE id=1;",
+  ) {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err("seed: " + e.message) }
+  }
+
+  let poll_db = match sql_db::Db::attach(path) {
+    Ok(d) => d
+    Err(e) => { db.close(); return Err("Db::attach: " + e.message) }
+  }
+
+  let mut test_err : Option[String] = None
+  let stop = host_runtime::CancelToken::new()
+  scope(w, fn(owners : Scope) -> Unit {
+    let b = host_sessions::ReadIndexBuilder::start_with_gate(w, owners, path, stop, false)
+
+    // 1. Handover closed: job search uses fallback, returns j:job with building=true,
+    // and real background worker stays gated (does not finish audit).
+    match sjbg_run_search(db, dir, "mine", "{\"query\":\"needle\",\"kinds\":[\"job\"],\"limit\":10}") {
+      Ok(r1) => {
+        let k1 = sjbg_hit_keys(r1)
+        if k1.length() != 1 || k1[0] != "j:job" {
+          test_err = Some("fallback job search expected [j:job]")
+        } else if !(sjbg_prop(r1, "building") is base_codec::Json::Bool(true)) {
+          test_err = Some("expected building=true while handover closed")
+        }
+      }
+      Err(e) => test_err = Some("r1 failed: " + e)
+    }
+
+    if test_err.is_none() {
+      sleep_ms(w, 80)
+      let comp0 = sjbg_int_col(poll_db, "SELECT complete FROM session_list_meta WHERE id=1", "complete")
+      let audit0 = sjbg_int_col(poll_db, "SELECT complete FROM search_job_session_audit WHERE id=1", "complete")
+      if comp0 != 0L {
+        test_err = Some("session_list_meta.complete changed before handover release: " + comp0.to_string())
+      } else if audit0 == 1L {
+        test_err = Some("search_job_session_audit finished before handover release")
+      }
+    }
+
+    // 2. Release handover: poll ONLY from second SQLite connection until real background worker
+    // finishes search_job_session_audit (never calling step/drain in the test).
+    if test_err.is_none() {
+      b.release_handover()
+      let mut finished = false
+      for _ in 0..<250 {
+        if sjbg_int_col(poll_db, "SELECT complete FROM search_job_session_audit WHERE id=1", "complete") == 1L {
+          finished = true
+          break
+        }
+        sleep_ms(w, 20)
+      }
+      if !finished {
+        test_err = Some("real background worker did not complete search_job_session_audit within 5s")
+      }
+    }
+
+    // 3. Subsequent job search uses prepared scope and reports building=false.
+    if test_err.is_none() {
+      match sjbg_run_search(db, dir, "mine", "{\"query\":\"needle\",\"kinds\":[\"job\"],\"limit\":10}") {
+        Ok(r2) => {
+          let k2 = sjbg_hit_keys(r2)
+          if k2.length() != 1 || k2[0] != "j:job" {
+            test_err = Some("prepared job search expected [j:job]")
+          } else if !(sjbg_prop(r2, "building") is base_codec::Json::Bool(false)) {
+            test_err = Some("expected building=false after background worker completed audit")
+          }
+        }
+        Err(e) => test_err = Some("r2 failed: " + e)
+      }
+    }
+
+    b.stop()
+  })
+
+  poll_db.close()
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+  match test_err {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}

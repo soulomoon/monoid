@@ -7,7 +7,8 @@ import { createServer } from "node:https";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { adminCall } from "./e2e/member-door.ts";
+import { askTab } from "../../../station/src/browser/farview-agent.ts";
+import { adminCall, LineReader, writeLine } from "./e2e/member-door.ts";
 
 const WebSocket = createRequire(new URL("../../../station/package.json", import.meta.url))("ws");
 
@@ -207,6 +208,153 @@ async function verifySharedPasskey(member, db, origin, page, data, call, events,
   assert.match(await assertion(mcp(origin, token)), /^(AbortError|NotAllowedError|TimeoutError)$/, "a different context cannot sign with that passkey");
 }
 
+async function chromeCookies(call, update) {
+  const browser = await call("browser", { engine: "chrome" });
+  const url = /DevTools for this chat: (ws:\/\/[^\s]+)/.exec(browser.content[0].text)?.[1];
+  assert.ok(url, browser.content[0].text);
+  const socket = new WebSocket(url, { handshakeTimeout: 8000 });
+  const received = on(socket, "message", { signal: AbortSignal.timeout(8000) });
+  try {
+    await once(socket, "open");
+    socket.send(JSON.stringify(update
+      ? { id: 1, method: "Storage.setCookies", params: { cookies: [update] } }
+      : { id: 1, method: "Storage.getCookies" }));
+    for await (const [raw] of received) {
+      const message = JSON.parse(raw);
+      if (message.id === 1) {
+        if (update) {
+          assert.ok(message.result && !message.error, "Chrome wrote the refreshed fixture cookie");
+          return;
+        }
+        assert.ok(Array.isArray(message.result?.cookies), "Chrome returned the chat's cookies");
+        return message.result.cookies;
+      }
+    }
+    throw new Error("Chrome did not answer Storage.getCookies");
+  } finally {
+    await received.return();
+    socket.close();
+  }
+}
+
+async function farviewCookies(call, update) {
+  const browser = await call("browser", { engine: "farview" });
+  const port = Number(/\(agent port (\d+)\)/.exec(browser.content[0].text)?.[1]);
+  assert.ok(port > 0, browser.content[0].text);
+  const response = await askTab(port, { kind: "cookies", verb: update ? "set" : "get", arg: update ? JSON.stringify([update]) : "" });
+  assert.equal(response.kind, "value");
+  if (update) assert.doesNotMatch(response.value, /^error:/);
+  else return JSON.parse(response.value);
+}
+
+async function verifyBrowserGrant({ member, other, origin, data, db, site, item, ungranted, engine, events, passkeyPage, credential }) {
+  const opened = await adminCall(member, "POST", "/sessions", {}, Buffer.from(JSON.stringify({
+    runtime: "claude", profile: "local", title: "Browser grant recipient",
+  })));
+  assert.equal(opened.status, 200, opened.body);
+  const { key: session } = JSON.parse(opened.body);
+  const thread = await adminCall(member, "POST", "/threads", {}, Buffer.from(JSON.stringify({ session, title: "Browser grant" })));
+  assert.ok(thread.status >= 200 && thread.status < 300, thread.body);
+  const { token } = db.prepare("SELECT token FROM sessions WHERE key=?").get(session);
+  const recipient = mcp(origin, token);
+  const cookies = engine === "chrome" ? chromeCookies : farviewCookies;
+  const signedIn = async () => (await cookies(recipient)).some(cookie => cookie.name === "fixture_session");
+  assert.equal(await signedIn(), false, "a fresh chat has none of the saved cookies");
+  const ask = async () => {
+    const output = await recipient("secret_use", { item, mode: "browser", hosts: [site], reason: "Reuse the local sign-in fixture" });
+    assert.equal(output.isError ?? false, false, output.content[0].text);
+    const request = /request (r_[A-Z0-9]+)/.exec(output.content[0].text)?.[1];
+    assert.ok(request, output.content[0].text);
+    return request;
+  };
+  const approve = (conn, request, timeout) => adminCall(conn, "POST", "/vault/plain/grants", {},
+    Buffer.from(JSON.stringify({ request, scope: "hour", ...(timeout ? { timeout } : {}) })));
+  const waitClean = async (request) => {
+    const path = join(data, "browser", "contexts.json");
+    const changes = watch(join(data, "browser"), { signal: AbortSignal.timeout(15000) });
+    let next = changes.next();
+    try {
+      for (;;) {
+        const ledger = JSON.parse(await readFile(path, "utf8"));
+        if (!(ledger.signedIn[session] ?? []).some(row => row.request === request)) return;
+        await next;
+        next = changes.next();
+      }
+    } finally { await changes.return(); }
+  };
+  const timed = await ask();
+  assert.equal((await approve(other, timed)).status, 409);
+  assert.equal(await signedIn(), false, "another member cannot install the sign-in");
+  const approved = await approve(member, timed, { kind: "fixed", seconds: 5 });
+  assert.equal(approved.status, 200, approved.body);
+  assert.equal(await signedIn(), true);
+  const persisted = JSON.parse(await readFile(join(data, "browser", "contexts.json"), "utf8"));
+  assert.deepEqual(persisted.signedIn[session].find(row => row.request === timed).sites, [site]);
+  assert.ok(!JSON.stringify(persisted).includes("private-cookie"));
+  const shell = await recipient("secret_run", { grant: timed, command: "true" });
+  assert.equal(shell.isError, true, "browser authorization cannot run shell commands");
+  const stream = await member.openBi();
+  await writeLine(stream, { method: "GET", path: "/admin/api/events?noping=1", headers: {} });
+  await stream.finish();
+  const reader = new LineReader(stream);
+  assert.equal((await reader.line()).status, 200);
+  const version = db.prepare("SELECT version FROM vault_plain WHERE ws='team' AND id=?").get(item).version;
+  await cookies(recipient, { name: "fixture_session", value: "local-renewed", domain: site, path: "/" });
+  await waitClean(timed);
+  const renewalDeadline = once(AbortSignal.timeout(10000), "abort").then(() => assert.fail("vault renewal was not told to its owner"));
+  let buffer = "";
+  let event;
+  while (!event) {
+    const chunk = await Promise.race([reader.chunk(), renewalDeadline]);
+    assert.ok(chunk, "vault owner's event stream ended");
+    buffer += chunk.toString("utf8");
+    let end;
+    while ((end = buffer.indexOf("\n\n")) !== -1) {
+      const frame = buffer.slice(0, end).split("\n");
+      buffer = buffer.slice(end + 2);
+      if (!frame.includes("event: vault-plain")) continue;
+      const row = JSON.parse(frame.find(line => line.startsWith("data: ")).slice(6));
+      if (row.id === item && row.version === version + 1) event = row;
+    }
+  }
+  assert.equal(event.fields, undefined, "the renewal event carries no credentials");
+  assert.deepEqual({ ...db.prepare("SELECT item, session, kind, detail FROM vault_audit WHERE ws='team' AND request=?").get(timed) },
+    { item, session, kind: "renewed", detail: "" });
+  assert.equal(await signedIn(), false, "expiry removes the granted cookies");
+  const renewed = JSON.parse(db.prepare("SELECT json_extract(body,'$.fields.cookies') AS value FROM vault_plain WHERE ws='team' AND id=?").get(item).value);
+  assert.equal((renewed.cookies ?? renewed).find(cookie => cookie.name === "fixture_session")?.value, "local-renewed");
+  assert.equal((await cookies(ungranted)).some(cookie => cookie.name === "fixture_session"), true,
+    "cleanup does not affect the different chat's original state");
+
+  const live = await ask();
+  assert.equal((await approve(member, live)).status, 200);
+  assert.equal(await signedIn(), true);
+  if (engine === "farview") {
+    assert.ok((await chromeCookies(recipient)).some(cookie => cookie.name === "fixture_session" && cookie.value === "local-renewed"),
+      "a first switch to Chrome restores the chat's still-approved Farview sign-in");
+  }
+  const challenge = async () => {
+    const observed = once(events, "site-passkey-asserted", { signal: AbortSignal.timeout(9000) });
+    const [[id]] = await Promise.all([observed,
+      chromeTab(recipient, passkeyPage + "/site-passkey-assert", { evaluate: "fixtureAssert()", focusData: data })]);
+    return id;
+  };
+  if (credential) assert.equal(await challenge(), credential, "the recipient's page can use the granted passkey");
+  const current = JSON.parse(db.prepare("SELECT body FROM vault_plain WHERE ws='team' AND id=?").get(item).body);
+  const deleted = await adminCall(member, "PUT", "/vault/plain", {}, Buffer.from(JSON.stringify({
+    id: item, version: current.version + 1, kind: "browser", at: Math.floor(Date.now() / 1000), deleted: true,
+  })));
+  assert.equal(deleted.status, 200, deleted.body);
+  await waitClean(live);
+  if (engine === "farview") {
+    assert.equal((await chromeCookies(recipient)).some(cookie => cookie.name === "fixture_session"), false,
+      "revocation also clears the grant from Chrome");
+  }
+  assert.equal(await signedIn(), false, "deleting the item revokes the cookies already installed");
+  if (credential) assert.match(await challenge(), /^(AbortError|NotAllowedError|TimeoutError)$/,
+    "the same browser cannot use the removed passkey");
+}
+
 async function verifyArchivedSignin(member, db, data, origin, session, call, page, events) {
   const archive = async () => {
     const response = await fetch(origin + "/admin-api/sessions/" + encodeURIComponent(session) + "/archive", { method: "POST" });
@@ -251,12 +399,12 @@ async function verifyArchivedSignin(member, db, data, origin, session, call, pag
   assert.equal(db.prepare("SELECT status FROM signin_asks WHERE id=?").get(held.id).status, "ended");
 }
 
-async function signinState(db, data, session, wanted) {
+async function signinState(db, data, session, wanted, ready = () => true) {
   const watcher = watch(data, { signal: AbortSignal.timeout(12000) });
   try {
     for (;;) {
       const row = db.prepare("SELECT id,status,body FROM signin_asks WHERE session=? ORDER BY rowid DESC LIMIT 1").get(session);
-      if (row?.status === wanted) return row;
+      if (row?.status === wanted && ready(row)) return row;
       await watcher.next().catch(err => { throw new Error(`Waiting for ${wanted}, last state ${row?.status}`, { cause: err }); });
     }
   } finally { await watcher.return(); }
@@ -416,8 +564,12 @@ export async function verifySiteSignin({ member, other, origin, page: httpPage, 
         assert.equal((await approve(other)).status, 409);
         const approved = await approve(member);
         assert.equal(approved.status, 200, approved.body);
-        const kept = db.prepare("SELECT body FROM signin_asks WHERE id=?").get(closed.id);
-        assert.equal(JSON.parse(kept.body).kept, "granted");
+        await signinState(db, data, session, "done", row => {
+          if (row.id !== closed.id || JSON.parse(row.body).kept !== "granted") return false;
+          const stored = JSON.parse(row.body);
+          const latest = db.prepare("SELECT card FROM entries WHERE thread=? AND kind='edit' AND target=(SELECT n FROM entries WHERE thread=? AND ts=?) ORDER BY n DESC LIMIT 1").get(stored.thread, stored.thread, stored.cardTs);
+          return latest && JSON.parse(latest.card).signin.outcome.kept === "granted";
+        });
         const items = db.prepare("SELECT json_extract(body,'$.fields') AS fields FROM vault_plain WHERE ws=? AND owner=?").all("team", "lin@example.com");
         const fields = items.map(item => JSON.parse(item.fields)).find(item => item.cookies);
         const state = JSON.parse(fields.cookies);
@@ -444,10 +596,14 @@ export async function verifySiteSignin({ member, other, origin, page: httpPage, 
       assert.equal(denied.status, 409, denied.body);
       const approved = await adminCall(member, "POST", "/vault/plain/saves", {}, Buffer.from(JSON.stringify({ request: approval })));
       assert.equal(approved.status, 200, approved.body);
-      const kept = db.prepare("SELECT json_extract(body,'$.fields.cookies') AS value FROM vault_plain WHERE ws='team' AND owner=? AND json_extract(body,'$.name')=? ORDER BY rowid DESC LIMIT 1").get("lin@example.com", direct.name);
+      const kept = db.prepare("SELECT id, json_extract(body,'$.fields.cookies') AS value FROM vault_plain WHERE ws='team' AND owner=? AND json_extract(body,'$.name')=? ORDER BY rowid DESC LIMIT 1").get("lin@example.com", direct.name);
       const snapshot = JSON.parse(kept.value);
       assert.ok((snapshot.cookies ?? snapshot).some(cookie => cookie.name === "fixture_session" && cookie.value === "private-cookie"));
-      if (engine === "chrome") await verifyArchivedSignin(member, db, data, origin, session, call, page, events);
+      await verifyBrowserGrant({ member, other, origin, data, db, site: request.site, item: kept.id, ungranted: call, engine,
+        events, passkeyPage: page, credential });
+      if (engine === "chrome") {
+        await verifyArchivedSignin(member, db, data, origin, session, call, page, events);
+      }
     } finally {
       releaseFocus?.();
       db.close();

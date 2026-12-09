@@ -69,3 +69,52 @@ test("an agent whose turns never worked for anyone opens a chat for its chat's s
     await r.close();
   }
 });
+
+test("opening a new platform thread via slack_api records the session's human starter, never the session key", async () => {
+  const r = new Rig({ link: true });
+  try {
+    const a = say("<@UBOT> announce release", { user: "U1" });
+    await r.accept(a);
+    await settle();
+    const key = sessionKey("cl", "C1", a.threadTs);
+    const starter = r.session(key).createdBy;
+    assert.equal(starter, "slack:cl:U1");
+    // The agent starts a new Slack thread in another channel via slack_api.
+    r.chat.answers.set("chat.postMessage", { ok: true, channel: "C2", ts: "2000.000100" });
+    await r.call(key, "slack_api", { method: "chat.postMessage", params: { channel: "C2", text: "release notes" } });
+    const opened = r.thread("C2", "2000.000100");
+    assert.equal(opened.createdBy, starter, "new outbound platform thread must keep the human starter, not the session key");
+    // Even if turns have no person (legacy / pre-attribution turns), chat_create and chat_list(me) stay on starter.
+    r.store.db.prepare("UPDATE turns SET person = NULL WHERE session_key = ?").run(key);
+    await r.call(key, "chat_create", { for: "me", key: "followup", text: "check rollout" });
+    const child = r.store.openedBy(key)[0]!.child;
+    assert.equal(r.session(child).createdBy, starter);
+    assert.equal(r.store.homeChat(child)!.createdBy, starter);
+  } finally {
+    await r.close();
+  }
+});
+
+test("legacy thread whose created_by was written as the session key is skipped by chat_create and chat_list(me)", async () => {
+  const r = new Rig({ link: true });
+  try {
+    const a = say("<@UBOT> track rollout", { user: "U1" });
+    await r.accept(a);
+    await settle();
+    const key = sessionKey("cl", "C1", a.threadTs);
+    const starter = r.session(key).createdBy;
+    assert.equal(starter, "slack:cl:U1");
+    // Simulate a legacy outbound thread opened before this fix whose created_by was the parent session key.
+    const polluted = r.store.openThread(r.hub.surface("cl"), "C_POLLUTED", "3000.000100", null, key);
+    r.store.joinThread(polluted.id, key, "cl");
+    r.store.db.prepare("UPDATE turns SET person = NULL WHERE session_key = ?").run(key);
+    await r.call(key, "chat_create", { for: "me", key: "sub", text: "verify metrics" });
+    const child = r.store.openedBy(key)[0]!.child;
+    assert.equal(r.session(child).createdBy, starter, "starterOf must skip polluted thread.created_by === session key");
+    assert.equal(r.store.homeChat(child)!.createdBy, starter);
+    const listed = await r.call(key, "chat_list", { created_by: "me" });
+    assert.ok(listed.includes(child), `chat_list(created_by="me") must resolve to ${starter}, got: ${listed}`);
+  } finally {
+    await r.close();
+  }
+});

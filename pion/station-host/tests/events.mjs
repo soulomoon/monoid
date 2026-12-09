@@ -15,7 +15,7 @@ async function start() {
   // Watch before spawn so a fast startup cannot race registration.
   const changed = watch(root, { recursive: true, signal: AbortSignal.timeout(5000) });
   const pending = changed.next();
-  child = spawn(binary, ["run", "--data-dir", root], { stdio: "inherit", env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1" } });
+  child = spawn(binary, ["run", "--data-dir", root], { stdio: "inherit", env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_JOB_CGROUP: "0" } });
   ended = once(child, "exit");
   try {
     let event = await pending;
@@ -64,7 +64,7 @@ try {
   const ovRes = await fetch(`http://127.0.0.1:${mcpPort}/admin-api/overview`, { signal: AbortSignal.timeout(5000) });
   assert.equal(ovRes.status, 200);
   const ov = await ovRes.json();
-  assert.deepEqual(ov.features, ["terminal", "projects", "stationMove"]);
+  assert.deepEqual(ov.features, ["terminal", "projects", "stationMove", "scheduling"]);
   assert.deepEqual(ov.disabledRuntimes, ["dsh", "pi"]);
   const live = await event(first, null);
   assert.equal(live.name, "health");

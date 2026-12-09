@@ -14,6 +14,11 @@
 // more is put in a file and the agent shown its first 2,000, so three of this repository's files told at once, 35,000,
 // reached it as a quarter of the first; 2026-11-10). The files wait in a line, root first: each call tells what fits, a file longer
 // than a call's room in pieces cut between its paragraphs, and the next tool, whatever it touches, is told what follows.
+// What each file was last known to say is kept by its SHA-256: a file touched again with those words (a checkout that
+// rewrote it) is not told again, and one whose words were told under another path still saying them (the same
+// repository's rules in each of its worktrees) is told as one line naming it: told whole each time, 17 worktrees of one
+// repository were 17 copies of its rules in one context. Words changed, or changed back, are told whole.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -111,6 +116,18 @@ try {
 const kept = JSON.stringify(seen);
 /// The files waiting to be told, in order: `at` is how far into `file` (as it was at `mtime`) the session was told.
 /// Kept in the record under a name no file has (every file's is absolute).
+const record = (value) => (value !== null && typeof value === "object" && !Array.isArray(value) ? value : {});
+/// The words told to their end, by their SHA-256: a file told them. Kept under a name no file has.
+const texts = record(seen.texts);
+/// What the session knows each file to say, by its SHA-256: told it, named the file holding it, or wrote it itself.
+const hashes = record(seen.hashes);
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+/// The session knows `file` to say `hash`.
+const knows = (file, hash) => {
+  if (hash === null) delete hashes[file];
+  else hashes[file] = hash;
+  seen.hashes = hashes;
+};
 const line = Array.isArray(seen.waiting) ? seen.waiting.filter((w) => typeof w?.file === "string" && typeof w.at === "number") : [];
 
 const named = paths();
@@ -126,6 +143,12 @@ for (const dir of dirs) {
       seen[file] = mtime;
       const waiting = line.findIndex((w) => w.file === file);
       if (before !== undefined && own.has(file)) {
+        // It wrote them: it knows these words, though no other file is named as saying them for it.
+        let words = null;
+        try {
+          words = sha(readFileSync(file, "utf8"));
+        } catch {}
+        knows(file, words);
         if (waiting >= 0) line.splice(waiting, 1);
         continue;
       }
@@ -178,6 +201,24 @@ while (line.length > 0) {
     line.shift();
     continue;
   }
+  // Words the session knows this file to say: not again. Words told under another path still saying them: a line naming it.
+  const hash = sha(text);
+  if (next.at === 0) {
+    if (hashes[next.file] === hash) {
+      line.shift();
+      continue;
+    }
+    const first = texts[hash];
+    if (typeof first === "string" && first !== next.file && hashes[first] === hash) {
+      const same = `${next.file} says the same as ${first}, told before: follow it in ${scopeOf(next.file)}${sep} too.`;
+      if (told.length > 0 && same.length > room) break;
+      told.push(same);
+      room -= same.length + BETWEEN.length;
+      knows(next.file, hash);
+      line.shift();
+      continue;
+    }
+  }
   /// How many lines of the file end at or before `to`.
   const lines = (to) => text.slice(0, to).split("\n").length - (to === 0 || text[to - 1] === "\n" ? 1 : 0);
   const head = (which) => `Contents of ${next.file} (the repository's rules for agents working in ${scopeOf(next.file)}${sep}; follow them)${which}:\n\n`;
@@ -185,6 +226,10 @@ while (line.length > 0) {
   if (last.length + text.length - next.at <= room) {
     told.push(last + text.slice(next.at));
     room -= told.at(-1).length + BETWEEN.length;
+    // Told to its end: these words are told, under this path.
+    texts[hash] = next.file;
+    seen.texts = texts;
+    knows(next.file, hash);
     line.shift();
     continue;
   }

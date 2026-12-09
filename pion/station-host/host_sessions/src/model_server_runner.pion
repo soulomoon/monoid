@@ -1,0 +1,776 @@
+import "base_codec"
+import "host_native"
+import "host_runtime"
+import "net"
+import "proc"
+import "station_common"
+import "station_sys"
+
+// Model-server runner persistence, port tracking, and process-group supervision
+// (station/src/agents/model-servers.ts:936-1137).
+// Kept strictly under `<data>/run/model-runners` so agent orphan sweeps never touch model servers.
+
+let MODEL_SERVER_START_SLACK_MS : Int64 = 5000L
+let MODEL_SERVER_RECONNECT_MS : Array[Int64] = [200L, 1000L, 5000L, 15000L]
+
+fn model_runners_dir(data : String) -> String {
+  data + "/run/model-runners"
+}
+
+fn model_runner_prefix(recipe_id : String) -> String {
+  "model-" + recipe_id + "-"
+}
+
+fn model_runner_ports_file(data : String) -> String {
+  data + "/run/model-runner-ports.json"
+}
+
+fn valid_port_json(j : base_codec::Json) -> Option[Int] {
+  match j {
+    Num(n, _) if n == n.floor() && n > 0.0 && n < 65536.0 => Some(n.to_int())
+    _ => None
+  }
+}
+
+/// Reads `<data>/run/model-runner-ports.json` (runner id -> port).
+fn read_runner_ports(data : String) -> Map[String, Int] {
+  let ports : Map[String, Int] = Map::new()
+  let raw = match station_sys::read_file_strict(model_runner_ports_file(data)) {
+    Ok(b) => b.to_string()
+    Err(_) => return ports
+  }
+  match base_codec::json_parse(raw) {
+    Ok(Obj(entries)) => {
+      for kv in entries {
+        match valid_port_json(kv.1) {
+          Some(p) => ports.set(kv.0, p)
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  ports
+}
+
+fn write_json_0600_atomic(data : String, path : String, doc : base_codec::Json) -> Result[Unit, String] {
+  let run_dir = data + "/run"
+  if !station_sys::mkdir_p(run_dir) {
+    return Err("cannot create run directory " + run_dir)
+  }
+  let raw = base_codec::json_stringify(doc)
+  if !station_sys::write_file_atomic(path, raw.to_bytes(), 384) {
+    return Err("cannot write " + path)
+  }
+  Ok(())
+}
+
+/// Persists runner `id`'s port before the runner is spawned; when `alive` is given, drops ports of dead runners.
+fn keep_runner_port(data : String, id : String, port : Int, alive~ : Option[Array[String]] = None) -> Result[Unit, String] {
+  let kept = read_runner_ports(data)
+  let out : Array[(String, base_codec::Json)] = []
+  let keys = kept.keys()
+  keys.sort()
+  for k in keys {
+    if k == id { continue }
+    let include_k = match alive {
+      Some(xs) => xs.contains(k)
+      None => true
+    }
+    if include_k {
+      out.push((k, base_codec::json_int(kept[k])))
+    }
+  }
+  out.push((id, base_codec::json_int(port)))
+  write_json_0600_atomic(data, model_runner_ports_file(data), base_codec::json_obj(out))
+}
+
+/// Drops ports of runners not in `alive`, rewriting `<data>/run/model-runner-ports.json` only if anything changed.
+fn pruned_runner_ports(data : String, alive : Array[String]) -> Result[Map[String, Int], String] {
+  let kept = read_runner_ports(data)
+  let ports : Map[String, Int] = Map::new()
+  let out : Array[(String, base_codec::Json)] = []
+  let keys = kept.keys()
+  keys.sort()
+  for k in keys {
+    if alive.contains(k) {
+      let p = kept[k]
+      ports.set(k, p)
+      out.push((k, base_codec::json_int(p)))
+    }
+  }
+  if ports.length() != kept.length() {
+    write_json_0600_atomic(data, model_runner_ports_file(data), base_codec::json_obj(out))?
+  }
+  Ok(ports)
+}
+
+/// Resolves a runner's listening port: kept port first, else `--port <n>` in `args`, else None.
+fn port_of_runner(id : String, args : ImmArray[String], kept : Map[String, Int]) -> Option[Int] {
+  match kept.get(id) {
+    Some(p) => return Some(p)
+    None => ()
+  }
+  for i in 0..<args.length() {
+    if args[i] == "--port" && i + 1 < args.length() {
+      let s = args[i + 1].trim()
+      if s.length() == 0 { return None }
+      let mut acc = 0
+      let mut ok = true
+      for j in 0..<s.length() {
+        let ch = s.to_bytes()[j].to_int() & 0xFF
+        if ch < 48 || ch > 57 { ok = false; break }
+        acc = acc * 10 + (ch - 48)
+        if acc >= 65536 { ok = false; break }
+      }
+      if ok && acc > 0 { return Some(acc) }
+      return None
+    }
+  }
+  None
+}
+
+/// Process-group identity check (`station/src/agents/model-servers.ts` `Alive` & `sameStart`).
+enum ProcessAlive {
+  Yes
+  No
+  Unknown
+}
+
+fn same_start(started_ms : Option[Int64], recorded_ms : Option[Int64]) -> ProcessAlive {
+  match (started_ms, recorded_ms) {
+    (Some(s), Some(r)) => {
+      let diff = if s >= r { s - r } else { r - s }
+      if diff <= MODEL_SERVER_START_SLACK_MS { ProcessAlive::Yes } else { ProcessAlive::No }
+    }
+    _ => ProcessAlive::Unknown
+  }
+}
+
+let NEXT_SERVER_PROC_GEN : AtomicInt = AtomicInt::new(1)
+
+fn next_server_proc_gen() -> Int64 {
+  NEXT_SERVER_PROC_GEN.fetch_add(1).to_int64()
+}
+
+/// Event-driven link to a model server's runner (`station/src/agents/model-servers.ts` `RunnerLink`).
+struct RunnerLinkHandle {
+  opened : () -> Bool
+  /// Blocks until the runner reports process exit (`true`) or connection close (`false`).
+  wait_event : () -> Bool
+  signal : (String) -> Unit
+  done : () -> Unit
+  detach : () -> Unit
+}
+
+struct SupervisedDeps {
+  connect : () -> RunnerLinkHandle
+  alive : () -> ProcessAlive
+  kill : (String) -> Unit
+  /// Sleeps up to `ms`, returning early if `wake` is cancelled (zero polling).
+  wait_or_exit : (Int64, host_runtime::CancelToken) -> Unit
+  errors : () -> String
+}
+
+/// Managed handle to a running model server process (`station/src/agents/model-servers.ts` `ServerProcess`).
+struct ServerProcess {
+  gen : Int64
+  is_exited : () -> Bool
+  on_exit : (() -> Unit) -> Unit
+  end : () -> Result[Unit, String]
+  detach : () -> Unit
+  errors : () -> String
+}
+
+struct SuperviseState {
+  mut left : Bool
+  mut is_gone : Bool
+  mut link : RunnerLinkHandle
+  exit_callbacks : Array[() -> Unit]
+  exit_tok : host_runtime::CancelToken
+}
+
+fn mark_supervised_gone(st_lock : Mutex[SuperviseState]) -> Unit {
+  let st = st_lock.lock()
+  if st.is_gone {
+    st_lock.unlock()
+    return
+  }
+  st.is_gone = true
+  let exit_tok = st.exit_tok
+  let cbs : Array[() -> Unit] = []
+  for cb in st.exit_callbacks { cbs.push(cb) }
+  st.exit_callbacks.clear()
+  st_lock.unlock()
+  host_runtime::cancel(exit_tok)
+  for cb in cbs { cb() }
+}
+
+/// Supervises a model server under its runner (`station/src/agents/model-servers.ts` `supervise`).
+/// - A closed socket is NOT an exit while `alive() != No`: reconnects with `MODEL_SERVER_RECONNECT_MS` backoff.
+/// - Never signals the process group on a lost connection.
+/// - `end()` signals via runner TERM (5s), then process group TERM (5s) & KILL (5s) ONLY while `alive() == Yes`.
+fn supervise_with(spawn_fn : (() -> Unit) -> Unit, o : SupervisedDeps) -> ServerProcess {
+  let first = (o.connect)()
+  let exit_tok = host_runtime::CancelToken::new()
+  let st_lock : Mutex[SuperviseState] = Mutex::new(SuperviseState::{
+    left: false,
+    is_gone: false,
+    link: first,
+    exit_callbacks: [],
+    exit_tok: exit_tok,
+  })
+  let stop_tok = host_runtime::CancelToken::new()
+  let watch_loop = fn() -> Unit {
+    let mut watched = first
+    while true {
+      let exited_ev = (watched.wait_event)()
+      let (stop_now, cur_gone) = {
+        let st = st_lock.lock()
+        let res = (st.left || st.is_gone, st.is_gone)
+        st_lock.unlock()
+        res
+      }
+      if stop_now || cur_gone { return }
+      if exited_ev {
+        mark_supervised_gone(st_lock)
+        return
+      }
+      // Connection closed without exit: reconnect with backoff while process group is not confirmed dead.
+      let mut n = 0
+      let mut reconnected = false
+      while !reconnected {
+        let done_check = {
+          let st = st_lock.lock()
+          let d = st.left || st.is_gone
+          st_lock.unlock()
+          d
+        }
+        if done_check { return }
+        if (o.alive)() is ProcessAlive::No {
+          mark_supervised_gone(st_lock)
+          return
+        }
+        let idx = if n < MODEL_SERVER_RECONNECT_MS.length() { n } else { MODEL_SERVER_RECONNECT_MS.length() - 1 }
+        (o.wait_or_exit)(MODEL_SERVER_RECONNECT_MS[idx], stop_tok)
+        n = n + 1
+        let after_wait = {
+          let st = st_lock.lock()
+          let d = st.left || st.is_gone
+          st_lock.unlock()
+          d
+        }
+        if after_wait { return }
+        let next = (o.connect)()
+        if (next.opened)() {
+          let st = st_lock.lock()
+          if st.left || st.is_gone {
+            st_lock.unlock()
+            (next.detach)()
+            return
+          }
+          st.link = next
+          st_lock.unlock()
+          watched = next
+          reconnected = true
+        }
+      }
+    }
+  }
+  spawn_fn(watch_loop)
+  let wait_exit_up_to = fn(ms : Int64) -> Bool {
+    let already = {
+      let st = st_lock.lock()
+      let g = st.is_gone
+      st_lock.unlock()
+      g
+    }
+    if already { return true }
+    (o.wait_or_exit)(ms, exit_tok)
+    let st = st_lock.lock()
+    let g = st.is_gone
+    st_lock.unlock()
+    g
+  }
+  ServerProcess::{
+    gen: next_server_proc_gen(),
+    is_exited: fn() -> Bool {
+      let st = st_lock.lock()
+      let g = st.is_gone
+      st_lock.unlock()
+      g
+    },
+    on_exit: fn(cb : () -> Unit) -> Unit {
+      let call_now = {
+        let st = st_lock.lock()
+        if st.is_gone {
+          st_lock.unlock()
+          true
+        } else {
+          st.exit_callbacks.push(cb)
+          st_lock.unlock()
+          false
+        }
+      }
+      if call_now { cb() }
+    },
+    end: fn() -> Result[Unit, String] {
+      supervise_end_protocol(st_lock, o.alive, o.kill, wait_exit_up_to)
+    },
+    detach: fn() -> Unit {
+      let cur_link = {
+        let st = st_lock.lock()
+        st.left = true
+        let l = st.link
+        st_lock.unlock()
+        l
+      }
+      host_runtime::cancel(stop_tok)
+      (cur_link.detach)()
+    },
+    errors: o.errors,
+  }
+}
+
+fn supervise(w : World, s : Scope, o : SupervisedDeps) -> ServerProcess {
+  let _ = w
+  supervise_with(fn(f : () -> Unit) -> Unit { spawn(s, f) }, o)
+}
+
+fn port_free_local(w : World, port : Int) -> Bool {
+  let fd = tcp_listen(w, "127.0.0.1", port)
+  if fd < 0 {
+    false
+  } else {
+    tcp_close(w, fd)
+    true
+  }
+}
+
+fn free_port_local() -> Result[Int, String] {
+  match host_native::sock_listen_local() {
+    Ok((lid, port)) => {
+      host_native::sock_listen_close(lid)
+      Ok(port)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+struct ModelRunnerInfo {
+  id : String
+  runner_pid : Int
+  pgid : Int
+  started_at : Option[Int64]
+  socket : String
+  args : ImmArray[String]
+}
+
+fn parse_model_runner_info(doc : base_codec::Json) -> Option[ModelRunnerInfo] {
+  let id = field(doc, "id").trim()
+  let socket = field(doc, "socket").trim()
+  if id == "" || socket == "" { return None }
+  let runner_pid = match base_codec::json_get(doc, "runner") {
+    Some(Num(n, _)) if n > 1.0 && n.to_int().to_double() == n => n.to_int()
+    _ => return None
+  }
+  let pgid = match base_codec::json_get(doc, "pgid") {
+    Some(Num(n, _)) if n > 1.0 && n.to_int().to_double() == n => n.to_int()
+    _ => runner_pid
+  }
+  let started_at = match base_codec::json_get(doc, "startedAt") {
+    Some(Num(n, _)) if n > 0.0 => Some(n.to_int64())
+    _ => None
+  }
+  let args = string_items(prop(doc, "args")).to_imm()
+  Some(ModelRunnerInfo::{ id, runner_pid, pgid, started_at, socket, args })
+}
+
+fn list_live_model_runners(data : String) -> Array[ModelRunnerInfo] {
+  let dir = model_runners_dir(data)
+  let names = match station_sys::read_dir(dir) {
+    Some(ns) => ns
+    None => return []
+  }
+  let out : Array[ModelRunnerInfo] = []
+  for name in names {
+    if !name.ends_with(".json") { continue }
+    let raw = match station_sys::read_file_strict(dir + "/" + name) {
+      Ok(b) => b.to_string()
+      Err(_) => continue
+    }
+    let doc = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+    match parse_model_runner_info(doc) {
+      Some(info) => {
+        if !station_sys::proc_kill_is_esrch(station_sys::proc_kill(info.runner_pid, station_sys::SIG_PROBE, false)) {
+          out.push(info)
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+/// Guards a `RunnerSocket` so `done()`/`detach()` never close its fd concurrently with `wait_event`'s `sock.read(w)`.
+struct RunnerSockGuard {
+  mut sock : Option[RunnerSocket]
+  mut watch_exited : Bool
+  mut want_done : Bool
+  mut want_detach : Bool
+}
+
+fn close_runner_sock_done(w : World, sk : RunnerSocket) -> Unit {
+  let _ = sk.send(RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
+  sk.reactor.close(w)
+  tcp_close(w, sk.fd)
+  if sk.exit_handle >= 0 { tcp_close(w, sk.exit_handle) }
+}
+
+fn attach_model_runner(w : World, s : Scope, stop : host_runtime::CancelToken, info : ModelRunnerInfo) -> ServerProcess {
+  let err_lock : Mutex[Array[String]] = Mutex::new([""])
+  let alive_fn = fn() -> ProcessAlive {
+    if station_sys::proc_kill_is_esrch(station_sys::proc_kill(info.pgid, station_sys::SIG_PROBE, true)) {
+      return ProcessAlive::No
+    }
+    same_start(station_sys::proc_start_time_ms(info.pgid), info.started_at)
+  }
+  let wait_or_exit = fn(ms : Int64, wake : host_runtime::CancelToken) -> Unit {
+    if ms <= 0L || host_runtime::cancelled(stop) || host_runtime::cancelled(wake) { return }
+    let combined = host_runtime::CancelToken::any(stop, wake)
+    let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, combined)
+    let r = match opened { Ok(r) => r; Err(_) => return }
+    let cap = if ms > 2147483647L { 2147483647 } else { ms.to_int() }
+    let _ = r.wait(w, cap)
+    r.close(w)
+  }
+  supervise(w, s, SupervisedDeps::{
+    connect: fn() -> RunnerLinkHandle {
+      let link_stop = host_runtime::CancelToken::new()
+      match runner_link(w, info.socket, info.runner_pid, link_stop) {
+        Err(_) => RunnerLinkHandle::{
+          opened: fn() -> Bool { false },
+          wait_event: fn() -> Bool { false },
+          signal: fn(_sig : String) -> Unit { () },
+          done: fn() -> Unit { () },
+          detach: fn() -> Unit { () },
+        }
+        Ok(sock) => {
+          let sk_guard : Mutex[RunnerSockGuard] = Mutex::new(RunnerSockGuard::{
+            sock: Some(sock),
+            watch_exited: false,
+            want_done: false,
+            want_detach: false,
+          })
+          RunnerLinkHandle::{
+            opened: fn() -> Bool { true },
+            wait_event: fn() -> Bool {
+              let mut exited_clean = false
+              while !host_runtime::cancelled(stop) && !host_runtime::cancelled(link_stop) {
+                match sock.read(w) {
+                  Ok(AgentOutput::Idle) => continue
+                  Ok(AgentOutput::Out(b)) => sock.consumed(b.length().to_int64())
+                  Ok(AgentOutput::ErrorStream(b)) => {
+                    let e = err_lock.lock()
+                    e[0] = append_server_error_tail(e[0], b.to_string())
+                    err_lock.unlock()
+                  }
+                  Ok(AgentOutput::Closed) => { exited_clean = true; break }
+                  Err(_) => break
+                }
+              }
+              let (sk_opt, do_done) = {
+                let g = sk_guard.lock()
+                g.watch_exited = true
+                let sk = g.sock
+                g.sock = None
+                let dd = g.want_done || exited_clean
+                sk_guard.unlock()
+                (sk, dd)
+              }
+              match sk_opt {
+                Some(sk) => if do_done { close_runner_sock_done(w, sk) } else { sk.leave(w) }
+                None => ()
+              }
+              exited_clean
+            },
+            signal: fn(sig : String) -> Unit {
+              let g = sk_guard.lock()
+              match g.sock {
+                Some(sk) => {
+                  let _ = sk.send(RunnerCommand::{ op: "signal", signal: Some(sig), group: Some(true) }.to_json() + "\n")
+                }
+                None => ()
+              }
+              sk_guard.unlock()
+            },
+            done: fn() -> Unit {
+              let sk_opt = {
+                let g = sk_guard.lock()
+                g.want_done = true
+                if g.watch_exited {
+                  let sk = g.sock
+                  g.sock = None
+                  sk_guard.unlock()
+                  sk
+                } else {
+                  sk_guard.unlock()
+                  None
+                }
+              }
+              host_runtime::cancel(link_stop)
+              match sk_opt { Some(sk) => close_runner_sock_done(w, sk); None => () }
+            },
+            detach: fn() -> Unit {
+              let sk_opt = {
+                let g = sk_guard.lock()
+                g.want_detach = true
+                if g.watch_exited {
+                  let sk = g.sock
+                  g.sock = None
+                  sk_guard.unlock()
+                  sk
+                } else {
+                  sk_guard.unlock()
+                  None
+                }
+              }
+              host_runtime::cancel(link_stop)
+              match sk_opt { Some(sk) => sk.leave(w); None => () }
+            },
+          }
+        }
+      }
+    },
+    alive: alive_fn,
+    kill: fn(sig : String) -> Unit {
+      if !(alive_fn() is ProcessAlive::Yes) { return }
+      let signo = if sig == "KILL" { station_sys::SIG_KILL } else { station_sys::SIG_TERM }
+      let _ = station_sys::proc_kill(info.pgid, signo, true)
+    },
+    wait_or_exit: wait_or_exit,
+    errors: fn() -> String {
+      let e = err_lock.lock()
+      let s_out = e[0]
+      err_lock.unlock()
+      s_out
+    },
+  })
+}
+
+/// Prepares runner directory and persists runner port BEFORE spawning (`station/src/agents/model-servers.ts` `startServer`).
+/// Fails closed without spawning if `<data>/run/model-runner-ports.json` cannot be written.
+fn prepare_model_server_spawn(
+  data : String,
+  recipe : ModelServerRecipe,
+  port : Int,
+  resolved : Option[ModelServerCommand],
+) -> Result[(String, String, ModelServerCommand), String] {
+  let cmd = match resolved {
+    Some(c) => c
+    None => match recipe.command {
+      None => return Err(recipe.name + " is not the station's to start")
+      Some(cmd_fn) => match cmd_fn(port, None) {
+        Some(c) => c
+        None => return Err(recipe.name + " has no model to serve")
+      }
+    }
+  }
+  let dir = model_runners_dir(data)
+  if !station_sys::mkdir_p(dir) {
+    return Err("cannot create model runners directory " + dir)
+  }
+  let suffix = station_sys::random_hex(4).unwrap_or("00000000")
+  let id = model_runner_prefix(recipe.id) + suffix
+  keep_runner_port(data, id, port)?
+  Ok((dir, id, cmd))
+}
+
+/// Pure `supervise` end protocol: runner TERM -> wait 5s -> process group TERM -> wait 5s -> KILL -> wait 5s
+/// ONLY while `alive() == Yes`; never signals `Unknown`, stops signaling on failure.
+fn supervise_end_protocol(
+  st_lock : Mutex[SuperviseState],
+  alive : () -> ProcessAlive,
+  kill : (String) -> Unit,
+  wait_exit_up_to : (Int64) -> Bool,
+) -> Result[Unit, String] {
+  let cur_link = {
+    let st = st_lock.lock()
+    let l = st.link
+    st_lock.unlock()
+    l
+  }
+  (cur_link.signal)("TERM")
+  let _ = wait_exit_up_to(5000L)
+  for sig in ["TERM", "KILL"] {
+    let gone_now = {
+      let st = st_lock.lock()
+      let g = st.is_gone
+      st_lock.unlock()
+      g
+    }
+    if gone_now { break }
+    match alive() {
+      ProcessAlive::No => {
+        mark_supervised_gone(st_lock)
+        break
+      }
+      ProcessAlive::Unknown => break
+      ProcessAlive::Yes => {
+        kill(sig)
+        let _ = wait_exit_up_to(5000L)
+        if alive() is ProcessAlive::No {
+          mark_supervised_gone(st_lock)
+        }
+      }
+    }
+  }
+  let (final_gone, final_link) = {
+    let st = st_lock.lock()
+    let res = (st.is_gone, st.link)
+    st_lock.unlock()
+    res
+  }
+  if !final_gone {
+    return Err("the model server did not end")
+  }
+  (final_link.done)()
+  Ok(())
+}
+
+/// Runs the blocking `stillfail-runner` spawn + attach for an already-prepared `(dir, id, program, args, env)`.
+fn run_prepared_model_server_runner(
+  w : World,
+  stop : host_runtime::CancelToken,
+  assets : String,
+  dir : String,
+  id : String,
+  program : String,
+  args : ImmArray[String],
+  env : ImmArray[(String, String)],
+) -> Result[ModelRunnerInfo, String] {
+  let bin = match runner_binary(w, assets) {
+    Some(b) => b
+    None => return Err("stillfail-runner binary not found")
+  }
+  let home = env_get(w, "HOME").unwrap_or(env_get(w, "USERPROFILE").unwrap_or("/"))
+  let argv : Array[String] = [bin, "--dir", dir, "--id", id, "--cwd", home, "--", program]
+  for a in args { argv.push(a) }
+  let env_list : Array[(String, String)] = []
+  for kv in env { env_list.push(kv) }
+  let env_map : Map[String, String] = Map::new()
+  for kv in server_env_without_proxy(station_environment(), env_list) {
+    env_map.set(kv.0, kv.1)
+  }
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: home, env_set: env_map, clear_env: true }
+  let child = proc::child_spawn(w, move argv, move opts)?
+  let outcome = runner_attach_ex(w, child, stop)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  match outcome {
+    Attached(sk) => {
+      sk.leave(w)
+      let raw = match station_sys::read_file_strict(dir + "/" + id + ".json") {
+        Ok(b) => b.to_string()
+        Err(_) => return Err("runner metadata missing after ready")
+      }
+      let doc = match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => return Err(e) }
+      match parse_model_runner_info(doc) {
+        Some(ri) => Ok(ri)
+        None => Err("invalid runner metadata after ready")
+      }
+    }
+    CancelledAttached(sk) => {
+      // Handover / station stop: detach without killing the newly-started runner so the next station can adopt it.
+      sk.leave(w)
+      Err("station stopping")
+    }
+    NaturalEof(e) => Err(e)
+    TimedOut(e) => Err(e)
+  }
+}
+
+/// Spawns a model server's runner (blocking until runner ready) and returns its `Send`-safe `ModelRunnerInfo`.
+fn spawn_model_server_runner_info(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  assets : String,
+  recipe : ModelServerRecipe,
+  port : Int,
+  resolved : Option[ModelServerCommand],
+  spawn_override~ : Option[(String) -> Result[ModelRunnerInfo, String]] = None,
+) -> Result[ModelRunnerInfo, String] {
+  let (dir, id, cmd) = prepare_model_server_spawn(data, recipe, port, resolved)?
+  match spawn_override {
+    Some(sp) => sp(id)
+    None => run_prepared_model_server_runner(w, stop, assets, dir, id, cmd.program, cmd.args.to_imm(), cmd.env.to_imm())
+  }
+}
+
+/// Starts a model server's runner: writes `<data>/run/model-runner-ports.json` BEFORE spawning.
+fn start_model_server_runner(
+  w : World,
+  s : Scope,
+  stop : host_runtime::CancelToken,
+  data : String,
+  assets : String,
+  recipe : ModelServerRecipe,
+  port : Int,
+  resolved : Option[ModelServerCommand],
+  spawn_override~ : Option[(String) -> Result[ModelRunnerInfo, String]] = None,
+) -> Result[ServerProcess, String] {
+  let info = spawn_model_server_runner_info(w, stop, data, assets, recipe, port, resolved, spawn_override=spawn_override)?
+  Ok(attach_model_runner(w, s, stop, info))
+}
+
+struct FoundModelServer {
+  process : ServerProcess
+  port : Int
+  started_at : Int64
+}
+
+fn runner_listening_soon_with(exists_fn : (String) -> Bool, info : ModelRunnerInfo) -> Bool {
+  if station_sys::os_name() == "win32" { return true }
+  exists_fn(info.socket)
+}
+
+/// Scans live listening model runners for `recipe_id` without attaching (Send-safe for background take_up).
+fn scan_model_server_runners_with(data : String, recipe_id : String, exists_fn : (String) -> Bool) -> ImmArray[(ModelRunnerInfo, Int)] {
+  let live = list_live_model_runners(data)
+  let live_ids : Array[String] = []
+  for info in live { live_ids.push(info.id) }
+  let ports = match pruned_runner_ports(data, live_ids) {
+    Ok(ps) => ps
+    Err(_) => read_runner_ports(data)
+  }
+  let prefix = model_runner_prefix(recipe_id)
+  let out : Array[(ModelRunnerInfo, Int)] = []
+  for info in live {
+    if !info.id.starts_with(prefix) || !runner_listening_soon_with(exists_fn, info) { continue }
+    match port_of_runner(info.id, info.args, ports) {
+      Some(p) => out.push((info, p))
+      None => ()
+    }
+  }
+  out.to_imm()
+}
+
+fn scan_model_server_runners(w : World, data : String, recipe_id : String) -> ImmArray[(ModelRunnerInfo, Int)] {
+  scan_model_server_runners_with(data, recipe_id, fn(p : String) -> Bool { fs_exists(w, p) })
+}
+
+/// Discovers and attaches to live model server runners left by a previous station.
+fn found_model_servers(w : World, s : Scope, stop : host_runtime::CancelToken, data : String, recipe : ModelServerRecipe) -> Array[FoundModelServer] {
+  let scanned = scan_model_server_runners(w, data, recipe.id)
+  let out : Array[FoundModelServer] = []
+  for pair in scanned {
+    let (info, port) = pair
+    out.push(FoundModelServer::{
+      process: attach_model_runner(w, s, stop, info),
+      port: port,
+      started_at: info.started_at.unwrap_or(0L),
+    })
+  }
+  out
+}

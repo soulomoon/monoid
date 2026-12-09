@@ -844,7 +844,7 @@ test("2-station: move.tool real outcome & plan validation + PUT /connects/:id cr
     assert.ok(moveChatFollowFail.json?.outcome?.done?.some((x: any) => x.module === "chats" && x.id === betaKey), `moved chat must stay in done: ${moveChatFollowFail.text}`);
     assert.deepEqual(moveChatFollowFail.json?.outcome?.failed?.item, { module: "jobs", id: expectedJobId }, `follow-job failure must appear in failed: ${moveChatFollowFail.text}`);
     assert.ok(moveChatFollowFail.json?.outcome?.failures?.length >= 1, `follow-job failure must appear in failures: ${moveChatFollowFail.text}`);
-    assert.match(String(moveChatFollowFail.json?.say ?? ""), /did not go/, moveChatFollowFail.text);
+    assert.match(String(moveChatFollowFail.json?.say ?? ""), /^Moved to alpha \(2\): .*Failed \(1\): jobs .*blocked-by-test/, moveChatFollowFail.text);
     // Bring chat and vault back cleanly for subsequent steps
     assert.equal((await mcpTool(stA.door, tok, "station_move", { action: "back", station: "beta", to: "alpha", module: "chats", item: betaKey })).json?.outcome?.failed, null);
     assert.equal((await mcpTool(stA.door, tok, "station_move", { action: "back", station: "beta", to: "alpha", module: "vault", item: vaultId })).json?.outcome?.failed, null);

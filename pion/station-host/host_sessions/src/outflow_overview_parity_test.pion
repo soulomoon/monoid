@@ -119,11 +119,11 @@ test "parity(overview-count-maintained): new station reads maintained session co
   debug_assert(loc_total == 1536 && loc_by.get("a") == Some(768) && loc_by.keys().length() == 1, "local overview only looks up visible connects via PK")
 
   // P1-2 / P2-2: Member SSE reconnect uses typed Option[String] (None skips overview, Some emits even if a connect is legally named "__overview_error").
-  let me = MemberEvents::{ data: "", db: db, log: host_http::EventLog::new("run-1"), clients: Map::new(), local_clients: Map::new(), next_local: 1L, last_overview: None, overview_seq: 0L, live_now: Map::new(), handed: Map::new(), listened: 0L, local_listened: false, next_ping: 0L, samples: EventSamples::new(), told_overviews: Map::new() }
+  let me = MemberEvents::{ data: "", db: db, log: host_http::EventLog::new("run-1"), clients: Map::new(), local_clients: Map::new(), next_local: 1L, last_overview: None, overview_seq: 0L, live_now: Map::new(), handed: Map::new(), listened: 0L, local_listened: false, next_ping: 0L, samples: EventSamples::new(), told_overviews: Map::new(), status_sink: None, status_procs: None, last_rows_made_with: None, shared: SharedEventsState::{ ..SharedEventsState::new(), told: Some(Map::new()) } }
   let v = viewer_of("mine", false, "member")
-  let (none_sse, _) = me.first_told(v, "en", Some(me.log.at()), fn(_ : host_mesh::Viewer) -> Option[String] { None })
+  let (none_sse, _) = me.first_told_ready(v, "en", Some(me.log.at()), true, fn(_ : host_mesh::Viewer) -> Option[String] { None })
   debug_assert(!none_sse.contains("event: overview"), "SSE reconnect skips overview when OverviewBuild is NotReady/Err (None)")
-  let (named_sse, _) = me.first_told(v, "en", Some(me.log.at()), fn(_ : host_mesh::Viewer) -> Option[String] { Some("{\"connects\":[{\"id\":\"__overview_error\"}]}") })
+  let (named_sse, _) = me.first_told_ready(v, "en", Some(me.log.at()), true, fn(_ : host_mesh::Viewer) -> Option[String] { Some("{\"connects\":[{\"id\":\"__overview_error\"}]}") })
   debug_assert(named_sse.contains("event: overview") && named_sse.contains("__overview_error"), "SSE reconnect emits healthy overview even when a connect is named __overview_error")
 
   // Error propagation (P2-1): invalid metadata version and missing session_count_groups must return Err (never 200 zero).
@@ -182,6 +182,220 @@ test "parity(overview-count-maintained): new station reads maintained session co
   debug_assert(old_total == 40 && old_by.get("a") == Some(20) && old_by.get("b") == Some(20), "backfilled totals match")
   old.close()
   db.close()
+}
+
+test "prewarm_session_counts readies empty/small DB before door and skips non-blocking under write lock" {
+  let dir = "/tmp/sf-prewarm-sc-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir)
+
+  // 1. Fresh empty DB: prewarm completes synchronously so scoped_session_counts is immediately ready.
+  let empty_path = dir + "/empty.db"
+  let empty = match sql_db::Db::create(empty_path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(empty, 1).is_ok(), "init empty")
+  debug_assert(prewarm_session_counts(empty_path) == Ok(true), "empty DB prewarm completes in 1 step")
+  debug_assert(session_counts_meta_status(empty) is Ready(_), "empty DB meta ready immediately")
+  let (et, _) = oo_counts(empty, None, [])
+  debug_assert(et == 0, "empty DB total == 0")
+  empty.close()
+
+  // 2. Small DB (<= limit): prewarm completes synchronously; bounded limit (< rows) returns Ok(false).
+  let small_path = dir + "/small.db"
+  let small = match sql_db::Db::create(small_path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(small, 1).is_ok(), "init small")
+  let _ = small.tx_err(
+    fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<5 {
+        oo_insert_session(tx, "s-" + i.to_string(), "c1", Some("w1"), i.to_int64())
+      }
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  debug_assert(prewarm_session_counts(small_path, limit=2) == Ok(false), "bounded prewarm stops after 1 batch")
+  debug_assert(session_counts_meta_status(small) is NotReady, "partially backfilled DB remains NotReady")
+  debug_assert(prewarm_session_counts(small_path, limit=256) == Ok(true), "remaining rows finish in 1 step")
+  let (st, sby) = oo_counts(small, Some(OverviewScope::{ ws: "w1", home: true }), ["c1"])
+  debug_assert(st == 5 && sby.get("c1") == Some(5), "small DB totals ready after prewarm")
+  small.close()
+
+  // 3. Another connection holds BEGIN IMMEDIATE write lock: prewarm returns Ok(false) immediately without blocking.
+  let locked_path = dir + "/locked.db"
+  let locked = match sql_db::Db::create(locked_path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(locked, 1).is_ok(), "init locked")
+  let holder = match sql_db::Db::create(locked_path, wait_ms=20) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(holder.exec("BEGIN IMMEDIATE").is_ok(), "holder acquires write lock")
+  let t0 = host_shim::wall_ms()
+  let under_lock = prewarm_session_counts(locked_path)
+  let elapsed = host_shim::wall_ms() - t0
+  debug_assert(under_lock == Ok(false), "prewarm skips non-blocking under write lock")
+  debug_assert(elapsed < 500L, "prewarm did not block under write lock")
+  debug_assert(session_counts_meta_status(locked) is NotReady, "locked DB remains NotReady")
+  debug_assert(holder.exec("COMMIT").is_ok(), "holder releases write lock")
+  holder.close()
+  debug_assert(prewarm_session_counts(locked_path) == Ok(true), "prewarm succeeds once unlocked")
+  debug_assert(session_counts_meta_status(locked) is Ready(_), "unlocked DB ready")
+  locked.close()
+}
+
+test "prewarm_session_counts 255/256/257 rowid boundary completes exact-limit batch on first step" {
+  let dir = "/tmp/sf-prewarm-boundary-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir)
+  for n in [255, 256, 257] {
+    let p = dir + "/n-" + n.to_string() + ".db"
+    let db = match sql_db::Db::create(p, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init boundary db")
+    let _ = db.tx_err(
+      fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<n {
+          oo_insert_session(tx, "b-" + i.to_string(), "c1", Some("w1"), i.to_int64())
+        }
+        Ok(())
+      },
+      fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    )
+    let first = prewarm_session_counts(p, limit=256)
+    if n <= 256 {
+      debug_assert(first == Ok(true), "n=" + n.to_string() + " must finish in 1 batch")
+      debug_assert(oo_int(db, "SELECT complete AS n FROM session_count_meta WHERE id = 1") == 1, "complete=1")
+    } else {
+      debug_assert(first == Ok(false), "n=257 must leave 1 row for next batch")
+      debug_assert(oo_int(db, "SELECT complete AS n FROM session_count_meta WHERE id = 1") == 0, "complete=0 after batch 1")
+      debug_assert(prewarm_session_counts(p, limit=256) == Ok(true), "n=257 finishes on batch 2")
+      debug_assert(oo_int(db, "SELECT complete AS n FROM session_count_meta WHERE id = 1") == 1, "complete=1 after batch 2")
+    }
+    let (tot, by) = oo_counts(db, Some(OverviewScope::{ ws: "w1", home: true }), ["c1"])
+    debug_assert(tot == n && by.get("c1") == Some(n), "counts match n=" + n.to_string())
+    db.close()
+  }
+}
+
+test "prewarm_session_counts never blocks on full sink mailbox and preserves completion notice" {
+  let dir = "/tmp/sf-prewarm-fullbox-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir)
+  let p = dir + "/full.db"
+  let db = match sql_db::Db::create(p, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init full.db")
+  let opened_mbox : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(2)
+  let mbox = match opened_mbox {
+    Ok(b) => b
+    Err(e) => panic("mailbox: " + e)
+  }
+  debug_assert(mbox.try_send(Request::PublishOverview), "fill slot 1")
+  debug_assert(mbox.try_send(Request::PublishOverview), "fill slot 2")
+  debug_assert(!mbox.try_send(Request::PublishOverview), "mailbox is full")
+  register_session_counts_sink(p, mbox)
+  let t0 = host_shim::wall_ms()
+  let res = prewarm_session_counts(p)
+  let elapsed = host_shim::wall_ms() - t0
+  debug_assert(res == Ok(true), "prewarm succeeds even when sink mailbox is full")
+  debug_assert(elapsed < 500L, "prewarm did not block on full mailbox")
+  // Drain the 2 full slots and verify the completion notice is still delivered reliably.
+  debug_assert(mbox.receive() is Some(Request::PublishOverview), "drain slot 1")
+  debug_assert(mbox.receive() is Some(Request::PublishOverview), "drain slot 2")
+  debug_assert(flush_session_counts_done(p), "flush delivers queued completion notice once slot frees")
+  match mbox.receive() {
+    Some(Request::Profiled(ProfileDone::SessionCountsReady(_, err))) => debug_assert(err == "", "empty err on ready")
+    _ => panic("expected SessionCountsReady after draining full mailbox")
+  }
+  // Also verify actor-loop consumption via consume_undelivered_session_counts when mailbox stays full:
+  // drains parked overviews AND broadcasts the SSE `overview` publication to subscribers.
+  debug_assert(mbox.try_send(Request::PublishOverview), "refill 1")
+  debug_assert(mbox.try_send(Request::PublishOverview), "refill 2")
+  notify_session_counts_done(p, "")
+  let sse_opened : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(4)
+  let sse_box = match sse_opened { Ok(b) => b; Err(e) => panic("sse_box: " + e) }
+  let po_fb = PendingOverviews::new()
+  let ch_fb : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(po_fb.park_local(host_http::Pending::waiting(ch_fb), 1000L), "park before fallback consume")
+  let ov_json = base_codec::json_obj([("counts", base_codec::json_obj([("sessions", base_codec::json_int(0))]))])
+  let published = consume_undelivered_session_counts(
+    p,
+    po_fb,
+    fn(_v : Option[host_mesh::Viewer]) -> OverviewBuild { OverviewBuild::Ready(ov_json) },
+    fn() -> Unit { let _ = sse_box.try_send(host_http::Publication::{ name: "overview", data: base_codec::json_stringify(ov_json) }) },
+  )
+  debug_assert(published, "full-mailbox fallback must trigger publish()")
+  match sse_box.receive() {
+    Some(pub_ev) => debug_assert(pub_ev.name == "overview" && pub_ev.data.contains("\"sessions\":0"), "SSE subscriber receives overview event")
+    None => panic("expected SSE overview event on full-mailbox fallback")
+  }
+  match ch_fb.try_recv() {
+    Ok(Some(r)) => debug_assert(r.status == 200, "parked local GET drained with 200")
+    _ => panic("expected drained 200 reply on full-mailbox fallback")
+  }
+  debug_assert(take_undelivered_session_counts_done(p) == None, "consumed once")
+  sse_box.stop()
+  unregister_session_counts_sink(p)
+  mbox.stop()
+  db.close()
+}
+
+test "PendingOverviews parks local GET /admin-api/overview with bounded expiry, reclaims disconnected slots, and matches immediate elevation payload" {
+  let po = PendingOverviews::new()
+  let ch_ok : Channel[host_http::Reply] = Channel::new(1)
+  let ch_exp : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(po.park_local(host_http::Pending::waiting(ch_ok), 1000L, timeout_ms=500L), "park ok")
+  debug_assert(po.park_local(host_http::Pending::waiting(ch_exp), 1000L, timeout_ms=100L), "park exp")
+  debug_assert(po.local_delay_ms(1050L) == 50L, "soonest deadline is 50ms")
+  po.expire_local(1100L)
+  match ch_exp.try_recv() {
+    Ok(Some(r)) => debug_assert(r.status == 503 && r.body.contains("session counts are not ready"), "expired local GET returns 503")
+    _ => panic("expected expired 503 reply")
+  }
+  match ch_ok.try_recv() {
+    Ok(Some(_)) => panic("unexpired local GET must stay parked")
+    _ => ()
+  }
+  po.drain(fn(_v : Option[host_mesh::Viewer]) -> OverviewBuild { OverviewBuild::Ready(base_codec::json_obj([("ok", base_codec::json_bool(true))])) }, "")
+  match ch_ok.try_recv() {
+    Ok(Some(r)) => debug_assert(r.status == 200 && r.body.contains("\"ok\":true"), "drained local GET returns 200")
+    _ => panic("expected drained 200 reply")
+  }
+
+  // Disconnected HTTP clients reclaim their local_gets slots so a 33rd live local GET still parks and gets 200.
+  let po_gone = PendingOverviews::new()
+  let flags : Array[AtomicInt] = []
+  for _i in 0..<MAX_PENDING_OVERVIEWS {
+    let g = AtomicInt::new(0)
+    flags.push(g)
+    let ch : Channel[host_http::Reply] = Channel::new(1)
+    debug_assert(po_gone.park_local(host_http::Pending::waiting_with_gone(ch, g), 2000L), "fill slot")
+  }
+  let ch_reject : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(!po_gone.park_local(host_http::Pending::waiting(ch_reject), 2000L), "33rd rejected while all 32 live")
+  for g in flags { g.store(1) }
+  let ch_33 : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(po_gone.park_local(host_http::Pending::waiting(ch_33), 2000L), "33rd live local GET admitted after 32 disconnected")
+  po_gone.drain(fn(_v : Option[host_mesh::Viewer]) -> OverviewBuild { OverviewBuild::Ready(base_codec::json_obj([("live33", base_codec::json_bool(true))])) }, "")
+  match ch_33.try_recv() {
+    Ok(Some(r)) => debug_assert(r.status == 200 && r.body.contains("\"live33\":true"), "33rd live local GET receives 200")
+    _ => panic("expected 200 for 33rd live local GET")
+  }
+
+  // Immediate return and parked-then-drained local GET share the exact same overview_for(None) payload (including elevation).
+  let elev = host_upkeep::ElevationDoor::new("/tmp/sf-elev-test", "")
+  let full_ov = finalize_overview_json([("counts", base_codec::json_obj([("sessions", base_codec::json_int(7))]))], None, Some(elev), true, "")
+  let mut ready_flag = false
+  let shared_overview_for = fn(_v : Option[host_mesh::Viewer]) -> OverviewBuild {
+    if ready_flag { OverviewBuild::Ready(full_ov) } else { OverviewBuild::NotReady }
+  }
+  let po_eq = PendingOverviews::new()
+  let ch_parked : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(resolve_local_overview_or_park(shared_overview_for, po_eq, host_http::Pending::waiting(ch_parked), 3000L) is None, "parks while NotReady")
+  ready_flag = true
+  po_eq.drain(shared_overview_for, "")
+  let parked_reply = match ch_parked.try_recv() {
+    Ok(Some(r)) => r
+    _ => panic("expected drained reply")
+  }
+  let ch_imm : Channel[host_http::Reply] = Channel::new(1)
+  let imm_reply = match resolve_local_overview_or_park(shared_overview_for, po_eq, host_http::Pending::waiting(ch_imm), 3000L) {
+    Some(r) => r
+    None => panic("expected immediate reply when Ready")
+  }
+  debug_assert(imm_reply.status == 200 && parked_reply.status == 200, "both 200")
+  debug_assert(imm_reply.body.contains("\"elevation\":"), "elevation field present")
+  debug_assert(imm_reply.body == parked_reply.body, "immediate and parked-drained overview payloads match byte-for-byte")
 }
 
 // ── overview-count-scope.test.ts ──────────────────────────────────────────────

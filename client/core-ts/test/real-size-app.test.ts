@@ -1,13 +1,13 @@
 // What the app's sweep of its screens at a workspace's real size is given (pion/app/packages/sfrealsize, swept by
 // pion/app/packages/sfapp_realsize): each way the app asks a topic (`ASKED`), and the value the core sends it
 // whole as it subscribes, on the rig topic-bytes.test.ts weighs (real-size.ts), so the app's screens and the byte bar
-// hold to one real size. A value an initializer of sfrealsize's src/00_init_order.pion (`__mbt_init_v_<name>_mbt_1`,
+// hold to one real size. A value an initializer of sfrealsize's src/00_init_order.pion (`init_v_<name>`,
 // with its file `v_<name>.pion` beside it, saying so), so two changes to different topics touch different blocks;
 // not the chat's six pages (the app opens a chat on its last). REAL_SIZE_WRITE=1 writes them; otherwise this fails
 // naming each block that differs, is missing or is left over: a change to real-size.ts or to what a topic sends writes
 // them again in the same change. With them, what each cause of real-size-asked.ts `CAUSES` sends each name it reaches,
 // in order, as the keyed ops a device applies to the value (a value sent whole as itself): a block a name and cause
-// (`__mbt_init_c_<name>__<cause>_mbt_1`, beside it `c_<name>__<cause>.pion`), for the app's sweep of what changes
+// (`init_c_<name>__<cause>`, beside it `c_<name>__<cause>.pion`), for the app's sweep of what changes
 // frames as it comes; each cause on a rig of its own, its value before it `v_<name>`'s; its first `FIRST_MESSAGES` messages. A name and cause one of whose messages
 // weighs more than `LEFT_OUT_KB` is left out, listed in `LEFT_OUT` (all of them would be 654 KB, 105 files, the largest
 // 126 KB: the coordinator, 2026-11-11), which only falls: one brought under it is written then.
@@ -76,7 +76,7 @@ function steady(value: unknown, made = new Map<string, string>()): unknown {
 /// The initializer putting `asked` with `value` as the program starts (sfrealsize's `put`).
 function source(name: string, asked: unknown, value: unknown): string {
   return [
-    `let __mbt_init_${fileOf(name)}_mbt_1 : Unit = {`,
+    `let init_${fileOf(name)} : Unit = {`,
     "  let asked =",
     `  #|${JSON.stringify(asked)}`,
     "  let value =",
@@ -90,7 +90,7 @@ function source(name: string, asked: unknown, value: unknown): string {
 /// `put_changes`).
 function changesSource(name: string, cause: string, asked: unknown, messages: unknown[]): string {
   return [
-    `let __mbt_init_${changesFile(name, cause)}_mbt_1 : Unit = {`,
+    `let init_${changesFile(name, cause)} : Unit = {`,
     "  let asked =",
     `  #|${JSON.stringify(asked)}`,
     "  let messages =",
@@ -106,7 +106,7 @@ function stub(file: string, name: string, cause?: string): string {
     `// Made by client/core-ts/test/real-size-app.test.ts (REAL_SIZE_WRITE=1): what the core sends \`${name}\`${cause ? ` as \`${cause}\`` : " whole on a"}`,
     cause ? "// happens (real-size-asked.ts CAUSES), each message the ops applied to what it holds, in order." : "// workspace of real size.",
     "///|",
-    `// moved to 00_init_order.pion: __mbt_init_${file}_mbt_1`,
+    `// moved to 00_init_order.pion: init_${file}`,
     "",
   ].join("\n");
 }
@@ -119,7 +119,7 @@ function blocksOf(text: string): { blocks: Map<string, { origin: string; body: s
   const at = { c: [Infinity, -1], v: [Infinity, -1] } as Record<string, number[]>;
   for (let i = 0; i < lines.length; i++) {
     const m = /^\/\/ origin: ([cv])_([^.]+)\.mbt\b/.exec(lines[i]);
-    if (!m || !lines[i + 1]?.startsWith("let __mbt_init_")) continue;
+    if (!m || !lines[i + 1]?.startsWith("let init_")) continue;
     let end = i + 1;
     while (lines[end] !== "}") end++;
     blocks.set(`${m[1]}_${m[2]}`, { origin: lines[i], body: lines.slice(i + 1, end + 1).join("\n") });

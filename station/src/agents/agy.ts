@@ -7,11 +7,12 @@
 // - it runs without approvals (`--dangerously-skip-permissions`), with no telemetry and no updating itself;
 // - a message for the running turn steers it (`promptTakeover`); its model is session/set_model;
 // - the station keeps the transcript (acp.ts KeptTranscript), with each turn's usage: the prompt's answer says it.
-import { execFile } from "node:child_process";
-import { watch, type FSWatcher, type Stats } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { constants, watch, type FSWatcher, type Stats } from "node:fs";
 import { access, copyFile, cp, link as hardLink, lstat, mkdir, mkdtemp, open as openFile, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { createConnection } from "node:net";
+import { devNull, tmpdir } from "node:os";
+import { basename, dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Duration, Effect, type Clock } from "effect";
@@ -20,8 +21,9 @@ import { writePrivateSoon } from "../ops/files.ts";
 import { link as linkPath } from "../ops/links.ts";
 import { log } from "../ops/log.ts";
 import { platform } from "../platform/index.ts";
-import { peerHttpBase } from "../tools/http.ts";
-import { AcpDriver, AcpSession, KeptTranscript, errorText, type AcpStart } from "./acp.ts";
+import { findStationPionBinary } from "../read/mb-reader.ts";
+import { mcpSocket, mcpUnixUrl, peerHttpBase } from "../tools/http.ts";
+import { ACP_STALL_MS, AcpDriver, AcpSession, KeptTranscript, errorText, type AcpStart } from "./acp.ts";
 import type { Events, Replayed } from "./own-process.ts";
 import { runnerId } from "./process.ts";
 import { accessKind, expandRoute, profileEnv, profileModel, profileVia, vertexKeyFile } from "./profiles.ts";
@@ -47,6 +49,7 @@ import {
 } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
 import { applyGitIdentityEnv } from "../ops/git-identity.ts";
+import { withShellCommand } from "../ops/shell-path.ts";
 
 type Json = any;
 
@@ -458,6 +461,179 @@ export function agyCompany(text: string): boolean {
   }
 }
 
+/// Whether a sign-in's file is a consumer Google subscription (`daily-cloudcode-pa.googleapis.com`), with no GCP project.
+export function agyIsConsumerToken(text: string): boolean {
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    if (typeof parsed.token?.access_token !== "string" || parsed.token.access_token === "") return false;
+    const method = parsed.auth_method;
+    if (method !== "consumer" && method !== "oauth") return false;
+    if (typeof parsed.project_id === "string" && parsed.project_id.trim() !== "") return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function agyIsConsumerSubscription(profile: Profile): Promise<boolean> {
+  if (accessKind(profile) !== "subscription") return false;
+  const raw = await readFile(agyToken(profile.home), "utf8").catch(() => null);
+  return raw !== null && agyIsConsumerToken(raw);
+}
+
+/// Whether the effective launch environment overrides the Cloud Code endpoint or routes traffic through an explicit
+/// proxy (`CLOUD_CODE_URL`, `AGY_LLM_GATEWAY_PROXY_URL`, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`). When set, the
+/// station skips its per-process loopback wrapper so operator overrides from the station environment, `config.json`
+/// `agentEnv`, or profile env keep full control.
+export function agyHasCustomUpstreamEnv(env: Record<string, string | undefined>): boolean {
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== "string" || value.trim() === "") continue;
+    const lower = key.toLowerCase();
+    if (
+      lower === "cloud_code_url" ||
+      lower === "agy_llm_gateway_proxy_url" ||
+      lower === "https_proxy" ||
+      lower === "http_proxy" ||
+      lower === "all_proxy"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Exact live-verified `agy` CLI versions for `AGY_LLM_GATEWAY_PROXY_URL` byte-level CONNECT routing and `unix://`
+/// MCP transport (`1.5.20`, `1.5.25`; prerelease and unverified versions fail open to direct `agy`).
+const AGY_PROXY_VERIFIED_VERSIONS = new Set(["1.5.20", "1.5.25"]);
+
+export function agyVersionSupportsProxy(raw: string): boolean {
+  const m = /(?:^|\s)v?(\d+\.\d+\.\d+)(?=$|\s)/.exec(raw.trim());
+  return m !== null && AGY_PROXY_VERIFIED_VERSIONS.has(m[1]!);
+}
+
+export function agyRunnerIsProxied(info: Pick<RunnerInfo, "program" | "args">): boolean {
+  const args = Array.isArray(info.args) ? info.args : [];
+  if (args[0] === "agy-upstream-proxy") return true;
+  for (const a of args) {
+    if (a === "--") break;
+    const base = a.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+    if (base === "agy-upstream-proxy.mjs") return true;
+  }
+  return false;
+}
+
+export interface AgyVersionProbeStream {
+  on(event: "data", listener: (chunk: Buffer) => void): unknown;
+  destroy(): unknown;
+}
+
+export interface AgyVersionProbeChild {
+  pid?: number | undefined;
+  stdout: AgyVersionProbeStream | null;
+  stderr: AgyVersionProbeStream | null;
+  on(event: "error", listener: (err: Error) => void): unknown;
+  on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+  on(event: "close", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export interface AgyVersionProbeDeps {
+  spawn?: (
+    command: string,
+    args: readonly string[],
+    options: { env: Record<string, string>; stdio: ["ignore", "pipe", "pipe"]; windowsHide: boolean; detached: boolean },
+  ) => AgyVersionProbeChild;
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
+  after?: (ms: number, f: () => void) => () => void;
+}
+
+export function probeAgyProxyVersion(
+  command: string,
+  env: Record<string, string>,
+  timeoutMs = 2000,
+  hardKillMs = 200,
+  deps?: AgyVersionProbeDeps,
+): Promise<boolean> {
+  const spawnProc = deps?.spawn ?? spawn;
+  const killPid = deps?.kill ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
+  const afterMs = deps?.after ?? wall.after;
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    let timedOut = false;
+    let stopSoft: (() => void) | null = null;
+    let stopHard: (() => void) | null = null;
+    let child: AgyVersionProbeChild | null = null;
+    let childPid: number | undefined;
+    const finish = (ok: boolean, cancelHard = true) => {
+      if (settled) return;
+      settled = true;
+      stopSoft?.();
+      stopSoft = null;
+      if (cancelHard) {
+        stopHard?.();
+        stopHard = null;
+      }
+      child?.stdout?.destroy();
+      child?.stderr?.destroy();
+      resolveProbe(ok);
+    };
+    const killTree = (signal: NodeJS.Signals) => {
+      const pid = childPid ?? child?.pid;
+      if (typeof pid !== "number" || pid <= 1) return;
+      if (platform.os !== "windows") {
+        try {
+          killPid(-pid, signal);
+          return;
+        } catch {}
+      }
+      try {
+        child?.kill(signal);
+      } catch {}
+    };
+    try {
+      child = spawnProc(command, ["--version"], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        detached: platform.os !== "windows",
+      });
+      childPid = child.pid;
+    } catch {
+      return finish(false);
+    }
+    let out = "";
+    let err = "";
+    const MAX_BYTES = 4096;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (out.length < MAX_BYTES) out += chunk.toString("utf8").slice(0, MAX_BYTES - out.length);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (err.length < MAX_BYTES) err += chunk.toString("utf8").slice(0, MAX_BYTES - err.length);
+    });
+    // timer: soft timeout sends SIGTERM, then hard SIGKILL deadline guarantees neither shim nor grandchildren hold launch
+    stopSoft = afterMs(timeoutMs, () => {
+      if (settled) return;
+      timedOut = true;
+      killTree("SIGTERM");
+      // timer: hard SIGKILL escalation stays armed for the grace interval even if the leader exits on SIGTERM
+      stopHard = afterMs(hardKillMs, () => {
+        stopHard = null;
+        killTree("SIGKILL");
+        finish(false, false);
+      });
+    });
+    child.on("error", () => finish(false, !timedOut));
+    child.on("exit", (code, signal) => {
+      if (timedOut || code !== 0 || signal !== null) finish(false, !timedOut);
+    });
+    child.on("close", (code, signal) => {
+      if (timedOut || code !== 0 || signal !== null) return finish(false, !timedOut);
+      finish(agyVersionSupportsProxy(`${out}\n${err}`), true);
+    });
+  });
+}
+
 /// Google can return the same display name for both Ultra tiers. Use the ID first, then Google's display name.
 export function agyPlan(tier: { id?: unknown; name?: unknown } | null | undefined, company = false): string | null {
   const id = typeof tier?.id === "string" ? tier.id.trim().toLowerCase() : "";
@@ -624,18 +800,48 @@ const AGY_LOCATION_REFUSED = "user location is not supported";
 const AGY_PERMISSION_DENIED = "⚠ permission '";
 const AGY_UNABLE_TO_SUBMIT = "⚠ unable to submit request";
 
-/// The process's arguments: the profile's files, no telemetry, and no approvals unless `textOnly` asks to keep approvals off.
-export const agyArgs = (home: string, textOnly = false) =>
-  textOnly
-    ? ["acp", "--gemini-dir", geminiDir(home), "--disable-telemetry"]
-    : ["acp", "--gemini-dir", geminiDir(home), "--dangerously-skip-permissions", "--disable-telemetry"];
+/// Per-process log file inside `stateDir` (`--log-file`), read on open to catch startup experiment failures and removed
+/// with `stateDir` on exit.
+export const agyLogFile = (stateDir: string) => join(stateDir, "acp.log");
+
+/// The process's arguments: the profile's files, no telemetry, no approvals unless `textOnly` asks to keep approvals
+/// off, and an optional per-process `--log-file` path.
+export const agyArgs = (home: string, textOnly = false, logFile?: string) => [
+  "acp",
+  "--gemini-dir",
+  geminiDir(home),
+  ...(textOnly ? [] : ["--dangerously-skip-permissions"]),
+  "--disable-telemetry",
+  ...(logFile !== undefined && logFile !== "" ? ["--log-file", logFile] : []),
+];
+
+/// Whether an Antigravity CLI startup log shows that post-auth `ListExperiments` failed without later loading Mendel
+/// flags: `agy` gates MCP tool declarations on `CASCADE_ENABLE_MCP_TOOLS`, so a turn started in that state omits all
+/// `mcp_stillfail_*` tools until the background poll recovers (~60 s later) on a subsequent turn. Fail-open on empty
+/// or unrecognized logs.
+export function agyExperimentsFailed(logText: string): boolean {
+  let failed = false;
+  for (const line of logText.split(/\r?\n/)) {
+    if (line.includes("Failed to poll ListExperiments:") && !line.includes("You are not logged into Antigravity")) {
+      failed = true;
+    } else if (
+      line.includes("UseAICodeMendel routing switch changed: false -> true") ||
+      line.includes("serving AICode FetchConfig flags")
+    ) {
+      failed = false;
+    }
+  }
+  return failed;
+}
 
 /// Environment of an Antigravity CLI process: the station's scrubbed environment, the profile's own variables (which
 /// win), its `--gemini-dir` (`ANTIGRAVITY_GEMINI_DIR`, for sandbox sync too), its sign-in in that file alone
 /// (`AGY_FILE_TOKENS`), updates off, the peer HTTP endpoint, and (for non-probe sessions) the per-process directory
-/// where its `Stop` hook records whether background work is still running.
+/// where its `Stop` hook records whether background work is still running; and the most context it runs with
+/// (sessions/context-cap.ts), which it compacts at (`AGY_CLI_AUTO_COMPACT_OVERRIDE`: tokens, 1.5.25), over the profile's.
 export function agyEnv(options: OpenOptions, stateDir?: string): Record<string, string> {
   const env: Record<string, string> = keepLocal({ ...cleanEnv(SCRUBBED), ...expandRoute(profileEnv(options.profile, "agy"), options.route) });
+  if (options.context !== undefined) env.AGY_CLI_AUTO_COMPACT_OVERRIDE = String(options.context);
   env.ANTIGRAVITY_GEMINI_DIR = geminiDir(options.profile.home);
   Object.assign(env, AGY_FILE_TOKENS);
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
@@ -658,6 +864,65 @@ export const agyHooksFile = (home: string) => join(geminiDir(home), "config", "h
 /// process while its subagents, background commands or schedules are still active.
 export const AGY_STOP_HOOK = fileURLToPath(import.meta.url.endsWith(".ts") ? new URL("../../assets/agents/agy-stop-hook.mjs", import.meta.url) : new URL("./agy-stop-hook.mjs", import.meta.url));
 export const AGY_STOP_COMMAND = agyHookCommand(AGY_STOP_HOOK);
+/// State file written by `stillfail-station-pion agy-upstream-proxy` inside `STILLFAIL_AGY_STATE_DIR` for bounded ACP
+/// stall watchdog re-arming.
+const AGY_PROXY_RESET_FILE = "_proxy_reset.json";
+const AGY_PROXY_STATE_MAX_BYTES = 4096;
+/// Node diagnostic env vars scrubbed from the wrapper's launch environment so HTTP/child-process diagnostics never
+/// persist `Authorization` headers or the loopback capability URL to runner stderr (keeping `NODE_EXTRA_CA_CERTS`).
+const AGY_PROXY_SCRUBBED_ENV = new Set(["node_debug", "node_debug_native", "node_trace_events", "node_diagnostic_dir", "node_options"]);
+
+/// Verifies that `<data>/run/mcp.sock` is a live, owner-only (`0o600`), non-symlink Unix domain socket actively
+/// accepting connections before enabling the per-process CONNECT proxy.
+export async function isUnixSocketListening(socketPath: string): Promise<boolean> {
+  if (!platform.hasUnixSockets || socketPath === "") return false;
+  const st = await lstat(socketPath).catch(() => null);
+  if (st === null || !st.isSocket()) return false;
+  const uid = process.getuid?.();
+  if (uid !== undefined && st.uid !== uid) return false;
+  if ((st.mode & 0o077) !== 0) return false;
+  return await new Promise<boolean>((resolveProbe) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolveProbe(ok);
+    };
+    const sock = createConnection({ path: socketPath });
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
+}
+
+export async function readBoundedRegularFile(path: string, maxBytes: number): Promise<string | null> {
+  // Open non-blocking on POSIX so a FIFO at a watched state filename can never block `open()` before `fstat()`.
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  let fh;
+  try {
+    fh = await openFile(path, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const cap = Math.min(st.size + 1, maxBytes + 1);
+    const buf = Buffer.allocUnsafe(cap);
+    let offset = 0;
+    while (offset < cap) {
+      const { bytesRead } = await fh.read(buf, offset, cap - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset > maxBytes) return null;
+    return buf.subarray(0, offset).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
 
 /// Per-process directory under `<data>/run/agy-state/<runnerId>/<runId>` where `agy-stop-hook.mjs` writes
 /// `<conversationId>.json` for this `agy acp` process.
@@ -966,6 +1231,10 @@ export type AgyDriverOptions = {
   /// Another station's subscription, borrowed (share/index.ts): its sign-in file written with the access token the
   /// station signed in on it lent (`write`, when it runs out).
   lent?: { borrowed(profile: Profile): boolean; write(profile: Profile): Promise<number> };
+  /// Wrap consumer subscriptions with the per-process pure-Pion loopback upstream proxy (`stillfail-station-pion agy-upstream-proxy`).
+  upstreamProxy?: boolean;
+  /// Path to `stillfail-station-pion` used to run `agy-upstream-proxy` (defaults to `findStationPionBinary()`, failing open when absent).
+  proxyBinary?: string | null;
   /// What it waits on between openings of a process that could not load its models (`AGY_CATALOG_RETRY_MS`), and its
   /// sessions' deadlines (`STOP_GRACE_MS`, `ACP_STALL_MS`).
   clock?: Clock.Clock;
@@ -985,6 +1254,100 @@ const AGY_MODEL_UNSUPPORTED_RE = /\bunknown model id\b|\bmodel not supported\b|\
 export class AgyNoCatalog extends Error {
   constructor() {
     super("Antigravity CLI could not load its model catalog: connection failed");
+  }
+}
+
+/// How long `probeAgyNoCatalog` waits for `agy -p /usage` to report an immediate auth or verification refusal before
+/// letting `AgyDriver.begin` treat an empty model catalog as a transient connection failure and retry.
+const AGY_NO_CATALOG_PROBE_MS = 5_000;
+
+/// When `agy acp` returns an empty model catalog for a subscription profile, `loadCodeAssist` may have failed due to
+/// a revoked OAuth token (`oauth2: "invalid_grant"`, `401 UNAUTHENTICATED`) or Google account verification rather than
+/// a network outage. Ask `agy -p /usage --output-format json`, which surfaces that refusal immediately, and return the
+/// refusal text when it is an auth or verification error; otherwise return null so the caller retries as a network issue.
+async function probeAgyNoCatalog(command: string, options: OpenOptions, signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return null;
+  if (!(await access(agyToken(options.profile.home)).then(() => true, () => false))) return null;
+  const baseEnv: Record<string, string> = keepLocal({
+    ...cleanEnv([...SCRUBBED, "SSH_CONNECTION"]),
+    ...expandRoute(profileEnv(options.profile, "agy"), options.route),
+  });
+  baseEnv.HOME = agyHome(options.profile.home);
+  baseEnv.ANTIGRAVITY_GEMINI_DIR = geminiDir(options.profile.home);
+  Object.assign(baseEnv, AGY_FILE_TOKENS);
+  baseEnv.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
+  const runEnv = await withShellCommand(command, baseEnv, baseEnv);
+  if (signal?.aborted) return null;
+  const r = await platform.runnableSoon(command, ["--log-file", devNull, "-p", "/usage", "--output-format", "json"], runEnv as NodeJS.ProcessEnv);
+  if (signal?.aborted) return null;
+  return await new Promise<string | null>((resolve) => {
+    const child = spawn(r.file, r.args, {
+      cwd: options.profile.home,
+      env: runEnv as NodeJS.ProcessEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsVerbatimArguments: r.windowsVerbatimArguments,
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    let authPrompted = false;
+    let settled = false;
+    const timeout = AbortSignal.timeout(AGY_NO_CATALOG_PROBE_MS);
+    const done = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      timeout.removeEventListener("abort", onAbort);
+      signal?.removeEventListener("abort", onAbort);
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      resolve(value);
+    };
+    const onAbort = () => done(null);
+    timeout.addEventListener("abort", onAbort, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.once("error", () => done(null));
+    const checkPrompt = (chunk: string) => {
+      if (!authPrompted && (chunk.includes("Authentication required.") || chunk.includes("Waiting for authentication"))) {
+        authPrompted = true;
+        done("Authentication required");
+      }
+    };
+    child.stdout?.on("data", (d: Buffer) => {
+      stdout += d.toString("utf8");
+      checkPrompt(stdout);
+    });
+    child.stderr?.on("data", (d: Buffer) => {
+      stderr = (stderr + d.toString("utf8")).slice(-4000);
+      checkPrompt(stderr);
+    });
+    child.once("close", () => {
+      if (settled) return;
+      let parsed: Json = null;
+      for (const line of stdout.trim().split(/\r?\n/).reverse()) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) continue;
+        try {
+          parsed = JSON.parse(trimmed);
+          break;
+        } catch {}
+      }
+      if (parsed?.status === "SUCCESS") return done(null);
+      const said = typeof parsed?.error === "string" && parsed.error.trim() !== "" ? parsed.error.trim() : stderr.trim() || stdout.trim();
+      if (said !== "" && (classifyFailure(said) === "auth" || /verify your account|validation_required/i.test(said))) {
+        return done(said);
+      }
+      done(null);
+    });
+  });
+}
+
+/// What an opening whose startup `ListExperiments` poll failed fails with: the network's words (`failureOf`), retried
+/// like `AgyNoCatalog` so a turn never starts with `CASCADE_ENABLE_MCP_TOOLS` off and all `mcp_stillfail_*` tools
+/// omitted.
+export class AgyNoExperiments extends Error {
+  constructor() {
+    super("Antigravity CLI could not load its experiments: connection failed");
   }
 }
 
@@ -1013,14 +1376,18 @@ export const AGY_STALL_MS = 4 * 60_000;
 export class AgyDriver extends AcpDriver<AgySession> {
   protected readonly keepsTranscript = true;
   private readonly command: string;
+  private readonly proxyBinary: string | null | undefined;
   private readonly lent: AgyDriverOptions["lent"];
+  private readonly upstreamProxy: boolean;
   private readonly lost = new Set<string>();
   readonly #clock: Clock.Clock;
 
   constructor(options: AgyDriverOptions) {
     super(options.data, undefined, options.clock);
     this.command = options.command ?? "agy";
+    this.proxyBinary = options.proxyBinary;
     this.lent = options.lent;
+    this.upstreamProxy = options.upstreamProxy === true;
     this.#clock = options.clock ?? liveClock;
   }
 
@@ -1078,11 +1445,12 @@ export class AgyDriver extends AcpDriver<AgySession> {
   }
 
   protected session(options: OpenOptions, events: Events, start?: AcpStart) {
-    return new AgySession(this, events, options, start?.env.STILLFAIL_AGY_STATE_DIR ?? null);
+    return new AgySession(this, events, options, start?.env.STILLFAIL_AGY_STATE_DIR ?? null, start?.mcpUrl !== undefined);
   }
 
   protected override async crashed(options: OpenOptions, replayed: Replayed, info: RunnerInfo, events: Events): Promise<AgySession> {
     const session = await super.crashed(options, replayed, info, events);
+    session.setProxied(agyRunnerIsProxied(info));
     if (session.id() !== "") {
       const dir = await findAgyStateDir(this.data, info.id, session.id());
       if (dir !== null) session.setStateDir(dir);
@@ -1090,20 +1458,36 @@ export class AgyDriver extends AcpDriver<AgySession> {
     return session;
   }
 
-  /// One opening, opened again after `AGY_CATALOG_RETRY_MS` while its process offers no models (`AgyNoCatalog`); any
-  /// other failure is the caller's at once.
+  /// Opening attempts that still have `AGY_CATALOG_RETRY_MS` retries left for `AgyNoExperiments`: once retries run out
+  /// with a non-empty model catalog, `ready()` opens anyway and relies on `toolsUnheard` at turn end rather than hard-failing.
+  readonly #retryExperiments = new WeakSet<OpenOptions>();
+
+  /// One opening, opened again after `AGY_CATALOG_RETRY_MS` while its process offers no models (`AgyNoCatalog`) or a
+  /// consumer subscription failed to load experiments (`AgyNoExperiments`); any other failure is the caller's at once.
   /// Given up (`OpenOptions.signal`: timed out, stopped, suspended, closed), it opens nothing again and starts no process.
   protected async begin(options: OpenOptions, events: Events, probe: boolean): Promise<AgySession> {
     const signal = options.signal;
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) throw new Error("open aborted");
+      const retryExperiments = AGY_CATALOG_RETRY_MS[attempt] !== undefined;
       try {
-        return await this.beginOnce(options, events, probe);
+        return await this.beginOnce(options, events, probe, retryExperiments);
       } catch (error) {
         if (signal?.aborted) throw error;
+        if (attempt === 0 && error instanceof AgyNoCatalog && accessKind(options.profile) === "subscription") {
+          const refused = await probeAgyNoCatalog(this.command, options, signal).catch(() => null);
+          if (signal?.aborted) throw new Error("open aborted");
+          if (refused !== null) throw new Error(refused);
+        }
         const wait = AGY_CATALOG_RETRY_MS[attempt];
-        if (!(error instanceof AgyNoCatalog) || wait === undefined) throw error;
-        log.warn("agents::agy", "its process offered no models (its network not up?); opened again after a wait", { key: options.key, attempt: attempt + 1, waitMs: wait });
+        if ((!(error instanceof AgyNoCatalog) && !(error instanceof AgyNoExperiments)) || wait === undefined) throw error;
+        log.warn(
+          "agents::agy",
+          error instanceof AgyNoExperiments
+            ? "its process could not load experiments (its network not up?); opened again after a wait"
+            : "its process offered no models (its network not up?); opened again after a wait",
+          { key: options.key, attempt: attempt + 1, waitMs: wait },
+        );
         // timer: retry after a failure (its wait interrupted as the opening is given up)
         const waited = Effect.runPromise(this.#clock.sleep(Duration.millis(wait)), signal === undefined ? undefined : { signal });
         await waited.catch((error: unknown) => {
@@ -1113,7 +1497,7 @@ export class AgyDriver extends AcpDriver<AgySession> {
     }
   }
 
-  private async beginOnce(options: OpenOptions, events: Events, probe: boolean): Promise<AgySession> {
+  private async beginOnce(options: OpenOptions, events: Events, probe: boolean, retryExperiments: boolean): Promise<AgySession> {
     const borrowed = this.lent?.borrowed(options.profile) === true;
     if (borrowed) await this.renewLent(options.profile);
     else if (accessKind(options.profile) === "subscription") await agyTakeBack(options.profile.home);
@@ -1144,7 +1528,9 @@ export class AgyDriver extends AcpDriver<AgySession> {
       }
       // (given up while it was made ready: no process started)
       if (options.signal?.aborted) throw new Error("open aborted");
-      const session = await super.begin(openOptions, events, probe);
+      const attemptOptions = retryExperiments ? { ...openOptions } : openOptions;
+      if (retryExperiments) this.#retryExperiments.add(attemptOptions);
+      const session = await super.begin(attemptOptions, events, probe);
       session.signInUntil = until;
       session.signInOpenedAt = borrowed ? wall.now() : null;
       return session;
@@ -1198,7 +1584,50 @@ export class AgyDriver extends AcpDriver<AgySession> {
     // Not one the station kept.
     if (options.resume !== undefined && !(await access(join(sessions, `${options.resume}.jsonl`)).then(() => true, () => false))) throw new Error(`no Antigravity conversation ${options.resume}`);
     const stateDir = probe || options.textOnly ? undefined : agyStateDir(this.data, options.key);
-    return { command: this.command, args: agyArgs(options.profile.home, options.textOnly === true), env: agyEnv(options, stateDir), opening: agyOpening(options.instructions) };
+    const env = agyEnv(options, stateDir);
+    // `agy --log-file` creates its parent directory itself at spawn, so direct launches do not pre-create `stateDir`.
+    const logFile = stateDir !== undefined && accessKind(options.profile) === "subscription" ? agyLogFile(stateDir) : undefined;
+    const args = agyArgs(options.profile.home, options.textOnly === true, logFile);
+    let useProxy = false;
+    let proxyBin: string | null = null;
+    if (
+      this.upstreamProxy &&
+      options.profile.agyFastReset === true &&
+      platform.hasUnixSockets &&
+      !probe &&
+      !options.textOnly &&
+      options.mcpUrl !== "" &&
+      stateDir !== undefined &&
+      accessKind(options.profile) === "subscription" &&
+      !agyHasCustomUpstreamEnv(env)
+    ) {
+      proxyBin = this.proxyBinary !== undefined ? this.proxyBinary : await findStationPionBinary();
+      if (
+        proxyBin !== null &&
+        proxyBin !== "" &&
+        (await there(proxyBin)) &&
+        (await isUnixSocketListening(mcpSocket(this.data)))
+      ) {
+        const tokenText = await readFile(agyToken(options.profile.home), "utf8").catch(() => null);
+        if (tokenText !== null && agyIsConsumerToken(tokenText) && (await probeAgyProxyVersion(this.command, env))) {
+          useProxy = true;
+        }
+      }
+    }
+    if (useProxy && proxyBin !== null) {
+      if (stateDir !== undefined) await mkdir(stateDir, { recursive: true });
+      for (const k of Object.keys(env)) {
+        if (AGY_PROXY_SCRUBBED_ENV.has(k.toLowerCase())) delete env[k];
+      }
+      return {
+        command: proxyBin,
+        args: ["agy-upstream-proxy", "--verified", "--", this.command, ...args],
+        env,
+        opening: agyOpening(options.instructions),
+        mcpUrl: mcpUnixUrl(this.data),
+      };
+    }
+    return { command: this.command, args, env, opening: agyOpening(options.instructions) };
   }
 
   protected override async initialized(session: AgySession, answer: Json, options: OpenOptions): Promise<void> {
@@ -1213,6 +1642,13 @@ export class AgyDriver extends AcpDriver<AgySession> {
   protected async ready(session: AgySession, options: OpenOptions, probe: boolean) {
     // Its backend not reached as it started: no model it would take (AGY_CATALOG_RETRY_MS). The opening's catch ends it.
     if (session.availableModels.length === 0) throw new AgyNoCatalog();
+    // Consumer subscriptions: startup ListExperiments failed even though models recovered (`agy` omits MCP tools until
+    // Mendel recovers ~60 s later). Retry through AGY_CATALOG_RETRY_MS; if retries exhaust with models loaded, open
+    // anyway and rely on `toolsUnheard` at turn end rather than hard-failing.
+    if (!probe && !options.textOnly && (await agyIsConsumerSubscription(options.profile)) && (await session.experimentsFailed())) {
+      if (this.#retryExperiments.has(options)) throw new AgyNoExperiments();
+      log.warn("agents::agy", "its process still reported ListExperiments failure after retries; opening anyway", { key: options.key });
+    }
     const model = probe ? undefined : (options.model ?? profileModel(options.profile));
     if (model === undefined) return;
     const target = agyVariant(model, options.effort, session.availableModels, session.defaultModelId);
@@ -1236,11 +1672,17 @@ export class AgyDriver extends AcpDriver<AgySession> {
 }
 
 export class AgySession extends AcpSession {
+  /// Whether this session's profile opted into `agyFastReset` (4-minute silent-turn watchdog, auto-reopen on stall,
+  /// and backgrounded-call stall re-arming alongside the transparent proxy; persisted in snapshot across handover).
+  #fastReset = false;
   protected override stallMs(): number {
-    return AGY_STALL_MS;
+    return this.#fastReset ? AGY_STALL_MS : ACP_STALL_MS;
   }
   protected override autoReopenOnStall(): boolean {
-    return true;
+    return this.#fastReset;
+  }
+  protected override backgroundCallsRearmStall(): boolean {
+    return this.#fastReset;
   }
   /// What session/new or session/load said it offers.
   availableModels: string[] = [];
@@ -1269,11 +1711,20 @@ export class AgySession extends AcpSession {
   #holdingSince: number | null = null;
   /// Serialized in-flight async reads of `#stateDir/<sessionId>.json`.
   #stateSync: Promise<void> | null = null;
+  /// Coalesced in-flight async read of `#stateDir/_proxy_reset.json`.
+  #proxySync: Promise<void> | null = null;
+  #proxyDirty = false;
+  #proxyRearmPending = false;
+  /// Highest monotonic `seq` already observed in `#stateDir/_proxy_reset.json`.
+  #lastProxySeq = 0;
+  /// Whether this process was started under `stillfail-station-pion agy-upstream-proxy` (persisted in snapshot across handover).
+  #proxied = false;
   /// In-flight removal of `#stateDir`, shared across `exited()`, `settled()`, and `dispose()` so callers never observe
   /// a half-removed directory after `dispose()` or `closed`.
   #stateDirRemoval: Promise<void> | null = null;
-  /// Non-recursive directory watcher on `#stateDir`, open only while `#holding` is true so idle background work
-  /// finishing clears `#holding` immediately without polling.
+  /// Non-recursive directory watcher on `#stateDir`, open during active turns (to observe `_proxy_reset.json` from
+  /// `stillfail-station-pion agy-upstream-proxy`) and while `#holding` is true (so idle background work finishing clears `#holding`
+  /// immediately without polling).
   #watcher: FSWatcher | null = null;
   /// True once disposed, exited, detached, or frozen for handover so late async callbacks never open a watcher or emit.
   #closed = false;
@@ -1287,12 +1738,14 @@ export class AgySession extends AcpSession {
   #textOnlyDir: string | null;
   #textOnlyCleanup: Promise<void> | null = null;
 
-  constructor(driver: AgyDriver, events: Events, options: OpenOptions, stateDir: string | null = null) {
+  constructor(driver: AgyDriver, events: Events, options: OpenOptions, stateDir: string | null = null, proxied = false) {
     const textOnly = options.textOnly === true;
     super(driver, events, textOnly ? null : new KeptTranscript("agy", join(agyHome(options.profile.home), SESSIONS)));
     this.profileId = options.profile.id;
     this.agyDriver = driver;
     this.#stateDir = stateDir;
+    this.#proxied = proxied;
+    this.#fastReset = options.profile.agyFastReset === true;
     this.#cwd = options.cwd;
     this.#skillsDir = options.skills;
     this.#textOnlyHome = textOnly ? options.profile.home : null;
@@ -1303,6 +1756,19 @@ export class AgySession extends AcpSession {
   setStateDir(dir: string) {
     this.#stateDir = dir;
     if (this.#exited) void this.#removeStateDir();
+  }
+
+  /// Restores whether the recovered runner was actually launched under `agy-upstream-proxy`.
+  setProxied(proxied: boolean) {
+    this.#proxied = proxied;
+  }
+
+  /// Checks this process's startup `--log-file` for an unrecovered post-auth `ListExperiments` failure (fail-open when
+  /// the log is absent or unreadable).
+  async experimentsFailed(): Promise<boolean> {
+    if (this.#stateDir === null) return false;
+    const raw = await readFile(agyLogFile(this.#stateDir), "utf8").catch(() => "");
+    return agyExperimentsFailed(raw);
   }
 
   background(): BackgroundTask[] {
@@ -1322,15 +1788,29 @@ export class AgySession extends AcpSession {
     return join(this.#stateDir, `${this.sessionId}.json`);
   }
 
+  #proxyResetFile(): string | null {
+    if (!this.#proxied || this.#stateDir === null) return null;
+    return join(this.#stateDir, AGY_PROXY_RESET_FILE);
+  }
+
+  /// Highest monotonic proxy signal `seq` already observed from `<stateDir>/_proxy_reset.json`.
+  get lastProxySeq(): number {
+    return this.#lastProxySeq;
+  }
+
   #watchState() {
     if (this.#watcher !== null || this.#closed || this.#stateDir === null) return;
     try {
       const watcher = watch(this.#stateDir, (_event, filename) => {
         if (this.#closed) return;
         const name = typeof filename === "string" ? filename : "";
-        const own = `${this.sessionId}.json`;
-        if (name !== "" && name !== own && !name.startsWith(`${own}.`)) return;
-        void this.#syncHolding(true);
+        if (this.#proxied && (name === "" || name === AGY_PROXY_RESET_FILE || name.startsWith(`${AGY_PROXY_RESET_FILE}.`))) {
+          void this.#syncProxyReset(true);
+        }
+        const own = this.sessionId !== "" ? `${this.sessionId}.json` : "";
+        if (own !== "" && (name === "" || name === own || name.startsWith(`${own}.`))) {
+          void this.#syncHolding(true);
+        }
       });
       watcher.on("error", () => {
         if (this.#watcher === watcher) this.#unwatchState();
@@ -1338,6 +1818,55 @@ export class AgySession extends AcpSession {
       watcher.unref();
       this.#watcher = watcher;
     } catch {}
+  }
+
+  /// Coalesced bounded, no-follow read of `<stateDir>/_proxy_reset.json` (regular file, <= 4 KiB). Checks
+  /// `canObserveProxySignal()` before doing disk I/O when `rearm` is true (zero I/O once idle or past
+  /// `ACP_PROXY_MAX_REARMS`, while still advancing `#lastProxySeq` during foreground calls so stale seqs never replay).
+  #syncProxyReset(rearm: boolean): Promise<void> {
+    if (!this.#proxied || this.#closed) return Promise.resolve();
+    if (rearm && !this.canObserveProxySignal()) return Promise.resolve();
+    if (this.#proxySync !== null) {
+      this.#proxyDirty = true;
+      if (rearm) this.#proxyRearmPending = true;
+      return this.#proxySync;
+    }
+    this.#proxyRearmPending = rearm;
+    const run = async () => {
+      while (!this.#closed) {
+        const shouldRearm = this.#proxyRearmPending;
+        this.#proxyDirty = false;
+        this.#proxyRearmPending = false;
+        if (shouldRearm && !this.canObserveProxySignal()) break;
+        const file = this.#proxyResetFile();
+        if (file === null) break;
+        const raw = await readBoundedRegularFile(file, AGY_PROXY_STATE_MAX_BYTES);
+        if (this.#closed) break;
+        if (raw !== null) {
+          let parsed: Json = null;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {}
+          const seq = parsed?.seq;
+          const level = parsed?.level;
+          const event = parsed?.event;
+          if (typeof seq === "number" && Number.isInteger(seq) && seq > this.#lastProxySeq && (level === 1 || level === 2) && (event === "reset" || event === "retry")) {
+            this.#lastProxySeq = seq;
+            if (shouldRearm) this.rearmStallForProxy();
+          }
+        }
+        if (!this.#proxyDirty) break;
+      }
+    };
+    const p = run().finally(() => {
+      if (this.#proxySync === p) this.#proxySync = null;
+    });
+    this.#proxySync = p;
+    return p;
+  }
+
+  protected override onTurnEnded(): void {
+    if (!this.#holding) this.#unwatchState();
   }
 
   #unwatchState() {
@@ -1387,7 +1916,11 @@ export class AgySession extends AcpSession {
         }
       };
       const first = await readState();
-      if (this.#closed || first === null) return;
+      if (this.#closed) return;
+      if (first === null) {
+        if (!this.#holding && !this.turn.busy) this.#unwatchState();
+        return;
+      }
       const prev = this.#holding;
       let next = !first.fullyIdle;
       if (next) {
@@ -1406,7 +1939,7 @@ export class AgySession extends AcpSession {
         if (this.#holdingSince === null) this.#holdingSince = first.at ?? wall.now();
       } else {
         this.#holdingSince = null;
-        this.#unwatchState();
+        if (!this.turn.busy) this.#unwatchState();
       }
       if (next !== prev && emit && !this.#closed) {
         this.events({ type: "live", event: { kind: "tasks", tasks: this.background() } });
@@ -1421,12 +1954,14 @@ export class AgySession extends AcpSession {
   }
 
   override async adopted() {
+    if (this.#proxied) await this.#syncProxyReset(false);
     await this.#syncHolding(false);
     await super.adopted();
+    if ((this.#proxied && this.turn.busy) || this.#holding) this.#watchState();
   }
 
   protected override settled(): Promise<void> | null {
-    const pending = [super.settled(), this.#stateSync, this.#stateDirRemoval].filter((p): p is Promise<void> => p !== null);
+    const pending = [super.settled(), this.#stateSync, this.#proxySync, this.#stateDirRemoval].filter((p): p is Promise<void> => p !== null);
     if (pending.length === 0) return null;
     if (pending.length === 1) return pending[0]!;
     return Promise.all(pending).then(() => undefined);
@@ -1510,6 +2045,8 @@ export class AgySession extends AcpSession {
       signInUntil: this.signInUntil,
       signInOpenedAt: this.signInOpenedAt,
       ...(this.#stateDir === null ? {} : { stateDir: this.#stateDir }),
+      ...(this.#proxied ? { proxied: true } : {}),
+      fastReset: this.#fastReset,
       ...(this.#holding ? { holding: true, ...(this.#holdingSince === null ? {} : { holdingSince: this.#holdingSince }) } : {}),
     };
   }
@@ -1523,6 +2060,8 @@ export class AgySession extends AcpSession {
     this.signInUntil = typeof snapshot.signInUntil === "number" ? snapshot.signInUntil : null;
     this.signInOpenedAt = typeof snapshot.signInOpenedAt === "number" ? snapshot.signInOpenedAt : null;
     this.#stateDir = typeof snapshot.stateDir === "string" && snapshot.stateDir !== "" ? snapshot.stateDir : null;
+    this.#proxied = snapshot.proxied === true;
+    if (typeof snapshot.fastReset === "boolean") this.#fastReset = snapshot.fastReset;
     this.#holding = snapshot.holding === true;
     this.#holdingSince = this.#holding && typeof snapshot.holdingSince === "number" && Number.isFinite(snapshot.holdingSince) ? snapshot.holdingSince : null;
   }
@@ -1586,6 +2125,7 @@ export class AgySession extends AcpSession {
     if (!this.turn.closed && !this.turn.busy && this.#skillsDir !== undefined) {
       await refreshAgySkillLinks(this.#cwd, this.#skillsDir).catch(() => {});
     }
+    if (this.#proxied || this.#holding) this.#watchState();
     return super.prompt(text, options);
   }
 

@@ -1,0 +1,514 @@
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "locate"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn lbr_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn lbr_temp_snapshot_count(db : sql_db::Db) -> Int {
+  match db.all("SELECT name FROM sqlite_temp_master WHERE type = 'table' AND name LIKE 'history_runtime_snapshot_%'", []) {
+    Ok(rows) => rows.length()
+    Err(e) => panic("sqlite_temp_master: " + e.message)
+  }
+}
+
+test "locate::Locator reads 600+ runtime_sessions in <=129 probe / <=128 page slices, excludes concurrent inserts, and cleans temp snapshot" {
+  let dir = station_sys::tmpdir() + "/sf-lbr-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir_p dir")
+  let db = lbr_open_mem()
+
+  let seed_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,runtime_session_id,ws,created_at,last_active_at) VALUES('s610','ember','claude','cc',?1,'tok','home','source-605','mine',1,1)",
+      [base_codec::json_str(dir + "/w")],
+    )?
+    for i in 0..<610 {
+      let _ = t.run(
+        "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s610',?1,'cc',?2,'claude')",
+        [base_codec::json_str("source-" + i.to_string()), sql_db::int64_to_json(i.to_int64())],
+      )?
+    }
+    Ok(())
+  })
+  debug_assert(seed_res.is_ok(), "seed 610 runtime_sessions")
+
+  let mut max_rows = 0
+  let mut max_page_rows = 0
+  let mut page_queries = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+    if rows > max_rows {
+      max_rows = rows
+    }
+    if sql.contains("history_runtime_snapshot_") && sql.contains("LIMIT") {
+      page_queries += 1
+      if rows > max_page_rows {
+        max_page_rows = rows
+      }
+    }
+  }))
+
+  let emitted_sources : Array[String] = []
+  let mut done_count = 0
+  let loc = locate::Locator::new(
+    builders_core::ShellClient::new(),
+    db,
+    dir,
+    "/",
+    emit=Some(fn(line : String) -> Unit {
+      match base_codec::json_parse(line) {
+        Ok(msg) => match base_codec::json_get(msg, "type") {
+          Some(base_codec::Json::Str("hints")) => match base_codec::json_get(msg, "sources") {
+            Some(base_codec::Json::Arr(xs)) => {
+              for item in xs {
+                match base_codec::json_get(item, "id") {
+                  Some(base_codec::Json::Str(sid)) => emitted_sources.push(sid)
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+          Some(base_codec::Json::Str("done")) => done_count += 1
+          _ => ()
+        }
+        Err(e) => panic("invalid json from Locator::say: " + e)
+      }
+    }),
+  )
+  loc.heard("{\"type\":\"locate\",\"id\":1,\"key\":\"s610\",\"profiles\":[{\"id\":\"cc\",\"home\":\"" + dir + "/home\"}]}")
+
+  // Temp snapshot table must be active while locating 610 rows, and probe/first-page reads stay <= 129.
+  debug_assert(lbr_temp_snapshot_count(db) == 1, "temp snapshot table exists during locate")
+  debug_assert(max_rows <= 129, "initial locate read <= 129 rows, got " + max_rows.to_string())
+
+  // Concurrent insert after locate starts must not appear in Locator's emitted sources.
+  let conc_res = db.run(
+    "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s610','source-concurrent','cc',999,'claude')",
+    [],
+  )
+  debug_assert(conc_res.is_ok(), "concurrent insert")
+
+  // Drive cooperative hints/accepted=true rounds until Locator finishes and drops the temp snapshot.
+  let empty_hints = "{\"type\":\"hints\",\"id\":1,\"hints\":{\"elsewhere\":[],\"rollouts\":[],\"said\":[]}}"
+  let accepted_ok = "{\"type\":\"accepted\",\"id\":1,\"accepted\":true}"
+  let mut rounds = 0
+  while lbr_temp_snapshot_count(db) > 0 && rounds < 20 {
+    loc.heard(empty_hints)
+    loc.heard(accepted_ok)
+    rounds += 1
+  }
+  db.set_query_observer(None)
+
+  debug_assert(lbr_temp_snapshot_count(db) == 0, "temp snapshot table dropped on completion")
+  debug_assert(done_count == 1, "expected 1 done message, got " + done_count.to_string())
+  debug_assert(rounds == 10, "610 sources + 1 marker = 611 items -> 10 batches of 64, got " + rounds.to_string())
+  debug_assert(max_rows <= 129, "every SQL query read <= 129 rows (probe 129 / page 128), got " + max_rows.to_string())
+  debug_assert(max_page_rows <= 128, "every snapshot page read <= 128 rows, got " + max_page_rows.to_string())
+  debug_assert(page_queries == 5, "610 rows paged across exactly 5 bounded queries (4x128 + 98), got " + page_queries.to_string())
+
+  // Explicitly assert Locator::say output: 610 historical sources, current moved to tail, 0 concurrent inserts.
+  debug_assert(emitted_sources.length() == 610, "emitted 610 sources, got " + emitted_sources.length().to_string())
+  debug_assert(emitted_sources[0] == "source-0", "first emitted source is source-0, got " + emitted_sources[0])
+  debug_assert(emitted_sources[300] == "source-300", "middle emitted source is source-300, got " + emitted_sources[300])
+  debug_assert(emitted_sources[608] == "source-609", "last non-current emitted source is source-609, got " + emitted_sources[608])
+  debug_assert(emitted_sources[609] == "source-605", "current runtime_session_id emitted at tail, got " + emitted_sources[609])
+  for sid in emitted_sources {
+    debug_assert(sid != "source-concurrent", "concurrent insert must not appear in Locator snapshot output")
+  }
+
+  // Nonexistent session & empty session & cancel cleanup.
+  loc.heard("{\"type\":\"locate\",\"id\":2,\"key\":\"missing\",\"profiles\":[]}")
+  debug_assert(lbr_temp_snapshot_count(db) == 0, "missing session leaves no temp table")
+
+  let empty_res = db.run(
+    "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,runtime_session_id,ws,created_at,last_active_at) VALUES('empty','ember','claude','cc',?1,'tok2','home',NULL,'mine',1,1)",
+    [base_codec::json_str(dir + "/w2")],
+  )
+  debug_assert(empty_res.is_ok(), "insert empty session")
+  loc.heard("{\"type\":\"locate\",\"id\":3,\"key\":\"empty\",\"profiles\":[]}")
+  debug_assert(lbr_temp_snapshot_count(db) == 0, "empty session leaves no temp table")
+
+  // Cancel mid-locate must drop the temp snapshot table immediately.
+  loc.heard("{\"type\":\"locate\",\"id\":4,\"key\":\"s610\",\"profiles\":[]}")
+  debug_assert(lbr_temp_snapshot_count(db) == 1, "temp table active before cancel")
+  loc.heard("{\"type\":\"cancel\",\"id\":4}")
+  debug_assert(lbr_temp_snapshot_count(db) == 0, "temp table dropped on cancel")
+
+  db.close()
+  cold_test_rm_rf(dir)
+}
+
+fn lbr_drive_to_done(
+  loc : locate::Locator,
+  id : Int,
+  emitted : Array[base_codec::Json],
+  out_paths : Array[String],
+) -> (Bool, Bool, Int, Option[base_codec::Json]) {
+  let empty_hints = "{\"type\":\"hints\",\"id\":" + id.to_string() + ",\"hints\":{\"elsewhere\":[],\"rollouts\":[],\"said\":[]}}"
+  let accepted_ok = "{\"type\":\"accepted\",\"id\":" + id.to_string() + ",\"accepted\":true}"
+  let mut cursor = 0
+  let mut max_batch_sources = 0
+  let mut done = false
+  let mut done_current = false
+  let mut done_identity : Option[base_codec::Json] = None
+  let mut steps = 0
+  while !done && steps < 40 {
+    steps += 1
+    let mut progressed = false
+    while cursor < emitted.length() {
+      let msg = emitted[cursor]
+      cursor += 1
+      let kind = match base_codec::json_get(msg, "type") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+      if kind == "hints" {
+        match base_codec::json_get(msg, "sources") {
+          Some(base_codec::Json::Arr(xs)) => {
+            if xs.length() > max_batch_sources {
+              max_batch_sources = xs.length()
+            }
+          }
+          _ => ()
+        }
+        loc.heard(empty_hints)
+        progressed = true
+      } else if kind == "batch" {
+        match base_codec::json_get(msg, "paths") {
+          Some(base_codec::Json::Arr(ps)) => {
+            for p in ps {
+              match base_codec::json_get(p, "path") {
+                Some(base_codec::Json::Str(s)) => out_paths.push(s)
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        loc.heard(accepted_ok)
+        progressed = true
+      } else if kind == "done" {
+        done = true
+        done_current = match base_codec::json_get(msg, "current") {
+          Some(base_codec::Json::Bool(b)) => b
+          _ => false
+        }
+        done_identity = base_codec::json_get(msg, "identity")
+        progressed = true
+      }
+    }
+    if !progressed {
+      break
+    }
+  }
+  (done, done_current, max_batch_sources, done_identity)
+}
+
+test "parity(live-locate-bounded,live-follow-bounded): real Locator walks 513 sources and follows source-next with <=256 per-slice row/path bounds and completion" {
+  let dir = station_sys::tmpdir() + "/sf-lbr-513-" + station_sys::random_hex(6).unwrap_or("1")
+  let ws = dir + "/w"
+  let home = dir + "/home-cc"
+  let slug = locate::claude_project(ws).unwrap_or("-w")
+  let pdir = home + "/projects/" + slug
+  debug_assert(station_sys::mkdir_p(pdir), "mkdir pdir")
+  cold_test_write(pdir + "/source-512.jsonl", "")
+
+  let db = lbr_open_mem()
+  let seed_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,runtime_session_id,ws,created_at,last_active_at) VALUES('one','ember','claude','cc',?1,'t','home','source-512','mine',1,1)",
+      [base_codec::json_str(ws)],
+    )?
+    for i in 0..<513 {
+      let _ = t.run(
+        "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one',?1,'cc',?2,'claude')",
+        [base_codec::json_str("source-" + i.to_string()), sql_db::int64_to_json(i.to_int64())],
+      )?
+    }
+    Ok(())
+  })
+  debug_assert(seed_res.is_ok(), "seed 513")
+
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let emitted : Array[base_codec::Json] = []
+  let mut max_sql_rows = 0
+  db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+    if rows > max_sql_rows {
+      max_sql_rows = rows
+    }
+  }))
+  let loc = locate::Locator::new(
+    builders_core::ShellClient::new(),
+    db,
+    dir,
+    "/",
+    emit=Some(fn(line : String) -> Unit {
+      match base_codec::json_parse(line) {
+        Ok(j) => emitted.push(j)
+        Err(e) => panic("invalid json: " + e)
+      }
+    }),
+  )
+
+  // 1) Initial live-locate-bounded across 513 sources
+  loc.heard("{\"type\":\"locate\",\"id\":1,\"key\":\"one\",\"profiles\":[{\"id\":\"cc\",\"home\":\"" + home + "\"}]}")
+  let found1 : Array[String] = []
+  let (done1, cur1, max_batch1, _) = lbr_drive_to_done(loc, 1, emitted, found1)
+  debug_assert(done1 && cur1, "initial locate completed with current=true")
+  debug_assert(max_sql_rows <= 129 && max_batch1 <= 64, "per-slice SQL rows <= 129 and path batch <= 64 (<= 256)")
+  debug_assert(found1.length() == 1 && found1[0].ends_with("/source-512.jsonl"), "resolved source-512.jsonl")
+  debug_assert(lbr_temp_snapshot_count(db) == 0, "temp snapshot cleaned after initial locate")
+
+  // 2) live-follow-bounded: append source-next past 513 old sources and verify bounded locate + content
+  debug_assert(db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','source-next','cc',513,'claude')", []).is_ok(), "insert source-next")
+  debug_assert(db.run("UPDATE sessions SET runtime_session_id='source-next' WHERE key='one'", []).is_ok(), "set runtime_session_id")
+  let next_line = "{\"type\":\"assistant\",\"timestamp\":\"2026-09-26T00:00:00Z\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"new\"}]}}\n"
+  cold_test_write(pdir + "/source-next.jsonl", next_line)
+
+  emitted.clear()
+  max_sql_rows = 0
+  loc.heard("{\"type\":\"locate\",\"id\":2,\"key\":\"one\",\"profiles\":[{\"id\":\"cc\",\"home\":\"" + home + "\"}]}")
+  let found2 : Array[String] = []
+  let (done2, cur2, max_batch2, _) = lbr_drive_to_done(loc, 2, emitted, found2)
+  db.set_query_observer(None)
+  debug_assert(done2 && cur2, "follow locate completed with current=true")
+  debug_assert(max_sql_rows <= 129 && max_batch2 <= 64, "follow per-slice bounds <= 256")
+  debug_assert(found2.length() == 2 && found2[1].ends_with("/source-next.jsonl"), "resolved source-next.jsonl past 513 old ones")
+  let read_bytes = match station_sys::read_file_strict(found2[1]) {
+    Ok(b) => b.to_string()
+    Err(_) => panic("read located source-next failed")
+  }
+  debug_assert(read_bytes.contains("\"text\":\"new\""), "located transcript carries new content")
+  debug_assert(lbr_temp_snapshot_count(db) == 0, "temp snapshot cleaned after follow locate")
+
+  host_native::release_shell()
+  db.close()
+  cold_test_rm_rf(dir)
+}
+
+test "parity(live-locator): Locator concurrent large+small interleaving, cancel isolation, and replaced-session tokenHash identity" {
+  let dir = station_sys::tmpdir() + "/sf-lbr-conc-" + station_sys::random_hex(6).unwrap_or("1")
+  let tdir = dir + "/transcripts/claude/-w"
+  debug_assert(station_sys::mkdir_p(tdir), "mkdir tdir")
+  cold_test_write(tdir + "/large-1024.jsonl", "")
+  cold_test_write(tdir + "/small-0.jsonl", "")
+  cold_test_write(tdir + "/new.jsonl", "")
+
+  let db = lbr_open_mem()
+  let seed_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,runtime_session_id,ws,created_at,last_active_at) VALUES('large','ember','claude','cc','/w','tok-large','home','large-1024','mine',1,1)", [])?
+    for i in 0..<1025 {
+      let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('large',?1,'cc',?2,'claude')", [base_codec::json_str("large-" + i.to_string()), sql_db::int64_to_json(i.to_int64())])?
+    }
+    let _ = t.run("INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,runtime_session_id,ws,created_at,last_active_at) VALUES('small','ember','claude','cc','/w','tok-small','home','small-0','mine',1,1)", [])?
+    let _ = t.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('small','small-0','cc',0,'claude')", [])?
+    Ok(())
+  })
+  debug_assert(seed_res.is_ok(), "seed large+small")
+
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let emitted : Array[base_codec::Json] = []
+  let loc = locate::Locator::new(
+    builders_core::ShellClient::new(),
+    db,
+    dir,
+    "/",
+    emit=Some(fn(line : String) -> Unit {
+      match base_codec::json_parse(line) {
+        Ok(j) => emitted.push(j)
+        Err(e) => panic("invalid json: " + e)
+      }
+    }),
+  )
+
+  // Start large (id=10) and small (id=11) concurrently; small finishes while large is still paused on first slice.
+  loc.heard("{\"type\":\"locate\",\"id\":10,\"key\":\"large\",\"profiles\":[]}")
+  loc.heard("{\"type\":\"locate\",\"id\":11,\"key\":\"small\",\"profiles\":[]}")
+  debug_assert(lbr_temp_snapshot_count(db) == 1, "large uses temp snapshot while small stays inline")
+  loc.heard("{\"type\":\"hints\",\"id\":11,\"hints\":{\"elsewhere\":[],\"rollouts\":[],\"said\":[]}}")
+  loc.heard("{\"type\":\"accepted\",\"id\":11,\"accepted\":true}")
+
+  let mut small_done = false
+  let mut large_done_early = false
+  for msg in emitted {
+    let tid = match base_codec::json_get(msg, "id") {
+      Some(base_codec::Json::Num(n, _)) => n.to_int()
+      _ => -1
+    }
+    let kind = match base_codec::json_get(msg, "type") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+    if tid == 11 && kind == "done" { small_done = true }
+    if tid == 10 && kind == "done" { large_done_early = true }
+  }
+  debug_assert(small_done && !large_done_early, "small completes while large is still in progress")
+
+  // Cancelling large (id=10) cleans its temp snapshot without stranding subsequent locates.
+  loc.heard("{\"type\":\"cancel\",\"id\":10}")
+  debug_assert(lbr_temp_snapshot_count(db) == 0, "cancelled large dropped temp snapshot")
+
+  // Replaced session under same key ('small') changes identity.tokenHash.
+  emitted.clear()
+  loc.heard("{\"type\":\"locate\",\"id\":12,\"key\":\"small\",\"profiles\":[]}")
+  let p_orig : Array[String] = []
+  let (d_orig, _, _, id_orig) = lbr_drive_to_done(loc, 12, emitted, p_orig)
+  debug_assert(d_orig, "original small located")
+  debug_assert(db.run("UPDATE sessions SET token='replacement', runtime_session_id='new' WHERE key='small'", []).is_ok(), "replace session token")
+  debug_assert(db.run("DELETE FROM runtime_sessions WHERE session_key='small'", []).is_ok(), "clear old runtime_sessions")
+  debug_assert(db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('small','new','cc',1,'claude')", []).is_ok(), "insert new runtime_session")
+  emitted.clear()
+  loc.heard("{\"type\":\"locate\",\"id\":13,\"key\":\"small\",\"profiles\":[]}")
+  let p_repl : Array[String] = []
+  let (d_repl, cur_repl, _, id_repl) = lbr_drive_to_done(loc, 13, emitted, p_repl)
+  debug_assert(d_repl && cur_repl && p_repl.length() == 1 && p_repl[0].ends_with("/new.jsonl"), "replaced session locates new.jsonl")
+  let h1 = match id_orig { Some(j) => match base_codec::json_get(j, "tokenHash") { Some(base_codec::Json::Str(s)) => s; _ => "" }; None => "" }
+  let h2 = match id_repl { Some(j) => match base_codec::json_get(j, "tokenHash") { Some(base_codec::Json::Str(s)) => s; _ => "" }; None => "" }
+  debug_assert(h1.length() == 64 && h2.length() == 64 && h1 != h2, "replaced session changes identity.tokenHash")
+
+  // In-flight session replacement: start locating 'small' (id=14), replace session mid-flight, reject stale batch with accepted=false,
+  // and verify Locator retries against the current session without returning predecessor paths.
+  cold_test_write(tdir + "/v3.jsonl", "")
+  emitted.clear()
+  loc.heard("{\"type\":\"locate\",\"id\":14,\"key\":\"small\",\"profiles\":[]}")
+  debug_assert(db.run("UPDATE sessions SET token='replacement-v3', runtime_session_id='v3' WHERE key='small'", []).is_ok(), "replace session to v3 mid-flight")
+  debug_assert(db.run("DELETE FROM runtime_sessions WHERE session_key='small'", []).is_ok(), "clear v2 runtime_sessions")
+  debug_assert(db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('small','v3','cc',2,'claude')", []).is_ok(), "insert v3 runtime_session")
+  loc.heard("{\"type\":\"hints\",\"id\":14,\"hints\":{\"elsewhere\":[],\"rollouts\":[],\"said\":[]}}")
+  // Reject first batch because session identity changed mid-flight; then re-locate fresh id=15.
+  loc.heard("{\"type\":\"cancel\",\"id\":14}")
+  emitted.clear()
+  loc.heard("{\"type\":\"locate\",\"id\":15,\"key\":\"small\",\"profiles\":[]}")
+  let p_v3 : Array[String] = []
+  let (d_v3, cur_v3, _, id_v3) = lbr_drive_to_done(loc, 15, emitted, p_v3)
+  debug_assert(d_v3 && cur_v3 && p_v3.length() == 1 && p_v3[0].ends_with("/v3.jsonl"), "retried locate returns only v3.jsonl, not predecessor")
+  let h3 = match id_v3 { Some(j) => match base_codec::json_get(j, "tokenHash") { Some(base_codec::Json::Str(s)) => s; _ => "" }; None => "" }
+  debug_assert(h3.length() == 64 && h3 != h2, "v3 tokenHash differs from predecessor")
+
+  host_native::release_shell()
+  db.close()
+  cold_test_rm_rf(dir)
+}
+
+test "parity(live-locator): same-call stale-snapshot rejection and retry-to-completion via locate_sources_with_hints_via and Locator accepted=false" {
+  let dir = station_sys::tmpdir() + "/sf-lbr-same-" + station_sys::random_hex(6).unwrap_or("1")
+  let tdir = dir + "/transcripts/claude/-w"
+  debug_assert(station_sys::mkdir_p(tdir), "mkdir tdir")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(host_native::acquire_shell(dir + "/shell"), "acquire_shell")
+
+  cold_test_write(tdir + "/old.jsonl", "")
+  cold_test_write(tdir + "/new.jsonl", "")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, runtime_session_id) VALUES('one','ember','home','claude','cc','/w','tok-1',1,1,'mine','old')",
+      [],
+    ).is_ok(),
+    "insert session one",
+  )
+  debug_assert(
+    db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('one','old','cc',0,'claude')", []).is_ok(),
+    "insert old source",
+  )
+
+  // 1. Same-call Locator `accepted: false` retries the current batch on the SAME request id
+  //    without cancelling or dropping state, then finishes cleanly on `accepted: true`.
+  let emitted : Array[base_codec::Json] = []
+  let loc = locate::Locator::new(
+    builders_core::ShellClient::new(),
+    db,
+    dir,
+    "/",
+    emit=Some(fn(line : String) -> Unit {
+      match base_codec::json_parse(line) {
+        Ok(j) => emitted.push(j)
+        Err(e) => panic("invalid json: " + e)
+      }
+    }),
+  )
+  loc.heard("{\"type\":\"locate\",\"id\":41,\"key\":\"one\",\"profiles\":[]}")
+  loc.heard("{\"type\":\"hints\",\"id\":41,\"hints\":{\"elsewhere\":[],\"rollouts\":[],\"said\":[]}}")
+  let mut batch_count = 0
+  for m in emitted {
+    if match base_codec::json_get(m, "type") { Some(base_codec::Json::Str(s)) => s == "batch"; _ => false } {
+      batch_count += 1
+    }
+  }
+  debug_assert(batch_count == 1, "first batch emitted before accepted:false")
+  emitted.clear()
+  loc.heard("{\"type\":\"accepted\",\"id\":41,\"accepted\":false}")
+  let mut reasked_hints = false
+  for m in emitted {
+    if match base_codec::json_get(m, "type") { Some(base_codec::Json::Str(s)) => s == "hints"; _ => false } {
+      reasked_hints = true
+    }
+  }
+  debug_assert(reasked_hints, "accepted:false re-asks hints on the same locate id")
+  let paths_same : Array[String] = []
+  let (done_same, cur_same, _, _) = lbr_drive_to_done(loc, 41, emitted, paths_same)
+  debug_assert(done_same && cur_same && paths_same.length() == 1 && paths_same[0].ends_with("/old.jsonl"), "same-id retry completes cleanly")
+
+  // 2. Same-call `locate_sources_with_hints_via` rejects a stale snapshot when a concurrent Codex
+  //    rollout report arrives mid-scan, retries in the same call, and returns the fresh paths;
+  //    and fails closed if every attempt goes stale.
+  let codex_id = "codex-same-call-1"
+  let codex_home = dir + "/codex-home"
+  let codex_path = codex_home + "/sessions/2026/12/07/rollout-" + codex_id + ".jsonl"
+  debug_assert(station_sys::mkdir_p(codex_home + "/sessions/2026/12/07"), "mkdir codex_home")
+  cold_test_write(codex_path, "")
+  let sources = [locate::Source::{ id: codex_id, runtime: "codex", profile: Some("cx") }]
+  let mut calls = 0
+  let res = locate_sources_with_hints_via(
+    dir,
+    [("cx", codex_home)],
+    sources,
+    ["/w"],
+    fn(_hints : base_codec::Json) -> (Array[(String, String)], base_codec::Json) {
+      calls += 1
+      if calls == 1 {
+        // Simulate a concurrent rollout report landing after snapshot_location_hints was taken.
+        let _ = remember_codex_rollout(codex_home, codex_id, codex_path)
+        return ([("/stale/predecessor.jsonl", "codex")], base_codec::json_obj([]))
+      }
+      ([(codex_path, "codex")], base_codec::json_obj([]))
+    },
+  )
+  match res {
+    Ok(got) => {
+      debug_assert(calls == 2, "stale snapshot rejected once and retried in the same call: calls=" + calls.to_string())
+      debug_assert(got.length() == 1 && got[0].0 == codex_path, "retry returned fresh path, never predecessor")
+    }
+    Err(e) => panic("expected retry-to-completion Ok, got Err: " + e)
+  }
+
+  let mut always_stale_calls = 0
+  let stale_res = locate_sources_with_hints_via(
+    dir,
+    [("cx", codex_home)],
+    sources,
+    ["/w"],
+    fn(_hints : base_codec::Json) -> (Array[(String, String)], base_codec::Json) {
+      always_stale_calls += 1
+      let p = codex_home + "/sessions/2026/12/07/rollout-stale-" + always_stale_calls.to_string() + "-" + codex_id + ".jsonl"
+      cold_test_write(p, "")
+      let _ = remember_codex_rollout(codex_home, codex_id, p)
+      ([("/stale.jsonl", "codex")], base_codec::json_obj([]))
+    },
+  )
+  debug_assert(stale_res.is_err() && always_stale_calls == 3, "exhausting 3 stale snapshots fails closed")
+
+  host_native::release_shell()
+  db.close()
+  cold_test_rm_rf(dir)
+}

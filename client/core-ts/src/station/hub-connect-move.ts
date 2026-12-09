@@ -35,7 +35,9 @@ function connector(hub: HubCall, id: string) {
 
 const ACTIVATION_REFUSALS = new Set(["conflict", "duplicate", "forbidden", "invalid", "not_found"]);
 
-export function moveToHub(hub: HubCall, station: StationCall, localId: string) {
+const STALE_ROUTE_MESSAGE = "target station is not in this workspace";
+
+export function moveToHub(hub: HubCall, station: StationCall, localId: string, sourceStation = "") {
   return Effect.gen(function* () {
     const prepared = yield* station(localId, "prepare", {});
     const id = get(prepared, "id");
@@ -70,7 +72,14 @@ export function moveToHub(hub: HubCall, station: StationCall, localId: string) {
         const added = yield* Effect.result(hub("connect.route", { ...key, station: target, expectedRev: 0 }));
         if (added._tag === "Failure") {
           const current = yield* hub("connect.route", { ...key, read: true });
-          if (get(current, "found") !== true || get(current, "station") !== target) return yield* Effect.fail(added.failure);
+          if (get(current, "found") === true && get(current, "station") === target) continue;
+          const staleStation = added.failure instanceof HubConnectorRefused
+            && added.failure.code === "invalid"
+            && added.failure.message === STALE_ROUTE_MESSAGE
+            && target !== sourceStation
+            && get(current, "found") !== true;
+          if (staleStation) continue;
+          return yield* Effect.fail(added.failure);
         }
       }
       activationSent = true;

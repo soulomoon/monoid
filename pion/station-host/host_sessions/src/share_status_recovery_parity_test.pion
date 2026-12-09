@@ -1,0 +1,428 @@
+// FB-68 & FB-98 cross-actor parity tests:
+// 1. Async borrower-to-host `share.status` restriction routing (`ShareEvent::HostStatusAsk` ->
+//    `ProfileDoor::drain_share_events_at` -> single-writer DB write + manager alert once + `StatusUpdated` + PeerRequest reply,
+//    plus borrower-side upgraded vs older-host alert dedup).
+// 2. `ShareEvent::BorrowUnavailable` -> `mark_borrow_unavailable`, `ShareEvent::HostRecovered` -> `recheck_borrowed(host)`,
+//    and `!followed` 5m `ProfileDoor::round` `borrow_failed` recovery.
+// 3. Async host-side `share.status` 5s cached-allowance gate (`LentHealthGate`: wait in full when uncached,
+//    answer within 5s from cache when provider is slow, and serve fresh reading once slow probe finishes).
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+let FB68_RESTRICTED_REASON : String = "API Error: Your account can't receive replies from Claude right now. You can find the next step in the Anthropic Verification Portal"
+
+fn ssr_write_cloud(dir : String, station : String, name : String) -> Unit {
+  let _ = station_sys::mkdir_p(dir + "/mesh")
+  let cloud = base_codec::json_obj([
+    ("origin", base_codec::json_str("https://app.still.fail")),
+    ("station", base_codec::json_str(station)),
+    ("workspace", base_codec::json_str("ws1")),
+    ("workspace_name", base_codec::json_str("WS1")),
+    ("name", base_codec::json_str(name)),
+    ("peers", base_codec::json_arr([])),
+    ("revocations", base_codec::json_arr([])),
+    ("joined", base_codec::json_arr([])),
+  ])
+  debug_assert(station_sys::write_file_atomic(dir + "/mesh/cloud.json", base_codec::json_stringify(cloud).to_bytes(), mode=384), "write cloud.json")
+}
+
+fn ssr_parse_json(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => base_codec::json_null() }
+}
+
+fn ssr_take_answer(plane : host_mesh::PlaneInbox) -> Option[Result[host_mesh::PeerAnswer, String]] {
+  match plane.input.try_recv() {
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, res, _))) => Some(res)
+    _ => None
+  }
+}
+
+fn ssr_ok_quota_json(at : Int64, used_pct : Int) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("state", base_codec::json_str("ok")),
+    ("windows", base_codec::json_arr([base_codec::json_obj([
+      ("label", base_codec::json_str("5h")),
+      ("usedPercent", base_codec::json_int(used_pct)),
+      ("resetsAt", base_codec::json_null()),
+    ])])),
+    ("detail", base_codec::json_null()),
+    ("checkedAt", sql_db::int64_to_json(at)),
+  ]))
+}
+
+test "parity(fb68-account-restricted): async host share.status restriction routing, single-writer DB, manager alert dedup, and older-host fallback" {
+  let host_dir = rl_temp_dir("fb68-host")
+  ssr_write_cloud(host_dir, "st-host", "Host-Station")
+  let host_cfg = base_codec::json_obj([
+    ("language", base_codec::json_str("zh")),
+    ("profiles", base_codec::json_arr([base_codec::json_obj([
+      ("id", base_codec::json_str("diana")),
+      ("name", base_codec::json_str("lin@example.com")),
+      ("runtime", base_codec::json_str("claude")),
+      ("home", base_codec::json_str("homes/diana")),
+      ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+      ("share", base_codec::json_obj([("id", base_codec::json_str("sh-diana"))])),
+    ])])),
+  ])
+  debug_assert(station_sys::write_file_atomic(host_dir + "/config.json", base_codec::json_stringify(host_cfg).to_bytes(), mode=384), "write host config")
+  let host_store = match station_store::Store::open(host_dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let host_db = host_store.db
+  let (host_door, host_pool) = br_make_door(host_dir)
+  let host_owner = mbw_make_owner(host_dir)
+
+  // Deliver incoming peer `share.status` with `restricted` through `Borrowing.share_events` -> `ProfileDoor::drain_share_events_at`.
+  // P2-4: non-restriction reason is ignored and does NOT block host profile.
+  let ans_p0 = host_mesh::PlaneInbox::new()
+  let req0 = host_mesh::PeerRequest::local("ws1", "st-borrower-a", "{}", ans_p0)
+  debug_assert(host_owner.borrow.share_events.try_push_status_ask("diana", false, "transient 503 error", req0), "enqueue non-restricted")
+  let _ = host_door.drain_share_events_at(None, host_db, host_owner, 4500L)
+  let (_, hq0) = status_of(host_db, "diana")
+  debug_assert(!stored_is_restricted_blocked(hq0), "P2-4: non-restriction string must not block host")
+
+  let ans_p1 = host_mesh::PlaneInbox::new()
+  let req1 = host_mesh::PeerRequest::local("ws1", "st-borrower-a", "{}", ans_p1)
+  debug_assert(host_owner.borrow.share_events.try_push_status_ask("diana", false, FB68_RESTRICTED_REASON, req1), "enqueue HostStatusAsk")
+  let changed1 = host_door.drain_share_events_at(None, host_db, host_owner, 5000L)
+  debug_assert(changed1, "host restriction event mutated state")
+
+  // Host DB persisted blocked + restricted=true (single writer).
+  let (_, hq) = status_of(host_db, "diana")
+  match hq {
+    Some(q) => {
+      debug_assert(field(q, "state") == "blocked", "host quota blocked")
+      debug_assert(prop(q, "restricted") is Bool(true), "host quota restricted=true")
+    }
+    None => panic("expected host quota")
+  }
+  // Host answered PeerRequest with blocked quota.
+  let host_reply_json = match ssr_take_answer(ans_p1) {
+    Some(Ok(a)) => base_codec::json_stringify(a.json())
+    _ => panic("expected host PeerAnswer")
+  }
+  debug_assert(host_reply_json.contains("\"blocked\"") && host_reply_json.contains("\"restricted\":true"), "host reply carries blocked+restricted")
+
+  // Host queued exactly 1 manager PushLoginNotices with zh restricted wording.
+  let host_jobs1 = ajq_drain_pool_jobs(host_pool)
+  let mut notice_count = 0
+  let mut saw_zh_restricted = false
+  for j in host_jobs1 {
+    match j.work {
+      PushLoginNotices(batches) => {
+        notice_count += batches.length()
+        for b in batches {
+          let txt = base_codec::json_stringify(b.1)
+          if txt.contains("已被服务商限制") && txt.contains("lin@example.com") { saw_zh_restricted = true }
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(notice_count == 1 && saw_zh_restricted, "host alerts managers once with zh restricted wording")
+
+  // Repeated restriction ask is idempotent (0 extra manager notices).
+  let ans_p2 = host_mesh::PlaneInbox::new()
+  let req2 = host_mesh::PeerRequest::local("ws1", "st-borrower-b", "{}", ans_p2)
+  let _ = host_owner.borrow.share_events.try_push_status_ask("diana", false, FB68_RESTRICTED_REASON, req2)
+  let changed2 = host_door.drain_share_events_at(None, host_db, host_owner, 6000L)
+  debug_assert(!changed2, "repeat restriction report is idempotent")
+  debug_assert(ajq_drain_pool_jobs(host_pool).length() == 0, "no duplicate manager alerts")
+  host_store.close()
+
+  // Borrower side: upgraded host vs older host alert dedup.
+  let bor_dir = rl_temp_dir("fb68-bor")
+  ssr_write_cloud(bor_dir, "st-borrower", "Borrower-Station")
+  let bor_cfg = base_codec::json_obj([
+    ("language", base_codec::json_str("zh")),
+    ("profiles", base_codec::json_arr([base_codec::json_obj([
+      ("id", base_codec::json_str("sh-diana")),
+      ("name", base_codec::json_str("lin@example.com")),
+      ("runtime", base_codec::json_str("claude")),
+      ("home", base_codec::json_str("homes/sh-diana")),
+      ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+      ("share", base_codec::json_obj([
+        ("borrowed", base_codec::json_bool(true)),
+        ("host", base_codec::json_str("st-host")),
+        ("hostName", base_codec::json_str("Host-Station")),
+        ("id", base_codec::json_str("sh-diana")),
+      ])),
+    ])])),
+  ])
+  debug_assert(station_sys::write_file_atomic(bor_dir + "/config.json", base_codec::json_stringify(bor_cfg).to_bytes(), mode=384), "write bor config")
+  let bor_store = match station_store::Store::open(bor_dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let bor_db = bor_store.db
+  let (bor_door, bor_pool) = br_make_door(bor_dir)
+
+  // Case 1: upgraded host replies blocked -> borrower emits 0 loginLost notices.
+  debug_assert(bor_door.handle_restricted_report(None, bor_db, "sh-diana", FB68_RESTRICTED_REASON, 7000L) == "blocked", "borrower blocks immediately")
+  let bor_jobs1 = ajq_drain_pool_jobs(bor_pool)
+  debug_assert(bor_jobs1.length() == 1, "borrower submitted AskHost with restricted")
+  let tok1 = bor_jobs1[0].ask
+  match bor_jobs1[0].work {
+    AskHost(pid, _, _, _, _, r_str) => debug_assert(pid == "sh-diana" && r_str == FB68_RESTRICTED_REASON, "AskHost carries restricted reason")
+    _ => panic("expected AskHost")
+  }
+  debug_assert(bor_door.apply_restricted_host_said(None, bor_db, tok1, "sh-diana", host_reply_json, "", 7100L), "apply upgraded host reply")
+  debug_assert(ajq_drain_pool_jobs(bor_pool).length() == 0, "upgraded host already notified managers -> 0 borrower notices")
+
+  // Case 2: older host ignores restricted and replies ok -> borrower keeps blocked and alerts managers once.
+  debug_assert(bor_door.handle_restricted_report(None, bor_db, "sh-diana", FB68_RESTRICTED_REASON, 8000L) == "blocked", "borrower blocks")
+  let bor_jobs2 = ajq_drain_pool_jobs(bor_pool)
+  let tok2 = bor_jobs2[0].ask
+  let old_host_ok = base_codec::json_stringify(base_codec::json_obj([
+    ("check", base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(9000L))])),
+    ("quota", ssr_parse_json(ssr_ok_quota_json(9000L, 0))),
+  ]))
+  debug_assert(bor_door.apply_restricted_host_said(None, bor_db, tok2, "sh-diana", old_host_ok, "", 9100L), "apply older host reply")
+  let (_, bq) = status_of(bor_db, "sh-diana")
+  debug_assert(stored_is_restricted_blocked(bq), "older host ok cannot undo local restriction")
+  let bor_push = ajq_drain_pool_jobs(bor_pool)
+  debug_assert(bor_push.length() == 1, "borrower alerts managers once when older host did not block")
+
+  // Probe C (P1-4): host lifts restriction and pushes share.changed -> `shared_changed` restores borrower while
+  // routine background `submit_ask_host` against an older host still protects local restriction.
+  debug_assert(bor_door.submit_ask_host("sh-diana", false, None), "routine background poll")
+  let bg_jobs = ajq_drain_pool_jobs(bor_pool)
+  let _ = bor_door.apply_host_said_core(bor_db, bg_jobs[0].ask, "sh-diana", false, old_host_ok, "", false, "", 9200L)
+  debug_assert(stored_is_restricted_blocked(status_of(bor_db, "sh-diana").1), "background poll still protects against older host")
+  debug_assert(bor_door.shared_changed(bor_db, "sh-diana"), "host share.changed clears local restriction and asks host")
+  let sc_jobs = ajq_drain_pool_jobs(bor_pool)
+  let _ = bor_door.apply_host_said_core(bor_db, sc_jobs[0].ask, "sh-diana", false, br_ok_status_json("sh-diana", 9500L), "", false, "", 9500L)
+  debug_assert(!stored_is_restricted_blocked(status_of(bor_db, "sh-diana").1), "P1-4: borrower recovers once host pushes share.changed")
+  bor_store.close()
+}
+
+test "parity(fb98-borrowed-recovery): not_lent -> mark_borrow_unavailable, host recovery -> recheck_borrowed(host), !followed 5m round, and 5s cached-allowance gate" {
+  // Part A: BorrowUnavailable, HostRecovered(host), and !followed 5m borrow_failed round.
+  let dir = rl_temp_dir("fb98-events")
+  let cfg = base_codec::json_obj([
+    ("language", base_codec::json_str("zh")),
+    ("profiles", base_codec::json_arr([
+      br_lent_profile("a0", "host-a"),
+      br_lent_profile("a1", "host-a"),
+      br_lent_profile("b0", "host-b"),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write cfg")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let (door, pool) = br_make_door(dir)
+  let owner = mbw_make_owner(dir)
+  // Seed cached models on a0 before BorrowUnavailable.
+  let seed_chk = base_codec::json_obj([
+    ("state", base_codec::json_str("ok")),
+    ("detail", base_codec::json_str("ok")),
+    ("models", base_codec::json_arr([base_codec::json_str("claude-sonnet-5")])),
+    ("checkedAt", sql_db::int64_to_json(1000L)),
+  ])
+  let _ = keep_check_and_quota_at(db, "a0", Some(seed_chk), None, 1000L)
+
+  // 1. ShareEvent::BorrowUnavailable("a0") -> mark_borrow_unavailable (state=failed, models preserved, borrow_failed=true, 0 loginLost).
+  owner.borrow.share_events.push_borrow_unavailable("a0")
+  debug_assert(door.drain_share_events_at(None, db, owner, 2000L), "BorrowUnavailable drained")
+  debug_assert(door.is_borrow_unavailable(db, "a0"), "a0 marked borrow_failed")
+  let (chk_a0, _) = status_of(db, "a0")
+  match chk_a0 {
+    Some(c) => debug_assert(field(c, "state") == "failed" && base_codec::json_stringify(prop(c, "models")).contains("claude-sonnet-5"), "failed preserving models")
+    None => panic("expected a0 check")
+  }
+  debug_assert(ajq_drain_pool_jobs(pool).length() == 0, "0 loginLost on BorrowUnavailable")
+
+  // 2. !followed 5m round triggers recheck_borrowed_one ONLY for borrow_failed profiles (a0), deduplicated.
+  door.next_round = 10000L
+  debug_assert(!door.round_unfollowed(db, 9999L), "before next_round does nothing")
+  debug_assert(door.round_unfollowed(db, 10000L), "!followed round at 5m triggers borrow_failed recheck")
+  let r_jobs = ajq_drain_pool_jobs(pool)
+  debug_assert(r_jobs.length() == 1, "only borrow_failed a0 asked")
+  match r_jobs[0].work {
+    AskHost(pid, true, _, _, false, "") => debug_assert(pid == "a0", "asked a0")
+    _ => panic("expected AskHost(a0)")
+  }
+  // Complete a0 with ok -> clears borrow_failed & rechecking_borrowed.
+  let _ = door.apply_host_said_core(db, r_jobs[0].ask, "a0", true, br_ok_status_json("a0", 10100L), "", false, "", 10100L)
+  debug_assert(!door.is_borrow_unavailable(db, "a0"), "HostSaid ok clears borrow_failed")
+
+  // 3. ShareEvent::HostRecovered("host-a") -> recheck_borrowed(Some("host-a")) asks a0 & a1 ONLY (never b0).
+  owner.borrow.share_events.push_host_recovered("host-a")
+  debug_assert(door.drain_share_events_at(None, db, owner, 11000L), "HostRecovered drained")
+  let rec_jobs = ajq_drain_pool_jobs(pool)
+  debug_assert(rec_jobs.length() == 2, "only host-a profiles (a0, a1) rechecked")
+  let asked_ids : Array[String] = []
+  for j in rec_jobs {
+    match j.work { AskHost(pid, _, _, _, _, _) => asked_ids.push(pid); _ => () }
+  }
+  debug_assert(asked_ids.contains("a0") && asked_ids.contains("a1") && !asked_ids.contains("b0"), "scoped to host-a")
+  store.close()
+
+  // Part B: Async host-side 5s cached-allowance gate (`LentHealthGate`).
+  let hdir = rl_temp_dir("fb98-gate")
+  let hcfg = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([base_codec::json_obj([
+      ("id", base_codec::json_str("max")),
+      ("name", base_codec::json_str("max")),
+      ("runtime", base_codec::json_str("claude")),
+      ("home", base_codec::json_str("homes/max")),
+      ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+    ])])),
+  ])
+  debug_assert(station_sys::write_file_atomic(hdir + "/config.json", base_codec::json_stringify(hcfg).to_bytes(), mode=384), "write hcfg")
+  let hstore = match station_store::Store::open(hdir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let hdb = hstore.db
+  let (hdoor, hpool) = br_make_door(hdir)
+
+  // Nothing cached: waits in full past 10s until QuotaChecked finishes.
+  let p1 = host_mesh::PlaneInbox::new()
+  let r1 = host_mesh::PeerRequest::local("ws1", "st-b", "{}", p1)
+  let _ = hdoor.handle_host_status_ask(None, hdb, "max", false, "", r1, 1000L)
+  let qj1 = ajq_drain_pool_jobs(hpool)
+  debug_assert(qj1.length() == 1, "submitted first QuotaAny")
+  debug_assert(hdoor.tick_lent_health(hdb, 11000L) == 0, "with nothing cached, waits past 10s")
+  debug_assert(ssr_take_answer(p1) is None, "still waiting")
+  let _ = keep_check_and_quota_at(hdb, "max", None, Some(ssr_parse_json(ssr_ok_quota_json(11000L, 10))), 11000L)
+  hdoor.settle_lent_health_for(hdb, "max", false, 11000L)
+  let a1_json = match ssr_take_answer(p1) { Some(Ok(a)) => base_codec::json_stringify(a.json()); _ => panic("expected a1") }
+  debug_assert(a1_json.contains("\"usedPercent\":10"), "first reading returns 10%")
+
+  // Fresh cache (< 5m): answers immediately with 0 QuotaAny submitted.
+  let pf = host_mesh::PlaneInbox::new()
+  let rf = host_mesh::PeerRequest::local("ws1", "st-b", "{}", pf)
+  let _ = hdoor.handle_host_status_ask(None, hdb, "max", false, "", rf, 12000L)
+  debug_assert(ajq_drain_pool_jobs(hpool).length() == 0, "fresh cache does not re-probe")
+  debug_assert(ssr_take_answer(pf) is Some(Ok(_)), "fresh cache answers immediately")
+
+  // A round later (5m elapsed), provider hangs: answered within 5s from cached 10%.
+  let t_stale = 11000L + QUOTA_EVERY_MS
+  let p2 = host_mesh::PlaneInbox::new()
+  let r2 = host_mesh::PeerRequest::local("ws1", "st-b", "{}", p2)
+  let _ = hdoor.handle_host_status_ask(None, hdb, "max", false, "", r2, t_stale)
+  debug_assert(ajq_drain_pool_jobs(hpool).length() == 1, "stale cache triggers background QuotaAny")
+  debug_assert(hdoor.lent_health_delay(t_stale) == LENT_QUOTA_WAIT_MS, "5s deadline armed")
+  debug_assert(hdoor.tick_lent_health(hdb, t_stale + 4999L) == 0, "not before 5s")
+  debug_assert(hdoor.tick_lent_health(hdb, t_stale + 5000L) == 1, "answers from cache at 5s")
+  let a2_json = match ssr_take_answer(p2) { Some(Ok(a)) => base_codec::json_stringify(a.json()); _ => panic("expected a2") }
+  debug_assert(a2_json.contains("\"usedPercent\":10"), "cached 10% returned at 5s")
+
+  // Slow reading finishes behind with 42% -> next ask immediately reads 42%.
+  let _ = keep_check_and_quota_at(hdb, "max", None, Some(ssr_parse_json(ssr_ok_quota_json(t_stale + 8000L, 42))), t_stale + 8000L)
+  hdoor.settle_lent_health_for(hdb, "max", false, t_stale + 8000L)
+  let p3 = host_mesh::PlaneInbox::new()
+  let r3 = host_mesh::PeerRequest::local("ws1", "st-b", "{}", p3)
+  let _ = hdoor.handle_host_status_ask(None, hdb, "max", false, "", r3, t_stale + 9000L)
+  let a3_json = match ssr_take_answer(p3) { Some(Ok(a)) => base_codec::json_stringify(a.json()); _ => panic("expected a3") }
+  debug_assert(a3_json.contains("\"usedPercent\":42"), "next ask reads updated 42%")
+  hstore.close()
+}
+
+test "parity(fb68 & fb98): Probe D queued recheck refused by full WaitPool cleans dedup, and Probe E host recheck 429 keeps borrower ok" {
+  // Probe D (P1-5): 5 borrowed profiles on host-a -> 4 in flight, a4 queued; pool fills; a4 dropped on release -> a4 can be asked again later.
+  let ps : Array[base_codec::Json] = []
+  for i in 0..<5 { ps.push(br_lent_profile("a" + i.to_string(), "host-a")) }
+  let dir_d = rl_temp_dir("fb98-probe-d")
+  debug_assert(station_sys::write_file_atomic(dir_d + "/config.json", base_codec::json_stringify(base_codec::json_obj([("profiles", base_codec::json_arr(ps))])).to_bytes(), mode=384), "cfg d")
+  let store_d = match station_store::Store::open(dir_d + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db_d = store_d.db
+  let (door_d, pool_d) = br_make_door(dir_d)
+  debug_assert(door_d.recheck_borrowed(None, Some("host-a")) == 5, "5 asked, 1 queued")
+  let first = ajq_drain_pool_jobs(pool_d)
+  debug_assert(first.length() == 4, "4 at once")
+  while door_d.submit(AskHost("x", true, 0L, 0L, false, ""), None) { () }
+  let _ = door_d.apply_host_said_core(db_d, first[0].ask, "a0", true, br_ok_status_json("a0", 9000L), "", false, "", 9000L)
+  while ajq_drain_pool_jobs(pool_d).length() > 0 { () }
+  pool_d.held.store(0)
+  for i in 1..<4 { let _ = door_d.apply_host_said_core(db_d, first[i].ask, "a" + i.to_string(), true, br_ok_status_json("a", 9000L), "", false, "", 9000L) }
+  while ajq_drain_pool_jobs(pool_d).length() > 0 { () }
+  pool_d.held.store(0)
+  debug_assert(door_d.recheck_borrowed_one("a4"), "P1-5: a4 can be asked again in a later round after pool refusal")
+  store_d.close()
+
+  // Probe E (P1-3): host recheck with transient 429 (`quota_unanswered`) stamps `quotaUnanswered: true` and keeps borrower ok.
+  let host_p = base_codec::json_obj([("id", base_codec::json_str("max")), ("name", base_codec::json_str("max")), ("runtime", base_codec::json_str("claude")), ("home", base_codec::json_str("homes/max")), ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))]))])
+  let hdir = rl_temp_dir("fb98-probe-eh")
+  debug_assert(station_sys::write_file_atomic(hdir + "/config.json", base_codec::json_stringify(base_codec::json_obj([("profiles", base_codec::json_arr([host_p]))])).to_bytes(), mode=384), "hcfg")
+  let hstore = match station_store::Store::open(hdir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let hdb = hstore.db
+  let (hdoor, hpool) = br_make_door(hdir)
+  let _ = keep_check_and_quota_at(hdb, "max", None, Some(ssr_parse_json(ssr_ok_quota_json(1000L, 10))), 1000L)
+  let plane = host_mesh::PlaneInbox::new()
+  let _ = hdoor.handle_host_status_ask(None, hdb, "max", true, "", host_mesh::PeerRequest::local("ws1", "st-b", "{}", plane), 2000L)
+  let jobs = ajq_drain_pool_jobs(hpool)
+  let ticket = match jobs[0].work { CheckAny(_, _, _, t, _, _) => t; _ => panic("CheckAny") }
+  let check = base_codec::json_obj([("state", base_codec::json_str("ok")), ("detail", base_codec::json_str("")), ("checkedAt", sql_db::int64_to_json(2500L))])
+  let qt = base_codec::json_stringify(quota_unanswered("429", 2500L))
+  let words = failover_words_for(None, hdir)
+  let (c, skip, _) = hdoor.apply_checked_fb44(hdb, "max", base_codec::json_stringify(check), qt, false, ticket, None, check, Some(host_p), None, words, 2500L)
+  if !skip { keep_checked_at(hdb, "max", c, qt, false, 2500L) }
+  hdoor.settle_lent_health_for(hdb, "max", true, 2500L)
+  let said = match ssr_take_answer(plane) { Some(Ok(a)) => base_codec::json_stringify(a.json()); _ => panic("answer") }
+  let bdir = rl_temp_dir("fb98-probe-eb")
+  debug_assert(station_sys::write_file_atomic(bdir + "/config.json", base_codec::json_stringify(base_codec::json_obj([("profiles", base_codec::json_arr([br_lent_profile("a0", "host-a")]))])).to_bytes(), mode=384), "bcfg")
+  let bstore = match station_store::Store::open(bdir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let bdb = bstore.db
+  let (bdoor, _bp) = br_make_door(bdir)
+  let (st, _) = bdoor.apply_borrowed_recheck_said(bdb, "a0", false, 1000L, said, None, None, words, 3000L)
+  debug_assert(st == "ok", "P1-3: borrower must not sign out on transient 429: " + said)
+  hstore.close()
+  bstore.close()
+}
+
+test "parity(fb68 & fb98): Checked deleted/stale profile and setup-token probed() early returns settle lent health waiters" {
+  let dir = rl_temp_dir("fb98-settle-early")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let (door, _pool) = br_make_door(dir)
+  let gate = door.tokens.borrowed.lent_gate
+  let gen1 = "gen-v1"
+
+  // 1. P2-3(a): probed_early_exit with expired/missing ticket clears in_flight_quota and answers waiter.
+  let p1 = host_mesh::PlaneInbox::new()
+  gate.in_flight_quota.set("st", true)
+  gate.waiters.push(LentHealthWaiter::{ profile_id: "st", req: host_mesh::PeerRequest::local("ws1", "b1", "{}", p1), deadline_ms: Some(99999L), for_recheck: false })
+  debug_assert(door.probed_early_exit(db, "st", 999L, gen1, true, gen1, false, 2000L).is_some(), "expired ticket exits early")
+  debug_assert(!gate.in_flight_quota.contains("st") && ssr_take_answer(p1).is_some(), "P2-3(a): expired ticket settles waiter")
+
+  // 2. P2-3(b): probed_early_exit with login changed (generation mismatch) clears in_flight_quota and answers waiter.
+  let p2 = host_mesh::PlaneInbox::new()
+  let (t2, _) = door.tokens.begin_probe("st", gen1, 1000L)
+  gate.in_flight_quota.set("st", true)
+  gate.waiters.push(LentHealthWaiter::{ profile_id: "st", req: host_mesh::PeerRequest::local("ws1", "b2", "{}", p2), deadline_ms: Some(99999L), for_recheck: false })
+  debug_assert(door.probed_early_exit(db, "st", t2, gen1, true, "gen-v2", false, 2000L).is_some(), "login changed exits early")
+  debug_assert(!gate.in_flight_quota.contains("st") && ssr_take_answer(p2).is_some(), "P2-3(b): login-changed settles waiter")
+
+  // 3. P2-3(c): probed_early_exit with account restricted clears in_flight_quota and answers waiter.
+  let p3 = host_mesh::PlaneInbox::new()
+  write_restricted_quota_status(db, "st", "restricted", 1000L)
+  let (t3, _) = door.tokens.begin_probe("st", gen1, 1000L)
+  gate.in_flight_quota.set("st", true)
+  gate.waiters.push(LentHealthWaiter::{ profile_id: "st", req: host_mesh::PeerRequest::local("ws1", "b3", "{}", p3), deadline_ms: Some(99999L), for_recheck: false })
+  debug_assert(door.probed_early_exit(db, "st", t3, gen1, true, gen1, false, 2000L).is_some(), "restricted exits early")
+  debug_assert(!gate.in_flight_quota.contains("st") && ssr_take_answer(p3).is_some(), "P2-3(c): restricted settles waiter")
+
+  // 4. P2-3(d): probed_early_exit with deleted profile clears in_flight_quota and answers waiter.
+  let p4 = host_mesh::PlaneInbox::new()
+  let (t4, _) = door.tokens.begin_probe("st", gen1, 1000L)
+  gate.in_flight_quota.set("st", true)
+  gate.waiters.push(LentHealthWaiter::{ profile_id: "st", req: host_mesh::PeerRequest::local("ws1", "b4", "{}", p4), deadline_ms: Some(99999L), for_recheck: false })
+  debug_assert(door.probed_early_exit(db, "st", t4, gen1, false, "", false, 2000L).is_some(), "deleted profile exits early")
+  debug_assert(!gate.in_flight_quota.contains("st") && ssr_take_answer(p4).is_some(), "P2-3(d): deleted profile settles waiter")
+
+  // 5. P2-2: Checked with deleted profile (`home == ""`) and stale login generation both settle lent-health recheck waiters.
+  let p5 = host_mesh::PlaneInbox::new()
+  let (tc1, _) = door.tokens.begin_check("st")
+  gate.waiters.push(LentHealthWaiter::{ profile_id: "st", req: host_mesh::PeerRequest::local("ws1", "b5", "{}", p5), deadline_ms: None, for_recheck: true })
+  debug_assert(door.checked_stale_or_missing(db, "st", tc1, "", false, 2000L).is_some(), "deleted profile exits early")
+  debug_assert(ssr_take_answer(p5).is_some(), "P2-2(a): Checked deleted profile settles waiter")
+
+  let p6 = host_mesh::PlaneInbox::new()
+  let (tc2, _) = door.tokens.begin_check("st")
+  gate.waiters.push(LentHealthWaiter::{ profile_id: "st", req: host_mesh::PeerRequest::local("ws1", "b6", "{}", p6), deadline_ms: None, for_recheck: true })
+  debug_assert(door.checked_stale_or_missing(db, "st", tc2, dir + "/homes/st", true, 2000L).is_some(), "stale generation exits early")
+  debug_assert(ssr_take_answer(p6).is_some(), "P2-2(b): Checked stale login generation settles waiter")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

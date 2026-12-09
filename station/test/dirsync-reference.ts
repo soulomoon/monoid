@@ -37,8 +37,8 @@ const PIECES = 2000;
 export const RAW = 16 * 1024 * 1024;
 /// A request's packed pieces at most, after it: RAW, and what packing adds to what does not shrink.
 export const PACKED = RAW + 1024 * 1024;
-/// A page of a manifest or a plan, as JSON, at most about this much.
-const PAGE = 512 * 1024;
+/// A page of a manifest or a plan, as JSON, at most about this much (sized to fit inside the Hub's 256 KiB message cap).
+const PAGE = 192 * 1024;
 
 const pack = promisify(zstdCompress);
 const run = promisify(execFile);

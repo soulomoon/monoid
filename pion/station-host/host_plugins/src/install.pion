@@ -1,0 +1,329 @@
+// What members ask of their workspace's plugins here (`Local`), taken by the syncing thread holding the workspace,
+// the directory's one writer:
+//
+// - `GET /plugins`: the registry's canonical text, its epoch, whether its head is one the policy takes now
+//   (`headOk`), each plugin's state and diagnostics here (`inspect.pion`) and this station's own `local-state.json`.
+// - `POST /plugins/install`: a whole registry a device made (in safe mode signed there: the station signs nothing)
+//   and the modules it names, taken only at `expectedEpoch + 1`, or at `expectedEpoch` for the same body under a head
+//   the policy takes where the one here it no longer takes. It goes through `commit_from` as an offered copy does,
+//   its modules asked of the request itself, so every check of a copy holds; whatever the registry here is no longer
+//   at `expectedEpoch`, or a copy as good is here already, is 409, never a silent 200.
+// - `POST /plugins/clear-quarantine`: this station's quarantine of a plugin lifted (`local-state.json` alone, no
+//   epoch).
+// - An agent's pending asks (`asks.pion`): read, their bytes served a piece at a time, installed by the registry a
+//   device made for one (`{registry, ask, expectedEpoch}`: the module read from what the ask keeps here, never sent
+//   again) or rejected.
+//
+// A schedule plugin's module that fails here as it loads (`sched.pion`) is a trap through the box's trap channel,
+// as a tool call's is (`keep_traps`).
+
+import "base_codec"
+import "host_mesh"
+import "host_shim"
+import "plugin_registry" as reg
+import "sql_db"
+import "station_cloud"
+
+fn ask_of(l : Local) -> Option[host_mesh::MemberAsk] {
+  match l {
+    Local::Read(a) | Local::Install(_, _, _, a) | Local::Clear(_, a) | Local::Asks(a) | Local::AskManifest(_, a) => Some(a)
+    Local::Module(_, _, _, a) | Local::InstallAsk(_, _, _, a) | Local::Reject(_, a) => Some(a)
+  }
+}
+
+fn tell(a : host_mesh::MemberAsk, status : Int, fields : Array[(String, base_codec::Json)]) -> Unit {
+  a.answer(status, "application/json", base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+fn tell_error(a : host_mesh::MemberAsk, status : Int, why : String) -> Unit {
+  tell(a, status, [("ok", base_codec::json_bool(false)), ("error", base_codec::json_str(why))])
+}
+
+/// Answers a member's `Local` with `status` and why (a trap has no one to answer).
+pub fn refuse_local(l : Local, status : Int, why : String) -> Unit {
+  match ask_of(l) {
+    Some(a) => tell_error(a, status, why)
+    None => ()
+  }
+}
+
+/// `GET /plugins`'s answer from the disk here, from one reckoning: each plugin's state and diagnostics
+/// (`inspect_reckoned`).
+pub fn read_here(data : String, ws : String, policy : reg::SafeModePolicy) -> Result[Array[(String, base_codec::Json)], String] {
+  let rk = reckon(data, ws, policy)?
+  let local = match base_codec::json_parse(reg::local_json(rk.local)) {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+  Ok([
+    ("ok", base_codec::json_bool(true)),
+    ("workspace", base_codec::json_str(ws)),
+    ("epoch", base_codec::json_int64(rk.registry.epoch)),
+    ("registry", base_codec::json_str(reg::canonical_json(rk.registry))),
+    ("headOk", base_codec::json_bool(rk.head_ok is Ok(_))),
+    ("plugins", base_codec::json_arr(inspect_reckoned(data, rk))),
+    ("local", local),
+  ])
+}
+
+/// Takes a registry a member's device made, `text`, with its modules (`blobs`: a JSON object's text, SHA-256 to
+/// base64), if the registry
+/// here is still at `expected`: an HTTP status and why when it is not taken.
+pub fn install_here(
+  data : String,
+  ws : String,
+  text : String,
+  blobs : String,
+  expected : Int64,
+  policy_now : () -> reg::SafeModePolicy,
+  admitted_now : () -> Result[Unit, String],
+  cache : BlobCache,
+) -> Result[reg::PluginRegistry, (Int, String)] {
+  let modules : Map[String, Bytes] = Map::new()
+  let given = match base_codec::json_parse(blobs) {
+    Ok(base_codec::Json::Obj(fields)) => fields
+    _ => return Err((400, "blobs is an object of modules by their SHA-256"))
+  }
+  for kv in given {
+    let sha = kv.0
+    let b64 = match kv.1 {
+      base_codec::Json::Str(s) => s
+      _ => return Err((400, "module " + sha + " is not base64"))
+    }
+    match base_codec::base64_decode_strict(b64) {
+      Some(b) if b.length() <= reg::MAX_PIECES * reg::MAX_CHUNK => modules.set(sha, b)
+      Some(_) => return Err((413, "module " + sha + " is larger than " + (reg::MAX_PIECES * reg::MAX_CHUNK).to_string() + " bytes"))
+      None => return Err((400, "module " + sha + " is not base64"))
+    }
+  }
+  install_modules(data, ws, text, modules, expected, policy_now, admitted_now, cache)
+}
+
+/// `install_here` with the modules as bytes by their SHA-256 (a request's, or what a pending ask keeps here).
+pub fn install_modules(
+  data : String,
+  ws : String,
+  text : String,
+  modules : Map[String, Bytes],
+  expected : Int64,
+  policy_now : () -> reg::SafeModePolicy,
+  admitted_now : () -> Result[Unit, String],
+  cache : BlobCache,
+) -> Result[reg::PluginRegistry, (Int, String)] {
+  let theirs = match reg::parse_registry(text) {
+    Ok(r) if r.workspace == ws => r
+    Ok(_) => return Err((400, "the registry is another workspace's"))
+    Err(e) => return Err((400, e))
+  }
+  let local = match load_registry(data, ws) {
+    Ok(r) => r
+    Err(e) => return Err((500, e))
+  }
+  if local.epoch != expected {
+    return Err((409, "the plugins changed meanwhile (epoch " + local.epoch.to_string() + " here): read them again"))
+  }
+  let resign = theirs.epoch == expected && reg::body_sha256(theirs) == reg::body_sha256(local)
+  if theirs.epoch != expected + 1L && !resign {
+    return Err((400, "the registry's epoch is expectedEpoch + 1, or expectedEpoch for the same body signed again"))
+  }
+  let policy = policy_now()
+  match reg::verify_registry(theirs, policy) {
+    Ok(_) => ()
+    Err(why) => return Err((403, why))
+  }
+  // (the modules asked of the request as another station's would be: only what the registry names, piece by piece)
+  let source = reg::bytes_source(fn(sha) { modules.get(sha) })
+  let ask = fn(rq : String, body : Option[Bytes]) -> Result[(String, Option[Bytes]), String] {
+    let s = reg::serve_call(theirs, rq, body, policy, source)?
+    Ok((reg::answer_text(s.answer), s.answer.body))
+  }
+  match commit_from(data, ws, theirs, policy_now, admitted_now, cache, ask, strict=true) {
+    Ok(Some(r)) => Ok(r)
+    Ok(None) => Err((409, "a copy as good as this one is here already: read the plugins again"))
+    Err(e) => Err((commit_status(e), e))
+  }
+}
+
+/// The status of a copy `commit_from` refused: safe mode or the stations' places changed before the write, or as the
+/// copy was weighed (`plan_offer`'s `verify_registry`: "the registry ..."), 403; the disk here 500; else what was
+/// given 400.
+fn commit_status(why : String) -> Int {
+  if why.starts_with("safe mode changed") || why.starts_with("the stations' places changed") || why.starts_with("the registry") {
+    403
+  } else if why.contains("cannot be read") || why.contains("cannot write") || why.contains("cannot create") {
+    500
+  } else {
+    400
+  }
+}
+
+fn take_local(
+  w : World,
+  data : String,
+  plane : host_mesh::PlaneInbox,
+  store : station_cloud::CloudStore,
+  cache : BlobCache,
+  box : SyncBox,
+  ws : String,
+  l : Local,
+) -> Unit {
+  match l {
+    Local::Read(a) =>
+    match read_here(data, ws, policy_of(store, ws, now_secs())) {
+      Ok(fields) => tell(a, 200, fields)
+      Err(e) => tell_error(a, 500, e)
+    }
+    Local::Install(text, blobs, expected, a) => {
+      let full_now = fn() -> Result[Unit, String] {
+        if is_full_here(store_of(w, data), ws) { Ok(()) } else { Err("this station is no longer a full station of " + ws) }
+      }
+      match install_here(data, ws, text, blobs, expected, policy_now(w, data, ws), full_now, cache) {
+        Ok(r) => {
+          tell(a, 200, [
+            ("ok", base_codec::json_bool(true)),
+            ("epoch", base_codec::json_int64(r.epoch)),
+            ("registrySha256", base_codec::json_str(reg::registry_sha256(r))),
+          ])
+          offer_on(w, plane, store, box, ws, "a member's install", r)
+        }
+        Err((status, why)) => tell_error(a, status, why)
+      }
+    }
+    Local::Asks(_) | Local::AskManifest(_, _) | Local::Module(_, _, _, _) | Local::InstallAsk(_, _, _, _) | Local::Reject(_, _) =>
+    take_ask(w, data, plane, store, cache, box, ws, l)
+    Local::Clear(id, a) => {
+      match lift_quarantine(data, ws, id) {
+        Ok(_) => tell(a, 200, [("ok", base_codec::json_bool(true)), ("id", base_codec::json_str(id))])
+        Err(e) => tell_error(a, if e.ends_with("is not quarantined on this station") { 409 } else { 500 }, e)
+      }
+    }
+  }
+}
+
+fn tell_refusal(a : host_mesh::MemberAsk, r : AskRefusal) -> Unit {
+  let fields = [("ok", base_codec::json_bool(false)), ("error", base_codec::json_str(r.why))]
+  if r.code != "" {
+    fields.push(("code", base_codec::json_str(r.code)))
+  }
+  tell(a, r.status, fields)
+}
+
+/// A `Local` about the workspace's pending asks (`asks.pion`), answered from the station's database opened for it.
+fn take_ask(w : World, data : String, plane : host_mesh::PlaneInbox, store : station_cloud::CloudStore, cache : BlobCache, box : SyncBox, ws : String, l : Local) -> Unit {
+  let now = host_shim::wall_ms()
+  let a = match ask_of(l) {
+    Some(a) => a
+    None => return
+  }
+  // (who decided, as every card a person closes says them: their email, else their id)
+  let by = if a.viewer.email != "" { a.viewer.email } else { a.viewer.sub }
+  let told = Some(fn(s : SettledAsk) -> Unit { box.settled(s) })
+  let opened = match l {
+    // (an installed module is served with no database)
+    Local::Module(false, _, _, _) => None
+    _ =>
+    // (a read waits little on the store: it holds one of the workspace's few read places)
+    match asks_db(data, wait_ms=if is_read(l) { 200 } else { 2000 }) {
+      Ok(db) => Some(db)
+      Err(e) => return tell_error(a, 500, e)
+    }
+  }
+  match (l, opened) {
+    (Local::Module(by_ask, key, offset, _), _) =>
+    match module_piece(opened, data, ws, by_ask, key, offset, policy_of(store, ws, now_secs()), cache, now) {
+      Ok((piece, total)) => a.answer_headers(200, [("content-type", "application/octet-stream"), ("stillfail-total", total.to_string())], piece.to_string())
+      Err(r) => tell_refusal(a, r)
+    }
+    (Local::Asks(_), Some(db)) =>
+    match asks_here(db, data, ws, now) {
+      Ok(fields) => tell(a, 200, fields)
+      Err(r) => tell_refusal(a, r)
+    }
+    (Local::AskManifest(id, _), Some(db)) =>
+    match ask_manifest_here(db, data, ws, id, now) {
+      Ok(text) => a.answer(200, "application/json", text)
+      Err(r) => tell_refusal(a, r)
+    }
+    (Local::InstallAsk(text, id, expected, _), Some(db)) => {
+      let full_now = fn() -> Result[Unit, String] {
+        if is_full_here(store_of(w, data), ws) { Ok(()) } else { Err("this station is no longer a full station of " + ws) }
+      }
+      match install_ask_here(db, data, ws, text, id, expected, by, policy_now(w, data, ws), full_now, cache, now, told=told) {
+        Ok(done) => {
+          let r = done.registry
+          // (`askClosed` false: installed, but the request could not be closed; the same request again closes it)
+          tell(a, 200, [
+            ("ok", base_codec::json_bool(true)),
+            ("epoch", base_codec::json_int64(r.epoch)),
+            ("registrySha256", base_codec::json_str(reg::registry_sha256(r))),
+            ("ask", base_codec::json_str(id)),
+            ("askClosed", base_codec::json_bool(done.closed)),
+          ])
+          offer_on(w, plane, store, box, ws, "a member's install", r)
+        }
+        Err(r) => tell_refusal(a, r)
+      }
+    }
+    (Local::Reject(id, _), Some(db)) =>
+    match reject_here(db, data, ws, id, by, now, told=told) {
+      Ok(_) => tell(a, 200, [("ok", base_codec::json_bool(true)), ("ask", base_codec::json_str(id))])
+      Err(r) => tell_refusal(a, r)
+    }
+    _ => ()
+  }
+  match opened {
+    Some(db) => db.close()
+    None => ()
+  }
+}
+
+/// `GET /plugins` of workspace `ws` (false: refused for the bounds or a stop, to be answered 503).
+pub fn PluginTools::read(self : PluginTools, ws : String, ask : host_mesh::MemberAsk) -> Bool {
+  self.box.local(ws, Local::Read(ask))
+}
+
+/// `POST /plugins/install` (false: as `read`).
+pub fn PluginTools::install(self : PluginTools, ws : String, text : String, blobs : String, expected : Int64, ask : host_mesh::MemberAsk) -> Bool {
+  self.box.local(ws, Local::Install(text, blobs, expected, ask))
+}
+
+/// `POST /plugins/clear-quarantine` (false: as `read`).
+pub fn PluginTools::clear_quarantine(self : PluginTools, ws : String, id : String, ask : host_mesh::MemberAsk) -> Bool {
+  self.box.local(ws, Local::Clear(id, ask))
+}
+
+/// What a member asks of the workspace's pending asks (`Local::Asks` and the like; false: as `read`).
+pub fn PluginTools::ask_local(self : PluginTools, ws : String, l : Local) -> Bool {
+  self.box.local(ws, l)
+}
+
+/// An agent of chat `session` asks to install a package in `ws` (`asks.pion` `ask_install`), or with `reapprove` an
+/// installed plugin's id to have it approved again: the tool's answer and the card posted, or why nothing was asked.
+pub fn PluginTools::ask_install(self : PluginTools, ws : String, session : String, manifest : String, wasm : Bytes, reapprove : String, reason : String, policy : reg::SafeModePolicy, now_ms : Int64) -> Result[(String, OpenedAsk), String] {
+  let db = asks_db(self.data)?
+  let box = self.box
+  let told = Some(fn(s : SettledAsk) -> Unit { box.settled(s) })
+  let asked = if reapprove == "" {
+    ask_install(db, self.data, ws, session, manifest, wasm, reason, now_ms, told=told)
+  } else {
+    match reckon(self.data, ws, policy) {
+      Ok(rk) => ask_reapprove(db, self.data, rk, session, reapprove, reason, now_ms, told=told)
+      Err(e) => Err(e)
+    }
+  }
+  db.close()
+  asked
+}
+
+/// Records a trap of plugin `id`'s module `sha` here as it loaded.
+pub fn PluginTools::trap(self : PluginTools, ws : String, id : String, sha : String, why : String) -> Unit {
+  self.ran(ws, TrapRec::{ id, wasm_sha256: sha, at_ms: host_shim::wall_ms(), reason: why, ok: false })
+}
+
+/// What a run of a plugin of `ws` came to (`t`), kept at once (`ran_here`) and handed to the syncing thread holding `ws`
+/// to write where it changed anything.
+pub fn PluginTools::ran(self : PluginTools, ws : String, t : TrapRec) -> Unit {
+  if ran_here(self.data, ws, t.id, t.wasm_sha256, t.reason, t.ok, t.at_ms) {
+    self.box.traps_due(ws)
+  }
+}

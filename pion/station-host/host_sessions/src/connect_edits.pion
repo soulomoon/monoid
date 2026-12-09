@@ -1,27 +1,311 @@
 import "base_codec"
+import "builders_core"
+import "builders_legacy"
 import "host_connects"
 import "sql_db"
 
-// A message changed on its platform (hub.ts `receive` `changed`, store.ts `editMessage`): kept as its edit after it,
-// unless it reads as it already does; one of a thread or message not here is let be. Nothing is delivered for it.
-// The thread is found as the connect's messages find theirs (`find_workspace_thread_in_tx`): of the connect's own
-// workspace alone, so a Slack thread two workspaces' connects share has each edit put where its connect's chat is.
-fn edit_inbound_in_db(db : sql_db::Db, now : Int64, ev : host_connects::ConnectInboundEvent, target_ws : String, home_ws : String) -> Result[Bool, String] {
-  let res = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+// A message changed on its platform (hub.ts `receive` `changed`, store.ts `editMessage` / `editMessageIfReady`):
+// kept as its edit after it, unless it reads as it already does; one of a thread or message not here is let be.
+// Uses `builders_legacy::merged_read_ready` / `bounded_edit_key` so unprepared legacy databases never run an
+// unbounded full scan of `entries` on the sessions actor; edits deferred on `LegacyPending` are queued in
+// arrival order and replayed once `LegacyEditsCoordinator` finishes preparing (never silently dropped).
+
+enum EditInboundResult {
+  Done(Bool)
+  LegacyPending
+}
+
+struct PendingPlatformEdit {
+  now : Int64
+  ev : host_connects::ConnectInboundEvent
+  target_ws : String
+  home_ws : String
+}
+
+let PENDING_PLATFORM_EDITS : Mutex[Array[PendingPlatformEdit]] = Mutex::new([])
+
+fn has_pending_platform_edits() -> Bool {
+  let mut has = false
+  PENDING_PLATFORM_EDITS.with_lock(fn(q : Array[PendingPlatformEdit]) -> Unit {
+    has = q.length() > 0
+  })
+  has
+}
+
+fn queue_pending_platform_edit(item : PendingPlatformEdit) -> Unit {
+  PENDING_PLATFORM_EDITS.with_lock(fn(q : Array[PendingPlatformEdit]) -> Unit {
+    q.push(item)
+  })
+}
+
+/// Shared edit-entry insert used by both `connect_edits.pion` and `group_live.pion::append_group_edit_in_tx`.
+fn insert_edit_entry_in_tx(
+  t : sql_db::Db,
+  tid : Int64,
+  target_n : Int64,
+  author_kind : String,
+  author : String,
+  text : String,
+  att_val : base_codec::Json,
+  quotes_val : base_codec::Json,
+  now : Int64,
+) -> Result[Int64, sql_db::SqlError] {
+  let tid_j = sql_db::int64_to_json(tid)
+  let target_n_j = sql_db::int64_to_json(target_n)
+  let next_n = match t.first("SELECT COALESCE(MAX(n),0)+1 AS next_n FROM entries WHERE thread=?1", [tid_j])? {
+    Some(r) => match sql_db::row_val(r, "next_n") { Num(d, _) => d.to_int64(); _ => target_n + 1L }
+    None => target_n + 1L
+  }
+  let _ = t.run(
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,attachments,quotes,at,target) VALUES(?1,?2,'edit',NULL,?3,?4,?5,?6,?7,?8,?9)",
+    [
+      tid_j,
+      sql_db::int64_to_json(next_n),
+      base_codec::json_str(author_kind),
+      base_codec::json_str(author),
+      base_codec::json_str(text),
+      att_val,
+      quotes_val,
+      sql_db::int64_to_json(now),
+      target_n_j,
+    ],
+  )?
+  Ok(next_n)
+}
+
+fn edit_inbound_if_ready_in_db(
+  db : sql_db::Db,
+  now : Int64,
+  ev : host_connects::ConnectInboundEvent,
+  target_ws : String,
+  home_ws : String,
+) -> Result[EditInboundResult, String] {
+  let res = db.tx(fn(t : sql_db::Db) -> Result[EditInboundResult, sql_db::SqlError] {
     let tid = match find_workspace_thread_in_tx(t, ev.surface, ev.channel, ev.thread_ts, target_ws, home_ws, ev.connect_id)? {
       (Some((id, _)), _) => id
-      _ => return Ok(false)
+      _ => return Ok(EditInboundResult::Done(false))
     }
-    let now_text = match t.first(
-      "SELECT COALESCE((SELECT e.text FROM entries e WHERE e.thread=m.thread AND e.target=m.n AND e.n>m.n AND e.kind='edit' ORDER BY e.n DESC LIMIT 1), m.text) AS text FROM entries m WHERE m.thread=?1 AND m.ts=?2 AND m.kind='message' ORDER BY m.n DESC LIMIT 1",
-      [sql_db::int64_to_json(tid), base_codec::json_str(ev.message_ts)],
+    let tid_j = sql_db::int64_to_json(tid)
+    let orig = match t.first(
+      "SELECT n, author_kind, author, text, attachments, quotes FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' ORDER BY n DESC LIMIT 1",
+      [tid_j, base_codec::json_str(ev.message_ts)],
     )? {
-      Some(r) => text_column(r, "text")
-      None => return Ok(false)
+      Some(r) => r
+      None => return Ok(EditInboundResult::Done(false))
     }
-    if now_text == ev.text { return Ok(false) }
-    let _ = append_group_edit_in_tx(t, tid, ev.message_ts, "person", ev.author, ev.text, now)?
-    Ok(false)
+    let target_n = row_id(orig, "n")?
+    let target_n_j = sql_db::int64_to_json(target_n)
+    let edits_ready = match builders_legacy::merged_read_ready(t) {
+      Ok(b) => b
+      Err(builders_core::StepError::Sql(e)) => return Err(e)
+      Err(_) => false
+    }
+    let latest_row : Option[Map[String, base_codec::Json]] = if edits_ready {
+      t.first("SELECT text, attachments, quotes FROM merged WHERE thread=?1 AND n=?2", [tid_j, target_n_j])?
+    } else {
+      match builders_legacy::bounded_edit_key(t, tid_j, target_n_j) {
+        Ok(builders_legacy::EditKey::Key(Some(ek))) =>
+        t.first("SELECT text, attachments, quotes FROM entries WHERE thread=?1 AND n=CAST(?2 AS INTEGER)", [tid_j, base_codec::json_str(ek)])?
+        Ok(builders_legacy::EditKey::Key(None)) => None
+        Ok(builders_legacy::EditKey::Unprepared) => return Ok(EditInboundResult::LegacyPending)
+        Err(builders_core::StepError::Sql(e)) => return Err(e)
+        Err(_) => return Ok(EditInboundResult::LegacyPending)
+      }
+    }
+    let now_text = match latest_row {
+      Some(lr) => text_column(lr, "text")
+      None => text_column(orig, "text")
+    }
+    if now_text == ev.text {
+      return Ok(EditInboundResult::Done(false))
+    }
+    let att_val = match latest_row {
+      Some(lr) if !matches_null(sql_db::row_val(lr, "attachments")) => sql_db::row_val(lr, "attachments")
+      _ => sql_db::row_val(orig, "attachments")
+    }
+    let quotes_val = match latest_row {
+      Some(lr) if !matches_null(sql_db::row_val(lr, "quotes")) => sql_db::row_val(lr, "quotes")
+      _ => sql_db::row_val(orig, "quotes")
+    }
+    let orig_kind = text_column(orig, "author_kind")
+    let orig_author = text_column(orig, "author")
+    let _ = insert_edit_entry_in_tx(
+      t,
+      tid,
+      target_n,
+      if orig_kind != "" { orig_kind } else { "person" },
+      if orig_author != "" { orig_author } else { ev.author },
+      ev.text,
+      att_val,
+      quotes_val,
+      now,
+    )?
+    Ok(EditInboundResult::Done(true))
   })
   match res { Ok(v) => Ok(v); Err(e) => Err(e.message) }
+}
+
+/// Replay queued platform edits in arrival order after `LegacyEditsCoordinator` completes preparation.
+fn replay_pending_platform_edits(db : sql_db::Db) -> Int {
+  let batch : Array[PendingPlatformEdit] = []
+  PENDING_PLATFORM_EDITS.with_lock(fn(q : Array[PendingPlatformEdit]) -> Unit {
+    for item in q { batch.push(item) }
+    q.clear()
+  })
+  if batch.length() == 0 { return 0 }
+  let mut applied = 0
+  let mut requeue_from = -1
+  for i in 0..<batch.length() {
+    let item = batch[i]
+    match edit_inbound_if_ready_in_db(db, item.now, item.ev, item.target_ws, item.home_ws) {
+      Ok(EditInboundResult::Done(true)) => applied = applied + 1
+      Ok(EditInboundResult::Done(false)) => ()
+      Ok(EditInboundResult::LegacyPending) => {
+        requeue_from = i
+        break
+      }
+      Err(_) => ()
+    }
+  }
+  if requeue_from >= 0 {
+    PENDING_PLATFORM_EDITS.with_lock(fn(q : Array[PendingPlatformEdit]) -> Unit {
+      let rest : Array[PendingPlatformEdit] = []
+      for i in requeue_from..<batch.length() { rest.push(batch[i]) }
+      for newer in q { rest.push(newer) }
+      q.clear()
+      for item in rest { q.push(item) }
+    })
+    wake_active_legacy_edits_coordinator()
+  }
+  applied
+}
+
+fn edit_inbound_in_db(db : sql_db::Db, now : Int64, ev : host_connects::ConnectInboundEvent, target_ws : String, home_ws : String) -> Result[Bool, String] {
+  match edit_inbound_if_ready_in_db(db, now, ev, target_ws, home_ws)? {
+    EditInboundResult::Done(_) => Ok(false)
+    EditInboundResult::LegacyPending => {
+      if has_active_legacy_edits_coordinator() {
+        queue_pending_platform_edit(PendingPlatformEdit::{ now: now, ev: ev, target_ws: target_ws, home_ws: home_ws })
+        wake_active_legacy_edits_coordinator()
+        return Ok(false)
+      }
+      // Safe fallback when no background coordinator is active: step legacy edits boundedly and apply once ready.
+      let mut steps = 0
+      while steps < 512 {
+        steps = steps + 1
+        match builders_legacy::edits_step(db) {
+          Ok(true) => break
+          Ok(false) => ()
+          Err(_) => return Err("legacy edits preparation failed")
+        }
+      }
+      let _ = edit_inbound_if_ready_in_db(db, now, ev, target_ws, home_ws)?
+      Ok(false)
+    }
+  }
+}
+
+/// Brings in quoted context/files for a message first recorded without them while archived
+/// (`hub.ts` `acceptInTurn` late completion + `store.ts` `completeMessage`), preserving any
+/// platform edit recorded in the meantime via `entries_edits`.
+fn complete_existing_entry_in_tx(
+  t : sql_db::Db,
+  tid : Int64,
+  existing_n : Int64,
+  quoted : String,
+  quoted_text : String,
+  quoted_files_json : String,
+  now : Int64,
+) -> Result[String, sql_db::SqlError] {
+  if quoted == "" || (quoted_text == "" && quoted_files_json == "") {
+    return Ok("")
+  }
+  let tid_j = sql_db::int64_to_json(tid)
+  let n_j = sql_db::int64_to_json(existing_n)
+  let orig = match t.first(
+    "SELECT author_kind, author, text, attachments, quotes FROM entries WHERE thread=?1 AND n=?2 AND kind='message' LIMIT 1",
+    [tid_j, n_j],
+  )? {
+    Some(r) => r
+    None => return Ok("")
+  }
+  let latest = t.first(
+    "SELECT text, attachments, quotes FROM entries WHERE thread=?1 AND target=?2 AND n>?2 AND kind='edit' ORDER BY n DESC LIMIT 1",
+    [tid_j, n_j],
+  )?
+  let cur_quotes = match latest {
+    Some(lr) if text_column(lr, "quotes") != "" => text_column(lr, "quotes")
+    _ => text_column(orig, "quotes")
+  }
+  if cur_quotes != "" {
+    return Ok("")
+  }
+  let cur_text = match latest {
+    Some(lr) => text_column(lr, "text")
+    None => text_column(orig, "text")
+  }
+  let cur_att = match latest {
+    Some(lr) if !matches_null(sql_db::row_val(lr, "attachments")) => sql_db::row_val(lr, "attachments")
+    _ => sql_db::row_val(orig, "attachments")
+  }
+  let (completed_text, completed_files_json) = apply_quoted_context_in_tx(
+    t, tid, cur_text, "", quoted, quoted_text, quoted_files_json,
+  )?
+  if completed_text != cur_text || completed_files_json != "" {
+    let orig_kind = text_column(orig, "author_kind")
+    let orig_author = text_column(orig, "author")
+    let _ = insert_edit_entry_in_tx(
+      t,
+      tid,
+      existing_n,
+      if orig_kind != "" { orig_kind } else { "person" },
+      orig_author,
+      completed_text,
+      cur_att,
+      base_codec::json_str(quoted),
+      now,
+    )?
+  }
+  Ok(completed_files_json)
+}
+
+/// Inserts deferred file metadata for `(tid, entry_n)` without clobbering existing rows or `resolved_at`.
+fn record_deferred_files_in_tx(
+  t : sql_db::Db,
+  tid : Int64,
+  entry_n : Int64,
+  files_json : String,
+) -> Result[Unit, sql_db::SqlError] {
+  if files_json == "" { return Ok(()) }
+  let tid_j = sql_db::int64_to_json(tid)
+  let n_j = sql_db::int64_to_json(entry_n)
+  match base_codec::json_parse(files_json) {
+    Ok(Arr(fs)) => {
+      let mut next_ord = match t.first("SELECT COALESCE(MAX(ord), -1) + 1 AS next_ord FROM deferred_files WHERE thread=?1 AND n=?2", [tid_j, n_j])? {
+        Some(r) => station_store::json_i64(sql_db::row_val(r, "next_ord")).unwrap_or(0L).to_int()
+        None => 0
+      }
+      for f in fs {
+        let fid = field(f, "id")
+        let url = field(f, "url")
+        if fid == "" && url == "" { continue }
+        if fid != "" {
+          match t.first("SELECT 1 FROM deferred_files WHERE thread=?1 AND n=?2 AND file_id=?3 LIMIT 1", [tid_j, n_j, base_codec::json_str(fid)])? {
+            Some(_) => continue
+            None => ()
+          }
+        }
+        let name = optional(field(f, "name")).unwrap_or("file")
+        let size : Int64 = match prop(f, "size") { Num(n, _) => n.to_int64(); _ => 0L }
+        let thumb_url = optional(field(f, "thumbUrl")).unwrap_or(field(f, "thumb_url"))
+        let _ = t.run(
+          "INSERT OR REPLACE INTO deferred_files(thread,n,file_id,name,size,url,ord,thumb_url) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+          [tid_j, n_j, base_codec::json_str(fid), base_codec::json_str(name), sql_db::int64_to_json(size), base_codec::json_str(url), base_codec::json_int(next_ord), nullable_text(thumb_url)],
+        )?
+        next_ord = next_ord + 1
+      }
+    }
+    _ => ()
+  }
+  Ok(())
 }

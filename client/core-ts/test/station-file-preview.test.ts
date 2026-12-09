@@ -95,7 +95,7 @@ async function rig(images: Map<string, { bytes: Uint8Array; preview: Uint8Array 
     }
     throw new Error(`${name}: no answer`);
   };
-  const open = (name: string, size: number, preview = true) => ask("station.file", { station: ST, key: "k1", name, keep: true, size, ...(preview ? { preview: true } : {}) });
+  const open = (name: string, size: number, preview = true, previewOnly = false) => ask("station.file", { station: ST, key: "k1", name, keep: true, size, ...(preview ? { preview: true } : {}), ...(previewOnly ? { previewOnly: true } : {}) });
   const kept = (id: string) => Effect.runPromise(t.core.inner.driveKept.held(id));
   return { ...t, asked, open, kept };
 }
@@ -140,6 +140,22 @@ for (const old of [false, true]) {
     assert.deepEqual((await r.open("old.png", image.length, false)).bytes, image);
     assert.deepEqual((await r.open("old.png", image.length)).bytes, image);
     assert.deepEqual(r.asked, [old ? "parts old.png" : "parts old.png thumb=2 @0"]);
+    r.core.close();
+  });
+}
+
+for (const old of [false, true]) {
+  test(`its preview alone (previewOnly), ${old ? "of a station from before preview parts" : "of a station that made none"}: refused no_preview, the image itself never read in its place`, async () => {
+    const image = bytesOf(20_000_000, 3);
+    const r = await rig(new Map([["big.png", { bytes: image, preview: null }]]), old);
+    const first = await r.open("big.png", image.length, true, true);
+    assert.equal(first.error?.code, "no_preview");
+    assert.deepEqual(r.asked, [old ? "parts big.png" : "parts big.png thumb=2 @0"]);
+    // asked again: refused again, the image itself never read in its place
+    assert.equal((await r.open("big.png", image.length, true, true)).error?.code, "no_preview");
+    // the image itself asked for (查看原图): read whole
+    const whole = await r.open("big.png", image.length, false);
+    assert.deepEqual([whole.ok, whole.bytes.length], [{ type: "image/png" }, image.length]);
     r.core.close();
   });
 }

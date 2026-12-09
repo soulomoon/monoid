@@ -1,0 +1,186 @@
+import "base_codec"
+import "host_shim"
+import "station_cloud"
+import "station_common"
+import "station_sys"
+
+fn rsf_plane(fs : FaultFs, cloud_json : String, self_key : station_cloud::StationKey, data_dir : String) -> Plane {
+  fs.files.set("/d/mesh/cloud.json", cloud_json)
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  store.peers_current = true
+  Plane::{
+    hub: HubRuntime::new("", "", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(),
+    mesh_watch: None,
+    rescue: RescueSide::new(),
+    net: PeerTransport::new(),
+    front: None,
+    forwards: Forwards::new(),
+    members: Members::new(),
+    gate: Gate::new(),
+    inbox: PlaneInbox::new(),
+    client: station_cloud::PresenceClient::new(store, self_key),
+    version: "0.1.9300",
+    serial: 0L,
+    stale_open: false,
+    opening: 0L,
+    reading: 0L,
+    sending: 0L,
+    queued: [],
+    next: 0L,
+    last: "",
+    said: [],
+    watchers: [],
+    roster_latches: [],
+    said_watchers: [],
+    synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(),
+    lock_sync: LockSyncState::new(),
+    ways: load_ways_store("/d", self_key.id, store, WR_SECS, fs.as_fs()),
+    ways_sync: WaysSyncState::new(),
+    tools: PresenceTools::new(data_dir),
+    cloud_entry: CloudEntryWatch::new(""),
+  }
+}
+
+fn rsf_cloud_json(self_id : String, peers_json : String, removed_field : String = "") -> String {
+  "{\"origin\":\"https://app.still.fail\",\"station\":\"" + self_id + "\",\"workspace\":\"w1\",\"workspace_name\":\"W\",\"name\":\"alpha\"," +
+  removed_field +
+  "\"relay_url\":\"" + WR_R1 + "\",\"relay_urls\":[\"" + WR_R1 + "\"],\"stillfail_relays\":[\"" + WR_R1 + "\"]," +
+  "\"grant_keys\":{\"keys\":[]},\"peers\":[" + peers_json + "],\"revocations\":[]}"
+}
+
+test "rescue: shutdown flushes pending debounced roster and relay trust snapshot before draining dials" {
+  let data_dir = rescue_parity_tmp("shutdown-flush")
+  let trust_path = data_dir + "/rescue/trust.json"
+  let bak_path = data_dir + "/rescue/trust.json.bak"
+
+  let self_key = rescue_parity_key(0x31)
+  let peer1_key = rescue_parity_key(0x32)
+  let peer2_key = rescue_parity_key(0x33)
+
+  let fs = FaultFs::new()
+  let initial_peers = "{\"id\":\"" + peer1_key.id + "\",\"name\":\"beta\",\"ips\":[]}"
+  let p = rsf_plane(fs, rsf_cloud_json(self_key.id, initial_peers), self_key, data_dir)
+
+  // 1. Initial flush completes at virtual clock now = 2000L.
+  p.rescue_trust_changed(1000L)
+  debug_assert(p.rescue.trust_dirty && p.rescue.trust_at == 2000L, "initial debounce armed for +1000ms")
+  p.rescue_tick(2000L, WR_SECS)
+  debug_assert(!p.rescue.trust_dirty, "initial flush cleared trust_dirty")
+  let first_raw = rescue_file_capped(trust_path).unwrap_or("")
+  debug_assert(station_cloud::is_valid_rescue_trust_json(first_raw), "initial trust.json written")
+  debug_assert(first_raw.contains(peer1_key.id) && !first_raw.contains(peer2_key.id), "initial snapshot has peer1 only")
+  debug_assert(!first_raw.contains(WR_OWN), "initial snapshot has no custom relay yet")
+
+  // 2. Roster AND relay change within the 1000ms debounce window (virtual clock now = 2100L -> deadline 3100L).
+  let updated_peers = initial_peers + ",{\"id\":\"" + peer2_key.id + "\",\"name\":\"gamma\",\"ips\":[]}"
+  fs.files.set("/d/mesh/cloud.json", rsf_cloud_json(self_key.id, updated_peers))
+  debug_assert(p.client.store.reload_state_if_changed(), "updated cloud roster reloaded")
+  match p.ways.set_relays("w1", [WR_OWN], Some("Ada"), 2100L) {
+    Ok(_) => ()
+    Err(e) => panic("set_relays failed: " + e)
+  }
+  p.ways_changed("w1", 2100L, WR_SECS + 1L)
+  debug_assert(p.rescue.trust_dirty && p.rescue.trust_at == 3100L, "debounce re-armed at 2100 + 1000")
+
+  // 3. Tick before debounce expiry (virtual clock now = 2500L < 3100L): disk still holds stale snapshot.
+  p.rescue_tick(2500L, WR_SECS + 1L)
+  debug_assert(p.rescue.trust_dirty, "still dirty before debounce expiry")
+  let before_stop = rescue_file_capped(trust_path).unwrap_or("")
+  debug_assert(before_stop == first_raw, "trust.json untouched while inside debounce window")
+
+  // 4. Arm an in-flight rescue dial to ensure shutdown both flushes trust and drains dials.
+  p.net.endpoint = 3L
+  let queue = ReplyQueue::new(1)
+  let addr = base_codec::json_obj([("id", base_codec::json_str(RESCUE_TEST_ID))])
+  p.rescue_dial(addr, "req".to_bytes(), 60000L, Reply::{ queue, token: 9L, wake: 0L }, 2500L)
+  debug_assert(p.rescue.dials.length() == 1, "one dial in flight before stop")
+
+  // 5. Normal shutdown triggers before debounce expiry: must flush latest roster + relay snapshot to disk,
+  //    rotate previous valid snapshot to .bak, and drain the in-flight dial.
+  p.rescue_stop_all(WR_SECS + 2L)
+  debug_assert(!p.rescue.trust_dirty && p.rescue.trust_at == 0L, "stop clears dirty flag and deadline")
+  debug_assert(p.rescue.dials.length() == 0, "stop drains in-flight dials")
+
+  let after_stop = rescue_file_capped(trust_path).unwrap_or("")
+  debug_assert(station_cloud::is_valid_rescue_trust_json(after_stop), "flushed trust.json is valid")
+  debug_assert(after_stop.contains(peer1_key.id) && after_stop.contains(peer2_key.id), "flushed trust.json includes latest roster peers")
+  debug_assert(after_stop.contains(WR_OWN), "flushed trust.json includes latest workspace relay")
+  match base_codec::json_parse(after_stop) {
+    Ok(doc) => debug_assert(station_common::json_int64_field(doc, "updatedAt") == Some((WR_SECS + 2L) * 1000L), "updatedAt reflects shutdown wall clock")
+    Err(e) => panic("parse flushed trust.json: " + e)
+  }
+  let bak_after = rescue_file_capped(bak_path).unwrap_or("")
+  debug_assert(bak_after == first_raw, "previous valid trust.json rotated to .bak on shutdown flush")
+
+  match queue.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Err(e) => debug_assert(e == "station stopping", "in-flight dial failed with station stopping")
+      Ok(_) => debug_assert(false, "in-flight dial must fail on stop")
+    }
+    _ => debug_assert(false, "in-flight dial waiter woken on stop")
+  }
+
+  // 6. Calling rescue_stop_all a second time is a no-op (no redundant overwrite).
+  p.rescue_stop_all(WR_SECS + 99L)
+  let after_second_stop = rescue_file_capped(trust_path).unwrap_or("")
+  debug_assert(after_second_stop == after_stop, "second stop does not rewrite clean trust snapshot")
+
+  rescue_parity_cleanup(data_dir)
+}
+
+test "rescue: shutdown skips disk write when no debounced trust snapshot is pending" {
+  let data_dir = rescue_parity_tmp("shutdown-clean")
+  let trust_path = data_dir + "/rescue/trust.json"
+  let bak_path = data_dir + "/rescue/trust.json.bak"
+
+  let self_key = rescue_parity_key(0x34)
+  let peer_key = rescue_parity_key(0x35)
+  let fs = FaultFs::new()
+  let peers = "{\"id\":\"" + peer_key.id + "\",\"name\":\"beta\",\"ips\":[]}"
+  let p = rsf_plane(fs, rsf_cloud_json(self_key.id, peers), self_key, data_dir)
+
+  p.rescue_trust_changed(1000L)
+  p.rescue_tick(2000L, WR_SECS)
+  debug_assert(!p.rescue.trust_dirty, "trust already clean")
+  let initial_raw = rescue_file_capped(trust_path).unwrap_or("")
+  debug_assert(station_sys::lstat_raw(bak_path) is None, "no .bak after single write")
+
+  // Shutdown with clean state must not rewrite trust.json or create .bak.
+  p.rescue_stop_all(WR_SECS + 50L)
+  let after_raw = rescue_file_capped(trust_path).unwrap_or("")
+  debug_assert(after_raw == initial_raw, "clean shutdown preserves trust.json untouched")
+  debug_assert(station_sys::lstat_raw(bak_path) is None, "clean shutdown does not rotate .bak")
+
+  rescue_parity_cleanup(data_dir)
+}
+
+test "rescue: shutdown flushes removed-station empty trust snapshot if stop arrives before tick" {
+  let data_dir = rescue_parity_tmp("shutdown-removed")
+  let rescue_dir = data_dir + "/rescue"
+  let trust_path = rescue_dir + "/trust.json"
+  let bak_path = rescue_dir + "/trust.json.bak"
+  debug_assert(station_sys::mkdir_p(rescue_dir), "mkdir rescue dir")
+
+  let self_key = rescue_parity_key(0x36)
+  let stale = "{\"v\":1,\"stationId\":\"" + self_key.id + "\",\"updatedAt\":1,\"workspaces\":[{\"id\":\"w1\",\"rig\":false,\"safeMode\":false,\"allowedPeers\":[],\"relays\":[],\"disabledRelays\":[]}],\"oursOff\":false}\n"
+  debug_assert(station_sys::write_file_atomic(trust_path, stale.to_bytes(), mode=384), "seed stale trust.json")
+  debug_assert(station_sys::write_file_atomic(bak_path, stale.to_bytes(), mode=384), "seed stale trust.json.bak")
+
+  let fs = FaultFs::new()
+  let p = rsf_plane(fs, rsf_cloud_json(self_key.id, "", removed_field="\"removed_at\":1700000010,"), self_key, data_dir)
+  debug_assert(p.client.store.removed(), "store marked removed")
+
+  // Arm dirty without calling rescue_tick, then stop immediately.
+  p.rescue_trust_changed(5000L)
+  debug_assert(p.rescue.trust_dirty, "dirty armed before stop")
+  p.rescue_stop_all(WR_SECS + 3L)
+  debug_assert(!p.rescue.trust_dirty, "dirty cleared on stop")
+
+  let primary_after = rescue_file_capped(trust_path).unwrap_or("")
+  let bak_after = rescue_file_capped(bak_path).unwrap_or("")
+  debug_assert(primary_after == bak_after && primary_after.contains("\"workspaces\":[]"), "removed station shutdown wipes both trust.json and .bak")
+
+  rescue_parity_cleanup(data_dir)
+}

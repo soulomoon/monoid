@@ -448,8 +448,73 @@ pub fn prune_repo_worktrees(fs : FsPort, data_dir : String) -> Array[String] {
 
 pub let REPO_GC_TIMEOUT_MS : Int64 = (30 * 60000).to_int64()
 pub let REPO_GIT_TERM_GRACE_MS : Int64 = 10000.to_int64()
+pub let REPO_GIT_ERR_SUMMARY_MAX : Int = 240
 pub let GC_LOOSE_MOST : Int = 6700
 pub let GC_PACKS_MOST : Int = 50
+
+fn is_git_path_delim(c : Int) -> Bool {
+  c < 128 && (
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 39 || c == 34 || c == 96 ||
+    c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 ||
+    c == 60 || c == 62 || c == 44 || c == 59
+  )
+}
+
+fn redact_git_paths(text : String) -> String {
+  let sb = StringBuilder()
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    let c = text.code_unit_at(i)
+    if is_git_path_delim(c) {
+      sb.write_string(text.slice(i, i + 1))
+      i = i + 1
+      continue
+    }
+    let start = i
+    let mut has_slash = false
+    while i < n {
+      let ch = text.code_unit_at(i)
+      if is_git_path_delim(ch) || (has_slash && ch == 58) { break }
+      if ch == 47 || ch == 92 { has_slash = true }
+      i = i + 1
+    }
+    if has_slash { sb.write_string("<path>") } else { sb.write_string(text.slice(start, i)) }
+  }
+  let raw = sb.to_string()
+  let out = StringBuilder()
+  let mut in_ws = false
+  let mut started = false
+  for j in 0..<raw.length() {
+    let ch = raw.code_unit_at(j)
+    if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+      if started { in_ws = true }
+    } else {
+      if in_ws { out.write_string(" "); in_ws = false }
+      out.write_string(raw.slice(j, j + 1))
+      started = true
+    }
+  }
+  out.to_string()
+}
+
+/// Sanitizes git stderr for upkeep WARN logs (matching `station/src/ops/repo-branches.ts` `summarizeGitError`):
+/// prefers `fatal:`/`error:` lines, redacts Unix/Windows path tokens to `<path>`, collapses whitespace,
+/// and truncates to `REPO_GIT_ERR_SUMMARY_MAX` (240) chars.
+pub fn summarize_git_error(stderr : String) -> String {
+  let lines = non_empty_trimmed_lines(stderr)
+  if lines.length() == 0 { return "" }
+  let key_lines : Array[String] = []
+  for i in 0..<lines.length() {
+    let low = station_common::ascii_lower(lines[i])
+    if low.starts_with("fatal:") || low.starts_with("error:") {
+      key_lines.push(lines[i])
+    }
+  }
+  let picked = if key_lines.length() > 0 { key_lines.join("; ") } else { lines[lines.length() - 1] }
+  let clean = redact_git_paths(picked)
+  if clean.length() <= REPO_GIT_ERR_SUMMARY_MAX { clean } else { clean.slice(0, REPO_GIT_ERR_SUMMARY_MAX - 3) + "..." }
+}
 
 /// Config `(key, value)` pairs kept in every shared clone (`#8900`, `#8901`).
 /// Delegates to `station_sessions::shared_repo_config_pairs` as the single source of truth.
@@ -593,58 +658,73 @@ fn non_empty_trimmed_lines(text : String) -> Array[String] {
   out
 }
 
-/// Keeps a shared clone's git auto-maintenance and reachability bitmaps off (`maintenance.auto=false`, `gc.auto=0`,
-/// `gc.autoDetach=false`, `repack.writeBitmaps=false`), prunes day-old temp packs on `daily`, and runs foreground
-/// backgrounded `git gc --auto --quiet` with `-c repack.writeBitmaps=false` when `daily` or `packs_counted > 50`.
-pub fn keep_shared_clone_packs(
+fn ensure_shared_clone_config_and_temp_packs(
   fs : FsPort,
-  _repo_name : String,
   repo_path : String,
   daily : Bool,
   git : (String, Array[String], Int64, Bool) -> (Bool, String),
   now_ms : Int64,
-) -> Bool {
+) -> Unit {
   let pairs = shared_repo_config_pairs()
   for i in 0..<pairs.length() {
     let (key, expected) = pairs[i]
     let (ok_get, stdout) = git(repo_path, ["config", "--local", "--get-all", key], 15000L, false)
     let lines = non_empty_trimmed_lines(stdout)
-    if ok_get && lines.length() == 1 && lines[0] == expected {
-      continue
-    }
+    if ok_get && lines.length() == 1 && lines[0] == expected { continue }
     let _ = git(repo_path, ["config", "--local", "--replace-all", key, expected], 15000L, false)
   }
-  if daily {
-    let _ = prune_stale_temp_packs_in(fs, repo_path, now_ms, DAY_MS)
-  }
-  if !daily && packs_counted(fs, repo_path) <= GC_PACKS_MOST {
-    return true
-  }
-  let (gc_ok, _) = git(
-    repo_path,
-    [
-      "-c",
-      "gc.auto=" + GC_LOOSE_MOST.to_string(),
-      "-c",
-      "gc.autoPackLimit=" + GC_PACKS_MOST.to_string(),
-      "-c",
-      "gc.autoDetach=false",
-      "-c",
-      "maintenance.auto=false",
-      "-c",
-      "repack.writeBitmaps=false",
-      "gc",
-      "--auto",
-      "--quiet",
-    ],
-    REPO_GC_TIMEOUT_MS,
-    true,
-  )
-  gc_ok
+  if daily { let _ = prune_stale_temp_packs_in(fs, repo_path, now_ms, DAY_MS) }
 }
 
-/// Runs `keep_shared_clone_packs` for every shared clone under `<data>/repos` (up to depth 4),
-/// skipping clones in `failed` on non-daily rounds so a slow machine never repacks endlessly (`#8900`, `#8901`).
+fn run_shared_clone_gc_if_needed(
+  fs : FsPort,
+  repo_name : String,
+  repo_path : String,
+  daily : Bool,
+  git : (String, Array[String], Int64, Bool) -> (Bool, String),
+  timeout_ms : Int64,
+  on_warn : Option[(String) -> Unit],
+) -> (Bool, Bool) {
+  if !daily && packs_counted(fs, repo_path) <= GC_PACKS_MOST { return (false, true) }
+  let (gc_ok, gc_out) = git(
+    repo_path,
+    ["-c", "gc.auto=" + GC_LOOSE_MOST.to_string(), "-c", "gc.autoPackLimit=" + GC_PACKS_MOST.to_string(), "-c", "gc.autoDetach=false", "-c", "maintenance.auto=false", "-c", "repack.writeBitmaps=false", "gc", "--auto", "--quiet"],
+    timeout_ms,
+    true,
+  )
+  if !gc_ok {
+    match on_warn {
+      Some(warn) => {
+        let summary = summarize_git_error(gc_out)
+        warn("git gc --auto failed in shared clone " + repo_name + (if summary != "" { ": " + summary } else { "" }))
+      }
+      None => ()
+    }
+  }
+  (true, gc_ok)
+}
+
+/// Keeps a shared clone's git auto-maintenance and reachability bitmaps off (`maintenance.auto=false`, `gc.auto=0`,
+/// `gc.autoDetach=false`, `repack.writeBitmaps=false`), prunes day-old temp packs on `daily`, and runs foreground
+/// backgrounded `git gc --auto --quiet` with `-c repack.writeBitmaps=false` when `daily` or `packs_counted > 50`.
+pub fn keep_shared_clone_packs(
+  fs : FsPort,
+  repo_name : String,
+  repo_path : String,
+  daily : Bool,
+  git : (String, Array[String], Int64, Bool) -> (Bool, String),
+  now_ms : Int64,
+  on_warn : Option[(String) -> Unit] = None,
+) -> Bool {
+  ensure_shared_clone_config_and_temp_packs(fs, repo_path, daily, git, now_ms)
+  let (_, ok) = run_shared_clone_gc_if_needed(fs, repo_name, repo_path, daily, git, REPO_GC_TIMEOUT_MS, on_warn)
+  ok
+}
+
+/// Runs `keep_shared_clone_packs` for every shared clone under `<data>/repos` (up to depth 4):
+/// - Pass 1 enforces `SHARED_REPO_CONFIG` and prunes day-old temp packs across all clones;
+/// - Pass 2 runs `git gc --auto` bounded by `round_budget_ms` with a round-robin `cursor` and `daily_pending`
+///   so budget-truncated rounds resume without starving later clones or re-running finished daily clones.
 pub fn keep_all_shared_clone_packs(
   fs : FsPort,
   data_dir : String,
@@ -653,25 +733,52 @@ pub fn keep_all_shared_clone_packs(
   failed : Map[String, Bool],
   clones_active : () -> Bool,
   git : (String, Array[String], Int64, Bool) -> (Bool, String),
+  on_warn : Option[(String) -> Unit] = None,
+  round_budget_ms : Int64 = REPO_GC_TIMEOUT_MS,
+  cursor : Option[Array[Int]] = None,
+  daily_pending : Option[Map[String, Bool]] = None,
+  elapsed_ms : Option[() -> Int64] = None,
+  daily_seed_pending : Option[Array[Bool]] = None,
 ) -> Unit {
-  if clones_active() {
+  if daily { match daily_seed_pending { Some(p) if p.length() > 0 => p[0] = true; _ => () } }
+  if clones_active() { return () }
+  let clones = discover_shared_clones(fs, data_dir)
+  if clones.length() == 0 {
+    match daily_seed_pending { Some(p) if p.length() > 0 => p[0] = false; _ => () }
+    match daily_pending { Some(dp) => dp.clear(); None => () }
     return ()
   }
-  let clones = discover_shared_clones(fs, data_dir)
+  let seed_daily = daily || match daily_seed_pending { Some(p) if p.length() > 0 => p[0]; _ => false }
+  if seed_daily {
+    match daily_pending { Some(dp) => { for i in 0..<clones.length() { dp.set(clones[i].path, true) } }; None => () }
+    match daily_seed_pending { Some(p) if p.length() > 0 => p[0] = false; _ => () }
+  }
   for i in 0..<clones.length() {
-    if clones_active() {
+    if clones_active() { return () }
+    let c_daily = match daily_pending { Some(dp) => seed_daily || dp.contains(clones[i].path); None => seed_daily }
+    ensure_shared_clone_config_and_temp_packs(fs, clones[i].path, c_daily, git, now_ms)
+  }
+  let read_clock = match elapsed_ms { Some(f) => f; None => fn() -> Int64 { 0L } }
+  let start_wall = read_clock()
+  let start_idx = match cursor { Some(c) if c.length() > 0 => c[0] % clones.length(); _ => 0 }
+  let mut gc_ran = 0
+  for offset in 0..<clones.length() {
+    if clones_active() { return () }
+    let idx = (start_idx + offset) % clones.length()
+    let clone = clones[idx]
+    let c_daily = match daily_pending { Some(dp) => dp.contains(clone.path); None => seed_daily }
+    if !c_daily && failed.contains(clone.path) { continue }
+    let elapsed = read_clock() - start_wall
+    let rem = round_budget_ms - (if elapsed > 0L { elapsed } else { 0L })
+    if gc_ran > 0 && rem <= 0L {
+      match cursor { Some(c) if c.length() > 0 => c[0] = idx; _ => () }
       return ()
     }
-    let name = clones[i].name
-    let real_repo = clones[i].path
-    if !daily && failed.contains(real_repo) {
-      continue
-    }
-    let ok = keep_shared_clone_packs(fs, name, real_repo, daily, git, now_ms)
-    if ok {
-      let _ = failed.remove(real_repo)
-    } else {
-      failed.set(real_repo, true)
-    }
+    let step_timeout = if rem < 5000L { 5000L } else if rem < REPO_GC_TIMEOUT_MS { rem } else { REPO_GC_TIMEOUT_MS }
+    let (ran, ok) = run_shared_clone_gc_if_needed(fs, clone.name, clone.path, c_daily, git, step_timeout, on_warn)
+    if ran { gc_ran = gc_ran + 1 }
+    match daily_pending { Some(dp) => { let _ = dp.remove(clone.path) }; None => () }
+    if ok { let _ = failed.remove(clone.path) } else { failed.set(clone.path, true) }
+    match cursor { Some(c) if c.length() > 0 => c[0] = (idx + 1) % clones.length(); _ => () }
   }
 }

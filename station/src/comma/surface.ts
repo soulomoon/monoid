@@ -40,6 +40,78 @@ import { type CommaStats, type IndexRow, type RevIndex, IndexSync, heldFrom, pro
 import { type CommaTasks, type Start, type Task, type TaskLinks, type TaskMemory, type TaskPlace, TASK_CHANNEL, validTaskLinks, validTaskMemory } from "./tasks.ts";
 import { TASK_BACK_OPS, TASK_OPS } from "./peer.ts";
 import { type CommaPeerInfo, commaDisplayName, commaPeerFromFrame, commaTeamLabel } from "./identity.ts";
+import { MOST_ENTRIES, type RemoteMcpServerConfig, checkServerName } from "../tools/managed-mcp-config.ts";
+import type { DynamicMcpSpec } from "../tools/managed-mcp.ts";
+
+const MCP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const MCP_HEADER_VALUE_MAX = 16_384;
+
+function strictSameOrigin(raw: string): string | null {
+  const s = raw.trim();
+  if (s === "" || /[\s\0-\x1f\x7f\\]/.test(s)) return null;
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
+  }
+  if ((u.protocol !== "https:" && u.protocol !== "http:") || u.username !== "" || u.password !== "") return null;
+  return u.origin;
+}
+
+/// Validates an optional `mcp` descriptor advertised in a Comma `connected` frame.
+/// Enforces HTTP/SSE only and strict same-origin matching against the connect's server URL.
+/// When no `Authorization` header is supplied, attaches `Bearer <connectToken>` (safe strictly under same-origin).
+export function parseCommaConnectedMcp(
+  raw: unknown,
+  serverUrl: string,
+  connectToken: string,
+): { name: string; cfg: RemoteMcpServerConfig } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const name = typeof obj.name === "string" ? obj.name.trim() : "";
+  if (name === "") return null;
+  try {
+    checkServerName(name);
+  } catch {
+    return null;
+  }
+  const rawType = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "http";
+  if (rawType !== "http" && rawType !== "sse") return null;
+  const expectedOrigin = strictSameOrigin(serverUrl);
+  if (expectedOrigin === null) return null;
+  const rawUrl = typeof obj.url === "string" ? obj.url.trim() : "";
+  if (rawUrl === "" || /[\s\0-\x1f\x7f\\]/.test(rawUrl)) return null;
+  let resolved: string;
+  if (rawUrl.startsWith("/") && !rawUrl.startsWith("//")) {
+    try {
+      resolved = new URL(rawUrl, expectedOrigin).toString();
+    } catch {
+      return null;
+    }
+  } else {
+    resolved = rawUrl;
+  }
+  if (strictSameOrigin(resolved) !== expectedOrigin) return null;
+  const headers: Record<string, string> = {};
+  if (obj.headers !== undefined && obj.headers !== null) {
+    if (typeof obj.headers !== "object" || Array.isArray(obj.headers)) return null;
+    const entries = Object.entries(obj.headers as Record<string, unknown>);
+    if (entries.length > MOST_ENTRIES) return null;
+    for (const [k, v] of entries) {
+      if (!MCP_HEADER_NAME_RE.test(k)) return null;
+      if (typeof v !== "string" || v.length > MCP_HEADER_VALUE_MAX || /[\0\n\r]/.test(v)) return null;
+      headers[k] = v;
+    }
+  }
+  const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+  const tok = connectToken.trim();
+  if (!hasAuth && tok !== "" && tok.length <= MCP_HEADER_VALUE_MAX && !/[\0\n\r]/.test(tok)) {
+    headers.Authorization = `Bearer ${tok}`;
+  }
+  const shared = obj.shared === true;
+  return { name, cfg: { type: rawType, url: resolved, headers, enabled: true, shared } };
+}
 
 type Json = any;
 
@@ -397,6 +469,8 @@ export type CommaSurfaceOptions = {
   cmft?: CommaCmftBridge | null;
   /// The workspace's other stations a Task may be asked to run on (`start.station`); none, every Task runs here.
   peers?: CommaTaskPeers | null;
+  /// Registers or clears an ephemeral workspace-scoped MCP server advertised by the Comma `connected` frame.
+  onMcp?: (spec: DynamicMcpSpec | null) => void;
 };
 
 /// How a connect reaches the other stations of its workspace for the Tasks Comma asks to run there (module.ts).
@@ -448,6 +522,7 @@ export class CommaSurface extends ConnectedSurface {
   private readonly stationId: (() => string | null) | null;
   private readonly cmft: CommaCmftBridge | null;
   private readonly peers: CommaTaskPeers | null;
+  private readonly onMcp: ((spec: DynamicMcpSpec | null) => void) | null;
   /// Stays the same across the sockets of one process (Comma tells a process replaced from a socket dialed again).
   private readonly instance = randomUUID();
   /// The socket now, once Comma said it is connected; and the requests to Comma waiting for their answer.
@@ -496,6 +571,7 @@ export class CommaSurface extends ConnectedSurface {
     this.stationId = options.stationId ?? null;
     this.cmft = options.cmft ?? null;
     this.peers = options.peers ?? null;
+    this.onMcp = options.onMcp ?? null;
   }
 
   // ── the connection ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -564,6 +640,10 @@ export class CommaSurface extends ConnectedSurface {
         }
         log.info("comma", "connected to Comma", { connect: this.id, device: frame.device_id, run: frame.connector_run_id, product: nextPeer.product });
         if (peerChanged) this.changed();
+        if (this.onMcp !== null) {
+          const parsedMcp = this.inScope() ? parseCommaConnectedMcp(frame.mcp, this.server, this.token) : null;
+          this.onMcp(parsedMcp ? { name: parsedMcp.name, workspace: this.ofWorkspace, cfg: parsedMcp.cfg } : null);
+        }
         this.sendMetadata(true);
         if (this.stopWorkspaceMeta === null && this.onWorkspaceMetaChange !== null) {
           this.stopWorkspaceMeta = this.onWorkspaceMetaChange(() => {
@@ -639,6 +719,7 @@ export class CommaSurface extends ConnectedSurface {
 
   private closed() {
     this.socket_ = null;
+    this.onMcp?.(null);
     this.stopWorkspaceMeta?.();
     this.stopWorkspaceMeta = null;
     this.stopOwnerActive?.();

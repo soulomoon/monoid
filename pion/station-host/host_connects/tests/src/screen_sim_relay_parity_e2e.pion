@@ -1,0 +1,725 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn ssr_write_exec(w : World, path : String, content : String) -> Result[Unit, String] {
+  if fs_write(w, path, content).is_err() {
+    return Err("failed to write " + path)
+  }
+  if chmod(path.as_cstr(), 493) != 0 {
+    return Err("failed to chmod " + path)
+  }
+  Ok(())
+}
+
+// sim-debug.test.ts:418-429:
+// Concurrent single start_recording_on arriving while stop_recording is still pending:
+//   - while old stop is pending, old recording file stays intact & only 1 recorder is enqueued
+//   - once old worker finishes (ended + done), the SAME start_recording_on succeeds without retrying
+//   - old recording file is removed and sibling simulator recording survives
+fn test_sim_debug_concurrent_start_while_stopping(w : World, base : String) -> Result[Unit, String] {
+  let dbg = match host_connects::SimulatorDebug::new() {
+    Ok(d) => d
+    Err(e) => return Err("SimulatorDebug::new failed: " + e)
+  }
+  let home = base + "/sim-race-home"
+  let _ = fs_mkdir_p(w, home)
+  let raw_devices =
+  "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[" +
+  "{\"udid\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"iPhone 1\",\"state\":\"Booted\"}," +
+  "{\"udid\":\"22222222-2222-2222-2222-222222222222\",\"name\":\"iPhone 2\",\"state\":\"Booted\"}" +
+  "]}}"
+  let devs = host_connects::decode_simulator_screens(raw_devices, 1000L)
+  if devs.length() != 2 {
+    return Err("expected 2 decoded simulator screens, got " + devs.length().to_string())
+  }
+  let dev1 = devs[0]
+  let dev2 = devs[1]
+
+  // Start recording #1 on dev1 and #2 on dev2.
+  let j1_box : Mutex[Option[host_connects::SimulatorRecording]] = Mutex::new(None)
+  let s1 = dbg.start_recording_on(home, dev1, "inner", 1, fn() -> Unit {
+    match dbg.work.receive() {
+      Some(Record(j)) => {
+        let _ = j1_box.lock()
+        j1_box.set(Some(j))
+        j1_box.unlock()
+        let _ = j.ready.send(Ok(()))
+      }
+      _ => ()
+    }
+  })
+  if s1 != Ok("{}") {
+    return Err("start1 failed: " + match s1 { Ok(v) => v; Err(e) => e })
+  }
+  let j1 = match ({ let v = j1_box.lock(); j1_box.unlock(); v }) {
+    Some(j) => j
+    None => return Err("j1 not enqueued")
+  }
+  let j2_box : Mutex[Option[host_connects::SimulatorRecording]] = Mutex::new(None)
+  let s2 = dbg.start_recording_on(home, dev2, "cover", 0, fn() -> Unit {
+    match dbg.work.receive() {
+      Some(Record(j)) => {
+        let _ = j2_box.lock()
+        j2_box.set(Some(j))
+        j2_box.unlock()
+        let _ = j.ready.send(Ok(()))
+      }
+      _ => ()
+    }
+  })
+  if s2 != Ok("{}") {
+    return Err("start2 failed: " + match s2 { Ok(v) => v; Err(e) => e })
+  }
+  let j2 = match ({ let v = j2_box.lock(); j2_box.unlock(); v }) {
+    Some(j) => j
+    None => return Err("j2 not enqueued")
+  }
+  let f1 = j1.folder + "/" + j1.name
+  let f2 = j2.folder + "/" + j2.name
+  let _ = fs_write(w, f1, "movie1")
+  let _ = fs_write(w, f2, "movie2")
+
+  let rec_root = home + "/.cache/stillfail/sim-recordings"
+  let stop_ch : Channel[Result[String, String]] = Channel::new(1)
+  let start_ch : Channel[Result[String, String]] = Channel::new(1)
+  let j1b_box : Mutex[Option[host_connects::SimulatorRecording]] = Mutex::new(None)
+  let mut err_msg : Option[String] = None
+
+  let dev1_udid = dev1.udid
+  let dev2_udid = dev2.udid
+  let dbg_a = dbg.clone()
+  let dbg_b = dbg.clone()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = stop_ch.send((move dbg_a).stop_recording(dev1_udid))
+    })
+    // Deterministic barrier: wait until stop_recording has claimed j1 and signaled stop.
+    while j1.stop.load() == 0 {
+      let _ = clock_monotonic_us()
+    }
+    if dbg.recording(dev1_udid) || !dbg.recording(dev2_udid) {
+      err_msg = Some("expected dev1 claimed by stop while dev2 stays recording")
+      let _ = j1.ended.send(Ok(()))
+      let _ = j1.done.send(())
+      return
+    }
+    spawn(s, fn() -> Unit {
+      let d_b = move dbg_b
+      let res = d_b.start_recording_on(home, move dev1, "cover", 0, fn() -> Unit {
+        match d_b.work.receive() {
+          Some(Record(j)) => {
+            let _ = j1b_box.lock()
+            j1b_box.set(Some(j))
+            j1b_box.unlock()
+            let _ = j.ready.send(Ok(()))
+          }
+          _ => ()
+        }
+      })
+      let _ = start_ch.send(res)
+    })
+    // Deterministic barrier: wait until thread B's start_recording_on created its folder (3 total: j1, j2, j1b)
+    // and entered the wait on old.done.
+    let mut dirs = station_sys::read_dir(rec_root).unwrap_or([])
+    while dirs.length() < 3 {
+      dirs = station_sys::read_dir(rec_root).unwrap_or([])
+    }
+    // While old stop_recording is still pending:
+    if station_sys::lstat_raw(f1).is_none() {
+      err_msg = Some("old recording file f1 was deleted while stop_recording was still pending")
+    } else if dbg.work.receive() is Some(_) {
+      err_msg = Some("second recorder was enqueued while stop_recording was still pending")
+    } else if start_ch.try_recv() is Ok(Some(_)) {
+      err_msg = Some("concurrent start_recording_on returned early instead of waiting for stop_recording")
+    }
+    // Release old worker: finish movie and signal done.
+    let _ = j1.ended.send(Ok(()))
+    let _ = j1.done.send(())
+  })
+
+  if let Some(e) = err_msg {
+    dbg.drop_recordings()
+    dbg.work.release(w)
+    return Err(e)
+  }
+  let stop1 = match stop_ch.try_recv() {
+    Ok(Some(Ok(body))) => body
+    Ok(Some(Err(e))) => { dbg.drop_recordings(); dbg.work.release(w); return Err("stop_recording failed: " + e) }
+    _ => { dbg.drop_recordings(); dbg.work.release(w); return Err("stop_recording did not complete") }
+  }
+  if !stop1.contains(j1.folder) || !stop1.contains(j1.name) {
+    dbg.drop_recordings()
+    dbg.work.release(w)
+    return Err("stop_recording reply missing root/path: " + stop1)
+  }
+  let start1b = match start_ch.try_recv() {
+    Ok(Some(res)) => res
+    _ => { dbg.drop_recordings(); dbg.work.release(w); return Err("concurrent start_recording_on did not complete") }
+  }
+  let j1b_opt = ({ let v = j1b_box.lock(); j1b_box.unlock(); v })
+  if start1b != Ok("{}") || j1b_opt is None {
+    dbg.drop_recordings()
+    dbg.work.release(w)
+    return Err("concurrent start_recording_on failed without retry: " + match start1b { Ok(v) => v; Err(e) => e })
+  }
+  if j1.finished.load() != 1 {
+    dbg.drop_recordings()
+    dbg.work.release(w)
+    return Err("j1.finished was not set by start_recording_on wait")
+  }
+  if station_sys::lstat_raw(f1).is_some() {
+    dbg.drop_recordings()
+    dbg.work.release(w)
+    return Err("old recording file f1 was not cleaned up after stop completed")
+  }
+  if station_sys::lstat_raw(f2).is_none() {
+    dbg.drop_recordings()
+    dbg.work.release(w)
+    return Err("dev2 recording file f2 was unexpectedly removed")
+  }
+  dbg.drop_recordings()
+  dbg.work.release(w)
+  Ok(())
+}
+
+// screen-service.test.ts:
+// Real ScreenService::run worker thread install/uninstall direction and service_ps ASK_MS timeout kill.
+fn test_screen_service_worker_and_timeout_kill(w : World, base : String) -> Result[Unit, String] {
+  if station_sys::os_name() == "win32" {
+    return Ok(())
+  }
+  let dir = base + "/screen-svc-worker"
+  let sysroot = dir + "/sysroot"
+  let ps_dir = sysroot + "/System32/WindowsPowerShell/v1.0"
+  let app = dir + "/app"
+  let svc_dir = app + "/station"
+  let _ = fs_mkdir_p(w, ps_dir)
+  let _ = fs_mkdir_p(w, svc_dir)
+
+  let state_file = dir + "/installed.txt"
+  let mode_file = dir + "/ps_mode.txt"
+  let last_script = dir + "/last_script.txt"
+  let hung_pid_file = dir + "/hung.pid"
+  let hung_fifo = dir + "/hung.fifo"
+  let _ = fs_write(w, state_file, "0")
+  let _ = fs_write(w, mode_file, "install_ok")
+  let _ = host_upkeep::command(w, host_runtime::CancelToken::new(), ["mkfifo", hung_fifo], 5000)?
+
+  let fake_svc = svc_dir + "/stillfail-screen-svc.exe"
+  let svc_sh =
+  "#!/bin/sh\n" +
+  "if [ \"$(cat '" + state_file + "' 2>/dev/null)\" = \"1\" ]; then\n" +
+  "  printf '{\"installed\":true,\"running\":true,\"connected\":true}\\n'\n" +
+  "else\n" +
+  "  printf '{\"installed\":false,\"running\":false,\"connected\":false}\\n'\n" +
+  "fi\n"
+  ssr_write_exec(w, fake_svc, svc_sh)?
+
+  let fake_ps = ps_dir + "/powershell.exe"
+  let ps_sh =
+  "#!/bin/sh\n" +
+  "enc=\"\"\n" +
+  "while [ $# -gt 0 ]; do\n" +
+  "  if [ \"$1\" = \"-EncodedCommand\" ]; then shift; enc=\"$1\"; break; fi\n" +
+  "  shift\n" +
+  "done\n" +
+  "script=$(python3 -c 'import base64,sys; print(base64.b64decode(sys.argv[1]).decode(\"utf-16-le\"), end=\"\")' \"$enc\")\n" +
+  "case \"$script\" in\n" +
+  "  *WindowsIdentity*)\n" +
+  "    printf 'False True S-1-5-21-100-200-300-1001\\n'\n" +
+  "    exit 0\n" +
+  "    ;;\n" +
+  "esac\n" +
+  "printf '%s' \"$script\" > '" + last_script + "'\n" +
+  "mode=$(cat '" + mode_file + "' 2>/dev/null)\n" +
+  "if [ \"$mode\" = \"install_ok\" ]; then\n" +
+  "  printf '1' > '" + state_file + "'\n" +
+  "  printf '0\\n'\n" +
+  "  exit 0\n" +
+  "elif [ \"$mode\" = \"uninstall_ok\" ]; then\n" +
+  "  printf '0' > '" + state_file + "'\n" +
+  "  printf '0\\n'\n" +
+  "  exit 0\n" +
+  "elif [ \"$mode\" = \"hang\" ]; then\n" +
+  "  printf '%s' \"$$\" > '" + hung_pid_file + "'\n" +
+  "  printf 'ready\\n' > '" + hung_fifo + "'\n" +
+  "  exec sleep 60\n" +
+  "fi\n" +
+  "printf '5\\n'\n"
+  ssr_write_exec(w, fake_ps, ps_sh)?
+
+  let old_sysroot = env_get(w, "SystemRoot")
+  let _ = setenv("SystemRoot".as_cstr(), sysroot.as_cstr(), 1)
+  let words = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let mut err_msg : Option[String] = None
+
+  // Part 1: Real ScreenService::run worker thread install & uninstall lifecycle.
+  let svc1 = host_connects::ScreenService::new()
+  let svc1_w = svc1.clone()
+  let dirty1 : Channel[Bool] = Channel::new(16)
+  svc1.notify_overview(dirty1)
+  let stop1 = host_runtime::CancelToken::new()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { (move svc1_w).run(w, stop1, app) })
+    // Wait for initial probe notification.
+    if dirty1.recv_timeout(5000L) is Ok(Some(true)) {
+      let v0 = svc1.view(true)
+      if !(base_codec::json_get(v0, "on") is Some(Bool(false))) || !(base_codec::json_get(v0, "canChange") is Some(Bool(true))) {
+        err_msg = Some("initial probe view mismatch: " + base_codec::json_stringify(v0))
+      } else {
+        // Install (on: true)
+        let r_on = svc1.request("{\"on\":true}", true, words)
+        if r_on.status != 200 || !r_on.body.contains("\"step\":\"asking\"") {
+          err_msg = Some("install request mismatch: " + r_on.status.to_string() + " " + r_on.body)
+        } else {
+          // Wait for asking notification + completion notification.
+          let _ = dirty1.recv_timeout(5000L)
+          let _ = dirty1.recv_timeout(5000L)
+          let v1 = svc1.view(true)
+          let script1 = fs_read(w, last_script).unwrap_or("")
+          if !(base_codec::json_get(v1, "on") is Some(Bool(true))) || !(base_codec::json_get(v1, "running") is Some(Bool(true))) {
+            err_msg = Some("install did not reach on=true running=true: " + base_codec::json_stringify(v1))
+          } else if !script1.contains("-Verb RunAs") || !script1.contains("'install', '--user-sid', 'S-1-5-21-100-200-300-1001'") {
+            err_msg = Some("install script mismatch: " + script1)
+          } else {
+            // Uninstall (on: false)
+            let _ = fs_write(w, mode_file, "uninstall_ok")
+            let r_off = svc1.request("{\"on\":false}", true, words)
+            if r_off.status != 200 || !r_off.body.contains("\"want\":false") {
+              err_msg = Some("uninstall request mismatch: " + r_off.status.to_string() + " " + r_off.body)
+            } else {
+              let _ = dirty1.recv_timeout(5000L)
+              let _ = dirty1.recv_timeout(5000L)
+              let v2 = svc1.view(true)
+              let script2 = fs_read(w, last_script).unwrap_or("")
+              if !(base_codec::json_get(v2, "on") is Some(Bool(false))) || base_codec::json_get(v2, "failed").is_some() {
+                err_msg = Some("uninstall did not reach on=false: " + base_codec::json_stringify(v2))
+              } else if !script2.contains("@('uninstall')") {
+                err_msg = Some("uninstall script mismatch: " + script2)
+              }
+            }
+          }
+        }
+      }
+    } else {
+      err_msg = Some("timed out waiting for initial ScreenService::run probe")
+    }
+    host_runtime::cancel(stop1)
+    svc1.close()
+  })
+
+  // Part 2: service_ps timeout kill (ASK_MS -> unanswered + child process killed).
+  if err_msg.is_none() {
+    let _ = fs_write(w, mode_file, "hang")
+    let _ = fs_write(w, state_file, "0")
+    let svc2 = host_connects::ScreenService::new()
+    let svc2_w = svc2.clone()
+    let dirty2 : Channel[Bool] = Channel::new(16)
+    svc2.notify_overview(dirty2)
+    let stop2 = host_runtime::CancelToken::new()
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { (move svc2_w).run(w, stop2, app, 300) })
+      if dirty2.recv_timeout(5000L) is Ok(Some(true)) {
+        let r_hang = svc2.request("{\"on\":true}", true, words)
+        if r_hang.status != 200 {
+          err_msg = Some("hang request status != 200: " + r_hang.status.to_string())
+        } else {
+          // Consume asking notification and wait for FIFO barrier proving child is running.
+          let _ = dirty2.recv_timeout(5000L)
+          let _ = fs_read(w, hung_fifo)
+          // Wait for timeout completion notification.
+          if dirty2.recv_timeout(5000L) is Ok(Some(true)) {
+            let vt = svc2.view(true)
+            if !(base_codec::json_get(vt, "failed") is Some(Str("unanswered"))) || !(base_codec::json_get(vt, "want") is Some(Bool(true))) || !(base_codec::json_get(vt, "on") is Some(Bool(false))) {
+              err_msg = Some("timeout view mismatch: " + base_codec::json_stringify(vt))
+            } else {
+              let pid_raw = fs_read(w, hung_pid_file).unwrap_or("").trim()
+              let pid = match base_codec::parse_int64_str(pid_raw) {
+                Some(p) => p.to_int()
+                None => 0
+              }
+              if pid <= 0 {
+                err_msg = Some("hung child pid missing: " + pid_raw)
+              } else if station_sys::proc_kill(pid, 0, false) == 0 {
+                let _ = station_sys::proc_kill(pid, 9, false)
+                err_msg = Some("service_ps timeout did not kill hung child pid " + pid.to_string())
+              }
+            }
+          } else {
+            err_msg = Some("timed out waiting for service_ps timeout completion")
+          }
+        }
+      } else {
+        err_msg = Some("timed out waiting for initial probe in timeout test")
+      }
+      host_runtime::cancel(stop2)
+      svc2.close()
+    })
+  }
+
+  match old_sysroot {
+    Some(v) => { let _ = setenv("SystemRoot".as_cstr(), v.as_cstr(), 1) }
+    None => { let _ = unsetenv("SystemRoot".as_cstr()) }
+  }
+  match err_msg {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
+fn ssr_http_send_hdrs(w : World, fd : Int, status : Int, extra_hdrs : String, body : String) -> Unit {
+  let reason = if status == 200 { "OK" } else if status == 400 { "Bad Request" } else { "Error" }
+  let resp = "HTTP/1.1 " + status.to_string() + " " + reason + "\r\nContent-Type: application/json\r\n" + extra_hdrs + "Content-Length: " + body.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+  let _ = tcp_write(w, fd, resp)
+}
+
+fn ssr_await_member_told(plane : host_mesh::PlaneInbox, want_tok : Int64) -> Option[(Int, String)] {
+  let deadline = clock_monotonic_us() + 5000000L
+  while clock_monotonic_us() < deadline {
+    match plane.input.recv_timeout(500L) {
+      Ok(Some(host_mesh::PlaneMessage::Told(tok, status, _, body))) if tok == want_tok => return Some((status, body))
+      Ok(Some(_)) => ()
+      _ => ()
+    }
+  }
+  None
+}
+
+fn ssr_seed_unprepared_legacy_edits(db_path : String, tid : Int64, count : Int) -> Result[Unit, String] {
+  let db = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err("attach for legacy edits: " + e.message)
+  }
+  let _ = db.exec("DROP TRIGGER IF EXISTS legacy_edit_before_insert; DROP TRIGGER IF EXISTS legacy_edit_before_insert_conflict; DROP TRIGGER IF EXISTS legacy_edit_before_update; DROP TRIGGER IF EXISTS legacy_edit_before_delete; DROP TABLE IF EXISTS legacy_edit_meta; DROP TABLE IF EXISTS legacy_edit_build; DROP TABLE IF EXISTS legacy_edit_dirty; DROP TABLE IF EXISTS legacy_edit_targets; DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target")
+  let base_n = match db.first("SELECT COALESCE(MAX(n),0) AS m FROM entries WHERE thread=?1", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "m") { Num(d, _) => d.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<(count + 1) {
+      let n = base_n + i.to_int64()
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,?2,'edit',?3,'person','p','other',?4)",
+        [sql_db::int64_to_json(tid), sql_db::int64_to_json(n), sql_db::int64_to_json(10000L + n), sql_db::int64_to_json(n)],
+      )?
+    }
+    Ok(())
+  })
+  let inst = station_store::install_legacy_edits(db, prefer_native=false)
+  db.close()
+  match inst {
+    Ok(_) => Ok(())
+    Err(e) => Err("install_legacy_edits: " + e.message)
+  }
+}
+
+// relay.test.ts:220-739:
+// Real host_sessions::run + loopback FakeSlack HTTP:
+//   - GET /threads/:id/relay: paginated users.conversations + channels:join open places
+//   - GET /threads/:id/relay/people: paginated conversations.members + users.list filtering bots/deleted & preserving aka/picture
+//   - POST /threads/:id/relay: refusal without join:true, auto-join with join:true, @name -> <@UID> resolution, no-`@` skip
+//   - Opening fold: background legacy-edit preparation, handover AFTER platform edit still recording into SQLite without duplicate edit,
+//     and handover BEFORE platform edit cancelling with 0 chat.update calls.
+fn test_slack_relay_and_handover_legacy_edits(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/relay-parity"
+  let s1_ws = data + "/sessions/chat/s1/workspace"
+  if !station_sys::mkdir_p(s1_ws) || !station_sys::mkdir_p(data + "/mesh") { return Err("mkdir relay-parity") }
+  if !station_sys::write_file_atomic(data + "/mesh/cloud.json", "{\"station\":\"st-here\",\"workspace\":\"ws1\"}".to_bytes()) { return Err("write relay cloud.json") }
+  let cfg_json =
+  "{\"lang\":\"en\",\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]," +
+  "\"connects\":[{\"id\":\"cl\",\"kind\":\"slack\",\"slack\":{\"botToken\":\"xoxb-relay\",\"appToken\":\"xapp-relay\",\"team\":{\"id\":\"T1\",\"name\":\"Acme\"}},\"bind\":{\"runtime\":\"claude\"}}]}"
+  if !station_sys::write_file_atomic(data + "/config.json", cfg_json.to_bytes()) { return Err("write relay config") }
+
+  let db_path = data + "/stillfail.db"
+  let st_init = match station_store::Store::open(db_path) { Ok(x) => x; Err(e) => return Err(e.message) }
+  let _ = st_init.db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','ember','thread','claude','cc',?1,'tok-relay',1,1)",
+    [base_codec::json_str(s1_ws)],
+  )
+  let chat_id = match st_init.db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('chat','CHAT','1700.1',1) RETURNING id", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  let _ = st_init.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','ember',1)", [sql_db::int64_to_json(chat_id)])
+  st_init.close()
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen relay") }
+  let port = tcp_local_port(w, lfd)
+  let origin = "http://127.0.0.1:" + port.to_string()
+  let old_slack_api = env_get(w, "STILLFAIL_SLACK_API")
+  let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), origin.as_cstr(), 1)
+
+  let members_calls = AtomicInt::new(0)
+  let users_calls = AtomicInt::new(0)
+  let update_calls = AtomicInt::new(0)
+  let post_seq = AtomicInt::new(0)
+  let drop_on_update = AtomicInt::new(0)
+  let drop_tid = Mutex::new(0L)
+  let joined_channels : Mutex[Array[String]] = Mutex::new([])
+  let posted_bodies : Mutex[Array[String]] = Mutex::new([])
+  let updated_bodies : Mutex[Array[String]] = Mutex::new([])
+  let done_flag = AtomicInt::new(0)
+  let stop_actor = host_runtime::CancelToken::new()
+  let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+  let scope_hdr = "X-OAuth-Scopes: chat:write,channels:join,channels:read,users:read\r\n"
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while done_flag.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        if done_flag.load() != 0 { tcp_close(w, cfd); break }
+        let (method, target, _, body) = w7b_http_read(w, cfd)
+        if method == "" { tcp_close(w, cfd); continue }
+        if target == "/users.conversations" {
+          if body.contains("cursor=n2") {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"channels\":[{\"id\":\"C3\",\"name\":\"ops\",\"is_private\":true}],\"response_metadata\":{\"next_cursor\":\"\"}}")
+          } else {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"channels\":[{\"id\":\"C1\",\"name\":\"cue-dev\"},{\"id\":\"\"}],\"response_metadata\":{\"next_cursor\":\"n2\"}}")
+          }
+        } else if target == "/conversations.list" {
+          ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"channels\":[{\"id\":\"C1\",\"name\":\"cue-dev\",\"is_member\":true},{\"id\":\"C9\",\"name\":\"general\",\"is_member\":false}],\"response_metadata\":{\"next_cursor\":\"\"}}")
+        } else if target == "/conversations.members" {
+          let _ = members_calls.fetch_add(1)
+          if body.contains("cursor=m2") {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"members\":[\"UBOT\",\"UOLD\",\"UZW\"],\"response_metadata\":{\"next_cursor\":\"\"}}")
+          } else {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"members\":[\"UANN\",\"UBO\"],\"response_metadata\":{\"next_cursor\":\"m2\"}}")
+          }
+        } else if target == "/users.list" {
+          let _ = users_calls.fetch_add(1)
+          if body.contains("cursor=u2") {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"members\":[{\"id\":\"UBO\",\"real_name\":\"Bo\",\"profile\":{\"display_name\":\"\",\"real_name\":\"Bo\"}},{\"id\":\"UBOT\",\"is_bot\":true,\"profile\":{\"real_name\":\"Bot\"}},{\"id\":\"UOLD\",\"deleted\":true,\"profile\":{\"real_name\":\"Old\"}}],\"response_metadata\":{\"next_cursor\":\"\"}}")
+          } else {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"members\":[{\"id\":\"UANN\",\"profile\":{\"display_name\":\"ann\",\"real_name\":\"Ann Lee\",\"image_72\":\"https://img/ann.png\"}},{\"id\":\"UZW\",\"profile\":{\"display_name\":\"zanwei.guo\",\"real_name\":\"Zanwei.Guo \"}},{\"id\":\"UOUT\",\"profile\":{\"real_name\":\"Not there\"}}],\"response_metadata\":{\"next_cursor\":\"u2\"}}")
+          }
+        } else if target == "/conversations.join" {
+          let j = joined_channels.lock()
+          j.push(body)
+          joined_channels.unlock()
+          ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"channel\":{\"id\":\"C9\"}}")
+        } else if target == "/auth.test" {
+          ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"url\":\"https://acme.slack.com/\",\"team\":\"Acme\",\"team_id\":\"T1\",\"user_id\":\"UBOT\"}")
+        } else if target == "/users.lookupByEmail" {
+          if body.contains("ada%40example.com") || body.contains("ada@example.com") {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"user\":{\"id\":\"UADA\"}}")
+          } else {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":false,\"error\":\"users_not_found\"}")
+          }
+        } else if target == "/chat.postMessage" {
+          let pb = posted_bodies.lock()
+          pb.push(body)
+          posted_bodies.unlock()
+          let seq = post_seq.fetch_add(1) + 1
+          ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true,\"ts\":\"1800.00000" + seq.to_string() + "\"}")
+        } else if target == "/chat.update" {
+          let _ = update_calls.fetch_add(1)
+          let ub = updated_bodies.lock()
+          ub.push(body)
+          updated_bodies.unlock()
+          if drop_on_update.load() == 1 {
+            drop_on_update.store(0)
+            host_runtime::cancel(stop_actor)
+            let tid_drop = ({ let v = drop_tid.lock(); drop_tid.unlock(); v })
+            match ssr_seed_unprepared_legacy_edits(db_path, tid_drop, 65) {
+              Ok(()) => ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true}")
+              Err(e) => ssr_http_send_hdrs(w, cfd, 500, scope_hdr, "{\"ok\":false,\"error\":\"" + e + "\"}")
+            }
+          } else {
+            ssr_http_send_hdrs(w, cfd, 200, scope_hdr, "{\"ok\":true}")
+          }
+          tcp_close(w, cfd)
+          continue
+        } else {
+          ssr_http_send_hdrs(w, cfd, 404, scope_hdr, "{\"ok\":false,\"error\":\"unknown\"}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let admin_box = match w7b_pub_box() { Ok(b) => b; Err(_) => return }
+    let events_box = match w7b_pub_box() { Ok(b) => b; Err(_) => return }
+    let req_box = match w7b_req_box() { Ok(b) => b; Err(_) => return }
+    let ready : Channel[Bool] = Channel::new(1)
+    let plane = host_mesh::PlaneInbox::new()
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop_actor
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c))
+    })
+
+    let res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      if ready.recv() != Some(true) { return Err("host_sessions::run not ready") }
+      let _ = req_box.send(host_sessions::Request::Serving)
+      host_sessions::wake()
+      let (mq_opt, _) = w7b_drain_plane_queues(w, plane)
+      let (mq, mq_wid) = match mq_opt { Some(pair) => pair; None => return Err("missing MemberQueue") }
+      let viewer = host_mesh::Viewer::{ sub: "u1", email: "ada@example.com", name: "Ada", role: "member", workspace: "ws1", device: "d1", home: true, lock_base: None, lock_proof: None }
+      let hdrs = "{\"stillfail-lang\":\"en\"}"
+      let mut next_tok = 200L
+      let ask_member = fn(method : String, path : String, body : String) -> Result[(Int, String), String] {
+        let tok = next_tok
+        next_tok += 1L
+        let ask = host_mesh::MemberAsk::new(viewer, method, path, hdrs, body, tok, plane)
+        let _ = mq.put(host_mesh::MemberNote::Asked(ask))
+        w7b_wake_mesh(mq_wid)
+        match ssr_await_member_told(plane, tok) {
+          Some(pair) => Ok(pair)
+          None => Err("member request timed out: " + method + " " + path)
+        }
+      }
+      let call_mcp = fn(args_json : String) -> Result[String, String] {
+        let rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"chat_post\",\"arguments\":" + args_json + "}}"
+        let ch : Channel[host_http::Reply] = Channel::new(1)
+        let _ = req_box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer tok-relay", rpc), host_http::Pending::waiting(ch)))
+        host_sessions::wake()
+        match ch.recv_timeout(8000L) {
+          Ok(Some(rep)) => Ok(rep.body)
+          _ => Err("mcp chat_post timed out")
+        }
+      }
+
+      // 1) GET /threads/:id/relay: paginated users.conversations + channels:join open places.
+      let (st1, b1) = ask_member("GET", "/threads/" + chat_id.to_string() + "/relay", "")?
+      if st1 != 200 || !b1.contains("\"cue-dev\"") || !b1.contains("\"ops\"") || !b1.contains("\"joins\":true") || !b1.contains("\"general\"") {
+        return Err("GET /relay mismatch (" + st1.to_string() + "): " + b1)
+      }
+
+      // 2) GET /threads/:id/relay/people: paginated conversations.members + users.list filtering bots/deleted.
+      let (st2, b2) = ask_member("GET", "/threads/" + chat_id.to_string() + "/relay/people?connect=cl&channel=C1", "")?
+      if st2 != 200 || !b2.contains("\"UANN\"") || !b2.contains("\"Ann Lee\"") || !b2.contains("https://img/ann.png") || !b2.contains("\"UBO\"") || !b2.contains("\"UZW\"") || b2.contains("UBOT") || b2.contains("UOLD") || b2.contains("UOUT") {
+        return Err("GET /relay/people mismatch (" + st2.to_string() + "): " + b2)
+      }
+      if members_calls.load() != 2 || users_calls.load() != 2 {
+        return Err("expected 2 paginated members + 2 users.list calls, got " + members_calls.load().to_string() + "/" + users_calls.load().to_string())
+      }
+
+      // 3) POST /threads/:id/relay to C9 WITHOUT join:true -> 400 refused, 0 conversations.join.
+      let (st3, b3) = ask_member("POST", "/threads/" + chat_id.to_string() + "/relay", "{\"connect\":\"cl\",\"channel\":\"C9\",\"note\":\"hi\"}")?
+      if st3 != 400 || !b3.contains("not in C9") {
+        return Err("expected 400 not in C9 without join:true, got " + st3.to_string() + ": " + b3)
+      }
+      let j0 = joined_channels.lock()
+      let jn0 = j0.length()
+      joined_channels.unlock()
+      if jn0 != 0 { return Err("conversations.join called without join:true") }
+
+      // 4) POST /threads/:id/relay to C9 WITH join:true and @Ann Lee / @Bo -> joins C9 and resolves <@UANN>/<@UBO>.
+      let (st4, b4) = ask_member("POST", "/threads/" + chat_id.to_string() + "/relay", "{\"connect\":\"cl\",\"channel\":\"C9\",\"join\":true,\"note\":\"@Ann Lee and @Bo, look\"}")?
+      if st4 != 200 || !b4.contains("\"place\":\"#general\"") {
+        return Err("POST /relay join:true mismatch (" + st4.to_string() + "): " + b4)
+      }
+      let j1 = joined_channels.lock()
+      let joined_c9 = j1.length() == 1 && j1[0].contains("channel=C9")
+      joined_channels.unlock()
+      if !joined_c9 { return Err("expected 1 conversations.join for C9") }
+      let pb1 = posted_bodies.lock()
+      let post_c9 = if pb1.length() > 0 { pb1[pb1.length() - 1] } else { "" }
+      posted_bodies.unlock()
+      if !post_c9.contains("UADA") || !post_c9.contains("UANN") || !post_c9.contains("UBO") {
+        return Err("C9 opening missing @mention resolution: " + post_c9)
+      }
+
+      // 5) POST /threads/:id/relay to C1 with NO `@` -> does NOT call conversations.members or users.list.
+      let mc_before = members_calls.load()
+      let uc_before = users_calls.load()
+      let (st5, b5) = ask_member("POST", "/threads/" + chat_id.to_string() + "/relay", "{\"connect\":\"cl\",\"channel\":\"C1\",\"note\":\"no mentions\"}")?
+      if st5 != 200 { return Err("POST /relay C1 failed: " + b5) }
+      if members_calls.load() != mc_before || users_calls.load() != uc_before {
+        return Err("conversations.members/users.list called when note had no @")
+      }
+      let c1_doc = match base_codec::json_parse(b5) { Ok(d) => d; Err(e) => return Err(e) }
+      let c1_tid = match base_codec::json_get(c1_doc, "thread") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+      let c1_to = match base_codec::json_get(c1_doc, "to") { Some(Str(s)) => s; _ => "" }
+      if c1_tid <= 0L || c1_to == "" { return Err("missing C1 relay thread/to: " + b5) }
+
+      // 6) Old-edit background worker preparation on C1 opening fold:
+      //    Drop entries_edits + insert 150 edits + install_legacy_edits(prefer_native=false) ->
+      //    MCP chat_post prepares legacy edits off actor, calls chat.update once, and persists edit in SQLite.
+      ssr_seed_unprepared_legacy_edits(db_path, c1_tid, 150)?
+      let r_fold1 = call_mcp("{\"to\":\"" + c1_to + "\",\"text\":\"Context\"}")?
+      if !r_fold1.contains("Posted to " + c1_to) || update_calls.load() != 1 {
+        return Err("C1 opening fold failed (" + update_calls.load().to_string() + " updates): " + r_fold1)
+      }
+      let chk1 = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+      let scanned1 = match chk1.first("SELECT scanned FROM legacy_edit_meta WHERE id=1", []) {
+        Ok(Some(r)) => match sql_db::row_val(r, "scanned") { Num(n, _) => n.to_int(); _ => 0 }
+        _ => 0
+      }
+      let folded_row1 = chk1.first("SELECT text FROM entries WHERE thread=?1 AND kind='edit' ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(c1_tid)])
+      chk1.close()
+      let folded_txt1 = match folded_row1 { Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(s) => s; _ => "" }; _ => "" }
+      if scanned1 != 1 || !folded_txt1.ends_with("\n\nContext") {
+        return Err("C1 fold did not prepare legacy edits or persist text: scanned=" + scanned1.to_string() + " text=" + folded_txt1)
+      }
+
+      // 7) Handover AFTER platform edit already succeeded (with new legacy edits arriving during chat.update):
+      //    Relay to C3, arm drop_on_update=1 (which drops entries_edits, inserts 65 edits, and cancels stop_actor during chat.update),
+      //    and verify MCP chat_post STILL records "\n\nAfterHandover" in SQLite with 0 duplicate chat.update calls!
+      let (st6, b6) = ask_member("POST", "/threads/" + chat_id.to_string() + "/relay", "{\"connect\":\"cl\",\"channel\":\"C3\",\"note\":\"\"}")?
+      if st6 != 200 { return Err("POST /relay C3 failed: " + b6) }
+      let c3_doc = match base_codec::json_parse(b6) { Ok(d) => d; Err(e) => return Err(e) }
+      let c3_tid = match base_codec::json_get(c3_doc, "thread") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+      let c3_to = match base_codec::json_get(c3_doc, "to") { Some(Str(s)) => s; _ => "" }
+      let _ = drop_tid.lock()
+      drop_tid.set(c3_tid)
+      drop_tid.unlock()
+      drop_on_update.store(1)
+      let r_fold2 = call_mcp("{\"to\":\"" + c3_to + "\",\"text\":\"AfterHandover\"}")?
+      if !r_fold2.contains("Posted to " + c3_to) || update_calls.load() != 2 {
+        return Err("C3 handover-after-edit fold failed (" + update_calls.load().to_string() + " updates): " + r_fold2)
+      }
+      let chk2 = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+      let scanned2 = match chk2.first("SELECT scanned FROM legacy_edit_meta WHERE id=1", []) {
+        Ok(Some(r)) => match sql_db::row_val(r, "scanned") { Num(n, _) => n.to_int(); _ => 0 }
+        _ => 0
+      }
+      let folded_row2 = chk2.first("SELECT text FROM entries WHERE thread=?1 AND kind='edit' ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(c3_tid)])
+      chk2.close()
+      let folded_txt2 = match folded_row2 { Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(s) => s; _ => "" }; _ => "" }
+      if scanned2 != 1 || !folded_txt2.ends_with("\n\nAfterHandover") {
+        return Err("C3 handover-after-edit text or legacy_edit_meta not recorded: scanned=" + scanned2.to_string() + " text=" + folded_txt2)
+      }
+      Ok(())
+    })()
+
+    host_runtime::cancel(stop_actor)
+    req_box.stop()
+    host_sessions::wake()
+    done_flag.store(1)
+    let wake_fd = tcp_connect(w, "127.0.0.1", port)
+    if wake_fd >= 0 { tcp_close(w, wake_fd) }
+    tcp_close(w, lfd)
+    let _ = outcome.send(res)
+  })
+  match old_slack_api {
+    Some(v) => { let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), v.as_cstr(), 1) }
+    None => { let _ = unsetenv("STILLFAIL_SLACK_API".as_cstr()) }
+  }
+  match outcome.try_recv() {
+    Ok(Some(r)) => r
+    _ => Err("relay parity scope produced no outcome")
+  }
+}
+
+fn test_screen_sim_relay_parity_e2e(w : World, base : String) -> Result[Unit, String] {
+  test_sim_debug_concurrent_start_while_stopping(w, base)?
+  test_screen_service_worker_and_timeout_kill(w, base)?
+  test_slack_relay_and_handover_legacy_edits(w, base)?
+  Ok(())
+}

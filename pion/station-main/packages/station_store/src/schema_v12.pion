@@ -1,0 +1,377 @@
+// In-place v12 -> v13 schema upgrade and archived-thread restoration
+// matching `station/src/store/store.ts` (`#upgradeFrom12`) and `station/src/store/archive.ts`.
+
+import "base_codec"
+import "sql_db"
+
+fn v12_normalize_author_kind(raw : String) -> Result[String, sql_db::SqlError] {
+  if raw == "person" || raw == "agent" {
+    Ok(raw)
+  } else if raw == "station" || raw == "ember" || raw == "stillfail" {
+    Ok("station")
+  } else {
+    Err(sql_db::sql_error(1, "unknown archived entry authorKind: " + raw))
+  }
+}
+
+fn v12_opt_json_text(obj : base_codec::Json, key : String) -> base_codec::Json {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Null) | None => base_codec::json_null()
+    Some(v) => base_codec::json_str(sql_db::stringify_json(v))
+  }
+}
+
+fn v12_opt_str_or_null(obj : base_codec::Json, key : String) -> base_codec::Json {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Str(s)) => base_codec::json_str(s)
+    _ => base_codec::json_null()
+  }
+}
+
+fn v12_opt_i64_or_null(obj : base_codec::Json, key : String) -> base_codec::Json {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Num(n, repr)) => {
+      let v = if repr != "" { sql_db::parse_int64_strict(repr).unwrap_or(n.to_int64()) } else { n.to_int64() }
+      sql_db::int64_to_json(v)
+    }
+    _ => base_codec::json_null()
+  }
+}
+
+fn v12_i64_field(obj : base_codec::Json, key : String, fallback : Int64) -> Int64 {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Num(n, repr)) => {
+      if repr != "" { sql_db::parse_int64_strict(repr).unwrap_or(n.to_int64()) } else { n.to_int64() }
+    }
+    _ => fallback
+  }
+}
+
+fn v12_validate_num(v : base_codec::Json, max_u32 : Bool) -> Option[base_codec::Json] {
+  match v {
+    base_codec::Json::Num(n, repr) => {
+      // Finite non-negative integer check matching JS `typeof v === "number" && Number.isInteger(v) && v >= 0`:
+      // accepts 23, 23.0, 2.3e1, and exact IEEE-754 integers >= 2^53 (e.g. 9223372036854775808);
+      // rejects NaN, +/-Infinity, negative numbers, fractional numbers (e.g. 23.5), and > 0xffffffff for u32.
+      if !(n == n && n - n == 0.0) || n < 0.0 {
+        return None
+      }
+      if n <= 9007199254740991.0 {
+        let i = n.to_int64()
+        if i.to_double() != n {
+          return None
+        }
+        if max_u32 && i > 4294967295L {
+          return None
+        }
+        Some(sql_db::int64_to_json(i))
+      } else {
+        if max_u32 {
+          return None
+        }
+        Some(base_codec::Json::Num(n, repr))
+      }
+    }
+    _ => None
+  }
+}
+
+fn v12_validate_attachment(a : base_codec::Json) -> Result[base_codec::Json, String] {
+  match a {
+    base_codec::Json::Obj(_) => ()
+    _ => return Err("invalid archived attachment: expected object")
+  }
+  let name = match base_codec::json_get(a, "name") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err("invalid archived attachment: missing string name")
+  }
+  let path = match base_codec::json_get(a, "path") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err("invalid archived attachment: missing string path")
+  }
+  let size = match base_codec::json_get(a, "size") {
+    Some(v) => match v12_validate_num(v, false) {
+      Some(j) => j
+      None => return Err("invalid archived attachment: invalid u64 size")
+    }
+    None => return Err("invalid archived attachment: missing size")
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("name", base_codec::json_str(name)),
+    ("path", base_codec::json_str(path)),
+    ("size", size),
+  ]
+  match base_codec::json_get(a, "width") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(v) => match v12_validate_num(v, true) {
+      Some(j) => fields.push(("width", j))
+      None => return Err("invalid archived attachment: invalid u32 width")
+    }
+  }
+  match base_codec::json_get(a, "height") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(v) => match v12_validate_num(v, true) {
+      Some(j) => fields.push(("height", j))
+      None => return Err("invalid archived attachment: invalid u32 height")
+    }
+  }
+  match base_codec::json_get(a, "thumbhash") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(base_codec::Json::Str(s)) => fields.push(("thumbhash", base_codec::json_str(s)))
+    Some(_) => return Err("invalid archived attachment: invalid thumbhash")
+  }
+  match base_codec::json_get(a, "duration") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(v) => match v12_validate_num(v, false) {
+      Some(j) => fields.push(("duration", j))
+      None => return Err("invalid archived attachment: invalid u64 duration")
+    }
+  }
+  match base_codec::json_get(a, "frames") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(v) => match v12_validate_num(v, true) {
+      Some(j) => fields.push(("frames", j))
+      None => return Err("invalid archived attachment: invalid u32 frames")
+    }
+  }
+  Ok(base_codec::json_obj(fields))
+}
+
+fn v12_validate_quote(q : base_codec::Json) -> Result[base_codec::Json, String] {
+  match q {
+    base_codec::Json::Obj(_) => ()
+    _ => return Err("invalid archived quote: expected object")
+  }
+  let author = match base_codec::json_get(q, "author") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err("invalid archived quote: missing string author")
+  }
+  let text = match base_codec::json_get(q, "text") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err("invalid archived quote: missing string text")
+  }
+  let comment = match base_codec::json_get(q, "comment") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err("invalid archived quote: missing string comment")
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("author", base_codec::json_str(author)),
+    ("text", base_codec::json_str(text)),
+    ("comment", base_codec::json_str(comment)),
+  ]
+  match base_codec::json_get(q, "ts") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(base_codec::Json::Str(s)) => fields.push(("ts", base_codec::json_str(s)))
+    Some(_) => return Err("invalid archived quote: invalid ts")
+  }
+  match base_codec::json_get(q, "role") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(base_codec::Json::Str(s)) => fields.push(("role", base_codec::json_str(s)))
+    Some(_) => return Err("invalid archived quote: invalid role")
+  }
+  match base_codec::json_get(q, "file") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(base_codec::Json::Str(s)) => fields.push(("file", base_codec::json_str(s)))
+    Some(_) => return Err("invalid archived quote: invalid file")
+  }
+  Ok(base_codec::json_obj(fields))
+}
+
+fn v12_validated_list_json(
+  obj : base_codec::Json,
+  key : String,
+  validate : (base_codec::Json) -> Result[base_codec::Json, String],
+) -> Result[base_codec::Json, String] {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Null) | None => Ok(base_codec::json_null())
+    Some(base_codec::Json::Arr(xs)) => {
+      if xs.length() == 0 {
+        return Ok(base_codec::json_null())
+      }
+      let out : Array[base_codec::Json] = []
+      for x in xs {
+        let valid = validate(x)?
+        out.push(valid)
+      }
+      Ok(base_codec::json_str(sql_db::stringify_json(base_codec::Json::Arr(out))))
+    }
+    Some(_) => Err("invalid archived " + key + ": expected array")
+  }
+}
+
+fn v12_has_old_options_card(obj : base_codec::Json) -> Bool {
+  match base_codec::json_get(obj, "card") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(card_obj) => {
+      let is_opt = match base_codec::json_get(card_obj, "type") {
+        Some(base_codec::Json::Str("options")) => true
+        _ => false
+      }
+      if is_opt {
+        return match base_codec::json_get(card_obj, "options") {
+          Some(base_codec::Json::Arr(_)) => true
+          _ => false
+        }
+      }
+      return false
+    }
+  }
+  match base_codec::json_get(obj, "options") {
+    Some(base_codec::Json::Arr(_)) => true
+    _ => false
+  }
+}
+
+/// Upgrade a v12 database's archived threads (`threads.archived_at IS NOT NULL`) back into `entries`
+/// without polluting `card_outcomes` history, and drop obsolete v12 schema objects (`threads_archived`, `items`).
+/// Each archive is read and validated strictly ONCE outside the write transaction (matching Node `store.ts`),
+/// then the exact validated rows are inserted inside the write transaction, and `remove_archive` runs only after commit.
+fn upgrade_from_v12(
+  db : sql_db::Db,
+  read_archive : Option[(Int64, (String) -> Result[Unit, String]) -> Result[Unit, String]],
+  remove_archive : Option[(Int64) -> Unit] = None,
+) -> Result[Int, sql_db::SqlError] {
+  let has_archived_at = has_column(db, "threads", "archived_at")?
+  let archived_ids : Array[Int64] = []
+  if has_archived_at {
+    let rows = db.all("SELECT id FROM threads WHERE archived_at IS NOT NULL ORDER BY id", [])?
+    for r in rows {
+      archived_ids.push(row_i64(r, "id", 0L))
+    }
+  }
+  if archived_ids.length() > 0 {
+    let reader = match read_archive {
+      Some(f) => f
+      None => return Err(sql_db::sql_error(1, "schema version 12 has archived threads requiring archive reader for version 13 migration"))
+    }
+    for tid in archived_ids {
+      // Single pass (outside write tx): read, decompress, validate every entry (including attachments/quotes),
+      // and collect the exact parameter rows to insert inside the write tx (zero TOCTOU).
+      let entries : Array[Array[base_codec::Json]] = []
+      let mut old_cards = false
+      let mut last_person : Option[Int64] = None
+      match reader(tid, fn(raw_line : String) -> Result[Unit, String] {
+        let trimmed = raw_line.trim()
+        if trimmed == "" {
+          return Ok(())
+        }
+        let obj = match base_codec::json_parse(trimmed) {
+          Ok(v) => v
+          Err(_) => return Err("invalid JSON line in v12 archive for thread " + tid.to_string())
+        }
+        let kind = match base_codec::json_get(obj, "kind") {
+          Some(base_codec::Json::Str(k)) if k == "message" || k == "edit" => k
+          _ => return Err("unknown archived entry kind")
+        }
+        let ak_raw = match base_codec::json_get(obj, "authorKind") {
+          Some(base_codec::Json::Str(s)) => s
+          _ => return Err("missing archived entry authorKind")
+        }
+        let ak = match v12_normalize_author_kind(ak_raw) {
+          Ok(v) => v
+          Err(e) => return Err(e.message)
+        }
+        let author = match base_codec::json_get(obj, "author") {
+          Some(base_codec::Json::Str(s)) => s
+          _ => return Err("missing archived entry author")
+        }
+        let attachments_json = v12_validated_list_json(obj, "attachments", v12_validate_attachment)?
+        let quotes_json = v12_validated_list_json(obj, "quotes", v12_validate_quote)?
+        let e_thread = v12_i64_field(obj, "thread", tid)
+        let e_n = v12_i64_field(obj, "n", 0L)
+        let e_at = v12_i64_field(obj, "at", 0L)
+        if kind == "message" && ak == "agent" && v12_has_old_options_card(obj) {
+          old_cards = true
+        }
+        if kind == "message" && ak == "person" {
+          last_person = match last_person {
+            Some(prev) => Some(if e_n > prev { e_n } else { prev })
+            None => Some(e_n)
+          }
+        }
+        entries.push([
+          sql_db::int64_to_json(e_thread),
+          sql_db::int64_to_json(e_n),
+          base_codec::json_str(kind),
+          v12_opt_i64_or_null(obj, "target"),
+          v12_opt_str_or_null(obj, "ts"),
+          base_codec::json_str(ak),
+          base_codec::json_str(author),
+          v12_opt_str_or_null(obj, "text"),
+          attachments_json,
+          quotes_json,
+          v12_opt_str_or_null(obj, "declared"),
+          v12_opt_str_or_null(obj, "client"),
+          v12_opt_str_or_null(obj, "profile"),
+          v12_opt_str_or_null(obj, "runtime"),
+          v12_opt_json_text(obj, "options"),
+          v12_opt_json_text(obj, "card"),
+          sql_db::int64_to_json(e_at),
+          v12_opt_json_text(obj, "agentIdentity"),
+          v12_opt_json_text(obj, "letter"),
+          v12_opt_json_text(obj, "change"),
+          v12_opt_json_text(obj, "noticeCode"),
+          v12_opt_json_text(obj, "proposal"),
+        ])
+        Ok(())
+      }) {
+        Ok(_) => ()
+        Err(msg) => return Err(sql_db::sql_error(1, "v12 archive read failed for thread " + tid.to_string() + ": " + msg))
+      }
+      // Write tx: insert the exact validated rows from the single read above.
+      with_write_tx(db, "st_v12_restore", fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let may_answer = match last_person {
+          Some(lp) => {
+            t.first(
+              "SELECT 1 FROM card_outcomes WHERE thread = ?1 AND n < ?2 LIMIT 1",
+              [sql_db::int64_to_json(tid), sql_db::int64_to_json(lp)],
+            )?.is_some()
+          }
+          None => false
+        }
+        let saved_triggers : Array[String] = []
+        if old_cards || may_answer {
+          let trows = t.all(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('card_outcomes_asked', 'card_outcomes_answered') ORDER BY name",
+            [],
+          )?
+          for tr in trows {
+            let name = row_str(tr, "name", "")
+            let sql = row_str(tr, "sql", "")
+            if (name == "card_outcomes_asked" && old_cards) || (name == "card_outcomes_answered" && may_answer) {
+              if sql != "" {
+                saved_triggers.push(sql)
+              }
+            }
+          }
+        }
+        if old_cards {
+          t.exec("DROP TRIGGER IF EXISTS card_outcomes_asked")?
+        }
+        if may_answer {
+          t.exec("DROP TRIGGER IF EXISTS card_outcomes_answered")?
+        }
+        for params in entries {
+          let _ = t.run(
+            "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, runtime, options, card, at, agent_identity, letter, change, notice, proposal) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            params,
+          )?
+        }
+        if entries.length() == 0 || old_cards || may_answer {
+          t.exec("CREATE TABLE IF NOT EXISTS card_outcomes_incomplete (id INTEGER PRIMARY KEY)")?
+        }
+        for sql in saved_triggers {
+          t.exec(sql)?
+        }
+        let _ = t.run("UPDATE threads SET archived_at = NULL WHERE id = ?1", [sql_db::int64_to_json(tid)])?
+        Ok(())
+      })?
+      match remove_archive {
+        Some(rm) => rm(tid)
+        None => ()
+      }
+    }
+  }
+  db.exec("DROP INDEX IF EXISTS threads_archived; DROP TABLE IF EXISTS items;")?
+  Ok(archived_ids.length())
+}

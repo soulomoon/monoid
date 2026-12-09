@@ -1,0 +1,633 @@
+// Station OTLP traces (station/src/mesh/traces.ts): W3C traceparent parsing, route ID redaction,
+// tail-sampling (failed / slowMs / alwaysKeep), batched OTLP JSON export with 1-retry / 4xx-drop / 10-min warn rate limit.
+import "base_codec"
+import "station_cloud"
+import "station_common"
+import "station_sys"
+
+extern "C" fn hn_http_full(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, status : Ptr, head_len : Ptr, body_out_len : Ptr) -> Ptr
+
+let TRACE_EXPORT_NS : Int64 = 3000000000L
+let TRACE_MAX_BUFFER : Int = 2000
+let TRACE_MAX_BATCH : Int = 500
+let TRACE_DROP_WARN_NS : Int64 = 600000000000L
+let g_trace_id_seq : AtomicInt = AtomicInt::new(1)
+
+struct TraceParent {
+  trace : String
+  span : String
+  sampled : Bool
+}
+
+pub struct TraceSpan {
+  parent : TraceParent
+  id : String
+  pub wall_ns : Int64
+  pub started_ns : Int64
+}
+
+enum TraceAttr {
+  StrAttr(String)
+  IntAttr(Int64)
+  DoubleAttr(Double)
+  BoolAttr(Bool)
+}
+
+pub struct TraceDropLog {
+  pub error : String
+  pub count : Int
+}
+
+fn hex_nibble(n : Int) -> String {
+  let d = n & 15
+  match d {
+    0 => "0"
+    1 => "1"
+    2 => "2"
+    3 => "3"
+    4 => "4"
+    5 => "5"
+    6 => "6"
+    7 => "7"
+    8 => "8"
+    9 => "9"
+    10 => "a"
+    11 => "b"
+    12 => "c"
+    13 => "d"
+    14 => "e"
+    _ => "f"
+  }
+}
+
+fn trace_unique_hex(num_bytes : Int) -> String {
+  match station_sys::random_hex(num_bytes) {
+    Ok(h) if h.length() == num_bytes * 2 && !is_all_zeros(h) => station_common::ascii_lower(h)
+    _ => {
+      let seq = g_trace_id_seq.fetch_add(1).to_int64()
+      let mut state = (clock_monotonic_us() ^ (seq * 0x9E3779B97F4A7C15L)) | 1L
+      let sb = StringBuilder()
+      for _ in 0..<(num_bytes * 2) {
+        state = state ^ (state << 13)
+        state = state ^ ((state >> 7) & 0x01FFFFFFFFFFFFFFL)
+        state = state ^ (state << 17)
+        sb.write_string(hex_nibble((state & 15L).to_int()))
+      }
+      let out = sb.to_string()
+      if is_all_zeros(out) { "1" + out.slice(1, out.length()) } else { out }
+    }
+  }
+}
+
+fn is_hex_str(s : String, want_len : Int) -> Bool {
+  if s.length() != want_len { return false }
+  for i in 0..<s.length() {
+    let c = s[i]
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+    if !ok { return false }
+  }
+  true
+}
+
+fn is_all_zeros(s : String) -> Bool {
+  for i in 0..<s.length() {
+    if s[i] != 48 { return false }
+  }
+  true
+}
+
+fn parse_hex_byte(s : String) -> Int {
+  let mut acc = 0
+  for i in 0..<s.length() {
+    let c = s[i]
+    let d = if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else { c - 87 }
+    acc = (acc << 4) | d
+  }
+  acc
+}
+
+/// Parses a W3C `traceparent` header (`00-<trace>-<span>-<flags>`); returns None on any invalid value.
+fn parse_parent(header : String) -> Option[TraceParent] {
+  let trimmed = header.trim()
+  let parts : Array[String] = []
+  for p in trimmed.split("-") { parts.push(p) }
+  if parts.length() != 4 { return None }
+  let version = parts[0]
+  let trace = parts[1]
+  let span = parts[2]
+  let flags = parts[3]
+  if !is_hex_str(version, 2) || station_common::ascii_lower(version) == "ff" { return None }
+  if !is_hex_str(flags, 2) { return None }
+  if !is_hex_str(trace, 32) || is_all_zeros(trace) { return None }
+  if !is_hex_str(span, 16) || is_all_zeros(span) { return None }
+  Some(TraceParent::{
+    trace: station_common::ascii_lower(trace),
+    span: station_common::ascii_lower(span),
+    sampled: (parse_hex_byte(flags) & 1) == 1,
+  })
+}
+
+fn is_route_collection(seg : String) -> Bool {
+  seg == "sessions" || seg == "threads" || seg == "connects" || seg == "profiles" ||
+  seg == "logins" || seg == "workspaces" || seg == "stations" || seg == "members" ||
+  seg == "enrollments" || seg == "accounts"
+}
+
+fn is_plain_route_word(seg : String) -> Bool {
+  if seg == "" || seg.length() > 24 { return false }
+  let mut has_alpha = false
+  for i in 0..<seg.length() {
+    let c = seg[i]
+    if c >= 97 && c <= 122 { has_alpha = true }
+    else if (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45 { () }
+    else { return false }
+  }
+  has_alpha
+}
+
+/// Strips query/fragment and replaces collection IDs and non-word segments with `:id`.
+fn trace_route(path : String) -> String {
+  let mut base = path
+  let q = base.index_of("?")
+  if q >= 0 { base = base.slice(0, q) }
+  let h = base.index_of("#")
+  if h >= 0 { base = base.slice(0, h) }
+  let out : Array[String] = []
+  let mut after_collection = false
+  for seg in base.split("/") {
+    let word = is_plain_route_word(seg)
+    let is_id = seg != "" && (after_collection || !word)
+    after_collection = !is_id && is_route_collection(seg)
+    out.push(if is_id { ":id" } else { seg })
+  }
+  out.join("/")
+}
+
+fn otlp_attr(key : String, attr : TraceAttr) -> base_codec::Json {
+  let v = match attr {
+    BoolAttr(b) => base_codec::json_obj([("boolValue", base_codec::json_bool(b))])
+    IntAttr(n) => base_codec::json_obj([("intValue", base_codec::json_str(n.to_string()))])
+    DoubleAttr(d) => base_codec::json_obj([("doubleValue", base_codec::json_num(d))])
+    StrAttr(s) => base_codec::json_obj([("stringValue", base_codec::json_str(s))])
+  }
+  base_codec::json_obj([("key", base_codec::json_str(key)), ("value", v)])
+}
+
+/// Formats a batch of spans as OTLP JSON for `station`, omitting resource pairs with empty key or value.
+fn otlp_body(station : String, spans : Array[base_codec::Json], resource : Array[(String, String)] = []) -> String {
+  let attrs : Array[base_codec::Json] = [
+    otlp_attr("service.name", StrAttr("stillfail-mesh")),
+    otlp_attr("stillfail.station", StrAttr(station)),
+  ]
+  for pair in resource {
+    if pair.0 != "" && pair.1 != "" {
+      attrs.push(otlp_attr(pair.0, StrAttr(pair.1)))
+    }
+  }
+  let scope_span = base_codec::json_obj([
+    ("scope", base_codec::json_obj([("name", base_codec::json_str("stillfail-mesh"))])),
+    ("spans", base_codec::json_arr(spans)),
+  ])
+  let res_span = base_codec::json_obj([
+    ("resource", base_codec::json_obj([("attributes", base_codec::json_arr(attrs))])),
+    ("scopeSpans", base_codec::json_arr([scope_span])),
+  ])
+  base_codec::json_stringify(base_codec::json_obj([("resourceSpans", base_codec::json_arr([res_span]))]))
+}
+
+pub struct Traces {
+  pub enabled : Bool
+  pub tail_only : Bool
+  pub slow_ms : Int
+  pub spans : Array[base_codec::Json]
+  mut armed_at_ns : Option[Int64]
+  mut retrying : Bool
+  mut dropped_at_ns : Option[Int64]
+  mut closed : Bool
+  mut sink : Option[(Array[base_codec::Json]) -> Result[Unit, String]]
+  mono_ns : () -> Int64
+  wall_ms : () -> Int64
+  on_drop : (TraceDropLog) -> Unit
+}
+
+pub fn Traces::new(
+  enabled : Bool,
+  tail_only : Bool = false,
+  slow_ms : Int = 1000,
+  mono_ns : () -> Int64 = fn() -> Int64 { clock_monotonic_us() * 1000L },
+  wall_ms : () -> Int64 = fn() -> Int64 { 0L },
+  on_drop : (TraceDropLog) -> Unit = fn(_d : TraceDropLog) -> Unit { () },
+) -> Traces {
+  Traces::{
+    enabled,
+    tail_only,
+    slow_ms,
+    spans: [],
+    armed_at_ns: None,
+    retrying: false,
+    dropped_at_ns: None,
+    closed: false,
+    sink: None,
+    mono_ns,
+    wall_ms,
+    on_drop,
+  }
+}
+
+pub fn Traces::close(self : Traces) -> Unit {
+  self.closed = true
+  self.armed_at_ns = None
+}
+
+pub fn Traces::export_to(self : Traces, sink : (Array[base_codec::Json]) -> Result[Unit, String]) -> Unit {
+  self.sink = Some(sink)
+}
+
+fn Traces::start(self : Traces, parent : Option[TraceParent]) -> Option[TraceSpan] {
+  if !self.enabled { return None }
+  match parent {
+    Some(p) if p.sampled => {
+      let id = trace_unique_hex(8)
+      Some(TraceSpan::{ parent: p, id, wall_ns: (self.wall_ms)() * 1000000L, started_ns: (self.mono_ns)() })
+    }
+    _ => None
+  }
+}
+
+pub fn Traces::start_root(self : Traces) -> Option[TraceSpan] {
+  if !self.enabled { return None }
+  let trace = trace_unique_hex(16)
+  let id = trace_unique_hex(8)
+  Some(TraceSpan::{
+    parent: TraceParent::{ trace, span: "", sampled: true },
+    id,
+    wall_ns: (self.wall_ms)() * 1000000L,
+    started_ns: (self.mono_ns)(),
+  })
+}
+
+fn trace_parent_header(span : TraceSpan) -> String {
+  "00-" + span.parent.trace + "-" + span.id + "-01"
+}
+
+fn Traces::arm(self : Traces) -> Unit {
+  if self.armed_at_ns.is_none() && !self.closed {
+    self.armed_at_ns = Some((self.mono_ns)() + TRACE_EXPORT_NS)
+  }
+}
+
+pub fn Traces::push_span(self : Traces, span : base_codec::Json) -> Unit {
+  if !self.enabled { return }
+  if self.spans.length() < TRACE_MAX_BUFFER {
+    self.spans.push(span)
+  }
+  self.arm()
+}
+
+/// Ends a server span (`kind: 2`).
+fn Traces::end(self : Traces, span : TraceSpan, name : String, attributes : Array[(String, TraceAttr)], failed : Bool) -> Unit {
+  let end_ns = span.wall_ns + ((self.mono_ns)() - span.started_ns)
+  if self.tail_only && !failed && end_ns - span.wall_ns < self.slow_ms.to_int64() * 1000000L { return }
+  let attrs : Array[base_codec::Json] = []
+  for kv in attributes { attrs.push(otlp_attr(kv.0, kv.1)) }
+  let rec = base_codec::json_obj([
+    ("traceId", base_codec::json_str(span.parent.trace)),
+    ("spanId", base_codec::json_str(span.id)),
+    ("parentSpanId", base_codec::json_str(span.parent.span)),
+    ("name", base_codec::json_str(name)),
+    ("kind", base_codec::json_int(2)),
+    ("startTimeUnixNano", base_codec::json_str(span.wall_ns.to_string())),
+    ("endTimeUnixNano", base_codec::json_str(end_ns.to_string())),
+    ("attributes", base_codec::json_arr(attrs)),
+    ("status", base_codec::json_obj([("code", base_codec::json_int(if failed { 2 } else { 1 }))])),
+  ])
+  self.push_span(rec)
+}
+
+/// Records an internal span (`kind: 1`), omitting `parentSpanId` when empty.
+fn Traces::record_internal(
+  self : Traces,
+  start_wall_ns : Int64,
+  end_wall_ns : Int64,
+  name : String,
+  attributes : Array[(String, TraceAttr)],
+  failed : Bool,
+  always_keep : Bool = false,
+  slow_ms : Int = -1,
+  trace_id : String = "",
+  span_id : String = "",
+  parent_span_id : String = "",
+) -> Unit {
+  if !self.enabled { return }
+  let threshold_ms = if slow_ms >= 0 { slow_ms } else { self.slow_ms }
+  if self.tail_only && !always_keep && !failed && end_wall_ns - start_wall_ns < threshold_ms.to_int64() * 1000000L {
+    return
+  }
+  let tid = if trace_id != "" { trace_id } else { trace_unique_hex(16) }
+  let sid = if span_id != "" { span_id } else { trace_unique_hex(8) }
+  let attrs : Array[base_codec::Json] = []
+  for kv in attributes { attrs.push(otlp_attr(kv.0, kv.1)) }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("traceId", base_codec::json_str(tid)),
+    ("spanId", base_codec::json_str(sid)),
+  ]
+  if parent_span_id != "" {
+    fields.push(("parentSpanId", base_codec::json_str(parent_span_id)))
+  }
+  fields.push(("name", base_codec::json_str(name)))
+  fields.push(("kind", base_codec::json_int(1)))
+  fields.push(("startTimeUnixNano", base_codec::json_str(start_wall_ns.to_string())))
+  fields.push(("endTimeUnixNano", base_codec::json_str(end_wall_ns.to_string())))
+  fields.push(("attributes", base_codec::json_arr(attrs)))
+  fields.push(("status", base_codec::json_obj([("code", base_codec::json_int(if failed { 2 } else { 1 }))])))
+  self.push_span(base_codec::json_obj(fields))
+}
+
+/// Ends an internal span (`kind: 1`), omitting `parentSpanId` for root spans.
+fn Traces::end_internal(
+  self : Traces,
+  span : TraceSpan,
+  name : String,
+  attributes : Array[(String, TraceAttr)],
+  failed : Bool,
+  always_keep : Bool = false,
+  slow_ms : Int = -1,
+  end_mono_ns : Option[Int64] = None,
+) -> Unit {
+  let finished = match end_mono_ns { Some(t) => t; None => (self.mono_ns)() }
+  let elapsed = if finished > span.started_ns { finished - span.started_ns } else { 0L }
+  let end_ns = span.wall_ns + elapsed
+  self.record_internal(
+    span.wall_ns,
+    end_ns,
+    name,
+    attributes,
+    failed,
+    always_keep=always_keep,
+    slow_ms=slow_ms,
+    trace_id=span.parent.trace,
+    span_id=span.id,
+    parent_span_id=span.parent.span,
+  )
+}
+
+/// Returns milliseconds until the armed 3s batch deadline, or `-1` when not armed or closed.
+pub fn Traces::next_flush_delay_ms(self : Traces) -> Int64 {
+  if self.closed { return -1L }
+  match self.armed_at_ns {
+    None => -1L
+    Some(due) => {
+      let rem_ns = due - (self.mono_ns)()
+      if rem_ns <= 0L { 0L } else { (rem_ns + 999999L) / 1000000L }
+    }
+  }
+}
+
+/// Flushes queued spans when the 3-second batch deadline has elapsed.
+pub fn Traces::flush_if_due(self : Traces) -> Bool {
+  match self.armed_at_ns {
+    Some(due) if !self.closed && (self.mono_ns)() >= due => {
+      self.flush()
+      true
+    }
+    _ => false
+  }
+}
+
+/// Flushes queued spans to the configured sink with 1 retry on transient error, immediate drop on 4xx, and 10-min drop-warn rate limit.
+pub fn Traces::flush(self : Traces) -> Unit {
+  self.armed_at_ns = None
+  while self.spans.length() > 0 {
+    let take = if self.spans.length() < TRACE_MAX_BATCH { self.spans.length() } else { TRACE_MAX_BATCH }
+    let batch : Array[base_codec::Json] = []
+    for i in 0..<take { batch.push(self.spans[i]) }
+    let rest : Array[base_codec::Json] = []
+    for i in take..<self.spans.length() { rest.push(self.spans[i]) }
+    self.spans.clear()
+    for r in rest { self.spans.push(r) }
+    let sink = match self.sink {
+      Some(s) => s
+      None => continue
+    }
+    match sink(batch) {
+      Ok(_) => self.retrying = false
+      Err(message) => {
+        if !self.retrying && !message.contains("answered 4") {
+          let kept : Array[base_codec::Json] = []
+          for b in batch {
+            if kept.length() < TRACE_MAX_BUFFER { kept.push(b) }
+          }
+          for r in self.spans {
+            if kept.length() < TRACE_MAX_BUFFER { kept.push(r) }
+          }
+          self.spans.clear()
+          for k in kept { self.spans.push(k) }
+          self.retrying = true
+          break
+        }
+        self.retrying = false
+        let now = (self.mono_ns)()
+        let should_warn = match self.dropped_at_ns {
+          None => true
+          Some(prev) => now - prev >= TRACE_DROP_WARN_NS
+        }
+        if should_warn {
+          self.dropped_at_ns = Some(now)
+          (self.on_drop)(TraceDropLog::{ error: message, count: batch.length() })
+        }
+        break
+      }
+    }
+  }
+  if self.spans.length() > 0 {
+    self.arm()
+  }
+}
+
+fn post_cloud_traces_with(
+  data : String,
+  spans_json : String,
+  version : String,
+  now_ms : Int64,
+  send : (String, String, String) -> Result[Int, String],
+) -> Result[Unit, String] {
+  let cloud_raw = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => b.to_string()
+    Err(_) => return Ok(())
+  }
+  let cloud_doc = match base_codec::json_parse(cloud_raw) {
+    Ok(v) => v
+    Err(_) => return Ok(())
+  }
+  let prov_raw = match base_codec::json_get(cloud_doc, "provider") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+  let spec = station_cloud::spec_of(station_cloud::provider_of(prov_raw))
+  let tele = match spec.telemetry {
+    Some(t) => t
+    None => return Ok(())
+  }
+  let station = match base_codec::json_get(cloud_doc, "station") {
+    Some(Str(s)) if s != "" => s
+    _ => return Ok(())
+  }
+  let origin = match base_codec::json_get(cloud_doc, "origin") {
+    Some(Str(s)) if s != "" => s
+    _ => return Ok(())
+  }
+  let secret_raw = match station_sys::read_file_strict(data + "/mesh/secret.key") {
+    Ok(b) => b
+    Err(_) => return Ok(())
+  }
+  let key = match station_cloud::StationKey::from_seed(secret_raw) {
+    Ok(k) => k
+    Err(_) => return Ok(())
+  }
+  let batch = match base_codec::json_parse(spans_json) {
+    Ok(Arr(items)) => items
+    _ => return Ok(())
+  }
+  if batch.length() == 0 { return Ok(()) }
+  let body = otlp_body(station, batch, [("service.version", version), ("os.type", station_sys::os_name())])
+  let ts = now_ms / 1000L
+  let prefix = if tele.prefixes.length() > 0 { tele.prefixes[0] } else { "stillfail" }
+  let target_origin = match spec.provider {
+    station_cloud::Provider::Stillfail => station_cloud::telemetry_origin(origin)
+    _ => {
+      let mut trimmed = origin
+      while trimmed.length() > 0 && trimmed[trimmed.length() - 1] == 47 {
+        trimmed = trimmed.slice(0, trimmed.length() - 1)
+      }
+      trimmed
+    }
+  }
+  let hdrs = match station_cloud::signed_post_headers(target_origin, station, prefix + "-station-telemetry-v1", body, ts, key) {
+    Ok(h) => h
+    Err(e) => return Err(e)
+  }
+  let sb = StringBuilder()
+  for kv in hdrs {
+    sb.write_string(kv.0 + ": " + kv.1 + "\n")
+  }
+  let url = target_origin + tele.path
+  match send(url, sb.to_string(), body) {
+    Ok(status) if status >= 200 && status < 300 => Ok(())
+    Ok(status) => Err(spec.name + " answered " + status.to_string())
+    Err(e) => Err(e)
+  }
+}
+
+/// Posts a JSON array of OTLP spans to the enrolled control plane's configured telemetry endpoint
+/// signed with the station key (matching `station/src/cloud/plane.ts:70-120`).
+/// Returns `Ok(())` with zero HTTP requests when not enrolled or when the provider disables telemetry (e.g. Comma).
+pub fn post_cloud_traces_json(data : String, spans_json : String, version : String, now_ms : Int64) -> Result[Unit, String] {
+  post_cloud_traces_with(data, spans_json, version, now_ms, fn(url : String, headers : String, body : String) -> Result[Int, String] {
+    let payload = body.to_bytes()
+    let out = ptr_alloc(12L)
+    let raw = hn_http_full("POST".as_cstr(), url.as_cstr(), headers.as_cstr(), bytes_data_ptr(payload), payload.length(), -1, 5000, 16384, out, ptr_offset(out, 4L), ptr_offset(out, 8L))
+    let _ = payload.length()
+    if ptr_is_null(raw) {
+      ptr_free(out)
+      return Err("still.fail cloud unreachable")
+    }
+    let status = ptr_read_i32(out, 0L)
+    ptr_free(out)
+    ptr_free(raw)
+    Ok(status)
+  })
+}
+
+/// Records an internal span payload emitted by `--sessions` (`told("trace", [payload])`), omitting null attributes.
+fn record_trace_payload(traces : Option[Traces], payload : base_codec::Json) -> Unit {
+  let tr = match traces {
+    Some(t) if t.enabled => t
+    _ => return
+  }
+  let name = match base_codec::json_get(payload, "name") {
+    Some(Str(s)) if s != "" => s
+    _ => return
+  }
+  let start_ms = match base_codec::json_get(payload, "startMs") {
+    Some(Num(n, _)) if n.is_finite() => n.to_int64()
+    _ => (tr.wall_ms)()
+  }
+  let raw_end_ms = match base_codec::json_get(payload, "endMs") {
+    Some(Num(n, _)) if n.is_finite() => n.to_int64()
+    _ => start_ms
+  }
+  let end_ms = if raw_end_ms < start_ms { start_ms } else { raw_end_ms }
+  let attrs : Array[(String, TraceAttr)] = []
+  match base_codec::json_get(payload, "attributes") {
+    Some(Obj(fs)) => {
+      for kv in fs {
+        match kv.1 {
+          Null => ()
+          Bool(b) => attrs.push((kv.0, BoolAttr(b)))
+          Str(s) => attrs.push((kv.0, StrAttr(s)))
+          Num(n, raw) => {
+            if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+              attrs.push((kv.0, DoubleAttr(n)))
+            } else {
+              attrs.push((kv.0, IntAttr(n.to_int64())))
+            }
+          }
+          other => attrs.push((kv.0, StrAttr(base_codec::json_stringify(other))))
+        }
+      }
+    }
+    _ => ()
+  }
+  let failed = base_codec::json_get(payload, "failed") is Some(Bool(true))
+  let always_keep = base_codec::json_get(payload, "alwaysKeep") is Some(Bool(true))
+  let slow_ms = match base_codec::json_get(payload, "slowMs") {
+    Some(Num(n, _)) if n.is_finite() => n.to_int()
+    _ => -1
+  }
+  tr.record_internal(start_ms * 1000000L, end_ms * 1000000L, name, attrs, failed, always_keep=always_keep, slow_ms=slow_ms)
+}
+
+/// Records an `mcp.tool` span from explicit timing metadata (used for map-less async observer completions).
+pub fn record_mcp_tool_span_timing(
+  traces : Option[Traces],
+  tool_name : String,
+  runtime : String,
+  start_wall_ns : Int64,
+  start_mono_ns : Int64,
+  finished_mono_ns : Int64,
+  is_error : Bool,
+) -> Unit {
+  match traces {
+    Some(tr) => {
+      let attrs : Array[(String, TraceAttr)] = [
+        ("stillfail.tool", StrAttr(tool_name)),
+        ("stillfail.runtime", StrAttr(runtime)),
+      ]
+      if is_error {
+        attrs.push(("error.type", StrAttr("error")))
+      }
+      let elapsed = if finished_mono_ns > start_mono_ns { finished_mono_ns - start_mono_ns } else { 0L }
+      tr.record_internal(start_wall_ns, start_wall_ns + elapsed, "mcp.tool", attrs, is_error, always_keep=false, slow_ms=500)
+    }
+    None => ()
+  }
+}
+
+/// Records an `mcp.tool` span with tool name, runtime, and optional `error.type` — never leaking session keys, arguments, or error paths.
+pub fn record_mcp_tool_span(traces : Option[Traces], span : Option[TraceSpan], tool_name : String, runtime : String, is_error : Bool) -> Unit {
+  match (traces, span) {
+    (Some(tr), Some(sp)) => {
+      let attrs : Array[(String, TraceAttr)] = [
+        ("stillfail.tool", StrAttr(tool_name)),
+        ("stillfail.runtime", StrAttr(runtime)),
+      ]
+      if is_error {
+        attrs.push(("error.type", StrAttr("error")))
+      }
+      tr.end_internal(sp, "mcp.tool", attrs, is_error, always_keep=false, slow_ms=500)
+    }
+    _ => ()
+  }
+}

@@ -1,0 +1,324 @@
+// What a workspace's plugins said of its stations and accounts for the scheduler (`EmitSchedSignal`), kept in this
+// process alone: never written to disk, synced to another station or handed to `cloud/`. A signal is a soft taint
+// (`PreferNoSchedule`, which `sched_core` scores down and never filters out) on `station:<id>` or `account:<profile
+// id>` with a finite life, so no plugin can take every candidate away or keep one down past its TTL; what holds a
+// placement for good is the policy's alone.
+//
+// It is written by a plugin's tool call or event hook (`Run::perform_all`, a wait pool's thread) under the grant
+// `sched.signal` and the manifest's own prefix (`plugin.<id>/`), bounded per run, per plugin, per plugin and target,
+// per target, per workspace and in all, each value cut to `MAX_SIGNAL_VALUE`. It is read, in memory and in a fixed
+// order, only by a live decision (the stations' world as they are now), never one over a world a member gave:
+// `/scheduling/explain` and `/simulate` with a `world` give the same bytes everywhere. A plugin's signals go as soon
+// as it stops running here (uninstalled, disabled, quarantined, no longer approved, no longer granted `sched.signal`,
+// the station no full station of the workspace any more: `settle_signals_at`, after every change of the registry, of
+// `local-state.json` or of the rosters), and the workspace's gate then says which plugins may signal: a signal of
+// another, even one a call still under way asks for after, is refused, and none is read. Every read takes only what
+// lives now. A workspace never settled has no gate yet: what a usable plugin's run signals is kept until it is.
+
+import "plugin_registry" as reg
+import "plugin_proto" as proto
+
+/// The longest a signal may ask to live (the protocol allows 7 days): one asking longer is refused.
+pub let HOST_MAX_SIGNAL_TTL_MS : Int64 = 3600000L
+pub let MAX_SIGNAL_EMITS_PER_RUN : Int = 16
+pub let MAX_SIGNALS_PER_PLUGIN : Int = 32
+pub let MAX_SIGNALS_PER_PLUGIN_TARGET : Int = 4
+pub let MAX_SIGNALS_PER_TARGET : Int = 16
+pub let MAX_SIGNALS_PER_WS : Int = 256
+pub let MAX_SIGNALS_GLOBAL : Int = 1024
+/// Most bytes of a signal's value taken (the protocol allows 1024): a target's taints stay far below a hook's wire.
+pub let MAX_SIGNAL_VALUE : Int = 256
+let MAX_SIGNAL_TARGET_ID : Int = 128
+
+/// One live signal as a decision reads it: `target` as the plugin named it (`station:<id>`, `account:<id>`).
+pub struct SoftTaint {
+  pub target : String
+  pub plugin : String
+  pub key : String
+  pub value : String
+  pub expires_at_ms : Int64
+}
+
+pub struct Held {
+  ws : String
+  t : SoftTaint
+}
+
+pub struct SignalStore {
+  // (by workspace, the plugins that may signal as it was last settled; locked before `held` wherever both are)
+  gates : Mutex[Map[String, Array[String]]]
+  held : Mutex[Array[Held]]
+}
+
+pub fn SignalStore::new() -> SignalStore {
+  SignalStore::{ gates: Mutex::new(Map::new()), held: Mutex::new([]) }
+}
+
+fn may_signal(g : Map[String, Array[String]], ws : String, plugin : String) -> Bool {
+  match g.get(ws) {
+    Some(ids) => ids.contains(plugin)
+    None => true
+  }
+}
+
+/// Whether `target` is `station:<id>` or `account:<id>`, the id 1..128 printable ASCII bytes but `*`.
+pub fn signal_target_ok(target : String) -> Bool {
+  let id = if target.starts_with("station:") {
+    target.slice(8, target.length())
+  } else if target.starts_with("account:") {
+    target.slice(8, target.length())
+  } else {
+    return false
+  }
+  if id.length() == 0 || id.length() > MAX_SIGNAL_TARGET_ID {
+    return false
+  }
+  for i in 0..<id.length() {
+    let c = id.code_unit_at(i)
+    if c <= 32 || c >= 127 || c == 42 {
+      return false
+    }
+  }
+  true
+}
+
+fn quota(what : String) -> proto::PolicyError {
+  proto::policy_err("signal_quota", "too many schedule signals " + what)
+}
+
+/// Keeps plugin `plugin`'s signal of workspace `ws` for `ttl_ms` from `now_ms` (the same target and key again replaces
+/// it), or why not.
+pub fn SignalStore::put(self : SignalStore, ws : String, plugin : String, target : String, key : String, value : String, ttl_ms : Int64, now_ms : Int64) -> Result[Unit, proto::PolicyError] {
+  let prefix = "plugin." + plugin + "/"
+  if !key.starts_with(prefix) || key.length() <= prefix.length() || key.to_bytes().length() > 256 {
+    return Err(proto::policy_err("signal_namespace", "signal keys are `" + prefix + "<name>`, 256 bytes at most"))
+  }
+  if !signal_target_ok(target) {
+    return Err(proto::policy_err("signal_target", "a signal's target is `station:<id>` or `account:<profile id>`"))
+  }
+  if value.to_bytes().length() > MAX_SIGNAL_VALUE {
+    return Err(proto::policy_err("signal_value", "a signal's value is at most " + MAX_SIGNAL_VALUE.to_string() + " bytes here"))
+  }
+  if ttl_ms <= 0L || ttl_ms > HOST_MAX_SIGNAL_TTL_MS {
+    return Err(proto::policy_err("signal_ttl", "signals live 1.." + HOST_MAX_SIGNAL_TTL_MS.to_string() + " ms here"))
+  }
+  let t = SoftTaint::{ target, plugin, key, value, expires_at_ms: now_ms + ttl_ms }
+  let mut out : Result[Unit, proto::PolicyError] = Ok(())
+  self.gates.with_lock(fn(g : Map[String, Array[String]]) -> Unit {
+    if !may_signal(g, ws, plugin) {
+      out = Err(proto::policy_err("signal_revoked", "the plugin may not signal in this workspace now"))
+      return
+    }
+    self.keep(ws, plugin, target, key, t, now_ms, fn(e) { out = Err(e) })
+  })
+  out
+}
+
+fn SignalStore::keep(self : SignalStore, ws : String, plugin : String, target : String, key : String, t : SoftTaint, now_ms : Int64, refuse : (proto::PolicyError) -> Unit) -> Unit {
+  self.held.with_lock(fn(all : Array[Held]) -> Unit {
+    let live : Array[Held] = []
+    for h in all {
+      if h.t.expires_at_ms > now_ms {
+        live.push(h)
+      }
+    }
+    let mut same = -1
+    let mut of_plugin = 0
+    let mut of_pair = 0
+    let mut of_target = 0
+    let mut of_ws = 0
+    for i, h in live {
+      if h.ws != ws {
+        continue
+      }
+      of_ws = of_ws + 1
+      if h.t.target == target {
+        of_target = of_target + 1
+      }
+      if h.t.plugin == plugin {
+        of_plugin = of_plugin + 1
+        if h.t.target == target {
+          of_pair = of_pair + 1
+          if h.t.key == key {
+            same = i
+          }
+        }
+      }
+    }
+    if same >= 0 {
+      live[same] = Held::{ ws, t }
+    } else if of_plugin >= MAX_SIGNALS_PER_PLUGIN {
+      refuse(quota("of this plugin"))
+    } else if of_pair >= MAX_SIGNALS_PER_PLUGIN_TARGET {
+      refuse(quota("of this plugin on " + target))
+    } else if of_target >= MAX_SIGNALS_PER_TARGET {
+      refuse(quota("on " + target))
+    } else if of_ws >= MAX_SIGNALS_PER_WS {
+      refuse(quota("in the workspace"))
+    } else if live.length() >= MAX_SIGNALS_GLOBAL {
+      refuse(quota("on this station"))
+    } else {
+      live.push(Held::{ ws, t })
+    }
+    all.clear()
+    for h in live {
+      all.push(h)
+    }
+  })
+}
+
+/// Settles workspace `ws`'s gate on plugins `keep` (None: none), letting go of every signal of the others.
+pub fn SignalStore::retain(self : SignalStore, ws : String, keep : Option[Array[String]]) -> Unit {
+  self.gates.with_lock(fn(g : Map[String, Array[String]]) -> Unit {
+    g.set(ws, keep.unwrap_or([]))
+    self.drop_but(ws, keep)
+  })
+}
+
+fn SignalStore::drop_but(self : SignalStore, ws : String, keep : Option[Array[String]]) -> Unit {
+  self.held.with_lock(fn(all : Array[Held]) -> Unit {
+    let left : Array[Held] = []
+    for h in all {
+      let kept = h.ws != ws ||
+      (match keep {
+        Some(ids) => ids.contains(h.t.plugin)
+        None => false
+      })
+      if kept {
+        left.push(h)
+      }
+    }
+    all.clear()
+    for h in left {
+      all.push(h)
+    }
+  })
+}
+
+/// Lets go of plugin `plugin`'s signals in workspace `ws`.
+pub fn SignalStore::purge_plugin(self : SignalStore, ws : String, plugin : String) -> Unit {
+  self.held.with_lock(fn(all : Array[Held]) -> Unit {
+    let left : Array[Held] = []
+    for h in all {
+      if h.ws != ws || h.t.plugin != plugin {
+        left.push(h)
+      }
+    }
+    all.clear()
+    for h in left {
+      all.push(h)
+    }
+  })
+}
+
+/// Workspace `ws`'s signals living at `now_ms` (of plugins `of` alone where given), ordered by target, plugin, key
+/// bytewise. Reads memory alone.
+pub fn SignalStore::live(self : SignalStore, ws : String, now_ms : Int64, of~ : Option[Array[String]] = None) -> Array[SoftTaint] {
+  let by : Map[String, SoftTaint] = Map::new()
+  let order : Array[String] = []
+  let mut gate : Option[Array[String]] = None
+  self.gates.with_lock(fn(g : Map[String, Array[String]]) -> Unit { gate = g.get(ws) })
+  self.held.with_lock(fn(all : Array[Held]) -> Unit {
+    for h in all {
+      let wanted = (match of {
+        Some(ids) => ids.contains(h.t.plugin)
+        None => true
+      }) &&
+      (match gate {
+        Some(ids) => ids.contains(h.t.plugin)
+        None => true
+      })
+      if h.ws == ws && h.t.expires_at_ms > now_ms && wanted {
+        let k = h.t.target + "\u{0}" + h.t.plugin + "\u{0}" + h.t.key
+        by.set(k, h.t)
+        order.push(k)
+      }
+    }
+  })
+  order.sort()
+  let out : Array[SoftTaint] = []
+  for k in order {
+    match by.get(k) {
+      Some(t) => out.push(t)
+      None => ()
+    }
+  }
+  out
+}
+
+/// How many signals are kept now, expired ones not yet let go of included.
+pub fn SignalStore::size(self : SignalStore) -> Int {
+  let mut n = 0
+  self.held.with_lock(fn(all : Array[Held]) -> Unit { n = all.length() })
+  n
+}
+
+/// Whether entry `e`'s effective manifest may signal (granted `sched.signal`).
+pub fn signal_granted(e : reg::InstalledPlugin) -> Bool {
+  match proto::parse_manifest(e.manifest_json) {
+    Ok(m) =>
+    match proto::effective_of_grants(m, e.granted_caps) {
+      Ok(eff) => eff.capabilities.sched_signal_prefix.is_some()
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+/// The plugins of reckoning `rk` that may signal now: usable here and granted `sched.signal`.
+pub fn Reckoning::signalling(self : Reckoning) -> Array[String] {
+  let out : Array[String] = []
+  for e in self.registry.entries {
+    match self.usable(e.id) {
+      Ok(u) if signal_granted(u) => out.push(u.id)
+      _ => ()
+    }
+  }
+  out
+}
+
+/// Whether workspace `ws` holds any signal now (expired ones not yet let go of included).
+pub fn SignalStore::holds(self : SignalStore, ws : String) -> Bool {
+  let mut any = false
+  self.held.with_lock(fn(all : Array[Held]) -> Unit {
+    for h in all {
+      if h.ws == ws {
+        any = true
+        break
+      }
+    }
+  })
+  any
+}
+
+/// After workspace `ws`'s registry, this station's `local-state.json`, the rosters or the lock may have changed
+/// (`settle_gates`): only the plugins that may signal now keep their signals; a workspace this station is no full station of
+/// (`full`), or whose plugins cannot be read, keeps none.
+pub fn settle_signals_at(data : String, signals : SignalStore, ws : String, full : Bool, policy : reg::SafeModePolicy) -> Unit {
+  if !full {
+    signals.retain(ws, None)
+    return
+  }
+  match reckon(data, ws, policy) {
+    Ok(rk) => signals.retain(ws, Some(rk.signalling()))
+    Err(_) => signals.retain(ws, None)
+  }
+}
+
+/// The workspaces the store has a gate or a signal of.
+pub fn SignalStore::workspaces(self : SignalStore) -> Array[String] {
+  let out : Array[String] = []
+  self.gates.with_lock(fn(g : Map[String, Array[String]]) -> Unit {
+    for ws in g.keys() {
+      out.push(ws)
+    }
+  })
+  self.held.with_lock(fn(all : Array[Held]) -> Unit {
+    for h in all {
+      if !out.contains(h.ws) {
+        out.push(h.ws)
+      }
+    }
+  })
+  out
+}

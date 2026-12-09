@@ -360,3 +360,133 @@ test("FarviewScreen upgrades to H.264 when available and falls back to JPEG for 
     server.close();
   }
 });
+
+test("TabView direct-touch drag sends synthetic hover mouseMoved before mousePressed and clears buttons on mouseReleased", async () => {
+  const cdp = new FakeCdp();
+  let now = 10_000;
+  const v = new TabView({
+    cdp,
+    session: "S",
+    targetId: "T",
+    now: () => now,
+    createEncoder: async () => null,
+  });
+  await v.start({ maxWidth: 1280, maxHeight: 900, codecs: ["jpeg"], control: true }, { width: 1000, height: 500 });
+
+  // Direct-touch drag: down(buttons=1) without prior move, move(buttons=1), up(buttons=1) (mobile wire sends released button bit).
+  await v.input({ t: "pointer", kind: "down", x: 0.2, y: 0.4, buttons: 1 });
+  await v.input({ t: "pointer", kind: "move", x: 0.6, y: 0.4, buttons: 1 });
+  await v.input({ t: "pointer", kind: "up", x: 0.6, y: 0.4, buttons: 1 });
+
+  // Follow-up move + click at the exact same spot: no extra synthetic hover move before mousePressed.
+  await v.input({ t: "pointer", kind: "move", x: 0.3, y: 0.5, buttons: 0 });
+  await v.input({ t: "pointer", kind: "down", x: 0.3, y: 0.5, buttons: 1 });
+  await v.input({ t: "pointer", kind: "up", x: 0.3, y: 0.5, buttons: 0 });
+
+  const mouse = cdp.of("Input.dispatchMouseEvent").map((e) => e.params);
+  assert.deepEqual(
+    mouse.map((m) => [m.type, m.x, m.y, m.button, m.buttons]),
+    [
+      ["mouseMoved", 200, 200, "none", 0],
+      ["mousePressed", 200, 200, "left", 1],
+      ["mouseMoved", 600, 200, "left", 1],
+      ["mouseReleased", 600, 200, "left", 0],
+      ["mouseMoved", 300, 250, "none", 0],
+      ["mousePressed", 300, 250, "left", 1],
+      ["mouseReleased", 300, 250, "left", 0],
+    ],
+  );
+  v.close();
+});
+
+test("TabView FitSlot preserves newer orientation override across overlapping reopens and clears override before layout metrics on desktop switch", async () => {
+  const cdp1 = new FakeCdp();
+  const cdp2 = new FakeCdp();
+  const cdp3 = new FakeCdp();
+  cdp3.answers["Page.getLayoutMetrics"] = () => ({ cssVisualViewport: { clientWidth: 1280, clientHeight: 900 } });
+  let owner = 0;
+  let seq = 0;
+  const fitSlot = {
+    claim: () => (owner = ++seq),
+    releaseIfOwner: (token: number) => {
+      if (owner !== token) return false;
+      owner = 0;
+      return true;
+    },
+    clearActive: () => {
+      if (owner === 0) return false;
+      owner = 0;
+      return true;
+    },
+  };
+
+  // 1) Portrait fit view opens
+  const v1 = new TabView({ cdp: cdp1, session: "S1", targetId: "T", now: () => 0, fitSlot, createEncoder: async () => null });
+  await v1.start({ maxWidth: 1080, maxHeight: 2200, codecs: ["jpeg"], control: true, fit: { width: 390, height: 740, scale: 3 } });
+
+  // 2) Overlapping landscape fit view opens BEFORE v1 closes; v1.close() must NOT clear v2's override!
+  const v2 = new TabView({ cdp: cdp2, session: "S2", targetId: "T", now: () => 0, fitSlot, createEncoder: async () => null });
+  await v2.start({ maxWidth: 2200, maxHeight: 1080, codecs: ["jpeg"], control: true, fit: { width: 844, height: 390, scale: 3 } });
+  v1.close();
+  assert.equal(cdp1.of("Emulation.clearDeviceMetricsOverride").length, 0, "stale portrait close must not wipe active landscape fit");
+
+  // 3) Switching to desktop ratio (control: true, no fit) clears override BEFORE Page.getLayoutMetrics
+  const v3 = new TabView({ cdp: cdp3, session: "S3", targetId: "T", now: () => 0, fitSlot, createEncoder: async () => null });
+  await v3.start({ maxWidth: 1920, maxHeight: 1080, codecs: ["jpeg"], control: true });
+  v2.close();
+
+  const s3Calls = cdp3.sent.map((c) => c.method);
+  const clearIdx = s3Calls.indexOf("Emulation.clearDeviceMetricsOverride");
+  const metricsIdx = s3Calls.indexOf("Page.getLayoutMetrics");
+  assert.ok(clearIdx >= 0 && metricsIdx > clearIdx, `expected clearDeviceMetricsOverride before getLayoutMetrics, got ${s3Calls.join(", ")}`);
+  assert.equal(cdp2.of("Emulation.clearDeviceMetricsOverride").length, 0, "v2.close() does not double-clear after desktop switch");
+  v3.close();
+});
+
+test("FarviewScreen direct-touch drag sends prior hover move and clears buttons on up", async () => {
+  const picture = Buffer.from(fakeJpeg(640, 450, 7));
+  const heard: any[] = [];
+  const sockets: Socket[] = [];
+  const server = createServer((s) => {
+    sockets.push(s);
+    let buf = "";
+    s.on("data", (d) => {
+      buf += d.toString("latin1");
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const m = JSON.parse(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        heard.push(m);
+        if (m.frame) {
+          s.write(`${JSON.stringify({ frame: { seq: 1, width: 640, height: 450, format: "jpeg", bytes: picture.length } })}\n`);
+          s.write(picture);
+        }
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const screen = new FarviewScreen({ session: "chat:c-fv-drag", port, createEncoder: async () => null });
+    const view = await screen.open({ maxWidth: 1280, maxHeight: 800, codecs: ["jpeg"], control: true });
+    await view.next();
+    await view.input({ t: "pointer", kind: "down", x: 0.25, y: 0.5, buttons: 1 });
+    await view.input({ t: "pointer", kind: "move", x: 0.5, y: 0.5, buttons: 1 });
+    await view.input({ t: "pointer", kind: "up", x: 0.5, y: 0.5, buttons: 1 });
+    for (let i = 0; i < 200 && heard.filter((m) => m.pointer).length < 4; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const ptrs = heard.filter((m) => m.pointer).map((m) => [m.pointer.type, m.pointer.buttons]);
+    assert.deepEqual(ptrs, [
+      ["move", 0],
+      ["down", 1],
+      ["move", 1],
+      ["up", 0],
+    ]);
+    view.close();
+    screen.close();
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.close();
+  }
+});

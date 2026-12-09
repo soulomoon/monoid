@@ -1,0 +1,657 @@
+// Production parity regression tests for `session_awake_deadlines` / `AWAKE_WAIT_STATUS_SQL`
+// and `AwakeHolder` (`awake_needs_hold_on_db` / `AwakeHolder::needs_hold_at_result`),
+// aligned 1:1 with Node `station/test/awake*.test.ts`.
+
+import "base_codec"
+import "builders_legacy"
+import "host_runtime"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn ad_meta_complete(db : sql_db::Db, table : String) -> Bool {
+  match db.first("SELECT complete FROM " + table + " WHERE id = 1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "complete") { Num(n, _) => n.to_int64() == 1L; _ => false }
+    Ok(None) => false
+    Err(e) => panic("ad_meta_complete(" + table + "): " + e.message)
+  }
+}
+
+fn ad_deadlines_actual(db : sql_db::Db) -> String {
+  let rows = match db.all("SELECT session, deadline FROM session_awake_deadlines ORDER BY session", []) {
+    Ok(rs) => rs
+    Err(e) => panic("ad_deadlines_actual: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    out.push(text_column(r, "session") + "=" + base_codec::json_stringify(sql_db::row_val(r, "deadline")))
+  }
+  out.join(",")
+}
+
+fn ad_deadlines_expected(db : sql_db::Db) -> String {
+  let rows = match db.all(
+    "SELECT s.key AS session, t.ended_at + COALESCE(t.wait_seconds, 0) * 1000 AS deadline " +
+    "FROM sessions s CROSS JOIN turns t ON t.rowid = (SELECT rowid FROM turns INDEXED BY turns_by_session " +
+    "WHERE session_key = s.key ORDER BY started_at DESC, rowid DESC LIMIT 1) " +
+    "WHERE s.archived_at IS NULL AND s.running != 1 AND t.ended_at IS NOT NULL AND t.declared = 'waiting' ORDER BY s.key",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("ad_deadlines_expected: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    out.push(text_column(r, "session") + "=" + base_codec::json_stringify(sql_db::row_val(r, "deadline")))
+  }
+  out.join(",")
+}
+
+fn ad_explain(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("ad_explain: " + e.message)
+  }
+  let parts : Array[String] = []
+  for r in rows {
+    parts.push(text_column(r, "detail"))
+  }
+  parts.join(" | ")
+}
+
+fn ad_open_fresh(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match station_store::init_schema(db, wait_ms=5000, now_ms=1000L) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  match station_store::install_recover_waits(db) {
+    Ok(_) => db
+    Err(e) => panic("install_recover_waits: " + e.message)
+  }
+}
+
+fn ad_seed_session(db : sql_db::Db, key : String, token : String) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'chat','thread','claude','default','/w',?2,0,0)",
+      [base_codec::json_str(key), base_codec::json_str(token)],
+    ).is_ok(),
+    "seed session " + key,
+  )
+}
+
+fn ad_seed_turn(
+  db : sql_db::Db,
+  id : String,
+  session_key : String,
+  started_at : Int64,
+  ended_at : Option[Int64],
+  outcome : String,
+  declared : String,
+  wait_seconds : Option[Int64],
+) -> Unit {
+  let end_j = match ended_at { Some(v) => sql_db::int64_to_json(v); None => base_codec::json_null() }
+  let wait_j = match wait_seconds { Some(v) => sql_db::int64_to_json(v); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES(?1,?2,'user',?3,?4,?5,?6,?7)",
+      [
+        base_codec::json_str(id),
+        base_codec::json_str(session_key),
+        sql_db::int64_to_json(started_at),
+        end_j,
+        base_codec::json_str(outcome),
+        base_codec::json_str(declared),
+        wait_j,
+      ],
+    ).is_ok(),
+    "seed turn " + id,
+  )
+}
+
+test "awake deadlines parity: EXPLAIN QUERY PLAN seeks PRIMARY KEY and zero SCAN sessions/turns across 40 vs 400 idle and expired waits" {
+  // 1. Fresh DB gets session_recover_waits + session_awake_deadlines ready at open (complete=1).
+  let db = ad_open_fresh(":memory:")
+  debug_assert(ad_meta_complete(db, "session_recover_wait_meta"), "fresh recover ready")
+  debug_assert(ad_meta_complete(db, "session_awake_wait_meta"), "fresh awake ready")
+
+  let mut captured_status_sql = ""
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _st : Int) -> Unit {
+    if sql.contains("session_awake_deadlines") { captured_status_sql = sql }
+  }))
+  debug_assert(station_store::awake_wait(db, 100L, 0L) is Ok(Some(false)), "empty awake_wait is false")
+  db.set_query_observer(None)
+  debug_assert(captured_status_sql != "", "awake_wait must query session_awake_deadlines")
+
+  let plan = ad_explain(db, captured_status_sql, [sql_db::int64_to_json(100L)])
+  debug_assert(
+    plan.contains("SEARCH session_awake_deadlines USING PRIMARY KEY") && plan.contains("deadline=?"),
+    "AWAKE_WAIT_STATUS must seek uncertain via PK: " + plan,
+  )
+  debug_assert(
+    plan.contains("deadline>?"),
+    "AWAKE_WAIT_STATUS must seek deadline>? via PK: " + plan,
+  )
+  debug_assert(
+    !plan.contains("SCAN sessions") && !plan.contains("SCAN turns") && !plan.contains("SCAN session_awake_deadlines"),
+    "AWAKE_WAIT_STATUS must have zero full table scans: " + plan,
+  )
+  db.close()
+
+  // 2. Bounded idle sessions (40 vs 400): invariant O(1) VM steps, zero SCAN sessions, jobs short-circuited!
+  let idle_steps : Array[Int] = []
+  for idle in [40, 400] {
+    let d = ad_open_fresh(":memory:")
+    for i in 0..<idle {
+      let k = "idle-" + i.to_string()
+      ad_seed_session(d, k, "tok-" + k)
+      ad_seed_turn(d, "t-" + k, k, 0L, Some(1L), "completed", "all_done", Some(600L))
+    }
+    ad_seed_session(d, "waiting", "tok-waiting")
+    ad_seed_turn(d, "t-waiting", "waiting", 0L, Some(1L), "completed", "waiting", Some(600L))
+
+    let mut total_steps = 0
+    let mut saw_status = false
+    let mut saw_sessions_scan = false
+    let mut job_reads = 0
+    d.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      total_steps += vm_steps
+      if sql.contains("session_awake_deadlines") { saw_status = true }
+      if sql.contains("FROM sessions") && !sql.contains("sessions_running") { saw_sessions_scan = true }
+    }))
+    let held = match awake_needs_hold_on_db(
+      d,
+      0,
+      fn() -> Array[station_jobs::JobRecord] { job_reads += 1; [] },
+      100000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("awake_needs_hold_on_db idle: " + e.message)
+    }
+    d.set_query_observer(None)
+    debug_assert(held, "unexpired wait must hold awake")
+    debug_assert(saw_status, "must query session_awake_deadlines")
+    debug_assert(!saw_sessions_scan, "must never scan sessions table")
+    debug_assert(job_reads == 0, "unexpired wait MUST short-circuit before reading jobs")
+    idle_steps.push(total_steps)
+    d.close()
+  }
+  debug_assert(
+    idle_steps[1] <= idle_steps[0] + 20,
+    "VM steps must stay O(1) across 40 vs 400 idle sessions: " + idle_steps[0].to_string() + " vs " + idle_steps[1].to_string(),
+  )
+
+  // 3. Bounded expired waits (40 vs 400) with 0 and 1 current wait: O(1) VM steps & auto-release on expiry.
+  for has_current in [false, true] {
+    let exp_steps : Array[Int] = []
+    for expired in [40, 400] {
+      let d = ad_open_fresh(":memory:")
+      for i in 0..<expired {
+        let k = "exp-" + i.to_string()
+        ad_seed_session(d, k, "tok-" + k)
+        ad_seed_turn(d, "t-" + k, k, 0L, Some(1L), "completed", "waiting", Some(1L))
+      }
+      if has_current {
+        ad_seed_session(d, "current", "tok-current")
+        ad_seed_turn(d, "t-current", "current", 0L, Some(1L), "completed", "waiting", Some(600L))
+      }
+      let mut total_steps = 0
+      let mut saw_recover_scan = false
+      let mut job_reads = 0
+      d.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+        total_steps += vm_steps
+        if sql.contains("FROM session_recover_waits") { saw_recover_scan = true }
+      }))
+      let held = match awake_needs_hold_on_db(
+        d,
+        0,
+        fn() -> Array[station_jobs::JobRecord] { job_reads += 1; [] },
+        100000L,
+      ) {
+        Ok(v) => v
+        Err(e) => panic("awake_needs_hold_on_db expired: " + e.message)
+      }
+      d.set_query_observer(None)
+      debug_assert(held == has_current, "expired wait decision mismatch")
+      debug_assert(!saw_recover_scan, "must not fall back to RECOVER_AWAKE_WAITS scan")
+      if has_current {
+        debug_assert(job_reads == 0, "current wait must short-circuit jobs")
+      } else {
+        debug_assert(job_reads == 1, "expired waits must release and check jobs")
+      }
+      exp_steps.push(total_steps)
+      d.close()
+    }
+    debug_assert(
+      exp_steps[1] <= exp_steps[0] + 20,
+      "VM steps must stay O(1) across 40 vs 400 expired waits: " + exp_steps[0].to_string() + " vs " + exp_steps[1].to_string(),
+    )
+  }
+}
+
+test "awake deadlines parity: recursive_triggers OFF/ON replacement, 3-seed fuzz, unusual values, archived job wait & error propagation" {
+  // 1. recursive_triggers OFF and ON: INSERT OR IGNORE, INSERT OR REPLACE, UPDATE OR REPLACE, token collision.
+  for recursive in [false, true] {
+    let db = ad_open_fresh(":memory:")
+    let mode = if recursive { "ON" } else { "OFF" }
+    debug_assert(db.exec("PRAGMA recursive_triggers=" + mode).is_ok(), "set recursive_triggers " + mode)
+    ad_seed_session(db, "a", "a")
+    ad_seed_session(db, "b", "b")
+    ad_seed_session(db, "c", "c")
+    ad_seed_turn(db, "a-old", "a", 0L, Some(10L), "completed", "waiting", Some(1L))
+    ad_seed_turn(db, "x", "a", 1L, Some(10L), "completed", "waiting", Some(50L))
+    ad_seed_turn(db, "y", "b", 1L, Some(10L), "completed", "waiting", Some(200L))
+    debug_assert(ad_deadlines_actual(db) == ad_deadlines_expected(db), "init " + mode)
+
+    debug_assert(
+      db.exec("INSERT OR IGNORE INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('x','b','user',2,10,'completed','waiting',5)").is_ok(),
+      "ignore " + mode,
+    )
+    debug_assert(ad_deadlines_actual(db) == ad_deadlines_expected(db), "after ignore " + mode)
+
+    debug_assert(
+      db.exec("INSERT OR REPLACE INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('x','b','user',2,10,'completed','waiting',5)").is_ok(),
+      "replace turn " + mode,
+    )
+    debug_assert(ad_deadlines_actual(db) == ad_deadlines_expected(db), "after replace turn " + mode)
+
+    debug_assert(
+      db.exec("UPDATE OR REPLACE turns SET id='x' WHERE id='a-old'").is_ok(),
+      "update replace " + mode,
+    )
+    debug_assert(ad_deadlines_actual(db) == ad_deadlines_expected(db), "after update replace " + mode)
+
+    debug_assert(
+      db.exec("INSERT OR REPLACE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('c','chat','thread','claude','default','/w','a',0,0)").is_ok(),
+      "replace session token " + mode,
+    )
+    debug_assert(ad_deadlines_actual(db) == ad_deadlines_expected(db), "after replace session " + mode)
+
+    ad_seed_session(db, "a", "a-again")
+    debug_assert(ad_deadlines_actual(db) == ad_deadlines_expected(db), "after re-add a " + mode)
+    db.close()
+  }
+
+  // 2. 3-seed x 120-mutation fuzz verifying live trigger maintenance of session_awake_deadlines & AWAKE_WAIT_STATUS.
+  let outcomes = ["failed", "completed"]
+  let details = [base_codec::json_null(), base_codec::json_str("rate_limit:tomorrow"), base_codec::json_str("other")]
+  let declareds = [base_codec::json_null(), base_codec::json_str("waiting"), base_codec::json_str("all_done")]
+  for seed in [1L, 9L, 73L] {
+    let db = ad_open_fresh(":memory:")
+    for i in 0..<10 {
+      let k = "s" + i.to_string()
+      ad_seed_session(db, k, "tok-" + k)
+    }
+    let mut state = seed
+    let next_rand = fn(n : Int64) -> Int64 {
+      state = (state * 1664525L + 1013904223L) & 0xFFFFFFFFL
+      (state % n)
+    }
+    for step in 0..<120 {
+      let tid = "t" + next_rand(24L).to_string()
+      let sk = "s" + next_rand(10L).to_string()
+      let started = next_rand(5L)
+      let ended = if next_rand(4L) == 0L { base_codec::json_null() } else { sql_db::int64_to_json(next_rand(200L)) }
+      let outcome = outcomes[next_rand(2L).to_int()]
+      let detail = details[next_rand(3L).to_int()]
+      let decl = declareds[next_rand(3L).to_int()]
+      let ws = if next_rand(4L) == 0L { base_codec::json_null() } else { sql_db::int64_to_json(next_rand(300L)) }
+      let op = next_rand(6L).to_int()
+      if op == 0 {
+        debug_assert(
+          db.run(
+            "INSERT OR REPLACE INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail,declared,wait_seconds) VALUES(?1,?2,'user',?3,?4,?5,?6,?7,?8)",
+            [base_codec::json_str(tid), base_codec::json_str(sk), sql_db::int64_to_json(started), ended, base_codec::json_str(outcome), detail, decl, ws],
+          ).is_ok(),
+          "fuzz put",
+        )
+      } else if op == 1 {
+        debug_assert(
+          db.run(
+            "UPDATE turns SET session_key=?1,started_at=?2,ended_at=?3,outcome=?4,detail=?5,declared=?6,wait_seconds=?7 WHERE id=?8",
+            [base_codec::json_str(sk), sql_db::int64_to_json(started), ended, base_codec::json_str(outcome), detail, decl, ws, base_codec::json_str(tid)],
+          ).is_ok(),
+          "fuzz upd",
+        )
+      } else if op == 2 {
+        debug_assert(db.run("DELETE FROM turns WHERE id=?1", [base_codec::json_str(tid)]).is_ok(), "fuzz del")
+      } else if op == 3 {
+        let arch = if next_rand(2L) == 1L { sql_db::int64_to_json(1L) } else { base_codec::json_null() }
+        debug_assert(db.run("UPDATE sessions SET archived_at=?1 WHERE key=?2", [arch, base_codec::json_str(sk)]).is_ok(), "fuzz arch")
+      } else if op == 4 {
+        debug_assert(db.run("UPDATE sessions SET running=?1 WHERE key=?2", [sql_db::int64_to_json(next_rand(2L)), base_codec::json_str(sk)]).is_ok(), "fuzz run")
+      } else {
+        debug_assert(db.run("UPDATE turns SET wait_seconds=?1 WHERE id=?2", [sql_db::int64_to_json(next_rand(300L)), base_codec::json_str(tid)]).is_ok(), "fuzz ws")
+      }
+      debug_assert(
+        ad_deadlines_actual(db) == ad_deadlines_expected(db),
+        "fuzz mismatch seed=" + seed.to_string() + " step=" + step.to_string(),
+      )
+      let now_ms = next_rand(400000L)
+      let got = match station_store::awake_wait(db, now_ms, 60000L) {
+        Ok(Some(v)) => v
+        _ => panic("awake_wait fuzz")
+      }
+      let exp_rows = match db.all(
+        "SELECT t.ended_at + COALESCE(t.wait_seconds, 0) * 1000 AS deadline " +
+        "FROM sessions s CROSS JOIN turns t ON t.rowid = (SELECT rowid FROM turns INDEXED BY turns_by_session " +
+        "WHERE session_key = s.key ORDER BY started_at DESC, rowid DESC LIMIT 1) " +
+        "WHERE s.archived_at IS NULL AND s.running != 1 AND t.ended_at IS NOT NULL AND t.declared = 'waiting'",
+        [],
+      ) {
+        Ok(rs) => rs
+        Err(e) => panic("fuzz oracle: " + e.message)
+      }
+      let mut exp_awake = false
+      for er in exp_rows {
+        let dl = match sql_db::row_val(er, "deadline") { Num(n, _) => n.to_int64(); _ => -999999999L }
+        if now_ms < dl + 60000L { exp_awake = true; break }
+      }
+      debug_assert(got == exp_awake, "awake_wait oracle mismatch seed=" + seed.to_string() + " step=" + step.to_string())
+    }
+    db.close()
+  }
+
+  // 3. Unusual old wait values (float 0.5, non-numeric text) + boundary exclusivity + archived job wait + old-store fallback.
+  let db_u = ad_open_fresh(":memory:")
+  ad_seed_session(db_u, "s", "tok-s")
+  debug_assert(
+    db_u.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('t','s','user',0,100,'completed','waiting',0.5)").is_ok(),
+    "float wait",
+  )
+  debug_assert(station_store::awake_wait(db_u, 60599L, 60000L) is Ok(Some(true)), "float 0.5 holds at 60599")
+  debug_assert(station_store::awake_wait(db_u, 60600L, 60000L) is Ok(Some(false)), "float 0.5 releases at 60600")
+  debug_assert(db_u.exec("UPDATE turns SET wait_seconds='not a number' WHERE id='t'").is_ok(), "text wait")
+  debug_assert(station_store::awake_wait(db_u, 101L, 60000L) is Ok(Some(false)), "non-numeric text does not hold")
+  debug_assert(db_u.exec("UPDATE turns SET wait_seconds=1 WHERE id='t'").is_ok(), "int wait")
+  debug_assert(station_store::awake_wait(db_u, 61099L, 60000L) is Ok(Some(true)), "int 1 holds at 61099")
+  debug_assert(station_store::awake_wait(db_u, 61100L, 60000L) is Ok(Some(false)), "int 1 releases at 61100")
+
+  // Old-store fallback when session_recover_wait_meta.complete = 0
+  debug_assert(db_u.exec("DELETE FROM session_recover_waits; UPDATE session_recover_wait_meta SET cursor=NULL, complete=0 WHERE id=1").is_ok(), "reset meta")
+  debug_assert(station_store::awake_wait(db_u, 61099L, 60000L) is Ok(None), "unready returns None")
+  debug_assert(
+    awake_needs_hold_on_db(db_u, 0, fn() -> Array[station_jobs::JobRecord] { [] }, 61099L) is Ok(true),
+    "old-store fallback still holds unexpired live wait",
+  )
+
+  // Archived session with old job (>2h) + unexpired waiting last turn STILL holds awake
+  debug_assert(db_u.exec("UPDATE session_recover_wait_meta SET complete=1 WHERE id=1").is_ok(), "restore meta")
+  ad_seed_session(db_u, "archived", "tok-arch")
+  ad_seed_turn(db_u, "wait-arch", "archived", 0L, Some(1L), "completed", "waiting", Some(20000L))
+  debug_assert(db_u.exec("UPDATE sessions SET archived_at=1 WHERE key='archived'").is_ok(), "archive session")
+  let arch_job = stored_job(station_store::JobRecord::{
+    id: "j-arch", session_key: "archived", name: "work", command: "true", cwd: "/",
+    port: None, token: "j-arch", state: "running", pgid: None, exit_code: None,
+    started_at: 0L, ended_at: None, restarts: 0L, log: "/dev/null", watch: false,
+    queued: None, screen: None, size: None, small: None, ran_at: None,
+  })
+  debug_assert(
+    awake_needs_hold_on_db(db_u, 0, fn() -> Array[station_jobs::JobRecord] { [arch_job] }, 10000000L) is Ok(true),
+    "archived session long wait holds even when job > 2h old",
+  )
+  debug_assert(db_u.exec("UPDATE turns SET wait_seconds=1 WHERE id='wait-arch'").is_ok(), "expire arch wait")
+  debug_assert(
+    awake_needs_hold_on_db(db_u, 0, fn() -> Array[station_jobs::JobRecord] { [arch_job] }, 10000000L) is Ok(false),
+    "archived session expired wait releases when job > 2h old",
+  )
+
+  // SQL error propagation (zero swallowing): dropping sessions breaks awake_needs_hold_on_db with Err
+  debug_assert(db_u.exec("DROP TABLE session_awake_deadlines").is_ok(), "drop deadlines")
+  debug_assert(
+    awake_needs_hold_on_db(db_u, 0, fn() -> Array[station_jobs::JobRecord] { [] }, 100L).is_err(),
+    "SQL error must propagate explicitly",
+  )
+  db_u.close()
+}
+
+test "awake deadlines parity: non-blocking legacy install and two-connection upgrade while old writer mutates" {
+  let dir = scratch("awake-deadlines-upgrade")
+  let path = dir + "/station.db"
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("create upgrade db: " + e.message)
+  }
+  // Simulate pre-upgrade DB: sessions + turns + old session_recover_waits WITHOUT awake_deadline column.
+  debug_assert(
+    db.exec(
+      "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;" +
+      "CREATE TABLE sessions (key TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, running INTEGER NOT NULL DEFAULT 0, archived_at INTEGER, last_active_at INTEGER NOT NULL);" +
+      "CREATE TABLE turns (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, detail TEXT, declared TEXT, wait_seconds INTEGER);" +
+      "CREATE INDEX turns_by_session ON turns (session_key, started_at);" +
+      "CREATE TABLE session_recover_waits (session TEXT PRIMARY KEY) WITHOUT ROWID;" +
+      "CREATE TABLE session_recover_turn_stage (session TEXT PRIMARY KEY) WITHOUT ROWID;" +
+      "CREATE TABLE session_recover_session_stage (session TEXT PRIMARY KEY) WITHOUT ROWID;" +
+      "CREATE TABLE session_recover_wait_meta (id INTEGER PRIMARY KEY, cursor TEXT, complete INTEGER NOT NULL);" +
+      "INSERT INTO sessions VALUES ('a','a',0,NULL,0),('b','b',0,NULL,0),('c','c',0,NULL,0);" +
+      "INSERT INTO turns VALUES ('a','a',1,10,'completed',NULL,'waiting',1),('b','b',1,10,'completed',NULL,'waiting',1),('c','c',1,10,'completed',NULL,'waiting',1);" +
+      "INSERT INTO session_recover_wait_meta VALUES (1, NULL, 1);" +
+      "INSERT INTO session_recover_waits VALUES ('a'), ('b');",
+    ).is_ok(),
+    "seed pre-upgrade db",
+  )
+
+  let old_conn = match sql_db::Db::attach(path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("attach old conn: " + e.message)
+  }
+
+  // O(1) non-blocking install adds awake_deadline, session_awake_deadlines, triggers, and sets complete=0 (not scanning).
+  debug_assert(station_store::install_recover_waits(db).is_ok(), "install_recover_waits upgrade")
+  debug_assert(ad_meta_complete(db, "session_recover_wait_meta"), "recover already ready")
+  debug_assert(!ad_meta_complete(db, "session_awake_wait_meta"), "awake starts pending (non-blocking)")
+
+  // Bounded backfill step 1 visits 'a', then old_conn writes concurrently without awake_deadline.
+  debug_assert(builders_legacy::awake_step(db, limit=1) is Ok(false), "step 1 visits a")
+  debug_assert(old_conn.exec("UPDATE turns SET wait_seconds=15 WHERE id='a'").is_ok(), "old write a")
+  debug_assert(old_conn.exec("UPDATE sessions SET archived_at=1 WHERE key='b'").is_ok(), "old archive b")
+  debug_assert(old_conn.exec("INSERT INTO session_recover_waits(session) VALUES ('c')").is_ok(), "old backfill c")
+
+  // Finish bounded backfill and verify exact agreement.
+  while !(match builders_legacy::awake_step(db, limit=1) { Ok(done) => done; Err(_) => panic("awake_step") }) {}
+  debug_assert(ad_meta_complete(db, "session_awake_wait_meta"), "awake now ready")
+  debug_assert(ad_deadlines_actual(db) == ad_deadlines_expected(db), "post-backfill agreement")
+
+  // Continued writes from old_conn keep session_awake_deadlines accurate via triggers.
+  debug_assert(old_conn.exec("UPDATE sessions SET archived_at=NULL WHERE key='b'").is_ok(), "old unarchive b")
+  debug_assert(old_conn.exec("UPDATE turns SET wait_seconds=20 WHERE id='b'").is_ok(), "old update b")
+  debug_assert(ad_deadlines_actual(db) == ad_deadlines_expected(db), "post-unarchive agreement")
+
+  // Second install_recover_waits is read-only O(1) (no writes).
+  let mut writes_on_reinstall = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _st : Int) -> Unit {
+    if sql.contains("CREATE ") || sql.contains("ALTER ") || sql.contains("INSERT ") {
+      writes_on_reinstall += 1
+    }
+  }))
+  debug_assert(station_store::install_recover_waits(db).is_ok(), "reinstall idempotent")
+  db.set_query_observer(None)
+  debug_assert(writes_on_reinstall == 0, "reinstall must be O(1) read-only")
+
+  old_conn.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "awake deadlines parity: awake_check_needs_hold branches, awake_any_running_db, and ReadIndexBuilder AwakeWaits backfill" {
+  // 1. P2-3: active_count == 0 but DB sessions.running == 1 holds awake and short-circuits jobs.
+  let db_run = ad_open_fresh(":memory:")
+  ad_seed_session(db_run, "r1", "tok-r1")
+  debug_assert(db_run.exec("UPDATE sessions SET running = 1 WHERE key = 'r1'").is_ok(), "mark running=1")
+  let mut run_job_reads = 0
+  debug_assert(
+    awake_needs_hold_on_db(db_run, 0, fn() -> Array[station_jobs::JobRecord] { run_job_reads += 1; [] }, 1000L) is Ok(true),
+    "DB sessions.running=1 must hold awake even when active_count==0",
+  )
+  debug_assert(run_job_reads == 0, "DB sessions.running=1 must short-circuit before jobs")
+  debug_assert(db_run.exec("UPDATE sessions SET running = 0 WHERE key = 'r1'").is_ok(), "mark running=0")
+  debug_assert(
+    awake_needs_hold_on_db(db_run, 0, fn() -> Array[station_jobs::JobRecord] { [] }, 1000L) is Ok(false),
+    "DB sessions.running=0 with no waits/jobs must release",
+  )
+  db_run.close()
+
+  // 2. P1-1: Production awake_check_needs_hold covers Ok(true), Ok(false), and Err (reporting error via on_err).
+  let dir = scratch("awake-check-prod")
+  let db_p = ad_open_fresh(dir + "/stillfail.db")
+  ad_seed_session(db_p, "w1", "tok-w1")
+  ad_seed_turn(db_p, "tw1", "w1", 0L, Some(1000L), "completed", "waiting", Some(60L))
+  let owner = wt_test_owner(dir)
+  let jobs = station_jobs::JobManager::new(
+    dir,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    fn(_ : String, _ : String) -> Unit {},
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  let errs : Array[String] = []
+  let on_err = fn(msg : String) -> Unit { errs.push(msg) }
+  // Ok(true): unexpired wait (deadline = 1000 + 60000 + 60000 linger = 121000)
+  debug_assert(awake_check_needs_hold(jobs, owner, 120999L, on_err), "awake_check_needs_hold Ok(true)")
+  debug_assert(errs.length() == 0, "no error on Ok(true)")
+  // Ok(false): expired wait
+  debug_assert(!awake_check_needs_hold(jobs, owner, 121000L, on_err), "awake_check_needs_hold Ok(false)")
+  debug_assert(errs.length() == 0, "no error on Ok(false)")
+  // Err: dropped session_awake_deadlines triggers on_err and returns false
+  debug_assert(db_p.exec("DROP TABLE session_awake_deadlines").is_ok(), "drop table to trigger SQL error")
+  debug_assert(!awake_check_needs_hold(jobs, owner, 1000L, on_err), "awake_check_needs_hold Err returns false")
+  debug_assert(errs.length() == 1 && errs[0].length() > 0, "awake_check_needs_hold must surface SQL error via on_err")
+  db_p.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+
+  // 3. P1-2: ReadIndexBuilder AwakeWaits production backfill driver (both pre-upgrade states).
+  for recover_already_done in [true, false] {
+    let bdir = scratch(if recover_already_done { "awake-builder-1" } else { "awake-builder-0" })
+    let bpath = bdir + "/stillfail.db"
+    let bdb = ad_open_fresh(bpath)
+    debug_assert(read_indexes(bdb).is_ok(), "install all read indexes for builder")
+    ad_seed_session(bdb, "s1", "tok-s1")
+    ad_seed_session(bdb, "s2", "tok-s2")
+    ad_seed_turn(bdb, "t1", "s1", 0L, Some(100L), "completed", "waiting", Some(30L))
+    ad_seed_turn(bdb, "t2", "s2", 0L, Some(200L), "completed", "waiting", Some(45L))
+    if recover_already_done {
+      // Case 1: recover complete=1, awake complete=0 with NULL awake_deadline and empty session_awake_deadlines.
+      debug_assert(
+        bdb.exec(
+          "UPDATE session_recover_waits SET awake_deadline = NULL;" +
+          "DELETE FROM session_awake_deadlines;" +
+          "UPDATE session_awake_wait_meta SET cursor = NULL, complete = 0 WHERE id = 1;",
+        ).is_ok(),
+        "seed recover=1 awake=0",
+      )
+    } else {
+      // Case 2: both recover complete=0 and awake complete=0.
+      debug_assert(
+        bdb.exec(
+          "DELETE FROM session_recover_waits;" +
+          "DELETE FROM session_awake_deadlines;" +
+          "UPDATE session_recover_wait_meta SET cursor = NULL, complete = 0 WHERE id = 1;" +
+          "UPDATE session_awake_wait_meta SET cursor = NULL, complete = 0 WHERE id = 1;",
+        ).is_ok(),
+        "seed recover=0 awake=0",
+      )
+    }
+    debug_assert(!ad_meta_complete(bdb, "session_awake_wait_meta"), "awake starts incomplete")
+    let builder = ReadIndexBuilder::new(bpath, host_runtime::CancelToken::new(), handover_open=true)
+    builder.enqueue_keys(startup_preenqueue_keys())
+    let mut guard_steps = 0
+    while guard_steps < 64 {
+      guard_steps += 1
+      match builder.step_one(bdb) {
+        Ok(true) => ()
+        Ok(false) => break
+        Err(e) => panic("builder.step_one failed: " + step_error_text(e))
+      }
+    }
+    debug_assert(guard_steps < 64, "builder must drain all startup work")
+    debug_assert(ad_meta_complete(bdb, "session_recover_wait_meta"), "builder completed recover_waits")
+    debug_assert(ad_meta_complete(bdb, "session_awake_wait_meta"), "builder completed awake_waits")
+    debug_assert(
+      ad_deadlines_actual(bdb) == ad_deadlines_expected(bdb),
+      "builder populated exact session_awake_deadlines",
+    )
+    bdb.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(bdir)
+  }
+}
+
+test "awake deadlines parity: mid-backfill behind-cursor mutation, NULL/failed/unended waits, and single-statement WAL snapshot" {
+  // 1. awake-waits-index.test.ts:26-43: seed pre-install DB, backfill in slices of 2, mutate behind-cursor ('a','aa') + ahead ('c','d')
+  let db1 = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic("create db1: " + e.message) }
+  debug_assert(station_store::init_schema(db1, wait_ms=5000, now_ms=1000L).is_ok(), "init db1")
+  for k in ["a", "b", "c", "d"] {
+    ad_seed_session(db1, k, "tok-" + k)
+    ad_seed_turn(db1, "turn-" + k, k, 1L, Some(10L), "completed", "waiting", Some(1L))
+  }
+  debug_assert(station_store::install_recover_waits(db1).is_ok(), "install_recover_waits on seeded db")
+  debug_assert(!ad_meta_complete(db1, "session_recover_wait_meta"), "recover starts unready")
+  while !ad_meta_complete(db1, "session_recover_wait_meta") {
+    debug_assert(builders_legacy::recovery_step(db1, limit=2).is_ok(), "recovery_step")
+  }
+  debug_assert(!ad_meta_complete(db1, "session_awake_wait_meta"), "awake still unready after recover")
+  debug_assert(builders_legacy::awake_step(db1, limit=2) is Ok(false), "first awake_step slice visits a,b")
+  // Mutate already-visited 'a', archive 'c', complete 'd', and insert new 'aa' behind cursor 'b'.
+  debug_assert(db1.exec("UPDATE turns SET wait_seconds=8 WHERE id='turn-a'").is_ok(), "update visited turn-a")
+  debug_assert(db1.exec("UPDATE sessions SET archived_at=1 WHERE key='c'").is_ok(), "archive c")
+  debug_assert(db1.exec("UPDATE turns SET declared='all_done' WHERE id='turn-d'").is_ok(), "done d")
+  ad_seed_session(db1, "aa", "tok-aa")
+  ad_seed_turn(db1, "turn-aa", "aa", 1L, Some(10L), "completed", "waiting", Some(7L))
+  debug_assert(station_store::install_recover_waits(db1).is_ok(), "re-install idempotent mid-backfill")
+  while !ad_meta_complete(db1, "session_awake_wait_meta") {
+    debug_assert(builders_legacy::awake_step(db1, limit=2).is_ok(), "awake_step resume")
+  }
+  debug_assert(ad_deadlines_actual(db1) == ad_deadlines_expected(db1), "behind-cursor mid-backfill exact agreement")
+  debug_assert(builders_legacy::awake_step(db1, limit=2) is Ok(true), "completed awake_step is idempotent")
+  db1.close()
+
+  // 2. awake-waits-bounded.test.ts:46-65: wait_seconds=NULL, failed turn with declared='waiting', ended_at=NULL, superseded by all_done
+  let db2 = ad_open_fresh(":memory:")
+  ad_seed_session(db2, "s", "tok-s")
+  ad_seed_turn(db2, "wait", "s", 0L, Some(100L), "completed", "waiting", None)
+  let no_jobs = fn() -> Array[station_jobs::JobRecord] { [] }
+  debug_assert(awake_needs_hold_on_db(db2, 0, no_jobs, 60099L) is Ok(true), "NULL wait_seconds holds at 60099")
+  debug_assert(awake_needs_hold_on_db(db2, 0, no_jobs, 60100L) is Ok(false), "NULL wait_seconds deadline is exclusive at 60100")
+  debug_assert(db2.exec("UPDATE turns SET outcome='failed', detail='other: interrupted' WHERE id='wait'").is_ok(), "failed waiting turn")
+  debug_assert(awake_needs_hold_on_db(db2, 0, no_jobs, 101L) is Ok(true), "failed turn with declared='waiting' still holds awake")
+  debug_assert(db2.exec("UPDATE turns SET ended_at=NULL WHERE id='wait'").is_ok(), "unended turn")
+  debug_assert(awake_needs_hold_on_db(db2, 0, no_jobs, 101L) is Ok(false), "unended turn is not a recorded wait")
+  debug_assert(db2.exec("UPDATE turns SET ended_at=100 WHERE id='wait'").is_ok(), "restore ended_at")
+  ad_seed_turn(db2, "done", "s", 1L, Some(100L), "completed", "all_done", None)
+  debug_assert(awake_needs_hold_on_db(db2, 0, no_jobs, 101L) is Ok(false), "wait in history superseded by all_done")
+  debug_assert(db2.exec("DELETE FROM turns WHERE id='done'").is_ok(), "delete done turn")
+  debug_assert(db2.exec("DELETE FROM session_recover_waits; UPDATE session_recover_wait_meta SET cursor=NULL, complete=0 WHERE id=1").is_ok(), "reset meta")
+  debug_assert(awake_needs_hold_on_db(db2, 0, no_jobs, 101L) is Ok(true), "old scan fallback holds while recover_waits unready")
+  db2.close()
+
+  // 3. awake-expired-waits-bounded.test.ts:55-84: single-statement snapshot for uncertain+awake under WAL concurrent writer
+  let dir = scratch("awake-wal-snapshot")
+  let wpath = dir + "/station.db"
+  let db3 = ad_open_fresh(wpath)
+  debug_assert(db3.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").is_ok(), "wal")
+  let old3 = match sql_db::Db::attach(wpath, wait_ms=5000) { Ok(d) => d; Err(e) => panic("attach old3: " + e.message) }
+  ad_seed_session(db3, "s", "tok-s")
+  ad_seed_turn(db3, "t", "s", 0L, Some(100L), "completed", "waiting", Some(1L))
+  let mut deadline_queries = 0
+  let mut has_both_cols = false
+  db3.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _st : Int) -> Unit {
+    if sql.contains("session_awake_deadlines") {
+      deadline_queries += 1
+      if sql.contains("AS uncertain") && sql.contains("AS awake") { has_both_cols = true }
+    }
+  }))
+  debug_assert(station_store::awake_wait(db3, 60599L, 60000L) is Ok(Some(true)), "single-statement snapshot holds at 60599")
+  db3.set_query_observer(None)
+  debug_assert(deadline_queries == 1 && has_both_cols, "uncertain and awake must be read in one single SQL snapshot statement")
+  debug_assert(old3.exec("UPDATE turns SET wait_seconds=0.5 WHERE id='t'").is_ok(), "concurrent writer changes to 0.5")
+  debug_assert(station_store::awake_wait(db3, 60599L, 60000L) is Ok(Some(true)), "0.5 still holds at 60599")
+  debug_assert(station_store::awake_wait(db3, 60600L, 60000L) is Ok(Some(false)), "0.5 releases at 60600")
+  old3.close()
+  db3.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

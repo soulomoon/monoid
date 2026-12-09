@@ -1,0 +1,361 @@
+import "base_codec"
+import "host_devices"
+import "host_runtime"
+import "host_upkeep"
+import "net"
+import "proc"
+import "station_common"
+
+struct AndroidScreen {
+  id : String
+  adb : String
+  serial : String
+  title : String
+  model : String
+  panels : ImmArray[AndroidPanel]
+  size : Mutex[(Int,Int)]
+  since : Int64
+  stop : host_runtime::CancelToken
+}
+
+struct AndroidPanel {
+  width : Int
+  height : Int
+  corners : ImmArray[Double]
+}
+
+struct AndroidScreens {
+  start : host_runtime::Mailbox[Unit]
+  until : Mutex[Int64]
+  sources : Mutex[ImmArray[AndroidScreen]]
+  views : ScreenViews
+  previews : AtomicInt
+}
+
+fn AndroidScreens::new(views : ScreenViews) -> Result[AndroidScreens,String] {
+  let start : host_runtime::Mailbox[Unit] = host_runtime::Mailbox::new(1)?
+  Ok(AndroidScreens::{start,until:Mutex::new(0L),sources:Mutex::new([]),views,previews:AtomicInt::new(0)})
+}
+
+fn AndroidScreens::shown(self : AndroidScreens) -> ImmArray[AndroidScreen] {
+  let screens = self.sources.lock()
+  self.sources.unlock()
+  screens
+}
+
+fn AndroidScreens::asked(self : AndroidScreens) -> Unit {
+  let _ = self.until.lock()
+  self.until.set(clock_monotonic_us()+600000000L)
+  self.until.unlock()
+  let _ = self.start.try_send(())
+}
+
+fn AndroidScreens::interested(self : AndroidScreens) -> Bool {
+  let deadline = self.until.lock()
+  self.until.unlock()
+  deadline > clock_monotonic_us() || self.shown().length() > 0
+}
+
+fn AndroidScreens::publish(self : AndroidScreens, screens : Array[AndroidScreen]) -> Unit {
+  let previous = self.sources.lock()
+  let next = screens.to_imm()
+  let old_serials : Array[String] = []
+  let serials : Array[String] = []
+  for screen in previous { old_serials.push(screen.serial) }
+  for screen in next { serials.push(screen.serial) }
+  self.sources.set(next)
+  self.sources.unlock()
+  for screen in previous {
+    if !serials.contains(screen.serial) { host_runtime::cancel(screen.stop) }
+  }
+  if serials != old_serials { self.views.changed() }
+}
+
+fn AndroidScreens::refresh(self : AndroidScreens, w : World, stop : host_runtime::CancelToken, adb : String, serials : Array[String]) -> Bool {
+  let old = self.shown()
+  let next : Array[AndroidScreen] = []
+  let mut pending = false
+  let known_serials : Array[String] = []
+  let known_ids : Array[String] = []
+  for screen in old {
+    if serials.contains(screen.serial) {
+      next.push(screen)
+      known_serials.push(screen.serial)
+      known_ids.push(screen.id)
+    }
+  }
+  self.publish(next)
+  for serial in serials {
+    if host_runtime::cancelled(stop) { break }
+    if known_serials.contains(serial) { continue }
+    match android_screen_info(w,stop,adb,serial) {
+      Ok(screen) => {
+        if !known_ids.contains(screen.id) {
+          next.push(screen)
+          known_ids.push(screen.id)
+        }
+      }
+      Err(_) => pending = true
+    }
+  }
+  self.publish(next)
+  pending
+}
+
+fn AndroidScreens::run(self : AndroidScreens, w : World, stop : host_runtime::CancelToken) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  if let Ok(reactor) = opened {
+    if reactor.add(w,self.start.fd,0,net::EV_READ) {
+      while !host_runtime::cancelled(stop) {
+        if reactor.wait(w,-1).is_err() || host_runtime::cancelled(stop) { break }
+        let _ = self.start.receive()
+        if let Some(adb) = host_devices::find_adb_bin(w) {
+          while self.interested() && !host_runtime::cancelled(stop) {
+            self.follow(w,stop,adb)
+            if host_runtime::cancelled(stop) || !self.interested() { break }
+            // timer: retry a disconnected external adb process while screens are in use.
+            let _ = reactor.wait(w,1500)
+            let _ = self.start.try_recv()
+          }
+        }
+      }
+    }
+    reactor.close(w)
+  }
+  self.start.stop()
+  self.publish([])
+}
+
+fn AndroidScreens::follow(self : AndroidScreens, w : World, stop : host_runtime::CancelToken, adb : String) -> Unit {
+  let _ = host_runtime::with_child(w,[adb,"track-devices","-l"],android_adb_options(),fn(child : proc::Child) -> Result[Unit,String] {
+    proc::child_close_stdin(w,child)
+    let mut carry = Bytes::new(0)
+    let mut serials : Array[String] = []
+    let mut retry_at = 0L
+    while !host_runtime::cancelled(stop) && self.interested() {
+      let _ = self.start.try_recv()
+      // timer: check cancellation and retry metadata for adb devices still booting.
+      match proc::child_read_stdout_timeout(w,child,16384,500)? {
+        Data(chunk) => {
+          carry = station_common::bytes_concat_all([carry,chunk])
+          while carry.length() >= 4 {
+            let size = android_track_length(carry)?
+            if carry.length() < size+4 { break }
+            serials = android_device_serials(carry.slice(4,size+4).to_string())
+            carry = carry.slice(size+4,carry.length())
+            retry_at = clock_monotonic_us()
+          }
+        }
+        Eof => break
+        Timeout => ()
+      }
+      let _ = proc::child_read_stderr_timeout(w,child,4096,0)
+      if retry_at != 0L && retry_at <= clock_monotonic_us() {
+        retry_at = if self.refresh(w,stop,adb,serials) { clock_monotonic_us()+3000000L } else { 0L }
+      }
+    }
+    Ok(())
+  })
+  self.publish([])
+}
+
+fn android_track_length(block : Bytes) -> Result[Int,String] {
+  let mut size = 0
+  for i in 0..<4 {
+    let digit = block[i].to_int()
+    if digit >= 48 && digit <= 57 { size = size*16+digit-48 }
+    else if digit >= 97 && digit <= 102 { size = size*16+digit-87 }
+    else if digit >= 65 && digit <= 70 { size = size*16+digit-55 }
+    else { return Err("adb sent an invalid device list size") }
+  }
+  Ok(size)
+}
+
+fn android_device_serials(rows : String) -> Array[String] {
+  let devices : Array[String] = []
+  for row in rows.split("\n") {
+    let words : Array[String] = []
+    for word in row.trim().replace("\t"," ").split(" ") {
+      if word != "" { words.push(word) }
+    }
+    if words.length() < 2 || words[1] != "device" { continue }
+    let serial = words[0]
+    if serial.length() > 256 || serial.contains("._adb") || serial.starts_with("127.0.0.1:") || devices.contains(serial) { continue }
+    devices.push(serial)
+  }
+  devices
+}
+
+fn android_adb_options() -> proc::SpawnOptions {
+  let env : Map[String,String] = Map::new()
+  env.set("ADB_MDNS_AUTO_CONNECT","0")
+  proc::SpawnOptions::{..proc::spawn_options(),env_set:env}
+}
+
+fn android_adb_output(w : World, stop : host_runtime::CancelToken, adb : String, serial : String, args : Array[String], timeout : Int64 = 10000L) -> Result[String,String] {
+  let argv = [adb,"-s",serial]
+  for arg in args { argv.push(arg) }
+  let parts : Array[Bytes] = []
+  let mut size = 0
+  host_runtime::with_child(w,argv,android_adb_options(),fn(child : proc::Child) -> Result[Unit,String] {
+    proc::child_close_stdin(w,child)
+    let deadline = clock_monotonic_us()+timeout*1000L
+    let mut closed = false
+    while !host_runtime::cancelled(stop) && clock_monotonic_us() < deadline {
+      match proc::child_read_stdout_timeout(w,child,16384,100)? {
+        Data(bytes) => {
+          size += bytes.length()
+          if size > 1048576 { return Err("adb output is too large") }
+          parts.push(bytes)
+        }
+        Eof => closed = true
+        Timeout => ()
+      }
+      let _ = proc::child_read_stderr_timeout(w,child,4096,0)
+      if closed {
+        if let Some(status) = proc::child_try_wait(w,child)? {
+          if status is Exited(0) { return Ok(()) }
+          return Err("adb command did not succeed")
+        }
+      }
+    }
+    Err("adb command timed out or the screen closed")
+  })?
+  Ok(station_common::bytes_concat_all(parts).to_string())
+}
+
+fn android_screen_info(w : World, stop : host_runtime::CancelToken, adb : String, serial : String) -> Result[AndroidScreen,String] {
+  let shell = "getprop sys.boot_completed; getprop ro.serialno; getprop ro.product.model; getprop ro.build.version.release; settings get global device_name; wm size"
+  let raw = android_adb_output(w,stop,adb,serial,["shell",shell])?
+  let rows = raw.split("\n")
+  if rows.length() < 5 || rows[0].trim() != "1" { return Err("Android is still booting") }
+  let emulator = serial.starts_with("emulator-")
+  let serialno = rows[1].trim()
+  let model = rows[2].trim()
+  let release = rows[3].trim()
+  let named = rows[4].trim()
+  let avd = if emulator { android_adb_output(w,stop,adb,serial,["emu","avd","name"]).unwrap_or("").split("\n")[0].trim() } else { "" }
+  let name = if avd != "" { avd } else if named != "" && named != "null" { named } else if model != "" { model } else { serial }
+  let title = name+" · Android "+release
+  let id = if emulator { "android:"+serial } else { android_screen_id("android:"+serialno).unwrap_or("android:"+serial) }
+  let display = android_adb_output(w,stop,adb,serial,["shell","dumpsys","display"],timeout=2000L).unwrap_or("")
+  let since = if emulator { android_emulator_since(w,stop,serial) } else { 0L }
+  Ok(AndroidScreen::{id,adb,serial,title,model,panels:android_panels(display).to_imm(),size:Mutex::new(android_screen_size(rows)),since,stop:host_runtime::CancelToken::new()})
+}
+
+fn android_emulator_since(w : World, stop : host_runtime::CancelToken, serial : String) -> Int64 {
+  let now = clock_now_ms(w)
+  match host_upkeep::command(w,stop,["ps","-Ao","etime=,args="],3000) {
+    Ok(text) => match android_emulator_age(text,serial.slice(9,serial.length())) {
+      Some(seconds) => now-seconds*1000L
+      None => now
+    }
+    Err(_) => now
+  }
+}
+
+fn android_emulator_age(text : String, port : String) -> Option[Int64] {
+  if port == "" || base_codec::parse_int64_str(port).is_none() { return None }
+  for row in text.split("\n") {
+    let words : Array[String] = []
+    for word in row.trim().split(" ") { if word != "" { words.push(word) } }
+    if words.length() < 4 || !(words[1].contains("qemu-system") || words[1].contains("emulator")) { continue }
+    for i in 2..<(words.length()-1) {
+      if words[i] != "-port" || words[i+1] != port { continue }
+      let aged = words[0].split("-")
+      let clock = aged[aged.length()-1].split(":")
+      if aged.length() > 2 || clock.length() < 2 || clock.length() > 3 { break }
+      let mut seconds = 0L
+      for part in clock { seconds = seconds*60L+base_codec::parse_int64_str(part).unwrap_or(0L) }
+      let days = if aged.length() == 2 { base_codec::parse_int64_str(aged[0]).unwrap_or(0L) } else { 0L }
+      return Some(days*86400L+seconds)
+    }
+  }
+  None
+}
+
+fn android_panels(raw : String) -> Array[AndroidPanel] {
+  let sizes : Array[String] = []
+  let panels : Array[AndroidPanel] = []
+  for row in raw.split("\n") {
+    if !row.contains("mBaseDisplayInfo=") { continue }
+    let real = row.index_of("real ")
+    let mark = "roundedCorners RoundedCorners{["
+    let corners = row.index_of(mark)
+    if real < 0 || corners < 0 { continue }
+    let tail = row.slice(real+5,row.length())
+    let x = tail.index_of(" x ")
+    if x < 0 { continue }
+    let width = base_codec::parse_int64_str(tail.slice(0,x)).unwrap_or(0L)
+    let height = base_codec::parse_int64_str(android_decimal_prefix(tail.slice(x+3,tail.length()))).unwrap_or(0L)
+    if width <= 0L || height <= 0L || width > 16384L || height > 16384L { continue }
+    let data = row.slice(corners+mark.length(),row.length())
+    let end = data.index_of("]}")
+    if end < 0 { continue }
+    let radii : Array[Double] = []
+    let mut rounded = false
+    for corner in ["TopLeft","TopRight","BottomRight","BottomLeft"] {
+      let key = "position="+corner+", radius="
+      let at = data.slice(0,end).index_of(key)
+      let radius = if at < 0 { 0L } else {
+        base_codec::parse_int64_str(android_decimal_prefix(data.slice(at+key.length(),end))).unwrap_or(0L)
+      }
+      if radius > 0L { rounded = true }
+      radii.push(radius.to_double()/width.to_double())
+    }
+    if !rounded { continue }
+    let panel = AndroidPanel::{width:width.to_int(),height:height.to_int(),corners:radii.to_imm()}
+    let key = width.to_string()+"x"+height.to_string()
+    let mut seen = false
+    for i in 0..<sizes.length() {
+      if sizes[i] == key { panels[i] = panel; seen = true; break }
+    }
+    if !seen { sizes.push(key); panels.push(panel) }
+  }
+  panels
+}
+
+fn android_decimal_prefix(raw : String) -> String {
+  let mut end = 0
+  while end < raw.length() && raw.code_unit_at(end) >= 48 && raw.code_unit_at(end) <= 57 { end += 1 }
+  raw.slice(0,end)
+}
+
+fn android_screen_size(rows : Array[String]) -> (Int,Int) {
+  let mut size = (0,0)
+  for row in rows {
+    let line = row.trim()
+    if !line.starts_with("Physical size: ") && !line.starts_with("Override size: ") { continue }
+    let pieces = line.split(": ")[1].split("x")
+    if pieces.length() != 2 { continue }
+    let width = base_codec::parse_int64_str(pieces[0]).unwrap_or(0L)
+    let height = base_codec::parse_int64_str(pieces[1]).unwrap_or(0L)
+    if width < 1L || width > 16384L || height < 1L || height > 16384L { continue }
+    size = (width.to_int(),height.to_int())
+    if line.starts_with("Override size: ") { break }
+  }
+  size
+}
+
+fn AndroidScreen::shape(self : AndroidScreen, views : ScreenViews) -> base_codec::Json {
+  let (width,height) = self.size.lock()
+  self.size.unlock()
+  let fields = [input_word("id",self.id),input_word("kind","simulator"),input_word("title",self.title),
+    input_int("width",width),input_int("height",height),("peek",base_codec::json_bool(true))]
+  if self.model != "" { fields.push(input_word("model",self.model)) }
+  if self.panels.length() > 0 {
+    let panels : Array[base_codec::Json] = []
+    for panel in self.panels {
+      let corners : Array[base_codec::Json] = []
+      for radius in panel.corners { corners.push(base_codec::json_num(radius)) }
+      panels.push(base_codec::json_obj([input_int("width",panel.width),input_int("height",panel.height),("corners",base_codec::json_arr(corners))]))
+    }
+    fields.push(("panels",base_codec::json_arr(panels)))
+  }
+  if self.since > 0L {
+    fields.push(("since",base_codec::json_int64(self.since)))
+    fields.push(("closable",base_codec::json_bool(true)))
+  }
+  for field in views.people(self.id) { fields.push(field) }
+  base_codec::json_obj(fields)
+}

@@ -1643,6 +1643,7 @@ function fuzzAgent(rng) {
   if (rng.next() < 0.3) session.compactions = rng.pick([0, 1, 4]);
   if (rng.next() < 0.5) session.runtimeSessionId = "rs-1";
   if (rng.next() < 0.3) session.afresh = rng.pick([true, false]);
+  if (rng.next() < 0.4) session.runtime = rng.pick(["agy", "claude"]);
   const agent = { status, session };
   if (rng.next() < 0.7) agent.turns = [{ startedAt: 1795440000000, endedAt: 1795440000000 + rng.int(0, 7_200_000) }, { startedAt: 5, endedAt: 4 }, { startedAt: 1 }];
   if (rng.next() < 0.7) agent.jobs = [{ name: "web", port: 3000, state: "running" }, { name: "ci", watch: true, state: "running" }, { name: "build", state: "running" }, { name: "", state: "running" }, { name: 42, state: "running" }, { name: "old", state: "exited", exitCode: 0 }].filter(() => rng.next() < 0.7);
@@ -1701,8 +1702,9 @@ test("Sub-suite 9: an agent in brief and the words it reads a call with TS vs Pi
       const now = 1795441000000;
       const station = rng.next() < 0.5;
       const threshold = rng.pick([undefined, 0, 1, 2.5]);
-      const [cold, coldIn] = briefTs.cacheCold(agents, now, station, threshold);
-      const got = await rpc.call("brief.card", { agent, live, stations: stationsObj, lang, agents, now, station, ...(threshold !== undefined ? { threshold } : {}) });
+      const agyColdAfterHour = rng.next() < 0.5;
+      const [cold, coldIn] = briefTs.cacheCold(agents, now, station, threshold, agyColdAfterHour);
+      const got = await rpc.call("brief.card", { agent, live, stations: stationsObj, lang, agents, now, station, agyColdAfterHour, ...(threshold !== undefined ? { threshold } : {}) });
       assertExact(briefTs.card(structuredClone(agent), structuredClone(live), stations), got.card, `card ${lang} #${i}`);
       assertExact(briefTs.latestOf(agent, live, stations), got.latest, `latestOf ${lang} #${i}`);
       assertExact(briefTs.usageNow(agent.session, live), got.usage, `usageNow ${lang} #${i}`);
@@ -1817,6 +1819,15 @@ function hMessage(rng) {
 function hPrompt(rng) {
   const parts = [];
   if (rng.next() < 0.3) parts.push("[Delivered at 2026-12-03T00:22:23.951Z (UTC)]");
+  if (rng.next() < 0.25) parts.push(rng.pick([
+    '<workspace-projects>\nTags: "ops", "backend"\n</workspace-projects>',
+    '<workspace-projects>\nProjects: "alpha", "x</workspace-projects>y"\nTags: "ops"\n</workspace-projects>',
+    '<workspace-projects>Projects: "alpha"</workspace-projects>',
+    "<workspace-projects>\n</workspace-projects>",
+    "Why does <workspace-projects> leak in history?",
+    "Look at <workspace-projects>\nIt leaks.",
+    '<workspace-projects>Projects: "alpha"',
+  ]));
   if (rng.next() < 0.2) parts.push("<stillfail-instructions>\n<message from=\"x\" ts=\"1\">not a message</message>\n</stillfail-instructions>");
   const n = rng.int(0, 3);
   for (let i = 0; i < n; i++) parts.push(hMessage(rng));
@@ -2330,6 +2341,13 @@ test("Sub-suite 14: Slack elsewhere (markdownOf, heardFiles, readItem, elsewhere
   for (const connect of [null, {}, { connection: { state: "connected", botUserId: "U1" }, name: "bot" }, { connection: { state: "reconnecting", botUserId: "U1" } }, { connection: { state: "off", botUserId: "U1" } }, { connection: { state: "connected" } }]) {
     assertExact(presentTs.botOf(connect), await rpc.call("elsewhere.botOf", { connect }), `botOf ${JSON.stringify(connect)}`);
   }
+  for (const [label, e] of [
+    ["agy1526-feishu", { at: "2026-12-08T05:45:00.000Z", kind: "tool_call", tool: "MCP Tool chat_post", callId: "c-agy-1", text: JSON.stringify({ Arguments: { to: "oc_67c6/om_x100", text: "plain L1 rule" }, ServerName: "stillfail", ToolName: "chat_post" }) }],
+    ["agy1526-3p", { at: "2026-12-08T05:45:01.000Z", kind: "tool_call", tool: "MCP Tool chat_post", callId: "c-agy-2", text: JSON.stringify({ Arguments: { to: "oc_67c6/om_x100", text: "ignored" }, ServerName: "github", ToolName: "chat_post" }) }],
+    ["agy1526-trunc", { at: "2026-12-08T05:45:02.000Z", kind: "tool_call", tool: "MCP Tool chat_post", callId: "c-agy-3", text: '{"Arguments":{"to":"oc_67c6/om_x100","text":"kept"}\n… (40 more characters)' }],
+  ]) {
+    assertExact(elsewhereTs.readItem(9000, structuredClone(e)), await rpc.call("elsewhere.readItem", { i: 9000, e }), `readItem ${label}`);
+  }
   assert.deepEqual([...kinds].sort(), ["none", "result", "said"], "every kind of item met");
   assert.ok(said > per, `said things met: ${said}`);
   counts.suite14Items = items;
@@ -2732,7 +2750,7 @@ test("Sub-suite 17: driveBrowse, connects, loginShown and client reports TS vs P
       const pathPick = () => rng.pick([...paths, "nope", "src/zz", ""]);
       const owner = rng.pick(["page", "tab"]);
       const place = rng.pick(["left", "right"]);
-      const topic = () => ({ topic: "driveBrowse", owner, place, view: rng.pick(["columns", "tree", "list", "grid"]), station: ST, root, path: pathPick(), ...(rng.next() < 0.5 ? { write: true } : {}) });
+      const topic = () => ({ topic: "driveBrowse", owner, place, view: rng.pick(["columns", "tree", "list", "grid"]), station: ST, root, path: pathPick(), ...(rng.next() < 0.5 ? { write: true } : {}), ...(rng.next() < 0.3 ? { filter: rng.pick(["a", " TXT ", "file", "中", "", "  ", "Ä", "zz", ".", "\u3000md\u3000", "İ"]) } : {}) });
       const probes = [topic(), topic(), { ...topic(), owner: "other" }, { ...topic(), place: "elsewhere" }, { ...topic(), root: "/other" }];
       const stations = { ws: [{ station: ST, name: "Mac", home: "/Users/lin" }, { station: "ws/b", name: "Linux box", home: null }, { station: "ws/c", name: "c", home: "C:\\Users\\lin" }] };
       let views = rng.pick([{}, { sort: "time" }, { sort: "size-down", hidden: "shown" }, { sort: "kind" }, { sort: "bogus-down" }, { hidden: "no" }]);
@@ -2909,7 +2927,7 @@ test("Sub-suite 17: driveBrowse, connects, loginShown and client reports TS vs P
   }
   for (let i = 0; i < per * 2; i++) {
     const attrs = rng.next() < 0.1 ? rng.pick([null, "x", [1]]) : {};
-    if (attrs && typeof attrs === "object" && !Array.isArray(attrs)) for (let k = rng.int(0, 6); k > 0; k--) attrs[rng.pick(["from", "to", "cut", "hangs", "stalls", "path", "session", "bytes", "waited", "text"])] = rng.pick([true, false, 3, 2.5, -1, "short", "😀".repeat(70), "x".repeat(80), null, { a: 1 }, [1]]);
+    if (attrs && typeof attrs === "object" && !Array.isArray(attrs)) for (let k = rng.int(0, 6); k > 0; k--) attrs[rng.pick(["from", "to", "cut", "hangs", "stalls", "path", "session", "bytes", "waited", "text", "core_kind", "core_decode_ms", "worst_frame_ms", "worst_tree_ms", "worst_msgs_ms", "worst_paint_ms"])] = rng.pick([true, false, 3, 2.5, -1, "short", "😀".repeat(70), "x".repeat(80), null, { a: 1 }, [1]]);
     const call = callsTs.parseCall("client.metric", { kind: "bar_switch", attrs });
     assertExact(call.attrs, await rpc.call("client.metricAttrs", { attrs }), `metric attrs ${JSON.stringify(attrs)}`);
     n.reports++;
@@ -2918,6 +2936,67 @@ test("Sub-suite 17: driveBrowse, connects, loginShown and client reports TS vs P
 });
 
 // ---------------------------------------------------------------------------
+// Sub-suite 18c: the Profile overview's 模型缓存 (`views/model-cache.ts` `modelCaches`) of what stations said of their
+// accounts' last hours (GET /profiles/pace's `cacheHours` / `cacheQuarters`), each span, before and after
+// `ModelCacheView`'s shape, against the Pion core's `present::model_caches`.
+// ---------------------------------------------------------------------------
+test("Sub-suite 18c: modelCache rows of the stations' cache statistic TS vs Pion (fixed + fuzz)", async () => {
+  const mcTs = await import("../../../client/core-ts/src/views/model-cache.ts");
+  const rng = makeRng(Number(process.env.L3_SEED ?? 0x18c));
+  const per = Number(process.env.L3_CACHE_N ?? 160);
+  const HOUR = 3_600_000;
+  const STATIONS = ["ws/a", "ws/b", "ws/c"];
+  const RUNTIMES = ["claude", "codex", "agy", "kiro", "", "grok"];
+  const MODELS = ["claude-opus-5-5", "anthropic/claude-opus-5.5", "claude-fable-5-2[1m]", "gpt-6.2-sol", "gemini-4-neon", "kimi-k3", "", "o"];
+  const one = (xs) => xs[rng.int(0, xs.length - 1)];
+  const strip = (o) => JSON.parse(JSON.stringify(o));
+  const n = { cases: 0, rows: 0, trends: 0, unpriced: 0, noDrop: 0 };
+  const bucket = (at) => {
+    const totalIn = rng.pick([0, rng.int(1, 9_000_000)]);
+    const cont = rng.int(0, 40);
+    const drop = rng.int(0, cont);
+    const b = { at, model: one(MODELS), runtime: one(RUNTIMES), totalIn, cacheRead: rng.int(0, totalIn), cont, drop, dropHot: rng.int(0, drop),
+      dropTtl: rng.int(0, drop), dropSwitch: rng.int(0, drop), expTok: rng.pick([0, rng.int(1, 3_000_000)]), lostTok: rng.int(0, 900_000) };
+    if (rng.next() < 0.85) b.penaltyUsd = rng.int(0, 90_000) / 1000;
+    if (rng.next() < 0.03) b.at = "x";
+    return b;
+  };
+  const paceOf = (now) => {
+    const pace = {};
+    for (const st of STATIONS) {
+      if (rng.next() < 0.15) continue;
+      const h = Math.floor(now / HOUR);
+      const q = Math.floor(now / 900_000);
+      pace[st] = { profiles: {}, cacheHours: Array.from({ length: rng.int(0, 60) }, () => bucket(h - rng.int(0, 200))),
+        cacheQuarters: Array.from({ length: rng.int(0, 40) }, () => bucket(q - rng.int(0, 40))) };
+    }
+    return pace;
+  };
+  const check = async (pace, now, span, what) => {
+    const stations = Object.keys(pace).concat(["ws/none"]);
+    const ts = strip(mcTs.modelCaches(stations, (st) => pace[st], now, span));
+    assertExact(ts, await rpc.call("model.caches", { stations, pace, now, span, lang: "zh" }), `${what} ${span} modelCaches`);
+    const r = conform(TOPIC_SHAPES.modelCache, ts);
+    assert.ok("ok" in r, `TS conform refused: ${r.error}`);
+    assertExact(r.ok, await rpc.call("model.caches", { stations, pace, now, span, lang: "zh", shaped: true }), `${what} ${span} shaped`);
+    n.cases++;
+    for (const row of ts.rows) {
+      n.rows++;
+      if (row.trend !== "") n.trends++;
+      if (row.n[8] === -1) n.unpriced++;
+      if (row.n[1] === -1) n.noDrop++;
+    }
+  };
+  const NOW = Date.UTC(2026, 11, 5, 18, 7, 33);
+  for (const span of mcTs.CACHE_SPANS) await check({}, NOW, span, "none");
+  for (let i = 0; i < per; i++) {
+    const now = NOW + rng.int(0, 30 * HOUR);
+    const pace = strip(paceOf(now));
+    for (const span of mcTs.CACHE_SPANS) await check(pace, now, span, `case ${i}`);
+  }
+  assert.ok(n.rows > per && n.trends > 0 && n.unpriced > 0 && n.noDrop > 0, JSON.stringify(n));
+});
+
 // Sub-suite 18 (4H-16b): the Profile overview's pools (`views/profiles-overview.ts` `profilesOverview`, made anew):
 // each pool's accounts and their hours as their stations kept them, the week on simulated, its pace, the hours it goes
 // without and #9994's `neededAccounts` / `neededPlan`, and the models' speed, before and after `ProfilesOverviewView`'s
@@ -3281,26 +3360,14 @@ test("Sub-suite 22: highlight.ts ink and markdown.ts parse TS vs Pion (fixed + f
     for (let k = rng.int(0, 30); k > 0; k--) s += rng.pick(BITS);
     await askInk(s, rng.pick(LANGS));
   }
-  // the Markdown tree, read as its words
-  const words = (node, src) => {
-    if (typeof node === "string") return node;
-    if (typeof node[0] === "number") return src.slice(node[0], node[1]);
-    const [kind, first, second] = node;
-    const attrs = (a) => Object.fromEntries(Object.entries(a).filter(([k]) => k !== "drawing").map(([k, v]) => [k, Array.isArray(v) && typeof v[0] === "number" ? src.slice(v[0], v[1]) : v]));
-    const kids = (xs) => {
-      const out = [];
-      for (const x of xs.map((c) => words(c, src))) {
-        if (typeof x === "string" && typeof out[out.length - 1] === "string") out[out.length - 1] += x;
-        else if (x !== "") out.push(x);
-      }
-      return out;
-    };
-    if (first === undefined) return [kind];
-    if (Array.isArray(first)) return second !== undefined ? [kind, kids(first), attrs(second)] : [kind, kids(first)];
-    return [kind, attrs(first)];
-  };
+  // the Markdown tree, as it is: a run of the text where markdown.ts finds it (`[start, end]`), else the words
   const askMd = async (text) => {
-    const ts = markdownTs.parse(text).map((node) => words(node, text));
+    const strip = (node) => {
+      if (Array.isArray(node)) return node.map(strip);
+      if (node === null || typeof node !== "object") return node;
+      return Object.fromEntries(Object.entries(node).filter(([k]) => k !== "drawing").map(([k, v]) => [k, strip(v)]));
+    };
+    const ts = strip(JSON.parse(JSON.stringify(markdownTs.parse(text))));
     const undrawn = (node) => {
       if (Array.isArray(node)) return node.map(undrawn);
       if (node === null || typeof node !== "object") return node;

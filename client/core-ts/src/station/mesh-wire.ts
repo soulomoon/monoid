@@ -10,17 +10,20 @@ import type { Credential } from "../cloud.ts";
 import type { Inner } from "../core.ts";
 import { hooks } from "../core/execute.ts";
 import { CoreError } from "../error.ts";
+import { featureEnabled } from "../features.ts";
 import { t } from "../i18n.ts";
 import type { Iroh } from "../iroh.ts";
 import { claimBy } from "../lock.ts";
-import { BULK_SLOW_BPS, HOT_RELAYS, IDLE_HOT_RELAYS, type CredentialSource, type Link, Mesh, type MeshEnv, type Presented, type Reply, relayHost, SPEED_MIN_BYTES, SPEED_SLOW_MIN_MS } from "../mesh.ts";
+import { BULK_SLOW_BPS, HOT_RELAYS, IDLE_HOT_RELAYS, type CredentialSource, type Link, Mesh, type MeshEnv, type Presented, type Reply, readDeviceId, relayHost, SPEED_MIN_BYTES, SPEED_SLOW_MIN_MS } from "../mesh.ts";
 import { PAIR_ALPN } from "../pair.ts";
 import * as prefs from "../prefs.ts";
 import { RELAY, type Place, type Status } from "../status.ts";
 import { route } from "../route.ts";
+import { service } from "../trace.ts";
 import { utf8 } from "../util.ts";
+import { ofAddress } from "../workspace.ts";
 import type { StationAddr } from "./addr.ts";
-import { BATCH_LINES, BULK, BULK_LANE, IDEMPOTENCY_KEY, IDEMPOTENT, NDJSON, NO_HEDGE, READS } from "./requests.ts";
+import { BATCH_LINES, BULK, BULK_LANE, EVENT_STREAM, HUB_FALLBACK_CODE, IDEMPOTENCY_KEY, IDEMPOTENT, NDJSON, NO_HEDGE, READS, wireHeaders, wireOnly } from "./requests.ts";
 import { HubStationWire } from "./hub-wire.ts";
 import type { LinkNet, PeerDiag, RequestHead, ScreenAsk, StationWire, TerminalAsk, WireReply, WireSocket } from "./wire.ts";
 import { RECHECKING } from "./words.ts";
@@ -28,6 +31,9 @@ import { RECHECKING } from "./words.ts";
 /// The header a station's reply to a screen's view says the token its frames go as datagrams under with
 /// (station/src/mesh/screens.ts `answerScreen`).
 const DGRAM_HEADER = "x-screen-dgram";
+
+/// Host OSes where `client/shell` can mark iroh sockets with DSCP (`IP_TOS` / `IPV6_TCLASS`).
+const DSCP_OSES = new Set(["linux", "android", "macos"]);
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -116,6 +122,17 @@ export type MeshWireEnv = {
   lockWaiting?: (workspace: string, station: string) => CoreError | null;
 };
 
+/// Whether a request keeps its station active until its reply is read (`MeshWire.isActive`): one that keeps it active
+/// at all (asked in the foreground, or a write), while it is in flight (a download, an upload's part, a preview's
+/// stream), but an event stream (`accept: text/event-stream`), which runs as long as the station is linked: only its
+/// opening counts, as any request's; one answered as an event stream is let go of as its head comes (`request`).
+export function transfer(head: RequestHead): boolean {
+  const noHedge = head.headers.some(([k]) => k.toLowerCase() === NO_HEDGE);
+  const write = !["GET", "HEAD"].includes(head.method.toUpperCase()) && !onlyReads(head);
+  const events = head.headers.some(([k, v]) => k.toLowerCase() === "accept" && v.toLowerCase().includes(EVENT_STREAM));
+  return (!noHedge || write) && !events;
+}
+
 /// Each request goes on the link to its station's address (`Mesh.link`): its workspace's.
 export class MeshWire implements StationWire {
   readonly #env: MeshWireEnv;
@@ -123,14 +140,16 @@ export class MeshWire implements StationWire {
   readonly #idempotent = new Set<string>();
   /// By station address: until when a recent foreground request keeps the station active.
   readonly #activeUntil = new Map<string, number>();
-  /// By station address: open interactive duplex sockets (screen, terminal, farview, socket).
+  /// By station address: open interactive duplex sockets (screen, terminal, farview, socket) and requests in flight
+  /// that keep it active (until each reply is read: `transfer`).
   readonly #liveSockets = new Map<string, number>();
 
   constructor(env: MeshWireEnv) {
     this.#env = env;
   }
 
-  /// Whether `addr` has an open interactive socket or handled a foreground request within `IDLE_GRACE_MS`.
+  /// Whether `addr` has an open interactive socket or transfer in flight, or handled a foreground request within
+  /// `IDLE_GRACE_MS`.
   isActive(addr: string, now: number): boolean {
     return (this.#liveSockets.get(addr) ?? 0) > 0 || (this.#activeUntil.get(addr) ?? -Infinity) > now;
   }
@@ -141,16 +160,23 @@ export class MeshWire implements StationWire {
   }
 
   #holdSocket(addr: string, mesh: Mesh): Effect.Effect<void, never, import("effect").Scope.Scope> {
+    return Effect.asVoid(this.#hold(addr, mesh));
+  }
+
+  /// Held as `#liveSockets` counts it until the scope closes, or before by what it gives back (once, however often).
+  #hold(addr: string, mesh: Mesh): Effect.Effect<() => void, never, import("effect").Scope.Scope> {
     return Effect.suspend(() => {
       this.#liveSockets.set(addr, (this.#liveSockets.get(addr) ?? 0) + 1);
       mesh.refreshIdle?.(addr);
-      return Effect.addFinalizer(() =>
-        Effect.sync(() => {
-          const left = (this.#liveSockets.get(addr) ?? 0) - 1;
-          if (left > 0) this.#liveSockets.set(addr, left);
-          else this.#liveSockets.delete(addr);
-        }),
-      );
+      let held = true;
+      const letGo = () => {
+        if (!held) return;
+        held = false;
+        const left = (this.#liveSockets.get(addr) ?? 0) - 1;
+        if (left > 0) this.#liveSockets.set(addr, left);
+        else this.#liveSockets.delete(addr);
+      };
+      return Effect.as(Effect.addFinalizer(() => Effect.sync(letGo)), letGo);
     });
   }
 
@@ -186,15 +212,18 @@ export class MeshWire implements StationWire {
       const noHedge = head.headers.some(([k]) => k.toLowerCase() === NO_HEDGE);
       const write = !["GET", "HEAD"].includes(head.method.toUpperCase()) && !onlyReads(head);
       if (!noHedge || write) self.#noteActive(key, mesh);
-      const sent: RequestHead = noHedge || bulk || laneHeader !== undefined
-        ? { ...head, headers: head.headers.filter(([k]) => { const low = k.toLowerCase(); return low !== NO_HEDGE && low !== BULK && low !== BULK_LANE; }) }
-        : head;
+      // (a transfer outlasting the grace, its window hidden meanwhile, keeps its station active until its reply is read)
+      const letGo = transfer(head) ? yield* self.#hold(key, mesh) : null;
+      // (why the Hub handed it here, said on the dial's span: `stillfail.hub_fallback_code`)
+      const fallback = head.headers.find(([k]) => k.toLowerCase() === HUB_FALLBACK_CODE)?.[1];
+      const said = fallback !== undefined ? { hub_fallback_code: fallback } : undefined;
+      const sent: RequestHead = wireOnly(head.headers) ? { ...head, headers: wireHeaders(head.headers) } : head;
       const pickLink = (attempt = 0) =>
         bulk && lane !== null && typeof mesh.bulkLinkAt === "function"
-          ? mesh.bulkLinkAt(key, lane + attempt, credentials, theirs, off, asker)
+          ? mesh.bulkLinkAt(key, lane + attempt, credentials, theirs, off, asker, said)
           : bulk && typeof mesh.bulkLink === "function"
-            ? mesh.bulkLink(key, credentials, theirs, off, asker)
-            : mesh.link(key, credentials, theirs, off, asker);
+            ? mesh.bulkLink(key, credentials, theirs, off, asker, said)
+            : mesh.link(key, credentials, theirs, off, asker, said);
       const checkGuard = (): Effect.Effect<void, CoreError> =>
         guard && !guard() ? Effect.fail(new CoreError("auth_stale", t("core-misc.auth.stale"))) : Effect.void;
       yield* checkGuard();
@@ -324,6 +353,9 @@ export class MeshWire implements StationWire {
       // streamed line-by-line, which comes as the station reads each of it. Use the actual response type for batches so
       // an old station falling back to whole JSON still times normally, while keeping Accept: text/event-stream's rule.
       const replyType = (reply.headers.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "").split(";", 1)[0]!.trim().toLowerCase();
+      // (an event stream answered to an asker that took anything, a preview page's: open as long as it is followed, so it
+      // keeps its station active no longer than its opening did)
+      if (replyType === EVENT_STREAM) letGo?.();
       const streams =
         head.headers.some(([k, v]) => k.toLowerCase() === "accept" && v.includes("text/event-stream")) ||
         replyType === BATCH_LINES ||
@@ -461,7 +493,7 @@ export class MeshWire implements StationWire {
       const mesh = yield* waiting(status, RELAY, t("station.core.connecting"), env.mesh());
       yield* self.#holdSocket(key, mesh);
       const link = yield* waiting(status, { station: key }, t("station.core.connecting"), mesh.link(key, env.credentials(station.workspace), env.relays(station.workspace), env.off?.(station.workspace), `${head.method.toUpperCase()} ${route(head.path)}`));
-      const [reply, send] = yield* link.socket(head);
+      const [reply, send] = yield* link.socket({ ...head, headers: wireHeaders(head.headers) });
       yield* Effect.addFinalizer(() => Effect.sync(() => reply.cancel()));
       return { reply: { status: reply.status, headers: reply.headers, body: reply.body, via: link.path() }, send };
     });
@@ -487,7 +519,7 @@ export class MeshWire implements StationWire {
       const ask = (l: Link) => {
         const token = screen.peek ? 0 : mesh.mediaToken();
         const more = (taking: boolean) => ({ screen: { ...screen, ...(screen.audio && mesh.decodesOpus() ? { opus: true } : {}), ...(taking ? { datagrams: token } : {}), self: mesh.deviceId() } });
-        return Effect.map(l.duplex(head, more, token), ([reply, send]) => {
+        return Effect.map(l.duplex({ ...head, headers: wireHeaders(head.headers) }, more, token), ([reply, send]) => {
           // (a station from before sends them on the stream: the stream's own frames, as before)
           const datagrams = reply.datagrams === true && reply.headers.some(([k, v]) => k.toLowerCase() === DGRAM_HEADER && v === String(token));
           return [l, { ...reply, datagrams }, send] as [Link, Reply, import("./wire.ts").SocketOut];
@@ -532,7 +564,7 @@ export class MeshWire implements StationWire {
       const mesh = yield* waiting(status, RELAY, t("station.core.connecting"), env.mesh());
       yield* self.#holdSocket(key, mesh);
       const link = yield* waiting(status, { station: key }, t("station.core.connecting"), mesh.link(key, env.credentials(station.workspace), env.relays(station.workspace), env.off?.(station.workspace), "terminal"));
-      const [reply, send] = yield* link.duplex(head, { terminal });
+      const [reply, send] = yield* link.duplex({ ...head, headers: wireHeaders(head.headers) }, { terminal });
       yield* Effect.addFinalizer(() => Effect.sync(() => reply.cancel()));
       return { reply: { status: reply.status, headers: reply.headers, body: reply.body, via: link.path() }, send };
     });
@@ -546,7 +578,7 @@ export class MeshWire implements StationWire {
       const mesh = yield* waiting(status, RELAY, t("station.core.connecting"), env.mesh());
       yield* self.#holdSocket(key, mesh);
       const link = yield* waiting(status, { station: key }, t("station.core.connecting"), mesh.link(key, env.credentials(station.workspace), env.relays(station.workspace), env.off?.(station.workspace), "farview"));
-      const [reply, send] = yield* link.duplex(head, { farview: { screen } });
+      const [reply, send] = yield* link.duplex({ ...head, headers: wireHeaders(head.headers) }, { farview: { screen } });
       yield* Effect.addFinalizer(() => Effect.sync(() => reply.cancel()));
       return { reply: { status: reply.status, headers: reply.headers, body: reply.body, via: link.path() }, send };
     });
@@ -658,9 +690,16 @@ function takes(inner: Inner): Pick<MeshEnv, "takes" | "incoming"> {
 }
 
 /// Whether `addr` has no visible UI focus, no active station-scoped topic subscription, and no recent foreground wire traffic.
-function isStationIdle(inner: Inner, addr: string, wireActive?: (addr: string) => boolean): boolean {
+/// With every window of every UI hidden (`Attend.shownNow`, not merely out of focus), what the hidden pages still hold
+/// subscribed keeps nothing active: only the wire does (a foreground request within `IDLE_GRACE_MS`, a stream both ways
+/// or a request still in flight: `MeshWire.isActive`), and the mesh's own leases (`Mesh.busy`, which an on-demand link's
+/// release waits on). A UI, or a window, that never said whether it is in view counts as looking, as before.
+export function isStationIdle(inner: Inner, addr: string, wireActive?: (addr: string) => boolean, onDemand = false): boolean {
   if (wireActive?.(addr)) return false;
-  if (inner.attention?.attend.focusedStations().has(addr)) return false;
+  if (onDemand) return true;
+  const attend = inner.attention?.attend;
+  if (attend?.focusedStations().has(addr)) return false;
+  if (attend?.shownNow?.() === false) return true;
   if (typeof inner.store?.liveTopics === "function") {
     for (const t of inner.store.liveTopics()) {
       if (t.station === addr && ACTIVE_STATION_TOPICS.has(t.topic) && inner.store.inUse(t)) return false;
@@ -674,6 +713,9 @@ function isStationIdle(inner: Inner, addr: string, wireActive?: (addr: string) =
 /// it a device waiting to be confirmed is told its credential was refused, and asks the cloud for another at each try).
 export function meshEnv(inner: Inner, iroh: Iroh, wireActive?: (addr: string) => boolean): MeshEnv {
   const leaves=new LeafLinks();
+  const procEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  const hostTestChannel = (inner.host as { testChannel?(): boolean }).testChannel?.() ?? false;
+  const backupSlow = featureEnabled("backupSlowTiming", undefined, hostTestChannel) && procEnv?.STILLFAIL_NO_BACKUP_SLOW_TIMING !== "1";
   return {
     prepare: leaves.prepare,
     linked: leaves.linked,
@@ -683,10 +725,17 @@ export function meshEnv(inner: Inner, iroh: Iroh, wireActive?: (addr: string) =>
     iroh,
     wakes: inner.wakes,
     ...STATION_MESH,
+    ...(backupSlow ? {} : { backupTiming: null }),
     dht: () => prefs.dhtOn(inner.data),
+    ...(DSCP_OSES.has(service.os) ? { dscp: () => prefs.meshDscpOf(inner.data) } : {}),
     ...takes(inner),
     hotRelays: HOT_RELAYS,
-    ...(inner.host.appKeys ? { idleHotRelays: IDLE_HOT_RELAYS, idle: (addr) => isStationIdle(inner, addr, wireActive) } : {}),
+    idleHotRelays: IDLE_HOT_RELAYS,
+    away: (addr) => {
+      const inView = inner.attention?.attend.currentWorkspaces?.();
+      return inView != null && inView.size > 0 && !inView.has(ofAddress(addr));
+    },
+    idle: (addr) => isStationIdle(inner, addr, wireActive, inner.meshNow?.()?.isOnDemand?.(addr)),
     refusal: refusedForLock,
   };
 }
@@ -711,6 +760,8 @@ export function meshWire(inner: Inner): StationWire {
           );
           if (made._tag === "Success") {
             up = made.success;
+            up.setBackground(inner.attention?.attend.shown() === false);
+            hub.syncOnDemand();
             // This run's `/v1/me` may have come while it came up on the relays kept from the last.
             const told = inner.cloudSync.relays;
             if (told !== null) up.retune(told, inner.cloudSync.entriesNow(), inner.cloudSync.entryTargetsNow());
@@ -722,6 +773,7 @@ export function meshWire(inner: Inner): StationWire {
     });
   inner.mesh = get;
   inner.meshNow = () => up;
+  inner.deviceId = () => readDeviceId(inner.host, up);
   inner.cloudSync.onRelays = (relays, entries, targets) => up?.retune(relays, entries, targets);
   wire = new MeshWire({
     mesh: get,
@@ -733,18 +785,42 @@ export function meshWire(inner: Inner): StationWire {
     lockRefused: (workspace, station, theirs, told) => hooks.lockRefused?.(inner, workspace, station, theirs, told) ?? null,
     lockWaiting: (workspace, station) => hooks.lockWaiting?.(inner, workspace, station) ?? null,
   });
-  return new HubStationWire(wire, {
+  const lockActive = (workspace: string): boolean => {
+    const h = inner.data.record("lock", workspace) as { entries?: { kind?: string }[] } | undefined;
+    const workspaceView = inner.data.shared({ topic: "workspace", workspace }) as { locked?: boolean } | undefined;
+    return workspaceView?.locked === true || (Array.isArray(h?.entries) && h.entries.length > 0 && h.entries[h.entries.length - 1]?.kind !== "disable");
+  };
+  const hub = new HubStationWire(wire, {
+    mesh: get,
+    meshNow: () => up,
     host: inner.host,
     runner: inner.runner,
     connectorsChanged: (workspace, available) => inner.hubConnectors?.changed(workspace, available),
+    hubChanged: () => inner.hubShown?.changed(),
     hubFor: (workspace) => inner.cloudSync.workspaceHub(workspace),
-    workspacesForUrl: (url) => inner.cloudSync.workspacesForHubUrl(url),
-    fetchHubToken: (workspace, pkSha256) =>
+    workspacesForUrl: (url, account) => inner.cloudSync.workspacesForHubUrl(url, account).filter((ws) => inner.stations.linksWorkspace(ws) && !lockActive(ws)),
+    fetchHubToken: (workspace, pkSha256, account, session) =>
       Effect.gen(function* () {
-        const sub = yield* inner.cloudSync.owner(workspace);
+        const sub = account ?? (yield* inner.cloudSync.owner(workspace));
+        if (session !== undefined && inner.accounts.sessionId(sub) !== session) {
+          return yield* Effect.fail(new CoreError("auth_stale", t("core-misc.auth.stale")));
+        }
         const ans = yield* inner.provider.request(sub, "POST", "/v1/hub/token", { pk_sha256: pkSha256 });
+        if (session !== undefined && inner.accounts.sessionId(sub) !== session) {
+          return yield* Effect.fail(new CoreError("auth_stale", t("core-misc.auth.stale")));
+        }
         if (ans !== null && typeof ans === "object" && typeof (ans as J).token === "string" && typeof (ans as J).expires_at === "number") {
-          return { token: (ans as J).token as string, expiresAt: (ans as J).expires_at as number };
+          const rec = ans as J;
+          const workspaces = Array.isArray(rec.workspaces) && rec.workspaces.every((w: unknown) => typeof w === "string")
+            ? rec.workspaces as string[]
+            : undefined;
+          const hubUrl = typeof rec.hub_url === "string" ? rec.hub_url : undefined;
+          return {
+            token: rec.token as string,
+            expiresAt: rec.expires_at as number,
+            ...(workspaces !== undefined ? { workspaces } : {}),
+            ...(hubUrl !== undefined ? { hubUrl } : {}),
+          };
         }
         return null;
       }),
@@ -753,9 +829,16 @@ export function meshWire(inner: Inner): StationWire {
         inner.cloudSync.credential(workspace, device, fresh, up?.deviceId() ?? "iroh", null),
         (c) => c.credential,
       ),
-    lockActive: (workspace) => {
-      const h = inner.data.record("lock", workspace) as { entries?: { kind?: string }[] } | undefined;
-      return Array.isArray(h?.entries) && h.entries.length > 0 && h.entries[h.entries.length - 1]?.kind !== "disable";
-    },
+    lockActive,
   });
+  inner.data.onChange((topic) => {
+    if (topic.topic === "workspace" || topic.topic === "lock" || topic.topic === "*") hub.syncOnDemand();
+  });
+  inner.store.authGen.onBoundary((ev) => {
+    if (ev.kind === "workspace") hub.authBoundary(ev.workspace);
+    else if (ev.kind === "global") hub.authBoundary();
+  });
+  inner.cloudSync.onAccountHubAuthChange((account, session) => hub.accountAuthBoundary(account, session));
+  inner.accounts.onChange(() => hub.syncOnDemand());
+  return hub;
 }

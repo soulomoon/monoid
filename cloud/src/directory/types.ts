@@ -1,4 +1,4 @@
-import { STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
+import { RIGS_PER_WORKSPACE, STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
 import type { Env } from "../env";
 import type { Lang } from "../i18n.ts";
 import { isIconUrl } from "../icons";
@@ -21,15 +21,21 @@ export const ENROLLMENT_TTL_SEC = 60 * 60;
 export const LOCK_REQUEST_TTL_SEC = 7 * 24 * 60 * 60;
 export const LIMITS = { openInvitations: 50, pushPerUser: 32 };
 /**
- * What an account may create and how many people each workspace it created may hold (its creator among them). A code
- * or the admin's say makes an account standard (#standard); the admin's own go up to the old bounds.
+ * What an account may create, and how many people, full stations and rigs each workspace it created may hold (its
+ * creator among the people). A code or the admin's say makes an account standard (#standard); the admin's own go up
+ * to the old bounds. A lower cap never removes what a workspace already holds: it only refuses what would be added.
  */
 export const PLANS = {
-  free: { workspaces: 1, members: 1 },
-  standard: { workspaces: 5, members: 6 },
-  admin: { workspaces: 32, members: 200 },
+  free: { workspaces: 2, members: 2, stations: 3, rigs: 3 },
+  standard: { workspaces: 5, members: 5, stations: 10, rigs: 10 },
+  admin: { workspaces: 32, members: 200, stations: STATIONS_PER_WORKSPACE, rigs: RIGS_PER_WORKSPACE },
 } as const;
 export type Plan = keyof typeof PLANS;
+/** What an account may create and each workspace it created may hold: its plan's, the free one raised by referrals
+ * (directory/referrals.ts `freeCaps`). */
+export type AccountCaps = { plan: Plan; workspaces: number; members: number; stations: number; rigs: number };
+/** What a workspace may hold: its own limits (`enterprise`, one the admin made for a company), or its creator's. */
+export type WorkspaceCaps = { plan: Plan | "enterprise"; members: number; stations: number; rigs: number };
 
 /** The events socket's subprotocols (api.ts socketToken). */
 export const EVENTS_PROTOCOLS = ["stillfail-events"] as const;
@@ -120,7 +126,7 @@ export type PersonLockAsk = { sub: string; root?: string; genesis?: string; afte
 /** What each of the directory's calls serves, as its load is counted (adminLoad); "other" for one not listed. */
 export const FAMILIES: Record<string, string> = {
   accountFor: "signin", appleAccount: "signin", linkApple: "signin", upsertUser: "signin", joinBySignIn: "signin", openToSignIn: "admin",
-  me: "me", invitationsFor: "me", setOwnPicture: "me", deleteAccount: "me", revokeSessions: "me",
+  me: "me", invitationsFor: "me", referral: "me", claimReferral: "me", setOwnPicture: "me", deleteAccount: "me", revokeSessions: "me",
   isBeta: "beta",
   seen: "sockets", closed: "sockets", stationConnected: "sockets", stationState: "sockets", stationLeft: "sockets", stationSaid: "sockets", stationPersonLockAsks: "sockets",
   fetch: "sockets", webSocketMessage: "sockets", webSocketClose: "sockets", webSocketError: "sockets",
@@ -130,20 +136,21 @@ export const FAMILIES: Record<string, string> = {
 };
 for (const name of ["workspace", "createWorkspace", "updateWorkspace", "deleteWorkspace", "invite", "previewInvitation", "acceptInvitation", "acceptById", "declineById", "revokeInvitation",
   "feedbackOf", "memberFeedbackReply", "setRole", "removeMember", "addMembers", "mailFailed", "removeAdded", "setRelays", "setWay", "manages", "createEnrollment", "createRigEnrollment", "updateStation", "setStationMode", "removeStation", "memberRole", "recordDevice", "credentialDevice", "devices",
-  "lock", "appendLock", "clearLock", "requestLock", "lockRequests", "dropLockRequest", "provisionKeys", "createProvisionKey", "revokeProvisionKey"]) FAMILIES[name] = "workspaces";
+  "lock", "appendLock", "clearLock", "requestLock", "lockRequests", "dropLockRequest", "provisionKeys", "createProvisionKey", "revokeProvisionKey", "workspaceL4es", "setWorkspaceL4es", "deleteWorkspaceL4es"]) FAMILIES[name] = "workspaces";
 for (const name of ["adminUsers", "setMayCreate", "adminPending", "setPending", "removePending", "setBlocked", "setBeta", "adminDeleteWorkspace", "adminCreateWorkspace", "adminSetLimits",
   "adminEnrollment", "adminWorkspaces", "inviteCodes", "createInviteCode", "revokeInviteCode", "adminFeedback", "setFeedbackStatus", "replyToFeedback", "adminLoad", "noteOperator", "isAdminAccount",
   "adminFeedbackItem", "adminAddOwners", "adminRemoveAdded", "recordAudit", "adminAudit", "auditName",
-  "adminKeys", "createAdminKey", "revokeAdminKey", "verifyAdminKey",
-  "adminHubConfig", "adminSetHubConfig", "adminRotateHubKey", "adminSetWorkspaceHub"]) FAMILIES[name] = "admin";
+  "adminKeys", "createAdminKey", "createScopedAdminKey", "revokeAdminKey", "verifyAdminKey",
+  "adminHubConfig", "adminSetHubConfig", "adminRotateHubKey", "adminSetWorkspaceHub", "adminRotateHubWakeToken"]) FAMILIES[name] = "admin";
 FAMILIES.hubKeys = "me";
+FAMILIES.hubWakeTarget = "stations";
 FAMILIES.hubTokenContextForUser = "me";
 FAMILIES.hubTokenContextForStation = "stations";
 /** The tables that are this object's own, not moved into another cloud: its sockets' generations, the outbox to the
  * objects (made again as things change), its counts, the views as last told (`#told`: begun again by the next change,
  * at a version above any before), who opened its console (noteOperator: noted again as they open the other's), and
  * what its operators changed there (recordAudit: the console's own record, begun again in the other). */
-export const MOVE_SKIPPED = new Set(["outbox", "live", "hits", "told", "operators", "admin_audit", "hub_config"]);
+export const MOVE_SKIPPED = new Set(["outbox", "live", "hits", "told", "operators", "admin_audit", "hub_config", "workspace_l4es"]);
 for (const name of ["moveExport", "moveImport", "moveAccounts"]) FAMILIES[name] = "admin";
 // The relays' list: the operator's (a relay's counters and its enrolling are "other"); the cron's reading of it.
 for (const name of ["relayList", "relayPut", "relayRemove", "relayToken", "relayTokenRevoke"]) FAMILIES[name] = "admin";
@@ -151,7 +158,7 @@ FAMILIES.relaysNow = "broadcast";
 FAMILIES.relayQuarantineState = "broadcast";
 FAMILIES.relaySetQuarantined = "broadcast";
 /** What it runs for itself rather than being called for. */
-export const UNCOUNTED = new Set(["constructor", "handOff", "migrateStationMembers", "migrateFreePlan", "send", "settled", "sweep"]);
+export const UNCOUNTED = new Set(["constructor", "handOff", "migrateStationMembers", "migrateFreePlan", "migrateStationCapFloor", "send", "settled", "sweep"]);
 
 export function cleanName(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -185,15 +192,15 @@ export function emailsOf(value: unknown): string[] {
   return wanted;
 }
 
-/** The largest member limit and the largest legacy station argument accepted from older clients. */
-export const LIMITS_MAX = { members: 1000, stations: 256 } as const;
+/** The largest member and full station limits a workspace of its own may have. */
+export const LIMITS_MAX = { members: 1000, stations: STATIONS_PER_WORKSPACE } as const;
 
-/** A workspace's member limit; accept the older station argument but use the shared cap. */
+/** A workspace's own member and full station limits (its rigs keep RIGS_PER_WORKSPACE). */
 export function limitsOf(input: { members?: unknown; stations?: unknown }): { members: number; stations: number } {
   const whole = (v: unknown, max: number) => (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= max ? v : fail(400, "invalid_limits"));
   const members = whole(input.members, LIMITS_MAX.members);
-  whole(input.stations, LIMITS_MAX.stations);
-  return { members, stations: STATIONS_PER_WORKSPACE };
+  const stations = whole(input.stations, LIMITS_MAX.stations);
+  return { members, stations };
 }
 
 /**
@@ -232,7 +239,7 @@ export function viewTold(before: AlikeView, now: AlikeView, manager: boolean): V
   const was = before as unknown as Record<string, unknown>;
   const is = now as unknown as Record<string, unknown>;
   for (const key of new Set([...Object.keys(was), ...Object.keys(is)])) {
-    if (key === "station_memberships" || key in KEYED) continue;
+    if (key === "station_memberships" || (!manager && key === "l4es") || key in KEYED) continue;
     if (!(key in is)) told.unset.push(key);
     else if (JSON.stringify(was[key]) !== JSON.stringify(is[key])) told.set[key] = is[key];
   }

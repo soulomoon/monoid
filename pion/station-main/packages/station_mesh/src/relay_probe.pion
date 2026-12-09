@@ -1,0 +1,302 @@
+// End-to-end relay probe & recovery cooldown state machine (`station/src/mesh/relays.ts` `PROBE` / `RecoverState`).
+
+import "base_codec"
+
+pub let PROBE_STARTUP_GRACE_MS : Int64 = 120000L
+pub let PROBE_EVERY_HEALTHY : Int = 4
+pub let PROBE_FAILURES_TO_RECOVER : Int = 3
+pub let PROBE_COOLDOWN_MS : Int64 = 600000L
+pub let PROBE_COOLDOWN_MAX_MS : Int64 = 3600000L
+pub let PROBE_RECENT_REACH_MS : Int64 = 60000L
+pub let MAX_PROBES_PER_TICK : Int = 4
+
+/// Persisted recovery cooldown state (`<data>/run/relay-probe-recover.json`).
+pub struct RecoverState {
+  pub last_recover_at : Int64
+  pub cooldown_ms : Int64
+}
+
+pub fn recover_state_to_json(state : RecoverState) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("lastRecoverAt", base_codec::json_int64(state.last_recover_at)),
+    ("cooldown", base_codec::json_int64(state.cooldown_ms)),
+  ]))
+}
+
+pub fn parse_recover_state_json(raw : String) -> Option[RecoverState] {
+  let j = match base_codec::json_parse(raw) {
+    Ok(v) if v is Obj(_) => v
+    _ => return None
+  }
+  let last = match base_codec::json_get(j, "lastRecoverAt") {
+    Some(Num(n, _)) => n.to_int64()
+    _ => return None
+  }
+  let cd = match base_codec::json_get(j, "cooldown") {
+    Some(Num(n, _)) => n.to_int64()
+    _ => return None
+  }
+  Some(RecoverState::{ last_recover_at: last, cooldown_ms: cd })
+}
+
+pub struct RelayStatusRow {
+  pub url : String
+  pub connected : Bool
+  pub conflict : Bool
+}
+
+pub enum ProbeResult {
+  Ok
+  Offline
+  Failed(String)
+  Unsupported(String)
+}
+
+pub enum ProbeTickPlan {
+  Skip(Bool)
+  Probe(Array[String])
+}
+
+pub enum ProbeStepAction {
+  Next
+  Done(Bool)
+  Recover(RecoverState)
+}
+
+pub struct ProbeWatch {
+  pub started_at : Int64
+  pub startup_grace_ms : Int64
+  pub every_healthy : Int
+  pub failures_to_recover : Int
+  pub cooldown_ms : Int64
+  pub cooldown_max_ms : Int64
+  pub recent_reach_ms : Int64
+  mut failures : Int
+  streak_failed : Map[String, Bool]
+  mut healthy_ticks : Int
+  mut unsupported : Bool
+  mut last_recover_at : Option[Int64]
+  mut cooldown : Int64
+  mut tick_probed : Int
+  mut tick_failed : Array[String]
+}
+
+pub fn ProbeWatch::new(started_at : Int64) -> ProbeWatch {
+  ProbeWatch::{
+    started_at: started_at,
+    startup_grace_ms: PROBE_STARTUP_GRACE_MS,
+    every_healthy: PROBE_EVERY_HEALTHY,
+    failures_to_recover: PROBE_FAILURES_TO_RECOVER,
+    cooldown_ms: PROBE_COOLDOWN_MS,
+    cooldown_max_ms: PROBE_COOLDOWN_MAX_MS,
+    recent_reach_ms: PROBE_RECENT_REACH_MS,
+    failures: 0,
+    streak_failed: Map::new(),
+    healthy_ticks: 0,
+    unsupported: false,
+    last_recover_at: None,
+    cooldown: PROBE_COOLDOWN_MS,
+    tick_probed: 0,
+    tick_failed: [],
+  }
+}
+
+pub fn ProbeWatch::load_recover(self : ProbeWatch, kept : Option[RecoverState]) -> Unit {
+  match kept {
+    None => ()
+    Some(k) => {
+      if k.last_recover_at <= self.started_at + 60000L && self.started_at - k.last_recover_at <= self.cooldown_max_ms * 2L {
+        self.last_recover_at = Some(k.last_recover_at)
+        let clamped = if k.cooldown_ms < self.cooldown_ms {
+          self.cooldown_ms
+        } else if k.cooldown_ms > self.cooldown_max_ms {
+          self.cooldown_max_ms
+        } else {
+          k.cooldown_ms
+        }
+        self.cooldown = clamped
+      }
+    }
+  }
+}
+
+pub fn ProbeWatch::recover_state(self : ProbeWatch) -> Option[RecoverState] {
+  match self.last_recover_at {
+    Some(at) => Some(RecoverState::{ last_recover_at: at, cooldown_ms: self.cooldown })
+    None => None
+  }
+}
+
+pub fn ProbeWatch::is_unsupported(self : ProbeWatch) -> Bool {
+  self.unsupported
+}
+
+pub fn ProbeWatch::failure_count(self : ProbeWatch) -> Int {
+  self.failures
+}
+
+fn ProbeWatch::cooled_down(self : ProbeWatch, now_ms : Int64) -> Bool {
+  match self.last_recover_at {
+    Some(at) if now_ms - at >= self.cooldown => {
+      self.cooldown = self.cooldown_ms
+      self.last_recover_at = None
+      true
+    }
+    _ => false
+  }
+}
+
+pub fn ProbeWatch::begin_tick(
+  self : ProbeWatch,
+  now_ms : Int64,
+  up : Bool,
+  reachable : Option[String],
+  rest : Array[String],
+  ours : Array[String],
+  status : Array[RelayStatusRow],
+  last_relay_reach_at : Option[Int64],
+) -> ProbeTickPlan {
+  if self.unsupported { return ProbeTickPlan::Skip(false) }
+  if !up {
+    self.failures = 0
+    self.streak_failed.clear()
+    return ProbeTickPlan::Skip(false)
+  }
+  let reach_url = match reachable { Some(u) => u; None => return ProbeTickPlan::Skip(false) }
+  match last_relay_reach_at {
+    Some(reached) if now_ms >= reached && now_ms - reached < self.recent_reach_ms => {
+      self.failures = 0
+      self.streak_failed.clear()
+      let cleared = self.cooled_down(now_ms)
+      self.healthy_ticks = 0
+      return ProbeTickPlan::Skip(cleared)
+    }
+    _ => ()
+  }
+  let mut any_connected = false
+  let mut any_conflict = false
+  let connected : Map[String, Bool] = Map::new()
+  for row in status {
+    if row.connected {
+      any_connected = true
+      connected.set(bare_relay_url(row.url), true)
+    }
+    if row.conflict { any_conflict = true }
+  }
+  let suspect = (status.length() > 0 && !any_connected) || any_conflict || self.failures > 0
+  if !suspect {
+    self.healthy_ticks += 1
+    if self.healthy_ticks < self.every_healthy {
+      return ProbeTickPlan::Skip(false)
+    }
+  }
+  self.healthy_ticks = 0
+  // Build deduplicated pool: [reachable, ...connectedRelays, ...rest]
+  let pool : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add_pool = fn(u : String) -> Unit {
+    let b = bare_relay_url(u)
+    if b != "" && !seen.contains(b) {
+      seen.set(b, true)
+      pool.push(u)
+    }
+  }
+  add_pool(reach_url)
+  for u in ours {
+    if connected.contains(bare_relay_url(u)) { add_pool(u) }
+  }
+  for u in rest { add_pool(u) }
+  // Bucket sort by rank: 0 = connected & not streak_failed, 1 = not connected & not streak_failed, 2 = streak_failed
+  let candidates : Array[String] = []
+  for rank in 0..<3 {
+    for u in pool {
+      let b = bare_relay_url(u)
+      let r = if self.streak_failed.contains(b) { 2 } else if connected.contains(b) { 0 } else { 1 }
+      if r == rank { candidates.push(u) }
+    }
+  }
+  self.tick_probed = 0
+  self.tick_failed = []
+  ProbeTickPlan::Probe(candidates)
+}
+
+pub fn ProbeWatch::record_probe(
+  self : ProbeWatch,
+  now_ms : Int64,
+  relay : String,
+  res : ProbeResult,
+  remaining_candidates : Array[String],
+) -> ProbeStepAction {
+  self.tick_probed += 1
+  match res {
+    Unsupported(_) => {
+      self.failures = 0
+      self.streak_failed.clear()
+      self.unsupported = true
+      return ProbeStepAction::Done(false)
+    }
+    Ok => {
+      self.failures = 0
+      self.streak_failed.clear()
+      let cleared = self.cooled_down(now_ms)
+      return ProbeStepAction::Done(cleared)
+    }
+    Offline => {
+      if self.tick_probed < MAX_PROBES_PER_TICK && remaining_candidates.length() > 0 {
+        return ProbeStepAction::Next
+      }
+    }
+    Failed(_) => {
+      self.tick_failed.push(relay)
+      self.streak_failed.set(bare_relay_url(relay), true)
+      if self.tick_failed.length() < 3 && self.tick_probed < MAX_PROBES_PER_TICK && remaining_candidates.length() > 0 {
+        return ProbeStepAction::Next
+      }
+    }
+  }
+  self.finish_tick(now_ms, remaining_candidates)
+}
+
+pub fn ProbeWatch::finish_tick(
+  self : ProbeWatch,
+  now_ms : Int64,
+  remaining_candidates : Array[String],
+) -> ProbeStepAction {
+  if self.tick_failed.length() == 0 {
+    return ProbeStepAction::Done(false)
+  }
+  let mut exhausted = remaining_candidates.length() == 0
+  if !exhausted && self.tick_failed.length() < 3 {
+    let mut all_failed_before = true
+    for c in remaining_candidates {
+      if !self.streak_failed.contains(bare_relay_url(c)) {
+        all_failed_before = false
+        break
+      }
+    }
+    if all_failed_before { exhausted = true }
+  }
+  if self.tick_failed.length() == 1 && !exhausted {
+    return ProbeStepAction::Done(false)
+  }
+  self.failures += 1
+  if self.failures < self.failures_to_recover || now_ms - self.started_at < self.startup_grace_ms {
+    return ProbeStepAction::Done(false)
+  }
+  match self.last_recover_at {
+    Some(at) if now_ms - at < self.cooldown => return ProbeStepAction::Done(false)
+    _ => ()
+  }
+  let next_cd = match self.last_recover_at {
+    None => self.cooldown_ms
+    Some(_) => {
+      let doubled = self.cooldown * 2L
+      if doubled > self.cooldown_max_ms { self.cooldown_max_ms } else { doubled }
+    }
+  }
+  self.cooldown = next_cd
+  self.last_recover_at = Some(now_ms)
+  self.failures = 0
+  self.streak_failed.clear()
+  ProbeStepAction::Recover(RecoverState::{ last_recover_at: now_ms, cooldown_ms: next_cd })
+}

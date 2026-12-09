@@ -9,9 +9,10 @@ import "station_store"
 //   kept: a chat shown here is never dropped; what maps its threads, accounts and connects stays, for the pages that may
 //   still come after (`AFTER_SHOWN`), however late (a sender up again a day on still sends them: contract `tail-late`);
 // - that goes once no page of it can come any more: its chat no longer here (handed on, or gone), or a newer hand-over
-//   of it begun here (its checks passed); looked at as this station starts and as each hand-over begins, never on a
-//   timer, never by age. The hand-over is then `recycled`, which its sender is never told as `done` (its word alone):
-//   a page still owed is refused, never put in without what maps it.
+//   of it begun here (its checks passed); looked at as this station starts (single-pass index build) and for the
+//   arriving chat's own keys as each hand-over begins, never on a timer, never by age. The hand-over is then
+//   `recycled`, which its sender is never told as `done` (its word alone): a page still owed is refused, never put in
+//   without what maps it.
 
 // Undo lists of an import's state (handover_ctx.pion `import_state_json`): what a drop takes out or puts back.
 let UNDO_LISTS : Array[String] = ["sessions","befores","members","entries","letters","rows","before","written"]
@@ -67,29 +68,251 @@ fn shown_done(meta : base_codec::Json, here : Array[String], newer : Array[Strin
   false
 }
 
-// Each shown hand-over here that is done with (`shown_done`; `newer`: the chats a hand-over begun now is of) let go:
-// its record of what it put in, then its step `recycled` (never `done`: that is its sender's word alone). One not
-// done with has what only a drop would undo let go, where a stop left it. One that cannot be read or written is left
-// for the next time. The store is opened once, where a shown one is found.
-fn HandIns::recycle(self : HandIns, w : World, newer : Array[String]) -> Unit {
-  let dir = handover_dir(self.data) + "/in"
-  let mut db : Option[sql_db::Db] = None
-  for name in fs_list_dir(w,dir) {
-    if !name.ends_with(".json") { continue }
-    let id = name.slice(0,name.length() - 5)
-    if !valid_handover_id(id) { continue }
-    let meta = match meta_of(w,self.data,id) { Ok(Some(m)) if jstr(m,"step") == "shown" => m; _ => continue }
-    let d = match db { Some(d) => d; None => match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) { Ok(d) => { db = Some(d); d }; Err(e) => { io_eprintln(w,"handover: nothing let go: " + e.message); return } } }
-    let r = match live_of(d,strs(jget(meta,"keys"))) {
-      Ok(here) if shown_done(meta,here,newer) => match forget_import(d,id) { Ok(_) => Ok(true); Err(e) => Err(e.message) }
-      Ok(_) => match keep_shown(d,id) { Ok(_) => Ok(false); Err(e) => Err(e) }
-      Err(e) => Err(e)
-    }
-    match r {
-      Ok(true) => match save_meta(self.data,id,with_step(meta,"recycled")) { Err(e) => io_eprintln(w,"handover: " + id + " not let go: " + e); Ok(_) => () }
-      Ok(false) => ()
-      Err(e) => io_eprintln(w,"handover: " + id + " not let go: " + e)
+// In-memory index of active `replica/handover/in/<id>.json` records so `HandIns::begin`,
+// `HandIns::recycle_for_keys`, and `SpoolGate` updates run in O(1) per chat trip regardless of how many
+// historical `shown`/`done`/`recycled`/`dropped` records are kept on disk (handover-bounded.test.ts).
+pub struct HandInIndex {
+  mut loaded : Bool
+  coming : Map[String, Array[String]]
+  shown_by_key : Map[String, Array[String]]
+  // Active `coming` or `shown` handovers: id -> (origin, ws), for O(1) SpoolGate init & incremental updates.
+  taking : Map[String, (String, String)]
+  gate_deltas : Array[(String, String, String, Bool)]
+  mut disk_reads : Int
+  mut dir_scans : Int
+}
+
+pub fn HandInIndex::new() -> HandInIndex {
+  HandInIndex::{ loaded: false, coming: Map::new(), shown_by_key: Map::new(), taking: Map::new(), gate_deltas: [], disk_reads: 0, dir_scans: 0 }
+}
+
+fn hand_in_index_add_shown(shown_by_key : Map[String, Array[String]], id : String, keys : Array[String]) -> Unit {
+  for k in keys {
+    let arr = match shown_by_key.get(k) { Some(xs) => xs; None => { let a : Array[String] = []; shown_by_key.set(k, a); a } }
+    if !arr.contains(id) { arr.push(id) }
+  }
+}
+
+fn hand_in_index_remove_shown(shown_by_key : Map[String, Array[String]], id : String, keys : Array[String]) -> Unit {
+  for k in keys {
+    match shown_by_key.get(k) {
+      Some(xs) => {
+        let kept : Array[String] = []
+        for x in xs { if x != id { kept.push(x) } }
+        if kept.length() == 0 { let _ = shown_by_key.remove(k) } else { shown_by_key.set(k, kept) }
+      }
+      None => ()
     }
   }
-  match db { Some(d) => d.close(); None => () }
+}
+
+fn HandIns::ensure_indexed(self : HandIns, w : World) -> Unit {
+  let idx = self.in_index.lock()
+  if idx.loaded {
+    self.in_index.unlock()
+    return
+  }
+  let dir = handover_dir(self.data) + "/in"
+  idx.dir_scans = idx.dir_scans + 1
+  for name in fs_list_dir(w, dir) {
+    if !name.ends_with(".json") { continue }
+    let id = name.slice(0, name.length() - 5)
+    if !valid_handover_id(id) { continue }
+    idx.disk_reads = idx.disk_reads + 1
+    match read_meta(w, self.data, id) {
+      Some(m) => {
+        let step = jstr(m, "step")
+        let origin = jstr(m, "origin")
+        let ws = jstr(m, "ws")
+        if step == "coming" {
+          idx.coming.set(id, strs(jget(m, "keys")))
+          idx.taking.set(id, (origin, ws))
+        } else if step == "shown" {
+          hand_in_index_add_shown(idx.shown_by_key, id, strs(jget(m, "keys")))
+          idx.taking.set(id, (origin, ws))
+        }
+      }
+      None => ()
+    }
+  }
+  idx.loaded = true
+  self.in_index.unlock()
+}
+
+fn HandIns::has_coming_conflict(self : HandIns, w : World, id : String, keys : Array[String]) -> Bool {
+  self.ensure_indexed(w)
+  let idx = self.in_index.lock()
+  for cid in idx.coming.keys() {
+    if cid == id { continue }
+    for k in idx.coming[cid] {
+      if keys.contains(k) {
+        self.in_index.unlock()
+        return true
+      }
+    }
+  }
+  self.in_index.unlock()
+  false
+}
+
+fn HandIns::note_coming(self : HandIns, id : String, origin : String, ws : String, keys : Array[String]) -> Unit {
+  let idx = self.in_index.lock()
+  idx.coming.set(id, keys)
+  idx.taking.set(id, (origin, ws))
+  idx.gate_deltas.push((origin, ws, id, true))
+  self.in_index.unlock()
+}
+
+fn HandIns::note_shown(self : HandIns, id : String, origin : String, ws : String, keys : Array[String], done : Bool) -> Unit {
+  let idx = self.in_index.lock()
+  let _ = idx.coming.remove(id)
+  if done {
+    hand_in_index_remove_shown(idx.shown_by_key, id, keys)
+    let _ = idx.taking.remove(id)
+    idx.gate_deltas.push((origin, ws, id, false))
+  } else {
+    hand_in_index_add_shown(idx.shown_by_key, id, keys)
+    idx.taking.set(id, (origin, ws))
+  }
+  self.in_index.unlock()
+}
+
+fn HandIns::note_ended(self : HandIns, id : String, origin : String, ws : String, keys : Array[String]) -> Unit {
+  let idx = self.in_index.lock()
+  let _ = idx.coming.remove(id)
+  hand_in_index_remove_shown(idx.shown_by_key, id, keys)
+  let _ = idx.taking.remove(id)
+  idx.gate_deltas.push((origin, ws, id, false))
+  self.in_index.unlock()
+}
+
+// Initial `(origin, ws, id)` set for `SpoolGate::reset` after `HandIns::settle`, zero extra disk I/O.
+pub fn HandIns::taking_snapshot(self : HandIns) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  let idx = self.in_index.lock()
+  for id in idx.taking.keys() {
+    let (o, ws) = idx.taking[id]
+    out.push((o, ws, id))
+  }
+  self.in_index.unlock()
+  out
+}
+
+// Incremental `(origin, ws, id, taking)` deltas since the last drain for O(1) `SpoolGate::set` updates.
+pub fn HandIns::drain_gate_updates(self : HandIns) -> Array[(String, String, String, Bool)] {
+  let out : Array[(String, String, String, Bool)] = []
+  let idx = self.in_index.lock()
+  for u in idx.gate_deltas { out.push(u) }
+  idx.gate_deltas.clear()
+  self.in_index.unlock()
+  out
+}
+
+pub fn HandIns::disk_reads_count(self : HandIns) -> Int {
+  let idx = self.in_index.lock()
+  let n = idx.disk_reads
+  self.in_index.unlock()
+  n
+}
+
+pub fn HandIns::dir_scans_count(self : HandIns) -> Int {
+  let idx = self.in_index.lock()
+  let n = idx.dir_scans
+  self.in_index.unlock()
+  n
+}
+
+struct RecycleDb {
+  mut db : Option[sql_db::Db]
+}
+
+fn HandIns::recycle_one_shown(self : HandIns, w : World, id : String, meta : base_codec::Json, newer : Array[String], slot : RecycleDb) -> Bool {
+  let d = match slot.db {
+    Some(d) => d
+    None => match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=5000) {
+      Ok(d) => { slot.db = Some(d); d }
+      Err(e) => { io_eprintln(w, "handover: nothing let go: " + e.message); return false }
+    }
+  }
+  let keys = strs(jget(meta, "keys"))
+  let r = match live_of(d, keys) {
+    Ok(here) if shown_done(meta, here, newer) => match forget_import(d, id) { Ok(_) => Ok(true); Err(e) => Err(e.message) }
+    Ok(_) => match keep_shown(d, id) { Ok(_) => Ok(false); Err(e) => Err(e) }
+    Err(e) => Err(e)
+  }
+  match r {
+    Ok(true) => match save_meta(self.data, id, with_step(meta, "recycled")) {
+      Err(e) => { io_eprintln(w, "handover: " + id + " not let go: " + e); false }
+      Ok(_) => { self.note_ended(id, jstr(meta, "origin"), jstr(meta, "ws"), keys); true }
+    }
+    Ok(false) => false
+    Err(e) => { io_eprintln(w, "handover: " + id + " not let go: " + e); false }
+  }
+}
+
+// Recycle only the earlier `shown` handovers of `newer` keys (O(1) per arrival, never scanning all `/in/`).
+fn HandIns::recycle_for_keys(self : HandIns, w : World, newer : Array[String]) -> Unit {
+  self.ensure_indexed(w)
+  let candidates : Array[String] = []
+  let idx = self.in_index.lock()
+  for k in newer {
+    match idx.shown_by_key.get(k) {
+      Some(ids) => { for id in ids { if !candidates.contains(id) { candidates.push(id) } } }
+      None => ()
+    }
+  }
+  self.in_index.unlock()
+  if candidates.length() == 0 { return }
+  let slot = RecycleDb::{ db: None }
+  for id in candidates {
+    let idx2 = self.in_index.lock()
+    idx2.disk_reads = idx2.disk_reads + 1
+    self.in_index.unlock()
+    let meta = match meta_of(w, self.data, id) { Ok(Some(m)) if jstr(m, "step") == "shown" => m; _ => continue }
+    let _ = self.recycle_one_shown(w, id, meta, newer, slot)
+  }
+  match slot.db { Some(d) => d.close(); None => () }
+}
+
+// Startup single-pass settle: drops `coming`, recycles done `shown`, and populates `in_index` in one scan.
+fn HandIns::settle_and_index(self : HandIns, w : World) -> Unit {
+  let dir = handover_dir(self.data) + "/in"
+  if !fs_mkdir_p(w, dir) { return }
+  let kept_shown : Array[(String, String, String, Array[String])] = []
+  let mut reads = 0
+  let slot = RecycleDb::{ db: None }
+  for name in fs_list_dir(w, dir) {
+    if !name.ends_with(".json") { continue }
+    let id = name.slice(0, name.length() - 5)
+    if !valid_handover_id(id) { continue }
+    reads = reads + 1
+    match read_meta(w, self.data, id) {
+      Some(m) => {
+        let step = jstr(m, "step")
+        if step == "coming" {
+          match self.drop(w, id, m) { Err(e) => io_eprintln(w, "handover: " + id + " not dropped: " + e); Ok(_) => () }
+        } else if step == "shown" {
+          if !self.recycle_one_shown(w, id, m, [], slot) {
+            kept_shown.push((id, jstr(m, "origin"), jstr(m, "ws"), strs(jget(m, "keys"))))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  match slot.db { Some(d) => d.close(); None => () }
+  let idx = self.in_index.lock()
+  idx.coming.clear()
+  idx.shown_by_key.clear()
+  idx.taking.clear()
+  idx.gate_deltas.clear()
+  for entry in kept_shown {
+    let (id, origin, ws, keys) = entry
+    hand_in_index_add_shown(idx.shown_by_key, id, keys)
+    idx.taking.set(id, (origin, ws))
+  }
+  idx.disk_reads = idx.disk_reads + reads
+  idx.dir_scans = idx.dir_scans + 1
+  idx.loaded = true
+  self.in_index.unlock()
 }

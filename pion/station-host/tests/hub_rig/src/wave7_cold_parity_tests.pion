@@ -1,0 +1,164 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn wave7_repeat_byte(ch : String, n : Int) -> String {
+  let mut out = ""
+  let mut chunk = ch
+  let mut rem = n
+  while rem > 0 {
+    if rem % 2 == 1 { out = out + chunk }
+    rem = rem / 2
+    if rem > 0 { chunk = chunk + chunk }
+  }
+  out
+}
+
+fn suite_wave7_cold_hub_policy(w : World) -> Unit {
+  let t = host_runtime::CancelToken::new()
+  let raw_root = station_sys::tmpdir() + "/sf-w7-cold-hub-" + station_sys::random_hex(6).unwrap_or("0")
+  rig_assert(station_sys::mkdir_p(raw_root), "mkdir root")
+  let root = station_sys::realpath(raw_root).unwrap_or(raw_root)
+  let db = match sql_db::Db::create(root + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  rig_assert(station_store::init_schema(db).is_ok(), "init_schema")
+
+  // 1. Oversize (> max_bytes=2048) skips tar compression, keeps originals, marks cold, packs transcript, and does not re-pack.
+  let room1 = root + "/sessions/ember/s-over"
+  let ws1 = room1 + "/workspace"
+  rig_assert(station_sys::mkdir_p(ws1 + "/uploads"), "mkdir ws1/uploads")
+  rig_assert(fs_write(w, ws1 + "/uploads/shot.png", "pic").is_ok(), "write shot.png")
+  rig_assert(fs_write(w, ws1 + "/huge.bin", wave7_repeat_byte("A", 65536)).is_ok(), "write huge.bin")
+  rig_assert(
+    db.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at, archived_by, ws) VALUES('s-over','ember','s-over','claude','cc',?1,'t1',1000,1000,10000,'manual','w1')",
+      [base_codec::json_str(ws1)],
+    ).is_ok(),
+    "seed s-over",
+  )
+
+  let mut hist_packs = 0
+  let owner = host_upkeep::SessionMaintenance::{
+    with_idle: fn(_k : String, _at : Int64, body : () -> Result[Unit, String]) { body()?; Ok(true) },
+    with_archived: fn(_k : String, _at : Int64, body : () -> Result[Unit, String]) { body()?; Ok(true) },
+    pack_history: fn(_k : String, _t : host_runtime::CancelToken) { hist_packs += 1; Ok(()) },
+  }
+  let cad = host_upkeep::ArchiveCadence::new(0L)
+  let n1 = cad.pack_unfinished_archived_limit(w, t, db, root, 0L, 16, owner, now_ms=20000L, archived_ms=604800000L, max_bytes=2048L)
+  rig_assert(n1 == Ok(1), "oversize session processed once")
+  rig_assert(station_sys::lstat_raw(room1 + "/workspace.tar.zst").is_none(), "oversize workspace must not be tar-compressed")
+  rig_assert(station_sys::lstat_raw(ws1 + "/huge.bin").is_some(), "oversize original file preserved")
+  rig_assert(station_sys::lstat_raw(room1 + "/cold").is_some(), "oversize workspace still marked cold")
+  rig_assert(hist_packs == 1, "transcript still packed for oversize workspace")
+
+  // Second pass must NOT re-pack already-cold oversize workspace.
+  let n2 = cad.pack_unfinished_archived_limit(w, t, db, root, 0L, 16, owner, now_ms=30000L, archived_ms=604800000L, max_bytes=2048L)
+  rig_assert(n2 == Ok(0) && hist_packs == 1, "already-cold oversize workspace is not re-packed")
+
+  // 2. Cleaning rebuildable directory (node_modules) drops size below max_bytes=32768 (32 KiB, matching cold-hub.test.ts:399) -> compresses workspace!
+  //    (ext4 allocates 4 KiB blocks per dir/file, so 4 KiB threshold fails on ext4 even after removing node_modules.)
+  let room2 = root + "/sessions/ember/s-rebuild"
+  let ws2 = room2 + "/workspace"
+  rig_assert(station_sys::mkdir_p(ws2 + "/app/node_modules/pkg"), "mkdir node_modules")
+  rig_assert(fs_write(w, ws2 + "/app/node_modules/pkg/big.js", wave7_repeat_byte("B", 131072)).is_ok(), "write big.js")
+  rig_assert(fs_write(w, ws2 + "/small.txt", "tiny").is_ok(), "write small.txt")
+  rig_assert(
+    db.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at, archived_by, ws) VALUES('s-rebuild','ember','s-rebuild','claude','cc',?1,'t2',1000,1000,10001,'manual','w1')",
+      [base_codec::json_str(ws2)],
+    ).is_ok(),
+    "seed s-rebuild",
+  )
+
+  let n3 = cad.pack_unfinished_archived_limit(w, t, db, root, 0L, 16, owner, now_ms=40000L, archived_ms=604800000L, max_bytes=32768L)
+  rig_assert(n3 == Ok(1), "rebuildable-cleaned workspace packed")
+  rig_assert(station_sys::lstat_raw(ws2 + "/app/node_modules").is_none(), "rebuildable node_modules removed")
+  rig_assert(station_sys::lstat_raw(room2 + "/workspace.tar.zst").is_some(), "workspace compressed once rebuildables removed")
+  rig_assert(station_sys::lstat_raw(room2 + "/cold").is_some(), "cold marker written after compression")
+  rig_assert(hist_packs == 2, "transcript packed for rebuildable session")
+
+  // 3. Rapid unarchive -> re-archive skips unpacking via host_upkeep::restore_session's `onlyIfUnarchived` (`if !shown()`) guard.
+  rig_assert(host_upkeep::restore_session(w, t, root, "s-rebuild").is_ok(), "onlyIfUnarchived(archived) ok")
+  rig_assert(station_sys::lstat_raw(room2 + "/workspace.tar.zst").is_some(), "archive stays packed while re-archived")
+  rig_assert(host_upkeep::room_cold(room2), "cold marker stays while re-archived")
+  rig_assert(station_sys::lstat_raw(ws2 + "/small.txt").is_none(), "workspace not unpacked while re-archived")
+
+  // Positive control: once unarchived (archived_at IS NULL), host_upkeep::restore_session unpacks!
+  rig_assert(db.run("UPDATE sessions SET archived_at = NULL WHERE key = 's-rebuild'", []).is_ok(), "unarchive s-rebuild")
+  rig_assert(host_upkeep::restore_session(w, t, root, "s-rebuild").is_ok(), "onlyIfUnarchived(unarchived) ok")
+  rig_assert(station_sys::lstat_raw(room2 + "/workspace.tar.zst").is_none(), "archive unpacked once unarchived")
+  rig_assert(!host_upkeep::room_cold(room2), "cold marker removed once unarchived")
+  rig_assert(fs_read(w, ws2 + "/small.txt") == Ok("tiny"), "workspace file restored")
+
+  // 4. Top-level run_archive_upkeep_if_due propagates `ttl` as `archived_ms`:
+  //    a busy workspace within BUSY_RETRY_EXPIRY_MARGIN_MS (30m) + first backoff (10m) of `archived_at + ttl`
+  //    is marked `cold` unpacked immediately rather than deferred.
+  let ttl = 7L * 86400000L
+  let archived_at = 1000000L
+  let near_expiry = archived_at + ttl - 600000L - 1800000L + 1L
+  let room3 = root + "/sessions/ember/s-expiry-busy"
+  let ws3 = room3 + "/workspace"
+  rig_assert(station_sys::mkdir_p(ws3), "mkdir ws3")
+  rig_assert(fs_write(w, ws3 + "/kept.txt", "kept").is_ok(), "write kept.txt")
+  rig_assert(
+    db.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at, archived_by, ws) VALUES('s-expiry-busy','ember','s-expiry-busy','claude','cc',?1,'t3',1000,1000,?2,'manual','w1')",
+      [base_codec::json_str(ws3), sql_db::int64_to_json(archived_at)],
+    ).is_ok(),
+    "seed s-expiry-busy",
+  )
+  let cad_due = host_upkeep::ArchiveCadence::new(0L)
+  let r_due = cad_due.run_archive_upkeep_if_due(
+    w, t, db, root, near_expiry, ttl, owner,
+    pack_fn=Some(fn(_ws : String) -> Result[Unit, String] { Err("busy: cannot retire the workspace") }),
+  )
+  rig_assert(r_due.is_ok(), "run_archive_upkeep_if_due ok on near-expiry busy workspace")
+  rig_assert(station_sys::lstat_raw(room3 + "/cold").is_some(), "near-expiry busy workspace marked cold immediately via run_archive_upkeep_if_due")
+  rig_assert(station_sys::lstat_raw(room3 + "/workspace.tar.zst").is_none(), "near-expiry busy workspace left unpacked")
+  rig_assert(fs_read(w, ws3 + "/kept.txt") == Ok("kept"), "near-expiry busy workspace files preserved")
+
+  let _ = db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+fn suite_wave7_cold_archive_cancel(w : World) -> Unit {
+  let t = host_runtime::CancelToken::new()
+  let raw_root = station_sys::tmpdir() + "/sf-w7-cold-cancel-" + station_sys::random_hex(6).unwrap_or("0")
+  rig_assert(station_sys::mkdir_p(raw_root), "mkdir root")
+  let root = station_sys::realpath(raw_root).unwrap_or(raw_root)
+  let room = root + "/sessions/ember/s-cancel"
+  let ws = room + "/workspace"
+  let repo_wt_admin = root + "/repos/org/r/.git/worktrees/wt1"
+  rig_assert(station_sys::mkdir_p(ws + "/wt1"), "mkdir wt1")
+  rig_assert(station_sys::mkdir_p(repo_wt_admin), "mkdir wt admin")
+  rig_assert(fs_write(w, ws + "/keep.txt", "precious").is_ok(), "write keep.txt")
+  rig_assert(fs_write(w, ws + "/wt1/.git", "gitdir: " + repo_wt_admin + "\n").is_ok(), "write .git")
+  rig_assert(fs_write(w, repo_wt_admin + "/gitdir", ws + "/wt1/.git\n").is_ok(), "write gitdir")
+
+  // `ready()` stays true through `measure_archive_workspace` (`Measure::walk`), then flips false
+  // only once `write_archive` has ACTUALLY created both the worktree `locked` marker and
+  // `workspace.tar.zst.writing` on disk (line 192 post-tar check), proving real mid-flight cleanup.
+  let mut saw_locked_and_temp = false
+  let res = host_upkeep::pack_workspace(w, t, root, ws, fn() -> Bool {
+    if station_sys::lstat_raw(repo_wt_admin + "/locked").is_some() &&
+    station_sys::lstat_raw(room + "/workspace.tar.zst.writing").is_some() {
+      saw_locked_and_temp = true
+      return false
+    }
+    true
+  })
+  rig_assert(saw_locked_and_temp, "cancellation triggered only after locked marker and workspace.tar.zst.writing existed on disk")
+  rig_assert(res.is_err(), "cancelled pack_workspace must return Err")
+  rig_assert(station_sys::lstat_raw(room + "/workspace.tar.zst").is_none(), "no archive published on mid-flight cancel")
+  rig_assert(station_sys::lstat_raw(room + "/workspace.tar.zst.writing").is_none(), "staging temp file cleaned up")
+  rig_assert(station_sys::lstat_raw(repo_wt_admin + "/locked").is_none(), "worktree lock released on mid-flight cancel")
+  rig_assert(fs_read(w, ws + "/keep.txt") == Ok("precious"), "original workspace files preserved")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

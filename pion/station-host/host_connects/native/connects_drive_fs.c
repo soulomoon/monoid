@@ -875,6 +875,12 @@ fail:
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
+#endif
 #include <unistd.h>
 
 static int64_t hc_stat_mtime_ms(const struct stat *st) {
@@ -1020,7 +1026,34 @@ int hc_path_rename(const char *src, const char *dst) {
 }
 
 int hc_path_publish(const char *src, const char *dst, int replace) {
-  (void)replace;
+  if (!src || !dst) return -EINVAL;
+  if (replace != 0) return hc_path_rename(src, dst);
+#if defined(__APPLE__) && defined(RENAME_EXCL)
+  if (renamex_np(src, dst, RENAME_EXCL) == 0) return 0;
+  if (errno == EEXIST) return -17;
+  if (errno != ENOTSUP && errno != EINVAL && errno != ENOSYS) return -errno;
+#elif defined(__linux__) && defined(SYS_renameat2)
+  if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE) == 0) return 0;
+  if (errno == EEXIST) return -17;
+  if (errno != ENOSYS && errno != EINVAL && errno != EPERM && errno != EOPNOTSUPP) return -errno;
+#endif
+  struct stat st;
+  if (lstat(src, &st) != 0) return -errno;
+  if (S_ISREG(st.st_mode)) {
+    if (link(src, dst) == 0) {
+      if (unlink(src) != 0) {
+        int e = errno;
+        (void)unlink(dst);
+        return -e;
+      }
+      return 0;
+    }
+    if (errno == EEXIST) return -17;
+    if (errno != EXDEV && errno != EPERM && errno != ENOSYS && errno != ENOTSUP && errno != EINVAL) return -errno;
+  }
+  struct stat dst_st;
+  if (lstat(dst, &dst_st) == 0) return -17;
+  if (errno != ENOENT) return -errno;
   return hc_path_rename(src, dst);
 }
 

@@ -12,23 +12,44 @@ import ObjectiveC
 final class VirtualDisplays {
   static let shared = VirtualDisplays()
 
-  /// What a display of its own may be, in points (`Resolution.set`'s size).
-  static let widths = 800...7680
-  static let heights = 600...4320
+  /// What a display of its own may be, in points (`Resolution.set`'s size): at most `widths` × `heights`, its short
+  /// side at least `shortest` and its long side at least `longest` either way round (a phone's 390×844, turned 844×390).
+  static let widths = 1...7680
+  static let heights = 1...4320
+  static let shortest = 360
+  static let longest = 600
   static let name = "still.fail Display"
-  static let hz = 60.0
+  /// The rates it may be at (`hz` asked of `resolution`); none asked, or another, the first.
+  static let rates = [60.0, 120.0]
   /// Points per millimetre at a HiDPI panel's density (about 220 pixels an inch, as a Retina display's).
   static let pointsPerMillimetre = 220.0 / 25.4 / 2
 
-  /// Whether `width`×`height` points is a display of its own's: within its bounds, and a size no mode of the Mac's
-  /// own display has (`modes`, as Resolution offers them).
+  /// Whether `width`×`height` points is a size a display of its own may be.
+  static func fits(width: Int, height: Int) -> Bool {
+    widths.contains(width) && heights.contains(height) && min(width, height) >= shortest && max(width, height) >= longest
+  }
+
+  /// The rate a display of its own is at for `asked`: one of `rates`, else the first.
+  static func rate(_ asked: Double?) -> Double {
+    asked.flatMap { a in rates.first { $0 == a } } ?? rates[0]
+  }
+  /// Whether `width`×`height` points is a display of its own's: within its bounds (`fits`), and a size no mode of the
+  /// Mac's own display has (`modes`, as Resolution offers them).
   static func wanted(width: Int, height: Int, modes: [(Int, Int)]) -> Bool {
-    widths.contains(width) && heights.contains(height) && !modes.contains { $0 == (width, height) }
+    fits(width: width, height: height) && !modes.contains { $0 == (width, height) }
   }
 
   /// The pixels behind `width`×`height` points (HiDPI: twice each way), and its size in millimetres.
   static func spec(width: Int, height: Int) -> (pixelWidth: Int, pixelHeight: Int, millimetres: CGSize) {
     (width * 2, height * 2, CGSize(width: (Double(width) / pointsPerMillimetre).rounded(), height: (Double(height) / pointsPerMillimetre).rounded()))
+  }
+
+  /// The most pixels each way its one display takes (CGVirtualDisplayDescriptor's `maxPixelsWide`/`maxPixelsHigh`),
+  /// as it is first made `width`×`height` points: its longer side's either way, so the same display turns (a phone's
+  /// 390×844 to 844×390), and at least a 1920-point display's.
+  static func most(width: Int, height: Int) -> Int {
+    let spec = spec(width: width, height: height)
+    return max(spec.pixelWidth, spec.pixelHeight, 1920 * 2)
   }
 
   /// Whether macOS has what makes one.
@@ -42,7 +63,10 @@ final class VirtualDisplays {
   private var display: NSObject?
   private(set) var id: CGDirectDisplayID?
   private(set) var size: (Int, Int)?
+  private(set) var hz = VirtualDisplays.rates[0]
   private(set) var physical: CGDirectDisplayID?
+  /// Whether `physical` mirrors it (`mirrors`).
+  private var mirrored = false
   /// Views open on it.
   private var views = 0
 
@@ -59,6 +83,13 @@ final class VirtualDisplays {
     return id == display
   }
 
+  /// Whether the Mac's own display mirrors it (what is on it is then on that display too).
+  var mirroredNow: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return mirrored
+  }
+
   /// Whether the Mac has no display to capture (none online, or the only one asleep for good: a headless Mac mini).
   static func headless() -> Bool {
     var count: UInt32 = 0
@@ -66,37 +97,46 @@ final class VirtualDisplays {
     return count == 0
   }
 
-  /// A display of its own `width`×`height` points (made, or the one there made that size), the Mac's own `physical`
-  /// mirroring it; its id, nil where macOS makes none.
-  func show(width: Int, height: Int, physical: CGDirectDisplayID?) -> CGDirectDisplayID? {
+  /// A display of its own `width`×`height` points at `hz` (one of `rates`, else the first; a mirroring display shows
+  /// it at its own rate) (made, or the one there made that size: one display of its own at most, its one identity),
+  /// the Mac's own `physical` mirroring it; its id, nil where macOS makes none.
+  func show(width: Int, height: Int, hz asked: Double? = nil, physical: CGDirectDisplayID?) -> CGDirectDisplayID? {
+    let rate = VirtualDisplays.rate(asked)
     lock.lock()
     defer { lock.unlock() }
     if let display, let id {
-      guard VirtualDisplays.apply(display, width: width, height: height) else { return nil }
+      guard VirtualDisplays.apply(display, width: width, height: height, hz: rate) else { return nil }
       size = (width, height)
+      hz = rate
       return id
     }
     guard VirtualDisplays.available, let made = VirtualDisplays.make(width: width, height: height) else { return nil }
-    guard VirtualDisplays.apply(made.display, width: width, height: height) else { return nil }
+    guard VirtualDisplays.apply(made.display, width: width, height: height, hz: rate) else { return nil }
     display = made.display
     id = made.id
     size = (width, height)
+    hz = rate
     self.physical = physical
-    if let physical, physical != made.id { VirtualDisplays.mirror(physical, of: made.id) }
+    if let physical, physical != made.id {
+      mirrored = true
+      VirtualDisplays.mirror(physical, of: made.id)
+    }
     return made.id
   }
 
   /// The display of its own gone (the Mac's own no longer mirrors it).
   func remove() {
     lock.lock()
-    let had = display, mirrored = physical
+    let had = display, mirroring = mirrored ? physical : nil
+    mirrored = false
     display = nil
     id = nil
     size = nil
     physical = nil
     views = 0
+    hz = VirtualDisplays.rates[0]
     lock.unlock()
-    if let mirrored { VirtualDisplays.mirror(mirrored, of: kCGNullDirectDisplay) }
+    if let mirroring { VirtualDisplays.mirror(mirroring, of: kCGNullDirectDisplay) }
     // (released here: macOS takes the display away as its last reference goes)
     _ = had
   }
@@ -125,8 +165,9 @@ final class VirtualDisplays {
     let spec = spec(width: width, height: height)
     let descriptor = descriptorClass.init()
     descriptor.setValue(name, forKey: "name")
-    descriptor.setValue(NSNumber(value: UInt32(spec.pixelWidth)), forKey: "maxPixelsWide")
-    descriptor.setValue(NSNumber(value: UInt32(spec.pixelHeight)), forKey: "maxPixelsHigh")
+    let most = most(width: width, height: height)
+    descriptor.setValue(NSNumber(value: UInt32(most)), forKey: "maxPixelsWide")
+    descriptor.setValue(NSNumber(value: UInt32(most)), forKey: "maxPixelsHigh")
     descriptor.setValue(NSValue(size: spec.millimetres), forKey: "sizeInMillimeters")
     descriptor.setValue(NSNumber(value: UInt32(0x5346)), forKey: "vendorID")
     descriptor.setValue(NSNumber(value: UInt32(0x0001)), forKey: "productID")
@@ -142,7 +183,7 @@ final class VirtualDisplays {
   }
 
   /// Its mode: `width`×`height` points, HiDPI, at `hz`.
-  private static func apply(_ display: NSObject, width: Int, height: Int) -> Bool {
+  private static func apply(_ display: NSObject, width: Int, height: Int, hz: Double) -> Bool {
     guard let settingsClass = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
       let modeClass = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type
     else { return false }

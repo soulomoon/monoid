@@ -77,6 +77,23 @@ test("a_list_with_no_rows_says_it_reads_fails_or_has_none", () => {
   const unread = listNote([station("w/a", "A", "offline")], false, false, ["w/a"]);
   assert.deepEqual([unread.empty, unread.failing[0].text], [false, "A 离线 · 尚未读取会话"]);
   assert.equal(listNote([station("w/a", "A", "offline")], false, false, []).empty, true);
+
+  // Filtered view with 0 matching rows once at least one station is read: empty rather than failing/loading peers.
+  const filteredWithDownPeer = listNote(
+    [station("w/a", "down-1", "error"), { ...station("w/b", "down-2", "offline"), cause: "unreached" }, station("w/c", "C", "connecting"), station("w/d", "D", "online")],
+    false,
+    true,
+    ["w/a", "w/b", "w/c"],
+    true,
+  );
+  assert.deepEqual(filteredWithDownPeer, { reading: false, text: "正在读取会话", failing: [], empty: true });
+  // Filtered view before any station has been read still reports loading / failing.
+  const filteredColdFail = listNote([station("w/a", "down-1", "error")], false, false, ["w/a"], true);
+  assert.equal(filteredColdFail.empty, false);
+  assert.equal(filteredColdFail.failing[0].text, "无法连接「down-1」，正在重试");
+  const filteredColdLoad = listNote([station("w/a", "down-1", "connecting")], false, true, ["w/a"], true);
+  assert.equal(filteredColdLoad.reading, true);
+  assert.equal(filteredColdLoad.empty, false);
 });
 
 test("a_skill_reads_without_its_frontmatter", () => {
@@ -153,6 +170,18 @@ test("a_chat_link_is_said_only_while_down_or_coming_back", () => {
   assert.deepEqual(linkShown({ state: "reconnecting" }, "S"), { tone: "busy", text: "正在重新连接「S」" });
   assert.deepEqual(linkShown({ state: "connecting", retrying: true }, "S"), { tone: "busy", text: "正在重新连接「S」" });
   assert.equal(linkShown({ state: "online" }, "S"), null);
+  // (what is not the station out of reach is said as what it is: its update, a side too old, safe mode's refusal)
+  assert.deepEqual(linkShown({ state: "offline", message: "无法连接此 station", cause: "updating" }, "S"), { tone: "busy", text: "「S」正在更新，完成后自动重连" });
+  assert.deepEqual(linkShown({ state: "connecting", last: "offline", retrying: true, cause: "updating" }, ""), { tone: "busy", text: "station 正在更新，完成后自动重连" });
+  assert.equal(linkShown({ state: "online", cause: "updating" }, "S"), null);
+  assert.deepEqual(linkShown({ state: "error", message: "client too old", old: "app" }, "S"), { tone: "trouble", text: "此 app 版本过旧，请更新后再连接「S」", detail: null });
+  assert.deepEqual(linkShown({ state: "error", message: "station too old", old: "station" }, ""), { tone: "trouble", text: "station 版本过旧，请先更新 station", detail: null });
+  assert.deepEqual(linkShown({ state: "offline", message: "此设备尚未获准访问「W」", cause: "lock" }, "S"), { tone: "trouble", text: "安全模式未放行此设备访问「S」", detail: "此设备尚未获准访问「W」" });
+  assert.equal(linkShown({ state: "offline", cause: "lock" }, "").detail, null);
+  // (too old and updating at once: the one the person acts on)
+  assert.equal(linkShown({ state: "error", message: "x", old: "app", cause: "updating" }, "S").text, "此 app 版本过旧，请更新后再连接「S」");
+  assert.equal(linkShown({ state: "error", message: "x", old: "station", cause: "updating" }, "").text, "station 版本过旧，请先更新 station");
+  assert.equal(linkShown({ state: "offline", message: "无法连接此 station：超时", cause: "network" }, "S").text, "无法连接「S」");
   assert.equal(face(true, { counts: { running: 2 } }), "working");
   assert.equal(face(false, { counts: { running: 2 } }), "offline");
   assert.equal(stationLine(true, { cpuModel: "" }), "在线");

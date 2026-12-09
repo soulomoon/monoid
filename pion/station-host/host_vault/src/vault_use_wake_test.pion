@@ -1,0 +1,144 @@
+import "base_codec"
+import "builders_vault"
+import "host_runtime"
+import "sql_db"
+
+fn vw_assert(ok : Bool, why : String) -> Unit {
+  if !ok { panic("vault_use_wake_test: " + why) }
+}
+
+test "parity(vault-use-wake): ready use page returns immediately without waiting for paused slow workspace backfill" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  vw_assert(db.exec("CREATE TABLE vault_requests (ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id));").is_ok(), "ddl")
+  vw_assert(db.run("INSERT INTO vault_requests VALUES('w','r','s','granted',?1)", [base_codec::json_str("{\"vault\":\"v\",\"at\":1,\"item\":\"r\"}")]).is_ok(), "insert w")
+  vw_assert(ensure_vault_use_index_schema(db).is_ok(), "schema")
+  let mut done = false
+  while !done {
+    match builders_vault::backfill_use_preparation(db, base_codec::json_str("w")) {
+      Ok(d) => done = d
+      Err(_) => panic("backfill w")
+    }
+  }
+  let state = VaultReader::new()
+  let stop = host_runtime::CancelToken::new()
+  let tok = host_runtime::CancelToken::new()
+  // 1. Unprepared 'slow' workspace is queued first: VaultReader schedules backfill without blocking.
+  let slow_ch : Channel[VaultReply] = Channel::new(1)
+  let slow_job = Read::{
+    query: UsesQuery::{ workspace: "slow", vault: "v", email: "a@example.com", limit: 10 },
+    cancel: tok,
+    result: ReplyTo::Direct(slow_ch),
+  }
+  let dispatched = state.on_read(db, slow_job, stop)
+  vw_assert(dispatched == Some("slow"), "slow workspace scheduled for backfill")
+  vw_assert(state.active_ws == "slow", "slow workspace is active")
+  // 2. While 'slow' backfill is still paused/in-flight, ready 'w' read is served immediately.
+  let ready_ch : Channel[VaultReply] = Channel::new(1)
+  let ready_job = Read::{
+    query: UsesQuery::{ workspace: "w", vault: "v", email: "a@example.com", limit: 10 },
+    cancel: tok,
+    result: ReplyTo::Direct(ready_ch),
+  }
+  let d2 = state.on_read(db, ready_job, stop)
+  vw_assert(d2.is_none(), "ready workspace schedules no backfill")
+  let r_ready = match ready_ch.recv() { Some(r) => r; None => panic("ready reply") }
+  vw_assert(r_ready.status == 200, "ready status 200")
+  vw_assert(r_ready.body.contains("\"item\":\"r\""), "ready body has item r: " + r_ready.body)
+  // 'slow' has not been backfilled yet (no row in vault_use_backfill)
+  vw_assert(match db.first("SELECT 1 AS n FROM vault_use_backfill WHERE ws='slow'", []) { Ok(None) => true; _ => false }, "slow not backfilled while paused")
+  // 3. Now resume 'slow' backfill and notify VaultReader -> 'slow' reply arrives cleanly.
+  let mut slow_done = false
+  while !slow_done {
+    match builders_vault::backfill_use_preparation(db, base_codec::json_str("slow")) {
+      Ok(d) => slow_done = d
+      Err(_) => panic("backfill slow")
+    }
+  }
+  let d3 = state.on_prepare_done(db, PrepareDone::{ ws: "slow", retryable: true }, stop)
+  vw_assert(d3.is_none() && state.active_ws == "", "queue drained after slow completes")
+  let r_slow = match slow_ch.recv() { Some(r) => r; None => panic("slow reply") }
+  vw_assert(r_slow.status == 200 && r_slow.body == "{\"uses\":[]}", "slow reply converged: " + r_slow.body)
+  // 4. Cancelled waiter while backfill is in-flight receives 499 on completion, and drain_stopped drains remaining waiters.
+  let cancel_tok = host_runtime::CancelToken::new()
+  let cancel_ch : Channel[VaultReply] = Channel::new(1)
+  let _ = state.on_read(db, Read::{
+    query: UsesQuery::{ workspace: "slow2", vault: "v", email: "a@example.com", limit: 10 },
+    cancel: cancel_tok,
+    result: ReplyTo::Direct(cancel_ch),
+  }, stop)
+  host_runtime::cancel(cancel_tok)
+  let _ = state.on_prepare_done(db, PrepareDone::{ ws: "slow2", retryable: true }, stop)
+  let r_cancel = match cancel_ch.recv() { Some(r) => r; None => panic("cancel reply") }
+  vw_assert(r_cancel.status == 499, "cancelled waiter gets 499")
+  let stop_ch : Channel[VaultReply] = Channel::new(1)
+  let _ = state.on_read(db, Read::{
+    query: UsesQuery::{ workspace: "slow3", vault: "v", email: "a@example.com", limit: 10 },
+    cancel: tok,
+    result: ReplyTo::Direct(stop_ch),
+  }, stop)
+  state.drain_stopped()
+  let r_stop = match stop_ch.recv() { Some(r) => r; None => panic("stop reply") }
+  vw_assert(r_stop.status == 499, "stopped waiter gets 499")
+  db.close()
+}
+
+test "parity(vault-use-wake): multi-batch backfill (100 rows) keeps dispatching until ready and drains queued second workspace" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  vw_assert(db.exec("CREATE TABLE vault_requests (ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id));").is_ok(), "ddl")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<100 {
+      let rid = "r-" + i.to_string()
+      let body = "{\"vault\":\"v\",\"at\":" + (i + 1).to_string() + ",\"item\":\"" + rid + "\"}"
+      let _ = t.run("INSERT INTO vault_requests VALUES('big',?1,'s','granted',?2)", [base_codec::json_str(rid), base_codec::json_str(body)])?
+    }
+    let _ = t.run("INSERT INTO vault_requests VALUES('other','o1','s','granted',?1)", [base_codec::json_str("{\"vault\":\"v\",\"at\":1,\"item\":\"o1\"}")])?
+    Ok(())
+  })
+  vw_assert(ensure_vault_use_index_schema(db).is_ok(), "schema")
+  let state = VaultReader::new()
+  let stop = host_runtime::CancelToken::new()
+  let tok = host_runtime::CancelToken::new()
+  let big_ch : Channel[VaultReply] = Channel::new(1)
+  let other_ch : Channel[VaultReply] = Channel::new(1)
+  // Queue 'big' (100 rows -> multiple 32-row batches) and then 'other' behind it.
+  let mut next_ws = state.on_read(db, Read::{
+    query: UsesQuery::{ workspace: "big", vault: "v", email: "a@example.com", limit: 10 },
+    cancel: tok,
+    result: ReplyTo::Direct(big_ch),
+  }, stop)
+  vw_assert(next_ws == Some("big"), "first dispatch is big")
+  let q_other = state.on_read(db, Read::{
+    query: UsesQuery::{ workspace: "other", vault: "v", email: "a@example.com", limit: 10 },
+    cancel: tok,
+    result: ReplyTo::Direct(other_ch),
+  }, stop)
+  vw_assert(q_other.is_none(), "other queued while big is active")
+  // Step one batch at a time; first batch MUST return Ok(false) and on_prepare_done MUST keep returning Some("big").
+  let mut big_batches = 0
+  let mut saw_partial = false
+  let mut steps = 0
+  while steps < 20 {
+    match next_ws {
+      None => break
+      Some(ws) => {
+        steps = steps + 1
+        let done = match builders_vault::backfill_use_preparation(db, base_codec::json_str(ws)) {
+          Ok(d) => d
+          Err(_) => panic("backfill step failed for " + ws)
+        }
+        if ws == "big" {
+          big_batches = big_batches + 1
+          if !done { saw_partial = true }
+        }
+        next_ws = state.on_prepare_done(db, PrepareDone::{ ws, retryable: true }, stop)
+      }
+    }
+  }
+  vw_assert(saw_partial && big_batches >= 2, "big required multiple 32-row batches without deadlocking")
+  vw_assert(state.active_ws == "", "all backfills drained")
+  let r_big = match big_ch.recv() { Some(r) => r; None => panic("big reply") }
+  let r_other = match other_ch.recv() { Some(r) => r; None => panic("other reply") }
+  vw_assert(r_big.status == 200 && r_big.body.contains("\"item\":\"r-99\""), "big converged: " + r_big.body)
+  vw_assert(r_other.status == 200 && r_other.body.contains("\"item\":\"o1\""), "other converged: " + r_other.body)
+  db.close()
+}

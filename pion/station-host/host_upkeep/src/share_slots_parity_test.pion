@@ -1,0 +1,126 @@
+// Parity tests for `station/test/new-account-cap.test.ts` against production
+// `host_upkeep::share_slots` (`SlotBook`, `Sharing::handle_slot_claim`,
+// `handle_slot_release`, `handle_slot_renew`, `apply_borrowed_snapshot`, and `ShareHandle::take_slot_freed`).
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+
+fn ss_make_sharing() -> (Sharing, ShareHandle) {
+  let seen : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let local_active : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+  let slots_view : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let slot_freed = AtomicInt::new(0)
+  let agy = AgyRenewer::{ asks: Channel::new(1), stopping: host_runtime::CancelToken::new() }
+  let c_ex = CopilotExchanger::{ jobs: Channel::new(1), stopping: host_runtime::CancelToken::new() }
+  let s = Sharing::{
+    data: "",
+    plane: host_mesh::PlaneInbox::new(),
+    answers: host_mesh::ReplyQueue::new(1),
+    state: empty_state(),
+    rosters: no_rosters(),
+    asks: Map::new(),
+    next: 0L,
+    passing: false,
+    again: false,
+    outstanding: 0,
+    pending: false,
+    retry_at: -1L,
+    retry_ms: 0L,
+    checked: Map::new(),
+    gens: Map::new(),
+    lending: Lending::new(),
+    agy,
+    sessions: None,
+    auto_said: "",
+    auto_untold: Map::new(),
+    auto_told: Map::new(),
+    auto_peers_checked: Map::new(),
+    auto_peers_gen: Map::new(),
+    auto_describing: Map::new(),
+    seen,
+    statuses: None,
+    copilot_leases: CopilotLeases::new(),
+    copilot_exchanger: c_ex,
+    borrowed_copilot: BorrowedCopilotLeases::new(),
+    slots: SlotBook::new(),
+    local_active,
+    slots_view,
+    slot_freed,
+    skill_watch: None,
+    watched: Map::new(),sel:ShareSelectors::new(),
+  }
+  let h = ShareHandle::{
+    input: Channel::new(1),
+    peers: host_mesh::PeerQueue::new(),
+    answers: host_mesh::ReplyQueue::new(1),
+    roster_latch: host_mesh::RosterLatch::new(),
+    roster_pending: AtomicInt::new(0),
+    seen,
+    agy,
+    copilot_exchanger: c_ex,
+    local_active,
+    slots_view,
+    slot_freed,
+    skill_watch: None,
+  }
+  (s, h)
+}
+
+test "parity(new-account-cap): host slot claim enforces per-account cap, idempotent renew, force bypass, release wakeup, and expiry" {
+  let (s, h) = ss_make_sharing()
+  let profile = base_codec::json_obj([
+    ("id", base_codec::json_str("cc-1")),
+    ("runtime", base_codec::json_str("claude")),
+    ("maxConcurrentSessions", base_codec::json_int(1)),
+  ])
+  let t0 = 100000L
+
+  // Peer A claims slot 1 (total becomes 1 == cap) -> allowed.
+  let c1 = match s.handle_slot_claim(t0, "peer-a", "sh-1", profile, base_codec::json_obj([("session", base_codec::json_str("s1"))])) {
+    Ok(v) => v
+    Err(e) => panic("c1 failed: " + e)
+  }
+  debug_assert(jtrue(c1, "ok"), "first remote claim succeeds at cap=1")
+
+  // Peer B claims slot 2 (total would be 2 > cap=1) -> refused with capped=true, active=1, cap=1.
+  let c2 = match s.handle_slot_claim(t0 + 100L, "peer-b", "sh-1", profile, base_codec::json_obj([("session", base_codec::json_str("s2"))])) {
+    Ok(v) => v
+    Err(e) => panic("c2 failed: " + e)
+  }
+  debug_assert(!jtrue(c2, "ok") && jtrue(c2, "capped"), "second remote claim refused as capped")
+
+  // Idempotent re-claim by peer-a for same session s1 succeeds without double-counting.
+  let c1_again = match s.handle_slot_claim(t0 + 200L, "peer-a", "sh-1", profile, base_codec::json_obj([("session", base_codec::json_str("s1"))])) {
+    Ok(v) => v
+    Err(e) => panic("c1_again failed: " + e)
+  }
+  debug_assert(jtrue(c1_again, "ok"), "same-session re-claim is idempotent")
+
+  // Force claim bypasses cap.
+  let c_force = match s.handle_slot_claim(t0 + 300L, "peer-b", "sh-1", profile, base_codec::json_obj([("session", base_codec::json_str("s2")), ("force", base_codec::json_bool(true))])) {
+    Ok(v) => v
+    Err(e) => panic("c_force failed: " + e)
+  }
+  debug_assert(jtrue(c_force, "ok"), "force claim bypasses cap")
+
+  // Release peer-b's s2 -> frees slot and sets slot_freed wakeup latch.
+  let _ = s.handle_slot_release(t0 + 400L, "peer-b", "sh-1", base_codec::json_obj([("session", base_codec::json_str("s2"))]))
+  debug_assert(h.take_slot_freed(), "release wakes slot_freed latch")
+  debug_assert(!h.take_slot_freed(), "slot_freed latch clears after take")
+
+  // After peer-a's lease expires (t0 + 200 + SLOT_LEASE_MS + 1), prune_expired frees it and peer-b can claim without force.
+  let after_expiry = t0 + 200L + SLOT_LEASE_MS + 10L
+  let c_after = match s.handle_slot_claim(after_expiry, "peer-b", "sh-1", profile, base_codec::json_obj([("session", base_codec::json_str("s3"))])) {
+    Ok(v) => v
+    Err(e) => panic("c_after failed: " + e)
+  }
+  debug_assert(jtrue(c_after, "ok"), "claim succeeds after stale peer lease expires")
+  debug_assert(h.take_slot_freed(), "expiry also triggers slot_freed wakeup")
+
+  // Borrowed snapshot reports `opened=true` only when capacity frees up (active drops or cap rises/clears).
+  let opened1 = s.slots.apply_borrowed_snapshot("sh-1", base_codec::json_int(2), base_codec::json_int(2))
+  let opened2 = s.slots.apply_borrowed_snapshot("sh-1", base_codec::json_int(2), base_codec::json_int(2))
+  let opened3 = s.slots.apply_borrowed_snapshot("sh-1", base_codec::json_int(1), base_codec::json_int(2))
+  debug_assert(!opened1 && !opened2 && opened3, "borrowed snapshot signals opened only when active drops")
+}

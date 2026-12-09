@@ -1,0 +1,225 @@
+import "base_codec"
+import "host_runtime"
+
+test "resolve_sse_endpoint handles relative paths and blocks cross-origin and unsafe URLs" {
+  // Valid relative and same-origin resolutions
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "/sse/post?sid=1") == Ok("http://127.0.0.1:8080/sse/post?sid=1"), "root-relative")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/api/sse", "messages?id=2") == Ok("http://127.0.0.1:8080/api/messages?id=2"), "sibling-relative")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/api/v1/sse", "../v2/post?x=1") == Ok("http://127.0.0.1:8080/api/v2/post?x=1"), "dot-segments")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "?session=abc") == Ok("http://127.0.0.1:8080/sse?session=abc"), "query-only")
+  debug_assert(resolve_sse_endpoint("https://mcp.example/sse", "https://mcp.example:443/messages") == Ok("https://mcp.example:443/messages"), "default port 443 normalized")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "/post#frag") == Ok("http://127.0.0.1:8080/post"), "fragment stripped")
+
+  // Cross-origin and security rejections
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "http://evil.example/post").is_err(), "cross-host rejected")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "http://127.0.0.1:9999/post").is_err(), "cross-port rejected")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "//evil.example/post").is_err(), "protocol-relative cross-origin rejected")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "https://127.0.0.1:8080/post").is_err(), "scheme mismatch rejected")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "http://u:p@127.0.0.1:8080/post").is_err(), "userinfo rejected")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "javascript:alert(1)").is_err(), "javascript scheme rejected")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "file:///etc/passwd").is_err(), "file scheme rejected")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "http://127.0.0.1:8080/a\\b").is_err(), "backslash rejected")
+  debug_assert(resolve_sse_endpoint("http://127.0.0.1:8080/sse", "   ").is_err(), "empty rejected")
+}
+
+test "SseMcp handle_event dispatches endpoint, RPC reply, RPC error, list_changed, and close fails pending" {
+  let stop = host_runtime::CancelToken::new()
+  let client = SseMcp::new("demo", "http://127.0.0.1:8080/sse", [("Authorization", "Bearer t1")], stop)
+  let ep_tx : Channel[Result[String, String]] = Channel::new(1)
+  let flag = SseEndpointFlag::{ seen: false }
+  let changed = AtomicInt::new(0)
+
+  // 1. Valid relative endpoint
+  debug_assert(client.handle_event("endpoint", "/sse/post?s=1", ep_tx, flag, fn() -> Unit { let _ = changed.fetch_add(1) }).is_none(), "valid endpoint accepted")
+  match ep_tx.try_recv() {
+    Ok(Some(Ok(u))) => debug_assert(u == "http://127.0.0.1:8080/sse/post?s=1", "resolved endpoint: " + u)
+    _ => panic("expected resolved endpoint")
+  }
+
+  // 2. notifications/tools/list_changed
+  debug_assert(client.handle_event("message", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}", ep_tx, flag, fn() -> Unit { let _ = changed.fetch_add(1) }).is_none(), "notification ok")
+  debug_assert(changed.load() == 1, "list_changed fired")
+
+  // 3. Pending RPC result & error dispatch
+  let ch1 : Channel[(Bool, Bool, String)] = Channel::new(1)
+  let ch2 : Channel[(Bool, Bool, String)] = Channel::new(1)
+  let ch3 : Channel[(Bool, Bool, String)] = Channel::new(1)
+  let pm = client.pending.lock()
+  pm.set(1, ch1)
+  pm.set(2, ch2)
+  pm.set(3, ch3)
+  client.pending.unlock()
+
+  let _ = client.handle_event("message", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}", ep_tx, flag, fn() -> Unit {})
+  match ch1.try_recv() {
+    Ok(Some((ok, has_res, body))) => debug_assert(ok && has_res && body == "{\"ok\":true}", "rpc result matched")
+    _ => panic("expected rpc result for id 1")
+  }
+
+  let _ = client.handle_event("message", "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"boom\"}}", ep_tx, flag, fn() -> Unit {})
+  match ch2.try_recv() {
+    Ok(Some((ok, _, body))) => debug_assert(!ok && body == "boom", "rpc error matched: " + body)
+    _ => panic("expected rpc error for id 2")
+  }
+
+  // 4. close() synchronously cancels token and fails remaining pending RPCs
+  client.close()
+  debug_assert(host_runtime::cancelled(stop), "close cancels stop token")
+  match ch3.try_recv() {
+    Ok(Some((ok, _, body))) => debug_assert(!ok && body.contains("closed"), "pending id 3 failed on close: " + body)
+    _ => panic("expected id 3 failed on close")
+  }
+
+  // 5. Cross-origin endpoint returns fatal error
+  let c2 = SseMcp::new("bad", "http://127.0.0.1:8080/sse", [], host_runtime::CancelToken::new())
+  let ep2 : Channel[Result[String, String]] = Channel::new(1)
+  let flag2 = SseEndpointFlag::{ seen: false }
+  match c2.handle_event("endpoint", "http://evil.example/steal", ep2, flag2, fn() -> Unit {}) {
+    Some(e) => debug_assert(e.contains("origin"), "cross-origin rejected: " + e)
+    None => panic("cross-origin endpoint must fail")
+  }
+}
+
+test "SseStreamParser enforces full-event byte cap across many small data lines and resets between events" {
+  let parser = SseStreamParser::new(max_bytes=64)
+  let seen : Array[(String, String)] = []
+  let on_ev = fn(ev : String, data : String) -> Option[String] {
+    seen.push((ev, data))
+    None
+  }
+  // Two separate 40-byte events stay under the 64-byte per-event cap (80 bytes total across stream).
+  let ok_stream = "data: 01234567890123456789\ndata: 0123456789012345678\n\ndata: 01234567890123456789\ndata: 0123456789012345678\n\n"
+  debug_assert(parser.feed_chunk(ok_stream.to_bytes(), on_ev).is_none(), "two bounded events accepted")
+  debug_assert(seen.length() == 2, "both events delivered")
+
+  // Many small data: lines in ONE event (no blank line) exceeding 64 bytes must fail immediately.
+  let mut err : Option[String] = None
+  for _ in 0..<10 {
+    match parser.feed_chunk("data: 0123456789\n".to_bytes(), on_ev) {
+      Some(e) => { err = Some(e); break }
+      None => ()
+    }
+  }
+  match err {
+    Some(e) => debug_assert(e.contains("12 MiB"), "oversized multi-line event rejected: " + e)
+    None => panic("accumulated multi-line data event must hit byte cap")
+  }
+}
+
+test "ManagedMcp failed bumps gen so duplicate same-generation Exited counts only one failure" {
+  let mgr = ManagedMcp::{
+    data: "",
+    input: Channel::new(0),
+    slots: Mutex::new(Map::new()),
+    dynamic: Mutex::new(Map::new()),
+    running: AtomicInt::new(1),
+    stop: host_runtime::CancelToken::new(),
+    plane: None,
+    peers: host_mesh::PeerQueue::new(),
+    remote: Mutex::new(Map::new()),
+    calls: AtomicInt::new(0),
+  }
+  let slot = Slot::{
+    name: "stream",
+    cfg_raw: "{\"type\":\"sse\",\"url\":\"http://127.0.0.1:9999/sse\"}",
+    workspace: None,
+    enabled: true,
+    shared: false,
+    key: "k",
+    status: "connecting",
+    tools_raw: "[]",
+    error: None,
+    failures: 0,
+    connected_at: 0L,
+    gen: 7,
+    retry_at: 0L,
+    stdio: None,
+    http: None,
+    sse: None,
+  }
+  let held = mgr.slots.lock()
+  held.set("stream", slot)
+  mgr.slots.unlock()
+
+  // Simulate both SSE pump on_exit and finish_connect failing on the same generation (gen=7).
+  mgr.failed_at(1000L, "stream", 7, "SSE stream closed")
+  mgr.failed_at(1001L, "stream", 7, "SSE stream closed")
+  let check = mgr.slots.lock()
+  let after = match check.get("stream") { Some(v) => v; None => panic("missing slot") }
+  mgr.slots.unlock()
+  debug_assert(after.failures == 1, "duplicate same-gen Exited counted once, got " + after.failures.to_string())
+  debug_assert(after.gen == 8, "gen bumped to invalidate stale callbacks")
+}
+
+test "ManagedMcp shared_list and shared_call bind workspace isolation to authenticated mesh workspace" {
+  let mgr = ManagedMcp::{
+    data: "",
+    input: Channel::new(0),
+    slots: Mutex::new(Map::new()),
+    dynamic: Mutex::new(Map::new()),
+    running: AtomicInt::new(1),
+    stop: host_runtime::CancelToken::new(),
+    plane: None,
+    peers: host_mesh::PeerQueue::new(),
+    remote: Mutex::new(Map::new()),
+    calls: AtomicInt::new(0),
+  }
+  let cfg_raw = "{\"type\":\"http\",\"url\":\"http://127.0.0.1:1/mcp\",\"shared\":true}"
+  let http_client = HttpMcp::new("open-loop", cfg_raw)
+  let ws1_slot = Slot::{
+    name: "open-loop",
+    cfg_raw: cfg_raw,
+    workspace: Some("ws-1"),
+    enabled: true,
+    shared: true,
+    key: "k1",
+    status: "ready",
+    tools_raw: "[{\"name\":\"loop_list\",\"description\":\"list\",\"inputSchema\":{\"type\":\"object\"}}]",
+    error: None,
+    failures: 0,
+    connected_at: 100L,
+    gen: 1,
+    retry_at: 0L,
+    stdio: None,
+    http: Some(http_client),
+    sse: None,
+  }
+  let held = mgr.slots.lock()
+  held.set("open-loop", ws1_slot)
+  mgr.slots.unlock()
+
+  // Only ws-1 sees the workspace-scoped dynamic slot; ws-2 and None do not.
+  let list_ws1 = base_codec::json_stringify(mgr.shared_list(ws=Some("ws-1")))
+  let list_ws2 = base_codec::json_stringify(mgr.shared_list(ws=Some("ws-2")))
+  let list_none = base_codec::json_stringify(mgr.shared_list(ws=None))
+  debug_assert(list_ws1.contains("open-loop"), "ws-1 should list its dynamic server: " + list_ws1)
+  debug_assert(!list_ws2.contains("open-loop"), "ws-2 must not list ws-1 server: " + list_ws2)
+  debug_assert(!list_none.contains("open-loop"), "unscoped list must not include ws-1 server: " + list_none)
+
+  // Matching ws-1 peer passes validation; spoofed body workspace="ws-1" from ws-2 or unauthenticated peer is rejected.
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("mcp.call")),
+    ("workspace", base_codec::json_str("ws-1")),
+    ("server", base_codec::json_str("open-loop")),
+    ("tool", base_codec::json_str("loop_list")),
+    ("arguments", base_codec::json_obj([])),
+  ])
+  match mgr.validate_shared_call(req, Some("ws-1")) {
+    Ok((srv, tool, _)) => debug_assert(srv == "open-loop" && tool == "loop_list", "ws-1 authorized")
+    Err(e) => panic("expected ws-1 allowed, got: " + base_codec::json_stringify(e))
+  }
+  match mgr.validate_shared_call(req, Some("ws-2")) {
+    Err(e) => {
+      let s = base_codec::json_stringify(e)
+      debug_assert(s.contains("mismatch") && s.contains("\"isError\":true"), "mismatched auth_ws rejected: " + s)
+    }
+    Ok(_) => panic("spoofed ws-1 from ws-2 peer must be rejected")
+  }
+  match mgr.validate_shared_call(req, None) {
+    Err(e) => {
+      let s = base_codec::json_stringify(e)
+      debug_assert(s.contains("not shared or not ready") && s.contains("\"isError\":true"), "missing auth_ws rejected: " + s)
+    }
+    Ok(_) => panic("unauthenticated peer must not reach ws-1 server")
+  }
+}

@@ -184,9 +184,10 @@ export class ColdRooms implements ColdStorage {
   private packBusy = false;
   private readonly packQueue: (() => void)[] = [];
   private readonly packWorkspace: typeof archive.packWorkspaceIf;
+  private readonly packFile: typeof archive.packFileIf;
   private readonly followPath: (path: string) => Promise<string | null>;
   private readonly now: () => number;
-  /// Archived sessions whose workspace a lock kept from being packed: not asked again (`needsPack`) until `until`.
+  /// Archived sessions whose workspace or transcript was busy during packing: not asked again (`needsPack`) until `until`.
   private readonly busyRetry = new Map<string, { until: number; attempts: number }>();
   /// Memoized in-use session follow state so repeated `findRoom`/`needsPack` checks avoid rescanning unchanged rows.
   private lastFollowedInUse: { rows: readonly InUseSessionPath[]; followedVersion: number; minAt: number } | null = null;
@@ -199,9 +200,10 @@ export class ColdRooms implements ColdStorage {
     unfollowedKeys: Set<string>;
   } | null = null;
 
-  constructor(hub: () => Hub, opts?: { measureRoom?: typeof measureRoom; maxPackWorkspaceBytes?: number; packed?: PackedProgram; packWorkspace?: typeof archive.packWorkspaceIf; followPath?: (path: string) => Promise<string | null>; now?: () => number }) {
+  constructor(hub: () => Hub, opts?: { measureRoom?: typeof measureRoom; maxPackWorkspaceBytes?: number; packed?: PackedProgram; packWorkspace?: typeof archive.packWorkspaceIf; packFile?: typeof archive.packFileIf; followPath?: (path: string) => Promise<string | null>; now?: () => number }) {
     this.hub = hub;
     this.packWorkspace = opts?.packWorkspace ?? archive.packWorkspaceIf;
+    this.packFile = opts?.packFile ?? archive.packFileIf;
     this.followPath = opts?.followPath ?? realOutside;
     this.now = opts?.now ?? (() => wall.now());
     this.packed = opts?.packed;
@@ -569,6 +571,22 @@ export class ColdRooms implements ColdStorage {
     else this.packBusy = false;
   }
 
+  private deferBusy(key: string): { deferred: boolean; delay?: number; attempts: number } {
+    const attempts = this.busyRetry.get(key)?.attempts ?? 0;
+    const delay = WORKSPACE_BUSY_BACKOFF_MS[attempts];
+    const afterMs = this.hub().config().archivedWorkspaceMs;
+    const archivedAt = this.hub().store.getSession(key)?.archivedAt ?? null;
+    const inTime =
+      afterMs <= 0 ||
+      archivedAt === null ||
+      (delay !== undefined && wall.now() + delay + BUSY_RETRY_EXPIRY_MARGIN_MS < archivedAt + afterMs);
+    if (delay !== undefined && inTime) {
+      this.busyRetry.set(key, { until: wall.now() + delay, attempts: attempts + 1 });
+      return { deferred: true, delay, attempts: attempts + 1 };
+    }
+    return { deferred: false, attempts: attempts + 1 };
+  }
+
   async pack(key: string): Promise<void> {
     const ac = new AbortController();
     let active = this.packing.get(key);
@@ -645,17 +663,12 @@ export class ColdRooms implements ColdStorage {
             if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
               // A lock refused the workspace's rename aside (it is left whole where it was) or the removal of its old
               // tree (packed, that tree removed on the next try); its transcripts will still be packed.
-              const attempts = this.busyRetry.get(key)?.attempts ?? 0;
-              const delay = WORKSPACE_BUSY_BACKOFF_MS[attempts];
-              const afterMs = this.hub().config().archivedWorkspaceMs;
-              const archivedAt = this.hub().store.getSession(key)?.archivedAt ?? null;
-              const inTime = afterMs <= 0 || archivedAt === null || (delay !== undefined && wall.now() + delay + BUSY_RETRY_EXPIRY_MARGIN_MS < archivedAt + afterMs);
-              if (delay !== undefined && inTime) {
-                this.busyRetry.set(key, { until: wall.now() + delay, attempts: attempts + 1 });
+              const { deferred, delay, attempts } = this.deferBusy(key);
+              if (deferred) {
                 workspaceDeferred = true;
                 log.warn("hub", "archived workspace busy; left unpacked for backfill", { session: key, retryInMs: delay, error: (error as Error).message });
               } else {
-                log.warn("hub", "archived workspace stayed busy; marked cold unpacked", { session: key, attempts: attempts + 1, error: (error as Error).message });
+                log.warn("hub", "archived workspace stayed busy; marked cold unpacked", { session: key, attempts, error: (error as Error).message });
               }
             } else {
               // Tried again every round it would be compressed again whole (up to 2 GiB) and fail the same (a full
@@ -665,8 +678,29 @@ export class ColdRooms implements ColdStorage {
           }
         }
         if (!ready()) return;
-        await this.packHistory(key, ready);
-        if (!ready() || workspaceDeferred) return;
+        let historyDeferred = false;
+        try {
+          await this.packHistory(key, ready);
+        } catch (error) {
+          if (ac.signal.aborted || !ready()) return;
+          if (archive.isTranscriptChangedError(error)) {
+            if (workspaceDeferred) {
+              historyDeferred = true;
+              log.warn("hub", "archived transcript changed while packing; left unpacked for backfill", { session: key, error: (error as Error).message });
+            } else {
+              const { deferred, delay, attempts } = this.deferBusy(key);
+              if (deferred) {
+                historyDeferred = true;
+                log.warn("hub", "archived transcript changed while packing; left unpacked for backfill", { session: key, retryInMs: delay, error: (error as Error).message });
+              } else {
+                log.warn("hub", "archived transcript kept changing while packing; marked cold unpacked", { session: key, attempts, error: (error as Error).message });
+              }
+            }
+          } else {
+            throw error;
+          }
+        }
+        if (!ready() || workspaceDeferred || historyDeferred) return;
         this.busyRetry.delete(key);
         await writeFile(join(room, "cold"), "workspace and history may be compressed\n");
       });
@@ -792,7 +826,7 @@ export class ColdRooms implements ColdStorage {
           continue;
         }
       }
-      await archive.packFileIf(file, left, { program: this.packed });
+      await this.packFile(file, left, { program: this.packed });
       if (await there(file)) continue;
       freed += sizes[i]! - (await stat(archive.packed(file)).then((s) => s.size, () => sizes[i]!));
     }
@@ -818,8 +852,23 @@ export class ColdRooms implements ColdStorage {
     const hub = this.hub();
     const sources = hub.store.runtimeSessionSources(key);
     const unused = () => !sources.some((source) => hub.store.transcriptInUse(source.runtime, source.id, key));
+    let changedError: unknown = null;
     for (const path of files) {
-      await archive.packFileIf(path, () => ready() && unused(), { program: this.packed });
+      if (!ready() || !unused()) return 0;
+      try {
+        await this.packFile(path, () => ready() && unused(), { program: this.packed });
+      } catch (error) {
+        if (archive.isTranscriptChangedError(error)) {
+          if (!ready() || !unused()) return 0;
+          if (changedError === null) changedError = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (changedError !== null) {
+      if (!ready() || !unused()) return 0;
+      throw changedError;
     }
     if (files.length === 0) return 0;
     for (const path of files) if ((await there(path)) || !(await there(archive.packed(path)))) return 0;

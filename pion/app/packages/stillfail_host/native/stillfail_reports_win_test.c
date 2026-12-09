@@ -1,10 +1,13 @@
 // Unit tests for `stillfail_reports_win.c`'s pure C logic: `apps/mbui/core/reports_test_win.c`'s JSON, UUID, timestamp,
 // reports.json, crash-file and watchdog cases (the same port, kept 1:1) plus the borrowed UTF-8 `(ptr, len)` entry's
-// slicing (`sf_utf8_dup`, `sf_utf8_is`). Built and run on any OS, e.g.
+// slicing (`sf_utf8_dup`, `sf_utf8_is`) and the crash/hang details Cloud Trace is told (`sf_win_format_trace_detail`).
+// Built and run on any OS, e.g.
 // `cc -Wall -Wextra -Werror -std=c11 pion/app/packages/stillfail_host/native/stillfail_reports_win_test.c`
 // (CI: `pion-ui-check` on Linux, `pion-app-host-windows` with clang for x86_64-pc-windows-msvc).
 
+#ifndef SF_REPORTS_PURE
 #define SF_REPORTS_PURE
+#endif
 #ifdef _WIN32
 #define SF_WIN_CAPTURE_TEST 1
 #endif
@@ -402,6 +405,158 @@ static void test_utf8_slices(void) {
   free(d);
 }
 
+static void sf_test_frame(sf_win_crash_rec *r, const char *mod, uint64_t off) {
+  if (r->frame_count >= SF_WIN_MAX_FRAMES) return;
+  snprintf(r->frames[r->frame_count].module, sizeof r->frames[0].module, "%s", mod);
+  r->frames[r->frame_count].offset = off;
+  r->frame_count++;
+}
+
+static void sf_test_crash(sf_win_crash_rec *r, uint32_t code, const char *at_mod, uint64_t at_off) {
+  memset(r, 0, sizeof *r);
+  snprintf(r->kind, sizeof r->kind, "crash");
+  snprintf(r->uuid, sizeof r->uuid, "11111111-2222-4333-8444-555555555555");
+  snprintf(r->at, sizeof r->at, "2026-12-07T10:00:00.000Z");
+  r->exc_code = code;
+  sf_win_format_exception_name(code, r->exception_name, sizeof r->exception_name);
+  if (at_mod) {
+    snprintf(r->fault_module, sizeof r->fault_module, "%s", at_mod);
+    r->fault_offset = at_off;
+  }
+}
+
+static void test_trace_detail(void) {
+  char out[SF_WIN_DETAIL_MAX + 1];
+  sf_win_crash_rec r;
+
+  // an access violation: the faulting frame first, the reporter's and the system's frames above it left out
+  sf_test_crash(&r, 0xC0000005u, "stillfail.exe", 0x12ab0);
+  sf_test_frame(&r, "stillfail.exe", 0x12ab0);   // (the fault, put first by the filter)
+  sf_test_frame(&r, "stillfail.exe", 0x99000);   // the filter itself
+  sf_test_frame(&r, "KERNELBASE.dll", 0x1000);   // UnhandledExceptionFilter
+  sf_test_frame(&r, "ntdll.dll", 0x2000);        // the dispatcher
+  sf_test_frame(&r, "stillfail.exe", 0x12ab0);   // the fault, walked to again
+  sf_test_frame(&r, "d3d11.dll", 0x45f0);
+  size_t n = sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail access violation", out,
+           "exc=ACCESS_VIOLATION(0xc0000005) at=stillfail.exe+0x12ab0 frames=stillfail.exe+0x12ab0,d3d11.dll+0x45f0");
+  check("detail length returned", n == strlen(out));
+
+  // where the stack never reaches the fault again, from the first frame
+  sf_test_crash(&r, 0xC0000005u, "stillfail.exe", 0x10);
+  sf_test_frame(&r, "stillfail.exe", 0x10);
+  sf_test_frame(&r, "ucrtbase.dll", 0x20);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail without a second fault frame", out,
+           "exc=ACCESS_VIOLATION(0xc0000005) at=stillfail.exe+0x10 frames=stillfail.exe+0x10,ucrtbase.dll+0x20");
+
+  // abort(), a pure virtual call, an invalid parameter and std::terminate: no fault address, the stack alone
+  sf_test_crash(&r, SF_WIN_CODE_SIGABRT, NULL, 0);
+  sf_test_frame(&r, "stillfail.exe", 0x500);
+  sf_test_frame(&r, "ucrtbase.dll", 0x7c);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail SIGABRT", out, "exc=SIGABRT(0xe05f0001) frames=stillfail.exe+0x500,ucrtbase.dll+0x7c");
+  sf_test_crash(&r, SF_WIN_CODE_PURECALL, NULL, 0);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail PURECALL (no frames)", out, "exc=PURECALL(0xe05f0002)");
+  sf_test_crash(&r, SF_WIN_CODE_INVALID_PARAM, NULL, 0);
+  sf_test_frame(&r, "stillfail.exe", 0x1);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail INVALID_PARAM", out, "exc=INVALID_PARAM(0xe05f0003) frames=stillfail.exe+0x1");
+  sf_test_crash(&r, SF_WIN_CODE_TERMINATE, "KERNELBASE.dll", 0x3b0);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail TERMINATE (the engine's, raised)", out, "exc=TERMINATE(0xe05f0004) at=KERNELBASE.dll+0x3b0");
+  // STATUS_ names lose their head too; an unknown code is said by its number
+  sf_test_crash(&r, 0xC0000409u, NULL, 0);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail STATUS_ head", out, "exc=STACK_BUFFER_OVERRUN(0xc0000409)");
+  sf_test_crash(&r, 0xC0001234u, NULL, 0);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail unknown code", out, "exc=0XC0001234(0xc0001234)");
+
+  // a main-thread hang
+  memset(&r, 0, sizeof r);
+  snprintf(r.kind, sizeof r.kind, "watchdog_hang");
+  r.hang_ms = 5200;
+  sf_test_frame(&r, "stillfail.exe", 0x12ab0);
+  sf_test_frame(&r, "user32.dll", 0x1f00);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail watchdog_hang", out, "hang_ms=5200 frames=stillfail.exe+0x12ab0,user32.dll+0x1f00");
+  memset(&r, 0, sizeof r);
+  snprintf(r.kind, sizeof r.kind, "watchdog_hang");
+  r.hang_ms = 2600;
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail watchdog_hang without frames", out, "hang_ms=2600");
+
+  // other kinds and no record: none
+  memset(&r, 0, sizeof r);
+  snprintf(r.kind, sizeof r.kind, "memory_runaway");
+  check("detail none for another kind", sf_win_format_trace_detail(&r, out, sizeof out) == 0 && out[0] == '\0');
+  check("detail none for no record", sf_win_format_trace_detail(NULL, out, sizeof out) == 0 && out[0] == '\0');
+
+  // module names: base name alone, nothing but [A-Za-z0-9._+-], at most 48 bytes, "unknown" for none
+  sf_test_crash(&r, 0xC0000005u, "C:\\Users\\lin\\AppData\\Local\\still.fail\\stillfail.exe", 0x10);
+  sf_test_frame(&r, "C:/Users/lin/evil \"name\".dll", 0x20);
+  sf_test_frame(&r, "", 0x30);
+  sf_test_frame(&r, "\xe4\xb8\xad\xe6\x96\x87.dll", 0x40);
+  sf_test_frame(&r, "a123456789b123456789c123456789d123456789e123456789f123456789.dll", 0x50);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail modules sanitized", out,
+           "exc=ACCESS_VIOLATION(0xc0000005) at=stillfail.exe+0x10 frames=evil__name_.dll+0x20,unknown+0x30,"
+           "______.dll+0x40,a123456789b123456789c123456789d123456789e1234567+0x50");
+  check("detail has no path", strstr(out, "Users") == NULL && strstr(out, "lin") == NULL && strchr(out, '\\') == NULL &&
+                                  strchr(out, '/') == NULL && strchr(out, '"') == NULL);
+
+  // at most 6 frames
+  sf_test_crash(&r, SF_WIN_CODE_SIGABRT, NULL, 0);
+  for (int i = 0; i < 20; i++) sf_test_frame(&r, "m.dll", (uint64_t)i);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  check_eq("detail six frames", out, "exc=SIGABRT(0xe05f0001) frames=m.dll+0x0,m.dll+0x1,m.dll+0x2,m.dll+0x3,m.dll+0x4,m.dll+0x5");
+
+  // at most SF_WIN_DETAIL_MAX bytes, frames left out whole; a smaller buffer is kept to too
+  char longmod[64];
+  memset(longmod, 'x', 47);
+  memcpy(longmod + 47, ".dll", 5);
+  sf_test_crash(&r, 0xC0000005u, longmod, 0xffffffffffffffffULL);
+  for (int i = 0; i < 12; i++) sf_test_frame(&r, longmod, 0xffffffffffffff00ULL + (uint64_t)i);
+  n = sf_win_format_trace_detail(&r, out, sizeof out);
+  check("detail within 480 bytes", n <= SF_WIN_DETAIL_MAX && n == strlen(out));
+  check("detail frames whole", n > 0 && out[n - 1] != ',' && strstr(out, " frames=") != NULL);
+  {
+    // every frame said is whole: the text ends right after a frame's last hex digit
+    const char *last = strrchr(out, '+');
+    check("detail last frame whole", last && strncmp(last, "+0xffffffffffffff", 17) == 0 && strlen(last) == 19);
+  }
+  char small[64];
+  memset(small, 'z', sizeof small);
+  n = sf_win_format_trace_detail(&r, small, 40);
+  check("detail in a small buffer", n < 40 && small[n] == '\0' && small[40] == 'z');
+
+  // a record written to its file and read back says the same
+  sf_test_crash(&r, 0xC0000005u, "stillfail.exe", 0x12ab0);
+  sf_test_frame(&r, "stillfail.exe", 0x12ab0);
+  sf_test_frame(&r, "d3d11.dll", 0x45f0);
+  char json[8192], again[SF_WIN_DETAIL_MAX + 1];
+  check("detail record written", sf_win_write_crash_json_buf(&r, json, sizeof json) > 0);
+  sf_win_crash_rec back;
+  check("detail record read back", sf_win_parse_crash_json(json, &back) == 1);
+  sf_win_format_trace_detail(&r, out, sizeof out);
+  sf_win_format_trace_detail(&back, again, sizeof again);
+  check_eq("detail of the record read back", again, out);
+  // an abort()'s record keeps its name through the file
+  sf_test_crash(&r, SF_WIN_CODE_SIGABRT, NULL, 0);
+  check("abort record written", sf_win_write_crash_json_buf(&r, json, sizeof json) > 0);
+  check("abort record read back", sf_win_parse_crash_json(json, &back) == 1);
+  check_eq("abort record's name", back.exception_name, "SIGABRT");
+
+  // the latest of several
+  sf_test_crash(&r, 0xC0000005u, NULL, 0);
+  check("later than none", sf_win_rec_later(&r, ""));
+  check("later than earlier", sf_win_rec_later(&r, "2026-12-07T09:59:59.999Z"));
+  check("not later than itself", !sf_win_rec_later(&r, "2026-12-07T10:00:00.000Z"));
+  check("not later than later", !sf_win_rec_later(&r, "2026-12-08T00:00:00.000Z"));
+}
+
 #ifdef _WIN32
 typedef struct {
   HANDLE ready_ev;
@@ -520,6 +675,7 @@ int main(void) {
   test_reports_json_roundtrip();
   test_exception_names_and_crash_json();
   test_watchdog_state();
+  test_trace_detail();
 #ifdef _WIN32
   test_watchdog_live_capture();
 #endif

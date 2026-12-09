@@ -27,10 +27,72 @@ let PEEK_IMAGE : Int64 = 262144L
 let OPEN_MAX : Int64 = 16777216L
 let GIT_READ_TIMEOUT_MS : Int64 = 15000L
 
+enum PosterLease {
+  Leader(Channel[Bool])
+  Waiter(Channel[Bool])
+}
+
+struct PosterFlight {
+  active : Mutex[Map[String, Channel[Bool]]]
+}
+
+fn PosterFlight::new() -> PosterFlight {
+  PosterFlight::{ active: Mutex::new(Map::new()) }
+}
+
+fn PosterFlight::acquire(self : PosterFlight, poster_path : String) -> PosterLease {
+  let mut lease : Option[PosterLease] = None
+  self.active.with_lock(fn(m : Map[String, Channel[Bool]]) -> Unit {
+    match m.get(poster_path) {
+      Some(ch) => lease = Some(PosterLease::Waiter(ch))
+      None => {
+        let ch : Channel[Bool] = Channel::new(1)
+        m.set(poster_path, ch)
+        lease = Some(PosterLease::Leader(ch))
+      }
+    }
+  })
+  match lease {
+    Some(l) => l
+    None => PosterLease::Leader(Channel::new(1))
+  }
+}
+
+fn PosterFlight::release(self : PosterFlight, poster_path : String, ch : Channel[Bool]) -> Unit {
+  self.active.with_lock(fn(m : Map[String, Channel[Bool]]) -> Unit {
+    let _ = m.remove(poster_path)
+  })
+  ch.close()
+}
+
+fn poster_ensure_with(flight : PosterFlight, video : String, thumbs_dir : String, make : (String) -> Unit) -> Option[String] {
+  if path_stat_kind(video) != "file" {
+    return None
+  }
+  let poster_path = poster_path_for(video, thumbs_dir)
+  if path_stat_kind(poster_path) == "file" {
+    return Some(poster_path)
+  }
+  match flight.acquire(poster_path) {
+    PosterLease::Waiter(ch) => {
+      let _ = ch.recv()
+      if path_stat_kind(poster_path) == "file" { Some(poster_path) } else { None }
+    }
+    PosterLease::Leader(ch) => {
+      if path_stat_kind(poster_path) != "file" {
+        let _ = station_sys::mkdir_p(thumbs_dir)
+        make(poster_path)
+      }
+      flight.release(poster_path, ch)
+      if path_stat_kind(poster_path) == "file" { Some(poster_path) } else { None }
+    }
+  }
+}
+
 enum SessionPreviewKind {
   Peek(String, String, String, Int)
   Open(String, String, String, Bool, String, Bool, Option[(Int64, Int64)])
-  Poster(String, String, String)
+  Poster(String, String, String, PosterFlight)
 }
 
 struct SessionPreviewJob {
@@ -105,8 +167,18 @@ fn path_stat_kind(path : String) -> String {
 fn read_file_bytes_err(path : String) -> Result[Bytes, String] {
   match station_sys::read_file_strict(path) {
     Ok(b) => Ok(b)
+    Err(station_sys::StrictReadErr::NotFound) => Err(FILE_VANISHED)
     Err(_) => Err("cannot read file")
   }
+}
+
+// What a disk read says when the file went between the lookup and the read (Node `sessions.ts` `ioFailed`: a miss the
+// person is told of, its status still 500); any other disk fault is the station's own (`station.refused.failed`). A
+// git read keeps its text alone.
+let FILE_VANISHED : String = "station.files.notFound"
+
+fn disk_failed_body(e : String) -> String {
+  if e == FILE_VANISHED { coded_body(e, e) } else { generic_body(500, e) }
 }
 
 fn read_file_head(path : String, max_bytes : Int64) -> Result[Bytes, String] {
@@ -322,7 +394,7 @@ fn run_session_peek(w : World, stop : host_runtime::CancelToken, found : base_co
       }
       match bytes {
         Ok(b) => fs.push(("image", base_codec::json_obj([("type", base_codec::json_str(content_type)), ("data", base_codec::json_str(base_codec::base64_encode(b)))])))
-        Err(e) => return said(500, e)
+        Err(e) => return if has_git { said(500, e) } else { reply(500, disk_failed_body(e)) }
       }
     } else if !has_git && size <= 26214400L {
       // > 256 KiB disk image: box thumbnail via shell `image.thumb` (Node `sessions.ts:356`).
@@ -349,7 +421,7 @@ fn run_session_peek(w : World, stop : host_runtime::CancelToken, found : base_co
     read_file_head(path, want)
   }) {
     Ok(b) => b
-    Err(e) => return said(500, e)
+    Err(e) => return if has_git { said(500, e) } else { reply(500, disk_failed_body(e)) }
   }
   let fs = base_fields()
   if bytes_has_nul(head) {
@@ -381,7 +453,7 @@ fn run_session_peek(w : World, stop : host_runtime::CancelToken, found : base_co
 
 fn run_session_open(w : World, stop : host_runtime::CancelToken, found : base_codec::Json, raw : Bool, have : String, has_range : Bool, range : Option[(Int64, Int64)], ask : host_mesh::MemberAsk) -> Unit {
   if prop(found, "dir") is Bool(true) {
-    ask.answer(400, "application/json", "{\"error\":\"a directory\"}")
+    ask.answer(400, "application/json", coded_body("a directory", "station.refused.file.isFolder"))
     return
   }
   let path = field(found, "path")
@@ -410,7 +482,7 @@ fn run_session_open(w : World, stop : host_runtime::CancelToken, found : base_co
     let (off, len) = match range {
       Some(r) => r
       None => {
-        ask.answer(400, "application/json", "{\"error\":\"invalid offset or length\"}")
+        ask.answer(400, "application/json", generic_body(400, "invalid offset or length"))
         return
       }
     }
@@ -433,12 +505,12 @@ fn run_session_open(w : World, stop : host_runtime::CancelToken, found : base_co
         hdrs.push(("stillfail-total", size.to_string()))
         ask.answer_headers(200, hdrs, b.to_string())
       }
-      Err(e) => ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+      Err(e) => ask.answer(500, "application/json", if has_git { base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])) } else { disk_failed_body(e) })
     }
     return
   }
   if size > OPEN_MAX {
-    ask.answer(413, "application/json", "{\"error\":\"too big to open here\"}")
+    ask.answer(413, "application/json", coded_body("too big to open here", "station.refused.file.tooBigToOpen"))
     return
   }
   let bytes = if has_git {
@@ -447,7 +519,7 @@ fn run_session_open(w : World, stop : host_runtime::CancelToken, found : base_co
     read_file_bytes_err(path)
   }
   match bytes {
-    Err(e) => ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    Err(e) => ask.answer(500, "application/json", if has_git { base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])) } else { disk_failed_body(e) })
     Ok(b) => {
       if raw {
         ask.answer_headers(200, named_hdrs(), b.to_string())
@@ -493,16 +565,13 @@ fn try_qlmanage_poster(w : World, stop : host_runtime::CancelToken, video : Stri
   ok
 }
 
-fn run_session_poster(w : World, stop : host_runtime::CancelToken, uploads_dir : String, base : String, thumbs_dir : String, ask : host_mesh::MemberAsk) -> Unit {
-  let video = uploads_dir + "/" + base
-  if path_stat_kind(video) != "file" {
-    ask.answer(404, "application/json", "{\"error\":\"no poster\"}")
-    return
-  }
+fn poster_path_for(video : String, thumbs_dir : String) -> String {
   let id = crypto::sha256_hex(video.to_bytes()).slice(0, 16)
-  let poster_path = thumbs_dir + "/" + id + ".poster.jpg"
-  if path_stat_kind(poster_path) != "file" {
-    let _ = station_sys::mkdir_p(thumbs_dir)
+  thumbs_dir + "/" + id + ".poster.jpg"
+}
+
+fn ensure_session_poster(w : World, stop : host_runtime::CancelToken, flight : PosterFlight, video : String, thumbs_dir : String) -> Option[String] {
+  poster_ensure_with(flight, video, thumbs_dir, fn(poster_path : String) -> Unit {
     if !try_qlmanage_poster(w, stop, video, thumbs_dir, poster_path) {
       let tmp = poster_path + ".tmp." + host_upkeep::random_hex(4) + ".jpg"
       match host_upkeep::run_output(w, stop, ["ffmpeg", "-y", "-loglevel", "error", "-ss", "0", "-i", video, "-frames:v", "1", "-vf", "scale='min(640,iw)':-2", tmp], 30000) {
@@ -512,10 +581,21 @@ fn run_session_poster(w : World, stop : host_runtime::CancelToken, uploads_dir :
         _ => { let _ = station_sys::unlink(tmp) }
       }
     }
+  })
+}
+
+fn run_session_poster(w : World, stop : host_runtime::CancelToken, flight : PosterFlight, uploads_dir : String, base : String, thumbs_dir : String, ask : host_mesh::MemberAsk) -> Unit {
+  let video = uploads_dir + "/" + base
+  let poster_path = match ensure_session_poster(w, stop, flight, video, thumbs_dir) {
+    Some(p) => p
+    None => {
+      ask.answer(404, "application/json", generic_body(404, "no poster"))
+      return
+    }
   }
   match station_sys::read_file_strict(poster_path) {
     Ok(b) if b.length() > 0 => ask.answer_headers(200, [("content-type", "image/jpeg"), ("cache-control", SESSION_FILE_CACHE_CONTROL)], b.to_string())
-    _ => ask.answer(404, "application/json", "{\"error\":\"no poster\"}")
+    _ => ask.answer(404, "application/json", generic_body(404, "no poster"))
   }
 }
 
@@ -540,7 +620,7 @@ fn SessionPreviewJob::run(self : SessionPreviewJob, w : World) -> Unit {
         Ok(found) => run_session_open(w, self.stop, found, raw, have, has_range, range, self.ask)
       }
     }
-    SessionPreviewKind::Poster(uploads_dir, base, thumbs_dir) => run_session_poster(w, self.stop, uploads_dir, base, thumbs_dir, self.ask)
+    SessionPreviewKind::Poster(uploads_dir, base, thumbs_dir, flight) => run_session_poster(w, self.stop, flight, uploads_dir, base, thumbs_dir, self.ask)
   }
 }
 
@@ -558,15 +638,15 @@ fn session_preview_route(w : World, db : sql_db::Db, owner : TurnOwner, pool : W
   for k in owner.names.keys() { match owner.names.get(k) { Some(v) => copied.set(k, v); None => () } }
   if action == "poster" {
     let name = params.get("name").unwrap_or("")
-    if !wanted_poster(name) { return Some(Some(said(404, "no poster"))) }
-    let base = match sanitize_session_upload_name(name) { Some(b) => b; None => return Some(Some(said(404, "no poster"))) }
+    if !wanted_poster(name) { return Some(Some(generic(404, "no poster"))) }
+    let base = match sanitize_session_upload_name(name) { Some(b) => b; None => return Some(Some(generic(404, "no poster"))) }
     let wd = match db.first("SELECT workspace FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
       Ok(Some(r)) => text_column(r, "workspace")
-      Ok(None) => return Some(Some(said(404, "unknown session " + key)))
+      Ok(None) => return Some(Some(coded(404, "unknown session " + key, "station.refused.chat.gone")))
       Err(e) => return Some(Some(said(500, e.message)))
     }
-    if wd == "" { return Some(Some(said(404, "no poster"))) }
-    let job = SessionPreviewJob::{ stop: owner.stop, data: owner.data, names: copied, kind: SessionPreviewKind::Poster(wd + "/uploads", base, owner.data + "/thumbs"), ask: ask }
+    if wd == "" { return Some(Some(generic(404, "no poster"))) }
+    let job = SessionPreviewJob::{ stop: owner.stop, data: owner.data, names: copied, kind: SessionPreviewKind::Poster(wd + "/uploads", base, owner.data + "/thumbs", pool.poster_flight), ask: ask }
     return if pool.submit(Job::SessionPreview(job)) { Some(None) } else { Some(Some(said(503, "the station is busy; try again shortly"))) }
   }
   let lang = ask_lang(ask)

@@ -64,7 +64,7 @@ export interface Creator {
 	id: string;
 	name: string;
 	email?: string;
-	/** local | cloud | slack | feishu */
+	/** local | cloud | slack | feishu | weixin */
 	via: string;
 	/** A Slack person's picture, as their Slack shows it; absent for others and from a station that does not say. */
 	picture?: string;
@@ -588,6 +588,20 @@ export interface FeishuApp {
 	console?: string;
 }
 
+/** A personal WeChat (ClawBot / iLink) connect. */
+export interface WeixinConnect {
+	/** The iLink bot account id returned by QR login. */
+	botId?: string;
+	/** The iLink API base URL for this bot. */
+	baseUrl?: string;
+	/** Display name for the WeChat bot. */
+	botName?: string;
+	/** The bound WeChat user id returned by QR login. */
+	userId?: string;
+	/** Whether a bot token is saved (never exposed to clients). */
+	hasToken?: boolean;
+}
+
 /** A group connect: the IM server of AFK-surf/group it is a member of. */
 export interface GroupConnect {
 	/** The IM server's endpoint id (64 hex). */
@@ -675,6 +689,8 @@ export interface Connect {
 	slack: SlackTokens;
 	/** A Feishu (Lark) connect's app; absent for another kind. */
 	feishu?: FeishuApp;
+	/** A personal WeChat (ClawBot / iLink) connect; absent for another kind. */
+	weixin?: WeixinConnect;
 	/** A group connect's server and who it is there; absent for another kind. */
 	group?: GroupConnect;
 	connection: ConnectState;
@@ -929,6 +945,12 @@ export interface Profile {
 	claudeArtifacts?: boolean;
 	/** Optional active-session concurrency cap for this profile; None when unlimited or from an older station. */
 	maxConcurrentSessions?: number;
+	/**
+	 * The most context, in tokens, its chats that chose none run with on a runtime that takes one (`profile.put`
+	 * `contextDefault`, null to clear); 0 the model's whole window; absent where its runtimes take none, or from a
+	 * station older than the setting.
+	 */
+	contextDefault?: number;
 	/** True while the default new-account protection cap is active; absent otherwise. */
 	newAccountProtection?: boolean;
 	/** Explicit priority for pay-as-you-go API key profiles (smaller integer = higher priority); absent when unset or from an older station. */
@@ -938,6 +960,12 @@ export interface Profile {
 	 * its sign-in, as the CLI would; absent on other profiles and from a station of before the setting.
 	 */
 	directQuota?: boolean;
+	/**
+	 * An Antigravity CLI subscription's: whether a local transparent proxy cuts silent Google upstream stalls early and
+	 * the 4-minute silent-turn watchdog with auto-reopen is enabled (off by default: direct connection, 15-minute
+	 * timeout, no auto-reopen); absent on other profiles and from a station of before the setting.
+	 */
+	agyFastReset?: boolean;
 	/** Whether this profile may be used; absent on stations from before disabling profiles. */
 	enabled?: boolean;
 	fast?: boolean;
@@ -1110,6 +1138,20 @@ export interface FeishuRegistration {
 	appId?: string;
 	/** feishu | lark: where the app was made (Lark once its tenant says so). */
 	domain?: string;
+}
+
+/** A WeChat (ClawBot / iLink) bot being bound by scanning, as its station follows it: only its starter sees it. */
+export interface WeixinRegistration {
+	id: string;
+	/** The iLink QR code URL to scan with WeChat. */
+	url: string;
+	expiresAt: number;
+	/** waiting | scanned | verify | done | expired | failed */
+	state: string;
+	error?: string;
+	botId?: string;
+	connectId?: string;
+	rebindConnectId?: string;
 }
 
 export interface DiskRoom {
@@ -1355,6 +1397,11 @@ export interface StationContext {
 	 * Absent on an older station, whose on/off setting applies regardless of cost.
 	 */
 	afreshAbove?: number;
+	/**
+	 * An Antigravity CLI chat's prompt cache is taken to be over an hour after its last call (Gemini says
+	 * nothing of it); off (the default, and absent on an older station), it is never taken to be over (`context.setAfresh`).
+	 */
+	agyColdAfterHour?: boolean;
 }
 
 /** What a station sends still.fail to find its problems by (`Overview.diagnostics`). */
@@ -1552,6 +1599,8 @@ export interface CopyBackup {
 	acceptOthers: boolean;
 	/** The most its backup uploads take of the uplink, in megabits a second (0: no limit). Absent from stations before it. */
 	uploadMbps?: number;
+	/** Days an archived chat stays on disk once its cloud archive holds it, then let go (0: kept). Absent from stations before the cloud archive. */
+	evictArchivedAfterDays?: number;
 	/** Other stations in the workspace available as backup targets. */
 	peers: CopyPeerChoice[];
 	/** Configured external R2/S3 backup targets and their sync status. */
@@ -1614,11 +1663,15 @@ export interface Overview {
 	comma?: boolean;
 	/** The station has the group connect: Group is offered as a platform. Absent from one without it. */
 	group?: boolean;
+	/** The station has the WeChat connect: WeChat is offered as a platform. Absent from one without it. */
+	weixin?: boolean;
 	/**
 	 * The Feishu bots the viewer is making by scanning. Absent from a station without the Feishu
 	 * connect, which is then not offered.
 	 */
 	feishuRegistrations?: FeishuRegistration[];
+	/** The WeChat bindings the viewer is scanning. Absent from a station without the WeChat connect. */
+	weixinRegistrations?: WeixinRegistration[];
 	disk?: DiskRoom;
 	logins: PendingLogin[];
 	/** This machine's own logins (none from a station older than them). */
@@ -2000,6 +2053,11 @@ export interface PrefsView {
 	listFilter?: Record<string, ListFilter>;
 	/** How a workspace's chat list is grouped on this device, by workspace (`project`; none: default `time`). */
 	listGroups?: Record<string, ListGroup>;
+	/**
+	 * The chat list's project, tag and unread filters as last chosen on this device, by workspace (JSON
+	 * `{"p"?:project,"c"?:true,"t"?:tag,"r"?:true}`: `c` the unclassified, `r` unread alone; none: the whole list).
+	 */
+	listScope?: Record<string, string>;
 	/** Collapsed project group state on this device, by workspace (JSON `{"d":bool,"x":[groupKey,...]}`: default collapsed flag + exception keys). */
 	groupCollapsed?: Record<string, string>;
 	appearance?: Appearance;
@@ -2035,10 +2093,20 @@ export interface PrefsView {
 	 */
 	haptics?: string;
 	/**
+	 * A chat's row in the chats' list swiped left with a finger archives it on this device: `off` (the row stays
+	 * put and the list or the page takes the swipe; its menu and archive button still archive), or none for on.
+	 */
+	swipeArchive?: string;
+	/**
 	 * Stations looked up in the Mainline DHT from this device: `off` (on the LAN alone, where a company's filter
 	 * marks the DHT as risky), or none for on.
 	 */
 	dht?: string;
+	/**
+	 * DSCP value (1 to 63) this device marks its iroh packets with on supported platforms (macOS, Android, Linux),
+	 * or none for off.
+	 */
+	meshDscp?: string;
 	/** Workspace IDs hidden from navigation on this device. Set an entry to null to show it again. */
 	hiddenWorkspaces?: Record<string, boolean>;
 	/**
@@ -2069,6 +2137,16 @@ export interface PrefsView {
 	lastChat?: Record<string, string>;
 	/** The station each station's things were last chosen to move to on this device (its page of 迁移), by its address: that one's id. */
 	moveTo?: Record<string, string>;
+	/**
+	 * The built-in browser's store each account's pages keep their sign-ins in on this device, by account: a random
+	 * name of it (16 bytes in hex), made anew as the account signs out or its browser data is cleared. Never an address.
+	 */
+	webPartitions?: Record<string, string>;
+	/**
+	 * Where a secret an agent asks to keep was last chosen to go on this device (its card's Save to choice), by workspace:
+	 * a vault's id, or `bitwarden:` for the person's Bitwarden.
+	 */
+	saveTo?: Record<string, string>;
 	/**
 	 * The chat last open, by workspace, as the core keeps it from `client.focus` (a settings page leaves it as it
 	 * was; a new chat shown, none): what the workspace's page goes back to.
@@ -2103,6 +2181,11 @@ export interface PrefsView {
 	/** Workspace IDs in the order chosen on this device. New memberships follow them. */
 	workspaceOrder?: string[];
 	/**
+	 * Workspace IDs shown each in a window of its own on this desktop (Open in New Window on the rail), opened
+	 * again as the app starts; one no longer a membership is left out.
+	 */
+	workspaceWindows?: string[];
+	/**
 	 * Formerly pinned folders the person removed from their shortcuts on this device, by workspace (JSON places).
 	 * This leaves the station's existing pinned folders and access rules unchanged.
 	 */
@@ -2117,8 +2200,17 @@ export interface PrefsView {
 	 * of it is used; or (none) how much is idle.
 	 */
 	cpuDial?: string;
+	/** Live rate overlay layout on this device (`<mini|compact|expanded>,<tl|tr|bl|br>`); none defaults to `mini,br`. */
+	rateOverlay?: string;
 	/** How files dragged into a chat go unless the chat says otherwise (`dropFiles`): file, or (none) path. */
 	dropAs?: string;
+	/** Where external http(s) links open on this device when an in-app browser is available: `system` for the system browser, or `app` / (none) for the built-in browser. */
+	openLinks?: string;
+	/**
+	 * The model Poke (the selection-intent helper) asks on this device: `<runtime> <model>` as the `pick` view names them (runtime `claude`,
+	 * `codex`, `agy` or `dsh`, one space, the model's id), or (none) a small one the station chooses.
+	 */
+	pokeModel?: string;
 	/**
 	 * How the composer sends on this device (快捷键): `mod`, ⌘Enter (Ctrl+Enter elsewhere), Enter and ⇧Enter a new
 	 * line; or (none) Enter, ⇧Enter a new line. A screen's keyboard's Enter is a new line whatever this says.
@@ -2159,6 +2251,21 @@ export interface PrefsView {
 	 * controller passthrough: `on`, or (none) native controller only.
 	 */
 	screenGamepadMouse?: string;
+	/**
+	 * Whether a driven desktop's display is fitted to this device's screen (its shape, or on a Mac its size) as it
+	 * is driven and turned: `on`, or (none) left as it is.
+	 */
+	screenAutoFit?: string;
+	/**
+	 * Whether a remote browser tab on a touch device uses the desktop viewport ratio (1280×900) instead of fitting
+	 * this device's screen: `on`, or (none) fit this screen and follow rotation.
+	 */
+	screenBrowserDesktop?: string;
+	/**
+	 * What a finger held still does on a station's screen driven as a trackpad: `on`, let go there it right-clicks and
+	 * held on it opens the menu there (moved, it drags); or (none) the left button pressed at once, as a drag.
+	 */
+	screenHoldMenu?: string;
 	/**
 	 * The most frames a second a station's screen is asked to send this device: 120, 90, 60, 30 or 15, or
 	 * (none) as many as the station and the link give.
@@ -2483,6 +2590,24 @@ export interface PhoneAsk {
 	lasts?: string;
 }
 
+/** An agent's ask to install a plugin, as its card in the chat says it. */
+export interface PluginAsk {
+	/** The ask's id (`pa_…`): what `plugin.inspectAsk`, `plugin.approveInstall` and `plugin.rejectInstall` name as `ask`. */
+	request: string;
+	/** The workspace it asks to install in. */
+	ws: string;
+	/** install (a new plugin or another version) | reapprove (one installed, approved again). */
+	kind: string;
+	pluginId: string;
+	version: string;
+	/** Its name as the card says it; empty where it does not fit 64 bytes. What it may do is never here: `plugin.inspectAsk` reads its manifest. */
+	name: string;
+	/** Its module's bytes (4 MiB at most). */
+	wasmSize: number;
+	/** Ended: approved | rejected | expired | withdrawn. Absent while it waits. */
+	status?: string;
+}
+
 /** An agent's request for a rig, or for one of its devices, as its card in the chat says it. */
 export interface RigAsk {
 	/** Its id (`rig.decide`, `rig.revoke`). */
@@ -2517,6 +2642,8 @@ export interface RigAsk {
 	device?: string;
 	/** That device, as it was named when asked. */
 	deviceName?: string;
+	/** The target chat's station id when delegated for a child chat on another station; absent otherwise. */
+	station?: string;
 }
 
 /**
@@ -2646,6 +2773,8 @@ export interface VaultAsk {
 	lasts?: string;
 	/** With answer approve, a save when more than one keyed vault exists: personal vaults first, workspace vaults after. */
 	saveTargets?: VaultTarget[];
+	/** With a secret_save card: true when the request is against a legacy plaintext vault without typed user input (client cannot unseal it for an external password manager). */
+	savePlain?: boolean;
 }
 
 /** A matched personal item in the connected password manager. */
@@ -2675,8 +2804,18 @@ export interface PasswordAsk {
 	hosts?: string[];
 	howText?: string;
 	command?: string;
+	/** Requested timeout kind: idle | fixed. */
+	timeoutKind?: string;
+	/** Requested timeout duration in seconds. */
+	timeoutSeconds?: number;
 	/** Decided: granted | denied | expired | withdrawn. Absent while waiting. */
 	status?: string;
+	/** Granted: once | hour | chat. */
+	scope?: string;
+	/** Granted timeout kind: idle | fixed. */
+	approvedTimeoutKind?: string;
+	/** Granted timeout duration in seconds. */
+	approvedTimeoutSeconds?: number;
 	/** Password manager provider name (e.g. bitwarden). */
 	provider?: string;
 	/** Matched item name once granted. */
@@ -2744,6 +2883,8 @@ export interface MessageCard {
 	vault?: string;
 	/** An agent's request for its person's phone (station/src/adb/grants.ts): drawn in place of the post's words, answered with `adb.decide` (the chat's station). */
 	phoneAsk?: PhoneAsk;
+	/** An agent's ask to install a plugin in the workspace, or to have one approved again (pion/station-host host_plugins `asks.pion`): drawn in place of the post's words, read with `plugin.inspectAsk` and answered with `plugin.approveInstall` / `plugin.rejectInstall` (any station of the workspace keeping it: the chat's). */
+	pluginAsk?: PluginAsk;
 	/** An agent's request for a rig of the workspace (station/src/rigs/requests.ts): drawn in place of the post's words, answered by the rig's person with `rig.decide` (the chat's station). */
 	rigAsk?: RigAsk;
 	/**

@@ -15,6 +15,8 @@
 //       path), its SHA-256 and size, optional `min_os` / `expires`, and given RAW (or --raw-archive for `.zip` /
 //       `.tar.gz` archives), `raw` {sha256, size}: what a delta to it makes, verified by both client/core-ts
 //       (src/app-release.ts) and pion/updater (stillfail-updater).
+//   release-sign.ts tui OUT --build N --commit SHA PLATFORM=FILE… [--meta PLATFORM=BUCKET_PATH,SHA256,SIZE]…
+//       the signed Monoid TUI feed. Each platform is named once, by its local content-addressed archive or its metadata.
 //   release-sign.ts keygen PRIVATE_FILE
 //       a new key: the private one written to PRIVATE_FILE (PEM), the public one (for RELEASE_KEYS) said
 // Without a key: in CI (CI set) an error; elsewhere, with --unsigned-ok, a warning and the feed unsigned (a release for
@@ -29,7 +31,7 @@ import { createReadStream, readFileSync, statSync, writeFileSync } from "node:fs
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGunzip } from "node:zlib";
-import { type Build, type ReleaseIncludedRef, type RescueBuild, RELEASE_KEYS, keyId, verifyRescueFeed, verifySigned } from "../shared/release-signed.ts";
+import { type Build, type ReleaseIncludedRef, type RescueBuild, type TuiBuild, RELEASE_KEYS, TUI_PLATFORMS, keyId, tuiReleaseWords, verifyRescueFeed, verifySigned, verifyTuiFeed } from "../shared/release-signed.ts";
 import { storedZip } from "./delta.ts";
 import { writeReleaseIncluded } from "./release-included.ts";
 
@@ -45,7 +47,7 @@ const fail = (why: string): never => {
   process.exit(1);
 };
 const usage = (): never => {
-  console.error("usage: release-sign.ts station OUT --build N --commit SHA [--node VERSION] PLATFORM=ARCHIVE[,NODE_DIST]… | rescue OUT --build N --commit SHA PLATFORM=FILE[,BUCKET_PATH]… | file FILE --kind KIND --build N [--name NAME] [--min-os VER] [--expires UNIX] [--raw RAW | --raw-archive] | keygen PRIVATE_FILE");
+  console.error("usage: release-sign.ts station OUT --build N --commit SHA [--node VERSION] PLATFORM=ARCHIVE[,NODE_DIST]… | rescue OUT --build N --commit SHA PLATFORM=FILE[,BUCKET_PATH]… | tui OUT --build N --commit SHA [PLATFORM=FILE | --meta PLATFORM=BUCKET_PATH,SHA256,SIZE]… | file FILE --kind KIND --build N [--name NAME] [--min-os VER] [--expires UNIX] [--raw RAW | --raw-archive] | keygen PRIVATE_FILE");
   process.exit(2);
 };
 
@@ -186,6 +188,43 @@ switch (positional[0]) {
     if (k) verifyRescueFeed(feed, new Map([[keyId(k.raw), k.raw]]));
     writeFileSync(out, `${JSON.stringify(feed)}\n`);
     console.error(`release-sign: ${out}: rescue ${version}${k ? `, signed by ${keyId(k.raw)}` : ", NOT signed"} (${Object.keys(builds).join(", ")})`);
+    break;
+  }
+  case "tui": {
+    const out = positional[1] ?? usage();
+    const n = build();
+    const commit = flag("--commit") ?? usage();
+    const version = `0.1.${n}`;
+    const builds: Record<string, TuiBuild> = {};
+    const platformOf = (name: string) => {
+      const platform = TUI_PLATFORMS.find((p) => name === p);
+      if (!platform) return fail(`unsupported TUI platform: ${name}`);
+      if (Object.hasOwn(builds, platform)) fail(`duplicate TUI platform: ${platform}`);
+      return platform;
+    };
+    for (const arg of positional.slice(2)) {
+      const [, name, path] = /^([^=]+)=(.+)$/.exec(arg) ?? usage();
+      const platform = platformOf(name!);
+      const hash = await hashFile(path!);
+      if (hash.size !== statSync(path!).size) fail(`${path} changed while it was read`);
+      builds[platform] = { file: `tui/${basename(path!)}`, ...hash };
+    }
+    for (const [i, arg] of args.entries()) {
+      if (arg !== "--meta") continue;
+      const [, name, file, sha256, size] = /^([^=]+)=([^,]+),([0-9a-f]{64}),([1-9][0-9]*)$/.exec(args[i + 1] ?? "") ?? usage();
+      builds[platformOf(name!)] = { file: file!, sha256: sha256!, size: Number(size) };
+    }
+    let words;
+    try {
+      words = tuiReleaseWords({ kind: "monoid-tui-release", version, build: n, commit, builds });
+    } catch (error) {
+      fail(String(error));
+    }
+    const k = signingKey() ?? fail("RELEASE_SIGNING_KEY is required for Monoid TUI releases");
+    const feed = { version, build: n, commit, ...signed(words!, k) };
+    verifyTuiFeed(feed, new Map([[keyId(k.raw), k.raw]]));
+    writeFileSync(out, `${JSON.stringify(feed)}\n`);
+    console.error(`release-sign: ${out}: Monoid TUI ${version}, signed by ${keyId(k.raw)}`);
     break;
   }
   case "file": {

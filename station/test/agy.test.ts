@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { after, test } from "node:test";
-import { AGY_SKILL_BUDGET, AGY_STALL_MS, AGY_STOP_COMMAND, AGY_STOP_HOOK, agySkillBytes, agySkills, agySkillsFitted, agyWithOmittedSkills, refreshAgySkillLinks, AGY_CATALOG_RETRY_MS, AGY_FILE_TOKENS, AGY_TOOL_BUDGET, AGY_TOOL_CEILING, AGY_TOOL_WRAP, AgyDriver, AgyNoCatalog, SESSIONS, agyAccountFile, agyBringIn, agyRebase, agyRebased, agyLentFile, agyPlan, agyPlanIn, agyRenew, agySessionPlan, agyTakeBack, agyTokenReady, agyKeychain, goKeyringValue, readLinuxAgyKeyring, agyBaseModel, agyCatalog, agyConversations, agyEnv, agyHome, agyToken, agyVariant, classifyFailure, geminiDir, noticeFailure } from "../src/agents/agy.ts";
+import { AGY_SKILL_BUDGET, AGY_STALL_MS, AGY_STOP_COMMAND, AGY_STOP_HOOK, agyExperimentsFailed, agyLogFile, agySkillBytes, agySkills, agySkillsFitted, agyWithOmittedSkills, refreshAgySkillLinks, AGY_CATALOG_RETRY_MS, AGY_FILE_TOKENS, AGY_TOOL_BUDGET, AGY_TOOL_CEILING, AGY_TOOL_WRAP, AgyDriver, AgyNoCatalog, AgyNoExperiments, SESSIONS, agyAccountFile, agyBringIn, agyHasCustomUpstreamEnv, agyIsConsumerToken, agyRunnerIsProxied, agyVersionSupportsProxy, agyRebase, agyRebased, agyLentFile, agyPlan, agyPlanIn, agyRenew, agySessionPlan, agyTakeBack, agyTokenReady, agyKeychain, goKeyringValue, isUnixSocketListening, probeAgyProxyVersion, readLinuxAgyKeyring, agyBaseModel, agyCatalog, agyConversations, agyEnv, agyHome, agyToken, agyVariant, classifyFailure, geminiDir, noticeFailure, readBoundedRegularFile, type AgyVersionProbeChild } from "../src/agents/agy.ts";
+import { stationPionBinary } from "../src/read/mb-reader.ts";
+import { mcpSocket, mcpUnixUrl, openAgentsDoor } from "../src/tools/http.ts";
 import { REPO_RULES_HOOK } from "../src/agents/repo-rules.ts";
-import { ACP_STALL_MS } from "../src/agents/acp.ts";
+import { ACP_PROXY_MAX_REARMS, ACP_STALL_MS } from "../src/agents/acp.ts";
 import { STOP_GRACE_MS } from "../src/agents/own-process.ts";
 import type { OpenOptions, RuntimeEvent } from "../src/agents/runtime.ts";
 import { allLeft } from "../src/agents/runner.ts";
+import { runnerId } from "../src/agents/process.ts";
 import { billedPerUse, profileRuntimes, vertexKeyFile } from "../src/agents/profiles.ts";
 import { Accounts, accountEmailSoon } from "../src/accounts/index.ts";
 import { uncheckOutdated } from "../src/accounts/models.ts";
@@ -20,6 +25,7 @@ import { LoginManager, type LoginState, agyCallbackCode } from "../src/accounts/
 import { fakeBrowser } from "./accounts-fakes.ts";
 import { checkQuota } from "../src/accounts/quota.ts";
 import { ConfigFile } from "../src/ops/config.ts";
+import { readAgentEnvFrom } from "../src/ops/agent-env.ts";
 import { Accounts as SessionAccounts } from "../src/sessions/accounts.ts";
 import { urgency } from "../src/sessions/pool.ts";
 import { hubConfig } from "../src/sessions/config.ts";
@@ -43,12 +49,19 @@ after(async () => {
 });
 const fake = `${fileURLToPath(new URL("./fake", import.meta.url))}${delimiter}${process.env.PATH}`;
 let n = 0;
-function setup(env: Record<string, string> = {}) {
+function setup(env: Record<string, string> = {}, extra: { agyFastReset?: boolean } = {}) {
   const id = ++n;
   const dump = join(data, `dump-${id}`);
   const options: OpenOptions = {
     key: `agy-test-${id}`,
-    profile: { id: "ag", runtime: "agy", home: join(data, `home-${id}`), access: { kind: "api-provider", provider: "google", key: "gemini-key" }, env: { PATH: fake, FAKE_DUMP: dump, ...env } },
+    profile: {
+      id: "ag",
+      runtime: "agy",
+      home: join(data, `home-${id}`),
+      access: { kind: "api-provider", provider: "google", key: "gemini-key" },
+      ...(extra.agyFastReset !== undefined ? { agyFastReset: extra.agyFastReset } : {}),
+      env: { PATH: fake, FAKE_DUMP: dump, ...env },
+    },
     cwd: data, instructions: "Use chat_post to answer.", mcpToken: "test-token", mcpUrl: "http://127.0.0.1:12345/mcp", route: "test",
   };
   const events: RuntimeEvent[] = [];
@@ -493,6 +506,20 @@ test("cancel, a signed-out account, an expired sign-in and a spent quota", async
 // turn held the session's queue for good.
 const heardDelta = (events: RuntimeEvent[], text: string) => events.some((e) => e.type === "live" && e.event.kind === "delta" && e.event.text === text);
 const closed = (events: RuntimeEvent[]) => events.some((e) => e.type === "closed");
+const transcriptUsageCount = (home: string, id: string) => {
+  const path = transcriptPath("agy", home, id);
+  if (path === null || !existsSync(path)) return 0;
+  const raw = readFileSync(path, "utf8");
+  const lines = raw.endsWith("\n") ? raw.slice(0, -1).split("\n") : raw.split("\n").slice(0, -1);
+  let count = 0;
+  for (const line of lines) {
+    if (line.length === 0) continue;
+    try {
+      if (JSON.parse(line)?.type === "usage") count++;
+    } catch {}
+  }
+  return count;
+};
 const keptEnd = (home: string, id: string) => {
   const lines = readFileSync(transcriptPath("agy", home, id)!, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   return lines.filter((l) => l.type === "end").at(-1);
@@ -530,7 +557,7 @@ test("a turn asked to stop whose process never stops it ends aborted, its proces
   assert.equal(keptEnd(again.options.profile.home, s2.id()).status, "cancelled");
 });
 
-test("an agy turn that hears nothing for AGY_STALL_MS with no call open fails as stalled, its process ended; one with a call open may be quiet for longer (FB-80)", async () => {
+test("an agy turn with agyFastReset that hears nothing for AGY_STALL_MS with no call open fails as stalled, its process ended; one with a call open may be quiet for longer (FB-80)", async () => {
   assert.equal(ACP_STALL_MS, 15 * 60_000);
   assert.equal(AGY_STALL_MS, 4 * 60_000);
   const time = testClock();
@@ -538,7 +565,7 @@ test("an agy turn that hears nothing for AGY_STALL_MS with no call open fails as
   drivers.push(driver);
   // A call open (a long command), taken over across a handover too: quiet for twice as long while open, then ended once
   // the call completes and AGY_STALL_MS passes with nothing else heard.
-  const busy = setup();
+  const busy = setup({}, { agyFastReset: true });
   const s1 = await driver.open(busy.options, (e) => busy.events.push(e));
   await s1.prompt("deaf-call");
   await until(() => busy.events.some((e) => e.type === "live" && e.event.kind === "start" && e.event.step === "tool"));
@@ -567,7 +594,7 @@ test("an agy turn that hears nothing for AGY_STALL_MS with no call open fails as
   assert.deepEqual(ended(later), [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: `Antigravity CLI heard nothing from its model for ${AGY_STALL_MS / 60_000} minutes with no tool running: its process was ended`, stalled: true } }]);
 
   // Nothing open: ended once AGY_STALL_MS passes since it heard something last.
-  const { options, events } = setup();
+  const { options, events } = setup({}, { agyFastReset: true });
   const s = await driver.open(options, (e) => events.push(e));
   await s.prompt("deaf");
   await until(() => heardDelta(events, "first "));
@@ -579,6 +606,456 @@ test("an agy turn that hears nothing for AGY_STALL_MS with no call open fails as
   await until(() => closed(events));
   assert.deepEqual(ended(events), [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: `Antigravity CLI heard nothing from its model for ${AGY_STALL_MS / 60_000} minutes with no tool running: its process was ended`, stalled: true } }]);
   assert.equal(keptEnd(options.profile.home, s.id()).status, "error");
+});
+
+test("backgrounded agy tool calls do not disarm the stall watchdog (during turn, across handover, and after steering)", async () => {
+  const time = testClock();
+  const driver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(driver);
+  const expectedStall = {
+    type: "turnEnded",
+    outcome: {
+      kind: "failed",
+      reason: "network",
+      message: `Antigravity CLI heard nothing from its model for ${AGY_STALL_MS / 60_000} minutes with no tool running: its process was ended`,
+      stalled: true,
+    },
+  };
+
+  // 1. Backgrounded tool call stays in_progress while the model resumes thinking, then stalls silently.
+  const bg = setup({}, { agyFastReset: true });
+  const s1 = await driver.open(bg.options, (e) => bg.events.push(e));
+  await s1.prompt("deaf-bg-call");
+  await until(() => heardDelta(bg.events, "continuing after background"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(bg.events), [], "not stalled before AGY_STALL_MS");
+  await time.adjust(1);
+  await until(() => closed(bg.events));
+  assert.deepEqual(ended(bg.events), [expectedStall], "backgrounded call does not disarm stall deadline");
+
+  // 2. Handover with ONLY a backgrounded call in live.open/live.background still stalls at AGY_STALL_MS.
+  const bgHand = setup({}, { agyFastReset: true });
+  const s2 = await driver.open(bgHand.options, (e) => bgHand.events.push(e));
+  await s2.prompt("deaf-bg-call");
+  await until(() => heardDelta(bgHand.events, "continuing after background"));
+  await driver.freeze();
+  const bgSnap = s2.snapshot();
+  assert.deepEqual(bgSnap.live.background, ["call:bg1"], "snapshot preserves live.background");
+  s2.detach();
+  await allLeft();
+  const next1 = new AgyDriver({ data, clock: time.clock });
+  drivers.push(next1);
+  const bgLater: RuntimeEvent[] = [];
+  await next1.adopt(bgHand.options, bgSnap, (e) => bgLater.push(e));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS);
+  await until(() => closed(bgLater));
+  assert.deepEqual(ended(bgLater), [expectedStall], "seeded backgrounded call does not disarm stall after handover");
+
+  // 3. Handover with BOTH a backgrounded call (bg1) and a foreground call (d1): holds off while d1 runs,
+  //    then stalls at AGY_STALL_MS once d1 finishes even though bg1 remains open.
+  const mixed = setup({}, { agyFastReset: true });
+  const s3 = await driver.open(mixed.options, (e) => mixed.events.push(e));
+  await s3.prompt("deaf-bg-and-fg");
+  await until(() => mixed.events.some((e) => e.type === "live" && e.event.kind === "start" && e.event.id === "call:d1"));
+  await driver.freeze();
+  const mixedSnap = s3.snapshot();
+  assert.deepEqual(mixedSnap.live.background, ["call:bg1"], "mixed snapshot marks only bg1 as backgrounded");
+  s3.detach();
+  await allLeft();
+  const next2 = new AgyDriver({ data, clock: time.clock });
+  drivers.push(next2);
+  const mixedLater: RuntimeEvent[] = [];
+  const adoptedMixed = await next2.adopt(mixed.options, mixedSnap, (e) => mixedLater.push(e));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(mixedLater), [], "foreground call d1 still holds off stall deadline");
+  adoptedMixed.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/finish-call" }));
+  await until(() => mixedLater.some((e) => e.type === "live" && e.event.kind === "end" && e.event.id === "call:d1"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS);
+  await until(() => closed(mixedLater));
+  assert.deepEqual(ended(mixedLater), [expectedStall], "finishing foreground call re-arms stall while bg1 remains open");
+
+  // 4. Steering into a turn with an open call (promptTakeover) clears the backgrounded call on superseded prompt answer.
+  const steered = setup({}, { agyFastReset: true });
+  const s4 = await driver.open(steered.options, (e) => steered.events.push(e));
+  await s4.prompt("hold-bg-call");
+  await until(() => steered.events.some((e) => e.type === "live" && e.event.kind === "start" && e.event.id === "call:bg1"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(steered.events), [], "foreground call holds off stall before steering");
+  const usageBeforeSteer = transcriptUsageCount(steered.options.profile.home, s4.id());
+  assert.equal(await s4.steer("deaf-silent"), true);
+  // Wait for fake/agy.mjs's superseded prompt reply (`reply(prev)` -> `AgySession.ignored` -> transcript `usage`
+  // record) rather than `phase: "requesting"` (which `acpInject` emits immediately before `fake/agy.mjs` replies),
+  // then drain HostedProcess so `AcpSession.#watch` and post-settled `#armStall` have finished.
+  await until(() => transcriptUsageCount(steered.options.profile.home, s4.id()) > usageBeforeSteer);
+  await s4.hostedProc().drained();
+  await settle(5);
+  await time.adjust(AGY_STALL_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(steered.events), [], "not stalled before AGY_STALL_MS after steering");
+  // An empty offset-ack batch (e.g. from an ignored `user_message_chunk` arriving before the prior batch's ack)
+  // must not reset the stall watchdog or defer the deadline past AGY_STALL_MS.
+  await (s4 as unknown as { heardHosted(h: { to: number; events: unknown[]; lines?: unknown[] }): unknown }).heardHosted({ to: 999_999, events: [], lines: [] });
+  await settle(5);
+  await time.adjust(1);
+  await until(() => closed(steered.events));
+  assert.deepEqual(ended(steered.events), [expectedStall], "superseded prompt answer clears backgrounded call and arms stall");
+});
+
+test("agy defaults to 15-minute ACP_STALL_MS without auto-reopen or backgrounded-call re-arming when agyFastReset is off", async () => {
+  const { Hub } = await import("../src/sessions/hub.ts");
+  const { InternalChat } = await import("../src/sessions/internal.ts");
+  const { FakeChat, message, settle: hubSettle } = await import("./hub-fakes.ts");
+  const time = testClock();
+  const driver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(driver);
+
+  // 1. Default (agyFastReset absent): survives AGY_STALL_MS, stalls at ACP_STALL_MS (15m) with no stalled flag.
+  const def = setup();
+  const s1 = await driver.open(def.options, (e) => def.events.push(e));
+  await s1.prompt("deaf");
+  await until(() => heardDelta(def.events, "first "));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS);
+  await settle(20);
+  assert.deepEqual(ended(def.events), [], "default agy must not stall at 4-min AGY_STALL_MS");
+  await time.adjust(ACP_STALL_MS - AGY_STALL_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(def.events), [], "default agy still alive 1 ms before 15-min ACP_STALL_MS");
+  await time.adjust(1);
+  await until(() => closed(def.events));
+  const out1 = ended(def.events)[0]?.outcome;
+  assert.equal(out1?.kind, "failed");
+  if (out1?.kind === "failed") {
+    assert.equal(out1.reason, "network");
+    assert.equal("stalled" in out1, false, "default agy must not set stalled: true");
+    assert.match(out1.message, /15 minutes/);
+  }
+
+  // 2. Explicit agyFastReset: false + backgrounded call: stays in #calls (does not re-arm stall timer)
+  //    and handover preserves fastReset: false.
+  const offBg = setup({}, { agyFastReset: false });
+  const s2 = await driver.open(offBg.options, (e) => offBg.events.push(e));
+  await s2.prompt("deaf-bg-call");
+  await until(() => heardDelta(offBg.events, "continuing after background"));
+  await settle(5);
+  await time.adjust(ACP_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(offBg.events), [], "backgrounded call stays in #calls when agyFastReset is off");
+  await driver.freeze();
+  const offSnap = s2.snapshot();
+  assert.equal((offSnap as { fastReset?: boolean }).fastReset, false, "snapshot preserves fastReset: false");
+  s2.detach();
+  await allLeft();
+  const nextOff = new AgyDriver({ data, clock: time.clock });
+  drivers.push(nextOff);
+  const offLater: RuntimeEvent[] = [];
+  const s2Adopted = await nextOff.adopt(offBg.options, offSnap, (e) => offLater.push(e));
+  await settle(5);
+  await time.adjust(ACP_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(offLater), [], "handed-over backgrounded call still holds off stall when agyFastReset is off");
+  s2Adopted.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/finish-bg" }));
+  await until(() => offLater.some((e) => e.type === "live" && e.event.kind === "end" && e.event.id === "call:bg1"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS);
+  await settle(20);
+  assert.deepEqual(ended(offLater), [], "after bg1 finishes with agyFastReset off, does not stall at 4m");
+  await time.adjust(ACP_STALL_MS - AGY_STALL_MS);
+  await until(() => closed(offLater));
+  const out2 = ended(offLater)[0]?.outcome;
+  assert.equal(out2?.kind, "failed");
+  if (out2?.kind === "failed") {
+    assert.equal("stalled" in out2, false, "handed-over agyFastReset=false must not auto-reopen");
+    assert.match(out2.message, /15 minutes/);
+  }
+
+  // 3. Hub with agyFastReset unset does not auto-reopen at 4m and fails directly at 15m after a single open.
+  const hubDir = mkdtempSync(join(data, "hub-agy-default-off-"));
+  const dump = join(hubDir, "dump");
+  const home = join(hubDir, "homes", "ag");
+  mkdirSync(home, { recursive: true });
+  const cfg = hubConfig(
+    {
+      askToName: false,
+      profiles: [{ id: "ag", runtime: "agy", home, access: { kind: "api-provider", provider: "google", key: "gemini-key" }, env: { PATH: fake, FAKE_DUMP: dump } }],
+      connects: [{ id: "cl", bind: { runtime: "agy" } }],
+    },
+    hubDir,
+  );
+  const store = Store.open(join(hubDir, "stillfail.db"));
+  const chat = new FakeChat("UBOT");
+  const hubTime = testClock();
+  const hubDriver = new AgyDriver({ data: hubDir, clock: hubTime.clock });
+  let openCount = 0;
+  const sessions = openings();
+  const origOpen = hubDriver.open.bind(hubDriver);
+  hubDriver.open = (options, events) => {
+    openCount++;
+    sessions.opened();
+    return origOpen(options, (ev) => {
+      if (ev.type === "closed") sessions.closed();
+      events(ev);
+    });
+  };
+  const hub = new Hub({ config: () => cfg, store, chats: (id) => (id === "cl" ? chat : undefined), drivers: [hubDriver], mcpUrl: "http://127.0.0.1:1/mcp", internal: new InternalChat() });
+  hub.skillsLinker = async () => "";
+  try {
+    cfg.maxNudges = 0;
+    writeFileSync(dump + ".deaf-silent-times", "1");
+    await hub.accept("cl", message({ text: "default-off-check" }));
+    await until(() => wentDeaf(dump) === 1);
+    await settle(20);
+    await hubTime.adjust(AGY_STALL_MS);
+    await hubSettle();
+    assert.equal(openCount, 1, "default agy must not reopen at AGY_STALL_MS");
+    assert.equal(chat.texts().length, 0, "no failure posted at 4m");
+    await hubTime.adjust(ACP_STALL_MS - AGY_STALL_MS);
+    await until(() => !store.listSessions()[0]!.running && chat.texts().some((t) => t.includes("heard nothing") || t.includes("15 minutes")));
+    await hubSettle();
+    assert.equal(openCount, 1, "default agy surfaces 15m failure directly without auto-reopen");
+  } finally {
+    await hub.shutdown();
+    await hubDriver.shutdown();
+    await sessions.allClosed();
+    store.close();
+  }
+});
+
+test("agyFastReset passive wait after assistant text on a backgrounded call is bounded by ACP_STALL_MS and re-arms on end, thinking, foreground tool, steer, and handover", async () => {
+  const time = testClock();
+  const driver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(driver);
+  const expectedFastStall = {
+    type: "turnEnded",
+    outcome: {
+      kind: "failed",
+      reason: "network",
+      message: `Antigravity CLI heard nothing from its model for ${AGY_STALL_MS / 60_000} minutes with no tool running: its process was ended`,
+      stalled: true,
+    },
+  };
+  const expectedCeilingStall = {
+    type: "turnEnded",
+    outcome: {
+      kind: "failed",
+      reason: "network",
+      message: `Antigravity CLI heard nothing from its model for ${ACP_STALL_MS / 60_000} minutes while waiting on a backgrounded call: its process was ended`,
+    },
+  };
+
+  // 1 & 2. Assistant text after a backgrounded call steps up from 4m to 15m ceiling (and hits 15m if bg call hangs forever).
+  const hung = setup({}, { agyFastReset: true });
+  const sHung = await driver.open(hung.options, (e) => hung.events.push(e));
+  await sHung.prompt("deaf-bg-text");
+  await until(() => heardDelta(hung.events, "Waiting for background workflow..."));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(hung.events), [], "passive wait after assistant text is not killed at 4m or 8m");
+  await time.adjust(ACP_STALL_MS - AGY_STALL_MS * 2 - 1);
+  await settle(20);
+  assert.deepEqual(ended(hung.events), [], "passive wait still alive 1 ms before 15m ceiling");
+  await time.adjust(1);
+  await until(() => closed(hung.events));
+  assert.deepEqual(ended(hung.events), [expectedCeilingStall], "hung backgrounded call hits 15-minute ACP_STALL_MS ceiling without auto-reopen");
+
+  // 3. Backgrounded call `end` clears passive wait and re-arms the 4-minute watchdog.
+  const onEnd = setup({}, { agyFastReset: true });
+  const sEnd = await driver.open(onEnd.options, (e) => onEnd.events.push(e));
+  await sEnd.prompt("deaf-bg-text");
+  await until(() => heardDelta(onEnd.events, "Waiting for background workflow..."));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(onEnd.events), [], "alive during passive wait before bg1 ends");
+  sEnd.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/finish-bg" }));
+  await until(() => onEnd.events.some((e) => e.type === "live" && e.event.kind === "end" && e.event.id === "call:bg1"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(onEnd.events), [], "not stalled 1 ms before AGY_STALL_MS after bg1 ends");
+  await time.adjust(1);
+  await until(() => closed(onEnd.events));
+  assert.deepEqual(ended(onEnd.events), [expectedFastStall], "bg1 end re-arms 4m watchdog");
+
+  // 4. New thinking clears passive wait and re-arms the 4-minute watchdog even while bg1 stays open.
+  const onThink = setup({}, { agyFastReset: true });
+  const sThink = await driver.open(onThink.options, (e) => onThink.events.push(e));
+  await sThink.prompt("deaf-bg-text");
+  await until(() => heardDelta(onThink.events, "Waiting for background workflow..."));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(onThink.events), [], "alive during passive wait before thinking");
+  sThink.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/emit-thinking" }));
+  await until(() => heardDelta(onThink.events, "resuming thinking"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(onThink.events), [], "not stalled 1 ms before AGY_STALL_MS after thinking");
+  await time.adjust(1);
+  await until(() => closed(onThink.events));
+  assert.deepEqual(ended(onThink.events), [expectedFastStall], "new thinking re-arms 4m watchdog while bg1 remains open");
+
+  // 5. New foreground tool clears passive wait, holds while open, then re-arms 4m watchdog on completion while bg1 stays open.
+  const onFg = setup({}, { agyFastReset: true });
+  const sFg = await driver.open(onFg.options, (e) => onFg.events.push(e));
+  await sFg.prompt("deaf-bg-text");
+  await until(() => heardDelta(onFg.events, "Waiting for background workflow..."));
+  await settle(5);
+  sFg.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/start-fg" }));
+  await until(() => onFg.events.some((e) => e.type === "live" && e.event.kind === "start" && e.event.id === "call:fg2"));
+  await settle(5);
+  await time.adjust(ACP_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(onFg.events), [], "foreground tool fg2 holds off even 30m while open");
+  sFg.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/finish-fg" }));
+  await until(() => onFg.events.some((e) => e.type === "live" && e.event.kind === "end" && e.event.id === "call:fg2"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(onFg.events), [], "not stalled 1 ms before AGY_STALL_MS after fg2 ends");
+  await time.adjust(1);
+  await until(() => closed(onFg.events));
+  assert.deepEqual(ended(onFg.events), [expectedFastStall], "fg2 completion re-arms 4m watchdog while bg1 remains open");
+
+  // 6. Steer clears passive wait and re-arms the 4-minute watchdog immediately.
+  const onSteer = setup({}, { agyFastReset: true });
+  const sSteer = await driver.open(onSteer.options, (e) => onSteer.events.push(e));
+  await sSteer.prompt("deaf-bg-text");
+  await until(() => heardDelta(onSteer.events, "Waiting for background workflow..."));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(onSteer.events), [], "alive during passive wait before steer");
+  const usageBeforeSteer = transcriptUsageCount(onSteer.options.profile.home, sSteer.id());
+  assert.equal(await sSteer.steer("deaf-silent"), true);
+  // Wait for fake/agy.mjs's superseded prompt reply (`reply(prev)` -> `AgySession.ignored` -> transcript `usage`
+  // record) rather than `phase: "requesting"` (which `acpInject` emits immediately before `fake/agy.mjs` replies),
+  // then drain HostedProcess so `AcpSession.#watch` and post-settled `#armStall` have finished.
+  await until(() => transcriptUsageCount(onSteer.options.profile.home, sSteer.id()) > usageBeforeSteer);
+  await sSteer.hostedProc().drained();
+  await settle(5);
+  await time.adjust(AGY_STALL_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(onSteer.events), [], "not stalled 1 ms before AGY_STALL_MS after steer");
+  await time.adjust(1);
+  await until(() => closed(onSteer.events));
+  assert.deepEqual(ended(onSteer.events), [expectedFastStall], "steer clears passive wait and re-arms 4m watchdog");
+
+  // 7a. Handover seeding mid-passive-wait preserves fastReset=true + 15m ceiling, then bg1 end re-arms 4m watchdog.
+  const hoEnd = setup({}, { agyFastReset: true });
+  const sHoEnd = await driver.open(hoEnd.options, (e) => hoEnd.events.push(e));
+  await sHoEnd.prompt("deaf-bg-text");
+  await until(() => heardDelta(hoEnd.events, "Waiting for background workflow..."));
+  await driver.freeze();
+  const hoEndSnap = sHoEnd.snapshot();
+  assert.equal((hoEndSnap as { fastReset?: boolean }).fastReset, true, "snapshot preserves fastReset: true");
+  assert.deepEqual(hoEndSnap.live.background, ["call:bg1"], "snapshot preserves live.background");
+  assert.ok(typeof hoEndSnap.live.said === "string" && hoEndSnap.live.said.endsWith("/text"), "snapshot preserves live.said ending in /text");
+  sHoEnd.detach();
+  await allLeft();
+  const nextHoEnd = new AgyDriver({ data, clock: time.clock });
+  drivers.push(nextHoEnd);
+  const hoEndLater: RuntimeEvent[] = [];
+  const adoptedHoEnd = await nextHoEnd.adopt(hoEnd.options, hoEndSnap, (e) => hoEndLater.push(e));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(hoEndLater), [], "handed-over passive wait survives 8m");
+  adoptedHoEnd.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/finish-bg" }));
+  await until(() => hoEndLater.some((e) => e.type === "live" && e.event.kind === "end" && e.event.id === "call:bg1"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS);
+  await until(() => closed(hoEndLater));
+  assert.deepEqual(ended(hoEndLater), [expectedFastStall], "bg1 end after handover re-arms 4m watchdog");
+
+  // 7b. Handover seeding mid-passive-wait with hung bg1 still hits 15-minute ACP_STALL_MS ceiling.
+  const hoHung = setup({}, { agyFastReset: true });
+  const sHoHung = await driver.open(hoHung.options, (e) => hoHung.events.push(e));
+  await sHoHung.prompt("deaf-bg-text");
+  await until(() => heardDelta(hoHung.events, "Waiting for background workflow..."));
+  await driver.freeze();
+  const hoHungSnap = sHoHung.snapshot();
+  sHoHung.detach();
+  await allLeft();
+  const nextHoHung = new AgyDriver({ data, clock: time.clock });
+  drivers.push(nextHoHung);
+  const hoHungLater: RuntimeEvent[] = [];
+  await nextHoHung.adopt(hoHung.options, hoHungSnap, (e) => hoHungLater.push(e));
+  await settle(5);
+  await time.adjust(ACP_STALL_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(hoHungLater), [], "handed-over passive wait still alive 1 ms before 15m ceiling");
+  await time.adjust(1);
+  await until(() => closed(hoHungLater));
+  assert.deepEqual(ended(hoHungLater), [expectedCeilingStall], "handed-over hung bg1 hits 15m ACP_STALL_MS ceiling");
+
+  // 7c. Cross-config handover (true -> false): snapshot fastReset=true must be restored BEFORE #seed() so call:bg1
+  //     goes to #bgCalls (15m passive-wait ceiling) instead of #calls (hanging forever).
+  const hoT2f = setup({}, { agyFastReset: true });
+  const sHoT2f = await driver.open(hoT2f.options, (e) => hoT2f.events.push(e));
+  await sHoT2f.prompt("deaf-bg-text");
+  await until(() => heardDelta(hoT2f.events, "Waiting for background workflow..."));
+  await driver.freeze();
+  const hoT2fSnap = sHoT2f.snapshot();
+  assert.equal((hoT2fSnap as { fastReset?: boolean }).fastReset, true, "true->false snapshot preserves fastReset: true");
+  sHoT2f.detach();
+  await allLeft();
+  const nextT2f = new AgyDriver({ data, clock: time.clock });
+  drivers.push(nextT2f);
+  const hoT2fLater: RuntimeEvent[] = [];
+  const t2fOpts: OpenOptions = { ...hoT2f.options, profile: { ...hoT2f.options.profile, agyFastReset: false } };
+  await nextT2f.adopt(t2fOpts, hoT2fSnap, (e) => hoT2fLater.push(e));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(hoT2fLater), [], "true->false passive wait survives 8m");
+  await time.adjust(ACP_STALL_MS - AGY_STALL_MS * 2);
+  await until(() => closed(hoT2fLater));
+  assert.deepEqual(ended(hoT2fLater), [expectedCeilingStall], "true->false handover cuts off hung bg1 at 15m ACP_STALL_MS ceiling");
+
+  // 7d. Cross-config handover (false -> true): snapshot fastReset=false must be restored BEFORE #seed() so call:bg1
+  //     stays in #calls (never enters passive-wait ceiling), and after bg1 ends it still uses 15m without auto-reopen.
+  const hoF2t = setup({}, { agyFastReset: false });
+  const sHoF2t = await driver.open(hoF2t.options, (e) => hoF2t.events.push(e));
+  await sHoF2t.prompt("deaf-bg-text");
+  await until(() => heardDelta(hoF2t.events, "Waiting for background workflow..."));
+  await driver.freeze();
+  const hoF2tSnap = sHoF2t.snapshot();
+  assert.equal((hoF2tSnap as { fastReset?: boolean }).fastReset, false, "false->true snapshot preserves fastReset: false");
+  sHoF2t.detach();
+  await allLeft();
+  const nextF2t = new AgyDriver({ data, clock: time.clock });
+  drivers.push(nextF2t);
+  const hoF2tLater: RuntimeEvent[] = [];
+  const f2tOpts: OpenOptions = { ...hoF2t.options, profile: { ...hoF2t.options.profile, agyFastReset: true } };
+  const adoptedF2t = await nextF2t.adopt(f2tOpts, hoF2tSnap, (e) => hoF2tLater.push(e));
+  await settle(5);
+  await time.adjust(ACP_STALL_MS * 2);
+  await settle(20);
+  assert.deepEqual(ended(hoF2tLater), [], "false->true handover keeps call:bg1 in #calls without arming 15m ceiling");
+  adoptedF2t.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/finish-bg" }));
+  await until(() => hoF2tLater.some((e) => e.type === "live" && e.event.kind === "end" && e.event.id === "call:bg1"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS);
+  await settle(20);
+  assert.deepEqual(ended(hoF2tLater), [], "false->true handover does not use 4m watchdog after bg1 ends");
+  await time.adjust(ACP_STALL_MS - AGY_STALL_MS);
+  await until(() => closed(hoF2tLater));
+  assert.deepEqual(
+    ended(hoF2tLater),
+    [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: "Antigravity CLI heard nothing from its model for 15 minutes with no tool running: its process was ended" } }],
+    "false->true handover stalls at 15m without stalled: true after bg1 ends",
+  );
 });
 
 test("non-agy ACP session keeps 15-minute stall timeout and omits stalled flag so it surfaces the failure notice immediately", async () => {
@@ -642,7 +1119,7 @@ test("hub automatically reopens and continues silently stalled agy turns (zero-o
   mkdirSync(home, { recursive: true });
   const raw = {
     askToName: false,
-    profiles: [{ id: "ag", runtime: "agy", home, access: { kind: "api-provider", provider: "google", key: "gemini-key" }, env: { PATH: fake, FAKE_DUMP: dump } }],
+    profiles: [{ id: "ag", runtime: "agy", home, access: { kind: "api-provider", provider: "google", key: "gemini-key" }, agyFastReset: true, env: { PATH: fake, FAKE_DUMP: dump } }],
     connects: [{ id: "cl", bind: { runtime: "agy" } }],
   };
   const cfg = hubConfig(raw, hubDir);
@@ -763,6 +1240,7 @@ test("hub stall recovery ignores agy session/load ghost history replay and still
         runtime: "agy",
         home,
         access: { kind: "api-provider", provider: "google", key: "gemini-key" },
+        agyFastReset: true,
         env: { PATH: fake, FAKE_DUMP: dump, FAKE_AGY_LOAD_REPLAY: "1" },
       },
     ],
@@ -845,6 +1323,7 @@ test("hub stall recovery does not re-run a real tool that completed within 5s of
         runtime: "agy",
         home,
         access: { kind: "api-provider", provider: "google", key: "gemini-key" },
+        agyFastReset: true,
         env: { PATH: fake, FAKE_DUMP: dump },
       },
     ],
@@ -929,6 +1408,7 @@ test("hub stall recovery keeps the user line in the new transcript when session/
         runtime: "agy",
         home,
         access: { kind: "api-provider", provider: "google", key: "gemini-key" },
+        agyFastReset: true,
         env: { PATH: fake, FAKE_DUMP: dump },
       },
     ],
@@ -1476,6 +1956,97 @@ test("a warm process on a borrowed sign-in that runs out too soon for a turn is 
   }
 });
 
+test("a long-running passive nudge turn on a borrowed Antigravity sign-in reopens on expiry without posting an auth failure", async () => {
+  const { Hub } = await import("../src/sessions/hub.ts");
+  const { InternalChat } = await import("../src/sessions/internal.ts");
+  const { GO_ON_AFTER_AUTH } = await import("../src/agents/instructions.ts");
+  const { FakeChat, message, reply, settle } = await import("./hub-fakes.ts");
+  const hubDir = mkdtempSync(join(data, "hub-agy-passive-lent-"));
+  const dump = join(hubDir, "dump");
+  const home = join(hubDir, "homes", "ag");
+  const raw = {
+    askToName: false,
+    profiles: [{ id: "ag", runtime: "agy", home, access: { kind: "api-provider", provider: "google", key: "gemini-key" }, env: { PATH: fake, FAKE_DUMP: dump } }],
+    connects: [{ id: "cl", bind: { runtime: "agy" } }],
+  };
+  const cfg = hubConfig(raw, hubDir);
+  const store = Store.open(join(hubDir, "stillfail.db"));
+  const chat = new FakeChat("UBOT");
+  const signIn = (minutes: number) => JSON.stringify({ token: { access_token: `a${minutes}`, expiry: new Date(Date.now() + minutes * 60_000).toISOString() }, auth_method: "consumer" });
+  const lends: number[] = [];
+  const driver = new AgyDriver({
+    data: hubDir,
+    lent: {
+      borrowed: () => true,
+      write: async (p) => {
+        lends.push(55);
+        writeFileSync(agyToken(p.home), signIn(55));
+        return Date.now() + 55 * 60_000;
+      },
+    },
+  });
+  let completed = 0;
+  const open = driver.open.bind(driver);
+  driver.open = (options, events) => open(options, (event) => {
+    if (event.type === "turnEnded") completed++;
+    events(event);
+  });
+  mkdirSync(join(geminiDir(home), "antigravity-cli"), { recursive: true });
+  writeFileSync(agyToken(home), signIn(55));
+  const hub = new Hub({ config: () => cfg, store, chats: (id) => (id === "cl" ? chat : undefined), drivers: [driver], mcpUrl: "http://127.0.0.1:1/mcp", internal: new InternalChat() });
+  hub.skillsLinker = async () => "";
+  try {
+    cfg.maxNudges = 1;
+    writeFileSync(dump + ".hold-nudge", "1");
+    const m1 = message({ text: "first ask" });
+    await hub.accept("cl", m1);
+    await until(() => store.listSessions().length === 1 && !existsSync(dump + ".hold-nudge") && [...(driver as any).live].some((s) => s.busy()));
+    const key = store.listSessions()[0]!.key;
+    await until(() => store.lastTurn(key)?.kind === "nudge");
+    const safeRpc = () => {
+      try {
+        return rpc(dump);
+      } catch {
+        return [];
+      }
+    };
+    const opens = () => safeRpc().filter((m) => m.method === "initialize").length;
+    const prompts = () => safeRpc().filter((m) => m.method === "session/prompt").map((m) => m.params.prompt[0].text as string);
+    assert.equal(opens(), 1);
+
+    // Passive nudge turn runs past AGY_LENT_MIN_RUN_MS and hits borrowed token expiry:
+    // must reopen with a fresh lent token and continue instead of posting an auth failure notice.
+    const live1 = [...(driver as any).live][0];
+    live1.signInOpenedAt = Date.now() - 55 * 60_000;
+    live1.signInUntil = Date.now() - 60_000;
+    writeFileSync(agyToken(home), signIn(-1));
+    cfg.maxNudges = 0;
+    await hub.accept("cl", reply(m1, "2000.2", "<@UBOT> oauth2-expired-mid-turn", { addressed: true }));
+    await until(() => opens() === 2 && !store.getSession(key)!.running && prompts().some((p) => p.includes(GO_ON_AFTER_AUTH)));
+    await settle();
+    assert.deepEqual(lends, [55]);
+    assert.equal(safeRpc().filter((m) => m.method === "session/load").length, 1);
+    assert.equal(chat.texts().some((t) => t.includes("token expired") || t.includes("认证失败") || t.includes("Sign-in failed")), false);
+
+    // Negative guard: a passive nudge turn on a freshly opened process (borrowed token not expired)
+    // still stops without auto-retrying on auth failure (FB-39).
+    cfg.maxNudges = 1;
+    writeFileSync(dump + ".hold-nudge", "1");
+    await hub.accept("cl", reply(m1, "2000.3", "<@UBOT> second ask", { addressed: true }));
+    await until(() => !existsSync(dump + ".hold-nudge") && [...(driver as any).live].some((s) => s.busy()) && store.lastTurn(key)?.kind === "nudge");
+    cfg.maxNudges = 0;
+    await hub.accept("cl", reply(m1, "2000.4", "<@UBOT> oauth2-expired-mid-turn", { addressed: true }));
+    await until(() => !store.getSession(key)!.running && chat.texts().some((t) => t.includes("token expired")));
+    await settle();
+    assert.equal(opens(), 2);
+    assert.deepEqual(lends, [55]);
+  } finally {
+    await hub.shutdown();
+    await driver.shutdown();
+    store.close();
+  }
+});
+
 test("which profiles run it, and none of the machine's Google accounts", (t) => {
   const { options } = setup();
   assert.deepEqual(accessKinds("agy"), ["subscription", "api-provider", "env"]);
@@ -1494,6 +2065,10 @@ test("which profiles run it, and none of the machine's Google accounts", (t) => 
   assert.equal(env.GOOGLE_APPLICATION_CREDENTIALS, undefined);
   const own = agyEnv({ ...options, profile: { ...options.profile, access: { kind: "env" }, env: {} } });
   assert.equal(own.GEMINI_API_KEY, undefined);
+  // The most context it runs with (sessions/context-cap.ts) is where it compacts, over what the profile says.
+  assert.equal(env.AGY_CLI_AUTO_COMPACT_OVERRIDE, undefined);
+  const capped = agyEnv({ ...options, context: 400_000, profile: { ...options.profile, env: { ...(options.profile.env ?? {}), AGY_CLI_AUTO_COMPACT_OVERRIDE: "90%" } } });
+  assert.equal(capped.AGY_CLI_AUTO_COMPACT_OVERRIDE, "400000");
 });
 
 test("a Google account: signed in in its terminal interface (the way chosen, Google's page relayed, the code pasted back), in the profile's files; then checked, and its sessions run on it", { skip: process.platform === "win32" && "no terminal to sign in in" }, async () => {
@@ -3411,4 +3986,1100 @@ test("Antigravity open() throws ModelUnsupportedError (not AgyNoCatalog) when no
   assert.match((setErr as Error).message, /Unknown model ID: gemini-3\.1-pro/);
   assert.equal(rpc(rejected.dump).filter((m) => m.method === "session/set_model").length, 1);
   assert.equal(isNonSessionOpenError(setErr), true);
+});
+
+test("Antigravity subscription empty catalog surfaces invalid_grant or verification refusal at once without 7s connection-failed retries", async () => {
+  const mkSub = (env: Record<string, string>) => {
+    const built = setup(env);
+    const home = built.options.profile.home;
+    mkdirSync(join(geminiDir(home), "antigravity-cli"), { recursive: true });
+    writeFileSync(
+      agyToken(home),
+      JSON.stringify({ token: { access_token: "ya29.revoked", token_type: "Bearer", refresh_token: "1//revoked" }, auth_method: "consumer", id_token_email: "user@example.test" }),
+    );
+    const subProfile = { ...built.options.profile, access: { kind: "subscription" as const } };
+    return { ...built, options: { ...built.options, profile: subProfile } };
+  };
+
+  // 1. Revoked OAuth token (`invalid_grant`): fails immediately as auth, never retries AGY_CATALOG_RETRY_MS.
+  const revoked = mkSub({
+    FAKE_AGY_OFFLINE: "100",
+    FAKE_AGY_USAGE_ERROR: 'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": oauth2: "invalid_grant" "Bad Request"',
+  });
+  const time1 = testClock();
+  const driver1 = new AgyDriver({ data, clock: time1.clock });
+  drivers.push(driver1);
+  let err1: unknown = null;
+  await driver1.open({ ...revoked.options, model: "gemini-3.1-pro" }, (e) => revoked.events.push(e)).then(
+    () => assert.fail("expected auth failure"),
+    (e) => (err1 = e),
+  );
+  assert.ok(!(err1 instanceof AgyNoCatalog), `revoked token must not surface as AgyNoCatalog: ${String(err1)}`);
+  assert.equal(time1.asked(), 0, "must not wait on AGY_CATALOG_RETRY_MS once /usage proves invalid_grant");
+  assert.equal(readFileSync(revoked.dump + ".offline", "utf8"), "1", "single acp attempt before immediate auth failure");
+  assert.equal(classifyFailure((err1 as Error).message), "auth");
+  assert.equal(failureOf((err1 as Error).message), "auth");
+  assert.equal(isNonSessionOpenError(err1), true);
+
+  // 2. Account verification gate (`Verify your account`): fails immediately with verification link, no retries.
+  const verifyUrl = "https://accounts.google.com/v3/signin/continue?plt=test-token";
+  const blocked = mkSub({
+    FAKE_AGY_OFFLINE: "100",
+    FAKE_AGY_USAGE_ERROR: `Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue: ${verifyUrl}`,
+  });
+  const time2 = testClock();
+  const driver2 = new AgyDriver({ data, clock: time2.clock });
+  drivers.push(driver2);
+  let err2: unknown = null;
+  await driver2.open({ ...blocked.options, model: "gemini-3.1-pro" }, (e) => blocked.events.push(e)).then(
+    () => assert.fail("expected verification failure"),
+    (e) => (err2 = e),
+  );
+  assert.ok(!(err2 instanceof AgyNoCatalog), `verification block must not surface as AgyNoCatalog: ${String(err2)}`);
+  assert.equal(time2.asked(), 0, "must not retry AGY_CATALOG_RETRY_MS on verification gate");
+  assert.match((err2 as Error).message, /Verify your account/);
+  assert.ok((err2 as Error).message.includes(verifyUrl));
+});
+
+test("Accounts maps Antigravity signedOut quota and AgyNoCatalog auth/blocked probes to login or blocked instead of failed connection error", async () => {
+  const dir = join(data, "agy-accounts-revoked");
+  const home = join(dir, "homes", "ag-sub");
+  mkdirSync(join(geminiDir(home), "antigravity-cli"), { recursive: true });
+  writeFileSync(
+    agyToken(home),
+    JSON.stringify({ token: { access_token: "ya29.tok", token_type: "Bearer", refresh_token: "1//ref" }, auth_method: "consumer", id_token_email: "user@example.test" }),
+  );
+  writeFileSync(
+    join(dir, "config.json"),
+    JSON.stringify({ profiles: [{ id: "ag-sub", name: "user@example.test", runtime: "agy", home: "homes/ag-sub", access: { kind: "subscription" } }], connects: [] }),
+  );
+  const config = new ConfigFile(dir);
+  const store = Store.open(":memory:", null);
+  let catalogCalls = 0;
+  let catalogMode: "ok" | "no-catalog" | "verify" = "ok";
+  let gated: (() => Promise<never>) | null = null;
+  let quotaResult: any = { state: "ok", windows: [{ label: "5 小时 · Gemini", usedPercent: 10, resetsAt: null }], detail: null, checkedAt: 0 };
+  const lost: string[] = [];
+  const accounts = new Accounts({
+    data: dir,
+    store,
+    config,
+    machine: null,
+    checkOnStart: false,
+    check: async () => ({ state: "ok", detail: "Signed in", models: null, checkedAt: 0 }),
+    quota: async () => quotaResult,
+    resetQuota: null,
+    discover: async () => ({ state: "unsupported", detail: "", model: null, provider: null, models: [], fingerprint: "" }) as any,
+    agy: () => ({
+      catalog: async () => {
+        catalogCalls++;
+        if (gated !== null) return gated();
+        if (catalogMode === "ok") return { models: ["gemini-4-neon"], efforts: { "gemini-4-neon": ["low", "high"] }, defaults: { "gemini-4-neon": "high" } };
+        if (catalogMode === "verify") throw new Error("Eligibility check failed: Verify your account to continue: https://accounts.google.com/v3/signin/continue?plt=xyz");
+        throw new AgyNoCatalog();
+      },
+      models: async () => ["gemini-4-neon"],
+    }),
+    loginLost: (l) => lost.push(l.id),
+  });
+  accounts.start();
+  try {
+    // Initial check succeeds and caches models; let its background initial quota read settle before simulating revocation.
+    const first = await accounts.check("ag-sub", "en");
+    assert.equal(first.state, "ok");
+    assert.deepEqual(first.models, ["gemini-4-neon"]);
+    await settle();
+    const callsAfterFirst = catalogCalls;
+
+    // 1. Quota probe reports signedOut: transitions check directly to `login` without calling agy.catalog and without clobbering to `failed`.
+    catalogMode = "no-catalog";
+    quotaResult = { state: "unavailable", windows: [], detail: tr("zh", "station.quota.signInExpired"), checkedAt: 0, signedOut: true };
+    await accounts.refreshQuota("ag-sub");
+    const afterQuota = accounts.health("ag-sub");
+    assert.equal(afterQuota.check?.state, "login");
+    assert.deepEqual(afterQuota.check?.models, ["gemini-4-neon"], "preserves known models");
+    assert.equal(catalogCalls, callsAfterFirst, "signedOut agy quota does not spawn agy acp catalog retries");
+    assert.deepEqual(lost, ["ag-sub"]);
+
+    // 2. Manual re-check (`check`) hitting AgyNoCatalog confirms signedOut via quotaFn -> stays `login` (not `failed: connection failed`).
+    const rechecked = await accounts.check("ag-sub", "en");
+    assert.equal(rechecked.state, "login");
+    assert.equal(rechecked.detail, tr("en", "station.profile.signedOut"));
+    assert.deepEqual(rechecked.models, ["gemini-4-neon"]);
+
+    // 3. AgyNoCatalog with blocked verification quota -> persists blocked quota with verification link.
+    const verifyUrl = "https://accounts.google.com/v3/signin/continue?plt=abc";
+    quotaResult = { state: "blocked", windows: [], detail: tr("en", "station.quota.agyVerifyAt", { url: verifyUrl }), checkedAt: 0 };
+    const blockedCheck = await accounts.check("ag-sub", "en");
+    assert.equal(accounts.health("ag-sub").quota?.state, "blocked");
+    assert.ok(accounts.health("ag-sub").quota?.detail?.includes(verifyUrl));
+    assert.ok(blockedCheck.detail.includes(verifyUrl));
+    assert.doesNotMatch(blockedCheck.detail, /connection failed/);
+
+    // 4. Direct verification error from driver -> persists blocked quota with verification link.
+    catalogMode = "verify";
+    quotaResult = { state: "ok", windows: [], detail: null, checkedAt: 0 };
+    const directVerify = await accounts.check("ag-sub", "en");
+    assert.equal(accounts.health("ag-sub").quota?.state, "blocked");
+    assert.ok(accounts.health("ag-sub").quota?.detail?.includes("https://accounts.google.com/v3/signin/continue?plt=xyz"));
+    assert.ok(directVerify.detail.includes("https://accounts.google.com/v3/signin/continue?plt=xyz"));
+
+    // 5. AgyNoCatalog with transient/network quota failure stays `failed` with agyFailed.
+    catalogMode = "no-catalog";
+    quotaResult = { state: "unavailable", windows: [], detail: "unreachable", checkedAt: 0, unanswered: true };
+    const netFailed = await accounts.check("ag-sub", "en");
+    assert.equal(netFailed.state, "failed");
+    assert.match(netFailed.detail, /connection failed/);
+
+    // 6. A check answering after a newer one was kept is older news (`checkStale`): the verification block it read is
+    //    not kept over the newer check's allowance either.
+    catalogMode = "ok";
+    quotaResult = { state: "ok", windows: [{ label: "5 小时 · Gemini", usedPercent: 20, resetsAt: null }], detail: null, checkedAt: 0 };
+    await accounts.refreshQuota("ag-sub");
+    assert.equal(accounts.health("ag-sub").quota?.state, "ok");
+    let reached!: () => void;
+    const atCatalog = new Promise<void>((resolve) => (reached = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    gated = async () => {
+      reached();
+      await gate;
+      throw new Error("Eligibility check failed: Verify your account to continue: https://accounts.google.com/v3/signin/continue?plt=old");
+    };
+    const older = accounts.check("ag-sub", "en");
+    await atCatalog;
+    gated = null;
+    const newer = await accounts.check("ag-sub", "en");
+    assert.equal(newer.state, "ok");
+    release();
+    await older;
+    assert.equal(accounts.health("ag-sub").check?.state, "ok", "the newer check stands");
+    assert.equal(accounts.health("ag-sub").quota?.state, "ok", "a stale check's verification block is not kept");
+  } finally {
+    await accounts.close();
+    store.close();
+  }
+});
+
+test("agyIsConsumerToken, agyHasCustomUpstreamEnv, agyVersionSupportsProxy, and AgyDriver upstreamProxy launch scoping", async () => {
+  assert.equal(agyIsConsumerToken(JSON.stringify({ auth_method: "consumer", token: { access_token: "ya29.ok" } })), true);
+  assert.equal(agyIsConsumerToken(JSON.stringify({ auth_method: "oauth", token: { access_token: "ya29.ok" } })), true);
+  assert.equal(agyIsConsumerToken(JSON.stringify({ auth_method: "consumer", project_id: "gcp-proj", token: { access_token: "ya29.ok" } })), false);
+  assert.equal(agyIsConsumerToken(JSON.stringify({ auth_method: "gcp", token: { access_token: "ya29.ok" } })), false);
+  assert.equal(agyIsConsumerToken(JSON.stringify({ auth_method: "consumer", token: {} })), false);
+
+  assert.equal(agyHasCustomUpstreamEnv({ PATH: "/usr/bin" }), false);
+  assert.equal(agyHasCustomUpstreamEnv({ CLOUD_CODE_URL: "https://custom.example" }), true);
+  assert.equal(agyHasCustomUpstreamEnv({ AGY_LLM_GATEWAY_PROXY_URL: "http://127.0.0.1:8080" }), true);
+  assert.equal(agyHasCustomUpstreamEnv({ https_proxy: "http://127.0.0.1:8080" }), true);
+  assert.equal(agyHasCustomUpstreamEnv({ HTTP_PROXY: "http://127.0.0.1:8080" }), true);
+  assert.equal(agyHasCustomUpstreamEnv({ ALL_PROXY: "socks5://127.0.0.1:1080" }), true);
+  assert.equal(agyHasCustomUpstreamEnv({ CLOUD_CODE_URL: "   " }), false);
+
+  assert.equal(agyVersionSupportsProxy("1.5.20\n"), true);
+  assert.equal(agyVersionSupportsProxy("1.5.25"), true);
+  assert.equal(agyVersionSupportsProxy("1.5.20-rc.1"), false);
+  assert.equal(agyVersionSupportsProxy("1.5.25+dirty"), false);
+  assert.equal(agyVersionSupportsProxy("1.5.21"), false);
+  assert.equal(agyVersionSupportsProxy("1.5.19"), false);
+  assert.equal(agyVersionSupportsProxy("1.6.0"), false);
+
+  const makeSub = (tokenObj: Record<string, unknown>, extraEnv: Record<string, string> = {}, agyFastReset?: boolean) => {
+    const id = ++n;
+    const dump = join(data, `dump-proxy-${id}`);
+    const home = join(data, `home-proxy-${id}`);
+    mkdirSync(dirname(agyToken(home)), { recursive: true });
+    writeFileSync(agyToken(home), JSON.stringify(tokenObj));
+    const options: OpenOptions = {
+      key: `agy-proxy-${id}`,
+      profile: {
+        id: "sub",
+        runtime: "agy",
+        home,
+        access: { kind: "subscription" },
+        ...(agyFastReset !== undefined ? { agyFastReset } : {}),
+        env: { PATH: fake, FAKE_DUMP: dump, ...extraEnv },
+      },
+      cwd: data,
+      instructions: "Use chat_post.",
+      mcpToken: "test-token",
+      mcpUrl: "http://127.0.0.1:12345/mcp",
+      route: "test",
+    };
+    return { options, dump };
+  };
+
+  // Use the real compiled `stillfail-station-pion` binary when present (release/STILLFAIL_STATION_PION), or a minimal
+  // executable wrapper stub on test shards that do not build `station-pion` (the real binary's proxy protocol, drain,
+  // and SIGKILL semantics are tested directly in `pion/station-host/host_connects/tests` and `tests/lifecycle.mjs`).
+  let testProxyBin = stationPionBinary();
+  if (!testProxyBin && process.platform !== "win32") {
+    const stub = join(data, "fake-stillfail-station-pion");
+    writeFileSync(
+      stub,
+      [
+        "#!/bin/sh",
+        'if [ "$1" != "agy-upstream-proxy" ] || [ "$2" != "--verified" ] || [ "$3" != "--" ]; then exit 99; fi',
+        "shift 3",
+        "export AGY_LLM_GATEWAY_PROXY_URL=http://p:0123456789abcdef0123456789abcdef0123456789abcdef@127.0.0.1:1",
+        'exec "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    testProxyBin = stub;
+  }
+
+  // 0. Without a live, owner-only 0o600 `<data>/run/mcp.sock`, AgyDriver MUST NOT enable the proxy (never hand
+  //    the station MCP bearer to an HTTP URL on a proxied launch).
+  const noSockDriver = new AgyDriver({ data, upstreamProxy: true, proxyBinary: testProxyBin });
+  drivers.push(noSockDriver);
+  assert.equal(await isUnixSocketListening(mcpSocket(data)), false);
+  const noSockSub = makeSub({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }, { NODE_DEBUG: "http" }, true);
+  const sNoSock = await noSockDriver.open(noSockSub.options, () => {});
+  const startNoSock = JSON.parse(readFileSync(noSockSub.dump, "utf8").trim().split("\n")[0]!);
+  assert.equal(startNoSock.agyProxyUrl, null, "proxy must stay off when <data>/run/mcp.sock is not listening");
+  assert.equal(startNoSock.nodeDebug, "http", "diagnostic env preserved when proxy is inactive");
+  const openNoSock = readFileSync(`${noSockSub.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
+  assert.equal(openNoSock?.params?.mcpServers?.[0]?.url, noSockSub.options.mcpUrl);
+  await sNoSock.dispose();
+
+  if (process.platform !== "win32") {
+    // Non-0o600 socket and stale (closed) socket must both be rejected by isUnixSocketListening.
+    const badSockDir = mkdtempSync("/tmp/agy-bad-");
+    const badSockPath = mcpSocket(badSockDir);
+    mkdirSync(dirname(badSockPath), { recursive: true });
+    const tmpSrv = createServer();
+    try {
+      await new Promise<void>((res, rej) => { tmpSrv.once("error", rej); tmpSrv.listen(badSockPath, () => res()); });
+      chmodSync(badSockPath, 0o644);
+      assert.equal(await isUnixSocketListening(badSockPath), false, "group/world-readable socket must be rejected");
+      chmodSync(badSockPath, 0o600);
+      assert.equal(await isUnixSocketListening(badSockPath), true, "live 0o600 socket accepted");
+      await new Promise<void>((res) => tmpSrv.close(() => res()));
+      assert.equal(await isUnixSocketListening(badSockPath), false, "closed/removed socket rejected");
+    } finally {
+      tmpSrv.close();
+      rmSync(badSockDir, { recursive: true, force: true });
+    }
+  }
+
+  // Start the station's own `<data>/run/mcp.sock` beside the TCP door so proxy-enabled launches route MCP over unix://.
+  const door = await openAgentsDoor(
+    { port: 0 },
+    new McpEndpoint(() => "s1", []),
+    () => ({ status: 404, body: undefined }),
+    () => null,
+    () => [],
+    () => ({ status: 404, body: undefined }),
+    mcpSocket(data),
+  );
+  try {
+    // 0a. Missing `stillfail-station-pion` binary (`proxyBinary: null`) fails open cleanly even when `agyFastReset: true`.
+    const noBinDriver = new AgyDriver({ data, upstreamProxy: true, proxyBinary: null });
+    drivers.push(noBinDriver);
+    const noBinSub = makeSub(
+      { auth_method: "consumer", token: { access_token: "ya29.consumer" } },
+      { NODE_DEBUG: "http" },
+      true,
+    );
+    const sNoBin = await noBinDriver.open(noBinSub.options, () => {});
+    const startNoBin = JSON.parse(readFileSync(noBinSub.dump, "utf8").trim().split("\n")[0]!);
+    assert.equal(startNoBin.agyProxyUrl, null, "missing stillfail-station-pion binary must fail open to direct agy");
+    assert.equal(startNoBin.nodeDebug, "http", "diagnostic env preserved when binary is absent");
+    assert.equal(existsSync(`${noBinSub.dump}.version`), false, "agy --version must NOT be probed when binary is absent");
+    const openNoBin = readFileSync(`${noBinSub.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
+    assert.equal(openNoBin?.params?.mcpServers?.[0]?.url, noBinSub.options.mcpUrl, "fail-open keeps HTTP MCP URL");
+    await sNoBin.dispose();
+
+    const proxyDriver = new AgyDriver({ data, upstreamProxy: true, proxyBinary: testProxyBin });
+    drivers.push(proxyDriver);
+
+    // 0b. Off by default (`agyFastReset` absent): even with live 0o600 mcp.sock, valid consumer token, and verified
+    //     agy CLI, launch stays byte-identical to direct launch — no wrapper, no --version probe, no unix:// mcp.sock.
+    const defaultOff = makeSub(
+      { auth_method: "consumer", token: { access_token: "ya29.consumer" } },
+      { NODE_DEBUG: "http" },
+    );
+    const sDefaultOff = await proxyDriver.open(defaultOff.options, () => {});
+    const startDefaultOff = JSON.parse(readFileSync(defaultOff.dump, "utf8").trim().split("\n")[0]!);
+    assert.equal(startDefaultOff.agyProxyUrl, null, "proxy must stay off by default when agyFastReset is unset");
+    assert.equal(startDefaultOff.nodeDebug, "http", "diagnostic env untouched when agyFastReset is unset");
+    assert.equal(existsSync(`${defaultOff.dump}.version`), false, "agy --version must NOT be probed when agyFastReset is unset");
+    assert.equal(existsSync(join(data, "run", "agy-state", runnerId("agy", defaultOff.options.key))), false, "direct launch must not eagerly mkdir proxy stateDir");
+    const openDefaultOff = readFileSync(`${defaultOff.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
+    assert.equal(openDefaultOff?.params?.mcpServers?.[0]?.url, defaultOff.options.mcpUrl, "default off keeps HTTP MCP URL");
+    await sDefaultOff.dispose();
+
+    // 1. Turned on (`agyFastReset: true`): consumer subscription wraps with `stillfail-station-pion agy-upstream-proxy`,
+    //    probes --version ONCE per launch (--verified), passes per-process authenticated AGY_LLM_GATEWAY_PROXY_URL only
+    //    in child env (never HTTPS_PROXY, CLOUD_CODE_URL, AGY_CA_CERT, or argv), routes stillfail MCP over the station's
+    //    `unix://<data>/run/mcp.sock` for both `session/new` and `session/load`, and scrubs Node diagnostic env vars
+    //    while keeping NODE_EXTRA_CA_CERTS.
+    const sub = makeSub(
+      { auth_method: "consumer", token: { access_token: "ya29.consumer" } },
+      { NODE_DEBUG: "http,child_process", NODE_OPTIONS: "--inspect", NODE_EXTRA_CA_CERTS: "/tmp/custom-ca.pem" },
+      true,
+    );
+    const s1 = await proxyDriver.open(sub.options, () => {});
+    const start1 = JSON.parse(readFileSync(sub.dump, "utf8").trim().split("\n")[0]!);
+    assert.ok(!start1.args.includes("--cloud_code_endpoint"), "proxy URL must not be in argv");
+    assert.ok(start1.args.includes("--log-file") && start1.args[start1.args.indexOf("--log-file") + 1] === agyLogFile(start1.stateDir), "proxied subscription launch preserves --log-file");
+    assert.equal(start1.nodeDebug, null, "NODE_DEBUG must be scrubbed from wrapper launch env");
+    assert.equal(start1.nodeOptions, null, "NODE_OPTIONS must be scrubbed from wrapper launch env");
+    assert.equal(start1.nodeExtraCaCerts, "/tmp/custom-ca.pem", "NODE_EXTRA_CA_CERTS must be preserved");
+    assert.equal(start1.cloudCodeUrl, null, "CLOUD_CODE_URL must never be overridden");
+    assert.equal(start1.agyCaCert, null, "AGY_CA_CERT must never be set");
+    assert.equal(start1.httpsProxy, null, "HTTPS_PROXY must stay unset so child tools are unaffected");
+    if (process.platform !== "win32") {
+      assert.ok(testProxyBin && existsSync(testProxyBin));
+      assert.equal(existsSync(join(data, "run", "agy-state", runnerId("agy", sub.options.key))), true, "proxied launch creates stateDir before starting wrapper");
+      const expectedUnixUrl = mcpUnixUrl(data);
+      assert.match(start1.agyProxyUrl ?? "", /^http:\/\/p:[0-9a-f]{48}@127\.0\.0\.1:\d+$/);
+      assert.equal(readFileSync(`${sub.dump}.version`, "utf8").trim().split("\n").length, 1, "agy --version must be probed once per launch");
+      const rpcs = readFileSync(`${sub.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      const openRpc = rpcs.find((r) => r.method === "session/new");
+      assert.equal(openRpc?.params?.mcpServers?.[0]?.url, expectedUnixUrl, "session/new must route station MCP over unix://<data>/run/mcp.sock");
+      assert.equal(statSync(mcpSocket(data)).mode & 0o777, 0o600);
+      assert.equal(s1.toolsUrl, sub.options.mcpUrl, "toolsUrl continues tracking the station HTTP MCP URL");
+      const sid1 = s1.id();
+      await s1.dispose();
+
+      // 1b. Handover (`freeze` + `detach` + `adopt`) preserves proxied flag in snapshot and keeps station mcp.sock alive.
+      const subHand = makeSub({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }, {}, true);
+      const handDriver = new AgyDriver({ data, upstreamProxy: true, proxyBinary: testProxyBin });
+      drivers.push(handDriver);
+      const sHand = await handDriver.open(subHand.options, () => {});
+      await handDriver.freeze();
+      const snap = sHand.snapshot();
+      assert.equal((snap as any).proxied, true, "snapshot records proxied launch across handover");
+      handDriver.detach();
+      await allLeft();
+      assert.equal(existsSync(mcpSocket(data)), true, "station mcp.sock stays alive across handover");
+      const adoptDriver = new AgyDriver({ data, upstreamProxy: true, proxyBinary: testProxyBin });
+      drivers.push(adoptDriver);
+      const sAdopted = await adoptDriver.adopt(subHand.options, snap, () => {});
+      await sAdopted.dispose();
+      await sHand.dispose();
+
+      // 1c. Abrupt proxy death (`SIGKILL` on the wrapper pid): session closes immediately instead of hanging, and
+      //     reopen via `session/load` also uses `unix://<data>/run/mcp.sock` (never HTTP).
+      const subKill = makeSub({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }, {}, true);
+      const killEvents: RuntimeEvent[] = [];
+      const sKill = await proxyDriver.open(subKill.options, (e) => killEvents.push(e));
+      const runnerPid: number = (sKill as any).proc.info.pid;
+      assert.ok(typeof runnerPid === "number" && runnerPid > 0);
+      process.kill(runnerPid, "SIGKILL");
+      await until(() => closed(killEvents));
+      const reopened = await proxyDriver.open({ ...subKill.options, resume: sKill.id() }, () => {});
+      assert.equal(reopened.id(), sKill.id());
+      const loadRpc = readFileSync(`${subKill.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/load");
+      assert.equal(loadRpc?.params?.mcpServers?.[0]?.url, expectedUnixUrl, "session/load must also route station MCP over unix://<data>/run/mcp.sock");
+      await reopened.dispose();
+
+      // Reopening s1 via session/load also gets unix://<data>/run/mcp.sock.
+      const s1Load = await proxyDriver.open({ ...sub.options, resume: sid1 }, () => {});
+      const loadRpc1 = readFileSync(`${sub.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/load");
+      assert.equal(loadRpc1?.params?.mcpServers?.[0]?.url, expectedUnixUrl);
+      await s1Load.dispose();
+
+      // 1d. Toggled back off (`agyFastReset: false`): returns to direct launch with no wrapper, no --version probe,
+      //     and HTTP MCP URL.
+      const toggledOff = makeSub({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }, { NODE_DEBUG: "http" }, false);
+      const sToggledOff = await proxyDriver.open(toggledOff.options, () => {});
+      const startToggledOff = JSON.parse(readFileSync(toggledOff.dump, "utf8").trim().split("\n")[0]!);
+      assert.equal(startToggledOff.agyProxyUrl, null, "toggled off agyFastReset=false must disable proxy");
+      assert.equal(startToggledOff.nodeDebug, "http", "diagnostic env preserved when agyFastReset is toggled off");
+      assert.equal(existsSync(`${toggledOff.dump}.version`), false, "agy --version must NOT be probed when agyFastReset is false");
+      const openToggledOff = readFileSync(`${toggledOff.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
+      assert.equal(openToggledOff?.params?.mcpServers?.[0]?.url, toggledOff.options.mcpUrl, "toggled off restores HTTP MCP URL");
+      await sToggledOff.dispose();
+    } else {
+      assert.equal(start1.agyProxyUrl, null, "Windows falls back directly to agy");
+      await s1.dispose();
+    }
+
+    // 2. Unverified / prerelease agy CLI versions fail open without wrapping and keep diagnostic env untouched.
+    for (const ver of ["1.5.19", "1.5.20-rc.1", "1.5.21", "1.6.0", "fail"]) {
+      const unver = makeSub({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }, { FAKE_AGY_CLI_VERSION: ver, NODE_DEBUG: "http" }, true);
+      const su = await proxyDriver.open(unver.options, () => {});
+      const startU = JSON.parse(readFileSync(unver.dump, "utf8").trim().split("\n")[0]!);
+      assert.equal(startU.agyProxyUrl, null, `unverified agy version ${ver} must skip proxy`);
+      assert.equal(startU.nodeDebug, "http", `diagnostic env must stay intact when proxy is inactive (${ver})`);
+      const openU = readFileSync(`${unver.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
+      assert.equal(openU?.params?.mcpServers?.[0]?.url, unver.options.mcpUrl, "direct agy uses station HTTP MCP URL");
+      await su.dispose();
+    }
+
+    // 3. Enterprise / GCP project subscription skips wrapper and leaves AGY_LLM_GATEWAY_PROXY_URL unset.
+    const gcp = makeSub({ auth_method: "gcp", project_id: "corp-1", token: { access_token: "ya29.gcp" } }, {}, true);
+    const s2 = await proxyDriver.open(gcp.options, () => {});
+    const start2 = JSON.parse(readFileSync(gcp.dump, "utf8").trim().split("\n")[0]!);
+    assert.equal(start2.agyProxyUrl, null);
+    await s2.dispose();
+
+    // 4. Explicit CLOUD_CODE_URL, HTTPS_PROXY, HTTP_PROXY, or AGY_LLM_GATEWAY_PROXY_URL in effective env skips wrapper.
+    const custom = makeSub({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }, { HTTPS_PROXY: "http://127.0.0.1:8888" }, true);
+    const s3 = await proxyDriver.open(custom.options, () => {});
+    const start3 = JSON.parse(readFileSync(custom.dump, "utf8").trim().split("\n")[0]!);
+    assert.equal(start3.agyProxyUrl, null);
+    assert.equal(start3.httpsProxy, "http://127.0.0.1:8888");
+    await s3.dispose();
+
+    const customGw = makeSub({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }, { AGY_LLM_GATEWAY_PROXY_URL: "http://127.0.0.1:8889" }, true);
+    const s3b = await proxyDriver.open(customGw.options, () => {});
+    const start3b = JSON.parse(readFileSync(customGw.dump, "utf8").trim().split("\n")[0]!);
+    assert.equal(start3b.agyProxyUrl, "http://127.0.0.1:8889");
+    await s3b.dispose();
+
+    readAgentEnvFrom(() => ({ agentEnv: { CLOUD_CODE_URL: "https://agent-env.example" } }));
+    try {
+      const viaAgentEnv = makeSub({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }, {}, true);
+      const s4 = await proxyDriver.open(viaAgentEnv.options, () => {});
+      const start4 = JSON.parse(readFileSync(viaAgentEnv.dump, "utf8").trim().split("\n")[0]!);
+      assert.equal(start4.agyProxyUrl, null);
+      assert.equal(start4.cloudCodeUrl, "https://agent-env.example");
+      await s4.dispose();
+    } finally {
+      readAgentEnvFrom(() => null);
+    }
+  } finally {
+    await door.close(0);
+  }
+});
+
+test("direct AgySession ignores _proxy_reset.json while proxied AgySession re-arms up to ACP_PROXY_MAX_REARMS cap", async () => {
+  const time = testClock();
+
+  // 1. Direct (non-proxied, e.g. failed-open with agyFastReset: true) session MUST ignore _proxy_reset.json and stall out at AGY_STALL_MS.
+  const directDriver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(directDriver);
+  const directSetup = setup({}, { agyFastReset: true });
+  const sDirect = await directDriver.open(directSetup.options, (e) => directSetup.events.push(e));
+  const directStateDir: string = JSON.parse(readFileSync(directSetup.dump, "utf8").trim().split("\n")[0]!).stateDir;
+  await sDirect.prompt("deaf");
+  await until(() => directSetup.events.some((e) => e.type === "live" && e.event.kind === "delta"));
+  await settle(5);
+  await time.adjust(AGY_STALL_MS - 40_000);
+  await settle(10);
+  assert.equal(existsSync(directStateDir), false, "direct launch must not create stateDir eagerly");
+  mkdirSync(directStateDir, { recursive: true });
+  const directResetFile = join(directStateDir, "_proxy_reset.json");
+  writeFileSync(`${directResetFile}.1.tmp`, JSON.stringify({ seq: 1, event: "reset", level: 1, at: Date.now() }));
+  renameSync(`${directResetFile}.1.tmp`, directResetFile);
+  await settle(20);
+  assert.equal(sDirect.lastProxySeq, 0, "direct session must not advance lastProxySeq");
+  assert.equal(sDirect.proxyRearms, 0, "direct session must not re-arm stall watchdog on _proxy_reset.json");
+  await time.adjust(40_000);
+  await until(() => closed(directSetup.events));
+  const directOutcome = ended(directSetup.events)[0]?.outcome;
+  assert.equal(directOutcome?.kind, "failed");
+  if (directOutcome?.kind === "failed") assert.equal(directOutcome.stalled, true);
+
+  if (!platform.hasUnixSockets) return;
+
+  // 2. Proxied session re-arms AGY_STALL_MS on valid bounded _proxy_reset.json signals up to ACP_PROXY_MAX_REARMS.
+  const door = await openAgentsDoor(
+    { port: 0 },
+    new McpEndpoint(() => "s1", []),
+    () => ({ status: 404, body: undefined }),
+    () => null,
+    () => [],
+    () => ({ status: 404, body: undefined }),
+    mcpSocket(data),
+  );
+  try {
+    let proxyBin = stationPionBinary();
+    if (proxyBin === null) {
+      const stubPath = join(data, `stillfail-station-pion-rearm-stub-${n}`);
+      writeFileSync(
+        stubPath,
+        `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+exec "$@"
+`,
+      );
+      chmodSync(stubPath, 0o755);
+      proxyBin = stubPath;
+    }
+    const proxyDriver = new AgyDriver({ data, clock: time.clock, upstreamProxy: true, proxyBinary: proxyBin });
+    drivers.push(proxyDriver);
+    const id = ++n;
+    const dump = join(data, `dump-proxied-rearm-${id}`);
+    const home = join(data, `home-proxied-rearm-${id}`);
+    const tokFile = agyToken(home);
+    mkdirSync(dirname(tokFile), { recursive: true });
+    writeFileSync(tokFile, JSON.stringify({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }));
+    const events: RuntimeEvent[] = [];
+    const options: OpenOptions = {
+      key: `agy-proxied-rearm-${id}`,
+      profile: {
+        id: "ag-rearm",
+        runtime: "agy",
+        home,
+        access: { kind: "subscription" },
+        agyFastReset: true,
+        env: { PATH: fake, FAKE_DUMP: dump },
+      },
+      cwd: data,
+      instructions: "be helpful",
+      mcpToken: "tok-rearm",
+      mcpUrl: `http://127.0.0.1:${door.port}/mcp`,
+      route: "chat",
+    };
+    const s = await proxyDriver.open(options, (e) => events.push(e));
+    const startLine = JSON.parse(readFileSync(dump, "utf8").trim().split("\n")[0]!);
+    const stateDir: string = startLine.stateDir;
+    assert.ok(existsSync(stateDir), "stateDir must be created before turn starts so watcher attaches");
+    const openRpc = readFileSync(`${dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
+    assert.equal(openRpc?.params?.mcpServers?.[0]?.url, mcpUnixUrl(data), "proxied re-arm test must actually launch proxied over unix://");
+
+    await s.prompt("deaf");
+    await until(() => events.some((e) => e.type === "live" && e.event.kind === "delta"));
+    await settle(5);
+
+    const writeReset = (seq: number, event: "reset" | "retry", level: number) => {
+      const file = join(stateDir, "_proxy_reset.json");
+      const tmp = `${file}.${seq}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ seq, event, level, at: Date.now() }));
+      renameSync(tmp, file);
+    };
+
+    // Symlink, FIFO (must not block open on POSIX), and >4 KiB files must be rejected.
+    const targetOutside = join(data, `outside-reset-${n}.json`);
+    writeFileSync(targetOutside, JSON.stringify({ seq: 99, event: "reset", level: 1, at: Date.now() }));
+    symlinkSync(targetOutside, join(stateDir, "_proxy_reset.json"));
+    assert.equal(await readBoundedRegularFile(join(stateDir, "_proxy_reset.json"), 4096), null, "symlink rejected");
+    rmSync(join(stateDir, "_proxy_reset.json"), { force: true });
+    const fifoPath = join(stateDir, "_proxy_reset.json");
+    const mk = spawnSync("mkfifo", [fifoPath]);
+    if (mk.status === 0) {
+      assert.equal(await readBoundedRegularFile(fifoPath, 4096), null, "FIFO must return null without blocking");
+      rmSync(fifoPath, { force: true });
+    }
+    writeFileSync(join(stateDir, "_proxy_reset.json"), `${JSON.stringify({ seq: 98, event: "reset", level: 1 })}${" ".repeat(4200)}`);
+    assert.equal(await readBoundedRegularFile(join(stateDir, "_proxy_reset.json"), 4096), null, ">4 KiB file rejected");
+    rmSync(join(stateDir, "_proxy_reset.json"), { force: true });
+    assert.equal(s.lastProxySeq, 0);
+    assert.equal(s.proxyRearms, 0);
+
+    for (let i = 1; i <= ACP_PROXY_MAX_REARMS; i++) {
+      await time.adjust(AGY_STALL_MS - 40_000);
+      await settle(10);
+      assert.equal(closed(events), false, `must stay alive before signal ${i}`);
+      writeReset(i, i % 2 === 1 ? "reset" : "retry", i <= 2 ? 1 : 2);
+      await until(() => s.proxyRearms === i);
+      await settle(10);
+    }
+
+    // A 5th signal without genuine ACP output exceeds ACP_PROXY_MAX_REARMS and must NOT extend the deadline again.
+    await time.adjust(AGY_STALL_MS - 40_000);
+    await settle(10);
+    const sawFifthWatch = new Promise<void>((resolve) => {
+      const w = watch(stateDir, (_event, name) => {
+        if (name === "_proxy_reset.json" || name === null) {
+          w.close();
+          resolve();
+        }
+      });
+    });
+    writeReset(ACP_PROXY_MAX_REARMS + 1, "reset", 2);
+    await sawFifthWatch;
+    await settle(10);
+    assert.equal(s.proxyRearms, ACP_PROXY_MAX_REARMS);
+    assert.equal(closed(events), false, "still before final 40s remainder");
+
+    await time.adjust(40_000);
+    await until(() => closed(events));
+    const outcome = ended(events)[0]?.outcome;
+    assert.equal(outcome?.kind, "failed");
+    if (outcome?.kind === "failed") assert.equal(outcome.stalled, true);
+  } finally {
+    await door.close(0);
+  }
+});
+
+test("proxied AgySession advances lastProxySeq without spending proxyRearms during passive background wait", async () => {
+  if (!platform.hasUnixSockets) return;
+  const time = testClock();
+  const door = await openAgentsDoor(
+    { port: 0 },
+    new McpEndpoint(() => "s1", []),
+    () => ({ status: 404, body: undefined }),
+    () => null,
+    () => [],
+    () => ({ status: 404, body: undefined }),
+    mcpSocket(data),
+  );
+  try {
+    let proxyBin = stationPionBinary();
+    if (proxyBin === null) {
+      const stubPath = join(data, `stillfail-station-pion-passive-stub-${++n}`);
+      writeFileSync(
+        stubPath,
+        `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+exec "$@"
+`,
+      );
+      chmodSync(stubPath, 0o755);
+      proxyBin = stubPath;
+    }
+    const proxyDriver = new AgyDriver({ data, clock: time.clock, upstreamProxy: true, proxyBinary: proxyBin });
+    drivers.push(proxyDriver);
+    const id = ++n;
+    const dump = join(data, `dump-proxied-passive-${id}`);
+    const home = join(data, `home-proxied-passive-${id}`);
+    const tokFile = agyToken(home);
+    mkdirSync(dirname(tokFile), { recursive: true });
+    writeFileSync(tokFile, JSON.stringify({ auth_method: "consumer", token: { access_token: "ya29.consumer" } }));
+    const events: RuntimeEvent[] = [];
+    const options: OpenOptions = {
+      key: `agy-proxied-passive-${id}`,
+      profile: {
+        id: "ag-passive",
+        runtime: "agy",
+        home,
+        access: { kind: "subscription" },
+        agyFastReset: true,
+        env: { PATH: fake, FAKE_DUMP: dump },
+      },
+      cwd: data,
+      instructions: "be helpful",
+      mcpToken: "tok-passive",
+      mcpUrl: `http://127.0.0.1:${door.port}/mcp`,
+      route: "chat",
+    };
+    const s = await proxyDriver.open(options, (e) => events.push(e));
+    const stateDir: string = JSON.parse(readFileSync(dump, "utf8").trim().split("\n")[0]!).stateDir;
+
+    await s.prompt("deaf-bg-text");
+    await until(() => heardDelta(events, "Waiting for background workflow..."));
+    await settle(5);
+
+    const writeReset = (seq: number) => {
+      const file = join(stateDir, "_proxy_reset.json");
+      const tmp = `${file}.${seq}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ seq, event: "reset", level: 1, at: Date.now() }));
+      renameSync(tmp, file);
+    };
+
+    // During passive wait, _proxy_reset.json advances lastProxySeq without spending proxyRearms.
+    writeReset(1);
+    await until(() => s.lastProxySeq === 1);
+    writeReset(2);
+    await until(() => s.lastProxySeq === 2);
+    await settle(10);
+    assert.equal(s.proxyRearms, 0, "passive wait must not spend proxyRearms");
+
+    // Passive wait stays on the 15-minute ceiling (survives 8 minutes).
+    await time.adjust(AGY_STALL_MS * 2);
+    await settle(20);
+    assert.equal(closed(events), false, "passive wait survives 8 minutes");
+
+    // Once bg1 ends, the 4-minute watchdog re-arms with the full ACP_PROXY_MAX_REARMS budget intact.
+    s.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/finish-bg" }));
+    await until(() => events.some((e) => e.type === "live" && e.event.kind === "end" && e.event.id === "call:bg1"));
+    await settle(5);
+
+    for (let i = 1; i <= ACP_PROXY_MAX_REARMS; i++) {
+      await time.adjust(AGY_STALL_MS - 40_000);
+      await settle(10);
+      assert.equal(closed(events), false, `must stay alive before post-passive signal ${i}`);
+      writeReset(2 + i);
+      await until(() => s.proxyRearms === i);
+      await settle(10);
+    }
+    assert.equal(s.lastProxySeq, 2 + ACP_PROXY_MAX_REARMS, "lastProxySeq tracked all signals cleanly");
+    assert.equal(s.proxyRearms, ACP_PROXY_MAX_REARMS, "full proxyRearms budget remained available after passive wait");
+
+    await time.adjust(AGY_STALL_MS);
+    await until(() => closed(events));
+    const outcome = ended(events)[0]?.outcome;
+    assert.equal(outcome?.kind, "failed");
+    if (outcome?.kind === "failed") assert.equal(outcome.stalled, true);
+  } finally {
+    await door.close(0);
+  }
+});
+
+test("agyRunnerIsProxied classifies proxied and direct runners", () => {
+  assert.equal(agyRunnerIsProxied({ program: "/opt/stillfail-station-pion", args: ["agy-upstream-proxy", "--verified", "--", "agy"] }), true);
+  assert.equal(agyRunnerIsProxied({ program: "node", args: ["/app/assets/agents/agy-upstream-proxy.mjs", "--", "agy"] }), true);
+  assert.equal(agyRunnerIsProxied({ program: "node", args: ["C:\\stillfail\\agy-upstream-proxy.mjs", "--", "agy"] }), true);
+  assert.equal(agyRunnerIsProxied({ program: "agy", args: ["acp", "--", "agy-upstream-proxy.mjs"] }), false);
+  assert.equal(agyRunnerIsProxied({ program: "agy", args: ["acp"] }), false);
+});
+
+test("probeAgyProxyVersion validates version output and enforces soft SIGTERM and hard SIGKILL deadlines deterministically", async () => {
+  type TimerEntry = { at: number; fn: () => void; cancelled: boolean };
+  const makeClock = () => {
+    let now = 0;
+    const entries: TimerEntry[] = [];
+    return {
+      after(ms: number, fn: () => void) {
+        const entry: TimerEntry = { at: now + ms, fn, cancelled: false };
+        entries.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+      advance(ms: number) {
+        now += ms;
+        while (true) {
+          let nextIdx = -1;
+          for (let i = 0; i < entries.length; i++) {
+            const e = entries[i]!;
+            if (e.cancelled || e.at > now) continue;
+            if (nextIdx < 0 || e.at < entries[nextIdx]!.at) nextIdx = i;
+          }
+          if (nextIdx < 0) break;
+          const [fired] = entries.splice(nextIdx, 1);
+          fired!.fn();
+        }
+      },
+      pending() {
+        return entries.filter((e) => !e.cancelled).length;
+      },
+    };
+  };
+
+  const makeChild = (pid: number) => {
+    const emitter = new EventEmitter();
+    const stdoutEmitter = new EventEmitter();
+    const stderrEmitter = new EventEmitter();
+    let stdoutDestroyed = false;
+    let stderrDestroyed = false;
+    const childKills: Array<NodeJS.Signals | number | undefined> = [];
+    const child: AgyVersionProbeChild = {
+      pid,
+      stdout: {
+        on: (ev, fn) => stdoutEmitter.on(ev, fn),
+        destroy: () => {
+          stdoutDestroyed = true;
+        },
+      },
+      stderr: {
+        on: (ev, fn) => stderrEmitter.on(ev, fn),
+        destroy: () => {
+          stderrDestroyed = true;
+        },
+      },
+      on: (ev, fn) => emitter.on(ev, fn as (...args: unknown[]) => void),
+      kill: (sig) => {
+        childKills.push(sig);
+        return true;
+      },
+    };
+    return {
+      child,
+      emitter,
+      stdoutEmitter,
+      stderrEmitter,
+      childKills,
+      destroyed: () => stdoutDestroyed && stderrDestroyed,
+    };
+  };
+
+  // (a) Verified version exiting 0 resolves true, cancels timers, sends no signals, and destroys stdio.
+  {
+    const clock = makeClock();
+    const fake = makeChild(1001);
+    const kills: Array<[number, NodeJS.Signals]> = [];
+    const probe = probeAgyProxyVersion("/usr/bin/agy", { PATH: "/usr/bin" }, 500, 200, {
+      spawn: () => fake.child,
+      kill: (pid, sig) => kills.push([pid, sig]),
+      after: clock.after,
+    });
+    assert.equal(clock.pending(), 1, "soft timeout timer armed");
+    fake.stdoutEmitter.emit("data", Buffer.from("1.5.20\n"));
+    fake.emitter.emit("exit", 0, null);
+    fake.emitter.emit("close", 0, null);
+    assert.equal(await probe, true);
+    assert.equal(clock.pending(), 0, "soft timer cancelled on normal close");
+    assert.deepEqual(kills, []);
+    assert.deepEqual(fake.childKills, []);
+    assert.equal(fake.destroyed(), true);
+  }
+
+  // (b) Unverified version or non-zero exit resolves false without signals.
+  {
+    const clock = makeClock();
+    const fake = makeChild(1002);
+    const kills: Array<[number, NodeJS.Signals]> = [];
+    const probe = probeAgyProxyVersion("/usr/bin/agy", {}, 500, 200, {
+      spawn: () => fake.child,
+      kill: (pid, sig) => kills.push([pid, sig]),
+      after: clock.after,
+    });
+    fake.stdoutEmitter.emit("data", Buffer.from("1.5.20-rc.1\n"));
+    fake.emitter.emit("exit", 0, null);
+    fake.emitter.emit("close", 0, null);
+    assert.equal(await probe, false);
+    assert.equal(clock.pending(), 0);
+    assert.deepEqual(kills, []);
+
+    const fakeErr = makeChild(1003);
+    const killsErr: Array<[number, NodeJS.Signals]> = [];
+    const probeErr = probeAgyProxyVersion("/usr/bin/agy", {}, 500, 200, {
+      spawn: () => fakeErr.child,
+      kill: (pid, sig) => {
+        killsErr.push([pid, sig]);
+      },
+      after: clock.after,
+    });
+    fakeErr.stdoutEmitter.emit("data", Buffer.from("1.5.20\n"));
+    fakeErr.emitter.emit("exit", 1, null);
+    assert.equal(await probeErr, false);
+    assert.equal(clock.pending(), 0);
+    assert.deepEqual(killsErr, []);
+  }
+
+  // (c) SIGTERM-ignoring shim: sends SIGTERM at timeoutMs, waits hardKillMs, then sends SIGKILL and settles false.
+  {
+    const clock = makeClock();
+    const fake = makeChild(2042);
+    const kills: Array<[number, NodeJS.Signals]> = [];
+    let settled = false;
+    const probe = probeAgyProxyVersion("/usr/bin/agy", {}, 500, 200, {
+      spawn: () => fake.child,
+      kill: (pid, sig) => kills.push([pid, sig]),
+      after: clock.after,
+    }).then((v) => {
+      settled = true;
+      return v;
+    });
+    fake.stdoutEmitter.emit("data", Buffer.from("1.5.20\n"));
+    clock.advance(499);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.deepEqual(kills, []);
+    assert.deepEqual(fake.childKills, []);
+
+    clock.advance(1);
+    await Promise.resolve();
+    if (platform.os !== "windows") {
+      assert.deepEqual(kills, [[-2042, "SIGTERM"]]);
+    } else {
+      assert.deepEqual(fake.childKills, ["SIGTERM"]);
+    }
+    assert.equal(settled, false, "probe stays pending until hardKillMs or child exit");
+    assert.equal(clock.pending(), 1, "hard SIGKILL timer armed");
+
+    clock.advance(199);
+    await Promise.resolve();
+    assert.equal(settled, false);
+
+    clock.advance(1);
+    assert.equal(await probe, false, "hard SIGKILL deadline settles false");
+    if (platform.os !== "windows") {
+      assert.deepEqual(kills, [[-2042, "SIGTERM"], [-2042, "SIGKILL"]]);
+    } else {
+      assert.deepEqual(fake.childKills, ["SIGTERM", "SIGKILL"]);
+    }
+    assert.equal(clock.pending(), 0);
+    assert.equal(fake.destroyed(), true);
+  }
+
+  // (d) Leader exits immediately on SIGTERM (grandchild may still trap SIGTERM in same process group):
+  //     probe settles false right away while hard SIGKILL stays armed and still fires at +hardKillMs.
+  {
+    const clock = makeClock();
+    const fake = makeChild(3099);
+    const kills: Array<[number, NodeJS.Signals]> = [];
+    const probe = probeAgyProxyVersion("/usr/bin/agy", {}, 500, 200, {
+      spawn: () => fake.child,
+      kill: (pid, sig) => {
+        kills.push([pid, sig]);
+        if (sig === "SIGTERM") {
+          fake.emitter.emit("exit", null, "SIGTERM");
+          fake.emitter.emit("close", null, "SIGTERM");
+        }
+      },
+      after: clock.after,
+    });
+    if (platform.os === "windows") {
+      const origKill = fake.child.kill;
+      fake.child.kill = (sig) => {
+        const res = origKill(sig);
+        if (sig === "SIGTERM") {
+          fake.emitter.emit("exit", null, "SIGTERM");
+          fake.emitter.emit("close", null, "SIGTERM");
+        }
+        return res;
+      };
+    }
+
+    clock.advance(500);
+    assert.equal(await probe, false, "leader exit on SIGTERM settles probe false immediately");
+    assert.equal(clock.pending(), 1, "hard SIGKILL timer remains armed for grandchildren in process group");
+    clock.advance(200);
+    if (platform.os !== "windows") {
+      assert.deepEqual(kills, [[-3099, "SIGTERM"], [-3099, "SIGKILL"]]);
+    } else {
+      assert.deepEqual(fake.childKills, ["SIGTERM", "SIGKILL"]);
+    }
+    assert.equal(clock.pending(), 0);
+  }
+
+  // (e) POSIX fallback to child.kill when process-group kill(-pid) throws, and synchronous spawn error returns false.
+  {
+    const clock = makeClock();
+    const fake = makeChild(4123);
+    const probe = probeAgyProxyVersion("/usr/bin/agy", {}, 100, 50, {
+      spawn: () => fake.child,
+      kill: () => {
+        throw new Error("ESRCH");
+      },
+      after: clock.after,
+    });
+    clock.advance(100);
+    clock.advance(50);
+    assert.equal(await probe, false);
+    assert.deepEqual(fake.childKills, ["SIGTERM", "SIGKILL"]);
+
+    const probeThrow = await probeAgyProxyVersion("/missing/agy", {}, 100, 50, {
+      spawn: () => {
+        throw new Error("ENOENT");
+      },
+      after: clock.after,
+    });
+    assert.equal(probeThrow, false);
+    assert.equal(clock.pending(), 0);
+  }
+});
+
+test("agyExperimentsFailed distinguishes unrecovered post-auth ListExperiments failures from pre-auth noise and recovered Mendel flags", () => {
+  assert.equal(agyExperimentsFailed(""), false);
+  assert.equal(
+    agyExperimentsFailed(
+      [
+        "E1206 14:10:52.355311 86 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.",
+        "I1206 14:10:52.397504 39 server_oauth.go:226] OAuth: authenticated successfully as a@example.com",
+      ].join("\n"),
+    ),
+    false,
+  );
+  assert.equal(
+    agyExperimentsFailed(
+      [
+        "E1206 14:10:52.355311 86 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.",
+        'E1206 14:10:52.849818 39 errorreport.go:282] Failed to poll ListExperiments: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments": EOF',
+      ].join("\n"),
+    ),
+    true,
+  );
+  assert.equal(
+    agyExperimentsFailed(
+      [
+        'E1206 14:10:52.849818 39 errorreport.go:282] Failed to poll ListExperiments: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments": EOF',
+        "I1206 14:11:53.858826 86 http_helpers.go:109] UseAICodeMendel routing switch changed: false -> true",
+      ].join("\n"),
+    ),
+    false,
+  );
+  assert.equal(
+    agyExperimentsFailed(
+      [
+        'E1206 14:10:52.849818 39 errorreport.go:282] Failed to poll ListExperiments: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments": EOF',
+        "I1204 16:50:20.634000 873 code_assist_client.go:822] CCPA routed this account to AICode; serving AICode FetchConfig flags after 967ms",
+      ].join("\n"),
+    ),
+    false,
+  );
+});
+
+test("Antigravity open() retries consumer subscriptions on AGY_CATALOG_RETRY_MS when startup ListExperiments fails, opens anyway after retries exhaust, and skips non-consumer profiles", async () => {
+  const consumerSetup = (env: Record<string, string>, token: Record<string, unknown> = { token: { access_token: "ya29.consumer" }, auth_method: "consumer" }) => {
+    const s = setup(env);
+    const profile = { ...s.options.profile, access: { kind: "subscription" as const } };
+    mkdirSync(dirname(agyToken(profile.home)), { recursive: true });
+    writeFileSync(agyToken(profile.home), JSON.stringify(token));
+    return { ...s, options: { ...s.options, profile } };
+  };
+
+  // 1. Consumer subscription: first two opens fail ListExperiments -> retried on AGY_CATALOG_RETRY_MS, succeeds on 3rd.
+  const { options, events, dump } = consumerSetup({ FAKE_AGY_NO_EXPERIMENTS: "2" });
+  const time = testClock();
+  const driver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(driver);
+  let opened: Awaited<ReturnType<AgyDriver["open"]>> | undefined;
+  let failed: unknown = null;
+  const opening = driver.open({ ...options, model: "gemini-3.1-pro" }, (e) => events.push(e)).then(
+    (s) => {
+      opened = s;
+      return s;
+    },
+    (e) => {
+      failed = e;
+      return undefined;
+    },
+  );
+  await Promise.race([time.begun(1), opening]);
+  assert.equal(failed, null, String(failed));
+  await time.adjust(AGY_CATALOG_RETRY_MS[0]!);
+  await Promise.race([time.begun(2), opening]);
+  assert.equal(failed, null, String(failed));
+  await time.adjust(AGY_CATALOG_RETRY_MS[1]!);
+  const session = await opening;
+  assert.equal(failed, null, String(failed));
+  assert.ok(session !== undefined && session === opened);
+  assert.equal(readFileSync(dump + ".noexp", "utf8"), "3");
+  const starts = readFileSync(dump, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(starts.length, 3);
+  assert.deepEqual(starts[2].args, ["acp", "--gemini-dir", geminiDir(options.profile.home), "--dangerously-skip-permissions", "--disable-telemetry", "--log-file", agyLogFile(starts[2].stateDir)]);
+  assert.equal(existsSync(starts[0].stateDir), false, "failed attempt 1 stateDir and acp.log cleaned up");
+  assert.equal(existsSync(starts[1].stateDir), false, "failed attempt 2 stateDir and acp.log cleaned up");
+  assert.equal(existsSync(starts[2].stateDir), true, "live attempt 3 stateDir remains");
+  assert.deepEqual(events.filter((e) => e.type === "closed"), []);
+  await session.dispose();
+  assert.equal(existsSync(starts[2].stateDir), false);
+
+  // 2. Consumer subscription with retries exhausted and non-empty model catalog: opens anyway (relies on toolsLost).
+  const stuck = consumerSetup({ FAKE_AGY_NO_EXPERIMENTS: "100" });
+  const time2 = testClock();
+  const driver2 = new AgyDriver({ data, clock: time2.clock });
+  drivers.push(driver2);
+  let err: unknown = null;
+  const opening2 = driver2.open({ ...stuck.options, model: "gemini-3.1-pro" }, (e) => stuck.events.push(e)).then(
+    (s) => s,
+    (e) => {
+      err = e;
+      return undefined;
+    },
+  );
+  for (const [i, wait] of AGY_CATALOG_RETRY_MS.entries()) {
+    await Promise.race([time2.begun(i + 1), opening2]);
+    await time2.adjust(wait);
+  }
+  const degraded = await opening2;
+  assert.equal(err, null, String(err));
+  assert.ok(degraded !== undefined);
+  assert.equal(readFileSync(stuck.dump + ".noexp", "utf8"), String(AGY_CATALOG_RETRY_MS.length + 1));
+  assert.deepEqual(stuck.events.filter((e) => e.type === "closed"), []);
+  await degraded.dispose();
+
+  // 3. Non-consumer profiles (API key and GCP company subscription) open on attempt 1 without retrying ListExperiments.
+  const api = setup({ FAKE_AGY_NO_EXPERIMENTS: "100" });
+  const apiSession = await api.driver.open({ ...api.options, model: "gemini-3.1-pro" }, (e) => api.events.push(e));
+  assert.equal(readFileSync(api.dump, "utf8").trim().split("\n").length, 1);
+  assert.equal(existsSync(api.dump + ".noexp"), false, "API-key launch omits --log-file");
+  await apiSession.dispose();
+
+  const company = consumerSetup(
+    { FAKE_AGY_NO_EXPERIMENTS: "100" },
+    { token: { access_token: "ya29.company" }, auth_method: "gcp", project_id: "acme-proj" },
+  );
+  const companySession = await company.driver.open({ ...company.options, model: "gemini-3.1-pro" }, (e) => company.events.push(e));
+  assert.equal(readFileSync(company.dump, "utf8").trim().split("\n").length, 1);
+  await companySession.dispose();
+
+  // Sanity: AgyNoExperiments classifies as network when thrown directly.
+  assert.equal(failureOf(new AgyNoExperiments().message), "network");
 });

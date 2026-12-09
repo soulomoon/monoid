@@ -16,7 +16,15 @@
 // A person who drives it sets the display's resolution (the helper's `resolution`: Resolution.swift, its sizes in
 // points, HiDPI kept on a Retina display), for this login session alone; once the last view ends, or the station
 // stops, the mode it was in before the first change is put back. A helper from before it has no resolution to give:
-// none is told, and nothing is set.
+// none is told, and nothing is set. A size no mode of the Mac's display has (an upright phone's, 390×844) is a display
+// of the helper's own (VirtualDisplay.swift), at the rate asked (60 or 120 Hz).
+//
+// The person who drives it puts up its privacy curtain (the helper's `curtain`, Curtain.swift, a helper that says it in
+// its `hello`'s capabilities): the Mac's displays black, its keyboard, mouse and speakers held. It is held by the view
+// that put it up; that view only watching or ending takes it away (never one another view put up since), as do the
+// last view's end and the station stopping, before the helper quits, each locking the screen first (only the person
+// driving asking it gone takes it away unlocked). The Mac's own person ending it (Esc twice) is told on the helper's
+// watch, and heard by `watchCurtain`.
 import { hostname } from "node:os";
 import type { HelperApp } from "../helper/app.ts";
 import { HelperGrants } from "../helper/grants.ts";
@@ -27,7 +35,7 @@ import { ScreenRefused } from "./hub.ts";
 import { MacInput } from "./mac-input.ts";
 import { helperUi } from "./ui.ts";
 export type { HelperStatus } from "../helper/grants.ts";
-import { type AudioCodec, type AudioFrame, type Clip, type ClipType, PRIVACY_CODE, privacyOf, type Codec, type Frame, type FrameConfig, type Region, type ScreenAccess, type ScreenCursor, type ScreenGamepad, type ScreenInput, type ScreenMic, type ScreenResolution, type ScreenVideo, type ScreenSource, type ScreenView, type ScreenWindows, type ViewOptions, CURSOR_IMAGES_MOST, CURSOR_SHAPE, MIC_PCM_MAX, OPUS_MAX, clipFits, codecFor, cursorImageShape, regionOf, resolutionOf, windowsOf } from "./source.ts";
+import { type AudioCodec, type AudioFrame, type Clip, type ClipType, PRIVACY_CODE, privacyOf, type Codec, type Frame, type FrameConfig, type Region, type ScreenAccess, type ScreenCursor, type ScreenGamepad, type ScreenInput, type ScreenMic, type ScreenResolution, type ScreenCurtain, type ScreenVideo, type ScreenSource, type ScreenView, type ScreenWindows, type ViewOptions, CURSOR_IMAGES_MOST, CURSOR_SHAPE, MIC_PCM_MAX, OPUS_MAX, clipFits, codecFor, cursorImageShape, regionOf, resolutionOf, windowsOf } from "./source.ts";
 
 export type DesktopOptions = {
   /// Whether this machine's display can be seen at all (platform.desktopScreen: the helper).
@@ -87,14 +95,26 @@ export class Desktop implements ScreenSource {
   /// The display's mode before a view first changed it (its size, and its id where the helper said it), put back once
   /// the last view ends; null while unchanged.
   #originalMode: { width: number; height: number; modeID?: number } | null = null;
-  /// Resolution changes, one after another.
+  /// Resolution and curtain changes, one after another.
   #sizing: Promise<unknown> = Promise.resolve();
+  /// The view holding the curtain the station put up (null: none up, or gone by itself), and whether its helper has one
+  /// (asked once a helper).
+  #curtainOwner: object | null = null;
+  #curtainHelper: Promise<boolean> | null = null;
+  readonly #curtainHeard = new Set<(curtain: ScreenCurtain) => void>();
 
   constructor(options: DesktopOptions) {
     this.#o = options;
     this.#grants = options.helper === null ? null : (options.grants ?? new HelperGrants({ helper: options.helper }));
     // Its grants or display changed: told with the screens.
     this.#grants?.onChange(() => this.#o.changed());
+    // The curtain gone by itself (the Mac's Esc twice, the helper's last view ended).
+    options.helper?.listen((event) => {
+      if (event.event !== "curtain" || event.on !== false) return;
+      this.#curtainOwner = null;
+      const reason = event.reason === "escape" || event.reason === "ended" ? event.reason : undefined;
+      for (const listener of [...this.#curtainHeard]) listener({ on: false, ...(reason ? { reason } : {}) });
+    });
   }
 
   get #status() {
@@ -211,6 +231,9 @@ export class Desktop implements ScreenSource {
   /// The helper came back after it ended by itself (macOS's Quit & Reopen after a grant, a crash): its window again,
   /// with what is still missing, when it was asking.
   async helperBack() {
+    // (another process: what it has asked again, and no curtain of the one before up)
+    this.#curtainHelper = null;
+    this.#curtainOwner = null;
     await this.refresh(true);
     const s = this.#status;
     if (s === null) return;
@@ -254,9 +277,10 @@ export class Desktop implements ScreenSource {
     return read;
   }
 
-  setResolution(width: number, height: number): Promise<ScreenResolution> {
+  setResolution(width: number, height: number, hz?: number): Promise<ScreenResolution> {
     const helper = this.#o.helper;
     if (!this.#o.supported || helper === null) return Promise.reject(new Error("the display's resolution was not had"));
+    const rate = hz === 60 || hz === 120 ? { hz } : {};
     const set = this.#sizing.then(async () => {
       if (this.#originalMode === null) {
         const told = await helper.request(this.#resolutionOp());
@@ -264,7 +288,7 @@ export class Desktop implements ScreenSource {
         if (before === null) throw new Error("the display's resolution was not had");
         this.#originalMode = { width: before.width, height: before.height, ...(Number.isInteger(told.modeID) ? { modeID: told.modeID } : {}) };
       }
-      const now = resolutionOf(await helper.request(this.#resolutionOp({ width: Math.round(width), height: Math.round(height) })));
+      const now = resolutionOf(await helper.request(this.#resolutionOp({ width: Math.round(width), height: Math.round(height), ...rate })));
       if (now === null) throw new Error("the display's resolution was not had");
       log.info("screens", "the display's resolution set", { width: now.width, height: now.height, was: this.#originalMode });
       // (its size in pixels another now: had again, and listed anew)
@@ -276,9 +300,117 @@ export class Desktop implements ScreenSource {
     return set;
   }
 
-  /// The last view ended: the display's mode as it was before a view changed it.
+  /// Whether its helper has a curtain (its `hello`'s capabilities say so: a helper from before it has none), asked once
+  /// a helper (again as it comes back: `helperBack`).
+  #hasCurtain(helper: HelperApp): Promise<boolean> {
+    this.#curtainHelper ??= helper
+      .request({ op: "hello" })
+      .then((hello) => Array.isArray(hello?.capabilities) && hello.capabilities.includes("curtain"))
+      .catch(() => ((this.#curtainHelper = null), false));
+    return this.#curtainHelper;
+  }
+
+  /// As it is once the changes asked before are made; null where it is not had (no helper, one from before it).
+  curtain(): Promise<ScreenCurtain | null> {
+    const helper = this.#o.helper;
+    if (!this.#o.supported || helper === null) return Promise.resolve(null);
+    const read = this.#sizing
+      .then(async () => {
+        if (!(await this.#hasCurtain(helper))) return null;
+        const told = await helper.request({ op: "curtain" });
+        return typeof told?.on === "boolean" ? { on: told.on } : null;
+      })
+      .catch((error) => {
+        log.info("screens", "the curtain was not had", { error: (error as Error).message });
+        return null;
+      });
+    this.#sizing = read;
+    return read;
+  }
+
+  setCurtain(on: boolean, owner: object): Promise<ScreenCurtain> {
+    const helper = this.#o.helper;
+    if (!this.#o.supported || helper === null) return Promise.reject(new Error("this Mac has no curtain"));
+    const set = this.#sizing.then(async () => {
+      if (!(await this.#hasCurtain(helper))) throw new Error("still.fail Helper here has no curtain");
+      // (another view's, put up since: never taken away by this one)
+      if (!on && this.#curtainOwner !== null && this.#curtainOwner !== owner) return { on: true };
+      const words = tr(this.#o.lang?.() ?? stationLang(), "station.helper.curtain");
+      // (taken away as the person driving asks: no lock)
+      const told = await helper.request({ op: "curtain", on, ...(on ? { words } : {}) }).catch((error: unknown) => {
+        // (refused by the helper, which says it as it is: down, said refused; up still, another's going as the screen
+        // locks, left as it is; anything else not known, thrown)
+        const was = (error as { on?: unknown } | null)?.on;
+        if (on && typeof was === "boolean") return { refused: true, on: was, error: (error as Error).message };
+        throw error;
+      });
+      if (told?.refused === true && told.on === true) {
+        log.info("screens", "the curtain was refused, another's still up", { error: told.error });
+        return { on: true };
+      }
+      if (told?.refused === true) {
+        this.#curtainOwner = null;
+        log.info("screens", "the curtain was refused", { error: told.error });
+        this.#curtainWent();
+        return { on: false, reason: "refused" as const };
+      }
+      if (typeof told?.on !== "boolean") throw new Error("still.fail Helper did not say the curtain");
+      this.#curtainOwner = told.on ? owner : null;
+      log.info("screens", on ? "the curtain put up" : "the curtain taken away", { on: told.on });
+      // (down: every view driving it told, not the asking one alone)
+      if (!told.on) this.#curtainWent();
+      return { on: told.on };
+    });
+    this.#sizing = set.catch(() => {});
+    return set;
+  }
+
+  dropCurtain(owner: object, heir?: () => object | null) {
+    const helper = this.#o.helper;
+    if (helper !== null) this.#curtainDown(helper, owner, heir);
+  }
+
+  /// It is down now (taken away, not by itself): said to every view that hears it.
+  #curtainWent() {
+    for (const listener of [...this.#curtainHeard]) listener({ on: false });
+  }
+
+  watchCurtain(listener: (curtain: ScreenCurtain) => void): () => void {
+    this.#curtainHeard.add(listener);
+    return () => this.#curtainHeard.delete(listener);
+  }
+
+  /// The curtain taken away, the screen locked first, where it is up and held by `owner` (any: the last view ended,
+  /// the station stopping), as the changes asked before it are made; handed on to `heir`'s view instead where it names
+  /// one then (a put up asked before it, still on its way, done first: never one against the other).
+  #curtainDown(helper: HelperApp, owner?: object, heir?: () => object | null) {
+    this.#sizing = this.#sizing.then(async () => {
+      if (this.#curtainOwner === null || (owner !== undefined && this.#curtainOwner !== owner)) return;
+      const next = heir?.() ?? null;
+      if (next !== null) {
+        this.#curtainOwner = next;
+        log.info("screens", "the curtain handed on to the same person's next view", {});
+        return;
+      }
+      // (held on to where the helper did not say it went)
+      await helper.request({ op: "curtain", on: false, lock: true }).then(
+        (told) => {
+          // (still up: kept where the screen did not lock, held on to)
+          if (told?.on === false) {
+            this.#curtainOwner = null;
+            log.info("screens", "the curtain taken away, the screen locked", {});
+            this.#curtainWent();
+          } else log.info("screens", "the curtain stayed up", { on: told?.on });
+        },
+        (error) => log.warn("screens", "the curtain was not taken away", { error: (error as Error).message }),
+      );
+    });
+  }
+
+  /// The last view ended: the curtain taken away, the display's mode as it was before a view changed it.
   #putBack() {
     const helper = this.#o.helper;
+    if (this.#views.size === 0 && helper !== null) this.#curtainDown(helper);
     const mode = this.#originalMode;
     if (this.#views.size > 0 || mode === null || helper === null) return;
     this.#originalMode = null;
@@ -298,7 +430,8 @@ export class Desktop implements ScreenSource {
   /// it is gone).
   async close(): Promise<void> {
     for (const view of [...this.#views]) view.close();
-    // (put back before the helper quits: it is the helper that sets it)
+    // (taken away and put back before the helper quits: it is the helper that sets them)
+    if (this.#o.helper) this.#curtainDown(this.#o.helper);
     await this.#sizing;
     await this.#o.helper?.quit().catch(() => {});
   }

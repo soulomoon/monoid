@@ -1,0 +1,951 @@
+import "base_codec"
+import "builders_index"
+import "builders_requested"
+import "host_native"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn rbp_cc_mark_ready(db : sql_db::Db, session : String) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT OR REPLACE INTO cc_sessions(session, complete, scan_after, scan_end) VALUES(?1, 1, NULL, 0)",
+      [base_codec::json_str(session)],
+    ).is_ok(),
+    "cc_sessions " + session,
+  )
+}
+
+test "reader-batch-perf: snapshot schema cache deduplicates sqlite_master and invalidates on DDL or snapshot exit" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+
+  let mut master_hits = 0
+  db.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+      if sql.contains("sqlite_master") {
+        master_hits = master_hits + 1
+      }
+    }),
+  )
+
+  let snap_res = db.read_snapshot_err(
+    fn(e : sql_db::SqlError) -> String { e.message },
+    fn() -> Result[Unit, String] {
+      for _ in 0..<10 {
+        let has_idx = match db.has_schema("index", "entries_edits") {
+          Ok(b) => b
+          Err(e) => return Err(e.message)
+        }
+        if !has_idx {
+          return Err("expected entries_edits index")
+        }
+        let view_sql = match db.sqlite_master_sql("view", "merged") {
+          Ok(v) => v
+          Err(e) => return Err(e.message)
+        }
+        if view_sql is None {
+          return Err("expected merged view")
+        }
+        let missing = match readops_core::exists_in(db, "table", "does_not_exist_yet") {
+          Ok(b) => b
+          Err(_) => return Err("exists_in error")
+        }
+        if missing {
+          return Err("unexpected missing table")
+        }
+      }
+      Ok(())
+    },
+  )
+  debug_assert(snap_res.is_ok(), "read_snapshot_err ok")
+  // 3 distinct keys queried 10 times each -> exactly 3 sqlite_master queries.
+  debug_assert(master_hits == 3, "expected 3 sqlite_master hits in snapshot, got " + master_hits.to_string())
+
+  // Outside snapshot, creating a new table must be visible immediately (no stale cross-snapshot cache).
+  debug_assert(db.exec("CREATE TABLE does_not_exist_yet(id INTEGER PRIMARY KEY)").is_ok(), "create table")
+  debug_assert(db.has_schema("table", "does_not_exist_yet").unwrap_or(false), "new table visible after snapshot")
+
+  // Inside deferred_tx_err, DDL via exec must invalidate the snapshot cache immediately.
+  master_hits = 0
+  let ddl_res = db.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> String { e.message },
+    fn() -> Result[Unit, String] {
+      if db.has_schema("table", "in_tx_table").unwrap_or(true) {
+        return Err("expected absent before CREATE")
+      }
+      // Cached hit before DDL
+      if db.has_schema("table", "in_tx_table").unwrap_or(true) {
+        return Err("expected cached absent before CREATE")
+      }
+      if master_hits != 1 {
+        return Err("expected 1 hit before DDL, got " + master_hits.to_string())
+      }
+      match db.exec("CREATE TABLE in_tx_table(x INTEGER)") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      if !db.has_schema("table", "in_tx_table").unwrap_or(false) {
+        return Err("expected present immediately after CREATE")
+      }
+      // Rolling back a savepoint that created a table must invalidate cached true.
+      match db.exec("SAVEPOINT rb_sp") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match db.exec("CREATE TABLE rolled_back_table(x INTEGER)") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      if !db.has_schema("table", "rolled_back_table").unwrap_or(false) {
+        return Err("expected rolled_back_table present before ROLLBACK TO")
+      }
+      match db.exec("ROLLBACK TO rb_sp") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match db.exec("RELEASE rb_sp") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      if db.has_schema("table", "rolled_back_table").unwrap_or(true) {
+        return Err("expected rolled_back_table absent after ROLLBACK TO")
+      }
+      // Multi-statement exec beginning with SAVEPOINT must NOT be exempted from invalidation.
+      if db.has_schema("table", "multi_stmt_table").unwrap_or(true) {
+        return Err("expected multi_stmt_table absent before multi-stmt exec")
+      }
+      match db.exec("SAVEPOINT m_sp; CREATE TABLE multi_stmt_table(x INTEGER); RELEASE m_sp;") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      if !db.has_schema("table", "multi_stmt_table").unwrap_or(false) {
+        return Err("expected multi_stmt_table visible after multi-stmt exec")
+      }
+      // Write-capable prepared path (`db.all`) creating a table must invalidate cached false.
+      if db.has_schema("table", "via_all_table").unwrap_or(true) {
+        return Err("expected via_all_table absent before db.all CREATE")
+      }
+      match db.all("CREATE TABLE via_all_table(x INTEGER)", []) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      if !db.has_schema("table", "via_all_table").unwrap_or(false) {
+        return Err("expected via_all_table visible after db.all CREATE")
+      }
+      // Rolling back a savepoint via prepared `db.all` (where sqlite3_stmt_readonly == 1) must still invalidate cached true.
+      match db.exec("SAVEPOINT rb_sp2") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match db.exec("CREATE TABLE rolled_back_via_all(x INTEGER)") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      if !db.has_schema("table", "rolled_back_via_all").unwrap_or(false) {
+        return Err("expected rolled_back_via_all present before db.all ROLLBACK TO")
+      }
+      match db.all("ROLLBACK TO rb_sp2", []) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match db.exec("RELEASE rb_sp2") {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      if db.has_schema("table", "rolled_back_via_all").unwrap_or(true) {
+        return Err("expected rolled_back_via_all absent after db.all ROLLBACK TO")
+      }
+      Ok(())
+    },
+  )
+  debug_assert(ddl_res.is_ok(), "ddl invalidation ok")
+  db.set_query_observer(None)
+  db.close()
+}
+
+test "reader-batch-perf: cc_missing_sessions matches cc_ready on bulk (>8) and overflow (>64 dispatch) paths" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+
+  // 12 sessions: 0..5 complete & clean, 6 incomplete, 7 missing row, 8 dirty, 9 affected by dispatch, 10..11 complete & clean.
+  let wanted : Array[base_codec::Json] = []
+  for i in 0..<12 {
+    let sk = "s-" + i.to_string()
+    wanted.push(base_codec::json_str(sk))
+    if i != 7 {
+      let comp = if i == 6 { 0 } else { 1 }
+      debug_assert(
+        db.run(
+          "INSERT OR REPLACE INTO cc_sessions(session, complete, scan_after, scan_end) VALUES(?1, ?2, NULL, 0)",
+          [base_codec::json_str(sk), base_codec::json_int(comp)],
+        ).is_ok(),
+        "seed cc_session " + sk,
+      )
+    }
+  }
+  debug_assert(db.run("INSERT INTO cc_session_dirty(session, thread) VALUES('s-8', 100)", []).is_ok(), "dirty s-8")
+  debug_assert(
+    db.run(
+      "INSERT INTO cc_session_rows(session, thread, surface, created_at, last_at) VALUES('s-9', 200, 'slack:c1', 1, 1)",
+      [],
+    ).is_ok(),
+    "row s-9",
+  )
+  debug_assert(db.run("INSERT INTO cc_order_dispatch(thread, after_session, through_session) VALUES(200, NULL, 'z')", []).is_ok(), "dispatch 200")
+
+  let bulk_missing = match builders_requested::cc_missing_sessions(db, wanted) {
+    Ok(ms) => ms
+    Err(_) => panic("cc_missing_sessions bulk failed")
+  }
+  let ref_missing : Array[base_codec::Json] = []
+  for i in 0..<wanted.length() {
+    if !builders_requested::cc_ready(db, wanted[i]).unwrap_or(true) {
+      ref_missing.push(wanted[i])
+    }
+  }
+  debug_assert(
+    sql_db::stringify_json(base_codec::json_arr(bulk_missing)) ==
+    sql_db::stringify_json(base_codec::json_arr(ref_missing)),
+    "bulk cc_missing_sessions parity: got " +
+    sql_db::stringify_json(base_codec::json_arr(bulk_missing)) +
+    " expected " +
+    sql_db::stringify_json(base_codec::json_arr(ref_missing)),
+  )
+  debug_assert(bulk_missing.length() == 4, "expected exactly 4 missing sessions (6,7,8,9)")
+
+  // Overflow path: large cc_order_dispatch backlog (500 rows > 64) -> probe must use PK index
+  // without temp B-tree sorting all 500 rows, and fallback must still match cc_ready 1:1.
+  for tid in 300..<800 {
+    debug_assert(
+      db.run("INSERT OR IGNORE INTO cc_order_dispatch(thread, after_session, through_session) VALUES(?1, NULL, 'z')", [base_codec::json_int(tid)]).is_ok(),
+      "dispatch overflow",
+    )
+  }
+  let mut dispatch_probe_vm = 0
+  db.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+      if sql.contains("FROM cc_order_dispatch ORDER BY cc_order_dispatch.thread LIMIT 65") {
+        dispatch_probe_vm = vm
+      }
+    }),
+  )
+  let overflow_missing = match builders_requested::cc_missing_sessions(db, wanted) {
+    Ok(ms) => ms
+    Err(_) => panic("cc_missing_sessions overflow failed")
+  }
+  db.set_query_observer(None)
+  debug_assert(
+    dispatch_probe_vm > 0 && dispatch_probe_vm < 1500,
+    "cc_order_dispatch probe must use PK index without full sort (expected <1500 VM steps, got " + dispatch_probe_vm.to_string() + ")",
+  )
+  let ref_overflow : Array[base_codec::Json] = []
+  for i in 0..<wanted.length() {
+    if !builders_requested::cc_ready(db, wanted[i]).unwrap_or(true) {
+      ref_overflow.push(wanted[i])
+    }
+  }
+  debug_assert(
+    sql_db::stringify_json(base_codec::json_arr(overflow_missing)) ==
+    sql_db::stringify_json(base_codec::json_arr(ref_overflow)),
+    "overflow cc_missing_sessions parity",
+  )
+  db.close()
+}
+
+test "reader-batch-perf: bulk threads (>32) matches single thread_of byte-for-byte with O(1) queries" {
+  let base = "/tmp/host-sessions-rbp-threads-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir")
+  debug_assert(host_native::acquire_shell(base), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+
+  // Seed 40 threads (>32 threshold): mix of chat & slack, unread & read, edited messages, CC threads, letters.
+  let tids : Array[Int64] = []
+  for i in 0..<40 {
+    let sk = "sess-" + i.to_string()
+    let is_chat = i % 3 != 0
+    let surf = if is_chat { "chat" } else { "slack:c1" }
+    let conn = if is_chat { "ember" } else { "c1" }
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES(?1,?2,'s','claude','cc','/w',?1,?3,?3,'ann@example.com','WS1')",
+        [base_codec::json_str(sk), base_codec::json_str(conn), base_codec::json_int(1000 + i)],
+      ).is_ok(),
+      "seed session",
+    )
+    if is_chat {
+      rbp_cc_mark_ready(db, sk)
+    }
+    let home_v = if is_chat { base_codec::json_str(sk) } else { base_codec::json_null() }
+    debug_assert(
+      db.run(
+        "INSERT INTO threads(surface,channel,thread_ts,title,created_by,home,created_at) VALUES(?1,'C1',?2,?3,'ann@example.com',?4,?5)",
+        [
+          base_codec::json_str(surf),
+          base_codec::json_str("ts-" + i.to_string()),
+          base_codec::json_str("Thread " + i.to_string()),
+          home_v,
+          base_codec::json_int(1000 + i),
+        ],
+      ).is_ok(),
+      "seed thread",
+    )
+    let tid = match db.first("SELECT id FROM threads WHERE thread_ts=?1", [base_codec::json_str("ts-" + i.to_string())]) {
+      Ok(Some(r)) => match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => panic("no id") }
+      _ => panic("missing thread")
+    }
+    tids.push(tid)
+    debug_assert(
+      db.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,1)",
+        [sql_db::int64_to_json(tid), base_codec::json_str(sk), base_codec::json_str(conn)],
+      ).is_ok(),
+      "seed thread_sessions",
+    )
+    // Person message n=1 + agent message n=2 (+ edit n=3 on even threads)
+    let person_author = if is_chat { "bob@example.com" } else { "U1" }
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(?1,1,'message','person',?2,?3,?4,?5)",
+        [
+          sql_db::int64_to_json(tid),
+          base_codec::json_str(person_author),
+          base_codec::json_str("hello " + i.to_string()),
+          base_codec::json_int(2000 + i * 10),
+          base_codec::json_str("m1-" + i.to_string()),
+        ],
+      ).is_ok(),
+      "seed entry 1",
+    )
+    let ident_v = if i % 2 == 0 {
+      base_codec::json_str("{\"runtime\":\"claude\"}")
+    } else {
+      base_codec::json_null()
+    }
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,agent_identity,at,ts) VALUES(?1,2,'message','agent',?2,?3,?4,?5,?6)",
+        [
+          sql_db::int64_to_json(tid),
+          base_codec::json_str(sk),
+          base_codec::json_str("reply " + i.to_string()),
+          ident_v,
+          base_codec::json_int(2005 + i * 10),
+          base_codec::json_str("m2-" + i.to_string()),
+        ],
+      ).is_ok(),
+      "seed entry 2",
+    )
+    if i % 2 == 0 {
+      debug_assert(
+        db.run(
+          "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,ts) VALUES(?1,3,'edit',2,'agent',?2,?3,?4,?5)",
+          [
+            sql_db::int64_to_json(tid),
+            base_codec::json_str(sk),
+            base_codec::json_str("reply-edited " + i.to_string()),
+            base_codec::json_int(2006 + i * 10),
+            base_codec::json_str("m3-" + i.to_string()),
+          ],
+        ).is_ok(),
+        "seed edit 3",
+      )
+    }
+    debug_assert(
+      db.run(
+        "INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,?2,2,1,?3)",
+        [sql_db::int64_to_json(tid), base_codec::json_int(if i % 2 == 0 { 3 } else { 2 }), base_codec::json_int(if i % 5 == 0 { 2 } else { 0 })],
+      ).is_ok(),
+      "seed thread_state",
+    )
+    debug_assert(
+      db.run(
+        "INSERT OR REPLACE INTO thread_people(thread,author,first_n) VALUES(?1,?2,1)",
+        [sql_db::int64_to_json(tid), base_codec::json_str(person_author)],
+      ).is_ok(),
+      "seed thread_people",
+    )
+    if i % 4 == 0 {
+      debug_assert(
+        db.run("INSERT INTO reads(viewer,thread,n,at) VALUES('ann@example.com',?1,1,2000)", [sql_db::int64_to_json(tid)]).is_ok(),
+        "seed read",
+      )
+    }
+    if i % 7 == 0 {
+      debug_assert(
+        db.run(
+          "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(?1,1,'l-1','agent','agent-x','note',2001,'{}')",
+          [sql_db::int64_to_json(tid)],
+        ).is_ok(),
+        "seed letter",
+      )
+    }
+  }
+  // Wire 1 CC thread so chat thread 1 (sess-1) links to slack thread 0 (tids[0]).
+  debug_assert(
+    db.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'sess-1','c1',2)",
+      [sql_db::int64_to_json(tids[0])],
+    ).is_ok(),
+    "join cc",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO cc_session_rows(session,thread,surface,created_at,last_at) VALUES('sess-1',?1,'slack:c1',1000,2006)",
+      [sql_db::int64_to_json(tids[0])],
+    ).is_ok(),
+    "seed cc_session_rows",
+  )
+  // Clear trigger-staged dirty/dispatch rows from fixture seeding so the observer measures pure read queries.
+  debug_assert(db.exec("DELETE FROM cc_session_dirty; DELETE FROM cc_order_dispatch;").is_ok(), "clean cc dirty")
+
+  let mut total_queries = 0
+  let mut master_queries = 0
+  db.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+      total_queries = total_queries + 1
+      if sql.contains("sqlite_master") {
+        master_queries = master_queries + 1
+      }
+    }),
+  )
+  let bulk_raw = mb_c_read_ok(db, base, "threads", tvs_threads_args("WS1", false, None), "en")
+  db.set_query_observer(None)
+
+  debug_assert(
+    total_queries < 60,
+    "bulk threads must execute O(1) SQL queries (<60 for 40 threads), got " + total_queries.to_string(),
+  )
+  debug_assert(
+    master_queries <= 5,
+    "bulk threads must cache sqlite_master (<=5), got " + master_queries.to_string(),
+  )
+
+  // Verify every single thread view matches single-thread `thread` byte-for-byte.
+  let bulk_arr = match base_codec::json_parse(bulk_raw) {
+    Ok(base_codec::Json::Arr(xs)) => xs
+    _ => panic("bulk threads did not return JSON array")
+  }
+  debug_assert(bulk_arr.length() == 40, "expected 40 threads, got " + bulk_arr.length().to_string())
+  let bulk_by_id : Map[String, String] = Map::new()
+  for i in 0..<bulk_arr.length() {
+    let item = bulk_arr[i]
+    let id_str = readops_core::js_text(readops_core::json_val_or_null(item, "id"))
+    bulk_by_id.set(id_str, sql_db::stringify_json(item))
+  }
+  for i in 0..<tids.length() {
+    let single_raw = mb_c_read_ok(db, base, "thread", tvs_thread_args("WS1", false, tids[i]), "en")
+    let bulk_item = match bulk_by_id.get(tids[i].to_string()) {
+      Some(s) => s
+      None => panic("missing thread " + tids[i].to_string() + " in bulk output")
+    }
+    debug_assert(
+      bulk_item == single_raw,
+      "thread " + tids[i].to_string() + " bulk != single:\n  bulk=" + bulk_item + "\n  single=" + single_raw,
+    )
+  }
+
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::rmdir(base)
+}
+
+test "reader-batch-perf: bulk outflowChats (>16) uses O(1) queries for threads/sessions/turns/first_text" {
+  let base = "/tmp/host-sessions-rbp-outflow-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir")
+  debug_assert(host_native::acquire_shell(base), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  debug_assert(builders_index::outflow_install(db).is_ok(), "outflow_install")
+  debug_assert(
+    db.exec("INSERT OR REPLACE INTO outflow_chat_progress(id, cursor, last, done) VALUES(1, NULL, NULL, 1)").is_ok(),
+    "mark outflow_chat_progress done",
+  )
+
+  for i in 0..<24 {
+    let sk = "osess-" + i.to_string()
+    let is_chat = i % 2 == 0
+    let surf = if is_chat { "chat" } else { "slack:c1" }
+    let conn = if is_chat { "ember" } else { "c1" }
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES(?1,?2,'s','claude','cc','/w',?1,?3,?3,'ann@example.com','WS1')",
+        [base_codec::json_str(sk), base_codec::json_str(conn), base_codec::json_int(1000 + i)],
+      ).is_ok(),
+      "seed outflow session",
+    )
+    let title_v = if is_chat { base_codec::json_str("Chat " + i.to_string()) } else { base_codec::json_null() }
+    debug_assert(
+      db.run(
+        "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at) VALUES(?1,'C1',?2,?3,'ann@example.com',?4)",
+        [
+          base_codec::json_str(surf),
+          base_codec::json_str("ots-" + i.to_string()),
+          title_v,
+          base_codec::json_int(1000 + i),
+        ],
+      ).is_ok(),
+      "seed outflow thread",
+    )
+    let tid = match db.first("SELECT id FROM threads WHERE thread_ts=?1", [base_codec::json_str("ots-" + i.to_string())]) {
+      Ok(Some(r)) => match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => panic("no id") }
+      _ => panic("missing outflow thread")
+    }
+    debug_assert(
+      db.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,1)",
+        [sql_db::int64_to_json(tid), base_codec::json_str(sk), base_codec::json_str(conn)],
+      ).is_ok(),
+      "seed outflow thread_sessions",
+    )
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(?1,1,'message','person','ann@example.com',?2,?3,?4)",
+        [
+          sql_db::int64_to_json(tid),
+          base_codec::json_str("First line " + i.to_string()),
+          base_codec::json_int(3000 + i),
+          base_codec::json_str("om1-" + i.to_string()),
+        ],
+      ).is_ok(),
+      "seed outflow entry",
+    )
+    debug_assert(
+      db.run(
+        "INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,1,1,1,0)",
+        [sql_db::int64_to_json(tid)],
+      ).is_ok(),
+      "seed outflow thread_state",
+    )
+    debug_assert(
+      db.run(
+        "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES(?1,?2,'input',?3,?4,'ok','all_done')",
+        [
+          base_codec::json_str("oturn-" + i.to_string()),
+          base_codec::json_str(sk),
+          base_codec::json_int(4000 + i),
+          base_codec::json_int(4050 + i),
+        ],
+      ).is_ok(),
+      "seed outflow turn",
+    )
+    debug_assert(
+      db.run(
+        "INSERT OR REPLACE INTO outflow_chat_order(scope,thread,at,dirty) VALUES('WWS1',?1,?2,0)",
+        [sql_db::int64_to_json(tid), base_codec::json_int(5000 + i)],
+      ).is_ok(),
+      "seed outflow_chat_order",
+    )
+  }
+
+  let mut turns_queries = 0
+  let mut master_queries = 0
+  let mut threads_queries = 0
+  db.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+      if sql.contains("sqlite_master") {
+        master_queries = master_queries + 1
+      }
+      if sql.contains("FROM turns") {
+        turns_queries = turns_queries + 1
+      }
+      if sql.contains("FROM threads") {
+        threads_queries = threads_queries + 1
+      }
+    }),
+  )
+  let args = base_codec::json_obj([
+    ("since", base_codec::json_int(0)),
+    ("limit", base_codec::json_int(24)),
+    ("ws", base_codec::json_obj([("workspace", base_codec::json_str("WS1")), ("home", base_codec::json_bool(false))])),
+    ("words", base_codec::json_obj([("untitled", base_codec::json_str("Untitled")), ("directMessage", base_codec::json_str("DM"))])),
+  ])
+  let raw = mb_c_read_ok(db, base, "outflowChats", args, "en")
+  db.set_query_observer(None)
+
+  debug_assert(turns_queries <= 2, "expected batched turns query (<=2), got " + turns_queries.to_string())
+  debug_assert(threads_queries <= 2, "expected batched threads query (<=2), got " + threads_queries.to_string())
+  debug_assert(master_queries <= 6, "expected cached sqlite_master (<=6), got " + master_queries.to_string())
+  debug_assert(raw.contains("First line 23"), "expected untitled slack chat to use batched first_text")
+  debug_assert(raw.contains("Chat 22"), "expected titled chat in outflowChats output")
+
+  // Parity check: first 10 items of batched (>16) must match unbatched (<=16) byte-for-byte.
+  let small_args = base_codec::json_obj([
+    ("since", base_codec::json_int(0)),
+    ("limit", base_codec::json_int(10)),
+    ("ws", base_codec::json_obj([("workspace", base_codec::json_str("WS1")), ("home", base_codec::json_bool(false))])),
+    ("words", base_codec::json_obj([("untitled", base_codec::json_str("Untitled")), ("directMessage", base_codec::json_str("DM"))])),
+  ])
+  let small_raw = mb_c_read_ok(db, base, "outflowChats", small_args, "en")
+  let bulk_chats = match base_codec::json_parse(raw) {
+    Ok(v) => match readops_core::json_val_or_null(v, "chats") { base_codec::Json::Arr(xs) => xs; _ => panic("no bulk chats") }
+    _ => panic("bad bulk outflow json")
+  }
+  let small_chats = match base_codec::json_parse(small_raw) {
+    Ok(v) => match readops_core::json_val_or_null(v, "chats") { base_codec::Json::Arr(xs) => xs; _ => panic("no small chats") }
+    _ => panic("bad small outflow json")
+  }
+  debug_assert(bulk_chats.length() == 24, "expected 24 bulk outflow chats")
+  debug_assert(small_chats.length() == 10, "expected 10 small outflow chats")
+  for i in 0..<10 {
+    let b = sql_db::stringify_json(bulk_chats[i])
+    let s = sql_db::stringify_json(small_chats[i])
+    debug_assert(b == s, "outflow chat " + i.to_string() + " bulk != small:\n  bulk=" + b + "\n  small=" + s)
+  }
+
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::rmdir(base)
+}
+
+test "reader-batch-perf: long read history keeps VM steps bounded (no full-index unread or MAX(n) scan)" {
+  let base = "/tmp/host-sessions-rbp-longhist-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir")
+  debug_assert(host_native::acquire_shell(base), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+
+  // Seed 40 visible threads x 300 already-read messages (12,000 read rows) + 1 unread message on thread 1.
+  debug_assert(db.exec("BEGIN").is_ok(), "begin")
+  for i in 0..<40 {
+    let tid = i + 1
+    let sk = "lhs-" + i.to_string()
+    let is_chat = i % 2 == 0
+    let surf = if is_chat { "chat" } else { "slack:c1" }
+    let conn = if is_chat { "ember" } else { "c1" }
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES(?1,?2,'s','claude','cc','/w',?1,?3,?3,'ann@example.com','WS1')",
+        [base_codec::json_str(sk), base_codec::json_str(conn), base_codec::json_int(1000 + i)],
+      ).is_ok(),
+      "seed lh session",
+    )
+    if is_chat {
+      rbp_cc_mark_ready(db, sk)
+    }
+    let home_v = if is_chat { base_codec::json_str(sk) } else { base_codec::json_null() }
+    debug_assert(
+      db.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,home,created_at) VALUES(?1,?2,'C1',?3,?4,'ann@example.com',?5,?6)",
+        [
+          base_codec::json_int(tid),
+          base_codec::json_str(surf),
+          base_codec::json_str("lhts-" + i.to_string()),
+          base_codec::json_str("LH " + i.to_string()),
+          home_v,
+          base_codec::json_int(1000 + i),
+        ],
+      ).is_ok(),
+      "seed lh thread",
+    )
+    debug_assert(
+      db.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,1)",
+        [base_codec::json_int(tid), base_codec::json_str(sk), base_codec::json_str(conn)],
+      ).is_ok(),
+      "seed lh ts",
+    )
+    let count = if tid == 1 { 301 } else { 300 }
+    for n in 1..<(count + 1) {
+      debug_assert(
+        db.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(?1,?2,'message','person','bob@example.com',?3,?4,?5)",
+          [
+            base_codec::json_int(tid),
+            base_codec::json_int(n),
+            base_codec::json_str("msg " + n.to_string()),
+            base_codec::json_int(2000 + n),
+            base_codec::json_str("lm-" + tid.to_string() + "-" + n.to_string()),
+          ],
+        ).is_ok(),
+        "seed lh entry",
+      )
+    }
+    debug_assert(
+      db.run(
+        "INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,?2,?2,1,0)",
+        [base_codec::json_int(tid), base_codec::json_int(count)],
+      ).is_ok(),
+      "seed lh state",
+    )
+    debug_assert(
+      db.run("INSERT OR REPLACE INTO thread_people(thread,author,first_n) VALUES(?1,'bob@example.com',1)", [base_codec::json_int(tid)]).is_ok(),
+      "seed lh people",
+    )
+    debug_assert(
+      db.run("INSERT INTO reads(viewer,thread,n,at) VALUES('ann@example.com',?1,300,2300)", [base_codec::json_int(tid)]).is_ok(),
+      "seed lh read",
+    )
+  }
+  debug_assert(db.exec("DELETE FROM cc_session_dirty; DELETE FROM cc_order_dispatch; COMMIT;").is_ok(), "commit lh")
+
+  let mut total_vm_steps = 0
+  db.set_query_observer(
+    Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, vm_steps : Int) -> Unit {
+      total_vm_steps = total_vm_steps + vm_steps
+    }),
+  )
+  let raw = mb_c_read_ok(db, base, "threads", tvs_threads_args("WS1", false, None), "en")
+  db.set_query_observer(None)
+
+  // Full index scans of 12,000 entries take >80,000 VM steps; per-thread index seeks stay well under 25,000.
+  debug_assert(
+    total_vm_steps < 25000,
+    "long read history must not scan read entries: total_vm_steps=" + total_vm_steps.to_string(),
+  )
+  let arr = match base_codec::json_parse(raw) {
+    Ok(base_codec::Json::Arr(xs)) => xs
+    _ => panic("bad lh json")
+  }
+  debug_assert(arr.length() == 40, "expected 40 lh threads")
+  for i in 0..<arr.length() {
+    let item = arr[i]
+    let id_k = readops_core::id_key(readops_core::json_val_or_null(item, "id"))
+    let unread = readops_core::num(readops_core::json_val_or_null(item, "unread"))
+    let last = readops_core::num(readops_core::json_val_or_null(item, "last"))
+    if id_k == "1" {
+      debug_assert(unread == 1.0 && last == 301.0, "thread 1 expected unread=1 last=301")
+    } else {
+      debug_assert(unread == 0.0 && last == 300.0, "thread " + id_k + " expected unread=0 last=300")
+    }
+  }
+
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::rmdir(base)
+}
+
+test "reader-batch-perf: adjacent Int64 (>2^53) thread IDs stay distinct in bulk threads parity" {
+  let base = "/tmp/host-sessions-rbp-i64-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir")
+  debug_assert(host_native::acquire_shell(base), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+
+  let id_a : Int64 = 9007199254740992L
+  let id_b : Int64 = 9007199254740993L
+  // Seed 33 normal threads + 2 adjacent >2^53 threads = 35 visible (>32 bulk threshold).
+  for i in 0..<35 {
+    let tid : Int64 = if i == 33 { id_a } else if i == 34 { id_b } else { (i + 1).to_int64() }
+    let sk = "i64s-" + i.to_string()
+    let person = if i == 33 { "alice@example.com" } else if i == 34 { "carol@example.com" } else { "bob@example.com" }
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES(?1,'ember','s','claude','cc','/w',?1,?2,?2,'ann@example.com','WS1')",
+        [base_codec::json_str(sk), base_codec::json_int(1000 + i)],
+      ).is_ok(),
+      "seed i64 session",
+    )
+    rbp_cc_mark_ready(db, sk)
+    debug_assert(
+      db.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,home,created_at) VALUES(?1,'chat','C1',?2,?3,'ann@example.com',?4,?5)",
+        [
+          sql_db::int64_to_json(tid),
+          base_codec::json_str("i64ts-" + i.to_string()),
+          base_codec::json_str("T-" + i.to_string()),
+          base_codec::json_str(sk),
+          base_codec::json_int(1000 + i),
+        ],
+      ).is_ok(),
+      "seed i64 thread",
+    )
+    debug_assert(
+      db.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)",
+        [sql_db::int64_to_json(tid), base_codec::json_str(sk)],
+      ).is_ok(),
+      "seed i64 ts",
+    )
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(?1,1,'message','person',?2,?3,?4,?5)",
+        [
+          sql_db::int64_to_json(tid),
+          base_codec::json_str(person),
+          base_codec::json_str("msg-for-" + tid.to_string()),
+          base_codec::json_int(2000 + i),
+          base_codec::json_str("i64m1-" + i.to_string()),
+        ],
+      ).is_ok(),
+      "seed i64 entry",
+    )
+    debug_assert(
+      db.run("INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,1,1,1,0)", [sql_db::int64_to_json(tid)]).is_ok(),
+      "seed i64 state",
+    )
+    debug_assert(
+      db.run("INSERT OR REPLACE INTO thread_people(thread,author,first_n) VALUES(?1,?2,1)", [sql_db::int64_to_json(tid), base_codec::json_str(person)]).is_ok(),
+      "seed i64 people",
+    )
+  }
+  debug_assert(db.exec("DELETE FROM cc_session_dirty; DELETE FROM cc_order_dispatch;").is_ok(), "clean i64")
+
+  let bulk_raw = mb_c_read_ok(db, base, "threads", tvs_threads_args("WS1", false, None), "en")
+  let bulk_arr = match base_codec::json_parse(bulk_raw) {
+    Ok(base_codec::Json::Arr(xs)) => xs
+    _ => panic("bad i64 bulk json")
+  }
+  debug_assert(bulk_arr.length() == 35, "expected 35 i64 threads")
+  let by_id : Map[String, String] = Map::new()
+  for i in 0..<bulk_arr.length() {
+    let item = bulk_arr[i]
+    by_id.set(readops_core::id_key(readops_core::json_val_or_null(item, "id")), sql_db::stringify_json(item))
+  }
+  let special_sessions : Array[(Int64, String)] = [(id_a, "i64s-33"), (id_b, "i64s-34")]
+  for i in 0..<special_sessions.length() {
+    let (tid, sk) = special_sessions[i]
+    // Compare bulk (>32) against unbatched session-filtered threads (use_bulk=false, 1 row).
+    let single_arr_raw = mb_c_read_ok(db, base, "threads", tvs_threads_args("WS1", false, Some(sk)), "en")
+    let single_item = match base_codec::json_parse(single_arr_raw) {
+      Ok(base_codec::Json::Arr(xs)) => {
+        debug_assert(xs.length() == 1, "expected 1 unbatched thread for " + sk)
+        sql_db::stringify_json(xs[0])
+      }
+      _ => panic("bad single session threads json")
+    }
+    let bulk_item = match by_id.get(tid.to_string()) {
+      Some(s) => s
+      None => panic("missing >2^53 thread " + tid.to_string())
+    }
+    debug_assert(
+      bulk_item == single_item,
+      "Int64 thread " + tid.to_string() + " bulk != unbatched:\n  bulk=" + bulk_item + "\n  unbatched=" + single_item,
+    )
+    debug_assert(bulk_item.contains("msg-for-" + tid.to_string()), "distinct message for " + tid.to_string())
+  }
+
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::rmdir(base)
+}
+
+test "reader-batch-perf: out-of-scope workspace rows and >20 CC rows are not materialized" {
+  let base = "/tmp/host-sessions-rbp-scope-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir")
+  debug_assert(host_native::acquire_shell(base), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+
+  // Seed 35 visible threads in WS1 + 20 CC slack threads attached to ws1-s-0.
+  for i in 0..<35 {
+    let tid = i + 1
+    let sk = "ws1-s-" + i.to_string()
+    debug_assert(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES(?1,'ember','s','claude','cc','/w',?1,?2,?2,'ann@example.com','WS1')",
+        [base_codec::json_str(sk), base_codec::json_int(1000 + i)],
+      ).is_ok(),
+      "seed ws1 session",
+    )
+    rbp_cc_mark_ready(db, sk)
+    debug_assert(
+      db.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,home,created_at) VALUES(?1,'chat','C1',?2,?3,'ann@example.com',?4,?5)",
+        [base_codec::json_int(tid), base_codec::json_str("w1t-" + i.to_string()), base_codec::json_str("W1 " + i.to_string()), base_codec::json_str(sk), base_codec::json_int(1000 + i)],
+      ).is_ok(),
+      "seed ws1 thread",
+    )
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [base_codec::json_int(tid), base_codec::json_str(sk)]).is_ok(), "seed ws1 ts")
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(?1,1,'message','person','bob@example.com','hi',2000,?2)", [base_codec::json_int(tid), base_codec::json_str("w1m-" + i.to_string())]).is_ok(), "seed ws1 entry")
+    debug_assert(db.run("INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,1,1,1,0)", [base_codec::json_int(tid)]).is_ok(), "seed ws1 state")
+    debug_assert(db.run("INSERT OR REPLACE INTO thread_people(thread,author,first_n) VALUES(?1,'bob@example.com',1)", [base_codec::json_int(tid)]).is_ok(), "seed ws1 people")
+  }
+  for c in 0..<20 {
+    let tid = 1000 + c
+    debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(?1,'slack:c1','C1',?2,?3,'ann@example.com',?4)", [base_codec::json_int(tid), base_codec::json_str("cct-" + c.to_string()), base_codec::json_str("CC " + c.to_string()), base_codec::json_int(5000 + c)]).is_ok(), "seed cc thread")
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'ws1-s-0','c1',1)", [base_codec::json_int(tid)]).is_ok(), "seed cc ts")
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(?1,1,'message','person','U1','cc',?2,?3)", [base_codec::json_int(tid), base_codec::json_int(6000 + c), base_codec::json_str("ccm-" + c.to_string())]).is_ok(), "seed cc entry")
+    debug_assert(db.run("INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,1,1,1,0)", [base_codec::json_int(tid)]).is_ok(), "seed cc state")
+    debug_assert(db.run("INSERT INTO cc_session_rows(session,thread,surface,created_at,last_at) VALUES('ws1-s-0',?1,'slack:c1',?2,?3)", [base_codec::json_int(tid), base_codec::json_int(5000 + c), base_codec::json_int(6000 + c)]).is_ok(), "seed cc row")
+  }
+  debug_assert(db.exec("DELETE FROM cc_session_dirty; DELETE FROM cc_order_dispatch;").is_ok(), "clean scope 1")
+
+  let mut base_rows = 0
+  db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit { base_rows = base_rows + rows }))
+  let raw_before = mb_c_read_ok(db, base, "threads", tvs_threads_args("WS1", false, None), "en")
+  db.set_query_observer(None)
+
+  // Now add 100 unrelated sessions/threads/CC rows in WS2 + 30 older CC rows (total 50) on ws1-s-0.
+  for i in 0..<100 {
+    let tid = 2000 + i
+    let sk = "ws2-s-" + i.to_string()
+    debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES(?1,'ember','s','claude','cc','/w',?1,?2,?2,'ann@example.com','WS2')", [base_codec::json_str(sk), base_codec::json_int(1000 + i)]).is_ok(), "seed ws2 s")
+    rbp_cc_mark_ready(db, sk)
+    debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,home,created_at) VALUES(?1,'chat','C2',?2,?3,'ann@example.com',?4,?5)", [base_codec::json_int(tid), base_codec::json_str("w2t-" + i.to_string()), base_codec::json_str("W2 " + i.to_string()), base_codec::json_str(sk), base_codec::json_int(1000 + i)]).is_ok(), "seed ws2 t")
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [base_codec::json_int(tid), base_codec::json_str(sk)]).is_ok(), "seed ws2 ts")
+    debug_assert(db.run("INSERT INTO cc_session_rows(session,thread,surface,created_at,last_at) VALUES(?1,?2,'slack:c2',1000,1000)", [base_codec::json_str(sk), base_codec::json_int(3000 + i)]).is_ok(), "seed ws2 cc")
+  }
+  for c in 0..<30 {
+    let tid = 4000 + c
+    debug_assert(db.run("INSERT INTO cc_session_rows(session,thread,surface,created_at,last_at) VALUES('ws1-s-0',?1,'slack:c1',100,200)", [base_codec::json_int(tid)]).is_ok(), "seed extra older cc")
+  }
+  debug_assert(db.exec("DELETE FROM cc_session_dirty; DELETE FROM cc_order_dispatch;").is_ok(), "clean scope 2")
+
+  let mut after_rows = 0
+  db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit { after_rows = after_rows + rows }))
+  let raw_after = mb_c_read_ok(db, base, "threads", tvs_threads_args("WS1", false, None), "en")
+  db.set_query_observer(None)
+
+  debug_assert(raw_before == raw_after, "WS1 output must be unaffected by WS2 and older CC rows")
+  debug_assert(
+    after_rows == base_rows,
+    "WS2 and >20 CC rows must not materialize extra SQL rows: before=" + base_rows.to_string() + " after=" + after_rows.to_string(),
+  )
+
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::rmdir(base)
+}
+
+test "reader-batch-perf: first_text_batch and last_said_batch wrap readiness + read in a savepoint outside outer tx" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  debug_assert(
+    db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_by,created_at) VALUES(1,'slack:c1','C1','sp-1','ann@example.com',1000)", []).is_ok(),
+    "seed sp thread",
+  )
+  debug_assert(
+    db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,1,'message','person','U1','snapshot text',2000,'spm-1')", []).is_ok(),
+    "seed sp entry",
+  )
+  debug_assert(db.run("INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(1,1,1,1,0)", []).is_ok(), "seed sp state")
+  debug_assert(db.autocommit(), "expected autocommit before direct batch call")
+
+  let mut saw_ft_sp = false
+  let mut saw_ls_sp = false
+  db.set_query_observer(
+    Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+      if sql.contains("SAVEPOINT first_text_batch_read") {
+        saw_ft_sp = true
+      }
+      if sql.contains("SAVEPOINT last_said_batch_read") {
+        saw_ls_sp = true
+      }
+    }),
+  )
+  let ft_map = match readops_core::first_text_batch(db, [base_codec::json_int(1)]) {
+    Ok(Some(m)) => m
+    _ => panic("first_text_batch failed")
+  }
+  let ls_map = match readops_core::last_said_batch(db, [base_codec::json_int(1)]) {
+    Ok(Some(m)) => m
+    _ => panic("last_said_batch failed")
+  }
+  db.set_query_observer(None)
+
+  debug_assert(saw_ft_sp, "first_text_batch must wrap readiness + read in SAVEPOINT")
+  debug_assert(saw_ls_sp, "last_said_batch must wrap readiness + read in SAVEPOINT")
+  debug_assert(readops_core::js_text(ft_map.get("1").unwrap_or(base_codec::json_null())) == "snapshot text", "first_text_batch parity")
+  debug_assert(readops_core::js_text(readops_core::json_val_or_null(ls_map.get("1").unwrap_or(base_codec::json_null()), "text")) == "snapshot text", "last_said_batch parity")
+  db.close()
+}

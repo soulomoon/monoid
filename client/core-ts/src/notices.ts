@@ -163,9 +163,17 @@ function lastSeq(row: J): number {
   return typeof s === "number" && Number.isInteger(s) ? s : 0;
 }
 
-/// What a row's change is worth telling its person, and in what words.
+/// What a row's change is worth telling its person, and in what words. A chat that is not the viewer's (`mine`: not
+/// started by them nor taken part in) tells them only what is put to them: a card or an agent's need that names them as
+/// whom it asks (its assignee, the person its station says it answered), and, while one of its agents keeps watch
+/// (`watch`), what it asks of them or what went wrong where they started it. Its colleagues' messages and turns done
+/// tell them nothing, so a team's chats never flood each member.
 function noticed(row: J, thenSeen: Seen | undefined, me: J, slackUsers: string[], members: J[]): [string, string] | null {
-  if (get(row, "mine") !== true || (get(row, "connect") !== undefined && row.connect !== null)) return null;
+  const own = get(row, "mine") === true;
+  const watching = !own && present.watches(arr(get(row, "agents")));
+  // (a chat of a connect's thread (Slack, Feishu, Comma) is told in its platform as it goes: here only what waits on its
+  // person or went wrong for them, as the badge and the attention list count it)
+  const connected = get(row, "connect") !== undefined && row.connect !== null;
   // (a chat an agent leads tells its leader, not its people: decisions.led)
   if (decisions.led(row)) return null;
   const now = seen(row);
@@ -177,7 +185,14 @@ function noticed(row: J, thenSeen: Seen | undefined, me: J, slackUsers: string[]
   // chat-stage.ts needsViewer)
   const asked = decisions.asked(row);
   const decider = asked === null ? null : decisions.decider(asked.card, get(row, "creator"));
-  const asksMe = decider === null || present.isViewer(me, decider, slackUsers);
+  // (not the viewer's: asked of them by name, or, while it keeps watch, of them as whom it decides (its assignee, else
+  // whoever started it); never where it names no one, which in a chat of theirs is theirs: decisions.forViewer)
+  const named = asked === null ? null : decisions.named(asked.card);
+  const asksMe = own
+    ? decider === null || present.isViewer(me, decider, slackUsers)
+    : watching
+      ? decider !== null && present.isViewer(me, decider, slackUsers)
+      : named !== null && present.isViewer(me, named, slackUsers);
   if (card !== null && now.decision !== null && now.decision !== then.decision) {
     if (!asksMe) return null;
     const text = typeof get(get(card, "message"), "text") === "string" ? card.message.text : "";
@@ -210,11 +225,13 @@ function noticed(row: J, thenSeen: Seen | undefined, me: J, slackUsers: string[]
   const kind = get(by, "kind");
   // A failure's first paragraph: what it means (what failed said, under it, is for the chat).
   if (fresh && isStationAuthor(kind) && text.startsWith("⚠️")) {
-    // (told to whoever started it, as it goes wrong for them alone: chat-stage.ts failedForViewer)
-    if (!startedBy(row, me)) return null;
+    // (told to whoever started it, as it goes wrong for them alone: chat-stage.ts failedForViewer; of a chat not
+    // theirs, only while it keeps watch)
+    if (!startedBy(row, me) || (!own && !watching)) return null;
     const first = format.cleanText(format.plainText(String(last.text).split("\n\n")[0]!));
     return ["failed", body("failed", "", first.slice("⚠️".length).trim())];
   }
+  if (connected || !own) return null;
   const unread = get(row, "unread") === true;
   if (!unread || !(fresh || then.pending) || mine || now.state === "run" || !hasLast) return null;
   const k = kind === "agent" ? "done" : kind === "person" ? "message" : null;

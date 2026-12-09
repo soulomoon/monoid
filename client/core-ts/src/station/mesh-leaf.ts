@@ -386,7 +386,7 @@ export class LeafLinks {
       Deferred.doneUnsafe(job.entry.done,Effect.succeed("retry"));
     })));
   }
-  readonly linked:NonNullable<MeshEnv["linked"]>=(address,link,endpoint)=>Effect.gen({self:this},function*(){
+  readonly linked:NonNullable<MeshEnv["linked"]>= (address,link,endpoint,hold)=>Effect.gen({self:this},function*(){
     if(!endpoint.meshConfigure || !endpoint.meshRemove || !endpoint.meshUseLeaf || !endpoint.meshDetachLeaf || !(link.answer as {meshLeaf?:boolean}|null)?.meshLeaf)return;
     const at=address.indexOf("/");if(at<1)return;
     const workspace=address.slice(0,at);
@@ -421,7 +421,7 @@ export class LeafLinks {
         advanceEpoch(slot);
         notifySlot(slot);
         const stop=Effect.andThen(Deferred.await(state.abort),()=>Effect.fail(error("leaf ingress aborted")));
-        yield* Effect.raceFirst(this.#follow(slot,state,()=>{hadConfig=true;consecutiveInitFailures=0;}),stop);
+        yield* Effect.raceFirst(Effect.scoped(Effect.andThen(hold ?? Effect.void, this.#follow(slot,state,()=>{hadConfig=true;consecutiveInitFailures=0;}))),stop);
       }).pipe(Effect.ensuring(Effect.gen({self:this},function*(){
         releaseWaiter();
         const owned=state;

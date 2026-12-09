@@ -33,11 +33,14 @@ fn Updates::new(w : World, data : String, app : String, door : host_upkeep::Upda
   let kinds = ["station"]
   for k in station_drivers::runtime_kinds() { kinds.push(station_drivers::runtime_kind_to_str(k)) }
   for k in kinds { items.set(k, empty_item()) }
+  remove_own_node_links(env_get(w, "HOME").unwrap_or(""), data, station_sys::os_name())
   let u = Updates::{
     data: data, app: app, door: door, stop: stop, works: Works::{ done: Mutex::new([]) }, trusted: trusted_keys(w), release: release, installed: installed,
     override_meta: read_override(w, app), items: items, kinds: kinds, checked_at: None, last_check: None, checking: false, again: false,
     waiters: [], waiters_again: [], planning: None, latest_release: None, latest_included: None, tried: None, retry_due: None,
     retried: None, retry_at: -1L, retry_wait: 120000L, next_look: 0L, following: None, follow_at: -1L, done_until: -1L, last_setting: "", running: 0,
+    node_install_lock: Mutex::new(0),
+    runtime_gen: Map::new(),
   }
   // The station itself is there from the start: what it runs and whether it is updated from here are its own.
   match u.items.get("station") {
@@ -135,14 +138,17 @@ fn Updates::check(self : Updates, w : World, s : Scope, station : Bool, reply : 
   let channel = self.channel(w)
   let when = self.auto_when(w)
   let wants_included = match when { Some(x) => needs_included(x.wait); None => false }
-  let kinds : Array[String] = []
-  for k in self.kinds { if k != "station" { kinds.push(k) } }
+  let kinds : Array[(String, Int)] = []
+  for k in self.kinds { if k != "station" { kinds.push((k, self.runtime_gen.get(k).unwrap_or(0))) } }
   let stop = self.stop
   spawn(s, fn() -> Unit {
     let kinds_here = move kinds
     scope(w, fn(inner : Scope) -> Unit {
       if station { spawn(inner, fn() -> Unit { works.put(door, read_station(w, stop, data, app, channel, wants_included)) }) }
-      for kind in kinds_here { spawn(inner, fn() -> Unit { works.put(door, Work::RuntimeRead(kind, read_runtime(w, stop, data, app, kind))) }) }
+      for entry in kinds_here {
+        let (kind, gen) = entry
+        spawn(inner, fn() -> Unit { works.put(door, Work::RuntimeRead(kind, gen, read_runtime(w, stop, data, app, kind))) })
+      }
     })
     works.put(door, Work::Checked)
   })
@@ -196,7 +202,7 @@ fn Updates::worked(self : Updates, w : World, s : Scope, work : Work) -> Unit {
     }
     // Match Node `updates.ts:707-711`: apply each runtime as it arrives without broadcasting per-runtime overview bursts;
     // `Checked` publishes once after all runtimes settle.
-    RuntimeRead(kind, seen) => self.apply_read(kind, item_of(seen))
+    RuntimeRead(kind, gen, seen) => self.apply_runtime_read(kind, gen, item_of(seen))
     Checked => {
       self.checking = false
       self.checked_at = Some(clock_now_ms(w))
@@ -213,6 +219,10 @@ fn Updates::worked(self : Updates, w : World, s : Scope, work : Work) -> Unit {
         self.waiters_again.clear()
         self.check_waiting(w, s)
       }
+    }
+    Planned(at) => {
+      self.set(w, "station", fn(i : Item) -> Unit { if i.updating == Some(at) { i.step = None; i.percent = Some(0) } })
+      match self.planning { Some(r) => { self.planning = None; let _ = r.send(Ok(())) }; None => () }
     }
     Started(at, outcome) => self.started(w, at, outcome)
     Progress(kind, words, percent) => {
@@ -235,6 +245,16 @@ fn Updates::check_waiting(self : Updates, w : World, s : Scope) -> Unit {
   self.waiters.clear()
   self.check(w, s, true, None)
   for r in waiting { self.waiters.push(r) }
+}
+
+fn Updates::bump_runtime_gen(self : Updates, kind : String) -> Unit {
+  self.runtime_gen.set(kind, self.runtime_gen.get(kind).unwrap_or(0) + 1)
+}
+
+fn Updates::apply_runtime_read(self : Updates, kind : String, gen : Int, read : Item) -> Unit {
+  if self.runtime_gen.get(kind).unwrap_or(0) == gen {
+    self.apply_read(kind, read)
+  }
 }
 
 /// `applyRead`: one updating keeps what it was until done (but one not yet read is read).
@@ -292,14 +312,13 @@ fn conditions_met(wait : Array[station_cli::WaitCondition], release : station_cl
   true
 }
 
-/// `toUpdateTo`: the version the station updates itself to now, when it does.
-fn Updates::to_update_to(self : Updates, w : World) -> Option[String] {
+/// Pure decision core of `toUpdateTo`: whether automatic update should start for `latest` right now.
+fn Updates::to_update_to_state(self : Updates, channel : String, auto : Bool, when : Option[station_cli::AutoUpdateWhen]) -> Option[String] {
+  if self.door.is_held() { return None }
   let item = self.items.get("station").unwrap_or(empty_item())
-  let channel = self.channel(w)
   if item.note is Some(_) || item.updating is Some(_) || item.channel != Some(channel) || self.runtime_updating() is Some(_) { return None }
   let latest = item.latest?
   let due = self.tried != Some(latest) || self.retry_due == Some(latest)
-  let when = self.auto_when(w)
   match self.override_meta {
     Some(o) => {
       let x = when?
@@ -322,9 +341,14 @@ fn Updates::to_update_to(self : Updates, w : World) -> Option[String] {
     }
     None => ()
   }
-  if !self.auto(w) { return None }
+  if !auto { return None }
   let (is_newer, _) = offer(item.version, Some(latest), channel, self.installed)
   if is_newer && due { Some(latest) } else { None }
+}
+
+/// `toUpdateTo`: the version the station updates itself to now, when it does.
+fn Updates::to_update_to(self : Updates, w : World) -> Option[String] {
+  self.to_update_to_state(self.channel(w), self.auto(w), self.auto_when(w))
 }
 
 fn Updates::runtime_updating(self : Updates) -> Option[String] {
@@ -343,17 +367,22 @@ fn Updates::auto_update(self : Updates, w : World, s : Scope, why : String) -> U
   }
 }
 
-/// `retryStation`'s attempt: the release read again, then updated to where it updates itself; backed off while not.
-fn Updates::retry_now(self : Updates, w : World, s : Scope) -> Unit {
-  let version = match self.tried { Some(v) => v; None => return }
-  if self.retried == Some(version) { return }
+/// Pure retry-tick transition (`retry_now`): marks `retry_due` and schedules exponential backoff if still unconsumed.
+fn Updates::on_retry_tick(self : Updates, now : Int64) -> Option[String] {
+  let version = match self.tried { Some(v) => v; None => return None }
+  if self.retried == Some(version) { return None }
   self.retry_due = Some(version)
-  if self.auto(w) || self.auto_when(w) is Some(_) { self.check(w, s, true, None) }
-  // (once read, `autoUpdate` takes it; while the installer cannot be started, asked again later)
   if self.retried != Some(version) {
-    self.retry_at = clock_now_ms(w) + self.retry_wait
+    self.retry_at = now + self.retry_wait
     self.retry_wait = if self.retry_wait * 2L > 900000L { 900000L } else { self.retry_wait * 2L }
   }
+  Some(version)
+}
+
+/// `retryStation`'s attempt: the release read again, then updated to where it updates itself; backed off while not.
+fn Updates::retry_now(self : Updates, w : World, s : Scope) -> Unit {
+  if self.on_retry_tick(clock_now_ms(w)) is None { return }
+  if self.auto(w) || self.auto_when(w) is Some(_) { self.check(w, s, true, None) }
 }
 
 /// `resumeAuto`: updating by itself turned off as the station went back, on again once a release newer than the one

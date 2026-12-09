@@ -1,0 +1,566 @@
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "host_native"
+import "host_shim"
+import "js_json"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Wave 6 MB-Part2 parity tests for station/test/mb-usage-counter.test.ts:
+// Exercises real builders_usage::Counter on real SQLite + libstillfail_shell across:
+// 1. Claude Code main + subagent transcripts, streaming growth, <synthetic>, fast, partial lines, turn attribution
+// 2. Codex (rollout + Fast priority/default), DSH (v2 vs v1), Grok, Cursor, Devin, Hermes, Agy, Copilot + switched runtime
+// 3. Call timing (gen_ms/gen_output) for Claude Code & Codex + usage_15m rollup + WRITE_BATCH=64 failure rollback & retry
+// 4. Antigravity speed settlement (crossing tools, outlier guard, -1ms jitter, 280 tools, missing-row ghost guard)
+//    + shortened/replaced/seekable .jsonl.zst transcripts + compact_context (compacted/uncertain)
+
+fn w6_uc_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/w6-uc-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn w6_uc_write(path : String, body : String) -> Unit {
+  debug_assert(station_sys::write_file_atomic(path, body.to_bytes()), "write " + path)
+}
+
+fn w6_uc_put_u32_le(buf : Bytes, off : Int, v : Int64) -> Unit {
+  buf[off] = (v & 0xFFL).to_int() as Byte
+  buf[off + 1] = ((v >> 8L) & 0xFFL).to_int() as Byte
+  buf[off + 2] = ((v >> 16L) & 0xFFL).to_int() as Byte
+  buf[off + 3] = ((v >> 24L) & 0xFFL).to_int() as Byte
+}
+
+fn w6_uc_pack_zst(client : builders_core::ShellClient, path : String, seg_bytes : Int = 262144) -> Unit {
+  let out = path + ".zst"
+  let made = match client.shell_call_wait(
+    "zstd.segments",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(path)),
+      ("out", base_codec::json_str(out)),
+      ("unzstd", base_codec::json_bool(false)),
+      ("segment", base_codec::json_int(seg_bytes)),
+    ]),
+    None,
+  ) {
+    Ok((Some(j), _)) => j
+    _ => panic("zstd.segments failed for " + path)
+  }
+  let frames = match base_codec::json_get(made, "frames") {
+    Some(base_codec::Json::Arr(items)) => items
+    _ => panic("missing frames")
+  }
+  let n = frames.length()
+  let tbl = Bytes::new(8 + n * 8 + 9)
+  w6_uc_put_u32_le(tbl, 0, 0x184D2A5EL)
+  w6_uc_put_u32_le(tbl, 4, (n * 8 + 9).to_int64())
+  for i in 0..<n {
+    match frames[i] {
+      base_codec::Json::Arr(pair) => {
+        let packed = match pair[0] { base_codec::Json::Num(d, _) => d.to_int64(); _ => 0L }
+        let raw = match pair[1] { base_codec::Json::Num(d, _) => d.to_int64(); _ => 0L }
+        w6_uc_put_u32_le(tbl, 8 + i * 8, packed)
+        w6_uc_put_u32_le(tbl, 8 + i * 8 + 4, raw)
+      }
+      _ => panic("bad frame")
+    }
+  }
+  let foot = 8 + n * 8
+  w6_uc_put_u32_le(tbl, foot, n.to_int64())
+  tbl[foot + 4] = 0 as Byte
+  w6_uc_put_u32_le(tbl, foot + 5, 0x8F92EAB1L)
+  let existing = match client.read_bytes(out) { Ok(Some(b)) => b; _ => panic("read packed out") }
+  let combined = Bytes::new(existing.length() + tbl.length())
+  for i in 0..<existing.length() { combined[i] = existing[i] }
+  for i in 0..<tbl.length() { combined[existing.length() + i] = tbl[i] }
+  debug_assert(station_sys::write_file_atomic(out, combined), "write seekable zst")
+  debug_assert(station_sys::unlink(path), "unlink original jsonl")
+}
+
+fn w6_uc_iso(ms : Int64) -> String {
+  js_json::format_iso_ms(ms)
+}
+
+fn w6_uc_claude_line(
+  id : String,
+  at : Int64,
+  model : String,
+  input : Int,
+  read : Int,
+  short_w : Int,
+  long_w : Int,
+  output : Int,
+  sidechain : Bool = false,
+  fast : Bool = false,
+) -> String {
+  let sc = if sidechain { "true" } else { "false" }
+  let u = if fast {
+    "{\"input_tokens\":" + input.to_string() + ",\"cache_creation_input_tokens\":" + short_w.to_string() + ",\"output_tokens\":" + output.to_string() + ",\"speed\":\"fast\"}"
+  } else {
+    "{\"input_tokens\":" + input.to_string() + ",\"cache_read_input_tokens\":" + read.to_string() + ",\"cache_creation_input_tokens\":" + (short_w + long_w).to_string() + ",\"cache_creation\":{\"ephemeral_5m_input_tokens\":" + short_w.to_string() + ",\"ephemeral_1h_input_tokens\":" + long_w.to_string() + "},\"output_tokens\":" + output.to_string() + "}"
+  }
+  "{\"type\":\"assistant\",\"timestamp\":\"" + w6_uc_iso(at) + "\",\"isSidechain\":" + sc + ",\"message\":{\"id\":\"" + id + "\",\"model\":\"" + model + "\",\"usage\":" + u + "}}\n"
+}
+
+fn w6_uc_open(data : String, now : Int64) -> sql_db::Db {
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(counter_schema(db, now).is_ok(), "counter_schema")
+  db
+}
+
+fn w6_uc_add_session(db : sql_db::Db, key : String, ws_dir : String, created : Int64, runtime : String, profile : String) -> Unit {
+  mb2_run(
+    db,
+    "INSERT INTO sessions(key,connect,scope,created_by,runtime,original_runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','thread','creator@x',?2,?2,?3,?4,?1,?5,?5)",
+    [base_codec::json_str(key), base_codec::json_str(runtime), base_codec::json_str(profile), base_codec::json_str(ws_dir), sql_db::int64_to_json(created)],
+  )
+}
+
+fn w6_uc_ran_in(db : sql_db::Db, key : String, rid : String, profile : String, runtime : String, at : Int64) -> Unit {
+  mb2_run(db, "UPDATE sessions SET runtime_session_id=?1 WHERE key=?2", [base_codec::json_str(rid), base_codec::json_str(key)])
+  mb2_run(db, "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES(?1,?2,?3,?4,?5)", [base_codec::json_str(key), base_codec::json_str(rid), base_codec::json_str(profile), sql_db::int64_to_json(at), base_codec::json_str(runtime)])
+}
+
+fn w6_uc_start_turn(db : sql_db::Db, tid : String, key : String, at : Int64, profile : String, person : String) -> Unit {
+  mb2_run(
+    db,
+    "INSERT INTO turns(id,session_key,kind,started_at,profile,person) VALUES(?1,?2,'input',?3,?4,?5)",
+    [base_codec::json_str(tid), base_codec::json_str(key), sql_db::int64_to_json(at), base_codec::json_str(profile), base_codec::json_str(person)],
+  )
+}
+
+fn w6_uc_end_turn(db : sql_db::Db, tid : String, at : Int64) -> Unit {
+  mb2_run(db, "UPDATE turns SET ended_at=?1, outcome='completed' WHERE id=?2", [sql_db::int64_to_json(at), base_codec::json_str(tid)])
+}
+
+fn w6_uc_read(counter : builders_usage::Counter, data : String, now : Int64, only : Option[Array[String]] = None, time_from : Option[Int64] = None) -> Int64 {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("dataDir", base_codec::json_str(data)),
+    ("started", sql_db::int64_to_json(now)),
+    ("homes", base_codec::json_arr([])),
+  ]
+  match only {
+    Some(ks) => {
+      let arr : Array[base_codec::Json] = []
+      for k in ks { arr.push(base_codec::json_str(k)) }
+      fields.push(("only", base_codec::json_arr(arr)))
+    }
+    None => ()
+  }
+  match time_from {
+    Some(tf) => fields.push(("timeFrom", sql_db::int64_to_json(tf)))
+    None => ()
+  }
+  let ans = match counter.read(base_codec::json_obj(fields)) {
+    Ok(j) => j
+    Err(e) => panic("counter.read failed: " + e)
+  }
+  ad_num(ans, "added")
+}
+
+// 1. Claude Code main + subagents, streaming growth, <synthetic>, fast, partial lines, turn attribution
+test "w6-usage-counter-claude: main + subagents, streaming dedup, fast, partial line, and multi-turn attribution" {
+  let data = w6_uc_dir("claude")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let t0 = 1791273600000L // 2026-10-06T08:00:00Z
+  let db = w6_uc_open(data, t0)
+  let ws = data + "/sessions/ember/c-1/workspace"
+  w6_uc_add_session(db, "chat:c-1", ws, t0, "claude", "cc")
+  w6_uc_start_turn(db, "t1", "chat:c-1", t0, "cc", "a@x")
+  let proj = data + "/transcripts/claude/" + builders_usage::claude_project(ws)
+  debug_assert(station_sys::mkdir_p(proj + "/r1/subagents"), "mkdir subagents")
+  let main_path = proj + "/r1.jsonl"
+  let sub_path = proj + "/r1/subagents/agent-a.jsonl"
+
+  let mut main_body = w6_uc_claude_line("m0", t0 - 60000L, "claude-opus-5-5", 1, 0, 0, 0, 1) +
+  w6_uc_claude_line("m1", t0 + 1L, "claude-opus-5-5", 10, 100, 7, 3, 1) +
+  w6_uc_claude_line("m1", t0 + 2L, "claude-opus-5-5", 10, 100, 7, 3, 9) +
+  w6_uc_claude_line("syn", t0 + 2L, "<synthetic>", 0, 0, 0, 0, 0) +
+  "{\"type\":\"user\",\"message\":{\"content\":\"has \\\"usage\\\" in it\"}}\n" +
+  "not json \"usage\"\n" +
+  w6_uc_claude_line("fast", t0 + 3L, "claude-sonnet-5-5", 5, 0, 7, 0, 1, fast=true)
+  w6_uc_write(main_path, main_body)
+  let mut sub_body = w6_uc_claude_line("s1", t0 + 4L, "claude-haiku-4-5", 5, 0, 0, 0, 5)
+  w6_uc_write(sub_path, sub_body)
+
+  let counter = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  debug_assert(w6_uc_read(counter, data, t0 + 5L) == 3L, "first sweep adds 3 (m1, fast, s1)")
+  debug_assert(mb2_i64(db, "SELECT output AS n FROM usage WHERE id='m1'") == 9L, "m1 streaming output=9")
+  debug_assert(mb2_i64(db, "SELECT fast AS n FROM usage WHERE id='fast'") == 1L, "fast=1")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id IN ('m0','syn')") == 0L, "m0 and synthetic skipped")
+  debug_assert(mb2_str(db, "SELECT profile AS v FROM usage WHERE id='m1'") == "cc", "t1 profile=cc")
+
+  w6_uc_end_turn(db, "t1", t0 + 15L)
+  w6_uc_start_turn(db, "t2", "chat:c-1", t0 + 30L, "cc2", "b@x")
+  let later = t0 + 30L
+  let m3_full = w6_uc_claude_line("m3", later + 3L, "claude-opus-5-5", 30, 0, 0, 0, 3)
+  let m3_part1 = m3_full.slice(0, 40)
+  let m3_part2 = m3_full.slice(40, m3_full.length())
+  main_body = main_body +
+  w6_uc_claude_line("m1", t0 + 2L, "claude-opus-5-5", 10, 100, 7, 3, 12) +
+  w6_uc_claude_line("m2", later + 1L, "claude-opus-5-5", 20, 0, 0, 0, 2) +
+  m3_part1
+  w6_uc_write(main_path, main_body)
+  sub_body = sub_body + w6_uc_claude_line("s2", later + 2L, "claude-haiku-4-5", 6, 0, 0, 0, 1, sidechain=true)
+  w6_uc_write(sub_path, sub_body)
+
+  debug_assert(w6_uc_read(counter, data, later + 10L, only=Some(["chat:c-1"])) == 2L, "m2 + s2 added, partial m3 deferred")
+  debug_assert(mb2_i64(db, "SELECT output AS n FROM usage WHERE id='m1'") == 12L, "m1 updated to output=12")
+  debug_assert(mb2_str(db, "SELECT profile AS v FROM usage WHERE id='m2'") == "cc2", "t2 profile=cc2")
+  debug_assert(mb2_i64(db, "SELECT subagent AS n FROM usage WHERE id='s2'") == 1L, "s2 sidechain -> subagent=1")
+
+  main_body = main_body + m3_part2
+  w6_uc_write(main_path, main_body)
+  debug_assert(w6_uc_read(counter, data, later + 15L) == 1L, "completed m3 line added")
+  debug_assert(w6_uc_read(counter, data, later + 20L) == 0L, "nothing new -> 0")
+
+  db.close()
+  host_native::release_shell()
+  uc_rm_rf(data)
+}
+
+// 2. All other runtimes (Codex + Fast tier, DSH v2 vs v1, Grok, Cursor/Devin/Hermes/Agy/Copilot) + switched runtime
+test "w6-usage-counter-runtimes: Codex Fast/default, DSH v2/v1, Grok, Cursor/Devin/Hermes/Agy/Copilot, and switched runtime" {
+  let data = w6_uc_dir("runtimes")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let t0 = 1791273600000L
+  let at = w6_uc_iso(t0 + 1L)
+  let db = w6_uc_open(data, t0)
+
+  // Codex with thread_settings_applied priority/default and duplicate token_count
+  w6_uc_add_session(db, "codex-a", data + "/wa", t0 - 1000L, "codex", "cx")
+  w6_uc_ran_in(db, "codex-a", "rid-a", "cx", "codex", t0 - 500L)
+  w6_uc_start_turn(db, "turn-cx", "codex-a", t0 - 100L, "cx", "a@x")
+  let cx_dir = data + "/transcripts/codex/2026/10/06"
+  debug_assert(station_sys::mkdir_p(cx_dir), "mkdir codex")
+  let rollout = cx_dir + "/rollout-2026-10-06T08-00-00-rid-a.jsonl"
+  let cx_count = fn(tot : Int, inp : Int, cached : Int, outp : Int) -> String {
+    "{\"timestamp\":\"" + at + "\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":" + tot.to_string() + "},\"last_token_usage\":{\"input_tokens\":" + inp.to_string() + ",\"cached_input_tokens\":" + cached.to_string() + ",\"output_tokens\":" + outp.to_string() + "},\"model_context_window\":272000}}}\n"
+  }
+  let cx_tier = fn(tier : String) -> String {
+    "{\"timestamp\":\"" + at + "\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_id\":\"rid-a\",\"thread_settings\":{\"model\":\"gpt-6\",\"service_tier\":\"" + tier + "\"}}}\n"
+  }
+  let mut cx_body = "{\"timestamp\":\"" + at + "\",\"type\":\"session_meta\",\"payload\":{\"id\":\"rid-a\",\"cwd\":\"" + data + "/wa\"}}\n" +
+  "{\"timestamp\":\"" + at + "\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6\"}}\n" +
+  cx_tier("priority") + cx_count(100, 80, 30, 20) + cx_count(100, 80, 30, 20) + cx_tier("default") + cx_count(250, 120, 100, 30)
+  w6_uc_write(rollout, cx_body)
+
+  // DSH: v2 read, v1 ignored
+  w6_uc_add_session(db, "dsh-a", data + "/wd", t0 - 1000L, "dsh", "ds")
+  w6_uc_ran_in(db, "dsh-a", "did", "ds", "dsh", t0 - 500L)
+  w6_uc_start_turn(db, "turn-ds", "dsh-a", t0 - 100L, "ds", "a@x")
+  debug_assert(station_sys::mkdir_p(data + "/transcripts/dsh/proj/did"), "mkdir dsh")
+  w6_uc_write(
+    data + "/transcripts/dsh/proj/did/session.v2.jsonl",
+    "{\"type\":\"request/context\",\"data\":{\"contextWindow\":128000}}\n" +
+    "{\"type\":\"assistant/message\",\"time\":" + (t0 + 2L).to_string() + ",\"data\":{\"message\":{\"id\":\"d1\",\"source\":{\"model\":\"deepseek-v4\"}},\"usage\":{\"inputTokens\":10,\"cacheReadTokens\":20,\"cacheWriteTokens\":5,\"outputTokens\":7}}}\n",
+  )
+  w6_uc_write(
+    data + "/transcripts/dsh/proj/did/session.v1.jsonl",
+    "{\"type\":\"assistant/message\",\"time\":" + (t0 + 2L).to_string() + ",\"data\":{\"message\":{\"id\":\"old\"},\"usage\":{\"inputTokens\":1}}}\n",
+  )
+
+  // Grok: stillfail-usage.jsonl
+  w6_uc_add_session(db, "grok-a", data + "/wg", t0 - 1000L, "grok", "gk")
+  w6_uc_ran_in(db, "grok-a", "gid", "gk", "grok", t0 - 500L)
+  w6_uc_start_turn(db, "turn-gk", "grok-a", t0 - 100L, "gk", "a@x")
+  debug_assert(station_sys::mkdir_p(data + "/transcripts/grok/proj/gid"), "mkdir grok")
+  w6_uc_write(data + "/transcripts/grok/proj/gid/chat_history.jsonl", "{\"type\":\"message\"}\n")
+  w6_uc_write(
+    data + "/transcripts/grok/proj/gid/stillfail-usage.jsonl",
+    "{\"type\":\"stillfail/usage\",\"id\":\"g1\",\"time\":" + (t0 + 3L).to_string() + ",\"model\":\"grok-5\",\"usage\":{\"input\":9,\"cacheRead\":1,\"cacheWrite\":2,\"output\":3,\"calls\":4},\"context\":1234,\"window\":256000}\n",
+  )
+
+  // Cursor, Devin, Hermes, Agy, Copilot
+  for rt in ["cursor", "devin", "hermes", "agy", "copilot"] {
+    let sk = rt + "-a"
+    w6_uc_add_session(db, sk, data + "/w-" + rt, t0 - 1000L, rt, rt)
+    w6_uc_ran_in(db, sk, rt + "-id", rt, rt, t0 - 500L)
+    w6_uc_start_turn(db, "turn-" + rt, sk, t0 - 100L, rt, "a@x")
+    debug_assert(station_sys::mkdir_p(data + "/transcripts/" + rt), "mkdir " + rt)
+    w6_uc_write(
+      data + "/transcripts/" + rt + "/" + rt + "-id.jsonl",
+      "{\"type\":\"usage\",\"run\":\"r1\",\"time\":" + (t0 + 4L).to_string() + ",\"model\":\"" + rt + "-model\",\"calls\":3,\"context\":999,\"window\":200000,\"usage\":{\"inputTokens\":11,\"cacheReadTokens\":12,\"cacheWriteTokens\":13,\"outputTokens\":14}}\n" +
+      "{\"type\":\"usage\",\"run\":\"r2\",\"time\":" + (t0 + 5L).to_string() + ",\"usage\":{\"inputTokens\":1}}\n",
+    )
+  }
+
+  // Switched runtime: claude -> codex still counts earlier claude transcript
+  let sw_ws = data + "/sessions/ember/c-switch/workspace"
+  w6_uc_add_session(db, "chat:c-switch", sw_ws, t0 - 120000L, "claude", "cc")
+  w6_uc_start_turn(db, "turn-sw", "chat:c-switch", t0 - 100L, "cc", "a@x")
+  w6_uc_ran_in(db, "chat:c-switch", "sw-r1", "cc", "claude", t0 - 100L)
+  mb2_run(db, "UPDATE sessions SET runtime='codex', profile='cx' WHERE key='chat:c-switch'", [])
+  let sw_proj = data + "/transcripts/claude/" + builders_usage::claude_project(sw_ws)
+  debug_assert(station_sys::mkdir_p(sw_proj), "mkdir sw_proj")
+  w6_uc_write(sw_proj + "/sw-r1.jsonl", w6_uc_claude_line("sw-new", t0 + 1L, "claude-opus-5-5", 2, 0, 0, 0, 1))
+
+  let counter = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  debug_assert(w6_uc_read(counter, data, t0 + 10L) == 15L, "all 9 runtimes + switched runtime = 15 calls")
+  debug_assert(mb2_i64(db, "SELECT fast AS n FROM usage WHERE id='codex:rid-a:100'") == 1L, "codex priority -> fast=1")
+  debug_assert(mb2_i64(db, "SELECT fast AS n FROM usage WHERE id='codex:rid-a:250'") == 0L, "codex default -> fast=0")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='old'") == 0L, "dsh v1 ignored")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='sw-new'") == 1L, "switched runtime earlier claude counted")
+  // Assert exact switched-runtime attribution (profile='cc', runtime='claude', person='a@x', turn='turn-sw', input=2, output=1) & idempotent re-read
+  debug_assert(mb2_str(db, "SELECT session AS v FROM usage WHERE id='sw-new'") == "chat:c-switch", "sw-new session == chat:c-switch")
+  debug_assert(mb2_str(db, "SELECT profile AS v FROM usage WHERE id='sw-new'") == "cc", "sw-new profile == cc (prior claude profile, not codex cx)")
+  debug_assert(mb2_str(db, "SELECT runtime AS v FROM usage WHERE id='sw-new'") == "claude", "sw-new runtime == claude")
+  debug_assert(mb2_str(db, "SELECT person AS v FROM usage WHERE id='sw-new'") == "a@x", "sw-new person == a@x")
+  debug_assert(mb2_str(db, "SELECT turn AS v FROM usage WHERE id='sw-new'") == "turn-sw", "sw-new turn == turn-sw")
+  debug_assert(mb2_i64(db, "SELECT input AS n FROM usage WHERE id='sw-new'") == 2L, "sw-new input == 2")
+  debug_assert(mb2_i64(db, "SELECT output AS n FROM usage WHERE id='sw-new'") == 1L, "sw-new output == 1")
+  debug_assert(w6_uc_read(counter, data, t0 + 15L, only=Some(["chat:c-switch"])) == 0L, "switched runtime re-read is idempotent (0 added)")
+
+  // Incremental Codex append
+  cx_body = cx_body + cx_tier("priority") + cx_count(400, 200, 150, 40)
+  w6_uc_write(rollout, cx_body)
+  debug_assert(w6_uc_read(counter, data, t0 + 20L, only=Some(["codex-a"])) == 1L, "codex incremental +1")
+  debug_assert(mb2_i64(db, "SELECT fast AS n FROM usage WHERE id='codex:rid-a:400'") == 1L, "codex 400 fast=1")
+
+  db.close()
+  host_native::release_shell()
+  uc_rm_rf(data)
+}
+
+// 3. Call timing (Claude + Codex) + usage_15m SUM + WRITE_BATCH=64 failure rollback & retry
+test "w6-usage-counter-timing: Claude & Codex gen_ms/gen_output + WRITE_BATCH=64 rollback and retry" {
+  let data = w6_uc_dir("timing")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let t0 = 1791273600000L
+  let db = w6_uc_open(data, t0)
+
+  // Part A: Claude + Codex call timing
+  let ws9 = data + "/sessions/ember/c-9/workspace"
+  w6_uc_add_session(db, "chat:c-9", ws9, t0 - 1000L, "claude", "cc")
+  w6_uc_start_turn(db, "t9", "chat:c-9", t0 - 100L, "cc", "a@x")
+  let p9_dir = data + "/transcripts/claude/" + builders_usage::claude_project(ws9)
+  debug_assert(station_sys::mkdir_p(p9_dir), "mkdir p9")
+  let p9 = p9_dir + "/r9.jsonl"
+  let asked = fn(at : Int64) -> String {
+    "{\"parentUuid\":\"p\",\"isSidechain\":false,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"go\"},\"timestamp\":\"" + w6_uc_iso(at) + "\"}\n"
+  }
+  let mut b9 = asked(t0 + 1000L)
+  w6_uc_write(p9, b9)
+  let counter = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  debug_assert(w6_uc_read(counter, data, t0 + 2000L) == 0L, "asked only -> 0")
+  b9 = b9 + w6_uc_claude_line("k1", t0 + 3000L, "claude-opus-5-5", 1, 0, 0, 0, 10) + asked(t0 + 3500L)
+  w6_uc_write(p9, b9)
+  debug_assert(w6_uc_read(counter, data, t0 + 4000L) == 1L, "k1 first block")
+  b9 = b9 + w6_uc_claude_line("k1", t0 + 5000L, "claude-opus-5-5", 1, 0, 0, 0, 30) +
+  "{\"type\":\"api-request\",\"sessionId\":\"s\",\"id\":\"r\",\"timestamp\":\"" + w6_uc_iso(t0 + 6000L) + "\"}\n" +
+  w6_uc_claude_line("k2", t0 + 8000L, "claude-opus-5-5", 1, 0, 0, 0, 5)
+  w6_uc_write(p9, b9)
+  debug_assert(w6_uc_read(counter, data, t0 + 9000L) == 1L, "k1 last block + k2")
+
+  w6_uc_add_session(db, "codex-t", data + "/wt", t0 - 1000L, "codex", "cx")
+  w6_uc_ran_in(db, "codex-t", "rid-t", "cx", "codex", t0 - 500L)
+  w6_uc_start_turn(db, "turn-t", "codex-t", t0 - 100L, "cx", "a@x")
+  let cx_dir = data + "/transcripts/codex/2026/10/06"
+  debug_assert(station_sys::mkdir_p(cx_dir), "mkdir cx_dir")
+  let rt = cx_dir + "/rollout-2026-10-06T08-00-00-rid-t.jsonl"
+  let cx_ln = fn(at : Int64, typ : String, pay : String) -> String {
+    "{\"timestamp\":\"" + w6_uc_iso(at) + "\",\"type\":\"" + typ + "\",\"payload\":" + pay + "}\n"
+  }
+  let mut bt = cx_ln(t0, "session_meta", "{\"id\":\"rid-t\",\"cwd\":\"" + data + "/wt\"}") +
+  cx_ln(t0, "turn_context", "{\"model\":\"gpt-6\"}") +
+  cx_ln(t0 + 1000L, "event_msg", "{\"type\":\"task_started\"}") +
+  cx_ln(t0 + 2000L, "response_item", "{\"type\":\"reasoning\",\"summary\":[]}") +
+  cx_ln(t0 + 4000L, "response_item", "{\"type\":\"custom_tool_call\",\"name\":\"exec\"}")
+  w6_uc_write(rt, bt)
+  debug_assert(w6_uc_read(counter, data, t0 + 4200L, only=Some(["codex-t"])) == 0L, "codex writing -> 0")
+  bt = bt +
+  cx_ln(t0 + 4500L, "response_item", "{\"type\":\"custom_tool_call_output\",\"output\":\"ok\"}") +
+  cx_ln(t0 + 4600L, "event_msg", "{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":100},\"last_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":0,\"output_tokens\":30}}}") +
+  cx_ln(t0 + 6000L, "response_item", "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}") +
+  cx_ln(t0 + 6100L, "event_msg", "{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":200},\"last_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":0,\"output_tokens\":40}}}")
+  w6_uc_write(rt, bt)
+  debug_assert(w6_uc_read(counter, data, t0 + 7000L, only=Some(["codex-t"])) == 2L, "codex counted 2")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='k1'") == 4000L, "k1 gen_ms=4000")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='k2'") == 2000L, "k2 gen_ms=2000")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='codex:rid-t:100'") == 3000L, "codex 100 gen_ms=3000")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='codex:rid-t:200'") == 1400L, "codex 200 gen_ms=1400")
+  debug_assert(mb2_i64(db, "SELECT SUM(gen_ms) AS n FROM usage_15m") == 10400L, "usage_15m SUM(gen_ms)=10400")
+  debug_assert(mb2_i64(db, "SELECT SUM(gen_output) AS n FROM usage_15m") == 105L, "usage_15m SUM(gen_output)=105")
+
+  // Part B: WRITE_BATCH = 64 failure rollback & retry on 150 calls
+  let ws5 = data + "/sessions/ember/c-5/workspace"
+  w6_uc_add_session(db, "chat:c-5", ws5, t0 - 1000L, "claude", "cc")
+  w6_uc_start_turn(db, "t5", "chat:c-5", t0 - 100L, "cc", "a@x")
+  let p5_dir = data + "/transcripts/claude/" + builders_usage::claude_project(ws5)
+  debug_assert(station_sys::mkdir_p(p5_dir), "mkdir p5")
+  let sb = StringBuilder::new()
+  for i in 0..<150 {
+    let pad = if i < 10 { "00" + i.to_string() } else if i < 100 { "0" + i.to_string() } else { i.to_string() }
+    sb.write_string(asked(t0 + 1000L + i.to_int64() * 1000L))
+    sb.write_string(w6_uc_claude_line("c" + pad, t0 + 1500L + i.to_int64() * 1000L, "claude-opus-5-5", 1, 0, 0, 0, 1))
+  }
+  w6_uc_write(p5_dir + "/r5.jsonl", sb.to_string())
+  debug_assert(w6_uc_read(counter, data, t0 + 200000L, only=Some(["chat:c-5"])) == 150L, "150 calls counted")
+  mb2_exec(
+    db,
+    "UPDATE usage SET gen_ms=0, gen_output=0 WHERE session='chat:c-5'; UPDATE usage_files SET speed=NULL WHERE session='chat:c-5';" +
+    "CREATE TRIGGER fails_at_c100 BEFORE UPDATE OF gen_ms ON usage WHEN NEW.id='c100' BEGIN SELECT RAISE(ABORT, 'fails at c100'); END;",
+  )
+  let c_fail = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  let fail_res = c_fail.read(
+    base_codec::json_obj([
+      ("dataDir", base_codec::json_str(data)),
+      ("started", sql_db::int64_to_json(t0 + 200000L)),
+      ("homes", base_codec::json_arr([])),
+      ("only", base_codec::json_arr([base_codec::json_str("chat:c-5")])),
+      ("timeFrom", sql_db::int64_to_json(t0)),
+    ]),
+  )
+  match fail_res {
+    Err(msg) => debug_assert(msg.contains("c100"), "trigger abort surfaced: " + msg)
+    Ok(_) => panic("expected abort at c100")
+  }
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE session='chat:c-5' AND gen_ms > 0") == 64L, "first 64 committed before batch-2 rollback")
+  debug_assert(mb2_str(db, "SELECT speed AS v FROM usage_files WHERE session='chat:c-5'") == "<null>", "speed stays NULL on rollback")
+  mb2_exec(db, "DROP TRIGGER fails_at_c100;")
+  let c_retry = builders_usage::Counter::new(builders_core::ShellClient::new(), db, "/")
+  debug_assert(w6_uc_read(c_retry, data, t0 + 200000L, only=Some(["chat:c-5"]), time_from=Some(t0)) == 0L, "retry timed all")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE session='chat:c-5' AND gen_ms > 0") == 150L, "all 150 timed after retry")
+
+  db.close()
+  host_native::release_shell()
+  uc_rm_rf(data)
+}
+
+// 4. Antigravity speed settlement (crossing tools, outlier guard, -1ms jitter, 280 tools, ghost guard)
+//    + shortened/replaced/segmented .jsonl.zst transcripts
+test "w6-usage-counter-agy-and-zst: Agy crossing tools/outlier/280-tools/ghost guard + shortened/replaced/segmented zst" {
+  let data = w6_uc_dir("agyzst")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  let t0 = 1791273600000L
+  let db = w6_uc_open(data, t0)
+
+  // Part A: Antigravity speed settlement
+  w6_uc_add_session(db, "agy-speed", data + "/w-agy", t0 - 1000L, "agy", "ag")
+  w6_uc_ran_in(db, "agy-speed", "agy-s1", "agy", "agy", t0 - 500L)
+  w6_uc_start_turn(db, "t-agy", "agy-speed", t0 - 100L, "ag", "a@x")
+  debug_assert(station_sys::mkdir_p(data + "/transcripts/agy"), "mkdir agy")
+  let agy_p = data + "/transcripts/agy/agy-s1.jsonl"
+  let agy_u = fn(at : Int64, steered : Bool) -> String {
+    if steered { "{\"type\":\"user\",\"steered\":true,\"time\":" + at.to_string() + "}\n" } else { "{\"type\":\"user\",\"time\":" + at.to_string() + "}\n" }
+  }
+  let agy_tool = fn(s : Int64, e : Int64) -> String { "{\"type\":\"tool\",\"startedAt\":" + s.to_string() + ",\"time\":" + e.to_string() + "}\n" }
+  let agy_use = fn(run : String, at : Int64, inp : Int, outp : Int) -> String {
+    "{\"type\":\"usage\",\"run\":\"" + run + "\",\"time\":" + at.to_string() + ",\"model\":\"gemini-4-neon\",\"calls\":1,\"context\":500,\"window\":1000000,\"usage\":{\"inputTokens\":" + inp.to_string() + ",\"outputTokens\":" + outp.to_string() + "}}\n"
+  }
+  let agy_end = fn(at : Int64) -> String { "{\"type\":\"end\",\"time\":" + at.to_string() + "}\n" }
+
+  let mut agy_body = agy_u(t0 + 1000L, false) + agy_tool(t0 + 1500L, t0 + 2500L) + agy_tool(t0 + 2000L, t0 + 3000L) +
+  agy_use("run-1", t0 + 5000L, 100, 400) + agy_u(t0 + 5200L, true)
+  w6_uc_write(agy_p, agy_body)
+  let counter = builders_usage::Counter::new(client, db, "/")
+  debug_assert(w6_uc_read(counter, data, t0 + 5500L, only=Some(["agy-speed"])) == 1L, "agy chunk 1")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='agy:run-1'") == 0L, "gen_ms=0 before end")
+
+  agy_body = agy_body + agy_tool(t0 + 4000L, t0 + 6000L) + agy_use("run-2", t0 + 9000L, 200, 600) + agy_end(t0 + 9100L)
+  w6_uc_write(agy_p, agy_body)
+  debug_assert(w6_uc_read(counter, data, t0 + 9500L, only=Some(["agy-speed"])) == 1L, "agy chunk 2")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='agy:run-1'") == 1500L, "run-1 gen_ms=1500")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='agy:run-2'") == 3000L, "run-2 gen_ms=3000")
+
+  // Missing-row ghost guard
+  agy_body = agy_body + agy_u(t0 + 20000L, false) + agy_use("run-missing", t0 + 22000L, 50, 100)
+  w6_uc_write(agy_p, agy_body)
+  debug_assert(w6_uc_read(counter, data, t0 + 22100L, only=Some(["agy-speed"])) == 1L, "run-missing recorded")
+  mb2_exec(db, "DELETE FROM usage WHERE id='agy:run-missing';")
+  agy_body = agy_body + agy_end(t0 + 22500L)
+  w6_uc_write(agy_p, agy_body)
+  debug_assert(w6_uc_read(counter, data, t0 + 22600L, only=Some(["agy-speed"])) == 0L, "timing-only end adds 0")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='agy:run-missing'") == 0L, "no ghost row inserted")
+
+  // Outlier replay (1927/15ms > 500 tok/s -> gen_ms=0), -1ms jitter, and 280 tools (10000 - 280*10 = 7200ms)
+  let sb = StringBuilder::new()
+  sb.write_string(agy_body)
+  sb.write_string(agy_u(t0 + 30000L, false))
+  sb.write_string(agy_tool(t0 + 30015L, t0 + 30711L))
+  sb.write_string(agy_use("run-replay", t0 + 30711L, 10, 1927))
+  sb.write_string(agy_end(t0 + 30711L))
+  sb.write_string(agy_u(t0 + 40000L, false))
+  sb.write_string(agy_tool(t0 + 40101L, t0 + 40100L))
+  for i in 0..<280 {
+    sb.write_string(agy_tool(t0 + 41000L + i.to_int64() * 20L, t0 + 41000L + i.to_int64() * 20L + 10L))
+  }
+  sb.write_string(agy_use("run-280tools", t0 + 50000L, 50, 300))
+  sb.write_string(agy_end(t0 + 50100L))
+  w6_uc_write(agy_p, sb.to_string())
+  debug_assert(w6_uc_read(counter, data, t0 + 51000L, only=Some(["agy-speed"])) == 2L, "replay + 280tools")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='agy:run-replay'") == 0L, "outlier clamped to gen_ms=0")
+  debug_assert(mb2_i64(db, "SELECT gen_ms AS n FROM usage WHERE id='agy:run-280tools'") == 7200L, "280 tools gen_ms=7200")
+
+  // Part B: Shortened, replaced, and segmented seekable .jsonl.zst transcript reading from offset
+  let ws_z = data + "/ws-zst"
+  w6_uc_add_session(db, "k-zst", ws_z, t0 - 120000L, "claude", "cc")
+  w6_uc_ran_in(db, "k-zst", "rz", "cc", "claude", t0 - 100000L)
+  w6_uc_start_turn(db, "tz", "k-zst", t0 - 100000L, "cc", "a@x")
+  let pz_dir = data + "/transcripts/claude/" + builders_usage::claude_project(ws_z)
+  debug_assert(station_sys::mkdir_p(pz_dir), "mkdir pz")
+  let pz = pz_dir + "/rz.jsonl"
+  let sb1 = StringBuilder::new()
+  for i in 0..<30 {
+    sb1.write_string(w6_uc_claude_line("a" + i.to_string(), t0 + i.to_int64(), "claude-opus-5-5", i, 0, 0, 0, 1))
+  }
+  w6_uc_write(pz, sb1.to_string())
+  debug_assert(w6_uc_read(counter, data, t0 + 50L, only=Some(["k-zst"])) == 30L, "initial 30 calls")
+  // Append 2 more (1 older than cutoff, 1 newer), pack into seekable segmented .jsonl.zst, and read on from offset
+  let sb2 = StringBuilder::new()
+  sb2.write_string(sb1.to_string())
+  sb2.write_string(w6_uc_claude_line("late", t0 - 1L, "claude-opus-5-5", 2, 0, 0, 0, 1))
+  sb2.write_string(w6_uc_claude_line("new-zst", t0 + 60L, "claude-opus-5-5", 3, 0, 0, 0, 1))
+  w6_uc_write(pz, sb2.to_string())
+  w6_uc_pack_zst(client, pz, seg_bytes=1024)
+  debug_assert(w6_uc_read(counter, data, t0 + 100L, only=Some(["k-zst"])) == 2L, "segmented .jsonl.zst reads new calls past offset")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='new-zst'") == 1L, "new-zst recorded from zst")
+
+  // Shortened plain transcript re-reads from start without re-taking old calls before cutoff
+  let ws_s = data + "/ws-short"
+  w6_uc_add_session(db, "k-short", ws_s, t0 - 120000L, "claude", "cc")
+  w6_uc_ran_in(db, "k-short", "rs", "cc", "claude", t0 - 100000L)
+  w6_uc_start_turn(db, "ts", "k-short", t0 - 100000L, "cc", "a@x")
+  let ps_dir = data + "/transcripts/claude/" + builders_usage::claude_project(ws_s)
+  debug_assert(station_sys::mkdir_p(ps_dir), "mkdir ps")
+  let ps = ps_dir + "/rs.jsonl"
+  let sb_s = StringBuilder::new()
+  for i in 0..<30 {
+    sb_s.write_string(w6_uc_claude_line("sh" + i.to_string(), t0 + i.to_int64(), "claude-opus-5-5", i, 0, 0, 0, 1))
+  }
+  w6_uc_write(ps, sb_s.to_string())
+  debug_assert(w6_uc_read(counter, data, t0 + 50L, only=Some(["k-short"])) == 30L, "short initial 30")
+  w6_uc_write(ps, w6_uc_claude_line("b-old", t0 - 10L, "claude-opus-5-5", 1, 0, 0, 0, 1) + w6_uc_claude_line("b-new", t0 + 200L, "claude-opus-5-5", 1, 0, 0, 0, 1))
+  debug_assert(w6_uc_read(counter, data, t0 + 250L, only=Some(["k-short"])) == 1L, "shortened file skips pre-cutoff b-old and takes b-new")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='b-old'") == 0L, "b-old skipped")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='b-new'") == 1L, "b-new recorded")
+
+  // Replaced (longer) transcript re-reads from start via anchor mismatch
+  let ws_rep = data + "/ws-rep"
+  w6_uc_add_session(db, "k-rep", ws_rep, t0 - 120000L, "claude", "cc")
+  w6_uc_ran_in(db, "k-rep", "rr", "cc", "claude", t0 - 100000L)
+  w6_uc_start_turn(db, "tr", "k-rep", t0 - 100000L, "cc", "a@x")
+  let pr_dir = data + "/transcripts/claude/" + builders_usage::claude_project(ws_rep)
+  debug_assert(station_sys::mkdir_p(pr_dir), "mkdir pr")
+  let pr = pr_dir + "/rr.jsonl"
+  let sb_r1 = StringBuilder::new()
+  for i in 0..<30 {
+    sb_r1.write_string(w6_uc_claude_line("rp" + i.to_string(), t0 + i.to_int64(), "claude-opus-5-5", i, 0, 0, 0, 1))
+  }
+  w6_uc_write(pr, sb_r1.to_string())
+  debug_assert(w6_uc_read(counter, data, t0 + 50L, only=Some(["k-rep"])) == 30L, "rep initial 30")
+  let sb_r2 = StringBuilder::new()
+  for i in 0..<40 {
+    sb_r2.write_string(w6_uc_claude_line("rc" + i.to_string(), t0 + 100L + i.to_int64(), "claude-opus-5-5", i, 0, 0, 0, 2))
+  }
+  w6_uc_write(pr, sb_r2.to_string())
+  debug_assert(w6_uc_read(counter, data, t0 + 200L, only=Some(["k-rep"])) == 40L, "replaced longer file detected by anchor and counted")
+
+  db.close()
+  host_native::release_shell()
+  uc_rm_rf(data)
+}

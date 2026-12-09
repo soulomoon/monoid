@@ -46,6 +46,9 @@ export type Changes = {
   freed: [string, string][];
   /// Where a chat went that the station it went to said it came from (chats.ts `came`): the one it left, its session.
   came: [string, string][];
+  /// Set when the burst's SQLite transaction rolled back (e.g. disk full): `readChats` holds the rolled-back keys so
+  /// caches must invalidate and re-read from SQLite rather than applying `before`/`after` deltas as committed state.
+  rolledBack?: boolean;
 };
 
 /// Where a station said a chat of its went (schema.ts ensureMoved): the station it is on now (its address), its thread

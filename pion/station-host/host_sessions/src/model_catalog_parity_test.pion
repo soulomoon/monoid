@@ -1,0 +1,289 @@
+// Parity tests for `station/test/model-catalog.test.ts` against production
+// `readops_local::{learn_catalog,facts,price,price_table}` and `readops_usage::usage_page_json_str`.
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "readops_core"
+import "readops_local"
+import "readops_usage"
+import "sql_db"
+import "station_common"
+import "station_store"
+import "station_sys"
+
+fn mc_find_row(rows : Array[base_codec::Json], model : String) -> Option[base_codec::Json] {
+  for r in rows {
+    if field(r, "model") == model {
+      return Some(r)
+    }
+  }
+  None
+}
+
+test "parity(model-catalog): learn_catalog prices, facts, tiered Antigravity fallback, and price_table" {
+  let state = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+  // Without catalog: unknown model has no price, builtin claude-opus-5-5-medium falls back to base table.
+  debug_assert(readops_local::price(state, "claude-haiku-5-5") is None, "unlisted model has no price")
+  match readops_local::price(state, "claude-opus-5-5-medium") {
+    Some(p) => debug_assert(p.input == 4.0, "tiered builtin opus input == 4")
+    None => panic("expected builtin price for claude-opus-5-5-medium")
+  }
+  match readops_local::price(state, "anthropic/claude-opus-5-5-medium[1m]") {
+    Some(p) => debug_assert(p.input == 4.0, "provider-prefixed tiered opus input == 4")
+    None => panic("expected builtin price for anthropic/claude-opus-5-5-medium[1m]")
+  }
+
+  let models_doc = match base_codec::json_parse(
+    "{" +
+    "\"claude-haiku-5-5\":{\"name\":\"Claude Haiku 5.5\",\"input\":[\"text\",\"image\"],\"cost\":{\"input\":0.1,\"output\":0.5,\"cacheRead\":0.005}}," +
+    "\"glm-5.3\":{\"input\":[\"text\",\"image\"],\"context\":200000}," +
+    "\"deepseek-v4-pro\":{\"input\":[\"text\"],\"cost\":{\"input\":0.5,\"output\":2}}," +
+    "\"gpt-6-astra\":{\"cost\":{\"input\":12,\"output\":60,\"cacheRead\":1.2}}," +
+    "\"gemini-4-hydrogen\":{\"name\":\"Gemini 4 Hydrogen\",\"input\":[\"text\",\"image\"],\"cost\":{\"input\":1.5,\"output\":7.5,\"cacheRead\":0.075}}," +
+    "\"custom-model\":{\"cost\":{\"input\":1,\"output\":2}}," +
+    "\"custom-model-high\":{\"cost\":{\"input\":3,\"output\":6}}," +
+    "\"broken\":{\"input\":\"text\",\"cost\":{\"input\":\"free\"}}" +
+    "}",
+  ) {
+    Ok(j) => j
+    Err(e) => panic("parse models_doc: " + e)
+  }
+  readops_local::learn_catalog(state, models_doc)
+
+  match readops_local::price(state, "anthropic/claude-haiku-5-5-20261001[1m]") {
+    Some(p) => debug_assert(p.input == 0.1 && p.output == 0.5 && p.cache_read == 0.005, "catalog price with provider/date/[1m]")
+    None => panic("missing claude-haiku-5-5 price")
+  }
+  match readops_local::price(state, "gpt-6-astra") {
+    Some(p) => debug_assert(p.input == 12.0, "catalog overrides table")
+    None => panic("missing gpt-6-astra")
+  }
+  match readops_local::price(state, "deepseek-v4-pro") {
+    Some(p) => debug_assert(p.input == 0.5 && p.output == 2.0 && p.cache_read == 0.5, "missing cacheRead defaults to input")
+    None => panic("missing deepseek-v4-pro")
+  }
+  // Tiered Antigravity fallback + exact entry priority over tier stripping.
+  match readops_local::facts(state, "gemini-4-hydrogen-high") {
+    Some(f) => debug_assert(field(f, "name") == "Gemini 4 Hydrogen", "tiered facts fallback")
+    None => panic("missing gemini-4-hydrogen-high facts")
+  }
+  match readops_local::price(state, "google/gemini-4-hydrogen-high") {
+    Some(p) => debug_assert(p.input == 1.5 && p.output == 7.5 && p.cache_read == 0.075, "tiered price fallback")
+    None => panic("missing google/gemini-4-hydrogen-high price")
+  }
+  match readops_local::price(state, "custom-model-high") {
+    Some(p) => debug_assert(p.input == 3.0 && p.output == 6.0 && p.cache_read == 3.0, "exact entry wins over tier stripping")
+    None => panic("missing custom-model-high price")
+  }
+
+  let pt = readops_local::price_table(state, [base_codec::json_str("claude-haiku-5-5"), base_codec::json_str("gemini-4-hydrogen-high"), base_codec::json_str("unknown-model")])
+  let rows = match readops_core::json_val_or_null(pt, "rows") {
+    base_codec::Json::Arr(xs) => xs
+    _ => panic("price_table rows")
+  }
+  debug_assert(mc_find_row(rows, "claude-haiku-5-5").is_some(), "price_table has claude-haiku-5-5")
+  debug_assert(mc_find_row(rows, "gemini-4-hydrogen-high").is_some(), "price_table has gemini-4-hydrogen-high")
+  debug_assert(mc_find_row(rows, "claude-opus-5-5").is_some(), "price_table has builtin claude-opus-5-5")
+  debug_assert(mc_find_row(rows, "unknown-model") is None, "price_table omits unknown-model")
+}
+
+test "parity(model-catalog): usage_page dynamically reprices calls when ReaderState catalog updates" {
+  let dir = lrm_tmp_dir("model-catalog-usage")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let _ = db.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES('s1', 'ember', 'all', 'agy', 'agy', '/w', 's1', 0, 0, 'W')", [])
+  let _ = db.run("INSERT INTO usage(id, session, turn, thread, person, profile, runtime, model, subagent, fast, at, input, cache_read, cache_write, cache_write_long, output, calls) VALUES('c1', 's1', NULL, NULL, 'p', 'agy', 'agy', 'gemini-4-hydrogen', 0, 0, 60000, 1000000, 0, 0, 0, 0, 1)", [])
+  let _ = db.run("INSERT INTO usage(id, session, turn, thread, person, profile, runtime, model, subagent, fast, at, input, cache_read, cache_write, cache_write_long, output, calls) VALUES('c2', 's1', NULL, NULL, 'p', 'agy', 'agy', 'gemini-4-hydrogen-high', 0, 0, 60000, 1000000, 0, 0, 0, 0, 1)", [])
+  let _ = db.run("INSERT INTO usage(id, session, turn, thread, person, profile, runtime, model, subagent, fast, at, input, cache_read, cache_write, cache_write_long, output, calls) VALUES('c3', 's1', NULL, NULL, 'p', 'agy', 'agy', 'claude-opus-5-5-medium', 0, 0, 60000, 1000000, 0, 0, 0, 0, 1)", [])
+
+  let state = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+  let ask = base_codec::json_obj([
+    (
+      "args",
+      base_codec::json_obj([
+        ("from", base_codec::json_str("0")),
+        ("to", base_codec::json_str("120000")),
+        ("tz", base_codec::json_str("0")),
+        ("lang", base_codec::json_str("en")),
+        ("reading", base_codec::json_bool(false)),
+      ]),
+    ),
+  ])
+
+  // Before catalog: gemini-4-hydrogen* cost is null; builtin claude-opus-5-5-medium cost is 4.
+  let s1 = match readops_usage::usage_page_json_str(db, state, dir, ask) {
+    Ok(s) => s
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  let p1 = match base_codec::json_parse(s1) { Ok(j) => j; Err(e) => panic(e) }
+  let r1 = match readops_core::json_val_or_null(p1, "rows") { base_codec::Json::Arr(xs) => xs; _ => panic("rows") }
+  debug_assert(readops_core::json_val_or_null(mc_find_row(r1, "gemini-4-hydrogen").unwrap_or(base_codec::json_null()), "cost") is base_codec::Json::Null, "unpriced before catalog")
+  debug_assert(readops_core::json_val_or_null(mc_find_row(r1, "gemini-4-hydrogen-high").unwrap_or(base_codec::json_null()), "cost") is base_codec::Json::Null, "tiered unpriced before catalog")
+  debug_assert(base_codec::json_eq(readops_core::json_val_or_null(mc_find_row(r1, "claude-opus-5-5-medium").unwrap_or(base_codec::json_null()), "cost"), base_codec::json_int(4)), "builtin opus cost == 4")
+
+  // Learn catalog v1 (input=1.5): both base and tiered reprice to 1.5.
+  let cat1 = match base_codec::json_parse("{\"gemini-4-hydrogen\":{\"cost\":{\"input\":1.5,\"output\":7.5,\"cacheRead\":0.075}}}") { Ok(j) => j; Err(e) => panic(e) }
+  readops_local::learn_catalog(state, cat1)
+  let s2 = match readops_usage::usage_page_json_str(db, state, dir, ask) { Ok(s) => s; Err(e) => panic(readops_core::read_error_message(e)) }
+  let p2 = match base_codec::json_parse(s2) { Ok(j) => j; Err(e) => panic(e) }
+  let r2 = match readops_core::json_val_or_null(p2, "rows") { base_codec::Json::Arr(xs) => xs; _ => panic("rows2") }
+  debug_assert(base_codec::json_eq(readops_core::json_val_or_null(mc_find_row(r2, "gemini-4-hydrogen").unwrap_or(base_codec::json_null()), "cost"), base_codec::json_num(1.5)), "repriced to 1.5")
+  debug_assert(base_codec::json_eq(readops_core::json_val_or_null(mc_find_row(r2, "gemini-4-hydrogen-high").unwrap_or(base_codec::json_null()), "cost"), base_codec::json_num(1.5)), "tiered repriced to 1.5")
+
+  // Learn catalog v2 (input=2.5): subsequent update propagates immediately.
+  let cat2 = match base_codec::json_parse("{\"gemini-4-hydrogen\":{\"cost\":{\"input\":2.5,\"output\":10,\"cacheRead\":0.1}}}") { Ok(j) => j; Err(e) => panic(e) }
+  readops_local::learn_catalog(state, cat2)
+  let s3 = match readops_usage::usage_page_json_str(db, state, dir, ask) { Ok(s) => s; Err(e) => panic(readops_core::read_error_message(e)) }
+  let p3 = match base_codec::json_parse(s3) { Ok(j) => j; Err(e) => panic(e) }
+  let r3 = match readops_core::json_val_or_null(p3, "rows") { base_codec::Json::Arr(xs) => xs; _ => panic("rows3") }
+  debug_assert(base_codec::json_eq(readops_core::json_val_or_null(mc_find_row(r3, "gemini-4-hydrogen").unwrap_or(base_codec::json_null()), "cost"), base_codec::json_num(2.5)), "updated to 2.5")
+  debug_assert(base_codec::json_eq(readops_core::json_val_or_null(mc_find_row(r3, "gemini-4-hydrogen-high").unwrap_or(base_codec::json_null()), "cost"), base_codec::json_num(2.5)), "tiered updated to 2.5")
+
+  db.close()
+  host_native::release_shell()
+  lrm_rm_dir(dir)
+}
+
+struct McResp {
+  mut status : Int
+  mut etag : String
+  mut body : String
+}
+
+fn mc_header_value(headers : Array[(String, String)], name : String) -> String {
+  for h in headers {
+    if h.0 == name || (name == "If-None-Match" && h.0 == "if-none-match") {
+      return h.1
+    }
+  }
+  ""
+}
+
+fn mc_url_path(url : String) -> String {
+  let scheme_idx = url.index_of("://")
+  let rest = if scheme_idx >= 0 { url.slice(scheme_idx + 3, url.length()) } else { url }
+  let slash_idx = rest.index_of("/")
+  if slash_idx >= 0 { rest.slice(slash_idx, rest.length()) } else { "/" }
+}
+
+test "parity(model-catalog): fetch_model_catalog_once mock HTTP 200/304/502/?v=/no-cloud, startup reprice, unpriced-only, newModels, and seesImages" {
+  let dir = lrm_tmp_dir("model-catalog-live")
+  let _ = station_sys::mkdir_p(dir + "/mesh")
+
+  // Seed SQLite with one unpriced session (s-gem) and one already-priced session (s-cc), plus profile checks.
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let _ = db.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES('s-gem', 'ember', 'all', 'agy', 'agy', '/w', 's-gem', 0, 0, 'W'),('s-cc', 'ember', 'all', 'claude', 'cc', '/w', 's-cc', 0, 0, 'W')", [])
+  debug_assert(db.run("INSERT INTO usage(id, session, turn, thread, person, profile, runtime, model, subagent, fast, at, input, cache_read, cache_write, cache_write_long, output, calls) VALUES('c1', 's-gem', NULL, NULL, 'p', 'agy', 'agy', 'gemini-4-carbon', 0, 0, 60000, 1000000, 0, 0, 0, 0, 1),('c2', 's-cc', NULL, NULL, 'p', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 60000, 1000000, 0, 0, 0, 0, 1)", []).is_ok(), "seed usage")
+  debug_assert(db.run("INSERT INTO session_usage(session, usage) VALUES('s-gem', '{\"modelCalls\":1,\"cost\":0,\"unpricedCalls\":1}'),('s-cc', '{\"modelCalls\":1,\"cost\":4,\"unpricedCalls\":0,\"marker\":\"keep\"}')", []).is_ok(), "seed session_usage")
+  debug_assert(db.run("INSERT INTO profile_status(profile, check_json, quota_json) VALUES('p-anth', '{\"models\":[\"claude-opus-5-5\"]}', NULL),('p-oai', '{\"models\":[\"gpt-6-astra\"]}', NULL),('p-off', '{\"models\":[\"claude-opus-5-5\"]}', NULL)", []).is_ok(), "seed profile_status")
+  db.close()
+
+  let cfg_text = "{\"profiles\":[{\"id\":\"p-anth\",\"runtime\":\"claude\",\"home\":\"h1\"},{\"id\":\"p-oai\",\"runtime\":\"codex\",\"home\":\"h2\"},{\"id\":\"p-off\",\"runtime\":\"claude\",\"home\":\"h3\",\"enabled\":false}]}\n"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_text.to_bytes()), "write config.json")
+
+  let origin = "http://127.0.0.1:19999"
+  debug_assert(station_sys::write_file_atomic(dir + "/mesh/cloud.json", ("{\"provider\":\"stillfail\",\"origin\":\"" + origin + "\"}\n").to_bytes()), "write cloud.json")
+
+  // In-process mock HTTP responder (zero subprocesses, zero sockets, zero polling).
+  let resp = McResp::{
+    status: 200,
+    etag: "\"one\"",
+    body: "{\"models\":{\"gemini-4-carbon\":{\"name\":\"Gemini 4 Carbon\",\"maker\":\"google\",\"cost\":{\"input\":2,\"output\":10,\"cacheRead\":0.1}},\"claude-opus-5-5\":{\"maker\":\"anthropic\"},\"gpt-6-astra\":{\"maker\":\"openai\"},\"glm-5.3\":{\"input\":[\"text\",\"image\"],\"context\":200000},\"deepseek-v4-pro\":{\"input\":[\"text\"]},\"broken\":{\"input\":\"text\",\"cost\":{\"input\":\"free\"}}}}",
+  }
+  let asked : Array[(String, String)] = []
+  let set_resp = fn(status : Int, etag : String, body : String) -> Unit {
+    resp.status = status
+    resp.etag = etag
+    resp.body = body
+  }
+  let mock_get = fn(url : String, headers : Array[(String, String)], _ms : Int) -> Result[(Int, String, String), String] {
+    asked.push((mc_url_path(url), mc_header_value(headers, "If-None-Match")))
+    Ok((resp.status, resp.body, resp.etag))
+  }
+
+  let repriced_batches : Array[Array[String]] = []
+  let new_model_batches : Array[Array[String]] = []
+  let on_repriced = fn(ks : Array[String]) -> Unit { repriced_batches.push(ks) }
+  let on_new = fn(ks : Array[String]) -> Unit { new_model_batches.push(ks) }
+
+  // 1) Initial 200 fetch: persists ETag, reprices ONLY unpriced s-gem (not s-cc), fires on_repriced, does NOT fire on_new_models on first load.
+  let etag1 = fetch_model_catalog_with_get(dir, "", None, mock_get, on_new_models=Some(on_new), on_repriced=Some(on_repriced))
+  debug_assert(etag1 == "\"one\"", "etag1 == \"one\", got " + etag1)
+  debug_assert(read_saved_catalog_etag(dir) == "\"one\"", "etag persisted")
+  debug_assert(new_model_batches.length() == 0, "no newModels callback on initial load")
+  debug_assert(repriced_batches.length() == 1 && repriced_batches[0].length() == 1 && repriced_batches[0][0] == "s-gem", "repriced only s-gem")
+
+  // Verify s-gem is now priced at 2 and s-cc was untouched (still has marker).
+  let chk_db = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let gem_u = text_column(chk_db.first("SELECT usage FROM session_usage WHERE session='s-gem'", []).unwrap_or(None).unwrap_or(Map::new()), "usage")
+  let cc_u = text_column(chk_db.first("SELECT usage FROM session_usage WHERE session='s-cc'", []).unwrap_or(None).unwrap_or(Map::new()), "usage")
+  debug_assert(gem_u.contains("\"unpricedCalls\":0") && gem_u.contains("\"cost\":2"), "s-gem repriced: " + gem_u)
+  debug_assert(cc_u.contains("\"marker\":\"keep\""), "already-priced s-cc untouched: " + cc_u)
+
+  // Verify catalog_sees_images_for + facts("broken") == {} + facts("glm-5.3").context == 200000.
+  debug_assert(catalog_sees_images_for(dir, "zai/glm-5.3") == Some(true), "glm-5.3 sees images")
+  debug_assert(catalog_sees_images_for(dir, "deepseek-v4-pro") == Some(false), "deepseek-v4-pro text only")
+  let st_facts = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+  let saved_models = read_saved_catalog_models(dir).unwrap_or(base_codec::json_obj([]))
+  readops_local::learn_catalog(st_facts, saved_models)
+  match readops_local::facts(st_facts, "glm-5.3") {
+    Some(f) => debug_assert(base_codec::json_eq(readops_core::json_val_or_null(f, "context"), base_codec::json_int(200000)), "glm-5.3 context 200000")
+    None => panic("missing glm-5.3 facts")
+  }
+  debug_assert(readops_local::price(st_facts, "broken") is None, "broken entry yields no price")
+  debug_assert(catalog_sees_images_for(dir, "broken") == Some(false), "broken entry sees_images false")
+
+  // 2) 304 Not Modified sends If-None-Match: "one" and preserves catalog.
+  set_resp(304, "", "")
+  let etag2 = fetch_model_catalog_with_get(dir, etag1, None, mock_get)
+  debug_assert(etag2 == "\"one\"", "304 keeps etag")
+
+  // 3) want_etag == last_etag skips HTTP request; want_etag != last_etag requests ?v=%22two%22.
+  let before_count = asked.length()
+  let _ = fetch_model_catalog_with_get(dir, etag1, Some("\"one\""), mock_get)
+  debug_assert(asked.length() == before_count, "same want_etag skips HTTP request")
+
+  let _ = fetch_model_catalog_with_get(dir, etag1, Some("\"two\""), mock_get)
+  let last_req = asked[asked.length() - 1]
+  debug_assert(last_req.0 == "/v1/models?v=%22two%22", "want_etag query param: " + last_req.0)
+  debug_assert(last_req.1 == "\"one\"", "If-None-Match sent: " + last_req.1)
+
+  // 4) 502 Bad Gateway preserves catalog and ETag.
+  set_resp(502, "", "down")
+  let etag3 = fetch_model_catalog_with_get(dir, etag1, None, mock_get)
+  debug_assert(etag3 == "\"one\"", "502 keeps etag")
+
+  // 5) New model added (claude-fable-5-2, maker=anthropic): fires on_new_models and selects ONLY enabled p-anth profile.
+  set_resp(
+    200,
+    "\"two\"",
+    "{\"models\":{\"gemini-4-carbon\":{\"maker\":\"google\",\"cost\":{\"input\":2,\"output\":10,\"cacheRead\":0.1}},\"claude-opus-5-5\":{\"maker\":\"anthropic\"},\"gpt-6-astra\":{\"maker\":\"openai\"},\"claude-fable-5-2\":{\"maker\":\"anthropic\"}}}",
+  )
+  let etag4 = fetch_model_catalog_with_get(dir, etag1, None, mock_get, on_new_models=Some(on_new), on_repriced=Some(on_repriced))
+  debug_assert(etag4 == "\"two\"", "updated etag to \"two\"")
+  debug_assert(new_model_batches.length() == 1 && new_model_batches[0].length() == 1 && new_model_batches[0][0] == "claude-fable-5-2", "newModels fired with claude-fable-5-2")
+  let to_recheck = catalog_new_model_profiles(chk_db, dir, new_model_batches[0])
+  debug_assert(to_recheck.length() == 1 && to_recheck[0].0 == "p-anth", "only enabled anthropic profile matched for recheck")
+
+  // 6) Startup reprice from disk-saved model-catalog.json even when cloud returns 304.
+  let _ = chk_db.run("UPDATE session_usage SET usage='{\"modelCalls\":1,\"cost\":0,\"unpricedCalls\":1}' WHERE session='s-gem'", [])
+  let startup_keys = reprice_saved_catalog_on_startup(dir)
+  debug_assert(startup_keys.length() == 1 && startup_keys[0] == "s-gem", "startup reprice repriced s-gem from disk")
+  let gem_after_startup = text_column(chk_db.first("SELECT usage FROM session_usage WHERE session='s-gem'", []).unwrap_or(None).unwrap_or(Map::new()), "usage")
+  debug_assert(gem_after_startup.contains("\"unpricedCalls\":0") && gem_after_startup.contains("\"cost\":2"), "s-gem repriced on startup: " + gem_after_startup)
+  chk_db.close()
+
+  // 7) No cloud origin -> 0 HTTP requests.
+  let count_before_nocloud = asked.length()
+  let _ = station_sys::unlink(dir + "/mesh/cloud.json")
+  let etag5 = fetch_model_catalog_with_get(dir, etag4, None, mock_get)
+  debug_assert(etag5 == etag4 && asked.length() == count_before_nocloud, "no cloud makes 0 requests")
+
+  lrm_rm_dir(dir)
+}

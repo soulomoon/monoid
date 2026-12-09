@@ -1,0 +1,253 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+
+// Remote peer `findNoticeInHistory` (V1 `{v1m,c}` multi-page `altMarker` + V2) and
+// local `ownNotice` / cross-connect bot-notice / Comma `task.put` self-session outbox reconciliation.
+
+fn read_inbound_json_opt(w : Option[World], path : String) -> Option[base_codec::Json] {
+  match w {
+    Some(world) => match disk_json(world, path) { Ok(j) => Some(j); Err(_) => None }
+    None => match station_sys::read_file_strict(path) {
+      Ok(raw) => match base_codec::json_parse(raw.to_string()) { Ok(j) => Some(j); Err(_) => None }
+      Err(_) => None
+    }
+  }
+}
+
+fn remote_connect_has_op(described : base_codec::Json, op : String) -> Bool {
+  match prop(described, "has") {
+    Arr(xs) => {
+      for x in xs {
+        match x { Str(s) if s == op => return true; _ => () }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn parse_remote_history_result(raw : base_codec::Json) -> HistoryNoticeMatch {
+  let r = match base_codec::json_get(raw, "result") { Some(v) => v; None => raw }
+  HistoryNoticeMatch::{
+    ts: optional(field(r, "ts").trim()),
+    next_cursor: optional(field(r, "cursor").trim()),
+    done: prop(r, "done") is Bool(true),
+  }
+}
+
+/// Queries a remote station's connect via `connect.call` (`findNoticeInHistory`), handling both V2 peers
+/// (`findNoticeInHistoryV2` in `described.has`) and V1-only peers (resumable `{v1m,c}` `altMarker` switch).
+/// Returns `None` if `connect_id` is not a remote connect (caller falls through to local surface).
+fn find_remote_proposal_history(
+  plane : Option[host_mesh::PlaneInbox],
+  data : String,
+  ws : String,
+  surface : String,
+  connect_id : String,
+  channel : String,
+  thread_ts : String,
+  prop_id : String,
+  primary_marker : String,
+  alt_marker : String,
+  since_sec : Int64,
+  cursor : Option[String],
+) -> Option[Result[HistoryNoticeMatch, String]] {
+  let (station, described) = match remote_connect_of(data, connect_id) {
+    Some(pair) => pair
+    None => return None
+  }
+  let route_ws = field(described, "workspace")
+  if route_ws == "" || ws == "" || route_ws != ws {
+    return Some(Err("remote connect workspace mismatch"))
+  }
+  if !remote_connect_has_op(described, "findNoticeInHistory") {
+    return Some(Ok(HistoryNoticeMatch::{ ts: None, next_cursor: None, done: true }))
+  }
+  let p = match plane {
+    Some(v) => v
+    None => return Some(Err("station mesh unavailable"))
+  }
+  let is_v1 = !remote_connect_has_op(described, "findNoticeInHistoryV2")
+  let max_pages = if surface.starts_with("group:") { 40 } else { 10 }
+  let here = field(remote_connects_here(data), "station")
+  let (cid, origin) = connect_known_of(connect_id, here)
+  let connect_ref = base_codec::json_obj([("id", base_codec::json_str(cid)), ("origin", base_codec::json_str(origin))])
+  let thread_arg = base_codec::json_obj([("channel", base_codec::json_str(channel)), ("threadTs", base_codec::json_str(thread_ts))])
+  let stop = host_runtime::CancelToken::new()
+  let rpc_query = fn(marker : String, cur : Option[String]) -> Result[HistoryNoticeMatch, String] {
+    let opts = base_codec::json_obj([
+      ("proposalId", base_codec::json_str(prop_id)),
+      ("marker", base_codec::json_str(marker)),
+      ("sinceSec", sql_db::int64_to_json(since_sec)),
+      ("cursor", match cur { Some(c) => base_codec::json_str(c); None => base_codec::json_null() }),
+      ("maxPages", base_codec::json_int(max_pages)),
+    ])
+    let args = base_codec::json_arr([thread_arg, opts])
+    if station == station_mesh::HUB_PEER {
+      let wire = remote_hub_wire_id(data, connect_id)
+      let ans = hub_surface_call(stop, p, route_ws, wire, "findNoticeInHistory", args)?
+      return Ok(parse_remote_history_result(ans))
+    }
+    let req = base_codec::json_obj([
+      ("method", base_codec::json_str("connect.call")),
+      ("workspace", base_codec::json_str(route_ws)),
+      ("connect", connect_ref),
+      ("op", base_codec::json_str("findNoticeInHistory")),
+      ("args", args),
+    ])
+    let ans = p.ask_cancel(stop, Some(route_ws), station, req, None)?
+    Ok(parse_remote_history_result(ans.json()))
+  }
+  if is_v1 {
+    Some(v1_remote_find_notice(primary_marker, alt_marker, cursor, rpc_query))
+  } else {
+    Some(rpc_query(primary_marker, cursor))
+  }
+}
+
+/// Core transactional outbox reconciliation shared by `reconcile_notice_proposal_echo` and Comma `task.put`.
+/// Never creates any `deliveries` row (agent is never woken by its own echoed proposal notice).
+fn reconcile_outbox_in_tx(
+  t : sql_db::Db,
+  thread_id : Int64,
+  sender_connect_id : String,
+  msg_ts : String,
+  msg_author : String,
+  text : String,
+  now : Int64,
+) -> Result[Bool, sql_db::SqlError] {
+  if !text.trim().ends_with(NOTICE_MARK) || msg_ts == "" { return Ok(false) }
+  let tid_val = sql_db::int64_to_json(thread_id)
+  let rows = t.all("SELECT id, author, name, payload, base_n, connect FROM pending_proposals WHERE thread = ?1 AND sending = 1", [tid_val])?
+  let matches : Array[(String, String, String, String, Int64)] = []
+  for r in rows {
+    let cid = text_column(r, "connect")
+    let pid = text_column(r, "id")
+    if cid == sender_connect_id && has_proposal_notice_marker(text, pid) {
+      let bn = match sql_db::row_val(r, "base_n") { Num(v, _) => v.to_int64(); _ => 0L }
+      matches.push((pid, text_column(r, "author"), text_column(r, "name"), text_column(r, "payload"), bn))
+    }
+  }
+  if matches.length() != 1 { return Ok(false) }
+  let (prop_id, out_author, out_name, prop_json, base_n) = matches[0]
+  match t.first("SELECT n FROM entries WHERE thread = ?1 AND ts = ?2", [tid_val, base_codec::json_str(msg_ts)])? {
+    Some(er) => {
+      let en = match sql_db::row_val(er, "n") { Num(v, _) => v.to_int64(); _ => 0L }
+      if en <= base_n { return Ok(false) }
+    }
+    None => ()
+  }
+  let stripped = strip_notice_mark(text)
+  let eff_author = if msg_author != "" { msg_author } else { out_author }
+  let msg = station_store::NewMessage::{
+    thread: thread_id,
+    ts: Some(msg_ts),
+    author_kind: "agent",
+    author: eff_author,
+    agent_identity: None,
+    text: Some(stripped),
+    attachments: None,
+    quotes: None,
+    declared: None,
+    client: None,
+    card: None,
+    options: None,
+    proposal: Some(prop_json),
+    at: now,
+  }
+  let (n, fresh) = station_store::insert_message_in_tx(t, msg)?
+  let n_j = sql_db::int64_to_json(n)
+  if !fresh {
+    let cur_p = match t.first("SELECT COALESCE(e.proposal, ep.proposal) AS eff_proposal FROM entries e LEFT JOIN entry_proposals ep ON ep.thread = e.thread AND ep.n = e.n WHERE e.thread = ?1 AND e.n = ?2", [tid_val, n_j])? {
+      Some(r) => readops_core::parsed_proposal(sql_db::row_val(r, "eff_proposal"))
+      None => None
+    }
+    if cur_p.is_none() {
+      let _ = t.run("INSERT OR IGNORE INTO entry_proposals (thread, n, proposal) VALUES (?1, ?2, ?3)", [tid_val, n_j, base_codec::json_str(prop_json)])?
+    }
+  }
+  let verified = match t.first("SELECT COALESCE(e.proposal, ep.proposal) AS eff_proposal FROM entries e LEFT JOIN entry_proposals ep ON ep.thread = e.thread AND ep.n = e.n WHERE e.thread = ?1 AND e.n = ?2", [tid_val, n_j])? {
+    Some(r) => match readops_core::parsed_proposal(sql_db::row_val(r, "eff_proposal")) { Some(ep) => field(ep, "id") == prop_id; None => false }
+    None => false
+  }
+  if verified {
+    let _ = t.run("INSERT OR IGNORE INTO open_proposals (thread, proposer, name, n) VALUES (?1, ?2, ?3, ?4)", [tid_val, base_codec::json_str(out_author), base_codec::json_str(out_name), n_j])?
+    let _ = t.run("DELETE FROM pending_proposals WHERE thread = ?1 AND author = ?2 AND name = ?3", [tid_val, base_codec::json_str(out_author), base_codec::json_str(out_name)])?
+    return Ok(true)
+  }
+  Ok(false)
+}
+
+/// Comma `task.put` self-session replay handler (`station/src/comma/surface.ts:1113-1120`):
+/// returns `true` if the message had an `author.session` (so caller skips normal deliverable insert),
+/// reconciling `pending_proposals` only when `author.session == key` and text ends with `NOTICE_MARK`.
+fn comma_handle_self_session_msg(
+  t : sql_db::Db,
+  tid : Int64,
+  connect_id : String,
+  key : String,
+  seq : Int64,
+  author_obj : base_codec::Json,
+  m : base_codec::Json,
+  now : Int64,
+) -> Result[Bool, sql_db::SqlError] {
+  let author_session = field(author_obj, "session").trim()
+  if author_session == "" { return Ok(false) }
+  if author_session == key {
+    let text = field(m, "text")
+    let bot_user = "stillfail:" + connect_id
+    let _ = reconcile_outbox_in_tx(t, tid, connect_id, host_connects::comma_seq_ts(seq), bot_user, text, now)?
+  }
+  Ok(true)
+}
+
+/// Reconciles local `slack-own-notice` or cross-connect `slack-bot-notice` inside `handle_connect_inbound_in_db`
+/// using the in-memory live bot table (`owner.connect_bots`) scoped strictly to current `config.json` Slack connects
+/// (`station/src/sessions/hub.ts:1777-1784, 2997-3005`). Always returns `Ok(false)` (zero agent deliveries).
+fn reconcile_inbound_own_notice(
+  db : sql_db::Db,
+  ev : host_connects::ConnectInboundEvent,
+  now : Int64,
+  own_bots : Map[String, (String, String)],
+  cfg_json : base_codec::Json,
+) -> Result[Bool, String] {
+  if ev.kind == "slack-own-notice" {
+    let _ = match reconcile_notice_proposal_echo(db, ev.surface, ev.connect_id, ev.channel, ev.thread_ts, ev.message_ts, ev.author, ev.text, now) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    return Ok(false)
+  }
+  if ev.kind == "slack-bot-notice" && ev.author != "" {
+    let senders : Array[String] = []
+    match base_codec::json_get(cfg_json, "connects") {
+      Some(Arr(cs)) => {
+        for c in cs {
+          if field(c, "kind") != "slack" { continue }
+          let cid = field(c, "id")
+          if cid == "" { continue }
+          match own_bots.get(cid) {
+            Some((_, uid)) if uid != "" && uid == ev.author => {
+              if !senders.contains(cid) { senders.push(cid) }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if senders.length() == 1 {
+      let _ = match reconcile_notice_proposal_echo(db, ev.surface, senders[0], ev.channel, ev.thread_ts, ev.message_ts, ev.author, ev.text, now) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+  }
+  Ok(false)
+}

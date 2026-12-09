@@ -1,0 +1,772 @@
+// Regression tests for `chat #opened` memoization (`cc_chat_opened.pion`, 1:1 with
+// `client/core-ts/test/hot-paths.test.ts` `chat_opened_memoized_across_parent_streaming_and_row_updates`
+// from #10711) plus strict invalidation across sub-chat edits, moves, language, brand,
+// workspace station list, archived rows, auth gates, workspace drop, account switch, and LRU bound.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "sql"
+import "store"
+import "wire"
+
+fn com_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("chat_opened_memo check failed: " + msg)
+  }
+}
+
+fn com_agent(key : String, running : Bool) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("key", base_codec::json_str(key)),
+    ("runtime", base_codec::json_str("claude")),
+    ("model", base_codec::json_str("claude-opus-5-5")),
+  ]
+  if running {
+    fields.push(("process", base_codec::json_str("running")))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn com_msg_entry(seq : Int, text : String, at : Int64) -> base_codec::Json {
+  base_codec::json_obj([
+    ("n", base_codec::json_int(seq)),
+    ("thread", base_codec::json_int(7)),
+    ("ts", base_codec::json_str("9." + seq.to_string())),
+    ("kind", base_codec::json_str("message")),
+    ("authorKind", base_codec::json_str("agent")),
+    ("author", base_codec::json_str("parent-0")),
+    ("text", base_codec::json_str(text)),
+    ("at", base_codec::json_int64(at)),
+  ])
+}
+
+fn com_parent_row(
+  opened_list : Array[base_codec::Json],
+  last_seq : Int,
+  last_text : String,
+  last_active : Int64,
+) -> base_codec::Json {
+  let opened_copy : Array[base_codec::Json] = []
+  for o in opened_list {
+    opened_copy.push(o)
+  }
+  base_codec::json_obj([
+    ("id", base_codec::json_str("parent-0")),
+    ("session", base_codec::json_str("parent-0")),
+    ("thread", base_codec::json_int(7)),
+    ("title", base_codec::json_str("主控会话")),
+    ("agents", base_codec::json_arr([com_agent("parent-0", true)])),
+    ("last", base_codec::json_obj([
+      ("seq", base_codec::json_int(last_seq)),
+      ("text", base_codec::json_str(last_text)),
+    ])),
+    ("unread", base_codec::json_bool(false)),
+    ("mine", base_codec::json_bool(true)),
+    ("lastActiveAt", base_codec::json_int64(last_active)),
+    ("opened", base_codec::json_arr(opened_copy)),
+  ])
+}
+
+fn com_sub_row(idx : Int, title : String, now : Int64, archived : Bool) -> base_codec::Json {
+  let id = "sub-" + idx.to_string()
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(id)),
+    ("session", base_codec::json_str(id)),
+    ("thread", base_codec::json_int((if archived { 200 } else { 100 }) + idx)),
+    ("title", base_codec::json_str(title)),
+    ("agents", base_codec::json_arr([com_agent(id, !archived && idx == 0)])),
+    ("unread", base_codec::json_bool(false)),
+    ("mine", base_codec::json_bool(false)),
+    ("lastActiveAt", base_codec::json_int64(now - idx.to_int64() * 1000L)),
+  ]
+  if archived {
+    fields.push(("archived", base_codec::json_bool(true)))
+    fields.push(("archivedAt", base_codec::json_int64(now - idx.to_int64() * 1000L)))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn com_count_sql(sim : SimAccountDb, needle : String) -> Int {
+  let mut n = 0
+  for q in sim.ran {
+    if q.contains(needle) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn com_opened_find(items : Array[base_codec::Json], session : String) -> Option[base_codec::Json] {
+  for item in items {
+    if j_str(item, "session") == session {
+      return Some(item)
+    }
+  }
+  None
+}
+
+fn com_answer_chat(core : ClientCore, st : String, lang : String) -> base_codec::Json {
+  let topic = protocol::Topic::{
+    name: "chat",
+    params: [
+      ("station", base_codec::json_str(st)),
+      ("thread", base_codec::json_int(7)),
+    ],
+  }
+  let host = TopicHost::{
+    now_ms: core.rt.now(),
+    utc_offset_min: 0,
+    lang: lang,
+    viewer_email: "alice@example.com",
+    is_online: None,
+  }
+  // (the chat's view as made, before it is shaped to go out (`chat_shown_out`, `output.ts` `shape`, which makes the
+  // value sent anew and keeps what is equal by its keys): its `#opened` is what this holds)
+  match core.answer_chat_view(1L, topic, host) {
+    Some(protocol::CoreEvent::Value(_, v, _)) => v
+    other => panic("expected chat value, got " + (match other { Some(_) => "non-value"; None => "none" }))
+  }
+}
+
+fn com_setup() -> (effect::Runtime, SimAccountDb, ClientCore, Array[base_codec::Json], Array[base_codec::Json]) {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-opened-memo") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "ws/a"
+  let st2 = "ws/b"
+  let core = ClientCore::new("ws", st, rt, db, SimStation::new(rt).transport(), fn() -> Unit {})
+  core.membership.set_unauthenticated(false)
+  let _ = core.membership.bind_station("ws", st)
+  let _ = core.membership.bind_station("ws", st2)
+  let _ = store::upsert_workspace(
+    core.db,
+    "ws",
+    "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":1,\"role\":\"owner\",\"members\":[],\"stations\":[{\"id\":\"a\",\"name\":\"Station A\"},{\"id\":\"b\",\"name\":\"Station B\"}]}",
+    confirmed=Some(1000L),
+  )
+  let now = 1_790_000_000_000L
+  let opened_list : Array[base_codec::Json] = []
+  for i in 0..<60 {
+    opened_list.push(base_codec::json_obj([
+      ("station", base_codec::json_str("a")),
+      ("session", base_codec::json_str("sub-" + i.to_string())),
+      ("title", base_codec::json_str("子会话 " + i.to_string())),
+      ("led", base_codec::json_bool(i % 3 == 0)),
+    ]))
+  }
+  let sub_rows : Array[base_codec::Json] = []
+  for i in 0..<20 {
+    sub_rows.push(com_sub_row(i, "运行中子会话 " + i.to_string(), now, false))
+  }
+  let all_rows : Array[base_codec::Json] = [com_parent_row(opened_list, 1, "初始消息", now)]
+  for r in sub_rows {
+    all_rows.push(r)
+  }
+  for i in 20..<60 {
+    all_rows.push(com_sub_row(i, "归档子会话 " + i.to_string(), now, true))
+  }
+  match core.events.apply_snapshot(base_codec::json_arr(all_rows)) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("apply_snapshot failed: " + e.to_string())
+  }
+  let parent_thread = base_codec::json_obj([
+    ("id", base_codec::json_int(7)),
+    ("surface", base_codec::json_str("ember")),
+    ("channel", base_codec::json_str("EMBER")),
+    ("threadTs", base_codec::json_str("7.0")),
+    ("title", base_codec::json_str("主控会话")),
+    ("home", base_codec::json_str("parent-0")),
+    ("createdAt", base_codec::json_int64(now - 10L)),
+    ("last", base_codec::json_int(1)),
+  ])
+  let _ = sql::Burst::new(core.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    put_thread_in_burst(b, st, parent_thread, None)
+  })
+  let _ = core.events.apply_thread_entries(7, base_codec::json_obj([
+    ("last", base_codec::json_int(1)),
+    ("entries", base_codec::json_arr([com_msg_entry(1, "第一句", now)])),
+  ]))
+  (rt, sim, core, opened_list, sub_rows)
+}
+
+test "chat_opened_memoized_across_parent_streaming_and_row_updates" {
+  let (_, sim, core, opened_list, sub_rows) = com_setup()
+  let st = "ws/a"
+  let st2 = "ws/b"
+  let now = 1_790_000_000_000L
+  let first_view = com_answer_chat(core, st, "zh")
+  let first_opened_j = match base_codec::json_get(first_view, "opened") {
+    Some(v) => v
+    None => panic("missing opened in initial chat view")
+  }
+  let first_opened = match first_opened_j {
+    base_codec::Json::Arr(xs) => xs
+    _ => panic("opened must be array")
+  }
+  com_must(first_opened.length() == 60, "expected 60 opened chats, got " + first_opened.length().to_string())
+  let init_named = com_count_sql(sim, store::sql_chat_named_many())
+  let init_moved = com_count_sql(sim, "WITH RECURSIVE opened_path(")
+  com_must(init_named >= 1, "initial open runs chat_named_many")
+  com_must(init_moved >= 1, "initial open runs moved_stations_for")
+
+  // 1) Parent chat streams 10 new messages AND updates parent row (`last`/`lastActiveAt`)
+  //    with structurally identical `opened`: `#opened` must do 0 SQLite work (`chat_named_many`,
+  //    `moved_stations_for`), 0 `chat.opened` spent ms, and preserve exact reference.
+  let fake_now = [1000L]
+  core.set_spent_clock(Some(fn() -> Int64 {
+    fake_now[0] += 5L
+    fake_now[0]
+  }))
+  let spent_before = core.spent_part_ms("chat.opened")
+  for k in 2..<12 {
+    let at = now + k.to_int64() * 100L
+    let _ = core.events.apply_thread_entries(7, base_codec::json_obj([
+      ("last", base_codec::json_int(k)),
+      ("entries", base_codec::json_arr([com_msg_entry(k, "流式消息 " + k.to_string(), at)])),
+    ]))
+    match core.events.apply_snapshot(base_codec::json_arr([com_parent_row(opened_list, k, "流式消息 " + k.to_string(), at)])) {
+      sql::SqlResult::Ok(_) => ()
+      sql::SqlResult::Err(e) => panic("stream parent snapshot failed: " + e.to_string())
+    }
+    let streamed_view = com_answer_chat(core, st, "zh")
+    let streamed_opened_j = match base_codec::json_get(streamed_view, "opened") {
+      Some(v) => v
+      None => panic("missing opened after stream step " + k.to_string())
+    }
+    com_must(physical_equal(streamed_opened_j, first_opened_j), "unchanged opened list preserves exact array reference at step " + k.to_string())
+  }
+  let after_named = com_count_sql(sim, store::sql_chat_named_many())
+  let after_moved = com_count_sql(sim, "WITH RECURSIVE opened_path(")
+  let spent_after = core.spent_part_ms("chat.opened")
+  com_must(after_named == init_named, "streaming parent messages and parent row metadata must not re-run chat_named_many: init=" + init_named.to_string() + " after=" + after_named.to_string())
+  com_must(after_moved == init_moved, "streaming parent messages and parent row metadata must not re-run moved_stations_for: init=" + init_moved.to_string() + " after=" + after_moved.to_string())
+  com_must(spent_after == spent_before, "cached #opened hit must not record recomputation time: before=" + spent_before.to_string() + " after=" + spent_after.to_string())
+
+  // 2) Mutating a sub-chat's title MUST invalidate and recompute `#opened` once.
+  sub_rows[0] = com_sub_row(0, "改名后的子会话 0", now + 2000L, false)
+  let _ = core.events.apply_snapshot(base_codec::json_arr([sub_rows[0]]))
+  let after_rename = com_answer_chat(core, st, "zh")
+  let rename_opened = match base_codec::json_get(after_rename, "opened") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => panic("missing opened after rename")
+  }
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == init_named + 1, "sub-chat title change must recompute #opened once")
+  com_must(core.spent_part_ms("chat.opened") > spent_before, "recompute records chat.opened spent time")
+  match com_opened_find(rename_opened, "sub-0") {
+    Some(item) => com_must(j_str(item, "title") == "改名后的子会话 0", "sub-0 title updated: " + j_str(item, "title"))
+    None => panic("sub-0 missing")
+  }
+
+  // 3) Moving a sub-chat to another station (`put_moved`) MUST invalidate and follow `moved_stations_for`.
+  let _ = store::put_moved(
+    core.db,
+    st,
+    "sub-1",
+    Some(store::MovedTo::{ station: st2, thread: Some(101), there: Some(501), at: Some(now), came: false }),
+  )
+  let after_move = com_answer_chat(core, st, "zh")
+  let move_opened = match base_codec::json_get(after_move, "opened") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => panic("missing opened after move")
+  }
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == init_named + 2, "sub-chat move must recompute #opened once")
+  match com_opened_find(move_opened, "sub-1") {
+    Some(item) => com_must(j_str(item, "station") == st2, "sub-1 moved to ws/b: " + j_str(item, "station"))
+    None => panic("sub-1 missing after move")
+  }
+
+  // 4) Language change MUST invalidate `#opened` so localized archived notes update.
+  let spent_before_lang = core.spent_part_ms("chat.opened")
+  let after_lang = com_answer_chat(core, st, "en")
+  let lang_opened = match base_codec::json_get(after_lang, "opened") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => panic("missing opened after language change")
+  }
+  com_must(core.spent_part_ms("chat.opened") > spent_before_lang, "language change must recompute #opened")
+  match com_opened_find(lang_opened, "sub-20") {
+    Some(item) => com_must(j_str(item, "note") == i18n::tr("en", "core-views.search.archived"), "archived note localized to en: " + j_str(item, "note"))
+    None => panic("sub-20 missing after lang change")
+  }
+  core.set_spent_clock(None)
+}
+
+test "chat_opened_memo_strict_invalidation_brand_workspace_archived_auth_drop_switch_and_lru" {
+  let (rt, sim, core, opened_list, _) = com_setup()
+  let st = "ws/a"
+  let now = 1_790_000_000_000L
+  let parent = com_parent_row(opened_list, 1, "初始消息", now)
+
+  // Direct `chat_opened(..., draw=None)` path (e.g. session-only chat / `#agentChat`):
+  // caches across repeated calls, invalidates on lang, brand, workspace stations, archived row, auth, drop, switch.
+  let first = core.chat_opened(st, parent, "zh")
+  com_must(first.length() == 60, "60 opened")
+  let named0 = com_count_sql(sim, store::sql_chat_named_many())
+  let second = core.chat_opened(st, parent, "zh")
+  com_must(physical_equal(second, first), "direct chat_opened cache hit preserves exact array reference")
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == named0, "direct chat_opened hit runs 0 chat_named_many")
+
+  // Brand change invalidates cache key.
+  core.set_cloud_origin("https://monoid.zone")
+  let after_brand = core.chat_opened(st, parent, "zh")
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == named0 + 1, "brand change recomputes #opened once")
+  com_must(after_brand.length() == 60, "brand recompute returns 60 items")
+
+  // Workspace station rename invalidates via `workspace_table_gen`.
+  let _ = store::upsert_workspace(
+    core.db,
+    "ws",
+    "{\"id\":\"ws\",\"name\":\"WS\",\"rev\":2,\"role\":\"owner\",\"members\":[],\"stations\":[{\"id\":\"a\",\"name\":\"Station Alpha\"},{\"id\":\"b\",\"name\":\"Station B\"}]}",
+    confirmed=Some(2000L),
+  )
+  let after_ws = core.chat_opened(st, parent, "zh")
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == named0 + 2, "workspace change recomputes #opened once")
+  match com_opened_find(after_ws, "sub-0") {
+    Some(item) => com_must(j_str(item, "stationName") == "Station Alpha", "updated station name: " + j_str(item, "stationName"))
+    None => panic("sub-0 missing after workspace update")
+  }
+
+  // Archived sub-chat update via StationEvents sets `archived_touched = true` -> fail-closed recompute!
+  let _ = core.events.apply_snapshot(base_codec::json_arr([
+    com_sub_row(20, "改名归档子会话 20", now + 5000L, true),
+  ]))
+  let after_arch = core.chat_opened(st, parent, "zh")
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == named0 + 3, "archived sub-chat edit recomputes #opened once")
+  match com_opened_find(after_arch, "sub-20") {
+    Some(item) => com_must(j_str(item, "title") == "改名归档子会话 20", "archived title updated: " + j_str(item, "title"))
+    None => panic("sub-20 missing after archive rename")
+  }
+
+  // Auth downgrade (`PendingAuthConfirm` on workspace) invalidates immediately!
+  let next_ag = (core.auth.workspace_auth_gen("ws") + 1).to_int64()
+  let _ = core.membership.install_pending_auth_confirm("ws", next_ag, 2L)
+  let _ = core.auth.bump_workspace("ws")
+  let after_downgrade = core.chat_opened(st, parent, "zh")
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == named0 + 4, "auth downgrade invalidates #opened immediately")
+  match com_opened_find(after_downgrade, "sub-0") {
+    Some(item) => com_must(base_codec::json_get(item, "stationName").is_none(), "unconfirmed chats key hides stationName")
+    None => panic("sub-0 missing after downgrade")
+  }
+  core.membership.clear_pending_auth_confirm("ws")
+
+  // LRU cap stays bounded at OPENED_KEPT_MAX (16).
+  for n in 0..<20 {
+    let row_n = base_codec::json_obj([
+      ("opened", base_codec::json_arr([
+        base_codec::json_obj([
+          ("station", base_codec::json_str("a")),
+          ("session", base_codec::json_str("sub-" + n.to_string())),
+        ]),
+      ])),
+    ])
+    let _ = core.chat_opened(st, row_n, "zh")
+  }
+  com_must(core.opened_kept.entries.length() <= OPENED_KEPT_MAX, "LRU cap holds at 16, got " + core.opened_kept.entries.length().to_string())
+  com_must(core.opened_kept.order.length() == core.opened_kept.entries.length(), "LRU order matches entries")
+
+  // Workspace drop purges all entries for `ws`.
+  com_must(core.opened_kept.entries.length() > 0, "cache populated before workspace drop")
+  let _ = core.drop_workspace("ws")
+  com_must(core.opened_kept.entries.length() == 0 && core.opened_kept.order.length() == 0, "drop_workspace purges opened_kept entries for ws")
+
+  // Account switch clears `opened_kept` completely.
+  let _ = core.membership.bind_station("ws2", "ws2/a")
+  let ws2_row = base_codec::json_obj([
+    ("opened", base_codec::json_arr([
+      base_codec::json_obj([("station", base_codec::json_str("a")), ("session", base_codec::json_str("x"))]),
+    ])),
+  ])
+  let _ = core.chat_opened("ws2/a", ws2_row, "zh")
+  com_must(core.opened_kept.entries.length() == 1, "cache populated before account switch")
+  let bob_sim = SimAccountDb::new(rt)
+  let bob_db = match sql::Sql::open(bob_sim.sh, "acct-bob-opened") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("bob db open failed")
+  }
+  match core.switch_account_db(bob_db, "u-bob") {
+    Ok(_) => ()
+    Err(e) => panic("switch_account_db failed: " + e)
+  }
+  com_must(core.opened_kept.entries.length() == 0 && core.opened_kept.order.length() == 0, "switch_account_db clears opened_kept")
+}
+
+test "chat_opened_memo_workspace_auth_gate_hides_and_revalidates_station_name" {
+  let (_, _, core, opened_list, _) = com_setup()
+  let st = "ws/a"
+  let now = 1_790_000_000_000L
+  let parent = com_parent_row(opened_list, 1, "初始消息", now)
+
+  // `chats:ws/a` is preconfirmed while `workspace:ws` is still unconfirmed:
+  // stationName MUST be hidden (must not leak workspace record before confirmation).
+  let next_ag = (core.auth.workspace_auth_gen("ws") + 1).to_int64()
+  let _ = core.membership.install_pending_auth_confirm("ws", next_ag, 2L, preconfirm_keys=["chats:ws/a"])
+  let _ = core.auth.bump_workspace("ws")
+  com_must(core.can_read_station_key(st, "chats:ws/a"), "setup: chats:ws/a confirmed")
+  com_must(!core.can_read_confirmed_key("ws", "workspace:ws"), "setup: workspace:ws unconfirmed")
+
+  let unconfirmed = core.chat_opened(st, parent, "zh")
+  match com_opened_find(unconfirmed, "sub-0") {
+    Some(item) => com_must(base_codec::json_get(item, "stationName").is_none(), "unconfirmed workspace:ws must hide stationName")
+    None => panic("sub-0 missing while workspace:ws unconfirmed")
+  }
+
+  // Confirming `workspace:ws` later MUST invalidate the cached entry and reveal `Station A`.
+  let gen = core.auth.workspace_auth_gen("ws").to_int64()
+  com_must(core.membership.confirm_cloud_auth_key("ws", "workspace:ws", gen, captured_cred_epoch=2L), "confirm workspace:ws key")
+  let confirmed = core.chat_opened(st, parent, "zh")
+  match com_opened_find(confirmed, "sub-0") {
+    Some(item) => com_must(j_str(item, "stationName") == "Station A", "confirmed workspace:ws must show Station A: " + j_str(item, "stationName"))
+    None => panic("sub-0 missing after workspace:ws confirmed")
+  }
+}
+
+test "chat_opened_memo_child_insert_same_burst_edit_and_removal" {
+  let (_, _, core, _, _) = com_setup()
+  let st = "ws/a"
+  let now = 1_790_000_000_000L
+  let opened : Array[base_codec::Json] = [
+    base_codec::json_obj([("station", base_codec::json_str("a")), ("session", base_codec::json_str("sub-0")), ("title", base_codec::json_str("raw 0"))]),
+    base_codec::json_obj([("station", base_codec::json_str("a")), ("session", base_codec::json_str("sub-1")), ("title", base_codec::json_str("raw 1"))]),
+    base_codec::json_obj([("station", base_codec::json_str("a")), ("session", base_codec::json_str("sub-99")), ("title", base_codec::json_str("raw 99"))]),
+  ]
+  let parent = com_parent_row(opened, 1, "m1", now)
+
+  // 1) Child with no row initially falls back to raw title; inserting its row invalidates cache.
+  let first = core.chat_opened(st, parent, "zh")
+  match com_opened_find(first, "sub-99") {
+    Some(item) => com_must(j_str(item, "title") == "raw 99", "before insert raw 99: " + j_str(item, "title"))
+    None => panic("sub-99 missing")
+  }
+  let _ = core.events.apply_snapshot(base_codec::json_arr([com_sub_row(99, "row 99", now + 500L, false)]))
+  let after_insert = core.chat_opened(st, parent, "zh")
+  match com_opened_find(after_insert, "sub-99") {
+    Some(item) => com_must(j_str(item, "title") == "row 99", "after insert row 99: " + j_str(item, "title"))
+    None => panic("sub-99 missing after insert")
+  }
+
+  // 2) Child edit arriving in the same burst as a parent row update invalidates cache.
+  let parent2 = com_parent_row(opened, 2, "m2", now + 900L)
+  let _ = core.events.apply_snapshot(base_codec::json_arr([parent2, com_sub_row(1, "row 1 burst", now + 900L, false)]))
+  let after_burst = core.chat_opened(st, parent2, "zh")
+  match com_opened_find(after_burst, "sub-1") {
+    Some(item) => com_must(j_str(item, "title") == "row 1 burst", "same-burst edit title: " + j_str(item, "title"))
+    None => panic("sub-1 missing after same-burst edit")
+  }
+
+  // 3) Child row removed via SSE session-removed invalidates cache and falls back to raw title.
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: None, name: "session-removed", data: "{\"key\":\"sub-0\"}" }])
+  let after_removed = core.chat_opened(st, parent2, "zh")
+  match com_opened_find(after_removed, "sub-0") {
+    Some(item) => com_must(j_str(item, "title") == "raw 0", "removed child falls back to raw 0: " + j_str(item, "title"))
+    None => panic("sub-0 missing after removal")
+  }
+}
+
+test "chat_opened_memo_sql_failure_resets_draw_opened_cache_id" {
+  let (_, sim, core, _, _) = com_setup()
+  let st = "ws/a"
+  let now = 1_790_000_000_000L
+  let draw = DrawReads::new()
+  let row_a = com_parent_row([
+    base_codec::json_obj([("station", base_codec::json_str("a")), ("session", base_codec::json_str("sub-0"))]),
+  ], 1, "a", now)
+  let row_b = com_parent_row([
+    base_codec::json_obj([("station", base_codec::json_str("a")), ("session", base_codec::json_str("sub-1"))]),
+  ], 1, "b", now)
+
+  // Warm `row_a` through `draw`: populates `opened_kept` and records a non-zero `opened_cache_id`.
+  let first_a = core.chat_opened(st, row_a, "zh", draw=Some(draw))
+  com_must(first_a.length() == 1, "row_a returns 1 item")
+  let id_a = draw.opened_cache_id
+  com_must(id_a > 0L, "draw.opened_cache_id set on cached success")
+  let entries_before = core.opened_kept.entries.length()
+
+  // Inject a SQL read failure on `row_b`: must NOT cache `row_b` and MUST reset `draw.opened_cache_id` to 0L.
+  sim.fail_sql_contains = store::sql_chat_named_many()
+  let _ = core.chat_opened(st, row_b, "zh", draw=Some(draw))
+  sim.fail_sql_contains = ""
+  com_must(draw.opened_cache_id == 0L, "SQL error must reset draw.opened_cache_id to 0L")
+  com_must(core.opened_kept.entries.length() == entries_before, "SQL error must not insert failed entry into opened_kept")
+
+  // Re-reading `row_a` hits the cache and cleanly resyncs `draw.opened` + `draw.opened_cache_id`.
+  let second_a = core.chat_opened(st, row_a, "zh", draw=Some(draw))
+  com_must(physical_equal(second_a, first_a), "row_a cache hit preserved after row_b failure")
+  com_must(draw.opened_cache_id == id_a, "row_a cache hit restores draw.opened_cache_id")
+  com_must(draw.opened.contains("ws/a\u{1}sub-0") && !draw.opened.contains("ws/a\u{1}sub-1"), "draw.opened synced cleanly to row_a targets")
+}
+
+test "chat_opened_memo_incremental_patch_queries_only_dirty_subchat_with_zero_moved_or_workspace_sql" {
+  let (_, sim, core, _, _) = com_setup()
+  let st = "ws/a"
+  let now = 1_790_000_000_000L
+  let draw = DrawReads::new()
+  let opened : Array[base_codec::Json] = []
+  for i in 0..<60 {
+    opened.push(base_codec::json_obj([
+      ("station", base_codec::json_str("a")),
+      ("session", base_codec::json_str("sub-" + i.to_string())),
+      ("title", base_codec::json_str("子会话 " + i.to_string())),
+      ("led", base_codec::json_bool(true)),
+    ]))
+  }
+  let parent = com_parent_row(opened, 1, "m1", now)
+
+  let first = core.chat_opened(st, parent, "zh", draw=Some(draw))
+  com_must(first.length() == 60, "initial opened length == 60")
+  let untouched_active = match com_opened_find(first, "sub-1") {
+    Some(x) => x
+    None => panic("sub-1 missing")
+  }
+  let untouched_archived = match com_opened_find(first, "sub-20") {
+    Some(x) => x
+    None => panic("sub-20 missing")
+  }
+
+  // Update only sub-2 (starts idle at rank 3 -> becomes running at rank 2, plus updated title) in a tracked burst.
+  let updated_sub2 = base_codec::json_obj([
+    ("id", base_codec::json_str("sub-2")),
+    ("session", base_codec::json_str("sub-2")),
+    ("thread", base_codec::json_int(102)),
+    ("title", base_codec::json_str("运行中的子会话 2")),
+    ("lastActiveAt", base_codec::json_int64(now + 5_000L)),
+    ("mine", base_codec::json_bool(true)),
+    ("agents", base_codec::json_arr([com_agent("sub-2", true)])),
+  ])
+  let _ = core.events.apply_snapshot(base_codec::json_arr([updated_sub2]))
+
+  // Verify `opened_chats_committed` marked ONLY the 1 touched sub-chat dirty (not all 60).
+  let mut checked_dirty = false
+  for okey in core.opened_kept.entries.keys() {
+    match core.opened_kept.entries.get(okey) {
+      Some(entry) => {
+        checked_dirty = true
+        com_must(entry.dirty_targets.length() == 1 && entry.dirty_targets.contains("ws/a\u{1}sub-2"),
+          "expected exactly 1 dirty target ws/a\\x01sub-2, got " + entry.dirty_targets.length().to_string())
+      }
+      None => ()
+    }
+  }
+  com_must(checked_dirty, "expected warmed entry in opened_kept")
+
+  let moved_before = com_count_sql(sim, "FROM moved")
+  let ws_before = com_count_sql(sim, "FROM workspace")
+  let named_before = com_count_sql(sim, store::sql_chat_named_many())
+
+  let after = core.chat_opened(st, parent, "zh", draw=Some(draw))
+  com_must(after.length() == 60, "patched opened length == 60")
+  // Both sub-2 (idx 2) and sub-0 (idx 0) are rank 2; descending idx puts sub-2 first.
+  com_must(j_str(after[0], "session") == "sub-2", "running sub-2 promoted to rank 2 head: " + j_str(after[0], "session"))
+  com_must(j_str(after[0], "title") == "运行中的子会话 2", "patched sub-2 title updated")
+  com_must(j_str(after[0], "mark") == "run", "patched sub-2 mark == run")
+  com_must(j_str(after[1], "session") == "sub-0", "running sub-0 follows sub-2 in rank 2: " + j_str(after[1], "session"))
+  com_must(com_count_sql(sim, "FROM moved") == moved_before, "incremental patch must run 0 moved SQL queries")
+  com_must(com_count_sql(sim, "FROM workspace") == ws_before, "incremental patch must run 0 workspace SQL queries")
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == named_before + 1, "incremental patch runs exactly 1 targeted chat_named_many query")
+  match com_opened_find(after, "sub-1") {
+    Some(x) => com_must(physical_equal(x, untouched_active), "untouched active item preserves exact Json ref")
+    None => panic("sub-1 missing after patch")
+  }
+  match com_opened_find(after, "sub-20") {
+    Some(x) => com_must(physical_equal(x, untouched_archived), "untouched archived item preserves exact Json ref")
+    None => panic("sub-20 missing after patch")
+  }
+
+  // Subsequent read with no changes hits 0-SQL fast path and preserves exact array reference.
+  let named_after = com_count_sql(sim, store::sql_chat_named_many())
+  let again = core.chat_opened(st, parent, "zh", draw=Some(draw))
+  com_must(physical_equal(again, after), "post-patch read preserves exact array ref")
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == named_after, "post-patch read runs 0 SQL")
+
+  // Incremental SQL failure marks entry dirty, resets draw.opened_cache_id, and recovers cleanly on retry.
+  let _ = core.events.apply_snapshot(base_codec::json_arr([com_sub_row(1, "改名子会话 1", now + 6_000L, false)]))
+  sim.fail_sql_contains = store::sql_chat_named_many()
+  let _ = core.chat_opened(st, parent, "zh", draw=Some(draw))
+  sim.fail_sql_contains = ""
+  com_must(draw.opened_cache_id == 0L, "incremental SQL failure resets draw.opened_cache_id")
+  let recovered = core.chat_opened(st, parent, "zh", draw=Some(draw))
+  match com_opened_find(recovered, "sub-1") {
+    Some(x) => com_must(j_str(x, "title") == "改名子会话 1", "recovery after SQL failure reflects sub-1 rename")
+    None => panic("sub-1 missing after recovery")
+  }
+}
+
+test "chat_opened_memo_subchat_snapshot_refreshes_open_parent_page_subscription" {
+  let (_, _, core, _, _) = com_setup()
+  let st = "ws/a"
+  let now = 1_790_000_000_000L
+  let _ = com_answer_chat(core, st, "zh")
+  let pk = chat_page_key(st, 7)
+  let page = match core.chat_pages.get(pk) {
+    Some(p) => p
+    None => panic("no parent page")
+  }
+  com_must(page.draw.opened.contains("ws/a\u{1}sub-2"), "parent page draws sub-2")
+  core.pending_chats_changed_scopes.clear()
+  // Production row shape: opener carries {session, title, led} without parent thread id.
+  let row = base_codec::json_obj([
+    ("id", base_codec::json_str("sub-2")),
+    ("session", base_codec::json_str("sub-2")),
+    ("thread", base_codec::json_int(102)),
+    ("title", base_codec::json_str("renamed sub-2")),
+    ("lastActiveAt", base_codec::json_int64(now + 5_000L)),
+    ("opener", base_codec::json_obj([
+      ("session", base_codec::json_str("parent-0")),
+      ("title", base_codec::json_str("主控会话")),
+      ("led", base_codec::json_bool(true)),
+    ])),
+    ("agents", base_codec::json_arr([com_agent("sub-2", true)])),
+  ])
+  let _ = core.events.apply_snapshot(base_codec::json_arr([row]))
+  com_must(core.pending_chats_changed_scopes.length() > 0, "a changed scope was staged")
+  let sc = core.pending_chats_changed_scopes[core.pending_chats_changed_scopes.length() - 1].1
+  let topic = protocol::Topic::{
+    name: "chat",
+    params: [("station", base_codec::json_str(st)), ("thread", base_codec::json_int(7))],
+  }
+  let sid = 1L
+  core.chat_sub_targets.set(sid, (st, Some(7)))
+  com_must(sc.drawn_pages.contains(pk), "same-station sub-chat update must include parent page in drawn_pages")
+  com_must(
+    core.chat_sub_matches_changed_scope(sid, topic, sc),
+    "open parent chat subscription must refresh on same-station sub-chat update",
+  )
+}
+
+test "chat_opened_memo_cross_station_subchat_snapshot_refreshes_open_parent_page_subscription" {
+  let (rt, _, core, _, _) = com_setup()
+  let st_a = "ws/a"
+  let st_b = "ws/b"
+  let now = 1_790_000_000_000L
+  core.attach_station_transport(st_b, SimStation::new(rt).transport(), workspace="ws")
+  let ev_b = match core.station_events(st_b) {
+    Some(ev) => ev
+    None => panic("no station_events for ws/b")
+  }
+  let _ = core.events.apply_snapshot(base_codec::json_arr([
+    base_codec::json_obj([
+      ("id", base_codec::json_str("parent-0")),
+      ("session", base_codec::json_str("parent-0")),
+      ("thread", base_codec::json_int(7)),
+      ("title", base_codec::json_str("主控会话")),
+      ("lastActiveAt", base_codec::json_int64(now + 1_000L)),
+      ("opened", base_codec::json_arr([
+        base_codec::json_obj([
+          ("station", base_codec::json_str("b")),
+          ("session", base_codec::json_str("sub-remote")),
+          ("title", base_codec::json_str("远端初始标题")),
+          ("led", base_codec::json_bool(true)),
+        ]),
+      ])),
+    ]),
+  ]))
+  let _ = ev_b.apply_snapshot(base_codec::json_arr([
+    base_codec::json_obj([
+      ("id", base_codec::json_str("sub-remote")),
+      ("session", base_codec::json_str("sub-remote")),
+      ("thread", base_codec::json_int(301)),
+      ("title", base_codec::json_str("远端子会话")),
+      ("lastActiveAt", base_codec::json_int64(now)),
+      ("agents", base_codec::json_arr([com_agent("sub-remote", false)])),
+    ]),
+  ]))
+  let _ = com_answer_chat(core, st_a, "zh")
+  let pk = chat_page_key(st_a, 7)
+  let page = match core.chat_pages.get(pk) {
+    Some(p) => p
+    None => panic("no parent page")
+  }
+  com_must(page.draw.opened.contains("ws/b\u{1}sub-remote"), "parent page on ws/a draws sub-remote on ws/b")
+  core.pending_chats_changed_scopes.clear()
+  let _ = ev_b.apply_snapshot(base_codec::json_arr([
+    base_codec::json_obj([
+      ("id", base_codec::json_str("sub-remote")),
+      ("session", base_codec::json_str("sub-remote")),
+      ("thread", base_codec::json_int(301)),
+      ("title", base_codec::json_str("远端子会话运行中")),
+      ("lastActiveAt", base_codec::json_int64(now + 9_000L)),
+      ("agents", base_codec::json_arr([com_agent("sub-remote", true)])),
+    ]),
+  ]))
+  com_must(core.pending_chats_changed_scopes.length() > 0, "cross-station changed scope was staged")
+  let sc = core.pending_chats_changed_scopes[core.pending_chats_changed_scopes.length() - 1].1
+  let topic = protocol::Topic::{
+    name: "chat",
+    params: [("station", base_codec::json_str(st_a)), ("thread", base_codec::json_int(7))],
+  }
+  let sid = 2L
+  core.chat_sub_targets.set(sid, (st_a, Some(7)))
+  com_must(sc.drawn_pages.contains(pk), "cross-station sub-chat update must include ws/a parent page in drawn_pages")
+  com_must(
+    core.chat_sub_matches_changed_scope(sid, topic, sc),
+    "open ws/a parent chat subscription must refresh on ws/b sub-chat update",
+  )
+}
+
+test "chat_opened_memo_append_growth_queries_only_new_tail_and_matches_cold_rebuild" {
+  let (_, sim, core, _, _) = com_setup()
+  let st = "ws/a"
+  let now = 1_790_000_000_000L
+  let draw = DrawReads::new()
+  let opened : Array[base_codec::Json] = []
+  for i in 0..<60 {
+    opened.push(base_codec::json_obj([
+      ("station", base_codec::json_str("a")),
+      ("session", base_codec::json_str("sub-" + i.to_string())),
+      ("title", base_codec::json_str("子会话 " + i.to_string())),
+      ("led", base_codec::json_bool(true)),
+    ]))
+  }
+  let parent = com_parent_row(opened, 1, "m1", now)
+  let first = core.chat_opened(st, parent, "zh", draw=Some(draw))
+  com_must(first.length() == 60, "initial opened length == 60")
+  let kept_active = match com_opened_find(first, "sub-1") { Some(x) => x; None => panic("sub-1 missing") }
+  let kept_archived = match com_opened_find(first, "sub-20") { Some(x) => x; None => panic("sub-20 missing") }
+
+  // Append 1 new running active sub-chat (60 -> 61) and commit its row.
+  let new_sub = base_codec::json_obj([
+    ("id", base_codec::json_str("sub-60")),
+    ("session", base_codec::json_str("sub-60")),
+    ("thread", base_codec::json_int(160)),
+    ("title", base_codec::json_str("新增子会话 60")),
+    ("agents", base_codec::json_arr([com_agent("sub-60", true)])),
+    ("unread", base_codec::json_bool(false)),
+    ("mine", base_codec::json_bool(false)),
+    ("lastActiveAt", base_codec::json_int64(now + 5_000L)),
+  ])
+  let _ = core.events.apply_snapshot(base_codec::json_arr([new_sub]))
+  let grown_opened = opened.copy()
+  grown_opened.push(base_codec::json_obj([
+    ("station", base_codec::json_str("a")),
+    ("session", base_codec::json_str("sub-60")),
+    ("title", base_codec::json_str("子会话 60")),
+    ("led", base_codec::json_bool(true)),
+  ]))
+  let parent2 = com_parent_row(grown_opened, 2, "m2", now + 5_000L)
+
+  let ws_before = com_count_sql(sim, "FROM workspace")
+  let named_before = com_count_sql(sim, store::sql_chat_named_many())
+  let after = core.chat_opened(st, parent2, "zh", draw=Some(draw))
+  com_must(after.length() == 61, "grown opened length == 61")
+  com_must(com_count_sql(sim, "FROM workspace") == ws_before, "append growth on known station runs 0 workspace SQL")
+  com_must(com_count_sql(sim, store::sql_chat_named_many()) == named_before + 1, "append growth runs 1 targeted chat_named_many")
+  match com_opened_find(after, "sub-60") {
+    Some(x) => com_must(j_str(x, "title") == "新增子会话 60" && j_str(x, "mark") == "run", "new tail sub-60 hydrated")
+    None => panic("sub-60 missing after append")
+  }
+  match com_opened_find(after, "sub-1") {
+    Some(x) => com_must(physical_equal(x, kept_active), "untouched active sub-1 preserves exact Json ref across append")
+    None => panic("sub-1 missing after append")
+  }
+  match com_opened_find(after, "sub-20") {
+    Some(x) => com_must(physical_equal(x, kept_archived), "untouched archived sub-20 preserves exact Json ref across append")
+    None => panic("sub-20 missing after append")
+  }
+  // Verify exact parity against a cold rebuild.
+  core.opened_kept.clear()
+  let cold = core.chat_opened(st, parent2, "zh")
+  com_must(protocol::json_equal(base_codec::json_arr(after), base_codec::json_arr(cold)), "append fast-path matches cold rebuild byte-for-byte")
+}

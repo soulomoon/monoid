@@ -1,0 +1,473 @@
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "host_runtime"
+import "locate"
+import "sql_db"
+import "station_sys"
+import "transcript_io"
+
+// Left runtime session transcript packing, carried-on subagent prefix deletion, and
+// Claude temporary directory cleanup (`station/src/sessions/cold.ts`: `packLeft`,
+// `carriedOn`, `dropTmp`, `dropLeftTmp`, `legacyClaudeTmp`).
+
+let LEFT_PACK_AFTER_MS : Int64 = 1800000L
+let LEFT_TMP_AFTER_MS : Int64 = 7200000L
+let LEFT_UNPACK_CHECKED_PER_CALL : Int = 4
+let NOT_CARRIED_MOST : Int = 4096
+
+fn al_basename(path : String) -> String {
+  let s = slashed(path)
+  let slash = last_at(s, 47)
+  if slash < 0 { s } else { s.slice(slash + 1, s.length()) }
+}
+
+fn al_is_uuid(s : String) -> Bool {
+  if s.length() != 36 { return false }
+  for i in 0..<36 {
+    let c = s.code_unit_at(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != 45 { return false }
+    } else {
+      let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+      if !ok { return false }
+    }
+  }
+  true
+}
+
+fn al_remove_tree_best_effort(path : String) -> Int64 {
+  match lstat_fields(path) {
+    None => 0L
+    Some(f) => {
+      if f[0] == "dir" {
+        let mut freed = 0L
+        match station_sys::read_dir(path) {
+          Some(names) => {
+            for name in names {
+              freed += al_remove_tree_best_effort(path + "/" + name)
+            }
+          }
+          None => ()
+        }
+        let _ = station_sys::rmdir(path)
+        freed
+      } else {
+        let sz = base_codec::parse_int64_str(if f.length() > 1 { f[1] } else { "0" }).unwrap_or(0L)
+        if station_sys::unlink(path) { sz } else { 0L }
+      }
+    }
+  }
+}
+
+fn claude_tmp_dirs(workspace : String, project : String, id : Option[String], tmp_base : String = "/tmp") -> Array[String] {
+  if station_sys::os_name() == "win32" { return [] }
+  let own = "claude-" + station_sys::getuid().to_string()
+  let room_tmp = parent_of(slashed(workspace)) + "/tmp"
+  let out : Array[String] = []
+  for base in [room_tmp, tmp_base] {
+    match id {
+      Some(sid) => out.push(base + "/" + own + "/" + project + "/" + sid)
+      None => out.push(base + "/" + own + "/" + project)
+    }
+  }
+  out
+}
+
+fn legacy_claude_tmp_in(workspace : String, tmp_base : String = "/tmp") -> Option[String] {
+  if station_sys::os_name() == "win32" || al_basename(workspace) != "workspace" { return None }
+  match locate::claude_project(workspace) {
+    Some(project) => {
+      let dirs = claude_tmp_dirs(workspace, project, None, tmp_base=tmp_base)
+      if dirs.length() > 1 { Some(dirs[1]) } else { None }
+    }
+    None => None
+  }
+}
+
+pub fn drop_legacy_claude_tmp(workspace : String, cwd : String = "") -> Unit {
+  if cwd != "" { return }
+  match legacy_claude_tmp_in(workspace) {
+    Some(dir) => { let _ = al_remove_tree_best_effort(dir) }
+    None => ()
+  }
+}
+
+fn drop_session_tmp_in(workspace : String, tmp_base : String = "/tmp", cwd : String = "") -> Unit {
+  if cwd != "" || al_basename(workspace) != "workspace" { return }
+  let room_tmp = parent_of(slashed(workspace)) + "/tmp"
+  let _ = al_remove_tree_best_effort(room_tmp)
+  match legacy_claude_tmp_in(workspace, tmp_base=tmp_base) {
+    Some(dir) => { let _ = al_remove_tree_best_effort(dir) }
+    None => ()
+  }
+}
+
+fn drop_session_tmp(workspace : String, cwd : String = "") -> Unit {
+  drop_session_tmp_in(workspace, cwd=cwd)
+}
+
+fn carried_on(parent : String, id : String, current : Option[String], file : String) -> Option[String] {
+  let cur = match current { Some(c) if c != "" && c != id => c; _ => return None }
+  let want_dir = slashed(parent) + "/" + id + "/subagents"
+  if parent_of(slashed(file)) != want_dir { return None }
+  Some(slashed(parent) + "/" + cur + "/subagents/" + al_basename(file))
+}
+
+fn al_is_regular_file(path : String) -> Bool {
+  match lstat_fields(path) {
+    Some(f) => f[0] == "file"
+    None => false
+  }
+}
+
+let AL_COMPARE_CHUNK : Int64 = 1048576L
+
+// Stream-compare `prefix_path` against the start of `whole_path` in 1 MiB chunks
+// without loading either file completely into RAM. Returns `Some((is_prefix, prefix_size))`.
+fn al_files_prefix_stream(prefix_path : String, whole_path : String) -> Option[(Bool, Int64)] {
+  let pf = match station_sys::file_open_ro(prefix_path) { Ok(f) => f; Err(_) => return None }
+  let wf = match station_sys::file_open_ro(whole_path) {
+    Ok(f) => f
+    Err(_) => { let _ = pf.close(); return None }
+  }
+  let plen = pf.size
+  if wf.size < plen {
+    let _ = pf.close()
+    let _ = wf.close()
+    return Some((false, plen))
+  }
+  let mut off = 0L
+  let mut same = true
+  while off < plen {
+    let rem = plen - off
+    let take = if rem < AL_COMPARE_CHUNK { rem } else { AL_COMPARE_CHUNK }
+    let pb = match pf.pread(off, take) {
+      Ok(b) => b
+      Err(_) => { let _ = pf.close(); let _ = wf.close(); return None }
+    }
+    let wb = match wf.pread(off, take) {
+      Ok(b) => b
+      Err(_) => { let _ = pf.close(); let _ = wf.close(); return None }
+    }
+    if pb.length() == 0 || pb != wb {
+      same = false
+      break
+    }
+    off += pb.length().to_int64()
+  }
+  let _ = pf.close()
+  let _ = wf.close()
+  Some((same, plen))
+}
+
+// Check if `file` (plain) or `file.zst` (packed) is byte-for-byte the start of `whole`,
+// holding `<file>.archive-lock` throughout comparison and unlink and comparing in 1 MiB chunks.
+// Returns `(dropped_bytes, differs)`: never leaves `.comparing` temp files behind.
+fn drop_if_start_of(
+  t : host_runtime::CancelToken,
+  data : String,
+  file : String,
+  whole : String,
+  droppable : () -> Bool,
+) -> (Int64, Bool) {
+  if !droppable() || !al_is_regular_file(whole) { return (0L, false) }
+  let lock_path = with_extension(file, "jsonl.archive-lock")
+  let do_wait = fn(ms : Int) -> Bool {
+    if host_runtime::cancelled(t) { return false }
+    let ch : Channel[Bool] = Channel::new(1)
+    // timer: bounded retry interval while waiting on .jsonl.archive-lock
+    let _ = ch.recv_timeout(ms.to_int64())
+    !host_runtime::cancelled(t)
+  }
+  match seg_with_file_lock(t, lock_path, 30000, do_wait, fn() -> Result[(Int64, Bool), String] {
+    if !droppable() || !al_is_regular_file(whole) { return Ok((0L, false)) }
+    if al_is_regular_file(file) {
+      return match al_files_prefix_stream(file, whole) {
+        Some((true, plen)) => {
+          if !droppable() { return Ok((0L, false)) }
+          if station_sys::unlink(file) { Ok((plen, false)) } else { Ok((0L, false)) }
+        }
+        Some((false, _)) => Ok((0L, true))
+        None => Ok((0L, false))
+      }
+    }
+    let zst = file + ".zst"
+    if !al_is_regular_file(zst) { return Ok((0L, false)) }
+    let zst_sz = match lstat_fields(zst) {
+      Some(f) if f.length() > 1 => base_codec::parse_int64_str(f[1]).unwrap_or(0L)
+      _ => 0L
+    }
+    let comparing = with_extension(file, "jsonl.comparing-" + station_sys::random_hex(4).unwrap_or("0"))
+    let _ = station_sys::unlink(comparing)
+    if !host_native::acquire_shell(data + "/shell") { return Ok((0L, false)) }
+    let client = builders_core::ShellClient::new()
+    // sync: zstd.check `into` streams decompression directly to disk on the lock-held temp file
+    let dec = client.shell_call_wait(
+      "zstd.check",
+      base_codec::json_obj([("path", base_codec::json_str(zst)), ("into", base_codec::json_str(comparing))]),
+      None,
+    )
+    host_native::release_shell()
+    let cmp = match dec {
+      Ok(_) => al_files_prefix_stream(comparing, whole)
+      Err(_) => None
+    }
+    let _ = station_sys::unlink(comparing)
+    match cmp {
+      Some((true, _)) => {
+        if !droppable() { return Ok((0L, false)) }
+        if station_sys::unlink(zst) { Ok((zst_sz, false)) } else { Ok((0L, false)) }
+      }
+      Some((false, _)) => Ok((0L, true))
+      None => Ok((0L, false))
+    }
+  }) {
+    Ok(res) => res
+    Err(_) => (0L, false)
+  }
+}
+
+fn db_transcript_in_use(db : sql_db::Db, runtime : String, id : String, exclude_key : String) -> Bool {
+  match station_store::transcript_in_use(db, runtime, id, exclude_key) {
+    Ok(v) => v
+    Err(_) => true
+  }
+}
+
+fn db_transcript_referenced(db : sql_db::Db, runtime : String, id : String, exclude_key : String) -> Bool {
+  match db.first(
+    "SELECT 1 FROM sessions WHERE key != ? AND runtime = ? AND runtime_session_id = ? LIMIT 1",
+    [base_codec::json_str(exclude_key), base_codec::json_str(runtime), base_codec::json_str(id)],
+  ) {
+    Ok(Some(_)) => return true
+    Ok(None) => ()
+    Err(_) => return true
+  }
+  match db.first(
+    "SELECT 1 FROM runtime_sessions WHERE session_key != ? AND runtime = ? AND id = ? LIMIT 1",
+    [base_codec::json_str(exclude_key), base_codec::json_str(runtime), base_codec::json_str(id)],
+  ) {
+    Ok(Some(_)) => true
+    Ok(None) => false
+    Err(_) => true
+  }
+}
+
+fn db_left_at(db : sql_db::Db, key : String, id : String) -> Option[Int64] {
+  let row = match db.first(
+    "SELECT at FROM runtime_sessions WHERE session_key = ? AND id = ? LIMIT 1",
+    [base_codec::json_str(key), base_codec::json_str(id)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let at = match row.get("at") { Some(Num(n, _)) => n.to_int64(); _ => return None }
+  match db.first(
+    "SELECT MIN(at) AS next_at FROM runtime_sessions WHERE session_key = ? AND id != ? AND at > ?",
+    [base_codec::json_str(key), base_codec::json_str(id), base_codec::json_int64(at)],
+  ) {
+    Ok(Some(nr)) => match nr.get("next_at") {
+      Some(Num(n, _)) => Some(n.to_int64())
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn drop_left_tmp_in(db : sql_db::Db, key : String, id : String, now : Int64, tmp_base : String = "/tmp") -> Int64 {
+  if station_sys::os_name() == "win32" || !al_is_uuid(id) { return 0L }
+  let row = match db.first(
+    "SELECT workspace, cwd, archived_at, runtime_session_id FROM sessions WHERE key = ? LIMIT 1",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return 0L
+  }
+  let ws = match row.get("workspace") { Some(Str(s)) => s; _ => return 0L }
+  let has_cwd = match row.get("cwd") { Some(Str(s)) if s != "" => true; _ => false }
+  let archived = match row.get("archived_at") { Some(Num(_, _)) => true; _ => false }
+  let current = match row.get("runtime_session_id") { Some(Str(s)) => Some(s); _ => None }
+  if has_cwd || al_basename(ws) != "workspace" || archived || current == Some(id) { return 0L }
+  let src = match db.first(
+    "SELECT runtime FROM runtime_sessions WHERE session_key = ? AND id = ? LIMIT 1",
+    [base_codec::json_str(key), base_codec::json_str(id)],
+  ) {
+    Ok(Some(r)) => match r.get("runtime") { Some(Str(s)) => s; _ => return 0L }
+    _ => return 0L
+  }
+  if src != "claude" || db_transcript_in_use(db, "claude", id, key) { return 0L }
+  let left = match db_left_at(db, key, id) { Some(t) => t; None => return 0L }
+  if now - left < LEFT_TMP_AFTER_MS { return 0L }
+  let project = match locate::claude_project(ws) { Some(p) => p; None => return 0L }
+  let mut freed = 0L
+  for dir in claude_tmp_dirs(ws, project, Some(id), tmp_base=tmp_base) {
+    if stat(dir).kind == 1 {
+      freed += al_remove_tree_best_effort(dir)
+    }
+  }
+  freed
+}
+
+fn al_collect_jsonl_in(dir : String, out : Array[String]) -> Unit {
+  match station_sys::read_dir(dir) {
+    Some(names) => {
+      names.sort()
+      for name in names {
+        let p = dir + "/" + name
+        match lstat_fields(p) {
+          Some(f) if f[0] == "dir" => al_collect_jsonl_in(p, out)
+          Some(f) if f[0] == "file" => {
+            if name.ends_with(".jsonl") {
+              out.push(p)
+            } else if name.ends_with(".jsonl.zst") {
+              let plain = p.slice(0, p.length() - 4)
+              if !out.contains(plain) { out.push(plain) }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn pack_left_session(
+  t : host_runtime::CancelToken,
+  db : sql_db::Db,
+  data : String,
+  key : String,
+  id : String,
+  now : Int64,
+  not_carried : Map[String, Bool],
+  not_carried_order : Array[String],
+  left_path : String,
+) -> Result[Int64, String] {
+  let row = match db.first(
+    "SELECT archived_at, runtime_session_id FROM sessions WHERE key = ? LIMIT 1",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return Ok(0L)
+  }
+  let src_rt = match db.first(
+    "SELECT runtime FROM runtime_sessions WHERE session_key = ? AND id = ? LIMIT 1",
+    [base_codec::json_str(key), base_codec::json_str(id)],
+  ) {
+    Ok(Some(r)) => match r.get("runtime") { Some(Str(s)) => s; _ => return Ok(0L) }
+    _ => return Ok(0L)
+  }
+  if src_rt != "claude" && src_rt != "codex" { return Ok(0L) }
+  let left = fn() -> Bool {
+    match db.first("SELECT archived_at, runtime_session_id FROM sessions WHERE key = ? LIMIT 1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => {
+        let arch = match r.get("archived_at") { Some(Num(_, _)) => true; _ => false }
+        let cur = match r.get("runtime_session_id") { Some(Str(s)) => Some(s); _ => None }
+        !arch && cur != Some(id) && !db_transcript_in_use(db, src_rt, id, key)
+      }
+      _ => false
+    }
+  }
+  if !left() { return Ok(0L) }
+  let trusted = real(data).unwrap_or(data)
+  let parent = match real(parent_of(left_path)) {
+    Some(p) if within(p, trusted) => p
+    _ => return Ok(0L)
+  }
+  let main_file = parent + "/" + al_basename(left_path)
+  let found : Array[String] = [main_file]
+  if src_rt == "claude" {
+    let stem = if main_file.ends_with(".jsonl") { main_file.slice(0, main_file.length() - 6) } else { main_file }
+    al_collect_jsonl_in(stem, found)
+  }
+  let current = match row.get("runtime_session_id") { Some(Str(s)) => Some(s); _ => None }
+  let files : Array[String] = []
+  let sizes : Array[Int64] = []
+  let packed_carried : Array[String] = []
+  for file in found {
+    match lstat_fields(file) {
+      None => {
+        match carried_on(parent, id, current, file) {
+          Some(whole) => {
+            let memo_key = file + "\x00" + whole
+            if !not_carried.contains(memo_key) && al_is_regular_file(whole) && al_is_regular_file(file + ".zst") {
+              packed_carried.push(file)
+            }
+          }
+          None => ()
+        }
+      }
+      Some(f) => {
+        let mtime_ms = base_codec::parse_int64_str(if f.length() > 3 { f[3] } else { "0" }).unwrap_or(0L)
+        if now - mtime_ms < LEFT_PACK_AFTER_MS { return Ok(0L) }
+        let sz = base_codec::parse_int64_str(if f.length() > 1 { f[1] } else { "0" }).unwrap_or(0L)
+        files.push(file)
+        sizes.push(sz)
+      }
+    }
+  }
+  let droppable = fn() -> Bool {
+    if !left() || db_transcript_referenced(db, src_rt, id, key) { return false }
+    match db.first("SELECT runtime_session_id FROM sessions WHERE key = ? LIMIT 1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => {
+        let cur = match r.get("runtime_session_id") { Some(Str(s)) => Some(s); _ => None }
+        cur == current
+      }
+      _ => false
+    }
+  }
+  let mut freed = 0L
+  for i in 0..<files.length() {
+    if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+    let file = files[i]
+    let mut dropped = 0L
+    match carried_on(parent, id, current, file) {
+      Some(whole) if al_is_regular_file(whole) => {
+        let (d, _) = drop_if_start_of(t, data, file, whole, droppable)
+        dropped = d
+      }
+      _ => ()
+    }
+    if dropped > 0L {
+      freed += dropped
+      continue
+    }
+    let _ = pack_transcript_file(t, data, file, left)?
+    if stat(file).kind == 0 {
+      let zst_sz = match lstat_fields(file + ".zst") {
+        Some(f) if f.length() > 1 => base_codec::parse_int64_str(f[1]).unwrap_or(sizes[i])
+        _ => sizes[i]
+      }
+      if sizes[i] > zst_sz { freed += sizes[i] - zst_sz }
+    }
+  }
+  let limit = if packed_carried.length() < LEFT_UNPACK_CHECKED_PER_CALL { packed_carried.length() } else { LEFT_UNPACK_CHECKED_PER_CALL }
+  for i in 0..<limit {
+    if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+    let file = packed_carried[i]
+    match carried_on(parent, id, current, file) {
+      Some(whole) => {
+        let (d, differs) = drop_if_start_of(t, data, file, whole, droppable)
+        freed += d
+        if differs {
+          let memo_key = file + "\x00" + whole
+          if !not_carried.contains(memo_key) {
+            not_carried.set(memo_key, true)
+            not_carried_order.push(memo_key)
+            if not_carried_order.length() > NOT_CARRIED_MOST {
+              let oldest = not_carried_order[0]
+              let kept : Array[String] = []
+              for j in 1..<not_carried_order.length() { kept.push(not_carried_order[j]) }
+              not_carried_order.clear()
+              for k in kept { not_carried_order.push(k) }
+              let _ = not_carried.remove(oldest)
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(freed)
+}

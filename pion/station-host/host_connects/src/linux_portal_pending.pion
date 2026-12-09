@@ -1,0 +1,481 @@
+// Pending Wayland XDG portal helper lifecycle across member retries (mirrors `station/src/screens/linux-portal.ts`):
+// keeps an unanswered consent dialog helper alive across retries, monitors it asynchronously while parked
+// so consent approval proactively clears `linuxPortalConsent`, records the real desktop dimensions, and notifies
+// `ScreenViews` subscribers before the second open; immediately reaps failed helpers in the background; and closes
+// cooperative helpers gracefully with `{"op":"close"}\n` within a bounded 2s grace.
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "proc"
+import "station_common"
+
+let PORTAL_CONSENT_WAIT_MS : Int = 4000
+let PORTAL_CLOSE_GRACE_MS : Int = 2000
+
+struct PendingLinuxPortal {
+  child : proc::Child
+  mut carry : Bytes
+  mut ready_pkt : Option[Bytes]
+  mut ready_rest : Bytes
+  mut width : Int
+  mut height : Int
+}
+
+struct LinuxPortalState {
+  mut pending : Option[PendingLinuxPortal]
+  mut last_error : Option[String]
+  mut asking : Bool
+  mut width : Int
+  mut height : Int
+  mut closed : Bool
+}
+
+struct LinuxPortalWatcher {
+  state : Mutex[LinuxPortalState]
+  io_lock : Mutex[Int]
+  wake : Channel[Bool]
+  stop_flag : AtomicInt
+  views : Option[ScreenViews]
+}
+
+let LINUX_PORTAL_WATCHERS : Mutex[Map[String, LinuxPortalWatcher]] = Mutex::new(Map::new())
+
+fn linux_portal_watcher_get(key : String) -> Option[LinuxPortalWatcher] {
+  if key == "" { return None }
+  let reg = LINUX_PORTAL_WATCHERS.lock()
+  let found = reg.get(key)
+  LINUX_PORTAL_WATCHERS.unlock()
+  found
+}
+
+/// Registers a station-scoped watcher owned by `actor.pion`'s scope. Returns `(stop_flag, wake)` for the worker thread
+/// so fast shutdown can retire the exact instance without the worker ever recreating a stale entry.
+fn linux_portal_watcher_start(data : String, views : ScreenViews) -> (AtomicInt, Channel[Bool]) {
+  let stop_flag = AtomicInt::new(0)
+  let wake : Channel[Bool] = Channel::new(16)
+  let watcher = LinuxPortalWatcher::{
+    state: Mutex::new(LinuxPortalState::{ pending: None, last_error: None, asking: false, width: 0, height: 0, closed: false }),
+    io_lock: Mutex::new(0),
+    wake,
+    stop_flag,
+    views: Some(views),
+  }
+  let reg = LINUX_PORTAL_WATCHERS.lock()
+  reg.set(data, watcher)
+  LINUX_PORTAL_WATCHERS.unlock()
+  (stop_flag, wake)
+}
+
+fn linux_portal_watcher_run(w : World, data : String, stop_flag : AtomicInt, wake : Channel[Bool]) -> Unit {
+  while stop_flag.load() == 0 {
+    let watcher = match linux_portal_watcher_get(data) {
+      Some(wt) if wt.stop_flag.load() == 0 => wt
+      _ => return
+    }
+    let _ = watcher.io_lock.lock()
+    let st = watcher.state.lock()
+    if st.closed || stop_flag.load() != 0 {
+      watcher.state.unlock()
+      watcher.io_lock.unlock()
+      return
+    }
+    let target : Option[(proc::Child, Bytes)] = match st.pending {
+      Some(p) if p.ready_pkt.is_none() => Some((p.child, p.carry))
+      _ => None
+    }
+    watcher.state.unlock()
+    match target {
+      Some((child, carry)) => {
+        // timer: poll parked Wayland portal helper for consent approval while respecting shutdown/takeover.
+        let read_res = proc::child_read_stdout_timeout(w, child, 16384, 50)
+        let mut notify = false
+        let mut failed_child : Option[proc::Child] = None
+        let st2 = watcher.state.lock()
+        if let Some(p) = st2.pending {
+          if p.ready_pkt.is_none() {
+            match read_res {
+              Ok(Data(chunk)) => {
+                let merged = portal_concat(carry, chunk)
+                match portal_parse_ready_buf(merged) {
+                  Ok((Some((pkt, rest, rw, rh)), _)) => {
+                    p.ready_pkt = Some(pkt)
+                    p.ready_rest = rest
+                    p.carry = Bytes::new(0)
+                    p.width = rw
+                    p.height = rh
+                    st2.asking = false
+                    if rw > 0 && rh > 0 { st2.width = rw; st2.height = rh }
+                    notify = true
+                  }
+                  Ok((None, rem)) => p.carry = rem
+                  Err(e) => {
+                    failed_child = Some(p.child)
+                    st2.pending = None
+                    st2.last_error = Some(e)
+                    st2.asking = false
+                    notify = true
+                  }
+                }
+              }
+              Ok(Eof) => {
+                failed_child = Some(p.child)
+                st2.pending = None
+                st2.last_error = Some("the desktop helper closed before sending a picture")
+                st2.asking = false
+                notify = true
+              }
+              Err(e) => {
+                failed_child = Some(p.child)
+                st2.pending = None
+                st2.last_error = Some(e)
+                st2.asking = false
+                notify = true
+              }
+              Ok(Timeout) => ()
+            }
+          }
+        }
+        watcher.state.unlock()
+        watcher.io_lock.unlock()
+        if let Some(dead) = failed_child { finish_linux_portal_child(w, dead, false) }
+        if notify { if let Some(v) = watcher.views { v.changed() } }
+      }
+      None => {
+        watcher.io_lock.unlock()
+        if stop_flag.load() != 0 { return }
+        if wake.recv().is_none() { return }
+      }
+    }
+  }
+}
+
+/// Returns `(asking, failed, width, height)` for the station's Wayland portal desktop screen.
+fn linux_portal_desktop_state(data : String) -> (Bool, Bool, Int, Int) {
+  match linux_portal_watcher_get(data) {
+    Some(watcher) => {
+      let st = watcher.state.lock()
+      let res = (st.asking, !st.asking && st.last_error.is_some(), st.width, st.height)
+      watcher.state.unlock()
+      res
+    }
+    None => (false, false, 0, 0)
+  }
+}
+
+fn portal_record_failure(key : String, err : String) -> Unit {
+  if key == "" { return }
+  if let Some(watcher) = linux_portal_watcher_get(key) {
+    let st = watcher.state.lock()
+    st.asking = false
+    st.last_error = Some(err)
+    watcher.state.unlock()
+    if let Some(v) = watcher.views { v.changed() }
+  }
+}
+
+/// Parses any complete frames in `buf`. Returns `Ok(Some((ready_pkt, rest, w, h)))` on `ready`,
+/// `Ok(None)` if still waiting (with remaining incomplete bytes in `rem`), or `Err(msg)` on error/oversized frame.
+fn portal_parse_ready_buf(buf_in : Bytes) -> Result[(Option[(Bytes, Bytes, Int, Int)], Bytes), String] {
+  let mut buf = buf_in
+  while buf.length() >= 5 {
+    let kind = buf[0].to_int() & 255
+    let size = screen_u32(buf, 1).to_int()
+    if size < 0 || size > 16777216 { return Err("the desktop helper sent an oversized frame") }
+    if buf.length() < 5 + size { break }
+    let frame_bytes = buf.slice(0, 5 + size)
+    let payload = buf.slice(5, 5 + size)
+    buf = buf.slice(5 + size, buf.length())
+    if kind == 1 {
+      if let Ok(doc) = base_codec::json_parse(payload.to_string()) {
+        let t = station_common::json_str_field(doc, "type").unwrap_or("")
+        if t == "ready" {
+          let rw = station_common::json_int_field(doc, "width").unwrap_or(0)
+          let rh = station_common::json_int_field(doc, "height").unwrap_or(0)
+          return Ok((Some((frame_bytes, buf, rw, rh)), Bytes::new(0)))
+        }
+        if t == "error" {
+          return Err(station_common::json_str_field(doc, "message").unwrap_or("desktop portal failed"))
+        }
+      }
+    }
+  }
+  Ok((None, buf))
+}
+
+fn take_pending_linux_portal(key : String) -> (Option[PendingLinuxPortal], Option[String]) {
+  match linux_portal_watcher_get(key) {
+    Some(watcher) => {
+      let _ = watcher.io_lock.lock()
+      let st = watcher.state.lock()
+      let existing = st.pending
+      let had_err = st.last_error.is_some()
+      st.pending = None
+      st.last_error = None
+      st.asking = false
+      watcher.state.unlock()
+      watcher.io_lock.unlock()
+      if had_err { if let Some(v) = watcher.views { v.changed() } }
+      (existing, None)
+    }
+    None => (None, None)
+  }
+}
+
+fn park_pending_linux_portal(w : World, key : String, child : proc::Child, carry : Bytes) -> Unit {
+  let watcher = match linux_portal_watcher_get(key) {
+    Some(wt) if wt.stop_flag.load() == 0 => wt
+    _ => {
+      finish_linux_portal_child(w, child, false)
+      return
+    }
+  }
+  let _ = watcher.io_lock.lock()
+  let st = watcher.state.lock()
+  if st.closed || watcher.stop_flag.load() != 0 {
+    watcher.state.unlock()
+    watcher.io_lock.unlock()
+    finish_linux_portal_child(w, child, false)
+    return
+  }
+  let replaced = st.pending
+  st.pending = Some(PendingLinuxPortal::{
+    child, carry, ready_pkt: None, ready_rest: Bytes::new(0), width: 0, height: 0,
+  })
+  st.last_error = None
+  st.asking = true
+  watcher.state.unlock()
+  watcher.io_lock.unlock()
+  if let Some(v) = watcher.views { v.changed() }
+  let _ = watcher.wake.send(true)
+  if let Some(old) = replaced { finish_linux_portal_child(w, old.child, false) }
+}
+
+fn close_linux_portal_pending(w : World, data : String) -> Unit {
+  if data == "" { return }
+  let reg = LINUX_PORTAL_WATCHERS.lock()
+  let found = reg.get(data)
+  let _ = reg.remove(data)
+  LINUX_PORTAL_WATCHERS.unlock()
+  if let Some(watcher) = found {
+    watcher.stop_flag.store(1)
+    watcher.wake.close()
+    let _ = watcher.io_lock.lock()
+    let st = watcher.state.lock()
+    st.closed = true
+    st.asking = false
+    let pending = st.pending
+    st.pending = None
+    watcher.state.unlock()
+    watcher.io_lock.unlock()
+    if let Some(p) = pending { finish_linux_portal_child(w, p.child, false) }
+  }
+}
+
+/// Sends `{"op":"close"}\n` + closes stdin and waits up to 2s for a graceful exit before SIGKILLing the tree.
+fn finish_linux_portal_child(w : World, child : proc::Child, graceful : Bool, send_close : Bool = true) -> Unit {
+  if graceful {
+    if send_close {
+      let _ = proc::child_write_stdin_str(w, child, "{\"op\":\"close\"}\n")
+      proc::child_close_stdin(w, child)
+    }
+    let until = clock_monotonic_us() + PORTAL_CLOSE_GRACE_MS.to_int64() * 1000L
+    let mut stdout_eof = false
+    while clock_monotonic_us() < until {
+      match proc::child_try_wait(w, child) {
+        Ok(Some(_)) => {
+          proc::child_close(w, child)
+          return
+        }
+        _ => ()
+      }
+      let left = (until - clock_monotonic_us() + 999L) / 1000L
+      if left <= 0L { break }
+      let step = if left < 50L { left.to_int() } else { 50 }
+      if !stdout_eof {
+        // timer: wait for cooperative portal helper output/EOF within the 2s grace deadline.
+        match proc::child_read_stdout_timeout(w, child, 4096, step) {
+          Ok(Eof) | Err(_) => stdout_eof = true
+          _ => ()
+        }
+      } else {
+        // timer: stdout closed early; wait for actual child exit within the same 2s grace deadline.
+        let r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+        if let Ok(reactor) = r {
+          let _ = reactor.wait(w, step)
+          reactor.close(w)
+        }
+      }
+    }
+  }
+  let _ = proc::child_kill_tree(w, child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+}
+
+enum PortalWaitOutcome {
+  PortalReady(Bytes, Bytes, Int, Int)
+  PortalPending(Bytes)
+}
+
+fn portal_concat(a : Bytes, b : Bytes) -> Bytes {
+  if a.length() == 0 { return b }
+  if b.length() == 0 { return a }
+  let out = Bytes::new(a.length() + b.length())
+  for i in 0..<a.length() { out[i] = a[i] }
+  for i in 0..<b.length() { out[a.length() + i] = b[i] }
+  out
+}
+
+/// Reads framed portal handshake packets until `ready`, `error`, EOF, or consent-wait deadline.
+fn wait_linux_portal_ready(
+  w : World,
+  stop : host_runtime::CancelToken,
+  child : proc::Child,
+  initial : Bytes,
+  wait_ms : Int,
+) -> Result[PortalWaitOutcome, String] {
+  let mut buf = initial
+  let until = clock_monotonic_us() + wait_ms.to_int64() * 1000L
+  while !host_runtime::cancelled(stop) {
+    let (ready_opt, rem) = portal_parse_ready_buf(buf)?
+    buf = rem
+    if let Some((pkt, rest, rw, rh)) = ready_opt {
+      return Ok(PortalReady(pkt, rest, rw, rh))
+    }
+    let left = (until - clock_monotonic_us() + 999L) / 1000L
+    if left <= 0L { return Ok(PortalPending(buf)) }
+    // timer: bounded wait for user portal consent before returning retryable linuxPortalConsent.
+    match proc::child_read_stdout_timeout(w, child, 16384, if left < 50L { left.to_int() } else { 50 })? {
+      Data(chunk) => buf = portal_concat(buf, chunk)
+      Eof => return Err("the desktop helper closed before sending a picture")
+      Timeout => ()
+    }
+  }
+  Err("station stopping")
+}
+
+fn linux_reason_error(reason : String, message : String) -> String {
+  "SF_REASON:" + reason + ":" + message
+}
+
+fn linux_split_reason(raw : String) -> (Option[String], String) {
+  if !raw.starts_with("SF_REASON:") { return (None, raw) }
+  let rest = raw.slice(10, raw.length())
+  let sep = rest.index_of(":")
+  if sep <= 0 { return (None, raw) }
+  (Some(rest.slice(0, sep)), rest.slice(sep + 1, rest.length()))
+}
+
+fn portal_record_size(key : String, rw : Int, rh : Int) -> Unit {
+  if key == "" || rw <= 0 || rh <= 0 { return }
+  if let Some(watcher) = linux_portal_watcher_get(key) {
+    let st = watcher.state.lock()
+    st.width = rw
+    st.height = rh
+    watcher.state.unlock()
+    if let Some(v) = watcher.views { v.changed() }
+  }
+}
+
+/// Runs a `LinuxPortal` helper (`linux-portal.py` or `linux-x11.py`), parking a pending Wayland consent
+/// helper across retries so reopening reuses the same helper instead of spawning a second dialog.
+fn[T] run_linux_portal_frames(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  path : String,
+  wayland : Bool,
+  env : Map[String, String],
+  options : DesktopVideoOptions,
+  codec : String,
+  assets : String,
+  words : host_upkeep::Words,
+  use : (DesktopFrames) -> Result[T, String],
+) -> Result[T, String] {
+  let park_key = if wayland { data } else { "" }
+  let failure_reason = if wayland { "linuxPortalUnavailable" } else { "linuxX11FallbackUnavailable" }
+  let (pending_opt, _) = take_pending_linux_portal(park_key)
+  let (child, ready_head) = match pending_opt {
+    Some(p) => {
+      if let Some(pkt) = p.ready_pkt {
+        (p.child, portal_concat(pkt, p.ready_rest))
+      } else {
+        match wait_linux_portal_ready(w, stop, p.child, p.carry, PORTAL_CONSENT_WAIT_MS) {
+          Ok(PortalReady(pkt, rest, rw, rh)) => {
+            portal_record_size(park_key, rw, rh)
+            (p.child, portal_concat(pkt, rest))
+          }
+          Ok(PortalPending(carry)) => {
+            park_pending_linux_portal(w, park_key, p.child, carry)
+            return Err(linux_reason_error("linuxPortalConsent", words.tr("station.screen.linuxPortalConsent", [])))
+          }
+          Err(e) => {
+            finish_linux_portal_child(w, p.child, false)
+            portal_record_failure(park_key, e)
+            return Err(linux_reason_error(failure_reason, e))
+          }
+        }
+      }
+    }
+    None => {
+      let c = proc::child_spawn(w, ["/usr/bin/python3", "-u", path], linux_desktop_options(env))?
+      match wait_linux_portal_ready(w, stop, c, Bytes::new(0), PORTAL_CONSENT_WAIT_MS) {
+        Ok(PortalReady(pkt, rest, rw, rh)) => {
+          portal_record_size(park_key, rw, rh)
+          (c, portal_concat(pkt, rest))
+        }
+        Ok(PortalPending(carry)) => {
+          if wayland && park_key != "" {
+            park_pending_linux_portal(w, park_key, c, carry)
+            return Err(linux_reason_error("linuxPortalConsent", words.tr("station.screen.linuxPortalConsent", [])))
+          }
+          finish_linux_portal_child(w, c, false)
+          return Err(linux_reason_error("linuxDesktopStarting", words.tr("station.screen.linuxDesktopStarting", [])))
+        }
+        Err(e) => {
+          finish_linux_portal_child(w, c, false)
+          portal_record_failure(park_key, e)
+          return Err(linux_reason_error(failure_reason, e))
+        }
+      }
+    }
+  }
+  let mut pending_buf = ready_head
+  let mut closed_stdin = false
+  let write = fn(text : String) -> Result[Unit, String] {
+    if host_runtime::cancelled(stop) { return Err("station stopping") }
+    let n = proc::child_write_stdin_str(w, child, text)?
+    if n == text.to_bytes().length() { Ok(()) } else { Err("the desktop helper closed before taking input") }
+  }
+  let read = fn(wait : Int) -> Result[Option[Bytes], String] {
+    if pending_buf.length() > 0 {
+      let chunk = pending_buf
+      pending_buf = Bytes::new(0)
+      return Ok(Some(chunk))
+    }
+    let until = clock_monotonic_us() + wait.to_int64() * 1000L
+    while !host_runtime::cancelled(stop) {
+      let left = (until - clock_monotonic_us() + 999L) / 1000L
+      if left <= 0L { return Ok(None) }
+      // timer: portal helper stdout read with cancellation and deadline bound.
+      match proc::child_read_stdout_timeout(w, child, 32768, if left < 100L { left.to_int() } else { 100 })? {
+        Data(bytes) => return Ok(Some(bytes))
+        Eof => return Err("the desktop helper closed before sending a picture")
+        Timeout => ()
+      }
+    }
+    Err("station stopping")
+  }
+  let frames = linux_desktop_pads(w, assets, env, desktop_pipe(stop, LinuxPortal, options, codec, read, write, lang=words.lang))
+  frames.on_close = Some(fn() -> Unit {
+    if !closed_stdin {
+      closed_stdin = true
+      let _ = proc::child_write_stdin_str(w, child, "{\"op\":\"close\"}\n")
+      proc::child_close_stdin(w, child)
+    }
+  })
+  let answer = use(frames)
+  frames.close()
+  finish_linux_portal_child(w, child, true, send_close=!closed_stdin)
+  answer
+}

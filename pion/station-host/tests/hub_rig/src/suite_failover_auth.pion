@@ -1,0 +1,802 @@
+import "base_codec"
+import "host_sessions"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+fn fo_check_json(state : String, checked_at~ : Int64 = 0L, account~ : String = "") -> String {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("state", base_codec::json_str(state)),
+    ("detail", base_codec::json_str("")),
+    ("checkedAt", sql_db::int64_to_json(checked_at)),
+  ]
+  if account != "" {
+    fields.push(("account", base_codec::json_str(account)))
+  }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+fn fo_quota_json(state : String, used_pct : Int, checked_at~ : Int64 = 0L, resets_at~ : Int64 = 0L, minutes~ : Int = 300, balance~ : String = "", restricted~ : Bool = false) -> String {
+  let wins : Array[base_codec::Json] = if state == "ok" {
+    let wfields : Array[(String, base_codec::Json)] = [
+      ("label", base_codec::json_str("5 小时")),
+      ("usedPercent", base_codec::json_int(used_pct)),
+      ("minutes", base_codec::json_int(minutes)),
+    ]
+    if resets_at > 0L {
+      wfields.push(("resetsAt", sql_db::int64_to_json(resets_at)))
+    }
+    [base_codec::json_obj(wfields)]
+  } else {
+    []
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("state", base_codec::json_str(state)),
+    ("windows", base_codec::json_arr(wins)),
+    ("checkedAt", sql_db::int64_to_json(checked_at)),
+  ]
+  if balance != "" {
+    fields.push(("credits", base_codec::json_obj([
+      ("hasCredits", base_codec::json_bool(true)),
+      ("unlimited", base_codec::json_bool(false)),
+      ("balance", base_codec::json_str(balance)),
+    ])))
+  }
+  if restricted {
+    fields.push(("restricted", base_codec::json_bool(true)))
+  }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+fn fo_profiles_cfg(base_dir : String, profiles : Array[base_codec::Json]) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws")),
+    ("workspaces", base_codec::json_arr([base_codec::json_str("ws")])),
+    ("language", base_codec::json_str("en")),
+    ("askToName", base_codec::json_bool(false)),
+    ("autoArchiveKeep", base_codec::json_int(0)),
+    ("telemetry", base_codec::json_obj([("traces", base_codec::json_bool(false))])),
+    ("profiles", base_codec::json_arr(profiles)),
+  ]))
+}
+fn fo_sub_profile(base_dir : String, id : String, runtime~ : String = "claude", name~ : String = "", models~ : Array[String] = []) -> base_codec::Json {
+  let _ = station_sys::mkdir_p(base_dir + "/homes/" + id)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(id)),
+    ("name", base_codec::json_str(if name != "" { name } else { id })),
+    ("runtime", base_codec::json_str(runtime)),
+    ("home", base_codec::json_str(base_dir + "/homes/" + id)),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ]
+  if models.length() > 0 {
+    let ms : Array[base_codec::Json] = []
+    for m in models { ms.push(base_codec::json_str(m)) }
+    fields.push(("models", base_codec::json_arr(ms)))
+  }
+  base_codec::json_obj(fields)
+}
+// 1. fb39-warm-auth-concurrency.test.ts (through real production `failover_recheck.pion`):
+// (a) auth_retry short-circuits when profile is login/dead and no fallback exists;
+// (b) pinned session short-circuits on dead profile even when another healthy profile exists;
+// (c) unpinned session switches to healthy fallback on auth failure;
+// (d) passive nudge turn does NOT trigger automatic auth_retry.
+fn suite_fb39_warm_auth(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-fb39-" + station_sys::random_hex(6).unwrap_or("0")
+    // (a) Single profile already marked login in profile_status -> no 2nd turn, failure notice posted.
+    let cfg1 = fo_profiles_cfg(base_dir, [fo_sub_profile(base_dir, "cc")])
+    let rig1 = HubTestRig::start(w, s, config_json=Some(cfg1))
+    rig1.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("ok", 10))
+    let (k1, tid1) = rig1.open_chat(runtime="claude", title="fb39-a")
+    rig_assert(rig1.send_message(tid1, "hello").status == 200, "fb39-a send")
+    let t1 = rig1.wait_turn()
+    rig_assert(t1.profile == "cc", "fb39-a starts on cc")
+    t1.mark_written()
+    rig1.set_profile_status("cc", fo_check_json("login"), fo_quota_json("ok", 10))
+    t1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let _ = rig1.http(host_sessions::Command::ListChats)
+    rig_assert(rig1.turn_count() == 1, "fb39-a no sync retry before Checked returns")
+    rig_assert(
+      rig1.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::Checked(0L, "cc", fo_check_json("login", checked_at=2000L), false, 1L, "gen:1", ""))),
+      "fb39-a deliver Checked(login)",
+    )
+    host_sessions::wake()
+    rig1.wait_idle(k1)
+    rig_assert(rig1.turn_count() == 1, "fb39-a no second turn when confirmed dead with no fallback")
+    let texts1 = rig1.entries_texts(tid1)
+    let mut saw_err1 = false
+    for tx in texts1 { if tx.contains("OAuth token revoked") || tx.contains("⚠️") { saw_err1 = true } }
+    rig_assert(saw_err1, "fb39-a posted failure notice")
+    rig1.close()
+    // (b) Pinned session on dead profile with healthy fallback cc2 -> must NOT switch or spawn 2nd turn!
+    let cfg2 = fo_profiles_cfg(base_dir, [
+      fo_sub_profile(base_dir, "cc", models=["opus"]),
+      fo_sub_profile(base_dir, "cc2", models=["opus"]),
+    ])
+    let rig2 = HubTestRig::start(w, s, config_json=Some(cfg2))
+    rig2.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("ok", 10))
+    rig2.set_profile_status("cc2", fo_check_json("ok"), fo_quota_json("ok", 20))
+    let (k2, tid2) = rig2.open_chat(runtime="claude", profile="cc", title="fb39-pinned")
+    rig_assert(rig2.send_message(tid2, "pinned msg").status == 200, "fb39-b send")
+    let t2 = rig2.wait_turn()
+    rig_assert(t2.profile == "cc", "fb39-b starts on pinned cc")
+    t2.mark_written()
+    rig2.set_profile_status("cc", fo_check_json("login"), fo_quota_json("ok", 10))
+    t2.fail_typed(host_sessions::TurnFailKind::Auth, "token expired")
+    rig2.wait_idle(k2)
+    rig_assert(rig2.turn_count() == 1, "fb39-b pinned session does not spawn 2nd turn")
+    rig_assert(rig2.session_field(k2, "profile") == "cc", "fb39-b stays on pinned cc")
+    rig2.close()
+
+    // (c) Unpinned session switches to healthy cc2 on auth failure!
+    let rig3 = HubTestRig::start(w, s, config_json=Some(cfg2))
+    rig3.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("ok", 10))
+    rig3.set_profile_status("cc2", fo_check_json("ok"), fo_quota_json("ok", 50))
+    let (k3, tid3) = rig3.open_chat(runtime="claude", title="fb39-unpinned")
+    rig_assert(rig3.send_message(tid3, "unpinned msg").status == 200, "fb39-c send")
+    let t3a = rig3.wait_turn()
+    rig_assert(t3a.profile == "cc", "fb39-c starts on cc (10% < 50%): " + t3a.profile)
+    t3a.mark_written()
+    rig3.set_profile_status("cc", fo_check_json("login"), fo_quota_json("ok", 10))
+    t3a.fail_typed(host_sessions::TurnFailKind::Auth, "token expired")
+    let t3b = rig3.wait_turn()
+    rig_assert(t3b.profile == "cc2", "fb39-c switched to healthy cc2: " + t3b.profile)
+    t3b.mark_written()
+    let _ = rig3.mcp_ok(t3b.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t3b.complete()
+    rig3.wait_idle(k3)
+    rig_assert(rig3.session_field(k3, "profile") == "cc2", "fb39-c DB profile is cc2")
+    rig3.close()
+
+    // (d) Passive nudge turn ending with auth failure must NOT trigger auth_retry!
+    let rig4 = HubTestRig::start(w, s, config_json=Some(cfg2))
+    rig4.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("ok", 10))
+    rig4.set_profile_status("cc2", fo_check_json("ok"), fo_quota_json("ok", 50))
+    let (k4, tid4) = rig4.open_chat(runtime="claude", title="fb39-nudge")
+    rig_assert(rig4.send_message(tid4, "trigger nudge").status == 200, "fb39-d send")
+    let t4a = rig4.wait_turn()
+    t4a.mark_written()
+    rig_assert(rig4.http(host_sessions::Command::Mcp("Bearer " + t4a.credential, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}")).status == 200, "fb39-d tools/list")
+    t4a.complete()
+    let t4_nudge = rig4.wait_turn()
+    t4_nudge.mark_written()
+    let db4 = match sql_db::Db::attach(rig4.data + "/stillfail.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let kind4 = match db4.first("SELECT kind FROM turns WHERE session_key=?1 ORDER BY rowid DESC LIMIT 1", [base_codec::json_str(k4)]) { Ok(Some(r)) => match r.get("kind") { Some(Str(v)) => v; _ => "" }; _ => "" }
+    db4.close()
+    rig_assert(kind4 == "nudge", "fb39-d expected nudge turn before auth fail, got: " + kind4)
+    t4_nudge.fail_typed(host_sessions::TurnFailKind::Auth, "401 unauthorized")
+    rig4.wait_idle(k4)
+    rig_assert(rig4.turn_count() == 2, "fb39-d passive nudge did not open 3rd turn for auth_retry")
+    rig4.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}
+
+// 2. fb44-auth-failover.test.ts (through real production `failover_recheck.pion`):
+// (a) Multi-hop failover: a (rate_limit) -> sh-revoked-1 (auth) -> sh-revoked-2 (auth) -> healthy (all_done);
+// (b) All profiles revoked (r1 -> r2 -> r3): stops once with error notice, no 4th turn;
+// (c) Same solo profile refused twice: 1st refusal retries once; 2nd refusal runs real production force=true -> writes check.state="login" in SQLite and stops!
+fn suite_fb44_auth_failover(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-fb44-" + station_sys::random_hex(6).unwrap_or("0")
+    // (a) Multi-hop: a -> sh-revoked-1 -> sh-revoked-2 -> healthy
+    let cfg_a = fo_profiles_cfg(base_dir, [
+      fo_sub_profile(base_dir, "a"),
+      fo_sub_profile(base_dir, "sh-revoked-1"),
+      fo_sub_profile(base_dir, "sh-revoked-2"),
+      fo_sub_profile(base_dir, "healthy"),
+    ])
+    let rig_a = HubTestRig::start(w, s, config_json=Some(cfg_a))
+    rig_a.set_profile_status("a", fo_check_json("ok"), fo_quota_json("ok", 0))
+    rig_a.set_profile_status("sh-revoked-1", fo_check_json("ok"), fo_quota_json("ok", 100))
+    rig_a.set_profile_status("sh-revoked-2", fo_check_json("ok"), fo_quota_json("ok", 100))
+    rig_a.set_profile_status("healthy", fo_check_json("ok"), fo_quota_json("ok", 100))
+    let (ka, tida) = rig_a.open_chat(runtime="claude", title="fb44-hop")
+    rig_assert(rig_a.send_message(tida, "hop test").status == 200, "fb44-a send")
+    let ta1 = rig_a.wait_turn()
+    rig_assert(ta1.profile == "a", "fb44-a starts on a: " + ta1.profile)
+    ta1.mark_written()
+    rig_a.set_profile_status("a", fo_check_json("ok"), fo_quota_json("ok", 100))
+    rig_a.set_profile_status("sh-revoked-1", fo_check_json("ok"), fo_quota_json("ok", 0))
+    ta1.fail_typed(host_sessions::TurnFailKind::RateLimit, "You've hit your limit")
+    let ta2 = rig_a.wait_turn()
+    rig_assert(ta2.profile == "sh-revoked-1", "fb44-a moved to sh-revoked-1: " + ta2.profile)
+    ta2.mark_written()
+    rig_a.set_profile_status("sh-revoked-1", fo_check_json("login"), fo_quota_json("ok", 0))
+    rig_a.set_profile_status("sh-revoked-2", fo_check_json("ok"), fo_quota_json("ok", 0))
+    ta2.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let ta3 = rig_a.wait_turn()
+    rig_assert(ta3.profile == "sh-revoked-2", "fb44-a moved to sh-revoked-2: " + ta3.profile)
+    ta3.mark_written()
+    rig_a.set_profile_status("sh-revoked-2", fo_check_json("login"), fo_quota_json("ok", 0))
+    rig_a.set_profile_status("healthy", fo_check_json("ok"), fo_quota_json("ok", 0))
+    ta3.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let ta4 = rig_a.wait_turn()
+    rig_assert(ta4.profile == "healthy", "fb44-a moved to healthy: " + ta4.profile)
+    ta4.mark_written()
+    let _ = rig_a.mcp_ok(ta4.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    ta4.complete()
+    rig_a.wait_idle(ka)
+    rig_assert(rig_a.session_field(ka, "profile") == "healthy", "fb44-a final profile healthy")
+    for tx in rig_a.entries_texts(tida) {
+      rig_assert(!tx.contains("OAuth token revoked"), "fb44-a no auth error leaked to chat: " + tx)
+    }
+    let (ka2, tida2) = rig_a.open_chat(runtime="claude", title="fb44-new")
+    rig_assert(rig_a.send_message(tida2, "new chat").status == 200, "fb44-a new send")
+    let tnew = rig_a.wait_turn()
+    rig_assert(tnew.profile == "healthy", "fb44-a new chat picks healthy: " + tnew.profile)
+    tnew.mark_written()
+    let _ = rig_a.mcp_ok(tnew.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    tnew.complete()
+    rig_a.wait_idle(ka2)
+    rig_a.close()
+
+    // (b) All profiles revoked (r1 -> r2 -> r3): stops once, posts error once, no 4th turn.
+    let cfg_b = fo_profiles_cfg(base_dir, [
+      fo_sub_profile(base_dir, "r1"),
+      fo_sub_profile(base_dir, "r2"),
+      fo_sub_profile(base_dir, "r3"),
+    ])
+    let rig_b = HubTestRig::start(w, s, config_json=Some(cfg_b))
+    rig_b.set_profile_status("r1", fo_check_json("ok"), fo_quota_json("ok", 0))
+    rig_b.set_profile_status("r2", fo_check_json("ok"), fo_quota_json("ok", 100))
+    rig_b.set_profile_status("r3", fo_check_json("ok"), fo_quota_json("ok", 100))
+    let (kb, tidb) = rig_b.open_chat(runtime="claude", title="fb44-all-dead")
+    rig_assert(rig_b.send_message(tidb, "all dead").status == 200, "fb44-b send")
+    let tb1 = rig_b.wait_turn()
+    rig_assert(tb1.profile == "r1", "fb44-b starts on r1")
+    tb1.mark_written()
+    rig_b.set_profile_status("r1", fo_check_json("login"), fo_quota_json("ok", 0))
+    rig_b.set_profile_status("r2", fo_check_json("ok"), fo_quota_json("ok", 0))
+    tb1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let tb2 = rig_b.wait_turn()
+    rig_assert(tb2.profile == "r2", "fb44-b moved to r2")
+    tb2.mark_written()
+    rig_b.set_profile_status("r2", fo_check_json("login"), fo_quota_json("ok", 0))
+    rig_b.set_profile_status("r3", fo_check_json("ok"), fo_quota_json("ok", 0))
+    tb2.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let tb3 = rig_b.wait_turn()
+    rig_assert(tb3.profile == "r3", "fb44-b moved to r3")
+    tb3.mark_written()
+    rig_b.set_profile_status("r3", fo_check_json("login"), fo_quota_json("ok", 0))
+    tb3.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    rig_b.wait_idle(kb)
+    rig_assert(rig_b.turn_count() == 3, "fb44-b no 4th turn after all profiles refused")
+    let mut rev_msgs = 0
+    for tx in rig_b.entries_texts(tidb) { if tx.contains("OAuth token revoked") { rev_msgs += 1 } }
+    rig_assert(rev_msgs == 1, "fb44-b auth failure posted once, got " + rev_msgs.to_string())
+    rig_b.close()
+
+    // (c) Solo subscription profile end-to-end trajectory:
+    //     1st refusal -> suspended (launch count == 1 before check returns) ->
+    //     Claude OAuth auto-renews token on disk + Checked(ok, gen:1) accepted ->
+    //     same turn automatically launches 2nd attempt (launch count == 2) ->
+    //     2nd refusal writes state="login" with NO follow-up CheckAny and total launches strictly == 2!
+    let cfg_c = fo_profiles_cfg(base_dir, [fo_sub_profile(base_dir, "solo")])
+    let _ = station_sys::mkdir_p(base_dir + "/homes/solo")
+    rig_assert(
+      station_sys::write_file_atomic(
+        base_dir + "/homes/solo/.credentials.json",
+        "{\"claudeAiOauth\":{\"accessToken\":\"tok-initial-v1\"}}".to_bytes(),
+      ),
+      "write initial solo credentials",
+    )
+    let rig_c = HubTestRig::start(w, s, config_json=Some(cfg_c))
+    rig_c.set_profile_status("solo", fo_check_json("ok"), fo_quota_json("ok", 0))
+    let (kc, tidc) = rig_c.open_chat(runtime="claude", title="fb44-force")
+    rig_assert(rig_c.send_message(tidc, "force test").status == 200, "fb44-c send")
+    let tc1 = rig_c.wait_turn()
+    tc1.mark_written()
+    tc1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    // Sync barrier with actor: before Checked returns, launch count MUST stay strictly == 1!
+    let _ = rig_c.http(host_sessions::Command::ListChats)
+    rig_assert(rig_c.turn_count() == 1, "fb44-c launch count must stay 1 before Checked returns, got " + rig_c.turn_count().to_string())
+    // Simulate OAuth token auto-refresh on disk during check, then deliver Checked(state=ok, ticket=1L, gen:1).
+    rig_assert(
+      station_sys::write_file_atomic(
+        base_dir + "/homes/solo/.credentials.json",
+        "{\"claudeAiOauth\":{\"accessToken\":\"tok-renewed-v2\"}}".to_bytes(),
+      ),
+      "simulate oauth renew on disk",
+    )
+    rig_assert(
+      rig_c.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::Checked(0L, "solo", fo_check_json("ok", checked_at=2000L), false, 1L, "gen:1", ""))),
+      "deliver Checked(ok) after token renew",
+    )
+    host_sessions::wake()
+    // Same turn automatically resumes for 2nd attempt!
+    let tc2 = rig_c.wait_turn()
+    rig_assert(tc2.profile == "solo" && tc2.turn == tc1.turn, "fb44-c Checked(ok) resumed same turn on solo")
+    rig_assert(rig_c.turn_count() == 2, "fb44-c launch count == 2 on retry")
+    tc2.mark_written()
+    tc2.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    rig_c.wait_idle(kc)
+    rig_assert(rig_c.turn_count() == 2, "fb44-c total launches strictly == 2 after 2nd refusal, got " + rig_c.turn_count().to_string())
+    let dbc = rig_c.db()
+    let solo_chk = match dbc.first("SELECT check_json FROM profile_status WHERE profile='solo'", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "check_json") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    dbc.close()
+    rig_assert(solo_chk.contains("\"state\":\"login\""), "fb44-c 2nd refusal persisted state=login: " + solo_chk)
+    rig_c.close()
+
+    // (d) R5 P1-1: Stop during auth recheck wait -> 200 -> late Checked(ok) does NOT launch 2nd runner!
+    let cfg_d = fo_profiles_cfg(base_dir, [fo_sub_profile(base_dir, "solo-stop")])
+    let rig_d = HubTestRig::start(w, s, config_json=Some(cfg_d))
+    rig_d.set_profile_status("solo-stop", fo_check_json("ok"), fo_quota_json("ok", 0))
+    let (kd, tidd) = rig_d.open_chat(runtime="claude", title="fb44-stop-wait")
+    rig_assert(rig_d.send_message(tidd, "stop while waiting").status == 200, "fb44-d send")
+    let td1 = rig_d.wait_turn()
+    td1.mark_written()
+    td1.set_runtime_id("fixture-session-with-context")
+    td1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let _ = rig_d.http(host_sessions::Command::ListChats)
+    // R6 P1-1: POST /sessions/<key>/compact while suspended awaiting recheck MUST return 409 busy!
+    let (cmp_st, _) = rig_d.member_post("/sessions/" + kd + "/compact", "{}")
+    rig_assert(cmp_st == 409, "fb44-d compact while waiting must return 409, got " + cmp_st.to_string())
+    let (stop_st, _) = rig_d.member_post("/sessions/" + kd + "/stop", "{}")
+    rig_assert(stop_st == 200, "fb44-d stop while waiting 200, got " + stop_st.to_string())
+    // Late Checked(ok) arrives after stop -> must NOT spawn 2nd turn!
+    rig_assert(rig_d.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::Checked(0L, "solo-stop", fo_check_json("ok", checked_at=2000L), false, 1L, "gen:1", ""))), "fb44-d late Checked")
+    host_sessions::wake()
+    let _ = rig_d.http(host_sessions::Command::ListChats)
+    rig_assert(rig_d.turn_count() == 1, "fb44-d launch count stays 1 after stop + late Checked(ok), got " + rig_d.turn_count().to_string())
+    rig_assert(rig_d.session_field(kd, "running") == "0", "fb44-d running==0 after stop")
+    rig_d.close()
+
+    // (e) R5 P1-2: New message during auth recheck wait queues (no concurrent 2nd turn) -> Checked(login) finishes turn 1
+    //     with ended_at & outcome -> queued message runs sequentially -> running==0!
+    let cfg_e = fo_profiles_cfg(base_dir, [fo_sub_profile(base_dir, "solo-msg")])
+    let rig_e = HubTestRig::start(w, s, config_json=Some(cfg_e))
+    rig_e.set_profile_status("solo-msg", fo_check_json("ok"), fo_quota_json("ok", 0))
+    let (ke, tide) = rig_e.open_chat(runtime="claude", title="fb44-msg-wait")
+    rig_assert(rig_e.send_message(tide, "first msg").status == 200, "fb44-e send 1")
+    let te1 = rig_e.wait_turn()
+    te1.mark_written()
+    te1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let _ = rig_e.http(host_sessions::Command::ListChats)
+    // Send 2nd message while turn 1 is suspended awaiting recheck -> MUST queue, NOT spawn concurrent turn!
+    rig_assert(rig_e.send_message(tide, "queued msg").status == 200, "fb44-e send 2")
+    let _ = rig_e.http(host_sessions::Command::ListChats)
+    rig_assert(rig_e.turn_count() == 1, "fb44-e queued message must not spawn concurrent turn, got " + rig_e.turn_count().to_string())
+    // Checked(ok) resumes turn 1 -> complete turn 1 -> queued message automatically runs as turn 2!
+    rig_assert(rig_e.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::Checked(0L, "solo-msg", fo_check_json("ok", checked_at=2000L), false, 1L, "gen:1", ""))), "fb44-e Checked(ok)")
+    host_sessions::wake()
+    let te1_retry = rig_e.wait_turn()
+    rig_assert(te1_retry.turn == te1.turn, "fb44-e resumed turn 1 first")
+    te1_retry.mark_written()
+    let _ = rig_e.mcp_ok(te1_retry.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("t1 ok"))]))
+    te1_retry.complete()
+    let te2 = rig_e.wait_turn()
+    rig_assert(te2.turn != te1.turn && te2.prompt.contains("queued msg"), "fb44-e queued msg ran sequentially after turn 1")
+    te2.mark_written()
+    let _ = rig_e.mcp_ok(te2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("t2 ok"))]))
+    te2.complete()
+    rig_e.wait_idle(ke)
+    let dbe = rig_e.db()
+    let open_turns = match dbe.first("SELECT COUNT(*) AS c FROM turns WHERE session_key=?1 AND ended_at IS NULL", [base_codec::json_str(ke)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int64(); _ => -1L }
+      _ => -1L
+    }
+    dbe.close()
+    rig_assert(open_turns == 0L && rig_e.session_field(ke, "running") == "0", "fb44-e zero leaked open turns & running==0")
+    rig_e.close()
+
+    // (f) R5 P1-3: Deleting sole profile during auth recheck wait -> 200 -> turn immediately settled (running=0, ended_at!=NULL), launch count == 1!
+    let cfg_f = fo_profiles_cfg(base_dir, [fo_sub_profile(base_dir, "solo-del")])
+    let rig_f = HubTestRig::start(w, s, config_json=Some(cfg_f))
+    let dbf0 = rig_f.db()
+    let _ = dbf0.exec("CREATE TABLE IF NOT EXISTS session_count_meta(id INTEGER PRIMARY KEY, version INTEGER NOT NULL, complete INTEGER NOT NULL); INSERT OR REPLACE INTO session_count_meta(id,version,complete) VALUES(1,1,1); CREATE TABLE IF NOT EXISTS session_count_totals(kind TEXT NOT NULL, ws TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(kind, ws)); CREATE TABLE IF NOT EXISTS session_count_groups(kind TEXT NOT NULL, ws TEXT NOT NULL, connect TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(kind, ws, connect));")
+    dbf0.close()
+    rig_f.set_profile_status("solo-del", fo_check_json("ok"), fo_quota_json("ok", 0))
+    let (kf, tidf) = rig_f.open_chat(runtime="claude", title="fb44-del-wait")
+    rig_assert(rig_f.send_message(tidf, "delete profile while waiting").status == 200, "fb44-f send")
+    let tf1 = rig_f.wait_turn()
+    tf1.mark_written()
+    tf1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let _ = rig_f.http(host_sessions::Command::ListChats)
+    let (del_st, _) = rig_f.member_delete("/profiles/solo-del")
+    rig_assert(del_st == 200, "fb44-f DELETE /profiles/solo-del 200, got " + del_st.to_string())
+    // Barrier: let the actor finish post-delete `deliver_pending` (from the removal notice) before reading DB.
+    let _ = rig_f.http(host_sessions::Command::ListChats)
+    rig_f.wait_idle(kf)
+    rig_assert(rig_f.turn_count() == 1 && rig_f.session_field(kf, "running") == "0", "fb44-f delete settled turn immediately with running==0")
+    let dbf = rig_f.db()
+    let open_f = match dbf.first("SELECT COUNT(*) AS c FROM turns WHERE session_key=?1 AND ended_at IS NULL", [base_codec::json_str(kf)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int64(); _ => -1L }
+      _ => -1L
+    }
+    dbf.close()
+    rig_assert(open_f == 0L, "fb44-f delete wrote ended_at on suspended turn")
+    rig_f.close()
+
+    // (g) R6 P1-2: Multi-session A+B batch settlement on same profile:
+    //     A and B both suspended on `solo-batch`, B has a queued new message; A's retry fails `start_runner` ->
+    //     B MUST STILL resume its original turn first (never raced by `deliver_pending`), then run its queued message,
+    //     with zero `ended_at IS NULL` orphan turns!
+    let cfg_g = fo_profiles_cfg(base_dir, [fo_sub_profile(base_dir, "solo-batch")])
+    rig_assert(
+      station_sys::write_file_atomic(
+        base_dir + "/homes/solo-batch/.credentials.json",
+        "{\"claudeAiOauth\":{\"accessToken\":\"tok-batch-v1\"}}".to_bytes(),
+      ),
+      "write solo-batch credentials",
+    )
+    let rig_g = HubTestRig::start(w, s, config_json=Some(cfg_g))
+    rig_g.set_profile_status("solo-batch", fo_check_json("ok"), fo_quota_json("ok", 0))
+    let (ka_g, tida_g) = rig_g.open_chat(runtime="claude", title="fb44-batch-a")
+    let (kb_g, tidb_g) = rig_g.open_chat(runtime="claude", title="fb44-batch-b")
+    rig_assert(rig_g.send_message(tida_g, "msg a1").status == 200, "fb44-g send a1")
+    let tga1 = rig_g.wait_turn()
+    tga1.mark_written()
+    rig_assert(rig_g.send_message(tidb_g, "msg b1").status == 200, "fb44-g send b1")
+    let tgb1 = rig_g.wait_turn()
+    tgb1.mark_written()
+    tga1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    tgb1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let _ = rig_g.http(host_sessions::Command::ListChats)
+    rig_assert(rig_g.send_message(tidb_g, "msg b2 queued").status == 200, "fb44-g send b2")
+    rig_assert(rig_g.turn_count() == 2, "fb44-g no concurrent turn before Checked")
+    // Inject a single start_runner error so A's retry fails while B's retry succeeds!
+    rig_g.fail_next_start("simulated start failure for A")
+    // Latest check ticket for `solo-batch` is 2L (1L from A, 2L from B).
+    rig_assert(
+      rig_g.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::Checked(0L, "solo-batch", fo_check_json("ok", checked_at=3000L), false, 2L, "gen:1", ""))),
+      "fb44-g Checked(ok)",
+    )
+    host_sessions::wake()
+    // B's ORIGINAL turn MUST resume first (NOT raced by b2 queued!), and then deferred `deliver_pending`
+    // delivers the queued message `msg b2 queued` as a steer into the resumed turn `tgb1_retry`!
+    let tgb1_retry = rig_g.wait_turn()
+    rig_assert(tgb1_retry.key == kb_g && tgb1_retry.turn == tgb1.turn, "fb44-g B resumed original turn first, got key=" + tgb1_retry.key + " turn=" + tgb1_retry.turn)
+    let steered_b2 = tgb1_retry.take_steer(w, timeout_ms=2000L).unwrap_or("")
+    rig_assert(steered_b2.contains("msg b2 queued"), "fb44-g deferred deliver_pending steered queued msg into resumed B turn: " + steered_b2)
+    tgb1_retry.mark_written()
+    let _ = rig_g.mcp_ok(tgb1_retry.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("b1+b2 ok"))]))
+    tgb1_retry.complete()
+    rig_g.wait_idle(ka_g)
+    rig_g.wait_idle(kb_g)
+    let dbg = rig_g.db()
+    let open_g = match dbg.first("SELECT COUNT(*) AS c FROM turns WHERE session_key IN (?1, ?2) AND ended_at IS NULL", [base_codec::json_str(ka_g), base_codec::json_str(kb_g)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int64(); _ => -1L }
+      _ => -1L
+    }
+    dbg.close()
+    rig_assert(open_g == 0L, "fb44-g zero orphan ended_at IS NULL turns across A+B")
+    rig_g.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}
+
+// 3. fb68-account-restricted.test.ts (100% real production `failover_recheck.pion`, ZERO test-side blocked writes!):
+// Anthropic Verification Portal restriction -> production `failover_recheck` writes `state="blocked", restricted=true`
+// into SQLite `profile_status` -> immediately switches to healthy without retrying restricted -> persists across restart!
+// Also verifies when ALL profiles are `blocked`, `open_chat` refuses (400) instead of picking a blocked profile!
+fn suite_fb68_restricted(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-fb68-" + station_sys::random_hex(6).unwrap_or("0")
+    let restricted_msg = "API Error: Your account can't receive replies from Claude right now. You can find the next step in the Anthropic Verification Portal"
+    let cfg = fo_profiles_cfg(base_dir, [
+      fo_sub_profile(base_dir, "sh-restricted", name="diana@example.com"),
+      fo_sub_profile(base_dir, "healthy", name="healthy@example.com"),
+    ])
+    let rig = HubTestRig::start(w, s, config_json=Some(cfg))
+    rig.set_profile_status("sh-restricted", fo_check_json("ok"), fo_quota_json("ok", 0))
+    rig.set_profile_status("healthy", fo_check_json("ok"), fo_quota_json("ok", 60))
+
+    let (key, tid) = rig.open_chat(runtime="claude", title="fb68-chat")
+    rig_assert(rig.send_message(tid, "hello restricted").status == 200, "fb68 send")
+    let t1 = rig.wait_turn()
+    rig_assert(t1.profile == "sh-restricted", "fb68 0% profile picked first: " + t1.profile)
+    t1.mark_written()
+    // Production `failover_recheck.pion` alone handles RESTRICTED_MSG -> writes blocked to SQLite -> switches to healthy!
+    t1.fail_typed(host_sessions::TurnFailKind::Auth, restricted_msg)
+
+    let t2 = rig.wait_turn()
+    rig_assert(t2.profile == "healthy", "fb68 production recheck switched directly to healthy: " + t2.profile)
+    t2.mark_written()
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t2.complete()
+    rig.wait_idle(key)
+
+    let db = rig.db()
+    let qj = match db.first("SELECT quota_json FROM profile_status WHERE profile='sh-restricted'", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "quota_json") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    db.close()
+    rig_assert(qj.contains("\"state\":\"blocked\"") && qj.contains("\"restricted\":true"), "production wrote blocked+restricted to SQLite: " + qj)
+    for tx in rig.entries_texts(tid) {
+      rig_assert(!tx.contains("Verification Portal"), "fb68 error must not leak to chat: " + tx)
+    }
+
+    // Restart station over same SQLite DB: blocked quota persists and new chat still skips sh-restricted!
+    let dir = rig.data
+    rig.stop_keep_dir()
+    let rig2 = HubTestRig::start_in_dir(w, s, dir)
+    let (k2, tid2) = rig2.open_chat(runtime="claude", title="fb68-after-restart")
+    // Routine background quota polls (ok, signedOut, and borrowed HostSaid) after restart must NOT overwrite persisted `blocked`/`restricted`!
+    let (q_bg_st, _) = rig2.member_post("/profiles/sh-restricted/quota", "{}")
+    rig_assert(q_bg_st == 200, "POST /profiles/sh-restricted/quota 200")
+    rig2.set_profile_status("sh-restricted", fo_check_json("ok"), fo_quota_json("blocked", 0, checked_at=1700000040000L, restricted=true))
+    let bg_ok = fo_quota_json("ok", 10, checked_at=1700000050000L)
+    let bg_signed_out = "{\"state\":\"unavailable\",\"signedOut\":true,\"detail\":\"expired\",\"checkedAt\":1700000051000}"
+    let host_said_ok = "{\"check\":{\"state\":\"ok\",\"checkedAt\":1700000052000},\"quota\":" + bg_ok + "}"
+    rig_assert(rig2.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::QuotaChecked(0L, "sh-restricted", bg_ok, 1L, 1L))), "send routine bg ok quota")
+    host_sessions::wake()
+    rig_assert(rig2.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::QuotaChecked(0L, "sh-restricted", bg_signed_out, 1L, 1L))), "send routine bg signedOut quota")
+    host_sessions::wake()
+    rig_assert(rig2.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::HostSaid(0L, "sh-restricted", false, host_said_ok, "", false))), "send routine bg HostSaid ok")
+    host_sessions::wake()
+    let _ = rig2.http(host_sessions::Command::ListChats)
+    let db_hs = rig2.db()
+    let q_after_hs = match db_hs.first("SELECT quota_json FROM profile_status WHERE profile='sh-restricted'", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "quota_json") { Str(s) => s; _ => "" }
+      _ => ""
+    }
+    db_hs.close()
+    rig_assert(q_after_hs.contains("\"state\":\"blocked\"") && q_after_hs.contains("\"restricted\":true"), "bg QuotaChecked/HostSaid kept blocked+restricted: " + q_after_hs)
+    // R6 P2-3: Background Claude setup-token `Probed` with real ticket (3L) & gen hitting `profiles_member.pion:1076`.
+    let setup_tok_gen = "74ba324334c142a90c021aba3944b0eab8684d83172c9d557d8790c914a898ee"
+    rig_assert(
+      station_sys::write_file_atomic(
+        base_dir + "/homes/sh-restricted/.credentials.json",
+        "{\"claudeAiOauth\":{\"accessToken\":\"sk-ant-oat01-test-setup-token-1234567890\",\"scopes\":[\"user:inference\"],\"expiresAt\":9999999999999}}".to_bytes(),
+      ),
+      "write setup-token credentials for Probed test",
+    )
+    let (chk_st, _) = rig2.member_post("/profiles/sh-restricted/check", "{}")
+    rig_assert(chk_st == 200, "POST /profiles/sh-restricted/check 200")
+    rig2.set_profile_status("sh-restricted", fo_check_json("ok"), fo_quota_json("unsupported", 0, checked_at=1700000040000L))
+    rig_assert(
+      rig2.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::Checked(0L, "sh-restricted", fo_check_json("ok", checked_at=1700000053000L), true, 2L, setup_tok_gen, ""))),
+      "trigger background token_quota begin_probe",
+    )
+    host_sessions::wake()
+    let _ = rig2.http(host_sessions::Command::ListChats)
+    rig2.set_profile_status("sh-restricted", fo_check_json("ok"), fo_quota_json("blocked", 0, checked_at=1700000054000L, restricted=true))
+    let probed_info = "{\"status\":\"allowed\",\"utilization\":0.2,\"resetsAt\":1800000000,\"rateLimitType\":\"five_hour\"}"
+    rig_assert(
+      rig2.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::Probed(0L, "sh-restricted", setup_tok_gen, probed_info, "told", 3L))),
+      "send late bg Probed with real ticket and generation",
+    )
+    host_sessions::wake()
+    let _ = rig2.http(host_sessions::Command::ListChats)
+    let db_r2 = rig2.db()
+    let q_after_bg = match db_r2.first("SELECT quota_json FROM profile_status WHERE profile='sh-restricted'", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "quota_json") { Str(s) => s; _ => "" }
+      _ => ""
+    }
+    db_r2.close()
+    rig_assert(q_after_bg.contains("\"state\":\"blocked\"") && q_after_bg.contains("\"restricted\":true"), "bg Probed kept blocked+restricted: " + q_after_bg)
+
+    let r_send = rig2.send_message(tid2, "after restart")
+    rig_assert(r_send.status == 200, "fb68 restart send: status=" + r_send.status.to_string() + " body=" + r_send.body)
+    let t3 = rig2.wait_turn()
+    rig_assert(t3.profile == "healthy", "fb68 after restart skips blocked sh-restricted: " + t3.profile)
+    t3.mark_written()
+    let _ = rig2.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t3.complete()
+    rig2.wait_idle(k2)
+
+    // When ALL profiles are blocked, `open_local` fallback must refuse (400) instead of picking a blocked profile!
+    rig2.set_profile_status("healthy", fo_check_json("ok"), fo_quota_json("blocked", 0, checked_at=2L, restricted=true))
+    let all_blocked = rig2.http(host_sessions::Command::Open(base_codec::json_stringify(base_codec::json_obj([
+      ("runtime", base_codec::json_str("claude")),
+      ("workspace", base_codec::json_str("ws")),
+    ]))))
+    rig_assert(all_blocked.status == 400, "all blocked profiles must refuse open_chat (400), got " + all_blocked.status.to_string())
+    rig2.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}
+
+// 4. api-key-priority.test.ts:
+// (a) Live actor loop 402 credit grace retry: strike 1 (15s) -> strike 2 (30s) ->
+//     successful turn resets strikes -> strike 1 (15s) -> strike 2 (30s) -> strike 3 fails over to priority 1 (`ant`)
+//     -> 15m cooldown expiry recovers priority 0 (`or`)!
+// (b) Live overage-credits notice ordering (`runAccountChanged` strictly before `overageCredits`), dedup across turns & restart,
+//     AND new window reset + mid-turn 98% -> 100% cross re-posting overage notice with updated balance `"59,100.5"` (TS:383-408)!
+fn suite_api_key_priority(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-apikey-" + station_sys::random_hex(6).unwrap_or("0")
+    let _ = station_sys::mkdir_p(base_dir + "/homes/or")
+    let _ = station_sys::mkdir_p(base_dir + "/homes/ant")
+    let cfg = fo_profiles_cfg(base_dir, [
+      base_codec::json_obj([
+        ("id", base_codec::json_str("or")),
+        ("name", base_codec::json_str("OpenRouter")),
+        ("runtime", base_codec::json_str("claude")),
+        ("home", base_codec::json_str(base_dir + "/homes/or")),
+        ("priority", base_codec::json_int(0)),
+        ("models", base_codec::json_arr([base_codec::json_str("claude-sonnet-4")])),
+        ("access", base_codec::json_obj([
+          ("kind", base_codec::json_str("api-provider")),
+          ("provider", base_codec::json_str("openrouter")),
+          ("key", base_codec::json_str("sk-or")),
+        ])),
+      ]),
+      base_codec::json_obj([
+        ("id", base_codec::json_str("ant")),
+        ("name", base_codec::json_str("Anthropic API")),
+        ("runtime", base_codec::json_str("claude")),
+        ("home", base_codec::json_str(base_dir + "/homes/ant")),
+        ("priority", base_codec::json_int(1)),
+        ("models", base_codec::json_arr([base_codec::json_str("claude-sonnet-4")])),
+        ("access", base_codec::json_obj([
+          ("kind", base_codec::json_str("anthropic-api")),
+          ("key", base_codec::json_str("sk-ant")),
+        ])),
+      ]),
+    ])
+    let rig = HubTestRig::start(w, s, config_json=Some(cfg))
+    rig.set_profile_status("or", fo_check_json("ok"), fo_quota_json("unsupported", 0))
+    rig.set_profile_status("ant", fo_check_json("ok"), fo_quota_json("unsupported", 0))
+
+    let (key, tid) = rig.open_chat(runtime="claude", title="api-402")
+    rig_assert(rig.send_message(tid, "start 402").status == 200, "send 402")
+    let t1 = rig.wait_turn()
+    rig_assert(t1.profile == "or", "starts on priority 0 OpenRouter: " + t1.profile)
+    t1.mark_written()
+    let err402 = "HTTP 402: This request requires more credits, or fewer max_tokens"
+    t1.fail_typed(host_sessions::TurnFailKind::RateLimit, err402)
+    rig.wait_idle(key)
+    rig_assert(rig.session_field(key, "profile") == "or", "strike 1 stays on or")
+    rig.advance_ms(14000L)
+    rig_assert(rig.try_wait_turn(timeout_ms=50L).is_none(), "no retry at 14s")
+    rig.advance_ms(1000L)
+    let t2 = rig.wait_turn()
+    rig_assert(t2.profile == "or", "strike 1 retry fires at 15s on or")
+    t2.mark_written()
+    t2.fail_typed(host_sessions::TurnFailKind::RateLimit, err402)
+    rig.wait_idle(key)
+    rig.advance_ms(29000L)
+    rig_assert(rig.try_wait_turn(timeout_ms=50L).is_none(), "no retry at 29s")
+    rig.advance_ms(1000L)
+    let t3 = rig.wait_turn()
+    rig_assert(t3.profile == "or", "strike 2 retry fires at 30s on or")
+    t3.mark_written()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("recovered"))]))
+    t3.complete()
+    rig.wait_idle(key)
+
+    rig.advance_ms(15000L)
+    rig_assert(rig.send_message(tid, "second wave 402").status == 200, "send wave 2")
+    let t4 = rig.wait_turn()
+    rig_assert(t4.profile == "or", "still on or")
+    t4.mark_written()
+    t4.fail_typed(host_sessions::TurnFailKind::RateLimit, err402)
+    rig.wait_idle(key)
+    rig_assert(rig.session_field(key, "profile") == "or", "reset strike 1 stays on or")
+    rig.advance_ms(15000L)
+    let t5 = rig.wait_turn()
+    t5.mark_written()
+    t5.fail_typed(host_sessions::TurnFailKind::RateLimit, err402)
+    rig.wait_idle(key)
+    rig.advance_ms(30000L)
+    let t6 = rig.wait_turn()
+    t6.mark_written()
+    t6.fail_typed(host_sessions::TurnFailKind::RateLimit, err402)
+    let t7 = rig.wait_turn()
+    rig_assert(t7.profile == "ant", "strike 3 failed over to priority 1 ant: " + t7.profile)
+    t7.mark_written()
+    let _ = rig.mcp_ok(t7.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done on ant"))]))
+    t7.complete()
+    rig.wait_idle(key)
+
+    rig.advance_ms(15L * 60000L + 1000L)
+    let (k_rec, tid_rec) = rig.open_chat(runtime="claude", title="api-recovered")
+    rig_assert(rig.send_message(tid_rec, "recovered?").status == 200, "send recovered")
+    let t_rec = rig.wait_turn()
+    rig_assert(t_rec.profile == "or", "after 15m cooldown, priority 0 or is preferred again: " + t_rec.profile)
+    t_rec.mark_written()
+    let _ = rig.mcp_ok(t_rec.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t_rec.complete()
+    rig.wait_idle(k_rec)
+    rig.close()
+
+    // (b) Overage credits notice: switch notice < overage notice, dedupes across turns & restart,
+    //     and re-posts with updated balance on new window 98% -> 100% mid-turn cross (TS:383-408)!
+    let cfg_ov = fo_profiles_cfg(base_dir, [
+      fo_sub_profile(base_dir, "cx-inc", runtime="codex", name="alice@example.com", models=["gpt-6.2-astra"]),
+      fo_sub_profile(base_dir, "cx-over", runtime="codex", name="bob@example.com", models=["gpt-6.2-astra"]),
+    ])
+    let rig_ov = HubTestRig::start(w, s, config_json=Some(cfg_ov))
+    let resets_at = 1700000000000L + 5L * 86400000L
+    rig_ov.set_profile_status("cx-inc", fo_check_json("ok", account="alice@example.com"), fo_quota_json("ok", 20, checked_at=1700000000000L, resets_at=resets_at, minutes=10080))
+    rig_ov.set_profile_status("cx-over", fo_check_json("ok", account="bob@example.com"), fo_quota_json("ok", 100, checked_at=1700000000000L, resets_at=resets_at, minutes=10080, balance="60822.8163200000"))
+
+    let (ko, tido) = rig_ov.open_chat(runtime="codex", title="overage-test")
+    rig_assert(rig_ov.send_message(tido, "turn 1").status == 200, "ov send 1")
+    let to1 = rig_ov.wait_turn()
+    rig_assert(to1.profile == "cx-inc", "ov starts on cx-inc: " + to1.profile)
+    to1.mark_written()
+    rig_ov.advance_ms(5000L)
+    rig_ov.set_profile_status("cx-inc", fo_check_json("ok", account="alice@example.com"), fo_quota_json("ok", 100, checked_at=1700000005000L, resets_at=resets_at, minutes=10080))
+    to1.fail_typed(host_sessions::TurnFailKind::RateLimit, "usage limit reached")
+    let to2 = rig_ov.wait_turn()
+    rig_assert(to2.profile == "cx-over", "ov switched to cx-over: " + to2.profile)
+    to2.mark_written()
+    let _ = rig_ov.mcp_ok(to2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    to2.complete()
+    rig_ov.wait_idle(ko)
+
+    let db_ov = rig_ov.db()
+    let notice_keys : Array[String] = []
+    match db_ov.all("SELECT notice FROM entries WHERE thread=?1 AND notice IS NOT NULL ORDER BY n ASC", [base_codec::json_str(tido)]) {
+      Ok(rows) => {
+        for r in rows {
+          match sql_db::row_val(r, "notice") { Str(ns) => notice_keys.push(ns); _ => () }
+        }
+      }
+      Err(_) => ()
+    }
+    db_ov.close()
+    let mut sw_idx = -1
+    let mut ov_idx = -1
+    let mut ov_cnt = 0
+    for i in 0..<notice_keys.length() {
+      if notice_keys[i].contains("station.notice.runAccountChanged") && sw_idx < 0 { sw_idx = i }
+      if notice_keys[i].contains("station.notice.overageCredits") {
+        if ov_idx < 0 { ov_idx = i }
+        ov_cnt += 1
+      }
+    }
+    rig_assert(sw_idx >= 0 && ov_idx > sw_idx && ov_cnt == 1, "overage notice strictly after switch notice once")
+
+    // Restart station over same DB -> turn 3 on cx-over must NOT duplicate overage notice!
+    let ov_dir = rig_ov.data
+    rig_ov.stop_keep_dir()
+    let rig_ov2 = HubTestRig::start_in_dir(w, s, ov_dir, initial_wall_ms=1700000020000L)
+    rig_assert(rig_ov2.send_message(tido, "turn 3 after restart").status == 200, "ov send 3")
+    let to3 = rig_ov2.wait_turn()
+    rig_assert(to3.profile == "cx-over", "ov stays on cx-over after restart")
+    to3.mark_written()
+    let _ = rig_ov2.mcp_ok(to3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    to3.complete()
+    rig_ov2.wait_idle(ko)
+
+    // New window after reset coupon: start turn 4 at 98% (still 1 notice), then cross 100% mid-turn -> 2nd notice with 59,100.5!
+    rig_ov2.advance_ms(10000L)
+    let reset_at = rig_ov2.clock.now_wall()
+    let new_resets_at = reset_at + 7L * 86400000L
+    let reset_q = fo_quota_json("ok", 0, checked_at=reset_at, resets_at=new_resets_at, minutes=10080, balance="59100.5000")
+    rig_assert(rig_ov2.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::QuotaResetDone(0L, "cx-over", "", 200, "{}", reset_q, false))), "send QuotaResetDone")
+    host_sessions::wake()
+    let _ = rig_ov2.http(host_sessions::Command::ListChats)
+
+    // Trigger real `POST /profiles/cx-over/quota` so `profiles.tokens.begin_quota("cx-over")` issues valid positive ticket 1L (login_gen 1L)
+    // and synchronously wait for its WaitPool probe reply before seeding 98% for turn 4.
+    let (q_st, _) = rig_ov2.member_post("/profiles/cx-over/quota", "{}")
+    rig_assert(q_st == 200, "POST /profiles/cx-over/quota 200")
+
+    rig_ov2.set_profile_status("cx-over", fo_check_json("ok", account="bob@example.com"), fo_quota_json("ok", 98, checked_at=reset_at, resets_at=new_resets_at, minutes=10080, balance="59100.5000"))
+    rig_assert(rig_ov2.send_message(tido, "turn 4 mid-turn cross").status == 200, "ov send 4")
+    let to4 = rig_ov2.wait_turn()
+    to4.mark_written()
+
+    // Cross 100% mid-turn via real `ProfileDone::QuotaChecked` with valid positive ticket 1L and login_gen 1L
+    // (NO pre-writing 100% to SQLite!): `profiles_member.pion:1023` validates ticket & writes new quota -> triggers `on_quota_updated`!
+    let cross_q = fo_quota_json("ok", 100, checked_at=reset_at + 1000L, resets_at=new_resets_at, minutes=10080, balance="59100.5000")
+    rig_assert(rig_ov2.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::QuotaChecked(0L, "cx-over", cross_q, 1L, 1L))), "send mid-turn QuotaChecked with valid ticket")
+    host_sessions::wake()
+    let _ = rig_ov2.http(host_sessions::Command::ListChats)
+    let _ = rig_ov2.mcp_ok(to4.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    to4.complete()
+    rig_ov2.wait_idle(ko)
+
+    let db_ov2 = rig_ov2.db()
+    let ov_notices : Array[String] = []
+    match db_ov2.all("SELECT notice FROM entries WHERE thread=?1 AND notice LIKE '%station.notice.overageCredits%' ORDER BY n ASC", [base_codec::json_str(tido)]) {
+      Ok(rows) => {
+        for r in rows {
+          match sql_db::row_val(r, "notice") { Str(ns) => ov_notices.push(ns); _ => () }
+        }
+      }
+      Err(_) => ()
+    }
+    db_ov2.close()
+    rig_assert(ov_notices.length() == 2, "expected 2 overage notices after new window 98%->100% cross, got " + ov_notices.length().to_string())
+    rig_assert(ov_notices[1].contains("59,100.5"), "2nd overage notice carries updated balance 59,100.5: " + ov_notices[1])
+    rig_ov2.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}

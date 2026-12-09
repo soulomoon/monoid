@@ -3,6 +3,7 @@ import "host_upkeep"
 import "sql_db"
 
 extern "C" fn chmod(path : Ptr, mode : Int) -> Int
+extern "C" fn clock() -> Int64
 
 // A connect moved between two stations' data directories (host_upkeep `connects_move.pion`), the other station's
 // `connect.take`/`connect.holds` answered by its own production entry, the mesh stood in for by what the case gives.
@@ -224,6 +225,8 @@ pub fn connect_case(w : World, a : String, b : String, case : String) -> Result[
     return Ok(())
   }
   if case == "connect-directory" { return directory_case(w,a,b) }
+  if case == "connect-plugin-claim" { return plugin_claim_case(w,a,b) }
+  if case == "connect-plugin-hand" { return plugin_hand_case(w,a,b) }
   Err("unknown case " + case)
 }
 
@@ -404,14 +407,15 @@ fn directory_case(w : World, a : String, b : String) -> Result[Unit,String] {
     }
     Err(e) => return Err(e)
   }
-  // (the paging's cost against one whole read of the directory on the same machine, never a time of the wall: each
+  // (the paging's CPU cost against one whole read of the directory on the same machine, never wall time: each
   // page reads and sorts the directory once, so six pages are about six reads; a page that read it again for each
-  // claim was hundreds of reads)
-  let whole_at = clock_monotonic_us()
+  // claim was hundreds of reads. Process CPU time via POSIX clock() excludes preemption by parallel CI jobs.)
+  let whole_at = clock()
   let (all,rest) = host_upkeep::directory_page(w,big,"w1","",5000)
-  let one = clock_monotonic_us() - whole_at
+  let one_raw = clock() - whole_at
+  let one = if one_raw < 0L { 0L } else { one_raw }
   debug_assert(all.length() == 3000 && rest == "","3,000 in one page")
-  let started = clock_monotonic_us()
+  let started = clock()
   let mut cursor = ""
   let mut seen = 0
   let mut pages = 0
@@ -423,13 +427,235 @@ fn directory_case(w : World, a : String, b : String) -> Result[Unit,String] {
     if next == "" { break }
     cursor = next
   }
-  let took = clock_monotonic_us() - started
+  let took = clock() - started
   debug_assert(seen == 3000 && pages == 6,"3,000 in 6 pages: " + seen.to_string() + " in " + pages.to_string())
-  debug_assert(took < 30L * one + 50000L,"6 pages about 6 whole reads: " + (took / 1000L).to_string() + " ms against " + (one / 1000L).to_string() + " ms")
+  debug_assert(took < 30L * one + 50000L,"6 pages about 6 whole reads (CPU): " + (took / 1000L).to_string() + " ms against " + (one / 1000L).to_string() + " ms")
   // (none of the directory says a secret)
   let file = match fs_read(w,b + "/connects-directory.json") { Ok(t) => t; Err(e) => return Err(e) }
   debug_assert(!file.contains("\"sec\"") && !file.contains("appSecret"),"no secret in the directory")
+
+  // (split-brain simultaneous takeover tiebreak under partition: B and C both take over f1@A at the same epoch;
+  // after exchanging directories, the larger claimHash wins deterministically on both and the loser yields)
+  let sb_b = b + "-split-b"
+  let sb_c = c + "-split-c"
+  station_dir(w,sb_b,false)?
+  station_dir(w,sb_c,false)?
+  let base_claim = match base_codec::json_parse(CONNECT) {
+    Ok(e) => host_upkeep::claim_of_entry(e,"f1","A","w1","A",1L)
+    Err(e) => return Err(e)
+  }
+  let _ = host_upkeep::directory_merge(w,sb_b,[base_claim])?
+  let _ = host_upkeep::directory_merge(w,sb_c,[base_claim])?
+  let (claim_b,_) = match host_upkeep::connect_takeover(w,sb_b,"B","w1","w1",ask("cli_a",false),by,down) { Ok(v) => v; Err((n,e)) => return Err("split B: " + n.to_string() + " " + e) }
+  let (claim_c,_) = match host_upkeep::connect_takeover(w,sb_c,"C","w1","w1",ask("cli_a",false),by,down) { Ok(v) => v; Err((n,e)) => return Err("split C: " + n.to_string() + " " + e) }
+  debug_assert(epoch_said(claim_b) == "2" && epoch_said(claim_c) == "2","both took over at epoch 2")
+  let (_,b_yields) = host_upkeep::directory_merge_from(w,sb_b,"B","w1","w1",base_codec::json_arr(host_upkeep::directory_of(w,sb_c,"w1")),"",full)?
+  let (_,c_yields) = host_upkeep::directory_merge_from(w,sb_c,"C","w1","w1",base_codec::json_arr(host_upkeep::directory_of(w,sb_b,"w1")),"",full)?
+  let winner = if host_upkeep::compare_claims(claim_b,claim_c) > 0 { "B" } else { "C" }
+  debug_assert(dir_epoch(w,sb_b,"w1") == "f1@A " + winner + " 2" && dir_epoch(w,sb_c,"w1") == "f1@A " + winner + " 2","both converged on larger claimHash winner " + winner)
+  if winner == "C" {
+    debug_assert(b_yields.length() == 1 && c_yields.length() == 0,"loser B yields, winner C keeps")
+    debug_assert(host_upkeep::connect_yield(w,sb_b,"f1@A",b_yields[0].1)? && !connects_of(w,sb_b).contains("f1@A"),"B yielded after split-brain")
+  } else {
+    debug_assert(c_yields.length() == 1 && b_yields.length() == 0,"loser C yields, winner B keeps")
+    debug_assert(host_upkeep::connect_yield(w,sb_c,"f1@A",c_yields[0].1)? && !connects_of(w,sb_c).contains("f1@A"),"C yielded after split-brain")
+  }
+  // (connect_busy 409 guard: true while a move record exists in replica/connects-moving/)
+  let mv_dir = sb_b + "/replica/connects-moving"
+  if !fs_mkdir_p(w,mv_dir) { return Err("mkdir connects-moving") }
+  fs_write(w,mv_dir + "/m1.json","{\"id\":\"f1@A\",\"to\":\"C\",\"ws\":\"w1\",\"localsTo\":\"C\",\"transferId\":\"t1\",\"epoch\":2}")?
+  debug_assert(host_upkeep::connect_busy(w,sb_b,"f1@A") && !host_upkeep::connect_busy(w,sb_b,"other"),"connect_busy detects in-flight move")
+
+  // (pause-time edit/delete/disable & asking-busy 409, station/test/connect-directory.test.ts:446-469:
+  // 1) inside pause hook, connect_busy is true (blocking concurrent PUT/DELETE with 409);
+  // 2) an edit landing inside pause hook goes with the move to S;
+  // 3) a connect deleted or disabled inside pause hook returns 409 without dialing S and S never receives it)
+  let pm_h = b + "-pause-h"
+  let pm_s = c + "-pause-s"
+  station_dir(w,pm_h,false)?
+  station_dir(w,pm_s,false)?
+  fs_write(w,pm_h + "/config.json","{\"language\":\"en\",\"connects\":[" + CONNECT + "]}")?
+  let take_s = fn(req : base_codec::Json) -> Result[base_codec::Json,host_upkeep::PeerFail] {
+    match host_upkeep::connect_take(w,pm_s,"S","w1","H","w1",req) { Ok(v) => Ok(v); Err(e) => Err(host_upkeep::PeerFail::Refused(e)) }
+  }
+  let mut busy_during_pause = false
+  let mut resumed = 0
+  let edit_mv = host_upkeep::connect_move_paused(
+    w,pm_h,"H","w1","f1","S",Map::new(),
+    fn() -> Result[Unit,String] {
+      busy_during_pause = host_upkeep::connect_busy(w,pm_h,"f1")
+      host_upkeep::update_config(w,pm_h,fn(f : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+        match base_codec::json_obj_get(f,"connects") {
+          Some(Arr(cs)) => { match cs[0] { Obj(e) => base_codec::json_obj_set(e,"name",base_codec::json_str("renamed as it stopped")); _ => () }; Ok(true) }
+          _ => Ok(false)
+        }
+      })
+    },
+    fn() -> Unit { resumed = resumed + 1 },
+    take_s,tell,["H","S"],
+  )
+  debug_assert(edit_mv is Ok(_) && busy_during_pause && !host_upkeep::connect_busy(w,pm_h,"f1") && resumed == 1,"pause-time edit moves with connect and busy window opens/closes")
+  debug_assert(connects_of(w,pm_s).contains("renamed as it stopped"),"edited entry moved to S: " + connects_of(w,pm_s))
+  // Deleted inside pause hook: returns 409 without dialing S, S never receives f2@H, and busy is cleared.
+  let f2_json = "{\"id\":\"f2\",\"kind\":\"feishu\",\"enabled\":true,\"name\":\"Bot2\",\"feishu\":{\"appId\":\"cli_f2\",\"appSecret\":\"sec\"}}"
+  fs_write(w,pm_h + "/config.json","{\"language\":\"en\",\"connects\":[" + f2_json + "]}")?
+  let mut del_dialed = 0
+  let del_mv = host_upkeep::connect_move_paused(
+    w,pm_h,"H","w1","f2","S",Map::new(),
+    fn() -> Result[Unit,String] {
+      debug_assert(host_upkeep::connect_busy(w,pm_h,"f2"),"busy during delete pause")
+      fs_write(w,pm_h + "/config.json","{\"language\":\"en\",\"connects\":[]}")
+    },
+    fn() -> Unit { resumed = resumed + 1 },
+    fn(_ : base_codec::Json) -> Result[base_codec::Json,host_upkeep::PeerFail] { del_dialed = del_dialed + 1; Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))])) },
+    tell,["H","S"],
+  )
+  debug_assert((match del_mv { Err((409,_)) => true; _ => false }) && del_dialed == 0 && !connects_of(w,pm_s).contains("f2@H") && !host_upkeep::connect_busy(w,pm_h,"f2"),"deleted during pause returns 409 without dialing")
+  // Disabled inside pause hook: returns 409 without dialing S.
+  let f3_json = "{\"id\":\"f3\",\"kind\":\"feishu\",\"enabled\":true,\"name\":\"Bot3\",\"feishu\":{\"appId\":\"cli_f3\",\"appSecret\":\"sec\"}}"
+  fs_write(w,pm_h + "/config.json","{\"language\":\"en\",\"connects\":[" + f3_json + "]}")?
+  let mut dis_dialed = 0
+  let dis_mv = host_upkeep::connect_move_paused(
+    w,pm_h,"H","w1","f3","S",Map::new(),
+    fn() -> Result[Unit,String] {
+      fs_write(w,pm_h + "/config.json","{\"language\":\"en\",\"connects\":[{\"id\":\"f3\",\"kind\":\"feishu\",\"enabled\":false,\"name\":\"Bot3\",\"feishu\":{\"appId\":\"cli_f3\",\"appSecret\":\"sec\"}}]}")
+    },
+    fn() -> Unit { resumed = resumed + 1 },
+    fn(_ : base_codec::Json) -> Result[base_codec::Json,host_upkeep::PeerFail] { dis_dialed = dis_dialed + 1; Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))])) },
+    tell,["H","S"],
+  )
+  debug_assert((match dis_mv { Err((409,_)) => true; _ => false }) && dis_dialed == 0 && !connects_of(w,pm_s).contains("f3@H") && !host_upkeep::connect_busy(w,pm_h,"f3"),"disabled during pause returns 409 without dialing")
+
+  // (review R5, station/test/connect-directory.test.ts:796-823: if config.json was written by takeover
+  // at epoch 2 but connects-directory.json still holds the pre-takeover epoch-1 claim, a repeat takeover
+  // is refused 409 ("runs here already") and the next directory_refresh persists S@epoch-2 to disk)
+  let r5_s = b + "-r5-s"
+  station_dir(w,r5_s,false)?
+  let _ = host_upkeep::directory_merge(w,r5_s,[base_claim])?
+  let pre_dir = match fs_read(w,r5_s + "/connects-directory.json") { Ok(t) => t; Err(e) => return Err(e) }
+  match host_upkeep::connect_takeover(w,r5_s,"S","w1","w1",ask("cli_a",false),by,down) {
+    Ok((claim,local)) => debug_assert(local == "f1@A" && epoch_said(claim) == "2" && connects_of(w,r5_s).contains("\"epoch\":2"),"takeover wrote config.json at epoch 2")
+    Err((n,e)) => return Err("r5 takeover: " + n.to_string() + " " + e)
+  }
+  // Simulate directory_merge write failure by restoring the pre-takeover directory file on disk.
+  fs_write(w,r5_s + "/connects-directory.json",pre_dir)?
+  match host_upkeep::connect_takeover(w,r5_s,"S","w1","w1",ask("cli_a",false),by,down) {
+    Err((409,_)) => ()
+    _ => return Err("r5 repeat takeover must be refused 409")
+  }
+  let r5_ref = host_upkeep::directory_refresh(w,r5_s,"S","w1",None)?
+  debug_assert(r5_ref.yields.length() == 0 && dir_epoch(w,r5_s,"w1") == "f1@A S 2","directory recovered on next refresh: " + dir_epoch(w,r5_s,"w1"))
   Ok(())
 }
 
 fn jstr(j : base_codec::Json, k : String) -> String { match base_codec::json_get(j,k) { Some(Str(s)) => s; _ => "" } }
+
+// A connect plugin's claim (connect_directory.pion `plugin_connect_claim`): the first station to claim it holds it and
+// another told of it yields. Two that see each other as they first find it claim it once between them before they
+// exchange anything (only the leader of the stations both see makes a claim); one whose leader left claims it; two that
+// cannot see each other each claim it and hold one between them once they exchanged, whichever way.
+fn plugin_claim_case(w : World, a : String, b : String) -> Result[Unit,String] {
+  let full = fn(_ : String) -> Bool { true }
+  let must = fn(ok : Bool, why : String) -> Result[Unit,String] { if ok { Ok(()) } else { Err(why) } }
+  let known = fn(data : String, id : String) -> Bool { host_upkeep::plugin_connect_known(data,"w1",id) }
+  let exchange = fn() -> Result[Unit,String] {
+    let of_a = base_codec::json_arr(host_upkeep::directory_of(w,a,"w1"))
+    let of_b = base_codec::json_arr(host_upkeep::directory_of(w,b,"w1"))
+    let _ = host_upkeep::directory_merge_from(w,a,"A","w1","w1",of_b,"",full)?
+    let _ = host_upkeep::directory_merge_from(w,b,"B","w1","w1",of_a,"",full)?
+    Ok(())
+  }
+  let (ah,am) = host_upkeep::plugin_connect_claim(a,"A","w1","acme.echo")?
+  must(ah && am is Some(_),"A claims it")?
+  let (ah2,am2) = host_upkeep::plugin_connect_claim(a,"A","w1","acme.echo")?
+  must(ah2 && am2 is None,"asked again: held, nothing made anew")?
+  let _ = host_upkeep::directory_merge_from(w,b,"B","w1","w1",base_codec::json_arr(host_upkeep::directory_of(w,a,"w1")),"",full)?
+  let (bh,bm) = host_upkeep::plugin_connect_claim(b,"B","w1","acme.echo",online_full=["A","B"])?
+  must(!bh && bm is None,"B, told of A's claim, yields and claims nothing, whoever leads")?
+  // (both online: one claim made between them before any exchange, whichever asks first)
+  let both = ["A","B"]
+  let leader = host_upkeep::plugin_connect_leader("w1","acme.race",both)
+  must(leader == host_upkeep::plugin_connect_leader("w1","acme.race",["B","A"]) && (leader == "A" || leader == "B"),"one leader, whatever the order: " + leader)?
+  let (y,ym) = host_upkeep::plugin_connect_claim(b,"B","w1","acme.race",online_full=both)?
+  let (x,xm) = host_upkeep::plugin_connect_claim(a,"A","w1","acme.race",online_full=both)?
+  must(x != y && (x == (leader == "A")) && (xm is Some(_)) == x && (ym is Some(_)) == y,"before they exchange, one holds it: A " + x.to_string() + ", B " + y.to_string())?
+  let follower = if leader == "A" { b } else { a }
+  must(!known(follower,"acme.race"),"the other made no claim at all")?
+  exchange()?
+  let (x2,_) = host_upkeep::plugin_connect_claim(a,"A","w1","acme.race",online_full=both)?
+  let (y2,_) = host_upkeep::plugin_connect_claim(b,"B","w1","acme.race",online_full=both)?
+  must(x2 == x && y2 == y,"exchanged: the leader still holds it, the other yields to it")?
+  // (the leader left before it claimed: the one left leads and claims it)
+  let other = if host_upkeep::plugin_connect_leader("w1","acme.leave",both) == "A" { ("B",b) } else { ("A",a) }
+  let (oh,om) = host_upkeep::plugin_connect_claim(other.1,other.0,"w1","acme.leave",online_full=both)?
+  must(!oh && om is None && !known(other.1,"acme.leave"),"its leader still seen: " + other.0 + " waits for it")?
+  let (oh2,om2) = host_upkeep::plugin_connect_claim(other.1,other.0,"w1","acme.leave",online_full=[other.0])?
+  must(oh2 && om2 is Some(_),"its leader gone: " + other.0 + " claims it")?
+  // (cut off from each other: each leads alone and claims it, and once they exchange one holds it)
+  let (s1,_) = host_upkeep::plugin_connect_claim(a,"A","w1","acme.split",online_full=["A"])?
+  let (s2,_) = host_upkeep::plugin_connect_claim(b,"B","w1","acme.split",online_full=["B"])?
+  must(s1 && s2,"cut off: each holds its own claim until they exchange")?
+  exchange()?
+  let (s3,_) = host_upkeep::plugin_connect_claim(a,"A","w1","acme.split",online_full=both)?
+  let (s4,_) = host_upkeep::plugin_connect_claim(b,"B","w1","acme.split",online_full=both)?
+  must(s3 != s4,"one station holds it: A " + s3.to_string() + ", B " + s4.to_string())?
+  // (what it is given of the stations: itself counted in when left out, one named twice once, none with no id)
+  must(host_upkeep::plugin_connect_claim(a,"","w1","acme.none",online_full=["A"]) is Err(_) && !known(a,"acme.none"),"no station id: refused, nothing written")?
+  let solo = host_upkeep::plugin_connect_leader("w1","acme.twice",["A","B"])
+  let (t1,_) = host_upkeep::plugin_connect_claim(b,"B","w1","acme.twice",online_full=["A","A","B","B"])?
+  let (t2,_) = host_upkeep::plugin_connect_claim(a,"A","w1","acme.twice",online_full=["B"])?
+  must(t1 == (solo == "B") && t2 == (solo == "A") && t1 != t2,"one leader of A and B however they are named")?
+  // (another workspace's claim is had from the first page asked from just before its place, among many others)
+  let many : Array[base_codec::Json] = []
+  for i in 0..<600 {
+    let filler = fn(id : String) -> Result[base_codec::Json,String] {
+      match base_codec::json_parse(CONNECT) { Ok(e) => Ok(host_upkeep::claim_of_entry(e,id,"plugin","w2","A",1L)); Err(e) => Err(e) }
+    }
+    many.push(filler("acme.othe" + (1000 + i).to_string())?)
+    many.push(filler("acme.othf" + (1000 + i).to_string())?)
+  }
+  let _ = host_upkeep::directory_merge(w,b,many)?
+  let (w2,_) = host_upkeep::plugin_connect_claim(b,"B","w2","acme.other")?
+  let (page,_) = host_upkeep::directory_page(w,b,"w2",host_upkeep::plugin_connect_cursor_before("acme.other"),host_upkeep::PAGE_SIZE)
+  must(w2 && page.length() > 0 && jstr(jget(page[0],"known"),"id") == "acme.other" && jstr(page[0],"holder") == "B","the first page from just before its place begins with it, past 1,200 of its prefix: " + page.length().to_string())?
+  must(host_upkeep::plugin_connect_cursor_before("acme.other") == "plugin\u{0}acme.otheq\u{7f}" && host_upkeep::plugin_connect_cursor_before("x") == "plugin\u{0}w\u{7f}","just before its place")?
+  // (a config.json connect's brought in line beside it leaves the plugin's claim as it is)
+  let _ = host_upkeep::directory_refresh(w,a,"A","w1",Some([]))?
+  let (ah3,_) = host_upkeep::plugin_connect_claim(a,"A","w1","acme.echo")?
+  must(ah3,"still A's after config.json's connects were brought in line")
+}
+
+// A connect plugin's connect handed from A to B (connect_directory.pion `plugin_connect_give`) and taken over
+// (`plugin_connect_takeover`): at every step one station holds it at most, whichever of them hears first, and a holder that
+// answers keeps it.
+fn plugin_hand_case(w : World, a : String, b : String) -> Result[Unit,String] {
+  let full = fn(_ : String) -> Bool { true }
+  let must = fn(ok : Bool, why : String) -> Result[Unit,String] { if ok { Ok(()) } else { Err(why) } }
+  let id = "acme.echo"
+  let tell = fn(from : String, to : String, here : String) -> Result[Array[base_codec::Json],String] { let (won,_) = host_upkeep::directory_merge_from(w,to,here,"w1","w1",base_codec::json_arr(host_upkeep::directory_of(w,from,"w1")),"",full)?; Ok(won) }
+  let holds = fn(data : String, here : String) -> Result[Bool,String] { let (h,_) = host_upkeep::plugin_connect_claim(data,here,"w1",id)?; Ok(h) }
+  must(holds(a,"A")?,"A claims it")?
+  let _ = tell(a,b,"B")?
+  must(host_upkeep::plugin_connects_held(w,a,"A","w1") == [id] && host_upkeep::plugin_connects_held(w,b,"B","w1").length() == 0,"held by A alone")?
+  // (asked of each: a connect of no entry in config.json is held as the directory says)
+  let asked = base_codec::json_obj([("connect",base_codec::json_obj([("id",base_codec::json_str(id)),("origin",base_codec::json_str("plugin"))]))])
+  let says = fn(data : String, here : String) -> Result[Bool,String] { Ok(base_codec::json_get(host_upkeep::connect_holds(w,data,here,"w1","w1",asked)?,"holds") is Some(Bool(true))) }
+  must(says(a,"A")? && !says(b,"B")?,"A says it holds it, B that it does not")?
+  // (given away: A holds it no more from that write on, B only once told)
+  must(host_upkeep::plugin_connect_give(a,"w1",id,"C","B") is Err(_),"not from a station that does not hold it")?
+  let _ = host_upkeep::plugin_connect_give(a,"w1",id,"A","B")?
+  must(!holds(a,"A")? && !holds(b,"B")?,"between the two, nobody's")?
+  must(tell(a,b,"B")?.length() == 1 && holds(b,"B")? && !holds(a,"A")?,"B's once told")?
+  // (what B knew before comes late: it takes nothing back)
+  must(tell(b,a,"A")?.length() == 0 && !holds(a,"A")?,"A hears of it again: still B's")?
+  // (A takes it over from B: not while B says it holds it, nor where A cannot run it)
+  let runs = fn() -> Bool { true }
+  must(host_upkeep::plugin_connect_takeover(a,"A","w1",id,runs,fn(h,_rq) { h == "B" }) is Err((409,_)),"its holder answers")?
+  must(host_upkeep::plugin_connect_takeover(a,"A","w1",id,fn() { false },fn(_h,_rq) { false }) is Err((409,_)),"not runnable here")?
+  must(host_upkeep::plugin_connect_takeover(a,"A","w1","acme.none",runs,fn(_h,_rq) { false }) is Err((404,_)),"unknown")?
+  must(host_upkeep::plugin_connect_takeover(b,"B","w1",id,runs,fn(_h,_rq) { false }) is Err((409,_)),"held here already")?
+  let _ = match host_upkeep::plugin_connect_takeover(a,"A","w1",id,runs,fn(_h,_rq) { false }) { Ok(c) => c; Err((_,e)) => return Err(e) }
+  must(holds(a,"A")?,"A took it over")?
+  let _ = tell(a,b,"B")?
+  must(!holds(b,"B")?,"B, back, yields")
+}

@@ -17,14 +17,14 @@ import { NoLink, PeerBus, Refused, bytesOf, withBytes } from "../src/mesh/bus.ts
 import { oneBytes } from "../src/mesh/files.ts";
 import { type Line, hearLines } from "../src/ops/log.ts";
 import { Fibers } from "../src/ops/fibers.ts";
-import { Copies, HANDOVER_QUIET_MS, RETRY_MOST_MS, keptDir, levelNewest } from "../src/replica/copies.ts";
+import { Copies, GATHER_MS, HANDOVER_QUIET_MS, PEER_LEVEL_MIN_MS, RETRY_MOST_MS, RETRY_MS, keptDir, levelNewest } from "../src/replica/copies.ts";
 import { type Head, asHead, isHex64 } from "../src/replica/format.ts";
 import { keepers } from "../src/replica/peers.ts";
 import { FolderPlace, type Known, type Place, level, nothingHeld } from "../src/replica/places.ts";
 import { readCopy, takeBack } from "./reference/replica-restore.ts";
 import { InlineRunner } from "./reference/replica-work.ts";
 import { Store } from "../src/store/store.ts";
-import { HOME, OTHER, chat, dataDir, rowsOf, station } from "./replica-fakes.ts";
+import { HOME, OTHER, attach, chat, dataDir, rowsOf, station } from "./replica-fakes.ts";
 
 type Json = any;
 const scopes: Scope.Closeable[] = [];
@@ -67,10 +67,10 @@ class Mesh {
   /// Every request, in the order asked: to which station, and what.
   readonly log: { to: string; what: string }[] = [];
 
-  add(id: string, workspaces: string[], made?: { data: string; store: Store }): Node {
+  add(id: string, workspaces: string[], made?: { data: string; store: Store }, busOpts?: { sleep?: (ms: number) => Promise<void> }): Node {
     const data = made?.data ?? dataDir(id.slice(0, 4));
     const store = made?.store ?? Store.open(join(data, "stillfail.db"), join(data, "archive"));
-    const bus = new PeerBus({ sleep: async () => {} });
+    const bus = new PeerBus({ sleep: busOpts?.sleep ?? (async () => {}) });
     const fibers = new Fibers("copies", this.clock);
     const node = { id, data, store, up: true, workspaces, bus } as Node;
     bus.attach(async (to, ws, request) => {
@@ -1831,4 +1831,309 @@ test("levelNewest with a known holding (as an S3 target or keeper after a whole 
   assert.equal(knowns[1], first.known, "the same holding, carried on with what was sent");
   assert.equal(w.counts.held, 1, "never asked again");
   assert.deepEqual(Object.fromEntries(w.counts.batch), { [b0]: 1, [b1]: 1, [b2f]: 1 });
+});
+
+test("PeerBus.close() before Copies.close() during an active displaced-keeper handover finishes immediately without sleeping waitMs", async () => {
+  const mesh = new Mesh();
+  const A = id("a");
+  const others = ["b", "c", "d"].map(id);
+  mesh.rosters.set(HOME, [A, ...others]);
+  const [first, second] = keepers(HOME, A, [A, ...others]);
+  const third = others.find((s) => s !== first && s !== second)!;
+  let sleeps = 0;
+  mesh.add(A, [HOME], station());
+  for (const s of others) {
+    mesh.add(s, [HOME], undefined, s === third ? { sleep: () => { sleeps++; return new Promise<void>(() => {}); } } : undefined);
+  }
+  const firstNode = mesh.nodes.get(first!)!;
+  const secondNode = mesh.nodes.get(second!)!;
+  const thirdNode = mesh.nodes.get(third)!;
+
+  // Start with first offline so A overflows to third.
+  firstNode.up = false;
+  for (const n of mesh.nodes.values()) if (n.up) await n.copies.start();
+  await mesh.settle();
+  assert.deepEqual(holders(mesh, HOME, A).sort(), [second!, third].sort());
+
+  // Advance past HANDOVER_QUIET_MS so third is eligible to hand over once first returns.
+  await mesh.clock.move(HANDOVER_QUIET_MS + 5_000);
+  await mesh.settle();
+
+  // Pause third's handover on its first replica.held to first, let it SUCCEED (returning empty held so first
+  // lacks all batches/files) after MeshLive closes PeerBus, and count any subsequent RPCs to first or second.
+  const firstReached = deferred<void>();
+  const firstResume = deferred<void>();
+  let askedFirstTotal = 0;
+  let askedSecondAfterClose = 0;
+  let closing = false;
+  const origFirstHandle = firstNode.bus.handle.bind(firstNode.bus);
+  let paused = false;
+  firstNode.bus.handle = async (ws, peer, req) => {
+    if (peer === third && req?.origin === A) {
+      askedFirstTotal++;
+      if (!paused && req?.method === "replica.held") {
+        paused = true;
+        firstReached.resolve();
+        await firstResume.promise;
+        return { gens: [], files: [] };
+      }
+    }
+    return origFirstHandle(ws, peer, req);
+  };
+  const origSecondHandle = secondNode.bus.handle.bind(secondNode.bus);
+  secondNode.bus.handle = async (ws, peer, req) => {
+    if (closing && peer === third && req?.origin === A) askedSecondAfterClose++;
+    return origSecondHandle(ws, peer, req);
+  };
+
+  firstNode.up = true;
+  const startFirst = firstNode.copies.start();
+  await firstReached.promise;
+
+  // Simulate station teardown order: Layer 1 (MeshLive) closes PeerBus before Layer 2 (CopiesLive) closes Copies.
+  closing = true;
+  thirdNode.bus.close();
+  const closed = thirdNode.copies.close();
+  firstResume.resolve();
+  await closed;
+  await startFirst;
+
+  assert.equal(sleeps, 0, "PeerBus.close() must reject follow-up asks immediately without entering waitMs");
+  assert.equal(askedFirstTotal, 1, "no replica.put sent after PeerBus.close()");
+  assert.equal(askedSecondAfterClose, 0, "no follow-up asks reached remaining peers after PeerBus.close()");
+  assert.ok(existsSync(join(keptDir(thirdNode.data), HOME, A)), "local kept copy preserved when stopped mid-handover");
+});
+
+test("handover backs off exponentially per origin without blocking healthy origins, and resets only affected origins on hello", async () => {
+  const m = new Mesh();
+  const A = id("a");
+  const B = id("b");
+  const C = id("c");
+  // Pick extra station IDs so C is guaranteed displaced for BOTH A and B under rendezvous hashing.
+  const extras: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    extras.push(id(i.toString(16)));
+    const candidate = [A, B, C, ...extras.filter((x) => x !== A && x !== B && x !== C)];
+    if (!keepers(HOME, A, candidate).includes(C) && !keepers(HOME, B, candidate).includes(C)) break;
+  }
+  const fullRoster = [A, B, C, ...extras.filter((x) => x !== A && x !== B && x !== C)];
+  const keepA = keepers(HOME, A, fullRoster);
+  const keepB = keepers(HOME, B, fullRoster);
+  assert.ok(!keepA.includes(C), "C must be displaced for A");
+  assert.ok(!keepB.includes(C), "C must be displaced for B");
+
+  const a = m.add(A, [HOME]);
+  const b = m.add(B, [HOME]);
+  const c = m.add(C, [HOME]);
+  for (const sId of fullRoster) {
+    if (!m.nodes.has(sId)) m.add(sId, [HOME]);
+  }
+
+  // Initial roster: [A, B, C] -> C keeps both A and B.
+  m.rosters.set(HOME, [A, B, C]);
+  for (const sId of [A, B, C]) await m.nodes.get(sId)!.copies.start();
+  chat(a.store, a.data, "chat:a", null, 3);
+  chat(b.store, b.data, "chat:b", null, 3);
+  await m.clock.move(GATHER_MS);
+  await m.settle();
+  assert.ok(existsSync(join(keptDir(c.data), HOME, A)), "C initially keeps A");
+  assert.ok(existsSync(join(keptDir(c.data), HOME, B)), "C initially keeps B");
+
+  // Start the remaining stations in fullRoster.
+  for (const sId of fullRoster) {
+    if (sId !== A && sId !== B && sId !== C) await m.nodes.get(sId)!.copies.start();
+  }
+
+  // Simulate one keeper of A failing for origin A specifically, while B's keepers stay healthy.
+  const targetA = keepA[0]!;
+  const unrelated = fullRoster.find((x) => x !== C && x !== A && !keepA.includes(x))!;
+  let blockOriginA = true;
+  let heldCallsForA = 0;
+  const origAsk = c.bus.ask.bind(c.bus);
+  c.bus.ask = async (to: string, req: any) => {
+    if (req?.method === "replica.held" && req?.origin === A) {
+      heldCallsForA++;
+      if (blockOriginA && to === targetA) throw new Error("simulated peer offline for origin A");
+    }
+    return origAsk(to, req);
+  };
+
+  // Trigger displacement on C and advance past HANDOVER_QUIET_MS.
+  m.rosters.set(HOME, fullRoster);
+  c.copies.placesChanged();
+  await m.clock.move(HANDOVER_QUIET_MS);
+  await m.settle();
+
+  // Healthy origin B must be handed over and removed immediately despite A failing.
+  assert.ok(!existsSync(join(keptDir(c.data), HOME, B)), "healthy origin B must hand over immediately without being blocked by stuck origin A");
+  assert.ok(existsSync(join(keptDir(c.data), HOME, A)), "stuck origin A stays on C while targetA fails");
+
+  // Advance 34s in 1s ticks: with exponential backoff (5s -> 10s -> 20s -> 40s), retries occur at +5s and +15s (<= 2 passes),
+  // NOT every 5s (which would be 6-7 passes).
+  const beforeBackoff = heldCallsForA;
+  for (let i = 0; i < 34; i++) {
+    await m.clock.move(1_000);
+    await m.settle();
+  }
+  const retriesIn34s = (heldCallsForA - beforeBackoff) / keepA.length;
+  assert.ok(retriesIn34s >= 1 && retriesIn34s <= 2.5, `expected exponential backoff (1..2 passes in 34s), got ${retriesIn34s} passes (${heldCallsForA - beforeBackoff} held calls)`);
+
+  // Unrelated peer saying replica.hello must NOT reset A's backoff.
+  const beforeUnrelatedHello = heldCallsForA;
+  c.copies.heard(unrelated, HOME, [], true, ["zstd"]);
+  await m.settle();
+  assert.equal(heldCallsForA, beforeUnrelatedHello, "hello from unrelated peer must not reset stuck origin A's backoff");
+
+  // Duplicate hello from an already-online keeper with unchanged acceptCopies must NOT reset A's backoff.
+  const beforeDupHello = heldCallsForA;
+  c.copies.heard(targetA, HOME, [], true, ["zstd"]);
+  await m.settle();
+  assert.equal(heldCallsForA, beforeDupHello, "duplicate hello from already-online keeper must not reset backoff");
+
+  // targetA flips acceptCopies (false -> true) when recovering -> resets A's backoff and finishes handover immediately.
+  c.copies.heard(targetA, HOME, [], false, ["zstd"]);
+  blockOriginA = false;
+  c.copies.heard(targetA, HOME, [], true, ["zstd"]);
+  await m.settle();
+  assert.ok(!existsSync(join(keptDir(c.data), HOME, A)), "acceptCopies recovery hello from A's keeper must reset backoff and complete handover");
+});
+
+test("handover skips redundant second replica.held RPC when new keepers already hold the copy", async () => {
+  const m = new Mesh();
+  const A = id("a");
+  const C = id("c");
+  const extras: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    const cand = id(i.toString(16));
+    if (cand === A || cand === C) continue;
+    extras.push(cand);
+    const full = [A, C, ...extras];
+    if (!keepers(HOME, A, full).includes(C) && keepers(HOME, A, full).length === 2) break;
+  }
+  const full = [A, C, ...extras];
+  const newKeepers = keepers(HOME, A, full);
+  assert.equal(newKeepers.length, 2);
+  assert.ok(!newKeepers.includes(C));
+
+  const a = m.add(A, [HOME]);
+  const c = m.add(C, [HOME]);
+  for (const sId of extras) m.add(sId, [HOME]);
+
+  // First sync A to C alone.
+  m.rosters.set(HOME, [A, C]);
+  await a.copies.start();
+  await c.copies.start();
+  chat(a.store, a.data, "chat:nodbl", null, 3);
+  await m.clock.move(GATHER_MS);
+  await m.settle();
+  assert.ok(existsSync(join(keptDir(c.data), HOME, A)));
+
+  // Start newKeepers and sync A directly to them while C hasn't handed over yet.
+  m.rosters.set(HOME, full);
+  for (const sId of extras) await m.nodes.get(sId)!.copies.start();
+  a.copies.placesChanged();
+  await m.settle();
+  for (const k of newKeepers) {
+    assert.ok(existsSync(join(keptDir(m.nodes.get(k)!.data), HOME, A)), "new keeper holds A before C handover");
+  }
+
+  // Count replica.held RPCs sent by C for origin A during handover.
+  const heldPerPeer = new Map<string, number>();
+  const origAsk = c.bus.ask.bind(c.bus);
+  c.bus.ask = async (to: string, req: any) => {
+    if (req?.method === "replica.held" && req?.origin === A) {
+      heldPerPeer.set(to, (heldPerPeer.get(to) ?? 0) + 1);
+    }
+    return origAsk(to, req);
+  };
+
+  c.copies.placesChanged();
+  await m.clock.move(HANDOVER_QUIET_MS);
+  await m.settle();
+  assert.ok(!existsSync(join(keptDir(c.data), HOME, A)), "C handed over and removed A");
+  for (const k of newKeepers) {
+    assert.equal(heldPerPeer.get(k), 1, `expected exactly 1 replica.held to keeper ${k.slice(0, 6)}, got ${heldPerPeer.get(k)}`);
+  }
+});
+
+test("large-head peer keeper syncs coalesce continuous write bursts to PEER_LEVEL_MIN_MS and flush on settle()", async () => {
+  const m = new Mesh();
+  const A = id("a");
+  const B = id("b");
+  const a = m.add(A, [HOME]);
+  const b = m.add(B, [HOME]);
+  m.rosters.set(HOME, [A, B]);
+  await a.copies.start();
+  await b.copies.start();
+
+  // Seed enough chat attachments (>= 250 files => estimatedPeerHeadBytes >= 16 KiB) to trigger burst coalescing.
+  const thread = chat(a.store, a.data, "chat:burst", null, 1);
+  for (let i = 0; i < 250; i++) {
+    const att = attach(a.data, "chat:burst", `f-${i}.txt`, `payload-${i}`);
+    a.store.insertMessage({ thread, ts: `seed.${i}`, authorKind: "person", author: "p@x", text: `m-${i}`, attachments: [att] });
+  }
+  await m.clock.move(GATHER_MS);
+  await m.settle();
+
+  // Hook B's RPC handler to resolve deterministic waiters whenever put:head completes (no real-clock sleeps).
+  let putHeadCount = 0;
+  const putHeadWaiters: { target: number; resolve: () => void }[] = [];
+  const waitForPutHead = (target: number): Promise<void> =>
+    putHeadCount >= target
+      ? Promise.resolve()
+      : new Promise((resolve) => putHeadWaiters.push({ target, resolve }));
+  const origAskA = a.bus.ask.bind(a.bus);
+  a.bus.ask = async (to: string, req: any) => {
+    const res = await origAskA(to, req);
+    if (to === B && req?.method === "replica.put" && req?.kind === "head") {
+      putHeadCount++;
+      for (let i = putHeadWaiters.length - 1; i >= 0; i--) {
+        if (putHeadCount >= putHeadWaiters[i]!.target) {
+          putHeadWaiters.splice(i, 1)[0]!.resolve();
+        }
+      }
+    }
+    return res;
+  };
+  const drainExports = async () => {
+    // Wait deterministically for any in-flight export pass without flushing coalesced peer timers.
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  // Wait past PEER_LEVEL_MIN_MS so the station is idle.
+  await m.clock.move(PEER_LEVEL_MIN_MS + 1_000);
+  const putHeadsBefore = m.asked.get(B)?.get("put:head") ?? 0;
+
+  // Write 1 after idle: syncs immediately after GATHER_MS (no coalescing delay).
+  a.store.insertMessage({ thread, ts: "idle.1", authorKind: "person", author: "p@x", text: "after-idle" });
+  const firstDone = waitForPutHead(1);
+  await m.clock.move(GATHER_MS);
+  await firstDone;
+  const afterFirst = m.asked.get(B)?.get("put:head") ?? 0;
+  assert.equal(afterFirst - putHeadsBefore, 1, "first write after idle must sync immediately after GATHER_MS");
+
+  // Rapid burst: 3 writes at +2s, +4s, +6s -> all coalesced inside PEER_LEVEL_MIN_MS (0 extra put:head yet).
+  for (let w = 1; w <= 3; w++) {
+    await m.clock.move(2_000);
+    a.store.insertMessage({ thread, ts: `burst.${w}`, authorKind: "person", author: "p@x", text: `burst-${w}` });
+    await m.clock.move(GATHER_MS);
+    await drainExports();
+  }
+  const midBurst = m.asked.get(B)?.get("put:head") ?? 0;
+  assert.equal(midBurst, afterFirst, "burst writes within PEER_LEVEL_MIN_MS must coalesce without sending intermediate heads");
+
+  // Advance past PEER_LEVEL_MIN_MS -> exactly 1 coalesced put:head sent.
+  const coalescedDone = waitForPutHead(2);
+  await m.clock.move(PEER_LEVEL_MIN_MS);
+  await coalescedDone;
+  const afterCoalesce = m.asked.get(B)?.get("put:head") ?? 0;
+  assert.equal(afterCoalesce - afterFirst, 1, "coalesced burst must flush as a single put:head at PEER_LEVEL_MIN_MS");
+
+  // Another write inside PEER_LEVEL_MIN_MS flushes immediately when settle() is called.
+  await m.clock.move(2_000);
+  a.store.insertMessage({ thread, ts: "settle.1", authorKind: "person", author: "p@x", text: "flush-on-settle" });
+  await m.clock.move(GATHER_MS);
+  await m.settle();
+  const afterSettle = m.asked.get(B)?.get("put:head") ?? 0;
+  assert.equal(afterSettle - afterCoalesce, 1, "settle() must flush pending coalesced peer sync immediately");
 });

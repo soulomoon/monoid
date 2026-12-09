@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { wall } from "../../src/ops/fibers.ts";
 import { Refused } from "../../src/api/request.ts";
 import { findRuntimeSource, type RuntimeSource } from "../../src/store/runtime-source.ts";
+import { birthExternalThreadOf } from "../../src/store/conversations.ts";
 import { usage15mQuery } from "../../src/store/usage-15m.ts";
 import { usageSince as storeUsageSince } from "../../src/store/usage.ts";
 import { type UsageChatCoverage, usageCardOutcomesComplete, usageChatStatsReady } from "../../src/store/usage-chat-stats.ts";
@@ -24,7 +25,7 @@ import { SESSION_BINDINGS_PENDING, SESSION_BINDINGS_SELECTED, sessionBindingsRea
 import { sessionUpJobsReady } from "../../src/store/session-up-jobs.ts";
 import { WORKSPACE_UP_JOBS, remoteForm, remoteFormWs, workspaceUpJobsReady } from "./backfill/workspace-up-jobs.ts";
 import { JOB_NAME_FIRST_LARGE, JOB_NAME_FIRST_PENDING, JOB_NAME_FIRST_ROW, checkJobNameFirst } from "./backfill/job-name-first.ts";
-import { SAID_BATCH_SIZE, SAID_LATEST, SAID_SCAN, SAID_STATE, saidBoundary } from "../../src/store/said-state.ts";
+import { SAID_BATCH_SIZE, SAID_INFORMATIONAL, SAID_LATEST, SAID_SCAN, SAID_STATE, saidBoundary } from "../../src/store/said-state.ts";
 import { archiveLastKey } from "./backfill/archive-last.ts";
 import { PAGE_LETTER_KEYS, PAGE_LETTER_KEYS_AFTER, pageLetterReady } from "./backfill/page-letter-index.ts";
 import { legacyMergedReadReady } from "../../src/store/legacy-edits-build.ts";
@@ -560,6 +561,10 @@ export function threadsOfShown(s: Store): number[] {
   ).map((r) => r.thread as number);
 }
 
+export function birthExternalThread(s: Store, key: string): number | null {
+  return birthExternalThreadOf(s.db, key)?.id ?? null;
+}
+
 /// Threads with their sessions, last entry, latest message and the viewer's unread count, most recently said in
 /// first: those of one session, one thread (or those named), or all. A list that only needs to know whether there are
 /// unread messages can ask for existence instead of their exact count. A workspace-scoped list checks membership
@@ -769,6 +774,25 @@ export class LegacySaidUnavailable extends Refused {
   constructor() { super(503, LEGACY_SAID_PENDING); }
 }
 
+/// A chat whose latest message is the station's own notice that asks nothing (SAID_INFORMATIONAL) is not unread for it:
+/// the latest before it not such a notice within SAID_BATCH_SIZE, with the latest before that its author did not write
+/// (none past those). Undefined: no such notice, or as many in a row, read as before; null: nothing but such notices
+/// (stillfail-pion readops_chats `said_past_station`).
+function saidPastStation(s: Store, thread: number, n: number): { n: number; authorKind: string; author: string; other: number | null } | null | undefined {
+  const informational = (at: number) => {
+    try { return one(s, SAID_INFORMATIONAL, thread, at) !== undefined; } catch { return false; }
+  };
+  if (!informational(n)) return undefined;
+  const nearby = all(s, SAID_SCAN, thread, n, SAID_BATCH_SIZE);
+  const passed = (p: { n: number; author_kind: string }) => p.author_kind === "station" && informational(p.n);
+  const at = nearby.findIndex((p) => !passed(p));
+  if (at < 0) return nearby.length === SAID_BATCH_SIZE ? undefined : null;
+  const p = nearby[at];
+  const other = p.author_kind !== "person" ? p.n
+    : nearby.slice(at + 1).find((q) => !passed(q) && (q.author_kind !== "person" || q.author !== p.author))?.n ?? null;
+  return { n: p.n, authorKind: p.author_kind, author: p.author, other };
+}
+
 export function saidOf(s: Store, thread: number): { n: number; authorKind: string; author: string; other: number | null } | null {
   // On old stores the bounded head probe, dirty-key check and boundary read must see the same snapshot.
   if (s.legacySaid) s.db.exec("SAVEPOINT said_read");
@@ -777,6 +801,10 @@ export function saidOf(s: Store, thread: number): { n: number; authorKind: strin
     if (!head.known) throw new SaidUnavailable([thread]);
     const r = head.row;
     if (!r) return null;
+    if (!s.legacySaid && r.author_kind === "station") {
+      const past = saidPastStation(s, thread, r.n);
+      if (past !== undefined) return past;
+    }
     const state = r.author_kind === "person" ? one(s, SAID_STATE, thread) : null;
     const boundary = saidBoundary(state, r);
     let other = boundary.other;
@@ -806,10 +834,12 @@ export function readsOf(s: Store, viewer: string, threads: number[]): Map<number
   return out;
 }
 
-/// A viewer's hidden chats, limited to the threads this read can name.
+/// A viewer's hidden chats, limited to the threads this read can name: hidden by them, or by their connect and not
+/// shown by them (store.ts `chatHiddenFor`).
 export function hiddenChats(s: Store, viewer: string, threads: number[]): Set<number> {
   if (threads.length === 0) return new Set();
-  return new Set(all(s, "SELECT thread FROM hidden_chats WHERE viewer = ?1 AND thread IN (SELECT value FROM json_each(?2))", viewer, JSON.stringify(threads)).map((r) => r.thread));
+  return new Set(all(s, `SELECT t.id AS thread FROM threads t WHERE t.id IN (SELECT value FROM json_each(?2)) AND (EXISTS (SELECT 1 FROM hidden_chats h WHERE h.viewer = ?1 AND h.thread = t.id)
+    OR (t.default_hidden = 1 AND NOT EXISTS (SELECT 1 FROM shown_chats w WHERE w.viewer = ?1 AND w.thread = t.id)))`, viewer, JSON.stringify(threads)).map((r) => r.thread));
 }
 
 /// A viewer's muted chats and, for a notice, which of its recipients muted that chat.
@@ -1413,6 +1443,22 @@ export function askingMessage(s: Store, thread: number, about: number | null, du
     : "SELECT 1 FROM entries WHERE thread = ? AND n = ? AND (card IS NOT NULL OR options IS NOT NULL)";
   const carded = one(s, cardedSql, thread, n) !== undefined;
   if (answered || carded) return null;
+  const messages = messagesBefore(s, thread, n + 1, 3);
+  const m = messages.pop();
+  return m && m.n === n && m.authorKind === "agent" ? [m, messages] : null;
+}
+
+/// A need whose asking message is gone (askingMessage null: its message carries a card closed since) asks with the
+/// agent's latest message all the same, unless a person answered after it or a card of it still waits
+/// (stillfail-pion readops_chats `stranded_ask`).
+export function strandedAsk(s: Store, thread: number, to: number | bigint): [MessageRow, MessageRow[]] | null {
+  if (s.legacyAgent) return null;
+  const hasProposal = one(s, "SELECT 1 AS x FROM pragma_table_info('entries') WHERE name = 'proposal' LIMIT 1") !== undefined;
+  const n: number | null = one(s, hasProposal ? ASKED_LATEST_NO_PROPOSAL : ASKED_LATEST, thread, to)?.n ?? null;
+  if (n === null) return null;
+  if (one(s, ANSWER_AFTER, thread, n) !== undefined) return null;
+  if (one(s, `SELECT 1 AS x FROM entries e WHERE e.thread = ?1 AND e.n = ?2 AND (e.card IS NOT NULL OR e.options IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM closed_cards c WHERE c.thread = e.thread AND c.n = e.n)`, thread, n) !== undefined) return null;
   const messages = messagesBefore(s, thread, n + 1, 3);
   const m = messages.pop();
   return m && m.n === n && m.authorKind === "agent" ? [m, messages] : null;

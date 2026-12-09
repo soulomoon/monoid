@@ -1,0 +1,577 @@
+// Live `stillfail-runner` E2E parity tests for Devin & Grok turn-level `session/cancel`,
+// dedicated abort handles, warm retune, stopping-turn & live-step handover, post-crash
+// deduplicated usage accounting, fail-closed `O_NOFOLLOW` reads, late steer, and `toolsLost`.
+// Covers `station/test/devin.test.ts` and `station/test/grok.test.ts` through production
+// `acp_exchange`, `AcpProcess`, `acp_retune`, `devin_seed_usage`, `stop_session_at`,
+// `actor_handle_ended_with`, `heard_tools_lost`, `resolve_left_runner_from`, and `identity_vars`.
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "js_json"
+import "pieces"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_sys"
+
+fn dgc_attach_runner(socket : String, pid : Int) -> (Int, Int, AgentIo) {
+  let fd = host_runner_connect(socket.as_cstr(), pid)
+  debug_assert(fd >= 0, "connect stillfail-runner")
+  let eh = host_runner_exit_handle(fd)
+  rl_send(fd, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
+  let parts = pieces::Pieces::new()
+  let q : Array[String] = []
+  let out_from : Array[Int64] = [-1L]
+  let taken : Array[Int64] = [0L]
+  let err_off : Array[Int64] = [0L]
+  let io = AgentIo::{
+    write: fn(line : String) -> Result[Unit, String] {
+      rl_send(fd, RunnerWrite::{ op: "write", data: base_codec::base64_encode(line.to_bytes()) }.to_json() + "\n")
+      Ok(())
+    },
+    read: fn() -> Result[AgentOutput, String] {
+      if q.length() == 0 {
+        let buf = ptr_alloc(65536L)
+        let n = host_runner_read_timeout(fd, buf, 65536L, 20L)
+        if n > 0L {
+          let chunk = Bytes::new(n.to_int())
+          for i in 0..<n.to_int() { chunk[i] = ptr_read_u8(buf, i.to_int64()) as Byte }
+          ptr_free(buf)
+          for line in parts.lines(chunk) { q.push(line.to_string()) }
+        } else {
+          ptr_free(buf)
+          if n == 0L || n == -2L { return Ok(Closed) }
+          return Ok(Idle)
+        }
+      }
+      if q.length() == 0 { return Ok(Idle) }
+      let raw = q[0]
+      for i in 1..<q.length() { q[i - 1] = q[i] }
+      let _ = q.pop()
+      let f = match RunnerFrame::from_json(raw) { Ok(v) => v; Err(e) => return Err("invalid runner frame: " + e) }
+      if f.op == "exit" { return Ok(Closed) }
+      if f.op == "out" && f.stream == Some("out") {
+        let b = match base_codec::base64_decode_strict(f.data.unwrap_or("")) { Some(v) => v; None => return Err("bad b64") }
+        if out_from[0] < 0L { out_from[0] = f.at.unwrap_or(0L) }
+        return Ok(Out(b))
+      }
+      if f.op == "out" && f.stream == Some("err") {
+        let b = match base_codec::base64_decode_strict(f.data.unwrap_or("")) { Some(v) => v; None => return Err("bad b64") }
+        err_off[0] = f.at.unwrap_or(0L) + b.length().to_int64()
+        rl_send(fd, runner_ack(out_from[0], taken[0], err_off[0]))
+        return Ok(ErrorStream(b))
+      }
+      Ok(Idle)
+    },
+    consumed: fn(n : Int64) -> Unit {
+      if n <= 0L || out_from[0] < 0L { return }
+      taken[0] = taken[0] + n
+      rl_send(fd, runner_ack(out_from[0], taken[0], err_off[0]))
+    },
+    pid: pid,
+  }
+  (fd, eh, io)
+}
+
+fn dgc_leave_runner(fd : Int, eh : Int) -> Unit {
+  rl_send(fd, RunnerCommand::{ op: "leave", signal: None, group: None }.to_json() + "\n")
+  rl_drain_leave_eof(fd, host_shim::now_ms() + 5000L)
+  let _ = close(fd)
+  if eh >= 0 { let _ = close(eh) }
+}
+
+fn dgc_close_runner(fd : Int, eh : Int, pid : Int) -> Unit {
+  rl_send(fd, RunnerCommand::{ op: "signal", signal: Some("KILL"), group: Some(true) }.to_json() + "\n" + RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
+  host_runner_wait_exit(eh)
+  let _ = close(fd)
+  debug_assert(wait_pid_exited(pid, 3000L).is_ok(), "stillfail-runner pid exited")
+}
+
+fn dgc_cancel_on_marker(io : AgentIo, marker : String, turn_stop : host_runtime::CancelToken) -> AgentIo {
+  let fired : Array[Bool] = [false]
+  AgentIo::{
+    write: io.write,
+    read: fn() -> Result[AgentOutput, String] {
+      let res = (io.read)()
+      match res {
+        Ok(Out(bytes)) if !fired[0] && bytes.to_string().contains(marker) => {
+          fired[0] = true
+          host_runtime::cancel(turn_stop)
+        }
+        _ => ()
+      }
+      res
+    },
+    consumed: io.consumed,
+    pid: io.pid,
+  }
+}
+
+fn dgc_on_marker(io : AgentIo, marker : String, hook : () -> Unit) -> AgentIo {
+  let fired : Array[Bool] = [false]
+  AgentIo::{
+    write: io.write,
+    read: fn() -> Result[AgentOutput, String] {
+      let res = (io.read)()
+      match res {
+        Ok(Out(bytes)) if !fired[0] && bytes.to_string().contains(marker) => {
+          fired[0] = true
+          hook()
+        }
+        _ => ()
+      }
+      res
+    },
+    consumed: io.consumed,
+    pid: io.pid,
+  }
+}
+
+fn dgc_drain_requests(req_box : host_runtime::Mailbox[Request]) -> Array[Request] {
+  let out : Array[Request] = []
+  while true {
+    match req_box.receive() {
+      Some(r) => out.push(r)
+      None => break
+    }
+  }
+  out
+}
+
+fn dgc_live_events(ev_box : host_runtime::Mailbox[host_http::Publication]) -> Array[String] {
+  let out : Array[String] = []
+  while true {
+    match ev_box.receive() {
+      Some(p) => out.push(p.data)
+      None => break
+    }
+  }
+  out
+}
+
+test "parity(devin): live stillfail-runner session/cancel keeps PID, preserves logical model, handles late steer, toolsLost, and escalates on timeout" {
+  if station_sys::os_name() == "win32" { return }
+  let bin = match rl_runner_bin() { Some(b) => b; None => return }
+  let dir = rl_temp_dir("devin-cancel-live")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home + "/devin/data/devin"), "mkdir devin")
+  debug_assert(station_sys::write_file_mode(home + "/devin/data/devin/credentials.toml", "windsurf_api_key = \"devin-k-cancel\"\n".to_bytes(), 384, false), "write key")
+
+  let log_path = dir + "/devin-cancel.log"
+  let script =
+  "#!/bin/sh\n" +
+  "hold_id=''\n" +
+  "late_id=''\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + log_path + "'\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"protocolVersion\":1}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"authenticate\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"sessionId\":\"devin-warm-1\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"swe-2-high\",\"options\":[{\"value\":\"swe-2-high\"},{\"value\":\"claude-opus-5-5-medium\"},{\"value\":\"fusion-gpt-6-sol-max-sidekick-swe-2-medium\"}]}]}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/set_config_option\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/prompt\"'*'hold'*)\n" +
+  "      hold_id=\"$id\"\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"devin-warm-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"holding\"}}}}\\n'\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"session/cancel\"'*)\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"stopReason\":\"cancelled\"}}\\n' \"$hold_id\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"session/prompt\"'*'say:again'*)\n" +
+  "      late_id=\"$id\"\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"devin-warm-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"wait-steer\"}}}}\\n'\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"session/prompt\"'*'late-steer-msg'*)\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$late_id\"\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"devin-warm-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"after-steer\"}}}}\\n'\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"devin-warm-1\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":777,\"size\":262000,\"_meta\":{\"cognition.ai/inputTokens\":700,\"cognition.ai/cachedReadTokens\":200,\"cognition.ai/outputTokens\":77}}}}\\n'\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"devin-warm-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-lost\",\"title\":\"mcp__stillfail__chat_post\",\"status\":\"failed\",\"content\":[{\"type\":\"text\",\"text\":\"connect ECONNREFUSED 127.0.0.1:9999\"}]}}}\\n'\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$id\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"session/prompt\"'*'say:same'*)\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"devin-warm-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"same-model\"}}}}\\n'\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$id\"\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let (_, ready) = mbw_spawn_runner_script(bin, dir, station_drivers::RuntimeKind::Devin, "k-devin-c", script, 981001L)
+  let proc_stop = host_runtime::CancelToken::new()
+  let (fd, eh, raw_io) = dgc_attach_runner(ready.socket, ready.runner)
+  let turn1_stop = host_runtime::CancelToken::new()
+  let (in1, req1, _) = rdl_make_input(home, "k-devin-c", "t-1", "swe-2", "high", "", "", false, turn1_stop)
+  let spec = acp_live_spec(station_drivers::RuntimeKind::Devin, dir, None)
+  let p = AcpProcess::new(dgc_cancel_on_marker(raw_io, "holding", turn1_stop), spec, in1, AgyState::unwatched())
+
+  // Turn 1: cancel via turn token only -> session/cancel -> same runner PID stays alive.
+  let r1 = acp_exchange(None, p, spec, rdl_prompt_json("hold"), in1, proc_stop)
+  debug_assert(r1.is_ok(), "turn 1 cancelled cleanly via session/cancel: " + match r1 { Ok(_) => "ok"; Err(e) => e })
+  debug_assert(!host_runtime::cancelled(proc_stop), "process stop token stays uncancelled")
+  debug_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready.runner, station_sys::SIG_PROBE, false)), "real stillfail-runner PID stayed alive")
+  debug_assert(p.session == "devin-warm-1" && p.owner == "", "warm process retains session and clears owner")
+  let _ = dgc_drain_requests(req1)
+
+  // Turn 2 on SAME real stillfail-runner PID: retunes to claude-opus-5-5 / low,
+  // injects a late steer, emits usage under steer:<id>, and emits toolsLost.
+  let turn2_stop = host_runtime::CancelToken::new()
+  let (in2, req2, ev2) = rdl_make_input(home, "k-devin-c", "t-2", "claude-opus-5-5", "low", "", "devin-warm-1", false, turn2_stop)
+  let p2 = AcpProcess::{ ..p, io: dgc_on_marker(raw_io, "wait-steer", fn() -> Unit { let _ = in2.inbox.send("late-steer-msg") }) }
+  let r2 = acp_exchange(None, p2, spec, rdl_prompt_json("say:again"), in2, proc_stop)
+  debug_assert(r2.is_ok(), "turn 2 + late steer completed on same PID: " + match r2 { Ok(_) => "ok"; Err(e) => e })
+  debug_assert(p2.warm.current_model == "claude-opus-5-5", "Devin logical model preserved: " + p2.warm.current_model)
+
+  let reqs2 = dgc_drain_requests(req2)
+  let mut saw_tools_lost = false
+  let owner = mbw_make_owner(dir)
+  let dummy_steer : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let sb = match dummy_steer { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set("k-devin-c", Running::{ progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "p-dv", prompt: "", steerable: true, input: sb, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0, stop: turn2_stop, turn: "t-2", thread_id: 0L, trigger_ts: "", opening: false })
+  for req in reqs2 {
+    match req {
+      ToolsLost(k, t, why) => {
+        saw_tools_lost = true
+        heard_tools_lost(owner, k, t, why)
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_tools_lost, "Devin toolsLost reported via Request::ToolsLost")
+  debug_assert(match owner.nudging.get("k-devin-c") { Some(n) => n.lost; None => false }, "heard_tools_lost sets owner.nudging[key].lost = true")
+  let lives2 = dgc_live_events(ev2).join("\n")
+  debug_assert(lives2.contains("wait-steer") && lives2.contains("after-steer") && lives2.contains("said:3/text"), "late steer started standalone turn and streamed text: " + lives2)
+
+  // Turn 3 with SAME logical model+effort on the same stillfail-runner PID:
+  // must NOT re-send session/set_config_option("model", ...).
+  let turn3_stop = host_runtime::CancelToken::new()
+  let (in3, _, _) = rdl_make_input(home, "k-devin-c", "t-3", "claude-opus-5-5", "low", "", "devin-warm-1", false, turn3_stop)
+  let p3 = AcpProcess::{ ..p2, io: raw_io }
+  let r3 = acp_exchange(None, p3, spec, rdl_prompt_json("say:same"), in3, proc_stop)
+  debug_assert(r3.is_ok(), "turn 3 same model completed: " + match r3 { Ok(_) => "ok"; Err(e) => e })
+  dgc_close_runner(fd, eh, ready.runner)
+
+  let log_text = match station_sys::read_file_strict(log_path) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(log_text.contains("\"method\":\"session/cancel\"") && log_text.contains("\"sessionId\":\"devin-warm-1\""), "sent session/cancel")
+  debug_assert(acp3_count_substr(log_text, "\"method\":\"initialize\"") == 1, "initialize sent once across 3 warm turns")
+  debug_assert(acp3_count_substr(log_text, "\"method\":\"session/new\"") == 1, "session/new sent once across 3 warm turns")
+  debug_assert(acp3_count_substr(log_text, "\"configId\":\"model\",\"value\":\"claude-opus-5-5-medium\"") == 1, "model retune sent once (logical name preserved)")
+
+  let tpath = match kept_path(home, "devin", "devin-warm-1") { Some(tp) => tp; None => panic("kept_path") }
+  let trans = match station_sys::read_file_strict(tpath) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(trans.contains("\"status\":\"cancelled\"") && trans.contains("\"status\":\"finished\""), "transcript records cancelled then finished")
+  debug_assert(trans.contains("\"model\":\"claude-opus-5-5\"") && trans.contains("\"inputTokens\":500") && trans.contains("\"context\":777") && acp3_count_substr(trans, "\"status\":\"finished\"") == 3, "late steer billed as standalone turn with 500 net input: " + trans)
+
+  // Fusion retune + unknown model refusal.
+  let (in_fus, _, _) = rdl_make_input(home, "k-devin-c", "t-4", "fusion-gpt-6-sol-sidekick-swe-2-medium", "high", "", "devin-warm-1", false, turn3_stop)
+  match acp_retune(AcpRun::of(spec, in_fus), p3) {
+    Ok(asks) => debug_assert(asks.length() == 2 && field(asks[0].params, "value") == "fusion-gpt-6-sol-max-sidekick-swe-2-medium" && field(asks[1].params, "value") == "high", "fusion retune")
+    Err(e) => panic("fusion retune failed: " + e)
+  }
+  let (in_bad, _, _) = rdl_make_input(home, "k-devin-c", "t-5", "gpt-9", "", "", "devin-warm-1", false, turn3_stop)
+  debug_assert(match acp_retune(AcpRun::of(spec, in_bad), p3) { Err(e) => e == "model_unsupported"; Ok(_) => false }, "unknown Devin model rejected")
+
+  // Hung Devin under real stillfail-runner: ignores session/cancel -> grace timeout -> real runner PID killed.
+  let hung_script =
+  "#!/bin/sh\n" +
+  "while IFS= read -r line; do\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"protocolVersion\":1}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"authenticate\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"sessionId\":\"devin-hung-1\"}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/set_config_option\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/prompt\"'*) printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"devin-hung-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"stuck\"}}}}\\n' ;;\n" +
+  "  esac\n" +
+  "done\n"
+  let (_, ready_h) = mbw_spawn_runner_script(bin, dir, station_drivers::RuntimeKind::Devin, "k-devin-h", hung_script, 981002L)
+  let h_proc_stop = host_runtime::CancelToken::new()
+  let h_turn_stop = host_runtime::CancelToken::new()
+  let (h_fd, h_eh, h_raw) = dgc_attach_runner(ready_h.socket, ready_h.runner)
+  let (in_h, _, _) = rdl_make_input(home, "k-devin-h", "t-h", "swe-2", "high", "", "", false, h_turn_stop)
+  let p_h = AcpProcess::new(dgc_cancel_on_marker(h_raw, "stuck", h_turn_stop), spec, in_h, AgyState::unwatched())
+  let r_h = acp_exchange(None, p_h, spec, rdl_prompt_json("hold"), in_h, h_proc_stop, stop_grace_ms=20L)
+  debug_assert(r_h == Err("agent stopped"), "hung Devin turn escalates after stop_grace_ms")
+  dgc_close_runner(h_fd, h_eh, ready_h.runner)
+  debug_assert(station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready_h.runner, station_sys::SIG_PROBE, false)), "hung runner PID is ESRCH")
+
+  // Actor stop_session_at: 1st stop cancels turn token only; 2nd stop cancels warm slot token.
+  let db = afb_open_db(dir + "/stillfail.db")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('k-devin-s','chat','s','devin','p-dv','swe-2',?1,'tok',1,1000,1000,NULL)", [base_codec::json_str(dir)]).is_ok(), "seed session")
+  let slot_stop = host_runtime::CancelToken::new()
+  let act_turn_stop = host_runtime::CancelToken::new()
+  let slot_box_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(1)
+  let slot_box = match slot_box_r { Ok(m) => m; Err(e) => panic(e) }
+  let steer_box_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let steer_box = match steer_box_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.warm.set("k-devin-s", WarmRunner::{ id: station_drivers::runner_id(station_drivers::RuntimeKind::Devin, "k-devin-s"), stamp: "t-s", signature: "sig", box: slot_box, stop: slot_stop, leave: host_runtime::CancelToken::new(), joined: Channel::new(1), told: Channel::new(1), idle_at: -1L, no_local_tools: false , lease: None })
+  owner.active.set("k-devin-s", Running::{ progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "p-dv", prompt: "hold", steerable: true, input: steer_box, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0, stop: act_turn_stop, turn: "t-s", thread_id: 0L, trigger_ts: "", opening: false })
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  debug_assert(stop_session_at(db, owner, "k-devin-s", jobs, 2000L, fn() -> Result[Unit, (Int, String)] { Ok(()) }).is_ok(), "1st stop ok")
+  debug_assert(host_runtime::cancelled(act_turn_stop) && !host_runtime::cancelled(slot_stop), "1st stop cancels turn token only")
+  debug_assert(stop_session_at(db, owner, "k-devin-s", jobs, 2100L, fn() -> Result[Unit, (Int, String)] { Ok(()) }).is_ok(), "2nd stop ok")
+  debug_assert(host_runtime::cancelled(slot_stop), "2nd stop cancels warm process token")
+
+  rl_rm_tree(dir)
+}
+
+test "parity(devin): real stillfail-runner stopping-turn handover preserves aborting/live steps/SQLite aborted, and crash recovery dedups + fails closed on symlink + refuses blind retune" {
+  if station_sys::os_name() == "win32" { return }
+  let bin = match rl_runner_bin() { Some(b) => b; None => return }
+  let dir = rl_temp_dir("devin-handover-live")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home + "/devin/sessions"), "mkdir devin sessions")
+  let sid = "dv-ho-1"
+  let gate_file = dir + "/release-cancel"
+
+  // Station 1 starts a turn with an open tool_call + open text step, sends session/cancel,
+  // then detaches (handover) while the runner holds the cancelled response until Station 2 attaches.
+  let ho_script =
+  "#!/bin/sh\n" +
+  "hold_id=''\n" +
+  "while IFS= read -r line; do\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"protocolVersion\":1}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"authenticate\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"sessionId\":\"" + sid + "\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"swe-2-high\",\"options\":[{\"value\":\"swe-2-high\"},{\"value\":\"claude-opus-5-5-medium\"}]}]}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/set_config_option\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/prompt\"'*'hold'*)\n" +
+  "      hold_id=\"$id\"\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + sid + "\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c-ho\",\"title\":\"shell\",\"status\":\"in_progress\",\"rawInput\":{\"cmd\":\"ls\"}}}}\\n'\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + sid + "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"mid-flight\"}}}}\\n'\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"session/cancel\"'*)\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + sid + "\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"cancelling\"}}}}\\n'\n" +
+  "      while [ ! -f '" + gate_file + "' ]; do :; done\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"stopReason\":\"cancelled\"}}\\n' \"$hold_id\"\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let (rid, ready) = mbw_spawn_runner_script(bin, dir, station_drivers::RuntimeKind::Devin, "k-ho", ho_script, 981010L)
+  let s1_proc_stop = host_runtime::CancelToken::new()
+  let s1_turn_stop = host_runtime::CancelToken::new()
+  let (fd1, eh1, raw_io1) = dgc_attach_runner(ready.socket, ready.runner)
+  let io1 = dgc_on_marker(dgc_cancel_on_marker(raw_io1, "mid-flight", s1_turn_stop), "cancelling", fn() -> Unit { host_runtime::cancel(s1_proc_stop) })
+  let (in1, _, _) = rdl_make_input(home, "k-ho", "t-ho", "swe-2", "high", "", "", false, s1_turn_stop)
+  let spec = acp_live_spec(station_drivers::RuntimeKind::Devin, dir, None)
+  let p1 = AcpProcess::new(io1, spec, in1, AgyState::unwatched())
+  let r1 = acp_exchange(None, p1, spec, rdl_prompt_json("hold"), in1, s1_proc_stop)
+  debug_assert(r1 == Err("agent stopped"), "station 1 detached on handover")
+  let snap_str = p1.snapshot(rid)
+  dgc_leave_runner(fd1, eh1)
+  let snap_j = match base_codec::json_parse(snap_str) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(prop(prop(snap_j, "turn"), "aborting") is Bool(true), "snapshot persists turn.aborting=true: " + snap_str)
+  debug_assert(match prop(snap_j, "abortingSince") { Num(v, _) => v > 0.0; _ => false }, "snapshot persists abortingSince: " + snap_str)
+  debug_assert(snap_str.contains("\"call:c-ho\""), "snapshot persists open tool call in live.open: " + snap_str)
+
+  // Station 2 attaches to the SAME real stillfail-runner PID using snapshot, releases cancel gate,
+  // verifies steer is blocked, cancelled answer succeeds (not "agent interrupted"), open steps close,
+  // and actor_handle_ended_with settles the stopping turn as `aborted` in SQLite.
+  let s2_proc_stop = host_runtime::CancelToken::new()
+  let s2_turn_stop = host_runtime::CancelToken::new()
+  host_runtime::cancel(s2_turn_stop)
+  let (fd2, eh2, raw_io2) = dgc_attach_runner(ready.socket, ready.runner)
+  let (in2, _, ev2) = rdl_make_input(home, "k-ho", "t-ho", "swe-2", "high", "", sid, false, s2_turn_stop)
+  let _ = in2.inbox.send("must-not-steer-while-aborting")
+  let p2 = AcpProcess::new(raw_io2, spec, in2, AgyState::unwatched())
+  p2.take(snap_j, sid, "http://127.0.0.1:42000/mcp", true)
+  debug_assert(p2.warm.aborting && !p2.transport_unknown, "take restored aborting=true and transport_unknown=false for Devin")
+  debug_assert(station_sys::write_file_mode(gate_file, "go\n".to_bytes(), 384, false), "release cancel gate")
+  let r2 = acp_exchange(None, p2, spec, "", in2, s2_proc_stop)
+  debug_assert(r2.is_ok(), "station 2 completed stopping turn cleanly: " + match r2 { Ok(_) => "ok"; Err(e) => e })
+  let lives2 = dgc_live_events(ev2).join("\n")
+  debug_assert(lives2.contains("\"kind\":\"end\"") && lives2.contains("call:c-ho"), "station 2 closed pre-handover open call: " + lives2)
+  debug_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready.runner, station_sys::SIG_PROBE, false)), "same runner PID still alive after stopping handover")
+  dgc_close_runner(fd2, eh2, ready.runner)
+
+  // Verify SQLite outcome is `aborted` when owner.stopping was seeded from snapshot (adopt_turn.pion).
+  let db = afb_open_db(dir + "/stillfail.db")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('k-ho','chat','s','devin','p-dv','swe-2',?1,'tok',1,1000,1000,NULL)", [base_codec::json_str(dir)]).is_ok(), "seed session")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,profile,started_at) VALUES('t-ho','k-ho','user','p-dv',1000)", []).is_ok(), "seed turn")
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let eng = r2_test_engine(dir, admin)
+  let owner = mbw_make_owner(dir)
+  let sb_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let sb = match sb_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.stopping.set("k-ho", "t-ho")
+  owner.active.set("k-ho", Running::{ progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "p-dv", prompt: "", steerable: true, input: sb, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0, stop: s2_turn_stop, turn: "t-ho", thread_id: 0L, trigger_ts: "", opening: false })
+  let stopped_branch : Array[Bool] = [false]
+  let _ = actor_handle_ended_with(None, None, eng, db, owner, "k-ho", "t-ho", None, dir, host_shim::wall_ms(), clock_monotonic_us() / 1000L, on_stopping=fn(_ : Running) -> Unit {
+    stopped_branch[0] = true
+    let _ = eng.store("endTurn", [base_codec::json_str("t-ho"), base_codec::json_str("aborted"), base_codec::json_str("other: stopped"), base_codec::json_null(), base_codec::json_null()])
+    let _ = eng.store("setRunning", [base_codec::json_str("k-ho"), base_codec::json_bool(false)])
+  })
+  debug_assert(stopped_branch[0], "actor_handle_ended_with routed stopping handover turn to on_stopping")
+  let outcome = match db.first("SELECT outcome FROM turns WHERE id='t-ho'", []) { Ok(Some(r)) => text_column(r, "outcome"); _ => "" }
+  debug_assert(outcome == "aborted", "DB turn outcome is aborted: " + outcome)
+
+  // Crash recovery (take(null)) on real stillfail-runner: dedup r1:2 -> r1:3, symlink fail-closed,
+  // and devin_retune_unavailable when model requested with empty families.
+  let csid = "dv-crash-cut"
+  let tpath = home + "/devin/sessions/" + csid + ".jsonl"
+  let seed_lines =
+  "{\"time\":1,\"type\":\"session\",\"id\":\"" + csid + "\",\"cwd\":\"" + dir + "\"}\n" +
+  "{\"time\":1,\"type\":\"usage\",\"run\":\"r0\",\"model\":\"swe-2\",\"usage\":{\"inputTokens\":500,\"cacheReadTokens\":400,\"cacheWriteTokens\":0,\"outputTokens\":9},\"calls\":1,\"context\":900,\"window\":262000}\n" +
+  "{\"time\":1,\"type\":\"end\",\"status\":\"finished\"}\n" +
+  "{\"time\":1,\"type\":\"user\",\"text\":\"hold\"}\n" +
+  "{\"time\":1,\"type\":\"usage\",\"run\":\"r1\",\"model\":\"swe-2\",\"usage\":{\"inputTokens\":600,\"cacheReadTokens\":400,\"cacheWriteTokens\":0,\"outputTokens\":50},\"calls\":1,\"context\":1050,\"window\":262000}\n" +
+  "{\"time\":1,\"type\":\"usage\",\"run\":\"r1:2\",\"model\":\"swe-2\",\"usage\":{\"inputTokens\":700,\"cacheReadTokens\":400,\"cacheWriteTokens\":0,\"outputTokens\":51},\"calls\":1,\"context\":1151,\"window\":262000}\n"
+  debug_assert(station_sys::write_file_mode(tpath, seed_lines.to_bytes(), 384, false), "write pre-crash transcript")
+
+  let crash_script =
+  "#!/bin/sh\n" +
+  "printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + csid + "\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":1151,\"size\":262000,\"_meta\":{\"cognition.ai/inputTokens\":1100,\"cognition.ai/cachedReadTokens\":400,\"cognition.ai/outputTokens\":51}}}}\\n'\n" +
+  "printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + csid + "\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":1151,\"size\":262000,\"_meta\":{\"cognition.ai/inputTokens\":1100,\"cognition.ai/cachedReadTokens\":400,\"cognition.ai/outputTokens\":51,\"cognition.ai/subagent_context\":{\"parentAgentId\":\"root\"}}}}}\\n'\n" +
+  "printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + csid + "\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":1252,\"size\":262000,\"_meta\":{\"cognition.ai/inputTokens\":1200,\"cognition.ai/cachedReadTokens\":400,\"cognition.ai/outputTokens\":52}}}}\\n'\n" +
+  "printf '{\"jsonrpc\":\"2.0\",\"id\":\"prompt:r1\",\"result\":{\"stopReason\":\"end_turn\"}}\\n'\n"
+  let (_, ready_c) = mbw_spawn_runner_script(bin, dir, station_drivers::RuntimeKind::Devin, "k-crash", crash_script, 981011L)
+  let c_stop = host_runtime::CancelToken::new()
+  let (c_fd, c_eh, c_raw) = dgc_attach_runner(ready_c.socket, ready_c.runner)
+  let (in_c, _, _) = rdl_make_input(home, "k-crash", "t-c", "swe-2", "high", "", csid, false, c_stop)
+  let p_c = AcpProcess::new(c_raw, spec, in_c, AgyState::unwatched())
+  p_c.take(base_codec::json_null(), csid, "http://127.0.0.1:41000/mcp", true)
+  p_c.kept.named(csid, dir, false)
+  let r_c = acp_exchange(None, p_c, spec, "", in_c, c_stop)
+  dgc_close_runner(c_fd, c_eh, ready_c.runner)
+  debug_assert(r_c.is_ok(), "post-crash follow succeeded: " + match r_c { Ok(_) => "ok"; Err(e) => e })
+  let after_trans = match station_sys::read_file_strict(tpath) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(acp3_count_substr(after_trans, "\"run\":\"r1:2\"") == 1, "r1:2 NOT duplicated after crash replay")
+  debug_assert(acp3_count_substr(after_trans, "\"run\":\"r1:3\"") == 1, "r1:3 recorded after dedup")
+  debug_assert(after_trans.contains("\"inputTokens\":800") && after_trans.contains("\"context\":1252"), "r1:3 net input=800 context=1252")
+
+  // take(null) with empty families MUST refuse silent reuse when a model is requested.
+  let (in_ret, _, _) = rdl_make_input(home, "k-crash", "t-ret", "claude-opus-5-5", "low", "", csid, false, c_stop)
+  debug_assert(match acp_retune(AcpRun::of(spec, in_ret), p_c) { Err(e) => e == "devin_retune_unavailable"; Ok(_) => false }, "take(null) refuses silent retune on empty families")
+
+  // Symlinked transcript fails closed in KeptTranscript::last_of_turn.
+  let sym_sid = "dv-symlink"
+  let sym_path = home + "/devin/sessions/" + sym_sid + ".jsonl"
+  debug_assert(station_sys::symlink(tpath, sym_path), "create symlink")
+  let kt_sym = KeptTranscript::new(home, "devin")
+  kt_sym.sid = sym_sid
+  debug_assert(kt_sym.last_of_turn("usage").is_err(), "symlinked transcript fails closed in last_of_turn")
+
+  rl_rm_tree(dir)
+}
+
+test "parity(grok): live stillfail-runner session/cancel, retune, interject, toolsLost, windows snapshot, and stopping grace timeout" {
+  if station_sys::os_name() == "win32" { return }
+  let bin = match rl_runner_bin() { Some(b) => b; None => return }
+  let dir = rl_temp_dir("grok-cancel-live")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home + "/grok/sessions/proj/grok-warm-1"), "mkdir grok session")
+  let log_path = dir + "/grok-cancel.log"
+
+  let script =
+  "#!/bin/sh\n" +
+  "hold_id=''\n" +
+  "steer_id=''\n" +
+  "while IFS= read -r line; do\n" +
+  "  printf '%s\\n' \"$line\" >> '" + log_path + "'\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"protocolVersion\":1}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"sessionId\":\"grok-warm-1\",\"models\":{\"currentModelId\":\"grok-3\",\"availableModels\":[{\"modelId\":\"grok-3\",\"_meta\":{\"totalContextTokens\":2000000}},{\"modelId\":\"grok-4\",\"_meta\":{\"totalContextTokens\":1000000}}]}}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/set_config_option\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{}}\\n' \"$id\" ;;\n" +
+  "    *'\"method\":\"session/prompt\"'*'hold'*)\n" +
+  "      hold_id=\"$id\"\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"grok-warm-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"holding\"}}}}\\n'\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"session/cancel\"'*)\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"stopReason\":\"cancelled\"}}\\n' \"$hold_id\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"session/prompt\"'*'say:steer'*)\n" +
+  "      steer_id=\"$id\"\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"grok-warm-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ready-interject\"}}}}\\n'\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"_x.ai/interject\"'*)\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{}}\\n' \"$id\"\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"grok-warm-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"g-lost\",\"title\":\"use_tool\",\"rawInput\":{\"tool_name\":\"stillfail__chat_post\",\"tool_input\":{}},\"status\":\"failed\",\"content\":[{\"type\":\"text\",\"text\":\"fetch failed\"}]}}}\\n'\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$steer_id\"\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+
+  let (rid, ready) = mbw_spawn_runner_script(bin, dir, station_drivers::RuntimeKind::Grok, "k-grok-c", script, 981020L)
+  let proc_stop = host_runtime::CancelToken::new()
+  let (fd, eh, raw_io) = dgc_attach_runner(ready.socket, ready.runner)
+  let turn1_stop = host_runtime::CancelToken::new()
+  let (in1, _, _) = rdl_make_input(home, "k-grok-c", "g-1", "grok-3", "low", "", "", false, turn1_stop)
+  let spec = acp_live_spec(station_drivers::RuntimeKind::Grok, dir, None)
+  let p = AcpProcess::new(dgc_cancel_on_marker(raw_io, "holding", turn1_stop), spec, in1, AgyState::unwatched())
+
+  // Turn 1: cancel via turn token -> session/cancel -> same real stillfail-runner PID alive.
+  let r1 = acp_exchange(None, p, spec, rdl_prompt_json("hold"), in1, proc_stop)
+  debug_assert(r1.is_ok(), "Grok turn 1 cancelled cleanly: " + match r1 { Ok(_) => "ok"; Err(e) => e })
+  debug_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready.runner, station_sys::SIG_PROBE, false)), "Grok runner PID alive")
+
+  // Turn 2 on SAME runner PID: retunes model+effort, sends _x.ai/interject, reports toolsLost.
+  let turn2_stop = host_runtime::CancelToken::new()
+  let (in2, req2, _) = rdl_make_input(home, "k-grok-c", "g-2", "grok-4", "high", "", "grok-warm-1", false, turn2_stop)
+  let p2 = AcpProcess::{ ..p, io: dgc_on_marker(raw_io, "ready-interject", fn() -> Unit { let _ = in2.inbox.send("interject-now") }) }
+  let r2 = acp_exchange(None, p2, spec, rdl_prompt_json("say:steer"), in2, proc_stop)
+  debug_assert(r2.is_ok(), "Grok turn 2 + interject completed: " + match r2 { Ok(_) => "ok"; Err(e) => e })
+
+  let mut saw_tools_lost = false
+  let mut saw_read = false
+  for req in dgc_drain_requests(req2) {
+    match req {
+      ToolsLost(_, _, _) => { saw_tools_lost = true }
+      Read(_, _) => { saw_read = true }
+      _ => ()
+    }
+  }
+  debug_assert(saw_read, "Grok interject reported Request::Read")
+  debug_assert(saw_tools_lost, "Grok toolsLost reported via Request::ToolsLost")
+
+  // Snapshot preserves grok_windows and clears transport_unknown on take.
+  let snap_str = p2.snapshot(rid)
+  let snap_j = match base_codec::json_parse(snap_str) { Ok(j) => j; Err(e) => panic(e) }
+  let p_restored = AcpProcess::new(raw_io, spec, in2, AgyState::unwatched())
+  p_restored.take(snap_j, "grok-warm-1", "http://127.0.0.1:43000/mcp", false)
+  debug_assert(p_restored.warm.grok_windows.get("grok-3") == Some(2000000) && p_restored.warm.grok_windows.get("grok-4") == Some(1000000), "Grok windows persisted across snapshot/take: " + snap_str)
+  debug_assert(!p_restored.transport_unknown && !p_restored.proxied, "Grok never sets transport_unknown")
+  dgc_close_runner(fd, eh, ready.runner)
+
+  let log_text = match station_sys::read_file_strict(log_path) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(log_text.contains("\"method\":\"session/cancel\""), "Grok sent session/cancel")
+  debug_assert(log_text.contains("\"method\":\"_x.ai/interject\""), "Grok sent _x.ai/interject")
+  debug_assert(log_text.contains("\"configId\":\"model\",\"value\":\"grok-4\""), "Grok retuned model")
+  debug_assert(log_text.contains("\"configId\":\"reasoning_effort\",\"value\":\"high\""), "Grok retuned reasoning_effort")
+  debug_assert(acp3_count_substr(log_text, "\"method\":\"initialize\"") == 1, "Grok initialize sent once")
+
+  // Stopping-turn handover grace timeout on real stillfail-runner: snapshot with aborting=true and past abortingSince
+  // expires immediately without re-sending session/cancel, and runner PID is killed.
+  let silent_script = "#!/bin/sh\nwhile IFS= read -r _; do :; done\n"
+  let (_, ready_g) = mbw_spawn_runner_script(bin, dir, station_drivers::RuntimeKind::Grok, "k-grok-grace", silent_script, 981021L)
+  let g_stop = host_runtime::CancelToken::new()
+  let (g_fd, g_eh, g_raw) = dgc_attach_runner(ready_g.socket, ready_g.runner)
+  let g_turn_stop = host_runtime::CancelToken::new()
+  host_runtime::cancel(g_turn_stop)
+  let (in_g, _, _) = rdl_make_input(home, "k-grok-grace", "g-grace", "grok-3", "", "", "grok-warm-1", false, g_turn_stop)
+  let p_g = AcpProcess::new(g_raw, spec, in_g, AgyState::unwatched())
+  let past_ms = host_shim::wall_ms() - 5000L
+  let abort_snap = base_codec::json_obj([
+    ("runtime", base_codec::json_str("grok")),
+    ("id", base_codec::json_str("grok-warm-1")),
+    ("owner", base_codec::json_str("prompt:g-grace")),
+    ("turn", base_codec::json_obj([("busy", base_codec::json_bool(true)), ("aborting", base_codec::json_bool(true))])),
+    ("abortingSince", base_codec::json_int64(past_ms)),
+  ])
+  p_g.take(abort_snap, "grok-warm-1", "http://127.0.0.1:43000/mcp", true)
+  let r_g = acp_exchange(None, p_g, spec, "", in_g, g_stop, stop_grace_ms=20L)
+  debug_assert(r_g == Err("agent stopped"), "stopping handover expired grace timeout immediately")
+  dgc_close_runner(g_fd, g_eh, ready_g.runner)
+
+  // Warm identity & grok_session_dir parity for Devin & Grok.
+  debug_assert(grok_session_dir(home, "grok-warm-1").is_some(), "Grok session dir exists")
+  debug_assert(grok_session_dir(home, "missing").is_none(), "Grok missing session dir is none")
+  let id_vars_dv = identity_vars(station_drivers::RuntimeKind::Devin)
+  let id_vars_gk = identity_vars(station_drivers::RuntimeKind::Grok)
+  debug_assert(id_vars_dv.contains("DEVIN_SESSIONS_DIR") && id_vars_gk.contains("XAI_API_KEY"), "identity_vars match Devin & Grok")
+
+  rl_rm_tree(dir)
+}

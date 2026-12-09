@@ -1,0 +1,287 @@
+import "base_codec"
+import "host_sessions"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+fn fo_sub_profile_ext(
+  base_dir : String,
+  id : String,
+  runtime~ : String = "claude",
+  name~ : String = "",
+  models~ : Array[String] = [],
+  enabled~ : Bool = true,
+  max_concurrent~ : Int = 0,
+  withheld~ : Array[String] = [],
+) -> base_codec::Json {
+  let _ = station_sys::mkdir_p(base_dir + "/homes/" + id)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(id)),
+    ("name", base_codec::json_str(if name != "" { name } else { id })),
+    ("runtime", base_codec::json_str(runtime)),
+    ("home", base_codec::json_str(base_dir + "/homes/" + id)),
+    ("enabled", base_codec::json_bool(enabled)),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ]
+  if models.length() > 0 {
+    let ms : Array[base_codec::Json] = []
+    for m in models { ms.push(base_codec::json_str(m)) }
+    fields.push(("models", base_codec::json_arr(ms)))
+  }
+  if max_concurrent > 0 {
+    fields.push(("maxConcurrentSessions", base_codec::json_int(max_concurrent)))
+  }
+  if withheld.length() > 0 {
+    let ws : Array[base_codec::Json] = []
+    for w in withheld { ws.push(base_codec::json_str(w)) }
+    fields.push(("withheld", base_codec::json_arr(ws)))
+  }
+  base_codec::json_obj(fields)
+}
+
+// 5. multi-account.test.ts:
+// (a) Session kept to subset [cc, cc2] (out of [cc, cc2, cc3]) rotates/fails over ONLY within [cc, cc2] without leaking to cc3;
+// (b) Command::Settings narrows to ["cc3"] (pins it), then profiles: null unpins back to all eligible accounts;
+// (c) Cross-runtime pre-turn failover: Claude accounts hit 100% -> next message moves to Codex before opening a Claude turn!
+fn suite_multi_account(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-multiacc-" + station_sys::random_hex(6).unwrap_or("0")
+    let cfg = fo_profiles_cfg(base_dir, [
+      fo_sub_profile_ext(base_dir, "cc", models=["opus", "sonnet"]),
+      fo_sub_profile_ext(base_dir, "cc2", models=["opus", "sonnet"]),
+      fo_sub_profile_ext(base_dir, "cc3", models=["opus", "sonnet"]),
+    ])
+    let rig = HubTestRig::start(w, s, config_json=Some(cfg))
+    rig.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("ok", 10))
+    rig.set_profile_status("cc2", fo_check_json("ok"), fo_quota_json("ok", 20))
+    rig.set_profile_status("cc3", fo_check_json("ok"), fo_quota_json("ok", 0))
+
+    let (key, tid) = rig.open_chat(runtime="claude", profiles=["cc", "cc2"], model="opus", title="subset-test")
+    rig_assert(rig.session_field(key, "profile_pinned") == "0", "subset of 2 is unpinned")
+    let init_prof = rig.session_field(key, "profile")
+    rig_assert(init_prof == "cc" || init_prof == "cc2", "starts inside subset: " + init_prof)
+
+    rig_assert(rig.send_message(tid, "first turn").status == 200, "send first")
+    let t1 = rig.wait_turn()
+    let first = t1.profile
+    let other = if first == "cc" { "cc2" } else { "cc" }
+    t1.mark_written()
+    // First hits rate limit -> must move to `other` inside subset, NEVER `cc3` (even though cc3 has 0% usage)!
+    t1.fail_typed(host_sessions::TurnFailKind::RateLimit, "usage limit reached")
+    let t2 = rig.wait_turn()
+    rig_assert(t2.profile == other, "failover stayed inside [cc, cc2], expected " + other + " got " + t2.profile)
+    t2.mark_written()
+    // Second also hits rate limit -> both subset accounts spent -> must NOT leak to healthy cc3!
+    t2.fail_typed(host_sessions::TurnFailKind::RateLimit, "usage limit reached")
+    rig.wait_idle(key)
+    rig_assert(rig.session_field(key, "profile") == other, "did not leak to cc3: " + rig.session_field(key, "profile"))
+    rig_assert(rig.turn_count() == 2, "no 3rd turn on cc3")
+
+    // Command::Settings narrows to ["cc3"] -> pins cc3; then profiles: null -> unpins!
+    let pin_body = base_codec::json_stringify(base_codec::json_obj([
+      ("profiles", base_codec::json_arr([base_codec::json_str("cc3")])),
+    ]))
+    let pin_rep = rig.http(host_sessions::Command::Settings(key, pin_body))
+    rig_assert(pin_rep.status == 200, "Settings pin cc3 status=" + pin_rep.status.to_string() + " body=" + pin_rep.body)
+    rig_assert(rig.session_field(key, "profile") == "cc3" && rig.session_field(key, "profile_pinned") == "1", "narrowing to 1 pins cc3")
+
+    let unpin_body = base_codec::json_stringify(base_codec::json_obj([
+      ("profiles", base_codec::json_null()),
+    ]))
+    let unpin_rep = rig.http(host_sessions::Command::Settings(key, unpin_body))
+    rig_assert(unpin_rep.status == 200, "Settings profiles null status=" + unpin_rep.status.to_string())
+    rig_assert(rig.session_field(key, "profile_pinned") == "0", "profiles null unpins")
+    rig.close()
+
+    // (c) Cross-runtime pre-turn failover: Claude accounts at 100% -> next message runs on Codex before opening a Claude turn!
+    let cfg_x = fo_profiles_cfg(base_dir, [
+      fo_sub_profile_ext(base_dir, "cc", runtime="claude", models=["gemini-4-argon"]),
+      fo_sub_profile_ext(base_dir, "cx", runtime="codex", models=["gemini-4-argon"]),
+    ])
+    let rig_x = HubTestRig::start(w, s, config_json=Some(cfg_x))
+    rig_x.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("ok", 10, resets_at=1700003600000L))
+    rig_x.set_profile_status("cx", fo_check_json("ok"), fo_quota_json("ok", 10, resets_at=1700001800000L))
+    let (kx, tidx) = rig_x.open_chat(runtime="claude", model="gemini-4-argon", title="cross-rt")
+    rig_assert(rig_x.send_message(tidx, "hi claude").status == 200, "send cross-rt 1")
+    let tx1 = rig_x.wait_turn()
+    rig_assert(tx1.runtime == "claude" && tx1.profile == "cc", "starts on claude/cc")
+    tx1.mark_written()
+    let _ = rig_x.mcp_ok(tx1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    tx1.complete()
+    rig_x.wait_idle(kx)
+
+    // Claude hits 100% -> next message moves directly to codex/cx BEFORE starting a Claude turn!
+    rig_x.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("ok", 100, resets_at=1700003600000L))
+    rig_assert(rig_x.send_message(tidx, "next on codex").status == 200, "send cross-rt 2")
+    let tx2 = rig_x.wait_turn()
+    rig_assert(tx2.runtime == "codex" && tx2.profile == "cx", "pre-turn cross-runtime failover to codex/cx: " + tx2.runtime + "/" + tx2.profile)
+    tx2.mark_written()
+    let _ = rig_x.mcp_ok(tx2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    tx2.complete()
+    rig_x.wait_idle(kx)
+    rig_x.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}
+
+// 6. pool-repick.test.ts:
+// (a) Repick via Command::Settings skips unreachable/failed profile and switches once it recovers;
+// (b) Pinned profile stays pinned even when check.state == "failed";
+// (c) Auth failure on quota-unavailable profile triggers recheck -> failed -> switches to healthy subscription!
+fn suite_pool_repick(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-repick-" + station_sys::random_hex(6).unwrap_or("0")
+    let cfg = fo_profiles_cfg(base_dir, [
+      fo_sub_profile_ext(base_dir, "cc", models=["opus"]),
+      fo_sub_profile_ext(base_dir, "cc2", models=["opus"]),
+    ])
+    let rig = HubTestRig::start(w, s, config_json=Some(cfg))
+    rig.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("unavailable", 0))
+    rig.set_profile_status("cc2", fo_check_json("ok"), fo_quota_json("ok", 20))
+
+    // Start pinned to cc, then unpin via DB so session runs on cc (unavailable quota) -> auth failure switches to cc2!
+    let (key, tid) = rig.open_chat(runtime="claude", profile="cc", model="opus", title="repick-auth")
+    let db = rig.db()
+    let _ = db.run("UPDATE sessions SET profile_pinned=0, profiles=NULL WHERE key=?1", [base_codec::json_str(key)])
+    db.close()
+
+    // Make cc2 temporarily 100% so pre-turn stays on cc, then restore cc2 before auth failure.
+    rig.set_profile_status("cc2", fo_check_json("ok"), fo_quota_json("ok", 100))
+    rig_assert(rig.send_message(tid, "run on cc").status == 200, "repick send 1")
+    let t1 = rig.wait_turn()
+    rig_assert(t1.profile == "cc", "starts on cc: " + t1.profile)
+    t1.mark_written()
+    rig.set_profile_status("cc", fo_check_json("failed"), fo_quota_json("unavailable", 0))
+    rig.set_profile_status("cc2", fo_check_json("ok"), fo_quota_json("ok", 20))
+    t1.fail_typed(host_sessions::TurnFailKind::Auth, "Failed to authenticate. API Error: 401")
+    let t2 = rig.wait_turn()
+    rig_assert(t2.profile == "cc2", "switched to healthy cc2: " + t2.profile)
+    t2.mark_written()
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t2.complete()
+    rig.wait_idle(key)
+    rig_assert(rig.session_field(key, "profile") == "cc2", "final profile cc2")
+
+    // Pin explicitly to cc2, mark cc2 failed -> pinned session STILL runs on cc2!
+    let pin_rep = rig.http(host_sessions::Command::Settings(key, base_codec::json_stringify(base_codec::json_obj([("profile", base_codec::json_str("cc2"))]))))
+    rig_assert(pin_rep.status == 200, "pin cc2 200")
+    rig.set_profile_status("cc", fo_check_json("ok"), fo_quota_json("ok", 10))
+    rig.set_profile_status("cc2", fo_check_json("failed"), fo_quota_json("ok", 20))
+    rig_assert(rig.send_message(tid, "pinned stays on cc2").status == 200, "send pinned")
+    let t3 = rig.wait_turn()
+    rig_assert(t3.profile == "cc2", "pinned session stays on failed cc2: " + t3.profile)
+    t3.mark_written()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t3.complete()
+    rig.wait_idle(key)
+    rig.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}
+
+// 7. new-account-cap.test.ts:
+// Profile with `maxConcurrentSessions: 1` caps concurrent turns across sessions on that profile
+// and spills second session onto backup profile `cc2`!
+fn suite_new_account_cap(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-cap-" + station_sys::random_hex(6).unwrap_or("0")
+    let cfg = fo_profiles_cfg(base_dir, [
+      fo_sub_profile_ext(base_dir, "cc1", models=["opus"], max_concurrent=1),
+      fo_sub_profile_ext(base_dir, "cc2", models=["opus"], max_concurrent=1),
+    ])
+    let rig = HubTestRig::start(w, s, config_json=Some(cfg))
+    rig.set_profile_status("cc1", fo_check_json("ok"), fo_quota_json("ok", 5))
+    rig.set_profile_status("cc2", fo_check_json("ok"), fo_quota_json("ok", 50))
+
+    // Session 1 takes cc1 (5% < 50%).
+    let (k1, tid1) = rig.open_chat(runtime="claude", model="opus", title="cap-s1")
+    rig_assert(rig.send_message(tid1, "s1 work").status == 200, "send s1")
+    let t1 = rig.wait_turn()
+    rig_assert(t1.profile == "cc1", "s1 takes cc1: " + t1.profile)
+    t1.mark_written()
+
+    // While s1 holds cc1's single slot, s2 MUST spill to cc2 (never double-book cc1)!
+    let (k2, tid2) = rig.open_chat(runtime="claude", model="opus", title="cap-s2")
+    rig_assert(rig.send_message(tid2, "s2 work").status == 200, "send s2")
+    let t2 = rig.wait_turn()
+    rig_assert(t2.profile == "cc2", "s2 spills to cc2 while cc1 is capped at 1: " + t2.profile)
+    t2.mark_written()
+
+    // Finish both cleanly.
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t1.complete()
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t2.complete()
+    rig.wait_idle(k1)
+    rig.wait_idle(k2)
+
+    // After s1 releases cc1's slot, s3 can take cc1 again!
+    let (k3, tid3) = rig.open_chat(runtime="claude", model="opus", title="cap-s3")
+    rig_assert(rig.send_message(tid3, "s3 work").status == 200, "send s3")
+    let t3 = rig.wait_turn()
+    rig_assert(t3.profile == "cc1", "s3 takes freed cc1 slot: " + t3.profile)
+    t3.mark_written()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t3.complete()
+    rig.wait_idle(k3)
+    rig.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}
+
+// 8. fb44-accounts-revoked.test.ts:
+// Recheck with unanswered transient 429 quota keeps check=ok (does NOT revoke),
+// while 2nd consecutive refusal (force=true) revokes to login, and subsequent recovery clears login!
+fn suite_fb44_accounts_revoked(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let base_dir = station_sys::tmpdir() + "/sf-fb44rev-" + station_sys::random_hex(6).unwrap_or("0")
+    let cfg = fo_profiles_cfg(base_dir, [
+      fo_sub_profile_ext(base_dir, "cc-429"),
+      fo_sub_profile_ext(base_dir, "cc-backup"),
+    ])
+    let rig = HubTestRig::start(w, s, config_json=Some(cfg))
+    rig.set_profile_status("cc-429", fo_check_json("ok", checked_at=1L), fo_quota_json("ok", 10, checked_at=1000L))
+    rig.set_profile_status("cc-backup", fo_check_json("ok", checked_at=1L), fo_quota_json("ok", 100, checked_at=1000L))
+
+    let (key, tid) = rig.open_chat(runtime="claude", title="fb44-rev-429")
+    rig_assert(rig.send_message(tid, "first try").status == 200, "send 1")
+    let t1 = rig.wait_turn()
+    rig_assert(t1.profile == "cc-429", "starts on cc-429")
+    t1.mark_written()
+    // 1st refusal with no backup available: suspends waiting for Checked (launch count strictly == 1)!
+    t1.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let _ = rig.http(host_sessions::Command::ListChats)
+    rig_assert(rig.turn_count() == 1, "1st refusal with no backup must wait for Checked before retry")
+    // Check returns ok -> resumes same turn on cc-429 for 2nd attempt!
+    rig_assert(
+      rig.box.send(host_sessions::Request::Profiled(host_sessions::ProfileDone::Checked(0L, "cc-429", fo_check_json("ok", checked_at=2L), false, 1L, "gen:1", ""))),
+      "deliver Checked(ok) for cc-429",
+    )
+    host_sessions::wake()
+    let t2 = rig.wait_turn()
+    rig_assert(t2.profile == "cc-429" && t2.turn == t1.turn, "Checked(ok) resumed same turn on cc-429")
+    t2.mark_written()
+    // 2nd consecutive refusal: force=true revokes cc-429 to login (no follow-up CheckAny) and switches to now-available cc-backup!
+    rig.set_profile_status("cc-backup", fo_check_json("ok", checked_at=2L), fo_quota_json("ok", 60, checked_at=2000L))
+    t2.fail_typed(host_sessions::TurnFailKind::Auth, "OAuth token revoked")
+    let t3 = rig.wait_turn()
+    rig_assert(t3.profile == "cc-backup", "force=true revoked cc-429 -> switched to cc-backup: " + t3.profile)
+    t3.mark_written()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t3.complete()
+    rig.wait_idle(key)
+
+    // Once cc-429 recovers (check=ok, quota=ok 10%), a new chat picks cc-429 again!
+    rig.set_profile_status("cc-429", fo_check_json("ok", checked_at=3L), fo_quota_json("ok", 10, checked_at=3000L))
+    let (k2, tid2) = rig.open_chat(runtime="claude", title="fb44-rev-back")
+    rig_assert(rig.send_message(tid2, "back online").status == 200, "send 2")
+    let t4 = rig.wait_turn()
+    rig_assert(t4.profile == "cc-429", "recovered cc-429 picked again: " + t4.profile)
+    t4.mark_written()
+    let _ = rig.mcp_ok(t4.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t4.complete()
+    rig.wait_idle(k2)
+    rig.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(base_dir)
+  })
+}

@@ -9,10 +9,14 @@ import "base_codec"
 import "effect"
 import "mesh"
 import "shell"
+import "store"
 
 pub struct StationMesh {
   sh : shell::Shell
   store : mesh::Store
+  recorder : mesh::Recorder
+  trace : mesh::Trace
+  traffic : mesh::InboundRecord
   // the protocols its endpoint takes besides dialling stations (an app's: a new device met face to face, `takes`)
   takes : Array[String]
   // told each mesh as it comes up (the device's id known, the pairing streams taken on it)
@@ -32,16 +36,49 @@ pub struct StationMesh {
   mut wakes : Int
   // a workspace's stations reached behind the one that admitted this device (`meshEnv`'s `prepare` / `linked`)
   leaf : LeafLinks
-  // what keeps a station active by the wire, and what shows it besides (an app's alone: `idleHotRelays`, `idle`)
+  // what keeps a station active by the wire, and what shows it besides (every client's: `idleHotRelays`, `idle`)
   activity : StationActivity
   // (in a cell the mesh's `idle` reads, so the mesh holds no `StationMesh`; let go of as it closes)
   shown_cell : Array[Option[(String) -> Bool]]
+  // the device's base key read (or drawn and kept) once, whoever asks: `identity_k` and every make go through it
+  mut keying : Option[effect::Deferred[Bytes]]
+  // no page in view (`client.focus`): the mesh's idle on-demand links let go of at its background limit
+  mut background : Bool
+  backup_timing : Option[mesh::BackupTiming]
+  dht : Option[() -> Bool]
+  dscp : Option[() -> Option[Int]]
+  mut relook_pending : Bool
 }
 
-pub fn StationMesh::new(sh : shell::Shell, store : mesh::Store, takes : Array[String] = []) -> StationMesh {
+/// This device's identity on the mesh without its endpoint (`identity_k`): its id and what signs as it, its base key
+/// alone, no relay dialled and no endpoint bound.
+pub struct StationIdentity {
+  pub device_id : String
+  sign_fn : (Bytes) -> (Bytes, Bytes)
+}
+
+/// `message` signed by the device's base key: `(public_key, signature)`, as `mesh::Mesh::sign` signs it.
+pub fn StationIdentity::sign(self : StationIdentity, message : Bytes) -> (Bytes, Bytes) {
+  let f = self.sign_fn
+  f(message)
+}
+
+/// Whether slow Backup timing is enabled on the active channel (`backupSlowTiming`, beta channel only).
+pub fn channel_backup_timing() -> Option[mesh::BackupTiming] {
+  if store::feature_enabled("backupSlowTiming", base_codec::Json::Null, cloud_channel_is_beta()) {
+    Some(mesh::BackupTiming::default())
+  } else {
+    None
+  }
+}
+
+pub fn StationMesh::new(sh : shell::Shell, store : mesh::Store, takes : Array[String] = [], recorder : mesh::Recorder = mesh::Recorder::none(), trace : mesh::Trace = mesh::Trace::none(), backup_timing : Option[mesh::BackupTiming] = Some(mesh::BackupTiming::default()), dht : Option[() -> Bool] = None, dscp : Option[() -> Option[Int]] = None) -> StationMesh {
   StationMesh::{
     sh: sh,
     store: store,
+    recorder,
+    trace,
+    traffic: mesh::InboundRecord::new(recorder, fn() -> Int64 { sh.rt.now() }),
     takes: takes,
     on_made: None,
     mesh_inst: None,
@@ -56,7 +93,113 @@ pub fn StationMesh::new(sh : shell::Shell, store : mesh::Store, takes : Array[St
     leaf: LeafLinks::new(sh),
     activity: StationActivity::new(),
     shown_cell: [None],
+    keying: None,
+    background: false,
+    backup_timing: backup_timing,
+    dht: dht,
+    dscp: dscp,
+    relook_pending: false,
   }
+}
+
+/// The device's base key (`mesh::device_key`), read once, drawn and kept where none is (as `Mesh::make_k` would), one
+/// read for every asker: a make and an identity never draw two keys.
+fn StationMesh::seed_k(self : StationMesh, k : (effect::Exit[Bytes]) -> Unit) -> Unit {
+  match self.keying {
+    Some(d) => {
+      d.wait_k(k)
+      return
+    }
+    None => ()
+  }
+  let d : effect::Deferred[Bytes] = effect::Deferred::new()
+  self.keying = Some(d)
+  let store = self.store
+  let sh = self.sh
+  let done = fn(ex : effect::Exit[Bytes]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(b) => {
+        let _ = d.succeed(b)
+      }
+      effect::Exit::Failed(e) => {
+        // (a read that failed is read again by the next to ask)
+        self.keying = None
+        let _ = d.fail(e)
+      }
+      effect::Exit::Interrupted => {
+        self.keying = None
+        let _ = d.fail(effect::EffectError::Interrupt)
+      }
+    }
+  }
+  let _ = sh.rt.fork_quiet_named("station-mesh key", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let finish = fn(ex : effect::Exit[Bytes]) -> Unit {
+      done(ex)
+      fk(effect::Exit::Succeeded(()))
+    }
+    (store.get_k)(mesh::device_key, fn(gex : effect::Exit[Option[Bytes]]) -> Unit {
+      match gex {
+        effect::Exit::Succeeded(Some(b)) if b.length() == 32 => finish(effect::Exit::Succeeded(b))
+        effect::Exit::Succeeded(_) => {
+          let drawn = sh.random(32)
+          (store.set_k)(mesh::device_key, drawn, fn(sex : effect::Exit[Unit]) -> Unit {
+            match sex {
+              effect::Exit::Succeeded(_) => finish(effect::Exit::Succeeded(drawn))
+              effect::Exit::Failed(e) => finish(effect::Exit::Failed(e))
+              effect::Exit::Interrupted => finish(effect::Exit::Interrupted)
+            }
+          })
+        }
+        effect::Exit::Failed(e) => finish(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => finish(effect::Exit::Interrupted)
+      }
+    })
+  })
+  d.wait_k(k)
+}
+
+/// This device's identity without bringing the mesh up (`meshWire`'s `identity`): the mesh's own where it is up, else
+/// of its base key alone (read, or drawn and kept once), never binding an endpoint, dialling a relay or looking up an
+/// address. What signs a Hub's member credential needs no more.
+/// Runs on the caller's fiber so continuations that suspend (`ws.send`, `fetch`) stay attached to the caller's task
+/// and interruption scope; callers outside any task should fork around it as with `get_k`.
+pub fn StationMesh::identity_k(self : StationMesh, k : (effect::Exit[StationIdentity]) -> Unit) -> Unit {
+  self.identity_now_k(k)
+}
+
+fn StationMesh::identity_now_k(self : StationMesh, k : (effect::Exit[StationIdentity]) -> Unit) -> Unit {
+  if self.closed {
+    k(effect::Exit::Failed(effect::EffectError::Custom("mesh transport closed")))
+    return
+  }
+  match self.mesh_inst {
+    Some(m) => {
+      k(effect::Exit::Succeeded(StationIdentity::{ device_id: m.device_id(), sign_fn: fn(msg : Bytes) -> (Bytes, Bytes) { m.sign(msg) } }))
+      return
+    }
+    None => ()
+  }
+  self.seed_k(fn(ex : effect::Exit[Bytes]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(seed) => {
+        let (pk, _) = mesh::ed25519_sign(seed, Bytes::new(0))
+        if pk.length() != 32 {
+          k(effect::Exit::Failed(effect::EffectError::Custom("device key unreadable")))
+          return
+        }
+        k(effect::Exit::Succeeded(StationIdentity::{
+          device_id: base_codec::hex_encode(pk),
+          sign_fn: fn(msg : Bytes) -> (Bytes, Bytes) { mesh::ed25519_sign(seed, msg) },
+        }))
+      }
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+    }
+  })
+}
+
+pub fn StationMesh::inbound(self : StationMesh) -> mesh::InboundRecord {
+  self.traffic
 }
 
 /// The leaf links of its mesh (`mesh-leaf.ts` `LeafLinks`): their build said as every request's.
@@ -69,7 +212,7 @@ pub fn StationMesh::activity(self : StationMesh) -> StationActivity {
   self.activity
 }
 
-/// What shows a station besides the wire (`isStationIdle`'s focus and topics): an app's, which keeps an idle station
+/// What shows a station besides the wire (`isStationIdle`'s focus and topics): every client keeps an idle station
 /// on fewer relays and pings it less.
 pub fn StationMesh::set_shown(self : StationMesh, f : (String) -> Bool) -> Unit {
   self.shown_cell[0] = Some(f)
@@ -84,6 +227,12 @@ fn station_idle_of(activity : StationActivity, shown : Array[Option[(String) -> 
   if activity.is_active(addr, now) {
     return false
   }
+  // (one the Hub carries, its P2P link on demand: only what goes over that link keeps it active, never a page showing
+  // the station, which the Hub serves)
+  match activity.mesh {
+    Some(m) => if m.on_demand_at(addr) { return true }
+    None => ()
+  }
   match shown[0] {
     Some(f) => !f(addr)
     None => true
@@ -94,6 +243,15 @@ fn station_idle_of(activity : StationActivity, shown : Array[Option[(String) -> 
 pub fn StationMesh::refresh_idle(self : StationMesh, addr : Option[String]) -> Unit {
   match self.mesh_inst {
     Some(m) => m.refresh_idle(address=addr)
+    None => ()
+  }
+}
+
+/// Whether no page is in view (`mesh.ts` `setBackground`): told the mesh up at once, one coming up as it comes.
+pub fn StationMesh::set_background(self : StationMesh, background : Bool) -> Unit {
+  self.background = background
+  match self.mesh_inst {
+    Some(m) => m.set_background(background)
     None => ()
   }
 }
@@ -180,10 +338,11 @@ fn StationMesh::begin_make(self : StationMesh) -> effect::Deferred[mesh::Mesh] {
   let relays = self.relays
   let entries = self.entries
   let leaf = self.leaf
-  // (an app's alone keeps an idle station on one relay, pinged less: `meshEnv`'s `idleHotRelays` and `idle`)
-  let app = self.takes.length() > 0
   let activity = self.activity
   let shown = self.shown_cell
+  let backup_timing = self.backup_timing
+  let dht = self.dht
+  let dscp = self.dscp
   // (the clock of the session's runtime: `idle` is asked outside any task too, as `client.focus` comes)
   let rt = self.sh.rt
   let _ = self.sh.rt.fork_quiet_named("station-mesh", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
@@ -195,27 +354,47 @@ fn StationMesh::begin_make(self : StationMesh) -> effect::Deferred[mesh::Mesh] {
       relay_hand_on=relay_hand_on_context(),
       // (the station's word as the link's error: each station's transport reads its own, never another's)
       refusal=Some(fn(ans : base_codec::Json, reason : String) -> Option[effect::EffectError] { station_mesh_refusal(ans, reason) }),
-      prepare=Some(fn(address : String, endpoint : base_codec::Json, pk : (effect::Exit[Option[String]]) -> Unit) -> Unit {
-        leaf.prepare_k(address, endpoint, pk)
+      prepare=Some(fn(address : String, endpoint : base_codec::Json, trace : Option[mesh::PrepareTrace], pk : (effect::Exit[Option[String]]) -> Unit) -> Unit {
+        leaf.prepare_k(address, endpoint, pk, trace=trace)
       }),
       linked=Some(fn(address : String, link : mesh::Link, endpoint : base_codec::Json, answer : base_codec::Json, lk : (effect::Exit[Unit]) -> Unit) -> Unit {
         leaf.linked_k(address, link, endpoint, answer, lk)
       }),
       hot_relays=mesh::hot_relays_default,
-      idle_hot_relays=if app { mesh::idle_hot_relays_default } else { 0 },
-      idle=if app { Some(fn(addr : String) -> Bool { station_idle_of(activity, shown, addr, rt.now()) }) } else { None },
+      // (every client's, the web's too: an idle station on fewer relays, pinged every `mesh::idle_tick_ms`)
+      idle_hot_relays=mesh::idle_hot_relays_default,
+      idle=Some(fn(addr : String) -> Bool { station_idle_of(activity, shown, addr, rt.now()) }),
+      backup_timing=backup_timing,
+      dht=dht,
+      dscp=dscp,
     )
-    mesh::Mesh::make_k(
-      self.sh,
-      self.store,
-      opts,
-      fn(ex : effect::Exit[mesh::Mesh]) -> Unit {
-        self.came(gen, d, ex)
-        fk(effect::Exit::Succeeded(()))
-      },
-      binding=mesh::Binding::{ lookup: true, takes: self.takes, entries: entries },
-      addresses=station_mesh_addresses_key(),
-    )
+    // (its base key read or drawn once with any identity asked meanwhile, then the mesh made on it)
+    self.seed_k(fn(sex : effect::Exit[Bytes]) -> Unit {
+      match sex {
+        effect::Exit::Succeeded(_) =>
+        mesh::Mesh::make_k(
+          self.sh,
+          self.store,
+          opts,
+          fn(ex : effect::Exit[mesh::Mesh]) -> Unit {
+            self.came(gen, d, ex)
+            fk(effect::Exit::Succeeded(()))
+          },
+          binding=mesh::Binding::{ lookup: true, takes: self.takes, entries: entries },
+          addresses=station_mesh_addresses_key(),
+          recorder=self.recorder,
+          trace=self.trace,
+        )
+        effect::Exit::Failed(e) => {
+          self.came(gen, d, effect::Exit::Failed(e))
+          fk(effect::Exit::Succeeded(()))
+        }
+        effect::Exit::Interrupted => {
+          self.came(gen, d, effect::Exit::Interrupted)
+          fk(effect::Exit::Succeeded(()))
+        }
+      }
+    })
   })
   d
 }
@@ -243,6 +422,11 @@ fn StationMesh::came(self : StationMesh, gen : Int, d : effect::Deferred[mesh::M
       self.activity.mesh = Some(m)
       // (`/v1/me` may have come while it came up on the relays it began with: `meshWire`'s `retune` after `make`)
       m.retune(self.relays, entries=self.entries)
+      if self.relook_pending {
+        self.relook_pending = false
+        m.relook()
+      }
+      m.set_background(self.background)
       match self.token {
         Some((key, token, ends)) => m.relay_token(key, token, ends)
         None => ()
@@ -258,6 +442,20 @@ fn StationMesh::came(self : StationMesh, gen : Int, d : effect::Deferred[mesh::M
     }
     effect::Exit::Interrupted => {
       let _ = d.fail(effect::EffectError::Interrupt)
+    }
+  }
+}
+
+/// Told its DHT or DSCP preference changed (`execute.ts` `prefsSet` -> `meshNow()?.relook()`): rebinds the main
+/// endpoint if up, or queues a relook if the initial bind is still in flight.
+pub fn StationMesh::relook(self : StationMesh) -> Unit {
+  if self.closed {
+    return
+  }
+  match self.mesh_inst {
+    Some(m) => m.relook()
+    None => if self.making.is_some() {
+      self.relook_pending = true
     }
   }
 }
@@ -326,6 +524,13 @@ pub fn StationMesh::close_k(self : StationMesh, k : (effect::Exit[Unit]) -> Unit
   self.shown_cell[0] = None
   self.activity.mesh = None
   self.gen += 1
+  match self.keying {
+    Some(d) => {
+      self.keying = None
+      let _ = d.fail(effect::EffectError::Custom("mesh transport closed"))
+    }
+    None => ()
+  }
   match self.making {
     Some(d) => {
       self.making = None

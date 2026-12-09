@@ -4,12 +4,16 @@
 // (client/shell: HTTP, still.fail cloud's socket, files and the accounts' SQLite, TCP, iroh) and whose answers come back
 // as tasks; what the core says, and the calls only the app can do (`secure.*`, `listen.*`; on Android `picked.*` too),
 // go to the host (sf_engine_host). A JS error that escapes, or a bug the core reports, ends the core: `{"fatal": …}`,
-// and the host starts another.
+// and the host starts another. No C++ exception leaves this file: each C entry and the shell's callback run under
+// sf_guard (fatal.h), and what nothing can be allocated for any more (std::bad_alloc) ends the core with a fatal said
+// from a fixed buffer (fatalNoThrow), never by std::terminate.
 #ifdef _WIN32
 #include <windows.h>
 #include <objbase.h>
 #include <bcrypt.h>
 #include <process.h>
+#include <signal.h>
+#include <stdlib.h>
 #else
 #include <pthread.h>
 #include <stdlib.h>
@@ -36,6 +40,7 @@
 #include <jsi/jsi.h>
 
 #include "engine.h"
+#include "fatal.h"
 #include "ready_queue.h"
 
 namespace jsi = facebook::jsi;
@@ -178,6 +183,13 @@ class Engine {
 #endif
   }
 
+  /// The core ended with `reason` (any thread, under any shortage): said from a fixed buffer, nothing allocated or
+  /// thrown, once (fatal's, or another fatalNoThrow's, first said it).
+  void fatalNoThrow(const char* reason) noexcept {
+    if (dead_.exchange(true)) return;
+    sayFatalFixed(reason);
+  }
+
   void receive(std::string json, std::string bytes, bool hasBytes) {
     post([this, json = std::move(json), bytes = std::move(bytes), hasBytes](jsi::Runtime& rt) {
       if (hasBytes) {
@@ -292,11 +304,28 @@ class Engine {
     else fprintf(stderr, "[core] %s\n", text.c_str());
   }
 
-  void fatal(const std::string& reason) {
-    if (dead_) return;
-    dead_ = true;
-    log(3, "the core failed: " + reason);
-    say("{\"fatal\":" + quote(reason) + "}", nullptr, 0);
+  /// The core ended with `reason`, said in full; where that cannot be allocated, as fatalNoThrow says it.
+  void fatal(const char* reason) noexcept {
+    if (dead_.exchange(true)) return;
+    if (!reason || !*reason) reason = "the core failed";
+    bool said = sf_guard([&] {
+      std::string why(reason);
+      log(3, "the core failed: " + why);
+      say("{\"fatal\":" + quote(why) + "}", nullptr, 0);
+    }, [](const char*) {});
+    if (!said) sayFatalFixed(reason);
+  }
+
+  void fatal(const std::string& reason) noexcept { fatal(reason.c_str()); }
+
+  /// `{"fatal": …}` (cut to 256 bytes) and the log's line, with nothing allocated.
+  void sayFatalFixed(const char* reason) noexcept {
+    if (!reason || !*reason) reason = "the core failed";
+    char buf[256];
+    size_t n = sf_fatal_json(buf, sizeof buf, reason);
+    if (host_.log) host_.log(host_.ctx, 3, reason, std::strlen(reason));
+    else fprintf(stderr, "[core] the core failed: %s\n", reason);
+    if (host_.say) host_.say(host_.ctx, buf, n, nullptr, 0);
   }
 
   void install(jsi::Runtime& rt) {
@@ -401,16 +430,77 @@ class Engine {
     rt.global().setProperty(rt, "__native", native);
   }
 
-  static void onComplete(void* ctx, uint64_t id, const uint8_t* json, size_t jl, const uint8_t* error, size_t el, const uint8_t* bytes, size_t bl, uint8_t has) {
+  /// (on the shell's threads, from Rust: nothing thrown may leave it)
+  static void onComplete(void* ctx, uint64_t id, const uint8_t* json, size_t jl, const uint8_t* error, size_t el, const uint8_t* bytes, size_t bl, uint8_t has) noexcept {
     auto* gate = static_cast<Gate*>(ctx);
-    std::lock_guard<std::mutex> lock(gate->mutex);
-    Engine* self = gate->engine;
-    if (!self) return;
-    self->completed(id, std::string(reinterpret_cast<const char*>(json), jl), std::string(reinterpret_cast<const char*>(error), el),
-                    has ? std::string(reinterpret_cast<const char*>(bytes), bl) : std::string(), has != 0);
+    sf_guard([&] {
+      std::lock_guard<std::mutex> lock(gate->mutex);
+      Engine* self = gate->engine;
+      if (!self) return;
+      // (the answer that cannot be kept ends the core, which is let go of only under this lock)
+      sf_guard([&] {
+        self->completed(id, std::string(reinterpret_cast<const char*>(json), jl), std::string(reinterpret_cast<const char*>(error), el),
+                        has ? std::string(reinterpret_cast<const char*>(bytes), bl) : std::string(), has != 0);
+      }, [self](const char* what) { self->fatalNoThrow(what); });
+    }, [](const char*) {});
   }
 
-  void run() {
+#ifdef _WIN32
+  /// Hermes's and this library's own abort() and std::terminate() (its C runtime is its own, linked in statically:
+  /// the app's handlers never see them, and abort's __fastfail skips every filter) raised as a Windows exception the
+  /// app's unhandled-exception filter takes (pion/app/packages/stillfail_host/native/stillfail_reports_win.c, which
+  /// names these codes), so a crash report is written before the process ends.
+  static constexpr DWORD kAbortCode = 0xE05F0001;         // SIGABRT
+  static constexpr DWORD kPurecallCode = 0xE05F0002;      // a pure virtual function called
+  static constexpr DWORD kInvalidParamCode = 0xE05F0003;  // what the C runtime refuses
+  static constexpr DWORD kTerminateCode = 0xE05F0004;     // std::terminate
+  static void raiseAbort(int) { RaiseException(kAbortCode, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
+  static void raisePurecall() { RaiseException(kPurecallCode, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
+  static void raiseInvalidParam(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    RaiseException(kInvalidParamCode, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+  }
+  static void raiseTerminate() { RaiseException(kTerminateCode, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
+  static void catchAborts() noexcept {
+    static std::once_flag once;
+    sf_guard([] {
+      std::call_once(once, [] {
+        _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+        signal(SIGABRT, raiseAbort);
+        _set_purecall_handler(raisePurecall);
+        _set_invalid_parameter_handler(raiseInvalidParam);
+      });
+    }, [](const char*) {});
+    // (MSVC's terminate handler is the thread's, and so is the room kept for the filter once its stack overflows)
+    std::set_terminate(raiseTerminate);
+    ULONG stackGuarantee = 32768;
+    SetThreadStackGuarantee(&stackGuarantee);
+  }
+#endif
+
+  /// The core's thread: nothing thrown leaves it (an exception out of a thread's function is std::terminate).
+  void run() noexcept {
+#ifdef _WIN32
+    catchAborts();
+#endif
+    std::unique_ptr<facebook::hermes::HermesRuntime> rt;
+    if (!sf_guard([&] { runIn(rt); }, [this](const char* what) { fatalNoThrow(what); })) {
+      // (what was left of the loop: nothing more runs; the host, told, stops and starts another)
+      sf_guard([&] { waitStopped(); }, [](const char*) {});
+    }
+    sf_guard([&] {
+      std::lock_guard<std::mutex> lock(mutex_);
+      queue_.clear();
+    }, [](const char*) {});
+    sf_guard([&] { rt.reset(); }, [](const char*) {});
+  }
+
+  /// (after the loop failed) until stop() asks the thread to end.
+  void waitStopped() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_) wake_.wait(lock);
+  }
+
+  void runIn(std::unique_ptr<facebook::hermes::HermesRuntime>& rt) {
     if (host_.thread) host_.thread(host_.ctx);
     double t0 = steadyMs();
     void* shell = sf_shell_start(dataDir_.c_str(), &Engine::onComplete, gate_);
@@ -425,7 +515,6 @@ class Engine {
       // (what the host asks of the shell itself: a remote screen's frames, past the core's JS)
       host_.shell(host_.ctx, shell_);
     }
-    std::unique_ptr<facebook::hermes::HermesRuntime> rt;
     if (!dead_) {
 #ifdef __ANDROID__
       // (with Intl, which hermes-android has, and registered for sampling: sf_engine_profile)
@@ -433,8 +522,8 @@ class Engine {
 #else
       auto config = ::hermes::vm::RuntimeConfig::Builder().withMicrotaskQueue(true).withEnableBlockScoping(true).build();
 #endif
-      rt = facebook::hermes::makeHermesRuntime(config);
       try {
+        rt = facebook::hermes::makeHermesRuntime(config);
         double t1 = steadyMs();
         install(*rt);
         rt->evaluateJavaScript(std::make_shared<Bytes>(std::move(script_)), url_);
@@ -445,8 +534,15 @@ class Engine {
         char line[160];
         snprintf(line, sizeof line, "started in Hermes: shell %.1f ms, script %.1f ms, start %.1f ms", t1 - t0, t2 - t1, steadyMs() - t2);
         log(1, line);
+      } catch (const std::bad_alloc& e) {
+        fatalNoThrow(e.what());
       } catch (const std::exception& e) {
-        fatal(std::string("the core did not start: ") + e.what());
+        // (on the stack: nothing allocated inside a catch)
+        char why[256];
+        snprintf(why, sizeof why, "the core did not start: %s", e.what());
+        fatal(why);
+      } catch (...) {
+        fatalNoThrow("the core did not start: unknown exception");
       }
     }
     for (;;) {
@@ -472,15 +568,14 @@ class Engine {
         if (task) task(*rt);
         else rt->global().getPropertyAsFunction(*rt, "__stillfail_timer").call(*rt, jsi::Value(double(timer)));
         rt->drainMicrotasks();
+      } catch (const std::bad_alloc& e) {
+        fatalNoThrow(e.what());
       } catch (const std::exception& e) {
         fatal(e.what());
+      } catch (...) {
+        fatalNoThrow("unknown exception");
       }
     }
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      queue_.clear();
-    }
-    rt.reset();
   }
 
   std::string script_, url_, dataDir_, cloudOrigin_, os_;
@@ -502,7 +597,7 @@ class Engine {
   std::condition_variable wake_;
   ReadyQueue<Task> queue_;
   bool stopping_ = false;
-  bool dead_ = false;
+  std::atomic<bool> dead_{false};
   double client_ = 0;
 };
 
@@ -539,61 +634,84 @@ static void findJavaClasses(const sf_engine_host& host) {
 }
 #endif
 
+// The C entries: none lets an exception out into the app's C (std::terminate there). What the core cannot be given
+// (no memory left for a message or an answer) ends it, as a JS error does: the host starts another.
+
 extern "C" SF_ENGINE_API sf_engine* sf_engine_start(const uint8_t* script, size_t script_len, const char* script_url, const char* data_dir,
                                                     const char* cloud_origin, int beta, const char* os, const sf_engine_host* host) {
+  sf_engine* started = nullptr;
+  sf_guard([&] {
 #ifdef __ANDROID__
-  findJavaClasses(*host);
+    findJavaClasses(*host);
 #endif
-  auto* e = new sf_engine{std::make_unique<Engine>(std::string(reinterpret_cast<const char*>(script), script_len), script_url ? script_url : "core.hbc",
-                                                   data_dir, cloud_origin, beta != 0, os ? os : "windows", *host)};
-  if (!e->engine->start()) {
-    delete e;
-    return nullptr;
-  }
-  return e;
+    std::unique_ptr<sf_engine> e(new sf_engine{std::make_unique<Engine>(std::string(reinterpret_cast<const char*>(script), script_len),
+                                                                        script_url ? script_url : "core.hbc", data_dir, cloud_origin, beta != 0,
+                                                                        os ? os : "windows", *host)});
+    if (e->engine->start()) started = e.release();
+  }, [host](const char* what) {
+    if (host && host->log) host->log(host->ctx, 3, what, std::strlen(what));
+  });
+  return started;
 }
 
 extern "C" SF_ENGINE_API void sf_engine_receive(sf_engine* e, const char* json, size_t len, const uint8_t* bytes, size_t blen) {
-  e->engine->receive(std::string(json, len), bytes ? std::string(reinterpret_cast<const char*>(bytes), blen) : std::string(), bytes != nullptr);
+  sf_guard([&] {
+    e->engine->receive(std::string(json, len), bytes ? std::string(reinterpret_cast<const char*>(bytes), blen) : std::string(), bytes != nullptr);
+  }, [e](const char* what) { e->engine->fatalNoThrow(what); });
 }
 
 extern "C" SF_ENGINE_API void sf_engine_complete(sf_engine* e, uint64_t id, const char* json, size_t len, const char* error, size_t elen,
                                                  const uint8_t* bytes, size_t blen) {
-  e->engine->completed(id, error && elen ? std::string() : std::string(json ? json : "", json ? len : 0), error ? std::string(error, elen) : std::string(),
-                      bytes ? std::string(reinterpret_cast<const char*>(bytes), blen) : std::string(), bytes != nullptr);
+  sf_guard([&] {
+    e->engine->completed(id, error && elen ? std::string() : std::string(json ? json : "", json ? len : 0), error ? std::string(error, elen) : std::string(),
+                        bytes ? std::string(reinterpret_cast<const char*>(bytes), blen) : std::string(), bytes != nullptr);
+  }, [e](const char* what) { e->engine->fatalNoThrow(what); });
 }
 
 extern "C" SF_ENGINE_API void sf_engine_stop(sf_engine* e) {
-  e->engine->stop();
-  delete e;
+  // (an engine whose stop failed is left as it is, never freed under its thread)
+  sf_guard([&] {
+    e->engine->stop();
+    delete e;
+  }, [](const char*) {});
 }
 
 extern "C" SF_ENGINE_API void sf_engine_tap(sf_engine* e, sf_engine_said say, sf_engine_media media, void* ctx) {
-  e->engine->tap(say, media, ctx);
+  sf_guard([&] { e->engine->tap(say, media, ctx); }, [](const char*) {});
 }
 
 extern "C" SF_ENGINE_API int sf_engine_screen_ack(sf_engine* e, uint64_t call, double ts) {
-  return e->engine->screenAck(call, ts);
+  int done = 0;
+  sf_guard([&] { done = e->engine->screenAck(call, ts); }, [](const char*) {});
+  return done;
 }
 
 extern "C" SF_ENGINE_API int sf_engine_screen_ack_wait(sf_engine* e, uint64_t call, double ts, uint32_t wait_us) {
-  return e->engine->screenAckWait(call, ts, wait_us);
+  int done = 0;
+  sf_guard([&] { done = e->engine->screenAckWait(call, ts, wait_us); }, [](const char*) {});
+  return done;
 }
 
 extern "C" SF_ENGINE_API int sf_engine_screen_input(sf_engine* e, uint64_t call, const uint8_t* json, size_t len) {
-  return e->engine->screenInput(call, json, len);
+  int done = 0;
+  sf_guard([&] { done = e->engine->screenInput(call, json, len); }, [](const char*) {});
+  return done;
 }
 
 #ifdef __ANDROID__
 extern "C" SF_ENGINE_API void sf_engine_profile(int seconds, const char* path) {
-  auto* root = jsi::castInterface<facebook::hermes::IHermesRootAPI>(facebook::hermes::makeHermesRootAPI());
-  if (!root) return;
-  root->enableSamplingProfiler();
-  std::thread([root, seconds, out = std::string(path)] {
-    std::this_thread::sleep_for(std::chrono::seconds(seconds));
-    root->dumpSampledTraceToFile(out);
-    root->disableSamplingProfiler();
-  }).detach();
+  sf_guard([&] {
+    auto* root = jsi::castInterface<facebook::hermes::IHermesRootAPI>(facebook::hermes::makeHermesRootAPI());
+    if (!root) return;
+    root->enableSamplingProfiler();
+    std::thread([root, seconds, out = std::string(path)] {
+      sf_guard([&] {
+        std::this_thread::sleep_for(std::chrono::seconds(seconds));
+        root->dumpSampledTraceToFile(out);
+      }, [](const char*) {});
+      sf_guard([&] { root->disableSamplingProfiler(); }, [](const char*) {});
+    }).detach();
+  }, [](const char*) {});
 }
 
 extern "C" SF_ENGINE_API char* sf_engine_shell_stats(size_t* len) {

@@ -19,6 +19,8 @@ test("the total covers every connected supported station and every active sessio
     source("old", true, false, [{ key: "old", rate: 1000 }]),
   ]);
   assert.equal(view.total, "≈ 285 token/s");
+  assert.equal(view.totalRate, 285);
+  assert.equal(view.activeCount, RATE_ROWS + 4);
   assert.equal(view.rows.length, RATE_ROWS);
   assert.equal(view.rows[0]?.title, "a22");
   assert.equal(view.more, "另有 4 个会话计入合计");
@@ -29,8 +31,10 @@ test("an unsupported or disconnected fleet does not present stale data as zero",
   const stale = source("one", false, true, [{ key: "a", rate: 12 }]);
   const old = source("two", true, false, [{ key: "b", rate: 12 }]);
   assert.equal(agentRates([stale, old]).total, "—");
+  assert.equal(agentRates([stale, old]).totalRate, undefined);
   const connected = source("three", true, true, []);
   assert.equal(agentRates([stale, old, connected]).total, "≈ 0 token/s");
+  assert.equal(agentRates([stale, old, connected]).totalRate, 0);
   assert.deepEqual(agentRates([stale, old]).rows, []);
 });
 
@@ -40,5 +44,6 @@ test("invalid speeds are ignored and ties have a stable station and session orde
     source("a", true, true, [{ key: "y", rate: 1 }, { key: "x", rate: 1 }, { key: "infinite", rate: Infinity }]),
   ]);
   assert.equal(view.total, "≈ 3 token/s");
+  assert.equal(view.totalRate, 3);
   assert.deepEqual(view.rows.map((row) => row.title), ["x", "y", "z"]);
 });

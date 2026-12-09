@@ -72,7 +72,7 @@ export class ProgressViews {
     this.#marks.read();
     const who = whoIn(this.#inner, ws);
     const choice = (who === null ? null : this.#of(who.sub)) ?? PROGRESS_DEFAULT;
-    return { minutes: choice.minutes, strength: choice.strength, seq: this.#seq };
+    return { minutes: choice.minutes, strength: choice.strength, duringTurn: Boolean(choice.duringTurn), seq: this.#seq };
   }
 
   #workspaces(sub: string): string[] {
@@ -167,14 +167,21 @@ export class ProgressViews {
     if (who === null) throw CoreError.invalid(t("core-misc.presets.signedOut"));
     const was = this.#of(who.sub);
     const { minutes, strength } = was ?? PROGRESS_DEFAULT;
+    const duringTurn = Boolean((was ?? PROGRESS_DEFAULT).duringTurn);
     const at = this.#inner.host.nowMs();
     let now: ProgressPrefs;
     try {
-      now = progressOf({ minutes: params.minutes ?? minutes, strength: params.strength ?? strength, rev: Math.max((was?.rev ?? 0) + 1, at), at });
+      now = progressOf({
+        minutes: params.minutes ?? minutes,
+        strength: params.strength ?? strength,
+        duringTurn: params.duringTurn === undefined ? duringTurn : params.duringTurn,
+        rev: Math.max((was?.rev ?? 0) + 1, at),
+        at,
+      });
     } catch (e) {
       throw CoreError.invalid(t("core-misc.params.invalid", { error: (e as Error).message }));
     }
-    if (now.minutes === minutes && now.strength === strength) return this.#seq;
+    if (now.minutes === minutes && now.strength === strength && Boolean(now.duringTurn) === duringTurn) return this.#seq;
     this.#take(who.sub, now, null);
     return this.#seq;
   }

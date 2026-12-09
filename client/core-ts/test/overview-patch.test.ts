@@ -193,3 +193,74 @@ test("an overview-patch telling only what is held writes nothing; one that chang
     s.core.close();
   }
 });
+
+test("profilesPatch updates matching profile in place, triggers profilePace, skips no-op writes, and fails open on unknown id", async () => {
+  const answers = base();
+  const initialOverview = {
+    ...overview,
+    counts: { sessions: 2, running: 0, warm: 2 },
+    profiles: [
+      { id: "p1", name: "alpha", quota: { state: "ok", windows: [{ usedPercent: 10 }] } },
+      { id: "p2", name: "beta", quota: { state: "ok", windows: [{ usedPercent: 20 }] } },
+    ],
+  };
+  answers["GET /overview"] = initialOverview;
+  answers["GET /profiles/pace"] = { nowAt: 1000, profiles: {} };
+  const s = await started(answers);
+  try {
+    subscribe(s.core, 1, 1, { topic: "profilePace", station: ST });
+    await s.host.settle();
+    await run(s.core.inner.data.written);
+
+    const data = s.core.inner.data;
+    const origSet = data.set.bind(data);
+    let writes = 0;
+    data.set = (topic, value, confirmed, changed) => {
+      if (topic.topic === "overview") writes++;
+      return origSet(topic, value, confirmed, changed);
+    };
+    const paceReqs = () => s.host.requests.filter((r) => r.method === "GET" && r.url.includes("/admin/api/profiles/pace")).length;
+    const overviewReqs = () => count(s.host, "/admin/api/overview");
+    const paceBefore = paceReqs();
+    const ovBefore = overviewReqs();
+
+    // 1. In-place single-profile patch updates p2 while keeping p1 intact and refreshes profilePace.
+    s.push(
+      "overview-patch",
+      { profilesPatch: { set: [{ id: "p2", name: "beta", quota: { state: "ok", windows: [{ usedPercent: 45 }] } }] } },
+      "abcdef.40",
+    );
+    await s.host.settle();
+    await run(data.written);
+    assert.equal(writes, 1);
+    assert.equal(paceReqs(), paceBefore + 1, "profilesPatch triggers profilePace refresh");
+    assert.equal(overviewReqs(), ovBefore, "valid profilesPatch does not trigger fallback GET /overview");
+    const after = data.get({ topic: "overview", station: ST }) as Record<string, any>;
+    assert.deepEqual(after.profiles, [
+      { id: "p1", name: "alpha", quota: { state: "ok", windows: [{ usedPercent: 10 }] } },
+      { id: "p2", name: "beta", quota: { state: "ok", windows: [{ usedPercent: 45 }] } },
+    ]);
+
+    // 2. Identical profilesPatch is a no-op and skips SQLite write.
+    s.push(
+      "overview-patch",
+      { profilesPatch: { set: [{ id: "p2", name: "beta", quota: { state: "ok", windows: [{ usedPercent: 45 }] } }] } },
+      "abcdef.41",
+    );
+    await s.host.settle();
+    assert.equal(writes, 1, "no-op profilesPatch skips SQLite write");
+
+    // 3. Unknown profile id fails open and triggers a fallback GET /overview.
+    s.push(
+      "overview-patch",
+      { profilesPatch: { set: [{ id: "p-unknown", name: "ghost" }] } },
+      "abcdef.42",
+    );
+    await s.host.settle();
+    assert.equal(overviewReqs(), ovBefore + 1, "unknown id in profilesPatch must fail open with GET /overview");
+
+    s.core.receive(1, { kind: "unsubscribe", id: 1, unsubscribe: true });
+  } finally {
+    s.core.close();
+  }
+});

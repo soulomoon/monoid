@@ -1,0 +1,151 @@
+import "base_codec"
+import "effect"
+
+fn ask_dial(net : SimNet, mesh : Mesh, peer : String, off : Option[Array[String]] = None) -> Array[effect::Exit[Link]] {
+  let results : Array[effect::Exit[Link]] = []
+  let _ = net.rt.fork_quiet(fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    mesh.link_k(peer, sim_creds("diag"), fn(out : effect::Exit[Link]) -> Unit {
+      results.push(out)
+      done(effect::Exit::Succeeded(()))
+    }, off=off)
+  })
+  let _ = net.rt.run_ready()
+  results
+}
+
+test "mesh diag: late attempts cannot repopulate the next dial's diagnostics" {
+  let net = SimNet::new()
+  let (client, server) = lfx_pair(net, [], [])
+  let _ = net.relay(sim_r2, 1500)
+  let peer = server.id
+  let first = ask_dial(net, client, peer, off=Some(["direct"]))
+  net.rt.advance(350)
+  lfx_must(first.length() == 1 && client.diag(peer).attempts.length() == 1, "first path opened while the other was pending")
+  lfx_must(client.diag(peer).attempts[0].outcome == "ok", "first round succeeded")
+  client.drop_link(peer)
+  let next = ask_dial(net, client, peer, off=Some(["direct", sim_r1, sim_r2]))
+  net.rt.advance(4000)
+  lfx_must(next.length() == 1, "second round finished")
+  let after = client.diag(peer)
+  lfx_must(after.attempts.length() == 0, "late result did not repopulate the new round")
+  lfx_close(net, client, server)
+}
+
+test "mesh diag: a retry shows the previous failure until a new attempt completes" {
+  let net = SimNet::new()
+  let _ = net.relay(sim_r1, 20)
+  let (server, _) = b6_station(net, [sim_r1])
+  let (saved, _) = make_mem_store()
+  let client = match run_sync(net.rt, fn(k : (effect::Exit[Mesh]) -> Unit) -> Unit {
+    Mesh::make_k(net.shells[0], saved, Options::new(sim_alpn, [sim_r1]), k)
+  }) {
+    effect::Exit::Succeeded(m) => m
+    _ => panic("client bind failed")
+  }
+  let peer = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let first = ask_dial(net, client, peer)
+  net.rt.advance(connect_timeout_ms + 2000)
+  lfx_must(first.length() == 1, "first dial failed")
+  let before = client.diag(peer)
+  lfx_must(before.attempts.length() == 1, "first round recorded an attempt: " + before.attempts.length().to_string())
+  lfx_must(before.attempts[0].outcome == "no_answer" && before.attempts[0].stage == "dial", "dial waited for an absent peer")
+  lfx_must(before.attempts[0].total_ms >= connect_timeout_ms.to_int64(), "attempt duration covers its deadline")
+  let retry = ask_dial(net, client, peer)
+  net.rt.advance(100)
+  let mid = client.diag(peer)
+  lfx_must(retry.length() == 0 && mid.at == before.at && mid.attempts.length() == 1, "previous failure stays visible while retrying")
+  net.rt.advance(connect_timeout_ms + 2000)
+  let after = client.diag(peer)
+  lfx_must(retry.length() == 1 && after.at > before.at && after.attempts.length() == 1, "only the completed retry remains")
+  lfx_close(net, client, server)
+}
+
+test "R2 mesh diag: failed and interrupted prepare record elapsed time, routing stage and Leaf progress" {
+  let net = SimNet::new()
+  let _ = net.relay(sim_r1, 20)
+  let (saved, _) = make_mem_store()
+  let lines : Array[String] = []
+  let recorder = Recorder::{ on_fn: fn() -> Bool { true }, line_fn: fn(line : String) -> Unit { lines.push(line) } }
+  let prepare = fn(_peer : String, _endpoint : base_codec::Json, trace : Option[PrepareTrace], k : (effect::Exit[Option[String]]) -> Unit) -> Unit {
+    match trace { Some(t) => t.stage = "post-head"; None => () }
+    effect::sleep_k(300, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        _ => k(effect::Exit::Failed(opening_timeout_err(true)))
+      }
+    })
+  }
+  let client = match run_sync(net.rt, fn(k : (effect::Exit[Mesh]) -> Unit) -> Unit {
+    Mesh::make_k(net.shells[0], saved, Options::new(sim_alpn, [sim_r1], prepare=Some(prepare)), k, recorder=recorder)
+  }) {
+    effect::Exit::Succeeded(m) => m
+    _ => panic("client bind failed")
+  }
+  let peer = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  net.rt.advance(50)
+  let _ = ask_dial(net, client, peer)
+  net.rt.advance(300)
+  let failed = client.diag(peer).attempts
+  lfx_must(failed.length() == 1 && failed[0].total_ms == 300L && failed[0].stage == "dial" && failed[0].outcome == "no_answer",
+    "ready relay with timed-out preparation is a measured dial failure")
+  let _ = ask_dial(net, client, peer)
+  net.rt.advance(100)
+  client.drop_link(peer)
+  let _ = net.rt.run_ready()
+  let after = client.diag(peer).attempts
+  lfx_must(after.length() == 1 && after[0].outcome == "interrupted" && after[0].total_ms == 100L, "cancelled prepare is recorded")
+  let recorded = lines.join("\n")
+  lfx_must(recorded.contains("leaf=stuck:post-head(100ms)") && recorded.contains("total=100ms -> interrupted"), "cancelled prepare's record includes Leaf trace")
+}
+
+test "R2 mesh diag: an opening keeps the first dial's success when a wake hedge is in flight" {
+  let net = SimNet::new()
+  let _ = net.relay(sim_r1, 100)
+  let (client, server, _, _) = sim_make_pair(net, [sim_r1], [sim_r1])
+  let peer = server.device_id()
+  let first : effect::Deferred[Presented] = effect::Deferred::new()
+  let hedge : effect::Deferred[Presented] = effect::Deferred::new()
+  let requested = [0]
+  let results = net.rt.fork_quiet(fn(k : (effect::Exit[Link]) -> Unit) -> Unit {
+    client.link_k(peer, fn(_id : String, _fresh : Bool, done : (effect::Exit[Presented]) -> Unit) -> Unit {
+      requested[0] += 1
+      if requested[0] == 1 { first.wait_k(done) } else { hedge.wait_k(done) }
+    }, k)
+  })
+  net.rt.advance(30)
+  lfx_must(requested[0] == 1 && results.poll().is_none(), "first dial is still pending")
+  client.wake(away_ms=60000L)
+  let _ = net.rt.run_ready()
+  lfx_must(requested[0] == 2, "wake started a second dial")
+  let _ = first.succeed(Presented::new("diag"))
+  net.rt.advance(350)
+  match results.poll() {
+    Some(effect::Exit::Succeeded(_)) => ()
+    _ => panic("first dial did not win the opening")
+  }
+  let attempts = client.diag(peer).attempts
+  let mut success = false
+  for attempt in attempts {
+    if attempt.outcome == "ok" {
+      success = true
+    }
+  }
+  lfx_must(success, "first dial supplied the successful attempt in the shared round")
+  lfx_close(net, client, server)
+}
+
+test "R2 mesh diag: credential failure before connect is attributed to credentials" {
+  let net = SimNet::new()
+  let _ = net.relay(sim_r1, 100)
+  let (client, server, _, _) = sim_make_pair(net, [sim_r1], [sim_r1])
+  let peer = server.device_id()
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Link]) -> Unit) -> Unit {
+    client.link_k(peer, fn(_id : String, _fresh : Bool, done : (effect::Exit[Presented]) -> Unit) -> Unit {
+      done(effect::Exit::Failed(effect::EffectError::Custom("credentials unavailable")))
+    }, k)
+  })
+  let _ = net.rt.run_ready()
+  let attempts = client.diag(peer).attempts
+  lfx_must(attempts.length() == 1 && attempts[0].stage == "credential", "a credential failure takes precedence over a pending dial")
+  lfx_close(net, client, server)
+}

@@ -1,0 +1,176 @@
+import "base_codec"
+
+// Slack app stop-event, agent_view, /sf command upgrade (`station/src/slack/apps.ts`
+// `withStopEvent`, `upgraded`, `shapeOf`), wired into `connects_calls.pion` and `slack_apps.pion`.
+
+/// Adds `agent_session_stopped` to `settings.event_subscriptions.bot_events` and `features.agent_view`
+/// if missing (keeping existing `features.assistant_view` untouched), preserving custom events and
+/// `display_information.name` (`apps.ts` `withStopEvent`). Returns `None` when Socket Mode is off
+/// or nothing needs to change.
+fn with_stop_event(manifest : base_codec::Json) -> Option[base_codec::Json] {
+  if !is_obj(manifest) { return None }
+  if !(at_path(manifest, ["settings", "socket_mode_enabled"]) is Bool(true)) { return None }
+  let events = string_items(at_path(manifest, ["settings", "event_subscriptions", "bot_events"]))
+  let has_stop = events.contains("agent_session_stopped")
+  let has_view = is_obj(at_path(manifest, ["features", "agent_view"])) || is_obj(at_path(manifest, ["features", "assistant_view"]))
+  if has_stop && has_view { return None }
+  let mut next = manifest
+  if !has_stop {
+    let updated_events = events.copy()
+    updated_events.push("agent_session_stopped")
+    next = with_at(next, ["settings", "event_subscriptions"], fn(s : base_codec::Json) -> base_codec::Json {
+      with_key(s, "bot_events", slack_apps_strs(updated_events))
+    })
+  }
+  if !has_view {
+    let desc = match at_path(next, ["display_information", "description"]) {
+      Str(d) if d.trim() != "" => d
+      _ => "A coding agent in your threads (still.fail)"
+    }
+    next = with_at(next, ["features"], fn(f : base_codec::Json) -> base_codec::Json {
+      with_key(f, "agent_view", base_codec::json_obj([("agent_description", base_codec::json_str(desc))]))
+    })
+  }
+  Some(next)
+}
+
+/// Brings an existing Slack app manifest up to date (`apps.ts` `upgraded`):
+/// applies `with_stop_event` and `/sf` `with_command`. Returns `None` if nothing changed.
+fn upgraded_slack_manifest(manifest : base_codec::Json) -> Option[base_codec::Json] {
+  let stopped = match with_stop_event(manifest) { Some(u) => u; None => manifest }
+  let next = with_command(stopped)
+  if base_codec::json_stringify(next) == base_codec::json_stringify(manifest) { None } else { Some(next) }
+}
+
+fn is_slack_token_prefix(s : String) -> Bool {
+  if s.length() < 5 { return false }
+  if s.code_unit_at(0) != 120 || s.code_unit_at(4) != 45 { return false }
+  for i in 1..<4 {
+    let c = s.code_unit_at(i)
+    if c < 97 || c > 122 { return false }
+  }
+  true
+}
+
+/// A JSON value's redacted shape for logging (`apps.ts` `shapeOf`): keys preserved,
+/// string values replaced by token prefix (`xapp-…`) or `"string"`.
+fn shape_of_slack(v : base_codec::Json) -> base_codec::Json {
+  match v {
+    Arr(xs) => {
+      let out : Array[base_codec::Json] = []
+      for x in xs { out.push(shape_of_slack(x)) }
+      base_codec::json_arr(out)
+    }
+    Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in fs { out.push((kv.0, shape_of_slack(kv.1))) }
+      base_codec::json_obj(out)
+    }
+    Str(s) => base_codec::json_str(if is_slack_token_prefix(s) { s.slice(0, 5) + "…" } else { "string" })
+    Num(_, _) => base_codec::json_str("number")
+    Bool(_) => base_codec::json_str("boolean")
+    Null => base_codec::json_str("object")
+  }
+}
+
+/// Core Slack connect manifest upgrade with owner-only token check and mid-export `createdBy`
+/// ownership-handoff guard (`station/src/slack/index.ts` `upgradeApp`).
+/// Returns `Ok(true)` if the manifest was upgraded, `Ok(false)` if already up-to-date,
+/// unconfigured for the owner, or skipped because ownership changed mid-export.
+fn upgrade_slack_connect_core(
+  connect_id : String,
+  load_owner_and_app : (String) -> Option[(String, String)],
+  has_owner_token : (String) -> Bool,
+  resolve_app_id : () -> Option[String],
+  run_edit : (String, String, (base_codec::Json) -> Option[base_codec::Json]) -> Result[Bool, SlackFail],
+) -> Result[Bool, SlackFail] {
+  let (owner_by, initial_app) = match load_owner_and_app(connect_id) {
+    Some(pair) if pair.0 != "" => pair
+    _ => return Ok(false)
+  }
+  if !has_owner_token(owner_by) { return Ok(false) }
+  let app_id = if initial_app != "" { initial_app } else {
+    match resolve_app_id() {
+      Some(a) if a != "" => a
+      _ => return Ok(false)
+    }
+  }
+  let mut applied = false
+  let _ = run_edit(owner_by, app_id, fn(cur : base_codec::Json) -> Option[base_codec::Json] {
+    // Re-check connect ownership AFTER `apps.manifest.export` and BEFORE `apps.manifest.update`:
+    // if the connect was handed to another owner mid-export, abort without mutating Slack.
+    match load_owner_and_app(connect_id) {
+      Some((cur_owner, _)) if cur_owner == owner_by => match upgraded_slack_manifest(cur) {
+        Some(next) => { applied = true; Some(next) }
+        None => None
+      }
+      _ => None
+    }
+  })?
+  Ok(applied)
+}
+
+fn slack_connect_owner_and_app(cfg : base_codec::Json, connect_id : String) -> Option[(String, String)] {
+  match prop(cfg, "connects") {
+    Arr(cs) => {
+      for c in cs {
+        if field(c, "id") == connect_id {
+          let by = field(prop(c, "createdBy"), "id")
+          let app_id = field(prop(c, "slack"), "appId")
+          return Some((by, app_id))
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn slack_sub_read_config(w : World, data : String) -> base_codec::Json {
+  match fs_read(w, data + "/config.json") {
+    Ok(s) => match base_codec::json_parse(s) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+    Err(_) => base_codec::json_obj([])
+  }
+}
+
+/// Production Slack app manifest upgrade entrypoint wired into `host_connects::register_slack_status_upgrade_hook`.
+/// Returns `Ok(true)` if upgraded, `Ok(false)` if already up-to-date/skipped, `Err(why)` on transient failure.
+fn upgrade_slack_connect_manifest(w : World, data : String, connect_id : String, stop : host_runtime::CancelToken) -> Result[Bool, String] {
+  if host_runtime::cancelled(stop) { return Err("cancelled") }
+  let load_owner_and_app = fn(cid : String) -> Option[(String, String)] {
+    slack_connect_owner_and_app(slack_sub_read_config(w, data), cid)
+  }
+  let has_owner_token = fn(by : String) -> Bool {
+    let mut found = false
+    for t in config_tokens(slack_sub_read_config(w, data)) {
+      if field(t, "by") == by { found = true }
+    }
+    found
+  }
+  let resolve_app_id = fn() -> Option[String] {
+    if host_runtime::cancelled(stop) { return None }
+    let cfg = slack_sub_read_config(w, data)
+    let mut bot_tok = ""
+    match prop(cfg, "connects") {
+      Arr(cs) => {
+        for c in cs {
+          if field(c, "id") == connect_id { bot_tok = field(prop(c, "slack"), "botToken") }
+        }
+      }
+      _ => ()
+    }
+    if bot_tok == "" { return None }
+    match app_id_of(w, bot_tok) {
+      Ok(aid) if aid != "" => Some(aid)
+      _ => None
+    }
+  }
+  let run_edit = fn(by : String, app_id : String, edit : (base_codec::Json) -> Option[base_codec::Json]) -> Result[Bool, SlackFail] {
+    if host_runtime::cancelled(stop) { return Err(Unreached("cancelled")) }
+    edit_manifest(w, data, by, app_id, edit)
+  }
+  match upgrade_slack_connect_core(connect_id, load_owner_and_app, has_owner_token, resolve_app_id, run_edit) {
+    Ok(changed) => Ok(changed)
+    Err(_) => Err("slack manifest upgrade failed")
+  }
+}

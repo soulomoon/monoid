@@ -1,0 +1,264 @@
+// Focused parity tests closing remaining unit assertions for:
+// - station/test/legacy-decision-session-dropped.test.ts (bounded 7-row repair rollback + reopen resume)
+// - station/test/legacy-decision-session-store.test.ts (stopped builder cursor preservation + late native index)
+// - station/test/messages-page-legacy-letters.test.ts (prepared letter lookup dual-connection snapshot isolation)
+// - station/test/messages-page-unprepared-said.test.ts (unprepared-probe dual-connection snapshot isolation)
+// - station/test/refusal-routes-chats.test.ts (chat.gone refusal codes on archive/read/title/entries routes)
+
+import "base_codec"
+import "builders_legacy"
+import "builders_stateful"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn lnc_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-lnc-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn lnc_rm(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn lnc_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("lnc_exec: " + e.message + " sql=" + sql)
+  }
+}
+
+fn lnc_i64(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(r)) => int_column(r, "n")
+    _ => -1L
+  }
+}
+
+test "parity(legacy-decision-session-dropped): repair index cleans in bounded 7-row batches, rolls back on trigger abort, and resumes after reopen" {
+  let dir = lnc_dir("ds-drop-rollback")
+  let path = dir + "/stillfail.db"
+  let first = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  lnc_exec(first.db, "INSERT INTO decision_checks(session,created_at,result) VALUES('mine',1,'{\"first\":true}');")
+  let _ = first.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for _ in 0..<130 {
+      let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('other',2,'{}')", [])?
+    }
+    Ok(())
+  })
+  lnc_exec(first.db, "DROP INDEX IF EXISTS decision_checks_session;")
+  first.db.close()
+
+  let st1 = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let old = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  lnc_exec(
+    st1.db,
+    "CREATE TABLE legacy_decision_session_repair_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,cursor INTEGER,end_id INTEGER,complete INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_decision_session_repair(id INTEGER PRIMARY KEY,session TEXT NOT NULL);" +
+    "INSERT INTO legacy_decision_session_repair(id,session) SELECT id,session FROM decision_checks;" +
+    "INSERT INTO legacy_decision_session_repair_meta VALUES(1,1,NULL,NULL,2);",
+  )
+  debug_assert(lnc_i64(st1.db, "SELECT complete AS n FROM legacy_decision_session_repair_meta WHERE id=1") == 2L, "complete=2")
+
+  // Trigger abort rolls back entire delete batch without losing rows.
+  lnc_exec(st1.db, "CREATE TRIGGER repair_test_abort BEFORE DELETE ON legacy_decision_session_repair BEGIN SELECT RAISE(ABORT, 'injected'); END;")
+  debug_assert(builders_legacy::decision_session_repair_step(st1.db).is_err(), "injected abort must fail")
+  debug_assert(lnc_i64(st1.db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair") == 131L, "all 131 rows preserved on rollback")
+  lnc_exec(st1.db, "DROP TRIGGER repair_test_abort;")
+  debug_assert(builders_legacy::decision_session_repair_step(st1.db) is Ok(false), "64-row clean batch not done")
+  debug_assert(lnc_i64(st1.db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair") == 67L, "131-64=67 rows left")
+
+  // Concurrent old writer updates/inserts across close + reopen; repair resumes and converges.
+  lnc_exec(old, "UPDATE decision_checks SET session='mine',result='{\"changed\":true}' WHERE id=2; INSERT INTO decision_checks(session,created_at,result) VALUES('mine',3,'{\"during\":true}');")
+  st1.db.close()
+
+  let st2 = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let mut steps = 0
+  while lnc_i64(st2.db, "SELECT complete AS n FROM legacy_decision_session_repair_meta WHERE id=1") == 2L {
+    let _ = builders_legacy::decision_session_repair_step(st2.db)
+    steps += 1
+    debug_assert(steps < 100, "clean phase must converge")
+  }
+  lnc_exec(old, "INSERT INTO decision_checks(session,created_at,result) VALUES('mine',4,'{\"after\":true}');")
+  while !(match builders_legacy::decision_session_repair_step(st2.db) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {
+    steps += 1
+    debug_assert(steps < 200, "rebuild phase must converge")
+  }
+  debug_assert(lnc_i64(st2.db, "SELECT complete AS n FROM legacy_decision_session_repair_meta WHERE id=1") == 1L, "complete=1 after rebuild")
+  let rep_cnt = lnc_i64(st2.db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair")
+  let src_cnt = lnc_i64(st2.db, "SELECT COUNT(*) AS n FROM decision_checks")
+  debug_assert(rep_cnt == src_cnt, "repair table row count matches decision_checks: " + rep_cnt.to_string() + " vs " + src_cnt.to_string())
+  old.close()
+  st2.db.close()
+  lnc_rm(dir)
+}
+
+test "parity(legacy-decision-session-store): stopped builder preserves cursor and late native index leaves legacy cursor untouched" {
+  let dir = lnc_dir("ds-store-native")
+  let path = dir + "/stillfail.db"
+  let first = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let _ = first.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 0..<130 {
+      let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('mine',?1,'{}')", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  })
+  lnc_exec(first.db, "DROP INDEX IF EXISTS decision_checks_session;")
+  first.db.close()
+
+  // Advance 1 partial batch (64 rows), record cursor, stop builder before handover -> cursor preserved.
+  let st1 = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  lnc_exec(
+    st1.db,
+    "CREATE TABLE legacy_decision_session_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,cursor INTEGER,end_id INTEGER,complete INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_decision_session(id INTEGER PRIMARY KEY,session TEXT NOT NULL);" +
+    "CREATE INDEX legacy_decision_session_by_session ON legacy_decision_session(session);" +
+    "INSERT INTO legacy_decision_session_meta VALUES(1,1,NULL,130,0);",
+  )
+  debug_assert(builders_legacy::decision_session_step(st1.db) is Ok(false), "partial 64-row batch")
+  let cur_before = lnc_i64(st1.db, "SELECT cursor AS n FROM legacy_decision_session_meta WHERE id=1")
+  debug_assert(cur_before > 0L, "cursor saved after partial batch")
+  let b1 = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  let ch1 = b1.register_waiter(KEY_DECISION_SESSION, host_runtime::CancelToken::new())
+  b1.stop()
+  match ch1.recv_timeout(50L) {
+    Ok(Some(Err(m))) => debug_assert(m.contains("stopping"), "stopped builder settles waiter: " + m)
+    _ => panic("stopped builder must settle waiting reader")
+  }
+  debug_assert(lnc_i64(st1.db, "SELECT cursor AS n FROM legacy_decision_session_meta WHERE id=1") == cur_before, "cursor preserved after stop")
+  st1.db.close()
+
+  // Another opener installs native decision_checks_session -> decision_session_step sees native ready and leaves legacy cursor untouched.
+  let old = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  lnc_exec(old, "CREATE INDEX decision_checks_session ON decision_checks(session,id);")
+  old.close()
+  let st2 = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  debug_assert(step_decision_session(st2.db) is Ok(true), "native index finishes step immediately")
+  debug_assert(lnc_i64(st2.db, "SELECT cursor AS n FROM legacy_decision_session_meta WHERE id=1") == cur_before, "native index must not advance unused legacy cursor")
+  st2.db.close()
+  lnc_rm(dir)
+}
+
+test "parity(messages-page-legacy-letters & unprepared-said): dual-connection snapshot isolation on prepared letter lookup and unprepared said probe" {
+  // 1. Prepared letter lookup snapshot isolation (messages-page-legacy-letters.test.ts:137-160).
+  let dir1 = lnc_dir("page-letter-ready-snap")
+  let path1 = dir1 + "/stillfail.db"
+  let st1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic(e.message) }
+  let w1 = match sql_db::Db::attach(path1, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  lnc_exec(
+    st1.db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','plr',1);" +
+    "INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES" +
+    "(1,1,'message',NULL,'agent','worker','kept',1)," +
+    "(1,2,'message','old-letter','agent','worker','letter',2)," +
+    "(1,3,'edit','old-letter','agent','worker','other',3);",
+  )
+  let letters = builders_stateful::Letters::new(st1.db)
+  while !(match letters.step(1L, limit=64) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+  let mut fired1 = false
+  st1.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if !fired1 && sql.contains("page_letter_rows") {
+      fired1 = true
+      lnc_exec(w1, "UPDATE entries SET kind='edit' WHERE thread=1 AND n=2;")
+    }
+  }))
+  let first1 = match readops_core::messages_before(st1.db, sql_db::int64_to_json(1L), sql_db::int64_to_json(9223372036854775807L), Some(base_codec::json_int(2))) {
+    Ok(v) => base_codec::json_stringify(v)
+    Err(e) => panic("first1: " + readops_core::read_error_message(e))
+  }
+  st1.db.set_query_observer(None)
+  debug_assert(fired1 && first1.contains("\"kept\"") && first1.contains("\"letter\""), "prepared letter snapshot must keep both kept and letter: " + first1)
+  let after1 = match readops_core::messages_before(st1.db, sql_db::int64_to_json(1L), sql_db::int64_to_json(9223372036854775807L), Some(base_codec::json_int(2))) {
+    Ok(v) => base_codec::json_stringify(v)
+    Err(e) => panic("after1: " + readops_core::read_error_message(e))
+  }
+  debug_assert(after1.contains("\"kept\"") && !after1.contains("\"letter\""), "subsequent read sees edit: " + after1)
+  w1.close()
+  st1.db.close()
+  lnc_rm(dir1)
+
+  // 2. Unprepared said probe snapshot isolation (messages-page-unprepared-said.test.ts:127-146).
+  let dir2 = lnc_dir("page-unprep-said-snap")
+  let path2 = dir2 + "/stillfail.db"
+  let init2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic(e.message) }
+  lnc_exec(
+    init2.db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','pus',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES" +
+    "(1,1,'message','person','p','kept',1)," +
+    "(1,2,'edit','agent','a','later',2);",
+  )
+  lnc_exec(init2.db, "DROP INDEX IF EXISTS entries_said;")
+  init2.db.close()
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic(e.message) }
+  let w2 = match sql_db::Db::attach(path2, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut fired2 = false
+  st2.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if !fired2 && sql.contains("FROM entries") {
+      fired2 = true
+      lnc_exec(w2, "UPDATE entries SET kind='message' WHERE thread=1 AND n=2;")
+    }
+  }))
+  let first2 = match readops_core::messages_before(st2.db, sql_db::int64_to_json(1L), sql_db::int64_to_json(9223372036854775807L), Some(base_codec::json_int(2))) {
+    Ok(v) => base_codec::json_stringify(v)
+    Err(e) => panic("first2: " + readops_core::read_error_message(e))
+  }
+  st2.db.set_query_observer(None)
+  debug_assert(fired2 && first2.contains("\"kept\"") && !first2.contains("\"later\""), "unprepared said snapshot keeps kept only: " + first2)
+  let after2 = match readops_core::messages_before(st2.db, sql_db::int64_to_json(1L), sql_db::int64_to_json(9223372036854775807L), Some(base_codec::json_int(2))) {
+    Ok(v) => base_codec::json_stringify(v)
+    Err(e) => panic("after2: " + readops_core::read_error_message(e))
+  }
+  debug_assert(after2.contains("\"kept\"") && after2.contains("\"later\""), "subsequent read sees later: " + after2)
+  w2.close()
+  st2.db.close()
+  lnc_rm(dir2)
+}
+
+test "parity(refusal-routes-chats): unknown session and thread routes answer 404 with station.refused.chat.gone" {
+  let dir = lnc_dir("chat-gone")
+  let path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let check_gone = fn(label : String, r : host_http::Reply, want_err : String) -> Unit {
+    debug_assert(r.status == 404, label + ": expected 404, got " + r.status.to_string())
+    let want = "{\"error\":\"" + want_err + "\",\"errorCode\":{\"key\":\"station.refused.chat.gone\"}}"
+    debug_assert(r.body == want, label + ": got " + r.body + ", wanted " + want)
+  }
+  // PUT /threads/999/read & POST /threads/x/messages via member_chat_marks::thread_named
+  match thread_named(st.db, "999") {
+    Err(r) => check_gone("PUT /threads/999/read", r, "unknown thread 999")
+    Ok(_) => panic("expected unknown thread 999")
+  }
+  match thread_named(st.db, "x") {
+    Err(r) => check_gone("POST /threads/x/messages", r, "unknown thread x")
+    Ok(_) => panic("expected unknown thread x")
+  }
+  // GET /threads/x/entries & GET /threads/999/entries via real production member_read_view_at
+  let viewer = host_mesh::Viewer::{
+    sub: "u-test",
+    email: "p@example.com",
+    name: "P",
+    role: "admin",
+    workspace: "w1",
+    home: true,
+    device: "dev-1",
+    lock_base: None,
+    lock_proof: None,
+  }
+  match member_read_view_at(st.db, dir, Map::new(), viewer, "{}", "/threads/x/entries", "", 100L) {
+    Some(r) => check_gone("GET /threads/x/entries", r, "unknown thread x")
+    None => panic("expected 404 reply for GET /threads/x/entries")
+  }
+  match member_read_view_at(st.db, dir, Map::new(), viewer, "{}", "/threads/999/entries", "", 100L) {
+    Some(r) => check_gone("GET /threads/999/entries", r, "unknown thread 999")
+    None => panic("expected 404 reply for GET /threads/999/entries")
+  }
+  st.db.close()
+  lnc_rm(dir)
+}

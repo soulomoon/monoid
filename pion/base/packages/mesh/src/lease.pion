@@ -1,0 +1,377 @@
+// On-demand links let go of while idle (`mesh.ts` `setOnDemand`, `withHold`, `release`): a place a program marks
+// on demand (it is reached another way meanwhile) keeps its link only while a stream is open on it or something holds
+// it; idle `idle_fg_ms` (`idle_bg_ms` with the program in the background) its link is let go of quietly and the place
+// stands by: dialled again by the next to ask, never said unhealthy, never raced by a wake, its link never said
+// replaced. Every count lives here: the streams the links of the place keep open (`Link::stream_began`, ended once each
+// as its reply is read to its end, cancelled or broken, or its link goes) and the holds (`with_hold_k`), so no caller
+// reports anything.
+
+import "effect"
+
+/// How long an idle on-demand place keeps its link in the foreground (`mesh.ts` `ON_DEMAND_IDLE_FG_MS`).
+pub let on_demand_idle_fg_ms : Int = 120000
+
+/// How long an idle on-demand place keeps its link in the background (`mesh.ts` `ON_DEMAND_IDLE_BG_MS`).
+pub let on_demand_idle_bg_ms : Int = 30000
+
+struct Lease {
+  uid : Int
+  place : Place
+  mut on_demand : Bool
+  mut holds : Int
+  // since when nothing kept it (-1: something does); what its timer counts from
+  mut idle_since : Int64
+  mut timer : Option[effect::Fiber[Unit]]
+  // each timer's own number: one let go of never lets its place go
+  mut timer_gen : Int
+  // Let go of while idle and still waiting for a new dial.
+  mut standby : Bool
+  mut releases : Int
+}
+
+fn Mesh::lease_of(self : Mesh, place : Place) -> Lease {
+  let pk = place.map_key()
+  match self.leases.get(pk) {
+    Some(l) => l
+    None => {
+      let l = Lease::{
+        uid: next_uid(),
+        place: place,
+        on_demand: false,
+        holds: 0,
+        idle_since: -1L,
+        timer: None,
+        timer_gen: 0,
+        standby: false,
+        releases: 0,
+      }
+      self.leases.set(pk, l)
+      l
+    }
+  }
+}
+
+/// A link's open streams moved (`Link::stream_began` and its end): its place looked at again.
+fn Mesh::streams_moved(self : Mesh, link : Link) -> Unit {
+  self.lease_check(Place::{ link_scope: link.link_scope, peer: link.peer })
+}
+
+/// The streams open on every link of a place still up (a link gone takes its streams with it).
+fn Mesh::place_streams(self : Mesh, place : Place) -> Int {
+  let mut n = 0
+  for i in 0..<self.live.length() {
+    let l = self.live[i]
+    if l.peer == place.peer && l.link_scope == place.link_scope && l.streams > 0 && l.ended_as_told().is_none() {
+      n += l.streams
+    }
+  }
+  n
+}
+
+/// The link a place stands on now, open (none while it is dialled or failed).
+fn Mesh::open_link_at(self : Mesh, place : Place) -> Option[Link] {
+  match self.links.get(place.map_key()) {
+    Some(op) =>
+    match op.result {
+      Some(Opened::Open(link)) => Some(link)
+      _ => None
+    }
+    None => None
+  }
+}
+
+fn Mesh::lease_idle(self : Mesh, lease : Lease) -> Bool {
+  lease.on_demand && lease.holds == 0 && self.place_streams(lease.place) == 0 && self.open_link_at(lease.place).is_some()
+}
+
+fn Mesh::idle_ttl_ms(self : Mesh) -> Int {
+  if self.background {
+    self.options.idle_bg_ms
+  } else {
+    self.options.idle_fg_ms
+  }
+}
+
+fn Lease::stop_timer(self : Lease) -> Unit {
+  self.timer_gen += 1
+  match self.timer {
+    Some(f) => {
+      self.timer = None
+      f.interrupt()
+    }
+    None => ()
+  }
+}
+
+/// The one evaluation: idle, its timer runs (from when it went idle); kept by anything, its timer is let go of.
+fn Mesh::lease_check(self : Mesh, place : Place) -> Unit {
+  if self.closed {
+    return
+  }
+  let lease = match self.leases.get(place.map_key()) {
+    Some(l) => l
+    None => return
+  }
+  if !self.lease_idle(lease) {
+    lease.idle_since = -1L
+    lease.stop_timer()
+    return
+  }
+  let now = self.sh.rt.now()
+  if lease.idle_since < 0L {
+    lease.idle_since = now
+  }
+  if lease.timer.is_some() {
+    return
+  }
+  let elapsed = (now - lease.idle_since).to_int()
+  let wait = self.idle_ttl_ms() - elapsed
+  lease.timer_gen += 1
+  let gen = lease.timer_gen
+  let f = self.fibers.fork_named("mesh idle", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    effect::sleep_k(if wait < 0 { 0 } else { wait }, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => {
+          if lease.timer_gen == gen && lease.timer.is_some() {
+            lease.timer = None
+            let _ = self.release(place.peer, link_scope=place.link_scope)
+          }
+          fk(effect::Exit::Succeeded(()))
+        }
+        other => fk(other)
+      }
+    })
+  })
+  lease.timer = Some(f)
+}
+
+/// On demand (`set_on_demand`: reached another way meanwhile) with nothing holding it and no stream open on it
+/// (`mesh.ts` `#idleOnDemand`): a link of it that is lost (DEAD_PINGS, its way turned off) is let go of into standby
+/// (`release`) rather than dialled again (`again`) for no one, and no link is raced beside one that missed a ping; the
+/// next to ask dials it. Off demand, held or streaming, it is dialled again at once as before.
+fn Mesh::idle_on_demand(self : Mesh, place : Place) -> Bool {
+  if self.closed {
+    return false
+  }
+  match self.leases.get(place.map_key()) {
+    Some(l) => l.on_demand && l.holds == 0 && self.place_streams(place) == 0
+    None => false
+  }
+}
+
+/// Whether `peer` is reached another way meanwhile (a Hub): its link kept only while used (`mesh.ts` `setOnDemand`).
+/// On demand and idle its timer runs at once; off demand nothing lets it go and it stands by no more.
+pub fn Mesh::set_on_demand(self : Mesh, peer : String, on_demand : Bool, link_scope : String = "") -> Unit {
+  if self.closed {
+    return
+  }
+  let place = Place::{ link_scope: link_scope, peer: peer }
+  let lease = self.lease_of(place)
+  if lease.on_demand == on_demand {
+    return
+  }
+  lease.on_demand = on_demand
+  if !on_demand {
+    lease.standby = false
+  }
+  self.record("on demand", fn() -> String { peer_tag(place) + " " + on_demand.to_string() })
+  self.lease_check(place)
+}
+
+/// Whether `peer` is marked on demand.
+pub fn Mesh::on_demand(self : Mesh, peer : String, link_scope : String = "") -> Bool {
+  match self.leases.get(Place::{ link_scope: link_scope, peer: peer }.map_key()) {
+    Some(l) => l.on_demand
+    None => false
+  }
+}
+
+/// Whether the place at `address` (`link_scope/peer`, as `Options.idle` names it) is marked on demand.
+pub fn Mesh::on_demand_at(self : Mesh, address : String) -> Bool {
+  for key in self.leases.keys() {
+    match self.leases.get(key) {
+      Some(l) => if l.on_demand && l.place.key() == address { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+/// The program in the background or not (`mesh.ts` `setBackground`): each idle timer counts on to the new limit from
+/// when its place went idle.
+pub fn Mesh::set_background(self : Mesh, background : Bool) -> Unit {
+  if self.background == background {
+    return
+  }
+  self.background = background
+  for key in self.leases.keys() {
+    match self.leases.get(key) {
+      Some(l) => if l.timer.is_some() {
+        l.stop_timer()
+        self.lease_check(l.place)
+      }
+      None => ()
+    }
+  }
+}
+
+/// `body` run with `peer` held (`mesh.ts` `withHold`): its link is not let go of while it runs, however it ends
+/// (done, failed or interrupted, the hold is given back and the place looked at again). `reason` names it in the
+/// recording.
+pub fn Mesh::with_hold_k[X](
+  self : Mesh,
+  peer : String,
+  reason : String,
+  body : ((effect::Exit[X]) -> Unit) -> Unit,
+  k : (effect::Exit[X]) -> Unit,
+  link_scope : String = "",
+) -> Unit {
+  let place = Place::{ link_scope: link_scope, peer: peer }
+  let lease = self.lease_of(place)
+  lease.holds += 1
+  self.record("hold", fn() -> String { peer_tag(place) + " " + reason + " (" + lease.holds.to_string() + ")" })
+  self.lease_check(place)
+  let given = [false]
+  body(fn(ex : effect::Exit[X]) -> Unit {
+    if !given[0] {
+      given[0] = true
+      lease.holds -= 1
+      self.lease_check(place)
+      self.lease_forget_spent(lease)
+    }
+    k(ex)
+  })
+}
+
+/// `place` held without a word in the recording (`mesh.ts` `link`'s `connect` hold): the place looked at again as it is
+/// taken and as what it gives back is called (once).
+fn Mesh::lease_take(self : Mesh, place : Place) -> () -> Unit {
+  let lease = self.lease_of(place)
+  lease.holds += 1
+  self.lease_check(place)
+  let given = [false]
+  fn() -> Unit {
+    if !given[0] {
+      given[0] = true
+      lease.holds -= 1
+      self.lease_check(place)
+      self.lease_forget_spent(lease)
+    }
+  }
+}
+
+/// A lease that only counted holds given back (never on demand, never let go of, no timer) forgotten: a place dialled
+/// once in a scope of its own leaves nothing behind (`set_background` walks every lease).
+fn Mesh::lease_forget_spent(self : Mesh, lease : Lease) -> Unit {
+  if lease.holds != 0 || lease.on_demand || lease.standby || lease.releases != 0 || lease.timer.is_some() {
+    return
+  }
+  let pk = lease.place.map_key()
+  match self.leases.get(pk) {
+    Some(now) => if now.uid == lease.uid { self.leases.remove(pk) }
+    None => ()
+  }
+}
+
+/// How many hold `peer` now.
+pub fn Mesh::holds(self : Mesh, peer : String, link_scope : String = "") -> Int {
+  match self.leases.get(Place::{ link_scope: link_scope, peer: peer }.map_key()) {
+    Some(l) => l.holds
+    None => 0
+  }
+}
+
+/// The streams open to `peer` now (`request_k`, `duplex_k` and what they carry; never the control stream's pings).
+pub fn Mesh::active_streams(self : Mesh, peer : String, link_scope : String = "") -> Int {
+  self.place_streams(Place::{ link_scope: link_scope, peer: peer })
+}
+
+/// Whether `peer`'s link was let go of while idle and it was not dialled again since (`mesh.ts` `standby`).
+pub fn Mesh::stands_by(self : Mesh, peer : String, link_scope : String = "") -> Bool {
+  match self.leases.get(Place::{ link_scope: link_scope, peer: peer }.map_key()) {
+    Some(l) => l.standby
+    None => false
+  }
+}
+
+/// How many times `peer`'s link was let go of while idle.
+pub fn Mesh::releases(self : Mesh, peer : String, link_scope : String = "") -> Int {
+  match self.leases.get(Place::{ link_scope: link_scope, peer: peer }.map_key()) {
+    Some(l) => l.releases
+    None => 0
+  }
+}
+
+/// A place dialled again: it stands by no more.
+fn Mesh::lease_dialled(self : Mesh, place : Place) -> Unit {
+  match self.leases.get(place.map_key()) {
+    Some(l) => l.standby = false
+    None => ()
+  }
+}
+
+/// `peer`'s link let go of quietly (`mesh.ts` `release`), only while it is on demand, nothing holds it, no stream is
+/// open on it and it stands on an open link (looked at again here: what asks for it meanwhile keeps it). Taken out of
+/// the links first, so its pings end and the next to ask dials it again; every way closed with code 0; its race ended,
+/// its relays relaxed and its bytes counted. Its health is not told, nor its link said replaced. Whether it was let go
+/// of.
+pub fn Mesh::release(self : Mesh, peer : String, link_scope : String = "") -> Bool {
+  if self.closed {
+    return false
+  }
+  let place = Place::{ link_scope: link_scope, peer: peer }
+  let pk = place.map_key()
+  let lease = match self.leases.get(pk) {
+    Some(l) => l
+    None => return false
+  }
+  if !self.lease_idle(lease) {
+    return false
+  }
+  let link = match self.open_link_at(place) {
+    Some(l) => l
+    None => return false
+  }
+  lease.stop_timer()
+  lease.idle_since = -1L
+  self.links.remove(pk)
+  lease.standby = true
+  lease.releases += 1
+  self.cancel_place_dials(place)
+  self.close_idle_way(link)
+  match self.ways_of.get(pk) {
+    Some(ws) => {
+      for i in 0..<ws.all.length() {
+        if ws.all[i].link.uid != link.uid {
+          self.close_idle_way(ws.all[i].link)
+        }
+      }
+      ws.all.clear()
+    }
+    None => ()
+  }
+  let retiring : Array[Link] = []
+  for other in self.retiring {
+    if other.peer == peer && other.link_scope == link_scope {
+      self.close_idle_way(other)
+    } else {
+      retiring.push(other)
+    }
+  }
+  self.retiring = retiring
+  self.linked_end(link)
+  self.end_race(place)
+  self.relax_station(place.peer)
+  self.release_pinned()
+  self.keep_days()
+  self.record("released", fn() -> String { peer_tag(place) + " idle" })
+  self.changed()
+  self.eased()
+  true
+}
+
+fn Mesh::close_idle_way(self : Mesh, link : Link) -> Unit {
+  self.count(link.peer, link)
+  link.released_idle = true
+  link.close(reason="idle")
+}

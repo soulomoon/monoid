@@ -15,8 +15,8 @@ import { DEFAULT_SERVICES, type ServiceRegistry } from "./services.ts";
 const ACCESS_KINDS = ["subscription", "opencode-go", "anthropic-api", "env", "api-provider", "service"];
 const RUNTIMES: string[] = RUNTIME_KINDS;
 const MODES = ["multi-session", "single-session"];
-/// The connects the station has a part for (slack/, feishu/, comma/, group/).
-const CONNECT_KINDS = ["slack", "feishu", "comma", "group"];
+/// The connects the station has a part for (slack/, feishu/, comma/, group/, weixin/).
+const CONNECT_KINDS = ["slack", "feishu", "comma", "group", "weixin"];
 
 /// config.rs `id_ok`: a lowercase letter or digit, then those and dashes.
 export const idOk = (id: string) => /^[a-z0-9][a-z0-9-]*$/.test(id);
@@ -121,7 +121,7 @@ export function checkConfig(raw: any, _data: string, services: ServiceRegistry =
       variant(p.access.kind, ACCESS_KINDS, "an access kind");
       for (const f of ["key", "provider", "endpoint", "protocol", "service"]) optional(p.access[f], "string", "a string");
     }
-    for (const f of ["machine", "backgroundOnMessage", "claudeArtifacts", "fast", "enabled", "newAccountProtection", "directQuota"]) optional(p[f], "boolean", "a boolean");
+    for (const f of ["machine", "backgroundOnMessage", "claudeArtifacts", "fast", "enabled", "newAccountProtection", "directQuota", "agyFastReset"]) optional(p[f], "boolean", "a boolean");
     optional(p.name, "string", "a string");
     optional(p.model, "string", "a string");
     if (p.maxConcurrentSessions !== undefined && p.maxConcurrentSessions !== null) {

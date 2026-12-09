@@ -9,8 +9,10 @@ import "station_jobs"
 // (`pickRuntimeAndProfile`, `inferRuntimeForModel`) and the reasoning level it may take (`resolveAllowedEffort`); the
 // target's fingerprint kept in the session's `meta_json` so a session converges only when its target changed.
 
-let CMFT_EFFORTS : Array[String] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+let CMFT_EFFORTS : Array[String] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 let CMFT_APPLIED_TARGET_SIG_KEY : String = "_applied_target_sig"
+// The tier a session of a connect's automatic run started on (model_tiers.pion), kept as Node keeps it.
+let CMFT_AUTO_TIER_KEY : String = "_auto_tier"
 
 struct CmftBind {
   runtime : String
@@ -53,11 +55,7 @@ fn cmft_connect_bind(cfg : base_codec::Json, connect_id : String, worker : Bool)
     if field(c, "id") != connect_id { continue }
     let bind = match (worker, prop(c, "workerBind")) { (true, Obj(fs)) => base_codec::json_obj(fs); _ => prop(c, "bind") }
     if !(bind is Obj(_)) { return None }
-    let listed : Array[String] = []
-    for p in string_items(prop(bind, "profiles")) { if !listed.contains(p) { listed.push(p) } }
-    station_jobs::sort_strings_asc(listed)
-    let profiles = if listed.length() > 0 { Some(listed) } else if field(bind, "profile") != "" { Some([field(bind, "profile")]) } else { None }
-    return Some(CmftBind::{ runtime: field(bind, "runtime"), model: optional(field(bind, "model")), effort: field(bind, "effort"), profiles })
+    return Some(cmft_bind_of(bind))
   }
   None
 }
@@ -118,16 +116,17 @@ fn cmft_read_target_sig(meta_json : String) -> Option[String] {
 
 /// `mergeSessionMetaJson`: what Cue said of the session now over what it said before (empty values left out), and the
 /// target applied where one is given.
-fn cmft_merge_meta(prev_json : String, incoming : base_codec::Json, applied : Option[String]) -> String {
+fn cmft_merge_meta(prev_json : String, incoming : base_codec::Json, applied : Option[String], auto_tier : Option[String] = None) -> String {
   let merged : Array[(String, base_codec::Json)] = match base_codec::json_parse(prev_json) { Ok(Obj(fs)) => fs; _ => [] }
   match incoming {
     Obj(fs) => { for it__ in fs { let (k, v) = it__;
-      if k == CMFT_APPLIED_TARGET_SIG_KEY || v is Null || v is Str("") { continue }
+      if k == CMFT_APPLIED_TARGET_SIG_KEY || k == CMFT_AUTO_TIER_KEY || v is Null || v is Str("") { continue }
       base_codec::json_obj_set(merged, k, v)
     } }
     _ => ()
   }
   match applied { Some(sig) => base_codec::json_obj_set(merged, CMFT_APPLIED_TARGET_SIG_KEY, base_codec::json_str(sig)); None => () }
+  match auto_tier { Some(t) => base_codec::json_obj_set(merged, CMFT_AUTO_TIER_KEY, base_codec::json_str(t)); None => () }
   base_codec::json_stringify(base_codec::json_obj(merged))
 }
 
@@ -148,17 +147,21 @@ struct CmftAccount {
   runtimes : Array[String]
 }
 
-/// The enabled accounts of config.json that chats of `ws` may run on (`p.enabled !== false && allowedIn`), in order.
-fn cmft_accounts(w : World, data : String, cfg : base_codec::Json, ws : Option[String], home : Option[String]) -> Array[CmftAccount] {
+fn cmft_accounts_with(cfg : base_codec::Json, ws : Option[String], home : Option[String], allow_borrowed : (String) -> Bool) -> Array[CmftAccount] {
   let out : Array[CmftAccount] = []
   for raw in values(prop(cfg, "profiles")) {
     let id = field(raw, "id")
-    if id == "" || prop(raw, "enabled") is Bool(false) || !profile_serves_ws(raw, ws, home) || !borrowed_serves(w, data, id, ws, home) { continue }
+    if id == "" || prop(raw, "enabled") is Bool(false) || !profile_serves_ws(raw, ws, home) || !allow_borrowed(id) { continue }
     let runtimes = string_items(prop(raw, "runtimes"))
     if runtimes.length() == 0 && field(raw, "runtime") != "" { runtimes.push(field(raw, "runtime")) }
     out.push(CmftAccount::{ id, runtimes })
   }
   out
+}
+
+/// The enabled accounts of config.json that chats of `ws` may run on (`p.enabled !== false && allowedIn`), in order.
+fn cmft_accounts(w : World, data : String, cfg : base_codec::Json, ws : Option[String], home : Option[String]) -> Array[CmftAccount] {
+  cmft_accounts_with(cfg, ws, home, fn(id : String) -> Bool { borrowed_serves(w, data, id, ws, home) })
 }
 
 /// `serves`: account `id` runs `model` (none: any) on `runtime`.
@@ -181,17 +184,13 @@ fn cmft_infer_runtime(cfg : base_codec::Json, data : String, accounts : Array[Cm
   preferred
 }
 
-/// `pickRuntimeAndProfile`: the target's runtime on an account that runs its model, else one that runs the runtime
-/// (its model dropped), else the first account's first runtime; among the accounts it binds where it binds any.
-fn cmft_pick(w : World, db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, ws : Option[String], accounts : Array[CmftAccount], runtime : String, model : Option[String], bound : Option[Array[String]]) -> Result[CmftPick, String] {
+fn cmft_pick_with(cfg : base_codec::Json, data : String, accounts : Array[CmftAccount], runtime : String, model : Option[String], bound : Option[Array[String]], choose : (String, Option[String], Array[String]) -> String) -> Result[CmftPick, String] {
   let bound_ids = bound.unwrap_or([])
   let pick_from = fn(rt : String, pool : Array[CmftAccount], m : Option[String]) -> CmftPick {
     let fits : Array[String] = []
     for a in pool { if bound_ids.contains(a.id) { fits.push(a.id) } }
     let listed = if fits.length() > 0 { fits } else { let all : Array[String] = []; for a in pool { all.push(a.id) }; all }
-    let id = if fits.length() == 1 { fits[0] } else {
-      match select_profile(w, db, owner, rt, m, ws, listed, [], false) { Ok(p) => p.id; Err(_) => listed[0] }
-    }
+    let id = if fits.length() == 1 { fits[0] } else { choose(rt, m, listed) }
     let kept = if bound_ids.length() > 0 { Some(bound_ids) } else { None }
     CmftPick::{ runtime: rt, profile: id, model: m, pinned: bound_ids.length() == 1 && bound_ids[0] == id, profiles: kept }
   }
@@ -199,7 +198,7 @@ fn cmft_pick(w : World, db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Js
     let fits_model : Array[CmftAccount] = []
     let fits_rt : Array[CmftAccount] = []
     for a in accounts {
-      if cmft_serves(cfg, owner.data, a, runtime, model) { fits_model.push(a) }
+      if cmft_serves(cfg, data, a, runtime, model) { fits_model.push(a) }
       if a.runtimes.contains(runtime) { fits_rt.push(a) }
     }
     if fits_model.length() > 0 { return Ok(pick_from(runtime, fits_model, model)) }
@@ -213,6 +212,14 @@ fn cmft_pick(w : World, db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Js
     return Ok(pick_from(rt, fits, None))
   }
   Err("no enabled agent profile is available in this workspace for cmft.dispatch")
+}
+
+/// `pickRuntimeAndProfile`: the target's runtime on an account that runs its model, else one that runs the runtime
+/// (its model dropped), else the first account's first runtime; among the accounts it binds where it binds any.
+fn cmft_pick(w : World, db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, ws : Option[String], accounts : Array[CmftAccount], runtime : String, model : Option[String], bound : Option[Array[String]]) -> Result[CmftPick, String] {
+  cmft_pick_with(cfg, owner.data, accounts, runtime, model, bound, fn(rt : String, m : Option[String], listed : Array[String]) -> String {
+    match select_profile(w, db, owner, rt, m, ws, listed, [], false) { Ok(p) => p.id; Err(_) => listed[0] }
+  })
 }
 
 /// pool.ts `fallbackEfforts`: a runtime's usual reasoning levels.
@@ -232,9 +239,9 @@ fn cmft_allowed_effort(db : sql_db::Db, runtime : String, model : Option[String]
   let level = cmft_normalize_effort(raw)?
   if station_drivers::runtime_kind_from_str(runtime).is_none() { return None }
   let reported = match db.first("SELECT check_json FROM profile_status WHERE profile=?1", [base_codec::json_str(profile)]) {
-    Ok(Some(r)) => match (base_codec::json_parse(text_column(r, "check_json")), model) {
-      (Ok(check), Some(m)) => match prop(prop(prop(check, "modelEfforts"), runtime), m) { Arr(xs) => Some(string_items(base_codec::json_arr(xs))); _ => None }
-      _ => None
+    Ok(Some(r)) => match base_codec::json_parse(text_column(r, "check_json")) {
+      Ok(check) => reported_efforts_for_model(runtime, model, Some(prop(check, "modelEfforts")))
+      Err(_) => None
     }
     _ => None
   }

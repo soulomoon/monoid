@@ -1,9 +1,46 @@
 import "base_codec"
+import "js_json"
+import "parse_acp"
+import "station_common"
 import "station_drivers"
+import "station_sessions"
 
-// What an Antigravity CLI process kept warm carries from turn to turn and from station to station: the models it offers
-// and runs, the station's tools it was opened with, the request its turn under way answers. Handed over in Node's
-// snapshot (acp.ts `AcpSnapshot`, agy.ts `kept`/`taken`), so either engine takes the process up as the other left it.
+// What an ACP process kept warm (Antigravity CLI, Devin, Grok Build) carries from turn to turn and from station to
+// station: the models/families it offers and runs, the station's tools it was opened with, the request its turn under
+// way answers, and Devin's per-call usage state. Handed over in Node's snapshot (acp.ts `AcpSnapshot`, agy.ts/devin.ts
+// `kept`/`taken`), so either engine takes the process up as the other left it.
+
+struct DevinTurnUsage {
+  run : String
+  mut calls : Int
+  mut last_call : String
+  mut context : Int
+  mut window : Int
+}
+
+struct AcpWarmMeta {
+  mut families : Array[String]
+  mut current_model : String
+  mut current_effort : String
+  mut devin_usage : Option[DevinTurnUsage]
+  grok_windows : Map[String, Int]
+  mut aborting : Bool
+  mut asked_stop_wall_ms : Int64
+}
+
+fn AcpWarmMeta::empty() -> AcpWarmMeta {
+  AcpWarmMeta::{ families: [], current_model: "", current_effort: "", devin_usage: None, grok_windows: Map::new(), aborting: false, asked_stop_wall_ms: 0L }
+}
+
+fn devin_logical_model(raw : String) -> String {
+  match station_sessions::split_devin_fusion(raw) {
+    Some((lead, side)) => "fusion-" + lead + "-sidekick-" + side
+    None => {
+      let (base, _) = station_drivers::agy_base_model(raw)
+      base
+    }
+  }
+}
 
 // The models it offers with `current` the one it runs.
 fn agy_models_with(models : base_codec::Json, current : String) -> base_codec::Json {
@@ -16,76 +53,284 @@ fn AcpProcess::opened_on(self : AcpProcess, res : base_codec::Json) -> Unit {
     Obj(_) => {
       self.models = prop(res,"models")
       self.default_model = field(self.models,"currentModelId")
+      if self.kept.runtime == "grok" {
+        if self.default_model != "" { self.warm.current_model = self.default_model }
+        match prop(self.models, "availableModels") {
+          Arr(xs) => {
+            for m in xs {
+              match prop(prop(m, "_meta"), "totalContextTokens") {
+                Num(n, _) if field(m, "modelId") != "" => self.warm.grok_windows.set(field(m, "modelId"), n.to_int())
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
     }
     _ => ()
   }
+  if self.kept.runtime == "devin" {
+    match station_drivers::kiro_option(prop(res, "configOptions"), "model") {
+      Some(opt) => {
+        let fams = station_drivers::kiro_choices(opt)
+        if fams.length() > 0 { self.warm.families = fams }
+        let cur = field(opt, "currentValue")
+        if cur != "" && self.warm.current_model == "" { self.warm.current_model = devin_logical_model(cur) }
+      }
+      None => ()
+    }
+  }
 }
 
-// A request of its opening answered: the model set is the one it runs now.
+// A request of its opening answered: the model or effort set is the one it runs now.
 fn AcpProcess::answered(self : AcpProcess, ask : AcpAsk) -> Unit {
   if ask.method == "session/set_model" && !(self.models is Null) { self.models = agy_models_with(self.models,field(ask.params,"modelId")) }
-}
-
-// Another model or thinking level than the one it runs asked of an Antigravity CLI process (agy.ts `retune`): set in
-// the running process before the prompt, among the models it offers. `Ok(None)` where what it offers is not known or
-// unchanged; `Err("model_unsupported")` when the process's non-empty catalog omits the requested model.
-fn acp_retune(run : AcpRun, p : AcpProcess) -> Result[Option[AcpAsk],String] {
-  if run.runtime != "agy" || p.models is Null { return Ok(None) }
-  // (chosen from the model it opened on, agy.ts `agyVariant(…, defaultModelId)`: no level asked goes back to it)
-  let wanted = match agy_model_id_opt(run.asked,run.effort,if p.default_model != "" { agy_models_with(p.models,p.default_model) } else { p.models }) {
-    Some(w) => w
-    None => return Err("model_unsupported")
+  if ask.method == "session/set_config_option" {
+    let cid = field(ask.params, "configId")
+    let value = field(ask.params, "value")
+    if cid == "model" && value != "" {
+      if self.kept.runtime == "devin" {
+        self.warm.current_model = devin_logical_model(value)
+      } else {
+        self.warm.current_model = value
+      }
+    } else if (cid == "thought_level" || cid == "reasoning_effort") && value != "" {
+      self.warm.current_effort = value
+    }
   }
-  if wanted == "" { return Ok(None) }
-  let (base, _) = station_drivers::agy_base_model(wanted)
-  run.model = base
-  if wanted == field(p.models,"currentModelId") { return Ok(None) }
-  // (refused, the turn goes on with the model it has, as a set Node sends unanswered does)
-  Ok(Some(AcpAsk::{..acp_set_model(p.session,wanted),optional:true}))
 }
 
-// Node's snapshot of the process, runner `runner` (acp.ts `snapshot`, agy.ts `kept`): its session, the turn under way
-// by the request that owns it, the station's tools, its models, its background state's directory. Its live steps are
-// not handed on: the next station reads its output on from what was acknowledged.
+fn devin_match_family(families : Array[String], raw_model : String) -> Option[(String, String, String)] {
+  let levels = station_drivers::agy_levels()
+  match station_sessions::split_devin_fusion(raw_model) {
+    Some((lead, side)) => {
+      let base = "fusion-" + lead + "-sidekick-" + side
+      let lower = station_common::ascii_lower(raw_model.trim())
+      let rel = lower.slice(7, lower.length()).index_of("-sidekick-")
+      let inline_eff = if rel >= 0 {
+        let (_, eff) = station_drivers::agy_base_model(lower.slice(7, 7 + rel))
+        eff.unwrap_or("")
+      } else {
+        ""
+      }
+      for v in families {
+        if v == raw_model || v == base { return Some((v, base, inline_eff)) }
+        for l in levels {
+          if v == "fusion-" + lead + "-" + l + "-sidekick-" + side { return Some((v, base, inline_eff)) }
+        }
+      }
+      None
+    }
+    None => {
+      for v in families {
+        if v == raw_model { return Some((v, raw_model, "")) }
+        for l in levels {
+          if v == raw_model + "-" + l { return Some((v, raw_model, "")) }
+        }
+      }
+      None
+    }
+  }
+}
+
+// Another model or thinking level than the one it runs asked of a warm ACP process (`agy.ts`/`devin.ts`/`grok.ts`
+// `retune`): set in the running process before the prompt, among the models it offers. `Ok([])` where unchanged or
+// unknown; `Err("model_unsupported")` when the process's non-empty catalog omits the requested model.
+fn acp_retune(run : AcpRun, p : AcpProcess) -> Result[Array[AcpAsk],String] {
+  if run.runtime == "agy" {
+    if p.models is Null { return Ok([]) }
+    // (chosen from the model it opened on, agy.ts `agyVariant(…, defaultModelId)`: no level asked goes back to it)
+    let wanted = match agy_model_id_opt(run.asked,run.effort,if p.default_model != "" { agy_models_with(p.models,p.default_model) } else { p.models }) {
+      Some(w) => w
+      None => return Err("model_unsupported")
+    }
+    if wanted == "" { return Ok([]) }
+    let (base, _) = station_drivers::agy_base_model(wanted)
+    run.model = base
+    if wanted == field(p.models,"currentModelId") { return Ok([]) }
+    // (refused, the turn goes on with the model it has, as a set Node sends unanswered does)
+    return Ok([AcpAsk::{..acp_set_model(p.session,wanted),optional:true}])
+  }
+  if run.runtime == "devin" {
+    if run.asked == "" { return Ok([]) }
+    if p.warm.families.length() == 0 {
+      let asked_base = devin_logical_model(run.asked)
+      let (_, inline_eff) = station_drivers::agy_base_model(run.asked)
+      let eff = if run.effort != "" { run.effort } else { inline_eff.unwrap_or("") }
+      let valid_eff = if eff != "" && station_drivers::agy_levels().contains(eff) { eff } else { "" }
+      let model_same = p.warm.current_model != "" && asked_base == p.warm.current_model
+      let effort_same = valid_eff == "" || valid_eff == p.warm.current_effort
+      if model_same && effort_same {
+        run.model = asked_base
+        return Ok([])
+      }
+      return Err("devin_retune_unavailable")
+    }
+    let (family, base, inline_eff) = match devin_match_family(p.warm.families, run.asked) {
+      Some(m) => m
+      None => return Err("model_unsupported")
+    }
+    let eff = if run.effort != "" { run.effort } else { inline_eff }
+    let valid_eff = if eff != "" && station_drivers::agy_levels().contains(eff) { eff } else { "" }
+    run.model = base
+    if base == p.warm.current_model && (valid_eff == "" || valid_eff == p.warm.current_effort) { return Ok([]) }
+    let asks : Array[AcpAsk] = [AcpAsk::{ ..acp_set_option(p.session, "model", family), optional: true }]
+    if valid_eff != "" {
+      asks.push(AcpAsk::{ ..acp_set_option(p.session, "thought_level", valid_eff), optional: true })
+      p.warm.current_effort = valid_eff
+    }
+    p.warm.current_model = base
+    return Ok(asks)
+  }
+  if run.runtime == "grok" {
+    let asks : Array[AcpAsk] = []
+    if run.asked != "" && run.asked != p.warm.current_model {
+      asks.push(AcpAsk::{ ..acp_set_option(p.session, "model", run.asked), optional: true })
+      run.model = run.asked
+      p.warm.current_model = run.asked
+    }
+    let eff = station_drivers::grok_effort(optional(run.effort)).unwrap_or("")
+    if eff != "" && eff != p.warm.current_effort {
+      asks.push(AcpAsk::{ ..acp_set_option(p.session, "reasoning_effort", eff), optional: true })
+      p.warm.current_effort = eff
+    }
+    return Ok(asks)
+  }
+  Ok([])
+}
+
+// Node's snapshot of the process, runner `runner` (acp.ts `snapshot`, agy.ts/devin.ts `kept`): its session, the turn
+// under way by the request that owns it, the station's tools, its models/families, and Devin's live usage state.
 fn AcpProcess::snapshot(self : AcpProcess, runner : String) -> String {
+  let rt = if self.kept.runtime != "" { self.kept.runtime } else { "agy" }
   let offered : Array[base_codec::Json] = []
   for m in agy_offered(self.models) { offered.push(base_codec::json_str(m)) }
   let opt = fn(s : String) -> base_codec::Json { if s == "" { base_codec::json_null() } else { base_codec::json_str(s) } }
-  let (model, _) = station_drivers::agy_base_model(field(self.models,"currentModelId"))
+  let model = if rt == "agy" {
+    let (m, _) = station_drivers::agy_base_model(field(self.models,"currentModelId"))
+    m
+  } else {
+    self.warm.current_model
+  }
+  let st = match base_codec::json_parse(js_json::stringify(self.kept.session.state())) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+  let tr = match base_codec::json_parse(js_json::stringify(self.kept.session.turn.json())) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+  let aborting = self.warm.aborting || self.kept.session.turn.aborting
+  let busy = self.owner != "" || self.kept.session.turn.busy
+  let live_json = match prop(st, "live") {
+    Obj(_) => prop(st, "live")
+    _ => base_codec::json_obj([("open",base_codec::json_arr([])),("said",base_codec::json_null()),("n",base_codec::json_int(0)),("phase",base_codec::json_null())])
+  }
+  let steering_json = match prop(tr, "steering") { Arr(_) => prop(tr, "steering"); _ => base_codec::json_arr([]) }
+  let calls_json = match prop(st, "calls") { Arr(_) => prop(st, "calls"); _ => base_codec::json_arr([]) }
+  let children_json = match prop(st, "children") { Arr(_) => prop(st, "children"); _ => base_codec::json_arr([]) }
+  let said_last_json = match prop(st, "saidLast") { Str(_) => prop(st, "saidLast"); _ => base_codec::json_str("") }
   let fields : Array[(String,base_codec::Json)] = [
-    ("runtime",base_codec::json_str("agy")),
+    ("runtime",base_codec::json_str(rt)),
     ("id",base_codec::json_str(self.session)),
     ("runner",base_codec::json_str(runner)),
-    ("turn",base_codec::json_obj([("busy",base_codec::json_bool(self.owner != "")),("aborting",base_codec::json_bool(false))])),
+    ("turn",base_codec::json_obj([("busy",base_codec::json_bool(busy)),("aborting",base_codec::json_bool(aborting))])),
     ("tools",opt(self.tools)),
-    ("live",base_codec::json_obj([("open",base_codec::json_arr([])),("said",base_codec::json_null()),("n",base_codec::json_int(0)),("phase",base_codec::json_null())])),
+    ("live",live_json),
     ("model",opt(model)),
     ("owner",opt(self.owner)),
-    ("steering",base_codec::json_arr([])),
-    ("said",base_codec::json_null()),
-    ("calls",base_codec::json_arr([])),
-    ("saidLast",base_codec::json_str("")),
-    ("children",base_codec::json_arr([])),
-    ("availableModels",base_codec::json_arr(offered)),
-    ("currentModelId",opt(field(self.models,"currentModelId"))),
-    ("defaultModelId",opt(self.default_model)),
-    ("context",base_codec::json_obj([("used",base_codec::json_int(0)),("size",base_codec::json_int(0))])),
-    ("signInUntil",base_codec::json_null()),
-    ("signInOpenedAt",base_codec::json_null()),
+    ("steering",steering_json),
+    ("said",prop(st, "said")),
+    ("calls",calls_json),
+    ("saidLast",said_last_json),
+    ("children",children_json),
   ]
-  if self.state.leaf != "" { fields.push(("stateDir",base_codec::json_str(self.state.root + "/" + self.state.leaf))) }
+  if aborting && self.warm.asked_stop_wall_ms > 0L {
+    fields.push(("abortingSince", base_codec::json_int64(self.warm.asked_stop_wall_ms)))
+  }
+  if rt == "devin" {
+    let fams : Array[base_codec::Json] = []
+    for f in self.warm.families { fams.push(base_codec::json_str(f)) }
+    fields.push(("families", base_codec::json_arr(fams)))
+    let usage_json = match self.warm.devin_usage {
+      Some(u) => base_codec::json_obj([
+        ("run", base_codec::json_str(u.run)),
+        ("calls", base_codec::json_int(u.calls)),
+        ("lastCall", base_codec::json_str(u.last_call)),
+        ("context", base_codec::json_int(u.context)),
+        ("window", base_codec::json_int(u.window)),
+      ])
+      None => base_codec::json_null()
+    }
+    fields.push(("usage", usage_json))
+  } else if rt == "grok" {
+    let wins : Array[(String, base_codec::Json)] = []
+    for k in self.warm.grok_windows.keys() { wins.push((k, base_codec::json_int(self.warm.grok_windows[k]))) }
+    if wins.length() > 0 { fields.push(("windows", base_codec::json_obj(wins))) }
+  } else if rt == "agy" {
+    fields.push(("availableModels",base_codec::json_arr(offered)))
+    fields.push(("currentModelId",opt(field(self.models,"currentModelId"))))
+    fields.push(("defaultModelId",opt(self.default_model)))
+    fields.push(("context",base_codec::json_obj([("used",base_codec::json_int(0)),("size",base_codec::json_int(0))])))
+    fields.push(("signInUntil",match self.sign_in_until { Some(v) => base_codec::json_int64(v); None => base_codec::json_null() }))
+    fields.push(("signInOpenedAt",match self.sign_in_opened_at { Some(v) => base_codec::json_int64(v); None => base_codec::json_null() }))
+    if self.state.leaf != "" { fields.push(("stateDir",base_codec::json_str(self.state.root + "/" + self.state.leaf))) }
+    if self.proxied { fields.push(("proxied",base_codec::json_bool(true))) }
+    match self.fast_reset { Some(v) => fields.push(("fastReset",base_codec::json_bool(v))); None => () }
+  }
   base_codec::json_stringify(base_codec::json_obj(fields))
 }
 
 // The process the station before left, as its snapshot says it (`snap`, Null for none: a station that crashed, or one
 // that kept no driver state), else as the store and its environment say: its session, the request its turn under way
-// answers, its models, and the station's tools it was opened with (where not said, unchanged only if it reaches the
-// station's peers where this one's would: `STILLFAIL_PEER_HTTP`).
-fn AcpProcess::take(self : AcpProcess, snap : base_codec::Json, resume : String, tools : String, same_peers : Bool) -> Unit {
+// answers, its models/families, and the station's tools it was opened with (where not said, unchanged only if it reaches
+// the station's peers where this one's would: `STILLFAIL_PEER_HTTP`).
+// `runner_proxied` is the actual transport read from the runner's `<id>.json` (`program`/`args`), overriding the new
+// plan's `spec` so a still-proxied or unknown-transport process never receives HTTP MCP credentials on reopen and a
+// direct process never honors `_proxy_reset.json`.
+fn AcpProcess::take(self : AcpProcess, snap : base_codec::Json, resume : String, tools : String, same_peers : Bool, runner_proxied~ : Option[Bool] = None, borrowed~ : Bool = false) -> Unit {
   let id = field(snap,"id")
   self.session = if id != "" { id } else { resume }
   self.owner = field(snap,"owner")
   self.default_model = field(snap,"defaultModelId")
+  let snap_model = field(snap, "model")
+  if snap_model != "" {
+    self.warm.current_model = if self.kept.runtime == "devin" { devin_logical_model(snap_model) } else { snap_model }
+  } else if !(snap is Obj(_)) {
+    self.warm.current_model = ""
+    self.warm.current_effort = ""
+  }
+  self.warm.aborting = prop(prop(snap, "turn"), "aborting") is Bool(true)
+  self.warm.asked_stop_wall_ms = match prop(snap, "abortingSince") { Num(v, _) if v > 0.0 => v.to_int64(); _ => 0L }
+  let (until, opened) = agy_adopted_lease(borrowed, snap)
+  self.sign_in_until = until
+  self.sign_in_opened_at = opened
+  match prop(snap,"fastReset") { Bool(v) => self.fast_reset = Some(v); _ => () }
+  if self.kept.runtime == "agy" {
+    match runner_proxied {
+      Some(true) => {
+        self.proxied = true
+        self.transport_unknown = false
+      }
+      Some(false) => {
+        self.proxied = false
+        self.transport_unknown = false
+      }
+      None => {
+        self.proxied = prop(snap,"proxied") is Bool(true)
+        self.transport_unknown = !self.proxied
+      }
+    }
+  } else {
+    self.proxied = false
+    self.transport_unknown = false
+  }
+  match prop(snap, "windows") {
+    Obj(pairs) => {
+      for kv in pairs {
+        match kv.1 {
+          Num(n, _) if kv.0 != "" => self.warm.grok_windows.set(kv.0, n.to_int())
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
   match prop(snap,"availableModels") {
     Arr(xs) => {
       let offered : Array[base_codec::Json] = []
@@ -94,8 +339,137 @@ fn AcpProcess::take(self : AcpProcess, snap : base_codec::Json, resume : String,
     }
     _ => ()
   }
+  match prop(snap, "families") {
+    Arr(xs) => {
+      let fams : Array[String] = []
+      for x in xs { match x { Str(f) if f != "" => fams.push(f); _ => () } }
+      self.warm.families = fams
+    }
+    _ => ()
+  }
+  match prop(snap, "usage") {
+    Obj(_) => {
+      let u = prop(snap, "usage")
+      let run_id = field(u, "run")
+      match prop(u, "calls") {
+        Num(n, _) if run_id != "" => {
+          let ctx = match prop(u, "context") { Num(v, _) => v.to_int(); _ => 0 }
+          let win = match prop(u, "window") { Num(v, _) => v.to_int(); _ => 0 }
+          self.warm.devin_usage = Some(DevinTurnUsage::{ run: run_id, calls: n.to_int(), last_call: field(u, "lastCall"), context: ctx, window: win })
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
   self.tools = match prop(snap,"tools") {
     Str(t) if t != "" => t
     _ => if same_peers { tools } else { "(elsewhere)" }
   }
+  if snap is Obj(_) {
+    let t_obj = base_codec::json_obj([
+      ("busy", base_codec::json_bool(prop(prop(snap, "turn"), "busy") is Bool(true) || self.owner != "")),
+      ("aborting", base_codec::json_bool(self.warm.aborting)),
+      ("owner", if self.owner == "" { base_codec::json_null() } else { base_codec::json_str(self.owner) }),
+      ("steering", match prop(snap, "steering") { Arr(_) => prop(snap, "steering"); _ => base_codec::json_arr([]) }),
+    ])
+    let s_obj = base_codec::json_obj([
+      ("live", prop(snap, "live")),
+      ("said", prop(snap, "said")),
+      ("calls", prop(snap, "calls")),
+      ("saidLast", prop(snap, "saidLast")),
+      ("children", prop(snap, "children")),
+      ("loading", base_codec::json_bool(false)),
+      ("session", base_codec::json_str(self.session)),
+    ])
+    let t_jv = match js_json::parse(base_codec::json_stringify(t_obj)) { Ok(v) => Some(v); Err(_) => None }
+    let s_jv = match js_json::parse(base_codec::json_stringify(s_obj)) { Ok(v) => Some(v); Err(_) => None }
+    self.kept.session = parse_acp::Session::of_state(self.kept.runtime, true, t_jv, s_jv)
+    self.kept.sid = if kept_sid_valid(self.session) { self.session } else { "" }
+  }
+}
+
+fn parse_pos_int(s : String) -> Option[Int] {
+  let b = s.to_bytes()
+  if b.length() == 0 { return None }
+  let mut n = 0
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c < 48 || c > 57 { return None }
+    n = n * 10 + (c - 48)
+  }
+  if n > 0 { Some(n) } else { None }
+}
+
+// Seeds a followed Devin turn's per-call usage state from `p.warm.devin_usage` (handover snapshot) and
+// `kept.last_of_turn("usage")` (crash recovery without snapshot, 1:1 with `devin.ts` `replayed`):
+// prevents an unacknowledged pre-crash `usage_update` line from being counted twice and continues numbering
+// subsequent calls as `<run>:<calls+1>`.
+fn devin_seed_usage(run : AcpRun, p : AcpProcess, kept : KeptTranscript) -> Result[Unit, String] {
+  match p.warm.devin_usage {
+    Some(u) => {
+      run.devin_run = u.run
+      run.calls = u.calls
+      run.last_call = u.last_call
+      run.context[0] = u.context
+      run.context[1] = u.window
+    }
+    None => ()
+  }
+  match kept.last_of_turn("usage")? {
+    Some(last) => {
+      let raw_run = field(last, "run")
+      let u = prop(last, "usage")
+      if raw_run == "" || matches_null(u) { return Ok(()) }
+      let colon = raw_run.index_of(":")
+      let (base_run, calls) = if colon < 0 {
+        (raw_run, 1)
+      } else {
+        let br = raw_run.slice(0, colon)
+        match parse_pos_int(raw_run.slice(colon + 1, raw_run.length())) {
+          Some(k) => (br, k)
+          None => return Ok(())
+        }
+      }
+      if base_run == "" || calls < run.calls { return Ok(()) }
+      let ctx = match prop(last, "context") { Num(v, _) => v.to_int(); _ => 0 }
+      let win = match prop(last, "window") { Num(v, _) => v.to_int(); _ => 0 }
+      let last_str = base_codec::json_stringify(u)
+      run.devin_run = base_run
+      run.calls = calls
+      run.last_call = last_str
+      run.context[0] = ctx
+      run.context[1] = win
+      p.warm.devin_usage = Some(DevinTurnUsage::{ run: base_run, calls: calls, last_call: last_str, context: ctx, window: win })
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+// Replaces `STILLFAIL_AGY_STATE_DIR` and `--log-file` with a fresh per-attempt directory for retry attempts > 0 so a
+// retried process never reads an earlier attempt's `acp.log` (including on Windows where an open file cannot be
+// unlinked before the old process exits).
+fn agy_spec_for_attempt(spec : station_drivers::DriverLaunchSpec, data : String, key : String, attempt : Int, next_id : () -> String, sep~ : String = "") -> station_drivers::DriverLaunchSpec {
+  if attempt <= 0 || !(spec.runtime is Agy) { return spec }
+  if station_drivers::env_get(spec.env,"STILLFAIL_AGY_STATE_DIR").is_none() { return spec }
+  let run_id = next_id()
+  if run_id == "" { return spec }
+  let s = if sep != "" { sep } else if station_sys::os_name() == "win32" { "\\" } else { "/" }
+  let state_dir = station_drivers::agy_state_dir(data,key,run_id,s)
+  let log_file = station_drivers::agy_log_file(state_dir,s)
+  let env = station_drivers::env_set(spec.env,"STILLFAIL_AGY_STATE_DIR",state_dir)
+  let args : Array[String] = []
+  let mut i = 0
+  while i < spec.args.length() {
+    if spec.args[i] == "--log-file" && i + 1 < spec.args.length() {
+      args.push("--log-file")
+      args.push(log_file)
+      i = i + 2
+    } else {
+      args.push(spec.args[i])
+      i = i + 1
+    }
+  }
+  station_drivers::DriverLaunchSpec::{..spec,args:args,env:env}
 }

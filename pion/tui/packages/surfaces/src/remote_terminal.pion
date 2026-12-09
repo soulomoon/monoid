@@ -1,0 +1,415 @@
+import "codec"
+import "cellbuf"
+import "input"
+import "vt100"
+import "unicode_width"
+
+enum TerminalMode { Watching; Taking; Passthrough }
+
+/// The stream envelope is the one from Core's terminal.view. Core keeps the
+/// Station framing and admission on the mesh, and attaches the raw VT bytes.
+pub struct RemoteTerminal {
+  station : String
+  name : String
+  view : String
+  read_only : Bool
+  cwd_at_open : String
+  chat_at_open : String
+  mut generation : Int
+  mut terminal : String
+  mut state : codec::Json
+  mut vt : vt100::Terminal
+  mut mode : TerminalMode
+  mut offset : Int
+  mut ready : Bool
+  mut cols : Int
+  mut rows : Int
+  mut confirm_end : Bool
+  mut leader : Bool
+  mut escape : Bool
+  output : Array[Bytes]
+  mut output_at : Int
+  mut byte_at : Int
+  mut queued : Int
+}
+
+pub fn RemoteTerminal::new(station : String, name : String, terminal : String, view : String, cols : Int, rows : Int, read_only : Bool, cwd? : String, chat? : String) -> RemoteTerminal {
+  RemoteTerminal::{
+    station, name, terminal, view, read_only, generation: 0,
+    cwd_at_open: match cwd { Some(path) => path, None => "" },
+    chat_at_open: match chat { Some(key) => key, None => "" },
+    state: codec::Json::Null,
+    vt: vt100::Terminal::new(clamp(rows, 1, 500), clamp(cols, 2, 1000), 10000, width=unicode_width::grapheme_width),
+    mode: if terminal == "new" && !read_only { Taking } else { Watching }, offset: 0, ready: false, cols: clamp(cols, 2, 1000),
+    rows: clamp(rows, 1, 500), confirm_end: false, leader: false, escape: false,
+    output: [], output_at: 0, byte_at: 0, queued: 0,
+  }
+}
+
+pub fn RemoteTerminal::view_id(self : RemoteTerminal) -> String {
+  self.view + "." + self.generation.to_string()
+}
+
+pub fn RemoteTerminal::open(self : RemoteTerminal) -> SurfaceEffect {
+  let id = self.view_id()
+  let taking = self.mode is Taking || (self.terminal == "new" && !self.read_only)
+  let params = [
+    ("station", str(self.station)), ("terminal", str(self.terminal)), ("view", str(id)),
+    ("cols", num(self.cols)), ("rows", num(self.rows)),
+    ("control", yes(taking)), ("taken", yes(taking)),
+  ]
+  if self.terminal == "new" && self.cwd_at_open != "" { params.push(("cwd", str(self.cwd_at_open))) }
+  if self.terminal == "new" && self.chat_at_open != "" { params.push(("chat", str(self.chat_at_open))) }
+  SurfaceEffect::Stream(id, "terminal.view", obj(params))
+}
+
+pub fn RemoteTerminal::passthrough(self : RemoteTerminal) -> Bool { self.mode is Passthrough }
+
+/// Request a sized snapshot on a fresh view. Terminal control alone only
+/// refreshes the other viewers. The host cancels the old stream first.
+pub fn RemoteTerminal::take(self : RemoteTerminal) -> Array[SurfaceEffect] {
+  if self.read_only || !(self.mode is Watching) || self.terminal == "new" || ended(self.state) {
+    return []
+  }
+  let old = self.view_id()
+  self.generation = self.generation + 1
+  self.mode = Taking
+  self.ready = false
+  self.state = codec::Json::Null
+  [SurfaceEffect::CancelStream(old), self.open()]
+}
+
+fn ended(state : codec::Json) -> Bool { lookup(state, "ended") is Some(_) }
+
+// CAN and ST first cancel a partial control sequence. Restore public terminal
+// modes the peer could change before the host redraws the full cell buffer.
+let terminal_reset : Bytes = "\x18\x1b\\\x1b[0m\x1b]8;;\x1b\\\x1b[?1;6;9;47;66;1000;1001;1002;1003;1004;1005;1006;1015;1016;1047;1049;2004;2026l\x1b=\x1b>\x1b(B\x1b[r\x1b[?7;25h".to_bytes()
+
+fn RemoteTerminal::clear_output(self : RemoteTerminal) -> Unit {
+  self.output.clear()
+  self.output_at = 0
+  self.byte_at = 0
+  self.queued = 0
+}
+
+fn RemoteTerminal::detach(self : RemoteTerminal, release : Bool) -> Array[SurfaceEffect] {
+  let effects : Array[SurfaceEffect] = []
+  if self.mode is Passthrough {
+    effects.push(SurfaceEffect::WriteTerminal(terminal_reset))
+    effects.push(SurfaceEffect::LeaveTerminalPassthrough)
+  }
+  if release && flag(self.state, "types") {
+    effects.push(SurfaceEffect::Call("terminal.take", obj([("view", str(self.view_id())), ("control", yes(false))])))
+  }
+  self.mode = Watching
+  self.leader = false
+  self.escape = false
+  self.clear_output()
+  effects
+}
+
+/// Called when the stream closes or is canceled. Late events from replaced
+/// streams are ignored by the view id check.
+pub fn RemoteTerminal::closed(self : RemoteTerminal, view : String) -> Array[SurfaceEffect] {
+  if view != self.view_id() { return [] }
+  self.state = codec::Json::Null
+  self.detach(false)
+}
+
+pub fn RemoteTerminal::close(self : RemoteTerminal) -> Array[SurfaceEffect] {
+  let effects = self.detach(false)
+  effects.push(SurfaceEffect::CancelStream(self.view_id()))
+  effects
+}
+
+pub fn terminal_viewport_rows(rows : Int) -> Int { max(0, rows - 4) }
+
+pub fn RemoteTerminal::restore_view(self : RemoteTerminal) -> Array[SurfaceEffect] {
+  self.detach(true)
+}
+
+pub fn RemoteTerminal::resize(self : RemoteTerminal, cols : Int, rows : Int) -> Array[SurfaceEffect] {
+  let next_cols = clamp(cols, 2, 1000)
+  let next_rows = clamp(rows, 1, 500)
+  if self.cols == next_cols && self.rows == next_rows { return [] }
+  self.cols = next_cols
+  self.rows = next_rows
+  if !flag(self.state, "types") { return [] }
+  [SurfaceEffect::Call("terminal.resize", obj([("view", str(self.view_id())), ("cols", num(next_cols)), ("rows", num(next_rows))]))]
+}
+
+pub fn RemoteTerminal::receive(self : RemoteTerminal, view : String, progress : codec::Json, bytes : Option[Bytes]) -> Array[SurfaceEffect] {
+  if view != self.view_id() { return [] }
+  if lookup(progress, "state") is Some(state) {
+    self.state = state
+    let term = field(state, "id")
+    if term != "" { self.terminal = term }
+    let phase = field(state, "phase")
+    if phase == "connecting" || phase == "reconnecting" { self.ready = false }
+    if self.mode is Passthrough && (!self.ready || !flag(state, "types") || ended(state)) {
+      return self.detach(!self.ready)
+    }
+    if self.mode is Taking && ended(state) { self.mode = Watching }
+    return []
+  }
+  let data = match bytes { Some(data) => data, None => return [] }
+  let entering = flag(progress, "screen") && self.mode is Taking && flag(self.state, "types")
+  if flag(progress, "screen") {
+    self.vt = vt100::Terminal::new(
+      clamp(integer(get(self.state, "rows"), self.rows), 1, 500), clamp(integer(get(self.state, "cols"), self.cols), 2, 1000),
+      10000, width=unicode_width::grapheme_width,
+    )
+    self.offset = 0
+    self.ready = true
+    if self.mode is Taking && !entering { self.mode = Watching }
+  } else if !flag(progress, "out") || !self.ready {
+    return []
+  }
+  self.vt.feed(data)
+  if !entering && !(self.mode is Passthrough) { return [] }
+  if data.length() > 4194304 - self.queued {
+    return self.detach(true)
+  }
+  if entering { self.mode = Passthrough }
+  if data.length() > 0 {
+    self.output.push(data)
+    self.queued = self.queued + data.length()
+  }
+  if entering { [SurfaceEffect::EnterTerminalPassthrough] } else { [] }
+}
+
+/// Drain up to the caller's byte budget. The tty loop calls this once per
+/// dispatch, and schedules another dispatch while bytes remain.
+pub fn RemoteTerminal::drain_output(self : RemoteTerminal, budget : Int) -> Bytes {
+  let n = clamp(budget, 0, self.queued)
+  let merged = Bytes::new(n)
+  let mut written = 0
+  while written < n {
+    let chunk = self.output[self.output_at]
+    let size = min(chunk.length() - self.byte_at, n - written)
+    for i in 0..<size { merged[written + i] = chunk[self.byte_at + i] }
+    written = written + size
+    self.byte_at = self.byte_at + size
+    if self.byte_at == chunk.length() {
+      self.output[self.output_at] = Bytes::new(0)
+      self.output_at = self.output_at + 1
+      self.byte_at = 0
+    }
+  }
+  self.queued = self.queued - written
+  if self.queued == 0 {
+    self.clear_output()
+  } else if self.output_at >= 256 {
+    let remaining = self.output.length() - self.output_at
+    for i in 0..<remaining { self.output[i] = self.output[self.output_at + i] }
+    while self.output.length() > remaining { self.output.pop() |> ignore }
+    self.output_at = 0
+  }
+  merged
+}
+
+pub fn RemoteTerminal::output_pending(self : RemoteTerminal) -> Bool { self.queued > 0 }
+pub fn RemoteTerminal::escape_pending(self : RemoteTerminal) -> Bool { self.escape }
+
+/// The tty loop disambiguates a standalone Esc using its normal key deadline.
+pub fn RemoteTerminal::flush_escape(self : RemoteTerminal) -> Array[SurfaceEffect] {
+  if !(self.mode is Passthrough) || !self.escape { return [] }
+  self.detach(true)
+}
+
+/// Keep all bytes except a standalone Ctrl+X Esc chord, including a chord
+/// split across reads. Replay Ctrl+X verbatim when the next key differs.
+pub fn RemoteTerminal::raw_input(self : RemoteTerminal, bytes : Bytes) -> Array[SurfaceEffect] {
+  if !(self.mode is Passthrough) || !flag(self.state, "types") { return [] }
+  let output = Bytes::new(bytes.length() + 2)
+  let mut count = 0
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    if self.escape {
+      output[count] = 24.to_byte()
+      output[count + 1] = 27.to_byte()
+      count = count + 2
+      self.escape = false
+      self.leader = false
+    }
+    if self.leader {
+      if b == 27 {
+        self.escape = true
+        continue
+      }
+      output[count] = 24.to_byte()
+      count = count + 1
+    }
+    self.leader = b == 24
+    if !self.leader {
+      output[count] = bytes[i]
+      count = count + 1
+    }
+  }
+  if count == 0 { [] } else { [SurfaceEffect::SendTerminalInput(output.slice(0, count))] }
+}
+
+pub fn RemoteTerminal::scroll(self : RemoteTerminal, lines : Int) -> Unit {
+  self.offset = clamp(self.offset + clamp(lines, -10000, 10000), 0, self.vt.scrollback_len())
+}
+
+pub fn RemoteTerminal::handle(self : RemoteTerminal, event : input::Event, height : Int) -> Array[SurfaceEffect] {
+  let (code, modifiers) = key(event)
+  if modifiers != 0 || self.mode is Passthrough { return [] }
+  if self.confirm_end {
+    self.confirm_end = false
+    if code == 121 && !ended(self.state) { return [terminal_end(self.station, self.terminal)] }
+    return []
+  }
+  match code {
+    27 => [SurfaceEffect::Back]
+    116 => self.take()
+    121 => {
+      let cwd = field(self.state, "cwd")
+      if cwd == "" { [] } else { [SurfaceEffect::Copy(cwd)] }
+    }
+    120 if !self.read_only && self.terminal != "new" && !ended(self.state) => {
+      self.confirm_end = true
+      []
+    }
+    57352 | 107 => { self.scroll(1); [] }
+    57353 | 106 => { self.scroll(-1); [] }
+    57354 => { self.scroll(max(1, terminal_viewport_rows(height))); [] }
+    57355 => { self.scroll(-max(1, terminal_viewport_rows(height))); [] }
+    103 => { self.scroll(10000); [] }
+    71 => { self.offset = 0; [] }
+    _ => []
+  }
+}
+
+pub fn terminal_end(station : String, terminal : String) -> SurfaceEffect {
+  SurfaceEffect::Call("terminal.end", obj([("station", str(station)), ("terminal", str(terminal))]))
+}
+
+// The conventional 16 ANSI colors, 6×6×6 cube and gray ramp.
+let ansi_colors : Array[Int] = [
+  0, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+  0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+]
+
+fn cube(value : Int) -> Int { if value == 0 { 0 } else { 55 + value * 40 } }
+
+fn vt_color(color : vt100::Color) -> Int {
+  match color {
+    vt100::Color::Default => -1
+    vt100::Color::Rgb(r, g, b) => (r << 16) | (g << 8) | b
+    vt100::Color::Indexed(i) if i >= 0 && i < 16 => ansi_colors[i]
+    vt100::Color::Indexed(i) if i >= 16 && i < 232 =>
+    (cube((i - 16) / 36) << 16) | (cube((i - 16) / 6 % 6) << 8) | cube((i - 16) % 6)
+    vt100::Color::Indexed(i) if i >= 232 && i < 256 => (8 + (i - 232) * 10) * 65793
+    _ => -1
+  }
+}
+
+fn vt_style(s : vt100::Style) -> cellbuf::Style {
+  let attrs =
+  (if s.bold { 1 } else { 0 }) | (if s.dim { 2 } else { 0 }) |
+  (if s.italic { 4 } else { 0 }) | (if s.underline { 8 } else { 0 }) |
+  (if s.inverse { 16 } else { 0 })
+  cellbuf::Style::{ fg: vt_color(s.fg), bg: vt_color(s.bg), attrs, link_id: 0 }
+}
+
+pub fn RemoteTerminal::dirty_rows(self : RemoteTerminal) -> Array[Int] { self.vt.take_dirty_rows() }
+
+fn RemoteTerminal::render_chrome(self : RemoteTerminal, buf : cellbuf::ScreenBuf, area : cellbuf::Rect, light : Bool = false, embedded : Bool = false) -> cellbuf::Rect {
+  let rect = clipped(buf, area)
+  let typing = field(self.state, "typing")
+  let message = field(self.state, "message")
+  let state = if ended(self.state) { "Ended" } else if message != "" { message } else if self.mode is Taking {
+    "Requesting control"
+  } else if flag(self.state, "types") { "You have control" } else if typing != "" {
+    typing + " is typing"
+  } else if self.ready { "Watching" } else { "Waiting for screen" }
+  let title = "Terminal  /  " + self.name + "    " + state
+  let (_, main) = rect.split_v(1)
+  let help = if self.confirm_end { "End the session and its program?   y end   Esc cancel" } else if self.read_only { "PgUp/PgDn scroll   y copy directory" } else {
+    "t take over   PgUp/PgDn scroll   y copy directory   x end"
+  }
+  let view = cellbuf::Rect::new(main.x, main.y + 2, main.w, terminal_viewport_rows(rect.h))
+  buf.fill(cellbuf::Rect::new(rect.x, rect.y, rect.w, min(3, rect.h)), surface_style(cellbuf::Style::plain(), light, embedded=embedded))
+  if main.h > 0 { buf.fill(cellbuf::Rect::new(main.x, main.bottom() - 1, main.w, 1), surface_style(cellbuf::Style::plain(), light, embedded=embedded)) }
+  panel(buf, main, field(self.state, "cwd"), help, light=light, embedded=embedded) |> ignore
+  row(buf, rect, 0, title, heading, light=light, embedded=embedded)
+  view
+}
+
+fn RemoteTerminal::render_line(self : RemoteTerminal, buf : cellbuf::ScreenBuf, view : cellbuf::Rect, y : Int, cols : Int, history : Int) -> Unit {
+  let history = self.vt.scrollback_len()
+  let line = history - self.offset + y
+  for x in 0..<min(cols, view.w) {
+    let cell = if line < history { self.vt.scrollback_cell(line, x) } else { self.vt.cell(line - history, x) }
+    if cell is Some(c) && c.width > 0 {
+      buf.draw(view.x + x, view.y + y, view.right(), c.text, vt_style(c.style)) |> ignore
+    }
+  }
+}
+
+pub fn RemoteTerminal::render(self : RemoteTerminal, buf : cellbuf::ScreenBuf, area : cellbuf::Rect, light : Bool = false, embedded : Bool = false) -> Unit {
+  let view = self.render_chrome(buf, area, light=light, embedded=embedded)
+  buf.fill(view, cellbuf::Style::plain())
+  let (rows, cols) = self.vt.dimensions()
+  let history = self.vt.scrollback_len()
+  for y in 0..<min(rows, view.h) { self.render_line(buf, view, y, cols, history) }
+}
+
+/// Paint only changed VT rows into an already-rendered buffer. Repaint
+/// the full area after a move or resize, or while showing scrollback.
+pub fn RemoteTerminal::render_dirty(self : RemoteTerminal, buf : cellbuf::ScreenBuf, area : cellbuf::Rect, dirty : Array[Int], light : Bool = false, embedded : Bool = false) -> Unit {
+  if self.offset != 0 { self.render(buf, area, light=light, embedded=embedded); return }
+  let view = self.render_chrome(buf, area, light=light, embedded=embedded)
+  let (rows, cols) = self.vt.dimensions()
+  let history = self.vt.scrollback_len()
+  for y in dirty {
+    if y >= 0 && y < min(rows, view.h) {
+      buf.fill(cellbuf::Rect::new(view.x, view.y + y, view.w, 1), cellbuf::Style::plain())
+      self.render_line(buf, view, y, cols, history)
+    }
+  }
+}
+
+pub struct RemoteResources {
+  station : String
+  name : String
+  list : ListDetail
+  mut screens : Array[DetailRow]
+  mut terminals : Array[DetailRow]
+}
+
+pub fn RemoteResources::new(station : String, name : String) -> RemoteResources {
+  RemoteResources::{ station, name, list: ListDetail::new(), screens: [], terminals: [] }
+}
+
+pub fn RemoteResources::subscriptions(self : RemoteResources) -> Array[SurfaceEffect] {
+  let params = obj([("station", str(self.station))])
+  [SurfaceEffect::Subscribe("screens", params), SurfaceEffect::Subscribe("terminals", params)]
+}
+
+pub fn RemoteResources::receive(self : RemoteResources, source : String, value : codec::Json) -> Unit {
+  let rows : Array[DetailRow] = []
+  let screen = source == "screens"
+  if !screen && source != "terminals" { return }
+  for item in array(get(value, source)) {
+    let id = field(item, "id")
+    if id == "" || flag(item, "ended") { continue }
+    let title = if screen { field(item, "title") } else { field(item, "cwd") }
+    let params = [("station", str(self.station))]
+    if screen { params.push(("screen", str(id))); params.push(("link", get(item, "link"))) }
+    else { params.push(("terminal", str(id))) }
+    params.push(("name", str(title)))
+    rows.push(DetailRow::{
+      id: source + "/" + id, label: (if screen { "Screen  " } else { "Terminal  " }) + title,
+      note: first(item, ["line", "typing", "by"]), lines: [first(item, ["line", "cwd"])],
+      open: Some(SurfaceEffect::Navigate(if screen { "Screen" } else { "Terminal" }, obj(params))),
+    })
+  }
+  if screen { self.screens = rows } else { self.terminals = rows }
+  let combined : Array[DetailRow] = []
+  for item in self.screens { combined.push(item) }
+  for item in self.terminals { combined.push(item) }
+  self.list.replace(combined)
+}

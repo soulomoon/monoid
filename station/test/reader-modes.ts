@@ -71,6 +71,10 @@ export const READER_MODES = {
     sideEffect: "write-db",
     note: "Usage transcript scan and SQLite writes (--builder usage-counter)",
   },
+  "usage-cache": {
+    sideEffect: "write-db",
+    note: "Prompt cache statistic: the noted sessions' quarters made again (--builder usage-cache)",
+  },
   "usage-retire": {
     sideEffect: "write-db",
     note: "Legacy usage table fill and drop (--builder usage-retire)",

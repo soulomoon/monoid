@@ -1,0 +1,588 @@
+// Parity tests for station/test/store-compat.test.ts: schema shape, writer/reader parity,
+// materialized state tables (thread_state, thread_people, card_outcomes, session_turns, session_work, session_first),
+// write cycle (insertMessage dedup, deliver dedup, has_pending, mark_delivered, turn lifecycle),
+// manual hide/unhide entry preservation, and PRAGMA integrity_check.
+import "base_codec"
+import "builders_core"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_common"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn sc_shape(db : sql_db::Db) -> String {
+  let sb = StringBuilder()
+  let rows = match db.all("SELECT type, name, COALESCE(sql, '') AS sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name", []) {
+    Ok(r) => r
+    Err(e) => panic("sc_shape sqlite_master: " + e.message)
+  }
+  for r in rows {
+    let typ = text_column(r, "type")
+    let name = text_column(r, "name")
+    let sql = text_column(r, "sql")
+    sb.write_string(typ + " " + name + ": " + sql + "\n")
+    if typ == "table" {
+      let cols = match db.all("SELECT name, type, \"notnull\", COALESCE(dflt_value, '') AS dflt_value, pk FROM pragma_table_info('" + name + "')", []) {
+        Ok(cs) => cs
+        Err(e) => panic("sc_shape pragma_table_info(" + name + "): " + e.message)
+      }
+      for c in cols {
+        sb.write_string(
+          "  " + name + "." + text_column(c, "name") + " " + text_column(c, "type") + " "
+          + int_column(c, "notnull").to_string() + " " + text_column(c, "dflt_value") + " "
+          + int_column(c, "pk").to_string() + "\n",
+        )
+      }
+    }
+  }
+  let uv = match db.first("PRAGMA user_version", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "user_version") { Num(n, _) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+  sb.write_string("user_version " + uv.to_string() + "\n")
+  sb.to_string()
+}
+
+fn sc_rows_json(db : sql_db::Db, sql : String) -> String {
+  let rows = match db.all(sql, []) {
+    Ok(r) => r
+    Err(e) => panic("sc_rows_json failed (" + sql + "): " + e.message)
+  }
+  let arr : Array[base_codec::Json] = []
+  for r in rows {
+    let keys = r.keys()
+    let fields : Array[(String, base_codec::Json)] = []
+    for k in keys { fields.push((k, r[k])) }
+    arr.push(base_codec::json_obj(fields))
+  }
+  base_codec::json_stringify(base_codec::json_arr(arr))
+}
+
+fn sc_new_msg(thread : Int64, ts : String, author_kind : String, author : String, text : String, at : Int64) -> station_store::NewMessage {
+  station_store::NewMessage::{
+    thread,
+    ts: Some(ts),
+    author_kind,
+    author,
+    agent_identity: None,
+    text: Some(text),
+    attachments: None,
+    quotes: None,
+    declared: None,
+    at,
+    client: None,
+    options: None,
+    card: None,
+    proposal: None,
+  }
+}
+
+test "parity(store-compat): schema shape, materialized state tables, write cycle, hide/unhide, and integrity_check" {
+  let dir = station_sys::tmpdir() + "/sf-store-compat-" + station_common::ascii_lower(station_sys::random_hex(6).unwrap_or("000000"))
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let now = 1700000000000L
+
+  let store = match station_store::Store::open(db_path, now_ms=now) {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+  let db = store.db
+  let opened_shape = sc_shape(db)
+  debug_assert(opened_shape.contains("user_version " + store.schema_version.to_string()), "schema user_version matches opened schema_version")
+
+  // Seed session + thread + initial person message.
+  let session_key = "c-compat-1"
+  debug_assert(
+    store.insert_session(station_store::NewSession::{
+      key: session_key,
+      connect: "stillfail",
+      sess_scope: "chat",
+      title: Some("Compat Session"),
+      created_by: Some("local"),
+      created_by_sub: None,
+      runtime: "claude",
+      profile: "default",
+      model: None,
+      effort: None,
+      workspace: dir,
+      cwd: Some(dir),
+      token: "tok-compat",
+      created_at: now,
+      last_active_at: now,
+      ws: Some("ws-1"),
+      told_notes: 0L,
+    }).is_ok(),
+    "insert session",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(surface, channel, thread_ts, title, home, created_at) VALUES('chat', 'CHAT', '1700000000.000100', 'Compat Chat', ?1, ?2)",
+      [base_codec::json_str(session_key), sql_db::int64_to_json(now)],
+    ).is_ok(),
+    "insert thread",
+  )
+  let thread_id = match db.first("SELECT id FROM threads WHERE channel='CHAT' AND thread_ts='1700000000.000100'", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => panic("bad id") }
+    _ => panic("missing thread")
+  }
+  debug_assert(store.join_thread(thread_id, session_key, "", now).is_ok(), "join_thread")
+
+  let (n1, fresh1) = match store.insert_message(sc_new_msg(thread_id, "1700000000.000100", "person", "local", "hello compat", now)) {
+    Ok(v) => v
+    Err(e) => panic("insert n1: " + e.message)
+  }
+  debug_assert(n1 == 1L && fresh1, "first message inserted at n=1")
+
+  // Verify materialized state tables match their SQL definitions over entries/turns/deliveries.
+  debug_assert(
+    sc_rows_json(db, "SELECT thread, last_n, said_n, person_n, letters FROM thread_state ORDER BY thread") ==
+    sc_rows_json(db, "SELECT thread, MAX(n) AS last_n, MAX(CASE WHEN kind = 'message' AND letter IS NULL THEN n END) AS said_n, MIN(CASE WHEN kind = 'message' AND author_kind = 'person' THEN n END) AS person_n, COUNT(CASE WHEN kind = 'message' AND letter IS NOT NULL THEN 1 END) AS letters FROM entries GROUP BY thread ORDER BY thread"),
+    "thread_state matches entries",
+  )
+  debug_assert(
+    sc_rows_json(db, "SELECT thread, author, first_n FROM thread_people ORDER BY thread, author") ==
+    sc_rows_json(db, "SELECT thread, author, MIN(n) AS first_n FROM entries WHERE kind = 'message' AND author_kind = 'person' GROUP BY thread, author ORDER BY thread, author"),
+    "thread_people matches entries",
+  )
+
+  // Write cycle: insert_message + dedup, delivery + has_pending + mark_delivered, turn start/end.
+  let (n2, fresh2) = match store.insert_message(sc_new_msg(thread_id, "compat.1", "person", "local", "compat test", now + 10L)) {
+    Ok(v) => v
+    Err(e) => panic("insert compat.1: " + e.message)
+  }
+  debug_assert(n2 == 2L && fresh2, "compat.1 inserted at n=2")
+  let (n2_dup, fresh2_dup) = match store.insert_message(sc_new_msg(thread_id, "compat.1", "person", "local", "again", now + 20L)) {
+    Ok(v) => v
+    Err(e) => panic("insert dup: " + e.message)
+  }
+  debug_assert(n2_dup == n2 && !fresh2_dup, "duplicate ts returns existing n with fresh=false")
+
+  debug_assert(
+    db.run(
+      "INSERT OR IGNORE INTO deliveries(session, thread, n) VALUES(?1, ?2, ?3)",
+      [base_codec::json_str(session_key), sql_db::int64_to_json(thread_id), sql_db::int64_to_json(n2)],
+    ).is_ok(),
+    "deliver n2",
+  )
+  debug_assert(store.has_pending(session_key) is Ok(true), "has_pending true before mark_delivered")
+  debug_assert(store.mark_delivered(thread_id, n2, session_key, now + 30L).is_ok(), "mark_delivered")
+  debug_assert(store.has_pending(session_key) is Ok(false), "has_pending false after mark_delivered")
+
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, declared) VALUES('compat-turn', ?1, 'input', ?2, ?3, 'completed', 'all_done')",
+      [base_codec::json_str(session_key), sql_db::int64_to_json(now + 40L), sql_db::int64_to_json(now + 90L)],
+    ).is_ok(),
+    "record completed turn",
+  )
+
+  // Re-verify session_turns, session_work, and session_first triggers/materialized views.
+  debug_assert(
+    sc_rows_json(db, "SELECT session, n FROM session_turns ORDER BY session") ==
+    sc_rows_json(db, "SELECT session_key AS session, COUNT(*) AS n FROM turns GROUP BY session_key ORDER BY session_key"),
+    "session_turns matches turns",
+  )
+  debug_assert(
+    sc_rows_json(db, "SELECT session, ms FROM session_work ORDER BY session") ==
+    sc_rows_json(db, "SELECT session_key AS session, SUM(ended_at - started_at) AS ms FROM turns WHERE ended_at > (SELECT at FROM session_work_from) AND ended_at > started_at GROUP BY session_key ORDER BY session_key"),
+    "session_work matches turns",
+  )
+  debug_assert(
+    sc_rows_json(db, "SELECT session, thread, n FROM session_first ORDER BY session") ==
+    sc_rows_json(db, "SELECT d.session, d.thread, d.n FROM deliveries d WHERE d.rowid = (SELECT MIN(rowid) FROM deliveries x WHERE x.session = d.session) ORDER BY d.session"),
+    "session_first matches deliveries",
+  )
+
+  // Seed bindings + job + options cards + replies to verify writer/reader and card_outcomes parity.
+  debug_assert(db.run("INSERT INTO bindings(connect, session_key) VALUES('slack:C1', ?1)", [base_codec::json_str(session_key)]).is_ok(), "insert binding")
+  debug_assert(
+    db.run(
+      "INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log) VALUES('j-compat', ?1, 'build', 'echo ok', ?2, 'jtok', 'running', ?3, '/tmp/j.log')",
+      [base_codec::json_str(session_key), base_codec::json_str(dir), sql_db::int64_to_json(now)],
+    ).is_ok(),
+    "insert job",
+  )
+
+  // Options card 1 answered with matching label ("Approve") -> answered=1, said=1.
+  let c1_msg = station_store::NewMessage::{
+    ..sc_new_msg(thread_id, "compat.card1", "agent", session_key, "Approve release?", now + 45L),
+    card: Some("{\"type\":\"options\",\"options\":[{\"label\":\"Approve\"},{\"label\":\"Cancel\"}]}"),
+  }
+  let (nc1, _) = match store.insert_message(c1_msg) { Ok(v) => v; Err(e) => panic("insert c1: " + e.message) }
+  let (na1, _) = match store.insert_message(sc_new_msg(thread_id, "compat.ans1", "person", "local", "Approve", now + 46L)) { Ok(v) => v; Err(e) => panic("insert a1: " + e.message) }
+  debug_assert(nc1 > 0L && na1 > nc1, "card1 and answer1 inserted")
+
+  // Options card 2 answered with non-matching label ("Wait") -> answered=1, said=0.
+  let c2_msg = station_store::NewMessage::{
+    ..sc_new_msg(thread_id, "compat.card2", "agent", session_key, "Ship now?", now + 47L),
+    card: Some("{\"type\":\"options\",\"options\":[{\"label\":\"Ship\"}]}"),
+  }
+  let (nc2, _) = match store.insert_message(c2_msg) { Ok(v) => v; Err(e) => panic("insert c2: " + e.message) }
+  let (na2, _) = match store.insert_message(sc_new_msg(thread_id, "compat.ans2", "person", "local", "Wait", now + 48L)) { Ok(v) => v; Err(e) => panic("insert a2: " + e.message) }
+  debug_assert(nc2 > na1 && na2 > nc2, "card2 and answer2 inserted")
+
+  // Verify card_outcomes materialized table matches exact (answered, said) semantics.
+  debug_assert(station_store::usage_card_outcomes_complete(db) is Ok(true), "card_outcomes complete on fresh store")
+  let co_rows = match db.all("SELECT thread, n, answered, said FROM card_outcomes ORDER BY thread, n", []) {
+    Ok(r) => r
+    Err(e) => panic("card_outcomes query: " + e.message)
+  }
+  debug_assert(co_rows.length() == 2, "2 card_outcomes rows: " + co_rows.length().to_string())
+  debug_assert(int_column(co_rows[0], "n") == nc1 && int_column(co_rows[0], "answered") == 1L && int_column(co_rows[0], "said") == 1L, "card1 answered=1 said=1")
+  debug_assert(int_column(co_rows[1], "n") == nc2 && int_column(co_rows[1], "answered") == 1L && int_column(co_rows[1], "said") == 0L, "card2 answered=1 said=0")
+
+  // Schema shape unchanged after full write cycle (before installing optional card_post_scopes index).
+  debug_assert(sc_shape(db) == opened_shape, "schema shape unchanged after write cycle")
+
+  // Reader parity on the same DB across sessions, bindings, jobs, turns, messages_before, merged, pending_card, answers_since.
+  let ro = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic("attach ro: " + e.message) }
+  let tid_j = sql_db::int64_to_json(thread_id)
+  let msgs = match readops_core::messages_before(ro, tid_j, base_codec::json_int(1000), Some(base_codec::json_int(50))) {
+    Ok(Arr(xs)) => xs.length()
+    _ => panic("readops_core::messages_before failed")
+  }
+  debug_assert(msgs == 6, "readops_core::messages_before sees all 6 messages: " + msgs.to_string())
+  match readops_core::merged(ro, tid_j, sql_db::int64_to_json(na2)) {
+    Ok(Some(m)) => debug_assert(field(m, "text") == "Wait", "readops_core::merged sees last message text")
+    _ => panic("readops_core::merged failed")
+  }
+  // Prepare card_posts_step if needed and verify answers_since + pending_card_number.
+  let _ = station_store::install_card_post_index(db)
+  let mut cp_done = false
+  for _ in 0..<10 {
+    match builders_core::card_posts_step(db, thread_id, limit=64) {
+      Ok(true) => { cp_done = true; break }
+      Ok(false) => ()
+      Err(_) => panic("card_posts_step failed")
+    }
+  }
+  debug_assert(cp_done, "card_posts_step converged")
+  let ans_rows = match readops_chats::answers_since(ro, base_codec::json_int(0), [tid_j]) {
+    Ok(xs) => xs
+    Err(e) => panic("answers_since failed: " + readops_core::read_error_message(e))
+  }
+  debug_assert(ans_rows.length() == 2, "answers_since sees both answered cards: " + ans_rows.length().to_string())
+  match readops_core::pending_card_number(ro, tid_j) {
+    Ok(v) => debug_assert(v is base_codec::Json::Null, "no pending card after both answered")
+    Err(e) => panic("pending_card_number failed: " + readops_core::read_error_message(e))
+  }
+  // Verify reader sees the same session, binding, job, and turn ending=all_done.
+  match ro.first("SELECT key FROM sessions WHERE key = ?1", [base_codec::json_str(session_key)]) {
+    Ok(Some(r)) => debug_assert(text_column(r, "key") == session_key, "ro sees session")
+    _ => panic("ro missing session")
+  }
+  match ro.first("SELECT session_key FROM bindings WHERE connect = 'slack:C1'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "session_key") == session_key, "ro sees binding")
+    _ => panic("ro missing binding")
+  }
+  match ro.first("SELECT id, state FROM jobs WHERE id = 'j-compat'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "state") == "running", "ro sees job")
+    _ => panic("ro missing job")
+  }
+  match ro.first("SELECT declared FROM turns WHERE id = 'compat-turn'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "declared") == "all_done", "ro sees turn ending all_done")
+    _ => panic("ro missing turn")
+  }
+
+  // Hide by hand and show again: entries remain intact and no archive .jsonl.zst file is written.
+  debug_assert(store.set_chat_hidden("local", thread_id, true).is_ok(), "hide thread")
+  debug_assert(station_sys::lstat_raw(dir + "/archive/threads/" + thread_id.to_string() + ".jsonl.zst").is_none(), "no .jsonl.zst archive written on hide")
+  let during_hide = match readops_core::messages_before(ro, tid_j, base_codec::json_int(1000), Some(base_codec::json_int(50))) {
+    Ok(Arr(xs)) => xs.length()
+    _ => panic("messages_before hidden failed")
+  }
+  debug_assert(during_hide == 6, "entries preserved while hidden")
+  debug_assert(store.set_chat_hidden("local", thread_id, false).is_ok(), "unhide thread")
+  let after_unhide = match readops_core::messages_before(ro, tid_j, base_codec::json_int(1000), Some(base_codec::json_int(50))) {
+    Ok(Arr(xs)) => xs.length()
+    _ => panic("messages_before unhidden failed")
+  }
+  debug_assert(after_unhide == 6, "entries preserved after unhide")
+  ro.close()
+
+  // PRAGMA integrity_check == ok.
+  let ic = match db.first("PRAGMA integrity_check", []) {
+    Ok(Some(r)) => text_column(r, "integrity_check")
+    _ => ""
+  }
+  debug_assert(ic == "ok", "PRAGMA integrity_check is ok")
+  store.close()
+
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(storage-classes): real SQLite WAL checkpoint truncates -wal to 0 without losing 200 processes" {
+  let dir = station_sys::tmpdir() + "/sf-wal-trunc-" + station_common::ascii_lower(station_sys::random_hex(6).unwrap_or("000000"))
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let wal_path = db_path + "-wal"
+  let store = match station_store::Store::open(db_path, now_ms=1000L) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  let _ = store.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<200 {
+      let _ = t.run(
+        "INSERT OR REPLACE INTO processes(pgid, started_at, runtime, label) VALUES(?1, ?2, 'job', ?3)",
+        [sql_db::int64_to_json((100000 + i).to_int64()), sql_db::int64_to_json(i.to_int64()), base_codec::json_str("job: " + i.to_string() + " payload-data-padding-to-grow-wal")],
+      )?
+    }
+    Ok(())
+  })
+  let fs = station_jobs::sys_fs()
+  let wal_before = match (fs.stat)(wal_path) { Some(st) => st.size; None => 0L }
+  debug_assert(wal_before > 0L, "WAL has written pages before checkpoint: " + wal_before.to_string())
+  let mut called = false
+  let upkeep = station_jobs::Upkeep::new(dir, 1, fs)
+  let hooks = station_jobs::UpkeepHooks::{ ..station_jobs::empty_upkeep_hooks(), on_checkpoint: Some(fn() -> Unit { called = true }) }
+  let cur = upkeep.begin_round(1000L, hooks)
+  let _ = upkeep.step_upkeep(cur, 1)
+  debug_assert(!called, "checkpoint callback not called within WAL_CAP via Upkeep::step_upkeep")
+  debug_assert(store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)").is_ok(), "PRAGMA wal_checkpoint(TRUNCATE)")
+  let wal_after = match (fs.stat)(wal_path) { Some(st) => st.size; None => 0L }
+  debug_assert(wal_after == 0L, "WAL truncated to 0 bytes after checkpoint: " + wal_after.to_string())
+  let cnt = match store.db.first("SELECT COUNT(*) AS n FROM processes", []) {
+    Ok(Some(r)) => int_column(r, "n")
+    _ => -1L
+  }
+  debug_assert(cnt == 200L, "all 200 processes preserved after WAL truncate: " + cnt.to_string())
+  store.close()
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(wal_path)
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn sc_copy_file(src : String, dst : String) -> Bool {
+  match station_sys::read_file_strict(src) {
+    Ok(bytes) => station_sys::write_file_atomic(dst, bytes)
+    Err(_) => false
+  }
+}
+
+test "parity(store-compat): copied v12 station DB full reader/writer equivalence, incomplete card_outcomes guard, manual-archive unarchive write cycle, and sqlite3 CLI check" {
+  let suffix = station_common::ascii_lower(station_sys::random_hex(6).unwrap_or("000001"))
+  let src_dir = station_sys::tmpdir() + "/sf-sc-src-" + suffix
+  let dst_dir = station_sys::tmpdir() + "/sf-sc-dst-" + suffix
+  debug_assert(station_sys::mkdir_p(src_dir + "/archive/threads"), "mkdir src archive/threads")
+  debug_assert(station_sys::mkdir_p(dst_dir + "/archive/threads"), "mkdir dst archive/threads")
+  let _ = host_shim::start(src_dir, false)
+  let client = builders_core::ShellClient::new()
+
+  // Seed a realistic v12 source DB with WAL + archived zstd thread (including an old options card).
+  let src_db_path = src_dir + "/stillfail.db"
+  let src_zst_path = src_dir + "/archive/threads/2.jsonl.zst"
+  let arch_jsonl =
+  "{\"thread\":2,\"n\":1,\"kind\":\"message\",\"target\":null,\"ts\":\"2.1\",\"authorKind\":\"agent\",\"author\":\"s-compat\",\"text\":\"Pick env?\",\"attachments\":[],\"quotes\":[],\"declared\":null,\"card\":{\"type\":\"options\",\"options\":[{\"label\":\"Prod\"},{\"label\":\"Staging\"}]},\"at\":100}\n" +
+  "{\"thread\":2,\"n\":2,\"kind\":\"message\",\"target\":null,\"ts\":\"2.2\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"Staging\",\"attachments\":[],\"quotes\":[],\"declared\":null,\"at\":200}\n"
+  let compressed = match client.shell_call_wait("zstd.compress", base_codec::json_obj([]), Some(arch_jsonl.to_bytes())) {
+    Ok((_, Some(b))) => b
+    _ => panic("zstd.compress failed")
+  }
+  debug_assert(station_sys::write_file_atomic(src_zst_path, compressed), "write src 2.jsonl.zst")
+
+  let old = match sql_db::Db::create(src_db_path) { Ok(d) => d; Err(e) => panic("create src v12: " + e.message) }
+  debug_assert(
+    old.exec(
+      "PRAGMA journal_mode = WAL;" +
+      svc_v12_base_ddl() +
+      "ALTER TABLE turns ADD COLUMN wait_seconds INTEGER; ALTER TABLE turns ADD COLUMN wait_for TEXT; ALTER TABLE turns ADD COLUMN wait_watch INTEGER; ALTER TABLE turns ADD COLUMN need TEXT; ALTER TABLE turns ADD COLUMN about_thread INTEGER; ALTER TABLE turns ADD COLUMN about_n INTEGER; ALTER TABLE turns ADD COLUMN about_ts TEXT; ALTER TABLE turns ADD COLUMN detail TEXT;" +
+      "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,archived_at,archived_by) VALUES('s-compat','stillfail','chat','Compat Live','lin@example.com','claude','cc','" + dst_dir + "','secret-tok',1000,2000,1500,'manual');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,archived_at,home,hidden_at,hidden_by) VALUES(1,'chat','CHAT','live.1','Live Thread','lin@example.com',1000,NULL,'s-compat',1500,'manual'),(2,'chat','CHAT','arch.2','Archived Thread','lin@example.com',1000,1200,'s-compat',NULL,NULL);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-compat','stillfail',1000),(2,'s-compat','stillfail',1000);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','lin@example.com','hello from v12',1001);" +
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('t-prev','s-compat','input',1000,1150,'completed','all_done');",
+    ).is_ok(),
+    "seed src v12 DB",
+  )
+  // Copy db, -wal, -shm, and archive/threads to dst_dir (never opening src_dir with Store::open).
+  let dst_db_path = dst_dir + "/stillfail.db"
+  debug_assert(sc_copy_file(src_db_path, dst_db_path), "copy stillfail.db")
+  let _ = sc_copy_file(src_db_path + "-wal", dst_db_path + "-wal")
+  let _ = sc_copy_file(src_db_path + "-shm", dst_db_path + "-shm")
+  debug_assert(sc_copy_file(src_zst_path, dst_dir + "/archive/threads/2.jsonl.zst"), "copy archive 2.jsonl.zst")
+  old.close()
+
+  // Open copied DB with v12 archive restoration.
+  let arch_dir = dst_dir + "/archive"
+  let store = match station_store::Store::open(
+    dst_db_path,
+    now_ms=3000L,
+    read_archive=Some(svc_make_zst_reader(client, arch_dir)),
+    remove_archive=Some(svc_make_zst_remover(arch_dir)),
+  ) {
+    Ok(s) => s
+    Err(e) => panic("Store::open copied v12 failed: " + e.message)
+  }
+  let db = store.db
+  // Install read indexes once on open, then verify upgraded schema version and archive cleanup.
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  debug_assert(sc_shape(db).contains("user_version " + store.schema_version.to_string()), "upgraded to current schema_version")
+  debug_assert(sc_shape(db).contains("  entries.card "), "shape includes pragma_table_info columns")
+  debug_assert(station_sys::lstat_raw(dst_dir + "/archive/threads/2.jsonl.zst").is_none(), "archive file unlinked after commit")
+  debug_assert(station_sys::lstat_raw(src_zst_path).is_some(), "source archive untouched")
+
+  // Seed binding & job so full reader/writer equivalence covers sessions, threads, people, bindings, jobs, turns, answers, and stats.
+  debug_assert(db.run("INSERT INTO bindings(connect, session_key) VALUES('slack:C99', 's-compat')", []).is_ok(), "seed binding")
+  debug_assert(
+    db.run(
+      "INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log) VALUES('j-99', 's-compat', 'test', 'true', ?1, 'j-secret', 'running', 2000, '/tmp/j99.log')",
+      [base_codec::json_str(dst_dir)],
+    ).is_ok(),
+    "seed job",
+  )
+
+  // Separate STRICTLY READ-ONLY connection (SQLite URI `?mode=ro`): verify write rejection + readops equivalence.
+  let ro = match sql_db::Db::attach("file:" + dst_db_path + "?mode=ro", wait_ms=5000) { Ok(d) => d; Err(e) => panic("attach ro: " + e.message) }
+  debug_assert(ro.run("INSERT INTO bindings(connect, session_key) VALUES('ro-fail', 's-compat')", []).is_err(), "ro connection must reject writes (?mode=ro)")
+  // Prepare restored thread 2 card_posts on the WRITER connection `db` (matching Node store-compat.test.ts `withCards`),
+  // so the strictly read-only `ro` connection never attempts any write.
+  debug_assert(bring_on(db, "card posts pending:[2]") is Ok(true), "prepare card_posts on writer")
+  let viewer = base_codec::json_obj([("email", base_codec::json_str("lin@example.com")), ("workspace", base_codec::json_null())])
+  let arch_chats_res = conv_read(ro, "chats", [("viewer", viewer), ("archived", base_codec::json_bool(true)), ("limit", base_codec::json_int(20))], now=3000L)
+  let arch_chats_json = base_codec::json_stringify(arch_chats_res)
+  debug_assert(arch_chats_json.contains("s-compat") && !arch_chats_json.contains("secret-tok"), "archived chats read sees session without leaking token: " + arch_chats_json)
+  let jobs_res = conv_read(ro, "openJobs", [("viewer", viewer)], now=3000L)
+  let jobs_json = base_codec::json_stringify(jobs_res)
+  debug_assert(jobs_json.contains("j-99") && !jobs_json.contains("j-secret"), "openJobs sees job without leaking token: " + jobs_json)
+  // last_message may return 503 pending until background builder prepares the restored thread; drive bring_on on writer and retry on ro.
+  let mut lm_text = ""
+  for _ in 0..<4 {
+    match readops_chats::last_message(ro, sql_db::int64_to_json(2L)) {
+      Ok(m) => { lm_text = field(m, "text"); break }
+      Err(readops_core::ReadError::Refused(503, m)) => {
+        debug_assert(bring_on(db, m) is Ok(true), "bring_on for last_message: " + m)
+      }
+      Err(e) => panic("last_message failed: " + readops_core::read_error_message(e))
+    }
+  }
+  debug_assert(lm_text == "Staging", "last_message on restored thread 2 == Staging, got: " + lm_text)
+  // Incomplete card_outcomes guard: v12 archive contained an old options card -> usage_card_outcomes_complete == false.
+  debug_assert(station_store::usage_card_outcomes_complete(db) is Ok(false), "card_outcomes marked incomplete after v12 card archive")
+  // Capture full schema shape (sqlite_master + pragma_table_info + user_version) before the write cycle.
+  let opened_shape = sc_shape(db)
+
+  // Manually archived session/thread: unarchive & unhide via production `station_store::unarchive_session`!
+  debug_assert(store.thread_manually_archived(1L) is Ok(true), "thread 1 initially manually archived")
+  debug_assert(station_store::unarchive_session(db, "s-compat", shown_at=Some(3005L)).is_ok(), "production unarchive_session")
+  debug_assert(store.thread_manually_archived(1L) is Ok(false), "thread 1 no longer manually archived after unarchive_session")
+  let t1_row = match store.get_thread(1L) { Ok(Some(r)) => r; _ => panic("missing thread 1") }
+  debug_assert(t1_row.hidden_at.is_none(), "thread 1 hidden_at cleared by unarchive_session")
+  let live_chats_json = base_codec::json_stringify(conv_read(ro, "chats", [("viewer", viewer), ("limit", base_codec::json_int(20))], now=3005L))
+  debug_assert(live_chats_json.contains("s-compat") && !live_chats_json.contains("secret-tok"), "active chats read sees unarchived session: " + live_chats_json)
+
+  // Production write cycle: insert_message + deliver_to, duplicate ts dedup, has_pending, mark_delivered, active turn + post_state_at(all_done).
+  let (n2, fresh2) = match store.insert_message(sc_new_msg(1L, "compat.write.1", "person", "lin@example.com", "compat write", 3010L), deliver_to=["s-compat"]) {
+    Ok(v) => v
+    Err(e) => panic("insert compat.write.1: " + e.message)
+  }
+  debug_assert(n2 == 2L && fresh2, "next entry appended at n=2")
+  let (n2_dup, fresh2_dup) = match store.insert_message(sc_new_msg(1L, "compat.write.1", "person", "lin@example.com", "dup", 3020L), deliver_to=["s-compat"]) {
+    Ok(v) => v
+    Err(e) => panic("insert dup: " + e.message)
+  }
+  debug_assert(n2_dup == n2 && !fresh2_dup, "duplicate ts deduped")
+  let deliv_cnt = match ro.first("SELECT COUNT(*) AS n FROM deliveries WHERE session='s-compat' AND thread=1 AND n=?1", [sql_db::int64_to_json(n2)]) {
+    Ok(Some(r)) => int_column(r, "n")
+    _ => -1L
+  }
+  debug_assert(deliv_cnt == 1L, "ro sees single deduplicated delivery row")
+  debug_assert(store.has_pending("s-compat") is Ok(true), "pending before mark_delivered")
+  debug_assert(store.mark_delivered(1L, n2, "s-compat", 3030L).is_ok(), "mark_delivered")
+  debug_assert(store.has_pending("s-compat") is Ok(false), "cleared after mark_delivered")
+
+  // Start and end a turn via real production `SessionEngine::store("startTurnFor")` + `post_state_at` + `finish_turn_core`.
+  let owner = wt_test_owner(dst_dir)
+  let pub_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let pub_box = match pub_res { Ok(b) => b; Err(e) => panic("pub_box: " + e) }
+  let engine = match attach(dst_dir, pub_box) { Ok(e) => e; Err(e) => panic("attach engine: " + e) }
+  engine.app.gen().counters.now = 3040.0
+  let start_args = [
+    base_codec::json_str("t-compat-2"),
+    base_codec::json_str("s-compat"),
+    base_codec::json_str("input"),
+    base_codec::json_obj([("profile", base_codec::json_str("cc")), ("person", base_codec::json_str("lin@example.com")), ("thread", sql_db::int64_to_json(1L))]),
+  ]
+  debug_assert(engine.store("startTurnFor", start_args).is_ok(), "production startTurnFor")
+  let st_res = post_state_at(
+    db,
+    owner,
+    "s-compat",
+    base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("compat done"))]),
+    false,
+    3080L,
+  )
+  debug_assert(!(prop(st_res, "isError") is Bool(true)), "post_state_at all_done succeeded")
+  debug_assert(finish_turn_core(engine, db, "s-compat", "t-compat-2", None, 3100L).is_ok(), "production finish_turn_core")
+  engine.close()
+  ro.close()
+  store.close()
+
+  // Reopen strictly read-only: verify ended_at, outcome='completed', ending='all_done', full schema shape unchanged, & integrity_check == ok.
+  let chk = match sql_db::Db::attach("file:" + dst_db_path + "?mode=ro", wait_ms=5000) { Ok(d) => d; Err(e) => panic("attach chk ro: " + e.message) }
+  match chk.first("SELECT ended_at, outcome, declared FROM turns WHERE session_key = 's-compat' ORDER BY started_at DESC LIMIT 1", []) {
+    Ok(Some(r)) => {
+      debug_assert(int_column(r, "ended_at") == 3100L, "ended_at written by production endTurn: " + int_column(r, "ended_at").to_string())
+      debug_assert(text_column(r, "outcome") == "completed", "outcome == completed: " + text_column(r, "outcome"))
+      debug_assert(text_column(r, "declared") == "all_done", "lastTurn ending == all_done: " + text_column(r, "declared"))
+    }
+    _ => panic("missing lastTurn on reopened DB")
+  }
+  debug_assert(sc_shape(chk) == opened_shape, "reopened full schema shape matches opened_shape")
+  let ic = match chk.first("PRAGMA integrity_check", []) { Ok(Some(r)) => text_column(r, "integrity_check"); _ => "" }
+  debug_assert(ic == "ok", "PRAGMA integrity_check == ok after full cycle")
+  chk.close()
+
+  // External sqlite3 CLI readback (when sqlite3 is installed on this host).
+  let ev_id = 990123L
+  match station_sys::proc_spawn(ev_id, station_sys::SpawnOptions::{
+    program: "sqlite3",
+    args: [dst_db_path, "SELECT COUNT(*) FROM merged"],
+    env: None,
+    cwd: dst_dir,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }) {
+    Ok(child) => {
+      let mut out_text = ""
+      let mut exited = false
+      let mut code = -1
+      let deadline = host_shim::now_ms() + 10000L
+      while host_shim::now_ms() < deadline {
+        match host_shim::wait(25L) {
+          Some(host_shim::HostEvent::Sys(id, payload)) if id == ev_id => {
+            match station_sys::decode_sys_event(payload) {
+              Some(station_sys::SysEvent::ProcStdout(b)) => {
+                out_text = out_text + b.to_string()
+              }
+              Some(station_sys::SysEvent::ProcExit(st)) => {
+                exited = true
+                code = st.code
+                break
+              }
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      let _ = child.close()
+      debug_assert(exited && code == 0, "sqlite3 CLI exited 0, got code=" + code.to_string())
+      let cnt = sql_db::parse_int64_strict(out_text.trim()).unwrap_or(-1L)
+      debug_assert(cnt >= 3L, "sqlite3 SELECT COUNT(*) FROM merged >= 3, got: " + out_text.trim())
+    }
+    Err(_) => ()
+  }
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(src_dir)
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dst_dir)
+}

@@ -1,0 +1,1037 @@
+// Parity tests for state-question-reader, card-posts-builder (multi-thread + snapshot), and actor-card-state-reader (snapshot).
+
+import "base_codec"
+import "builders_core"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn sq_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("sq_open_mem: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(station_store::install_card_post_index(db).is_ok(), "install_card_post_index")
+  db
+}
+
+fn sq_call(db : sql_db::Db, key : String, threads : Array[Int], ts : String) -> Result[base_codec::Json, readops_core::ReadError] {
+  let tids : Array[base_codec::Json] = []
+  for t in threads { tids.push(base_codec::json_int(t)) }
+  readops_core::state_question(
+    db,
+    base_codec::json_obj([
+      ("key", base_codec::json_str(key)),
+      ("threads", base_codec::json_arr(tids)),
+      ("ts", base_codec::json_str(ts)),
+    ]),
+  )
+}
+
+fn sq_kind(v : base_codec::Json) -> String {
+  match base_codec::json_get(v, "kind") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+
+test "parity(state-question-reader): missing entries_cards or entries_options triggers 503 and resolves after card_posts_step" {
+  let indexes = ["entries_cards", "entries_options"]
+  for idx in indexes {
+    let db = sq_open_mem()
+    debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','old',1)").is_ok(), "thread")
+    if idx == "entries_cards" {
+      debug_assert(
+        db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(1,1,'message','ask','agent','worker','ask','{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}',NULL,1)").is_ok(),
+        "insert card",
+      )
+    } else {
+      debug_assert(
+        db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(1,1,'message','ask','agent','worker','ask',NULL,'[{\"label\":\"yes\"}]',1)").is_ok(),
+        "insert options",
+      )
+    }
+    debug_assert(db.exec("DELETE FROM card_post_scopes WHERE thread=1").is_ok(), "unprepare")
+    debug_assert(db.exec("DROP INDEX " + idx).is_ok(), "drop " + idx)
+
+    match sq_call(db, "worker", [1], "ask") {
+      Err(readops_core::ReadError::Refused(code, msg)) => {
+        debug_assert(code == 503 && msg.starts_with(readops_core::CARD_POSTS_PENDING), "503 pending for " + idx + ": " + msg)
+      }
+      _ => panic("expected 503 card posts pending for " + idx)
+    }
+
+    let mut done = false
+    let mut steps = 0
+    while !done && steps < 10 {
+      done = match builders_core::card_posts_step(db, 1L, limit=64) { Ok(d) => d; Err(_) => panic("card_posts_step") }
+      steps = steps + 1
+    }
+    debug_assert(done, "card_posts_step done")
+
+    match sq_call(db, "worker", [1], "ask") {
+      Ok(v) => {
+        debug_assert(sq_kind(v) == "found", "found after step for " + idx)
+        let about = match base_codec::json_get(v, "about") { Some(Arr(a)) => a; _ => [] }
+        debug_assert(about.length() == 3, "about triple")
+        debug_assert(base_codec::json_eq(about[0], base_codec::json_num(1.0)), "thread=1")
+        debug_assert(base_codec::json_eq(about[1], base_codec::json_num(1.0)), "n=1")
+        debug_assert(base_codec::json_eq(about[2], base_codec::json_str("ask")), "ts=ask")
+      }
+      Err(e) => panic("unexpected err after step: " + readops_core::read_error_message(e))
+    }
+    db.close()
+  }
+}
+
+test "parity(state-question-reader): visibility, blank-edit, person-reply, superseded/withdrawn card, and proposal rules" {
+  let db = sq_open_mem()
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','t1',1)").is_ok(), "thread")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','p1','person','ada@x.com','please do this',1)").is_ok(), "p1")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','q1','agent','worker','May I continue?',2)").is_ok(), "q1")
+
+  // Missing ts -> missing.
+  match sq_call(db, "worker", [1], "missing") {
+    Ok(v) => debug_assert(sq_kind(v) == "missing", "missing ts")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  // Person message ts -> invalid.
+  match sq_call(db, "worker", [1], "p1") {
+    Ok(v) => debug_assert(sq_kind(v) == "invalid", "person msg invalid")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  // Other agent message ts -> invalid.
+  match sq_call(db, "other-worker", [1], "q1") {
+    Ok(v) => debug_assert(sq_kind(v) == "invalid", "other agent invalid")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  // Blank edit -> invalid; non-blank edit -> found.
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,3,'edit',2,'agent','worker','   ',3)").is_ok(), "blank edit")
+  match sq_call(db, "worker", [1], "q1") {
+    Ok(v) => debug_assert(sq_kind(v) == "invalid", "blank edit invalid")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,4,'edit',2,'agent','worker','May I continue?',4)").is_ok(), "restore edit")
+  match sq_call(db, "worker", [1], "q1") {
+    Ok(v) => debug_assert(sq_kind(v) == "found", "restored question found")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  // Person replies after q1 -> answered.
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,5,'message','p2','person','ada@x.com','yes',5)").is_ok(), "p2")
+  match sq_call(db, "worker", [1], "q1") {
+    Ok(v) => debug_assert(sq_kind(v) == "answered", "answered after person reply")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  // Card superseded by newer card: first -> answered, latest -> found; withdrawing latest -> answered.
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,6,'message','c1','agent','worker','First card?','{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}',6)").is_ok(), "c1")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,7,'message','c2','agent','worker','New card?','{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}',7)").is_ok(), "c2")
+  match sq_call(db, "worker", [1], "c1") {
+    Ok(v) => debug_assert(sq_kind(v) == "answered", "superseded card answered")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  match sq_call(db, "worker", [1], "c2") {
+    Ok(v) => debug_assert(sq_kind(v) == "found", "latest card found")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  debug_assert(db.exec("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,7,'worker',8)").is_ok(), "withdraw c2")
+  match sq_call(db, "worker", [1], "c2") {
+    Ok(v) => debug_assert(sq_kind(v) == "answered", "withdrawn card answered")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  // Proposal entry -> proposal.
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,8,'message','pr1','agent','worker','Propose project',9)").is_ok(), "pr1")
+  debug_assert(db.exec("CREATE TABLE IF NOT EXISTS entry_proposals (thread INTEGER NOT NULL, n INTEGER NOT NULL, proposal TEXT NOT NULL, PRIMARY KEY (thread, n))").is_ok(), "entry_proposals")
+  debug_assert(db.exec("INSERT INTO entry_proposals(thread,n,proposal) VALUES(1,8,'{\"id\":\"p-1\"}')").is_ok(), "insert prop")
+  match sq_call(db, "worker", [1], "pr1") {
+    Ok(v) => debug_assert(sq_kind(v) == "proposal", "proposal kind")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  db.close()
+}
+
+test "parity(card-posts-builder): multi-thread card_posts_step and single-snapshot isolation" {
+  let dir = station_sys::tmpdir() + "/sq-cpb-" + host_shim::wall_ms().to_string() + "-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_mode(dir, 448) is Ok, "mkdir")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(station_store::install_card_post_index(db).is_ok(), "install_card_post_index")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','long',1),(2,'chat','CHAT','short',1)").is_ok(), "threads")
+  debug_assert(db.exec("DELETE FROM card_post_scopes WHERE thread IN (1,2)").is_ok(), "unprepare")
+  let _ = db.tx_err(
+    fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,1,'message','1.1','agent','a','ask',1,'{}')", [])?
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(2,1,'message','2.1','agent','a','ask',1,'{}')", [])?
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1000,'message','1.1000','person','p','yes',100)", [])?
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1000,'message','2.1000','person','p','yes',100)", [])?
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  // Asking for both unprepared threads returns 503 with both thread IDs.
+  match readops_chats::answers_since(db, base_codec::json_int(100), [base_codec::json_int(1), base_codec::json_int(2)]) {
+    Err(readops_core::ReadError::Refused(code, msg)) => {
+      debug_assert(code == 503 && msg == readops_core::CARD_POSTS_PENDING + "[1,2]", "pending [1,2]: " + msg)
+    }
+    _ => panic("expected 503 pending [1,2]")
+  }
+  for tid in [1L, 2L] {
+    let mut done = false
+    let mut steps = 0
+    while !done && steps < 10 {
+      done = match builders_core::card_posts_step(db, tid, limit=64) { Ok(d) => d; Err(_) => panic("step") }
+      steps = steps + 1
+    }
+    debug_assert(done, "step done")
+  }
+  let ans = match readops_chats::answers_since(db, base_codec::json_int(100), [base_codec::json_int(1), base_codec::json_int(2)]) {
+    Ok(a) => a
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  debug_assert(ans.length() == 2, "2 answers")
+  debug_assert(base_codec::json_eq(prop(ans[0].answer, "n"), base_codec::json_num(1000.0)), "a0 n=1000")
+  debug_assert(base_codec::json_eq(prop(ans[1].answer, "n"), base_codec::json_num(1000.0)), "a1 n=1000")
+  match readops_core::pending_card_number(db, base_codec::json_int(1)) {
+    Ok(v) => debug_assert(base_codec::json_eq(v, base_codec::json_null()), "pending null")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+
+  // Single-snapshot isolation: a concurrent writer inserts a new card+answer while a reader holds a deferred read tx.
+  let ro = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let snap_ok = ro.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    fn() -> Result[Int, sql_db::SqlError] {
+      // Establish read snapshot via a read before writer commits.
+      let before = match readops_chats::answers_since(ro, base_codec::json_int(200), [base_codec::json_int(2)]) {
+        Ok(a) => a.length()
+        Err(_) => -1
+      }
+      debug_assert(before == 0, "before=0")
+      // Writer commits new card + person reply on separate connection.
+      debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(2,1001,'message','2.1001','agent','a','ask2',201,'{}')").is_ok(), "w card")
+      debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1002,'message','2.1002','person','p','yes2',202)").is_ok(), "w ans")
+      // Same read snapshot still sees 0 answers >= 200.
+      let during = match readops_chats::answers_since(ro, base_codec::json_int(200), [base_codec::json_int(2)]) {
+        Ok(a) => a.length()
+        Err(_) => -1
+      }
+      Ok(during)
+    },
+  )
+  debug_assert(snap_ok is Ok(0), "snapshot hides concurrent write")
+  // After read tx ends, fresh read sees the committed [1001, 1002] answer.
+  let after = match readops_chats::answers_since(ro, base_codec::json_int(200), [base_codec::json_int(2)]) {
+    Ok(a) => a
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  debug_assert(after.length() == 1, "after sees committed answer")
+  debug_assert(base_codec::json_eq(prop(after[0].question, "n"), base_codec::json_num(1001.0)), "q=1001")
+  debug_assert(base_codec::json_eq(prop(after[0].answer, "n"), base_codec::json_num(1002.0)), "a=1002")
+
+  // delivery_card_state single-snapshot isolation against concurrent writer.
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(2,1003,'message','2.1003','agent','worker','next',203,'{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}')").is_ok(), "card 1003")
+  let dcs_snap = ro.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    fn() -> Result[String, sql_db::SqlError] {
+      let s1 = match readops_core::delivery_card_state(ro, base_codec::json_obj([("thread", base_codec::json_int(2)), ("n", base_codec::json_int(1002))])) {
+        Ok(v) => field(prop(v, "current"), "ts")
+        Err(_) => ""
+      }
+      debug_assert(s1 == "2.1003", "sees 2.1003 before write")
+      debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1004,'message','2.1004','person','p','done',204)").is_ok(), "w ans 1004")
+      let s2 = match readops_core::delivery_card_state(ro, base_codec::json_obj([("thread", base_codec::json_int(2)), ("n", base_codec::json_int(1002))])) {
+        Ok(v) => field(prop(v, "current"), "ts")
+        Err(_) => ""
+      }
+      Ok(s2)
+    },
+  )
+  debug_assert(dcs_snap is Ok("2.1003"), "delivery_card_state snapshot keeps 2.1003")
+  let dcs_after = match readops_core::delivery_card_state(ro, base_codec::json_obj([("thread", base_codec::json_int(2)), ("n", base_codec::json_int(1002))])) {
+    Ok(v) => prop(v, "current")
+    Err(e) => panic(readops_core::read_error_message(e))
+  }
+  debug_assert(base_codec::json_eq(dcs_after, base_codec::json_null()), "after snapshot current is null")
+
+  ro.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(kept-viewer-bounded): conv_read chats uses covering index on kept_chats with bounded vm_steps across 500 vs 5000 rows" {
+  let vm_mine : Array[Int] = []
+  let vm_absent : Array[Int] = []
+  for other_count in [500, 5000] {
+    let store = match station_store::Store::open(":memory:") {
+      Ok(s) => s
+      Err(e) => panic("open store: " + e.message)
+    }
+    let db = store.db
+    debug_assert(read_indexes(db).is_ok(), "read_indexes")
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for tid in 1..<4 {
+        let sk = "ks-" + tid.to_string()
+        let ts = "1." + tid.to_string()
+        let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES(?1,'chat','all','claude','cc','/w',?1,0,1,1)", [base_codec::json_str(sk)])?
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'chat','CHAT',?2,'T',1,?3)", [sql_db::int64_to_json(tid.to_int64()), base_codec::json_str(ts), base_codec::json_str(sk)])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'chat',1)", [sql_db::int64_to_json(tid.to_int64()), base_codec::json_str(sk)])?
+        let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,1,'message',?2,'person','mine@x.com','hi',100)", [sql_db::int64_to_json(tid.to_int64()), base_codec::json_str(ts)])?
+        let _ = t.run("INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,1,1,1,0)", [sql_db::int64_to_json(tid.to_int64())])?
+      }
+      for n in 10..<(other_count + 10) {
+        let _ = t.run(
+          "INSERT INTO kept_chats(viewer, thread) VALUES (?1, ?2)",
+          [base_codec::json_str("other@x.com"), sql_db::int64_to_json(n.to_int64())],
+        )?
+      }
+      let _ = t.run("INSERT INTO kept_chats(viewer, thread) VALUES ('mine@x.com', 1)", [])?
+      let _ = t.run("INSERT INTO kept_chats(viewer, thread) VALUES ('mine@x.com', 3)", [])?
+      Ok(())
+    })
+
+    // 1. EXPLAIN QUERY PLAN on production KEPT_CHATS_BY_VIEWER_SQL uses covering index on viewer (never SCAN)
+    let plan_rows = match db.all("EXPLAIN QUERY PLAN " + readops_chats::KEPT_CHATS_BY_VIEWER_SQL, [base_codec::json_str("mine@x.com")]) {
+      Ok(r) => r
+      Err(e) => panic("explain: " + e.message)
+    }
+    let mut plan = ""
+    for r in plan_rows {
+      match r.get("detail") {
+        Some(Str(d)) => plan = plan + d + " | "
+        _ => ()
+      }
+    }
+    debug_assert(plan.contains("SEARCH kept_chats USING COVERING INDEX") && plan.contains("(viewer=?)"), "expected covering index seek, got: " + plan)
+    debug_assert(!plan.contains("SCAN kept_chats"), "must not scan kept_chats: " + plan)
+
+    // 2. Real production conv_read("chats") path observed for ALL kept_chats SQL queries
+    let mut obs_vm = 0
+    let mut obs_calls = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+      if sql.contains("kept_chats") {
+        obs_calls += 1
+        obs_vm += vm
+      }
+    }))
+    let mine_viewer = base_codec::json_obj([("email", base_codec::json_str("mine@x.com")), ("workspace", base_codec::json_null())])
+    let mine_res = conv_read(db, "chats", [("viewer", mine_viewer), ("limit", base_codec::json_int(20))], now=10000L)
+    let mine_rows = values(mine_res)
+    debug_assert(mine_rows.length() == 3, "mine sees 3 chats")
+    let mut kept_1 = false
+    let mut kept_2 = false
+    let mut kept_3 = false
+    for r in mine_rows {
+      let id = field(r, "id")
+      let is_kept = prop(r, "archiveReminderDismissed") is Bool(true)
+      if id == "ks-1" { kept_1 = is_kept }
+      if id == "ks-2" { kept_2 = is_kept }
+      if id == "ks-3" { kept_3 = is_kept }
+    }
+    debug_assert(kept_1 && !kept_2 && kept_3, "mine marks ks-1 and ks-3 kept, ks-2 unkept")
+    debug_assert(obs_calls >= 1 && obs_vm > 0 && obs_vm <= 256, "mine kept_chats vm_steps out of (0,256]: " + obs_vm.to_string())
+    vm_mine.push(obs_vm)
+
+    obs_vm = 0
+    obs_calls = 0
+    let absent_viewer = base_codec::json_obj([("email", base_codec::json_str("absent@x.com")), ("workspace", base_codec::json_null())])
+    let absent_res = conv_read(db, "chats", [("viewer", absent_viewer), ("limit", base_codec::json_int(20))], now=10000L)
+    for r in values(absent_res) {
+      debug_assert(!(prop(r, "archiveReminderDismissed") is Bool(true)), "absent viewer has no kept chats")
+    }
+    debug_assert(obs_calls >= 1 && obs_vm > 0 && obs_vm <= 128, "absent kept_chats vm_steps out of (0,128]: " + obs_vm.to_string())
+    vm_absent.push(obs_vm)
+    db.set_query_observer(None)
+
+    let _ = store.close()
+  }
+  debug_assert(vm_mine.length() == 2 && vm_mine[0] == vm_mine[1], "mine vm_steps must stay invariant across 10x unrelated rows: " + vm_mine[0].to_string() + " vs " + vm_mine[1].to_string())
+  debug_assert(vm_absent.length() == 2 && vm_absent[0] == vm_absent[1], "absent vm_steps must stay invariant across 10x unrelated rows")
+}
+
+fn sq_res_text(r : base_codec::Json) -> String {
+  match prop(r, "content") {
+    Arr(xs) if xs.length() > 0 => field(xs[0], "text")
+    _ => ""
+  }
+}
+
+fn sq_res_err(r : base_codec::Json) -> Bool {
+  prop(r, "isError") is Bool(true)
+}
+
+test "parity(state-question-reader): top-level post_state_at enforces answered, superseded, withdrawn, omit-about, ended-turn, cross-conn reply, and dropped-edit-index guard" {
+  let dir = station_sys::tmpdir() + "/sq-post-state-" + host_shim::wall_ms().to_string() + "-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_mode(dir, 448) is Ok, "mkdir")
+  let path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(path, now_ms=1000L) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let key = "worker-sq"
+  let to = "CHAT/sq-1"
+
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('worker-sq','chat','all','claude','cc','" + dir + "','tok-sq',1,1000,1000);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'chat','CHAT','sq-1','SQ',1000,'worker-sq');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(2,'chat','CHAT','sq-other','Other',1000,NULL);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'worker-sq','chat',1000);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','p1','person','ada@x.com','please do this',1001);" +
+      "INSERT INTO turns(id,session_key,kind,started_at) VALUES('turn-1','worker-sq','input',1001);",
+    ).is_ok(),
+    "seed sq session",
+  )
+
+  // Post a question via top-level post_state_at.
+  let p_q = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str(to)), ("text", base_codec::json_str("May I continue?"))]), true, 1002L)
+  debug_assert(!sq_res_err(p_q), "post question ok: " + sq_res_text(p_q))
+  let q_ts = match db.first("SELECT ts FROM entries WHERE thread=1 AND author='worker-sq' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "ts")
+    _ => panic("missing question ts")
+  }
+
+  // 1. Missing ts, person ts, and blank-edited question are refused.
+  let r_miss = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str("missing"))]), false, 1003L)
+  debug_assert(sq_res_err(r_miss) && sq_res_text(r_miss).contains("about must be the ts of a message"), "missing ts refused: " + sq_res_text(r_miss))
+  let r_person = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str("p1"))]), false, 1003L)
+  debug_assert(sq_res_err(r_person) && sq_res_text(r_person).contains("your visible question"), "person ts refused: " + sq_res_text(r_person))
+
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,3,'edit',2,'agent','worker-sq','   ',1004)").is_ok(), "blank edit")
+  let r_blank = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str(to)), ("text", base_codec::json_str("Still waiting")), ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(q_ts))]), true, 1005L)
+  debug_assert(sq_res_err(r_blank) && sq_res_text(r_blank).contains("your visible question"), "blank edit refuses chat_post: " + sq_res_text(r_blank))
+  debug_assert(db.first("SELECT 1 FROM entries WHERE thread=1 AND text='Still waiting'", []) is Ok(None), "Still waiting not posted on refusal")
+
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,4,'edit',2,'agent','worker-sq','May I continue?',1006)").is_ok(), "restore edit")
+  let r_ok = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(q_ts))]), false, 1007L)
+  debug_assert(!sq_res_err(r_ok) && sq_res_text(r_ok) == "Recorded state need_human.", "restored question succeeds: " + sq_res_text(r_ok))
+
+  // 2. Unrelated write from another DB connection does NOT block recording state.
+  let writer = match sql_db::Db::create(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(writer.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1,'message','u1','person','other','unrelated',1008)").is_ok(), "unrelated write")
+  let r_unrel = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(q_ts))]), false, 1009L)
+  debug_assert(!sq_res_err(r_unrel), "unrelated write does not block: " + sq_res_text(r_unrel))
+
+  // 3. Cross-connection person reply immediately invalidates the question ("no longer pending").
+  debug_assert(writer.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,5,'message','ext-ans','person','ada@x.com','yes',1010)").is_ok(), "external person answer")
+  let r_ans = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(q_ts))]), false, 1011L)
+  debug_assert(sq_res_err(r_ans) && sq_res_text(r_ans).contains("no longer pending"), "answered question refused: " + sq_res_text(r_ans))
+
+  // 4. Superseded card, omit-about when posting a new card, and withdrawn card.
+  let card = base_codec::json_obj([("type", base_codec::json_str("options")), ("options", base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("yes"))])]))])
+  let p_c1 = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str(to)), ("text", base_codec::json_str("First card?")), ("card", card)]), true, 1012L)
+  debug_assert(!sq_res_err(p_c1), "post first card ok: " + sq_res_text(p_c1))
+  let c1_ts = match db.first("SELECT ts FROM entries WHERE thread=1 AND text='First card?'", []) { Ok(Some(r)) => text_column(r, "ts"); _ => panic("c1 ts") }
+  let p_c2 = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str(to)), ("text", base_codec::json_str("New card?")), ("card", card)]), true, 1013L)
+  debug_assert(!sq_res_err(p_c2), "post second card ok: " + sq_res_text(p_c2))
+  let c2_ts = match db.first("SELECT ts FROM entries WHERE thread=1 AND text='New card?'", []) { Ok(Some(r)) => text_column(r, "ts"); _ => panic("c2 ts") }
+
+  let r_sup = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(c1_ts))]), false, 1014L)
+  debug_assert(sq_res_err(r_sup) && sq_res_text(r_sup).contains("no longer pending"), "superseded card refused: " + sq_res_text(r_sup))
+  let r_c2 = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(c2_ts))]), false, 1015L)
+  debug_assert(!sq_res_err(r_c2), "latest card succeeds: " + sq_res_text(r_c2))
+  let r_omit = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str(to)), ("text", base_codec::json_str("Another card?")), ("card", card), ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(c2_ts))]), true, 1016L)
+  debug_assert(sq_res_err(r_omit) && sq_res_text(r_omit).contains("omit about"), "card + about refused with omit about: " + sq_res_text(r_omit))
+  let r_wd = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str(to)), ("withdraw", base_codec::json_str(c2_ts))]), true, 1017L)
+  debug_assert(!sq_res_err(r_wd), "withdraw c2 ok: " + sq_res_text(r_wd))
+  let r_after_wd = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(c2_ts))]), false, 1018L)
+  debug_assert(sq_res_err(r_after_wd) && sq_res_text(r_after_wd).contains("no longer pending"), "withdrawn card refused: " + sq_res_text(r_after_wd))
+
+  // 5. Ended turn refuses recording state.
+  debug_assert(db.exec("UPDATE turns SET ended_at = 1019, outcome = 'aborted' WHERE id = 'turn-1'").is_ok(), "end turn-1")
+  let r_ended = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(c2_ts))]), false, 1020L)
+  debug_assert(sq_res_err(r_ended) && sq_res_text(r_ended).contains("no active turn"), "ended turn refused: " + sq_res_text(r_ended))
+
+  // 6. Dropped native edit index (entries_edits) is refused without scanning unindexed edits.
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,started_at) VALUES('turn-2','worker-sq','input',1021)").is_ok(), "start turn-2")
+  let p_q2 = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str(to)), ("text", base_codec::json_str("Final ask?"))]), true, 1022L)
+  debug_assert(!sq_res_err(p_q2), "post q2 ok")
+  let q2_ts = match db.first("SELECT ts FROM entries WHERE thread=1 AND text='Final ask?'", []) { Ok(Some(r)) => text_column(r, "ts"); _ => panic("q2 ts") }
+  debug_assert(writer.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop entries_edits")
+  let r_drop = post_state_at(db, owner, key, base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("perm")), ("about", base_codec::json_str(q2_ts))]), false, 1023L)
+  debug_assert(sq_res_err(r_drop), "dropped entries_edits refused rather than scanning: " + sq_res_text(r_drop))
+
+  writer.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(state-question-reader): opening fold edit with explicit about enforces answered-during-edit and preserves edit without hanging turn" {
+  let dir = station_sys::tmpdir() + "/sq-fold-edit-" + host_shim::wall_ms().to_string() + "-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_mode(dir, 448) is Ok, "mkdir")
+  let path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(path, now_ms=1000L) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let key = "worker-fold"
+  let to = "C123/1700.1"
+
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('worker-fold','slack:1','all','claude','cc','" + dir + "','tok-f',1,1000,1000);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'slack:1','C123','1700.1','FoldSQ',1000,'worker-fold');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'worker-fold','slack:1',1000);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1700.1','agent','worker-fold','Opening',1001);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','1700.2','agent','worker-fold','Explicit question?',1002);" +
+      "INSERT INTO turns(id,session_key,kind,started_at) VALUES('turn-f1','worker-fold','input',1001);",
+    ).is_ok(),
+    "seed fold session",
+  )
+
+  let dummy_box = wt_test_owner(dir).box
+  let dummy_ch : Channel[host_http::Reply] = Channel::new(1)
+  let dummy_pending = host_http::Pending::waiting(dummy_ch)
+  let empty_files : Array[String] = []
+  let make_job = fn(turn_id : String, text : String, about : Option[String]) -> ConnectPostJob {
+    ConnectPostJob::{
+      stop: host_runtime::CancelToken::new(),
+      plane: None,
+      stands: None,
+      drive_state: None,
+      data: dir,
+      box: dummy_box,
+      comma_bridge: host_connects::CommaBridge::new(),
+      group_bridge: host_connects::GroupBridge::new(),
+      session: key,
+      connect_id: "slack:1",
+      want_ws: "",
+      home_ws: "",
+      is_slack: true,
+      is_comma: false,
+      is_group: false,
+      is_weixin: false,
+      is_plugin: false,
+      session_workspace: dir,
+      channel: "C123",
+      reply_ts_opt: Some("1700.1"),
+      explicit_reply_to: None,
+      edit_ts_opt: None,
+      can_fold_opening: false,
+      existing_tid: 1L,
+      to: to,
+      text: text,
+      files: empty_files.to_imm(),
+      card_raw: None,
+      slack_card_raw: None,
+      kind: "need_human",
+      state: "block",
+      why: "permission",
+      about: about,
+      turn_id: turn_id,
+      identity: "{}",
+      is_progress: false,
+      args_str: "{}",
+      signin: None,
+      rid: "1",
+      done: dummy_pending,
+    }
+  }
+
+  // 1. Opening fold edit (`edit_opening_in_tx` + shared `connect_post_record_turn_state_in_tx`) with explicit `about`:
+  //    when no reply arrived, `turns.about_n/about_ts` points to explicit `about` (n=2, ts='1700.2'), NOT opening (n=1, ts='1700.1').
+  let job_ok = make_job("turn-f1", "Edited opening", Some("1700.2"))
+  let res_ok = match db.tx(fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+    let orig_n = match edit_opening_in_tx(t, 1L, "1700.1", "Opening\nEdited opening", None, 1003L)? {
+      Some(n) => n
+      None => return Err(reject("opening missing"))
+    }
+    connect_post_record_turn_state_in_tx(t, job_ok, base_codec::json_obj([]), 1L, orig_n, "1700.1", to, false)
+  }) {
+    Ok(c) => c.text
+    Err(e) => panic("opening fold happy path: " + e.message)
+  }
+  debug_assert(res_ok == "Posted to C123/1700.1, and recorded state need_human.", "opening fold happy reply: " + res_ok)
+  let t1_ok = match db.first("SELECT declared, about_n, about_ts FROM turns WHERE id='turn-f1'", []) { Ok(Some(r)) => r; _ => panic("missing turn-f1") }
+  debug_assert(text_column(t1_ok, "declared") == "block" && int_column(t1_ok, "about_n") == 2L && text_column(t1_ok, "about_ts") == "1700.2", "opening fold preserves explicit about=1700.2 (n=2)")
+
+  // 2. Person replies while opening edit is in flight -> edit is preserved in entries, turn-f2 stays undeclared, reply says "state was not recorded".
+  debug_assert(db.exec("UPDATE turns SET ended_at=1004, outcome='completed' WHERE id='turn-f1'; INSERT INTO turns(id,session_key,kind,started_at) VALUES('turn-f2','worker-fold','input',1005);").is_ok(), "turn-f2")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,4,'message','1700.4','person','lin@example.com','yes',1006); INSERT INTO deliveries(session,thread,n) VALUES('worker-fold',1,4);").is_ok(), "person replies during opening edit")
+  let job_ans = make_job("turn-f2", "Edited while answered", Some("1700.2"))
+  let (res_ans, ans_pseq) = match db.tx(fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+    let orig_n = match edit_opening_in_tx(t, 1L, "1700.1", "Opening\nEdited while answered", None, 1007L)? {
+      Some(n) => n
+      None => return Err(reject("opening missing"))
+    }
+    connect_post_record_turn_state_in_tx(t, job_ans, base_codec::json_obj([]), 1L, orig_n, "1700.1", to, false)
+  }) {
+    Ok(c) => (c.text, c.progress_seq)
+    Err(e) => panic("opening fold answered race: " + e.message)
+  }
+  debug_assert(ans_pseq > 0L, "answered-during-send post still advances progress_seq")
+  debug_assert(res_ans.contains("Posted to C123/1700.1") && res_ans.contains("state was not recorded") && res_ans.contains("no longer pending"), "opening fold answered reply: " + res_ans)
+  let edited = match db.first("SELECT text FROM merged WHERE thread=1 AND n=1", []) { Ok(Some(r)) => text_column(r, "text"); _ => "" }
+  debug_assert(edited.contains("Edited while answered"), "opening edit preserved in merged: " + edited)
+  let decl_f2 = match db.first("SELECT declared FROM turns WHERE id='turn-f2'", []) { Ok(Some(r)) => sql_db::row_val(r, "declared"); _ => base_codec::json_str("missing") }
+  debug_assert(decl_f2 is base_codec::Json::Null, "turn-f2 declared remains NULL when answered during opening edit")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(state-question-reader): PostProgress turn_id guard preserves newer turn progress_post and owes_state" {
+  let row : Map[String, base_codec::Json] = Map::new()
+  row.set("kind", base_codec::json_str("input"))
+  row.set("declared", base_codec::json_str("all_done"))
+  // When a newer turn has progress_post=true after an earlier all_done, it still owes state (nudge).
+  debug_assert(owes_state(row, true), "owes_state is true when progress_post is true")
+  debug_assert(!owes_state(row, false), "clearing progress_post would wrongly suppress nudge")
+  let owner = wt_test_owner("/tmp")
+  let steer_res : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let steer = match steer_res { Ok(b) => b; Err(e) => panic(e) }
+  let run_t2 = Running::{
+    progress_post: true, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "", steerable: true,
+    input: steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+    stop: host_runtime::CancelToken::new(), turn: "turn-2", thread_id: 1L, trigger_ts: "", opening: false,
+  }
+  owner.active.set("s-prog", run_t2)
+  // Stale PostProgress from turn-1 must NOT clear turn-2's progress_post.
+  apply_post_progress(owner, "s-prog", "turn-1", false)
+  let still_true = match owner.active.get("s-prog") { Some(r) => r.progress_post; None => false }
+  debug_assert(still_true, "turn-2 progress_post untouched by stale turn-1 callback")
+  // Matching turn-2 PostProgress DOES clear turn-2's progress_post.
+  apply_post_progress(owner, "s-prog", "turn-2", false)
+  let cleared = match owner.active.get("s-prog") { Some(r) => !r.progress_post; None => false }
+  debug_assert(cleared, "matching turn-2 PostProgress updates progress_post")
+}
+
+test "parity(state-question-reader): deferred opening-fold claim survives invalid post and destination re-check blocks left/archived threads" {
+  let dir = station_sys::tmpdir() + "/sq-dest-fold-" + host_shim::wall_ms().to_string() + "-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_mode(dir, 448) is Ok, "mkdir")
+  let path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(path, now_ms=1000L) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let key = "worker-df"
+  let to = "C123/1700.1"
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('worker-df','slack:1','all','claude','cc','" + dir + "','tok-df',1,1000,1000);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'slack:1','C123','1700.1','DestSQ',1000,'worker-df');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'worker-df','slack:1',1000);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1700.1','agent','worker-df','Opening',1001);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','1700.2','agent','worker-df','Question?',1002);" +
+      "INSERT INTO turns(id,session_key,kind,started_at) VALUES('turn-df1','worker-df','input',1001);",
+    ).is_ok(),
+    "seed df session",
+  )
+
+  // 1. Opening fold claim is NOT consumed when pre-send check rejects invalid about.
+  register_relay_opening(1L, key, "1700.1", "Opening", "")
+  let dummy_box = wt_test_owner(dir).box
+  let dummy_ch : Channel[host_http::Reply] = Channel::new(1)
+  let empty_files : Array[String] = []
+  let bad_job = ConnectPostJob::{
+    stop: host_runtime::CancelToken::new(), plane: None, stands: None, drive_state: None, data: dir, box: dummy_box,
+    comma_bridge: host_connects::CommaBridge::new(), group_bridge: host_connects::GroupBridge::new(),
+    session: key, connect_id: "slack:1", want_ws: "", home_ws: "",
+    is_slack: true, is_comma: false, is_group: false, is_weixin: false, is_plugin: false,
+    session_workspace: dir, channel: "C123", reply_ts_opt: Some("1700.1"), explicit_reply_to: None, edit_ts_opt: None,
+    can_fold_opening: true, existing_tid: 1L, to: to, text: "bad", files: empty_files.to_imm(),
+    card_raw: None, slack_card_raw: None, kind: "need_human", state: "block", why: "perm", about: Some("missing"),
+    turn_id: "turn-df1", identity: "{}", is_progress: false, args_str: "{}", signin: None,
+    rid: "1", done: host_http::Pending::waiting(dummy_ch),
+  }
+  debug_assert(connect_post_check_about_off_actor(bad_job).is_err(), "invalid about refused off-actor")
+  // Opening fold claim MUST still be available for the next valid post!
+  let valid_job = ConnectPostJob::{ ..bad_job, about: Some("1700.2"), text: "valid" }
+  debug_assert(connect_post_check_about_off_actor(valid_job).is_ok(), "valid about passes")
+  debug_assert(claim_relay_opening(1L, key).is_some(), "opening-fold claim preserved after rejected post")
+
+  // 2. Destination re-check blocks outbound post if session left thread or thread was manually archived during prep.
+  debug_assert(db.exec("UPDATE threads SET hidden_at=1005, hidden_by='manual' WHERE id=1").is_ok(), "manually archive thread 1")
+  match connect_post_check_about_off_actor(valid_job) {
+    Err(e) => debug_assert(e == "unknown chat", "manually archived thread rejected: " + e)
+    Ok(_) => panic("manually archived thread must be rejected before platform call")
+  }
+  debug_assert(db.exec("UPDATE threads SET hidden_at=NULL, hidden_by=NULL WHERE id=1; UPDATE thread_sessions SET left_at=1006 WHERE thread=1 AND session='worker-df'").is_ok(), "session leaves thread 1")
+  match connect_post_check_about_off_actor(valid_job) {
+    Err(e) => debug_assert(e == "unknown chat", "left thread rejected: " + e)
+    Ok(_) => panic("left thread must be rejected before platform call")
+  }
+  // 3. Connect changed A -> B on the same active (thread, session) must be rejected before platform call (0 calls to old connect).
+  debug_assert(db.exec("UPDATE thread_sessions SET left_at=NULL, connect='slack:2' WHERE thread=1 AND session='worker-df'").is_ok(), "rebind connect A->B")
+  match connect_post_check_about_off_actor(valid_job) {
+    Err(e) => debug_assert(e == "unknown chat", "connect A->B change rejected: " + e)
+    Ok(_) => panic("connect A->B change must be rejected before platform call")
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(state-question-reader): expired waiting timer does not clobber committed all_done and late waiting callback does not re-arm" {
+  let dir = "/tmp/sq-timer-race-" + clock_monotonic_us().to_string()
+  let _ = (station_jobs::sys_fs().mkdir_p)(dir)
+  let db_path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let db2 = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let key = "chat:sq-timer-race"
+  debug_assert(db2.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w','tok',1,1,1,'ws1')", [base_codec::json_str(key)]).is_ok(), "session")
+  debug_assert(db2.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','C1','100.1',?1,1)", [base_codec::json_str(key)]).is_ok(), "thread")
+  debug_assert(db2.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'ember',1)", [base_codec::json_str(key)]).is_ok(), "ts")
+  debug_assert(db2.run("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('turn-race',?1,1,'input',1000)", [base_codec::json_str(key)]).is_ok(), "turn")
+
+  let owner = wt_test_owner(dir)
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set(key, Running::{
+    progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "", steerable: true,
+    input: steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+    stop: host_runtime::CancelToken::new(), turn: "turn-race", thread_id: 1L, trigger_ts: "", opening: false,
+  })
+
+  // 1. Consecutive waiting(5s) -> waiting(600s) on the same turn across two WAL connections:
+  //    old 5s timer expires BEFORE StateWriteDone(seq=2) reaches actor; 600s wait stays intact & fires once at 600s.
+  let w5 = base_codec::json_obj([("kind", base_codec::json_str("waiting")), ("for", base_codec::json_str("step1")), ("seconds", base_codec::json_int(5))])
+  let _ = post_state_at(db, owner, key, w5, false, 1000L, now_mono_ms=1000L)
+  let w600 = base_codec::json_obj([("kind", base_codec::json_str("waiting")), ("for", base_codec::json_str("step2")), ("seconds", base_codec::json_int(600))])
+  let seq2_box : Array[Int64] = []
+  debug_assert(post_state_core(db2, None, dir, key, w600, false, 2000L, now_mono_ms=-1L, try_now=false, expected_turn="turn-race", allow_sync_prep=false, out_seq=Some(seq2_box)).is_ok(), "conn2 commits waiting(600s)")
+  let seq2 = seq2_box[0]
+  debug_assert(seq2 == 2L, "second waiting advances state_seq to 2: " + seq2.to_string())
+  debug_assert(poll_mid_turn_waits(db, owner, 7000L) == 0, "expired 5s timer must NOT clobber newer 600s wait")
+  debug_assert(!(steer.try_recv() is Ok(Some(_))), "no stale 5s steer delivered")
+  let row_after_5s = match db.first("SELECT declared, wait_seconds, state_seq FROM turns WHERE id='turn-race'", []) { Ok(Some(r)) => r; _ => panic("turn row") }
+  debug_assert(text_column(row_after_5s, "declared") == "waiting", "declared stays waiting")
+  debug_assert(match sql_db::row_val(row_after_5s, "wait_seconds") { Num(d, _) => d.to_int64() == 600L; _ => false }, "wait_seconds stays 600")
+  // Now StateWriteDone(seq=2) arrives; stale seq=1 waiting or all_done callbacks must NOT overwrite or cancel seq=2.
+  apply_state_write_post_commit(owner, key, "turn-race", "waiting", 600L, false, 7000L, true, false, decl_seq=seq2, db=Some(db))
+  apply_state_write_post_commit(owner, key, "turn-race", "waiting", 5L, false, 7000L, true, false, decl_seq=1L, db=Some(db))
+  apply_state_write_post_commit(owner, key, "turn-race", "all_done", 0L, false, 7000L, true, false, decl_seq=1L, db=Some(db))
+  debug_assert(poll_mid_turn_waits(db, owner, 606000L) == 0, "600s timer does not fire early")
+  debug_assert(poll_mid_turn_waits(db, owner, 608000L) == 1, "600s timer fires once at its own deadline")
+  match steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("600 seconds"), "steer carries 600s wait: " + msg)
+    _ => panic("expected 600s steer")
+  }
+  debug_assert(!(steer.try_recv() is Ok(Some(_))), "only one steer for 600s wait")
+
+  // 2. Timer expiry under external BEGIN IMMEDIATE write lock with production 5000ms busy_timeout:
+  //    try_now_db returns immediately (<1s, never blocking 5s), backs off 50ms, and steers once after COMMIT.
+  let _ = post_state_at(db, owner, key, w5, false, 700000L, now_mono_ms=700000L)
+  debug_assert(db2.exec("BEGIN IMMEDIATE").is_ok(), "writer acquires lock at expiry")
+  let t0_us = clock_monotonic_us()
+  debug_assert(poll_mid_turn_waits(db, owner, 706000L) == 0, "SQLITE_BUSY defers expiry without dropping timer")
+  debug_assert((clock_monotonic_us() - t0_us) < 1000000L, "poll_mid_turn_waits must NOT block for 5000ms busy_timeout")
+  debug_assert(!(steer.try_recv() is Ok(Some(_))), "no steer while busy")
+  debug_assert(db2.exec("COMMIT").is_ok(), "writer releases lock")
+  debug_assert(poll_mid_turn_waits(db, owner, 706049L) == 0, "50ms backoff lower bound holds after lock release (49ms must not fire)")
+  debug_assert(!(steer.try_recv() is Ok(Some(_))), "no steer at +49ms")
+  debug_assert(poll_mid_turn_waits(db, owner, 706050L) == 1, "preserved timer fires once at exact +50ms after lock release")
+  debug_assert(steer.try_recv() is Ok(Some(_)), "steer delivered after lock release")
+  let decl_cleared = match db.first("SELECT COALESCE(declared,'') AS d FROM turns WHERE id='turn-race'", []) { Ok(Some(r)) => text_column(r, "d"); _ => "err" }
+  debug_assert(decl_cleared == "", "declared cleared after retry expiry: " + decl_cleared)
+
+  // 3. Committed all_done before StateWriteDone + controlled multi-attempt SQLITE_BUSY retry via private StateWriteRetryJob::run_with_clock.
+  let _ = post_state_at(db, owner, key, w5, false, 800000L, now_mono_ms=800000L)
+  debug_assert(db2.exec("BEGIN IMMEDIATE").is_ok(), "writer locks for multi-attempt retry")
+  let busy_hits = AtomicInt::new(0)
+  let reply_ch : Channel[host_http::Reply] = Channel::new(1)
+  let retry_job = StateWriteRetryJob::{
+    stop: host_runtime::CancelToken::new(),
+    data: dir,
+    session: key,
+    turn_id: "turn-race",
+    post: false,
+    args_str: base_codec::json_stringify(base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("retried"))])),
+    rid: "99",
+    box: owner.box,
+    done: host_http::Pending::waiting(reply_ch),
+    busy_wait_ms: 1,
+    deadline_ms: 5000L,
+    on_busy: Some(fn() -> Unit {
+      if busy_hits.fetch_add(1) == 0 {
+        let _ = db2.exec("COMMIT")
+      }
+    }),
+  }
+  retry_job.run_with_clock(fn() -> Int64 { clock_monotonic_us() / 1000L })
+  debug_assert(busy_hits.load() == 1, "attempt 1 hit SQLITE_BUSY, attempt 2 succeeded")
+  // Reply is withheld until the actor processes StateWriteDone (causal ordering before MID_TURN_WAITS / progress_post).
+  debug_assert(!(reply_ch.try_recv() is Ok(Some(_))), "retry reply must wait for actor StateWriteDone")
+  // Timer expires in the window between worker commit and StateWriteDone: must not clobber all_done.
+  debug_assert(poll_mid_turn_waits(db, owner, 806000L) == 0, "expired waiting timer must not steer after all_done committed")
+  // Drain the actor mailbox entry as actor.pion::run does: apply post-commit then deliver reply.
+  match owner.box.receive() {
+    Some(Request::StateWriteDone(k, tid, kd, ws, iw, sp, dseq, pseq, Some((done, rep_out)))) => {
+      apply_state_write_post_commit(owner, k, tid, kd, ws, iw, 806000L, sp, kd == "", decl_seq=dseq, progress_seq=pseq, db=Some(db))
+      let _ = done.send(rep_out)
+    }
+    _ => panic("expected StateWriteDone with pending reply on actor mailbox")
+  }
+  let rep = match reply_ch.recv_timeout(1000L) { Ok(Some(r)) => r; _ => panic("missing retry reply") }
+  debug_assert(!rep.body.contains("isError") && rep.body.contains("Recorded state all_done."), "retry committed all_done: " + rep.body)
+  let decl_final = match db.first("SELECT declared FROM turns WHERE id='turn-race'", []) { Ok(Some(r)) => text_column(r, "declared"); _ => "" }
+  debug_assert(decl_final == "all_done", "declared stays all_done: " + decl_final)
+  // Late StateWriteDone(waiting) must not re-arm timer after all_done.
+  apply_state_write_post_commit(owner, key, "turn-race", "waiting", 60L, false, 806000L, true, false, decl_seq=seq2, db=Some(db))
+  debug_assert(poll_mid_turn_waits(db, owner, 870000L) == 0, "late StateWriteDone(waiting) must not re-arm timer")
+
+  // 4. Plain internal & external progress posts bump progress_seq ONLY (NOT state_seq),
+  //    so an active waiting timer + delayed waiting callback still fires once; and progress_seq
+  //    prevents stale all_done, stale answered/partial-weixin progress, or empty-turn callbacks from clobbering progress_post.
+  let _ = post_state_at(db, owner, key, w5, false, 900000L, now_mono_ms=900000L)
+  let seq_before = match db.first("SELECT state_seq, progress_seq FROM turns WHERE id='turn-race'", []) { Ok(Some(r)) => (int_column(r, "state_seq"), int_column(r, "progress_seq")); _ => (0L, 0L) }
+  let _ = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str("C1/100.1")), ("text", base_codec::json_str("internal progress"))]), true, 901000L, now_mono_ms=901000L)
+  let ext_pseq = match db2.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] { bump_turn_progress_seq_in_tx(t, "turn-race") }) { Ok(v) => v; Err(e) => panic(e.message) }
+  let seq_after = match db.first("SELECT state_seq, progress_seq FROM turns WHERE id='turn-race'", []) { Ok(Some(r)) => (int_column(r, "state_seq"), int_column(r, "progress_seq")); _ => (0L, 0L) }
+  debug_assert(seq_after.0 == seq_before.0 && seq_after.1 == ext_pseq && ext_pseq > seq_before.1, "plain posts preserve state_seq & advance progress_seq")
+  // Delayed StateWriteDone(waiting) arriving AFTER plain progress posts must still arm & keep progress_post=true.
+  apply_state_write_post_commit(owner, key, "turn-race", "waiting", 5L, false, 900000L, true, false, decl_seq=seq_before.0, progress_seq=seq_before.1, db=Some(db))
+  debug_assert(match owner.active.get(key) { Some(r) => r.progress_post; None => false }, "delayed waiting callback keeps newer progress_post=true")
+  debug_assert(poll_mid_turn_waits(db, owner, 906000L) == 1 && steer.try_recv() is Ok(Some(_)), "waiting timer fires once despite intervening plain posts")
+  // Newer all_done clears progress_post; delayed progress callback (answered/partial weixin) & empty turn_id must NOT flip it back to true.
+  apply_state_write_post_commit(owner, key, "turn-race", "all_done", 0L, false, 907000L, true, false, decl_seq=99L, progress_seq=ext_pseq + 1L, db=Some(db))
+  apply_state_write_post_commit(owner, key, "turn-race", "", 0L, false, 907000L, true, true, decl_seq=0L, progress_seq=ext_pseq, db=Some(db))
+  apply_state_write_post_commit(owner, key, "", "", 0L, false, 907000L, true, true, decl_seq=0L, progress_seq=999L, db=Some(db))
+  debug_assert(match owner.active.get(key) { Some(r) => !r.progress_post; None => false }, "stale progress & empty-turn callbacks must NOT flip progress_post to true")
+
+  db.close()
+  db2.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(v13-turn-seq): legacy v13 turns without state_seq/progress_seq auto-migrate across post, retry, connect, and waiting restore" {
+  let dir = "/tmp/sq-legacy-v13-tseq-" + clock_monotonic_us().to_string()
+  let _ = (station_jobs::sys_fs().mkdir_p)(dir)
+  let db_path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let key = "chat:sq-legacy-v13"
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w','tok',1,1,1,'ws1')", [base_codec::json_str(key)]).is_ok(), "session")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','100.1',?1,1)", [base_codec::json_str(key)]).is_ok(), "chat thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'ember',1)", [base_codec::json_str(key)]).is_ok(), "chat ts")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(2,'slack','C123','200.1',?1,1)", [base_codec::json_str(key)]).is_ok(), "slack thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,?1,'slack:1',1)", [base_codec::json_str(key)]).is_ok(), "slack ts")
+
+  let reset_legacy_turns = fn(turn_id : String, declared_sql : String) -> Unit {
+    let sql =
+    "PRAGMA foreign_keys = OFF;" +
+    "DROP TABLE IF EXISTS turns;" +
+    "CREATE TABLE turns (" +
+    "id TEXT PRIMARY KEY, session_key TEXT NOT NULL, kind TEXT NOT NULL, started_at INTEGER NOT NULL," +
+    "ended_at INTEGER, outcome TEXT, detail TEXT, declared TEXT, wait_seconds INTEGER, wait_for TEXT," +
+    "need TEXT, about_thread INTEGER, about_n INTEGER, about_ts TEXT, wait_watch INTEGER," +
+    "profile TEXT, person TEXT, thread INTEGER);" +
+    "INSERT INTO turns(id,session_key,thread,kind,started_at,declared) VALUES('" + turn_id + "','" + key + "',1,'input',1000," + declared_sql + ");" +
+    "PRAGMA foreign_keys = ON;"
+    debug_assert(db.exec(sql).is_ok(), "reset legacy turns without state_seq/progress_seq")
+  }
+
+  let owner = wt_test_owner(dir)
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set(key, Running::{
+    progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "", steerable: true,
+    input: steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+    stop: host_runtime::CancelToken::new(), turn: "turn-legacy-wait", thread_id: 1L, trigger_ts: "", opening: false,
+  })
+
+  // 1. restore_mid_turn_waits on legacy turns (missing state_seq) must NOT silently drop the timer.
+  reset_legacy_turns("turn-legacy-wait", "'waiting'")
+  let handed : Map[String, (String, Int64, Int64, Int64)] = Map::new()
+  handed.set(key, ("turn-legacy-wait", 5000L, 5L, 0L))
+  restore_mid_turn_waits(db, owner, handed, 10000L)
+  debug_assert(poll_mid_turn_waits(db, owner, 16000L) == 1, "restored waiting timer fires on legacy v13 turns")
+  debug_assert(steer.try_recv() is Ok(Some(_)), "steer delivered from restored legacy waiting timer")
+  let decl_cleared = match db.first("SELECT COALESCE(declared,'') AS d FROM turns WHERE id='turn-legacy-wait'", []) { Ok(Some(r)) => text_column(r, "d"); _ => "err" }
+  debug_assert(decl_cleared == "", "declared cleared on legacy v13 turns: " + decl_cleared)
+
+  // 2. Non-blocking actor path (`allow_sync_prep=false`) yields PENDING_PREP:ENSURE_TURN_SEQ_COLS
+  //    and off-actor StateWriteRetryJob migrates & commits cleanly.
+  reset_legacy_turns("turn-legacy-retry", "NULL")
+  let post_done_args = base_codec::json_obj([
+    ("to", base_codec::json_str("CHAT/100.1")),
+    ("text", base_codec::json_str("retry ok")),
+    ("kind", base_codec::json_str("all_done")),
+    ("done", base_codec::json_str("done via retry")),
+  ])
+  let fast_res = post_state_core(db, Some(owner), dir, key, post_done_args, true, 20000L, now_mono_ms=20000L, try_now=true, expected_turn="turn-legacy-retry", allow_sync_prep=false)
+  debug_assert(match fast_res { Err(w) => w == "PENDING_PREP:ENSURE_TURN_SEQ_COLS"; _ => false }, "actor fast-path yields PENDING_PREP:ENSURE_TURN_SEQ_COLS")
+  let reply_ch : Channel[host_http::Reply] = Channel::new(1)
+  let retry_job = StateWriteRetryJob::{
+    stop: host_runtime::CancelToken::new(),
+    data: dir,
+    session: key,
+    turn_id: "turn-legacy-retry",
+    post: true,
+    args_str: base_codec::json_stringify(post_done_args),
+    rid: "42",
+    box: owner.box,
+    done: host_http::Pending::waiting(reply_ch),
+    busy_wait_ms: 5000,
+    deadline_ms: 5000L,
+    on_busy: None,
+  }
+  retry_job.run_with_clock(fn() -> Int64 { clock_monotonic_us() / 1000L })
+  debug_assert(!(reply_ch.try_recv() is Ok(Some(_))), "legacy retry reply waits for actor StateWriteDone")
+  match owner.box.receive() {
+    Some(Request::StateWriteDone(k, tid, kd, ws, iw, sp, dseq, pseq, Some((done, rep_out)))) => {
+      apply_state_write_post_commit(owner, k, tid, kd, ws, iw, 20000L, sp, kd == "", decl_seq=dseq, progress_seq=pseq, db=Some(db))
+      let _ = done.send(rep_out)
+    }
+    _ => panic("expected StateWriteDone with pending reply on actor mailbox (legacy)")
+  }
+  let rep = match reply_ch.recv_timeout(1000L) { Ok(Some(r)) => r; _ => panic("missing retry reply") }
+  debug_assert(!rep.body.contains("isError") && rep.body.contains("recorded state all_done"), "StateWriteRetryJob migrated & committed: " + rep.body)
+  let seq_row = match db.first("SELECT declared, state_seq, progress_seq FROM turns WHERE id='turn-legacy-retry'", []) { Ok(Some(r)) => r; _ => panic("turn-legacy-retry missing") }
+  debug_assert(text_column(seq_row, "declared") == "all_done" && int_column(seq_row, "state_seq") == 1L && int_column(seq_row, "progress_seq") == 1L, "retry wrote declared + seq=1")
+
+  // 2b. Stopping-path boundaries for StateWriteRetryJob causal reply:
+  //     (i) queued StateWriteDone drained by refuse_stopping delivers the committed reply;
+  //     (ii) stopped mailbox (box.send == false) falls back to direct done.send immediately.
+  {
+    let stop_ch1 : Channel[host_http::Reply] = Channel::new(1)
+    let queued = Request::StateWriteDone(key, "turn-legacy-retry", "all_done", 0L, false, true, 1L, 1L, Some((host_http::Pending::waiting(stop_ch1), reply(200, "{\"ok\":1}"))))
+    refuse_stopping(queued)
+    let r1 = match stop_ch1.recv_timeout(1000L) { Ok(Some(r)) => r; _ => panic("refuse_stopping must deliver queued StateWriteDone reply") }
+    debug_assert(r1.status == 200 && r1.body == "{\"ok\":1}", "refuse_stopping preserved committed reply: " + r1.body)
+
+    let stopped_box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+    let stopped_box = match stopped_box_res { Ok(b) => b; Err(e) => panic(e) }
+    stopped_box.stop()
+    let stop_ch2 : Channel[host_http::Reply] = Channel::new(1)
+    let stopped_job = StateWriteRetryJob::{
+      stop: host_runtime::CancelToken::new(),
+      data: dir,
+      session: key,
+      turn_id: "turn-legacy-retry",
+      post: false,
+      args_str: base_codec::json_stringify(base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("fallback"))])),
+      rid: "43",
+      box: stopped_box,
+      done: host_http::Pending::waiting(stop_ch2),
+      busy_wait_ms: 5000,
+      deadline_ms: 5000L,
+      on_busy: None,
+    }
+    stopped_job.run_with_clock(fn() -> Int64 { clock_monotonic_us() / 1000L })
+    let r2 = match stop_ch2.recv_timeout(1000L) { Ok(Some(r)) => r; _ => panic("stopped mailbox must fall back to direct reply") }
+    debug_assert(r2.status == 200 && !r2.body.contains("isError"), "stopped-mailbox fallback delivered committed reply: " + r2.body)
+  }
+
+  // 3. Synchronous post_state_at (`allow_sync_prep=true`) auto-migrates and commits in a single call.
+  reset_legacy_turns("turn-legacy-sync", "NULL")
+  let sync_res = post_state_at(db, owner, key, post_done_args, true, 30000L, now_mono_ms=30000L)
+  debug_assert(!(prop(sync_res, "isError") is Bool(true)), "post_state_at auto-migrated legacy turns")
+  let sync_row = match db.first("SELECT declared, state_seq, progress_seq FROM turns WHERE id='turn-legacy-sync'", []) { Ok(Some(r)) => r; _ => panic("turn-legacy-sync missing") }
+  debug_assert(text_column(sync_row, "declared") == "all_done" && int_column(sync_row, "state_seq") == 1L && int_column(sync_row, "progress_seq") == 1L, "post_state_at wrote declared + seq=1")
+
+  // 4. External connect commit (`with_turn_seq_tx` + `connect_post_commit_in_tx`) rolls back cleanly,
+  //    auto-migrates, and commits exactly 1 entry row (zero duplicates).
+  reset_legacy_turns("turn-legacy-ext", "NULL")
+  let dummy_ch : Channel[host_http::Reply] = Channel::new(1)
+  let empty_files : Array[String] = []
+  let ext_job = ConnectPostJob::{
+    stop: host_runtime::CancelToken::new(),
+    plane: None,
+    stands: None,
+    drive_state: None,
+    data: dir,
+    box: owner.box,
+    comma_bridge: host_connects::CommaBridge::new(),
+    group_bridge: host_connects::GroupBridge::new(),
+    session: key,
+    connect_id: "slack:1",
+    want_ws: "",
+    home_ws: "",
+    is_slack: true,
+    is_comma: false,
+    is_group: false,
+    is_weixin: false,
+    is_plugin: false,
+    session_workspace: dir,
+    channel: "C123",
+    reply_ts_opt: Some("200.1"),
+    explicit_reply_to: None,
+    edit_ts_opt: None,
+    can_fold_opening: false,
+    existing_tid: 2L,
+    to: "C123/200.1",
+    text: "ext legacy ok",
+    files: empty_files.to_imm(),
+    card_raw: None,
+    slack_card_raw: None,
+    kind: "all_done",
+    state: "all_done",
+    why: "ext done",
+    about: None,
+    turn_id: "turn-legacy-ext",
+    identity: "{}",
+    is_progress: false,
+    args_str: "{}",
+    signin: None,
+    rid: "43",
+    done: host_http::Pending::waiting(dummy_ch),
+  }
+  let ext_committed = match with_turn_seq_tx(db, fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+    connect_post_commit_in_tx(t, ext_job, base_codec::json_obj([]), "200.2", None, 40000L)
+  }) {
+    Ok(c) => c
+    Err(e) => panic("with_turn_seq_tx failed: " + e.message)
+  }
+  debug_assert(ext_committed.state_recorded && ext_committed.decl_seq == 1L && ext_committed.progress_seq == 1L, "external commit recorded state + seq=1")
+  let ext_cnt = match db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=2 AND text='ext legacy ok'", []) { Ok(Some(r)) => int_column(r, "n"); _ => -1L }
+  debug_assert(ext_cnt == 1L, "external commit rolled back before retry and inserted exactly 1 entry: " + ext_cnt.to_string())
+
+  // 5. External chat_post(waiting) causal reply ordering: `notify_connect_post_committed` withholds
+  //    HTTP 200 until the actor processes `StateWriteDone` and arms `MID_TURN_WAITS`, and falls back
+  //    to direct reply when the actor mailbox is stopped.
+  {
+    debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at,declared,wait_seconds,state_seq) VALUES('turn-ext-wait','" + key + "',2,'input',50000,'waiting',60,1)").is_ok(), "seed turn-ext-wait")
+    let ext_steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+    let ext_steer = match ext_steer_r { Ok(m) => m; Err(e) => panic(e) }
+    owner.active.set(key, Running::{
+      progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "", steerable: true,
+      input: ext_steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+      stop: host_runtime::CancelToken::new(), turn: "turn-ext-wait", thread_id: 2L, trigger_ts: "", opening: false,
+    })
+    let ext_wait_ch : Channel[host_http::Reply] = Channel::new(1)
+    let ext_wait_job = ConnectPostJob::{
+      ..ext_job,
+      kind: "waiting",
+      state: "waiting",
+      turn_id: "turn-ext-wait",
+      args_str: "{\"kind\":\"waiting\",\"seconds\":60}",
+      done: host_http::Pending::waiting(ext_wait_ch),
+    }
+    let ext_wait_committed = ConnectPostCommitted::{
+      text: "Posted to C123/200.1; recorded state waiting.",
+      state_recorded: true,
+      decl_seq: 1L,
+      progress_seq: 1L,
+    }
+    let ext_rep = reply(200, "{\"ok\":\"ext-wait\"}")
+    notify_connect_post_committed(ext_wait_job, ext_wait_committed, done_rep=Some((ext_wait_job.done, ext_rep)))
+    // While actor has not yet drained `StateWriteDone`, HTTP 200 must stay withheld.
+    debug_assert(!(ext_wait_ch.try_recv() is Ok(Some(_))), "external chat_post(waiting) must withhold HTTP 200 until actor processes StateWriteDone")
+    match owner.box.receive() {
+      Some(Request::StateWriteDone(k, tid, kd, ws, iw, sp, dseq, pseq, Some((done, rep_out)))) => {
+        apply_state_write_post_commit(owner, k, tid, kd, ws, iw, 500000L, sp, kd == "", decl_seq=dseq, progress_seq=pseq, db=Some(db))
+        let _ = done.send(rep_out)
+      }
+      _ => panic("expected StateWriteDone with pending reply for external chat_post(waiting)")
+    }
+    let got_ext = match ext_wait_ch.recv_timeout(1000L) { Ok(Some(r)) => r; _ => panic("missing external chat_post(waiting) reply") }
+    debug_assert(got_ext.status == 200 && got_ext.body == "{\"ok\":\"ext-wait\"}", "external chat_post(waiting) delivered reply after post-commit: " + got_ext.body)
+    debug_assert(poll_mid_turn_waits(db, owner, 559000L) == 0, "external chat_post(waiting) must not steer at 59s")
+    debug_assert(poll_mid_turn_waits(db, owner, 561000L) == 1 && ext_steer.try_recv() is Ok(Some(_)), "external chat_post(waiting) steers once at 61s")
+
+    // Stopped mailbox fallback on external chat_post(waiting).
+    let ext_stopped_box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
+    let ext_stopped_box = match ext_stopped_box_r { Ok(b) => b; Err(e) => panic(e) }
+    ext_stopped_box.stop()
+    let ext_fb_ch : Channel[host_http::Reply] = Channel::new(1)
+    let ext_fb_job = ConnectPostJob::{ ..ext_wait_job, box: ext_stopped_box, done: host_http::Pending::waiting(ext_fb_ch) }
+    notify_connect_post_committed(ext_fb_job, ext_wait_committed, done_rep=Some((ext_fb_job.done, reply(200, "{\"ok\":\"ext-fb\"}"))))
+    let got_fb = match ext_fb_ch.recv_timeout(1000L) { Ok(Some(r)) => r; _ => panic("stopped mailbox must fall back to direct reply for external post") }
+    debug_assert(got_fb.status == 200 && got_fb.body == "{\"ok\":\"ext-fb\"}", "external stopped-mailbox fallback delivered reply: " + got_fb.body)
+  }
+
+  db.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

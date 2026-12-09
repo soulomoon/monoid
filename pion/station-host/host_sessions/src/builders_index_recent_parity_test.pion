@@ -1,0 +1,549 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_recent"
+import "sql_db"
+import "station_store"
+
+// Real-SQLite parity tests in host_sessions for:
+// - station/test/builders-index.test.ts (session-up-jobs, job-name-first incl. restart=1 /
+//   same=0 / INT64_MAX / 2^63 / 1e400, workspace-up-jobs, search-scope multi-batch walk +
+//   mid-run restart, session-list scope='search' short-circuit)
+// - station/test/builders-recent.test.ts (nested savepoint_err partial rollback, Int64 >2^53
+//   ordering, multi-scope stepping, concurrent writes, >64 connections scan_rowids=1, >64
+//   workspace fanout dispatch, mid-run restart)
+
+fn bir_tx(db : sql_db::Db, body : (sql_db::Db) -> Result[Unit, sql_db::SqlError]) -> Unit {
+  match db.tx_err(body, fn(e : sql_db::SqlError) -> sql_db::SqlError { e }) {
+    Ok(_) => ()
+    Err(e) => panic("bir_tx failed: " + e.message)
+  }
+}
+
+fn bir_exec(db : sql_db::Db, sql : String, label : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn bir_i64(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(row)) => match row.get("n") {
+      Some(Num(v, _)) => v.to_int64()
+      _ => panic("non-numeric n for: " + sql)
+    }
+    Ok(None) => 0L
+    Err(e) => panic("bir_i64 failed (" + sql + "): " + e.message)
+  }
+}
+
+fn bir_str(db : sql_db::Db, sql : String) -> String {
+  match db.first(sql, []) {
+    Ok(Some(row)) => match row.get("v") {
+      Some(Str(s)) => s
+      _ => ""
+    }
+    Ok(None) => ""
+    Err(e) => panic("bir_str failed (" + sql + "): " + e.message)
+  }
+}
+
+fn bir_bidir_except_zero(db : sql_db::Db, left_sql : String, right_sql : String, label : String) -> Unit {
+  let lr = bir_i64(db, "SELECT COUNT(*) AS n FROM (" + left_sql + " EXCEPT " + right_sql + ")")
+  let rl = bir_i64(db, "SELECT COUNT(*) AS n FROM (" + right_sql + " EXCEPT " + left_sql + ")")
+  debug_assert(lr == 0L && rl == 0L, label + ": EXCEPT mismatch lr=" + lr.to_string() + " rl=" + rl.to_string())
+}
+
+fn bir_err(e : builders_core::StepError) -> String {
+  builders_core::format_step_response("bir", Err(e))
+}
+
+test "p3br: builders-index: session-up-jobs, job-name-first (restart=1, same=0, INT64_MAX/2^63/1e400), workspace-up-jobs, and session-list short-circuit" {
+  // 1. session-up-jobs (650 jobs with rowid gaps + two-wing concurrent writes + bidirectional EXCEPT == 0)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bir_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<300 {
+        let st = if i % 3 == 0 { "exited" } else { "running" }
+        let port = if i % 6 == 0 { base_codec::json_int(8000 + i) } else { base_codec::json_null() }
+        match t.run(
+          "INSERT INTO jobs(id, token, session_key, state, port, name, command, cwd, started_at, log) VALUES (?1, ?1, 'long', ?2, ?3, '', '', '', ?4, '')",
+          [base_codec::json_str("long-" + i.to_string()), base_codec::json_str(st), port, base_codec::json_int(i)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    bir_exec(db, "DELETE FROM jobs WHERE rowid % 17 = 0;", "gaps")
+    bir_exec(
+      db,
+      "DROP TRIGGER IF EXISTS session_up_job_before_add; DROP TRIGGER IF EXISTS session_up_job_add; DROP TRIGGER IF EXISTS session_up_job_before_change; DROP TRIGGER IF EXISTS session_up_job_change; DROP TRIGGER IF EXISTS session_up_job_drop;" +
+      "DROP TABLE IF EXISTS session_up_job_rows; DROP TABLE IF EXISTS session_up_job_replaced; DROP TABLE IF EXISTS session_up_job_scopes; DROP TABLE IF EXISTS session_up_job_meta;",
+      "reset session_up_job tables",
+    )
+    debug_assert(station_store::install_session_up_jobs(db).is_ok(), "install_session_up_jobs")
+    let mut steps = 0
+    let mut done = false
+    while steps < 20 && !done {
+      if steps == 1 {
+        bir_exec(
+          db,
+          "DELETE FROM jobs WHERE id='long-1';" +
+          "INSERT INTO jobs(id, token, session_key, state, port, name, command, cwd, started_at, log) VALUES ('long-late', 'long-late', 'long', 'running', 9001, '', '', '', 999, '');",
+          "session-up-jobs two-wing writes",
+        )
+      }
+      done = match builders_index::session_up_jobs_step(db, "long", limit=64) { Ok(b) => b; Err(e) => panic(bir_err(e)) }
+      steps = steps + 1
+    }
+    debug_assert(done && steps >= 2, "session-up-jobs converged")
+    debug_assert(
+      bir_i64(db, "SELECT COUNT(*) AS n FROM session_up_job_scopes WHERE session='long' AND complete=1 AND last_rowid >= end_rowid") == 1L,
+      "session_up_job_scopes complete",
+    )
+    bir_bidir_except_zero(
+      db,
+      "SELECT session, job_rowid FROM session_up_job_rows WHERE session='long'",
+      "SELECT session_key, rowid FROM jobs WHERE session_key='long' AND (state='running' OR port IS NOT NULL)",
+      "session_up_job_rows",
+    )
+
+    // 2. job-name-first: restart=1 and same=0 guard
+    debug_assert(station_store::install_job_name_first(db).is_ok(), "install_job_name_first")
+    bir_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(10,'chat','CHAT','many','Many',1);", "thread")
+    bir_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<80 {
+        match t.run(
+          "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (10, ?1, 'ember', ?2)",
+          [base_codec::json_str("m-" + i.to_string()), base_codec::json_int(20 + i)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      match t.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (10, 'long', 'ember', 50)", []) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      Ok(())
+    })
+    bir_exec(db, "DELETE FROM job_name_first;", "clear job_name_first")
+    let mut jnf_done = false
+    for _ in 0..<20 {
+      if !jnf_done {
+        jnf_done = match builders_index::job_name_first_step(db, "long", 10L, limit=32) { Ok(b) => b; Err(e) => panic(bir_err(e)) }
+      }
+    }
+    debug_assert(jnf_done, "job_name_first converged")
+    debug_assert(
+      bir_str(db, "SELECT session AS v FROM thread_sessions WHERE rowid = (SELECT best FROM job_name_first WHERE owner='long')") == "m-0",
+      "initial earliest member m-0",
+    )
+
+    // restart=1 with earlier member 'aaa-earliest'
+    bir_exec(
+      db,
+      "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (10, 'aaa-earliest', 'ember', 1);" +
+      "UPDATE job_name_first SET restart = 1, ready = 0 WHERE owner = 'long';",
+      "restart=1 setup",
+    )
+    let mut r_done = false
+    for _ in 0..<20 {
+      if !r_done {
+        r_done = match builders_index::job_name_first_step(db, "long", 10L, limit=32) { Ok(b) => b; Err(e) => panic(bir_err(e)) }
+      }
+    }
+    debug_assert(r_done, "restart=1 converged")
+    debug_assert(
+      bir_i64(db, "SELECT COUNT(*) AS n FROM job_name_first WHERE owner='long' AND restart=0 AND ready=1") == 1L,
+      "restart=1 set restart=0, ready=1",
+    )
+    debug_assert(
+      bir_str(db, "SELECT session AS v FROM thread_sessions WHERE rowid = (SELECT best FROM job_name_first WHERE owner='long')") == "aaa-earliest",
+      "restart=1 updated best to aaa-earliest",
+    )
+
+    // same=0 with ready=0 must leave existing row untouched and NOT flip ready to 1
+    bir_exec(db, "UPDATE job_name_first SET ready = 0 WHERE owner = 'long';", "set ready=0")
+    let same0_done = match builders_index::job_name_first_step(db, "long", 1009L, limit=32) { Ok(b) => b; Err(e) => panic(bir_err(e)) }
+    debug_assert(same0_done, "same=0 completes immediately")
+    debug_assert(
+      bir_i64(db, "SELECT COUNT(*) AS n FROM job_name_first WHERE owner='long' AND ready=0 AND thread=10") == 1L,
+      "same=0 preserved existing row and ready=0",
+    )
+    db.close()
+  }
+
+  // 3. job_name_first Int64 upper-bound & overflow numbers (INT64_MAX, 2^63, 1e400) via session_up_jobs_dispatch
+  // All three saturate to INT64_MAX in double_to_i64_saturating; job_name_first binds thread via
+  // double (9.223372036854776e+18 -> SQLite REAL), so typeof(thread) == "real" and best == "" (0-diff with MB).
+  let raw_cases : Array[(String, String, String)] = [
+    ("9223372036854775807", "real", ""),
+    ("9223372036854775808", "real", ""),
+    ("1e400", "real", ""),
+  ]
+  for rc in raw_cases {
+    let (raw_num, want_ty, want_best) = rc
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bir_exec(
+      db,
+      "INSERT INTO jobs(id, token, session_key, state, port, name, command, cwd, started_at, log) VALUES ('j1', 'j1', 'long', 'running', NULL, '', '', '', 1, '');",
+      "seed job",
+    )
+    debug_assert(station_store::install_session_up_jobs(db).is_ok(), "install_session_up_jobs")
+    debug_assert(station_store::install_job_name_first(db).is_ok(), "install_job_name_first")
+    let _ = match builders_index::session_up_jobs_step(db, "long", limit=64) { Ok(b) => b; Err(e) => panic(bir_err(e)) }
+    bir_exec(db, "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (9223372036854775807, 'm1', 'ember', 1); DELETE FROM job_name_first;", "seed INT64_MAX")
+    let ask = builders_core::parse_ask_line("{\"session\":\"long\",\"first\":" + raw_num + "}")
+    let resp = builders_core::format_step_response("session-up-jobs", builders_index::session_up_jobs_dispatch(db, ask))
+    debug_assert(resp == "{\"done\":true}", "first=" + raw_num + " response: " + resp)
+    debug_assert(bir_str(db, "SELECT typeof(thread) AS v FROM job_name_first WHERE owner='long'") == want_ty, "first=" + raw_num + " typeof(thread)")
+    debug_assert(
+      bir_str(db, "SELECT COALESCE((SELECT session FROM thread_sessions WHERE rowid = job_name_first.best), '') AS v FROM job_name_first WHERE owner='long'") == want_best,
+      "first=" + raw_num + " best",
+    )
+    db.close()
+  }
+
+  // 4. workspace-up-jobs + session-list scope='search' short-circuit
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    debug_assert(station_store::install_session_up_jobs(db).is_ok(), "install_session_up_jobs before seed")
+    bir_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<270 {
+        let ws = if i % 3 == 0 { base_codec::json_null() } else { base_codec::json_str("w" + (i % 3).to_string()) }
+        match t.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w',?1,1,?2,?3)",
+          [base_codec::json_str("s-" + i.to_string()), base_codec::json_int(i + 1), ws],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        if i % 2 == 0 {
+          match t.run(
+            "INSERT INTO jobs(id, token, session_key, state, port, name, command, cwd, started_at, log) VALUES (?1, ?1, ?2, 'running', NULL, '', '', '', ?3, '')",
+            [base_codec::json_str("j-" + i.to_string()), base_codec::json_str("s-" + i.to_string()), base_codec::json_int(i)],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+      }
+      Ok(())
+    })
+    // Reset only workspace_up_jobs tables while keeping session_up_job_rows populated from the 135 inserted jobs
+    bir_exec(
+      db,
+      "DROP TRIGGER IF EXISTS workspace_up_row_add; DROP TRIGGER IF EXISTS workspace_up_row_drop; DROP TRIGGER IF EXISTS workspace_up_copy_moved;" +
+      "DROP TRIGGER IF EXISTS workspace_up_before_session_add; DROP TRIGGER IF EXISTS workspace_up_after_session_add;" +
+      "DROP TRIGGER IF EXISTS workspace_up_before_session_change; DROP TRIGGER IF EXISTS workspace_up_after_session_change;" +
+      "DROP TRIGGER IF EXISTS workspace_up_after_session_drop;" +
+      "DROP TABLE IF EXISTS workspace_up_sessions; DROP TABLE IF EXISTS workspace_up_session_replaced; DROP TABLE IF EXISTS workspace_up_meta;",
+      "reset workspace_up_jobs",
+    )
+    debug_assert(station_store::install_workspace_up_jobs(db).is_ok(), "install_workspace_up_jobs")
+    let mut w_done = false
+    let mut w_steps = 0
+    while w_steps < 30 && !w_done {
+      if w_steps == 1 {
+        bir_exec(
+          db,
+          "DELETE FROM jobs WHERE id='j-0';" +
+          "INSERT INTO jobs(id, token, session_key, state, port, name, command, cwd, started_at, log) VALUES ('j-late', 'j-late', 's-1', 'running', NULL, '', '', '', 999, '');",
+          "workspace-up-jobs two-wing writes",
+        )
+      }
+      w_done = match builders_index::workspace_up_jobs_step(db, limit=64) { Ok(b) => b; Err(e) => panic(bir_err(e)) }
+      w_steps = w_steps + 1
+    }
+    debug_assert(w_done && w_steps >= 2, "workspace-up-jobs converged")
+    debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM workspace_up_meta WHERE id=1 AND ready=1") == 1L, "workspace_up_meta ready")
+    bir_bidir_except_zero(
+      db,
+      "SELECT session, ws FROM workspace_up_sessions WHERE scope = 0",
+      "SELECT DISTINCT j.session_key, s.ws FROM jobs j JOIN sessions s ON s.key = j.session_key WHERE (j.state='running' OR j.port IS NOT NULL) AND s.ws IS NOT NULL",
+      "workspace_up_sessions",
+    )
+
+    // session-list scope='search' short-circuit: 270 sessions > 256 batch -> step 1 must return done=false and NOT run audit yet
+    debug_assert(station_store::install_session_list_index(db).is_ok(), "install_session_list_index")
+    let sl_ask = builders_core::parse_ask_line("{\"scope\":\"search\"}")
+    let sl1 = builders_core::format_step_response("session-list", builders_index::session_list_dispatch(db, sl_ask))
+    debug_assert(sl1 == "{\"done\":false}", "session-list batch 1 must short-circuit with done=false, got " + sl1)
+    debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM session_list_meta WHERE id=1 AND complete=0") == 1L, "session_list_meta complete=0 while step incomplete")
+    let mut sl_done = false
+    for _ in 0..<20 {
+      if !sl_done {
+        let r = builders_core::format_step_response("session-list", builders_index::session_list_dispatch(db, sl_ask))
+        sl_done = r == "{\"done\":true}"
+      }
+    }
+    debug_assert(sl_done, "session-list scope=search converged")
+    debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM session_list_meta WHERE id=1 AND complete=1 AND last_rowid >= end_rowid") == 1L, "session_list_meta complete")
+    db.close()
+  }
+}
+
+test "p3br: builders-index: search-scope multi-batch walk, concurrent writes, mid-run restart, and bidirectional EXCEPT == 0" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  bir_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<60 {
+      let ws = if i % 4 == 0 { base_codec::json_null() } else { base_codec::json_str("w" + (i % 3).to_string()) }
+      match t.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w',?1,1,1,?2)",
+        [base_codec::json_str("s" + i.to_string()), ws],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    for i in 1..<150 {
+      let home = if i % 5 == 0 { base_codec::json_null() } else { base_codec::json_str("s" + (i % 60).to_string()) }
+      match t.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(?1,'chat','CHAT',?2,'T',?3,?1)",
+        [base_codec::json_int(i), base_codec::json_str("t-" + i.to_string()), home],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      match t.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',?1)",
+        [base_codec::json_int(i), base_codec::json_str("s" + ((i + 7) % 60).to_string())],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    Ok(())
+  })
+
+  let mut turn = 0
+  let mut steps = 0
+  let mut done = false
+  let mut restarted = false
+  while steps < 100 && !done {
+    let (d, next_turn) = match builders_index::search_scope_step(db, turn, limit=32) {
+      Ok(pair) => pair
+      Err(e) => panic(bir_err(e))
+    }
+    done = d
+    turn = next_turn
+    // Interleaved concurrent mutations across steps
+    if steps == 2 {
+      bir_exec(db, "UPDATE sessions SET ws='moved' WHERE key IN ('s5', 's37', 's6');", "mut 2")
+    }
+    if steps == 4 {
+      bir_exec(db, "INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(9,'s1','ember',999),(18,'never','ember',999);", "mut 4")
+    }
+    if steps == 6 {
+      bir_exec(db, "DELETE FROM thread_sessions WHERE thread=1; DELETE FROM threads WHERE id=2;", "mut 6")
+    }
+    // Mid-run restart simulation: reset in-memory turn to 0 while unfinished
+    if steps == 5 && !done {
+      turn = 0
+      restarted = true
+    }
+    steps = steps + 1
+  }
+  debug_assert(done && restarted && steps > 6, "search-scope converged after mid-run restart")
+  debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM search_scope_meta WHERE id=1 AND threads_done=1 AND members_done=1") == 1L, "search_scope_meta done")
+  debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM search_scope_sessions_dirty") == 0L, "sessions_dirty empty")
+  debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM search_scope_members_dirty") == 0L, "members_dirty empty")
+  debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM search_scope_threads_dirty") == 0L, "threads_dirty empty")
+  bir_bidir_except_zero(
+    db,
+    "SELECT thread, session, kind, ws FROM search_scope_members",
+    "SELECT ts.thread, ts.session, CASE WHEN s.ws IS NULL THEN 0 ELSE 1 END, COALESCE(s.ws, '') FROM thread_sessions ts LEFT JOIN sessions s ON s.key = ts.session",
+    "search_scope_members",
+  )
+  db.close()
+}
+
+test "p3br: builders-recent: savepoint_err rollback, Int64 >2^53 ordering, multi-scope stepping, >64 fanout, and restart" {
+  // 1. Nested savepoint_err partial rollback preserves outer tx writes
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    bir_exec(db, "CREATE TABLE sp_t(k TEXT PRIMARY KEY);", "sp table")
+    bir_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      match t.run("INSERT INTO sp_t VALUES('outer')", []) { Ok(_) => (); Err(e) => return Err(e) }
+      let inner_res : Result[Unit, String] = t.savepoint_err(
+        "inner_sp",
+        fn(s : sql_db::Db) -> Result[Unit, String] {
+          match s.run("INSERT INTO sp_t VALUES('inner')", []) { Ok(_) => (); Err(e) => return Err(e.message) }
+          Err("rollback inner")
+        },
+        fn(e : sql_db::SqlError) -> String { e.message },
+      )
+      debug_assert(inner_res.is_err(), "inner savepoint rolled back")
+      Ok(())
+    })
+    debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM sp_t WHERE k='outer'") == 1L, "outer preserved")
+    debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM sp_t WHERE k='inner'") == 0L, "inner rolled back")
+    db.close()
+  }
+
+  // 2. Int64 >2^53 thread IDs stay distinct and ordered descending in global/scope/home tables + meta
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bir_exec(
+      db,
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES" +
+      "('a','ember','a','claude','cc','/w','a',1,1,'A'),('h','ember','h','claude','cc','/w','h',1,1,NULL);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,home,created_at) VALUES" +
+      "(9007199254740992,'ember','CHAT','i64-0','t0','ann@x','a',1000)," +
+      "(9007199254740993,'ember','CHAT','i64-1','t1','ann@x','a',1000)," +
+      "(9007199254740994,'ember','CHAT','i64-2','t2','ann@x','h',1000);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES" +
+      "(9007199254740992,1,'message','person','ann@x','m0',5000)," +
+      "(9007199254740993,1,'message','person','ann@x','m1',5000)," +
+      "(9007199254740994,1,'message','person','ann@x','m2',5000);",
+      "seed >2^53",
+    )
+    let prep = match builders_recent::Preparation::new(db, limit=64) { Ok(p) => p; Err(e) => panic(bir_err(e)) }
+    let scopes : Array[(Option[String], Option[String])] = [(None, None), (Some("A"), None), (Some("A"), Some("A"))]
+    for sc in scopes {
+      let (ws, home) = sc
+      let mut done = false
+      for _ in 0..<20 {
+        if !done {
+          done = match prep.step(ws, home) { Ok(b) => b; Err(e) => panic(bir_err(e)) }
+        }
+      }
+      debug_assert(done, "i64 scope converged")
+    }
+    debug_assert(
+      bir_str(db, "SELECT group_concat(tid, ',') AS v FROM (SELECT CAST(thread AS TEXT) AS tid FROM recent_chat_rows ORDER BY at DESC, said_at DESC, created_at DESC, thread DESC)") == "9007199254740994,9007199254740993,9007199254740992",
+      "global >2^53 descending order",
+    )
+    debug_assert(
+      bir_str(db, "SELECT group_concat(tid, ',') AS v FROM (SELECT CAST(thread AS TEXT) AS tid FROM recent_scope_rows WHERE ws='A' ORDER BY at DESC, said_at DESC, created_at DESC, thread DESC)") == "9007199254740993,9007199254740992",
+      "scope A >2^53 distinct",
+    )
+    debug_assert(
+      bir_str(db, "SELECT CAST(thread AS TEXT) AS v FROM recent_home_rows") == "9007199254740994",
+      "home >2^53 row",
+    )
+    debug_assert(bir_str(db, "SELECT CAST(cursor AS TEXT) AS v FROM recent_chat_meta WHERE id=1") == "9007199254740994", "global meta cursor")
+    debug_assert(bir_str(db, "SELECT CAST(through AS TEXT) AS v FROM recent_home_meta WHERE id=1") == "9007199254740994", "home meta through")
+    db.close()
+  }
+
+  // 3. Multi-scope stepping (w:A vs h:A), concurrent writes, >64 connections scan_rowids=1, >64 fanout dispatch, and restart
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bir_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      match t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','claude','cc','/w','a',1,1,'A'),('b','ember','b','claude','cc','/w','b',1,1,'B'),('h','ember','h','claude','cc','/w','h',1,1,NULL)", []) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      // >64 distinct connects in workspace A to trigger scan_rowids=1
+      for ci in 0..<68 {
+        match t.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?1,'claude','cc','/w',?1,1,1,'A')",
+          [base_codec::json_str("ca-" + ci.to_string()), base_codec::json_str("conn-" + ci.to_string())],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      for i in 1..<80 {
+        let home = if i % 3 == 0 { "a" } else if i % 3 == 1 { "b" } else { "h" }
+        match t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(?1,'ember','CHAT',?2,'t',?3,?1)", [base_codec::json_int(i), base_codec::json_str("ts-" + i.to_string()), base_codec::json_str(home)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'a','ember',1),(?1,'b','ember',1)", [base_codec::json_int(i)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      // Wide thread (home=NULL) joined by 70 distinct workspaces (>64 fanout) + 'a'
+      match t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(900,'ember','CHAT','wide','wide',NULL,1)", []) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      match t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(900,'a','ember',1)", []) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      for i in 0..<70 {
+        let sk = "ws-s-" + i.to_string()
+        let wn = "W" + i.to_string()
+        let cn = "wc-" + i.to_string()
+        match t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?1,'claude','cc','/w',?1,1,1,?3)", [base_codec::json_str(sk), base_codec::json_str(cn), base_codec::json_str(wn)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(900,?1,'ember',1)", [base_codec::json_str(sk)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+
+    let mut prep = match builders_recent::Preparation::new(db, limit=32) { Ok(p) => p; Err(e) => panic(bir_err(e)) }
+    let mut open : Array[(Option[String], Option[String])] = [(None, Some("A")), (Some("A"), None), (Some("B"), Some("A")), (Some("A"), Some("A"))]
+    let mut restarted = false
+    for round in 0..<100 {
+      if open.length() == 0 { break }
+      if round == 2 {
+        bir_exec(db, "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(3,1,'message','person','ann@x','m2',5000); UPDATE sessions SET ws=NULL WHERE key='b';", "round 2 mut")
+      }
+      if round == 4 {
+        bir_exec(db, "UPDATE sessions SET ws='A' WHERE key='h'; DELETE FROM threads WHERE id=8;", "round 4 mut")
+      }
+      let next : Array[(Option[String], Option[String])] = []
+      for sc in open {
+        let (ws, home) = sc
+        let d = match prep.step(ws, home) { Ok(b) => b; Err(e) => panic(bir_err(e)) }
+        if !d { next.push(sc) }
+      }
+      open = next
+      if round == 1 && !restarted && open.length() > 0 {
+        restarted = true
+        prep = match builders_recent::Preparation::new(db, limit=32) { Ok(p) => p; Err(e) => panic(bir_err(e)) }
+      }
+    }
+    debug_assert(open.length() == 0 && restarted, "multi-scope stepping converged after restart")
+    debug_assert(
+      bir_i64(db, "SELECT COUNT(*) AS n FROM recent_scope_tracked WHERE kind=1 AND ws='A' AND scan_rowids=1") == 1L,
+      "scan_rowids=1 past 64 connections",
+    )
+    // Track all 70 W0..W69 scopes, then trigger >64 fanout message on thread 900
+    for i in 0..<70 {
+      let wn = "W" + i.to_string()
+      let mut d = false
+      for _ in 0..<20 {
+        if !d { d = match prep.step(Some(wn), Some("A")) { Ok(b) => b; Err(e) => panic(bir_err(e)) } }
+      }
+      debug_assert(d, "wide scope " + wn + " converged")
+    }
+    bir_exec(db, "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(900,1,'message','person','ann@x','wide-msg',8888);", "wide msg")
+    let disp_cnt = bir_i64(db, "SELECT COUNT(*) AS n FROM recent_scope_order_dispatch")
+    debug_assert(disp_cnt == 1L, "wide msg enqueued recent_scope_order_dispatch (disp=" + disp_cnt.to_string() + ")")
+    let mut d_wide = false
+    for _ in 0..<40 {
+      if !d_wide { d_wide = match prep.step(Some("W0"), Some("A")) { Ok(b) => b; Err(e) => panic(bir_err(e)) } }
+    }
+    debug_assert(d_wide, "wide dispatch converged")
+    debug_assert(bir_i64(db, "SELECT COUNT(*) AS n FROM recent_scope_order_dispatch") == 0L, "recent_scope_order_dispatch drained")
+    // Drain global recent_chat_dirty after round-4 thread deletion before bidirectional EXCEPT
+    let mut d_glob = false
+    for _ in 0..<20 {
+      if !d_glob { d_glob = match prep.step(None, None) { Ok(b) => b; Err(e) => panic(bir_err(e)) } }
+    }
+    debug_assert(d_glob, "global recent_chat_rows converged")
+    bir_bidir_except_zero(db, "SELECT thread FROM recent_chat_rows", "SELECT id FROM threads", "recent_chat_rows")
+    db.close()
+  }
+}

@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CHATS_SHOWN, searchView, stationTopic, type SearchSource } from "../src/views/search.ts";
+import { t } from "../src/i18n.ts";
 
 const topic = { topic: "search", scope: "ws", query: "release" } as const;
 
@@ -74,4 +75,24 @@ test("multi-station chat results are sorted across stations before truncating to
   assert.ok(typeof shown.items[1]!.foundText === "string" && shown.items[1]!.foundText.includes("CLI"));
   assert.ok((shown.items[1]!.foundMarks?.length ?? 0) > 0);
   assert.equal(shown.chatsMore, true);
+});
+
+test("a search with no station reached says what it found is only this device's cache; with some reached, which were not", () => {
+  const source = (online: boolean[]): SearchSource => ({
+    value: () => undefined,
+    ok: () => ({ members: [] }),
+    stations: () => online.map((on, i) => ({ address: `ws/st${i}`, name: `st${i}`, emoji: null, icon: null, online: on })),
+    foundMessages: () => [],
+    whole: (row) => row,
+    me: () => null,
+    clock: () => ({ now: 0, offsetMin: 0 }),
+  });
+  const noteOf = (online: boolean[]) => {
+    const result = searchView(source(online), { days: [] }, topic);
+    assert.ok("ok" in result);
+    return (result.ok as { note?: string }).note;
+  };
+  assert.equal(noteOf([false, false]), t("core-views.search.cacheOnly"));
+  assert.equal(noteOf([true, false]), t("core-views.search.offlineStations", { names: "st1" }));
+  assert.equal(noteOf([true, true]), undefined);
 });

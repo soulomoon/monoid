@@ -2,9 +2,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { conform } from "../src/conform.ts";
+import { parseCall } from "../src/core/calls.ts";
 import { CoreError } from "../src/error.ts";
 import { holdLanguage, tr } from "../src/i18n.ts";
-import { count, countIn, localDay, money, priceTables, scale, usageView, type Source } from "../src/views/usage.ts";
+import { count, countIn, localDay, money, priceTables, profileBilling, scale, usageView, type Source } from "../src/views/usage.ts";
+import { csvText, csvUsd, sanitizeCsvScope, usageCsv } from "../src/views/usage-csv.ts";
 
 holdLanguage();
 // deno-lint-ignore no-explicit-any
@@ -270,7 +272,7 @@ test("what_goes_out_keeps_each_tiles_words_under_it_and_each_parts_cost", () => 
   const shaped = conform("UsageView", v) as J;
   assert.ok("ok" in shaped);
   // (the tiles' words under them: dropped by the shape before, the page drew none)
-  assert.deepEqual(shaped.ok.tiles.map((x: J) => x.sub), ["按 API 公开单价估算，订阅账号不实际扣费", "日均 2 次", "缓存命中 90%", "平均每次 1"]);
+  assert.deepEqual(shaped.ok.tiles.map((x: J) => x.sub), ["未归类或本地账号，按公开价目估算、非实际账单", "日均 2 次", "缓存命中 90%", "平均每次 1"]);
   assert.deepEqual(shaped.ok.series.map((x: J) => [x.key, x.costText]), [["a@x", "$3.00"], ["b@x", "$1.00"]]);
 });
 
@@ -297,7 +299,33 @@ test("turns_no_person_started_are_their_own_row_never_the_last_who_spoke_and_the
   // seen alone, by its key
   const alone = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(said) }], 7, NOW, 480, {}, [], { only: { list: "people", key: "system:auto" } });
   assert.equal(alone.tiles[0].value, "$2.00");
+  assert.equal(v.hasAutoOwner, undefined, "without owners metadata, toggle is not advertised");
   assert.ok("ok" in (conform("UsageView", v) as J));
+});
+
+test("autoToOwner_attributes_automated_turns_to_each_session_owner_while_keeping_ownerless_rows_apart", () => {
+  const rows = [
+    { ...row("2026-10-02", "a@x", 7, "cc", "gpt-6", 3, 3), session: "chat:c-1" },
+    { ...row("2026-10-02", "system:auto", 7, "cc", "gpt-6", 2, 2), session: "chat:c-1" },
+    { ...row("2026-10-02", "system:auto", 8, "cc", "gpt-6", 1, 0.5), session: "chat:orphan" },
+    { ...row("2026-10-02", "b@x", 7, "cc", "gpt-6", 1, 1), session: "chat:c-1" },
+  ];
+  const said = station(rows);
+  said.owners = { "chat:c-1": "a@x" };
+  said.threads = { ...said.threads, "8": { title: "无主任务", surface: "chat", home: "chat:orphan", archived: false } };
+  const off = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(said) }], 7, NOW, 480, {}, []);
+  assert.equal(off.hasAutoOwner, true);
+  assert.deepEqual(off.lists[0].items.map((p: J) => [p.key, p.costText]), [["a@x", "$3.00"], ["system:auto", "$2.50"], ["b@x", "$1.00"]]);
+
+  const on = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(said) }], 7, NOW, 480, {}, [], { autoToOwner: true });
+  assert.equal(on.hasAutoOwner, true, "stays true when toggled on so the switch remains reachable");
+  assert.deepEqual(on.lists[0].items.map((p: J) => [p.key, p.costText]), [["a@x", "$5.00"], ["b@x", "$1.00"], ["system:auto", "$0.50"]]);
+  assert.deepEqual(on.series.map((s: J) => [s.key, s.costText]), [["a@x", "$5.00"], ["b@x", "$1.00"], ["system:auto", "$0.50"]]);
+  // Filtering by Alice with autoToOwner on includes Alice's automated turns too.
+  const onlyAlice = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(said) }], 7, NOW, 480, {}, [], { autoToOwner: true, only: { list: "people", key: "a@x" } });
+  assert.equal(onlyAlice.tiles[0].value, "$5.00");
+  assert.equal(onlyAlice.hasAutoOwner, true);
+  assert.ok("ok" in (conform("UsageView", on) as J));
 });
 
 test("comma_for_teams_managed_chats_are_one_row_among_people_and_chats_and_their_accounts_stay_whole", () => {
@@ -334,8 +362,8 @@ test("a_chat_says_where_it_is_by_its_own_platform", () => {
 
 test("an_estimate_says_so_beside_it_and_what_it_leaves_out", () => {
   const v = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(station([row("2026-10-02", "a@x", 7, "cc", "gpt-6", 3, 3), row("2026-10-02", "a@x", 7, "cc", "mystery", 2, null)])) }], 7, NOW, 480, {}, []);
-  assert.deepEqual([v.tiles[0].value, v.tiles[0].sub], ["≥$3.00", "按 API 公开单价估算，2 次调用无价目未计入"]);
-  assert.equal(tr("en", "core-views.usage.tile.cost_sub"), "Estimated at API list prices; subscription accounts are not billed per call");
+  assert.deepEqual([v.tiles[0].value, v.tiles[0].sub], ["≥$3.00", "未归类或本地账号，按公开价目估算，2 次调用无价目未计入"]);
+  assert.equal(tr("en", "core-views.usage.tile.cost_sub"), "Estimated at public list prices, not an invoice; subscriptions aren't billed per token");
 });
 
 test("unknown_people_keep_their_usage_and_the_view_decodes", () => {
@@ -535,4 +563,299 @@ test("usage_view_caps_lists_and_omits_prices_by_default_until_requested", () => 
   const withPrices = usageView([src], 7, NOW, 480, {}, [], { prices: true });
   assert.equal(withPrices.prices.length, 1);
   assert.equal(withPrices.prices[0].rows[0].model, "claude-opus-5-5");
+});
+
+test("cost_split_separates_real_api_subscription_and_other_with_exact_identity", () => {
+  const accounts = [
+    {
+      key: "api-anthropic",
+      title: "Anthropic Prod Key",
+      group: "key",
+      profile: { access: { kind: "anthropic-api", key: "sk-ant-1234" } },
+      members: [{ station: "ws/st", profileId: "api1" }],
+    },
+    {
+      key: "api-openrouter",
+      title: "OpenRouter API",
+      group: "key",
+      profile: { access: { kind: "api-provider", provider: "openrouter", key: "sk-or-1234" } },
+      members: [{ station: "ws/st", profileId: "api2" }],
+    },
+    {
+      key: "sub-claude",
+      title: "lin@example.com",
+      group: "claude",
+      profile: { access: { kind: "subscription" }, planText: "Max 20x" },
+      members: [{ station: "ws/st", profileId: "sub1" }],
+    },
+    {
+      key: "sub-kimi",
+      title: "kimi@example.com",
+      group: "kimi",
+      profile: { access: { kind: "api-provider", provider: "kimi-code", login: true } },
+      members: [{ station: "ws/st", profileId: "sub2" }],
+    },
+    {
+      key: "local-ollama",
+      title: "Ollama Local",
+      group: "local",
+      profile: { access: { kind: "api-provider", provider: "ollama-local" } },
+      members: [{ station: "ws/st", profileId: "loc1" }],
+    },
+    {
+      key: "svc-colab",
+      title: "colab@example.com",
+      group: "colab",
+      profile: { access: { kind: "service", service: "colab" } },
+      members: [{ station: "ws/st", profileId: "svc1" }],
+    },
+  ];
+  assert.equal(profileBilling(accounts[0], undefined), "api");
+  assert.equal(profileBilling(accounts[1], undefined), "api");
+  assert.equal(profileBilling(accounts[2], undefined), "subscription");
+  assert.equal(profileBilling(accounts[3], undefined), "subscription");
+  assert.equal(profileBilling(accounts[4], undefined), "other");
+  assert.equal(profileBilling(accounts[5], undefined), "other");
+  assert.equal(profileBilling(undefined, undefined), "other");
+
+  // 1. Pure API
+  const apiSrc: Source = {
+    address: "ws/st",
+    name: "studio",
+    online: true,
+    value: ok(station([row("2026-10-02", "lin@example.com", 7, "api1", "claude-opus-5-5", 3, 12.5)])),
+  };
+  const pureApi = usageView([apiSrc], 7, NOW, 480, {}, [], {}, accounts);
+  assert.equal(pureApi.costSplit.api.cost, 12.5);
+  assert.equal(pureApi.costSplit.api.costText, "$12.50");
+  assert.equal(pureApi.costSplit.subscription.cost, 0);
+  assert.equal(pureApi.costSplit.other, undefined);
+  assert.equal(pureApi.tiles[0].sub, "按量 API 账号按公开价目估算，非实际账单");
+  assert.equal(pureApi.lists[2].items[0].billing, "api");
+
+  // 2. Pure subscription (subscription + login:true)
+  const subSrc: Source = {
+    address: "ws/st",
+    name: "studio",
+    online: true,
+    value: ok(
+      station([
+        row("2026-10-02", "lin@example.com", 7, "sub1", "claude-opus-5-5", 4, 20),
+        row("2026-10-02", "lin@example.com", 7, "sub2", "kimi-k2", 2, 5),
+      ]),
+    ),
+  };
+  const pureSub = usageView([subSrc], 7, NOW, 480, {}, [], {}, accounts);
+  assert.equal(pureSub.costSplit.api.cost, 0);
+  assert.equal(pureSub.costSplit.subscription.cost, 25);
+  assert.equal(pureSub.costSplit.other, undefined);
+  assert.equal(pureSub.tiles[0].sub, "按公开价目估算、非实际账单，订阅账号不按量扣费");
+  assert.deepEqual(
+    pureSub.lists[2].items.map((p: J) => p.billing),
+    ["subscription", "subscription"],
+  );
+
+  // 3. Mixed (API + Subscription + Local + Service + Deleted/Unknown)
+  const mixedSrc: Source = {
+    address: "ws/st",
+    name: "studio",
+    online: true,
+    value: ok(
+      station([
+        row("2026-10-02", "lin@example.com", 7, "api1", "claude-opus-5-5", 3, 12.5),
+        row("2026-10-01", "lin@example.com", 7, "api2", "gpt-6", 2, 7.5),
+        row("2026-10-02", "ana@example.com", 7, "sub1", "claude-opus-5-5", 5, 40),
+        row("2026-10-02", "ana@example.com", 7, "loc1", "qwen-local", 1, 1.25),
+        row("2026-10-02", "ana@example.com", 7, "svc1", "colab-gpu", 1, 2.75),
+        row("2026-10-01", "ana@example.com", 7, "gone-id", "gpt-6", 2, 6),
+      ]),
+    ),
+  };
+  const mixed = usageView([mixedSrc], 7, NOW, 480, {}, [], {}, accounts);
+  assert.equal(mixed.costSplit.api.cost, 20);
+  assert.equal(mixed.costSplit.subscription.cost, 40);
+  assert.equal(mixed.costSplit.other.cost, 10);
+  assert.equal(mixed.costSplit.api.cost + mixed.costSplit.subscription.cost + mixed.costSplit.other.cost, 70);
+  assert.equal(mixed.tiles[0].value, "$70.00");
+  assert.equal(mixed.tiles[0].sub, "含按量 API 与订阅账号，均按公开价目估算、非实际账单；订阅不按量扣费");
+  const billingByKey = Object.fromEntries(mixed.lists[2].items.map((p: J) => [p.key, p.billing]));
+  assert.equal(billingByKey["api-anthropic"], "api");
+  assert.equal(billingByKey["api-openrouter"], "api");
+  assert.equal(billingByKey["sub-claude"], "subscription");
+  assert.equal(billingByKey["local-ollama"], "other");
+  assert.equal(billingByKey["svc-colab"], "other");
+  assert.equal(billingByKey["ws/st/gone-id"], "other");
+
+  // 4. Filtered by day and only preserves costSplit identity
+  const day1 = usageView([mixedSrc], 7, NOW, 480, {}, [], { day: "2026-10-01" }, accounts);
+  assert.equal(day1.costSplit.api.cost, 7.5);
+  assert.equal(day1.costSplit.subscription.cost, 0);
+  assert.equal(day1.costSplit.other.cost, 6);
+  assert.equal(day1.tiles[0].value, "$13.50");
+
+  const onlyApi = usageView([mixedSrc], 7, NOW, 480, {}, [], { only: { list: "profiles", key: "api-anthropic" } }, accounts);
+  assert.equal(onlyApi.costSplit.api.cost, 12.5);
+  assert.equal(onlyApi.costSplit.subscription.cost, 0);
+  assert.equal(onlyApi.costSplit.other, undefined);
+  assert.equal(onlyApi.tiles[0].sub, "按量 API 账号按公开价目估算，非实际账单");
+});
+
+test("usage_billing_kimi_code_opencode_go_row_billing_and_all_six_combinations", () => {
+  // P1-2: Key-based Kimi Code & OpenCode Go memberships (without login: true) are subscriptions, aligned with billedPerUse
+  const kimiKey = { key: "k1", title: "Kimi Key", group: "key", profile: { access: { kind: "api-provider", provider: "kimi-code", key: "sk-kimi" } }, members: [{ station: "ws/st", profileId: "k1" }] };
+  const ocGoKey = { key: "oc1", title: "OpenCode Go", group: "key", profile: { access: { kind: "opencode-go", key: "sk-oc" } }, members: [{ station: "ws/st", profileId: "oc1" }] };
+  const apiKey = { key: "a1", title: "Anthropic Key", group: "key", profile: { access: { kind: "anthropic-api", key: "sk-ant" } }, members: [{ station: "ws/st", profileId: "a1" }] };
+  const localAcc = { key: "l1", title: "Ollama", group: "local", profile: { access: { kind: "api-provider", provider: "ollama-local" } }, members: [{ station: "ws/st", profileId: "l1" }] };
+  assert.equal(profileBilling(kimiKey, null), "subscription");
+  assert.equal(profileBilling(ocGoKey, null), "subscription");
+  assert.equal(profileBilling(apiKey, null), "api");
+  assert.equal(profileBilling(localAcc, null), "other");
+
+  const accs = [kimiKey, ocGoKey, apiKey, localAcc];
+  const mkView = (rows: J[]) =>
+    usageView([{ address: "ws/st", name: "studio", online: true, value: ok(station(rows)) }], 7, NOW, 480, {}, [], {}, accs);
+
+  // P1-2 in view + CSV
+  const memRows = [row("2026-10-02", "lin@example.com", 1, "k1", "kimi-k2", 2, 3.0), row("2026-10-02", "lin@example.com", 2, "oc1", "gpt-6", 1, 2.0)];
+  const memView = mkView(memRows);
+  assert.equal(memView.costSplit.api.cost, 0);
+  assert.equal(memView.costSplit.subscription.cost, 5.0);
+  const memCsv = usageCsv([{ address: "ws/st", name: "studio", online: true, value: ok(station(memRows)) }], "ws1", 7, NOW, 480, {}, [], {}, accs);
+  assert.ok(memCsv.csv.includes(",5.000000,0.000000,5.000000,0.000000\r\n"));
+
+  // P1-3: row.billing takes precedence over current account access
+  const overrideRow = { ...row("2026-10-02", "lin@example.com", 1, "a1", "claude-opus-5-5", 2, 9.0), billing: "subscription" };
+  const overrideView = mkView([overrideRow]);
+  assert.equal(overrideView.costSplit.api.cost, 0);
+  assert.equal(overrideView.costSplit.subscription.cost, 9.0);
+  const overrideCsv = usageCsv([{ address: "ws/st", name: "studio", online: true, value: ok(station([overrideRow])) }], "ws1", 7, NOW, 480, {}, [], {}, accs);
+  assert.ok(overrideCsv.csv.includes(",9.000000,0.000000,9.000000,0.000000\r\n"));
+
+  // P2-6: All 6 billing combinations have honest, non-misleading tiles[0].sub and basis
+  const apiOnly = mkView([row("2026-10-02", "lin@example.com", 1, "a1", "claude-opus-5-5", 1, 5.0)]);
+  assert.ok(!apiOnly.tiles[0].sub.includes("订阅") && apiOnly.tiles[0].sub.includes("非实际账单"));
+  assert.ok(!apiOnly.basis.includes("订阅") && apiOnly.basis.includes("非实际账单"));
+
+  const subOnly = mkView([row("2026-10-02", "lin@example.com", 1, "k1", "claude-opus-5-5", 1, 5.0)]);
+  assert.ok(subOnly.tiles[0].sub.includes("订阅") && subOnly.tiles[0].sub.includes("非实际账单"));
+  assert.ok(subOnly.basis.includes("订阅") && subOnly.basis.includes("非实际账单"));
+
+  const apiSub = mkView([row("2026-10-02", "lin@example.com", 1, "a1", "claude-opus-5-5", 1, 5.0), row("2026-10-02", "lin@example.com", 2, "k1", "claude-opus-5-5", 1, 6.0)]);
+  assert.ok(apiSub.tiles[0].sub.includes("按量 API") && apiSub.tiles[0].sub.includes("订阅"));
+  assert.ok(apiSub.basis.includes("订阅") && apiSub.basis.includes("非实际账单"));
+
+  const apiOther = mkView([row("2026-10-02", "lin@example.com", 1, "a1", "claude-opus-5-5", 1, 5.0), row("2026-10-02", "lin@example.com", 2, "l1", "qwen-local", 1, 2.0)]);
+  assert.ok(apiOther.tiles[0].sub.includes("按量 API") && apiOther.tiles[0].sub.includes("未归类") && !apiOther.tiles[0].sub.includes("订阅"));
+  assert.ok(apiOther.basis.includes("按量 API") && apiOther.basis.includes("未归类") && !apiOther.basis.includes("订阅"));
+
+  const subOther = mkView([row("2026-10-02", "lin@example.com", 1, "k1", "claude-opus-5-5", 1, 5.0), row("2026-10-02", "lin@example.com", 2, "l1", "qwen-local", 1, 2.0)]);
+  assert.ok(subOther.tiles[0].sub.includes("订阅") && subOther.tiles[0].sub.includes("未归类"));
+  assert.ok(subOther.basis.includes("订阅") && subOther.basis.includes("未归类"));
+
+  const otherOnly = mkView([row("2026-10-02", "lin@example.com", 1, "l1", "qwen-local", 1, 2.0)]);
+  assert.ok(otherOnly.tiles[0].sub.includes("未归类") && !otherOnly.tiles[0].sub.includes("订阅"));
+  assert.ok(otherOnly.basis.includes("未归类") && !otherOnly.basis.includes("订阅"));
+});
+
+test("usage_csv_exports_untruncated_rows_with_bom_rfc4180_and_formula_defense", () => {
+  // P2-5: OWASP formula injection & RFC-4180 escaping unit checks
+  assert.equal(csvText("=CMD|'/C calc'!A0"), "'=CMD|'/C calc'!A0");
+  assert.equal(csvText("+1+1"), "'+1+1");
+  assert.equal(csvText("-2+3"), "'-2+3");
+  assert.equal(csvText("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+  assert.equal(csvText("\t=1"), "'\t=1");
+  assert.equal(csvText("\r1"), "\"'\r1\"");
+  assert.equal(csvText("\n1"), "\"'\n1\"");
+  assert.equal(csvText("  =1+1"), "'  =1+1");
+  assert.equal(csvText(" +1"), "' +1");
+  assert.equal(csvText("\u3000=1"), "'\u3000=1");
+  assert.equal(csvText("＝1+1"), "'＝1+1");
+  assert.equal(csvText("＋1"), "'＋1");
+  assert.equal(csvText("－1"), "'－1");
+  assert.equal(csvText("＠SUM(A1)"), "'＠SUM(A1)");
+  assert.equal(csvText("a,b\"c\nd"), "\"a,b\"\"c\nd\"");
+  assert.equal(csvText("=1,2"), "\"'=1,2\"");
+
+  // P2-4: Half-micro-dollar rounding
+  assert.equal(csvUsd(0), "0.000000");
+  assert.equal(csvUsd(0.0000005), "0.000001");
+  assert.equal(csvUsd(0.0000015), "0.000002");
+  assert.equal(csvUsd(1.005), "1.005000");
+
+  // P3: Unicode code-point scope sanitization
+  assert.equal(sanitizeCsvScope("用😀"), "__");
+
+  // P2-2: No readable station + error throws CoreError; partial/offline/unpriced emits note rows
+  const errOnlySrc: Source = { address: "ws/err", name: "Maple", online: true, value: { err: new CoreError("io", "boom") } };
+  assert.throws(() => usageCsv([errOnlySrc], "ws1", 7, NOW, 480, {}, []), (e: unknown) => e instanceof CoreError && e.message.includes("boom"));
+
+  const rows: J[] = [];
+  const threads: Record<string, J> = {};
+  const accounts: J[] = [];
+  for (let i = 1; i <= 25; i++) {
+    const pid = `p-${i}`;
+    rows.push(row("2026-10-02", "lin@example.com", i, pid, "claude-opus-5-5", 1, i));
+    threads[String(i)] = { title: i === 1 ? "=CMD|'calc'!A0, \"quoted\"" : `Chat ${i}` };
+    accounts.push({
+      key: `acc-${i}`,
+      title: i === 2 ? "@SUM(1,2)" : `Account ${i}`,
+      group: i % 2 === 0 ? "key" : "claude",
+      profile: { access: i % 2 === 0 ? { kind: "anthropic-api", key: `sk-${i}` } : { kind: "subscription" } },
+      members: [{ station: "ws/st", profileId: pid }],
+    });
+  }
+  const src: Source = { address: "ws/st", name: "studio", online: true, value: ok({ ...station(rows), threads }) };
+  const offlineSrc: Source = { address: "ws/off", name: "Cedar", online: false, value: undefined };
+  const out = usageCsv([src, offlineSrc, errOnlySrc], "ws/1", 7, NOW, 480, {}, [], {}, accounts);
+  assert.equal(out.filename, "usage-ws_1-7d-2026-10-02.csv");
+  assert.ok(out.csv.startsWith("\uFEFFsection,key,name,billing,calls,unpriced_calls,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,total_tokens,total_est_usd,payg_api_est_usd,subscription_est_usd,other_est_usd\r\n"));
+  const lines = out.csv.slice(1).trimEnd().split("\r\n");
+  const profileLines = lines.filter((l) => l.startsWith("profiles,"));
+  const chatLines = lines.filter((l) => l.startsWith("chats,"));
+  const noteLines = lines.filter((l) => l.startsWith("note,"));
+  // Untruncated: all 25 profiles and 25 chats exported
+  assert.equal(profileLines.length, 25);
+  assert.equal(chatLines.length, 25);
+  // Note rows preserve offline, station error, and basis disclosure
+  assert.ok(noteLines.some((l) => l.includes("Cedar")));
+  assert.ok(noteLines.some((l) => l.includes("Maple") && l.includes("boom")));
+  assert.ok(noteLines.some((l) => l.startsWith("note,basis,")));
+  // Formula-injected chat and account names are neutralized with leading quote
+  assert.ok(out.csv.includes("\"'=CMD|'calc'!A0, \"\"quoted\"\"\""));
+  assert.ok(out.csv.includes("\"'@SUM(1,2)\""));
+  // Summary row matches exact total (sum 1..25 = 325: even 2+4+..+24 = 156 API, odd 1+3+..+25 = 169 subscription)
+  const summaryLine = lines.find((l) => l.startsWith("summary,"))!;
+  assert.ok(summaryLine.endsWith(",325.000000,156.000000,169.000000,0.000000"));
+
+  // P2-3 & P2-2: Online unread or detailsPreparing station: only-unread/preparing throws CoreError; partial emits reading note
+  const unreadSrc: Source = { address: "ws/u", name: "Birch", online: true, value: undefined };
+  assert.throws(() => usageCsv([unreadSrc], "ws1", 7, NOW, 480, {}, []), CoreError);
+  const partialUnread = usageCsv([src, unreadSrc], "ws1", 7, NOW, 480, {}, [], {}, accounts);
+  assert.ok(partialUnread.csv.includes("note,note_1,"), "partial unread emits reading note");
+  const prepSrc: Source = { address: "ws/p", name: "Pine", online: true, value: ok({ ...station([]), detailsPreparing: true }) };
+  assert.throws(() => usageCsv([prepSrc], "ws1", 7, NOW, 480, {}, []), (e: unknown) => e instanceof CoreError && e.code === "unavailable");
+  const partialPrep = usageCsv([src, prepSrc], "ws1", 7, NOW, 480, {}, [], {}, accounts);
+  assert.ok(partialPrep.csv.includes("note,note_1,"), "partial detailsPreparing emits reading note");
+
+  // P2-4: Mixed billing within one account is row-order independent
+  const mixAcc = [{ key: "acc-mix", title: "Mixed", group: "key", profile: { access: { kind: "anthropic-api", key: "sk-m" } }, members: [{ station: "ws/st", profileId: "m1" }] }];
+  const rApi = { ...row("2026-10-02", "lin@example.com", 1, "m1", "claude-opus-5-5", 1, 5), billing: "api" };
+  const rSub = { ...row("2026-10-02", "lin@example.com", 2, "m1", "claude-opus-5-5", 1, 8), billing: "subscription" };
+  const sMix1: Source = { address: "ws/st", name: "studio", online: true, value: ok(station([rApi, rSub])) };
+  const sMix2: Source = { address: "ws/st", name: "studio", online: true, value: ok(station([rSub, rApi])) };
+  const vMix1 = usageView([sMix1], 7, NOW, 480, {}, [], {}, mixAcc);
+  const vMix2 = usageView([sMix2], 7, NOW, 480, {}, [], {}, mixAcc);
+  assert.equal(vMix1.lists[2].items[0].billing, undefined);
+  assert.equal(vMix2.lists[2].items[0].billing, undefined);
+  const cMix1 = usageCsv([sMix1], "ws1", 7, NOW, 480, {}, [], {}, mixAcc);
+  const cMix2 = usageCsv([sMix2], "ws1", 7, NOW, 480, {}, [], {}, mixAcc);
+  assert.equal(cMix1.csv, cMix2.csv);
+  assert.ok(cMix1.csv.includes("profiles,acc-mix,Mixed,mixed,"));
+
+  // P2-5/P2-6: parseCall("usage.csv", ...) delegates to parseUsageCsvParams and validates bounds/nulls
+  const parsed = parseCall("usage.csv", { scope: " ws1 ", days: 30, day: "2026-10-02", only: { list: "profiles", key: "acc-1" }, autoToOwner: true });
+  assert.deepEqual(parsed, { kind: "usageCsv", scope: "ws1", days: 30, day: "2026-10-02", only: { list: "profiles", key: "acc-1" }, autoToOwner: true });
+  assert.throws(() => parseCall("usage.csv", { scope: "ws1", autoToOwner: null }), (e: unknown) => e instanceof CoreError && e.code === "invalid_params");
+  assert.throws(() => parseCall("usage.csv", { scope: "ws1", days: 9007199254740992 }), (e: unknown) => e instanceof CoreError && e.code === "invalid_params");
+  assert.throws(() => parseCall("usage.csv", { scope: "ws1", days: 2147483648 }), (e: unknown) => e instanceof CoreError && e.code === "invalid_params");
 });

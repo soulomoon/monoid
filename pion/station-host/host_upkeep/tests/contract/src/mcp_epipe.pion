@@ -1,0 +1,504 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "proc"
+
+extern "C" fn upkeep_child_exited_nowait(pid : Int) -> Int
+
+fn mcp_stdio_epipe_case(w : World, root : String) -> Result[Unit, String] {
+  // 1. Deterministic EPIPE: child reads initialize, closes stdin (exec 0<&-), replies to initialize on stdout,
+  //    writes "boom" to stderr, sleeps briefly, and exits with code 1.
+  //    Stdio::heard then writes notifications/initialized to a closed pipe (guaranteed EPIPE) and MUST reap
+  //    "exited with code 1" + "boom" instead of reporting "cannot write to the server".
+  let script = root + "/epipe-mcp.sh"
+  fs_write(
+    w,
+    script,
+    "#!/bin/sh\nIFS= read -r _line\nexec 0<&-\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"epipe\",\"version\":\"0\"}}}\\n'\nprintf 'boom\\n' >&2\nsleep 0.02\nexit 1\n",
+  )?
+  let cfg_epipe = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(script)])),
+    ]),
+  )
+  let asks1 : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told1 : Channel[host_upkeep::McpTold] = Channel::new(4)
+  let stop1 = host_runtime::CancelToken::new()
+  host_upkeep::run_stdio_server(w, "epipe", 1, cfg_epipe, asks1, told1, stop1)
+  match told1.try_recv() {
+    Ok(Some(Exited(_, _, why))) => {
+      if !why.contains("exited with code 1") || !why.contains("boom") || why.contains("cannot write to the server") {
+        return Err("deterministic EPIPE wrong reason: " + why)
+      }
+    }
+    _ => return Err("deterministic EPIPE produced no Exited event")
+  }
+
+  // 2. Concurrent rapid-exit race: 12 parallel `/bin/sh -c "exit 1"` launches must ALL report "exited with code 1",
+  //    never "cannot write to the server".
+  let cfg_false = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str("-c"), base_codec::json_str("exit 1")])),
+    ]),
+  )
+  let results : Channel[String] = Channel::new(16)
+  scope(w, fn(s : Scope) -> Unit {
+    for i in 0..<12 {
+      let idx = i
+      spawn(s, fn() -> Unit {
+        let asks : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+        let told : Channel[host_upkeep::McpTold] = Channel::new(4)
+        let stop = host_runtime::CancelToken::new()
+        host_upkeep::run_stdio_server(w, "dead-" + idx.to_string(), idx + 1, cfg_false, asks, told, stop)
+        let why = match told.try_recv() {
+          Ok(Some(Exited(_, _, msg))) => msg
+          _ => "missing Exited"
+        }
+        let _ = results.send(why)
+      })
+    }
+  })
+  for _ in 0..<12 {
+    match results.try_recv() {
+      Ok(Some(why)) => {
+        if !why.contains("exited with code 1") || why.contains("cannot write to the server") {
+          return Err("rapid-exit race wrong reason: " + why)
+        }
+      }
+      _ => return Err("missing concurrent rapid-exit result")
+    }
+  }
+
+  // 3. Child closes BOTH stdin and stdout (exec 0<&- 1>&-) but stays alive (sleep 30):
+  //    write_failed MUST NOT block in child_wait; it must return "cannot write to the server" within
+  //    the bounded 500 ms window and run_stdio_server's end() must clean up the child tree.
+  let hang_script = root + "/epipe-hang-mcp.sh"
+  fs_write(
+    w,
+    hang_script,
+    "#!/bin/sh\nIFS= read -r _line\nexec 0<&-\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"hang\",\"version\":\"0\"}}}\\n'\nexec 1>&-\nexec sleep 30\n",
+  )?
+  let cfg_hang = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(hang_script)])),
+    ]),
+  )
+  let asks3 : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told3 : Channel[host_upkeep::McpTold] = Channel::new(4)
+  let stop3 = host_runtime::CancelToken::new()
+  let t0 = clock_monotonic_us()
+  host_upkeep::run_stdio_server(w, "hang", 1, cfg_hang, asks3, told3, stop3)
+  let elapsed_ms = (clock_monotonic_us() - t0) / 1000L
+  match told3.try_recv() {
+    Ok(Some(Exited(_, _, why))) => {
+      if why != "cannot write to the server" {
+        return Err("closed-stdin-stdout live child wrong reason: " + why)
+      }
+    }
+    _ => return Err("closed-stdin-stdout live child produced no Exited event")
+  }
+  if elapsed_ms >= 5000L {
+    return Err("closed-stdin-stdout live child blocked too long: " + elapsed_ms.to_string() + " ms")
+  }
+
+  // 4. Normal stdout EOF (NOT EPIPE: stdin stays open, child closes stdout only and stays alive with sleep 30):
+  //    await_exit MUST NOT block in child_wait; returns within bounded window and cleans up child.
+  let eof_script = root + "/eof-live-mcp.sh"
+  fs_write(
+    w,
+    eof_script,
+    "#!/bin/sh\nIFS= read -r _line\nexec 1>&-\nexec sleep 30\n",
+  )?
+  let cfg_eof = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(eof_script)])),
+    ]),
+  )
+  let asks4 : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told4 : Channel[host_upkeep::McpTold] = Channel::new(4)
+  let stop4 = host_runtime::CancelToken::new()
+  let t4 = clock_monotonic_us()
+  host_upkeep::run_stdio_server(w, "eof-live", 1, cfg_eof, asks4, told4, stop4)
+  let elapsed4_ms = (clock_monotonic_us() - t4) / 1000L
+  match told4.try_recv() {
+    Ok(Some(Exited(_, _, why))) => {
+      if why != "exited" {
+        return Err("normal-EOF live child wrong reason: " + why)
+      }
+    }
+    _ => return Err("normal-EOF live child produced no Exited event")
+  }
+  if elapsed4_ms >= 5000L {
+    return Err("normal-EOF live child blocked too long: " + elapsed4_ms.to_string() + " ms")
+  }
+
+  // 5. Same-pgid helper cleanup after leader exits (verified via FIFO write-end EOF, zero numeric PIDs):
+  //    child opens FIFO write end on fd 3, forks same-pgid `sleep 30` inheriting fd 3, writes "ready\n",
+  //    closes fd 3 in leader, prints stderr, and exits 1. run_stdio_server must report "exited with code 1: helper-err"
+  //    AND terminate the helper so `cat "$fifo"` observes "ready" followed by EOF within 2 s.
+  let fifo = root + "/helper.fifo"
+  let opts = proc::SpawnOptions::{ cwd: "", env_set: Map::new(), env_unset: [], clear_env: false }
+  match proc::child_spawn(w, ["mkfifo", fifo], opts) {
+    Ok(mk) => {
+      let _ = proc::child_wait(w, mk)
+      proc::child_close(w, mk)
+    }
+    Err(e) => return Err("mkfifo failed: " + e)
+  }
+  let reader = match proc::child_spawn(w, ["cat", fifo], opts) {
+    Ok(c) => c
+    Err(e) => return Err("cat fifo failed: " + e)
+  }
+  let helper_script = root + "/pgid-helper-mcp.sh"
+  fs_write(
+    w,
+    helper_script,
+    "#!/bin/sh\nexec 3>\"" + fifo + "\"\n(exec sleep 30) </dev/null >/dev/null 2>&1 &\nprintf 'ready\\n' >&3\nexec 3>&-\nprintf 'helper-err\\n' >&2\nexit 1\n",
+  )?
+  let cfg_helper = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(helper_script)])),
+    ]),
+  )
+  let asks5 : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told5 : Channel[host_upkeep::McpTold] = Channel::new(4)
+  let stop5 = host_runtime::CancelToken::new()
+  host_upkeep::run_stdio_server(w, "pgid-helper", 1, cfg_helper, asks5, told5, stop5)
+  match told5.try_recv() {
+    Ok(Some(Exited(_, _, why))) => {
+      if !why.contains("exited with code 1") || !why.contains("helper-err") {
+        let _ = proc::child_kill_tree(w, reader)
+        let _ = proc::child_wait(w, reader)
+        proc::child_close(w, reader)
+        return Err("pgid-helper wrong reason: " + why)
+      }
+    }
+    _ => {
+      let _ = proc::child_kill_tree(w, reader)
+      let _ = proc::child_wait(w, reader)
+      proc::child_close(w, reader)
+      return Err("pgid-helper produced no Exited event")
+    }
+  }
+  let mut saw_ready = false
+  let mut saw_eof = false
+  let fifo_until = clock_monotonic_us() + 2000000L
+  while clock_monotonic_us() < fifo_until {
+    match proc::child_read_stdout_timeout(w, reader, 1024, 50) {
+      Ok(Data(b)) => if b.to_string().contains("ready") { saw_ready = true }
+      Ok(Eof) => { saw_eof = true; break }
+      Ok(Timeout) => ()
+      Err(_) => break
+    }
+  }
+  let _ = proc::child_kill_tree(w, reader)
+  let _ = proc::child_wait(w, reader)
+  proc::child_close(w, reader)
+  if !saw_ready || !saw_eof {
+    return Err("same-pgid background helper leaked (FIFO ready=" + saw_ready.to_string() + ", eof=" + saw_eof.to_string() + ")")
+  }
+
+  // 6. Real stdio stderr UTF-8 integrity:
+  //    (a) multi-byte char split across two stderr writes ("界" = E7 95 8C) is reassembled intact;
+  //    (b) truncated trailing multi-byte bytes on exit ("ok" + E7 95) are dropped cleanly to valid UTF-8.
+  let split_script = root + "/utf8-split-mcp.sh"
+  fs_write(
+    w,
+    split_script,
+    "#!/bin/sh\nprintf '\\347\\225' >&2\nsleep 0.02\nprintf '\\214\\n' >&2\nexit 1\n",
+  )?
+  let cfg_split = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(split_script)])),
+    ]),
+  )
+  let asks6a : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told6a : Channel[host_upkeep::McpTold] = Channel::new(4)
+  host_upkeep::run_stdio_server(w, "utf8-split", 1, cfg_split, asks6a, told6a, host_runtime::CancelToken::new())
+  match told6a.try_recv() {
+    Ok(Some(Exited(_, _, why))) => {
+      if !why.contains("exited with code 1: 界") {
+        return Err("split UTF-8 stderr wrong reason: " + why)
+      }
+    }
+    _ => return Err("split UTF-8 stderr produced no Exited event")
+  }
+  let trunc_script = root + "/utf8-trunc-mcp.sh"
+  fs_write(
+    w,
+    trunc_script,
+    "#!/bin/sh\nprintf 'ok\\347\\225' >&2\nexit 1\n",
+  )?
+  let cfg_trunc = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(trunc_script)])),
+    ]),
+  )
+  let asks6b : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told6b : Channel[host_upkeep::McpTold] = Channel::new(4)
+  host_upkeep::run_stdio_server(w, "utf8-trunc", 1, cfg_trunc, asks6b, told6b, host_runtime::CancelToken::new())
+  match told6b.try_recv() {
+    Ok(Some(Exited(_, _, why))) => {
+      if why != "exited with code 1: ok" {
+        return Err("truncated UTF-8 stderr wrong reason: " + why)
+      }
+    }
+    _ => return Err("truncated UTF-8 stderr produced no Exited event")
+  }
+
+  // 7. Normal Close path with leader exiting on SIGTERM while same-pgid helper ignores SIGTERM (`trap '' TERM`):
+  //    Helper installs `trap '' TERM` FIRST, then writes "ready" to fifo7 AND signals gate7 so leader only
+  //    replies to MCP initialize after `trap '' TERM` is guaranteed active (zero scheduling race).
+  //    Stdio::end MUST keep the leader unreaped via WNOWAIT until child_kill_tree kills the helper, so the FIFO
+  //    reader observes "ready" followed by EOF promptly without stalling for the 3 s grace period.
+  let fifo7 = root + "/close-helper.fifo"
+  let gate7 = root + "/close-gate.fifo"
+  match proc::child_spawn(w, ["mkfifo", fifo7, gate7], opts) {
+    Ok(mk) => {
+      let _ = proc::child_wait(w, mk)
+      proc::child_close(w, mk)
+    }
+    Err(e) => return Err("mkfifo7 failed: " + e)
+  }
+  let reader7 = match proc::child_spawn(w, ["cat", fifo7], opts) {
+    Ok(c) => c
+    Err(e) => return Err("cat fifo7 failed: " + e)
+  }
+  let close_script = root + "/close-pgid-helper-mcp.sh"
+  fs_write(
+    w,
+    close_script,
+    "#!/bin/sh\nexec 3>\"" + fifo7 + "\"\n(trap '' TERM; printf 'ready\\n' >&3; printf 'ok\\n' >\"" + gate7 + "\"; exec sleep 30) </dev/null >/dev/null 2>&1 &\nexec 3>&-\nIFS= read -r _armed <\"" + gate7 + "\"\nIFS= read -r _init\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"close-helper\",\"version\":\"0\"}}}\\n'\nIFS= read -r _notif\nIFS= read -r _list\nprintf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\\n'\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n",
+  )?
+  let cfg_close = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(close_script)])),
+    ]),
+  )
+  let asks7 : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told7 : Channel[host_upkeep::McpTold] = Channel::new(4)
+  let stop7 = host_runtime::CancelToken::new()
+  let mut close_elapsed_ms = 0L
+  let mut got_ready7 = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      host_upkeep::run_stdio_server(w, "close-helper", 1, cfg_close, asks7, told7, stop7)
+    })
+    match told7.recv_timeout(5000L) {
+      Ok(Some(Ready(_, _, _))) => got_ready7 = true
+      _ => ()
+    }
+    let tc0 = clock_monotonic_us()
+    let _ = asks7.send(host_upkeep::StdioAsk::Close)
+    close_elapsed_ms = tc0
+  })
+  close_elapsed_ms = (clock_monotonic_us() - close_elapsed_ms) / 1000L
+  let mut saw_ready7 = false
+  let mut saw_eof7 = false
+  let fifo7_until = clock_monotonic_us() + 2000000L
+  while clock_monotonic_us() < fifo7_until {
+    match proc::child_read_stdout_timeout(w, reader7, 1024, 50) {
+      Ok(Data(b)) => if b.to_string().contains("ready") { saw_ready7 = true }
+      Ok(Eof) => { saw_eof7 = true; break }
+      Ok(Timeout) => ()
+      Err(_) => break
+    }
+  }
+  let _ = proc::child_kill_tree(w, reader7)
+  let _ = proc::child_wait(w, reader7)
+  proc::child_close(w, reader7)
+  if !got_ready7 {
+    return Err("close-helper server did not become Ready")
+  }
+  if !saw_ready7 || !saw_eof7 {
+    return Err("Close path leaked trap-TERM helper (FIFO ready=" + saw_ready7.to_string() + ", eof=" + saw_eof7.to_string() + ")")
+  }
+  if close_elapsed_ms >= 2500L {
+    return Err("Close path stalled instead of ending promptly after leader SIGTERM exit: " + close_elapsed_ms.to_string() + " ms")
+  }
+
+  // 8. Real-process `run_stdio_server` deferred reaping across BOTH production exit branches
+  //    (normal Close `None =>` and abnormal exit `Some(e) =>`), synchronized via FIFOs (no fragile wall clocks):
+  //    (a) Normal Close branch: child completes MCP handshake (`Ready`), then blocks on `release8a`.
+  //        After `Close` triggers `reap_bounded_child(..., 0L)` -> `false`, releasing `release8a` lets
+  //        `run_stdio_server`'s `None =>` `reap_until_stopped` reap the child cleanly (`waitid == -1`).
+  let release8a = root + "/reap-close-release.fifo"
+  let release8b = root + "/reap-err-release.fifo"
+  match proc::child_spawn(w, ["mkfifo", release8a, release8b], opts) {
+    Ok(mk) => {
+      let _ = proc::child_wait(w, mk)
+      proc::child_close(w, mk)
+    }
+    Err(e) => return Err("mkfifo8 failed: " + e)
+  }
+  let close_reap_script = root + "/reap-close-mcp.sh"
+  fs_write(
+    w,
+    close_reap_script,
+    "#!/bin/sh\nIFS= read -r _init\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"reap-close\",\"version\":\"0\"}}}\\n'\nIFS= read -r _notif\nIFS= read -r _list\nprintf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\\n'\nIFS= read -r _go <\"" + release8a + "\"\nexit 0\n",
+  )?
+  let cfg8a = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(close_reap_script)])),
+    ]),
+  )
+  let asks8a : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told8a : Channel[host_upkeep::McpTold] = Channel::new(4)
+  let handed8a : Channel[Int] = Channel::new(2)
+  let stop8a = host_runtime::CancelToken::new()
+  let mut got_ready8a = false
+  let mut pid8a = 0
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      host_upkeep::run_stdio_server(
+        w,
+        "reap-close",
+        1,
+        cfg8a,
+        asks8a,
+        told8a,
+        stop8a,
+        reap_on_end=Some(fn(ww : World, c : proc::Child) -> Bool {
+          let p = proc::child_pid(c)
+          let r = host_upkeep::reap_bounded_child(ww, c, 0L)
+          let _ = handed8a.send(p)
+          r
+        }),
+      )
+    })
+    match told8a.recv_timeout(5000L) {
+      Ok(Some(Ready(_, _, _))) => got_ready8a = true
+      _ => ()
+    }
+    let _ = asks8a.send(host_upkeep::StdioAsk::Close)
+    match handed8a.recv_timeout(5000L) {
+      Ok(Some(p)) => pid8a = p
+      _ => ()
+    }
+    let _ = fs_write(w, release8a, "go\n")
+  })
+  if !got_ready8a || pid8a <= 0 {
+    return Err("case 8a setup failed: ready=" + got_ready8a.to_string() + ", pid=" + pid8a.to_string())
+  }
+  let w8a_until = clock_monotonic_us() + 1000000L
+  let mut w8a = upkeep_child_exited_nowait(pid8a)
+  while w8a == 0 && clock_monotonic_us() < w8a_until {
+    sleep_ms(w, 10)
+    w8a = upkeep_child_exited_nowait(pid8a)
+  }
+  if w8a != -1 {
+    return Err("case 8a normal-Close branch left zombie/unreaped child (waitid=" + w8a.to_string() + ")")
+  }
+
+  //    (b) Abnormal exit branch (`Some(e) =>`): child closes stdout (`exec 1>&-`), and blocks on `release8b`.
+  //        `run_stdio_server` MUST deliver `McpTold::Exited` BEFORE `release8b` is written (while child is
+  //        still alive, `waitid == 0`), and after releasing `release8b` MUST reap cleanly via `Some(e) =>`
+  //        `reap_until_stopped` (`waitid == -1`, zero zombie).
+  let err_reap_script = root + "/reap-err-mcp.sh"
+  fs_write(
+    w,
+    err_reap_script,
+    "#!/bin/sh\nIFS= read -r _init\nexec 1>&-\nIFS= read -r _go <\"" + release8b + "\"\nexit 0\n",
+  )?
+  let cfg8b = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("command", base_codec::json_str("/bin/sh")),
+      ("args", base_codec::json_arr([base_codec::json_str(err_reap_script)])),
+    ]),
+  )
+  let asks8b : Channel[host_upkeep::StdioAsk] = Channel::new(4)
+  let told8b : Channel[host_upkeep::McpTold] = Channel::new(4)
+  let pid8b_ch : Channel[Int] = Channel::new(2)
+  let stop8b = host_runtime::CancelToken::new()
+  let mut got_exited8b = false
+  let mut alive_at_exited8b = -2
+  let mut pid8b = 0
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      host_upkeep::run_stdio_server(
+        w,
+        "reap-err",
+        1,
+        cfg8b,
+        asks8b,
+        told8b,
+        stop8b,
+        reap_on_end=Some(fn(ww : World, c : proc::Child) -> Bool {
+          let _ = pid8b_ch.send(proc::child_pid(c))
+          host_upkeep::reap_bounded_child(ww, c, 0L)
+        }),
+      )
+    })
+    match told8b.recv_timeout(5000L) {
+      Ok(Some(Exited(_, _, _))) => got_exited8b = true
+      _ => ()
+    }
+    match pid8b_ch.recv_timeout(1000L) {
+      Ok(Some(p)) => pid8b = p
+      _ => ()
+    }
+    if pid8b > 0 {
+      alive_at_exited8b = upkeep_child_exited_nowait(pid8b)
+    }
+    let _ = fs_write(w, release8b, "go\n")
+  })
+  if !got_exited8b {
+    return Err("case 8b did not receive McpTold::Exited while child blocked on release FIFO")
+  }
+  if pid8b <= 0 || alive_at_exited8b != 0 {
+    return Err("case 8b child not alive when McpTold::Exited arrived: pid=" + pid8b.to_string() + ", waitid=" + alive_at_exited8b.to_string())
+  }
+  let w8b_until = clock_monotonic_us() + 1000000L
+  let mut w8b = upkeep_child_exited_nowait(pid8b)
+  while w8b == 0 && clock_monotonic_us() < w8b_until {
+    sleep_ms(w, 10)
+    w8b = upkeep_child_exited_nowait(pid8b)
+  }
+  if w8b != -1 {
+    return Err("case 8b abnormal-exit branch left zombie/unreaped child (waitid=" + w8b.to_string() + ")")
+  }
+
+  //    (c) Stop-cancellation path: child blocks on `release8c` FIFO; calling `reap_until_stopped` with an
+  //        already-cancelled `stop` token MUST return `false` without waiting for `release8c` (a helper
+  //        releases `release8c` immediately once `reap_until_stopped` returns, or after 150ms if mutated to
+  //        ignore `stop`, so a `while true` mutation deterministically returns `true` and fails fast).
+  let release8c = root + "/reap-cancel-release.fifo"
+  match proc::child_spawn(w, ["mkfifo", release8c], opts) {
+    Ok(mk) => {
+      let _ = proc::child_wait(w, mk)
+      proc::child_close(w, mk)
+    }
+    Err(e) => return Err("mkfifo8c failed: " + e)
+  }
+  let cancel_script = root + "/reap-cancel-child.sh"
+  fs_write(w, cancel_script, "#!/bin/sh\nIFS= read -r _go <\"" + release8c + "\"\nexit 0\n")?
+  let cancel_child = match proc::child_spawn(w, ["/bin/sh", cancel_script], opts) {
+    Ok(c) => c
+    Err(e) => return Err("cancel_child spawn failed: " + e)
+  }
+  let stop8c = host_runtime::CancelToken::new()
+  host_runtime::cancel(stop8c)
+  let release_now : Channel[Unit] = Channel::new(2)
+  let mut reaped8c = true
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = release_now.recv_timeout(150L)
+      let _ = fs_write(w, release8c, "go\n")
+    })
+    reaped8c = host_upkeep::reap_until_stopped(w, cancel_child, stop8c)
+    let _ = release_now.send(())
+  })
+  if reaped8c {
+    return Err("case 8c cancelled reap_until_stopped unexpectedly returned true")
+  }
+  Ok(())
+}

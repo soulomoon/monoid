@@ -259,8 +259,9 @@ export function profileRuntimes(p: Profile): Runtime[] {
     // xAI's key runs Grok Build too (its own API, not one of the protocols). A Kimi sign-in runs Claude Code alone: only
     // it reads its key again as the token is renewed (`keyFile`).
     if (kimiSignedIn(p)) return ["claude"];
-    // A server the station starts (Portato) runs Claude Code alone: the one runtime tried on it.
-    if (found[0].served) return ["claude"];
+    // A server the station starts runs Claude Code alone where only Anthropic is declared (Portato, Ollama, llama.cpp,
+    // LM Studio); one speaking all protocols (Splash) runs every runtime its endpoints support.
+    if (found[0].served && found[0].protocols.length === 1 && found[0].protocols[0] === "anthropic") return ["claude"];
     // A Google Vertex AI service account runs the Antigravity CLI alone; a Gemini key runs it too.
     if (found[0].id === "google-vertex") return ["agy"];
     return found[0].id === "xai" ? [...runtimesOf(found[1]), "grok"] : found[0].id === "google" ? [...runtimesOf(found[1]), "agy"] : runtimesOf(found[1]);

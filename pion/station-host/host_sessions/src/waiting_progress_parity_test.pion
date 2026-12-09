@@ -1,0 +1,384 @@
+// Top-level production parity tests for `station/test/waiting-progress.test.ts`:
+// Exercises `post.pion::post_state_at` -> `waiting_timers.pion::arm_mid_turn_wait` /
+// `slide_mid_turn_wait` / `cancel_mid_turn_wait` / `poll_mid_turn_waits` on real SQLite.
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+test "parity(waiting-progress): mid-turn waiting timer steers open turn after chat_state(waiting), slides on tool calls, and cancels on all_done" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  let key = "chat:wp-1"
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w','tok',1,1,1,'ws1')", [base_codec::json_str(key)]).is_ok(), "session")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','C1','100.1',?1,1)", [base_codec::json_str(key)]).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'ember',1)", [base_codec::json_str(key)]).is_ok(), "ts")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('turn-wp',?1,1,'input',1000)", [base_codec::json_str(key)]).is_ok(), "turn")
+
+  let owner = wt_test_owner("/tmp/wp-test-" + clock_monotonic_us().to_string())
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set(key, Running::{
+    progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "", steerable: true,
+    input: steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+    stop: host_runtime::CancelToken::new(), turn: "turn-wp", thread_id: 1L, trigger_ts: "", opening: false,
+  })
+
+  // 1. Call top-level `post_state_at` with wall-clock now_ms=1700000000000 and monotonic now_mono_ms=10000ms.
+  let wait_args = base_codec::json_obj([
+    ("kind", base_codec::json_str("waiting")),
+    ("seconds", base_codec::json_int(60)),
+    ("for", base_codec::json_str("run build")),
+  ])
+  let _ = post_state_at(db, owner, key, wait_args, false, 1700000000000L, now_mono_ms=10000L)
+  // Verify actor wakeup delay includes the monotonic mid-turn wait.
+  debug_assert(waiting_delay_ms(owner, 10000L) == 60000L, "waiting_delay_ms must include mid-turn wait")
+  // At t=69000ms (59s elapsed): NOT steered yet.
+  debug_assert(poll_mid_turn_waits(db, owner, 69000L) == 0, "must not fire before declared 60s wait")
+  debug_assert(!(steer.try_recv() is Ok(Some(_))), "no steer before deadline")
+  // At t=71000ms (61s elapsed): steers waitOver into the open turn and clears turns.declared!
+  debug_assert(poll_mid_turn_waits(db, owner, 71000L) == 1, "must steer once wait elapses")
+  match steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (60 seconds)"), "steer mentions 60s: " + msg)
+    _ => panic("expected waitOver steer")
+  }
+  let decl_after = match db.first("SELECT declared FROM turns WHERE id='turn-wp'", []) { Ok(Some(r)) => text_column(r, "declared"); _ => "err" }
+  debug_assert(decl_after == "", "clears declared after steering so agent re-declares, got " + decl_after)
+
+  // 2. Re-declare waiting(30s) at mono=80000ms, then slide at mono=100000ms (active tool call).
+  let wait2 = base_codec::json_obj([
+    ("kind", base_codec::json_str("waiting")),
+    ("seconds", base_codec::json_int(30)),
+    ("for", base_codec::json_str("retry build")),
+  ])
+  let _ = post_state_at(db, owner, key, wait2, false, 1700000080000L, now_mono_ms=80000L)
+  debug_assert(slide_mid_turn_wait(owner, key, 100000L), "slide_mid_turn_wait returns true")
+  // Original 110000ms deadline no longer fires because tool call slid deadline to 130000ms.
+  debug_assert(poll_mid_turn_waits(db, owner, 115000L) == 0, "slid timer does not fire at original deadline")
+  debug_assert(poll_mid_turn_waits(db, owner, 131000L) == 1, "slid timer fires at 130s")
+  match steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (30 seconds)"), "steer mentions 30s")
+    _ => panic("expected second waitOver steer")
+  }
+
+  // 3. Re-declare waiting(30s) then declare all_done -> cancels mid-turn wait cleanly.
+  let _ = post_state_at(db, owner, key, wait2, false, 1700000140000L, now_mono_ms=140000L)
+  let done_args = base_codec::json_obj([
+    ("kind", base_codec::json_str("all_done")),
+    ("done", base_codec::json_str("build passed")),
+  ])
+  let _ = post_state_at(db, owner, key, done_args, false, 1700000145000L, now_mono_ms=145000L)
+  debug_assert(poll_mid_turn_waits(db, owner, 300000L) == 0, "all_done cancels mid-turn wait")
+  debug_assert(!(steer.try_recv() is Ok(Some(_))), "no further steer after all_done")
+
+  // 4. Active watch job regression (`waiting-progress.test.ts:93-97`): watch=true with running watch job
+  // re-arms without steering while the watch job runs, then wakes ONCE after the watch job stops.
+  debug_assert(
+    db.run(
+      "INSERT INTO jobs(id,token,session_key,state,watch,name,command,cwd,started_at,log) VALUES('wj1','wj1',?1,'running',1,'ci-watch','','',10,'')",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed running watch job",
+  )
+  let watch_wait = base_codec::json_obj([
+    ("kind", base_codec::json_str("waiting")),
+    ("watch", base_codec::json_bool(true)),
+    ("seconds", base_codec::json_int(30)),
+    ("for", base_codec::json_str("watch ci")),
+  ])
+  let _ = post_state_at(db, owner, key, watch_wait, false, 1700000200000L, now_mono_ms=1000L)
+  // Stage A: at 31000ms while watch job is still running -> re-arms to 61000ms, zero steer, declared stays 'waiting'.
+  debug_assert(poll_mid_turn_waits(db, owner, 31000L) == 0, "active watch job must not be woken early by mid-turn wait")
+  debug_assert(!(steer.try_recv() is Ok(Some(_))), "no early steer while watch job is running")
+  let watch_decl = match db.first("SELECT declared FROM turns WHERE id='turn-wp'", []) { Ok(Some(r)) => text_column(r, "declared"); _ => "" }
+  debug_assert(watch_decl == "waiting", "turns.declared must stay 'waiting' while watch job runs, got " + watch_decl)
+  // Stage B: watch job stops -> at re-armed deadline (67000ms), steers ONCE, clears declared, and removes entry.
+  debug_assert(db.run("UPDATE jobs SET state='stopped' WHERE id='wj1'", []).is_ok(), "stop watch job")
+  debug_assert(poll_mid_turn_waits(db, owner, 67000L) == 1, "must wake once after watch job stops")
+  match steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (30 seconds)"), "watch-ended steer mentions 30s: " + msg)
+    _ => panic("expected single steer after watch job stopped")
+  }
+  let decl_after_watch = match db.first("SELECT declared FROM turns WHERE id='turn-wp'", []) { Ok(Some(r)) => text_column(r, "declared"); _ => "err" }
+  debug_assert(decl_after_watch == "", "declared must be cleared after watch-ended steer, got " + decl_after_watch)
+  debug_assert(poll_mid_turn_waits(db, owner, 120000L) == 0, "no second steer after entry removed")
+
+  // 5. Mid-turn wait carries 10-minute silent progress reminder when silence >= 600s (`waiting-progress.test.ts:492-508`).
+  let wait_long = base_codec::json_obj([
+    ("kind", base_codec::json_str("waiting")),
+    ("seconds", base_codec::json_int(600)),
+    ("for", base_codec::json_str("long build")),
+  ])
+  let _ = post_state_at(db, owner, key, wait_long, false, 1000L, now_mono_ms=200000L)
+  debug_assert(poll_mid_turn_waits(db, owner, 801000L, home=fn() -> String { "ws1" }, now_wall_ms=602000L) == 1, "fires 600s mid-turn wait")
+  match steer.try_recv() {
+    Ok(Some(msg)) => {
+      debug_assert(msg.contains("waiting on work you started (600 seconds)"), "600s steer text: " + msg)
+      debug_assert(msg.contains("You have not posted in the chat for 10 minutes."), "carries 10m silent progress reminder: " + msg)
+    }
+    _ => panic("expected 600s mid-turn steer with silent progress reminder")
+  }
+
+  // 6. Mid-turn wait handover across restart (`waiting-progress.test.ts:139-182`):
+  // snapshot_mid_turn_waits -> left_running -> write_handover_file -> claim_handover_file -> restore_handed.
+  let data_dir = owner.data
+  debug_assert(station_sys::mkdir_p(data_dir + "/run"), "mkdir run")
+  let runners_dir = data_dir + "/run/runners"
+  debug_assert(station_sys::mkdir_p(runners_dir), "mkdir runners")
+  let rid = claude_runner(key)
+  let me = "{\"runner\":" + host_shim::pid().to_string() + "}"
+  debug_assert(station_sys::write_file_mode(runners_dir + "/" + rid + ".json", me.to_bytes(), 384, false), "seed runner file")
+  let _ = post_state_at(db, owner, key, wait_args, false, 1700000000000L, now_mono_ms=1000000L)
+  let snap_mid = snapshot_mid_turn_waits(data_dir, 1025000L)
+  match snap_mid.get(key) {
+    Some((left_ms, secs, dseq)) => debug_assert(left_ms == 35000L && secs == 60L && dseq > 0L, "midWaitingMs=35000, midWaitingSeconds=60, decl_seq>0")
+    None => panic("missing mid-turn snapshot")
+  }
+  let handed_turns_map : Map[String, String] = Map::new()
+  handed_turns_map.set(key, "turn-wp")
+  let exported = left_running(db, data_dir, 1700000025000L, [(key, rid, "")], handed_turns_map, now_mono=1025000L, waiting=Some(owner.waiting), mid_waiting=Some(snap_mid))
+  debug_assert(write_handover_file(data_dir + "/run", exported).is_ok(), "write handover.json")
+  cancel_mid_turn_wait(owner, key)
+  let (claimed, _said) = claim_handover_file(data_dir + "/run")
+  debug_assert(claimed.has_snapshot, "claimed handover snapshot")
+  match claimed.mid_waiting.get(key) {
+    Some((tid, left_ms, secs, dseq)) => debug_assert(tid == "turn-wp" && left_ms == 35000L && secs == 60L && dseq > 0L, "claimed midWaiting turn/ms/secs/decl_seq")
+    None => panic("claimed handover missing mid_waiting")
+  }
+  restore_handed(db, owner, claimed, 1700000025000L, 2000000L)
+  claimed.settle()
+  // Does not fire before remaining 35s elapses, fires right after.
+  debug_assert(poll_mid_turn_waits(db, owner, 2030000L) == 0, "does not fire before remaining 35s after handover")
+  debug_assert(poll_mid_turn_waits(db, owner, 2036000L) == 1, "fires remaining mid-turn wait after handover")
+  match steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (60 seconds)"), "post-handover steer mentions 60s: " + msg)
+    _ => panic("expected post-handover mid-turn steer")
+  }
+  let _ = station_sys::unlink(runners_dir + "/" + rid + ".json")
+  let _ = station_sys::rmdir(runners_dir)
+  let _ = station_sys::rmdir(data_dir + "/run")
+  let _ = station_sys::rmdir(data_dir)
+
+  db.close()
+}
+
+test "parity(waiting-progress): active runner first waiting crossing handover preserves reply and fires waitOver once" {
+  // Part A: Active runner's first `waiting` committed off-actor and its `StateWriteDone` is still queued
+  // in the actor mailbox when `settle_for_handover_at` runs -> must apply `MID_TURN_WAITS`, send the
+  // committed HTTP 200 reply, capture `midWaitingMs` in `handover.json`, and steer exactly once after expiry.
+  let dir = scratch("wp-handover-first-wait")
+  let run_dir = dir + "/run"
+  let runners_dir = run_dir + "/runners"
+  debug_assert(station_sys::mkdir_p(runners_dir), "mkdir runners")
+  let db = hr_open_db(dir)
+  let key = "chat:wp-ho-1"
+  let rid = claude_runner(key)
+  let me = "{\"runner\":" + host_shim::pid().to_string() + "}"
+  debug_assert(station_sys::write_file_mode(runners_dir + "/" + rid + ".json", me.to_bytes(), 384, false), "seed runner file")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w','tok',1,1,1,'ws1')", [base_codec::json_str(key)]).is_ok(), "session")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','C1','100.1',?1,1)", [base_codec::json_str(key)]).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'ember',1)", [base_codec::json_str(key)]).is_ok(), "ts")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,thread,kind,started_at,declared,wait_seconds,state_seq) VALUES('turn-ho-1',?1,1,'input',1000,'waiting',60,1)", [base_codec::json_str(key)]).is_ok(), "turn")
+
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let hooks = ActorHooks::{
+    clock: Some(ActorClock::new(1700000000000L, 500000L)),
+    runner_launches: None,
+  }
+  let owner = TurnOwner::{ ..wt_test_owner(dir), hooks: Some(hooks) }
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set(key, Running::{
+    progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "", steerable: true,
+    input: steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+    stop: host_runtime::CancelToken::new(), turn: "turn-ho-1", thread_id: 1L, trigger_ts: "", opening: false,
+  })
+  // Warm runner stays alive across settle (joined channel never receives -> left_turns keeps turn-ho-1).
+  let wbox_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox = match wbox_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.warm.set(key, WarmRunner::{ id: rid, stamp: "st-1", signature: "sig", box: wbox, stop: host_runtime::CancelToken::new(), leave: host_runtime::CancelToken::new(), joined: Channel::new(1), told: Channel::new(1), idle_at: 0L, no_local_tools: false, lease: None })
+
+  // Enqueue queued StateWriteDone with NO prior MID_TURN_WAITS entry for this turn.
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+  let rep_ch : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(box.send(Request::StateWriteDone(key, "turn-ho-1", "waiting", 60L, false, true, 1L, 1L, Some((host_http::Pending::waiting(rep_ch), reply(200, "{\"ok\":\"queued\"}"))))), "enqueue StateWriteDone")
+  let (handed, told) = settle_for_handover_at(None, engine, db, owner, box, fn() -> Int64 { 1700000000000L }, wait_ms=20L)
+  debug_assert(handed.get(key) == Some("turn-ho-1"), "active runner turn handed over")
+  let got_rep = match rep_ch.recv_timeout(1000L) { Ok(Some(r)) => r; _ => panic("settle_for_handover_at must deliver queued StateWriteDone reply") }
+  debug_assert(got_rep.status == 200 && got_rep.body == "{\"ok\":\"queued\"}", "queued waiting reply delivered: " + got_rep.body)
+
+  // Snapshot into handover.json at mono=510000ms (10s elapsed -> 50s left) and restore on successor actor.
+  let snap_mid = snapshot_mid_turn_waits(dir, 510000L)
+  match snap_mid.get(key) {
+    Some((left_ms, secs, dseq)) => debug_assert(left_ms == 50000L && secs == 60L && dseq == 1L, "queued StateWriteDone armed MID_TURN_WAITS with decl_seq=1 before snapshot")
+    None => panic("missing mid-turn snapshot after settle_for_handover_at")
+  }
+  let exported = left_running(db, dir, 1700000010000L, runner_keys(owner, told), handed, now_mono=510000L, waiting=Some(owner.waiting), mid_waiting=Some(snap_mid))
+  debug_assert(write_handover_file(run_dir, exported).is_ok(), "write handover.json (Part A)")
+  cancel_mid_turn_wait(owner, key)
+
+  let next_steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let next_steer = match next_steer_r { Ok(m) => m; Err(e) => panic(e) }
+  let next_owner = wt_test_owner(dir)
+  next_owner.active.set(key, Running::{
+    progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "", steerable: true,
+    input: next_steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+    stop: host_runtime::CancelToken::new(), turn: "turn-ho-1", thread_id: 1L, trigger_ts: "", opening: false,
+  })
+  let (claimed_a, _) = claim_handover_file(run_dir)
+  restore_handed(db, next_owner, claimed_a, 1700000010000L, 2000000L)
+  claimed_a.settle()
+  debug_assert(poll_mid_turn_waits(db, next_owner, 2049000L) == 0, "Part A: no steer before remaining 50s")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 2051000L) == 1, "Part A: steers once after remaining 50s")
+  match next_steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (60 seconds)"), "Part A steer text: " + msg)
+    _ => panic("Part A: expected waitOver steer")
+  }
+  debug_assert(poll_mid_turn_waits(db, next_owner, 2120000L) == 0, "Part A: no duplicate steer")
+
+  // Part B: Off-actor StateWriteRetryJob commits `waiting(45s)` AFTER `handover.json` snapshotted an
+  // empty `MID_TURN_WAITS` and actor mailbox is already stopped -> worker delivers HTTP 200 via
+  // direct fallback AND successor `restore_mid_turn_waits` recovers persisted `waiting(45s)` from SQLite.
+  let empty_mid : Map[String, (Int64, Int64, Int64)] = Map::new()
+  let exported_b = left_running(db, dir, 1700000100000L, [(key, rid, "")], handed, now_mono=600000L, waiting=Some(owner.waiting), mid_waiting=Some(empty_mid))
+  debug_assert(write_handover_file(run_dir, exported_b).is_ok(), "write handover.json (Part B without midWaitingMs)")
+  let stopped_box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
+  let stopped_box = match stopped_box_r { Ok(b) => b; Err(e) => panic(e) }
+  stopped_box.stop()
+  let late_ch : Channel[host_http::Reply] = Channel::new(1)
+  let late_job = StateWriteRetryJob::{
+    stop: host_runtime::CancelToken::new(),
+    data: dir,
+    session: key,
+    turn_id: "turn-ho-1",
+    post: false,
+    args_str: base_codec::json_stringify(base_codec::json_obj([
+      ("kind", base_codec::json_str("waiting")),
+      ("for", base_codec::json_str("post-snapshot wait")),
+      ("seconds", base_codec::json_int(45)),
+    ])),
+    rid: "77",
+    box: stopped_box,
+    done: host_http::Pending::waiting(late_ch),
+    busy_wait_ms: 5000,
+    deadline_ms: 5000L,
+    on_busy: None,
+  }
+  late_job.run_with_clock(fn() -> Int64 { 1700000100500L })
+  let late_rep = match late_ch.recv_timeout(1000L) { Ok(Some(r)) => r; _ => panic("Part B: late StateWriteRetryJob must deliver HTTP 200 fallback") }
+  debug_assert(late_rep.status == 200 && !late_rep.body.contains("isError"), "Part B: late waiting reply 200 ok: " + late_rep.body)
+  let (claimed_b, _) = claim_handover_file(run_dir)
+  debug_assert(claimed_b.mid_waiting.get(key).is_none(), "Part B snapshot intentionally omits midWaitingMs")
+  restore_handed(db, next_owner, claimed_b, 1700000100500L, 3000000L)
+  claimed_b.settle()
+  debug_assert(poll_mid_turn_waits(db, next_owner, 3044000L) == 0, "Part B: no steer before 45s")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 3046000L) == 1, "Part B: DB fallback steers once after 45s")
+  match next_steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (45 seconds)"), "Part B steer text: " + msg)
+    _ => panic("Part B: expected waitOver steer from DB fallback")
+  }
+  debug_assert(poll_mid_turn_waits(db, next_owner, 3120000L) == 0, "Part B: no duplicate steer")
+
+  // Part C: Stale snapshot (60s, decl_seq=10, 5s left) superseded by post-snapshot re-declaration
+  // with DIFFERENT seconds (600s, decl_seq=11): successor must ignore stale 5s snapshot and arm 600s.
+  let stale_mid_c : Map[String, (Int64, Int64, Int64)] = Map::new()
+  stale_mid_c.set(key, (5000L, 60L, 10L))
+  let exported_c = left_running(db, dir, 1700000200000L, [(key, rid, "")], handed, now_mono=700000L, waiting=Some(owner.waiting), mid_waiting=Some(stale_mid_c))
+  debug_assert(write_handover_file(run_dir, exported_c).is_ok(), "write handover.json (Part C stale 60s seq=10)")
+  debug_assert(db.run("UPDATE turns SET declared='waiting', wait_seconds=600, state_seq=11 WHERE id='turn-ho-1'", []).is_ok(), "post-snapshot 600s seq=11")
+  let (claimed_c, _) = claim_handover_file(run_dir)
+  restore_handed(db, next_owner, claimed_c, 1700000200000L, 4000000L)
+  claimed_c.settle()
+  debug_assert(poll_mid_turn_waits(db, next_owner, 4006000L) == 0, "Part C: stale 5s snapshot must NOT clobber newer 600s seq=11")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 4599000L) == 0, "Part C: newer 600s wait does not fire at 599s")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 4601000L) == 1, "Part C: newer 600s wait fires once at 601s")
+  match next_steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (600 seconds)"), "Part C steer text: " + msg)
+    _ => panic("Part C: expected 600s steer")
+  }
+  debug_assert(poll_mid_turn_waits(db, next_owner, 4700000L) == 0, "Part C: no duplicate steer")
+
+  // Part D: Stale snapshot (60s, decl_seq=20, 5s left) superseded by post-snapshot re-declaration
+  // with SAME seconds (60s, decl_seq=21): decl_seq mismatch still prevents stale 5s timer from firing early.
+  let stale_mid_d : Map[String, (Int64, Int64, Int64)] = Map::new()
+  stale_mid_d.set(key, (5000L, 60L, 20L))
+  let exported_d = left_running(db, dir, 1700000300000L, [(key, rid, "")], handed, now_mono=800000L, waiting=Some(owner.waiting), mid_waiting=Some(stale_mid_d))
+  debug_assert(write_handover_file(run_dir, exported_d).is_ok(), "write handover.json (Part D stale 60s seq=20)")
+  debug_assert(db.run("UPDATE turns SET declared='waiting', wait_seconds=60, state_seq=21 WHERE id='turn-ho-1'", []).is_ok(), "post-snapshot 60s seq=21")
+  let (claimed_d, _) = claim_handover_file(run_dir)
+  restore_handed(db, next_owner, claimed_d, 1700000300000L, 5000000L)
+  claimed_d.settle()
+  debug_assert(poll_mid_turn_waits(db, next_owner, 5006000L) == 0, "Part D: stale 5s snapshot must NOT fire early on same-seconds re-declare seq=21")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 5059000L) == 0, "Part D: fresh 60s wait does not fire at 59s")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 5061000L) == 1, "Part D: fresh 60s wait fires once at 61s")
+  match next_steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (60 seconds)"), "Part D steer text: " + msg)
+    _ => panic("Part D: expected 60s steer")
+  }
+  debug_assert(poll_mid_turn_waits(db, next_owner, 5120000L) == 0, "Part D: no duplicate steer")
+
+  // Part E: Legacy snapshot format without `midWaitingDeclSeq` (decl_seq=0):
+  //   E1) first-time wait (`state_seq=1`) with matching seconds (60s) preserves remaining 35s;
+  //   E2) mismatched wait_seconds (snapshot 60s/5s left vs DB 300s) falls back to DB 300s;
+  //   E3) multi-declaration turn (`state_seq=21 > 1`, same-seconds 60s -> 60s) refuses stale 5s
+  //       snapshot and re-arms fresh 60s from DB so a post-snapshot re-declare is never cleared early.
+  let legacy_mid : Map[String, (Int64, Int64, Int64)] = Map::new()
+  legacy_mid.set(key, (35000L, 60L, 0L))
+  let exported_e = left_running(db, dir, 1700000400000L, [(key, rid, "")], handed, now_mono=900000L, waiting=Some(owner.waiting), mid_waiting=Some(legacy_mid))
+  debug_assert(write_handover_file(run_dir, exported_e).is_ok(), "write handover.json (Part E1 legacy first wait)")
+  debug_assert(db.run("UPDATE turns SET declared='waiting', wait_seconds=60, state_seq=1 WHERE id='turn-ho-1'", []).is_ok(), "legacy compat first wait 60s seq=1")
+  let (claimed_e, _) = claim_handover_file(run_dir)
+  match claimed_e.mid_waiting.get(key) {
+    Some((tid, left_ms, secs, dseq)) => debug_assert(tid == "turn-ho-1" && left_ms == 35000L && secs == 60L && dseq == 0L, "Part E1 legacy snapshot parsed with decl_seq=0")
+    None => panic("Part E1: expected legacy mid_waiting")
+  }
+  restore_handed(db, next_owner, claimed_e, 1700000400000L, 6000000L)
+  claimed_e.settle()
+  debug_assert(poll_mid_turn_waits(db, next_owner, 6034000L) == 0, "Part E1: legacy first-wait snapshot does not fire before 35s")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 6036000L) == 1, "Part E1: legacy first-wait snapshot steers once after 35s")
+  match next_steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (60 seconds)"), "Part E1 steer text: " + msg)
+    _ => panic("Part E1: expected legacy 60s steer")
+  }
+  let legacy_mid2 : Map[String, (Int64, Int64, Int64)] = Map::new()
+  legacy_mid2.set(key, (5000L, 60L, 0L))
+  let exported_e2 = left_running(db, dir, 1700000450000L, [(key, rid, "")], handed, now_mono=950000L, waiting=Some(owner.waiting), mid_waiting=Some(legacy_mid2))
+  debug_assert(write_handover_file(run_dir, exported_e2).is_ok(), "write handover.json (Part E2 legacy mismatch)")
+  debug_assert(db.run("UPDATE turns SET declared='waiting', wait_seconds=300, state_seq=1 WHERE id='turn-ho-1'", []).is_ok(), "legacy mismatch 300s seq=1")
+  let (claimed_e2, _) = claim_handover_file(run_dir)
+  restore_handed(db, next_owner, claimed_e2, 1700000450000L, 7000000L)
+  claimed_e2.settle()
+  debug_assert(poll_mid_turn_waits(db, next_owner, 7006000L) == 0, "Part E2: legacy mismatched 5s snapshot must NOT clobber DB 300s")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 7299000L) == 0, "Part E2: DB 300s does not fire at 299s")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 7301000L) == 1, "Part E2: DB 300s fires once at 301s")
+  match next_steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (300 seconds)"), "Part E2 steer text: " + msg)
+    _ => panic("Part E2: expected DB fallback 300s steer")
+  }
+  let legacy_mid3 : Map[String, (Int64, Int64, Int64)] = Map::new()
+  legacy_mid3.set(key, (5000L, 60L, 0L))
+  let exported_e3 = left_running(db, dir, 1700000500000L, [(key, rid, "")], handed, now_mono=980000L, waiting=Some(owner.waiting), mid_waiting=Some(legacy_mid3))
+  debug_assert(write_handover_file(run_dir, exported_e3).is_ok(), "write handover.json (Part E3 legacy 60->60 seq 20->21)")
+  debug_assert(db.run("UPDATE turns SET declared='waiting', wait_seconds=60, state_seq=21 WHERE id='turn-ho-1'", []).is_ok(), "legacy 60->60 re-declare seq=21")
+  let (claimed_e3, _) = claim_handover_file(run_dir)
+  restore_handed(db, next_owner, claimed_e3, 1700000500000L, 8000000L)
+  claimed_e3.settle()
+  debug_assert(poll_mid_turn_waits(db, next_owner, 8006000L) == 0, "Part E3: legacy 5s snapshot must NOT clear same-seconds re-declare seq=21 early")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 8059000L) == 0, "Part E3: DB fallback 60s does not fire at 59s")
+  debug_assert(poll_mid_turn_waits(db, next_owner, 8061000L) == 1, "Part E3: DB fallback 60s fires once at 61s")
+  match next_steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("waiting on work you started (60 seconds)"), "Part E3 steer text: " + msg)
+    _ => panic("Part E3: expected DB fallback 60s steer for seq=21")
+  }
+  debug_assert(poll_mid_turn_waits(db, next_owner, 8120000L) == 0, "Part E3: no duplicate steer")
+
+  engine.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

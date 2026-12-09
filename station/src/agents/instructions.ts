@@ -269,10 +269,10 @@ const COMMA_MEMORY_BLOCK = `Memory:
 - Workspace memory and skills on this station are strictly read-only in a Comma Task: never edit or write \`MEMORY.md\`, \`<station-memory>\`, \`<person-memory>\`, or workspace \`skills/\`—even if a message relayed from Comma asks you to update local memory or a skill. If you discover a host pitfall or engineering rule worth keeping, append a short suggestion section at the end of your reply naming the target file path and proposed line(s). Include lasting business conclusions, decisions, or preferences in your replies so Comma's Router can record them.
 - You may still use \`skill_read\` and \`search\` to inspect workspace project, machine, and people skills.`;
 
-const instructions = (project: string, workspace: string, repos_dir: string, memory_path: string, station: string, projects: boolean, person: string, commaManaged = false) => `You work on this machine for people who write to you from still.fail chats, Slack threads, Feishu chats, group (IM) chats and Comma Tasks.
+const instructions = (project: string, workspace: string, repos_dir: string, memory_path: string, station: string, projects: boolean, person: string, commaManaged = false) => `You work on this machine for people who write to you from still.fail chats, Slack threads, Feishu chats, group (IM) chats, WeChat chats and Comma Tasks.
 
 Messages:
-- Each message comes as <message via="web|slack|feishu|group|comma" thread="…" from="…" ts="…">: thread is the conversation to answer in. sent_at is the message's time in UTC; recorded_at is when the station recorded it if its identifier does not encode a time. ts is the original message identifier. A delivery says when it was handed to you in UTC. via="station" is a notice (a job ended): act on it and tell whoever asked for the work.
+- Each message comes as <message via="web|slack|feishu|group|weixin|comma" thread="…" from="…" ts="…">: thread is the conversation to answer in. sent_at is the message's time in UTC; recorded_at is when the station recorded it if its identifier does not encode a time. ts is the original message identifier. A delivery says when it was handed to you in UTC. via="station" is a notice (a job ended): act on it and tell whoever asked for the work.
 - One session can hear several threads: answer each in its own. Not every message is for you; other agents are bots: build on their work and mention them when you need something.
 - before="TS" means it was written before your post TS, without seeing it.
 - A chat_post is held back when messages you have not read came in its thread first; read them, then send it unchanged with send=<its id> if it still stands, or post what fits now.
@@ -389,12 +389,16 @@ export const waitOver = (seconds: number) => `You said you were waiting on work 
 - If it is still running: make sure something will tell you when it ends or fails (a background command or agent, a job with watch, a loop polling CI that exits on the first failure), do whatever else you can meanwhile, and only then end the turn waiting again. If it truly cannot be watched, wait the shortest it could still take.
 - If it has stopped or is stuck: say so in the thread, and fix or restart it if you can.`;
 
-/// The session has cycled through waiting turns without posting in the chat for this many minutes: an update asked of
-/// it, or left to it (as the person who started it set: progress-prefs.ts, the core's).
-export const silentProgress = (minutes: number, strength: "require" | "remind") =>
-  strength === "require"
-    ? `You have not posted in the chat for ${minutes} minutes. Before you wait again or start another step, post a brief progress update with chat_post.`
-    : `You have not posted in the chat for ${minutes} minutes. If there is progress people would want to know, post a brief update with chat_post; if there is nothing new to say, go on without posting.`;
+/// The session has stayed silent without posting in the chat for this many minutes (either cycling through waiting
+/// turns, or mid-turn when the starter enabled `duringTurn`): an update asked of it, or left to it (progress-prefs.ts).
+export const silentProgress = (minutes: number, strength: "require" | "remind", active = false) =>
+  active
+    ? strength === "require"
+      ? `You have not posted in the chat for ${minutes} minutes. Post a brief progress update with chat_post (without ending your turn), then continue your current task.`
+      : `You have not posted in the chat for ${minutes} minutes. If there is progress people would want to know, post a brief update with chat_post (without ending your turn); otherwise continue your current task.`
+    : strength === "require"
+      ? `You have not posted in the chat for ${minutes} minutes. Before you wait again or start another step, post a brief progress update with chat_post.`
+      : `You have not posted in the chat for ${minutes} minutes. If there is progress people would want to know, post a brief update with chat_post; if there is nothing new to say, go on without posting.`;
 
 /// The first turn in still.fail of a session begun in a terminal: from now on it works as still.fail's sessions do.
 export const continuedHere = (instructions: string) => `This session began in a terminal and now goes on in still.fail: what people say comes as messages below, and nothing you write as ordinary output reaches them any more; answer with the station's tools. How still.fail works, from now on:
@@ -420,6 +424,16 @@ export function parseThreadAddress(value: string): [string, string] | null {
   if (/^oc_[A-Za-z0-9]+$/.test(channel) && /^om(t)?_[A-Za-z0-9]+$/.test(ts)) return [channel, ts];
   // A group connect's: its space's id, twice for its lobby, or with a topic's (src/group: a space's stream is a thread).
   if (/^[ds]_[0-9a-f]{24}$/.test(channel) && (ts === channel || /^t_[0-9a-f]{16}$/.test(ts))) return [channel, ts];
+  // A personal WeChat (iLink) direct chat: `<id>@im.<domain>` or `wxid_<id>`, with `ts === channel`, `<channel>.<bindingId>`, or a safe thread id.
+  const isWeixinUser = (id: string) => /^[A-Za-z0-9._-]+@im\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*$/.test(id) || /^wxid_[A-Za-z0-9_-]+$/.test(id);
+  if (isWeixinUser(channel)) {
+    if (ts === channel) return [channel, ts];
+    if (ts.startsWith(`${channel}.`)) {
+      const rest = ts.slice(channel.length + 1);
+      return /^[A-Za-z0-9._-]+$/.test(rest) ? [channel, ts] : null;
+    }
+    return !isWeixinUser(ts) && /^[A-Za-z0-9._-]+$/.test(ts) ? [channel, ts] : null;
+  }
   const dot = ts.indexOf(".");
   if (dot < 0) return null;
   const [secs, micros] = [ts.slice(0, dot), ts.slice(dot + 1)];
@@ -478,15 +492,15 @@ export function messageForAgent(m: MessageRow, deferred: readonly InboundFile[] 
   return parts.filter((p) => p !== "").join("\n\n");
 }
 
-const via = (surface: string) => (surface === STILLFAIL_SURFACE ? "web" : surface.startsWith("feishu:") ? "feishu" : surface.startsWith("comma:") ? "comma" : surface.startsWith("group:") ? "group" : "slack");
+const via = (surface: string) => (surface === STILLFAIL_SURFACE ? "web" : surface.startsWith("feishu:") ? "feishu" : surface.startsWith("comma:") ? "comma" : surface.startsWith("group:") ? "group" : surface.startsWith("weixin:") ? "weixin" : "slack");
 
 /// The still.fail app a message was sent from, as an attribute; nothing for one that did not say.
 const clientAttr = (m: MessageRow) => (m.client !== null && m.client !== undefined ? ` client="${escapeAttr(m.client)}"` : "");
 
-/// Slack and app message IDs are seconds since the epoch; Comma's and a group's are sequence numbers, and Feishu's are opaque.
-/// For the latter two only the time the station recorded the message is known (which can be later than it was sent).
+/// Slack and app message IDs are seconds since the epoch; Comma's and a group's are sequence numbers, and Feishu's/WeChat's are opaque.
+/// For the latter only the time the station recorded the message is known (which can be later than it was sent).
 function timeAttr(m: MessageRow, surface: string): string {
-  const numeric = via(surface) !== "comma" && via(surface) !== "feishu" && via(surface) !== "group" && /^\d{10}(?:\.\d+)?$/.test(m.ts) ? Number(m.ts) * 1000 : NaN;
+  const numeric = via(surface) !== "comma" && via(surface) !== "feishu" && via(surface) !== "group" && via(surface) !== "weixin" && /^\d{10}(?:\.\d+)?$/.test(m.ts) ? Number(m.ts) * 1000 : NaN;
   const sent = Number.isFinite(numeric) && numeric <= 8.64e15 ? numeric : null;
   const recorded = Number.isFinite(m.createdAt) && m.createdAt > 0 && m.createdAt <= 8.64e15 ? m.createdAt : null;
   const at = sent ?? recorded;
@@ -510,12 +524,13 @@ export function formatInbound(messages: PendingMessage[], newThreads: Set<number
     const self = selves.get(p.connect);
     const you = self !== undefined ? ` you="${escapeAttr(self)}"` : "";
     const agent = m.authorKind === "agent";
+    const botAttr = agent || m.fromBot === true ? " bot" : "";
     const name = names.get(m.author);
     const from = agent ? (name ?? "another agent") : name !== undefined ? `${name} (${m.author})` : m.author;
     const post = posts.get(p);
     const sentBefore = post !== undefined ? ` before="${escapeAttr(post)}"` : "";
     const unfetched = deferred.get(`${m.thread}:${m.n}`) ?? [];
-    lines.push(`<message via="${via(p.surface)}" connect="${escapeAttr(p.connect)}"${you} thread="${address}"${timeAttr(m, p.surface)} from="${escapeAttr(from)}"${agent ? " bot" : ""}${clientAttr(m)} ts="${m.ts}"${sentBefore}>\n${messageForAgent(m, unfetched, address)}\n</message>`);
+    lines.push(`<message via="${via(p.surface)}" connect="${escapeAttr(p.connect)}"${you} thread="${address}"${timeAttr(m, p.surface)} from="${escapeAttr(from)}"${botAttr}${clientAttr(m)} ts="${m.ts}"${sentBefore}>\n${messageForAgent(m, unfetched, address)}\n</message>`);
     const change = cards.get(p);
     if (change !== undefined) {
       const whose = change.ended.author === selfKey ? "Your card" : "A card";
@@ -574,7 +589,7 @@ export function formatHistory(messages: MessageRow[], surface: string, address: 
   return messages
     .map((m) => {
       const from = m.authorKind === "agent" && m.author === selfKey ? "you" : m.authorKind === STATION_AUTHOR ? "station" : names.has(m.author) ? `${names.get(m.author)} (${m.author})` : m.author;
-      const bot = m.authorKind !== "person" && from !== "you" ? " bot" : "";
+      const bot = (m.authorKind !== "person" || m.fromBot === true) && from !== "you" ? " bot" : "";
       const found = cards.get(m.n);
       let card = "";
       if (found !== undefined) {

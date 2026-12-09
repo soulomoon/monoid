@@ -4,9 +4,10 @@
 // opened…).
 //
 // Topics:
-//   driveBrowse {owner, place, view, station, root, path, write?}
+//   driveBrowse {owner, place, view, station, root, path, write?, filter?}
 //                                a folder as a place shows it (`owner`: page or tab; `place`: the client's own name for
-//                                one place, as two sides of the files' page are two)
+//                                one place, as two sides of the files' page are two; `filter`: only the entries of the
+//                                folder shown whose names have it, as the rows and the keys go over them)
 //   filesTabs {workspace}        the files' page's tabs; null before any
 // Calls (drive-browse.ts CALLS):
 //   drive.browse {owner, …, act, …}, drive.arrange {by?, down?, hidden?}, drive.name {name, station?, root?, path?,

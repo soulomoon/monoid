@@ -134,7 +134,8 @@ export const ResourcesLive = Layer.effectDiscard(
     const { hub } = yield* Agents;
     const readers = yield* Readers;
     const underLauncher = yield* Effect.promise(() => launcher());
-    // The station's own memory (ops/self-memory.ts), wherever it runs: on Windows only Node's own is read.
+    // The station's own memory (ops/self-memory.ts), wherever it runs: Node's and its programs' (on Windows as the
+    // runner's `--ps` lists them).
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         // One table a sample: the one `children` read, the governor asking `front` after it.

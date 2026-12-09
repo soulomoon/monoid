@@ -1,0 +1,430 @@
+import "base_codec"
+import "form"
+import "station_cloud"
+import "station_common"
+import "station_rules_bridge"
+
+// Joined-workspace moved-lock pinning (`pinMoved`, 1:1 with `station/src/mesh/moved-pin.ts` and
+// `station/src/mesh/lock-sync.ts:331-355`):
+// When the control plane offers a moved chain for a joined workspace this station pins no lock of
+// (`store.moved_offered`), ask the workspace's listed peers over `stillfail/station/2` for
+// `lock.person.heads`, `lock.person.get`, `lock.bodies.kept`, and `lock.bodies.get`, verify
+// `state4_moved` locally, and pin the chain + logs + bodies ONLY if the verified effective state
+// names this station's key (`me`). Never overwrites a pinned lock and never touches the home lock.
+
+let MOVED_PIN_HEADS_MOST : Int = 1024
+
+enum MovedPinStep {
+  Heads
+  PersonGet(Array[String], Int)
+  BodiesKept
+  BodiesGet
+}
+
+struct MovedPinJob {
+  ws : String
+  entries : Array[form::Json]
+  entries_fp : String
+  peers : Array[String]
+  mut peer_idx : Int
+  mut step : MovedPinStep
+  mut logs : Array[Array[form::Json]]
+  mut bodies : Array[form::Json]
+}
+
+struct MovedPinState {
+  replies : ReplyQueue
+  mut serial : Int64
+  mut dirty : Bool
+  mut draining : Bool
+  busy_ws : Map[String, Bool]
+  inflight : Map[String, Bool]
+  retries : Map[String, (Int64, Int64)]
+  pending : Map[Int64, String]
+  jobs : Map[String, MovedPinJob]
+}
+
+fn MovedPinState::new() -> MovedPinState {
+  MovedPinState::{
+    replies: ReplyQueue::new(64),
+    serial: 0L,
+    dirty: true,
+    draining: false,
+    busy_ws: Map::new(),
+    inflight: Map::new(),
+    retries: Map::new(),
+    pending: Map::new(),
+    jobs: Map::new(),
+  }
+}
+
+fn moved_entries_fp(entries : Array[form::Json]) -> String {
+  let sb = StringBuilder::new()
+  for e in entries {
+    sb.write_string(station_cloud::hash_of_entry(e))
+    sb.write_string(",")
+  }
+  sb.to_string()
+}
+
+fn entries_has_moved(entries : Array[form::Json]) -> Bool {
+  for e in entries {
+    if station_cloud::entry_kind(e) == "moved" { return true }
+  }
+  false
+}
+
+/// Verify an offered moved chain for joined workspace `ws` against `logs` and `bodies` fetched from
+/// a peer, and pin the chain + logs + bodies iff the locally verified effective state names
+/// `self_station_id`. Never touches the home workspace, never overwrites an existing pinned lock,
+/// persists up to `BODIES_OFFER_MOST` (4096) bodies without 1024 truncation, enforces Node's 2-pass
+/// personal-chain quota order (`needed` computed strictly from already-persisted logs + bodies),
+/// and verifies persisted evidence rebuilds `self_station_id` BEFORE writing `lock-<ws>.json`
+/// (rollback-free: write errors leave `lock-<ws>.json` unpinned and `moved_offered` intact for retry
+/// without reverting verified logs or applied local quota resets).
+fn try_pin_moved_in_store(
+  store : station_cloud::CloudStore,
+  self_station_id : String,
+  ws : String,
+  entries : Array[form::Json],
+  entries_fp : String,
+  logs : Array[Array[form::Json]],
+  bodies : Array[form::Json],
+  now_d : Double,
+) -> Result[Bool, String] {
+  if ws.length() == 0 || self_station_id.length() == 0 || store.is_home(Some(ws)) { return Ok(false) }
+  if store.chain(ws=Some(ws)).is_some() || store.left_out(ws, now_d) != Some("unpinned") { return Ok(false) }
+  match store.moved_offered.get(ws) {
+    Some(cur) if moved_entries_fp(cur) == entries_fp => ()
+    _ => return Ok(false)
+  }
+  if !entries_has_moved(entries) { return Ok(false) }
+  let folded = match station_rules_bridge::fold(entries, Some(now_d), verify_fn=store.verify_fn) {
+    Ok(s) => s
+    Err(_) => return Ok(false)
+  }
+  // Pre-check workspace ownership and locally-disabled genesis BEFORE any person/body write or quota spend.
+  if entries.length() == 0 || station_cloud::entry_ws(entries[0]) != ws || folded.ws != ws { return Ok(false) }
+  if store.is_genesis_off(station_cloud::hash_of_entry(entries[0]), ws=Some(ws))? { return Ok(false) }
+  let ws_moved_root = folded.moved
+  let s4 = station_rules_bridge::state4_moved(ws, entries, logs, bodies, now_d, verify_fn=store.verify_fn)
+  if !s4.lock.stations.contains(self_station_id) { return Ok(false) }
+  // Re-check right before committing (offer unchanged, still unpinned).
+  if store.chain(ws=Some(ws)).is_some() { return Ok(false) }
+  match store.moved_offered.get(ws) {
+    Some(cur) if moved_entries_fp(cur) == entries_fp => ()
+    _ => return Ok(false)
+  }
+  // 1) Pass 1: persist person logs under normal per-person quota (`spend_room=false`), never swallowing I/O errors.
+  let refused : Array[Array[form::Json]] = []
+  for log in logs {
+    match person_sub_of(log) {
+      Some(sub) => match take_person_chain(store, sub, ws, log, true, now_d, uncapped=false, spend_room=false) {
+        Ok(_) => ()
+        Err((_, msg)) if msg == PERSON_FULL => refused.push(log)
+        Err((status, msg)) => if status >= 500 { return Err(msg) }
+      }
+      None => ()
+    }
+  }
+  // 2) Persist verified bodies against already-persisted logs (up to BODIES_OFFER_MOST=4096, never truncated at 1024).
+  let b_store = store.bodies(ws=Some(ws))
+  let _ = b_store.take(ws, bodies, fn(h : String) -> Array[lock::Commit] { commits_to_body(store.person_chains, store.person_chains_aside, h) }, fs=Some(store.fs), verify_fn=store.verify_fn, sep=store.sep)?
+  // 3) Pass 2 (strictly aligned with `moved-pin.ts:88-98`): compute `needed` from persisted logs + persisted bodies alone,
+  //    admitting only logs truly required by the moved state past quota (extraneous logs never bypass quota).
+  if refused.length() > 0 {
+    let kept_chains : Array[Array[form::Json]] = []
+    for kv in store.person_chains { kept_chains.push(kv.1) }
+    let s4_kept = station_rules_bridge::state4_moved(ws, entries, kept_chains, b_store.values(), now_d, verify_fn=store.verify_fn)
+    let needed = moved_state_needed_geneses(ws, ws_moved_root, s4_kept, store.person_chains)
+    for log in refused {
+      if log.length() == 0 { continue }
+      match person_sub_of(log) {
+        Some(sub) => {
+          let g = station_cloud::hash_of_entry(log[0])
+          match take_person_chain(store, sub, ws, log, true, now_d, uncapped=needed.contains(g), spend_room=true) {
+            Ok(_) => ()
+            Err((_, msg)) if msg == PERSON_FULL => ()
+            Err((status, msg)) => if status >= 500 { return Err(msg) }
+          }
+        }
+        None => ()
+      }
+    }
+    let _ = b_store.take(ws, bodies, fn(h : String) -> Array[lock::Commit] { commits_to_body(store.person_chains, store.person_chains_aside, h) }, fs=Some(store.fs), verify_fn=store.verify_fn, sep=store.sep)?
+  }
+  // 4) Re-verify from persisted logs + persisted bodies that the effective moved state rebuilds `self_station_id`
+  //    BEFORE writing `lock-<ws>.json`, so no failure can ever strand an unrecoverable pinned lock on disk.
+  let final_chains : Array[Array[form::Json]] = []
+  for kv in store.person_chains { final_chains.push(kv.1) }
+  let s4_persisted = station_rules_bridge::state4_moved(ws, entries, final_chains, b_store.values(), now_d, verify_fn=store.verify_fn)
+  // Intentionally stricter than Node (`moved-pin.ts` checks `stations.has(me)` alone): require `on == "on"`
+  // so a turned-off moved state never pins an inactive lock.
+  if s4_persisted.on != "on" || !s4_persisted.lock.stations.contains(self_station_id) {
+    return Err("persisted moved lock evidence did not rebuild this station")
+  }
+  // 5) Commit `lock-<ws>.json` last, then clear `moved_offered`.
+  let _ = store.take_lock(entries, Some(now_d), ws=Some(ws))?
+  let _ = store.moved_offered.remove(ws)
+  store.refilter(now_d)
+  Ok(true)
+}
+
+fn Plane::has_due_moved_pin_retry(self : Plane, now : Int64) -> Bool {
+  let mp = self.lock_sync.moved_pin
+  for ws in mp.retries.keys() {
+    if mp.busy_ws.contains(ws) || mp.inflight.contains(ws) { continue }
+    match mp.retries.get(ws) {
+      Some((_, due_at)) if now >= due_at => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn Plane::moved_pin_fail(self : Plane, ws : String, now : Int64) -> Unit {
+  let mp = self.lock_sync.moved_pin
+  let _ = mp.inflight.remove(ws)
+  let _ = mp.jobs.remove(ws)
+  let _ = mp.busy_ws.remove(ws)
+  let wait = match mp.retries.get(ws) {
+    Some((prev_w, _)) => {
+      let doubled = prev_w * 2L
+      if doubled > LOCK_SYNC_RETRY_MOST_MS { LOCK_SYNC_RETRY_MOST_MS } else { doubled }
+    }
+    None => LOCK_SYNC_RETRY_MS
+  }
+  // timer: retry after a failed moved-pin attempt with exponential backoff (5s -> 600s)
+  mp.retries.set(ws, (wait, now + wait))
+}
+
+fn Plane::moved_pin_done(self : Plane, ws : String) -> Unit {
+  let mp = self.lock_sync.moved_pin
+  let _ = mp.inflight.remove(ws)
+  let _ = mp.jobs.remove(ws)
+  let _ = mp.busy_ws.remove(ws)
+  let _ = mp.retries.remove(ws)
+}
+
+fn Plane::moved_pin_issue(self : Plane, job : MovedPinJob, req : base_codec::Json, now : Int64, secs : Int64) -> Unit {
+  let mp = self.lock_sync.moved_pin
+  let peer = job.peers[job.peer_idx]
+  mp.serial += 1L
+  let token = mp.serial
+  match self.ask_start(Some(job.ws), peer, req, None, None, Reply::{ queue: mp.replies, token: token, wake: 0L }, now, secs, allow_moved_offered=true) {
+    Ok(_) => mp.pending.set(token, job.ws)
+    Err((why, _)) if why == PEER_TRANSPORT_BUSY => {
+      let _ = mp.inflight.remove(job.ws)
+      let _ = mp.jobs.remove(job.ws)
+      mp.busy_ws.set(job.ws, true)
+    }
+    Err(_) => self.moved_pin_next_peer(job, now, secs)
+  }
+}
+
+fn Plane::moved_pin_next_peer(self : Plane, job : MovedPinJob, now : Int64, secs : Int64) -> Unit {
+  job.peer_idx += 1
+  if job.peer_idx >= job.peers.length() {
+    self.moved_pin_fail(job.ws, now)
+    return
+  }
+  job.logs = []
+  job.bodies = []
+  job.step = MovedPinStep::Heads
+  let req = base_codec::json_obj([("method", base_codec::json_str("lock.person.heads"))])
+  self.moved_pin_issue(job, req, now, secs)
+}
+
+fn Plane::moved_pin_offer_stale(self : Plane, job : MovedPinJob, secs : Int64) -> Bool {
+  let store = self.client.store
+  if store.chain(ws=Some(job.ws)).is_some() || store.left_out(job.ws, secs.to_double()) != Some("unpinned") { return true }
+  match store.moved_offered.get(job.ws) {
+    Some(cur) => moved_entries_fp(cur) != job.entries_fp
+    None => true
+  }
+}
+
+fn Plane::moved_pin_finish_peer(self : Plane, job : MovedPinJob, now : Int64, secs : Int64) -> Unit {
+  if self.moved_pin_offer_stale(job, secs) {
+    self.moved_pin_done(job.ws)
+    self.lock_sync.moved_pin.dirty = true
+    return
+  }
+  match try_pin_moved_in_store(self.client.store, self.client.key.id, job.ws, job.entries, job.entries_fp, job.logs, job.bodies, secs.to_double()) {
+    Ok(true) => {
+      self.moved_pin_done(job.ws)
+      self.members_changed(secs)
+      self.rosters_changed()
+      self.mark_lock_sync_dirty()
+    }
+    Ok(false) | Err(_) => self.moved_pin_next_peer(job, now, secs)
+  }
+}
+
+fn Plane::sync_moved_pin_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  self.drain_moved_pin_replies(now, secs)
+  if !self.lock_sync.moved_pin.dirty && !self.has_due_moved_pin_retry(now) { return }
+  self.moved_pin_look(now, secs)
+}
+
+fn Plane::moved_pin_look(self : Plane, now : Int64, secs : Int64) -> Unit {
+  let mp = self.lock_sync.moved_pin
+  if !mp.draining { self.drain_moved_pin_replies(now, secs) }
+  let store = self.client.store
+  if !store.peers_current || store.removed() {
+    mp.dirty = false
+    return
+  }
+  let st = match store.state { Some(s) => s; None => { mp.dirty = false; return } }
+  let now_d = secs.to_double()
+  let active_ws : Map[String, Bool] = Map::new()
+  for j in st.joined {
+    let ws = j.workspace
+    if ws.length() == 0 || ws == st.workspace { continue }
+    let entries = match store.moved_offered.get(ws) { Some(es) => es; None => continue }
+    if store.chain(ws=Some(ws)).is_some() || store.left_out(ws, now_d) != Some("unpinned") { continue }
+    if !entries_has_moved(entries) { continue }
+    active_ws.set(ws, true)
+    if mp.inflight.contains(ws) || mp.busy_ws.contains(ws) { continue }
+    match mp.retries.get(ws) {
+      Some((_, due_at)) if now < due_at => continue
+      _ => ()
+    }
+    let peers : Array[String] = []
+    for p in j.peers {
+      match station_common::json_str_field(p, "id") {
+        Some(id) if id.length() > 0 && id != self.client.key.id && !peers.contains(id) => peers.push(id)
+        _ => ()
+      }
+    }
+    if peers.length() == 0 { continue }
+    let job = MovedPinJob::{
+      ws: ws,
+      entries: entries,
+      entries_fp: moved_entries_fp(entries),
+      peers: peers,
+      peer_idx: 0,
+      step: MovedPinStep::Heads,
+      logs: [],
+      bodies: [],
+    }
+    mp.inflight.set(ws, true)
+    mp.jobs.set(ws, job)
+    let req = base_codec::json_obj([("method", base_codec::json_str("lock.person.heads"))])
+    self.moved_pin_issue(job, req, now, secs)
+  }
+  for rk in mp.retries.keys() {
+    if !active_ws.contains(rk) && !mp.inflight.contains(rk) { let _ = mp.retries.remove(rk) }
+  }
+  for bk in mp.busy_ws.keys() {
+    if !active_ws.contains(bk) { let _ = mp.busy_ws.remove(bk) }
+  }
+  mp.dirty = false
+}
+
+fn Plane::drain_moved_pin_replies(self : Plane, now : Int64, secs : Int64) -> Unit {
+  let mp = self.lock_sync.moved_pin
+  if mp.draining { return }
+  mp.draining = true
+  while true {
+    let reply = match mp.replies.recv_timeout(0L) {
+      Ok(Some(r)) => r
+      _ => break
+    }
+    let ws = match mp.pending.get(reply.token) {
+      Some(w) => { let _ = mp.pending.remove(reply.token); w }
+      None => continue
+    }
+    let job = match mp.jobs.get(ws) {
+      Some(j) => j
+      None => continue
+    }
+    match reply.result {
+      Err(_) => self.moved_pin_next_peer(job, now, secs)
+      Ok(ans) => {
+        let j = ans.json()
+        match job.step {
+          MovedPinStep::Heads => {
+            let geneses : Array[String] = []
+            match base_codec::json_get(j, "heads") {
+              Some(Obj(fields)) => {
+                for kv in fields {
+                  if kv.0.length() > 0 && geneses.length() < MOVED_PIN_HEADS_MOST { geneses.push(kv.0) }
+                }
+              }
+              _ => ()
+            }
+            if geneses.length() > 0 {
+              job.step = MovedPinStep::PersonGet(geneses, 0)
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.person.get")), ("genesis", base_codec::json_str(geneses[0]))])
+              self.moved_pin_issue(job, req, now, secs)
+            } else {
+              job.step = MovedPinStep::BodiesKept
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.bodies.kept"))])
+              self.moved_pin_issue(job, req, now, secs)
+            }
+          }
+          MovedPinStep::PersonGet(geneses, idx) => {
+            match base_codec::json_get(j, "chain") {
+              Some(Arr(raw_chain)) if raw_chain.length() > 0 && raw_chain.length() <= PERSON_CHAIN_MAX_LEN => {
+                let chain : Array[form::Json] = []
+                let mut ok = true
+                for item in raw_chain {
+                  match station_rules_bridge::as_entry(station_rules_bridge::base_to_form(item)) {
+                    Some(e) => chain.push(e)
+                    None => { ok = false; break }
+                  }
+                }
+                if ok && chain.length() > 0 { job.logs.push(chain) }
+              }
+              _ => ()
+            }
+            let next_idx = idx + 1
+            if next_idx < geneses.length() {
+              job.step = MovedPinStep::PersonGet(geneses, next_idx)
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.person.get")), ("genesis", base_codec::json_str(geneses[next_idx]))])
+              self.moved_pin_issue(job, req, now, secs)
+            } else {
+              job.step = MovedPinStep::BodiesKept
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.bodies.kept"))])
+              self.moved_pin_issue(job, req, now, secs)
+            }
+          }
+          MovedPinStep::BodiesKept => {
+            let hashes : Array[base_codec::Json] = []
+            match base_codec::json_get(j, "hashes") {
+              Some(Arr(hs)) => {
+                for h in hs {
+                  match h {
+                    Str(s) if s.length() > 0 && hashes.length() < BODIES_OFFER_MOST => hashes.push(base_codec::json_str(s))
+                    _ => ()
+                  }
+                }
+              }
+              _ => ()
+            }
+            if hashes.length() == 0 {
+              self.moved_pin_finish_peer(job, now, secs)
+            } else {
+              job.step = MovedPinStep::BodiesGet
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.bodies.get")), ("hashes", base_codec::json_arr(hashes))])
+              self.moved_pin_issue(job, req, now, secs)
+            }
+          }
+          MovedPinStep::BodiesGet => {
+            match base_codec::json_get(j, "bodies") {
+              Some(Arr(bs)) => {
+                for b in bs {
+                  if job.bodies.length() < BODIES_OFFER_MOST { job.bodies.push(station_rules_bridge::base_to_form(b)) }
+                }
+              }
+              _ => ()
+            }
+            self.moved_pin_finish_peer(job, now, secs)
+          }
+        }
+      }
+    }
+  }
+  mp.draining = false
+}

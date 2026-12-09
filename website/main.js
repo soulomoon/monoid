@@ -17,6 +17,39 @@
   // ---- Words this script writes into the page: from #i18n-js, translated with the rest of the page ----
   const say = (id) => $("#i18n-js")?.content.querySelector(`[data-js="${id}"]`)?.innerHTML ?? "";
 
+  // ---- A referral code this page was opened with (`?ref=CODE`, as the cloud's links name it) goes on to the app ----
+  // It is read as the cloud reads it (directory/referrals.ts `normalizeReferral`), taken off the address (a link copied
+  // from here is not the referrer's) and kept a while (a language or a later visit keeps it), then put on every link that
+  // opens the web app, which claims it as the account that signs in there (web/src/mbui/referral.ts). One the cloud
+  // would refuse is left alone.
+  {
+    const KEY = "monoid.ref", KEPT_MS = 30 * 24 * 60 * 60 * 1000;
+    const normal = (v) => {
+      const code = typeof v === "string" ? v.toUpperCase().replace(/[\s-]+/g, "") : "";
+      return /^[A-HJ-NP-Z2-9]{8}$/.test(code) ? code : null;
+    };
+    const params = new URLSearchParams(location.search);
+    let code = null;
+    if (params.has("ref")) {
+      code = normal(params.get("ref"));
+      if (code) store.set(KEY, JSON.stringify({ code, at: Date.now() }));
+      params.delete("ref");
+      const search = params.toString();
+      try { history.replaceState(history.state, "", location.pathname + (search ? `?${search}` : "") + location.hash); } catch { /* refused */ }
+    }
+    if (!code) {
+      try {
+        const kept = JSON.parse(store.get(KEY) || "null");
+        if (kept && Date.now() - kept.at < KEPT_MS) code = normal(kept.code);
+      } catch { /* none kept */ }
+    }
+    if (code) {
+      for (const a of $$("a[data-app]")) {
+        try { const u = new URL(a.href); u.searchParams.set("ref", code); a.href = u.href; } catch { /* not a link */ }
+      }
+    }
+  }
+
   // ---- Language: one page per language, chosen in the footer's menu ----
   // A choice is remembered (the head script sends the reader back to it next time) and the reader taken to that page,
   // at the same place (hash). The menu is a popover (light dismiss, Escape); arrows, Home and End move between the
@@ -245,7 +278,7 @@
   document.fonts?.ready.then(() => placeInd(false));
   placeInd(false);
 
-  // ---- Tabs (the product overview and the devices) ----
+  // ---- Tabs (the product overview, the devices, the install command's systems) ----
   // data-tabs: panels are shown and hidden ([hidden]). data-tabs="stack" (the overview): the panels sit on top of one
   // another and the active one is marked [data-on] (the others inert), so CSS can cross-fade them; each picture keeps
   // its place in the list's order (earlier ones above, later ones below), so a switch moves the way the list does.
@@ -614,16 +647,18 @@
   }
 
   // ---- Copy the install command ----
-  // The icon and label cross-fade to a check and "Copied" (.is-copied), and a status line tells a screen reader. If the
-  // clipboard is refused, the command itself is selected so a keyboard copy works.
+  // The command of the tab shown (its code's data-cmd: up to the token, which only the app has) or the button's own
+  // data-copy. The icon and label cross-fade to a check and "Copied" (.is-copied), and a status line tells a screen
+  // reader. If the clipboard is refused, the command itself is selected so a keyboard copy works.
   for (const b of $$("[data-copy]")) {
     const term = b.closest(".term"), live = term && $(".copy-live", term);
     let t = 0;
     b.addEventListener("click", async () => {
+      const shown = term && ($(".term-body:not([hidden]) code", term) || $("code", term));
       let ok = true;
-      try { await navigator.clipboard.writeText(b.dataset.copy); } catch { ok = false; }
+      try { await navigator.clipboard.writeText(shown?.dataset.cmd ?? b.dataset.copy); } catch { ok = false; }
       if (!ok) {
-        const code = term && $("code", term);
+        const code = shown;
         if (code) { const r = document.createRange(); r.selectNodeContents(code); getSelection().removeAllRanges(); getSelection().addRange(r); }
       }
       if (live) live.innerHTML = say(ok ? "copied" : "selected");
@@ -645,6 +680,8 @@
     const tags = $(".tags", mine);
     if (tags) tags.insertAdjacentHTML("afterbegin", `<span class="tag mine"><span>${say("this-device")}</span></span>`);
   }
+  // The install command opens on this computer's system: PowerShell's on Windows.
+  if (platform === "windows") $('.term-tab[data-os="windows"]')?.click();
 
   // ---- FAQ: details that open and close smoothly, and can be turned around mid-way ----
   // The answer's height runs on a grid row (0fr to 1fr), a transition, so a second click reverses it from where it is.

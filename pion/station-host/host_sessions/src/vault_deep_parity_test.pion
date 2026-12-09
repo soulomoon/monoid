@@ -1,0 +1,296 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "host_vault"
+import "sql_db"
+import "station_ops"
+import "station_store"
+
+fn vdp_ok[T, E](r : Result[T, E], label : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(_) => panic("vault_deep_parity_test unexpected Err: " + label)
+  }
+}
+
+fn vdp_some[T](o : Option[T], label : String) -> T {
+  match o {
+    Some(v) => v
+    None => panic("vault_deep_parity_test expected Some: " + label)
+  }
+}
+
+test "parity(vault-elsewhere): from_before vs unreachable errors, incoming_refusal traversal/secret guards, holds_until idle renewal, and taken_from peer isolation" {
+  // 1) Unreachable link error must NOT be misclassified as from_before (old station needing update).
+  debug_assert(!from_before("the other station's connection was gone: the request got no answer from it"), "unreachable link is not from_before")
+  debug_assert(from_before("unknown method vault.capabilities"), "unknown method is from_before")
+  debug_assert(from_before("unsupported peer request"), "unsupported peer request is from_before")
+
+  // 2) incoming_refusal enforces id format, session, command, under traversal ("../x"), mode, grant, secret.
+  let valid_id = "x_01HZZZZZZZZZZZZZZZZZZZZZZZ"
+  let base_req = fn(under : String, mode : String, secret : base_codec::Json) -> base_codec::Json {
+    base_codec::json_obj([
+      ("id", base_codec::json_str(valid_id)),
+      ("session", base_codec::json_str("s1")),
+      ("command", base_codec::json_str("pwd")),
+      ("under", base_codec::json_str(under)),
+      ("mode", base_codec::json_str(mode)),
+      ("grant", base_codec::json_str("r_1")),
+      ("secret", secret),
+    ])
+  }
+  let good_secret = base_codec::json_obj([("kind", base_codec::json_str("token")), ("fields", base_codec::json_obj([("value", base_codec::json_str("sk"))]))])
+  debug_assert(incoming_refusal(base_req("logs", "env", good_secret)).is_none(), "valid subdirectory under accepted")
+  let trav = vdp_some(incoming_refusal(base_req("../x", "env", good_secret)), "traversal refused")
+  debug_assert(trav.contains("inside the session's directory"), "traversal error message: " + trav)
+  let abs_under = vdp_some(incoming_refusal(base_req("/etc", "env", good_secret)), "abs path refused")
+  debug_assert(abs_under.contains("inside the session's directory"), "abs path error")
+  debug_assert(incoming_refusal(base_req("", "env", base_codec::json_null())).is_some(), "missing secret refused")
+
+  // 3) holds_until renews idle grants to server-returned until, keeps fixed grants capped at current, and drops on refusal/expiry.
+  let ok_until = fn(u : Int64) -> Result[host_mesh::PeerAnswer, String] {
+    Ok(host_mesh::PeerAnswer::{ result: base_codec::json_stringify(base_codec::json_obj([("until", base_codec::json_int64(u))])), raw: None })
+  }
+  debug_assert(holds_until(ok_until(7600L), true, 4600L, 4000L) == 7600L, "idle grant renewed to 7600")
+  debug_assert(holds_until(ok_until(7600L), false, 4600L, 4000L) == 4600L, "fixed grant stays capped at current 4600")
+  debug_assert(holds_until(ok_until(3999L), true, 4600L, 4000L) == 0L, "expired until returns 0")
+  debug_assert(holds_until(Err("revoked"), true, 4600L, 4000L) == 0L, "refused vault.used returns 0")
+  debug_assert(holds_until(ok_until(7600L), true, 0L, 4000L) == 0L, "already-revoked current=0 never revives")
+
+  // 4) taken_from enforces exact (peer, ws) ownership: another station cannot settle a command.
+  let away : Mutex[Map[String, Away]] = Mutex::new(Map::new())
+  let ch : Channel[String] = Channel::new(1)
+  let dummy_grant = vdp_ok(host_vault::RunGrant::incoming("r_1", "env", [], good_secret), "incoming grant")
+  let dummy_remote = host_vault::Remote::{
+    station: "st-orchard", name: "orchard", request: "{}", timed: true,
+    caller: host_vault::Caller::{ token: "t", workspace: "ws1" }, home: "ws1", grant: dummy_grant,
+  }
+  let m = away.lock()
+  m.set(valid_id, Away::{ station: "st-orchard", ws: "ws1", session: "s1", done: ch, remote: Some(dummy_remote) })
+  away.unlock()
+  debug_assert(taken_from(away, valid_id, "st-other", "ws1", true).is_none(), "wrong peer cannot take command")
+  debug_assert(taken_from(away, valid_id, "st-orchard", "ws2", true).is_none(), "wrong workspace cannot take command")
+  debug_assert(taken_from(away, valid_id, "st-orchard", "ws1", false).is_some(), "vault.used peeks without removing")
+  debug_assert(taken_from(away, valid_id, "st-orchard", "ws1", true).is_some(), "vault.done takes and removes")
+  debug_assert(taken_from(away, valid_id, "st-orchard", "ws1", true).is_none(), "second vault.done refused")
+}
+
+test "parity(vault-save): reask_in waits for card preparation, rechecks decision & CancelToken, and rejects mid-tx decision" {
+  let db = vslb_init_db()
+  let _ = vdp_ok(station_store::install_card_post_index(db), "card_post_index")
+  let _ = vdp_ok(host_vault::ensure_vault_use_index_schema(db), "vault schema")
+  let _ = vdp_ok(db.exec("INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_by,created_at,last_active_at) VALUES('s1','ws1','c','thread','claude','p','/tmp','tok1','alice@x.com',1,1);"), "session")
+  let _ = vdp_ok(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.0',1);"), "thread")
+  let _ = vdp_ok(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','c',1);"), "ts")
+  // Insert original card entry (n=1), mark it closed (hidden), and leave card_post_scopes unprepared!
+  let _ = vdp_ok(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,1,'message','1.1','agent','s1','save card',100,'{\"type\":\"options\",\"vault\":{\"request\":\"r1\"}}'); INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,1,'',101); DELETE FROM card_post_scopes WHERE thread=1;"), "entries")
+  let req_body = "{\"ws\":\"ws1\",\"id\":\"r1\",\"session\":\"s1\",\"vault\":\"plain\",\"item\":\"i1\",\"owner\":\"alice@x.com\",\"mode\":\"env\",\"hosts\":[],\"reason\":\"keep\",\"at\":9999999999,\"status\":\"pending\",\"save\":{\"kind\":\"token\",\"name\":\"K\",\"modes\":[\"env\"],\"hosts\":[]}}"
+  let _ = vdp_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('ws1','r1','s1','pending',?,1,'1.1')", [base_codec::json_str(req_body)]), "req")
+
+  let owner = vslb_owner()
+  let caller = host_vault::Caller::{ token: "tok1", workspace: "ws1" }
+
+  // 1) Cancelled CancelToken aborts reask_in without posting a new card.
+  let cancelled = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled)
+  let r_cancel = reask_in(db, caller, "ws1", "r1", owner.box, cancel=Some(cancelled))
+  match r_cancel {
+    Err(e) => debug_assert(e == "cancelled", "expected cancelled, got " + e)
+    Ok(_) => panic("cancelled reask_in must fail")
+  }
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=1 AND card IS NOT NULL", []), "cnt"), "cnt"), "n") == 1, "cancelled reask posted no card")
+
+  // 2) Request decided during final before_tx_hook aborts reask_in without posting a new card.
+  let r_decided = reask_in(db, caller, "ws1", "r1", owner.box, before_tx_hook=Some(fn() -> Unit {
+    let _ = db.run("UPDATE vault_requests SET status='granted' WHERE ws='ws1' AND id='r1'", [])
+  }))
+  match r_decided {
+    Err(e) => debug_assert(e.contains("no longer pending"), "expected no longer pending, got " + e)
+    Ok(_) => panic("decided reask_in must fail")
+  }
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=1 AND card IS NOT NULL", []), "cnt2"), "cnt2"), "n") == 1, "decided reask posted no card")
+
+  // 3) Reset status='pending'; healthy reask_in posts the same request's card once and updates card_ts.
+  let _ = vdp_ok(db.run("UPDATE vault_requests SET status='pending' WHERE ws='ws1' AND id='r1'", []), "reset")
+  let r_ok = vdp_ok(reask_in(db, caller, "ws1", "r1", owner.box), "healthy reask")
+  debug_assert(r_ok.contains("same request"), "healthy reask reply: " + r_ok)
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=1 AND card IS NOT NULL", []), "cnt3"), "cnt3"), "n") == 2, "healthy reask posted 2nd card")
+  db.close()
+}
+
+test "parity(vault-signin): reask prepares card posts, aborts on archive or CancelToken without posting, and Slack screen_link formats non-card URL" {
+  let db = vslb_init_db()
+  let _ = vdp_ok(station_store::install_card_post_index(db), "card_post_index")
+  let _ = vdp_ok(station_store::install_card_outbox(db), "outbox")
+  let _ = vdp_ok(db.exec("INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_by,created_at,last_active_at) VALUES('s1','ws1','c','thread','claude','p','/tmp','tok1','pat@example.com',1,1);"), "session")
+  let _ = vdp_ok(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.0',1);"), "thread")
+  let _ = vdp_ok(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','c',1);"), "ts")
+  let _ = vdp_ok(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,1,'message','1.1','agent','s1','signin',100,'{\"type\":\"options\",\"signin\":{\"id\":\"g1\"}}'); INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,1,'',101); DELETE FROM card_post_scopes WHERE thread=1;"), "entries")
+  let row = base_codec::json_obj([
+    ("id", base_codec::json_str("g1")), ("session", base_codec::json_str("s1")), ("owner", base_codec::json_str("pat@example.com")),
+    ("site", base_codec::json_str("github.com")), ("tab", base_codec::json_str("T1")), ("reason", base_codec::json_str("look")),
+    ("origin", base_codec::json_str("https://github.com")), ("farview", base_codec::json_bool(false)),
+    ("at", base_codec::json_int64(9999999999L)), ("status", base_codec::json_str("pending")),
+    ("thread", base_codec::json_int64(1L)), ("cardTs", base_codec::json_str("1.1")),
+  ])
+  let _ = vdp_ok(db.run("INSERT INTO signin_asks(id,session,owner,status,body) VALUES('g1','s1','pat@example.com','pending',?)", [base_codec::json_str(base_codec::json_stringify(row))]), "signin")
+  let owner = vslb_owner()
+  let words = host_upkeep::words_for("zh")
+  let reask_args = base_codec::json_obj([("site", base_codec::json_str("github.com")), ("reask", base_codec::json_bool(true))])
+
+  // 1) Cancelled during card preparation posts no new card.
+  let cancel1 = host_runtime::CancelToken::new()
+  let res_cancel = site_signin_change_with(db, owner, row, reask_args, 2000L, words, cancel=Some(cancel1), prepare_hook=Some(fn(tid : Int64) -> Result[Unit, String] {
+    prepare_card_posts_for_thread(db, tid)?;
+    host_runtime::cancel(cancel1)
+    Ok(())
+  }))
+  match res_cancel {
+    Err(e) => debug_assert(e == "cancelled", "expected cancelled, got " + e)
+    Ok(_) => panic("cancelled signin reask must fail")
+  }
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=1 AND card IS NOT NULL", []), "c1"), "c1"), "n") == 1, "cancelled signin reask posted no card")
+
+  // 2) Archived during card preparation posts no new card.
+  let _ = vdp_ok(db.run("DELETE FROM card_post_scopes WHERE thread=1", []), "clear prep")
+  let res_arch = site_signin_change_with(db, owner, row, reask_args, 2000L, words, prepare_hook=Some(fn(tid : Int64) -> Result[Unit, String] {
+    prepare_card_posts_for_thread(db, tid)?;
+    let _ = db.run("UPDATE sessions SET archived_at=2000 WHERE key='s1'", [])
+    Ok(())
+  }))
+  match res_arch {
+    Err(e) => debug_assert(e.contains("archived or gone"), "expected archived or gone, got " + e)
+    Ok(_) => panic("archived signin reask must fail")
+  }
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=1 AND card IS NOT NULL", []), "c2"), "c2"), "n") == 1, "archived signin reask posted no card")
+
+  // 3) External Slack non-card screen link format includes `screen/browser%3AT1`.
+  let pages = base_codec::json_obj([("origin", base_codec::json_str("https://app.still.fail")), ("workspace", base_codec::json_str("ws")), ("station", base_codec::json_str("st"))])
+  let link = vdp_some(screen_link(Some(pages), "browser:T1"), "screen_link")
+  debug_assert(link.contains("screen/browser%3AT1"), "expected screen/browser%3AT1 in " + link)
+  db.close()
+}
+
+test "parity(vault-signin-latest-bounded): concurrent two-ask dedup, mid-prep session removal race, and prep failure race" {
+  let db = vslb_init_db()
+  let _ = vdp_ok(station_store::install_card_outbox(db), "outbox")
+  let _ = vdp_ok(db.exec("INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_by,created_at,last_active_at) VALUES('s','w','c','thread','claude','p','/tmp','tok','pat@example.com',1,1);"), "session")
+  let _ = vdp_ok(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.0',1),(2,'chat','CHAT','2.0',2);"), "threads")
+  let _ = vdp_ok(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','c',1),(2,'s','c',2);"), "ts")
+  let _ = vdp_ok(db.exec("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,'s',10);"), "deliv")
+  let owner = vslb_owner()
+  let words = host_upkeep::words_for("en")
+  let stop = host_runtime::CancelToken::new()
+
+  // 1) Two concurrent preparations finish; only ONE signin_asks row and ONE card are created (second sees active_site_signin).
+  let _ = vdp_ok(prepare_signin_latest_thread_on(db, "s", stop), "prep 1")
+  let _ = vdp_ok(prepare_signin_latest_thread_on(db, "s", stop), "prep 2")
+  let target = vdp_ok(signin_thread(db, "s"), "signin_thread")
+  let row1 = base_codec::json_obj([
+    ("id", base_codec::json_str("g1")), ("session", base_codec::json_str("s")), ("owner", base_codec::json_str("pat@example.com")),
+    ("site", base_codec::json_str("example.com")), ("tab", base_codec::json_str("T1")), ("reason", base_codec::json_str("one")),
+    ("origin", base_codec::json_str("https://example.com")), ("farview", base_codec::json_bool(false)),
+    ("at", base_codec::json_int64(1000L)), ("status", base_codec::json_str("pending")),
+  ])
+  let _ = vdp_ok(site_signin_post_with(db, owner, row1, target, false, 1000L, words), "first ask posts")
+  let existing = vdp_some(vdp_ok(active_site_signin(db, "s", "example.com"), "active"), "deduped")
+  debug_assert(field(existing, "id") == "g1", "second concurrent ask dedupes onto g1")
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM signin_asks", []), "cnt"), "cnt"), "n") == 1, "exactly 1 signin_asks row")
+
+  // 2) Session removed mid-preparation refuses with archived/gone and posts 0 rows.
+  let _ = vdp_ok(db.exec("DELETE FROM signin_asks; DELETE FROM latest_thread_scopes; DELETE FROM latest_thread_rows; UPDATE sessions SET archived_at=2000 WHERE key='s';"), "archive")
+  match prepare_signin_latest_thread_on(db, "s", stop) {
+    Err(e) => debug_assert(e.contains("archived or gone"), "removed session error: " + e)
+    Ok(_) => panic("archived session must fail prep")
+  }
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM signin_asks", []), "cnt2"), "cnt2"), "n") == 0, "0 signin_asks after archived prep")
+
+  // 3) Cancelled/failed preparation posts 0 rows.
+  let _ = vdp_ok(db.exec("UPDATE sessions SET archived_at=NULL WHERE key='s';"), "unarchive")
+  host_runtime::cancel(stop)
+  match prepare_signin_latest_thread_on(db, "s", stop) {
+    Err(e) => debug_assert(e == "cancelled", "cancelled prep error: " + e)
+    Ok(_) => panic("cancelled prep must fail")
+  }
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM signin_asks", []), "cnt3"), "cnt3"), "n") == 0, "0 signin_asks after cancelled prep")
+  db.close()
+}
+
+test "parity(vault-outcome-outbox): CardOutcomeWorker replays vault denial after handover following previous station edit" {
+  let db = vslb_init_db()
+  let _ = vdp_ok(host_vault::ensure_vault_use_index_schema(db), "vault schema")
+  let _ = vdp_ok(station_store::install_card_outbox(db), "outbox")
+  let _ = vdp_ok(db.exec("INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_by,created_at,last_active_at) VALUES('s1','w','c','thread','claude','p','/tmp','t1','alice@x.com',1,1);"), "session")
+  let _ = vdp_ok(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.0',1);"), "thread")
+  let _ = vdp_ok(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,201,'message','card1','agent','s1','initial text',201,'{\"type\":\"options\",\"vault\":{\"request\":\"r1\"}}');"), "entry")
+  let req_body = "{\"ws\":\"w\",\"id\":\"r1\",\"session\":\"s1\",\"vault\":\"plain\",\"item\":\"i1\",\"owner\":\"alice@x.com\",\"mode\":\"env\",\"hosts\":[],\"reason\":\"x\",\"at\":1000,\"status\":\"pending\"}"
+  let _ = vdp_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body,thread,card_ts) VALUES('w','r1','s1','pending',?,1,'card1')", [base_codec::json_str(req_body)]), "req")
+
+  // 1) Decide while handover is still in progress: card_outbox holds 1 row, no edit entry written yet.
+  let _ = vdp_ok(host_vault::decide_plain(db, "w", "w", "alice@x.com", "r1", host_vault::Decision::Deny, 1001L, fn() -> Bool { true }), "deny")
+  debug_assert(vdp_ok(station_store::card_outcome_heads(db, "0"), "heads1").length() == 1, "1 outbox head queued")
+  debug_assert(sql_db::row_int(vdp_some(vdp_ok(db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=1 AND n>201", []), "e0"), "e0"), "n") == 0, "no edit written before handover completes")
+
+  // 2) Previous station edits card during handover (simulating restart + concurrent edit from old station).
+  let _ = vdp_ok(db.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(1,202,'edit',201,'agent','s1','previous station text',202,'{\"type\":\"options\",\"vault\":{\"request\":\"r1\",\"reason\":\"edited during handover\"}}');"), "prev edit")
+
+  // 3) New station's CardOutcomeWorker becomes ready and replays outbox following the previous station's edit.
+  let owner = vslb_owner()
+  let stop = host_runtime::CancelToken::new()
+  let worker = CardOutcomeWorker::new()
+  worker.set_ready(true, 3000L)
+  let _ = worker.step_host(fn(f : () -> Unit) -> Unit { f() }, db, "", 3000L, stop, owner.box)
+  debug_assert(vdp_ok(station_store::card_outcome_heads(db, "0"), "heads2").length() == 0, "outbox drained after handover")
+  let last = vdp_some(vdp_ok(db.first("SELECT text, card FROM entries WHERE thread=1 ORDER BY n DESC LIMIT 1", []), "last"), "last")
+  debug_assert(text_column(last, "text") == "previous station text", "preserved previous station edit text")
+  let card_str = text_column(last, "card")
+  debug_assert(card_str.contains("edited during handover") && card_str.contains("\"status\":\"denied\""), "applied vault outcome onto latest edit: " + card_str)
+  db.close()
+}
+
+test "parity(vault-elsewhere): vault.capture validates id/session/command/under traversal" {
+  let valid_id = "x_01HZZZZZZZZZZZZZZZZZZZZZZZ"
+  let cap_req = fn(id : String, sess : String, cmd : String, under : String) -> base_codec::Json {
+    base_codec::json_obj([
+      ("method", base_codec::json_str("vault.capture")),
+      ("id", base_codec::json_str(id)),
+      ("session", base_codec::json_str(sess)),
+      ("command", base_codec::json_str(cmd)),
+      ("under", base_codec::json_str(under)),
+    ])
+  }
+  debug_assert(incoming_capture_refusal(cap_req(valid_id, "s1", "printf ok", "")).is_none(), "valid vault.capture accepted")
+  debug_assert(incoming_capture_refusal(cap_req(valid_id, "s1", "printf ok", "logs")).is_none(), "valid subdir vault.capture accepted")
+  debug_assert(incoming_capture_refusal(cap_req("bad", "s1", "printf ok", "")).is_some(), "bad id refused")
+  debug_assert(incoming_capture_refusal(cap_req(valid_id, "", "printf ok", "")).is_some(), "empty session refused")
+  debug_assert(incoming_capture_refusal(cap_req(valid_id, "s1", "   ", "")).is_some(), "empty command refused")
+  let trav = vdp_some(incoming_capture_refusal(cap_req(valid_id, "s1", "printf ok", "../x")), "traversal refused")
+  debug_assert(trav.contains("inside the session's directory"), "capture traversal msg: " + trav)
+  debug_assert(incoming_capture_refusal(cap_req(valid_id, "s1", "printf ok", "/etc")).is_some(), "abs under refused")
+
+  // P1 #2: atomic arbitration between vault.revoke and claim_capture_delivery under `sent` lock.
+  let sent : Mutex[Map[String, Sent]] = Mutex::new(Map::new())
+  let k1 = sent_key("ws1", "peer1", valid_id)
+  let m1 = sent.lock()
+  m1.set(k1, Sent::{ until: Mutex::new(9007199254740991L) })
+  sent.unlock()
+  // Ordering A: revoke wins -> sets until=0 under sent.lock() -> claim_capture_delivery returns false (skips vault.done)
+  let p_rev = sent.lock()
+  match p_rev.get(k1) { Some(s) => revoke(s.until); None => panic("k1 missing") }
+  sent.unlock()
+  debug_assert(!claim_capture_delivery(sent, k1, 1000L), "revoked capture must skip delivery")
+  debug_assert(!sent.lock().contains(k1), "k1 removed after claim")
+  sent.unlock()
+
+  // Ordering B: claim_capture_delivery wins -> removes k2 atomically -> subsequent revoke sees missing entry
+  let k2 = sent_key("ws1", "peer1", "x_01HAAAAAAAAAAAAAAAAAAAAAAA")
+  let m2 = sent.lock()
+  m2.set(k2, Sent::{ until: Mutex::new(9007199254740991L) })
+  sent.unlock()
+  debug_assert(claim_capture_delivery(sent, k2, 1000L), "active capture claims delivery once")
+  debug_assert(!claim_capture_delivery(sent, k2, 1000L), "second claim refused")
+  debug_assert(!sent.lock().contains(k2), "k2 removed atomically so late revoke cannot falsely confirm")
+  sent.unlock()
+}

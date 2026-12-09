@@ -1,0 +1,689 @@
+import "base_codec"
+import "host_runtime"
+import "proc"
+import "station_sys"
+
+extern "C" fn hd_sock_drain_start(fd : Int) -> Int64
+extern "C" fn hd_sock_drain_is_gone(h : Int64) -> Int
+extern "C" fn hd_sock_drain_stop(h : Int64) -> Unit
+
+struct DisplayChild {
+  read_chunk : () -> String
+  is_exited : () -> Bool
+  kill : () -> Unit
+}
+
+struct DisplayRunner {
+  run_adb : (String, Array[String]) -> Result[String, String]
+  spawn_adb : (String, Array[String]) -> Result[DisplayChild, String]
+}
+
+fn display_child_from_proc(w : World, child : proc::Child) -> DisplayChild {
+  let exited_flag : Array[Bool] = [false]
+  DisplayChild::{
+    read_chunk: fn() -> String {
+      let sb = StringBuilder()
+      match proc::child_read_stdout_timeout(w, child, 4096, 25) {
+        Ok(Data(bs)) if bs.length() > 0 => sb.write_string(bs.to_string())
+        _ => ()
+      }
+      match proc::child_read_stderr_timeout(w, child, 4096, 5) {
+        Ok(Data(bs)) if bs.length() > 0 => sb.write_string(bs.to_string())
+        _ => ()
+      }
+      match proc::child_try_wait(w, child) {
+        Ok(Some(_)) => { exited_flag[0] = true }
+        _ => ()
+      }
+      sb.to_string()
+    },
+    is_exited: fn() -> Bool {
+      if exited_flag[0] { return true }
+      match proc::child_try_wait(w, child) {
+        Ok(Some(_)) => {
+          exited_flag[0] = true
+          true
+        }
+        _ => false
+      }
+    },
+    kill: fn() -> Unit {
+      exited_flag[0] = true
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+    },
+  }
+}
+
+fn DisplayRunner::real(w : World, token : host_runtime::CancelToken) -> DisplayRunner {
+  DisplayRunner::{
+    run_adb: fn(bin : String, args : Array[String]) -> Result[String, String] {
+      run_adb_cli(w, bin, args, token, 15000L)
+    },
+    spawn_adb: fn(bin : String, args : Array[String]) -> Result[DisplayChild, String] {
+      let argv : Array[String] = [bin]
+      for a in args { argv.push(a) }
+      let child = proc::child_spawn(w, move argv, proc::spawn_options())?
+      proc::child_close_stdin(w, child)
+      Ok(display_child_from_proc(w, child))
+    },
+  }
+}
+
+struct HeldDisplay {
+  grant : String
+  workspace : String
+  owner : String
+  mut title : String
+  display : PhoneDisplay
+  opened : Int64
+  child : DisplayChild
+  child_stop : Option[host_runtime::CancelToken]
+  child_exited : Option[AtomicInt]
+  mut drain_handle : Int64
+  forward_port : Int
+  adb_bin : String
+  server_port : Int
+  serial : String
+  server_args : Array[String]
+  mut closing : Bool
+}
+
+struct PhoneDisplays {
+  adb_fn : () -> Option[String]
+  file_path : String
+  used_at_fn : (String) -> Option[Int64]
+  changed_fn : (String, String) -> Unit
+  idle_ms : Int64
+  runner : DisplayRunner
+  async_close : Option[(DisplayCleanupJob) -> Unit]
+  held : Map[String, HeldDisplay]
+  closing_grants : Map[String, Bool]
+  pending_revokes : Map[String, (String, String)]
+  opening_waiters : Map[String, Array[Channel[Result[String, String]]]]
+  mut closed : Bool
+}
+
+fn PhoneDisplays::new(
+  adb_fn : () -> Option[String],
+  file_path : String,
+  used_at_fn : (String) -> Option[Int64],
+  changed_fn : (String, String) -> Unit,
+  runner : DisplayRunner,
+  idle_ms : Int64 = DISPLAY_IDLE_MS,
+  async_close : Option[(DisplayCleanupJob) -> Unit] = None,
+) -> PhoneDisplays {
+  PhoneDisplays::{
+    adb_fn: adb_fn,
+    file_path: file_path,
+    used_at_fn: used_at_fn,
+    changed_fn: changed_fn,
+    idle_ms: idle_ms,
+    runner: runner,
+    async_close: async_close,
+    held: Map::new(),
+    closing_grants: Map::new(),
+    pending_revokes: Map::new(),
+    opening_waiters: Map::new(),
+    closed: false,
+  }
+}
+
+fn resolve_scrcpy_server_jar(db_path : String, env_override : Option[String] = None) -> String {
+  match env_override {
+    Some(p) if p != "" && hd_file_size(p.as_cstr()) > 0L => return p
+    _ => ()
+  }
+  let candidates : Array[String] = []
+  if db_path != "" && db_path != ":memory:" {
+    let mut last_sep = -1
+    let mut i = 0
+    while i < db_path.length() {
+      let ch = db_path.code_unit_at(i)
+      if ch == 47 || ch == 92 { last_sep = i }
+      i = i + 1
+    }
+    if last_sep > 0 {
+      let parent = db_path.slice(0, last_sep)
+      candidates.push(parent + "/assets/screens/scrcpy-server")
+      candidates.push(parent + "/scrcpy-server")
+    }
+  }
+  candidates.push("station/assets/screens/scrcpy-server")
+  candidates.push("assets/screens/scrcpy-server")
+  candidates.push("scrcpy-server")
+  for c in candidates {
+    if hd_file_size(c.as_cstr()) > 0L { return c }
+  }
+  if candidates.length() > 0 { candidates[0] } else { "scrcpy-server" }
+}
+
+fn connect_and_read_first_byte(port : Int) -> Option[Int] {
+  let fd = hd_tcp_connect_nb("127.0.0.1".as_cstr(), port)
+  if fd < 0 { return None }
+  let mut tries = 0
+  let mut connected = false
+  while tries < 20 {
+    if hd_tcp_connect_finish(fd) == 0 {
+      connected = true
+      break
+    }
+    hd_sleep_ms(5)
+    tries = tries + 1
+  }
+  if !connected {
+    let _ = hd_close_sock(fd)
+    return None
+  }
+  let buf = ptr_alloc(64L)
+  let mut r_tries = 0
+  let mut got_byte = false
+  while r_tries < 20 {
+    let n = hd_tcp_read_nb(fd, buf, 64)
+    if n > 0 {
+      got_byte = true
+      break
+    }
+    if n == 0 {
+      break
+    }
+    hd_sleep_ms(10)
+    r_tries = r_tries + 1
+  }
+  ptr_free(buf)
+  if got_byte {
+    Some(fd)
+  } else {
+    let _ = hd_close_sock(fd)
+    None
+  }
+}
+
+fn concat_args(prefix : Array[String], extra : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for a in prefix { out.push(a) }
+  for a in extra { out.push(a) }
+  out
+}
+
+fn last_lines_or(said : String, fallback : String) -> String {
+  let tr = said.trim()
+  if tr == "" { return fallback }
+  let parts = tr.split("\n")
+  let start = if parts.length() > 3 { parts.length() - 3 } else { 0 }
+  let kept : Array[String] = []
+  let mut i = start
+  while i < parts.length() {
+    kept.push(parts[i])
+    i = i + 1
+  }
+  let joined = kept.join(" ").trim()
+  if joined == "" { fallback } else { joined }
+}
+
+fn PhoneDisplays::reap_disconnected(self : PhoneDisplays) -> Unit {
+  let keys = self.held.keys()
+  for k in keys {
+    match self.held.get(k) {
+      Some(h) if !h.closing => {
+        let sock_gone = if h.drain_handle != 0L {
+          hd_sock_drain_is_gone(h.drain_handle) != 0
+        } else {
+          true
+        }
+        if sock_gone || (h.child.is_exited)() {
+          let _ = self.gone(h)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn PhoneDisplays::get_live(self : PhoneDisplays, grant : String, title : String) -> Option[PhoneDisplay] {
+  self.reap_disconnected()
+  match self.held.get(grant) {
+    Some(h) if !h.closing => {
+      h.title = title
+      Some(h.display)
+    }
+    _ => None
+  }
+}
+
+fn PhoneDisplays::install_opened(
+  self : PhoneDisplays,
+  w : World,
+  s : Scope,
+  token : host_runtime::CancelToken,
+  p : OpenedDisplayPayload,
+) -> Result[PhoneDisplay, String] {
+  self.reap_disconnected()
+  if self.closed {
+    cleanup_opened_payload_async(w, s, token, p)
+    return Err("the station is stopping")
+  }
+  match self.held.get(p.grant) {
+    Some(existing) if !existing.closing => {
+      existing.title = p.title
+      cleanup_opened_payload_async(w, s, token, p)
+      return Ok(existing.display)
+    }
+    _ => ()
+  }
+  let child = DisplayChild::{
+    read_chunk: fn() -> String { "" },
+    is_exited: fn() -> Bool { p.child_exited.load() != 0 },
+    kill: fn() -> Unit { host_runtime::cancel(p.child_stop) },
+  }
+  let server_args = ["-P", p.server_port.to_string(), "-s", p.serial]
+  if (child.is_exited)() || hd_sock_drain_is_gone(p.drain_handle) != 0 {
+    cleanup_opened_payload_async(w, s, token, p)
+    return Err("scrcpy ended")
+  }
+  self.held.set(p.grant, HeldDisplay::{
+    grant: p.grant,
+    workspace: p.workspace,
+    owner: p.owner,
+    title: p.title,
+    display: p.display,
+    opened: p.opened,
+    child: child,
+    child_stop: Some(p.child_stop),
+    child_exited: Some(p.child_exited),
+    drain_handle: p.drain_handle,
+    forward_port: p.forward_port,
+    adb_bin: p.adb_bin,
+    server_port: p.server_port,
+    serial: p.serial,
+    server_args: server_args,
+    closing: false,
+  })
+  (self.changed_fn)(p.workspace, p.owner)
+  Ok(p.display)
+}
+
+fn PhoneDisplays::open(
+  self : PhoneDisplays,
+  grant : String,
+  workspace : String,
+  owner : String,
+  title : String,
+  port : Int,
+  serial : String,
+  now_ms : Int64,
+) -> Result[PhoneDisplay, String] {
+  self.reap_disconnected()
+  match self.held.get(grant) {
+    Some(h) if !h.closing => {
+      h.title = title
+      return Ok(h.display)
+    }
+    _ => ()
+  }
+  let adb = match (self.adb_fn)() {
+    Some(b) if b != "" => b
+    _ => return Err("adb is not on this machine")
+  }
+  let server = ["-P", port.to_string(), "-s", serial]
+  let run = fn(extra : Array[String]) -> Result[String, String] {
+    (self.runner.run_adb)(adb, concat_args(server, extra))
+  }
+  let shell = fn(cmd : String) -> Result[String, String] {
+    run(["shell", DISPLAY_SHELL_MARK + " " + cmd])
+  }
+
+  let sdk_str = shell("getprop ro.build.version.sdk")?.trim()
+  let sdk = match parse_uint_at(sdk_str, 0) { Some((n, _)) => n; None => 0 }
+  let (w, h) = size_of(shell("wm size")?)
+  let density = density_of(shell("wm density")?)
+  if w == 0 || h == 0 || density == 0 {
+    return Err("the phone did not say its screen's size")
+  }
+  let scid = match station_sys::random_hex(4) {
+    Ok(hex) => hex
+    Err(e) => return Err("random scid failed: " + e)
+  }
+  let jar = "/data/local/tmp/stillfail-display-" + DISPLAY_SERVER_VERSION + ".jar"
+  let local_size = hd_file_size(self.file_path.as_cstr())
+  if local_size < 0L {
+    return Err("scrcpy server jar is missing: " + self.file_path)
+  }
+  let there_str = shell("stat -c %s " + jar + " 2>/dev/null").unwrap_or("").trim()
+  let there_size = match parse_uint_at(there_str, 0) { Some((n, _)) => n.to_int64(); None => -1L }
+  if there_size != local_size {
+    let _ = run(["push", self.file_path, jar])?
+  }
+  let fwd_str = run(["forward", "tcp:0", "localabstract:scrcpy_" + scid])?.trim()
+  let fwd_port = match parse_uint_at(fwd_str, 0) { Some((n, _)) => n; None => 0 }
+  if fwd_port <= 0 {
+    return Err("adb gave no port for the display")
+  }
+
+  let scrcpy_args : Array[String] = [
+    "scid=" + scid,
+    "log_level=info",
+    "audio=false",
+    "control=false",
+    "tunnel_forward=true",
+    "cleanup=false",
+    "video_codec=h264",
+    "max_size=" + DISPLAY_KEEP_SIDE.to_string(),
+    "max_fps=" + DISPLAY_KEEP_FPS.to_string(),
+    "video_bit_rate=" + DISPLAY_KEEP_RATE.to_string(),
+    "power_on=false",
+    "new_display=" + w.to_string() + "x" + h.to_string() + "/" + density.to_string(),
+  ]
+  if sdk >= 33 {
+    scrcpy_args.push("display_ime_policy=hide")
+  }
+  let launch_cmd = DISPLAY_SHELL_MARK + " CLASSPATH=" + jar +
+  " app_process / com.genymobile.scrcpy.Server " + DISPLAY_SERVER_VERSION + " " + scrcpy_args.join(" ")
+  let child = match (self.runner.spawn_adb)(adb, concat_args(server, ["shell", launch_cmd])) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = run(["forward", "--remove", "tcp:" + fwd_port.to_string()])
+      return Err(e)
+    }
+  }
+
+  let said = StringBuilder()
+  let deadline_us = clock_monotonic_us() + DISPLAY_START_TIMEOUT_MS * 1000L
+  let mut socket_fd = -1
+  while socket_fd < 0 {
+    said.write_string((child.read_chunk)())
+    if (child.is_exited)() {
+      (child.kill)()
+      let _ = run(["forward", "--remove", "tcp:" + fwd_port.to_string()])
+      return Err(last_lines_or(said.to_string(), "scrcpy ended"))
+    }
+    if clock_monotonic_us() > deadline_us {
+      (child.kill)()
+      let _ = run(["forward", "--remove", "tcp:" + fwd_port.to_string()])
+      return Err(last_lines_or(said.to_string(), "scrcpy did not start"))
+    }
+    match connect_and_read_first_byte(fwd_port) {
+      Some(fd) => { socket_fd = fd }
+      None => hd_sleep_ms(50)
+    }
+  }
+
+  // Start continuous background socket drain immediately so scrcpy's video stream never
+  // stalls on a full socket buffer and peer EOF/error is detected promptly.
+  let drain_ptr = hd_sock_drain_start(socket_fd)
+  if drain_ptr == 0L {
+    let _ = hd_close_sock(socket_fd)
+    (child.kill)()
+    let _ = run(["forward", "--remove", "tcp:" + fwd_port.to_string()])
+    return Err("failed to start scrcpy socket drain")
+  }
+
+  let mut made = display_of(said.to_string())
+  while made.is_none() {
+    said.write_string((child.read_chunk)())
+    made = display_of(said.to_string())
+    if made.is_some() { break }
+    if (child.is_exited)() || hd_sock_drain_is_gone(drain_ptr) != 0 {
+      hd_sock_drain_stop(drain_ptr)
+      (child.kill)()
+      let _ = run(["forward", "--remove", "tcp:" + fwd_port.to_string()])
+      return Err(last_lines_or(said.to_string(), "scrcpy ended"))
+    }
+    if clock_monotonic_us() > deadline_us {
+      hd_sock_drain_stop(drain_ptr)
+      (child.kill)()
+      let _ = run(["forward", "--remove", "tcp:" + fwd_port.to_string()])
+      return Err(last_lines_or(said.to_string(), "scrcpy made no display"))
+    }
+    hd_sleep_ms(50)
+  }
+
+  let spec = match made { Some(sp) => sp; None => { hd_sock_drain_stop(drain_ptr); return Err("scrcpy made no display") } }
+  let d_out = shell("dumpsys display").unwrap_or("")
+  let id_out = shell("dumpsys SurfaceFlinger --display-id").unwrap_or("")
+  let surf = surface_of(d_out, id_out, spec.id, fn() -> String {
+    shell("dumpsys SurfaceFlinger").unwrap_or("")
+  })
+  let display = PhoneDisplay::{
+    id: spec.id,
+    surface: surf.unwrap_or(spec.id.to_string()),
+    width: spec.width,
+    height: spec.height,
+    density: spec.density,
+  }
+
+  if self.closed || (child.is_exited)() || hd_sock_drain_is_gone(drain_ptr) != 0 {
+    hd_sock_drain_stop(drain_ptr)
+    (child.kill)()
+    let _ = run(["forward", "--remove", "tcp:" + fwd_port.to_string()])
+    return Err(if self.closed { "the station is stopping" } else { last_lines_or(said.to_string(), "scrcpy ended") })
+  }
+
+  self.held.set(grant, HeldDisplay::{
+    grant: grant,
+    workspace: workspace,
+    owner: owner,
+    title: title,
+    display: display,
+    opened: now_ms,
+    child: child,
+    child_stop: None,
+    child_exited: None,
+    drain_handle: drain_ptr,
+    forward_port: fwd_port,
+    adb_bin: adb,
+    server_port: port,
+    serial: serial,
+    server_args: server,
+    closing: false,
+  })
+  (self.changed_fn)(workspace, owner)
+  Ok(display)
+}
+
+fn PhoneDisplays::titles(self : PhoneDisplays, owner : String, workspace : Option[String] = None) -> Array[String] {
+  self.reap_disconnected()
+  let out : Array[String] = []
+  for k in self.held.keys() {
+    match self.held.get(k) {
+      Some(h) if h.owner == owner && !h.closing => {
+        match workspace {
+          Some(ws) if h.workspace != ws => ()
+          _ => out.push(h.title)
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn PhoneDisplays::has(self : PhoneDisplays, grant : String) -> Bool {
+  self.reap_disconnected()
+  match self.held.get(grant) {
+    Some(h) if !h.closing => true
+    _ => false
+  }
+}
+
+fn PhoneDisplays::gone(self : PhoneDisplays, h : HeldDisplay) -> Bool {
+  match self.held.get(h.grant) {
+    Some(cur) if !cur.closing => ()
+    _ => return self.closing_grants.contains(h.grant)
+  }
+  self.held.remove(h.grant)
+  h.closing = true
+  match self.async_close {
+    Some(dispatch) => {
+      let job = DisplayCleanupJob::{
+        grant: own_str(h.grant),
+        display_id: h.display.id,
+        drain_handle: h.drain_handle,
+        child_stop: h.child_stop,
+        child_exited: h.child_exited,
+        forward_port: h.forward_port,
+        adb_bin: own_str(h.adb_bin),
+        server_port: h.server_port,
+        serial: own_str(h.serial),
+      }
+      h.drain_handle = 0L
+      self.closing_grants.set(own_str(h.grant), true)
+      (self.changed_fn)(h.workspace, h.owner)
+      dispatch(job)
+      return true
+    }
+    None => ()
+  }
+  let run = fn(extra : Array[String]) -> Result[String, String] {
+    (self.runner.run_adb)(h.adb_bin, concat_args(h.server_args, extra))
+  }
+  let shell = fn(cmd : String) -> Result[String, String] {
+    run(["shell", DISPLAY_SHELL_MARK + " " + cmd])
+  }
+  let sock_live = h.drain_handle != 0L && hd_sock_drain_is_gone(h.drain_handle) == 0
+  // Close its apps before ending scrcpy so they don't migrate to the user's screen.
+  if !(h.child.is_exited)() && sock_live {
+    match shell("am stack list") {
+      Ok(list) => {
+        let tasks = root_tasks_on(list, h.display.id)
+        if tasks.length() > 0 {
+          let cmds : Array[String] = []
+          for t in tasks { cmds.push("am stack remove " + t.to_string()) }
+          let _ = shell(cmds.join("; "))
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  if h.drain_handle != 0L {
+    hd_sock_drain_stop(h.drain_handle)
+    h.drain_handle = 0L
+  }
+  (h.child.kill)()
+  let _ = run(["forward", "--remove", "tcp:" + h.forward_port.to_string()])
+  (self.changed_fn)(h.workspace, h.owner)
+  false
+}
+
+fn PhoneDisplays::close(self : PhoneDisplays, grant : String) -> Bool {
+  match self.held.get(grant) {
+    Some(h) => self.gone(h)
+    None => self.closing_grants.contains(grant)
+  }
+}
+
+fn PhoneDisplays::is_closing(self : PhoneDisplays, grant : String) -> Bool {
+  self.closing_grants.contains(grant)
+}
+
+fn PhoneDisplays::defer_revoke(self : PhoneDisplays, grant : String, owner_lc : String, workspace : String) -> Unit {
+  self.pending_revokes.set(own_str(grant), (own_str(owner_lc), own_str(workspace)))
+}
+
+fn PhoneDisplays::finish_close(self : PhoneDisplays, grant : String) -> Option[(String, String)] {
+  let _ = self.closing_grants.remove(grant)
+  let pending = self.pending_revokes.get(grant)
+  let _ = self.pending_revokes.remove(grant)
+  pending
+}
+
+fn PhoneDisplays::idle(self : PhoneDisplays, now_ms : Int64) -> Unit {
+  self.reap_disconnected()
+  let keys = self.held.keys()
+  for k in keys {
+    match self.held.get(k) {
+      Some(h) => {
+        match (self.used_at_fn)(h.grant) {
+          None => { let _ = self.gone(h) }
+          Some(used) => {
+            let recent = if used > h.opened { used } else { h.opened }
+            if now_ms - recent >= self.idle_ms {
+              let _ = self.gone(h)
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+fn PhoneDisplays::close_all(self : PhoneDisplays) -> Unit {
+  self.closed = true
+  let open_keys = self.opening_waiters.keys()
+  for k in open_keys {
+    match self.opening_waiters.get(k) {
+      Some(ws) => {
+        let _ = self.opening_waiters.remove(k)
+        for ch in ws { let _ = ch.send(Err("devices actor stopped")) }
+      }
+      None => ()
+    }
+  }
+  let keys = self.held.keys()
+  for k in keys {
+    match self.held.get(k) {
+      Some(h) => { let _ = self.gone(h) }
+      None => ()
+    }
+  }
+}
+
+fn make_actor_phone_displays(
+  w : World,
+  s : Scope,
+  cfg : DevicesConfig,
+  store : DevicesStore,
+  event_subs : Array[DeviceEventsQueue],
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  token : host_runtime::CancelToken,
+) -> PhoneDisplays {
+  let scrcpy_jar = resolve_scrcpy_server_jar(cfg.db_path, env_get(w, "STILLFAIL_SCRCPY_SERVER"))
+  let disp_holder : Array[Option[PhoneDisplays]] = [None]
+  let pd = PhoneDisplays::new(
+    fn() -> Option[String] { find_adb_bin(w) },
+    scrcpy_jar,
+    fn(gid : String) -> Option[Int64] {
+      match store.get_phone_request(gid) {
+        Ok(Some(r)) if (r.status is grant_proto::GrantStatus::Granted) => {
+          Some(r.last_used_at.unwrap_or(r.at * 1000L))
+        }
+        _ => None
+      }
+    },
+    fn(ws : String, owner : String) -> Unit {
+      let owner_lc = ascii_lower(owner)
+      let titles_arr : Array[base_codec::Json] = []
+      match disp_holder[0] {
+        Some(cur) => {
+          for t in cur.titles(owner, workspace=Some(ws)) {
+            titles_arr.push(base_codec::json_str(t))
+          }
+        }
+        None => ()
+      }
+      let payload = base_codec::json_stringify(base_codec::json_obj([
+        ("owner", base_codec::json_str(owner_lc)),
+        ("titles", base_codec::json_arr(titles_arr)),
+      ]))
+      emit_device_event(event_subs, DeviceEvent::{
+        name: "adb-display",
+        data_json: payload,
+        workspace: ws,
+        email: owner_lc,
+        key: "adb-display\u{0}" + ws + "\u{0}" + owner_lc,
+      })
+    },
+    DisplayRunner::real(w, token),
+    async_close=Some(fn(job : DisplayCleanupJob) -> Unit {
+      let gid = own_str(job.grant)
+      spawn(s, fn() -> Unit {
+        run_display_cleanup_off_actor(w, token, job)
+        let _ = actor_mailbox.send(DeviceCommand::FinishDisplayClose(gid))
+      })
+    }),
+  )
+  disp_holder[0] = Some(pd)
+  pd
+}

@@ -562,3 +562,36 @@ test("fill.shown extracts basenames from Windows backslash drive paths", async (
   assert.equal(shown?.title, "clip.mp4");
   t.core.close();
 });
+
+/// A station the Hub carries with no P2P link up (`wire.coldP2p`): what a viewer let go of is not brought, for no one
+/// waits on a P2P link dialled for it; once a link is up it goes on it, as it does for one asked to load (fill.want)
+/// whatever the link.
+test("a station the Hub carries with no P2P link up gets no P2P link dialled for what is brought in the background", async () => {
+  const film = bytesOf(10 * MB, 23);
+  const wanted = bytesOf(6 * MB, 29);
+  const cold = { value: true };
+  const t = await started(undefined, 0, (host): StationWire => {
+    const inner = new HostWire(host);
+    return { coldP2p: () => cold.value, request: (station, head, body) => inner.request(station, head, body) };
+  });
+  files(t.host, new Map([["film.mp4", film], ["wanted.mp4", wanted]]));
+  const r = await rig(t);
+  // a viewer's read (asked by a person: as ever) of its start, then let go of
+  await r.ask("station.file.part", { station: ST, key: "k1", name: "film.mp4", offset: 0, length: MB, keep: true, size: film.length, stream: true });
+  assert.equal(r.parts("film.mp4"), 1);
+  await t.host.time.pass(IDLE_MS * 4);
+  assert.equal(r.parts("film.mp4"), 1, "nothing more of it asked: no P2P link dialled for no one");
+  const keeping = () => (t.core.inner.downloads.view().keeping as { name: string; state: string }[]);
+  assert.deepEqual(keeping().map((k) => [k.name, k.state]), [["film.mp4", "waiting"]]);
+  // one asked to load is brought all the same
+  await r.ask("fill.want", { station: ST, key: "k1", name: "wanted.mp4", size: wanted.length });
+  await t.host.time.pass(IDLE_MS);
+  assert.equal(await r.whole(chatKeptId(ST, "k1", "wanted.mp4"), wanted.length), true, "fill.want is not held back");
+  assert.equal(r.parts("film.mp4"), 1);
+  // a P2P link up (a viewer read again, say): it goes on, on that link
+  cold.value = false;
+  await r.ask("station.file.part", { station: ST, key: "k1", name: "film.mp4", offset: MB, length: MB, keep: true, size: film.length, stream: true });
+  await t.host.time.pass(IDLE_MS + 100);
+  assert.equal(await r.whole(chatKeptId(ST, "k1", "film.mp4"), film.length), true, "brought once a link is up");
+  t.core.close();
+});

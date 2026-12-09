@@ -1,0 +1,290 @@
+// One station archive page in SQLite (core-ts ChatsStore.mergeArchivedPage).
+
+import "base_codec"
+import "sql"
+import "store"
+
+struct ArchivedPage {
+  rows : Array[base_codec::Json]
+  seen : Map[String, Bool]
+  prev_ord : Option[Double]
+  upper : Option[Int64]
+  lower : Option[Int64]
+  clear : Bool
+  done : Bool
+}
+
+fn archive_first_ord(b : sql::Burst, station : String, after : Option[Double], ids : Map[String, Bool], size : Int) -> sql::SqlResult[Option[Double]] {
+  let (query, params) = match after {
+    Some(ord) => ("SELECT id, ord FROM chat WHERE station = ? AND archived = 1 AND ord > ? ORDER BY ord LIMIT ?", [base_codec::json_str(station), base_codec::json_num(ord), base_codec::json_int(size + 1)])
+    None => ("SELECT id, ord FROM chat WHERE station = ? AND archived = 1 ORDER BY ord LIMIT ?", [base_codec::json_str(station), base_codec::json_int(size + 1)])
+  }
+  match b.all(query, params=params) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => {
+      for r in rows {
+        if ids.get(sql::col_text(r, 0)).is_none() {
+          return sql::SqlResult::Ok(Some(sql::col_double(r, 1)))
+        }
+      }
+      sql::SqlResult::Ok(None)
+    }
+  }
+}
+
+/// Preserve a longest increasing sequence of existing ordinals and space new or moved rows between its anchors.
+fn archive_places(existing : Array[Option[Double]], before : Option[Double], after : Option[Double]) -> Array[Double] {
+  let tails : Array[Int] = []
+  let prev : Array[Int] = []
+  let out : Array[Double] = []
+  let anchors : Map[Int, Bool] = Map::new()
+  for i in 0..<existing.length() {
+    prev.push(-1)
+    out.push(0.0)
+    match existing[i] {
+      Some(ord) if (match before { Some(lo) => ord > lo; None => true }) && (match after { Some(hi) => ord < hi; None => true }) => {
+        let mut low = 0
+        let mut high = tails.length()
+        while low < high {
+          let mid = (low + high) / 2
+          if existing[tails[mid]].unwrap_or(0.0) < ord {
+            low = mid + 1
+          } else {
+            high = mid
+          }
+        }
+        if low > 0 {
+          prev[i] = tails[low - 1]
+        }
+        if low == tails.length() { tails.push(i) } else { tails[low] = i }
+      }
+      _ => ()
+    }
+  }
+  let mut at = if tails.length() == 0 { -1 } else { tails[tails.length() - 1] }
+  while at >= 0 {
+    anchors.set(at, true)
+    out[at] = existing[at].unwrap_or(0.0)
+    at = prev[at]
+  }
+  let mut i = 0
+  while i < out.length() {
+    if anchors.get(i).is_some() {
+      i += 1
+      continue
+    }
+    let mut j = i + 1
+    while j < out.length() && anchors.get(j).is_none() {
+      j += 1
+    }
+    let lower = if i == 0 { before } else { Some(out[i - 1]) }
+    let upper = if j == out.length() { after } else { Some(out[j]) }
+    for k in i..<j {
+      out[k] = match (lower, upper) {
+        (Some(lo), Some(hi)) => lo + (hi - lo) * (k - i + 1).to_double() / (j - i + 1).to_double()
+        (Some(lo), None) => lo + (k - i + 1).to_double()
+        (None, Some(hi)) => hi - (j - k).to_double()
+        (None, None) => k.to_double()
+      }
+    }
+    i = j
+  }
+  out
+}
+
+fn archive_places_fit(places : Array[Double], before : Option[Double], after : Option[Double]) -> Bool {
+  let mut last = before
+  for ord in places {
+    match last {
+      Some(lo) if ord <= lo => return false
+      _ => ()
+    }
+    last = Some(ord)
+  }
+  match (last, after) {
+    (Some(lo), Some(hi)) => lo < hi
+    _ => true
+  }
+}
+
+struct ArchivePagePutResult {
+  last : Option[Double]
+  count_by : Int
+  changed : Bool
+  projects_changed : Bool
+  tags_changed : Bool
+}
+
+fn archive_page_put(b : sql::Burst, station : String, page : ArchivedPage, confirmed : Int64) -> sql::SqlResult[ArchivePagePutResult] {
+  let st = base_codec::json_str(station)
+  let mut count_by = 0
+  let mut changed = false
+  let mut projects_changed = page.clear
+  let mut tags_changed = page.clear
+  if page.clear {
+    let count_q = "SELECT count(*) FROM chat WHERE station = ? AND archived = 1 AND archived_mark = 1"
+    match b.all(count_q, params=[st]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rs) => if rs.length() != 0 { count_by -= sql::col_int(rs[0], 0) }
+    }
+    match b.run("DELETE FROM chat WHERE station = ? AND archived = 1", params=[st]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(n) => changed = n > 0
+    }
+  }
+
+  let ids : Map[String, Bool] = Map::new()
+  let items : Array[(String, base_codec::Json)] = []
+  let keys : Array[base_codec::Json] = []
+  for row in page.rows {
+    let id = j_str(row, "id")
+    if id == "" || page.seen.get(id).is_some() || ids.get(id).is_some() {
+      continue
+    }
+    let session = j_opt_str(row, "session").unwrap_or(id)
+    match store::is_moved_away(b.db, station, session) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(true) => continue
+      sql::SqlResult::Ok(false) => ()
+    }
+    ids.set(id, true)
+    items.push((id, row))
+    keys.push(base_codec::json_str(id))
+  }
+  let mut last = page.prev_ord
+  if items.length() > 0 {
+    let stored : Map[String, (Double, Int)] = Map::new()
+    match b.all(
+      "SELECT c.id, c.ord, c.archived_mark FROM json_each(?) AS k CROSS JOIN chat AS c WHERE c.station = ? AND c.archived = 1 AND c.id = k.value",
+      params=[base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(keys))), st],
+    ) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rs) => {
+        for row in rs { stored.set(sql::col_text(row, 0), (sql::col_double(row, 1), sql::col_int(row, 2))) }
+      }
+    }
+    let ords : Array[Option[Double]] = []
+    for item in items {
+      ords.push(match stored.get(item.0) { Some(row) => Some(row.0); None => None })
+    }
+    let mut places = archive_places(ords, page.prev_ord, None)
+    let mut anchor = page.prev_ord
+    let end = places.length() - 1
+    let mut tail : Option[Double] = None
+    if ords[end] != Some(places[end]) {
+      for i in 0..<ords.length() {
+        if ords[i] == Some(places[i]) { anchor = ords[i] }
+      }
+      match archive_first_ord(b, station, anchor, ids, items.length()) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(next) => tail = next
+      }
+      if !archive_places_fit(places, page.prev_ord, tail) {
+        places = archive_places(ords, page.prev_ord, tail)
+      }
+    }
+    if !archive_places_fit(places, page.prev_ord, tail) {
+      // The remaining gap cannot represent all places. Move the untouched tail once, then leave integer spacing.
+      if tail.is_none() {
+        let last_anchor = match ords[end] { Some(_) => ords[end]; None => page.prev_ord }
+        match archive_first_ord(b, station, last_anchor, ids, items.length()) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(next) => tail = next
+        }
+      }
+      places = []
+      let start = match page.prev_ord { Some(ord) => ord.floor() + 1.0; None => 0.0 }
+      for i in 0..<items.length() { places.push(start + i.to_double()) }
+      match tail {
+        Some(next) if next <= places[end] => {
+          let shift = places[end] - next + 1.0
+          match b.run(
+            "UPDATE chat SET ord = ord + ? WHERE station = ? AND archived = 1 AND ord >= ? AND id NOT IN (SELECT value FROM json_each(?))",
+            params=[base_codec::json_num(shift), st, base_codec::json_num(next), base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(keys)))],
+          ) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(n) => if n > 0 { changed = true }
+          }
+        }
+        _ => ()
+      }
+    }
+    for i in 0..<items.length() {
+      let (id, row) = items[i]
+      match upsert_chat_change_in_burst(b, station, row, place=Some(places[i]), replace=true) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(put) => {
+          if put.changed {
+            changed = true
+            let (pc, tc) = views::archive_filter_delta(put.before, Some(put.after))
+            if pc { projects_changed = true }
+            if tc { tags_changed = true }
+            match b.all("SELECT archived_mark FROM chat WHERE station = ? AND archived = 1 AND id = ?", params=[st, base_codec::json_str(id)]) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(rs) => count_by += (if rs.length() > 0 { sql::col_int(rs[0], 0) } else { 0 }) - (match stored.get(id) { Some(r) => r.1; None => 0 })
+            }
+          }
+        }
+      }
+    }
+    last = Some(places[end])
+  }
+
+  let (del_scope, del_params) = if page.done {
+    ("", [st])
+  } else {
+    match (page.lower, page.upper) {
+      (Some(lo), Some(hi)) => (" AND archived_mark = 1 AND archived_at > ? AND archived_at <= ?", [st, base_codec::json_int64(lo), base_codec::json_int64(hi)])
+      (Some(lo), None) => (" AND archived_mark = 1 AND archived_at > ?", [st, base_codec::json_int64(lo)])
+      (None, _) => (" AND 0", [st])
+    }
+  }
+  match b.all("SELECT id, archived_mark FROM chat WHERE station = ? AND archived = 1" + del_scope, params=del_params) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rs) => {
+      for row in rs {
+        let id = sql::col_text(row, 0)
+        if ids.get(id).is_none() && page.seen.get(id).is_none() {
+          let mark = sql::col_int(row, 1)
+          let mut row_had_tags = false
+          if mark == 1 && !tags_changed {
+            match b.all("SELECT 1 FROM chat_tag INDEXED BY chat_tag_row WHERE station = ? AND archived = 1 AND id = ? LIMIT 1", params=[st, base_codec::json_str(id)]) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(ts) => row_had_tags = ts.length() > 0
+            }
+          }
+          match b.run("DELETE FROM chat WHERE station = ? AND archived = 1 AND id = ?", params=[st, base_codec::json_str(id)]) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(n) => if n > 0 {
+              changed = true
+              count_by -= mark
+              if mark == 1 {
+                projects_changed = true
+                if row_had_tags { tags_changed = true }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  match b.run(
+    "INSERT INTO list (station, list, confirmed) VALUES (?, 'archived', ?) ON CONFLICT (station, list) DO UPDATE SET confirmed = excluded.confirmed",
+    params=[st, base_codec::json_int64(confirmed)],
+  ) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  sql::SqlResult::Ok(ArchivePagePutResult::{ last, count_by, changed, projects_changed, tags_changed })
+}
+
+/// `data.ts` `inWords` (`chat-row.ts` `worded`) of a row a station's archive page gives: its title of what it names,
+/// its last line in words (one only quoting, the local page's admin), what it names let go of.
+fn archived_row_in_words(row : base_codec::Json, lang : String) -> base_codec::Json {
+  let named = base_codec::json_get(row, "named").unwrap_or(base_codec::Json::Null)
+  let last = present::cj_at(row, "last")
+  let quoted_only = present::cj_true(last, "quotedOnly")
+  let local_admin = present::cj_is_obj(last) && present::cj_string(last, "authorName").is_none() &&
+  present::cj_string(last, "authorKind") == Some("person") && present::cj_string(last, "author") == Some("local")
+  j_without_keys(shared_row_words(row, named, quoted_only, local_admin, lang), ["named"])
+}

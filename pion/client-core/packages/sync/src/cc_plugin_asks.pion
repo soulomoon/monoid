@@ -1,0 +1,679 @@
+// An agent's ask to install a plugin (or to have one approved again), as this device checks and answers it: the
+// `plugin.inspectAsk`, `plugin.approveInstall` and `plugin.rejectInstall` calls, 1:1 with `client/core-ts/src/views/plugins.ts`
+// (`moduleOf`, `askRead`, `runAsk`) and `client/core-ts/src/plugin-asks.ts` (the ask's row, a module's pieces, the
+// registry an approval makes), held to them by `gen-plugins-parity.mjs`.
+//
+// Nothing a station says of a plugin is taken for what it may do: its row only names what was asked, every byte (the
+// manifest, the module a piece at a time) is read here and hashed against it, and the manifest must name the same
+// plugin, version and module. The app works out what the plugin may do from the manifest's text this device read; an
+// approval names the grants the person saw (and an install's tier), which the station holds to the manifest again
+// (`entry_static`). The registry it makes is a change as any other (`expectedEpoch`, safe mode's owner, the person
+// asked, everything looked at again), the entry's install approval signed before the head over it, and sent as
+// `{registry, ask, expectedEpoch}`: the module is never sent back.
+
+import "base_codec"
+import "crypto"
+import "i18n"
+import "protocol"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+
+/// Most bytes of a manifest an ask stages (`asks.pion` `MAX_MANIFEST_BYTES`), and of the grants an approval names.
+pub let PLUGIN_MAX_MANIFEST_BYTES : Int = 65536
+pub let PLUGIN_MAX_GRANTS_BYTES : Int = 65536
+
+/// A pending ask as its station's row says it (`AskRow`).
+pub struct PluginAskRow {
+  pub id : String
+  pub kind : String
+  pub plugin_id : String
+  pub version : String
+  pub manifest_sha256 : String
+  pub wasm_sha256 : String
+  pub wasm_size : Int
+  pub reason : String
+  pub expires_at : Int64
+  pub expected_epoch : Int64
+}
+
+/// What `GET /plugins/asks` says of one ask (`askRowOf`): none such, a row naming nothing checkable, or its row.
+pub enum PluginAskRowOf {
+  AskNone
+  AskBad
+  AskRow(PluginAskRow)
+}
+
+/// `pa_` and 32 lowercase hex digits (`asks.pion` `is_ask_id`, `isAskId`).
+pub fn plugin_is_ask_id(id : String) -> Bool {
+  if id.length() != 35 || !id.starts_with("pa_") {
+    return false
+  }
+  for i in 3..<35 {
+    let c = id.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+/// 64 lowercase hex digits (`HEX64`), each code unit ASCII.
+pub fn plugin_hex64(s : String) -> Bool {
+  if s.length() != 64 {
+    return false
+  }
+  for i in 0..<64 {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+fn pa_nat(v : Option[base_codec::Json], most : Int64) -> Option[Int64] {
+  match v {
+    Some(base_codec::Json::Num(n, _)) => if n >= 0.0 && n <= most.to_double() && n.floor() == n && n <= 9007199254740991.0 { Some(n.to_int64()) } else { None }
+    _ => None
+  }
+}
+
+fn pa_str(v : base_codec::Json, k : String) -> Option[String] {
+  match base_codec::json_get(v, k) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+/// Pending ask `id` of workspace `ws` in a station's answer to `GET /plugins/asks` (`askRowOf`).
+pub fn plugin_ask_row_of(answer : base_codec::Json, ws : String, id : String) -> PluginAskRowOf {
+  if pa_str(answer, "workspace") != Some(ws) {
+    return AskNone
+  }
+  let asks = match base_codec::json_get(answer, "asks") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return AskNone
+  }
+  for i in 0..<asks.length() {
+    if i >= 64 {
+      break
+    }
+    let o = asks[i]
+    match o {
+      base_codec::Json::Obj(_) => ()
+      _ => continue
+    }
+    if pa_str(o, "id") != Some(id) || pa_str(o, "ws") != Some(ws) || pa_str(o, "status") != Some("pending") {
+      continue
+    }
+    let kind = pa_str(o, "kind").unwrap_or("")
+    let plugin_id = pa_str(o, "pluginId").unwrap_or("")
+    let version = pa_str(o, "version").unwrap_or("")
+    if (kind != "install" && kind != "reapprove") || !proto::is_valid_plugin_id(plugin_id) || !proto::is_valid_semver(version) {
+      return AskBad
+    }
+    let m_sha = pa_str(o, "manifestSha256").unwrap_or("")
+    let w_sha = pa_str(o, "wasmSha256").unwrap_or("")
+    if !plugin_hex64(m_sha) || !plugin_hex64(w_sha) {
+      return AskBad
+    }
+    return match (pa_nat(base_codec::json_get(o, "wasmSize"), reg::MAX_WASM_BYTES.to_int64()), pa_nat(base_codec::json_get(o, "expectedEpoch"), reg::MAX_EPOCH), pa_nat(base_codec::json_get(o, "expiresAt"), reg::MAX_EPOCH)) {
+      (Some(size), Some(epoch), Some(expires)) if size > 0L =>
+      AskRow(PluginAskRow::{
+        id,
+        kind,
+        plugin_id,
+        version,
+        manifest_sha256: m_sha,
+        wasm_sha256: w_sha,
+        wasm_size: size.to_int(),
+        reason: pa_str(o, "reason").unwrap_or(""),
+        expires_at: expires,
+        expected_epoch: epoch,
+      })
+      _ => AskBad
+    }
+  }
+  AskNone
+}
+
+/// Whether a piece read at `offset` of a module of `size` bytes is one (`pieceOk`): the station's `stillfail-total`
+/// the size it was asked of, the piece exactly as long as it is there, 16 at most.
+pub fn plugin_piece_ok(size : Int, offset : Int, total : Option[Int64], got : Int) -> Bool {
+  size > 0 && size <= reg::MAX_WASM_BYTES && offset < reg::MAX_PIECES * reg::MAX_CHUNK && total == Some(size.to_int64()) && got > 0 && got == reg::piece_length(size, offset)
+}
+
+/// What a manifest's text says it installs (`manifestSays`): its plugin's id, version and module's SHA-256.
+pub fn plugin_manifest_says(text : String) -> Option[(String, String, String)] {
+  let j = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return None
+  }
+  match j {
+    base_codec::Json::Obj(_) => ()
+    _ => return None
+  }
+  let sha = match base_codec::json_get(j, "wasm") {
+    Some(base_codec::Json::Obj(fs)) => pa_str(base_codec::Json::Obj(fs), "sha256")
+    _ => None
+  }
+  match (pa_str(j, "id"), pa_str(j, "version"), sha) {
+    (Some(id), Some(v), Some(s)) => Some((id, v, s))
+    _ => None
+  }
+}
+
+/// Whether `b` is well-formed UTF-8 (what a decoder gives back byte for byte): no overlong form, surrogate or code
+/// point past U+10FFFF.
+fn pa_utf8(b : Bytes) -> Bool {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int()
+    if c < 0x80 {
+      i += 1
+      continue
+    }
+    let (len, lo, hi) = if c >= 0xC2 && c <= 0xDF {
+      (2, 0x80, 0xBF)
+    } else if c == 0xE0 {
+      (3, 0xA0, 0xBF)
+    } else if c == 0xED {
+      (3, 0x80, 0x9F)
+    } else if c >= 0xE1 && c <= 0xEF {
+      (3, 0x80, 0xBF)
+    } else if c == 0xF0 {
+      (4, 0x90, 0xBF)
+    } else if c == 0xF4 {
+      (4, 0x80, 0x8F)
+    } else if c >= 0xF1 && c <= 0xF3 {
+      (4, 0x80, 0xBF)
+    } else {
+      return false
+    }
+    if i + len > n {
+      return false
+    }
+    let second = b[i + 1].to_int()
+    if second < lo || second > hi {
+      return false
+    }
+    for k in 2..<len {
+      let x = b[i + k].to_int()
+      if x < 0x80 || x > 0xBF {
+        return false
+      }
+    }
+    i += len
+  }
+  true
+}
+
+/// The manifest's bytes as text where they are what ask `row` names (`manifestIsAsked`): well-formed UTF-8 of 64 KiB
+/// at most hashing to its row, naming its plugin, version and module.
+pub fn plugin_manifest_is_asked(row : PluginAskRow, bytes : Bytes) -> Option[String] {
+  if bytes.length() == 0 || bytes.length() > PLUGIN_MAX_MANIFEST_BYTES || !pa_utf8(bytes) || crypto::sha256_hex(bytes) != row.manifest_sha256 {
+    return None
+  }
+  let text = bytes_to_str(bytes)
+  match plugin_manifest_says(text) {
+    Some((id, v, sha)) if id == row.plugin_id && v == row.version && sha == row.wasm_sha256 => Some(text)
+    _ => None
+  }
+}
+
+/// Whether `caps` can be a registry's grants (`grantsOk`): a JSON array's text of 64 KiB at most with no NUL.
+pub fn plugin_grants_ok(caps : String) -> Bool {
+  if caps.length() == 0 || caps.to_bytes().length() > PLUGIN_MAX_GRANTS_BYTES {
+    return false
+  }
+  let b = caps.to_bytes()
+  for i in 0..<b.length() {
+    if b[i].to_int() == 0 {
+      return false
+    }
+  }
+  match base_codec::json_parse(caps) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Arr(_)) => true
+    _ => false
+  }
+}
+
+/// The registry an approved ask makes of `r` (`approvedRegistry`): Err `plugin_stale` or `plugin_grants` as it says.
+/// An entry whose manifest names an extension point this core does not know (`unknown_points`), or that it cannot read,
+/// is never approved again here (`plugin_grants`): what a newer host granted of it cannot be shown on this device.
+pub fn plugins_approved(r : reg::PluginRegistry, row : PluginAskRow, manifest : String, granted : String, tier : Option[String], by : String) -> Result[reg::PluginRegistry, String] {
+  if r.epoch >= reg::MAX_EPOCH {
+    return Err("plugin_stale")
+  }
+  let epoch = r.epoch + 1L
+  let entry = if row.kind == "reapprove" {
+    let old = match reg::find_entry(r, row.plugin_id) {
+      Some(e) if e.manifest_sha256 == row.manifest_sha256 && e.wasm_sha256 == row.wasm_sha256 && e.version == row.version && e.wasm_size == row.wasm_size.to_int64() => e
+      _ => return Err("plugin_stale")
+    }
+    if granted != old.granted_caps {
+      return Err("plugin_grants")
+    }
+    match proto::parse_manifest(old.manifest_json) {
+      Ok(m) if m.unknown_points.length() == 0 => ()
+      _ => return Err("plugin_grants")
+    }
+    reg::InstalledPlugin::{ ..old, installed_by: by, installed_epoch: epoch, approval_sig: None }
+  } else {
+    let t = match tier {
+      Some(name) if plugin_grants_ok(granted) => match reg::tier_of_name(name) { Some(t) => t; None => return Err("plugin_grants") }
+      _ => return Err("plugin_grants")
+    }
+    reg::InstalledPlugin::{
+      id: row.plugin_id,
+      version: row.version,
+      enabled: true,
+      manifest_json: manifest,
+      manifest_sha256: row.manifest_sha256,
+      wasm_sha256: row.wasm_sha256,
+      wasm_size: row.wasm_size.to_int64(),
+      tier: t,
+      granted_caps: granted,
+      installed_by: by,
+      installed_epoch: epoch,
+      approval_sig: None,
+    }
+  }
+  let entries : Array[reg::InstalledPlugin] = []
+  for e in r.entries {
+    if e.id != row.plugin_id {
+      entries.push(e)
+    }
+  }
+  if entries.length() >= reg::MAX_PLUGINS {
+    return Err("plugin_stale")
+  }
+  entries.push(entry)
+  Ok(reg::PluginRegistry::{ ..r, epoch, entries, head_sig: None })
+}
+
+/// `r` with plugin `id`'s approval signed (`withApproval`).
+pub fn plugins_with_approval(r : reg::PluginRegistry, id : String, key : String, sub : String, sig_hex : String) -> reg::PluginRegistry {
+  let entries : Array[reg::InstalledPlugin] = []
+  for e in r.entries {
+    entries.push(if e.id == id { reg::InstalledPlugin::{ ..e, approval_sig: Some(reg::OwnerApprovalSig::{ key_id: key, signer_sub: sub, sig_hex }) } } else { e })
+  }
+  reg::PluginRegistry::{ ..r, entries }
+}
+
+/// The install payload of plugin `id`'s entry in `r` (`entryPayload`).
+pub fn plugins_entry_payload(r : reg::PluginRegistry, id : String) -> Option[Bytes] {
+  match reg::find_entry(r, id) {
+    Some(e) => Some(reg::entry_payload(r.workspace, e))
+    None => None
+  }
+}
+
+// ---- the calls ----
+
+fn ClientCore::plugin_ask_err(self : ClientCore, code : String) -> protocol::CoreError {
+  let key = match code {
+    "plugin_ask_gone" => "core-misc.plugin.askGone"
+    "plugin_ask_hash" => "core-misc.plugin.askHash"
+    "plugin_tampered" => "core-misc.plugin.tampered"
+    _ => "core-misc.plugin.grants"
+  }
+  plugins_err(code, i18n::tr(self.lang, key))
+}
+
+/// A station's refusal of what an ask asks of it (`askRefusedAs`): gone (410), its bytes changed there, a stale epoch
+/// (any other 409).
+fn ClientCore::plugin_ask_refused(self : ClientCore, e : (protocol::CoreError, Int)) -> protocol::CoreError {
+  if e.0.code == "too_large" {
+    self.plugin_ask_err("plugin_tampered")
+  } else if e.0.code == "plugin_ask_gone" || e.1 == 410 {
+    self.plugin_ask_err("plugin_ask_gone")
+  } else if e.0.code == "plugin_ask_hash" {
+    self.plugin_ask_err("plugin_ask_hash")
+  } else {
+    self.plugin_refused(e)
+  }
+}
+
+/// A station's bytes asked (`env.bytes`), `most` of them at most (more: `too_large`): a 200's `stillfail-total` and
+/// body; another 2xx `bad_response`; else its refusal with its status.
+fn ClientCore::plugin_bytes_k(self : ClientCore, st : String, f : PluginFence, path : String, most : Int, label : String, k : (Result[(Option[Int64], Bytes), (protocol::CoreError, Int)]) -> Unit) -> Unit {
+  let got : Array[Option[HttpReply]] = [None]
+  self.rig_call_k(st, "GET", path, base_codec::json_null(), label, fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+    match (r, got[0]) {
+      (Err(e), _) => k(Err(e))
+      (Ok(_), Some(reply)) =>
+      if reply.body.length() > most {
+        k(Err((protocol::CoreError::{ code: "too_large", message: i18n::tr(self.lang, "station.core.invalidReply") }, 0)))
+      } else {
+        k(Ok((header_int(reply, "stillfail-total"), reply.body)))
+      }
+      (Ok(_), None) => k(Err((protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.invalidReply") }, 0)))
+    }
+  }, may=fn() -> Option[protocol::CoreError] { self.plugin_fence_err(f) }, raw=Some(fn(reply : HttpReply) -> Unit { got[0] = Some(reply) }))
+}
+
+/// A module being read a piece at a time (`moduleOf`): its key (`ask=<id>` or `sha256=<hex>`), size and SHA-256, the
+/// bytes so far and where the next piece starts.
+struct PluginModuleRead {
+  key : String
+  size : Int
+  sha : String
+  out : Bytes
+  mut offset : Int
+}
+
+/// A module read a piece at a time of station `st` (`GET /plugins/module?<key>&offset=`) and taken only as `size`
+/// bytes hashing to `sha` (`moduleOf`): each piece exactly as long as it is there, its station saying the size asked,
+/// 16 at most; anything else `plugin_tampered` before it is used.
+pub fn ClientCore::plugin_module_k(self : ClientCore, st : String, f : PluginFence, key : String, size : Int, sha : String, k : (Result[Bytes, protocol::CoreError]) -> Unit) -> Unit {
+  if size <= 0 || size > reg::MAX_WASM_BYTES {
+    return k(Err(self.plugin_ask_err("plugin_tampered")))
+  }
+  self.plugin_module_next_k(st, f, PluginModuleRead::{ key, size, sha, out: Bytes::new(size), offset: 0 }, k)
+}
+
+fn ClientCore::plugin_module_next_k(self : ClientCore, st : String, f : PluginFence, m : PluginModuleRead, k : (Result[Bytes, protocol::CoreError]) -> Unit) -> Unit {
+  if m.offset >= m.size {
+    return k(if crypto::sha256_hex(m.out) == m.sha { Ok(m.out) } else { Err(self.plugin_ask_err("plugin_tampered")) })
+  }
+  let path = "/plugins/module?" + m.key + "&offset=" + m.offset.to_string()
+  self.plugin_bytes_k(st, f, path, reg::MAX_CHUNK, "plugins-module", fn(r : Result[(Option[Int64], Bytes), (protocol::CoreError, Int)]) -> Unit {
+    match r {
+      Err(e) => k(Err(self.plugin_ask_refused(e)))
+      Ok((total, body)) => {
+        if !plugin_piece_ok(m.size, m.offset, total, body.length()) {
+          return k(Err(self.plugin_ask_err("plugin_tampered")))
+        }
+        for i in 0..<body.length() {
+          m.out[m.offset + i] = body[i]
+        }
+        m.offset += reg::MAX_CHUNK
+        self.plugin_module_next_k(st, f, m, k)
+      }
+    }
+  })
+}
+
+/// Pending ask `a.ask` read whole and checked here (`askRead`): its row, its manifest's text and its module.
+fn ClientCore::plugin_ask_read_k(self : ClientCore, a : PluginAsk, f : PluginFence, k : (Result[(PluginAskRow, String), protocol::CoreError]) -> Unit) -> Unit {
+  let st = a.ws + "/" + a.station
+  self.rig_call_k(st, "GET", "/plugins/asks", base_codec::json_null(), "plugins-asks", fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+    let row = match r {
+      Err(e) => return k(Err(self.plugin_ask_refused(e)))
+      Ok(j) =>
+      match plugin_ask_row_of(j, a.ws, a.ask) {
+        AskNone => return k(Err(self.plugin_ask_err("plugin_ask_gone")))
+        AskBad => return k(Err(self.plugin_ask_err("plugin_tampered")))
+        AskRow(row) => row
+      }
+    }
+    // (an approval pins what `plugin.inspectAsk` showed: another package under the same ask is read no further)
+    if a.kind == "approveInstall" && (row.kind != a.shown_kind || row.manifest_sha256 != a.shown_manifest || row.wasm_sha256 != a.shown_wasm) {
+      return k(Err(self.plugin_ask_err("plugin_ask_hash")))
+    }
+    self.plugin_bytes_k(st, f, "/plugins/asks/" + a.ask + "/manifest", PLUGIN_MAX_MANIFEST_BYTES, "plugins-ask-manifest", fn(m : Result[(Option[Int64], Bytes), (protocol::CoreError, Int)]) -> Unit {
+      let manifest = match m {
+        Err(e) => return k(Err(self.plugin_ask_refused(e)))
+        Ok((_, body)) =>
+        match plugin_manifest_is_asked(row, body) {
+          Some(t) => t
+          None => return k(Err(self.plugin_ask_err("plugin_tampered")))
+        }
+      }
+      self.plugin_module_k(st, f, "ask=" + a.ask, row.wasm_size, row.wasm_sha256, fn(w : Result[Bytes, protocol::CoreError]) -> Unit {
+        match w {
+          Ok(_) => k(Ok((row, manifest)))
+          Err(e) => k(Err(e))
+        }
+      })
+    })
+  }, may=fn() -> Option[protocol::CoreError] { self.plugin_fence_err(f) })
+}
+
+fn pa_opt_str(v : Option[String]) -> base_codec::Json {
+  match v {
+    Some(s) => base_codec::json_str(s)
+    None => base_codec::json_null()
+  }
+}
+
+/// `plugin.inspectAsk`, `plugin.approveInstall`, `plugin.rejectInstall` (`runAsk`): what an ask is, read and checked
+/// here; the registry it makes installed (`{ epoch, ask, askClosed }`); or it rejected (`{ ask }`).
+fn ClientCore::call_plugin_ask(self : ClientCore, id : Int64, a : PluginAsk, f : PluginFence, viewer : PluginsViewer, manages : Bool) -> Option[protocol::CoreEvent] {
+  let st = a.ws + "/" + a.station
+  let not_manager = plugins_err("plugin_forbidden", i18n::tr(self.lang, "core-misc.plugin.notManager"))
+  if a.kind == "rejectInstall" {
+    if !manages {
+      return Some(protocol::CoreEvent::Err(id, not_manager))
+    }
+    self.rig_call_k(st, "POST", "/plugins/asks/" + a.ask + "/reject", base_codec::json_null(), "plugins-reject", fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+      match r {
+        Ok(_) => self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_obj([("ask", base_codec::json_str(a.ask))]), None))
+        Err(e) => self.plugin_fail(id, a, self.plugin_ask_refused(e))
+      }
+    }, may=fn() -> Option[protocol::CoreError] { self.plugin_fence_err(f) })
+    return None
+  }
+  if a.kind == "approveInstall" && !viewer.can_write {
+    return Some(protocol::CoreEvent::Err(id, if viewer.locked { self.plugin_not_signer() } else { not_manager }))
+  }
+  self.plugin_ask_read_k(a, f, fn(r : Result[(PluginAskRow, String), protocol::CoreError]) -> Unit {
+    let (row, manifest) = match r {
+      Ok(x) => x
+      Err(e) => return self.plugin_fail(id, a, e)
+    }
+    match self.plugin_fence_err(f) {
+      Some(e) => return self.plugin_fail(id, a, e)
+      None => ()
+    }
+    if a.kind == "approveInstall" {
+      return self.plugin_approve_k(id, a, f, viewer, row, manifest)
+    }
+    let told = fn(granted : Option[(String, String)]) -> Unit {
+      let (caps, tier) = match granted {
+        Some((c, t)) => (Some(c), Some(t))
+        None => (None, None)
+      }
+      self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+        ("ask", base_codec::json_str(row.id)),
+        ("kind", base_codec::json_str(row.kind)),
+        ("pluginId", base_codec::json_str(row.plugin_id)),
+        ("version", base_codec::json_str(row.version)),
+        ("reason", base_codec::json_str(row.reason)),
+        ("wasmSize", base_codec::json_int(row.wasm_size)),
+        ("manifestSha256", base_codec::json_str(row.manifest_sha256)),
+        ("wasmSha256", base_codec::json_str(row.wasm_sha256)),
+        ("expectedEpoch", base_codec::json_int64(row.expected_epoch)),
+        ("expiresAt", base_codec::json_int64(row.expires_at)),
+        ("manifest", base_codec::json_str(manifest)),
+        ("grantedCaps", pa_opt_str(caps)),
+        ("tier", pa_opt_str(tier)),
+      ]), None))
+    }
+    if row.kind != "reapprove" {
+      return told(None)
+    }
+    self.plugins_fresh_k(a, f, fn(fr : Result[PluginsRead, protocol::CoreError]) -> Unit {
+      let read = match fr {
+        Ok(x) => x
+        Err(e) => return self.plugin_fail(id, a, e)
+      }
+      // (in safe mode only grants an owner signed are shown: never those of a registry a station made up)
+      if viewer.locked && reg::verify_registry(read.registry, reg::SafeModePolicy::Locked(self.plugins_owner_keys(a.ws))) is Err(_) {
+        return self.plugin_fail(id, a, self.plugin_untrusted())
+      }
+      match reg::find_entry(read.registry, row.plugin_id) {
+        Some(e) if e.manifest_sha256 == row.manifest_sha256 && e.wasm_sha256 == row.wasm_sha256 && e.version == row.version && e.wasm_size == row.wasm_size.to_int64() => told(Some((e.granted_caps, proto::tier_name(e.tier))))
+        _ => self.plugin_fail(id, a, self.plugin_stale())
+      }
+    })
+  })
+  None
+}
+
+/// An approval (`runAsk`'s): the registry read afresh at the epoch asked, in safe mode only one an owner signed, the
+/// registry the ask makes, and in safe mode the person asked before it is signed.
+fn ClientCore::plugin_approve_k(self : ClientCore, id : Int64, a : PluginAsk, f : PluginFence, viewer : PluginsViewer, row : PluginAskRow, manifest : String) -> Unit {
+  let expected = if a.expected_given { a.expected } else { row.expected_epoch }
+  self.plugins_fresh_k(a, f, fn(r : Result[PluginsRead, protocol::CoreError]) -> Unit {
+    let first = match r {
+      Ok(x) => x.registry
+      Err(e) => return self.plugin_fail(id, a, e)
+    }
+    if first.epoch != expected {
+      return self.plugin_fail(id, a, self.plugin_stale())
+    }
+    let owners = reg::SafeModePolicy::Locked(self.plugins_owner_keys(a.ws))
+    if viewer.locked && reg::verify_registry(first, owners) is Err(_) {
+      return self.plugin_fail(id, a, self.plugin_untrusted())
+    }
+    let by = if viewer.locked { self.plugins_owner_signer(a.ws) } else { None }
+    let installer = match by {
+      Some((sub, _)) => sub
+      None => f.rig.sub
+    }
+    if installer.length() == 0 || (viewer.locked && by.is_none()) {
+      return self.plugin_fail(id, a, self.plugin_not_signer())
+    }
+    let made = match plugins_approved(first, row, manifest, a.granted, a.tier, installer) {
+      Ok(m) => m
+      Err("plugin_stale") => return self.plugin_fail(id, a, self.plugin_stale())
+      Err(code) => return self.plugin_fail(id, a, self.plugin_ask_err(code))
+    }
+    if !viewer.locked {
+      return self.plugin_ask_install_k(id, a, f, row, made, expected)
+    }
+    let key = match by {
+      Some((_, k)) => k
+      None => ""
+    }
+    let reason = if row.kind == "reapprove" {
+      i18n::tr(self.lang, "core-misc.plugin.reason.reapprove", [("name", row.plugin_id), ("version", row.version)])
+    } else {
+      i18n::tr(self.lang, "core-misc.plugin.reason.install", [("name", row.plugin_id), ("version", row.version)])
+    }
+    self.ask_person_k(reason, fn(said : Result[Unit, protocol::CoreError]) -> Unit {
+      match said {
+        Ok(_) => self.plugin_ask_sign_k(id, a, f, row, first, made, expected, installer, key)
+        Err(e) => self.plugin_fail(id, a, protocol::CoreError::{ ..e, code: if e.code == "lock_refused" { "plugin_refused" } else { e.code } })
+      }
+    })
+  })
+}
+
+/// Once the person said yes: everything looked at again, the registry read again and found unchanged, then the
+/// install's approval and the head over it signed with the lock's key of this owner's own device, each checked.
+fn ClientCore::plugin_ask_sign_k(
+  self : ClientCore,
+  id : Int64,
+  a : PluginAsk,
+  f : PluginFence,
+  row : PluginAskRow,
+  first : reg::PluginRegistry,
+  made : reg::PluginRegistry,
+  expected : Int64,
+  installer : String,
+  key : String,
+) -> Unit {
+  let refuse = fn(e : protocol::CoreError) -> Unit { self.plugin_fail(id, a, e) }
+  match self.plugin_fence_err(f) {
+    Some(e) => return refuse(e)
+    None => ()
+  }
+  match self.plugins_owner_signer(a.ws) {
+    Some((sub, k)) => if !self.rig_signs_as(a.ws).0 || sub != installer || k != key { return refuse(self.plugin_not_signer()) }
+    None => return refuse(self.plugin_not_signer())
+  }
+  self.plugins_fresh_k(a, f, fn(r : Result[PluginsRead, protocol::CoreError]) -> Unit {
+    let again = match r {
+      Ok(x) => x.registry
+      Err(e) => return refuse(e)
+    }
+    if reg::canonical_json(again) != reg::canonical_json(first) {
+      return refuse(self.plugin_stale())
+    }
+    if reg::verify_registry(again, reg::SafeModePolicy::Locked(self.plugins_owner_keys(a.ws))) is Err(_) {
+      return refuse(self.plugin_untrusted())
+    }
+    let sign = match (self.device_sign_key, self.lock_writes.sign) {
+      (Some(k), Some(s)) => if k == key { s } else { return refuse(self.plugin_not_signer()) }
+      _ => return refuse(self.plugin_not_signer())
+    }
+    match self.plugins_owner_signer(a.ws) {
+      Some((_, k)) => if k != key { return refuse(self.plugin_not_signer()) }
+      None => return refuse(self.plugin_not_signer())
+    }
+    // (the install, then the head over it: each checked against the key before it goes)
+    let payload = match plugins_entry_payload(made, row.plugin_id) {
+      Some(p) => p
+      None => return refuse(self.plugin_not_signer())
+    }
+    let approval = match sign(payload) {
+      Some(s) => base_codec::hex_encode(s)
+      None => return refuse(self.plugin_not_signer())
+    }
+    if !verify_ed25519_key_id(key, payload, approval) {
+      return refuse(self.plugin_not_signer())
+    }
+    let approved = plugins_with_approval(made, row.plugin_id, key, installer, approval)
+    let head = reg::registry_head_payload(approved)
+    let head_hex = match sign(head) {
+      Some(s) => base_codec::hex_encode(s)
+      None => return refuse(self.plugin_not_signer())
+    }
+    if !verify_ed25519_key_id(key, head, head_hex) {
+      return refuse(self.plugin_not_signer())
+    }
+    let signed = reg::PluginRegistry::{ ..approved, head_sig: Some(reg::OwnerApprovalSig::{ key_id: key, signer_sub: installer, sig_hex: head_hex }) }
+    self.plugin_ask_install_k(id, a, f, row, signed, expected)
+  })
+}
+
+/// `made` sent as what ask `row` installs (`POST /plugins/install {registry, ask, expectedEpoch}`): installed with
+/// the ask left open there, the same request once more closes it.
+fn ClientCore::plugin_ask_install_k(self : ClientCore, id : Int64, a : PluginAsk, f : PluginFence, row : PluginAskRow, made : reg::PluginRegistry, expected : Int64) -> Unit {
+  let st = a.ws + "/" + a.station
+  match self.plugin_fence_err(f) {
+    Some(e) => return self.plugin_fail(id, a, e)
+    None => ()
+  }
+  let body = base_codec::json_obj([
+    ("registry", base_codec::json_str(reg::canonical_json(made))),
+    ("ask", base_codec::json_str(row.id)),
+    ("expectedEpoch", base_codec::json_int64(expected)),
+  ])
+  let may = fn() -> Option[protocol::CoreError] { self.plugin_fence_err(f) }
+  let answer = fn(closed : Bool) -> Unit {
+    self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+      ("epoch", base_codec::json_int64(made.epoch)),
+      ("ask", base_codec::json_str(row.id)),
+      ("askClosed", base_codec::json_bool(closed)),
+    ]), None))
+  }
+  let closed_of = fn(j : base_codec::Json) -> Bool {
+    match base_codec::json_get(j, "askClosed") {
+      Some(base_codec::Json::Bool(false)) => false
+      _ => true
+    }
+  }
+  self.rig_call_k(st, "POST", "/plugins/install", body, "plugins-install-ask", fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+    match r {
+      Err(e) => self.plugin_fail(id, a, self.plugin_ask_refused(e))
+      Ok(j) => {
+        self.plugins_changed_at(st)
+        if closed_of(j) {
+          return answer(true)
+        }
+        // (installed, the ask not closed there: the same request again finds the registry there and only closes it)
+        self.rig_call_k(st, "POST", "/plugins/install", body, "plugins-install-ask", fn(again : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+          match again {
+            Ok(j2) => answer(closed_of(j2))
+            Err(_) => answer(false)
+          }
+        }, may~)
+      }
+    }
+  }, may~)
+}

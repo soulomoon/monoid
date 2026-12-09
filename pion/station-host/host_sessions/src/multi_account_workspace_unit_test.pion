@@ -1,0 +1,199 @@
+// Unit tests for multi-account refill backoff, rate-limit classification, run/account switch notices,
+// workspace profile refusals (`noProfileLent`, `noProfileHere`, `profile.notHere`), and cross-workspace
+// `peer_execution_history` / `peer_file_in` boundaries.
+
+import "base_codec"
+import "host_shim"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+test "refill backoff enforces 60s min, doubles to 1h cap, never drops ready refills, resets on success, and skips compact/5xx" {
+  // 1) Pure backoff curve: 60s -> 120s -> 240s -> 480s -> 960s -> 1920s -> 3600s cap.
+  debug_assert(refill_failure_backoff_ms(0) == 60000L, "f=0 -> 60s")
+  debug_assert(refill_failure_backoff_ms(1) == 120000L, "f=1 -> 120s")
+  debug_assert(refill_failure_backoff_ms(2) == 240000L, "f=2 -> 240s")
+  debug_assert(refill_failure_backoff_ms(3) == 480000L, "f=3 -> 480s")
+  debug_assert(refill_failure_backoff_ms(4) == 960000L, "f=4 -> 960s")
+  debug_assert(refill_failure_backoff_ms(5) == 1920000L, "f=5 -> 1920s")
+  debug_assert(refill_failure_backoff_ms(6) == 3600000L, "f=6 -> 1h cap")
+  debug_assert(refill_failure_backoff_ms(10) == 3600000L, "f=10 -> 1h cap")
+
+  // 2) Shared rate-limit classification excludes 5xx upstream failures.
+  debug_assert(!is_rate_limit_failure(TurnFailKind::Other, "503 Service Unavailable"), "503 is not rate_limit")
+  debug_assert(!is_rate_limit_failure(TurnFailKind::Overloaded, "rate_limit_error"), "Overloaded is not rate_limit")
+  debug_assert(is_rate_limit_failure(TurnFailKind::RateLimit, "quota reached"), "RateLimit kind is rate_limit")
+  debug_assert(is_rate_limit_failure(TurnFailKind::Other, "rate_limit_error: 5 hour allowance exhausted"), "Claude rate_limit_error is rate_limit")
+
+  // 3) Monotonic-clock arm_waiting_after_turn: never drops ready refill_at <= now, doubles backoff, resets on success, skips compact.
+  let dir = station_sys::tmpdir() + "/ma-refill-unit-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg_str = "{\"profiles\":[{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\"]}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_str.to_bytes()), "write config")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let now : Int64 = 1_800_000_000_000L
+  let mono0 : Int64 = 10_000L
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,profile_pinned,model,workspace,token,created_at,last_active_at,ws) VALUES" +
+      "('s1','ember','s1','claude','cc',0,'opus','/w','t1',1,1,'W1');" +
+      "INSERT INTO turns(id,session_key,kind,outcome,detail,started_at,ended_at) VALUES" +
+      "('t-rl1','s1','prompt','failed','rate_limit: exhausted',100,200)," +
+      "('t-cmp','s1','compact','failed','rate_limit: exhausted',300,400);",
+    ).is_ok(),
+    "seed session and turns",
+  )
+  // Quota already reset (refill_at == now): must STILL arm 60s minimum backoff (never drop!).
+  mad_seed_quota(db, "cc", 10, now - 1000L, now)
+  arm_waiting_after_turn(db, owner, "s1", "t-rl1", mono0, now_wall_ms=now)
+  match owner.waiting.get("s1") {
+    Some(t) => debug_assert(t.due_mono_ms == mono0 + 60000L, "1st failure clamps to 60s, got " + (t.due_mono_ms - mono0).to_string())
+    None => panic("must arm 60s backoff even when refill_at <= now")
+  }
+  // 2nd consecutive failure doubles to 120s.
+  arm_waiting_after_turn(db, owner, "s1", "t-rl1", mono0 + 60000L, now_wall_ms=now + 60000L)
+  match owner.waiting.get("s1") {
+    Some(t) => debug_assert(t.due_mono_ms == mono0 + 60000L + 120000L, "2nd failure doubles to 120s")
+    None => panic("must arm 120s backoff on 2nd failure")
+  }
+  // Successful turn resets refill_failures back to 0 -> next failure returns to 60s.
+  owner.failover.note_turn_succeeded("cc", key="s1")
+  arm_waiting_after_turn(db, owner, "s1", "t-rl1", mono0 + 200000L, now_wall_ms=now + 200000L)
+  match owner.waiting.get("s1") {
+    Some(t) => debug_assert(t.due_mono_ms == mono0 + 200000L + 60000L, "after success reset -> 60s")
+    None => panic("must arm 60s after reset")
+  }
+  // Explicit future quota reset (> 60s) is honored verbatim (e.g. +300s).
+  mad_seed_quota(db, "cc", 100, now + 500000L, now + 200000L)
+  arm_waiting_after_turn(db, owner, "s1", "t-rl1", mono0 + 200000L, now_wall_ms=now + 200000L)
+  match owner.waiting.get("s1") {
+    Some(t) => debug_assert(t.due_mono_ms == mono0 + 200000L + 300000L, "future refill_at > min_at honored")
+    None => panic("must arm future refill_at")
+  }
+  // Compact turn rate-limit must NOT arm refill timer.
+  arm_waiting_after_turn(db, owner, "s1", "t-cmp", mono0 + 600000L, now_wall_ms=now + 600000L)
+  debug_assert(!owner.waiting.contains("s1"), "compact turn must not arm refill timer")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "workspace_profile_refusal_code precedence, repick noProfileLent, and post_run_switch_notice change payload" {
+  let dir = station_sys::tmpdir() + "/ma-refusal-unit-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+
+  // 1) All enabled claude profiles are lent for W1 only -> W2 gets noProfileLent even if wanted names one (Node order).
+  let cfg_lent_str = "{\"language\":\"en\",\"profiles\":[{\"id\":\"l1\",\"name\":\"lent@example.com\",\"runtime\":\"claude\",\"home\":\"homes/l1\",\"models\":[\"opus\"],\"share\":{\"id\":\"sh-lent000000001\",\"borrowed\":true,\"host\":\"H\",\"workspaces\":[\"W1\"]}}]}"
+  let cfg_lent = match base_codec::json_parse(cfg_lent_str) { Ok(c) => c; Err(e) => panic(e) }
+  match workspace_profile_refusal_code(cfg_lent, dir, "claude", ["l1"], Some("W2"), Some("W1")) {
+    Some((k, args)) => debug_assert(k == "station.session.noProfileLent" && args.length() == 2 && args[1].1 == "lent@example.com", "expected noProfileLent, got " + k)
+    None => panic("expected noProfileLent")
+  }
+
+  // 2) All enabled claude profiles withheld from W2 -> W2 gets noProfileHere.
+  let cfg_wh_str = "{\"language\":\"en\",\"profiles\":[{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\"],\"withheld\":[\"W2\"]}]}"
+  let cfg_wh = match base_codec::json_parse(cfg_wh_str) { Ok(c) => c; Err(e) => panic(e) }
+  match workspace_profile_refusal_code(cfg_wh, dir, "claude", [], Some("W2"), Some("W1")) {
+    Some((k, _)) => debug_assert(k == "station.session.noProfileHere", "expected noProfileHere, got " + k)
+    None => panic("expected noProfileHere")
+  }
+
+  // 3) W2 has one allowed (cc) and one withheld (cc2) -> wanted=[cc2] or [cc, cc2] returns station.profile.notHere.
+  let cfg_mix_str = "{\"language\":\"en\",\"profiles\":[{\"id\":\"cc\",\"name\":\"first\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\"]},{\"id\":\"cc2\",\"name\":\"second\",\"runtime\":\"claude\",\"home\":\"homes/cc2\",\"models\":[\"opus\"],\"withheld\":[\"W2\"]}]}"
+  let cfg_mix = match base_codec::json_parse(cfg_mix_str) { Ok(c) => c; Err(e) => panic(e) }
+  match workspace_profile_refusal_code(cfg_mix, dir, "claude", ["cc2"], Some("W2"), Some("W1")) {
+    Some((k, args)) => debug_assert(k == "station.profile.notHere" && args[0].1 == "second", "expected profile.notHere(second)")
+    None => panic("expected profile.notHere")
+  }
+  match workspace_profile_refusal_code(cfg_mix, dir, "claude", ["cc", "cc2"], Some("W2"), Some("W1")) {
+    Some((k, args)) => debug_assert(k == "station.profile.notHere" && args[0].1 == "second", "subset with withheld returns profile.notHere")
+    None => panic("expected profile.notHere for subset")
+  }
+
+  // 4) profile_picker_at repick_in on W2 with only lent-for-W1 profile returns noProfileLent error.
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_lent_str.to_bytes()), "write lent config")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let picker = profile_picker_at(None, db, owner, "W1", 1_800_000_000_000L)("W2")
+  match (picker.repick_in)("claude", None, []) {
+    Err(e) => debug_assert(e.message.contains("lent by another station") || e.message.contains("借来的"), "repick returns noProfileLent: " + e.message)
+    Ok(_) => panic("repick on W2 with only lent-for-W1 profile must fail")
+  }
+
+  // 5) post_run_switch_notice: same-runtime -> runAccountChanged; cross-runtime -> runChanged with change JSON.
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s-sw','ember','s-sw','claude','cc','/w','t',1,1,'W1');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1.1','s-sw',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-sw','ember',1);",
+    ).is_ok(),
+    "seed switch session",
+  )
+  post_run_switch_notice(None, db, dir, "s-sw", "claude", "cc", "first", "claude", "cc2", "second", 100L)
+  post_run_switch_notice(None, db, dir, "s-sw", "claude", "cc2", "second", "codex", "cx", "codex-acct", 200L)
+  let rows = match db.all("SELECT text, notice, change FROM entries WHERE thread=1 ORDER BY n ASC", []) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(rows.length() == 2, "2 switch notices recorded")
+  debug_assert(text_column(rows[0], "notice").contains("station.notice.runAccountChanged"), "same-rt is runAccountChanged")
+  debug_assert(text_column(rows[1], "notice").contains("station.notice.runChanged"), "cross-rt is runChanged")
+  let ch = text_column(rows[1], "change")
+  debug_assert(ch.contains("\"runtime\":\"claude\"") && ch.contains("\"runtime\":\"codex\""), "cross-rt change payload carries was/now: " + ch)
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "peer_execution_history refuses shared chat history and peer_file_in rejects non-chat files" {
+  let dir_raw = station_sys::tmpdir() + "/mwa-peer-unit-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir_raw + "/sessions/ember/two/workspace/uploads"), "mkdir two uploads")
+  debug_assert(station_sys::mkdir_p(dir_raw + "/sessions/ember/three/workspace/uploads"), "mkdir three uploads")
+  let dir = station_sys::realpath(dir_raw).unwrap_or(dir_raw)
+  debug_assert(station_sys::write_file_atomic(dir + "/sessions/ember/two/workspace/uploads/private.txt", "private".to_bytes()), "write private")
+  debug_assert(station_sys::write_file_atomic(dir + "/sessions/ember/three/workspace/uploads/public.txt", "public".to_bytes()), "write public")
+
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let now : Int64 = host_shim::wall_ms()
+  let ws_two = dir + "/sessions/ember/two/workspace"
+  let ws_three = dir + "/sessions/ember/three/workspace"
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES" +
+      "('two','ember','two','claude','cc','" + ws_two + "','t2',1,1,'W2')," +
+      "('three','ember','three','claude','cc','" + ws_three + "','t3',2,2,'W2');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES" +
+      "(2,'chat','CHAT','2.1','two',1),(3,'chat','CHAT','3.1','three',2);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'two','ember',1),(3,'three','ember',2);",
+    ).is_ok(),
+    "seed sessions",
+  )
+  debug_assert(station_store::set_chat_share(db, "three", [("W1", "One")], false, "b@example.com", Some(3L), now).is_ok(), "share three with W1")
+  let cloud = base_codec::json_obj([("workspace", base_codec::json_str("W1")), ("station", base_codec::json_str("st")), ("origin", base_codec::json_str("https://still.fail"))])
+
+  // 1) session_history on unshared W2 chat -> "not shared with your workspace".
+  match peer_execution_history(db, dir, cloud, "W1", "https://still.fail/o/W2/st/two", base_codec::json_obj([])) {
+    Err(e) => debug_assert(e.message.contains("not shared with your workspace"), "unshared history refused: " + e.message)
+    Ok(_) => panic("unshared cross-ws history must be refused")
+  }
+  // 2) session_history on shared W2 chat -> "execution history is not shared".
+  match peer_execution_history(db, dir, cloud, "W1", "https://still.fail/o/W2/st/three", base_codec::json_obj([])) {
+    Err(e) => debug_assert(e.message.contains("execution history is not shared"), "shared history refused: " + e.message)
+    Ok(_) => panic("shared cross-ws history must be refused")
+  }
+  // 3) peer_file_in on thread 3: public.txt succeeds, two's private.txt refused with "not a file of that chat".
+  let t3 = ma_row(db, "SELECT * FROM threads WHERE id=3")
+  match peer_file_in(db, dir, cloud, "W2", t3, base_codec::json_obj([("path", base_codec::json_str(ws_three + "/uploads/public.txt"))])) {
+    Ok(j) => match prop(j.json(), "size") { Num(n, _) => debug_assert(n == 6.0, "public file size 6"); _ => panic("expected numeric size") }
+    Err(e) => panic("public file should succeed: " + e.message)
+  }
+  match peer_file_in(db, dir, cloud, "W2", t3, base_codec::json_obj([("path", base_codec::json_str(ws_two + "/uploads/private.txt"))])) {
+    Err(e) => debug_assert(e.message.contains("not a file of that chat"), "private file refused: " + e.message)
+    Ok(_) => panic("private file from other chat must be refused")
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

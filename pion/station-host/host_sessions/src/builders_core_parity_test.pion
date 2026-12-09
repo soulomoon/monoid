@@ -1,0 +1,571 @@
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Real-SQLite parity tests in host_sessions for:
+// - station/test/builders-core.test.ts (all 10 builders_core modes + usage-retire large float +
+//   post-blocks Int64 saturation + 9-mode dispatch protocol boundaries)
+// - station/test/reader-contract-builders.test.ts (archive-marks per-batch parity, concurrent
+//   mutations on both wings of the cursor, SQLITE_BUSY recovery, and protocol boundaries)
+
+fn bc_tx(db : sql_db::Db, body : (sql_db::Db) -> Result[Unit, sql_db::SqlError]) -> Unit {
+  match db.tx_err(body, fn(e : sql_db::SqlError) -> sql_db::SqlError { e }) {
+    Ok(_) => ()
+    Err(e) => panic("bc_tx failed: " + e.message)
+  }
+}
+
+fn bc_exec(db : sql_db::Db, sql : String, label : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn bc_i64(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(row)) => match row.get("n") {
+      Some(Num(v, _)) => v.to_int64()
+      _ => panic("non-numeric n for: " + sql)
+    }
+    Ok(None) => 0L
+    Err(e) => panic("bc_i64 failed (" + sql + "): " + e.message)
+  }
+}
+
+fn bc_bidir_except_zero(db : sql_db::Db, left_sql : String, right_sql : String, label : String) -> Unit {
+  let lr = bc_i64(db, "SELECT COUNT(*) AS n FROM (" + left_sql + " EXCEPT " + right_sql + ")")
+  let rl = bc_i64(db, "SELECT COUNT(*) AS n FROM (" + right_sql + " EXCEPT " + left_sql + ")")
+  debug_assert(lr == 0L && rl == 0L, label + ": EXCEPT mismatch lr=" + lr.to_string() + " rl=" + rl.to_string())
+}
+
+fn bc_step_err(e : builders_core::StepError) -> String {
+  builders_core::format_step_response("test", Err(e))
+}
+
+fn bc_dispatch_line(
+  db : sql_db::Db,
+  name : String,
+  raw : String,
+  dispatch : (sql_db::Db, base_codec::Json) -> Result[Option[Bool], builders_core::StepError],
+) -> String {
+  let ask = builders_core::parse_ask_line(raw)
+  builders_core::format_step_response(name, dispatch(db, ask))
+}
+
+test "p3br: builders-core: 9 builders_core steps with bidirectional EXCEPT == 0, meta checks, and 5-mode two-wing concurrent writes" {
+  // 1. archive-marks (pins + kept_chats with concurrent writes before & after cursor)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<300 {
+        match t.run(
+          "INSERT OR REPLACE INTO pins(viewer, session, at) VALUES (?1, ?2, ?3)",
+          [base_codec::json_str("p" + (i % 7).to_string()), base_codec::json_str("s-" + (i % 97).to_string()), base_codec::json_int(i)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      for i in 0..<120 {
+        match t.run(
+          "INSERT OR REPLACE INTO kept_chats(viewer, thread) VALUES (?1, ?2)",
+          [base_codec::json_str("p" + (i % 5).to_string()), base_codec::json_int(i * 2)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_archive_mark_index(db).is_ok(), "install_archive_mark_index")
+    let mut steps = 0
+    let mut done = false
+    while steps < 20 && !done {
+      if steps == 1 {
+        // Two-wing concurrent writes: mutate below cursor (rowid=1) and above cursor (new high rowid)
+        bc_exec(
+          db,
+          "DELETE FROM pins WHERE viewer='p0' AND session='s-0';" +
+          "INSERT OR REPLACE INTO pins(viewer, session, at) VALUES ('p9', 's-late', 999);" +
+          "DELETE FROM kept_chats WHERE viewer='p0' AND thread=0;" +
+          "INSERT OR REPLACE INTO kept_chats(viewer, thread) VALUES ('p9', 9999);",
+          "archive-marks two-wing writes",
+        )
+      }
+      done = match builders_core::archive_marks_step(db, limit=64) {
+        Ok(b) => b
+        Err(e) => panic("archive_marks_step failed: " + bc_step_err(e))
+      }
+      steps = steps + 1
+    }
+    debug_assert(done && steps >= 2, "archive-marks converged in >=2 steps")
+    debug_assert(
+      bc_i64(db, "SELECT COUNT(*) AS n FROM archive_mark_meta WHERE complete=1 AND last_rowid >= end_rowid") == 2L,
+      "archive_mark_meta complete",
+    )
+    bc_bidir_except_zero(db, "SELECT session, position FROM archive_pin_rows", "SELECT session, rowid FROM pins", "archive_pin_rows")
+    bc_bidir_except_zero(db, "SELECT thread, position FROM archive_keep_rows", "SELECT thread, rowid FROM kept_chats", "archive_keep_rows")
+    db.close()
+  }
+
+  // 2. session-bindings (320 bindings with NULL connects + two-wing concurrent writes)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<320 {
+        let conn = if i % 7 == 0 { base_codec::json_null() } else { base_codec::json_str("c-" + i.to_string()) }
+        match t.run("INSERT INTO bindings(connect, session_key) VALUES (?1, ?2)", [conn, base_codec::json_str("s-" + (i % 40).to_string())]) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_session_binding_index(db).is_ok(), "install_session_binding_index")
+    let mut steps = 0
+    let mut done = false
+    while steps < 20 && !done {
+      if steps == 1 {
+        bc_exec(
+          db,
+          "DELETE FROM bindings WHERE rowid = 2;" +
+          "INSERT INTO bindings(connect, session_key) VALUES ('c-late', 's-late');",
+          "session-bindings two-wing writes",
+        )
+      }
+      done = match builders_core::session_bindings_step(db, limit=64) {
+        Ok(b) => b
+        Err(e) => panic("session_bindings_step failed: " + bc_step_err(e))
+      }
+      steps = steps + 1
+    }
+    debug_assert(done && steps >= 2, "session-bindings converged")
+    debug_assert(
+      bc_i64(db, "SELECT COUNT(*) AS n FROM session_binding_meta WHERE id=1 AND complete=1 AND last_rowid >= end_rowid") == 1L,
+      "session_binding_meta complete",
+    )
+    bc_bidir_except_zero(
+      db,
+      "SELECT session, connect FROM session_binding_rows",
+      "SELECT session_key, connect FROM bindings",
+      "session_binding_rows",
+    )
+    db.close()
+  }
+
+  // 3. session-counts (300 sessions across connects & workspaces + two-wing concurrent writes)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..<301 {
+        let conn = if i % 2 == 0 { "x" } else { "y" }
+        let ws = if i % 3 == 0 { base_codec::json_null() } else { base_codec::json_str("w" + (i % 4).to_string()) }
+        match t.run(
+          "INSERT INTO sessions(rowid,key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?3,'thread','claude','cc','/w',?4,1,1,?5)",
+          [base_codec::json_int(i), base_codec::json_str("s" + i.to_string()), base_codec::json_str(conn), base_codec::json_str("t" + i.to_string()), ws],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_session_counts(db).is_ok(), "install_session_counts")
+    let mut steps = 0
+    let mut done = false
+    while steps < 20 && !done {
+      if steps == 1 {
+        bc_exec(
+          db,
+          "DELETE FROM sessions WHERE key='s1';" +
+          "UPDATE sessions SET archived_at = 50 WHERE key='s2';" +
+          "INSERT INTO sessions(rowid,key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(999,'s-late','x','thread','claude','cc','/w','t-late',1,1,'w1');",
+          "session-counts two-wing writes",
+        )
+      }
+      done = match builders_core::session_counts_step(db, limit=64) {
+        Ok(b) => b
+        Err(e) => panic("session_counts_step failed: " + bc_step_err(e))
+      }
+      steps = steps + 1
+    }
+    debug_assert(done && steps >= 2, "session-counts converged")
+    debug_assert(
+      bc_i64(db, "SELECT COUNT(*) AS n FROM session_count_meta WHERE id=1 AND complete=1 AND last_rowid >= end_rowid") == 1L,
+      "session_count_meta complete",
+    )
+    bc_bidir_except_zero(
+      db,
+      "SELECT kind, ws, connect, n FROM session_count_groups WHERE n > 0",
+      "SELECT CASE WHEN ws IS NULL THEN 0 ELSE 1 END, COALESCE(ws, ''), connect, COUNT(*) FROM sessions GROUP BY CASE WHEN ws IS NULL THEN 0 ELSE 1 END, COALESCE(ws, ''), connect",
+      "session_count_groups",
+    )
+    db.close()
+  }
+
+  // 4. signin-save (150 asks + two-wing concurrent writes)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    bc_exec(db, SIGNIN_ASK_FIXTURE, "signin_asks table")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<150 {
+        let body = if i % 2 == 0 { "{\"save\":\"req-" + i.to_string() + "\"}" } else { "{\"other\":1}" }
+        match t.run(
+          "INSERT INTO signin_asks(id, session, owner, status, body) VALUES (?1, 'target', 'p', 'pending', ?2)",
+          [base_codec::json_str("ask-" + i.to_string()), base_codec::json_str(body)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    debug_assert(install_site_signin_save_index(db).is_ok(), "install_site_signin_save_index")
+    let mut steps = 0
+    let mut done = false
+    while steps < 20 && !done {
+      if steps == 1 {
+        bc_exec(
+          db,
+          "DELETE FROM signin_asks WHERE id='ask-0';" +
+          "UPDATE signin_asks SET body='{\"save\":\"moved\"}' WHERE id='ask-2';" +
+          "INSERT INTO signin_asks(id, session, owner, status, body) VALUES ('ask-late', 'target', 'p', 'pending', '{\"save\":\"req-late\"}');",
+          "signin-save two-wing writes",
+        )
+      }
+      done = match builders_core::signin_save_step(db, "target", limit=64) {
+        Ok(b) => b
+        Err(e) => panic("signin_save_step failed: " + bc_step_err(e))
+      }
+      steps = steps + 1
+    }
+    debug_assert(done && steps >= 2, "signin-save converged")
+    debug_assert(
+      bc_i64(db, "SELECT COUNT(*) AS n FROM signin_save_progress WHERE session='target' AND done=1") == 1L,
+      "signin_save_progress done",
+    )
+    bc_bidir_except_zero(
+      db,
+      "SELECT ask, session, save FROM signin_save_lookup WHERE session='target'",
+      "SELECT id, session, json_extract(body, '$.save') FROM signin_asks WHERE session='target' AND json_type(body, '$.save') = 'text'",
+      "signin_save_lookup",
+    )
+    db.close()
+  }
+
+  // 5. widget-sources (200 entries + two-wing concurrent writes)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_exec(db, "INSERT INTO threads(id, surface, channel, thread_ts, title, created_at) VALUES (1, 'chat', 'CHAT', 'w1', 'W', 1)", "thread")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..<201 {
+        let attachments = if i % 4 == 0 {
+          base_codec::json_str("[{\"name\":\"chart.mbui\",\"path\":\"/w/chart.mbui\"}]")
+        } else {
+          base_codec::json_null()
+        }
+        match t.run(
+          "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, attachments, at) VALUES (1, ?1, 'message', ?2, 'agent', 'a1', 'hi', ?3, ?4)",
+          [base_codec::json_int(i), base_codec::json_str("ts-" + i.to_string()), attachments, base_codec::json_int(i)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_widget_sources(db).is_ok(), "install_widget_sources")
+    let mut steps = 0
+    let mut done = false
+    while steps < 20 && !done {
+      if steps == 1 {
+        bc_exec(
+          db,
+          "DELETE FROM entries WHERE thread=1 AND n=4;" +
+          "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, attachments, at) VALUES (1, 500, 'message', 'ts-500', 'agent', 'a1', 'late', '[{\"name\":\"late.wasm\",\"path\":\"/w/late.wasm\"}]', 500);",
+          "widget-sources two-wing writes",
+        )
+      }
+      done = match builders_core::widget_sources_step(db, 1L, limit=64) {
+        Ok(b) => b
+        Err(e) => panic("widget_sources_step failed: " + bc_step_err(e))
+      }
+      steps = steps + 1
+    }
+    debug_assert(done && steps >= 2, "widget-sources converged")
+    debug_assert(
+      bc_i64(db, "SELECT COUNT(*) AS n FROM widget_source_scopes WHERE thread=1 AND complete=1 AND last_n >= end_n") == 1L,
+      "widget_source_scopes complete",
+    )
+    bc_bidir_except_zero(
+      db,
+      "SELECT thread, n FROM widget_source_rows WHERE thread=1",
+      "SELECT thread, n FROM entries WHERE thread=1 AND kind='message' AND attachments IS NOT NULL AND (attachments LIKE '%.mbui%' OR attachments LIKE '%.wasm%')",
+      "widget_source_rows",
+    )
+    db.close()
+  }
+
+  // 6. post-blocks, card-posts, closed-cards, people-since, usage-retire (steps + bidirectional EXCEPT)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_exec(db, "INSERT INTO threads(id, surface, channel, thread_ts, title, created_at) VALUES (1, 'chat', 'CHAT', 't1', 'T', 1)", "thread")
+    bc_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..<321 {
+        let ak = if i % 2 == 0 { "person" } else { "agent" }
+        let card = if i % 10 == 0 { base_codec::json_str("{\"type\":\"options\"}") } else { base_codec::json_null() }
+        match t.run(
+          "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, card, at) VALUES (1, ?1, 'message', ?2, ?3, 'a0', 'msg', ?4, ?5)",
+          [base_codec::json_int(i), base_codec::json_str("t-" + i.to_string()), base_codec::json_str(ak), card, base_codec::json_int(i * 10)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match t.run("INSERT INTO closed_cards(thread, n, viewer, at) VALUES (1, ?1, 'p@x', ?2)", [base_codec::json_int(i), base_codec::json_int(i * 10)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_post_blocks(db).is_ok(), "install_post_blocks")
+    debug_assert(station_store::install_card_post_index(db).is_ok(), "install_card_post_index")
+    bc_exec(db, "UPDATE post_blocks_meta SET fresh = 0; DELETE FROM post_blocks; DELETE FROM post_blocks_coverage;", "reset post_blocks")
+
+    let mut done_pb = false
+    let mut s_pb = 0
+    while s_pb < 20 && !done_pb {
+      done_pb = match builders_core::post_blocks_step(db, 1L, -1L, limit=64) {
+        Ok(b) => b
+        Err(e) => panic("post_blocks_step: " + bc_step_err(e))
+      }
+      s_pb = s_pb + 1
+    }
+    debug_assert(done_pb, "post-blocks converged")
+    debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM post_blocks_coverage WHERE thread=1 AND complete=1") == 1L, "post_blocks_coverage complete")
+
+    let mut done_cp = false
+    let mut s_cp = 0
+    while s_cp < 20 && !done_cp {
+      done_cp = match builders_core::card_posts_step(db, 1L, limit=64) {
+        Ok(b) => b
+        Err(e) => panic("card_posts_step: " + bc_step_err(e))
+      }
+      s_cp = s_cp + 1
+    }
+    debug_assert(done_cp, "card-posts converged")
+    bc_bidir_except_zero(
+      db,
+      "SELECT thread, n FROM card_posts WHERE thread=1",
+      "SELECT thread, n FROM entries WHERE thread=1 AND kind='message' AND card IS NOT NULL",
+      "card_posts",
+    )
+
+    // Drop native indexes so closed_cards_step and people_since_step build their legacy lookup tables
+    bc_exec(db, "DROP INDEX IF EXISTS closed_cards_thread_at; DROP INDEX IF EXISTS entries_people_since;", "drop native lookup indexes")
+    let mut done_cc = false
+    let mut s_cc = 0
+    while s_cc < 20 && !done_cc {
+      done_cc = match builders_core::closed_cards_step(db, 1L, limit=64) {
+        Ok(b) => b
+        Err(e) => panic("closed_cards_step: " + bc_step_err(e))
+      }
+      s_cc = s_cc + 1
+    }
+    debug_assert(done_cc, "closed-cards converged")
+    bc_bidir_except_zero(
+      db,
+      "SELECT thread, n FROM legacy_closed_cards WHERE thread=1",
+      "SELECT thread, n FROM closed_cards WHERE thread=1",
+      "legacy_closed_cards",
+    )
+
+    let mut done_ps = false
+    let mut s_ps = 0
+    while s_ps < 20 && !done_ps {
+      done_ps = match builders_core::people_since_step(db, 1L, limit=64) {
+        Ok(b) => b
+        Err(e) => panic("people_since_step: " + bc_step_err(e))
+      }
+      s_ps = s_ps + 1
+    }
+    debug_assert(done_ps, "people-since converged")
+    bc_bidir_except_zero(
+      db,
+      "SELECT thread, n FROM legacy_people_time_rows WHERE thread=1",
+      "SELECT thread, n FROM entries WHERE thread=1 AND kind='message' AND author_kind='person'",
+      "legacy_people_time_rows",
+    )
+    db.close()
+  }
+}
+
+test "p3br: builders-core: usage-retire large float, post-blocks Int64 saturation, and 9-mode dispatch boundaries" {
+  // 1. usage-retire large finite float (since=2e30, at=1e30, rollup_counted=0)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    debug_assert(station_store::install_usage_15m(db, 1000L).is_ok(), "install_usage_15m")
+    bc_exec(
+      db,
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('big','ember','big','claude','cc','/w/big','big',0,0,'W');" +
+      "INSERT INTO usage(id,at,session,runtime,model,profile,person,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,context,context_window,rollup_counted) " +
+      "VALUES('big-1', 1e30, 'big', 'claude', 'm', 'cc', 'p', 0, 0, 10, 0, 0, 0, 1, 1, 100, 1000, 0);" +
+      "UPDATE usage_15m_meta SET since = 2e30 WHERE id = 1;",
+      "seed usage-retire large float",
+    )
+    let r1 = bc_dispatch_line(db, "usage-retire", "{}", builders_core::usage_retire_dispatch)
+    debug_assert(r1 == "{\"done\":false}", "usage-retire batch 1 must be done:false, got " + r1)
+    debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage_15m_meta WHERE id=1 AND since = 1e30") == 1L, "since updated to 1e30")
+    debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage WHERE id='big-1' AND rollup_counted = 1") == 1L, "rollup_counted updated to 1")
+    let r2 = bc_dispatch_line(db, "usage-retire", "{}", builders_core::usage_retire_dispatch)
+    debug_assert(r2 == "{\"done\":true}", "usage-retire batch 2 must be done:true, got " + r2)
+    debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM usage_15m_meta WHERE id=1 AND since IS NULL") == 1L, "since cleared to NULL")
+    db.close()
+  }
+
+  // 2. post-blocks Int64 upper-bound saturation (9223372036854775808 and 1e400 must not match INT64_MAX)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    debug_assert(station_store::install_post_blocks(db).is_ok(), "install_post_blocks")
+    bc_exec(
+      db,
+      "UPDATE post_blocks_meta SET fresh = 0;" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES (9223372036854775807,1,'message','agent','a0','t',1);" +
+      "DELETE FROM post_blocks; DELETE FROM post_blocks_coverage;",
+      "seed post-blocks saturation",
+    )
+    let r1 = bc_dispatch_line(db, "post-blocks", "{\"thread\":9223372036854775808,\"after\":1}", builders_core::post_blocks_dispatch)
+    let r2 = bc_dispatch_line(db, "post-blocks", "{\"thread\":1e400,\"after\":1}", builders_core::post_blocks_dispatch)
+    debug_assert(r1 == "{\"done\":true}" && r2 == "{\"done\":true}", "saturated post-blocks asks return done:true: " + r1 + " / " + r2)
+    debug_assert(bc_i64(db, "SELECT COUNT(*) AS n FROM post_blocks") == 0L, "saturated 2^63/1e400 must not match INT64_MAX entry")
+    db.close()
+  }
+
+  // 3. 9-mode dispatch protocol boundaries
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bc_exec(db, SIGNIN_ASK_FIXTURE, "signin_asks table")
+    debug_assert(station_store::install_session_binding_index(db).is_ok(), "bindings")
+    debug_assert(station_store::install_session_counts(db).is_ok(), "counts")
+    debug_assert(install_site_signin_save_index(db).is_ok(), "signin")
+    debug_assert(station_store::install_post_blocks(db).is_ok(), "pb")
+    debug_assert(station_store::install_usage_15m(db, 1000L).is_ok(), "usage")
+    debug_assert(station_store::install_widget_sources(db).is_ok(), "widget")
+    debug_assert(station_store::install_card_post_index(db).is_ok(), "card")
+
+    debug_assert(
+      bc_dispatch_line(db, "session binding", "{\"scope\":\"other\"}", builders_core::session_bindings_dispatch) == "{\"done\":false,\"error\":\"invalid session binding preparation request\"}",
+      "session-bindings bad scope",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "session binding", "{\"scope\":\"all\",\"scope\":\"other\"}", builders_core::session_bindings_dispatch) == "{\"done\":false,\"error\":\"invalid session binding preparation request\"}",
+      "session-bindings duplicate key last wins",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "post blocks", "{\"thread\":1}", builders_core::post_blocks_dispatch) == "{\"done\":false,\"error\":\"invalid post blocks preparation request\"}",
+      "post-blocks missing after",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "post blocks", "{\"thread\":\"1\",\"after\":1}", builders_core::post_blocks_dispatch) == "{\"done\":false,\"error\":\"invalid post blocks preparation request\"}",
+      "post-blocks string thread rejected",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "widget sources", "{\"thread\":\"1\"}", builders_core::widget_sources_dispatch) == "{\"done\":false,\"error\":\"invalid widget sources preparation request\"}",
+      "widget-sources string thread rejected",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "card posts", "{}", builders_core::card_posts_dispatch) == "{\"done\":false,\"error\":\"invalid card posts preparation request\"}",
+      "card-posts missing thread",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "closed cards", "{\"thread\":\"1\"}", builders_core::closed_cards_dispatch) == "{\"done\":false,\"error\":\"invalid closed cards preparation request\"}",
+      "closed-cards string thread rejected",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "people since", "{}", builders_core::people_since_dispatch) == "{\"done\":false,\"error\":\"invalid people since preparation request\"}",
+      "people-since missing thread",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "signin save", "{}", builders_core::signin_save_dispatch) == "{\"done\":false,\"error\":\"invalid signin save preparation request\"}",
+      "signin-save missing session",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "usage retire", "{\"drop\":1}", builders_core::usage_retire_dispatch) == "{\"done\":true}",
+      "usage-retire non-bool drop treated as fill",
+    )
+    debug_assert(
+      bc_dispatch_line(db, "usage retire", "{\"drop\":true,\"drop\":false}", builders_core::usage_retire_dispatch) == "{\"done\":true}",
+      "usage-retire duplicate key last wins",
+    )
+    db.close()
+  }
+}
+
+test "p3br: reader-contract-builders: archive-marks SQLITE_BUSY recovery and protocol boundaries on real file DB" {
+  let tmp_dir = station_sys::tmpdir() + "/builders-core-busy-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_p(tmp_dir), "mkdir tmp_dir")
+  let db_path = tmp_dir + "/busy.db"
+  let db1 = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  bc_exec(db1, "PRAGMA journal_mode = WAL;", "wal")
+  debug_assert(station_store::init_schema(db1, 1).is_ok(), "init_schema")
+  bc_exec(db1, "INSERT INTO pins(viewer, session, at) VALUES ('p1', 's1', 1);", "seed pin")
+  debug_assert(station_store::install_archive_mark_index(db1).is_ok(), "install_archive_mark_index")
+
+  // Second connection with 0ms busy timeout hits deterministic SQLITE_BUSY while db1 holds write lock via tx_err
+  let db2 = match sql_db::Db::create(db_path, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  bc_tx(db1, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run("INSERT INTO pins(viewer, session, at) VALUES ('p2', 's2', 2)", []) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let busy_res = match builders_core::archive_marks_step(db2, limit=64) {
+      Ok(b) => Ok(Some(b))
+      Err(e) => Err(e)
+    }
+    let busy_json = builders_core::format_step_response("archive-marks", busy_res)
+    debug_assert(busy_json == "{\"done\":false}", "SQLITE_BUSY must return {done:false} without error, got " + busy_json)
+    Ok(())
+  })
+
+  // Write lock released on tx_err commit -> next step finishes cleanly with both pins indexed
+  let ok_res = match builders_core::archive_marks_step(db2, limit=64) {
+    Ok(b) => Ok(Some(b))
+    Err(e) => Err(e)
+  }
+  let ok_json = builders_core::format_step_response("archive-marks", ok_res)
+  debug_assert(ok_json == "{\"done\":true}", "post-unlock step must return {done:true}, got " + ok_json)
+  bc_bidir_except_zero(db2, "SELECT session, position FROM archive_pin_rows", "SELECT session, rowid FROM pins", "busy recovery pins")
+
+  // Protocol boundaries: duplicate keys, cancel, U+2028 escape, App error 'is locked' never retried as busy
+  debug_assert(
+    bc_dispatch_line(db2, "archive marks", "{\"scope\":\"all\",\"scope\":\"bad\"}", builders_core::archive_marks_dispatch) == "{\"done\":false,\"error\":\"invalid archive marks preparation request\"}",
+    "archive-marks duplicate key last wins",
+  )
+  debug_assert(
+    builders_core::is_cancel_ask(builders_core::parse_ask_line("{\"cancel\":true}")),
+    "cancel ask recognized",
+  )
+  debug_assert(
+    builders_core::format_step_response("archive marks", Err(builders_core::StepError::App("table is locked \u{2028} x"))) == "{\"done\":false,\"error\":\"table is locked \\u2028 x\"}",
+    "App error 'is locked' not treated as busy and escapes U+2028",
+  )
+
+  db2.close()
+  db1.close()
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(tmp_dir)
+}

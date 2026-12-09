@@ -1,0 +1,247 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn br_lent_profile(id : String, host : String) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("name", base_codec::json_str(id)),
+    ("runtime", base_codec::json_str("claude")),
+    ("home", base_codec::json_str("homes/" + id)),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+    ("share", base_codec::json_obj([
+      ("borrowed", base_codec::json_bool(true)),
+      ("host", base_codec::json_str(host)),
+      ("id", base_codec::json_str("share-" + id)),
+    ])),
+  ])
+}
+
+fn br_make_door(data : String) -> (ProfileDoor, WaitPool) {
+  let stop = host_runtime::CancelToken::new()
+  let req_box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(64)
+  let box = match req_box_res { Ok(b) => b; Err(e) => panic(e) }
+  let pool = WaitPool::new(1, 64)
+  let door = ProfileDoor::{
+    data: data,
+    stop: stop,
+    box: box,
+    pool: pool,
+    share: None,
+    logins: open_profile_logins(data),
+    machine: open_logins(data),
+    tokens: TokenQuotas::new(),
+    login_cooldown: ProfileLoginCooldown::new(),
+    asks: Map::new(),
+    pending_overviews: PendingOverviews::new(),
+    next: 0L,
+    next_round: 0L,
+    next_kimi_renew: 0L,
+    kimi_scan_in_flight: false,
+    kimi_backoff: Map::new(),
+  }
+  (door, pool)
+}
+
+fn br_ok_status_json(id : String, checked_at : Int64) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("check", base_codec::json_obj([
+      ("state", base_codec::json_str("ok")),
+      ("detail", base_codec::json_str("checked " + id)),
+      ("models", base_codec::json_arr([base_codec::json_str("claude-sonnet-5")])),
+      ("fusion", base_codec::json_bool(true)),
+      ("checkedAt", sql_db::int64_to_json(checked_at)),
+    ])),
+    ("quota", base_codec::json_obj([
+      ("state", base_codec::json_str("ok")),
+      ("windows", base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("5h")), ("usedPercent", base_codec::json_int(0))])])),
+      ("detail", base_codec::json_null()),
+      ("checkedAt", sql_db::int64_to_json(checked_at)),
+    ])),
+  ]))
+}
+
+test "parity(fb98-borrowed-recovery): per-host 4-cap, unique request tokens for concurrent same-profile asks, QuotaChecked release, and DB writeback" {
+  let dir = rl_temp_dir("fb98-cap")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let profiles : Array[base_codec::Json] = []
+  for i in 0..<12 { profiles.push(br_lent_profile("a" + i.to_string(), "host-a")) }
+  profiles.push(br_lent_profile("b0", "host-b"))
+  profiles.push(br_lent_profile("b1", "host-b"))
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr(profiles))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config.json")
+
+  let (door, pool) = br_make_door(dir)
+  let t0 = 1000000L
+  for p in profiles {
+    debug_assert(door.submit_ask_host(field(p, "id"), true, None), "submit ask host")
+  }
+
+  // Immediately dispatched: exactly 4 for host-a and 2 for host-b (independent host queues).
+  let running_a = match door.tokens.borrowed.lanes.get("host-a") { Some(l) => l.running; None => 0 }
+  let running_b = match door.tokens.borrowed.lanes.get("host-b") { Some(l) => l.running; None => 0 }
+  debug_assert(running_a == 4, "host-a capped at 4 in flight, got " + running_a.to_string())
+  debug_assert(running_b == 2, "host-b runs both immediately, got " + running_b.to_string())
+
+  let asked : Array[String] = []
+  let mut max_a = running_a
+  let mut batch = ajq_drain_pool_jobs(pool)
+  debug_assert(batch.length() == 6, "initial WaitPool batch is 4 (host-a) + 2 (host-b)")
+
+  while batch.length() > 0 {
+    let job = batch[0]
+    let rest : Array[ProfileJob] = []
+    for i in 1..<batch.length() { rest.push(batch[i]) }
+    batch = rest
+    let pid = match job.work { AskHost(id, _, _, _, _, _) => id; _ => panic("expected AskHost") }
+    asked.push(pid)
+    let res = door.apply_host_said_core(db, job.ask, pid, true, br_ok_status_json(pid, t0 + 1L), "", false, "", t0 + 1L)
+    debug_assert(res.is_ok(), "apply_host_said_core ok for " + pid)
+    let cur_a = match door.tokens.borrowed.lanes.get("host-a") { Some(l) => l.running; None => 0 }
+    if cur_a > max_a { max_a = cur_a }
+    for next_job in ajq_drain_pool_jobs(pool) { batch.push(next_job) }
+  }
+  debug_assert(max_a == 4, "host-a never exceeded 4 concurrent asks")
+  debug_assert(asked.length() == 14, "every borrowed account asked once")
+  debug_assert(door.tokens.borrowed.lanes.length() == 0 && door.tokens.borrowed.in_flight_host.length() == 0, "all lanes and tokens released")
+
+  // Regression (P1-3): same profile `a0` gets 6 concurrent asks (check + quota interleaved) ->
+  // unique monotonic tokens never collide, QuotaChecked exit releases slot, >4 never deadlocks.
+  for i in 0..<6 {
+    debug_assert(door.submit_ask_host("a0", i % 2 == 0, None), "concurrent same-profile ask " + i.to_string())
+  }
+  let mut same_batch = ajq_drain_pool_jobs(pool)
+  debug_assert(same_batch.length() == 4, "same-profile concurrent asks still capped at 4")
+  let seen_tokens : Map[Int64, Bool] = Map::new()
+  let mut completed = 0
+  while same_batch.length() > 0 {
+    let job = same_batch[0]
+    let rest : Array[ProfileJob] = []
+    for i in 1..<same_batch.length() { rest.push(same_batch[i]) }
+    same_batch = rest
+    debug_assert(!seen_tokens.contains(job.ask), "each concurrent ask gets a unique monotonic token")
+    seen_tokens.set(job.ask, true)
+    if completed % 2 == 0 {
+      // Simulate HostSaid completion.
+      let _ = door.apply_host_said_core(db, job.ask, "a0", true, br_ok_status_json("a0", t0 + 2L), "", false, "", t0 + 2L)
+    } else {
+      // Simulate non-borrowed QuotaChecked fallback exit releasing the same slot token.
+      door.release_borrowed_host_slot(job.ask)
+    }
+    completed = completed + 1
+    for next_job in ajq_drain_pool_jobs(pool) { same_batch.push(next_job) }
+  }
+  debug_assert(completed == 6, "all 6 concurrent same-profile asks drained without deadlock")
+  debug_assert(door.tokens.borrowed.lanes.length() == 0 && door.tokens.borrowed.in_flight_host.length() == 0, "zero leaked slots after mixed HostSaid + QuotaChecked exits")
+  db.close()
+}
+
+test "parity(fb68 & HostSaid): same-dedup, offline models preservation, older-host timestamp guard, explicit recovery, and restricted notice" {
+  let dir = rl_temp_dir("fb68-hostsaid")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let borrowed_p = br_lent_profile("sh-diana", "host-a")
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([borrowed_p]))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config.json")
+  let (door, _) = br_make_door(dir)
+
+  // 1. First HostSaid writes check+quota (changed=true); identical repeat is deduplicated (changed=false).
+  let status_10k = br_ok_status_json("sh-diana", 10000L)
+  match door.apply_host_said_core(db, 0L, "sh-diana", true, status_10k, "", false, "", 10000L) {
+    Ok((changed, _)) => debug_assert(changed, "first write changes DB")
+    Err((_, e)) => panic(e)
+  }
+  match door.apply_host_said_core(db, 0L, "sh-diana", true, status_10k, "", false, "", 10001L) {
+    Ok((changed, _)) => debug_assert(!changed, "identical HostSaid deduplicated by keep_check_and_quota_at")
+    Err((_, e)) => panic(e)
+  }
+
+  // 1b. Background HostSaid with same-hour checkedAt + sub-minute resetsAt jitter persists fresh checkedAt/resetsAt while returning changed=false; real shift returns changed=true.
+  let status_jitter_a = "{\"check\":{\"state\":\"ok\",\"models\":[\"claude-sonnet-5\"],\"fusion\":true,\"checkedAt\":10000},\"quota\":{\"state\":\"ok\",\"windows\":[{\"usedPercent\":100,\"resetsAt\":1796853599590}],\"checkedAt\":10100}}"
+  let status_jitter_b = "{\"check\":{\"state\":\"ok\",\"models\":[\"claude-sonnet-5\"],\"fusion\":true,\"checkedAt\":10000},\"quota\":{\"state\":\"ok\",\"windows\":[{\"usedPercent\":100,\"resetsAt\":1796853600504}],\"checkedAt\":10500}}"
+  let status_jitter_shift = "{\"check\":{\"state\":\"ok\",\"models\":[\"claude-sonnet-5\"],\"fusion\":true,\"checkedAt\":10000},\"quota\":{\"state\":\"ok\",\"windows\":[{\"usedPercent\":100,\"resetsAt\":1796871600000}],\"checkedAt\":10800}}"
+  match door.apply_host_said_core(db, 0L, "sh-diana", false, status_jitter_a, "", false, "", 10100L) {
+    Ok((changed, _)) => debug_assert(changed, "new windows quota changes DB")
+    Err((_, e)) => panic(e)
+  }
+  match door.apply_host_said_core(db, 0L, "sh-diana", false, status_jitter_b, "", false, "", 10500L) {
+    Ok((changed, _)) => debug_assert(!changed, "background HostSaid with sub-minute resetsAt jitter returns changed=false")
+    Err((_, e)) => panic(e)
+  }
+  let (_, q_jitter_kept) = status_of(db, "sh-diana")
+  debug_assert(
+    match q_jitter_kept { Some(q) => match prop(q, "checkedAt") { Num(n, _) => n.to_int64() == 10500L; _ => false }; None => false },
+    "background HostSaid still persists fresh checkedAt=10500",
+  )
+  match door.apply_host_said_core(db, 0L, "sh-diana", false, status_jitter_shift, "", false, "", 10800L) {
+    Ok((changed, _)) => debug_assert(changed, "real +5h resetsAt shift on borrowed HostSaid returns changed=true")
+    Err((_, e)) => panic(e)
+  }
+  // Restore baseline status_10k so subsequent assertions test the original 10000L timestamp.
+  let _ = db.run("DELETE FROM profile_status WHERE profile = 'sh-diana'", [])
+  match door.apply_host_said_core(db, 0L, "sh-diana", true, status_10k, "", false, "", 10000L) {
+    Ok((changed, _)) => debug_assert(changed, "restore status_10k baseline")
+    Err((_, e)) => panic(e)
+  }
+
+  // 2. Older non-blocked timestamp (8000 < 10000) does not regress stored quota.
+  let _ = door.apply_host_said_core(db, 0L, "sh-diana", false, br_ok_status_json("sh-diana", 8000L), "", false, "", 11000L)
+  let (_, q_kept) = status_of(db, "sh-diana")
+  let kept_at = match q_kept { Some(q) => match prop(q, "checkedAt") { Num(n, _) => n.to_int64(); _ => 0L }; None => 0L }
+  debug_assert(kept_at == 10000L, "older non-blocked timestamp 8000 rejected in favor of 10000")
+
+  // 3. Background offline error preserves prior ok check; explicit offline error writes failed while preserving models + fusion.
+  let bg_err = door.apply_host_said_core(db, 0L, "sh-diana", true, "", "peer offline", false, "", 11500L)
+  debug_assert(bg_err.is_ok(), "background offline preserves prior ok check")
+  let (chk_after_bg, _) = status_of(db, "sh-diana")
+  debug_assert(match chk_after_bg { Some(c) => field(c, "state") == "ok"; None => false }, "background offline kept ok")
+
+  let exp_err = door.apply_host_said_core(db, 0L, "sh-diana", true, "", "peer offline", true, "主机 host-a 当前离线", 12000L)
+  debug_assert(exp_err.is_err(), "explicit offline returns 502 error")
+  let (chk_after_exp, _) = status_of(db, "sh-diana")
+  match chk_after_exp {
+    Some(c) => {
+      debug_assert(field(c, "state") == "failed" && field(c, "detail") == "主机 host-a 当前离线", "explicit offline uses i18n detail")
+      debug_assert(string_items(prop(c, "models")) == ["claude-sonnet-5"] && prop(c, "fusion") is Bool(true), "explicit offline preserves models and fusion")
+    }
+    None => panic("expected persisted failed check")
+  }
+
+  // 4. Local restriction survives older host ok@15000 on background HostSaid, and clears on explicit recovery.
+  write_restricted_quota_status(db, "sh-diana", "Anthropic Verification Portal", 13000L)
+  let _ = door.apply_host_said_core(db, 0L, "sh-diana", false, br_ok_status_json("sh-diana", 15000L), "", false, "", 15000L)
+  let (_, q_still) = status_of(db, "sh-diana")
+  debug_assert(stored_is_restricted_blocked(q_still), "older host ok@15000 must NOT clear local restriction")
+  let _ = door.apply_host_said_core(db, 0L, "sh-diana", false, br_ok_status_json("sh-diana", 16000L), "", true, "", 16000L)
+  let (_, q_rec) = status_of(db, "sh-diana")
+  debug_assert(match q_rec { Some(q) => field(q, "state") == "ok"; None => false }, "explicit recovery clears restriction")
+
+  // 5. Manager login-lost notification formats restricted wording in zh and deduplicates within cooldown.
+  let cooldown = ProfileLoginCooldown::new()
+  let cloud_j = base_codec::json_obj([
+    ("origin", base_codec::json_str("https://api.example")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("removed_at", base_codec::json_null()),
+  ])
+  let ev = ProfileLoginNoticeInfo::{
+    workspaces: ["ws1"],
+    profile_id: "diana",
+    profile: "lin@example.com",
+    runtime_title: "Claude Code",
+    station_name: "Tokyo-Station",
+    at: 1000L,
+    restricted: true,
+  }
+  let words = host_upkeep::words_for("zh")
+  let (notices1, _) = plan_profile_login_notices_with_rollback(cloud_j, ev, words, cooldown)
+  debug_assert(notices1.length() == 1, "first restricted notice emitted once")
+  let txt1 = field(notices1[0].1, "text")
+  debug_assert(txt1.contains("已被服务商限制") && txt1.contains("lin@example.com"), "restricted zh wording: " + txt1)
+  let (notices2, _) = plan_profile_login_notices_with_rollback(cloud_j, ProfileLoginNoticeInfo::{ ..ev, at: 2000L }, words, cooldown)
+  debug_assert(notices2.length() == 0, "repeat within cooldown suppressed")
+  db.close()
+}

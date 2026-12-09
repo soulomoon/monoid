@@ -1,11 +1,14 @@
 // What the platforms and the rest of the station both use and that is the same on every machine, in a module that
 // imports nothing of the station's (so platform/windows.ts can use it without importing platform/index.ts back).
 import type { ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { access, copyFile, mkdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { cpus } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const fileExists = (path: string): Promise<boolean> => access(path).then(() => true, () => false);
 
 /// The runner binary: STILLFAIL_RUNNER, else beside the station's code in a release, else where cargo built it. On
 /// Windows, once `keepRunnerIn` has named a directory, a copy of it there (see `keepRunnerIn`).
@@ -14,22 +17,44 @@ export function runnerBinary(): string {
   return kept ? kept.copyOf(found) : found;
 }
 
+/// As `runnerBinary`, off the main thread: on Windows, checks and (if absent) copies into `keepRunnerIn`'s directory
+/// via `node:fs/promises` instead of blocking the event loop on `existsSync`/`copyFileSync`.
+export async function runnerBinarySoon(): Promise<string> {
+  const found = await runnerFoundSoon();
+  return kept ? kept.copyOfSoon(found) : found;
+}
+
 /// Where the runner was found, by the STILLFAIL_RUNNER it was looked for with: looked for once, not at every agent's
 /// start on the main thread (a release's runner beside its code stays there while its station runs).
 let runnerAt: { env: string; path: string } | null = null;
-function runnerFound(): string {
-  const env = process.env.STILLFAIL_RUNNER ?? "";
-  if (runnerAt !== null && runnerAt.env === env) return runnerAt.path;
+function runnerCandidates(): (string | undefined)[] {
   const name = process.platform === "win32" ? "stillfail-runner.exe" : "stillfail-runner";
-  const candidates = [
+  return [
     process.env.STILLFAIL_RUNNER,
     fileURLToPath(new URL(`./${name}`, import.meta.url)),
     fileURLToPath(new URL(`../../native/runner/target/release/${name}`, import.meta.url)),
   ];
+}
+function runnerFound(): string {
+  const env = process.env.STILLFAIL_RUNNER ?? "";
+  if (runnerAt !== null && runnerAt.env === env) return runnerAt.path;
+  const candidates = runnerCandidates();
   const found = candidates.find((p) => p && existsSync(p)); // sync: once for the process (and each STILLFAIL_RUNNER a test gives)
   if (!found) throw new Error(`stillfail-runner is not there (looked at ${candidates.filter(Boolean).join(", ")})`);
   runnerAt = { env, path: found };
   return found;
+}
+async function runnerFoundSoon(): Promise<string> {
+  const env = process.env.STILLFAIL_RUNNER ?? "";
+  if (runnerAt !== null && runnerAt.env === env) return runnerAt.path;
+  const candidates = runnerCandidates();
+  for (const p of candidates) {
+    if (p && (await fileExists(p))) {
+      runnerAt = { env, path: p };
+      return p;
+    }
+  }
+  throw new Error(`stillfail-runner is not there (looked at ${candidates.filter(Boolean).join(", ")})`);
 }
 
 /// Where runners run from on Windows, when not from where the station's release is. The desktop app's installer (NSIS,
@@ -52,11 +77,158 @@ export function keepRunnerIn(dir: string) {
   } catch {}
 }
 
-class RunnerCopies {
+/// The station's `stillfail-cli` (pion/cli: what `jobs/bin/stillfail-job` is, on every platform): STILLFAIL_CLI, else
+/// beside the station's code in a release; null where there is none (a checkout that did not build it).
+export function jobCliFound(): string | null {
+  const name = process.platform === "win32" ? "stillfail-cli.exe" : "stillfail-cli";
+  const candidates = [process.env.STILLFAIL_CLI, fileURLToPath(new URL(`./${name}`, import.meta.url))];
+  return candidates.find((p) => p && existsSync(p)) ?? null; // sync: once, as Jobs is made, before the station serves
+}
+
+/// What Git Bash runs for `stillfail-job` on Windows (an extensionless file is found before the `.exe` there): the
+/// `.exe` with MSYS2's argument conversion off, so `/tmp/x` reaches it as typed. The caller's own setting goes along in
+/// STILLFAIL_JOB_MSYS2_ARG_CONV_EXCL and is given back to the commands it runs (pion/cli job_cli `restore_msys_env`).
+export const JOB_TRAMPOLINE = `#!/bin/sh
+STILLFAIL_JOB_MSYS2_ARG_CONV_EXCL="\${MSYS2_ARG_CONV_EXCL-}" MSYS2_ARG_CONV_EXCL='*' exec "\${0}.exe" "$@"
+`;
+
+/// Removes `path` if it can: on Windows a file a running process holds (`EBUSY`, `EPERM`) stays, to go next time.
+function removeIfFree(path: string) {
+  try {
+    rmSync(path, { force: true }); // sync: once, as Jobs is made, before the station serves
+  } catch {}
+}
+
+/// `bytes` at `dst` unless they are there already: written beside and renamed into place, so a job running it
+/// meanwhile finds the one before or this one whole; on Windows, where a running `.exe` cannot be replaced, the one
+/// there is moved aside first (`*.old`, removed when it can be, else as the next install starts).
+function installBytes(bytes: Buffer, dst: string, mode: number) {
+  try {
+    if (readFileSync(dst).equals(bytes)) return; // sync: once, as Jobs is made, before the station serves
+  } catch {}
+  const tag = `${process.pid}.${randomBytes(4).toString("hex")}`;
+  const tmp = `${dst}.${tag}.tmp`;
+  writeFileSync(tmp, bytes, { mode }); // sync: once, as Jobs is made, before the station serves
+  try {
+    renameSync(tmp, dst); // sync: once, as Jobs is made, before the station serves
+  } catch (first) {
+    const old = `${dst}.${tag}.old`;
+    try {
+      renameSync(dst, old); // sync: once, as Jobs is made, before the station serves
+    } catch {
+      removeIfFree(tmp);
+      throw first;
+    }
+    try {
+      renameSync(tmp, dst); // sync: once, as Jobs is made, before the station serves
+    } catch (error) {
+      try {
+        renameSync(old, dst); // sync: once, as Jobs is made, before the station serves
+      } catch {}
+      removeIfFree(tmp);
+      throw error;
+    }
+    // (the one replaced, still running a job on Windows: left for the next install's sweep)
+    removeIfFree(old);
+  }
+}
+
+/// Installs `stillfail-job` into `binDir` from `cli` (`jobCliFound`): the native command itself on macOS and Linux; on
+/// Windows `stillfail-job.exe` (what CreateProcess, cmd, PowerShell and every runtime's spawn find) and, for Git Bash,
+/// the trampoline `stillfail-job` (JOB_TRAMPOLINE). What earlier stations left there goes: the `.cmd` wrapper, the
+/// runner's `ghostty-vt.dll`, a move's leftovers. Returns the path a program is given.
+export function installJobCli(binDir: string, cli: string, windows: boolean): string {
+  const bytes = readFileSync(cli); // sync: once, as Jobs is made, before the station serves
+  mkdirSync(binDir, { recursive: true }); // sync: once, as Jobs is made, before the station serves
+  let names: string[] = [];
+  try {
+    names = readdirSync(binDir); // sync: once, as Jobs is made, before the station serves
+  } catch {}
+  for (const name of names) {
+    if (/^stillfail-job.*\.(old|tmp)$/.test(name) || (windows && (name === "stillfail-job.cmd" || name === RUNNER_DLL))) {
+      removeIfFree(join(binDir, name));
+    }
+  }
+  const path = join(binDir, "stillfail-job");
+  if (!windows) {
+    installBytes(bytes, path, 0o755);
+    chmodSync(path, 0o755); // sync: once, as Jobs is made, before the station serves (one an older station wrote)
+    return path;
+  }
+  installBytes(bytes, `${path}.exe`, 0o755);
+  installBytes(Buffer.from(JOB_TRAMPOLINE), path, 0o755);
+  return `${path}.exe`;
+}
+
+export class RunnerCopies {
   private copies = new Map<string, string>();
+  private inflight = new Map<string, Promise<string>>();
   private dir: string;
   constructor(dir: string) {
     this.dir = dir;
+  }
+
+  /// As `copyOf`, off the main thread: checks an existing copy via `access` and deduplicates concurrent copies of the
+  /// same `source` without blocking the event loop on `existsSync`/`copyFileSync`.
+  async copyOfSoon(source: string): Promise<string> {
+    const known = this.copies.get(source);
+    if (known && (await fileExists(known))) return known;
+    let work = this.inflight.get(source);
+    if (work === undefined) {
+      work = this.copyUncachedSoon(source).finally(() => {
+        if (this.inflight.get(source) === work) this.inflight.delete(source);
+      });
+      this.inflight.set(source, work);
+    }
+    return work;
+  }
+
+  private async copyUncachedSoon(source: string): Promise<string> {
+    try {
+      const dll = join(dirname(source), RUNNER_DLL);
+      if (await fileExists(dll)) return await this.copyWithDllSoon(source, dll);
+      const hash = createHash("sha256").update(await readFile(source)).digest("hex").slice(0, 16);
+      const copy = join(this.dir, `stillfail-runner-${hash}.exe`);
+      if (!(await fileExists(copy))) {
+        await mkdir(this.dir, { recursive: true });
+        const part = `${copy}.${process.pid}.part`;
+        await copyFile(source, part);
+        try {
+          await rename(part, copy);
+        } catch (error) {
+          if (!(await fileExists(copy))) throw error;
+          await unlink(part).catch(() => {});
+        }
+      }
+      this.copies.set(source, copy);
+      return copy;
+    } catch {
+      return source;
+    }
+  }
+
+  private async copyWithDllSoon(source: string, dll: string): Promise<string> {
+    const [srcBuf, dllBuf] = await Promise.all([readFile(source), readFile(dll)]);
+    const hash = createHash("sha256").update(srcBuf).update(dllBuf).digest("hex").slice(0, 16);
+    const home = join(this.dir, `stillfail-runner-${hash}`);
+    const copy = join(home, "stillfail-runner.exe");
+    if (!(await fileExists(copy))) {
+      const part = `${home}.${process.pid}.part`;
+      await rm(part, { recursive: true, force: true });
+      await mkdir(part, { recursive: true });
+      await Promise.all([
+        copyFile(source, join(part, "stillfail-runner.exe")),
+        copyFile(dll, join(part, RUNNER_DLL)),
+      ]);
+      try {
+        await rename(part, home);
+      } catch (error) {
+        if (!(await fileExists(copy))) throw error;
+        await rm(part, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    this.copies.set(source, copy);
+    return copy;
   }
 
   /// `source`'s copy, named by what it holds: one release's runner is one file, whichever station copied it. One that

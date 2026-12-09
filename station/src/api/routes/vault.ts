@@ -16,7 +16,8 @@ import {
 import { isDeletedVaultWrite, type VaultStore } from "../../vault/store.ts";
 import type { Route } from "../admin.ts";
 import type { Events, To } from "../events.ts";
-import { type Answer, type Request, json, param } from "../request.ts";
+import { type Answer, type Request, json, param, refusalFields } from "../request.ts";
+import { vaultRefusalCode } from "../../vault/refusal-codes.ts";
 
 export type VaultDeps = {
   vaults: VaultStore;
@@ -38,7 +39,8 @@ export type VaultDeps = {
 };
 
 /// A refusal with its code, which the core says as it is.
-const refuse = (status: number, code: string, error: string, more: Record<string, unknown> = {}): Answer => json(status, JSON.stringify({ error, code, ...more }));
+const refuse = (status: number, code: string, error: string, more: Record<string, unknown> = {}): Answer =>
+  json(status, JSON.stringify(refusalFields(error, vaultRefusalCode(code, error), { code, ...more })));
 
 const NEEDS_LOCK = () => refuse(409, "vault_needs_lock", "the vault needs the workspace's security mode (its lock) pinned on this station");
 

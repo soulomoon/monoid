@@ -22,6 +22,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::identity::{ensure_rescue_dir, rescue_dir, write_atomic_private};
+use crate::spawn_gate;
 
 /// Duration a newly upgraded binary must stay alive before being marked stable.
 pub const STABILITY_WINDOW_SECS: u64 = 60;
@@ -309,8 +310,7 @@ pub fn run_self_check(bin: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_gate::spawn(|| cmd.spawn())
         .map_err(|e| format!("spawn {} --self-check failed: {e}", bin.display()))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -507,6 +507,8 @@ pub fn apply_verified_upgrade(
     let staged = cur_dir.join(format!(".staged-{}", hex::encode(rand)));
 
     let write_res = (|| -> std::io::Result<()> {
+        // Run next by the self-check: no child may take a copy of this descriptor.
+        let _no_child = spawn_gate::writing_executable();
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -699,6 +701,7 @@ mod tests {
         } else {
             "#!/bin/sh\necho broken >&2\nexit 1\n"
         };
+        let _no_child = spawn_gate::writing_executable();
         fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }

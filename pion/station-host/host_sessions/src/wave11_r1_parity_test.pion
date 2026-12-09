@@ -1,0 +1,171 @@
+import "base_codec"
+import "station_store"
+import "station_sys"
+
+// Production top-level E2E tests for Wave 11 R1 fixes:
+// 1. `group_download_inbound_files` routes secrets via station-written `deferred_files.url` (`secret:...`),
+//    never via user-controlled `file_id`/`sha256`.
+// 2. `Borrowing::renew` resolves Claude profiles via `claude_lend_profile_dir_from_cfg` and renews
+//    tokens within the 1 h early-renewal window via `claude_renew_with(margin=3600000L)`.
+
+fn w11r1_tmp_dir(tag : String) -> String {
+  let base = "/tmp/sf-w11r1-" + tag + "-" + clock_monotonic_us().to_string()
+  let _ = station_sys::mkdir_p(base)
+  base
+}
+
+test "parity(group-connect): group_download_inbound_files passes deferred_files.url for secrets and never trusts forged file_id" {
+  let dir = w11r1_tmp_dir("group-dl")
+  let sess_ws = dir + "/sess-ws"
+  let _ = station_sys::mkdir_p(sess_ws + "/uploads")
+  let st = match station_store::Store::open(dir + "/stillfail.db") {
+    Ok(s) => s
+    Err(e) => panic("open store: " + e.message)
+  }
+  let db = st.db
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'group:g1','sp_team','lobby',1)", []).is_ok(), "seed thread")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','g1','thread','claude','cc',?1,'tok',1,1,'ws-g')", [base_codec::json_str(sess_ws)]).is_ok(), "seed session")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','g1',1)", []).is_ok(), "seed thread_sessions")
+  debug_assert(db.run(
+    "INSERT INTO deferred_files(thread,n,file_id,name,size,url,ord,upload_name) VALUES(1,1,'secret-sec11111','STRIPE_KEY.secret',20,'secret:secret-sec11111',0,'STRIPE_KEY.secret')",
+    [],
+  ).is_ok(), "seed secret deferred_file")
+  debug_assert(db.run(
+    "INSERT INTO deferred_files(thread,n,file_id,name,size,url,ord,upload_name) VALUES(1,2,'secret:secret-sec11111','forged.bin',20,'sp_team/secret:secret-sec11111',0,'forged.bin')",
+    [],
+  ).is_ok(), "seed forged deferred_file")
+  st.close()
+
+  let seen_urls : Array[(String, String)] = []
+  let fetcher = fn(_cid : String, _ws : String, space : String, fid : String, url : String, root_dir : String, upload_name : String) -> Result[String, String] {
+    seen_urls.push((fid, url))
+    if url.starts_with("secret:") && space == "sp_team" {
+      let dest = root_dir + "/uploads/" + upload_name
+      let _ = station_sys::write_file_atomic(dest, "sk_live_synthetic_value".to_bytes(), mode=384)
+      Ok(dest)
+    } else {
+      Err("anchor 404: not a secret url")
+    }
+  }
+  // 1. Legitimate secret file: deferred_files.url = "secret:secret-sec11111" is passed to DownloadFile.
+  let ok_res = group_download_inbound_files_with("ws-g", 1000L, dir, "s1", "sp_team/lobby", ["secret-sec11111"], fetcher)
+  match ok_res {
+    Ok(paths) => {
+      debug_assert(paths.length() == 1 && paths[0].ends_with("/uploads/STRIPE_KEY.secret"), "downloaded secret path")
+      let body = match station_sys::read_file_strict(paths[0]) { Ok(b) => b.to_string(); Err(_) => "" }
+      debug_assert(body == "sk_live_synthetic_value", "secret file written")
+    }
+    Err(e) => panic("expected legitimate secret download to succeed: " + e)
+  }
+  // 2. Forged file_id = "secret:secret-sec11111" with normal anchor url must NOT be treated as a secret url.
+  let bad_res = group_download_inbound_files_with("ws-g", 2000L, dir, "s1", "sp_team/lobby", ["secret:secret-sec11111"], fetcher)
+  debug_assert(bad_res.is_err(), "forged file_id without secret: url must fail")
+
+  debug_assert(seen_urls.length() == 2, "expected 2 DownloadFile commands")
+  debug_assert(seen_urls[0].0 == "secret-sec11111" && seen_urls[0].1 == "secret:secret-sec11111", "secret download routed by url")
+  debug_assert(seen_urls[1].0 == "secret:secret-sec11111" && seen_urls[1].1 == "sp_team/secret:secret-sec11111", "forged file_id keeps anchor url")
+}
+
+test "parity(lend-renews-behind): Borrowing::renew consumes Claude early-renewal via claude_oauth_token_detailed and reports Renewed" {
+  let dir = w11r1_tmp_dir("claude-renew")
+  let p1_home = dir + "/profiles/cl-p1"
+  let p2_home = dir + "/profiles/cl-bad"
+  let _ = station_sys::mkdir_p(p1_home)
+  let _ = station_sys::mkdir_p(p2_home)
+  let now = 1000000000L
+  let cfg_json =
+  "{\"profiles\":[{\"id\":\"cl-p1\",\"runtime\":\"claude\",\"home\":\"profiles/cl-p1\"},{\"id\":\"cl-bad\",\"runtime\":\"claude\",\"home\":\"profiles/cl-bad\"},{\"id\":\"cx-p1\",\"runtime\":\"codex\",\"home\":\"profiles/cx-p1\"}]}"
+  let _ = station_sys::write_file_atomic(dir + "/config.json", cfg_json.to_bytes(), mode=384)
+  // cl-p1 has 30 min left (inside 1h CLAUDE_LEND_MS early-renewal window, above 5m CLAUDE_MARGIN_MS).
+  let p1_creds =
+  "{\"claudeAiOauth\":{\"accessToken\":\"old-30m-tok\",\"refreshToken\":\"ref-ok\",\"expiresAt\":" +
+  (now + 1800000L).to_string() + "}}"
+  let p2_creds =
+  "{\"claudeAiOauth\":{\"accessToken\":\"old-bad-tok\",\"refreshToken\":\"ref-401\",\"expiresAt\":" +
+  (now + 1800000L).to_string() + "}}"
+  let _ = station_sys::write_file_atomic(p1_home + "/.credentials.json", p1_creds.to_bytes(), mode=384)
+  let _ = station_sys::write_file_atomic(p2_home + "/.credentials.json", p2_creds.to_bytes(), mode=384)
+
+  // 1. Profile resolution routes Claude profiles to their cred_dir and returns None for Codex/unknown.
+  match claude_lend_profile_dir_from_cfg(dir, "/tmp/machine", "cl-p1") {
+    Some((cdir, is_m)) => debug_assert(cdir == p1_home && !is_m, "cl-p1 resolved to profile home")
+    None => panic("expected cl-p1 to resolve as Claude profile")
+  }
+  debug_assert(claude_lend_profile_dir_from_cfg(dir, "/tmp/machine", "cx-p1").is_none(), "codex profile not routed to Claude OAuth")
+
+  // 2. claude_renew_with(margin=3600000L) renews a 30m-left token and persists fresh-claude-tok.
+  let read_at = fn(home : String) -> () -> Result[ClaudeCreds, String] {
+    fn() -> Result[ClaudeCreds, String] {
+      match station_sys::read_file_strict(home + "/.credentials.json") {
+        Ok(b) => match base_codec::json_parse(b.to_string()) {
+          Ok(j) => Ok(ClaudeCreds::{ data: j, keychain: false })
+          Err(e) => Err(e)
+        }
+        Err(_) => Err("missing creds")
+      }
+    }
+  }
+  let save_at = fn(home : String) -> (Bool, String) -> Bool {
+    fn(_kc : Bool, text : String) -> Bool {
+      station_sys::write_file_atomic(home + "/.credentials.json", text.to_bytes(), mode=384)
+    }
+  }
+  let mut post_count = 0
+  let r_ok = claude_renew_with(
+    fn() -> Int64 { now },
+    "",
+    "",
+    3600000L,
+    read_at(p1_home),
+    save_at(p1_home),
+    fn(_hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+      post_count += 1
+      debug_assert(body.contains("ref-ok"), "refresh token sent to OAuth endpoint")
+      Ok((200, "{\"access_token\":\"fresh-claude-tok\",\"refresh_token\":\"ref-ok-2\",\"expires_in\":7200}"))
+    },
+  )
+  match r_ok {
+    Ok(tok) => debug_assert(tok == "fresh-claude-tok" && post_count == 1, "renewed 30m token under 1h margin")
+    Err(e) => panic("expected 200 renewal: " + claude_renew_err_message(e))
+  }
+  let saved = match station_sys::read_file_strict(p1_home + "/.credentials.json") { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(saved.contains("fresh-claude-tok"), "fresh token persisted to .credentials.json")
+
+  // 3. 401 from OAuth endpoint is NOT masked by old 30m token under 1h margin, and returns RenewRefused(401).
+  let r_bad = claude_renew_with(
+    fn() -> Int64 { now },
+    "",
+    "",
+    3600000L,
+    read_at(p2_home),
+    save_at(p2_home),
+    fn(_hdrs : Array[(String, String)], _body : String) -> Result[(Int, String), String] {
+      Ok((401, "{\"error\":\"invalid_grant\"}"))
+    },
+  )
+  match r_bad {
+    Err(RenewRefused(Some(401), _)) => ()
+    _ => panic("expected RenewRefused(Some(401)) for 401 OAuth refusal")
+  }
+
+  // 4. Rejected token passed via renewal payload forces refresh even when expiresAt is > 1h away.
+  let (sp_id, sp_rej) = split_renewal_item("cl-p1\nfresh-claude-tok")
+  debug_assert(sp_id == "cl-p1" && sp_rej == "fresh-claude-tok", "split_renewal_item preserves rejected token")
+  let mut rej_posts = 0
+  let r_rej = claude_renew_with(
+    fn() -> Int64 { now },
+    sp_rej,
+    "",
+    3600000L,
+    read_at(p1_home),
+    save_at(p1_home),
+    fn(_hdrs : Array[(String, String)], _body : String) -> Result[(Int, String), String] {
+      rej_posts += 1
+      Ok((200, "{\"access_token\":\"after-rejected-tok\",\"refresh_token\":\"ref-ok-3\",\"expires_in\":7200}"))
+    },
+  )
+  match r_rej {
+    Ok(tok) => debug_assert(tok == "after-rejected-tok" && rej_posts == 1, "rejected token forced refresh despite >1h expiry")
+    Err(e) => panic("expected rejected token refresh: " + claude_renew_err_message(e))
+  }
+}

@@ -17,6 +17,9 @@ import "station_sessions"
 let TITLE_TIMEOUT_US : Int64 = 50000000L
 let INTENT_TIMEOUT_US : Int64 = 35000000L
 let INTENT_ATTEMPTS : Int = 3
+// selection-intent.ts `CHOSEN_TIMEOUT_MS`: the chosen model's one attempt is given this long at most (within the
+// request's own deadline), then the automatic tiers have what is left.
+let CHOSEN_TIMEOUT_US : Int64 = 15000000L
 let SMALL_MODEL_HINTS : Array[String] = ["haiku","luna","hydrogen","flash","mini","nano","lite"]
 
 // Each chat's title revision (store.ts `titleRevision`: raised as a person names it) and its latest title request.
@@ -39,7 +42,8 @@ fn retitled(thread : Int64) -> Unit {
 
 enum InferKind {
   Title(Int,String)
-  Intent(String,String,String)
+  // (the selection, its message's ts and author, the runtime and model the asker chose, "" for none)
+  Intent(String,String,String,String,String)
 }
 
 // What a wait-pool thread asks a model for one member: the chat, the sessions of it the member sees.
@@ -86,25 +90,25 @@ fn seen_members(db : sql_db::Db, viewer : host_mesh::Viewer, thread : Int64) -> 
 // The routes, on the sessions actor: what they ask checked, the model asked on the wait pool (None: answered there).
 fn member_infer(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, raw : String, title : Bool) -> Option[host_http::Reply] {
   let lang = ask_lang(ask)
-  let thread = match thread_number(raw) { Some(n) => n; None => return Some(said(404,"unknown thread " + raw)) }
+  let thread = match thread_number(raw) { Some(n) => n; None => return Some(coded(404,"unknown thread " + raw,"station.refused.chat.gone")) }
   let row = match db.first("SELECT surface FROM threads WHERE id=?1",[sql_db::int64_to_json(thread)]) {
     Ok(Some(r)) => r
-    Ok(None) => return Some(said(404,"unknown thread " + raw))
+    Ok(None) => return Some(coded(404,"unknown thread " + raw,"station.refused.chat.gone"))
     Err(e) => return Some(said(500,e.message))
   }
   let kind = if title {
-    if text_column(row,"surface") != "chat" { return Some(said(400,words(w,owner.data,lang,"station.admin.renameOnlyStillfail"))) }
+    if text_column(row,"surface") != "chat" { return Some(coded(400,words(w,owner.data,lang,"station.admin.renameOnlyStillfail"),"station.admin.renameOnlyStillfail")) }
     InferKind::Title(title_revision(thread),new_id_plain())
   } else {
     let i = ask.json()
     let selection = said_text(prop(i,"selection")).trim()
-    if selection == "" { return Some(said(400,words(w,owner.data,lang,"station.intent.empty"))) }
-    InferKind::Intent(selection,field(i,"messageTs"),field(i,"author"))
+    if selection == "" { return Some(coded(400,words(w,owner.data,lang,"station.intent.empty"),"station.intent.empty")) }
+    InferKind::Intent(selection,field(i,"messageTs"),field(i,"author"),field(i,"runtime"),field(i,"model"))
   }
   // (the latest request of the chat's title named once it is taken, the one before it kept if the pool refuses it)
   let before = match kind {
-    Title(_,id) => { let m = TITLE_ASKED.lock(); let was = m.get(thread); m.set(thread,id); TITLE_ASKED.unlock(); Some(was) }
-    Intent(_,_,_) => None
+    Title(_,id) => Some(register_title_ask(thread, id))
+    Intent(_,_,_,_,_) => None
   }
   let job = InferJob::{kind:kind,thread:thread,members:seen_members(db,ask.viewer,thread),data:owner.data,assets:owner.assets,lang:lang,box:owner.box,ask:ask,stop:owner.stop,share:owner.borrow.share}
   if pool.submit(Infer(job)) { return None }
@@ -132,19 +136,51 @@ fn said_text(v : base_codec::Json) -> String {
 
 fn new_id_plain() -> String { fresh_id() }
 
+fn register_title_ask(thread : Int64, id : String) -> Option[String] {
+  let m = TITLE_ASKED.lock()
+  let was = m.get(thread)
+  m.set(thread, id)
+  TITLE_ASKED.unlock()
+  was
+}
+
+fn release_title_ask(thread : Int64, id : String) -> Unit {
+  let asked = TITLE_ASKED.lock()
+  if asked.get(thread) == Some(id) { let _ = asked.remove(thread) }
+  TITLE_ASKED.unlock()
+}
+
+// Atomically arbitrates and persists a generated title if `id` is still the latest request
+// and `title_revision(thread)` has not advanced since the request began.
+// Returns `Ok(true)` if persisted, `Ok(false)` if superseded/retitled/deleted (`changed`), or `Err(msg)` on SQL error.
+fn apply_generated_title(db : sql_db::Db, thread : Int64, title : String, revision : Int, id : String) -> Result[Bool, String] {
+  let asked = TITLE_ASKED.lock()
+  let latest = asked.get(thread) == Some(id)
+  if latest { let _ = asked.remove(thread) }
+  TITLE_ASKED.unlock()
+  let there = match db.first("SELECT 1 AS x FROM threads WHERE id=?1", [sql_db::int64_to_json(thread)]) { Ok(Some(_)) => true; _ => false }
+  if !latest || title_revision(thread) != revision || !there {
+    return Ok(false)
+  }
+  match db.run("UPDATE threads SET title = NULL, auto_title = ?1, auto_title_n = (SELECT COALESCE(MAX(n), 0) FROM entries WHERE thread = ?2), auto_title_changes = auto_title_changes + CASE WHEN auto_title IS NULL THEN 0 ELSE 1 END WHERE id = ?2", [base_codec::json_str(title), sql_db::int64_to_json(thread)]) {
+    Ok(_) => Ok(true)
+    Err(e) => Err(e.message)
+  }
+}
+
 // The sessions actor keeps a generated title only if it is still the latest asked and no person named the chat since.
 fn keep_title(w : World, db : sql_db::Db, owner : TurnOwner, events : MemberEvents, done : TitleDone) -> Unit {
-  let asked = TITLE_ASKED.lock()
-  let latest = asked.get(done.thread) == Some(done.id)
-  if latest { let _ = asked.remove(done.thread) }
-  TITLE_ASKED.unlock()
-  let there = match db.first("SELECT 1 AS x FROM threads WHERE id=?1",[sql_db::int64_to_json(done.thread)]) { Ok(Some(_)) => true; _ => false }
-  if !latest || title_revision(done.thread) != done.revision || !there {
-    let _ = done.reply.send(said(409,words(w,owner.data,done.lang,"station.title.changed")))
-    return
+  match apply_generated_title(db, done.thread, done.title, done.revision, done.id) {
+    Ok(false) => {
+      let _ = done.reply.send(coded(409, words(w, owner.data, done.lang, "station.title.changed"), "station.title.changed"))
+      return
+    }
+    Err(e) => {
+      let _ = done.reply.send(said(500, e))
+      return
+    }
+    Ok(true) => ()
   }
-  let wrote = db.run("UPDATE threads SET title = NULL, auto_title = ?1, auto_title_n = (SELECT COALESCE(MAX(n), 0) FROM entries WHERE thread = ?2), auto_title_changes = auto_title_changes + CASE WHEN auto_title IS NULL THEN 0 ELSE 1 END WHERE id = ?2",[base_codec::json_str(done.title),sql_db::int64_to_json(done.thread)])
-  match wrote { Err(e) => { let _ = done.reply.send(said(500,e.message)); return }; Ok(_) => () }
   events.changed([base_codec::json_obj([("type",base_codec::json_str("thread")),("id",sql_db::int64_to_json(done.thread))])])
   let r = answer_read(w,db,owner.data,owner.names,done.lang,"thread",[("id",base_codec::json_str(done.thread.to_string())),("viewer",viewer_json(done.viewer)),("lang",base_codec::json_str(done.lang))])
   let _ = done.reply.send(r)
@@ -197,8 +233,7 @@ fn InferProfile::can_run(self : InferProfile, now : Int64, model : Option[String
   }
 }
 
-// A profile of this station as the helper may use it for session `row` (accounts.ts `profile` and `allows`).
-fn infer_profile(w : World, db : sql_db::Db, data : String, cfg : base_codec::Json, id : String, row : Map[String,base_codec::Json]) -> Option[InferProfile] {
+fn infer_profile_in(db : sql_db::Db, data : String, cfg : base_codec::Json, id : String, row : Map[String,base_codec::Json], home : Option[String], borrowed_ok : (String, Option[String], Option[String]) -> Bool, share : Option[host_upkeep::ShareHandle] = None) -> Option[InferProfile] {
   let entry = match prop(cfg,"profiles") {
     Arr(xs) => { let mut found = base_codec::json_null(); for x in xs { if field(x,"id") == id { found = x } }; found }
     _ => return None
@@ -210,10 +245,17 @@ fn infer_profile(w : World, db : sql_db::Db, data : String, cfg : base_codec::Js
   if runtimes.length() == 0 { return None }
   let p = match parse_profile_config(cfg,data,id,runtimes[0]) { Ok(p) => p; Err(_) => return None }
   for k in station_drivers::profile_runtimes(p) { let r = station_drivers::runtime_kind_to_str(k); if !runtimes.contains(r) { runtimes.push(r) } }
-  let home = home_workspace(w,data)
   let ws = optional(text_column(row,"ws"))
-  if !profile_allowed_in(entry,p,ws,home) || !borrowed_serves(w,data,id,ws,home) { return None }
-  Some(InferProfile::{p:p,runtimes:runtimes,billed:station_drivers::billed_per_use(p),health:candidate_health(db,id)})
+  if !profile_allowed_in(entry,p,ws,home) || !borrowed_ok(id,ws,home) { return None }
+  let bhost = borrowed_host_of(entry)
+  let down = if bhost == "" { false } else { match share { Some(sh) => sh.is_host_unreachable(bhost); None => false } }
+  Some(InferProfile::{p:p,runtimes:runtimes,billed:station_drivers::billed_per_use(p),health:candidate_health(db,id,host_unreachable=down)})
+}
+
+// A profile of this station as the helper may use it for session `row` (accounts.ts `profile` and `allows`).
+fn infer_profile(w : World, db : sql_db::Db, data : String, cfg : base_codec::Json, id : String, row : Map[String,base_codec::Json]) -> Option[InferProfile] {
+  let home = home_workspace(w,data)
+  infer_profile_in(db,data,cfg,id,row,home,fn(pid : String, ws : Option[String], h : Option[String]) -> Bool { borrowed_serves(w,data,pid,ws,h) })
 }
 
 // title-completion.ts `titleCompletion`: a keyed DeepSeek Harness profile whose provider speaks chat completions.
@@ -289,54 +331,105 @@ fn fallback_model(ip : InferProfile, row_model : Option[String]) -> Result[Optio
   }
 }
 
-// The helper's model of a profile on a session: which runtime, which model, by what (a completion or a process).
+// The helper's model of a profile on a session: which runtime, which model, by what (a completion or a process),
+// and its tier as the reply says it ("chosen", "small" or "fallback").
 struct Candidate {
   row : Map[String,base_codec::Json]
   ip : InferProfile
   runtime : String
   model : Option[String]
   completion : Option[Completion]
+  tier : String
+  // The asker's chosen model as its own attempt: one a request, on the first profile that lists the model, given
+  // `CHOSEN_TIMEOUT_US` at most and outside the automatic ones' count.
+  chosen : Bool
 }
 
-fn small_or_fallback(ip : InferProfile, rt : String, row_model : Option[String]) -> Option[Option[String]] {
+let CHOSEN_RUNTIMES : Array[String] = ["claude","codex","agy","dsh"]
+
+// selection-intent.ts `chosenModel`: the asker's runtime and model when both are given and valid (a runtime of the
+// four, a model `^[A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,199}$`: ASCII alone, never a leading `-` or a shell's
+// metacharacter, as it is given to a CLI as `--model <m>`); else none, the automatic tiers alone.
+fn chosen_model(runtime : String, model : String) -> Option[(String,String)] {
+  if !CHOSEN_RUNTIMES.contains(runtime) { return None }
+  let b = model.to_bytes()
+  if b.length() == 0 || b.length() > 200 { return None }
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    // . _ : / @ [ ] + -
+    let mark = c == 46 || c == 95 || c == 58 || c == 47 || c == 64 || c == 91 || c == 93 || c == 43 || c == 45
+    if !alnum && (i == 0 || !mark) { return None }
+  }
+  Some((runtime,model))
+}
+
+fn small_named(model : String) -> Bool {
+  for h in SMALL_MODEL_HINTS { if lower_has(model,h) { return true } }
+  false
+}
+
+// The small pick's model, else the fallback's (the chat's own or the first the profile names), and whether it was small.
+fn small_or_fallback(ip : InferProfile, rt : String, row_model : Option[String]) -> Option[(Option[String],Bool)] {
   let small = match rt { "claude" => pick_haiku(ip); "codex" => pick_small(ip,["luna","mini","nano"]); _ => pick_small(ip,["hydrogen","flash","lite"]) }
-  match small { Some(m) => Some(Some(m)); None => match fallback_model(ip,row_model) { Ok(m) => Some(m); Err(_) => None } }
+  match small { Some(m) => Some((Some(m),true)); None => match fallback_model(ip,row_model) { Ok(m) => Some((m,false)); Err(_) => None } }
+}
+
+fn completion_candidate(row : Map[String,base_codec::Json], ip : InferProfile, c : Completion, tier : String) -> Candidate {
+  Candidate::{row:row,ip:ip,runtime:"api",model:Some(c.model),completion:Some(c),tier:tier,chosen:tier == "chosen"}
+}
+
+// selection-intent.ts `chosenCandidate`: on a profile that lists it (`spelling`, as a chat's model is chosen), the
+// chosen model on its runtime's process, the profile's own spelling of it, or for `dsh` a completion on it; none where
+// the profile does not run that runtime, does not list the model, refuses it or (for `dsh`) has no completions route.
+fn chosen_candidate(row : Map[String,base_codec::Json], ip : InferProfile, chosen : (String,String)) -> Option[Candidate] {
+  let (rt,asked) = chosen
+  if !ip.runs(rt) { return None }
+  // (a profile serves the model only where it lists it, as a chat's model is chosen: config.ts `runs`, pool.ts `serves`)
+  let model = match ip.spelling(asked) { Some(m) => m; None => return None }
+  if station_drivers::profile_all_models_disabled(ip.p) || ip.refuses(Some(model)) { return None }
+  if rt == "dsh" {
+    return match title_completion(ip,Some(model),text_column(row,"key")) { Some(c) => Some(completion_candidate(row,ip,c,"chosen")); None => None }
+  }
+  Some(Candidate::{row:row,ip:ip,runtime:rt,model:Some(model),completion:None,tier:"chosen",chosen:true})
 }
 
 // selection-intent.ts `candidateFor`.
 fn candidate_for(row : Map[String,base_codec::Json], ip : InferProfile, prefer : String) -> Option[Candidate] {
   if station_drivers::profile_all_models_disabled(ip.p) { return None }
   let row_model = optional(text_column(row,"model"))
-  let made = fn(rt : String, model : Option[String]) -> Option[Candidate] { Some(Candidate::{row:row,ip:ip,runtime:rt,model:model,completion:None}) }
-  match prefer {
-    "claude-haiku" => if ip.runs("claude") { match pick_haiku(ip) { Some(m) => made("claude",Some(m)); None => None } } else { None }
-    "codex-luna" => if ip.runs("codex") { match pick_small(ip,["luna","mini","nano"]) { Some(m) => made("codex",Some(m)); None => None } } else { None }
-    "agy-hydrogen" => if ip.runs("agy") { match pick_small(ip,["hydrogen","flash","lite"]) { Some(m) => made("agy",Some(m)); None => None } } else { None }
-    "api-small" => match title_completion(ip,pick_completion_model(ip,row_model),text_column(row,"key")) {
-      Some(c) => Some(Candidate::{row:row,ip:ip,runtime:"api",model:Some(c.model),completion:Some(c)})
+  let made = fn(rt : String, model : Option[String], small : Bool) -> Option[Candidate] {
+    Some(Candidate::{row:row,ip:ip,runtime:rt,model:model,completion:None,tier:if small { "small" } else { "fallback" },chosen:false})
+  }
+  // (a completion is a small tier's where its model's name has a small model's hint)
+  let completion = fn() -> Option[Candidate] {
+    match title_completion(ip,pick_completion_model(ip,row_model),text_column(row,"key")) {
+      Some(c) => Some(completion_candidate(row,ip,c,if small_named(c.model) { "small" } else { "fallback" }))
       None => None
     }
+  }
+  match prefer {
+    "claude-haiku" => if ip.runs("claude") { match pick_haiku(ip) { Some(m) => made("claude",Some(m),true); None => None } } else { None }
+    "codex-luna" => if ip.runs("codex") { match pick_small(ip,["luna","mini","nano"]) { Some(m) => made("codex",Some(m),true); None => None } } else { None }
+    "agy-hydrogen" => if ip.runs("agy") { match pick_small(ip,["hydrogen","flash","lite"]) { Some(m) => made("agy",Some(m),true); None => None } } else { None }
+    "api-small" => completion()
     _ => {
-      match title_completion(ip,pick_completion_model(ip,row_model),text_column(row,"key")) {
-        Some(c) => return Some(Candidate::{row:row,ip:ip,runtime:"api",model:Some(c.model),completion:Some(c)})
-        None => ()
-      }
+      match completion() { Some(c) => return Some(c); None => () }
       let own = text_column(row,"runtime")
       for rt in ["claude","codex","agy"] {
-        if own == rt && ip.runs(rt) { match small_or_fallback(ip,rt,row_model) { Some(m) => return made(rt,m); None => () } }
+        if own == rt && ip.runs(rt) { match small_or_fallback(ip,rt,row_model) { Some((m,small)) => return made(rt,m,small); None => () } }
       }
       for rt in ["claude","codex","agy"] {
-        if ip.runs(rt) { match small_or_fallback(ip,rt,row_model) { Some(m) => return made(rt,m); None => () } }
+        if ip.runs(rt) { match small_or_fallback(ip,rt,row_model) { Some((m,small)) => return made(rt,m,small); None => () } }
       }
       None
     }
   }
 }
 
-// selection-intent.ts `pickCandidates`: usable profiles across the tiers (subscriptions before billed per use in each;
-// the chat's own profiles before the station's others), those whose host is out of reach after, the chat's own that
-// only need signing in again as a last resort, then the broken ones.
-fn pick_candidates(w : World, db : sql_db::Db, data : String, cfg : base_codec::Json, rows : Array[Map[String,base_codec::Json]]) -> Array[Candidate] {
+fn intent_key(c : Candidate) -> String { c.ip.p.id + "\u{0}" + c.runtime + "\u{0}" + c.model.unwrap_or("") }
+
+fn pick_candidates_at(db : sql_db::Db, data : String, cfg : base_codec::Json, rows : Array[Map[String,base_codec::Json]], home : Option[String], now : Int64, borrowed_ok : (String, Option[String], Option[String]) -> Bool, share : Option[host_upkeep::ShareHandle] = None, chosen : Option[(String,String)] = None) -> Array[Candidate] {
   let active : Array[Map[String,base_codec::Json]] = []
   for r in rows { if sql_db::row_val(r,"archived_at") is Null { active.push(r) } }
   if active.length() == 0 { return [] }
@@ -344,31 +437,42 @@ fn pick_candidates(w : World, db : sql_db::Db, data : String, cfg : base_codec::
   let seen : Array[String] = []
   for r in active {
     let id = text_column(r,"profile")
-    match infer_profile(w,db,data,cfg,id,r) { Some(ip) => { items.push((r,ip,true)); seen.push(id) }; None => () }
+    match infer_profile_in(db,data,cfg,id,r,home,borrowed_ok,share=share) { Some(ip) => { items.push((r,ip,true)); seen.push(id) }; None => () }
   }
   match prop(cfg,"profiles") {
     Arr(xs) => { for x in xs {
       let id = field(x,"id")
       if prop(x,"enabled") is Bool(false) || seen.contains(id) { continue }
-      match infer_profile(w,db,data,cfg,id,active[0]) { Some(ip) => items.push((active[0],ip,false)); None => () }
+      match infer_profile_in(db,data,cfg,id,active[0],home,borrowed_ok,share=share) { Some(ip) => items.push((active[0],ip,false)); None => () }
     } }
     _ => ()
   }
-  let now = clock_now_ms(w)
   let ready : Array[Candidate] = []
   let degraded : Array[Candidate] = []
   let last : Array[Candidate] = []
   let broken : Array[Candidate] = []
+  // (chosen candidates are deduplicated apart: only one is tried, and the automatic ones stay whole behind it)
   let dedup : Array[String] = []
-  for tier in ["claude-haiku","codex-luna","agy-hydrogen","api-small","fallback"] {
+  let chosen_keys : Array[String] = []
+  let tiers : Array[String] = if chosen.is_some() { ["chosen"] } else { [] }
+  for t in ["claude-haiku","codex-luna","agy-hydrogen","api-small","fallback"] { tiers.push(t) }
+  for tier in tiers {
     let paid : Array[Candidate] = []
     let billed : Array[Candidate] = []
     for item in items {
       let (r,ip,member) = item
-      let c = match candidate_for(r,ip,tier) { Some(c) => c; None => continue }
-      let k = ip.p.id + "\u{0}" + c.runtime + "\u{0}" + c.model.unwrap_or("")
-      if dedup.contains(k) { continue }
-      dedup.push(k)
+      let made = match chosen { Some(ch) if tier == "chosen" => chosen_candidate(r,ip,ch); _ => candidate_for(r,ip,tier) }
+      let m = match made { Some(c) => c; None => continue }
+      let k = intent_key(m)
+      if tier == "chosen" {
+        if chosen_keys.contains(k) { continue }
+        chosen_keys.push(k)
+      } else {
+        if dedup.contains(k) { continue }
+        dedup.push(k)
+      }
+      // (an automatic candidate that is the chosen model says so)
+      let c = if tier != "chosen" && chosen_keys.contains(k) { Candidate::{..m,tier:"chosen"} } else { m }
       if ip.can_run(now,c.model) {
         if ip.health.host_unreachable { degraded.push(c) } else if !ip.billed { paid.push(c) } else { billed.push(c) }
       } else if member {
@@ -383,12 +487,18 @@ fn pick_candidates(w : World, db : sql_db::Db, data : String, cfg : base_codec::
   broken
 }
 
-// regenerate-title.ts: the first shown session whose profile can make a title, on its own runtime where that is one
-// the helper runs, else by a completion, else on the profile's Codex, Claude Code or Antigravity CLI.
-fn title_candidate(w : World, db : sql_db::Db, data : String, cfg : base_codec::Json, rows : Array[Map[String,base_codec::Json]]) -> Option[Candidate] {
+// selection-intent.ts `pickCandidates`: usable profiles across the tiers (subscriptions before billed per use in each;
+// the chat's own profiles before the station's others), those whose host is out of reach after, the chat's own that
+// only need signing in again as a last resort, then the broken ones. The asker's chosen model, when given, is a tier
+// before all the others held to the same rules; an automatic candidate equal to a chosen one is that one, tried once.
+fn pick_candidates(w : World, db : sql_db::Db, data : String, cfg : base_codec::Json, rows : Array[Map[String,base_codec::Json]], share : Option[host_upkeep::ShareHandle] = None, chosen : Option[(String,String)] = None) -> Array[Candidate] {
+  pick_candidates_at(db,data,cfg,rows,home_workspace(w,data),clock_now_ms(w),fn(pid : String, ws : Option[String], h : Option[String]) -> Bool { borrowed_serves(w,data,pid,ws,h) },share=share,chosen=chosen)
+}
+
+fn title_candidate_in(db : sql_db::Db, data : String, cfg : base_codec::Json, rows : Array[Map[String,base_codec::Json]], home : Option[String], borrowed_ok : (String, Option[String], Option[String]) -> Bool) -> Option[Candidate] {
   for row in rows {
     if !(sql_db::row_val(row,"archived_at") is Null) { continue }
-    let ip = match infer_profile(w,db,data,cfg,text_column(row,"profile"),row) { Some(p) => p; None => continue }
+    let ip = match infer_profile_in(db,data,cfg,text_column(row,"profile"),row,home,borrowed_ok) { Some(p) => p; None => continue }
     if station_drivers::profile_all_models_disabled(ip.p) { continue }
     let row_model = optional(text_column(row,"model"))
     let completion = title_completion(ip,row_model,text_column(row,"key"))
@@ -407,7 +517,13 @@ fn title_candidate(w : World, db : sql_db::Db, data : String, cfg : base_codec::
         None => if ip.p.disabled_models.length() > 0 { match ip.p.model { Some(m) => Some(m); None => if ip.p.models.length() > 0 { Some(ip.p.models[0]) } else { None } } } else { None }
       }
     }
-    return Some(Candidate::{row:row,ip:ip,runtime:rt,model:model,completion:if rt == "api" { completion } else { None }})
+    return Some(Candidate::{row:row,ip:ip,runtime:rt,model:model,completion:if rt == "api" { completion } else { None },tier:"fallback",chosen:false})
   }
   None
+}
+
+// regenerate-title.ts: the first shown session whose profile can make a title, on its own runtime where that is one
+// the helper runs, else by a completion, else on the profile's Codex, Claude Code or Antigravity CLI.
+fn title_candidate(w : World, db : sql_db::Db, data : String, cfg : base_codec::Json, rows : Array[Map[String,base_codec::Json]]) -> Option[Candidate] {
+  title_candidate_in(db,data,cfg,rows,home_workspace(w,data),fn(pid : String, ws : Option[String], h : Option[String]) -> Bool { borrowed_serves(w,data,pid,ws,h) })
 }

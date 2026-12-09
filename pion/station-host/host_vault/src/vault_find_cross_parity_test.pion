@@ -1,0 +1,332 @@
+import "base_codec"
+import "host_runtime"
+import "lock"
+import "sql_db"
+
+fn fc_ok[T](r : Result[T, sql_db::SqlError], label : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn fc_db() -> sql_db::Db {
+  let db = fc_ok(sql_db::Db::create(":memory:"), "open mem")
+  fc_ok(db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)"), "sessions")
+  fc_ok(db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)"), "threads")
+  fc_ok(db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)"), "ts")
+  fc_ok(db.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, text TEXT, card TEXT, at INTEGER)"), "entries")
+  fc_ok(ensure_vault_use_index_schema(db), "schema")
+  db
+}
+
+fn fc_plain_body(id : String, owner : String, name : String, deleted : Bool = false) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("id", text(id)),
+    ("owner", text(owner)),
+    ("kind", text("token")),
+    ("name", text(name)),
+    ("deleted", base_codec::json_bool(deleted)),
+    ("fields", base_codec::json_obj([("value", text("sk_" + id))])),
+    ("listing", base_codec::json_obj([
+      ("name", text(name)),
+      ("kind", text("token")),
+      ("modes", strings(["env"])),
+      ("hosts", strings([])),
+    ])),
+  ]))
+}
+
+test "parity(vault-listing-find): 32-row prefix early-stop vm_steps bound, 31/32/33 boundaries, corrupt later isolation & savepoint release" {
+  let measure_early = fn(total : Int) -> Int {
+    let db = fc_db()
+    fc_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<total {
+        let id = "p_" + mi_pad3(i)
+        let _ = fc_ok(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w',?,'alice@x',0,?)", [text(id), text(fc_plain_body(id, "alice@x", "Secret " + id))]), "ins")
+      }
+      Ok(())
+    }), "seed plain")
+    let mut steps = 0
+    db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      steps = steps + vm_steps
+    }))
+    let found = match find_plain_listing(db, "w", "alice@x", "Secret p_000") {
+      Ok(Some(f)) => f
+      _ => panic("expected early match p_000")
+    }
+    db.set_query_observer(None)
+    debug_assert(found.item == "p_000", "matched p_000")
+    db.close()
+    steps
+  }
+  let s40 = measure_early(40)
+  let s400 = measure_early(400)
+  debug_assert(s400 <= s40 * 2 + 200, "find_plain_listing early-stop vm_steps bounded: 40=" + s40.to_string() + " 400=" + s400.to_string())
+
+  // Boundary counts 31, 32, 33: last item always findable.
+  for count in [31, 32, 33] {
+    let db = fc_db()
+    fc_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<count {
+        let id = "b_" + mi_pad3(i)
+        let _ = fc_ok(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w',?,'alice@x',0,?)", [text(id), text(fc_plain_body(id, "alice@x", "Item " + id))]), "ins")
+      }
+      Ok(())
+    }), "seed boundary")
+    let last_id = "b_" + mi_pad3(count - 1)
+    let got = match find_plain_listing(db, "w", "alice@x", "Item " + last_id) {
+      Ok(Some(f)) => f.item
+      _ => panic("missing boundary item " + last_id)
+    }
+    debug_assert(got == last_id, "boundary " + count.to_string() + " found")
+    let absent = match find_plain_listing(db, "w", "alice@x", "no-such-secret") {
+      Ok(None) => true
+      _ => false
+    }
+    debug_assert(absent, "absent item returns None")
+    db.close()
+  }
+
+  // Corrupt later item (>32) does NOT prevent finding an earlier item; corrupt prefix fails cleanly and releases savepoint.
+  let db = fc_db()
+  fc_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<40 {
+      let id = "c_" + mi_pad3(i)
+      let body = if i == 35 { "{corrupt-later" } else { fc_plain_body(id, "alice@x", "Clean " + id) }
+      let _ = fc_ok(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w',?,'alice@x',0,?)", [text(id), text(body)]), "ins")
+    }
+    Ok(())
+  }), "seed corrupt later")
+  let early_ok = match find_plain_listing(db, "w", "alice@x", "Clean c_000") {
+    Ok(Some(f)) => f.item == "c_000"
+    _ => false
+  }
+  debug_assert(early_ok, "corrupt later item does not block early match")
+
+  // Corrupt prefix inside enclosing transaction fails cleanly and releases its savepoint.
+  let _ = fc_ok(db.run("UPDATE vault_plain SET body='{corrupt-prefix' WHERE ws='w' AND id='c_000'", []), "corrupt prefix")
+  let outer_ok = db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let err_res = find_plain_listing(tx, "w", "alice@x", "Clean c_001")
+    debug_assert(err_res.is_err(), "corrupt prefix returns Storage error")
+    // Savepoint must be released so subsequent statement in enclosing tx succeeds.
+    let _ = tx.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w','c_999','bob@x',0,?)", [text(fc_plain_body("c_999", "bob@x", "Bob Key"))])?
+    Ok(())
+  })
+  debug_assert(outer_ok.is_ok(), "enclosing tx succeeds after corrupt-prefix savepoint release")
+  db.close()
+}
+
+test "parity(vault-encrypted-find): 32-row prefix early-stop vm_steps bound, membership/epoch/deletion, corrupt later vault isolation" {
+  let measure_enc = fn(n_vaults : Int) -> Int {
+    let db = fc_db()
+    fc_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<n_vaults {
+        let vid = "v_" + mi_pad3(i)
+        let _ = fc_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w',?,1,?)", [text(vid), text("{\"id\":\"" + vid + "\",\"epoch\":2,\"members\":[\"sub_alice\"]}")]), "ins v")
+        let iid = "i_" + mi_pad3(i)
+        let ibody = "{\"id\":\"" + iid + "\",\"epoch\":2,\"listing\":{\"name\":\"Enc " + iid + "\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}"
+        let _ = fc_ok(db.run("INSERT INTO vault_items(ws,vault,id,version,body) VALUES('w',?,?,0,?)", [text(vid), text(iid), text(ibody)]), "ins i")
+      }
+      Ok(())
+    }), "seed enc")
+    let mut steps = 0
+    db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      steps = steps + vm_steps
+    }))
+    let found = match find_encrypted_listing(db, "w", "sub_alice", "Enc i_000") {
+      Ok(Some(f)) => f
+      _ => panic("expected early encrypted match")
+    }
+    db.set_query_observer(None)
+    debug_assert(found.vault == "v_000" && found.item == "i_000", "matched v_000/i_000")
+    db.close()
+    steps
+  }
+  let s40 = measure_enc(40)
+  let s400 = measure_enc(400)
+  debug_assert(s400 <= s40 * 2 + 250, "find_encrypted_listing early-stop vm_steps bounded: 40=" + s40.to_string() + " 400=" + s400.to_string())
+
+  // Membership, epoch, deletion, fallback past 32 vaults, and corrupt later vault isolation.
+  let db = fc_db()
+  fc_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<36 {
+      let vid = "v_" + mi_pad3(i)
+      let members = if i == 0 { "[\"sub_other\"]" } else { "[\"sub_alice\"]" }
+      let vbody = if i == 34 { "{corrupt-vault" } else { "{\"id\":\"" + vid + "\",\"epoch\":2,\"members\":" + members + "}" }
+      let _ = fc_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w',?,1,?)", [text(vid), text(vbody)]), "v")
+      let epoch = if i == 1 { 1 } else { 2 }
+      let deleted = if i == 2 { "true" } else { "false" }
+      let ibody = "{\"id\":\"i_" + mi_pad3(i) + "\",\"epoch\":" + epoch.to_string() + ",\"deleted\":" + deleted + ",\"listing\":{\"name\":\"Target\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}"
+      let _ = fc_ok(db.run("INSERT INTO vault_items(ws,vault,id,version,body) VALUES('w',?,?,0,?)", [text(vid), text("i_" + mi_pad3(i)), text(ibody)]), "i")
+    }
+    Ok(())
+  }), "seed checks")
+  // v_000 wrong member, v_001 wrong epoch, v_002 deleted -> must match v_003/i_003 and never touch corrupt v_034!
+  let got = match find_encrypted_listing(db, "w", "sub_alice", "Target") {
+    Ok(Some(f)) => (f.vault, f.item)
+    _ => panic("expected v_003/i_003")
+  }
+  debug_assert(got.0 == "v_003" && got.1 == "i_003", "skips wrong-member, stale-epoch, deleted, stops before corrupt v_034")
+  // Lookup past 32nd vault (fix v_034 first)
+  let _ = fc_ok(db.run("UPDATE vaults SET body='{\"id\":\"v_034\",\"epoch\":2,\"members\":[\"sub_alice\"]}' WHERE ws='w' AND id='v_034'", []), "fix v_034")
+  let late = match find_encrypted_listing(db, "w", "sub_alice", "i_035") {
+    Ok(Some(f)) => f.item
+    _ => panic("expected i_035")
+  }
+  debug_assert(late == "i_035", "fallback finds item past 32nd vault")
+  db.close()
+}
+
+test "parity(vault-owner-lookup): zero reads without box key, 32-row early stop, personal-over-shared, and FB-72 healthy preference" {
+  let sign_priv = test_seed32(31)
+  let (lock_st, _, dev_id, _) = test_make_signed_genesis("w1", "sub_alice", "alice@x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sign_priv)
+  let box_hex = "1111111111111111111111111111111111111111111111111111111111111111"
+  let cert_json = base_codec::json_stringify(test_make_box_cert("w1", dev_id, "x25519:" + box_hex, sign_priv))
+  let allowed = [dev_id]
+
+  // 1. Without an admitted box key, choose_owner_vault returns "" with ZERO queries on `vaults`.
+  let db0 = fc_db()
+  fc_ok(db0.exec("CREATE TABLE vault_boxes (ws TEXT NOT NULL, device TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws, device))"), "vb")
+  fc_ok(db0.exec("CREATE TABLE vault_box_signers (ws TEXT NOT NULL, device TEXT NOT NULL, signer TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws, device, signer))"), "vbs")
+  let _ = fc_ok(db0.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w1','v_000',1,?)", [text("{\"id\":\"v_000\",\"owner\":\"sub_alice\",\"scope\":\"personal\",\"members\":[\"sub_alice\"],\"keys\":[{\"cert\":{\"device\":\"" + dev_id + "\"}}]}")]), "v0")
+  let mut vault_queries = 0
+  db0.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+    if sql.contains("FROM vaults") { vault_queries = vault_queries + 1 }
+  }))
+  let empty_res = match choose_owner_vault(db0, lock_st, "sub_alice", allowed) { Ok(v) => v; Err(e) => panic(grant_error(e)) }
+  db0.set_query_observer(None)
+  debug_assert(empty_res == "" && vault_queries == 0, "no admitted box key => 0 queries on vaults")
+  db0.close()
+
+  // 2. Early healthy personal vault stops within 32-row prefix (O(1) vm_steps across 40 vs 400 vaults) and skips corrupt later vault.
+  let measure_owner = fn(n_vaults : Int) -> Int {
+    let db = fc_db()
+    fc_ok(db.exec("CREATE TABLE vault_boxes (ws TEXT NOT NULL, device TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws, device))"), "vb")
+    fc_ok(db.exec("CREATE TABLE vault_box_signers (ws TEXT NOT NULL, device TEXT NOT NULL, signer TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws, device, signer))"), "vbs")
+    let _ = fc_ok(db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w1',?,?)", [text(dev_id), text(cert_json)]), "box")
+    fc_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<n_vaults {
+        let vid = "v_" + mi_pad3(i)
+        let body = if i == n_vaults - 1 {
+          "{corrupt-later-vault"
+        } else {
+          "{\"id\":\"" + vid + "\",\"owner\":\"sub_alice\",\"scope\":\"personal\",\"members\":[\"sub_alice\"],\"keys\":[{\"cert\":{\"device\":\"" + dev_id + "\"}}]}"
+        }
+        let _ = fc_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w1',?,1,?)", [text(vid), text(body)]), "ins v")
+      }
+      Ok(())
+    }), "seed vaults")
+    let mut steps = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      if sql.contains("FROM vaults") { steps = steps + vm_steps }
+    }))
+    let chosen = match choose_owner_vault(db, lock_st, "sub_alice", allowed) { Ok(v) => v; Err(e) => panic(grant_error(e)) }
+    db.set_query_observer(None)
+    debug_assert(chosen == "v_000", "early healthy personal vault v_000 chosen")
+    db.close()
+    steps
+  }
+  let o40 = measure_owner(40)
+  let o400 = measure_owner(400)
+  debug_assert(o400 <= o40 * 2 + 200, "choose_owner_vault early-stop vm_steps bounded: 40=" + o40.to_string() + " 400=" + o400.to_string())
+
+  // 3. FB-72: healthy personal vault preferred over earlier unrekeyed personal vault with removed device,
+  //    and personal vault preferred over earlier shared vault.
+  let db = fc_db()
+  fc_ok(db.exec("CREATE TABLE vault_boxes (ws TEXT NOT NULL, device TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws, device))"), "vb")
+  fc_ok(db.exec("CREATE TABLE vault_box_signers (ws TEXT NOT NULL, device TEXT NOT NULL, signer TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws, device, signer))"), "vbs")
+  let _ = fc_ok(db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w1',?,?)", [text(dev_id), text(cert_json)]), "box")
+  // v_000: shared (owner=sub_other, scope=shared); v_001: unrekeyed personal (has removed dev_gone); v_002: healthy personal
+  let _ = fc_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w1','v_000',1,?)", [text("{\"id\":\"v_000\",\"owner\":\"sub_other\",\"scope\":\"shared\",\"members\":[\"sub_other\",\"sub_alice\"],\"keys\":[{\"cert\":{\"device\":\"" + dev_id + "\"}}]}")]), "v0")
+  let _ = fc_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w1','v_001',1,?)", [text("{\"id\":\"v_001\",\"owner\":\"sub_alice\",\"scope\":\"personal\",\"members\":[\"sub_alice\"],\"keys\":[{\"cert\":{\"device\":\"" + dev_id + "\"}},{\"cert\":{\"device\":\"dev_removed\"}}]}")]), "v1")
+  let _ = fc_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w1','v_002',1,?)", [text("{\"id\":\"v_002\",\"owner\":\"sub_alice\",\"scope\":\"personal\",\"members\":[\"sub_alice\"],\"keys\":[{\"cert\":{\"device\":\"" + dev_id + "\"}}]}")]), "v2")
+  let pick1 = match choose_owner_vault(db, lock_st, "sub_alice", allowed) { Ok(v) => v; Err(e) => panic(grant_error(e)) }
+  debug_assert(pick1 == "v_002", "FB-72 prefers healthy personal v_002 over unrekeyed v_001 and shared v_000")
+  // Delete v_002 -> falls back to unrekeyed personal v_001 (still preferred over shared v_000)
+  let _ = fc_ok(db.run("DELETE FROM vaults WHERE ws='w1' AND id='v_002'", []), "del v2")
+  let pick2 = match choose_owner_vault(db, lock_st, "sub_alice", allowed) { Ok(v) => v; Err(e) => panic(grant_error(e)) }
+  debug_assert(pick2 == "v_001", "unrekeyed personal v_001 still used over shared v_000 when no healthy personal exists")
+  // Delete v_001 -> falls back to shared v_000
+  let _ = fc_ok(db.run("DELETE FROM vaults WHERE ws='w1' AND id='v_001'", []), "del v1")
+  let pick3 = match choose_owner_vault(db, lock_st, "sub_alice", allowed) { Ok(v) => v; Err(e) => panic(grant_error(e)) }
+  debug_assert(pick3 == "v_000", "shared v_000 chosen when no personal vault exists")
+  db.close()
+}
+
+test "parity(vault-cross-workspace): owner isolation, archived-session guard, no dead-end card, and archive cleanup" {
+  let (dir, path) = p3_wal_dir("cross_ask")
+  let db = fc_ok(sql_db::Db::create(path), "create db")
+  fc_ok(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  fc_ok(db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)"), "sessions")
+  fc_ok(db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)"), "threads")
+  fc_ok(db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)"), "ts")
+  fc_ok(db.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, text TEXT, card TEXT, at INTEGER)"), "entries")
+  fc_ok(ensure_vault_use_index_schema(db), "schema")
+  let _ = fc_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','ws_b','tok1','alice@x',NULL),('s2','ws_b','tok2','alice@x',NULL)", []), "s1 s2")
+  let _ = fc_ok(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('ws_b','i_local','alice@x',0,?)", [text(fc_plain_body("i_local", "alice@x", "Shared Token"))]), "local")
+  let cross_body = base_codec::json_stringify(base_codec::json_obj([
+    ("vault", text("v_personal_a")),
+    ("vaultName", text("Alice Personal")),
+    ("item", text("i_remote")),
+    ("owner", text("alice@x")),
+    ("sourceWs", text("ws_a")),
+    ("sourceWsName", text("Workspace A")),
+    ("listing", base_codec::json_obj([
+      ("name", text("Shared Token")),
+      ("kind", text("token")),
+      ("modes", strings(["env"])),
+      ("hosts", strings([])),
+    ])),
+  ]))
+  let ownerless_cross = base_codec::json_stringify(base_codec::json_obj([
+    ("vault", text("v_personal_a")),
+    ("vaultName", text("Ownerless")),
+    ("item", text("i_no_owner")),
+    ("sourceWs", text("ws_a")),
+    ("sourceWsName", text("Workspace A")),
+    ("listing", base_codec::json_obj([
+      ("name", text("Ownerless Secret")),
+      ("kind", text("token")),
+      ("modes", strings(["env"])),
+      ("hosts", strings([])),
+    ])),
+  ]))
+  let _ = fc_ok(db.run("INSERT INTO vault_cross_listings(ws,session,item,body,at) VALUES('ws_b','s1','i_remote',?,1000),('ws_b','s1','i_no_owner',?,1000),('ws_b','s2','i_remote',?,1000)", [text(cross_body), text(ownerless_cross), text(cross_body)]), "cross")
+
+  // 1. Strict owner isolation: bob@x cannot see alice@x's cross listing, and ownerless rows are never returned.
+  debug_assert(match find_cross_listing(db, "ws_b", "s1", "i_remote", "bob@x") { Ok(None) => true; _ => false }, "bob cannot see alice's cross listing")
+  debug_assert(match find_cross_listing(db, "ws_b", "s1", "i_no_owner", "alice@x") { Ok(None) => true; _ => false }, "ownerless cross listing never falls back to caller owner")
+  debug_assert(match find_cross_listing(db, "ws_b", "s1", "i_remote", "alice@x") { Ok(Some(f)) => f.item == "i_remote"; _ => false }, "alice sees own cross listing")
+
+  // 2. Archived session returns no cross listings even before cleanup.
+  let _ = fc_ok(db.run("UPDATE sessions SET archived_at = 2000 WHERE key = 's2'", []), "archive s2")
+  debug_assert(match find_cross_listing(db, "ws_b", "s2", "i_remote", "alice@x") { Ok(None) => true; _ => false }, "archived session returns empty cross listings")
+
+  let opened_box : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
+  let reads = match opened_box { Ok(b) => b; Err(e) => panic(e) }
+  let stop = host_runtime::CancelToken::new()
+  let actor = VaultActor::{ reads: reads, path: path, stop: stop, held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()), browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new() }
+  let door = VaultDoor::{ actor: actor, data: dir, stop: stop, station: "st1" }
+  let caller = Caller::{ token: "tok1", workspace: "ws_b" }
+
+  let plain_yes = fn() -> Bool { true }
+  let no_lock = fn() -> Option[lock::LockState] { None }
+
+  // 3. Asking by colliding name "Shared Token" is refused with "Multiple secrets named"
+  let dup_ask = door.ask_with(caller, "ws_b", base_codec::json_obj([("item", text("Shared Token")), ("reason", text("deploy"))]), 1700000000000L, plain_yes, no_lock)
+  debug_assert(match dup_ask { Err(msg) => msg.contains("Multiple secrets named"); Ok(_) => false }, "same-name local/cross collision refused")
+
+  // 4. Asking for a cross-workspace secret without a lock refuses cleanly instead of emitting an unapprovable dead-end card!
+  let cross_ask = door.ask_with(caller, "ws_b", base_codec::json_obj([("item", text("i_remote")), ("reason", text("deploy"))]), 1700000000000L, plain_yes, no_lock)
+  debug_assert(match cross_ask { Err(msg) => msg.contains("lock"); Ok(_) => false }, "cross ask refuses cleanly without lock")
+  debug_assert(db.first("SELECT 1 FROM vault_requests WHERE ws='ws_b'", []).unwrap_or(None).is_none(), "no unapprovable cross card written to vault_requests")
+
+  // 5. end_session deletes vault_cross_listings for s1 while leaving s2's row untouched.
+  door.end_session("s1")
+  debug_assert(db.first("SELECT 1 FROM vault_cross_listings WHERE session='s1'", []).unwrap_or(None).is_none(), "end_session deleted s1 cross listings")
+  debug_assert(db.first("SELECT 1 FROM vault_cross_listings WHERE session='s2'", []).unwrap_or(None).is_some(), "other session cross listings untouched")
+
+  db.close()
+  p3_wal_cleanup(dir, path)
+}

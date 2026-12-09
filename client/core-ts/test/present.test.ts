@@ -217,6 +217,9 @@ test("a_connection_is_said_in_words_and_only_what_is_off_is_coloured", () => {
     rtt: { text: "23 ms", level: "ok" },
     loss: { text: "丢包 2.0%", level: "amber" },
   });
+  const standby = p.net({ ...hubWithP2p, p2p: { path: "standby", standby: true, rttMs: null } }, named);
+  assert.deepEqual(standby.p2p, { path: "待命", via: "standby", rtt: null, loss: null, standby: true });
+  assert.deepEqual((conform("StationNet", standby) as J).ok.p2p, { path: "待命", via: "standby", standby: true });
   const hubRelayP2p = p.net({
     ...hubWithP2p,
     p2p: { path: "relay", relay: "relay.still.fail", rttMs: 1460, sent: 150, lost: 18 },

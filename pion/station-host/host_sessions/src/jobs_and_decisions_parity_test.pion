@@ -76,62 +76,338 @@ test "parity(running-jobs-queued): exact Node case (jobs=1, services=0) and dist
   let _ = db.close()
 }
 
-test "parity(redundant-decision-at): new store omits decision_checks_at and read_indexes preserves an existing legacy index" {
-  let db = open_parity_db()
-  debug_assert(read_indexes(db).is_ok(), "read_indexes succeeds")
-  debug_assert(!has_sqlite_index(db, "decision_checks_at"), "new store omits redundant decision_checks_at")
-  debug_assert(db.run("INSERT INTO decision_checks(session, created_at, result) VALUES('a', 5, '{\"n\":1}')", []).is_ok(), "ins 1")
-  debug_assert(db.run("INSERT INTO decision_checks(session, created_at, result) VALUES('a', 8, '{\"n\":2}')", []).is_ok(), "ins 2")
-  debug_assert(db.run("INSERT INTO decision_checks(session, created_at, result) VALUES('b', 8, '{\"n\":3}')", []).is_ok(), "ins 3")
-  // Existing store with legacy decision_checks_at retains it for old prepared statements and returns exact row order.
-  debug_assert(db.exec("CREATE INDEX IF NOT EXISTS decision_checks_at ON decision_checks (created_at)").is_ok(), "create legacy index")
-  debug_assert(read_indexes(db).is_ok(), "read_indexes keeps legacy index")
-  debug_assert(has_sqlite_index(db, "decision_checks_at"), "existing decision_checks_at retained")
-  debug_assert(db.run("INSERT INTO decision_checks(session, created_at, result) VALUES('c', 9, '{\"n\":4}')", []).is_ok(), "ins 4")
-  let rows = match db.all("SELECT id FROM decision_checks INDEXED BY decision_checks_at WHERE created_at >= ?1 ORDER BY created_at, id", [base_codec::json_int(8)]) {
+test "parity(redundant-decision-at): new store omits decision_checks_at, 40/400 reopen skips it, dual-conn keeps legacy index, and missing-both rebuilds covering index" {
+  let tag = match station_sys::random_hex(6) { Ok(h) => h; Err(_) => "rda" }
+  let dir = station_sys::tmpdir() + "/redundant-decision-at-" + tag
+  debug_assert(station_sys::mkdir_p(dir), "mkdir_p dir")
+
+  // 1. Reopening an older store with 40 or 400 rows never rebuilds the redundant decision_checks_at index.
+  for size in [40, 400] {
+    let p = dir + "/old-" + size.to_string() + ".db"
+    let db = match sql_db::Db::create(p) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+    for n in 0..<size {
+      debug_assert(db.run("INSERT INTO decision_checks(session, created_at, result) VALUES('a', ?1, '{}')", [base_codec::json_int(n)]).is_ok(), "ins")
+    }
+    debug_assert(db.exec("DROP INDEX IF EXISTS decision_checks_at").is_ok(), "drop legacy")
+    let _ = db.close()
+
+    let reopened = match sql_db::Db::attach(p, 5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let mut created_at_idx = 0
+    reopened.set_query_observer(Some(fn(sql : String, _ : Array[base_codec::Json], _ : Int, _ : Int) -> Unit {
+      if sql.contains("CREATE INDEX") && sql.contains("decision_checks_at") { created_at_idx += 1 }
+    }))
+    debug_assert(station_store::init_schema(reopened).is_ok(), "reopen init_schema")
+    debug_assert(station_store::install_decision_check_indexes(reopened).is_ok(), "reopen install_decision_check_indexes")
+    reopened.set_query_observer(None)
+    debug_assert(created_at_idx == 0, "0 attempts to build redundant decision_checks_at")
+    debug_assert(!has_sqlite_index(reopened, "decision_checks_at"), "decision_checks_at stays absent")
+    let _ = reopened.close()
+    let _ = station_sys::unlink(p)
+    let _ = station_sys::unlink(p + "-wal")
+    let _ = station_sys::unlink(p + "-shm")
+  }
+
+  // 2. New store omits decision_checks_at, uses COVERING INDEX decision_checks_lately, and dual-conn keeps legacy index across reopen.
+  let p2 = dir + "/dual.db"
+  let db2 = match sql_db::Db::create(p2) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db2).is_ok(), "init_schema dual")
+  debug_assert(!has_sqlite_index(db2, "decision_checks_at"), "new store omits redundant decision_checks_at")
+  debug_assert(has_sqlite_index(db2, "decision_checks_lately"), "new store has covering decision_checks_lately")
+  debug_assert(db2.run("INSERT INTO decision_checks(session, created_at, result) VALUES('a', 5, '{\"n\":1}')", []).is_ok(), "ins 1")
+  debug_assert(db2.run("INSERT INTO decision_checks(session, created_at, result) VALUES('a', 8, '{\"n\":2}')", []).is_ok(), "ins 2")
+  debug_assert(db2.run("INSERT INTO decision_checks(session, created_at, result) VALUES('b', 8, '{\"n\":3}')", []).is_ok(), "ins 3")
+  let sess_at = fn(rs : Array[Map[String, base_codec::Json]], i : Int) -> String {
+    match sql_db::row_val(rs[i], "session") { Str(s) => s; _ => "" }
+  }
+  let mut observed_steps = 0
+  db2.set_query_observer(Some(fn(_sql : String, _ : Array[base_codec::Json], _ : Int, steps : Int) -> Unit {
+    observed_steps += steps
+  }))
+  let latest1 = match station_store::latest_decisions_since(db2, 6L) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  db2.set_query_observer(None)
+  debug_assert(observed_steps > 0, "latest_decisions_since recorded real non-zero vm_steps")
+  debug_assert(latest1.length() == 2 && sess_at(latest1, 0) == "a" && sess_at(latest1, 1) == "b", "latestDecisionsSince before reopen returns [a, b]")
+  let plan_rows = match db2.all("EXPLAIN QUERY PLAN " + station_store::LATEST_DECISIONS_SQL, [base_codec::json_int(6)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut uses_covering = false
+  for pr in plan_rows {
+    match sql_db::row_val(pr, "detail") {
+      Str(d) if d.contains("COVERING INDEX decision_checks_lately") => uses_covering = true
+      _ => ()
+    }
+  }
+  debug_assert(uses_covering, "latestDecisionsSince uses COVERING INDEX decision_checks_lately")
+  debug_assert(db2.exec("CREATE INDEX IF NOT EXISTS decision_checks_at ON decision_checks (created_at)").is_ok(), "create legacy index")
+  let _ = db2.close()
+
+  // Open an old connection and run its INDEXED BY decision_checks_at query BEFORE reopen, then reopen with a new connection.
+  let old_conn = match sql_db::Db::attach(p2, 5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let pre_rows = match old_conn.all("SELECT id FROM decision_checks INDEXED BY decision_checks_at WHERE created_at >= ?1 ORDER BY created_at, id", [base_codec::json_int(8)]) {
+    Ok(rs) => rs
+    Err(e) => panic("pre-reopen legacy index query failed: " + e.message)
+  }
+  debug_assert(pre_rows.length() == 2, "2 rows with created_at >= 8 before reopen")
+  let new_conn = match sql_db::Db::attach(p2, 5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(new_conn).is_ok(), "new_conn init_schema")
+  debug_assert(station_store::install_decision_check_indexes(new_conn).is_ok(), "new_conn install_decision_check_indexes")
+  debug_assert(has_sqlite_index(new_conn, "decision_checks_at"), "existing decision_checks_at retained")
+  debug_assert(old_conn.run("INSERT INTO decision_checks(session, created_at, result) VALUES('c', 9, '{\"n\":4}')", []).is_ok(), "old_conn write")
+  let rows = match old_conn.all("SELECT id FROM decision_checks INDEXED BY decision_checks_at WHERE created_at >= ?1 ORDER BY created_at, id", [base_codec::json_int(8)]) {
     Ok(rs) => rs
     Err(e) => panic("legacy index query failed: " + e.message)
   }
   debug_assert(rows.length() == 3, "3 rows with created_at >= 8")
   let id_at = fn(i : Int) -> Int {
-    match sql_db::row_val(rows[i], "id") {
-      Num(n, _) => n.to_int()
-      _ => -1
-    }
+    match sql_db::row_val(rows[i], "id") { Num(n, _) => n.to_int(); _ => -1 }
   }
   debug_assert(id_at(0) == 2 && id_at(1) == 3 && id_at(2) == 4, "exact legacy index row order [2, 3, 4]")
-  let _ = db.close()
+  let latest2 = match station_store::latest_decisions_since(new_conn, 6L) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(latest2.length() == 3 && sess_at(latest2, 0) == "a" && sess_at(latest2, 1) == "b" && sess_at(latest2, 2) == "c", "latestDecisionsSince returns exact order [a, b, c]")
+  let _ = old_conn.close()
+  let _ = new_conn.close()
+  let _ = station_sys::unlink(p2)
+  let _ = station_sys::unlink(p2 + "-wal")
+  let _ = station_sys::unlink(p2 + "-shm")
+
+  // 3. A store missing both time indexes still builds decision_checks_lately (<64 rows) without building decision_checks_at.
+  let p3 = dir + "/missing-both.db"
+  let db3 = match sql_db::Db::create(p3) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db3).is_ok(), "init_schema db3")
+  debug_assert(db3.run("INSERT INTO decision_checks(session, created_at, result) VALUES('a', 5, '{\"n\":1}')", []).is_ok(), "ins 1")
+  debug_assert(db3.run("INSERT INTO decision_checks(session, created_at, result) VALUES('b', 8, '{\"n\":2}')", []).is_ok(), "ins 2")
+  debug_assert(db3.run("INSERT INTO decision_checks(session, created_at, result) VALUES('a', 8, '{\"n\":3}')", []).is_ok(), "ins 3")
+  debug_assert(db3.exec("DROP INDEX decision_checks_lately").is_ok(), "drop lately")
+  let _ = db3.close()
+  let db3_re = match sql_db::Db::attach(p3, 5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db3_re).is_ok(), "reopen init_schema db3")
+  debug_assert(station_store::install_decision_check_indexes(db3_re).is_ok(), "reopen install_decision_check_indexes db3")
+  debug_assert(!has_sqlite_index(db3_re, "decision_checks_at"), "decision_checks_at still absent")
+  debug_assert(has_sqlite_index(db3_re, "decision_checks_lately"), "decision_checks_lately rebuilt")
+  let latest3 = match station_store::latest_decisions_since(db3_re, 6L) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(latest3.length() == 2 && sess_at(latest3, 0) == "b" && sess_at(latest3, 1) == "a", "exact order [b, a]")
+  let _ = db3_re.close()
+  let _ = station_sys::unlink(p3)
+  let _ = station_sys::unlink(p3 + "-wal")
+  let _ = station_sys::unlink(p3 + "-shm")
+  let _ = station_sys::rmdir(dir)
 }
 
-test "parity(sandbox): configured_sandboxes validates l4es targets and colab GPU tiers" {
-  let cfg = match base_codec::json_parse(
-    "{\"sandboxes\":[" +
-    "{\"name\":\" gpu-box \",\"kind\":\"colab\",\"gpu\":\"L4\"}," +
-    "{\"name\":\"bad-gpu\",\"kind\":\"colab\",\"gpu\":\"V100\"}," +
-    "{\"name\":\"l4es-1\",\"target\":\"ssh://box-{name}.internal\"}," +
-    "{\"name\":\"missing-target\"}," +
-    "{\"name\":\"   \",\"target\":\"ssh://ignored\"}" +
-    "]}",
-  ) {
-    Ok(v) => v
-    Err(_) => panic("parse cfg")
-  }
+test "parity(sandbox): unified config validation across announcement and task lookup" {
+  let sb_dir = station_sys::tmpdir() + "/sf-sandbox-cfg-" + station_sys::random_hex(6).unwrap_or("sb")
+  debug_assert(station_sys::mkdir_p(sb_dir), "mkdir sandbox cfg dir")
+  let long64 = "a123456789012345678901234567890123456789012345678901234567890123"
+  let size32 = "a1234567890123456789012345678901"
+  let mixed_raw =
+  "{\"sandboxes\":[" +
+  "{\"name\":\"gpu-box\",\"kind\":\"colab\",\"gpu\":\"L4\"}," +
+  "{\"name\":\" gpu-space \",\"kind\":\"colab\",\"gpu\":\"L4\"}," +
+  "{\"name\":\"bad-gpu\",\"kind\":\"colab\",\"gpu\":\"V100\"}," +
+  "{\"name\":\"l4es-large\",\"target\":\"{name}.team@l4es.afk.surf\",\"size\":\"large-1\"}," +
+  "{\"name\":\"l4es\",\"target\":\"{name}.team@l4es.afk.surf\",\"identity\":\"/k\"}," +
+  "{\"name\":\"L4ES\",\"target\":\"{name}.dup@l4es.afk.surf\"}," +
+  "{\"name\":\"no-host\",\"target\":\"{name}.team\"}," +
+  "{\"name\":\"space-target\",\"target\":\"{name} bad@host\"}," +
+  "{\"name\":\"no-placeholder\",\"target\":\"dev@l4es.afk.surf\"}," +
+  "{\"name\":\"bad-size-digit\",\"target\":\"{name}.t@h\",\"size\":\"2large\"}," +
+  "{\"name\":\"bad-size-us\",\"target\":\"{name}.t@h\",\"size\":\"a_b\"}," +
+  "{\"name\":\"bad-size-len\",\"target\":\"{name}.t@h\",\"size\":\"" + size32 + "\"}," +
+  "{\"name\":\"bad-id\",\"target\":\"{name}.t@h\",\"identity\":\"relative/k\"}," +
+  "{\"name\":\"" + long64 + "\",\"target\":\"{name}.t@h\"}," +
+  "{\"name\":\"-lead-dash\",\"target\":\"{name}.t@h\"}," +
+  "{\"name\":\"bad-kind\",\"kind\":\"aws\",\"target\":\"{name}.t@h\"}" +
+  "]}"
+  let cfg = match base_codec::json_parse(mixed_raw) { Ok(v) => v; Err(_) => panic("parse cfg") }
   let boxes = configured_sandboxes(cfg)
-  debug_assert(boxes.length() == 2, "only valid colab and l4es sandboxes kept")
-  debug_assert(boxes[0].name == "gpu-box", "colab name trimmed")
-  debug_assert(
-    match boxes[0].kind {
-      station_drivers::SandboxKind::Colab(gpu) => gpu == "L4"
-      _ => false
-    },
-    "colab GPU L4",
-  )
-  debug_assert(boxes[1].name == "l4es-1", "l4es name")
-  debug_assert(
-    match boxes[1].kind {
-      station_drivers::SandboxKind::L4es(t, _, _) => t == "ssh://box-{name}.internal"
-      _ => false
-    },
-    "l4es target",
-  )
+  debug_assert(boxes.length() == 3, "only 3 strictly valid unique sandboxes kept, got " + boxes.length().to_string())
+  debug_assert(boxes[0].name == "gpu-box", "colab name")
+  debug_assert(match boxes[0].kind { station_drivers::SandboxKind::Colab("L4") => true; _ => false }, "colab GPU L4")
+  debug_assert(boxes[1].name == "l4es-large", "l4es-large kept")
+  debug_assert(match boxes[1].kind { station_drivers::SandboxKind::L4es("{name}.team@l4es.afk.surf", Some("large-1"), None) => true; _ => false }, "size preserved")
+  debug_assert(boxes[2].name == "l4es", "first l4es kept, case-insensitive dup L4ES skipped")
+  debug_assert(match boxes[2].kind { station_drivers::SandboxKind::L4es("{name}.team@l4es.afk.surf", None, Some("/k")) => true; _ => false }, "identity preserved")
+
+  // Verify disk production entry points (read_sandboxes, find_sandbox, sandboxes_info, sandboxes_names_json) share the exact same validation.
+  debug_assert(station_sys::write_file_atomic(sb_dir + "/config.json", mixed_raw.to_bytes()), "write config.json")
+  let disk_boxes = read_sandboxes(sb_dir)
+  debug_assert(disk_boxes.length() == 3, "read_sandboxes matches configured_sandboxes")
+  debug_assert(find_sandbox(sb_dir, "no-host") is None, "target missing @host rejected by find_sandbox")
+  debug_assert(find_sandbox(sb_dir, "bad-size-digit") is None, "digit-leading size rejected by find_sandbox")
+  debug_assert(find_sandbox(sb_dir, "bad-size-us") is None, "underscore size rejected by find_sandbox")
+  debug_assert(find_sandbox(sb_dir, "L4ES") is Some(_), "case-insensitive lookup finds valid l4es")
+  debug_assert(sandboxes_info(sb_dir).length() == 2, "sandboxes_info lists 2 valid l4es sandboxes")
+  debug_assert(values(sandboxes_names_json(sb_dir)).length() == 2, "sandboxes_names_json lists 2 valid l4es sandboxes")
+  let _ = station_sys::unlink(sb_dir + "/config.json")
+  let _ = station_sys::rmdir(sb_dir)
+
+  // 2. sandbox_name determinism & isolation.
+  let sn1 = sandbox_name("l4es|s1")
+  let sn2 = sandbox_name("l4es|s2")
+  debug_assert(sn1 != sn2 && sn1.starts_with("s-") && sn1.length() <= 31, "deterministic distinct sandbox names")
+
+  // 3. build_sandbox_command generates run + back bridge specs with create/size/identity/ports/lostFile.
+  let d_large = SandboxCfg::{ name: "l4es", kind: "", target: "{name}.team@host", size: Some("large"), identity: None }
+  let place_back = base_codec::json_obj([
+    ("sandbox", base_codec::json_str("l4es")),
+    ("session", base_codec::json_str("s1")),
+    ("back", base_codec::json_arr([base_codec::json_str("out"), base_codec::json_str("logs/a.txt")])),
+  ])
+  let cmd_back = build_sandbox_command("/data", "node", "/bridge.mjs", d_large, place_back, "make test", "/data/remote/w/src", [4750], "/data/jobs/exit/j.lost")
+  debug_assert(cmd_back.contains(sn1 + ".team@host"), "ssh target uses sandbox_name")
+  debug_assert(cmd_back.contains("_.team@host") && cmd_back.contains("--size") && cmd_back.contains("large"), "create spec with size")
+  debug_assert(cmd_back.contains("BatchMode=yes") && cmd_back.contains("/data/run/sandbox/id_ed25519"), "default ssh identity")
+  debug_assert(cmd_back.contains("/data/remote/w/src/out") && cmd_back.contains("/data/remote/w/src/logs/a.txt"), "back sync entries")
+  debug_assert(cmd_back.contains("code=$?;"), "two bridge invocations for run + back")
+
+  let d_plain = SandboxCfg::{ name: "l4es", kind: "", target: "{name}.team@host", size: None, identity: Some("/keys/l4es") }
+  let place_plain = base_codec::json_obj([("sandbox", base_codec::json_str("l4es")), ("session", base_codec::json_str("s1")), ("back", base_codec::json_arr([]))])
+  let cmd_plain = build_sandbox_command("/data", "node", "/bridge.mjs", d_plain, place_plain, "true", "/w", [], "/l")
+  debug_assert(!cmd_plain.contains("code=$?;") && !cmd_plain.contains("\"create\"") && cmd_plain.contains("/keys/l4es"), "single bridge without create, custom identity")
+
+  // 4. effective_sandboxes default Colab exposure and case-insensitive l4es collision preservation.
+  debug_assert(station_drivers::effective_sandboxes([], 0).length() == 0, "0 accounts -> no default colab")
+  debug_assert(station_drivers::effective_sandboxes([], 2).length() == 3, ">=1 accounts -> 3 default colab sandboxes")
+  let explicit_colab = [station_drivers::Sandbox::{ name: "my-a100", kind: station_drivers::SandboxKind::Colab("A100") }]
+  debug_assert(station_drivers::effective_sandboxes(explicit_colab, 2).length() == 1, "explicit colab skips defaults")
+  let coll = [station_drivers::Sandbox::{ name: "COLAB-G4", kind: station_drivers::SandboxKind::L4es("{name}.t@h", None, None) }]
+  let eff_coll = station_drivers::effective_sandboxes(coll, 1)
+  debug_assert(eff_coll.length() == 3 && eff_coll[0].name == "COLAB-G4" && eff_coll[1].name == "colab-l4" && eff_coll[2].name == "colab-t4", "l4es COLAB-G4 preserved")
+
+  // 5. colab_row metadata & remote_colab_id parsing.
+  let c_box = base_codec::json_obj([("name", base_codec::json_str("colab-g4")), ("gpu", base_codec::json_str("G4")), ("accounts", base_codec::json_int(2))])
+  let desc = colab_row(c_box, "studio-id", "studio")
+  debug_assert(field(desc, "kind") == "sandbox" && field(desc, "sandboxKind") == "colab" && field(desc, "gpu") == "G4" && field(desc, "host") == "studio", "colab_row metadata")
+  debug_assert(prop(desc, "tasks") is Bool(true) && station_common::json_int_field(desc, "sync") == Some(1), "colab_row tasks & sync")
+  debug_assert(remote_colab_id("sandbox:abc123:colab-g4") == Some(("abc123", "colab-g4")), "remote sandbox parsed")
+  debug_assert(remote_colab_id("sandbox:colab-g4") is None, "local sandbox not remote")
+  debug_assert(remote_colab_id("sandbox::colab-g4") is None, "empty host rejected")
+  debug_assert(remote_colab_id("sandbox:abc:") is None, "empty name rejected")
+  debug_assert(remote_colab_id("sandbox:abc:a:b") is None, "extra colon rejected")
+  debug_assert(remote_colab_id("abc123") is None, "plain peer id rejected")
+
+  // 6. Usable vs reapable Colab accounts, workspace filtering, Colab config validation, and colab_command spec (sandbox.test.ts:120-184).
+  let cdir = station_sys::tmpdir() + "/sf-colab-sb-" + station_sys::random_hex(6).unwrap_or("cb")
+  let assets = cdir + "/app/assets"
+  let node_bin = if station_sys::os_name() == "win32" { cdir + "/app/node/node.exe" } else { cdir + "/app/node/bin/node" }
+  debug_assert(station_sys::mkdir_p(cdir + "/homes/c-ok"), "mkdir c-ok")
+  debug_assert(station_sys::mkdir_p(cdir + "/homes/c-disabled"), "mkdir c-disabled")
+  debug_assert(station_sys::mkdir_p(cdir + "/homes/c-withheld"), "mkdir c-withheld")
+  debug_assert(station_sys::mkdir_p(cdir + "/homes/c-no-auth"), "mkdir c-no-auth")
+  debug_assert(station_sys::mkdir_p(cdir + "/homes/other"), "mkdir other")
+  debug_assert(station_sys::mkdir_p(assets), "mkdir assets")
+  debug_assert(station_sys::mkdir_p(if station_sys::os_name() == "win32" { cdir + "/app/node" } else { cdir + "/app/node/bin" }), "mkdir node")
+  let _ = station_sys::write_file_atomic(cdir + "/homes/c-ok/" + station_drivers::COLAB_AUTH_FILE, "{}".to_bytes(), 384)
+  let _ = station_sys::write_file_atomic(cdir + "/homes/c-disabled/" + station_drivers::COLAB_AUTH_FILE, "{}".to_bytes(), 384)
+  let _ = station_sys::write_file_atomic(cdir + "/homes/c-withheld/" + station_drivers::COLAB_AUTH_FILE, "{}".to_bytes(), 384)
+  let _ = station_sys::write_file_atomic(cdir + "/homes/other/" + station_drivers::COLAB_AUTH_FILE, "{}".to_bytes(), 384)
+  let _ = station_sys::write_file_atomic(node_bin, "#!/bin/sh\n".to_bytes(), 493)
+  let _ = station_sys::write_file_atomic(assets + "/colab-sandbox.mjs", "// stub\n".to_bytes(), 420)
+  let mk_prof = fn(id : String, enabled : Bool, withheld : Array[String], is_colab : Bool) -> base_codec::Json {
+    let wh : Array[base_codec::Json] = []
+    for x in withheld { wh.push(base_codec::json_str(x)) }
+    let acc = if is_colab {
+      base_codec::json_obj([("kind", base_codec::json_str("service")), ("service", base_codec::json_str("colab"))])
+    } else {
+      base_codec::json_obj([("kind", base_codec::json_str("subscription"))])
+    }
+    base_codec::json_obj([
+      ("id", base_codec::json_str(id)),
+      ("home", base_codec::json_str(cdir + "/homes/" + id)),
+      ("enabled", base_codec::json_bool(enabled)),
+      ("withheld", base_codec::json_arr(wh)),
+      ("access", acc),
+    ])
+  }
+  let profs_arr = base_codec::json_arr([
+    mk_prof("c-ok", true, [], true),
+    mk_prof("c-disabled", false, [], true),
+    mk_prof("c-withheld", true, ["ws-joined"], true),
+    mk_prof("c-no-auth", true, [], true),
+    mk_prof("other", true, [], false),
+  ])
+  let colab_cfg = base_codec::json_obj([
+    ("sandboxes", base_codec::json_arr([
+      base_codec::json_obj([("name", base_codec::json_str("colab-g4")), ("kind", base_codec::json_str("colab")), ("gpu", base_codec::json_str("G4"))]),
+      base_codec::json_obj([("name", base_codec::json_str("l4es")), ("target", base_codec::json_str("{name}.t@h"))]),
+    ])),
+    ("profiles", profs_arr),
+  ])
+  let colab_cloud = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-home")),
+    ("joined", base_codec::json_arr([base_codec::json_obj([("workspace", base_codec::json_str("ws-joined"))])])),
+  ])
+  let _ = station_sys::write_file_atomic(cdir + "/config.json", base_codec::json_stringify(colab_cfg).to_bytes(), 384)
+  let _ = station_sys::mkdir_p(cdir + "/mesh")
+  let _ = station_sys::write_file_atomic(cdir + "/mesh/cloud.json", base_codec::json_stringify(colab_cloud).to_bytes(), 384)
+
+  // Validation: valid colab passes; invalid gpu and unknown kind fail with exact messages.
+  debug_assert(configured_sandboxes(colab_cfg).length() == 2, "valid colab + l4es kept by configured_sandboxes")
+  let bad_gpu = base_codec::json_obj([("name", base_codec::json_str("x")), ("kind", base_codec::json_str("colab")), ("gpu", base_codec::json_str("RTX5090"))])
+  debug_assert(match parse_one_sandbox(bad_gpu) { Err(m) => m.contains("gpu is one of Colab's"); Ok(_) => false }, "invalid colab gpu rejected")
+  let bad_kind = base_codec::json_obj([("name", base_codec::json_str("x")), ("kind", base_codec::json_str("aws")), ("target", base_codec::json_str("{name}.t@h"))])
+  debug_assert(match parse_one_sandbox(bad_kind) { Err(m) => m.contains("kind is \"colab\""); Ok(_) => false }, "invalid kind rejected")
+
+  // Usable vs workspace-filtered vs reapable Colab accounts.
+  let usable = usable_colab_profiles(cdir, colab_cfg)
+  debug_assert(usable.length() == 2 && field(usable[0].0, "id") == "c-ok" && field(usable[1].0, "id") == "c-withheld", "usable_colab_profiles excludes disabled/no-auth/non-colab")
+  let ads = colab_advertisements(cdir, colab_cfg, colab_cloud, fn(_ : String) -> base_codec::Json { base_codec::json_null() })
+  let home_ads = values(prop(ads, "ws-home"))
+  let joined_ads = values(prop(ads, "ws-joined"))
+  debug_assert(home_ads.length() == 1 && station_common::json_int_field(home_ads[0], "accounts") == Some(2), "ws-home sees c-ok + c-withheld")
+  debug_assert(joined_ads.length() == 1 && station_common::json_int_field(joined_ads[0], "accounts") == Some(1), "ws-joined filters out c-withheld")
+  match host_upkeep::plan_reap_colab(cdir, profs_arr, node_bin, assets + "/colab-sandbox.mjs") {
+    Some(argv) => {
+      debug_assert(argv.length() == 4 && argv[2] == "reap", "reap argv shape")
+      let reap_spec = match base_codec::json_parse(argv[3]) { Ok(j) => j; Err(_) => base_codec::json_null() }
+      let reap_accs = values(prop(reap_spec, "accounts"))
+      debug_assert(reap_accs.length() == 3, "reap keeps disabled + ok + withheld (3) and skips no-auth/other")
+      debug_assert(field(reap_accs[0], "id") == "c-disabled" && field(reap_accs[1], "id") == "c-ok" && field(reap_accs[2], "id") == "c-withheld", "reap account ids sorted like Node allColabAccounts")
+    }
+    None => panic("plan_reap_colab expected Some")
+  }
+
+  // Colab execution spec from production colab_command.
+  let colab_place = base_codec::json_obj([
+    ("sandbox", base_codec::json_str("colab-g4")),
+    ("session", base_codec::json_str("s1")),
+    ("workspace", base_codec::json_str("ws-joined")),
+    ("back", base_codec::json_arr([base_codec::json_str("out")])),
+  ])
+  match colab_command(cdir, assets, colab_place, "render", "/data/remote/w/src", [4750], "/data/jobs/exit/j.lost") {
+    Ok(cmd) => {
+      debug_assert(cmd.contains("colab-sandbox.mjs' 'run'"), "colab command invokes colab-sandbox.mjs run")
+      debug_assert(cmd.contains("\"gpu\":\"G4\"") && cmd.contains("\"chat\":\"s1\"") && cmd.contains("\"command\":\"render\""), "colab spec gpu/chat/command")
+      debug_assert(cmd.contains("\"cwd\":\"/data/remote/w/src\"") && cmd.contains("\"ports\":[4750]") && cmd.contains("\"lostFile\":\"/data/jobs/exit/j.lost\""), "colab spec cwd/ports/lostFile")
+      debug_assert(cmd.contains("\"back\":[\"out\"]") && cmd.contains("\"pool\":\"" + cdir + "/colab\""), "colab spec back/pool")
+      debug_assert(cmd.contains("\"id\":\"c-ok\"") && !cmd.contains("\"id\":\"c-withheld\""), "colab_command filters withheld account for ws-joined")
+    }
+    Err(e) => panic("colab_command failed: " + e)
+  }
+  // When cloud.json has non-null removed_at, default home workspace is ignored (matches launch.pion:456).
+  let removed_cloud = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-joined")),
+    ("removed_at", base_codec::json_int(1700000000)),
+  ])
+  let _ = station_sys::write_file_atomic(cdir + "/mesh/cloud.json", base_codec::json_stringify(removed_cloud).to_bytes(), 384)
+  let withheld_home_place = base_codec::json_obj([
+    ("sandbox", base_codec::json_str("colab-g4")),
+    ("session", base_codec::json_str("s1")),
+    ("back", base_codec::json_arr([])),
+  ])
+  match colab_command(cdir, assets, withheld_home_place, "render", "/data/remote/w/src", [4750], "/data/jobs/exit/j.lost") {
+    Ok(cmd) => debug_assert(cmd.contains("\"id\":\"c-ok\"") && cmd.contains("\"id\":\"c-withheld\""), "removed_at cloud.json ignores default home so ws-joined withheld does not trigger")
+    Err(e) => panic("colab_command with removed_at failed: " + e)
+  }
+  let _ = station_sys::unlink(cdir + "/homes/c-ok/" + station_drivers::COLAB_AUTH_FILE)
+  let _ = station_sys::unlink(cdir + "/homes/c-disabled/" + station_drivers::COLAB_AUTH_FILE)
+  let _ = station_sys::unlink(cdir + "/homes/c-withheld/" + station_drivers::COLAB_AUTH_FILE)
+  let _ = station_sys::unlink(cdir + "/homes/other/" + station_drivers::COLAB_AUTH_FILE)
+  let _ = station_sys::unlink(node_bin)
+  let _ = station_sys::unlink(assets + "/colab-sandbox.mjs")
+  let _ = station_sys::unlink(cdir + "/config.json")
+  let _ = station_sys::unlink(cdir + "/mesh/cloud.json")
+  for d in [
+    cdir + "/homes/c-ok", cdir + "/homes/c-disabled", cdir + "/homes/c-withheld", cdir + "/homes/c-no-auth",
+    cdir + "/homes/other", cdir + "/homes", cdir + "/mesh", assets,
+    cdir + "/app/node/bin", cdir + "/app/node", cdir + "/app", cdir,
+  ] { let _ = station_sys::rmdir(d) }
 }

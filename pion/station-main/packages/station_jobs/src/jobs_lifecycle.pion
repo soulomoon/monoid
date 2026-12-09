@@ -245,7 +245,7 @@ pub fn JobManager::relaunch(
       // Non-remote process gone without exit file (machine restarted): relaunch in persistent mode.
       job.pgid = None
       job.restarts = job.restarts + 1
-      match self.spawn_job_record(job, now_ms, false) {
+      match self.spawn_job_record(job, now_ms, false, restarted=true) {
         Ok(_) => {
           relaunched.push(job.id)
           self.tell_job(job, job_named(job) + " was started again after restart.")
@@ -254,6 +254,7 @@ pub fn JobManager::relaunch(
       }
     }
   }
+  self.load_screen_claims()
   JobRelaunchReport::{
     adopted: adopted,
     finished: finished,
@@ -457,6 +458,9 @@ pub fn JobManager::poll_followed(self : JobManager, now_ms : Int64) -> Array[Str
 /// Restarts any web-service jobs whose backoff pause has elapsed.
 /// On spawn failure, `next_restart_at` is cleared so it never spin-loops.
 pub fn JobManager::tick_restarts(self : JobManager, now_ms : Int64) -> Array[String] {
+  if self.fence_pending && !self.fence_resolved {
+    return []
+  }
   let restarted : Array[String] = []
   for i in 0..<self.job_ids.length() {
     match self.jobs.get(self.job_ids[i]) {
@@ -465,7 +469,7 @@ pub fn JobManager::tick_restarts(self : JobManager, now_ms : Int64) -> Array[Str
           Some(due) => {
             if now_ms >= due && !self.active_by_job.contains(job.id) && !self.followed_jobs.contains(job.id) {
               job.next_restart_at = None
-              match self.spawn_job_record(job, now_ms, false) {
+              match self.spawn_job_record(job, now_ms, false, restarted=true) {
                 Ok(_) => restarted.push(job.id)
                 Err(_) => ()
               }
@@ -586,6 +590,8 @@ fn exit_file_job_id(name : String) -> Option[String] {
   }
   if station_common::str_has_suffix(name, ".lost") {
     Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 5))
+  } else if station_common::str_has_suffix(name, ".scope") {
+    Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 6))
   } else if station_common::str_has_suffix(name, ".tmp") {
     Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 4))
   } else {
@@ -603,31 +609,39 @@ fn state_file_job_id(name : String) -> Option[String] {
   }
 }
 
-/// Rotates running job logs in place (`JOB_LOG_CAP`) and collects expired/orphan files in
-/// `jobs/logs/` (`.log`, `.log.1`, `.log.1.tmp`), `jobs/exit/` (`<id>`, `<id>.tmp`, `<id>.lost`),
-/// and `jobs/state/` (`<id>.json`, `<id>.json.tmp`).
-pub fn JobManager::upkeep(self : JobManager, now_ms : Int64) -> JobUpkeepResult {
+/// Batch size for `upkeep_with_ends` lookups (`station/src/jobs/jobs.ts` `COLLECT_BATCH_SIZE`).
+pub let COLLECT_BATCH_SIZE : Int = 500
+
+/// Pure off-actor log rotation + job file collection over a snapshot of running job IDs/logs.
+/// Queries `jobs_ends` in bounded `COLLECT_BATCH_SIZE` batches; any batch whose lookup fails
+/// (DB locked / reader closed) retains every file in that batch without deleting anything.
+pub fn upkeep_files_with_ends(
+  fs : FsPort,
+  jobs_dir : String,
+  running_ids : Array[String],
+  running_logs : Array[String],
+  now_ms : Int64,
+  jobs_ends : (Array[String]) -> Result[Map[String, (String, Option[Int64])], String],
+) -> JobUpkeepResult {
   let mut capped = 0
-  for i in 0..<self.job_ids.length() {
-    match self.jobs.get(self.job_ids[i]) {
-      Some(j) => {
-        if job_state_is_up(j.state) {
-          match rotate_in_place(self.fs, j.log_path, JOB_LOG_CAP) {
-            Ok(true) => capped = capped + 1
-            _ => ()
-          }
-        }
-      }
-      None => ()
+  for i in 0..<running_logs.length() {
+    match rotate_in_place(fs, running_logs[i], JOB_LOG_CAP) {
+      Ok(true) => capped = capped + 1
+      _ => ()
     }
   }
-  let collected_map : Map[String, Bool] = Map::new()
-  let collected : Array[String] = []
+  let up_set : Map[String, Bool] = Map::new()
+  for i in 0..<running_ids.length() {
+    up_set.set(running_ids[i], true)
+  }
+  let entries : Array[(String, String)] = []
+  let unique_ids : Array[String] = []
+  let seen_ids : Map[String, Bool] = Map::new()
   let subs : Array[(String, Int)] = [("logs", 0), ("exit", 1), ("state", 2)]
   for si in 0..<subs.length() {
     let (sub, kind) = subs[si]
-    let dir = nodepath::join(self.fs.sep, [self.jobs_dir, sub])
-    let names = match (self.fs.read_dir)(dir) {
+    let dir = nodepath::join(fs.sep, [jobs_dir, sub])
+    let names = match (fs.read_dir)(dir) {
       Some(ns) => ns
       None => continue
     }
@@ -644,35 +658,108 @@ pub fn JobManager::upkeep(self : JobManager, now_ms : Int64) -> JobUpkeepResult 
         Some(v) => if v.length() > 0 { v } else { continue }
         None => continue
       }
-      let full = nodepath::join(self.fs.sep, [dir, name])
-      let should_remove = match self.jobs.get(id) {
-        Some(j) => {
-          if job_state_is_up(j.state) {
-            false
-          } else {
-            match j.ended_at {
-              Some(ended) => now_ms - ended >= JOB_LOGS_KEPT_MS
-              None => false
-            }
+      if up_set.contains(id) {
+        continue
+      }
+      let full = nodepath::join(fs.sep, [dir, name])
+      entries.push((id, full))
+      if !seen_ids.contains(id) {
+        seen_ids.set(id, true)
+        unique_ids.push(id)
+      }
+    }
+  }
+  let known_ends : Map[String, (String, Option[Int64])] = Map::new()
+  let failed_ids : Map[String, Bool] = Map::new()
+  let mut offset = 0
+  while offset < unique_ids.length() {
+    let mut end = offset + COLLECT_BATCH_SIZE
+    if end > unique_ids.length() {
+      end = unique_ids.length()
+    }
+    let batch : Array[String] = []
+    for i in offset..<end {
+      batch.push(unique_ids[i])
+    }
+    match jobs_ends(batch) {
+      Ok(found) => {
+        for i in 0..<batch.length() {
+          let id = batch[i]
+          match found.get(id) {
+            Some(pair) => known_ends.set(id, pair)
+            None => ()
           }
         }
-        None => {
-          match (self.fs.lstat)(full) {
-            Some(st) => now_ms - st.mtime_ms >= JOB_FILES_ORPHAN_MS
+      }
+      Err(_) => {
+        for i in 0..<batch.length() {
+          failed_ids.set(batch[i], true)
+        }
+      }
+    }
+    offset = end
+  }
+  let collected_map : Map[String, Bool] = Map::new()
+  let collected : Array[String] = []
+  for i in 0..<entries.length() {
+    let (id, full) = entries[i]
+    if failed_ids.contains(id) {
+      continue
+    }
+    let should_remove = match known_ends.get(id) {
+      Some((state, ended_opt)) => {
+        if state == "running" || state == "queued" || state == "stopping" {
+          false
+        } else {
+          match ended_opt {
+            Some(ended) => now_ms - ended >= JOB_LOGS_KEPT_MS
             None => false
           }
         }
       }
-      if should_remove {
-        let _ = (self.fs.remove_file)(full)
-        if !collected_map.contains(id) {
-          collected_map.set(id, true)
-          collected.push(id)
+      None => {
+        match (fs.lstat)(full) {
+          Some(st) => now_ms - st.mtime_ms >= JOB_FILES_ORPHAN_MS
+          None => false
         }
+      }
+    }
+    if should_remove {
+      let _ = (fs.remove_file)(full)
+      if !collected_map.contains(id) {
+        collected_map.set(id, true)
+        collected.push(id)
       }
     }
   }
   JobUpkeepResult::{ capped: capped, collected: collected }
+}
+
+/// Rotates running job logs in place (`JOB_LOG_CAP`) and collects expired/orphan files using
+/// this manager's in-memory job catalog.
+pub fn JobManager::upkeep(self : JobManager, now_ms : Int64) -> JobUpkeepResult {
+  let running_ids : Array[String] = []
+  let running_logs : Array[String] = []
+  for i in 0..<self.job_ids.length() {
+    match self.jobs.get(self.job_ids[i]) {
+      Some(j) if job_state_is_up(j.state) => {
+        running_ids.push(j.id)
+        running_logs.push(j.log_path)
+      }
+      _ => ()
+    }
+  }
+  upkeep_files_with_ends(self.fs, self.jobs_dir, running_ids, running_logs, now_ms, fn(ids : Array[String]) -> Result[Map[String, (String, Option[Int64])], String] {
+    let out : Map[String, (String, Option[Int64])] = Map::new()
+    for i in 0..<ids.length() {
+      let id = ids[i]
+      match self.jobs.get(id) {
+        Some(j) => out.set(id, (job_state_to_store_str(j.state, j.port.is_some()), j.ended_at))
+        None => ()
+      }
+    }
+    Ok(out)
+  })
 }
 
 // ---------------------------------------------------------------------------

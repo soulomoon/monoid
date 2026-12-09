@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { harness } from "./harness.ts";
 import { releaseType, sharedRelease } from "../src/install.ts";
-import { VERSIONED, groupReads, latestDownload, parseRanges, serveRelease, upstreamRelease, type ReleaseBucket } from "../src/releases.ts";
+import { VERSIONED, cachedRelease, groupReads, latestDownload, parseRanges, serveRelease, upstreamRelease, type ReleaseBucket } from "../src/releases.ts";
 
 // The releases bucket's files at /releases/<file>: whole, or the ranges asked for (one, or many as
 // multipart/byteranges, as the desktop app's updater asks for what changed between two zips).
@@ -43,6 +43,13 @@ test("a release is served whole or by ranges, the versioned builds cached for go
     assert.equal(whole.headers.get("accept-ranges"), "bytes");
     assert.equal(whole.headers.get("cache-control"), "public, max-age=31536000, immutable");
     assert.deepEqual(new Uint8Array(await whole.arrayBuffer()), zip);
+    const head = await h.fetch(`/releases/${name}`, { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get("accept-ranges"), "bytes");
+    assert.equal(Number(head.headers.get("content-length")), zip.length);
+    assert.equal(head.headers.get("etag"), whole.headers.get("etag"));
+    assert.equal((await head.arrayBuffer()).byteLength, 0);
+    assert.equal((await h.fetch("/releases/desktop/stillfail-0.1.1199-arm64-mac.zip", { method: "HEAD" })).status, 404);
     const feed = await h.fetch("/releases/desktop/stillfail-mac.yml");
     assert.equal(feed.headers.get("cache-control"), "no-store");
     assert.equal(await feed.text(), "version: 0.1.1200\n");
@@ -333,6 +340,11 @@ test("/releases/latest/<app> goes to the app's latest build, as its updater's fe
     const mac = await h.fetch("/releases/latest/mac", { redirect: "manual" });
     assert.equal(mac.status, 302);
     assert.equal(new URL(mac.headers.get("location")!, "http://x").pathname, "/releases/desktop/stillfail-0.1.1200-arm64-mac.zip");
+    // When the Mac feed also publishes a DMG installer, /releases/latest/mac prefers it for first-time downloads.
+    await bucket.put("mac/latest.json", JSON.stringify({ versionCode: 1201, file: "desktop/stillfail-0.1.1201-arm64-mac.zip", dmg: "desktop/stillfail-0.1.1201-arm64-mac.dmg" }));
+    const macDmg = await h.fetch("/releases/latest/mac", { redirect: "manual" });
+    assert.equal(macDmg.status, 302);
+    assert.equal(new URL(macDmg.headers.get("location")!, "http://x").pathname, "/releases/desktop/stillfail-0.1.1201-arm64-mac.dmg");
     const android = await h.fetch("/releases/latest/android", { redirect: "manual" });
     assert.equal(new URL(android.headers.get("location")!, "http://x").pathname, "/releases/android/stillfail-1200.apk");
     assert.equal((await h.fetch("/releases/latest/windows", { redirect: "manual" })).status, 404);
@@ -494,5 +506,69 @@ test("upstreamRelease cancels unread response bodies on non-200/206/416 answers"
     assert.equal(cancelled, 3);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("natives/ archives are immutable and cached at the edge via cachedRelease", async () => {
+  const nativeFile = "natives/mesh-linux-x64-7979c3db5ac303694108e8a9.tar.gz";
+  assert.ok(VERSIONED.test(nativeFile));
+  const h = await harness();
+  try {
+    const bucket = (await h.mf.getR2Bucket("RELEASES", "api")) as unknown as { put(key: string, value: Uint8Array | string): Promise<unknown> };
+    await bucket.put(nativeFile, "native-bytes");
+    const got = await h.fetch(`/releases/${nativeFile}`);
+    assert.equal(got.status, 200);
+    assert.equal(got.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.equal(await got.text(), "native-bytes");
+
+    // Direct cachedRelease unit test with a mock Cache API
+    const store = new Map<string, Response>();
+    const prevCaches = (globalThis as { caches?: unknown }).caches;
+    let loads = 0;
+    const waited: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => void waited.push(p) };
+    (globalThis as { caches?: unknown }).caches = {
+      default: {
+        async match(req: Request) {
+          return store.get(req.url)?.clone();
+        },
+        async put(req: Request, res: Response) {
+          store.set(req.url, res.clone());
+        },
+      },
+    };
+    try {
+      const req = new Request(`https://app.monoid.build/releases/${nativeFile}`);
+      const r1 = await cachedRelease(req, ctx, nativeFile, async () => {
+        loads++;
+        return new Response("payload", { status: 200, headers: { "cache-control": "public, max-age=31536000, immutable" } });
+      });
+      await Promise.all(waited);
+      assert.equal(await r1.text(), "payload");
+      assert.equal(loads, 1);
+
+      const r2 = await cachedRelease(req, ctx, nativeFile, async () => {
+        loads++;
+        return new Response("fresh", { status: 200 });
+      });
+      assert.equal(await r2.text(), "payload");
+      assert.equal(loads, 1, "second GET served from edge cache");
+
+      // Mutable feeds bypass cache
+      const feedReq = new Request("https://app.monoid.build/releases/station.json");
+      await cachedRelease(feedReq, ctx, "station.json", async () => {
+        loads++;
+        return new Response("{}", { status: 200 });
+      });
+      await cachedRelease(feedReq, ctx, "station.json", async () => {
+        loads++;
+        return new Response("{}", { status: 200 });
+      });
+      assert.equal(loads, 3, "mutable feed never cached");
+    } finally {
+      (globalThis as { caches?: unknown }).caches = prevCaches;
+    }
+  } finally {
+    await h.close();
   }
 });

@@ -24,6 +24,7 @@ import { PREF_SHAPES } from "./prefs.ts";
 import { USAGE_SHAPES } from "./usage.ts";
 import { HISTORY_SHAPES } from "./history.ts";
 import { PROJECT_SHAPES } from "./projects.ts";
+import { PLUGIN_SHAPES } from "./plugins.ts";
 
 export { LISTED_CHAT } from "./chat.ts";
 
@@ -44,12 +45,14 @@ export const SHAPES: Record<string, Shape> = {
   ...USAGE_SHAPES,
   ...HISTORY_SHAPES,
   ...PROJECT_SHAPES,
+  ...PLUGIN_SHAPES,
 };
 
 /// Each topic's shape: what present.ts conforms its value to before it goes out (topics with none go as they are).
 export const TOPIC_SHAPES: Record<string, Ty> = {
   chats: "ChatsView",
   chatRow: { opt: "ChatItem" },
+  chatWatch: "ChatWatch",
   chatSearch: "ChatSearchView",
   search: "SearchView",
   chat: "ChatView",
@@ -89,10 +92,12 @@ export const TOPIC_SHAPES: Record<string, Ty> = {
   imageNear: "ImageNear",
   agentCard: "AgentCardView",
   stationNet: { opt: "StationNet" },
+  hub: { opt: "HubView" },
   stationDiag: { opt: "StationDiag" },
   longJobs: "LongJobsView",
   profiles: "ProfilesView",
   profilesOverview: "ProfilesOverviewView",
+  modelCache: "ModelCacheView",
   profile: { opt: "WorkspaceProfile" },
   usage: "UsageView",
   usageWorkload: "UsageWorkloadView",
@@ -125,6 +130,7 @@ export const TOPIC_SHAPES: Record<string, Ty> = {
   workspaceWays: "WorkspaceWaysView",
   lock: "LockView",
   lockDraft: "LockDraftView",
+  lockLive: "bool",
   lockPrompts: "LockPromptsView",
   vaults: "VaultsView",
   vaultItems: "VaultItemsView",
@@ -142,4 +148,6 @@ export const TOPIC_SHAPES: Record<string, Ty> = {
   adbCard: "AdbCard",
   rigs: "RigsView",
   devices: "DevicesView",
+  plugins: "PluginsView",
+  plugin: { opt: "PluginView" },
 };

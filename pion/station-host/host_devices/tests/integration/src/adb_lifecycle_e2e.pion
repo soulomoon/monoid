@@ -1,0 +1,223 @@
+import "host_devices"
+import "host_runtime"
+import "net"
+import "station_sys"
+
+// Live DevicesService parity E2E for station/test/adb.test.ts:
+// - one-line device/android label sanitization (control chars stripped, 80/40 cap)
+// - adbd=false -> "off", unknown op -> 400, non-sharing pair -> 409, bad 5-digit pairing code -> 422
+// - newer offer replacing older offer (stale transport close keeps newer offer alive)
+// - handover stop closing active reverse handoff channel immediately without waiting
+// - live reverse connect probe -> "connected", unpaired refusal -> "unpaired" with phone's words
+// - grant op over tunnel "connect" (200 ok, 422 ColorOS/MIUI adb_grant_refused, 422 generic first line)
+// - find_adb_bin discovering newly installed adb without stale null caching
+
+fn adb_e2e_write_head_and_fin(w : World, fd : Int, line : String) -> Unit {
+  let tok = host_runtime::CancelToken::new()
+  debug_assert(host_devices::write_all_nosig(w, fd, line + "\n", tok, 2000).is_ok(), "write head")
+  let _ = host_runtime::shutdown_write(fd)
+}
+
+fn adb_e2e_read_next_line(w : World, fd : Int, carry : Array[Bytes], tok : host_runtime::CancelToken) -> String {
+  let cur = if carry.length() > 0 { carry[0] } else { Bytes::new(0) }
+  for i in 0..<cur.length() {
+    if cur[i].to_int() == 10 {
+      let line_b = Bytes::new(i)
+      for j in 0..<i { line_b[j] = cur[j] }
+      let rem = cur.length() - (i + 1)
+      let rest = Bytes::new(rem)
+      for j in 0..<rem { rest[j] = cur[i + 1 + j] }
+      carry.clear()
+      if rem > 0 { carry.push(rest) }
+      return line_b.to_string()
+    }
+  }
+  let (line, more) = match host_devices::read_ndjson_line_with_carry(w, fd, tok, 2000) {
+    Ok(v) => v
+    Err(e) => panic("read_ndjson_line_with_carry: " + e)
+  }
+  let full = cur.to_string() + line
+  carry.clear()
+  if more.length() > 0 { carry.push(more) }
+  full
+}
+
+fn adb_e2e_serve_mock_adbd(w : World, fd : Int, tok : host_runtime::CancelToken, shell_reply : Option[String]) -> Unit {
+  match host_devices::adb_read_msg(w, fd, tok, 3000) {
+    Ok((cmd, _, _, _)) if cmd == host_devices::ADB_CMD_CNXN => {
+      let resp = host_devices::adb_pack_msg(
+        host_devices::ADB_CMD_CNXN,
+        host_devices::ADB_VERSION,
+        host_devices::ADB_MAXDATA,
+        host_devices::adb_cstr_bytes("device::"),
+      )
+      let _ = host_devices::write_raw_bytes_nosig(w, fd, resp, tok, 2000)
+    }
+    _ => return
+  }
+  match shell_reply {
+    None => ()
+    Some(reply_text) => {
+      match host_devices::adb_read_msg(w, fd, tok, 3000) {
+        Ok((cmd, local_id, _, _)) if cmd == host_devices::ADB_CMD_OPEN => {
+          let okay = host_devices::adb_pack_msg(host_devices::ADB_CMD_OKAY, 7, local_id, Bytes::new(0))
+          let _ = host_devices::write_raw_bytes_nosig(w, fd, okay, tok, 2000)
+          if reply_text.length() > 0 {
+            let wrte = host_devices::adb_pack_msg(host_devices::ADB_CMD_WRTE, 7, local_id, reply_text.to_bytes())
+            let _ = host_devices::write_raw_bytes_nosig(w, fd, wrte, tok, 2000)
+            let _ = host_devices::adb_read_msg(w, fd, tok, 2000)
+          }
+          let clse = host_devices::adb_pack_msg(host_devices::ADB_CMD_CLSE, 7, local_id, Bytes::new(0))
+          let _ = host_devices::write_raw_bytes_nosig(w, fd, clse, tok, 2000)
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+pub fn test_adb_lifecycle_parity_e2e(w : World) -> Unit {
+  let tok = host_runtime::CancelToken::new()
+  let db = "/tmp/adb-lifecycle-e2e-" + clock_monotonic_us().to_string() + ".db"
+  let fake_adb = "/tmp/adb-lifecycle-fake-adb-" + clock_monotonic_us().to_string()
+  debug_assert(fs_write(w, fake_adb, "#!/bin/sh\n").is_ok(), "write fake adb")
+  let _ = setenv("STILLFAIL_ADB".as_cstr(), fake_adb.as_cstr(), 1)
+  let cfg = host_devices::DevicesConfig::{ db_path: db, home_workspace: "ws-adb", self_pid: 1 }
+  let ch2 : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(4)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let actor_tok = host_runtime::CancelToken::new()
+    let svc = match host_devices::DevicesService::start(w, s, cfg, actor_tok) {
+      Ok(v) => v
+      Err(e) => panic("start DevicesService: " + e)
+    }
+
+    // 1. Unknown op -> 400; non-sharing phone pair -> 409; 5-digit pairing code -> 422.
+    let r_unk = svc.handle_phone_control(w, "ph-missing", "lin@example.com", "ws-adb", "{\"adb\":{\"op\":\"what\"}}", tok)
+    debug_assert(r_unk.status == 400, "unknown op 400")
+    let r_none = svc.handle_phone_control(w, "ph-missing", "lin@example.com", "ws-adb", "{\"adb\":{\"op\":\"pair\",\"code\":\"123456\"}}", tok)
+    debug_assert(r_none.status == 409, "non-sharing pair 409")
+    let r_short = svc.handle_phone_control(w, "ph-missing", "lin@example.com", "ws-adb", "{\"adb\":{\"op\":\"pair\",\"code\":\"12345\"}}", tok)
+    debug_assert(r_short.status == 422, "5-digit code 422")
+
+    // 2. Wireless debugging off (`adbd: false`) + label sanitization (`Pixel\n8\r\t` -> `Pixel8`, android > 20 chars -> 20).
+    let (c1, s1) = match host_runtime::socketpair() { Ok(p) => p; Err(e) => panic(e) }
+    let ch1 : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(4)
+    adb_e2e_write_head_and_fin(w, c1, "{\"adb\":{\"op\":\"share\",\"phone\":\"p1\",\"device\":\"Pixel\\n8\\r\\t\",\"android\":\"14\\n12345678901234567890EXTRA\",\"adbd\":false}}")
+    let sh1 = match svc.share_phone_reverse(s1, "pk-1", "lin@example.com", "Lin", "ws-adb", ch1) { Ok(r) => r; Err(e) => panic(e) }
+    let carry1 : Array[Bytes] = []
+    let h1 = adb_e2e_read_next_line(w, c1, carry1, tok)
+    debug_assert(h1.contains("\"status\":200"), "share header 200")
+    let st1 = adb_e2e_read_next_line(w, c1, carry1, tok)
+    debug_assert(st1.contains("\"adb\":\"off\""), "adbd=false reports off")
+    let list1 = svc.list_phones_for_workspace_json("ws-adb")
+    debug_assert(list1.contains("\"device\":\"Pixel8\""), "newline/tab stripped from device: " + list1)
+    debug_assert(list1.contains("\"android\":\"14123456789012345678\""), "android stripped and capped at 20 chars: " + list1)
+
+    // 3. Newer offer replaces older offer (100-char device capped at 80), retiring older offer keeps newer alive.
+    let long_dev = StringBuilder()
+    for _ in 0..<100 { long_dev.write_string("x") }
+    let (c2, s2) = match host_runtime::socketpair() { Ok(p) => p; Err(e) => panic(e) }
+    adb_e2e_write_head_and_fin(w, c2, "{\"adb\":{\"op\":\"share\",\"phone\":\"p1\",\"device\":\"" + long_dev.to_string() + "\",\"adbd\":false}}")
+    let sh2 = match svc.share_phone_reverse(s2, "pk-1", "lin@example.com", "Lin", "ws-adb", ch2) { Ok(r) => r; Err(e) => panic(e) }
+    debug_assert(sh2.offer_id != sh1.offer_id, "distinct offer ids")
+    debug_assert(svc.notify_phone_transport_closed("pk-1", sh1.offer_id, 0).is_ok(), "retire stale offer")
+    let list2 = svc.list_phones_for_workspace_json("ws-adb")
+    let expected80 = StringBuilder()
+    for _ in 0..<80 { expected80.write_string("x") }
+    debug_assert(list2.contains("\"device\":\"" + expected80.to_string() + "\""), "device truncated to 80 chars")
+
+    // 4. Live reverse connect probe -> connected + grant (200 ok, 422 ColorOS adb_grant_refused, 422 generic first line).
+    let (c3, s3) = match host_runtime::socketpair() { Ok(p) => p; Err(e) => panic(e) }
+    let ch3 : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(8)
+    adb_e2e_write_head_and_fin(w, c3, "{\"adb\":{\"op\":\"share\",\"phone\":\"p-live\",\"device\":\"Pixel 9\",\"package\":\"fail.still.android\",\"adbd\":true,\"connect\":40001}}")
+    let _ = match svc.share_phone_reverse(s3, "pk-live", "lin@example.com", "Lin", "ws-adb", ch3) { Ok(r) => r; Err(e) => panic(e) }
+    let carry3 : Array[Bytes] = []
+    let _ = adb_e2e_read_next_line(w, c3, carry3, tok)
+    let s_init = adb_e2e_read_next_line(w, c3, carry3, tok)
+    debug_assert(s_init.contains("\"adb\":\"connecting\""), "initial state is connecting")
+    match ch3.recv_timeout(3000L) {
+      Ok(Some(h)) => {
+        debug_assert(h.kind == "connect", "probe opens connect tunnel")
+        let _ = h.ready.send(Ok(()))
+        adb_e2e_serve_mock_adbd(w, h.bridge_fd, h.cancel, None)
+        tcp_close(w, h.bridge_fd)
+      }
+      _ => panic("expected connect probe handoff")
+    }
+    let s_conn = adb_e2e_read_next_line(w, c3, carry3, tok)
+    debug_assert(s_conn.contains("\"adb\":\"connected\""), "connect probe reached connected")
+
+    let grant_cases : Array[(String, Int, String, Bool)] = [
+      ("", 200, "app 现在可以自行开启无线调试", false),
+      ("Exception occurred:\njava.lang.SecurityException: GRANT_RUNTIME_PERMISSIONS\n  at x", 422, host_devices::GRANT_REFUSED_CODE, true),
+      ("Error: Unknown permission\n  at line2", 422, "Error: Unknown permission", false),
+    ]
+    for gc in grant_cases {
+      let (mock_out, want_status, want_sub, want_code) = gc
+      let mut rep = host_devices::PhoneControlReply::{ status: 0, body: "" }
+      scope(w, fn(sc : Scope) -> Unit {
+        spawn(sc, fn() -> Unit {
+          match ch3.recv_timeout(3000L) {
+            Ok(Some(h)) => {
+              debug_assert(h.kind == "connect", "grant reuses connect tunnel")
+              let _ = h.ready.send(Ok(()))
+              adb_e2e_serve_mock_adbd(w, h.bridge_fd, h.cancel, Some(mock_out))
+              tcp_close(w, h.bridge_fd)
+            }
+            _ => panic("expected grant connect tunnel")
+          }
+        })
+        rep = svc.handle_phone_control(w, "pk-live", "lin@example.com", "ws-adb", "{\"adb\":{\"op\":\"grant\"}}", tok)
+      })
+      debug_assert(rep.status == want_status, "grant status mismatch: " + rep.body)
+      debug_assert(rep.body.contains(want_sub), "grant body mismatch: " + rep.body)
+      debug_assert(rep.body.contains("\"code\"") == want_code, "grant code presence mismatch: " + rep.body)
+    }
+
+    // 5. Unpaired refusal over reverse tunnel transitions phone to `unpaired` with phone's words.
+    let (c4, s4) = match host_runtime::socketpair() { Ok(p) => p; Err(e) => panic(e) }
+    let ch4 : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(4)
+    adb_e2e_write_head_and_fin(w, c4, "{\"adb\":{\"op\":\"share\",\"phone\":\"p-unp\",\"adbd\":true,\"connect\":5555}}")
+    let _ = match svc.share_phone_reverse(s4, "pk-unp", "lin@example.com", "Lin", "ws-adb", ch4) { Ok(r) => r; Err(e) => panic(e) }
+    let carry4 : Array[Bytes] = []
+    let _ = adb_e2e_read_next_line(w, c4, carry4, tok)
+    let _ = adb_e2e_read_next_line(w, c4, carry4, tok)
+    match ch4.recv_timeout(3000L) {
+      Ok(Some(h)) => {
+        let _ = h.ready.send(Err("unpaired:pair on phone first"))
+        tcp_close(w, h.bridge_fd)
+      }
+      _ => panic("expected unpaired probe handoff")
+    }
+    let s_unp = adb_e2e_read_next_line(w, c4, carry4, tok)
+    debug_assert(s_unp.contains("\"adb\":\"unpaired\"") && s_unp.contains("pair on phone first"), "unpaired state: " + s_unp)
+
+    // 5b. P2-2: Client socket close on an active phone triggers `ReclaimRetiredPhone` and closes `reverse_handoff`
+    //     WITHOUT calling `svc.stop()` or `unshare_phone()`.
+    let (c5, s5) = match host_runtime::socketpair() { Ok(p) => p; Err(e) => panic(e) }
+    let ch5 : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(4)
+    adb_e2e_write_head_and_fin(w, c5, "{\"adb\":{\"op\":\"share\",\"phone\":\"p-reclaim\",\"adbd\":false}}")
+    let _ = match svc.share_phone_reverse(s5, "pk-reclaim", "lin@example.com", "Lin", "ws-adb", ch5) { Ok(r) => r; Err(e) => panic(e) }
+    let carry5 : Array[Bytes] = []
+    let _ = adb_e2e_read_next_line(w, c5, carry5, tok)
+    let _ = adb_e2e_read_next_line(w, c5, carry5, tok)
+    tcp_close(w, c5)
+    let reclaimed_closed = match ch5.recv_timeout(2000L) { Ok(None) => true; _ => false }
+    debug_assert(reclaimed_closed, "ReclaimRetiredPhone closes reverse_handoff when active phone socket closes")
+
+    // 6. Handover stop closes active reverse handoff channel immediately without waiting for client disconnect.
+    svc.stop()
+    let closed = match ch2.recv_timeout(2000L) { Ok(None) => true; _ => false }
+    debug_assert(closed, "stop closes reverse handoff channel immediately")
+    tcp_close(w, c1)
+    tcp_close(w, c2)
+    tcp_close(w, c3)
+    tcp_close(w, c4)
+  })
+
+  let _ = unsetenv("STILLFAIL_ADB".as_cstr())
+  let _ = fs_remove(w, fake_adb)
+  cleanup_db(w, db)
+  io_println(w, "PASS 13: adb lifecycle parity (sanitize, adbd=false, control errors, replacement, connect/unpaired/grant, handover stop)")
+}

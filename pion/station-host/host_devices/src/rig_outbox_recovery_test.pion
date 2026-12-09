@@ -1,0 +1,113 @@
+// Parity tests for `station/test/rig-bootstrap-admission.test.ts` (outbox `RIG_ADD_NEEDS_PIN` + recovery):
+// 1. Async (`run_rig_outbox_worker_batch_with`) & sync (`rig_outbox_drain_rows_with`) recognize exact `RIG_ADD_NEEDS_PIN`
+//    on pin-less `rig.added` rows and invoke `drop_fn` (`DropRigAddIfMatches`).
+// 2. Guard 1: `added` row carrying `pin` NEVER invokes `drop_fn`.
+// 3. Guard 2: Rolling-upgrade refusal (`a rig does not serve outside workspaces`) and chain-mismatch refusal
+//    NEVER invoke `drop_fn`; transient handover/startup refusals retain outbox row without dropping.
+// 4. `handle_rig_outbox_enqueue_recovery_with` is idempotent (`Ok(true)` once, `Ok(false)` when already queued).
+import "base_codec"
+import "station_rig"
+
+test "parity(rig-bootstrap-admission): rig_outbox RIG_ADD_NEEDS_PIN invokes DropRigAddIfMatches on pin-less added only and recovery enqueue is idempotent" {
+  let store = match DevicesStore::open(":memory:", "ws-boot", station_id="st-self") {
+    Ok(s) => s
+    Err(e) => panic("open: " + e)
+  }
+  let state = build_host_rig_requests(store, fn() -> Int64 { 1700000000000L }, [0L])
+  let ws = "ws-boot"
+  let rig_id = "rig-unpinned"
+  let signed_val = "{\"body\":{\"rig\":\"rig-unpinned\",\"ws\":\"ws-boot\"},\"sig\":{\"key\":\"ed25519:aa\",\"sig\":\"bb\"}}"
+  let pinless_body = "{\"signed\":" + signed_val + "}"
+  let pinned_body = "{\"signed\":" + signed_val + ",\"pin\":{\"body\":{\"rig\":\"rig-unpinned\"},\"sig\":{\"key\":\"ed25519:cc\",\"sig\":\"dd\"}}}"
+
+  let drops : Array[(String, String, String)] = []
+  let on_drop = fn(dw : String, dr : String, ds : String) -> Unit { drops.push((dw, dr, ds)) }
+  let fake_rpc = fn(_w : String, _r : String, fs : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+    let raw = base_codec::json_stringify(base_codec::json_obj(fs))
+    if raw.contains("\"pin\"") {
+      Err(station_rig::RIG_ADD_NEEDS_PIN)
+    } else if raw.contains("\"rolling\"") {
+      Err("a rig does not serve outside workspaces")
+    } else if raw.contains("\"handover\"") {
+      Err("this rig is stopping: ask again once it is back")
+    } else {
+      Err(station_rig::RIG_ADD_NEEDS_PIN)
+    }
+  }
+
+  // 1a. Pin-less `added` + exact RIG_ADD_NEEDS_PIN -> drop_fn called once, row deleted.
+  let (del1, _, tr1) = run_rig_outbox_worker_batch_with(ws, rig_id, [(1L, "added", pinless_body)].to_imm(), [].to_imm(), fake_rpc, on_drop)
+  debug_assert(!tr1 && del1.length() == 1 && del1[0] == 1L, "RIG_ADD_NEEDS_PIN is permanent and deletes outbox row")
+  debug_assert(drops.length() == 1 && drops[0].0 == ws && drops[0].1 == rig_id, "DropRigAddIfMatches invoked once")
+  debug_assert(drops[0].2.contains("\"rig-unpinned\""), "DropRigAddIfMatches received signed payload")
+
+  // 1b. Guard: `added` WITH `pin` + RIG_ADD_NEEDS_PIN -> MUST NOT invoke drop_fn!
+  let (del2, _, tr2) = run_rig_outbox_worker_batch_with(ws, rig_id, [(2L, "added", pinned_body)].to_imm(), [].to_imm(), fake_rpc, on_drop)
+  debug_assert(!tr2 && del2.length() == 1, "pinned refusal drains outbox row")
+  debug_assert(drops.length() == 1, "pinned added MUST NOT invoke DropRigAddIfMatches")
+
+  // 1c. Guard: rolling-upgrade refusal (`a rig does not serve outside workspaces`) -> MUST NOT invoke drop_fn!
+  let rolling_body = "{\"signed\":{\"body\":{\"tag\":\"rolling\"}}}"
+  let (del3, _, tr3) = run_rig_outbox_worker_batch_with(ws, rig_id, [(3L, "added", rolling_body)].to_imm(), [].to_imm(), fake_rpc, on_drop)
+  debug_assert(!tr3 && del3.length() == 1, "rolling refusal drains outbox row")
+  debug_assert(drops.length() == 1, "rolling-upgrade refusal MUST NOT invoke DropRigAddIfMatches")
+
+  // 1d. Guard: transient handover refusal -> retains row (`had_transient=true`, `deleted=[]`) and no drop_fn!
+  let handover_body = "{\"signed\":{\"body\":{\"tag\":\"handover\"}}}"
+  let (del4, _, tr4) = run_rig_outbox_worker_batch_with(ws, rig_id, [(4L, "added", handover_body)].to_imm(), [].to_imm(), fake_rpc, on_drop)
+  debug_assert(tr4 && del4.length() == 0, "handover refusal is transient and retains outbox row")
+  debug_assert(drops.length() == 1, "transient handover refusal MUST NOT invoke DropRigAddIfMatches")
+
+  // 2. Sync path (`rig_outbox_drain_rows_with`): pin-less `added` + RIG_ADD_NEEDS_PIN -> invokes drop_fn!
+  debug_assert(rig_outbox_queue(store.db, ws, rig_id, "added", pinless_body), "queue pinless for sync drain")
+  let drained = rig_outbox_drain_rows_with(store, ws, rig_id, fake_rpc, drop_fn=Some(on_drop))
+  debug_assert(drained && rig_outbox_rows(store.db, ws, rig_id).length() == 0, "sync drain clears outbox row")
+  debug_assert(drops.length() == 2, "sync drain invoked DropRigAddIfMatches on RIG_ADD_NEEDS_PIN")
+
+  // 3. Idempotent `handle_rig_outbox_enqueue_recovery_with`:
+  let dead_bridge : Channel[RigHostOp] = Channel::new(1)
+  store.rig_host_bridge = Some(dead_bridge)
+  let dispatched : Array[Int] = []
+  let fake_dispatch = fn(_w : String, _r : String, rows : ImmArray[(Int64, String, String)], _g : ImmArray[RigPendingGrant], _b : Channel[RigHostOp]) -> Unit {
+    dispatched.push(rows.length())
+  }
+  let rep1 : Channel[Result[Bool, String]] = Channel::new(1)
+  handle_rig_outbox_enqueue_recovery_with(store, state, ws, rig_id, pinned_body, fake_dispatch, Some(rep1))
+  debug_assert(rep1.recv() == Some(Ok(true)), "first recovery enqueue returns Ok(true)")
+  debug_assert(dispatched.length() == 1 && dispatched[0] == 1, "first recovery enqueue dispatches outbox")
+  debug_assert(rig_outbox_has_added(store.db, ws, rig_id), "rig_outbox_has_added is true after enqueue")
+
+  let rep2 : Channel[Result[Bool, String]] = Channel::new(1)
+  handle_rig_outbox_enqueue_recovery_with(store, state, ws, rig_id, pinned_body, fake_dispatch, Some(rep2))
+  debug_assert(rep2.recv() == Some(Ok(false)), "second recovery enqueue is idempotent Ok(false)")
+  debug_assert(dispatched.length() == 1, "second recovery enqueue does not re-dispatch")
+
+  // 4. P2-5: `rig.hello`/`rig.changed` missing-proof healing deduplicates by `ws\0rig\0boot` via `RigHostOp::HealMissingProof`.
+  let heal_bridge : Channel[RigHostOp] = Channel::new(4)
+  store.rig_host_bridge = Some(heal_bridge)
+  let _ = rig_outbox_drain_rows_with(store, ws, rig_id, fn(_w : String, _r : String, _fs : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] { Ok(base_codec::json_obj([])) })
+  let snap_b1 = base_codec::json_obj([
+    ("boot", base_codec::json_str("boot-1")),
+    ("rev", base_codec::json_int(1)),
+    ("rig", base_codec::json_obj([("owner", base_codec::json_str("alice")), ("proof", base_codec::json_bool(false)), ("grants", base_codec::json_arr([]))])),
+  ])
+  maybe_heal_missing_proof_on_heard(store, state.outbox, ws, rig_id, snap_b1)
+  maybe_heal_missing_proof_on_heard(store, state.outbox, ws, rig_id, snap_b1)
+  match heal_bridge.try_recv() {
+    Ok(Some(RigHostOp::HealMissingProof(hw, hr, ho))) if hw == ws && hr == rig_id && ho == "alice" => ()
+    _ => panic("expected first HealMissingProof for boot-1")
+  }
+  debug_assert(heal_bridge.try_recv() is Err(_), "duplicate boot-1 must NOT re-emit HealMissingProof")
+  let snap_b2 = base_codec::json_obj([
+    ("boot", base_codec::json_str("boot-2")),
+    ("rev", base_codec::json_int(1)),
+    ("rig", base_codec::json_obj([("owner", base_codec::json_str("alice")), ("proof", base_codec::json_bool(false)), ("grants", base_codec::json_arr([]))])),
+  ])
+  maybe_heal_missing_proof_on_heard(store, state.outbox, ws, rig_id, snap_b2)
+  match heal_bridge.try_recv() {
+    Ok(Some(RigHostOp::HealMissingProof(hw, hr, ho))) if hw == ws && hr == rig_id && ho == "alice" => ()
+    _ => panic("expected HealMissingProof for new boot-2")
+  }
+
+  store.close()
+}

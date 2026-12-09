@@ -199,6 +199,12 @@ pub fn acquire_lock(data: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// Gives the lock back now. Closing the file alone does not: a child started meanwhile keeps a copy of the
+/// descriptor, and with it the lock, until its own `exec`, and the next instance would find the lock held.
+pub fn release_lock(file: File) {
+    let _ = file.unlock();
+}
+
 /// Acquires `<data>/rescue/rescue.lock`, retrying up to `max_wait` on contention
 /// (used during self-relaunch handover on Windows where the old process spawns the new one before exiting).
 pub fn acquire_lock_with_wait(data: &Path, max_wait: std::time::Duration) -> io::Result<Option<File>> {
@@ -271,7 +277,7 @@ mod tests {
         assert!(l1.is_some());
         let l2 = acquire_lock(&data).unwrap();
         assert!(l2.is_none());
-        drop(l1);
+        release_lock(l1.unwrap());
         let l3 = acquire_lock(&data).unwrap();
         assert!(l3.is_some());
         let _ = fs::remove_dir_all(&data);

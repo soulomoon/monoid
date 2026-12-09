@@ -21,305 +21,18 @@ fn fail(w : World, msg : String) -> Int {
   1
 }
 
-// ── 1. End-to-End Duplex Terminal Test: 403 Read-Only + 400ms Async PTY Push + Idle Cancel ──
-
-fn test_terminal_duplex_async_and_cancel(w : World, base : String) -> Result[Unit, String] {
-  let mut err_msg : Option[String] = None
-  let _ = host_connects::with_connects(w, base + "/actor", "", fn(h : host_connects::ConnectsHandle) -> Unit {
-    h.register_channel("sl-actor", connects_proto::ConnectKind::Slack, true, "xoxb-actor", "")
-    debug_assert(h.apply_socket_event("sl-actor", host_connects::SocketEvent::Opened("U_ACT")), "opened")
-    debug_assert(!h.apply_socket_event("sl-actor", host_connects::SocketEvent::AuthFailed("invalid_auth")), "invalid_auth")
-
-    let listener = tcp_listen(w, "127.0.0.1", 0)
-    if listener < 0 { err_msg = Some("tcp_listen failed"); return }
-    let port = tcp_local_port(w, listener)
-
-    // (A) Read-only trusted TerminalViewer MUST be rejected immediately with 403
-    scope(w, fn(s : Scope) -> Unit {
-      let ro_tok = host_runtime::CancelToken::new()
-      let h_ro = h.clone()
-      spawn(s, fn() -> Unit {
-        let srv_fd = tcp_accept(w, listener)
-        if srv_fd >= 0 {
-          let ro_viewer = host_connects::TerminalViewer::{ name: "bob", email: "bob@example.com", workspace: "ws-1", read_only: true }
-          let _ = (move h_ro).serve_terminal_duplex(w, srv_fd, ro_viewer, "/bin/sh", ro_tok, 2000)
-          tcp_close(w, srv_fd)
-        }
-      })
-      let fd_ro = tcp_connect(w, "127.0.0.1", port)
-      if fd_ro < 0 { err_msg = Some("connect ro failed"); return }
-      let ro_resp = tcp_read(w, fd_ro, 4096)
-      tcp_close(w, fd_ro)
-      if !ro_resp.contains("403") {
-        err_msg = Some("expected 403 for read-only viewer, got: " + ro_resp)
-      }
-    })
-    if err_msg.is_some() { tcp_close(w, listener); return }
-
-    // (B) Writable viewer sends `sleep 0.4; printf '%s%s\n' ASYNC _MARK\n` (echo does NOT contain
-    // contiguous `ASYNC_MARK`) and sends ZERO further bytes while reading for 2s -> MUST receive ASYNC_MARK!
-    scope(w, fn(s : Scope) -> Unit {
-      let rw_tok = host_runtime::CancelToken::new()
-      let h_rw = h.clone()
-      spawn(s, fn() -> Unit {
-        let srv_fd = tcp_accept(w, listener)
-        if srv_fd >= 0 {
-          let rw_viewer = host_connects::TerminalViewer::{ name: "alice", email: "alice@example.com", workspace: "ws-1", read_only: false }
-          let _ = (move h_rw).serve_terminal_duplex(w, srv_fd, rw_viewer, "/bin/sh", rw_tok, 3000)
-          tcp_close(w, srv_fd)
-        }
-      })
-      let fd_rw = tcp_connect(w, "127.0.0.1", port)
-      if fd_rw < 0 { err_msg = Some("connect rw failed"); host_runtime::cancel(rw_tok); return }
-      let head = terminals_proto::TerminalHead::{
-        terminal: terminals_proto::TerminalHeadInner::{
-          cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: Some("/tmp"), chat: None,
-        },
-      }
-      let _ = tcp_write(w, fd_rw, head.to_json() + "\n")
-      let _ = tcp_set_nonblock(w, fd_rw, true)
-
-      let cli_tok = host_runtime::CancelToken::new()
-      let cli_opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, cli_tok)
-      let cli_reactor = match cli_opened {
-        Ok(r) => r
-        Err(_) => { tcp_close(w, fd_rw); host_runtime::cancel(rw_tok); return }
-      }
-      if !cli_reactor.add(w, fd_rw, 1, net::EV_READ) {
-        err_msg = Some("cli_reactor.add failed")
-        cli_reactor.close(w)
-        tcp_close(w, fd_rw)
-        host_runtime::cancel(rw_tok)
-        return
-      }
-      let mut rx = ""
-      let mut saw_200 = false
-      let mut saw_80 = false
-      let mut saw_120 = false
-      let mut saw_async = false
-      let mut sent_cmd = false
-      let mut rounds = 0
-      while rounds < 25 && (!saw_120 || !saw_async) {
-        rounds = rounds + 1
-        let batch = match cli_reactor.wait(w, 150) {
-          Ok(xs) => xs
-          Err(_) => break
-        }
-        for ev in batch {
-          match ev {
-            host_runtime::Ready::Source(_, _) => {
-              let sb = StringBuilder()
-              let n = tcp_read_nb(w, fd_rw, sb, 16384)
-              if n > 0 { rx = rx + sb.to_string() }
-            }
-            _ => ()
-          }
-        }
-        if !saw_200 {
-          let nl = rx.index_of("\n")
-          if nl >= 0 {
-            let line = rx.slice(0, nl)
-            rx = rx.slice(nl + 1, rx.length())
-            saw_200 = line.contains("\"status\":200")
-          }
-        }
-        if saw_200 {
-          while true {
-            match host_connects::decode_terminal_frame(rx) {
-              Ok(Some((kind, payload, rest))) => {
-                rx = rest
-                if kind == host_connects::TERM_KIND_STATE {
-                  if payload.contains("\"cols\":80") { saw_80 = true }
-                  if payload.contains("\"cols\":120") { saw_120 = true }
-                } else if kind == host_connects::TERM_KIND_OUT {
-                  if payload.contains("ASYNC_MARK") { saw_async = true }
-                }
-              }
-              _ => break
-            }
-          }
-        }
-        if saw_80 && !sent_cmd {
-          sent_cmd = true
-          let rsz = terminals_proto::TerminalSize::{ cols: 120, rows: 40 }
-          let payload = host_connects::encode_terminal_frame(host_connects::TERM_KIND_RESIZE, rsz.to_json()) +
-          host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "sleep 0.4; printf '%s%s\\n' ASYNC _MARK\n")
-          let _ = tcp_write(w, fd_rw, payload)
-        }
-      }
-      cli_reactor.close(w)
-      tcp_close(w, fd_rw)
-      host_runtime::cancel(rw_tok)
-      if !saw_200 || !saw_80 || !saw_120 || !saw_async {
-        err_msg = Some("async PTY duplex failed: 200=" + saw_200.to_string() + " s80=" + saw_80.to_string() + " s120=" + saw_120.to_string() + " async=" + saw_async.to_string())
-      }
-    })
-    if err_msg.is_some() { tcp_close(w, listener); return }
-
-    // (C) Idle client connects and sends ZERO bytes -> cancel() MUST exit serve_terminal_duplex immediately!
-    let idle_exited_ok = AtomicInt::new(0)
-    scope(w, fn(s : Scope) -> Unit {
-      let idle_tok = host_runtime::CancelToken::new()
-      let accepted : Channel[Bool] = Channel::new(1)
-      let h_idle = h.clone()
-      spawn(s, fn() -> Unit {
-        let srv_fd = tcp_accept(w, listener)
-        let _ = accepted.send(srv_fd >= 0)
-        if srv_fd >= 0 {
-          let rw_viewer = host_connects::TerminalViewer::{ name: "alice", email: "alice@example.com", workspace: "ws-1", read_only: false }
-          let res = (move h_idle).serve_terminal_duplex(w, srv_fd, rw_viewer, "/bin/sh", idle_tok, 10000)
-          if res.is_ok() { idle_exited_ok.store(1) }
-          tcp_close(w, srv_fd)
-        }
-      })
-      let fd_idle = tcp_connect(w, "127.0.0.1", port)
-      if fd_idle < 0 { err_msg = Some("connect idle failed"); host_runtime::cancel(idle_tok); return }
-      let _ = accepted.recv()
-      host_runtime::cancel(idle_tok)
-      tcp_close(w, fd_idle)
-    })
-    if idle_exited_ok.load() != 1 {
-      err_msg = Some("idle client did not exit cleanly on cancel")
+fn run_e2e_step(w : World, label : String, res : Result[Unit, String]) -> Result[Unit, String] {
+  match res {
+    Ok(_) => {
+      io_println(w, "PASS: " + label)
+      Ok(())
     }
-
-    tcp_close(w, listener)
-  })
-  match err_msg { Some(m) => Err(m); None => Ok(()) }
-}
-
-// ── 2. Farview FV_STATE_DIR Env Var + URL Pass-through + Real host.json Port ──
-
-fn test_farview_env_fv_state_dir(w : World, base : String) -> Result[Unit, String] {
-  let script_path = base + "/fake_farview.sh"
-  let url_record = base + "/captured_url.txt"
-  // Reads $FV_STATE_DIR directly from environment (matching Farview release 29078d90)!
-  let script = "#!/bin/sh\n" +
-  "URL=\"$3\"\n" +
-  "if [ \"$URL\" != 'about:blank' ]; then printf '%s' \"$URL\" > \"" + url_record + "\"; fi\n" +
-  "if [ -z \"$FV_STATE_DIR\" ]; then exit 2; fi\n" +
-  "printf '{\"pid\":%d,\"port\":24566,\"agent\":24567,\"frame\":24568}' \"$$\" > \"$FV_STATE_DIR/host.json\"\n" +
-  "exec sleep 60\n"
-  if fs_write(w, script_path, script).is_err() { return Err("write fake_farview.sh failed") }
-  if fs_write(w, base + "/agent.exe", "fixture").is_err() { return Err("write Farview agent fixture failed") }
-  let _ = chmod(script_path.as_cstr(), 493)
-  let mgr = host_connects::BrowserManager::new(base + "/fv", script_path, None)
-  let mut err_msg : Option[String] = None
-  scope(w, fn(s : Scope) -> Unit {
-    match mgr.handle_browser_tool(w, s, browser_proto::BrowserToolRequest::{
-      session: "chat:c-alpha",
-      action: "open",
-      tab: None,
-      url: Some("https://example.org/login"),
-      engine: Some(browser_proto::BrowserEngine::Farview),
-    }) {
-      Ok(opened) => {
-        if !opened.ok || !opened.running || opened.tabs.length() != 2 || opened.tabs[1].agent_port != 24567 {
-          err_msg = Some("expected published agent_port 24567")
-        }
-      }
-      Err(e) => { err_msg = Some("farview start failed: " + e) }
-    }
-    let _ = mgr.handle_browser_tool(w, s, browser_proto::BrowserToolRequest::{
-      session: "chat:c-alpha", action: "stop", tab: None, url: None, engine: None,
-    })
-  })
-  match err_msg { Some(e) => return Err(e); None => () }
-  let captured = fs_read(w, url_record).unwrap_or("")
-  if captured != "https://example.org/login" {
-    return Err("farview did not receive requested URL, got: " + captured)
+    Err(e) => Err(e)
   }
-  Ok(())
 }
 
-// ── 3. Injected SignInCardSink + Full DriveCaller Grant Pass-through via ConnectsActor ──
-
-fn test_signin_sink_and_drive_grant(w : World, base : String) -> Result[Unit, String] {
-  let posted_cnt = AtomicInt::new(0)
-  let withdrawn_cnt = AtomicInt::new(0)
-  let grant_root = base + "/grant_root"
-  if !fs_mkdir_p(w, grant_root + "/allowed") || !fs_mkdir_p(w, grant_root + "/denied") {
-    return Err("mkdir grant dirs failed")
-  }
-  let _ = fs_write(w, grant_root + "/allowed/ok.txt", "OK")
-  let _ = fs_write(w, grant_root + "/denied/no.txt", "NO")
-  let mut err_msg : Option[String] = None
-  let _ = host_connects::with_connects_with_sink(
-    w,
-    base + "/sink_actor",
-    "",
-    fn() -> Option[host_connects::SignInCardSink] {
-      Some(host_connects::SignInCardSink::{
-        post_card: fn(c : signin_proto::SignInCardState) -> Result[String, String] {
-          let _ = posted_cnt.fetch_add(1)
-          Ok("real-ts-" + c.id)
-        },
-        withdraw_card: fn(_ts : String, _c : signin_proto::SignInCardState) -> Result[Unit, String] {
-          let _ = withdrawn_cnt.fetch_add(1)
-          Ok(())
-        },
-      })
-    },
-    fn(h : host_connects::ConnectsHandle) -> Unit {
-      // sign_in create + cancel must hit real injected callbacks
-      let c1 = h.handle_sign_in(signin_proto::SignInRequest::{
-        session: "chat:c-1", site: "github.com", reason: Some("ci"), tab: None,
-        again: None, reask: None, done: None, stuck: None, cancel: None, name: None, about: None,
-      })
-      let c2 = h.handle_sign_in(signin_proto::SignInRequest::{
-        session: "chat:c-1", site: "github.com", reason: None, tab: None,
-        again: None, reask: None, done: None, stuck: None, cancel: Some(true), name: None, about: None,
-      })
-      if c1.is_err() || c2.is_err() || posted_cnt.load() != 1 || withdrawn_cnt.load() != 1 {
-        err_msg = Some("injected sign_in sink not invoked")
-        return
-      }
-      // Drive full grant pass-through via ConnectsHandle
-      if h.register_drive_root("r1", grant_root, true).is_err() {
-        err_msg = Some("register_drive_root failed")
-        return
-      }
-      let grant = host_connects::DriveCaller::grant("r1", "allowed", false)
-      let ok_read = h.drive_part(drive_io_proto::DrivePartRequest::{
-        root: "r1", path: "allowed/ok.txt", offset: 0L, length: Some(16), data_base64: None, create: None, truncate: None,
-      }, grant)
-      let bad_prefix = h.drive_part(drive_io_proto::DrivePartRequest::{
-        root: "r1", path: "denied/no.txt", offset: 0L, length: Some(16), data_base64: None, create: None, truncate: None,
-      }, grant)
-      let bad_release = h.drive_release(drive_io_proto::DriveReleaseRequest::{
-        root: "r1", path: "allowed", names: ["ok.txt"],
-      }, grant)
-      if ok_read.is_err() || bad_prefix.is_ok() || bad_release.is_ok() {
-        err_msg = Some("actor DriveCaller grant enforcement failed")
-      }
-    },
-  )
-  match err_msg { Some(e) => Err(e); None => Ok(()) }
-}
-
-// ── 4. Drive Real inotify Watch ──
-
-fn test_drive_inotify_watch(w : World, base : String) -> Result[Unit, String] {
-  let watch_dir = base + "/watch"
-  if !fs_mkdir_p(w, watch_dir) { return Err("mkdir watch_dir failed") }
-  let tok = host_runtime::CancelToken::new()
-  let ev_ch : Channel[drive_io_proto::DriveWatchEvent] = Channel::new(8)
-  let ready : Channel[Bool] = Channel::new(1)
-  let mut got_event = false
-  scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit {
-      let _ = host_connects::watch_drive_dir(w, watch_dir, tok, ev_ch, ready, 2000)
-    })
-    if ready.recv() == Some(true) {
-      let _ = fs_write(w, watch_dir + "/created.txt", "ping")
-      match ev_ch.recv() {
-        Some(ev) => { if ev.changed && ev.seq >= 1L { got_event = true } }
-        None => ()
-      }
-    }
-    host_runtime::cancel(tok)
-  })
-  if got_event { Ok(()) } else { Err("inotify did not fire") }
-}
+// Duplex terminal E2E test lives in `terminal_duplex_e2e.pion`.
+// Farview, SignInCardSink, and Drive inotify E2E tests live in `farview_signin_drive_e2e.pion`.
 
 // ── 4b. Terminal Dual-Workspace Isolation + 512 KiB Slow-Reader Backpressure Zero-Drop ──
 
@@ -695,12 +408,133 @@ pub fn main(w : World) -> Int {
   }
   if args.length() >= 2 && args[1] == "--screen-stream" {
     match test_screen_stream_release_parity(w) {
-      Ok(_) => { io_println(w, "PASS: screen_stream_release_parity"); return 0 }
+      Ok(_) => io_println(w, "PASS: screen_stream_release_parity")
+      Err(e) => return fail(w, e)
+    }
+    match test_screen_curtain_handed_while_watching(w) {
+      Ok(_) => io_println(w, "PASS: screen_curtain_handed_while_watching")
+      Err(e) => return fail(w, e)
+    }
+    match test_screen_curtain_down_before_first_round(w) {
+      Ok(_) => { io_println(w, "PASS: screen_curtain_down_before_first_round"); return 0 }
       Err(e) => return fail(w, e)
     }
   }
-  let base = "/tmp/host_connects_int_" + getpid().to_string() + "_" + clock_monotonic_us().to_string()
+  let base = station_sys::tmpdir() + "/host_connects_int_" + getpid().to_string() + "_" + clock_monotonic_us().to_string()
   if !fs_mkdir_p(w, base) { return fail(w, "mkdir base") }
+  if args.length() >= 2 && args[1] == "--platform-places-perms" {
+    if let Err(e) = test_platform_places_perms_e2e(w, base) { return fail(w, e) }
+    io_println(w, "PASS: platform_places_perms_e2e")
+    return 0
+  }
+  if args.length() >= 2 && args[1] == "--agy-version-probe" {
+    if let Err(e) = test_agy_version_probe_deadline(w, base) { return fail(w, e) }
+    io_println(w, "PASS: agy_version_probe_deadline")
+    return 0
+  }
+  if args.length() >= 2 && args[1] == "--agy-proxy" {
+    if let Err(e) = test_agy_proxy_e2e(w, base) { return fail(w, e) }
+    io_println(w, "PASS: agy_proxy_e2e")
+    return 0
+  }
+  if args.length() >= 2 && args[1] == "--group-parity" {
+    if let Err(e) = test_group_connect_parity_e2e(w, base) { return fail(w, e) }
+    io_println(w, "PASS: group_connect_parity_e2e")
+    return 0
+  }
+  if args.length() >= 2 && args[1] == "--connect-fence" {
+    if let Err(e) = test_connect_fence_foreground_and_coalesce_e2e(w, base) { return fail(w, e) }
+    io_println(w, "PASS: connect_fence_foreground_and_coalesce_e2e")
+    return 0
+  }
+  if args.length() >= 2 && args[1] == "--comma-ws" {
+    match test_comma_ws_inflight_and_surface_scope(w, base) {
+      Ok(_) => { io_println(w, "PASS: comma_ws_inflight_and_surface_scope"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--search-job-bg" {
+    match test_search_job_bg_start_with_gate(w, base) {
+      Ok(_) => { io_println(w, "PASS: search_job_bg_start_with_gate"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--wave8-track3" {
+    match test_win_native_screen_frames_exit_release_coords(w, base) {
+      Ok(_) => { io_println(w, "PASS: win_native_screen_frames_exit_release_coords"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--wave11-vault" {
+    match test_wave11_signin_interleaved_waitpool_e2e(w, base) {
+      Ok(_) => io_println(w, "PASS: wave11_signin_interleaved_waitpool_e2e")
+      Err(e) => return fail(w, e)
+    }
+    match test_wave11_signin_slack_external_http_e2e(w, base) {
+      Ok(_) => { io_println(w, "PASS: wave11_signin_slack_external_http_e2e"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--colab-closed-key" {
+    match test_colab_closed_key_e2e(w, base) {
+      Ok(_) => { io_println(w, "PASS: colab_closed_key_e2e"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 { if let Some(rc) = run_q_parity_flag(w, base, args[1]) { return rc } }
+  if args.length() >= 2 && args[1] == "--jobs-actor" {
+    match test_jobs_actor_e2e(w, base) {
+      Ok(_) => { io_println(w, "PASS: jobs_actor_e2e"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--win-cancel" {
+    match test_win_frames_cancel_blocked_write(w) {
+      Ok(_) => { io_println(w, "PASS: win_frames_cancel_blocked_write"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--wave7" {
+    match test_wave7_slack_subscription_apps_and_routes(w, base) {
+      Ok(_) => { io_println(w, "PASS: wave7_slack_subscription_apps_and_routes"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--wave7b" {
+    let base = "/tmp/host-connects-w7b-" + getpid().to_string()
+    let _ = fs_mkdir_p(w, base)
+    match test_wave7b_cc_feishu_failover_e2e(w, base) {
+      Ok(_) => { io_println(w, "PASS: wave7b_cc_feishu_failover_e2e"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--r2-parity" {
+    match test_group_connect_parity_e2e(w, base) {
+      Ok(_) => io_println(w, "PASS: group_connect_parity_e2e")
+      Err(e) => return fail(w, e)
+    }
+    match test_r2_parity_e2e_all(w, base) {
+      Ok(_) => { io_println(w, "PASS: r2_parity_e2e_all"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  if args.length() >= 2 && args[1] == "--wave10b" {
+    match test_wave10b_r_all(w, base) {
+      Ok(_) => { io_println(w, "PASS: wave10b_r_all"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  match run_tail_e2e_flag(w, base, args) { Some(rc) => return rc; None => () }
+  if args.length() >= 2 && args[1] == "--linux-desktop-media" {
+    if let Err(e) = run_e2e_step(w, "linux_desktop_media_e2e_all", test_linux_desktop_media_e2e_all(w, base)) {
+      return fail(w, e)
+    }
+    return 0
+  }
+  if args.length() >= 2 && args[1] == "--tail-only" {
+    return run_tail_e2e_suite(w, base)
+  }
+  let core_only = args.length() >= 2 && args[1] == "--core-only"
   let hub_only = args.length() >= 2 && args[1] == "--terminal-hub"
   let shares_only = args.length() >= 2 && args[1] == "--shares"
   if !hub_only {
@@ -768,9 +602,63 @@ pub fn main(w : World) -> Int {
     Ok(_) => io_println(w, "PASS: machine_sessions_concurrency")
     Err(e) => return fail(w, e)
   }
+  match test_agy_version_probe_deadline(w, base) {
+    Ok(_) => io_println(w, "PASS: agy_version_probe_deadline")
+    Err(e) => return fail(w, e)
+  }
+  match test_agy_proxy_e2e(w, base) {
+    Ok(_) => io_println(w, "PASS: agy_proxy_e2e")
+    Err(e) => return fail(w, e)
+  }
   match test_screen_stream_release_parity(w) {
     Ok(_) => io_println(w, "PASS: screen_stream_release_parity")
     Err(e) => return fail(w, e)
   }
-  0
+  match test_screen_curtain_handed_while_watching(w) {
+    Ok(_) => io_println(w, "PASS: screen_curtain_handed_while_watching")
+    Err(e) => return fail(w, e)
+  }
+  match test_screen_curtain_down_before_first_round(w) {
+    Ok(_) => io_println(w, "PASS: screen_curtain_down_before_first_round")
+    Err(e) => return fail(w, e)
+  }
+  match test_win_frames_cancel_blocked_write(w) {
+    Ok(_) => io_println(w, "PASS: win_frames_cancel_blocked_write")
+    Err(e) => return fail(w, e)
+  }
+  match test_feishu_api_files_e2e(w, base) {
+    Ok(_) => io_println(w, "PASS: feishu_api_files_e2e")
+    Err(e) => return fail(w, e)
+  }
+  match test_comma_ws_inflight_and_surface_scope(w, base) {
+    Ok(_) => io_println(w, "PASS: comma_ws_inflight_and_surface_scope")
+    Err(e) => return fail(w, e)
+  }
+  match test_search_job_bg_start_with_gate(w, base) {
+    Ok(_) => io_println(w, "PASS: search_job_bg_start_with_gate")
+    Err(e) => return fail(w, e)
+  }
+  match test_jobs_actor_e2e(w, base) {
+    Ok(_) => io_println(w, "PASS: jobs_actor_e2e")
+    Err(e) => return fail(w, e)
+  }
+  match test_wave7_slack_subscription_apps_and_routes(w, base) {
+    Ok(_) => io_println(w, "PASS: wave7_slack_subscription_apps_and_routes")
+    Err(e) => return fail(w, e)
+  }
+  match test_wave7b_cc_feishu_failover_e2e(w, base) {
+    Ok(_) => io_println(w, "PASS: wave7b_cc_feishu_failover_e2e")
+    Err(e) => return fail(w, e)
+  }
+  if let Err(e) = run_e2e_step(w, "group_connect_parity_e2e", test_group_connect_parity_e2e(w, base)) { return fail(w, e) }
+  if let Err(e) = run_e2e_step(w, "r2_parity_e2e_all", test_r2_parity_e2e_all(w, base)) { return fail(w, e) }
+  if let Err(e) = run_e2e_step(w, "agent_env_connect_proxy_e2e", test_agent_env_connect_proxy_e2e(w)) { return fail(w, e) }
+  if let Err(e) = run_e2e_step(w, "win_native_screen_frames_exit_release_coords", test_win_native_screen_frames_exit_release_coords(w, base)) { return fail(w, e) }
+  if let Err(e) = run_e2e_step(w, "wave11_signin_interleaved_waitpool_e2e", test_wave11_signin_interleaved_waitpool_e2e(w, base)) { return fail(w, e) }
+  if let Err(e) = run_e2e_step(w, "wave11_signin_slack_external_http_e2e", test_wave11_signin_slack_external_http_e2e(w, base)) { return fail(w, e) }
+  if let Err(e) = run_e2e_step(w, "colab_closed_key_e2e", test_colab_closed_key_e2e(w, base)) { return fail(w, e) }
+  if let Err(e) = run_e2e_step(w, "connect_fence_foreground_and_coalesce_e2e", test_connect_fence_foreground_and_coalesce_e2e(w, base)) { return fail(w, e) }
+  if core_only { return 0 }
+  if let Err(e) = run_e2e_step(w, "linux_desktop_media_e2e_all", test_linux_desktop_media_e2e_all(w, base)) { return fail(w, e) }
+  run_tail_e2e_suite(w, base)
 }

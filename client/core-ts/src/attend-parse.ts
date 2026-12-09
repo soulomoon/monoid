@@ -10,8 +10,10 @@ import { isObject } from "./util.ts";
 export type ChatOf = { station: string; thread: number | null; session: string | null; end: boolean; endSeq: number | null; seen: number | null };
 
 /// What a UI said: each field given changes, the rest stays. `chat` undefined: not said; null: shows none. `newChat`: the
-/// workspace whose new chat it shows now (what that workspace goes back to).
-export type FocusCall = { visible: boolean | null; focused: boolean | null; chat: ChatOf | null | undefined; left: ChatOf | null; workspace: string | null; newChat: string | null };
+/// workspace whose new chat it shows now (what that workspace goes back to). `window`: which of the UI's windows says it
+/// (one app, one link, many windows: each its own focus; 0 where not said, a UI of one window). `closed`: that window
+/// went away (its focus let go of alone, the UI's other windows as they were).
+export type FocusCall = { visible: boolean | null; focused: boolean | null; chat: ChatOf | null | undefined; left: ChatOf | null; workspace: string | null; newChat: string | null; window: number; closed: boolean };
 
 export type AttendCall =
   | { kind: "focus"; focus: FocusCall }
@@ -49,11 +51,13 @@ export function parseAttend(name: string, params: unknown): AttendCall | null {
         ["left", "value", "opt"],
         ["workspace", "string", "opt"],
         ["newChat", "string", "opt"],
+        ["window", "u32", "opt"],
+        ["closed", "bool", "opt"],
       ]);
       const given = isObject(p) && "chat" in p;
       const chat = !given ? undefined : f.chat === null ? null : chatOf(f.chat);
       const left = f.left === null ? null : chatOf(f.left);
-      return { kind: "focus", focus: { visible: f.visible as boolean | null, focused: f.focused as boolean | null, chat, left, workspace: f.workspace as string | null, newChat: f.newChat as string | null } };
+      return { kind: "focus", focus: { visible: f.visible as boolean | null, focused: f.focused as boolean | null, chat, left, workspace: f.workspace as string | null, newChat: f.newChat as string | null, window: (f.window as number | null) ?? 0, closed: f.closed === true } };
     }
     case "notify.set": {
       const f = read(p, [

@@ -1,0 +1,169 @@
+// Production `--builder search --db <db> --data <dir> [--sep <sep>]` event loop and stdin dispatcher,
+// extracted from `history_search.pion`.
+
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "locate"
+import "sql_db"
+
+fn dispatch_search_line(
+  line : String,
+  data : String,
+  sep : String,
+  client : builders_core::ShellClient,
+  cancelled : Map[String, Bool],
+  active : Array[ActiveQuery],
+) -> Unit {
+  if line.length() == 0 || host_shim::has_lone_surrogate(line) {
+    return
+  }
+  let told = match sql_db::parse_json(line) {
+    Ok(j) => j
+    Err(_) => return
+  }
+  let id = match builders_core::json_get_last(told, "id") {
+    Some(v) => v
+    None => return
+  }
+  let key = sql_db::stringify_json(id)
+  match builders_core::json_get_last(told, "type") {
+    Some(base_codec::Json::Str("cancel")) => {
+      cancelled.set(key, true)
+    }
+    Some(base_codec::Json::Str("query")) => {
+      let query_str = match builders_core::json_get_last(told, "query") {
+        Some(base_codec::Json::Str(q)) => q
+        _ => ""
+      }
+      let words = terms(query_str)
+      if words.length() == 0 {
+        cancelled.remove(key)
+        let _ = client.say_line("{\"id\":" + key + ",\"groups\":[]}")
+        return
+      }
+      active.push(ActiveQuery::new(id, data, sep, told, words))
+    }
+    _ => ()
+  }
+}
+
+/// Real scheduler stdin-EOF cleanup entrypoint shared by `run_search` and unit tests:
+/// closes every active query's open handles and drains the active queue in place.
+fn dispatch_eof[T](active : Array[T], cleanup_one : (T) -> Unit) -> Unit {
+  for i in 0..<active.length() {
+    cleanup_one(active[i])
+  }
+  while active.length() > 0 {
+    let _ = active.pop()
+  }
+}
+
+/// Production `--builder search --db <db> --data <data> [--sep <sep>]` entrypoint.
+pub fn run_search(db_path : String, data : String, sep : String) -> Int {
+  let shell_dir = builders_core::beside(db_path, "shell")
+  if !host_shim::start(shell_dir, true) {
+    let _ = host_shim::write_stderr_line("the shell did not start")
+    return 1
+  }
+  let db = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => {
+      let _ = host_shim::write_stderr_line(e.message)
+      host_shim::stop()
+      return 1
+    }
+  }
+  let queue = builders_core::LineQueue::new()
+  let client = builders_core::ShellClient::from_queue(queue)
+  let finder = locate::Finder::new(client, sep)
+  let cancelled : Map[String, Bool] = Map::new()
+  let mut active : Array[ActiveQuery] = []
+
+  while true {
+    if active.length() == 0 {
+      match queue.pop_line() {
+        Some(line) => dispatch_search_line(line, data, sep, client, cancelled, active)
+        None => {
+          if queue.stdin_eof {
+            break
+          }
+          match host_shim::wait((-1).to_int64()) {
+            Some(host_shim::HostEvent::StdinData(chunk)) => queue.enqueue_chunk(chunk)
+            Some(host_shim::HostEvent::StdinEof) => queue.stdin_eof = true
+            _ => ()
+          }
+          let mut drained = 1
+          while drained < MAX_STDIN_DRAIN {
+            match host_shim::wait(0.to_int64()) {
+              None => break
+              Some(host_shim::HostEvent::StdinData(chunk)) => queue.enqueue_chunk(chunk)
+              Some(host_shim::HostEvent::StdinEof) => queue.stdin_eof = true
+              Some(_) => ()
+            }
+            drained = drained + 1
+          }
+          while true {
+            match queue.pop_line() {
+              Some(line) => dispatch_search_line(line, data, sep, client, cancelled, active)
+              None => break
+            }
+          }
+          if queue.stdin_eof && active.length() == 0 {
+            break
+          }
+        }
+      }
+    } else {
+      let mut drained = 0
+      while drained < MAX_STDIN_DRAIN {
+        match host_shim::wait(0.to_int64()) {
+          None => break
+          Some(host_shim::HostEvent::StdinData(chunk)) => queue.enqueue_chunk(chunk)
+          Some(host_shim::HostEvent::StdinEof) => queue.stdin_eof = true
+          Some(_) => ()
+        }
+        drained = drained + 1
+      }
+      while true {
+        match queue.pop_line() {
+          Some(line) => dispatch_search_line(line, data, sep, client, cancelled, active)
+          None => break
+        }
+      }
+      if queue.stdin_eof {
+        dispatch_eof(active, fn(q : ActiveQuery) -> Unit { q.cleanup(client) })
+        break
+      }
+    }
+
+    if active.length() > 0 {
+      let q = active[0]
+      let next_active : Array[ActiveQuery] = []
+      for i in 1..<active.length() {
+        next_active.push(active[i])
+      }
+      active = next_active
+      match q.step(db, client, finder, cancelled) {
+        QueryStepResult::Yielded => active.push(q)
+        QueryStepResult::Done(groups_json) => {
+          q.cleanup(client)
+          cancelled.remove(q.key)
+          let _ = client.say_line("{\"id\":" + q.id_json + ",\"groups\":" + groups_json + "}")
+        }
+        QueryStepResult::Failed(err_msg) => {
+          q.cleanup(client)
+          cancelled.remove(q.key)
+          let _ = client.say_line(
+            "{\"id\":" + q.id_json + ",\"error\":" + sql_db::stringify_json(base_codec::json_str(err_msg)) + "}",
+          )
+        }
+      }
+    }
+  }
+
+  dispatch_eof(active, fn(q : ActiveQuery) -> Unit { q.cleanup(client) })
+  db.close()
+  host_shim::stop()
+  0
+}

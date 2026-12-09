@@ -1,0 +1,423 @@
+import "host_runtime"
+import "station_sys"
+
+fn cold_policy_tmp(tag : String) -> String {
+  let base = station_sys::tmpdir() + "/sf-cold-pol-" + tag + "-" + station_sys::random_hex(6).unwrap_or("0")
+  debug_assert(station_sys::mkdir_p(base), "mkdir_p " + base)
+  real(base).unwrap_or(base)
+}
+
+fn cold_policy_rm_rf(path : String) -> Unit {
+  match station_sys::read_dir(path) {
+    Some(names) => {
+      for name in names {
+        let child = path + "/" + name
+        match lstat_fields(child) {
+          Some(f) if f[0] == "dir" => cold_policy_rm_rf(child)
+          _ => { let _ = station_sys::unlink(child) }
+        }
+      }
+      let _ = station_sys::rmdir(path)
+    }
+    None => { let _ = station_sys::unlink(path) }
+  }
+}
+
+test "parity(cold-hub): incomplete walk skips compression when freed == 0 and re-measures when freed > 0" {
+  let root = cold_policy_tmp("incomplete")
+  let t = host_runtime::CancelToken::new()
+  let retries : Map[String, BusyRetryEntry] = Map::new()
+
+  // Case 1: incomplete walk with freed == 0 -> skip compression, pack transcript, write cold.
+  let room1 = root + "/sessions/s-inc0"
+  let ws1 = room1 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws1), "mkdir ws1")
+  let _ = fs_write_atomic_bytes(ws1 + "/keep.txt", "keep".to_bytes())
+  let mut pack_calls = 0
+  let mut hist_calls = 0
+  let mut remeasure_calls = 0
+  let r1 = pack_archived_room_with(
+    t, retries, "s-inc0", 1000L, 2000L, 604800000L, 65536L, room1, ws1, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: false }) },
+    fn() { remeasure_calls += 1; Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { pack_calls += 1; Ok(()) },
+    fn() { hist_calls += 1; Ok(()) },
+  )
+  debug_assert(r1.is_ok(), "incomplete freed==0 succeeds")
+  debug_assert(pack_calls == 0 && remeasure_calls == 0 && hist_calls == 1, "freed==0 skips re-measure & tar pack, still packs history")
+  debug_assert(stat(room1 + "/cold").kind == 2, "cold written on incomplete freed==0")
+
+  // Case 2: incomplete walk with freed > 0 and secondary re-measure fits limit -> compresses!
+  let room2 = root + "/sessions/s-inc-fit"
+  let ws2 = room2 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws2), "mkdir ws2")
+  let r2 = pack_archived_room_with(
+    t, retries, "s-inc-fit", 1000L, 2000L, 604800000L, 32768L, room2, ws2, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 8192L, freed: 120000L, complete: false }) },
+    fn() { remeasure_calls += 1; Ok(ColdReMeasure::{ bytes: 4096L, complete: true }) },
+    fn() { pack_calls += 1; Ok(()) },
+    fn() { hist_calls += 1; Ok(()) },
+  )
+  debug_assert(r2.is_ok(), "incomplete freed>0 fitting limit succeeds")
+  debug_assert(remeasure_calls == 1 && pack_calls == 1 && hist_calls == 2, "secondary re-measure allowed compression")
+  debug_assert(stat(room2 + "/cold").kind == 2, "cold written")
+
+  // Case 3: incomplete walk with freed > 0 and secondary re-measure still > limit -> skips compression, writes cold!
+  let room3 = root + "/sessions/s-inc-big"
+  let ws3 = room3 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws3), "mkdir ws3")
+  let r3 = pack_archived_room_with(
+    t, retries, "s-inc-big", 1000L, 2000L, 604800000L, 2048L, room3, ws3, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 1024L, freed: 127000L, complete: false }) },
+    fn() { remeasure_calls += 1; Ok(ColdReMeasure::{ bytes: 65536L, complete: true }) },
+    fn() { pack_calls += 1; Ok(()) },
+    fn() { hist_calls += 1; Ok(()) },
+  )
+  debug_assert(r3.is_ok(), "incomplete freed>0 oversize succeeds")
+  debug_assert(remeasure_calls == 2 && pack_calls == 1 && hist_calls == 3, "secondary re-measure skipped tar pack")
+  debug_assert(stat(room3 + "/cold").kind == 2, "cold written")
+
+  cold_policy_rm_rf(root)
+}
+
+test "parity(cold-hub): multi-attempt locked-workspace busy backoff, expiry margin, non-lock failure, and growth past limit" {
+  let root = cold_policy_tmp("busy")
+  let t = host_runtime::CancelToken::new()
+  let day = 86400000L
+  let archived_at = 1000000L
+  let archived_ms = 7L * day
+
+  // 1. Busy backoff progression across WORKSPACE_BUSY_BACKOFF_MS until exhaustion marks cold unpacked.
+  let cad = ArchiveCadence::new(0L)
+  let room1 = root + "/sessions/s-busy"
+  let ws1 = room1 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws1), "mkdir ws1")
+  let mut now = archived_at
+  let mut tries = 0
+  let mut hist = 0
+  for i in 0..<WORKSPACE_BUSY_BACKOFF_MS.length() {
+    let wait = WORKSPACE_BUSY_BACKOFF_MS[i]
+    debug_assert(!cad.busy_retry_waiting("s-busy", now), "ready before attempt " + i.to_string())
+    let res = pack_archived_room_with(
+      t, cad.busy_retries, "s-busy", archived_at, now, archived_ms, 65536L, room1, ws1, false,
+      fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+      fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+      fn() { tries += 1; Err("busy: cannot retire the workspace") },
+      fn() { hist += 1; Ok(()) },
+    )
+    debug_assert(res.is_ok(), "busy attempt returns Ok")
+    debug_assert(stat(room1 + "/cold").kind == 0, "no cold mark while waits remain")
+    debug_assert(cad.busy_retry_waiting("s-busy", now + wait - 1L), "still waiting 1ms before backoff end")
+    now += wait
+    debug_assert(!cad.busy_retry_waiting("s-busy", now), "ready once backoff elapses")
+  }
+  // Final attempt after all waits spent -> marks cold unpacked!
+  let final_res = pack_archived_room_with(
+    t, cad.busy_retries, "s-busy", archived_at, now, archived_ms, 65536L, room1, ws1, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { tries += 1; Err("busy: cannot retire the workspace") },
+    fn() { hist += 1; Ok(()) },
+  )
+  debug_assert(final_res.is_ok(), "final busy attempt succeeds")
+  debug_assert(tries == WORKSPACE_BUSY_BACKOFF_MS.length() + 1 && hist == WORKSPACE_BUSY_BACKOFF_MS.length() + 1, "all backoff attempts + transcripts ran")
+  debug_assert(stat(room1 + "/cold").kind == 2, "exhausted busy waits mark cold unpacked")
+  debug_assert(!cad.busy_retry_waiting("s-busy", now), "retry entry cleared once marked cold")
+
+  // 2. Near expiry margin (within BUSY_RETRY_EXPIRY_MARGIN_MS of archived_at + 7d) -> marks cold unpacked at once!
+  let room2 = root + "/sessions/s-margin"
+  let ws2 = room2 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws2), "mkdir ws2")
+  let near_expiry = archived_at + archived_ms - WORKSPACE_BUSY_BACKOFF_MS[0] - BUSY_RETRY_EXPIRY_MARGIN_MS + 1L
+  let r_margin = pack_archived_room_with(
+    t, cad.busy_retries, "s-margin", archived_at, near_expiry, archived_ms, 65536L, room2, ws2, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { Err("busy: cannot retire the workspace") },
+    fn() { Ok(()) },
+  )
+  debug_assert(r_margin.is_ok() && stat(room2 + "/cold").kind == 2, "near-expiry busy workspace marked cold at once")
+
+  // 3. Non-lock error (e.g. ENOSPC) -> marks cold unpacked at once, packs transcripts!
+  let room3 = root + "/sessions/s-enospc"
+  let ws3 = room3 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws3), "mkdir ws3")
+  let r_enospc = pack_archived_room_with(
+    t, cad.busy_retries, "s-enospc", archived_at, archived_at, archived_ms, 65536L, room3, ws3, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { Err("ENOSPC: no space left on device") },
+    fn() { Ok(()) },
+  )
+  debug_assert(r_enospc.is_ok() && stat(room3 + "/cold").kind == 2, "non-lock failure marks cold unpacked at once")
+
+  // 4. Workspace that waited on a lock and then grew past max_bytes -> marks cold and forgets wait!
+  let room4 = root + "/sessions/s-grew"
+  let ws4 = room4 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws4), "mkdir ws4")
+  let _ = pack_archived_room_with(
+    t, cad.busy_retries, "s-grew", archived_at, archived_at, archived_ms, 32768L, room4, ws4, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { Err("busy: cannot retire the workspace") },
+    fn() { Ok(()) },
+  )
+  debug_assert(cad.busy_retry_waiting("s-grew", archived_at + 1L), "waiting after first busy")
+  let mut grew_pack = 0
+  let r_grew = pack_archived_room_with(
+    t, cad.busy_retries, "s-grew", archived_at, archived_at + 1L, archived_ms, 32768L, room4, ws4, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 65536L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 65536L, complete: true }) },
+    fn() { grew_pack += 1; Ok(()) },
+    fn() { Ok(()) },
+  )
+  debug_assert(r_grew.is_ok() && grew_pack == 0 && stat(room4 + "/cold").kind == 2, "grown workspace marked cold without packing")
+  debug_assert(!cad.busy_retry_waiting("s-grew", archived_at + 1L), "busy wait forgotten once marked cold")
+
+  // 5. forget_busy_retry clears wait on unarchive.
+  let room5 = root + "/sessions/s-unarch"
+  let ws5 = room5 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws5), "mkdir ws5")
+  let _ = pack_archived_room_with(
+    t, cad.busy_retries, "s-unarch", archived_at, archived_at, archived_ms, 65536L, room5, ws5, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { Err("busy: cannot retire the workspace") },
+    fn() { Ok(()) },
+  )
+  debug_assert(cad.busy_retry_waiting("s-unarch", archived_at + 1L), "waiting before unarchive")
+  cad.forget_busy_retry("s-unarch")
+  debug_assert(!cad.busy_retry_waiting("s-unarch", archived_at + 1L), "wait forgotten on unarchive")
+
+  // 6. rename_retrying_status distinguishes exhausted transient busy (rc==1) from permanent error (rc==-1).
+  let rc_busy = rename_retrying_status("/a", "/b", [1, 1], fn(_a : String, _b : String) { 1 }, fn(_ms : Int) { true })
+  let rc_perm = rename_retrying_status("/a", "/b", [1, 1], fn(_a : String, _b : String) { -1 }, fn(_ms : Int) { true })
+  debug_assert(rc_busy == 1 && rc_perm == -1, "rename_retrying_status separates busy(1) from permanent(-1)")
+
+  // 7. Busy transcript (changed while archiving) defers cold with busy_retries, succeeds once settled,
+  //    exhausts cleanly, and does not double-increment when workspace is also busy.
+  let room6 = root + "/sessions/s-hist-busy"
+  let ws6 = room6 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws6), "mkdir ws6")
+  let mut hist_busy = true
+  let r_hist_busy = pack_archived_room_with(
+    t, cad.busy_retries, "s-hist-busy", archived_at, archived_at, archived_ms, 65536L, room6, ws6, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { Ok(()) },
+    fn() { if hist_busy { Err("busy: transcript changed while archiving " + room6 + "/t.jsonl") } else { Ok(()) } },
+  )
+  debug_assert(r_hist_busy.is_ok(), "busy transcript defers without failing pack_archived_room_with")
+  debug_assert(stat(room6 + "/cold").kind == 0, "no cold mark while transcript was deferred")
+  debug_assert(cad.busy_retry_waiting("s-hist-busy", archived_at + 1L), "busy retry scheduled for deferred transcript")
+  hist_busy = false
+  let r_hist_ok = pack_archived_room_with(
+    t, cad.busy_retries, "s-hist-busy", archived_at, archived_at + WORKSPACE_BUSY_BACKOFF_MS[0], archived_ms, 65536L, room6, ws6, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { Ok(()) },
+    fn() { Ok(()) },
+  )
+  debug_assert(r_hist_ok.is_ok() && stat(room6 + "/cold").kind == 2, "cold mark written once transcript packs")
+  debug_assert(!cad.busy_retry_waiting("s-hist-busy", archived_at + WORKSPACE_BUSY_BACKOFF_MS[0]), "busy retry cleared once cold")
+
+  // Both workspace and history busy in the same pass must only advance busy_retries once.
+  let room7 = root + "/sessions/s-both-busy"
+  let ws7 = room7 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws7), "mkdir ws7")
+  let r_both = pack_archived_room_with(
+    t, cad.busy_retries, "s-both-busy", archived_at, archived_at, archived_ms, 65536L, room7, ws7, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { Err("busy: cannot retire the workspace") },
+    fn() { Err("busy: transcript changed while archiving " + room7 + "/t.jsonl") },
+  )
+  debug_assert(r_both.is_ok() && stat(room7 + "/cold").kind == 0, "both busy defers without cold")
+  debug_assert(cad.busy_retry_waiting("s-both-busy", archived_at + WORKSPACE_BUSY_BACKOFF_MS[0] - 1L), "still waiting before first slot ends")
+  debug_assert(!cad.busy_retry_waiting("s-both-busy", archived_at + WORKSPACE_BUSY_BACKOFF_MS[0]), "first slot alone used, not double-incremented")
+
+  // A busy error whose path contains "cancelled" must still defer instead of being misclassified as cancellation.
+  let room8 = root + "/sessions/s-cancelled-path"
+  let ws8 = room8 + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws8), "mkdir ws8")
+  let r_cancelled_path = pack_archived_room_with(
+    t, cad.busy_retries, "s-cancelled-path", archived_at, archived_at, archived_ms, 65536L, room8, ws8, false,
+    fn() { Ok(ColdPackMeasure::{ bytes: 100L, freed: 0L, complete: true }) },
+    fn() { Ok(ColdReMeasure::{ bytes: 100L, complete: true }) },
+    fn() { Ok(()) },
+    fn() { Err("busy: transcript changed while archiving " + root + "/cancelled-job/t.jsonl") },
+  )
+  debug_assert(r_cancelled_path.is_ok() && stat(room8 + "/cold").kind == 0, "path containing 'cancelled' still defers cleanly")
+  debug_assert(cad.busy_retry_waiting("s-cancelled-path", archived_at + 1L), "busy retry scheduled for path containing 'cancelled'")
+
+  cold_policy_rm_rf(root)
+}
+
+test "parity(cold-archive): pack_transcript_file retries transient mid-pack writes, bails cleanly when unarchived, and reports busy when persistent" {
+  let root = cold_policy_tmp("pack-changed")
+  let t = host_runtime::CancelToken::new()
+
+  // 1) Transient mid-pack append (attempt 0): retries with TRANSCRIPT_CHANGED_BACKOFF[0] and succeeds on attempt 1.
+  let f1 = root + "/transient.jsonl"
+  debug_assert(station_sys::write_file_atomic(f1, "{\"type\":\"user\",\"text\":\"v1\"}\n".to_bytes()), "write f1")
+  let waits1 : Array[Int] = []
+  let res1 = pack_transcript_file(
+    t,
+    root,
+    f1,
+    fn() -> Bool { true },
+    do_wait=fn(ms : Int) -> Bool { waits1.push(ms); true },
+    segment_bytes=32768,
+    on_before_check=Some(fn(attempt : Int) -> Unit {
+      if attempt == 0 {
+        let _ = station_sys::write_file_atomic(f1, "{\"type\":\"user\",\"text\":\"v1\"}\n{\"type\":\"assistant\",\"text\":\"flushed\"}\n".to_bytes())
+      }
+    }),
+  )
+  debug_assert(res1 == Ok(true), "transient mid-pack write retries and succeeds")
+  debug_assert(waits1.length() == 1 && waits1[0] == TRANSCRIPT_CHANGED_BACKOFF[0], "waited first backoff slot")
+  debug_assert(stat(f1).kind == 0 && stat(f1 + ".zst").kind == 2 && stat(f1 + ".zst.writing").kind == 0, "packed cleanly after retry")
+
+  // 2) Becoming unarchived (still_ready -> false) while transcript changes mid-pack: returns Ok(false), 0 waits, original preserved.
+  let f2 = root + "/unarchived.jsonl"
+  debug_assert(station_sys::write_file_atomic(f2, "{\"type\":\"user\",\"text\":\"before\"}\n".to_bytes()), "write f2")
+  let mut ready2 = true
+  let waits2 : Array[Int] = []
+  let res2 = pack_transcript_file(
+    t,
+    root,
+    f2,
+    fn() -> Bool { ready2 },
+    do_wait=fn(ms : Int) -> Bool { waits2.push(ms); true },
+    segment_bytes=32768,
+    on_before_check=Some(fn(_attempt : Int) -> Unit {
+      ready2 = false
+      let _ = station_sys::write_file_atomic(f2, "{\"type\":\"user\",\"text\":\"before\"}\n{\"type\":\"user\",\"text\":\"after\"}\n".to_bytes())
+    }),
+  )
+  debug_assert(res2 == Ok(false), "unarchived mid-pack change returns Ok(false)")
+  debug_assert(waits2.length() == 0, "no retry wait when no longer ready")
+  debug_assert(stat(f2).kind == 2 && stat(f2 + ".zst").kind == 0 && stat(f2 + ".zst.writing").kind == 0, "original preserved without .zst or .writing")
+
+  // 3) Persistent mid-pack mutation while still_ready stays true: exhausts TRANSCRIPT_CHANGED_BACKOFF and returns Err("busy: ...").
+  let f3 = root + "/persistent.jsonl"
+  debug_assert(station_sys::write_file_atomic(f3, "{\"type\":\"user\",\"text\":\"v0\"}\n".to_bytes()), "write f3")
+  let waits3 : Array[Int] = []
+  let mut payload3 = "{\"type\":\"user\",\"text\":\"v0\"}\n"
+  let res3 = pack_transcript_file(
+    t,
+    root,
+    f3,
+    fn() -> Bool { true },
+    do_wait=fn(ms : Int) -> Bool { waits3.push(ms); true },
+    segment_bytes=32768,
+    on_before_check=Some(fn(attempt : Int) -> Unit {
+      payload3 = payload3 + "{\"type\":\"assistant\",\"n\":" + attempt.to_string() + "}\n"
+      let _ = station_sys::write_file_atomic(f3, payload3.to_bytes())
+    }),
+  )
+  match res3 {
+    Err(e) => debug_assert(e.starts_with("busy: transcript changed while archiving "), "expected busy changed error, got: " + e)
+    other => panic("expected Err(busy: ...) on persistent mutation")
+  }
+  debug_assert(
+    waits3.length() == TRANSCRIPT_CHANGED_BACKOFF.length() &&
+    waits3[0] == TRANSCRIPT_CHANGED_BACKOFF[0] &&
+    waits3[1] == TRANSCRIPT_CHANGED_BACKOFF[1],
+    "exhausted all TRANSCRIPT_CHANGED_BACKOFF slots",
+  )
+  debug_assert(stat(f3).kind == 2 && stat(f3 + ".zst").kind == 0 && stat(f3 + ".zst.writing").kind == 0, "original preserved after busy exhaustion")
+
+  // 4) Tail write arriving AFTER zstd.check + rename + sync (right before unlink): discards stale .zst, retries and packs tail.
+  let f4 = root + "/post-check-transient.jsonl"
+  debug_assert(station_sys::write_file_atomic(f4, "first\n".to_bytes()), "write f4")
+  let waits4 : Array[Int] = []
+  let res4 = pack_transcript_file(
+    t,
+    root,
+    f4,
+    fn() -> Bool { true },
+    do_wait=fn(ms : Int) -> Bool { waits4.push(ms); true },
+    segment_bytes=32768,
+    on_before_unlink=Some(fn(attempt : Int) -> Unit {
+      if attempt == 0 {
+        let _ = station_sys::write_file_atomic(f4, "first\ntail\n".to_bytes())
+      }
+    }),
+  )
+  debug_assert(res4 == Ok(true), "post-check transient append retries and succeeds")
+  debug_assert(waits4.length() == 1 && waits4[0] == TRANSCRIPT_CHANGED_BACKOFF[0], "waited first slot for post-check retry")
+  debug_assert(stat(f4).kind == 0 && stat(f4 + ".zst").kind == 2 && stat(f4 + ".zst.writing").kind == 0, "packed after post-check retry")
+  debug_assert(cc_restore_transcript_via_body(f4, root).is_ok(), "restore f4.zst")
+  match station_sys::read_file_strict(f4) {
+    Ok(b) => debug_assert(b == "first\ntail\n".to_bytes(), "archive holds tail line written after first check")
+    _ => panic("read restored f4 failed")
+  }
+
+  // 5) Persistent tail writes right before unlink: removes stale .zst, keeps original with all appended bytes, returns Err("busy: ...").
+  let f5 = root + "/post-check-persistent.jsonl"
+  debug_assert(station_sys::write_file_atomic(f5, "first\n".to_bytes()), "write f5")
+  let mut payload5 = "first\n"
+  let waits5 : Array[Int] = []
+  let res5 = pack_transcript_file(
+    t,
+    root,
+    f5,
+    fn() -> Bool { true },
+    do_wait=fn(ms : Int) -> Bool { waits5.push(ms); true },
+    segment_bytes=32768,
+    on_before_unlink=Some(fn(attempt : Int) -> Unit {
+      payload5 = payload5 + "tail-" + attempt.to_string() + "\n"
+      let _ = station_sys::write_file_atomic(f5, payload5.to_bytes())
+    }),
+  )
+  match res5 {
+    Err(e) => debug_assert(e.starts_with("busy: transcript changed while archiving "), "expected busy on persistent post-check append, got: " + e)
+    _ => panic("expected Err(busy: ...) on persistent post-check append")
+  }
+  debug_assert(waits5.length() == TRANSCRIPT_CHANGED_BACKOFF.length(), "exhausted backoff on persistent post-check append")
+  debug_assert(stat(f5).kind == 2 && stat(f5 + ".zst").kind == 0 && stat(f5 + ".zst.writing").kind == 0, "original kept and stale .zst removed")
+  match station_sys::read_file_strict(f5) {
+    Ok(b) => debug_assert(b == payload5.to_bytes(), "all appended tail bytes preserved on disk")
+    _ => panic("read preserved f5 failed")
+  }
+
+  // 6) Cancel during backoff wait after first mismatch stops cleanly without starting a second pack attempt.
+  let f6 = root + "/cancel-mid-retry.jsonl"
+  debug_assert(station_sys::write_file_atomic(f6, "first\n".to_bytes()), "write f6")
+  let t6 = host_runtime::CancelToken::new()
+  let mut check_attempts6 = 0
+  let res6 = pack_transcript_file(
+    t6,
+    root,
+    f6,
+    fn() -> Bool { true },
+    do_wait=fn(_ms : Int) -> Bool {
+      host_runtime::cancel(t6)
+      false
+    },
+    segment_bytes=32768,
+    on_before_check=Some(fn(_attempt : Int) -> Unit {
+      check_attempts6 += 1
+      let _ = station_sys::write_file_atomic(f6, "first\nmore\n".to_bytes())
+    }),
+  )
+  debug_assert(res6 == Ok(false), "cancel during retry wait returns Ok(false)")
+  debug_assert(check_attempts6 == 1, "cancelled retry never launches a second compression")
+  debug_assert(stat(f6).kind == 2 && stat(f6 + ".zst").kind == 0, "original preserved on cancel")
+
+  // 7) If a stale .zst coexists beside a surviving plain .jsonl (e.g. crash or failed rollback), the plain original wins and replaces .zst.
+  let f7 = root + "/coexist.jsonl"
+  debug_assert(station_sys::write_file_atomic(f7, "newer\n".to_bytes()), "write f7")
+  debug_assert(station_sys::write_file_atomic(f7 + ".zst", "stale-not-zstd".to_bytes()), "write stale f7.zst")
+  let res7 = pack_transcript_file(t, root, f7, fn() -> Bool { true }, segment_bytes=32768)
+  debug_assert(res7 == Ok(true), "coexisting original replaces stale .zst")
+  debug_assert(stat(f7).kind == 0 && stat(f7 + ".zst").kind == 2, "only refreshed .zst remains")
+  debug_assert(cc_restore_transcript_via_body(f7, root).is_ok(), "restore refreshed f7.zst")
+  match station_sys::read_file_strict(f7) {
+    Ok(b) => debug_assert(b == "newer\n".to_bytes(), "refreshed archive holds newer original bytes")
+    _ => panic("read restored f7 failed")
+  }
+
+  cold_policy_rm_rf(root)
+}

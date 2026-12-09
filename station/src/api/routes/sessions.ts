@@ -6,7 +6,7 @@ import { execFile, spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { access, mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { type Answer, type Request, error, json, param, segment } from "../request.ts";
+import { type Answer, type Request, codedError, error, genericError, json, param, segment, thrownAnswer } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
 import { changed } from "./changed.ts";
 import { ioMessage, mime } from "../../read/sessions.ts";
@@ -21,7 +21,18 @@ import { skillsForRuntime, skillsForSession } from "../../sessions/skills.ts";
 
 /// admin/mod.rs `segment_decode`.
 /// What the Rust answers a path it has no route for.
-const noRoute = (r: Request) => error(404, `no route ${r.method} ${r.path}`);
+const noRoute = (r: Request) => genericError(404, `no route ${r.method} ${r.path}`, { method: r.method, path: r.path });
+
+/// A session no row names (a chat that is gone).
+const unknownSession = (key: string) => codedError(404, `unknown session ${key}`, "station.refused.chat.gone");
+/// A file nobody sent (a lookup miss), and a file that was there at the lookup and is not at the read: both the key of
+/// the miss, which the core words in the reader's language.
+const fileNotFound = (status = 404) => codedError(status, "station.files.notFound", "station.files.notFound");
+/// A read of a file on the disk that failed after its lookup (never a git place: a failed `git` is no vanished file,
+/// and a missing `git` binary is `spawn ENOENT`): a file gone meanwhile is a miss the person is told of (its status stays 500);
+/// any other fault (no right to read it, a disk error) is the station's, its OS text as the cause.
+const ioFailed = (e: unknown): Answer =>
+  (e as NodeJS.ErrnoException)?.code === "ENOENT" ? fileNotFound(500) : genericError(500, ioMessage(e as NodeJS.ErrnoException));
 
 /// A file sent in a session's chat: in its workspace's uploads (its path), or packed with its
 /// archived workspace.
@@ -33,8 +44,8 @@ type Found = { contentType: string; file: string } | { contentType: string; arch
 /// 26 s in line for a lookup of 5 ms.
 async function uploaded(tools: Tools, r: Request, key: string, name: string): Promise<Found | Answer> {
   const row = tools.store?.getSession(key) ?? null;
-  if (row === null) return error(404, `unknown session ${key}`);
-  const notFound = () => error(404, "station.files.notFound");
+  if (row === null) return unknownSession(key);
+  const notFound = () => fileNotFound();
   const uploads = clean(join(row.workspace, "uploads"));
   const base = name.split(/[/\\]/).at(-1) ?? "";
   const path = clean(`${uploads}/${base}`);
@@ -60,7 +71,7 @@ async function fromDisk(contentType: string, path: string): Promise<Answer> {
     await access(path);
     return answered(contentType, createReadStream(path, { highWaterMark: 1 << 20 }) as AsyncIterable<Buffer>);
   } catch (e) {
-    return error(500, ioMessage(e as NodeJS.ErrnoException));
+    return ioFailed(e);
   }
 }
 /// Over this a file is sent as it is read.
@@ -85,7 +96,7 @@ async function file(tools: Tools, r: Request, key: string, name: string, thumb: 
   if ("status" in found) {
     if (found.status !== 404) return found;
     const deferred = deferredOf(tools, key, name);
-    if (deferred === null) return found;
+    if (deferred === null) return (await fromCloud(tools, key, name)) ?? found;
     const hub = tools.agents!.hub;
     if (thumb === "1" && deferred.file.thumbUrl) {
       try {
@@ -95,13 +106,13 @@ async function file(tools: Tools, r: Request, key: string, name: string, thumb: 
           return small !== null ? fromDisk(small.type, small.path) : fromDisk(remoteThumb.type, remoteThumb.path);
         }
       } catch (e) {
-        return error(502, (e as Error).message);
+        return thrownAnswer(e, 502);
       }
     }
     try {
       await hub.fetchDeferredFile(key, deferred.thread, deferred.connect, deferred.file.id);
     } catch (e) {
-      return error(502, (e as Error).message);
+      return thrownAnswer(e, 502);
     }
     found = await uploaded(tools, r, key, name);
     if ("status" in found) return found;
@@ -110,7 +121,7 @@ async function file(tools: Tools, r: Request, key: string, name: string, thumb: 
     const { room, path, relative } = found.archived;
     // Restored meanwhile: it is back in its upload directory.
     const bytes = await withLock(room, async () => (await readFile(path).catch(() => null)) ?? workspaceFile(room, relative, { program: tools.packed }));
-    return bytes === null ? error(404, "station.files.notFound") : answered(found.contentType, bytes);
+    return bytes === null ? fileNotFound() : answered(found.contentType, bytes);
   }
   const made = thumb === "1" ? thumbnail : thumb === "2" ? preview : null;
   const small = made !== null && tools.data !== undefined ? await made(found.file, thumbsDir(tools.data)) : null;
@@ -126,11 +137,19 @@ async function onDisk(tools: Tools, r: Request, key: string, name: string, allow
   if ("status" in found) {
     if (!allowDeferred || found.status !== 404) return found;
     const deferred = deferredOf(tools, key, name);
-    if (deferred === null) return found;
-    try {
-      await tools.agents!.hub.fetchDeferredFile(key, deferred.thread, deferred.connect, deferred.file.id);
-    } catch (e) {
-      return error(502, (e as Error).message);
+    if (deferred === null) {
+      // In its conversation's cloud archive: back in its upload directory first (with the rest of its session's).
+      try {
+        if (!(await broughtBack(tools, key))) return found;
+      } catch (e) {
+        return thrownAnswer(e, 502);
+      }
+    } else {
+      try {
+        await tools.agents!.hub.fetchDeferredFile(key, deferred.thread, deferred.connect, deferred.file.id);
+      } catch (e) {
+        return thrownAnswer(e, 502);
+      }
     }
     found = await uploaded(tools, r, key, name);
     if ("status" in found) return found;
@@ -145,7 +164,32 @@ async function onDisk(tools: Tools, r: Request, key: string, name: string, allow
     await writeFile(path, bytes);
     return true;
   });
-  return back ? { path, type: found.contentType } : error(404, "station.files.notFound");
+  return back ? { path, type: found.contentType } : fileNotFound();
+}
+
+/// A file sent in session `key`'s chat that its conversation's cloud archive holds (replica/cloud-archive.ts): its bytes
+/// as they are read and decrypted, nothing put on the disk (a thumbnail asked gets the file itself); null when the
+/// archive holds none of that name; an archive not reached is said as such.
+async function fromCloud(tools: Tools, key: string, name: string): Promise<Answer | null> {
+  const cloud = tools.agents?.hub.cloudArchive ?? null;
+  if (cloud === null) return null;
+  const base = name.split(/[/\\]/).at(-1) ?? "";
+  if (base === "") return null;
+  try {
+    const got = await cloud.attachment(key, base);
+    if (got === null) return null;
+    return answered(mime(base), got.body);
+  } catch (e) {
+    return thrownAnswer(e, 502);
+  }
+}
+
+/// Session `key`'s transcripts and files sent brought back from its conversation's cloud archive, when it is there.
+async function broughtBack(tools: Tools, key: string): Promise<boolean> {
+  const hub = tools.agents?.hub;
+  if (hub?.cloudArchive == null || tools.store?.cloudEvictedSession(key) !== true) return false;
+  await hub.cloudArchive.transcripts([key]);
+  return true;
 }
 
 /// The most a part (GET /sessions/:key/parts) takes.
@@ -173,7 +217,7 @@ async function rangeAnswer(path: string, type: string, offset: number, length: n
     const bytes = await readAt(handle, offset, Math.max(0, Math.min(length, total - offset)));
     return answered(type, bytes, { ...extra, "stillfail-total": String(total) });
   } catch (e) {
-    return error(500, ioMessage(e as NodeJS.ErrnoException));
+    return ioFailed(e);
   } finally {
     await handle?.close();
   }
@@ -186,7 +230,7 @@ async function rangeAnswer(path: string, type: string, offset: number, length: n
 /// as it is made again only when gone) or `0` where it gets none and the part is the file's itself.
 async function part(tools: Tools, r: Request, key: string): Promise<Answer> {
   const range = rangeOf(r);
-  if (range === null) return error(400, "invalid offset or length");
+  if (range === null) return genericError(400, "invalid offset or length");
   const found = await onDisk(tools, r, key, param(r, "name") ?? "");
   if ("status" in found) return found;
   if (param(r, "thumb") !== "2") return rangeAnswer(found.path, found.type, range.offset, range.length);
@@ -201,7 +245,7 @@ async function part(tools: Tools, r: Request, key: string): Promise<Answer> {
 /// Feishu `image_key`) when available, and returns 404 otherwise without ever downloading the video itself.
 async function posterOf(tools: Tools, r: Request, key: string, dataDir: string | undefined): Promise<Answer> {
   const name = param(r, "name") ?? "";
-  if (dataDir === undefined || !wantedPoster(name)) return error(404, "no poster");
+  if (dataDir === undefined || !wantedPoster(name)) return genericError(404, "no poster");
   const found = await onDisk(tools, r, key, name, false);
   if ("status" in found) {
     if (found.status !== 404) return found;
@@ -214,13 +258,13 @@ async function posterOf(tools: Tools, r: Request, key: string, dataDir: string |
           return small !== null ? fromDisk(small.type, small.path) : fromDisk(cover.type, cover.path);
         }
       } catch {
-        return error(404, "no poster");
+        return genericError(404, "no poster");
       }
     }
-    return error(404, "no poster");
+    return genericError(404, "no poster");
   }
   const made = await poster(found.path, thumbsDir(dataDir));
-  return made === null ? error(404, "no poster") : fromDisk("image/jpeg", made);
+  return made === null ? genericError(404, "no poster") : fromDisk("image/jpeg", made);
 }
 
 /// What a file read (`sessionPlace`) found. When `git` is set, the file lives in a shared
@@ -381,7 +425,7 @@ async function peek(read: Tools["read"], r: Request, key: string, dataDir: strin
     const shown = lines.slice(start - 1, start - 1 + PEEK_LINES).map((l) => (Array.from(l).length > PEEK_LINE ? `${Array.from(l).slice(0, PEEK_LINE).join("")}…` : l));
     return jsonAnswer({ ...base, kind: "text", lines: { start, text: shown, ...(at === null ? {} : { at }) } });
   } catch (e) {
-    return error(500, ioMessage(e as NodeJS.ErrnoException));
+    return found.git === undefined ? ioFailed(e) : error(500, ioMessage(e as NodeJS.ErrnoException));
   }
 }
 
@@ -396,14 +440,14 @@ async function peek(read: Tools["read"], r: Request, key: string, dataDir: strin
 async function openFile(read: Tools["read"], r: Request, key: string): Promise<Answer> {
   const found = await placeOf(read, r, key);
   if ("status" in found) return found;
-  if (found.dir) return error(400, "a directory");
+  if (found.dir) return codedError(400, "a directory", "station.refused.file.isFolder");
   const named = { "stillfail-name": encodeURIComponent(found.name), "stillfail-path": encodeURIComponent(found.path), "stillfail-mtime": String(found.mtime) };
   if (param(r, "raw") === "1" && param(r, "have") === `${found.mtime}:${found.size}`) {
     return { status: 304, headers: { "content-type": found.contentType, "cache-control": "no-store", ...named, "stillfail-total": String(found.size) }, body: Buffer.alloc(0) };
   }
   if (param(r, "raw") === "1" && (param(r, "offset") !== undefined || param(r, "length") !== undefined)) {
     const range = rangeOf(r);
-    if (range === null) return error(400, "invalid offset or length");
+    if (range === null) return genericError(400, "invalid offset or length");
     if (found.git !== undefined) {
       try {
         const take = Math.max(0, Math.min(range.length, found.size - range.offset));
@@ -415,13 +459,13 @@ async function openFile(read: Tools["read"], r: Request, key: string): Promise<A
     }
     return rangeAnswer(found.path, found.contentType, range.offset, range.length, named);
   }
-  if (found.size > OPEN_MAX) return error(413, "too big to open here");
+  if (found.size > OPEN_MAX) return codedError(413, "too big to open here", "station.refused.file.tooBigToOpen");
   try {
     const bytes = found.git !== undefined ? await gitBlobSlice(found.git, 0, found.size) : await readFile(found.path);
     if (param(r, "raw") === "1") return answered(found.contentType, bytes, named);
     return jsonAnswer({ name: found.name, path: found.path, type: found.contentType, size: bytes.length, bytes: bytes.toString("base64") });
   } catch (e) {
-    return error(500, ioMessage(e as NodeJS.ErrnoException));
+    return found.git === undefined ? ioFailed(e) : error(500, ioMessage(e as NodeJS.ErrnoException));
   }
 }
 
@@ -431,7 +475,7 @@ const threadsOf = (r: Request) => ({ viewer: r.viewer, session: param(r, "sessio
 /// GET /sessions/:key/skills: slash-invocable skills available for session `key`'s attached runtime and workspace.
 async function sessionSkillsRoute(tools: Tools, _r: Request, key: string): Promise<Answer> {
   const row = tools.store?.getSession(key) ?? null;
-  if (row === null) return error(404, `unknown session ${key}`);
+  if (row === null) return unknownSession(key);
   if (tools.agents === undefined) return jsonAnswer({ runtime: runtimeKind(row.runtime) ?? null, skills: [] });
   const { runtime, skills } = await skillsForSession(tools.agents.hub, key);
   return jsonAnswer({ runtime, skills });

@@ -16,7 +16,9 @@ export type Effect =
   | { kind: "process"; key: string }
   | { kind: "thread"; archived: boolean }
   | { kind: "connect"; id: string | null }
-  | { kind: "overview" }
+  /// `also`: another station of its workspace (an address) whose overview the write changed too, read again beside it
+  /// (an account moved there).
+  | { kind: "overview"; also?: string }
   | { kind: "slack" }
   | { kind: "job" }
   /// The agents' memory (the `memory` topic): read again.
@@ -80,7 +82,7 @@ export const PARAMS: Record<string, string> = {
   "mcpServers.reload": "name?:string",
   "search.setPersonal": "personal:boolean",
   "network.setCongestion": "congestion:string",
-  "copies.setSettings": "mode?:string stations?:strings acceptOthers?:boolean uploadMbps?:number s3?:json",
+  "copies.setSettings": "mode?:string stations?:strings acceptOthers?:boolean uploadMbps?:number evictArchivedAfterDays?:number s3?:json",
   "copies.testS3": "id?:string endpoint?:string region?:string bucket?:string prefix?:string forcePathStyle?:boolean accessKeyId?:string secretAccessKey?:string encryptionKey?:string",
   "copies.restore": "origin:string gen:string fromStation?:string fromS3?:string",
   "copies.history": "limit?:number",
@@ -96,7 +98,7 @@ export const PARAMS: Record<string, string> = {
   "station.switchToMonoid": "",
   "station.resumeInterrupted": "keys?:strings",
   "station.dismissInterrupted": "keys?:strings",
-  "context.setAfresh": "afreshWhenCold?:boolean afreshAbove?:number",
+  "context.setAfresh": "afreshWhenCold?:boolean afreshAbove?:number agyColdAfterHour?:boolean",
   "diagnostics.setLogs": "logs:boolean",
   "elevation.set": "on:boolean",
   "screenService.set": "on:boolean",
@@ -112,7 +114,7 @@ export const PARAMS: Record<string, string> = {
   "chat.mute": "muted:boolean thread:number",
   "chat.rename": "session?:string title?:string thread?:number",
   "chat.regenerateTitle": "thread:number",
-  "chat.selectionIntent": "thread:number selection:string messageTs?:string author?:string",
+  "chat.selectionIntent": "thread:number selection:string messageTs?:string author?:string model?:string runtime?:string",
   "chat.pin": "pinned?:boolean session:string",
   "chat.relayPlaces": "thread:number",
   "chat.relay": "thread:number connect?:string channel?:string link?:string note?:string join?:boolean",
@@ -149,6 +151,8 @@ export const PARAMS: Record<string, string> = {
   "connect.delete": "id:string",
   "connect.reconnect": "id:string",
   "connect.move": "id:string to:string",
+  "connect.takeover": "id:string origin:string kind:string credentials:json confirmRotate?:boolean bind?:json",
+  "connect.drain": "to:string",
   "connect.hubUpsert": "workspace:string id?:string revision?:number config:json",
   "connect.hubDelete": "workspace:string id:string revision:number",
   "connect.hubVerify": "workspace:string id:string",
@@ -164,6 +168,10 @@ export const PARAMS: Record<string, string> = {
   "feishu.verify": "appId:string appSecret:string domain?:string",
   "feishu.createConnect": "feishu:json bind?:json mode?:string requireMention?:boolean owner?:json",
   "feishu.putSecret": "id:string appSecret:string",
+  "weixin.register": "rebindConnectId?:string baseUrl?:string routeTag?:string botName?:string bind?:json mode?:string requireMention?:boolean",
+  "weixin.verify": "id:string code:string",
+  "weixin.cancelRegistration": "id:string",
+  "weixin.createConnect": "weixin:json bind?:json mode?:string requireMention?:boolean owner?:json",
   "comma.createConnect": "line:string bind?:json",
   "group.createConnect": "group:json bind?:json mode?:string requireMention?:boolean owner?:json",
   "slack.verify": "connect?:string install?:string appToken?:string botToken?:string",
@@ -258,6 +266,8 @@ export const PARAMS: Record<string, string> = {
   "gitIdentity.delete": "email?:string",
   "workspace.create": "name?:string invite_code?:string",
   "workspace.rename": "workspace:string name?:string emoji?:string icon?:string",
+  "workspace.setL4es": "workspace:string url?:string wakeToken:string",
+  "workspace.deleteL4es": "workspace:string",
   "workspace.setRelays": "workspace:string relays?:strings",
   "workspace.setWay": "workspace:string way:string on:boolean",
   "workspace.delete": "workspace:string",
@@ -278,6 +288,8 @@ export const PARAMS: Record<string, string> = {
   "loginSession.revoke": "id:string",
   "account.setPicture": "picture:string",
   "account.removePicture": "",
+  "account.referral": "",
+  "account.claimReferral": "code:string",
   "admin.me": "",
   "admin.createCode": "note?:string days?:number beta?:boolean",
   "admin.revokeCode": "code:string",
@@ -298,11 +310,10 @@ export const PARAMS: Record<string, string> = {
   "admin.relayTokenRevoke": "id:string",
   "admin.relayPut": "url:string name:string target?:string",
   "admin.relayRemove": "url:string",
-  "admin.createKey": "name:string days?:number",
+  "admin.createKey": "name:string days?:number scopes?:strings",
   "admin.revokeKey": "id:string",
   "admin.hubSet": "url?:string mode?:string",
   "admin.hubRotateKey": "",
-  "admin.hubRotateReportToken": "",
   "admin.workspaceSetHub": "workspace:string enabled:boolean",
 };
 
@@ -504,7 +515,7 @@ function stationOp(name: string, params: unknown): Request | null {
       return op("PUT", () => "/network/settings", p.pick(["congestion"]), OVERVIEW);
     // Configure backup targets (station mode/selection, acceptOthers, upload rate, and external R2/S3 targets).
     case "copies.setSettings":
-      return op("PUT", () => "/copies/settings", p.pick(["mode", "stations", "acceptOthers", "uploadMbps", "s3"]), OVERVIEW);
+      return op("PUT", () => "/copies/settings", p.pick(["mode", "stations", "acceptOthers", "uploadMbps", "evictArchivedAfterDays", "s3"]), OVERVIEW);
     // Test connectivity and credentials for an R2/S3 backup target without saving.
     case "copies.testS3":
       return op("POST", () => "/copies/s3/test", p.pick(["id", "endpoint", "region", "bucket", "prefix", "forcePathStyle", "accessKeyId", "secretAccessKey", "encryptionKey"]), NONE);
@@ -566,7 +577,7 @@ function stationOp(name: string, params: unknown): Request | null {
     // The station's default for a cold cache and its estimated USD threshold, unless the chat chose (`session.settings`
     // `afresh`); its station's routes/context.ts, set by the workspace's owners and admins.
     case "context.setAfresh":
-      return op("PUT", () => "/context/settings", p.pick(["afreshWhenCold", "afreshAbove"]), OVERVIEW);
+      return op("PUT", () => "/context/settings", p.pick(["afreshWhenCold", "afreshAbove", "agyColdAfterHour"]), OVERVIEW);
     // Whether it sends its log to still.fail, scrubbed (its station's routes/diagnostics.ts); set by the workspace's
     // owners and admins.
     case "diagnostics.setLogs":
@@ -637,7 +648,7 @@ function stationOp(name: string, params: unknown): Request | null {
     }
     case "chat.selectionIntent": {
       const thread = p.u64("thread");
-      return op("POST", () => `/threads/${thread}/selection-intent`, p.pick(["selection", "messageTs", "author"]), NONE);
+      return op("POST", () => `/threads/${thread}/selection-intent`, p.pick(["selection", "messageTs", "author", "model", "runtime"]), NONE);
     }
     case "chat.pin":
       return op(p.bool("pinned") ? "PUT" : "DELETE", () => `/sessions/${p.at("session")}/pin`, null, session("session"));
@@ -751,6 +762,14 @@ function stationOp(name: string, params: unknown): Request | null {
     // To another station of its workspace (station/src/connects/workspace.ts), which runs it from then on.
     case "connect.move":
       return op("POST", () => `/connects/${p.at("id")}/move`, { station: p.str("to") }, connect("id"));
+    // A connect of a station that is down, taken over by this one (`station`, a full station online): it keeps its
+    // id and origin (`<id>@<origin>`). Refused 409 while its holder answers, 400 for another bot's credentials till
+    // `confirmRotate` (station/src/connects/workspace.ts `takeover`).
+    case "connect.takeover":
+      return op("POST", () => "/connects/takeover", p.pick(["id", "origin", "kind", "credentials", "confirmRotate", "bind"]), OVERVIEW);
+    // Every connect of the workspace on `station` moved to `to` before it goes down for maintenance: `{moved, failed}`.
+    case "connect.drain":
+      return op("POST", () => "/connects/drain", { to: p.str("to") }, OVERVIEW);
     case "connect.bindSession":
       return op("POST", () => `/connects/${p.at("connect")}/session`, p.pick(["session", "title"]), connect("connect"));
     // `from`: the app's settings the form started from; only what differs from them is written (and a new icon).
@@ -782,6 +801,15 @@ function stationOp(name: string, params: unknown): Request | null {
     // A Feishu connect's App Secret replaced (verified there first).
     case "feishu.putSecret":
       return op("PUT", () => `/feishu/connects/${p.at("id")}/secret`, p.pick(["appSecret"]), connect("id"));
+    // Personal WeChat (ClawBot / iLink): QR registration, optional verification code, cancel, and connect creation.
+    case "weixin.register":
+      return op("POST", () => "/weixin/registrations", p.pick(["rebindConnectId", "baseUrl", "routeTag", "botName", "bind", "mode", "requireMention"]), OVERVIEW);
+    case "weixin.verify":
+      return op("POST", () => `/weixin/registrations/${p.at("id")}/verify`, p.pick(["code"]), OVERVIEW);
+    case "weixin.cancelRegistration":
+      return op("DELETE", () => `/weixin/registrations/${p.at("id")}`, null, OVERVIEW);
+    case "weixin.createConnect":
+      return op("POST", () => "/weixin/connects", p.pick(["weixin", "bind", "mode", "requireMention", "owner"]), { kind: "connect", id: null });
     case "slack.verify":
       return op("POST", () => "/slack/verify", p.pick(["connect", "install", "appToken", "botToken"]), NONE);
     case "slack.makeApp":
@@ -816,8 +844,14 @@ function stationOp(name: string, params: unknown): Request | null {
     // `among`: the stations it was chosen among (a page's, of one workspace): only theirs change on the station.
     case "profile.share":
       return op("POST", () => `/profiles/${p.at("id")}/share`, { on: p.bool("on"), allow: p.has("allow") ? p.v.allow : null, ...(p.has("allowAuto") ? { allowAuto: p.bool("allowAuto") } : {}), ...(p.has("among") ? { among: p.v.among } : {}) }, OVERVIEW);
-    case "profile.move":
-      return op("POST", () => `/profiles/${p.at("id")}/move`, { station: p.word("to") ?? "" }, OVERVIEW);
+    // The station it goes to lists it as the move ends: its overview read again too, not left to its stream.
+    case "profile.move": {
+      const to = p.word("to") ?? "";
+      const station = p.str("station");
+      const at = station.indexOf("/");
+      const ws = at > 0 ? station.slice(0, at) : "";
+      return op("POST", () => `/profiles/${p.at("id")}/move`, { station: to }, to !== "" && ws !== "" ? { kind: "overview", also: `${ws}/${to}` } : OVERVIEW);
+    }
     case "skill.share":
       return op("POST", () => `/skills/${p.at("name")}/share`, { on: p.bool("on"), allow: p.has("allow") ? p.v.allow : null }, { kind: "memory" });
     case "profile.resetQuota":
@@ -1053,6 +1087,10 @@ function cloudOp(name: string, params: unknown): Request | null {
       return op("POST", () => "/v1/workspaces", p.pick(["name", "invite_code"]));
     case "workspace.rename":
       return op("PATCH", ws, p.pick(["name", "emoji", "icon"]));
+    case "workspace.setL4es":
+      return op("PUT", () => `${ws()}/l4es`, { ...p.pick(["url"]), wake_token: p.str("wakeToken") });
+    case "workspace.deleteL4es":
+      return op("DELETE", () => `${ws()}/l4es`, null);
     case "workspace.setRelays":
       return op("PUT", () => `${ws()}/relays`, p.pick(["relays"]));
     // One way its devices reach its stations (a relay, `lan`, `tailnet`, `direct`) turned on or off (cloud setWay).
@@ -1074,7 +1112,7 @@ function cloudOp(name: string, params: unknown): Request | null {
     case "workspace.removeMember":
       return op("DELETE", () => `${ws()}/members/${p.at("member")}`, null);
     case "workspace.enroll":
-      return op("POST", () => `${ws()}/enrollments`, p.pick(["name"]));
+      return op("POST", () => `${ws()}/enrollments`, { ...p.pick(["name"]), lang: current() });
     // A provisioning key for a console that enrolls the stations of machines it makes (web connect `mode=provision`):
     // in a locked workspace with the lock's head as this device holds it, as an enrollment's (core/execute.ts).
     case "workspace.createProvisionKey":
@@ -1101,6 +1139,12 @@ function cloudOp(name: string, params: unknown): Request | null {
       return op("PUT", () => "/v1/me/picture", p.pick(["picture"]));
     case "account.removePicture":
       return op("DELETE", () => "/v1/me/picture", null);
+    // The account's referral code, its link and what its referrals came to (made on first ask); someone's code claimed
+    // as this account (cloud directory/referrals.ts), its `/v1/me` read again after (sync/cloud.ts `afterWrite`).
+    case "account.referral":
+      return op("GET", () => "/v1/me/referral", null);
+    case "account.claimReferral":
+      return op("POST", () => "/v1/me/referral/claim", p.pick(["code"]));
     case "admin.me":
       return op("GET", () => "/v1/admin/me", null);
     case "admin.createCode":
@@ -1129,7 +1173,7 @@ function cloudOp(name: string, params: unknown): Request | null {
     case "admin.removeAdded":
       return op("POST", () => `/v1/admin/workspaces/${p.at("workspace")}/added/remove`, p.pick(["email"]));
     case "admin.enroll":
-      return op("POST", () => `/v1/admin/workspaces/${p.at("workspace")}/enrollments`, p.pick(["name"]));
+      return op("POST", () => `/v1/admin/workspaces/${p.at("workspace")}/enrollments`, { ...p.pick(["name"]), lang: current() });
     case "admin.feedbackStatus":
       return op("POST", () => `/v1/admin/feedback/${p.at("id")}/status`, p.pick(["status"]));
     // The team's reply to the chat a report came from (shown to its people, never to a station or its agents).
@@ -1145,16 +1189,16 @@ function cloudOp(name: string, params: unknown): Request | null {
       return op("POST", () => "/v1/admin/relays/put", p.pick(["url", "name", "target"]));
     case "admin.relayRemove":
       return op("POST", () => "/v1/admin/relays/remove", p.pick(["url"]));
-    case "admin.createKey":
-      return op("POST", () => "/v1/admin/keys", p.pick(["name", "days"]));
+    case "admin.createKey": {
+      const body = p.pick(["name", "days", "scopes"]);
+      return op("POST", () => (body.scopes !== undefined ? "/v1/admin/keys/scoped" : "/v1/admin/keys"), body);
+    }
     case "admin.revokeKey":
       return op("POST", () => `/v1/admin/keys/${p.at("id")}/revoke`, null);
     case "admin.hubSet":
       return op("POST", () => "/v1/admin/hub", p.pick(["url", "mode"]));
     case "admin.hubRotateKey":
       return op("POST", () => "/v1/admin/hub/rotate-key", null);
-    case "admin.hubRotateReportToken":
-      return op("POST", () => "/v1/admin/hub/rotate-report-token", null);
     case "admin.workspaceSetHub":
       return op("POST", () => `/v1/admin/workspaces/${p.at("workspace")}/hub`, { enabled: p.bool("enabled") });
     default:

@@ -1,0 +1,235 @@
+// Parity tests for external chat_post commit-tx destination re-check and default pending-card
+// resolution (`station/src/sessions/conversations.ts#L149,L446,L589,L613`).
+
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+test "parity(state-question-reader): external commit tx rejects rebound connect preserving message and resolves default pending card" {
+  let dir = "/tmp/sq-ext-r7-" + clock_monotonic_us().to_string()
+  let _ = (station_jobs::sys_fs().mkdir_p)(dir)
+  let db_path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(db_path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let key = "worker-ext-r7"
+  let to = "C777/1700.1"
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES('" + key + "','slack:A','" + key + "','claude','cc','/w','tok',1,1000,1000,'ws1');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'slack:A','C777','1700.1','ExtR7',1000,'" + key + "');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'" + key + "','slack:A',1000);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1700.1','person','lin@example.com','go',1001);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,2,'message','1700.2','agent','" + key + "','Approve deploy?','{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}',1002);" +
+      "INSERT INTO turns(id,session_key,thread,kind,started_at,declared,wait_seconds) VALUES('turn-card', '" + key + "', 1, 'input', 1000, 'waiting', 60);",
+    ).is_ok(),
+    "seed thread with pending card",
+  )
+
+  let req_box = wt_test_owner(dir).box
+  let dummy_ch : Channel[host_http::Reply] = Channel::new(1)
+  let empty_files : Array[String] = []
+  let make_job = fn(turn_id : String, text : String, about : Option[String]) -> ConnectPostJob {
+    ConnectPostJob::{
+      stop: host_runtime::CancelToken::new(),
+      plane: None,
+      stands: None,
+      drive_state: None,
+      data: dir,
+      box: req_box,
+      comma_bridge: host_connects::CommaBridge::new(),
+      group_bridge: host_connects::GroupBridge::new(),
+      session: key,
+      connect_id: "slack:A",
+      want_ws: "ws1",
+      home_ws: "ws1",
+      is_slack: true,
+      is_comma: false,
+      is_group: false,
+      is_weixin: false,
+      is_plugin: false,
+      to: to,
+      channel: "C777",
+      reply_ts_opt: Some("1700.1"),
+      existing_tid: 1L,
+      text: text,
+      kind: "need_human",
+      state: "block",
+      why: "need approval",
+      about: about,
+      explicit_reply_to: None,
+      edit_ts_opt: None,
+      card_raw: None,
+      slack_card_raw: None,
+      files: empty_files.to_imm(),
+      identity: "{}",
+      session_workspace: "/w",
+      turn_id: turn_id,
+      is_progress: false,
+      can_fold_opening: false,
+      args_str: "{\"kind\":\"need_human\",\"need\":\"need approval\"}",
+      signin: None,
+      rid: "1",
+      done: host_http::Pending::waiting(dummy_ch),
+    }
+  }
+
+  // 1. Default pending-card rule: external need_human omitting `about` with an existing pending card
+  //    at n=2 points turns.about_n/about_ts to the pending card (n=2, ts=1700.2), NOT the new explanation (n=3).
+  let job_explain = make_job("turn-card", "Please check the approval card above.", None)
+  let saw_card1 = match connect_post_check_about_off_actor(job_explain) { Ok(b) => b; Err(e) => panic("pre-send check: " + e) }
+  debug_assert(saw_card1, "pre-send check saw pending card n=2")
+  let c1 = match db.tx(fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+    connect_post_commit_in_tx(t, job_explain, base_codec::json_obj([]), "1700.3", None, 1003L, require_pending_card=saw_card1)
+  }) { Ok(c) => c; Err(e) => panic("default pending card commit: " + e.message) }
+  debug_assert(c1.state_recorded && c1.text.contains("recorded state need_human"), "state recorded: " + c1.text)
+  let r1 = match db.first("SELECT declared, about_n, about_ts FROM turns WHERE id='turn-card'", []) { Ok(Some(r)) => r; _ => panic("turn-card") }
+  debug_assert(text_column(r1, "declared") == "block" && int_column(r1, "about_n") == 2L && text_column(r1, "about_ts") == "1700.2", "omitted about points to pending card n=2 ts=1700.2")
+
+  // 1b. Two-connection race (Node state-default-card-reader.test.ts:146):
+  //     pre-send saw pending card n=2 -> person answers on conn2 BEFORE commit ->
+  //     commit preserves delivered message, refuses state, and keeps original waiting declaration!
+  debug_assert(
+    db.exec(
+      "UPDATE turns SET ended_at=1004, outcome='completed' WHERE id='turn-card';" +
+      "INSERT INTO turns(id,session_key,thread,kind,started_at,declared,wait_seconds) VALUES('turn-answered-card', '" + key + "', 1, 'input', 1004, 'waiting', 60);",
+    ).is_ok(),
+    "open turn-answered-card",
+  )
+  let job_ans_card = make_job("turn-answered-card", "Still waiting on approval", None)
+  let saw_card_race = match connect_post_check_about_off_actor(job_ans_card) { Ok(b) => b; Err(e) => panic("pre-send race: " + e) }
+  debug_assert(saw_card_race, "pre-send saw pending card before person answered")
+  let db2 = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(
+    db2.exec(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,4,'message','1700.4','person','lin@example.com','approved',1004);" +
+      "INSERT INTO deliveries(session,thread,n) VALUES('" + key + "',1,4);",
+    ).is_ok(),
+    "conn2 answers card before commit",
+  )
+  db2.close()
+  let c_race = match db.tx(fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+    connect_post_commit_in_tx(t, job_ans_card, base_codec::json_obj([]), "1700.41", None, 1004L, require_pending_card=saw_card_race)
+  }) { Ok(c) => c; Err(e) => panic("answered card race commit: " + e.message) }
+  debug_assert(!c_race.state_recorded && c_race.text.contains("Posted to") && c_race.text.contains("state was not recorded"), "answered default card refuses state: " + c_race.text)
+  let kept_race = match db.first("SELECT text FROM entries WHERE thread=1 AND ts='1700.41'", []) { Ok(Some(r)) => text_column(r, "text"); _ => "" }
+  debug_assert(kept_race == "Still waiting on approval", "post preserved after default card answered")
+  let decl_race = match db.first("SELECT declared FROM turns WHERE id='turn-answered-card'", []) { Ok(Some(r)) => text_column(r, "declared"); _ => "" }
+  debug_assert(decl_race == "waiting", "original waiting declaration preserved: " + decl_race)
+
+  // 2. When no pending card existed from the start, omitted `about` on a plain text need_human
+  //    succeeds and leaves all three about columns NULL (matching Node state-default-card-reader.test.ts:238).
+  debug_assert(
+    db.exec(
+      "UPDATE turns SET ended_at=1005, outcome='completed' WHERE id='turn-answered-card';" +
+      "INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('turn-closed', '" + key + "', 1, 'input', 1006);",
+    ).is_ok(),
+    "open turn-closed with no pending card",
+  )
+  let job_fallback = make_job("turn-closed", "New question after card closed?", None)
+  let saw_card2 = match connect_post_check_about_off_actor(job_fallback) { Ok(b) => b; Err(e) => panic("pre-send no card: " + e) }
+  debug_assert(!saw_card2, "no pending card seen from start")
+  let c2 = match db.tx(fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+    connect_post_commit_in_tx(t, job_fallback, base_codec::json_obj([]), "1700.5", None, 1007L, require_pending_card=saw_card2)
+  }) { Ok(c) => c; Err(e) => panic("closed card fallback commit: " + e.message) }
+  debug_assert(c2.state_recorded, "fallback state recorded")
+  let r2 = match db.first("SELECT declared, about_thread, about_n, about_ts FROM turns WHERE id='turn-closed'", []) { Ok(Some(r)) => r; _ => panic("turn-closed") }
+  debug_assert(
+    text_column(r2, "declared") == "block" &&
+    sql_db::row_val(r2, "about_thread") is base_codec::Json::Null &&
+    sql_db::row_val(r2, "about_n") is base_codec::Json::Null &&
+    sql_db::row_val(r2, "about_ts") is base_codec::Json::Null,
+    "closed card plain need_human leaves about_thread/about_n/about_ts NULL",
+  )
+
+  // 3. Rebind during platform HTTP: commit tx preserves the delivered message, advances progress_seq,
+  //    does NOT overwrite turns.declared, and reports state was not recorded.
+  debug_assert(
+    db.exec(
+      "UPDATE turns SET ended_at=1008, outcome='completed' WHERE id='turn-closed';" +
+      "INSERT INTO turns(id,session_key,thread,kind,started_at,declared,wait_seconds) VALUES('turn-rebind', '" + key + "', 1, 'input', 1009, 'waiting', 60);" +
+      "UPDATE thread_sessions SET connect='slack:B' WHERE thread=1 AND session='" + key + "';",
+    ).is_ok(),
+    "rebind connect A->B before commit tx",
+  )
+  let job_rebind = make_job("turn-rebind", "Delivered after rebind", Some("1700.5"))
+  let c3 = match db.tx(fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+    connect_post_commit_in_tx(t, job_rebind, base_codec::json_obj([]), "1700.6", None, 1010L)
+  }) { Ok(c) => c; Err(e) => panic("rebind commit: " + e.message) }
+  debug_assert(!c3.state_recorded && c3.progress_seq > 0L && c3.text.contains("Posted to") && c3.text.contains("state was not recorded"), "rebind commit refuses state: " + c3.text)
+  let saved = match db.first("SELECT text FROM entries WHERE thread=1 AND ts='1700.6'", []) { Ok(Some(r)) => text_column(r, "text"); _ => "" }
+  debug_assert(saved == "Delivered after rebind", "delivered message preserved in entries: " + saved)
+  let decl_rb = match db.first("SELECT declared FROM turns WHERE id='turn-rebind'", []) { Ok(Some(r)) => text_column(r, "declared"); _ => "" }
+  debug_assert(decl_rb == "waiting", "original declared='waiting' preserved after rebind: " + decl_rb)
+
+  // 4. Fail-closed pre-send checkpoint refuses when DB cannot be opened OR when a new-target session/turn was deleted.
+  let bad_db_job = ConnectPostJob::{ ..job_explain, data: dir + "/nonexistent-dir" }
+  debug_assert(connect_post_verify_before_send(bad_db_job).is_err(), "unopenable DB must fail closed before platform send")
+  let missing_turn_new_target = ConnectPostJob::{ ..make_job("deleted-turn-id", "New Feishu", None), existing_tid: 0L, is_slack: false }
+  debug_assert(connect_post_verify_before_send(missing_turn_new_target).is_err(), "deleted turn on new target must fail closed before platform send")
+
+  // 5. Legacy long thread (>16,384 entries) with BOTH native card indexes dropped (entries_options & entries_cards):
+  //    first verify reader returns CARD_POSTS_PENDING, then verify prepare_card_posts_off_actor backfills all 16,500
+  //    entries and commits need_human pointing to the pending card at n=16500.
+  debug_assert(
+    db.exec(
+      "UPDATE thread_sessions SET connect='slack:A' WHERE thread=1 AND session='" + key + "';" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(2,'slack:A','C888','1800.1','LongThread',1000,'" + key + "');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'" + key + "','slack:A',1000);" +
+      "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x < 16499) " +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) SELECT 2, x, 'message', '1800.'||x, 'agent', '" + key + "', 'm', 1000+x FROM seq;" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(2,16500,'message','1800.16500','agent','" + key + "','Approve long?','{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}',20000);" +
+      "DROP INDEX IF EXISTS entries_options; DROP INDEX IF EXISTS entries_cards;" +
+      "DELETE FROM card_post_scopes WHERE thread=2; DELETE FROM card_posts WHERE thread=2;" +
+      "UPDATE turns SET ended_at=1011, outcome='completed' WHERE id='turn-rebind';" +
+      "INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('turn-long', '" + key + "', 2, 'input', 1012);",
+    ).is_ok(),
+    "seed 16,500-entry legacy thread without native card indexes",
+  )
+  let pending_check = readops_core::state_pending_card(db, base_codec::json_obj([("threads", base_codec::json_arr([sql_db::int64_to_json(2L)]))]))
+  debug_assert(match pending_check { Err(readops_core::ReadError::Refused(_, m)) => m.starts_with(readops_core::CARD_POSTS_PENDING); _ => false }, "dropped native card indexes must trigger CARD_POSTS_PENDING")
+  let job_long = ConnectPostJob::{ ..make_job("turn-long", "Check long card", None), existing_tid: 2L, to: "C888/1800.1", channel: "C888", reply_ts_opt: Some("1800.1") }
+  let saw_long = match connect_post_check_about_off_actor(job_long) { Ok(b) => b; Err(e) => panic("long thread prep: " + e) }
+  debug_assert(saw_long, "long thread >16384 backfills all entries and finds pending card n=16500")
+  let c_long = match db.tx(fn(t : sql_db::Db) -> Result[ConnectPostCommitted, sql_db::SqlError] {
+    connect_post_commit_in_tx(t, job_long, base_codec::json_obj([]), "1800.16501", None, 20001L, require_pending_card=saw_long)
+  }) { Ok(c) => c; Err(e) => panic("long thread commit: " + e.message) }
+  debug_assert(c_long.state_recorded, "long thread need_human committed")
+  let r_long = match db.first("SELECT declared, about_n, about_ts FROM turns WHERE id='turn-long'", []) { Ok(Some(r)) => r; _ => panic("turn-long") }
+  debug_assert(text_column(r_long, "declared") == "block" && int_column(r_long, "about_n") == 16500L && text_column(r_long, "about_ts") == "1800.16500", "long thread points to pending card n=16500")
+
+  // 6. Internal CHAT/... chat_post(need_human, about=None) shares the exact same default pending-card rule:
+  //    (a) no pending card -> about_thread/about_n/about_ts are NULL;
+  //    (b) post carries card -> points to its own card;
+  //    (c) existing pending card + plain explanation -> points to the existing pending card!
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(3,'chat','CHAT','1900.1','InternalChat',1000,'" + key + "');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(3,'" + key + "','ember',1000);" +
+      "UPDATE turns SET ended_at=20002, outcome='completed' WHERE id='turn-long';" +
+      "INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('turn-int', '" + key + "', 3, 'input', 20003);",
+    ).is_ok(),
+    "seed internal chat thread 3",
+  )
+  let owner = wt_test_owner(dir)
+  let int_plain = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str("CHAT/1900.1")), ("text", base_codec::json_str("Plain question")), ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("answer"))]), true, 20004L)
+  debug_assert(!(prop(int_plain, "isError") is Bool(true)), "internal plain need_human ok")
+  let ri1 = match db.first("SELECT about_thread, about_n, about_ts FROM turns WHERE id='turn-int'", []) { Ok(Some(r)) => r; _ => panic("turn-int 1") }
+  debug_assert(sql_db::row_val(ri1, "about_thread") is base_codec::Json::Null && sql_db::row_val(ri1, "about_n") is base_codec::Json::Null && sql_db::row_val(ri1, "about_ts") is base_codec::Json::Null, "internal plain need_human with no card leaves about NULL")
+  let card_obj = base_codec::json_obj([("type", base_codec::json_str("options")), ("options", base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("Go"))])]))])
+  let int_card = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str("CHAT/1900.1")), ("text", base_codec::json_str("Pick one")), ("card", card_obj), ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("pick"))]), true, 20005L)
+  debug_assert(!(prop(int_card, "isError") is Bool(true)), "internal card need_human ok")
+  let ri2 = match db.first("SELECT about_n FROM turns WHERE id='turn-int'", []) { Ok(Some(r)) => r; _ => panic("turn-int 2") }
+  debug_assert(int_column(ri2, "about_n") == 2L, "internal card post points to its own card n=2")
+  let int_follow = post_state_at(db, owner, key, base_codec::json_obj([("to", base_codec::json_str("CHAT/1900.1")), ("text", base_codec::json_str("Please approve above")), ("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("approve"))]), true, 20006L)
+  debug_assert(!(prop(int_follow, "isError") is Bool(true)), "internal follow-up need_human ok")
+  let ri3 = match db.first("SELECT about_n FROM turns WHERE id='turn-int'", []) { Ok(Some(r)) => r; _ => panic("turn-int 3") }
+  debug_assert(int_column(ri3, "about_n") == 2L, "internal follow-up without card still points to pending card n=2")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

@@ -1,0 +1,863 @@
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "http"
+import "station_common"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+
+// End-to-end in-process HTTP behavioral tests for interactive logins (`console`, `kimi`, `copilot`, `cursor`)
+// and Kimi OAuth token renewal + concurrency CAS guard + backoff + refusal + cancellation + shared Copilot re-login.
+// Zero external subprocesses (no python3/node): deterministic <1ms execution on Linux, macOS, and Windows.
+
+struct IlStub {
+  mut n : Int
+  mut approved : Bool
+  mut denied : Bool
+  mut expired : Bool
+  mut signed_out : Bool
+  mut t503 : Bool
+  mut mint_fail : Bool
+  mut dev : String
+  mut cur_uuid : String
+  mut cur_ver : String
+}
+
+fn IlStub::new() -> IlStub {
+  IlStub::{ n: 0, approved: false, denied: false, expired: false, signed_out: false, t503: false, mint_fail: false, dev: "", cur_uuid: "", cur_ver: "" }
+}
+
+fn il_stub_path(url : String) -> String {
+  let scheme_at = url.index_of("://")
+  let scheme_end = if scheme_at >= 0 { scheme_at + 3 } else { 0 }
+  let rest = url.slice(scheme_end, url.length())
+  let slash = rest.index_of("/")
+  if slash >= 0 { rest.slice(slash, rest.length()) } else { "/" }
+}
+
+fn il_stub_hdr(hdrs : Array[(String, String)], name : String) -> String {
+  let want = station_common::ascii_lower(name)
+  for kv in hdrs {
+    if station_common::ascii_lower(kv.0) == want { return kv.1 }
+  }
+  ""
+}
+
+fn il_stub_form(raw : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  if raw == "" { return out }
+  for part in raw.split("&") {
+    let eq = part.index_of("=")
+    if eq >= 0 {
+      let k = http::url_decode(part.slice(0, eq).replace("+", " "))
+      let v = http::url_decode(part.slice(eq + 1, part.length()).replace("+", " "))
+      out.set(k, v)
+    } else {
+      out.set(http::url_decode(part.replace("+", " ")), "")
+    }
+  }
+  out
+}
+
+fn IlStub::handle(self : IlStub, method : String, url : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+  let path = il_stub_path(url)
+  if method == "GET" {
+    if path == "/__state" {
+      return Ok((200, base_codec::json_stringify(base_codec::json_obj([
+        ("n", base_codec::json_int(self.n)),
+        ("dev", base_codec::json_str(self.dev)),
+        ("cur_uuid", base_codec::json_str(self.cur_uuid)),
+        ("cur_ver", base_codec::json_str(self.cur_ver)),
+      ]))))
+    }
+    if path == "/console/api/user" {
+      return Ok((200, "{\"id\":\"u1\",\"email\":\"lin@example.com\"}"))
+    }
+    if path == "/console/api/orgs" {
+      return Ok((200, "[{\"id\":\"wrk_1\",\"name\":\"Personal\"}]"))
+    }
+    return Ok((404, "{}"))
+  }
+  if method == "POST" {
+    if path == "/__ctrl" {
+      match base_codec::json_parse(body) {
+        Ok(j) => {
+          match base_codec::json_get(j, "approved") { Some(Bool(b)) => self.approved = b; _ => () }
+          match base_codec::json_get(j, "denied") { Some(Bool(b)) => self.denied = b; _ => () }
+          match base_codec::json_get(j, "expired") { Some(Bool(b)) => self.expired = b; _ => () }
+          match base_codec::json_get(j, "signed_out") { Some(Bool(b)) => self.signed_out = b; _ => () }
+          match base_codec::json_get(j, "t503") { Some(Bool(b)) => self.t503 = b; _ => () }
+          match base_codec::json_get(j, "mint_fail") { Some(Bool(b)) => self.mint_fail = b; _ => () }
+        }
+        Err(_) => ()
+      }
+      return Ok((200, "{\"ok\":true}"))
+    }
+    let form = il_stub_form(body)
+    if path == "/console/auth/device/code" {
+      return Ok((200, "{\"device_code\":\"dc_1\",\"user_code\":\"WXYZ-1234\",\"verification_uri_complete\":\"/console/device?user_code=WXYZ-1234\",\"expires_in\":600,\"interval\":1}"))
+    }
+    if path == "/console/auth/device/token" {
+      if self.denied { return Ok((400, "{\"error\":\"access_denied\"}")) }
+      if self.expired { return Ok((400, "{\"error\":\"expired_token\"}")) }
+      if !self.approved {
+        self.n += 1
+        let err = if self.n == 1 { "authorization_pending" } else { "slow_down" }
+        return Ok((400, "{\"error\":\"" + err + "\"}"))
+      }
+      self.n += 1
+      let ns = self.n.to_string()
+      return Ok((200, "{\"access_token\":\"st_" + ns + "\",\"refresh_token\":\"rt_" + ns + "\",\"expires_in\":2592000,\"org_id\":\"wrk_1\"}"))
+    }
+    if path == "/api/oauth/device_authorization" {
+      if form.get("client_id").unwrap_or("") != "17e5f671-d194-4dfb-9706-5516cb48c098" {
+        return Ok((400, "{\"error\":\"invalid_client\"}"))
+      }
+      self.dev = il_stub_hdr(hdrs, "X-Msh-Device-Id")
+      return Ok((200, "{\"device_code\":\"kdc\",\"user_code\":\"ABCD-1234\",\"verification_uri_complete\":\"https://www.kimi.com/code/authorize_device?user_code=ABCD-1234\",\"expires_in\":1800,\"interval\":1}"))
+    }
+    if path == "/api/oauth/token" {
+      if form.get("client_id").unwrap_or("") != "17e5f671-d194-4dfb-9706-5516cb48c098" {
+        return Ok((400, "{\"error\":\"invalid_client\"}"))
+      }
+      let dev = il_stub_hdr(hdrs, "X-Msh-Device-Id")
+      if form.get("grant_type").unwrap_or("") == "refresh_token" {
+        if self.t503 { return Ok((503, "{\"error\":\"raw secret provider text sk-leak-999\"}")) }
+        if self.signed_out || dev != self.dev { return Ok((401, "{\"error\":\"invalid_grant\"}")) }
+        self.n += 1
+        let ns = self.n.to_string()
+        return Ok((200, "{\"access_token\":\"kt_" + ns + "\",\"refresh_token\":\"kr_" + ns + "\",\"expires_in\":900}"))
+      }
+      if self.denied { return Ok((400, "{\"error\":\"access_denied\"}")) }
+      if !self.approved { return Ok((400, "{\"error\":\"authorization_pending\"}")) }
+      self.n += 1
+      let ns = self.n.to_string()
+      return Ok((200, "{\"access_token\":\"kt_" + ns + "\",\"refresh_token\":\"kr_" + ns + "\",\"expires_in\":900}"))
+    }
+    if path == "/login/device/code" {
+      return Ok((200, "{\"device_code\":\"gh_dc\",\"user_code\":\"GH-9999\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":900,\"interval\":1}"))
+    }
+    if path == "/login/oauth/access_token" {
+      if self.denied { return Ok((200, "{\"error\":\"access_denied\"}")) }
+      if !self.approved { return Ok((200, "{\"error\":\"authorization_pending\"}")) }
+      return Ok((200, "{\"access_token\":\"gho_fake_1\"}"))
+    }
+    if path == "/backend/auth/poll" {
+      match base_codec::json_parse(body) {
+        Ok(j) => {
+          self.cur_uuid = field(j, "uuid")
+          self.cur_ver = field(j, "verifier")
+        }
+        Err(_) => ()
+      }
+      if !self.approved { return Ok((404, "{\"error\":\"not_found\"}")) }
+      return Ok((200, "{\"accessToken\":\"fake-cur-session\"}"))
+    }
+    if path == "/backend/aiserver.v1.DashboardService/CreateUserApiKey" {
+      if self.mint_fail { return Ok((401, "{\"message\":\"session expired\"}")) }
+      return Ok((200, "{\"apiKey\":\"crsr_fake_1\"}"))
+    }
+    if path == "/backend/aiserver.v1.DashboardService/GetMe" {
+      return Ok((200, "{\"email\":\"lin@example.com\"}"))
+    }
+  }
+  Ok((404, "{}"))
+}
+
+fn IlStub::http_fn(self : IlStub) -> (String, String, Array[(String, String)], String) -> Result[(Int, String), String] {
+  fn(method : String, url : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    self.handle(method, url, hdrs, body)
+  }
+}
+
+fn il_ctrl(http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String], base : String, json_body : String) -> Unit {
+  match http_fn("POST", base + "/__ctrl", [("content-type", "application/json")], json_body) {
+    Ok((200, _)) => ()
+    _ => panic("ctrl call failed")
+  }
+}
+
+fn il_state(http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String], base : String) -> base_codec::Json {
+  match http_fn("GET", base + "/__state", [], "") {
+    Ok((200, text)) => match base_codec::json_parse(text) { Ok(j) => j; Err(_) => panic("bad state json") }
+    _ => panic("state call failed")
+  }
+}
+
+fn il_temp_dir(tag : String) -> String {
+  let dir = "/tmp/sf-il-test-" + tag + "-" + (clock_monotonic_us() & 0xFFFFFFL).to_string()
+  let _ = station_sys::mkdir_p(dir + "/homes")
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[]}\n".to_bytes())
+  dir
+}
+
+fn il_config_updater(dir : String) -> ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+  fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+    let fs = read_config_fields_local(dir)
+    let _ = f(fs)?
+    let out = base_codec::json_stringify(base_codec::json_obj(fs)) + "\n"
+    if !station_sys::write_file_atomic(dir + "/config.json", out.to_bytes()) {
+      return Err("write failed")
+    }
+    Ok(())
+  }
+}
+
+fn il_read_str(path : String) -> String {
+  match station_sys::read_file_strict(path) { Ok(b) => b.to_string(); Err(_) => "" }
+}
+
+fn il_new_box() -> host_runtime::Mailbox[Request] {
+  let r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  match r { Ok(b) => b; Err(e) => panic(e) }
+}
+
+fn il_find_profile(dir : String, id : String) -> base_codec::Json {
+  let cfg = base_codec::json_obj(read_config_fields_local(dir))
+  match prop(cfg, "profiles") {
+    Arr(ps) => { for p in ps { if field(p, "id") == id { return p } }; base_codec::json_null() }
+    _ => base_codec::json_null()
+  }
+}
+
+// Drains the next queued `ProfileWork::LoginFinish` from `pool.queue`, runs the REAL production
+// `run_interactive_finish_and_settle_with`, posts `Request::Profiled(LoginFinished(...))` into `box`,
+// receives it back from `box`, and delivers it to `door.apply_interactive_login_finished_with`.
+fn il_run_queued_finish(
+  pool : WaitPool,
+  box : host_runtime::Mailbox[Request],
+  door : ProfileDoor,
+  base : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+  words : host_upkeep::Words,
+  updater : ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String],
+  notify_share_fn : (String) -> Unit,
+) -> (Bool, Result[LoginSettled, (String, String)]) {
+  let curls = CursorUrls::{ website: base + "/site", backend: base + "/backend", api: base + "/api" }
+  while true {
+    match pool.queue.try_recv() {
+      Ok(Some(Job::Profile(pj))) => match pj.work {
+        LoginFinish(id, run_id, provider, runtime, home, fresh, device_id, access, refresh, exp_ms, org, cancel, gate) => {
+          let mut settled_res : Result[LoginSettled, (String, String)] = Err(("station.login.homeFailed", "cancelled"))
+          pj.run_login_finish(id, run_id, provider, runtime, cancel, fn(kind : InteractiveLoginKind) -> Result[LoginSettled, (String, String)] {
+            let r = run_interactive_finish_and_settle_with(
+              cancel,
+              gate,
+              pj.data,
+              id,
+              kind,
+              runtime,
+              home,
+              fresh,
+              device_id,
+              access,
+              refresh,
+              exp_ms,
+              org,
+              host_shim::wall_ms(),
+              base + "/console",
+              curls,
+              "still.fail",
+              Some(words),
+              http_fn,
+              updater,
+            )
+            settled_res = r
+            r
+          })
+          match box.receive() {
+            Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+              let delivered = door.apply_interactive_login_finished_with(rid, rrun, rres, notify_share_fn)
+              return (delivered, rres)
+            }
+            _ => {
+              // If login was cancelled before worker ran, `run_login_finish` exits early without posting a receipt.
+              if host_runtime::cancelled(cancel) {
+                return (false, settled_res)
+              }
+              panic("production ProfileJob::run_login_finish did not deliver LoginFinished to Mailbox")
+            }
+          }
+        }
+        _ => continue
+      }
+      _ => panic("no queued LoginFinish found in WaitPool")
+    }
+  }
+  panic("unreachable")
+}
+
+fn il_make_door(dir : String, pool : WaitPool, box : host_runtime::Mailbox[Request], stop : host_runtime::CancelToken, pl : ProfileLogins) -> ProfileDoor {
+  ProfileDoor::{
+    data: dir, stop, box, pool, share: None, logins: pl, machine: open_logins(dir),
+    tokens: TokenQuotas::new(), login_cooldown: ProfileLoginCooldown::new(), asks: Map::new(),
+    pending_overviews: PendingOverviews::new(), next: 0L, next_round: 0L,
+    next_kimi_renew: 0L, kimi_scan_in_flight: false, kimi_backoff: Map::new(),
+  }
+}
+
+test "interactive login (console): in-process HTTP device flow, off-actor finish/settle, existing re-login, denied, expired, timeout gate, and cancel" {
+  let stub = IlStub::new()
+  let base = "http://127.0.0.1:1"
+  let dir = il_temp_dir("console")
+  let updater = il_config_updater(dir)
+  let http_fn = stub.http_fn()
+  let words_zh = host_upkeep::Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::product_of("") }
+  let cbase = base + "/console"
+  let curls = CursorUrls::{ website: base + "/site", backend: base + "/backend", api: base + "/api" }
+
+  // 1. Device start resolves relative URL against origin.
+  let grant = match start_console_device(cbase, http_fn) { Ok(g) => g; Err(e) => panic(e) }
+  debug_assert(grant.user_code == "WXYZ-1234", "console user_code")
+  debug_assert(grant.url == base + "/console/device?user_code=WXYZ-1234", "console relative url resolved")
+
+  // 2. Drive ProfileLogins state machine + real off-actor LoginFinish via WaitPool & Mailbox.
+  let pool = WaitPool::new(1, 16)
+  let box = il_new_box()
+  let stop = host_runtime::CancelToken::new()
+  let pl = open_profile_logins(dir, pool=Some(pool), box=Some(box), stop=Some(stop))
+  let door = il_make_door(dir, pool, box, stop, pl)
+  let rep = pl.launch_interactive_login_with("login-oc1", "", "opencode", dir + "/homes/login-oc1", true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep.status == 200, "launch console 200")
+  let job_j = pl.job_json_of("login-oc1")
+  debug_assert(field(job_j, "provider") == "opencode" && prop(job_j, "runtime") is Null, "console job provider & null runtime")
+  let run_id = pl.interactive["login-oc1"].run_id
+  debug_assert(pl.on_interactive_started("login-oc1", run_id, Ok((grant.device_code, grant.user_code, grant.url, grant.expires_in_ms, grant.interval_ms, ""))), "started transitions")
+  debug_assert(pl.pending["login-oc1"].state == "needs_approval", "needs_approval")
+
+  // Poll 1: authorization_pending; Poll 2: slow_down (+5s).
+  debug_assert(match console_device_token(cbase, grant.device_code, http_fn) { Ok(Pending(false)) => true; _ => false }, "poll 1 pending")
+  debug_assert(!pl.on_interactive_polled("login-oc1", run_id, InteractivePollOutcome::Pending(false)), "pending does not emit")
+  let before_iv = pl.interactive["login-oc1"].poll_interval_ms
+  debug_assert(match console_device_token(cbase, grant.device_code, http_fn) { Ok(Pending(true)) => true; _ => false }, "poll 2 slow_down")
+  let _ = pl.on_interactive_polled("login-oc1", run_id, InteractivePollOutcome::Pending(true))
+  debug_assert(pl.interactive["login-oc1"].poll_interval_ms == before_iv + 5000L, "slow_down adds 5s")
+
+  // Poll 3: approved -> queued LoginFinish -> off-actor whoIs + write_console + rename + config.json -> mailbox -> done.
+  il_ctrl(http_fn, base, "{\"approved\":true}")
+  let (acc, ref_tok, exp_ms, org) = match console_device_token(cbase, grant.device_code, http_fn) {
+    Ok(Token(a, r, e, o)) => (a, r, e, o)
+    _ => panic("expected token")
+  }
+  debug_assert(pl.on_interactive_polled("login-oc1", run_id, InteractivePollOutcome::Approved(acc, ref_tok, exp_ms, org)), "approved emits verifying")
+  debug_assert(pl.pending["login-oc1"].state == "verifying", "state verifying")
+  let share_notified : Array[String] = []
+  let (ch1, res1) = il_run_queued_finish(pool, box, door, base, http_fn, words_zh, updater, fn(pid : String) -> Unit { share_notified.push(pid) })
+  debug_assert(ch1 && (match res1 { Ok(Created(pid)) if pid == "opencode-go" => true; _ => false }), "settled opencode-go profile off-actor")
+  debug_assert(share_notified.length() == 0, "console does not notify share")
+  let prof = il_find_profile(dir, "opencode-go")
+  debug_assert(field(prof, "name") == "lin@example.com" && field(prop(prof, "access"), "kind") == "opencode-go" && field(prop(prof, "access"), "key") == acc && prop(prop(prof, "access"), "login") is Bool(true), "config.json opencode-go profile")
+
+  // 3. Existing profile re-login updates config.json key off-actor.
+  let rep_re = pl.launch_interactive_login_with("opencode-go", "", "opencode", dir + "/homes/opencode-go", false, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_re.status == 200, "existing re-login 200")
+  let re_run = pl.interactive["opencode-go"].run_id
+  debug_assert(pl.on_interactive_started("opencode-go", re_run, Ok((grant.device_code, grant.user_code, grant.url, grant.expires_in_ms, grant.interval_ms, ""))), "relogin started")
+  debug_assert(pl.on_interactive_polled("opencode-go", re_run, InteractivePollOutcome::Approved("st_relogin", "rt_relogin", exp_ms, org)), "relogin approved")
+  let (ch2, res2) = il_run_queued_finish(pool, box, door, base, http_fn, words_zh, updater, fn(pid : String) -> Unit { share_notified.push(pid) })
+  debug_assert(ch2 && (match res2 { Ok(Updated(pid)) if pid == "opencode-go" => true; _ => false }), "existing console settled")
+  debug_assert(field(prop(il_find_profile(dir, "opencode-go"), "access"), "key") == "st_relogin", "existing console config key updated")
+
+  // 4. Error flow: access_denied & expired_token.
+  il_ctrl(http_fn, base, "{\"approved\":false,\"denied\":true,\"expired\":false}")
+  debug_assert(match console_device_token(cbase, grant.device_code, http_fn) { Ok(Error(e)) if e == "access_denied" => true; _ => false }, "access_denied parsed")
+  let rep_err = pl.launch_interactive_login_with("login-oc-err", "", "opencode", dir + "/homes/login-oc-err", true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_err.status == 200, "err login launched")
+  let err_run = pl.interactive["login-oc-err"].run_id
+  debug_assert(pl.on_interactive_started("login-oc-err", err_run, Ok((grant.device_code, grant.user_code, grant.url, grant.expires_in_ms, grant.interval_ms, ""))), "err started")
+  debug_assert(pl.on_interactive_polled("login-oc-err", err_run, InteractivePollOutcome::Denied), "denied transitions")
+  debug_assert(pl.pending["login-oc-err"].state == "failed" && pl.pending["login-oc-err"].error == Some(words_zh.tr("station.login.consoleDenied", [])), "denied error message")
+
+  il_ctrl(http_fn, base, "{\"denied\":false,\"expired\":true}")
+  debug_assert(match console_device_token(cbase, grant.device_code, http_fn) { Ok(Error(e)) if e == "expired_token" => true; _ => false }, "expired_token parsed")
+
+  // 5. P1-2 regression: timed-out login closes commit gate (blocks disk write) AND rejects late LoginFinished (never flips back to done).
+  let rep_to = pl.launch_interactive_login_with("login-oc-to", "", "opencode", dir + "/homes/login-oc-to", true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_to.status == 200, "timeout login launched")
+  let to_run = pl.interactive["login-oc-to"].run_id
+  debug_assert(pl.on_interactive_started("login-oc-to", to_run, Ok((grant.device_code, grant.user_code, grant.url, grant.expires_in_ms, grant.interval_ms, ""))), "to started")
+  debug_assert(pl.on_interactive_polled("login-oc-to", to_run, InteractivePollOutcome::Approved("st_late", "rt_late", exp_ms, org)), "to verifying")
+  // Expire while verifying!
+  debug_assert(pl.tick_with(fn(_) { () }, pl.pending["login-oc-to"].expires_at).0, "tick expires verifying login")
+  debug_assert(pl.pending["login-oc-to"].state == "failed", "state is failed after timeout")
+  let (late_ch, late_res) = il_run_queued_finish(pool, box, door, base, http_fn, words_zh, updater, fn(_) -> Unit {})
+  debug_assert(late_res.is_err() && !late_ch, "closed gate blocked disk write and actor ignored late finish")
+  debug_assert(pl.pending["login-oc-to"].state == "failed", "timed-out login stays failed")
+  debug_assert(station_sys::lstat_raw(dir + "/homes/login-oc-to").is_none(), "no home left on disk after timed-out finish")
+  // Even a synthetic Ok(Created) arriving after timeout is rejected by state != verifying guard.
+  let (syn_ch, _) = pl.on_interactive_finished("login-oc-to", to_run, Ok(LoginSettled::Created("bogus")))
+  debug_assert(!syn_ch && pl.pending["login-oc-to"].state == "failed", "synthetic late Ok cannot flip failed -> done")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "interactive login (kimi) + renewal concurrency CAS guard + off-actor scan + safe logs + win32 os_name" {
+  // Cross-platform OS mapping & safe error log sanitization.
+  debug_assert(kimi_os_type("win32") == "Windows_NT", "win32 maps to Windows_NT")
+  debug_assert(kimi_os_type("darwin") == "Darwin" && kimi_os_type("linux") == "Linux", "darwin/linux mapping")
+  let win_hdrs = kimi_headers_with("dev123", "win-box", "win32", "x64")
+  let mut saw_win_model = false
+  for kv in win_hdrs {
+    if kv.0 == "X-Msh-Device-Model" && kv.1 == "Windows_NT x64" { saw_win_model = true }
+  }
+  debug_assert(saw_win_model, "X-Msh-Device-Model carries Windows_NT x64 on win32")
+  debug_assert(kimi_safe_error_code(401, "invalid_grant") == "HTTP 401 (invalid_grant)", "whitelisted code kept")
+  debug_assert(kimi_safe_error_code(503, "raw secret provider text sk-leak-999") == "HTTP 503", "arbitrary provider free-text stripped from logs")
+
+  let stub = IlStub::new()
+  let base = "http://127.0.0.1:1"
+  let dir = il_temp_dir("kimi")
+  let updater = il_config_updater(dir)
+  let http_fn = stub.http_fn()
+  let words_zh = host_upkeep::Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::product_of("") }
+  let curls = CursorUrls::{ website: base + "/site", backend: base + "/backend", api: base + "/api" }
+
+  let dev_id = match new_kimi_device_id() { Ok(d) => d; Err(e) => panic(e) }
+  debug_assert(dev_id.length() == 32, "32-char device_id")
+  let grant = match start_kimi_device(base, dev_id, http_fn) { Ok(g) => g; Err(e) => panic(e) }
+  debug_assert(grant.user_code == "ABCD-1234", "kimi user_code")
+  debug_assert(match kimi_device_token(base, grant.device_code, dev_id, http_fn) { Ok(Pending(false)) => true; _ => false }, "kimi pending")
+  il_ctrl(http_fn, base, "{\"approved\":true}")
+  let (acc, ref_tok, exp_ms) = match kimi_device_token(base, grant.device_code, dev_id, http_fn) {
+    Ok(Token(a, r, e, _)) => (a, r, e)
+    _ => panic("expected kimi token")
+  }
+
+  let pool = WaitPool::new(1, 16)
+  let box = il_new_box()
+  let stop = host_runtime::CancelToken::new()
+  let pl = open_profile_logins(dir, pool=Some(pool), box=Some(box), stop=Some(stop))
+  let door = il_make_door(dir, pool, box, stop, pl)
+  let rep = pl.launch_interactive_login_with("login-km1", "", "kimi", dir + "/homes/login-km1", true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep.status == 200, "launch kimi 200")
+  let run_id = pl.interactive["login-km1"].run_id
+  debug_assert(pl.on_interactive_started("login-km1", run_id, Ok((grant.device_code, grant.user_code, grant.url, grant.expires_in_ms, grant.interval_ms, dev_id))), "kimi started")
+  debug_assert(pl.on_interactive_polled("login-km1", run_id, InteractivePollOutcome::Approved(acc, ref_tok, exp_ms, None)), "kimi approved")
+  let (ch, res) = il_run_queued_finish(pool, box, door, base, http_fn, words_zh, updater, fn(_) -> Unit {})
+  debug_assert(ch && (match res { Ok(Created(pid)) if pid == "kimi-code" => true; _ => false }), "settled kimi-code profile off-actor")
+  let prof = il_find_profile(dir, "kimi-code")
+  debug_assert(field(prof, "name") == "Kimi Code" && field(prop(prof, "access"), "provider") == "kimi-code" && prop(prop(prof, "access"), "key") is Null, "no key stored in config.json for kimi")
+  let home = dir + "/homes/kimi-code"
+  debug_assert(il_read_str(home + "/kimi-code.token") == "kt_1", "kimi-code.token written by production LoginFinish")
+
+  let now = host_shim::wall_ms()
+  // Renewal: not due -> Ok(false).
+  debug_assert(match renew_kimi_profile_core(home, base, now, http_fn) { Ok(false) => true; _ => false }, "not due skips renewal")
+
+  // Renewal: due -> Ok(true), rotates kt_1/kr_1 -> kt_2/kr_2.
+  let due_now = now + 600000L
+  debug_assert(match renew_kimi_profile_core(home, base, due_now, http_fn) { Ok(true) => true; _ => false }, "due renews token")
+  let after = match read_kimi(home) { Some(l) => l; None => panic("missing kimi") }
+  debug_assert(after.access == "kt_2" && after.refresh == "kr_2" && il_read_str(home + "/kimi-code.token") == "kt_2", "rotated kt_2/kr_2")
+
+  // P1-1 regression: concurrent re-login/rotation replaces `kimi-code.json` while a stale renewal returns 401 ->
+  // stale refusal MUST NOT overwrite the newer credentials!
+  let race_http = fn(_m : String, _u : String, _h : Array[(String, String)], _b : String) -> Result[(Int, String), String] {
+    // Simulate a concurrent sign-in writing newer credentials before our HTTP 401 returns.
+    let _ = write_kimi(home, KimiLogin::{ access: "kt_fresh", refresh: "kr_fresh", expires_at: due_now + 900000L, life_ms: 900000L, device_id: dev_id })
+    Ok((401, "{\"error\":\"invalid_grant\"}"))
+  }
+  debug_assert(match renew_kimi_profile_core(home, base, due_now + 600000L, race_http) { Ok(false) => true; _ => false }, "stale 401 yields Ok(false) when newer login exists")
+  let preserved = match read_kimi(home) { Some(l) => l; None => panic("missing kimi after race") }
+  debug_assert(preserved.access == "kt_fresh" && preserved.refresh == "kr_fresh", "concurrent fresh login NOT overwritten by stale refusal")
+
+  // Restore kr_2, verify transient 503 returns sanitized safe error code (no raw provider text).
+  debug_assert(write_kimi(home, KimiLogin::{ access: "kt_2", refresh: "kr_2", expires_at: due_now + 1000L, life_ms: 900000L, device_id: dev_id }).is_ok(), "restore due kimi")
+  il_ctrl(http_fn, base, "{\"t503\":true}")
+  let scan_t = run_scan_renew_kimis_with(dir, base, due_now, [], http_fn)
+  debug_assert(scan_t.length() == 1 && scan_t[0].1 == "transient" && scan_t[0].2 == "HTTP 503", "off-actor scan strips raw 503 text")
+  debug_assert(kimi_backoff_ms(1) == 60000L && kimi_backoff_ms(2) == 120000L && kimi_backoff_ms(10) == 900000L, "exponential backoff capped at 15m")
+
+  // Refused 401 drops refresh token.
+  il_ctrl(http_fn, base, "{\"t503\":false,\"signed_out\":true}")
+  debug_assert(match renew_kimi_profile_core(home, base, due_now, http_fn) { Err(Refused(401, safe)) if safe == "HTTP 401 (invalid_grant)" => true; _ => false }, "401 refused with safe code")
+  let dropped = match read_kimi(home) { Some(l) => l; None => panic("missing kimi after 401") }
+  debug_assert(dropped.refresh == "", "refused drops refresh token")
+
+  // P1-5 regression: ProfileDoor::kimi_renew_round_local enqueues a single off-actor ScanRenewKimis without blocking actor.
+  door.kimi_renew_round_local(due_now)
+  debug_assert(door.kimi_scan_in_flight, "kimi_renew_round_local marks scan in-flight and submits ScanRenewKimis")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "interactive login (copilot & cursor): real worker LoginFinish, shared Copilot LoginUpdated, Cursor CSPRNG fail-closed, errors, and cancel" {
+  let stub = IlStub::new()
+  let base = "http://127.0.0.1:1"
+  let dir = il_temp_dir("copcur")
+  let updater = il_config_updater(dir)
+  let http_fn = stub.http_fn()
+  let words_zh = host_upkeep::Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::product_of("") }
+  let curls = CursorUrls::{ website: base + "/site", backend: base + "/backend", api: base + "/api" }
+
+  // P1-4 regression: Cursor CSPRNG failure fails closed (never falls back to hardcoded constants).
+  debug_assert(cursor_handshake_with(curls, Err("no entropy"), Ok("0123456789abcdef0123456789abcdef")).is_err(), "cursor fails closed on verifier RNG error")
+  debug_assert(cursor_handshake_with(curls, Ok("0123456789abcdef0123456789abcdef".to_bytes()), Err("no entropy")).is_err(), "cursor fails closed on uuid RNG error")
+
+  // --- Copilot (real off-actor LoginFinish through WaitPool + Mailbox) ---
+  let gh_grant = match start_copilot_device(base + "/login/device/code", http_fn) { Ok(g) => g; Err(e) => panic(e) }
+  debug_assert(gh_grant.user_code == "GH-9999", "copilot user_code")
+  debug_assert(match copilot_device_token(base + "/login/oauth/access_token", gh_grant.device_code, http_fn) { Ok(Pending(false)) => true; _ => false }, "copilot pending")
+  il_ctrl(http_fn, base, "{\"approved\":true}")
+  let gh_tok = match copilot_device_token(base + "/login/oauth/access_token", gh_grant.device_code, http_fn) { Ok(Token(t, _, _, _)) => t; _ => panic("expected copilot token") }
+  debug_assert(gh_tok == "gho_fake_1", "copilot token")
+
+  let pool = WaitPool::new(1, 16)
+  let box = il_new_box()
+  let stop = host_runtime::CancelToken::new()
+  let pl = open_profile_logins(dir, pool=Some(pool), box=Some(box), stop=Some(stop))
+  let door = il_make_door(dir, pool, box, stop, pl)
+  let rep_cop = pl.launch_interactive_login_with("login-cop1", "copilot", "copilot", dir + "/homes/login-cop1", true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_cop.status == 200, "launch copilot 200")
+  let cop_run = pl.interactive["login-cop1"].run_id
+  debug_assert(pl.on_interactive_started("login-cop1", cop_run, Ok((gh_grant.device_code, gh_grant.user_code, gh_grant.url, gh_grant.expires_in_ms, gh_grant.interval_ms, ""))), "copilot started")
+  debug_assert(pl.on_interactive_polled("login-cop1", cop_run, InteractivePollOutcome::Approved(gh_tok, "", 31536000000L, None)), "copilot approved")
+  let share_notified : Array[String] = []
+  let (cch, cres) = il_run_queued_finish(pool, box, door, base, http_fn, words_zh, updater, fn(pid : String) -> Unit { share_notified.push(pid) })
+  debug_assert(cch && (match cres { Ok(Created(pid)) if pid == "copilot-subscription" => true; _ => false }), "copilot profile settled via real LoginFinish")
+  // Assert exact non-empty token written by production LoginFinish (kills empty-token mutant!).
+  debug_assert(il_read_str(dir + "/homes/copilot-subscription/copilot/github-token") == "gho_fake_1\n", "copilot token persisted by production LoginFinish")
+  debug_assert(share_notified.length() == 1 && share_notified[0] == "copilot-subscription", "fresh copilot notifies share")
+
+  // P1-3 regression: existing shared Copilot profile re-login MUST notify share (`LoginUpdated`) to invalidate borrower leases!
+  let rep_re = pl.launch_interactive_login_with("copilot-subscription", "copilot", "copilot", dir + "/homes/copilot-subscription", false, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_re.status == 200, "existing copilot re-login 200")
+  let re_run = pl.interactive["copilot-subscription"].run_id
+  debug_assert(pl.on_interactive_started("copilot-subscription", re_run, Ok((gh_grant.device_code, gh_grant.user_code, gh_grant.url, gh_grant.expires_in_ms, gh_grant.interval_ms, ""))), "relogin copilot started")
+  debug_assert(pl.on_interactive_polled("copilot-subscription", re_run, InteractivePollOutcome::Approved("gho_fake_2", "", 31536000000L, None)), "relogin copilot approved")
+  let (rch, rres) = il_run_queued_finish(pool, box, door, base, http_fn, words_zh, updater, fn(pid : String) -> Unit { share_notified.push(pid) })
+  debug_assert(rch && (match rres { Ok(Updated(pid)) if pid == "copilot-subscription" => true; _ => false }), "existing copilot settled")
+  debug_assert(il_read_str(dir + "/homes/copilot-subscription/copilot/github-token") == "gho_fake_2\n", "existing copilot token rotated")
+  debug_assert(share_notified.length() == 2 && share_notified[1] == "copilot-subscription", "existing shared copilot re-login emits LoginUpdated")
+
+  il_ctrl(http_fn, base, "{\"approved\":false,\"denied\":true}")
+  debug_assert(match copilot_device_token(base + "/login/oauth/access_token", gh_grant.device_code, http_fn) { Ok(Error(e)) if e == "access_denied" => true; _ => false }, "copilot access_denied")
+
+  // --- Cursor (real off-actor LoginFinish through WaitPool + Mailbox) ---
+  il_ctrl(http_fn, base, "{\"approved\":false,\"denied\":false,\"mint_fail\":false}")
+  let hs = match cursor_handshake(curls) { Ok(h) => h; Err(e) => panic(e) }
+  debug_assert(hs.url.starts_with(base + "/site/loginDeepControl?challenge="), "cursor url format")
+  debug_assert(match poll_cursor(curls, hs.uuid, hs.verifier, http_fn) { Ok(None) => true; _ => false }, "cursor 404 pending")
+  il_ctrl(http_fn, base, "{\"approved\":true}")
+  let cur_sess = match poll_cursor(curls, hs.uuid, hs.verifier, http_fn) { Ok(Some(t)) => t; _ => panic("expected cursor session") }
+  let st = il_state(http_fn, base)
+  let seen_uuid = field(st, "cur_uuid")
+  let seen_verifier = field(st, "cur_ver")
+  debug_assert(seen_uuid == hs.uuid && seen_verifier == hs.verifier, "verifier sent in POST body")
+  let expected_challenge = base_codec::base64url_encode(crypto::sha256(seen_verifier.to_bytes()))
+  debug_assert(hs.url.contains("challenge=" + expected_challenge), "PKCE challenge matches sha256(verifier)")
+
+  let rep_cur = pl.launch_interactive_login_with("login-cur1", "cursor", "", dir + "/homes/login-cur1", true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_cur.status == 200 && pl.pending["login-cur1"].state == "needs_approval" && pl.pending["login-cur1"].user_code.is_none(), "cursor starts in needs_approval with no code")
+  let cur_run = pl.interactive["login-cur1"].run_id
+  debug_assert(pl.on_interactive_polled("login-cur1", cur_run, InteractivePollOutcome::Approved(cur_sess, "", 0L, None)), "cursor approved")
+  let (kch, kres) = il_run_queued_finish(pool, box, door, base, http_fn, words_zh, updater, fn(pid : String) -> Unit { share_notified.push(pid) })
+  debug_assert(kch && (match kres { Ok(Created(pid)) if pid == "lin-example-com" => true; _ => false }), "cursor profile settled via real LoginFinish")
+  debug_assert(field(il_find_profile(dir, "lin-example-com"), "runtime") == "cursor", "cursor runtime in config")
+  let cur_kept = match read_cursor(dir + "/homes/lin-example-com") { Some(c) => c; None => panic("missing cursor auth.json") }
+  debug_assert(cur_kept.api_key == "crsr_fake_1" && cur_kept.email == Some("lin@example.com"), "cursor auth.json written by production LoginFinish")
+
+  // Cursor error flow: CreateUserApiKey 401.
+  il_ctrl(http_fn, base, "{\"mint_fail\":true}")
+  debug_assert(mint_cursor_key(curls, cur_sess, "still.fail", http_fn).is_err(), "cursor mint error propagated")
+
+  // Cancel flow: drop_login closes gate, blocks queued finish from writing home.
+  let rep_can = pl.launch_interactive_login_with("login-cur-can", "cursor", "", dir + "/homes/login-cur-can", true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_can.status == 200, "cancel login launched")
+  let can_run = pl.interactive["login-cur-can"].run_id
+  let can_tok = pl.interactive["login-cur-can"].cancel
+  debug_assert(pl.on_interactive_polled("login-cur-can", can_run, InteractivePollOutcome::Approved(cur_sess, "", 0L, None)), "cancel verifying")
+  debug_assert(pl.drop_login("login-cur-can", workspace=Some("ws1")).status == 200, "drop_login 200")
+  debug_assert(host_runtime::cancelled(can_tok), "cancel token set")
+  let (c_ch, c_res) = il_run_queued_finish(pool, box, door, base, http_fn, words_zh, updater, fn(_) -> Unit {})
+  debug_assert(c_res.is_err() && !c_ch && station_sys::lstat_raw(dir + "/homes/login-cur-can").is_none(), "cancelled login writes nothing to home")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "interactive login R3: committed-before-timeout race, off-actor rm_rf, kimi_renew_delay in-flight None, and production ProfileJob::run_login_finish E2E" {
+  let dir = il_temp_dir("r3")
+  let words_zh = host_upkeep::Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::product_of("") }
+  let curls = CursorUrls::{ website: "http://127.0.0.1:1/site", backend: "http://127.0.0.1:1/backend", api: "http://127.0.0.1:1/api" }
+  let updater = il_config_updater(dir)
+
+  // 1. P1 #4: `kimi_renew_delay` MUST return `None` while `kimi_scan_in_flight == true` even after 61s (no 0ms busy-loop).
+  let pool1 = WaitPool::new(1, 16)
+  let box1 = il_new_box()
+  let stop1 = host_runtime::CancelToken::new()
+  let pl1 = open_profile_logins(dir, pool=Some(pool1), box=Some(box1), stop=Some(stop1))
+  let door1 = il_make_door(dir, pool1, box1, stop1, pl1)
+  let t0 = 1000000L
+  debug_assert(door1.kimi_renew_delay(t0) == Some(0L), "initial kimi_renew_delay is Some(0)")
+  door1.kimi_renew_round_local(t0)
+  debug_assert(door1.kimi_scan_in_flight, "scan in flight")
+  debug_assert(door1.kimi_renew_delay(t0 + 61000L).is_none(), "kimi_renew_delay is None while scan is in flight after 61s")
+  door1.kimi_scan_in_flight = false
+  door1.next_kimi_renew = t0 + 61000L + KIMI_RENEW_EVERY_MS
+  debug_assert(door1.kimi_renew_delay(t0 + 61000L) == Some(KIMI_RENEW_EVERY_MS), "kimi_renew_delay resumes after scan completes")
+
+  // 2. P1 #2 & #3 (a): Worker commits & queues LoginFinished via production `ProfileJob::run_login_finish` ->
+  //    actor ticks timeout BEFORE reading Mailbox -> actor MUST still confirm `done` + `created` + `LoginUpdated`.
+  let pool2 = WaitPool::new(1, 16)
+  let box2 = il_new_box()
+  let stop2 = host_runtime::CancelToken::new()
+  let pl2 = open_profile_logins(dir, pool=Some(pool2), box=Some(box2), stop=Some(stop2))
+  let door2 = il_make_door(dir, pool2, box2, stop2, pl2)
+  let home_race = dir + "/homes/login-race"
+  let rep_race = pl2.launch_interactive_login_with("login-race", "copilot", "copilot", home_race, true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_race.status == 200, "race launch 200")
+  let race_run = pl2.interactive["login-race"].run_id
+  debug_assert(pl2.on_interactive_started("login-race", race_run, Ok(("dc", "UC", "https://example.test", 60000L, 5000L, ""))), "race started")
+  debug_assert(pl2.on_interactive_polled("login-race", race_run, InteractivePollOutcome::Approved("gho_race_ok", "", 31536000000L, None)), "race approved")
+  // Drain LoginDeviceStart + run queued LoginFinish via production `pj.run_login_finish` BEFORE timeout tick,
+  // leaving LoginFinished sitting in Mailbox.
+  let mut ran_finish = false
+  while !ran_finish {
+    match pool2.queue.try_recv() {
+      Ok(Some(Job::Profile(pj))) => match pj.work {
+        LoginFinish(id, run_id, provider, runtime, home, fresh, device_id, access, refresh, exp_ms, org, cancel, gate) => {
+          pj.run_login_finish(id, run_id, provider, runtime, cancel, fn(kind : InteractiveLoginKind) -> Result[LoginSettled, (String, String)] {
+            run_interactive_finish_and_settle_with(cancel, gate, pj.data, id, kind, runtime, home, fresh, device_id, access, refresh, exp_ms, org, host_shim::wall_ms(), "http://127.0.0.1:1", curls, "still.fail", Some(words_zh), IlStub::new().http_fn(), updater)
+          })
+          ran_finish = true
+        }
+        _ => ()
+      }
+      _ => panic("missing LoginFinish for race")
+    }
+  }
+  // Actor processes timeout BEFORE draining Mailbox!
+  let race_exp = pl2.pending["login-race"].expires_at
+  debug_assert(pl2.tick_with(fn(_) { () }, race_exp + 1L).0, "timeout ticked while LoginFinished already in mailbox")
+  // Now actor drains Mailbox and applies the already-committed receipt sent by production `ProfileJob::run_login_finish`.
+  let race_notified : Array[String] = []
+  let applied_race = match box2.receive() {
+    Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+      door2.apply_interactive_login_finished_with(rid, rrun, rres, fn(pid : String) -> Unit { race_notified.push(pid) })
+    }
+    _ => panic("expected queued LoginFinished in mailbox from production ProfileJob::run_login_finish")
+  }
+  debug_assert(applied_race, "committed receipt accepted after timeout tick")
+  debug_assert(pl2.pending["login-race"].state == "done" && pl2.pending["login-race"].error.is_none(), "state confirmed done with no error")
+  debug_assert(pl2.pending["login-race"].created == Some("copilot-subscription"), "created profile id recorded")
+  debug_assert(il_read_str(dir + "/homes/copilot-subscription/copilot/github-token") == "gho_race_ok\n", "race copilot token persisted")
+  debug_assert(race_notified.length() == 1 && race_notified[0] == "copilot-subscription", "LoginUpdated fired for committed-before-timeout login")
+
+  // 3. P1 #2 (b): Timeout BEFORE commit MUST NOT synchronously rm_rf on actor (offloads `RemoveLoginHome` to WaitPool).
+  let home_async = dir + "/homes/login-async-rm"
+  let _ = station_sys::mkdir_p(home_async)
+  let _ = station_sys::write_file_atomic(home_async + "/marker.txt", "keep-until-worker".to_bytes())
+  let rep_arm = pl2.launch_interactive_login_with("login-async-rm", "copilot", "copilot", home_async, true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_arm.status == 200, "async-rm launch 200")
+  let arm_exp = pl2.pending["login-async-rm"].expires_at
+  debug_assert(pl2.tick_with(fn(_) { () }, arm_exp + 1L).0, "async-rm timeout ticked")
+  debug_assert(station_sys::lstat_raw(home_async + "/marker.txt").is_some(), "actor did NOT synchronously rm_rf home on timeout")
+  let mut saw_rm_job = false
+  while true {
+    match pool2.queue.try_recv() {
+      Ok(Some(Job::Profile(pj))) => match pj.work {
+        RemoveLoginHome(path) if path == home_async => {
+          saw_rm_job = true
+          break
+        }
+        _ => ()
+      }
+      _ => break
+    }
+  }
+  debug_assert(saw_rm_job, "RemoveLoginHome offloaded to WaitPool")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "interactive login R4: drop_login preserves already-committed fresh & existing Copilot logins for done + LoginUpdated + CheckAny" {
+  let dir = il_temp_dir("r4")
+  let words_zh = host_upkeep::Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::product_of("") }
+  let curls = CursorUrls::{ website: "http://127.0.0.1:1/site", backend: "http://127.0.0.1:1/backend", api: "http://127.0.0.1:1/api" }
+  let updater = il_config_updater(dir)
+  let pool = WaitPool::new(1, 16)
+  let box = il_new_box()
+  let stop = host_runtime::CancelToken::new()
+  let pl = open_profile_logins(dir, pool=Some(pool), box=Some(box), stop=Some(stop))
+  let door = il_make_door(dir, pool, box, stop, pl)
+  let share_notified : Array[String] = []
+
+  // Helper: drain queued LoginFinish and run production `pj.run_login_finish` (leaving receipt in `box`).
+  let run_finish_to_mailbox = fn() -> Unit {
+    let mut ran = false
+    while !ran {
+      match pool.queue.try_recv() {
+        Ok(Some(Job::Profile(pj))) => match pj.work {
+          LoginFinish(id, run_id, provider, runtime, home, fresh, device_id, access, refresh, exp_ms, org, cancel, gate) => {
+            pj.run_login_finish(id, run_id, provider, runtime, cancel, fn(kind : InteractiveLoginKind) -> Result[LoginSettled, (String, String)] {
+              run_interactive_finish_and_settle_with(cancel, gate, pj.data, id, kind, runtime, home, fresh, device_id, access, refresh, exp_ms, org, host_shim::wall_ms(), "http://127.0.0.1:1", curls, "still.fail", Some(words_zh), IlStub::new().http_fn(), updater)
+            })
+            ran = true
+          }
+          _ => ()
+        }
+        _ => panic("missing LoginFinish in pool.queue")
+      }
+    }
+  }
+  let has_check_any = fn(target_pid : String) -> Bool {
+    let mut found = false
+    while true {
+      match pool.queue.try_recv() {
+        Ok(Some(Job::Profile(pj))) => match pj.work {
+          CheckAny(pid, _, _, _, _, _) if pid == target_pid => found = true
+          _ => ()
+        }
+        _ => break
+      }
+    }
+    found
+  }
+
+  // 1. Fresh Copilot: worker commits & queues LoginFinished -> explicit DELETE (`drop_login`) -> drain receipt.
+  let rep1 = pl.launch_interactive_login_with("login-r4-fresh", "copilot", "copilot", dir + "/homes/login-r4-fresh", true, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep1.status == 200, "fresh copilot launch 200")
+  let run1 = pl.interactive["login-r4-fresh"].run_id
+  debug_assert(pl.on_interactive_started("login-r4-fresh", run1, Ok(("dc1", "UC1", "https://example.test", 60000L, 5000L, ""))), "fresh started")
+  debug_assert(pl.on_interactive_polled("login-r4-fresh", run1, InteractivePollOutcome::Approved("gho_r4_fresh", "", 31536000000L, None)), "fresh approved")
+  run_finish_to_mailbox()
+  // Explicit DELETE after worker won commit must return 409 and preserve pending/interactive for settlement!
+  let del1 = pl.drop_login("login-r4-fresh", workspace=Some("ws1"))
+  debug_assert(del1.status == 409 && pl.pending.contains("login-r4-fresh"), "drop_login returns 409 and preserves committed fresh login")
+  let applied1 = match box.receive() {
+    Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+      door.apply_interactive_login_finished_with(rid, rrun, rres, fn(pid : String) -> Unit { share_notified.push(pid) })
+    }
+    _ => panic("expected fresh LoginFinished in mailbox")
+  }
+  debug_assert(applied1, "fresh committed receipt settled after drop_login")
+  debug_assert(pl.pending["login-r4-fresh"].state == "done" && pl.pending["login-r4-fresh"].created == Some("copilot-subscription"), "fresh settled to done")
+  debug_assert(share_notified.length() == 1 && share_notified[0] == "copilot-subscription", "fresh LoginUpdated #1 fired")
+  debug_assert(has_check_any("copilot-subscription"), "fresh CheckAny queued")
+
+  // 2. Existing Copilot re-login: worker commits & queues LoginFinished -> explicit DELETE (`drop_login`) + same-ID replace -> drain receipt.
+  let rep2 = pl.launch_interactive_login_with("copilot-subscription", "copilot", "copilot", dir + "/homes/copilot-subscription", false, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep2.status == 200, "existing copilot launch 200")
+  let run2 = pl.interactive["copilot-subscription"].run_id
+  debug_assert(pl.on_interactive_started("copilot-subscription", run2, Ok(("dc2", "UC2", "https://example.test", 60000L, 5000L, ""))), "existing started")
+  debug_assert(pl.on_interactive_polled("copilot-subscription", run2, InteractivePollOutcome::Approved("gho_r4_relogin", "", 31536000000L, None)), "existing approved")
+  run_finish_to_mailbox()
+  let del2 = pl.drop_login("copilot-subscription", workspace=Some("ws1"))
+  debug_assert(del2.status == 409 && pl.pending.contains("copilot-subscription"), "drop_login preserves committed existing re-login")
+  // Same-ID replacement while committing must also 409 without clobbering the pending commit.
+  let repl = pl.launch_interactive_login_with("copilot-subscription", "copilot", "copilot", dir + "/homes/copilot-subscription", false, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(repl.status == 409, "same-ID replacement during commit returns 409")
+  let applied2 = match box.receive() {
+    Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+      door.apply_interactive_login_finished_with(rid, rrun, rres, fn(pid : String) -> Unit { share_notified.push(pid) })
+    }
+    _ => panic("expected existing LoginFinished in mailbox")
+  }
+  debug_assert(applied2, "existing committed receipt settled after drop_login")
+  debug_assert(pl.pending["copilot-subscription"].state == "done", "existing settled to done")
+  debug_assert(il_read_str(dir + "/homes/copilot-subscription/copilot/github-token") == "gho_r4_relogin\n", "existing token updated")
+  debug_assert(share_notified.length() == 2 && share_notified[1] == "copilot-subscription", "existing LoginUpdated #2 fired")
+  debug_assert(has_check_any("copilot-subscription"), "existing CheckAny queued")
+  // Once settled to `done`, a subsequent `drop_login` succeeds with 200 cleanly.
+  debug_assert(pl.drop_login("copilot-subscription", workspace=Some("ws1")).status == 200, "drop_login succeeds after settlement")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "interactive login R5: DELETE /profiles/:id/login route propagates 409 + job, and Err finish removes interactive lock for recovery" {
+  let dir = il_temp_dir("r5")
+  let words_zh = host_upkeep::Words::{ lang: station_ops::lang_of(Some("zh")), product: station_ops::product_of("") }
+  let curls = CursorUrls::{ website: "http://127.0.0.1:1/site", backend: "http://127.0.0.1:1/backend", api: "http://127.0.0.1:1/api" }
+  let updater = il_config_updater(dir)
+  let pool = WaitPool::new(1, 16)
+  let box = il_new_box()
+  let stop = host_runtime::CancelToken::new()
+  let pl = open_profile_logins(dir, pool=Some(pool), box=Some(box), stop=Some(stop))
+  let door = il_make_door(dir, pool, box, stop, pl)
+
+  // 1. P1 #1: Single authoritative `DELETE /profiles/:id/login` (`profiles_crud.pion:459` -> `delete_profile_login_route`)
+  //    MUST propagate 409 + current `job` when worker already won `LoginCommitGate` (never swallow 409 into `200 {"job":null}`).
+  let home_ok = dir + "/homes/cop-route"
+  let rep_ok = pl.launch_interactive_login_with("cop-route", "copilot", "copilot", home_ok, false, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_ok.status == 200, "launch cop-route 200")
+  let run_ok = pl.interactive["cop-route"].run_id
+  debug_assert(pl.on_interactive_started("cop-route", run_ok, Ok(("dc-r", "UC-R", "https://example.test", 60000L, 5000L, ""))), "started")
+  debug_assert(pl.on_interactive_polled("cop-route", run_ok, InteractivePollOutcome::Approved("gho_r5_ok", "", 31536000000L, None)), "approved")
+  let mut ran1 = false
+  while !ran1 {
+    match pool.queue.try_recv() {
+      Ok(Some(Job::Profile(pj))) => match pj.work {
+        LoginFinish(id, run_id, provider, runtime, home, fresh, device_id, access, refresh, exp_ms, org, cancel, gate) => {
+          pj.run_login_finish(id, run_id, provider, runtime, cancel, fn(kind : InteractiveLoginKind) -> Result[LoginSettled, (String, String)] {
+            run_interactive_finish_and_settle_with(cancel, gate, pj.data, id, kind, runtime, home, fresh, device_id, access, refresh, exp_ms, org, host_shim::wall_ms(), "http://127.0.0.1:1", curls, "still.fail", Some(words_zh), IlStub::new().http_fn(), updater)
+          })
+          ran1 = true
+        }
+        _ => ()
+      }
+      _ => panic("missing LoginFinish for cop-route")
+    }
+  }
+  let mut published = 0
+  let del_route = door.delete_profile_login_route(true, false, "cop-route", "ws1", fn() -> Unit { published += 1 })
+  debug_assert(del_route.status == 409, "DELETE /profiles/:id/login route must return 409 when worker won commit")
+  debug_assert(published == 0, "409 does not publish cancelled state")
+  let del_body = match base_codec::json_parse(del_route.body) { Ok(j) => j; Err(_) => panic("409 body not json") }
+  debug_assert(field(prop(del_body, "job"), "state") == "verifying", "409 body carries active job")
+  // Drain receipt -> settles to done.
+  let share_hit : Array[String] = []
+  let applied = match box.receive() {
+    Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+      door.apply_interactive_login_finished_with(rid, rrun, rres, fn(pid : String) -> Unit { share_hit.push(pid) })
+    }
+    _ => panic("expected cop-route LoginFinished in mailbox")
+  }
+  debug_assert(applied && pl.pending["cop-route"].state == "done" && share_hit.length() == 1, "cop-route settled and notified share")
+
+  // 2. P1 #2: Worker wins commit gate, then disk write FAILS -> actor receives `Err` -> `pending[id]` becomes `failed`
+  //    AND `self.interactive.remove(id)` clears the lock so `drop_login` and re-login both return 200 after fault recovery!
+  let home_fail = dir + "/homes/cop-fail"
+  let _ = station_sys::mkdir_p(home_fail)
+  // Place a regular file at `home_fail/copilot` so `mkdir_p(home_fail/copilot)` / token write fails after commit gate!
+  debug_assert(station_sys::write_file_atomic(home_fail + "/copilot", "obstruct".to_bytes()), "create obstructing file")
+  let rep_f = pl.launch_interactive_login_with("cop-fail", "copilot", "copilot", home_fail, false, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_f.status == 200, "launch cop-fail 200")
+  let run_f = pl.interactive["cop-fail"].run_id
+  debug_assert(pl.on_interactive_started("cop-fail", run_f, Ok(("dc-f", "UC-F", "https://example.test", 60000L, 5000L, ""))), "started fail")
+  debug_assert(pl.on_interactive_polled("cop-fail", run_f, InteractivePollOutcome::Approved("gho_r5_fail", "", 31536000000L, None)), "approved fail")
+  let mut ran2 = false
+  while !ran2 {
+    match pool.queue.try_recv() {
+      Ok(Some(Job::Profile(pj))) => match pj.work {
+        LoginFinish(id, run_id, provider, runtime, home, fresh, device_id, access, refresh, exp_ms, org, cancel, gate) => {
+          pj.run_login_finish(id, run_id, provider, runtime, cancel, fn(kind : InteractiveLoginKind) -> Result[LoginSettled, (String, String)] {
+            run_interactive_finish_and_settle_with(cancel, gate, pj.data, id, kind, runtime, home, fresh, device_id, access, refresh, exp_ms, org, host_shim::wall_ms(), "http://127.0.0.1:1", curls, "still.fail", Some(words_zh), IlStub::new().http_fn(), updater)
+          })
+          ran2 = true
+        }
+        _ => ()
+      }
+      _ => panic("missing LoginFinish for cop-fail")
+    }
+  }
+  let applied_err = match box.receive() {
+    Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+      debug_assert(rres.is_err(), "obstructed copilot write must fail")
+      door.apply_interactive_login_finished_with(rid, rrun, rres, fn(_) -> Unit {})
+    }
+    _ => panic("expected Err LoginFinished in mailbox")
+  }
+  debug_assert(applied_err, "Err receipt applied")
+  debug_assert(pl.pending["cop-fail"].state == "failed" && pl.pending["cop-fail"].error.is_some(), "failed state and error preserved for UI")
+  // Clear fault: BOTH `drop_login` and re-login MUST succeed with 200 (never stuck at 409!).
+  let _ = station_sys::unlink(home_fail + "/copilot")
+  let rep_retry = pl.launch_interactive_login_with("cop-fail", "copilot", "copilot", home_fail, false, curls, workspace="ws1", words=Some(words_zh))
+  debug_assert(rep_retry.status == 200, "re-login after Err finish must return 200 (not 409)")
+  let del_after = door.delete_profile_login_route(true, false, "cop-fail", "ws1", fn() -> Unit {})
+  debug_assert(del_after.status == 200, "DELETE /profiles/:id/login after recovery returns 200")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

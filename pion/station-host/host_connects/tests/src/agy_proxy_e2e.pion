@@ -1,0 +1,714 @@
+import "host_runtime"
+import "host_sessions"
+import "net"
+import "station_sys"
+
+// Deterministic live-loopback integration tests for the pure-Pion Antigravity CONNECT proxy server
+// (`host_sessions::agy_proxy_start`) and its `stillfail-station-pion agy-upstream-proxy` CLI wrapper.
+// Uses `AgyProxyClock::fake()` + `proxy.sync()` so stall-ladder and headers-timeout checks run with zero sleeps.
+
+fn proxy_repeat_char(ch : String, count : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<count { sb.write_string(ch) }
+  sb.to_string()
+}
+
+fn proxy_wait_cond(w : World, proxy : host_sessions::AgyProxyHandle, pred : () -> Bool) -> Bool {
+  for _ in 0..<250 {
+    proxy.sync()
+    if pred() { return true }
+    sleep_ms(w, 2)
+  }
+  false
+}
+
+fn proxy_read_http_head(w : World, fd : Int) -> (String, String) {
+  let mut buf = ""
+  while !buf.contains("\r\n\r\n") {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { break }
+    buf = buf + chunk
+  }
+  let i = buf.index_of("\r\n\r\n")
+  if i >= 0 { (buf.slice(0, i + 4), buf.slice(i + 4, buf.length())) } else { (buf, "") }
+}
+
+fn proxy_read_exact(w : World, fd : Int, initial : String, total : Int) -> String {
+  let mut buf = initial
+  while buf.length() < total {
+    let chunk = tcp_read(w, fd, total - buf.length())
+    if chunk == "" { break }
+    buf = buf + chunk
+  }
+  buf
+}
+
+fn proxy_expect_eof(w : World, fd : Int) -> Bool {
+  tcp_read(w, fd, 64) == ""
+}
+
+enum FakeUpMode {
+  Echo
+  Blackhole
+  Chatter
+}
+
+// Single-reactor loopback test upstream server (IPv4 or IPv6 listener fd), shut down cleanly via CancelToken.
+fn run_fake_upstream(w : World, lfd : Int, stop : host_runtime::CancelToken, mode : FakeUpMode) -> Unit {
+  let _ = tcp_set_nonblock(w, lfd, true)
+  let r_res : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let reactor = match r_res {
+    Ok(r) => r
+    Err(_) => { tcp_close(w, lfd); return }
+  }
+  let _ = reactor.add(w, lfd, 0, net::EV_READ)
+  let clients : Map[Int, Bool] = Map::new()
+  while !host_runtime::cancelled(stop) {
+    let batch = match reactor.wait(w, -1) {
+      Ok(b) => b
+      Err(_) => break
+    }
+    let mut done = false
+    for ev in batch {
+      match ev {
+        Cancelled => { done = true; break }
+        Timeout => ()
+        Source(0, _) => {
+          while true {
+            let cfd = tcp_accept_nb(w, lfd)
+            if cfd < 0 { break }
+            let _ = tcp_set_nonblock(w, cfd, true)
+            clients.set(cfd, true)
+            let _ = reactor.add(w, cfd, cfd, net::EV_READ)
+          }
+        }
+        Source(cfd, _) => {
+          let sb = StringBuilder::new()
+          let n = tcp_read_nb(w, cfd, sb, 65536)
+          if n == 0 || (n < 0 && n != net::IO_AGAIN) {
+            reactor.remove(w, cfd)
+            let _ = clients.remove(cfd)
+            tcp_close(w, cfd)
+          } else if n > 0 {
+            let data = sb.to_string()
+            match mode {
+              Echo => { let _ = tcp_write(w, cfd, data) }
+              Blackhole => ()
+              Chatter => {
+                let reply = if data.starts_with("L") {
+                  proxy_repeat_char("R", 1500)
+                } else {
+                  proxy_repeat_char("s", 250)
+                }
+                let _ = tcp_write(w, cfd, reply)
+              }
+            }
+          }
+        }
+      }
+    }
+    if done { break }
+  }
+  for cfd in clients.keys() {
+    reactor.remove(w, cfd)
+    tcp_close(w, cfd)
+  }
+  reactor.remove(w, lfd)
+  reactor.close(w)
+  tcp_close(w, lfd)
+}
+
+fn make_raw_binary_payload() -> String {
+  let raw : Array[Int] = [22, 3, 1, 0, 5, 0, 128, 255, 254, 1]
+  let p = ptr_alloc(raw.length().to_int64())
+  for i in 0..<raw.length() {
+    ptr_write_u8(p, i.to_int64(), raw[i])
+  }
+  let out = bytes_from_ptr(p, raw.length()).to_string()
+  ptr_free(p)
+  out
+}
+
+fn test_agy_proxy_protocol_and_relay(w : World) -> Result[Unit, String] {
+  let echo_v4_fd = tcp_listen(w, "127.0.0.1", 0)
+  if echo_v4_fd < 0 { return Err("ipv4 echo listen failed") }
+  let echo_v4_port = tcp_local_port(w, echo_v4_fd)
+  let v6_res = host_sessions::agy_proxy_listen_v6_loopback()
+  let mut err_out : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    let stop_up = host_runtime::CancelToken::new()
+    spawn(s, fn() -> Unit { run_fake_upstream(w, echo_v4_fd, stop_up, FakeUpMode::Echo) })
+    let v6_port = match v6_res {
+      Ok((v6_fd, p)) => {
+        spawn(s, fn() -> Unit { run_fake_upstream(w, v6_fd, stop_up, FakeUpMode::Echo) })
+        p
+      }
+      Err(_) => 0
+    }
+    let clock = host_sessions::AgyProxyClock::fake(1000000L)
+    let cfg = host_sessions::AgyProxyConfig::{
+      state_dir: "",
+      monitored_targets: [host_sessions::AGY_PROXY_MONITORED_TARGET],
+      levels: host_sessions::agy_proxy_default_levels(),
+      jitter_ratio: 0.0,
+      max_stall_ms: host_sessions::AGY_PROXY_MAX_STALL_MS,
+      dial_timeout_ms: 5000L,
+      headers_timeout_ms: 5000L,
+      max_connections: 32,
+      max_pending_connections: 16,
+      min_success_flights: 2,
+      min_success_client_bytes: 128,
+      min_success_upstream_bytes: 1024,
+      auth_user: "p",
+      auth_pass: "testpass48hex",
+      clock: clock,
+      fixed_rand: Some(0.5),
+      lookup_overrides: Some([("loop-alias.test", ["127.0.0.1"])]),
+      signal_sink: None,
+    }
+    let proxy = match host_sessions::agy_proxy_start(w, s, cfg) {
+      Ok(h) => h
+      Err(e) => { host_runtime::cancel(stop_up); err_out = Err("start proxy: " + e); return }
+    }
+    let auth = host_sessions::agy_proxy_basic_auth("p", "testpass48hex")
+    let bad_auth = host_sessions::agy_proxy_basic_auth("p", "wrongpass")
+
+    let send_one = fn(req : String) -> String {
+      let fd = tcp_connect(w, "127.0.0.1", proxy.port)
+      if fd < 0 { return "CONNECT_FAIL" }
+      let _ = tcp_write(w, fd, req)
+      let (head, _) = proxy_read_http_head(w, fd)
+      tcp_close(w, fd)
+      head
+    }
+
+    // 1. Unauthenticated CONNECT -> 407.
+    let r_noauth = send_one("CONNECT 127.0.0.1:" + echo_v4_port.to_string() + " HTTP/1.1\r\nHost: 127.0.0.1:" + echo_v4_port.to_string() + "\r\n\r\n")
+    if !r_noauth.starts_with("HTTP/1.1 407 ") { err_out = Err("expected 407 no auth, got: " + r_noauth); proxy.close(w); host_runtime::cancel(stop_up); return }
+
+    // 2. Wrong password -> 407.
+    let r_bad = send_one("CONNECT 127.0.0.1:" + echo_v4_port.to_string() + " HTTP/1.1\r\nHost: 127.0.0.1:" + echo_v4_port.to_string() + "\r\nProxy-Authorization: " + bad_auth + "\r\n\r\n")
+    if !r_bad.starts_with("HTTP/1.1 407 ") { err_out = Err("expected 407 bad auth, got: " + r_bad); proxy.close(w); host_runtime::cancel(stop_up); return }
+
+    // 3. Plain HTTP request -> 405 Method Not Allowed.
+    let r_http = send_one("POST http://127.0.0.1:" + echo_v4_port.to_string() + "/v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + echo_v4_port.to_string() + "\r\nProxy-Authorization: " + auth + "\r\nAuthorization: Bearer secret\r\nContent-Length: 0\r\n\r\n")
+    if !r_http.starts_with("HTTP/1.1 405 ") { err_out = Err("expected 405 plain HTTP, got: " + r_http); proxy.close(w); host_runtime::cancel(stop_up); return }
+
+    // 4. Literal self-loop -> 508.
+    let r_self = send_one("CONNECT 127.0.0.1:" + proxy.port.to_string() + " HTTP/1.1\r\nHost: 127.0.0.1:" + proxy.port.to_string() + "\r\nProxy-Authorization: " + auth + "\r\n\r\n")
+    if !r_self.starts_with("HTTP/1.1 508 ") { err_out = Err("expected 508 literal self-loop, got: " + r_self); proxy.close(w); host_runtime::cancel(stop_up); return }
+
+    // 5. Resolved-IP self-loop -> 508.
+    let r_alias = send_one("CONNECT loop-alias.test:" + proxy.port.to_string() + " HTTP/1.1\r\nHost: loop-alias.test:" + proxy.port.to_string() + "\r\nProxy-Authorization: " + auth + "\r\n\r\n")
+    if !r_alias.starts_with("HTTP/1.1 508 ") { err_out = Err("expected 508 resolved self-loop, got: " + r_alias); proxy.close(w); host_runtime::cancel(stop_up); return }
+
+    // 6. Oversized header (>16 KiB) -> 431.
+    let r_huge = send_one("CONNECT 127.0.0.1:" + echo_v4_port.to_string() + " HTTP/1.1\r\nHost: 127.0.0.1:" + echo_v4_port.to_string() + "\r\nProxy-Authorization: " + auth + "\r\nX-Pad: " + proxy_repeat_char("a", 17000) + "\r\n\r\n")
+    if !r_huge.starts_with("HTTP/1.1 431 ") { err_out = Err("expected 431 huge header, got: " + r_huge); proxy.close(w); host_runtime::cancel(stop_up); return }
+
+    // 7. Authenticated IPv4 CONNECT with pipelined raw binary TLS-like `head` bytes (incl. 0x00, 0x80, 0xff).
+    let raw_bin = make_raw_binary_payload()
+    let fd4 = tcp_connect(w, "127.0.0.1", proxy.port)
+    if fd4 < 0 { err_out = Err("ipv4 client connect failed"); proxy.close(w); host_runtime::cancel(stop_up); return }
+    let req4 = "CONNECT 127.0.0.1:" + echo_v4_port.to_string() + " HTTP/1.1\r\nHost: 127.0.0.1:" + echo_v4_port.to_string() + "\r\nProxy-Authorization: " + auth + "\r\n\r\n" + raw_bin
+    let _ = tcp_write(w, fd4, req4)
+    let (h4, rem4) = proxy_read_http_head(w, fd4)
+    if !h4.starts_with("HTTP/1.1 200 ") { tcp_close(w, fd4); err_out = Err("expected 200 IPv4, got: " + h4); proxy.close(w); host_runtime::cancel(stop_up); return }
+    let echoed1 = proxy_read_exact(w, fd4, rem4, raw_bin.length())
+    if echoed1 != raw_bin { tcp_close(w, fd4); err_out = Err("pipelined binary head mismatch"); proxy.close(w); host_runtime::cancel(stop_up); return }
+    let second = raw_bin + "hello-frame-2" + raw_bin
+    let _ = tcp_write(w, fd4, second)
+    let echoed2 = proxy_read_exact(w, fd4, "", second.length())
+    tcp_close(w, fd4)
+    if echoed2 != second { err_out = Err("second binary frame mismatch"); proxy.close(w); host_runtime::cancel(stop_up); return }
+
+    // 8. Authenticated IPv6 literal `[::1]:<v6_port>` CONNECT relay.
+    if v6_port > 0 {
+      let fd6 = tcp_connect(w, "127.0.0.1", proxy.port)
+      if fd6 < 0 { err_out = Err("ipv6 client connect failed"); proxy.close(w); host_runtime::cancel(stop_up); return }
+      let req6 = "CONNECT [::1]:" + v6_port.to_string() + " HTTP/1.1\r\nHost: [::1]:" + v6_port.to_string() + "\r\nProxy-Authorization: " + auth + "\r\n\r\n"
+      let _ = tcp_write(w, fd6, req6)
+      let (h6, rem6) = proxy_read_http_head(w, fd6)
+      if !h6.starts_with("HTTP/1.1 200 ") { tcp_close(w, fd6); err_out = Err("expected 200 IPv6, got: " + h6); proxy.close(w); host_runtime::cancel(stop_up); return }
+      let _ = tcp_write(w, fd6, raw_bin)
+      let echoed6 = proxy_read_exact(w, fd6, rem6, raw_bin.length())
+      tcp_close(w, fd6)
+      if echoed6 != raw_bin { err_out = Err("IPv6 binary echo mismatch"); proxy.close(w); host_runtime::cancel(stop_up); return }
+    }
+
+    proxy.close(w)
+    host_runtime::cancel(stop_up)
+  })
+  err_out
+}
+
+fn test_agy_proxy_headers_timeout_and_pending_cap(w : World) -> Result[Unit, String] {
+  let mut err_out : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    let clock = host_sessions::AgyProxyClock::fake(2000000L)
+    let cfg = host_sessions::AgyProxyConfig::{
+      state_dir: "",
+      monitored_targets: [],
+      levels: host_sessions::agy_proxy_default_levels(),
+      jitter_ratio: 0.0,
+      max_stall_ms: host_sessions::AGY_PROXY_MAX_STALL_MS,
+      dial_timeout_ms: 5000L,
+      headers_timeout_ms: 5000L,
+      max_connections: 16,
+      max_pending_connections: 2,
+      min_success_flights: 2,
+      min_success_client_bytes: 128,
+      min_success_upstream_bytes: 1024,
+      auth_user: "p",
+      auth_pass: "captest",
+      clock: clock,
+      fixed_rand: Some(0.5),
+      lookup_overrides: None,
+      signal_sink: None,
+    }
+    let proxy = match host_sessions::agy_proxy_start(w, s, cfg) {
+      Ok(h) => h
+      Err(e) => { err_out = Err("start proxy: " + e); return }
+    }
+    let c1 = tcp_connect(w, "127.0.0.1", proxy.port)
+    let c2 = tcp_connect(w, "127.0.0.1", proxy.port)
+    if c1 < 0 || c2 < 0 { err_out = Err("connect c1/c2"); proxy.close(w); return }
+    if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.pending_connections() == 2 }) {
+      tcp_close(w, c1); tcp_close(w, c2); proxy.close(w)
+      err_out = Err("expected 2 pending connections")
+      return
+    }
+    // 3rd unauthenticated socket exceeds max_pending_connections=2 -> rejected immediately.
+    let c3 = tcp_connect(w, "127.0.0.1", proxy.port)
+    if c3 < 0 { tcp_close(w, c1); tcp_close(w, c2); proxy.close(w); err_out = Err("connect c3"); return }
+    if !proxy_expect_eof(w, c3) {
+      tcp_close(w, c1); tcp_close(w, c2); tcp_close(w, c3); proxy.close(w)
+      err_out = Err("3rd unauthenticated socket must be closed immediately")
+      return
+    }
+    tcp_close(w, c3)
+    proxy.sync()
+    if proxy.pending_connections() != 2 {
+      tcp_close(w, c1); tcp_close(w, c2); proxy.close(w)
+      err_out = Err("pending count must stay 2 after rejecting 3rd")
+      return
+    }
+    // 4999ms: still open; +1ms (5000ms): both timed out and closed deterministically.
+    let _ = clock.advance(4999L)
+    proxy.sync()
+    if proxy.pending_connections() != 2 {
+      tcp_close(w, c1); tcp_close(w, c2); proxy.close(w)
+      err_out = Err("pending sockets closed too early before headers_timeout_ms")
+      return
+    }
+    let _ = clock.advance(1L)
+    proxy.sync()
+    if proxy.pending_connections() != 0 || !proxy_expect_eof(w, c1) || !proxy_expect_eof(w, c2) {
+      tcp_close(w, c1); tcp_close(w, c2); proxy.close(w)
+      err_out = Err("stalled pending sockets not closed at headers_timeout_ms")
+      return
+    }
+    tcp_close(w, c1)
+    tcp_close(w, c2)
+    proxy.close(w)
+  })
+  err_out
+}
+
+fn test_agy_proxy_stall_ladder_deterministic(w : World, root : String) -> Result[Unit, String] {
+  let bh_fd = tcp_listen(w, "127.0.0.1", 0)
+  let ch_fd = tcp_listen(w, "127.0.0.1", 0)
+  if bh_fd < 0 || ch_fd < 0 { return Err("listen blackhole/chatter failed") }
+  let bh_port = tcp_local_port(w, bh_fd)
+  let ch_port = tcp_local_port(w, ch_fd)
+  let state_dir = root + "/stall-state"
+  let mut err_out : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    let stop_up = host_runtime::CancelToken::new()
+    spawn(s, fn() -> Unit { run_fake_upstream(w, bh_fd, stop_up, FakeUpMode::Blackhole) })
+    spawn(s, fn() -> Unit { run_fake_upstream(w, ch_fd, stop_up, FakeUpMode::Chatter) })
+
+    let clock = host_sessions::AgyProxyClock::fake(5000000L)
+    let sink : Mutex[Array[host_sessions::AgyProxySignal]] = Mutex::new([])
+    let bh_target = "monitored-stall.test:" + bh_port.to_string()
+    let ch_target = "monitored-chatter.test:" + ch_port.to_string()
+    let cfg = host_sessions::AgyProxyConfig::{
+      state_dir: state_dir,
+      monitored_targets: [bh_target, ch_target],
+      levels: host_sessions::agy_proxy_default_levels(),
+      jitter_ratio: 0.0,
+      max_stall_ms: host_sessions::AGY_PROXY_MAX_STALL_MS,
+      dial_timeout_ms: 5000L,
+      headers_timeout_ms: 5000L,
+      max_connections: 32,
+      max_pending_connections: 16,
+      min_success_flights: 2,
+      min_success_client_bytes: 128,
+      min_success_upstream_bytes: 1024,
+      auth_user: "p",
+      auth_pass: "ladderpass",
+      clock: clock,
+      fixed_rand: Some(0.5),
+      lookup_overrides: Some([
+        ("monitored-stall.test", ["127.0.0.1"]),
+        ("monitored-chatter.test", ["127.0.0.1"]),
+      ]),
+      signal_sink: Some(sink),
+    }
+    let proxy = match host_sessions::agy_proxy_start(w, s, cfg) {
+      Ok(h) => h
+      Err(e) => { host_runtime::cancel(stop_up); err_out = Err("start proxy: " + e); return }
+    }
+    let auth = host_sessions::agy_proxy_basic_auth("p", "ladderpass")
+
+    let open_tunnel = fn(target : String) -> Result[Int, String] {
+      let fd = tcp_connect(w, "127.0.0.1", proxy.port)
+      if fd < 0 { return Err("connect to proxy failed") }
+      let req = "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\nProxy-Authorization: " + auth + "\r\n\r\n"
+      let _ = tcp_write(w, fd, req)
+      let (head, _) = proxy_read_http_head(w, fd)
+      if !head.starts_with("HTTP/1.1 200 ") {
+        tcp_close(w, fd)
+        return Err("CONNECT " + target + " failed: " + head)
+      }
+      Ok(fd)
+    }
+
+    let read_signals = fn() -> Array[host_sessions::AgyProxySignal] {
+      let arr = sink.lock()
+      let copy : Array[host_sessions::AgyProxySignal] = []
+      for item in arr { copy.push(item) }
+      sink.unlock()
+      copy
+    }
+
+    let fail_now = fn(msg : String) -> Unit {
+      err_out = Err(msg)
+      proxy.close(w)
+      host_runtime::cancel(stop_up)
+    }
+
+    // (a) Unmonitored target never arms or resets even after 2,000,000 ms blackhole.
+    let ufd = match open_tunnel("127.0.0.1:" + bh_port.to_string()) { Ok(f) => f; Err(e) => { fail_now(e); return } }
+    let _ = tcp_write(w, ufd, proxy_repeat_char("u", 200))
+    proxy.sync()
+    let _ = clock.advance(2000000L)
+    proxy.sync()
+    if proxy.armed_stalls() != 0 || proxy.resets() != 0 {
+      tcp_close(w, ufd); fail_now("unmonitored tunnel must never arm or reset"); return
+    }
+    tcp_close(w, ufd)
+    proxy.sync()
+
+    // (b) Idle keep-alive immunity: monitored chatter disarms immediately on upstream bytes and survives 2,000,000 ms idle.
+    let kfd = match open_tunnel(ch_target) { Ok(f) => f; Err(e) => { fail_now(e); return } }
+    let _ = tcp_write(w, kfd, proxy_repeat_char("a", 200))
+    let r1 = proxy_read_exact(w, kfd, "", 250)
+    if r1.length() != 250 { tcp_close(w, kfd); fail_now("keep-alive reply 1 short"); return }
+    if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.armed_stalls() == 0 }) {
+      tcp_close(w, kfd); fail_now("keep-alive must disarm immediately on upstream bytes"); return
+    }
+    let _ = clock.advance(2000000L)
+    proxy.sync()
+    let _ = tcp_write(w, kfd, proxy_repeat_char("b", 200))
+    let r2 = proxy_read_exact(w, kfd, "", 250)
+    tcp_close(w, kfd)
+    if r2.length() != 250 || proxy.resets() != 0 { fail_now("keep-alive second exchange failed"); return }
+    proxy.sync()
+
+    // (c) Client abort before 165,000 ms never increments backoff or emits signals.
+    let afd = match open_tunnel(bh_target) { Ok(f) => f; Err(e) => { fail_now(e); return } }
+    let _ = tcp_write(w, afd, proxy_repeat_char("c", 200))
+    if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.armed_stalls() == 1 }) {
+      tcp_close(w, afd); fail_now("client-abort tunnel did not arm"); return
+    }
+    let _ = clock.advance(100000L)
+    tcp_close(w, afd)
+    if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.armed_stalls() == 0 }) {
+      fail_now("client-abort tunnel did not disarm on close"); return
+    }
+    if proxy.resets() != 0 || read_signals().length() != 0 {
+      fail_now("client abort before deadline must not emit signals or bump resets"); return
+    }
+
+    // (d) Level 0 blackhole: alive at 164,999 ms, cut at +1 ms -> resets == 1 + _proxy_reset.json written.
+    let b0 = match open_tunnel(bh_target) { Ok(f) => f; Err(e) => { fail_now(e); return } }
+    let _ = tcp_write(w, b0, proxy_repeat_char("x", 200))
+    if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.armed_stalls() == 1 }) {
+      tcp_close(w, b0); fail_now("level 0 tunnel did not arm"); return
+    }
+    let _ = clock.advance(164999L)
+    proxy.sync()
+    if proxy.resets() != 0 || proxy.armed_stalls() != 1 {
+      tcp_close(w, b0); fail_now("level 0 fired 1ms early"); return
+    }
+    let _ = clock.advance(1L)
+    proxy.sync()
+    if proxy.resets() != 1 || !proxy_expect_eof(w, b0) {
+      tcp_close(w, b0); fail_now("level 0 did not cut at exact 165000ms"); return
+    }
+    tcp_close(w, b0)
+    let sigs1 = read_signals()
+    if sigs1.length() != 1 || sigs1[0].event != "reset" || sigs1[0].level != 1 {
+      fail_now("expected single reset level 1 signal"); return
+    }
+    let disk_json = fs_read(w, state_dir + "/" + host_sessions::AGY_PROXY_RESET_FILE).unwrap_or("")
+    if !disk_json.contains("\"event\":\"reset\",\"level\":1") {
+      fail_now("missing/bad _proxy_reset.json on disk: " + disk_json); return
+    }
+
+    // (e) Post-handshake 250 B chatter must NOT clear backoff (emits retry level 1 once).
+    let _ = clock.advance(10L)
+    let cfd = match open_tunnel(ch_target) { Ok(f) => f; Err(e) => { fail_now(e); return } }
+    let _ = tcp_write(w, cfd, proxy_repeat_char("d", 200))
+    let cr = proxy_read_exact(w, cfd, "", 250)
+    tcp_close(w, cfd)
+    proxy.sync()
+    if cr.length() != 250 || proxy.resets() != 1 {
+      fail_now("250 B single-flight chatter must not clear backoff"); return
+    }
+    let sigs2 = read_signals()
+    if sigs2.length() != 2 || sigs2[1].event != "retry" || sigs2[1].level != 1 {
+      fail_now("expected retry level 1 signal on chatter attempt"); return
+    }
+
+    // (f) Level 1 blackhole: alive at 204,999 ms, cut at +1 ms -> resets == 2.
+    let b1 = match open_tunnel(bh_target) { Ok(f) => f; Err(e) => { fail_now(e); return } }
+    let _ = tcp_write(w, b1, proxy_repeat_char("y", 200))
+    if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.armed_stalls() == 1 }) {
+      tcp_close(w, b1); fail_now("level 1 tunnel did not arm"); return
+    }
+    let _ = clock.advance(204999L)
+    proxy.sync()
+    if proxy.resets() != 1 || proxy.armed_stalls() != 1 {
+      tcp_close(w, b1); fail_now("level 1 fired 1ms early"); return
+    }
+    let _ = clock.advance(1L)
+    proxy.sync()
+    if proxy.resets() != 2 || !proxy_expect_eof(w, b1) {
+      tcp_close(w, b1); fail_now("level 1 did not cut at exact 205000ms"); return
+    }
+    tcp_close(w, b1)
+    let sigs3 = read_signals()
+    if sigs3.length() != 3 || sigs3[2].event != "reset" || sigs3[2].level != 2 {
+      fail_now("expected reset level 2 signal"); return
+    }
+
+    // (g) Level 2 passthrough: emits retry level 2 once, never arms stall, survives 2,000,000 ms blackhole.
+    let _ = clock.advance(10L)
+    let b2 = match open_tunnel(bh_target) { Ok(f) => f; Err(e) => { fail_now(e); return } }
+    let _ = tcp_write(w, b2, proxy_repeat_char("z", 200))
+    if !proxy_wait_cond(w, proxy, fn() -> Bool { read_signals().length() == 4 }) {
+      tcp_close(w, b2); fail_now("level 2 did not emit retry signal"); return
+    }
+    let _ = clock.advance(2000000L)
+    proxy.sync()
+    let sigs4 = read_signals()
+    if proxy.armed_stalls() != 0 || proxy.resets() != 2 || sigs4[3].event != "retry" || sigs4[3].level != 2 {
+      tcp_close(w, b2); fail_now("level 2 passthrough invariant broken"); return
+    }
+    tcp_close(w, b2)
+    proxy.sync()
+
+    // (h) Genuine post-handshake response (2 flights, >= 128 B client, >= 1024 B upstream) resets backoff back to 0.
+    let _ = clock.advance(10L)
+    let gfd = match open_tunnel(ch_target) { Ok(f) => f; Err(e) => { fail_now(e); return } }
+    let _ = tcp_write(w, gfd, proxy_repeat_char("h", 200))
+    let gf1 = proxy_read_exact(w, gfd, "", 250)
+    if gf1.length() != 250 || proxy.resets() != 2 {
+      tcp_close(w, gfd); fail_now("flight 1 must not clear backoff"); return
+    }
+    let _ = tcp_write(w, gfd, "L" + proxy_repeat_char("q", 199))
+    let gf2 = proxy_read_exact(w, gfd, "", 1500)
+    tcp_close(w, gfd)
+    if gf2.length() != 1500 { fail_now("flight 2 reply short"); return }
+    if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.resets() == 0 }) {
+      fail_now("genuine post-handshake response must reset backoff to 0"); return
+    }
+
+    proxy.close(w)
+    host_runtime::cancel(stop_up)
+  })
+  err_out
+}
+
+fn test_agy_proxy_early_half_close_and_backpressure_rst(w : World) -> Result[Unit, String] {
+  let mut err_out : Result[Unit, String] = Ok(())
+  let fail_now = fn(msg : String) -> Unit { err_out = Err("agy-proxy-edge: " + msg) }
+
+  // 1. Early half-close while dial is pending: client writes CONNECT + pipelined bytes + shutdown_write
+  //    immediately; proxy must preserve pipelined bytes, flush them to upstream, propagate FIN to upstream,
+  //    and return upstream's reply after 200 Connection Established.
+  let early_lfd = tcp_listen(w, "127.0.0.1", 0)
+  if early_lfd < 0 { return Err("early_lfd listen failed") }
+  let early_port = tcp_local_port(w, early_lfd)
+
+  // 2. Flood-then-RST upstream (Linux epoll only): floods >= 512 KiB into a paused client, then closes with TCP RST
+  //    (SO_LINGER {1,0}) so upstream hits EPOLLERR|EPOLLHUP even while events=0 (dest.paused == true); proxy must drop
+  //    the tunnel cleanly with 0 active conns. On darwin, kqueue does not report upstream RST while both EVFILT_READ
+  //    and EVFILT_WRITE are EV_DISABLE under backpressure, so step (2) is skipped there.
+  let run_backpressure_rst = station_sys::os_name() != "darwin"
+  let rst_lfd = if run_backpressure_rst {
+    let fd = tcp_listen(w, "127.0.0.1", 0)
+    if fd < 0 { tcp_close(w, early_lfd); return Err("rst_lfd listen failed") }
+    fd
+  } else {
+    -1
+  }
+  let rst_port = if rst_lfd >= 0 { tcp_local_port(w, rst_lfd) } else { 0 }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let stop_up = host_runtime::CancelToken::new()
+    let early_got : Mutex[String] = Mutex::new("")
+    let early_saw_eof = AtomicInt::new(0)
+    spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, early_lfd, true)
+      while !host_runtime::cancelled(stop_up) {
+        let fd = tcp_accept_nb(w, early_lfd)
+        if fd < 0 { sleep_ms(w, 2); continue }
+        let _ = tcp_set_nonblock(w, fd, false)
+        let buf = StringBuilder::new()
+        while true {
+          let chunk = tcp_read(w, fd, 4096)
+          if chunk.length() == 0 { break }
+          buf.write_string(chunk)
+        }
+        let s_got = buf.to_string()
+        let _ = early_got.lock()
+        early_got.set(s_got)
+        early_got.unlock()
+        early_saw_eof.store(1)
+        let _ = tcp_write(w, fd, "REPLY:" + s_got)
+        let _ = host_runtime::shutdown_write(fd)
+        tcp_close(w, fd)
+        break
+      }
+      tcp_close(w, early_lfd)
+    })
+
+    let rst_trigger : Channel[Unit] = Channel::new(1)
+    let rst_sent = AtomicInt::new(0)
+    if run_backpressure_rst {
+      spawn(s, fn() -> Unit {
+        let _ = tcp_set_nonblock(w, rst_lfd, true)
+        while !host_runtime::cancelled(stop_up) {
+          let fd = tcp_accept_nb(w, rst_lfd)
+          if fd < 0 { sleep_ms(w, 2); continue }
+          let _ = tcp_set_nonblock(w, fd, true)
+          let burst = proxy_repeat_char("F", 65536)
+          // Flood with non-blocking writes until client socket buffer + proxy WriteQueue exceed PROXY_HIGH_WATER.
+          for _ in 0..<2000 {
+            let nw = tcp_write_nb(w, fd, burst, 0)
+            match rst_trigger.try_recv() {
+              Ok(_) => break
+              Err(_) => if nw <= 0 { sleep_ms(w, 1) }
+            }
+          }
+          host_sessions::agy_proxy_reset_close(fd)
+          rst_sent.store(1)
+          break
+        }
+        tcp_close(w, rst_lfd)
+      })
+    }
+
+    let cfg = host_sessions::AgyProxyConfig::{
+      state_dir: "",
+      monitored_targets: [host_sessions::AGY_PROXY_MONITORED_TARGET],
+      levels: host_sessions::agy_proxy_default_levels(),
+      jitter_ratio: 0.0,
+      max_stall_ms: host_sessions::AGY_PROXY_MAX_STALL_MS,
+      dial_timeout_ms: 5000L,
+      headers_timeout_ms: 5000L,
+      max_connections: 32,
+      max_pending_connections: 16,
+      min_success_flights: 2,
+      min_success_client_bytes: 128,
+      min_success_upstream_bytes: 1024,
+      auth_user: "p",
+      auth_pass: "edgepass",
+      clock: host_sessions::AgyProxyClock::fake(10000L),
+      fixed_rand: Some(0.5),
+      lookup_overrides: None,
+      signal_sink: None,
+    }
+    let proxy = match host_sessions::agy_proxy_start(w, s, cfg) {
+      Ok(p) => p
+      Err(e) => { host_runtime::cancel(stop_up); fail_now("start failed: " + e); return }
+    }
+    let auth = host_sessions::agy_proxy_basic_auth(proxy.auth_user, proxy.auth_pass)
+
+    // (1) Early half-close with pipelined payload.
+    let c1 = tcp_connect(w, "127.0.0.1", proxy.port)
+    if c1 < 0 { proxy.close(w); host_runtime::cancel(stop_up); fail_now("connect c1 failed"); return }
+    let payload = "EARLY_FIN_PAYLOAD_0123456789"
+    let req1 = "CONNECT 127.0.0.1:" + early_port.to_string() + " HTTP/1.1\r\nHost: 127.0.0.1:" + early_port.to_string() + "\r\nProxy-Authorization: " + auth + "\r\n\r\n" + payload
+    let _ = tcp_write(w, c1, req1)
+    let _ = host_runtime::shutdown_write(c1)
+    let (h1, r1) = proxy_read_http_head(w, c1)
+    if !h1.starts_with("HTTP/1.1 200 ") {
+      tcp_close(w, c1); proxy.close(w); host_runtime::cancel(stop_up)
+      fail_now("early half-close expected 200, got: " + h1); return
+    }
+    let want_reply = "REPLY:" + payload
+    let got_reply = proxy_read_exact(w, c1, r1, want_reply.length())
+    tcp_close(w, c1)
+    let up_got = early_got.lock()
+    early_got.unlock()
+    if early_saw_eof.load() != 1 || up_got != payload || got_reply != want_reply {
+      proxy.close(w); host_runtime::cancel(stop_up)
+      fail_now("early half-close lost data or EOF: eof=" + early_saw_eof.load().to_string() + " up=" + up_got + " reply=" + got_reply)
+      return
+    }
+
+    // (2) Backpressured dest (client never reads after 200) -> prove client.paused == true, then send
+    //     upstream TCP RST (EV_ERR while dest.paused == true) -> drops cleanly, active_connections == 0.
+    //     Skipped on darwin: kqueue does not report upstream RST while both EVFILT_READ and EVFILT_WRITE
+    //     are disabled under backpressure (Linux epoll reports EPOLLERR|EPOLLHUP even with events=0).
+    if !run_backpressure_rst {
+      io_println(w, "SKIP: agy-proxy backpressure RST step on darwin (kqueue does not report RST while both filters are disabled under backpressure)")
+    } else {
+      let c2 = tcp_connect(w, "127.0.0.1", proxy.port)
+      if c2 < 0 { proxy.close(w); host_runtime::cancel(stop_up); fail_now("connect c2 failed"); return }
+      let req2 = "CONNECT 127.0.0.1:" + rst_port.to_string() + " HTTP/1.1\r\nHost: 127.0.0.1:" + rst_port.to_string() + "\r\nProxy-Authorization: " + auth + "\r\n\r\n"
+      let _ = tcp_write(w, c2, req2)
+      // Wait until the proxy genuinely enters backpressure (dest.paused == true), then trigger upstream RST.
+      if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.paused_halves() >= 1 }) {
+        let _ = rst_trigger.send(())
+        tcp_close(w, c2); proxy.close(w); host_runtime::cancel(stop_up)
+        fail_now("upstream flood did not drive client half into dest.paused == true")
+        return
+      }
+      let _ = rst_trigger.send(())
+      // Wait for upstream to send TCP RST; on Linux epoll, EPOLLERR|EPOLLHUP fires immediately even with events=0.
+      if !proxy_wait_cond(w, proxy, fn() -> Bool { rst_sent.load() == 1 }) {
+        tcp_close(w, c2); proxy.close(w); host_runtime::cancel(stop_up)
+        fail_now("upstream did not send RST")
+        return
+      }
+      if !proxy_wait_cond(w, proxy, fn() -> Bool { proxy.active_connections() == 0 }) {
+        let rem_active = proxy.active_connections()
+        let rem_paused = proxy.paused_halves()
+        let was_rst = rst_sent.load()
+        tcp_close(w, c2); proxy.close(w); host_runtime::cancel(stop_up)
+        fail_now("backpressured EV_ERR/RST tunnel did not drop cleanly (rst_sent=" + was_rst.to_string() + " active=" + rem_active.to_string() + " paused=" + rem_paused.to_string() + ")")
+        return
+      }
+      tcp_close(w, c2)
+    }
+
+    proxy.close(w)
+    host_runtime::cancel(stop_up)
+  })
+  err_out
+}
+
+pub fn test_agy_proxy_e2e(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/agy-proxy-e2e"
+  if !fs_mkdir_p(w, root) { return Err("mkdir agy-proxy-e2e") }
+  test_agy_proxy_protocol_and_relay(w)?
+  test_agy_proxy_headers_timeout_and_pending_cap(w)?
+  test_agy_proxy_early_half_close_and_backpressure_rst(w)?
+  test_agy_proxy_stall_ladder_deterministic(w, root)?
+  Ok(())
+}

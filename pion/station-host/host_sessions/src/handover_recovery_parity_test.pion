@@ -1,0 +1,350 @@
+// Production parity tests for `station/test/handover-recovery.test.ts:7-216`:
+// - `settle_for_handover_at` distinguishes in-flight opens (`run.opening == true`, cleared by `acknowledge`
+//   on `Request::Written`) from already-running turns:
+//   * Aborted user-message open (`pending=Some(...)`) sets `running=0` and keeps pending delivery;
+//   * Aborted non-input `resume` and `nudge` opens (`opening=true`, `pending=None`, no pending deliveries)
+//     preserve `running=1` and their open turn so successor `adopt_cut_off_turns_with(auto_resume_cut_off=true)`
+//     resumes them with `RESUME_AFTER_RESTART` and `interrupted == 0`;
+//   * Already-running `resume` turn (`opening=false`) is ended (`running=0`), never misclassified;
+//   * Speculative warm open on an idle session never marks it `running=1`.
+// - On handover settle timeout / publish failure, live warm runners are detached via `leave` (never killed),
+//   active & aborted-open recovery sessions stay `running=1`, and `wall_now` is sampled dynamically after settle.
+
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn hr_open_db(dir : String) -> sql_db::Db {
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn hr_running_flag(db : sql_db::Db, key : String) -> Int {
+  match db.first("SELECT running FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "running") { Num(n, _) => n.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+fn hr_mk_running(turn : String, thread_id : Int64, pending : Option[PendingInput], opening~ : Bool = true) -> Running {
+  let in_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let inbox = match in_r { Ok(m) => m; Err(e) => panic(e) }
+  Running::{
+    progress_post: false, progress_seq: 0L,
+    pending: pending,
+    tried: [],
+    profile: "cc",
+    prompt: "",
+    steerable: false,
+    input: inbox,
+    unread: false, unread_threads: Map::new(),
+    held: Map::new(),
+    next_held: 0,
+    stop: host_runtime::CancelToken::new(),
+    turn: turn,
+    thread_id: thread_id,
+    trigger_ts: "1000.1",
+    opening: opening,
+  }
+}
+
+test "parity(handover-recovery): settle_for_handover preserves aborted non-input resume/nudge opens into successor adopt_left_turns RESUME_AFTER_RESTART without misclassifying running resume turns" {
+  let dir = scratch("hr-recovery-opens")
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = wt_test_owner(dir)
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1',1000),(2,'chat','CHAT','2',1000),(3,'chat','CHAT','3',1000),(4,'chat','CHAT','4',1000),(5,'chat','CHAT','5',1000)").is_ok(), "threads")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('s-msg','chat','CHAT/1','claude','cc','m','/tmp','t1',1,1000,1000),('s-rec','chat','CHAT/2','claude','cc','m','/tmp','t2',1,1000,1000),('s-nudge','chat','CHAT/3','claude','cc','m','/tmp','t3',1,1000,1000),('s-ran','chat','CHAT/4','claude','cc','m','/tmp','t4',1,1000,1000),('s-idle','chat','CHAT/5','claude','cc','m','/tmp','t5',0,1000,1000)").is_ok(),
+    "sessions",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-msg','chat',1000),(2,'s-rec','chat',1000),(3,'s-nudge','chat',1000),(4,'s-ran','chat',1000),(5,'s-idle','chat',1000)").is_ok(), "thread_sessions")
+  // 1) In-flight user-message open with undelivered user message.
+  debug_assert(db.exec("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1000.1','message','person','lin@example.com','open during handover',1000)").is_ok(), "entry")
+  debug_assert(db.exec("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'s-msg',NULL)").is_ok(), "delivery")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-msg','s-msg',1,'message',1000)").is_ok(), "turn msg")
+  owner.active.set("s-msg", hr_mk_running("t-msg", 1L, Some(PendingInput::{ deliveries: [InputMark::{ letter: false, thread: base_codec::json_int(1), n: base_codec::json_int(1) }], notices_upto: 0L, choices: [], widgets: [], newest: "1000.1" }), opening=true))
+
+  // 2) In-flight non-input recovery open (`kind='resume'`, opening=true).
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-rec','s-rec',2,'resume',1000)").is_ok(), "turn rec")
+  owner.active.set("s-rec", hr_mk_running("t-rec", 2L, None, opening=true))
+
+  // 3) In-flight non-input nudge open (`kind='nudge'`, opening=true).
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-nudge','s-nudge',3,'nudge',1000)").is_ok(), "turn nudge")
+  owner.active.set("s-nudge", hr_mk_running("t-nudge", 3L, None, opening=true))
+
+  // 4) Already-running `resume` turn after `Request::Written` (`acknowledge` clears `opening` -> false).
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-ran','s-ran',4,'resume',1000)").is_ok(), "turn ran")
+  let ran = hr_mk_running("t-ran", 4L, None, opening=true)
+  debug_assert(acknowledge(db, owner, "s-ran", ran, 1500L).is_ok(), "acknowledge Written clears opening")
+  debug_assert(!ran.opening, "opening is false once Written acknowledged")
+  owner.active.set("s-ran", ran)
+
+  // 5) Speculative warm open on an idle session (in owner.warm, NOT in owner.active, running=0).
+  let wbox_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox = match wbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let wjoined : Channel[Bool] = Channel::new(1)
+  let _ = wjoined.send(true)
+  let wleave = host_runtime::CancelToken::new()
+  let wstop = host_runtime::CancelToken::new()
+  owner.warm.set("s-idle", WarmRunner::{ id: station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-idle"), stamp: "st-idle", signature: "sig", box: wbox, stop: wstop, leave: wleave, joined: wjoined, told: Channel::new(1), idle_at: 0L, no_local_tools: false, lease: None })
+
+  let ticks = [2000L]
+  let (handed, _) = settle_for_handover_at(None, engine, db, owner, box, fn() -> Int64 { ticks[0] = ticks[0] + 10L; ticks[0] }, wait_ms=20L)
+  debug_assert(handed.length() == 0, "no live warm turn handed over")
+  debug_assert(ticks[0] > 2000L, "wall_now sampled dynamically during settle")
+  debug_assert(hr_running_flag(db, "s-msg") == 0, "aborted user-message open sets running=0")
+  debug_assert(has_pending_delivery(db, "s-msg", notices=Some(owner.notices)), "user message stays pending after handover open abort")
+  debug_assert(hr_running_flag(db, "s-rec") == 1, "aborted non-input resume open preserves running=1")
+  debug_assert(hr_running_flag(db, "s-nudge") == 1, "aborted non-input nudge open preserves running=1")
+  debug_assert(hr_running_flag(db, "s-ran") == 0, "already-running resume turn (opening=false) is ended, not misclassified")
+  debug_assert(host_runtime::cancelled(wleave) && host_runtime::cancelled(wstop), "warm runner cancelled on handover")
+  debug_assert(hr_running_flag(db, "s-idle") == 0, "aborted warm open must not mark idle session running")
+
+  // End-to-end successor station recovery via `adopt_cut_off_turns_with(auto_resume_cut_off=true)`:
+  // both `s-rec` and `s-nudge` are resumed with `RESUME_AFTER_RESTART` and `interrupted == 0`.
+  let next_owner = wt_test_owner(dir)
+  let resumed : Array[(String, String)] = []
+  let ended_manual : Array[String] = []
+  adopt_cut_off_turns_with(
+    engine,
+    db,
+    next_owner,
+    Map::new(),
+    true,
+    3000L,
+    fn(key : String, _turn : String, _tid : Int64) -> Unit {
+      let (words, _) = auto_resume_prompt_for(db, next_owner, key)
+      resumed.push((key, words))
+    },
+    fn(key : String, _turn : String) -> Unit { ended_manual.push(key) },
+    fn(msg : String) -> Unit { panic("unexpected adopt error: " + msg) },
+  )
+  debug_assert(next_owner.interrupted.length() == 0, "no session marked interrupted on handover recovery")
+  debug_assert(ended_manual.length() == 0, "no session fell back to manual cut-off")
+  debug_assert(resumed.length() == 2, "exactly s-rec and s-nudge auto-resumed, got " + resumed.length().to_string())
+  let mut saw_rec = false
+  let mut saw_nudge = false
+  for pair in resumed {
+    debug_assert(pair.1.contains(station_drivers::RESUME_AFTER_RESTART), "resume prompt includes RESUME_AFTER_RESTART for " + pair.0)
+    if pair.0 == "s-rec" { saw_rec = true }
+    if pair.0 == "s-nudge" { saw_nudge = true }
+  }
+  debug_assert(saw_rec && saw_nudge, "both aborted non-input resume and nudge opens auto-resumed by successor")
+
+  engine.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(handover-recovery & kept-sends): abandoned/failed handover detaches live warm runners without killing, preserves active & recovery running=1, and keeps kept-sends.json for cold successor" {
+  let dir = scratch("hr-abandon-kept")
+  let run = dir + "/run"
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = wt_test_owner(dir)
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(10,'chat','CHAT','10',1000),(11,'chat','CHAT','11',1000)").is_ok(), "threads")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('s-live','chat','CHAT/10','claude','cc','m','/tmp','tl',1,1000,1000),('s-rec2','chat','CHAT/11','claude','cc','m','/tmp','tr',1,1000,1000)").is_ok(),
+    "sessions",
+  )
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-live','s-live',10,'message',1000),('t-rec2','s-rec2',11,'resume',1000)").is_ok(), "turns")
+  let live_run = hr_mk_running("t-live", 10L, None, opening=false)
+  owner.active.set("s-live", live_run)
+  owner.active.set("s-rec2", hr_mk_running("t-rec2", 11L, None, opening=true))
+
+  // Live warm runner whose `joined` channel does NOT respond before settle timeout (simulating abandon/timeout).
+  let wbox_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox = match wbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let wleave = host_runtime::CancelToken::new()
+  let wstop = host_runtime::CancelToken::new()
+  let wjoined : Channel[Bool] = Channel::new(1)
+  owner.warm.set("s-live", WarmRunner::{ id: station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-live"), stamp: "st-live", signature: "sig", box: wbox, stop: wstop, leave: wleave, joined: wjoined, told: Channel::new(1), idle_at: 0L, no_local_tools: false, lease: None })
+
+  let (handed, _) = settle_for_handover_at(None, engine, db, owner, box, fn() -> Int64 { 2000L }, wait_ms=20L)
+  // Live warm runner was detached (`leave` cancelled) without killing the active turn; running=1 preserved for both.
+  debug_assert(host_runtime::cancelled(wleave), "warm runner detached via leave on settle timeout/abandon")
+  debug_assert(handed.get("s-live") == Some("t-live"), "live turn stays handed over when runner did not exit")
+  debug_assert(!host_runtime::cancelled(live_run.stop), "live active turn stop token not killed")
+  debug_assert(hr_running_flag(db, "s-live") == 1, "active session remains running=1 in store")
+  debug_assert(hr_running_flag(db, "s-rec2") == 1, "aborted recovery open remains running=1 in store")
+
+  // Simulate handover.json publish failure (target is a directory): handover.json stays absent on disk,
+  // zero .tmp leftovers, and cold successor `claim_handover_file` returns found=false cleanly.
+  debug_assert(station_sys::mkdir_p(run + "/handover.json"), "block handover.json with directory")
+  debug_assert(write_handover_file(run, [left_snapshot("s-live", "claude", 10L, base_codec::json_null(), None)]).is_err(), "handover.json publish fails")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(run + "/handover.json")
+  let (claimed, said) = claim_handover_file(run)
+  debug_assert(!claimed.found && said.is_none(), "no handover.json on cold successor")
+  debug_assert(turn_left_under_way(db, "s-live", None) == Some("t-live"), "cold successor still sees live turn")
+  debug_assert(turn_left_under_way(db, "s-rec2", None) == Some("t-rec2"), "cold successor still sees preserved recovery turn")
+
+  engine.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(handover-recovery): warm runner with unstarted resume turn B after completed turn A closes on handover so successor resumes B with RESUME_AFTER_RESTART instead of following stale idle runner" {
+  let dir = scratch("hr-warm-unstarted-b")
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = wt_test_owner(dir)
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+  let wbox_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(4)
+  let wbox = match wbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let inbox_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let inbox = match inbox_r { Ok(m) => m; Err(e) => panic(e) }
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(21,'chat','CHAT','21',1000),(22,'chat','CHAT','22',1000)").is_ok(), "threads")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('s-warm-b','chat','CHAT/21','claude','cc','m','/tmp','tb',1,1000,1000),('s-warm-pop','chat','CHAT/22','claude','cc','m','/tmp','tp',1,1000,1000)").is_ok(), "sessions")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(21,'s-warm-b','chat',1000),(22,'s-warm-pop','chat',1000)").is_ok(), "thread_sessions")
+  // Turn A already ended cleanly on each warm runner; non-input `resume` Turn B is opening (`opening=true`, `pending=None`).
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,outcome) VALUES('t-a','s-warm-b',21,'message',1000,1500,'done'),('t-a2','s-warm-pop',22,'message',1000,1500,'done')").is_ok(), "turn a")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-b','s-warm-b',21,'resume',1600),('t-b2','s-warm-pop',22,'nudge',1600)").is_ok(), "turn b")
+  owner.active.set("s-warm-b", hr_mk_running("t-b", 21L, None, opening=true))
+  owner.active.set("s-warm-pop", hr_mk_running("t-b2", 22L, None, opening=true))
+
+  let wstop = host_runtime::CancelToken::new()
+  let wleave = host_runtime::CancelToken::new()
+  let wjoined : Channel[Bool] = Channel::new(1)
+  let wtold : Channel[String] = Channel::new(1)
+  let mk_wt = fn(skey : String, tid : String) -> WarmTurn {
+    WarmTurn::{
+      input: RunnerInput::{
+        compact: false, data: dir, profile_home: dir, mcp_url: "http://127.0.0.1:0/mcp", credential: "tok",
+        model: "", effort: "", instructions: "", skills_dir: None, resume: "",
+        key: skey, turn: tid, inbox: inbox, sessions: box, events: admin, stop: host_runtime::CancelToken::new(),
+      },
+      prompt: "resume",
+      warm_only: false,
+    }
+  }
+  let ta = mk_wt("s-warm-b", "t-a")
+  let tb = mk_wt("s-warm-b", "t-b")
+  debug_assert(wbox.send(tb), "queue turn b in warm mailbox")
+
+  let mut ran_turns = 0
+  let mut left_calls = 0
+  let mut close_calls = 0
+  let agent = WarmAgent::{
+    turn: fn(_ : WarmTurn, _ : Array[TurnFailKind]) -> Result[Unit, String] { ran_turns = ran_turns + 1; Ok(()) },
+    leavable: fn() -> Bool { true },
+    close: fn(l : Bool) -> String { if l { "stale-idle-snap" } else { "" } },
+    outlived: None,
+    sign_in_expired: None,
+    credential_lease: None,
+  }
+  // Case 1 (pre-dequeue): Turn A finishes; handover cancels `wleave`+`wstop` while Turn B is still queued in `wbox`.
+  let (ws_res, ws_kept, ws_exited) = warm_session_run(
+    wstop, wleave, ta, agent, wtold,
+    fn() -> Bool {
+      host_runtime::cancel(wleave)
+      host_runtime::cancel(wstop)
+      false
+    },
+    fn() -> Option[WarmTurn] { wbox.receive() },
+    fn() -> Unit { wbox.stop() },
+    fn(_ : host_runtime::Mailbox[String]) -> Unit {},
+    fn() -> Unit { left_calls = left_calls + 1 },
+    fn() -> Bool { close_calls = close_calls + 1; true },
+  )
+  debug_assert(ws_res is Done(Ok(())) && !ws_kept && ws_exited, "pre-dequeue warm_session_run closes runner")
+  debug_assert(ran_turns == 1 && left_calls == 0 && close_calls == 1, "only turn A ran and link closed cleanly")
+  let _ = wjoined.send(ws_exited)
+  let rid = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-warm-b")
+  owner.warm.set("s-warm-b", WarmRunner::{ id: rid, stamp: "st-warm-b", signature: "sig", box: wbox, stop: wstop, leave: wleave, joined: wjoined, told: wtold, idle_at: 0L, no_local_tools: false, lease: None })
+
+  // Case 2 (post-dequeue): Turn A2 finishes; `recv_next` pops nudge Turn B2 right as handover cancels `wleave2`+`wstop2`.
+  let wbox2_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(4)
+  let wbox2 = match wbox2_r { Ok(m) => m; Err(e) => panic(e) }
+  let wstop2 = host_runtime::CancelToken::new()
+  let wleave2 = host_runtime::CancelToken::new()
+  let wjoined2 : Channel[Bool] = Channel::new(1)
+  let wtold2 : Channel[String] = Channel::new(1)
+  let ta2 = mk_wt("s-warm-pop", "t-a2")
+  let tb2 = mk_wt("s-warm-pop", "t-b2")
+  debug_assert(wbox2.send(tb2), "queue turn b2 in warm mailbox")
+  let (ws_res2, ws_kept2, ws_exited2) = warm_session_run(
+    wstop2, wleave2, ta2, agent, wtold2,
+    fn() -> Bool { true },
+    fn() -> Option[WarmTurn] {
+      let next = wbox2.receive()
+      if next.is_some() {
+        host_runtime::cancel(wleave2)
+        host_runtime::cancel(wstop2)
+      }
+      next
+    },
+    fn() -> Unit { wbox2.stop() },
+    fn(_ : host_runtime::Mailbox[String]) -> Unit {},
+    fn() -> Unit { left_calls = left_calls + 1 },
+    fn() -> Bool { close_calls = close_calls + 1; true },
+  )
+  debug_assert(ws_res2 is Done(Ok(())) && !ws_kept2 && ws_exited2, "post-dequeue warm_session_run closes runner")
+  debug_assert(ran_turns == 2 && left_calls == 0 && close_calls == 2, "only turn A2 ran and link closed cleanly")
+  let _ = wjoined2.send(ws_exited2)
+  let rid2 = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-warm-pop")
+  owner.warm.set("s-warm-pop", WarmRunner::{ id: rid2, stamp: "st-warm-pop", signature: "sig", box: wbox2, stop: wstop2, leave: wleave2, joined: wjoined2, told: wtold2, idle_at: 0L, no_local_tools: false, lease: None })
+
+  let (handed, told_map) = settle_for_handover_at(None, engine, db, owner, box, fn() -> Int64 { 2000L }, wait_ms=20L)
+  debug_assert(handed.length() == 0, "unstarted turns B/B2 are not handed over as running on left runners")
+  debug_assert(!told_map.contains("s-warm-b") && !told_map.contains("s-warm-pop"), "no stale idle snapshots exported")
+  debug_assert(hr_running_flag(db, "s-warm-b") == 1 && hr_running_flag(db, "s-warm-pop") == 1, "aborted non-input resume/nudge turns preserve running=1")
+  debug_assert(turn_left_under_way(db, "s-warm-b", None) == Some("t-b"), "turn B stays open for successor recovery")
+  debug_assert(turn_left_under_way(db, "s-warm-pop", None) == Some("t-b2"), "turn B2 stays open for successor recovery")
+
+  // Successor starts with no left runners on disk (because exited=true ran `forget_who` + closed daemon):
+  // `adopt_cut_off_turns_with(auto_resume_cut_off=true)` resumes both B and B2 once with RESUME_AFTER_RESTART.
+  let next_owner = wt_test_owner(dir)
+  debug_assert(next_owner.left.length() == 0, "successor has no stale idle left runners")
+  let resumed : Array[(String, String, String)] = []
+  let ended_manual : Array[String] = []
+  adopt_cut_off_turns_with(
+    engine,
+    db,
+    next_owner,
+    handed,
+    true,
+    3000L,
+    fn(key : String, turn : String, _tid : Int64) -> Unit {
+      let (words, _) = auto_resume_prompt_for(db, next_owner, key)
+      resumed.push((key, turn, words))
+    },
+    fn(key : String, _turn : String) -> Unit { ended_manual.push(key) },
+    fn(msg : String) -> Unit { panic("unexpected adopt error: " + msg) },
+  )
+  debug_assert(ended_manual.length() == 0 && next_owner.interrupted.length() == 0, "neither turn cut off manually")
+  debug_assert(resumed.length() == 2, "both B and B2 auto-resumed exactly once, got " + resumed.length().to_string())
+  let mut saw_b = false
+  let mut saw_b2 = false
+  for item in resumed {
+    debug_assert(item.2.contains(station_drivers::RESUME_AFTER_RESTART), "successor delivers real RESUME_AFTER_RESTART prompt for " + item.0)
+    if item.0 == "s-warm-b" && item.1 == "t-b" { saw_b = true }
+    if item.0 == "s-warm-pop" && item.1 == "t-b2" { saw_b2 = true }
+  }
+  debug_assert(saw_b && saw_b2, "both pre-dequeue and post-dequeue unstarted turns resumed by successor")
+
+  engine.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

@@ -1,0 +1,328 @@
+// Production host_main health probe and loop-lag parity tests (`station/test/ops-health.test.ts`):
+// Exercises real `run_live_peer_probe_once`, `probe_transport_of`, `PlaneInbox::try_ask_to`,
+// `should_trigger_peer_probe`, `supervise_step_at`, and `format_health_json` (zero test-only wrappers).
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "station_ops"
+import "station_sys"
+
+fn hp_tmp(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/sf-hp-" + tag + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir mesh")
+  debug_assert(station_sys::mkdir_p(dir + "/replica"), "mkdir replica")
+  dir
+}
+
+test "parity(ops-health): peer probe filters formerly alias, times out on real deadline, reconnects at 15s, never deadlocks on full mesh inbox, and supervise never starves events or drops event loopLag" {
+  let dir = hp_tmp("probe")
+  let cloud_raw = "{\"station\":\"self-id\",\"workspace\":\"ws-home\",\"peers\":[{\"id\":\"self-id\",\"name\":\"self\",\"version\":\"0.1.12184\"},{\"id\":\"alias-self\",\"name\":\"alias\",\"version\":\"0.1.12184\"},{\"id\":\"offline-peer\",\"name\":\"off\",\"online\":false},{\"id\":\"peer-a\",\"name\":\"a\"},{\"id\":\"peer-a\",\"name\":\"a-dup\"},{\"id\":\"peer-b\",\"name\":\"b\"},{\"id\":\"peer-c\",\"name\":\"c\"}],\"joined\":[{\"workspace\":\"ws-customer\",\"peers\":[{\"id\":\"guest-peer\",\"name\":\"guest\"}]}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/mesh/cloud.json", cloud_raw.to_bytes()), "write cloud.json")
+  debug_assert(station_sys::write_file_atomic(dir + "/replica/formerly.json", "[\"alias-self\"]".to_bytes()), "write formerly.json")
+
+  let monitor = HealthMonitor::new()
+  let stop = host_runtime::CancelToken::new()
+  let mut clock_ms = 100000L
+  let silent_timeout : Array[Bool] = [false]
+  let now = fn() -> Int64 {
+    if silent_timeout[0] {
+      // Advance controllable clock past PEER_PROBE_TIMEOUT_MS on silent no-reply probe so wait_probe_reply hits real deadline!
+      clock_ms += station_ops::PEER_PROBE_TIMEOUT_MS
+    }
+    clock_ms
+  }
+  let asked : Array[(String, String)] = []
+  let heartbeat_unlocked_during_io : Array[Bool] = [false]
+  let transport = ProbeTransport::{
+    on_mesh: fn() -> Bool { true },
+    sample_peer_rtts: fn() -> Array[(String, Double)] {
+      // P1-2 regression: calling `monitor.last_probe_at_ms()` (launcher heartbeat path) during probe I/O & RTT
+      // sampling MUST NOT deadlock (proving `last_probe_at` lock is never held across disk reads or sampling).
+      let _ = monitor.last_probe_at_ms()
+      heartbeat_unlocked_during_io[0] = true
+      [("peer-c", 12.0)]
+    },
+    ask_describe: fn(ws : String, peer : String, q : host_mesh::ReplyQueue, tok : Int64) -> Bool {
+      asked.push((ws, peer))
+      if silent_timeout[0] {
+        // Never send a reply: forces `wait_probe_reply` to hit real deadline timeout (`rem <= 0L`)!
+        return true
+      }
+      // Reply arrives 14ms later (never delayed to 1s heartbeat).
+      clock_ms += 14L
+      let ans = host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)
+      let _ = q.try_send(host_mesh::PeerReply::{ token: tok, result: Ok(ans), unreached: false, stopped: false, stopping: false, no_bytes: false })
+      true
+    },
+  }
+
+  // 1) Initial attach probe selects live `peer-c` (excluding self, formerly alias `alias-self`, offline, guest) and records true 14ms RTT.
+  let r1 = run_live_peer_probe_once(dir, transport, stop, monitor, now, true)
+  debug_assert(heartbeat_unlocked_during_io[0], "launcher heartbeat last_probe_at_ms() never blocked during probe disk/RTT I/O")
+  debug_assert(asked.length() == 1 && asked[0].0 == "ws-home" && asked[0].1 == "peer-c", "probed live peer-c first")
+  match r1 {
+    Some(p) => debug_assert(p.ok && p.peer == Some("peer-c") && p.rtt_ms == Some(14L), "recorded true 14ms RTT")
+    None => panic("expected 1st peerProbe")
+  }
+
+  // 2) Cooldown within 15s suppresses burst probes.
+  clock_ms += 5000L
+  debug_assert(run_live_peer_probe_once(dir, transport, stop, monitor, now, false) is None, "cooldown suppresses burst")
+
+  // 3) Real no-reply deadline timeout: after 15s, cursor rotates to `peer-a` (no reply -> real deadline timeout)
+  //    and falls back to `peer-b` (no reply -> real deadline timeout) -> records failed probe.
+  clock_ms += 15000L
+  silent_timeout[0] = true
+  let r2 = run_live_peer_probe_once(dir, transport, stop, monitor, now, false)
+  silent_timeout[0] = false
+  debug_assert(asked.length() == 3 && asked[1].1 == "peer-a" && asked[2].1 == "peer-b", "rotated to peer-a then fell back to peer-b on real deadline")
+  match r2 {
+    Some(p) => debug_assert(!p.ok && p.peer == Some("peer-b") && p.error == Some("peer describe timed out"), "recorded real deadline timeout on peer-b")
+    None => panic("expected 2nd peerProbe")
+  }
+
+  // 4) Reconnect re-probe (`station/src/main.ts:511`):
+  //    (a) Reconnect 5s after failure (inside 15s cooldown) MUST preserve `pending_reprobe=true` without
+  //        delaying 5m, and fire immediately once 15s cooldown expires;
+  //    (b) `run_live_peer_probe_once` then recovers `ok=true`.
+  let t0_ms = 100000L
+  let (f_init, is_init, pend0, next_due) = should_trigger_peer_probe(true, false, false, t0_ms, 0L, 0L, false)
+  debug_assert(f_init && is_init && !pend0 && next_due == t0_ms + station_ops::PEER_PROBE_HEARTBEAT_MS, "initial attach fires")
+  let (f_steady, _, pend1, _) = should_trigger_peer_probe(true, true, false, t0_ms + 16000L, t0_ms, next_due, false)
+  debug_assert(!f_steady && !pend1, "steady mesh does not re-probe before 5m heartbeat")
+  // Reconnect at +5s (inside 15s cooldown): does not fire yet, preserves `pending_reprobe=true` and `next_due`.
+  let (f_early, _, pend_early, next_early) = should_trigger_peer_probe(true, false, false, t0_ms + 5000L, t0_ms, next_due, false)
+  debug_assert(!f_early && pend_early && next_early == next_due, "reconnect during 15s cooldown preserves pending_reprobe")
+  // At +15s (cooldown elapsed, still 285s before 5m heartbeat): fires immediately and clears `pending_reprobe`!
+  let (f_reconn, is_reconn_init, pend_after, _) = should_trigger_peer_probe(true, true, pend_early, t0_ms + 15000L, t0_ms, next_early, false)
+  debug_assert(f_reconn && !is_reconn_init && !pend_after, "pending_reprobe fires immediately when 15s cooldown expires")
+  clock_ms += 16000L
+  let r3 = run_live_peer_probe_once(dir, transport, stop, monitor, now, false)
+  match r3 {
+    Some(p) => debug_assert(p.ok, "reconnect probe recovered meshReachable to ok=true")
+    None => panic("expected reconnect probe to run after 15s cooldown")
+  }
+
+  // 5a) Interleaving 1 (post-empty-check / pre-sleep wake): even when `recv_next` already checked `probe_ask`
+  //     and enters `idle_plane.input.recv_timeout(5000L)`, `try_ask_to` enqueued `ProbeWake` via non-blocking
+  //     `BoundedChan::try_send`, waking `input.recv_timeout(5000L)` immediately without sleeping 200ms/5000ms!
+  let idle_plane = host_mesh::PlaneInbox::new()
+  let q_idle = host_mesh::ReplyQueue::new(1)
+  let idle_tp = probe_transport_of(idle_plane)
+  debug_assert((idle_tp.ask_describe)("ws-home", "peer-a", q_idle, 10L), "enqueue probe on idle plane")
+  let t_in0 = clock_monotonic_us()
+  match idle_plane.input.recv_timeout(5000L) {
+    Ok(Some(host_mesh::PlaneMessage::ProbeWake)) => ()
+    _ => panic("try_ask_to must wake idle_plane.input directly via non-blocking try_send(ProbeWake)")
+  }
+  let in_elapsed_ms = (clock_monotonic_us() - t_in0) / 1000L
+  debug_assert(in_elapsed_ms < 200L, "input.recv_timeout woke immediately on ProbeWake: " + in_elapsed_ms.to_string())
+  let t_recv0 = clock_monotonic_us()
+  match idle_plane.recv_next(5000L) {
+    Ok(Some(host_mesh::PlaneMessage::ProbeWake)) => ()
+    _ => panic("recv_next must also return ProbeWake immediately when probe_ask is non-empty")
+  }
+  let recv_elapsed_ms = (clock_monotonic_us() - t_recv0) / 1000L
+  debug_assert(recv_elapsed_ms < 200L, "recv_next returned immediately without sleeping: " + recv_elapsed_ms.to_string())
+  idle_plane.stop(100L)
+
+  // 5b) Interleaving 2 (full 256-slot mesh inbox): `PlaneInbox::try_ask_to` + `probe_transport_of(plane)` NEVER block
+  //     on a full `plane.input`, a 2nd concurrent probe gets immediate `busy` rejection, `plane.stop` cleans up
+  //     cleanly, and post-stop `try_ask_to` fails closed inside the `probe_ask` lock.
+  let full_plane = host_mesh::PlaneInbox::new()
+  for _ in 0..<256 {
+    debug_assert(full_plane.input.send(host_mesh::PlaneMessage::ReachShrunk), "fill 256-slot mesh inbox")
+  }
+  let q_full1 = host_mesh::ReplyQueue::new(1)
+  let q_full2 = host_mesh::ReplyQueue::new(1)
+  let real_tp = probe_transport_of(full_plane)
+  debug_assert((real_tp.ask_describe)("ws-home", "peer-a", q_full1, 1L), "1st non-blocking probe enqueues into probe_ask even with full 256-slot mesh input")
+  debug_assert(!(real_tp.ask_describe)("ws-home", "peer-b", q_full2, 2L), "2nd probe immediately rejected while probe_ask occupied (never blocks)")
+  match q_full2.try_recv() {
+    Ok(Some(r)) => match r.result { Err(e) => debug_assert(e == "station mesh busy", "busy error: " + e); _ => panic("expected busy err") }
+    _ => panic("expected immediate busy reply on q_full2")
+  }
+  full_plane.stop(100L)
+  match q_full1.try_recv() {
+    Ok(Some(r)) => match r.result { Err(e) => debug_assert(e == "station mesh stopped", "stopped error: " + e); _ => panic("expected stopped err") }
+    _ => panic("expected plane.stop to drain probe_ask and fail q_full1")
+  }
+  let q_after = host_mesh::ReplyQueue::new(1)
+  debug_assert(!(real_tp.ask_describe)("ws-home", "peer-a", q_after, 3L), "post-stop try_ask_to fails closed inside probe_ask lock")
+  match q_after.try_recv() {
+    Ok(Some(r)) => match r.result { Err(e) => debug_assert(e == "station mesh stopped", "post-stop error: " + e); _ => panic("expected stopped err") }
+    _ => panic("expected immediate stopped reply on q_after")
+  }
+
+  // 6) Supervise loop starvation & event-handling loopLag (`supervise_step_at`):
+  //    (a) Slow heartbeat (>1s, taking 1500ms) still polls with wait_ms=0 and services a ready Signal/Control event;
+  //    (b) Between heartbeats, a 200ms stall inside Directory/Control event handling is recorded in `loopLag.maxMs`.
+  let mon_lag = HealthMonitor::new()
+  let mut mono_us = 1000000L
+  let mut next_hb = 1000000L
+  let mut lag_win = 0L
+  let poll_waits : Array[Int] = []
+  let handled : Array[String] = []
+  let slow_step = supervise_step_at(
+    fn() -> Int64 { mono_us },
+    next_hb,
+    lag_win,
+    -1L,
+    mon_lag,
+    fn() -> Result[Bool, String] {
+      // Heartbeat work takes 1500ms (> 1s interval).
+      mono_us += 1500000L
+      Ok(true)
+    },
+    fn(wait_ms : Int) -> Result[Array[String], String] {
+      poll_waits.push(wait_ms)
+      Ok(["signal-ready"])
+    },
+    fn(evs : Array[String]) -> Result[Bool, String] {
+      for e in evs { handled.push(e) }
+      Ok(false)
+    },
+  )
+  match slow_step {
+    Ok((cont, nh, nw)) => {
+      debug_assert(!cont, "ready signal stopped supervise immediately after slow heartbeat")
+      debug_assert(poll_waits.length() == 1 && poll_waits[0] == 0, "slow heartbeat polled events non-blockingly with wait_ms=0")
+      debug_assert(handled.length() == 1 && handled[0] == "signal-ready", "ready signal was NOT starved by slow >1s heartbeat")
+      next_hb = nh
+      lag_win = nw
+    }
+    Err(e) => panic(e)
+  }
+
+  // (b) Fresh monitor: 0ms heartbeats + one 200ms stall inside between-heartbeat event handler -> health.json maxMs >= 200.
+  let mon_ev = HealthMonitor::new()
+  let mut ev_us = 0L
+  let mut ev_hb = 1000000L
+  let mut ev_win = 0L
+  for i in 0..<24 {
+    let step_res = supervise_step_at(
+      fn() -> Int64 { ev_us },
+      ev_hb,
+      ev_win,
+      -1L,
+      mon_ev,
+      fn() -> Result[Bool, String] { Ok(true) },
+      fn(wait_ms : Int) -> Result[Array[String], String] {
+        if i == 2 {
+          ev_us += 100000L
+          Ok(["dir-event"])
+        } else {
+          if wait_ms > 0 { ev_us += wait_ms.to_int64() * 1000L }
+          Ok([])
+        }
+      },
+      fn(_evs : Array[String]) -> Result[Bool, String] {
+        // 200ms stall inside Directory event handler between heartbeats!
+        ev_us += 200000L
+        Ok(true)
+      },
+    )
+    match step_res {
+      Ok((_, nh, nw)) => { ev_hb = nh; ev_win = nw }
+      Err(e) => panic(e)
+    }
+  }
+  let raw_json = format_health_json(
+    "0.1.0",
+    "1234",
+    clock_ms,
+    80,
+    67108864L,
+    true,
+    true,
+    true,
+    false,
+    mon_ev.current_loop_lag(),
+    monitor.current_peer_probe(),
+  )
+  let parsed = match base_codec::json_parse(raw_json) { Ok(j) => j; Err(e) => panic(e) }
+  let lp = match base_codec::json_get(parsed, "loopLag") { Some(j) => j; None => panic("loopLag missing") }
+  debug_assert(match base_codec::json_get(lp, "maxMs") { Some(base_codec::Json::Num(v, _)) => v >= 200.0; _ => false }, "loopLag.maxMs reflects 200ms between-heartbeat event stall")
+
+  // 7) Fake-clock scheduler test (`advance_peer_probe_heartbeat` + `run_live_peer_probe_once`):
+  //    (a) Failed probe records ok=false (including closed-fallback Hub `"the Hub is not connected"`);
+  //    (b) Mesh disconnects and reconnects while local background slots return `PEER_TRANSPORT_BUSY`:
+  //        scheduler clears `pending_reprobe` and advances `next_probe_ms` by 5m, worker leaves existing
+  //        `peerProbe` untouched, restores `last_probe_at`, and arms bounded `PEER_PROBE_BUSY_RETRY_MS`;
+  //    (c) Before `PEER_PROBE_BUSY_RETRY_MS` elapses, heartbeat does NOT hot-spin;
+  //    (d) Once `PEER_PROBE_BUSY_RETRY_MS` elapses (298s before 5m heartbeat) and slots drain, heartbeat
+  //        re-triggers the probe, recovers `peerProbe.ok=true`, clears `busy_retry_at`, and settles back
+  //        to the 5m cadence.
+  let sched_mon = HealthMonitor::new()
+  let mut sched_clock = 100000L
+  let sched_now = fn() -> Int64 { sched_clock }
+  let sched_mode : Array[String] = ["hub_disconnected"]
+  let sched_tp = ProbeTransport::{
+    on_mesh: fn() -> Bool { true },
+    sample_peer_rtts: fn() -> Array[(String, Double)] { [] },
+    ask_describe: fn(_ws : String, _peer : String, q : host_mesh::ReplyQueue, tok : Int64) -> Bool {
+      if sched_mode[0] == "hub_disconnected" {
+        let _ = q.send(host_mesh::PeerReply::{ token: tok, result: Err("the Hub is not connected"), unreached: true, stopped: false, stopping: false, no_bytes: false })
+      } else if sched_mode[0] == "busy" {
+        let _ = q.send(host_mesh::PeerReply::{ token: tok, result: Err(host_mesh::PEER_TRANSPORT_BUSY), unreached: true, stopped: false, stopping: false, no_bytes: false })
+      } else {
+        sched_clock += 7L
+        let ans = host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)
+        let _ = q.send(host_mesh::PeerReply::{ token: tok, result: Ok(ans), unreached: false, stopped: false, stopping: false, no_bytes: false })
+      }
+      true
+    },
+  }
+  let mut s_last_on = false
+  let mut s_pending = false
+  let mut s_next = 0L
+  // (a) Initial attach while Hub is genuinely disconnected -> records ok=false with disconnect reason.
+  let (f0, a0, p0, n0) = advance_peer_probe_heartbeat(true, s_last_on, s_pending, sched_clock, sched_mon, s_next)
+  s_last_on = true; s_pending = p0; s_next = n0
+  debug_assert(f0 && a0 && !s_pending && s_next == 100000L + station_ops::PEER_PROBE_HEARTBEAT_MS, "initial attach schedules probe")
+  match run_live_peer_probe_once(dir, sched_tp, stop, sched_mon, sched_now, a0) {
+    Some(pr) => debug_assert(!pr.ok && pr.error == Some("the Hub is not connected"), "disconnected Hub failure is preserved")
+    None => panic("expected disconnect probe failure")
+  }
+  debug_assert(sched_mon.busy_retry_at_ms() == 0L, "real disconnect does not arm busy retry")
+  // (b) Mesh drops at +10s, then reconnects at +20s while background slots are busy.
+  sched_clock = 110000L
+  let (fd, _, pd, nd) = advance_peer_probe_heartbeat(false, s_last_on, s_pending, sched_clock, sched_mon, s_next)
+  s_last_on = false; s_pending = pd; s_next = nd
+  debug_assert(!fd, "offline heartbeat does not fire")
+  sched_clock = 120000L
+  let (fr, ar, pr_pend, nr) = advance_peer_probe_heartbeat(true, s_last_on, s_pending, sched_clock, sched_mon, s_next)
+  s_last_on = true; s_pending = pr_pend; s_next = nr
+  debug_assert(fr && !ar && !s_pending && s_next == 120000L + station_ops::PEER_PROBE_HEARTBEAT_MS, "reconnect fires and advances next_probe_ms by 5m")
+  sched_mode[0] = "busy"
+  debug_assert(run_live_peer_probe_once(dir, sched_tp, stop, sched_mon, sched_now, ar) is None, "busy probe returns None")
+  debug_assert(sched_mon.last_probe_at_ms() == 100000L, "busy probe restored previous last_probe_at")
+  debug_assert(sched_mon.busy_retry_at_ms() == 120000L + PEER_PROBE_BUSY_RETRY_MS, "busy probe armed bounded retry timestamp")
+  match sched_mon.current_peer_probe() {
+    Some(pr) => debug_assert(!pr.ok && pr.error == Some("the Hub is not connected"), "busy refusal did not overwrite prior peerProbe")
+    None => panic("prior peerProbe lost")
+  }
+  // (c) Heartbeat at +1s (before PEER_PROBE_BUSY_RETRY_MS) does not fire.
+  sched_clock = 121000L
+  let (f_wait, _, p_wait, n_wait) = advance_peer_probe_heartbeat(true, s_last_on, s_pending, sched_clock, sched_mon, s_next)
+  s_pending = p_wait; s_next = n_wait
+  debug_assert(!f_wait, "heartbeat respects bounded busy retry interval")
+  // (d) Background slots drain; heartbeat at +2s (298s before 5m next_probe_ms!) re-triggers and recovers ok=true!
+  sched_mode[0] = "ok"
+  sched_clock = 120000L + PEER_PROBE_BUSY_RETRY_MS
+  let (f_retry, a_retry, p_retry, n_retry) = advance_peer_probe_heartbeat(true, s_last_on, s_pending, sched_clock, sched_mon, s_next)
+  s_pending = p_retry; s_next = n_retry
+  debug_assert(f_retry && !a_retry && !s_pending, "heartbeat re-triggers after bounded busy retry without waiting 5m")
+  match run_live_peer_probe_once(dir, sched_tp, stop, sched_mon, sched_now, a_retry) {
+    Some(pr) => debug_assert(pr.ok && pr.rtt_ms == Some(7L), "recovered meshReachable ok=true right after busy retry")
+    None => panic("expected recovery probe to succeed")
+  }
+  debug_assert(sched_mon.busy_retry_at_ms() == 0L, "recovery clears busy_retry_at")
+  sched_clock += 1000L
+  let (f_settled, _, _, _) = advance_peer_probe_heartbeat(true, s_last_on, s_pending, sched_clock, sched_mon, s_next)
+  debug_assert(!f_settled, "scheduler settled back to 5m cadence after recovery")
+
+  let _ = station_sys::unlink(dir + "/mesh/cloud.json")
+  let _ = station_sys::unlink(dir + "/replica/formerly.json")
+}

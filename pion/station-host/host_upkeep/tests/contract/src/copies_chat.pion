@@ -1,6 +1,7 @@
 import "base_codec"
 import "host_mesh"
 import "host_upkeep"
+import "proc"
 import "station_replica"
 import "station_sys"
 
@@ -18,7 +19,7 @@ fn cc_want(ok : Bool, what : String) -> Result[Unit, String] { if ok { Ok(()) } 
 
 // The reader: each run's arguments in `log`, held while `gate` is there, then the chat it was asked as its line.
 fn cc_reader(w : World, path : String, log : String, gate : String) -> Result[Unit, String] {
-  let script = "#!/bin/sh\n" + "echo \"$*\" >> '" + log + "'\n" + "while [ -e '" + gate + "' ]; do sleep 0.02; done\n" + "dir=''; thread=''; builder=''\n" + "while [ $# -gt 0 ]; do case \"$1\" in --dir) dir=\"$2\"; shift 2;; --thread) thread=\"$2\"; shift 2;; --builder) builder=\"$2\"; shift 2;; *) shift;; esac; done\n" + "[ \"$builder\" = replica-chat ] || { echo '{\"error\":\"not a chat reading\"}'; exit 0; }\n" + "gen=$(basename \"$dir\"); origin=$(basename \"$(dirname \"$dir\")\")\n" + "printf '{\"chat\":{\"origin\":\"%s\",\"gen\":\"%s\",\"thread\":%s,\"entries\":[]}}\\n' \"$origin\" \"$gen\" \"$thread\"\n"
+  let script = "#!/bin/sh\n" + "echo \"$*\" >> '" + log + "'\n" + "while [ -e '" + gate + "' ]; do sleep 0.02; done\n" + "dir=''; thread=''; builder=''\n" + "while [ $# -gt 0 ]; do case \"$1\" in --dir) dir=\"$2\"; shift 2;; --thread) thread=\"$2\"; shift 2;; --builder) builder=\"$2\"; shift 2;; *) shift;; esac; done\n" + "[ \"$builder\" = replica-chat ] || { echo '{\"error\":\"not a chat reading\"}'; exit 0; }\n" + "gen=\"${dir##*/}\"; p=\"${dir%/*}\"; origin=\"${p##*/}\"\n" + "printf '{\"chat\":{\"origin\":\"%s\",\"gen\":\"%s\",\"thread\":%s,\"entries\":[]}}\\n' \"$origin\" \"$gen\" \"$thread\"\n"
   fs_write(w, path, script)?
   cc_want(station_sys::chmod(path, 493), "the reader made runnable")
 }
@@ -67,8 +68,8 @@ fn copies_chat(w : World, root : String) -> Result[Unit, String] {
   let (t0, said0) = cc_answer(plane)?
   cc_want(t0 == -1L && said0.contains("\"kept\":false"), "nothing kept, nothing read: " + said0)?
   let head = station_replica::Head::{ v: 1, origin: CC_ORIGIN, workspace: "w1", gen: CC_GEN, name: "alpha", data_dir: "/d", made: 5L, to: 5L, batches: [CC_BATCH], files: Map::new(), transcript_files: None, transcript_manifest: None, partial: false, chats: 1, messages: 1, bytes: 0L, runs: [] }
-  host_upkeep::kept_put(w, kept, "w1", CC_ORIGIN, CC_GEN, "batch", CC_BATCH, "rows".to_bytes())?
-  host_upkeep::kept_put(w, kept, "w1", CC_ORIGIN, CC_GEN, "head", "head.json", station_replica::head_to_bytes(head))?
+  host_upkeep::kept_put(kept, "w1", CC_ORIGIN, CC_GEN, "batch", CC_BATCH, "rows".to_bytes())?
+  host_upkeep::kept_put(kept, "w1", CC_ORIGIN, CC_GEN, "head", "head.json", station_replica::head_to_bytes(head))?
   let errors : Channel[String] = Channel::new(1)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit { reads.serve(w, data) })
@@ -81,6 +82,232 @@ fn copies_chat(w : World, root : String) -> Result[Unit, String] {
   // (no scratch database left behind)
   let left = station_sys::read_dir(data + "/replica").unwrap_or([])
   for n in left { if n.starts_with("chat-") { return Err("replica chat: scratch left: " + n) } }
+  // ── cancel vs timeout distinction: cancel kills hanging child immediately as "called off";
+  //    timeout kills hanging child past deadline as "the chat's reading took too long" and frees the slot ──
+  cc_cancel_and_timeout(w, root, data, kept, gate)?
+  Ok(())
+}
+
+fn cc_wait_file(w : World, path : String) -> Bool {
+  for _i in 0..<200 {
+    if fs_exists(w, path) { return true }
+    // timer: test helper waiting for child process start marker.
+    sleep_ms(w, 10)
+  }
+  false
+}
+
+fn cc_cancel_and_timeout(w : World, root : String, data : String, kept : String, gate : String) -> Result[Unit, String] {
+  // 1. External cancel (`reads.close()` cancels `CancelToken`): hanging child is killed immediately and returns "called off".
+  let started_cancel = root + "/cancel.started"
+  let _ = station_sys::unlink(started_cancel)
+  let hang_script = "#!/bin/sh\n" + "touch '" + started_cancel + "'\n" + "exec sleep 600\n"
+  let reader = root + "/reader.sh"
+  fs_write(w, reader, hang_script)?
+  cc_want(station_sys::chmod(reader, 493), "make hang script executable")?
+  let plane_c = host_mesh::PlaneInbox::new()
+  let reads_c = host_upkeep::ChatReads::new()
+  let cancel_err : Channel[String] = Channel::new(1)
+  let t0 = clock_monotonic_us() / 1000L
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { reads_c.serve(w, data) })
+    cc_ask(reads_c, kept, plane_c, 91)
+    if !cc_wait_file(w, started_cancel) {
+      reads_c.close()
+      let _ = cancel_err.send("replica chat cancel: child did not start")
+      return
+    }
+    reads_c.close()
+    let (tid, msg) = match cc_answer(plane_c) { Ok(v) => v; Err(e) => (-1L, e) }
+    let elapsed = clock_monotonic_us() / 1000L - t0
+    if tid != -1L || msg != "called off" {
+      let _ = cancel_err.send("replica chat cancel: expected 'called off', got " + msg)
+    } else if elapsed >= 3000L {
+      let _ = cancel_err.send("replica chat cancel: took too long (" + elapsed.to_string() + "ms)")
+    } else if reads_c.failed_count() != 0 {
+      let _ = cancel_err.send("replica chat cancel: external cancel must not count as failed reading, got " + reads_c.failed_count().to_string())
+    } else {
+      let tel = reads_c.flush_telemetry()
+      if tel.spawns != 1 || tel.ops != 0 || tel.errors != 0 || tel.max_ms.is_some() {
+        let _ = cancel_err.send("replica chat cancel telemetry mismatch: spawns=" + tel.spawns.to_string() + " ops=" + tel.ops.to_string() + " errors=" + tel.errors.to_string())
+      } else {
+        let _ = cancel_err.send("")
+      }
+    }
+  })
+  let ce = cancel_err.recv().unwrap_or("replica chat cancel: no result")
+  if ce != "" { return Err(ce) }
+  for n in station_sys::read_dir(data + "/replica").unwrap_or([]) {
+    if n.starts_with("chat-") { return Err("replica chat cancel: scratch left: " + n) }
+  }
+
+  // 2. Timeout (fixed positive 1000ms deadline, controllable monotonic clock, NOT cancelled):
+  //    Wait on a kernel FIFO ready event (no polling cap; outer contract timeout bounds failures) until the child
+  //    has created `--work` + `-wal` on disk, verify pre-deadline (+999ms) does NOT time out, then advance to the
+  //    exact +1000ms boundary, verify timeout message + 1000ms telemetry + immediate scratch removal, and keep the
+  //    clock frozen on the SAME `ChatReads` instance for slot release (93), refusal (94), and answered-then-hang (95).
+  let ready_fifo = root + "/timeout.ready"
+  let _ = station_sys::unlink(ready_fifo)
+  let opts = proc::spawn_options()
+  match proc::child_spawn(w, ["mkfifo", ready_fifo], opts) {
+    Ok(mk) => {
+      let _ = proc::child_wait(w, mk)
+      proc::child_close(w, mk)
+    }
+    Err(e) => return Err("replica chat timeout: mkfifo failed: " + e)
+  }
+  fs_write(
+    w,
+    reader,
+    "#!/bin/sh\nwork=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--work\" ]; then work=\"$2\"; break; fi\n  shift\ndone\nif [ -n \"$work\" ]; then\n  printf 'x' > \"$work\"\n  printf 'x' > \"${work}-wal\"\n  printf '%s\\n' \"$work\" > '" + ready_fifo + "'\nfi\nexec sleep 600\n",
+  )?
+  cc_want(station_sys::chmod(reader, 493), "make timeout script executable")?
+  let fifo_rd = match proc::child_spawn(w, ["cat", ready_fifo], opts) {
+    Ok(c) => c
+    Err(e) => return Err("replica chat timeout: spawn fifo reader failed: " + e)
+  }
+  let fake_ms : AtomicInt = AtomicInt::new(10000)
+  let plane_t = host_mesh::PlaneInbox::new()
+  let reads_t = host_upkeep::ChatReads::new(timeout_ms=1000L, clock_ms=Some(fake_ms))
+  let to_err : Channel[String] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { reads_t.serve(w, data) })
+    cc_ask(reads_t, kept, plane_t, 92)
+    let work_buf = StringBuilder()
+    let mut early_err : Option[String] = None
+    let mut saw_eof = false
+    while true {
+      match proc::child_read_stdout_timeout(w, fifo_rd, 4096, 50) {
+        Ok(Data(b)) => work_buf.write_string(b.to_string())
+        Ok(Timeout) => match plane_t.input.recv_timeout(0L) {
+          Ok(Some(host_mesh::PlaneMessage::Answered(_, Err(e), _))) => {
+            early_err = Some(e)
+            break
+          }
+          Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(a), _))) => {
+            early_err = Some("unexpected early answer: " + base_codec::json_stringify(a.json()))
+            break
+          }
+          _ => ()
+        }
+        Ok(Eof) => {
+          saw_eof = true
+          break
+        }
+        Err(_) => break
+      }
+    }
+    if !saw_eof {
+      let _ = proc::child_kill_tree(w, fifo_rd)
+    }
+    let _ = proc::child_wait(w, fifo_rd)
+    proc::child_close(w, fifo_rd)
+    match early_err {
+      Some(e) => {
+        reads_t.close()
+        let _ = to_err.send("replica chat timeout: reader exited before ready: " + e)
+        return
+      }
+      None => ()
+    }
+    let work_path = work_buf.to_string().trim()
+    if work_path == "" || !fs_exists(w, work_path) || !fs_exists(w, work_path + "-wal") {
+      reads_t.close()
+      let _ = to_err.send("replica chat timeout: expected scratch files to exist before timeout: " + work_path)
+      return
+    }
+    // +999ms (< 1000ms deadline): must NOT expire yet.
+    fake_ms.store(10999)
+    match plane_t.input.recv_timeout(80L) {
+      Err(_) => ()
+      Ok(_) => {
+        reads_t.close()
+        let _ = to_err.send("replica chat timeout: fired prematurely at +999ms before 1000ms deadline")
+        return
+      }
+    }
+    if reads_t.failed_count() != 0 {
+      reads_t.close()
+      let _ = to_err.send("replica chat timeout: failed_count incremented before 1000ms deadline")
+      return
+    }
+    // +1000ms (exact positive deadline): must time out and kill child promptly.
+    let t_trig = clock_monotonic_us() / 1000L
+    fake_ms.store(11000)
+    let (tid, msg) = match cc_answer(plane_t) { Ok(v) => v; Err(e) => (-1L, e) }
+    let elapsed_after_trig = clock_monotonic_us() / 1000L - t_trig
+    if tid != -1L || msg != "the chat's reading took too long" {
+      reads_t.close()
+      let _ = to_err.send("replica chat timeout: expected timeout message, got " + msg)
+      return
+    }
+    if elapsed_after_trig >= 10000L {
+      reads_t.close()
+      let _ = to_err.send("replica chat timeout: kill after trigger took too long (" + elapsed_after_trig.to_string() + "ms)")
+      return
+    }
+    if reads_t.failed_count() != 1 {
+      reads_t.close()
+      let _ = to_err.send("replica chat timeout: timeout must count as 1 failed reading, got " + reads_t.failed_count().to_string())
+      return
+    }
+    let tel_to = reads_t.flush_telemetry()
+    if tel_to.spawns != 1 || tel_to.ops != 1 || tel_to.errors != 1 || tel_to.max_ms != Some(1000L) {
+      reads_t.close()
+      let _ = to_err.send("replica chat timeout telemetry mismatch: spawns=" + tel_to.spawns.to_string() + " ops=" + tel_to.ops.to_string() + " errors=" + tel_to.errors.to_string())
+      return
+    }
+    // Verify `read_chat_copy` unlinked `--work` + `-wal` right away (before any subsequent read).
+    if fs_exists(w, work_path) || fs_exists(w, work_path + "-wal") {
+      reads_t.close()
+      let _ = to_err.send("replica chat timeout: scratch files not removed after timeout: " + work_path)
+      return
+    }
+    for n in station_sys::read_dir(data + "/replica").unwrap_or([]) {
+      if n.starts_with("chat-") {
+        reads_t.close()
+        let _ = to_err.send("replica chat timeout: scratch left right after timeout: " + n)
+        return
+      }
+    }
+    // Keep `fake_ms` frozen at 11000 on the SAME `reads_t` instance (`elapsed == 0 < 1000ms`) so subsequent
+    // slot-release, refusal, and answered-then-hang checks cannot spuriously time out under CI load.
+    let _ = cc_reader(w, reader, root + "/reader-after-to.log", gate)
+    cc_ask(reads_t, kept, plane_t, 93)
+    let (tid2, msg2) = match cc_answer(plane_t) { Ok(v) => v; Err(e) => (-1L, e) }
+    let tel_ok = reads_t.flush_telemetry()
+    // 3. Refusal (`{"error":"no copy here..."}`) counts as 1 spawn, 1 op, 1 error, timed.
+    let _ = fs_write(w, reader, "#!/bin/sh\necho \"{\\\"error\\\":\\\"no copy here, or one of a newer station's\\\"}\"\n")
+    let _ = station_sys::chmod(reader, 493)
+    cc_ask(reads_t, kept, plane_t, 94)
+    let (tid3, msg3) = match cc_answer(plane_t) { Ok(v) => v; Err(e) => (-1L, e) }
+    let tel_ref = reads_t.flush_telemetry()
+    // 4. Child answers a valid chat line then hangs (`exec sleep 600`): returns its answer, 1 spawn, 1 op, 0 errors, timed.
+    let _ = fs_write(
+      w,
+      reader,
+      "#!/bin/sh\nprintf '{\"chat\":{\"origin\":\"%s\",\"gen\":\"%s\",\"thread\":95,\"entries\":[]}}\\n' '" + CC_ORIGIN + "' '" + CC_GEN + "'\nexec sleep 600\n",
+    )
+    let _ = station_sys::chmod(reader, 493)
+    cc_ask(reads_t, kept, plane_t, 95)
+    let (tid4, msg4) = match cc_answer(plane_t) { Ok(v) => v; Err(e) => (-1L, e) }
+    let tel_ans = reads_t.flush_telemetry()
+    reads_t.close()
+    if tid2 != 93L || tel_ok.spawns != 1 || tel_ok.ops != 1 || tel_ok.errors != 0 || tel_ok.max_ms.is_none() {
+      let _ = to_err.send("replica chat timeout: subsequent read/telemetry failed: " + msg2)
+    } else if tid3 != -1L || !msg3.contains("no copy here") || tel_ref.spawns != 1 || tel_ref.ops != 1 || tel_ref.errors != 1 || tel_ref.max_ms.is_none() {
+      let _ = to_err.send("replica chat refusal telemetry failed: " + msg3)
+    } else if tid4 != 95L || tel_ans.spawns != 1 || tel_ans.ops != 1 || tel_ans.errors != 0 || tel_ans.max_ms.is_none() {
+      let _ = to_err.send("replica chat answered-then-hang failed: " + msg4)
+    } else {
+      let _ = to_err.send("")
+    }
+  })
+  let te = to_err.recv().unwrap_or("replica chat timeout: no result")
+  if te != "" { return Err(te) }
+  for n in station_sys::read_dir(data + "/replica").unwrap_or([]) {
+    if n.starts_with("chat-") { return Err("replica chat timeout: scratch left: " + n) }
+  }
   Ok(())
 }
 
@@ -119,5 +346,9 @@ fn cc_readings(w : World, reads : host_upkeep::ChatReads, kept : String, plane :
   cc_ask(reads, kept, plane, 1)
   let (one, e1) = cc_answer(plane)?
   cc_want(one == 1L && cc_runs(w, log).length() == 6, "the oldest let go, read again: " + e1)?
+  let tel = reads.flush_telemetry()
+  cc_want(tel.spawns == 6 && tel.ops == 6 && tel.errors == 0 && tel.max_ms.is_some(), "6 spawns, 6 ops, 0 errors, timed")?
+  let tel_empty = reads.flush_telemetry()
+  cc_want(tel_empty.spawns == 0 && tel_empty.ops == 0 && tel_empty.errors == 0 && tel_empty.max_ms.is_none(), "flush resets window")?
   Ok(())
 }

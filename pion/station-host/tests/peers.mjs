@@ -2,7 +2,7 @@
 // iroh. Only the QUIC response carries the other station's build number.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createSocket } from "node:dgram";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -56,12 +56,6 @@ test("peers serve chats, skills, search, load and queued tasks over QUIC", async
     for (const [name, build] of [["alpha", "41"], ["beta", "42"]]) {
       const dir = join(root, name);
       const id = execFileSync(binary, ["id", "--data", dir], { encoding: "utf8" }).trim();
-      const socket = createSocket("udp4");
-      socket.bind(0, "127.0.0.1");
-      await once(socket, "listening");
-      const addr = "127.0.0.1:" + socket.address().port;
-      socket.close();
-      await once(socket, "close");
       await writeFile(join(dir, "BUILD"), build);
       await mkdir(join(dir, "agent"), { recursive: true });
       await writeFile(join(dir, "agent/PROJECTS.jsonl"), '{"name":"Fixture Project","updatedAt":1}\n');
@@ -76,12 +70,21 @@ test("peers serve chats, skills, search, load and queued tasks over QUIC", async
         await writeFile(join(dir, "agent/skills/peer-contract/SKILL.md"), "---\nname: peer-contract\ndescription: Peer test\n---\nSample peer skill\n");
         await writeFile(join(dir, "agent/skills/peer-contract/reference.md"), "Sample reference file\n");
       }
-      await writeFile(join(dir, "config.json"), JSON.stringify({ profiles, acceptAutoChats: name === "beta", language: "en", maxNudges: 0 }));
-      peers.push({ id, name, ips: [addr], dir });
+      // (task CPU slots: two on alpha, three on beta, which its own queue's tests and the placements below count; a
+      // screen beta alone says it has)
+      const scheduling = name === "beta" ? { taskCpuSlots: 3, hasScreen: true } : { taskCpuSlots: 2 };
+      await writeFile(join(dir, "config.json"), JSON.stringify({ profiles, acceptAutoChats: name === "beta", language: "en", maxNudges: 0, scheduling }));
+      peers.push({ id, name, ips: [], dir });
     }
-    const rows = peers.map(({ id, name, ips }) => ({ id, name, ips }));
-    const place = (peer) => ({ workspace: "team", workspace_name: "Team", name: peer.name, peers: rows, relay_urls: [], relay_url: "", revocations: [], grant_keys: null });
+    const rows = () => peers.filter((p) => p.ips.length > 0).map(({ id, name, ips }) => ({ id, name, ips }));
+    const place = (peer) => ({ workspace: "team", workspace_name: "Team", name: peer.name, peers: rows(), relay_urls: [], relay_url: "", revocations: [], grant_keys: null });
     const presence = new Map();
+    const pushPeers = () => {
+      for (const peer of peers) {
+        const ws = presence.get(peer.id);
+        if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "state", ...place(peer) }));
+      }
+    };
     const hubLinks = new Map();
     const hubState = new Map();
     const hubAsks = new Map();
@@ -122,19 +125,44 @@ test("peers serve chats, skills, search, load and queued tasks over QUIC", async
       const peer = peers.find((p) => p.id === req.headers["x-stillfail-station"]);
       if (!peer) return ws.close();
       presence.set(peer.id, ws);
+      ws.on("close", () => { if (presence.get(peer.id) === ws) presence.delete(peer.id); });
       ws.send(JSON.stringify({ type: "state", ...place(peer) }));
       ws.on("message", (m) => { if (String(m) === "ping") ws.send("pong"); });
     });
     const boot = async (p) => {
+      p.ips = [];
+      presence.delete(p.id);
+      let stderrText = "";
       p.child = spawn(binary, ["run", "--data", p.dir, "--app", p.dir], {
-        env: { ...process.env, PATH: fakeBin + ":" + process.env.PATH, HOME: sampleHome, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_MESH_BIND_ADDR: p.ips[0] },
-        stdio: ["ignore", "ignore", "inherit"],
+        env: { ...process.env, PATH: fakeBin + ":" + process.env.PATH, HOME: sampleHome, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      p.child.stderr.on("data", (chunk) => {
+        stderrText += String(chunk);
+        process.stderr.write(chunk);
       });
       live.add(p);
       p.ended = once(p.child, "exit");
       p.ended.then(() => live.delete(p));
       p.port = await until(async () => JSON.parse(await readFile(join(p.dir, "run/mcp.json"))).port);
-      await until(async () => assert.equal(JSON.parse(await readFile(join(p.dir, "run/presence.json"))).online, true));
+      await until(async () => {
+        const m = [...stderrText.matchAll(/mesh listening[^\n]*?sockets=[^\n]*?127\.0\.0\.1:(\d+)/g)].at(-1);
+        assert.ok(m, `mesh listening not seen for ${p.name}`);
+        p.ips = [`127.0.0.1:${m[1]}`];
+      });
+      await until(async () => {
+        assert.equal(JSON.parse(await readFile(join(p.dir, "run/presence.json"))).online, true);
+        assert.equal(presence.get(p.id)?.readyState, 1);
+      });
+      pushPeers();
+      const boundAddr = p.ips[0];
+      for (const peer of live) {
+        await until(async () => {
+          const ps = JSON.parse(await readFile(join(peer.dir, "mesh/cloud.json"), "utf8")).peers;
+          const entry = Array.isArray(ps) ? ps.find((x) => x.id === p.id) : null;
+          assert.equal(entry?.ips?.[0], boundAddr);
+        });
+      }
     };
     for (const p of peers) {
       await writeFile(join(p.dir, "mesh/cloud.json"), JSON.stringify({ origin, station: p.id, ...place(p) }));
@@ -494,6 +522,128 @@ test("peers serve chats, skills, search, load and queued tasks over QUIC", async
       assert.equal(row.ran_at, row.started_at);
       assert.ok(row.ran_at > 0);
     } finally { complete.close(); }
+    // No station named (host_sessions scheduling_task.pion): the workspace's scheduler names one of the two as they
+    // describe themselves, the task runs there as one named, and what no station has starts nothing anywhere.
+    const auto = (args) => mcp("station_task", { station: "auto", ...args });
+    const jobsNamed = (name) => peers.map((p) => row(p, "SELECT count(*) n FROM jobs WHERE name=?", name).n);
+    const os = process.platform;
+    const placedArgs = { action: "run", key: "auto-placed", name: "Placed task", command: "printf 'placed task ran\\n'", require: { os }, prefer: { stickyStation: beta.id } };
+    const placed = await auto(placedArgs);
+    assert.ok(!placed.isError, placed.content[0].text);
+    const went = JSON.parse(placed.content[0].text);
+    assert.equal(went.station, beta.id);
+    assert.equal(went.placement.policy, "builtin");
+    assert.equal(went.placement.rule, "builtin:compute_task");
+    assert.deepEqual(went.placement.candidates.map((c) => c.targetId).sort(), [alpha.id, beta.id].sort());
+    assert.ok(went.job.id);
+    await until(async () => {
+      const got = await task({ action: "get", key: "auto-placed" });
+      assert.equal(got.job.id, went.job.id);
+      assert.equal(got.job.state, "exited");
+      assert.equal(got.job.exitCode, 0);
+    });
+    assert.deepEqual(jobsNamed("Placed task"), [0, 1]);
+    // (the same key again is the same task where it was placed, whatever would be preferred now)
+    const again = JSON.parse(await call("station_task", { ...placedArgs, station: "auto", prefer: { stickyStation: alpha.id } }));
+    assert.equal(again.station, beta.id);
+    assert.equal(again.placement.action, "kept");
+    assert.deepEqual(jobsNamed("Placed task"), [0, 1]);
+    const refused = await auto({ action: "run", key: "auto-refused", name: "Refused task", command: "true", require: { os: "plan9" } });
+    assert.equal(refused.isError, true);
+    const why = JSON.parse(refused.content[0].text);
+    assert.equal(why.placement.action, "reject");
+    // (each station left out once a tier of the built-in rule's two, and beta's Colab VMs too: no GPU, label, pool or
+    // name asks for them, host_sessions scheduling_task.pion `sched_task_world_rows`)
+    const colabs = ["g4", "l4", "t4"].map((gpu) => `sandbox:${beta.id}:colab-${gpu}`);
+    assert.deepEqual([...new Set(why.filteredOut.map((f) => `${f.targetId} ${f.code}`))].sort(), [...[alpha.id, beta.id].map((id) => `${id} REQUIRE_OS`), ...colabs.map((id) => `${id} TARGET_KIND`)].sort());
+    assert.equal(why.filteredOut.length, 10);
+    const explained = JSON.parse(await call("station_task", { station: "auto", action: "run", key: "auto-explained", name: "Explained task", command: "true", explain: true, prefer: { stickyStation: beta.id } }));
+    assert.equal(explained.station, beta.id);
+    assert.equal(explained.trace.scored.length, 2);
+    assert.equal(explained.job, undefined);
+    // (a GPU task no station can take: beta's Colab G4 is woken for it, as its card asks)
+    const gpu = JSON.parse(await call("station_task", { station: "auto", action: "run", key: "auto-gpu", name: "Explained task", command: "true", explain: true, require: { gpu: true, labels: { gpu: "G4" } } }));
+    assert.equal(gpu.station, colabs[0]);
+    assert.equal(gpu.placement.action, "wakeup");
+    assert.equal(gpu.job, undefined);
+    assert.deepEqual([jobsNamed("Refused task"), jobsNamed("Explained task")], [[0, 0], [0, 0]]);
+    // (what it asks of the machine is checked as the station that would run it checks it, before any is picked)
+    for (const require of [{ cpus: 0.5 }, { memoryMaxBytes: 1024 }]) {
+      const fraction = await auto({ action: "run", key: "auto-fraction", name: "Fraction task", command: "true", require });
+      assert.equal(fraction.isError, true);
+      assert.match(fraction.content[0].text, /^require: (cpus must be a whole number from 1 to 1024|memoryMaxBytes must be a whole number of bytes, 64 MiB at least): nothing was started/);
+    }
+    const smallScreen = await auto({ action: "run", key: "auto-small-screen", name: "Fraction task", command: "true", small: true, require: { screen: true } });
+    assert.match(smallScreen.content[0].text, /^a small task cannot use the screen: nothing was started/);
+    assert.deepEqual(jobsNamed("Fraction task"), [0, 0]);
+    // Three tasks placed one after the other on alpha's two slots: each held there until alpha's word counts it (host_sessions
+    // scheduling_observe.pion), never twice once it does, so the first two go to alpha and the third to beta, however
+    // soon alpha's describe says them.
+    const holds = [0, 1, 2].map((i) => join(root, `held-${i}`));
+    for (const f of holds) execFileSync("mkfifo", [f]);
+    const held = [];
+    for (const [i, f] of holds.entries()) {
+      const got = await auto({ action: "run", key: `auto-held-${i}`, name: "Held task", command: `cat "${f}"`, prefer: { stickyStation: alpha.id } });
+      assert.ok(!got.isError, got.content[0].text);
+      held.push(JSON.parse(got.content[0].text));
+    }
+    assert.deepEqual(held.map((h) => [h.station, h.placement.action]), [[alpha.id, "admit_now"], [alpha.id, "admit_now"], [beta.id, "admit_now"]]);
+    // (and alpha says its slots taken as its queue counts them)
+    await until(async () => {
+      const said = JSON.parse(await call("station_list", { station: "alpha" })).scheduling;
+      assert.deepEqual([said.taskCpuSlots, said.busyCpuSlots, said.freeCpuSlots, said.queuedTasks], [2, 2, 0, 0]);
+    });
+    // (a task that takes the screen, whichever way it asks, goes where a station says it has one, and takes it there)
+    for (const [i, screen] of [{ screen: true }, { require: { screen: true } }].entries()) {
+      const onScreen = await auto({ action: "run", key: `auto-screen-${i}`, name: "Screen task", command: "true", ...screen });
+      assert.ok(!onScreen.isError, onScreen.content[0].text);
+      assert.equal(JSON.parse(onScreen.content[0].text).station, beta.id);
+    }
+    assert.deepEqual(jobsNamed("Screen task"), [0, 2]);
+    assert.equal(row(beta, "SELECT count(*) n FROM jobs WHERE name='Screen task' AND screen=1").n, 2);
+    for (const f of holds) await writeFile(f, "");
+    assert.deepEqual(jobsNamed("Held task"), [2, 1]);
+    await until(() => assert.deepEqual(peers.map((p) => row(p, "SELECT count(*) n FROM jobs WHERE name='Held task' AND state='exited'").n), [2, 1]));
+    const follow = await auto({ action: "get", key: "auto-placed" });
+    assert.equal(follow.isError, true);
+    assert.match(follow.content[0].text, /places run and prepare alone/);
+    // Live two-station MCP secret_save -> peer mesh vault.capture worker dispatch -> vault.done (vault-elsewhere.test.ts:152-171).
+    const vaultOwnerDb = new DatabaseSync(join(alpha.dir, "stillfail.db"), { timeout: 5000 });
+    let alphaKey;
+    try {
+      alphaKey = vaultOwnerDb.prepare("SELECT key FROM sessions WHERE token=?").get(token).key;
+      vaultOwnerDb.prepare("UPDATE sessions SET created_by='lin@example.com' WHERE key=?").run(alphaKey);
+    } finally { vaultOwnerDb.close(); }
+    const captureTok = "tok-elsewhere-0123456789abcdef";
+    const remoteSaved = await call("secret_save", {
+      name: "1Password item", kind: "token", reason: "keep it", about: "captured on beta",
+      command: `pwd > capture-marker.txt && printf '%s' '${captureTok}'`, station: "beta",
+    });
+    assert.ok(!remoteSaved.includes(captureTok), "MCP secret_save reply must never leak captured secret");
+    const capReqRow = row(alpha, "SELECT id, status, body FROM vault_requests WHERE session=? AND status='pending' ORDER BY rowid DESC LIMIT 1", alphaKey);
+    assert.ok(capReqRow && capReqRow.id, "expected pending vault_requests row from remote capture");
+    assert.ok(!capReqRow.body.includes(captureTok), "vault_requests body must never leak raw captured secret");
+    const capReqBody = JSON.parse(capReqRow.body);
+    assert.deepEqual(capReqBody.runOn, { id: beta.id, name: "beta" });
+    const capCardRow = row(alpha, "SELECT card FROM entries WHERE thread=? AND card IS NOT NULL ORDER BY n DESC LIMIT 1", parentThread);
+    assert.ok(capCardRow && capCardRow.card, "expected save card posted in chat");
+    assert.equal(JSON.parse(capCardRow.card).vault.station, "beta");
+    const roomHash = createHash("sha256").update(JSON.stringify(["team", alpha.id, alphaKey])).digest("hex");
+    const betaMarker = (await readFile(join(beta.dir, "remote", "sessions", roomHash, "work", "capture-marker.txt"), "utf8")).trim();
+    assert.ok(betaMarker.endsWith(`/remote/sessions/${roomHash}/work`), betaMarker);
+    // Failing capture command on beta scrubs the secret from stderr and returns exit code 2.
+    const badCap = await mcp("secret_save", {
+      name: "Bad", kind: "token", reason: "x", about: "fail",
+      command: `printf '${captureTok}'; echo 'oops ${captureTok}' >&2; exit 2`, station: "beta",
+    });
+    assert.equal(badCap.isError, true);
+    assert.match(badCap.content[0].text, /exit code 2/);
+    assert.ok(badCap.content[0].text.includes("oops [已隐藏]"), badCap.content[0].text);
+    assert.ok(!badCap.content[0].text.includes(captureTok), "failing capture error must scrub secret");
+    // Remote save with value instead of command is refused.
+    const noCmdCap = await mcp("secret_save", { name: "V", kind: "token", reason: "x", value: "v", station: "beta" });
+    assert.equal(noCmdCap.isError, true);
+    assert.match(noCmdCap.content[0].text, /give command/);
     // A named describe must have the same top-level fields when the Hub carries it.
     const hub = { url: origin.replace("http:", "ws:") + "/hub", workspaces: ["team"] };
     for (const peer of peers) presence.get(peer.id).send(JSON.stringify({ type: "state", ...place(peer), hub }));
@@ -547,23 +697,17 @@ test("SIGTERM exits promptly while cloud HTTP requests hang", async () => {
     const origin = "http://127.0.0.1:" + server.address().port;
     const dir = join(root, "alpha");
     const id = execFileSync(binary, ["id", "--data", dir], { encoding: "utf8" }).trim();
-    const udp = createSocket("udp4");
-    udp.bind(0, "127.0.0.1");
-    await once(udp, "listening");
-    const addr = "127.0.0.1:" + udp.address().port;
-    udp.close();
-    await once(udp, "close");
     await writeFile(join(dir, "BUILD"), "41");
     await mkdir(join(dir, "homes/local"), { recursive: true });
     await writeFile(join(dir, "config.json"), JSON.stringify({ profiles: [{ id: "local", runtime: "claude", home: "homes/local" }] }));
-    const place = { workspace: "team", workspace_name: "Team", name: "alpha", peers: [{ id, name: "alpha", ips: [addr] }], relay_urls: [], relay_url: "", revocations: [], grant_keys: null };
+    const place = { workspace: "team", workspace_name: "Team", name: "alpha", peers: [{ id, name: "alpha", ips: [] }], relay_urls: [], relay_url: "", revocations: [], grant_keys: null };
     sockets.on("connection", (ws) => {
       ws.send(JSON.stringify({ type: "state", ...place }));
       ws.on("message", (m) => { if (String(m) === "ping") ws.send("pong"); });
     });
     await writeFile(join(dir, "mesh/cloud.json"), JSON.stringify({ origin, station: id, ...place }));
     child = spawn(binary, ["run", "--data", dir, "--app", dir], {
-      env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_MESH_BIND_ADDR: addr },
+      env: { ...process.env, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" },
       stdio: ["ignore", "ignore", "inherit"],
     });
     ended = once(child, "exit");

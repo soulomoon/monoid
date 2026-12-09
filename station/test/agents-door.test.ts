@@ -1,9 +1,13 @@
 // The agents' door: /mcp to the endpoint, /jobs/notify to the jobs, /health; closing waits for the calls it has.
 import assert from "node:assert/strict";
+import { existsSync, lstatSync, mkdtempSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import http from "node:http";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { wall } from "../src/ops/fibers.ts";
-import { openAgentsDoor } from "../src/tools/http.ts";
+import { mcpSocket, mcpUnixUrl, openAgentsDoor } from "../src/tools/http.ts";
 import { McpEndpoint } from "../src/tools/mcp.ts";
 import { settle } from "./hub-fakes.ts";
 
@@ -188,5 +192,75 @@ test("door.close closes pre-connected sockets immediately when idle", async () =
   } finally {
     sock.destroy();
     await door.close(0);
+  }
+});
+
+test("agents' door optional 0o600 Unix socket serves only /mcp, survives handover replacement, and unlinks cleanly on stop", async () => {
+  if (process.platform === "win32") return;
+  const dir = mkdtempSync(join("/tmp", "door-unix-"));
+  const sockPath = mcpSocket(dir);
+  assert.equal(mcpUnixUrl(dir), `unix://${sockPath}`);
+  const requestUnix = (path: string, method: string, headers: Record<string, string>, body?: string) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request({ socketPath: sockPath, path, method, headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  try {
+    const mcp1 = new McpEndpoint((t) => (t === "tok-1" ? "s1" : undefined), [
+      { name: "who", description: "", inputSchema: {}, run: async () => "door-1" },
+    ]);
+    const mcp2 = new McpEndpoint((t) => (t === "tok-2" ? "s2" : undefined), [
+      { name: "who", description: "", inputSchema: {}, run: async () => "door-2" },
+    ]);
+    const door1 = await openAgentsDoor({ port: 0 }, mcp1, () => ({ status: 200, body: { ok: true } }), () => null, () => [], () => ({ status: 200, body: { ok: true } }), sockPath);
+    try {
+      assert.equal(door1.unixSocket, sockPath);
+      assert.equal(lstatSync(sockPath).isSocket(), true);
+      assert.equal(statSync(sockPath).mode & 0o777, 0o600, "mcp.sock must be 0o600");
+
+      const callBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "who", arguments: {} } });
+      const ok = await requestUnix("/mcp", "POST", { Host: "localhost", Authorization: "Bearer tok-1", "Content-Type": "application/json" }, callBody);
+      assert.equal(ok.status, 200);
+      assert.equal(JSON.parse(ok.body).result.content[0].text, "door-1");
+
+      // Missing/invalid bearer -> 401; non-/mcp routes -> 404 (never /health, /jobs/*, /peer/*).
+      assert.equal((await requestUnix("/mcp", "POST", { Host: "localhost" }, "{}")).status, 401);
+      assert.equal((await requestUnix("/health", "GET", { Host: "localhost" })).status, 404);
+      assert.equal((await requestUnix("/jobs/notify", "POST", { Host: "localhost" }, "hi")).status, 404);
+      assert.equal((await requestUnix("/peer/other/80/x", "GET", { Host: "localhost" })).status, 404);
+
+      // Handover: a successor door atomically replaces mcp.sock; closing the old door must NOT unlink the successor's socket.
+      const door2 = await openAgentsDoor({ port: 0 }, mcp2, () => ({ status: 404, body: undefined }), () => null, () => [], () => ({ status: 404, body: undefined }), sockPath);
+      try {
+        await door1.close(0);
+        assert.equal(existsSync(sockPath), true, "retiring door must not unlink successor's mcp.sock");
+        const ok2 = await requestUnix("/mcp", "POST", { Host: "localhost", Authorization: "Bearer tok-2", "Content-Type": "application/json" }, callBody);
+        assert.equal(ok2.status, 200);
+        assert.equal(JSON.parse(ok2.body).result.content[0].text, "door-2");
+      } finally {
+        await door2.close(0);
+      }
+      assert.equal(existsSync(sockPath), false, "closing the owning door unlinks its own mcp.sock");
+    } finally {
+      await door1.close(0);
+    }
+
+    // Refuses to replace a non-socket file at mcp.sock and falls back cleanly to TCP-only.
+    mkdirSync(dirname(sockPath), { recursive: true });
+    writeFileSync(sockPath, "not-a-socket");
+    const door3 = await openAgentsDoor({ port: 0 }, mcp1, () => ({ status: 404, body: undefined }), () => null, () => [], () => ({ status: 404, body: undefined }), sockPath);
+    try {
+      assert.equal(door3.unixSocket, null);
+      assert.equal(lstatSync(sockPath).isFile(), true, "non-socket at mcp.sock left untouched");
+    } finally {
+      await door3.close(0);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

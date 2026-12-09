@@ -1,0 +1,451 @@
+// Full parity tests for:
+// - station/test/active-jobs.test.ts (RUNNING_JOBS_AT_LEAST O(1) vm_steps, RUNNING_WAIT_JOBS, UP_JOBS_OF_SESSION, stop_waiting_jobs regression)
+// - station/test/active-jobs-upgrade-bounded.test.ts (40 vs 400 bounded per-step vm_steps during install + active_step)
+// - station/test/active-jobs-upgrade-integration.test.ts (concurrent old-connection writes, exact tie-breaking across verified publication, reopen resume)
+
+import "base_codec"
+import "builders_legacy"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn ajf_explain(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message)
+  }
+  let sb = StringBuilder()
+  for i in 0..<rows.length() {
+    if i > 0 { sb.write_string(" | ") }
+    sb.write_string(text_column(rows[i], "detail"))
+  }
+  sb.to_string()
+}
+
+fn ajf_eq(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+fn ajf_drop_active_tables(db : sql_db::Db) -> Unit {
+  let rows = match db.all(
+    "SELECT type, name FROM sqlite_master WHERE (name LIKE 'active_watch_%' OR name LIKE 'active_other_%' OR name LIKE 'active_remote_%' OR name LIKE 'active_jobs_%') AND type IN ('trigger','table','index')",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for r in rows {
+    if text_column(r, "type") == "trigger" {
+      let _ = db.exec("DROP TRIGGER IF EXISTS \"" + text_column(r, "name") + "\"")
+    }
+  }
+  for r in rows {
+    if text_column(r, "type") == "index" {
+      let _ = db.exec("DROP INDEX IF EXISTS \"" + text_column(r, "name") + "\"")
+    }
+  }
+  for r in rows {
+    if text_column(r, "type") == "table" {
+      let _ = db.exec("DROP TABLE IF EXISTS \"" + text_column(r, "name") + "\"")
+    }
+  }
+}
+
+fn ajf_finish_upgrade(db : sql_db::Db, limit : Int, max_iters : Int) -> Unit {
+  let mut finished = false
+  for _ in 0..<max_iters {
+    match builders_legacy::active_step(db, limit=limit) {
+      Ok(true) => {
+        finished = true
+        break
+      }
+      Ok(false) => ()
+      Err(_) => panic("builders_legacy::active_step returned Err")
+    }
+  }
+  debug_assert(finished, "builders_legacy::active_step must reach Ok(true) within " + max_iters.to_string() + " steps")
+  debug_assert(db.has_schema("table", "active_watch_jobs") is Ok(true), "active_watch_jobs must be published")
+  debug_assert(db.has_schema("table", "active_other_jobs") is Ok(true), "active_other_jobs must be published")
+}
+
+test "parity(active-jobs): RUNNING_JOBS_AT_LEAST O(1) vm_steps, RUNNING_WAIT_JOBS, UP_JOBS_OF_SESSION, and stop_waiting_jobs" {
+  // Verify O(1) vm_steps invariance across 50 vs 500 unrelated/completed jobs.
+  let lim_steps : Array[Int] = []
+  let wait_steps : Array[Int] = []
+  let up_steps : Array[Int] = []
+  for extra in [50, 500] {
+    let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+    let db = st.db
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<extra {
+        let _ = t.run(
+          "INSERT INTO jobs(id,session_key,state,watch,token,port,started_at,name,command,cwd,log) VALUES(?1,'a','exited',0,?1,NULL,?2,'','','','')",
+          [base_codec::json_str("old-" + i.to_string()), sql_db::int64_to_json(i.to_int64())],
+        )?
+        let _ = t.run(
+          "INSERT INTO jobs(id,session_key,state,watch,token,port,started_at,name,command,cwd,log) VALUES(?1,'b','running',0,?1,NULL,?2,'','','','')",
+          [base_codec::json_str("other-" + i.to_string()), sql_db::int64_to_json(i.to_int64())],
+        )?
+      }
+      let _ = t.exec("INSERT INTO jobs(id,session_key,state,watch,token,port,started_at,name,command,cwd,log) VALUES('watch','a','running',1,'watch',NULL,1001,'','','',''),('command','a','running',0,'command',NULL,1002,'','','',''),('service','a','running',0,'service',47123,1003,'','','',''),('restarting','a','exited',0,'restarting',47124,1004,'','','',''),('stopped','a','stopped',0,'stopped',47125,1005,'','','',''),('other-service','b','exited',0,'other-service',47126,1006,'','','','')")?
+      Ok(())
+    })
+    let _ = db.exec("ANALYZE")
+
+    let mut s_lim = 0
+    db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { s_lim += vm }))
+    debug_assert(station_store::running_jobs_at_least(db, "b", 20) is Ok(true), "b >= 20")
+    db.set_query_observer(None)
+    lim_steps.push(s_lim)
+
+    let wait_plan = ajf_explain(db, station_store::RUNNING_WAIT_JOBS_SQL, [base_codec::json_str("a")])
+    debug_assert(wait_plan.contains("active_watch_jobs_session") && wait_plan.contains("active_other_jobs"), "RUNNING_WAIT_JOBS plan: " + wait_plan)
+    let mut s_wait = 0
+    db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { s_wait += vm }))
+    let waits1 = match station_store::running_wait_job_ids(db, "a") { Ok(xs) => xs; Err(e) => panic(e.message) }
+    db.set_query_observer(None)
+    debug_assert(ajf_eq(waits1, ["command", "watch"]), "running_wait_job_ids returns command, watch")
+    wait_steps.push(s_wait)
+
+    let up_plan = ajf_explain(db, station_store::UP_JOBS_OF_SESSION_SQL, [base_codec::json_str("a")])
+    debug_assert(up_plan.contains("active_watch_jobs_session") && up_plan.contains("active_other_jobs") && up_plan.contains("jobs_up"), "UP_JOBS_OF_SESSION plan: " + up_plan)
+    let mut s_up = 0
+    db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { s_up += vm }))
+    let ups1 = match station_store::up_job_ids(db, "a") { Ok(xs) => xs; Err(e) => panic(e.message) }
+    db.set_query_observer(None)
+    debug_assert(ajf_eq(ups1, ["restarting", "service", "command", "watch"]), "up_job_ids returns restarting, service, command, watch")
+    up_steps.push(s_up)
+
+    if extra == 50 {
+      // Verify stop_waiting_jobs (shared by member stop and remote connect stop) genuinely stops managed
+      // watch + command jobs in JobManager, leaves service running, and never counts unknown jobs as stopped.
+      let dir = scratch("ajf-stop-wait")
+      let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+      jobs.on_job_changed = fn(j : station_jobs::JobRecord) -> Unit {
+        let st_str = station_jobs::job_state_to_store_str(j.state, j.port is Some(_))
+        let _ = db.run("UPDATE jobs SET state = ?1 WHERE id = ?2", [base_codec::json_str(st_str), base_codec::json_str(j.id)])
+      }
+      let mk_job = fn(id : String, watch : Bool, port : Option[Int], started : Int64) -> station_jobs::JobRecord {
+        station_jobs::JobRecord::{
+          id: id,
+          session: "a",
+          name: id,
+          command: "echo " + id,
+          cwd: dir,
+          port: port,
+          token: id,
+          state: station_jobs::JobState::Running,
+          pgid: None,
+          start_time_ms: None,
+          exit_code: None,
+          started_at: started,
+          ended_at: None,
+          restarts: 0,
+          log_path: dir + "/jobs/logs/" + id + ".log",
+          watch: watch,
+          queued: false,
+          screen: false,
+          small: false,
+          ran_at: Some(started),
+          notices: [],
+          next_restart_at: None,
+          stop_deadline_at: None,
+        }
+      }
+      for j in [mk_job("watch", true, None, 1001L), mk_job("command", false, None, 1002L), mk_job("service", false, Some(47123), 1003L)] {
+        jobs.jobs.set(j.id, j)
+        jobs.job_ids.push(j.id)
+        jobs.token_to_job.set(j.token, j.id)
+      }
+      // Also seed an unknown SQLite-only running job to ensure stop_waiting_jobs does NOT falsely report it as stopped.
+      debug_assert(db.exec("INSERT INTO jobs(id,session_key,state,watch,token,port,started_at,name,command,cwd,log) VALUES('ghost-wait','a','running',0,'ghost-wait',NULL,1007,'','','','')").is_ok(), "seed ghost-wait")
+      let stopped = match stop_waiting_jobs(db, jobs, "a", 2000L) {
+        Ok(xs) => xs
+        Err(e) => panic("stop_waiting_jobs failed: " + e)
+      }
+      debug_assert(ajf_eq(stopped, ["command", "watch"]), "stop_waiting_jobs stops managed command & watch only (not ghost-wait or service)")
+      debug_assert(match jobs.get("watch") { Some(j) => j.state is station_jobs::JobState::Stopped; None => false }, "watch job transitioned to Stopped")
+      debug_assert(match jobs.get("command") { Some(j) => j.state is station_jobs::JobState::Stopped; None => false }, "command job transitioned to Stopped")
+      debug_assert(match jobs.get("service") { Some(j) => j.state is station_jobs::JobState::Running; None => false }, "service job remains Running")
+      debug_assert(db.exec("DELETE FROM jobs WHERE id = 'ghost-wait'").is_ok(), "clean ghost-wait")
+      debug_assert(ajf_eq(station_store::running_wait_job_ids(db, "a").unwrap_or([]), []), "after stop_waiting_jobs no wait jobs remain running")
+      debug_assert(db.exec("UPDATE jobs SET state = 'stopped' WHERE id = 'restarting'").is_ok(), "stop restarting")
+      debug_assert(ajf_eq(station_store::up_job_ids(db, "a").unwrap_or([]), ["service"]), "after stopping restarting + wait jobs only service remains up")
+    }
+    st.close()
+  }
+  debug_assert(lim_steps[1] <= lim_steps[0] + 60, "RUNNING_JOBS_AT_LEAST vm_steps O(1) 50 vs 500: " + lim_steps[0].to_string() + " vs " + lim_steps[1].to_string())
+  debug_assert(wait_steps[1] <= wait_steps[0] + 60, "RUNNING_WAIT_JOBS vm_steps O(1) 50 vs 500: " + wait_steps[0].to_string() + " vs " + wait_steps[1].to_string())
+  debug_assert(up_steps[1] <= up_steps[0] + 60, "UP_JOBS_OF_SESSION vm_steps O(1) 50 vs 500: " + up_steps[0].to_string() + " vs " + up_steps[1].to_string())
+}
+
+test "parity(active-jobs): remote stop propagates job query error without clearing wait, and retry stops watch+command leaving service running" {
+  let st = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  let dir = scratch("ajf-remote-stop-retry")
+  let owner = wt_test_owner(dir)
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  jobs.on_job_changed = fn(j : station_jobs::JobRecord) -> Unit {
+    let st_str = station_jobs::job_state_to_store_str(j.state, j.port is Some(_))
+    let _ = db.run("UPDATE jobs SET state = ?1 WHERE id = ?2", [base_codec::json_str(st_str), base_codec::json_str(j.id)])
+  }
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s-rem','c1@origin','thread','claude','cc','/w','tok',1,1,'ws1')").is_ok(), "seed session")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'slack','C1','T1','s-rem',1)").is_ok(), "seed thread")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-rem','c1@origin',1)").is_ok(), "seed thread_sessions")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('turn-1','s-rem',1,'message',100,200,'completed','waiting',60)").is_ok(), "seed waiting turn")
+  debug_assert(db.exec("INSERT INTO jobs(id,session_key,state,watch,token,port,started_at,name,command,cwd,log) VALUES('watch','s-rem','running',1,'watch',NULL,1001,'','','',''),('command','s-rem','running',0,'command',NULL,1002,'','','',''),('service','s-rem','running',0,'service',47123,1003,'','','','')").is_ok(), "seed jobs")
+  let mk_job = fn(id : String, watch : Bool, port : Option[Int], started : Int64) -> station_jobs::JobRecord {
+    station_jobs::JobRecord::{
+      id: id,
+      session: "s-rem",
+      name: id,
+      command: "echo " + id,
+      cwd: dir,
+      port: port,
+      token: id,
+      state: station_jobs::JobState::Running,
+      pgid: None,
+      start_time_ms: None,
+      exit_code: None,
+      started_at: started,
+      ended_at: None,
+      restarts: 0,
+      log_path: dir + "/jobs/logs/" + id + ".log",
+      watch: watch,
+      queued: false,
+      screen: false,
+      small: false,
+      ran_at: Some(started),
+      notices: [],
+      next_restart_at: None,
+      stop_deadline_at: None,
+    }
+  }
+  for j in [mk_job("watch", true, None, 1001L), mk_job("command", false, None, 1002L), mk_job("service", false, Some(47123), 1003L)] {
+    jobs.jobs.set(j.id, j)
+    jobs.job_ids.push(j.id)
+    jobs.token_to_job.set(j.token, j.id)
+  }
+  // 1. Break job query (corrupt active_watch_jobs schema while meta says complete=1): remote stop must return Err and keep wait intact.
+  debug_assert(db.exec("ALTER TABLE active_watch_jobs RENAME TO active_watch_jobs_bak; CREATE TABLE active_watch_jobs(broken INT)").is_ok(), "break active_watch_jobs")
+  let first = stop_remote_connect_sessions(db, owner, jobs, "c1@origin", "C1", "T1", "ws1", 3000L, fn(_k : String) -> Result[Unit, (Int, String)] { Ok(()) })
+  debug_assert(first is Err(_), "remote stop must propagate job query error instead of answering ok")
+  let still_waiting = match db.first("SELECT declared FROM turns WHERE id='turn-1'", []) {
+    Ok(Some(r)) => text_column(r, "declared") == "waiting"
+    _ => false
+  }
+  debug_assert(still_waiting, "failed stop must not clear waiting state before jobs are stopped")
+  debug_assert(match jobs.get("watch") { Some(j) => j.state is station_jobs::JobState::Running; None => false }, "watch still running after failed stop")
+  debug_assert(match jobs.get("command") { Some(j) => j.state is station_jobs::JobState::Running; None => false }, "command still running after failed stop")
+  debug_assert(match jobs.get("service") { Some(j) => j.state is station_jobs::JobState::Running; None => false }, "service still running after failed stop")
+
+  // 2. Restore job query and retry remote stop: watch + command stop, service stays running, wait is cleared.
+  debug_assert(db.exec("DROP TABLE active_watch_jobs; ALTER TABLE active_watch_jobs_bak RENAME TO active_watch_jobs").is_ok(), "restore active_watch_jobs")
+  let mut notices = 0
+  let retry = stop_remote_connect_sessions(db, owner, jobs, "c1@origin", "C1", "T1", "ws1", 4000L, fn(_k : String) -> Result[Unit, (Int, String)] { notices += 1; Ok(()) })
+  debug_assert(retry is Ok(()), "retry remote stop succeeds after job query recovers")
+  debug_assert(notices == 1, "stopped notice posted once on retry")
+  debug_assert(match jobs.get("watch") { Some(j) => j.state is station_jobs::JobState::Stopped; None => false }, "watch stopped on retry")
+  debug_assert(match jobs.get("command") { Some(j) => j.state is station_jobs::JobState::Stopped; None => false }, "command stopped on retry")
+  debug_assert(match jobs.get("service") { Some(j) => j.state is station_jobs::JobState::Running; None => false }, "service remains running on retry")
+  let cleared = match db.first("SELECT outcome, declared FROM turns WHERE id='turn-1'", []) {
+    Ok(Some(r)) => text_column(r, "outcome") == "aborted" && text_column(r, "declared") == ""
+    _ => false
+  }
+  debug_assert(cleared, "waiting turn marked aborted after retry succeeds")
+  st.close()
+}
+
+test "parity(active-jobs-upgrade-bounded): per-step vm_steps stay O(1) bounded across 40 vs 400 running jobs" {
+  // 1. Install transaction vm_steps stay bounded (400 defers at OFFSET 64 rather than copying all 400).
+  for watched in [false, true] {
+    let install_vm : Array[Int] = []
+    for n in [40, 400] {
+      let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+      debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+      ajf_drop_active_tables(db)
+      let w_val = if watched { 1L } else { 0L }
+      let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<n {
+          let _ = t.run(
+            "INSERT INTO jobs(id,session_key,state,watch,token,name,command,cwd,started_at,log) VALUES(?1,'s','running',?2,?3,'','','',1,'')",
+            [base_codec::json_str("job-" + i.to_string()), sql_db::int64_to_json(w_val), base_codec::json_str("tok-" + i.to_string())],
+          )?
+        }
+        Ok(())
+      })
+      if !watched {
+        debug_assert(station_store::install_active_watches(db).is_ok(), "install_active_watches")
+      }
+      let mut total_vm = 0
+      db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+        total_vm += vm
+      }))
+      if watched {
+        debug_assert(station_store::install_active_watches(db).is_ok(), "install watches")
+      } else {
+        debug_assert(station_store::install_other_active_jobs(db).is_ok(), "install other")
+      }
+      db.set_query_observer(None)
+      install_vm.push(total_vm)
+      db.close()
+    }
+    // Deferred 400-row install probes at most OFFSET 64 and exits without scanning all 400.
+    debug_assert(install_vm[1] <= install_vm[0] * 2 + 500, "install vm_steps bounded 40 vs 400: " + install_vm[0].to_string() + " vs " + install_vm[1].to_string())
+  }
+
+  // 2. Per-step builders_legacy::active_step vm_steps stay O(1) bounded across 40 vs 400 running jobs.
+  let worst_vm : Array[Int] = []
+  for n in [40, 400] {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    ajf_drop_active_tables(db)
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<n {
+        let _ = t.run(
+          "INSERT INTO jobs(id,session_key,state,watch,token,name,command,cwd,started_at,log) VALUES(?1,'s','running',?2,?3,'','','',1,'')",
+          [base_codec::json_str("job-" + i.to_string()), sql_db::int64_to_json((i % 2).to_int64()), base_codec::json_str("tok-" + i.to_string())],
+        )?
+      }
+      Ok(())
+    })
+    debug_assert(station_store::install_active_watches(db).is_ok(), "install watches")
+    debug_assert(station_store::install_other_active_jobs(db).is_ok(), "install other")
+    let mut max_step_vm = 0
+    let mut finished = false
+    for _iter in 0..<30 {
+      let mut step_vm = 0
+      db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+        step_vm += vm
+      }))
+      let done = match builders_legacy::active_step(db, limit=64) {
+        Ok(d) => d
+        Err(_) => panic("active_step failed")
+      }
+      db.set_query_observer(None)
+      if step_vm > max_step_vm { max_step_vm = step_vm }
+      if done {
+        finished = true
+        break
+      }
+    }
+    debug_assert(finished, "active_step must finish for n=" + n.to_string())
+    worst_vm.push(max_step_vm)
+    db.close()
+  }
+  // 400-row DB uses 64-row batches; worst single batch must stay O(1) bounded (not 10x of 40-row batch).
+  debug_assert(worst_vm[1] < worst_vm[0] * 3 + 5000, "active_step worst-batch vm_steps O(1) bounded 40 vs 400: " + worst_vm[0].to_string() + " vs " + worst_vm[1].to_string())
+}
+
+fn ajf_make_legacy_file(tag : String) -> (String, String, sql_db::Db) {
+  let dir = station_sys::tmpdir() + "/ajf-" + tag + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  let path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  st.close()
+  let old = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  ajf_drop_active_tables(old)
+  debug_assert(old.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'mine','test',1)").is_ok(), "seed thread_sessions")
+  let _ = old.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<120 {
+      let _ = t.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log,watch,queued) VALUES(?1,'other',?1,'true','/',NULL,?2,'running',?3,'/dev/null',0,0)",
+        [base_codec::json_str("other-" + i.to_string()), base_codec::json_str("tok-" + i.to_string()), sql_db::int64_to_json(i.to_int64())],
+      )?
+    }
+    let _ = t.exec("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log,watch,queued) VALUES('watch','mine','watch','true','/',NULL,'watch-tok','running',200,'/dev/null',1,0),('command','mine','command','true','/',NULL,'cmd-tok','running',201,'/dev/null',0,0),('remote_queue','mine','remote','true','/',NULL,'rem-tok','running',202,'/dev/null',0,1),('service','mine','service','true','/',5432,'svc-tok','running',203,'/dev/null',0,0),('restart','mine','restart','true','/',5433,'rst-tok','exited',204,'/dev/null',0,0)")?
+    Ok(())
+  })
+  (dir, path, old)
+}
+
+fn ajf_assert_answers(db : sql_db::Db, old : sql_db::Db) -> Unit {
+  let watching_mine = old.first("SELECT 1 FROM jobs WHERE session_key='mine' AND state='running' AND watch<>0 LIMIT 1", []).unwrap_or(None).is_some()
+  debug_assert(station_store::has_session_active_watch(db, "mine") is Ok(w) && w == watching_mine, "has_session_active_watch matches ground truth")
+  let mine_count = match old.first("SELECT COUNT(*) AS n FROM jobs WHERE session_key='mine' AND state='running'", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(station_store::running_jobs_at_least(db, "mine", mine_count) is Ok(true), "running_jobs_at_least(count) true")
+  debug_assert(station_store::running_jobs_at_least(db, "mine", mine_count + 1) is Ok(false), "running_jobs_at_least(count+1) false")
+  let exp_waits : Array[String] = []
+  for r in old.all("SELECT id FROM jobs WHERE session_key='mine' AND state='running' AND (watch<>0 OR port IS NULL) ORDER BY started_at DESC, (watch=0), id", []).unwrap_or([]) {
+    exp_waits.push(text_column(r, "id"))
+  }
+  debug_assert(ajf_eq(station_store::running_wait_job_ids(db, "mine").unwrap_or([]), exp_waits), "running_wait_job_ids matches ground truth")
+  let exp_up : Array[String] = []
+  for r in old.all("SELECT id FROM jobs WHERE session_key='mine' AND (state='running' OR (state='exited' AND port IS NOT NULL)) ORDER BY started_at DESC, CASE WHEN state='running' THEN (watch=0) ELSE 2 END, CASE WHEN state='running' THEN id END, CASE WHEN state='exited' THEN port END, rowid", []).unwrap_or([]) {
+    exp_up.push(text_column(r, "id"))
+  }
+  debug_assert(ajf_eq(station_store::up_job_ids(db, "mine").unwrap_or([]), exp_up), "up_job_ids matches ground truth")
+  let exp_q : Array[String] = []
+  for r in old.all("SELECT id FROM jobs WHERE id>='remote_' AND id<'remote`' AND state='running' ORDER BY started_at DESC, rowid", []).unwrap_or([]) {
+    exp_q.push(text_column(r, "id"))
+  }
+  let got_q : Array[String] = []
+  for j in station_store::list_remote_queue_jobs(db).unwrap_or([]) { got_q.push(j.id) }
+  debug_assert(ajf_eq(got_q, exp_q), "list_remote_queue_jobs matches ground truth")
+}
+
+test "parity(active-jobs-upgrade-integration): concurrent old-connection writes, tie-breaking across publication, reopen resume, and handover wait" {
+  // 1. Concurrent old-connection writes throughout multi-step preparation and after verified publication.
+  let (dir1, path1, old1) = ajf_make_legacy_file("conc")
+  let st1 = match station_store::Store::open(path1) { Ok(s) => s; Err(e) => panic(e.message) }
+  ajf_assert_answers(st1.db, old1)
+  debug_assert(builders_legacy::active_step(st1.db, limit=17) is Ok(false), "first step partial")
+  debug_assert(old1.exec("UPDATE jobs SET watch=0 WHERE id='watch'").is_ok(), "old updates watch")
+  debug_assert(old1.exec("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log,watch,queued) VALUES('remote_late','mine','late','true','/',NULL,'late-tok','running',205,'/dev/null',1,1)").is_ok(), "old inserts remote_late")
+  ajf_assert_answers(st1.db, old1)
+  ajf_finish_upgrade(st1.db, 17, 40)
+  ajf_assert_answers(st1.db, old1)
+  debug_assert(old1.exec("UPDATE jobs SET watch=0 WHERE id='remote_late'").is_ok(), "old updates remote_late after publish")
+  ajf_assert_answers(st1.db, old1)
+  st1.close()
+  old1.close()
+  let _ = station_sys::unlink(path1)
+  let _ = station_sys::unlink(path1 + "-wal")
+  let _ = station_sys::unlink(path1 + "-shm")
+  let _ = station_sys::rmdir(dir1)
+
+  // 2. Tie-breaking at identical started_at=500 stays identical and matches exact expected ID order across verified publication.
+  let (dir2, path2, old2) = ajf_make_legacy_file("ties")
+  debug_assert(old2.exec("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log,watch,queued) VALUES('a-command','mine','command','true','/',NULL,'tie-cmd','running',500,'/dev/null',0,0),('z-watch','mine','watch','true','/',NULL,'tie-wz','running',500,'/dev/null',1,0),('b-watch','mine','watch','true','/',NULL,'tie-wb','running',500,'/dev/null',1,0),('a-service','mine','service','true','/',5000,'tie-svc','running',500,'/dev/null',0,0),('z-restart','mine','restart','true','/',9000,'tie-rz','exited',500,'/dev/null',0,0),('b-restart','mine','restart','true','/',2000,'tie-rb','exited',500,'/dev/null',0,0)").is_ok(), "seed tie jobs")
+  let st2 = match station_store::Store::open(path2) { Ok(s) => s; Err(e) => panic(e.message) }
+  let expected_waits = ["b-watch", "z-watch", "a-command", "remote_queue", "command", "watch"]
+  let expected_up = ["b-watch", "z-watch", "a-command", "a-service", "b-restart", "z-restart", "restart", "service", "remote_queue", "command", "watch"]
+  debug_assert(!st2.db.has_schema("table", "active_watch_jobs").unwrap_or(true), "pre-publish uses fallback")
+  debug_assert(ajf_eq(station_store::running_wait_job_ids(st2.db, "mine").unwrap_or([]), expected_waits), "pre-publish running_wait_job_ids exact order")
+  debug_assert(ajf_eq(station_store::up_job_ids(st2.db, "mine").unwrap_or([]), expected_up), "pre-publish up_job_ids exact order")
+  ajf_finish_upgrade(st2.db, 17, 40)
+  debug_assert(ajf_eq(station_store::running_wait_job_ids(st2.db, "mine").unwrap_or([]), expected_waits), "post-publish running_wait_job_ids exact order")
+  debug_assert(ajf_eq(station_store::up_job_ids(st2.db, "mine").unwrap_or([]), expected_up), "post-publish up_job_ids exact order")
+  st2.close()
+  old2.close()
+  let _ = station_sys::unlink(path2)
+  let _ = station_sys::unlink(path2 + "-wal")
+  let _ = station_sys::unlink(path2 + "-shm")
+  let _ = station_sys::rmdir(dir2)
+
+  // 3. Interrupted upgrade resumes cleanly on reopen without exposing partial active_watch_jobs.
+  let (dir3, path3, old3) = ajf_make_legacy_file("reopen")
+  let st3a = match station_store::Store::open(path3) { Ok(s) => s; Err(e) => panic(e.message) }
+  debug_assert(builders_legacy::active_step(st3a.db, limit=17) is Ok(false), "partial step")
+  st3a.close()
+  debug_assert(old3.exec("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log,watch,queued) VALUES('remote_while_down','mine','down','true','/',NULL,'down-tok','running',250,'/dev/null',1,1)").is_ok(), "write while down")
+  let st3b = match station_store::Store::open(path3) { Ok(s) => s; Err(e) => panic(e.message) }
+  debug_assert(!st3b.db.has_schema("table", "active_watch_jobs").unwrap_or(true), "active_watch_jobs not exposed prematurely")
+  ajf_assert_answers(st3b.db, old3)
+  ajf_finish_upgrade(st3b.db, 17, 40)
+  ajf_assert_answers(st3b.db, old3)
+  st3b.close()
+  old3.close()
+  let _ = station_sys::unlink(path3)
+  let _ = station_sys::unlink(path3 + "-wal")
+  let _ = station_sys::unlink(path3 + "-shm")
+  let _ = station_sys::rmdir(dir3)
+}

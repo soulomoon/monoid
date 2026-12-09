@@ -75,7 +75,7 @@ test("hung diagnostics fields pass through while unknown fields stay filtered", 
 
 test("with no level said, a kill or a crash is an error and the rest warnings", () => {
   const level = (kind: string, said?: string) => launcherEventOf(JSON.stringify({ at: 1, kind, ...(said ? { level: said } : {}) }))?.level;
-  assert.deepEqual(["node_hung_killed", "node_crashed", "front_hung_killed", "front_gone", "handoff_failed", "retiring_killed", "something_new"].map((k) => level(k)), ["error", "error", "error", "warn", "warn", "warn", "warn"]);
+  assert.deepEqual(["node_hung_killed", "node_crashed", "front_hung_killed", "mesh_unready_recover", "front_gone", "handoff_failed", "retiring_killed", "something_new"].map((k) => level(k)), ["error", "error", "error", "error", "warn", "warn", "warn", "warn"]);
   assert.equal(level("front_gone", "error"), "error", "as the launcher said it");
   assert.equal(level("node_crashed", "info"), "error", "a level it does not know: by its kind");
 });

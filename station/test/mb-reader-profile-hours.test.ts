@@ -15,7 +15,7 @@ import { REFERENCE, readersOf } from "./reference.ts";
 const mb = pionBinary();
 const pion = pionBinary();
 
-test("the readers read profile quota hours, spend hours, and speed quarters identically to the store", { skip: mb === null ? "the reader is not built here" : false }, async () => {
+test("the readers read profile quota hours, spend hours, speed quarters and the cache statistic identically to the store", { skip: mb === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-profile-hours-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const H = 498_900;
@@ -43,18 +43,30 @@ test("the readers read profile quota hours, spend hours, and speed quarters iden
   insertUsage.run("u1", H * HOUR_MS + 5_000, "s1", "p1", "claude", "claude-opus-5-5", 0, 100, 200, 30, 10, 400, 1200, 250);
   insertUsage.run("u2", (H - 1) * HOUR_MS + 5_000, "s1", "p9", "codex", "gpt-6.1-terra", 1, 50, 0, 0, 0, 300, 800, 180);
   insertUsage.run("u3", (H - 2) * HOUR_MS + 5_000, "s1", "p2", "claude", "", 0, 10, 0, 0, 0, 20, 0, 0);
+  // Main calls with their contexts for the cache statistic (store/usage-cache.ts): a hit, a drop of another account.
+  const insertCall = store.db.prepare(
+    `INSERT INTO usage (id, at, session, profile, runtime, model, fast, input, cache_read, cache_write, cache_write_long, output, context)
+     VALUES (?, ?, 's2', ?, 'claude', 'claude-opus-5-5', ?, ?, ?, ?, 0, 10, ?)`,
+  );
+  insertCall.run("c1", (H - 3) * HOUR_MS + 1_000, "p1", 0, 5, 0, 30_000, 30_000);
+  insertCall.run("c2", (H - 3) * HOUR_MS + 61_000, "p1", 0, 5, 30_000, 1_000, 31_000);
+  insertCall.run("c3", H * HOUR_MS + 1_000, "p9", 1, 5, 0, 32_000, 32_000);
 
   const asks: ProfileHoursReadRequest[] = [
     {},
     { quotaFromHour: fromHour, spendFromHour: fromHour, speedFromQuarter: fromSpeedQuarter },
     { quotaFromHour: fromHour },
     { spendFromHour: H - 1, speedFromQuarter: fromSpeedQuarter },
+    { cacheFromHour: fromHour, cacheFromQuarter: fromSpeedQuarter },
+    { cacheFromHour: H - 1 },
   ];
   const expected = asks.map((req) => {
     const out: Record<string, unknown> = {};
     if (req.quotaFromHour !== undefined) out.quotas = store.profileQuotaHours(req.quotaFromHour);
     if (req.spendFromHour !== undefined) out.spend = store.profileSpendHours(req.spendFromHour);
     if (req.speedFromQuarter !== undefined) out.speed = store.profileSpeedQuarters(req.speedFromQuarter);
+    if (req.cacheFromHour !== undefined) out.cacheHours = store.profileCacheHours(req.cacheFromHour);
+    if (req.cacheFromQuarter !== undefined) out.cacheQuarters = store.profileCacheQuarters(req.cacheFromQuarter);
     return out;
   });
 
@@ -62,7 +74,12 @@ test("the readers read profile quota hours, spend hours, and speed quarters iden
   if (pion !== null) engines.push(["pion", new Readers(data, 1, undefined, 1, {})]);
   try {
     assert.equal((expected[1]!.quotas as unknown[]).length, 4);
-    assert.equal((expected[1]!.spend as unknown[]).length, 3);
+    assert.equal((expected[1]!.spend as unknown[]).length, 5);
+    assert.deepEqual((expected[4]!.cacheHours as { at: number; profile: string; cont: number; drop: number; dropSwitch: number }[])
+      .map((c) => [c.at, c.profile, c.cont, c.drop, c.dropSwitch]), [
+      [H - 3, "p1", 1, 0, 0], [H - 2, "p2", 0, 0, 0], [H - 1, "p9", 0, 0, 0], [H, "p1", 0, 0, 0], [H, "p9", 1, 1, 1],
+    ]);
+    assert.equal((expected[5]!.cacheHours as unknown[]).length, 3);
     assert.equal((expected[1]!.speed as unknown[]).length, 2);
     assert.deepEqual((expected[2]!.quotas as { profile: string; hour: number }[]).map((q) => [q.profile, q.hour]), [["p1", H - 2], ["p1", H], ["p2", H - 1], ["p9", H]]);
     for (const [name, readers] of engines) {

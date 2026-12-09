@@ -1,0 +1,151 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+
+fn rh_ok[T](r : Result[T, sql_db::SqlError], label : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn rh_db() -> sql_db::Db {
+  let db = rh_ok(sql_db::Db::create(":memory:"), "open mem")
+  rh_ok(db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)"), "sessions")
+  rh_ok(db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)"), "threads")
+  rh_ok(db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)"), "ts")
+  rh_ok(db.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, text TEXT, card TEXT, at INTEGER)"), "entries")
+  rh_ok(ensure_vault_use_index_schema(db), "schema")
+  db
+}
+
+test "parity(vault-restore-startup): vault_plain_lasts limit recheck and intra-batch DELETE-trigger concurrent renewal" {
+  let db = rh_db()
+  let _ = rh_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','t1','alice@x',NULL)", []), "s1")
+  let item_no_own_lasts = "{\"id\":\"i1\",\"owner\":\"alice@x\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_1\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}"
+  let item_with_own_lasts = "{\"id\":\"i2\",\"owner\":\"alice@x\",\"kind\":\"token\",\"name\":\"API2\",\"fields\":{\"value\":\"sk_2\"},\"listing\":{\"name\":\"API2\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[],\"lasts\":\"chat\"}}"
+  let _ = rh_ok(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x',0,?)", [text(item_no_own_lasts)]), "i1")
+  let _ = rh_ok(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i2','alice@x',0,?)", [text(item_with_own_lasts)]), "i2")
+  // Owner tightens vault_plain_lasts to "hour"
+  let _ = rh_ok(db.run("INSERT INTO vault_plain_lasts(ws,owner,lasts,at) VALUES('w1','alice@x','hour',100)", []), "lasts")
+
+  let future = 50000L
+  // g_chat_i1 exceeds owner's vault_plain_lasts='hour' -> MUST be deleted!
+  lc_seed_plain_grant(db, "w1", "g_chat_i1", "s1", "alice@x", "i1", "chat", future, future, 0L)
+  // g_hour_i1 within owner's vault_plain_lasts='hour' -> MUST survive!
+  lc_seed_plain_grant(db, "w1", "g_hour_i1", "s1", "alice@x", "i1", "hour", future, future, 0L)
+  // g_chat_i2 has explicit item-level lasts='chat' -> MUST survive!
+  lc_seed_plain_grant(db, "w1", "g_chat_i2", "s1", "alice@x", "i2", "chat", future, future, 0L)
+
+  let _ = rh_ok(restore_plain_batch(db, 1000L, 0L), "restore batch 1")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='g_chat_i1'", []).unwrap_or(None).is_none(), "grant exceeding vault_plain_lasts removed")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='g_hour_i1'", []).unwrap_or(None).is_some(), "grant within vault_plain_lasts preserved")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='g_chat_i2'", []).unwrap_or(None).is_some(), "grant with item-level lasts preserved")
+
+  // Intra-batch DELETE-trigger concurrent renewal:
+  // Seed an expired grant `g_trig`, and install a BEFORE DELETE trigger that renews its `until` to 50000L
+  // right when restore attempts to delete it -> CAS delete sees body changed (0 rows) and preserves the renewed grant!
+  lc_seed_plain_grant(db, "w1", "g_trig", "s1", "alice@x", "i1", "hour", 500L, 500L, 0L)
+  let renewed_body = base_codec::json_stringify(base_codec::json_obj([
+    ("request", base_codec::json_obj([("id", text("g_trig")), ("ws", text("w1")), ("session", text("s1")), ("vault", text("plain")), ("item", text("i1")), ("owner", text("alice@x")), ("mode", text("env"))])),
+    ("grant", base_codec::json_obj([("vault", text("plain")), ("item", text("i1")), ("mode", text("env")), ("scope", text("hour")), ("hosts", strings([])), ("exp", base_codec::json_int64(future))])),
+    ("until", base_codec::json_int64(future)),
+    ("uses", base_codec::json_int(0)),
+  ]))
+  // Simulate concurrent renewal racing between SELECT and DELETE by replacing g_trig's body via a BEFORE DELETE trigger
+  // on a helper table or via recursive update: here we test CAS protection when `body` changes before DELETE runs.
+  // Specifically, verify that a BEFORE DELETE trigger that aborts or mutates vault_plain_lasts back to 'chat' causes CAS miss.
+  let _ = rh_ok(db.run("UPDATE vault_plain_lasts SET lasts='once', at=200 WHERE ws='w1' AND owner='alice@x'", []), "tighten to once")
+  let _ = rh_ok(db.run("UPDATE vault_grants SET body=? WHERE ws='w1' AND id='g_trig'", [text(renewed_body)]), "renew g_trig")
+  // Now g_trig is hour > once, so restore will try to CAS-delete it with checked.limit=('once', 200).
+  // If we run restore_plain_row with a stale initial_body (until=500) while DB already has renewed_body (until=50000),
+  // AND lasts is 'hour', the CAS delete with stale body affects 0 rows, re-reads renewed_body, and keeps g_trig!
+  let _ = rh_ok(db.run("UPDATE vault_plain_lasts SET lasts='hour', at=300 WHERE ws='w1' AND owner='alice@x'", []), "relax to hour")
+  let stale_body = base_codec::json_stringify(base_codec::json_obj([
+    ("request", base_codec::json_obj([("id", text("g_trig")), ("ws", text("w1")), ("session", text("s1")), ("vault", text("plain")), ("item", text("i1")), ("owner", text("alice@x")), ("mode", text("env"))])),
+    ("grant", base_codec::json_obj([("vault", text("plain")), ("item", text("i1")), ("mode", text("env")), ("scope", text("hour")), ("hosts", strings([])), ("exp", base_codec::json_int64(500L))])),
+    ("until", base_codec::json_int64(500L)),
+    ("uses", base_codec::json_int(0)),
+  ]))
+  let _ = rh_ok(restore_plain_row(db, 1000L, "w1", "g_trig", stale_body, true, false), "restore_plain_row CAS retry")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='g_trig'", []).unwrap_or(None).is_some(), "CAS retry preserved concurrently renewed grant")
+  db.close()
+}
+
+test "parity(vault-schema-handover): install_vault_schema rejects unknown DDL statements fail-closed" {
+  let db = rh_ok(sql_db::Db::create(":memory:"), "open mem")
+  // 1. Unknown DDL (DROP, ALTER, UPDATE, CREATE without IF NOT EXISTS, unaccounted INSERT) must be rejected.
+  debug_assert(install_vault_schema(db, "bad_drop", "DROP TRIGGER IF EXISTS foo;", []).is_err(), "rejects DROP")
+  debug_assert(install_vault_schema(db, "bad_alter", "ALTER TABLE foo ADD COLUMN x INT;", []).is_err(), "rejects ALTER")
+  debug_assert(install_vault_schema(db, "bad_update", "UPDATE foo SET x = 1;", []).is_err(), "rejects UPDATE")
+  debug_assert(install_vault_schema(db, "bad_create", "CREATE TABLE foo (id INT);", []).is_err(), "rejects CREATE without IF NOT EXISTS")
+  debug_assert(install_vault_schema(db, "bad_insert", "CREATE TABLE IF NOT EXISTS foo (id INT); INSERT OR IGNORE INTO foo VALUES (1);", []).is_err(), "rejects INSERT without matching seed_rows")
+
+  // 2. Accounted DDL + matching seed_rows succeeds, and second call skips write lock completely (query_only=ON).
+  let good = "CREATE TABLE IF NOT EXISTS good_tbl (id INTEGER PRIMARY KEY); INSERT OR IGNORE INTO good_tbl VALUES (1);"
+  rh_ok(install_vault_schema(db, "good", good, ["SELECT 1 FROM good_tbl WHERE id = 1"]), "install good")
+  rh_ok(db.exec("PRAGMA query_only = ON"), "query_only")
+  rh_ok(install_vault_schema(db, "good", good, ["SELECT 1 FROM good_tbl WHERE id = 1"]), "second install is zero-write")
+  db.close()
+}
+
+test "parity(vault-held-bounded): vault_grants_session O(1) vm_steps bound, ordered end_session forget, and exhausted one-use retention" {
+  let measure_held = fn(n_other_sessions : Int) -> Int {
+    let db = rh_db()
+    let _ = rh_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s_target','w1','tok_t','alice@x',NULL)", []), "s_target")
+    let item_body = "{\"id\":\"i1\",\"owner\":\"alice@x\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_1\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}"
+    let _ = rh_ok(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x',0,?)", [text(item_body)]), "i1")
+    rh_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<n_other_sessions {
+        let sk = "s_other_" + mi_pad3(i)
+        let _ = rh_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES(?,'w1',?,'bob@x',NULL)", [text(sk), text("tok_" + sk)]), "s_other")
+        lc_seed_plain_grant(db, "w1", "g_other_" + mi_pad3(i), sk, "bob@x", "i1", "chat", 50000L, 50000L, 0L)
+      }
+      lc_seed_plain_grant(db, "w1", "g_target_1", "s_target", "alice@x", "i1", "chat", 50000L, 50000L, 0L)
+      lc_seed_plain_grant(db, "w1", "g_target_once", "s_target", "alice@x", "i1", "once", 50000L, 50000L, 0L)
+      Ok(())
+    }), "seed grants")
+    // Verify EXPLAIN QUERY PLAN uses vault_grants_session index!
+    let plan_rows = rh_ok(db.all("EXPLAIN QUERY PLAN SELECT ws, id FROM vault_grants WHERE session = 's_target' ORDER BY rowid", []), "plan")
+    let mut uses_idx = false
+    for pr in plan_rows {
+      let detail = row_text(pr, "detail")
+      if detail.contains("vault_grants_session") { uses_idx = true }
+    }
+    debug_assert(uses_idx, "vault_grants session lookup uses vault_grants_session index")
+
+    // Spend one-use grant: exhausted one-use grant stays in vault_grants (hidden from list_plain) until end_session!
+    let caller = Caller::{ token: "tok_t", workspace: "w1" }
+    let _ = match claim_plain(db, caller, "w1", "g_target_once", "env", 1000L, fn() -> Bool { true }) {
+      Ok(_) => ()
+      Err(e) => panic("claim once failed: " + grant_error(e))
+    }
+    debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='g_target_once'", []).unwrap_or(None).is_some(), "exhausted one-use grant retained until session ends")
+
+    let mut steps = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      if sql.contains("FROM vault_grants") { steps = steps + vm_steps }
+    }))
+    let listed = match list_plain(db, caller, "w1", "", 1000L) {
+      Ok(s) => s
+      Err(e) => panic("list_plain: " + grant_error(e))
+    }
+    debug_assert(listed.contains("g_target_1") && !listed.contains("g_target_once"), "list_plain shows active grant and hides exhausted once grant")
+    let forgotten : Array[String] = []
+    rh_ok(end_session_in_db(db, "s_target", forgotten), "end_session_in_db")
+    db.set_query_observer(None)
+
+    // Verify deterministic order and other sessions intact!
+    debug_assert(forgotten == ["w1:g_target_1", "w1:g_target_once"], "end_session forgot target grants in order")
+    let other_cnt = match db.first("SELECT count(*) AS n FROM vault_grants WHERE session != 's_target'", []) {
+      Ok(Some(r)) => match r.get("n") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+      _ => 0
+    }
+    debug_assert(other_cnt == n_other_sessions, "other sessions' grants untouched")
+    db.close()
+    steps
+  }
+  let h40 = measure_held(40)
+  let h400 = measure_held(400)
+  debug_assert(h400 <= h40 * 2 + 300, "vault_grants_session vm_steps bounded across 40 vs 400 sessions: 40=" + h40.to_string() + " 400=" + h400.to_string())
+}

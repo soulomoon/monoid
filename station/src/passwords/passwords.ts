@@ -2,10 +2,13 @@
 // Completely separate from the built-in vault: the station keeps NO item listings and NO secret copies.
 // Pending requests wait for approval on the person's device; approved grants hold the opened secret in memory only.
 import { randomBytes } from "node:crypto";
+import type { Clock } from "effect";
 import type { DatabaseSync } from "node:sqlite";
 import { resolve, sep } from "node:path";
 import type { LockState } from "../../../shared/lock.ts";
+import { Fibers } from "../ops/fibers.ts";
 import { postCard } from "../sessions/card-place.ts";
+import type { PartCards } from "../sessions/system-cards.ts";
 import { starterOf } from "../sessions/starter.ts";
 import { stationLang, tr } from "../ops/i18n.ts";
 import type { CardOutcomeSaver } from "../store/card-outbox.ts";
@@ -21,6 +24,7 @@ import {
   type PasswordKind,
   type PasswordMode,
   type PasswordRequest,
+  type PasswordScope,
   type PasswordTimeout,
   type PasswordUseEntry,
   foldNoticeValue,
@@ -42,12 +46,17 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS password_requests (
 );
 CREATE INDEX IF NOT EXISTS password_requests_by_ws_owner ON password_requests (ws, owner, status, at DESC);
 CREATE INDEX IF NOT EXISTS password_requests_by_ws_owner_at ON password_requests (ws, owner, at DESC);
-CREATE INDEX IF NOT EXISTS password_requests_by_session ON password_requests (session, status);`;
+CREATE INDEX IF NOT EXISTS password_requests_by_session ON password_requests (session, status);
+CREATE INDEX IF NOT EXISTS password_requests_by_status_at ON password_requests (status, at);`;
 
 const RUN_MS = 10 * 60_000;
 const PENDING_SECS = 86400;
 const MAX_USES_PER_REQUEST = 20;
 const MAX_HISTORY_ROWS = 50;
+/// How many requests past their day are let go a step (one read of `password_requests_by_status_at` each).
+const DUE_PAGE = 64;
+/// A sweep one of whose requests could not be let go (its card's outcome not saved) is tried again after this.
+const DUE_RETRY_MS = 60_000;
 
 const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 function ulid(ms: number): string {
@@ -97,6 +106,10 @@ export type PasswordsDeps = {
     notify(session: string, text: string): void;
     /// The email a platform said of a session's starter (hub.ts `memberEmailOf`, sessions/starter.ts).
     memberEmailOf?(session: string): string | null;
+    /// The hub's clock: a pending request's day is waited on it (none: let go only as it is read).
+    clock?: Clock.Clock;
+    /// Told which password cards still wait on a request here (sessions/system-cards.ts).
+    systemCards?: PartCards;
   };
   title?: (session: string) => string | null;
 };
@@ -147,6 +160,9 @@ export class Passwords {
   readonly proxy: Proxy;
   readonly #ownsProxy: boolean;
   readonly #listeners = new Set<(r: PasswordRequest) => void>();
+  readonly #fibers: Fibers | null;
+  /// The day of the request pending longest, waited on: when it ends (ms) and how it is called off.
+  #due: { at: number; cancel: () => void } | null = null;
 
   constructor(deps: PasswordsDeps) {
     this.#d = deps;
@@ -198,7 +214,72 @@ export class Passwords {
           }
         }
       }
+      this.#arm();
     });
+    this.#fibers = deps.hub.clock === undefined ? null : new Fibers("passwords", deps.hub.clock);
+    deps.hub.systemCards?.holds("password", (card) => this.#get(card.request.id)?.status === "pending");
+    // (once the station has taken up what the process before left: those past their day let go quietly, then armed)
+    if (deps.hub.systemCards) deps.hub.systemCards.onStart(() => this.#letGo());
+    else this.#arm();
+  }
+
+  /// The day of the request pending longest waited on, so one nobody reads is let go as it ends (its card closed,
+  /// its agent told), not left waiting for ever.
+  #arm(retry = 0): void {
+    if (this.#fibers === null || this.#d.hub.systemCards?.started === false) return;
+    const row = this.#d.db.prepare("SELECT at FROM password_requests WHERE status = 'pending' ORDER BY at LIMIT 1").get() as { at: number } | undefined;
+    // (let go once more than its day old: `#expired`)
+    const at = row === undefined ? null : Math.max((row.at + PENDING_SECS + 1) * 1000, this.#d.now() + retry);
+    if (this.#due !== null && this.#due.at === at) return;
+    this.#due?.cancel();
+    this.#due = null;
+    if (at === null) return;
+    // timer: a deadline (a pending request's 24 h)
+    const cancel = this.#fibers.after(at - this.#d.now(), () => {
+      this.#due = null;
+      this.#letGo();
+    });
+    this.#due = { at, cancel };
+  }
+
+  /// The requests past their day let go, a page at a time; then the next day waited on.
+  #letGo(): void {
+    let failed = false;
+    for (;;) {
+      const nowSec = Math.floor(this.#d.now() / 1000);
+      const rows = this.#d.db
+        .prepare("SELECT body FROM password_requests WHERE status = 'pending' AND at < ? ORDER BY at LIMIT ?")
+        .all(nowSec - PENDING_SECS, DUE_PAGE) as { body: string }[];
+      let gone = 0;
+      for (const row of rows) {
+        try {
+          this.#expire(JSON.parse(row.body) as PasswordRequest, nowSec);
+          gone++;
+        } catch {
+          failed = true;
+        }
+      }
+      if (rows.length < DUE_PAGE || gone === 0) break;
+    }
+    this.#arm(failed ? DUE_RETRY_MS : 0);
+  }
+
+  #expired(r: PasswordRequest, nowSec: number): boolean {
+    return r.status === "pending" && nowSec - r.at > PENDING_SECS;
+  }
+
+  /// A request nobody decided within a day: let go, its card closed and its agent told.
+  #expire(req: PasswordRequest, nowSec: number): void {
+    const expired: PasswordRequest = { ...req, status: "expired", decidedAt: nowSec };
+    this.#closeCard(expired, true, () => this.#save(expired));
+    this.#keeper.dropBox(req.id);
+    this.#emit(expired);
+    // (as the station starts, quietly: SystemCards.start)
+    if (!this.#d.hub.systemCards?.quiet) try {
+      this.#d.hub.notify(expired.session, `Password manager request ${expired.id} (${expired.query}) expired: nobody approved it within a day. Ask again with password_use only if it is still needed.`);
+    } catch {
+      // The session is gone: nobody to tell.
+    }
   }
 
   listen(fn: (r: PasswordRequest) => void): () => void {
@@ -238,6 +319,7 @@ export class Passwords {
       .prepare("SELECT body FROM password_requests WHERE ws = ? AND owner = ? AND status = 'pending' ORDER BY at DESC LIMIT 64")
       .all(ws, owner) as { body: string }[];
     const out: PasswordRequest[] = [];
+    let expired = false;
     for (const row of rows) {
       let r: PasswordRequest;
       try {
@@ -245,11 +327,9 @@ export class Passwords {
       } catch {
         continue;
       }
-      if (nowSec - r.at > PENDING_SECS) {
-        r.status = "expired";
-        r.decidedAt = nowSec;
-        this.#closeCard(r, true, () => this.#save(r));
-        this.#keeper.dropBox(r.id);
+      if (this.#expired(r, nowSec)) {
+        this.#expire(r, nowSec);
+        expired = true;
         continue;
       }
       if (!this.#keeper.hasBox(r.id)) {
@@ -258,6 +338,7 @@ export class Passwords {
       }
       out.push(r);
     }
+    if (expired) this.#arm();
     return out;
   }
 
@@ -424,6 +505,7 @@ export class Passwords {
     }
     this.#save(req);
     this.#emit(req);
+    this.#arm();
     return JSON.stringify({
       request: id,
       status: "pending",
@@ -442,11 +524,9 @@ export class Passwords {
     if (req === null || req.ws !== viewerWorkspace) return "no such password request";
     if (req.owner !== viewerEmail.trim().toLowerCase()) return "only the requested person can approve this password request";
     const nowSec = Math.floor(this.#d.now() / 1000);
-    if (req.status === "pending" && nowSec - req.at > PENDING_SECS) {
-      const expired: PasswordRequest = { ...req, status: "expired", decidedAt: nowSec };
-      this.#closeCard(expired, true, () => this.#save(expired));
-      this.#keeper.dropBox(req.id);
-      this.#emit(expired);
+    if (this.#expired(req, nowSec)) {
+      this.#expire(req, nowSec);
+      this.#arm();
       return "the request is expired";
     }
     const prepared = this.#keeper.prepareAccept(lock, req, grant, viewerSub);
@@ -457,10 +537,14 @@ export class Passwords {
       committed = prepared();
       if (committed.error !== null || !committed.held) return;
       updated = { ...committed.held.request, decidedAt: nowSec };
-      this.#closeCard(updated, true, () => this.#save(updated));
+      this.#closeCard(updated, true, () => this.#save(updated), {
+        scope: committed.held.grant.scope,
+        timeout: committed.held.grant.timeout,
+      });
     });
     if (committed.error !== null || !committed.held) return committed.error ?? "failed to hold grant";
     this.#emit(updated);
+    this.#arm();
     const account = passwordAccountOf(committed.held.secret);
     const details = [
       `Password manager request ${updated.id} was approved (${updated.matched?.provider}: ${updated.matched?.name}).`,
@@ -485,6 +569,7 @@ export class Passwords {
     this.#closeCard(updated, true, () => this.#save(updated));
     this.#keeper.dropBox(req.id);
     this.#emit(updated);
+    this.#arm();
     const reason = typeof deny.reason === "string" && deny.reason.trim() ? `: ${deny.reason.trim()}` : "";
     this.#d.hub.notify(updated.session, `Password manager request ${updated.id} (${updated.query}) was denied${reason}.`);
     return null;
@@ -499,6 +584,7 @@ export class Passwords {
     this.#closeCard(updated, true, () => this.#save(updated));
     this.#keeper.dropBox(req.id);
     this.#emit(updated);
+    this.#arm();
     return JSON.stringify({ request: req.id, status: "withdrawn" });
   }
 
@@ -562,7 +648,12 @@ export class Passwords {
     return s !== null && (s.archivedAt === null || s.archivedAt === undefined);
   }
 
-  #closeCard(req: PasswordRequest, close: boolean, save?: () => void): void {
+  #closeCard(
+    req: PasswordRequest,
+    close: boolean,
+    save?: () => void,
+    granted?: { scope?: PasswordScope; timeout?: PasswordTimeout },
+  ): void {
     if (req.thread === undefined || req.cardTs === undefined) {
       save?.();
       return;
@@ -570,6 +661,8 @@ export class Passwords {
     const outcome: Record<string, unknown> = {
       status: req.status,
       ...(req.matched ? { matched: req.matched } : {}),
+      ...(req.status === "granted" && granted?.scope ? { scope: granted.scope } : {}),
+      ...(req.status === "granted" && granted?.timeout ? { timeout: granted.timeout } : {}),
     };
     if (this.#d.cardOutcomes) {
       this.#d.cardOutcomes.save({ thread: req.thread, ts: req.cardTs, agent: req.session, field: "password", close, outcome }, () => {
@@ -596,6 +689,8 @@ export class Passwords {
   }
 
   async close(): Promise<void> {
+    this.#due = null;
+    await this.#fibers?.close();
     this.#keeper.close();
     if (this.#ownsProxy) this.proxy.close();
   }

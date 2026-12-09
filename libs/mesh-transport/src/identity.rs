@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 const DOMAIN: &[u8] = b"mesh-neighbor-binding/v2\0";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub scope: Scope,
     pub policy: [u8;32],
@@ -60,6 +60,8 @@ impl Binding {
         let endpoint =
             PublicKey::from_bytes(&self.endpoint).map_err(|_| "invalid mesh endpoint key")?;
         PublicKey::from_bytes(&self.neighbor).map_err(|_| "invalid mesh neighbor key")?;
+        #[cfg(test)]
+        note_verify_call();
         endpoint
             .verify(
                 &message(
@@ -93,6 +95,23 @@ fn message(
     message.extend_from_slice(&generation.to_be_bytes());
     message.push(u8::from(transit));
     message
+}
+
+#[cfg(test)]
+thread_local! {
+    static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn verify_calls() -> usize {
+    VERIFY_CALLS.with(|c| c.get())
+}
+#[cfg(test)]
+pub(crate) fn reset_verify_calls() {
+    VERIFY_CALLS.with(|c| c.set(0));
+}
+#[cfg(test)]
+pub(crate) fn note_verify_call() {
+    VERIFY_CALLS.with(|c| c.set(c.get() + 1));
 }
 
 #[cfg(test)]

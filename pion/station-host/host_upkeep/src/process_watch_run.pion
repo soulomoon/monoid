@@ -1,8 +1,11 @@
 import "base_codec"
+import "builders_legacy"
 import "host_http"
 import "host_runtime"
+import "net"
 import "sql_db"
 import "station_drivers"
+import "station_store"
 import "station_sys"
 
 // The resources' watch as the station runs it (station/src/resources/module.ts `ResourcesLive`), a thread of its own:
@@ -10,6 +13,9 @@ import "station_sys"
 // going, it looks now and again FIRST_MS later, for what was used meanwhile, before it answers.
 
 extern "C" fn upkeep_net_bytes(rx : Ptr, tx : Ptr) -> Int
+extern "C" fn upkeep_kmsg_open() -> Int
+extern "C" fn upkeep_kmsg_read(fd : Int, buf : Ptr, cap : Int) -> Int
+extern "C" fn upkeep_kmsg_close(fd : Int) -> Unit
 extern "C" fn getpid() -> Int
 
 // Asks wait in a short-locked list, the thread woken by a channel of one: a page's ask never waits on the thread (a
@@ -18,31 +24,253 @@ pub struct ProcessWatchHandle {
   queue : Mutex[Array[host_http::Pending]]
   // Processes asked to be ended (POST /resources/processes/:pid/end): the pid, its chat, where the answer goes.
   ends : Mutex[Array[(Int, String, Channel[Result[String, String]])]]
+  // Kernel OOM kills heard from `/dev/kmsg` `(usec, pid, name)`, attributed on the watch thread and forwarded to
+  // `host_main` -> `host_sessions` single writer (`(job_id, session, text)`).
+  oom_kills : Mutex[Array[(Int64, Int, String)]]
+  oom_notices : Channel[(Option[String], String, String)]
+  // Counting semaphore (capacity 64) so `deliver_oom_attribution` never blocks when `oom_notices` is full or closed.
+  oom_notice_slots : Channel[Int]
+  // Jobs requested to stop under critical memory pressure (forwarded by host_main -> host_sessions::Request::StopJobNow).
+  stop_jobs : Channel[String]
+  stop_job_slots : Channel[Int]
+  // Effective memory pressure updates (including queue-held `"high"` while commands are paused) -> host_sessions.
+  pressure_updates : Channel[Option[String]]
+  pressure_slots : Channel[Int]
   // Active SSE followers (`GET /resources` with `accept: text/event-stream`), keyed by stream token.
   followers : Mutex[Map[Int64, Channel[String]]]
   stopped : AtomicInt
   woken : AtomicInt
   wake : Channel[Bool]
+  need_dir_woken : AtomicInt
+  need_dir : Channel[Bool]
+  need_pj_woken : AtomicInt
+  need_pj : Channel[Bool]
   most : Int
 }
 
 let ASKS_MOST : Int = 64
 
 pub fn ProcessWatchHandle::new(most : Int) -> ProcessWatchHandle {
-  ProcessWatchHandle::{queue:Mutex::new([]),ends:Mutex::new([]),followers:Mutex::new(Map::new()),stopped:AtomicInt::new(0),woken:AtomicInt::new(0),wake:Channel::new(1),most:most}
+  let oom_notice_slots : Channel[Int] = Channel::new(64)
+  let stop_job_slots : Channel[Int] = Channel::new(64)
+  let pressure_slots : Channel[Int] = Channel::new(64)
+  for _ in 0..<64 {
+    let _ = oom_notice_slots.send(0)
+    let _ = stop_job_slots.send(0)
+    let _ = pressure_slots.send(0)
+  }
+  ProcessWatchHandle::{queue:Mutex::new([]),ends:Mutex::new([]),oom_kills:Mutex::new([]),oom_notices:Channel::new(64),oom_notice_slots:oom_notice_slots,stop_jobs:Channel::new(64),stop_job_slots:stop_job_slots,pressure_updates:Channel::new(64),pressure_slots:pressure_slots,followers:Mutex::new(Map::new()),stopped:AtomicInt::new(0),woken:AtomicInt::new(0),wake:Channel::new(1),need_dir_woken:AtomicInt::new(0),need_dir:Channel::new(1),need_pj_woken:AtomicInt::new(0),need_pj:Channel::new(1),most:most}
+}
+
+fn deliver_stop_job(h : ProcessWatchHandle, job_id : String, on_warn : (String) -> Unit = fn(_ : String) -> Unit { () }) -> Unit {
+  if job_id == "" { return }
+  match h.stop_job_slots.try_recv() {
+    Ok(Some(_)) => {
+      if !h.stop_jobs.send(job_id) {
+        on_warn("memory: stop_job queue full or closed; dropped for " + job_id)
+      }
+    }
+    _ => on_warn("memory: stop_job queue full or closed; dropped for " + job_id)
+  }
+}
+
+fn deliver_pressure_update(h : ProcessWatchHandle, pressure : Option[String]) -> Bool {
+  match h.pressure_slots.try_recv() {
+    Ok(Some(_)) => {
+      if h.pressure_updates.send(pressure) {
+        true
+      } else {
+        let _ = h.pressure_slots.send(0)
+        false
+      }
+    }
+    _ => false
+  }
+}
+
+pub fn ProcessWatchHandle::next_stop_job(self : ProcessWatchHandle) -> Option[String] {
+  match self.stop_jobs.recv() {
+    Some(jid) => {
+      let _ = self.stop_job_slots.send(0)
+      Some(jid)
+    }
+    None => None
+  }
+}
+
+pub fn ProcessWatchHandle::next_pressure(self : ProcessWatchHandle) -> Option[Option[String]] {
+  match self.pressure_updates.recv() {
+    Some(p) => {
+      let _ = self.pressure_slots.send(0)
+      Some(p)
+    }
+    None => None
+  }
+}
+
+// Fail-open OOM notice enqueue: never blocks the upkeep thread if the consumer exited or the channel is full.
+fn deliver_oom_attribution(
+  h : ProcessWatchHandle,
+  job_id : Option[String],
+  session : String,
+  text : String,
+  on_warn : (String) -> Unit = fn(_ : String) -> Unit { () },
+) -> Unit {
+  match h.oom_notice_slots.try_recv() {
+    Ok(Some(_)) => {
+      if !h.oom_notices.send((job_id, session, text)) {
+        on_warn("memory: OOM notice queue full or closed; dropped for " + session)
+      }
+    }
+    _ => on_warn("memory: OOM notice queue full or closed; dropped for " + session)
+  }
+}
+
+fn process_oom_kills(
+  h : ProcessWatchHandle,
+  watch : ProcessWatch,
+  now : Int64,
+  resolve_session : (Array[Int]) -> Option[String],
+  read_mem : () -> (Option[Int64], Int64),
+  on_warn : (String) -> Unit = fn(_ : String) -> Unit { () },
+) -> Unit {
+  let ooms = h.take_oom_kills()
+  if ooms.length() == 0 { return }
+  let (free_b, total_b) = read_mem()
+  for kill in ooms {
+    match watch.attribute_kernel_kill(kill, now, resolve_session, free_b, total_b) {
+      Some((job_id, sess, text)) => deliver_oom_attribution(h, job_id, sess, text, on_warn=on_warn)
+      None => ()
+    }
+  }
+}
+
+// Named production startup hook: immediately resumes paused commands from `<data>/run/paused-commands.json`.
+// Where signals pause nothing (Windows), `pause` lets them go on, all at once (`production_pause`).
+fn production_on_start(paused_file : String, signal : (Int, Int) -> Unit, on_warn : (String) -> Unit, pause : Option[(Array[Int], Bool) -> Unit] = None) -> Unit {
+  match resume_paused_before(paused_file, signal, pause=pause) {
+    Ok(_) => ()
+    Err(e) => on_warn("memory: what was paused not read: " + e)
+  }
+}
+
+// Named production chores hook: drains pending OOM kills via `process_oom_kills` (reads `/proc/meminfo` only when non-empty).
+fn production_chores(
+  h : ProcessWatchHandle,
+  watch : ProcessWatch,
+  now : Int64,
+  resolve_session : (Array[Int]) -> Option[String],
+  read_mem : () -> (Option[Int64], Int64),
+  on_warn : (String) -> Unit,
+) -> Unit {
+  process_oom_kills(h, watch, now, resolve_session, read_mem, on_warn=on_warn)
+}
+
+// Background memory-pressure & OOM sampling is enabled on ALL platforms (Linux, macOS, Windows) so paused
+// commands resume and pressure monitoring stays active even when no `/resources` page is open.
+fn production_oom_sample_option(_os_name : String, sample : () -> Unit) -> Option[() -> Unit] {
+  Some(sample)
 }
 
 pub fn ProcessWatchHandle::start(w : World, s : Scope, data : String, token : host_runtime::CancelToken) -> ProcessWatchHandle {
   let h = ProcessWatchHandle::new(ASKS_MOST)
+  let os_name = station_sys::os_name()
+  if os_name == "linux" {
+    spawn(s, fn() -> Unit { run_kmsg_follower(w, h, token) })
+  }
   spawn(s, fn() -> Unit {
     let lp = WatchLoop::new()
-    let chores = fn() -> Unit {
-      kills_due(w, data, token, lp, clock_now_ms(w))
-      for e in h.take_ends() { let _ = e.2.send(end_now(w, data, token, lp, e.0, e.1)) }
-    }
-    drive_process_watch(h, lp, fn() -> Int64 { clock_now_ms(w) }, fn() -> Unit { look_once(w, data, token, lp.watch) }, chores=chores)
+    let paused_file = data + "/run/paused-commands.json"
+    let warn = fn(msg : String) -> Unit { io_eprintln(w, msg) }
+    let ports = production_pressure_ports(w, data, token, paused_file, warn)
+    start_process_watch_loop(
+      h,
+      lp,
+      os_name,
+      data,
+      paused_file,
+      ports,
+      fn() -> Int64 { clock_now_ms(w) },
+      fn(on_seen : (Seen) -> Unit) -> Unit {
+        look_once(w, data, token, lp.watch, app_bundles=Some(lp.app_bundles), io_scope=Some(s), on_need_dir=fn() -> Unit { h.signal_need_session_dir() }, on_need_process_jobs=fn() -> Unit { h.signal_need_process_jobs() }, on_seen=on_seen)
+      },
+      fn(on_seen : (Seen) -> Unit) -> Unit {
+        oom_sample_once(w, data, token, lp.watch, on_need_dir=fn() -> Unit { h.signal_need_session_dir() }, on_need_process_jobs=fn() -> Unit { h.signal_need_process_jobs() }, on_seen=on_seen)
+      },
+      fn(now : Int64) -> Unit {
+        kills_due(w, data, token, lp, now)
+        for e in h.take_ends() { let _ = e.2.send(end_now(w, data, token, lp, e.0, e.1)) }
+        production_chores(
+          h,
+          lp.watch,
+          now,
+          fn(alive : Array[Int]) -> Option[String] { resolve_session_by_proc_cwd(data, alive) },
+          fn() -> (Option[Int64], Int64) { read_mem_free_total() },
+          warn,
+        )
+      },
+    )
   })
   h
+}
+
+pub fn ProcessWatchHandle::next_oom_notice(self : ProcessWatchHandle) -> Option[(Option[String], String, String)] {
+  match self.oom_notices.recv() {
+    Some(item) => {
+      let _ = self.oom_notice_slots.send(0)
+      Some(item)
+    }
+    None => None
+  }
+}
+
+fn ProcessWatchHandle::push_oom_kill(self : ProcessWatchHandle, kill : KmsgKill) -> Unit {
+  let q = self.oom_kills.lock()
+  if self.stopped.load() != 0 || q.length() >= self.most { self.oom_kills.unlock(); return }
+  q.push((kill.usec, kill.pid, kill.name))
+  self.oom_kills.unlock()
+  if self.woken.fetch_add(1) == 0 { let _ = self.wake.send(true) }
+}
+
+fn ProcessWatchHandle::take_oom_kills(self : ProcessWatchHandle) -> Array[KmsgKill] {
+  let q = self.oom_kills.lock()
+  let out : Array[KmsgKill] = []
+  for k in q { out.push(KmsgKill::{ usec: k.0, pid: k.1, name: k.2 }) }
+  q.clear()
+  self.oom_kills.unlock()
+  out
+}
+
+pub fn ProcessWatchHandle::signal_need_session_dir(self : ProcessWatchHandle) -> Unit {
+  if self.stopped.load() == 0 && self.need_dir_woken.fetch_add(1) == 0 {
+    let _ = self.need_dir.send(true)
+  }
+}
+
+pub fn ProcessWatchHandle::next_need_session_dir(self : ProcessWatchHandle) -> Bool {
+  match self.need_dir.recv() {
+    Some(_) => {
+      self.need_dir_woken.store(0)
+      true
+    }
+    None => false
+  }
+}
+
+fn ProcessWatchHandle::signal_need_process_jobs(self : ProcessWatchHandle) -> Unit {
+  if self.stopped.load() == 0 && self.need_pj_woken.fetch_add(1) == 0 {
+    let _ = self.need_pj.send(true)
+  }
+}
+
+pub fn ProcessWatchHandle::next_need_process_jobs(self : ProcessWatchHandle) -> Bool {
+  match self.need_pj.recv() {
+    Some(_) => {
+      self.need_pj_woken.store(0)
+      true
+    }
+    None => false
+  }
 }
 
 fn watch_refused(done : host_http::Pending) -> Unit {
@@ -102,6 +330,14 @@ pub fn ProcessWatchHandle::stop(self : ProcessWatchHandle) -> Unit {
   for k in f.keys() { match f.get(k) { Some(ch) => ch.close(); None => () } }
   f.clear()
   self.followers.unlock()
+  self.oom_notice_slots.close()
+  self.oom_notices.close()
+  self.stop_job_slots.close()
+  self.stop_jobs.close()
+  self.pressure_slots.close()
+  self.pressure_updates.close()
+  self.need_dir.close()
+  self.need_pj.close()
   self.wake.close()
 }
 
@@ -143,24 +379,42 @@ fn ProcessWatchHandle::notify_followers(self : ProcessWatchHandle, watch : Proce
 // The looks' timing (watch.ts `want`): `due` the next look (-1: none going); those waiting are answered after it.
 struct PendingKill { pid : Int; command : String; start_id : String; session : String; due : Int64 }
 
-struct WatchLoop { watch : ProcessWatch; waiting : Array[host_http::Pending]; mut wanted_at : Int64; mut due : Int64; kills : Array[PendingKill] }
+struct WatchLoop { watch : ProcessWatch; app_bundles : AppBundles; pressure : MemoryPressureWatch; waiting : Array[host_http::Pending]; mut wanted_at : Int64; mut due : Int64; mut oom_due : Int64; kills : Array[PendingKill] }
 
-fn WatchLoop::new() -> WatchLoop { WatchLoop::{watch:ProcessWatch::new(),waiting:[],wanted_at:-1L,due:-1L,kills:[]} }
+fn WatchLoop::new() -> WatchLoop { WatchLoop::{watch:ProcessWatch::new(),app_bundles:AppBundles::new(),pressure:MemoryPressureWatch::new(),waiting:[],wanted_at:-1L,due:-1L,oom_due:-1L,kills:[]} }
 
-// When the thread is next due by itself: the next look, or an end's SIGKILL (-1: neither).
+// When the thread is next due by itself: the next look, periodic OOM sample, or an end's SIGKILL (-1: none).
 fn WatchLoop::next_due(self : WatchLoop) -> Int64 {
   let mut at = self.due
+  if self.oom_due >= 0L && (at < 0L || self.oom_due < at) { at = self.oom_due }
   for k in self.kills { if at < 0L || k.due < at { at = k.due } }
+  let pk = self.pressure.next_kill_due()
+  if pk >= 0L && (at < 0L || pk < at) { at = pk }
   at
+}
+
+fn WatchLoop::sample_cadence_ms(self : WatchLoop) -> Int64 {
+  if self.pressure.is_pressed() { PRESSED_MS } else { OOM_WATCH_MS }
 }
 
 // A look due by `now` made first, before any ask is taken: asks coming faster than LOOK_MS never keep it back.
 fn WatchLoop::due_now(self : WatchLoop, now : Int64, look : () -> Unit, has_followers : Bool = false, notify : () -> Unit = fn() -> Unit { () }) -> Unit {
   if self.due < 0L || now < self.due { return }
   look()
+  if self.oom_due >= 0L { self.oom_due = now + self.sample_cadence_ms() }
   answer(self.waiting, self.watch)
   notify()
   self.due = if has_followers || now - self.wanted_at < WANTED_MS { now + LOOK_MS } else { -1L }
+}
+
+fn WatchLoop::oom_due_now(self : WatchLoop, now : Int64, oom_sample : Option[() -> Unit]) -> Unit {
+  match oom_sample {
+    Some(sample) if self.oom_due >= 0L && now >= self.oom_due => {
+      sample()
+      self.oom_due = now + self.sample_cadence_ms()
+    }
+    _ => ()
+  }
 }
 
 fn WatchLoop::asked(self : WatchLoop, done : host_http::Pending, now : Int64, look : () -> Unit, notify : () -> Unit = fn() -> Unit { () }) -> Unit {
@@ -171,6 +425,7 @@ fn WatchLoop::asked(self : WatchLoop, done : host_http::Pending, now : Int64, lo
   // (woken: looked at now, then again FIRST_MS later; a recent last look counts from at once)
   let fresh = self.watch.fresh(now)
   look()
+  if self.oom_due >= 0L { self.oom_due = now + self.sample_cadence_ms() }
   if fresh { answer(self.waiting, self.watch); notify(); self.due = now + LOOK_MS } else { self.due = now + FIRST_MS }
 }
 
@@ -179,24 +434,30 @@ fn WatchLoop::wake_followers(self : WatchLoop, now : Int64, look : () -> Unit, n
   if self.due >= 0L { return }
   let fresh = self.watch.fresh(now)
   look()
+  if self.oom_due >= 0L { self.oom_due = now + self.sample_cadence_ms() }
   notify()
   self.due = if fresh { now + LOOK_MS } else { now + FIRST_MS }
 }
 
-fn drive_process_watch(h : ProcessWatchHandle, lp : WatchLoop, now : () -> Int64, look : () -> Unit, chores : () -> Unit = fn() -> Unit { () }) -> Unit {
+fn drive_process_watch(h : ProcessWatchHandle, lp : WatchLoop, now : () -> Int64, look : () -> Unit, chores : () -> Unit = fn() -> Unit { () }, on_start : () -> Unit = fn() -> Unit { () }, oom_sample : Option[() -> Unit] = None, on_close : () -> Unit = fn() -> Unit { () }) -> Unit {
   let notify = fn() -> Unit { h.notify_followers(lp.watch) }
+  on_start()
+  if oom_sample.is_some() { lp.oom_due = now() }
   while true {
-    lp.due_now(now(), look, h.has_followers(), notify)
+    let t0 = now()
+    lp.due_now(t0, look, h.has_followers(), notify)
+    lp.oom_due_now(now(), oom_sample)
+    chores()
     let at = now()
     let due = lp.next_due()
-    // timer: local machine sampling, only while a page asks (WANTED_MS) or an SSE follower is open; an ended
-    // process's SIGKILL KILL_AFTER_MS after its SIGTERM
+    // timer: local machine sampling (page asks WANTED_MS, SSE followers, OOM_WATCH_MS = 10s on Linux, and SIGKILL KILL_AFTER_MS)
     let got = if due < 0L { match h.wake.recv() { Some(_) => Ok(Some(true)); None => Ok(None) } } else { h.wake.recv_timeout(if due > at { due - at } else { 0L }) }
     match got { Ok(None) => break; Ok(Some(_)) => h.woken.store(0); Err(_) => () }
     chores()
     for done in h.take(false) { lp.asked(done, now(), look, notify) }
     if h.has_followers() { lp.wake_followers(now(), look, notify) }
   }
+  on_close()
   for e in h.take_ends() { let _ = e.2.send(Err("the station is stopping or busy: ask again")) }
   for done in h.take(true) { watch_refused(done) }
   for done in lp.waiting { watch_refused(done) }
@@ -222,12 +483,170 @@ fn net_bytes() -> Option[(Double, Double)] {
   got
 }
 
-// The agents' runners alive (their files in <data>/run/runners), each with the chat it is of: a runner's id is its
-// runtime and its session's key (station_drivers `runner_id`), a profile's runner none's.
-fn runners_seen(w : World, data : String, sessions : Array[String]) -> Array[RunnerSeen] {
-  let ids : Map[String, String] = Map::new()
-  for key in sessions { for kind in station_drivers::runtime_kinds() { ids.set(station_drivers::runner_id(kind, key), key) } }
-  let out : Array[RunnerSeen] = []
+let SANDBOX_NAME_VERSION : Int = 1
+let RUNNER_DIRTY_LIMIT : Int = 64
+let RUNNER_ORDER_SQL : String = "(s.archived_at IS NULL) DESC, s.last_active_at ASC, CASE WHEN s.archived_at IS NULL THEN s.rowid END ASC, CASE WHEN s.archived_at IS NOT NULL THEN s.rowid END DESC"
+let RUNNER_SESSION_CANDIDATES_SQL : String = "SELECT s.key FROM sandbox_name_rows n CROSS JOIN sessions s ON s.key = n.session WHERE n.name = ?1 ORDER BY " + RUNNER_ORDER_SQL
+let SANDBOX_DIRTY_BATCH_SQL : String = "SELECT session FROM sandbox_name_dirty ORDER BY session LIMIT ?1"
+
+fn runner_choice_from_keys_sql(count : Int) -> String {
+  let sb = StringBuilder()
+  sb.write_string("SELECT s.key FROM sessions s WHERE s.key IN (")
+  for i in 0..<count {
+    if i > 0 { sb.write_string(", ") }
+    sb.write_string("?")
+    sb.write_string((i + 1).to_string())
+  }
+  sb.write_string(") ORDER BY ")
+  sb.write_string(RUNNER_ORDER_SQL)
+  sb.write_string(" LIMIT 1")
+  sb.to_string()
+}
+
+// Extracts `(id, part)` pairs for runner IDs matching `<runtime_kind>-<part>` (`jobs/memory.ts` `runnerSessions`).
+fn runner_parts_of(ids : Array[String]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let kinds = station_drivers::runtime_kinds()
+  for id in ids {
+    for kind in kinds {
+      let prefix = station_drivers::runtime_kind_to_str(kind) + "-"
+      if id.starts_with(prefix) {
+        out.push((id, id.slice(prefix.length(), id.length())))
+        break
+      }
+    }
+  }
+  out
+}
+
+// 1:1 port of `station/src/store/sandbox-index.ts` `runnerNameSessions`:
+// Single read-snapshot lookup over `sandbox_name_rows` + bounded `sandbox_name_dirty` (<= 64) overlay,
+// verifying `key_part(key) == part` so shortened sandbox-name collisions never misattribute runners.
+// Returns `Ok(None)` when the index is absent, disabled, not yet phase 2, or dirty journal exceeds 64 rows.
+fn runner_name_sessions(db : sql_db::Db, runners : Array[(String, String)]) -> Result[Option[Map[String, String]], sql_db::SqlError] {
+  db.deferred_tx_err(fn(e : sql_db::SqlError) -> sql_db::SqlError { e }, fn() -> Result[Option[Map[String, String]], sql_db::SqlError] {
+    if !(db.has_schema("table", "sandbox_name_meta")?) {
+      return Ok(None)
+    }
+    let prepared = db.first(
+      "SELECT 1 FROM sandbox_name_meta WHERE id = 1 AND version = ?1 AND enabled = 1 AND phase = 2",
+      [base_codec::json_int(SANDBOX_NAME_VERSION)],
+    )?
+    if prepared.is_none() {
+      return Ok(None)
+    }
+    let dirty_rows = db.all(SANDBOX_DIRTY_BATCH_SQL, [base_codec::json_int(RUNNER_DIRTY_LIMIT + 1)])?
+    if dirty_rows.length() > RUNNER_DIRTY_LIMIT {
+      return Ok(None)
+    }
+    let wanted : Map[String, Bool] = Map::new()
+    for pair in runners { wanted.set(pair.1, true) }
+    let changed : Map[String, Array[String]] = Map::new()
+    for r in dirty_rows {
+      let sess = match sql_db::row_val(r, "session") { Str(s) => s; _ => continue }
+      let part = builders_legacy::key_part(sess)
+      if wanted.contains(part) {
+        match changed.get(part) {
+          Some(xs) => xs.push(sess)
+          None => changed.set(part, [sess])
+        }
+      }
+    }
+    let parts : Map[String, Option[String]] = Map::new()
+    let found : Map[String, String] = Map::new()
+    for pair in runners {
+      let (id, part) = pair
+      if !parts.contains(part) {
+        let rows = db.all(RUNNER_SESSION_CANDIDATES_SQL, [base_codec::json_str(builders_legacy::sandbox_name(part))])?
+        let mut key : Option[String] = None
+        for r in rows {
+          match sql_db::row_val(r, "key") {
+            Str(k) if builders_legacy::key_part(k) == part => { key = Some(k); break }
+            _ => ()
+          }
+        }
+        match changed.get(part) {
+          Some(updates) => {
+            let seen_c : Map[String, Bool] = Map::new()
+            let params : Array[base_codec::Json] = []
+            match key {
+              Some(k) => { seen_c.set(k, true); params.push(base_codec::json_str(k)) }
+              None => ()
+            }
+            for u in updates {
+              if !seen_c.contains(u) {
+                seen_c.set(u, true)
+                params.push(base_codec::json_str(u))
+              }
+            }
+            key = if params.length() > 0 {
+              match db.first(runner_choice_from_keys_sql(params.length()), params)? {
+                Some(row) => match sql_db::row_val(row, "key") { Str(k) => Some(k); _ => None }
+                None => None
+              }
+            } else {
+              None
+            }
+          }
+          None => ()
+        }
+        parts.set(part, key)
+      }
+      match parts.get(part) {
+        Some(Some(k)) => found.set(id, k)
+        _ => ()
+      }
+    }
+    Ok(Some(found))
+  })
+}
+
+// Resolves runner IDs to session keys using bounded `runner_name_sessions` first, falling back to live/all
+// session scan only when the sandbox_name index is unready or dirty > 64 (`jobs/memory.ts` `runnerSessions`).
+fn resolve_runner_sessions(db : sql_db::Db, runner_ids : Array[String]) -> Result[Map[String, String], sql_db::SqlError] {
+  if runner_ids.length() == 0 { return Ok(Map::new()) }
+  let parts = runner_parts_of(runner_ids)
+  if parts.length() == 0 { return Ok(Map::new()) }
+  match runner_name_sessions(db, parts)? {
+    Some(found) => return Ok(found)
+    None => ()
+  }
+  let whose : Map[String, String] = Map::new()
+  let kinds = station_drivers::runtime_kinds()
+  let live_rows = db.all("SELECT key FROM sessions WHERE archived_at IS NULL ORDER BY last_active_at DESC", [])?
+  for r in live_rows {
+    match sql_db::row_val(r, "key") {
+      Str(key) => { for kind in kinds { whose.set(station_drivers::runner_id(kind, key), key) } }
+      _ => ()
+    }
+  }
+  let mut missing = false
+  for id in runner_ids { if !whose.contains(id) { missing = true; break } }
+  if missing {
+    let all_rows = db.all("SELECT key FROM sessions ORDER BY last_active_at DESC", [])?
+    let all_map : Map[String, String] = Map::new()
+    for r in all_rows {
+      match sql_db::row_val(r, "key") {
+        Str(key) => { for kind in kinds { all_map.set(station_drivers::runner_id(kind, key), key) } }
+        _ => ()
+      }
+    }
+    for id in runner_ids {
+      if !whose.contains(id) {
+        match all_map.get(id) { Some(k) => whose.set(id, k); None => () }
+      }
+    }
+  }
+  let out : Map[String, String] = Map::new()
+  for id in runner_ids {
+    match whose.get(id) { Some(k) => out.set(id, k); None => () }
+  }
+  Ok(out)
+}
+
+// Reads live runner files in `<data>/run/runners`: `(runner_pid, child_pid, id)`.
+fn read_live_runners(w : World, data : String) -> Array[(Int, Int, String)] {
+  let out : Array[(Int, Int, String)] = []
   let dir = data + "/run/runners"
   for name in station_sys::read_dir(dir).unwrap_or([]) {
     if !name.ends_with(".json") { continue }
@@ -236,75 +655,410 @@ fn runners_seen(w : World, data : String, sessions : Array[String]) -> Array[Run
     let runner = num("runner")
     if runner <= 0 || station_sys::proc_kill(runner, 0, false) != 0 { continue }
     let id = match base_codec::json_get(j, "id") { Some(Str(s)) => s; _ => "" }
-    out.push(RunnerSeen::{runner:runner,pid:num("pid"),session:ids.get(id)})
+    out.push((runner, num("pid"), id))
   }
   out
 }
 
+fn read_mem_free_total() -> (Option[Int64], Int64) {
+  let a = ptr_alloc(8L)
+  let t = ptr_alloc(8L)
+  let p = ptr_alloc(8L)
+  let some = ptr_alloc(8L)
+  let anon = ptr_alloc(8L)
+  upkeep_read_memory("/proc/meminfo".as_cstr(), "".as_cstr(), a, t, p, some, anon)
+  let avail_kb = ptr_read_i64(a, 0L)
+  let total_kb = ptr_read_i64(t, 0L)
+  ptr_free(anon)
+  ptr_free(some)
+  ptr_free(p)
+  ptr_free(t)
+  ptr_free(a)
+  let free_b = if avail_kb >= 0L { Some(avail_kb * 1024L) } else { None }
+  let total_b = if total_kb > 0L { total_kb * 1024L } else { 0L }
+  (free_b, total_b)
+}
+
+let ARCHIVED_DIR_CACHE_CAP : Int = 4096
+
+struct ArchivedDirCache {
+  entries : Map[String, Option[String]]
+  order : Array[String]
+}
+
+fn ArchivedDirCache::new() -> ArchivedDirCache {
+  ArchivedDirCache::{ entries: Map::new(), order: [] }
+}
+
+fn dir_matches_prefix(dir : String, root : String) -> Bool {
+  if root == "" { return false }
+  if dir == root { return true }
+  let sep_root = if root.ends_with("/") { root } else { root + "/" }
+  dir.starts_with(sep_root)
+}
+
+fn fallback_session_in_rows(rows : Array[Map[String, base_codec::Json]], dir : String) -> Option[String] {
+  let mut best_key : Option[String] = None
+  let mut best_len = -1
+  for r in rows {
+    let k = match sql_db::row_val(r, "key") { Str(s) => s; _ => "" }
+    if k == "" { continue }
+    let ws = match sql_db::row_val(r, "workspace") { Str(s) => s; _ => "" }
+    let cwd = match sql_db::row_val(r, "cwd") { Str(s) => s; _ => "" }
+    if dir_matches_prefix(dir, ws) && ws.length() > best_len {
+      best_len = ws.length()
+      best_key = Some(k)
+    }
+    if dir_matches_prefix(dir, cwd) && cwd.length() > best_len {
+      best_len = cwd.length()
+      best_key = Some(k)
+    }
+  }
+  best_key
+}
+
+fn archived_cache_put(cache : ArchivedDirCache, dir : String, found_key : Option[String]) -> Unit {
+  if cache.entries.length() >= ARCHIVED_DIR_CACHE_CAP && cache.order.length() > 0 {
+    let oldest = cache.order[0]
+    let next : Array[String] = []
+    for i in 1..<cache.order.length() { next.push(cache.order[i]) }
+    cache.order.clear()
+    for k in next { cache.order.push(k) }
+    let _ = cache.entries.remove(oldest)
+  }
+  cache.order.push(dir)
+  cache.entries.set(dir, found_key)
+}
+
+/// Resolves the session owning `dir` (`jobs/memory.ts` `sessionAt`):
+/// a live directory match always wins over any cached archived answer, while a non-live (archived/none)
+/// answer is retained in `cache` across subsequent delete/reinsert of archived sessions.
+/// When the directory index is unready or dirty (> 64 rows), falls back to scanning live sessions first
+/// and then cached/archived sessions (matching `sessionIn(store.liveSessions(), dir) ?? elsewhere(dir)`).
+fn session_at_dir(db : sql_db::Db, dir : String, cache : ArchivedDirCache) -> Option[String] {
+  match station_store::session_directory_lookup(db, dir) {
+    Ok(Some(res)) => {
+      if res.live {
+        return match res.key { Some(k) if k != "" => Some(k); _ => None }
+      }
+      match cache.entries.get(dir) {
+        Some(cached) => cached
+        None => {
+          let found_key : Option[String] = match res.key { Some(k) if k != "" => Some(k); _ => None }
+          archived_cache_put(cache, dir, found_key)
+          found_key
+        }
+      }
+    }
+    Ok(None) => {
+      // Index unready or dirty > 64: live sessions take precedence, else cached/archived fallback.
+      let live_rows = match db.all("SELECT key, workspace, cwd FROM sessions WHERE archived_at IS NULL ORDER BY last_active_at DESC, key DESC", []) {
+        Ok(rs) => rs
+        Err(_) => []
+      }
+      match fallback_session_in_rows(live_rows, dir) {
+        Some(k) => return Some(k)
+        None => ()
+      }
+      match cache.entries.get(dir) {
+        Some(cached) => cached
+        None => {
+          let arch_rows = match db.all("SELECT key, workspace, cwd FROM sessions WHERE archived_at IS NOT NULL ORDER BY last_active_at DESC, key DESC", []) {
+            Ok(rs) => rs
+            Err(_) => []
+          }
+          let found_key = fallback_session_in_rows(arch_rows, dir)
+          archived_cache_put(cache, dir, found_key)
+          found_key
+        }
+      }
+    }
+    Err(_) => None
+  }
+}
+
+let PROC_CWD_ARCHIVED_CACHE : Mutex[Map[String, ArchivedDirCache]] = Mutex::new(Map::new())
+
+fn resolve_session_by_proc_cwd(data : String, alive_pids : Array[Int]) -> Option[String] {
+  if alive_pids.length() == 0 { return None }
+  let db = match sql_db::Db::attach(data + "/stillfail.db") { Ok(d) => d; Err(_) => return None }
+  let cache = {
+    let m = PROC_CWD_ARCHIVED_CACHE.lock()
+    let c = match m.get(data) {
+      Some(existing) => existing
+      None => {
+        let created = ArchivedDirCache::new()
+        m.set(data, created)
+        created
+      }
+    }
+    PROC_CWD_ARCHIVED_CACHE.unlock()
+    c
+  }
+  let mut found : Option[String] = None
+  for pid in alive_pids {
+    let dir = match station_sys::readlink("/proc/" + pid.to_string() + "/cwd") { Some(d) if d != "" => d; _ => continue }
+    match session_at_dir(db, dir, cache) {
+      Some(k) if k != "" => { found = Some(k); break }
+      _ => ()
+    }
+  }
+  db.close()
+  found
+}
+
+fn parse_uptime_usec(text : String) -> Int64 {
+  let parts = words_of(text.trim())
+  if parts.length() == 0 { return 0L }
+  let s = parts[0]
+  let dot_parts = s.split(".")
+  let secs = match base_codec::parse_int64_str(dot_parts[0]) { Some(v) if v >= 0L => v; _ => 0L }
+  let mut frac = 0L
+  if dot_parts.length() > 1 {
+    let f = dot_parts[1]
+    let mut scale = 100000L
+    for i in 0..<f.length() {
+      if scale <= 0L { break }
+      let c = f.code_unit_at(i)
+      if c < 48 || c > 57 { break }
+      frac = frac + (c - 48).to_int64() * scale
+      scale = scale / 10L
+    }
+  }
+  secs * 1000000L + frac
+}
+
+// Follows Linux `/dev/kmsg` for kernel OOM kills from startup onwards (`jobs/memory.ts` `kernelKills`).
+// Exits immediately when `/dev/kmsg` cannot be opened (`dmesg_restrict`) or when `token` is cancelled;
+// retries transient read errors with exponential backoff (up to 5 quick restarts without records).
+fn run_kmsg_follower(w : World, h : ProcessWatchHandle, token : host_runtime::CancelToken) -> Unit {
+  let mut heard_to = match station_sys::read_file_strict("/proc/uptime") {
+    Ok(b) => parse_uptime_usec(b.to_string())
+    Err(_) => 0L
+  }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+  let r = match opened { Ok(x) => x; Err(_) => return }
+  let cap = 8192
+  let buf = ptr_alloc(cap.to_int64())
+  let mut quick = 0
+  let mut started_once = false
+  while !host_runtime::cancelled(token) {
+    let fd = upkeep_kmsg_open()
+    if fd < 0 {
+      if !started_once { break }
+      quick = quick + 1
+      if quick > 5 { break }
+      // timer: a retry after a transient /dev/kmsg failure, with exponential backoff
+      let _ = r.wait(w, 1000 << quick)
+      continue
+    }
+    started_once = true
+    if !r.add(w, fd, fd, net::EV_READ) {
+      upkeep_kmsg_close(fd)
+      break
+    }
+    let mut records = 0
+    let mut failed = false
+    while !host_runtime::cancelled(token) {
+      let ready = match r.wait(w, -1) { Ok(x) => x; Err(_) => { failed = true; break } }
+      let mut stop = false
+      for ev in ready {
+        match ev {
+          Cancelled => { stop = true; break }
+          Source(_, _) => {
+            while !host_runtime::cancelled(token) {
+              let n = upkeep_kmsg_read(fd, buf, cap)
+              if n == 0 { break }
+              if n == -2 || n == -3 { continue }
+              if n < 0 { failed = true; stop = true; break }
+              let raw = Bytes::new(n)
+              for i in 0..<n { raw[i] = ptr_read_u8(buf, i.to_int64()) as Byte }
+              let line = raw.to_string()
+              if kmsg_is_fresh_record(line, heard_to) {
+                records = records + 1
+                match kmsg_kill(line) {
+                  Some(kill) => {
+                    heard_to = kill.usec
+                    h.push_oom_kill(kill)
+                  }
+                  None => ()
+                }
+              }
+            }
+          }
+          Timeout => ()
+        }
+      }
+      if stop { break }
+    }
+    r.remove(w, fd)
+    upkeep_kmsg_close(fd)
+    if !failed || host_runtime::cancelled(token) { break }
+    quick = kmsg_next_quick(quick, records)
+    if quick > 5 { break }
+    // timer: a retry after a transient /dev/kmsg failure, with exponential backoff
+    let _ = r.wait(w, 1000 << quick)
+  }
+  ptr_free(buf)
+  r.close(w)
+}
+
 // What the machine runs now and whose each process is (watch.ts `whoseOf` over `table`, the runners and the store's
-// running jobs and live chats); None where there is no table (Windows has no ps, as Node's windows.ts gives none).
-struct Seen { at : Int64; table : Array[WatchedProc]; whose : Map[Int, Whose]; own : Map[Int, Bool] }
+// running jobs and live chats); None where there is no table (no ps, or on Windows no runner to list it).
+struct Seen { at : Int64; table : Array[WatchedProc]; whose : Map[Int, Whose]; own : Map[Int, Bool]; jobs_info : Map[Int, (String, String)]; runners : Array[RunnerSeen]; jobs : Array[(String, String, Int, String)] }
 
 fn ps_table(w : World, token : host_runtime::CancelToken) -> Option[Array[WatchedProc]] {
-  if station_sys::os_name() == "win32" { return None }
+  if station_sys::os_name() == "win32" { return win_ps_table(w, token) }
   match command(w, token, ["/bin/ps", "-axo", "pid=,ppid=,pgid=,rss=,comm="], 5000) { Ok(t) => Some(parse_ps_table(t)); Err(_) => None }
 }
 
-fn seen_now(w : World, data : String, token : host_runtime::CancelToken) -> Option[Seen] {
+pub fn resolve_session_dir_arguments(
+  db : sql_db::Db,
+  lines : Array[String],
+  home : String,
+  on_need_dir : () -> Unit,
+) -> Option[Map[String, String]] {
+  match station_store::session_directory_arguments(db, lines, home) {
+    Ok(Some(owners)) => Some(owners)
+    Ok(None) => {
+      on_need_dir()
+      None
+    }
+    Err(_) => None
+  }
+}
+
+fn seen_now(
+  w : World,
+  data : String,
+  token : host_runtime::CancelToken,
+  app_bundles : Option[AppBundles] = None,
+  io_scope : Option[Scope] = None,
+  on_need_dir : () -> Unit = fn() -> Unit { () },
+  on_need_process_jobs : () -> Unit = fn() -> Unit { () },
+) -> Option[Seen] {
   let table = ps_table(w, token)?
   let at = clock_now_ms(w)
-  let jobs : Array[(String, Int)] = []
-  let keys : Array[String] = []
+  let mut jobs : Array[(String, Int)] = []
+  let mut jobs_info : Map[Int, (String, String)] = Map::new()
   let places : Array[(String, String)] = []
   let home = env_get(w, "HOME").unwrap_or("")
+  let live_runners = read_live_runners(w, data)
+  let runner_ids : Array[String] = []
+  for lr in live_runners { if lr.2 != "" { runner_ids.push(lr.2) } }
+  let mut runner_sessions : Map[String, String] = Map::new()
+  let mut arg_owners : Option[Map[String, String]] = None
+  let none : Map[Int, String] = Map::new()
+  let mut args = none
   match sql_db::Db::attach(data + "/stillfail.db") {
     Ok(db) => {
-      match db.all("SELECT session_key, pgid FROM jobs WHERE state = 'running' AND pgid IS NOT NULL", []) {
-        Ok(rows) => { for r in rows { match sql_db::row_val(r, "session_key") { Str(s) => jobs.push((s, sql_db::row_int(r, "pgid"))); _ => () } } }
-        Err(_) => ()
+      match load_running_jobs_with(db, on_need_process_jobs) {
+        Ok((js, ji)) => { jobs = js; jobs_info = ji }
+        Err(e) => io_eprintln(w, "process_watch: running jobs query failed: " + e.message)
       }
-      match db.all("SELECT key, workspace FROM sessions WHERE archived_at IS NULL", []) {
-        Ok(rows) => {
-          for r in rows {
-            let key = match sql_db::row_val(r, "key") { Str(s) => s; _ => continue }
-            keys.push(key)
-            // (a chat's own directory, not where it works: a repository people also work in)
-            match sql_db::row_val(r, "workspace") { Str(ws) if ws != "" && ws != "/" && ws != home => places.push((ws, key)); _ => () }
+      match resolve_runner_sessions(db, runner_ids) {
+        Ok(found) => runner_sessions = found
+        Err(e) => io_eprintln(w, "process_watch: runner_name_sessions failed: " + e.message)
+      }
+      let has_ws = match db.first("SELECT 1 FROM sessions WHERE archived_at IS NULL AND workspace <> '' AND workspace <> '/' AND workspace <> ?1 LIMIT 1", [base_codec::json_str(home)]) {
+        Ok(Some(_)) => true
+        _ => false
+      }
+      // (Windows has no ps to say each process's command line: windows.ts `cwds` gives none either)
+      if has_ws && station_sys::os_name() != "win32" {
+        args = match command(w, token, ["/bin/ps", "-axo", "pid=,args="], 5000) { Ok(t) => parse_ps_args(t); Err(_) => none }
+        if args.length() > 0 {
+          let lines : Array[String] = []
+          for pid in args.keys() { match args.get(pid) { Some(l) => lines.push(l); None => () } }
+          arg_owners = resolve_session_dir_arguments(db, lines, home, on_need_dir)
+        }
+        if arg_owners.is_none() {
+          match db.all("SELECT key, workspace FROM sessions WHERE archived_at IS NULL", []) {
+            Ok(rows) => {
+              for r in rows {
+                let key = match sql_db::row_val(r, "key") { Str(s) => s; _ => continue }
+                // (a chat's own directory, not where it works: a repository people also work in)
+                match sql_db::row_val(r, "workspace") { Str(ws) if ws != "" && ws != "/" && ws != home => places.push((ws, key)); _ => () }
+              }
+            }
+            Err(_) => ()
           }
         }
-        Err(_) => ()
       }
       db.close()
     }
     Err(_) => ()
   }
-  let runners = runners_seen(w, data, keys)
+  let runners : Array[RunnerSeen] = []
+  for lr in live_runners {
+    runners.push(RunnerSeen::{ runner: lr.0, pid: lr.1, session: runner_sessions.get(lr.2) })
+  }
   // (this process, and its launcher where its parent is one: a shell's or launchd's all under it is not the station's)
   let station = [getpid()]
   let ppid = station_sys::proc_ppid()
   for p in table { if p.pid == ppid && ppid > 1 && program_of(p.command).starts_with("stillfail") { station.push(ppid) } }
-  let none : Map[Int, String] = Map::new()
-  let args = if places.length() == 0 { none } else {
-    match command(w, token, ["/bin/ps", "-axo", "pid=,args="], 5000) { Ok(t) => parse_ps_args(t); Err(_) => none }
+  let is_app = match (app_bundles, io_scope) {
+    (Some(bundles), Some(io_s)) if station_sys::os_name() == "darwin" => fn(cmd : String) -> Bool {
+      bundles.check_deferred(cmd, fn(path : String, on_ready : (String) -> Unit) -> Unit {
+        spawn(io_s, fn() -> Unit {
+          let cb = move on_ready
+          if let Ok(b) = station_sys::read_file_strict(path) {
+            cb(b.to_string())
+          }
+        })
+      })
+    }
+    _ => fn(_ : String) -> Bool { false }
   }
-  let whose = whose_of(table, jobs, runners, station, places, args)
+  let whose = whose_of(table, jobs, runners, station, places, args, arg_owners=arg_owners, is_app=is_app)
   let own : Map[Int, Bool] = Map::new()
   for r in runners { own.set(r.runner, true); own.set(r.pid, true) }
-  Some(Seen::{ at: at, table: table, whose: whose, own: own })
+  let jobs_full : Array[(String, String, Int, String)] = []
+  for j in jobs {
+    let (jid, label) = match jobs_info.get(j.1) { Some(pair) => pair; None => ("", "job") }
+    if jid != "" { jobs_full.push((jid, j.0, j.1, label)) }
+  }
+  Some(Seen::{ at: at, table: table, whose: whose, own: own, jobs_info: jobs_info, runners: runners, jobs: jobs_full })
+}
+
+// Lightweight background OOM unit snapshot (WATCH_MS = 10s on Linux, independent of `/resources` page opens).
+fn oom_sample_once(w : World, data : String, token : host_runtime::CancelToken, watch : ProcessWatch, on_need_dir : () -> Unit = fn() -> Unit { () }, on_need_process_jobs : () -> Unit = fn() -> Unit { () }, on_seen : (Seen) -> Unit = fn(_ : Seen) -> Unit { () }) -> Unit {
+  let seen = match seen_now(w, data, token, on_need_dir=on_need_dir, on_need_process_jobs=on_need_process_jobs) { Some(s) => s; None => return }
+  watch.record_oom_snapshot(seen.at, seen.table, seen.whose, seen.own, seen.jobs_info)
+  on_seen(seen)
 }
 
 // One look: the machine's table, the store's running jobs and live chats, the runners, what each used.
-fn look_once(w : World, data : String, token : host_runtime::CancelToken, watch : ProcessWatch) -> Unit {
-  let seen = match seen_now(w, data, token) { Some(s) => s; None => return }
+fn look_once(w : World, data : String, token : host_runtime::CancelToken, watch : ProcessWatch, app_bundles : Option[AppBundles] = None, io_scope : Option[Scope] = None, on_need_dir : () -> Unit = fn() -> Unit { () }, on_need_process_jobs : () -> Unit = fn() -> Unit { () }, on_seen : (Seen) -> Unit = fn(_ : Seen) -> Unit { () }) -> Unit {
+  let seen = match seen_now(w, data, token, app_bundles=app_bundles, io_scope=io_scope, on_need_dir=on_need_dir, on_need_process_jobs=on_need_process_jobs) { Some(s) => s; None => return }
   let mine : Array[WatchedProc] = []
   let pids : Array[Int] = []
   for p in seen.table { if seen.whose.contains(p.pid) { mine.push(p); pids.push(p.pid) } }
-  let used : Array[Option[ProcUse]] = []
-  match base_codec::json_parse(station_sys::process_usage_json(pids)) {
-    Ok(Arr(xs)) => { for x in xs { used.push(proc_use_of(x)) } }
-    _ => ()
+  let used = if station_sys::os_name() == "linux" {
+    linux_usage_with(pids, fn(path : String) -> Option[String] {
+      match station_sys::read_file_strict(path) { Ok(b) => Some(b.to_string()); Err(_) => None }
+    })
+  } else {
+    let out : Array[Option[ProcUse]] = []
+    match base_codec::json_parse(station_sys::process_usage_json(pids)) {
+      Ok(Arr(xs)) => { for x in xs { out.push(proc_use_of(x)) } }
+      _ => ()
+    }
+    out
   }
-  watch.look(seen.at, seen.table, seen.whose, seen.own, mine, used, net_bytes())
+  let is_darwin = station_sys::os_name() == "darwin"
+  let traffic = if is_darwin {
+    match command(w, token, ["nettop", "-P", "-L", "1", "-x", "-J", "bytes_in,bytes_out", "-n"], 5000) {
+      Ok(out) => Some(parse_nettop(out))
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+  // On macOS, per-PID nettop is authoritative; if nettop fails, do not fall back to machine-wide net_bytes().
+  let machine_net = if is_darwin { None } else { net_bytes() }
+  watch.look(seen.at, seen.table, seen.whose, seen.own, mine, used, machine_net, jobs_info=seen.jobs_info, traffic=traffic)
+  on_seen(seen)
 }
 
 /// How long after SIGTERM one still there (the same) is sent SIGKILL.
@@ -323,6 +1077,8 @@ pub fn parse_linux_proc_starttime(stat : String) -> Option[String] {
 }
 
 fn proc_start_id(w : World, token : host_runtime::CancelToken, pid : Int) -> Option[String] {
+  // (Windows has no ps: no start identity, so no SIGKILL after the grace, as before)
+  if station_sys::os_name() == "win32" { return None }
   if station_sys::os_name() == "linux" {
     match fs_read(w, "/proc/" + pid.to_string() + "/stat") {
       Ok(text) => return parse_linux_proc_starttime(text)

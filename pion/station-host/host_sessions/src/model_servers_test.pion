@@ -1,0 +1,220 @@
+import "base_codec"
+import "host_connects"
+import "host_native"
+import "station_common"
+import "station_sys"
+
+fn make_mock_probe(
+  files : Map[String, Bool],
+  texts : Map[String, String],
+  http : Map[String, (Int, String)],
+  os : String,
+  arch : String,
+) -> ModelServerProbe {
+  ModelServerProbe::{
+    probe: fn(url : String, _timeout_ms : Int) -> Option[(Int, String)] { http.get(url) },
+    exists: fn(path : String) -> Bool { files.get(path).unwrap_or(false) },
+    read_text: fn(path : String) -> Option[String] { texts.get(path) },
+    readdir: fn(_path : String) -> Array[String] { [] },
+    home: "/mock-home",
+    dirs: ["/mock-bin", "/usr/local/bin"],
+    os,
+    arch,
+    ollama_base: "http://127.0.0.1:11434",
+    lmstudio_host: "http://127.0.0.1",
+    splash_data_dir: None,
+  }
+}
+
+fn find_server_status(xs : Array[ModelServerStatus], id : String) -> ModelServerStatus {
+  for x in xs {
+    if x.id == id { return x }
+  }
+  panic("missing server status: " + id)
+}
+
+test "model_servers: discovers Ollama, llama.cpp, LM Studio, and Portato with platform and greeting checks" {
+  let files : Map[String, Bool] = Map::new()
+  let texts : Map[String, String] = Map::new()
+  let http : Map[String, (Int, String)] = Map::new()
+
+  // Empty machine -> none offered
+  let empty = discover_local_model_servers(make_mock_probe(files, texts, http, "linux", "x64"))
+  debug_assert(!find_server_status(empty, "ollama-local").offered, "ollama not offered")
+  debug_assert(!find_server_status(empty, "llama-cpp").offered, "llama-cpp not offered")
+  debug_assert(!find_server_status(empty, "lmstudio").offered, "lmstudio not offered")
+  debug_assert(!find_server_status(empty, "portato").offered, "portato not offered on linux")
+  debug_assert(!find_server_status(empty, "splash").offered, "splash not offered on linux")
+
+  // Ollama external only (no binary on PATH), llama-server binary, LM Studio config + greeting, Portato and Splash on macOS arm64
+  http.set("http://127.0.0.1:11434/", (200, "Ollama is running"))
+  http.set("http://127.0.0.1:11434/api/version", (200, "{\"version\":\"0.6.1\"}"))
+  files.set("/mock-bin/llama-server", true)
+  texts.set("/mock-home/.cache/lm-studio/.internal/http-server-config.json", "{\"port\":4321}")
+  http.set("http://127.0.0.1:4321/lmstudio-greeting", (200, "{\"lmstudio\":true}"))
+  files.set("/Applications/Portato.app/Contents/MacOS/Portato", true)
+  http.set("http://127.0.0.1:8000/ready", (200, "ok"))
+  http.set("http://127.0.0.1:8000/status", (200, "{\"schema_version\":8,\"transport\":{\"ready\":true},\"capabilities\":{\"max_context_tokens\":131072}}"))
+
+  let found = discover_local_model_servers(make_mock_probe(files, texts, http, "darwin", "arm64"))
+  let ol = find_server_status(found, "ollama-local")
+  debug_assert(ol.offered && ol.external_port == Some(11434), "ollama external discovered")
+  debug_assert(find_server_status(found, "llama-cpp").offered, "llama-cpp discovered via binary")
+  let lms = find_server_status(found, "lmstudio")
+  debug_assert(lms.offered && lms.external_port == Some(4321), "lmstudio discovered with custom port")
+  debug_assert(find_server_status(found, "portato").offered, "portato discovered on macOS arm64")
+  let sp = find_server_status(found, "splash")
+  debug_assert(sp.offered && sp.external_port == Some(8000), "splash external discovered on macOS arm64")
+
+  // Portato and Splash on non-arm64 macOS are NOT offered
+  let intel_mac = discover_local_model_servers(make_mock_probe(files, texts, http, "darwin", "x64"))
+  debug_assert(!find_server_status(intel_mac, "portato").offered, "portato mac arm64 only")
+  debug_assert(!find_server_status(intel_mac, "splash").offered, "splash mac arm64 only")
+
+  // Non-Ollama responder on 11434 is NOT misidentified as Ollama
+  let bad_http : Map[String, (Int, String)] = Map::new()
+  bad_http.set("http://127.0.0.1:11434/", (200, "Some other server"))
+  let wrong_ol = probe_ollama_local(make_mock_probe(Map::new(), Map::new(), bad_http, "linux", "x64"))
+  debug_assert(!wrong_ol.offered && wrong_ol.external_port is None, "non-Ollama service ignored")
+
+  // Cache + apiProviders overview projection + change detection for 30s watcher
+  let (_, changed_first) = refresh_model_servers_cache_with(make_mock_probe(files, texts, http, "darwin", "arm64"), 5000L)
+  let (_, changed_same) = refresh_model_servers_cache_with(make_mock_probe(files, texts, http, "darwin", "arm64"), 40000L)
+  debug_assert(changed_first && !changed_same, "cache reports change only when offered set transitions")
+  debug_assert(model_server_offered("ollama-local") && model_server_offered("lmstudio"), "cache updated")
+  let providers = api_providers_overview_json()
+  let mut has_ollama_local = false
+  let mut has_legacy = false
+  let mut has_openai = false
+  for item in providers {
+    let id = station_common::json_str_field(item, "id").unwrap_or("")
+    let grp = station_common::json_str_field(item, "group").unwrap_or("")
+    if id == "ollama-local" {
+      has_ollama_local = true
+      debug_assert(grp == "local", "ollama-local grouped under local")
+    }
+    if id == "anthropic" || id == "opencode-go" { has_legacy = true }
+    if id == "openai" {
+      has_openai = true
+      debug_assert(grp == "labs", "openai grouped under labs")
+    }
+  }
+  debug_assert(has_ollama_local && has_openai && !has_legacy, "apiProviders excludes legacy and includes offered served providers")
+}
+
+test "model_servers: strict timeout bounds probe against stalled loopback socket" {
+  let (slow_lid, slow_port) = match host_native::sock_listen_local() {
+    Ok(p) => p
+    Err(e) => panic("listen failed: " + e)
+  }
+  let t0 = clock_monotonic_us() / 1000L
+  // Kernel accepts TCP handshake into listen backlog; server never writes a response -> must time out cleanly.
+  let stalled = host_connects::http_request_fd("GET", "http://127.0.0.1:" + slow_port.to_string() + "/", [], "", 250, -1)
+  let elapsed = clock_monotonic_us() / 1000L - t0
+  host_native::sock_listen_close(slow_lid)
+  debug_assert(stalled.is_err(), "stalled loopback port times out cleanly")
+  debug_assert(elapsed < 2500L, "timeout bounded without hanging")
+}
+
+test "model_catalog: read_saved_catalog_etag restores persisted ETag from model-catalog.json" {
+  let dir = "/tmp/pion-model-catalog-test-" + (clock_monotonic_us() & 0xFFFFFFL).to_string()
+  let _ = station_sys::mkdir_mode(dir, 448)
+  debug_assert(read_saved_catalog_etag(dir) == "", "missing catalog returns empty ETag")
+  let cat = "{\"etag\":\"\\\"m-42\\\"\",\"models\":{\"m-1\":{}}}\n"
+  debug_assert(station_sys::write_file_atomic(dir + "/model-catalog.json", cat.to_bytes()), "write model-catalog.json")
+  debug_assert(read_saved_catalog_etag(dir) == "\"m-42\"", "persisted ETag restored on startup")
+  let _ = station_sys::unlink(dir + "/model-catalog.json")
+  let _ = station_sys::unlink(dir)
+}
+
+struct MsMockMode {
+  mut mode : Int
+}
+
+test "model_servers: mock HTTP server real probe covers Ollama /api/version+/api/tags, OpenAI /v1/models, LM Studio greeting, redirect/error rejection, and model merge" {
+  let dir = lrm_tmp_dir("model-servers-http")
+  let home = dir + "/home"
+  let lms_dir = home + "/.cache/lm-studio/.internal"
+  let _ = station_sys::mkdir_p(lms_dir)
+
+  let port = 18432
+  let base = "http://127.0.0.1:" + port.to_string()
+  debug_assert(
+    station_sys::write_file_atomic(lms_dir + "/http-server-config.json", ("{\"port\":" + port.to_string() + "}").to_bytes()),
+    "write lmstudio config",
+  )
+
+  // In-process mock HTTP responder (zero subprocesses, zero port-file polling, deterministic across Linux/macOS/Windows).
+  let state = MsMockMode::{ mode: 0 }
+  let mock_get = fn(url : String, _timeout_ms : Int) -> Option[(Int, String)] {
+    if state.mode == 1 { return Some((302, "")) }
+    if state.mode == 2 { return Some((500, "fail")) }
+    let path = mc_url_path(url)
+    if path == "/" {
+      Some((200, "Ollama is running"))
+    } else if path == "/api/version" {
+      Some((200, "{\"version\":\"0.6.1\"}"))
+    } else if path == "/api/tags" {
+      Some((200, "{\"models\":[{\"name\":\"qwen3:32b\"},{\"name\":\"llama3.3:70b\"}]}"))
+    } else if path == "/v1/models" {
+      Some((200, "{\"data\":[{\"id\":\"qwen3:32b\"},{\"id\":\"deepseek-r1:14b\"},{\"id\":\"ignored:batch\"}]}"))
+    } else if path == "/lmstudio-greeting" {
+      Some((200, "{\"lmstudio\":true}"))
+    } else {
+      Some((404, ""))
+    }
+  }
+
+  let real_probe = ModelServerProbe::{
+    probe: mock_get,
+    exists: fn(path : String) -> Bool { station_sys::stat_raw(path).is_some() },
+    read_text: fn(path : String) -> Option[String] {
+      match station_sys::read_file_strict(path) { Ok(b) => Some(b.to_string()); Err(_) => None }
+    },
+    readdir: fn(path : String) -> Array[String] { station_sys::read_dir(path).unwrap_or([]) },
+    home,
+    dirs: [],
+    os: "linux",
+    arch: "x64",
+    ollama_base: base,
+    lmstudio_host: "http://127.0.0.1",
+    splash_data_dir: None,
+  }
+
+  // 1) Healthy mock server: Ollama external probe + LM Studio greeting (with real config file read from disk).
+  let found = discover_local_model_servers(real_probe)
+  let ol = find_server_status(found, "ollama-local")
+  debug_assert(ol.offered && ol.external_port == Some(11434), "mock HTTP Ollama discovered")
+  let lms = find_server_status(found, "lmstudio")
+  debug_assert(lms.offered && lms.external_port == Some(port), "mock HTTP LM Studio discovered on port " + port.to_string())
+
+  // 2) Ollama /api/tags & OpenAI /v1/models parsing and deduplicated merge via parse_model_ids.
+  let tags_ids = match mock_get(base + "/api/tags", 2000) {
+    Some((200, body)) => parse_model_ids(body, true)
+    _ => panic("expected 200 /api/tags")
+  }
+  let oai_ids = match mock_get(base + "/v1/models", 2000) {
+    Some((200, body)) => parse_model_ids(body, true)
+    _ => panic("expected 200 /v1/models")
+  }
+  debug_assert(tags_ids.length() == 2 && tags_ids.contains("qwen3:32b") && tags_ids.contains("llama3.3:70b"), "Ollama /api/tags parsed")
+  debug_assert(oai_ids.length() == 2 && oai_ids.contains("qwen3:32b") && oai_ids.contains("deepseek-r1:14b"), "OpenAI /v1/models parsed & dropped :batch")
+  let merged : Array[String] = []
+  for id in tags_ids { if !merged.contains(id) { merged.push(id) } }
+  for id in oai_ids { if !merged.contains(id) { merged.push(id) } }
+  debug_assert(merged.length() == 3, "merged unique Ollama + OpenAI models == 3")
+
+  // 3) 302 redirect is NOT followed (non-2xx rejected -> Ollama not offered, LM Studio external_port None).
+  state.mode = 1
+  let redir = discover_local_model_servers(real_probe)
+  debug_assert(!find_server_status(redir, "ollama-local").offered, "302 redirect rejected for Ollama")
+  debug_assert(find_server_status(redir, "lmstudio").external_port is None, "302 redirect rejected for LM Studio")
+
+  // 4) 500 error rejected cleanly.
+  state.mode = 2
+  let err_res = discover_local_model_servers(real_probe)
+  debug_assert(!find_server_status(err_res, "ollama-local").offered, "500 error rejected for Ollama")
+  debug_assert(find_server_status(err_res, "lmstudio").external_port is None, "500 error rejected for LM Studio")
+
+  lrm_rm_dir(dir)
+}

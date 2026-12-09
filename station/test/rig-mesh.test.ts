@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Clock, Effect, Fiber, Layer, Stream } from "effect";
 import { Net } from "../src/jobs/load.ts";
+import { PeerBus } from "../src/mesh/bus.ts";
 import type { Mesh } from "../src/mesh/native.ts";
 import { RigMeshLive } from "../src/rig/main.ts";
 import { ControlPlane, Key, MeshNative, MeshSide, Paths, Peers, Previous, RigSide, StationConfig } from "../src/services.ts";
@@ -15,7 +16,7 @@ import { memoryMesh } from "./memory-mesh.ts";
 import { settle, testClock } from "./hub-fakes.ts";
 
 /// A rig's mesh started on `clock`, its first `failures` binds refused as a port still held would be.
-function rigMesh(t: TestContext, failures: number, clock: Clock.Clock, ended = 0) {
+function rigMesh(t: TestContext, failures: number, clock: Clock.Clock, ended = 0, peers?: PeerBus) {
   const original = process.env.STILLFAIL_MESH_BIND_ADDR;
   delete process.env.STILLFAIL_MESH_BIND_ADDR;
   const data = mkdtempSync(join(tmpdir(), "rig-mesh-"));
@@ -33,7 +34,7 @@ function rigMesh(t: TestContext, failures: number, clock: Clock.Clock, ended = 0
   const inputs = Layer.mergeAll(
     Layer.succeed(MeshSide)({ net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null }),
     Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve() }),
-    Layer.succeed(Peers)({ attach: () => {} } as never),
+    Layer.succeed(Peers)(peers ?? ({ attach: () => {}, detach: () => {}, close: () => {} } as never)),
     Layer.succeed(StationConfig)({ raw: () => ({}), listen: () => () => {} } as never),
     Layer.succeed(ControlPlane)({
       state: cloud,
@@ -123,4 +124,24 @@ test("a rig's endpoint that gives no more connections is closed and bound again 
   await time.adjust(30_000);
   await settle();
   assert.equal(r.binds(), 2, "a rig that stops is not bound again");
+});
+
+test("RigMeshLive shutdown closes PeerBus while transient accept end only detaches it", async (t) => {
+  const time = testClock();
+  let sleeps = 0;
+  const peers = new PeerBus({ waitMs: 5_000, sleep: () => { sleeps++; return new Promise<void>(() => {}); } });
+  const r = rigMesh(t, 0, time.clock, 1, peers);
+  await settle();
+  assert.equal(r.binds(), 1);
+  assert.equal(peers.isAttached(), false, "detached after transient endpoint end");
+  await time.adjust(1_000);
+  await settle();
+  assert.equal(r.binds(), 2);
+  assert.equal(peers.isAttached(), true, "re-attached after backoff retry");
+
+  await Effect.runPromise(Fiber.interrupt(r.running));
+  await settle();
+  assert.equal(peers.isAttached(), false);
+  await assert.rejects(peers.ask("a".repeat(64), { method: "describe" }), /station stopping/);
+  assert.equal(sleeps, 0, "post-shutdown rig ask rejected immediately without entering waitMs");
 });

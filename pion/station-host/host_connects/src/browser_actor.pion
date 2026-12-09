@@ -14,9 +14,15 @@ enum BrowserCmd {
   OpenChrome(String,Channel[Result[ChromeProxyInfo,String]])
   SigninTabFor(String,String,String,Channel[Result[SigninTab,String]])
   CaptureBrowserState(String,ImmArray[String],Bool,Channel[Result[String,String]])
+  InstallBrowserGrant(BrowserGrant,Channel[Result[Unit,String]])
+  BrowserGrantAvailable(String,Channel[Bool])
+  BrowserGrantActivity(String,String,String,Option[String])
+  SweepBrowserGrants
   OpenLoginPage(LoginPageAsk,Channel[Result[String,String]])
   SweepArchives
   FarviewNotice(String,String,FarviewTabEvent)
+  ChromeTargets(String,ChromeTargetNotice)
+  BrowserUserViewClosed(String)
   SweepLoginPages
   LoginScreens(String,Channel[Result[ImmArray[BrowserScreenInfo],String]])
   CloseLoginScreen(String,String,Channel[Result[Unit,String]])
@@ -24,7 +30,7 @@ enum BrowserCmd {
   HandleSignIn(String,Channel[Result[String,String]])
 }
 
-fn run_browser_actor(w : World, data : String, farview : String, sink : Option[SignInCardSink], box : host_runtime::Mailbox[BrowserCmd], archives : Mutex[Map[String,Bool]], stop : host_runtime::CancelToken, ready : Channel[Bool], users : UserBrowserScreens, snapshot : Mutex[ImmArray[(String,Int)]], views : ScreenViews) -> Unit {
+fn run_browser_actor(w : World, data : String, farview : String, sink : Option[SignInCardSink], box : host_runtime::Mailbox[BrowserCmd], archives : Mutex[Map[String,Bool]], stop : host_runtime::CancelToken, ready : Channel[Bool], users : UserBrowserScreens, snapshot : Mutex[ImmArray[(String,Int)]], views : ScreenViews, vault : Option[host_vault::VaultDoor], handover : AtomicInt) -> Unit {
   let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
   let reactor = match opened {
     Ok(r) => r
@@ -36,12 +42,17 @@ fn run_browser_actor(w : World, data : String, farview : String, sink : Option[S
     let _ = ready.send(false)
     return
   }
-  let browser = BrowserManager::new(data,farview,sink,users=Some(users),stop=stop,notices=Some(box),views=views)
+  let browser = BrowserManager::new(data,farview,sink,users=Some(users),stop=stop,notices=Some(box),views=views,vault=vault)
   let _ = ready.send(true)
   scope(w,fn(proc_scope : Scope) -> Unit {
+    if let Err(e) = browser.resume_chrome(w,proc_scope) { io_eprintln(w,"could not resume the station's Chrome: "+e) }
     browser.resume_farview(w,proc_scope)
+    browser.watch_chrome_targets(w,proc_scope,box)
     while !host_runtime::cancelled(stop) {
-      let batch = match reactor.wait(w,-1) { Ok(xs) => xs; Err(_) => break }
+      let grants = browser.sweep_browser_grants(w,proc_scope)
+      let idle = browser.sweep_chrome_user_tabs(w,proc_scope)
+      let next = if grants < 0 || (idle >= 0 && idle < grants) { idle } else { grants }
+      let batch = match reactor.wait(w,next) { Ok(xs) => xs; Err(_) => break }
       for event in batch {
         if host_runtime::cancelled(stop) { break }
         if event is Source(_,_) && box.receive() is Some(cmd) {
@@ -49,6 +60,7 @@ fn run_browser_actor(w : World, data : String, farview : String, sink : Option[S
           let update = changes_browser_screens(cmd)
           let prior = browser.chrome.login_tabs.length()
           dispatch_browser_cmd(w,proc_scope,browser,cmd)
+          if !(cmd is ChromeTargets(_,_)) { browser.watch_chrome_targets(w,proc_scope,box) }
           browser.chrome.sweep_login_tabs(w)
           if refresh || update || browser.chrome.login_tabs.length() != prior { views.changed() }
           let _ = snapshot.lock()
@@ -59,7 +71,7 @@ fn run_browser_actor(w : World, data : String, farview : String, sink : Option[S
     }
     stop_browser_mailbox(box)
     let _ = sweep_browser_archives(w,browser,archives)
-    browser.stop_all()
+    browser.stop_all(handover=handover.load() == 1)
     let _ = snapshot.lock()
     snapshot.set([])
     snapshot.unlock()
@@ -123,12 +135,21 @@ fn dispatch_browser_cmd(w : World, proc_scope : Scope, browser : BrowserManager,
       let response = browser_user_action(w,proc_scope,browser.chrome,path,doc)
       let _ = done.send(if host_runtime::cancelled(browser.chrome.stopping) { screen_admin_error(503,"connects actor stopped") } else { response })
     }
-    OpenBrowserView(id,read_only,peek,reply) => { let _ = reply.send(browser.open_screen(w,proc_scope,id,read_only,peek)) }
+    OpenBrowserView(id,read_only,peek,reply) => {
+      let result = browser.open_screen(w,proc_scope,id,read_only,peek)
+      if !peek && result is Ok(view) && view.frame_port == 0 { browser.chrome.note_use() }
+      let _ = reply.send(result)
+    }
     AgentBrowserScreens(reply) => {
       let _ = reply.send(match browser.agent_screens(w) { Ok(rows) => Ok(rows.to_imm()); Err(e) => Err(e) })
     }
     OpenChrome(session,reply) => {
-      let result = if browser_live_session(browser.data_dir,session) { browser.chrome.proxy(w,proc_scope,session) } else { Err("no such chat session") }
+      let result = if browser_live_session(browser.data_dir,session) {
+        match browser.restore_chrome_grants(w,proc_scope,session) {
+          Ok(_) => browser.chrome.proxy(w,proc_scope,session)
+          Err(e) => Err(e)
+        }
+      } else { Err("no such chat session") }
       let _ = reply.send(result)
     }
     SigninTabFor(session,id,site,reply) => {
@@ -141,9 +162,17 @@ fn dispatch_browser_cmd(w : World, proc_scope : Scope, browser : BrowserManager,
         other => other
       })
     }
+    ChromeTargets(address,event) => browser.chrome_target_notice(w,address,event)
     CaptureBrowserState(session,sites,station,reply) => { let _ = reply.send(browser.browser_vault_state(w,proc_scope,session,sites,station)) }
+    InstallBrowserGrant(grant,reply) => { let _ = reply.send(browser.install_grant(w,proc_scope,grant)) }
+    BrowserGrantAvailable(session,reply) => { let _ = reply.send(browser.browser_grant_available(w,session)) }
+    BrowserGrantActivity(session,target,engine,url) => {
+      if engine == "chrome" { browser.chrome.note_use() }
+      let _ = browser.touch_browser_grants(w,session,target,engine,url)
+    }
     OpenLoginPage(ask,reply) => { let _ = reply.send(browser.chrome.login_page(w,proc_scope,ask)) }
-    SweepArchives | SweepLoginPages => ()
+    BrowserUserViewClosed(id) => browser.chrome.user_idle.remove(id)
+    SweepArchives | SweepLoginPages | SweepBrowserGrants => ()
     LoginScreens(workspace,reply) => { let _ = reply.send(browser.chrome.login_screens(w,workspace)) }
     CloseLoginScreen(target,workspace,reply) => { let _ = reply.send(browser.chrome.close_login_screen(w,target,workspace)) }
     HandleBrowser(raw, reply) => {
@@ -185,7 +214,9 @@ fn reject_browser_cmd(cmd : BrowserCmd) -> Unit {
     OpenChrome(_,reply) => { let _ = reply.send(Err(error)) }
     SigninTabFor(_,_,_,reply) => { let _ = reply.send(Err(error)) }
     CaptureBrowserState(_,_,_,reply) => { let _ = reply.send(Err(error)) }
-    SweepArchives | SweepLoginPages => ()
+    InstallBrowserGrant(_,reply) => { let _ = reply.send(Err(error)) }
+    BrowserGrantAvailable(_,reply) => { let _ = reply.send(false) }
+    SweepArchives | SweepLoginPages | SweepBrowserGrants | BrowserGrantActivity(_,_,_,_) | ChromeTargets(_,_) | BrowserUserViewClosed(_) => ()
     LoginScreens(_,reply) => { let _ = reply.send(Err(error)) }
     CloseLoginScreen(_,_,reply) => { let _ = reply.send(Err(error)) }
     OpenLoginPage(_,reply) | HandleBrowser(_,reply) | HandleSignIn(_,reply) => { let _ = reply.send(Err(error)) }

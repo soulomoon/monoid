@@ -138,6 +138,8 @@ pub struct ConfigFile {
   pub mut reloading : Bool
   pub mut reload_again : Bool
   pub mut write_seq : Int
+  pub mut latest_text : String
+  pub pending_writes : Array[Int]
   pub listeners : Array[(base_codec::Json) -> Unit]
 }
 
@@ -176,6 +178,8 @@ pub fn ConfigFile::open(
     reloading: false,
     reload_again: false,
     write_seq: 0,
+    latest_text: "",
+    pending_writes: [],
     listeners: [],
   }
   match cfg.reload_now() {
@@ -277,6 +281,15 @@ pub fn ConfigFile::reload_now(self : ConfigFile) -> Result[Unit, ConfigError] {
   self.take(now, text)
 }
 
+/// Current config value, propagating reload I/O or JSON errors instead of silently keeping stale state.
+pub fn ConfigFile::raw_checked(self : ConfigFile) -> Result[base_codec::Json, ConfigError] {
+  if self.watching || self.writing > 0 {
+    return Ok(self.value)
+  }
+  self.reload_now()?
+  Ok(self.value)
+}
+
 /// Current config value. When watched or writing, returns in-memory snapshot directly;
 /// otherwise checks disk stamp and reloads if changed.
 pub fn ConfigFile::raw(self : ConfigFile) -> base_codec::Json {
@@ -337,10 +350,10 @@ pub fn ConfigFile::matches_watch_name(self : ConfigFile, name : String) -> Bool 
   name == base || name.starts_with(base + ".")
 }
 
-/// Handle a `station_sys::FsChangeKind` event for this config's watched directory:
-/// - `Error` -> unwatch (falls back to stamp-on-read)
-/// - `Overflow` or matching `Rename`/`Change` -> debounced/coalesced reload (re-runs if another event arrived while reloading)
-pub fn ConfigFile::on_fs_event(self : ConfigFile, kind : station_sys::FsChangeKind, name : String) -> Bool {
+/// Non-blocking watch callback: performs ZERO synchronous disk I/O on the callback thread.
+/// Handles `Error` -> `unwatch()` and records `reload_again = true` when a matching change arrives,
+/// returning `true` when an off-thread reload should be scheduled (or deferred until `writing == 0`).
+pub fn ConfigFile::on_fs_event_defer(self : ConfigFile, kind : station_sys::FsChangeKind, name : String) -> Bool {
   if !self.watching {
     return false
   }
@@ -356,6 +369,33 @@ pub fn ConfigFile::on_fs_event(self : ConfigFile, kind : station_sys::FsChangeKi
       }
     }
   }
+  self.reload_again = true
+  self.writing == 0
+}
+
+/// Applies a `(stamp, text)` snapshot read off-thread (`apply_async_reload`): skips while a write is
+/// still in-flight (preserving `reload_again = true` so a reload runs once `writing == 0`).
+pub fn ConfigFile::apply_async_reload(self : ConfigFile, now : String, text : Option[String]) -> Result[Bool, ConfigError] {
+  if self.writing > 0 {
+    self.reload_again = true
+    return Ok(false)
+  }
+  self.reload_again = false
+  if now == self.seen {
+    return Ok(false)
+  }
+  let prev = self.seen
+  self.take(now, text)?
+  Ok(self.seen != prev)
+}
+
+/// Handle a `station_sys::FsChangeKind` event for this config's watched directory:
+/// - `Error` -> unwatch (falls back to stamp-on-read)
+/// - `Overflow` or matching `Rename`/`Change` -> debounced/coalesced reload (defers if `writing > 0`)
+pub fn ConfigFile::on_fs_event(self : ConfigFile, kind : station_sys::FsChangeKind, name : String) -> Bool {
+  if !self.on_fs_event_defer(kind, name) {
+    return false
+  }
   if self.reloading {
     self.reload_again = true
     return false
@@ -363,13 +403,15 @@ pub fn ConfigFile::on_fs_event(self : ConfigFile, kind : station_sys::FsChangeKi
   self.reloading = true
   let mut changed = false
   while true {
+    if self.writing > 0 {
+      self.reload_again = true
+      break
+    }
     self.reload_again = false
-    if self.writing == 0 {
-      let prev_seen = self.seen
-      let _ = self.reload_now()
-      if self.seen != prev_seen {
-        changed = true
-      }
+    let prev_seen = self.seen
+    let _ = self.reload_now()
+    if self.seen != prev_seen {
+      changed = true
     }
     if !self.reload_again || !self.watching {
       break
@@ -387,18 +429,25 @@ pub fn ConfigFile::try_update(
   self : ConfigFile,
   edit : (base_codec::Json) -> Result[base_codec::Json, String],
 ) -> Result[base_codec::Json, ConfigError] {
-  let disk_text = match self.read_text_or_none() {
-    Ok(t) => t
-    Err(e) => return Err(ConfigError::Io(e))
-  }
-  let cur = match disk_text {
-    None => base_codec::json_obj([])
-    Some(t) => match parse_json_text(self.path, t, self.i18n.lang, self.i18n.product, self.i18n.product.id) {
-      Ok(v) => match v {
-        base_codec::Json::Obj(_) => v
-        _ => return Err(ConfigError::CheckFailed("config.json must be a JSON object"))
+  let cur = if self.writing > 0 {
+    match self.invalid {
+      Some(inv) => return Err(ConfigError::InvalidJson(inv))
+      None => self.value
+    }
+  } else {
+    let disk_text = match self.read_text_or_none() {
+      Ok(t) => t
+      Err(e) => return Err(ConfigError::Io(e))
+    }
+    match disk_text {
+      None => base_codec::json_obj([])
+      Some(t) => match parse_json_text(self.path, t, self.i18n.lang, self.i18n.product, self.i18n.product.id) {
+        Ok(v) => match v {
+          base_codec::Json::Obj(_) => v
+          _ => return Err(ConfigError::CheckFailed("config.json must be a JSON object"))
+        }
+        Err(inv) => return Err(ConfigError::InvalidJson(inv))
       }
-      Err(inv) => return Err(ConfigError::InvalidJson(inv))
     }
   }
   let next = match edit(clone_json(cur)) {
@@ -411,6 +460,7 @@ pub fn ConfigFile::try_update(
   }
   let text = format_config_json(next)
   self.write_seq = self.write_seq + 1
+  let was_writing = self.writing
   self.writing = self.writing + 1
   let write_res = write_private(self.fs, self.path, text.to_bytes(), self.pid, self.write_seq)
   self.writing = self.writing - 1
@@ -423,7 +473,15 @@ pub fn ConfigFile::try_update(
   self.last_written_text = Some(text)
   self.edits = self.edits + 1
   self.asked = self.asked + 1
-  self.written_seq = self.asked
+  self.latest_text = text
+  if was_writing == 0 {
+    self.written_seq = self.asked
+  } else {
+    // An `update_soon` write is still in-flight: queue a follow-up write carrying the combined text
+    // so an older in-flight write landing after this synchronous `update` can never clobber it.
+    self.writing = self.writing + 1
+    self.pending_writes.push(self.asked)
+  }
   // Do NOT stamp the post-write disk state here (aligning with `station/src/ops/config.ts:176`):
   // another process may have written concurrently right after our rename. Leaving `seen`
   // invalidated ensures the next `reload_now()` / fs event reads disk and either recognizes
@@ -443,4 +501,91 @@ pub fn ConfigFile::update(
   self.try_update(fn(raw : base_codec::Json) -> Result[base_codec::Json, String] {
     Ok(edit(raw))
   })
+}
+
+/// Off-thread edit (`station/src/ops/config.ts` `updateSoon`): applies and validates the edit
+/// against `raw()` (zero disk I/O when watched or writing), notifies listeners immediately,
+/// and queues a coalesced atomic 0600 write to be executed by `flush_next_write()`.
+pub fn ConfigFile::try_update_soon(
+  self : ConfigFile,
+  edit : (base_codec::Json) -> Result[base_codec::Json, String],
+) -> Result[(Int, base_codec::Json), ConfigError] {
+  let cur = self.raw_checked()?
+  match self.invalid {
+    Some(inv) => return Err(ConfigError::InvalidJson(inv))
+    None => ()
+  }
+  let next = match edit(clone_json(cur)) {
+    Ok(v) => v
+    Err(err_msg) => return Err(ConfigError::CheckFailed(err_msg))
+  }
+  match (self.check)(next, self.data) {
+    Some(err_msg) => return Err(ConfigError::CheckFailed(err_msg))
+    None => ()
+  }
+  let text = format_config_json(next)
+  self.value = next
+  self.last_written_text = Some(text)
+  self.edits = self.edits + 1
+  self.asked = self.asked + 1
+  self.latest_text = text
+  self.writing = self.writing + 1
+  self.pending_writes.push(self.asked)
+  let _ = self.i18n.set_station_lang(language_field(self.value))
+  self.tell()
+  Ok((self.asked, next))
+}
+
+pub fn ConfigFile::update_soon(
+  self : ConfigFile,
+  edit : (base_codec::Json) -> base_codec::Json,
+) -> Result[(Int, base_codec::Json), ConfigError] {
+  self.try_update_soon(fn(raw : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(edit(raw))
+  })
+}
+
+/// Executes the next queued `update_soon` write (`station/src/ops/config.ts` `#write`),
+/// coalescing multiple edits taken before the write starts into one atomic 0600 write.
+pub fn ConfigFile::flush_next_write(self : ConfigFile) -> Option[(Int, Result[Unit, ConfigError])] {
+  if self.pending_writes.length() == 0 {
+    return None
+  }
+  let asked = self.pending_writes[0]
+  let rest : Array[Int] = []
+  for i in 1..<self.pending_writes.length() {
+    rest.push(self.pending_writes[i])
+  }
+  self.pending_writes.clear()
+  for x in rest {
+    self.pending_writes.push(x)
+  }
+  if self.written_seq >= asked {
+    if self.writing > 0 { self.writing = self.writing - 1 }
+    return Some((asked, Ok(())))
+  }
+  let up_to = self.asked
+  self.write_seq = self.write_seq + 1
+  let write_res = write_private(self.fs, self.path, self.latest_text.to_bytes(), self.pid, self.write_seq)
+  if self.writing > 0 { self.writing = self.writing - 1 }
+  match write_res {
+    Ok(_) => {
+      self.written_seq = up_to
+      self.seen = "written:" + self.write_seq.to_string()
+      Some((asked, Ok(())))
+    }
+    Err(e) => Some((asked, Err(ConfigError::Io(e))))
+  }
+}
+
+/// Flushes all pending `update_soon` writes (`station/src/ops/config.ts` `written()`).
+pub fn ConfigFile::flush_all_writes(self : ConfigFile) -> Array[(Int, Result[Unit, ConfigError])] {
+  let out : Array[(Int, Result[Unit, ConfigError])] = []
+  while self.pending_writes.length() > 0 {
+    match self.flush_next_write() {
+      Some(item) => out.push(item)
+      None => break
+    }
+  }
+  out
 }

@@ -60,6 +60,11 @@ export function shown(i: PlainItem): Omit<PlainItem, "fields"> {
   return rest;
 }
 
+/// Whether an item is open to the workspace (`listing.scope`, as a shared vault's `scope`): the Pion station gives it to a
+/// plugin's connect with no person asking, so only the workspace's owners and admins write, change or delete one.
+export const openToWorkspace = (i: PlainItem | null | undefined): boolean => (i?.listing as { scope?: unknown } | undefined)?.scope === "workspace";
+export const OPEN_REFUSED = "only the workspace's owners and admins write, change or delete an item open to the workspace";
+
 /// Whether `next` may follow `prev` (none: a new one) for `owner`; why not, or null.
 export function plainOk(prev: PlainItem | null, next: PlainItem, owner: string): string | null {
   if (next === null || typeof next !== "object" || !isStr(next.id, 64) || !/^i_[0-9A-Z]{26}$/.test(next.id)) return "an item is {id: i_<ULID>, …}";

@@ -525,3 +525,454 @@ test "independent board restored with size unavailable at board.drafts" {
   let _ = rt.run_ready()
   bp_must(bp_pref(core, "boardDrafts").contains("\"files\":{\"st1\":[\"f1\"]}"), "registration receipt kept")
 }
+
+test "board.drafts merge=true preserves concurrently added drafts and remove tombstones only listed IDs" {
+  let rt = effect::Runtime::new()
+  let st = CarryStation::new()
+  let core = bp_core(rt, st)
+  let ws = OPS_WS
+  let addr = ws + "/st1"
+  let r1 = bp_call(core, 1, "board.drafts", "{\"workspace\":\"" + ws + "\",\"merge\":true,\"drafts\":[{\"id\":\"d1\",\"title\":\"first\",\"station\":\"" + addr + "\"}]}")
+  bp_must(r1.contains("\"ok\""), "first merge add: " + r1)
+  let r2 = bp_call(core, 2, "board.drafts", "{\"workspace\":\"" + ws + "\",\"merge\":true,\"drafts\":[{\"id\":\"d2\",\"title\":\"second\",\"station\":\"" + addr + "\"}]}")
+  bp_must(r2.contains("\"ok\""), "second merge add: " + r2)
+  let live = core.board_held(ws).drafts
+  let mut has_d1 = false
+  let mut has_d2 = false
+  for d in live {
+    if d.id == "d1" && !d.gone { has_d1 = true }
+    if d.id == "d2" && !d.gone { has_d2 = true }
+  }
+  bp_must(has_d1 && has_d2, "both concurrent drafts remain live without tombstoning each other")
+  let r3 = bp_call(core, 3, "board.drafts", "{\"workspace\":\"" + ws + "\",\"merge\":true,\"drafts\":[],\"remove\":[\"d1\"]}")
+  bp_must(r3.contains("\"ok\""), "explicit remove: " + r3)
+  let after = core.board_held(ws).drafts
+  let mut d1_gone = false
+  let mut d2_live = false
+  for d in after {
+    if d.id == "d1" && d.gone { d1_gone = true }
+    if d.id == "d2" && !d.gone { d2_live = true }
+  }
+  bp_must(d1_gone && d2_live, "only explicitly removed draft is tombstoned")
+}
+
+test "terminal view_words measures 4096 limit in UTF-16 code units, accepting long non-ASCII cwd" {
+  let sb = StringBuilder::new()
+  for _ in 0..<1413 {
+    sb.write_string("汉")
+  }
+  let long_cjk = sb.to_string()
+  bp_must(long_cjk.length() > 4096 && views::utf16_len(long_cjk) == 1413, "CJK path exceeds 4096 UTF-8 bytes but fits 4096 UTF-16 units")
+  let params = base_codec::json_obj([("cwd", base_codec::json_str(long_cjk))])
+  bp_must(view_words(params, "cwd") == Some(long_cjk), "long non-ASCII cwd accepted")
+  let too_long = StringBuilder::new()
+  for _ in 0..<4097 {
+    too_long.write_string("a")
+  }
+  let over = base_codec::json_obj([("cwd", base_codec::json_str(too_long.to_string()))])
+  bp_must(view_words(over, "cwd").is_none(), "4097 UTF-16 units rejected")
+}
+
+test "composer: transient SQLite read error is not cached as empty draft and edit does not overwrite disk row" {
+  let rt = effect::Runtime::new()
+  let fail_read = [false]
+  let saved_row : Array[Option[String]] = [Some("{\"text\":\"keep me\",\"files\":[{\"id\":\"f1\",\"name\":\"old.txt\",\"size\":5,\"status\":\"ready\"}],\"quotes\":[]}")]
+  let sh = shell::Shell::stood_in(rt, fn(_id, _op, _args, _bytes) {}, fn(op : String, args : base_codec::Json) -> shell::AskResult {
+    if op == "sql.open" {
+      return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+    }
+    if op == "sql.run" {
+      match base_codec::json_get(args, "params") {
+        Some(base_codec::Json::Arr(ps)) if ps.length() == 3 => match ps[2] {
+          base_codec::Json::Str(v) => saved_row[0] = Some(v)
+          _ => ()
+        }
+        _ => ()
+      }
+    }
+    if op == "sql.all" {
+      let sql = match base_codec::json_get(args, "sql") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+      if sql.contains("FROM draft") {
+        if fail_read[0] {
+          return shell::AskResult::Err(shell::ShellError::{ message: "database is locked" })
+        }
+        match saved_row[0] {
+          Some(raw) => return shell::AskResult::Ok(base_codec::json_arr([base_codec::json_arr([base_codec::json_str("ws/st1"), base_codec::json_str("c1"), base_codec::json_str(raw)])]))
+          None => return shell::AskResult::Ok(base_codec::json_arr([]))
+        }
+      }
+      return shell::AskResult::Ok(base_codec::json_arr([]))
+    }
+    shell::AskResult::Ok(base_codec::json_obj([("changes", base_codec::json_int(1))]))
+  }, fn(n : Int) -> Bytes { Bytes::new(n) })
+  let db = match sql::Sql::open(sh, "account-test") { sql::SqlResult::Ok(d) => d; sql::SqlResult::Err(e) => panic(e.message) }
+  let cm = ComposerManager::new(db)
+  fail_read[0] = true
+  let during_err = cm.state_for("ws/st1:c1")
+  bp_must(during_err.text == "", "transient error returns empty view without crashing")
+  bp_must(cm.states.get("ws/st1:c1").is_none(), "transient SQL read error must NOT cache empty draft")
+  // An edit arriving while the cold read failed must NOT overwrite the untouched on-disk row.
+  let _ = cm.text("ws/st1:c1", "new input")
+  fail_read[0] = false
+  let recovered = cm.state_for("ws/st1:c1")
+  bp_must(recovered.text == "keep me" && recovered.files.length() == 1, "after DB recovers, original saved draft and attachments load intact: " + saved_row[0].unwrap_or(""))
+}
+
+test "board.drafts refuses non_durable fallback database and read-only database with sql_error" {
+  let rt = effect::Runtime::new()
+  let st = CarryStation::new()
+  let core = bp_core(rt, st)
+  let ws = OPS_WS
+  let addr = ws + "/st1"
+  core.db.set_non_durable(true)
+  let r = bp_call(core, 1, "board.drafts", "{\"workspace\":\"" + ws + "\",\"merge\":true,\"drafts\":[{\"id\":\"d1\",\"title\":\"first\",\"station\":\"" + addr + "\"}]}")
+  bp_must(r.contains("sql_error") && !r.contains("\"ok\""), "non_durable board.drafts must fail with sql_error: " + r)
+  core.db.set_non_durable(false)
+  core.db.set_read_only(true)
+  let r_ro = bp_call(core, 2, "board.drafts", "{\"workspace\":\"" + ws + "\",\"merge\":true,\"drafts\":[{\"id\":\"d1\",\"title\":\"first\",\"station\":\"" + addr + "\"}]}")
+  bp_must(r_ro.contains("sql_error") && !r_ro.contains("\"ok\""), "read_only board.drafts must fail with sql_error: " + r_ro)
+}
+
+test "composer: cold read error on aliased draft and wire composer.append return sql_error without overwriting disk row" {
+  let rt = effect::Runtime::new()
+  let fail_read = [false]
+  let saved_row : Array[Option[String]] = [Some("{\"text\":\"keep me\",\"files\":[{\"id\":\"f1\",\"name\":\"old.txt\",\"size\":5,\"status\":\"ready\"}],\"quotes\":[]}")]
+  let sh = shell::Shell::stood_in(rt, fn(_id, _op, _args, _bytes) {}, fn(op : String, args : base_codec::Json) -> shell::AskResult {
+    if op == "sql.open" {
+      return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+    }
+    if op == "sql.run" {
+      match base_codec::json_get(args, "params") {
+        Some(base_codec::Json::Arr(ps)) if ps.length() == 3 => match ps[2] {
+          base_codec::Json::Str(v) => saved_row[0] = Some(v)
+          _ => ()
+        }
+        _ => ()
+      }
+    }
+    if op == "sql.all" {
+      let sql = match base_codec::json_get(args, "sql") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+      if sql.contains("FROM draft") {
+        if fail_read[0] {
+          return shell::AskResult::Err(shell::ShellError::{ message: "database is locked" })
+        }
+        match saved_row[0] {
+          Some(raw) => return shell::AskResult::Ok(base_codec::json_arr([base_codec::json_arr([base_codec::json_str("ws/st1"), base_codec::json_str("orig"), base_codec::json_str(raw)])]))
+          None => return shell::AskResult::Ok(base_codec::json_arr([]))
+        }
+      }
+      return shell::AskResult::Ok(base_codec::json_arr([]))
+    }
+    shell::AskResult::Ok(base_codec::json_obj([("changes", base_codec::json_int(1))]))
+  }, fn(n : Int) -> Bytes { Bytes::new(n) })
+  let db = match sql::Sql::open(sh, "account-test") { sql::SqlResult::Ok(d) => d; sql::SqlResult::Err(e) => panic(e.message) }
+  let cm = ComposerManager::new(db)
+  cm.resolve_alias = fn(st : String, sess : String) -> Option[(String, String)] {
+    if st == "ws/st1" && (sess == "orig" || sess == "made") { Some(("orig", "made")) } else { None }
+  }
+  fail_read[0] = true
+  bp_must(cm.text("ws/st1:made", "new input").is_none(), "aliased cold read error must refuse text mutation")
+  fail_read[0] = false
+  let recovered = cm.state_for("ws/st1:made")
+  bp_must(recovered.text == "keep me" && recovered.files.length() == 1, "aliased draft + attachment preserved: " + saved_row[0].unwrap_or(""))
+  // Wire composer.append, composer.take, composer.carry, draft.put, and composer.quote under read failure must return sql_error and leave cached/disk state intact.
+  let core = bp_core(rt, CarryStation::new())
+  core.composers.switch_db(db)
+  fail_read[0] = true
+  let reply = bp_call(core, 15, "composer.append", "{\"key\":\"ws/st1:orig\",\"words\":\"extra\"}")
+  bp_must(reply.contains("sql_error") && !reply.contains("\"ok\""), "wire composer.append on cold read error must fail with sql_error: " + reply)
+  // 1. composer.take on failed read must fail with sql_error instead of dropping attachments.
+  let bad_take = bp_call(core, 16, "composer.take", "{\"key\":\"ws/st1:orig\",\"text\":\"override\"}")
+  bp_must(bad_take.contains("sql_error") && !bad_take.contains("\"ok\""), "wire composer.take on cold read error must fail with sql_error: " + bad_take)
+  // 2. composer.carry on failed source read with cached destination must fail with sql_error.
+  core.composers.states.set("ws/st1:dest", core.composers.state_from_draft(base_codec::json_null()))
+  let bad_carry = bp_call(core, 17, "composer.carry", "{\"key\":\"ws/st1:orig\",\"to\":\"ws/st1:dest\"}")
+  bp_must(bad_carry.contains("sql_error") && !bad_carry.contains("\"ok\""), "wire composer.carry on failed source read must fail with sql_error: " + bad_carry)
+  bp_must(core.composers.state_for("ws/st1:dest").text == "", "destination stays empty after failed carry")
+  // 3. draft.put on failed read must not overwrite omitted recallEdits on disk.
+  saved_row[0] = Some("{\"text\":\"old words\",\"recallEdits\":{\"s:3\":\"edited words\"}}")
+  let bad_put = bp_call(core, 18, "draft.put", "{\"key\":\"" + OPS_WS + "/st1:orig\",\"value\":{\"text\":\"new words\"}}")
+  bp_must(bad_put.contains("sql_error") && !bad_put.contains("\"ok\""), "wire draft.put on cold read error must fail with sql_error: " + bad_put)
+  bp_must(saved_row[0].unwrap_or("").contains("edited words"), "disk recallEdits preserved after failed draft.put: " + saved_row[0].unwrap_or(""))
+  // 4. composer.quote on failed alias read must return sql_error and leave cached primary state untouched.
+  fail_read[0] = false
+  let warm = core.composers.state_for("ws/st1:orig")
+  bp_must(warm.quotes.length() == 0, "warmed primary starts with 0 quotes")
+  core.composers.resolve_alias = fn(_st : String, _sess : String) -> Option[(String, String)] { Some(("orig", "made")) }
+  fail_read[0] = true
+  let bad_quote = bp_call(core, 19, "composer.quote", "{\"key\":\"ws/st1:orig\",\"quote\":{},\"id\":\"q-1\"}")
+  bp_must(bad_quote.contains("sql_error") && !bad_quote.contains("\"ok\""), "wire composer.quote on alias read error must fail with sql_error: " + bad_quote)
+  bp_must(warm.quotes.length() == 0, "warmed primary quotes must stay 0 after refused quote")
+}
+
+test "board.drafts rejects remove:null with invalid_params without deleting existing drafts" {
+  let rt = effect::Runtime::new()
+  let st = CarryStation::new()
+  let core = bp_core(rt, st)
+  let ws = OPS_WS
+  let addr = ws + "/st1"
+  let r1 = bp_call(core, 1, "board.drafts", "{\"workspace\":\"" + ws + "\",\"merge\":true,\"drafts\":[{\"id\":\"d1\",\"title\":\"first\",\"station\":\"" + addr + "\"}]}")
+  bp_must(r1.contains("\"ok\""), "initial add ok: " + r1)
+  let r2 = bp_call(core, 2, "board.drafts", "{\"workspace\":\"" + ws + "\",\"drafts\":[],\"remove\":null}")
+  bp_must(r2.contains("invalid_params"), "remove:null rejected: " + r2)
+  let saved = bp_pref(core, "boardDrafts")
+  bp_must(saved.contains("\"d1\"") && !saved.contains("\"gone\":true"), "existing draft d1 preserved: " + saved)
+}
+
+test "composer R5: station reconnect, failed alias consolidation, shareIn.open, composer.retry, and draft.get fail closed on SQL error" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let core = ops_core(rt, sim, HeldStation::new())
+  dt_put_workspace(core)
+  let st = OPS_WS + "/st1"
+  core.set_choose_host(fn(s : String) -> Bool { s == st }, fn() -> Int64 { rt.now() })
+  // 1. Station reconnect with unreadable alias retains pending draft on disk (no DELETE).
+  let raw = "{\"text\":\"keep this\",\"waiting\":[{\"id\":\"f1\",\"name\":\"keep.txt\",\"size\":5}]}"
+  let _ = store::put_draft(core.db, st, "new:p1", raw)
+  let key = st + ":new:p1"
+  let warm = core.composers.state_for(key)
+  bp_must(warm.text == "keep this" && warm.files.length() == 1 && warm.files[0].waits, "reconnect fixture")
+  core.composers.resolve_alias = fn(_, _) { Some(("new:p1", "made")) }
+  sim.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  sim.ran.clear()
+  core.note_station_link(st, ConnectionState::Connected)
+  bp_must(!sim.ran.contains(store::sql_draft_delete()), "reconnect must not issue DELETE on unreadable alias")
+  sim.fail_sql_contains = ""
+  let after = match store::get_draft(core.db, st, "new:p1") { sql::SqlResult::Ok(Some(r)) => r.json; _ => "" }
+  bp_must(after == raw, "pending draft row preserved after reconnect: " + after)
+  // 2. Failed alias consolidation TX refuses composer.append with sql_error.
+  let core2 = ops_core(rt, sim, HeldStation::new())
+  dt_put_workspace(core2)
+  let _ = store::put_draft(core2.db, st, "made2", "{\"text\":\"old words\"}")
+  core2.composers.resolve_alias = fn(_, _) { Some(("new:p2", "made2")) }
+  sim.fail_sql_contains = "INSERT OR REPLACE INTO draft"
+  let bad_append = bp_call(core2, 1, "composer.append", "{\"key\":\"" + st + ":new:p2\",\"words\":\"new line\"}")
+  sim.fail_sql_contains = ""
+  bp_must(bad_append.contains("sql_error") && !bad_append.contains("\"ok\""), "failed consolidation must reject append: " + bad_append)
+  // 3. shareIn.open surfaces sql_error when draft read fails.
+  core2.composers.resolve_alias = fn(_, _) { None }
+  let share_params = "{\"scope\":\"" + OPS_WS + "\",\"source\":\"shared words\",\"station\":\"" + st + "\"}"
+  sim.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  let bad_share = bp_call(core2, 3, "shareIn.open", share_params)
+  sim.fail_sql_contains = ""
+  bp_must(bad_share.contains("sql_error") && !bad_share.contains("\"ok\""), "shareIn.open must reject on read error: " + bad_share)
+  // 4. draft.get surfaces sql_error on read failure rather than returning empty draft.
+  let _ = store::put_draft(core2.db, st, "c1", "{\"text\":\"kept words\"}")
+  sim.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  let bad_get = bp_call(core2, 4, "draft.get", "{\"key\":\"" + st + ":c1\"}")
+  sim.fail_sql_contains = ""
+  bp_must(bad_get.contains("sql_error") && !bad_get.contains("\"ok\""), "draft.get must reject on read error: " + bad_get)
+  let ok_get = bp_call(core2, 5, "draft.get", "{\"key\":\"" + st + ":c1\"}")
+  bp_must(ok_get.contains("kept words"), "draft.get recovers cleanly: " + ok_get)
+  // 5. composer.retry surfaces sql_error on unreadable alias instead of silent ok.
+  core2.composers.resolve_alias = fn(_, _) { Some(("c1", "made_retry")) }
+  sim.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  let bad_retry = bp_call(core2, 6, "composer.retry", "{\"key\":\"" + st + ":c1\",\"id\":\"f1\"}")
+  sim.fail_sql_contains = ""
+  bp_must(bad_retry.contains("sql_error") && !bad_retry.contains("\"ok\""), "composer.retry must reject on read error: " + bad_retry)
+}
+
+test "C-P1-5 alias read failure with warm primary preserves composer and draft subscriptions" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let kept = KeptSim::new(rt)
+  let net = B6CmNet::new()
+  let (core, st, _, _) = b6e1a_cm_open(rt, sim, kept, net, "alias-warm-read-err")
+  let _ = store::put_draft(core.db, st, "new:pend-1", "{\"text\":\"typed while pending\",\"quotes\":[],\"files\":[]}")
+  let _ = store::put_draft(core.db, st, "c-made-1", "{\"text\":\"older canonical\",\"quotes\":[],\"files\":[]}")
+  let _ = b6e1a_cm_wire(core, "{\"id\":10,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + st + ":new:pend-1\"}}")
+  let _ = b6e1a_cm_wire(core, "{\"id\":11,\"call\":\"composer.text\",\"params\":{\"key\":\"" + st + ":new:pend-1\",\"text\":\"fresh pending edit\"}}")
+  core.composers.resolve_alias = fn(s : String, k : String) -> Option[(String, String)] {
+    if s == st && k == "new:pend-1" { Some(("new:pend-1", "c-made-1")) } else { None }
+  }
+  // 1. Alias SELECT failure: read-only composer & draft subscriptions keep warm text while explicit draft.get fails closed.
+  sim.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  let sub_fail = b6e1a_cm_wire(core, "{\"id\":12,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + st + ":new:pend-1\"}}")
+  let draft_fail = b6e1a_cm_wire(core, "{\"id\":13,\"subscribe\":{\"topic\":\"draft\",\"station\":\"" + st + "\",\"chat\":\"new:pend-1\"}}")
+  let explicit_get = bp_call(core, 14, "draft.get", "{\"key\":\"" + st + ":new:pend-1\"}")
+  sim.fail_sql_contains = ""
+  bp_must(sub_fail.contains("fresh pending edit"), "composer sub must keep warm primary on alias SELECT error: " + sub_fail)
+  bp_must(draft_fail.contains("fresh pending edit"), "draft sub must keep warm primary on alias SELECT error: " + draft_fail)
+  bp_must(explicit_get.contains("sql_error") && !explicit_get.contains("\"ok\""), "draft.get must still fail closed: " + explicit_get)
+  // 2. Consolidation INSERT failure: composer and draft subscriptions both expose the uncommitted text consistently.
+  sim.fail_sql_contains = "INSERT OR REPLACE INTO draft"
+  let sub_ins = b6e1a_cm_wire(core, "{\"id\":15,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + st + ":new:pend-1\"}}")
+  let draft_ins = b6e1a_cm_wire(core, "{\"id\":16,\"subscribe\":{\"topic\":\"draft\",\"station\":\"" + st + "\",\"chat\":\"new:pend-1\"}}")
+  sim.fail_sql_contains = ""
+  bp_must(sub_ins.contains("fresh pending edit") && draft_ins.contains("fresh pending edit"), "composer=" + sub_ins + " draft=" + draft_ins)
+  // 3. After DB recovers, appending to displayed text preserves the warm edit instead of overwriting with "!".
+  let snap = match base_codec::json_parse(sub_fail) {
+    base_codec::JsonParseResult::Ok(j) => base_codec::json_get(j, "value").unwrap_or(base_codec::json_null())
+    _ => panic("invalid composer subscription json")
+  }
+  let displayed = proto_str(snap, "text").unwrap_or("")
+  let reply = bp_call(core, 17, "composer.text", "{\"key\":\"" + st + ":new:pend-1\",\"text\":\"" + displayed + "!\"}")
+  let persisted = match store::get_draft(core.db, st, "new:pend-1") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => "<missing>"
+  }
+  bp_must(reply.contains("\"ok\"") && persisted.contains("fresh pending edit!"), "displayed=" + displayed + " reply=" + reply + " persisted=" + persisted)
+}
+
+test "C-P1-5 cold composer and draft subscriptions wait on SQLite read error instead of emitting fabricated blank" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let (core, st, _, _) = b6e1a_cm_open(rt, sim, KeptSim::new(rt), B6CmNet::new(), "cold-unreadable-draft")
+  let _ = store::put_draft(core.db, st, "c1", "{\"text\":\"kept words\"}")
+  let key = st + ":c1"
+  // 1. Cold key with SELECT failure: composer and draft subscriptions emit waiting, never a fabricated blank value.
+  sim.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  let cold_comp = b6e1a_cm_wire(core, "{\"id\":10,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + key + "\"}}")
+  let cold_draft = b6e1a_cm_wire(core, "{\"id\":11,\"subscribe\":{\"topic\":\"draft\",\"station\":\"" + st + "\",\"chat\":\"c1\"}}")
+  sim.fail_sql_contains = ""
+  bp_must(cold_comp.contains("\"waiting\":true") && !cold_comp.contains("\"value\""), "cold unreadable composer must wait: " + cold_comp)
+  bp_must(cold_draft.contains("\"waiting\":true") && !cold_draft.contains("\"value\""), "cold unreadable draft must wait: " + cold_draft)
+  // 2. Without resubscribing, a blind composer.text("!") after DB recovery must NOT overwrite "kept words";
+  //    core rejects it and pushes "kept words" to the existing mounted subscription.
+  let blind_reply = bp_call(core, 12, "composer.text", "{\"key\":\"" + key + "\",\"text\":\"!\"}")
+  let still_kept = match store::get_draft(core.db, st, "c1") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => "<missing>"
+  }
+  bp_must(!blind_reply.contains("\"ok\"") && still_kept.contains("kept words"), "blind overwrite after Waiting must be rejected: reply=" + blind_reply + " disk=" + still_kept)
+  // 2b. Without resubscribing, a blind composer.take after DB recovery must NOT take/delete unseen "kept words".
+  let rt_take = effect::Runtime::new()
+  let sim_take = SimAccountDb::new(rt_take)
+  let (core_take, st_take, _, _) = b6e1a_cm_open(rt_take, sim_take, KeptSim::new(rt_take), B6CmNet::new(), "blind-take-after-wait")
+  let _ = store::put_draft(core_take.db, st_take, "c-take", "{\"text\":\"kept words\"}")
+  let key_take = st_take + ":c-take"
+  sim_take.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  let wait_take = b6e1a_cm_wire(core_take, "{\"id\":30,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + key_take + "\"}}")
+  bp_must(wait_take.contains("\"waiting\":true") && !wait_take.contains("\"value\""), wait_take)
+  sim_take.fail_sql_contains = ""
+  let taken_reply = bp_call(core_take, 31, "composer.take", "{\"key\":\"" + key_take + "\"}")
+  let kept_after_take = match store::get_draft(core_take.db, st_take, "c-take") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => "<missing>"
+  }
+  bp_must(!taken_reply.contains("kept words") && kept_after_take.contains("kept words"), "blind take must be refused: take=" + taken_reply + " disk=" + kept_after_take)
+  // 2c. Recalled composer.take with explicit text while unseen draft has attachment must NOT sweep/delete prior.png.
+  let rt_rec = effect::Runtime::new()
+  let sim_rec = SimAccountDb::new(rt_rec)
+  let (core_rec, st_rec, _, _) = b6e1a_cm_open(rt_rec, sim_rec, KeptSim::new(rt_rec), B6CmNet::new(), "recall-take-after-wait")
+  let _ = store::put_draft(core_rec.db, st_rec, "c-rec", "{\"text\":\"kept words\",\"files\":[{\"id\":\"f1\",\"name\":\"prior.png\",\"size\":12,\"done\":true}]}")
+  let key_rec = st_rec + ":c-rec"
+  sim_rec.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  let wait_rec = b6e1a_cm_wire(core_rec, "{\"id\":32,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + key_rec + "\"}}")
+  bp_must(wait_rec.contains("\"waiting\":true") && !wait_rec.contains("\"value\""), wait_rec)
+  sim_rec.fail_sql_contains = ""
+  let rec_reply = bp_call(core_rec, 33, "composer.take", "{\"key\":\"" + key_rec + "\",\"text\":\"recalled history\"}")
+  let kept_after_rec = match store::get_draft(core_rec.db, st_rec, "c-rec") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => "<missing>"
+  }
+  bp_must(!rec_reply.contains("prior.png") && kept_after_rec.contains("prior.png"), "recall take during unseen wait must not strip disk attachment: reply=" + rec_reply + " disk=" + kept_after_rec)
+  // 3. Second subscriber recovering after a cold Waiting wakes up the original Waiting subscriber too.
+  let rt2 = effect::Runtime::new()
+  let sim2 = SimAccountDb::new(rt2)
+  let (core2, st2, _, _) = b6e1a_cm_open(rt2, sim2, KeptSim::new(rt2), B6CmNet::new(), "second-sub-wakes-first")
+  let _ = store::put_draft(core2.db, st2, "c2", "{\"text\":\"kept words\"}")
+  let key2 = st2 + ":c2"
+  sim2.fail_sql_contains = "SELECT station, chat, json FROM draft"
+  let sub_a = b6e1a_cm_wire(core2, "{\"id\":20,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + key2 + "\"}}")
+  bp_must(sub_a.contains("\"waiting\":true") && !sub_a.contains("\"value\""), "sub_a must wait: " + sub_a)
+  sim2.fail_sql_contains = ""
+  let sub_b = b6e1a_cm_wire(core2, "{\"id\":21,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + key2 + "\"}}")
+  let mut pushed = ""
+  for ev in core2.pending_wire_events {
+    pushed += ev.json
+  }
+  bp_must(sub_b.contains("\"id\":21") && sub_b.contains("kept words"), "sub_b must receive kept words: " + sub_b)
+  bp_must(pushed.contains("\"id\":20") && pushed.contains("kept words"), "second subscriber recovery must wake first subscriber id 20: " + pushed)
+  // 4. Read-only draft.get also recovers cleanly and pushes "kept words" to mounted subscriptions.
+  let ok_comp = b6e1a_cm_wire(core, "{\"id\":13,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + key + "\"}}")
+  let ok_draft = b6e1a_cm_wire(core, "{\"id\":14,\"subscribe\":{\"topic\":\"draft\",\"station\":\"" + st + "\",\"chat\":\"c1\"}}")
+  bp_must(ok_comp.contains("kept words") && ok_draft.contains("kept words"), "recovered subs must show kept words: " + ok_comp + " / " + ok_draft)
+  // 4. A genuinely absent draft still emits empty value and allows normal typing.
+  let fresh_key = st + ":never-existed"
+  let fresh_sub = b6e1a_cm_wire(core, "{\"id\":15,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + fresh_key + "\"}}")
+  bp_must(fresh_sub.contains("\"value\"") && fresh_sub.contains("\"text\":\"\""), "missing draft still emits empty value: " + fresh_sub)
+  let typed = bp_call(core, 16, "composer.text", "{\"key\":\"" + fresh_key + "\",\"text\":\"hello\"}")
+  bp_must(typed.contains("\"ok\""), "typing into genuinely missing draft still succeeds: " + typed)
+}
+
+test "R2-F2: shareIn.open returns storage error when DB is non-durable, read-only, or SQLite write fails" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let (core, st, _, _) = b6e1a_cm_open(rt, sim, KeptSim::new(rt), B6CmNet::new(), "share-in-persist")
+  let share_params = "{\"scope\":\"" + CH_WS + "\",\"source\":\"shared note https://example.org/doc\",\"station\":\"" + st + "\"}"
+  // 1. Non-durable temporary DB must fail with code "storage" instead of returning Ok and closing share sheet.
+  core.db.set_non_durable(true)
+  let r_nd = bp_call(core, 41, "shareIn.open", share_params)
+  core.db.set_non_durable(false)
+  bp_must(r_nd.contains("\"code\":\"storage\"") && !r_nd.contains("\"ok\""), "non-durable DB must reject shareIn.open with storage: " + r_nd)
+  // 2. Read-only DB must fail with code "storage".
+  core.db.set_read_only(true)
+  let r_ro = bp_call(core, 42, "shareIn.open", share_params)
+  core.db.set_read_only(false)
+  bp_must(r_ro.contains("\"code\":\"storage\"") && !r_ro.contains("\"ok\""), "read-only DB must reject shareIn.open with storage: " + r_ro)
+  // 3. SQLite INSERT failure must fail with code "storage" rather than silently succeeding.
+  sim.fail_sql_contains = "INSERT OR REPLACE INTO draft"
+  let r_err = bp_call(core, 43, "shareIn.open", share_params)
+  sim.fail_sql_contains = ""
+  bp_must(r_err.contains("\"code\":\"storage\"") && !r_err.contains("\"ok\""), "draft write failure must reject shareIn.open with storage: " + r_err)
+  // 4. Retry once DB is healthy succeeds and persists the draft on disk.
+  let r_ok = bp_call(core, 44, "shareIn.open", share_params)
+  bp_must(r_ok.contains("\"ok\""), "shareIn.open succeeds when DB is writable: " + r_ok)
+  let saved = match store::get_draft(core.db, CH_WS, "new") {
+    sql::SqlResult::Ok(Some(row)) => row.json
+    _ => ""
+  }
+  bp_must(saved.contains("shared note") && saved.contains("https://example.org/doc"), "persisted draft missing shared content: " + saved)
+}
+
+test "R2-E4 + R2-E5: main chat timeline resolves Slack mine identity and expands <@U...> mentions with memo invalidation" {
+  let rt = effect::Runtime::new()
+  let core = ch_core(rt, ChStation::new())
+  let st = ch_st("st1")
+  core.viewer_marks = views::ViewerMarks::{ ..core.viewer_marks, me: "lin@example.com" }
+  let overview_json =
+  "{\"viewer\":{\"via\":\"local\"},\"processes\":[],\"counts\":{\"sessions\":1,\"running\":0,\"warm\":0}," +
+  "\"slackUsers\":[\"U0VIEWER\"],\"slackTeams\":[],\"logins\":[]," +
+  "\"connects\":[{\"id\":\"conn-sl\",\"name\":\"HelperBot\",\"kind\":\"slack\",\"enabled\":true,\"mode\":\"multi-session\",\"requireMention\":true,\"bind\":{\"runtime\":\"claude\"},\"slack\":{\"appToken\":\"\",\"botToken\":\"\"},\"connection\":{\"state\":\"connected\",\"botUserId\":\"U0BOT99\"},\"sessions\":1,\"session\":null}]}"
+  ch_overview(core, "st1", overview_json)
+  let _ = core.db.run(
+    "INSERT OR REPLACE INTO workspace (id, json) VALUES (?, ?)",
+    params=[
+      base_codec::json_str(CH_WS),
+      base_codec::json_str("{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"stations\":[{\"id\":\"st1\",\"name\":\"S1\"}],\"members\":[{\"id\":\"U0MEM77\",\"email\":\"carol@example.com\",\"name\":\"Carol\"}]}"),
+    ],
+  )
+  sc_put_chat(core, st, "c-sl", 1.0, "s-sl", "{\"id\":\"c-sl\",\"thread\":4,\"session\":\"s-sl\",\"title\":\"Slack Chat\",\"agents\":[{\"key\":\"s-sl\",\"connect\":\"conn-sl\",\"runtime\":\"claude\"}]}")
+  let _ = core.db.run("INSERT OR REPLACE INTO entry (station, thread, n, json) VALUES (?, ?, ?, ?)", params=[base_codec::json_str(st), base_codec::json_int(4), base_codec::json_int(1), base_codec::json_str("{\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"U0VIEWER\",\"authorName\":\"Lin\",\"text\":\"hi <@U0BOT99> and <@U0OTHER>\",\"at\":1800000001000}")])
+  let _ = core.db.run("INSERT OR REPLACE INTO entry (station, thread, n, json) VALUES (?, ?, ?, ?)", params=[base_codec::json_str(st), base_codec::json_int(4), base_codec::json_int(2), base_codec::json_str("{\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"U0BOB22\",\"authorName\":\"Bob\",\"text\":\"ping <@U0VIEWER>\",\"at\":1800000002000}")])
+  let _ = core.db.run("INSERT OR REPLACE INTO entry (station, thread, n, json) VALUES (?, ?, ?, ?)", params=[base_codec::json_str(st), base_codec::json_int(4), base_codec::json_int(3), base_codec::json_str("{\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"s-sl\",\"text\":\"noted <@U0BOT99>\",\"at\":1800000003000}")])
+  let _ = core.db.run("INSERT OR REPLACE INTO entry (station, thread, n, json) VALUES (?, ?, ?, ?)", params=[base_codec::json_str(st), base_codec::json_int(4), base_codec::json_int(4), base_codec::json_str("{\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"u-alice\",\"authorName\":\"Lin\",\"text\":\"by sub\",\"at\":1800000004000}")])
+
+  let v1 = ch_topic(core, 51, "{\"topic\":\"chat\",\"station\":\"" + st + "\",\"thread\":4}")
+  let msgs1 = present::cj_arr(v1, "messages")
+  bp_must(msgs1.length() == 4, "expected 4 messages, got: " + base_codec::json_stringify(v1))
+  // R2-E4: U0VIEWER (via overview.slackUsers) and u-alice (via me.id/sub) are mine=true; U0BOB22 is mine=false.
+  bp_must(present::cj_bool(msgs1[0], "mine") == Some(true), "viewer Slack user must be mine=true: " + base_codec::json_stringify(msgs1[0]))
+  bp_must(present::cj_bool(msgs1[1], "mine") == Some(false), "other Slack user must be mine=false: " + base_codec::json_stringify(msgs1[1]))
+  bp_must(present::cj_bool(msgs1[3], "mine") == Some(true), "viewer sub/id must be mine=true: " + base_codec::json_stringify(msgs1[3]))
+  // R2-E5: <@U...> expanded in both person and agent main timeline messages (and words/md).
+  let t0 = present::cj_string(msgs1[0], "text").unwrap_or("")
+  let t2 = present::cj_string(msgs1[2], "text").unwrap_or("")
+  bp_must(t0 == "hi @HelperBot and @U0OTHER", "person mention expansion mismatch: " + t0)
+  bp_must(t2 == "noted @HelperBot", "agent mention expansion mismatch: " + t2)
+  bp_must(base_codec::json_stringify(present::cj_at(msgs1[0], "words")).contains("@HelperBot"), "person words must reflect expanded mentions")
+  bp_must(base_codec::json_stringify(present::cj_at(msgs1[2], "md")) == "[[\"p\",[[0,16]]]]", "agent md span must match expanded length 16: " + base_codec::json_stringify(present::cj_at(msgs1[2], "md")))
+
+  // Memo invalidation: once HelperBot is renamed in overview connects, re-reading chat topic must update cached text & md.
+  let overview_json2 =
+  "{\"viewer\":{\"via\":\"local\"},\"processes\":[],\"counts\":{\"sessions\":1,\"running\":0,\"warm\":0}," +
+  "\"slackUsers\":[\"U0VIEWER\"],\"slackTeams\":[],\"logins\":[]," +
+  "\"connects\":[{\"id\":\"conn-sl\",\"name\":\"RenamedBot\",\"kind\":\"slack\",\"enabled\":true,\"mode\":\"multi-session\",\"requireMention\":true,\"bind\":{\"runtime\":\"claude\"},\"slack\":{\"appToken\":\"\",\"botToken\":\"\"},\"connection\":{\"state\":\"connected\",\"botUserId\":\"U0BOT99\"},\"sessions\":1,\"session\":null}]}"
+  ch_overview(core, "st1", overview_json2)
+  let v2 = ch_topic(core, 52, "{\"topic\":\"chat\",\"station\":\"" + st + "\",\"thread\":4}")
+  let msgs2 = present::cj_arr(v2, "messages")
+  bp_must(present::cj_string(msgs2[0], "text").unwrap_or("") == "hi @RenamedBot and @U0OTHER", "memo must invalidate person message on updated bot name: " + base_codec::json_stringify(msgs2[0]))
+  bp_must(present::cj_string(msgs2[2], "text").unwrap_or("") == "noted @RenamedBot", "memo must invalidate agent message on updated bot name: " + base_codec::json_stringify(msgs2[2]))
+  bp_must(base_codec::json_stringify(present::cj_at(msgs2[2], "md")) == "[[\"p\",[[0,17]]]]", "agent md span must recompute to length 17 after memo invalidation: " + base_codec::json_stringify(present::cj_at(msgs2[2], "md")))
+}

@@ -1,0 +1,349 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "station_ops"
+import "station_sys"
+
+// OpenCode Console token renewal and write-race-safe config update
+// (1:1 port of `station/src/accounts/console.ts` `readConsole`/`writeConsole`/`renewToken`
+// and `station/src/accounts/index.ts` `renewConsole`, wired into `profile_check.pion`).
+
+let CONSOLE_FILE : String = "opencode-console.json"
+let CONSOLE_CLIENT_ID : String = "still.fail"
+let CONSOLE_AGENT : String = "still.fail"
+let CONSOLE_ORIGIN_DEFAULT : String = "https://opencode.ai/console"
+let CONSOLE_RENEW_BEFORE_MS : Int64 = 3L * 86400000L
+
+struct ConsoleLogin {
+  access : String
+  refresh : String
+  expires_at : Int64
+  org : Option[String]
+  email : Option[String]
+  workspace : Option[String]
+}
+
+struct ConsoleToken {
+  access : String
+  refresh : String
+  expires_in_ms : Int64
+  org : Option[String]
+}
+
+enum ConsoleRenewErr {
+  Refused(Int, String, base_codec::Json)
+  Transient(String)
+}
+
+/// Whether `s` matches `/^HTTP \d+$/` (Node `accounts/console.ts:130`).
+fn is_http_status_err(s : String) -> Bool {
+  if !s.starts_with("HTTP ") || s.length() <= 5 { return false }
+  for i in 5..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return false }
+  }
+  true
+}
+
+/// Notice code for a refused token renewal (Node `accounts/console.ts:130` `renewAnswer`):
+/// bare `HTTP <status>` uses `station.quota.signInExpired`; provider words (`invalid_grant`, etc.)
+/// quote them into `station.quota.signInExpiredSaying`.
+fn console_renew_refused_code(err : String) -> base_codec::Json {
+  if is_http_status_err(err) {
+    station_ops::notice_code("station.quota.signInExpired")
+  } else {
+    station_ops::notice_code("station.quota.signInExpiredSaying", args=[("said", base_codec::json_str(station_ops::notice_quote(err)))])
+  }
+}
+
+fn console_origin(w : World) -> String {
+  let base = env_get(w, "STILLFAIL_OPENCODE_CONSOLE_API").unwrap_or(CONSOLE_ORIGIN_DEFAULT)
+  if base.ends_with("/") { base.slice(0, base.length() - 1) } else { base }
+}
+
+fn opt_non_empty(v : base_codec::Json) -> Option[String] {
+  match v {
+    Str(s) if s != "" => Some(s)
+    _ => None
+  }
+}
+
+fn console_opt_str_json(v : Option[String]) -> base_codec::Json {
+  match v {
+    Some(s) => base_codec::json_str(s)
+    None => base_codec::json_null()
+  }
+}
+
+/// Parses `opencode-console.json` content (`console.ts` `consoleIn`).
+fn console_in(text : String) -> Option[ConsoleLogin] {
+  let j = match base_codec::json_parse(text) { Ok(v) => v; Err(_) => return None }
+  let access = match prop(j, "access") { Str(s) => s; _ => return None }
+  let refresh = match prop(j, "refresh") { Str(s) => s; _ => return None }
+  let expires_at = match prop(j, "expiresAt") { Num(n, _) => n.to_int64(); _ => return None }
+  Some(ConsoleLogin::{
+    access: access,
+    refresh: refresh,
+    expires_at: expires_at,
+    org: opt_non_empty(prop(j, "org")),
+    email: opt_non_empty(prop(j, "email")),
+    workspace: opt_non_empty(prop(j, "workspace")),
+  })
+}
+
+/// Reads `opencode-console.json` from a profile home (`console.ts` `readConsole`).
+fn read_console(home : String) -> Option[ConsoleLogin] {
+  match station_sys::read_file_strict(home + "/" + CONSOLE_FILE) {
+    Ok(raw) => console_in(raw.to_string())
+    Err(_) => None
+  }
+}
+
+/// Writes `opencode-console.json` atomically with 0600 permissions (`console.ts` `writeConsole`).
+fn write_console(home : String, login : ConsoleLogin) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(home)
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("access", base_codec::json_str(login.access)),
+    ("refresh", base_codec::json_str(login.refresh)),
+    ("expiresAt", base_codec::json_int64(login.expires_at)),
+    ("org", console_opt_str_json(login.org)),
+    ("email", console_opt_str_json(login.email)),
+    ("workspace", console_opt_str_json(login.workspace)),
+  ])) + "\n"
+  let path = home + "/" + CONSOLE_FILE
+  if !station_sys::write_file_atomic(path, body.to_bytes()) {
+    return Err("failed to write " + CONSOLE_FILE)
+  }
+  let _ = station_sys::chmod(path, 384)
+  Ok(())
+}
+
+fn console_encode_form(params : Array[(String, String)]) -> String {
+  let parts : Array[String] = []
+  for p in params {
+    parts.push(host_connects::url_encode_form_part(p.0) + "=" + host_connects::url_encode_form_part(p.1))
+  }
+  parts.join("&")
+}
+
+fn console_token_of(body : base_codec::Json) -> Option[ConsoleToken] {
+  let access = match prop(body, "access_token") { Str(s) => s; _ => return None }
+  let refresh = match prop(body, "refresh_token") { Str(s) => s; _ => return None }
+  let expires_in = match prop(body, "expires_in") { Num(n, _) => n.to_int64(); _ => return None }
+  Some(ConsoleToken::{
+    access: access,
+    refresh: refresh,
+    expires_in_ms: expires_in * 1000L,
+    org: opt_non_empty(prop(body, "org_id")),
+  })
+}
+
+fn console_error_of(status : Int, body : base_codec::Json) -> String {
+  match prop(body, "error") {
+    Str(e) if e != "" => e
+    _ => match prop(body, "_tag") {
+      Str(t) if t != "" => t
+      _ => "HTTP " + status.to_string()
+    }
+  }
+}
+
+fn console_post_form(
+  base : String,
+  path : String,
+  form : Array[(String, String)],
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[(Int, base_codec::Json), String] {
+  let headers = [
+    ("content-type", "application/x-www-form-urlencoded"),
+    ("accept", "application/json"),
+    ("user-agent", CONSOLE_AGENT),
+  ]
+  let (status, text) = http_fn("POST", base + path, headers, console_encode_form(form))?
+  let body = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  Ok((status, body))
+}
+
+/// Renews an OpenCode Console token pair (`console.ts` `renewToken`).
+fn console_renew_token(
+  base : String,
+  refresh : String,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[ConsoleToken, ConsoleRenewErr] {
+  let (status, body) = match console_post_form(base, "/auth/device/token", [
+    ("grant_type", "refresh_token"),
+    ("refresh_token", refresh),
+    ("client_id", CONSOLE_CLIENT_ID),
+  ], http_fn) {
+    Ok(r) => r
+    Err(e) => return Err(ConsoleRenewErr::Transient(e))
+  }
+  if status == 200 {
+    match console_token_of(body) {
+      Some(tok) => return Ok(tok)
+      None => ()
+    }
+  }
+  let err = console_error_of(status, body)
+  if status == 400 || status == 401 || status == 403 {
+    return Err(ConsoleRenewErr::Refused(status, err, console_renew_refused_code(err)))
+  }
+  Err(ConsoleRenewErr::Transient(err))
+}
+
+fn read_config_fields_local(data : String) -> Array[(String, base_codec::Json)] {
+  match station_sys::read_file_strict(data + "/config.json") {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) { Ok(Obj(fs)) => fs; _ => [] }
+    Err(_) => []
+  }
+}
+
+fn apply_console_renewal_to_config(
+  cfg : Array[(String, base_codec::Json)],
+  profile_id : String,
+  prev_key : String,
+  new_access : String,
+) -> Bool {
+  let ps = match prop(base_codec::json_obj(cfg), "profiles") { Arr(items) => items; _ => return false }
+  let next_ps : Array[base_codec::Json] = []
+  let mut updated = false
+  for p in ps {
+    if field(p, "id") == profile_id {
+      let acc = prop(p, "access")
+      // Write-race guard: only apply renewed token if the profile still uses Console login with the same key.
+      if field(acc, "kind") == "opencode-go" && (prop(acc, "login") is Bool(true)) && field(acc, "key") == prev_key {
+        let new_acc = with_key(acc, "key", base_codec::json_str(new_access))
+        next_ps.push(with_key(p, "access", new_acc))
+        updated = true
+        continue
+      }
+    }
+    next_ps.push(p)
+  }
+  if updated {
+    base_codec::json_obj_set(cfg, "profiles", base_codec::json_arr(next_ps))
+  }
+  updated
+}
+
+/// Renews an OpenCode Go profile's Console token against `config.json` in `data`.
+/// Persists the single-use refresh token to `opencode-console.json` FIRST (matching Node
+/// `accounts/index.ts:1663-1693`) before committing `config.json`, propagates `update_fn` errors,
+/// and guards against concurrent edits that replaced `access` with a manual key.
+fn renew_console_profile_core(
+  data : String,
+  profile_id : String,
+  base : String,
+  now_ms : Int64,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+  update_fn : ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String],
+) -> Result[Bool, ConsoleRenewErr] {
+  let cfg_obj = base_codec::json_obj(read_config_fields_local(data))
+  let mut home = ""
+  let mut prev_key = ""
+  let mut found = false
+  match prop(cfg_obj, "profiles") {
+    Arr(ps) => {
+      for p in ps {
+        if field(p, "id") == profile_id {
+          let acc = prop(p, "access")
+          if field(acc, "kind") == "opencode-go" && (prop(acc, "login") is Bool(true)) {
+            found = true
+            prev_key = field(acc, "key")
+            let raw_home = field(p, "home")
+            home = if raw_home.starts_with("/") { raw_home } else { data + "/" + raw_home }
+          }
+          break
+        }
+      }
+    }
+    _ => ()
+  }
+  if !found { return Ok(false) }
+  let prev = match read_console(home) {
+    Some(c) => c
+    None => return Err(ConsoleRenewErr::Refused(0, "missing " + CONSOLE_FILE, station_ops::notice_code("station.quota.signInExpired")))
+  }
+  let tok = console_renew_token(base, prev.refresh, http_fn)?
+  let next_login = ConsoleLogin::{
+    access: tok.access,
+    refresh: tok.refresh,
+    expires_at: now_ms + tok.expires_in_ms,
+    org: match tok.org { Some(o) => Some(o); None => prev.org },
+    email: prev.email,
+    workspace: prev.workspace,
+  }
+  // Persist the spent-on-use refresh token to home FIRST so a config write failure never loses it.
+  match write_console(home, next_login) {
+    Ok(_) => ()
+    Err(e) => return Err(ConsoleRenewErr::Transient(e))
+  }
+  let mut updated = false
+  match update_fn(fn(cfg : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    updated = apply_console_renewal_to_config(cfg, profile_id, prev_key, tok.access)
+    Ok(updated)
+  }) {
+    Ok(_) => Ok(updated)
+    Err(e) => Err(ConsoleRenewErr::Transient(e))
+  }
+}
+
+/// Core logic for `maybe_renew_console_before_check`:
+/// 1. If home holds a fresh token (`expires_at - now_ms > CONSOLE_RENEW_BEFORE_MS`) whose `access` differs
+///    from `raw_key` (e.g., a prior renewal persisted home but failed to write `config.json`), syncs the
+///    persisted token into `config.json` under the write-race guard (`login == true && key == raw_key`)
+///    without spending the refresh token again.
+/// 2. If the token is near expiry, runs `renew_console_profile_core` and returns the renewed access token.
+fn maybe_renew_console_before_check_core(
+  data : String,
+  profile_id : String,
+  home : String,
+  raw_key : String,
+  base : String,
+  now_ms : Int64,
+  http_fn : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+  update_fn : ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String],
+) -> Result[String, ConsoleRenewErr] {
+  let login = match read_console(home) { Some(l) => l; None => return Ok(raw_key) }
+  if login.expires_at - now_ms > CONSOLE_RENEW_BEFORE_MS {
+    if login.access != "" && login.access != raw_key {
+      let mut synced = false
+      match update_fn(fn(cfg : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        synced = apply_console_renewal_to_config(cfg, profile_id, raw_key, login.access)
+        Ok(synced)
+      }) {
+        Ok(_) if synced => return Ok(login.access)
+        _ => return Ok(raw_key)
+      }
+    }
+    return Ok(raw_key)
+  }
+  match renew_console_profile_core(data, profile_id, base, now_ms, http_fn, update_fn) {
+    Ok(true) => Ok(match read_console(home) { Some(fresh) => fresh.access; None => raw_key })
+    Ok(false) => Ok(raw_key)
+    Err(ConsoleRenewErr::Refused(st, msg, code)) => Err(ConsoleRenewErr::Refused(st, msg, code))
+    Err(ConsoleRenewErr::Transient(_)) => Ok(raw_key)
+  }
+}
+
+/// Production live renewal helper invoked by `profile_check.pion` when a Console login is near expiry
+/// or needs config recovery after a prior home-only renewal.
+fn maybe_renew_console_before_check(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  profile_id : String,
+  home : String,
+  raw_key : String,
+) -> Result[String, ConsoleRenewErr] {
+  let now = clock_now_ms(w)
+  let http_fn = fn(method : String, url : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    let (st, text, _) = host_connects::http_request_cancel(w, stop, method, url, hdrs, body, 20000)?
+    Ok((st, text))
+  }
+  let update_fn = fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+    let _ = host_upkeep::update_config(w, data, f)?
+    Ok(())
+  }
+  maybe_renew_console_before_check_core(data, profile_id, home, raw_key, console_origin(w), now, http_fn, update_fn)
+}

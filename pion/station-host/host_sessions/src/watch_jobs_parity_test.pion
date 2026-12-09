@@ -1,0 +1,215 @@
+import "base_codec"
+import "builders_legacy"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+fn wj_plan_text(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("plan failed: " + e.message)
+  }
+  let mut out = ""
+  for r in rows {
+    match r.get("detail") {
+      Some(base_codec::Json::Str(s)) => out = out + s + " | "
+      _ => ()
+    }
+  }
+  out
+}
+
+fn wj_total_changes(db : sql_db::Db) -> Int64 {
+  match db.first("SELECT total_changes() AS n", []) {
+    Ok(Some(r)) => match r.get("n") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => 0L }
+    _ => 0L
+  }
+}
+
+test "parity(watch-jobs): active_watch_jobs triggers follow job changes, token replacements, and ordinary-job no-op (recursive OFF/ON)" {
+  let modes = [false, true]
+  for recursive in modes {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    let mode_str = if recursive { "ON" } else { "OFF" }
+    debug_assert(
+      db.exec(
+        "PRAGMA recursive_triggers = " + mode_str + "; " +
+        "CREATE TABLE jobs (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, state TEXT NOT NULL, watch INTEGER NOT NULL, token TEXT NOT NULL UNIQUE); " +
+        "CREATE INDEX jobs_state ON jobs (state); " +
+        "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, PRIMARY KEY (thread, session)); " +
+        "INSERT INTO thread_sessions VALUES (1, 'a'), (2, 'b');",
+      ).is_ok(),
+      "seed schema " + mode_str,
+    )
+    let add = fn(id : String, sess : String, state : String, watch : Int, token : String) -> Unit {
+      debug_assert(
+        db.run("INSERT INTO jobs VALUES (?1, ?2, ?3, ?4, ?5)", [base_codec::json_str(id), base_codec::json_str(sess), base_codec::json_str(state), base_codec::json_int(watch), base_codec::json_str(token)]).is_ok(),
+        "add " + id,
+      )
+    }
+    for i in 0..<200 {
+      let id = "old-" + i.to_string()
+      add(id, "a", "exited", 1, "token-" + id)
+    }
+    add("a-watch", "a", "running", 1, "token-a-watch")
+    add("b-task", "b", "running", 0, "token-b-task")
+
+    let before = wj_total_changes(db)
+    debug_assert(station_store::install_active_watches(db).is_ok(), "install_active_watches " + mode_str)
+    let delta = wj_total_changes(db) - before
+    debug_assert(delta == 1L, "installation copies only running watch, got " + delta.to_string())
+
+    let install_plan = wj_plan_text(db, "SELECT id, session_key, token FROM jobs INDEXED BY jobs_state WHERE state = 'running' AND watch <> 0", [])
+    debug_assert(install_plan.contains("jobs_state (state=?)"), "install plan: " + install_plan)
+    let has_active_watch_sql = "SELECT 1 FROM thread_sessions t CROSS JOIN active_watch_jobs w INDEXED BY active_watch_jobs_session ON w.session = t.session WHERE t.thread = ?1 LIMIT 1"
+    let lookup_plan = wj_plan_text(db, has_active_watch_sql, [base_codec::json_int(1)])
+    debug_assert(lookup_plan.contains("active_watch_jobs_session (session=?)"), "lookup plan: " + lookup_plan)
+    let session_plan = wj_plan_text(db, station_store::HAS_SESSION_ACTIVE_WATCH_SQL, [base_codec::json_str("a")])
+    debug_assert(session_plan.contains("active_watch_jobs_session (session=?)"), "session plan: " + session_plan)
+
+    let has_thread = fn(tid : Int) -> Bool {
+      match db.first(has_active_watch_sql, [base_codec::json_int(tid)]) { Ok(Some(_)) => true; _ => false }
+    }
+    let has_sess = fn(s : String) -> Bool {
+      station_store::has_session_active_watch(db, s).unwrap_or(false)
+    }
+    debug_assert(has_thread(1) && !has_thread(2) && has_sess("a") && !has_sess("b"), "initial watches")
+
+    add("b-watch", "b", "running", 2, "token-b-watch")
+    debug_assert(has_thread(2), "nonzero watch=2 tracked")
+    debug_assert(db.run("UPDATE jobs SET state = 'exited' WHERE id = 'a-watch'", []).is_ok(), "exit a-watch")
+    debug_assert(!has_thread(1) && !has_sess("a"), "a-watch exited")
+    debug_assert(db.run("UPDATE jobs SET session_key = 'a' WHERE id = 'b-watch'", []).is_ok(), "move b-watch to a")
+    debug_assert(has_thread(1) && !has_thread(2) && has_sess("a") && !has_sess("b"), "moved to a")
+    debug_assert(db.run("INSERT OR REPLACE INTO jobs VALUES ('b-watch', 'a', 'exited', 1, 'token-b-watch')", []).is_ok(), "replace b-watch exited")
+    debug_assert(!has_thread(1), "replace exited removes watch")
+    debug_assert(db.run("UPDATE jobs SET state = 'running' WHERE id = 'b-watch'", []).is_ok(), "restart b-watch")
+    add("also-watching", "a", "running", 1, "token-also-watching")
+    debug_assert(db.run("DELETE FROM jobs WHERE id = 'b-watch'", []).is_ok(), "delete b-watch")
+    debug_assert(has_thread(1), "second running watch remains")
+    debug_assert(db.run("UPDATE jobs SET watch = 0 WHERE id = 'also-watching'", []).is_ok(), "clear watch flag")
+    debug_assert(!has_thread(1), "watch=0 clears lookup")
+    add("replaced-by-token", "a", "running", 1, "token-replaced-by-token")
+    debug_assert(db.run("INSERT OR IGNORE INTO jobs VALUES ('ignored', 'b', 'running', 0, 'token-replaced-by-token')", []).is_ok(), "ignore token")
+    debug_assert(has_thread(1), "ignored insert keeps watch")
+    debug_assert(db.run("INSERT OR REPLACE INTO jobs VALUES ('replacement', 'b', 'running', 0, 'token-replaced-by-token')", []).is_ok(), "replace by token")
+    debug_assert(!has_thread(1), "replacement on unique token removes old watch")
+    add("updated-by-token", "a", "running", 1, "token-updated-by-token")
+    debug_assert(db.run("UPDATE OR REPLACE jobs SET token = 'token-updated-by-token' WHERE id = 'replacement'", []).is_ok(), "update or replace token")
+    debug_assert(!has_thread(1), "token update replacing different watch removes it")
+    let unchanged = wj_total_changes(db)
+    add("ordinary", "a", "running", 0, "token-ordinary")
+    debug_assert(db.run("UPDATE jobs SET state = 'exited' WHERE id = 'ordinary'", []).is_ok(), "exit ordinary")
+    debug_assert(wj_total_changes(db) - unchanged == 2L, "ordinary jobs do not write active_watch_jobs")
+    debug_assert(station_store::install_active_watches(db).is_ok(), "idempotent reinstall")
+    debug_assert(!has_thread(1), "reopening does not recreate stopped watches")
+    db.close()
+  }
+}
+
+test "parity(watched-jobs-bounded): process_jobs_install/step and list_process_jobs ignore 40/400 queued jobs without scanning" {
+  let counts = [40, 400]
+  for queued in counts {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    let seed = db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let put = "INSERT INTO jobs(id,token,session_key,state,name,command,cwd,pgid,port,started_at,log,queued) VALUES(?1,?1,?2,'running',?3,'','',?4,?5,?6,'',?7)"
+        let _ = t.run(put, [base_codec::json_str("first"), base_codec::json_str("one"), base_codec::json_str("first"), base_codec::json_int(101), base_codec::json_null(), base_codec::json_int(20), base_codec::json_int(0)])?
+        let _ = t.run(put, [base_codec::json_str("second"), base_codec::json_str("two"), base_codec::json_str("second"), base_codec::json_int(202), base_codec::json_int(8080), base_codec::json_int(20), base_codec::json_int(0)])?
+        for i in 0..<queued {
+          let id = "waiting-" + i.to_string()
+          let _ = t.run(put, [base_codec::json_str(id), base_codec::json_str("other"), base_codec::json_str("waiting"), base_codec::json_null(), base_codec::json_null(), base_codec::json_int(i), base_codec::json_int(1)])?
+        }
+        Ok(())
+      },
+      fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    )
+    debug_assert(seed.is_ok(), "seed queued jobs")
+    let check_two = fn(label : String) -> Unit {
+      let got = match station_store::list_process_jobs(db) { Ok(v) => v; Err(e) => panic(label + ": " + e.message) }
+      debug_assert(got.length() == 2, label + " len=" + got.length().to_string())
+      debug_assert(got[0].id == "first" && got[0].session_key == "one" && got[0].pgid == 101L && got[0].port.is_none(), label + " first")
+      debug_assert(got[1].id == "second" && got[1].session_key == "two" && got[1].pgid == 202L && got[1].port == Some(8080L), label + " second")
+    }
+    check_two("before index")
+    debug_assert(builders_legacy::process_jobs_install(db).is_ok(), "process_jobs_install")
+    let mut steps = 0
+    while steps < 50 {
+      steps = steps + 1
+      match builders_legacy::process_jobs_step(db, limit=64) {
+        Ok(true) => break
+        Ok(false) => ()
+        Err(_) => panic("process_jobs_step error")
+      }
+    }
+    let idx_rows = match db.first("SELECT COUNT(*) AS n FROM process_job_rows", []) {
+      Ok(Some(r)) => match r.get("n") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => -1 }
+      _ => -1
+    }
+    debug_assert(idx_rows == 2, "process_job_rows holds only 2 pgid jobs, not queued ones")
+    let plan = wj_plan_text(
+      db,
+      "SELECT j.id, j.session_key, j.name, j.port, j.pgid FROM process_job_rows p CROSS JOIN jobs j ON j.id = p.job WHERE j.state = 'running' AND j.pgid IS NOT NULL ORDER BY j.started_at DESC, j.port, j.rowid",
+      [],
+    )
+    debug_assert(plan.contains("SCAN p") && plan.contains("SEARCH j USING"), "process_jobs plan seeks j by PK: " + plan)
+    check_two("after index")
+    debug_assert(
+      db.run("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,pgid,port,started_at,log,queued) VALUES('waiting-new','waiting-new','other','running','waiting','','',NULL,NULL,21,'',1)", []).is_ok(),
+      "add waiting-new",
+    )
+    check_two("after waiting-new")
+    let idx_rows_after = match db.first("SELECT COUNT(*) AS n FROM process_job_rows", []) {
+      Ok(Some(r)) => match r.get("n") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => -1 }
+      _ => -1
+    }
+    debug_assert(idx_rows_after == 2, "waiting-new does not enter process_job_rows")
+    db.close()
+  }
+}
+
+test "parity(watching-all-bounded): station-wide watching uses active_watch_jobs without scanning ordinary jobs and preserves equal-time + pre-index fallback" {
+  let counts = [40, 400]
+  for unrelated in counts {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    let seed = db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let put = "INSERT INTO jobs(id,token,session_key,state,watch,name,command,cwd,started_at,log) VALUES(?1,?1,?2,'running',?3,?4,'','',?5,'')"
+        let _ = t.run(put, [base_codec::json_str("watch"), base_codec::json_str("mine"), base_codec::json_int(1), base_codec::json_str("watching"), base_codec::json_int(10)])?
+        for i in 0..<unrelated {
+          let id = "ordinary-" + i.to_string()
+          let _ = t.run(put, [base_codec::json_str(id), base_codec::json_str("other"), base_codec::json_int(0), base_codec::json_str("job"), base_codec::json_int(i)])?
+        }
+        Ok(())
+      },
+      fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    )
+    debug_assert(seed.is_ok(), "seed ordinary jobs")
+    let plan = wj_plan_text(db, readops_core::WATCHING_ALL_SQL, [])
+    debug_assert(plan.contains("SCAN w") && plan.contains("SEARCH j USING"), "WATCHING_ALL plan seeks j: " + plan)
+    let watches = match readops_chats::watching(db, None) { Ok(m) => m; Err(_) => panic("watching failed") }
+    debug_assert(watches.length() == 1 && watches.contains("mine"), "only mine watching")
+    let mine = base_codec::json_stringify(watches["mine"])
+    debug_assert(mine.contains("\"watching\"") && mine.contains("\"since\":10") && mine.contains("\"at\":10"), "mine watching payload: " + mine)
+    db.close()
+  }
+
+  // Equal-time order and pre-index fallback after DROP TABLE active_watch_jobs
+  let db2 = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db2, 1).is_ok(), "init 2")
+  debug_assert(
+    db2.exec(
+      "INSERT INTO jobs(id,token,session_key,state,watch,name,command,cwd,started_at,log) VALUES ('first','first','mine','running',1,'first','','',10,''),('second','second','mine','running',1,'second','','',10,'')",
+    ).is_ok(),
+    "seed tie watches",
+  )
+  let w_indexed = match readops_chats::watching(db2, None) { Ok(m) => base_codec::json_stringify(m["mine"]); Err(_) => panic("indexed") }
+  debug_assert(w_indexed.contains("[\"first\",\"second\"]") && w_indexed.contains("\"since\":10"), "indexed order: " + w_indexed)
+  debug_assert(db2.exec("DROP TABLE active_watch_jobs").is_ok(), "drop active_watch_jobs")
+  let w_fallback = match readops_chats::watching(db2, None) { Ok(m) => base_codec::json_stringify(m["mine"]); Err(_) => panic("fallback") }
+  debug_assert(w_fallback == w_indexed, "fallback order matches indexed: " + w_fallback)
+  db2.close()
+}

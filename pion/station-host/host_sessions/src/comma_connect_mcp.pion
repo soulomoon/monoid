@@ -1,0 +1,163 @@
+import "base_codec"
+import "host_upkeep"
+import "station_common"
+import "station_tools"
+
+// Ephemeral workspace-scoped MCP server advertised by a Comma `/v1/connect` `connected.mcp` frame
+// (mirrors `station/src/comma/surface.ts` `parseCommaConnectedMcp`).
+
+fn url_has_bad_chars(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c <= 32 || c == 127 || c == 92 { return true }
+  }
+  false
+}
+
+/// Validates an optional `mcp` descriptor from a Comma `connected` frame.
+/// Enforces HTTP/SSE only and strict same-origin matching against `server_url`.
+/// Attaches `Authorization: Bearer <connect_token>` when no Authorization header is provided.
+fn parse_comma_connected_mcp(
+  raw_json : String,
+  server_url : String,
+  connect_token : String,
+) -> Option[(String, station_tools::ManagedServerConfig)] {
+  let entry = match base_codec::json_parse(raw_json) {
+    Ok(Obj(fs)) => base_codec::json_obj(fs)
+    _ => return None
+  }
+  let name = match station_common::json_str_field(entry, "name") {
+    Some(s) => s.trim()
+    None => ""
+  }
+  if name == "" || station_tools::check_server_name(name).is_err() { return None }
+  let raw_type = match station_common::json_str_field(entry, "type") {
+    Some(s) => station_common::ascii_lower(s.trim())
+    None => "http"
+  }
+  let transport = if raw_type == "http" {
+    station_tools::ManagedTransport::Http
+  } else if raw_type == "sse" {
+    station_tools::ManagedTransport::Sse
+  } else {
+    return None
+  }
+  let expected_origin = match cmft_strict_origin(server_url) {
+    Some(o) => o
+    None => return None
+  }
+  let raw_url = match station_common::json_str_field(entry, "url") {
+    Some(s) => s.trim()
+    None => ""
+  }
+  if raw_url == "" || url_has_bad_chars(raw_url) { return None }
+  let resolved = if raw_url.starts_with("/") && !raw_url.starts_with("//") {
+    expected_origin + raw_url
+  } else {
+    raw_url
+  }
+  match cmft_strict_origin(resolved) {
+    Some(o) if o == expected_origin => ()
+    _ => return None
+  }
+  let headers : Array[(String, String)] = []
+  let mut has_auth = false
+  match base_codec::json_get(entry, "headers") {
+    None | Some(Null) => ()
+    Some(Obj(hfs)) => {
+      if hfs.length() > station_tools::MOST_ENTRIES { return None }
+      for kv in hfs {
+        let (hk, hv_j) = kv
+        let hv = match hv_j { Str(s) => s; _ => return None }
+        if !header_name_ok(hk) || !header_value_ok(hv) { return None }
+        if station_common::ascii_lower(hk) == "authorization" { has_auth = true }
+        headers.push((hk, hv))
+      }
+    }
+    _ => return None
+  }
+  let tok = connect_token.trim()
+  if !has_auth && tok != "" && header_value_ok(tok) {
+    headers.push(("Authorization", "Bearer " + tok))
+  }
+  let shared = base_codec::json_get(entry, "shared") is Some(Bool(true))
+  let cfg = station_tools::ManagedServerConfig::{
+    transport: transport,
+    command: "",
+    args: [],
+    env: [],
+    url: resolved,
+    headers: headers,
+    enabled: true,
+    shared: shared,
+    managed: false,
+    auth: "",
+    auth_scope: "",
+  }
+  Some((name, cfg))
+}
+
+fn handle_comma_set_connect_mcp(
+  w : World,
+  data : String,
+  owner : TurnOwner,
+  connect_id : String,
+  cws : String,
+  dial_server : String,
+  dial_token : String,
+  mcp_json : Option[String],
+) -> Unit {
+  let m = match owner.mcp { Some(m) => m; None => return }
+  let source_key = "comma:" + connect_id
+  match mcp_json {
+    None => m.managed.clear_dynamic(source_key)
+    Some(raw) => match verify_comma_connect_scope(w, data, connect_id, cws) {
+      Ok(target_ws) => match parse_comma_connected_mcp(raw, dial_server, dial_token) {
+        Some((name, cfg)) => m.managed.set_dynamic(source_key, name, target_ws, cfg)
+        None => m.managed.clear_dynamic(source_key)
+      }
+      Err(_) => m.managed.clear_dynamic(source_key)
+    }
+  }
+}
+
+test "parse_comma_connected_mcp resolves same-origin relative path and blocks cross-origin SSRF" {
+  let ok_rel = parse_comma_connected_mcp(
+    "{\"name\":\"open-loop\",\"type\":\"http\",\"url\":\"/mcp\",\"shared\":true}",
+    "https://loop.example.com",
+    "ol_conn_secret123",
+  )
+  match ok_rel {
+    Some((name, cfg)) => {
+      debug_assert(name == "open-loop", "server name parsed")
+      debug_assert(cfg.url == "https://loop.example.com/mcp", "relative path resolved to connect origin")
+      debug_assert(cfg.shared, "shared preserved")
+      debug_assert(cfg.headers.length() == 1 && cfg.headers[0].0 == "Authorization" && cfg.headers[0].1 == "Bearer ol_conn_secret123", "Bearer connect token injected under same-origin")
+    }
+    None => panic("expected valid same-origin connected.mcp")
+  }
+  debug_assert(
+    parse_comma_connected_mcp(
+      "{\"name\":\"open-loop\",\"type\":\"http\",\"url\":\"https://evil.example.com/mcp\",\"shared\":true}",
+      "https://loop.example.com",
+      "ol_conn_secret123",
+    ).is_none(),
+    "cross-origin URL must be rejected",
+  )
+  debug_assert(
+    parse_comma_connected_mcp(
+      "{\"name\":\"open-loop\",\"type\":\"http\",\"url\":\"//evil.example.com/mcp\",\"shared\":true}",
+      "https://loop.example.com",
+      "ol_conn_secret123",
+    ).is_none(),
+    "protocol-relative URL must be rejected",
+  )
+  debug_assert(
+    parse_comma_connected_mcp(
+      "{\"name\":\"open-loop\",\"type\":\"stdio\",\"url\":\"/mcp\"}",
+      "https://loop.example.com",
+      "ol_conn_secret123",
+    ).is_none(),
+    "stdio transport must be rejected",
+  )
+}

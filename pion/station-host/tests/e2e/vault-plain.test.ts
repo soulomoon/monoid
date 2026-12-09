@@ -123,7 +123,7 @@ test("the plain library: cards for an agent's asks, decided by their owner, the 
     const grant = await call(lin, "POST", "/vault/plain/grants", { request: useId, scope: "hour" });
     assert.equal(grant.status, 200, grant.body);
     assert.ok(closed(useCard.thread, useCard.n), "the use's card no longer waits");
-    assert.match(await given("the agent told it is granted", () => told("Granted: %"), detail), new RegExp(`Granted: 「GitHub」, grant ${useId}, for 3600 seconds \\(currently until .*Run with secret_run \\{grant: "${useId}"`));
+    assert.match(await given("the agent told it is granted", () => told("Granted: %"), detail), new RegExp(`Granted: 「GitHub」, grant ${useId}, until \\S+\\. Run with secret_run \\{grant: "${useId}"`));
     const reaskAfter = await mcpCall(port, token, 4, "secret_reask", { request: useId });
     assert.equal(reaskAfter.isError, true);
     assert.match(reaskAfter.content[0].text, /no longer pending \(granted\)/);

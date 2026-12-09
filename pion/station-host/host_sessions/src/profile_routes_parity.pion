@@ -1,0 +1,338 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_common"
+import "station_sys"
+
+// Accounts routes parity helpers (`station/src/accounts/index.ts`, `station/src/api/routes/accounts.ts`):
+// - `modelsPlan` tracking & subscription tier switching (`Pro <-> Free` / `Pro <-> Max`)
+// - `apply_quota_checked` follow-up checks (`recheck: true`, plan change, ok-quota check recovery)
+// - `PUT /profiles/:id` `disabledModels` validation, `addModel`, and decision-capability re-probe
+// - `profiles_view` tier-filtered & `disabledModels`-filtered model projection
+
+fn tier_of_plan(plan : String) -> String {
+  station_common::ascii_lower(plan.trim())
+}
+
+// Whether subscription `prev_check`'s models were read under a different plan tier than `quota_plan`
+// (`station/src/accounts/index.ts` `tierStale`).
+fn tier_stale(prev_check : Option[base_codec::Json], quota_plan : String) -> Bool {
+  let now_tier = tier_of_plan(quota_plan)
+  if now_tier == "" { return false }
+  match prev_check {
+    Some(chk) => {
+      let models = string_items(prop(chk, "models"))
+      if models.length() == 0 { return false }
+      tier_of_plan(field(chk, "modelsPlan")) != now_tier
+    }
+    None => false
+  }
+}
+
+// Stamps `modelsPlan` onto `check` for subscription profiles when models were freshly listed (`!kept`)
+// under a known plan (`planAtStart || tierOf(check.plan)`), else preserves `prev_check.modelsPlan`
+// (`station/src/accounts/index.ts:2417-2421`).
+fn stamp_check_models_plan(
+  check : base_codec::Json,
+  prev_check : Option[base_codec::Json],
+  stored_quota : Option[base_codec::Json],
+  prof_opt~ : Option[base_codec::Json] = None,
+  fresh_models~ : Bool = true,
+) -> base_codec::Json {
+  match prof_opt {
+    Some(p) if field(prop(p, "access"), "kind") != "subscription" => return check
+    _ => ()
+  }
+  let fs : Array[(String, base_codec::Json)] = match check { Obj(xs) => xs.copy(); _ => return check }
+  let state = field(check, "state")
+  let models = string_items(prop(check, "models"))
+  let plan = {
+    let qp = match stored_quota { Some(q) => tier_of_plan(field(q, "plan")); None => "" }
+    if qp != "" { qp } else { tier_of_plan(field(check, "plan")) }
+  }
+  if state == "ok" && fresh_models && models.length() > 0 && plan != "" {
+    base_codec::json_obj_set(fs, "modelsPlan", base_codec::json_str(plan))
+    return base_codec::json_obj(fs)
+  }
+  match prev_check {
+    Some(prev) => {
+      let prev_mp = field(prev, "modelsPlan").trim()
+      if prev_mp != "" {
+        base_codec::json_obj_set(fs, "modelsPlan", base_codec::json_str(prev_mp))
+      }
+    }
+    None => ()
+  }
+  base_codec::json_obj(fs)
+}
+
+// Whether profile `id` has (or can have) a decision capability that needs re-probing
+// when `disabledModels` changes (`station/src/accounts/index.ts:1926-1931` `hasDecisionCapability`).
+fn profile_has_decision_capability(data : String, profile : base_codec::Json, prev_check : Option[base_codec::Json]) -> Bool {
+  match prev_check {
+    Some(chk) => {
+      let st = field(prop(chk, "decision"), "state").trim()
+      if st != "" && st != "unsupported" { return true }
+    }
+    None => ()
+  }
+  decision_connection_fs(data, profile).is_some()
+}
+
+// Whether `PUT /profiles/:id` should trigger an asynchronous provider/decision check
+// (`station/src/api/routes/accounts.ts:155-160`).
+fn put_profile_should_recheck(
+  body_keys : Array[String],
+  data : String,
+  profile : base_codec::Json,
+  prev_check : Option[base_codec::Json],
+) -> Bool {
+  if prop(profile, "enabled") is Bool(false) { return false }
+  if body_keys.length() == 0 { return false }
+  let has_dec = profile_has_decision_capability(data, profile, prev_check)
+  let mut only_scope_or_priority = true
+  for k in body_keys {
+    let skippable = k == "priority" || k == "withheld" || k == "workspaces" || k == "contextDefault"
+    || (k == "disabledModels" && !has_dec)
+    if !skippable {
+      only_scope_or_priority = false
+      break
+    }
+  }
+  !only_scope_or_priority
+}
+
+// Triggers background follow-up checks after `apply_quota_checked` (`accounts/index.ts:2830-2865`):
+// - Codex subscription: only plan change (`tier_stale`) or recovery from `codexRevoked` triggers a check
+//   (avoids running an extra check on every ok Codex quota read).
+// - Other runtimes: plan switch (`Pro <-> Free` / `Pro <-> Max`) when `tier_stale`, transient `recheck: true`
+//   when check is `"ok"`, or subscription ok-quota recovery from `"failed"` / `"login"`.
+fn ProfileDoor::on_quota_checked_followups(
+  self : ProfileDoor,
+  id : String,
+  profile_opt : Option[base_codec::Json],
+  prev_check : Option[base_codec::Json],
+  clean_quota : base_codec::Json,
+  recheck : Bool,
+  signed_out : Bool,
+) -> Bool {
+  let prof = match profile_opt { Some(p) => p; None => return false }
+  let rt = field(prof, "runtime")
+  let is_sub = field(prop(prof, "access"), "kind") == "subscription"
+  let q_state = field(clean_quota, "state")
+  let q_plan = field(clean_quota, "plan")
+  let prev_state = match prev_check { Some(c) => field(c, "state"); None => "" }
+  let codex_revoked = match prev_check { Some(c) => prop(c, "codexRevoked") is Bool(true); None => false }
+  let plan_changed = is_sub && q_state == "ok" && tier_stale(prev_check, q_plan)
+  let want_check = if rt == "codex" && is_sub {
+    !signed_out && q_state == "ok" && (plan_changed || codex_revoked)
+  } else {
+    (plan_changed && !signed_out) ||
+    (recheck && !signed_out && prev_state == "ok") ||
+    (is_sub && !signed_out && q_state == "ok" && (prev_state == "failed" || prev_state == "login"))
+  }
+  if !want_check { return false }
+  if is_borrowed(prof) {
+    return self.submit_ask_host(id, true, None)
+  }
+  let (ticket, before) = self.tokens.begin_check(id)
+  if self.submit(CheckAny(id, base_codec::json_stringify(prof), false, ticket, "", prev_check_opt_json(prev_check)), None) {
+    return true
+  }
+  self.tokens.undo_check(id, before)
+  false
+}
+
+// Ticks pending logins (including Agy staged-token completion), settling newly signed-in profiles and
+// advancing logical login generations on `self.tokens`.
+fn ProfileDoor::tick_logins(self : ProfileDoor, w : World, logins : ProfileLogins, now : Int64) -> Bool {
+  self.tick_logins_with(logins, fn(p : ProfileLogin) -> Unit { logins.settle_done(w, p) }, now)
+}
+
+fn ProfileDoor::tick_logins_with(self : ProfileDoor, logins : ProfileLogins, settle : (ProfileLogin) -> Unit, now : Int64) -> Bool {
+  let (changed, signed_in) = logins.tick_with(settle, now)
+  for pid in signed_in {
+    let _ = self.tokens.bump_login_generation(pid)
+  }
+  changed
+}
+
+// Whether two model lists agree on the top-`DECISION_TRIED` models that `discover` would try first,
+// in any order (`station/src/accounts/index.ts:3979` `sameModelList`).
+fn same_decision_model_list(a : Array[String], b_opt : Option[Array[String]]) -> Bool {
+  let b = match b_opt { Some(xs) => xs; None => return false }
+  let sa = sort_dedup_decision_models(a)
+  let sb = sort_dedup_decision_models(b)
+  let na = if sa.length() > DECISION_TRIED { DECISION_TRIED } else { sa.length() }
+  let nb = if sb.length() > DECISION_TRIED { DECISION_TRIED } else { sb.length() }
+  if na != nb { return false }
+  let set_b : Map[String, Bool] = Map::new()
+  for i in 0..<nb { set_b.set(sb[i], true) }
+  for i in 0..<na {
+    if !set_b.contains(sa[i]) { return false }
+  }
+  true
+}
+
+fn prev_check_opt_json(prev : Option[base_codec::Json]) -> String {
+  match prev { Some(j) => base_codec::json_stringify(j); None => "" }
+}
+
+fn prev_check_json_of(db : sql_db::Db, id : String) -> String {
+  let (prev_check, _) = status_of(db, id)
+  prev_check_opt_json(prev_check)
+}
+
+// Reuses cached `prev_check.decision` when fingerprint, top-`DECISION_TRIED` models, and auth state are
+// unchanged and `rediscover` is false (`station/src/accounts/index.ts:1933-1950` `decisionOf`), avoiding
+// billed completion probes on routine rechecks.
+fn attach_decision_to_check_with(
+  data : String,
+  prof : base_codec::Json,
+  check : base_codec::Json,
+  prev_check : Option[base_codec::Json],
+  rediscover : Bool,
+  discover_fn : (base_codec::Json, base_codec::Json) -> base_codec::Json,
+) -> base_codec::Json {
+  let state = field(check, "state")
+  if state != "ok" { return check }
+  if decision_connection_fs(data, prof).is_none() { return check }
+  let kept_opt : Option[base_codec::Json] = match prev_check {
+    Some(prev) => match prop(prev, "decision") {
+      Obj(fs) => Some(base_codec::json_obj(fs))
+      _ => None
+    }
+    None => None
+  }
+  let cap = match kept_opt {
+    Some(kept) => {
+      let kept_state = field(kept, "state")
+      let kept_reason = field(kept, "reason")
+      let kept_fp = field(kept, "fingerprint")
+      let fp = decision_fingerprint_fs(data, prof)
+      let models_match = match prop(check, "models") {
+        Arr(_) => {
+          let prev_models = match prev_check {
+            Some(prev) => match prop(prev, "models") { Arr(_) => Some(string_items(prop(prev, "models"))); _ => None }
+            None => None
+          }
+          same_decision_model_list(string_items(prop(check, "models")), prev_models)
+        }
+        _ => true
+      }
+      let keep =
+      !rediscover &&
+      kept_state != "" &&
+      kept_reason != "" &&
+      kept_reason != "signed_out" &&
+      kept_fp == fp &&
+      models_match
+      if keep { kept } else { discover_fn(prof, check) }
+    }
+    None => discover_fn(prof, check)
+  }
+  match check {
+    Obj(fs) => {
+      let next = fs.copy()
+      base_codec::json_obj_set(next, "decision", cap)
+      base_codec::json_obj(next)
+    }
+    _ => check
+  }
+}
+
+// Attaches `decision` capability to `check` during `CheckAny` using actor-supplied `prev_check_json`
+// (zero SQLite open in worker).
+fn attach_decision_to_check(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  prof : base_codec::Json,
+  check : base_codec::Json,
+  prev_check_json~ : String = "",
+  rediscover~ : Bool = false,
+) -> base_codec::Json {
+  let prev_check = if prev_check_json == "" {
+    None
+  } else {
+    match base_codec::json_parse(prev_check_json) { Ok(j) => Some(j); Err(_) => None }
+  }
+  attach_decision_to_check_with(data, prof, check, prev_check, rediscover, fn(p : base_codec::Json, c : base_codec::Json) -> base_codec::Json {
+    discover_decision_capability(w, stop, data, p, c)
+  })
+}
+
+fn model_in_list(list : Array[String], model : String) -> Bool {
+  let low = station_common::ascii_lower(model)
+  for item in list {
+    if station_common::ascii_lower(item) == low { return true }
+  }
+  false
+}
+
+// Projects `(models, named, model)` for `profile_view_with` (`station/src/sessions/config.ts` `tierModels` +
+// `disabledModels` filtering) without mutating `config.json`.
+fn project_profile_models(p : base_codec::Json, check : base_codec::Json) -> (Array[base_codec::Json], Array[base_codec::Json], String) {
+  let is_sub = field(prop(p, "access"), "kind") == "subscription"
+  let raw_named = string_items(prop(p, "models"))
+  let listed = string_items(prop(check, "models"))
+  let disabled = string_items(prop(p, "disabledModels"))
+  let raw_default = field(p, "model").trim()
+
+  // For subscriptions with a known tier model list, intersect `named` and `model` with `listed`
+  // so Pro->Free switches drop unavailable tier models while config.json keeps the original selection.
+  let eff_named : Array[String] = []
+  for m in raw_named {
+    if is_sub && listed.length() > 0 && !model_in_list(listed, m) { continue }
+    eff_named.push(m)
+  }
+  let eff_default = if is_sub && listed.length() > 0 && raw_default != "" && !model_in_list(listed, raw_default) {
+    ""
+  } else {
+    raw_default
+  }
+
+  let eff_models : Array[String] = []
+  let push_unique = fn(m : String) -> Unit {
+    if model_in_list(disabled, m) || model_in_list(eff_models, m) { return }
+    eff_models.push(m)
+  }
+  if eff_named.length() > 0 {
+    for m in eff_named { push_unique(m) }
+    if is_sub && listed.length() > 0 {
+      for m in listed { push_unique(m) }
+    }
+  } else {
+    for m in listed { push_unique(m) }
+  }
+  let out_models : Array[base_codec::Json] = []
+  for m in eff_models { out_models.push(base_codec::json_str(m)) }
+  let out_named : Array[base_codec::Json] = []
+  for m in eff_named { out_named.push(base_codec::json_str(m)) }
+  (out_models, out_named, eff_default)
+}
+
+// Validates and normalizes `disabledModels` input for `PUT /profiles/:id` (`accounts/index.ts:926-945`).
+fn parse_disabled_models_patch(v : base_codec::Json) -> Result[Option[Array[String]], String] {
+  match v {
+    Null => Ok(None)
+    Arr(items) => {
+      let seen : Map[String, Bool] = Map::new()
+      let out : Array[String] = []
+      for it in items {
+        match it {
+          Str(s) => {
+            let t = s.trim()
+            if t != "" && !seen.contains(t) && out.length() < 200 {
+              seen.set(t, true)
+              out.push(t)
+            }
+          }
+          _ => return Err("disabledModels must be an array of strings")
+        }
+      }
+      if out.length() == 0 { Ok(None) } else { Ok(Some(out)) }
+    }
+    _ => Err("disabledModels must be an array of strings")
+  }
+}

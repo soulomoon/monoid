@@ -43,6 +43,24 @@
   canonical `{v: 1, sub, t, root, genesis}`), enabling stations and peers to deterministically advance personal-lock root
   selection across the connected succession component (`A -> B -> C` and concurrent `B1`/`B2`) without trusting vault
   epochs or station-fabricated chains.
+- A chain that did not move is read with the logs it binds its members by (`person`; `linear.mbt`
+  `resolve_linear_persons`, walking the chain's entries by their signers): each bound member has the app devices their
+  log says, none of the chain's (none at all where that log is not given: that member alone, fail closed, its genesis in
+  `needs`), and its web pages by the keeper's clock beside those the chain names, so a change of a person's own lock
+  counts at once in every workspace that binds them. A member's first binding stands; a rebinding stands only signed by
+  an app device live on the log it replaces (never a passkey) or where both logs pin one 24-word key under the
+  workspace's tag (`recoveryWsTag`) and the new log's `recovery_succeeds` there names that log's root (a key the new
+  log pinned for itself alone never counts), else the binding before stands (a log not given: fail closed, in `needs`). The signing device must still be live on the
+  old log as each reader replays it: where that log takes the device off afterwards, the rebinding it signed is refused
+  from then on and the binding before stands again (a `recovery_succeeds` rebinding does not depend on any device). A chain web page of a bound member said
+  after their binding stands only signed by an app device live on their log; one said before stays until their log says
+  `web.remove` of it (`Person.removed_webs`), so a page taken off a person's lock is off in every workspace. Owner and
+  admin writes of a workspace (`member.remove`, roles, `settings`) are still checked by the chain's own signers alone, so
+  a device taken off a person's lock is taken off the chain too by the core (`takeOffBound`, `keepToPerson`). Every reader
+  reads it so (station `Cloud.linearOf`, Pion `linear_cached`, the core's `linearOf`). `settings {origins, rp_id,
+  cloud_keys?}` is an owner's entry, as `cloud_keys` is; a device writes it only once every station of the lock says
+  `settings` in its `takes`, and a station refuses builds before `SETTINGS_FROM_BUILD` (`shared/moved-from.ts`) on a
+  chain holding it, as a moved chain's floor.
 - Once a chain moved, the station and the core read it with `state4_moved` and `roster_moved`, as it moved beside the
   logs (the model's D6, the lead's, 2026-11-14): what the logs have not said yet of someone it named, it still says
   (`roster.mbt` `Carried`, `state4.mbt` `carry_of`), so `moved` alone hands it over, nobody waited for or asked. A

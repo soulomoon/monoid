@@ -5,7 +5,8 @@ import type { Viewer } from "../../mesh/credential.ts";
 import type { PasswordDeny, PasswordGrant } from "../../passwords/crypto.ts";
 import type { Passwords } from "../../passwords/passwords.ts";
 import type { Route } from "../admin.ts";
-import { type Answer, type Request, json } from "../request.ts";
+import { type Answer, type Request, json, refusalFields } from "../request.ts";
+import { passwordRefusalCode } from "../../vault/refusal-codes.ts";
 
 export type PasswordRoutesDeps = {
   passwords: Passwords;
@@ -13,7 +14,8 @@ export type PasswordRoutesDeps = {
   lock(workspace: string, viewer?: Viewer): LockState | null;
 };
 
-const refuse = (status: number, code: string, error: string): Answer => json(status, JSON.stringify({ error, code }));
+const refuse = (status: number, code: string, error: string): Answer =>
+  json(status, JSON.stringify(refusalFields(error, passwordRefusalCode(code, error), { code })));
 
 function body(r: Request): unknown {
   try {

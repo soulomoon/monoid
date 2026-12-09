@@ -5,7 +5,9 @@
 // and, as traces of their own (`recordRootSpan`), its scheduled tasks and the calls nobody traced that were slow, refused
 // for their rate or failed, and the sockets' openings refused or slow (index.ts).
 import { DurableObject } from "cloudflare:workers";
+import { adminRouteTemplate } from "./admin";
 import { clock, nowSeconds, readText, reply } from "./auth";
+import { extractClientMetrics } from "./client-metrics";
 import { header, publicOrigins, signedMessages } from "./compat";
 import { sockets } from "./directory";
 import type { Env } from "./env";
@@ -92,10 +94,12 @@ export function unverifiedNotes(token: string | null): SpanNotes {
 /** Collections whose next path segment is an id, whatever it looks like (as the client core has it). */
 const COLLECTIONS = new Set(["sessions", "threads", "connects", "profiles", "logins", "workspaces", "stations", "members", "enrollments", "accounts"]);
 
-/** A request path as a span shows it: no query, ids as `:id`. */
+/** A request path as a span shows it: no query, ids as `:id` (`/v1/admin/*` shares `adminRouteTemplate`). */
 export function route(path: string): string {
+  const clean = path.split(/[?#]/)[0]!;
+  if (clean.startsWith("/v1/admin/")) return adminRouteTemplate(clean);
   let afterCollection = false;
-  return path.split(/[?#]/)[0]!.split("/").map((segment) => {
+  return clean.split("/").map((segment) => {
     const word = segment.length > 0 && segment.length <= 24 && /^[a-z0-9._-]+$/.test(segment) && /[a-z]/.test(segment);
     const id = segment.length > 0 && (afterCollection || !word);
     afterCollection = !id && COLLECTIONS.has(segment);
@@ -122,15 +126,25 @@ export class TelemetryLimiter extends DurableObject<Env> {
 /** Whether Cloudflare said an object is overloaded: asking it again only adds to that. */
 const isOverloaded = (error: unknown) => Boolean((error as { overloaded?: unknown } | null | undefined)?.overloaded);
 
+/** Whether an error is a transient Cloudflare Durable Object transport/reset failure safe to ask once more. */
+const RETRYABLE_DO_ERROR = /network connection lost|durable object reset|durable object's code has been updated|internal error/i;
+export function isRetryableDoError(error: unknown): boolean {
+  if (isOverloaded(error)) return false;
+  if (Boolean((error as { retryable?: unknown } | null | undefined)?.retryable)) return true;
+  if (!(error instanceof Error) || error.name !== "Error") return false;
+  return RETRYABLE_DO_ERROR.test(error.message);
+}
+
 /**
- * A call to a Durable Object that changes nothing it may not change twice, made once more when it failed (Cloudflare
- * moved or restarted the object), unless it is overloaded. `call` gets its stub itself: one whose call failed stays broken.
+ * A call to a Durable Object that changes nothing it may not change twice, made once more when Cloudflare reports a
+ * transient object transport/reset failure (never on overload, deterministic program errors like `TypeError`, or an
+ * application refusal matched by `skip`). `call` gets its stub itself: one whose call failed stays broken.
  */
-export async function onceMore<T>(call: () => Promise<T>): Promise<T> {
+export async function onceMore<T>(call: () => Promise<T>, skip?: (error: unknown) => boolean): Promise<T> {
   try {
     return await call();
   } catch (error) {
-    if (isOverloaded(error)) throw error;
+    if (!isRetryableDoError(error) || skip?.(error)) throw error;
     return call();
   }
 }
@@ -209,7 +223,7 @@ export async function stationSender(request: Request, env: Env, body: string, ta
 }
 
 /** POST /v1/telemetry/traces: a batch of spans (OTLP JSON), passed on to Google Cloud. `account` is the signed-in sender, if any. */
-export async function receiveTraces(request: Request, env: Env, account: string | null): Promise<Response> {
+export async function receiveTraces(request: Request, env: Env, account: string | null, ctx?: Pick<ExecutionContext, "waitUntil">): Promise<Response> {
   if (request.headers.get("content-type")?.split(";")[0] !== "application/json") return reply({ error: "invalid_request" }, 400);
   let body: string;
   try {
@@ -230,14 +244,36 @@ export async function receiveTraces(request: Request, env: Env, account: string 
   try {
     value = JSON.parse(body);
     if (!Array.isArray(value.resourceSpans)) throw new Error("shape");
-    for (const resource of value.resourceSpans) for (const scope of resource.scopeSpans ?? []) spans += scope.spans?.length ?? 0;
+    for (const resource of value.resourceSpans) {
+      if (!resource || typeof resource !== "object" || Array.isArray(resource)) throw new Error("shape");
+      if (resource.resource != null && (typeof resource.resource !== "object" || Array.isArray(resource.resource))) throw new Error("shape");
+      if (resource.scopeSpans != null && !Array.isArray(resource.scopeSpans)) throw new Error("shape");
+      for (const scope of resource.scopeSpans ?? []) {
+        if (!scope || typeof scope !== "object" || Array.isArray(scope)) throw new Error("shape");
+        if (scope.spans != null && !Array.isArray(scope.spans)) throw new Error("shape");
+        spans += scope.spans?.length ?? 0;
+      }
+    }
   } catch {
     return reply({ error: "invalid_request" }, 400);
   }
   if (spans > MAX_SPANS) return reply({ error: "too_large" }, 413);
-  if (!env.GCP_TELEMETRY) return reply({ error: "telemetry_not_configured" }, 503);
   withNetwork(request, value.resourceSpans!);
-  return (await toGoogle(env, "traces", value)) ? reply({ ok: true }, 202) : reply({ error: "telemetry_unavailable" }, 502);
+  if (env.GCP_TELEMETRY) {
+    if (!(await toGoogle(env, "traces", value))) return reply({ error: "telemetry_unavailable" }, 502);
+  } else if (account === null) {
+    return reply({ error: "telemetry_not_configured" }, 503);
+  }
+  // Clients retry non-2xx batches. Only an accepted batch contributes to the dashboard.
+  if (account !== null) {
+    const delta = extractClientMetrics(value.resourceSpans!, request.cf);
+    if (delta !== null) {
+      const recorded = env.RELAY_LOAD.getByName("primary").recordClientMetrics(delta).catch(() => undefined);
+      if (ctx) ctx.waitUntil(recorded);
+      else await recorded;
+    }
+  }
+  return reply({ ok: true }, 202);
 }
 
 /** Puts the network the batch came from (`networkOf`) on each of its resources; none if Cloudflare said nothing of where it came from. */

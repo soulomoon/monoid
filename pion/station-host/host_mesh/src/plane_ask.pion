@@ -1,26 +1,381 @@
 import "base_codec"
 import "host_runtime"
+import "host_shim"
+import "mesh_door"
 
-// `ask_to`, waited for on the calling thread until an answer arrives, `stop` is cancelled, or 75 s elapses.
-pub fn PlaneInbox::ask_cancel(self : PlaneInbox, stop : host_runtime::CancelToken, ws : Option[String], peer : String, request : base_codec::Json, bytes : Option[Bytes], allow_rig : Bool = false) -> Result[PeerAnswer,String] {
-  if host_runtime::cancelled(stop) { return Err("station stopping") }
-  let queue = ReplyQueue::new(1)
-  let _ = self.ask_to(ws, peer, request, bytes, Reply::{ queue: queue, token: 0L, wake: 0L }, allow_rig=allow_rig)
-  wait_peer_reply(stop, queue, 75000L)
+// Non-blocking peer ask for low-priority health probes: enqueues into the dedicated 1-slot `probe_ask`
+// without ever touching the bounded `input` channel (preventing shutdown/handover deadlocks even when
+// `input` is 256/256 full). Re-checks `stopping` inside `probe_ask`'s lock so `stop` + `drain_probe_ask_on_stop`
+// cannot race.
+pub fn PlaneInbox::try_ask_to(self : PlaneInbox, ws : Option[String], peer : String, request : base_codec::Json, bytes : Option[Bytes], to : Reply, allow_rig : Bool = false) -> Bool {
+  let raw = match bytes { Some(b) => Some(b.to_string()); None => None }
+  let cur = self.probe_ask.lock()
+  if self.stopping.load() != 0 {
+    self.probe_ask.unlock()
+    to.tell(Err("station mesh stopped"))
+    return false
+  }
+  if cur.is_some() {
+    self.probe_ask.unlock()
+    to.tell(Err("station mesh busy"))
+    return false
+  }
+  self.probe_ask.set(Some(PlaneMessage::Ask(ws, peer, base_codec::json_stringify(request), raw, allow_rig, to)))
+  self.probe_ask.unlock()
+  // Non-blocking wake via `BoundedChan::try_send`: wakes an idle `Plane` sleeping in `recv_timeout`
+  // immediately (0ms extra RTT) while never blocking if `input` is full (256/256) or closed.
+  let _ = self.input.try_send(PlaneMessage::ProbeWake)
+  true
 }
 
-fn wait_peer_reply(stop : host_runtime::CancelToken, queue : ReplyQueue, timeout_ms : Int64) -> Result[PeerAnswer, String] {
+fn PlaneInbox::drain_probe_ask_on_stop(self : PlaneInbox) -> Unit {
+  let pending = self.probe_ask.lock()
+  self.probe_ask.set(None)
+  self.probe_ask.unlock()
+  match pending {
+    Some(m) => refuse_left(m)
+    None => ()
+  }
+}
+
+/// Receives the next `PlaneMessage`, checking `probe_ask` under its lock BEFORE sleeping in `input.recv_timeout`
+/// so a probe enqueued between `dispatch_probe_ask` and `recv_next` returns immediately without waiting `delay_ms`.
+pub fn PlaneInbox::recv_next(self : PlaneInbox, delay_ms : Int64) -> Result[Option[PlaneMessage], Unit] {
+  let pending = self.probe_ask.lock()
+  let has_probe = pending.is_some()
+  self.probe_ask.unlock()
+  if has_probe {
+    return Ok(Some(PlaneMessage::ProbeWake))
+  }
+  self.input.recv_timeout(delay_ms)
+}
+
+fn Plane::dispatch_probe_ask(self : Plane, w : World, inbox : PlaneInbox) -> Unit {
+  self.dispatch_probe_ask_at(inbox, clock_monotonic_us() / 1000L, clock_now_ms(w) / 1000L)
+}
+
+fn Plane::dispatch_probe_ask_at(self : Plane, inbox : PlaneInbox, now : Int64, secs : Int64) -> Unit {
+  let pending = inbox.probe_ask.lock()
+  if pending.is_none() {
+    inbox.probe_ask.unlock()
+    return
+  }
+  inbox.probe_ask.set(None)
+  inbox.probe_ask.unlock()
+  match pending {
+    Some(Ask(ws, peer, request, bytes, allow_rig, reply)) => {
+      // Low-priority health probes use the background per-peer slot budget so they never crowd out
+      // foreground user/agent RPCs during startup or load spikes.
+      self.ask(ws, peer, decoded(request), match bytes { Some(b) => Some(b.to_bytes()); None => None }, None, reply, now, secs, allow_rig=allow_rig, background=true)
+    }
+    _ => ()
+  }
+}
+
+// `ask_to`, waited for on the calling thread until an answer arrives, `stop` is cancelled, or 75 s elapses.
+pub fn PlaneInbox::ask_cancel_reply(
+  self : PlaneInbox,
+  stop : host_runtime::CancelToken,
+  ws : Option[String],
+  peer : String,
+  request : base_codec::Json,
+  bytes : Option[Bytes],
+  allow_rig : Bool = false,
+) -> PeerReply {
+  if host_runtime::cancelled(stop) {
+    return PeerReply::{
+      token: 0L,
+      result: Err("station stopping"),
+      unreached: true,
+      stopped: false,
+      stopping: false,
+      no_bytes: false,
+    }
+  }
+  let queue = ReplyQueue::new(1)
+  let _ = self.ask_to(ws, peer, request, bytes, Reply::{ queue: queue, token: 0L, wake: 0L }, allow_rig=allow_rig)
+  wait_peer_reply_full(stop, queue, 75000L)
+}
+
+pub fn PlaneInbox::ask_cancel(
+  self : PlaneInbox,
+  stop : host_runtime::CancelToken,
+  ws : Option[String],
+  peer : String,
+  request : base_codec::Json,
+  bytes : Option[Bytes],
+  allow_rig : Bool = false,
+) -> Result[PeerAnswer, String] {
+  self.ask_cancel_reply(stop, ws, peer, request, bytes, allow_rig=allow_rig).result
+}
+
+fn wait_peer_reply(
+  stop : host_runtime::CancelToken,
+  queue : ReplyQueue,
+  timeout_ms : Int64,
+) -> Result[PeerAnswer, String] {
+  wait_peer_reply_full(stop, queue, timeout_ms).result
+}
+
+fn wait_peer_reply_full(
+  stop : host_runtime::CancelToken,
+  queue : ReplyQueue,
+  timeout_ms : Int64,
+) -> PeerReply {
   let deadline = clock_monotonic_us() + timeout_ms * 1000L
   while true {
-    if host_runtime::cancelled(stop) { return Err("station stopping") }
+    if host_runtime::cancelled(stop) {
+      return PeerReply::{
+        token: 0L,
+        result: Err("station stopping"),
+        unreached: true,
+        stopped: true,
+        stopping: false,
+        no_bytes: false,
+      }
+    }
     let rem_ms = (deadline - clock_monotonic_us() + 999L) / 1000L
-    if rem_ms <= 0L { return Err("peer request timed out") }
+    if rem_ms <= 0L {
+      return PeerReply::{
+        token: 0L,
+        result: Err("peer request timed out"),
+        unreached: true,
+        stopped: true,
+        stopping: false,
+        no_bytes: false,
+      }
+    }
     let step = if rem_ms > 50L { 50L } else { rem_ms }
     match queue.recv_timeout(step) {
-      Ok(Some(r)) => return r.result
-      Ok(None) => return Err("station mesh stopped")
+      Ok(Some(r)) => return r
+      Ok(None) => {
+        return PeerReply::{
+          token: 0L,
+          result: Err("station mesh stopped"),
+          unreached: true,
+          stopped: true,
+          stopping: false,
+          no_bytes: false,
+        }
+      }
       Err(_) => ()
     }
   }
-  Err("peer request timed out")
+  PeerReply::{
+    token: 0L,
+    result: Err("peer request timed out"),
+    unreached: true,
+    stopped: true,
+    stopping: false,
+    no_bytes: false,
+  }
+}
+
+// What becomes of a bind given up on that answers after all.
+enum LateBind {
+  // taken as the bind's answer: no endpoint is bound nor another asked
+  LateTaken
+  // let go: an endpoint is bound or asked for, and this one is none of its own (it failed, or it is the front's,
+  // whose one endpoint every bind there answers with and whose `close` would end the front's client whole)
+  LateDropped
+  // closed: an endpoint of its own the shell bound beside the one kept
+  LateClosed
+}
+
+// Whether `id` is among the binds given up on, let go of there if so.
+fn take_late(late : Array[Int64], id : Int64) -> Bool {
+  let mut i = 0
+  while i < late.length() {
+    if late[i] == id {
+      late[i] = late[late.length() - 1]
+      let _ = late.pop()
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn late_bind(endpoint : Int64, binding : Int64, handle : Int64, front : Bool) -> LateBind {
+  if endpoint < 0L && binding == 0L { return LateTaken }
+  if front || handle < 0L || handle == endpoint { LateDropped } else { LateClosed }
+}
+
+// Whether the bind asked at `asked` (`binding` its call, 0: none) has gone unanswered too long.
+fn bind_unanswered(binding : Int64, asked : Int64, now : Int64) -> Bool {
+  binding != 0L && now - asked >= BIND_ANSWER_MS
+}
+
+fn Plane::give_up_dial(self : Plane, serial : Int64) -> Unit {
+  if self.front.is_some() {
+    self.front_give_up_dial(serial)
+  } else {
+    // The native shell treats the signed completion id as a uint64_t.
+    let id = (serial as UInt64).to_string()
+    let _ = host_shim::shell_sync("fetch.cancel", "{\"id\":" + id + "}")
+  }
+}
+
+// The next piece of the file an ask sends, or its stream finished once all went.
+fn Plane::send_piece(self : Plane, q : Exchange, now : Int64) -> Unit {
+  if host_runtime::cancelled(q.cancel) {
+    let why = if q.cancel_reason != "" { q.cancel_reason } else { "stream cancelled" }
+    if q.stream >= 0L { let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED)) }
+    self.remove_active(q)
+    self.end_exchange(q, Err(why), now)
+    return
+  }
+  let f = match q.source { Some(f) => f; None => return }
+  if q.source_at >= f.size {
+    let _ = f.close()
+    q.source = None
+    q.deadline = now + ANSWER_MS
+    self.exchange_write(q, Finish, mesh_door::direct_istream_finish(q.stream))
+    return
+  }
+  let left = f.size - q.source_at
+  let want = if left < FILE_PIECE { left } else { FILE_PIECE }
+  let why = match f.pread(q.source_at, want) {
+    Ok(b) if b.length() > 0 => {
+      q.source_at = q.source_at + b.length().to_int64()
+      q.deadline = now + ANSWER_MS
+      self.exchange_write(q, WriteBody, mesh_door::direct_istream_write(q.stream, b))
+      return
+    }
+    Ok(_) => "the file got shorter while it was sent"
+    Err(rc) => "the file could not be read as it was sent (" + rc.to_string() + ")"
+  }
+  // (its bytes failed at their source: stop sending, reset stream with FAILED, preserve any early peer answer)
+  let _ = f.close()
+  q.source = None
+  q.source_err = why
+  let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_FAILED))
+  if q.read_call_id == 0L {
+    self.remove_active(q)
+    self.end_exchange(q, Err(why), now)
+  }
+}
+
+struct PeerLoad {
+  count : Int
+  normal : Int
+  same_peer : Int
+  normal_peer : Int
+  background_peer : Int
+}
+
+fn PeerTransport::load_for(self : PeerTransport, peer : String, outbound : Bool) -> PeerLoad {
+  let mut count = 0
+  let mut normal = 0
+  let mut same_peer = 0
+  let mut normal_peer = 0
+  let mut background_peer = 0
+  for id in self.active.keys() {
+    match self.active.get(id) {
+      // A full-duplex exchange registers both `read_call_id` and `write_call_id`; count it once.
+      Some(q) if q.write_call_id == id && q.read_call_id != 0L => ()
+      // Idle inbound `AcceptStream` waits for the next bi-stream on a pooled connection; it is not an active RPC.
+      Some(q) if !outbound && q.stage is AcceptStream && self.pool.inbound.contains(q.connection) => ()
+      Some(q) if q.priority.is_some() == outbound => {
+        count += 1
+        if q.priority == Some(false) { normal += 1 }
+        if q.peer == peer {
+          same_peer += 1
+          if q.priority == Some(false) {
+            if q.background { background_peer += 1 } else { normal_peer += 1 }
+          }
+        }
+      }
+      Some(_) => ()
+      None => ()
+    }
+  }
+  if outbound {
+    for k in self.pool.dialing.keys() {
+      match self.pool.dialing.get(k) {
+        Some(dial) => {
+          for i in 0..<dial.waiters.length() {
+            let q = dial.waiters[i]
+            if i == 0 && dial.call_id != 0L && self.active.contains(dial.call_id) { continue }
+            count += 1
+            if q.priority == Some(false) { normal += 1 }
+            if q.peer == peer {
+              same_peer += 1
+              if q.priority == Some(false) {
+                if q.background { background_peer += 1 } else { normal_peer += 1 }
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    for k in self.pool.conns.keys() {
+      match self.pool.conns.get(k) {
+        Some(pc) => {
+          for q in pc.pending_probe {
+            count += 1
+            if q.priority == Some(false) { normal += 1 }
+            if q.peer == peer {
+              same_peer += 1
+              if q.priority == Some(false) {
+                if q.background { background_peer += 1 } else { normal_peer += 1 }
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  } else {
+    for token in self.waiting.keys() {
+      let q = self.waiting[token]
+      count += 1
+      if q.peer == peer { same_peer += 1 }
+    }
+  }
+  PeerLoad::{
+    count: count,
+    normal: normal,
+    same_peer: same_peer,
+    normal_peer: normal_peer,
+    background_peer: background_peer,
+  }
+}
+
+fn PeerTransport::below_capacity(
+  self : PeerTransport,
+  peer : String,
+  priority : Option[Bool],
+  background : Bool = false,
+) -> Bool {
+  let load = self.load_for(peer, priority.is_some())
+  if priority.is_none() {
+    return load.count < MAX_INCOMING_EXCHANGES && load.same_peer < MAX_EXCHANGES_PER_PEER
+  }
+  load.count < MAX_OUTGOING_EXCHANGES &&
+  load.same_peer < MAX_EXCHANGES_PER_PEER &&
+  (priority == Some(true) ||
+    (load.normal < MAX_NORMAL_OUTGOING &&
+      (if background { load.background_peer < MAX_BACKGROUND_PER_PEER } else { load.normal_peer < MAX_NORMAL_PER_PEER })))
+}
+
+fn spool_size_refusal(method : String, req : base_codec::Json) -> Option[String] {
+  let size_val = if method == "file.put" {
+    base_codec::json_get(req, "size")
+  } else if method == "connect.call" {
+    match base_codec::json_get(req, "args") {
+      Some(Arr(args)) if args.length() > 0 => base_codec::json_get(args[0], "size")
+      _ => None
+    }
+  } else {
+    None
+  }
+  match size_val {
+    Some(Num(n, _)) => {
+      let sz = n.to_int64()
+      if sz < 0L || sz > 1073741824L { Some("file limit exceeded") } else { None }
+    }
+    _ => None
+  }
 }

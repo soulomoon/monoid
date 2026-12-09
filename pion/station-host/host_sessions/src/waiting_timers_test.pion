@@ -11,14 +11,20 @@ import "station_jobs"
 import "station_store"
 import "station_sys"
 
-fn wt_test_owner(d : String) -> TurnOwner {
+fn wt_test_owner(d : String, told : Option[(Array[base_codec::Json]) -> Unit] = None) -> TurnOwner {
   let ev_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(4)
   let ev_box = match ev_r { Ok(m) => m; Err(e) => panic(e) }
   let req_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
   let req_box = match req_r { Ok(m) => m; Err(e) => panic(e) }
-  TurnOwner::{signin_values:Map::new(),memory:None,mcp:None,
+  TurnOwner::{signin_values:Map::new(),memory:None,moves:None,mcp:None,
     opener: None,
+    remote_live: None,
     cmft: CmftState::new(),
+    tiers: TierWaits::new(),
+    told: told,
+    connect_bots: Map::new(),
+    projects_told: Map::new(),
+    failover: FailoverState::new(), chat_made: None, model_servers: ModelServersHub::new(),
     site_instructions: "",
     rooms: RoomUses::new(),
     inbox_changed: false,
@@ -35,7 +41,7 @@ fn wt_test_owner(d : String) -> TurnOwner {
     box: req_box,
     data: d,
     port: 0,
-    nudging: Map::new(), stopping: Map::new(), progress_reminded: Map::new(), interrupted: Map::new(), read_back: Map::new(),
+    nudging: Map::new(), stopping: Map::new(), suspending: Map::new(), progress_reminded: Map::new(), active_progress: Map::new(), interrupted: Map::new(), read_back: Map::new(), long_chat_pending: Map::new(), hooks: None,
     waiting: Map::new(),
     archived: [],
     borrow: Borrowing::new(None),
@@ -55,7 +61,13 @@ fn wt_test_owner(d : String) -> TurnOwner {
 fn wt_setup_db(data : String) -> sql_db::Db {
   debug_assert(station_sys::mkdir_p(data), "mkdir")
   let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
-  debug_assert(db.exec(station_store::core_schema_ddl()).is_ok(), "schema")
+  let _ = db.exec("PRAGMA synchronous = OFF;")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      t.exec(station_store::core_schema_ddl() + "CREATE INDEX IF NOT EXISTS sessions_conv ON sessions (conv, key);")
+    }).is_ok(),
+    "schema",
+  )
   db
 }
 
@@ -193,20 +205,20 @@ test "keep_usage attributes quota to active turn profile even after sessions.pro
   let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
   let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
   owner.active.set("chat:u1", Running::{
-    progress_post: false,
+    progress_post: false, progress_seq: 0L,
     pending: None,
     tried: ["cc"],
     profile: "cc",
     prompt: "",
     steerable: true,
     input: steer,
-    unread: false,
+    unread: false, unread_threads: Map::new(),
     held: Map::new(),
     next_held: 0,
     stop: host_runtime::CancelToken::new(),
     turn: "t-run",
     thread_id: 1L,
-    trigger_ts: "",
+    trigger_ts: "", opening: false,
   })
 
   let tokens = TokenQuotas::new()
@@ -232,6 +244,84 @@ test "keep_usage attributes quota to active turn profile even after sessions.pro
     Err(e) => panic(e.message)
   }
   debug_assert(next_row.is_none(), "next must have no quota reading")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "P1-R2: resolve_due_refill resumes elapsed single-profile rate_limit with GO_ON_AFTER_SPENT and anchors recent ended_at to ended_at + SPENT_FOR_MS" {
+  let data = scratch("wt-refill-r2")
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let cfg = match base_codec::json_parse("{\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\"}]}") {
+    Ok(j) => j
+    Err(_) => panic("parse cfg")
+  }
+  let now_ms = 1_700_001_000_000L
+  let now_mono = 50_000L
+  let spent_ms = 300_000L
+
+  // Case 1: Single profile, ended_at <= now - SPENT_FOR_MS (and an expired resets_at falling back to base + SPENT_FOR_MS).
+  let elapsed_ended = now_ms - spent_ms
+  let _ = db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('chat:refill_due','ember','chat:refill_due','claude','cc','m','/tmp','t1',0,100,100)",
+    [],
+  )
+  let _ = db.run(
+    "INSERT INTO turns(id,session_key,kind,outcome,detail,declared,wait_seconds,wait_watch,started_at,ended_at) VALUES('tr1','chat:refill_due','message','failed','rate_limit:tomorrow',NULL,NULL,NULL,?1,?2)",
+    [sql_db::int64_to_json(elapsed_ended - 1000L), sql_db::int64_to_json(elapsed_ended)],
+  )
+  // Expired resets_at in profile_status must fall back to ended_at + SPENT_FOR_MS (<= now), NOT now + SPENT_FOR_MS.
+  let expired_quota = "{\"windows\":[{\"name\":\"five_hour\",\"usedPercent\":100,\"resetsAt\":" + (now_ms - 1000L).to_string() + "}]}"
+  let _ = db.run(
+    "INSERT OR REPLACE INTO profile_status(profile,quota_json,checked_at) VALUES('cc',?1,?2)",
+    [base_codec::json_str(expired_quota), sql_db::int64_to_json(now_ms - 5000L)],
+  )
+  let srow1 = match db.first("SELECT * FROM sessions WHERE key='chat:refill_due'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing srow1")
+  }
+  let last1 = match db.first("SELECT * FROM turns WHERE id='tr1'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing last1")
+  }
+  match resolve_due_refill(db, cfg, owner, "chat:refill_due", srow1, last1, now_ms, now_mono) {
+    Some((kind, body)) => {
+      debug_assert(kind == "resume", "expected resume turn kind, got " + kind)
+      debug_assert(body == station_drivers::GO_ON_AFTER_SPENT, "expected GO_ON_AFTER_SPENT body")
+    }
+    None => panic("elapsed single-profile rate_limit must resume immediately instead of re-arming")
+  }
+  debug_assert(!owner.waiting.contains("chat:refill_due"), "elapsed refill must not re-arm timer")
+
+  // Case 2: Recent ended_at (ended_at + SPENT_FOR_MS > now) re-arms to ended_at + SPENT_FOR_MS (NOT now + SPENT_FOR_MS).
+  let recent_ended = now_ms - 60_000L
+  let _ = db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('chat:refill_recent','ember','chat:refill_recent','claude','cc','m','/tmp','t2',0,100,100)",
+    [],
+  )
+  let _ = db.run(
+    "INSERT INTO turns(id,session_key,kind,outcome,detail,declared,wait_seconds,wait_watch,started_at,ended_at) VALUES('tr2','chat:refill_recent','message','failed','rate_limit:soon',NULL,NULL,NULL,?1,?2)",
+    [sql_db::int64_to_json(recent_ended - 1000L), sql_db::int64_to_json(recent_ended)],
+  )
+  let srow2 = match db.first("SELECT * FROM sessions WHERE key='chat:refill_recent'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing srow2")
+  }
+  let last2 = match db.first("SELECT * FROM turns WHERE id='tr2'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing last2")
+  }
+  let expected_wait = recent_ended + spent_ms - now_ms
+  debug_assert(expected_wait > 0L && expected_wait < spent_ms, "expected_wait strictly less than SPENT_FOR_MS")
+  match resolve_due_refill(db, cfg, owner, "chat:refill_recent", srow2, last2, now_ms, now_mono) {
+    None => ()
+    Some(_) => panic("recent rate_limit must re-arm until ended_at + SPENT_FOR_MS")
+  }
+  match owner.waiting.get("chat:refill_recent") {
+    Some(t) => debug_assert(t.due_mono_ms == now_mono + expected_wait, "re-armed to ended_at + SPENT_FOR_MS: expected " + (now_mono + expected_wait).to_string() + ", got " + t.due_mono_ms.to_string())
+    None => panic("expected chat:refill_recent to be re-armed")
+  }
 
   db.close()
   let _ = (station_jobs::sys_fs().remove_dir_all)(data)

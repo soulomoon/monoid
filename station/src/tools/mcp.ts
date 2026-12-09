@@ -50,6 +50,7 @@ export const weight = (t: Tool) => Buffer.byteLength(JSON.stringify(declared(t))
 /// Declared first, whatever the budget: what every turn needs (posting, ending it, reading the chat) and the work
 /// sent elsewhere.
 export const CORE = ["chat_post", "chat_state", "chat_history", "chat_read", "job_start", "job_log", "job_list", "job_stop", "station_task", "station_file", "skill_read"];
+const CORE_SET: ReadonlySet<string> = new Set(CORE);
 
 /// Declared next when a runtime budgets its tools (`fitted`), in this order, before sorting the remaining tools by size:
 /// everyday discovery (first, so `agy` can find workspace skills omitted from `.agent/skills` without an extra
@@ -58,14 +59,17 @@ export const PRIORITY = [
   "search", "chat_list", "chat_create", "session_send", "chat_configure", "chat_archive", "session_history",
   "station_list", "device_list", "device_use", "browser", "screen", "secret_list", "secret_use", "secret_run",
 ];
+const PRIORITY_SET: ReadonlySet<string> = new Set(PRIORITY);
 
 /// Superseded tools kept callable for sessions begun before they were retired, but omitted from tools/list and
 /// station_tool so new sessions pay nothing for them (device_list/device_use replace adb_devices/phone_use; persistent
 /// system cards replace secret_reask; station_move replaces station_retire).
 export const HIDDEN = ["adb_devices", "phone_use", "secret_reask", "station_retire"];
+const HIDDEN_SET: ReadonlySet<string> = new Set(HIDDEN);
 
 /// What every turn calls: an agent's answer reaches people only through chat_post, and a turn ends with it or chat_state.
 export const EVERY_TURN = ["chat_post", "chat_state"];
+const EVERY_TURN_SET: ReadonlySet<string> = new Set(EVERY_TURN);
 
 /// By which a session speaks or acts in chats as itself: it posts, ends its turn, writes to another chat's agent, opens
 /// a chat, leaves one, archives or configures one. They are for the session's own agent alone (the user, 2026-11-14: 「subagent
@@ -134,27 +138,76 @@ export const INDIRECT = "station_tool";
 /// third-party MCP server's, hosted by the station: 120 tools listed 41 KB to Antigravity CLI, past what it keeps, and
 /// would push chat_post out of its pool again, FB-66), the CORE tools and the PRIORITY ones that fit beside the
 /// smallest INDIRECT are declared, and INDIRECT takes the fullest of its forms that fits in what is left (`room`).
+/// Bytes a tool adds to `indirectTool(left)`'s `full` JSON form (excluding inter-entry separators):
+/// the JSON-encoded content of `"${t.name}: ${firstSentence(t.description)}"` inside `description`
+/// (without its surrounding quotes: `- 2`), plus the JSON-encoded `t.name` inside `enum`.
+const indirectEntryBytes = (t: Tool): number =>
+  Buffer.byteLength(JSON.stringify(`${t.name}: ${firstSentence(t.description)}`)) - 2 + Buffer.byteLength(JSON.stringify(t.name));
+
 export function fitted(tools: readonly Tool[], budget: number): { declared: Tool[]; indirect: Tool[]; room: number } {
-  const visible = tools.filter((t) => !HIDDEN.includes(t.name));
-  const core = CORE.flatMap((name) => visible.filter((t) => t.name === name));
-  const priority = PRIORITY.flatMap((name) => visible.filter((t) => t.name === name && !CORE.includes(t.name)));
-  const rest = visible.filter((t) => !CORE.includes(t.name) && !PRIORITY.includes(t.name)).sort((a, b) => weight(a) - weight(b) || (a.name < b.name ? -1 : 1));
+  const visible = tools.filter((t) => !HIDDEN_SET.has(t.name));
+  const weights = new Map<Tool, number>();
+  const byName = new Map<string, Tool[]>();
+  for (const t of visible) {
+    weights.set(t, weight(t));
+    let bucket = byName.get(t.name);
+    if (!bucket) {
+      bucket = [];
+      byName.set(t.name, bucket);
+    }
+    bucket.push(t);
+  }
+  const core = CORE.flatMap((name) => byName.get(name) ?? []);
+  const priority = PRIORITY.flatMap((name) => (CORE_SET.has(name) ? [] : (byName.get(name) ?? [])));
+  const rest = visible
+    .filter((t) => !CORE_SET.has(t.name) && !PRIORITY_SET.has(t.name))
+    .sort((a, b) => weights.get(a)! - weights.get(b)! || (a.name < b.name ? -1 : 1));
   const queue = [...priority, ...rest];
-  const fits = (list: readonly Tool[], left: readonly Tool[]) => list.reduce((n, t) => n + weight(t), 0) + (left.length === 0 ? 0 : weight(indirectTool(left)));
+  const queueEntryBytes = queue.map(indirectEntryBytes);
+  // `weight(indirectTool(left))` for non-empty `left` of length k equals:
+  //   baseEmpty + sum_{t in left} indirectEntryBytes(t) + (k - 1) * 3
+  // because joining k lines with `\n` adds `2 * (k - 1)` JSON-escaped bytes (`\n` -> `\\n`)
+  // and joining k enum entries with `,` adds `1 * (k - 1)` bytes.
+  const baseEmpty = queue.length === 0 ? 0 : weight(indirectTool([]));
+  const coreWeight = core.reduce((n, t) => n + weights.get(t)!, 0);
   const out = [...core];
+  let outWeight = coreWeight;
   const indirect: Tool[] = [];
+  let leftCount = queue.length;
+  let leftEntrySum = queueEntryBytes.reduce((n, b) => n + b, 0);
   for (let i = 0; i < queue.length; i++) {
     const t = queue[i]!;
-    if (fits([...out, t], [...indirect, ...queue.slice(i + 1)]) <= budget) out.push(t);
-    else indirect.push(t);
+    const tw = weights.get(t)!;
+    const candLeftCount = leftCount - 1;
+    const candLeftEntrySum = leftEntrySum - queueEntryBytes[i]!;
+    const candIndWeight = candLeftCount === 0 ? 0 : baseEmpty + candLeftEntrySum + (candLeftCount - 1) * 3;
+    if (outWeight + tw + candIndWeight <= budget) {
+      out.push(t);
+      outWeight += tw;
+      leftCount = candLeftCount;
+      leftEntrySum = candLeftEntrySum;
+    } else {
+      indirect.push(t);
+    }
   }
-  const sum = (list: readonly Tool[]) => list.reduce((n, t) => n + weight(t), 0);
-  if (fits(out, indirect) <= budget) return { declared: visible.filter((t) => out.includes(t)), indirect, room: budget - sum(out) };
+  const finalIndWeight = leftCount === 0 ? 0 : baseEmpty + leftEntrySum + (leftCount - 1) * 3;
+  if (outWeight + finalIndWeight <= budget) {
+    const outSet = new Set(out);
+    return { declared: visible.filter((t) => outSet.has(t)), indirect, room: budget - outWeight };
+  }
   const least = weight(indirectTool(queue, 0));
   const kept = [...core];
-  for (const t of priority) if (sum([...kept, t]) + least <= budget) kept.push(t);
-  const left = queue.filter((t) => !kept.includes(t));
-  return { declared: visible.filter((t) => kept.includes(t)), indirect: left, room: budget - sum(kept) };
+  let keptWeight = coreWeight;
+  for (const t of priority) {
+    const tw = weights.get(t)!;
+    if (keptWeight + tw + least <= budget) {
+      kept.push(t);
+      keptWeight += tw;
+    }
+  }
+  const keptSet = new Set(kept);
+  const left = queue.filter((t) => !keptSet.has(t));
+  return { declared: visible.filter((t) => keptSet.has(t)), indirect: left, room: budget - keptWeight };
 }
 
 /// The tool that calls one left undeclared by name: given only `name`, it answers that tool's description and
@@ -166,6 +219,13 @@ export function indirectTool(rest: readonly Tool[], room = Infinity): Tool {
     throw new Error("station_tool is run by the endpoint");
   };
   const args = { type: "object", description: "The tool's arguments, as its parameters say." };
+  const countOnly = (): Tool => ({
+    name: INDIRECT,
+    description: `Call a station tool not declared to you (${rest.length} of them, the station's and its MCP servers'), by name. Call it with no name first to list them with what each does, then with only name to read one's description and parameters, then with name and arguments to run it.`,
+    inputSchema: { type: "object", properties: { name: { type: "string" }, arguments: args } },
+    run,
+  });
+  if (room <= 0) return countOnly();
   const lines = rest.map((t) => `${t.name}: ${firstSentence(t.description)}`).join("\n");
   const full: Tool = {
     name: INDIRECT,
@@ -173,7 +233,7 @@ export function indirectTool(rest: readonly Tool[], room = Infinity): Tool {
     inputSchema: { type: "object", properties: { name: { type: "string", enum: rest.map((t) => t.name) }, arguments: args }, required: ["name"] },
     run,
   };
-  if (weight(full) <= room) return full;
+  if (room === Infinity || weight(full) <= room) return full;
   const named: Tool = {
     name: INDIRECT,
     description: `Call a station tool not declared to you, by name. Call it with no name to list them with what each does, with only name to read one's description and parameters, then with name and arguments to run it. The tools: ${rest.map((t) => t.name).join(", ")}`,
@@ -181,12 +241,7 @@ export function indirectTool(rest: readonly Tool[], room = Infinity): Tool {
     run,
   };
   if (weight(named) <= room) return named;
-  return {
-    name: INDIRECT,
-    description: `Call a station tool not declared to you (${rest.length} of them, the station's and its MCP servers'), by name. Call it with no name first to list them with what each does, then with only name to read one's description and parameters, then with name and arguments to run it.`,
-    inputSchema: { type: "object", properties: { name: { type: "string" }, arguments: args } },
-    run,
-  };
+  return countOnly();
 }
 
 /// A refusal of a tool called through INDIRECT, with the tool's parameters as its schema says them, descriptions left
@@ -318,11 +373,11 @@ export class McpEndpoint {
   /// declared them byte for byte as before there was any of this: some validate or weigh what they are given.
   private listed(session: string, extra: readonly Tool[] = [], scoped: SessionToolsSnapshot = { tools: [] }): Declared[] {
     const merged = this.mergeTools(this.tools(), extra, scoped);
-    const visible = merged.filter((t) => !HIDDEN.includes(t.name));
+    const visible = merged.filter((t) => !HIDDEN_SET.has(t.name));
     const { budget, loaded } = this.listing?.(session) ?? {};
-    const say = (t: Tool): Declared => (loaded !== undefined && EVERY_TURN.includes(t.name) ? { ...declared(t), _meta: loaded } : declared(t));
+    const say = (t: Tool): Declared => (loaded !== undefined && EVERY_TURN_SET.has(t.name) ? { ...declared(t), _meta: loaded } : declared(t));
     if (budget === undefined) return visible.map(say);
-    const marks = visible.reduce((n, t) => n + Buffer.byteLength(JSON.stringify(say(t))) - weight(t), 0);
+    const marks = loaded === undefined ? 0 : visible.reduce((n, t) => (EVERY_TURN_SET.has(t.name) ? n + Buffer.byteLength(JSON.stringify(say(t))) - weight(t) : n), 0);
     const { declared: fit, indirect, room } = fitted(visible, budget - marks);
     return (indirect.length === 0 ? fit : [...fit, indirectTool(indirect, room)]).map(say);
   }
@@ -391,10 +446,14 @@ export class McpEndpoint {
           given = args;
           reached = named;
         }
-        const tool =
+        let tool =
           reached ??
           scoped.tools.find((t) => t.name === name) ??
           (this.isShadowedGlobal(name, scoped.shadowedServers) || scoped.withheld?.has(name) === true ? undefined : this.tools().find((t) => t.name === name));
+        if (!tool && this.dynamicTools && name.includes("__") && !this.isShadowedGlobal(name, scoped.shadowedServers) && scoped.withheld?.has(name) !== true) {
+          const extra = await this.dynamicTools(session).catch(() => []);
+          tool = extra.find((t) => t.name === name);
+        }
         if (!tool) return reply({ error: { code: -32602, message: `unknown tool ${name}` } });
         if (OUTWARD.includes(name) || tool.outward === true) {
           const why = this.gate?.(session);

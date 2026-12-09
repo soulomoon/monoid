@@ -4,7 +4,7 @@ import "station_store"
 
 fn silent_db() -> sql_db::Db {
   let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
-  debug_assert(db.exec(station_store::core_schema_ddl()).is_ok(), "install station_store schema")
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "install station_store schema")
   debug_assert(db.run("INSERT INTO sessions(key,connect,scope,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','chat:s1','Lin@Example.com','claude','p','/w','t',0,0,'w1')", []).is_ok(), "session")
   debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,declared) VALUES('t0','s1','message',1000,2000,'waiting'),('t1','s1','nudge',100000,200000,'waiting')", []).is_ok(), "turns")
   db
@@ -29,5 +29,140 @@ test "a session silent in its waits is reminded as its starter asked, not before
   // (a post resets the silence)
   debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(7,1,'message','agent','s1','update',1000 + 29 * 60000)", []).is_ok(), "post")
   debug_assert(silent_progress(db, "s1", "w1", 1000L + 31L * min, 0L).is_none(), "posted 2 minutes ago")
+  db.close()
+}
+
+test "active_progress_live stays off by default and steers between tool calls when duringTurn is enabled" {
+  let db = silent_db()
+  let min = 60000L
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES('t_live','s1','input',1000000)", []).is_ok(), "active turn")
+  // Default (duringTurn absent): active_progress returns None even past 10 minutes.
+  debug_assert(active_progress(db, "s1", "w1", 1000000L + 12L * min, 0L).is_none(), "disabled by default")
+
+  // Enable duringTurn: true with 10-minute interval.
+  debug_assert(db.run("INSERT INTO progress_prefs(ws,sub,email,json) VALUES('w1','sub-lin','lin@example.com','{\"minutes\":10,\"strength\":\"require\",\"duringTurn\":true,\"rev\":1796447500000,\"at\":5}')", []).is_ok(), "prefs")
+  let owner = wt_test_owner("/tmp/active-progress-test")
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set("s1", Running::{
+    progress_post: false, progress_seq: 0L,
+    pending: None,
+    tried: [],
+    profile: "p",
+    prompt: "",
+    steerable: true,
+    input: steer,
+    unread: false, unread_threads: Map::new(),
+    held: Map::new(),
+    next_held: 0,
+    stop: host_runtime::CancelToken::new(),
+    turn: "t_live",
+    thread_id: 0L,
+    trigger_ts: "", opening: false,
+  })
+  let start_ev = fn(id : String) { "{\"type\":\"step\",\"event\":{\"kind\":\"start\",\"step\":\"tool\",\"id\":\"" + id + "\"}}" }
+  let end_ev = fn(id : String) { "{\"type\":\"step\",\"event\":{\"kind\":\"end\",\"id\":\"" + id + "\"}}" }
+
+  // Parallel tools: closing only the first does not steer.
+  active_progress_live(db, owner, "s1", fn() -> String { "w1" }, start_ev("c1"), 1000000L + 1L * min)
+  active_progress_live(db, owner, "s1", fn() -> String { "w1" }, start_ev("c2"), 1000000L + 2L * min)
+  active_progress_live(db, owner, "s1", fn() -> String { "w1" }, end_ev("c1"), 1000000L + 11L * min)
+  match steer.try_recv() {
+    Ok(Some(msg)) => panic("does not steer while another tool is still open: " + msg)
+    _ => ()
+  }
+
+  // Closing the last open tool past 10 min steers active-turn wording and records progress_reminded.
+  active_progress_live(db, owner, "s1", fn() -> String { "w1" }, end_ev("c2"), 1000000L + 11L * min)
+  match steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("11 minutes") && msg.contains("without ending your turn"), msg)
+    _ => panic("expected active progress steer")
+  }
+  debug_assert(owner.progress_reminded.get("s1") == Some(1000000L + 11L * min), "reminded timestamp recorded")
+
+  // Tool end 5 minutes later does not repeat within the 10-minute interval.
+  active_progress_live(db, owner, "s1", fn() -> String { "w1" }, start_ev("c3"), 1000000L + 15L * min)
+  active_progress_live(db, owner, "s1", fn() -> String { "w1" }, end_ev("c3"), 1000000L + 16L * min)
+  match steer.try_recv() {
+    Ok(Some(msg)) => panic("respects spacing between active reminders: " + msg)
+    _ => ()
+  }
+
+  // A visible post resets silence.
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(7,1,'message','agent','s1','update',1000000 + 18 * 60000)", []).is_ok(), "post")
+  active_progress_live(db, owner, "s1", fn() -> String { "w1" }, start_ev("c4"), 1000000L + 22L * min)
+  active_progress_live(db, owner, "s1", fn() -> String { "w1" }, end_ev("c4"), 1000000L + 23L * min)
+  match steer.try_recv() {
+    Ok(Some(msg)) => panic("post resets active silence: " + msg)
+    _ => ()
+  }
+
+  db.close()
+}
+
+test "active_progress_live reads nothing for streamed text, idle sessions or archived ones" {
+  let db = silent_db()
+  let min = 60000L
+  debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES('t_live','s1','input',1000000)", []).is_ok(), "active turn")
+  debug_assert(db.run("INSERT INTO progress_prefs(ws,sub,email,json) VALUES('w1','sub-lin','lin@example.com','{\"minutes\":10,\"strength\":\"require\",\"duringTurn\":true,\"rev\":1796447500000,\"at\":5}')", []).is_ok(), "prefs")
+  let owner = wt_test_owner("/tmp/active-progress-cheap-test")
+  let homes = [0]
+  let home = fn() -> String { homes[0] = homes[0] + 1; "w1" }
+  let start_ev = fn(id : String) { "{\"type\":\"step\",\"event\":{\"kind\":\"start\",\"step\":\"tool\",\"id\":\"" + id + "\"}}" }
+  let end_ev = fn(id : String) { "{\"type\":\"step\",\"event\":{\"kind\":\"end\",\"id\":\"" + id + "\"}}" }
+  let delta = "{\"type\":\"step\",\"event\":{\"kind\":\"delta\",\"id\":\"x1\",\"text\":\"working on it\"}}"
+  debug_assert(!active_progress_step_hint(delta), "a text delta is not a tool start or a step end")
+  debug_assert(active_progress_step_hint(start_ev("c1")) && active_progress_step_hint(end_ev("c1")), "tool starts and step ends pass")
+
+  // No active turn: nothing is tracked and home is never read.
+  active_progress_live(db, owner, "s1", home, start_ev("c1"), 1000000L + 1L * min)
+  active_progress_live(db, owner, "s1", home, end_ev("c1"), 1000000L + 11L * min)
+  debug_assert(owner.active_progress.get("s1").is_none() && homes[0] == 0, "an idle session is skipped before parsing")
+
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set("s1", Running::{
+    progress_post: false, progress_seq: 0L,
+    pending: None,
+    tried: [],
+    profile: "p",
+    prompt: "",
+    steerable: true,
+    input: steer,
+    unread: false, unread_threads: Map::new(),
+    held: Map::new(),
+    next_held: 0,
+    stop: host_runtime::CancelToken::new(),
+    turn: "t_live",
+    thread_id: 0L,
+    trigger_ts: "", opening: false,
+  })
+  // Streamed text during an active turn is dropped before it is parsed (no tracking state is made for it).
+  for i = 0; i < 50; i = i + 1 { active_progress_live(db, owner, "s1", home, delta, 1000000L + 12L * min) }
+  debug_assert(owner.active_progress.get("s1").is_none() && homes[0] == 0, "text deltas are not parsed and read no home")
+  // A tool still open does not read home either.
+  active_progress_live(db, owner, "s1", home, start_ev("c1"), 1000000L + 12L * min)
+  active_progress_live(db, owner, "s1", home, start_ev("c2"), 1000000L + 12L * min)
+  active_progress_live(db, owner, "s1", home, end_ev("c1"), 1000000L + 12L * min)
+  debug_assert(homes[0] == 0, "home is read only once every tool call has ended")
+
+  // Archived: the last tool ends past the interval, yet nothing is sent and home is not read.
+  debug_assert(db.run("UPDATE sessions SET archived_at=1000000 WHERE key='s1'", []).is_ok(), "archive")
+  active_progress_live(db, owner, "s1", home, end_ev("c2"), 1000000L + 13L * min)
+  match steer.try_recv() {
+    Ok(Some(msg)) => panic("an archived session is not reminded: " + msg)
+    _ => ()
+  }
+  debug_assert(homes[0] == 0 && owner.progress_reminded.get("s1").is_none(), "archived: no home read, no reminder recorded")
+
+  // The same moment unarchived, past the check gap: home is read once and the reminder is sent.
+  debug_assert(db.run("UPDATE sessions SET archived_at=NULL WHERE key='s1'", []).is_ok(), "unarchive")
+  active_progress_live(db, owner, "s1", home, start_ev("c3"), 1000000L + 14L * min)
+  active_progress_live(db, owner, "s1", home, end_ev("c3"), 1000000L + 15L * min)
+  match steer.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("without ending your turn"), msg)
+    _ => panic("expected active progress steer once unarchived")
+  }
+  debug_assert(homes[0] == 1, "home read exactly once, right before the reminder")
   db.close()
 }

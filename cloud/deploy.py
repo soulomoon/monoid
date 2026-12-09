@@ -177,6 +177,7 @@ CLOUDS = {
         "api_vars": {
             "ACCESS_TEAM_DOMAIN": "https://afksurf.cloudflareaccess.com",
             "ACCESS_AUD": "53ffdc9eaf8c6827ad4081e898f4019d440e0de828643b995759a222c35f86e5",
+            "OAUTH_EXTRA_ORIGINS": "https://pool.monoid.build",
             "RELEASES_UPSTREAM": "https://app.still.fail/releases",
         },
         # Answered as still.fail too once still.fail's accounts moved in (src/guests.ts, src/move.ts; the user,
@@ -203,9 +204,10 @@ STILLFAIL_NAME = re.compile(r"(?<![\w./@-])still\.fail(?![\w-]|\.\w)")
 def rebrand_static(cloud: str = CLOUD) -> None:
     """The static sites' pages and manifests built in dist/ as `cloud` has them: its hosts, and its name for still.fail's
     (the title, the description, the link previews'). Their scripts are left as they are: the app says its cloud's name
-    itself (its core's, client/i18n/brand.ts)."""
+    itself (its core's, client/i18n/brand.ts). The status page too (status_site)."""
     if not cloud:
         return
+    status_site(cloud)
     for site in ("cloud-web", "cloud-admin", "cloud-preview"):
         for path in (REPO / "dist" / site).rglob("*"):
             if path.suffix in (".html", ".webmanifest") and path.is_file():
@@ -220,6 +222,21 @@ def rebrand_static(cloud: str = CLOUD) -> None:
                     text = re.sub(r'<template data-product="monoid">(.*?)</template>', r"\1", text, flags=re.S)
                 # (the name first: rehost would take a bare still.fail for the domain it also is)
                 path.write_text(rehost(STILLFAIL_NAME.sub(CLOUDS[cloud]["name"], text), cloud))
+
+
+def status_site(cloud: str = CLOUD) -> Path:
+    """The status page's directory as `cloud` has it (wrangler.status.jsonc's assets): still.fail's status/ as it is,
+    another cloud's a copy in dist/cloud-status, everything in it its own: the mark's name, its name where still.fail's
+    stands alone (the words of its own script too, which say nothing but its name of the product), and its hosts (the
+    API it asks, GET /v1/status)."""
+    if not cloud:
+        return ROOT / "status"
+    out = REPO / "dist" / "cloud-status"
+    out.mkdir(parents=True, exist_ok=True)
+    for path in (ROOT / "status").glob("*.html"):
+        text = path.read_text().replace("still<i>.</i>fail", CLOUDS[cloud]["name"])
+        (out / path.name).write_text(rehost(STILLFAIL_NAME.sub(CLOUDS[cloud]["name"], text), cloud))
+    return out
 
 
 def dropped(text: str, cloud: str = CLOUD) -> bool:
@@ -702,6 +719,8 @@ def main() -> None:
                 config["vars"]["CI_NATIVE_R2_ACCOUNT_ID"] = account
             if not beta:
                 config = without_beta(config)
+        if part == "status":
+            config["assets"] = {**config["assets"], "directory": str(status_site())}
         # Whether the relay asks clients for a relay token (relay-worker.ts RELAY_ACCESS): STILLFAIL_RELAY_ACCESS, else
         # <deploy>/relay-access, so a later deploy that names none keeps it rather than turning it off; off without
         # either (docs/operations.md).

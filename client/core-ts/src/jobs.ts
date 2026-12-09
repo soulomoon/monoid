@@ -346,9 +346,18 @@ export function longScreens(stations: HeldScreens[], c: Clock): { simulators: J[
 /// How long until what `longJobs` says of the stations' jobs, screens and terminals changes by the clock alone (null: never): one
 /// not up `LONG` yet comes to be, or how long one listed has been up (its `age`, `span`) says something else. The view
 /// is asked again then and at no other time (present.ts NO_TICK).
-export function longNext(stations: [string, string | null, J[]][], screens: HeldScreens[], now: number, terminals: HeldTerminals[] = []): number | null {
+/// With `every` (the jobs' own page, `longJobs` `every`), every running job and watch is listed however long it has
+/// been up: what it says changes as their ages do.
+export function longNext(stations: [string, string | null, J[]][], screens: HeldScreens[], now: number, terminals: HeldTerminals[] = [], every = false): number | null {
   const starts: number[] = [];
-  for (const [, , jobs] of stations) for (const j of jobs) if (!isWatch(j) && !isQueued(j) && msOf(j, "startedAt") !== null) starts.push(j.startedAt);
+  const ages: number[] = [];
+  for (const [, , jobs] of stations) {
+    for (const j of jobs) {
+      if (isQueued(j) || msOf(j, "startedAt") === null) continue;
+      if (every) ages.push(j.startedAt);
+      else if (!isWatch(j)) starts.push(j.startedAt);
+    }
+  }
   for (const [, , list] of screens) {
     for (const s of list) {
       const since = msOf(s, "since");
@@ -359,7 +368,7 @@ export function longNext(stations: [string, string | null, J[]][], screens: Held
   for (const [, , list] of terminals) {
     for (const item of list) if (get(item, "ended") !== true && msOf(item, "at") !== null) starts.push(item.at);
   }
-  const left = starts.map((at) => (now - at >= LONG ? nextChange(now - at) : at + LONG - now)).filter((ms) => ms > 0);
+  const left = [...starts.map((at) => (now - at >= LONG ? nextChange(now - at) : at + LONG - now)), ...ages.map((at) => nextChange(now - at))].filter((ms) => ms > 0);
   return left.length === 0 ? null : Math.min(...left);
 }
 
@@ -373,11 +382,13 @@ const isQueued = (job: J): boolean => get(job, "queued") === true;
 /// own (`mine`) in `groups`; the others (another member's, a station's shared) in `otherGroups`, `otherCount` of them
 /// (all three left out while there are none). The bell's dot (`lit`) while one of the viewer's is there it has not
 /// shown yet; `ids` are what it keeps as shown once it opens.
-export function longJobs(stations: [string, string | null, J[]][], c: Clock, from: (session: string) => From | null = () => null, bell: Bell = { on: true, seen: new Set() }, screens: HeldScreens[] = [], terminals: HeldTerminals[] = []): J {
+/// With `every` (the workspace's 后台任务 page): every job running and every watch, however long it has been up, the
+/// watches a group of their own (`watches`); the bell's are not these (`lit` false, no `ids`).
+export function longJobs(stations: [string, string | null, J[]][], c: Clock, from: (session: string) => From | null = () => null, bell: Bell = { on: true, seen: new Set() }, screens: HeldScreens[] = [], terminals: HeldTerminals[] = [], every = false): J {
   const long: J[] = [];
   for (const [address, name, jobs] of stations) {
     for (const j of jobs) {
-      if (isWatch(j) || isQueued(j) || c.now - (msOf(j, "startedAt") ?? c.now) < LONG) continue;
+      if (isQueued(j) || (!every && (isWatch(j) || c.now - (msOf(j, "startedAt") ?? c.now) < LONG))) continue;
       const job = shown(j, c);
       const chat = get(j, "chat");
       let chatObj = chat !== null && typeof chat === "object" && !Array.isArray(chat) ? chat : null;
@@ -405,8 +416,9 @@ export function longJobs(stations: [string, string | null, J[]][], c: Clock, fro
   const split = (list: J[], mine: boolean): J[] => list.filter((j) => mineOf(j) === mine).map(({ mine: _, ...j }) => j);
   const grouped = (mine: boolean) => (
     [
-      ["services", "core-logic.jobs.long.services", split(long.filter((j) => isService(j)), mine)],
-      ["jobs", "core-logic.jobs.long.jobs", split(long.filter((j) => !isService(j)), mine)],
+      ["services", every ? "core-logic.jobs.every.services" : "core-logic.jobs.long.services", split(long.filter((j) => isService(j)), mine)],
+      ["watches", "core-logic.jobs.every.watches", split(long.filter((j) => !isService(j) && isWatch(j)), mine)],
+      ["jobs", every ? "core-logic.jobs.every.jobs" : "core-logic.jobs.long.jobs", split(long.filter((j) => !isService(j) && !isWatch(j)), mine)],
       ["simulators", "core-logic.jobs.long.simulators", split(simulators, mine)],
       ["terminals", "core-logic.jobs.long.terminals", split(openTerminals, mine)],
       ["views", "core-logic.jobs.long.views", split(views, mine)],
@@ -414,7 +426,7 @@ export function longJobs(stations: [string, string | null, J[]][], c: Clock, fro
   ).flatMap(([key, head, list]) => (list.length === 0 ? [] : [{ key, head: `${t(head)} · ${list.length}`, jobs: list }]));
   const groups = grouped(true);
   const otherGroups = grouped(false);
-  const ids = [...long, ...simulators, ...openTerminals, ...views].filter(mineOf).map((j) => `${j.station}/${strOf(j, "id")}`);
+  const ids = every ? [] : [...long, ...simulators, ...openTerminals, ...views].filter(mineOf).map((j) => `${j.station}/${strOf(j, "id")}`);
   const otherCount = otherGroups.reduce((n, g) => n + g.jobs.length, 0);
   return {
     groups, lit: bell.on && ids.some((id) => !bell.seen.has(id)), ids,

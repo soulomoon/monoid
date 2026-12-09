@@ -1,3 +1,7 @@
+import "base_codec"
+import "host_upkeep"
+import "station_ops"
+
 test "screen service quotes its binary and names the requesting Windows user" {
   let path = "C:\\Users\\Lin's files\\stillfail-screen-svc.exe"
   let install = screen_service_script(path,true,"S-1-5-21-12",true)
@@ -7,4 +11,151 @@ test "screen service quotes its binary and names the requesting Windows user" {
   debug_assert(install.contains("NativeErrorCode -eq 1223"),"UAC refusal has its own result")
   let uninstall = screen_service_script(path,false,"S-1-5-21-12",false)
   debug_assert(uninstall.contains("@('uninstall')") && !uninstall.contains("-Verb RunAs"),"an elevated account can remove the service")
+}
+
+test "screen service overview projects installation, capture state and member authority independently" {
+  let service = ScreenService::new()
+  let words = host_upkeep::Words::{lang:station_ops::Lang::En,product:station_ops::stillfail_product()}
+  debug_assert(service.request("{\"on\":true}",false,words).status == 403,"members cannot install a service")
+  debug_assert(service.request("{",true,words).status == 400,"reject malformed JSON")
+  debug_assert(service.request("{\"on\":\"yes\"}",true,words).status == 400,"reject a non-boolean switch")
+  let state = service.state.lock()
+  service.state.set(ScreenServiceState::{..state,queued:true})
+  service.state.unlock()
+  debug_assert(service.request("{\"on\":false}",true,words).status == 409,"one installer at a time")
+  let installed = ScreenServiceProbe::{binary:"service.exe",elevated:false,admin:true,sid:"S-1-5-21-12",installed:true,running:true}
+  service.set_probe(installed,"",done=true)
+  let overview = service.view(false)
+  debug_assert(base_codec::json_get(overview,"on") is Some(Bool(true)),"the installed service is enabled")
+  debug_assert(base_codec::json_get(overview,"running") is Some(Bool(true)),"the service is running")
+  debug_assert(base_codec::json_get(overview,"manage") is Some(Bool(false)),"a member cannot manage the installed service")
+  debug_assert(base_codec::json_get(overview,"step").is_none(),"the installer is no longer pending")
+  service.set_probe(ScreenServiceProbe::{..installed,binary:"",admin:false,installed:false,running:false},"",done=true)
+  let absent = service.view(true)
+  debug_assert(base_codec::json_get(absent,"available") is Some(Bool(false)),"the binary lookup found no installer")
+  debug_assert(base_codec::json_get(absent,"canChange") is Some(Bool(false)),"the unavailable service cannot be changed")
+}
+
+test "screen service verifies installation and distinguishes timeout from declined UAC" {
+  debug_assert(screen_service_failure(Ok("0\r\n"),false,true) == "","the requested state was reached")
+  debug_assert(screen_service_failure(Ok("0"),false,false) == "error","exit zero alone is not a successful change")
+  debug_assert(screen_service_failure(Ok("5"),false,false) == "error","nonzero installer exit")
+  debug_assert(screen_service_failure(Ok("4"),false,false) == "declined","the user declined elevation")
+  debug_assert(screen_service_failure(Err("deadline"),true,false) == "unanswered","no UAC response by the deadline")
+  debug_assert(screen_service_failure(Err("cannot spawn"),false,false) == "error","a failed launch did not run until the deadline")
+}
+
+test "parity(screen-service): full install/uninstall/UAC-decline/timeout/mismatch/refusal lifecycle through ScreenService::step_command" {
+  let words = host_upkeep::Words::{lang:station_ops::Lang::En,product:station_ops::stillfail_product()}
+  let base_probe = ScreenServiceProbe::{
+    binary:"C:\\app\\station\\stillfail-screen-svc.exe",
+    elevated:false,
+    admin:true,
+    sid:"S-1-5-21-100-200-300-1001",
+    installed:false,
+    running:false,
+  }
+
+  // 1. Non-admin refusal (notAdmin) and missing binary refusal (notAvailable): never invokes PowerShell.
+  let non_admin = ScreenService::new()
+  non_admin.set_probe(ScreenServiceProbe::{..base_probe,admin:false,elevated:false},"")
+  let mut ps_called = 0
+  let ans1 : Channel[Result[String,String]] = Channel::new(1)
+  non_admin.step_command(true,ans1,fn(_s : String) -> (Result[String,String], Bool) { ps_called += 1; (Ok("0"),false) },fn() -> ScreenServiceProbe { base_probe },fn() -> Bool { false })
+  debug_assert(ans1.try_recv() is Ok(Some(Err("notAdmin"))) && ps_called == 0,"non-admin refuses with notAdmin without running ps")
+
+  let no_bin = ScreenService::new()
+  no_bin.set_probe(ScreenServiceProbe::{..base_probe,binary:""},"")
+  let ans2 : Channel[Result[String,String]] = Channel::new(1)
+  no_bin.step_command(true,ans2,fn(_s : String) -> (Result[String,String], Bool) { ps_called += 1; (Ok("0"),false) },fn() -> ScreenServiceProbe { base_probe },fn() -> Bool { false })
+  debug_assert(ans2.try_recv() is Ok(Some(Err("notAvailable"))) && ps_called == 0,"missing binary refuses with notAvailable")
+
+  // 2. Switching on (non-elevated admin): sends -Verb RunAs + --user-sid, enters step=asking, rejects concurrent 409 busy, completes on exit 0 + installed.
+  let svc = ScreenService::new()
+  let dirty : Channel[Bool] = Channel::new(8)
+  svc.notify_overview(dirty)
+  svc.set_probe(base_probe,"")
+  let _ = dirty.try_recv()
+  let st = svc.state.lock()
+  svc.state.set(ScreenServiceState::{..st,queued:true})
+  svc.state.unlock()
+  let ans3 : Channel[Result[String,String]] = Channel::new(1)
+  let mut ran_script = ""
+  svc.step_command(
+    true,
+    ans3,
+    fn(script : String) -> (Result[String,String], Bool) {
+      ran_script = script
+      // While installer is in-flight: answer already sent with step=asking, overview notified, concurrent request gets 409 busy.
+      match ans3.try_recv() {
+        Ok(Some(Ok(body))) => {
+          let doc = match base_codec::json_parse(body) { Ok(d) => d; Err(e) => panic(e) }
+          debug_assert(base_codec::json_get(doc,"step") is Some(Str("asking")),"in-flight step is asking")
+          debug_assert(base_codec::json_get(doc,"want") is Some(Bool(true)),"in-flight want is true")
+        }
+        _ => panic("expected immediate 200 asking answer")
+      }
+      debug_assert(dirty.try_recv() is Ok(Some(true)),"overview dirty notified on start")
+      debug_assert(svc.request("{\"on\":false}",true,words).status == 409,"concurrent request gets 409 busy")
+      (Ok("0\r\n"),false)
+    },
+    fn() -> ScreenServiceProbe { ScreenServiceProbe::{..base_probe,installed:true,running:true} },
+    fn() -> Bool { false },
+  )
+  debug_assert(ran_script.contains("-Verb RunAs") && ran_script.contains("'install', '--user-sid', 'S-1-5-21-100-200-300-1001'"),"UAC install script matches")
+  let v_on = svc.view(true)
+  debug_assert(base_codec::json_get(v_on,"on") is Some(Bool(true)) && base_codec::json_get(v_on,"running") is Some(Bool(true)),"installed & running after exit 0")
+  debug_assert(base_codec::json_get(v_on,"step").is_none() && base_codec::json_get(v_on,"failed").is_none(),"step and failed cleared on success")
+
+  // 3. UAC declined (exit 4) records failed=declined, want=true, on=false.
+  let dec = ScreenService::new()
+  dec.set_probe(base_probe,"")
+  let ans4 : Channel[Result[String,String]] = Channel::new(1)
+  dec.step_command(true,ans4,fn(_s : String) -> (Result[String,String], Bool) { (Ok("4"),false) },fn() -> ScreenServiceProbe { base_probe },fn() -> Bool { false })
+  let v_dec = dec.view(true)
+  debug_assert(base_codec::json_get(v_dec,"failed") is Some(Str("declined")) && base_codec::json_get(v_dec,"want") is Some(Bool(true)) && base_codec::json_get(v_dec,"on") is Some(Bool(false)),"UAC declined recorded")
+
+  // 4. Timeout (ASK_MS) records failed=unanswered, want=true, on=false.
+  let tmo = ScreenService::new()
+  tmo.set_probe(base_probe,"")
+  let ans5 : Channel[Result[String,String]] = Channel::new(1)
+  tmo.step_command(true,ans5,fn(_s : String) -> (Result[String,String], Bool) { (Err("timed out"),true) },fn() -> ScreenServiceProbe { base_probe },fn() -> Bool { false })
+  let v_tmo = tmo.view(true)
+  debug_assert(base_codec::json_get(v_tmo,"failed") is Some(Str("unanswered")) && base_codec::json_get(v_tmo,"want") is Some(Bool(true)),"timeout recorded as unanswered")
+
+  // 5. Already-elevated uninstall runs without -Verb RunAs, enters step=applying, and clears installed.
+  let elev = ScreenService::new()
+  elev.set_probe(ScreenServiceProbe::{..base_probe,installed:true,running:true,elevated:true},"")
+  let ans6 : Channel[Result[String,String]] = Channel::new(1)
+  let mut uninst_script = ""
+  elev.step_command(
+    false,
+    ans6,
+    fn(script : String) -> (Result[String,String], Bool) {
+      uninst_script = script
+      match ans6.try_recv() {
+        Ok(Some(Ok(body))) => {
+          let doc = match base_codec::json_parse(body) { Ok(d) => d; Err(e) => panic(e) }
+          debug_assert(base_codec::json_get(doc,"step") is Some(Str("applying")),"elevated step is applying")
+        }
+        _ => panic("expected applying answer")
+      }
+      (Ok("0"),false)
+    },
+    fn() -> ScreenServiceProbe { ScreenServiceProbe::{..base_probe,installed:false,running:false,elevated:true} },
+    fn() -> Bool { false },
+  )
+  debug_assert(!uninst_script.contains("-Verb RunAs") && uninst_script.contains("@('uninstall')"),"elevated uninstall omits -Verb RunAs")
+  debug_assert(base_codec::json_get(elev.view(true),"on") is Some(Bool(false)) && base_codec::json_get(elev.view(true),"failed").is_none(),"uninstalled cleanly")
+
+  // 6. Non-zero exit (1) and exit-0 post-install mismatch both record failed=error.
+  let fail1 = ScreenService::new()
+  fail1.set_probe(base_probe,"")
+  fail1.step_command(true,Channel::new(1),fn(_s : String) -> (Result[String,String], Bool) { (Ok("1"),false) },fn() -> ScreenServiceProbe { base_probe },fn() -> Bool { false })
+  debug_assert(base_codec::json_get(fail1.view(true),"failed") is Some(Str("error")),"exit 1 -> error")
+
+  let mismatch = ScreenService::new()
+  mismatch.set_probe(base_probe,"")
+  mismatch.step_command(true,Channel::new(1),fn(_s : String) -> (Result[String,String], Bool) { (Ok("0"),false) },fn() -> ScreenServiceProbe { base_probe },fn() -> Bool { false })
+  debug_assert(base_codec::json_get(mismatch.view(true),"failed") is Some(Str("error")) && base_codec::json_get(mismatch.view(true),"on") is Some(Bool(false)),"exit 0 without install -> error")
 }

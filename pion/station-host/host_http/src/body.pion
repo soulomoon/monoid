@@ -1,3 +1,4 @@
+import "base_codec"
 import "http1"
 import "json"
 import "host_runtime"
@@ -36,6 +37,42 @@ pub enum Handler {
   Consume(UploadSink)
 }
 
+// Lightweight completion sample for `Pending` replies (used for MCP tool tracing with zero external map state).
+pub struct TraceSample {
+  pub tool : String
+  pub runtime : String
+  pub start_wall_ns : Int64
+  pub start_mono_ns : Int64
+  pub finished_mono_ns : Int64
+  pub is_error : Bool
+}
+
+// Bounded non-blocking completion observer for `Pending` replies.
+pub struct TraceObserver {
+  cap : Int
+  items : Mutex[Array[TraceSample]]
+}
+
+pub fn TraceObserver::new(cap : Int = 256) -> TraceObserver {
+  TraceObserver::{ cap, items: Mutex::new([]) }
+}
+
+pub fn TraceObserver::push(self : TraceObserver, sample : TraceSample) -> Bool {
+  self.items.with_lock(fn(xs : Array[TraceSample]) -> Bool {
+    if xs.length() >= self.cap { return false }
+    xs.push(sample)
+    true
+  })
+}
+
+pub fn TraceObserver::drain(self : TraceObserver) -> ImmArray[TraceSample] {
+  self.items.with_lock(fn(xs : Array[TraceSample]) -> ImmArray[TraceSample] {
+    let out = xs.to_imm()
+    xs.clear()
+    out
+  })
+}
+
 // A reply to a request held open: told to the HTTP actor that holds it (its `answers`, waking it), or to a
 // channel its caller waits on (`headed`: with its headers, for an answer that goes on elsewhere). One whose client
 // went away meanwhile is dropped. One given while the `Later` handler still runs on the HTTP actor is kept in
@@ -48,6 +85,9 @@ pub struct Pending {
   wait : Option[Channel[Reply]]
   headed : Option[Channel[Headed]]
   inline : Option[(AtomicInt, Channel[Answered])]
+  gone : Option[AtomicInt]
+  cancel : Option[host_runtime::CancelToken]
+  observe : Option[(TraceObserver, String, String, Int64, Int64)]
 }
 
 // A reply with the headers it was given (`Pending::headed`).
@@ -74,11 +114,56 @@ fn Pending::kept(self : Pending, a : Answered) -> Option[Bool] {
 
 pub struct Answered { client : Int; serial : Int64; reply : Reply; headers : ImmArray[(String, String)] }
 
-pub fn Pending::waiting(ch : Channel[Reply]) -> Pending { Pending::{answers:None,client:-1,serial:0L,wait:Some(ch),headed:None,inline:None} }
+pub fn Pending::waiting(ch : Channel[Reply]) -> Pending { Pending::{answers:None,client:-1,serial:0L,wait:Some(ch),headed:None,inline:None,gone:None,cancel:None,observe:None} }
 
-pub fn Pending::headed(ch : Channel[Headed]) -> Pending { Pending::{answers:None,client:-1,serial:0L,wait:None,headed:Some(ch),inline:None} }
+pub fn Pending::waiting_with_gone(ch : Channel[Reply], gone : AtomicInt) -> Pending { Pending::{answers:None,client:-1,serial:0L,wait:Some(ch),headed:None,inline:None,gone:Some(gone),cancel:None,observe:None} }
+
+pub fn Pending::headed(ch : Channel[Headed]) -> Pending { Pending::{answers:None,client:-1,serial:0L,wait:None,headed:Some(ch),inline:None,gone:None,cancel:None,observe:None} }
+
+fn reply_is_mcp_error(status : Int, body : String) -> Bool {
+  if status >= 400 { return true }
+  match base_codec::json_parse(body) {
+    Ok(doc) => {
+      if base_codec::json_get(doc, "error").is_some() { return true }
+      match base_codec::json_get(doc, "result") {
+        Some(res) => base_codec::json_get(res, "isError") is Some(Bool(true))
+        None => false
+      }
+    }
+    Err(_) => false
+  }
+}
+
+pub fn Pending::with_observer(self : Pending, obs : TraceObserver, tool : String, runtime : String, start_wall_ns : Int64, start_mono_ns : Int64) -> Pending {
+  Pending::{..self, observe: Some((obs, tool, runtime, start_wall_ns, start_mono_ns))}
+}
+
+pub fn Pending::cancel_token(self : Pending) -> Option[host_runtime::CancelToken] {
+  self.cancel
+}
+
+pub fn Pending::is_gone(self : Pending) -> Bool {
+  match self.cancel {
+    Some(tok) if host_runtime::cancelled(tok) => return true
+    _ => ()
+  }
+  match self.gone {
+    Some(g) => g.load() != 0
+    None => false
+  }
+}
 
 pub fn Pending::send(self : Pending, r : Reply) -> Bool {
+  if let Some((obs, tool, runtime, start_wall_ns, start_mono_ns)) = self.observe {
+    let _ = obs.push(TraceSample::{
+      tool,
+      runtime,
+      start_wall_ns,
+      start_mono_ns,
+      finished_mono_ns: clock_monotonic_us() * 1000L,
+      is_error: reply_is_mcp_error(r.status, r.body),
+    })
+  }
   match self.kept(Answered::{client:self.client,serial:self.serial,reply:r,headers:[]}) { Some(taken) => return taken; None => () }
   match self.headed { Some(ch) => return ch.send(Headed::{status:r.status,headers:[],body:r.body}); None => () }
   match (self.answers, self.wait) {
@@ -89,6 +174,16 @@ pub fn Pending::send(self : Pending, r : Reply) -> Bool {
 }
 
 pub fn Pending::send_raw(self : Pending, status : Int, headers : Array[(String, String)], body : String) -> Bool {
+  if let Some((obs, tool, runtime, start_wall_ns, start_mono_ns)) = self.observe {
+    let _ = obs.push(TraceSample::{
+      tool,
+      runtime,
+      start_wall_ns,
+      start_mono_ns,
+      finished_mono_ns: clock_monotonic_us() * 1000L,
+      is_error: reply_is_mcp_error(status, body),
+    })
+  }
   let r = Reply::{ status: status, body: body }
   match self.kept(Answered::{client:self.client,serial:self.serial,reply:r,headers:headers.to_imm()}) { Some(taken) => return taken; None => () }
   match self.headed { Some(ch) => return ch.send(Headed::{status:status,headers:headers.to_imm(),body:body}); None => () }
@@ -160,13 +255,19 @@ fn body_chunk(c : Client, b : Body, data : Bytes) -> Bool {
 fn held_later(c : Client, answers : host_runtime::Mailbox[Answered], serial : Int64, f : (Pending) -> Unit) -> Unit {
   let count = AtomicInt::new(0)
   let slot : Channel[Answered] = Channel::new(1)
+  let gone = AtomicInt::new(0)
+  let cancel = host_runtime::CancelToken::new()
   c.held = serial
-  f(Pending::{answers:Some(answers),client:c.out.fd,serial:serial,wait:None,headed:None,inline:Some((count, slot))})
+  c.gone = Some(gone)
+  c.cancel = Some(cancel)
+  f(Pending::{answers:Some(answers),client:c.out.fd,serial:serial,wait:None,headed:None,inline:Some((count, slot)),gone:Some(gone),cancel:Some(cancel),observe:None})
   // (a reply counted before the return is in the channel, or about to be: a send into a channel of one left empty)
   if count.fetch_add(INLINE_SHUT) == 0 { return }
   match slot.recv() {
     Some(a) => {
       c.held = 0L
+      c.gone = None
+      c.cancel = None
       if a.headers.length() > 0 { reply_raw(c, a.reply.status, a.headers.to_array(), a.reply.body) } else { reply(c, a.reply.status.to_string(), a.reply.body) }
     }
     None => ()

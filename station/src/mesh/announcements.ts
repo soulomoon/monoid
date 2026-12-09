@@ -1,7 +1,7 @@
 // Signed, scoped address announcements can pass through other workspace stations.
 // A third party cannot replace a newer address or change a forwarding capability.
 import { createPublicKey, verify } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { MeshDescriptor } from "./endpoint.ts";
 const KEY = /^[0-9a-f]{64}$/;
 const DOMAIN = "mesh-announcement/v1\0";
@@ -49,8 +49,36 @@ export class Announcements {
   readonly #cache = new Map<string, Map<string, Announcement>>();
   #rosterVersion = 0;
   readonly #read: (scope: string, nodes: string[]) => Promise<Announcement[]>;
+  #selectRevStmt: StatementSync | null = null;
+  #selectRowStmt: StatementSync | null = null;
+  #upsertStmt: StatementSync | null = null;
   constructor(db: DatabaseSync, read: (scope: string, nodes: string[]) => Promise<Announcement[]> = async () => []) {
     this.db = db; this.#read = read; db.exec(ANNOUNCEMENT_TABLE);
+  }
+  #selectRev(scope: string, node: string): { revision: unknown } | undefined {
+    this.#selectRevStmt ??= this.db.prepare("SELECT revision FROM mesh_announcements WHERE scope = ? AND node = ?");
+    return this.#selectRevStmt.get(scope, node) as { revision: unknown } | undefined;
+  }
+  #selectRow(scope: string, node: string): { revision: unknown; body: unknown; signature: unknown } | undefined {
+    this.#selectRowStmt ??= this.db.prepare("SELECT revision, body, signature FROM mesh_announcements WHERE scope = ? AND node = ?");
+    return this.#selectRowStmt.get(scope, node) as { revision: unknown; body: unknown; signature: unknown } | undefined;
+  }
+  #upsert(): StatementSync {
+    this.#upsertStmt ??= this.db.prepare(`INSERT INTO mesh_announcements(scope, node, revision, body, signature) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(scope, node) DO UPDATE SET revision = excluded.revision, body = excluded.body, signature = excluded.signature
+      WHERE excluded.revision > mesh_announcements.revision`);
+    return this.#upsertStmt;
+  }
+  #rememberFromRow(scope: string, node: string, row: { revision: unknown; body: unknown; signature: unknown } | undefined): boolean {
+    if (!row || typeof row.body !== "string" || typeof row.signature !== "string") return false;
+    const signed: Announcement = { body: row.body, signature: row.signature };
+    try {
+      const value = announcementOf(signed, scope, new Set([node]));
+      if (value.revision !== Number(row.revision)) return false;
+      return this.#remember(scope, signed);
+    } catch {
+      return false;
+    }
   }
   async load(scope: string, allowed: ReadonlySet<string>): Promise<void> {
     if (allowed.size > 256) throw new Error("too many mesh identities");
@@ -69,7 +97,7 @@ export class Announcements {
       for (const node of nodes.keys()) if (!allowed.has(node)) nodes.delete(node);
     }
   }
-  #remember(scope: string, signed: Announcement): void {
+  #remember(scope: string, signed: Announcement): boolean {
     const value = JSON.parse(signed.body);
     let nodes = this.#cache.get(scope);
     if (!nodes) {
@@ -77,9 +105,10 @@ export class Announcements {
       this.#cache.set(scope, nodes = new Map());
     }
     const old = nodes.get(value.node);
-    if (old && JSON.parse(old.body).revision >= value.revision) return;
+    if (old && JSON.parse(old.body).revision >= value.revision) return false;
     if (!old && nodes.size >= 256) throw new Error("too many cached mesh identities");
     nodes.set(value.node, { ...signed });
+    return true;
   }
   publish(scope: string, descriptor: MeshDescriptor, signer: { id: string; sign(text: string): string }): Announcement {
     descriptorOf(descriptor, scope, signer.id);
@@ -87,14 +116,14 @@ export class Announcements {
     if (cached) {
       const cachedBody = JSON.parse(cached.body);
       if (JSON.stringify(cachedBody.descriptor) === JSON.stringify(descriptor)) {
-        const current = this.db.prepare("SELECT revision FROM mesh_announcements WHERE scope = ? AND node = ?").get(scope, signer.id);
+        const current = this.#selectRev(scope, signer.id);
         if (current && Number(current.revision) === cachedBody.revision) return { ...cached };
       }
     }
     this.db.exec("BEGIN IMMEDIATE");
     let committed = false;
     try {
-      const old = this.db.prepare("SELECT revision, body, signature FROM mesh_announcements WHERE scope = ? AND node = ?").get(scope, signer.id);
+      const old = this.#selectRow(scope, signer.id);
       if (old && JSON.stringify(JSON.parse(String(old.body)).descriptor) === JSON.stringify(descriptor)) {
         this.db.exec("COMMIT"); committed = true;
         const signed = { body: String(old.body), signature: String(old.signature) };
@@ -114,18 +143,66 @@ export class Announcements {
     } catch (error) { if (!committed) this.db.exec("ROLLBACK"); throw error; }
   }
   take(raw: Announcement, scope: string, allowed: ReadonlySet<string>): boolean {
-    const value = announcementOf(raw, scope, allowed);
-    const cached = this.#cache.get(scope)?.get(value.node);
-    if (cached && JSON.parse(cached.body).revision >= value.revision) return false;
-    const changed = this.#keep(scope, value.node, value.revision, raw);
-    if (changed) this.#remember(scope, raw);
-    return changed;
+    return this.takeMany([raw], scope, allowed);
+  }
+  takeMany(records: readonly Announcement[], scope: string, allowed: ReadonlySet<string>, generations?: ReadonlyMap<string, number>): boolean {
+    return this.takeManyDetailed(records, scope, allowed, generations).changed;
+  }
+  takeManyDetailed(
+    records: readonly Announcement[],
+    scope: string,
+    allowed: ReadonlySet<string>,
+    generations?: ReadonlyMap<string, number>,
+  ): { changed: boolean; cacheUpdated: boolean } {
+    if (allowed.size > 256) throw new Error("too many mesh identities");
+    if (this.db.isTransaction) throw new Error("cannot take mesh announcements inside an active transaction");
+    if (records.length === 0) return { changed: false, cacheUpdated: false };
+    // Validate the complete batch before keeping any part of it, then deduplicate by node keeping highest revision.
+    const newest = new Map<string, { value: Announced; raw: Announcement }>();
+    for (const raw of records) {
+      const value = announcementOf(raw, scope, allowed);
+      if (generations && value.descriptor.binding.generation < (generations.get(value.node) ?? 0)) {
+        throw new Error("stale mesh binding generation");
+      }
+      const prev = newest.get(value.node);
+      if (!prev || value.revision > prev.value.revision) newest.set(value.node, { value, raw });
+    }
+    const pending: { value: Announced; raw: Announcement }[] = [];
+    const scopeCache = this.#cache.get(scope);
+    let cacheUpdated = false;
+    for (const entry of newest.values()) {
+      const cached = scopeCache?.get(entry.value.node);
+      if (cached && JSON.parse(cached.body).revision >= entry.value.revision) continue;
+      // Read-only WAL check avoids acquiring a write lock on cache miss when DB already holds >= revision, and warms cache.
+      const existing = this.#selectRow(scope, entry.value.node);
+      if (existing && Number(existing.revision) >= entry.value.revision) {
+        if (this.#rememberFromRow(scope, entry.value.node, existing)) cacheUpdated = true;
+        continue;
+      }
+      pending.push(entry);
+    }
+    if (pending.length === 0) return { changed: false, cacheUpdated };
+    const written: Announcement[] = [];
+    const raced: string[] = [];
+    this.db.exec("BEGIN IMMEDIATE");
+    let committed = false;
+    try {
+      for (const entry of pending) {
+        if (this.#keep(scope, entry.value.node, entry.value.revision, entry.raw)) written.push(entry.raw);
+        else raced.push(entry.value.node);
+      }
+      this.db.exec("COMMIT");
+      committed = true;
+    } catch (error) {
+      if (!committed) this.db.exec("ROLLBACK");
+      throw error;
+    }
+    for (const raw of written) if (this.#remember(scope, raw)) cacheUpdated = true;
+    for (const node of raced) if (this.#rememberFromRow(scope, node, this.#selectRow(scope, node))) cacheUpdated = true;
+    return { changed: written.length > 0, cacheUpdated };
   }
   #keep(scope: string, node: string, revision: number, signed: Announcement) {
-    const result = this.db.prepare(`INSERT INTO mesh_announcements(scope, node, revision, body, signature) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(scope, node) DO UPDATE SET revision = excluded.revision, body = excluded.body, signature = excluded.signature
-      WHERE excluded.revision > mesh_announcements.revision`)
-      .run(scope, node, revision, signed.body, signed.signature);
+    const result = this.#upsert().run(scope, node, revision, signed.body, signed.signature);
     return Number(result.changes) === 1;
   }
   list(scope: string, allowed: ReadonlySet<string>): Announcement[] {

@@ -1,0 +1,476 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "http1"
+import "jscase"
+import "station_common"
+
+// Member-door preview proxy (`/preview/:port/<path>`, station/src/api/admin.ts + station/src/jobs/preview.ts):
+// runs on its own bounded `PreviewPool` (never occupying the shared 4-thread `WaitPool`), strictly validates
+// RFC 7230 method/path/header names & values against CR/LF request smuggling, dials `127.0.0.1` with `::1`
+// fallback, and streams responses via `MemberAsk::stream`/`more` with `read_more()` backpressure so SSE
+// and arbitrarily large bodies pass through without buffering or truncation.
+
+let MEMBER_PREVIEW_HEAD_MOST : Int = 65536
+let MEMBER_PREVIEW_HEAD_TIMEOUT_MS : Int = 30000
+let MEMBER_PREVIEW_IDLE_TIMEOUT_MS : Int = 300000
+let MEMBER_PREVIEW_CHUNK_SIZE : Int = 65536
+let MEMBER_PREVIEW_ACK_WINDOW : Int = 262144
+
+struct PreviewSlot {
+  cancel : host_runtime::CancelToken
+  ready : Channel[Bool]
+}
+
+struct PreviewPool {
+  active : Mutex[Map[Int64, PreviewSlot]]
+  count : AtomicInt
+  stopped : AtomicInt
+  max_concurrent : Int
+}
+
+fn PreviewPool::new(max_concurrent : Int) -> PreviewPool {
+  PreviewPool::{
+    active: Mutex::new(Map::new()),
+    count: AtomicInt::new(0),
+    stopped: AtomicInt::new(0),
+    max_concurrent: max_concurrent,
+  }
+}
+
+fn PreviewPool::gone(self : PreviewPool, token : Int64) -> Unit {
+  let m = self.active.lock()
+  let slot = m.get(token)
+  let _ = m.remove(token)
+  self.active.unlock()
+  match slot {
+    Some(sl) => {
+      host_runtime::cancel(sl.cancel)
+      sl.ready.close()
+    }
+    None => ()
+  }
+}
+
+fn PreviewPool::ready(self : PreviewPool, token : Int64) -> Unit {
+  let m = self.active.lock()
+  let slot = m.get(token)
+  self.active.unlock()
+  match slot {
+    Some(sl) => { let _ = sl.ready.send(true) }
+    None => ()
+  }
+}
+
+fn PreviewPool::stop(self : PreviewPool) -> Unit {
+  self.stopped.store(1)
+  let m = self.active.lock()
+  let slots : Array[PreviewSlot] = []
+  for k in m.keys() {
+    match m.get(k) { Some(sl) => slots.push(sl); None => () }
+  }
+  m.clear()
+  self.active.unlock()
+  for sl in slots {
+    host_runtime::cancel(sl.cancel)
+    sl.ready.close()
+  }
+}
+
+fn PreviewPool::release(self : PreviewPool, token : Int64) -> Unit {
+  let m = self.active.lock()
+  let slot = m.get(token)
+  let _ = m.remove(token)
+  self.active.unlock()
+  match slot {
+    Some(sl) => sl.ready.close()
+    None => ()
+  }
+  let _ = self.count.fetch_add(-1)
+}
+
+fn PreviewPool::submit(
+  self : PreviewPool,
+  w : World,
+  s : Scope,
+  data : String,
+  ask : host_mesh::MemberAsk,
+  port : Int,
+  upstream_path : String,
+) -> Bool {
+  if self.stopped.load() != 0 { return false }
+  if self.count.fetch_add(1) >= self.max_concurrent {
+    let _ = self.count.fetch_add(-1)
+    return false
+  }
+  let token = ask.token()
+  let slot = PreviewSlot::{ cancel: host_runtime::CancelToken::new(), ready: Channel::new(1) }
+  let m = self.active.lock()
+  if self.stopped.load() != 0 {
+    self.active.unlock()
+    slot.ready.close()
+    let _ = self.count.fetch_add(-1)
+    return false
+  }
+  m.set(token, slot)
+  self.active.unlock()
+  let pool = self
+  spawn(s, fn() -> Unit {
+    run_member_preview(w, data, ask, port, upstream_path, slot)
+    pool.release(token)
+  })
+  true
+}
+
+pub fn member_preview_target(path : String) -> Option[(Int, String)] {
+  if !path.starts_with("/preview/") { return None }
+  let rest = path.slice(9, path.length())
+  let at = rest.index_of("/")
+  let (port_str, target) = if at >= 0 { (rest.slice(0, at), rest.slice(at, rest.length())) } else { (rest, "/") }
+  if port_str.length() == 0 || port_str.length() > 5 { return None }
+  let mut port = 0
+  for i in 0..<port_str.length() {
+    let d = port_str.code_unit_at(i) - 48
+    if d < 0 || d > 9 { return None }
+    port = port * 10 + d
+  }
+  if port < 1 || port > 65535 { return None }
+  Some((port, target))
+}
+
+// RFC 7230 tchar token validation (used for HTTP method and header names).
+pub fn is_preview_token(s : String) -> Bool {
+  if s.length() == 0 { return false }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+    c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 ||
+    c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+    if !ok { return false }
+  }
+  true
+}
+
+// Strict request-target validation matching Node http.request (`ERR_UNESCAPED_CHARACTERS`):
+// must start with `/` and contain only visible ASCII `0x21..=0x7E` (no whitespace, CR, LF, NUL, CTL, or non-ASCII).
+pub fn is_preview_path_safe(path : String) -> Bool {
+  let b = path.to_bytes()
+  if b.length() == 0 || (b[0].to_int() & 0xFF) != 47 { return false }
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c < 33 || c > 126 { return false }
+  }
+  true
+}
+
+// Reject CR, LF, and NUL in HTTP header values to prevent header injection / request smuggling.
+pub fn is_preview_header_value_safe(v : String) -> Bool {
+  let b = v.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c == 0 || c == 10 || c == 13 { return false }
+  }
+  true
+}
+
+fn is_preview_hop_header(kl : String) -> Bool {
+  kl == "connection" || kl == "keep-alive" || kl == "proxy-connection" || kl == "proxy-authorization" ||
+  kl == "transfer-encoding" || kl == "upgrade" || kl == "te" || kl == "trailer" ||
+  kl == "host" || kl == "authorization" || kl == "traceparent" || kl == "tracestate" ||
+  kl == "stillfail-lang"
+}
+
+fn is_preview_framing_header(kl : String) -> Bool {
+  kl == "x-frame-options" || kl == "content-security-policy" || kl == "content-security-policy-report-only"
+}
+
+pub fn rewrite_member_preview_location(loc : String, port : Int) -> String {
+  let p = port.to_string()
+  let origins = [
+    "http://localhost:" + p,
+    "https://localhost:" + p,
+    "http://127.0.0.1:" + p,
+    "https://127.0.0.1:" + p,
+    "http://[::1]:" + p,
+    "https://[::1]:" + p,
+  ]
+  let lower = jscase::ascii_lower(loc)
+  for orig in origins {
+    if lower.starts_with(orig) {
+      let rest = loc.slice(orig.length(), loc.length())
+      if rest == "" { return "/" }
+      let c = rest.code_unit_at(0)
+      if c == 47 { return rest }
+      if c == 63 || c == 35 { return "/" + rest }
+      return loc
+    }
+  }
+  loc
+}
+
+pub fn filter_member_preview_resp_headers(headers : Array[http1::Header], port : Int) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let idx : Map[String, Int] = Map::new()
+  for h in headers {
+    let kl = jscase::ascii_lower(h.name)
+    if is_preview_hop_header(kl) || is_preview_framing_header(kl) || kl == "content-length" { continue }
+    let hv = if kl == "location" { rewrite_member_preview_location(h.value, port) } else { h.value }
+    match idx.get(kl) {
+      Some(i) => out[i] = (kl, out[i].1 + ", " + hv)
+      None => {
+        idx.set(kl, out.length())
+        out.push((kl, hv))
+      }
+    }
+  }
+  out
+}
+
+fn member_preview_route(
+  w : World,
+  s : Scope,
+  data : String,
+  previews : Option[PreviewPool],
+  ask : host_mesh::MemberAsk,
+  path : String,
+  query : String,
+) -> Option[Option[host_http::Reply]] {
+  let (port, target) = match member_preview_target(path) {
+    Some(t) => t
+    None => return None
+  }
+  let pool = match previews {
+    Some(p) => p
+    None => return Some(Some(said(503, "preview proxy is unavailable")))
+  }
+  let upstream_path = if query != "" { target + "?" + query } else { target }
+  if pool.submit(w, s, data, ask, port, upstream_path) {
+    Some(None)
+  } else {
+    Some(Some(said(503, "the station is busy; try again shortly")))
+  }
+}
+
+fn member_preview_plain(ask : host_mesh::MemberAsk, status : Int, msg : String) -> Unit {
+  ask.answer_headers(status, [("content-type", "text/plain; charset=utf-8")], msg)
+}
+
+pub fn build_member_preview_request_checked(
+  method : String,
+  upstream_path : String,
+  port : Int,
+  headers_json : String,
+  body_len : Int,
+) -> Result[String, String] {
+  if !is_preview_path_safe(upstream_path) { return Err("Request path contains unescaped characters") }
+  let sb = StringBuilder()
+  sb.write_string(method + " " + upstream_path + " HTTP/1.1\r\n")
+  sb.write_string("host: localhost:" + port.to_string() + "\r\n")
+  sb.write_string("connection: close\r\n")
+  sb.write_string("accept-encoding: identity\r\n")
+  let mut has_cl = false
+  match base_codec::json_parse(headers_json) {
+    Ok(Obj(fs)) => {
+      for kv in fs {
+        let kl = jscase::ascii_lower(kv.0)
+        if !is_preview_token(kv.0) { return Err("Invalid header name") }
+        if is_preview_hop_header(kl) || kl == "accept-encoding" || kl.starts_with("x-stillfail-") { continue }
+        if kl == "content-length" { has_cl = true; continue }
+        match kv.1 {
+          Str(v) => {
+            if !is_preview_header_value_safe(v) { return Err("Invalid character in header content") }
+            sb.write_string(kv.0 + ": " + v + "\r\n")
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  if body_len > 0 || has_cl {
+    sb.write_string("content-length: " + body_len.to_string() + "\r\n")
+  }
+  sb.write_string("\r\n")
+  Ok(sb.to_string())
+}
+
+fn dial_preview_loopback(port : Int, cfd : Int) -> Result[Int64, String] {
+  match host_native::sock_dial("127.0.0.1", port, cfd, 5000) {
+    Ok(h) => Ok(h)
+    Err(e4) => {
+      match host_native::sock_dial("::1", port, cfd, 5000) {
+        Ok(h) => Ok(h)
+        Err(_) => Err(e4)
+      }
+    }
+  }
+}
+
+fn run_member_preview(
+  w : World,
+  data : String,
+  ask : host_mesh::MemberAsk,
+  port : Int,
+  upstream_path : String,
+  slot : PreviewSlot,
+) -> Unit {
+  let words = member_words(w, data, ask.headers)
+  if !is_preview_token(ask.method) {
+    member_preview_plain(ask, 400, words.tr("station.preview.badMethod", [("method", ask.method)]))
+    return
+  }
+  let send_502 = fn(detail : String) -> Unit {
+    member_preview_plain(ask, 502, words.tr("station.preview.noAnswerSaying", [("port", port.to_string()), ("error", detail)]))
+  }
+  let body_bytes = ask.body.to_bytes()
+  let req_head = match build_member_preview_request_checked(ask.method, upstream_path, port, ask.headers, body_bytes.length()) {
+    Ok(h) => h
+    Err(e) => { send_502(e); return }
+  }
+  let cfd = host_runtime::subscribe(slot.cancel)
+  let conn = match dial_preview_loopback(port, cfd) {
+    Ok(h) => h
+    Err(e) => {
+      if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+      if !host_runtime::cancelled(slot.cancel) { send_502(e) }
+      return
+    }
+  }
+  let write_err = match host_native::sock_write(conn, req_head.to_bytes(), cfd, 15000) {
+    Err(e) => Some(e)
+    Ok(_) => if body_bytes.length() > 0 {
+      match host_native::sock_write(conn, body_bytes, cfd, 15000) { Err(e) => Some(e); Ok(_) => None }
+    } else { None }
+  }
+  match write_err {
+    Some(e) => {
+      host_native::sock_close(conn)
+      if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+      if !host_runtime::cancelled(slot.cancel) { send_502(e) }
+      return
+    }
+    None => ()
+  }
+  let parts : Array[Bytes] = []
+  let mut rx_len = 0
+  let mut held = Bytes::new(0)
+  let mut head : Option[(http1::Response, Int)] = None
+  while head is None && rx_len < MEMBER_PREVIEW_HEAD_MOST {
+    if host_runtime::cancelled(slot.cancel) { break }
+    let piece = match host_native::sock_read(conn, cfd, MEMBER_PREVIEW_HEAD_TIMEOUT_MS) {
+      Ok(b) => b
+      Err(e) => {
+        host_native::sock_close(conn)
+        if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+        if !host_runtime::cancelled(slot.cancel) { send_502(e) }
+        return
+      }
+    }
+    if piece.length() == 0 {
+      host_native::sock_close(conn)
+      if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+      if !host_runtime::cancelled(slot.cancel) { send_502("connection closed") }
+      return
+    }
+    parts.push(piece)
+    rx_len += piece.length()
+    held = station_common::bytes_concat_all(parts)
+    match http1::parse_response(held) {
+      Ok(http1::ParseStatus::Complete(r, used)) => head = Some((r, used))
+      Ok(http1::ParseStatus::Partial) => ()
+      Err(e) => {
+        host_native::sock_close(conn)
+        if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+        if !host_runtime::cancelled(slot.cancel) { send_502(http1::http_error_string(e)) }
+        return
+      }
+    }
+  }
+  let (res, used) = match head {
+    Some(h) => h
+    None => {
+      host_native::sock_close(conn)
+      if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+      if !host_runtime::cancelled(slot.cancel) { send_502("response header too large") }
+      return
+    }
+  }
+  let out_headers = filter_member_preview_resp_headers(res.headers, port)
+  if ask.method == "HEAD" || res.status == 204 || res.status == 205 || res.status == 304 {
+    host_native::sock_close(conn)
+    if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+    ask.answer_headers(res.status, out_headers, "")
+    return
+  }
+  if !ask.stream(res.status, out_headers, "") {
+    host_native::sock_close(conn)
+    if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+    return
+  }
+  let mut unacked = 0
+  let send_chunk = fn(data : Bytes) -> Bool {
+    let mut off = 0
+    while off < data.length() {
+      if host_runtime::cancelled(slot.cancel) { return false }
+      let end_at = if off + MEMBER_PREVIEW_CHUNK_SIZE < data.length() { off + MEMBER_PREVIEW_CHUNK_SIZE } else { data.length() }
+      let slice = if off == 0 && end_at == data.length() { data } else { station_common::bytes_slice(data, off, end_at) }
+      if !ask.more(slice.to_string(), false) { return false }
+      unacked += slice.length()
+      if unacked >= MEMBER_PREVIEW_ACK_WINDOW {
+        let _ = ask.read_more()
+        match slot.ready.recv() {
+          Some(_) => unacked = 0
+          None => return false
+        }
+      }
+      off = end_at
+    }
+    true
+  }
+  let chunked = res.framing is http1::Framing::Chunked
+  let decoder = http1::ChunkedDecoder::new()
+  let mut remaining : Int64 = match res.framing { http1::Framing::ContentLength(n) => n; _ => -1L }
+  let mut pending = station_common::bytes_slice(held, used, held.length())
+  let mut ended = false
+  let mut alive = true
+  while !ended && alive && !host_runtime::cancelled(slot.cancel) {
+    if pending.length() == 0 {
+      if remaining == 0L { break }
+      match host_native::sock_read(conn, cfd, MEMBER_PREVIEW_IDLE_TIMEOUT_MS) {
+        Ok(b) if b.length() > 0 => pending = b
+        _ => break
+      }
+    }
+    if chunked {
+      decoder.feed(pending)
+      pending = Bytes::new(0)
+      while alive {
+        match decoder.next() {
+          Ok(http1::ChunkStep::Data(d)) => if !send_chunk(d) { alive = false }
+          Ok(http1::ChunkStep::NeedMore) => break
+          Ok(http1::ChunkStep::Done(_)) => { ended = true; break }
+          Err(_) => { alive = false; break }
+        }
+      }
+    } else if remaining >= 0L {
+      let take = if pending.length().to_int64() > remaining { remaining.to_int() } else { pending.length() }
+      let piece = if take == pending.length() { pending } else { station_common::bytes_slice(pending, 0, take) }
+      pending = Bytes::new(0)
+      if !send_chunk(piece) { alive = false }
+      remaining -= take.to_int64()
+      if remaining == 0L { ended = true }
+    } else {
+      let piece = pending
+      pending = Bytes::new(0)
+      if !send_chunk(piece) { alive = false }
+    }
+  }
+  if alive && !host_runtime::cancelled(slot.cancel) {
+    let _ = ask.more("", true)
+  }
+  host_native::sock_close(conn)
+  if cfd >= 0 { host_runtime::unsubscribe(w, slot.cancel, cfd) }
+}

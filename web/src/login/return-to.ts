@@ -13,3 +13,20 @@ export function returnTo(query: string): string {
     return "/";
   }
 }
+
+/** The sign-in page's address for a page at `at`, which it comes back to whole once signed in: its path, query and
+ * fragment (an invitation's token is its fragment, `/invite#<token>`). */
+export function signInFrom(at: { pathname: string; search: string; hash: string }): string {
+  return `/login?return_to=${encodeURIComponent(at.pathname + at.search + at.hash)}`;
+}
+
+/** Where a sign-in kept as `raw` (signin.ts's pending record, this tab's) began: where trying it again goes back to,
+ * the root for a record that is none or not one. */
+export function begunAt(raw: string | null): string {
+  try {
+    const to = (JSON.parse(raw ?? "null") as { returnTo?: unknown } | null)?.returnTo;
+    return typeof to === "string" ? returnTo(new URLSearchParams({ return_to: to }).toString()) : "/";
+  } catch {
+    return "/";
+  }
+}

@@ -1,8 +1,10 @@
 import "base_codec"
 import "host_mesh"
 import "sql_db"
+import "station_common"
 import "station_jobs"
 import "station_store"
+import "station_sys"
 
 test "queued jobs keep their slot and launch time through the shared store" {
   let request = station_store::JobRecord::{
@@ -125,4 +127,93 @@ test "classification writes a known project and tag changes to the admitted thre
   let thread = match db.first("SELECT project,tags FROM threads WHERE id=1",[]) { Ok(Some(r)) => r; _ => panic("missing thread") }
   debug_assert(text_column(thread,"project")=="Fixture Project" && text_column(thread,"tags")=="[\"new\"]","both fields persisted")
   db.close()
+}
+
+test "session.file binary mode serves 1 MiB raw PeerAnswer bytes while omitting binary preserves legacy 256 KiB base64" {
+  let root = scratch("peer-file-binary")
+  let room = root + "/room"
+  let uploads = room + "/uploads"
+  debug_assert(station_sys::mkdir_p(uploads), "mkdir uploads")
+  let big_len = 400000
+  let raw = Bytes::new(big_len)
+  for i in 0..<big_len { raw[i] = ((i * 31 + 7) % 251).to_byte() }
+  let file_path = uploads + "/sample.bin"
+  debug_assert(station_sys::write_file_atomic(file_path, raw), "write sample.bin")
+
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "schema")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:bin','ember','bin','claude','local',?1,'tok',1,1,'team')", [base_codec::json_str(room)]).is_ok(), "session")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'chat','CHAT','1',1,'chat:bin')", []).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:bin','ember',1)", []).is_ok(), "membership")
+  let thread = match db.first("SELECT * FROM threads WHERE id=1", []) { Ok(Some(r)) => r; _ => panic("thread") }
+  let cloud = base_codec::json_obj([("workspace", base_codec::json_str("team"))])
+
+  // 1. Binary opt-in returns the whole 400 KiB payload in a single raw PeerAnswer chunk with no base64 "data" field.
+  let req_bin = base_codec::json_obj([
+    ("chat", base_codec::json_str("chat:bin")),
+    ("path", base_codec::json_str(file_path)),
+    ("offset", base_codec::json_int64(0L)),
+    ("binary", base_codec::json_bool(true)),
+  ])
+  let ans_bin = match peer_file_in(db, root, cloud, "team", thread, req_bin) {
+    Ok(a) => a
+    Err(e) => panic("binary peer_file_in failed: " + e.message)
+  }
+  debug_assert(base_codec::json_get(ans_bin.json(), "data").is_none(), "binary reply omits JSON base64 data field")
+  debug_assert(prop(ans_bin.json(), "eof") is Bool(true), "400 KiB fits in single 1 MiB binary chunk")
+  debug_assert(station_common::json_strict_int64_field(ans_bin.json(), "size") == Some(big_len.to_int64()), "exact size")
+  let (got_bin, bin_cap) = match peer_file_chunk_bytes(ans_bin) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(bin_cap == PEER_FILE_BINARY_CHUNK && got_bin.length() == big_len, "binary chunk cap and length")
+  debug_assert(got_bin[0] == raw[0] && got_bin[big_len - 1] == raw[big_len - 1] && got_bin[262144] == raw[262144], "binary bytes exact match")
+
+  // 2. Legacy request (without "binary") returns 256 KiB base64 in "data" with bytes=None, and client decodes it seamlessly.
+  let req_leg0 = base_codec::json_obj([
+    ("chat", base_codec::json_str("chat:bin")),
+    ("path", base_codec::json_str(file_path)),
+    ("offset", base_codec::json_int64(0L)),
+  ])
+  let ans_leg0 = match peer_file_in(db, root, cloud, "team", thread, req_leg0) {
+    Ok(a) => a
+    Err(e) => panic("legacy peer_file_in chunk 0 failed: " + e.message)
+  }
+  debug_assert(ans_leg0.bytes().is_none(), "legacy reply uses JSON base64 without binary attachment")
+  debug_assert(prop(ans_leg0.json(), "eof") is Bool(false), "legacy chunk 0 is capped at 256 KiB")
+  let (got_leg0, leg_cap0) = match peer_file_chunk_bytes(ans_leg0) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(leg_cap0 == PEER_FILE_LEGACY_CHUNK && got_leg0.length() == 262144, "legacy chunk 0 size")
+  debug_assert(got_leg0[0] == raw[0] && got_leg0[262143] == raw[262143], "legacy chunk 0 bytes match")
+
+  let req_leg1 = base_codec::json_obj([
+    ("chat", base_codec::json_str("chat:bin")),
+    ("path", base_codec::json_str(file_path)),
+    ("offset", base_codec::json_int64(262144L)),
+  ])
+  let ans_leg1 = match peer_file_in(db, root, cloud, "team", thread, req_leg1) {
+    Ok(a) => a
+    Err(e) => panic("legacy peer_file_in chunk 1 failed: " + e.message)
+  }
+  debug_assert(prop(ans_leg1.json(), "eof") is Bool(true), "legacy chunk 1 reaches EOF")
+  let (got_leg1, _) = match peer_file_chunk_bytes(ans_leg1) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(got_leg1.length() == big_len - 262144 && got_leg1[0] == raw[262144] && got_leg1[got_leg1.length() - 1] == raw[big_len - 1], "legacy chunk 1 bytes match")
+
+  // 3. Empty (0-byte) file in binary mode returns Some(empty) + eof=true, and malformed fallback without "data" fails.
+  let empty_path = uploads + "/empty.bin"
+  debug_assert((station_jobs::sys_fs().write_bytes)(empty_path, Bytes::new(0)), "write empty.bin")
+  let req_empty = base_codec::json_obj([
+    ("chat", base_codec::json_str("chat:bin")),
+    ("path", base_codec::json_str(empty_path)),
+    ("offset", base_codec::json_int64(0L)),
+    ("binary", base_codec::json_bool(true)),
+  ])
+  let ans_empty = match peer_file_in(db, root, cloud, "team", thread, req_empty) {
+    Ok(a) => a
+    Err(e) => panic("empty binary peer_file_in failed: " + e.message)
+  }
+  debug_assert(ans_empty.bytes().is_some() && prop(ans_empty.json(), "eof") is Bool(true), "empty file binary reply has bytes and eof=true")
+  let (got_empty, _) = match peer_file_chunk_bytes(ans_empty) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(got_empty.length() == 0, "empty file decodes to 0 bytes")
+  let bad_ans = host_mesh::PeerAnswer::of(base_codec::json_obj([("size", base_codec::json_int64(10L)), ("eof", base_codec::json_bool(true))]), None)
+  debug_assert(peer_file_chunk_bytes(bad_ans) is Err(_), "missing bytes and data must fail")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
 }

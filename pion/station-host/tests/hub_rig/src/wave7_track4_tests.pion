@@ -1,0 +1,587 @@
+// Wave 7 Track 4 parity suites:
+// 1. wave7-archive-marks-async: live ReadIndexBuilder::start_with_gate worker auto-retrying SQLITE_BUSY for KEY_ARCHIVE_MARKS
+// 2. wave7-recent-chat-worker: live ReadIndexBuilder::start_with_gate worker deferring RecentChat under handover & write lock
+// 3. wave7-turn-counts-worker: live ReadIndexBuilder::start_with_gate worker deferring TurnCounts under handover & write lock
+// 4. wave7-default-visibility-live: live actor + loopback mock Jev HTTP server for auto+tiers unhold & auto-without-tiers async listing
+
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn w7_tmp(tag : String) -> String {
+  let seq = HUB_RIG_SEQ.fetch_add(1)
+  let raw = station_sys::tmpdir() + "/sf-w7-" + tag + "-" + station_sys::random_hex(6).unwrap_or("0") + "-" + seq.to_string()
+  let _ = station_sys::mkdir_p(raw)
+  station_sys::realpath(raw).unwrap_or(raw)
+}
+
+fn w7_count(db : sql_db::Db, sql : String) -> Int64 {
+  match db.all(sql, []) {
+    Ok(rows) if rows.length() == 1 => match rows[0].get("n") {
+      Some(base_codec::Json::Num(n, _)) => n.to_int64()
+      _ => -1L
+    }
+    _ => -1L
+  }
+}
+
+// 1. station/test/mb-archive-marks.test.ts:74-113
+// Exercises the real async ReadIndexBuilder::start_with_gate background worker thread under a foreground
+// BEGIN IMMEDIATE write lock -> automatic SQLITE_BUSY retry without dropping KEY_ARCHIVE_MARKS -> completion.
+fn suite_wave7_archive_marks_async(w : World) -> Unit {
+  let dir = w7_tmp("am-async")
+  let db_path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("open store: " + e.message)
+  }
+  let db = store.db
+  rig_assert(
+    db.exec(
+      "DROP TRIGGER IF EXISTS archive_pin_before_add; DROP TRIGGER IF EXISTS archive_pin_add; DROP TRIGGER IF EXISTS archive_pin_before_change; DROP TRIGGER IF EXISTS archive_pin_change; DROP TRIGGER IF EXISTS archive_pin_drop;" +
+      "DROP TRIGGER IF EXISTS archive_keep_before_add; DROP TRIGGER IF EXISTS archive_keep_add; DROP TRIGGER IF EXISTS archive_keep_before_change; DROP TRIGGER IF EXISTS archive_keep_change; DROP TRIGGER IF EXISTS archive_keep_drop;" +
+      "DROP TABLE IF EXISTS archive_pin_rows; DROP TABLE IF EXISTS archive_keep_rows; DROP TABLE IF EXISTS archive_pin_replaced; DROP TABLE IF EXISTS archive_keep_replaced; DROP TABLE IF EXISTS archive_mark_meta;",
+    ).is_ok(),
+    "drop archive mark tables",
+  )
+  rig_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<200 {
+        let tid = (i + 1).to_int64()
+        let key = "chat:ama-" + i.to_string()
+        rig_assert(
+          d.run(
+            "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(?1,'ember','CHAT',?2,?3,1)",
+            [sql_db::int64_to_json(tid), base_codec::json_str("ts-" + i.to_string()), base_codec::json_str("t-" + i.to_string())],
+          ).is_ok(),
+          "insert thread",
+        )
+        rig_assert(
+          d.run(
+            "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?2,1,100,'ws1')",
+            [base_codec::json_str(key), base_codec::json_str("tok-" + i.to_string())],
+          ).is_ok(),
+          "insert session",
+        )
+        rig_assert(
+          d.run(
+            "INSERT INTO pins(viewer,session,at) VALUES('alice@example.com',?1,?2)",
+            [base_codec::json_str(key), base_codec::json_int(1000 + i)],
+          ).is_ok(),
+          "insert pin",
+        )
+        if i % 2 == 0 {
+          rig_assert(
+            d.run(
+              "INSERT OR REPLACE INTO kept_chats(viewer,thread) VALUES('alice@example.com',?1)",
+              [sql_db::int64_to_json(tid)],
+            ).is_ok(),
+            "insert kept_chat",
+          )
+        }
+      }
+      Ok(())
+    }).is_ok(),
+    "seed archive marks",
+  )
+  rig_assert(!(readops_chats::archive_marks_ready(db) is Ok(true)), "not ready before worker")
+
+  let parent_stop = host_runtime::CancelToken::new()
+  let fg_writer = match sql_db::Db::attach(db_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("attach fg_writer: " + e.message)
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let builder = host_sessions::ReadIndexBuilder::start_with_gate(w, s, db_path, parent_stop, false)
+    let cancel = host_runtime::CancelToken::new()
+    let waiter = match builder.try_register_waiter("\u{0}archive_marks", cancel) {
+      Some(ch) => ch
+      None => panic("register KEY_ARCHIVE_MARKS waiter")
+    }
+    let before_retries = builder.busy_retries()
+    rig_assert(fg_writer.exec("BEGIN IMMEDIATE").is_ok(), "fg_writer acquires BEGIN IMMEDIATE")
+    builder.release_handover()
+    let delta = lpn_wait_busy_retry(w, builder, before_retries)
+    rig_assert(delta >= 1, "background worker must record >=1 SQLITE_BUSY retry, got " + delta.to_string())
+    match waiter.recv_timeout(0L) {
+      Err(_) => ()
+      _ => panic("waiter must not resolve while fg_writer holds BEGIN IMMEDIATE")
+    }
+    rig_assert(!(readops_chats::archive_marks_ready(db) is Ok(true)), "still not ready under write lock")
+
+    rig_assert(fg_writer.exec("ROLLBACK").is_ok(), "fg_writer rollback")
+    match waiter.recv_timeout(5000L) {
+      Ok(Some(Ok(_))) => ()
+      _ => panic("expected background worker to resolve KEY_ARCHIVE_MARKS Ok")
+    }
+    builder.stop()
+  })
+  fg_writer.close()
+
+  rig_assert(readops_chats::archive_marks_ready(db) is Ok(true), "archive_marks_ready == true after worker auto-retry")
+  rig_assert(w7_count(db, "SELECT COUNT(*) AS n FROM archive_pin_rows") == 200L, "all 200 pins indexed")
+  rig_assert(w7_count(db, "SELECT COUNT(*) AS n FROM archive_keep_rows") == 100L, "all 100 kept_chats indexed")
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+// 2. station/test/mb-recent-chat.test.ts:172-192
+// Exercises the real async ReadIndexBuilder::start_with_gate worker for RecentChat scope preparation
+// with handover deferral and foreground BEGIN IMMEDIATE write-lock SQLITE_BUSY retry.
+fn suite_wave7_recent_chat_worker(w : World) -> Unit {
+  let dir = w7_tmp("rc-worker")
+  let db_path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("open store: " + e.message)
+  }
+  let db = store.db
+  rig_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      rig_assert(
+        d.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('sa','ember','thread','claude','cc','/w','ta',1,100,'A'),('sb','ember','thread','claude','cc','/w','tb',1,100,'B')", []).is_ok(),
+        "insert sessions",
+      )
+      for i in 0..<100 {
+        let tid = (i + 1).to_int64()
+        let owner = if i % 2 == 0 { "sa" } else { "sb" }
+        rig_assert(
+          d.run(
+            "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'ember','CHAT',?2,?3,?4,?5)",
+            [sql_db::int64_to_json(tid), base_codec::json_str("rc-" + i.to_string()), base_codec::json_str("chat " + i.to_string()), base_codec::json_int(i), base_codec::json_str(owner)],
+          ).is_ok(),
+          "insert thread",
+        )
+        rig_assert(
+          d.run(
+            "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)",
+            [sql_db::int64_to_json(tid), base_codec::json_str(owner)],
+          ).is_ok(),
+          "join thread",
+        )
+        rig_assert(
+          d.run(
+            "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person','alice@example.com','body',?2)",
+            [sql_db::int64_to_json(tid), base_codec::json_int(1000 + i)],
+          ).is_ok(),
+          "insert entry",
+        )
+      }
+      Ok(())
+    }).is_ok(),
+    "seed recent chat db",
+  )
+
+  let scope_key = "rc:1:A\u{1}1:A"
+  let parent_stop = host_runtime::CancelToken::new()
+  let fg_writer = match sql_db::Db::attach(db_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("attach fg_writer: " + e.message)
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let builder = host_sessions::ReadIndexBuilder::start_with_gate(w, s, db_path, parent_stop, false)
+    let cancel = host_runtime::CancelToken::new()
+    let waiter = match builder.try_register_waiter(scope_key, cancel) {
+      Some(ch) => ch
+      None => panic("register recent_chat waiter")
+    }
+    match waiter.recv_timeout(0L) {
+      Err(_) => ()
+      _ => panic("recent_chat must defer while handover closed")
+    }
+    let before_retries = builder.busy_retries()
+    rig_assert(fg_writer.exec("BEGIN IMMEDIATE").is_ok(), "fg_writer lock")
+    builder.release_handover()
+    let delta = lpn_wait_busy_retry(w, builder, before_retries)
+    rig_assert(delta >= 1, "recent_chat worker recorded busy retry, got " + delta.to_string())
+    match waiter.recv_timeout(0L) {
+      Err(_) => ()
+      _ => panic("recent_chat must defer while fg_writer holds write lock")
+    }
+
+    rig_assert(fg_writer.exec("ROLLBACK").is_ok(), "fg_writer rollback")
+    match waiter.recv_timeout(5000L) {
+      Ok(Some(Ok(_))) => ()
+      _ => panic("recent_chat waiter must resolve Ok")
+    }
+    builder.stop()
+  })
+  fg_writer.close()
+
+  let got = match readops_core::recent_chat_list(db, base_codec::json_obj([
+    ("ws", base_codec::json_str("A")),
+    ("home", base_codec::json_str("A")),
+    ("limit", base_codec::json_int(200)),
+  ])) {
+    Ok(j) => j
+    Err(_) => panic("recent_chat_list failed")
+  }
+  let items = match base_codec::json_get(got, "threads") {
+    Some(Arr(xs)) => xs
+    _ => panic("expected threads array from recent_chat_list: " + base_codec::json_stringify(got))
+  }
+  let got_ids : Array[Int64] = []
+  for it in items {
+    match base_codec::json_get(it, "thread") {
+      Some(th) => match base_codec::json_get(th, "id") {
+        Some(Num(d, _)) => got_ids.push(d.to_int64())
+        _ => panic("missing thread.id")
+      }
+      None => panic("missing thread object")
+    }
+  }
+  let want_rows = match db.all(
+    "SELECT t.id FROM threads t LEFT JOIN entries e ON e.thread=t.id AND e.kind='message' WHERE t.home='sa' GROUP BY t.id ORDER BY COALESCE(MAX(e.at), t.created_at) DESC, t.id DESC",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("ground-truth SQL failed: " + e.message)
+  }
+  rig_assert(got_ids.length() == 50 && got_ids.length() == want_rows.length(), "expected 50 workspace-A chats matching SQL, got " + got_ids.length().to_string())
+  for i in 0..<want_rows.length() {
+    let want_id = match sql_db::row_val(want_rows[i], "id") { Num(d, _) => d.to_int64(); _ => -1L }
+    rig_assert(got_ids[i] == want_id, "recent_chat_list id mismatch at " + i.to_string() + ": got " + got_ids[i].to_string() + " want " + want_id.to_string())
+  }
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+// 3. station/test/mb-turn-counts.test.ts:119-132
+// Exercises the real async ReadIndexBuilder::start_with_gate worker for TurnCounts across
+// long (300 negative-rowid turns), short (5 turns), and none (0 turns) under handover & write-lock deferral.
+fn suite_wave7_turn_counts_worker(w : World) -> Unit {
+  let dir = w7_tmp("tc-worker")
+  let db_path = dir + "/stillfail.db"
+  let store = match station_store::Store::open(db_path) {
+    Ok(s) => s
+    Err(e) => panic("open store: " + e.message)
+  }
+  let db = store.db
+  rig_assert(
+    db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for key in ["long", "short", "none"] {
+        rig_assert(
+          d.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','thread','claude','cc',?2,?1,1,1)", [base_codec::json_str(key), base_codec::json_str("/w/" + key)]).is_ok(),
+          "insert session " + key,
+        )
+      }
+      for n in 0..<300 {
+        let rid = (n - 150).to_int64()
+        let at = if n < 200 { 1 } else { n }
+        rig_assert(
+          d.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'long','input',?3)", [sql_db::int64_to_json(rid), base_codec::json_str("old-" + n.to_string()), base_codec::json_int(at)]).is_ok(),
+          "insert long turn",
+        )
+      }
+      for n in 0..<5 {
+        let rid = (n + 1000).to_int64()
+        rig_assert(
+          d.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'short','input',?3)", [sql_db::int64_to_json(rid), base_codec::json_str("short-" + n.to_string()), base_codec::json_int(n)]).is_ok(),
+          "insert short turn",
+        )
+      }
+      Ok(())
+    }).is_ok(),
+    "seed turns",
+  )
+  rig_assert(
+    db.exec(
+      "DROP TRIGGER IF EXISTS session_turns_add; DROP TRIGGER IF EXISTS session_turns_drop; DROP TRIGGER IF EXISTS session_turns_before_insert; DROP TRIGGER IF EXISTS session_turns_move; DROP TABLE IF EXISTS session_turns_guard; DROP TABLE IF EXISTS session_turns;",
+    ).is_ok(),
+    "drop session_turns",
+  )
+  rig_assert(station_store::init_schema(db).is_ok(), "reinstall session_turns schema")
+
+  let parent_stop = host_runtime::CancelToken::new()
+  let fg_writer = match sql_db::Db::attach(db_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("attach fg_writer: " + e.message)
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let builder = host_sessions::ReadIndexBuilder::start_with_gate(w, s, db_path, parent_stop, false)
+    let cancel = host_runtime::CancelToken::new()
+    let w_long = match builder.try_register_waiter("tc:long", cancel) { Some(c) => c; None => panic("w_long") }
+    let w_short = match builder.try_register_waiter("tc:short", cancel) { Some(c) => c; None => panic("w_short") }
+    let w_none = match builder.try_register_waiter("tc:none", cancel) { Some(c) => c; None => panic("w_none") }
+
+    let before_retries = builder.busy_retries()
+    rig_assert(fg_writer.exec("BEGIN IMMEDIATE").is_ok(), "fg_writer lock")
+    builder.release_handover()
+    let delta = lpn_wait_busy_retry(w, builder, before_retries)
+    rig_assert(delta >= 1, "turn_counts worker recorded busy retry, got " + delta.to_string())
+    match w_long.recv_timeout(0L) {
+      Err(_) => ()
+      _ => panic("turn_counts must defer while fg_writer holds write lock")
+    }
+    rig_assert(w7_count(db, "SELECT COUNT(*) AS n FROM session_turns") == 0L, "turn_counts wrote nothing while locked")
+
+    rig_assert(fg_writer.exec("ROLLBACK").is_ok(), "fg_writer rollback")
+    match w_long.recv_timeout(5000L) { Ok(Some(Ok(_))) => (); _ => panic("w_long Ok") }
+    match w_short.recv_timeout(5000L) { Ok(Some(Ok(_))) => (); _ => panic("w_short Ok") }
+    match w_none.recv_timeout(5000L) { Ok(Some(Ok(_))) => (); _ => panic("w_none Ok") }
+    builder.stop()
+  })
+  fg_writer.close()
+
+  rig_assert(w7_count(db, "SELECT n FROM session_turns WHERE session='long'") == 300L, "long == 300")
+  rig_assert(w7_count(db, "SELECT n FROM session_turns WHERE session='short'") == 5L, "short == 5")
+  rig_assert(w7_count(db, "SELECT COUNT(*) AS n FROM session_turns WHERE session='none'") == 0L, "none has no row")
+  rig_assert(w7_count(db, "SELECT COUNT(*) AS n FROM session_turns_guard") == 0L, "no guard left")
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+// 4. station/test/default-visibility.test.ts:335-372
+// Live actor + loopback mock Jev HTTP server:
+// - Auto connect with tiers asks tier + listed in ONE request; "nightly design check" unholds on opus + hidden=1;
+//   "design it please" unholds on opus + hidden=0.
+// - Auto connect without tiers starts immediately (unheld), asks listed-only asynchronously, hides thread on "nightly report",
+//   then surface_asked shows it again.
+fn suite_wave7_default_visibility_live(w : World) -> Unit {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  rig_assert(listener >= 0, "tcp_listen mock jev")
+  let port = tcp_local_port(w, listener)
+  let req_ch : Channel[String] = Channel::new(8)
+  let routes = host_http::Routes::new()
+  routes.add("POST", "/v1/systemone", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(body : String) -> host_http::Reply {
+      let _ = req_ch.send(body)
+      let parsed = match base_codec::json_parse(body) { Ok(j) => j; Err(_) => base_codec::json_null() }
+      let state = match base_codec::json_get(parsed, "state") { Some(Str(s)) => s; _ => "" }
+      let qs = match base_codec::json_get(parsed, "questions") { Some(Obj(fs)) => fs; _ => [] }
+      let answers : Array[(String, base_codec::Json)] = []
+      for kv in qs {
+        if kv.0 == "tier" {
+          let probs = if state.contains("design") {
+            base_codec::json_obj([("high", base_codec::json_num(0.9)), ("medium", base_codec::json_num(0.05)), ("low", base_codec::json_num(0.05))])
+          } else {
+            base_codec::json_obj([("low", base_codec::json_num(0.9)), ("medium", base_codec::json_num(0.05)), ("high", base_codec::json_num(0.05))])
+          }
+          answers.push(("tier", base_codec::json_obj([("type", base_codec::json_str("choice")), ("probabilities", probs)])))
+        } else if kv.0 == "listed" {
+          let probs = if state.contains("nightly") {
+            base_codec::json_obj([("hide", base_codec::json_num(0.9)), ("show", base_codec::json_num(0.1))])
+          } else {
+            base_codec::json_obj([("show", base_codec::json_num(0.9)), ("hide", base_codec::json_num(0.1))])
+          }
+          answers.push(("listed", base_codec::json_obj([("type", base_codec::json_str("choice")), ("probabilities", probs)])))
+        }
+      }
+      host_http::Reply::{
+        status: 200,
+        body: base_codec::json_stringify(base_codec::json_obj([("model", base_codec::json_str("jev-latest")), ("answers", base_codec::json_obj(answers))])),
+      }
+    })
+  }))
+  let pub_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let pub_box = match pub_res { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let http_ready : Channel[Bool] = Channel::new(1)
+  let http_stop = host_runtime::CancelToken::new()
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_http::serve_routes(w, None, http_stop, listener, host_http::Door::Admin, pub_box, fn() -> String { "{}" }, http_ready, move routes)
+    })
+    rig_assert(match http_ready.recv_timeout(5000L) { Ok(Some(true)) => true; _ => false }, "mock jev server ready")
+
+    let rig = HubTestRig::start(w, s)
+    rig_install_counts(rig)
+
+    // Configure profile `cc` with TYPESAFE_BASE_URL pointing to mock Jev + two Slack connects:
+    // - `cl-tiers`: defaultVisibility="auto" + bind.auto (tier + listed in one Jev call)
+    // - `cl-list`:  defaultVisibility="auto" without bind.auto (unheld, async listed-only Jev call)
+    let endpoint = "http://127.0.0.1:" + port.to_string() + "/v1"
+    let cfg_raw = match station_sys::read_file_strict(rig.data + "/config.json") { Ok(b) => b.to_string(); Err(_) => panic("read config") }
+    let cfg = match base_codec::json_parse(cfg_raw) { Ok(Obj(fs)) => fs; _ => panic("parse config") }
+    let tiers = base_codec::json_obj([
+      ("low", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("model", base_codec::json_str("haiku"))])),
+      ("medium", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("model", base_codec::json_str("sonnet"))])),
+      ("high", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("model", base_codec::json_str("opus")), ("effort", base_codec::json_str("high"))])),
+    ])
+    let connects = base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("cl-tiers")),
+        ("kind", base_codec::json_str("slack")),
+        ("workspace", base_codec::json_str("ws")),
+        ("enabled", base_codec::json_bool(true)),
+        ("defaultVisibility", base_codec::json_str("auto")),
+        ("bind", base_codec::json_obj([
+          ("runtime", base_codec::json_str("claude")),
+          ("model", base_codec::json_str("sonnet")),
+          ("auto", base_codec::json_obj([("decisionModel", base_codec::json_str("jev-latest")), ("tiers", tiers)])),
+        ])),
+      ]),
+      base_codec::json_obj([
+        ("id", base_codec::json_str("cl-list")),
+        ("kind", base_codec::json_str("slack")),
+        ("workspace", base_codec::json_str("ws")),
+        ("enabled", base_codec::json_bool(true)),
+        ("defaultVisibility", base_codec::json_str("auto")),
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("model", base_codec::json_str("sonnet"))])),
+      ]),
+    ])
+    let updated : Array[(String, base_codec::Json)] = []
+    for kv in cfg {
+      if kv.0 == "profiles" {
+        match kv.1 {
+          Arr(ps) => {
+            let new_ps : Array[base_codec::Json] = []
+            for p in ps {
+              match p {
+                Obj(pfs) => {
+                  let np : Array[(String, base_codec::Json)] = []
+                  for pkv in pfs { if pkv.0 != "env" && pkv.0 != "models" { np.push(pkv) } }
+                  np.push(("models", base_codec::json_arr([base_codec::json_str("haiku"), base_codec::json_str("sonnet"), base_codec::json_str("opus")])))
+                  np.push(("env", base_codec::json_obj([
+                    ("TYPESAFE_API_KEY", base_codec::json_str("profile-test-key")),
+                    ("TYPESAFE_BASE_URL", base_codec::json_str(endpoint)),
+                  ])))
+                  new_ps.push(base_codec::json_obj(np))
+                }
+                _ => new_ps.push(p)
+              }
+            }
+            updated.push(("profiles", base_codec::json_arr(new_ps)))
+          }
+          _ => updated.push(kv)
+        }
+      } else if kv.0 != "connects" {
+        updated.push(kv)
+      }
+    }
+    updated.push(("connects", connects))
+    rig_assert(station_sys::write_file_atomic(rig.data + "/config.json", base_codec::json_stringify(base_codec::json_obj(updated)).to_bytes()), "write config")
+
+    // Seed verified Jev decision capability in profile_status so dec_candidates/dec_models_list finds `jev-latest`.
+    let fp_payload = base_codec::json_arr([
+      base_codec::json_str("cc"),
+      base_codec::json_str("subscription"),
+      base_codec::json_str(rig.data + "/homes/cc"),
+      base_codec::json_arr([base_codec::json_str("haiku"), base_codec::json_str("sonnet"), base_codec::json_str("opus")]),
+      base_codec::json_arr([]),
+      base_codec::json_null(),
+      base_codec::json_arr([base_codec::json_str(endpoint), base_codec::json_str("profile-test-key"), base_codec::json_str("jev")]),
+    ])
+    let fp = crypto::sha256_hex(base_codec::json_stringify(fp_payload).to_bytes())
+    let check_json = base_codec::json_stringify(base_codec::json_obj([
+      ("state", base_codec::json_str("ok")),
+      ("detail", base_codec::json_str("")),
+      ("checkedAt", base_codec::json_int(0)),
+      ("decision", base_codec::json_obj([
+        ("state", base_codec::json_str("ready")),
+        ("detail", base_codec::json_str("test")),
+        ("model", base_codec::json_str("jev-latest")),
+        ("provider", base_codec::json_str("jev")),
+        ("fingerprint", base_codec::json_str(fp)),
+        ("models", base_codec::json_arr([base_codec::json_str("jev-latest")])),
+      ])),
+    ]))
+    let db_st = rig.db()
+    rig_assert(
+      db_st.run("INSERT OR REPLACE INTO profile_status(profile,check_json,checked_at,quota_json,quota_at) VALUES('cc',?1,1,'{}',1)", [base_codec::json_str(check_json)]).is_ok(),
+      "seed profile_status",
+    )
+    db_st.close()
+
+    // Case A: Auto connect with tiers ("nightly design check") -> single Jev request with BOTH tier+listed,
+    // session unholds with model="opus" and thread default_hidden=1.
+    let ack1 : Channel[Bool] = Channel::new(1)
+    rig.send_connect_inbound(mk_slack_inbound("cl-tiers", "slack:T1", "C1", "100.1", "100.1", "U1", "<@UBOT> nightly design check", ack=Some(ack1)))
+    rig_assert(match ack1.recv_timeout(5000L) { Ok(Some(true)) => true; _ => false }, "ack1")
+    let req1 = match req_ch.recv_timeout(5000L) { Ok(Some(b)) => b; _ => panic("expected Jev req1") }
+    rig_assert(req1.contains("\"tier\"") && req1.contains("\"listed\""), "req1 asks both tier and listed in one request: " + req1)
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t1.complete()
+    rig.wait_idle(t1.key)
+    let db_a = rig.db()
+    let model1 = match db_a.first("SELECT model FROM sessions WHERE key=?1", [base_codec::json_str(t1.key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "model") { Str(s) => s; _ => "" }
+      _ => ""
+    }
+    rig_assert(model1 == "opus", "case A session unheld on high tier opus, got: " + model1)
+    let hid1 = w7_count(db_a, "SELECT default_hidden AS n FROM threads WHERE thread_ts='100.1'")
+    rig_assert(hid1 == 1L, "case A nightly thread default_hidden=1, got " + hid1.to_string())
+    db_a.close()
+
+    // Case B: Auto connect with tiers ("design it please") -> single Jev request, model="opus", default_hidden=0.
+    let ack2 : Channel[Bool] = Channel::new(1)
+    rig.send_connect_inbound(mk_slack_inbound("cl-tiers", "slack:T1", "C1", "101.1", "101.1", "U1", "<@UBOT> design it please", ack=Some(ack2)))
+    rig_assert(match ack2.recv_timeout(5000L) { Ok(Some(true)) => true; _ => false }, "ack2")
+    let req2 = match req_ch.recv_timeout(5000L) { Ok(Some(b)) => b; _ => panic("expected Jev req2") }
+    rig_assert(req2.contains("\"tier\"") && req2.contains("\"listed\""), "req2 asks both tier and listed")
+    let t2 = rig.wait_turn()
+    t2.mark_written()
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t2.complete()
+    rig.wait_idle(t2.key)
+    let db_b = rig.db()
+    let hid2 = w7_count(db_b, "SELECT default_hidden AS n FROM threads WHERE thread_ts='101.1'")
+    rig_assert(hid2 == 0L, "case B non-nightly thread default_hidden=0, got " + hid2.to_string())
+    db_b.close()
+    // Verify Case A and Case B each sent strictly 1 Jev request (no extra queued requests).
+    match req_ch.recv_timeout(0L) {
+      Err(_) => ()
+      Ok(Some(extra)) => panic("unexpected extra Jev request after Case A/B: " + extra)
+      Ok(None) => ()
+    }
+
+    // Case C: Auto connect WITHOUT tiers ("nightly report") -> first turn starts unheld, Jev asked listed-only,
+    // thread becomes default_hidden=1, then ending turn with need_human surfaces it back to default_hidden=0.
+    let ack3 : Channel[Bool] = Channel::new(1)
+    rig.send_connect_inbound(mk_slack_inbound("cl-list", "slack:T1", "C1", "102.1", "102.1", "U1", "<@UBOT> nightly report", ack=Some(ack3)))
+    rig_assert(match ack3.recv_timeout(5000L) { Ok(Some(true)) => true; _ => false }, "ack3")
+    let req3 = match req_ch.recv_timeout(5000L) { Ok(Some(b)) => b; _ => panic("expected Jev req3") }
+    rig_assert(req3.contains("\"listed\"") && !req3.contains("\"tier\""), "req3 asks listed-only: " + req3)
+    let t3 = rig.wait_turn()
+    t3.mark_written()
+    // Wait up to 5s for async TierDecided(hidden=true) to persist default_hidden=1 (aligning with Node waitUntil).
+    let mut hid3_before = 0L
+    let mut waited_ms = 0
+    while waited_ms < 5000 {
+      let db_c1 = rig.db()
+      hid3_before = w7_count(db_c1, "SELECT default_hidden AS n FROM threads WHERE thread_ts='102.1'")
+      db_c1.close()
+      if hid3_before == 1L { break }
+      sleep_ms(w, 5)
+      waited_ms = waited_ms + 5
+    }
+    rig_assert(hid3_before == 1L, "case C async listed-only hides thread (default_hidden=1), got " + hid3_before.to_string())
+    // Ending turn asking a person (need_human) calls surface_asked -> default_hidden flips back to 0.
+    let db_c_msg = rig.db()
+    let tid3 = w7_count(db_c_msg, "SELECT id AS n FROM threads WHERE thread_ts='102.1'")
+    rig_assert(
+      db_c_msg.run(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,2,'message','102.2','agent',?2,'need your confirmation?',2000)",
+        [sql_db::int64_to_json(tid3), base_codec::json_str(t3.key)],
+      ).is_ok(),
+      "insert visible agent question",
+    )
+    db_c_msg.close()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("need_human")),
+      ("need", base_codec::json_str("confirm")),
+      ("about", base_codec::json_str("102.2")),
+    ]))
+    t3.complete()
+    rig.wait_idle(t3.key)
+    let db_c2 = rig.db()
+    let hid3_after = w7_count(db_c2, "SELECT default_hidden AS n FROM threads WHERE thread_ts='102.1'")
+    db_c2.close()
+    rig_assert(hid3_after == 0L, "case C need_human surfaces hidden thread back to default_hidden=0, got " + hid3_after.to_string())
+
+    rig.close()
+    host_runtime::cancel(http_stop)
+    tcp_close(w, listener)
+  })
+}

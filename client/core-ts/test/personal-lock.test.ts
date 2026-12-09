@@ -137,6 +137,140 @@ const body = (over: Record<string, unknown> = {}) => ({ station: STATION, reques
 const grantOf = (signed: unknown) => ({ id: "p1", session: "sess", chat: "chat", scope: "hour", status: "granted", exp: 2_000_000_000, at: 1, signed });
 const NOW = 1_800_000_000;
 
+test("Hub bootstrap ignores an empty Cloud hint and an explicit read still asks the stations", async () => {
+  const c = cloud();
+  const requests: (string | undefined)[] = [];
+  const client = device(c, "a", undefined, {
+    stations: {
+      backgroundRead: () => Effect.succeed([]),
+      usesHub: () => true,
+      freshAnswered: () => true,
+      reachedAnswered: () => true,
+      read: (_sub, at) => Effect.sync(() => {
+        requests.push(at);
+        return [];
+      }),
+      bring: () => Effect.succeed(null),
+    },
+  });
+  try {
+    assert.equal(await client.runner.run(client.lock.refresh(SUB, undefined, undefined, true)), null);
+    assert.equal(c.say.asked, 1);
+    assert.deepEqual(requests, []);
+    assert.equal(client.lock.heardNone(SUB), false);
+    assert.equal(client.lock.standing(SUB), "none");
+    const asked = await client.runner.run(client.lock.refresh(SUB));
+    assert.deepEqual(requests, [undefined]);
+    assert.equal(asked?.keptNone, true);
+  } finally {
+    client.runner.shutdown();
+  }
+});
+
+test("a positive Cloud hint is noted unverified on an unpinned Hub device, no station dialed, until a decision reads them all", async () => {
+  const c = cloud();
+  const owner = device(c, "a");
+  const requests: (string | undefined)[] = [];
+  const none: string[] = [];
+  const joining = device(c, "b", undefined, {
+    stations: {
+      backgroundRead: () => Effect.succeed([]),
+      usesHub: () => true,
+      noneSaid: (sub) => void none.push(sub),
+      read: (_sub, at) => Effect.sync(() => {
+        requests.push(at);
+        return [c.kept.entries];
+      }),
+      bring: () => Effect.succeed(null),
+    },
+  });
+  try {
+    await owner.runner.run(owner.lock.signGrant(SUB, body(), "why"));
+    const asked = c.say.asked;
+    // Each stream opening and going on again: the cloud asked once a run, no station dialed for its word.
+    for (let i = 0; i < 5; i++) await joining.runner.run(joining.lock.refresh(SUB, STATION, undefined, true));
+    assert.deepEqual(requests, [], "a positive Cloud hint dials no station in the background");
+    assert.equal(c.say.asked, asked + 1, "the cloud asked once a run");
+    assert.equal(joining.lock.standing(SUB), "none");
+    assert.equal(joining.lock.lockKnown(SUB), "unverified", "neither none nor a lock: the third state");
+    assert.deepEqual(none, [], "the cloud saying a lock is kept never lets this device pre-register");
+    // A push of the cloud's for the same: noted, nothing dialed.
+    joining.lock.cloudNotified(SUB, { seq: 0, hash: entryHash(c.kept.entries[0]!), genesis: entryHash(c.kept.entries[0]!) });
+    await joining.host.time.pass(10);
+    assert.deepEqual(requests, []);
+    // A decision (a card pressed, `lockRead`): every station read, once for two asked at once.
+    await joining.runner.run(Effect.all([joining.lock.verifyHint(SUB), joining.lock.verifyHint(SUB)], { concurrency: "unbounded" }));
+    assert.deepEqual(requests, [undefined], "one read of all the stations");
+    assert.equal(joining.lock.standing(SUB), "outside");
+    assert.equal(joining.lock.lockKnown(SUB), "known");
+    assert.deepEqual(joining.lock.approvers(SUB).map((d) => d.id), [owner.id]);
+    await joining.runner.run(joining.lock.verifyHint(SUB));
+    assert.deepEqual(requests, [undefined], "verified: nothing read again");
+  } finally {
+    owner.runner.shutdown();
+    joining.runner.shutdown();
+  }
+});
+
+test("an empty Cloud hint on an unpinned Hub device lets it pre-register, no station read", async () => {
+  const c = cloud();
+  const requests: (string | undefined)[] = [];
+  const none: string[] = [];
+  const client = device(c, "b", undefined, {
+    stations: {
+      backgroundRead: () => Effect.succeed([]),
+      usesHub: () => true,
+      noneSaid: (sub) => void none.push(sub),
+      read: (_sub, at) => Effect.sync(() => (requests.push(at), [])),
+      bring: () => Effect.succeed(null),
+    },
+  });
+  try {
+    await client.runner.run(client.lock.refresh(SUB, STATION, undefined, true));
+    await client.runner.run(client.lock.refresh(SUB, STATION, undefined, true));
+    assert.deepEqual(requests, []);
+    assert.deepEqual(none, [SUB], "pre-registration asked once a run, on the cloud's word that none is kept");
+    assert.equal(client.lock.lockKnown(SUB), "none");
+  } finally {
+    client.runner.shutdown();
+  }
+});
+
+test("a pinned Hub device dials no station as its streams open and go on: the cloud's copy read over HTTPS once a run, advancing the pin", async () => {
+  const c = cloud();
+  const a = device(c, "a");
+  const requests: (string | undefined)[] = [];
+  let plans = 0;
+  const b = device(c, "b", undefined, {
+    stations: {
+      backgroundRead: () => Effect.sync(() => (plans++, [])),
+      usesHub: () => true,
+      read: (_sub, at) => Effect.sync(() => (requests.push(at), [c.kept.entries])),
+      bring: () => Effect.succeed(null),
+    },
+  });
+  try {
+    await a.runner.run(a.lock.signGrant(SUB, body(), "why"));
+    const bKey = await b.runner.run(b.lock.makeKey());
+    const whole = await a.runner.run(a.lock.addDevice(SUB, { key: bKey, id: b.id, label: "b" }, "why"));
+    await b.runner.run(b.lock.joined(SUB, whole));
+    assert.equal(b.lock.standing(SUB), "member");
+    assert.equal(b.lock.hasLocalLockWork(SUB), false, "a lock pinned is not lock work to send out");
+    // Another device of the person's appends meanwhile (Cloud CAS first).
+    await a.runner.run(a.lock.addDevice(SUB, { key: `ed25519:${"22".repeat(32)}`, id: "22".repeat(32), label: "22" }, "why"));
+    const read = requests.length;
+    const asked = c.say.asked;
+    for (let i = 0; i < 10; i++) await b.runner.run(b.lock.refresh(SUB, STATION, undefined, true));
+    assert.equal(plans, 10);
+    assert.equal(requests.length, read, "0 /lock/person reads for 10 stream opens and resumes");
+    assert.equal(c.say.asked, asked + 1, "the cloud read once a run");
+    assert.equal(b.lock.pinnedOf(SUB).length, c.kept.entries.length, "the pin moved on by the cloud's verified copy");
+  } finally {
+    a.runner.shutdown();
+    b.runner.shutdown();
+  }
+});
+
 test("the first signature begins the lock; it asks the person and signs what holds on a device on it", async () => {
   const c = cloud();
   const a = device(c, "a");
@@ -958,10 +1092,11 @@ const failed = async <A>(d: ReturnType<typeof device>, e: Effect.Effect<A, CoreE
 };
 const UNKNOWN = () => ({ code: "personal_unknown", message: t("core-misc.personal.unknown") });
 
-// 2026-11-30: a person's desktop had begun their lock (A); their new phone, never let in, read `{chains: []}` of a
-// station, took it for no lock at all, showed the vault as off, and turning it on began a second lock (B). The stations
-// go by A for the vault, so the phone was refused there for good.
-test("a station keeping none while another that keeps the lock is offline is not no lock: turning it on begins none, and once that one answers the device is outside it", async () => {
+// 2026-11-30 + FB-126: a person's desktop had begun their lock (A); their new phone reads `{chains: []}` of one
+// station while the station keeping A is offline. Foreground genesis corroborates with Cloud Account DO: when Cloud
+// holds A, the phone verifies A locally and enters `outside` immediately (zero second genesis); when Cloud is also
+// unreachable, it fails closed with `personal_unknown` and prompts nobody.
+test("a station keeping none while another that keeps the lock is offline is not no lock: Cloud corroboration discovers A (or fails closed when Cloud is down)", async () => {
   const c = cloud();
   const stX = stations();
   const stY = stations();
@@ -970,42 +1105,421 @@ test("a station keeping none while another that keeps the lock is offline is not
   try {
     await a.runner.run(a.lock.signGrant(SUB, body(), "why"));
     const lockA = a.lock.entries(SUB);
-    // The station that keeps A is offline; the other answers keeping none (the cloud, which has A, is not asked).
+    // Station keeping A is offline AND Cloud is down: fail closed, nobody asked, no second genesis.
     stX.say.up = false;
+    c.say.down = true;
     assert.deepEqual(await failed(p, p.lock.open(SUB, "why")), UNKNOWN());
     assert.equal(p.lock.standing(SUB), "none");
     assert.equal(stY.kept.size, 0, "no genesis signed");
     assert.deepEqual(c.kept.entries, lockA);
     assert.equal(p.asks.n, 0, "nobody asked");
-    // Back: the phone is outside A, which a's device approves it on.
-    stX.say.up = true;
+    // Cloud is reachable while stX is still offline: foreground corroboration discovers A and enters `outside`.
+    c.say.down = false;
     assert.equal(await p.runner.run(p.lock.open(SUB, "why")), null);
     assert.equal(p.lock.standing(SUB), "outside");
     assert.deepEqual(p.lock.approvers(SUB).map((d) => d.label), ["a"]);
+    assert.equal(stY.kept.size, 0, "no second genesis");
     assert.deepEqual([...stX.kept.values()], [lockA], "still the one lock");
+    // P1-1: subsequent normal refresh (`adb.personalJoin` path) while stX stays offline and stY answers `[]`
+    // must preserve `#cloudSeen` so `standing` stays `outside` and `approvers` remain dialable.
+    await p.runner.run(p.lock.refresh(SUB));
+    assert.equal(p.lock.standing(SUB), "outside", "normal refresh after Cloud discovery keeps outside standing");
+    assert.deepEqual(p.lock.approvers(SUB).map((d) => d.label), ["a"], "approvers preserved for personalJoin");
   } finally {
     a.runner.shutdown();
     p.runner.shutdown();
   }
 });
 
-test("one of two stations offline, the other answering `{chains: []}`, the cloud saying nothing: turning it on fails and begins nothing", async () => {
+test("one of two stations offline, the other answering `{chains: []}`: fails closed when Cloud is down, succeeds via Cloud CAS when Cloud confirms empty (FB-126)", async () => {
   const c = cloud();
   const stX = stations();
   const stY = stations();
   const p = device(c, "p", both(stX, stY));
   try {
     stX.say.up = false;
+    c.say.down = true;
     assert.deepEqual(await failed(p, p.lock.open(SUB, "why")), UNKNOWN());
     assert.equal(p.lock.standing(SUB), "none");
-    assert.deepEqual([stX.kept.size, stY.kept.size, c.kept.entries.length], [0, 0, 0], "nothing begun");
+    assert.deepEqual([stX.kept.size, stY.kept.size, c.kept.entries.length], [0, 0, 0], "nothing begun while Cloud is down");
     assert.equal(p.asks.n, 0, "nobody asked");
-    // Both answering and keeping none: it begins.
-    stX.say.up = true;
+    // Cloud reachable and explicitly confirms `entries: []`: unblocked via Cloud CAS even while stX stays offline.
+    c.say.down = false;
     await p.runner.run(p.lock.open(SUB, "why"));
     assert.equal(p.lock.standing(SUB), "member");
+    assert.equal(stY.kept.size, 1, "committed genesis delivered to online station");
+    assert.equal(c.kept.entries.length, 1, "committed linearly to Cloud CAS");
   } finally {
     p.runner.shutdown();
+  }
+});
+
+test("FB-126 adversarial: malformed/invalid Cloud corroboration fails closed, and late heardFrom during Cloud GET is never cleared by empty Cloud reply", async () => {
+  // 1. Malformed Cloud payload (`{}` missing `entries` array) -> fail closed with unanswered station diagnostics.
+  {
+    const stX = stations();
+    const stY = stations();
+    const raw = both(stX, stY);
+    const wrapped = {
+      ...raw,
+      env: {
+        ...raw.env,
+        unanswered: () => ["BigWS (st1, st2, st3 +2)", "Ws2 (b1)", "Ws3 (c1)", "Ws4 (d1)"],
+      },
+    } as unknown as ReturnType<typeof stations>;
+    const badCloud = {
+      kept: { entries: [] as Entry[] },
+      say: { down: false },
+      call: () => Effect.succeed({}),
+    } as unknown as ReturnType<typeof cloud>;
+    const p = device(badCloud, "p", wrapped);
+    try {
+      stX.say.up = false;
+      const err = await failed(p, p.lock.open(SUB, "why"));
+      assert.equal(err?.code, "personal_unknown");
+      assert.equal(
+        err?.message,
+        t("core-misc.personal.unknownStations", { stations: "BigWS (st1, st2, st3 +2), Ws2 (b1), Ws3 (c1) +1" }),
+      );
+      assert.equal(p.asks.n, 0, "nobody asked on malformed Cloud corroboration");
+    } finally {
+      p.runner.shutdown();
+    }
+  }
+  // 2. Late `heardFrom` arriving while Cloud GET is in flight: empty Cloud `{ entries: [] }` never clears `#seen`.
+  {
+    const stX = stations();
+    const stY = stations();
+    const other = await beganBy("other");
+    const gate = Deferred.makeUnsafe<{ entries: Entry[] }>();
+    const gatedCloud = {
+      kept: { entries: [] as Entry[] },
+      say: { down: false },
+      call: (_sub: string, method: string) => (method === "GET" ? Deferred.await(gate) : Effect.succeed({ entries: [] })),
+    } as unknown as ReturnType<typeof cloud>;
+    const p = device(gatedCloud, "p", both(stX, stY));
+    try {
+      stX.say.up = false;
+      const opening = p.runner.fork(Effect.result(p.lock.open(SUB, "why")));
+      await p.host.time.pass(10, 1);
+      await p.runner.run(p.lock.heardFrom(SUB, [other]));
+      assert.equal(p.lock.standing(SUB), "outside");
+      Deferred.doneUnsafe(gate, Effect.succeed({ entries: [] }));
+      const res = await p.runner.run(Fiber.join(opening));
+      assert.equal(res._tag, "Success");
+      assert.equal(p.lock.standing(SUB), "outside", "late heardFrom standing preserved");
+      assert.equal(p.asks.n, 0, "no second genesis signed");
+    } finally {
+      p.runner.shutdown();
+    }
+  }
+  // 3. P1-2: persisted self-signed genesis committed to Cloud while stations failed delivery -> retry with one
+  //    recovered station answering `[]` and another still offline must redeliver the exact saved genesis and pin.
+  {
+    const c = cloud();
+    const stX = stations();
+    const stY = stations();
+    const raw = both(stX, stY);
+    let rejectBring = true;
+    const wrapped = {
+      ...raw,
+      env: {
+        ...raw.env,
+        bring: (sub: string, chain: Entry[]) =>
+          rejectBring ? Effect.fail(new CoreError("lock_refused", "station busy", 409)) : raw.env.bring(sub, chain),
+      },
+    } as unknown as ReturnType<typeof stations>;
+    const p = device(c, "p", wrapped);
+    p.signs.key = "ed25519:" + "33".repeat(32);
+    try {
+      const firstErr = await failed(p, p.lock.open(SUB, "why"));
+      assert.equal(firstErr?.code, "lock_refused");
+      assert.equal(p.lock.standing(SUB), "none", "unpinned after station refusal");
+      assert.equal(c.kept.entries.length, 1, "genesis committed to Cloud");
+      const savedRoot = entryHash(c.kept.entries[0]!);
+      // Now stY recovers (answering `[]` and accepting POST) while stX goes offline.
+      stX.say.up = false;
+      rejectBring = false;
+      await p.runner.run(p.lock.open(SUB, "why"));
+      assert.equal(p.lock.standing(SUB), "member", "retry redelivered saved genesis despite offline stX");
+      assert.equal(entryHash(p.lock.entries(SUB)[0]!), savedRoot, "exact same genesis root pinned");
+      assert.equal(stY.kept.size, 1, "delivered to recovered station");
+    } finally {
+      p.runner.shutdown();
+    }
+  }
+  // 4. P1-3: late normal HTTP 200 station reply updating `stations.words` while Cloud GET is in flight ->
+  //    even when Cloud returns `entries: []`, the late station chain blocks genesis and moves standing to `outside`.
+  {
+    const stX = stations();
+    const stY = stations();
+    const other = await beganBy("other");
+    const gate = Deferred.makeUnsafe<{ entries: Entry[] }>();
+    let posts = 0;
+    const gatedCloud = {
+      kept: { entries: [] as Entry[] },
+      say: { down: false },
+      call: (_sub: string, method: string) => {
+        if (method === "POST") {
+          posts++;
+          return Effect.succeed({ entries: [] });
+        }
+        return Deferred.await(gate);
+      },
+    } as unknown as ReturnType<typeof cloud>;
+    const p = device(gatedCloud, "p", both(stX, stY));
+    try {
+      stX.say.up = false;
+      const opening = p.runner.fork(Effect.result(p.lock.open(SUB, "why")));
+      await p.host.time.pass(10, 1);
+      // Simulate a late HTTP 200 response from stX updating `stations.words` without calling `heardFrom`.
+      stX.say.said = [other];
+      Deferred.doneUnsafe(gate, Effect.succeed({ entries: [] }));
+      const res = await p.runner.run(Fiber.join(opening));
+      assert.equal(res._tag, "Success");
+      assert.equal(p.lock.standing(SUB), "outside", "late HTTP 200 chain moves standing to outside");
+      assert.deepEqual(p.lock.approvers(SUB).map((d) => d.label), ["other"]);
+      assert.equal(p.asks.n, 0, "no biometric prompt on late competing chain");
+      assert.equal(posts, 0, "no Cloud CAS POST sent");
+    } finally {
+      p.runner.shutdown();
+    }
+  }
+  // 5. P2-1 + Opus P2-2: background refresh sends 0 Cloud GETs with an offline station, and foreground Cloud
+  //    corroboration never pollutes `#lastRead` so background `beginQuietly(false)` still refuses even when
+  //    `stations.answered` was previously true in this run.
+  {
+    const stX = stations();
+    const stY = stations();
+    const raw = both(stX, stY);
+    let freshAns = false;
+    let gets = 0;
+    let posts = 0;
+    const countingCloud = {
+      kept: { entries: [] as Entry[] },
+      say: { down: false },
+      call: (_sub: string, method: string) => {
+        if (method === "GET") {
+          gets++;
+          return Effect.succeed({ entries: [] });
+        }
+        posts++;
+        return Effect.succeed({ entries: [] });
+      },
+    } as unknown as ReturnType<typeof cloud>;
+    const wrapped = {
+      ...raw,
+      env: {
+        ...raw.env,
+        answered: () => true,
+        freshAnswered: () => freshAns,
+      },
+    } as unknown as ReturnType<typeof stations>;
+    const p = device(countingCloud, "p", wrapped);
+    try {
+      stX.say.up = false;
+      await p.runner.run(p.lock.refresh(SUB));
+      assert.equal(gets, 0, "background refresh with offline station sends 0 Cloud GETs");
+      const fg = await p.runner.run(p.lock.refresh(SUB, undefined, undefined, false, true));
+      assert.equal(gets, 1, "foreground corroborate refresh queries Cloud GET once");
+      assert.equal(fg?.fresh, true, "foreground caller gets Cloud-corroborated fresh=true");
+      assert.equal(await p.runner.run(p.lock.beginQuietly(SUB, false)), false, "background beginQuietly(false) still refuses");
+      assert.equal(posts, 0, "background beginQuietly(false) sends 0 Cloud POSTs");
+      void freshAns;
+    } finally {
+      p.runner.shutdown();
+    }
+  }
+  // 6. P2-2: all linked stations unanswered (`chains === null`) AND Cloud 503 -> foreground open reports
+  //    `personal_unknown` with `core-misc.personal.unknownStations` naming the unanswered stations.
+  {
+    const stX = stations();
+    const stY = stations();
+    const raw = both(stX, stY);
+    const wrapped = {
+      ...raw,
+      env: {
+        ...raw.env,
+        unanswered: () => ["Acme (s1, s2)"],
+      },
+    } as unknown as ReturnType<typeof stations>;
+    const downCloud = {
+      kept: { entries: [] as Entry[] },
+      say: { down: true },
+      call: () => Effect.fail(new CoreError("http", "cloud 503", 503)),
+    } as unknown as ReturnType<typeof cloud>;
+    const p = device(downCloud, "p", wrapped);
+    try {
+      stX.say.up = false;
+      stY.say.up = false;
+      const err = await failed(p, p.lock.open(SUB, "why"));
+      assert.equal(err?.code, "personal_unknown");
+      assert.equal(err?.message, t("core-misc.personal.unknownStations", { stations: "Acme (s1, s2)" }));
+      assert.equal(p.asks.n, 0, "nobody asked when all stations and Cloud fail");
+    } finally {
+      p.runner.shutdown();
+    }
+  }
+  // 7. R2 P1-1: ALL stations miss round 1 (`chains === null`), then a slow station delivers a competing chain via
+  //    normal HTTP 200 (`stations.words`) while Cloud GET is in flight -> Cloud `entries: []` must NOT start genesis.
+  {
+    const stX = stations();
+    const stY = stations();
+    const other = await beganBy("other");
+    const gate = Deferred.makeUnsafe<{ entries: Entry[] }>();
+    let posts = 0;
+    const gatedCloud = {
+      kept: { entries: [] as Entry[] },
+      say: { down: false },
+      call: (_sub: string, method: string) => {
+        if (method === "POST") {
+          posts++;
+          return Effect.succeed({ entries: [] });
+        }
+        return Deferred.await(gate);
+      },
+    } as unknown as ReturnType<typeof cloud>;
+    const p = device(gatedCloud, "p", both(stX, stY));
+    try {
+      stX.say.up = false;
+      stY.say.up = false;
+      const opening = p.runner.fork(Effect.result(p.lock.open(SUB, "why")));
+      await p.host.time.pass(10, 1);
+      // Both stations missed round 1 (`chains === null`); stX now delivers a late HTTP 200 chain during Cloud GET.
+      stX.say.said = [other];
+      Deferred.doneUnsafe(gate, Effect.succeed({ entries: [] }));
+      const res = await p.runner.run(Fiber.join(opening));
+      assert.equal(res._tag, "Success");
+      assert.equal(p.lock.standing(SUB), "outside", "late HTTP 200 after chains===null moves standing to outside");
+      assert.deepEqual(p.lock.approvers(SUB).map((d) => d.label), ["other"]);
+      assert.equal(p.asks.n, 0, "no biometric prompt after chains===null late chain");
+      assert.equal(posts, 0, "no Cloud CAS POST sent");
+    } finally {
+      p.runner.shutdown();
+    }
+  }
+  // 8a. R2 P1-2 + R3 P1: `open` commits single-entry genesis WITH valid `base_sig` to Cloud while stations refuse
+  //     delivery -> later 1 station recovers answering `[]` while 2nd stays offline -> `beginBatch` (vault setup with
+  //     selected peer device) reuses the exact saved genesis root, extends it with the peer device, sends ZERO second
+  //     genesis to Cloud, and a real pre-registered receiver verifies the candidate on the exact same root.
+  {
+    const c = cloud();
+    const stX = stations();
+    const stY = stations();
+    const raw = both(stX, stY);
+    let rejectBring = true;
+    const wrapped = {
+      ...raw,
+      env: {
+        ...raw.env,
+        bring: (sub: string, chain: Entry[]) =>
+          rejectBring ? Effect.fail(new CoreError("lock_refused", "station busy", 409)) : raw.env.bring(sub, chain),
+        bringBatch: (sub: string, chain: Entry[]) =>
+          rejectBring
+            ? Effect.succeed({ took: [], refused: new CoreError("lock_refused", "station busy", 409), asked: 1 })
+            : Effect.map(raw.env.bring(sub, chain), (n) => ({ took: n && n > 0 ? ["ws/y"] : [], refused: null, asked: 1 })),
+      },
+    } as unknown as ReturnType<typeof stations>;
+    const basePair = generateKeyPairSync("ed25519");
+    const baseHex = (basePair.publicKey.export({ format: "der", type: "spki" }) as Buffer).subarray(-32).toString("hex");
+    const p = device(c, "p", wrapped, {
+      device: () => Effect.succeed(baseHex),
+      signBase: (bytes) => Effect.succeed(nodeSign(null, bytes, basePair.privateKey).toString("hex")),
+    });
+    p.signs.key = "ed25519:" + "33".repeat(32);
+    const peer = device(c, "q", stY);
+    try {
+      await peer.runner.run(peer.lock.refresh(SUB));
+      const preReg = (await peer.runner.run(peer.lock.ensurePreReg(SUB)))!;
+      const firstErr = await failed(p, p.lock.open(SUB, "why"));
+      assert.equal(firstErr?.code, "lock_refused");
+      assert.equal(p.lock.standing(SUB), "none");
+      assert.equal(c.kept.entries.length, 1);
+      const savedRoot = entryHash(c.kept.entries[0]!);
+      // Advance clock > 1s so a freshly signed genesis would have a different timestamp & root.
+      await p.host.time.pass(5_000, 100);
+      stX.say.up = false;
+      rejectBring = false;
+      const peerSignKey = "ed25519:" + "22".repeat(32);
+      const batch = await p.runner.run(p.lock.beginBatch(SUB, {
+        ws: "ws",
+        devices: [{ id: peer.id, key: preReg.key, label: "PeerPhone", sign_key: peerSignKey }],
+        certs: {},
+        selected: [],
+        reason: "turn on vault",
+      }));
+      assert.equal(batch.root, savedRoot, "beginBatch reused exact saved genesis root (no second genesis)");
+      assert.equal(p.lock.standing(SUB), "member");
+      assert.equal(entryHash(p.lock.entries(SUB)[0]!), savedRoot, "pinned chain keeps exact original root");
+      assert.equal(entryHash(c.kept.entries[0]!), savedRoot, "Cloud chain keeps exact original root");
+      assert.equal(p.lock.entries(SUB).length, 2, "selected peer device appended onto saved genesis");
+      assert.equal(stY.kept.size, 1, "recovered station took extended batch");
+      // Real receiver verification: pre-registered peer refreshes from stY and sees a valid TOFU candidate for savedRoot!
+      await peer.runner.run(peer.lock.refresh(SUB));
+      const cand = peer.lock.tofuCandidate(SUB);
+      assert.ok(cand !== null, "pre-registered receiver verifies base_sig on reused genesis and gets candidate");
+      assert.equal(cand.genesis, savedRoot, "receiver candidate matches exact original saved root");
+    } finally {
+      p.runner.shutdown();
+      peer.runner.shutdown();
+    }
+  }
+  // 8b. R3 P1: `open` commits single-entry genesis WITHOUT `base_sig` (e.g. `signBase` unavailable) while stations
+  //     refuse delivery -> `beginBatch` WITH selected peer devices MUST fail closed (`tofu_already_pinned`) with
+  //     ZERO Cloud POSTs (preserving original root, no unverifiable peer invite), while `devices: []` still pins it.
+  {
+    const c = cloud();
+    const stX = stations();
+    const stY = stations();
+    const raw = both(stX, stY);
+    let rejectBring = true;
+    const wrapped = {
+      ...raw,
+      env: {
+        ...raw.env,
+        bring: (sub: string, chain: Entry[]) =>
+          rejectBring ? Effect.fail(new CoreError("lock_refused", "station busy", 409)) : raw.env.bring(sub, chain),
+        bringBatch: (sub: string, chain: Entry[]) =>
+          rejectBring
+            ? Effect.succeed({ took: [], refused: new CoreError("lock_refused", "station busy", 409), asked: 1 })
+            : Effect.map(raw.env.bring(sub, chain), (n) => ({ took: n && n > 0 ? ["ws/y"] : [], refused: null, asked: 1 })),
+      },
+    } as unknown as ReturnType<typeof stations>;
+    const p = device(c, "p", wrapped);
+    p.signs.key = "ed25519:" + "33".repeat(32);
+    try {
+      const firstErr = await failed(p, p.lock.open(SUB, "why"));
+      assert.equal(firstErr?.code, "lock_refused");
+      assert.equal(c.kept.entries.length, 1);
+      const savedRoot = entryHash(c.kept.entries[0]!);
+      await p.host.time.pass(5_000, 100);
+      stX.say.up = false;
+      rejectBring = false;
+      const errWithPeer = await failed(p, p.lock.beginBatch(SUB, {
+        ws: "ws",
+        devices: [{ id: "bb".repeat(32), key: "ed25519:" + "11".repeat(32), label: "PeerPhone", sign_key: "ed25519:" + "22".repeat(32) }],
+        certs: {},
+        selected: [],
+        reason: "turn on vault",
+      }));
+      assert.equal(errWithPeer?.code, "tofu_already_pinned", "genesis lacking base_sig refuses peer TOFU batch");
+      assert.equal(c.kept.entries.length, 1, "no second genesis or unverifiable peer entry posted to Cloud");
+      assert.equal(entryHash(c.kept.entries[0]!), savedRoot, "original committed root preserved untouched");
+      assert.equal(stY.kept.size, 0, "station received nothing unverifiable");
+      // Completing with no peer devices (or `open()`) still redelivers & pins the original root for normal pairing.
+      const solo = await p.runner.run(p.lock.beginBatch(SUB, {
+        ws: "ws",
+        devices: [],
+        certs: {},
+        selected: [],
+        reason: "turn on vault",
+      }));
+      assert.equal(solo.root, savedRoot, "solo setup reuses & pins original root");
+      assert.equal(p.lock.standing(SUB), "member");
+      assert.equal(entryHash(p.lock.entries(SUB)[0]!), savedRoot);
+    } finally {
+      p.runner.shutdown();
+    }
   }
 });
 
@@ -1816,6 +2330,47 @@ test("strict CAS cloud: explicit restart sends replace (retrying once via GET wh
     assert.deepEqual(posts[0], { cas: true, replace: undefined, seq: 0 });
     assert.deepEqual(posts[1], { cas: true, replace: existingRoot, seq: 0 });
     assert.notEqual(entryHash(stored[0]!), existingRoot, "cloud lock replaced by explicit restart");
+    // (the root it replaced, never seen here, is one it left: a station telling it after never takes this device for
+    // one of a lock begun anew elsewhere, `#leave`)
+    const left = await z.runner.run(z.host.storageGet(`personal-lock-left-${Buffer.from(SUB).toString("hex")}`));
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(left!)), [existingRoot]);
+  } finally {
+    z.runner.shutdown();
+  }
+});
+
+test("explicit restart leaves both the root a station told while the person was asked and the one it replaced at the cloud", async () => {
+  const atCloud = await beganBy("old");
+  const told = await beganBy("tld");
+  let stored: Entry[] = [...atCloud];
+  const c = {
+    ...cloud(),
+    call: (_sub: string, method: string, _path: string, b: unknown) => {
+      if (method === "GET") return Effect.succeed({ head: { seq: stored.length - 1, hash: entryHash(stored[stored.length - 1]!), genesis: entryHash(stored[0]!) }, entries: stored });
+      const req = b as { entries: Entry[]; replace?: string };
+      if (req.entries[0]!.seq === 0 && entryHash(stored[0]!) !== entryHash(req.entries[0]!) && req.replace !== entryHash(stored[0]!)) {
+        return Effect.fail(new CoreError("lock_exists", "personal lock already exists", 409));
+      }
+      stored = [...req.entries];
+      return Effect.succeed({ head: { seq: 0, hash: entryHash(stored[0]!), genesis: entryHash(stored[0]!) }, entries: stored });
+    },
+  };
+  const at = stations();
+  const z = device(c, "z", at);
+  // (as the key is made, the person asked: a station tells the lock begun by another device meanwhile)
+  const set = z.host.secureSet!;
+  let toldOnce = false;
+  z.host.secureSet = (key: string, value: Uint8Array, opts: { user: boolean }) => {
+    if (toldOnce) return set(key, value, opts);
+    toldOnce = true;
+    at.kept.set(JSON.stringify(told[0]), told);
+    return Effect.andThen(Effect.ignore(z.lock.refresh(SUB)), set(key, value, opts));
+  };
+  try {
+    await z.runner.run(z.lock.restart(SUB, "why"));
+    assert.equal(z.lock.standing(SUB), "member");
+    const left = await z.runner.run(z.host.storageGet(`personal-lock-left-${Buffer.from(SUB).toString("hex")}`));
+    assert.deepEqual(new Set(JSON.parse(new TextDecoder().decode(left!))), new Set([entryHash(told[0]!), entryHash(atCloud[0]!)]));
   } finally {
     z.runner.shutdown();
   }

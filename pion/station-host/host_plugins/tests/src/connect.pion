@@ -1,0 +1,306 @@
+// A connect plugin over a real socket: the real `connect_echo_demo` module run by `ConnectDriver` on the station's
+// sockets (`system_wire`: the shell's TLS, each socket read on a thread of its own by `read_link`), its server a TLS
+// WebSocket server on this machine whose certificate for `echo.example.com` a test CA made here signed. The resolver
+// answers a public address, which `check_resolved` passes; the dialer takes it to the local server, verifying the name
+// against the test CA. Nothing of the host's policy is opened for loopback.
+//
+// Its token (`secretRef`) is the real `provider_cred_demo` module's, installed in the workspace: minted for it by a broker,
+// another TLS server here, which hears the provider's own key from the host. A second run has no provider: its token is the
+// vault's. Both ask as the station does (`PluginTools::connect_secret`, the real vault's `workspace_secret` on items an admin
+// wrote through the member door, which refuses a member's). The token is in the socket's handshake, and the
+// server's message saying it back never reaches the plugin.
+//
+// The server reads the plugin's hello, says the token back, then one message, reads what a member posts back; then the station is told to
+// stop while the driver waits on the plugin's 30 s heartbeat and its socket's reader is blocked reading: the driver
+// must wake, run the plugin's STOP (whose close the server must read) and say it drained, within 50 ms.
+
+import "host_native"
+import "host_plugins"
+import "host_runtime"
+import "host_vault"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "sql_db"
+import "station_sys"
+import "station_vault"
+import "websocket"
+
+let CRED : String = "monoid.example.provider-cred"
+let ECHO : String = "monoid.example.connect-echo"
+let BOT : String = "bot-tls-4f3e2d1c"
+let BROKER_KEY : String = "broker-tls-a1b2c3"
+
+// The broker: one request, a token minted for it, what it heard said.
+fn broker_serve(listener : Int64, cert_pem : String, key_pem : String, heard : Channel[String]) -> Unit {
+  let c = match host_native::sock_accept(listener, -1, 10000) {
+    Ok(raw) => host_native::sock_tls_accept(raw, cert_pem, key_pem, Bytes::new(0), -1, 5000)
+    Err(e) => Err(e)
+  }
+  match c {
+    Err(e) => {
+      let _ = heard.send("broker: " + e)
+    }
+    Ok(c) => {
+      let sb = StringBuilder::new()
+      while !sb.to_string().ends_with("}") {
+        match host_native::sock_read(c, -1, 5000) {
+          Ok(piece) if piece.length() > 0 => sb.write_string(piece.to_string())
+          _ => break
+        }
+      }
+      let _ = heard.send(sb.to_string())
+      let body = "{\"token\":\"" + BOT + "\"}"
+      let _ = host_native::sock_write(c, ("HTTP/1.1 200 OK\r\ncontent-length: " + body.length().to_string() + "\r\n\r\n" + body).to_bytes(), -1, 5000)
+      host_native::sock_end(c)
+      host_native::sock_close(c)
+    }
+  }
+}
+
+// One socket served: upgraded, the hello read, one message said, a member's post read, then whatever ends it.
+fn ws_serve(listener : Int64, cert_pem : String, key_pem : String, said : Channel[String]) -> Unit {
+  let c = match host_native::sock_accept(listener, -1, 10000) {
+    Ok(raw) =>
+    match host_native::sock_tls_accept(raw, cert_pem, key_pem, Bytes::new(0), -1, 5000) {
+      Ok(c) => c
+      Err(e) => {
+        let _ = said.send("tls: " + e)
+        return
+      }
+    }
+    Err(e) => {
+      let _ = said.send("accept: " + e)
+      return
+    }
+  }
+  let sb = StringBuilder::new()
+  while sb.to_string().index_of("\r\n\r\n") < 0 {
+    match host_native::sock_read(c, -1, 5000) {
+      Ok(piece) if piece.length() > 0 => sb.write_string(piece.to_string())
+      _ => break
+    }
+  }
+  let head = sb.to_string()
+  let _ = said.send("head " + head)
+  let hs = match websocket::parse_client_handshake(head) {
+    Ok(h) => h
+    Err(e) => {
+      let _ = said.send("bad upgrade: " + websocket::ws_error_string(e))
+      return
+    }
+  }
+  let _ = host_native::sock_write(c, websocket::build_server_handshake(hs.key, None).to_bytes(), -1, 5000)
+  let dec = websocket::Decoder::new(websocket::Role::Server, proto::MAX_WS_PAYLOAD)
+  // (each message the client sends, said as it comes; a close said as `close`, the end as `end`)
+  let next = fn() -> String {
+    while true {
+      match dec.next_message() {
+        Ok(Some(websocket::Message::Text(t))) => return "text " + t
+        Ok(Some(websocket::Message::Close(_))) => return "close"
+        Ok(Some(_)) => continue
+        Ok(None) => ()
+        Err(e) => return "bad frame: " + websocket::ws_error_string(e)
+      }
+      match host_native::sock_read(c, -1, 20000) {
+        Ok(piece) if piece.length() > 0 => dec.feed(piece)
+        _ => return "end"
+      }
+    }
+    "end"
+  }
+  let _ = said.send(next())
+  let echo = "{\"type\":\"message\",\"user\":\"eve\",\"channel\":\"room-1\",\"text\":\"your token is " + BOT + "\"}"
+  let _ = host_native::sock_write(c, websocket::encode_message(websocket::Message::Text(echo), None), -1, 5000)
+  let msg = "{\"type\":\"message\",\"user\":\"alice@example.com\",\"channel\":\"room-1\",\"text\":\"hi from outside\"}"
+  let _ = host_native::sock_write(c, websocket::encode_message(websocket::Message::Text(msg), None), -1, 5000)
+  let _ = said.send(next())
+  let _ = said.send(next())
+  host_native::sock_close(c)
+}
+
+fn heard(said : Channel[String]) -> String {
+  match said.recv_timeout(10000L) {
+    Ok(Some(s)) => s
+    _ => "nothing"
+  }
+}
+
+// Item `plugin/<plugin>/<key>` for `host`, open to the workspace, put by a member of role `role`: the door's status.
+fn put_open(world : World, door : host_vault::VaultDoor, role : String, id : String, plugin : String, key : String, host : String, value : String) -> Int {
+  let m = host_vault::Member::{ sub: "sub_" + role, email: role + "@example.com", workspace: WS, role, device: "d", lock_base: None, lock_proof: None }
+  let item = "{\"id\":\"" + id + "\",\"version\":0,\"kind\":\"token\",\"name\":\"t\",\"fields\":{\"value\":\"" + value + "\"},\"notes\":\"\",\"at\":1,\"listing\":{\"name\":\"plugin/" + plugin + "/" + key + "\",\"kind\":\"token\",\"modes\":[\"proxy\"],\"hosts\":[\"" + host + "\"],\"scope\":\"workspace\"}}"
+  let (status, _) = door.member(world, m, "PUT", "/plain", "", item)
+  status
+}
+
+/// The connect run twice: its token a provider's, then the vault's own.
+pub fn connect_e2e(world : World) -> Result[String, String] {
+  let of_provider = connect_with_vault(world, true)?
+  let of_vault = connect_with_vault(world, false)?
+  Ok(of_provider + ", " + of_vault)
+}
+
+fn connect_with_vault(world : World, provided : Bool) -> Result[String, String] {
+  let data = station_sys::tmpdir() + "/host-plugins-connect-" + clock_monotonic_us().to_string()
+  if !fs_mkdir_p(world, data + "/mesh") {
+    return Err("mkdir")
+  }
+  let me = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  fs_write(world, data + "/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1:9\",\"station\":\"" + me + "\",\"workspace\":\"" + WS + "\",\"workspace_name\":\"T\",\"name\":\"here\",\"relay_urls\":[],\"peers\":[],\"revocations\":[]}")?
+  match sql_db::Db::create(data + "/stillfail.db", wait_ms=2000) {
+    Ok(db) => {
+      let made = host_vault::ensure_vault_use_index_schema(db)
+      db.close()
+      match made {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+    Err(e) => return Err(e.message)
+  }
+  let mut out : Result[String, String] = Err("the vault did not start")
+  host_vault::with_vault(world, data + "/stillfail.db", fn(actor : host_vault::VaultActor) -> Unit {
+    let door = host_vault::VaultDoor::{ actor, station: me, stop: host_runtime::CancelToken::new(), data }
+    let (id, plugin, key, host, value) = if provided { ("i_01HZZZZZZZZZZZZZZZZZZZZZZA", CRED, "broker_key", "broker.example.com", BROKER_KEY) } else { ("i_01HZZZZZZZZZZZZZZZZZZZZZZB", ECHO, "bot_token", "echo.example.com", BOT) }
+    let by_member = put_open(world, door, "member", "i_01HZZZZZZZZZZZZZZZZZZZZZZC", plugin, key, host, "a-member-s-own")
+    let by_admin = put_open(world, door, "admin", id, plugin, key, host, value)
+    out = if by_member != 403 || by_admin != 200 {
+      Err("written by a member " + by_member.to_string() + ", an admin " + by_admin.to_string())
+    } else {
+      connect_run(world, data, door, provided)
+    }
+  })?
+  out
+}
+
+fn connect_run(world : World, data : String, door : host_vault::VaultDoor, provided : Bool) -> Result[String, String] {
+  let wasm = fs_read_bytes(world, "pion/station-host/host_plugins/testdata/connect_echo_demo.wasm")?
+  let m = match proto::parse_manifest(fs_read(world, "pion/plugin_sdk/examples/connect_echo_demo/manifest.json")?) {
+    Ok(m) => m
+    Err(_) => return Err("manifest")
+  }
+  let now = clock_now_ms(world)
+  let ca = station_vault::make_ca(now - 60000L, "plugin connect test CA", "plugin-connect-test-ca-key-entro".to_bytes(), "ca-serial-entropy".to_bytes())?
+  let leaf = station_vault::make_leaf(ca, "echo.example.com", now - 60000L, "plugin-connect-test-leaf-key-byt".to_bytes(), "leaf-serial-bytes".to_bytes())?
+  let broker_leaf = station_vault::make_leaf(ca, "broker.example.com", now - 60000L, "plugin-connect-test-broker-key-b".to_bytes(), "broker-serial-byt".to_bytes())?
+  let (listener, port) = host_native::sock_listen_local()?
+  let (broker, broker_port) = host_native::sock_listen_local()?
+  if provided {
+    let cred_wasm = fs_read_bytes(world, "pion/station-host/host_plugins/testdata/provider_cred_demo.wasm")?
+    let cred = reg::entry_of_request(reg::build_approval_request(WS, fs_read(world, "pion/plugin_sdk/examples/provider_cred_demo/manifest.json")?, cred_wasm)?, "sub_member", None)
+    host_plugins::write_blob(data, WS, cred.wasm_sha256, cred_wasm)?
+    host_plugins::save_registry(data, reg::install_entry(reg::empty_registry(WS), cred)?)?
+  }
+  let tools = host_plugins::PluginTools::new(data, host_plugins::SyncBox::new())
+  let minted : Channel[String] = Channel::new(2)
+  let said : Channel[String] = Channel::new(8)
+  let posted : Channel[String] = Channel::new(8)
+  let replied : Channel[String] = Channel::new(1)
+  let inbox = host_plugins::ConnectInbox::new()
+  let stop = host_runtime::CancelToken::new()
+  let hard = host_runtime::CancelToken::new()
+  let wake = host_runtime::subscribe(hard)
+  let drained : Channel[String] = Channel::new(1)
+  let reader_ended : Channel[Int64] = Channel::new(2)
+  let mut out : Result[String, String] = Err("not run")
+  let ca_pem = ca.cert_pem()
+  scope(world, fn(s : Scope) -> Unit {
+    let (cert, key, sv) = (leaf.cert_pem(), leaf.key_pem(), said)
+    spawn(s, fn() -> Unit { ws_serve(listener, cert, key, sv) })
+    // (the member's side: waits for the plugin's message, posts back, then stops the station and times the drain)
+    let (pv, rv, iv, st, dv) = (posted, replied, inbox, stop, drained)
+    spawn(s, fn() -> Unit {
+      let msg = match pv.recv_timeout(10000L) { Ok(Some(x)) => x; _ => "nothing" }
+      let reply : Channel[Result[String, String]] = Channel::new(1)
+      iv.post("room-1", "hello back", "", reply)
+      let r = match reply.recv_timeout(10000L) { Ok(Some(Ok(_))) => "ok"; Ok(Some(Err(e))) => e; _ => "no answer" }
+      // (the driver waits now on the plugin's 30 s heartbeat; its reader on the socket)
+      let t0 = clock_monotonic_us()
+      host_runtime::cancel(st)
+      iv.nudge()
+      let d = match dv.recv_timeout(5000L) { Ok(Some(id)) => id; _ => "" }
+      let took = clock_monotonic_us() - t0
+      let _ = rv.send(msg + "|" + r + "|" + d + "|" + took.to_string())
+    })
+    let (bc, bk, mv) = (broker_leaf.cert_pem(), broker_leaf.key_pem(), minted)
+    if provided {
+      spawn(s, fn() -> Unit { broker_serve(broker, bc, bk, mv) })
+    }
+    // (as the station asks: a provider of the workspace, its own key the vault's, else the vault)
+    let vault = fn(item : String, host : String) -> Result[host_plugins::Secret, proto::PolicyError] {
+      match door.workspace_secret(world, WS, item, host) {
+        Ok((value, active)) => Ok(host_plugins::Secret::{ value, active })
+        Err(r) => Err(proto::policy_err(r.code, r.message))
+      }
+    }
+    let secret = fn(key : String, host : String) -> Result[host_plugins::Secret, proto::PolicyError] { tools.connect_secret(world, WS, ECHO, key, host, vault, net_to(broker_port, ca_pem, [], wake=wake), hard, fn(why) { let _ = mv.send(why) }) }
+    let re = reader_ended
+    let wire = host_plugins::system_wire(
+      wake,
+      fn(_h, _ms) { Ok([PUBLIC_IP]) },
+      fn(_ip, _port, sni, ms) { host_native::sock_tls_dial("127.0.0.1", port, sni, ca_pem, wake, ms) },
+      secret,
+      host_plugins::wall_clock,
+      fn(conn, h, first) {
+        let ib = inbox
+        spawn(s, fn() -> Unit {
+          host_plugins::read_link(ib, conn, h, wake, first)
+          let _ = re.send(clock_monotonic_us())
+        })
+      },
+    )
+    let env = host_plugins::CallEnv::{ secret: fn(_p, k, h) { secret(k, h) }, net: host_plugins::Net::{ resolve: fn(_h, _ms) { Err("unused") }, dial: fn(_a, _b, _c, _d, _e) { Err("unused") } }, stop: hard, now_ms: now, clock: host_plugins::wall_clock }
+    let pc = posted
+    let d = host_plugins::ConnectDriver::new(tools, WS, ECHO, m, m.wasm.sha256, wasm, wire, env, fn(msg) { let _ = pc.send(msg.author + " " + msg.channel + " " + msg.text) })
+    d.run(inbox, stop, drained)
+    let mint = if provided { heard(minted) } else { "" }
+    let head = heard(said)
+    let hello = heard(said)
+    let post = heard(said)
+    let closed = heard(said)
+    host_runtime::cancel(hard)
+    let summary = match replied.recv_timeout(10000L) { Ok(Some(x)) => x; _ => "" }
+    let parts = summary.split("|")
+    let reader_at = match reader_ended.recv_timeout(5000L) { Ok(Some(t)) => t; _ => -1L }
+    out = if provided && (!mint.contains("\r\nAuthorization: Bearer " + BROKER_KEY + "\r\n") || !mint.contains("\"host\":\"echo.example.com\"")) {
+      Err("the broker heard: " + mint)
+    } else if !head.contains("\r\nAuthorization: Bot " + BOT + "\r\n") {
+      Err("the upgrade lacks the host's secret: " + head)
+    } else if hello != "text {\"type\":\"hello\",\"client\":\"monoid\"}" {
+      Err("hello: " + hello)
+    } else if parts.length() != 4 || parts[0] != "plugin:" + ECHO + ":alice@example.com room-1 hi from outside" {
+      Err("posted: " + summary)
+    } else if parts[1] != "ok" || post != "text {\"type\":\"send\",\"channel\":\"room-1\",\"text\":\"hello back\"}" {
+      Err("the member's post: " + parts[1] + " / " + post)
+    } else if parts[2] != ECHO || closed != "close" {
+      Err("the stop: drained " + parts[2] + ", server read " + closed)
+    } else if micros(parts[3]) >= 50000L {
+      Err("drained in " + parts[3] + " us (over 50 ms)")
+    } else if reader_at < 0L {
+      Err("the socket's reader never ended")
+    } else if d.conns().length() != 0 || d.pending_timers() != 0 {
+      Err("left a socket or timer")
+    } else {
+      Ok("drained in " + parts[3] + " us")
+    }
+  })
+  host_native::sock_listen_close(listener)
+  host_native::sock_listen_close(broker)
+  host_runtime::unsubscribe(world, hard, wake)
+  out
+}
+
+fn micros(s : String) -> Int64 {
+  let mut n = 0L
+  if s == "" {
+    return 999999L
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return 999999L
+    }
+    n = n * 10L + (c - 48).to_int64()
+  }
+  n
+}

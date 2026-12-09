@@ -1,0 +1,365 @@
+// Domain 8 production parity tests for:
+// - station/test/session-bindings-bounded.test.ts (40 vs 400 unrelated bindings O(1) VM-step invariance in session_list)
+// - station/test/session-list-scope-work.test.ts (all 4 archived x connect combinations + station-wide connect branch O(1) VM-step invariance)
+// - station/test/session-jobs-now-bounded.test.ts (real session_page(jobs="now") with 60+ jobs -> 52 returned incl kept-running/kept-service, 40 vs 400 unrelated running jobs O(1), VACUUM preservation, 0/1/50 fast path up_reads==0)
+// - station/test/session-list-rows.test.ts (exact summaries.pion:590 EQP, viewer=null sessions_live/sessions_put_away 2 vs 202 invariance, viewer x connect x archived matrix)
+// - station/test/session-list-search-audit.test.ts (behind-cursor rowid move + ws update + bidirectional EXCEPT + restart resume + exact SESSION_LIST_FIRST/NEXT EQP)
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "readops_core"
+import "readops_views"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+fn d8s_seed_session(db : sql_db::Db, key : String, connect : String, ws : Option[String], archived : Bool) -> Unit {
+  let ws_j = match ws { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  let arch_j = if archived { sql_db::int64_to_json(5000L) } else { base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, archived_at) VALUES(?1, ?2, 'thread', 'claude', 'cc', '/w', ?3, 1, 10, ?4, ?5)",
+      [base_codec::json_str(key), base_codec::json_str(connect), base_codec::json_str("tok-" + key), ws_j, arch_j],
+    ).is_ok(),
+    "seed session " + key,
+  )
+}
+
+fn d8s_session_page_jobs(db : sql_db::Db, key : String, viewer : base_codec::Json) -> Array[String] {
+  let ask = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("key", base_codec::json_str(key)),
+      ("jobs", base_codec::json_str("now")),
+      ("viewer", viewer),
+    ])),
+  ])
+  let signals = readops_core::ReadSignals::new()
+  let res = match readops_views::session_page(db, builders_core::ShellClient::new(), "/no-station-config", "/", signals, ask) {
+    Ok(v) => v
+    Err(_) => panic("session_page(jobs=now) failed for " + key)
+  }
+  let jobs = match prop(res, "jobs") { Arr(xs) => xs; _ => panic("session_page missing jobs array") }
+  let out : Array[String] = []
+  for j in jobs { out.push(field(j, "id")) }
+  out
+}
+
+test "parity(session-bindings-bounded): 40 vs 400 unrelated bindings keep session_list VM steps O(1)" {
+  let steps : Array[Int] = []
+  for other in [40, 400] {
+    let db = sl_open_store()
+    match db.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      d8s_seed_session(db, "mine", "client", Some("mine"), false)
+      let _ = db.run("INSERT INTO bindings(connect, session_key) VALUES('z-bind', 'mine'), ('a-bind', 'mine')", [])?
+      for i in 0..<other {
+        let k = "other-" + i.to_string()
+        let _ = db.run(
+          "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES(?1, 'client', 'thread', 'claude', 'cc', '/w', ?2, 1, 10, 'other')",
+          [base_codec::json_str(k), base_codec::json_str("tok-" + k)],
+        )?
+        let _ = db.run("INSERT INTO bindings(connect, session_key) VALUES(?1, ?2)", [base_codec::json_str("c-" + i.to_string()), base_codec::json_str(k)])?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed bindings: " + e.message)
+    }
+    let _ = db.exec("ANALYZE")
+    let viewer = base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(false))])
+    let mut bind_steps = 0
+    let mut saw_bind_sql = false
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      if sql.contains("session_binding_rows") {
+        saw_bind_sql = true
+        bind_steps += vm_steps
+      }
+    }))
+    let keys = sl_list_keys(db, base_codec::json_null(), false, viewer)
+    db.set_query_observer(None)
+    debug_assert(sl_eq_arr(keys, ["mine"]), "only mine returned")
+    debug_assert(saw_bind_sql, "session_list must query session_binding_rows")
+    steps.push(bind_steps)
+    db.close()
+  }
+  debug_assert(
+    steps[1] <= steps[0] + 25,
+    "session_binding_rows VM steps must stay O(1) across 40 vs 400 unrelated bindings: " + steps[0].to_string() + " vs " + steps[1].to_string(),
+  )
+}
+
+test "parity(session-list-scope-work): all 4 archived x connect combinations and station-wide connect branch stay O(1)" {
+  let viewer = base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(false))])
+  // 6 cases: (archived, connect, use_viewer, expected_key)
+  let cases : Array[(Bool, base_codec::Json, Bool, String)] = [
+    (false, base_codec::json_null(), true, "mine-live"),
+    (false, base_codec::json_str("client"), true, "mine-live"),
+    (true, base_codec::json_null(), true, "mine-arch"),
+    (true, base_codec::json_str("client"), true, "mine-arch"),
+    (false, base_codec::json_str("client"), false, "mine-live"),
+    (true, base_codec::json_str("client"), false, "mine-arch"),
+  ]
+  for c in cases {
+    let (archived, conn_j, use_viewer, expected_key) = c
+    let steps : Array[Int] = []
+    for other in [40, 400] {
+      let db = sl_open_store()
+      match db.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        d8s_seed_session(db, "mine-live", "client", Some("mine"), false)
+        d8s_seed_session(db, "mine-arch", "client", Some("mine"), true)
+        for i in 0..<other {
+          let k = "other-" + i.to_string()
+          let o_conn = if use_viewer { "client" } else { "other-conn" }
+          let arch_j = if archived { sql_db::int64_to_json(5000L) } else { base_codec::json_null() }
+          let _ = db.run(
+            "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, archived_at) VALUES(?1, ?2, 'thread', 'claude', 'cc', '/w', ?3, 1, 10, 'other', ?4)",
+            [base_codec::json_str(k), base_codec::json_str(o_conn), base_codec::json_str("tok-" + k), arch_j],
+          )?
+        }
+        Ok(())
+      }) {
+        Ok(_) => ()
+        Err(e) => panic("seed scope: " + e.message)
+      }
+      let _ = db.exec("ANALYZE")
+      let v_arg = if use_viewer { viewer } else { base_codec::json_null() }
+      let mut scope_steps = 0
+      let mut saw_list_rows = false
+      db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+        if sql.contains("session_list_rows") {
+          saw_list_rows = true
+          scope_steps += vm_steps
+        }
+      }))
+      let keys = sl_list_keys(db, conn_j, archived, v_arg)
+      db.set_query_observer(None)
+      debug_assert(sl_eq_arr(keys, [expected_key]), "expected [" + expected_key + "], got len=" + keys.length().to_string())
+      debug_assert(saw_list_rows, "session_list must query session_list_rows")
+      steps.push(scope_steps)
+      db.close()
+    }
+    debug_assert(
+      steps[1] <= steps[0] + 30,
+      "session_list_rows VM steps must stay O(1) across 40 vs 400 unrelated sessions: " + steps[0].to_string() + " vs " + steps[1].to_string(),
+    )
+  }
+}
+
+test "parity(session-jobs-now-bounded): session_page(jobs=now) returns 52 incl kept-running/kept-service, O(1) across 40 vs 400 other jobs, VACUUM safe, and 0/1/50 fast path" {
+  let viewer = base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(false))])
+  // 1) 60 jobs on mine (2 old kept-running/kept-service + 58 newer exited) + 40 vs 400 unrelated running jobs on other-*.
+  let steps : Array[Int] = []
+  for other in [40, 400] {
+    let db = sl_open_store()
+    match db.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      d8s_seed_session(db, "mine", "client", Some("mine"), false)
+      let _ = db.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, port, watch, state, started_at, log) VALUES('kept-running', 'mine', 'kr', 'echo', '/w', 't-kr', NULL, 0, 'running', 1, '/dev/null')", [])?
+      let _ = db.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, port, watch, state, started_at, ended_at, log) VALUES('kept-service', 'mine', 'ks', 'echo', '/w', 't-ks', 8080, 0, 'exited', 2, 3, '/dev/null')", [])?
+      for i in 0..<58 {
+        let jid = "done-" + i.to_string()
+        let _ = db.run(
+          "INSERT INTO jobs(id, session_key, name, command, cwd, token, port, watch, state, started_at, ended_at, log) VALUES(?1, 'mine', ?1, 'echo', '/w', ?1, NULL, 0, 'exited', ?2, ?2, '/dev/null')",
+          [base_codec::json_str(jid), sql_db::int64_to_json((10 + i).to_int64())],
+        )?
+      }
+      for i in 0..<other {
+        let k = "other-" + i.to_string()
+        let jid = "oj-" + i.to_string()
+        let _ = db.run(
+          "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES(?1, 'client', 'thread', 'claude', 'cc', '/w', ?2, 1, 10, 'other')",
+          [base_codec::json_str(k), base_codec::json_str("tok-" + k)],
+        )?
+        let _ = db.run(
+          "INSERT INTO jobs(id, session_key, name, command, cwd, token, port, watch, state, started_at, log) VALUES(?1, ?2, ?1, 'echo', '/w', ?1, NULL, 0, 'running', 100, '/dev/null')",
+          [base_codec::json_str(jid), base_codec::json_str(k)],
+        )?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed jobs-now: " + e.message)
+    }
+    let _ = db.exec("ANALYZE")
+    let mut up_done = false
+    for _ in 0..<64 {
+      match builders_index::session_up_jobs_step(db, "mine", limit=128) {
+        Ok(true) => { up_done = true; break }
+        Ok(false) => ()
+        Err(e) => panic("session_up_jobs_step: " + step_error_text(e))
+      }
+    }
+    debug_assert(up_done, "session_up_jobs_step completed")
+
+    let mut up_steps = 0
+    let mut saw_prepared = false
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      if sql.contains("session_up_job_rows") {
+        saw_prepared = true
+        up_steps += vm_steps
+      }
+    }))
+    let job_ids = d8s_session_page_jobs(db, "mine", viewer)
+    db.set_query_observer(None)
+    debug_assert(saw_prepared, "session_page(jobs=now) must query session_up_job_rows when >50 jobs")
+    debug_assert(job_ids.length() == 52, "jobsNow must return 52 jobs (50 latest + 2 old up), got " + job_ids.length().to_string())
+    debug_assert(job_ids.contains("kept-running") && job_ids.contains("kept-service"), "jobsNow must retain kept-running and kept-service")
+    for id in job_ids { debug_assert(!id.starts_with("oj-"), "other session job leaked: " + id) }
+    steps.push(up_steps)
+
+    if other == 400 {
+      // VACUUM shifts rowids; session_up_job_rows triggers/reindex must keep kept-running & kept-service intact!
+      debug_assert(db.exec("DELETE FROM jobs WHERE id = 'oj-0'; VACUUM;").is_ok(), "VACUUM after delete")
+      let after_vac = d8s_session_page_jobs(db, "mine", viewer)
+      debug_assert(after_vac.length() == 52 && after_vac.contains("kept-running") && after_vac.contains("kept-service"), "jobsNow intact after VACUUM")
+    }
+    db.close()
+  }
+  debug_assert(
+    steps[1] <= steps[0] + 40,
+    "PREPARED_UP_JOBS_OF_SQL VM steps must stay O(1) across 40 vs 400 unrelated running jobs: " + steps[0].to_string() + " vs " + steps[1].to_string(),
+  )
+
+  // 2) <=50-job fast path (0, 1, and 50 jobs): session_page(jobs=now) never touches session_up_job_rows / UP_JOBS_OF_SQL (up_reads == 0).
+  for count in [0, 1, 50] {
+    let db = sl_open_store()
+    match db.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      d8s_seed_session(db, "mine", "client", Some("mine"), false)
+      for i in 0..<count {
+        let jid = "j-" + i.to_string()
+        let _ = db.run(
+          "INSERT INTO jobs(id, session_key, name, command, cwd, token, port, watch, state, started_at, log) VALUES(?1, 'mine', ?1, 'echo', '/w', ?1, NULL, 0, 'running', ?2, '/dev/null')",
+          [base_codec::json_str(jid), sql_db::int64_to_json((i + 1).to_int64())],
+        )?
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed fast path: " + e.message)
+    }
+    let mut up_reads = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _st : Int) -> Unit {
+      if sql.contains("session_up_job_rows") || sql.contains("state IN ('running','restarting')") {
+        up_reads += 1
+      }
+    }))
+    let got = d8s_session_page_jobs(db, "mine", viewer)
+    db.set_query_observer(None)
+    debug_assert(got.length() == count, "fast path count exact: " + got.length().to_string())
+    debug_assert(up_reads == 0, "count=" + count.to_string() + " must take <=50 fast path with up_reads==0, got " + up_reads.to_string())
+    db.close()
+  }
+}
+
+test "parity(session-list-rows): production summaries.pion:590 EQP, viewer=null 2 vs 202 invariance, and viewer x connect x archived matrix" {
+  // 1) Production SQL from summaries.pion:590 EQP + viewer=null 2 vs 202 opposite-archived O(1) VM-step invariance.
+  for archived in [false, true] {
+    let steps : Array[Int] = []
+    for opposite in [2, 202] {
+      let db = sl_open_store()
+      match db.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        d8s_seed_session(db, "target-1", "chat", Some("ws1"), archived)
+        d8s_seed_session(db, "target-2", "slack", None, archived)
+        for i in 0..<opposite {
+          d8s_seed_session(db, "opp-" + i.to_string(), "chat", Some("ws2"), !archived)
+        }
+        Ok(())
+      }) {
+        Ok(_) => ()
+        Err(e) => panic("seed list-rows: " + e.message)
+      }
+      let _ = db.exec("ANALYZE")
+      let idx = if archived { "sessions_put_away" } else { "sessions_live" }
+      let wh = if archived { "archived_at IS NOT NULL" } else { "archived_at IS NULL" }
+      let prod_sql = "SELECT * FROM sessions INDEXED BY " + idx + " WHERE " + wh + " ORDER BY last_active_at DESC, rowid ASC"
+      let plan = sl_explain(db, prod_sql, [])
+      debug_assert(plan.contains("USING INDEX " + idx), "summaries.pion:590 EQP must use " + idx + ": " + plan)
+
+      let mut scan_steps = 0
+      let mut saw_idx = false
+      db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+        if sql.contains("INDEXED BY " + idx) {
+          saw_idx = true
+          scan_steps += vm_steps
+        }
+      }))
+      let keys = sl_list_keys(db, base_codec::json_null(), archived, base_codec::json_null())
+      db.set_query_observer(None)
+      debug_assert(saw_idx, "viewer=null must execute INDEXED BY " + idx)
+      debug_assert(keys.length() == 2, "only 2 matching sessions returned, got " + keys.length().to_string())
+      steps.push(scan_steps)
+      db.close()
+    }
+    debug_assert(
+      steps[1] <= steps[0] + 30,
+      "viewer=null " + (if archived { "archived" } else { "live" }) + " VM steps must stay O(1) across 2 vs 202 opposite sessions: " + steps[0].to_string() + " vs " + steps[1].to_string(),
+    )
+  }
+
+  // 2) Full viewer x connect x archived matrix.
+  let db = sl_open_store()
+  d8s_seed_session(db, "home-live-a", "slack", None, false)
+  d8s_seed_session(db, "home-live-b", "chat", Some("ws-home"), false)
+  d8s_seed_session(db, "home-arch", "slack", None, true)
+  d8s_seed_session(db, "other-live", "slack", Some("ws-other"), false)
+  d8s_seed_session(db, "other-arch", "chat", Some("ws-other"), true)
+  let v_home = base_codec::json_obj([("workspace", base_codec::json_str("ws-home")), ("home", base_codec::json_bool(true))])
+  let v_other = base_codec::json_obj([("workspace", base_codec::json_str("ws-other")), ("home", base_codec::json_bool(false))])
+  debug_assert(sl_list_keys(db, base_codec::json_null(), false, v_home).length() == 2, "home live = 2")
+  debug_assert(sl_eq_arr(sl_list_keys(db, base_codec::json_str("slack"), false, v_home), ["home-live-a"]), "home live slack = 1")
+  debug_assert(sl_eq_arr(sl_list_keys(db, base_codec::json_null(), true, v_home), ["home-arch"]), "home arch = 1")
+  debug_assert(sl_eq_arr(sl_list_keys(db, base_codec::json_null(), false, v_other), ["other-live"]), "other live = 1")
+  debug_assert(sl_eq_arr(sl_list_keys(db, base_codec::json_str("chat"), true, v_other), ["other-arch"]), "other arch chat = 1")
+  debug_assert(sl_list_keys(db, base_codec::json_str("slack"), true, v_other).length() == 0, "other arch slack = 0")
+  db.close()
+}
+
+test "parity(session-list-search-audit): behind-cursor rowid move, ws mutation, bidirectional EXCEPT, restart resume, and SESSION_LIST_FIRST/NEXT EQP" {
+  let dir = scratch("d8-sl-audit")
+  let path = dir + "/stillfail.db"
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("create: " + e.message) }
+  debug_assert(station_store::init_schema(db1, wait_ms=5000, now_ms=1000L).is_ok(), "init")
+  debug_assert(station_store::install_session_list_index(db1).is_ok(), "install")
+  debug_assert(
+    db1.exec(
+      "INSERT INTO sessions(rowid, key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES " +
+      "(1, 's1', 'chat', 'thread', 'claude', 'cc', '/w', 't1', 1, 1, 'w')," +
+      "(2, 's2', 'chat', 'thread', 'claude', 'cc', '/w', 't2', 1, 1, 'w')," +
+      "(3, 's3', 'chat', 'thread', 'claude', 'cc', '/w', 't3', 1, 1, 'w');",
+    ).is_ok(),
+    "seed 3 sessions",
+  )
+  debug_assert(db1.exec("DELETE FROM session_list_rows;").is_ok(), "clear index rows")
+
+  // Step 1 on db1 repairs rowid 1 and advances audit cursor to 1.
+  debug_assert(builders_index::session_list_audit(db1, limit=1) is Ok(false), "audit batch 1")
+  // Second connection concurrently moves s3 BEHIND the cursor (rowid 3 -> 0) and updates s2's workspace!
+  let db2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("open db2: " + e.message) }
+  debug_assert(db2.exec("UPDATE sessions SET rowid = 0 WHERE key = 's3';").is_ok(), "db2 move s3 behind cursor")
+  debug_assert(db2.exec("UPDATE sessions SET ws = 'w2' WHERE key = 's2';").is_ok(), "db2 update s2 ws")
+  db2.close()
+  db1.close()
+
+  // Reopen file-backed DB (simulating restart) and finish audit from persisted cursor.
+  let db3 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("reopen db3: " + e.message) }
+  let mut done = false
+  let mut steps = 0
+  while !done && steps < 16 {
+    done = match builders_index::session_list_audit(db3, limit=1) { Ok(v) => v; Err(e) => panic("audit resume: " + step_error_text(e)) }
+    steps += 1
+  }
+  debug_assert(done, "audit finished after restart")
+  let base_q = "SELECT key, CASE WHEN ws IS NULL THEN 0 ELSE 1 END, COALESCE(ws,''), archived_at IS NOT NULL, connect FROM sessions"
+  let idx_q = "SELECT session, kind, ws, archived, connect FROM session_list_rows"
+  let missing = sl_scalar_int(db3, "SELECT COUNT(*) AS c FROM (" + base_q + " EXCEPT " + idx_q + ")", "c")
+  let extra = sl_scalar_int(db3, "SELECT COUNT(*) AS c FROM (" + idx_q + " EXCEPT " + base_q + ")", "c")
+  debug_assert(missing == 0 && extra == 0, "bidirectional EXCEPT exact after behind-cursor rowid move + ws update")
+  debug_assert(sl_scalar_str(db3, "SELECT ws FROM session_list_rows WHERE session = 's2'", "ws") == "w2", "s2 ws updated to w2")
+
+  // Exact production SESSION_LIST_FIRST and SESSION_LIST_NEXT EQP (builders_index/src/sessions.pion:11-13).
+  let p_first = sl_explain(db3, "SELECT CAST(rowid AS TEXT) AS position FROM sessions WHERE rowid <= CAST(? AS INTEGER) ORDER BY rowid LIMIT ?", [base_codec::json_str("100"), base_codec::json_int(10)])
+  debug_assert(p_first.contains("INTEGER PRIMARY KEY") && !p_first.contains("TEMP B-TREE"), "SESSION_LIST_FIRST EQP: " + p_first)
+  let p_next = sl_explain(db3, "SELECT CAST(rowid AS TEXT) AS position FROM sessions WHERE rowid > CAST(? AS INTEGER) AND rowid <= CAST(? AS INTEGER) ORDER BY rowid LIMIT ?", [base_codec::json_str("1"), base_codec::json_str("100"), base_codec::json_int(10)])
+  debug_assert(p_next.contains("INTEGER PRIMARY KEY") && !p_next.contains("TEMP B-TREE"), "SESSION_LIST_NEXT EQP: " + p_next)
+  db3.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

@@ -1,0 +1,379 @@
+// Parity tests for `archive-policy-index-build.test.ts` and `archive-policy-index-store.test.ts`
+// on real SQLite and production `station_store` / `builders_legacy` / `decisions_member` / `ReadIndexBuilder`.
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn ap_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn ap_run(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, args) {
+    Ok(_) => ()
+    Err(e) => panic("run failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn ap_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") {
+      Some(base_codec::Json::Num(v, _)) => v.to_int64()
+      _ => panic("missing count n")
+    }
+    _ => panic("count failed: " + sql)
+  }
+}
+
+fn ap_seed(db : sql_db::Db, n : Int) -> Unit {
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for id in 1..<(n + 1) {
+      let ws = if (id % 3) == 0 { base_codec::json_null() } else { base_codec::json_str("ws" + (id % 3).to_string()) }
+      let _ = t.run(
+        "INSERT INTO archive_policy(id, at, policy, author, summary, ws) VALUES(?1, ?1, ?2, ?3, ?4, ?5)",
+        [
+          sql_db::int64_to_json(id.to_int64()),
+          base_codec::json_str("{\"version\":" + id.to_string() + "}"),
+          base_codec::json_str("{\"kind\":\"agent\"}"),
+          base_codec::json_str("summary" + id.to_string()),
+          ws,
+        ],
+      )?
+    }
+    Ok(())
+  })
+}
+
+fn ap_finish(db : sql_db::Db) -> Int {
+  let mut batches = 0
+  for _ in 0..<256 {
+    batches += 1
+    match builders_legacy::policy_step(db) {
+      Ok(true) => return batches
+      Ok(false) => ()
+      Err(e) => panic("policy_step failed: " + step_err(e))
+    }
+  }
+  panic("policy_step did not finish")
+}
+
+fn ap_assert_keys_exact(db : sql_db::Db, label : String) -> Unit {
+  let a = "SELECT CAST(id AS TEXT) AS id, ws FROM archive_policy_lookup"
+  let b = "SELECT CAST(id AS TEXT) AS id, ws FROM archive_policy"
+  debug_assert(ap_count(db, "SELECT COUNT(*) AS n FROM (" + a + " EXCEPT " + b + ")", []) == 0L, label + ": lookup EXCEPT source")
+  debug_assert(ap_count(db, "SELECT COUNT(*) AS n FROM (" + b + " EXCEPT " + a + ")", []) == 0L, label + ": source EXCEPT lookup")
+}
+
+fn ap_assert_lookup_exact(db : sql_db::Db, label : String) -> Unit {
+  let wss : Array[base_codec::Json] = [
+    base_codec::json_str("ws1"),
+    base_codec::json_str("ws2"),
+    base_codec::json_str("missing"),
+    base_codec::json_null(),
+  ]
+  for ws in wss {
+    let idx = match db.first(station_store::LEGACY_ARCHIVE_POLICY_SQL, [ws]) {
+      Ok(Some(r)) => Some(text_column(r, "summary") + "#" + (match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64().to_string(); _ => "" }))
+      Ok(None) => None
+      Err(e) => panic(label + ": legacy lookup failed: " + e.message)
+    }
+    let orig = match db.first(station_store::ARCHIVE_POLICY_SQL, [ws]) {
+      Ok(Some(r)) => Some(text_column(r, "summary") + "#" + (match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64().to_string(); _ => "" }))
+      Ok(None) => None
+      Err(e) => panic(label + ": orig lookup failed: " + e.message)
+    }
+    debug_assert(idx == orig, label + ": indexed != original")
+  }
+}
+
+fn ap_open_raw_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create :memory:: " + e.message)
+  }
+  ap_exec(db, "CREATE TABLE archive_policy(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, policy TEXT NOT NULL, author TEXT NOT NULL, summary TEXT NOT NULL, ws TEXT);")
+  db
+}
+
+test "parity(archive-policy-index-build): small vs large install, bounded batch copy, WAL/DELETE+recursive, nested triggers, 64-bit keys, rollback" {
+  // 1) Small (40) -> native archive_policy_by_ws; Large (400) -> archive_policy_lookup + bounded policy_step + index plan.
+  for size in [40, 400] {
+    let db = ap_open_raw_mem()
+    ap_seed(db, size)
+    debug_assert(station_store::install_archive_policy_index(db).is_ok(), "install size=" + size.to_string())
+    let has_native = match db.has_schema("index", "archive_policy_by_ws") { Ok(v) => v; Err(_) => false }
+    debug_assert(has_native == (size < 64), "native index iff size < 64")
+    if size < 64 {
+      debug_assert(match station_store::has_legacy_archive_policy(db) { Ok(false) => true; _ => false }, "small has no legacy")
+    } else {
+      debug_assert(match station_store::has_legacy_archive_policy(db) { Ok(true) => true; _ => false }, "large has legacy")
+      debug_assert(ap_count(db, "SELECT COUNT(*) AS n FROM archive_policy_lookup", []) == 0L, "starts empty")
+      ap_assert_lookup_exact(db, "before copy")
+      debug_assert(ap_finish(db) > 1, "multiple batches for 400 rows")
+      debug_assert(match station_store::archive_policy_index_needs_work(db) { Ok(false) => true; _ => false }, "complete after finish")
+      ap_assert_keys_exact(db, "after finish")
+      ap_assert_lookup_exact(db, "after finish")
+      let plan = sbp_explain(db, station_store::LEGACY_ARCHIVE_POLICY_SQL, [base_codec::json_str("ws1")])
+      debug_assert(plan.contains("archive_policy_lookup_ws"), "uses archive_policy_lookup_ws: " + plan)
+    }
+    db.close()
+  }
+
+  // 2) Older writer consistency across DELETE/WAL and recursive_triggers OFF/ON.
+  let dir = lrm_tmp_dir("archive-policy-build")
+  for journal in ["DELETE", "WAL"] {
+    for rec in [false, true] {
+      let path = dir + "/j-" + journal + "-" + (if rec { "1" } else { "0" }) + ".db"
+      let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+      ap_exec(db, "CREATE TABLE archive_policy(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, policy TEXT NOT NULL, author TEXT NOT NULL, summary TEXT NOT NULL, ws TEXT); PRAGMA journal_mode=" + journal + ";")
+      let old = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+      ap_exec(old, if rec { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" })
+      ap_seed(old, 100)
+      debug_assert(station_store::install_archive_policy_index(db).is_ok(), "install")
+      debug_assert(match builders_legacy::policy_step(db) { Ok(false) => true; _ => false }, "first batch incomplete")
+      ap_assert_lookup_exact(db, "mid-batch")
+      ap_run(old, "INSERT OR REPLACE INTO archive_policy VALUES(2, 200, '{\"v\":200}', '{}', 'replacement', 'ws2')", [])
+      ap_run(old, "UPDATE archive_policy SET ws='ws1' WHERE id=50", [])
+      ap_run(old, "UPDATE archive_policy SET id=120 WHERE id=70", [])
+      ap_run(old, "DELETE FROM archive_policy WHERE id=80", [])
+      ap_run(old, "INSERT INTO archive_policy VALUES(200, 200, '{\"v\":200}', '{}', 'new', NULL)", [])
+      ap_run(old, "INSERT OR IGNORE INTO archive_policy VALUES(2, 201, '{\"v\":201}', '{}', 'ignored', 'ws1')", [])
+      ap_assert_lookup_exact(db, "after old writes")
+      let _ = ap_finish(db)
+      ap_assert_keys_exact(db, "after finish " + journal)
+      ap_assert_lookup_exact(db, "after finish lookup")
+      ap_run(old, "INSERT OR REPLACE INTO archive_policy VALUES(200, 300, '{\"v\":300}', '{}', 'later', 'ws1')", [])
+      ap_run(old, "DELETE FROM archive_policy WHERE id=99", [])
+      ap_assert_keys_exact(db, "after post-finish writes")
+      ap_assert_lookup_exact(db, "after post-finish lookup")
+      old.close()
+      db.close()
+    }
+  }
+  lrm_rm_dir(dir)
+
+  // 3) Nested BEFORE/AFTER INSERT/UPDATE/DELETE triggers + nested same-id replacement (recursive OFF/ON).
+  for rec in [false, true] {
+    for first in [false, true] {
+      for timing in ["BEFORE", "AFTER"] {
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+          let db = ap_open_raw_mem()
+          ap_exec(db, if rec { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" })
+          ap_seed(db, 80)
+          if op != "INSERT" {
+            ap_run(db, "INSERT INTO archive_policy VALUES(101, 101, '{}', '{}', 'new', 'ws1')", [])
+          }
+          let src = if op == "INSERT" { "NEW" } else { "OLD" }
+          let ext_sql = "CREATE TRIGGER nested_action " + timing + " " + op + " ON archive_policy WHEN " + src + ".id=101 BEGIN" +
+          " INSERT OR REPLACE INTO archive_policy VALUES(2, 300, '{}', '{}', 'nested', 'ws2');" +
+          " UPDATE archive_policy SET ws='ws1' WHERE id=3;" +
+          " DELETE FROM archive_policy WHERE id=4; END;"
+          if !first { ap_exec(db, ext_sql) }
+          debug_assert(station_store::install_archive_policy_index(db).is_ok(), "install nested")
+          if first { ap_exec(db, ext_sql) }
+          let _ = builders_legacy::policy_step(db)
+          if op == "INSERT" {
+            ap_run(db, "INSERT INTO archive_policy VALUES(101, 101, '{}', '{}', 'new', 'ws1')", [])
+          } else if op == "UPDATE" {
+            ap_exec(db, "UPDATE archive_policy SET summary='changed' WHERE id=101")
+          } else {
+            ap_exec(db, "DELETE FROM archive_policy WHERE id=101")
+          }
+          ap_assert_lookup_exact(db, "nested mid")
+          let _ = ap_finish(db)
+          ap_assert_keys_exact(db, "nested final")
+          db.close()
+        }
+      }
+    }
+  }
+
+  // 4) Failed copy rolls back rows & cursor and can be retried; failed install leaves policies intact & can be retried.
+  let db_fail = ap_open_raw_mem()
+  ap_seed(db_fail, 80)
+  debug_assert(station_store::install_archive_policy_index(db_fail).is_ok(), "install fail-copy")
+  ap_exec(db_fail, "CREATE TRIGGER fail_policy BEFORE INSERT ON archive_policy_lookup WHEN NEW.id=3 BEGIN SELECT RAISE(ABORT, 'injected'); END;")
+  debug_assert(builders_legacy::policy_step(db_fail).is_err(), "injected error aborts step")
+  debug_assert(ap_count(db_fail, "SELECT COUNT(*) AS n FROM archive_policy_lookup", []) == 0L, "failed copy rolled back rows")
+  debug_assert(ap_count(db_fail, "SELECT COUNT(*) AS n FROM archive_policy_lookup_meta WHERE cursor IS NULL AND complete=0", []) == 1L, "cursor rolled back")
+  ap_exec(db_fail, "DROP TRIGGER fail_policy;")
+  let _ = ap_finish(db_fail)
+  ap_assert_keys_exact(db_fail, "retried copy exact")
+  db_fail.close()
+
+  let db_inst = ap_open_raw_mem()
+  ap_seed(db_inst, 80)
+  ap_exec(db_inst, "CREATE TRIGGER archive_policy_lookup_insert AFTER INSERT ON archive_policy BEGIN SELECT 1; END;")
+  debug_assert(station_store::install_archive_policy_index(db_inst).is_err(), "conflicting trigger fails install")
+  debug_assert(match db_inst.has_schema("table", "archive_policy_lookup_meta") { Ok(false) => true; _ => false }, "meta rolled back")
+  ap_exec(db_inst, "DROP TRIGGER archive_policy_lookup_insert;")
+  debug_assert(station_store::install_archive_policy_index(db_inst).is_ok(), "retried install succeeds")
+  let _ = ap_finish(db_inst)
+  ap_assert_keys_exact(db_inst, "retried install exact")
+  db_inst.close()
+
+  // 5) 64-bit integer keys beyond JS exact range (9007199254740993, 9007199254740995) + rolled-back older write.
+  let db64 = ap_open_raw_mem()
+  ap_seed(db64, 65)
+  ap_run(db64, "INSERT INTO archive_policy VALUES(9007199254740993, 1, '{}', '{}', 'one', 'large')", [])
+  ap_run(db64, "INSERT INTO archive_policy VALUES(9007199254740995, 1, '{}', '{}', 'two', 'large')", [])
+  debug_assert(station_store::install_archive_policy_index(db64).is_ok(), "install 64-bit")
+  let _ = ap_finish(db64)
+  ap_assert_keys_exact(db64, "64-bit keys preserved")
+  let latest64 = match db64.first("SELECT CAST(id AS TEXT) AS id FROM (" + station_store::LEGACY_ARCHIVE_POLICY_SQL + ")", [base_codec::json_str("large")]) {
+    Ok(Some(r)) => text_column(r, "id")
+    _ => ""
+  }
+  debug_assert(latest64 == "9007199254740995", "64-bit max id exact: " + latest64)
+  let _ = db64.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("UPDATE archive_policy SET ws='other' WHERE id=1", [])?
+    let _ = t.run("DELETE FROM archive_policy WHERE id=2", [])?
+    Err(sql_db::SqlError::{ code: 1, message: "rb" })
+  })
+  ap_assert_keys_exact(db64, "rolled-back write leaves no stray keys")
+  db64.close()
+}
+
+test "parity(archive-policy-index-store): bounded startup install, handover resume, snapshot isolation, and 64-bit decode safety" {
+  let dir = lrm_tmp_dir("archive-policy-store")
+
+  // 1) Opening an old store bounds startup work (40 -> native index; 400 -> legacy table, 0 rows copied at open).
+  for size in [40, 400] {
+    let path = dir + "/open-" + size.to_string() + ".db"
+    let db0 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db0, 1).is_ok(), "init")
+    ap_seed(db0, size)
+    ap_exec(db0, "DROP INDEX IF EXISTS archive_policy_by_ws;")
+    db0.close()
+
+    let db1 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    let mut queries = 0
+    db1.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit { queries += 1 }))
+    debug_assert(station_store::install_archive_policy_index(db1).is_ok(), "reopen install")
+    db1.set_query_observer(None)
+    debug_assert(queries <= 16, "startup install bounded queries: " + queries.to_string())
+    if size >= 64 {
+      debug_assert(ap_count(db1, "SELECT COUNT(*) AS n FROM archive_policy_lookup", []) == 0L, "0 rows copied synchronously at open")
+    }
+    db1.close()
+  }
+
+  // 2) Old store preserves current policies while old conn writes, worker waits/resumes saved batches, and reader snapshot stays isolated.
+  let path = dir + "/store-life.db"
+  let init_db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(init_db, 1).is_ok(), "init")
+  ap_seed(init_db, 130)
+  ap_run(init_db, "INSERT INTO archive_policy(id, at, policy, author, summary, ws) VALUES(9007199254740993, 1, '{\"version\":1}', '{\"kind\":\"agent\"}', 'large', 'other')", [])
+  ap_exec(init_db, "DROP INDEX IF EXISTS archive_policy_by_ws;")
+  init_db.close()
+
+  let store_db = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let old_db = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let reader_db = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::install_archive_policy_index(store_db).is_ok(), "install legacy")
+  debug_assert(ap_count(store_db, "SELECT complete AS n FROM archive_policy_lookup_meta WHERE id=1", []) == 0L, "starts incomplete")
+  ap_assert_lookup_exact(store_db, "initial with 64-bit unrelated row")
+
+  // First batch runs and saves cursor; simulating worker stop + resume on fresh connection.
+  debug_assert(match builders_legacy::policy_step(store_db) { Ok(false) => true; _ => false }, "batch 1 incomplete")
+  let saved_cursor = ap_count(store_db, "SELECT cursor AS n FROM archive_policy_lookup_meta WHERE id=1", [])
+  debug_assert(saved_cursor > 0L, "saved cursor persisted")
+
+  // Reader opens snapshot while old writer inserts and resumed worker finishes all remaining batches.
+  let snap_ok = reader_db.read_snapshot_err(
+    fn(e : sql_db::SqlError) -> String { e.message },
+    fn() -> Result[Bool, String] {
+      let before = match reader_db.first(station_store::LEGACY_ARCHIVE_POLICY_SQL, [base_codec::json_str("ws1")]) {
+        Ok(Some(r)) => text_column(r, "summary")
+        _ => ""
+      }
+      ap_run(old_db, "INSERT INTO archive_policy(at, policy, author, summary, ws) VALUES(201, '{\"version\":201}', '{\"kind\":\"agent\"}', 'later-ws1', 'ws1')", [])
+      let worker_db = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => return Err(e.message) }
+      let _ = ap_finish(worker_db)
+      worker_db.close()
+      let during = match reader_db.first(station_store::LEGACY_ARCHIVE_POLICY_SQL, [base_codec::json_str("ws1")]) {
+        Ok(Some(r)) => text_column(r, "summary")
+        _ => ""
+      }
+      debug_assert(during == before, "reader snapshot kept old ws1 policy: " + before + " vs " + during)
+      Ok(true)
+    },
+  )
+  debug_assert(snap_ok == Ok(true), "snapshot isolation verified")
+  let after = match reader_db.first(station_store::LEGACY_ARCHIVE_POLICY_SQL, [base_codec::json_str("ws1")]) {
+    Ok(Some(r)) => text_column(r, "summary")
+    _ => ""
+  }
+  debug_assert(after == "later-ws1", "reader sees new ws1 policy after snapshot: " + after)
+  debug_assert(ap_count(store_db, "SELECT complete AS n FROM archive_policy_lookup_meta WHERE id=1", []) == 1L, "complete=1")
+  // Production decisions_member reader uses LEGACY_ARCHIVE_POLICY_SQL seamlessly.
+  let (_, _, meta_opt) = match dec_read_policy_for_key(reader_db, Some("ws1")) {
+    Ok(r) => r
+    Err(e) => panic("dec_read_policy_for_key failed: " + e)
+  }
+  match meta_opt {
+    Some((_, summary, _)) => debug_assert(summary == "later-ws1", "dec_read_policy_for_key returned: " + summary)
+    None => panic("dec_read_policy_for_key missed ws1")
+  }
+  ap_assert_lookup_exact(store_db, "final exact")
+  reader_db.close()
+  old_db.close()
+  store_db.close()
+
+  // Production ReadIndexBuilder startup path (`startup_preenqueue_keys` used by `start_with_gate`)
+  // drives legacy ArchivePolicy backfill to complete=1 without manual KEY_ARCHIVE_POLICY enqueue.
+  let bpath = dir + "/builder-policy.db"
+  let bdb = match sql_db::Db::create(bpath) { Ok(d) => d; Err(e) => panic(e.message) }
+  ap_exec(bdb, "CREATE TABLE archive_policy(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, policy TEXT NOT NULL, author TEXT NOT NULL, summary TEXT NOT NULL, ws TEXT);")
+  ap_seed(bdb, 150)
+  debug_assert(station_store::install_archive_policy_index(bdb).is_ok(), "install builder policy")
+  debug_assert(match station_store::archive_policy_index_needs_work(bdb) { Ok(true) => true; _ => false }, "needs work before builder")
+  let parent_stop = host_runtime::CancelToken::new()
+  let builder = ReadIndexBuilder::new(bpath, parent_stop, handover_open=true)
+  builder.enqueue_keys(startup_preenqueue_keys())
+  for _ in 0..<64 {
+    if (match station_store::archive_policy_index_needs_work(bdb) { Ok(false) => true; _ => false }) { break }
+    let _ = builder.step_one(bdb)
+  }
+  debug_assert(match station_store::archive_policy_index_needs_work(bdb) { Ok(false) => true; _ => false }, "ReadIndexBuilder startup path finished ArchivePolicy")
+  ap_assert_lookup_exact(bdb, "builder exact")
+  bdb.close()
+
+  // Fresh empty DB: startup_preenqueue_keys() completes ArchivePolicy with strictly 0 write transactions.
+  let epath = dir + "/empty-startup.db"
+  let edb = match sql_db::Db::create(epath) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(edb, 1).is_ok(), "init empty schema")
+  debug_assert(read_indexes(edb).is_ok(), "read_indexes empty")
+  let obs = match sql_db::Db::attach(epath) { Ok(d) => d; Err(e) => panic(e.message) }
+  let dv_before = match obs.first("PRAGMA data_version", []) {
+    Ok(Some(r)) => match r.get("data_version") { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => -1L }
+    _ => -1L
+  }
+  let ebuilder = ReadIndexBuilder::new(epath, parent_stop, handover_open=true)
+  ebuilder.enqueue_keys(startup_preenqueue_keys())
+  for _ in 0..<16 {
+    match ebuilder.step_one(edb) {
+      Ok(false) => break
+      Ok(true) => ()
+      Err(_) => ()
+    }
+  }
+  let dv_after = match obs.first("PRAGMA data_version", []) {
+    Ok(Some(r)) => match r.get("data_version") { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => -2L }
+    _ => -2L
+  }
+  debug_assert(dv_before > 0L && dv_before == dv_after, "fresh empty DB startup pre-enqueue performed 0 write tx")
+  debug_assert(match edb.has_schema("index", "archive_policy_by_ws") { Ok(true) => true; _ => false }, "native archive_policy_by_ws intact")
+  debug_assert(match edb.has_schema("table", "archive_policy_lookup_meta") { Ok(false) => true; _ => false }, "no legacy lookup table created on empty DB")
+  obs.close()
+  edb.close()
+  lrm_rm_dir(dir)
+}

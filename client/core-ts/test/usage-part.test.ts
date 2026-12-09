@@ -2,7 +2,7 @@
 // the same as reading it all again would have given.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dayOf, holdsWhole, sameDetailCoverage, usageHistoryRange, withPart } from "../src/station/usage-part.ts";
+import { dayOf, holdsWhole, sameDetailCoverage, sameOwnersCoverage, usageHistoryRange, withPart } from "../src/station/usage-part.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -64,6 +64,7 @@ test("the days a change touched, read again, take the place of those held; the r
     threads: { "7": { title: "修登录" } },
     people: { "a@x": { id: "a@x" } },
     profiles: { cc: { name: "公司账号" } },
+    owners: { s1: "a@x" },
     remoteRuns: [{ at: Date.UTC(2026, 10, 1, 3), session: "remote:w:a" }, { at: Date.UTC(2026, 10, 2, 3), session: "remote:w:b" }],
     history: { days: [{ day: "2026-09-30", runtime: "claude", model: "m", tokens: 7, calls: 1 }, ...daysOf(before)], cards: 3, picked: 1, places: { ember: 2 }, archived: 1, remoteRuns: 2 },
   };
@@ -82,6 +83,7 @@ test("the days a change touched, read again, take the place of those held; the r
     threads: { "8": { title: "#ops" } },
     people: { "a@x": { id: "a@x" } },
     profiles: { cc: { name: "公司账号" } },
+    owners: { s3: "b@x" },
     remoteRuns: [{ at: Date.UTC(2026, 10, 2, 3), session: "remote:w:b" }, { at: Date.UTC(2026, 10, 2, 9), session: "remote:w:c" }],
   };
   const now: J = withPart(held, part, "2026-11-02", since);
@@ -90,6 +92,7 @@ test("the days a change touched, read again, take the place of those held; the r
   assert.deepEqual(now.rows, whole);
   assert.deepEqual(now.history, { ...held.history, days: [{ day: "2026-09-30", runtime: "claude", model: "m", tokens: 7, calls: 1 }, ...daysOf(whole.slice(0, 1)), ...byDay(after)] });
   assert.deepEqual(now.threads, { "7": { title: "修登录" }, "8": { title: "#ops" } });
+  assert.deepEqual(now.owners, { s1: "a@x", s3: "b@x" });
   assert.deepEqual(now.prices.rows.map((p: J) => p.model), ["m", "n"]);
   assert.deepEqual(now.remoteRuns.map((r: J) => r.session), ["remote:w:a", "remote:w:b", "remote:w:c"]);
   assert.equal(now.from, from, "still the whole window's");
@@ -149,4 +152,28 @@ test("refreshing a bounded history changes its lifetime total without counting t
   assert.equal(updated.partialHistory.cardsIncomplete, true);
   assert.equal(updated.partialHistory.tokensComplete, true);
   assert.deepEqual(updated.partialHistory.days.map((d: J) => d.day), ["2026-11-02"]);
+});
+
+test("sameOwnersCoverage forces a whole refresh when an upgraded station sends owners into pre-upgrade automated rows", () => {
+  const heldPreUpgrade: J = {
+    rows: [
+      { ...row("2026-11-01", "chat:c-old", "m", 1), person: "system:auto" },
+      { ...row("2026-11-02", "chat:c-new", "m", 1), person: "system:auto" },
+    ],
+  };
+  const partWithOwners: J = {
+    rows: [{ ...row("2026-11-02", "chat:c-new", "m", 2), person: "system:auto" }],
+    owners: { "chat:c-new": "a@x" },
+  };
+  assert.equal(sameOwnersCoverage(heldPreUpgrade, partWithOwners, "2026-11-02"), false);
+  assert.equal(sameOwnersCoverage({ ...heldPreUpgrade, owners: { "chat:c-old": "a@x" } }, partWithOwners, "2026-11-02"), true);
+  assert.equal(sameOwnersCoverage(heldPreUpgrade, { rows: partWithOwners.rows }, "2026-11-02"), true);
+  // Managed channel: sessions and same-day automated rows do not need a whole re-read.
+  const heldOnlyManagedAndToday: J = {
+    rows: [
+      { ...row("2026-11-01", "channel:cmft:t-1", "m", 1), person: "system:auto" },
+      { ...row("2026-11-02", "chat:c-new", "m", 1), person: "system:auto" },
+    ],
+  };
+  assert.equal(sameOwnersCoverage(heldOnlyManagedAndToday, partWithOwners, "2026-11-02"), true);
 });

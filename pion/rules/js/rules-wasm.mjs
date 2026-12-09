@@ -414,7 +414,7 @@ function unwrapHeld(res) {
   return out;
 }
 
-// ── Exported API (36 functions matching rules/js/rules.js) ────────────────────────────────────────────────────────
+// ── Exported API (38 functions matching rules/js/rules.js) ────────────────────────────────────────────────────────
 
 export function canonical_of(v) {
   let enc;
@@ -717,6 +717,18 @@ export function state4_carried_js(ws, h, chains, bodies, now, crypto) {
     return { error: e instanceof NotLockValue ? e.message : String(e) };
   }
   return unwrapHeld(callJson("wasm_state4_carried", enc, crypto, h.__pion_carried_handle));
+}
+
+export function linear_js(s, entries, chains, now, crypto) {
+  let enc;
+  try {
+    enc = `{"entries":${encodeEntries(entries)},"chains":${encodeChains(chains)},"now":${encodeStrict(now)}}`;
+  } catch (e) {
+    return { error: e instanceof NotLockValue ? e.message : String(e) };
+  }
+  const res = callJson("wasm_linear", enc, crypto, s.__pion_lock_handle);
+  if ("error" in res) return res;
+  return { ...unwrapHeld(res), needs: res.needs, from: res.from, until: res.until };
 }
 
 export function state4_moved_js(ws, chain, chains, bodies, now, crypto) {

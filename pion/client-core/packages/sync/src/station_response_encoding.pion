@@ -1,0 +1,288 @@
+// Complete HTTP replies are decoded before a call can treat their body as data.
+
+import "base_codec"
+import "effect"
+import "flate"
+import "present"
+import "shell"
+
+let STATION_DECODE_MOST : Int = 33554432
+
+fn station_body_cut() -> effect::Exit[HttpReply] {
+  effect::Exit::Failed(effect::EffectError::Custom("bad_station_response"))
+}
+
+fn decoded_station_reply(reply : HttpReply, bytes : Bytes) -> effect::Exit[HttpReply] {
+  let headers : Array[(String, String)] = []
+  for header in reply.headers {
+    let name = ascii_lower(header.0)
+    if name == "content-length" {
+      headers.push((header.0, bytes.length().to_string()))
+    } else if name != "content-encoding" {
+      headers.push(header)
+    }
+  }
+  effect::Exit::Succeeded(HttpReply::{ status: reply.status, headers, body: bytes })
+}
+
+fn station_preview_path(path : String) -> Bool {
+  path.starts_with("/preview/") || path.starts_with("/admin/api/preview/")
+}
+
+fn station_encoding_headers(path : String, headers : Array[(String, String)]) -> Array[(String, String)] {
+  if station_preview_path(path) || header_said(headers, "accept-encoding").is_some() {
+    return headers
+  }
+  let negotiated = headers.copy()
+  negotiated.push(("accept-encoding", "zstd"))
+  negotiated
+}
+
+fn response_header(headers : Array[(String, String)], name : String) -> String {
+  ascii_lower(present::js_trim(header_said(headers, name).unwrap_or("")))
+}
+
+fn StationTransport::with_decoded_replies(self : StationTransport, sh : shell::Shell) -> StationTransport {
+  StationTransport::{
+    request_k: fn(method : String, path : String, headers : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      if station_preview_path(path) {
+        (self.request_k)(method, path, headers, body, k)
+        return
+      }
+      (self.request_k)(method, path, station_encoding_headers(path, headers), body, fn(answer : effect::Exit[HttpReply]) -> Unit {
+        match answer {
+          effect::Exit::Succeeded(reply) => {
+            match response_header(reply.headers, "content-encoding") {
+              "gzip" =>
+              match flate::gzip_decompress_with_limit(reply.body, STATION_DECODE_MOST) {
+                Ok(decoded) => k(decoded_station_reply(reply, decoded))
+                Err(_) => k(station_body_cut())
+              }
+              "zstd" => {
+                let args = base_codec::json_obj([("most", base_codec::json_int(STATION_DECODE_MOST))])
+                sh.call_k("zstd.unpack", args, fn(unpacked : effect::Exit[shell::Answer]) -> Unit {
+                  match unpacked {
+                    effect::Exit::Succeeded(value) => match value.bytes {
+                      Some(bytes) => k(decoded_station_reply(reply, bytes))
+                      None => k(station_body_cut())
+                    }
+                    effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+                    effect::Exit::Failed(_) => k(station_body_cut())
+                  }
+                }, bytes=Some(reply.body))
+              }
+              _ => k(answer)
+            }
+          }
+          _ => k(answer)
+        }
+      })
+    },
+    stream_k: self.stream_k,
+  }
+}
+
+// A streamed zstd response can end between frames where the media type denotes a live stream.
+// Finite JSON is delivered only after the decoder has confirmed the final frame.
+enum EncodedPiece {
+  Chunk(Bytes)
+  End
+}
+
+struct EncodedRead {
+  sh : shell::Shell
+  inbox : effect::Queue[EncodedPiece]
+  mut queued : Int
+  mut decoded_size : Int
+  mut encoding : String
+  mut streaming : Bool
+  mut unfinished_ok : Bool
+}
+
+fn invalid_encoded_stream() -> effect::Exit[Unit] {
+  effect::Exit::Failed(effect::EffectError::Custom("bad_station_response"))
+}
+
+fn EncodedRead::take_k(self : EncodedRead, id : base_codec::Json, whole : Bool, pieces : Array[Bytes], sink : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  self.inbox.take_k(fn(received : effect::Exit[EncodedPiece]) -> Unit {
+    match received {
+      effect::Exit::Succeeded(EncodedPiece::Chunk(chunk)) => {
+        if self.encoding == "gzip" {
+          pieces.push(chunk)
+          self.take_k(id, whole, pieces, sink, k)
+          return
+        }
+        self.queued -= chunk.length()
+        let most = if self.unfinished_ok { STATION_DECODE_MOST } else { STATION_DECODE_MOST - self.decoded_size }
+        let args = base_codec::json_obj([("id", id), ("most", base_codec::json_int(most))])
+        self.sh.call_k("zstd.push", args, fn(reply : effect::Exit[shell::Answer]) -> Unit {
+          match reply {
+            effect::Exit::Succeeded(answer) => {
+              let decoded = answer.bytes.unwrap_or(Bytes::new(0))
+              if decoded.length() > most {
+                k(invalid_encoded_stream())
+                return
+              }
+              if decoded.length() > 0 {
+                if !self.unfinished_ok {
+                  self.decoded_size += decoded.length()
+                }
+                if self.streaming {
+                  sink(decoded)
+                } else {
+                  pieces.push(decoded)
+                }
+              }
+              self.take_k(id, j_bool(answer.json, "whole"), pieces, sink, k)
+            }
+            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+            _ => k(invalid_encoded_stream())
+          }
+        }, bytes=Some(chunk))
+      }
+      effect::Exit::Succeeded(EncodedPiece::End) => {
+        if self.encoding == "gzip" {
+          match flate::gzip_decompress_with_limit(join_chunks(pieces), STATION_DECODE_MOST) {
+            Ok(decoded) => { sink(decoded); k(effect::Exit::Succeeded(())) }
+            Err(_) => k(invalid_encoded_stream())
+          }
+        } else if whole || self.unfinished_ok {
+          if !self.streaming {
+            for piece in pieces { sink(piece) }
+          }
+          k(effect::Exit::Succeeded(()))
+        } else {
+          k(invalid_encoded_stream())
+        }
+      }
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      _ => k(invalid_encoded_stream())
+    }
+  })
+}
+
+fn EncodedRead::decode_k(self : EncodedRead, sink : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if self.encoding == "gzip" {
+    self.take_k(base_codec::Json::Null, false, [], sink, k)
+    return
+  }
+  effect::uninterruptible_k(fn(done : (effect::Exit[shell::Answer]) -> Unit) -> Unit {
+    self.sh.call_k("zstd.open", base_codec::json_obj([]), done)
+  }, fn(opened : effect::Exit[shell::Answer]) -> Unit {
+    let id = match opened {
+      effect::Exit::Succeeded(answer) => base_codec::json_get(answer.json, "id").unwrap_or(base_codec::Json::Null)
+      _ => base_codec::Json::Null
+    }
+    if id is base_codec::Json::Null {
+      k(invalid_encoded_stream())
+      return
+    }
+    let close = fn(result : effect::Exit[Unit]) -> Unit {
+      effect::uninterruptible_k(fn(done : (effect::Exit[shell::Answer]) -> Unit) -> Unit {
+        self.sh.call_k("zstd.close", base_codec::json_obj([("id", id)]), done)
+      }, fn(_closed : effect::Exit[shell::Answer]) -> Unit { k(result) })
+    }
+    if effect::is_interrupted() {
+      close(effect::Exit::Interrupted)
+      return
+    }
+    self.take_k(id, false, [], sink, close)
+  })
+}
+
+fn StationStreams::with_decoded_streams(self : StationStreams, sh : shell::Shell, on_wire_bytes : (Int) -> Unit, on_answered : (String, Bytes, Int64) -> Unit) -> StationStreams {
+  StationStreams::{
+    bulk_lanes: self.bulk_lanes,
+    read_k: fn(method : String, path : String, headers : Array[(String, String)], body : Bytes, head : (Int, Array[(String, String)]) -> Unit, piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      let report = path != "/events" && !path.starts_with("/events?") && path != "/admin/api/events" && !path.starts_with("/admin/api/events?")
+      let status_seen : Array[Int] = [0]
+      let came : Array[Int64] = [0L]
+      let note_head = fn(status : Int, answer : Array[(String, String)]) -> Unit {
+        status_seen[0] = status
+        head(status, answer)
+      }
+      let note_bytes = fn(bytes : Bytes) -> Unit {
+        came[0] += bytes.length().to_int64()
+        on_wire_bytes(bytes.length())
+      }
+      let finish = fn(ex : effect::Exit[Unit]) -> Unit {
+        let status = status_seen[0]
+        if report && ex is effect::Exit::Succeeded(()) && ((status >= 200 && status < 300) || status == 304) {
+          on_answered(path, body, came[0])
+        }
+        k(ex)
+      }
+      if station_preview_path(path) {
+        (self.read_k)(method, path, headers, body, note_head, fn(bytes : Bytes) -> Unit {
+          note_bytes(bytes)
+          piece(bytes)
+        }, finish)
+        return
+      }
+      let run = EncodedRead::{ sh, inbox: effect::Queue::unbounded(), queued: 0, decoded_size: 0, encoding: "", streaming: false, unfinished_ok: false }
+      let encoded : effect::Deferred[Bool] = effect::Deferred::new()
+      effect::all_k([fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+        (self.read_k)(method, path, station_encoding_headers(path, headers), body, fn(status : Int, answer : Array[(String, String)]) -> Unit {
+          let encoding = response_header(answer, "content-encoding")
+          if encoding != "gzip" && encoding != "zstd" {
+            note_head(status, answer)
+            let _ = encoded.succeed(false)
+            return
+          }
+          let media = media_type_of(response_header(answer, "content-type"))
+          let batch = path == "/batch" || path == "/admin/api/batch"
+          let lines = media == BATCH_LINES || media == NDJSON
+          run.unfinished_ok = !batch && (media == "text/event-stream" || media == NDJSON)
+          // Batch lines go straight to catch-up, with a complete zstd frame required at EOF.
+          run.streaming = run.unfinished_ok || (batch && lines && status >= 200 && status < 300)
+          run.encoding = encoding
+          let kept : Array[(String, String)] = []
+          for h in answer {
+            if ascii_lower(h.0) != "content-encoding" && ascii_lower(h.0) != "content-length" {
+              kept.push(h)
+            }
+          }
+          note_head(status, kept)
+          let _ = encoded.succeed(true)
+        }, fn(bytes : Bytes) -> Unit {
+          note_bytes(bytes)
+          if run.encoding.length() == 0 {
+            piece(bytes)
+          } else if run.queued + bytes.length() <= STATION_DECODE_MOST {
+            // Advance the idle clock even when the decoder must hold the body until EOF.
+            if bytes.length() > 0 { piece(Bytes::new(0)) }
+            run.queued += bytes.length()
+            let _ = run.inbox.try_offer(EncodedPiece::Chunk(bytes))
+          } else {
+            run.inbox.shutdown()
+          }
+        }, fn(out : effect::Exit[Unit]) -> Unit {
+          if run.encoding.length() > 0 && out is effect::Exit::Succeeded(()) {
+            let _ = run.inbox.try_offer(EncodedPiece::End)
+          } else {
+            let _ = encoded.succeed(false)
+          }
+          done(out)
+        })
+      }, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+        encoded.wait_k(fn(started : effect::Exit[Bool]) -> Unit {
+          match started {
+            effect::Exit::Succeeded(true) => run.decode_k(piece, done)
+            effect::Exit::Succeeded(false) => done(effect::Exit::Succeeded(()))
+            effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+            effect::Exit::Failed(e) => done(effect::Exit::Failed(e))
+          }
+        })
+      }], fn(out : effect::Exit[Array[Unit]]) -> Unit {
+        run.inbox.shutdown()
+        match out {
+          effect::Exit::Succeeded(_) => finish(effect::Exit::Succeeded(()))
+          effect::Exit::Interrupted => finish(effect::Exit::Interrupted)
+          effect::Exit::Failed(e) => finish(effect::Exit::Failed(e))
+        }
+      })
+    },
+    duplex_k: self.duplex_k,
+    screen_k: self.screen_k,
+  }
+}

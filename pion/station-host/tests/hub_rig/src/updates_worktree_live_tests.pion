@@ -1,0 +1,177 @@
+// Live multi-threaded tests for:
+// 1. `updates.test.ts`: production `host_connects::latest_of` against a live loopback HTTP registry (200 JSON,
+//    500/404 non-200 handling, and mid-flight CancelToken abort after server accept) + blocked `UpdatesDoor::recv`
+//    waiter woken by `door.stop()` + `host_runtime::unsubscribe`.
+// 2. `worktree-cow.test.ts`: `host_upkeep::relieve_repos_now` reclaims a shared clone containing `.git/cow`
+//    when no worktree registrations remain.
+import "host_connects"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn suite_updates_cancel_and_registry_live(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // 1. Real loopback HTTP server: req1=200 JSON, req2=500, req3=404, req4 holds open until aborted mid-flight.
+    let (listener, port) = match host_native::sock_listen_local() {
+      Ok(lp) => lp
+      Err(e) => panic("sock_listen_local: " + e)
+    }
+    let accepted : Channel[Unit] = Channel::new(1)
+    let release_srv : Channel[Unit] = Channel::new(1)
+    let srv_stop = host_runtime::CancelToken::new()
+    let srv_wake = host_runtime::subscribe(srv_stop)
+
+    spawn(s, fn() -> Unit {
+      // Request 1: 200 npm registry latest JSON for codex.
+      match host_native::sock_accept(listener, srv_wake, 10000) {
+        Ok(c1) => {
+          let req = match host_native::sock_read(c1, srv_wake, 5000) { Ok(b) => b.to_string(); Err(_) => "" }
+          rig_assert(req.contains("/@openai/codex/latest"), "server observed real /@openai/codex/latest GET")
+          let body = "{\"name\":\"@openai/codex\",\"version\":\"0.55.0\"}"
+          let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+          let _ = host_native::sock_write(c1, resp.to_bytes(), srv_wake, 5000)
+          host_native::sock_close(c1)
+        }
+        Err(e) => panic("accept req1: " + e)
+      }
+      // Request 2: 500 Internal Server Error for claude.
+      match host_native::sock_accept(listener, srv_wake, 10000) {
+        Ok(c2) => {
+          let req = match host_native::sock_read(c2, srv_wake, 5000) { Ok(b) => b.to_string(); Err(_) => "" }
+          rig_assert(req.contains("/@anthropic-ai/claude-code/latest"), "server observed real /@anthropic-ai/claude-code/latest GET")
+          let body = "{\"error\":\"internal\"}"
+          let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+          let _ = host_native::sock_write(c2, resp.to_bytes(), srv_wake, 5000)
+          host_native::sock_close(c2)
+        }
+        Err(e) => panic("accept req2: " + e)
+      }
+      // Request 3: 404 Not Found for pi.
+      match host_native::sock_accept(listener, srv_wake, 10000) {
+        Ok(c3) => {
+          let req = match host_native::sock_read(c3, srv_wake, 5000) { Ok(b) => b.to_string(); Err(_) => "" }
+          rig_assert(req.contains("/@earendil-works/pi-coding-agent/latest"), "server observed real /@earendil-works/pi-coding-agent/latest GET")
+          let body = "{\"error\":\"not found\"}"
+          let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+          let _ = host_native::sock_write(c3, resp.to_bytes(), srv_wake, 5000)
+          host_native::sock_close(c3)
+        }
+        Err(e) => panic("accept req3: " + e)
+      }
+      // Request 4: hold connection open after accepting so caller can cancel production `latest_of` mid-flight.
+      // Always notify `accepted` even on accept error so the caller never deadlocks.
+      match host_native::sock_accept(listener, srv_wake, 10000) {
+        Ok(c4) => {
+          let _ = host_native::sock_read(c4, srv_wake, 5000)
+          let _ = accepted.send(())
+          let _ = release_srv.recv()
+          host_native::sock_close(c4)
+        }
+        Err(_) => { let _ = accepted.send(()) }
+      }
+    })
+
+    // Production `host_connects::latest_of` probes loopback registry (200 -> Some, 500 -> None, 404 -> None).
+    let reg = Some("http://127.0.0.1:" + port.to_string() + "/")
+    let req_stop = host_runtime::CancelToken::new()
+    let got_codex = host_connects::latest_of(w, req_stop, "codex", reg)
+    rig_assert(got_codex == Some("0.55.0"), "production latest_of parsed 0.55.0 from live loopback registry")
+    let got_claude = host_connects::latest_of(w, req_stop, "claude", reg)
+    rig_assert(got_claude is None, "production latest_of returns None on HTTP 500")
+    let got_pi = host_connects::latest_of(w, req_stop, "pi", reg)
+    rig_assert(got_pi is None, "production latest_of returns None on HTTP 404")
+
+    // Mid-flight cancellation through production `host_connects::latest_of`: wait until server accepts req4, then cancel!
+    let cancel_tok = host_runtime::CancelToken::new()
+    let cancel_done : Channel[Bool] = Channel::new(1)
+    let t0 = clock_monotonic_us()
+    spawn(s, fn() -> Unit {
+      let res = host_connects::latest_of(w, cancel_tok, "dsh", reg)
+      let _ = cancel_done.send(res is None)
+    })
+    let _ = accepted.recv()
+    host_runtime::cancel(cancel_tok)
+    match cancel_done.recv() {
+      Some(true) => ()
+      Some(false) => panic("expected cancelled latest_of to return None")
+      None => panic("cancel_done closed unexpectedly")
+    }
+    let elapsed_ms = (clock_monotonic_us() - t0) / 1000L
+    rig_assert(elapsed_ms < 5000L, "mid-flight latest_of cancel aborted promptly, not at 15s timeout: " + elapsed_ms.to_string() + "ms")
+    let _ = release_srv.send(())
+    host_runtime::cancel(srv_stop)
+    host_runtime::unsubscribe(w, srv_stop, srv_wake)
+    host_native::sock_listen_close(listener)
+
+    // 2. Blocked `UpdatesDoor::recv` waiter woken mid-wait by `door.stop()` (no fixed sleep:
+    //    synchronize via an initial Woken handshake before entering the blocking 30s recv).
+    let door = host_upkeep::UpdatesDoor::new()
+    let waiter_synced : Channel[Unit] = Channel::new(1)
+    let waiter_out : Channel[Bool] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      // Wait for initial Woken handshake so this thread is active on `door` before blocking on 30s recv.
+      let first = door.recv(5000L)
+      let got_wake = match first { Ok(Some(host_upkeep::UpdatesAsk::Woken)) => true; _ => false }
+      let _ = waiter_synced.send(())
+      let got = door.recv(30000L)
+      let is_stop = got_wake && (match got { Ok(None) => true; _ => false })
+      let _ = waiter_out.send(is_stop)
+    })
+    door.wake()
+    let _ = waiter_synced.recv()
+    let w0 = clock_monotonic_us()
+    door.stop()
+    match waiter_out.recv() {
+      Some(true) => ()
+      _ => panic("blocked UpdatesDoor::recv waiter did not wake with Ok(None)")
+    }
+    let wake_ms = (clock_monotonic_us() - w0) / 1000L
+    rig_assert(wake_ms < 5000L, "blocked waiter woke immediately on door.stop(): " + wake_ms.to_string() + "ms")
+  })
+}
+
+fn suite_worktree_cow_reclaim(w : World) -> Unit {
+  scope(w, fn(_s : Scope) -> Unit {
+    let seq = HUB_RIG_SEQ.fetch_add(1)
+    let raw_root = station_sys::tmpdir() + "/sf-wtcow-reclaim-" + station_sys::random_hex(6).unwrap_or("0") + "-" + seq.to_string()
+    rig_assert(station_sys::mkdir_p(raw_root + "/repos"), "mkdir repos")
+    let root = station_sys::realpath(raw_root).unwrap_or(raw_root)
+    let bare = root + "/origin.git"
+    rig_assert(station_sys::mkdir_p(bare), "mkdir bare")
+    let _ = wave3_git(w, bare, ["init", "--bare"])
+
+    let repo = root + "/repos/cow-reclaimable"
+    rig_assert(station_sys::mkdir_p(repo), "mkdir repo")
+    let _ = wave3_git(w, repo, ["init", "-b", "main"])
+    rig_assert(station_sys::write_file_atomic(repo + "/README.md", "hello\n".to_bytes()), "write README")
+    let _ = wave3_git(w, repo, ["add", "."])
+    let _ = wave3_git(w, repo, ["commit", "-m", "c1"])
+    let head = wave3_git(w, repo, ["rev-parse", "HEAD"])
+    let _ = wave3_git(w, repo, ["remote", "add", "origin", bare])
+    let _ = wave3_git(w, repo, ["push", "-u", "origin", "main"])
+    let _ = wave3_git(w, repo, ["remote", "set-url", "origin", "https://example.com/cow-reclaimable.git"])
+
+    // Plant a CoW generation under `.git/cow/<head>-0123456789abcdef/meta.json` with zero worktrees registered.
+    let gen_dir = repo + "/.git/cow/" + head + "-0123456789abcdef"
+    rig_assert(station_sys::mkdir_p(gen_dir + "/tree"), "mkdir cow gen")
+    rig_assert(station_sys::write_file_atomic(gen_dir + "/meta.json", ("{\"commit\":\"" + head + "\"}").to_bytes()), "write meta.json")
+
+    let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+    match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e) }
+    let stop = host_runtime::CancelToken::new()
+    let day = 86400000L
+    let now_future = clock_now_ms(w) + 10L * day
+    let evicted = match host_upkeep::relieve_repos_now(w, stop, db, root, now_future, 1000000000000000L) {
+      Ok(v) => v
+      Err(e) => panic("relieve_repos_now failed: " + e)
+    }
+    db.close()
+    rig_assert(evicted.contains("cow-reclaimable"), "expected cow-reclaimable with .git/cow to be reclaimed")
+    rig_assert(station_sys::lstat_raw(repo).is_none(), "reclaimed repo directory removed from disk")
+    let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+  })
+}

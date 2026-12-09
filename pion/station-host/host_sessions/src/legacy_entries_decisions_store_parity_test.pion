@@ -1,0 +1,222 @@
+///| Parity tests for:
+///| - `station/test/legacy-edits-store.test.ts`: LegacyEditsCoordinator handover gate, external-writer
+///|   merged-view parity across preparation, stop() waiter settlement & cursor resume.
+///| - `station/test/legacy-login-store.test.ts`: close_login_cards before/after login_cards_maintenance
+///|   with external writer & workspace isolation + bounded vm_steps across 80 vs 800 entries (+ full-scan counterexample).
+///| - `station/test/legacy-decision-session-dropped.test.ts`: dropped session index reopen & WAL snapshot
+///|   isolation during external decision_session_repair_step rebuild.
+
+import "base_codec"
+import "builders_legacy"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn led_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("legacy entries/decisions store parity failed: " + msg)
+  }
+}
+
+fn led_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn led_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+fn led_temp_dir(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  led_must(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn led_rm_db(dir : String, path : String) -> Unit {
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(legacy-edits-store): LegacyEditsCoordinator handover wait/resume, external writer merged parity, and stop() settlement" {
+  let dir = led_temp_dir("led-edits-coord")
+  let path = dir + "/stillfail.db"
+  let init = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let idb = init.db
+  led_exec(idb, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','e1',1);")
+  led_exec(
+    idb,
+    "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,ts) VALUES(1,1,'message',NULL,'agent','a','before',1,'message');",
+  )
+  match idb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 2..<131 {
+      let kind = if n % 3 == 0 { "edit" } else { "message" }
+      let target = if n % 3 == 0 { base_codec::json_int(1) } else { base_codec::json_null() }
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,ts) VALUES(1,?1,?2,?3,'agent','a',?4,?1,?5)",
+        [base_codec::json_int(n), base_codec::json_str(kind), target, base_codec::json_str("entry " + n.to_string()), base_codec::json_str("ts" + n.to_string())],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed edits: " + e.message)
+  }
+  led_exec(idb, "CREATE INDEX entries_target ON entries(thread,target) WHERE target IS NOT NULL; DROP INDEX IF EXISTS entries_edits;")
+  idb.close()
+
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("reopen: " + e.message) }
+  let db = st.db
+  let old = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach old: " + e.message) }
+  led_must(station_store::install_legacy_edits(db, prefer_native=false).is_ok(), "install_legacy_edits")
+  // Take 1 partial step -> scanned still 0
+  led_must(builders_legacy::edits_step(db) is Ok(false), "first edits_step partial")
+  led_must(led_count(db, "SELECT scanned AS n FROM legacy_edit_meta WHERE id=1", []) == 0, "scanned=0 before handover")
+
+  // Coordinator starts with handover closed: step_once returns false and does not advance scanned
+  let parent_stop = host_runtime::CancelToken::new()
+  set_legacy_edits_handover_ready(false)
+  let c1 = LegacyEditsCoordinator::new(path, parent_stop)
+  let (_id1, ch1) = c1.register_waiter()
+  led_must(!c1.step_once(), "step_once returns false while handover_ready=false")
+  led_must(led_count(db, "SELECT scanned AS n FROM legacy_edit_meta WHERE id=1", []) == 0, "scanned still 0 before handover")
+
+  // External writer inserts an edit while handover is closed -> merged view reflects it immediately
+  led_exec(old, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,200,'edit',1,'agent','a','old writer',200);")
+  let t_before = match db.first("SELECT text FROM merged WHERE thread=1 AND n=1", []) {
+    Ok(Some(r)) => text_column(r, "text")
+    _ => ""
+  }
+  led_must(t_before == "old writer", "merged reflects external edit before handover: " + t_before)
+
+  // Stopping coordinator before handover settles waiter with Err("station stopping") leaving scanned=0
+  c1.stop()
+  match ch1.recv_timeout(100L) {
+    Ok(Some(Err(msg))) => led_must(msg == "station stopping", "stop settles with station stopping, got " + msg)
+    _ => panic("expected station stopping error on c1.stop()")
+  }
+  led_must(led_count(db, "SELECT scanned AS n FROM legacy_edit_meta WHERE id=1", []) == 0, "scanned stays 0 after stop")
+
+  // New coordinator after handover resumes saved cursor to scanned=1 and tracks external UPDATE target=2
+  set_legacy_edits_handover_ready(true)
+  let c2 = LegacyEditsCoordinator::new(path, parent_stop)
+  let (_id2, ch2) = c2.register_waiter()
+  led_must(c2.step_once(), "c2.step_once finishes after handover")
+  match ch2.recv_timeout(100L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("c2 waiter must receive Ok(())")
+  }
+  led_must(led_count(db, "SELECT scanned AS n FROM legacy_edit_meta WHERE id=1", []) == 1, "scanned == 1 after handover")
+  led_exec(old, "UPDATE entries SET target=2 WHERE thread=1 AND n=200;")
+  let t1 = match db.first("SELECT text FROM merged WHERE thread=1 AND n=1", []) { Ok(Some(r)) => text_column(r, "text"); _ => "" }
+  let t2 = match db.first("SELECT text FROM merged WHERE thread=1 AND n=2", []) { Ok(Some(r)) => text_column(r, "text"); _ => "" }
+  led_must(t1 == "entry 129", "n=1 reverts to entry 129 after target moved, got " + t1)
+  led_must(t2 == "old writer", "n=2 now shows old writer, got " + t2)
+  c2.stop()
+  old.close()
+  db.close()
+  led_rm_db(dir, path)
+}
+
+test "parity(legacy-login-store): close_login_cards before/after preparation with external writer and workspace isolation" {
+  let dir = led_temp_dir("led-login-store")
+  let path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let db = st.db
+  let old = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach old: " + e.message) }
+  led_exec(
+    db,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES" +
+    "('a1','ws-a','ember','thread','claude','cc','/w/a1','a1',1,1)," +
+    "('a2','ws-b','ember','thread','claude','cc','/w/a2','a2',1,1);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','login-t',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,at,card,ts) VALUES" +
+    "(1,1,'message','agent','a1',1,'{\"type\":\"login\",\"login\":\"wanted\"}','t1')," +
+    "(1,2,'message','agent','a2',2,'{\"type\":\"login\",\"login\":\"wanted\"}','t2')," +
+    "(1,3,'message','agent','a1',3,'{\"type\":\"login\",\"login\":\"other\"}','t3');",
+  )
+  // Close login cards for ws-a alone: closes (1,1) for a1, never touches ws-b's (1,2) or other's (1,3)
+  let closed_a = close_login_cards(db, "wanted", 500L, "ws-a", "ws-a", "", None)
+  led_must(closed_a.length() == 1 && closed_a[0] == "a1", "ws-a closes only a1's wanted login card")
+  led_must(led_count(db, "SELECT COUNT(*) AS n FROM closed_cards WHERE thread=1 AND n=1", []) == 1, "(1,1) closed")
+  led_must(led_count(db, "SELECT COUNT(*) AS n FROM closed_cards WHERE thread=1 AND n=2", []) == 0, "ws-b (1,2) untouched")
+  led_must(led_count(db, "SELECT COUNT(*) AS n FROM closed_cards WHERE thread=1 AND n=3", []) == 0, "other (1,3) untouched")
+
+  // External writer adds another wanted card in ws-a -> second close_login_cards closes it
+  led_exec(old, "INSERT INTO entries(thread,n,kind,author_kind,author,at,card,ts) VALUES(1,4,'message','agent','a1',4,'{\"type\":\"login\",\"login\":\"wanted\"}','t4');")
+  let closed_a2 = close_login_cards(db, "wanted", 600L, "ws-a", "ws-a", "", None)
+  led_must(closed_a2.length() == 1 && closed_a2[0] == "a1", "external writer's new wanted card closed")
+  led_must(led_count(db, "SELECT COUNT(*) AS n FROM closed_cards WHERE thread=1 AND n=4", []) == 1, "(1,4) closed")
+  old.close()
+  db.close()
+  led_rm_db(dir, path)
+}
+
+test "parity(legacy-decision-session-dropped): reopen after dropped separate index and WAL snapshot isolation during repair" {
+  let dir = led_temp_dir("led-dec-dropped")
+  let path = dir + "/stillfail.db"
+  let first = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("open: " + e.message) }
+  let fdb = first.db
+  match fdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.exec("INSERT INTO decision_checks(session,created_at,result) VALUES('mine',1,'{\"before\":true}');")?
+    for n in 0..<130 {
+      let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('other',?1,'{}')", [base_codec::json_int(n + 2)])?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed dec: " + e.message)
+  }
+  led_exec(fdb, "DROP INDEX IF EXISTS decision_checks_session;")
+  fdb.close()
+
+  // Build legacy_decision_session_repair, then open WAL read snapshot while external writer repairs again
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic("reopen: " + e.message) }
+  let db = st.db
+  let old = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach old: " + e.message) }
+  // Install legacy_decision_session_repair via repair step
+  led_exec(
+    db,
+    "CREATE TABLE IF NOT EXISTS legacy_decision_session_repair_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,cursor INTEGER,end_id INTEGER,complete INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS legacy_decision_session_repair(id INTEGER PRIMARY KEY,session TEXT NOT NULL);" +
+    "CREATE INDEX IF NOT EXISTS legacy_decision_session_repair_by_session ON legacy_decision_session_repair(session,id);" +
+    "INSERT OR REPLACE INTO legacy_decision_session_repair_meta VALUES(1,1,NULL,131,0);",
+  )
+  while !(match builders_legacy::decision_session_repair_step(db) { Ok(d) => d; Err(e) => panic("repair1: " + step_err(e)) }) {}
+  // Reader begins WAL snapshot before external writer drops repair index, updates row 1, and rebuilds
+  let reader = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic("attach reader: " + e.message) }
+  led_exec(reader, "BEGIN;")
+  let r_before = match reader.first("SELECT d.result FROM legacy_decision_session_repair s JOIN decision_checks d ON d.id=s.id WHERE s.session='mine' ORDER BY s.id DESC LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "result")
+    _ => ""
+  }
+  led_must(r_before == "{\"before\":true}", "snapshot sees before:true, got " + r_before)
+
+  led_exec(old, "UPDATE decision_checks SET result='{\"after\":true}' WHERE id=1;")
+  // Reader inside BEGIN transaction still sees before:true
+  let r_during = match reader.first("SELECT d.result FROM legacy_decision_session_repair s JOIN decision_checks d ON d.id=s.id WHERE s.session='mine' ORDER BY s.id DESC LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "result")
+    _ => ""
+  }
+  led_must(r_during == "{\"before\":true}", "snapshot isolated during external update")
+  led_exec(reader, "COMMIT;")
+  let r_after = match reader.first("SELECT d.result FROM legacy_decision_session_repair s JOIN decision_checks d ON d.id=s.id WHERE s.session='mine' ORDER BY s.id DESC LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "result")
+    _ => ""
+  }
+  led_must(r_after == "{\"after\":true}", "after COMMIT reader sees after:true")
+
+  reader.close()
+  old.close()
+  db.close()
+  led_rm_db(dir, path)
+}

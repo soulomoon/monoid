@@ -738,7 +738,7 @@ edition = "2026"
 [workspace.dependencies]
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.0", subdir = "packages/base64" }
 effect = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "effect-v0.1.0", subdir = "packages/effect" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.4.1", subdir = "packages/crypto" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.0", subdir = "packages/crypto" }
 flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.0", subdir = "packages/flate" }
 url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.0", subdir = "packages/url" }
 time = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "time-v0.1.0", subdir = "packages/time" }
@@ -877,6 +877,9 @@ const OP_VECTORS = [
   ["connect.delete", { station: "ws/st1", id: "cn-1" }],
   ["connect.reconnect", { station: "ws/st1", id: "cn-1" }],
   ["connect.move", { station: "ws/st1", id: "cn-1", to: "st2" }],
+  ["connect.takeover", { station: "ws/st1", id: "cn-1", origin: "st2", kind: "feishu", credentials: { appId: "cli_1", appSecret: "sec", domain: "lark" } }],
+  ["connect.takeover", { station: "ws/st1", id: "cn-1", origin: "st2", kind: "slack", credentials: { botToken: "xoxb-1", appToken: "xapp-1" }, confirmRotate: true }],
+  ["connect.drain", { station: "ws/st2", to: "st1" }],
   ["connect.bindSession", { station: "ws/st1", connect: "cn-1", session: "s-1", title: "Bound" }],
   ["feishu.register", { station: "ws/st1", domain: "feishu", name: "Bot", requireMention: true }],
   ["feishu.cancelRegistration", { station: "ws/st1", id: "reg-1" }],
@@ -962,6 +965,11 @@ const OP_VECTORS = [
   ["loginSession.revoke", { account: "acc-1", id: "ls-1" }],
   ["account.setPicture", { account: "acc-1", picture: "data:image/png;base64,AA==" }],
   ["account.removePicture", { account: "acc-1" }],
+  ["account.referral", { account: "acc-1" }],
+  ["account.claimReferral", { account: "acc-1", code: "ABCD2345" }],
+  ["workspace.invite", { account: "acc-1", workspace: "ws-1", role: "member" }],
+  ["workspace.invite", { account: "acc-1", workspace: "ws-1", role: "member", email: null }],
+  ["workspace.invite", { account: "acc-1", workspace: "ws-1", role: "admin", email: "" }],
 ];
 
 test("W27d Ops Parity: 100% 1:1 diff against real client/core-ts/src/ops.ts across all expanded ops (0 diffs)", async () => {

@@ -33,21 +33,24 @@ const out: string[] = [];
 out.push("///| Cross-implementation vectors made by `client/core-ts/src/pair.ts` on `@noble/curves` 2.4.0, written by");
 out.push("///| `gen-vectors.ts` beside this file. Each Pion end must give the same session, generator, shares and MACs byte for byte.");
 out.push("");
-out.push("fn hx(s : String) -> Bytes {\n  hex_bytes(s)\n}\n");
+out.push("import \"crypto\"\n");
+out.push("fn hx(s : String) -> Bytes {\n  match crypto::hex_to_bytes(s) {\n    Some(b) => b\n    None => panic(\"hx: not hex\")\n  }\n}\n");
 out.push("fn hex_of(b : Bytes) -> String {\n  let d = \"0123456789abcdef\"\n  let sb = StringBuilder::new()\n  let mut i = 0\n  while i < b.length() {\n    sb.write_byte(d.code_unit_at(b[i].to_int() >> 4).to_byte())\n    sb.write_byte(d.code_unit_at(b[i].to_int() & 15).to_byte())\n    i = i + 1\n  }\n  sb.to_string()\n}\n");
 out.push("fn want_eq(what : String, got : Bytes, want : String) -> Unit {\n  let g = hex_of(got)\n  if g != want {\n    panic(what + \": \" + g + \" != \" + want)\n  }\n}\n");
 out.push("fn fixed_random(chunks : Array[String]) -> (Int) -> Bytes {\n  let mut at = 0\n  fn(n : Int) -> Bytes {\n    let b = hx(chunks[at])\n    at = at + 1\n    if b.length() != n {\n      panic(\"fixed_random: asked for another length\")\n    }\n    b\n  }\n}\n");
 
 // expand_message_xmd
 const xmd: [string, string, number][] = [["", "QUUX-V01-CS02-with-expander-SHA512-256", 32], ["abc", "QUUX-V01-CS02-with-expander-SHA512-256", 32], ["abcdef0123456789", "stillfail-pair/1", 64], ["a512_" + "a".repeat(512), "QUUX-V01-CS02-with-expander-SHA512-256", 128], ["x", "D".repeat(300), 200]];
-out.push('test "expand_message_xmd matches noble (SHA-512)" {');
-for (const [m, d, n] of xmd) out.push(`  want_eq("xmd", expand_message_xmd(${pstr(m)}.to_bytes(), ${pstr(d)}.to_bytes(), ${n}), "${hex(expand_message_xmd(utf8(m), utf8(d), n, sha512))}")`);
+out.push("fn xmd(msg : Bytes, dst : Bytes, len : Int) -> Bytes {\n  match crypto::expand_message_xmd_sha512(msg, dst, len) {\n    Ok(b) => b\n    Err(_) => panic(\"xmd refused\")\n  }\n}\n");
+out.push("fn h2c(msg : Bytes, dst : Bytes) -> crypto::Ristretto255Point {\n  match crypto::ristretto255_hash_to_group(msg, dst) {\n    Ok(p) => p\n    Err(_) => panic(\"hash_to_group refused\")\n  }\n}\n");
+out.push('test "expand_message_xmd_sha512 matches noble" {');
+for (const [m, d, n] of xmd) out.push(`  want_eq("xmd", xmd(${pstr(m)}.to_bytes(), ${pstr(d)}.to_bytes(), ${n}), "${hex(expand_message_xmd(utf8(m), utf8(d), n, sha512))}")`);
 out.push("}\n");
 
 // hash_to_curve
-out.push('test "hash_to_ristretto255 matches noble ristretto255_hasher" {');
+out.push('test "ristretto255_hash_to_group matches noble ristretto255_hasher" {');
 for (const [m, d] of [["", "stillfail-pair/1"], ["abc", "QUUX-V01-CS02-with-ristretto255_XMD:SHA-512_R255MAP_RO_"], ["中文 emoji 🙂", "stillfail-pair/1"]] as const)
-  out.push(`  want_eq("h2c", hash_to_ristretto255(${pstr(m)}.to_bytes(), ${pstr(d)}.to_bytes()).encode(), "${hex(ristretto255_hasher.hashToCurve(utf8(m), { DST: d }).toBytes())}")`);
+  out.push(`  want_eq("h2c", h2c(${pstr(m)}.to_bytes(), ${pstr(d)}.to_bytes()).encode(), "${hex(ristretto255_hasher.hashToCurve(utf8(m), { DST: d }).toBytes())}")`);
 out.push("}\n");
 
 // sessions

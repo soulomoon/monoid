@@ -16,6 +16,7 @@ export const MOST_TOOLS_PER_SERVER = 128;
 export const MAX_TOOL_NAME_LEN = 48;
 /// Maximum serialized bytes of a single tool call result before truncation.
 export const MAX_RESULT_BYTES = 256 * 1024;
+export const MAX_IMAGE_RESULT_BYTES = 8 * 1024 * 1024;
 
 /// Allowed server names: ASCII alphanumeric, `-`, `_`, starting with alphanumeric, max 64 chars, and no `__` separator.
 export const SERVER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -350,22 +351,51 @@ function truncateUtf8(str: string, maxBytes: number): string {
   return buf.subarray(0, end).toString("utf8");
 }
 
-/// Preserves all MCP content items (text, image, resource, etc.) verbatim, truncating only if total bytes exceed `maxBytes`.
-export function truncateContent(items: readonly Content[], maxBytes = MAX_RESULT_BYTES): Content[] {
+function isImageContent(item: unknown): item is { type: "image"; data: string; mimeType: string } {
+  return (
+    isObject(item) &&
+    item.type === "image" &&
+    typeof item.data === "string" &&
+    typeof item.mimeType === "string"
+  );
+}
+
+/// Preserves all MCP content items (text, image, resource, etc.) verbatim.
+/// Text and non-image items share `maxBytes` (256 KiB by default); image blocks have their own `maxImageBytes`
+/// budget (8 MiB by default) so native screenshots are not dropped by the text cap.
+export function truncateContent(
+  items: readonly Content[],
+  maxBytes = MAX_RESULT_BYTES,
+  maxImageBytes = MAX_IMAGE_RESULT_BYTES,
+): Content[] {
   const notice = `\n\n[truncated: tool result exceeded ${Math.round(maxBytes / 1024)} KiB limit]`;
   const noticeBytes = Buffer.byteLength(notice, "utf8");
+  const imageNotice = `[truncated: image result exceeded ${Math.round(maxImageBytes / 1024)} KiB limit]`;
   let used = 0;
+  let usedImage = 0;
   const out: Content[] = [];
-  let truncated = false;
+  let textTruncated = false;
+  let imageTruncated = false;
 
   for (const item of items) {
     const rawSize = Buffer.byteLength(JSON.stringify(item), "utf8");
+    if (isImageContent(item)) {
+      if (usedImage + rawSize <= maxImageBytes) {
+        out.push(item);
+        usedImage += rawSize;
+      } else if (!imageTruncated) {
+        imageTruncated = true;
+        out.push({ type: "text", text: imageNotice });
+      }
+      continue;
+    }
+    if (textTruncated) continue;
     if (used + rawSize <= maxBytes) {
       out.push(item);
       used += rawSize;
       continue;
     }
-    truncated = true;
+    textTruncated = true;
     const remaining = Math.max(0, maxBytes - used - noticeBytes);
     if (item && typeof item === "object" && (item as { type?: unknown }).type === "text" && typeof (item as { text?: unknown }).text === "string") {
       if (remaining > 0) {
@@ -374,7 +404,7 @@ export function truncateContent(items: readonly Content[], maxBytes = MAX_RESULT
       } else {
         out.push({ type: "text", text: notice.trimStart() });
       }
-      break;
+      continue;
     }
     if (
       item &&
@@ -395,13 +425,11 @@ export function truncateContent(items: readonly Content[], maxBytes = MAX_RESULT
       } else {
         out.push({ type: "text", text: notice.trimStart() });
       }
-      break;
+      continue;
     }
-    // Binary/image/blob item that does not fit in remaining budget: emit truncation note.
+    // Non-image binary/blob item that does not fit in remaining budget: emit truncation note.
     out.push({ type: "text", text: notice.trimStart() });
-    break;
   }
 
-  if (!truncated && out.length === 0) return [];
   return out;
 }

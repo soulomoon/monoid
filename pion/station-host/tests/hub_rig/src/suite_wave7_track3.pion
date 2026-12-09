@@ -1,0 +1,271 @@
+// Live HubTestRig E2E parity suite for `station/test/adb-ask-latest-bounded.test.ts`:
+// Drives real `POST /mcp` `device_use` through `host_sessions::run` -> `dispatch_devices_connects_mcp`
+// -> `session_latest_thread_ready` -> `ReadIndexBuilder::prepare_latest_thread`
+// -> `session_exists_active_in_db` -> `host_devices::DevicesService::ask_phone_grant_mcp_json`
+// on real SQLite:
+// 1. Handover-gated multi-chat session (40 older memberships) waits for LatestThread prep,
+//    verifies `latest_thread_scopes.complete = 1 AND latest_thread_meta.version = 1`,
+//    asserts 0 slow-sort queries (`ORDER BY (SELECT d.rowid FROM deliveries`) on DevicesStore,
+//    follows a delivery inserted during preparation (`C/old-0`), and posts 1 card.
+// 2. Two concurrent `device_use` requests deduplicate on shared LatestThread prep and return
+//    the exact same request id with 1 `adb_requests` row and 1 card.
+// 3. Session archived OR deleted (`DELETE FROM sessions`) during preparation fails with
+//    `"archived or gone"` and posts 0 cards.
+// 4. Ready single-chat session skips preparation completely (succeeds immediately while handover
+//    gate is closed).
+// 5. Failed preparation (stopped ReadIndexBuilder) fails without posting a card or falling back.
+
+import "base_codec"
+import "host_devices"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+
+fn w7_mcp_async(
+  rig : HubTestRig,
+  credential : String,
+  tool_name : String,
+  args : base_codec::Json,
+) -> Channel[host_http::Reply] {
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("jsonrpc", base_codec::json_str("2.0")),
+    ("id", base_codec::json_int(1)),
+    ("method", base_codec::json_str("tools/call")),
+    ("params", base_codec::json_obj([
+      ("name", base_codec::json_str(tool_name)),
+      ("arguments", args),
+    ])),
+  ]))
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  let pending = host_http::Pending::waiting(ch)
+  rig_assert(
+    rig.box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer " + credential, body), pending)),
+    "send async mcp request",
+  )
+  host_sessions::wake()
+  ch
+}
+
+fn w7_wait_for_waiters(b : host_sessions::ReadIndexBuilder, session : String, expected : Int) -> Unit {
+  let key = "lt:" + session
+  let yield_ch : Channel[Bool] = Channel::new(1)
+  let deadline = clock_monotonic_us() / 1000L + 5000L
+  while b.waiter_count(key) < expected {
+    if clock_monotonic_us() / 1000L >= deadline {
+      panic("timed out waiting for " + expected.to_string() + " waiter(s) on " + key + ", got " + b.waiter_count(key).to_string())
+    }
+    let _ = yield_ch.recv_timeout(1L)
+  }
+}
+
+fn w7_mcp_text_and_err(body : String) -> (String, Bool) {
+  let root = match base_codec::json_parse(body) { Ok(j) => j; Err(e) => panic("parse mcp body: " + e + " raw=" + body) }
+  let res = match base_codec::json_get(root, "result") { Some(j) => j; None => panic("missing result: " + body) }
+  let is_err = match base_codec::json_get(res, "isError") { Some(Bool(true)) => true; _ => false }
+  let txt = match base_codec::json_get(res, "content") {
+    Some(Arr(xs)) if xs.length() > 0 => match base_codec::json_get(xs[0], "text") { Some(Str(s)) => s; _ => "" }
+    _ => ""
+  }
+  (txt, is_err)
+}
+
+fn w7_seed_session_threads(db_path : String, key : String, tok : String, base_tid : Int64, older : Int, prefix : String) -> Unit {
+  let db = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  rig_assert(
+    db.exec(
+      "BEGIN IMMEDIATE;" +
+      "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_by, created_at, last_active_at, ws) " +
+      "VALUES('" + key + "', 'slack', 's', 'claude', 'cc', '/w/" + key + "', '" + tok + "', 'p@example.test', 1, 1, 'ws');" +
+      "INSERT INTO threads(id, surface, channel, thread_ts, title, created_at) VALUES(" + base_tid.to_string() + ", 'slack', 'C', '" + prefix + "-latest', 'Latest', 1);" +
+      "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(" + base_tid.to_string() + ", '" + key + "', 'slack', 1);" +
+      "INSERT INTO deliveries(thread, n, session, delivered_at) VALUES(" + base_tid.to_string() + ", 1, '" + key + "', 1);",
+    ).is_ok(),
+    "seed base session " + key,
+  )
+  let mut i = 0
+  while i < older {
+    let tid = base_tid + 1L + i.to_int64()
+    rig_assert(
+      db.exec(
+        "INSERT INTO threads(id, surface, channel, thread_ts, title, created_at) VALUES(" + tid.to_string() + ", 'slack', 'C', '" + prefix + "-" + i.to_string() + "', 'Old', 1);" +
+        "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(" + tid.to_string() + ", '" + key + "', 'slack', 1);",
+      ).is_ok(),
+      "seed older thread",
+    )
+    i += 1
+  }
+  rig_assert(db.exec("DELETE FROM latest_thread_scopes WHERE session = '" + key + "'; DELETE FROM latest_thread_rows WHERE session = '" + key + "'; COMMIT;").is_ok(), "clear latest scope")
+  db.close()
+}
+
+fn w7_adb_req_count(db_path : String, session : String) -> Int64 {
+  let db = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let n = match db.first("SELECT COUNT(*) AS n FROM adb_requests WHERE session = ?1", [base_codec::json_str(session)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => -1L }
+    _ => -1L
+  }
+  db.close()
+  n
+}
+
+fn w7_adb_card_count(db_path : String, tid : Int64) -> Int64 {
+  let db = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let n = match db.first("SELECT COUNT(*) AS n FROM entries WHERE thread = ?1 AND card IS NOT NULL", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => -1L }
+    _ => -1L
+  }
+  db.close()
+  n
+}
+
+fn w7_latest_index_ready(db_path : String, session : String) -> Bool {
+  let db = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let ok = match db.first(
+    "SELECT (SELECT version FROM latest_thread_meta WHERE id = 1) AS ver, COALESCE((SELECT complete FROM latest_thread_scopes WHERE session = ?1), 0) AS comp",
+    [base_codec::json_str(session)],
+  ) {
+    Ok(Some(r)) => {
+      let ver = match sql_db::row_val(r, "ver") { Num(v, _) => v.to_int64(); _ => 0L }
+      let comp = match sql_db::row_val(r, "comp") { Num(v, _) => v.to_int64(); _ => 0L }
+      ver == 1L && comp == 1L
+    }
+    _ => false
+  }
+  db.close()
+  ok
+}
+
+fn suite_wave7_adb_ask_latest_bounded(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let slow_before = host_devices::adb_slow_latest_reads_count()
+    let rig = HubTestRig::start(w, s, auto_serving=false, with_devices=true)
+    let db_path = rig.data + "/stillfail.db"
+
+    // Case 1: Handover-gated multi-chat session (40 older memberships) waits for LatestThread prep,
+    // follows a delivery inserted during preparation (`C/old-0`), and posts 1 card with 0 slow reads.
+    w7_seed_session_threads(db_path, "s-multi", "tok-multi", 100L, 40, "old")
+    let b1_stop = host_runtime::CancelToken::new()
+    let b1 = host_sessions::ReadIndexBuilder::start_with_gate(w, s, db_path, b1_stop, false)
+
+    // Case 4 (interleaved while handover gate is STILL CLOSED!):
+    // Single-chat session resolves via O(1) fast path and succeeds IMMEDIATELY without waiting on b1!
+    w7_seed_session_threads(db_path, "s-single", "tok-single", 50L, 0, "only")
+    let single_rep = rig.mcp("tok-single", "device_use", base_codec::json_obj([("reason", base_codec::json_str("single fast"))]))
+    rig_assert(single_rep.status == 200, "single-chat device_use status=" + single_rep.status.to_string())
+    let (single_txt, single_err) = w7_mcp_text_and_err(single_rep.body)
+    rig_assert(!single_err, "single-chat device_use ok: " + single_txt)
+    let single_j = match base_codec::json_parse(single_txt) { Ok(j) => j; Err(e) => panic(e) }
+    rig_assert(
+      match base_codec::json_get(single_j, "chat") { Some(Str(c)) => c == "C/only-latest"; _ => false },
+      "single-chat posted to C/only-latest without prep: " + single_txt,
+    )
+    rig_assert(w7_adb_req_count(db_path, "s-single") == 1L, "single-chat created 1 adb_request")
+    rig_assert(b1.waiter_count("lt:s-single") == 0, "single-chat never registered LatestThread waiter")
+
+    // Now launch Case 1 (`s-multi`) asynchronously: wait deterministically until lt:s-multi waiter is registered.
+    let multi_ch = w7_mcp_async(rig, "tok-multi", "device_use", base_codec::json_obj([("reason", base_codec::json_str("debug"))]))
+    w7_wait_for_waiters(b1, "s-multi", 1)
+    rig_assert(multi_ch.try_recv() is Err(_), "s-multi must stay blocked while handover gate is closed")
+    rig_assert(w7_adb_req_count(db_path, "s-multi") == 0L, "0 adb_requests before prep completes")
+
+    // Insert a newer delivery on C/old-0 (tid=101) during preparation, then release handover!
+    let db_d = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    rig_assert(db_d.exec("INSERT INTO deliveries(thread, n, session, delivered_at) VALUES(101, 1, 's-multi', 2);").is_ok(), "insert delivery during prep")
+    db_d.close()
+    b1.release_handover()
+
+    let multi_rep = match multi_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("s-multi timed out after handover release") }
+    rig_assert(multi_rep.status == 200, "s-multi status=200")
+    let (multi_txt, multi_err) = w7_mcp_text_and_err(multi_rep.body)
+    rig_assert(!multi_err, "s-multi ok: " + multi_txt)
+    let multi_j = match base_codec::json_parse(multi_txt) { Ok(j) => j; Err(e) => panic(e) }
+    rig_assert(
+      match base_codec::json_get(multi_j, "chat") { Some(Str(c)) => c == "C/old-0"; _ => false },
+      "s-multi destination follows delivery during preparation (C/old-0): " + multi_txt,
+    )
+    rig_assert(w7_latest_index_ready(db_path, "s-multi"), "latest_thread_scopes.complete=1 and latest_thread_meta.version=1 after prep")
+    rig_assert(w7_adb_req_count(db_path, "s-multi") == 1L, "s-multi created 1 adb_request")
+    rig_assert(w7_adb_card_count(db_path, 101L) == 1L, "s-multi posted 1 card on C/old-0")
+    b1.stop()
+
+    // Case 2: Two concurrent phone ask requests deduplicate on shared LatestThread prep -> same request id, 1 row, 1 card!
+    w7_seed_session_threads(db_path, "s-conc", "tok-conc", 200L, 40, "conc")
+    let b2_stop = host_runtime::CancelToken::new()
+    let b2 = host_sessions::ReadIndexBuilder::start_with_gate(w, s, db_path, b2_stop, false)
+    let c1 = w7_mcp_async(rig, "tok-conc", "device_use", base_codec::json_obj([("reason", base_codec::json_str("debug 1"))]))
+    let c2 = w7_mcp_async(rig, "tok-conc", "device_use", base_codec::json_obj([("reason", base_codec::json_str("debug 2"))]))
+    w7_wait_for_waiters(b2, "s-conc", 2)
+    rig_assert(c1.try_recv() is Err(_) && c2.try_recv() is Err(_), "both concurrent asks wait behind handover")
+    let conc_n = w7_adb_req_count(db_path, "s-conc")
+    rig_assert(conc_n == 0L, "0 adb_requests while concurrent asks wait, got " + conc_n.to_string())
+    b2.release_handover()
+    let r1 = match c1.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("c1 timed out") }
+    let r2 = match c2.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("c2 timed out") }
+    let (t1, e1) = w7_mcp_text_and_err(r1.body)
+    let (t2, e2) = w7_mcp_text_and_err(r2.body)
+    rig_assert(!e1 && !e2, "both concurrent asks succeeded: " + t1 + " / " + t2)
+    let id1 = match base_codec::json_parse(t1) { Ok(j) => match base_codec::json_get(j, "id") { Some(Str(v)) => v; _ => "" }; _ => "" }
+    let id2 = match base_codec::json_parse(t2) { Ok(j) => match base_codec::json_get(j, "id") { Some(Str(v)) => v; _ => "" }; _ => "" }
+    rig_assert(id1 != "" && id1 == id2, "concurrent asks share request id: " + id1 + " vs " + id2)
+    rig_assert(w7_adb_req_count(db_path, "s-conc") == 1L, "exactly 1 adb_requests row for concurrent asks")
+    rig_assert(w7_adb_card_count(db_path, 200L) == 1L, "exactly 1 card posted for concurrent asks")
+    b2.stop()
+
+    // Case 3a: Session archived during preparation does NOT create a request or post a card.
+    w7_seed_session_threads(db_path, "s-gone", "tok-gone", 300L, 10, "gone")
+    let b3_stop = host_runtime::CancelToken::new()
+    let b3 = host_sessions::ReadIndexBuilder::start_with_gate(w, s, db_path, b3_stop, false)
+    let gone_ch = w7_mcp_async(rig, "tok-gone", "device_use", base_codec::json_obj([("reason", base_codec::json_str("debug"))]))
+    w7_wait_for_waiters(b3, "s-gone", 1)
+    rig_assert(gone_ch.try_recv() is Err(_), "s-gone waits behind handover")
+    let db_g = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    rig_assert(db_g.exec("UPDATE sessions SET archived_at = 9999 WHERE key = 's-gone';").is_ok(), "archive s-gone during prep")
+    db_g.close()
+    b3.release_handover()
+    let gone_rep = match gone_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("s-gone timed out") }
+    let (gone_txt, gone_err) = w7_mcp_text_and_err(gone_rep.body)
+    rig_assert(gone_err && gone_txt.contains("archived or gone"), "archived session rejected: " + gone_txt)
+    rig_assert(w7_adb_req_count(db_path, "s-gone") == 0L, "0 adb_requests for archived session")
+    rig_assert(w7_adb_card_count(db_path, 300L) == 0L, "0 cards posted for archived session")
+    b3.stop()
+
+    // Case 3b: Session row deleted (`DELETE FROM sessions`) during preparation does NOT create a request or post a card.
+    w7_seed_session_threads(db_path, "s-del", "tok-del", 350L, 10, "del")
+    let b3b_stop = host_runtime::CancelToken::new()
+    let b3b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, db_path, b3b_stop, false)
+    let del_ch = w7_mcp_async(rig, "tok-del", "device_use", base_codec::json_obj([("reason", base_codec::json_str("debug"))]))
+    w7_wait_for_waiters(b3b, "s-del", 1)
+    rig_assert(del_ch.try_recv() is Err(_), "s-del waits behind handover")
+    let db_del = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    rig_assert(db_del.exec("DELETE FROM sessions WHERE key = 's-del';").is_ok(), "delete s-del during prep")
+    db_del.close()
+    b3b.release_handover()
+    let del_rep = match del_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("s-del timed out") }
+    let (del_txt, del_err) = w7_mcp_text_and_err(del_rep.body)
+    rig_assert(del_err && del_txt.contains("archived or gone"), "deleted session rejected: " + del_txt)
+    rig_assert(w7_adb_req_count(db_path, "s-del") == 0L, "0 adb_requests for deleted session")
+    rig_assert(w7_adb_card_count(db_path, 350L) == 0L, "0 cards posted for deleted session")
+    b3b.stop()
+
+    // Case 5: Failed preparation (stopped ReadIndexBuilder) does NOT post a card or fall back to slow sort.
+    w7_seed_session_threads(db_path, "s-fail", "tok-fail", 400L, 10, "fail")
+    let b4_stop = host_runtime::CancelToken::new()
+    let b4 = host_sessions::ReadIndexBuilder::start_with_gate(w, s, db_path, b4_stop, false)
+    let fail_ch = w7_mcp_async(rig, "tok-fail", "device_use", base_codec::json_obj([("reason", base_codec::json_str("debug"))]))
+    w7_wait_for_waiters(b4, "s-fail", 1)
+    rig_assert(fail_ch.try_recv() is Err(_), "s-fail waits behind handover")
+    b4.stop()
+    let fail_rep = match fail_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("s-fail timed out") }
+    let (fail_txt, fail_err) = w7_mcp_text_and_err(fail_rep.body)
+    rig_assert(fail_err && fail_txt.contains("station stopping"), "failed prep propagates error: " + fail_txt)
+    rig_assert(w7_adb_req_count(db_path, "s-fail") == 0L, "0 adb_requests on failed prep")
+    rig_assert(w7_adb_card_count(db_path, 400L) == 0L, "0 cards posted on failed prep")
+
+    // Core boundedness invariant: ZERO slow-sort queries (`ORDER BY (SELECT d.rowid FROM deliveries`) on DevicesStore!
+    let slow_delta = host_devices::adb_slow_latest_reads_count() - slow_before
+    rig_assert(slow_delta == 0, "DevicesStore must execute 0 slow-sort queries, got " + slow_delta.to_string())
+
+    rig.close()
+  })
+}

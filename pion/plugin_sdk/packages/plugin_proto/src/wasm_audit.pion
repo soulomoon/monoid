@@ -1,0 +1,564 @@
+// Static audit of a plugin's `.wasm` before anything instantiates it.
+//
+// This is a structural and capability pre-audit for install and pack time. It does not validate
+// instructions: the full Wasm 1.0 validation of the code is `pion/wasm_vm`'s, as it loads the
+// module.
+//
+// Reads only the module's structure (types, imports, functions, memory, exports), never runs it,
+// and refuses a module that:
+// - is not a well-formed Wasm 1.0 binary (bad magic or version, sections out of order or
+//   repeated, LEB128 or lengths that run past their section, names that are not UTF-8, value
+//   types outside i32/i64/f32/f64 (no v128), a code section whose bodies do not match the
+//   declared functions, memory limits beyond 4 GiB or with max below min);
+// - imports anything from `pion_rt` (a plugin must be built with `--wasm-plugin`), from any
+//   module other than `monoid`, any non-function, or a `monoid` function outside the registry
+//   below or with another signature;
+// - imports a host function its manifest does not grant (KV without `capabilities.kv`; clock,
+//   randomness or KV in a plugin that only contributes schedule hooks, which must be pure);
+// - lacks one of the canonical exports or exports it with another signature;
+// - asks for more initial memory than `limits.maxMemoryPages`;
+// - does not hash to `wasm.sha256`.
+
+pub let REQUIRED_EXPORTS : Array[String] = [
+  "memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke",
+]
+
+/// Exports the Pion compiler adds to every `--wasm-plugin` module.
+pub let PION_EXPORTS : Array[String] = ["__indirect_function_table", "__heap_base", "__pion_slab_ctl", "__pion_wasm_rt_abi"]
+
+pub let HOST_MODULE : String = "monoid"
+
+pub struct HostImport {
+  pub name : String
+  /// Value types as letters: `i` i32, `I` i64, `f` f32, `F` f64.
+  pub params : String
+  pub results : String
+  /// Capability the manifest must grant (`""`: none, `kv`: `capabilities.kv`).
+  pub needs : String
+  /// Whether a pure schedule hook may call it (no clock, randomness or state).
+  pub pure : Bool
+}
+
+fn hi(name : String, params : String, results : String, needs : String, pure : Bool) -> HostImport {
+  HostImport::{ name, params, results, needs, pure }
+}
+
+/// The `monoid` host functions of `monoid-plugin-v1`. Network, timers, connect messages, schedule
+/// signals and UI go through effects, never imports.
+pub let HOST_IMPORTS : Array[HostImport] = [
+  hi("log", "iii", "", "", true),
+  hi("now_ms", "", "I", "", false),
+  hi("random_bytes", "ii", "i", "", false),
+  hi("crypto_sha256", "iii", "i", "", true),
+  hi("crypto_hmac_sha256", "iiiii", "i", "", true),
+  hi("kv_get", "iii", "i", "kv", false),
+  hi("kv_put", "iiii", "i", "kv", false),
+  hi("kv_del", "ii", "i", "kv", false),
+]
+
+pub struct WasmImport {
+  pub module : String
+  pub name : String
+  /// 0 function, 1 table, 2 memory, 3 global.
+  pub kind : Int
+  pub params : String
+  pub results : String
+}
+
+pub struct WasmExport {
+  pub name : String
+  pub kind : Int
+  pub index : Int
+  pub params : String
+  pub results : String
+}
+
+pub struct WasmModule {
+  pub imports : Array[WasmImport]
+  pub exports : Array[WasmExport]
+  pub memory_min_pages : Int64
+  pub memory_max_pages : Int64 // -1 when unbounded
+  pub has_memory : Bool
+}
+
+pub struct AuditReport {
+  pub ok : Bool
+  pub issues : Array[Issue]
+  pub module : Option[WasmModule]
+  pub wasm_bytes : Int
+  pub sha256 : String
+  pub sha256_match : Bool
+}
+
+struct R {
+  b : Bytes
+  mut pos : Int
+  mut err : String
+}
+
+fn rfail(r : R, msg : String) -> Unit {
+  if r.err.length() == 0 {
+    r.err = msg + " at offset " + r.pos.to_string()
+  }
+}
+
+fn rbyte(r : R, end : Int) -> Int {
+  if r.pos >= end {
+    rfail(r, "unexpected end")
+    return 0
+  }
+  let v = r.b[r.pos].to_int()
+  r.pos = r.pos + 1
+  v
+}
+
+fn ru32(r : R, end : Int) -> Int64 {
+  let mut v = 0L
+  let mut shift = 0L
+  for i in 0..<5 {
+    let c = rbyte(r, end)
+    if r.err.length() > 0 {
+      return 0L
+    }
+    if i == 4 && (c & 0xF0) != 0 {
+      rfail(r, "LEB128 u32 overflow")
+      return 0L
+    }
+    v = v | ((c & 0x7F).to_int64() << shift)
+    if (c & 0x80) == 0 {
+      return v
+    }
+    shift = shift + 7L
+  }
+  rfail(r, "LEB128 too long")
+  0L
+}
+
+/// A length or count, which must also fit the remaining bytes of its section.
+fn rlen(r : R, end : Int) -> Int {
+  let v = ru32(r, end)
+  if v > (end - r.pos).to_int64() {
+    rfail(r, "length out of range")
+    return 0
+  }
+  v.to_int()
+}
+
+fn rname(r : R, end : Int) -> String {
+  let n = rlen(r, end)
+  if r.err.length() > 0 {
+    return ""
+  }
+  if n > end - r.pos || n > 1024 {
+    rfail(r, "name runs past its section")
+    return ""
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<n {
+    sb.write_byte(r.b[r.pos + i])
+  }
+  r.pos = r.pos + n
+  let s = sb.to_string()
+  if !is_valid_utf8(s) {
+    rfail(r, "name is not UTF-8")
+    return ""
+  }
+  s
+}
+
+/// i32/i64/f32/f64 as letters; anything else (v128, references) is `""`, which fails the parse.
+fn valtype_letter(t : Int) -> String {
+  if t == 0x7F {
+    "i"
+  } else if t == 0x7E {
+    "I"
+  } else if t == 0x7D {
+    "f"
+  } else if t == 0x7C {
+    "F"
+  } else {
+    ""
+  }
+}
+
+fn rvaltypes(r : R, end : Int) -> String {
+  let n = rlen(r, end)
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    let t = rbyte(r, end)
+    let l = valtype_letter(t)
+    if l.length() == 0 {
+      rfail(r, "unsupported value type 0x" + t.to_string(radix=16))
+      return ""
+    }
+    sb.write_string(l)
+  }
+  sb.to_string()
+}
+
+fn rlimits(r : R, end : Int) -> (Int64, Int64) {
+  let flags = rbyte(r, end)
+  if flags == 0 {
+    let lo = ru32(r, end)
+    if lo > 65536L {
+      rfail(r, "memory minimum above 65536 pages")
+    }
+    (lo, -1L)
+  } else if flags == 1 {
+    let lo = ru32(r, end)
+    let hi = ru32(r, end)
+    if lo > 65536L || hi > 65536L || hi < lo {
+      rfail(r, "memory limits must satisfy min <= max <= 65536 pages")
+    }
+    (lo, hi)
+  } else {
+    rfail(r, "unsupported limits flags (shared or 64-bit memory)")
+    (0L, -1L)
+  }
+}
+
+fn section_rank(id : Int) -> Int {
+  // Wasm's required order: type, import, function, table, memory, global, export, start,
+  // element, data count, code, data.
+  if id >= 1 && id <= 9 {
+    id
+  } else if id == 12 {
+    10
+  } else if id == 10 {
+    11
+  } else if id == 11 {
+    12
+  } else {
+    -1
+  }
+}
+
+/// Parses the structure of a Wasm 1.0 module.
+pub fn parse_wasm_module(b : Bytes) -> Result[WasmModule, String] {
+  let r = R::{ b, pos: 0, err: "" }
+  let n = b.length()
+  if n < 8 || b[0].to_int() != 0 || b[1].to_int() != 0x61 || b[2].to_int() != 0x73 || b[3].to_int() != 0x6D {
+    return Err("not a Wasm module (bad magic)")
+  }
+  if b[4].to_int() != 1 || b[5].to_int() != 0 || b[6].to_int() != 0 || b[7].to_int() != 0 {
+    return Err("unsupported Wasm binary version")
+  }
+  r.pos = 8
+  let types : Array[(String, String)] = []
+  let imports : Array[WasmImport] = []
+  let func_types : Array[Int] = [] // type index of every function, imports first
+  let exports : Array[WasmExport] = []
+  let export_names : Map[String, Bool] = Map([])
+  let mut local_funcs = 0
+  let mut code_bodies = 0
+  let mut tables = 0
+  let mut mems = 0
+  let mut globals = 0
+  let mut mem_min = 0L
+  let mut mem_max = -1L
+  let mut has_memory = false
+  let mut last_rank = 0
+  while r.pos < n && r.err.length() == 0 {
+    let id = rbyte(r, n)
+    let size = ru32(r, n)
+    if r.err.length() > 0 {
+      break
+    }
+    if size > (n - r.pos).to_int64() {
+      return Err("section " + id.to_string() + " runs past the end of the module")
+    }
+    let end = r.pos + size.to_int()
+    if id != 0 {
+      let rank = section_rank(id)
+      if rank < 0 {
+        return Err("unknown section id " + id.to_string())
+      }
+      if rank <= last_rank {
+        return Err("section " + id.to_string() + " is out of order or repeated")
+      }
+      last_rank = rank
+    }
+    if id == 0 {
+      let _ = rname(r, end)
+      r.pos = end
+    } else if id == 1 {
+      let count = rlen(r, end)
+      for _ in 0..<count {
+        if r.err.length() > 0 {
+          break
+        }
+        if rbyte(r, end) != 0x60 {
+          rfail(r, "type is not a function type")
+          break
+        }
+        let ps = rvaltypes(r, end)
+        let rs = rvaltypes(r, end)
+        types.push((ps, rs))
+      }
+    } else if id == 2 {
+      let count = rlen(r, end)
+      for _ in 0..<count {
+        if r.err.length() > 0 {
+          break
+        }
+        let module = rname(r, end)
+        let name = rname(r, end)
+        let kind = rbyte(r, end)
+        let mut params = ""
+        let mut results = ""
+        if kind == 0 {
+          let ti = ru32(r, end).to_int()
+          if ti < 0 || ti >= types.length() {
+            rfail(r, "import names an unknown type")
+            break
+          }
+          params = types[ti].0
+          results = types[ti].1
+          func_types.push(ti)
+        } else if kind == 1 {
+          let _ = rbyte(r, end)
+          let _ = rlimits(r, end)
+          tables = tables + 1
+        } else if kind == 2 {
+          let _ = rlimits(r, end)
+          mems = mems + 1
+        } else if kind == 3 {
+          let _ = rbyte(r, end)
+          let _ = rbyte(r, end)
+          globals = globals + 1
+        } else {
+          rfail(r, "unknown import kind")
+          break
+        }
+        imports.push(WasmImport::{ module, name, kind, params, results })
+      }
+    } else if id == 3 {
+      let count = rlen(r, end)
+      local_funcs = count
+      for _ in 0..<count {
+        let ti = ru32(r, end).to_int()
+        if ti < 0 || ti >= types.length() {
+          rfail(r, "function names an unknown type")
+          break
+        }
+        func_types.push(ti)
+      }
+    } else if id == 5 {
+      let count = rlen(r, end)
+      if count > 1 {
+        return Err("more than one memory")
+      }
+      mems = mems + count
+      if count == 1 {
+        let (lo, hi) = rlimits(r, end)
+        mem_min = lo
+        mem_max = hi
+        has_memory = true
+      }
+    } else if id == 4 || id == 6 {
+      // Tables and globals: only how many there are matters here (exports name them by index).
+      let count = rlen(r, end)
+      if id == 4 {
+        tables = tables + count
+      } else {
+        globals = globals + count
+      }
+      r.pos = end
+    } else if id == 7 {
+      let count = rlen(r, end)
+      for _ in 0..<count {
+        if r.err.length() > 0 {
+          break
+        }
+        let name = rname(r, end)
+        let kind = rbyte(r, end)
+        let index = ru32(r, end).to_int()
+        if export_names.get(name).is_some() {
+          rfail(r, "duplicate export `" + name + "`")
+          break
+        }
+        export_names.set(name, true)
+        let mut params = ""
+        let mut results = ""
+        let limit = if kind == 0 {
+          func_types.length()
+        } else if kind == 1 {
+          tables
+        } else if kind == 2 {
+          mems
+        } else if kind == 3 {
+          globals
+        } else {
+          -1
+        }
+        if limit < 0 {
+          rfail(r, "unknown export kind")
+          break
+        }
+        if index < 0 || index >= limit {
+          rfail(r, "export `" + name + "` names an undefined item")
+          break
+        }
+        if kind == 0 {
+          if index < 0 || index >= func_types.length() {
+            rfail(r, "export names an unknown function")
+            break
+          }
+          params = types[func_types[index]].0
+          results = types[func_types[index]].1
+        }
+        exports.push(WasmExport::{ name, kind, index, params, results })
+      }
+    } else if id == 10 {
+      let count = rlen(r, end)
+      for _ in 0..<count {
+        if r.err.length() > 0 {
+          break
+        }
+        let size = rlen(r, end)
+        if size == 0 || size > end - r.pos {
+          rfail(r, "function body runs past the code section")
+          break
+        }
+        r.pos = r.pos + size
+      }
+      code_bodies = count
+    } else {
+      r.pos = end
+    }
+    if r.err.length() > 0 {
+      break
+    }
+    if r.pos != end {
+      return Err("section " + id.to_string() + " size does not match its contents")
+    }
+  }
+  if r.err.length() > 0 {
+    return Err(r.err)
+  }
+  if code_bodies != local_funcs {
+    return Err("the module declares " + local_funcs.to_string() + " functions but has " + code_bodies.to_string() + " bodies")
+  }
+  Ok(WasmModule::{ imports, exports, memory_min_pages: mem_min, memory_max_pages: mem_max, has_memory })
+}
+
+fn expected_export(name : String) -> (Int, String, String) {
+  if name == "memory" {
+    (2, "", "")
+  } else if name == "pion_plugin_alloc" {
+    (0, "i", "i")
+  } else if name == "pion_plugin_free" {
+    (0, "i", "")
+  } else if name == "monoid_plugin_abi" {
+    (0, "", "i")
+  } else if name == "monoid_plugin_init" {
+    (0, "ii", "I")
+  } else {
+    (0, "iii", "I")
+  }
+}
+
+/// The one rule for host imports, at audit time and on every call a host serves: the function
+/// exists, the manifest grants what it needs, and a schedule hook calls only pure ones (no clock,
+/// randomness or KV), so a plugin with several surfaces stays pure while it schedules.
+pub fn import_allowed_in(m : Manifest, cls : OpClass, name : String) -> Result[Unit, PolicyError] {
+  let h = match find_host_import(name) {
+    Some(h) => h
+    None => return Err(policy_err("unknown_import", "`" + name + "` is not a monoid-plugin-v1 host function"))
+  }
+  if h.needs == "kv" && m.capabilities.kv.is_none() {
+    return Err(policy_err("capability_missing", "needs `capabilities.kv`"))
+  }
+  if (cls == OpClass::Sched || cls == OpClass::Unknown) && !h.pure {
+    return Err(policy_err("sched_impure", "schedule hooks are pure (no clock, randomness or KV)"))
+  }
+  Ok(())
+}
+
+pub fn find_host_import(name : String) -> Option[HostImport] {
+  for h in HOST_IMPORTS {
+    if h.name == name {
+      return Some(h)
+    }
+  }
+  None
+}
+
+/// Audits `wasm` (whose SHA-256 the caller computed as `actual_sha256`) against manifest `m`.
+pub fn audit_wasm(m : Manifest, wasm : Bytes, actual_sha256 : String) -> AuditReport {
+  let issues : Array[Issue] = []
+  let sha_ok = actual_sha256 == m.wasm.sha256
+  if !sha_ok {
+    issues.push(Issue::{ path: "wasm.sha256", code: "sha256_mismatch", message: "the module hashes to " + actual_sha256 + ", the manifest says " + m.wasm.sha256 })
+  }
+  let module = match parse_wasm_module(wasm) {
+    Ok(md) => md
+    Err(e) => {
+      issues.push(Issue::{ path: "wasm", code: "malformed", message: e })
+      return AuditReport::{ ok: false, issues, module: None, wasm_bytes: wasm.length(), sha256: actual_sha256, sha256_match: sha_ok }
+    }
+  }
+  // (a plugin also contributing a point this build does not know does more than schedule; its schedule hooks are held
+  // pure as they run all the same: `import_allowed_in`)
+  let sched_only = is_sched_only(m.contributes) && m.unknown_points.length() == 0
+  for im in module.imports {
+    let what = "`" + im.module + "." + im.name + "`"
+    if im.module == "pion_rt" {
+      issues.push(Issue::{ path: "imports", code: "pion_rt_import", message: what + ": build with `--wasm-plugin`; a plugin imports nothing from pion_rt" })
+      continue
+    }
+    if im.module != HOST_MODULE {
+      issues.push(Issue::{ path: "imports", code: "foreign_import", message: what + ": only `monoid` host functions may be imported" })
+      continue
+    }
+    if im.kind != 0 {
+      issues.push(Issue::{ path: "imports", code: "non_function_import", message: what + ": only functions may be imported" })
+      continue
+    }
+    match find_host_import(im.name) {
+      None => issues.push(Issue::{ path: "imports", code: "unknown_import", message: what + " is not a monoid-plugin-v1 host function" })
+      Some(h) => {
+        if h.params != im.params || h.results != im.results {
+          issues.push(Issue::{ path: "imports", code: "import_signature", message: what + " has signature (" + im.params + ")->(" + im.results + "), expected (" + h.params + ")->(" + h.results + ")" })
+        }
+        // A plugin that only has schedule hooks may never call an impure import; one with other
+        // surfaces may import it, and the host refuses it per call (`import_allowed_in`).
+        let cls = if sched_only { OpClass::Sched } else { OpClass::Tool }
+        match import_allowed_in(m, cls, im.name) {
+          Ok(_) => ()
+          Err(pe) => issues.push(Issue::{ path: "imports", code: pe.code, message: what + ": " + pe.message })
+        }
+      }
+    }
+  }
+  for req in REQUIRED_EXPORTS {
+    let (kind, params, results) = expected_export(req)
+    let mut found = false
+    for e in module.exports {
+      if e.name == req {
+        found = true
+        if e.kind != kind || (kind == 0 && (e.params != params || e.results != results)) || (kind == 2 && e.index != 0) {
+          issues.push(Issue::{ path: "exports", code: "export_signature", message: "`" + req + "` must be " + (if kind == 2 { "a memory" } else { "a function (" + params + ")->(" + results + ")" }) })
+        }
+      }
+    }
+    if !found {
+      issues.push(Issue::{ path: "exports", code: "export_missing", message: "missing export `" + req + "`" })
+    }
+  }
+  if !module.has_memory {
+    issues.push(Issue::{ path: "memory", code: "no_memory", message: "the module defines no memory of its own" })
+  } else if module.memory_min_pages > m.limits.max_memory_pages {
+    issues.push(Issue::{ path: "limits.maxMemoryPages", code: "memory_limit", message: "the module starts with " + module.memory_min_pages.to_string() + " pages, above the limit " + m.limits.max_memory_pages.to_string() })
+  }
+  AuditReport::{ ok: issues.length() == 0, issues, module: Some(module), wasm_bytes: wasm.length(), sha256: actual_sha256, sha256_match: sha_ok }
+}
+
+pub fn import_json(i : WasmImport) -> Json {
+  obj([("module", js(i.module)), ("name", js(i.name)), ("kind", ji(i.kind.to_int64())), ("signature", js("(" + i.params + ")->(" + i.results + ")"))])
+}
+
+pub fn export_json(e : WasmExport) -> Json {
+  let sig = if e.kind == 0 { "(" + e.params + ")->(" + e.results + ")" } else { "" }
+  obj([("name", js(e.name)), ("kind", ji(e.kind.to_int64())), ("signature", js(sig))])
+}

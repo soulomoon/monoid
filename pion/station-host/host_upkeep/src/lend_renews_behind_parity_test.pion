@@ -1,0 +1,222 @@
+// Parity tests for `station/test/lend-renews-behind.test.ts` driving real `Sharing` instances
+// (`borrow_lend`, `serve`, `lend`, `lends_due`, `renewed`) over `ShareMesh` with zero `sleep_ms`:
+// - Claude early-renewal within 10 s bound, outlasting 10 s bound (single-flight renewal behind),
+//   and below 5 m margin waiting past 10 s bound.
+// - Antigravity CLI (`agy`) right above 42 m `AGY_MIN_MS` outlasting 10 s bound and transient failure
+//   within bound, plus below 42 m waiting past 10 s bound and failing on transient / permanent 401.
+
+import "base_codec"
+import "host_mesh"
+import "station_sys"
+
+fn lrb_claude_creds(token : String, expires_at : Int64) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("claudeAiOauth", base_codec::json_obj([
+      ("accessToken", base_codec::json_str(token)),
+      ("refreshToken", base_codec::json_str("refresh-old")),
+      ("expiresAt", base_codec::json_int64(expires_at)),
+      ("scopes", base_codec::json_arr([base_codec::json_str("user:inference")])),
+    ])),
+  ]))
+}
+
+fn lrb_agy_creds(token : String, expires_at : Int64) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("token", base_codec::json_obj([
+      ("access_token", base_codec::json_str(token)),
+      ("token_type", base_codec::json_str("Bearer")),
+      ("refresh_token", base_codec::json_str("1//refresh")),
+      ("expiry", base_codec::json_str(iso_ms(expires_at))),
+      ("expires_in", base_codec::json_int(3599)),
+    ])),
+    ("auth_method", base_codec::json_str("consumer")),
+    ("id_token_email", base_codec::json_str("lin@example.com")),
+  ]))
+}
+
+fn lrb_ask_lend(
+  mesh : ShareMesh,
+  borrower : ShareNode,
+  copy_id : String,
+  rejected : String = "",
+) -> host_mesh::ReplyQueue {
+  let ch = host_mesh::ReplyQueue::new(4)
+  borrower.sharing.borrow_lend(None, copy_id, "w", rejected, host_mesh::Reply::{ queue: ch, token: 1L, wake: 0L })
+  mesh.pump()
+  ch
+}
+
+test "parity(lend-renews-behind): Claude early-renewal answers fresh within bound, falls back at 10s bound with single-flight behind, and waits past bound below 5m margin" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  mesh.rosters.set("w", [a_id, b_id])
+  let profs = "[{\"id\":\"cc\",\"name\":\"Claude\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc\",\"env\":{}}]"
+  let a = mesh.add_station(a_id, "w", profs, false, "lrb-cc")
+  let b = mesh.add_station(b_id, "w", "[]", false, "lrb-cc")
+
+  let renew_q : Channel[String] = Channel::new(16)
+  let dummy_homes : Channel[Bool] = Channel::new(4)
+  a.sharing.sessions = Some((renew_q, dummy_homes, 0L))
+
+  let home_a = a.data + "/homes/cc"
+  debug_assert(station_sys::mkdir_p(home_a), "mkdir claude home")
+  let now = sh_now(None)
+  debug_assert(station_sys::write_file_atomic(home_a + "/.credentials.json", lrb_claude_creds("old", now + 30L * 60000L).to_bytes()), "write 30m claude creds")
+  debug_assert(a.sharing.share_profile(None, "cc", "{\"on\":true,\"allow\":null}", "lin@example.com").status == 200, "share cc")
+  mesh.settle([a_id, b_id])
+  let sid = jstr(jget(sa_prof(a.data, "cc"), "share"), "id")
+  debug_assert(sd_copy(b, sid).is_some(), "B has borrowed cc copy")
+
+  // 1. In early-renewal window (30m < 1h): waits for renewal, gets fresh token when renewal completes within 10s bound.
+  let ch1 = lrb_ask_lend(mesh, b, sid)
+  debug_assert(renew_q.try_recv() == Ok(Some("cc")), "host asked to renew cc once")
+  debug_assert(ch1.try_recv().is_err(), "lend waits while renewal in flight")
+  debug_assert(a.sharing.lending.waiting.length() == 1 && a.sharing.lending.waiting[0].bounded, "pending Claude lend is bounded")
+  debug_assert(station_sys::write_file_atomic(home_a + "/.credentials.json", lrb_claude_creds("new", now + 28800L * 1000L).to_bytes()), "renewal writes fresh token")
+  a.sharing.renewed(None, "cc", "")
+  mesh.pump()
+  match ch1.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Ok(ans) => debug_assert(jstr(ans.json(), "token") == "new", "lent fresh Claude token")
+      Err(e) => panic("expected fresh Claude token, got err: " + e)
+    }
+    _ => panic("missing Claude lend reply 1")
+  }
+
+  // 2. Renewal outlasts 10s bound: lends existing token at bound; second lend shares same renewal (no duplicate ask);
+  //    when renewal fails behind, second lend also gets existing token.
+  debug_assert(station_sys::write_file_atomic(home_a + "/.credentials.json", lrb_claude_creds("old-2", now + 30L * 60000L).to_bytes()), "write 30m creds")
+  let ch2 = lrb_ask_lend(mesh, b, sid)
+  debug_assert(renew_q.try_recv() == Ok(Some("cc")), "renewal requested")
+  debug_assert(ch2.try_recv().is_err(), "waits before 10s bound")
+  let began2 = a.sharing.lending.waiting[0].began
+  a.sharing.lends_due(None, began2 + LEND_BOUND_MS)
+  mesh.pump()
+  match ch2.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Ok(ans) => debug_assert(jstr(ans.json(), "token") == "old-2", "lent existing token at 10s bound")
+      Err(e) => panic("expected existing Claude token at bound, got err: " + e)
+    }
+    _ => panic("missing Claude lend reply 2")
+  }
+  debug_assert(a.sharing.lending.renewing.contains("cc"), "renewal still tracked in flight behind")
+  // Second ask while renewal is still in flight: no second renew_q message!
+  let ch2b = lrb_ask_lend(mesh, b, sid)
+  debug_assert(renew_q.try_recv().is_err(), "only one Claude renewal at a time")
+  a.sharing.renewed(None, "cc", "503 unavailable")
+  mesh.pump()
+  match ch2b.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Ok(ans) => debug_assert(jstr(ans.json(), "token") == "old-2", "second lend got existing token after renewal failed")
+      Err(e) => panic("expected existing token for second lend, got err: " + e)
+    }
+    _ => panic("missing Claude lend reply 2b")
+  }
+
+  // 3. Below 5m usual margin (60s left): unbounded wait past 10s bound; fails on 503, succeeds on fresh renewal.
+  debug_assert(station_sys::write_file_atomic(home_a + "/.credentials.json", lrb_claude_creds("expiring", now + 60000L).to_bytes()), "write 60s creds")
+  let ch3 = lrb_ask_lend(mesh, b, sid)
+  debug_assert(renew_q.try_recv() == Ok(Some("cc")), "late renewal requested")
+  debug_assert(a.sharing.lending.waiting.length() == 1 && !a.sharing.lending.waiting[0].bounded, "below 5m margin is unbounded")
+  let began3 = a.sharing.lending.waiting[0].began
+  a.sharing.lends_due(None, began3 + LEND_BOUND_MS)
+  mesh.pump()
+  debug_assert(ch3.try_recv().is_err(), "unbounded Claude lend does NOT answer at 10s bound")
+  a.sharing.renewed(None, "cc", "503 unavailable")
+  mesh.pump()
+  match ch3.try_recv() {
+    Ok(Some(r)) => debug_assert(r.result.is_err(), "unbounded Claude lend fails when renewal fails")
+    _ => panic("missing Claude lend reply 3")
+  }
+
+  let ch4 = lrb_ask_lend(mesh, b, sid)
+  debug_assert(renew_q.try_recv() == Ok(Some("cc")), "retry renewal requested")
+  debug_assert(station_sys::write_file_atomic(home_a + "/.credentials.json", lrb_claude_creds("fresh-4", now + 28800L * 1000L).to_bytes()), "write fresh-4")
+  a.sharing.renewed(None, "cc", "")
+  mesh.pump()
+  match ch4.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Ok(ans) => debug_assert(jstr(ans.json(), "token") == "fresh-4", "retry lent fresh-4")
+      Err(e) => panic("expected fresh-4, got err: " + e)
+    }
+    _ => panic("missing Claude lend reply 4")
+  }
+  mesh.cleanup()
+}
+
+test "parity(lend-renews-behind): Antigravity CLI right above 42m lends at 10s bound and on transient failure; below 42m waits past bound and fails on transient or 401" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  mesh.rosters.set("w", [a_id, b_id])
+  let profs = "[{\"id\":\"gem\",\"name\":\"Google AI\",\"runtime\":\"agy\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/gem\",\"env\":{}}]"
+  let a = mesh.add_station(a_id, "w", profs, false, "lrb-agy")
+  let b = mesh.add_station(b_id, "w", "[]", false, "lrb-agy")
+
+  let agy_file = agy_token_file(a.data + "/homes/gem")
+  debug_assert(station_sys::mkdir_p(a.data + "/homes/gem/agy/.gemini/antigravity-cli"), "mkdir agy home")
+  let now = sh_now(None)
+  // 42m 05s left (right above AGY_MIN_MS = 42m)
+  debug_assert(station_sys::write_file_atomic(agy_file, lrb_agy_creds("ya29.existing", now + 42L * 60000L + 5000L).to_bytes()), "write 42m05s agy creds")
+  debug_assert(a.sharing.share_profile(None, "gem", "{\"on\":true,\"allow\":null}", "lin@example.com").status == 200, "share gem")
+  mesh.settle([a_id, b_id])
+  let sid = jstr(jget(sa_prof(a.data, "gem"), "share"), "id")
+  debug_assert(sd_copy(b, sid).is_some(), "B has borrowed gem copy")
+
+  // 1. 42m 05s left + renewal outlasts 10s bound -> lends existing token at bound (since = pl.began).
+  let ch1 = lrb_ask_lend(mesh, b, sid)
+  debug_assert(a.sharing.agy.asks.try_recv().is_ok(), "agy renewal queued")
+  debug_assert(a.sharing.lending.waiting.length() == 1 && a.sharing.lending.waiting[0].bounded, "42m05s agy lend is bounded")
+  let began1 = a.sharing.lending.waiting[0].began
+  a.sharing.lends_due(None, began1 + LEND_BOUND_MS + 5L)
+  mesh.pump()
+  match ch1.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Ok(ans) => debug_assert(jget(ans.json(), "expiresAt") is Num(_, _), "42m05s agy lent at 10s bound")
+      Err(e) => panic("expected 42m05s agy lent at bound, got err: " + e)
+    }
+    _ => panic("missing agy lend reply 1")
+  }
+  a.sharing.renewed(None, "gem", "Command failed: agy models")
+
+  // 2. 42m 05s left + transient renewal failure within bound -> still lends existing token.
+  let ch2 = lrb_ask_lend(mesh, b, sid)
+  debug_assert(a.sharing.agy.asks.try_recv().is_ok(), "agy renewal 2 queued")
+  a.sharing.renewed(None, "gem", "Command failed: agy models")
+  mesh.pump()
+  match ch2.try_recv() {
+    Ok(Some(r)) => debug_assert(r.result.is_ok(), "42m05s agy lent after transient failure within bound")
+    _ => panic("missing agy lend reply 2")
+  }
+
+  // 3. 30m left (< 42m AGY_MIN_MS) + transient failure -> waits past 10s bound, then refused.
+  debug_assert(station_sys::write_file_atomic(agy_file, lrb_agy_creds("ya29.low", now + 30L * 60000L).to_bytes()), "write 30m agy creds")
+  let ch3 = lrb_ask_lend(mesh, b, sid)
+  debug_assert(a.sharing.agy.asks.try_recv().is_ok(), "30m agy renewal queued")
+  debug_assert(a.sharing.lending.waiting.length() == 1 && !a.sharing.lending.waiting[0].bounded, "30m agy lend is unbounded")
+  let began3 = a.sharing.lending.waiting[0].began
+  a.sharing.lends_due(None, began3 + LEND_BOUND_MS)
+  mesh.pump()
+  debug_assert(ch3.try_recv().is_err(), "30m agy waits past 10s bound")
+  a.sharing.renewed(None, "gem", "Command failed: agy models")
+  mesh.pump()
+  match ch3.try_recv() {
+    Ok(Some(r)) => debug_assert(r.result.is_err(), "30m agy refused after transient failure")
+    _ => panic("missing agy lend reply 3")
+  }
+
+  // 4. 30m left + permanent 401 refusal -> refused with host's login has expired.
+  let ch4 = lrb_ask_lend(mesh, b, sid)
+  debug_assert(a.sharing.agy.asks.try_recv().is_ok(), "30m agy 401 renewal queued")
+  a.sharing.renewed(None, "gem", "the host's login has expired: renewal was refused (401)")
+  mesh.pump()
+  match ch4.try_recv() {
+    Ok(Some(r)) => match r.result {
+      Err(e) => debug_assert(e.contains("the host's login has expired:"), "permanent 401 propagates expired error: " + e)
+      Ok(_) => panic("expected 401 refusal")
+    }
+    _ => panic("missing agy lend reply 4")
+  }
+  mesh.cleanup()
+}

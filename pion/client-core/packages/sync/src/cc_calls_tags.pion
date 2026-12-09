@@ -1,0 +1,213 @@
+// A workspace's tag put another way or taken off its chats, 1:1 with `client/core-ts/src/views/projects.ts`
+// `handlers.projects` `renameTag` / `deleteTag` and `client/core-ts/src/core/calls.ts`'s parsing of `tag.rename {scope,
+// from, to}` and `tag.delete {scope, from}`: the chats this device keeps listed with it (`CHAT_READS.windowTag` of every
+// full station of the workspace whose chats were listed, at most `TAG_CHATS_MOST`, the newest first), each classified in
+// turn with its tags as `retagged` makes them (`classify_one_k`, as `chat.classify` puts one), answered `{changed,
+// failed}`.
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "sql"
+import "store"
+
+/// At most this many chats a tag's rename or removal reaches (`TAG_CHATS_MOST`).
+let TAG_CHATS_MOST : Int = 500
+
+/// A chat's tags with `from` put as `to` (None: taken off), each once, in their order (`retagged`).
+pub fn retagged(tags : Array[String], from : String, to : Option[String]) -> Array[String] {
+  let out : Array[String] = []
+  for tag in tags {
+    let next = if tag == from { to } else { Some(tag) }
+    match next {
+      Some(t) => if !out.contains(t) { out.push(t) }
+      None => ()
+    }
+  }
+  out
+}
+
+/// One rename or removal under way: the call it answers, the chats (station, thread, their tags as they are to be),
+/// how far it has come and what was done.
+struct RetagRun {
+  id : Int64
+  from : String
+  to : Option[String]
+  rows : Array[(String, Int64, Array[String])]
+  mut at : Int
+  mut changed : Int
+  mut failed : Int
+}
+
+/// `tag.rename {scope, from, to}` / `tag.delete {scope, from}`.
+fn ClientCore::call_tag(self : ClientCore, id : Int64, name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let missing = fn(field : String) -> Option[protocol::CoreEvent] {
+    Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.params.missing", [("field", field)]))))
+  }
+  let ws = match projects_text(params, "scope") { Some(s) => s; None => return missing("scope") }
+  let from = match projects_text(params, "from") { Some(s) => s; None => return missing("from") }
+  let to : Option[String] = if name == "tag.rename" {
+    match projects_text(params, "to") {
+      Some(t) => if t.trim().length() == 0 { return missing("to") } else { Some(t.trim()) }
+      None => return missing("to")
+    }
+  } else {
+    None
+  }
+  if from.length() == 0 || to == Some(from) {
+    return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.projects.invalidParams"))))
+  }
+  let role = match self.choose_workspace(ws) {
+    Some(j) => match base_codec::json_get(j, "role") { Some(base_codec::Json::Str(r)) => r; _ => "" }
+    None => ""
+  }
+  if role == "viewer" {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "http_403", message: i18n::tr(self.lang, "core-misc.projects.readOnly") }))
+  }
+  let stations : Array[String] = []
+  for s in self.projects_stations(ws) {
+    if !s.1 && self.chats_listed(s.0) {
+      stations.push(s.0)
+    }
+  }
+  let rows : Array[(String, Int64, Array[String])] = []
+  if stations.length() > 0 {
+    let q = store::ChatWindowQuery::{ stations, mine: false, hidden: 2, watching: false, apart_threads: [], apart_sessions: [], limit: TAG_CHATS_MOST }
+    let f = store::ChatListFilter::{ unread: false, project_mode: 0, project: "", tag: Some(from) }
+    // (the tags a change asked from here and not yet the station's says, over the station's: `local.ts` asChanging)
+    let asked : Map[String, Map[Int64, Array[String]]] = Map::new()
+    match store::query_chat_window_filtered(self.db, q, f) {
+      sql::SqlResult::Ok(found) => {
+        for w in found {
+          if asked.get(w.station).is_none() {
+            asked.set(w.station, classify_tags_asked(self.db, w.station))
+          }
+          match store::get_chat_by_key(self.db, w.station, w.archived, w.id) {
+            sql::SqlResult::Ok(Some(r)) => {
+              let rec = match base_codec::json_parse(r.json) {
+                base_codec::JsonParseResult::Ok(v) => v
+                base_codec::JsonParseResult::Err(_) => base_codec::json_null()
+              }
+              match projects_u64(rec, "thread") {
+                Some(thread) => {
+                  let tags = match asked.get(w.station).unwrap_or(Map::new()).get(thread) {
+                    Some(over) => over
+                    None => tags_of(base_codec::json_get(rec, "tags"))
+                  }
+                  if tags.contains(from) {
+                    rows.push((w.station, thread, tags))
+                  }
+                }
+                None => ()
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      sql::SqlResult::Err(_) => ()
+    }
+    // (and a chat whose tags a classification asked from here put `from` on, its station's row not saying so yet: a
+    // tag renamed just before, its chats renamed again)
+    for st in stations {
+      if asked.get(st).is_none() {
+        asked.set(st, classify_tags_asked(self.db, st))
+      }
+      let of_st = asked.get(st).unwrap_or(Map::new())
+      for thread in of_st.keys() {
+        if rows.length() >= TAG_CHATS_MOST {
+          break
+        }
+        let tags = of_st.get(thread).unwrap_or([])
+        if tags.contains(from) && !tg_listed(rows, st, thread) {
+          rows.push((st, thread, tags))
+        }
+      }
+    }
+  }
+  self.retag_step(RetagRun::{ id, from, to, rows, at: 0, changed: 0, failed: 0 })
+  None
+}
+
+/// Whether `rows` has station `st`'s chat `thread` already.
+fn tg_listed(rows : Array[(String, Int64, Array[String])], st : String, thread : Int64) -> Bool {
+  for r in rows {
+    if r.0 == st && r.1 == thread {
+      return true
+    }
+  }
+  false
+}
+
+/// The words of a JSON array of tags, in its order.
+fn tags_of(v : Option[base_codec::Json]) -> Array[String] {
+  let out : Array[String] = []
+  match v {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs {
+        match x {
+          base_codec::Json::Str(t) => out.push(t)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// What the classifications asked from here of station `st` and not yet its own say of each chat's tags, by thread,
+/// the latest asked winning (its `changing` rows of kind `classify` that name tags).
+fn classify_tags_asked(db : sql::Sql, st : String) -> Map[Int64, Array[String]] {
+  let out : Map[Int64, Array[String]] = Map::new()
+  match store::list_changing_for_station(db, st) {
+    sql::SqlResult::Ok(rows) => {
+      // (in the order they were asked: the statement's ORDER BY id)
+      for c in rows {
+        match base_codec::json_parse(c.json) {
+          base_codec::JsonParseResult::Ok(j) => {
+            let is_classify = match base_codec::json_get(j, "kind") { Some(base_codec::Json::Str("classify")) => true; _ => false }
+            match (is_classify, projects_u64(j, "thread"), base_codec::json_get(j, "row")) {
+              (true, Some(thread), Some(row)) =>
+              match base_codec::json_get(row, "tags") {
+                Some(base_codec::Json::Arr(_)) => out.set(thread, tags_of(base_codec::json_get(row, "tags")))
+                _ => ()
+              }
+              _ => ()
+            }
+          }
+          base_codec::JsonParseResult::Err(_) => ()
+        }
+      }
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+  out
+}
+
+/// The next chat of `run` classified, or the call answered once none is left; one of a station not reached or not to
+/// be written to now counted as not done without asking it, the next looked at in the same turn (a loop, never a call
+/// a chat).
+fn ClientCore::retag_step(self : ClientCore, run : RetagRun) -> Unit {
+  while run.at < run.rows.length() {
+    let (st, thread, was) = run.rows[run.at]
+    run.at += 1
+    if self.write_refused(st).is_some() || !self.projects_reached(st) {
+      run.failed += 1
+      continue
+    }
+    let said : Array[base_codec::Json] = []
+    for t in retagged(was, run.from, run.to) {
+      said.push(base_codec::json_str(t))
+    }
+    self.classify_one_k(st, thread, [("tags", base_codec::json_arr(said))], fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      match r {
+        Ok(_) => run.changed += 1
+        Err(_) => run.failed += 1
+      }
+      self.retag_step(run)
+    })
+    return
+  }
+  self.reply_later(protocol::CoreEvent::Ok(run.id, base_codec::json_obj([("changed", base_codec::json_int(run.changed)), ("failed", base_codec::json_int(run.failed))]), None))
+}

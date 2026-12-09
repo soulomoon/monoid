@@ -14,6 +14,8 @@ import { DatabaseSync } from "node:sqlite";
 import { loadAddon, type Connection } from "../../../../station/src/mesh/endpoint.ts";
 import { LineReader, makeGrantKeysAndSigner, openAdminConn, writeLine } from "./member-door.ts";
 import { stationDir, plane, launch, given, readJson, binOf, fresh, setupRetireHarness, skip } from "./fault-replica-retire-harness.ts";
+import { conformTy } from "../../../../client/core-ts/src/conform.ts";
+import { host as shownHost } from "../../../../client/core-ts/src/present.ts";
 
 setupRetireHarness();
 
@@ -294,5 +296,180 @@ test("a message kept with no workspace is answered again to a joined workspace's
   } finally {
     await homeEp.close();
     await joinedEp.close();
+  }
+});
+
+/// A station of workspace w1 with one Claude account, ready, and its member door opened by an owner.
+async function oneStation(recording = false, agy = false, subscription = false, extra = false) {
+  const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
+  const a = stationDir({ language: "en", profiles: [{ id: "p", name: "p", runtime: agy ? "agy" : "claude", home: "homes/p", access: agy || subscription ? { kind: "subscription" } : { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: [agy ? "gemini-4-neon" : "claude-opus-5-5"] }, ...(extra ? [{ id: "other", name: "other", runtime: "claude", home: "homes/other", access: { kind: "subscription" }, models: ["claude-sonnet-4-6"] }] : [])] });
+  const membership = { workspace: "w1", workspace_name: "Home", name: "a", peers: [{ id: a.id, name: "a", ips: [] }], grant_keys: grantKeys };
+  const p = await plane(() => ({ ...membership, workspaces: [] }));
+  mkdirSync(join(a.data, "mesh"), { recursive: true });
+  writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ ...membership, station: a.id, origin: p.origin, relay_url: "", relay_urls: [], revocations: [] }));
+  const station = await launch(a.data, a.app, { STILLFAIL_TEST_HOST: recording ? "1" : "0", PATH: binOf("r-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0", STILLFAIL_SLACK_API: "http://127.0.0.1:9" });
+  const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
+  const ep = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
+  const port = await given("mesh listening", () => station.meshPort(), station.err);
+  await given("online at the plane", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
+  const conn = (await openAdminConn(ep, a.id, `127.0.0.1:${port}`, signMemberJwt("w1", ep.id()))).conn;
+  return { a, conn, ep };
+}
+
+// What a `host=1` stream says of the machine is the `Host` both cores read (station/src/api/host.ts `hostInfo`, the
+// cores' `hostFits`): a reading they cannot read has every core say the station 版本不兼容, its meters empty.
+test("a host=1 stream says the station's machine as the Host the cores read", { skip, timeout: 60000 }, async () => {
+  const { conn, ep } = await oneStation();
+  try {
+    const stream = await conn.openBi();
+    await writeLine(stream, { method: "GET", path: "/admin/api/events?host=1", headers: { accept: "text/event-stream" } });
+    await stream.finish();
+    const reader = new LineReader(stream);
+    const head = await reader.line();
+    assert.equal(head.status, 200, JSON.stringify(head));
+    let text = "";
+    while (!/event: host\ndata: .*\n/.test(text)) {
+      const chunk = await reader.chunk();
+      assert.ok(chunk !== null, `the stream said a host reading: ${text}`);
+      text += chunk.toString("utf8");
+    }
+    await stream.reset(0).catch(() => {});
+    const reading = JSON.parse(/event: host\ndata: (.*)\n/.exec(text)![1]!);
+    const fits = conformTy("Host", shownHost(reading));
+    assert.ok("ok" in fits, `the cores read it: ${JSON.stringify(fits)} of ${JSON.stringify(reading)}`);
+    assert.ok(typeof reading.hostname === "string" && reading.hostname !== "", JSON.stringify(reading));
+    assert.ok(reading.memory.usedBytes >= 0 && reading.memory.usedBytes <= reading.memory.totalBytes, JSON.stringify(reading.memory));
+  } finally {
+    await ep.close();
+  }
+});
+
+// A new chat on a station whose one account failed its check (a key refused) is made, as Node makes it (pool.ts
+// `pickProfile`: still one that runs its model, so the failure shows in the session), never refused with no chat.
+test("a new chat is made on a station whose one account failed its check", { skip, timeout: 60000 }, async () => {
+  const { a, conn, ep } = await oneStation();
+  try {
+    const db = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 5000 });
+    db.prepare("INSERT OR REPLACE INTO profile_status (profile, check_json, checked_at) VALUES ('p', ?, ?)").run(JSON.stringify({ state: "failed", detail: "Anthropic refused this key (401)", models: null, checkedAt: Date.now() }), Date.now());
+    db.close();
+    const made = await ask(conn, "POST", "/sessions", { "idempotency-key": "new-1" }, { runtime: "claude", model: "claude-opus-5-5", clientKey: "new-1" });
+    assert.equal(made.status, 200, `made: ${made.text}`);
+    assert.match(made.json?.key ?? "", /^chat:c-/, made.text);
+    assert.ok((await ask(conn, "GET", "/chats")).text.includes(made.json.key), "listed");
+  } finally {
+    await ep.close();
+  }
+});
+
+test("a new chat is refused a model its one failed account does not run", { skip, timeout: 60000 }, async () => {
+  const { a, conn, ep } = await oneStation();
+  try {
+    const db = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 5000 });
+    db.prepare("INSERT OR REPLACE INTO profile_status (profile, check_json, checked_at) VALUES ('p', ?, ?)").run(JSON.stringify({ state: "failed", detail: "Anthropic refused this key (401)", models: null, checkedAt: Date.now() }), Date.now());
+    db.close();
+    const made = await ask(conn, "POST", "/sessions", { "idempotency-key": "new-1" }, { runtime: "claude", model: "not-in-the-catalog", clientKey: "new-1" });
+    assert.equal(made.status, 400, "model must be enabled before the account can serve it");
+  } finally {
+    await ep.close();
+  }
+});
+
+test("a new chat is made on a station whose one AGY account awaits verification, its allowance blocked", { skip, timeout: 60000 }, async () => {
+  const { a, conn, ep } = await oneStation(false, true);
+  try {
+    const db = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 5000 });
+    db.prepare("INSERT OR REPLACE INTO profile_status (profile, check_json, checked_at) VALUES ('p', ?, ?)").run(JSON.stringify({ state: "failed", detail: "Verify your account", models: null, checkedAt: Date.now() }), Date.now());
+    const options = { runtime: "agy", model: "gemini-4-neon" };
+    const control = await ask(conn, "POST", "/sessions", {}, { ...options, clientKey: "before-quota" });
+    assert.equal(control.status, 200, control.text);
+    const quota = { state: "blocked", windows: [], detail: "Verify your account", checkedAt: Date.now() };
+    db.prepare("UPDATE profile_status SET quota_json = ?, quota_at = ? WHERE profile = 'p'").run(JSON.stringify(quota), quota.checkedAt);
+    db.close();
+    const made = await ask(conn, "POST", "/sessions", { "idempotency-key": "new-1" }, { ...options, clientKey: "new-1" });
+    assert.equal(made.status, 200, `made: ${made.text}`);
+    assert.match(made.json?.key ?? "", /^chat:c-/, made.text);
+    assert.ok((await ask(conn, "GET", "/chats")).text.includes(made.json.key), "listed");
+  } finally {
+    await ep.close();
+  }
+});
+
+test("a recording says its made-up machine on GET /host and on a host=1 stream alike", { skip, timeout: 60000 }, async () => {
+  const { conn, ep } = await oneStation(true);
+  try {
+    const stream = await conn.openBi();
+    await writeLine(stream, { method: "GET", path: "/admin/api/events?host=1", headers: { accept: "text/event-stream" } });
+    await stream.finish();
+    const reader = new LineReader(stream);
+    const head = await reader.line();
+    assert.equal(head.status, 200, JSON.stringify(head));
+    let text = "";
+    while (!/event: host\ndata: .*\n/.test(text)) {
+      const chunk = await reader.chunk();
+      assert.ok(chunk !== null, `the stream said a host reading: ${text}`);
+      text += chunk.toString("utf8");
+    }
+    await stream.reset(0).catch(() => {});
+    const reading = JSON.parse(/event: host\ndata: (.*)\n/.exec(text)![1]!);
+    const get = await ask(conn, "GET", "/host");
+    assert.equal(get.json.hostname, "test-station");
+    assert.equal(reading.hostname === get.json.hostname, true, "GET and SSE must agree on the fictional hostname");
+    const fits = conformTy("Host", shownHost(reading));
+    assert.ok("ok" in fits, `the cores read it: ${JSON.stringify(fits)} of ${JSON.stringify(reading)}`);
+    assert.ok(typeof reading.hostname === "string" && reading.hostname !== "", JSON.stringify(reading));
+    assert.ok(reading.memory.usedBytes >= 0 && reading.memory.usedBytes <= reading.memory.totalBytes, JSON.stringify(reading.memory));
+  } finally {
+    await ep.close();
+  }
+});
+
+test("a new chat on a model its account's check found is made while its allowance cannot be read", { skip, timeout: 60000 }, async () => {
+  const { a, conn, ep } = await oneStation(false, false, true);
+  const db = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 5000 });
+  try {
+    const configured = "claude-opus-5-5";
+    const discovered = "claude-sonnet-4-6";
+    const checkedAt = Date.now();
+    const check = { state: "ok", models: [configured, discovered], detail: "verified", checkedAt };
+    db.prepare("INSERT OR REPLACE INTO profile_status (profile, check_json, checked_at) VALUES ('p', ?, ?)").run(JSON.stringify(check), checkedAt);
+    const create = async (key: string) => ask(conn, "POST", "/sessions", {}, {
+      runtime: "claude", profile: "p", model: discovered, clientKey: key,
+    });
+    const before = await create("quota-before");
+    assert.equal(before.status, 200, before.text);
+    const quota = { state: "unavailable", windows: [], detail: "quota lookup timed out", checkedAt };
+    db.prepare("UPDATE profile_status SET quota_json = ?, quota_at = ? WHERE profile = 'p'").run(JSON.stringify(quota), checkedAt);
+    const after = await create("quota-after");
+    assert.equal(after.status, 200, after.text);
+    assert.equal(db.prepare("SELECT model FROM sessions WHERE key = ?").get(after.json.key)?.model, discovered);
+  } finally {
+    db.close();
+    await ep.close();
+  }
+});
+
+test("a new chat goes to the subscription running its model while its allowance cannot be read, never to a failed account", { skip, timeout: 60000 }, async () => {
+  const { a, conn, ep } = await oneStation(false, false, true, true);
+  const db = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 5000 });
+  const checkedAt = Date.now();
+  const model = "claude-sonnet-4-6";
+  try {
+    const put = db.prepare("INSERT OR REPLACE INTO profile_status (profile, check_json, checked_at) VALUES (?, ?, ?)");
+    put.run("other", JSON.stringify({ state: "failed", detail: "sign-in failed", models: null, checkedAt }), checkedAt);
+    put.run("p", JSON.stringify({ state: "ok", models: ["claude-opus-5-5", model], detail: "verified", checkedAt }), checkedAt);
+    const create = async (clientKey: string) => {
+      const made = await ask(conn, "POST", "/sessions", {}, { runtime: "claude", model, clientKey });
+      assert.equal(made.status, 200, made.text);
+      return db.prepare("SELECT profile, model FROM sessions WHERE key = ?").get(made.json.key);
+    };
+    const before = await create("mixed-before");
+    const quota = { state: "unavailable", windows: [], detail: "quota lookup timed out", checkedAt };
+    db.prepare("UPDATE profile_status SET quota_json = ?, quota_at = ? WHERE profile = 'p'").run(JSON.stringify(quota), checkedAt);
+    const after = await create("mixed-after");
+    assert.equal(before?.profile, "p");
+    assert.equal(after?.profile, "p");
+  } finally {
+    db.close();
+    await ep.close();
   }
 });

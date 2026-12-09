@@ -3120,6 +3120,57 @@ test "R7 vv2: wait of 5 minutes asks Node, which decides when it is due" {
   assert_run(is_some(zv_words(s)), "VV2 Node not asked")
 }
 
+test "active progress reminder asks Node with active=true, swallows words failure, and track_silent_wait preserves reminder" {
+  let s = r2_new()
+  let a = s.actors.actor("s1", "claude")
+  a.agent = Some(Agent::{ generation: 1, handle: 1 })
+  let t = Turn::{
+    id: "turn-ap-1",
+    declared: None,
+    auth_retried: false,
+    codex_retried: false,
+    passive: false,
+    by: base_codec::json_obj([]),
+    asked_before: None,
+    started_at: 0.0,
+    first_live_at: None,
+    tools_count: 1,
+    last_tool_at: 0.0,
+    wait_watch: false,
+    last_live_at: 0.0,
+    open_tools: ["tool-1"],
+  }
+  a.turn = Some(t)
+  s.actors.current.gen.counters.now = 600000.0
+  let cur = s.actors.current
+  cur.spawn_work(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cur.on_live(a, base_codec::json_obj([("kind", sessions_core::jstr("end")), ("id", sessions_core::jstr("tool-1"))]))
+    k(effect::Exit::Succeeded(()))
+  })
+  s.drive(fn(method : String, args : Array[base_codec::Json]) -> Option[Result[base_codec::Json, base_codec::Json]] {
+    if method == "node.words" && args.length() > 0 && opt_str_is(sessions_core::str_of(Some(args[0])), "silentProgress") {
+      Some(Err(sessions_core::jstr("boom")))
+    } else {
+      Some(Ok(base_codec::json_bool(false)))
+    }
+  })
+  match zv_words(s) {
+    Some(args) => {
+      assert_run(
+        args.length() == 4 && sessions_core::truthy(args[3]),
+        "active silentProgress passes active=true: " + base_codec::json_stringify(base_codec::json_arr(args)),
+      )
+    }
+    None => panic("active silentProgress not asked")
+  }
+  // Failure of node.words must not fail the actor task or set progress_reminded_at.
+  assert_run(a.progress_reminded_at == 0.0, "failed words must not mark reminded")
+  // Preserving a mid-turn reminder across track_silent_wait prevents immediate duplicate reminder on wake.
+  a.progress_reminded_at = 600000.0
+  s.actors.current.track_silent_wait(a, t)
+  assert_run(a.progress_reminded_at == 600000.0, "track_silent_wait preserves reminder within same silence")
+}
+
 test "R7 vv3: give_up tells the opener it failed" {
   let s = r2_new()
   let a = s.actors.actor("s1", "claude")
@@ -5574,4 +5625,361 @@ test "stall_retry: snapshot and adopt carry stall counters and zero-output resen
   assert_run_rt_clean(s2.actors.host.rt)
   assert_run_rt_clean(s3.actors.host.rt)
   assert_run_rt_clean(s4.actors.host.rt)
+}
+
+test "await_refill_after_failure: enforces 60s floor with exponential backoff on 0ms/past refillsAt and resets on recovery" {
+  assert_run(refill_failure_backoff_ms(0) == 60000.0, "backoff(0) == 60s")
+  assert_run(refill_failure_backoff_ms(1) == 120000.0, "backoff(1) == 120s")
+  assert_run(refill_failure_backoff_ms(2) == 240000.0, "backoff(2) == 240s")
+  assert_run(refill_failure_backoff_ms(6) == 3600000.0, "backoff(6) capped at 1h")
+  assert_run(refill_failure_backoff_ms(20) == 3600000.0, "backoff(20) stays capped at 1h")
+
+  let s = r2_new()
+  let a = s.actors.actor("s1", "claude")
+  a.agent = Some(Agent::{ generation: 1, handle: 10 })
+  a.profile = sessions_core::jstr("p1")
+  a.turn = Some(Turn::{
+    id: "turn-rl-1",
+    declared: None,
+    auth_retried: false,
+    codex_retried: false,
+    passive: false,
+    by: turn_for_nobody(),
+    asked_before: None,
+    started_at: 1000.0,
+    first_live_at: None,
+    tools_count: 0,
+    last_tool_at: 1000.0,
+    wait_watch: false,
+    last_live_at: 1000.0,
+    open_tools: [],
+  })
+
+  let mut cur_now = 10000.0
+  let mut gen_counter = 1
+  let responder = fn(f : String, args : Array[base_codec::Json]) -> Option[Result[base_codec::Json, base_codec::Json]] {
+    if f == "deps.held" || f == "store.getSession" || f == "agent.busy" || f == "agent.holding" || f == "deps.coldAfresh" || f == "store.hasPending" {
+      return Some(Ok(sessions_core::jbool(false)))
+    }
+    if f == "deps.spend" {
+      return Some(Ok(base_codec::json_null()))
+    }
+    if f == "deps.refillsAt" {
+      // Simulate buggy/stale refillsAt returning now (0ms)
+      return Some(Ok(sessions_core::jnum(cur_now)))
+    }
+    if f == "node.words" {
+      let key = if args.length() > 0 { sessions_core::str_of(Some(args[0])).unwrap_or("") } else { "" }
+      if key == "spentBefore" {
+        return Some(Ok(base_codec::json_arr([])))
+      }
+      if key == "modelLimitOf" {
+        return Some(Ok(base_codec::json_null()))
+      }
+      return Some(Ok(sessions_core::jstr("GO_ON")))
+    }
+    if f == "node.t" {
+      return Some(Ok(sessions_core::jstr("rate limited")))
+    }
+    if f == "node.open" {
+      gen_counter = gen_counter + 1
+      return Some(
+        Ok(
+          base_codec::json_obj([
+            ("handle", sessions_core::jint(10 + gen_counter)),
+            ("generation", sessions_core::jint(gen_counter)),
+            ("runtime", sessions_core::jstr("claude")),
+            ("profile", sessions_core::jstr("p1")),
+            ("identity", base_codec::json_obj([])),
+          ]),
+        ),
+      )
+    }
+    if f == "node.uuid" {
+      return Some(Ok(sessions_core::jstr("turn-rl-" + gen_counter.to_string())))
+    }
+    Some(Ok(base_codec::json_null()))
+  }
+
+  // Failure 1 at now=10000 -> refillsAt returns 10000 (0ms) -> clamped to +60000ms
+  s.now = cur_now
+  s.actors.heard(
+    "{\"actor\":\"s1\",\"generation\":1,\"now\":10000,\"event\":{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"failed\",\"reason\":\"rate_limit\",\"message\":\"usage limit reached\"}}}",
+    s.disp,
+  )
+  s.drive(responder)
+  assert_run(a.refill_failures == 1, "1st rate_limit increments refill_failures to 1")
+  assert_run(s.timers.length() >= 1, "refill timer armed after 1st failure")
+  let (t1_id, t1_ms) = s.timers[s.timers.length() - 1]
+  assert_run(t1_ms == 60000.0, "1st 0ms refillsAt clamped to 60000ms")
+
+  // Fire refill 1 at now=70000, fail with rate_limit again -> clamped to +120000ms
+  cur_now = 70000.0
+  s.now = cur_now
+  s.actors.heard("{\"due\":" + t1_id.to_string() + ",\"now\":70000}", s.disp)
+  s.drive(responder)
+  assert_run(is_some(a.turn), "refill 1 started retry turn")
+  s.actors.heard(
+    "{\"actor\":\"s1\",\"generation\":" + gen_counter.to_string() + ",\"now\":70000,\"event\":{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"failed\",\"reason\":\"rate_limit\",\"message\":\"usage limit reached\"}}}",
+    s.disp,
+  )
+  s.drive(responder)
+  assert_run(a.refill_failures == 2, "2nd rate_limit increments refill_failures to 2")
+  let (t2_id, t2_ms) = s.timers[s.timers.length() - 1]
+  assert_run(t2_ms == 120000.0, "2nd 0ms refillsAt backed off to 120000ms")
+
+  // Fire refill 2 at now=190000, fail with rate_limit again -> clamped to +240000ms
+  cur_now = 190000.0
+  s.now = cur_now
+  s.actors.heard("{\"due\":" + t2_id.to_string() + ",\"now\":190000}", s.disp)
+  s.drive(responder)
+  s.actors.heard(
+    "{\"actor\":\"s1\",\"generation\":" + gen_counter.to_string() + ",\"now\":190000,\"event\":{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"failed\",\"reason\":\"rate_limit\",\"message\":\"usage limit reached\"}}}",
+    s.disp,
+  )
+  s.drive(responder)
+  assert_run(a.refill_failures == 3, "3rd rate_limit increments refill_failures to 3")
+  let (t3_id, t3_ms) = s.timers[s.timers.length() - 1]
+  assert_run(t3_ms == 240000.0, "3rd 0ms refillsAt backed off to 240000ms")
+
+  // Fire refill 3 at now=430000 and succeed -> refill_failures resets to 0
+  cur_now = 430000.0
+  s.now = cur_now
+  s.actors.heard("{\"due\":" + t3_id.to_string() + ",\"now\":430000}", s.disp)
+  s.drive(responder)
+  s.actors.heard(
+    "{\"actor\":\"s1\",\"generation\":" + gen_counter.to_string() + ",\"now\":430000,\"event\":{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"completed\"}}}",
+    s.disp,
+  )
+  s.drive(responder)
+  assert_run(a.refill_failures == 0, "completed turn resets refill_failures to 0")
+  assert_run(!is_some(a.refill), "completed turn clears refill")
+
+  // NaN timestamp is safely clamped to REFILL_MIN_WAIT_MS rather than arming NaN
+  s.actors.current.gen.counters.now = 500000.0
+  s.actors.current.await_refill_after_failure(a, 0.0 / 0.0)
+  assert_run(a.refill_at == 560000.0 && a.refill_failures == 1, "NaN refillsAt clamped to now + 60000ms")
+  assert_run_rt_clean(s.actors.host.rt)
+}
+
+test "reassign_k reassignNone enforces refill backoff on past refillsAt and allowanceReset clears refill_failures" {
+  let s = r2_new()
+  let responder = fn(f : String, args : Array[base_codec::Json]) -> Option[Result[base_codec::Json, base_codec::Json]] {
+    if f == "deps.held" || f == "agent.busy" || f == "agent.holding" || f == "deps.coldAfresh" {
+      return Some(Ok(sessions_core::jbool(false)))
+    }
+    if f == "store.lastTurn" {
+      return Some(
+        Ok(
+          base_codec::json_obj([
+            ("outcome", sessions_core::jstr("failed")),
+            ("detail", sessions_core::jstr("rate_limit: usage limit reached")),
+            (
+              "about",
+              base_codec::json_obj([("thread", sessions_core::jstr("t1")), ("seq", sessions_core::jint(1))]),
+            ),
+          ]),
+        ),
+      )
+    }
+    if f == "store.getSession" {
+      return Some(Ok(base_codec::json_obj([("profilePinned", sessions_core::jbool(false))])))
+    }
+    if f == "deps.spend" {
+      return Some(Ok(base_codec::json_null()))
+    }
+    if f == "deps.refillsAt" {
+      // Past timestamp (stale lastTurn.endedAt + 1h < now)
+      return Some(Ok(sessions_core::jnum(1000.0)))
+    }
+    if f == "node.t" {
+      return Some(Ok(sessions_core::jstr("no other account")))
+    }
+    if f == "store.hasPending" {
+      return Some(Ok(sessions_core::jbool(false)))
+    }
+    if f == "node.words" {
+      let key = if args.length() > 0 { sessions_core::str_of(Some(args[0])).unwrap_or("") } else { "" }
+      if key == "shownLimitOf" {
+        return Some(Ok(base_codec::json_obj([("model", base_codec::json_null())])))
+      }
+      return Some(Ok(sessions_core::jstr("GO_ON")))
+    }
+    if f == "node.open" {
+      return Some(
+        Ok(
+          base_codec::json_obj([
+            ("handle", sessions_core::jint(99)),
+            ("generation", sessions_core::jint(2)),
+            ("runtime", sessions_core::jstr("claude")),
+            ("profile", sessions_core::jstr("p1")),
+            ("identity", base_codec::json_obj([])),
+          ]),
+        ),
+      )
+    }
+    if f == "node.uuid" {
+      return Some(Ok(sessions_core::jstr("turn-reset-1")))
+    }
+    Some(Ok(base_codec::json_null()))
+  }
+
+  let a = s.actors.actor("s1", "claude")
+  a.agent = Some(Agent::{ generation: 1, handle: 10 })
+  a.profile = sessions_core::jstr("p1")
+  s.now = 50000.0
+  s.actors.heard("{\"call\":1,\"actor\":\"s1\",\"runtime\":\"claude\",\"method\":\"reassign\",\"args\":[\"t1\",1],\"now\":50000}", s.disp)
+  s.drive(responder)
+  assert_run(a.refill_failures == 1, "reassign_k reassignNone sets refill_failures = 1")
+  assert_run(a.refill_at == 110000.0, "reassign_k clamps past refillsAt (1000) to now + 60000 (110000)")
+  assert_run(s.timers.length() >= 1 && s.timers[s.timers.length() - 1].1 == 60000.0, "timer armed for 60000ms")
+
+  // allowanceReset resets refill_failures back to 0
+  s.now = 55000.0
+  s.actors.heard("{\"call\":2,\"actor\":\"s1\",\"runtime\":\"claude\",\"method\":\"allowanceReset\",\"args\":[],\"now\":55000}", s.disp)
+  s.drive(responder)
+  assert_run(a.refill_failures == 0, "allowanceReset resets refill_failures to 0")
+  assert_run_rt_clean(s.actors.host.rt)
+}
+
+test "agy borrowed token expiry on passive turn probes lentExpired, skips recheck, and reopens" {
+  let s = r2_new()
+  let a = s.actors.actor("s1", "agy")
+  a.agent = Some(Agent::{ generation: 1, handle: 5 })
+  a.profile = sessions_core::jstr("prof-borrowed")
+  a.turn = Some(Turn::{
+    id: "turn-passive-lent",
+    declared: None,
+    auth_retried: false,
+    codex_retried: false,
+    passive: true,
+    by: turn_for_nobody(),
+    asked_before: None,
+    started_at: 1000.0,
+    first_live_at: None,
+    tools_count: 0,
+    last_tool_at: 1000.0,
+    wait_watch: false,
+    last_live_at: 1000.0,
+    open_tools: [],
+  })
+  let mut lent_expired_answer = true
+  let mut recheck_forces : Array[Bool] = []
+  let mut can_retry_tried : Array[Int] = []
+  let responder = fn(f : String, args : Array[base_codec::Json]) -> Option[Result[base_codec::Json, base_codec::Json]] {
+    if f == "agent.lentExpired" {
+      return Some(Ok(sessions_core::jbool(lent_expired_answer)))
+    }
+    if f == "deps.held" || f == "store.hasPending" || f == "agent.busy" || f == "agent.holding" || f == "deps.coldAfresh" {
+      return Some(Ok(sessions_core::jbool(false)))
+    }
+    if f == "deps.recheck" {
+      let forced = if args.length() > 1 { sessions_core::truthy(args[1]) } else { false }
+      recheck_forces.push(forced)
+      return Some(Ok(base_codec::json_null()))
+    }
+    if f == "deps.canAuthRetry" {
+      let tried_len = if args.length() > 2 {
+        match args[2] {
+          base_codec::Json::Arr(xs) => xs.length()
+          _ => 0
+        }
+      } else {
+        0
+      }
+      can_retry_tried.push(tried_len)
+      return Some(Ok(sessions_core::jbool(false)))
+    }
+    if f == "node.words" || f == "node.prompt" {
+      return Some(Ok(sessions_core::jstr("GO_ON")))
+    }
+    if f == "node.withChoices" {
+      return Some(Ok(base_codec::json_obj([("text", sessions_core::jstr("GO_ON")), ("told", base_codec::json_null())])))
+    }
+    if f == "node.open" {
+      return Some(
+        Ok(
+          base_codec::json_obj([
+            ("handle", sessions_core::jint(6)),
+            ("generation", sessions_core::jint(2)),
+            ("runtime", sessions_core::jstr("agy")),
+            ("profile", sessions_core::jstr("prof-borrowed")),
+            ("identity", base_codec::json_obj([])),
+          ]),
+        ),
+      )
+    }
+    if f == "node.uuid" {
+      return Some(Ok(sessions_core::jstr("turn-reopened")))
+    }
+    Some(Ok(base_codec::json_null()))
+  }
+
+  // Passive nudge turn hits borrowed token expiry: must probe agent.lentExpired, skip deps.recheck, and reopen.
+  s.actors.heard(
+    "{\"actor\":\"s1\",\"generation\":1,\"now\":2000,\"event\":{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"failed\",\"reason\":\"auth\",\"message\":\"oauth2: token expired and refresh token is not set\"}}}",
+    s.disp,
+  )
+  s.drive(responder)
+  assert_run(s.has_rpc("agent.lentExpired"), "passive agy turn must probe agent.lentExpired on auth failure")
+  assert_run(recheck_forces.length() == 0, "lentExpired must skip deps.recheck on healthy borrowed profile")
+  assert_run(s.has_rpc("node.open"), "passive agy turn with lentExpired must reopen")
+  assert_run(is_some(a.turn), "auth_retry turn must start after lentExpired on passive turn")
+  assert_run(a.auth_tried.length() == 1 && a.auth_tried[0] == "prof-borrowed", "lentExpired records reopened profile in auth_tried")
+
+  // Immediate 401 on the reopened auth_retry turn (lentExpired=false): must force-recheck and pass tried=[prof-borrowed] to canAuthRetry, then stop.
+  lent_expired_answer = false
+  s.actors.heard(
+    "{\"actor\":\"s1\",\"generation\":2,\"now\":3000,\"event\":{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"failed\",\"reason\":\"auth\",\"message\":\"UNAUTHENTICATED\"}}}",
+    s.disp,
+  )
+  s.drive(responder)
+  assert_run(recheck_forces.length() == 1 && recheck_forces[0], "immediate 401 after lentExpired reopen must force-recheck")
+  assert_run(can_retry_tried.length() == 1 && can_retry_tried[0] == 1, "canAuthRetry must see reopened profile as already tried")
+  assert_run(!is_some(a.turn), "immediate 401 after lentExpired reopen must stop when canAuthRetry refuses")
+  assert_run_rt_clean(s.actors.host.rt)
+}
+
+test "agy passive turn with real auth failure (lentExpired=false) still does not auto-retry" {
+  let s = r2_new()
+  let a = s.actors.actor("s1", "agy")
+  a.agent = Some(Agent::{ generation: 1, handle: 5 })
+  a.profile = sessions_core::jstr("prof-own")
+  a.turn = Some(Turn::{
+    id: "turn-passive-real-401",
+    declared: None,
+    auth_retried: false,
+    codex_retried: false,
+    passive: true,
+    by: turn_for_nobody(),
+    asked_before: None,
+    started_at: 1000.0,
+    first_live_at: None,
+    tools_count: 0,
+    last_tool_at: 1000.0,
+    wait_watch: false,
+    last_live_at: 1000.0,
+    open_tools: [],
+  })
+  let responder = fn(f : String, _args : Array[base_codec::Json]) -> Option[Result[base_codec::Json, base_codec::Json]] {
+    if f == "agent.lentExpired" || f == "deps.held" || f == "store.hasPending" || f == "agent.busy" || f == "agent.holding" {
+      return Some(Ok(sessions_core::jbool(false)))
+    }
+    if f == "deps.canAuthRetry" {
+      return Some(Ok(sessions_core::jbool(true)))
+    }
+    if f == "node.words" {
+      return Some(Ok(sessions_core::jstr("auth failed")))
+    }
+    Some(Ok(base_codec::json_null()))
+  }
+  s.actors.heard(
+    "{\"actor\":\"s1\",\"generation\":1,\"now\":2000,\"event\":{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"failed\",\"reason\":\"auth\",\"message\":\"401\"}}}",
+    s.disp,
+  )
+  s.drive(responder)
+  assert_run(s.has_rpc("agent.lentExpired"), "agy passive auth failure probes lentExpired")
+  assert_run(!s.has_rpc("node.open"), "passive agy turn with lentExpired=false must not auto-retry")
+  assert_run(!is_some(a.turn), "passive agy turn with real auth failure remains ended")
+  assert_run_rt_clean(s.actors.host.rt)
 }

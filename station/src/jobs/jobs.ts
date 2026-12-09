@@ -9,7 +9,7 @@
 // child) by its exit file appearing (a watch on jobs/exit), with a look at its leader once a second for the one end
 // that writes no file (its shell killed) — Node has no exit event for a process that is not its child.
 import { randomBytes } from "node:crypto";
-import { type FSWatcher, existsSync, mkdirSync, readFileSync, watch } from "node:fs";
+import { type FSWatcher, mkdirSync, readFileSync, watch } from "node:fs";
 import { access, appendFile, lstat, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { Clock, Effect, Exit, FiberSet, Schedule, Scope } from "effect";
@@ -28,6 +28,7 @@ import type { JobEnd } from "../store/job-ends.ts";
 import { type JobRow, type Json, type ProcessRow, type Store } from "../store/store.ts";
 import { endGroup, groupAlive, pidAlive, signalGroup, stillOurs } from "../ops/group.ts";
 import type { Pressure, Why } from "./admit.ts";
+import { type Fence, fencedShell, jobFence } from "./linux-cgroup.ts";
 
 export { outputAt, tail };
 
@@ -68,77 +69,6 @@ export const WRAPPER = `/bin/sh -c "$1"; code=$?; printf '%s' "$code" > "$2.tmp"
 /// A word for sh, as it is.
 const quoted = (word: string) => `'${word.replace(/'/g, `'\\''`)}'`;
 
-/// What `stillfail-job` is, in each job's PATH: `stillfail-job notify <words>` (or the words on stdin) tells the agent;
-/// `stillfail-job screen <command>…` runs the command with the machine's screen (jobs/admit.ts: one task's at a time),
-/// asking for it again each second while another has it (/jobs/screen, `screenEndpoint`), and gives it back when the
-/// command ends; killed before it could, the station finds its shell gone. `stillfail-job show <command>…` puts up a
-/// window for a person and leaves it (a virtual machine, a simulator to look at): it waits as `screen` does, so the
-/// window does not come up under another task's work, then gives the screen back at once and runs the command,
-/// holding nothing however long it lasts. A job of a station from before it (no
-/// STILLFAIL_JOB_SCREEN) runs the command as it is; one whose station has not answered for a minute runs it, said.
-export const JOB_COMMAND = `#!/bin/sh
-# stillfail-job notify <words>: tells the agent that started this job (the words, or stdin's).
-# stillfail-job screen <command>...: runs the command with this machine's screen (windows, a simulator, screenshots),
-# one task's at a time: it waits while another task has it, and gives it back when the command ends. For work done in
-# minutes; a window kept up for a person is show's.
-# stillfail-job show <command>...: puts up a window for a person (a virtual machine, a simulator to look at) and leaves
-# it: waits for the screen to be free, then runs the command holding nothing.
-token=\${STILLFAIL_JOB_TOKEN:-}
-notify=\${STILLFAIL_JOB_NOTIFY:-}
-case "$1" in
-  notify)
-    shift
-    if [ "$#" -gt 0 ]; then printf '%s' "$*"; else cat; fi |
-      curl -fsS -X POST -H "Authorization: Bearer $token" -H "content-type: text/plain; charset=utf-8" --data-binary @- "$notify" >/dev/null
-    ;;
-  screen|show)
-    how=$1
-    shift
-    [ "$#" -gt 0 ] || { echo "usage: stillfail-job $how <command>..." >&2; exit 2; }
-    screen=\${STILLFAIL_JOB_SCREEN:-}
-    [ -n "$screen" ] || exec "$@"
-    # (the process the station looks at: under Git's sh on Windows, Windows' own)
-    pid=$$
-    [ -r /proc/$$/winpid ] && pid=$(cat /proc/$$/winpid)
-    ask() { curl -sS -X POST -H "Authorization: Bearer $token" --data-binary "$1 $pid" "$screen" 2>&1; }
-    told=0 unheard=0
-    while :; do
-      said=$(ask take)
-      case "$said" in
-        *'"yours"'*) break ;;
-        *'"waiting"'*)
-          unheard=0
-          # (who has it: said once, and again when it is someone else)
-          who=$(printf '%s' "$said" | sed -n 's/.*"who":"\\([^"]*\\)".*/\\1/p')
-          if [ "$told" != 1 ] || [ "$who" != "$was" ]; then
-            echo "stillfail-job $how: waiting for the screen (\${who:-another task has it})" >&2
-          fi
-          told=1 was=$who ;;
-        *'"error"'*) echo "stillfail-job screen: $said" >&2; exit 1 ;;
-        *)
-          # (the station not answering: restarting, or gone)
-          unheard=$((unheard + 1))
-          if [ "$unheard" -ge 60 ]; then
-            echo "stillfail-job screen: the station has not answered for a minute; running it without waiting for the screen" >&2
-            break
-          fi ;;
-      esac
-      sleep 1
-    done
-    give() { ask give >/dev/null; }
-    # (show: the screen free, the window put up holding nothing)
-    if [ "$how" = show ]; then give; exec "$@"; fi
-    trap 'give; exit 129' HUP
-    trap 'give; exit 130' INT
-    trap 'give; exit 143' TERM
-    "$@"
-    code=$?
-    give
-    exit "$code"
-    ;;
-  *) echo "usage: stillfail-job notify <words> | stillfail-job screen <command>... | stillfail-job show <command>..." >&2; exit 2 ;;
-esac
-`;
 export const JOB_COMMAND_NAME = "stillfail-job";
 
 /// Tells a session's agent something (the hub's notify).
@@ -173,6 +103,9 @@ export type JobsOptions = {
   jobsEnds?: (ids: readonly string[]) => Promise<Record<string, JobEnd>>;
   /// The station's home workspace (for resolving Git commit identity on home-workspace sessions whose row has no `ws`).
   homeWorkspace?: () => string | null;
+  /// How this machine's jobs are fenced in memory-capped cgroup scopes (linux-cgroup.ts `jobFence`, probed once); null:
+  /// not at all.
+  fence?: () => Promise<Fence | null>;
 };
 
 /// What the program knows the jobs' shell by (as it knows an actor by its session).
@@ -275,6 +208,7 @@ export class Jobs {
   readonly dir: string;
   private readonly data: string;
   private readonly homeWorkspace: () => string | null;
+  private readonly fence: () => Promise<Fence | null>;
   private notify: Notify;
   private link: Link;
   /// Where `stillfail-job notify` posts (the MCP endpoint's /jobs/notify).
@@ -318,15 +252,14 @@ export class Jobs {
     this.dir = dir;
     this.data = options.data;
     this.homeWorkspace = options.homeWorkspace ?? (() => null);
+    this.fence = options.fence ?? jobFence;
     for (const sub of ["logs", "bin", "exit"]) mkdirSync(join(dir, sub), { recursive: true }); // sync: once, as Jobs is made, before the station serves
-    // Runnable by name from any shell (on Windows from cmd or PowerShell, Codex's shell there, too).
-    const script = join(dir, "bin", JOB_COMMAND_NAME);
+    // `stillfail-job`, runnable by name from any shell or runtime (pion/cli: `notify`, `screen`, `show`; see
+    // notifyEndpoint and screenEndpoint): the station's `stillfail-cli`, installed in each job's PATH.
     try {
-      platform.makeCommand(script, JOB_COMMAND);
+      if (platform.installJobCommand(join(dir, "bin")) === null) log.warn("jobs", "no stillfail-cli: jobs have no stillfail-job");
     } catch (error) {
-      // The script is there for a POSIX shell; only another shell's way to it (no Git's sh on Windows) is missing.
-      if (!existsSync(script)) throw error; // sync: once, as Jobs is made, before the station serves
-      log.warn("jobs", "no stillfail-job for cmd and PowerShell", { error: String(error) });
+      log.warn("jobs", "could not install stillfail-job", { error: String(error) });
     }
     this.scope = Effect.runSync(Scope.make());
     const runtime = Scope.provide(FiberSet.makeRuntimePromise<never, void, never>(), this.scope);
@@ -567,6 +500,11 @@ export class Jobs {
     return join(this.dir, "exit", id);
   }
 
+  /// Where a fenced job's scope says it ran there (linux-cgroup.ts FENCE).
+  private scopeFile(id: string): string {
+    return join(this.dir, "exit", `${id}.scope`);
+  }
+
   /// Where the sandbox bridge says a job's connection to its sandbox was lost (agents/sandbox-bridge.mjs `lostFile`).
   private lostFile(id: string): string {
     return join(this.dir, "exit", `${id}.lost`);
@@ -640,7 +578,7 @@ export class Jobs {
     // main thread 4.5 s, 2026-11-18; one read each, `getJob`, ran 26 slow queries of up to 11 s in a row on 0.1.11116:
     // the jobs of COLLECT_BATCH_SIZE files are read at once, and the loop given back every COLLECT_YIELD_EVERY files)
     let since = 0;
-    const idOf = (name: string, sub: "logs" | "exit") => (sub === "logs" ? /^(.+?)\.log(\.1(\.tmp)?)?$/.exec(name)?.[1] : /^(.+?)(\.(lost|tmp))?$/.exec(name)?.[1]) ?? null;
+    const idOf = (name: string, sub: "logs" | "exit") => (sub === "logs" ? /^(.+?)\.log(\.1(\.tmp)?)?$/.exec(name)?.[1] : /^(.+?)(\.(lost|scope|tmp))?$/.exec(name)?.[1]) ?? null;
     const isUp = (id: string) => up.has(id) || this.running.has(id);
     for (const sub of ["logs", "exit"] as const) {
       const dir = join(this.dir, sub);
@@ -704,6 +642,7 @@ export class Jobs {
     await rm(exit, { force: true });
     await rm(`${exit}.tmp`, { force: true });
     await rm(this.lostFile(job.id), { force: true });
+    await rm(this.scopeFile(job.id), { force: true });
     // With the variables the station's owners set for what it starts for its agents (ops/agent-env.ts).
     const env: NodeJS.ProcessEnv = { ...platform.prependPath(startEnv(), join(this.dir, "bin")), ...extra };
     await applyJobGitIdentity(this.data, this.store, job.sessionKey, env, this.homeWorkspace());
@@ -731,7 +670,10 @@ export class Jobs {
     // Where `stillfail-job screen` asks for the screen: this machine's, which a sandbox's commands do not have (and
     // their processes are not this machine's to look at).
     else if (this.notifyUrl !== "") env.STILLFAIL_JOB_SCREEN = this.notifyUrl.replace(/\/notify$/, "/screen");
-    const child = startLasting(...niced(...shell), {
+    // On this machine (not a sandbox's), fenced in a memory-capped cgroup scope where the station can (linux-cgroup.ts).
+    const fence = job.sandbox === undefined ? await this.fence() : null;
+    const started = fence !== null ? fencedShell(shell, fence, this.scopeFile(job.id)) : shell;
+    const child = startLasting(...niced(...started), {
       cwd: job.cwd, env, stdio: "ignore",
     });
     child.on("error", () => {});
@@ -893,6 +835,7 @@ export class Jobs {
       if (file.startsWith(this.dir + sep)) await rm(file, { force: true });
       await rm(this.exitFile(id), { force: true });
       await rm(`${this.exitFile(id)}.tmp`, { force: true });
+      await rm(this.scopeFile(id), { force: true });
     }));
     return gone.map(([id]) => id);
   }

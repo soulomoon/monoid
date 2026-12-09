@@ -143,8 +143,13 @@ export class Attention implements Owner {
     const self = this;
     attend.inView = (shown) => {
       store.inView(shown);
+      core.meshNow()?.setBackground(!shown);
+      core.stations.onShown(shown);
       if (shown) core.views.checkMoments();
-      else core.data.shrinkMemory();
+      else {
+        core.tracer.flush();
+        core.data.shrinkMemory();
+      }
     };
     attend.onFocus = () => core.stations.focusMoved();
     core.stations.also.push({
@@ -189,12 +194,12 @@ export class Attention implements Owner {
       switch (c.kind) {
         case "focus":
           return Effect.sync(() => {
-            const chat = c.focus.chat;
+            const chat = c.focus.closed ? undefined : c.focus.chat;
             if (chat && chat.session !== null && chat.session !== "" && !chat.session.startsWith("new:")) {
               prefs.chatOpened(core.data, chat.station, chat.session);
               refs.opened(core.data, chat.station, chat.session);
             }
-            if (c.focus.newChat !== null && c.focus.newChat !== "") prefs.newChatOpened(core.data, c.focus.newChat);
+            if (!c.focus.closed && c.focus.newChat !== null && c.focus.newChat !== "") prefs.newChatOpened(core.data, c.focus.newChat);
             attend.focus(at[0], c.focus);
             // (what was typed written now, not a moment after its last change: the app leaving a chat or the front may
             // be gone before that moment)

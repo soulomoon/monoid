@@ -1,0 +1,210 @@
+// Rig bootstrap admission outbox recovery & `RIG_ADD_NEEDS_PIN` pin-less drop helpers
+// (1:1 with Node `station/src/rigs/carry.ts` & `station/src/rigs/module.ts:319-332`).
+import "base_codec"
+import "sqlite_ffi"
+import "station_rig"
+
+fn is_transient_rig_rpc_err(msg : String) -> Bool {
+  let lc = ascii_lower(msg)
+  lc.contains("timeout") ||
+  lc.contains("timed out") ||
+  lc.contains("connect") ||
+  lc.contains("closed") ||
+  lc.contains("eof") ||
+  lc.contains("reset") ||
+  lc.contains("unavailable") ||
+  lc.contains("no current admitted peer") ||
+  lc.contains("not reached") ||
+  lc.contains("stopping") ||
+  lc.contains("starting") ||
+  lc.contains("not given") ||
+  lc.contains("roster is not current") ||
+  lc.contains("unreachable") ||
+  lc.contains("dial") ||
+  lc.contains("bridge") ||
+  lc.contains("busy") ||
+  lc.contains("did not answer")
+}
+
+fn rig_outbox_queue(db : sqlite_ffi::Db, ws : String, rig : String, kind : String, body_json : String) -> Bool {
+  ensure_rig_outbox_schema(db)
+  if kind == "settings" || kind == "added" {
+    match db.prepare("DELETE FROM rig_outbox WHERE ws = ?1 AND rig = ?2 AND kind = ?3") {
+      Ok(del) => {
+        let _ = del.bind_text(1, ws)
+        let _ = del.bind_text(2, rig)
+        let _ = del.bind_text(3, kind)
+        let _ = del.step()
+        let _ = del.finalize()
+      }
+      Err(_) => ()
+    }
+  }
+  let ins = match db.prepare("INSERT INTO rig_outbox (ws, rig, kind, body) VALUES (?1, ?2, ?3, ?4)") {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let _ = ins.bind_text(1, ws)
+  let _ = ins.bind_text(2, rig)
+  let _ = ins.bind_text(3, kind)
+  let _ = ins.bind_text(4, body_json)
+  let ok = ins.step() == sqlite_ffi::SQLITE_DONE
+  ins.finalize()
+  ok
+}
+
+fn rig_outbox_delete(db : sqlite_ffi::Db, n : Int64) -> Unit {
+  match db.prepare("DELETE FROM rig_outbox WHERE n = ?1") {
+    Ok(s) => {
+      let _ = s.bind_int64(1, n)
+      let _ = s.step()
+      s.finalize()
+    }
+    Err(_) => ()
+  }
+}
+
+fn rig_outbox_has_added(db : sqlite_ffi::Db, ws : String, rig : String) -> Bool {
+  ensure_rig_outbox_schema(db)
+  let stmt = match db.prepare("SELECT 1 FROM rig_outbox WHERE ws = ?1 AND rig = ?2 AND kind = 'added' LIMIT 1") {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let _ = stmt.bind_text(1, ws)
+  let _ = stmt.bind_text(2, rig)
+  let has = stmt.step() == sqlite_ffi::SQLITE_ROW
+  stmt.finalize()
+  has
+}
+
+/// Returns the serialized `signed` JSON when an unpinned rig permanently refuses a pin-less `rig.added`
+/// with exact `RIG_ADD_NEEDS_PIN` (1:1 with Node `rigs/module.ts:323-328` `onRefused` guard).
+/// Never matches when `pin` is present, when `kind != "added"`, or on any other refusal message
+/// (e.g. rolling-upgrade refusals or chain-mismatch errors).
+fn extract_pinless_added_signed(kind : String, body_str : String, err_msg : String) -> Option[String] {
+  if kind != "added" || err_msg != station_rig::RIG_ADD_NEEDS_PIN { return None }
+  let parsed = match base_codec::json_parse(body_str) { Ok(v) => v; Err(_) => return None }
+  match base_codec::json_get(parsed, "pin") {
+    None | Some(Null) => ()
+    Some(_) => return None
+  }
+  match base_codec::json_get(parsed, "signed") {
+    Some(Null) | None => None
+    Some(s) => Some(base_codec::json_stringify(s))
+  }
+}
+
+fn drop_rig_add_if_matches_via_bridge(
+  bridge_opt : Option[Channel[RigHostOp]],
+  ws : String,
+  rig_id : String,
+  signed_json : String,
+) -> Result[Bool, String] {
+  let bridge = match bridge_opt {
+    Some(b) => b
+    None => return Err("rig host bridge not wired")
+  }
+  let reply : Channel[Result[Bool, String]] = Channel::new(1)
+  if !bridge.send(RigHostOp::DropRigAddIfMatches(ws, rig_id, signed_json, reply)) {
+    return Err("rig host bridge stopped")
+  }
+  reply.recv().unwrap_or(Err("rig host bridge stopped"))
+}
+
+fn on_rig_outbox_permanent_refusal_with(
+  ws : String,
+  rig_id : String,
+  kind : String,
+  body_str : String,
+  err_msg : String,
+  drop_fn : (String, String, String) -> Unit,
+) -> Unit {
+  match extract_pinless_added_signed(kind, body_str, err_msg) {
+    Some(signed_json) => drop_fn(ws, rig_id, signed_json)
+    None => ()
+  }
+}
+
+fn on_rig_outbox_permanent_refusal(
+  bridge_opt : Option[Channel[RigHostOp]],
+  ws : String,
+  rig_id : String,
+  kind : String,
+  body_str : String,
+  err_msg : String,
+) -> Unit {
+  on_rig_outbox_permanent_refusal_with(ws, rig_id, kind, body_str, err_msg, fn(w : String, r : String, s : String) -> Unit {
+    let _ = drop_rig_add_if_matches_via_bridge(bridge_opt, w, r, s)
+  })
+}
+
+fn handle_rig_outbox_enqueue_recovery_with(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  ws : String,
+  rig_id : String,
+  body_json : String,
+  dispatch_fn : (String, String, ImmArray[(Int64, String, String)], ImmArray[RigPendingGrant], Channel[RigHostOp]) -> Unit,
+  reply : Option[Channel[Result[Bool, String]]],
+) -> Unit {
+  if rig_outbox_has_added(store.db, ws, rig_id) {
+    match reply { Some(ch) => { let _ = ch.send(Ok(false)) }; None => () }
+    return
+  }
+  if !rig_outbox_queue(store.db, ws, rig_id, "added", body_json) {
+    match reply { Some(ch) => { let _ = ch.send(Err("failed to persist rig_outbox recovery item")) }; None => () }
+    return
+  }
+  dispatch_rig_outbox_async_with(store, rig_reqs, ws, rig_id, dispatch_fn)
+  match reply { Some(ch) => { let _ = ch.send(Ok(true)) }; None => () }
+}
+
+fn maybe_heal_missing_proof_on_heard(
+  store : DevicesStore,
+  outbox : RigOutboxState,
+  ws : String,
+  rig_id : String,
+  snap : base_codec::Json,
+) -> Unit {
+  let owner = match base_codec::json_get(snap, "rig") {
+    Some(r) => match base_codec::json_get(r, "proof") {
+      Some(Bool(true)) => return
+      _ => json_str_field(r, "owner")
+    }
+    None => return
+  }
+  if owner == "" { return }
+  let boot = json_str_field(snap, "boot")
+  let pk = ws + "\u{0}" + rig_id + "\u{0}" + boot
+  if outbox.proof_healed.contains(pk) { return }
+  outbox.proof_healed.set(pk, true)
+  if rig_outbox_has_added(store.db, ws, rig_id) { return }
+  match store.rig_host_bridge {
+    Some(b) => { let _ = b.send(RigHostOp::HealMissingProof(own_str(ws), own_str(rig_id), own_str(owner))) }
+    None => ()
+  }
+}
+
+pub fn DevicesService::enqueue_rig_add_recovery(
+  self : DevicesService,
+  workspace : String,
+  rig_id : String,
+  body_json : String,
+) -> Result[Bool, String] {
+  let reply : Channel[Result[Bool, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::RigOutboxEnqueueRecovery(workspace, rig_id, body_json, Some(reply))) {
+    return Err("devices actor stopped")
+  }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+/// Fire-and-forget variant used by off-bridge `HealMissingProof` tasks so the bridge/worker never blocks
+/// waiting on `DevicesActor` while `DevicesActor` may concurrently await a synchronous bridge RPC.
+pub fn DevicesService::enqueue_rig_add_recovery_async(
+  self : DevicesService,
+  workspace : String,
+  rig_id : String,
+  body_json : String,
+) -> Unit {
+  let _ = self.mailbox.send(DeviceCommand::RigOutboxEnqueueRecovery(workspace, rig_id, body_json, None))
+}

@@ -1,0 +1,214 @@
+///| `turn_account_route`: which account the next turn of a session on a fixed station runs on.
+///|
+///| The station must be in the world and not offline (`STATION_NOT_FOUND`, `TARGET_OFFLINE`: reject). The rule's
+///| tiers are tried in order, each one only where the station is in one of its pools (`STATION_NOT_IN_POOL`) and,
+///| when it sleeps, only where the tier wakes it (`TARGET_SLEEPING`). On an ordinary turn (`reason` "normal") a tier
+///| first asks whether the current account may keep the session there, by every check a fresh pick makes in that
+///| tier (its metered rule, its constraints, account and pair checks, a plugin's filter asked of it alone), its global session cap
+///| exceeded only past it (the session is one of the account's), and a quota that could not be read
+///| (`quotaUnavailable`) or a crowded short window (>= 80% used) moving it only when `accountResilience` says so:
+///| moving a running session costs its cache and has kicked sessions on a passing blip. If it may, it stays
+///| (`keptCurrent: true`); if not, the tier picks another account (never the current one), else spills to the next
+///| tier by `spilloverOn`, where the current account is asked again, so a fresh pick and a kept session agree on
+///| every tier. A turn asking to move (`auth_fail`, `rate_limit`, `cap_full`, `repick`) never keeps it. Accounts
+///| paid for already come before metered ones, metered ones by `priority`, the rest by score (the top `topK`, 3 by
+///| default); a sleeping station picked is `wakeup`.
+
+import "form"
+
+fn Ctx::find_target(self : Ctx, id : String) -> Option[Target] {
+  let mut i = 0
+  while i < self.targets.length() {
+    if self.targets[i].id == id {
+      return Some(self.targets[i])
+    }
+    i = i + 1
+  }
+  None
+}
+
+///| Why the current account must not keep the session in this tier, or `("", "")` when it may.
+fn Ctx::keep_blocker(self : Ctx, station : Target, a : Account, tier : Tier, tols : Array[Toleration], cs : Array[(String, Program)]) -> (String, String) {
+  if self.req.runtime != "" && a.runtime != self.req.runtime {
+    return ("RUNTIME_MISMATCH", a.id + " runs " + a.runtime)
+  }
+  // (an account that may no longer run here at all is moved off for that, never for its health elsewhere)
+  let (code, detail) = self.scope_blocker(station, a)
+  if code != "" {
+    return (code, detail)
+  }
+  let (code, detail) = self.account_blocker(a, tier, tols, false)
+  if code != "" {
+    return (code, detail)
+  }
+  let (code, detail) = self.pair_blocker(station, a, tier, cs)
+  if code != "" {
+    return (code, detail)
+  }
+  let r = self.policy.resilience
+  if a.quota_unavailable && !r.never_move_quota_unavailable {
+    return ("QUOTA_UNAVAILABLE", a.id + "'s quota could not be read")
+  }
+  if a.short_pct >= crowded_percent && !r.never_move_crowded {
+    return ("SHORT_WINDOW_CROWDED", a.id + "'s short window is crowded")
+  }
+  ("", "")
+}
+
+///| The pool of the tier's branches the station is in, if any.
+fn Ctx::station_branch(self : Ctx, tier : Tier, station : Target) -> Option[String] {
+  let pools = self.branches(tier)
+  let mut i = 0
+  while i < pools.length() {
+    if self.in_pool(pools[i], station) {
+      return Some(pools[i])
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn Ctx::route(self : Ctx, rule : Rule, fair : Fair) -> form::Json {
+  let station = match self.find_target(self.req.station_id) {
+    Some(t) => t
+    None => {
+      self.refuse(self.req.station_id, "", "station", "STATION_NOT_FOUND", "the session's station '" + self.req.station_id +
+        "' is not in the world")
+      return self.result(rule.id, "reject", None, false, [], [], form::Json::Str("station_not_found"), fair.trace)
+    }
+  }
+  if station.wake == "offline" {
+    self.refuse(station.id, "", "station", "TARGET_OFFLINE", wake_text(station))
+    return self.result(rule.id, "reject", None, false, [], [], form::Json::Str("offline"), fair.trace)
+  }
+  let scorers = rule_scorers(rule, self.req)
+  let tols = self.tolerations_for(rule)
+  let mut current : Option[Account] = None
+  let mut i = 0
+  while i < self.accounts.length() {
+    if self.accounts[i].id == self.req.current_account {
+      current = Some(self.accounts[i])
+    }
+    i = i + 1
+  }
+  let keeping = self.req.reason == "normal"
+  if !keeping {
+    match current {
+      Some(a) => self.refuse(station.id, a.id, "keep-current", "MOVE_REQUESTED", "the turn asked to move: " + self.req.reason)
+      None => ()
+    }
+  }
+  let mut last_reason = "no_candidate"
+  let mut ti = 0
+  while ti < rule.tiers.length() {
+    let tier = rule.tiers[ti]
+    self.reset_spill()
+    let branch = self.station_branch(tier, station)
+    match branch {
+      None => self.refuse(station.id, "", tier.name, "STATION_NOT_IN_POOL", station.id + " is in none of the tier's pools")
+      Some(pool) =>
+      if station.wake == "sleeping" && !tier.allow_sleeping {
+        self.refuse(station.id, "", tier.name, "TARGET_SLEEPING", wake_text(station))
+      } else {
+        let cs = compile_constraints(tier)
+        match (current, keeping) {
+          (Some(a), true) => {
+            let (code, detail) = self.keep_blocker(station, a, tier, tols, cs)
+            if code == "" && self.hook_kept(tier, [(station, Some(a))]).length() == 1 {
+              let c = self.hook_scores(tier, [self.score(station, Some(a), tier, scorers, tols, 0.0)])[0]
+              self.trace_tier(tier, pool, "matched", "")
+              self.skip_rest(rule, ti)
+              return self.result(rule.id, admit_action(c), Some(c), true, [c], [c], form::Json::Null, fair.trace)
+            }
+            if code != "" {
+              self.refuse(station.id, a.id, tier.name, code, detail)
+            }
+          }
+          _ => ()
+        }
+        let picks = self.route_tier(station, tier, tols, scorers, cs, ordered=rule.strict_scorer_order)
+        if picks.length() > 0 {
+          self.trace_tier(tier, pool, "matched", "")
+          self.skip_rest(rule, ti)
+          return self.result(rule.id, admit_action(picks[0]), Some(picks[0]), false, picks, picks, form::Json::Null, fair.trace)
+        }
+      }
+    }
+    last_reason = self.spill_reason()
+    self.trace_tier(
+      tier,
+      match branch {
+        Some(p) => p
+        None => ""
+      },
+      "spilled",
+      last_reason,
+    )
+    if !spills(rule, last_reason) {
+      self.skip_rest(rule, ti)
+      break
+    }
+    ti = ti + 1
+  }
+  self.result(rule.id, "reject", None, false, [], [], form::Json::Str(last_reason), fair.trace)
+}
+
+///| One tier's picks for the station: every account but the current one that passes its checks, metered ones only
+///| when none paid for already can run, ranked with metered priority strict.
+fn Ctx::route_tier(self : Ctx, station : Target, tier : Tier, tols : Array[Toleration], scorers : Array[Scorer], cs : Array[(String, Program)], ordered : Bool = false) -> Array[Candidate] {
+  let pairs : Array[(Target, Option[Account])] = []
+  let mut i = 0
+  while i < self.accounts.length() {
+    let a = self.accounts[i]
+    // (another station's host-only account is never this station's to judge; any other is, its own refusal feeding
+    // the spillover reason only where it may run here at all)
+    if (!host_only(a) || a.host == station.id) && a.id != self.req.current_account {
+      let counts = self.scope_blocker(station, a).0 == ""
+      if self.account_ok(a, tier, tols, counts) && self.pair_ok(station, a, tier, cs) {
+        pairs.push((station, Some(a)))
+      }
+    }
+    i = i + 1
+  }
+  let kept = self.hook_kept(tier, pairs)
+  let scored : Array[Candidate] = []
+  i = 0
+  while i < kept.length() {
+    let (t, a) = kept[i]
+    scored.push(self.score(t, a, tier, scorers, tols, 0.0))
+    i = i + 1
+  }
+  let ok = self.hook_scores(tier, scored)
+  let mut paid = false
+  i = 0
+  while i < ok.length() {
+    match ok[i].account {
+      Some(a) => if a.billing != "metered" { paid = true }
+      None => ()
+    }
+    i = i + 1
+  }
+  let picks : Array[Candidate] = []
+  i = 0
+  while i < ok.length() {
+    let metered = match ok[i].account {
+      Some(a) => a.billing == "metered"
+      None => false
+    }
+    if paid && metered {
+      self.refuse(station.id, account_id_text(ok[i].account), tier.name, "PREPAID_AVAILABLE",
+        "a prepaid or local account can run")
+    } else {
+      picks.push(ok[i])
+    }
+    i = i + 1
+  }
+  keep_best(picks, self.keep_most(), true, ordered=ordered)
+}
+
+fn account_id_text(a : Option[Account]) -> String {
+  match a {
+    Some(x) => x.id
+    None => ""
+  }
+}

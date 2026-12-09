@@ -1,0 +1,215 @@
+import "base_codec"
+import "station_mesh"
+
+// Verifies the cross-runtime stream isolation, multicast coalescing, and per-stream
+// ordering invariants of `served-programs.test.ts:186-239` on Pion's production
+// `Plane::hub_many` + `Plane::stream_more` across 4 concurrent streams.
+
+fn sp_decode_out(out : HubOut) -> station_mesh::HubFrame {
+  match out {
+    HubBinary(raw) => match station_mesh::hub_frame_decode(raw) {
+      Ok(f) => f
+      Err(e) => panic("hub_frame_decode failed: " + e)
+    }
+    _ => panic("expected HubBinary frame")
+  }
+}
+
+test "parity(served-programs): 4 concurrent Hub SSE streams coalesce A/B targets and preserve stream 10 C + done order" {
+  let p = hub_test_plane()
+  let ids : Array[Int64] = [10L, 11L, 12L, 13L]
+  for id in ids {
+    let st = hub_test_member(p, id, 200L, "GET", priority = station_mesh::HUB_SSE)
+    p.hub_result(st, 200, "text/event-stream", "", false, true)
+  }
+  let base = p.hub.outbox.length()
+
+  // Coalesced multicast pieces across (10, 12) and (11, 13), followed by C and done on stream 10.
+  p.hub_many("-10,-12", "A")
+  p.hub_many("-11,-13", "B")
+  p.stream_more(-10L, "C", false)
+  p.stream_more(-10L, "", true)
+
+  debug_assert(p.hub.outbox.length() == base + 4, "expected 4 outbox entries, got " + (p.hub.outbox.length() - base).to_string())
+
+  // 1. Mdata("A") -> [10, 12]
+  let f0 = sp_decode_out(p.hub.outbox[base])
+  match f0.payload {
+    Mdata(targets, bytes) => {
+      debug_assert(targets.length() == 2 && targets[0] == 10L && targets[1] == 12L, "piece A targets [10, 12]")
+      debug_assert(bytes.to_string() == "A", "piece A payload")
+    }
+    _ => debug_assert(false, "expected Mdata for piece A")
+  }
+
+  // 2. Mdata("B") -> [11, 13]
+  let f1 = sp_decode_out(p.hub.outbox[base + 1])
+  match f1.payload {
+    Mdata(targets, bytes) => {
+      debug_assert(targets.length() == 2 && targets[0] == 11L && targets[1] == 13L, "piece B targets [11, 13]")
+      debug_assert(bytes.to_string() == "B", "piece B payload")
+    }
+    _ => debug_assert(false, "expected Mdata for piece B")
+  }
+
+  // 3. Single-stream chunk "C" on stream 10 (not FIN)
+  let f2 = sp_decode_out(p.hub.outbox[base + 2])
+  debug_assert(f2.id == 10L, "chunk C belongs to stream 10")
+  debug_assert((f2.flags & station_mesh::HUB_FIN) == 0, "chunk C must not set FIN")
+  match f2.payload {
+    Data(b) => debug_assert(b.to_string() == "C", "chunk C payload")
+    _ => debug_assert(false, "expected Data frame for C")
+  }
+
+  // 4. Stream 10 FIN frame; streams 11, 12, 13 stay open and isolated.
+  let f3 = sp_decode_out(p.hub.outbox[base + 3])
+  debug_assert(f3.id == 10L && (f3.flags & station_mesh::HUB_FIN) != 0, "done frame closes stream 10")
+
+  debug_assert(!p.hub.streams.contains(10L), "stream 10 removed after FIN")
+  debug_assert(p.hub.streams.contains(11L) && !p.hub.streams[11L].sent_fin, "stream 11 remains open")
+  debug_assert(p.hub.streams.contains(12L) && !p.hub.streams[12L].sent_fin, "stream 12 remains open")
+  debug_assert(p.hub.streams.contains(13L) && !p.hub.streams[13L].sent_fin, "stream 13 remains open")
+
+  // Pruning closed stream 10 narrows Mdata([10, 12], "A") into unicast Data("A") for stream 12 and keeps Mdata("B") intact.
+  p.hub_prune(10L)
+  let mut saw_a_for_12 = false
+  let mut saw_b_for_11_13 = false
+  for i in p.hub.out_at..<p.hub.outbox.length() {
+    match p.hub.outbox[i] {
+      HubBinary(raw) => match station_mesh::hub_frame_decode(raw) {
+        Ok(frame) => match frame.payload {
+          Data(bytes) if frame.id == 12L && bytes.to_string() == "A" => saw_a_for_12 = true
+          Mdata(targets, bytes) => {
+            if bytes.to_string() == "B" {
+              debug_assert(targets.length() == 2 && targets[0] == 11L && targets[1] == 13L, "multicast B unaffected by stream 10 prune")
+              saw_b_for_11_13 = true
+            }
+          }
+          _ => ()
+        }
+        Err(_) => ()
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_a_for_12 && saw_b_for_11_13, "both multicast chunks preserved for surviving streams")
+}
+
+test "parity(served-programs): 4 concurrent direct MemberStreams isolate A/B fan-out and preserve stream 10 C + end order" {
+  let p = stream_test_plane("/direct-served-unit", "", false)
+  let ids : Array[Int64] = [10L, 11L, 12L, 13L]
+  for id in ids {
+    // writing=true holds pushes in st.queue so we can inspect exact per-stream byte order without shell I/O.
+    p.members.streams.set(id, MemberStream::{
+      conn: 1L, sid: id, key: "v:" + id.to_string(),
+      queue: [], queued: 0, writing: true, ending: false, want: false,
+      zstd_opening: false, zstd_id: -1L, zstd_pushing: false, zstd_finished: false,
+      zstd_head: None, raw_queue: [], raw_queued: 0,
+    })
+  }
+
+  p.hub_many("10,12", "A")
+  p.hub_many("11,13", "B")
+  p.stream_more(10L, "C", false)
+  p.stream_more(10L, "", true)
+
+  let s10 = p.members.streams[10L]
+  let s11 = p.members.streams[11L]
+  let s12 = p.members.streams[12L]
+  let s13 = p.members.streams[13L]
+
+  debug_assert(s10.queue.length() == 2 && s10.queue[0].to_string() == "A" && s10.queue[1].to_string() == "C" && s10.ending, "stream 10 received A then C then end")
+  debug_assert(s11.queue.length() == 1 && s11.queue[0].to_string() == "B" && !s11.ending, "stream 11 received only B and stays open")
+  debug_assert(s12.queue.length() == 1 && s12.queue[0].to_string() == "A" && !s12.ending, "stream 12 received only A and stays open")
+  debug_assert(s13.queue.length() == 1 && s13.queue[0].to_string() == "B" && !s13.ending, "stream 13 received only B and stays open")
+}
+
+test "parity(served-programs): OnceBook isolates concurrent keyed claims, settles waiters per slot, and releases abandoned claims" {
+  let book = OnceBook::new()
+  let inbox = PlaneInbox::new()
+  let viewer = Viewer::{
+    sub: "u1",
+    email: "ada@example.com",
+    name: "Ada",
+    role: "member",
+    workspace: "w1",
+    home: true,
+    device: "dev-1",
+    lock_base: None,
+    lock_proof: None,
+  }
+  let mk = fn(path : String, key : String, token : Int64) -> MemberAsk {
+    MemberAsk::new(viewer, "POST", path, "{\"idempotency-key\":\"" + key + "\"}", "{}", token, inbox)
+  }
+
+  let drain_told = fn() -> Array[(Int64, Int, String, String)] {
+    let out : Array[(Int64, Int, String, String)] = []
+    while true {
+      match inbox.input.try_recv() {
+        Ok(Some(PlaneMessage::Told(tok, st, kind, body))) => out.push((tok, st, kind, body))
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+    out
+  }
+
+  // Two independent claims (/a key k-a, /b key k-b) plus one concurrent waiter for /a.
+  let claim_a = match book.take(mk("/a", "k-a", 10L), "/a") { Some(a) => a; None => panic("claim_a must be admitted") }
+  let claim_b = match book.take(mk("/b", "k-b", 20L), "/b") { Some(b) => b; None => panic("claim_b must be admitted") }
+  debug_assert(book.take(mk("/a", "k-a", 11L), "/a") is None, "waiter on /a waits while in-flight")
+  debug_assert(drain_told().length() == 0, "waiting request must not receive a premature reply")
+
+  // Settling /a answers both token 10 and waiter 11, leaving /b untouched.
+  claim_a.answer(200, "application/json", "{\"ok\":\"a\"}")
+  let settled_a = drain_told()
+  let mut got_a_10 = false
+  let mut got_a_11 = false
+  for msg in settled_a {
+    if msg.0 == 10L && msg.1 == 200 && msg.2 == "application/json" && msg.3 == "{\"ok\":\"a\"}" { got_a_10 = true }
+    if msg.0 == 11L && msg.1 == 200 && msg.2 == "application/json" && msg.3 == "{\"ok\":\"a\"}" { got_a_11 = true }
+  }
+  debug_assert(settled_a.length() == 2 && got_a_10 && got_a_11, "both original /a and its waiter settled with 200")
+
+  // /b fails mid-flight with 500 -> waiter 21 receives 500, slot is released uncached, and a fresh /b claim is admitted.
+  debug_assert(book.take(mk("/b", "k-b", 21L), "/b") is None, "waiter on /b waits while /b in-flight")
+  debug_assert(drain_told().length() == 0, "/b waiter stays queued until /b settles")
+  claim_b.answer(500, "application/json", "{\"error\":\"mid-flight\"}")
+  let settled_b = drain_told()
+  let mut got_b_20 = false
+  let mut got_b_21 = false
+  for msg in settled_b {
+    if msg.0 == 20L && msg.1 == 500 && msg.3 == "{\"error\":\"mid-flight\"}" { got_b_20 = true }
+    if msg.0 == 21L && msg.1 == 500 && msg.3 == "{\"error\":\"mid-flight\"}" { got_b_21 = true }
+  }
+  debug_assert(settled_b.length() == 2 && got_b_20 && got_b_21, "500 settles /b and waiter without caching")
+
+  // Public streaming entry (`MemberAsk::stream`) releases its OnceBook slot uncached.
+  let claim_c = match book.take(mk("/c", "k-c", 30L), "/c") { Some(c) => c; None => panic("claim_c must be admitted") }
+  debug_assert(claim_c.stream(200, [("content-type", "text/event-stream")], "data: ok\n\n"), "stream starts on /c")
+  let _ = drain_told()
+  let claim_c2 = match book.take(mk("/c", "k-c", 31L), "/c") { Some(c) => c; None => panic("streamed /c slot must be released") }
+  claim_c2.answer(200, "application/json", "{\"ok\":\"c2\"}")
+  let _ = drain_told()
+
+  // After /b's 500 release, a new /b claim is admitted fresh, while /a replays its exact kept 200 to token 12.
+  let claim_b2 = match book.take(mk("/b", "k-b", 22L), "/b") { Some(b) => b; None => panic("released /b must be re-admitted") }
+  debug_assert(book.take(mk("/a", "k-a", 12L), "/a") is None, "/a stays kept after /b release")
+  let replay_a = drain_told()
+  debug_assert(
+    replay_a.length() == 1 && replay_a[0].0 == 12L && replay_a[0].1 == 200 && replay_a[0].2 == "application/json" && replay_a[0].3 == "{\"ok\":\"a\"}",
+    "/a cached replay delivered exact token 12, status 200, and body",
+  )
+
+  // Settling detached_once after connection close caches and replays exact token 23, status 200, and body.
+  let det = match claim_b2.detached_once() { Some(d) => d; None => panic("detached_once for /b2") }
+  det.answer(200, "application/json", "{\"ok\":\"b2\"}")
+  let settled_b2 = drain_told()
+  debug_assert(settled_b2.length() == 1 && settled_b2[0].0 == 22L && settled_b2[0].1 == 200 && settled_b2[0].3 == "{\"ok\":\"b2\"}", "detached_once settled token 22")
+  debug_assert(book.take(mk("/b", "k-b", 23L), "/b") is None, "/b2 settled via detached_once replays")
+  let replay_b2 = drain_told()
+  debug_assert(
+    replay_b2.length() == 1 && replay_b2[0].0 == 23L && replay_b2[0].1 == 200 && replay_b2[0].2 == "application/json" && replay_b2[0].3 == "{\"ok\":\"b2\"}",
+    "/b2 cached replay delivered exact token 23, status 200, and body",
+  )
+}

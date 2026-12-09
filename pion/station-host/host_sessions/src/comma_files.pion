@@ -503,7 +503,28 @@ fn handle_comma_router_read_file(
   })
 }
 
+fn peer_outflow_read_guarded(
+  peer : String,
+  workspace : String,
+  get_home : () -> String,
+  get_version : () -> Int64,
+  check_member : (String, String) -> Result[Unit, String],
+  run_read : () -> Result[String, String],
+) -> Result[String, String] {
+  let home_before = get_home()
+  let ver_before = get_version()
+  check_member(peer, workspace)?
+  let body = run_read()?
+  if get_version() != ver_before || get_home() != home_before {
+    return Err("workspace changed")
+  }
+  check_member(peer, workspace)?
+  Ok(body)
+}
+
 // Inbound peer handler for `outflow.read` (`op == "outflowMessages"`) in `remote.pion`.
+// Delegates to `readops_usage::outflow_messages` so legacy callers (omitting `messagesOnly`) retain edits and omit
+// `messagesOnly: true` while newer callers (`messagesOnly: true`) get indexed message+letter pages.
 fn handle_peer_outflow_read(
   db : sql_db::Db,
   data : String,
@@ -513,66 +534,37 @@ fn handle_peer_outflow_read(
   let op = field(request, "op")
   if op != "outflowMessages" { return Err("no such read") }
   if workspace.trim() == "" { return Err("which workspace is not known") }
-  let args = match base_codec::json_get(request, "args") { Some(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_obj([]) }
-  let tid = match base_codec::json_get(args, "thread") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
-  let after = match base_codec::json_get(args, "after") { Some(Num(d, _)) if d >= 0.0 => d.to_int64(); _ => 0L }
-  let limit_raw = match base_codec::json_get(args, "limit") { Some(Num(d, _)) if d >= 1.0 => d.to_int(); _ => 100 }
-  let limit = if limit_raw > 500 { 500 } else { limit_raw }
-  let home_ws = home_ws_from_disk(data)
-  let th_ok = match db.first(
-    "SELECT t.id, t.title FROM threads t JOIN sessions s ON s.key=t.home WHERE t.id=?1 AND COALESCE(s.ws,?2)=?3 AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",
-    [sql_db::int64_to_json(tid), base_codec::json_str(home_ws), base_codec::json_str(workspace)],
+  let args_fs : Array[(String, base_codec::Json)] = match base_codec::json_get(request, "args") {
+    Some(Obj(fs)) => {
+      let copy : Array[(String, base_codec::Json)] = []
+      for f in fs { copy.push(f) }
+      copy
+    }
+    _ => []
+  }
+  let tid = match base_codec::json_get(base_codec::json_obj(args_fs), "thread") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let hidden = match db.first(
+    "SELECT 1 AS x FROM threads WHERE id = ?1 AND COALESCE(hidden_by, '') = 'manual' LIMIT 1",
+    [sql_db::int64_to_json(tid)],
   ) {
-    Ok(Some(r)) => Some(r)
-    Ok(None) => None
+    Ok(Some(_)) => true
+    Ok(None) => false
     Err(e) => return Err(e.message)
   }
-  if th_ok.is_none() {
+  if hidden {
     return Ok((base_codec::json_obj([]), Some("null".to_bytes())))
   }
-  let rows = match db.all(
-    "SELECT n, author_kind, author, text, quotes, at, card, options, attachments FROM entries WHERE thread=?1 AND kind='message' AND n>?2 ORDER BY n ASC LIMIT ?3",
-    [sql_db::int64_to_json(tid), sql_db::int64_to_json(after), base_codec::json_int(limit + 1)],
-  ) {
-    Ok(xs) => xs
-    Err(e) => return Err(e.message)
+  let home_ws = home_ws_from_disk(data)
+  let ws_obj = base_codec::json_obj([
+    ("workspace", base_codec::json_str(workspace)),
+    ("home", base_codec::json_bool(home_ws != "" && workspace == home_ws)),
+  ])
+  base_codec::json_obj_set(args_fs, "ws", ws_obj)
+  let client = builders_core::ShellClient::new()
+  match readops_usage::outflow_messages(db, client, data, "/", base_codec::json_obj(args_fs)) {
+    Ok(j) => Ok((base_codec::json_obj([]), Some(base_codec::json_stringify(j).to_bytes())))
+    Err(e) => Err(read_err(e))
   }
-  let more = rows.length() > limit
-  let take = if more { limit } else { rows.length() }
-  let last_n = match db.first("SELECT COALESCE(MAX(n), 0) AS last_n FROM entries WHERE thread=?1", [sql_db::int64_to_json(tid)]) {
-    Ok(Some(r)) => match sql_db::row_val(r, "last_n") { Num(d, _) => d.to_int64(); _ => 0L }
-    _ => 0L
-  }
-  let msgs : Array[base_codec::Json] = []
-  for i in 0..<take {
-    let r = rows[i]
-    let n = match sql_db::row_val(r, "n") { Num(d, _) => d.to_int64(); _ => 0L }
-    let at_val = match sql_db::row_val(r, "at") { Num(d, _) => d.to_int64(); _ => 0L }
-    let mf : Array[(String, base_codec::Json)] = [
-      ("n", base_codec::json_num(n.to_double())),
-      ("kind", base_codec::json_str("message")),
-      ("authorKind", base_codec::json_str(text_column(r, "author_kind"))),
-      ("author", base_codec::json_str(text_column(r, "author"))),
-      ("text", readops_usage::outflow_text(base_codec::json_str(text_column(r, "text")), sql_db::row_val(r, "quotes"))),
-      ("at", base_codec::json_num(at_val.to_double())),
-    ]
-    match comma_project_card(db, tid, n, sql_db::row_val(r, "card"), sql_db::row_val(r, "options")) {
-      Some(c) => mf.push(("card", c))
-      None => ()
-    }
-    match comma_outflow_files(sql_db::row_val(r, "attachments")) {
-      Some(fs) => mf.push(("files", fs))
-      None => ()
-    }
-    msgs.push(base_codec::json_obj(mf))
-  }
-  let body = base_codec::json_stringify(base_codec::json_obj([
-    ("messages", base_codec::json_arr(msgs)),
-    ("last", base_codec::json_num(last_n.to_double())),
-    ("more", base_codec::json_bool(more)),
-    ("messagesOnly", base_codec::json_bool(true)),
-  ]))
-  Ok((base_codec::json_obj([]), Some(body.to_bytes())))
 }
 
 // Inbound peer handler for `comma.read_file` in `remote.pion`.

@@ -1,0 +1,227 @@
+// Real-process closed-loop E2E suite for managed model-server lifecycle driven through the real
+// production `host_sessions::run` top-level entry point (`HubTestRig::start_in_dir`) with real
+// `stillfail-runner` and a fake `llama-server` executable on PATH:
+//   1) `POST /profiles/lc/check` (`byPerson=true`) starts real `stillfail-runner` + fake `llama-server`,
+//      verifies `model-runner-ports.json` was written BEFORE spawn, `/health` returns 200 OK, and
+//      `/v1/models` returns `llama-local-1`.
+//   2) `rig1.stop_keep_dir()` (handover detach) leaves the running model server alive & healthy.
+//   3) `rig2 = HubTestRig::start_in_dir(...)` adopts the surviving runner via `take_up()` with ZERO
+//      duplicate spawns, and `POST /profiles/lc/check` succeeds on the exact same port & runner PGID.
+//   4) Cleans up the detached server process group so zero orphans remain.
+
+import "base_codec"
+import "host_connects"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn msl_rm_tree(path : String) -> Unit {
+  match station_sys::read_dir(path) {
+    Some(names) => {
+      for n in names { msl_rm_tree(path + "/" + n) }
+      let _ = station_sys::rmdir(path)
+    }
+    None => { let _ = station_sys::unlink(path) }
+  }
+}
+
+fn msl_cleanup_runners(data : String) -> Unit {
+  let rdir = data + "/run/model-runners"
+  for name in station_sys::read_dir(rdir).unwrap_or([]) {
+    if !name.ends_with(".json") { continue }
+    match station_sys::read_file_strict(rdir + "/" + name) {
+      Ok(bs) => match base_codec::json_parse(bs.to_string()) {
+        Ok(j) => {
+          let pgid = match base_codec::json_get(j, "pgid") { Some(Num(d, _)) => d.to_int(); _ => 0 }
+          let rpid = match base_codec::json_get(j, "runnerPid") { Some(Num(d, _)) => d.to_int(); _ => 0 }
+          if pgid > 1 {
+            let _ = station_sys::proc_kill(pgid, station_sys::SIG_TERM, true)
+            let _ = station_sys::proc_kill(pgid, station_sys::SIG_KILL, true)
+          }
+          if rpid > 1 {
+            let _ = station_sys::proc_kill(rpid, station_sys::SIG_TERM, false)
+            let _ = station_sys::proc_kill(rpid, station_sys::SIG_KILL, false)
+          }
+        }
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+}
+
+fn msl_read_live_runners(data : String) -> Array[(String, Int, Int)] {
+  let out : Array[(String, Int, Int)] = []
+  let rdir = data + "/run/model-runners"
+  for name in station_sys::read_dir(rdir).unwrap_or([]) {
+    if !name.ends_with(".json") { continue }
+    match station_sys::read_file_strict(rdir + "/" + name) {
+      Ok(bs) => match base_codec::json_parse(bs.to_string()) {
+        Ok(j) => {
+          let id = match base_codec::json_get(j, "id") { Some(Str(s)) => s; _ => "" }
+          let pgid = match base_codec::json_get(j, "pgid") { Some(Num(d, _)) => d.to_int(); _ => 0 }
+          let rpid = match base_codec::json_get(j, "runnerPid") { Some(Num(d, _)) => d.to_int(); _ => 0 }
+          if id != "" && pgid > 1 && !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pgid, station_sys::SIG_PROBE, true)) {
+            out.push((id, pgid, rpid))
+          }
+        }
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+  out
+}
+
+fn msl_read_port_for(data : String, runner_id : String) -> Int {
+  match station_sys::read_file_strict(data + "/run/model-runner-ports.json") {
+    Ok(bs) => match base_codec::json_parse(bs.to_string()) {
+      Ok(j) => match base_codec::json_get(j, runner_id) { Some(Num(d, _)) => d.to_int(); _ => 0 }
+      Err(_) => 0
+    }
+    Err(_) => 0
+  }
+}
+
+fn suite_model_server_live_e2e(w : World) -> Unit {
+  if station_sys::os_name() == "win32" { return }
+  let runner_env = env_get(w, "STILLFAIL_RUNNER").unwrap_or("")
+  rig_assert(runner_env != "" && station_sys::stat_raw(runner_env).is_some(), "STILLFAIL_RUNNER must exist for model-server-live-e2e")
+
+  let suffix = station_sys::random_hex(4).unwrap_or("0000")
+  // Keep data path short (< 40 bytes) so runner Unix socket paths stay < 60 bytes on macOS/Linux.
+  let root = "/tmp/ms-rig-" + suffix
+  let bin_dir = root + "/bin"
+  let data = root + "/d"
+  rig_assert(station_sys::mkdir_p(bin_dir) && station_sys::mkdir_p(data + "/homes/lc") && station_sys::mkdir_p(data + "/run") && station_sys::mkdir_p(data + "/mesh"), "mkdir temp dirs")
+
+  let script = "#!/usr/bin/env python3\n" +
+  "import http.server, json, os, signal, sys\n" +
+  "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n" +
+  "port = 0\n" +
+  "for i, a in enumerate(sys.argv):\n" +
+  "  if a == '--port' and i + 1 < len(sys.argv):\n" +
+  "    port = int(sys.argv[i + 1])\n" +
+  "ports_file = '" + data + "/run/model-runner-ports.json'\n" +
+  "ok = False\n" +
+  "if os.path.exists(ports_file):\n" +
+  "  try:\n" +
+  "    d = json.load(open(ports_file))\n" +
+  "    ok = port in d.values()\n" +
+  "  except Exception:\n" +
+  "    ok = False\n" +
+  "open('" + data + "/precheck.txt', 'w').write('ok' if ok else 'missing')\n" +
+  "class H(http.server.BaseHTTPRequestHandler):\n" +
+  "  def do_GET(self):\n" +
+  "    open('" + data + "/req.log', 'a').write('GET ' + self.path + '\\n')\n" +
+  "    if self.path == '/health':\n" +
+  "      body = b'{\"status\":\"ok\"}'\n" +
+  "      self.send_response(200)\n" +
+  "      self.send_header('Content-Type', 'application/json')\n" +
+  "      self.send_header('Content-Length', str(len(body)))\n" +
+  "      self.send_header('Connection', 'close')\n" +
+  "      self.end_headers()\n" +
+  "      self.wfile.write(body)\n" +
+  "    elif self.path == '/v1/models':\n" +
+  "      body = b'{\"data\":[{\"id\":\"llama-local-1\"}]}'\n" +
+  "      self.send_response(200)\n" +
+  "      self.send_header('Content-Type', 'application/json')\n" +
+  "      self.send_header('Content-Length', str(len(body)))\n" +
+  "      self.send_header('Connection', 'close')\n" +
+  "      self.end_headers()\n" +
+  "      self.wfile.write(body)\n" +
+  "    else:\n" +
+  "      self.send_response(404)\n" +
+  "      self.send_header('Content-Length', '0')\n" +
+  "      self.send_header('Connection', 'close')\n" +
+  "      self.end_headers()\n" +
+  "  def do_POST(self):\n" +
+  "    open('" + data + "/req.log', 'a').write('POST ' + self.path + '\\n')\n" +
+  "    body = b'{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}'\n" +
+  "    self.send_response(200)\n" +
+  "    self.send_header('Content-Type', 'application/json')\n" +
+  "    self.send_header('Content-Length', str(len(body)))\n" +
+  "    self.send_header('Connection', 'close')\n" +
+  "    self.end_headers()\n" +
+  "    self.wfile.write(body)\n" +
+  "  def log_message(self, *args):\n" +
+  "    pass\n" +
+  "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+  rig_assert(station_sys::write_file_atomic(bin_dir + "/llama-server", script.to_bytes(), mode=493), "write fake llama-server")
+
+  let cloud_json = base_codec::json_stringify(base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws")),
+    ("station", base_codec::json_str("st")),
+    ("origin", base_codec::json_str("https://ember.test")),
+    ("workspaces", base_codec::json_arr([base_codec::json_str("ws")])),
+  ]))
+  rig_assert(station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()), "write cloud.json")
+  let cfg_json = base_codec::json_stringify(base_codec::json_obj([
+    ("profiles", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("lc")),
+        ("runtime", base_codec::json_str("claude")),
+        ("home", base_codec::json_str(data + "/homes/lc")),
+        ("access", base_codec::json_obj([
+          ("kind", base_codec::json_str("api-provider")),
+          ("provider", base_codec::json_str("llama-cpp")),
+        ])),
+      ]),
+    ])),
+  ]))
+  rig_assert(station_sys::write_file_atomic(data + "/config.json", cfg_json.to_bytes()), "write config.json")
+  let init_db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  rig_assert(station_store::init_schema(init_db, now_ms=1700000000000L).is_ok(), "init schema")
+  init_db.close()
+
+  let old_path = env_get(w, "PATH").unwrap_or("/usr/bin:/bin")
+  let new_path = bin_dir + ":" + old_path
+  let _ = setenv("PATH".as_cstr(), new_path.as_cstr(), 1)
+
+  let mut first_pgid = 0
+  let mut first_port = 0
+  let mut first_id = ""
+
+  scope(w, fn(s : Scope) -> Unit {
+    // 1) Station 1: POST /profiles/lc/check starts real stillfail-runner + fake llama-server.
+    let rig1 = HubTestRig::start_in_dir(w, s, data, real_runners=true)
+    let (st1, body1) = rig1.member_post("/profiles/lc/check", "{\"byPerson\":true}", timeout_ms=15000L)
+    rig_assert(st1 == 200 && body1.contains("llama-local-1"), "POST /profiles/lc/check started real llama-server: " + st1.to_string() + " " + body1)
+
+    let precheck = match station_sys::read_file_strict(data + "/precheck.txt") { Ok(b) => b.to_string().trim(); Err(_) => "" }
+    rig_assert(precheck == "ok", "model-runner-ports.json was written before llama-server spawned (precheck=" + precheck + ")")
+
+    let live1 = msl_read_live_runners(data)
+    rig_assert(live1.length() == 1 && live1[0].0.starts_with("model-llama-cpp-"), "expected 1 live model-llama-cpp-* runner, got " + live1.length().to_string())
+    first_id = live1[0].0
+    first_pgid = live1[0].1
+    first_port = msl_read_port_for(data, first_id)
+    rig_assert(first_port > 0, "port recorded in model-runner-ports.json")
+
+    match host_connects::http_request_fd("GET", "http://127.0.0.1:" + first_port.to_string() + "/health", [], "", 2000, -1) {
+      Ok((200, _, _)) => ()
+      _ => panic("GET /health did not return 200 OK on port " + first_port.to_string())
+    }
+
+    // 2) Station 1 handover stop (stop_keep_dir): detached model server MUST stay alive & healthy!
+    rig1.stop_keep_dir()
+    rig_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(first_pgid, station_sys::SIG_PROBE, true)), "handover detach kept llama-server alive")
+    match host_connects::http_request_fd("GET", "http://127.0.0.1:" + first_port.to_string() + "/health", [], "", 2000, -1) {
+      Ok((200, _, _)) => ()
+      _ => panic("detached llama-server /health failed after handover stop")
+    }
+
+    // 3) Station 2 starts on the same data dir: take_up() adopts the surviving runner with ZERO duplicate spawns!
+    let rig2 = HubTestRig::start_in_dir(w, s, data, real_runners=true)
+    let (st2, body2) = rig2.member_post("/profiles/lc/check", "{\"byPerson\":true}", timeout_ms=15000L)
+    rig_assert(st2 == 200 && body2.contains("llama-local-1"), "POST /profiles/lc/check after handover re-attach: " + st2.to_string() + " " + body2)
+    let live2 = msl_read_live_runners(data)
+    rig_assert(live2.length() == 1 && live2[0].1 == first_pgid, "handover re-attach adopted exact same pgid without duplicate spawn")
+    rig2.stop_keep_dir()
+  })
+
+  msl_cleanup_runners(data)
+  let _ = setenv("PATH".as_cstr(), old_path.as_cstr(), 1)
+  msl_rm_tree(root)
+}

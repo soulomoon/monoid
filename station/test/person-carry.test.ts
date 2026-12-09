@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
 import { type Entry, LockRefusal, entryHash, signedBytes } from "../../shared/lock.ts";
 import type { Cloud } from "../src/cloud/state.ts";
-import { CHAINS_A_PERSON, PersonChains } from "../src/mesh/person-chains.ts";
+import { CHAINS_A_PERSON, PersonChains, PersonFull } from "../src/mesh/person-chains.ts";
 import { answerPerson, followPersons, personSyncWith } from "../src/mesh/person-sync.ts";
 import { tellLocks } from "../src/mesh/lock-events.ts";
 import { SEEN_SECS, SeenDevices } from "../src/mesh/seen-devices.ts";
@@ -116,6 +116,8 @@ test("planted locks of a person never push the one kept out: past the cap a new 
   const [status, said] = lockPartRoute(cloud, "person", "POST", body({ chain: past.chain }), viewer("carol")) as [number, any];
   assert.equal(status, 409);
   assert.equal(said.code, "person_full");
+  assert.deepEqual(Object.keys(said).slice(0, 3), ["error", "errorCode", "code"]);
+  assert.deepEqual(said.errorCode, { key: "station.refused.lock.personFull" });
   const kept = (lockPartRoute(cloud, "person", "GET", Buffer.alloc(0), viewer("carol"))[1] as any).chains.map((c: any) => c.genesis);
   assert.ok(kept.includes(held.genesis), "the lock kept stays");
   assert.ok(!kept.includes(past.genesis));
@@ -244,7 +246,7 @@ test("a lock's change is told on the event stream: the workspace's to its member
   assert.deepEqual(told, [["lock", { workspace: "w1", head: { seq: 4, hash: "h4", genesis: "g" } }, "lock\0w1", { workspace: "w1" }]]);
   const carol = personal("carol");
   chains.keep(carol.genesis, carol.chain, "w1");
-  assert.deepEqual(told[1], ["person", { genesis: carol.genesis, length: 1 }, `person\0${carol.genesis}`, { subs: ["carol"] }]);
+  assert.deepEqual(told[1], ["person", { genesis: carol.genesis, length: 1, head: entryHash(carol.chain.at(-1)!) }, `person\0${carol.genesis}`, { subs: ["carol"] }]);
   stop();
 });
 
@@ -372,4 +374,37 @@ test("GET /lock/person unchanged since the device last read it is said so, with 
   assert.equal(changed.sent.status, 200);
   assert.notEqual(changed.sent.headers.etag, tag);
   assert.equal(JSON.parse((changed.sent.body as Buffer).toString()).chains[0].entries.length, 2);
+});
+
+test("PersonChains.take skips needs/boundIn below CHAINS_A_PERSON and still enforces cap + bound exemption at the cap", () => {
+  const c = new PersonChains(null);
+  let needsCalls = 0;
+  let boundCalls = 0;
+  let boundGenesis = "";
+  c.needs = () => {
+    needsCalls++;
+    return new Set();
+  };
+  c.boundIn = (ws, genesis, sub) => {
+    boundCalls++;
+    return ws === "w1" && sub === "carol" && genesis === boundGenesis;
+  };
+  for (let i = 0; i < CHAINS_A_PERSON; i++) {
+    const l = personal("carol");
+    c.take(l.genesis, "carol", l.chain, "w1");
+  }
+  assert.equal(needsCalls, 0, "below CHAINS_A_PERSON: needs() never invoked");
+  assert.equal(boundCalls, 0, "below CHAINS_A_PERSON: boundIn() never invoked");
+  // At CHAINS_A_PERSON: an unbound chain is refused with PersonFull, after checking needs/boundIn (and counting kept chains).
+  const unbound = personal("carol");
+  assert.throws(() => c.take(unbound.genesis, "carol", unbound.chain, "w1"), PersonFull);
+  assert.equal(needsCalls, 1 + CHAINS_A_PERSON, "at cap: needs() called once for candidate plus once per kept chain");
+  assert.equal(boundCalls, 1 + 2 * CHAINS_A_PERSON, "at cap: boundIn() called once for candidate plus (null, w1) per kept chain");
+  // A bound chain is still admitted past the cap, short-circuiting #countable after boundIn() matches.
+  const bound = personal("carol");
+  boundGenesis = bound.genesis;
+  c.take(bound.genesis, "carol", bound.chain, "w1");
+  assert.equal(needsCalls, 2 + CHAINS_A_PERSON, "bound chain checks needs() once before boundIn() short-circuits");
+  assert.equal(boundCalls, 2 + 2 * CHAINS_A_PERSON, "bound chain checks boundIn() once and skips #countable");
+  assert.equal(c.kept(bound.genesis)?.length, 1, "bound chain admitted past cap");
 });

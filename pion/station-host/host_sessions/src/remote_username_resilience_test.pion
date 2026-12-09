@@ -1,0 +1,777 @@
+// End-to-end parity tests for `station/test/remote-username-resilience.test.ts`:
+// 1. Outbound `RemoteMetaSurface` metadata lookups (`userName`/`userEmail`/`userOf`/`channelName`):
+//    - NameBook pre-check resolves with 0 remote RPCs even when peer is down (`PeerGone`)
+//    - Uncached lookups degrade to `None` on `PeerGone` without negative caching
+//    - Recovery retries succeed and subsequent reads hit the bounded in-memory cache with 0 extra RPCs
+//    - Transient `null` `channelName` reply is never negatively cached; subsequent non-null hit is cached
+// 2. Delivery & card-choice formatting (`InputBatch::add_delivery` & `choices`) degrade to raw author ID
+//    when `userName` lookup fails (`PeerGone`).
+
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_sys"
+
+test "remote-username-resilience parity: RemoteMetaSurface reuses NameBook, degrades to None on PeerGone without negative caching, and caches hits on recovery" {
+  let dir = scratch("remote-username-resilience")
+  let connect_id = "feishu1@st-origin"
+  let book_json = base_codec::json_obj([
+    (meta_person_key(connect_id, "ou_book"), base_codec::json_obj([
+      ("person", base_codec::json_obj([("name", base_codec::json_str("Book User")), ("email", base_codec::json_str("book@example.com"))])),
+      ("at", base_codec::json_int(1)),
+    ])),
+    (meta_channel_key(connect_id, "oc_book"), base_codec::json_obj([
+      ("channel", base_codec::json_str("general")),
+      ("at", base_codec::json_int(1)),
+    ])),
+  ])
+  debug_assert(
+    station_sys::write_file_atomic(dir + "/feishu-names.json", base_codec::json_stringify(book_json).to_bytes()),
+    "write feishu-names.json",
+  )
+
+  let fail_flag : Array[Bool] = [true]
+  let flaky_calls : Array[Int] = [0]
+  let calls : Array[String] = []
+
+  let surface = RemoteMetaSurface::{
+    id: connect_id,
+    known_id: "feishu1",
+    known_origin: "st-origin",
+    station: "st-origin",
+    workspace: "ws1",
+    kind: "feishu",
+    team: "",
+    data: dir,
+    cache: RemoteMetaCache::new(),
+    ask: fn(_station : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+      let op = field(req, "op")
+      let arg0 = match prop(req, "args") {
+        Arr(xs) if xs.length() > 0 => match xs[0] { Str(s) => s; _ => "" }
+        _ => ""
+      }
+      calls.push(op + ":" + arg0)
+      if fail_flag[0] { return Err("PeerGone") }
+      if op == "userName" { return Ok(base_codec::json_obj([("result", base_codec::json_str("Remote Lin"))])) }
+      if op == "userEmail" { return Ok(base_codec::json_obj([("result", base_codec::json_str("lin@example.com"))])) }
+      if op == "userOf" { return Ok(base_codec::json_obj([("result", base_codec::json_str("ou_lin"))])) }
+      if op == "channelName" {
+        if arg0 == "oc_flaky" {
+          flaky_calls[0] = flaky_calls[0] + 1
+          if flaky_calls[0] == 1 {
+            return Ok(base_codec::json_obj([("result", base_codec::json_null())]))
+          }
+          return Ok(base_codec::json_obj([("result", base_codec::json_str("eng-ops"))]))
+        }
+        if arg0 == "oc_dm" {
+          return Ok(base_codec::json_obj([("result", base_codec::json_null())]))
+        }
+        return Ok(base_codec::json_obj([("result", base_codec::json_str("eng-ops"))]))
+      }
+      Ok(base_codec::json_obj([("result", base_codec::json_null())]))
+    },
+  }
+
+  // Entries already present in NameBook resolve with 0 remote RPCs even while peer is down.
+  debug_assert(surface.user_name("ou_book") == Some("Book User"), "NameBook userName")
+  debug_assert(surface.user_email("ou_book") == Some("book@example.com"), "NameBook userEmail")
+  debug_assert(surface.channel_name("oc_book") == Some("general"), "NameBook channelName")
+  debug_assert(calls.length() == 0, "NameBook hits must issue 0 RPCs")
+
+  // Uncached lookups degrade to None on PeerGone and are not negatively cached.
+  debug_assert(surface.user_name("ou_lin") is None, "PeerGone userName -> None")
+  debug_assert(surface.user_email("ou_lin") is None, "PeerGone userEmail -> None")
+  debug_assert(surface.user_of("lin@example.com") is None, "PeerGone userOf -> None")
+  debug_assert(surface.channel_name("oc_ops") is None, "PeerGone channelName -> None")
+  debug_assert(calls.length() == 4, "4 remote calls attempted while peer down")
+
+  // Once the peer recovers, retries succeed and subsequent reads hit the in-memory cache with 0 extra RPCs.
+  fail_flag[0] = false
+  debug_assert(surface.user_name("ou_lin") == Some("Remote Lin"), "recovered userName")
+  debug_assert(surface.user_email("ou_lin") == Some("lin@example.com"), "recovered userEmail")
+  debug_assert(surface.user_of("LIN@example.com") == Some("ou_lin"), "recovered userOf case-insensitive")
+  debug_assert(surface.channel_name("oc_ops") == Some("eng-ops"), "recovered channelName")
+  let after_warm = calls.length()
+  debug_assert(surface.user_name("ou_lin") == Some("Remote Lin"), "cached userName")
+  debug_assert(surface.user_email("ou_lin") == Some("lin@example.com"), "cached userEmail")
+  debug_assert(surface.user_of("lin@example.com") == Some("ou_lin"), "cached userOf lowercase")
+  debug_assert(surface.channel_name("oc_ops") == Some("eng-ops"), "cached channelName")
+  debug_assert(calls.length() == after_warm, "cached lookups must not issue repeat RPCs")
+
+  // A null channelName reply (transient upstream degradation) is never negatively cached.
+  debug_assert(surface.channel_name("oc_flaky") is None, "first flaky channelName -> None")
+  debug_assert(surface.channel_name("oc_flaky") == Some("eng-ops"), "second flaky channelName recovers")
+  let after_flaky = calls.length()
+  debug_assert(surface.channel_name("oc_flaky") == Some("eng-ops"), "recovered flaky channelName cached")
+  debug_assert(calls.length() == after_flaky, "non-null channelName hit must be cached after recovery")
+
+  // Production entry `remote_connect_meta_lookup` resolves NameBook when plane is None (peer offline)
+  // and degrades cleanly to None for uncached IDs.
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("feishu")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("team", base_codec::json_str("")),
+  ])
+  debug_assert(remote_connect_learn(dir, connect_id, "st-origin", described).is_ok(), "learn remote connect")
+  let stop = host_runtime::CancelToken::new()
+  debug_assert(
+    remote_connect_meta_lookup(stop, None, dir, "ws1", connect_id, "userName", "ou_book") == Some("Book User"),
+    "remote_connect_meta_lookup NameBook hit when plane is None",
+  )
+  debug_assert(
+    remote_connect_meta_lookup(stop, None, dir, "ws1", connect_id, "userName", "ou_uncached") is None,
+    "remote_connect_meta_lookup degrades to None when plane is None",
+  )
+  remote_meta_invalidate(connect_id)
+}
+
+test "remote-username-resilience parity: card choices and author helper fall back to raw author id when userName lookup fails" {
+  let db = si_open_store()
+  let session_key = "feishu1@st-origin:oc_1:om_1"
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(1, 'feishu:app1', 'oc_1', 'om_1', 1796000000000)",
+      [],
+    ).is_ok(),
+    "seed thread",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO card_choices(thread, n, session, ts, viewer, option, at) VALUES(1, 1, ?1, 'om_card', 'ou_lin', 'Ship it', 1796000000000)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed card_choices",
+  )
+
+  let failing_lookup : Option[(String) -> Result[Option[String], String]] = Some(fn(_u : String) -> Result[Option[String], String] {
+    Err("PeerGone")
+  })
+  debug_assert(
+    resolve_choice_author("ou_lin", failing_lookup) == "ou_lin",
+    "resolve_choice_author falls back to raw author id on PeerGone",
+  )
+
+  match choices(db, base_codec::json_str(session_key), 1796000001000L, resolve_author=failing_lookup) {
+    Ok((prefix, rows)) => {
+      debug_assert(rows.length() == 1, "one untold card choice")
+      debug_assert(prefix.contains("ou_lin"), "choice fallback author id preserved: " + prefix)
+      debug_assert(prefix.contains("Ship it"), "choice option preserved: " + prefix)
+    }
+    Err(e) => panic("choices must not fail on PeerGone: " + e)
+  }
+
+  // Verify InputBatch::add_delivery formats person from="ou_lin" and agent from="..." bot cleanly.
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'feishu1@st-origin','s','claude','cc','/w','tok',1,1,'ws1')",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed session",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'feishu1@st-origin',1)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed thread_sessions",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','om_2','person','ou_lin','please check the build',1796000000000),(1,2,'message','om_3','agent','peer-bot','status ok',1796000000001)",
+      [],
+    ).is_ok(),
+    "seed entries",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,?1,NULL),(1,2,?1,NULL)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed deliveries",
+  )
+  let batches = match pending_batches(db, InboxNotices::new()) { Ok(bs) => bs; Err(e) => panic(e.message) }
+  debug_assert(batches.length() == 1 && batches[0].messages.length() == 2, "2 formatted deliveries")
+  debug_assert(batches[0].messages[0].contains("from=\"ou_lin\"") && batches[0].messages[0].contains("please check the build"), "person from fallback: " + batches[0].messages[0])
+  debug_assert(batches[0].messages[1].contains("from=\"another agent\" bot") && batches[0].messages[1].contains("status ok"), "agent from+bot: " + batches[0].messages[1])
+  db.close()
+}
+
+test "remote-username-resilience parity: live WaitPool async userName plane lookup off sessions actor" {
+  let dir = scratch("remote-username-waitpool")
+  let connect_id = "feishu1@st-origin"
+  let session_key = "feishu1@st-origin:oc_1:om_1"
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("feishu")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("team", base_codec::json_str("")),
+  ])
+  debug_assert(remote_connect_learn(dir, connect_id, "st-origin", described).is_ok(), "learn remote connect")
+  remote_meta_invalidate(connect_id)
+
+  let db = si_open_store()
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(1, 'feishu:app1', 'oc_1', 'om_1', 1796000000000)",
+      [],
+    ).is_ok(),
+    "seed thread",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO card_choices(thread, n, session, ts, viewer, option, at) VALUES(1, 1, ?1, 'om_card', 'ou_lin', 'Ship it', 1796000000000)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed card_choices",
+  )
+
+  let plane = host_mesh::PlaneInbox::new()
+  let stop = host_runtime::CancelToken::new()
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let box = match box_r { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let pool = WaitPool::new(1, 8)
+  let rpc_count : Array[Int] = [0]
+  let keyarg = base_codec::json_str(session_key)
+  remote_meta_bind_runtime(dir, pool, Some(plane))
+
+  // Phase 1: peer down (PeerGone) -> prepare_choices defers off-actor onto WaitPool without blocking.
+  debug_assert(remote_meta_prepare_choices(db, keyarg, stop, dir, "ws1", connect_id, box), "first call defers onto WaitPool")
+  // Duplicate call while inflight stays deduplicated (does not enqueue a second job).
+  debug_assert(remote_meta_prepare_choices(db, keyarg, stop, dir, "ws1", connect_id, box), "second call while inflight defers without duplicating")
+  let job1 = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected queued RemoteMetaLookup job in WaitPool")
+  }
+  debug_assert(pool.queue.try_recv().is_err(), "deduplicated inflight submits only 1 WaitPool job")
+  debug_assert(job1.connect == connect_id && job1.op == "userName" && job1.arg == "ou_lin", "job payload matches")
+  run_remote_meta_lookup_job_with(job1, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    rpc_count[0] = rpc_count[0] + 1
+    Err("PeerGone")
+  })
+  match box.try_recv() {
+    Ok(Some(_)) => ()
+    _ => panic("expected WaitPool wake after PeerGone")
+  }
+  debug_assert(rpc_count[0] == 1, "exactly 1 plane RPC attempted while peer down")
+  debug_assert(!remote_meta_prepare_choices(db, keyarg, stop, dir, "ws1", connect_id, box), "settled PeerGone proceeds without deferring")
+  let lookup_cached = Some(fn(u : String) -> Result[Option[String], String] {
+    Ok(remote_meta_cache_get_user_name(connect_id, u))
+  })
+  match choices(db, keyarg, 1796000001000L, resolve_author=lookup_cached) {
+    Ok((prefix, _)) => debug_assert(prefix.contains("ou_lin") && prefix.contains("Ship it"), "falls back to raw viewer id: " + prefix)
+    Err(e) => panic("choices failed: " + e)
+  }
+
+  // Phase 2: peer recovers -> because PeerGone was NOT negatively cached, next prepare_choices dispatches
+  // to WaitPool again, resolves "Remote Lin", caches it, wakes mailbox, and choices formats "Remote Lin" with 0 repeat RPCs.
+  debug_assert(remote_meta_prepare_choices(db, keyarg, stop, dir, "ws1", connect_id, box), "recovers by dispatching again (no negative cache)")
+  let job2 = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected second queued RemoteMetaLookup job")
+  }
+  run_remote_meta_lookup_job_with(job2, fn(_st : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+    rpc_count[0] = rpc_count[0] + 1
+    debug_assert(field(req, "op") == "userName", "op is userName")
+    Ok(base_codec::json_obj([("result", base_codec::json_str("Remote Lin"))]))
+  })
+  match box.try_recv() {
+    Ok(Some(_)) => ()
+    _ => panic("expected WaitPool wake after recovery")
+  }
+  debug_assert(rpc_count[0] == 2, "second plane RPC succeeded after recovery")
+  debug_assert(!remote_meta_prepare_choices(db, keyarg, stop, dir, "ws1", connect_id, box), "cache hit does not defer")
+  debug_assert(rpc_count[0] == 2, "cache hit issues 0 extra RPCs")
+  match choices(db, keyarg, 1796000001000L, resolve_author=lookup_cached) {
+    Ok((prefix, _)) => debug_assert(prefix.contains("Remote Lin") && prefix.contains("Ship it"), "resolved name from WaitPool cache: " + prefix)
+    Err(e) => panic("choices after recovery failed: " + e)
+  }
+
+  // Phase 3: cancelled stop token on live PlaneInbox path returns immediately without blocking and wakes mailbox.
+  remote_meta_invalidate(connect_id)
+  let cancel_stop = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancel_stop)
+  debug_assert(remote_meta_prepare_choices(db, keyarg, cancel_stop, dir, "ws1", connect_id, box), "cancelled token still enqueues WaitPool")
+  let job3 = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected third queued RemoteMetaLookup job")
+  }
+  run_remote_meta_lookup_job(job3)
+  match box.try_recv() {
+    Ok(Some(_)) => ()
+    _ => panic("expected wake on cancelled plane lookup")
+  }
+
+  remote_meta_unbind_runtime(dir)
+  pool.stop()
+  plane.input.close()
+  remote_meta_invalidate(connect_id)
+  db.close()
+}
+
+test "remote-username-resilience parity: pending_turns batch with two untold choices by same viewer does not loop on PeerGone, checks route gen, and never blocks full mailbox" {
+  let dir = scratch("remote-username-batch-loop")
+  let connect_id = "feishu1@st-origin"
+  let session_key = "feishu1@st-origin:oc_1:om_1"
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("feishu")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("team", base_codec::json_str("")),
+  ])
+  debug_assert(remote_connect_learn(dir, connect_id, "st-origin", described).is_ok(), "learn remote connect")
+  remote_meta_invalidate(connect_id)
+
+  let db = si_open_store()
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(1, 'feishu:app1', 'oc_1', 'om_1', 1796000000000)",
+      [],
+    ).is_ok(),
+    "seed thread",
+  )
+  // Two untold card_choices by the SAME viewer "ou_lin" in one batch!
+  debug_assert(
+    db.run(
+      "INSERT INTO card_choices(thread, n, session, ts, viewer, option, at) VALUES(1, 1, ?1, 'om_c1', 'ou_lin', 'Option A', 1796000000000),(1, 2, ?1, 'om_c2', 'ou_lin', 'Option B', 1796000000001)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed two untold choices for same viewer",
+  )
+
+  let plane = host_mesh::PlaneInbox::new()
+  let pool = WaitPool::new(1, 8)
+  let owner = wt_test_owner(dir)
+  remote_meta_bind_runtime(dir, pool, Some(plane))
+  let keyarg = base_codec::json_str(session_key)
+
+  // 1. Peer offline: first prepare_and_format_choices defers once (1 job for deduplicated viewer).
+  match prepare_and_format_choices(db, owner, keyarg, connect_id, "ws1", 1796000005000L) {
+    Ok(None) => ()
+    _ => panic("expected first batch call to defer to WaitPool")
+  }
+  let job1 = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected 1 RemoteMetaLookup job")
+  }
+  debug_assert(pool.queue.try_recv().is_err(), "duplicate viewer rows enqueue only 1 job")
+  run_remote_meta_lookup_job_with(job1, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] { Err("PeerGone") })
+  match owner.box.try_recv() {
+    Ok(Some(_)) => ()
+    _ => panic("expected non-blocking wake")
+  }
+
+  // Second call MUST NOT loop: both choices proceed with raw viewer fallback and can be marked told.
+  match prepare_and_format_choices(db, owner, keyarg, connect_id, "ws1", 1796000005000L) {
+    Ok(Some((prefix, told))) => {
+      debug_assert(told.length() == 2, "both choices returned in batch, got " + told.length().to_string())
+      debug_assert(prefix.contains("by=\"ou_lin\"") && prefix.contains("Chosen: Option A") && prefix.contains("Chosen: Option B"), "both choices fall back to ou_lin: " + prefix)
+    }
+    Ok(None) => panic("regression: two choices by same viewer caused infinite defer loop on PeerGone")
+    Err(e) => panic("prepare_and_format_choices failed: " + e)
+  }
+  debug_assert(db.run("UPDATE card_choices SET told_at = 1796000000002 WHERE session = ?1", [keyarg]).is_ok(), "mark batch 1 told")
+
+  // 2. Next batch with peer recovered: prepare_and_format_choices defers -> resolves "Remote Lin" -> formats "Remote Lin".
+  debug_assert(
+    db.run(
+      "INSERT INTO card_choices(thread, n, session, ts, viewer, option, at) VALUES(1, 3, ?1, 'om_c3', 'ou_lin', 'Option C', 1796000000003)",
+      [keyarg],
+    ).is_ok(),
+    "seed batch 2 choice",
+  )
+  match prepare_and_format_choices(db, owner, keyarg, connect_id, "ws1", 1796000005000L) {
+    Ok(None) => ()
+    _ => panic("expected batch 2 to defer to WaitPool (PeerGone not negatively cached)")
+  }
+  let job2 = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected batch 2 RemoteMetaLookup job")
+  }
+  run_remote_meta_lookup_job_with(job2, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("result", base_codec::json_str("Remote Lin"))]))
+  })
+  match owner.box.try_recv() {
+    Ok(Some(_)) => ()
+    _ => panic("expected batch 2 wake")
+  }
+  match prepare_and_format_choices(db, owner, keyarg, connect_id, "ws1", 1796000005000L) {
+    Ok(Some((prefix, told))) => {
+      debug_assert(told.length() == 1, "1 choice in batch 2")
+      debug_assert(prefix.contains("by=\"Remote Lin (ou_lin)\"") && prefix.contains("Chosen: Option C"), "resolved Remote Lin in pending_turns path: " + prefix)
+    }
+    _ => panic("expected batch 2 to resolve Remote Lin")
+  }
+
+  // 3. Real route change via remote_connect_moved -> remote_connect_moved_locked invalidates cache & drops stale inflight writeback.
+  debug_assert(remote_connect_moved(dir, connect_id, "ws1", "st-origin-2", "st-here").is_ok(), "real remote_connect_moved updates route")
+  debug_assert(remote_meta_cache_get_user_name(connect_id, "ou_lin") is None, "remote_connect_moved invalidated existing cache")
+  match prepare_and_format_choices(db, owner, keyarg, connect_id, "ws1", 1796000005000L) {
+    Ok(None) => ()
+    _ => panic("expected defer after remote_connect_moved")
+  }
+  let job3 = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected job3")
+  }
+  // Route moves again while job3 is in flight: stale writeback MUST be dropped.
+  debug_assert(remote_connect_moved(dir, connect_id, "ws1", "st-origin-3", "st-here").is_ok(), "second remote_connect_moved while inflight")
+  run_remote_meta_lookup_job_with(job3, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("result", base_codec::json_str("Stale Name"))]))
+  })
+  debug_assert(remote_meta_cache_get_user_name(connect_id, "ou_lin") is None, "stale generation writeback after remote_connect_moved must be discarded")
+
+  // 4. Full mailbox (filled with non-Notified Lease) must never block WaitPool worker or drop completion:
+  // sets remote_meta_needs_redeliver BEFORE try_send so draining Lease via take_actor_request triggers redelivery.
+  let _ = remote_meta_take_redeliver(dir)
+  debug_assert(!remote_meta_take_redeliver(dir), "redeliver flag clean before full-mailbox test")
+  let tiny_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(1)
+  let tiny = match tiny_r { Ok(b) => b; Err(e) => panic(e) }
+  let lease_ch : Channel[Bool] = Channel::new(1)
+  debug_assert(tiny.try_send(Request::Lease("chat:other", 0L, false, lease_ch)), "fill tiny mailbox with Lease")
+  let gen_now = remote_meta_generation_of(connect_id)
+  let job4 = RemoteMetaLookupJob::{
+    stop: owner.stop, plane: Some(plane), data: dir, ws: "ws1",
+    connect: connect_id, op: "userName", arg: "ou_lin", gen: gen_now, box: tiny,
+  }
+  run_remote_meta_lookup_job_with(job4, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("result", base_codec::json_str("NonBlocking Name"))]))
+  })
+  // Consume the single Lease through real take_actor_request (no third message): automatically invokes deliver callback.
+  let redelivered = [false]
+  match take_actor_request(owner, tiny, dir, fn() -> Unit { redelivered[0] = true }) {
+    Some(Request::Lease(_, _, _, _)) => ()
+    _ => panic("expected Lease from take_actor_request")
+  }
+  debug_assert(redelivered[0], "take_actor_request must auto-trigger deliver on full-mailbox Lease")
+  debug_assert(!remote_meta_take_redeliver(dir), "redeliver flag cleared after take_actor_request")
+  match prepare_and_format_choices(db, owner, keyarg, connect_id, "ws1", 1796000005000L) {
+    Ok(Some((prefix, _))) => debug_assert(prefix.contains("by=\"NonBlocking Name (ou_lin)\"") && prefix.contains("Chosen: Option C"), "auto-redelivered after Lease drain: " + prefix)
+    _ => panic("expected batch delivery after Lease drain")
+  }
+
+  remote_meta_unbind_runtime(dir)
+  pool.stop()
+  plane.input.close()
+  remote_meta_invalidate(connect_id)
+  db.close()
+}
+
+test "remote-username-resilience parity: live deliver_pending_with resolves migrated non-@ connect via WaitPool and delivers resolved prompt" {
+  let dir = scratch("remote-username-deliver-pending")
+  // Migrated connect ID without '@' (created locally, moved to another holder)
+  let connect_id = "migrated-feishu-1"
+  let session_key = "migrated-feishu-1:oc_9:om_9"
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("feishu")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("team", base_codec::json_str("")),
+  ])
+  debug_assert(remote_connect_learn(dir, connect_id, "st-holder", described).is_ok(), "learn migrated non-@ connect")
+
+  let db = si_open_store()
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,'s','claude','cc','/w','tok',1,1,'ws1')",
+      [base_codec::json_str(session_key), base_codec::json_str(connect_id)],
+    ).is_ok(),
+    "seed session",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(9, 'feishu:app1', 'oc_9', 'om_9', 1796000000000)",
+      [],
+    ).is_ok(),
+    "seed thread",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(9,?1,?2,1)",
+      [base_codec::json_str(session_key), base_codec::json_str(connect_id)],
+    ).is_ok(),
+    "seed thread_sessions",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(9,1,'message','om_10','person','ou_lin','run check',1796000000000)",
+      [],
+    ).is_ok(),
+    "seed entry",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(9,1,?1,NULL)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed delivery",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO card_choices(thread, n, session, ts, viewer, option, at) VALUES(9, 1, ?1, 'om_c9', 'ou_lin', 'Option D', 1796000000001)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed card_choice",
+  )
+
+  let plane = host_mesh::PlaneInbox::new()
+  let pool = WaitPool::new(1, 8)
+  let owner = wt_test_owner(dir)
+  let input_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let input_box = match input_r { Ok(b) => b; Err(e) => panic(e) }
+  owner.active.set(session_key, Running::{
+    progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "",
+    steerable: true, input: input_box, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+    stop: host_runtime::CancelToken::new(), turn: "t-1", thread_id: 9L, trigger_ts: "om_9", opening: false,
+  })
+  remote_meta_bind_runtime(dir, pool, Some(plane))
+
+  let run_deliver = fn() -> Result[Unit, String] {
+    deliver_pending_with(
+      db, owner, None,
+      fn(_p : String, _st : host_runtime::CancelToken, _b : host_runtime::Mailbox[Request]) -> Unit { () },
+      fn(_k : String) -> Bool { true },
+      fn(_r : Map[String, base_codec::Json]) -> Option[String] { None },
+      fn(_r : Map[String, base_codec::Json], _k : String, _rt : String, _p : String, _pin : Bool) -> Bool { true },
+      fn(_tids : Array[Int64]) -> Unit { () },
+      fn(_b : InputBatch, _r : Map[String, base_codec::Json], _k : String, _ka : base_codec::Json, _th : Option[String], _pr : String, _pi : PendingInput, _nw : String) -> Result[Bool, String] { Ok(true) },
+      1796000005000L,
+    )
+  }
+
+  // Pass 1 through real deliver_pending loop: non-@ migrated connect defers onto WaitPool; nothing sent to running.input yet.
+  debug_assert(run_deliver().is_ok(), "deliver_pending pass 1")
+  debug_assert(input_box.try_recv().is_err(), "deferred batch must not deliver before WaitPool resolves userName")
+  let job = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected RemoteMetaLookup queued from deliver_pending for non-@ migrated connect")
+  }
+  run_remote_meta_lookup_job_with(job, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("result", base_codec::json_str("Remote Lin"))]))
+  })
+
+  // Pass 2 through real deliver_pending loop: delivers prompt containing "Remote Lin (ou_lin)" and "Chosen: Option D" into running.input.
+  debug_assert(run_deliver().is_ok(), "deliver_pending pass 2")
+  match input_box.try_recv() {
+    Ok(Some(prompt)) => {
+      debug_assert(prompt.contains("Remote Lin (ou_lin)") && prompt.contains("Chosen: Option D"), "deliver_pending prompt must resolve Remote Lin: " + prompt)
+      debug_assert(prompt.contains("run check"), "deliver_pending prompt preserves message: " + prompt)
+    }
+    _ => panic("expected delivered prompt in running.input on pass 2")
+  }
+
+  // Pass 3 (full mailbox with Lease): worker completes while cap-1 mailbox holds Lease (try_send fails without blocking);
+  // real take_actor_request consumes ONLY that Lease (no third message) and automatically triggers deliver_pending_with.
+  owner.active[session_key].unread = false
+  owner.active[session_key].pending = None
+  remote_meta_invalidate(connect_id)
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(9,2,'message','om_11','person','ou_lin','lease check',1796000000010)",
+      [],
+    ).is_ok(),
+    "seed lease entry",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(9,2,?1,NULL)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed lease delivery",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO card_choices(thread, n, session, ts, viewer, option, at) VALUES(9, 2, ?1, 'om_c10', 'ou_lin', 'Option E', 1796000000011)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed lease card_choice",
+  )
+  let _ = remote_meta_take_redeliver(dir)
+  let tiny1_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(1)
+  let tiny1 = match tiny1_r { Ok(b) => b; Err(e) => panic(e) }
+  let owner_tiny1 = TurnOwner::{ ..owner, box: tiny1 }
+  let run_deliver_tiny1 = fn() -> Result[Unit, String] {
+    deliver_pending_with(
+      db, owner_tiny1, None,
+      fn(_p : String, _st : host_runtime::CancelToken, _b : host_runtime::Mailbox[Request]) -> Unit { () },
+      fn(_k : String) -> Bool { true },
+      fn(_r : Map[String, base_codec::Json]) -> Option[String] { None },
+      fn(_r : Map[String, base_codec::Json], _k : String, _rt : String, _p : String, _pin : Bool) -> Bool { true },
+      fn(_tids : Array[Int64]) -> Unit { () },
+      fn(_b : InputBatch, _r : Map[String, base_codec::Json], _k : String, _ka : base_codec::Json, _th : Option[String], _pr : String, _pi : PendingInput, _nw : String) -> Result[Bool, String] { Ok(true) },
+      1796000005000L,
+    )
+  }
+  debug_assert(run_deliver_tiny1().is_ok(), "defer lease batch")
+  debug_assert(input_box.try_recv().is_err(), "lease batch deferred before lookup")
+  let job_lease = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected RemoteMetaLookup for lease batch")
+  }
+  let lease_ch : Channel[Bool] = Channel::new(1)
+  debug_assert(tiny1.try_send(Request::Lease("chat:other", 0L, false, lease_ch)), "fill cap-1 mailbox with Lease")
+  run_remote_meta_lookup_job_with(job_lease, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("result", base_codec::json_str("Lease Redeliver Lin"))]))
+  })
+  // Drive real actor entry take_actor_request on ONLY that single Lease (no third message):
+  match take_actor_request(owner_tiny1, tiny1, dir, fn() -> Unit { let _ = run_deliver_tiny1() }) {
+    Some(Request::Lease(_, _, _, _)) => ()
+    _ => panic("expected Lease consumed by take_actor_request")
+  }
+  match input_box.try_recv() {
+    Ok(Some(prompt)) => {
+      debug_assert(prompt.contains("Lease Redeliver Lin (ou_lin)") && prompt.contains("Chosen: Option E"), "Lease drain auto-delivered batch: " + prompt)
+      debug_assert(prompt.contains("lease check"), "Lease drain preserves message: " + prompt)
+    }
+    _ => panic("expected automatic delivery after consuming single Lease without third message")
+  }
+
+  // Pass 4 (full mailbox with Http(Connects) whose match arm continues): take_actor_request runs before match,
+  // so consuming ONLY Http(Connects) (no third message) still auto-delivers the pending batch.
+  owner.active[session_key].unread = false
+  owner.active[session_key].pending = None
+  remote_meta_invalidate(connect_id)
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(9,3,'message','om_12','person','ou_lin','connects check',1796000000020)",
+      [],
+    ).is_ok(),
+    "seed connects entry",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(9,3,?1,NULL)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed connects delivery",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO card_choices(thread, n, session, ts, viewer, option, at) VALUES(9, 3, ?1, 'om_c11', 'ou_lin', 'Option F', 1796000000021)",
+      [base_codec::json_str(session_key)],
+    ).is_ok(),
+    "seed connects card_choice",
+  )
+  let _ = remote_meta_take_redeliver(dir)
+  let tiny2_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(1)
+  let tiny2 = match tiny2_r { Ok(b) => b; Err(e) => panic(e) }
+  let owner_tiny2 = TurnOwner::{ ..owner, box: tiny2 }
+  let run_deliver_tiny2 = fn() -> Result[Unit, String] {
+    deliver_pending_with(
+      db, owner_tiny2, None,
+      fn(_p : String, _st : host_runtime::CancelToken, _b : host_runtime::Mailbox[Request]) -> Unit { () },
+      fn(_k : String) -> Bool { true },
+      fn(_r : Map[String, base_codec::Json]) -> Option[String] { None },
+      fn(_r : Map[String, base_codec::Json], _k : String, _rt : String, _p : String, _pin : Bool) -> Bool { true },
+      fn(_tids : Array[Int64]) -> Unit { () },
+      fn(_b : InputBatch, _r : Map[String, base_codec::Json], _k : String, _ka : base_codec::Json, _th : Option[String], _pr : String, _pi : PendingInput, _nw : String) -> Result[Bool, String] { Ok(true) },
+      1796000005000L,
+    )
+  }
+  debug_assert(run_deliver_tiny2().is_ok(), "defer connects batch")
+  debug_assert(input_box.try_recv().is_err(), "connects batch deferred before lookup")
+  let job_http = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteMetaLookup(j))) => j
+    _ => panic("expected RemoteMetaLookup for connects batch")
+  }
+  let http_ch : Channel[host_http::Reply] = Channel::new(1)
+  debug_assert(
+    tiny2.try_send(Request::Http(Command::Connects("GET", "/connects", "", "en", ""), host_http::Pending::waiting(http_ch))),
+    "fill cap-1 mailbox with Http(Connects)",
+  )
+  run_remote_meta_lookup_job_with(job_http, fn(_st : String, _req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("result", base_codec::json_str("Connects Redeliver Lin"))]))
+  })
+  // Even if the Http(Connects) branch immediately `continue`s without running post-match code,
+  // take_actor_request already ran deliver_pending before match req.
+  match take_actor_request(owner_tiny2, tiny2, dir, fn() -> Unit { let _ = run_deliver_tiny2() }) {
+    Some(Request::Http(Command::Connects(_, _, _, _, _), _)) => ()
+    _ => panic("expected Http(Connects) consumed by take_actor_request")
+  }
+  match input_box.try_recv() {
+    Ok(Some(prompt)) => {
+      debug_assert(prompt.contains("Connects Redeliver Lin (ou_lin)") && prompt.contains("Chosen: Option F"), "Http(Connects) drain auto-delivered batch: " + prompt)
+      debug_assert(prompt.contains("connects check"), "Http(Connects) drain preserves message: " + prompt)
+    }
+    _ => panic("expected automatic delivery after consuming single Http(Connects) without third message")
+  }
+
+  remote_meta_unbind_runtime(dir)
+  pool.stop()
+  plane.input.close()
+  remote_meta_invalidate(connect_id)
+  db.close()
+}
+
+test "remote-username-resilience parity: cross-call REMOTE_META_CACHES and RemoteMetaLookupJob cover userEmail, userOf, and channelName" {
+  let dir = scratch("remote-meta-all-ops")
+  let connect_id = "feishu-allops@st-origin"
+  remote_meta_invalidate(connect_id)
+  let described = base_codec::json_obj([
+    ("kind", base_codec::json_str("feishu")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("team", base_codec::json_str("")),
+  ])
+  debug_assert(remote_connect_learn(dir, connect_id, "st-origin", described).is_ok(), "learn remote connect")
+
+  let fail_flag : Array[Bool] = [true]
+  let flaky_n : Array[Int] = [0]
+  let calls : Array[String] = []
+  let ask = fn(_st : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+    let op = field(req, "op")
+    let arg0 = match prop(req, "args") {
+      Arr(xs) if xs.length() > 0 => match xs[0] { Str(s) => s; _ => "" }
+      _ => ""
+    }
+    calls.push(op + ":" + arg0)
+    if fail_flag[0] { return Err("PeerGone") }
+    if op == "userEmail" { return Ok(base_codec::json_obj([("result", base_codec::json_str("lin@example.com"))])) }
+    if op == "userOf" { return Ok(base_codec::json_obj([("result", base_codec::json_str("ou_lin"))])) }
+    if op == "channelName" {
+      if arg0 == "oc_flaky" {
+        flaky_n[0] = flaky_n[0] + 1
+        if flaky_n[0] == 1 { return Ok(base_codec::json_obj([("result", base_codec::json_null())])) }
+      }
+      return Ok(base_codec::json_obj([("result", base_codec::json_str("eng-ops"))]))
+    }
+    Ok(base_codec::json_obj([("result", base_codec::json_null())]))
+  }
+
+  // PeerGone degrades to None across all 3 ops without negative caching.
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "userEmail", "ou_lin", ask) is None, "PeerGone userEmail")
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "userOf", "lin@example.com", ask) is None, "PeerGone userOf")
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "channelName", "oc_ops", ask) is None, "PeerGone channelName")
+  debug_assert(calls.length() == 3, "3 RPCs attempted while down")
+
+  // Recovery via production RemoteMetaLookupJob populates cross-call REMOTE_META_CACHES for all 3 ops.
+  fail_flag[0] = false
+  let gen = remote_meta_generation_of(connect_id)
+  let box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_res { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let stop = host_runtime::CancelToken::new()
+  for pair in [("userEmail", "ou_lin"), ("userOf", "LIN@example.com"), ("channelName", "oc_ops")] {
+    let (op, arg) = pair
+    let job = RemoteMetaLookupJob::{
+      stop: stop, plane: None, data: dir, ws: "ws1", connect: connect_id,
+      op: op, arg: arg, gen: gen, box: box,
+    }
+    run_remote_meta_lookup_job_with(job, ask)
+  }
+  let after_warm = calls.length()
+  debug_assert(after_warm == 6, "3 recovery RPCs via RemoteMetaLookupJob")
+
+  // Cross-call hits on remote_connect_meta_lookup_with must issue 0 extra RPCs (incl. case-insensitive userOf).
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "userEmail", "ou_lin", ask) == Some("lin@example.com"), "cached userEmail")
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "userOf", "lin@example.com", ask) == Some("ou_lin"), "cached userOf lowercase")
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "channelName", "oc_ops", ask) == Some("eng-ops"), "cached channelName")
+  debug_assert(calls.length() == after_warm, "cross-call cache hits must issue 0 extra RPCs")
+
+  // Transient null channelName is never negatively cached; recovery hit is cached across calls.
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "channelName", "oc_flaky", ask) is None, "flaky channelName 1 -> None")
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "channelName", "oc_flaky", ask) == Some("eng-ops"), "flaky channelName 2 -> eng-ops")
+  let after_flaky = calls.length()
+  debug_assert(remote_connect_meta_lookup_with(dir, "ws1", connect_id, "channelName", "oc_flaky", ask) == Some("eng-ops"), "flaky channelName cached")
+  debug_assert(calls.length() == after_flaky, "cached flaky channelName issues 0 extra RPCs")
+
+  // Invalidation clears all 4 op caches.
+  remote_meta_invalidate(connect_id)
+  debug_assert(remote_meta_cache_get(connect_id, "userEmail", "ou_lin") is None, "invalidated userEmail")
+  debug_assert(remote_meta_cache_get(connect_id, "userOf", "lin@example.com") is None, "invalidated userOf")
+  debug_assert(remote_meta_cache_get(connect_id, "channelName", "oc_ops") is None, "invalidated channelName")
+}

@@ -870,6 +870,23 @@ pub fn state4_js(ws : String, root : String, chains : JsValue, bodies : JsValue,
 }
 
 ///|
+/// A chain that did not move (`s`, as `fold_held_js` gives its `rules`, of `entries`) read with its members' own logs
+/// (rules/src/lock/linear.mbt `resolve_linear_persons`), at `now` (unix seconds, the keeper's clock): `{state, rules,
+/// needs, from, until}`, `state` and `rules` as `fold_held_js` has them, `from` and `until` null where infinite; or
+/// `{error}`.
+pub fn linear_js(s : @lock.LockState, entries : JsValue, chains : JsValue, now : Double, crypto : JsCrypto) -> JsValue {
+  let es = entries_of(entries) catch { @form.Invalid(why) => return refused(why) }
+  let cs = chains_of(chains) catch { @form.Invalid(why) => return refused(why) }
+  let r = @lock.resolve_linear_persons(s, es, cs, now, crypto)
+  let o = held(r.lock)
+  js_put(o, "needs", to_js(Json::array(r.needs.map(x => Json::string(x)))))
+  let finite = fn(x : Double) { if x == x && x - x == 0.0 { js_of_num(x) } else { to_js(Json::null()) } }
+  js_put(o, "from", finite(r.from))
+  js_put(o, "until", finite(r.until))
+  o
+}
+
+///|
 /// `state4_js` of a workspace whose chain moved (`chain`, its active chain, the `moved` last: rules/src/lock/state4.mbt
 /// `state4_moved`), rooted in the log its `moved` names, with what the chain as it moved still says; and `root_in`,
 /// whether the root's person is bound by `~root`.

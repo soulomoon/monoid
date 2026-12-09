@@ -8,10 +8,14 @@ import "station_rules_bridge"
 // Peer-to-peer workspace lock sync over `stillfail/station/2` (`lock.head`, `lock.kept`, `lock.get`,
 // `lock.put`, `lock.offer`), plus bilateral hash-based reconciliation (`followLock`) with reply
 // draining and bounded exponential backoff retry, aligned 1:1 with `station/src/mesh/lock-sync.ts`.
+// Only a chain that moved is kept level so now, with its people's logs and bodies (and one a station has yet to pin):
+// a chain that did not move is the control plane's to keep level (`lock_cloud_level`, state.ts `Cloud.cloudLevel`), so
+// its stations ask each other nothing of it and take nothing of it from one another.
 
 let LOCK_SYNC_RETRY_MS : Int64 = 5000L
 let LOCK_SYNC_RETRY_MOST_MS : Int64 = 600000L
 let LOCK_SYNC_MAX_INFLIGHT : Int = 32
+let LOCK_SYNC_RIG_CONCURRENCY : Int = 8
 let LOCK_OFF_NOT_REENABLED : String = "this lock was turned off by its owner here; it is not taken again"
 
 enum LockSyncPhase {
@@ -41,10 +45,13 @@ struct LockSyncState {
   mut draining : Bool
   level : Map[String, String]
   inflight : Map[String, Bool]
+  rig_inflight : Map[String, Bool]
   retries : Map[String, (Int64, Int64)]
   pending : Map[Int64, LockSyncPending]
   // Each person's own lock and the bodies, brought level beside the workspace's (`peer_person_sync.pion`).
   persons : PersonSync
+  // Joined workspaces whose moved chain was offered by the plane (`peer_moved_pin.pion`).
+  moved_pin : MovedPinState
 }
 
 fn LockSyncState::new() -> LockSyncState {
@@ -57,9 +64,11 @@ fn LockSyncState::new() -> LockSyncState {
     draining: false,
     level: Map::new(),
     inflight: Map::new(),
+    rig_inflight: Map::new(),
     retries: Map::new(),
     pending: Map::new(),
     persons: PersonSync::new(),
+    moved_pin: MovedPinState::new(),
   }
 }
 
@@ -174,6 +183,9 @@ fn handle_peer_lock_rpc_in_store(
   if method != "lock.head" && method != "lock.kept" && method != "lock.get" && method != "lock.put" && method != "lock.offer" {
     return None
   }
+  if lock_cloud_level(store, ws) {
+    return match answer_cloud_level(req) { Some(Ok(v)) => Some(Ok((v, false))); Some(Err(e)) => Some(Err(e)); None => None }
+  }
   let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
   let now_d = secs.to_double()
   let kept_items : Array[station_mesh::LockEntryItem] = []
@@ -276,6 +288,7 @@ fn handle_peer_lock_rpc_in_store(
 fn Plane::mark_lock_sync_dirty(self : Plane) -> Unit {
   self.lock_sync.dirty = true
   self.lock_sync.persons.dirty = true
+  self.lock_sync.moved_pin.dirty = true
 }
 
 fn Plane::has_due_lock_sync_retry(self : Plane, now : Int64) -> Bool {
@@ -323,11 +336,12 @@ fn Plane::lock_sync_issue(self : Plane, ws : String, peer : String, kept_fp : St
   self.lock_sync.serial += 1L
   let token = self.lock_sync.serial
   let allow_off = lock_sync_phase_is_off(phase)
-  match self.ask_start(Some(ws), peer, req, None, None, Reply::{ queue: self.lock_sync.replies, token: token, wake: 0L }, now, secs, allow_lock_off=allow_off) {
+  match self.ask_start(Some(ws), peer, req, None, None, Reply::{ queue: self.lock_sync.replies, token: token, wake: 0L }, now, secs, allow_lock_off=allow_off, allow_rig=true) {
     Ok(_) => self.lock_sync.pending.set(token, LockSyncPending::{ ws: ws, peer: peer, kept_fp: kept_fp, phase: phase })
     Err((why, _)) if why == PEER_TRANSPORT_BUSY => {
       let k = lock_sync_key(ws, peer)
       let _ = self.lock_sync.inflight.remove(k)
+      let _ = self.lock_sync.rig_inflight.remove(k)
       self.lock_sync.busy_keys.set(k, true)
     }
     Err(_) => self.lock_sync_fail(ws, peer, now)
@@ -337,6 +351,7 @@ fn Plane::lock_sync_issue(self : Plane, ws : String, peer : String, kept_fp : St
 fn Plane::lock_sync_fail(self : Plane, ws : String, peer : String, now : Int64) -> Unit {
   let k = lock_sync_key(ws, peer)
   let _ = self.lock_sync.inflight.remove(k)
+  let _ = self.lock_sync.rig_inflight.remove(k)
   let _ = self.lock_sync.busy_keys.remove(k)
   let wait = match self.lock_sync.retries.get(k) {
     Some((prev_w, _)) => {
@@ -351,6 +366,7 @@ fn Plane::lock_sync_fail(self : Plane, ws : String, peer : String, now : Int64) 
 fn Plane::lock_sync_done(self : Plane, ws : String, peer : String, kept_fp : String) -> Unit {
   let k = lock_sync_key(ws, peer)
   let _ = self.lock_sync.inflight.remove(k)
+  let _ = self.lock_sync.rig_inflight.remove(k)
   let _ = self.lock_sync.busy_keys.remove(k)
   let _ = self.lock_sync.retries.remove(k)
   self.lock_sync.level.set(k, kept_fp)
@@ -402,6 +418,8 @@ fn Plane::sync_locks_look(self : Plane, now : Int64, secs : Int64) -> Unit {
   let mut deferred = false
   for tgt in targets {
     let (ws, ws_opt, roster) = tgt
+    // (a chain that did not move, on or off: the control plane's to keep level, no station or rig of it asked)
+    if lock_cloud_level(store, ws) { continue }
     // One read of what is kept a round: a lock read as broken (it or its `.off` unreadable now) or a `.off` that
     // cannot be read holds every roster peer's retry; nothing below reads the disk again.
     let kept = store.chain(ws=ws_opt)
@@ -432,10 +450,22 @@ fn Plane::sync_locks_look(self : Plane, now : Int64, secs : Int64) -> Unit {
           None => None
         }
         let _ = kl
+        let sync_peers : Array[(String, Bool)] = []
+        let seen_peers : Map[String, Bool] = Map::new()
         for p in roster {
           let pid = station_common::json_str_field(p, "id").unwrap_or("")
-          if pid.length() == 0 || pid == self.client.key.id { continue }
+          if pid.length() == 0 || pid == self.client.key.id || seen_peers.contains(pid) { continue }
           match allowed { Some(ap) if !ap.contains(pid) => continue; _ => () }
+          seen_peers.set(pid, true)
+          sync_peers.push((pid, false))
+        }
+        for rid in vouched_rigs_in_ws(store, ws, ws_opt, secs) {
+          if rid.length() == 0 || rid == self.client.key.id || seen_peers.contains(rid) { continue }
+          seen_peers.set(rid, true)
+          sync_peers.push((rid, true))
+        }
+        for item in sync_peers {
+          let (pid, is_rig) = item
           let k = lock_sync_key(ws, pid)
           active_keys.set(k, true)
           if self.lock_sync.inflight.contains(k) {
@@ -444,12 +474,14 @@ fn Plane::sync_locks_look(self : Plane, now : Int64, secs : Int64) -> Unit {
           }
           if self.lock_sync.level.get(k) == Some(kept_fp) { continue }
           if self.lock_sync.busy_keys.contains(k) { continue }
+          if is_rig && self.lock_sync.rig_inflight.length() >= LOCK_SYNC_RIG_CONCURRENCY { capped = true; continue }
           if self.lock_sync.inflight.length() >= LOCK_SYNC_MAX_INFLIGHT { capped = true; continue }
           match self.lock_sync.retries.get(k) {
             Some((_, due_at)) if now < due_at => continue
             _ => ()
           }
           self.lock_sync.inflight.set(k, true)
+          if is_rig { self.lock_sync.rig_inflight.set(k, true) }
           let req = base_codec::json_obj([("method", base_codec::json_str("lock.kept"))])
           self.lock_sync_issue(ws, pid, kept_fp, LockSyncPhase::Kept, req, now, secs)
         }
@@ -496,6 +528,7 @@ fn Plane::sync_locks_look(self : Plane, now : Int64, secs : Int64) -> Unit {
   for bk in drop_busy { let _ = self.lock_sync.busy_keys.remove(bk) }
   self.lock_sync.rescan_on_free = deferred
   self.lock_sync.dirty = capped
+  self.moved_pin_look(now, secs)
 }
 
 // Drain completed lock-sync peer replies without blocking (called on every Plane loop tick).

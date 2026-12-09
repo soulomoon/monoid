@@ -11,6 +11,7 @@
 // link previews' tags, the manifest's names) says the test channel's name instead, and its icons are the beta apps'
 // (s. on night; design/brand/icon-beta.svg) under the same paths.
 import { betaOrigin, publicOrigins } from "./compat.ts";
+import { productOf, type Product } from "../../client/i18n/brand.ts";
 
 /** `CONNECT_CONSOLES`: the consoles a station is connected for (`/connect/station`, below), their origins comma-separated. */
 export type WebEnv = { ASSETS: Fetcher; PUBLIC_ORIGIN: string; PUBLIC_ORIGIN_ALIASES?: string; BETA_ORIGIN?: string; CONNECT_CONSOLES?: string };
@@ -27,9 +28,6 @@ export function moved(request: Request, env: Omit<WebEnv, "ASSETS">): Response |
 
 const NOINDEX = "noindex, nofollow";
 
-/** The test channel's name (still.fail's dual), as the page has it (web/src/channel.ts). */
-const BETA_NAME = "youdid.wtf";
-
 /** The icons the test channel serves at the stable one's paths (web/public): the beta apps'. */
 export const BETA_ICONS: Record<string, string> = {
   "/favicon.svg": "/favicon-beta.svg",
@@ -39,9 +37,13 @@ export const BETA_ICONS: Record<string, string> = {
   "/icon-512.png": "/icon-beta-512.png",
 };
 
-/** `text` with the product's name the test channel's: the word, not a host or a URL (app.still.fail stays). */
-export function betaNamed(text: string): string {
-  return text.replace(/(?<![\w./-])still\.fail(?![\w-]|\.\w)/g, BETA_NAME);
+/** `text` with `product`'s name its test channel's (still.fail's youdid.wtf, monoid's monoid.zone, as web/src/channel.ts
+ * names them): the word, not a host, an address or a URL (app.still.fail, app.monoid.build stay). The files say the
+ * name of the cloud they were deployed for (deploy.py rebrand_static: monoid's say monoid), so the product is the
+ * host's that asked. */
+export function betaNamed(text: string, product: Product): string {
+  const name = new RegExp(`(?<![\\w./@-])${product.name.replaceAll(".", "\\.")}(?![\\w-]|\\.\\w)`, "g");
+  return text.replace(name, product.test);
 }
 
 /**
@@ -121,10 +123,11 @@ async function page(request: Request, env: Omit<WebEnv, "ASSETS">, assets: (requ
   if (new URL(request.url).pathname === "/robots.txt") {
     return new Response("User-agent: *\nDisallow: /\n", { headers: { "content-type": "text/plain; charset=utf-8", "x-robots-tag": NOINDEX } });
   }
+  const product = productOf(new URL(request.url).origin);
   const icon = BETA_ICONS[new URL(request.url).pathname];
   const file = await files(icon ? new Request(new URL(icon, request.url), request) : request);
   if (new URL(request.url).pathname === "/site.webmanifest" && file.ok) {
-    const answer = new Response(betaNamed(await file.text()), file);
+    const answer = new Response(betaNamed(await file.text(), product), file);
     answer.headers.delete("content-length");
     answer.headers.set("x-robots-tag", NOINDEX);
     return answer;
@@ -136,12 +139,12 @@ async function page(request: Request, env: Omit<WebEnv, "ASSETS">, assets: (requ
   return new HTMLRewriter()
     .on("head", { element: (head) => void head.prepend(meta, { html: true }) })
     .on("title", { text: (text) => {
-      const named = betaNamed(text.text);
+      const named = betaNamed(text.text, product);
       if (named !== text.text) text.replace(named);
     } })
     .on("meta[content]", { element: (tag) => {
       const content = tag.getAttribute("content") ?? "";
-      if (betaNamed(content) !== content) tag.setAttribute("content", betaNamed(content));
+      if (betaNamed(content, product) !== content) tag.setAttribute("content", betaNamed(content, product));
     } })
     .transform(answer);
 }

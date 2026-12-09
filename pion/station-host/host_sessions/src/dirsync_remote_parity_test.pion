@@ -1,0 +1,773 @@
+// Deterministic in-process Pure Pion Station parity tests for `station/test/dirsync.test.ts`
+// driven through REAL `Remoting` (`open_remoting`, `remote_ports.pion`, `remote_bring_back.pion`,
+// `remote_back_tidy.pion`, `RemoteHost`, `JobsHost`, `ActorsHost`) over `host_mesh::PlaneInbox`:
+// - Git blob SHA-1 parity (`git_blob_sha1`)
+// - `sync.put` piece validation, spoofed `landed` stripping, empty landing dir, and `.part` verification before rename
+// - Typed `NoBytes` fallback (`sync.put` halving + `station_file` 256 KiB base64 chunks + `file.get` base64)
+// - `bulk_queue` serialization (`most == 1`) with >8 concurrent `station_file` uploads (no backpressure rejection)
+// - `beforeSafe` target refusal, pre-dirsync target refusal, raw unsynced `task.start` refusal, untracked remote-only `remove` guard
+// - `file.get` hold & failure mirror-hold until `station_file` + `release`, and `SYNC_ANSWER_MS` `syncing: true` join
+// - Startup `movePrepared` + `Remoting::archived` `close_session(session, now)` removing prepared dir AND remote room
+// - `sweep` (24h idle + pool idle cap 2), throttled `Remoting::fire`/`delay` `DiskRelieveState` (soft 1h & critical 2m + room eviction)
+// - Commit lease + pre-mutation launch revocation + expired lease reclaim + stale `sync.commit` refusal
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "host_shim"
+import "station_jobs"
+import "station_ops"
+import "station_sessions_host"
+import "station_sys"
+
+fn ds_task(h : DsHarness, args : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+  let fs : Array[(String, base_codec::Json)] = [("station", base_codec::json_str("station-B"))]
+  for kv in args { fs.push(kv) }
+  h.tool_a("station_task", "s1", base_codec::json_obj(fs))
+}
+
+fn ds_file(h : DsHarness, args : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+  let fs : Array[(String, base_codec::Json)] = [("station", base_codec::json_str("station-B"))]
+  for kv in args { fs.push(kv) }
+  h.tool_a("station_file", "s1", base_codec::json_obj(fs))
+}
+
+fn ds_raw_b(h : DsHarness, req : base_codec::Json, bytes : Option[Bytes]) -> Result[base_codec::Json, String] {
+  match h.peer_to_b("station-A", req, raw_bytes=bytes) {
+    Ok(hr) => Ok(hr.response)
+    Err(e) => Err(e.message)
+  }
+}
+
+test "dirsync parity(1,11,13,15,19,25,26): blobId, sync.put piece & .part verification, beforeSafe, pre-dirsync refusal, movePrepared/archived close_session, untracked remove" {
+  let tmp = station_sys::tmpdir() + "/sf-ds-shell-" + host_shim::pid().to_string()
+  ds_must(station_sys::mkdir_p(tmp), "mkdir tmp")
+  ds_must(host_native::acquire_shell(tmp), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+
+  ds_must(git_blob_sha1("hello\n".to_bytes()) == "ce013625030ba8dba906f756967f9e9ca394464a", "hello blobId")
+  ds_must(git_blob_sha1(Bytes::new(0)) == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty blobId")
+
+  let h = DsHarness::open("p1")
+  let home = h.root + "/home"
+  h.a.register_session("s1", home, h.clock[0])
+  let room = ds_room_of(h.b, "s1")
+
+  let d19 = home + "/repo19"
+  ds_write(d19 + "/f", "1\n")
+  h.faults.legacy_no_dirsync = true
+  match ds_task(h, [("key", base_codec::json_str("oldk")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(d19))]) {
+    Err(e) => ds_must(e.contains("from before directory sync"), "old prepare refusal: " + e)
+    Ok(_) => panic("expected old prepare refusal")
+  }
+  h.faults.legacy_no_dirsync = false
+  ds_must(ds_task(h, [("key", base_codec::json_str("oldk")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(d19))]).is_ok(), "prepare ok")
+  h.faults.legacy_no_dirsync = true
+  match ds_task(h, [("key", base_codec::json_str("oldk")), ("action", base_codec::json_str("start"))]) {
+    Err(e) => ds_must(e.contains("nothing was started") && (e.contains("cannot sync directories") || e.contains("unsupported peer method")), "downgraded start refusal: " + e)
+    Ok(_) => panic("expected downgraded start refusal")
+  }
+  h.faults.legacy_no_dirsync = false
+  match ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("task.start")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("oldk"))]), None) {
+    Err(e) => ds_must(e.contains("has not been synced"), "unsynced task.start: " + e)
+    Ok(_) => panic("expected unsynced refusal")
+  }
+
+  h.faults.before_safe = true
+  ds_must(ds_task(h, [("key", base_codec::json_str("bs1")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(d19))]).is_ok(), "bs1 prepare")
+  match ds_task(h, [("key", base_codec::json_str("bs1")), ("action", base_codec::json_str("start"))]) {
+    Err(e) => ds_must(e.contains("cannot protect remote results"), "beforeSafe refusal: " + e)
+    Ok(_) => panic("expected beforeSafe refusal")
+  }
+  ds_must(h.b.remoting.procs.keys().length() == 0, "0 jobs started on beforeSafe")
+  h.faults.before_safe = false
+
+  let d15 = home + "/raw15"
+  ds_write(d15 + "/f", "f\n")
+  let prep15 = match ds_task(h, [("key", base_codec::json_str("k15")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(d15))]) { Ok(v) => v; Err(e) => panic(e) }
+  let m15 = field(prep15, "dir")
+  let beg15 = match ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.begin")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("k15")), ("safe", base_codec::json_int(1))]), None) { Ok(v) => v; Err(e) => panic(e) }
+  let sid15 = field(beg15, "id")
+  let blobs15 = room + "/sync/" + m15 + "/blobs"
+  let payload = Bytes::new(1000)
+  for i in 0..<1000 { payload[i] = ((i * 31 + 7) % 251) as Byte }
+  let h15 = git_blob_sha1(payload)
+  let piece_j = fn(hh : String, tot : Int, off : Int, ln : Int) -> base_codec::Json { base_codec::json_arr([base_codec::json_str(hh), base_codec::json_int(tot), base_codec::json_int(off), base_codec::json_int(ln)]) }
+  let put15 = fn(idx : Array[base_codec::Json], raw : Bytes) -> Result[base_codec::Json, String] {
+    ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.put")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("k15")), ("id", base_codec::json_str(sid15)), ("blobs", base_codec::json_arr(idx))]), Some(ds_zstd_pack(client, raw)))
+  }
+  ds_must(put15([piece_j(h15, 1000, 0, 600)], payload.slice(0, 600)).is_ok(), "head piece")
+  ds_must(put15([piece_j(h15, 1000, 0, 600)], payload.slice(0, 600)).is_ok(), "head retry")
+  match put15([piece_j(h15, 1000, 900, 100)], payload.slice(900, 1000)) { Err(e) => ds_must(e.contains("out of order"), "ooo: " + e); Ok(_) => panic("expected ooo") }
+  let old_put = ds_raw_b(h, base_codec::json_obj([
+    ("method", base_codec::json_str("sync.put")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("k15")),
+    ("id", base_codec::json_str(sid15)), ("blobs", base_codec::json_arr([piece_j(h15, 1000, 600, 400)])),
+    ("data", base_codec::json_str(base_codec::base64_encode(ds_zstd_pack(client, payload.slice(600, 1000))))),
+    ("landed", base_codec::json_str(h.a.data + "/nothing")),
+  ]), None)
+  ds_must(old_put.is_ok() && station_sys::lstat_raw(blobs15 + "/" + h15 + ".part").is_none() && station_sys::lstat_raw(blobs15 + "/" + h15).is_some(), "legacy rest + spoofed landed")
+  ds_must(put15([piece_j(h15, 1000, 0, 600), piece_j(h15, 1000, 600, 400)], payload).is_ok(), "duplicate blob skipped")
+  let bad_h = git_blob_sha1("other-blob".to_bytes())
+  match put15([piece_j(bad_h, 10, 0, 10)], "wrongbytes".to_bytes()) { Err(e) => ds_must(e.contains("does not match its id"), "bad hash: " + e); Ok(_) => panic("expected bad hash") }
+  match put15([piece_j("not an id", 1, 0, 1)], "x".to_bytes()) { Err(e) => ds_must(e.contains("bad piece"), "bad id: " + e); Ok(_) => panic("expected bad id") }
+  match put15([piece_j(h15, 10, 5, 6)], "123456".to_bytes()) { Err(e) => ds_must(e.contains("bad piece"), "oob: " + e); Ok(_) => panic("expected oob") }
+  match put15([piece_j(h15, 10, 0, 10)], "12345".to_bytes()) { Err(e) => ds_must(e.contains("do not match their data"), "short: " + e); Ok(_) => panic("expected short") }
+  match ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.put")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("k15")), ("id", base_codec::json_str(sid15)), ("blobs", base_codec::json_arr([piece_j(h15, 1000, 600, 400)])), ("data", base_codec::json_str("abc"))]), None) {
+    Err(_) => ()
+    Ok(_) => panic("expected bad base64 refusal")
+  }
+  let v25 = "valid-part-content-25".to_bytes()
+  let vh25 = git_blob_sha1(v25)
+  ds_write_bytes(blobs15 + "/" + vh25 + ".part", v25)
+  ds_must(put15([piece_j(vh25, v25.length(), 10, v25.length() - 10)], v25.slice(10, v25.length())).is_ok(), "valid .part retry commits")
+  ds_must(station_sys::lstat_raw(blobs15 + "/" + vh25).is_some() && station_sys::lstat_raw(blobs15 + "/" + vh25 + ".part").is_none(), "valid .part renamed")
+  let bh25 = git_blob_sha1("bad-part-25".to_bytes())
+  ds_write_bytes(blobs15 + "/" + bh25 + ".part", "aaaaaaaaaaa".to_bytes())
+  ds_must(put15([piece_j(bh25, 11, 5, 6)], "art-25".to_bytes()).is_err(), "bad .part refused")
+  ds_must(station_sys::lstat_raw(blobs15 + "/" + bh25 + ".part").is_none(), "bad .part removed")
+  let eh25 = git_blob_sha1(Bytes::new(0))
+  ds_write_bytes(blobs15 + "/" + eh25 + ".part", "not-empty".to_bytes())
+  ds_must(put15([piece_j(eh25, 0, 0, 0)], Bytes::new(0)).is_err(), "oversize empty .part refused")
+  ds_write_bytes(blobs15 + "/" + eh25 + ".part", Bytes::new(0))
+  ds_must(put15([piece_j(eh25, 0, 0, 0)], Bytes::new(0)).is_ok(), "0-byte .part commits")
+
+  let rm_only = room + "/work/" + m15 + "/remote-only"
+  ds_write(rm_only + "/artifact.txt", "keep\n")
+  let c_untracked = match ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.commit")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("k15")), ("id", base_codec::json_str(sid15)), ("set", base_codec::json_arr([])), ("remove", base_codec::json_arr([base_codec::json_str("remote-only/artifact.txt")])), ("final", base_codec::json_bool(true))]), None) { Ok(v) => v; Err(e) => panic(e) }
+  ds_must(match base_codec::json_get(c_untracked, "removed") { Some(Num(n, _)) => n.to_int() == 0; _ => false }, "untracked removed == 0")
+  ds_must(ds_read(rm_only + "/artifact.txt") == Some("keep\n"), "remote-only file preserved")
+
+  // Run a real task so `used/<hash("s1")>` records `station-B`, then test `movePrepared` + P0-1 `Remoting::archived` (`close_session(session, now)`):
+  // must remove A's `prepared/<hash(s1)>`, send real `session.close` to B, and remove B's remote session room!
+  ds_must(ds_task(h, [("key", base_codec::json_str("k15")), ("action", base_codec::json_str("start"))]).is_ok(), "k15 start")
+  let _ = h.wait_task_done("s1", "k15")
+  ds_must(ds_task(h, [("key", base_codec::json_str("k15-keep")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true"))]).is_ok(), "k15-keep prep")
+  let prep_root = h.a.remoting.root + "/prepared"
+  let s1_hash = ds_session_hash("s1")
+  let own_prep = prep_root + "/" + s1_hash
+  let entries = station_sys::read_dir_under_nofollow(prep_root, s1_hash).unwrap_or([])
+  ds_must(entries.length() > 0, "per-session prepared files exist")
+  let first_pf = entries[0].0
+  ds_must(station_sys::rename(own_prep + "/" + first_pf, prep_root + "/" + first_pf), "move flat")
+  let moved : Array[Bool] = [false]
+  match h.a.remoting.hosts {
+    Some(ah) => { let _ = ah.actors.call_raw("#remote", "movePrepared", [], None, fn(_ : Result[base_codec::Json, String]) -> Unit { moved[0] = true }) }
+    None => panic("a hosts")
+  }
+  for _ in 0..<100 {
+    h.drain()
+    if moved[0] { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(moved[0] && station_sys::lstat_raw(own_prep + "/" + first_pf).is_some(), "startup movePrepared restored flat file into session dir")
+  ds_must(ds_dir_exists(room), "B remote session room exists before archive")
+  h.a.remoting.archived("s1")
+  for _ in 0..<100 {
+    h.drain()
+    if h.faults.session_close_calls >= 1 && station_sys::lstat_raw(own_prep).is_none() && station_sys::lstat_raw(room).is_none() { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(h.faults.session_close_calls >= 1, "Remoting::archived sent session.close to B (P0-1 since=now), seen=" + h.faults.methods_seen.join(",") + " used=" + station_sys::read_dir(h.a.remoting.root + "/used").unwrap_or([]).join(","))
+  ds_must(station_sys::lstat_raw(own_prep).is_none(), "Remoting::archived removed A prepared dir")
+  ds_must(station_sys::lstat_raw(room).is_none(), "session.close removed B remote session room")
+
+  h.close()
+  host_native::release_shell()
+  ds_rm_rf(tmp)
+}
+
+test "dirsync parity(8,9,16,17,18): typed NoBytes legacy chunking, bulk serialization most==1 + >8 uploads, syncing join, back hold & failed download release" {
+  let tmp = station_sys::tmpdir() + "/sf-ds-shell2-" + host_shim::pid().to_string()
+  ds_must(station_sys::mkdir_p(tmp), "mkdir tmp")
+  ds_must(host_native::acquire_shell(tmp), "acquire_shell")
+  let h = DsHarness::open("p2")
+  let home = h.root + "/home"
+  h.a.register_session("s1", home, h.clock[0])
+  let room = ds_room_of(h.b, "s1")
+
+  // Typed NoBytes fallback through REAL `Remoting::ask` -> `remote_ports.pion` -> `Remoting::upload_chunks_base64_file` + `remote_bring_back.pion`
+  // Truly incompressible 3 MiB + 17 B input (dirsync.test.ts:396): >=5 sync.put requests, >=12 file.put & file.get chunks, byte-for-byte match.
+  h.faults.no_bytes = true
+  let old_d = home + "/old16"
+  let big = ds_incompressible_bytes(3 * 1024 * 1024 + 17)
+  ds_write_bytes(old_d + "/big.bin", big)
+  ds_must(ds_task(h, [("key", base_codec::json_str("k16")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("cp big.bin out.bin")), ("dir", base_codec::json_str(old_d)), ("back", base_codec::json_arr([base_codec::json_str("out.bin")]))]).is_ok(), "k16 prepare")
+  let before_sput = h.faults.sync_put_base64_calls
+  let s16 = match ds_task(h, [("key", base_codec::json_str("k16")), ("action", base_codec::json_str("start"))]) { Ok(v) => v; Err(e) => panic("k16 start: " + e) }
+  let sent16 = base_codec::json_get(base_codec::json_get(s16, "sync").unwrap_or(base_codec::json_null()), "sent").unwrap_or(base_codec::json_null())
+  let reqs16 = match base_codec::json_get(sent16, "requests") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+  ds_must(reqs16 >= 5 && h.faults.sync_put_base64_calls - before_sput >= 5, "3 MiB incompressible synced in >=5 base64 requests, got reqs=" + reqs16.to_string() + " calls=" + (h.faults.sync_put_base64_calls - before_sput).to_string())
+  let mir_big = match station_sys::read_file_strict(room + "/work/old16/big.bin") { Ok(b) => b; Err(_) => panic("read mirror big.bin") }
+  ds_must(ds_bytes_eq(mir_big, big), "mirror big.bin byte-for-byte identical")
+  let _ = h.wait_task_done("s1", "k16")
+  let back_big = match station_sys::read_file_strict(home + "/station-back/k16/out.bin") { Ok(b) => b; Err(_) => panic("read back out.bin") }
+  ds_must(ds_bytes_eq(back_big, big), "k16 back out.bin byte-for-byte identical")
+
+  let up_in = home + "/up16.bin"
+  ds_write_bytes(up_in, big)
+  let zero_in = home + "/zero16.bin"
+  ds_write_bytes(zero_in, Bytes::new(0))
+  ds_must(ds_task(h, [("key", base_codec::json_str("up16")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("cp input.bin copy.bin"))]).is_ok(), "up16 prepare")
+  let before_fput = h.faults.file_put_base64_calls
+  let up_res = match ds_file(h, [("key", base_codec::json_str("up16")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(up_in)), ("path", base_codec::json_str("input.bin"))]) { Ok(v) => v; Err(e) => panic("up16 upload: " + e) }
+  ds_must(match base_codec::json_get(up_res, "bytes") { Some(Num(n, _)) => n.to_int() == big.length(); _ => false }, "up16 bytes")
+  ds_must(h.faults.file_put_base64_calls - before_fput >= 12, "3 MiB NoBytes upload chunked in >=12 base64 pieces")
+  let z_res = match ds_file(h, [("key", base_codec::json_str("up16")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(zero_in)), ("path", base_codec::json_str("zero.bin"))]) { Ok(v) => v; Err(e) => panic("zero16 upload: " + e) }
+  ds_must(match base_codec::json_get(z_res, "bytes") { Some(Num(n, _)) => n.to_int() == 0; _ => false }, "0-byte NoBytes upload ok")
+  ds_must(ds_task(h, [("key", base_codec::json_str("up16")), ("action", base_codec::json_str("start"))]).is_ok(), "up16 start")
+  let _ = h.wait_task_done("s1", "up16")
+  let before_fget = h.faults.file_get_calls
+  let down_res = match ds_file(h, [("key", base_codec::json_str("up16")), ("direction", base_codec::json_str("download")), ("path", base_codec::json_str("copy.bin")), ("local", base_codec::json_str("copy16.bin"))]) { Ok(v) => v; Err(e) => panic("up16 download: " + e) }
+  ds_must(match base_codec::json_get(down_res, "bytes") { Some(Num(n, _)) => n.to_int() == big.length(); _ => false }, "copy16 bytes")
+  ds_must(h.faults.file_get_calls - before_fget >= 12, "3 MiB NoBytes download chunked in >=12 file.get calls")
+  let copy16 = match station_sys::read_file_strict(home + "/copy16.bin") { Ok(b) => b; Err(_) => panic("read copy16.bin") }
+  ds_must(ds_bytes_eq(copy16, big), "copy16.bin byte-for-byte identical")
+
+  // P1-2: Multi-chunk `fetch_remote_file_chunked` (>256 KiB across >=2 `file.get` calls, byte-for-byte intact)
+  // + over-limit (>16 MiB) file rejected into `notInPatch` without truncation.
+  let client_p2 = builders_core::ShellClient::new()
+  let d_patch = home + "/patch-multi"
+  let sb_large = StringBuilder::new()
+  for li in 0..<8000 { sb_large.write_string("line-" + li.to_string() + "-abcdefghijklmnopqrstuvwxyz0123456789\n") }
+  ds_write(d_patch + "/large.txt", sb_large.to_string())
+  ds_write(d_patch + "/over.bin", "small\n")
+  let git_p2 = fn(gargs : Array[String]) -> Unit {
+    let full : Array[base_codec::Json] = [base_codec::json_str("-C"), base_codec::json_str(d_patch), base_codec::json_str("-c"), base_codec::json_str("user.name=lin"), base_codec::json_str("-c"), base_codec::json_str("user.email=lin@example.com")]
+    for g in gargs { full.push(base_codec::json_str(g)) }
+    let _ = client_p2.shell_call_wait("proc.run", base_codec::json_obj([("command", base_codec::json_str("git")), ("args", base_codec::json_arr(full)), ("timeoutMs", base_codec::json_num(15000.0))]), None)
+  }
+  git_p2(["init", "-q"]); git_p2(["add", "-A"]); git_p2(["commit", "-q", "-m", "init"])
+  ds_must(ds_task(h, [("key", base_codec::json_str("pm1")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("printf 'TAIL-MARKER\\n' >> large.txt && dd if=/dev/zero bs=1024 count=16385 of=over.bin 2>/dev/null")), ("dir", base_codec::json_str(d_patch))]).is_ok(), "pm1 prep")
+  let fget_before_pm1 = h.faults.file_get_calls
+  ds_must(ds_task(h, [("key", base_codec::json_str("pm1")), ("action", base_codec::json_str("start"))]).is_ok(), "pm1 start")
+  let _ = h.wait_task_done("s1", "pm1")
+  ds_must(h.faults.file_get_calls - fget_before_pm1 >= 2, "pm1 bring_back_dir_changes looped >=2 file.get chunks for >256 KiB large.txt")
+  let remote_large = match station_sys::read_file_strict(room + "/work/patch-multi/large.txt") { Ok(b) => b; Err(_) => panic("read remote large.txt") }
+  let fetched_large : Array[Option[Bytes]] = []
+  let fget_before_chk = h.faults.file_get_calls
+  h.a.remoting.fetch_remote_file_chunked(Some("ws1"), "ws1", "station-B", "s1", "pm1", "patch-multi/large.txt", BRING_BACK_PATCH_MAX, 0L, [], fn(r : Option[Bytes]) -> Unit { fetched_large.push(r) })
+  for _ in 0..<100 { h.drain(); if fetched_large.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(h.faults.file_get_calls - fget_before_chk >= 2, "fetch_remote_file_chunked used >=2 requests for >256 KiB file")
+  match fetched_large[0] {
+    Some(b) => ds_must(ds_bytes_eq(b, remote_large) && b.length() > 300_000, "fetch_remote_file_chunked assembled full multi-chunk file byte-for-byte")
+    None => panic("expected full multi-chunk large.txt")
+  }
+  let fetched_over : Array[Option[Bytes]] = []
+  h.a.remoting.fetch_remote_file_chunked(Some("ws1"), "ws1", "station-B", "s1", "pm1", "patch-multi/over.bin", BRING_BACK_PATCH_MAX, 0L, [], fn(r : Option[Bytes]) -> Unit { fetched_over.push(r) })
+  for _ in 0..<100 { h.drain(); if fetched_over.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(fetched_over.length() == 1 && fetched_over[0].is_none(), ">16 MiB over.bin rejected (None -> notInPatch) without truncation")
+  let mut saw_not_in_patch = false
+  match h.a.remoting.notices.pending.get("s1") {
+    Some(ns) => { for t in ns { if t.text.contains("notInPatch") && t.text.contains("over.bin") { saw_not_in_patch = true } } }
+    None => ()
+  }
+  ds_must(saw_not_in_patch, ">16 MiB over.bin explicitly listed in notInPatch")
+
+  // P1-3: Short-read fail-closed on chunked upload when file shrinks mid-transfer
+  let shrink_in = home + "/shrink.bin"
+  ds_write_bytes(shrink_in, ds_incompressible_bytes(300 * 1024))
+  ds_must(ds_task(h, [("key", base_codec::json_str("up-shrink")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true"))]).is_ok(), "up-shrink prep")
+  h.faults.hold_file_put = true
+  let shrink_res : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_file", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("up-shrink")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(shrink_in)), ("path", base_codec::json_str("shrink.bin"))]), fn(r : Result[base_codec::Json, String]) -> Unit { shrink_res.push(r) })
+  for _ in 0..<100 {
+    h.drain()
+    if h.faults.held.length() >= 1 { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(h.faults.held.length() == 1, "first base64 chunk of shrink.bin held")
+  // Truncate the open file in place before the second chunk is read
+  let _ = client_p2.shell_call_wait("proc.run", base_codec::json_obj([("command", base_codec::json_str("truncate")), ("args", base_codec::json_arr([base_codec::json_str("-s"), base_codec::json_str("100"), base_codec::json_str(shrink_in)])), ("timeoutMs", base_codec::json_num(5000.0))]), None)
+  h.faults.hold_file_put = false
+  let _ = h.release_held()
+  for _ in 0..<100 {
+    h.drain()
+    if shrink_res.length() >= 1 { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(shrink_res.length() == 1, "shrink upload finished")
+  match shrink_res[0] {
+    Err(e) => ds_must(e.contains("shorter"), "short read failed closed with shorter error: " + e)
+    Ok(_) => panic("short read must fail closed, never report success")
+  }
+  // P1-3b: Pre-NoBytes atomic replace sends ORIGINAL open fd content; pre-NoBytes truncate fails closed with `"shorter"`.
+  let repl_in = home + "/repl-nobytes.bin"
+  let repl_orig = "ORIGINAL-CONTENT-BEFORE-NOBYTES-FALLBACK\n".to_bytes()
+  ds_write_bytes(repl_in, repl_orig)
+  ds_must(ds_task(h, [("key", base_codec::json_str("up-repl")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true"))]).is_ok(), "up-repl prep")
+  h.faults.hold_ask_file_no_bytes = true
+  let repl_res : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_file", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("up-repl")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(repl_in)), ("path", base_codec::json_str("repl.bin"))]), fn(r : Result[base_codec::Json, String]) -> Unit { repl_res.push(r) })
+  for _ in 0..<100 { h.drain(); if h.faults.held_no_bytes.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(h.faults.held_no_bytes.length() == 1, "AskFile held before NoBytes reply (replace)")
+  ds_write(repl_in, "REPLACED-DIFFERENT-FILE\n")
+  let nb1 = h.faults.held_no_bytes[0]; h.faults.held_no_bytes.clear(); h.faults.hold_ask_file_no_bytes = false
+  nb1.tell_no_bytes("that station takes files only in chunks (it is not updated yet)")
+  for _ in 0..<100 { h.drain(); if repl_res.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(repl_res.length() == 1 && repl_res[0].is_ok(), "atomic replace before NoBytes succeeded with original fd")
+  let got_repl = match station_sys::read_file_strict(room + "/work/repl.bin") { Ok(b) => b; Err(_) => panic("read repl.bin") }
+  ds_must(ds_bytes_eq(got_repl, repl_orig), "NoBytes fallback uploaded ORIGINAL fd content, not replaced file")
+
+  let trunc_in = home + "/trunc-nobytes.bin"
+  ds_write_bytes(trunc_in, ds_incompressible_bytes(64 * 1024))
+  ds_must(ds_task(h, [("key", base_codec::json_str("up-trunc")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true"))]).is_ok(), "up-trunc prep")
+  h.faults.hold_ask_file_no_bytes = true
+  let trunc_res : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_file", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("up-trunc")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(trunc_in)), ("path", base_codec::json_str("trunc.bin"))]), fn(r : Result[base_codec::Json, String]) -> Unit { trunc_res.push(r) })
+  for _ in 0..<100 { h.drain(); if h.faults.held_no_bytes.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(h.faults.held_no_bytes.length() == 1, "AskFile held before NoBytes reply (truncate)")
+  let _ = client_p2.shell_call_wait("proc.run", base_codec::json_obj([("command", base_codec::json_str("truncate")), ("args", base_codec::json_arr([base_codec::json_str("-s"), base_codec::json_str("10"), base_codec::json_str(trunc_in)])), ("timeoutMs", base_codec::json_num(5000.0))]), None)
+  let nb2 = h.faults.held_no_bytes[0]; h.faults.held_no_bytes.clear(); h.faults.hold_ask_file_no_bytes = false
+  nb2.tell_no_bytes("that station takes files only in chunks (it is not updated yet)")
+  for _ in 0..<100 { h.drain(); if trunc_res.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  match trunc_res[0] {
+    Err(e) => ds_must(e.contains("shorter"), "pre-NoBytes truncate failed closed with shorter: " + e)
+    Ok(_) => panic("pre-NoBytes truncate must fail closed, never report success")
+  }
+  h.faults.no_bytes = false
+
+  // P1-3 + P2-4: Atomic staged local upload preserves existing 512 KiB target on chunk-2 short read,
+  // AND queued uploads do NOT open source fds while waiting; concurrent list completes while head upload is still held!
+  let self_buf = ds_incompressible_bytes(600 * 1024 + 7)
+  let self_in = home + "/self-up.bin"
+  ds_write_bytes(self_in, self_buf)
+  let self_prep_res : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_task", "s1", base_codec::json_obj([("station", base_codec::json_str("station-A")), ("key", base_codec::json_str("self-up")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true"))]), fn(r : Result[base_codec::Json, String]) -> Unit { self_prep_res.push(r) })
+  for _ in 0..<100 { h.drain(); if self_prep_res.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(self_prep_res.length() == 1 && self_prep_res[0].is_ok(), "self-up prepare")
+  let self_up_res : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_file", "s1", base_codec::json_obj([("station", base_codec::json_str("station-A")), ("key", base_codec::json_str("self-up")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(self_in)), ("path", base_codec::json_str("self-out.bin"))]), fn(r : Result[base_codec::Json, String]) -> Unit { self_up_res.push(r) })
+  for _ in 0..<200 { h.drain(); if self_up_res.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(self_up_res.length() == 1 && self_up_res[0].is_ok(), "local staged upload succeeded")
+  let self_room = ds_room_of(h.a, "s1")
+  let self_got = match station_sys::read_file_strict(self_room + "/work/self-out.bin") { Ok(b) => b; Err(_) => panic("read self-out.bin") }
+  ds_must(ds_bytes_eq(self_got, self_buf), "local staged upload byte-for-byte identical")
+
+  // Target path already has 512 KiB `orig_512k` (seed A); new 600 KiB source (seed B) writes >= 256 KiB chunk 0 to temp spool file,
+  // then source is truncated before chunk 1 -> error + `orig_512k` intact byte-for-byte + temp spool file deleted!
+  let orig_512k = ds_incompressible_bytes_seeded(512 * 1024, 0x2545F4914F6CDD1DL)
+  let preserve_dst = self_room + "/work/self-preserve.bin"
+  ds_write_bytes(preserve_dst, orig_512k)
+  let bad_src = home + "/local-trunc.bin"
+  let bad_600k = ds_incompressible_bytes_seeded(600 * 1024, 0x9E3779B97F4A7C15L)
+  ds_must(orig_512k[0] != bad_600k[0], "distinct seeds differ from byte 0")
+  ds_write_bytes(bad_src, bad_600k)
+  let spool_dir = h.a.remoting.root + "/spool"
+  let spool_before : Map[String, Bool] = Map::new()
+  for name in station_sys::read_dir(spool_dir).unwrap_or([]) { spool_before.set(name, true) }
+  let bad_res : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_file", "s1", base_codec::json_obj([("station", base_codec::json_str("station-A")), ("key", base_codec::json_str("self-up")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(bad_src)), ("path", base_codec::json_str("self-preserve.bin"))]), fn(r : Result[base_codec::Json, String]) -> Unit { bad_res.push(r) })
+  // Drive until WaitPool receives `LocalUploadCopyJob`, pause after chunk 0 (>= 256 KiB written to `spool/.part.*`), then truncate!
+  let mut job_opt : Option[LocalUploadCopyJob] = None
+  for _ in 0..<100 {
+    h.a.engine.tr.drain()
+    let _ = h.pump_plane(h.a)
+    let _ = DsHarness::pump_replies(h.a)
+    match DsHarness::take_local_upload_job(h.a) {
+      Some(j) => { job_opt = Some(j); break }
+      None => ()
+    }
+    let _ = h.pump_shell_events(10L)
+  }
+  let job = match job_opt { Some(j) => j; None => panic("expected LocalUploadCopyJob in WaitPool") }
+  let inflight = match job.open_and_copy_first_chunk() { Some(i) => i; None => panic("expected 600 KiB job paused after chunk 0") }
+  let part_path = inflight.real_self + "/" + inflight.part_rel
+  ds_must(file_size(part_path).unwrap_or(0L) >= 262144L, "chunk 0 wrote >= 256 KiB to temp spool part")
+  ds_must(station_sys::truncate_in_place(bad_src, 100L), "truncate bad_src in place")
+  inflight.finish()
+  for _ in 0..<200 { h.drain(); if bad_res.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(bad_res.length() == 1, "local chunk-2 upload completed")
+  match bad_res[0] {
+    Err(e) => ds_must(e.contains("shorter"), "local chunk-2 short read failed closed: " + e)
+    Ok(v) => panic("local chunk-2 short read must fail closed, got Ok=" + base_codec::json_stringify(v) + " bad_src_sz=" + file_size(bad_src).unwrap_or(-1L).to_string())
+  }
+  let after_preserve = match station_sys::read_file_strict(preserve_dst) { Ok(b) => b; Err(_) => panic("read preserved 512 KiB target") }
+  ds_must(ds_bytes_eq(after_preserve, orig_512k), "512 KiB existing destination file intact byte-for-byte after mid-upload failure")
+  ds_must(station_sys::lstat_raw(part_path).is_none(), "temp spool file deleted after mid-upload failure")
+
+  // P2-4: Hold head upload; verify queued subsequent upload holds 0 open FDs AND concurrent list completes WHILE head is STILL held!
+  let head_in = home + "/head-hold.bin"
+  let queued_in = home + "/queued-lazy-fd.bin"
+  ds_write(head_in, "head-payload\n")
+  ds_write(queued_in, "queued-payload\n")
+  h.faults.hold_file_put = true
+  let head_res : Array[Result[base_codec::Json, String]] = []
+  let queued_res : Array[Result[base_codec::Json, String]] = []
+  let conc_list_res : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_file", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("up-repl")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(head_in)), ("path", base_codec::json_str("head-hold.bin"))]), fn(r : Result[base_codec::Json, String]) -> Unit { head_res.push(r) })
+  for _ in 0..<100 { h.drain(); if h.faults.held.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(h.faults.held.length() == 1, "head upload held")
+  h.a.remoting.tool("station_file", "s1", base_codec::json_obj([("station", base_codec::json_str("station-A")), ("key", base_codec::json_str("self-up")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(queued_in)), ("path", base_codec::json_str("queued-lazy-fd.bin"))]), fn(r : Result[base_codec::Json, String]) -> Unit { queued_res.push(r) })
+  h.a.remoting.tool("station_task", "s1", base_codec::json_obj([("station", base_codec::json_str("station-A")), ("action", base_codec::json_str("list"))]), fn(r : Result[base_codec::Json, String]) -> Unit { conc_list_res.push(r) })
+  for _ in 0..<100 { h.drain(); if conc_list_res.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(conc_list_res.length() == 1 && conc_list_res[0].is_ok() && h.faults.held.length() == 1 && head_res.length() == 0, "concurrent list completed WHILE head upload was still held")
+  // Verify `/proc/self/fd` has zero open FDs pointing to `queued-lazy-fd.bin` while it is still queued!
+  let mut queued_fd_open = false
+  for fd_name in station_sys::read_dir("/proc/self/fd").unwrap_or([]) {
+    match station_sys::readlink("/proc/self/fd/" + fd_name) {
+      Some(t) if t.ends_with("/queued-lazy-fd.bin") => queued_fd_open = true
+      _ => ()
+    }
+  }
+  ds_must(!queued_fd_open, "queued upload must NOT open source fd before acquiring execution slot")
+  h.faults.hold_file_put = false
+  let _ = h.release_held()
+  for _ in 0..<200 { h.drain(); if head_res.length() >= 1 && queued_res.length() >= 1 { break }; let _ = h.pump_shell_events(10L) }
+  ds_must(head_res.length() == 1 && head_res[0].is_ok() && queued_res.length() == 1 && queued_res[0].is_ok(), "held head + lazily-opened queued upload both completed")
+
+  // P1-4: Small `max_pending = 2`, hold active upload to fill queue with 5 uploads (> max_pending),
+  // then submit 2 dir syncs (`syncPut`); all 7 complete with 0 errors and `bulk_max_concurrent == 1`!
+  h.faults.bulk_max_concurrent = 0
+  let orig_max_pending = match h.a.remoting.hosts { Some(ah) => { let o = ah.remote.bulk_queue.max_pending; ah.remote.bulk_queue.max_pending = 2; o }; None => 64 }
+  let bd1 = home + "/bulk1"; let bd2 = home + "/bulk2"
+  ds_write(bd1 + "/f1", "bulk-1\n"); ds_write(bd2 + "/f2", "bulk-2\n")
+  ds_must(ds_task(h, [("key", base_codec::json_str("bk1")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(bd1))]).is_ok(), "bk1 prep")
+  ds_must(ds_task(h, [("key", base_codec::json_str("bk2")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(bd2))]).is_ok(), "bk2 prep")
+  ds_must(ds_task(h, [("key", base_codec::json_str("bku")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true"))]).is_ok(), "bku prep")
+  let bulk_in = home + "/bulk-up.bin"
+  ds_write(bulk_in, "bulk-upload-payload\n")
+  let r_ok : Array[Int] = [0]
+  let bk_ok : Array[Int] = [0]
+  let r_err : Array[String] = []
+  let on_bk = fn(r : Result[base_codec::Json, String]) -> Unit { match r { Ok(_) => { r_ok[0] += 1; bk_ok[0] += 1 }; Err(e) => r_err.push("bk:" + e) } }
+  let on_r = fn(r : Result[base_codec::Json, String]) -> Unit { match r { Ok(_) => r_ok[0] += 1; Err(e) => r_err.push(e) } }
+  h.faults.hold_file_put = true
+  for i in 0..<5 {
+    h.a.remoting.tool("station_file", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("bku")), ("direction", base_codec::json_str("upload")), ("local", base_codec::json_str(bulk_in)), ("path", base_codec::json_str("in-" + i.to_string() + ".bin"))]), on_r)
+  }
+  for _ in 0..<100 {
+    h.drain()
+    if h.faults.held.length() >= 1 { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(h.faults.held.length() == 1, "active upload held while 4 more uploads queued past max_pending=2")
+  h.a.remoting.tool("station_task", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("bk1")), ("action", base_codec::json_str("start"))]), on_bk)
+  h.a.remoting.tool("station_task", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("bk2")), ("action", base_codec::json_str("start"))]), on_bk)
+  for _ in 0..<20 { h.drain(); let _ = h.pump_shell_events(10L) }
+  h.faults.hold_file_put = false
+  let _ = h.release_held()
+  for _ in 0..<400 {
+    h.drain()
+    if r_ok[0] + r_err.length() == 7 { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  match h.a.remoting.hosts { Some(ah) => ah.remote.bulk_queue.max_pending = orig_max_pending; None => () }
+  ds_must(r_err.length() == 0 && r_ok[0] == 7 && bk_ok[0] == 2, "queued uploads never crowd out syncPut (ok=" + r_ok[0].to_string() + " bk_ok=" + bk_ok[0].to_string() + " errs=" + r_err.join(",") + ")")
+  ds_must(h.faults.bulk_max_concurrent == 1, "bulk serialized most==1, got " + h.faults.bulk_max_concurrent.to_string())
+  let _ = h.wait_task_done("s1", "bk1")
+  let _ = h.wait_task_done("s1", "bk2")
+
+  // SYNC_ANSWER_MS `syncing: true` join
+  let d18 = home + "/sync18"
+  ds_write(d18 + "/f", "payload-18\n")
+  ds_must(ds_task(h, [("key", base_codec::json_str("k18")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(d18))]).is_ok(), "k18 prep")
+  let begins_before = h.faults.methods_seen.length()
+  h.faults.hold_sync_put = true
+  let ans1 : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_task", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("k18")), ("action", base_codec::json_str("start"))]), fn(r : Result[base_codec::Json, String]) -> Unit { ans1.push(r) })
+  for _ in 0..<100 {
+    h.drain()
+    if h.faults.held.length() >= 1 { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(h.faults.held.length() == 1, "sync.put held")
+  h.advance(45_000L)
+  ds_must(ans1.length() == 1, "first start answered syncing")
+  match ans1[0] { Ok(j) => ds_must(flag_of(j, "syncing") && field(j, "note").contains("same key"), "syncing note"); Err(e) => panic(e) }
+  let ans2 : Array[Result[base_codec::Json, String]] = []
+  h.a.remoting.tool("station_task", "s1", base_codec::json_obj([("station", base_codec::json_str("station-B")), ("key", base_codec::json_str("k18")), ("action", base_codec::json_str("start"))]), fn(r : Result[base_codec::Json, String]) -> Unit { ans2.push(r) })
+  h.drain()
+  h.advance(45_000L)
+  ds_must(ans2.length() == 1, "second start answered syncing")
+  match ans2[0] { Ok(j) => ds_must(flag_of(j, "syncing"), "second start joined same sync"); Err(e) => panic(e) }
+  let mut begins_during = 0
+  for i in begins_before..<h.faults.methods_seen.length() { if h.faults.methods_seen[i].ends_with(":sync.begin") { begins_during += 1 } }
+  ds_must(begins_during == 1, "only 1 sync.begin while joined, got " + begins_during.to_string())
+  h.faults.hold_sync_put = false
+  let _ = h.release_held()
+  let final18 = match ds_task(h, [("key", base_codec::json_str("k18")), ("action", base_codec::json_str("start"))]) { Ok(v) => v; Err(e) => panic(e) }
+  let jid18 = field(base_codec::json_get(final18, "job").unwrap_or(base_codec::json_null()), "id")
+  let after18 = match ds_task(h, [("key", base_codec::json_str("k18")), ("action", base_codec::json_str("start"))]) { Ok(v) => v; Err(e) => panic(e) }
+  ds_must(field(base_codec::json_get(after18, "job").unwrap_or(base_codec::json_null()), "id") == jid18, "idempotent start after sync")
+  let _ = h.wait_task_done("s1", "k18")
+
+  // `file.get` hold race
+  let d8 = home + "/back-race"
+  ds_write(d8 + "/input", "in\n")
+  h.faults.hold_file_get = true
+  ds_must(ds_task(h, [("key", base_codec::json_str("br1")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("echo first > trace")), ("dir", base_codec::json_str(d8)), ("back", base_codec::json_arr([base_codec::json_str("trace")]))]).is_ok(), "br1 prep")
+  ds_must(ds_task(h, [("key", base_codec::json_str("br1")), ("action", base_codec::json_str("start"))]).is_ok(), "br1 start")
+  for _ in 0..<100 {
+    h.drain()
+    if h.faults.held.length() > 0 { break }
+    let _ = h.pump_shell_events(20L)
+  }
+  ds_must(h.faults.held.length() > 0, "file.get held")
+  match ds_task(h, [("action", base_codec::json_str("clean")), ("mirror", base_codec::json_str("back-race"))]) { Err(e) => ds_must(e.contains("in use"), "clean while held: " + e); Ok(_) => panic("expected clean in use") }
+  ds_must(ds_task(h, [("key", base_codec::json_str("br2")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("echo second > trace")), ("dir", base_codec::json_str(d8)), ("back", base_codec::json_arr([base_codec::json_str("trace")]))]).is_ok(), "br2 prep")
+  match ds_task(h, [("key", base_codec::json_str("br2")), ("action", base_codec::json_str("start"))]) { Err(e) => ds_must(e.contains("br1"), "br2 refused while br1 collecting: " + e); Ok(_) => panic("expected br2 refusal") }
+  h.faults.hold_file_get = false
+  let _ = h.release_held()
+  for _ in 0..<50 {
+    h.drain()
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(ds_read(home + "/station-back/br1/trace") == Some("first\n"), "br1 brought back")
+  ds_must(ds_task(h, [("key", base_codec::json_str("br2")), ("action", base_codec::json_str("start"))]).is_ok(), "br2 runs after br1")
+  let _ = h.wait_task_done("s1", "br2")
+  ds_must(ds_read(home + "/station-back/br2/trace") == Some("second\n"), "br2 brought back")
+
+  // Failed `file.get` holds mirror until `station_file` + `release`
+  let d9 = home + "/failed-back"
+  ds_write(d9 + "/input", "in\n")
+  h.faults.fail_file_get = true
+  ds_must(ds_task(h, [("key", base_codec::json_str("fb1")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("echo first > trace")), ("dir", base_codec::json_str(d9)), ("back", base_codec::json_arr([base_codec::json_str("trace")]))]).is_ok(), "fb1 prep")
+  ds_must(ds_task(h, [("key", base_codec::json_str("fb1")), ("action", base_codec::json_str("start"))]).is_ok(), "fb1 start")
+  let _ = h.wait_task_done("s1", "fb1")
+  let mut saw_release_notice = false
+  match h.a.remoting.notices.pending.get("s1") {
+    Some(ns) => { for t in ns { if t.text.contains("not brought back") && t.text.contains("station_file") && t.text.contains("release") { saw_release_notice = true } } }
+    None => ()
+  }
+  ds_must(saw_release_notice, "notice mentions not brought back + station_file + release")
+  ds_must(ds_task(h, [("key", base_codec::json_str("fb2")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("echo second > trace")), ("dir", base_codec::json_str(d9))]).is_ok(), "fb2 prep")
+  ds_must(ds_task(h, [("key", base_codec::json_str("fb2")), ("action", base_codec::json_str("start"))]).is_err(), "fb2 refused before release")
+  ds_must(ds_task(h, [("action", base_codec::json_str("clean")), ("mirror", base_codec::json_str("failed-back"))]).is_err(), "clean refused before release")
+  h.faults.fail_file_get = false
+  ds_must(ds_file(h, [("key", base_codec::json_str("fb1")), ("direction", base_codec::json_str("download")), ("path", base_codec::json_str("failed-back/trace")), ("local", base_codec::json_str("saved-trace"))]).is_ok(), "saved-trace download")
+  ds_must(ds_read(home + "/saved-trace") == Some("first\n"), "saved-trace content")
+  ds_must(ds_task(h, [("key", base_codec::json_str("fb1")), ("action", base_codec::json_str("release"))]).is_ok(), "fb1 release")
+  ds_must(ds_task(h, [("key", base_codec::json_str("fb2")), ("action", base_codec::json_str("start"))]).is_ok(), "fb2 runs after release")
+  let _ = h.wait_task_done("s1", "fb2")
+  ds_must(ds_read(room + "/work/failed-back/trace") == Some("second\n"), "fb2 output")
+
+  h.close()
+  host_native::release_shell()
+  ds_rm_rf(tmp)
+}
+
+test "dirsync parity(21,22,23,27-cap,29,33): sweep 24h & pool cap, throttled Remoting::fire soft & critical relieve + room eviction, commit lease & stale commit" {
+  let tmp = station_sys::tmpdir() + "/sf-ds-shell3-" + host_shim::pid().to_string()
+  ds_must(station_sys::mkdir_p(tmp), "mkdir tmp")
+  ds_must(host_native::acquire_shell(tmp), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  let h = DsHarness::open("p3")
+  let home = h.root + "/home"
+  h.a.register_session("s1", home, h.clock[0])
+  let room = ds_room_of(h.b, "s1")
+  let used_path = room + "/mirrors-used.json"
+
+  let d_old = home + "/old21"; let d_fresh = home + "/fresh21"
+  ds_write(d_old + "/a.txt", "a\n"); ds_write(d_old + "/b.txt", "b\n"); ds_write(d_fresh + "/c.txt", "c\n")
+  ds_must(ds_task(h, [("key", base_codec::json_str("o1")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("echo built > made.txt")), ("dir", base_codec::json_str(d_old))]).is_ok(), "o1 prep")
+  ds_must(ds_task(h, [("key", base_codec::json_str("o1")), ("action", base_codec::json_str("start"))]).is_ok(), "o1 start")
+  let _ = h.wait_task_done("s1", "o1")
+  ds_must(ds_task(h, [("key", base_codec::json_str("f1")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(d_fresh))]).is_ok(), "f1 prep")
+  ds_must(ds_task(h, [("key", base_codec::json_str("f1")), ("action", base_codec::json_str("start"))]).is_ok(), "f1 start")
+  let _ = h.wait_task_done("s1", "f1")
+  ds_write(room + "/work/non-mirror/keep", "x\n")
+  let later = h.clock[0] + 86_460_000L
+  ds_write(used_path, base_codec::json_stringify(base_codec::json_obj([("old21", base_codec::json_int64(h.clock[0])), ("fresh21", base_codec::json_int64(later - 1000L))])))
+  let swept1 : Array[Bool] = [false]
+  match h.b.remoting.hosts { Some(bh) => { let _ = bh.remote.sweep(later, fn(_ : Result[base_codec::Json, String]) -> Unit { swept1[0] = true }) }; None => panic("b hosts") }
+  for _ in 0..<100 {
+    h.drain()
+    if swept1[0] { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(swept1[0] && station_sys::lstat_raw(room + "/work/old21").is_none(), "old21 swept")
+  ds_must(station_sys::lstat_raw(room + "/work/fresh21/c.txt").is_some(), "fresh21 kept")
+  ds_must(station_sys::lstat_raw(room + "/work/non-mirror/keep").is_some(), "non-mirror kept")
+  // Case 21 rebuild after sweep (`dirsync.test.ts:567`): next start syncs anew (sent=2, written=2), old `made.txt` gone, `both.txt == "a\nb\n"`.
+  ds_must(ds_task(h, [("key", base_codec::json_str("o2")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("cat a.txt b.txt > both.txt && test ! -e made.txt")), ("dir", base_codec::json_str(d_old))]).is_ok(), "o2 prep")
+  let o2_start = match ds_task(h, [("key", base_codec::json_str("o2")), ("action", base_codec::json_str("start"))]) { Ok(v) => v; Err(e) => panic("o2 start: " + e) }
+  let o2_sync = base_codec::json_get(o2_start, "sync").unwrap_or(base_codec::json_null())
+  let o2_sent = match base_codec::json_get(base_codec::json_get(o2_sync, "sent").unwrap_or(base_codec::json_null()), "files") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+  let o2_written = match base_codec::json_get(o2_sync, "written") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+  ds_must(o2_sent == 2 && o2_written == 2, "rebuild after sweep synced anew: sent=" + o2_sent.to_string() + " written=" + o2_written.to_string())
+  let o2_done = h.wait_task_done("s1", "o2")
+  let o2_exit = match base_codec::json_get(base_codec::json_get(o2_done, "job").unwrap_or(base_codec::json_null()), "exitCode") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+  ds_must(o2_exit == 0, "o2 exited 0 (made.txt gone), got " + o2_exit.to_string())
+  ds_must(station_sys::lstat_raw(room + "/work/old21/made.txt").is_none(), "old made.txt gone after rebuild")
+  ds_must(ds_read(room + "/work/old21/both.txt") == Some("a\nb\n"), "rebuilt old21/both.txt == a\\nb\\n")
+
+  // P1-1: Real `Remoting::fire` + `Remoting::delay` throttled `DiskRelieveState` (Soft 1h pass + Low critical 2m + room eviction)
+  let names = ["m-stale2h", "m-older", "m-newer", "m-fresh", "m-busy"]
+  for nm in names {
+    let dm = home + "/" + nm
+    ds_write(dm + "/f.txt", nm + "\n")
+    ds_must(ds_task(h, [("key", base_codec::json_str("r-" + nm)), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(dm))]).is_ok(), "prep " + nm)
+    ds_must(ds_task(h, [("key", base_codec::json_str("r-" + nm)), ("action", base_codec::json_str("start"))]).is_ok(), "start " + nm)
+    let _ = h.wait_task_done("s1", "r-" + nm)
+  }
+  ds_must(ds_task(h, [("key", base_codec::json_str("busy-keep")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("exec sleep 60")), ("dir", base_codec::json_str(home + "/m-busy"))]).is_ok(), "busy-keep prep")
+  ds_must(ds_task(h, [("key", base_codec::json_str("busy-keep")), ("action", base_codec::json_str("start"))]).is_ok(), "busy-keep start")
+
+  // Soft disk band with dynamic recovery: low ONLY while `m-stale2h` exists, then recovers -> stops immediately without deleting `m-stale1h`!
+  let dm_stale1h = home + "/m-stale1h"
+  ds_write(dm_stale1h + "/f.txt", "m-stale1h\n")
+  ds_must(ds_task(h, [("key", base_codec::json_str("r-m-stale1h")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(dm_stale1h))]).is_ok(), "prep m-stale1h")
+  ds_must(ds_task(h, [("key", base_codec::json_str("r-m-stale1h")), ("action", base_codec::json_str("start"))]).is_ok(), "start m-stale1h")
+  let _ = h.wait_task_done("s1", "r-m-stale1h")
+
+  let t_soft = h.clock[0] + 7_200_000L
+  h.clock[0] = t_soft
+  ds_write(used_path, base_codec::json_stringify(base_codec::json_obj([
+    ("m-stale2h", base_codec::json_int64(t_soft - 7_200_000L)),
+    ("m-stale1h", base_codec::json_int64(t_soft - 5_400_000L)),
+    ("m-older", base_codec::json_int64(t_soft - 5L * 60_000L)),
+    ("m-newer", base_codec::json_int64(t_soft - 3L * 60_000L)),
+    ("m-fresh", base_codec::json_int64(t_soft - 30_000L)),
+    ("fresh21", base_codec::json_int64(t_soft - 30_000L)),
+  ])))
+  let oldest_path = room + "/work/m-stale2h"
+  h.b.disk_fn[0] = fn() -> Option[station_ops::DiskSpace] {
+    if station_sys::lstat_raw(oldest_path).is_some() {
+      Some(station_ops::DiskSpace::{ free: 25L * 1073741824L, total: 500L * 1073741824L })
+    } else {
+      Some(station_ops::DiskSpace::{ free: 200L * 1073741824L, total: 500L * 1073741824L })
+    }
+  }
+  for _ in 0..<100 {
+    h.drain()
+    if !h.b.remoting.disk_relieve.running && h.b.remoting.disk_relieve.next_at > t_soft { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(station_sys::lstat_raw(oldest_path).is_none(), "Soft Remoting::fire evicted oldest mirror m-stale2h")
+  ds_must(station_sys::lstat_raw(room + "/work/m-stale1h").is_some(), "Soft Remoting::fire stopped immediately once free space recovered (m-stale1h kept)")
+  ds_must(station_sys::lstat_raw(room + "/work/m-older").is_some() && station_sys::lstat_raw(room + "/work/m-newer").is_some(), "Soft Remoting::fire kept <1h mirrors")
+  // Restore static disk_fn for remaining checks
+  let b_disk_ref = h.b.disk
+  h.b.disk_fn[0] = fn() -> Option[station_ops::DiskSpace] { b_disk_ref[0] }
+  // Verify throttling: before DISK_SOFT_EVERY_MS (30s), `disk_relieve_tick` does NOT re-trigger!
+  ds_must(!h.b.remoting.disk_relieve_tick(t_soft + 1000L), "disk_relieve_tick throttled before DISK_SOFT_EVERY_MS")
+  ds_must(h.b.remoting.disk_relieve.delay(t_soft + 1000L) == station_ops::DISK_SOFT_EVERY_MS - 1000L, "delay matches remaining DISK_SOFT_EVERY_MS")
+
+  // Low disk band: free=5 GiB, total=500 GiB -> tier=Low -> critical MIRROR_LOW_RECENT_MS (2m) + evict_rooms=true
+  let t_low = t_soft + station_ops::DISK_SOFT_EVERY_MS + 1000L
+  h.clock[0] = t_low
+  ds_write(used_path, base_codec::json_stringify(base_codec::json_obj([
+    ("m-older", base_codec::json_int64(t_low - 5L * 60_000L)),
+    ("m-newer", base_codec::json_int64(t_low - 3L * 60_000L)),
+    ("m-fresh", base_codec::json_int64(t_low - 30_000L)),
+    ("fresh21", base_codec::json_int64(t_low - 30_000L)),
+  ])))
+  h.b.disk[0] = Some(station_ops::DiskSpace::{ free: 5L * 1073741824L, total: 500L * 1073741824L })
+  for _ in 0..<100 {
+    h.drain()
+    if !h.b.remoting.disk_relieve.running && h.b.remoting.disk_relieve.next_at > t_low { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(station_sys::lstat_raw(room + "/work/m-older").is_none() && station_sys::lstat_raw(room + "/work/m-newer").is_none(), "Low Remoting::fire evicted >2m mirrors")
+  ds_must(station_sys::lstat_raw(room + "/work/m-fresh").is_some() && station_sys::lstat_raw(room + "/work/m-busy").is_some() && station_sys::lstat_raw(room).is_some(), "fresh, busy & room kept while running")
+
+  // Stop busy task, advance past throttle & age remaining mirrors >2m -> Low Remoting::fire evicts idle session room!
+  ds_must(ds_task(h, [("key", base_codec::json_str("busy-keep")), ("action", base_codec::json_str("stop"))]).is_ok(), "busy-keep stop")
+  let _ = h.wait_task_done("s1", "busy-keep")
+  let t_evict = t_low + 20L * 60_000L
+  h.clock[0] = t_evict
+  ds_write(used_path, base_codec::json_stringify(base_codec::json_obj([
+    ("m-fresh", base_codec::json_int64(t_evict - 180_000L)),
+    ("m-busy", base_codec::json_int64(t_evict - 180_000L)),
+    ("fresh21", base_codec::json_int64(t_evict - 180_000L)),
+  ])))
+  for _ in 0..<100 {
+    h.drain()
+    if !h.b.remoting.disk_relieve.running && h.b.remoting.disk_relieve.next_at > t_evict { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  ds_must(station_sys::lstat_raw(room).is_none(), "idle session room evicted under Low Remoting::fire")
+  h.b.disk[0] = Some(station_ops::DiskSpace::{ free: 200L * 1073741824L, total: 500L * 1073741824L })
+
+  // Commit lease + pre-mutation launch revocation + expired lease reclaim + stale `sync.commit` refusal + pool idle cap 2
+  let lbase = home + "/lease-repo"
+  ds_write(lbase + "/v.txt", "v1\n")
+  let git_run = fn(cwd : String, gargs : Array[String]) -> Unit {
+    let full : Array[base_codec::Json] = [base_codec::json_str("-C"), base_codec::json_str(cwd), base_codec::json_str("-c"), base_codec::json_str("user.name=lin"), base_codec::json_str("-c"), base_codec::json_str("user.email=lin@example.com")]
+    for g in gargs { full.push(base_codec::json_str(g)) }
+    let _ = client.shell_call_wait("proc.run", base_codec::json_obj([("command", base_codec::json_str("git")), ("args", base_codec::json_arr(full)), ("timeoutMs", base_codec::json_num(15000.0))]), None)
+  }
+  git_run(lbase, ["init", "-q"]); git_run(lbase, ["add", "-A"]); git_run(lbase, ["commit", "-q", "-m", "init"])
+  let wtA = home + "/wt-a"; let wtB = home + "/wt-b"; let wtC = home + "/wt-c"
+  git_run(lbase, ["worktree", "add", "-q", "-b", "a", wtA, "HEAD"])
+  git_run(lbase, ["worktree", "add", "-q", "-b", "b", wtB, "HEAD"])
+  git_run(lbase, ["worktree", "add", "-q", "-b", "c", wtC, "HEAD"])
+  ds_write(wtA + "/v.txt", "from-A\n"); ds_write(wtB + "/v.txt", "from-B\n")
+
+  let pA = match ds_task(h, [("key", base_codec::json_str("kA")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("echo ran-A > ran.txt")), ("dir", base_codec::json_str(wtA))]) { Ok(v) => v; Err(e) => panic(e) }
+  let sname = field(pA, "dir")
+  let bA = match ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.begin")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("kA")), ("mirror", base_codec::json_str(sname)), ("dir", base_codec::json_str(wtA))]), None) { Ok(v) => v; Err(e) => panic(e) }
+  let ab = "from-A\n".to_bytes(); let ah = git_blob_sha1(ab)
+  ds_must(ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.put")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("kA")), ("id", base_codec::json_str(field(bA, "id"))), ("blobs", base_codec::json_arr([base_codec::json_arr([base_codec::json_str(ah), base_codec::json_int(ab.length()), base_codec::json_int(0), base_codec::json_int(ab.length())])]))]), Some(ds_zstd_pack(client, ab))).is_ok(), "put A")
+  ds_must(ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.commit")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("kA")), ("id", base_codec::json_str(field(bA, "id"))), ("set", base_codec::json_arr([base_codec::json_arr([base_codec::json_str("v.txt"), base_codec::json_str(ah), base_codec::json_str("100644")])])), ("remove", base_codec::json_arr([])), ("final", base_codec::json_bool(true))]), None).is_ok(), "commit A")
+  let pC = match ds_task(h, [("key", base_codec::json_str("kC")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(wtC))]) { Ok(v) => v; Err(e) => panic(e) }
+  ds_must(field(pC, "dir") != sname, "active commit lease protects slot")
+  let slot_p = room + "/slots/" + sname + ".json"
+  let slA_fs = match ds_read_json(slot_p) { Obj(fs) => fs; _ => [] }
+  base_codec::json_obj_set(slA_fs, "runnableSyncId", base_codec::json_null())
+  base_codec::json_obj_set(slA_fs, "runnableVersion", base_codec::json_null())
+  base_codec::json_obj_set(slA_fs, "syncedAt", base_codec::json_null())
+  ds_write(slot_p, base_codec::json_stringify(base_codec::json_obj(slA_fs)))
+  ds_must(ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("task.start")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("kA"))]), None).is_err(), "revoked task.start refused")
+  ds_must(station_sys::lstat_raw(room + "/work/" + sname + "/ran.txt").is_none(), "0 executions on revoked slot")
+  // Unfinished sync `kA2` expires -> `kB2` reclaims slot (`gen = N+1`) -> `kA2`'s delayed final `sync.commit` is refused,
+  // preserving `kB2`'s `ownerKey`, `gen`, null `runnableSyncId`, and untouched mirror bytes (`dirsync.test.ts:1225-1271`).
+  let expire_base = if host_shim::wall_ms() < h.clock[0] { host_shim::wall_ms() } else { h.clock[0] }
+  base_codec::json_obj_set(slA_fs, "assignedAt", base_codec::json_int64(expire_base - 40L * 60_000L))
+  ds_write(slot_p, base_codec::json_stringify(base_codec::json_obj(slA_fs)))
+  let pA2 = match ds_task(h, [("key", base_codec::json_str("kA2")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(wtA))]) { Ok(v) => v; Err(e) => panic(e) }
+  ds_must(field(pA2, "dir") == sname, "kA2 claimed slot")
+  let bA2 = match ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.begin")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("kA2")), ("mirror", base_codec::json_str(sname)), ("dir", base_codec::json_str(wtA))]), None) { Ok(v) => v; Err(e) => panic(e) }
+  let stale_b = "stale-A2\n".to_bytes(); let stale_h = git_blob_sha1(stale_b)
+  ds_must(ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.put")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("kA2")), ("id", base_codec::json_str(field(bA2, "id"))), ("blobs", base_codec::json_arr([base_codec::json_arr([base_codec::json_str(stale_h), base_codec::json_int(stale_b.length()), base_codec::json_int(0), base_codec::json_int(stale_b.length())])]))]), Some(ds_zstd_pack(client, stale_b))).is_ok(), "put stale A2")
+  // Expire both sync lease (`sync/<sname>/state.json` + mtime) and slot prepare lease (`assignedAt`)
+  let sync_dir = room + "/sync/" + sname
+  let sync_state_p = sync_dir + "/state.json"
+  if station_sys::lstat_raw(sync_state_p).is_some() {
+    let st_fs = match ds_read_json(sync_state_p) { Obj(fs) => fs; _ => [] }
+    base_codec::json_obj_set(st_fs, "updatedAt", base_codec::json_int64(expire_base - 7_200_000L))
+    ds_write(sync_state_p, base_codec::json_stringify(base_codec::json_obj(st_fs)))
+  }
+  let _ = client.shell_call_wait("proc.run", base_codec::json_obj([("command", base_codec::json_str("sh")), ("args", base_codec::json_arr([base_codec::json_str("-c"), base_codec::json_str("touch -d '2 hours ago' \"$1\" \"$1\"/* 2>/dev/null || true"), base_codec::json_str("_"), base_codec::json_str(sync_dir)])), ("timeoutMs", base_codec::json_num(5000.0))]), None)
+  let slA2_fs = match ds_read_json(slot_p) { Obj(fs) => fs; _ => [] }
+  base_codec::json_obj_set(slA2_fs, "assignedAt", base_codec::json_int64(expire_base - 40L * 60_000L))
+  ds_write(slot_p, base_codec::json_stringify(base_codec::json_obj(slA2_fs)))
+  let pB = match ds_task(h, [("key", base_codec::json_str("kB")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(wtB))]) { Ok(v) => v; Err(e) => panic(e) }
+  ds_must(field(pB, "dir") == sname, "B reclaimed expired slot")
+  let slot_b2 = ds_read_json(slot_p)
+  let gen_b2 = match base_codec::json_get(slot_b2, "gen") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+  ds_must(field(slot_b2, "ownerKey") == "kB" && gen_b2 > 0, "kB owns reclaimed slot with gen>0")
+  ds_must(ds_raw_b(h, base_codec::json_obj([("method", base_codec::json_str("sync.commit")), ("session", base_codec::json_str("s1")), ("key", base_codec::json_str("kA2")), ("id", base_codec::json_str(field(bA2, "id"))), ("set", base_codec::json_arr([base_codec::json_arr([base_codec::json_str("v.txt"), base_codec::json_str(stale_h), base_codec::json_str("100644")])])), ("remove", base_codec::json_arr([])), ("final", base_codec::json_bool(true))]), None).is_err(), "delayed final sync.commit from kA2 refused")
+  let slot_after = ds_read_json(slot_p)
+  let gen_after = match base_codec::json_get(slot_after, "gen") { Some(Num(n, _)) => n.to_int(); _ => -2 }
+  let runnable_null = match base_codec::json_get(slot_after, "runnableSyncId") { Some(Null) | None => true; _ => false }
+  ds_must(field(slot_after, "ownerKey") == "kB" && gen_after == gen_b2 && runnable_null, "kB ownerKey, gen, and null runnableSyncId preserved after delayed stale commit")
+  ds_must(ds_read(room + "/work/" + sname + "/v.txt") == Some("from-A\n"), "mirror bytes untouched by delayed stale commit")
+
+  let c1 = match ds_task(h, [("key", base_codec::json_str("pc1")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("exec sleep 60")), ("dir", base_codec::json_str(wtA))]) { Ok(v) => field(v, "dir"); Err(e) => panic(e) }
+  ds_must(ds_task(h, [("key", base_codec::json_str("pc1")), ("action", base_codec::json_str("start"))]).is_ok(), "pc1 start")
+  let c2 = match ds_task(h, [("key", base_codec::json_str("pc2")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("exec sleep 60")), ("dir", base_codec::json_str(wtB))]) { Ok(v) => field(v, "dir"); Err(e) => panic(e) }
+  ds_must(ds_task(h, [("key", base_codec::json_str("pc2")), ("action", base_codec::json_str("start"))]).is_ok(), "pc2 start")
+  let c3 = match ds_task(h, [("key", base_codec::json_str("pc3")), ("action", base_codec::json_str("prepare")), ("command", base_codec::json_str("exec sleep 60")), ("dir", base_codec::json_str(wtC))]) { Ok(v) => field(v, "dir"); Err(e) => panic(e) }
+  ds_must(ds_task(h, [("key", base_codec::json_str("pc3")), ("action", base_codec::json_str("start"))]).is_ok(), "pc3 start")
+  for ck in ["pc1", "pc2", "pc3"] {
+    ds_must(ds_task(h, [("key", base_codec::json_str(ck)), ("action", base_codec::json_str("stop"))]).is_ok(), "stop " + ck)
+    let _ = h.wait_task_done("s1", ck)
+  }
+  let t_cap = h.clock[0] + 35L * 60_000L
+  ds_write(used_path, base_codec::json_stringify(base_codec::json_obj([(c1, base_codec::json_int64(t_cap - 35L * 60_000L)), (c2, base_codec::json_int64(t_cap - 34L * 60_000L)), (c3, base_codec::json_int64(t_cap - 33L * 60_000L))])))
+  let swept2 : Array[Bool] = [false]
+  match h.b.remoting.hosts { Some(bh) => { let _ = bh.remote.sweep(t_cap, fn(_ : Result[base_codec::Json, String]) -> Unit { swept2[0] = true }) }; None => panic("b hosts") }
+  for _ in 0..<100 {
+    h.drain()
+    if swept2[0] { break }
+    let _ = h.pump_shell_events(10L)
+  }
+  let mut rem_n = 0
+  for cs in [c1, c2, c3] { if station_sys::lstat_raw(room + "/work/" + cs).is_some() { rem_n += 1 } }
+  ds_must(swept2[0] && rem_n == 2 && station_sys::lstat_raw(room + "/work/" + c1).is_none(), "idle pool capped at 2, oldest evicted")
+
+  h.close()
+  host_native::release_shell()
+  ds_rm_rf(tmp)
+}

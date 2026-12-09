@@ -1,0 +1,466 @@
+// Track Test-Matrix-E: CardPostsBuilder handover gating, short-before-long scheduling,
+// per-waiter cancellation, SQLITE_BUSY recovery, chats/chatMarks batching, and cardless zero-lookup parity.
+// Covers station/test/card-posts-builder.test.ts.
+
+import "base_codec"
+import "builders_core"
+import "builders_requested"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn cpb_tmp(tag : String) -> String {
+  let root = station_sys::tmpdir()
+  let dir = root + "/sf-cpb-" + tag + "-" + station_sys::proc_ppid().to_string() + "-" + (clock_monotonic_us() % 1000000L).to_string()
+  let _ = host_upkeep::remove_tree_under_root(root, dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn cpb_cleanup(dir : String) -> Unit {
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+fn cpb_card_ready(db : sql_db::Db, thread : Int64) -> Bool {
+  match db.first("SELECT 1 FROM card_post_scopes WHERE thread=?1 AND phase=2", [sql_db::int64_to_json(thread)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn cpb_seed_old_threads(db : sql_db::Db) -> (Int64, Int64) {
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  // Drop card_post_* triggers/tables before seeding old threads, then reinstall (mirrors TS oldThreads()).
+  let objs = match db.all("SELECT type, name FROM sqlite_master WHERE name LIKE 'card_post%' AND type IN ('trigger','table')", []) {
+    Ok(rs) => rs
+    Err(e) => panic("list card_post objs: " + e.message)
+  }
+  for kind in ["trigger", "table"] {
+    for row in objs {
+      if text_column(row, "type") == kind {
+        let nm = text_column(row, "name")
+        let kw = if kind == "trigger" { "DROP TRIGGER " } else { "DROP TABLE " }
+        debug_assert(db.exec(kw + "\"" + nm + "\"").is_ok(), "drop " + nm)
+      }
+    }
+  }
+  let seeded = db.tx_err(
+    fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','long',1),(2,'chat','CHAT','short',1)", [])?
+      let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,at,card) VALUES(1,1,'message',NULL,'agent','a',1,'{}')", [])?
+      for n in 2..<514 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,at,card) VALUES(1,?1,'edit',1,'agent','a',?1,'{}')", [base_codec::json_int(n)])?
+      }
+      let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,at,card) VALUES(2,1,'message',NULL,'agent','a',1,'{}')", [])?
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  debug_assert(seeded.is_ok(), "seed old card threads")
+  debug_assert(station_store::install_card_post_index(db).is_ok(), "reinstall card_post_index")
+  (1L, 2L)
+}
+
+test "parity(card-posts-builder): handover gating, short-before-long scheduling, per-waiter cancel, and busy recovery" {
+  // 1. Handover gating + short-before-long scheduling + per-waiter cancel (station/test/card-posts-builder.test.ts:33-69).
+  let dir1 = cpb_tmp("handover")
+  let path1 = dir1 + "/stillfail.db"
+  let db1 = match sql_db::Db::create(path1) { Ok(d) => d; Err(e) => panic(e.message) }
+  let (long_t, short_t) = cpb_seed_old_threads(db1)
+  let stop1 = host_runtime::CancelToken::new()
+  let b1 = ReadIndexBuilder::new(path1, stop1, handover_open=false)
+  let c_abort = host_runtime::CancelToken::new()
+  let ch_long = b1.register_waiter(card_posts_key(long_t), host_runtime::CancelToken::new())
+  let ch_abort = b1.register_waiter(card_posts_key(short_t), c_abort)
+  let ch_short = b1.register_waiter(card_posts_key(short_t), host_runtime::CancelToken::new())
+  // Cancel one waiter while leaving another waiting on the same thread.
+  host_runtime::cancel(c_abort)
+  debug_assert(b1.prepare_card_posts([short_t], c_abort) is Err(_), "cancelled prepare_card_posts returns Err")
+  // Handover gate is closed: next_work returns NoneWork and zero card_post_scopes are written.
+  debug_assert(b1.next_work() is NoneWork, "handover gate blocks CardPosts work before release")
+  debug_assert(!cpb_card_ready(db1, short_t), "short must wait for handover")
+  let scope_cnt = match db1.first("SELECT COUNT(*) AS n FROM card_post_scopes", []) {
+    Ok(Some(r)) => int_column(r, "n")
+    _ => -1L
+  }
+  debug_assert(scope_cnt == 0L, "zero card_post_scopes before handover release")
+
+  // Release handover: short (1 entry) MUST finish before long (513 entries) via round-robin stepping.
+  b1.release_handover()
+  let cc = builders_requested::Cc::new()
+  let mut short_done = false
+  let mut long_done = false
+  let mut short_before_long = false
+  for _ in 0..<40 {
+    match b1.step_one_with(db1, cc) {
+      Ok(did) => if !did { break }
+      Err(_) => panic("step_one_with failed")
+    }
+    if !short_done {
+      match ch_short.try_recv() {
+        Ok(Some(Ok(_))) => {
+          short_done = true
+          if !long_done { short_before_long = true }
+        }
+        Ok(Some(Err(e))) => panic("short err: " + e)
+        _ => ()
+      }
+    }
+    if !long_done {
+      match ch_long.try_recv() {
+        Ok(Some(Ok(_))) => long_done = true
+        Ok(Some(Err(e))) => panic("long err: " + e)
+        _ => ()
+      }
+    }
+    if short_done && long_done { break }
+  }
+  debug_assert(short_done && long_done, "both short and long finished")
+  debug_assert(short_before_long, "short thread must finish before 513-entry long thread")
+  debug_assert(cpb_card_ready(db1, short_t) && cpb_card_ready(db1, long_t), "both threads ready in card_post_scopes")
+  // Cancelled waiter was pruned and never received a spurious Ok.
+  debug_assert(match ch_abort.try_recv() { Ok(Some(Ok(_))) => false; _ => true }, "cancelled waiter did not receive Ok")
+  b1.stop()
+  db1.close()
+  cpb_cleanup(dir1)
+
+  // 2. Busy writer contention recovery (SQLITE_BUSY leaves work queued and finishes after lock releases).
+  let dir2 = cpb_tmp("busy")
+  let path2 = dir2 + "/stillfail.db"
+  let db_w = match sql_db::Db::create(path2) { Ok(d) => d; Err(e) => panic(e.message) }
+  let (_, short2) = cpb_seed_old_threads(db_w)
+  let db_b = match sql_db::Db::attach(path2, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  let stop2 = host_runtime::CancelToken::new()
+  let b2 = ReadIndexBuilder::new(path2, stop2, handover_open=true)
+  let ch_busy = b2.register_waiter(card_posts_key(short2), host_runtime::CancelToken::new())
+  debug_assert(db_w.exec("BEGIN IMMEDIATE").is_ok(), "hold write lock")
+  let busy_step = b2.step_one_with(db_b, builders_requested::Cc::new())
+  debug_assert(match busy_step { Err(e) => is_step_busy(e); Ok(_) => false }, "step_one_with reports SQLITE_BUSY under lock")
+  debug_assert(!cpb_card_ready(db_b, short2), "still unprepared while locked")
+  debug_assert(db_w.exec("COMMIT").is_ok(), "release write lock")
+  let mut busy_done = false
+  for _ in 0..<10 {
+    match b2.step_one_with(db_b, builders_requested::Cc::new()) {
+      Ok(did) => if !did { break }
+      Err(_) => panic("retry step failed")
+    }
+    match ch_busy.try_recv() {
+      Ok(Some(Ok(_))) => { busy_done = true; break }
+      Ok(Some(Err(e))) => panic("busy err: " + e)
+      _ => ()
+    }
+  }
+  debug_assert(busy_done && cpb_card_ready(db_w, short2), "short2 finishes cleanly after SQLITE_BUSY retry")
+  b2.stop()
+  db_b.close()
+  db_w.close()
+  cpb_cleanup(dir2)
+}
+
+test "parity(card-posts-builder): chatMarks prepares old card threads together and cardless chats/chatMarks do zero card_post lookups" {
+  // 1. chatMarks batch preparation via production answer_read_at (station/test/card-posts-builder.test.ts:106-137).
+  let dir = cpb_tmp("batch-chatMarks")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let (t1, t2) = cpb_seed_old_threads(db)
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s0','ember','thread','claude','cc','/w/s0','s0',1,1,'w'),('s1','ember','thread','claude','cc','/w/s1','s1',1,1,'w');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s0','ember',1),(2,'s1','ember',1);" +
+      "DELETE FROM pending_cards; INSERT OR REPLACE INTO pending_cards_from(id, entry) VALUES(1, (SELECT MAX(rowid) FROM entries));",
+    ).is_ok(),
+    "seed sessions & clear pending_cards",
+  )
+  let viewer = base_codec::json_obj([
+    ("sub", base_codec::json_str("me")),
+    ("email", base_codec::json_str("me")),
+    ("name", base_codec::json_str("Me")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str("w")),
+    ("home", base_codec::json_bool(true)),
+    ("device", base_codec::json_str("d")),
+  ])
+  let fields : Array[(String, base_codec::Json)] = [
+    ("viewer", viewer),
+    (
+      "scope",
+      base_codec::json_obj([
+        ("sessions", base_codec::json_arr([base_codec::json_str("s0"), base_codec::json_str("s1")])),
+        ("threads", base_codec::json_arr([sql_db::int64_to_json(t1), sql_db::int64_to_json(t2)])),
+      ]),
+    ),
+  ]
+  let rep = answer_read_at(db, dir, Map::new(), "en", "chatMarks", fields, 1000L)
+  debug_assert(rep.status == 200, "chatMarks expected 200, got " + rep.status.to_string() + ": " + rep.body)
+  debug_assert(cpb_card_ready(db, t1) && cpb_card_ready(db, t2), "chatMarks prepared both threads (t1=" + cpb_card_ready(db, t1).to_string() + " t2=" + cpb_card_ready(db, t2).to_string() + ") body=" + rep.body)
+  let j = match base_codec::json_parse(rep.body) { Ok(v) => v; Err(e) => panic("parse chatMarks: " + e) }
+  let card_map = prop(j, "card")
+  let seq1 = match prop(prop(card_map, "1"), "seq") { Num(n, _) => n.to_int(); _ => 0 }
+  let seq2 = match prop(prop(card_map, "2"), "seq") { Num(n, _) => n.to_int(); _ => 0 }
+  debug_assert(seq1 == 1 && seq2 == 1, "chatMarks returned card.seq=1 for both threads")
+  db.close()
+  host_native::release_shell()
+  cpb_cleanup(dir)
+
+  // 2. Cardless chat list does ZERO card_post_* lookups (station/test/card-posts-builder.test.ts:159-186),
+  // with real non-zero vm_steps AND a negative control with a legacy card proving observer catches card_post*!
+  let dir_cl = cpb_tmp("cardless")
+  let path_cl = dir_cl + "/stillfail.db"
+  let db_cl = match sql_db::Db::create(path_cl) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(host_native::acquire_shell(dir_cl), "acquire_shell cardless")
+  debug_assert(station_store::init_schema(db_cl, 1).is_ok(), "init cardless")
+  debug_assert(read_indexes(db_cl).is_ok(), "read_indexes cardless")
+  for i in 0..<5 {
+    let k = "s" + i.to_string()
+    let tid = (i + 1).to_int64()
+    debug_assert(
+      db_cl.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w/'||?1,?1,1,1,'w')",
+        [base_codec::json_str(k)],
+      ).is_ok(),
+      "session " + k,
+    )
+    debug_assert(
+      db_cl.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT','cardless-'||?2,1)",
+        [sql_db::int64_to_json(tid), base_codec::json_int(i)],
+      ).is_ok(),
+      "thread " + i.to_string(),
+    )
+    debug_assert(
+      db_cl.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [sql_db::int64_to_json(tid), base_codec::json_str(k)]).is_ok(),
+      "join " + k,
+    )
+    debug_assert(
+      db_cl.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','agent',?2,'hello',1)", [sql_db::int64_to_json(tid), base_codec::json_str(k)]).is_ok(),
+      "msg " + k,
+    )
+  }
+  let viewer_cl = base_codec::json_obj([
+    ("sub", base_codec::json_str("me")),
+    ("email", base_codec::json_str("me")),
+    ("name", base_codec::json_str("Me")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str("w")),
+    ("home", base_codec::json_bool(true)),
+    ("device", base_codec::json_str("d")),
+  ])
+  let mut card_post_lookups = 0
+  let mut total_vm_steps = 0
+  db_cl.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+    total_vm_steps += vm
+    if sql.contains("card_posts") || sql.contains("card_post_scopes") || sql.contains("card_post_meta") {
+      card_post_lookups += 1
+    }
+  }))
+  let cl_scope = base_codec::json_obj([
+    ("sessions", base_codec::json_arr([base_codec::json_str("s0"), base_codec::json_str("s1"), base_codec::json_str("s2"), base_codec::json_str("s3"), base_codec::json_str("s4")])),
+    ("threads", base_codec::json_arr([sql_db::int64_to_json(1L), sql_db::int64_to_json(2L), sql_db::int64_to_json(3L), sql_db::int64_to_json(4L), sql_db::int64_to_json(5L)])),
+  ])
+  let rep_cl = answer_read_at(db_cl, dir_cl, Map::new(), "en", "chats", [("viewer", viewer_cl), ("archived", base_codec::json_bool(false))], 1000L)
+  let rep_cm = answer_read_at(db_cl, dir_cl, Map::new(), "en", "chatMarks", [("viewer", viewer_cl), ("scope", cl_scope)], 1000L)
+  db_cl.set_query_observer(None)
+  debug_assert(rep_cl.status == 200 && rep_cm.status == 200, "cardless chats & chatMarks 200")
+  let rows_cl = match base_codec::json_parse(rep_cl.body) { Ok(Arr(xs)) => xs.length(); _ => -1 }
+  debug_assert(rows_cl == 5, "expected 5 cardless chats, got " + rows_cl.to_string())
+  debug_assert(total_vm_steps > 0, "real non-zero vm_steps observed")
+  debug_assert(card_post_lookups == 0, "cardless chats/chatMarks must do 0 card_post_* lookups, got " + card_post_lookups.to_string())
+
+  // Negative control: insert a legacy card outside pending_cards -> chatMarks MUST consult card_post_*!
+  debug_assert(
+    db_cl.exec(
+      "INSERT INTO entries(thread,n,kind,author_kind,author,at,card) VALUES(1,2,'message','agent','s0',2,'{}');" +
+      "DELETE FROM pending_cards; INSERT OR REPLACE INTO pending_cards_from(id, entry) VALUES(1, (SELECT MAX(rowid) FROM entries));",
+    ).is_ok(),
+    "seed legacy card for negative control",
+  )
+  let mut neg_lookups = 0
+  db_cl.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("card_posts") || sql.contains("card_post_scopes") || sql.contains("card_post_meta") {
+      neg_lookups += 1
+    }
+  }))
+  let rep_neg = answer_read_at(db_cl, dir_cl, Map::new(), "en", "chatMarks", [("viewer", viewer_cl), ("scope", cl_scope)], 1000L)
+  db_cl.set_query_observer(None)
+  debug_assert(rep_neg.status == 200, "negative control chatMarks 200")
+  debug_assert(neg_lookups > 0, "negative control must observe card_post_* lookups when legacy card exists")
+  db_cl.close()
+  host_native::release_shell()
+  cpb_cleanup(dir_cl)
+}
+
+test "parity(card-posts-builder): 64-bit thread IDs above 2^53 preserve exact precision without key collision" {
+  let id_odd = 9007199254740993L
+  let id_even = 9007199254740992L
+  let raw = readops_core::CARD_POSTS_PENDING + "[9007199254740993,9007199254740992]"
+  match parse_card_posts_pending_threads(raw) {
+    Some(ts) => {
+      debug_assert(ts.length() == 2, "expected 2 64-bit thread ids")
+      debug_assert(ts[0] == id_odd, "9007199254740993 must not round to 9007199254740992, got " + ts[0].to_string())
+      debug_assert(ts[1] == id_even, "9007199254740992 preserved, got " + ts[1].to_string())
+    }
+    None => panic("parse_card_posts_pending_threads rejected 64-bit thread ids")
+  }
+  debug_assert(card_posts_key(id_odd) != card_posts_key(id_even), "distinct 64-bit thread keys")
+
+  // Real SQLite verification: both 64-bit threads prepare distinct card_post_scopes rows via bring_on.
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init 64-bit db")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes 64-bit db")
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(9007199254740993,'chat','CHAT','t-odd',1),(9007199254740992,'chat','CHAT','t-even',1);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,at,card) VALUES(9007199254740993,1,'message','agent','a',1,'{}'),(9007199254740992,1,'message','agent','a',1,'{}');" +
+      "DELETE FROM card_post_scopes;",
+    ).is_ok(),
+    "seed 64-bit card threads",
+  )
+  debug_assert(bring_on(db, raw) == Ok(true), "bring_on prepares both 64-bit threads")
+  debug_assert(cpb_card_ready(db, id_odd) && cpb_card_ready(db, id_even), "both 9007199254740993 and 9007199254740992 ready in card_post_scopes")
+  db.close()
+}
+
+test "parity(card-posts-builder): chats and chatMarks batch old card threads in one request and route through ReadIndexBuilder" {
+  for op in ["chats", "chatMarks"] {
+    let dir = cpb_tmp("batch-" + op)
+    let path = dir + "/stillfail.db"
+    let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(host_native::acquire_shell(dir), "acquire_shell " + op)
+    let (t1, t2) = cpb_seed_old_threads(db)
+    debug_assert(
+      db.exec(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s0','ember','thread','claude','cc','/w/s0','s0',1,1,'w'),('s1','ember','thread','claude','cc','/w/s1','s1',1,1,'w');" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s0','ember',1),(2,'s1','ember',1);" +
+        "DELETE FROM pending_cards; INSERT OR REPLACE INTO pending_cards_from(id, entry) VALUES(1, (SELECT MAX(rowid) FROM entries));",
+      ).is_ok(),
+      "seed sessions & clear pending_cards for " + op,
+    )
+    let viewer = base_codec::json_obj([
+      ("sub", base_codec::json_str("me")),
+      ("email", base_codec::json_str("me")),
+      ("name", base_codec::json_str("Me")),
+      ("role", base_codec::json_str("owner")),
+      ("workspace", base_codec::json_str("w")),
+      ("home", base_codec::json_bool(true)),
+      ("device", base_codec::json_str("d")),
+    ])
+    let fields : Array[(String, base_codec::Json)] = if op == "chats" {
+      [("viewer", viewer), ("archived", base_codec::json_bool(false))]
+    } else {
+      [
+        ("viewer", viewer),
+        (
+          "scope",
+          base_codec::json_obj([
+            ("sessions", base_codec::json_arr([base_codec::json_str("s0"), base_codec::json_str("s1")])),
+            ("threads", base_codec::json_arr([sql_db::int64_to_json(t1), sql_db::int64_to_json(t2)])),
+          ]),
+        ),
+      ]
+    }
+    // 1. With active ReadIndexBuilder: cancelled caller routes through ReadIndexBuilder::prepare_card_posts
+    //    and returns 503 read cancelled without falling back to inline writes; then active ReadIndexBuilder
+    //    prepares both threads cleanly before answer_read_at_with_cancel returns card.seq=1.
+    let stop = host_runtime::CancelToken::new()
+    let b = ReadIndexBuilder::new(path, stop, handover_open=false)
+    b.activate()
+    let c_aborted = host_runtime::CancelToken::new()
+    host_runtime::cancel(c_aborted)
+    let rep_cancel = answer_read_at_with_cancel(db, dir, Map::new(), "en", op, fields, 1000L, c_aborted)
+    debug_assert(rep_cancel.status == 503 && rep_cancel.body.contains("read cancelled"), op + " routed through active ReadIndexBuilder on cancel: " + rep_cancel.body)
+    debug_assert(!cpb_card_ready(db, t1) && !cpb_card_ready(db, t2), op + " did not run inline prep while active ReadIndexBuilder rejected cancelled read")
+    // Register both threads on active ReadIndexBuilder, release handover, and step to completion while active.
+    let ch1 = b.register_waiter(card_posts_key(t1), host_runtime::CancelToken::new())
+    let ch2 = b.register_waiter(card_posts_key(t2), host_runtime::CancelToken::new())
+    b.release_handover()
+    let cc = builders_requested::Cc::new()
+    for _ in 0..<40 {
+      match b.step_one_with(db, cc) { Ok(true) => (); Ok(false) => break; Err(_) => panic("step_one_with") }
+    }
+    debug_assert(ch1.try_recv() is Ok(Some(Ok(_))) && ch2.try_recv() is Ok(Some(Ok(_))), op + " active ReadIndexBuilder prepared both threads")
+    let rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", op, fields, 1000L, stop)
+    b.stop()
+    debug_assert(rep.status == 200, op + " expected 200, got " + rep.status.to_string() + ": " + rep.body)
+    debug_assert(cpb_card_ready(db, t1) && cpb_card_ready(db, t2), op + " prepared both threads in card_post_scopes")
+    let j = match base_codec::json_parse(rep.body) { Ok(v) => v; Err(e) => panic("parse " + op + ": " + e) }
+    if op == "chats" {
+      let mut found1 = 0
+      let mut found2 = 0
+      match j {
+        Arr(rows) => {
+          for r in rows {
+            let tid = match prop(r, "thread") { Num(n, _) => n.to_int64(); _ => 0L }
+            let seq = match prop(prop(r, "card"), "seq") { Num(n, _) => n.to_int(); _ => 0 }
+            if tid == t1 { found1 = seq }
+            if tid == t2 { found2 = seq }
+          }
+        }
+        _ => panic("chats body not array: " + rep.body)
+      }
+      debug_assert(found1 == 1 && found2 == 1, "chats returned card.seq=1 for both threads")
+    } else {
+      let card_map = prop(j, "card")
+      let seq1 = match prop(prop(card_map, "1"), "seq") { Num(n, _) => n.to_int(); _ => 0 }
+      let seq2 = match prop(prop(card_map, "2"), "seq") { Num(n, _) => n.to_int(); _ => 0 }
+      debug_assert(seq1 == 1 && seq2 == 1, "chatMarks returned card.seq=1 for both threads")
+    }
+    db.close()
+    host_native::release_shell()
+    cpb_cleanup(dir)
+  }
+}
+
+test "parity(card-posts-builder): stopped builder mid-flight resumes from persisted cursor on fresh builder" {
+  // Mirrors station/test/card-posts-builder.test.ts:71-83 ("a stopped card post worker resumes the requested thread"):
+  // One ReadIndexBuilder registers the original waiter `ch1`, completes 1 partial step on a 513-entry thread,
+  // hits a mid-flight worker drop (`WorkerStepOutcome::RecoverableDrop` from SQLite write lock), and its own
+  // `step_worker_session` auto-recovery reconnects, resumes from the persisted cursor, and completes `ch1` with Ok(()).
+  let dir = cpb_tmp("resume")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let (long_t, _) = cpb_seed_old_threads(db)
+
+  let stop = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, stop, handover_open=true)
+  let ch1 = b.register_waiter(card_posts_key(long_t), host_runtime::CancelToken::new())
+  let db_opt : Array[Option[sql_db::Db]] = [None]
+  let cc = builders_requested::Cc::new()
+  let said_scans : Map[Int64, builders_requested::SaidScan] = Map::new()
+  let turn_scans : Map[String, builders_requested::TurnScan] = Map::new()
+  let stats = ReadIndexWorkerStats::new()
+
+  // 1. Run 1 partial step on the 513-entry thread via production `step_worker_session`.
+  let first_step = b.step_worker_session(None, db_opt, cc, said_scans, turn_scans, Some(stats))
+  debug_assert(first_step is WorkerStepOutcome::Progressed, "first worker step progresses partially")
+  debug_assert(!cpb_card_ready(db, long_t), "513-entry thread still incomplete after 1 step")
+  debug_assert(ch1.try_recv() is Err(_), "original waiter still pending after 1 partial step")
+
+  // 2. Simulate mid-flight worker drop (write lock causes SQLITE_BUSY -> RecoverableDrop, closing worker DB handle).
+  debug_assert(db.exec("BEGIN IMMEDIATE").is_ok(), "acquire write lock to trigger worker drop")
+  let dropped = b.step_worker_session(None, db_opt, cc, said_scans, turn_scans, Some(stats))
+  debug_assert(dropped is WorkerStepOutcome::RecoverableDrop, "worker drop surfaced as RecoverableDrop")
+  debug_assert(db_opt[0].is_none() && stats.exits.load() == 1, "worker session dropped and counted 1 exit")
+  debug_assert(ch1.try_recv() is Err(_), "original waiter kept alive across recoverable worker drop")
+  debug_assert(db.exec("ROLLBACK").is_ok(), "release write lock")
+
+  // 3. Same ReadIndexBuilder automatically reconnects and completes the ORIGINAL waiter `ch1`.
+  for _ in 0..<40 {
+    let out = b.step_worker_session(None, db_opt, cc, said_scans, turn_scans, Some(stats))
+    debug_assert(out is WorkerStepOutcome::Progressed, "auto-recovered worker progresses")
+    if cpb_card_ready(db, long_t) { break }
+  }
+  debug_assert(cpb_card_ready(db, long_t), "auto-recovered worker resumed from persisted cursor and completed card_post_scopes")
+  match ch1.try_recv() {
+    Ok(Some(Ok(()))) => ()
+    _ => panic("original waiter ch1 must complete with Ok(()) via automatic recovery")
+  }
+  match db_opt[0] { Some(d) => d.close(); None => () }
+  b.stop()
+  db.close()
+  cpb_cleanup(dir)
+}

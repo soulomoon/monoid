@@ -1,0 +1,1006 @@
+import "base_codec"
+import "host_http"
+import "http"
+import "station_common"
+
+// Wire compatibility projection for older clients advertising a subset of runtimes or lacking
+// `stillfail-profile-services: 1` (1:1 port of `station/src/api/runtime-compat.ts` and
+// `station/src/read/runtime-view.ts`).
+
+let KNOWN_RUNTIME_KINDS : Array[String] = [
+  "claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro",
+]
+
+let IDENTITY_NEEDLE : String = "\"agentIdentity\""
+let FRAMES_KEPT : Int = 64
+let FRAME_BYTES_KEPT : Int = 4194304
+
+struct RuntimeCompat {
+  supported : Array[String]
+  supports_services : Bool
+  full : Bool
+  vocabulary : String
+}
+
+struct CachedFrame {
+  omit_session : Bool
+  data : String
+  last_raw : String
+  last_out : String
+  bytes : Int
+}
+
+struct SseFrameCache {
+  entries : Map[String, CachedFrame]
+  order : Array[String]
+  mut total_bytes : Int
+  mut parses : Int
+}
+
+let SSE_FRAME_CACHE : Mutex[SseFrameCache] = Mutex::new(
+  SseFrameCache::{ entries: Map::new(), order: [], total_bytes: 0, parses: 0 },
+)
+
+fn client_profile_services(headers : base_codec::Json) -> Bool {
+  match headers {
+    Obj(fs) => {
+      for f in fs {
+        if http::ascii_lower(f.0) == "stillfail-profile-services" {
+          match f.1 {
+            Str(t) => return t.trim() == "1"
+            _ => return false
+          }
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn runtime_compat_from_headers(headers_json : String) -> RuntimeCompat {
+  let heads = match base_codec::json_parse(headers_json) {
+    Ok(h) => h
+    Err(_) => base_codec::json_obj([])
+  }
+  let supported = client_runtimes(heads)
+  let supports_services = client_profile_services(heads)
+  let mut all_known = true
+  for k in KNOWN_RUNTIME_KINDS {
+    if !supported.contains(k) {
+      all_known = false
+      break
+    }
+  }
+  let sorted = supported.copy()
+  sorted.sort()
+  let vocab = sorted.join(",") + "|" + (if supports_services { "1" } else { "0" })
+  RuntimeCompat::{
+    supported: supported,
+    supports_services: supports_services,
+    full: all_known && supports_services,
+    vocabulary: vocab,
+  }
+}
+
+fn compat_has_runtime(compat : RuntimeCompat, rt : String) -> Bool {
+  compat.supported.contains(rt)
+}
+
+fn is_non_empty_str(v : base_codec::Json) -> Bool {
+  match v {
+    Str(s) => s != ""
+    _ => false
+  }
+}
+
+fn is_service_profile(v : base_codec::Json) -> Bool {
+  if is_non_empty_str(prop(v, "service")) { return true }
+  let acc = prop(v, "access")
+  if is_obj(acc) {
+    if field(acc, "kind") == "service" || is_non_empty_str(prop(acc, "service")) { return true }
+  }
+  false
+}
+
+fn is_service_login(v : base_codec::Json) -> Bool {
+  if is_non_empty_str(prop(v, "service")) { return true }
+  let job = prop(v, "job")
+  is_obj(job) && is_non_empty_str(prop(job, "service"))
+}
+
+fn filter_runtime_strings(arr : base_codec::Json, compat : RuntimeCompat) -> base_codec::Json {
+  match arr {
+    Arr(items) => {
+      let out : Array[base_codec::Json] = []
+      for item in items {
+        match item {
+          Str(s) => if compat_has_runtime(compat, s) { out.push(item) }
+          _ => out.push(item)
+        }
+      }
+      base_codec::json_arr(out)
+    }
+    _ => arr
+  }
+}
+
+fn project_profile_item(v : base_codec::Json, compat : RuntimeCompat) -> Option[base_codec::Json] {
+  if !is_obj(v) { return Some(v) }
+  match prop(v, "runtime") {
+    Str(rt) if !compat_has_runtime(compat, rt) => return None
+    _ => ()
+  }
+  if !compat.supports_services && is_service_profile(v) {
+    return None
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  let mut has_runtime = false
+  for kv in json_fields(v) {
+    if kv.0 == "runtimes" {
+      out.push(("runtimes", filter_runtime_strings(kv.1, compat)))
+    } else if kv.0 == "runtime" {
+      has_runtime = true
+      if !compat.supports_services && (kv.1 is Null) {
+        out.push(("runtime", base_codec::json_str("claude")))
+      } else {
+        out.push(kv)
+      }
+    } else {
+      out.push(kv)
+    }
+  }
+  if !compat.supports_services && !has_runtime {
+    out.push(("runtime", base_codec::json_str("claude")))
+  }
+  Some(base_codec::json_obj(out))
+}
+
+fn project_login_item(v : base_codec::Json, compat : RuntimeCompat) -> Option[base_codec::Json] {
+  if !is_obj(v) { return Some(v) }
+  match prop(v, "runtime") {
+    Str(rt) if !compat_has_runtime(compat, rt) => return None
+    _ => ()
+  }
+  if !compat.supports_services && is_service_login(v) {
+    return None
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  let mut has_runtime = false
+  for kv in json_fields(v) {
+    if kv.0 == "runtime" {
+      has_runtime = true
+      if !compat.supports_services && (kv.1 is Null) {
+        out.push(("runtime", base_codec::json_str("claude")))
+      } else {
+        out.push(kv)
+      }
+    } else if kv.0 == "job" && is_obj(kv.1) {
+      match project_login_item(kv.1, compat) {
+        Some(j) => out.push(("job", j))
+        None => return None
+      }
+    } else {
+      out.push(kv)
+    }
+  }
+  if !compat.supports_services && !has_runtime {
+    out.push(("runtime", base_codec::json_str("claude")))
+  }
+  Some(base_codec::json_obj(out))
+}
+
+fn project_connect_item(v : base_codec::Json, compat : RuntimeCompat) -> Option[base_codec::Json] {
+  if !is_obj(v) { return Some(v) }
+  let bind = prop(v, "bind")
+  if is_obj(bind) {
+    match prop(bind, "runtime") {
+      Str(rt) if rt != "" && !compat_has_runtime(compat, rt) => return None
+      _ => ()
+    }
+  }
+  Some(v)
+}
+
+fn project_session_item(v : base_codec::Json, compat : RuntimeCompat) -> Option[base_codec::Json] {
+  if !is_obj(v) { return Some(v) }
+  match prop(v, "runtime") {
+    Str(rt) if !compat_has_runtime(compat, rt) => return None
+    _ => ()
+  }
+  Some(v)
+}
+
+fn project_overview_obj(v : base_codec::Json, compat : RuntimeCompat) -> base_codec::Json {
+  if !is_obj(v) { return v }
+  let out : Array[(String, base_codec::Json)] = []
+  for kv in json_fields(v) {
+    if kv.0 == "profiles" {
+      match kv.1 {
+        Arr(items) => {
+          let kept : Array[base_codec::Json] = []
+          for item in items {
+            match project_profile_item(item, compat) { Some(p) => kept.push(p); None => () }
+          }
+          out.push(("profiles", base_codec::json_arr(kept)))
+        }
+        _ => out.push(kv)
+      }
+    } else if kv.0 == "logins" {
+      match kv.1 {
+        Arr(items) => {
+          let kept : Array[base_codec::Json] = []
+          for item in items {
+            match project_login_item(item, compat) { Some(l) => kept.push(l); None => () }
+          }
+          out.push(("logins", base_codec::json_arr(kept)))
+        }
+        _ => out.push(kv)
+      }
+    } else if kv.0 == "disabledRuntimes" {
+      out.push(("disabledRuntimes", filter_runtime_strings(kv.1, compat)))
+    } else if kv.0 == "connects" {
+      match kv.1 {
+        Arr(items) => {
+          let kept : Array[base_codec::Json] = []
+          for item in items {
+            match project_connect_item(item, compat) { Some(c) => kept.push(c); None => () }
+          }
+          out.push(("connects", base_codec::json_arr(kept)))
+        }
+        _ => out.push(kv)
+      }
+    } else if kv.0 == "sessions" {
+      match kv.1 {
+        Arr(items) => {
+          let kept : Array[base_codec::Json] = []
+          for item in items {
+            match project_session_item(item, compat) { Some(s) => kept.push(s); None => () }
+          }
+          out.push(("sessions", base_codec::json_arr(kept)))
+        }
+        _ => out.push(kv)
+      }
+    } else {
+      out.push(kv)
+    }
+  }
+  base_codec::json_obj(out)
+}
+
+fn project_entries_obj(v : base_codec::Json, compat : RuntimeCompat) -> base_codec::Json {
+  if !is_obj(v) { return v }
+  match prop(v, "entries") {
+    Arr(items) => {
+      let mapped : Array[base_codec::Json] = []
+      for item in items {
+        if is_obj(item) {
+          match prop(item, "authorRuntime") {
+            Str(rt) if !compat_has_runtime(compat, rt) => mapped.push(without_key(item, "authorRuntime"))
+            _ => mapped.push(item)
+          }
+        } else {
+          mapped.push(item)
+        }
+      }
+      with_key(v, "entries", base_codec::json_arr(mapped))
+    }
+    _ => v
+  }
+}
+
+fn identities_view(v : base_codec::Json, compat : RuntimeCompat) -> base_codec::Json {
+  match v {
+    Arr(items) => {
+      let out : Array[base_codec::Json] = []
+      for item in items { out.push(identities_view(item, compat)) }
+      base_codec::json_arr(out)
+    }
+    Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in fs {
+        if kv.0 == "agentIdentity" && is_obj(kv.1) {
+          match prop(kv.1, "runtime") {
+            Str(rt) if !compat_has_runtime(compat, rt) => continue
+            _ => ()
+          }
+        }
+        out.push((kv.0, identities_view(kv.1, compat)))
+      }
+      base_codec::json_obj(out)
+    }
+    _ => v
+  }
+}
+
+fn project_overview_patch_obj(v : base_codec::Json, compat : RuntimeCompat) -> base_codec::Json {
+  if !is_obj(v) { return v }
+  let mut out = v
+  let set_v = prop(v, "set")
+  if is_obj(set_v) {
+    out = with_key(out, "set", project_overview_obj(set_v, compat))
+  }
+  let pp_v = prop(v, "profilesPatch")
+  if is_obj(pp_v) {
+    match prop(pp_v, "set") {
+      Arr(items) => {
+        let projected = project_overview_obj(base_codec::json_obj([("profiles", base_codec::json_arr(items))]), compat)
+        match prop(projected, "profiles") {
+          Arr(kept) if kept.length() > 0 => {
+            out = with_key(out, "profilesPatch", with_key(pp_v, "set", base_codec::json_arr(kept)))
+          }
+          _ => {
+            out = without_key(out, "profilesPatch")
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn profile_visibility_sig(p : base_codec::Json) -> String {
+  if !is_obj(p) { return "" }
+  let acc = prop(p, "access")
+  let acc_kind = if is_obj(acc) { prop(acc, "kind") } else { base_codec::json_null() }
+  let acc_service = if is_obj(acc) { prop(acc, "service") } else { base_codec::json_null() }
+  let acc_provider = if is_obj(acc) { prop(acc, "provider") } else { base_codec::json_null() }
+  base_codec::json_stringify(base_codec::json_arr([
+    prop(p, "runtime"),
+    prop(p, "runtimes"),
+    prop(p, "service"),
+    acc_kind,
+    acc_service,
+    acc_provider,
+  ]))
+}
+
+fn normalize_quota_reset_stamp(v : base_codec::Json, ref_at : Option[Int64]) -> base_codec::Json {
+  match v {
+    Num(n, _) => {
+      if n > 0.0 && n == n && n < 9.0e15 {
+        match ref_at {
+          Some(now) => {
+            let diff = n.to_int64() - now
+            if diff >= -60000L && diff <= 60000L {
+              return v
+            }
+          }
+          None => ()
+        }
+        let bucket = (n + 30000.0).to_int64() / 60000L
+        base_codec::json_str("m:" + (if bucket > 0L { bucket } else { 1L }).to_string())
+      } else {
+        v
+      }
+    }
+    _ => v
+  }
+}
+
+fn normalize_quota_windows_comparable(v : base_codec::Json, ref_at : Option[Int64]) -> base_codec::Json {
+  match v {
+    Arr(items) => {
+      let out : Array[base_codec::Json] = []
+      for item in items {
+        if is_obj(item) && base_codec::json_get(item, "resetsAt").is_some() {
+          out.push(with_key(item, "resetsAt", normalize_quota_reset_stamp(prop(item, "resetsAt"), ref_at)))
+        } else {
+          out.push(item)
+        }
+      }
+      base_codec::json_arr(out)
+    }
+    _ => v
+  }
+}
+
+fn normalize_quota_expiries_comparable(v : base_codec::Json, ref_at : Option[Int64]) -> base_codec::Json {
+  match v {
+    Arr(items) => {
+      let out : Array[base_codec::Json] = []
+      for item in items { out.push(normalize_quota_reset_stamp(item, ref_at)) }
+      base_codec::json_arr(out)
+    }
+    _ => v
+  }
+}
+
+fn normalize_quota_resets_comparable(v : base_codec::Json, ref_at : Option[Int64]) -> base_codec::Json {
+  match v {
+    Arr(items) => {
+      let out : Array[base_codec::Json] = []
+      for item in items {
+        if is_obj(item) && base_codec::json_get(item, "expiries").is_some() {
+          out.push(with_key(item, "expiries", normalize_quota_expiries_comparable(prop(item, "expiries"), ref_at)))
+        } else {
+          out.push(item)
+        }
+      }
+      base_codec::json_arr(out)
+    }
+    _ => v
+  }
+}
+
+/// Normalize sub-minute server jitter in quota reset/expiry timestamps (e.g. Anthropic `resets_at` +/-500ms around whole
+/// minutes) for equality comparisons only; near `ref_at` (+/-60s) exact ms are kept so expiry transitions across `now`
+/// are never collapsed, and raw wire/persisted payloads retain exact upstream ms.
+fn normalize_quota_comparable_fields(q : base_codec::Json, ref_at : Option[Int64]) -> base_codec::Json {
+  if !is_obj(q) { return q }
+  let mut out = q
+  if base_codec::json_get(q, "windows").is_some() {
+    out = with_key(out, "windows", normalize_quota_windows_comparable(prop(q, "windows"), ref_at))
+  }
+  if base_codec::json_get(q, "scoped").is_some() {
+    out = with_key(out, "scoped", normalize_quota_windows_comparable(prop(q, "scoped"), ref_at))
+  }
+  if base_codec::json_get(q, "resetExpiries").is_some() {
+    out = with_key(out, "resetExpiries", normalize_quota_expiries_comparable(prop(q, "resetExpiries"), ref_at))
+  }
+  if base_codec::json_get(q, "resets").is_some() {
+    out = with_key(out, "resets", normalize_quota_resets_comparable(prop(q, "resets"), ref_at))
+  }
+  out
+}
+
+fn normalize_profile_comparable(p : base_codec::Json, now~ : Option[Int64] = None) -> base_codec::Json {
+  if !is_obj(p) { return p }
+  let mut out = p
+  let check_v = prop(p, "check")
+  let mut check_at : Option[Double] = None
+  if is_obj(check_v) && base_codec::json_get(check_v, "checkedAt").is_some() {
+    match prop(check_v, "checkedAt") {
+      Num(n, _) => check_at = Some(n)
+      _ => ()
+    }
+    out = with_key(out, "check", without_key(check_v, "checkedAt"))
+  }
+  let quota_v = prop(p, "quota")
+  let mut quota_at : Option[Double] = None
+  if is_obj(quota_v) {
+    let ref_at = match now {
+      Some(t) => Some(t)
+      None => match prop(quota_v, "checkedAt") {
+        Num(n, _) if n > 0.0 && n == n && n < 9.0e15 => Some(n.to_int64())
+        _ => None
+      }
+    }
+    let norm_q = normalize_quota_comparable_fields(quota_v, ref_at)
+    if base_codec::json_get(norm_q, "checkedAt").is_some() {
+      match prop(norm_q, "checkedAt") {
+        Num(n, _) => {
+          quota_at = Some(n)
+          out = with_key(out, "quota", with_key(norm_q, "checkedAt", sql_db::int64_to_json(n.to_int64() / 3600000L)))
+        }
+        _ => out = with_key(out, "quota", without_key(norm_q, "checkedAt"))
+      }
+    } else {
+      out = with_key(out, "quota", norm_q)
+    }
+  }
+  match (check_at, quota_at) {
+    (Some(ca), Some(qa)) => out = with_key(out, "__quotaNewer", base_codec::json_bool(qa > ca))
+    _ => ()
+  }
+  out
+}
+
+fn normalize_profiles_comparable(v : base_codec::Json, now~ : Option[Int64] = None) -> base_codec::Json {
+  match v {
+    Arr(items) => {
+      let out : Array[base_codec::Json] = []
+      for item in items { out.push(normalize_profile_comparable(item, now=now)) }
+      base_codec::json_arr(out)
+    }
+    _ => v
+  }
+}
+
+/// Whether two overview JSON payloads are semantically identical after normalizing volatile `checkedAt` fields.
+fn overviews_comparable_equal(before_json : String, after_json : String, now~ : Option[Int64] = None) -> Bool {
+  if before_json == after_json { return true }
+  let b = match base_codec::json_parse(before_json) { Ok(Obj(fs)) => fs; _ => return false }
+  let a = match base_codec::json_parse(after_json) { Ok(Obj(fs)) => fs; _ => return false }
+  if b.length() != a.length() { return false }
+  let b_map : Map[String, String] = Map::new()
+  for kv in b {
+    if kv.0 == "profiles" {
+      b_map.set(kv.0, base_codec::json_stringify(normalize_profiles_comparable(kv.1, now=now)))
+    } else {
+      b_map.set(kv.0, base_codec::json_stringify(kv.1))
+    }
+  }
+  for kv in a {
+    let serialized = if kv.0 == "profiles" {
+      base_codec::json_stringify(normalize_profiles_comparable(kv.1, now=now))
+    } else {
+      base_codec::json_stringify(kv.1)
+    }
+    match b_map.get(kv.0) {
+      Some(prev) if prev == serialized => ()
+      _ => return false
+    }
+  }
+  true
+}
+
+fn profile_ids_if_valid(items : Array[base_codec::Json]) -> Option[Array[String]] {
+  if items.length() == 0 { return None }
+  let ids : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for item in items {
+    if !is_obj(item) { return None }
+    match prop(item, "id") {
+      Str(id) if id != "" && !seen.contains(id) => {
+        seen.set(id, true)
+        ids.push(id)
+      }
+      _ => return None
+    }
+  }
+  Some(ids)
+}
+
+/// Applies an emitted `overview-patch` (`{ set, del, profilesPatch }`) onto a previous baseline overview JSON so the
+/// station tracks the exact state actually delivered to clients (leaving untouched profiles' raw timestamps intact).
+fn apply_overview_patch_json(before_json : String, patch_json : String) -> Option[String] {
+  let b = match base_codec::json_parse(before_json) { Ok(Obj(fs)) => fs; _ => return None }
+  let p = match base_codec::json_parse(patch_json) { Ok(j) if is_obj(j) => j; _ => return None }
+  let out : Array[(String, base_codec::Json)] = []
+  for kv in b { out.push(kv) }
+  match prop(p, "set") {
+    Obj(fs) => {
+      for kv in fs { base_codec::json_obj_set(out, kv.0, kv.1) }
+    }
+    _ => ()
+  }
+  let pp = prop(p, "profilesPatch")
+  if is_obj(pp) {
+    match prop(pp, "set") {
+      Arr(items) => {
+        let updates : Map[String, base_codec::Json] = Map::new()
+        for item in items {
+          let id = field(item, "id")
+          if id != "" { updates.set(id, item) }
+        }
+        if updates.length() > 0 {
+          for i in 0..<out.length() {
+            if out[i].0 == "profiles" {
+              match out[i].1 {
+                Arr(existing) => {
+                  let replaced : Array[base_codec::Json] = []
+                  for cur in existing {
+                    let cid = field(cur, "id")
+                    match updates.get(cid) {
+                      Some(upd) => replaced.push(upd)
+                      None => replaced.push(cur)
+                    }
+                  }
+                  out[i] = ("profiles", base_codec::json_arr(replaced))
+                }
+                _ => ()
+              }
+              break
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  match prop(p, "del") {
+    Arr(ds) => {
+      let drop : Map[String, Bool] = Map::new()
+      for d in ds { match d { Str(s) => drop.set(s, true); _ => () } }
+      if drop.length() > 0 {
+        let kept : Array[(String, base_codec::Json)] = []
+        for kv in out { if !drop.contains(kv.0) { kept.push(kv) } }
+        return Some(base_codec::json_stringify(base_codec::json_obj(kept)))
+      }
+    }
+    _ => ()
+  }
+  Some(base_codec::json_stringify(base_codec::json_obj(out)))
+}
+
+/// Computes an `overview-patch` (`{ set, del, profilesPatch }`) diff between two JSON overview objects.
+/// When `sync_raw_profiles=true` (a mixed full-overview + patch device key), exact raw `profiles` differences are
+/// included in `set.profiles` so patch streams stay on the exact same baseline as coexisting full-overview streams.
+fn compute_overview_patch(before_json : String, after_json : String, profile_patch~ : Bool = false, now~ : Option[Int64] = None, sync_raw_profiles~ : Bool = false) -> Option[String] {
+  let b = match base_codec::json_parse(before_json) { Ok(Obj(fs)) => fs; _ => return None }
+  let a = match base_codec::json_parse(after_json) { Ok(Obj(fs)) => fs; _ => return None }
+  let b_map : Map[String, String] = Map::new()
+  let mut b_profiles : Option[base_codec::Json] = None
+  for kv in b {
+    if kv.0 == "profiles" {
+      b_profiles = Some(kv.1)
+      b_map.set(
+        kv.0,
+        if sync_raw_profiles { base_codec::json_stringify(kv.1) } else { base_codec::json_stringify(normalize_profiles_comparable(kv.1, now=now)) },
+      )
+    } else {
+      b_map.set(kv.0, base_codec::json_stringify(kv.1))
+    }
+  }
+  let a_keys : Map[String, Bool] = Map::new()
+  let set_fs : Array[(String, base_codec::Json)] = []
+  let mut profiles_patch : Option[base_codec::Json] = None
+  for kv in a {
+    a_keys.set(kv.0, true)
+    if kv.0 == "profiles" {
+      let serialized = if sync_raw_profiles {
+        base_codec::json_stringify(kv.1)
+      } else {
+        base_codec::json_stringify(normalize_profiles_comparable(kv.1, now=now))
+      }
+      match b_map.get("profiles") {
+        Some(prev) if prev == serialized => ()
+        _ => {
+          let mut used_item_patch = false
+          if profile_patch {
+            match (b_profiles, kv.1) {
+              (Some(Arr(b_items)), Arr(a_items)) if b_items.length() == a_items.length() => {
+                match (profile_ids_if_valid(b_items), profile_ids_if_valid(a_items)) {
+                  (Some(b_ids), Some(a_ids)) => {
+                    let mut same_order = true
+                    for i in 0..<b_ids.length() {
+                      if b_ids[i] != a_ids[i] {
+                        same_order = false
+                        break
+                      }
+                    }
+                    if same_order {
+                      let changed : Array[base_codec::Json] = []
+                      let mut vis_stable = true
+                      for i in 0..<a_items.length() {
+                        if base_codec::json_stringify(normalize_profile_comparable(b_items[i], now=now)) !=
+                        base_codec::json_stringify(normalize_profile_comparable(a_items[i], now=now)) {
+                          if profile_visibility_sig(b_items[i]) != profile_visibility_sig(a_items[i]) {
+                            vis_stable = false
+                            break
+                          }
+                          changed.push(a_items[i])
+                        }
+                      }
+                      if vis_stable && changed.length() > 0 && changed.length() < a_items.length() {
+                        profiles_patch = Some(base_codec::json_obj([("set", base_codec::json_arr(changed))]))
+                        used_item_patch = true
+                      }
+                    }
+                  }
+                  _ => ()
+                }
+              }
+              _ => ()
+            }
+          }
+          if !used_item_patch {
+            set_fs.push(kv)
+          }
+        }
+      }
+      continue
+    }
+    let serialized = base_codec::json_stringify(kv.1)
+    match b_map.get(kv.0) {
+      Some(prev) if prev == serialized => ()
+      _ => set_fs.push(kv)
+    }
+  }
+  let del_arr : Array[base_codec::Json] = []
+  for kv in b {
+    if !a_keys.contains(kv.0) {
+      del_arr.push(base_codec::json_str(kv.0))
+    }
+  }
+  if set_fs.length() == 0 && del_arr.length() == 0 && profiles_patch.is_none() { return None }
+  let out : Array[(String, base_codec::Json)] = []
+  if set_fs.length() > 0 { out.push(("set", base_codec::json_obj(set_fs))) }
+  if del_arr.length() > 0 { out.push(("del", base_codec::json_arr(del_arr))) }
+  match profiles_patch {
+    Some(pp) => out.push(("profilesPatch", pp))
+    None => ()
+  }
+  Some(base_codec::json_stringify(base_codec::json_obj(out)))
+}
+
+fn is_account_compat_path(path : String) -> Bool {
+  let prefixes = [
+    "/profiles", "/logins", "/automatic-decisions", "/archiving", "/auto-chats",
+    "/connects", "/slack", "/feishu", "/group", "/weixin", "/me/slack",
+  ]
+  for p in prefixes {
+    if path == p || path.starts_with(p + "/") { return true }
+  }
+  false
+}
+
+fn is_single_segment_under(path : String, prefix : String) -> Bool {
+  if !path.starts_with(prefix) { return false }
+  let rest = path.slice(prefix.length(), path.length())
+  rest != "" && !rest.contains("/")
+}
+
+fn is_thread_entries_path(path : String) -> Bool {
+  if !path.starts_with("/threads/") || !path.ends_with("/entries") { return false }
+  let mid = path.slice(9, path.length() - 8)
+  mid != "" && !mid.contains("/")
+}
+
+fn strip_path_query_and_slash(path_with_query : String) -> String {
+  let q = path_with_query.index_of("?")
+  let mut p = if q >= 0 { path_with_query.slice(0, q) } else { path_with_query }
+  while p.length() > 1 && p.ends_with("/") {
+    p = p.slice(0, p.length() - 1)
+  }
+  p
+}
+
+/// Projects an HTTP JSON reply for older clients (`station/src/api/runtime-compat.ts` `runtimeCompatible`).
+fn runtime_compatible_reply(
+  path_with_query : String,
+  headers_json : String,
+  req_body : String,
+  r : host_http::Reply,
+) -> host_http::Reply {
+  if r.status < 200 || r.status >= 300 { return r }
+  let compat = runtime_compat_from_headers(headers_json)
+  if compat.full { return r }
+  let path = strip_path_query_and_slash(path_with_query)
+  if path == "/batch" {
+    let gets = match base_codec::json_parse(req_body) {
+      Ok(j) => match prop(j, "gets") { Arr(gs) => gs; _ => return r }
+      Err(_) => return r
+    }
+    let raw = match base_codec::json_parse(r.body) { Ok(j) => j; Err(_) => return r }
+    let answers = match prop(raw, "answers") { Arr(ans) => ans; _ => return r }
+    let projected_answers : Array[base_codec::Json] = []
+    for i in 0..<answers.length() {
+      let a = answers[i]
+      if i < gets.length() {
+        match gets[i] {
+          Str(sub_path) if is_obj(a) => {
+            let st = match prop(a, "status") { Num(n, _) => n.to_int(); _ => 200 }
+            let sub_body = base_codec::json_stringify(prop(a, "body"))
+            let sub_r = runtime_compatible_reply(sub_path, headers_json, "", reply(st, sub_body))
+            let new_body = match base_codec::json_parse(sub_r.body) { Ok(j) => j; Err(_) => prop(a, "body") }
+            projected_answers.push(with_key(with_key(a, "status", base_codec::json_int(sub_r.status)), "body", new_body))
+            continue
+          }
+          _ => ()
+        }
+      }
+      projected_answers.push(a)
+    }
+    return reply(r.status, base_codec::json_stringify(with_key(raw, "answers", base_codec::json_arr(projected_answers))))
+  }
+  let entries = is_thread_entries_path(path)
+  let account = is_account_compat_path(path)
+  let is_overview = path == "/overview"
+  let is_sessions = path == "/sessions"
+  let is_session_detail = is_single_segment_under(path, "/sessions/")
+  let is_threads = path == "/threads" || is_single_segment_under(path, "/threads/")
+  let is_chats = path == "/chats"
+  let named = r.body.contains(IDENTITY_NEEDLE)
+  if !is_overview && !is_sessions && !is_session_detail && !is_threads && !is_chats && !account && !entries && !named {
+    return r
+  }
+  let raw = match base_codec::json_parse(r.body) { Ok(j) => j; Err(_) => return r }
+  let mut omitted = false
+  let mut view = raw
+  if entries {
+    view = project_entries_obj(raw, compat)
+  } else if account && is_obj(raw) {
+    let ov = prop(raw, "overview")
+    if !(ov is Null) {
+      view = with_key(raw, "overview", project_overview_obj(ov, compat))
+    } else {
+      view = project_overview_obj(raw, compat)
+    }
+  } else if is_overview {
+    view = project_overview_obj(raw, compat)
+  } else if is_sessions {
+    match raw {
+      Arr(items) => {
+        let kept : Array[base_codec::Json] = []
+        for item in items {
+          match project_session_item(item, compat) { Some(s) => kept.push(s); None => () }
+        }
+        view = base_codec::json_arr(kept)
+      }
+      _ => ()
+    }
+  } else if is_session_detail && is_obj(raw) {
+    let sess = prop(raw, "session")
+    if is_obj(sess) && project_session_item(sess, compat).is_none() {
+      omitted = true
+    }
+  }
+  if omitted {
+    return said(426, "Update your client to view this runtime")
+  }
+  if named {
+    view = identities_view(view, compat)
+  }
+  reply(r.status, base_codec::json_stringify(view))
+}
+
+fn sse_event_name_of(text : String) -> Option[String] {
+  let mut at = 0
+  while at <= text.length() {
+    let rest = text.slice(at, text.length())
+    let nl = rest.index_of("\n")
+    let line = if nl < 0 { rest } else { rest.slice(0, nl) }
+    if line.starts_with("data: ") { return None }
+    if line.starts_with("event: ") { return Some(line.slice(7, line.length())) }
+    if nl < 0 { return None }
+    at = at + nl + 1
+  }
+  None
+}
+
+fn sse_frame_needs_projection(text : String) -> Bool {
+  match sse_event_name_of(text) {
+    Some("overview") | Some("overview-patch") | Some("session") | Some("thread") => true
+    _ => text.contains(IDENTITY_NEEDLE)
+  }
+}
+
+fn sse_splice_frame(lines : Array[String], ev_idx : Int, data_idx : Int, omit_session : Bool, data : String) -> String {
+  let out : Array[String] = []
+  for i in 0..<lines.length() {
+    if omit_session && i == ev_idx {
+      out.push("event: session-removed")
+    } else if i == data_idx {
+      out.push("data: " + data)
+    } else {
+      out.push(lines[i])
+    }
+  }
+  out.join("\n")
+}
+
+fn sse_project_payload(event : String, raw_data : String, named : Bool, compat : RuntimeCompat) -> (Bool, String) {
+  let value = match base_codec::json_parse(raw_data) { Ok(j) => j; Err(_) => return (false, raw_data) }
+  let mut omit_session = false
+  let mut view = value
+  if event == "thread" {
+    view = project_entries_obj(value, compat)
+  } else if event == "overview-patch" {
+    view = project_overview_patch_obj(value, compat)
+  } else if event == "overview" {
+    view = project_overview_obj(value, compat)
+  } else if event == "session" {
+    if project_session_item(value, compat).is_none() {
+      omit_session = true
+      let key_j = prop(value, "key")
+      return (true, base_codec::json_stringify(base_codec::json_obj([("key", key_j)])))
+    }
+  }
+  if named {
+    view = identities_view(view, compat)
+  }
+  (omit_session, base_codec::json_stringify(view))
+}
+
+/// Projects a single SSE frame (without trailing `\n\n`), caching by `(vocabulary, event, rawData)`
+/// so identical payloads with different `id:` lines parse once while preserving each frame's `id:`.
+fn sse_frame_once(compat : RuntimeCompat, frame_text : String) -> String {
+  if compat.full || !sse_frame_needs_projection(frame_text) {
+    return frame_text + "\n\n"
+  }
+  let lines = frame_text.split("\n")
+  let mut data_idx = -1
+  let mut ev_idx = -1
+  for i in 0..<lines.length() {
+    if lines[i].starts_with("data: ") {
+      data_idx = i
+      break
+    }
+    if ev_idx < 0 && lines[i].starts_with("event: ") {
+      ev_idx = i
+    }
+  }
+  if data_idx < 0 { return frame_text + "\n\n" }
+  let event = if ev_idx >= 0 { lines[ev_idx].slice(7, lines[ev_idx].length()) } else { "" }
+  let raw_data = lines[data_idx].slice(6, lines[data_idx].length())
+  let cache_key = compat.vocabulary + "\u{0}" + event + "\u{0}" + raw_data
+  let cache = SSE_FRAME_CACHE.lock()
+  match cache.entries.get(cache_key) {
+    Some(had) => {
+      let out = if had.last_raw == frame_text {
+        had.last_out
+      } else {
+        sse_splice_frame(lines, ev_idx, data_idx, had.omit_session, had.data) + "\n\n"
+      }
+      SSE_FRAME_CACHE.unlock()
+      return out
+    }
+    None => ()
+  }
+  let named = raw_data.contains(IDENTITY_NEEDLE)
+  cache.parses += 1
+  let (omit_session, projected_data) = sse_project_payload(event, raw_data, named, compat)
+  let made = sse_splice_frame(lines, ev_idx, data_idx, omit_session, projected_data) + "\n\n"
+  let entry_bytes = cache_key.length() + projected_data.length() + frame_text.length() + made.length()
+  cache.entries.set(cache_key, CachedFrame::{
+    omit_session: omit_session,
+    data: projected_data,
+    last_raw: frame_text,
+    last_out: made,
+    bytes: entry_bytes,
+  })
+  cache.order.push(cache_key)
+  cache.total_bytes += entry_bytes
+  while cache.entries.length() > FRAMES_KEPT || (cache.total_bytes > FRAME_BYTES_KEPT && cache.entries.length() > 1) {
+    if cache.order.length() == 0 { break }
+    let oldest = cache.order[0]
+    let next_order : Array[String] = []
+    for i in 1..<cache.order.length() { next_order.push(cache.order[i]) }
+    cache.order.clear()
+    for k in next_order { cache.order.push(k) }
+    match cache.entries.get(oldest) {
+      Some(ev) => cache.total_bytes -= ev.bytes
+      None => ()
+    }
+    cache.entries.remove(oldest)
+  }
+  SSE_FRAME_CACHE.unlock()
+  made
+}
+
+/// Projects a piece containing one or more `\n\n`-terminated SSE frames for `compat`.
+fn project_sse_piece(compat : RuntimeCompat, text : String) -> String {
+  if compat.full { return text }
+  let first = text.index_of("\n\n")
+  if first >= 0 && first == text.length() - 2 {
+    return if sse_frame_needs_projection(text) {
+      sse_frame_once(compat, text.slice(0, first))
+    } else {
+      text
+    }
+  }
+  let sb = StringBuilder::new()
+  let mut at = 0
+  while at < text.length() {
+    let rest = text.slice(at, text.length())
+    let end = rest.index_of("\n\n")
+    if end < 0 {
+      let tail = rest
+      if sse_frame_needs_projection(tail) {
+        let proj = sse_frame_once(compat, tail)
+        sb.write_string(proj.slice(0, proj.length() - 2))
+      } else {
+        sb.write_string(tail)
+      }
+      break
+    }
+    sb.write_string(sse_frame_once(compat, rest.slice(0, end)))
+    at = at + end + 2
+  }
+  sb.to_string()
+}
+
+fn sse_cache_parses() -> Int {
+  let c = SSE_FRAME_CACHE.lock()
+  let n = c.parses
+  SSE_FRAME_CACHE.unlock()
+  n
+}
+
+/// Per-request projection hook passed to `host_mesh::OnceBook::new` so idempotent writes cache the
+/// unprojected canonical response body and project per-caller on both initial writes and retries.
+fn once_compat_project(
+  path : String,
+  headers : String,
+  req_body : String,
+  status : Int,
+  kind : String,
+  resp_body : String,
+) -> (Int, String, String) {
+  if kind != "application/json" && !kind.starts_with("{") { return (status, kind, resp_body) }
+  let r = runtime_compatible_reply(path, headers, req_body, host_http::Reply::{ status: status, body: resp_body })
+  (r.status, kind, r.body)
+}

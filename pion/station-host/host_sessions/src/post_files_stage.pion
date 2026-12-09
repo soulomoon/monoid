@@ -1,0 +1,458 @@
+// Off-actor attachment & local-link staging for local `chat_post` and connector uploads.
+
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "js_json"
+import "nodepath"
+import "sql_db"
+import "station_sys"
+
+/// Unified pre-staging of connector attachments (Weixin, Feishu, Slack, Group, Comma, remote) via `Places::file`
+/// before any connector reads or uploads files. Returns `(effective_paths, staged_pairs_to_cleanup)`.
+pub fn stage_connect_files_with(
+  ws_dir : String,
+  stage_root : String,
+  files : Array[String],
+  places : host_connects::Places,
+) -> Result[(Array[String], Array[(String, String)]), String] {
+  if files.length() == 0 { return Ok(([], [])) }
+  let sep = peer_path_sep()
+  let out : Array[String] = []
+  let staged : Array[(String, String)] = []
+  for given in files {
+    let orig = if nodepath::is_absolute(sep, given) { given } else { nodepath::join(sep, [ws_dir, given]) }
+    match places.file(orig, stage_root, host_connects::PlaceAsker::agent(), MAX_UPLOAD.to_int64()) {
+      Ok(p) => {
+        if p != orig { staged.push((p, nodepath::dirname(sep, p))) }
+        out.push(p)
+      }
+      Err(e) => {
+        cleanup_staged_dirs(staged)
+        return Err(e.message)
+      }
+    }
+  }
+  Ok((out, staged))
+}
+
+fn stage_connect_files(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  ws_dir : String,
+  files : Array[String],
+  drive_state : Option[host_connects::DriveHttpState],
+) -> Result[(Array[String], Array[(String, String)]), String] {
+  if files.length() == 0 { return Ok(([], [])) }
+  let stage_root = match uploads_of(data, ws_dir) {
+    Some(_) => {
+      let up = ws_dir + "/uploads"
+      if station_sys::lstat_raw(up) is None && !station_sys::mkdir_p(up) { return Err("cannot open the chat's uploads") }
+      match uploads_of(data, ws_dir) { Some(r) => r; None => return Err("cannot open the chat's uploads") }
+    }
+    None => station_sys::tmpdir() + "/sf-connect-stage"
+  }
+  stage_connect_files_with(ws_dir, stage_root, files, places_for_session(w, stop, data, drive_state))
+}
+
+fn cleanup_connect_staged(staged : Array[(String, String)]) -> Unit {
+  cleanup_staged_dirs(staged)
+}
+
+/// Slack attachment post (Node `slack/surface.ts:467-470,510-530`):
+/// Delegates to `slack_post_with_card` with the `Places`-staged file paths so files are uploaded once
+/// (preserving Slack Connect auto-zip and long-message splitting).
+fn slack_post_with_files(w : World, job : ConnectPostJob, staged_files : Array[String]) -> Result[String, String] {
+  if staged_files.length() == 0 { return slack_post_with_card(w, job) }
+  slack_post_with_card(w, ConnectPostJob::{ ..job, files: staged_files.to_imm() })
+}
+
+/// Originating turn state captured when a local `chat_post` is accepted for off-actor staging:
+/// distinguishes `NoActiveTurn` from `ActiveTurn(id)` so a no-turn post can never touch a later turn's held/state.
+pub enum TurnExpectation {
+  NoActiveTurn
+  ActiveTurn(String)
+}
+
+/// Pre-staged payload produced off-actor by `PostFilesJob` so `post_state_at`'s SQLite write tx
+/// performs ZERO original-file I/O and validates the originating turn state.
+struct PreStagedPost {
+  text : String
+  attachments_json : String
+  expected_turn : TurnExpectation
+  send_id : String
+}
+
+/// Unified off-actor attachment preparation job for BOTH initial `chat_post` and held-post `send`:
+/// runs `Places::file` (for explicit `files` and protected Markdown links) + `prepare_local_links` +
+/// `copy_attachments` once on a `WaitPool` worker, creating `uploads` lazily only when a file needs staging/copying.
+struct PostFilesJob {
+  data : String
+  session : String
+  ws_dir : String
+  send_id : String
+  expected_turn : TurnExpectation
+  args_json : String
+  rid : String
+  done : host_http::Pending
+  box : host_runtime::Mailbox[Request]
+  drive_state : Option[host_connects::DriveHttpState]
+}
+
+pub struct PostFiled {
+  session : String
+  send_id : String
+  expected_turn : TurnExpectation
+  args_json : String
+  staged_text : String
+  staged_json : String
+  why : String
+  rid : String
+  done : host_http::Pending
+}
+
+fn ensure_post_uploads(data : String, ws_dir : String, cached : Array[String]) -> Result[String, String] {
+  if cached.length() > 0 { return Ok(cached[0]) }
+  if uploads_of(data, ws_dir) is None { return Err("cannot use chat uploads directory") }
+  let up = ws_dir + "/uploads"
+  if station_sys::lstat_raw(up) is None && !station_sys::mkdir_p(up) {
+    return Err("cannot use chat uploads directory")
+  }
+  match uploads_of(data, ws_dir) {
+    Some(real) => { cached.push(real); Ok(real) }
+    None => Err("cannot use chat uploads directory")
+  }
+}
+
+/// Local paths named by inline Markdown links in `text` with exact destination byte spans `(rep_start, rep_end, path)`, zero disk I/O.
+/// Non-inline links (e.g. `<file:///...>` autolinks or reference links) are intentionally left untouched so `prepare_local_links` rejects them.
+fn ll_named_local_paths(text : String) -> Array[(Int, Int, String)] {
+  let (out, bs) : (Array[(Int, Int, String)], Bytes) = ([], text.to_bytes())
+  for link in ll_find_links(text) {
+    if !link.inline { continue }
+    let dest = link.destination
+    let p_opt = if dest.starts_with("file:") { ll_parse_file_url(dest) } else {
+      let d = readops_core::percent_decode_lossy(dest, plus_space=false)
+      if (station_sys::os_name() == "win32" && ll_is_drive_path(d)) || (d.starts_with("/") && !d.starts_with("//")) { Some(d) } else { None }
+    }
+    if let Some(p) = p_opt {
+      let ang = link.dest_start > 0 && bs[link.dest_start - 1].to_int() == 60 && link.dest_end < bs.length() && bs[link.dest_end].to_int() == 62
+      out.push((if ang { link.dest_start - 1 } else { link.dest_start }, if ang { link.dest_end + 1 } else { link.dest_end }, p))
+    }
+  }
+  out
+}
+
+fn strip_line_col_suffix(path : String) -> Option[String] {
+  let mut cur = path
+  let mut stripped = false
+  for _ in 0..<2 {
+    let idx = ll_last_index_byte(cur, 58)
+    if idx <= 0 { break }
+    let tail = cur.slice(idx + 1, cur.length())
+    if !ll_all_digits(tail) { break }
+    cur = cur.slice(0, idx)
+    stripped = true
+  }
+  if stripped { Some(cur) } else { None }
+}
+
+fn prepare_post_payload_with(
+  data : String,
+  ws_dir : String,
+  raw_paths : Array[String],
+  text : String,
+  places : host_connects::Places,
+) -> Result[(String, String), String] {
+  let sep = peer_path_sep()
+  let cached_up : Array[String] = []
+  let staged_cleanup : Array[(String, String)] = []
+  let staged_by_orig : Map[String, String] = Map::new()
+  let staged_raw : Array[String] = if raw_paths.length() > 0 && places.mac {
+    let real = match ensure_post_uploads(data, ws_dir, cached_up) { Ok(r) => r; Err(e) => return Err(e) }
+    match stage_connect_files_with(ws_dir, real, raw_paths, places) {
+      Ok((ps, cl)) => {
+        for pair in cl { staged_cleanup.push(pair) }
+        for i in 0..<raw_paths.length() {
+          if i < ps.length() {
+            let orig = if nodepath::is_absolute(sep, raw_paths[i]) { raw_paths[i] } else { nodepath::join(sep, [ws_dir, raw_paths[i]]) }
+            staged_by_orig.set(orig, ps[i])
+          }
+        }
+        ps
+      }
+      Err(e) => return Err(e)
+    }
+  } else {
+    raw_paths
+  }
+  let link_reps : Array[(Int, Int, String)] = []
+  for item in ll_named_local_paths(text) {
+    let (rep_start, rep_end, path) = item
+    if !places.protects(path) { continue }
+    let staged_copy : Result[String, String] = match staged_by_orig.get(path) {
+      Some(p) => Ok(p)
+      None => {
+        let real = match ensure_post_uploads(data, ws_dir, cached_up) {
+          Ok(r) => r
+          Err(e) => { cleanup_connect_staged(staged_cleanup); return Err(e) }
+        }
+        let asker = host_connects::PlaceAsker::agent()
+        // Query exact `path` FIRST; fall back to stripping `:line`/`:line:col` ONLY when Helper explicitly returns `gone`.
+        match places.file(path, real, asker, MAX_UPLOAD.to_int64()) {
+          Ok(copy) => {
+            if copy != path { staged_cleanup.push((copy, nodepath::dirname(sep, copy))) }
+            staged_by_orig.set(path, copy)
+            Ok(copy)
+          }
+          Err(e) if e.reason == "gone" => match strip_line_col_suffix(path) {
+            Some(base) => match staged_by_orig.get(base) {
+              Some(p) => Ok(p)
+              None => match places.file(base, real, asker, MAX_UPLOAD.to_int64()) {
+                Ok(copy) => {
+                  if copy != base { staged_cleanup.push((copy, nodepath::dirname(sep, copy))) }
+                  staged_by_orig.set(base, copy)
+                  Ok(copy)
+                }
+                Err(e2) => Err(e2.message)
+              }
+            }
+            None => Err(e.message)
+          }
+          Err(e) => Err(e.message)
+        }
+      }
+    }
+    match staged_copy {
+      Ok(copy) => {
+        let as_dest = if copy.contains(" ") { "<" + copy + ">" } else { copy }
+        link_reps.push((rep_start, rep_end, as_dest))
+      }
+      Err(e) => { cleanup_connect_staged(staged_cleanup); return Err(e) }
+    }
+  }
+  let staged_text = if link_reps.length() == 0 {
+    text
+  } else {
+    for i in 1..<link_reps.length() {
+      let mut j = i
+      while j > 0 && link_reps[j - 1].0 > link_reps[j].0 {
+        let tmp = link_reps[j]
+        link_reps[j] = link_reps[j - 1]
+        link_reps[j - 1] = tmp
+        j = j - 1
+      }
+    }
+    let bs = text.to_bytes()
+    let sb = StringBuilder::new()
+    let mut cursor = 0
+    for rep in link_reps {
+      if rep.0 < cursor { continue }
+      for idx in cursor..<rep.0 { sb.write_byte(bs[idx]) }
+      sb.write_string(rep.2)
+      cursor = rep.1
+    }
+    for tail in cursor..<bs.length() { sb.write_byte(bs[tail]) }
+    sb.to_string()
+  }
+  let out = match prepare_local_links(staged_text, staged_raw, ws_dir) {
+    Err(e) => Err(e)
+    Ok((final_text, final_paths)) => {
+      if final_paths.length() > LETTER_FILES_MOST {
+        Err("at most 10 files per message")
+      } else if final_paths.length() == 0 {
+        Ok((final_text, ""))
+      } else {
+        match ensure_post_uploads(data, ws_dir, cached_up) {
+          Err(e) => Err(e)
+          Ok(real) => match copy_attachments(ws_dir, real, final_paths, host_shim::wall_ms(), places) {
+            Ok(made) => Ok((final_text, base_codec::json_stringify(base_codec::json_arr(made))))
+            Err(e) => Err(e)
+          }
+        }
+      }
+    }
+  }
+  cleanup_connect_staged(staged_cleanup)
+  out
+}
+
+fn PostFilesJob::run(self : PostFilesJob, w : World, stop : host_runtime::CancelToken) -> Unit {
+  let places = places_for_session(w, stop, self.data, self.drive_state)
+  let args = match base_codec::json_parse(self.args_json) {
+    Ok(v) => v
+    Err(_) => {
+      let pf = PostFiled::{ session: self.session, send_id: self.send_id, expected_turn: self.expected_turn, args_json: self.args_json, staged_text: "", staged_json: "", why: "invalid post arguments", rid: self.rid, done: self.done }
+      if self.box.try_send(Request::PostFiled(pf)) { wake() } else { answer(pf.rid, Err("the station is busy or stopping; try again shortly"), pf.done) }
+      return
+    }
+  }
+  let res : Result[(String, String), String] = match letter_paths(args) {
+    Err(e) => Err(e)
+    Ok(raw_paths) => prepare_post_payload_with(self.data, self.ws_dir, raw_paths, field(args, "text"), places)
+  }
+  let (staged_text, staged_json, why) = match res {
+    Ok((t, m)) => (t, m, "")
+    Err(e) => ("", "", e)
+  }
+  let pf = PostFiled::{
+    session: self.session,
+    send_id: self.send_id,
+    expected_turn: self.expected_turn,
+    args_json: self.args_json,
+    staged_text,
+    staged_json,
+    why,
+    rid: self.rid,
+    done: self.done,
+  }
+  if self.box.try_send(Request::PostFiled(pf)) {
+    wake()
+  } else {
+    let_copies_go(staged_json)
+    answer(pf.rid, Err("the station is busy or stopping; try again shortly"), pf.done)
+  }
+}
+
+/// Checks whether a local `chat_post` (initial or held-post `send`) needs off-actor file/link staging.
+/// Performs ZERO original-file I/O (`realpath`/`prepare_local_links`) on the sessions actor.
+fn try_stage_post_files(
+  db : sql_db::Db,
+  waits : WaitPool,
+  owner : TurnOwner,
+  session : String,
+  args : base_codec::Json,
+  rid : String,
+  done : host_http::Pending,
+  drive_state : Option[host_connects::DriveHttpState],
+  send_id : String = "",
+) -> Option[Option[base_codec::Json]] {
+  if field(args, "withdraw") != "" { return None }
+  let send = if send_id != "" { send_id } else { field(args, "send") }
+  match owner.active.get(session) {
+    Some(run) => match resolve_post_thread_id(db, session, field(args, "to").trim()) {
+      Some(tid) if run.has_unread_in(tid) => return None
+      _ => ()
+    }
+    _ => ()
+  }
+  let effective_args = if send_id == "" && send != "" {
+    let run = match owner.active.get(session) { Some(r) => r; None => return None }
+    let original = match run.held.get(send) { Some(a) => a; None => return None }
+    if field(args, "to") != field(original, "to") { return None }
+    let fields = match original { Obj(items) => items.copy(); _ => return None }
+    match args {
+      Obj(pairs) => {
+        for pair in pairs {
+          let (name, value) = pair
+          match name {
+            "send" | "to" => ()
+            "kind" | "done" | "need" | "for" | "seconds" | "watch" | "about" => base_codec::json_obj_set(fields, name, value)
+            _ => return None
+          }
+        }
+      }
+      _ => return None
+    }
+    base_codec::json_obj(fields)
+  } else {
+    args
+  }
+  let raw_paths = match letter_paths(effective_args) { Ok(ps) => ps; Err(e) => return Some(Some(text_result(e, true))) }
+  let text = field(effective_args, "text")
+  if raw_paths.length() == 0 && !text.contains("](") && !text.contains("][") && !text.contains("]:") && !text.contains("<") { return None }
+  let to = field(effective_args, "to")
+  if to == "" { return None }
+  let th = match db.first(
+    "SELECT s.workspace FROM thread_sessions m JOIN sessions s ON s.key=m.session JOIN threads t ON t.id=m.thread WHERE m.session=?1 AND m.left_at IS NULL AND s.archived_at IS NULL AND t.channel||'/'||t.thread_ts=?2 LIMIT 1",
+    [base_codec::json_str(session), base_codec::json_str(to)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let ws_dir = text_column(th, "workspace")
+  if ws_dir == "" { return None }
+  let expected_turn = match db.first("SELECT id FROM turns WHERE session_key=?1 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1", [base_codec::json_str(session)]) {
+    Ok(Some(r)) => {
+      let tid = text_column(r, "id")
+      if tid == "" { return Some(Some(text_result("failed to read active turn", true))) }
+      TurnExpectation::ActiveTurn(tid)
+    }
+    Ok(None) => TurnExpectation::NoActiveTurn
+    Err(e) => return Some(Some(text_result(e.message, true)))
+  }
+  let job = PostFilesJob::{
+    data: owner.data,
+    session,
+    ws_dir,
+    send_id: send,
+    expected_turn,
+    args_json: base_codec::json_stringify(effective_args),
+    rid,
+    done,
+    box: owner.box,
+    drive_state,
+  }
+  if waits.submit(Job::PostFiles(job)) { Some(None) } else { Some(Some(text_result("the station is busy; ask again shortly", true))) }
+}
+
+fn finish_post_filed(w : World, db : sql_db::Db, owner : TurnOwner, pf : PostFiled) -> Unit {
+  finish_post_filed_at(db, owner, pf, owner.wall_ms(w), now_mono_ms=owner.mono_ms())
+}
+
+fn finish_post_filed_at(db : sql_db::Db, owner : TurnOwner, pf : PostFiled, now_ms : Int64, now_mono_ms : Int64 = -1L) -> Unit {
+  if pf.why != "" {
+    answer(pf.rid, Err(pf.why), pf.done)
+    return
+  }
+  let cur_turn = match db.first("SELECT id FROM turns WHERE session_key=?1 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1", [base_codec::json_str(pf.session)]) {
+    Ok(Some(r)) => TurnExpectation::ActiveTurn(text_column(r, "id"))
+    Ok(None) => TurnExpectation::NoActiveTurn
+    Err(e) => {
+      let_copies_go(pf.staged_json)
+      answer(pf.rid, Err(e.message), pf.done)
+      return
+    }
+  }
+  let args = match base_codec::json_parse(pf.args_json) {
+    Ok(v) => v
+    Err(_) => { let_copies_go(pf.staged_json); answer(pf.rid, Err("invalid post arguments"), pf.done); return }
+  }
+  // Verify originating turn state BEFORE touching `run.held`, posting a message, or updating turn state.
+  // Reject both ended/replaced turns AND requests accepted under `NoActiveTurn` if a new turn started meanwhile.
+  match (pf.expected_turn, cur_turn) {
+    (TurnExpectation::ActiveTurn(exp), TurnExpectation::ActiveTurn(cur)) if cur == exp => ()
+    (TurnExpectation::NoActiveTurn, TurnExpectation::NoActiveTurn) => {
+      if pf.send_id != "" {
+        let_copies_go(pf.staged_json)
+        answer(pf.rid, Err("unknown held post"), pf.done)
+        return
+      }
+      if field(args, "kind") != "" {
+        let_copies_go(pf.staged_json)
+        answer(pf.rid, Err("no active turn"), pf.done)
+        return
+      }
+    }
+    _ => {
+      let_copies_go(pf.staged_json)
+      answer(pf.rid, Err("turn already ended"), pf.done)
+      return
+    }
+  }
+  let pre = PreStagedPost::{
+    text: pf.staged_text,
+    attachments_json: pf.staged_json,
+    expected_turn: pf.expected_turn,
+    send_id: pf.send_id,
+  }
+  let res = guarded_post_at(db, owner, pf.session, args, now_ms, now_mono_ms=now_mono_ms, pre_staged=Some(pre))
+  let failed = prop(res, "isError") is Bool(true)
+  let held = match prop(res, "content") { Arr(xs) if xs.length() > 0 => field(xs[0], "text").starts_with("Not posted:"); _ => false }
+  if failed || held { let_copies_go(pf.staged_json) }
+  let rpc = RpcResult::{ jsonrpc: "2.0", id: match base_codec::json_parse(pf.rid) { Ok(v) => v; Err(_) => base_codec::json_null() }, result: res }
+  let _ = pf.done.send(reply(200, rpc.to_json()))
+}

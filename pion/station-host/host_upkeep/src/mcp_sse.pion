@@ -1,0 +1,727 @@
+import "base_codec"
+import "host_runtime"
+import "station_common"
+import "station_tools"
+
+// Legacy HTTP+SSE MCP client (`type: "sse"`, tools/managed-mcp-client.ts `RemoteMcpClient`):
+// opens a persistent `GET` SSE stream, resolves and same-origin validates the `event: endpoint` URL,
+// POSTs JSON-RPC 2.0 messages to that endpoint, and correlates responses arriving as SSE `message` events.
+// Shared by both station-managed MCP servers (`ManagedMcp`) and CMFT v2 session MCP (`CmftMcpConn`).
+
+extern "C" fn hn_http_stream_open(
+  method : Ptr,
+  url : Ptr,
+  headers : Ptr,
+  wake : Int,
+  timeout_ms : Int,
+  out_status : Ptr,
+  out_err : Ptr,
+  out_err_cap : Int,
+) -> Int64
+
+extern "C" fn hn_http_stream_read(
+  stream_id : Int64,
+  wake : Int,
+  timeout_ms : Int,
+  out_kind : Ptr,
+  out_len : Ptr,
+  out_err : Ptr,
+  out_err_cap : Int,
+) -> Ptr
+
+extern "C" fn hn_http_stream_close(stream_id : Int64) -> Unit
+
+let SSE_WAIT_SLICE_MS : Int64 = 50L
+let SSE_ERR_CAP : Int = 512
+
+/// Parses an http(s) URL into `(scheme, normalized_origin, path_start_idx)` with strict validation:
+/// no control/whitespace/backslash characters, no userinfo (`@`), non-empty host, valid port (1..65535),
+/// and default ports (80/443) omitted from `normalized_origin`.
+fn sse_strict_origin(raw : String) -> Option[(String, String, Int)] {
+  let u = raw.trim()
+  if u == "" { return None }
+  for i in 0..<u.length() {
+    let c = u.code_unit_at(i)
+    if c <= 32 || c == 127 || c == 92 { return None }
+  }
+  let lower = station_common::ascii_lower(u)
+  let (scheme, prefix_len) = if lower.starts_with("https://") {
+    ("https", 8)
+  } else if lower.starts_with("http://") {
+    ("http", 7)
+  } else {
+    return None
+  }
+  let rest = lower.slice(prefix_len, lower.length())
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 { end = i; break }
+  }
+  let auth = rest.slice(0, end)
+  if auth == "" || auth.contains("@") { return None }
+  let mut host = auth
+  let mut port : Option[String] = None
+  if auth.starts_with("[") {
+    let rb = auth.index_of("]")
+    if rb <= 1 { return None }
+    host = auth.slice(0, rb + 1)
+    let after = auth.slice(rb + 1, auth.length())
+    if after != "" {
+      if after.starts_with(":") { port = Some(after.slice(1, after.length())) } else { return None }
+    }
+  } else {
+    let colon = auth.index_of(":")
+    if colon >= 0 {
+      host = auth.slice(0, colon)
+      let p = auth.slice(colon + 1, auth.length())
+      if p.contains(":") { return None }
+      port = Some(p)
+    }
+  }
+  if host == "" { return None }
+  let path_at = prefix_len + end
+  match port {
+    None => Some((scheme, scheme + "://" + host, path_at))
+    Some(p) => {
+      if p == "" || p.length() > 5 { return None }
+      for i in 0..<p.length() {
+        let c = p.code_unit_at(i)
+        if c < 48 || c > 57 { return None }
+      }
+      let n = base_codec::parse_int64_str(p).unwrap_or(0L)
+      if n < 1L || n > 65535L { return None }
+      let origin = if (scheme == "https" && n == 443L) || (scheme == "http" && n == 80L) {
+        scheme + "://" + host
+      } else {
+        scheme + "://" + host + ":" + n.to_string()
+      }
+      Some((scheme, origin, path_at))
+    }
+  }
+}
+
+fn remove_dot_segments(path : String) -> String {
+  let trailing = path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..")
+  let parts : Array[String] = []
+  for seg in path.split("/") {
+    if seg == "" || seg == "." {
+      continue
+    } else if seg == ".." {
+      if parts.length() > 0 { let _ = parts.pop() }
+    } else {
+      parts.push(seg)
+    }
+  }
+  if parts.length() == 0 { return "/" }
+  let out = "/" + parts.join("/")
+  if trailing { out + "/" } else { out }
+}
+
+/// Resolves an SSE `event: endpoint` URL against `base_url` and enforces strict same-origin matching.
+fn resolve_sse_endpoint(base_url : String, raw_endpoint : String) -> Result[String, String] {
+  let base = base_url.trim()
+  let (base_scheme, base_origin, base_path_at) = match sse_strict_origin(base) {
+    Some(v) => v
+    None => return Err("invalid SSE server URL")
+  }
+  let ep = raw_endpoint.trim()
+  if ep == "" { return Err("empty SSE endpoint") }
+  for i in 0..<ep.length() {
+    let c = ep.code_unit_at(i)
+    if c <= 32 || c == 127 || c == 92 { return Err("invalid SSE endpoint URL") }
+  }
+  let hash = ep.index_of("#")
+  let clean = if hash >= 0 { ep.slice(0, hash) } else { ep }
+  if clean == "" { return Err("empty SSE endpoint") }
+  let lower = station_common::ascii_lower(clean)
+  let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+    clean
+  } else if clean.contains("://") {
+    return Err("unsupported SSE endpoint scheme")
+  } else if clean.starts_with("//") {
+    base_scheme + ":" + clean
+  } else {
+    // Reject non-http scheme syntax like `javascript:foo` before treating as relative path.
+    if !clean.starts_with("/") && !clean.starts_with("?") && !clean.starts_with(".") {
+      let colon = clean.index_of(":")
+      if colon >= 0 {
+        let slash = clean.index_of("/")
+        let qmark = clean.index_of("?")
+        if (slash < 0 || colon < slash) && (qmark < 0 || colon < qmark) {
+          return Err("unsupported SSE endpoint scheme")
+        }
+      }
+    }
+    let base_auth = base.slice(0, base_path_at)
+    let base_tail = base.slice(base_path_at, base.length())
+    let mut base_path_end = base_tail.length()
+    for i in 0..<base_tail.length() {
+      let c = base_tail.code_unit_at(i)
+      if c == 63 || c == 35 { base_path_end = i; break }
+    }
+    let raw_base_path = base_tail.slice(0, base_path_end)
+    let base_path = if raw_base_path == "" { "/" } else { raw_base_path }
+    let q = clean.index_of("?")
+    let ep_path = if q >= 0 { clean.slice(0, q) } else { clean }
+    let ep_query = if q >= 0 { clean.slice(q, clean.length()) } else { "" }
+    let merged = if clean.starts_with("?") {
+      base_path
+    } else if ep_path.starts_with("/") {
+      ep_path
+    } else {
+      let mut last_slash = -1
+      for i in 0..<base_path.length() {
+        if base_path.code_unit_at(i) == 47 { last_slash = i }
+      }
+      let dir = if last_slash >= 0 { base_path.slice(0, last_slash + 1) } else { "/" }
+      dir + ep_path
+    }
+    base_auth + remove_dot_segments(merged) + ep_query
+  }
+  match sse_strict_origin(candidate) {
+    Some((_, cand_origin, _)) if cand_origin == base_origin => Ok(candidate)
+    Some(_) => Err("SSE endpoint origin does not match server origin")
+    None => Err("invalid SSE endpoint URL")
+  }
+}
+
+/// Legacy HTTP+SSE MCP client (`type: "sse"`), safe to share across worker threads.
+pub struct SseMcp {
+  pub name : String
+  pub url : String
+  headers : Mutex[Array[(String, String)]]
+  endpoint : Mutex[String]
+  next : AtomicInt
+  // Pending JSON-RPC waiters: `(ok, has_result, body_json_or_error)`.
+  pending : Mutex[Map[Int, Channel[(Bool, Bool, String)]]]
+  closed : AtomicInt
+  stop : host_runtime::CancelToken
+}
+
+pub fn SseMcp::new(name : String, url : String, headers : Array[(String, String)], stop : host_runtime::CancelToken) -> SseMcp {
+  SseMcp::{
+    name,
+    url,
+    headers: Mutex::new(headers),
+    endpoint: Mutex::new(""),
+    next: AtomicInt::new(1),
+    pending: Mutex::new(Map::new()),
+    closed: AtomicInt::new(0),
+    stop,
+  }
+}
+
+pub fn SseMcp::update_headers(self : SseMcp, headers : Array[(String, String)]) -> Unit {
+  let _ = self.headers.lock()
+  self.headers.set(headers)
+  self.headers.unlock()
+}
+
+pub fn SseMcp::is_closed(self : SseMcp) -> Bool {
+  self.closed.load() != 0 || host_runtime::cancelled(self.stop)
+}
+
+fn SseMcp::fail_all(self : SseMcp, why : String) -> Unit {
+  let m = self.pending.lock()
+  for id in m.keys() {
+    match m.get(id) {
+      Some(ch) => { let _ = ch.send((false, false, why)) }
+      None => ()
+    }
+  }
+  m.clear()
+  self.pending.unlock()
+}
+
+pub fn SseMcp::close(self : SseMcp) -> Unit {
+  let prev = self.closed.fetch_add(1)
+  host_runtime::cancel(self.stop)
+  if prev == 0 {
+    self.fail_all("MCP server " + self.name + " closed")
+  }
+}
+
+fn sse_cstr(p : Ptr, cap : Int) -> String {
+  if ptr_is_null(p) || cap <= 0 { return "" }
+  let bs = bytes_from_ptr(p, cap)
+  let mut n = 0
+  while n < bs.length() {
+    if (bs[n] as Int) == 0 { break }
+    n = n + 1
+  }
+  if n == 0 { "" } else { bytes_from_ptr(p, n).to_string() }
+}
+
+fn SseMcp::format_headers(self : SseMcp, base : Array[(String, String)]) -> Result[String, String] {
+  let sb = StringBuilder()
+  let all : Array[(String, String)] = []
+  for h in base { all.push(h) }
+  for h in self.headers.lock() { all.push(h) }
+  self.headers.unlock()
+  for h in all {
+    let (k, v) = h
+    if k.contains("\n") || v.contains("\n") || k.contains("\r") || v.contains("\r") {
+      return Err("invalid MCP HTTP header")
+    }
+    sb.write_string(k + ": " + v + "\n")
+  }
+  Ok(sb.to_string())
+}
+
+struct SseEndpointFlag {
+  mut seen : Bool
+}
+
+fn SseMcp::handle_event(
+  self : SseMcp,
+  ev : String,
+  data : String,
+  endpoint_tx : Channel[Result[String, String]],
+  got_endpoint : SseEndpointFlag,
+  on_changed : () -> Unit,
+) -> Option[String] {
+  if ev == "endpoint" {
+    match resolve_sse_endpoint(self.url, data) {
+      Ok(resolved) => {
+        let _ = self.endpoint.lock()
+        self.endpoint.set(resolved)
+        self.endpoint.unlock()
+        if !got_endpoint.seen {
+          got_endpoint.seen = true
+          let _ = endpoint_tx.send(Ok(resolved))
+        }
+        return None
+      }
+      Err(e) => {
+        if !got_endpoint.seen {
+          got_endpoint.seen = true
+          let _ = endpoint_tx.send(Err(e))
+        }
+        return Some(e)
+      }
+    }
+  }
+  let msg = match base_codec::json_parse(data) {
+    Ok(Obj(fs)) => base_codec::json_obj(fs)
+    _ => return None
+  }
+  if station_common::json_str_field(msg, "method") == Some("notifications/tools/list_changed") {
+    on_changed()
+    return None
+  }
+  let id = match base_codec::json_get(msg, "id") {
+    Some(Num(d, _)) if d == d.floor() => d.to_int()
+    _ => return None
+  }
+  let m = self.pending.lock()
+  let ch_opt = m.get(id)
+  if ch_opt.is_some() { let _ = m.remove(id) }
+  self.pending.unlock()
+  match ch_opt {
+    Some(ch) => {
+      let reply = match base_codec::json_get(msg, "error") {
+        Some(e) if !(e is Null) => (false, false, rpc_error_text(e))
+        _ => match base_codec::json_get(msg, "result") {
+          Some(r) => (true, true, base_codec::json_stringify(r))
+          None => (true, false, "")
+        }
+      }
+      let _ = ch.send(reply)
+    }
+    None => ()
+  }
+  None
+}
+
+struct SseStreamParser {
+  mut buf : Bytes
+  mut event_name : String
+  data_lines : Array[String]
+  mut event_bytes : Int
+  max_bytes : Int
+}
+
+fn SseStreamParser::new(max_bytes : Int = MCP_MAX_FRAME) -> SseStreamParser {
+  SseStreamParser::{ buf: Bytes::new(0), event_name: "message", data_lines: [], event_bytes: 0, max_bytes }
+}
+
+fn SseStreamParser::flush(self : SseStreamParser, on_event : (String, String) -> Option[String]) -> Option[String] {
+  if self.data_lines.length() == 0 {
+    self.event_name = "message"
+    self.event_bytes = 0
+    return None
+  }
+  let data = self.data_lines.join("\n")
+  let ev = self.event_name
+  self.event_name = "message"
+  self.data_lines.clear()
+  self.event_bytes = 0
+  on_event(ev, data)
+}
+
+fn SseStreamParser::feed_line(self : SseStreamParser, raw_line : String, on_event : (String, String) -> Option[String]) -> Option[String] {
+  let line = if raw_line.ends_with("\r") { raw_line.slice(0, raw_line.length() - 1) } else { raw_line }
+  if line == "" {
+    self.flush(on_event)
+  } else if line.starts_with(":") {
+    None
+  } else if line.starts_with("event:") {
+    self.event_name = line.slice(6, line.length()).trim()
+    None
+  } else if line.starts_with("data:") {
+    let rest = line.slice(5, line.length())
+    let piece = if rest.starts_with(" ") { rest.slice(1, rest.length()) } else { rest }
+    let added = piece.to_bytes().length() + (if self.data_lines.length() > 0 { 1 } else { 0 })
+    if self.event_bytes + added > self.max_bytes {
+      return Some("SSE frame exceeded 12 MiB limit")
+    }
+    self.event_bytes = self.event_bytes + added
+    self.data_lines.push(piece)
+    None
+  } else {
+    None
+  }
+}
+
+fn SseStreamParser::feed_chunk(self : SseStreamParser, chunk : Bytes, on_event : (String, String) -> Option[String]) -> Option[String] {
+  if self.event_bytes + self.buf.length() + chunk.length() > self.max_bytes {
+    // Process any complete lines bounded within the chunk first only if the single chunk does not already blow past a line;
+    // scanning line-by-line ensures multi-event chunks still work while bounding every single event + trailing partial line.
+    let mut scan_start = 0
+    for i in 0..<chunk.length() {
+      if chunk[i].to_int() == 10 {
+        let line_len = self.buf.length() + (i - scan_start)
+        if self.event_bytes + line_len > self.max_bytes {
+          return Some("SSE frame exceeded 12 MiB limit")
+        }
+        let joined_line = Bytes::new(line_len)
+        for j in 0..<self.buf.length() { joined_line[j] = self.buf[j] }
+        for j in scan_start..<i { joined_line[self.buf.length() + (j - scan_start)] = chunk[j] }
+        self.buf = Bytes::new(0)
+        scan_start = i + 1
+        match self.feed_line(joined_line.to_string(), on_event) {
+          Some(err) => return Some(err)
+          None => ()
+        }
+      }
+    }
+    let tail_len = self.buf.length() + (chunk.length() - scan_start)
+    if self.event_bytes + tail_len > self.max_bytes {
+      return Some("SSE frame exceeded 12 MiB limit")
+    }
+    let tail = Bytes::new(tail_len)
+    for j in 0..<self.buf.length() { tail[j] = self.buf[j] }
+    for j in scan_start..<chunk.length() { tail[self.buf.length() + (j - scan_start)] = chunk[j] }
+    self.buf = tail
+    return None
+  }
+  let joined = Bytes::new(self.buf.length() + chunk.length())
+  for i in 0..<self.buf.length() { joined[i] = self.buf[i] }
+  for i in 0..<chunk.length() { joined[self.buf.length() + i] = chunk[i] }
+  let mut start = 0
+  for i in 0..<joined.length() {
+    if joined[i].to_int() == 10 {
+      let line = joined.slice(start, i).to_string()
+      start = i + 1
+      match self.feed_line(line, on_event) {
+        Some(err) => return Some(err)
+        None => ()
+      }
+    }
+  }
+  self.buf = joined.slice(start, joined.length())
+  if self.event_bytes + self.buf.length() > self.max_bytes {
+    return Some("SSE frame exceeded 12 MiB limit")
+  }
+  None
+}
+
+fn SseStreamParser::finish(self : SseStreamParser, on_event : (String, String) -> Option[String]) -> Option[String] {
+  if self.buf.length() > 0 {
+    let tail = self.buf.to_string()
+    self.buf = Bytes::new(0)
+    match self.feed_line(tail, on_event) {
+      Some(err) => return Some(err)
+      None => ()
+    }
+  }
+  self.flush(on_event)
+}
+
+pub fn SseMcp::pump_stream(
+  self : SseMcp,
+  w : World,
+  stream_id : Int64,
+  endpoint_tx : Channel[Result[String, String]],
+  on_changed : () -> Unit,
+  on_exit : (String) -> Unit,
+) -> Unit {
+  let wake = host_runtime::subscribe(self.stop)
+  if wake < 0 {
+    let err = "cannot watch MCP SSE cancellation"
+    let was_open = self.closed.fetch_add(1) == 0 && !host_runtime::cancelled(self.stop)
+    host_runtime::cancel(self.stop)
+    hn_http_stream_close(stream_id)
+    let _ = endpoint_tx.send(Err(err))
+    self.fail_all(err)
+    if was_open { on_exit(err) }
+    return
+  }
+  let kind_ptr = ptr_alloc(4L)
+  let len_ptr = ptr_alloc(4L)
+  let err_ptr = ptr_alloc(SSE_ERR_CAP.to_int64())
+  let parser = SseStreamParser::new(max_bytes=MCP_MAX_FRAME)
+  let got_endpoint = SseEndpointFlag::{ seen: false }
+  let mut drop_reason = "SSE stream closed by server"
+  let mut fatal : Option[String] = None
+  let on_event = fn(ev : String, data : String) -> Option[String] {
+    self.handle_event(ev, data, endpoint_tx, got_endpoint, on_changed)
+  }
+
+  while self.closed.load() == 0 && !host_runtime::cancelled(self.stop) {
+    ptr_write_i32(kind_ptr, 0L, -1)
+    ptr_write_i32(len_ptr, 0L, 0)
+    ptr_write_i32(err_ptr, 0L, 0)
+    let raw = hn_http_stream_read(stream_id, wake, 0, kind_ptr, len_ptr, err_ptr, SSE_ERR_CAP)
+    let kind = ptr_read_i32(kind_ptr, 0L)
+    let blen = ptr_read_i32(len_ptr, 0L)
+    if kind == 1 {
+      if !ptr_is_null(raw) && blen > 0 {
+        let chunk = bytes_from_ptr(raw, blen)
+        ptr_free(raw)
+        match parser.feed_chunk(chunk, on_event) {
+          Some(err) => { fatal = Some(err); break }
+          None => ()
+        }
+      } else if !ptr_is_null(raw) {
+        ptr_free(raw)
+      }
+    } else if kind == 0 {
+      match parser.finish(on_event) {
+        Some(err) => fatal = Some(err)
+        None => ()
+      }
+      drop_reason = "SSE stream closed by server"
+      break
+    } else if kind == -2 {
+      drop_reason = "cancelled"
+      break
+    } else {
+      let msg = sse_cstr(err_ptr, SSE_ERR_CAP)
+      drop_reason = if msg != "" { msg } else { "SSE stream read failed" }
+      break
+    }
+  }
+
+  match fatal { Some(e) => drop_reason = e; None => () }
+  hn_http_stream_close(stream_id)
+  host_runtime::unsubscribe(w, self.stop, wake)
+  ptr_free(kind_ptr)
+  ptr_free(len_ptr)
+  ptr_free(err_ptr)
+
+  // Stream termination is terminal: mark closed and cancel stop so in-flight and future calls fail immediately.
+  let was_open = self.closed.fetch_add(1) == 0 && !host_runtime::cancelled(self.stop)
+  host_runtime::cancel(self.stop)
+  if !got_endpoint.seen {
+    got_endpoint.seen = true
+    let _ = endpoint_tx.send(Err(drop_reason))
+  }
+  self.fail_all(drop_reason)
+  if was_open {
+    on_exit(drop_reason)
+  }
+}
+
+pub fn SseMcp::open_stream(self : SseMcp, w : World, timeout_ms : Int64 = MCP_HANDSHAKE_MS) -> Result[Int64, String] {
+  if self.closed.load() != 0 || host_runtime::cancelled(self.stop) {
+    return Err("MCP server " + self.name + " is closed")
+  }
+  let hdrs = self.format_headers([("accept", "text/event-stream")])?
+  let wake = host_runtime::subscribe(self.stop)
+  if wake < 0 { return Err("cannot watch MCP SSE cancellation") }
+  let status_ptr = ptr_alloc(4L)
+  let err_ptr = ptr_alloc(SSE_ERR_CAP.to_int64())
+  ptr_write_i32(status_ptr, 0L, 0)
+  ptr_write_i32(err_ptr, 0L, 0)
+  let stream_id = hn_http_stream_open("GET".as_cstr(), self.url.as_cstr(), hdrs.as_cstr(), wake, timeout_ms.to_int(), status_ptr, err_ptr, SSE_ERR_CAP)
+  let err_msg = sse_cstr(err_ptr, SSE_ERR_CAP)
+  ptr_free(status_ptr)
+  ptr_free(err_ptr)
+  host_runtime::unsubscribe(w, self.stop, wake)
+  if stream_id < 0L {
+    return Err(if err_msg != "" { err_msg } else { "SSE connect failed" })
+  }
+  Ok(stream_id)
+}
+
+pub fn SseMcp::finish_connect(
+  self : SseMcp,
+  w : World,
+  endpoint_tx : Channel[Result[String, String]],
+  handshake_ms : Int64 = MCP_HANDSHAKE_MS,
+) -> Result[Array[McpTool], String] {
+  let deadline = clock_monotonic_us() / 1000L + handshake_ms
+  let mut ready = false
+  while !ready {
+    if self.closed.load() != 0 || host_runtime::cancelled(self.stop) {
+      self.close()
+      return Err("SSE connect aborted")
+    }
+    let left = deadline - clock_monotonic_us() / 1000L
+    if left <= 0L {
+      self.close()
+      return Err("timed out after " + (handshake_ms / 1000L).to_string() + "s")
+    }
+    let slice = if left > SSE_WAIT_SLICE_MS { SSE_WAIT_SLICE_MS } else { left }
+    match endpoint_tx.recv_timeout(slice) {
+      Ok(Some(Ok(_))) => ready = true
+      Ok(Some(Err(e))) => { self.close(); return Err(e) }
+      Ok(None) => { self.close(); return Err("SSE stream closed by server") }
+      Err(_) => ()
+    }
+  }
+  match self.request(w, "initialize", initialize_params(), handshake_ms) {
+    Ok(_) => ()
+    Err(e) => { self.close(); return Err(e) }
+  }
+  self.notify(w, "notifications/initialized", timeout_ms=handshake_ms)
+  match self.list_tools(w, timeout_ms=handshake_ms) {
+    Ok(tools) => Ok(tools)
+    Err(e) => { self.close(); Err(e) }
+  }
+}
+
+fn SseMcp::post(self : SseMcp, w : World, url : String, body : String, timeout_ms : Int64) -> Result[Int, String] {
+  if self.closed.load() != 0 || host_runtime::cancelled(self.stop) {
+    return Err("MCP server " + self.name + " is closed")
+  }
+  let hdrs = self.format_headers([("accept", "application/json, text/event-stream"), ("content-type", "application/json")])?
+  let wake = host_runtime::subscribe(self.stop)
+  if wake < 0 { return Err("cannot watch MCP request cancellation") }
+  let out = ptr_alloc(12L)
+  let payload = body.to_bytes()
+  let raw = hn_http_full(
+    "POST".as_cstr(),
+    url.as_cstr(),
+    hdrs.as_cstr(),
+    bytes_data_ptr(payload),
+    payload.length(),
+    wake,
+    timeout_ms.to_int(),
+    MCP_MAX_FRAME,
+    out,
+    ptr_offset(out, 4L),
+    ptr_offset(out, 8L),
+  )
+  let _ = payload.length()
+  host_runtime::unsubscribe(w, self.stop, wake)
+  if ptr_is_null(raw) {
+    ptr_free(out)
+    return Err(if host_runtime::cancelled(self.stop) { "cancelled" } else { "request to " + self.name + " failed or timed out" })
+  }
+  let status = ptr_read_i32(out, 0L)
+  ptr_free(out)
+  ptr_free(raw)
+  Ok(status)
+}
+
+fn SseMcp::request(
+  self : SseMcp,
+  w : World,
+  method : String,
+  params : base_codec::Json,
+  timeout_ms : Int64,
+) -> Result[Option[base_codec::Json], String] {
+  if self.closed.load() != 0 || host_runtime::cancelled(self.stop) {
+    return Err("MCP server " + self.name + " is closed")
+  }
+  let ep = self.endpoint.lock()
+  self.endpoint.unlock()
+  if ep == "" { return Err("SSE server " + self.name + " has no endpoint") }
+  let id = self.next.fetch_add(1)
+  let reply_ch : Channel[(Bool, Bool, String)] = Channel::new(1)
+  let m = self.pending.lock()
+  m.set(id, reply_ch)
+  self.pending.unlock()
+  let deadline = clock_monotonic_us() / 1000L + timeout_ms
+  let remove_pending = fn() -> Unit {
+    let pm = self.pending.lock()
+    let _ = pm.remove(id)
+    self.pending.unlock()
+  }
+  let status = match self.post(w, ep, rpc_line(id, method, params), timeout_ms) {
+    Ok(st) => st
+    Err(e) => { remove_pending(); return Err(e) }
+  }
+  if status < 200 || status > 299 {
+    remove_pending()
+    return Err("HTTP " + status.to_string() + " from " + self.name)
+  }
+  while true {
+    if self.closed.load() != 0 || host_runtime::cancelled(self.stop) {
+      remove_pending()
+      return Err("cancelled")
+    }
+    let left = deadline - clock_monotonic_us() / 1000L
+    if left <= 0L {
+      remove_pending()
+      return Err("timed out after " + (timeout_ms / 1000L).to_string() + "s")
+    }
+    let slice = if left > SSE_WAIT_SLICE_MS { SSE_WAIT_SLICE_MS } else { left }
+    match reply_ch.recv_timeout(slice) {
+      Ok(Some((ok, has_result, body))) => {
+        if !ok { return Err(body) }
+        if !has_result { return Ok(None) }
+        return match base_codec::json_parse(body) { Ok(v) => Ok(Some(v)); Err(e) => Err(e) }
+      }
+      Ok(None) => return Err("SSE stream closed by server")
+      Err(_) => ()
+    }
+  }
+  Err("cancelled")
+}
+
+fn SseMcp::notify(self : SseMcp, w : World, method : String, timeout_ms : Int64 = MCP_HANDSHAKE_MS) -> Unit {
+  let ep = self.endpoint.lock()
+  self.endpoint.unlock()
+  if ep == "" { return }
+  let _ = self.post(w, ep, notify_line(method, base_codec::json_obj([])), timeout_ms)
+}
+
+pub fn SseMcp::list_tools(self : SseMcp, w : World, timeout_ms : Int64 = MCP_HANDSHAKE_MS) -> Result[Array[McpTool], String] {
+  let all : Array[McpTool] = []
+  let mut cursor : Option[String] = None
+  for _ in 0..<MCP_LIST_PAGES {
+    let params = match cursor {
+      Some(c) => base_codec::json_obj([("cursor", base_codec::json_str(c))])
+      None => base_codec::json_obj([])
+    }
+    let result = self.request(w, "tools/list", params, timeout_ms)?
+    let (page, next) = parse_tools_result(result.unwrap_or(base_codec::json_obj([])))
+    for t in page {
+      if all.length() >= station_tools::MOST_TOOLS_PER_SERVER { return Ok(all) }
+      all.push(t)
+    }
+    match next { Some(c) => cursor = Some(c); None => break }
+  }
+  Ok(all)
+}
+
+pub fn SseMcp::call(
+  self : SseMcp,
+  w : World,
+  tool : String,
+  args : base_codec::Json,
+  meta : Option[base_codec::Json] = None,
+  timeout_ms : Int64 = MCP_CALL_MS,
+) -> Result[base_codec::Json, String] {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("name", base_codec::json_str(tool)),
+    ("arguments", args),
+  ]
+  match meta { Some(m) => fields.push(("_meta", m)); None => () }
+  let result = self.request(w, "tools/call", base_codec::json_obj(fields), timeout_ms)?
+  Ok(parse_call_result(result))
+}

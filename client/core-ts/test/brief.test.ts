@@ -138,6 +138,19 @@ test("the cache choice follows the station's cost threshold unless the chat chos
   assert.equal(cacheCold([agent(2, undefined, 40_000)], hour, false, 1)[0].afresh, false);
 });
 
+test("an Antigravity CLI chat's hour counts only where its station switched agy on", () => {
+  const hour = 60 * MIN;
+  const agent = (runtime: string, afresh?: boolean) => ({ status: "final", wait: null, session: {
+    key: runtime, runtimeSessionId: `r-${runtime}`, runtime, ...(afresh === undefined ? {} : { afresh }),
+    usage: { modelCalls: 1, contextTokens: 200_000, lastCallAt: 0, cacheMs: hour, rereadCost: 1.6 } } });
+  assert.equal(cacheCold([agent("claude")], hour, true)[0].afresh, true);
+  assert.deepEqual(cacheCold([agent("agy")], hour, true), [null, Infinity]);
+  // Its own switch alone: Claude Code's off, an agy chat's hour goes afresh; a Claude chat does not.
+  assert.equal(cacheCold([agent("agy")], hour, false, undefined, true)[0].afresh, true);
+  assert.equal(cacheCold([agent("claude")], hour, false, undefined, true)[0].afresh, false);
+  assert.equal(cacheCold([agent("agy", false)], hour, false, undefined, true)[0].afresh, false);
+});
+
 test("an explicit fresh choice remains visible for a small cold context", () => {
   const hour = 60 * MIN;
   const agent = { status: "final", session: { key: "a", runtimeSessionId: "r-a", afresh: true,

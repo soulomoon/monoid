@@ -1,0 +1,418 @@
+import "base_codec"
+import "sched_core"
+import "sql_db"
+import "station_drivers"
+import "station_sys"
+
+// Each account's circuit (circuit_breaker.pion) over made-up accounts, at clocks the tests give.
+
+let CB_T0 : Int64 = 1800000000000L
+
+fn cb_word(b : CircuitBreaker, at : Int64, want : String, what : String) -> Unit {
+  sched_must(b.word("acct", CB_T0 + at) == want, what + ": " + b.word("acct", CB_T0 + at) + ", not " + want)
+}
+
+// A circuit opened by three failures at CB_T0, and how long it cools down.
+fn cb_open(rule~ : BreakerRule = BREAKER_RULE) -> (CircuitBreaker, Int64) {
+  let b = CircuitBreaker::new()
+  for _ in 0..<rule.failures { b.on_failure("acct", CB_T0, rule=rule) }
+  (b, breaker_cooldown("acct", 1, rule.cooldown_ms))
+}
+
+test "circuit: three failures in a row open it, a success or a quiet while between them counts anew" {
+  let b = CircuitBreaker::new()
+  b.on_failure("acct", CB_T0)
+  b.on_failure("acct", CB_T0 + 1000L)
+  cb_word(b, 1000L, "closed", "two failures")
+  b.on_success("acct", "s", CB_T0 + 2000L)
+  sched_must(b.circuits.length() == 0, "a success leaves nothing counted")
+  b.on_failure("acct", CB_T0 + 3000L)
+  b.on_failure("acct", CB_T0 + 4000L)
+  cb_word(b, 4000L, "closed", "two since the success")
+  b.on_failure("acct", CB_T0 + 4000L + BREAKER_WINDOW_MS)
+  cb_word(b, 4000L + BREAKER_WINDOW_MS, "closed", "the third came a window later: the first again")
+  b.on_failure("acct", CB_T0 + 5000L + BREAKER_WINDOW_MS)
+  b.on_failure("acct", CB_T0 + 6000L + BREAKER_WINDOW_MS)
+  cb_word(b, 6000L + BREAKER_WINDOW_MS, "open", "three in a row")
+  sched_must(b.word("other", CB_T0) == "closed", "another account's is its own")
+  // A policy that says 0 failures: they never open it.
+  let never = CircuitBreaker::new()
+  for _ in 0..<9 { never.on_failure("acct", CB_T0, rule=BreakerRule::{ ..BREAKER_RULE, failures: 0 }) }
+  sched_must(never.circuits.length() == 0, "never by failures, and nothing kept of them")
+  never.trip("acct", CB_T0)
+  let at = CB_T0 + breaker_cooldown("acct", 1, 30000L)
+  never.on_failure("acct", at, rule=BreakerRule::{ ..BREAKER_RULE, failures: 0 })
+  sched_must(never.word("acct", at) == "open", "one a limit opened opens again as its probe fails")
+}
+
+test "circuit: the cooldown doubles up to a quarter of an hour, spread by the account and the same each time" {
+  let mut base = 30000L
+  for trips in 1..<12 {
+    let ms = breaker_cooldown("acct", trips, 30000L)
+    sched_must(ms >= base * 8L / 10L && ms <= base * 12L / 10L && ms <= BREAKER_COOLDOWN_MOST_MS, trips.to_string() + ": " + ms.to_string())
+    sched_must(ms == breaker_cooldown("acct", trips, 30000L), "the same each time")
+    base = if base * 2L > 750000L { 750000L } else { base * 2L }
+  }
+  let seen : Array[Int64] = []
+  for i in 0..<20 { let ms = breaker_cooldown("acct-" + i.to_string(), 1, 30000L); if !seen.contains(ms) { seen.push(ms) } }
+  sched_must(seen.length() >= 15, "accounts that fail together come back apart: " + seen.length().to_string())
+  let long = breaker_cooldown("acct", 5, 3600000L)
+  sched_must(long >= 2880000L && long <= 4320000L, "a policy's own longer cooldown stands, never doubled: " + long.to_string())
+  for asked in [BREAKER_BASE_MOST_MS, 9223372036854775807L] {
+    let day = breaker_cooldown("acct", 60, asked)
+    sched_must(day >= BREAKER_BASE_MOST_MS * 8L / 10L && day <= BREAKER_BASE_MOST_MS * 12L / 10L, "a day at most, never past what a number holds: " + day.to_string())
+  }
+  sched_must(breaker_cooldown("acct", 60, 0L) == 0L && breaker_cooldown("acct", 60, -5L) == 0L, "none stays none")
+}
+
+test "circuit: cooled down it lets one turn through, and every other sees it open until that one ends" {
+  let (b, cool) = cb_open()
+  cb_word(b, cool - 1L, "open", "cooling down")
+  sched_must(!b.claim_probe("acct", "s1", CB_T0 + cool - 1L), "no probe while it cools down")
+  cb_word(b, cool, "half_open", "cooled down")
+  sched_must(b.claim_probe("acct", "s1", CB_T0 + cool) && !b.claim_probe("acct", "s2", CB_T0 + cool), "the first is the probe, the second is not")
+  cb_word(b, cool, "open", "a probe under way")
+  // What another session's turn says changes nothing of the probe's own standing; the probe's success closes it.
+  b.release_probe("acct", "s2", CB_T0 + cool + 1L)
+  cb_word(b, cool + 1L, "open", "not the probe's session")
+  b.on_success("acct", "s1", CB_T0 + cool + 10L)
+  cb_word(b, cool + 10L, "closed", "the probe succeeded")
+  // Closed, the next time starts from the first cooldown again.
+  for _ in 0..<3 { b.on_failure("acct", CB_T0 + cool + 20L) }
+  sched_must(b.held_ms("acct", CB_T0 + cool + 20L) == cool, "the backoff began anew")
+}
+
+test "circuit: a probe that fails, is stopped or says nothing opens it again for longer, once however many turns fail" {
+  for how in ["failed", "released"] {
+    let (b, cool) = cb_open()
+    let at = CB_T0 + cool
+    sched_must(b.claim_probe("acct", "s1", at), "the probe")
+    if how == "failed" { b.on_failure("acct", at + 5L) } else { b.release_probe("acct", "s1", at + 5L) }
+    let second = breaker_cooldown("acct", 2, 30000L)
+    sched_must(second > cool && b.held_ms("acct", at + 5L) == second, how + ": open again for the second cooldown")
+    // Turns begun before fail or succeed while it cools down: neither longer nor closed.
+    b.on_failure("acct", at + 6L)
+    b.trip("acct", at + 7L)
+    b.on_success("acct", "old", at + 8L)
+    sched_must(b.held_ms("acct", at + 8L) == second - 3L, how + ": as it was")
+    sched_must(b.word("acct", at + 5L + second) == "half_open", how + ": then half open")
+  }
+}
+
+test "circuit: a probe holds the others back for two minutes at most, its late end changes nothing, a clock set back neither" {
+  let (b, cool) = cb_open()
+  let at = CB_T0 + cool
+  sched_must(b.claim_probe("acct", "s1", at), "the probe")
+  sched_must(b.word("acct", at + BREAKER_PROBE_MS - 1L) == "open" && b.word("acct", at + BREAKER_PROBE_MS) == "half_open", "let go of after two minutes, not opened again")
+  b.release_probe("acct", "s1", at + BREAKER_PROBE_MS)
+  sched_must(b.word("acct", at + BREAKER_PROBE_MS) == "half_open", "stopped after that: no longer cooldown")
+  sched_must(b.claim_probe("acct", "s2", at + BREAKER_PROBE_MS), "the next one tries")
+  b.on_success("acct", "s1", at + BREAKER_PROBE_MS + 1L)
+  sched_must(b.word("acct", at + BREAKER_PROBE_MS + 1L) == "closed", "the long one succeeded after all")
+  let (back, _) = cb_open()
+  sched_must(back.word("acct", CB_T0 - 1L) == "half_open", "a clock set back holds nobody")
+}
+
+test "circuit: a policy that asks for two successes closes it after the second, one probe at a time" {
+  let rule = BreakerRule::{ failures: 2, cooldown_ms: 60000L, successes: 2 }
+  let (b, cool) = cb_open(rule=rule)
+  let at = CB_T0 + cool
+  sched_must(cool >= 48000L && b.claim_probe("acct", "s1", at), "the first probe, after the policy's cooldown")
+  b.on_success("acct", "s1", at + 1L, rule=rule)
+  sched_must(b.word("acct", at + 1L) == "half_open" && b.claim_probe("acct", "s2", at + 2L) && !b.claim_probe("acct", "s3", at + 2L), "one success: the next probe, alone")
+  b.on_success("acct", "s9", at + 3L, rule=BreakerRule::{ ..rule, successes: 3 })
+  sched_must(b.word("acct", at + 3L) == "open", "another's success leaves the probe under way")
+  b.on_failure("acct", at + 4L, rule=rule)
+  sched_must(b.held_ms("acct", at + 4L) == breaker_cooldown("acct", 2, 60000L), "a probe between them failed: open again for longer")
+  let again = at + 4L + breaker_cooldown("acct", 2, 60000L)
+  b.on_success("acct", "s4", again, rule=rule)
+  sched_must(b.word("acct", again) == "half_open", "the success before it failed counts no more")
+  b.on_success("acct", "s5", again + 1L, rule=rule)
+  sched_must(b.word("acct", again + 1L) == "closed", "two in a row: closed")
+}
+
+test "circuit: an upstream failure is a provider's 5xx or overload, never a limit, a sign-in, a model or a lost connection" {
+  let other = TurnFailKind::Other
+  for said in ["API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}", "API Error: 529 {\"type\":\"overloaded_error\"}", "Upstream gateway 502", "HTTP 503", "504 Gateway Timeout", "The provider is at capacity", "Bad gateway", "Service Unavailable"] {
+    sched_must(upstream_failed(other, said) && upstream_failed(TurnFailKind::Model, said), "upstream: " + said)
+  }
+  for said in ["429 Too Many Requests", "402 Payment Required", "API Error: 401 authentication_error", "model gpt-x is not supported", "prompt is too long: 500 tokens over", "connection reset by peer", "agent stopped", "station stopped", ""] {
+    sched_must(!upstream_failed(other, said), "not upstream: " + said)
+  }
+  sched_must(upstream_failed(TurnFailKind::Overloaded, "Codex turn failed"), "a driver that said so")
+  for kind in [TurnFailKind::RateLimit, TurnFailKind::Auth, TurnFailKind::ModelUnsupported] { sched_must(!upstream_failed(kind, "503"), "a driver that said otherwise") }
+}
+
+test "circuit: Codex says a limit and a 5xx apart from a model's failure, its words generic as ever" {
+  let req_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let sessions = match req_r { Ok(m) => m; Err(e) => panic(e) }
+  let state = CodexState::{ profile: "cx", sessions, pending: Map::new(), turns: Map::new(), loaded: Map::new(), refused: Map::new(), next_id: 2, ready: true }
+  let cases = [
+    ("\"usageLimitExceeded\"", "limit", "rate_limit"), ("\"serverOverloaded\"", "busy", "overloaded"), ("{\"httpConnectionFailed\":{\"httpStatusCode\":503}}", "failed", "overloaded"),
+    ("null", "Internal server error", "overloaded"), ("null", "bad tool call", "model"),
+    ("\"contextWindowExceeded\"", "Input exceeded 500 token limit", "other"), ("\"unauthorized\"", "HTTP 500 from the sign-in", "other"),
+    ("{\"httpConnectionFailed\":{\"httpStatusCode\":403}}", "denied after 503 ms", "other"), ("{\"httpConnectionFailed\":{}}", "stream disconnected", "other"),
+  ]
+  for c in cases {
+    state.turns.set("s", hc_make_turn("s", "t", "thr", false, sessions))
+    codex_turn_completed(state, sched_j("{\"threadId\":\"thr\",\"turn\":{\"id\":\"t\",\"status\":\"failed\",\"error\":{\"message\":\"" + c.1 + "\",\"codexErrorInfo\":" + c.0 + "}}}"))
+    let got = match sessions.try_recv() {
+      Ok(Some(Request::Ended(_, _, Some("Codex turn failed"), kind))) => match kind { RateLimit => "rate_limit"; Overloaded => "overloaded"; Model => "model"; _ => "other" }
+      _ => "no end"
+    }
+    sched_must(got == c.2, c.0 + " " + c.1 + ": " + got)
+  }
+}
+
+// A station of workspace w1 with two profiles of one subscription (acct-a, acct-twin), another (acct-b) and a key.
+fn cb_station(tag : String) -> (sql_db::Db, TurnOwner, base_codec::Json) {
+  let cfg = wire_cfg(
+    wire_profile("acct-a", "subscription", ",\"maxConcurrentSessions\":8") + "," + wire_profile("acct-twin", "subscription", ",\"maxConcurrentSessions\":8") + "," +
+    wire_profile("acct-b", "subscription", ",\"maxConcurrentSessions\":8") + "," + wire_profile("acct-key", "anthropic-api", ",\"priority\":1"),
+    "{\"labels\":{\"role\":\"main\"}}",
+  )
+  let (db, owner) = summary_station("circuit-" + tag, cfg)
+  for id in ["acct-a", "acct-twin"] { cb_quota(db, id, 10, 1L, account="sub-1") }
+  cb_quota(db, "acct-b", 10, 1L, account="sub-2")
+  for s in ["s1", "s2"] {
+    sched_must(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','acct-a','/w',?1,1,1,'w1')", [base_codec::json_str(s)]) is Ok(_), "a session")
+  }
+  (db, owner, cfg)
+}
+
+fn cb_quota(db : sql_db::Db, id : String, used : Int, at : Int64, account~ : String) -> Unit {
+  let check = "{\"state\":\"ok\",\"account\":\"" + account + "\",\"checkedAt\":1}"
+  let quota = "{\"state\":\"ok\",\"checkedAt\":" + at.to_string() + ",\"windows\":[{\"label\":\"5h\",\"usedPercent\":" + used.to_string() + ",\"minutes\":300}]}"
+  sched_must(db.run("INSERT OR REPLACE INTO profile_status(profile,check_json,checked_at,quota_json,quota_at) VALUES(?1,?2,1,?3,1)", [base_codec::json_str(id), base_codec::json_str(check), base_codec::json_str(quota)]) is Ok(_), "a status")
+}
+
+fn cb_fail(db : sql_db::Db, owner : TurnOwner, n : Int, at : Int64, profile~ : String = "acct-a") -> Unit {
+  for _ in 0..<n { circuit_turn_ended(None, db, owner, "s1", profile, Some("API Error: 503"), TurnFailKind::Other, false, at) }
+}
+
+fn cb_pick(db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, listed : Array[String], at : Int64, fallback~ : Bool = false) -> String {
+  match select_profile_with_config(None, db, owner, cfg, Some("w1"), at, "claude", None, Some("w1"), listed, [], false, allow_unhealthy_fallback=fallback) { Ok(p) => p.id; Err(e) => "refused: " + e }
+}
+
+fn cb_policy(db : sql_db::Db, epoch : Int64, rules : String, resilience~ : String = "{}") -> Unit {
+  let text = "{\"version\":1,\"mode\":\"enforce\",\"pools\":[],\"accountResilience\":" + resilience + ",\"rules\":[" + rules + "]}"
+  sched_must(sched_policy_merge(db, "w1", SchedPolicy::{ ..sched_kept(text), epoch }) is Ok((_, true)), "the policy kept")
+}
+
+test "circuit: an account's turns open it for every profile of it, and what a limit spent is open until its quota has room or one turn tried it" {
+  let (db, owner, cfg) = cb_station("account")
+  cb_fail(db, owner, 2, CB_T0)
+  sched_must(!candidate_health_at(db, "acct-a", Some(owner), CB_T0).spent, "two failures: as ever")
+  cb_fail(db, owner, 1, CB_T0, profile="acct-twin")
+  for id in ["acct-a", "acct-twin"] { sched_must(candidate_health_at(db, id, Some(owner), CB_T0).spent && profile_needs_preturn_failover_with_config(db, owner, cfg, CB_T0, "claude", id, None), id + " is of the account that failed") }
+  sched_must(!candidate_health_at(db, "acct-b", Some(owner), CB_T0).spent, "another account is not")
+  // Cooled down: the first turn begun tries it, its twin's sessions and any other's see it open meanwhile.
+  let at = CB_T0 + 60000L
+  let word = fn(now : Int64) -> String { account_circuit(owner, "acct-twin", "sub-1", None, now).word }
+  sched_must(word(at) == "half_open", "half open: " + word(at))
+  owner.active.set("s1", r2_make_run("acct-a", "t1", []))
+  circuit_turn_started(None, db, owner, "s1", "acct-a", "claude", at)
+  sched_must(word(at) == "open" && cb_pick(db, owner, cfg, ["acct-a", "acct-twin", "acct-b"], at) == "acct-b", "a probe is under way: the other account")
+  // Its process never started, so it runs no turn: the next one tries.
+  let _ = owner.active.remove("s1")
+  sched_must(word(at) == "half_open", "a probe not under way holds nobody back")
+  circuit_turn_started(None, db, owner, "s2", "acct-a", "claude", at)
+  owner.active.set("s2", r2_make_run("acct-a", "t2", []))
+  let _ = owner.active.remove("s2")
+  circuit_turn_ended(None, db, owner, "s2", "acct-a", Some("agent stopped"), TurnFailKind::Other, true, at + 1L)
+  sched_must(word(at + 1L) == "open", "stopped by a person: open again")
+  owner.failover.reset_allowance(db, "acct-a", account_key="sub-1")
+  sched_must(word(at + 1L) == "closed", "an allowance reset closes it")
+  // A limit spends it at once. A quota read since that has room closes it with nothing to try.
+  owner.failover.mark_spent("sub-1", false, at)
+  let spent = account_circuit(owner, "acct-a", "sub-1", None, at)
+  sched_must(spent.word == "open" && spent.spent, "spent: open")
+  sched_must(account_circuit(owner, "acct-a", "sub-1", None, at + 60000L).word == "open", "its own cooldown over, the spent mark holds")
+  cb_quota(db, "acct-a", 10, at + 1000L, account="sub-1")
+  sched_must(!candidate_health_at(db, "acct-a", Some(owner), at + 2000L).spent && owner.failover.breaker.circuits.length() == 0, "its quota has room: closed")
+  // With no word of its quota it is tried by one turn once the mark is over, to the same millisecond: a turn begun
+  // before the limit that succeeds meanwhile, or one pinned to it that is stopped, changes nothing of that.
+  let over = at + SUB_SPENT_COOLDOWN_MS + 1L
+  let breaker = owner.failover.breaker
+  owner.failover.mark_spent("sub-1", false, at)
+  sched_must(breaker.held_ms("sub-1", at) == over - at, "held as long as the mark")
+  circuit_turn_started(None, db, owner, "s2", "acct-a", "claude", at + 40000L)
+  circuit_turn_ended(None, db, owner, "s1", "acct-a", None, TurnFailKind::Other, false, at + 40000L)
+  circuit_turn_ended(None, db, owner, "s2", "acct-a", Some("agent stopped"), TurnFailKind::Other, true, at + 41000L)
+  sched_must(breaker.circuits["sub-1"].trips == 1 && word(over - 1L) == "open" && word(over) == "half_open", "a quarter of an hour later: one turn tries it")
+  // Its probe meets the limit again: the end releases the probe, then the limit is marked. Held as long as the mark.
+  owner.active.set("s1", r2_make_run("acct-a", "t3", []))
+  circuit_turn_started(None, db, owner, "s1", "acct-a", "claude", over)
+  let _ = owner.active.remove("s1")
+  circuit_turn_ended(None, db, owner, "s1", "acct-a", Some("usage limit reached"), TurnFailKind::RateLimit, false, over + 5L)
+  owner.failover.mark_spent("sub-1", false, over + 5L)
+  sched_must(breaker.held_ms("sub-1", over + 5L) == SUB_SPENT_COOLDOWN_MS + 1L && breaker.circuits["sub-1"].trips == 2, "the whole of it again, opened once")
+  // The limit is over sooner than the mark (its window refills): the turns waiting for that go on one at a time.
+  let refill = over + 300000L
+  sched_must(circuit_resume_wait(None, db, owner, "acct-a", "claude", refill, false) > 0L, "not over: it waits")
+  sched_must(circuit_resume_wait(None, db, owner, "acct-a", "claude", refill, true) == 0L, "over: the first goes on")
+  circuit_turn_started(None, db, owner, "s1", "acct-a", "claude", refill)
+  owner.active.set("s1", r2_make_run("acct-a", "t4", []))
+  sched_must(circuit_resume_wait(None, db, owner, "acct-a", "claude", refill, true) == BREAKER_PROBE_MS, "the second waits for it")
+  // A circuit its provider's 5xx opened has no window to refill: it cools down all the same.
+  cb_fail(db, owner, 3, refill, profile="acct-b")
+  sched_must(circuit_resume_wait(None, db, owner, "acct-b", "claude", refill, true) == breaker_cooldown("sub-2", 1, 30000L), "a 5xx's cooldown stands")
+  db.close()
+}
+
+test "circuit: a key's strikes out of credits are counted once, by their grace, and open it as that ends" {
+  let (db, owner, _) = cb_station("strikes")
+  for i in 0..<5 {
+    sched_must(owner.failover.record_credit_strike("acct-key", CB_T0 + i.to_int64(), account_key="acct-key") == Some(15), "a burst: one strike")
+    circuit_turn_ended(None, db, owner, "s1", "acct-key", Some("402 Insufficient credits"), TurnFailKind::Other, false, CB_T0 + i.to_int64())
+  }
+  sched_must(owner.failover.breaker.circuits.length() == 0, "the grace holds: nothing counted beside it")
+  let _ = owner.failover.record_credit_strike("acct-key", CB_T0 + 15000L, account_key="acct-key")
+  sched_must(owner.failover.record_credit_strike("acct-key", CB_T0 + 45000L, account_key="acct-key") is None && account_circuit(owner, "acct-key", "acct-key", None, CB_T0 + 45000L).open(), "the third strike opens it")
+  db.close()
+}
+
+test "circuit: the station's pick passes over an open account, and a policy in force spills over on circuit_open or says why not" {
+  let (db, owner, cfg) = cb_station("pick")
+  let ids = ["acct-a", "acct-key"]
+  sched_must(cb_pick(db, owner, cfg, ids, CB_T0) == "acct-a", "closed: the subscription")
+  let twice = "{\"circuitOpenAfterFailures\":2,\"circuitHalfOpenAfterMs\":600000}"
+  let route = fn(spill : String) -> String { "{\"id\":\"paid-first\",\"match\":{\"kind\":\"turn_account_route\"},\"tiers\":[{\"name\":\"paid\",\"allowMeteredAccounts\":false},{\"name\":\"metered\",\"allowMeteredAccounts\":true}],\"spilloverOn\":[" + spill + "]}" }
+  cb_fail(db, owner, 3, CB_T0)
+  sched_must(cb_pick(db, owner, cfg, ids, CB_T0) == "acct-key", "open, no policy: the key")
+  sched_must(cb_pick(db, owner, cfg, ["acct-a"], CB_T0).starts_with("refused: "), "no other")
+  sched_must(cb_pick(db, owner, cfg, ["acct-a"], CB_T0, fallback=true) == "acct-a", "no other, and one is to be had whatever its health: it")
+  // In force: the first tier takes no metered account. Its one account is open, which is why the next tier is come to.
+  cb_policy(db, 1L, route("\"circuit_open\""), resilience=twice)
+  sched_must(cb_pick(db, owner, cfg, ids, CB_T0) == "acct-key", "spills over on circuit_open: " + cb_pick(db, owner, cfg, ids, CB_T0))
+  cb_policy(db, 2L, route("\"capacity\",\"no_candidate\""), resilience=twice)
+  let refused = cb_pick(db, owner, cfg, ids, CB_T0)
+  sched_must(refused.contains("CIRCUIT_OPEN") && refused.contains("try again in a few minutes"), "no spillover on it: refused, saying why and what to do: " + refused)
+  sched_must(cb_pick(db, owner, cfg, ["acct-a"], CB_T0).contains("CIRCUIT_OPEN"), "none but the open one: it is said")
+  // A limit spent it and its quota says 100%: still there, still open.
+  cb_policy(db, 3L, route("\"circuit_open\""), resilience=twice)
+  owner.failover.reset_allowance(db, "acct-a", account_key="sub-1")
+  owner.failover.mark_spent("sub-1", false, CB_T0)
+  cb_quota(db, "acct-a", 100, CB_T0 - 1L, account="sub-1")
+  sched_must(cb_pick(db, owner, cfg, ids, CB_T0) == "acct-key", "spent: spills over on circuit_open")
+  // In force with nothing to say of accounts: the station's own pick, which passes over it too.
+  cb_policy(db, 4L, "", resilience=twice)
+  sched_must(cb_pick(db, owner, cfg, ids, CB_T0) == "acct-key", "a policy with no rule of accounts: " + cb_pick(db, owner, cfg, ids, CB_T0))
+  sched_must(cb_pick(db, owner, cfg, ["acct-a"], CB_T0).starts_with("refused: "), "and does not fall back to it: " + cb_pick(db, owner, cfg, ["acct-a"], CB_T0))
+  // The policy's own numbers: two failures, and ten minutes.
+  owner.failover.reset_allowance(db, "acct-a", account_key="sub-1")
+  cb_quota(db, "acct-a", 10, 1L, account="sub-1")
+  cb_fail(db, owner, 2, CB_T0)
+  sched_must(owner.failover.breaker.held_ms("sub-1", CB_T0) >= 480000L, "opened as the policy says")
+  // Two turns succeed before it is closed (its default), as the sessions that ended say.
+  let at = CB_T0 + 800000L
+  for n in 0..<2 {
+    sched_must(account_circuit(owner, "acct-a", "sub-1", None, at).word == "half_open", "half open before success " + n.to_string())
+    circuit_turn_ended(None, db, owner, "s1", "acct-a", None, TurnFailKind::Other, false, at)
+  }
+  sched_must(account_circuit(owner, "acct-a", "sub-1", None, at).word == "closed", "closed after the second")
+  db.close()
+}
+
+test "circuit: the summary says an open account apart, with no account's id, and a placement goes to the standby for it" {
+  let (db, owner, cfg) = cb_station("summary")
+  let said = fn(at : Int64) -> base_codec::Json {
+    account_summary_of(summary_accounts(usable_accounts(db, owner, cfg, Some("w1"), "w1", Map::new(), at), [], "station-a", "", at))
+  }
+  let text = fn(at : Int64) -> String { base_codec::json_stringify(said(at)) }
+  let subs = "{\"runtime\":\"claude\",\"billing\":\"prepaid\""
+  sched_must(text(CB_T0).contains(subs + ",\"usableCount\":2,\"maxConcurrent\":16,\"activeSessions\":0}") && !text(CB_T0).contains("circuit"), "closed: nothing said of it: " + text(CB_T0))
+  cb_fail(db, owner, 3, CB_T0)
+  sched_must(text(CB_T0).contains(subs + ",\"usableCount\":1,\"maxConcurrent\":8,\"activeSessions\":0}") && text(CB_T0).contains(subs + ",\"circuit\":\"open\",\"usableCount\":1,\"maxConcurrent\":8,\"activeSessions\":0}"), "open: a bucket of its own: " + text(CB_T0))
+  sched_must(text(CB_T0 + 60000L).contains("\"circuit\":\"half_open\""), "half open: said: " + text(CB_T0 + 60000L))
+  owner.failover.mark_spent("sub-2", false, CB_T0)
+  sched_must(text(CB_T0).contains(subs + ",\"circuit\":\"open\",\"quotaExhausted\":true,\"usableCount\":1"), "spent: said: " + text(CB_T0))
+  for id in ["acct-", "sub-1", "sub-2", "profile"] { sched_must(!text(CB_T0).contains(id), "no account's id: " + id) }
+  // The station's own world says the same of each account.
+  let world = sched_projected(sched_world_input([], cfg, "station-a", "w1", Some("w1"), usable=Some(usable_accounts(db, owner, cfg, Some("w1"), "w1", Map::new(), CB_T0))))
+  let words : Array[String] = []
+  for a in values(prop(world, "accounts")) { words.push(field(a, "id") + "=" + field(prop(a, "health"), "circuit") + (if prop(prop(a, "health"), "quotaExhausted") is Bool(true) { "!" } else { "" })) }
+  sched_must(words.join(",") == "acct-a=open,acct-twin=open,acct-b=open!,acct-key=closed", "its own world: " + words.join(","))
+  // Placed by any station: the main one's subscriptions are open, so the rule that spills over on that alone goes on.
+  let row = fn(id : String, role : String, summary : base_codec::Json) -> base_codec::Json {
+    base_codec::json_obj([("id", base_codec::json_str(id)), ("online", base_codec::json_bool(true)), ("scheduling", base_codec::json_obj([("labels", base_codec::json_obj([("role", base_codec::json_str(role))])), ("accountSummary", summary)]))])
+  }
+  let place = fn(spill : String) -> String {
+    let policy = match sched_kept("{\"version\":1,\"mode\":\"enforce\",\"pools\":[{\"name\":\"main\",\"labels\":{\"role\":\"main\"}},{\"name\":\"standby\",\"labels\":{\"role\":\"standby\"}}],\"rules\":[{\"id\":\"r\",\"match\":{\"kind\":\"chat_placement\"},\"tiers\":[{\"name\":\"main\",\"pool\":\"main\",\"allowMeteredAccounts\":false},{\"name\":\"standby\",\"pool\":\"standby\"}],\"spilloverOn\":[\"" + spill + "\"]}]}").enforced() { Some(p) => p; None => panic("in force") }
+    let rows = [row("station-main", "main", said(CB_T0)), row("station-standby", "standby", sched_j("[" + subs + ",\"usableCount\":1}]"))]
+    wire_place(policy, rows, sched_j("{\"kind\":\"chat_placement\",\"runtime\":\"claude\"}"))
+  }
+  sched_must(place("circuit_open") == "station-standby", "the standby: " + place("circuit_open"))
+  sched_must(place("no_candidate").starts_with("refused: "), "open is not none there: " + place("no_candidate"))
+  db.close()
+}
+
+test "circuit: the summary is said again as an open circuit comes to let a turn through, and nothing is waited for where none is open" {
+  let state = FailoverState::new()
+  sched_must(state.circuits_delay(CB_T0) == -1L && !state.circuits_turned(CB_T0), "none open")
+  for _ in 0..<3 { state.breaker.on_failure("acct", CB_T0) }
+  let cool = breaker_cooldown("acct", 1, 30000L)
+  sched_must(!state.circuits_turned(CB_T0) && state.circuits_delay(CB_T0 + 1000L) == cool - 1000L, "as long as it cools down")
+  sched_must(!state.circuits_turned(CB_T0 + cool - 1L) && state.circuits_turned(CB_T0 + cool) && !state.circuits_turned(CB_T0 + cool), "said once, as it ends")
+  sched_must(state.circuits_delay(CB_T0 + cool) == -1L, "half open waits for nothing")
+  // The clock goes on between the two reads of a round: what came due is not slept over, nor waited for twice.
+  for _ in 0..<3 { state.breaker.on_failure("next", CB_T0 + cool) }
+  let due = CB_T0 + cool + breaker_cooldown("next", 1, 30000L)
+  sched_must(!state.circuits_turned(due - 1L) && state.circuits_delay(due) == 0L, "due since: at once")
+  sched_must(state.circuits_turned(due) && state.circuits_delay(due) == -1L, "said, then nothing is waited for")
+  // Two open: the one that comes due leaves the other's end to be said, though nothing is asked between.
+  for _ in 0..<3 { state.breaker.on_failure("two", due + 600000L) }
+  let two = due + 600000L + breaker_cooldown("two", 1, 30000L)
+  for _ in 0..<3 { state.breaker.on_failure("three", due + 601000L, rule=BreakerRule::{ ..BREAKER_RULE, cooldown_ms: 600000L }) }
+  let three = due + 601000L + breaker_cooldown("three", 1, 600000L)
+  sched_must(!state.circuits_turned(due + 601000L) && state.circuits_turned(two) && state.circuits_turned(three), "each said as it ends")
+  state.mark_spent("other", false, CB_T0)
+  sched_must(state.circuits_delay(CB_T0 + 600000L) == SUB_SPENT_COOLDOWN_MS + 1L - 600000L, "a spent account's is over with its mark")
+}
+
+test "circuit: a station that refuses a connect's chat for its circuits alone stays in the placement with them open" {
+  let (db, owner, cfg) = cb_station("connect")
+  cb_policy(db, 1L, "")
+  let usual = InboundRun::{ runtime: "claude", profile: "acct-a", profiles: base_codec::json_null(), pinned: false, model: None, effort: base_codec::json_null() }
+  let why = fn(bound : Array[String]) -> String { match connect_account(None, db, owner, Some("w1"), usual, CB_T0, bound=bound) { Ok(run) => "on " + run.profile; Err(e) => e } }
+  sched_must(why(["acct-a"]) == "on acct-a", "closed: " + why(["acct-a"]))
+  // A limit spent it, its quota at 100%: but for its circuit the chat would run on it.
+  owner.failover.mark_spent("sub-1", false, CB_T0)
+  cb_quota(db, "acct-a", 100, CB_T0 - 1L, account="sub-1")
+  sched_must(why(["acct-a"]).starts_with(CONNECT_CIRCUIT_OPEN), "no rule of accounts, open: " + why(["acct-a"]))
+  sched_must(why(["acct-a", "acct-b"]) == "on acct-b", "another account of its binding is closed")
+  // One open and the other full: full, as pion/sched reads capacity first.
+  for i in 0..<8 { owner.active.set("b" + i.to_string(), r2_make_run("acct-b", "tb" + i.to_string(), [])) }
+  sched_must(why(["acct-a", "acct-b"]).starts_with(CONNECT_FULL), "one open, the other full: " + why(["acct-a", "acct-b"]))
+  // The station's own cap reached besides an open account: full too.
+  let capped = base_codec::json_stringify(cfg)
+  sched_must(station_sys::write_file_atomic(owner.data + "/config.json", capped.replace("\"labels\":", "\"maxSessions\":8,\"labels\":").to_bytes(), 384), "a cap of its own")
+  sched_must(why(["acct-a"]).starts_with(CONNECT_FULL), "the station full, its account open: " + why(["acct-a"]))
+  sched_must(station_sys::write_file_atomic(owner.data + "/config.json", capped.to_bytes(), 384), "no cap again")
+  cb_policy(db, 2L, "{\"id\":\"r\",\"match\":{\"kind\":\"turn_account_route\"},\"tiers\":[{\"name\":\"any\"}],\"spilloverOn\":[]}")
+  let refusal = CONNECT_REFUSED + why(["acct-a"])
+  sched_must(refusal.contains(CONNECT_CIRCUIT_OPEN) && refusal.contains("CIRCUIT_OPEN: acct-a") && connect_station_said_no(refusal) && !may_have_taken_connect_error(refusal), "a rule's refusal says so too, of a chat never begun: " + refusal)
+  // Unfit but for its circuit as well (no model of its own runs it): neither full nor open.
+  cb_policy(db, 3L, "{\"id\":\"r\",\"match\":{\"kind\":\"turn_account_route\"},\"tiers\":[{\"name\":\"gold\",\"constraints\":[\"account.id == \\\"gold\\\"\"]}],\"spilloverOn\":[]}")
+  let unfit = why(["acct-a"])
+  sched_must(!unfit.contains(CONNECT_CIRCUIT_OPEN) && !unfit.contains(CONNECT_FULL), "the rule would not take it closed either: " + unfit)
+
+  // The placing station read its summary before that: asked again, the rule reads the circuit, and nothing else.
+  let main = ("station-main", wire_described("{\"labels\":{\"role\":\"main\"}}", "normal", 0, summary=Some([wire_subscription("", 0)])))
+  let standby = ("station-standby", wire_described("{\"labels\":{\"role\":\"standby\"}}", "normal", 0, summary=Some([wire_subscription("", 0)])))
+  let left = connect_left_without([main, standby], "w1", "station-main", refusal, true)
+  sched_must(left.length() == 2 && field(prop(prop(left[0].1, "scheduling"), "labels"), "role") == "main", "kept in, of its pool still")
+  let placed = fn(spill : String, among : Array[(String, base_codec::Json)]) -> String {
+    let policy = match sched_kept(WIRE_MAIN_POLICY.replace("\"any\"", "\"" + spill + "\"")).enforced() { Some(p) => p; None => panic("in force") }
+    let rows : Array[base_codec::Json] = []
+    for t in among { rows.push(connect_row(t.0, t.1, "station-main", 0)) }
+    wire_place(policy, rows, connect_placement_request("connect-team", "connect-team/chan-1/700.1", "chan-1", "claude", ""))
+  }
+  sched_must(placed("circuit_open", [main, standby]) == "station-main", "(picked by what it last said)")
+  sched_must(placed("circuit_open", left) == "station-standby", "spills over on circuit_open: " + placed("circuit_open", left))
+  for spill in ["no_candidate", "capacity"] { sched_must(placed(spill, left) == "refused: circuit_open", "not on " + spill + ": " + placed(spill, left)) }
+  // One that says no summary has no circuit to open: left out, so it is not picked for ever.
+  let before = ("station-main", wire_described("{\"labels\":{\"role\":\"main\"}}", "normal", 0))
+  sched_must(connect_left_without([before, standby], "w1", "station-main", refusal, true).length() == 1, "no summary: left out")
+  db.close()
+}

@@ -1,6 +1,175 @@
 import "base_codec"
 import "host_runtime"
 import "sql_db"
+import "station_vault"
+
+fn restore_item_allows(
+  item_body : String,
+  item_owner : String,
+  limit_lasts : String,
+  grant_mode : String,
+  grant_scope : String,
+  grant_hosts : Array[String],
+) -> Bool {
+  let body = match base_codec::json_parse(item_body) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  match base_codec::json_get(body, "deleted") {
+    Some(Bool(true)) => return false
+    _ => ()
+  }
+  if item_owner == "" || field(body, "owner") != item_owner { return false }
+  let f = base_codec::json_get(body, "fields").unwrap_or(base_codec::json_null())
+  let vname = match value_field(field(body, "kind")) {
+    Some(n) => n
+    None => return false
+  }
+  if field(f, vname) == "" { return false }
+  let listing = base_codec::json_get(body, "listing").unwrap_or(base_codec::json_null())
+  if !arr(listing, "modes").contains(grant_mode) { return false }
+  let item_lasts = field(listing, "lasts")
+  let eff_lasts = if item_lasts != "" { item_lasts } else { limit_lasts }
+  if eff_lasts != "" && scope_rank(eff_lasts) < scope_rank(grant_scope) { return false }
+  let allowed = arr(listing, "hosts")
+  for h in grant_hosts {
+    if !(allowed.contains(h) || (!h.starts_with("*.") && station_vault::host_allowed(h, allowed))) {
+      return false
+    }
+  }
+  true
+}
+
+fn restore_plain_row(
+  tx : sql_db::Db,
+  now : Int64,
+  ws : String,
+  id : String,
+  initial_body : String,
+  initial_live : Bool,
+  initial_archived : Bool,
+) -> Result[Unit, sql_db::SqlError] {
+  let mut cur_body = initial_body
+  let mut live = initial_live
+  let mut archived = initial_archived
+  // Up to 3 attempts so a concurrent renewal or DELETE-trigger update wins in order (secrets.ts `#restoreRow`).
+  for _attempt in 0..<3 {
+    let stored = match base_codec::json_parse(cur_body) { Ok(v) => v; Err(_) => return Ok(()) }
+    let grant = base_codec::json_get(stored, "grant").unwrap_or(base_codec::json_null())
+    if field(grant, "vault") != "plain" { return Ok(()) }
+    let until = integer(stored, "until").unwrap_or(integer(grant, "exp").unwrap_or(0L))
+    let mut checked = false
+    let mut item_id = ""
+    let mut item_body_opt : Option[String] = None
+    let mut item_owner = ""
+    let mut check_limit = false
+    let mut limit_lasts_opt : Option[String] = None
+    let mut limit_at_opt : Option[Int64] = None
+    if !archived && live && until > now {
+      checked = true
+      let request = base_codec::json_get(stored, "request").unwrap_or(base_codec::json_null())
+      item_id = match field(request, "item") { "" => field(grant, "item"); s => s }
+      let mode = field(grant, "mode")
+      let grant_scope = field(grant, "scope")
+      let hosts = arr(grant, "hosts")
+      let mut still = false
+      match tx.first("SELECT body, owner FROM vault_plain WHERE ws=? AND id=?", [text(ws), text(item_id)])? {
+        Some(p) => {
+          let ib = row_text(p, "body")
+          let io = row_text(p, "owner")
+          item_body_opt = Some(ib)
+          item_owner = io
+          let parsed = match base_codec::json_parse(ib) { Ok(v) => v; Err(_) => base_codec::json_null() }
+          let listing = base_codec::json_get(parsed, "listing").unwrap_or(base_codec::json_null())
+          let item_lasts = field(listing, "lasts")
+          if item_lasts == "" && io != "" {
+            check_limit = true
+            match tx.first("SELECT lasts, at FROM vault_plain_lasts WHERE ws=? AND owner=?", [text(ws), text(io)])? {
+              Some(l) => {
+                limit_lasts_opt = Some(row_text(l, "lasts"))
+                limit_at_opt = match l.get("at") { Some(Num(n, _)) => Some(n.to_int64()); _ => None }
+              }
+              None => ()
+            }
+          }
+          still = restore_item_allows(ib, io, limit_lasts_opt.unwrap_or(""), mode, grant_scope, hosts)
+        }
+        None => ()
+      }
+      if still {
+        // Confirm all three rows in one SQLite snapshot before accepting the grant.
+        match tx.first(
+          "SELECT g.body, p.body AS item_body, l.lasts, l.at FROM vault_grants g LEFT JOIN vault_plain p ON p.ws = g.ws AND p.id = ?1 LEFT JOIN vault_plain_lasts l ON l.ws = g.ws AND l.owner = ?2 WHERE g.ws = ?3 AND g.id = ?4",
+          [text(item_id), text(item_owner), text(ws), text(id)],
+        )? {
+          None => return Ok(())
+          Some(cur) => {
+            let g_same = row_text(cur, "body") == cur_body
+            let p_same = match (item_body_opt, cur.get("item_body")) {
+              (Some(a), Some(Str(b))) => a == b
+              (None, Some(Null)) | (None, None) => true
+              _ => false
+            }
+            let l_same = if !check_limit {
+              true
+            } else {
+              let lasts_eq = match (limit_lasts_opt, cur.get("lasts")) {
+                (Some(a), Some(Str(b))) => a == b
+                (None, Some(Null)) | (None, None) => true
+                _ => false
+              }
+              let at_eq = match (limit_at_opt, cur.get("at")) {
+                (Some(a), Some(Num(b, _))) => a == b.to_int64()
+                (None, Some(Null)) | (None, None) => true
+                _ => false
+              }
+              lasts_eq && at_eq
+            }
+            if g_same && p_same && l_same {
+              return Ok(())
+            }
+            cur_body = row_text(cur, "body")
+            continue
+          }
+        }
+      }
+    }
+    let removed = if !checked {
+      tx.run("DELETE FROM vault_grants WHERE ws=? AND id=? AND body=?", [text(ws), text(id), text(cur_body)])?
+    } else {
+      let ib_arg = match item_body_opt { Some(s) => text(s); None => base_codec::json_null() }
+      let ll_arg = match limit_lasts_opt { Some(s) => text(s); None => base_codec::json_null() }
+      let la_arg = match limit_at_opt { Some(n) => base_codec::json_int64(n); None => base_codec::json_null() }
+      tx.run(
+        "DELETE FROM vault_grants WHERE ws=?1 AND id=?2 AND body=?3 AND (SELECT body FROM vault_plain WHERE ws=?1 AND id=?4) IS ?5 AND (?6 = 0 OR ((SELECT lasts FROM vault_plain_lasts WHERE ws=?1 AND owner=?7) IS ?8 AND (SELECT at FROM vault_plain_lasts WHERE ws=?1 AND owner=?7) IS ?9))",
+        [
+          text(ws),
+          text(id),
+          text(cur_body),
+          text(item_id),
+          ib_arg,
+          base_codec::json_int(if check_limit { 1 } else { 0 }),
+          text(item_owner),
+          ll_arg,
+          la_arg,
+        ],
+      )?
+    }
+    if removed != 0 { return Ok(()) }
+    match tx.first(
+      "SELECT g.body, s.key AS live_key, s.archived_at FROM vault_grants g LEFT JOIN sessions s ON s.key=g.session WHERE g.ws=? AND g.id=?",
+      [text(ws), text(id)],
+    )? {
+      None => return Ok(())
+      Some(next_row) => {
+        cur_body = row_text(next_row, "body")
+        live = row_text(next_row, "live_key") != ""
+        archived = match next_row.get("archived_at") { Some(Num(_, _)) => true; _ => false }
+      }
+    }
+  }
+  Ok(())
+}
 
 // Keyset batches leave the writer available between batches. Select and
 // delete under one write transaction (or savepoint inside an enclosing tx)
@@ -11,14 +180,9 @@ fn restore_plain_batch(db : sql_db::Db, now : Int64, after : Int64) -> Result[In
     let mut next = after
     for row in rows {
       match row.get("seq") { Some(Num(n, _)) => next = n.to_int64(); _ => () }
-      let stored = match base_codec::json_parse(row_text(row, "body")) { Ok(v) => v; Err(_) => continue }
-      let grant = base_codec::json_get(stored, "grant").unwrap_or(base_codec::json_null())
-      if field(grant, "vault") != "plain" { continue }
-      let until = integer(stored, "until").unwrap_or(integer(grant, "exp").unwrap_or(0L))
+      let live = row_text(row, "live_key") != ""
       let archived = match row.get("archived_at") { Some(Num(_, _)) => true; _ => false }
-      if archived || row_text(row, "live_key") == "" || until <= now {
-        let _ = tx.run("DELETE FROM vault_grants WHERE ws=? AND id=? AND body=?", [text(row_text(row, "ws")), text(row_text(row, "id")), text(row_text(row, "body"))])?
-      }
+      restore_plain_row(tx, now, row_text(row, "ws"), row_text(row, "id"), row_text(row, "body"), live, archived)?
     }
     Ok(next)
   }
@@ -45,11 +209,27 @@ fn restore_plain(w : World, db : sql_db::Db, stop : host_runtime::CancelToken) -
 }
 
 // Recovery can wait for a WAL writer without holding the history preparation queue.
-fn recover_grants(w : World,path : String,stop : host_runtime::CancelToken) -> Unit {
-  match sql_db::Db::create(path,wait_ms=250) {
-    Err(e) => io_eprintln(w,"vault grant recovery: " + e.message)
+// Restores plain grants, immediately reboxes pending locked requests (using legacy scan
+// if backfill has not finished yet so large history never delays recovery), then backfills
+// vault_rebox_lookup in bounded batches for subsequent restarts.
+fn recover_grants(w : World, actor : VaultActor, stop : host_runtime::CancelToken) -> Unit {
+  if !actor.wait_previous_gone(stop) { return }
+  match sql_db::Db::create(actor.path, wait_ms=250) {
+    Err(e) => io_eprintln(w, "vault grant recovery: " + e.message)
     Ok(db) => {
-      match restore_plain(w,db,stop) { Err(e) => io_eprintln(w,"vault grant recovery: " + e.message); Ok(_) => () }
+      match restore_plain(w, db, stop) { Err(e) => io_eprintln(w, "vault grant recovery: " + e.message); Ok(_) => () }
+      if !host_runtime::cancelled(stop) {
+        match recover_rebox_with_retry(w, actor, db, stop) {
+          Err(e) => io_eprintln(w, "vault rebox recovery: " + e.message)
+          Ok(_) => ()
+        }
+      }
+      if !host_runtime::cancelled(stop) {
+        match backfill_rebox_until_done(w, db, stop) {
+          Err(e) => io_eprintln(w, "vault rebox backfill: " + e.message)
+          Ok(_) => ()
+        }
+      }
       db.close()
     }
   }

@@ -1,0 +1,653 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_sys"
+
+// Wave 7 Part B pure-Pion loopback RFC 6455 WebSocket integration tests:
+// - comma-workspace-restart.test.ts (blocking initial comma_build in-flight -> empty reset=true, rows=[] strictly before build completes)
+// - comma-stats.test.ts (live WS CommaSurface handshake, locked guard, RPC validation, incremental update, refusal, locked-guard close)
+// - comma.test.ts (profile config change & background model refresh pushing updated task_models and skipping models() on unchanged events)
+// - comma-workspace-guard.test.ts (simultaneous home + joined connects, zero home leak, config workspace move with unchanged token)
+
+fn w7_ws_handshake_auth(w : World, conn : E2eWsBuf) -> Option[String] {
+  let mut req = ""
+  while !req.contains("\r\n\r\n") && req.length() < 16384 {
+    let chunk = tcp_read(w, conn.fd, 1024)
+    if chunk.to_bytes().length() == 0 { return None }
+    req = req + chunk
+  }
+  let parts = req.split("\r\n\r\n")
+  if parts.length() < 2 { return None }
+  if parts.length() > 1 {
+    let rest = req.slice(parts[0].length() + 4, req.length()).to_bytes()
+    for i in 0..<rest.length() { conn.buf.push(rest[i].to_int() & 0xFF) }
+  }
+  let mut ws_key = ""
+  let mut auth = ""
+  for line in parts[0].split("\r\n") {
+    if line.length() > 18 {
+      let pref = line.slice(0, 18)
+      if pref == "Sec-WebSocket-Key:" || pref == "sec-websocket-key:" {
+        ws_key = line.slice(18, line.length()).trim()
+      }
+    }
+    if line.length() > 14 {
+      let ap = line.slice(0, 14)
+      if ap == "Authorization:" || ap == "authorization:" {
+        auth = line.slice(14, line.length()).trim()
+      }
+    }
+  }
+  if ws_key == "" { return None }
+  let sha_hex = crypto::sha1_hex((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes())
+  let sha_bytes = match base_codec::hex_decode(sha_hex) { Some(b) => b; None => return None }
+  let accept = base_codec::base64_encode(sha_bytes)
+  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+  if tcp_write(w, conn.fd, resp) > 0 { Some(auth) } else { None }
+}
+
+// 1. comma-workspace-restart.test.ts:53-70: blocking initial comma_build in-flight still delivers empty reset=true, rows=[] before build completes.
+fn test_w7_comma_ws_restart_blocked_build(w : World, base : String) -> Result[Unit, String] {
+  let dir = base + "/w7-restart-blocked"
+  let _ = station_sys::mkdir_p(dir + "/comma-indexes")
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen w7-restart") }
+  let port = tcp_local_port(w, lfd)
+  e2e_write_comma_cfg(dir, "new-home", "new-home", port)
+  let sdb = w6_init_store(dir)?
+  // Seed new-home chat BEFORE starting run_comma_indexes so only the blocked build gate keeps it out of the first page.
+  w6_seed_chat(sdb, 17, "s-new", "new-home", "new home title", clock_now_ms(w))?
+  sdb.close()
+  for p in [dir + "/comma-stats.db", w6_index_path(dir, "old-home")] {
+    let d = match sql_db::Db::create(p, wait_ms=20) { Ok(v) => v; Err(e) => return Err(e.message) }
+    let _ = d.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS task_index (key TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, rev INTEGER NOT NULL, json TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0);")
+    let _ = d.run("INSERT OR REPLACE INTO task_index(key,source,kind,rev,json,removed) VALUES('17','stillfail','task',1,'{\"title\":\"old home title\"}',0)", [])
+    let _ = d.run("INSERT OR REPLACE INTO meta(key,value) VALUES('task_index.rev','1')", [])
+    d.close()
+  }
+
+  let build_entered : Channel[Bool] = Channel::new(4)
+  let build_release : Channel[Bool] = Channel::new(4)
+  let saw_empty_reset_before_release = AtomicInt::new(0)
+  let saw_new_title = AtomicInt::new(0)
+  let leaked_old = AtomicInt::new(0)
+  let released = AtomicInt::new(0)
+  let stop = host_runtime::CancelToken::new()
+  let mut err : Option[String] = None
+  let wc = host_connects::with_connects(w, dir, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    let bridge = host_connects::CommaBridge::new()
+    let on_change : Channel[Bool] = Channel::new(16)
+    let cfg = match host_connects::find_connect_cfg(w, dir, "comma", "new-home", "new-home", "new-home") { Ok(c) => c; Err(e) => { err = Some(e); return } }
+    let _ = bridge.index_kept.fetch_add(1)
+    scope(w, fn(s : Scope) -> Unit {
+      let bk = bridge.clone()
+      let be = build_entered
+      let br_rel = build_release
+      spawn(s, fn() -> Unit {
+        host_sessions::run_comma_indexes(w, s, dir, bk, None, build_gate=Some((be, br_rel)))
+      })
+      let br = bridge.clone()
+      spawn(s, fn() -> Unit {
+        while true { match br.rpc_in.recv() { Some(rpc) => { let _ = rpc.reply.send(Ok("{}")) }; None => break } }
+      })
+      spawn(s, fn() -> Unit {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { return }
+        let conn = E2eWsBuf::new(cfd)
+        if !e2e_ws_handshake(w, conn) { tcp_close(w, cfd); return }
+        let _ = e2e_ws_send(w, cfd, "{\"type\":\"connected\",\"connector_run_id\":\"new-home\",\"device_id\":\"new-home\"}")
+        let mut t_ep = "old"
+        let mut t_th = 1L
+        let mut s_ep = "old"
+        let mut s_th = 1L
+        while !host_runtime::cancelled(stop) {
+          let raw = match e2e_ws_recv(w, conn) { Some(t) => t; None => break }
+          let msg = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+          if e2e_jstr(msg, "type") != "request" { continue }
+          let m = e2e_jstr(msg, "method")
+          let id = e2e_jstr(msg, "id")
+          if m == "task.index" || m == "stats.index" {
+            let p = base_codec::json_get(msg, "params").unwrap_or(base_codec::json_obj([]))
+            let ps = base_codec::json_stringify(p)
+            if ps.contains("old home title") { leaked_old.store(1) }
+            let rows = match base_codec::json_get(p, "rows") { Some(Arr(xs)) => xs; _ => [] }
+            let p_reset = match base_codec::json_get(p, "reset") { Some(Bool(true)) => true; _ => false }
+            let p_ep = e2e_jstr(p, "epoch")
+            let p_th = w6_jnum(p, "through")
+            if m == "task.index" {
+              if p_reset && rows.length() == 0 && released.load() == 0 { saw_empty_reset_before_release.store(1) }
+              if ps.contains("new home title") { saw_new_title.store(1) }
+              if p_reset || p_ep == t_ep { t_ep = p_ep; t_th = p_th }
+              let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{\"epoch\":\"" + t_ep + "\",\"through\":" + t_th.to_string() + "}}")
+            } else {
+              if p_reset || p_ep == s_ep { s_ep = p_ep; s_th = p_th }
+              let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{\"epoch\":\"" + s_ep + "\",\"through\":" + s_th.to_string() + "}}")
+            }
+          } else {
+            let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{}}")
+          }
+        }
+        tcp_close(w, cfd)
+      })
+      let h = connects.clone()
+      let bw = bridge.clone()
+      spawn(s, fn() -> Unit {
+        host_connects::run_comma_worker(w, dir, move cfg, host_connects::CommaHostInfo::default(), move h, move bw, on_change, stop)
+      })
+      // Wait for initial comma_build to enter and block in-flight.
+      let mut w_ent = 0
+      let mut got_ent = false
+      while !got_ent && w_ent < 300 {
+        match build_entered.recv_timeout(10L) { Ok(Some(_)) => { got_ent = true }; _ => { w_ent = w_ent + 1 } }
+      }
+      if !got_ent { err = Some("w7-restart: initial comma_build never entered") }
+      // Strictly BEFORE releasing build_release, empty reset=true, rows=[] must arrive!
+      let mut w1 = 0
+      while saw_empty_reset_before_release.load() == 0 && w1 < 300 { sleep_ms(w, 10); w1 = w1 + 1 }
+      if saw_empty_reset_before_release.load() != 1 {
+        err = Some("w7-restart: empty reset=true rows=[] did not arrive while initial build was blocked")
+      }
+      released.store(1)
+      let _ = build_release.send(true)
+      let mut w2 = 0
+      while saw_new_title.load() == 0 && w2 < 400 { sleep_ms(w, 10); w2 = w2 + 1 }
+      host_runtime::cancel(stop)
+      bridge.index_in.close()
+      bridge.rpc_in.close()
+      // Unblock accept loop if fewer than 3 connections arrived before error/exit.
+      for _ in 0..<3 {
+        let wake_fd = tcp_connect(w, "127.0.0.1", port)
+        if wake_fd >= 0 { tcp_close(w, wake_fd) }
+      }
+      tcp_close(w, lfd)
+    })
+  })
+  match wc { Err(e) => return Err(e); Ok(_) => () }
+  match err { Some(e) => return Err(e); None => () }
+  if leaked_old.load() != 0 { return Err("w7-restart: leaked old home title") }
+  if saw_empty_reset_before_release.load() != 1 { return Err("w7-restart: missing empty reset before build completion") }
+  if saw_new_title.load() != 1 { return Err("w7-restart: missing new home title after build release") }
+  Ok(())
+}
+
+// 2. comma-stats.test.ts:158-335: full live WS CommaSurface handshake, RPC validation, incremental update, refusal, and locked-guard close.
+fn test_w7_comma_ws_stats_surface_full(w : World, base : String) -> Result[Unit, String] {
+  let dir = base + "/w7-stats-surface"
+  let _ = station_sys::mkdir_p(dir + "/comma-indexes")
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen w7-stats") }
+  let port = tcp_local_port(w, lfd)
+  e2e_write_comma_cfg(dir, "ws-stats", "cm", port)
+  let sdb = w6_init_store(dir)?
+  let now = clock_now_ms(w)
+  w6_seed_chat(sdb, 7, "s-a", "ws-stats", "Fix", now)?
+  sdb.close()
+
+  let meta_ok = AtomicInt::new(0)
+  let task_pages = AtomicInt::new(0)
+  let refuse_stats = AtomicInt::new(0)
+  let refused_sent = AtomicInt::new(0)
+  let post_refusal = AtomicInt::new(0)
+  let rpc_ok = AtomicInt::new(0)
+  let send_rpcs = AtomicInt::new(0)
+  let stop = host_runtime::CancelToken::new()
+  let mut err : Option[String] = None
+  let wc = host_connects::with_connects(w, dir, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    let bridge = host_connects::CommaBridge::new()
+    let on_change : Channel[Bool] = Channel::new(16)
+    let cfg = match host_connects::find_connect_cfg(w, dir, "comma", "cm", "ws-stats", "ws-stats") { Ok(c) => c; Err(e) => { err = Some(e); return } }
+    let _ = bridge.index_kept.fetch_add(1)
+    scope(w, fn(s : Scope) -> Unit {
+      let bk = bridge.clone()
+      spawn(s, fn() -> Unit { host_sessions::run_comma_indexes(w, s, dir, bk, None) })
+      let br = bridge.clone()
+      spawn(s, fn() -> Unit {
+        while true {
+          match br.rpc_in.recv() {
+            Some(rpc) => match rpc.kind {
+              Capabilities(_, _, _) => { let _ = rpc.reply.send(Ok("{\"stats_index\":1,\"task_index\":1,\"task_say_cas\":1,\"task_read_file\":1,\"task_models\":{}}")) }
+              RouterRead(_, _, _, _) => { let _ = rpc.reply.send(Ok("{\"title\":\"Fix\",\"messages\":[],\"through\":3}")) }
+              RouterReadFile(_, _, _, _, _) => { let _ = rpc.reply.send(Ok("{\"name\":\"shot.png\",\"size\":3,\"offset\":0,\"data\":\"YWJj\"}")) }
+              RouterSay(_, _, _, _, _, _, _, _) => { let _ = rpc.reply.send(Ok("{\"seq\":4}")) }
+              _ => { let _ = rpc.reply.send(Ok("{}")) }
+            }
+            None => break
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { return }
+        let conn = E2eWsBuf::new(cfd)
+        if !e2e_ws_handshake(w, conn) { tcp_close(w, cfd); return }
+        let _ = e2e_ws_send(w, cfd, "{\"type\":\"connected\",\"connector_run_id\":\"run_1\",\"device_id\":\"dev_1\"}")
+        let mut s_ep = ""
+        let mut s_th = 0L
+        let mut t_ep = ""
+        let mut t_th = 0L
+        let mut refused_once = false
+        let answers : Map[String, String] = Map::new()
+        while !host_runtime::cancelled(stop) {
+          let raw = match e2e_ws_recv(w, conn) { Some(t) => t; None => break }
+          let msg = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+          let mt = e2e_jstr(msg, "type")
+          if mt == "metadata" {
+            if raw.contains("\"stats_index\":1") && raw.contains("\"task_index\":1") && raw.contains("\"task_say_cas\":1") && raw.contains("\"task_read_file\":1") {
+              meta_ok.store(1)
+            }
+          } else if mt == "response" || mt == "error" {
+            let aid = e2e_jstr(msg, "id")
+            answers.set(aid, raw)
+            if answers.contains("r1") && answers.contains("rf1") && answers.contains("rf2") && answers.contains("rf3") && answers.contains("rf4") && answers.contains("r2") && answers.contains("r3") && answers.contains("r4") {
+              let ok = answers["r1"].contains("\"Fix\"") &&
+              answers["rf1"].contains("\"YWJj\"") &&
+              answers["rf2"].contains("\"error\"") &&
+              answers["rf3"].contains("\"error\"") &&
+              answers["rf4"].contains("\"error\"") &&
+              answers["r2"].contains("\"seq\":4") &&
+              answers["r3"].contains("\"error\"") &&
+              answers["r4"].contains("\"error\"")
+              if ok { rpc_ok.store(1) }
+            }
+          } else if mt == "request" {
+            let m = e2e_jstr(msg, "method")
+            let id = e2e_jstr(msg, "id")
+            let p = base_codec::json_get(msg, "params").unwrap_or(base_codec::json_obj([]))
+            let p_reset = match base_codec::json_get(p, "reset") { Some(Bool(true)) => true; _ => false }
+            let p_ep = e2e_jstr(p, "epoch")
+            let p_th = w6_jnum(p, "through")
+            if m == "stats.index" {
+              if refused_once { let _ = post_refusal.fetch_add(1) }
+              if refuse_stats.load() != 0 {
+                refused_once = true
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"error\",\"error\":\"unknown method\"}")
+                refused_sent.store(1)
+              } else {
+                if p_reset || p_ep == s_ep { s_ep = p_ep; s_th = p_th }
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{\"epoch\":\"" + s_ep + "\",\"through\":" + s_th.to_string() + "}}")
+              }
+            } else if m == "task.index" {
+              let rows = match base_codec::json_get(p, "rows") { Some(Arr(xs)) => xs; _ => [] }
+              if rows.length() > 0 { let _ = task_pages.fetch_add(1) }
+              if p_reset || p_ep == t_ep { t_ep = p_ep; t_th = p_th }
+              let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{\"epoch\":\"" + t_ep + "\",\"through\":" + t_th.to_string() + "}}")
+              if send_rpcs.fetch_add(1) == 0 {
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"r1\",\"type\":\"request\",\"method\":\"task.read\",\"params\":{\"task\":\"7\",\"after\":1,\"limit\":500}}")
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"rf1\",\"type\":\"request\",\"method\":\"task.read_file\",\"params\":{\"task\":\"7\",\"seq\":5,\"file\":\"shot.png\"}}")
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"rf2\",\"type\":\"request\",\"method\":\"task.read_file\",\"params\":{\"task\":\"7\",\"seq\":0,\"file\":\"shot.png\"}}")
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"rf3\",\"type\":\"request\",\"method\":\"task.read_file\",\"params\":{\"task\":\"7\",\"seq\":5,\"file\":\" \"}}")
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"rf4\",\"type\":\"request\",\"method\":\"task.read_file\",\"params\":{\"task\":\"7\",\"seq\":5,\"file\":\"shot.png\",\"offset\":-1}}")
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"r2\",\"type\":\"request\",\"method\":\"task.say\",\"params\":{\"task\":\"7\",\"text\":\"go\",\"key\":\"k1\",\"requester\":\"Router\",\"expected_card_seq\":9}}")
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"r3\",\"type\":\"request\",\"method\":\"task.say\",\"params\":{\"task\":\"7\",\"text\":\" \"}}")
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"r4\",\"type\":\"request\",\"method\":\"task.say\",\"params\":{\"task\":\"7\",\"text\":\"go\",\"expected_card_seq\":0}}")
+              }
+            } else {
+              let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{}}")
+            }
+          }
+        }
+        tcp_close(w, cfd)
+      })
+      let h = connects.clone()
+      let bw = bridge.clone()
+      spawn(s, fn() -> Unit {
+        host_connects::run_comma_worker(w, dir, move cfg, host_connects::CommaHostInfo::default(), move h, move bw, on_change, stop)
+      })
+      let mut w1 = 0
+      while (meta_ok.load() == 0 || task_pages.load() == 0 || rpc_ok.load() == 0) && w1 < 400 { sleep_ms(w, 10); w1 = w1 + 1 }
+      if meta_ok.load() == 0 || task_pages.load() == 0 || rpc_ok.load() == 0 {
+        err = Some("w7-stats: timed out meta=" + meta_ok.load().to_string() + " task_pages=" + task_pages.load().to_string() + " rpc=" + rpc_ok.load().to_string())
+      } else {
+        // Trigger non-rate_limited refusal on stats.index -> worker must receive refusal frame and stop sending further stats.index pages.
+        refuse_stats.store(1)
+        let _ = bridge.index_in.send(host_connects::CommaIndexAsk::Changed("ws-stats", false))
+        let mut wr = 0
+        while refused_sent.load() == 0 && wr < 300 { sleep_ms(w, 10); wr = wr + 1 }
+        if refused_sent.load() != 1 {
+          err = Some("w7-stats: peer never sent stats.index refusal frame")
+        } else {
+          sleep_ms(w, 100)
+          let _ = bridge.index_in.send(host_connects::CommaIndexAsk::Changed("ws-stats", false))
+          sleep_ms(w, 250)
+        }
+      }
+      host_runtime::cancel(stop)
+      bridge.index_in.close()
+      bridge.rpc_in.close()
+      // Unblock accept loop if fewer than 3 connections arrived before error/exit.
+      for _ in 0..<3 {
+        let wake_fd = tcp_connect(w, "127.0.0.1", port)
+        if wake_fd >= 0 { tcp_close(w, wake_fd) }
+      }
+      tcp_close(w, lfd)
+    })
+  })
+  match wc { Err(e) => return Err(e); Ok(_) => () }
+  match err { Some(e) => return Err(e); None => () }
+  if post_refusal.load() != 0 { return Err("w7-stats: kept sending stats.index after refusal") }
+  Ok(())
+}
+
+// 3. comma.test.ts:419-495: real production Capabilities handler caches (config.json, model-catalog.json),
+//    skips rebuilding models on unchanged events, and pushes updated task_models on profile/background refresh.
+fn test_w7_comma_ws_models_refresh(w : World, base : String) -> Result[Unit, String] {
+  let dir = base + "/w7-models-refresh"
+  let _ = station_sys::mkdir_p(dir + "/mesh")
+  let _ = station_sys::write_file_atomic(dir + "/mesh/cloud.json", "{\"workspace\":\"ws-mod\",\"station\":\"st-1\"}".to_bytes())
+  let sdb_m = w6_init_store(dir)?
+  sdb_m.close()
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen w7-models") }
+  let port = tcp_local_port(w, lfd)
+  let write_cfg = fn(profiles_json : String) -> Unit {
+    let cfg_json = "{\"connects\":[{\"id\":\"cm-models\",\"kind\":\"comma\",\"enabled\":true,\"comma\":{\"server\":\"http://127.0.0.1:" + port.to_string() + "\",\"token\":\"tok_models_123\"}}],\"profiles\":" + profiles_json + "}"
+    let _ = station_sys::write_file_atomic(dir + "/config.json", cfg_json.to_bytes())
+  }
+  write_cfg("[{\"id\":\"p1\",\"runtime\":\"claude\",\"models\":[\"claude-sonnet-4-5\"]}]")
+
+  let metas : Mutex[Array[String]] = Mutex::new([])
+  let meta_cnt = AtomicInt::new(0)
+  let stop = host_runtime::CancelToken::new()
+  let mut err : Option[String] = None
+  let wc = host_connects::with_connects(w, dir, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    let bridge = host_connects::CommaBridge::new()
+    let on_change : Channel[Bool] = Channel::new(16)
+    let cfg = match host_connects::find_connect_cfg(w, dir, "comma", "cm-models", "ws-mod", "ws-mod") { Ok(c) => c; Err(e) => { err = Some(e); return } }
+    scope(w, fn(s : Scope) -> Unit {
+      let br = bridge.clone()
+      spawn(s, fn() -> Unit {
+        while true {
+          match br.rpc_in.recv() {
+            Some(rpc) => match rpc.kind {
+              Capabilities(_, cws, _) => {
+                let _ = rpc.reply.send(Ok(host_sessions::comma_capabilities_reply(w, dir, cws, false, None)))
+              }
+              _ => { let _ = rpc.reply.send(Ok("{}")) }
+            }
+            None => break
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { return }
+        let conn = E2eWsBuf::new(cfd)
+        if !e2e_ws_handshake(w, conn) { tcp_close(w, cfd); return }
+        let _ = e2e_ws_send(w, cfd, "{\"type\":\"connected\",\"connector_run_id\":\"cm-models\",\"device_id\":\"cm-models\"}")
+        while !host_runtime::cancelled(stop) {
+          let raw = match e2e_ws_recv(w, conn) { Some(t) => t; None => break }
+          let msg = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+          let mt = e2e_jstr(msg, "type")
+          if mt == "metadata" {
+            let ms = metas.lock(); ms.push(raw); metas.unlock()
+            let _ = meta_cnt.fetch_add(1)
+          } else if mt == "request" {
+            let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + e2e_jstr(msg, "id") + "\",\"type\":\"response\",\"result\":{}}")
+          }
+        }
+        tcp_close(w, cfd)
+      })
+      let h = connects.clone()
+      let bw = bridge.clone()
+      spawn(s, fn() -> Unit {
+        host_connects::run_comma_worker(w, dir, move cfg, host_connects::CommaHostInfo::default(), move h, move bw, on_change, stop)
+      })
+      let mut w1 = 0
+      while meta_cnt.load() < 1 && w1 < 300 { sleep_ms(w, 10); w1 = w1 + 1 }
+      // Unchanged events skip pushing duplicate metadata completely.
+      bridge.push_metadata_all()
+      bridge.push_metadata_all()
+      sleep_ms(w, 120)
+      if meta_cnt.load() != 1 {
+        err = Some("w7-models: unchanged events pushed duplicate metadata")
+      }
+      // Profile config change -> pushes updated task_models.
+      write_cfg("[{\"id\":\"p1\",\"runtime\":\"claude\",\"models\":[\"claude-sonnet-4-5\"]},{\"id\":\"p2\",\"runtime\":\"codex\",\"models\":[\"gpt-6-astra\"]}]")
+      bridge.push_metadata_all()
+      let mut w2 = 0
+      while meta_cnt.load() < 2 && w2 < 300 { sleep_ms(w, 10); w2 = w2 + 1 }
+      // Background model refresh: catalog update triggers account check updating profile_status -> pushes updated task_models.
+      let cat_json = "{\"etag\":\"\\\"v2\\\"\",\"models\":{\"claude-opus-5-5\":{\"maker\":\"anthropic\",\"name\":\"Claude Opus 5.5\"}}}\n"
+      let _ = station_sys::write_file_atomic(dir + "/model-catalog.json", cat_json.to_bytes())
+      match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=2000) {
+        Ok(d) => {
+          let _ = d.run(
+            "INSERT OR REPLACE INTO profile_status(profile, check_json, checked_at) VALUES('p1', '{\"state\":\"ok\",\"models\":[\"claude-sonnet-4-5\",\"claude-opus-5-5\"]}', 1000)",
+            [],
+          )
+          d.close()
+        }
+        Err(e) => { err = Some("w7-models: open db failed: " + e.message) }
+      }
+      bridge.push_metadata_all()
+      let mut w3 = 0
+      while meta_cnt.load() < 3 && w3 < 300 { sleep_ms(w, 10); w3 = w3 + 1 }
+      // Subsequent unchanged activity event once again skips pushing duplicate metadata.
+      bridge.push_metadata_all()
+      sleep_ms(w, 120)
+      if meta_cnt.load() != 3 {
+        err = Some("w7-models: expected meta_cnt==3 after unchanged post-refresh event")
+      }
+      host_runtime::cancel(stop)
+      bridge.rpc_in.close()
+      let wake_fd = tcp_connect(w, "127.0.0.1", port)
+      if wake_fd >= 0 { tcp_close(w, wake_fd) }
+      tcp_close(w, lfd)
+    })
+  })
+  match wc { Err(e) => return Err(e); Ok(_) => () }
+  match err { Some(e) => return Err(e); None => () }
+  let ms = metas.lock()
+  let ok = ms.length() == 3 &&
+  ms[0].contains("claude-sonnet-4-5") &&
+  ms[1].contains("gpt-6-astra") &&
+  ms[2].contains("claude-opus-5-5")
+  metas.unlock()
+  if !ok { return Err("w7-models: unexpected metadata sequence") }
+  Ok(())
+}
+
+// 4. comma-workspace-guard.test.ts:19-138: simultaneous home + joined connects never leak home index to joined,
+//    joined Router reads in joined workspace, and moving home connect to joined workspace with unchanged token recreates it.
+fn test_w7_comma_ws_workspace_guard(w : World, base : String) -> Result[Unit, String] {
+  let dir = base + "/w7-ws-guard"
+  let _ = station_sys::mkdir_p(dir + "/mesh")
+  let _ = station_sys::mkdir_p(dir + "/comma-indexes")
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen w7-guard") }
+  let port = tcp_local_port(w, lfd)
+  let cloud_json = "{\"workspace\":\"home-workspace\",\"station\":\"st-1\",\"joined\":[{\"workspace\":\"joined-workspace\",\"name\":\"Joined\",\"peers\":[]}]}"
+  let _ = station_sys::write_file_atomic(dir + "/mesh/cloud.json", cloud_json.to_bytes())
+  let write_cfg = fn(home_ws_field : String) -> Unit {
+    let ws_part = if home_ws_field != "" { ",\"workspace\":\"" + home_ws_field + "\"" } else { "" }
+    let cfg_json = "{\"connects\":[" +
+    "{\"id\":\"home\",\"kind\":\"comma\",\"enabled\":true" + ws_part + ",\"comma\":{\"server\":\"http://127.0.0.1:" + port.to_string() + "\",\"token\":\"home_token_123\"}}," +
+    "{\"id\":\"joined\",\"kind\":\"comma\",\"enabled\":true,\"workspace\":\"joined-workspace\",\"comma\":{\"server\":\"http://127.0.0.1:" + port.to_string() + "\",\"token\":\"joined_token_123\"}}" +
+    "]}"
+    let _ = station_sys::write_file_atomic(dir + "/config.json", cfg_json.to_bytes())
+  }
+  write_cfg("")
+  let sdb = w6_init_store(dir)?
+  let now = clock_now_ms(w)
+  w6_seed_chat(sdb, 17, "s-home", "home-workspace", "home-only title", now)?
+  w6_seed_chat(sdb, 19, "s-join", "joined-workspace", "joined title", now)?
+  sdb.close()
+
+  let home_saw_home = AtomicInt::new(0)
+  let joined_saw_joined = AtomicInt::new(0)
+  let joined_leaked_home = AtomicInt::new(0)
+  let home_moved_saw_joined = AtomicInt::new(0)
+  let home_conn_count = AtomicInt::new(0)
+  let joined_read_resp_ok = AtomicInt::new(0)
+  let joined_reset_cleared_old = AtomicInt::new(0)
+  let stop = host_runtime::CancelToken::new()
+  let mut err : Option[String] = None
+  let wc = host_connects::with_connects(w, dir, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    let bridge = host_connects::CommaBridge::new()
+    let on_change1 : Channel[Bool] = Channel::new(16)
+    let on_change2 : Channel[Bool] = Channel::new(16)
+    let cfg_home = match host_connects::find_connect_cfg(w, dir, "comma", "home", "home-workspace", "home-workspace") { Ok(c) => c; Err(e) => { err = Some(e); return } }
+    let cfg_joined = match host_connects::find_connect_cfg(w, dir, "comma", "joined", "joined-workspace", "home-workspace") { Ok(c) => c; Err(e) => { err = Some(e); return } }
+    let _ = bridge.index_kept.fetch_add(1)
+    scope(w, fn(s : Scope) -> Unit {
+      let bk = bridge.clone()
+      spawn(s, fn() -> Unit { host_sessions::run_comma_indexes(w, s, dir, bk, None) })
+      let br = bridge.clone()
+      spawn(s, fn() -> Unit {
+        while true {
+          match br.rpc_in.recv() {
+            Some(rpc) => match rpc.kind {
+              RouterRead(cws, tref, _, _) => {
+                if rpc.connect_id == "joined" && cws == "joined-workspace" {
+                  match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=2000) {
+                    Ok(d) => {
+                      let title = match d.first(
+                        "SELECT COALESCE(t.title,'') AS title FROM threads t JOIN sessions s ON s.key=t.home WHERE CAST(t.id AS TEXT)=?1 AND COALESCE(s.ws,'')=?2 LIMIT 1",
+                        [base_codec::json_str(tref), base_codec::json_str(cws)],
+                      ) {
+                        Ok(Some(r)) => match sql_db::row_val(r, "title") { Str(s) => s; _ => "" }
+                        _ => ""
+                      }
+                      d.close()
+                      let _ = rpc.reply.send(Ok(base_codec::json_stringify(base_codec::json_obj([("title", base_codec::json_str(title)), ("messages", base_codec::json_arr([])), ("through", base_codec::json_int(0))]))))
+                    }
+                    Err(e) => { let _ = rpc.reply.send(Err(e.message)) }
+                  }
+                } else {
+                  let _ = rpc.reply.send(Err("unexpected workspace"))
+                }
+              }
+              Capabilities(_, cws, _) => {
+                let _ = rpc.reply.send(Ok(host_sessions::comma_capabilities_reply(w, dir, cws, true, None)))
+              }
+              _ => { let _ = rpc.reply.send(Ok("{}")) }
+            }
+            None => break
+          }
+        }
+      })
+      // Accept 3 connections: initial home, initial joined, and recreated home after workspace move.
+      spawn(s, fn() -> Unit {
+        for _ in 0..<3 {
+          let cfd = tcp_accept(w, lfd)
+          if cfd < 0 { break }
+          if host_runtime::cancelled(stop) { tcp_close(w, cfd); break }
+          spawn(s, fn() -> Unit {
+            let conn = E2eWsBuf::new(cfd)
+            let auth = match w7_ws_handshake_auth(w, conn) { Some(a) => a; None => { tcp_close(w, cfd); return } }
+            let is_home = auth.contains("home_token_123")
+            let conn_idx = if is_home { home_conn_count.fetch_add(1) + 1 } else { 0 }
+            let who = if is_home { "home" } else { "joined" }
+            let _ = e2e_ws_send(w, cfd, "{\"type\":\"connected\",\"connector_run_id\":\"" + who + "\",\"device_id\":\"" + who + "\"}")
+            let mut t_ep = "old"
+            let mut t_th = 7L
+            let mut s_ep = "old"
+            let mut s_th = 7L
+            let mut asked_joined_read = false
+            while !host_runtime::cancelled(stop) {
+              let raw = match e2e_ws_recv(w, conn) { Some(t) => t; None => break }
+              let msg = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+              let mt = e2e_jstr(msg, "type")
+              if mt == "response" {
+                if !is_home && e2e_jstr(msg, "id") == "jr1" && raw.contains("\"joined title\"") {
+                  joined_read_resp_ok.store(1)
+                }
+                continue
+              }
+              if mt != "request" { continue }
+              let m = e2e_jstr(msg, "method")
+              let id = e2e_jstr(msg, "id")
+              let p = base_codec::json_get(msg, "params").unwrap_or(base_codec::json_obj([]))
+              let ps = base_codec::json_stringify(p)
+              let p_reset = match base_codec::json_get(p, "reset") { Some(Bool(true)) => true; _ => false }
+              let p_ep = e2e_jstr(p, "epoch")
+              let p_th = w6_jnum(p, "through")
+              if m == "task.index" {
+                if !is_home {
+                  if p_reset && p_ep != "old" { joined_reset_cleared_old.store(1) }
+                  if ps.contains("home-only title") { joined_leaked_home.store(1) }
+                  if ps.contains("joined title") {
+                    joined_saw_joined.store(1)
+                    if !asked_joined_read {
+                      asked_joined_read = true
+                      let _ = e2e_ws_send(w, cfd, "{\"id\":\"jr1\",\"type\":\"request\",\"method\":\"task.read\",\"params\":{\"task\":\"19\"}}")
+                    }
+                  }
+                } else {
+                  if conn_idx == 1 && ps.contains("home-only title") { home_saw_home.store(1) }
+                  if conn_idx >= 2 && ps.contains("joined title") && !ps.contains("home-only title") { home_moved_saw_joined.store(1) }
+                }
+                if p_reset || p_ep == t_ep { t_ep = p_ep; t_th = p_th }
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{\"epoch\":\"" + t_ep + "\",\"through\":" + t_th.to_string() + "}}")
+              } else if m == "stats.index" {
+                if p_reset || p_ep == s_ep { s_ep = p_ep; s_th = p_th }
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{\"epoch\":\"" + s_ep + "\",\"through\":" + s_th.to_string() + "}}")
+              } else {
+                let _ = e2e_ws_send(w, cfd, "{\"id\":\"" + id + "\",\"type\":\"response\",\"result\":{}}")
+              }
+            }
+            tcp_close(w, cfd)
+          })
+        }
+      })
+      let h1 = connects.clone()
+      let b1 = bridge.clone()
+      spawn(s, fn() -> Unit {
+        host_connects::run_comma_worker(w, dir, move cfg_home, host_connects::CommaHostInfo::default(), move h1, move b1, on_change1, stop)
+      })
+      let h2 = connects.clone()
+      let b2 = bridge.clone()
+      spawn(s, fn() -> Unit {
+        host_connects::run_comma_worker(w, dir, move cfg_joined, host_connects::CommaHostInfo::default(), move h2, move b2, on_change2, stop)
+      })
+      let mut w1 = 0
+      while (home_saw_home.load() == 0 || joined_saw_joined.load() == 0 || joined_read_resp_ok.load() == 0 || joined_reset_cleared_old.load() == 0) && w1 < 400 {
+        sleep_ms(w, 15)
+        w1 = w1 + 1
+      }
+      if home_saw_home.load() == 0 || joined_saw_joined.load() == 0 || joined_read_resp_ok.load() == 0 || joined_reset_cleared_old.load() == 0 {
+        err = Some("w7-guard: initial simultaneous home + joined sync/read/reset timed out")
+      } else {
+        // Move "home" connect to "joined-workspace" with UNCHANGED token -> worker must detect scope change & recreate connection.
+        write_cfg("joined-workspace")
+        let mut w2 = 0
+        while home_moved_saw_joined.load() == 0 && w2 < 400 {
+          sleep_ms(w, 15)
+          w2 = w2 + 1
+        }
+        if home_moved_saw_joined.load() == 0 {
+          err = Some("w7-guard: moving home connect to joined-workspace with unchanged token did not recreate connect")
+        }
+      }
+      host_runtime::cancel(stop)
+      bridge.index_in.close()
+      bridge.rpc_in.close()
+      // Unblock accept loop if fewer than 3 connections arrived before error/exit.
+      for _ in 0..<3 {
+        let wake_fd = tcp_connect(w, "127.0.0.1", port)
+        if wake_fd >= 0 { tcp_close(w, wake_fd) }
+      }
+      tcp_close(w, lfd)
+    })
+  })
+  match wc { Err(e) => return Err(e); Ok(_) => () }
+  match err { Some(e) => return Err(e); None => () }
+  if joined_leaked_home.load() != 0 { return Err("w7-guard: joined connect leaked home-only title") }
+  if home_conn_count.load() < 2 { return Err("w7-guard: expected home connect to reconnect after workspace move") }
+  Ok(())
+}
+
+fn test_comma_ws_wave7_parity(w : World, base : String) -> Result[Unit, String] {
+  test_w7_comma_ws_restart_blocked_build(w, base)?
+  io_println(w, "  ok: w7_comma_ws_restart_blocked_build")
+  test_w7_comma_ws_stats_surface_full(w, base)?
+  io_println(w, "  ok: w7_comma_ws_stats_surface_full")
+  test_w7_comma_ws_models_refresh(w, base)?
+  io_println(w, "  ok: w7_comma_ws_models_refresh")
+  test_w7_comma_ws_workspace_guard(w, base)?
+  io_println(w, "  ok: w7_comma_ws_workspace_guard")
+  Ok(())
+}

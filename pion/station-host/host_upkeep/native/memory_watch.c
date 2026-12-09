@@ -14,9 +14,12 @@ int hu_memory_watch(const char *path) {
   return fd;
 }
 
-void hu_memory_clear(int fd) {
+int hu_memory_clear(int fd) {
   char events[4096];
-  while (read(fd, events, sizeof events) > 0) {}
+  int total = 0;
+  ssize_t n;
+  while ((n = read(fd, events, sizeof events)) > 0) { total += (int)n; }
+  return total;
 }
 
 void hu_memory_unwatch(int fd) { close(fd); }
@@ -47,10 +50,13 @@ int hu_memory_watch(const char *path) {
   return kq;
 }
 
-void hu_memory_clear(int fd) {
+int hu_memory_clear(int fd) {
   struct kevent out[16];
   struct timespec zero = {0, 0};
-  while (kevent(fd, NULL, 0, out, 16, &zero) > 0) {}
+  int total = 0;
+  int n;
+  while ((n = kevent(fd, NULL, 0, out, 16, &zero)) > 0) { total += n; }
+  return total;
 }
 
 void hu_memory_unwatch(int fd) {
@@ -65,6 +71,6 @@ void hu_memory_unwatch(int fd) {
 #else
 // Windows: no watch made here (a change of the memory is looked at as a station asks and as the rosters change).
 int hu_memory_watch(const char *path) { (void)path; return -1; }
-void hu_memory_clear(int fd) { (void)fd; }
+int hu_memory_clear(int fd) { (void)fd; return 0; }
 void hu_memory_unwatch(int fd) { (void)fd; }
 #endif

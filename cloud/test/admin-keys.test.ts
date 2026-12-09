@@ -26,6 +26,7 @@ test("console creates, lists, and revokes admin API keys; plaintext is returned 
     assert.equal(made1.name, "Ops CLI");
     assert.match(made1.key, /^sfa_[A-Za-z0-9_-]{43}$/);
     assert.equal(made1.prefix, made1.key.slice(0, 12));
+    assert.deepEqual(made1.scopes, ["read"]);
     assert.equal(made1.created_by, aliceTokens.subject);
     assert.equal(made1.created_by_email, "alice@example.test");
     assert.equal(made1.expires_at - made1.created_at, 30 * 86_400);
@@ -34,11 +35,12 @@ test("console creates, lists, and revokes admin API keys; plaintext is returned 
     assert.equal(made1.origin, h.origin);
     assert.equal(made1.host, new URL(h.origin).hostname);
 
-    // Create without expiry (never expires)
+    // Create without expiry (never expires), default least-privilege scopes = ["read"]
     const res2 = await aliceAdmin("POST", "/v1/admin/keys", { name: "CI Script" });
     assert.equal(res2.status, 201);
     const made2 = (await res2.json()) as any;
     assert.equal(made2.expires_at, null);
+    assert.deepEqual(made2.scopes, ["read"]);
 
     // Listing omits key and key_hash
     const listed = (await (await aliceAdmin("GET", "/v1/admin/keys")).json()) as { keys: Record<string, unknown>[] };
@@ -55,11 +57,11 @@ test("console creates, lists, and revokes admin API keys; plaintext is returned 
     const rev2 = await aliceAdmin("POST", `/v1/admin/keys/${made1.id}/revoke`);
     assert.equal(rev2.status, 200);
 
-    // Audit entries recorded
+    // Audit entries recorded (including granted scopes; idempotent revoke does not duplicate audit)
     const audit = (await (await aliceAdmin("GET", "/v1/admin/audit")).json()) as { audit: { actor: string; action: string; target: string; detail: string }[] };
-    assert.ok(audit.audit.some((e) => e.action === "key.create" && e.target === "Ops CLI" && e.detail === `${made1.prefix} · days=30`));
-    assert.ok(audit.audit.some((e) => e.action === "key.create" && e.target === "CI Script" && e.detail === `${made2.prefix} · never`));
-    assert.ok(audit.audit.some((e) => e.action === "key.revoke" && e.target === "Ops CLI" && e.detail === made1.prefix));
+    assert.ok(audit.audit.some((e) => e.action === "key.create" && e.target === "Ops CLI" && e.detail === `${made1.prefix} · days=30 · scopes=read`));
+    assert.ok(audit.audit.some((e) => e.action === "key.create" && e.target === "CI Script" && e.detail === `${made2.prefix} · never · scopes=read`));
+    assert.equal(audit.audit.filter((e) => e.action === "key.revoke" && e.target === "Ops CLI" && e.detail === made1.prefix).length, 1);
   } finally {
     await h.close();
   }
@@ -72,7 +74,7 @@ test("admin API key works on PUBLIC_ORIGIN across all admin endpoints, enforces 
     const bobTokens = await h.login("bob");
     const aliceAdmin = h.as(aliceTokens, "admin");
 
-    const made = (await (await aliceAdmin("POST", "/v1/admin/keys", { name: "Automation", days: 7 })).json()) as { id: string; key: string; prefix: string };
+    const made = (await (await aliceAdmin("POST", "/v1/admin/keys", { name: "Automation", days: 7, scopes: ["*"] })).json()) as { id: string; key: string; prefix: string; scopes: string[] };
     const call = (method: string, path: string, body?: unknown) =>
       h.fetch(path, {
         method,
@@ -88,7 +90,7 @@ test("admin API key works on PUBLIC_ORIGIN across all admin endpoints, enforces 
     assert.equal(meRes.status, 200);
     assert.deepEqual(await meRes.json(), {
       email: "alice@example.test",
-      key: { id: made.id, name: "Automation", prefix: made.prefix },
+      key: { id: made.id, name: "Automation", prefix: made.prefix, scopes: ["*"] },
     });
 
     // Key management endpoints are forbidden (403) for API keys
@@ -194,6 +196,179 @@ test("admin API key works across guest-forwarded origin alongside ADMIN_TOKEN", 
 
     // Legacy ADMIN_TOKEN still works
     assert.equal((await h.fetch("/v1/admin/workspaces/list", { method: "POST", headers: { authorization: `Bearer ${h.adminToken}` } })).status, 200);
+  } finally {
+    await h.close();
+  }
+});
+
+test("admin API workspace provision-keys manage keys for workspaces the actor owns or admins and refuse others with 403", async () => {
+  const h = await harness();
+  try {
+    const aliceTokens = await h.login("alice");
+    const bobTokens = await h.login("bob");
+    const aliceAdmin = h.as(aliceTokens, "admin");
+    const bob = h.as(bobTokens);
+
+    const adminKey = (await (await aliceAdmin("POST", "/v1/admin/keys", { name: "Provision Bot", days: 7, scopes: ["workspaces:provision", "read"] })).json()) as { id: string; key: string; prefix: string };
+    const call = (method: string, path: string, body?: unknown) =>
+      h.fetch(path, {
+        method,
+        headers: {
+          authorization: `Bearer ${adminKey.key}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+    const withProvisionKey = (bearer: string, method: string, path: string, body?: unknown) =>
+      h.fetch(path, {
+        method,
+        headers: {
+          authorization: `Bearer ${bearer}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+
+    // 1. Enterprise workspace where alice (the admin key's owner) is an owner
+    const ownedRes = await call("POST", "/v1/admin/workspaces", {
+      name: "Acme Fleet",
+      owners: ["alice@example.test", "lin@example.com"],
+      members: 30,
+      stations: 64,
+    });
+    assert.equal(ownedRes.status, 200);
+    const ownedWs = ((await ownedRes.json()) as { id: string }).id;
+    const ownedPath = `/v1/admin/workspaces/${ownedWs}/provision-keys`;
+
+    // Initially empty
+    const emptyRes = await call("GET", ownedPath);
+    assert.equal(emptyRes.status, 200);
+    assert.deepEqual(await emptyRes.json(), { keys: [] });
+
+    // Validation errors: invalid name / days -> 400
+    for (const badBody of [{}, { name: "" }, { name: "   " }, { name: 7 }, { name: "x".repeat(81) }]) {
+      const bad = await call("POST", ownedPath, badBody);
+      assert.equal(bad.status, 400, JSON.stringify(badBody));
+      assert.deepEqual(await bad.json(), { error: "invalid_name" }, JSON.stringify(badBody));
+    }
+    for (const badDays of [0, -1, 3651, 1.5, "7"]) {
+      const bad = await call("POST", ownedPath, { name: "bad", days: badDays });
+      assert.equal(bad.status, 400, String(badDays));
+      assert.deepEqual(await bad.json(), { error: "invalid_days" }, String(badDays));
+    }
+
+    // Create provision key with expiry
+    const createdRes = await call("POST", ownedPath, { name: "  Elastic   Group ", days: 30 });
+    assert.equal(createdRes.status, 200);
+    const created = (await createdRes.json()) as any;
+    assert.match(created.id, /^pk_[0-9A-Z]{26}$/);
+    assert.equal(created.workspace, ownedWs);
+    assert.equal(created.name, "Elastic Group");
+    assert.match(created.key, /^sfpk_[A-Za-z0-9_-]{43}$/);
+    assert.equal(created.prefix, created.key.slice(0, 13));
+    assert.equal(created.created_by, aliceTokens.subject);
+    assert.equal(created.expires_at - created.created_at, 30 * 86_400);
+    assert.deepEqual([created.last_used_at, created.revoked_at], [null, null]);
+
+    // Listed via GET without plaintext key or hash
+    const listRes = await call("GET", ownedPath);
+    assert.equal(listRes.status, 200);
+    const listed = (await listRes.json()) as { keys: Record<string, unknown>[] };
+    assert.equal(listed.keys.length, 1);
+    assert.equal(listed.keys[0]!.id, created.id);
+    assert.equal(listed.keys[0]!.prefix, created.prefix);
+    assert.equal("key" in listed.keys[0]!, false);
+    assert.equal("key_hash" in listed.keys[0]!, false);
+
+    // Issued sfpk_ passes /v1/provision/verify and mints an enrollment via /v1/provision/enrollments
+    const verifyOk = await withProvisionKey(created.key, "GET", "/v1/provision/verify");
+    assert.equal(verifyOk.status, 200);
+    assert.deepEqual(await verifyOk.json(), {
+      key_id: created.id,
+      name: "Elastic Group",
+      prefix: created.prefix,
+      workspace: ownedWs,
+      workspace_name: "Acme Fleet",
+      expires_at: created.expires_at,
+    });
+    const enrollOk = await withProvisionKey(created.key, "POST", "/v1/provision/enrollments", { name: "node-01" });
+    assert.equal(enrollOk.status, 200);
+    const enrolled = (await enrollOk.json()) as { workspace: string; token: string };
+    assert.equal(enrolled.workspace, ownedWs);
+    assert.equal(typeof enrolled.token, "string");
+
+    // Revoke via admin API immediately invalidates sfpk_ (and is idempotent)
+    const revRes = await call("POST", `${ownedPath}/${created.id}/revoke`);
+    assert.equal(revRes.status, 200);
+    assert.deepEqual(await revRes.json(), { id: created.id, name: "Elastic Group", prefix: created.prefix, ok: true });
+    assert.equal((await withProvisionKey(created.key, "GET", "/v1/provision/verify")).status, 401);
+    assert.equal((await withProvisionKey(created.key, "POST", "/v1/provision/enrollments", { name: "node-02" })).status, 401);
+    assert.equal((await call("POST", `${ownedPath}/${created.id}/revoke`)).status, 200);
+    assert.equal((await call("POST", `${ownedPath}/pk_missing/revoke`)).status, 404);
+
+    // 2. Enterprise workspace where alice is NOT a member: GET / POST / revoke all return 403
+    const otherRes = await call("POST", "/v1/admin/workspaces", {
+      name: "Other Customer",
+      owners: ["bob@example.test"],
+      members: 20,
+      stations: 64,
+    });
+    assert.equal(otherRes.status, 200);
+    const otherWs = ((await otherRes.json()) as { id: string }).id;
+    const bobsKey = (await (await bob("POST", `/v1/workspaces/${otherWs}/provision-keys`, { name: "Customer Key" })).json()) as { id: string; key: string };
+    const otherPath = `/v1/admin/workspaces/${otherWs}/provision-keys`;
+
+    for (const [method, path, body] of [
+      ["GET", otherPath, undefined],
+      ["POST", otherPath, { name: "Unauthorized" }],
+      ["POST", `${otherPath}/${bobsKey.id}/revoke`, undefined],
+    ] as const) {
+      const deniedRes = await call(method, path, body);
+      assert.equal(deniedRes.status, 403, `non-member ${method} ${path}`);
+      assert.deepEqual(await deniedRes.json(), { error: "forbidden" }, `non-member ${method} ${path}`);
+    }
+    // Cross-workspace revoke attempt on ownedWs with otherWs's key id -> 404
+    assert.equal((await call("POST", `${ownedPath}/${bobsKey.id}/revoke`)).status, 404);
+    // Customer's own key was unaffected
+    assert.equal((await withProvisionKey(bobsKey.key, "GET", "/v1/provision/verify")).status, 200);
+
+    // 3. Workspace where alice is only a plain member: GET / POST / revoke all return 403
+    assert.equal((await bob("POST", `/v1/workspaces/${otherWs}/members`, { role: "member", emails: ["alice@example.test"] })).status, 200);
+    for (const [method, path, body] of [
+      ["GET", otherPath, undefined],
+      ["POST", otherPath, { name: "Member Attempt" }],
+      ["POST", `${otherPath}/${bobsKey.id}/revoke`, undefined],
+    ] as const) {
+      const deniedRes = await call(method, path, body);
+      assert.equal(deniedRes.status, 403, `plain member ${method} ${path}`);
+      assert.deepEqual(await deniedRes.json(), { error: "forbidden" }, `plain member ${method} ${path}`);
+    }
+
+    // 4. Promoted to workspace admin -> allowed; demoted back -> issued sfpk_ stops working via #provisionKey
+    assert.equal((await bob("PATCH", `/v1/workspaces/${otherWs}/members/${aliceTokens.subject}`, { role: "admin" })).status, 200);
+    const adminIssuedRes = await call("POST", otherPath, { name: "Admin Managed" });
+    assert.equal(adminIssuedRes.status, 200);
+    const adminIssued = (await adminIssuedRes.json()) as { id: string; key: string; prefix: string; expires_at: number | null };
+    assert.equal(adminIssued.expires_at, null);
+    assert.equal((await withProvisionKey(adminIssued.key, "GET", "/v1/provision/verify")).status, 200);
+    assert.equal((await bob("PATCH", `/v1/workspaces/${otherWs}/members/${aliceTokens.subject}`, { role: "member" })).status, 200);
+    assert.equal((await withProvisionKey(adminIssued.key, "GET", "/v1/provision/verify")).status, 401);
+
+    // 5. Non-existent workspace -> 404
+    const missingPath = "/v1/admin/workspaces/01NONEXISTENTWORKSPACE0000/provision-keys";
+    assert.equal((await call("GET", missingPath)).status, 404);
+    assert.equal((await call("POST", missingPath, { name: "x" })).status, 404);
+    assert.equal((await call("POST", `${missingPath}/${created.id}/revoke`)).status, 404);
+
+    // 6. Audit entries recorded with key actor and workspace name; refused requests are not audited
+    const auditRes = await call("GET", "/v1/admin/audit");
+    assert.equal(auditRes.status, 200);
+    const audit = ((await auditRes.json()) as { audit: { actor: string; action: string; target: string; detail: string }[] }).audit;
+    const expectedActor = "alice@example.test (key:Provision Bot)";
+    assert.ok(audit.some((e) => e.actor === expectedActor && e.action === "workspace.provision_key_create" && e.target === "Acme Fleet" && e.detail === `${created.prefix} · ${created.id} · days=30 · Elastic Group`));
+    assert.ok(audit.some((e) => e.actor === expectedActor && e.action === "workspace.provision_key_revoke" && e.target === "Acme Fleet" && e.detail === `${created.prefix} · ${created.id} · Elastic Group`));
+    assert.ok(audit.some((e) => e.actor === expectedActor && e.action === "workspace.provision_key_create" && e.target === "Other Customer" && e.detail === `${adminIssued.prefix} · ${adminIssued.id} · never · Admin Managed`));
+    assert.equal(audit.some((e) => e.detail.includes("Unauthorized") || e.detail.includes("Member Attempt")), false);
   } finally {
     await h.close();
   }

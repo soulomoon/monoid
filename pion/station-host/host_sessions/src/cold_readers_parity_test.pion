@@ -1,0 +1,258 @@
+// End-to-end parity tests for `station/test/cold-readers.test.ts` against production:
+// - `builders_search::tail_read` (backed by `readops_local::tail_read`)
+// - `builders_usage::{read_from, claude_files}`
+// - `builders_core::ShellClient` zstd.compress / zstd.unpack (same libstillfail_shell zstd engine)
+
+import "base_codec"
+import "builders_core"
+import "builders_search"
+import "builders_usage"
+import "host_native"
+import "locate"
+import "station_sys"
+
+fn cr_tmp(tag : String) -> String {
+  let base = station_sys::tmpdir() + "/sf-cr-" + tag + "-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(base), "mkdir_p " + base)
+  station_sys::realpath(base).unwrap_or(base)
+}
+
+fn cr_rm_tree(path : String) -> Unit {
+  match station_sys::read_dir(path) {
+    Some(entries) => {
+      for name in entries {
+        let child = path + "/" + name
+        match station_sys::lstat_raw(child) {
+          Some(raw) if raw.starts_with("dir|") => cr_rm_tree(child)
+          Some(_) => debug_assert(station_sys::unlink(child), "unlink failed: " + child)
+          None => ()
+        }
+      }
+      debug_assert(station_sys::rmdir(path), "rmdir failed: " + path)
+    }
+    None => {
+      if station_sys::lstat_raw(path).is_some() {
+        debug_assert(station_sys::unlink(path), "unlink failed: " + path)
+      }
+    }
+  }
+}
+
+fn cr_rm(path : String) -> Unit {
+  cr_rm_tree(path)
+  debug_assert(station_sys::lstat_raw(path).is_none(), "cleanup failed: " + path)
+}
+
+fn cr_write(path : String, content : String) -> Unit {
+  debug_assert(station_sys::write_file_atomic(path, content.to_bytes()), "write failed: " + path)
+}
+
+fn cr_pack_zst(client : builders_core::ShellClient, path : String) -> Unit {
+  let plain = match station_sys::read_file_strict(path) {
+    Ok(b) => b
+    Err(_) => panic("read_file_strict failed: " + path)
+  }
+  let zst = match client.shell_call_wait("zstd.compress", base_codec::json_obj([]), Some(plain)) {
+    Ok((_, Some(b))) => b
+    Ok((_, None)) => panic("zstd.compress returned no bytes")
+    Err(e) => panic("zstd.compress failed: " + e.message)
+  }
+  debug_assert(station_sys::write_file_atomic(path + ".zst", zst), "write .zst failed")
+  debug_assert(station_sys::unlink(path), "unlink plain failed: " + path)
+  debug_assert(station_sys::lstat_raw(path).is_none(), "original removed after pack")
+  debug_assert(station_sys::lstat_raw(path + ".zst").is_some(), ".zst created")
+}
+
+fn cr_restore_zst(client : builders_core::ShellClient, path : String) -> Unit {
+  let zst = match station_sys::read_file_strict(path + ".zst") {
+    Ok(b) => b
+    Err(_) => panic("read_file_strict .zst failed: " + path)
+  }
+  let plain = match client.shell_call_wait("zstd.unpack", base_codec::json_obj([("most", base_codec::json_int(1048576))]), Some(zst)) {
+    Ok((_, Some(b))) => b
+    Ok((_, None)) => panic("zstd.unpack returned no bytes")
+    Err(e) => panic("zstd.unpack failed: " + e.message)
+  }
+  debug_assert(station_sys::write_file_atomic(path, plain), "write restored failed")
+  debug_assert(station_sys::unlink(path + ".zst"), "unlink .zst failed")
+  debug_assert(station_sys::lstat_raw(path).is_some() && station_sys::lstat_raw(path + ".zst").is_none(), "restored .jsonl and removed .zst")
+}
+
+fn cr_user_line(text : String) -> String {
+  "{\"type\":\"user\",\"message\":{\"content\":\"" + text + "\"}}\n"
+}
+
+fn cr_entry_texts(res : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(res, "entries") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs {
+        match base_codec::json_get(x, "text") {
+          Some(base_codec::Json::Str(s)) => out.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => panic("missing entries array in tail_read result: " + base_codec::json_stringify(res))
+  }
+  out
+}
+
+fn cr_state_count(res : base_codec::Json) -> Int {
+  match base_codec::json_get(res, "state") {
+    Some(st) => match base_codec::json_get(st, "count") {
+      Some(base_codec::Json::Num(n, _)) => n.to_int()
+      _ => panic("missing state.count")
+    }
+    None => panic("missing state in tail_read result")
+  }
+}
+
+test "parity(cold-readers): compressed .jsonl.zst transcript stays discoverable and continues tailing after restore" {
+  let home = cr_tmp("tail")
+  let proj_x = home + "/projects/x"
+  debug_assert(station_sys::mkdir_p(proj_x), "mkdir projects/x")
+  let path = proj_x + "/archive-test.jsonl"
+  cr_write(path, cr_user_line("before"))
+
+  debug_assert(host_native::acquire_shell(home), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  cr_pack_zst(client, path)
+
+  // Compressed transcript remains discoverable by logical path.
+  let found = builders_usage::claude_files(client, "/", proj_x, Some("archive-test"))
+  debug_assert(found.length() == 1 && found[0].0 == path && !found[0].1, "compressed transcript discoverable")
+
+  // First tail_read reads "before" from .jsonl.zst; second read returns empty.
+  let r1 = match builders_search::tail_read(client, "claude", base_codec::json_obj([("path", base_codec::json_str(path))])) {
+    Ok(v) => v
+    Err(e) => { host_native::release_shell(); cr_rm(home); panic("tail_read 1 failed: " + e) }
+  }
+  let t1 = cr_entry_texts(r1)
+  debug_assert(t1.length() == 1 && t1[0] == "before", "tail_read 1 expected ['before'], got " + t1.length().to_string())
+  debug_assert(cr_state_count(r1) == 1, "tail_read 1 count == 1")
+  let st1 = match base_codec::json_get(r1, "state") { Some(s) => s; None => panic("missing state 1") }
+
+  let r2 = match builders_search::tail_read(client, "claude", st1) {
+    Ok(v) => v
+    Err(e) => { host_native::release_shell(); cr_rm(home); panic("tail_read 2 failed: " + e) }
+  }
+  debug_assert(cr_entry_texts(r2).length() == 0, "second tail_read on unchanged .zst is empty")
+  let st2 = match base_codec::json_get(r2, "state") { Some(s) => s; None => panic("missing state 2") }
+
+  // Restore transcript and append "after"; tail_read continues seamlessly with only the new entry.
+  cr_restore_zst(client, path)
+  cr_write(path, cr_user_line("before") + cr_user_line("after"))
+
+  let r3 = match builders_search::tail_read(client, "claude", st2) {
+    Ok(v) => v
+    Err(e) => { host_native::release_shell(); cr_rm(home); panic("tail_read 3 failed: " + e) }
+  }
+  let t3 = cr_entry_texts(r3)
+  debug_assert(t3.length() == 1 && t3[0] == "after", "tail_read 3 expected ['after'], got " + t3.length().to_string())
+  debug_assert(cr_state_count(r3) == 2, "tail_read 3 count == 2")
+
+  host_native::release_shell()
+  cr_rm(home)
+}
+
+test "parity(cold-readers): compressed history keeps usage offsets and subagent discovery across pack and restore" {
+  let root = cr_tmp("usage")
+  let sub_dir = root + "/session/subagents"
+  debug_assert(station_sys::mkdir_p(sub_dir), "mkdir subagents")
+  let main_p = root + "/session.jsonl"
+  let sub_p = sub_dir + "/agent.jsonl"
+  cr_write(main_p, "first\nsecond\n")
+  cr_write(sub_p, "child\n")
+
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  cr_pack_zst(client, main_p)
+  cr_pack_zst(client, sub_p)
+
+  let read_parts = fn(p : String, off : Int64) -> Array[(String, Int64, Int64)] {
+    let out : Array[(String, Int64, Int64)] = []
+    match builders_usage::read_from(client, p, off, fn(part : builders_usage::Part) -> Result[Bool, String] {
+      out.push((part.bytes.to_string(), part.from, part.offset))
+      Ok(true)
+    }) {
+      Ok(_) => out
+      Err(e) => { host_native::release_shell(); cr_rm(root); panic("read_from failed: " + e) }
+    }
+  }
+
+  let p1 = read_parts(main_p, 6L)
+  debug_assert(p1.length() == 1 && p1[0].0 == "second\n" && p1[0].1 == 6L && p1[0].2 == 13L, "compressed read_from(6) returns second\\n at 6..13")
+  let p2 = read_parts(main_p, 13L)
+  debug_assert(p2.length() == 0, "compressed read_from(13) at EOF returns empty")
+
+  let files = builders_usage::claude_files(client, "/", root, Some("session"))
+  let mut has_main = false
+  let mut has_sub = false
+  for pair in files {
+    if pair.0 == main_p && !pair.1 { has_main = true }
+    if pair.0 == sub_p && pair.1 { has_sub = true }
+  }
+  debug_assert(has_main && has_sub, "claude_files discovers compressed main and subagent")
+
+  cr_restore_zst(client, main_p)
+  cr_write(main_p, "first\nsecond\nthird\n")
+  let p3 = read_parts(main_p, 13L)
+  debug_assert(p3.length() == 1 && p3[0].0 == "third\n" && p3[0].1 == 13L && p3[0].2 == 19L, "restored read_from(13) returns third\\n at 13..19")
+
+  host_native::release_shell()
+  cr_rm(root)
+}
+
+test "parity(cold-readers): locate::Finder discovers home/projects/* compressed transcript and multi-frame seekable zstd.segments reads via tail_read and read_from" {
+  let home = cr_tmp("finder-seg")
+  let proj_x = home + "/projects/x"
+  debug_assert(station_sys::mkdir_p(proj_x), "mkdir projects/x")
+  let path = proj_x + "/archive-test.jsonl"
+  let content = cr_user_line("seg-one") + cr_user_line("seg-two")
+  cr_write(path, content)
+
+  debug_assert(host_native::acquire_shell(home), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  // Pack into real multi-frame seekable .jsonl.zst via `zstd.segments` (same engine as `packed`).
+  let seg_args = base_codec::json_obj([
+    ("path", base_codec::json_str(path)),
+    ("out", base_codec::json_str(path + ".zst")),
+    ("unzstd", base_codec::json_bool(false)),
+    ("segment", base_codec::json_int(32)),
+  ])
+  match client.shell_call_wait("zstd.segments", seg_args, None) {
+    Ok(_) => ()
+    Err(e) => { host_native::release_shell(); cr_rm(home); panic("zstd.segments failed: " + e.message) }
+  }
+  debug_assert(station_sys::unlink(path), "unlink plain after zstd.segments")
+  debug_assert(station_sys::lstat_raw(path + ".zst").is_some(), ".zst exists")
+
+  // Verify `locate::Finder::transcript_path` discovers the compressed transcript under `home/projects/*`.
+  let finder = locate::Finder::new(client, "/")
+  let found = finder.transcript_path("claude", home + "/data", [home], "archive-test", [], true)
+  debug_assert(found == Some(path), "Finder::transcript_path discovered compressed transcript")
+
+  // Verify `builders_search::tail_read` reads both entries from the multi-frame seekable .jsonl.zst.
+  let r1 = match builders_search::tail_read(client, "claude", base_codec::json_obj([("path", base_codec::json_str(path))])) {
+    Ok(v) => v
+    Err(e) => { host_native::release_shell(); cr_rm(home); panic("tail_read seg: " + e) }
+  }
+  let texts = cr_entry_texts(r1)
+  debug_assert(texts.length() == 2 && texts[0] == "seg-one" && texts[1] == "seg-two", "tail_read multi-frame seekable zst")
+
+  // Verify `builders_usage::read_from` seeks into the second line offset of the multi-frame seekable .jsonl.zst.
+  let off1 = cr_user_line("seg-one").length().to_int64()
+  let mut got = ""
+  match builders_usage::read_from(client, path, off1, fn(part : builders_usage::Part) -> Result[Bool, String] {
+    got = got + part.bytes.to_string()
+    Ok(true)
+  }) {
+    Ok(_) => ()
+    Err(e) => { host_native::release_shell(); cr_rm(home); panic("read_from seg: " + e) }
+  }
+  debug_assert(got == cr_user_line("seg-two"), "read_from seeks accurately in multi-frame zstd.segments")
+
+  host_native::release_shell()
+  cr_rm(home)
+}

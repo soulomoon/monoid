@@ -1,0 +1,678 @@
+import "base_codec"
+import "js_json"
+import "sql_db"
+import "station_sys"
+
+fn age_test_tmp(prefix : String) -> String {
+  let base = station_sys::tmpdir()
+  let d = base + "/" + prefix + "-" + clock_monotonic_us().to_string() + "-" + station_sys::random_hex(4).unwrap_or("0000")
+  let _ = station_sys::mkdir_p(d)
+  d
+}
+
+fn age_test_rm(dir : String) -> Unit {
+  match station_sys::read_dir(dir) {
+    Some(names) => {
+      for name in names {
+        let p = dir + "/" + name
+        if !station_sys::unlink(p) {
+          age_test_rm(p)
+        }
+      }
+    }
+    None => ()
+  }
+  let _ = station_sys::rmdir(dir)
+}
+
+fn age_mem_db() -> sql_db::Db {
+  match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+}
+
+fn age_u16_cmp(a : Array[Int], b : Array[Int]) -> Int {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<n {
+    if a[i] < b[i] { return -1 }
+    if a[i] > b[i] { return 1 }
+  }
+  if a.length() < b.length() { -1 } else if a.length() > b.length() { 1 } else { 0 }
+}
+
+fn age_tx(db : sql_db::Db, body : (sql_db::Db) -> Unit) -> Unit {
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    body(t)
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+}
+
+fn age_test_schema(db : sql_db::Db) -> Unit {
+  match db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)") { Ok(_) => (); Err(e) => panic(e.message) }
+  match db.exec("CREATE TABLE IF NOT EXISTS stats_index (key TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, rev INTEGER NOT NULL, json TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0)") { Ok(_) => (); Err(e) => panic(e.message) }
+}
+
+fn age_test_finish(db : sql_db::Db, lim : Int = 3) -> Unit {
+  let mut steps = 0
+  while true {
+    let (_, done) = match stats_age_step(db, limit=lim) { Ok(v) => v; Err(e) => panic(e) }
+    if done { break }
+    steps = steps + 1
+    debug_assert(steps < 2000, "age_test_finish exceeded 2000 steps")
+  }
+}
+
+fn age_test_relevant(json : String, from_day : String) -> String {
+  match js_json::parse(json) {
+    Ok(js_json::JValue::Obj(pairs)) => {
+      let mut found : Option[js_json::JValue] = None
+      for pair in pairs {
+        if is_day_key_u16(pair.0) { found = Some(pair.1) }
+      }
+      match found {
+        None => "keep"
+        Some(js_json::JValue::Str(units)) => {
+          let fu = js_json::utf16_units(from_day)
+          if age_u16_cmp(units, fu) >= 0 { "drop" } else { "keep" }
+        }
+        Some(js_json::JValue::Null) => "keep"
+        Some(js_json::JValue::Bool(_)) => "keep"
+        Some(js_json::JValue::Num(_)) => "keep"
+        Some(js_json::JValue::Arr(xs)) => {
+          if xs.length() == 1 {
+            match xs[0] {
+              js_json::JValue::Str(u) => if age_u16_cmp(u, js_json::utf16_units(from_day)) >= 0 { "drop" } else { "keep" }
+              _ => "keep"
+            }
+          } else { "keep" }
+        }
+        Some(js_json::JValue::Obj(_)) => "error"
+      }
+    }
+    Ok(js_json::JValue::Null) => "error"
+    Ok(_) => "keep"
+    Err(_) => "error"
+  }
+}
+
+fn age_test_hex_str(hex : String) -> String {
+  match base_codec::hex_decode(hex) { Some(b) => b.to_string(); None => "" }
+}
+
+fn age_test_dropped(db : sql_db::Db) -> Array[String] {
+  let cands = match stats_age_candidates(db, "2026-11-01") { Ok(v) => v; Err(e) => panic(e) }
+  let out : Array[String] = []
+  for c in cands {
+    if age_test_relevant(c.2, "2026-11-01") != "keep" {
+      out.push(age_test_hex_str(c.1))
+    }
+  }
+  out
+}
+
+fn age_test_renumber(db : sql_db::Db) -> Unit {
+  let trigs = match db.all("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'stats_index'", []) { Ok(v) => v; Err(e) => panic(e.message) }
+  for r in trigs {
+    let name = match sql_db::row_val(r, "name") { Str(s) => s; _ => "" }
+    match db.exec("DROP TRIGGER \"" + name + "\"") { Ok(_) => (); Err(e) => panic(e.message) }
+  }
+  match db.exec("UPDATE stats_index SET rowid = -rowid; UPDATE stats_index SET rowid = -rowid / 10") { Ok(_) => (); Err(e) => panic(e.message) }
+  for r in trigs {
+    let sql = match sql_db::row_val(r, "sql") { Str(s) => s; _ => "" }
+    match db.exec(sql) { Ok(_) => (); Err(e) => panic(e.message) }
+  }
+}
+
+fn u16_json_day_escape(prefix : String, unit : Int) -> String {
+  let hex_digits = "0123456789abcdef"
+  let b = Bytes::new(4)
+  b[0] = hex_digits.code_unit_at((unit >> 12) & 0xF).to_byte()
+  b[1] = hex_digits.code_unit_at((unit >> 8) & 0xF).to_byte()
+  b[2] = hex_digits.code_unit_at((unit >> 4) & 0xF).to_byte()
+  b[3] = hex_digits.code_unit_at(unit & 0xF).to_byte()
+  "{\"day\":\"" + prefix + "\\u" + b.to_string() + "\"}"
+}
+
+test "comma-stats-age: age index omits only rows predicate cannot drop or fail on, uses index plan, and handles 64-bit rowids" {
+  let db = age_mem_db()
+  age_test_schema(db)
+  let old_jsons : Array[String] = []
+  for i in 0..<300 {
+    let d = (i % 31) + 1
+    let ds = if d < 10 { "0" + d.to_string() } else { d.to_string() }
+    old_jsons.push("{\"day\":\"2026-10-" + ds + "\",\"session\":\"" + i.to_string() + "\"}")
+  }
+  let cases : Array[String] = [
+    "{}", "null", "not JSON", "42", "\"word\"",
+    "{\"day\":\"2026-11-01\"}", "{\"day\":\"2026-11-01\\u0000tail\"}", "{\"day\":\"2026-11-0\"}",
+    "{\"day\":\"2026-10-01\",\"day\":\"2026-12-01\"}", "{\"day\\u0000ignored\":\"2026-12-01\",\"day\":\"2026-01-01\"}",
+    "{\"day\":\"\\ud800\"}", "{\"day\":\"2026-11-0\\udc00\"}", "{\"day\":[\"2026-12-01\"]}",
+    "{\"day\":{\"toString\":0}}", "{\"day\":null}", "{\"day\":false}",
+  ]
+  let units : Array[Int] = [0, 1, 32, 43, 44, 45, 46, 47, 48, 49, 53, 57, 58, 127, 0xd800, 0xdc00, 0xffff]
+  let prefixes : Array[String] = ["", "2026-11-0", "+010000-0", "-000001-0", "9999-12-3"]
+  let mut rng : Int64 = 137L
+  for _ in 0..<300 {
+    rng = (rng * 1664525L + 1013904223L) & 0xFFFFFFFFL
+    let pref = prefixes[(rng % prefixes.length().to_int64()).to_int()]
+    rng = (rng * 1664525L + 1013904223L) & 0xFFFFFFFFL
+    let u = units[(rng % units.length().to_int64()).to_int()]
+    cases.push(u16_json_day_escape(pref, u))
+  }
+  let all_jsons : Array[String] = []
+  for j in old_jsons { all_jsons.push(j) }
+  for j in cases { all_jsons.push(j) }
+  age_tx(db, fn(t : sql_db::Db) -> Unit {
+    for i in 0..<all_jsons.length() {
+      let key = "k\u{0}" + i.to_string()
+      let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json, removed) VALUES (?1, 'stillfail', 'usage', ?2, ?3, 0)", [base_codec::json_str(key), base_codec::json_int(i + 1), base_codec::json_str(all_jsons[i])])
+    }
+    let _ = t.run("INSERT INTO stats_index (rowid, key, source, kind, rev, json) VALUES (?1, ?2, 'stillfail', 'usage', 1000, ?3)", [sql_db::int64_to_json(9223372036854775000L), base_codec::json_str("huge-rowid"), base_codec::json_str("{\"day\":\"2026-12-01\"}")])
+  })
+  match install_stats_age(db) { Ok(_) => (); Err(e) => panic(e) }
+  age_test_finish(db, lim=3)
+  debug_assert(match stats_age_ready(db, max_dirty=Some(0)) { Ok(v) => v; Err(e) => panic(e) }, "stats_age_ready should be true")
+  let all_rows = match db.all("SELECT lower(hex(CAST(key AS BLOB))) AS k, json FROM stats_index WHERE removed = 0 ORDER BY rowid", []) { Ok(v) => v; Err(e) => panic(e.message) }
+  for from_day in ["-000001-01", "0000-01-01", "2026-11-01", "9999-12-31", "+010000-01"] {
+    let expected : Array[String] = []
+    for r in all_rows {
+      let k = match sql_db::row_val(r, "k") { Str(s) => s; _ => "" }
+      let j = match sql_db::row_val(r, "json") { Str(s) => s; _ => "" }
+      let rel = age_test_relevant(j, from_day)
+      if rel != "keep" { expected.push(k + ":" + rel) }
+    }
+    let cands = match stats_age_candidates(db, from_day) { Ok(v) => v; Err(e) => panic(e) }
+    let actual : Array[String] = []
+    for c in cands {
+      let rel = age_test_relevant(c.2, from_day)
+      if rel != "keep" { actual.push(c.1 + ":" + rel) }
+    }
+    debug_assert(actual.length() == expected.length(), "candidate length mismatch for " + from_day)
+    for idx in 0..<expected.length() {
+      debug_assert(actual[idx] == expected[idx], "candidate mismatch at " + idx.to_string() + " for " + from_day)
+    }
+  }
+  let selected = match stats_age_candidates(db, "2026-11-01") { Ok(v) => v; Err(e) => panic(e) }
+  let old_hexes : Map[String, Bool] = Map::new()
+  for i in 0..<300 { old_hexes.set(bytes_hex_lower(("k\u{0}" + i.to_string()).to_bytes()), true) }
+  for row in selected {
+    debug_assert(!old_hexes.contains(row.1), "old rows need not be read on each build")
+  }
+  let plan = match db.all("EXPLAIN QUERY PLAN " + STATS_AGE_CANDIDATES, [base_codec::json_str(stats_age_day_key("2026-11-01"))]) { Ok(v) => v; Err(e) => panic(e.message) }
+  let mut uses_age_idx = false
+  let mut scans_stats = false
+  for r in plan {
+    let det = match sql_db::row_val(r, "detail") { Str(s) => s; _ => "" }
+    if det.contains("comma_stats_age_day") { uses_age_idx = true }
+    if det.contains("SCAN s") || det.contains("SCAN stats_index") { scans_stats = true }
+  }
+  debug_assert(uses_age_idx, "plan must use comma_stats_age_day")
+  debug_assert(!scans_stats, "plan must not SCAN stats_index")
+  db.close()
+}
+
+test "comma-stats-age: candidates retain rowid order and whole keys across dirty, removed, stale, and huge rowids" {
+  let db = age_mem_db()
+  age_test_schema(db)
+  age_tx(db, fn(t : sql_db::Db) -> Unit {
+    let put = fn(rid : Int64, k : String, j : String, rem : Int) -> Unit {
+      let _ = t.run("INSERT INTO stats_index (rowid, key, source, kind, rev, json, removed) VALUES (?1, ?2, 'stillfail', 'usage', 1, ?3, ?4)", [sql_db::int64_to_json(rid), base_codec::json_str(k), base_codec::json_str(j), base_codec::json_int(rem)])
+    }
+    put(-10L, "old", "{\"day\":\"2026-01-01\"}", 0)
+    put(2L, "recent\u{0}whole", "{\"day\":\"2026-11-01\"}", 0)
+    put(10L, "malformed", "not JSON", 0)
+    put(20L, "removed", "{\"day\":\"2026-12-01\"}", 1)
+    put(30L, "dirty", "{\"day\":\"2026-01-01\"}", 0)
+    put(31L, "stale", "{\"day\":\"2026-12-01\"}", 0)
+    put(9223372036854775000L, "large-rowid", "{\"day\":\"2026-12-01\"}", 0)
+  })
+  match install_stats_age(db) { Ok(_) => (); Err(e) => panic(e) }
+  age_test_finish(db, lim=3)
+  let _ = db.run("UPDATE stats_index SET json = ?1 WHERE key = 'dirty'", [base_codec::json_str("{\"day\":\"2026-12-01\"}")])
+  let _ = db.exec("UPDATE comma_stats_age SET generation = 0 WHERE id = 31")
+  let _ = db.exec("INSERT INTO comma_stats_age (id, generation, kind, day) SELECT 999, generation, 0, '' FROM comma_stats_age_progress WHERE id = 1")
+  let rows = match db.all(STATS_AGE_CANDIDATES, [base_codec::json_str(stats_age_day_key("2026-11-01"))]) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(rows.length() == 4, "expected 4 candidate rows")
+  debug_assert(age_json_i64(sql_db::row_val(rows[0], "id")) == Some(2L), "row 0 id")
+  debug_assert(age_test_hex_str(match sql_db::row_val(rows[0], "k") { Str(s) => s; _ => "" }) == "recent\u{0}whole", "row 0 key")
+  debug_assert(age_json_i64(sql_db::row_val(rows[1], "id")) == Some(10L), "row 1 id")
+  debug_assert(age_test_hex_str(match sql_db::row_val(rows[1], "k") { Str(s) => s; _ => "" }) == "malformed", "row 1 key")
+  debug_assert(age_json_i64(sql_db::row_val(rows[2], "id")) == Some(30L), "row 2 id")
+  debug_assert(age_test_hex_str(match sql_db::row_val(rows[2], "k") { Str(s) => s; _ => "" }) == "dirty", "row 2 key")
+  debug_assert(age_json_i64(sql_db::row_val(rows[3], "id")) == Some(9223372036854775000L), "row 3 id")
+  debug_assert(age_test_hex_str(match sql_db::row_val(rows[3], "k") { Str(s) => s; _ => "" }) == "large-rowid", "row 3 key")
+  db.close()
+}
+
+test "comma-stats-age: bounded rebuild follows old writers, cleans REPLACE orphans, bounds oversized rows, and skips removed bodies" {
+  let dir = age_test_tmp("comma-stats-age")
+  let path = dir + "/stats.db"
+  let db = match sql_db::Db::create(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let older = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  age_test_schema(db)
+  age_tx(older, fn(t : sql_db::Db) -> Unit {
+    for i in 0..<10 {
+      let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES (?1, 'stillfail', 'usage', 1, '{\"day\":\"2026-01-01\"}')", [base_codec::json_str("old-" + i.to_string())])
+    }
+  })
+  match install_stats_age(db) { Ok(_) => (); Err(e) => panic(e) }
+  let (vis0, _) = match stats_age_step(db, limit=3) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(vis0 == 3, "vis0 == 3")
+  debug_assert(!(match stats_age_ready(db) { Ok(v) => v; Err(e) => panic(e) }), "not ready mid-rebuild")
+  let _ = older.run("UPDATE stats_index SET json = ?1 WHERE key = ?2", [base_codec::json_str("{\"day\":\"2026-12-01\"}"), base_codec::json_str("old-0")])
+  let _ = older.run("DELETE FROM stats_index WHERE key = ?1", [base_codec::json_str("old-1")])
+  let _ = older.run("INSERT OR REPLACE INTO stats_index (key, source, kind, rev, json) VALUES (?1, 'stillfail', 'usage', 2, ?2)", [base_codec::json_str("old-2"), base_codec::json_str("{\"day\":\"2026-12-01\"}")])
+  let _ = older.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES (?1, 'stillfail', 'usage', 1, '{\"day\":\"2026-01-01\"}') ON CONFLICT(key) DO NOTHING", [base_codec::json_str("old-3")])
+  let _ = older.tx_err(fn(t : sql_db::Db) -> Result[Unit, String] {
+    let _ = t.run("UPDATE stats_index SET json = '{\"day\":\"2026-12-01\"}' WHERE key = 'old-4'", [])
+    Err("rollback")
+  }, index_db_err)
+  age_test_finish(db, lim=3)
+  debug_assert(age_test_dropped(db) == ["old-0", "old-2"], "dropped after first batch")
+  let orphans1 = match db.first("SELECT COUNT(*) AS n FROM comma_stats_age a LEFT JOIN stats_index s ON s.rowid = a.id WHERE s.rowid IS NULL", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "n")).unwrap_or(-1L); _ => -1L }
+  debug_assert(orphans1 == 0L, "0 orphans 1")
+  let _ = older.run("UPDATE stats_index SET _rowid_ = 999, json = '{\"day\":\"2026-12-01\"}' WHERE key = 'old-5'", [])
+  debug_assert(!(match stats_age_ready(db, max_dirty=Some(0)) { Ok(v) => v; Err(e) => panic(e) }), "dirty after _rowid_ update")
+  age_test_finish(db, lim=3)
+  debug_assert(age_test_dropped(db) == ["old-0", "old-2", "old-5"], "dropped after _rowid_ update")
+  let _ = older.run("UPDATE OR IGNORE stats_index SET key = 'old-3' WHERE key = 'old-0'", [])
+  let still_old0 = match db.first("SELECT COUNT(*) AS n FROM comma_stats_age a JOIN stats_index s ON s.rowid = a.id WHERE s.key = 'old-0'", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "n")).unwrap_or(-1L); _ => -1L }
+  debug_assert(still_old0 == 1L, "old-0 kept after UPDATE OR IGNORE")
+  age_test_finish(db, lim=3)
+  debug_assert(age_test_dropped(db) == ["old-0", "old-2", "old-5"], "dropped after UPDATE OR IGNORE")
+  let _ = older.run("UPDATE OR REPLACE stats_index SET key = 'old-4' WHERE key = 'old-6'", [])
+  age_test_finish(db, lim=3)
+  debug_assert(age_test_dropped(db) == ["old-0", "old-2", "old-5"], "dropped after UPDATE OR REPLACE")
+  let orphans2 = match db.first("SELECT COUNT(*) AS n FROM comma_stats_age a LEFT JOIN stats_index s ON s.rowid = a.id WHERE s.rowid IS NULL", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "n")).unwrap_or(-1L); _ => -1L }
+  debug_assert(orphans2 == 0L, "0 orphans 2")
+  let _ = older.exec("PRAGMA recursive_triggers = ON")
+  let _ = older.run("UPDATE OR REPLACE stats_index SET key = 'old-7' WHERE key = 'old-8'", [])
+  let _ = older.run("INSERT OR REPLACE INTO stats_index (key, source, kind, rev, json) VALUES ('old-9', 'stillfail', 'usage', 3, '{\"day\":\"2026-12-01\"}')", [])
+  age_test_finish(db, lim=3)
+  debug_assert(age_test_dropped(db) == ["old-0", "old-2", "old-5", "old-9"], "dropped after recursive triggers ON")
+  let orphans3 = match db.first("SELECT COUNT(*) AS n FROM comma_stats_age a LEFT JOIN stats_index s ON s.rowid = a.id WHERE s.rowid IS NULL", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "n")).unwrap_or(-1L); _ => -1L }
+  debug_assert(orphans3 == 0L, "0 orphans 3")
+  older.close()
+  db.close()
+  age_test_rm(dir)
+
+  // Oversized batch bound
+  let db2 = age_mem_db()
+  age_test_schema(db2)
+  let pad_buf = Bytes::new(131072)
+  for i in 0..<131072 { pad_buf[i] = 120.to_byte() }
+  let pad = pad_buf.to_string()
+  age_tx(db2, fn(t : sql_db::Db) -> Unit {
+    for i in 0..<16 {
+      let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES (?1, 'stillfail', 'usage', 1, ?2)", [base_codec::json_str("big-" + i.to_string()), base_codec::json_str("{\"day\":\"2026-01-01\",\"data\":\"" + pad + "\"}")])
+    }
+    let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES ('no-day-big', 'stillfail', 'usage', 1, ?1)", [base_codec::json_str("{\"data\":\"" + pad + "\"}")])
+    let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES ('recent-big', 'stillfail', 'usage', 1, ?1)", [base_codec::json_str("{\"day\":\"2026-12-01\",\"data\":\"" + pad + "\"}")])
+  })
+  match install_stats_age(db2) { Ok(_) => (); Err(e) => panic(e) }
+  let (big_vis, big_done) = match stats_age_step(db2, limit=64) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(big_vis <= 3, "oversized batch must visit <= 3 rows")
+  debug_assert(!big_done, "oversized batch not done yet")
+  age_test_finish(db2, lim=64)
+  let big_cands = match stats_age_candidates(db2, "2026-11-01") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(big_cands.length() == 1 && age_test_hex_str(big_cands[0].1) == "recent-big", "only recent-big candidate")
+  db2.close()
+
+  // Removed row body skipped until restored
+  let db3 = age_mem_db()
+  age_test_schema(db3)
+  let _ = db3.run("INSERT INTO stats_index (key, source, kind, rev, json, removed) VALUES ('gone', 'stillfail', 'usage', 1, ?1, 1)", [base_codec::json_str("invalid tombstone " + pad)])
+  match install_stats_age(db3) { Ok(_) => (); Err(e) => panic(e) }
+  age_test_finish(db3, lim=3)
+  let gone_kind = match db3.first("SELECT kind FROM comma_stats_age", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "kind")).unwrap_or(-1L); _ => -1L }
+  debug_assert(gone_kind == STATS_AGE_OMIT.to_int64(), "removed row classified as OMIT without parsing body")
+  debug_assert((match stats_age_candidates(db3, "2026-11-01") { Ok(v) => v; Err(e) => panic(e) }).length() == 0, "no candidates while removed")
+  let _ = db3.run("UPDATE stats_index SET removed = 0 WHERE key = 'gone'", [])
+  let restored1 = match stats_age_candidates(db3, "2026-11-01") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(restored1.length() == 1 && age_test_hex_str(restored1[0].1) == "gone", "restored row immediately dirty candidate")
+  age_test_finish(db3, lim=3)
+  let gone_kind2 = match db3.first("SELECT kind FROM comma_stats_age", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "kind")).unwrap_or(-1L); _ => -1L }
+  debug_assert(gone_kind2 == STATS_AGE_OTHER.to_int64(), "restored invalid JSON classified as OTHER")
+  let restored2 = match stats_age_candidates(db3, "2026-11-01") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(restored2.length() == 1 && age_test_hex_str(restored2[0].1) == "gone", "restored row stays candidate")
+  db3.close()
+}
+
+test "comma-stats-age-fair: build finishes under concurrent old-writer bursts and bounded 1024-row burst" {
+  for changes in [1, 64, 65, 512] {
+    let dir = age_test_tmp("comma-stats-fair")
+    let path = dir + "/stats.db"
+    let db = match sql_db::Db::create(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let _ = db.exec("PRAGMA synchronous=OFF")
+    let stats = match RevIndex::open(db, "stats_index") { Ok(v) => v; Err(e) => panic(e) }
+    let tasks = match RevIndex::open(db, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+    let writer = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let _ = writer.exec("PRAGMA synchronous=OFF")
+    age_tx(writer, fn(t : sql_db::Db) -> Unit {
+      for i in 1..<(changes + 1) {
+        let day = if i == 1 { "9999-12-31" } else { "1900-01-01" }
+        let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES (?1, 'stillfail', 'usage', ?2, ?3)", [base_codec::json_str("old-" + i.to_string()), base_codec::json_int(i), base_codec::json_str("{\"day\":\"" + day + "\"}")])
+      }
+      let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES ('recent', 'stillfail', 'usage', ?1, '{\"day\":\"9999-12-31\"}')", [base_codec::json_int(changes + 1)])
+      let _ = t.run("INSERT INTO meta (key, value) VALUES ('stats_index.rev', ?1)", [base_codec::json_str((changes + 1).to_string())])
+    })
+    let mut writes = 0
+    let applied = match comma_prepare_and_apply_stats(
+      db, stats, tasks, [], [], [], "2026-11-01", true,
+      fn() -> Bool { true },
+      fn() -> Unit {
+        if writes < 20 {
+          writes = writes + 1
+          age_tx(writer, fn(t : sql_db::Db) -> Unit {
+            for i in 1..<(changes + 1) {
+              let day = if i == 1 { "9999-12-31" } else { "1900-01-01" }
+              let _ = t.run("UPDATE stats_index SET json = ?1 WHERE key = ?2", [base_codec::json_str("{\"day\":\"" + day + "\",\"write\":" + writes.to_string() + "}"), base_codec::json_str("old-" + i.to_string())])
+            }
+          })
+        }
+      },
+      fn(_ms : Int64) -> Unit { () },
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(applied.is_some(), "fairness build must finish")
+    debug_assert(writes < 20, "build must finish before writer stops")
+    let rows = match stats.since(0L, changes + 10) { Ok(v) => v; Err(e) => panic(e) }
+    let mut recent_rem = false
+    let mut old1_rem = false
+    let mut old_kept = 0
+    for r in rows {
+      if r.key == "recent" { recent_rem = r.removed }
+      if r.key == "old-1" { old1_rem = r.removed }
+      if r.key.starts_with("old-") && !r.removed { old_kept = old_kept + 1 }
+    }
+    debug_assert(recent_rem && old1_rem && old_kept == changes - 1, "expected recent & old-1 removed, others kept")
+    writer.close()
+    db.close()
+    age_test_rm(dir)
+  }
+
+  // Single 1024-row burst from older writer classified in bounded batches
+  let dir2 = age_test_tmp("comma-stats-burst")
+  let path2 = dir2 + "/stats.db"
+  let db2 = match sql_db::Db::create(path2, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db2.exec("PRAGMA synchronous=OFF")
+  let stats2 = match RevIndex::open(db2, "stats_index") { Ok(v) => v; Err(e) => panic(e) }
+  let tasks2 = match RevIndex::open(db2, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+  let writer2 = match sql_db::Db::attach(path2, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = writer2.exec("PRAGMA synchronous=OFF")
+  age_tx(writer2, fn(t : sql_db::Db) -> Unit {
+    for i in 0..<1024 {
+      let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES (?1, 'stillfail', 'usage', ?2, ?3)", [base_codec::json_str("old-" + i.to_string()), base_codec::json_int(i + 1), base_codec::json_str("{\"day\":\"1900-01-01\",\"marker\":\"old-" + i.to_string() + "\"}")])
+    }
+  })
+  let mut bursted = false
+  let mut yields = 0
+  let res2 = match comma_prepare_and_apply_stats(
+    db2, stats2, tasks2, [], [], [], "2026-11-01", true,
+    fn() -> Bool { true },
+    fn() -> Unit {
+      yields = yields + 1
+      if !bursted {
+        bursted = true
+        let _ = writer2.exec("UPDATE stats_index SET json = json_set(json, '$.burst', 1)")
+      }
+    },
+    fn(_ms : Int64) -> Unit { () },
+  ) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(res2.is_some(), "burst build must finish")
+  debug_assert(yields >= 16, "1024 rows must be classified across >= 16 bounded batches")
+  debug_assert((match stats2.since(0L, 1100) { Ok(v) => v; Err(e) => panic(e) }).length() == 1024, "all 1024 old rows kept")
+  writer2.close()
+  db2.close()
+  age_test_rm(dir2)
+}
+
+test "comma-stats-age-fair: VACUUM, rowid renumbering, second schema change, and VACUUM INTO recovery" {
+  for use_vacuum in [true, false] {
+    for during in [true, false] {
+      let db = age_mem_db()
+      age_test_schema(db)
+      age_tx(db, fn(t : sql_db::Db) -> Unit {
+        for i in 1..<257 {
+          let _ = t.run("INSERT INTO stats_index (rowid, key, source, kind, rev, json) VALUES (?1, ?2, 'stillfail', 'usage', ?3, '{\"day\":\"1900-01-01\"}')", [sql_db::int64_to_json((i * 10).to_int64()), base_codec::json_str("old-" + i.to_string()), base_codec::json_int(i)])
+        }
+        let _ = t.run("INSERT INTO stats_index (rowid, key, source, kind, rev, json) VALUES (2570, 'recent', 'stillfail', 'usage', 257, '{\"day\":\"9999-12-31\"}')", [])
+      })
+      match install_stats_age(db) { Ok(_) => (); Err(e) => panic(e) }
+      if during {
+        let (_, done) = match stats_age_step(db, limit=256) { Ok(v) => v; Err(e) => panic(e) }
+        debug_assert(!done, "not done after 256 of 257")
+      } else {
+        age_test_finish(db, lim=64)
+      }
+      if use_vacuum {
+        match db.exec("VACUUM") { Ok(_) => (); Err(e) => panic(e.message) }
+      } else {
+        age_test_renumber(db)
+      }
+      let stale_ready = match stats_age_ready(db, max_dirty=Some(0)) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(!stale_ready, "stale ready must be false after schema change")
+      let _ = db.run("UPDATE stats_index SET json = '{\"day\":\"9999-12-30\"}' WHERE key = 'old-1'", [])
+      let mut done = false
+      for _ in 0..<20 {
+        if done { break }
+        let (vis, d) = match stats_age_step(db, limit=64) { Ok(v) => v; Err(e) => panic(e) }
+        debug_assert(vis <= 64, "bounded rebuild step <= 64")
+        done = d
+      }
+      debug_assert(done, "rebuild finished within 20 steps")
+      debug_assert(age_test_dropped(db) == ["old-1", "recent"], "recent candidates preserved")
+      db.close()
+    }
+  }
+
+  let dir = age_test_tmp("comma-stats-rebuild")
+  let path = dir + "/stats.db"
+  let db = match sql_db::Db::create(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.exec("PRAGMA synchronous=OFF")
+  let writer = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = writer.exec("PRAGMA synchronous=OFF")
+  age_test_schema(db)
+  age_tx(writer, fn(t : sql_db::Db) -> Unit {
+    for i in 1..<257 {
+      let _ = t.run("INSERT INTO stats_index (rowid, key, source, kind, rev, json) VALUES (?1, ?2, 'stillfail', 'usage', ?3, '{\"day\":\"1900-01-01\"}')", [sql_db::int64_to_json((i * 10).to_int64()), base_codec::json_str("old-" + i.to_string()), base_codec::json_int(i)])
+    }
+    let _ = t.run("INSERT INTO stats_index (rowid, key, source, kind, rev, json) VALUES (2570, 'recent', 'stillfail', 'usage', 257, '{\"day\":\"9999-12-31\"}')", [])
+  })
+  match install_stats_age(db) { Ok(_) => (); Err(e) => panic(e) }
+  age_test_finish(db, lim=64)
+  age_test_renumber(writer)
+  debug_assert(!(match stats_age_step(db, limit=64) { Ok(v) => v.1; Err(e) => panic(e) }), "first step after renumber not done")
+  let _ = writer.run("UPDATE stats_index SET json = '{\"day\":\"9999-12-30\"}' WHERE key = 'old-1'", [])
+  let _ = writer.run("DELETE FROM stats_index WHERE key = 'old-2'", [])
+  let _ = writer.run("INSERT OR REPLACE INTO stats_index (key, source, kind, rev, json) VALUES ('old-3', 'stillfail', 'usage', 258, '{\"day\":\"9999-12-29\"}')", [])
+  let _ = writer.tx_err(fn(t : sql_db::Db) -> Result[Unit, String] {
+    let _ = t.run("UPDATE stats_index SET json = '{\"day\":\"9999-12-28\"}' WHERE key = 'old-4'", [])
+    Err("rollback")
+  }, index_db_err)
+  match writer.exec("VACUUM") { Ok(_) => (); Err(e) => panic(e.message) }
+  let mut done2 = false
+  for _ in 0..<20 {
+    if done2 { break }
+    let (vis, d) = match stats_age_step(db, limit=64) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(vis <= 64, "step <= 64")
+    done2 = d
+  }
+  debug_assert(done2, "second vacuum rebuild finished")
+  debug_assert(age_test_dropped(db) == ["old-1", "recent", "old-3"], "expected old-1, recent, old-3")
+  let stale_gen = match db.first("SELECT COUNT(*) AS n FROM comma_stats_age WHERE generation < (SELECT generation FROM comma_stats_age_progress WHERE id = 1)", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "n")).unwrap_or(-1L); _ => -1L }
+  debug_assert(stale_gen == 0L, "0 stale generation rows")
+
+  let copy_path = dir + "/copy.db"
+  match db.run("VACUUM INTO ?1", [base_codec::json_str(copy_path)]) { Ok(_) => (); Err(e) => panic(e.message) }
+  let copy = match sql_db::Db::attach(copy_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let src_id = match db.first("SELECT rowid AS id FROM stats_index WHERE key = 'recent'", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "id")); _ => None }
+  let copy_id = match copy.first("SELECT rowid AS id FROM stats_index WHERE key = 'recent'", []) { Ok(Some(r)) => age_json_i64(sql_db::row_val(r, "id")); _ => None }
+  if src_id != copy_id {
+    debug_assert(!(match stats_age_ready(copy, max_dirty=Some(0)) { Ok(v) => v; Err(e) => panic(e) }), "copy must not trust source rowids")
+  }
+  age_test_finish(copy, lim=64)
+  debug_assert(age_test_dropped(copy) == ["old-1", "recent", "old-3"], "copy candidates match")
+  copy.close()
+  writer.close()
+  db.close()
+  age_test_rm(dir)
+}
+
+test "comma-stats-build-bounded: parity with baseline, cancel/resume, concurrent old writer, busy retry, and malformed-row rollback" {
+  let dir = age_test_tmp("comma-stats-bounded")
+  let orig_path = dir + "/original.db"
+  let prep_path = dir + "/prepared.db"
+  let orig_db = match sql_db::Db::create(orig_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let orig_stats = match RevIndex::open(orig_db, "stats_index") { Ok(v) => v; Err(e) => panic(e) }
+  let _ = match RevIndex::open(orig_db, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+  let mk_u = fn(day : String, sess : String, calls : Int) -> base_codec::Json {
+    base_codec::json_obj([("day", base_codec::json_str(day)), ("session", base_codec::json_str(sess)), ("runtime", base_codec::json_str("claude")), ("calls", base_codec::json_int(calls)), ("input", base_codec::json_int(0)), ("cacheRead", base_codec::json_int(0)), ("cacheWrite", base_codec::json_int(0)), ("output", base_codec::json_int(0))])
+  }
+  let seed_rows : Array[(String, String, String)] = []
+  let s1 = StationRows::{ station: None, usage: Some(base_codec::json_obj([("rows", base_codec::json_arr([mk_u("1900-01-01", "old", 1), mk_u("9999-12-31", "keep", 1), mk_u("9999-12-31", "remove", 1)]))])), chats: [] }
+  let s2 = StationRows::{ station: Some("away"), usage: Some(base_codec::json_obj([("rows", base_codec::json_arr([mk_u("9999-12-31", "unread", 1)]))])), chats: [] }
+  for r in comma_stats_rows_of(s1, "1900-01-01") { seed_rows.push(r) }
+  for r in comma_stats_rows_of(s2, "1900-01-01") { seed_rows.push(r) }
+  match orig_db.tx_err(fn(_t : sql_db::Db) -> Result[Int, String] { orig_stats.write(seed_rows, fn(_r : base_codec::Json) -> Bool { true }) }, index_db_err) { Ok(_) => (); Err(e) => panic(e) }
+  let rev0 = orig_stats.rev()
+  age_tx(orig_db, fn(t : sql_db::Db) -> Unit {
+    let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES ('odd-array', 'stillfail', 'usage', ?1, '{\"day\":[\"9999-12-31\"]}')", [sql_db::int64_to_json(rev0 + 1L)])
+    let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES ('odd-nested-old', 'stillfail', 'usage', ?1, '{\"day\":[[\"1900-01-01\"]]}')", [sql_db::int64_to_json(rev0 + 2L)])
+    let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES ('odd-false', 'stillfail', 'usage', ?1, '{\"day\":false}')", [sql_db::int64_to_json(rev0 + 3L)])
+    let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES ('no-day', 'stillfail', 'usage', ?1, '{\"thread\":42}')", [sql_db::int64_to_json(rev0 + 4L)])
+    let _ = t.run("UPDATE meta SET value = ?1 WHERE key = 'stats_index.rev'", [base_codec::json_str((rev0 + 4L).to_string())])
+  })
+  let _ = orig_db.run("VACUUM INTO ?1", [base_codec::json_str(prep_path)])
+  let prep_db = match sql_db::Db::attach(prep_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let prep_stats = match RevIndex::open(prep_db, "stats_index") { Ok(v) => v; Err(e) => panic(e) }
+  let prep_tasks = match RevIndex::open(prep_db, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+  let next_s = StationRows::{ station: None, usage: Some(base_codec::json_obj([("rows", base_codec::json_arr([mk_u("9999-12-31", "keep", 2)]))])), chats: [] }
+  let next_rows = comma_stats_rows_of(next_s, "2026-11-01")
+  let unread = ["away"]
+  let prep_res = match comma_prepare_and_apply_stats(prep_db, prep_stats, prep_tasks, next_rows, [], unread, "2026-11-01", true, fn() -> Bool { true }, fn() -> Unit { () }, fn(_ms : Int64) -> Unit { () }) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(prep_res.is_some(), "prepared apply succeeded")
+  match orig_db.tx_err(fn(_t : sql_db::Db) -> Result[Int, String] {
+    orig_stats.write(
+      next_rows,
+      fn(_row : base_codec::Json) -> Bool { false },
+      drop_err=Some(fn(row : base_codec::Json) -> Result[Bool, String] {
+        if unread.contains(field(row, "station")) { return Ok(false) }
+        stats_row_day_ge(row, "2026-11-01")
+      }),
+    )
+  }, index_db_err) { Ok(_) => (); Err(e) => panic(e) }
+  debug_assert(prep_stats.rev() == rev0 + 7L, "exact rev: 4 odd rows + keep update + remove & odd-array tombstones")
+  debug_assert(prep_stats.rev() == orig_stats.rev(), "rev matches baseline")
+  let pr = match prep_stats.since(0L, 1000) { Ok(v) => v; Err(e) => panic(e) }
+  let orows = match orig_stats.since(0L, 1000) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(pr.length() == orows.length(), "row count matches baseline")
+  let mut saw_odd_array_removed = false
+  let mut saw_odd_nested_old_kept = false
+  let mut saw_odd_false_kept = false
+  let mut saw_no_day_kept = false
+  let mut saw_remove_tombstoned = false
+  let mut saw_unread_kept = false
+  let mut saw_old_kept = false
+  let mut saw_keep_updated = false
+  for i in 0..<pr.length() {
+    debug_assert(pr[i].key_hex == orows[i].key_hex && pr[i].rev == orows[i].rev && pr[i].removed == orows[i].removed && pr[i].json == orows[i].json, "row parity mismatch")
+    let k = age_test_hex_str(pr[i].key_hex)
+    if k == "odd-array" {
+      debug_assert(pr[i].removed, "odd-array {day:['9999-12-31']} must be tombstoned like Node")
+      saw_odd_array_removed = true
+    } else if k == "odd-nested-old" {
+      debug_assert(!pr[i].removed, "odd-nested-old {day:[['1900-01-01']]} flattens to 1900-01-01 and must stay kept")
+      saw_odd_nested_old_kept = true
+    } else if k == "odd-false" {
+      debug_assert(!pr[i].removed, "odd-false must stay kept")
+      saw_odd_false_kept = true
+    } else if k == "no-day" {
+      debug_assert(!pr[i].removed, "no-day must stay kept")
+      saw_no_day_kept = true
+    } else if pr[i].json.contains("\"remove\"") {
+      debug_assert(pr[i].removed, "remove must be tombstoned")
+      saw_remove_tombstoned = true
+    } else if pr[i].json.contains("\"unread\"") {
+      debug_assert(!pr[i].removed, "unread station row must stay kept")
+      saw_unread_kept = true
+    } else if pr[i].json.contains("\"old\"") {
+      debug_assert(!pr[i].removed, "old day row must stay kept")
+      saw_old_kept = true
+    } else if pr[i].json.contains("\"keep\"") {
+      debug_assert(!pr[i].removed && pr[i].json.contains("\"calls\":2"), "keep row updated")
+      saw_keep_updated = true
+    }
+  }
+  debug_assert(saw_odd_array_removed && saw_odd_nested_old_kept && saw_odd_false_kept && saw_no_day_kept && saw_remove_tombstoned && saw_unread_kept && saw_old_kept && saw_keep_updated, "all 8 row outcomes verified directly")
+  prep_db.close()
+  orig_db.close()
+
+  // Cancel during preparation + resume
+  let res_path = dir + "/resume.db"
+  let rdb = match sql_db::Db::create(res_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let rstats = match RevIndex::open(rdb, "stats_index") { Ok(v) => v; Err(e) => panic(e) }
+  let rtasks = match RevIndex::open(rdb, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+  age_tx(rdb, fn(t : sql_db::Db) -> Unit {
+    for i in 0..<512 {
+      let _ = t.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES (?1, 'stillfail', 'usage', ?2, '{\"day\":\"1900-01-01\"}')", [base_codec::json_str("old-" + i.to_string()), base_codec::json_int(i + 1)])
+    }
+  })
+  let mut alive = true
+  let cancelled = match comma_prepare_and_apply_stats(rdb, rstats, rtasks, [], [], [], "2026-11-01", true, fn() -> Bool { alive }, fn() -> Unit { alive = false }, fn(_ms : Int64) -> Unit { () }) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(cancelled.is_none(), "cancelled mid-prep")
+  let prog = match rdb.first("SELECT cursor, done FROM comma_stats_age_progress WHERE id = 1", []) { Ok(Some(r)) => r; _ => panic("missing progress") }
+  debug_assert(age_json_i64(sql_db::row_val(prog, "cursor")).unwrap_or(0L) > 0L, "cursor advanced")
+  debug_assert(age_json_i64(sql_db::row_val(prog, "done")) == Some(0L), "done == 0")
+  let resumed = match comma_prepare_and_apply_stats(rdb, rstats, rtasks, [], [], [], "2026-11-01", true, fn() -> Bool { true }, fn() -> Unit { () }, fn(_ms : Int64) -> Unit { () }) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(resumed.is_some(), "resumed build succeeded")
+  let prog2 = match rdb.first("SELECT done FROM comma_stats_age_progress WHERE id = 1", []) { Ok(Some(r)) => r; _ => panic("missing progress") }
+  debug_assert(age_json_i64(sql_db::row_val(prog2, "done")) == Some(1L), "done == 1")
+  rdb.close()
+
+  // Malformed stored row rolls back tx and is repaired by later build
+  let mal_path = dir + "/malformed.db"
+  let mdb = match sql_db::Db::create(mal_path, wait_ms=20) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mstats = match RevIndex::open(mdb, "stats_index") { Ok(v) => v; Err(e) => panic(e) }
+  let mtasks = match RevIndex::open(mdb, "task_index") { Ok(v) => v; Err(e) => panic(e) }
+  let repair_s = StationRows::{ station: None, usage: Some(base_codec::json_obj([("rows", base_codec::json_arr([mk_u("9999-12-31", "repair", 1)]))])), chats: [] }
+  let repair_rows = comma_stats_rows_of(repair_s, "0000-01-01")
+  let repair_key = repair_rows[0].0
+  let _ = mdb.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES (?1, 'stillfail', 'usage', 1, 'not json')", [base_codec::json_str(repair_key)])
+  let _ = mdb.run("INSERT INTO meta (key, value) VALUES ('stats_index.rev', '1')", [])
+  let other_s = StationRows::{ station: None, usage: Some(base_codec::json_obj([("rows", base_codec::json_arr([mk_u("9999-12-31", "other", 1)]))])), chats: [] }
+  let other_rows = comma_stats_rows_of(other_s, "0000-01-01")
+  let fail_res = comma_prepare_and_apply_stats(mdb, mstats, mtasks, other_rows, [], [], "2026-11-01", true, fn() -> Bool { true }, fn() -> Unit { () }, fn(_ms : Int64) -> Unit { () })
+  debug_assert(fail_res.is_err(), "malformed row must fail and rollback")
+  debug_assert(mstats.rev() == 1L, "rev unchanged after rollback")
+  debug_assert((match mstats.since(0L, 10) { Ok(v) => v; Err(e) => panic(e) })[0].json == "not json", "stored row untouched")
+  let fix_res = match comma_prepare_and_apply_stats(mdb, mstats, mtasks, repair_rows, [], [], "2026-11-01", true, fn() -> Bool { true }, fn() -> Unit { () }, fn(_ms : Int64) -> Unit { () }) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(fix_res.is_some(), "repair build succeeded")
+  debug_assert(mstats.rev() == 2L, "rev advanced to 2")
+  debug_assert((match mstats.since(0L, 10) { Ok(v) => v; Err(e) => panic(e) })[0].json.contains("\"repair\""), "repaired json")
+
+  // Non-convertible {day:{toString:0}} throws in Node -> must error and roll back the write tx
+  let _ = mdb.run("INSERT INTO stats_index (key, source, kind, rev, json) VALUES ('odd-tostring', 'stillfail', 'usage', 3, '{\"day\":{\"toString\":0}}')", [])
+  let _ = mdb.run("UPDATE meta SET value = '3' WHERE key = 'stats_index.rev'", [])
+  let ts_fail = comma_prepare_and_apply_stats(mdb, mstats, mtasks, other_rows, [], [], "2026-11-01", true, fn() -> Bool { true }, fn() -> Unit { () }, fn(_ms : Int64) -> Unit { () })
+  debug_assert(ts_fail.is_err(), "{day:{toString:0}} must abort and roll back write tx like Node TypeError")
+  debug_assert(mstats.rev() == 3L, "rev must remain 3 after rollback")
+  let after_ts = match mstats.since(0L, 10) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(after_ts.length() == 2 && !after_ts[1].removed && age_test_hex_str(after_ts[1].key_hex) == "odd-tostring", "odd-tostring row must remain intact after rollback")
+
+  // Unread station row with {station:"away",day:{toString:0}} evaluates day BEFORE unread skip -> must also roll back
+  let _ = mdb.run("UPDATE stats_index SET json = '{\"station\":\"away\",\"day\":{\"toString\":0}}' WHERE key = 'odd-tostring'", [])
+  let unread_ts_fail = comma_prepare_and_apply_stats(mdb, mstats, mtasks, other_rows, [], ["away"], "2026-11-01", true, fn() -> Bool { true }, fn() -> Unit { () }, fn(_ms : Int64) -> Unit { () })
+  debug_assert(unread_ts_fail.is_err(), "unread station {day:{toString:0}} must evaluate day before unread check and roll back")
+  debug_assert(mstats.rev() == 3L, "rev must remain 3 after unread toString rollback")
+
+  // Top-level JSON null row throws TypeError on row.day in Node -> must abort and roll back
+  let _ = mdb.run("UPDATE stats_index SET json = 'null' WHERE key = 'odd-tostring'", [])
+  let null_fail = comma_prepare_and_apply_stats(mdb, mstats, mtasks, other_rows, [], [], "2026-11-01", true, fn() -> Bool { true }, fn() -> Unit { () }, fn(_ms : Int64) -> Unit { () })
+  debug_assert(null_fail.is_err(), "top-level JSON null row must abort and roll back write tx")
+  debug_assert(mstats.rev() == 3L, "rev must remain 3 after null row rollback")
+  let after_null = match mstats.since(0L, 10) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(after_null.length() == 2 && after_null[1].json == "null" && !after_null[1].removed, "null row must remain intact after rollback")
+  mdb.close()
+  age_test_rm(dir)
+}

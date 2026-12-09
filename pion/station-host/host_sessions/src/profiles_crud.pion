@@ -121,8 +121,51 @@ fn validate_profile_manager_fields(body_j : base_codec::Json, viewer : host_mesh
   None
 }
 
-fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, id : String, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild) -> Option[host_http::Reply] {
-  let existing = match config_profile(w, self.data, id) { Some(p) => p; None => return Some(said_json(404, "unknown profile " + id)) }
+fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, db : sql_db::Db, owner : TurnOwner, id : String, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild) -> Option[host_http::Reply] {
+  self.edit_profile_with(
+    config_profile(w, self.data, id),
+    fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] { host_upkeep::update_config(w, self.data, f) },
+    id,
+    ask,
+    overview,
+    on_agy_fast_reset_changed=Some(fn() -> Unit {
+      match db.all("SELECT key FROM sessions WHERE profile=?1 AND runtime='agy' AND archived_at IS NULL", [base_codec::json_str(id)]) {
+        Ok(rows) => {
+          for r in rows {
+            let skey = text_column(r, "key")
+            if skey != "" { evict_idle_runner(owner, skey) }
+          }
+        }
+        Err(_) => ()
+      }
+    }),
+    on_updated=Some(fn(body_keys : Array[String], next_prof : base_codec::Json) -> Unit {
+      self.maybe_recheck_after_edit(db, id, body_keys, next_prof)
+    }),
+  )
+}
+
+fn ProfileDoor::maybe_recheck_after_edit(self : ProfileDoor, db : sql_db::Db, id : String, body_keys : Array[String], next_prof : base_codec::Json) -> Unit {
+  let (prev_check, _) = status_of(db, id)
+  if put_profile_should_recheck(body_keys, self.data, next_prof, prev_check) {
+    let (ticket, before) = self.tokens.begin_check(id)
+    if !self.submit(CheckAny(id, base_codec::json_stringify(next_prof), false, ticket, "", prev_check_opt_json(prev_check)), None) {
+      self.tokens.undo_check(id, before)
+    }
+  }
+}
+
+fn ProfileDoor::edit_profile_with(
+  self : ProfileDoor,
+  existing_opt : Option[base_codec::Json],
+  updater : ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String],
+  id : String,
+  ask : host_mesh::MemberAsk,
+  overview : () -> OverviewBuild,
+  on_agy_fast_reset_changed~ : Option[() -> Unit] = None,
+  on_updated~ : Option[(Array[String], base_codec::Json) -> Unit] = None,
+) -> Option[host_http::Reply] {
+  let existing = match existing_opt { Some(p) => p; None => return Some(said_json(404, "unknown profile " + id)) }
   let body = match base_codec::json_parse(ask.body) { Ok(Obj(fs)) => fs; _ => return Some(said_json(400, "invalid JSON")) }
   let body_j = base_codec::json_obj(body)
   match validate_profile_manager_fields(body_j, ask.viewer) { Some(r) => return Some(r); None => () }
@@ -137,7 +180,7 @@ fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, id : String, ask : h
       return Some(said_json(409, "a shared copy can only be edited on its host station"))
     }
     let en = match base_codec::json_get(body_j, "enabled") { Some(Bool(b)) => b; _ => true }
-    return match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    return match updater(fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
       let next_ps : Array[base_codec::Json] = []
       let mut found = false
       match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
@@ -152,16 +195,89 @@ fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, id : String, ask : h
       base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(next_ps))
       Ok(true)
     }) {
-      Ok(_) => { self.logins.dirty = true; self.answer_overview(ask, Direct, overview()); None }
+      Ok(_) => { self.logins.dirty = true; if en { let _ = self.submit_ask_host(id, true, None) }; self.answer_overview(ask, Direct, overview()); None }
       Err(e) => Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
     }
   }
-  let allowed = ["name", "enabled", "priority", "workspaces", "withheld", "disabledModels", "models", "maxConcurrentSessions", "access"]
+  let allowed = ["name", "enabled", "priority", "workspaces", "withheld", "disabledModels", "models", "addModel", "maxConcurrentSessions", "newAccountProtection", "access", "contextDefault", "agyFastReset", "env"]
   let patch : Map[String, base_codec::Json] = Map::new()
+  let body_keys : Array[String] = []
   for kv in body {
+    body_keys.push(kv.0)
     if allowed.contains(kv.0) { patch.set(kv.0, kv.1) }
   }
-  match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+  let disabled_patch : Option[Option[Array[String]]] = match patch.get("disabledModels") {
+    None => None
+    Some(v) => match parse_disabled_models_patch(v) {
+      Ok(norm) => Some(norm)
+      Err(e) => return Some(said_json(400, e))
+    }
+  }
+  let add_model_one : String = match patch.get("addModel") {
+    Some(Str(s)) => {
+      let t = s.trim()
+      if t.length() > 200 { t.slice(0, 200) } else { t }
+    }
+    _ => ""
+  }
+  match patch.get("agyFastReset") {
+    None | Some(Bool(_)) => ()
+    Some(_) => return Some(said_json(400, "agyFastReset must be a boolean"))
+  }
+  match patch.get("newAccountProtection") {
+    None | Some(Bool(_)) | Some(Null) => ()
+    Some(_) => return Some(said_json(400, "newAccountProtection must be a boolean"))
+  }
+  // Concurrency cap (`accounts/index.ts` `putProfile`): null or 0 clears the cap and exits new-account protection;
+  // a positive integer sets the custom cap and exits new-account protection unless explicitly enabled.
+  match patch.get("maxConcurrentSessions") {
+    None | Some(Null) => ()
+    Some(Num(n, _)) if n >= 0.0 && n <= 2147483647.0 && n.to_int().to_double() == n => ()
+    Some(_) => return Some(said_json(400, "maxConcurrentSessions must be a positive integer or null"))
+  }
+  // The most context its chats that chose none run with (context-cap.ts): whole tokens within configure.pion's
+  // bounds, null clearing it.
+  match patch.get("contextDefault") {
+    None | Some(Null) => ()
+    Some(Num(n, _)) if n >= 0.0 && n <= 9007199254740991.0 && n.to_int64().to_double() == n && n.to_int64() >= CONTEXT_LEAST && n.to_int64() <= CONTEXT_MOST => ()
+    Some(_) => return Some(said_json(400, "contextDefault is a whole number of tokens, " + CONTEXT_LEAST.to_string() + " or more, or null"))
+  }
+  // Profile env patch (station/src/api/routes/accounts.ts): validate variable names & value types upfront,
+  // merge inside the locked config updater so concurrent config edits never clobber each other.
+  let env_patch : Option[Array[(String, base_codec::Json)]] = match patch.get("env") {
+    None => None
+    Some(Obj(evs)) => {
+      for ekv in evs {
+        if !env_name_ok(ekv.0) { return Some(said_json(400, "invalid environment variable name " + ekv.0)) }
+        match ekv.1 {
+          Str(_) | Null => ()
+          _ => return Some(said_json(400, "env." + ekv.0 + ": must be a string or null"))
+        }
+      }
+      Some(evs)
+    }
+    Some(_) => return Some(said_json(400, "env must be an object"))
+  }
+  let access_patch : Option[Array[(String, base_codec::Json)]] = match patch.get("access") {
+    None => None
+    Some(Obj(next_fs)) => {
+      let next_acc = base_codec::json_obj(next_fs)
+      match base_codec::json_get(next_acc, "endpoint") {
+        Some(Str(ep)) => {
+          if station_drivers::clean_endpoint(ep) is None {
+            return Some(said_json(400, "invalid endpoint URL"))
+          }
+        }
+        None | Some(Null) => ()
+        Some(_) => return Some(said_json(400, "endpoint must be a string"))
+      }
+      Some(next_fs)
+    }
+    Some(_) => return Some(said_json(400, "access must be an object"))
+  }
+  let mut access_changed = false
+  let mut updated_profile : Option[base_codec::Json] = None
+  match updater(fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
     let mut found = false
     let next_ps : Array[base_codec::Json] = []
     match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
@@ -169,21 +285,149 @@ fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, id : String, ask : h
         for p in ps {
           if field(p, "id") == id {
             found = true
+            // Explicit maxConcurrentSessions edit ALWAYS exits new-account protection (accounts/index.ts:964-974).
+            let explicit_cap_edit = patch.contains("maxConcurrentSessions")
+            let existing_has_cap = match prop(p, "maxConcurrentSessions") { Num(n, _) if n > 0.0 => true; _ => false }
+            let next_has_cap = match patch.get("maxConcurrentSessions") {
+              Some(Num(n, _)) => n > 0.0
+              Some(_) => false
+              None => existing_has_cap
+            }
             let merged : Array[(String, base_codec::Json)] = []
             match p {
               Obj(pfs) => {
                 for pkv in pfs {
+                  if pkv.0 == "newAccountProtection" && (explicit_cap_edit || !next_has_cap) { continue }
                   if !patch.contains(pkv.0) { merged.push(pkv) }
                 }
               }
               _ => ()
             }
             for pk in patch.keys() {
+              if pk == "env" || pk == "access" || pk == "disabledModels" || pk == "addModel" { continue }
               let v = patch[pk]
-              if (pk == "workspaces" || pk == "withheld") && v is Null { continue }
+              if (pk == "workspaces" || pk == "withheld" || pk == "contextDefault") && v is Null { continue }
+              if pk == "maxConcurrentSessions" {
+                match v {
+                  Null => continue
+                  Num(n, _) if n <= 0.0 => continue
+                  _ => ()
+                }
+              }
+              if pk == "newAccountProtection" {
+                if explicit_cap_edit || !next_has_cap || !(v is Bool(true)) { continue }
+              }
+              if pk == "agyFastReset" && v is Bool(false) { continue }
               merged.push((pk, v))
             }
-            next_ps.push(base_codec::json_obj(merged))
+            if add_model_one != "" {
+              let ms = match base_codec::json_obj_get(merged, "models") { Some(Arr(xs)) => string_items(base_codec::json_arr(xs)); _ => [] }
+              if !model_in_list(ms, add_model_one) { ms.push(add_model_one) }
+              let arr : Array[base_codec::Json] = []
+              for m in ms { arr.push(base_codec::json_str(m)) }
+              base_codec::json_obj_set(merged, "models", base_codec::json_arr(arr))
+            }
+            let cur_disabled : Array[String] = match disabled_patch {
+              Some(Some(ds)) => ds.copy()
+              Some(None) => []
+              None => string_items(prop(p, "disabledModels"))
+            }
+            let final_disabled : Array[base_codec::Json] = []
+            for d in cur_disabled {
+              if add_model_one != "" && station_common::ascii_lower(d) == station_common::ascii_lower(add_model_one) { continue }
+              final_disabled.push(base_codec::json_str(d))
+            }
+            if final_disabled.length() > 0 {
+              base_codec::json_obj_set(merged, "disabledModels", base_codec::json_arr(final_disabled))
+            } else {
+              let kept_m : Array[(String, base_codec::Json)] = []
+              for kv in merged { if kv.0 != "disabledModels" { kept_m.push(kv) } }
+              merged.truncate(0)
+              for kv in kept_m { merged.push(kv) }
+            }
+            match env_patch {
+              Some(evs) => {
+                let merged_env : Array[(String, base_codec::Json)] = []
+                match prop(p, "env") {
+                  Obj(prev) => { for pkv in prev { merged_env.push(pkv) } }
+                  _ => ()
+                }
+                for ekv in evs {
+                  match ekv.1 {
+                    Str(s) => base_codec::json_obj_set(merged_env, ekv.0, base_codec::json_str(s))
+                    Null => {
+                      let kept : Array[(String, base_codec::Json)] = []
+                      for pkv in merged_env { if pkv.0 != ekv.0 { kept.push(pkv) } }
+                      merged_env.truncate(0)
+                      for pkv in kept { merged_env.push(pkv) }
+                    }
+                    _ => ()
+                  }
+                }
+                merged.push(("env", base_codec::json_obj(merged_env)))
+              }
+              None => ()
+            }
+            match access_patch {
+              Some(next_fs) => {
+                // Merge access against live config record `p` (accounts/index.ts:860-879):
+                // keep kind/key/provider/protocol/endpoint/service/login on same-kind edits,
+                // omit empty `key` (never write `"key": ""` on subscription), refuse empty key on keyed kinds.
+                let next_acc = base_codec::json_obj(next_fs)
+                let prev_acc = prop(p, "access")
+                let prev_kind = field(prev_acc, "kind").trim()
+                let raw_kind = field(next_acc, "kind").trim()
+                let kind = if raw_kind != "" { raw_kind } else { prev_kind }
+                let raw_provider = field(next_acc, "provider").trim()
+                let prev_provider = field(prev_acc, "provider").trim()
+                let same_kind = prev_kind == kind && (kind != "api-provider" || raw_provider == "" || raw_provider == prev_provider)
+                let given_key = field(next_acc, "key").trim()
+                let resolved_key = if given_key != "" {
+                  given_key
+                } else if same_kind {
+                  field(prev_acc, "key").trim()
+                } else {
+                  ""
+                }
+                if resolved_key == "" && (kind == "anthropic-api" || kind == "openai-api" || kind == "opencode-go") {
+                  return Err("bad:access.key is required")
+                }
+                let out_acc : Array[(String, base_codec::Json)] = []
+                for f in next_fs {
+                  if f.0 == "key" || f.0 == "kind" || f.0 == "provider" || f.0 == "endpoint" || f.0 == "protocol" || f.0 == "service" || f.0 == "login" { continue }
+                  out_acc.push(f)
+                }
+                if kind != "" { base_codec::json_obj_set(out_acc, "kind", base_codec::json_str(kind)) }
+                if resolved_key != "" { base_codec::json_obj_set(out_acc, "key", base_codec::json_str(resolved_key)) }
+                let resolved_provider = if raw_provider != "" { raw_provider } else if same_kind { prev_provider } else { "" }
+                if resolved_provider != "" { base_codec::json_obj_set(out_acc, "provider", base_codec::json_str(resolved_provider)) }
+                let resolved_endpoint = match base_codec::json_get(next_acc, "endpoint") {
+                  Some(Str(ep)) => station_drivers::clean_endpoint(ep).unwrap_or("")
+                  Some(Null) => ""
+                  _ => if same_kind { field(prev_acc, "endpoint").trim() } else { "" }
+                }
+                if resolved_endpoint != "" { base_codec::json_obj_set(out_acc, "endpoint", base_codec::json_str(resolved_endpoint)) }
+                let raw_proto = field(next_acc, "protocol").trim()
+                let resolved_proto = if raw_proto != "" { raw_proto } else if same_kind { field(prev_acc, "protocol").trim() } else { "" }
+                if resolved_proto != "" { base_codec::json_obj_set(out_acc, "protocol", base_codec::json_str(resolved_proto)) }
+                let raw_svc = field(next_acc, "service").trim()
+                let resolved_svc = if raw_svc != "" { raw_svc } else if same_kind { field(prev_acc, "service").trim() } else { "" }
+                if resolved_svc != "" { base_codec::json_obj_set(out_acc, "service", base_codec::json_str(resolved_svc)) }
+                let signs_in = kind == "opencode-go" || (kind == "api-provider" && resolved_provider == "kimi-code")
+                if same_kind && signs_in && given_key == "" && (prop(prev_acc, "login") is Bool(true)) {
+                  base_codec::json_obj_set(out_acc, "login", base_codec::json_bool(true))
+                }
+                let final_acc = base_codec::json_obj(out_acc)
+                if base_codec::json_stringify(prev_acc) != base_codec::json_stringify(final_acc) {
+                  access_changed = true
+                }
+                merged.push(("access", final_acc))
+              }
+              None => ()
+            }
+            let final_p = base_codec::json_obj(merged)
+            updated_profile = Some(final_p)
+            next_ps.push(final_p)
           } else {
             next_ps.push(p)
           }
@@ -196,11 +440,35 @@ fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, id : String, ask : h
     Ok(true)
   }) {
     Ok(_) => {
+      let prev_fast = prop(existing, "agyFastReset") is Bool(true)
+      let next_fast = match patch.get("agyFastReset") {
+        Some(Bool(b)) => b
+        _ => prev_fast
+      }
+      if next_fast != prev_fast {
+        match on_agy_fast_reset_changed {
+          Some(f) => f()
+          None => ()
+        }
+      }
+      if access_changed {
+        let _ = self.tokens.bump_login_generation(id)
+      }
+      match (on_updated, updated_profile) {
+        (Some(cb), Some(np)) => cb(body_keys, np)
+        _ => ()
+      }
       self.logins.dirty = true
       self.answer_overview(ask, Direct, overview())
       None
     }
-    Err(e) => Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
+    Err(e) => {
+      if e.starts_with("bad:") {
+        Some(said_json(400, e.slice(4, e.length())))
+      } else {
+        Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
+      }
+    }
   }
 }
 
@@ -228,6 +496,8 @@ fn ProfileDoor::delete_profile(self : ProfileDoor, w : World, db : sql_db::Db, o
     Ok(_) => {
       let _ = db.run("DELETE FROM profile_status WHERE profile=?1", [base_codec::json_str(id)])
       let _ = db.run("DELETE FROM profile_quota_hours WHERE profile=?1", [base_codec::json_str(id)])
+      let _ = self.tokens.bump_login_generation(id)
+      fail_auth_recheck_for_profile(db, owner, id, "Profile " + id + " was removed", owner.wall_ms(w))
       // Detach warm runners and notify sessions pinned to the deleted profile.
       match db.all("SELECT key FROM sessions WHERE profile=?1 AND archived_at IS NULL", [base_codec::json_str(id)]) {
         Ok(rows) => {
@@ -388,7 +658,7 @@ fn ProfileDoor::crud_route(
       if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
       match self.pending_overviews.admit_write(db, true) { Some(r) => return Some(Some(r)); None => () }
       let id = http::url_decode(parts[2].replace("+", "%2B"))
-      let r = self.edit_profile(w, id, ask, overview)
+      let r = self.edit_profile(w, db, owner, id, ask, overview)
       if r is None { publish() }
       return Some(r)
     }
@@ -425,30 +695,57 @@ fn ProfileDoor::crud_route(
       return Some(Some(reply(200, base_codec::json_stringify(base_codec::json_obj([("job", job_j)])))))
     }
     ("DELETE", 4) if parts[1] == "profiles" && parts[2] != "" && parts[3] == "login" => {
-      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
       let id = http::url_decode(parts[2].replace("+", "%2B"))
-      if config_profile(w, self.data, id).is_none() { return Some(Some(said_json(404, "unknown profile " + id))) }
-      match self.logins.pending.get(id) {
-        Some(pl) => {
-          if pl.workspace == "" || pl.workspace != ask.viewer.workspace {
-            return Some(Some(said_json(403, "cannot cancel a login started by another workspace")))
-          }
-          let _ = self.logins.drop_login(id)
-          self.logins.dirty = true
-          publish()
-        }
-        None => ()
-      }
-      return Some(Some(reply(200, "{\"job\":null}")))
+      return Some(Some(self.delete_profile_login_route(config_profile(w, self.data, id).is_some(), ask.viewer.read_only(), id, ask.viewer.workspace, publish)))
     }
     ("POST", 4) if parts[1] == "profiles" && parts[2] != "" && parts[3] == "move" => {
-      if !ask.viewer.manages() { return Some(Some(said_json(403, "only the workspace's owners and admins share a profile"))) }
       let id = http::url_decode(parts[2].replace("+", "%2B"))
-      if config_profile(w, self.data, id).is_none() { return Some(Some(said_json(404, "unknown profile " + id))) }
-      let to = field(ask.json(), "station").trim()
-      if !is_hex64_lower(to) { return Some(Some(said_json(400, "station must be a station id"))) }
-      return Some(self.later(MoveProfile(id, to, ask.viewer.workspace), ask))
+      return Some(self.move_profile_route(id, config_profile(w, self.data, id).is_some(), ask))
     }
     _ => None
   }
+}
+
+// Single authoritative `POST /profiles/:id/move` handler (`station/src/api/routes/accounts.ts:242-258`).
+fn ProfileDoor::move_profile_route(self : ProfileDoor, id : String, has_profile : Bool, ask : host_mesh::MemberAsk) -> Option[host_http::Reply] {
+  if !ask.viewer.manages() { return Some(said_json(403, "only the workspace's owners and admins share a profile")) }
+  if !has_profile { return Some(said_json(404, "unknown profile " + id)) }
+  let to = field(ask.json(), "station").trim()
+  if !is_hex64_lower(to) { return Some(said_json(400, "station must be a station id")) }
+  self.later(MoveProfile(id, to, ask.viewer.workspace), ask)
+}
+
+fn ProfileDoor::finish_profile_move(
+  self : ProfileDoor,
+  token : Int64,
+  res : Result[String, (Int, String)],
+  overview_for : (Option[host_mesh::Viewer]) -> OverviewBuild,
+) -> Bool {
+  match (self.asker(token), res) {
+    (Some(a), Ok(there)) => { self.answer_overview(a, WithTop("movedId", there), overview_for(Some(a.viewer))); true }
+    (Some(a), Err((status, words))) => { answer_refused(Some(a), status, words); false }
+    (None, Ok(_)) => true
+    (None, Err(_)) => false
+  }
+}
+
+// Single authoritative `DELETE /profiles/:id/login` handler: propagates 403 (cross-workspace) and
+// 409 (worker already won `LoginCommitGate`, with current `job`) instead of faking `200 {"job":null}`.
+fn ProfileDoor::delete_profile_login_route(
+  self : ProfileDoor,
+  has_profile : Bool,
+  read_only : Bool,
+  id : String,
+  workspace : String,
+  publish : () -> Unit,
+) -> host_http::Reply {
+  if read_only { return said_json(403, "read-only members cannot change this station") }
+  if !has_profile { return said_json(404, "unknown profile " + id) }
+  let r = self.logins.drop_login(id, workspace=Some(workspace))
+  if r.status == 403 || r.status == 409 { return r }
+  if r.status == 200 {
+    self.logins.dirty = true
+    publish()
+  }
+  reply(200, "{\"job\":null}")
 }

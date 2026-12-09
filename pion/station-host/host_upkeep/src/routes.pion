@@ -39,9 +39,162 @@ pub struct MoveSnapshot {
   pub last : base_codec::Json
 }
 
-pub fn move_view(ws : String,read : MoveRead,plan : MoveSnapshot) -> upkeep_move_page::MovePage {
+// Send-safe, pre-indexed held move plan store kept in MoveHandle during an active turn.
+// Page reads use O(1) cursor lookup and decode only the <= limit items returned on
+// each module's page (zero full-snapshot JSON deserialization, zero O(N) scans).
+pub struct HeldMovePlans {
+  entries : Mutex[Map[String, String]]
+}
+
+pub fn HeldMovePlans::new() -> HeldMovePlans {
+  HeldMovePlans::{ entries: Mutex::new(Map::new()) }
+}
+
+pub fn HeldMovePlans::clear(self : HeldMovePlans) -> Unit {
+  let m = self.entries.lock()
+  m.clear()
+  self.entries.unlock()
+}
+
+pub fn HeldMovePlans::set(self : HeldMovePlans, key : String, plan : MoveSnapshot) -> Unit {
+  let mods_meta : Array[base_codec::Json] = []
+  let im = self.entries.lock()
+  for m in plan.modules {
+    let mut done = 0
+    let mut cannot = 0
+    let total = m.items.length()
+    let pfx = key + "\n" + m.id + "\n"
+    for i in 0..<total {
+      let item = m.items[i]
+      let id = station_common::json_str_field(item, "id").unwrap_or("")
+      let idx_s = i.to_string()
+      im.set(pfx + "j:" + idx_s, base_codec::json_stringify(item))
+      im.set(pfx + "i:" + idx_s, id)
+      if id != "" { im.set(pfx + "p:" + id, idx_s) }
+      match station_common::json_str_field(item, "state") {
+        Some("there") => done += 1
+        Some("here") => if base_codec::json_get(item, "cannot").is_some() { cannot += 1 }
+        _ => ()
+      }
+    }
+    let needs_arr : Array[base_codec::Json] = []
+    for n in m.needs { needs_arr.push(base_codec::json_str(n)) }
+    mods_meta.push(base_codec::json_obj([
+      ("id", base_codec::json_str(m.id)),
+      ("needs", base_codec::json_arr(needs_arr)),
+      ("done", base_codec::json_int(done)),
+      ("cannot", base_codec::json_int(cannot)),
+      ("total", base_codec::json_int(total)),
+    ]))
+  }
+  let meta_json = base_codec::json_stringify(base_codec::json_obj([
+    ("to", base_codec::json_str(plan.to)),
+    ("modules", base_codec::json_arr(mods_meta)),
+    ("stopped", base_codec::json_arr(plan.stopped)),
+  ]))
+  im.set("m:" + key, meta_json)
+  self.entries.unlock()
+}
+
+pub fn HeldMovePlans::page(self : HeldMovePlans, key : String, ws : String, read : MoveRead, moving : base_codec::Json, last : base_codec::Json) -> Option[upkeep_move_page::MovePage] {
+  match self.page_counted(key, ws, read, moving, last) {
+    Some((p, _)) => Some(p)
+    None => None
+  }
+}
+
+fn HeldMovePlans::page_counted(self : HeldMovePlans, key : String, ws : String, read : MoveRead, moving : base_codec::Json, last : base_codec::Json) -> Option[(upkeep_move_page::MovePage, Int)] {
+  let im = self.entries.lock()
+  let meta_str = match im.get("m:" + key) { Some(s) => s; None => { self.entries.unlock(); return None } }
+  let meta = match base_codec::json_parse(meta_str) { Ok(v) => v; Err(_) => { self.entries.unlock(); return None } }
+  let to = station_common::json_str_field(meta, "to").unwrap_or("")
+  let stopped = match base_codec::json_get(meta, "stopped") { Some(Arr(xs)) => xs; _ => [] }
+  let mod_metas = match base_codec::json_get(meta, "modules") { Some(Arr(xs)) => xs; _ => { self.entries.unlock(); return None } }
+
   let modules : Array[upkeep_move_page::MoveModulePage] = []
   let limit = if read.limit <= 0 { 1 } else if read.limit > 200 { 200 } else { read.limit }
+  let moving_mod = station_common::json_str_field(moving, "module").unwrap_or("")
+  let moving_id = station_common::json_str_field(moving, "id").unwrap_or("")
+  let moving_waits = station_common::json_str_field(moving, "waits").unwrap_or("")
+  let mut decoded_rows = 0
+  for mm_obj in mod_metas {
+    let mid = station_common::json_str_field(mm_obj, "id").unwrap_or("")
+    let needs : Array[String] = []
+    match base_codec::json_get(mm_obj, "needs") {
+      Some(Arr(ns)) => { for n in ns { match n { Str(s) => needs.push(s); _ => () } } }
+      _ => ()
+    }
+    let done = station_common::json_int_field(mm_obj, "done").unwrap_or(0)
+    let cannot = station_common::json_int_field(mm_obj, "cannot").unwrap_or(0)
+    let total = station_common::json_int_field(mm_obj, "total").unwrap_or(0)
+    let pfx = key + "\n" + mid + "\n"
+    let from = if read.module == Some(mid) {
+      match read.after {
+        Some(after_id) => match im.get(pfx + "p:" + after_id) {
+          Some(idx_s) => match sql_db::parse_int64_strict(idx_s) { Some(n) => n.to_int() + 1; None => 0 }
+          None => 0
+        }
+        None => 0
+      }
+    } else {
+      0
+    }
+    let page : Array[base_codec::Json] = []
+    let end = if total - from < limit { total } else { from + limit }
+    for i in from..<end {
+      let idx_s = i.to_string()
+      let item_id = im.get(pfx + "i:" + idx_s).unwrap_or("")
+      let item_raw = im.get(pfx + "j:" + idx_s).unwrap_or("null")
+      let item = match base_codec::json_parse(item_raw) { Ok(v) => v; Err(_) => base_codec::json_null() }
+      decoded_rows += 1
+      if moving_id != "" && (moving_mod == "" || moving_mod == mid) && item_id == moving_id {
+        match item {
+          Obj(fs) => {
+            let copy : Array[(String, base_codec::Json)] = []
+            for kv in fs {
+              let (k, v) = kv
+              if k == "state" {
+                copy.push(("state", base_codec::json_str("moving")))
+              } else if k == "waits" && moving_waits != "" {
+                ()
+              } else {
+                copy.push((k, v))
+              }
+            }
+            if moving_waits != "" {
+              copy.push(("waits", base_codec::json_str(moving_waits)))
+            }
+            page.push(base_codec::json_obj(copy))
+          }
+          _ => page.push(item)
+        }
+      } else {
+        page.push(item)
+      }
+    }
+    let more = if end < total && end > 0 {
+      base_codec::json_str(im.get(pfx + "i:" + (end - 1).to_string()).unwrap_or(""))
+    } else {
+      base_codec::json_null()
+    }
+    modules.push(upkeep_move_page::MoveModulePage::{ id: mid, needs: needs, done: done, total: total, cannot: cannot, items: page, more: more })
+  }
+  self.entries.unlock()
+  Some((upkeep_move_page::MovePage::{ ws: ws, to: to, modules: modules, moving: moving, stopped: stopped, last: last }, decoded_rows))
+}
+
+pub fn move_view(ws : String,read : MoveRead,plan : MoveSnapshot) -> upkeep_move_page::MovePage {
+  move_view_live(ws,read,plan,plan.moving,plan.last)
+}
+
+// Pages a held `MoveSnapshot` during an active turn without re-querying SQLite or peers:
+// only the returned page items (at most `limit` per module) have their `moving` state overlaid.
+pub fn move_view_live(ws : String,read : MoveRead,plan : MoveSnapshot,moving : base_codec::Json,last : base_codec::Json) -> upkeep_move_page::MovePage {
+  let modules : Array[upkeep_move_page::MoveModulePage] = []
+  let limit = if read.limit <= 0 { 1 } else if read.limit > 200 { 200 } else { read.limit }
+  let moving_mod = station_common::json_str_field(moving,"module").unwrap_or("")
+  let moving_id = station_common::json_str_field(moving,"id").unwrap_or("")
+  let moving_waits = station_common::json_str_field(moving,"waits").unwrap_or("")
   for m in plan.modules {
     let mut from = 0
     let mut done = 0
@@ -58,11 +211,37 @@ pub fn move_view(ws : String,read : MoveRead,plan : MoveSnapshot) -> upkeep_move
     }
     let page : Array[base_codec::Json] = []
     let end = if m.items.length()-from < limit { m.items.length() } else { from + limit }
-    for i in from..<end { page.push(m.items[i]) }
+    for i in from..<end {
+      let item = m.items[i]
+      if moving_id != "" && (moving_mod == "" || moving_mod == m.id) && station_common::json_str_field(item,"id") == Some(moving_id) {
+        match item {
+          Obj(fs) => {
+            let copy : Array[(String,base_codec::Json)] = []
+            for kv in fs {
+              let (k,v) = kv
+              if k == "state" {
+                copy.push(("state",base_codec::json_str("moving")))
+              } else if k == "waits" && moving_waits != "" {
+                ()
+              } else {
+                copy.push((k,v))
+              }
+            }
+            if moving_waits != "" {
+              copy.push(("waits",base_codec::json_str(moving_waits)))
+            }
+            page.push(base_codec::json_obj(copy))
+          }
+          _ => page.push(item)
+        }
+      } else {
+        page.push(item)
+      }
+    }
     let more = if end < m.items.length() { base_codec::json_get(m.items[end-1],"id").unwrap_or(base_codec::json_null()) } else { base_codec::json_null() }
     modules.push(upkeep_move_page::MoveModulePage::{id:m.id,needs:m.needs,done:done,total:m.items.length(),cannot:cannot,items:page,more:more})
   }
-  upkeep_move_page::MovePage::{ws:ws,to:plan.to,modules:modules,moving:plan.moving,stopped:plan.stopped,last:plan.last}
+  upkeep_move_page::MovePage::{ws:ws,to:plan.to,modules:modules,moving:moving,stopped:plan.stopped,last:last}
 }
 
 pub struct RetireInventory {

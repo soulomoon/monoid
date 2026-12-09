@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { sessionKey } from "../src/sessions/hub.ts";
-import { importRows, newCtx } from "../src/store/handover.ts";
+import { connectHere, importRows, newCtx } from "../src/store/handover.ts";
 import { Store } from "../src/store/store.ts";
 import { backfillConversationsStep } from "../src/sessions/conversation-backfill.ts";
 import { message } from "./hub-fakes.ts";
@@ -114,4 +114,13 @@ test("handover import into an old station without sessions.conv drops conv clean
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("connectHere preserves internal chat connect even when an older sender maps chat -> chat@origin", () => {
+  const connects = { chat: "chat@st-old", "old-c": "new-c" };
+  assert.equal(connectHere("chat", connects), "chat");
+  assert.equal(connectHere("ember", connects), "chat");
+  assert.equal(connectHere("stillfail", connects), "chat");
+  assert.equal(connectHere("old-c", connects), "new-c");
+  assert.equal(connectHere("keep", connects), "keep");
 });

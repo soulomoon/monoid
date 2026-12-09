@@ -1,0 +1,487 @@
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "host_runtime"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn p3_dir(tag : String) -> String {
+  let nonce = match station_sys::random_hex(6) {
+    Ok(h) => h
+    Err(_) => "000000"
+  }
+  let dir = station_sys::tmpdir() + "/stillfail-p3-" + tag + "-" + nonce
+  debug_assert(station_sys::mkdir_p(dir), "mkdir_p failed: " + dir)
+  dir
+}
+
+fn p3_cleanup(dir : String) -> Unit {
+  let _ = station_jobs::remove_tree_bounded(station_jobs::sys_fs(), dir)
+}
+
+fn p3_exec(db : sql_db::Db, sql : String, label : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn p3_run(db : sql_db::Db, sql : String, params : Array[base_codec::Json], label : String) -> Unit {
+  match db.run(sql, params) {
+    Ok(_) => ()
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn p3_count(db : sql_db::Db, sql : String, params : Array[base_codec::Json] = []) -> Int64 {
+  match db.first(sql, params) {
+    Ok(Some(r)) => aaa_int_col(r, "n")
+    Ok(None) => panic("COUNT(*) returned None for " + sql)
+    Err(e) => panic("COUNT(*) failed: " + e.message)
+  }
+}
+
+fn p3_has(db : sql_db::Db, kind : String, name : String) -> Bool {
+  match db.has_schema(kind, name) {
+    Ok(b) => b
+    Err(e) => panic("has_schema(" + kind + "," + name + ") failed: " + e.message)
+  }
+}
+
+fn p3_step_err_msg(e : builders_core::StepError) -> String {
+  match e {
+    builders_core::StepError::Sql(se) => se.message
+    builders_core::StepError::App(m) => m
+    builders_core::StepError::Fallback => "fallback"
+  }
+}
+
+fn p3_assert_active_exact(db : sql_db::Db, label : String) -> Unit {
+  let w_extra = p3_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT job, session, token FROM active_watch_jobs EXCEPT SELECT id AS job, session_key AS session, token FROM jobs WHERE state='running' AND watch<>0)",
+  )
+  let w_miss = p3_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT id AS job, session_key AS session, token FROM jobs WHERE state='running' AND watch<>0 EXCEPT SELECT job, session, token FROM active_watch_jobs)",
+  )
+  let o_extra = p3_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT session, job FROM active_other_jobs EXCEPT SELECT session_key AS session, id AS job FROM jobs WHERE state='running' AND watch=0)",
+  )
+  let o_miss = p3_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT session_key AS session, id AS job FROM jobs WHERE state='running' AND watch=0 EXCEPT SELECT session, job FROM active_other_jobs)",
+  )
+  debug_assert(w_extra == 0L && w_miss == 0L, label + ": watch mismatch extra=" + w_extra.to_string() + " miss=" + w_miss.to_string())
+  debug_assert(o_extra == 0L && o_miss == 0L, label + ": other mismatch extra=" + o_extra.to_string() + " miss=" + o_miss.to_string())
+}
+
+fn p3_open_legacy_jobs_db(path : String, recursive : Bool) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("Db::create failed: " + e.message)
+  }
+  p3_exec(db, "PRAGMA synchronous = OFF;", "pragma sync off")
+  p3_exec(db, if recursive { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" }, "pragma recursive")
+  p3_exec(
+    db,
+    "CREATE TABLE jobs (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, name TEXT NOT NULL DEFAULT 'j', command TEXT NOT NULL DEFAULT 'true', cwd TEXT NOT NULL DEFAULT '/', port INTEGER, token TEXT NOT NULL UNIQUE, state TEXT NOT NULL, started_at INTEGER NOT NULL DEFAULT 1, ran_at INTEGER, ended_at INTEGER, log TEXT NOT NULL DEFAULT '/dev/null', watch INTEGER NOT NULL, queued INTEGER, screen INTEGER, small INTEGER);" +
+    "CREATE INDEX jobs_state ON jobs(state);",
+    "legacy jobs schema",
+  )
+  db
+}
+
+test "parity(active-jobs-upgrade-prepare): bounded 400-row publish, remote queue prep, 400-step LCG fuzz, VACUUM+abort rollback, and NULL-id deferral" {
+  // 1. 400-row deferred publication under recursive_triggers OFF/ON with interleaved mutations
+  for recursive in [false, true] {
+    let dir = p3_dir("ajup-pub-" + (if recursive { "on" } else { "off" }))
+    let db = p3_open_legacy_jobs_db(dir + "/stillfail.db", recursive)
+    let seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<400 {
+        let _ = t.run(
+          "INSERT INTO jobs (id, session_key, state, watch, token) VALUES (?1, ?2, 'running', ?3, ?4)",
+          [base_codec::json_str("job-" + i.to_string()), base_codec::json_str("session-" + (i % 5).to_string()), base_codec::json_int(if i % 3 == 0 { 1 } else { 0 }), base_codec::json_str("token-" + i.to_string())],
+        )?
+      }
+      Ok(())
+    })
+    debug_assert(seed.is_ok(), "seed 400 jobs")
+    debug_assert(station_store::install_active_watches(db).is_ok(), "install_active_watches")
+    debug_assert(station_store::install_other_active_jobs(db).is_ok(), "install_other_active_jobs")
+    debug_assert(station_store::install_remote_queue_index(db).is_ok(), "install_remote_queue_index")
+    debug_assert(!p3_has(db, "table", "active_watch_jobs"), "watch table hidden before ready")
+    debug_assert(!p3_has(db, "table", "active_other_jobs"), "other table hidden before ready")
+    let mut batches = 0
+    let mut done = false
+    while !done {
+      match builders_legacy::active_step(db, limit=17) {
+        Ok(d) => { done = d }
+        Err(e) => panic("active_step failed: " + p3_step_err_msg(e))
+      }
+      batches += 1
+      if batches == 1 {
+        debug_assert(!p3_has(db, "table", "active_watch_jobs"), "old readers cannot see partial watch table")
+        debug_assert(!p3_has(db, "table", "active_other_jobs"), "old readers cannot see partial other table")
+        p3_run(db, "INSERT OR REPLACE INTO jobs (rowid, id, session_key, state, watch, token) VALUES (12, 'new-on-rowid', 'new-session', 'running', 1, 'new-token')", [], "replace rowid")
+        p3_run(db, "INSERT OR REPLACE INTO jobs (rowid, id, session_key, state, watch, token) VALUES (5000, 'new-on-token', 'new-session', 'running', 0, 'token-35')", [], "replace token")
+        p3_run(db, "UPDATE OR REPLACE jobs SET session_key='moved', watch=1, token='token-55' WHERE id='job-200'", [], "update replace")
+        p3_run(db, "INSERT OR IGNORE INTO jobs (id, session_key, state, watch, token) VALUES ('ignored', 's', 'running', 0, 'token-70')", [], "insert ignore")
+        p3_run(db, "DELETE FROM jobs WHERE id='job-100'", [], "delete job-100")
+      }
+      debug_assert(batches < 100, "initial boundary cannot grow unboundedly")
+    }
+    p3_assert_active_exact(db, "after publish")
+    p3_run(db, "INSERT OR REPLACE INTO jobs (rowid, id, session_key, state, watch, token) VALUES (14, 'after-publication', 'after', 'running', 0, 'after-token')", [], "post-pub replace")
+    p3_run(db, "UPDATE OR REPLACE jobs SET session_key='after', watch=0, token='token-72' WHERE id='job-201'", [], "post-pub update")
+    p3_assert_active_exact(db, "after post-pub mutations")
+    debug_assert(p3_has(db, "index", "active_watch_jobs_session"), "active_watch_jobs_session present")
+    debug_assert(p3_has(db, "index", "active_other_remote_jobs"), "active_other_remote_jobs present")
+    db.close()
+    p3_cleanup(dir)
+  }
+
+  // 2. Older active table prepares remote queue keys in bounded batches (recursive OFF/ON)
+  for recursive in [false, true] {
+    let dir = p3_dir("ajup-rem-" + (if recursive { "on" } else { "off" }))
+    let db = p3_open_legacy_jobs_db(dir + "/stillfail.db", recursive)
+    debug_assert(station_store::install_active_watches(db).is_ok(), "install watches")
+    debug_assert(station_store::install_other_active_jobs(db).is_ok(), "install other")
+    debug_assert(station_store::install_remote_queue_index(db).is_ok(), "install remote idx")
+    let seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<400 {
+        let jid = (if i % 30 == 0 { "remote_" } else { "local-" }) + i.to_string()
+        let started = if i % 30 == 0 && i < 120 { 1 } else { i + 1 }
+        let queued = if i % 60 == 0 { 1 } else { 0 }
+        let screen = if i % 90 == 0 { 1 } else { 0 }
+        let small = if i % 120 == 0 { 1 } else { 0 }
+        let _ = t.run(
+          "INSERT INTO jobs (id, session_key, state, watch, token, started_at, queued, screen, small) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8)",
+          [base_codec::json_str(jid), base_codec::json_str("session-" + (i % 9).to_string()), base_codec::json_int(if i % 5 == 0 { 1 } else { 0 }), base_codec::json_str("token-" + i.to_string()), base_codec::json_int(started), base_codec::json_int(queued), base_codec::json_int(screen), base_codec::json_int(small)],
+        )?
+      }
+      Ok(())
+    })
+    debug_assert(seed.is_ok(), "seed 400 mixed")
+    p3_exec(db, "DROP INDEX active_other_remote_jobs;", "drop remote idx")
+    debug_assert(station_store::install_remote_queue_index(db).is_ok(), "defer remote idx")
+    debug_assert(!p3_has(db, "index", "active_other_remote_jobs"), "large table defers remote index")
+    let mut batches = 0
+    let mut done = false
+    while !done {
+      match builders_legacy::active_step(db, limit=19) {
+        Ok(d) => { done = d }
+        Err(e) => panic("remote active_step failed: " + p3_step_err_msg(e))
+      }
+      batches += 1
+      if batches == 1 {
+        debug_assert(!station_store::active_remote_jobs_available(db).unwrap_or(true), "not available during prep")
+        p3_run(db, "UPDATE jobs SET watch=0 WHERE id='remote_0'", [], "flip watch")
+        p3_run(db, "DELETE FROM jobs WHERE id='remote_30'", [], "delete remote_30")
+        p3_run(db, "INSERT INTO jobs (id, session_key, state, watch, token, started_at) VALUES ('remote_new', 'session-0', 'running', 0, 'token-new', 500)", [], "add remote_new")
+      }
+      debug_assert(batches < 100, "remote prep bounded")
+    }
+    debug_assert(station_store::active_remote_jobs_available(db).unwrap_or(false), "remote prepared available")
+    let assert_remote_eq = fn(label : String) -> Unit {
+      let rs = match db.all("SELECT id, session_key, started_at, queued, screen, small, rowid AS queue_rowid FROM jobs WHERE state='running' AND id >= 'remote_' AND id < 'remote`' ORDER BY started_at DESC, rowid", []) {
+        Ok(xs) => xs
+        Err(e) => panic(e.message)
+      }
+      let got = match station_store::list_remote_queue_jobs(db) { Ok(xs) => xs; Err(e) => panic(e.message) }
+      let got_raw = match db.all(station_store::REMOTE_QUEUE_PREPARED_SQL, []) { Ok(xs) => xs; Err(e) => panic(e.message) }
+      debug_assert(got.length() == rs.length() && got_raw.length() == rs.length(), label + ": remote queue len match")
+      let opt_i64 = fn(row : Map[String, base_codec::Json], col : String) -> Option[Int64] {
+        match sql_db::row_val(row, col) { Num(v, _) => Some(v.to_int64()); _ => None }
+      }
+      for i in 0..<rs.length() {
+        let r = rs[i]
+        debug_assert(got[i].id == text_column(r, "id"), label + " id[" + i.to_string() + "]")
+        debug_assert(got[i].session_key == text_column(r, "session_key"), label + " session_key[" + i.to_string() + "]")
+        debug_assert(got[i].started_at == aaa_int_col(r, "started_at"), label + " started_at[" + i.to_string() + "]")
+        debug_assert(got[i].queued == opt_i64(r, "queued"), label + " queued[" + i.to_string() + "]")
+        debug_assert(got[i].screen == opt_i64(r, "screen"), label + " screen[" + i.to_string() + "]")
+        debug_assert(got[i].small == opt_i64(r, "small"), label + " small[" + i.to_string() + "]")
+        debug_assert(aaa_int_col(got_raw[i], "queue_rowid") == aaa_int_col(r, "queue_rowid"), label + " queue_rowid[" + i.to_string() + "]")
+      }
+    }
+    assert_remote_eq("remote queue 1")
+    p3_run(db, "INSERT INTO jobs (id, session_key, state, watch, token, started_at, queued, screen, small) VALUES ('remote_after', 'session-new', 'running', 0, 'token-after', 1, 1, 0, 1)", [], "add remote_after")
+    p3_run(db, "UPDATE jobs SET watch=1 WHERE id='remote_new'", [], "flip remote_new")
+    assert_remote_eq("remote queue 2")
+    match db.all(station_store::REMOTE_QUEUE_JOBS_SQL, []) {
+      Err(e) => debug_assert(e.message.contains("no such index"), "expected no such index, got: " + e.message)
+      Ok(_) => panic("REMOTE_QUEUE_JOBS_SQL should fail without active_other_remote_jobs index")
+    }
+    db.close()
+    p3_cleanup(dir)
+  }
+
+  // 3. Deterministic LCG fuzzing of interleaved REPLACE/IGNORE/UPDATE/DELETE (recursive OFF/ON)
+  for recursive in [false, true] {
+    let dir = p3_dir("ajup-fuzz-" + (if recursive { "on" } else { "off" }))
+    let db = p3_open_legacy_jobs_db(dir + "/stillfail.db", recursive)
+    let seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<96 {
+        let _ = t.run(
+          "INSERT OR REPLACE INTO jobs (rowid, id, session_key, state, watch, token) VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
+          [base_codec::json_int(i + 1), base_codec::json_str("old-" + i.to_string()), base_codec::json_str("s" + (i % 3).to_string()), base_codec::json_int(i % 2), base_codec::json_str("old-token-" + i.to_string())],
+        )?
+      }
+      Ok(())
+    })
+    debug_assert(seed.is_ok(), "seed 96 fuzz jobs")
+    let mut state_lcg : Int64 = 0x12345678L
+    let next_n = fn(m : Int) -> Int {
+      state_lcg = (state_lcg * 1664525L + 1013904223L) & 0xFFFFFFFFL
+      (state_lcg % m.to_int64()).to_int()
+    }
+    let states = ["running", "exited", "stopped"]
+    let mutate = fn() -> Unit {
+      let row = next_n(120) - 5
+      let jid = "j" + next_n(13).to_string()
+      let sess = "s" + next_n(3).to_string()
+      let st = states[next_n(3)]
+      let wv = next_n(3) - 1
+      let tok = "t" + next_n(11).to_string()
+      match next_n(4) {
+        0 => p3_run(db, "DELETE FROM jobs WHERE rowid=?1", [base_codec::json_int(row)], "fuzz delete")
+        1 => p3_run(db, "INSERT OR IGNORE INTO jobs (rowid, id, session_key, state, watch, token) VALUES (?1,?2,?3,?4,?5,?6)", [base_codec::json_int(row), base_codec::json_str(jid), base_codec::json_str(sess), base_codec::json_str(st), base_codec::json_int(wv), base_codec::json_str(tok)], "fuzz ignore")
+        2 => {
+          let target_row = next_n(120) - 5
+          p3_run(db, "UPDATE OR REPLACE jobs SET rowid=?1, id=?2, session_key=?3, state=?4, watch=?5, token=?6 WHERE rowid=?7", [base_codec::json_int(row), base_codec::json_str(jid), base_codec::json_str(sess), base_codec::json_str(st), base_codec::json_int(wv), base_codec::json_str(tok), base_codec::json_int(target_row)], "fuzz update replace")
+        }
+        _ => p3_run(db, "INSERT OR REPLACE INTO jobs (rowid, id, session_key, state, watch, token) VALUES (?1,?2,?3,?4,?5,?6)", [base_codec::json_int(row), base_codec::json_str(jid), base_codec::json_str(sess), base_codec::json_str(st), base_codec::json_int(wv), base_codec::json_str(tok)], "fuzz insert replace")
+      }
+    }
+    let mut steps = 0
+    let mut done = false
+    while !done {
+      debug_assert(steps < 100, "fuzz prep must converge")
+      match builders_legacy::active_step(db, limit=7) {
+        Ok(d) => { done = d }
+        Err(e) => panic("fuzz active_step: " + p3_step_err_msg(e))
+      }
+      mutate()
+      steps += 1
+    }
+    p3_assert_active_exact(db, "fuzz after publish")
+    for k in 0..<400 {
+      mutate()
+      p3_assert_active_exact(db, "fuzz post " + k.to_string())
+    }
+    db.close()
+    p3_cleanup(dir)
+  }
+
+  // 4. VACUUM and trigger ABORT rollback do not lose jobs during preparation
+  let dir4 = p3_dir("ajup-vac")
+  let db4 = p3_open_legacy_jobs_db(dir4 + "/stillfail.db", false)
+  p3_run(db4, "INSERT INTO jobs (rowid, id, session_key, state, watch, token) VALUES (100,'a','mine','running',1,'a'),(500,'b','mine','running',1,'b'),(900,'c','mine','running',1,'c')", [], "seed vac")
+  match builders_legacy::active_step(db4, limit=1) {
+    Ok(false) => ()
+    Ok(true) => panic("expected incomplete after limit=1")
+    Err(e) => panic(p3_step_err_msg(e))
+  }
+  p3_exec(db4, "VACUUM;", "vacuum mid-prep")
+  p3_exec(db4, "CREATE TRIGGER fail_active_job BEFORE INSERT ON active_job_watch_build WHEN NEW.job='b' BEGIN SELECT RAISE(ABORT, 'failed batch'); END;", "abort trigger")
+  let before_meta = match db4.first("SELECT cursor, end_rowid, complete FROM active_job_upgrade WHERE id=1", []) {
+    Ok(Some(r)) => base_codec::json_stringify(base_codec::json_obj([("c", sql_db::row_val(r, "cursor")), ("e", sql_db::row_val(r, "end_rowid")), ("k", sql_db::row_val(r, "complete"))]))
+    _ => panic("read active_job_upgrade before")
+  }
+  match builders_legacy::active_step(db4, limit=8) {
+    Err(e) => debug_assert(p3_step_err_msg(e).contains("failed batch"), "expected failed batch error, got: " + p3_step_err_msg(e))
+    Ok(_) => panic("expected abort on failed batch")
+  }
+  let after_meta = match db4.first("SELECT cursor, end_rowid, complete FROM active_job_upgrade WHERE id=1", []) {
+    Ok(Some(r)) => base_codec::json_stringify(base_codec::json_obj([("c", sql_db::row_val(r, "cursor")), ("e", sql_db::row_val(r, "end_rowid")), ("k", sql_db::row_val(r, "complete"))]))
+    _ => panic("read active_job_upgrade after")
+  }
+  debug_assert(before_meta == after_meta, "active_job_upgrade rolled back cleanly: " + before_meta + " vs " + after_meta)
+  p3_exec(db4, "DROP TRIGGER fail_active_job;", "drop abort trigger")
+  let mut done4 = false
+  while !done4 {
+    match builders_legacy::active_step(db4, limit=1) { Ok(d) => { done4 = d }; Err(e) => panic(p3_step_err_msg(e)) }
+  }
+  p3_assert_active_exact(db4, "after vac publish")
+  p3_exec(db4, "VACUUM;", "post-publish vacuum")
+  p3_assert_active_exact(db4, "after post-publish vacuum")
+  db4.close()
+  p3_cleanup(dir4)
+
+  // 5. Old writer can insert NULL-id running job during preparation; blocks publish until deleted; rejected after publish
+  let dir5 = p3_dir("ajup-null")
+  let db5 = p3_open_legacy_jobs_db(dir5 + "/stillfail.db", false)
+  let seed5 = db5.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<70 {
+      let _ = t.run("INSERT INTO jobs (id, session_key, state, watch, token) VALUES (?1,'mine','running',?2,?3)", [base_codec::json_str("job-" + i.to_string()), base_codec::json_int(i % 2), base_codec::json_str("tok-" + i.to_string())])?
+    }
+    Ok(())
+  })
+  debug_assert(seed5.is_ok(), "seed 70")
+  match builders_legacy::active_step(db5, limit=10) {
+    Ok(false) => ()
+    _ => panic("expected incomplete on 70 rows")
+  }
+  p3_run(db5, "INSERT INTO jobs (id, session_key, state, watch, token) VALUES (NULL,'mine','running',1,'missing-id')", [], "old writer null id")
+  match builders_legacy::active_step(db5, limit=128) {
+    Err(e) => debug_assert(p3_step_err_msg(e).contains("running job without an id"), "expected null id error, got: " + p3_step_err_msg(e))
+    Ok(_) => panic("active_step must refuse NULL id")
+  }
+  debug_assert(!p3_has(db5, "table", "active_watch_jobs"), "not published while NULL id exists")
+  p3_exec(db5, "DELETE FROM jobs WHERE id IS NULL;", "delete null id")
+  let mut done5 = false
+  while !done5 {
+    match builders_legacy::active_step(db5, limit=10) { Ok(d) => { done5 = d }; Err(e) => panic(p3_step_err_msg(e)) }
+  }
+  debug_assert(db5.run("INSERT INTO jobs (id, session_key, state, watch, token) VALUES (NULL,'mine','running',1,'after')", []).is_err(), "NULL id rejected after publish")
+  debug_assert(p3_count(db5, "SELECT COUNT(*) AS n FROM jobs WHERE token='after'") == 0L, "rejected row not inserted")
+  db5.close()
+  p3_cleanup(dir5)
+
+  // 6. Small old store with missing job id stays readable until the job is gone
+  let dir6 = p3_dir("ajup-null-small")
+  let db6 = p3_open_legacy_jobs_db(dir6 + "/stillfail.db", false)
+  p3_run(db6, "INSERT INTO jobs (id, session_key, state, watch, token) VALUES (NULL,'old','running',0,'missing')", [], "insert null small")
+  debug_assert(station_store::install_active_watches(db6).is_ok(), "small null watches")
+  debug_assert(station_store::install_other_active_jobs(db6).is_ok(), "small null other")
+  debug_assert(station_store::install_remote_queue_index(db6).is_ok(), "small null remote")
+  debug_assert(!p3_has(db6, "table", "active_other_jobs"), "deferred on NULL id")
+  match builders_legacy::active_step(db6) {
+    Err(e) => debug_assert(p3_step_err_msg(e).contains("running job without an id"), "small null err: " + p3_step_err_msg(e))
+    Ok(_) => panic("must reject NULL id")
+  }
+  p3_exec(db6, "DELETE FROM jobs WHERE id IS NULL;", "clear null")
+  let mut done6 = false
+  while !done6 {
+    match builders_legacy::active_step(db6) { Ok(d) => { done6 = d }; Err(e) => panic(p3_step_err_msg(e)) }
+  }
+  debug_assert(p3_count(db6, "SELECT COUNT(*) AS n FROM active_other_jobs") == 0L, "0 rows after cleanup")
+  db6.close()
+  p3_cleanup(dir6)
+}
+
+test "parity(feedback-notice): report_log_tail 300-line/48KiB cap, time-window and session/profile/runtime-session filtering, and POSIX/Windows home scrubbing" {
+  let d1 = p3_dir("fb-log-filter")
+  let base_ms = parse_iso_utc_ms("2026-10-19T12:00:00.000Z")
+  debug_assert(base_ms > 0L, "parse_iso_utc_ms valid")
+  debug_assert(parse_iso_utc_ms("not-a-time") == -1L, "parse_iso_utc_ms invalid")
+  let sample_log = [
+    "2026-10-19T11:00:00.000Z  WARN agents::codex: codex turn error thread=019a-codex-thread error=old",
+    "2026-10-19T11:59:59.000Z  INFO session: turn started session=chat:c-aaa111",
+    "2026-10-19T11:59:59.100Z  WARN agents::codex: codex turn error thread=019a-codex-thread error={\"message\":\"timeout\"} cwd=/Users/ada/work",
+    "2026-10-19T11:59:59.200Z  WARN agents::codex: app-server not replaced profile=pro error=busy",
+    "2026-10-19T11:59:59.300Z  INFO session: turn started session=other",
+    "2026-10-19T11:59:59.400Z  INFO mesh: not held",
+    "2026-10-19T12:05:00.000Z  INFO session: after window session=chat:c-aaa111",
+  ].join("\n") + "\n"
+  debug_assert(station_sys::write_file_atomic(d1 + "/stillfail.log", sample_log.to_bytes()), "write sample log")
+  let filtered = report_log_tail(d1, base_ms - 60000L, base_ms + 60000L, ["chat:c-aaa111", "profile=pro", "019a-codex-thread"], "codex", "/Users/ada")
+  let flines = filtered.split("\n")
+  debug_assert(flines.length() == 3, "expected 3 matching log lines, got " + flines.length().to_string() + ": " + filtered)
+  debug_assert(flines[0].contains("session=chat:c-aaa111"), "line 0 session match")
+  debug_assert(flines[1].contains("cwd=~/work") && !flines[1].contains("/Users/ada"), "line 1 home scrubbed: " + flines[1])
+  debug_assert(flines[2].contains("profile=pro"), "line 2 profile match")
+  debug_assert(scrub_home_path("open /home/alice/repo/a.txt", "/Users/ada") == "open ~/repo/a.txt", "posix /home scrub")
+  debug_assert(scrub_home_path("open C:\\Users\\alice\\repo\\a.txt", "/Users/ada") == "open ~\\repo\\a.txt", "windows C:\\Users scrub")
+  p3_cleanup(d1)
+
+  let d2 = p3_dir("fb-log-cap")
+  let pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  let sb = StringBuilder::new()
+  for i in 0..<1000 {
+    let sec = i / 1000
+    let ms = i % 1000
+    let ms_str = if ms < 10 { "00" + ms.to_string() } else if ms < 100 { "0" + ms.to_string() } else { ms.to_string() }
+    sb.write_string("2026-10-19T12:00:0" + sec.to_string() + "." + ms_str + "Z  INFO session: step " + i.to_string() + " session=k " + pad + "\n")
+  }
+  debug_assert(station_sys::write_file_atomic(d2 + "/stillfail.log", sb.to_string().to_bytes()), "write 1000 lines")
+  let capped = report_log_tail(d2, base_ms, base_ms + 10000L, ["session=k"], "codex", "/h")
+  let clines = capped.split("\n")
+  debug_assert(clines.length() > 0 && clines.length() <= 300, "capped lines <= 300, got " + clines.length().to_string())
+  debug_assert(capped.to_bytes().length() <= 49152, "capped bytes <= 48 KiB, got " + capped.to_bytes().length().to_string())
+  debug_assert(clines[clines.length() - 1].contains("step 999 "), "newest line kept: " + clines[clines.length() - 1])
+  p3_cleanup(d2)
+
+  // 3. 500 short lines (< 48 KiB total) -> strictly capped at exactly 300 newest lines
+  let d3 = p3_dir("fb-log-lines")
+  let sb3 = StringBuilder::new()
+  for i in 0..<500 {
+    let ms_str = if i < 10 { "00" + i.to_string() } else if i < 100 { "0" + i.to_string() } else { i.to_string() }
+    sb3.write_string("2026-10-19T12:00:00." + ms_str + "Z INFO s: #" + i.to_string() + " session=k\n")
+  }
+  debug_assert(station_sys::write_file_atomic(d3 + "/stillfail.log", sb3.to_string().to_bytes()), "write 500 short lines")
+  let capped_lines = report_log_tail(d3, base_ms, base_ms + 10000L, ["session=k"], "codex", "/h")
+  let slines = capped_lines.split("\n")
+  debug_assert(slines.length() == 300, "short lines must be capped at exact 300, got " + slines.length().to_string())
+  debug_assert(slines[0].contains("#200 ") && slines[299].contains("#499 "), "kept newest 300 lines")
+  p3_cleanup(d3)
+}
+
+test "parity(active-jobs): RUNNING_JOBS_AT_LEAST_SQL EXPLAIN QUERY PLAN and running_jobs_at_least 20-job cap across sessions" {
+  let d = p3_dir("aj-limit")
+  let db = wt_setup_db(d)
+  debug_assert(station_store::install_active_watches(db).is_ok(), "install_active_watches")
+  debug_assert(station_store::install_other_active_jobs(db).is_ok(), "install_other_active_jobs")
+  let seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<50 {
+      let _ = t.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log,watch) VALUES(?1,'b',?1,'true','/',?2,'running',1,'/dev/null',?3)",
+        [base_codec::json_str("b-" + i.to_string()), base_codec::json_str("tb-" + i.to_string()), base_codec::json_int(if i == 0 { 1 } else { 0 })],
+      )?
+    }
+    let _ = t.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log,watch) VALUES('a-0','a','a-0','true','/','ta-0','running',1,'/dev/null',0)", [])?
+    Ok(())
+  })
+  debug_assert(seed.is_ok(), "seed jobs")
+  let plan = aaa_explain(db, station_store::RUNNING_JOBS_AT_LEAST_SQL, [base_codec::json_str("b"), base_codec::json_int(19)])
+  debug_assert(plan.contains("active_watch_jobs_session (session=?)"), "watch index seek: " + plan)
+  debug_assert(plan.contains("active_other_jobs USING PRIMARY KEY (session=?)"), "other PK seek: " + plan)
+  debug_assert(!plan.contains("SCAN active_watch_jobs") && !plan.contains("SCAN active_other_jobs"), "no scan: " + plan)
+  debug_assert(station_store::running_jobs_at_least(db, "b", 20).unwrap_or(false), "b has >= 20")
+  debug_assert(station_store::running_jobs_at_least(db, "b", 50).unwrap_or(false), "b has >= 50")
+  debug_assert(!station_store::running_jobs_at_least(db, "b", 51).unwrap_or(true), "b does not have 51")
+  debug_assert(station_store::running_jobs_at_least(db, "a", 1).unwrap_or(false), "a has 1")
+  debug_assert(!station_store::running_jobs_at_least(db, "a", 2).unwrap_or(true), "a does not have 2")
+  db.close()
+  p3_cleanup(d)
+}
+
+test "parity(agy-machine): active -journal busy, corrupt DB invalid_db/unreadable, and zh/en i18n wording without leaking internals" {
+  let d = p3_dir("agy-err")
+  // Verify zh/en i18n wording for agy import errors contains no SQLite/OS internals or paths
+  for key in ["station.session.agyUpdating", "station.session.agyAlreadyInProfile", "station.session.agyUnreadable"] {
+    let en = station_ops::tr(station_ops::Lang::En, key, [])
+    let zh = station_ops::tr(station_ops::Lang::Zh, key, [])
+    debug_assert(en != "" && en != key && zh != "" && zh != key, "missing i18n for " + key)
+    debug_assert(!en.contains("SQLITE") && !en.contains("ENOENT") && !en.contains("/"), "no internals in en " + key)
+    debug_assert(!zh.contains("SQLITE") && !zh.contains("ENOENT") && !zh.contains("/"), "no internals in zh " + key)
+  }
+  let conv_id = "aaaaaaaa-0000-4000-8000-000000000001"
+  let src_conv = d + "/gemini/antigravity/conversations"
+  let src_log_dir = d + "/gemini/antigravity/brain/" + conv_id + "/.system_generated/logs"
+  let profile_home = d + "/profile"
+  debug_assert(station_sys::mkdir_p(src_conv) && station_sys::mkdir_p(src_log_dir) && station_sys::mkdir_p(profile_home), "mkdir agy fixture")
+  let src_db = src_conv + "/" + conv_id + ".db"
+  debug_assert(station_sys::write_file_atomic(src_log_dir + "/transcript.jsonl", "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>hi</USER_REQUEST>\"}\n".to_bytes()), "write transcript")
+  let sdb = match sql_db::Db::create(src_db) { Ok(x) => x; Err(e) => panic(e.message) }
+  p3_exec(sdb, "CREATE TABLE trajectory_meta(cascade_id TEXT, trajectory_id TEXT); INSERT INTO trajectory_meta VALUES('" + conv_id + "','" + conv_id + "');", "seed src db")
+  sdb.close()
+  debug_assert(station_sys::write_file_atomic(src_db + "-journal", "active".to_bytes()), "write journal")
+  let stop = host_runtime::CancelToken::new()
+  match agy_import_files_unlocked(conv_id, src_db, profile_home, stop) {
+    Err(code) => debug_assert(code == "busy", "active -journal must return busy, got: " + code)
+    Ok(_) => panic("active -journal must fail")
+  }
+  let _ = station_sys::unlink(src_db + "-journal")
+  debug_assert(station_sys::write_file_atomic(src_db, "not a sqlite file".to_bytes()), "corrupt src db")
+  match agy_import_files_unlocked(conv_id, src_db, profile_home, stop) {
+    Err(code) => debug_assert(code == "invalid_db" || code == "unreadable", "corrupt db must return invalid_db/unreadable, got: " + code)
+    Ok(_) => panic("corrupt db must fail")
+  }
+  p3_cleanup(d)
+}

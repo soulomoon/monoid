@@ -664,6 +664,180 @@ test("Announcements.take and publish skip SQLite writes when cached state is alr
   }
 });
 
+test("D158: cold-cache Announcements.take avoids write locks when DB is current, warms cache, and ScopeDirectory.take batches writes into one transaction", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { ScopeDirectory } = await import("../src/mesh/scope-directory.ts");
+  const dir = mkdtempSync(join(tmpdir(), "mesh-announcements-d158-"));
+  const dbPath = join(dir, "mesh.db");
+  const source = new DatabaseSync(":memory:");
+  const target = new DatabaseSync(dbPath);
+  const blocker = new DatabaseSync(dbPath);
+  try {
+    target.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 1;");
+    blocker.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 1;");
+    const origin = new Announcements(source);
+    const rev1 = origin.publish(scope, descriptor(1234), signer);
+    const rev2 = origin.publish(scope, descriptor(1235), signer);
+
+    // 1) Pre-seed rev2 in DB via blocker, then open a cold Announcements(target) whose #cache is empty.
+    const seeder = new Announcements(blocker);
+    assert.equal(seeder.take(rev2, scope, allowed), true);
+    const cold = new Announcements(target);
+    assert.equal(cold.list(scope, allowed).length, 0);
+
+    // Hold SQLite write lock from blocker: cold-cache take(rev2) and take(rev1) must short-circuit via
+    // read-only WAL SELECT without acquiring a write lock, and warm #cache with DB's rev2!
+    blocker.exec("BEGIN IMMEDIATE");
+    try {
+      assert.equal(cold.take(rev2, scope, allowed), false, "cold-cache take(rev2) must not block on write lock");
+      assert.equal(cold.take(rev1, scope, allowed), false, "cold-cache take(rev1) must hit warmed cache");
+      assert.equal(cold.list(scope, allowed).length, 1, "cold-cache read-only hit must warm #cache with DB row");
+      assert.equal(JSON.parse(cold.list(scope, allowed)[0]!.body).revision, 2);
+    } finally {
+      blocker.exec("ROLLBACK");
+    }
+
+    // 2) Batching in ScopeDirectory.take: 4 distinct new peer announcements must commit in 1 single write transaction,
+    //    reject atomically on bad signature, and subsequent no-op exchange must do 0 SQLite writes and 0 extra load() calls.
+    const peers = [81, 82, 83, 84].map((fill) => {
+      const pk = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.alloc(32, fill)]), format: "der", type: "pkcs8" });
+      const id = createPublicKey(pk).export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+      const s = { id, sign: (text: string) => sign(null, Buffer.from(text), pk).toString("hex") };
+      const peerDb = new DatabaseSync(":memory:");
+      const src = new Announcements(peerDb);
+      const rec = src.publish(scope, descriptor(2000 + fill, { node: id, privateKey: pk }), s);
+      return { id, pk, s, peerDb, src, rec };
+    });
+    const batchDb = new DatabaseSync(":memory:");
+    let beginCount = 0;
+    let insertRuns = 0;
+    const trackedDb = new Proxy(batchDb, {
+      get(obj, prop, receiver) {
+        if (prop === "exec") {
+          return (sql: string) => {
+            if (/^\s*BEGIN\s+IMMEDIATE\b/i.test(sql)) beginCount++;
+            return obj.exec(sql);
+          };
+        }
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = obj.prepare(sql);
+            if (/INSERT\s+INTO\s+mesh_announcements\b/i.test(sql)) {
+              return new Proxy(stmt, {
+                get(sObj, sProp, sRecv) {
+                  if (sProp === "run") {
+                    return (...args: unknown[]) => {
+                      insertRuns++;
+                      return (sObj.run as (...a: unknown[]) => unknown)(...args);
+                    };
+                  }
+                  const v = Reflect.get(sObj, sProp, sObj);
+                  return typeof v === "function" ? v.bind(sObj) : v;
+                },
+              });
+            }
+            return stmt;
+          };
+        }
+        const v = Reflect.get(obj, prop, obj);
+        return typeof v === "function" ? v.bind(obj) : v;
+      },
+    });
+    let loadCalls = 0;
+    const keptBatch = new Announcements(trackedDb, async () => { loadCalls++; return []; });
+    const endpoint = { meshConfigure: async () => descriptor(), meshRemove: async () => {} } as any;
+    const directory = new ScopeDirectory(endpoint, keptBatch, signer, () => {}, (e) => { throw e; });
+    try {
+      const allNodes = new Set([node, ...peers.map((p) => p.id)]);
+      await directory.set([{ scope, nodes: allNodes, generations: new Map(), transit: true, relayUrls: [] }]);
+      beginCount = 0;
+      insertRuns = 0;
+      await directory.take(scope, peers.map((p) => p.rec));
+      assert.equal(beginCount, 1, `expected 1 batched BEGIN IMMEDIATE for 4 new peers, got ${beginCount}`);
+      assert.equal(insertRuns, 4, `expected 4 INSERT executions inside 1 tx, got ${insertRuns}`);
+
+      // Atomic rejection: bad signature on 2nd record writes nothing for 1st genuinely newer (rev 2) record either.
+      const p0Next = peers[0]!.src.publish(scope, descriptor(3002, { node: peers[0]!.id, privateKey: peers[0]!.pk }), peers[0]!.s);
+      assert.equal(JSON.parse(p0Next.body).revision, 2);
+      const bad = { body: peers[1]!.rec.body, signature: "00".repeat(64) };
+      beginCount = 0;
+      insertRuns = 0;
+      assert.throws(() => directory.take(scope, [p0Next, bad]), /signature/);
+      assert.equal(beginCount, 0);
+      assert.equal(insertRuns, 0);
+      assert.equal(JSON.parse(keptBatch.list(scope, new Set([peers[0]!.id]))[0]!.body).revision, 1);
+
+      // No-op exchange on already-applied scope must do 0 SQLite writes and 0 redundant load() calls.
+      const loadsBefore = loadCalls;
+      beginCount = 0;
+      insertRuns = 0;
+      const reply = await directory.exchange(scope, { give: [peers[0]!.rec, peers[1]!.rec], want: [peers[0]!.id] });
+      assert.equal(reply.records.length, 1);
+      assert.equal(beginCount, 0, "no-op exchange must not open BEGIN IMMEDIATE");
+      assert.equal(insertRuns, 0, "no-op exchange must not run INSERT");
+      assert.equal(loadCalls, loadsBefore, "no-op exchange on applied scope must not re-run reconcile/load");
+
+      // Active outer transaction must be rejected before touching DB or cache so rollback cannot poison #cache.
+      const txDb = new DatabaseSync(":memory:");
+      try {
+        const txKept = new Announcements(txDb);
+        txDb.exec("BEGIN IMMEDIATE");
+        try {
+          assert.throws(() => txKept.takeMany([peers[0]!.rec], scope, allNodes), /active transaction/);
+        } finally {
+          txDb.exec("ROLLBACK");
+        }
+        assert.equal(txKept.list(scope, allNodes).length, 0, "rejected active-tx call must not populate cache");
+        assert.equal(txKept.take(peers[0]!.rec, scope, allNodes), true, "subsequent call outside tx persists cleanly");
+      } finally {
+        txDb.close();
+      }
+
+      // Retry after failed meshConfigure: once an announcement is persisted & cached, a transient meshConfigure
+      // failure must leave reconcile pending so retrying exchange with the same announcement re-applies the peer.
+      const retryDb = new DatabaseSync(":memory:");
+      let configures = 0;
+      let appliedPeers: unknown[] = [];
+      const retryEndpoint = {
+        meshConfigure: async (cfg: { peers: unknown[] }) => {
+          configures++;
+          if (configures === 2) throw new Error("transient native configure failure");
+          appliedPeers = cfg.peers;
+          return descriptor();
+        },
+        meshRemove: async () => {},
+      } as any;
+      const retryDir = new ScopeDirectory(retryEndpoint, new Announcements(retryDb), signer, () => {}, () => {});
+      try {
+        await retryDir.set([{ scope, nodes: new Set([node, peers[0]!.id]), generations: new Map(), transit: true, relayUrls: [] }]);
+        assert.equal(configures, 1);
+        assert.equal(appliedPeers.length, 0);
+        await assert.rejects(() => retryDir.exchange(scope, { give: [peers[0]!.rec], want: [] }), /transient native configure failure/);
+        assert.equal(configures, 2);
+        assert.equal(appliedPeers.length, 0);
+        // Same announcement resent: already persisted & cached, but must retry reconcile and apply peer.
+        await retryDir.exchange(scope, { give: [peers[0]!.rec], want: [] });
+        assert.equal(configures, 3, "retry after failed meshConfigure must re-run reconcile");
+        assert.equal(appliedPeers.length, 1, "retried reconcile must apply the persisted peer");
+      } finally {
+        retryDir.close();
+        retryDb.close();
+      }
+    } finally {
+      directory.close();
+      batchDb.close();
+      for (const p of peers) p.peerDb.close();
+    }
+  } finally {
+    blocker.close();
+    target.close();
+    source.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Through a hub (mesh/hub-sync.ts): the directory is exchanged with the hub as one peer (HUB_PEER), never with each
 // station of the workspace, and again as the hub tells of another station's change.
 test("through a hub the mesh directory is exchanged with the hub alone, none with each station", async () => {

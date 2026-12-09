@@ -10,7 +10,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { type Fs, type Stat, direct } from "../drive/fs.ts";
-import { BATCH, GEN, HASH, STATION, WORKSPACE, type Head, asHead, genMade } from "./format.ts";
+import { BATCH, GEN, HASH, STATION, WORKSPACE, type Head, asHead, genMade, isHex64 } from "./format.ts";
 import { MANIFEST_MAX_BYTES, type ResolvedManifest, loadTranscriptManifest, manifestAllRefs, readStreamBounded } from "./manifest.ts";
 import { isSkippableSendFileError, openVerifiedFile } from "./verified-file.ts";
 import { log } from "../ops/log.ts";
@@ -421,7 +421,7 @@ export class FolderPlace implements Place {
       gens.push({ gen, head: await this.#head(join(dir, gen, "head.json")), batches: (await this.#list(join(dir, gen, "log"))).filter((b) => BATCH.test(b)).sort() });
     }
     gens.sort((a, b) => genMade(a.gen) - genMade(b.gen) || (a.gen < b.gen ? -1 : 1));
-    return { gens, files: (await this.#list(join(dir, "files"))).filter((f) => HASH.test(f)) };
+    return { gens, files: (await this.#list(join(dir, "files"))).filter(isHex64) };
   }
 
   /// Strict inventory for source-side handover: propagates `EACCES`/`EIO` from directory listing instead of returning
@@ -459,7 +459,7 @@ export class FolderPlace implements Place {
       gens.push({ gen, head, batches });
     }
     gens.sort((a, b) => genMade(a.gen) - genMade(b.gen) || (a.gen < b.gen ? -1 : 1));
-    const files = (await this.#listStrict(join(dir, "files"))).filter((f) => HASH.test(f));
+    const files = (await this.#listStrict(join(dir, "files"))).filter(isHex64);
     return {
       gens,
       files,
@@ -955,7 +955,7 @@ export async function level(
   // transcripts the place holds, and says it is partial, so that the whole one is put after them.
   if (sendableTranscripts > 0 && k.to !== own.head.to) {
     const partial = partialHead(own.head, k.files, resolvedTf);
-    await place.put(ws, origin, own.head.gen, "head", "head.json", Buffer.from(JSON.stringify(partial, null, 1)), partial);
+    await place.put(ws, origin, own.head.gen, "head", "head.json", Buffer.from(JSON.stringify(partial)), partial);
     k.to = own.head.to;
     k.made = -1;
     k.keptTargetFiles = undefined;
@@ -964,7 +964,8 @@ export async function level(
   }
   for (const hash of lackingTranscripts) await send(hash, true);
   // D72a invariant: outgoing wire `put("head")` continues to carry inline `transcriptFiles` (never switches wire to
-  // `transcriptManifest`) so any rollback to an older station never misinterprets the head.
+  // `transcriptManifest`) so any rollback to an older station never misinterprets the head, and copies at the same
+  // `to` across targets with different `includeTranscripts` settings never conflict.
   let wireHead: Head = own.head;
   if (own.head.transcriptManifest !== undefined) {
     const { transcriptManifest: _, ...rest } = own.head;
@@ -1018,7 +1019,7 @@ export async function level(
     }
   }
   if (!preserveTargetHead && (k.to !== own.head.to || k.made !== own.head.made || selfUnverified)) {
-    await place.put(ws, origin, own.head.gen, "head", "head.json", Buffer.from(JSON.stringify(wireHead, null, 1)), wireHead);
+    await place.put(ws, origin, own.head.gen, "head", "head.json", Buffer.from(JSON.stringify(wireHead)), wireHead);
     k.to = own.head.to;
     k.made = own.head.made;
     k.keptTargetFiles = undefined;
@@ -1170,24 +1171,47 @@ export async function headsLogicallyEqual(
 
 /// Brings `to` level with what `from` holds of another station's copies (a station that holds them and is not one of
 /// those that should, handing them over): every generation, nothing dropped. Whether `to` holds all of it now.
-export async function handOver(from: FolderPlace, to: Place, ws: string, origin: string): Promise<boolean> {
+/// Whether an unfinished generation (`g.head === null`, on-disk batches present) is provably covered by a complete
+/// non-partial published head of the exact same generation on `theirs`: every batch in `g.batches` must be directly
+/// referenced by `theirs`'s complete head and present on disk at `theirs`. When direct proof is absent (e.g. partial
+/// head, unreferenced orphan batch on target, or a differently hashed batch), the unfinished generation is retained
+/// safely while per-origin exponential handover backoff prevents polling storms.
+function unfinishedGenCovered(g: Holding, theirs: Held): boolean {
+  if (g.batches.length === 0) return true;
+  const t = theirs.gens.find((x) => x.gen === g.gen);
+  if (t?.head == null || t.head.partial === true) return false;
+  if (!hasAllBatches(t.batches, t.head.batches)) return false;
+  const referenced = new Set(t.head.batches);
+  for (const b of g.batches) {
+    if (!referenced.has(b)) return false;
+  }
+  return true;
+}
+
+export async function handOver(from: FolderPlace, to: Place, ws: string, origin: string, opts?: { mine?: Held; onUploaded?: () => void }): Promise<boolean> {
   let mine: Held;
-  try {
-    mine = await from.heldStrict(ws, origin);
-  } catch {
-    return false;
+  if (opts?.mine !== undefined) {
+    mine = opts.mine;
+  } else {
+    try {
+      mine = await from.heldStrict(ws, origin);
+    } catch {
+      return false;
+    }
   }
   if (mine.hasUnverifiedHead === true) return false;
   const theirs = await to.held(ws, origin);
   const readMine: ReadPlaceObject = (hash, maxBytes) => from.readBounded(ws, origin, null, hash, maxBytes);
   const readTheirs = placeObjectReader(to, ws, origin);
-  const files = new Set(theirs.files);
+  const files = mine.files.length > 0 ? new Set(theirs.files) : undefined;
+  let uploaded = false;
   for (const hash of mine.files) {
-    if (files.has(hash)) continue;
+    if (files!.has(hash)) continue;
     const path = await from.pathOf(ws, origin, null, hash);
     if (path !== null) {
       try {
         await to.putFile(ws, origin, hash, path);
+        uploaded = true;
       } catch (e) {
         if (isSkippableSendFileError(e)) {
           log.warn("replica", "skipping single unverified/missing file during handOver", { hash: hash.slice(0, 12), error: (e as Error).message });
@@ -1199,8 +1223,9 @@ export async function handOver(from: FolderPlace, to: Place, ws: string, origin:
   }
   for (const g of mine.gens) {
     if (g.head === null) {
-      // Unfinished generation with on-disk batches but no published head.json: never approve source deletion.
-      if (g.batches.length > 0) return false;
+      // Unfinished generation with on-disk batches but no published head.json: only safe to drop if `to` already
+      // holds a whole published head for this exact generation covering every orphan batch.
+      if (!unfinishedGenCovered(g, theirs)) return false;
       continue;
     }
     const t = theirs.gens.find((x) => x.gen === g.gen);
@@ -1209,7 +1234,10 @@ export async function handOver(from: FolderPlace, to: Place, ws: string, origin:
     for (const b of g.head.batches) {
       if (has.has(b)) continue;
       const bytes = await from.read(ws, origin, g.gen, b);
-      if (bytes !== null) await to.put(ws, origin, g.gen, "batch", b, bytes);
+      if (bytes !== null) {
+        await to.put(ws, origin, g.gen, "batch", b, bytes);
+        uploaded = true;
+      }
     }
     // 2. Decide whether to put head independently from batch upload:
     //    NEVER call `to.put("head")` when `to` already holds a full head at `t.head.to >= g.head.to`
@@ -1260,21 +1288,26 @@ export async function handOver(from: FolderPlace, to: Place, ws: string, origin:
       wireHead = hasTf ? { ...rest, transcriptFiles: tf } : rest;
     }
     try {
-      await to.put(ws, origin, g.gen, "head", "head.json", Buffer.from(JSON.stringify(wireHead, null, 1)), wireHead);
+      await to.put(ws, origin, g.gen, "head", "head.json", Buffer.from(JSON.stringify(wireHead)), wireHead);
+      uploaded = true;
     } catch (e) {
       if (e instanceof Error && e.message.includes("head conflict:")) return false;
       throw e;
     }
   }
-  return holdsAllLogical(mine, await to.held(ws, origin), { readMine, readTheirs });
+  if (uploaded) opts?.onUploaded?.();
+  const after = uploaded ? await to.held(ws, origin) : theirs;
+  return holdsAllLogical(mine, after, { readMine, readTheirs, ...(uploaded ? {} : { theirsFiles: files }) });
 }
 
 /// Synchronous check whether `theirs` holds as much as `mine` for inline heads (strictly refuses `partial` for full).
 export function holdsAll(mine: Held, theirs: Held): boolean {
-  const files = new Set(theirs.files);
-  if (mine.files.some((f) => !files.has(f))) return false;
+  if (mine.files.length > 0) {
+    const files = new Set(theirs.files);
+    if (mine.files.some((f) => !files.has(f))) return false;
+  }
   return mine.gens.every((g) => {
-    if (g.head === null) return g.batches.length === 0;
+    if (g.head === null) return unfinishedGenCovered(g, theirs);
     const t = theirs.gens.find((x) => x.gen === g.gen);
     if (t?.head == null) return false;
     if (!hasAllBatches(t.batches, g.head.batches) || !hasAllBatches(t.batches, t.head.batches)) return false;
@@ -1300,14 +1333,13 @@ export function holdsAll(mine: Held, theirs: Held): boolean {
 export async function holdsAllLogical(
   mine: Held,
   theirs: Held,
-  opts: { readMine?: ReadPlaceObject; readTheirs?: ReadPlaceObject } = {},
+  opts: { readMine?: ReadPlaceObject; readTheirs?: ReadPlaceObject; theirsFiles?: ReadonlySet<string> } = {},
 ): Promise<boolean> {
   if (mine.hasUnverifiedHead === true) return false;
-  const theirsFiles = new Set(theirs.files);
   const mineManifestMeta = new Set<string>();
   for (const g of mine.gens) {
     if (g.head === null) {
-      if (g.batches.length > 0) return false;
+      if (!unfinishedGenCovered(g, theirs)) return false;
       continue;
     }
     const t = theirs.gens.find((x) => x.gen === g.gen);
@@ -1357,9 +1389,12 @@ export async function holdsAllLogical(
       if (!isSubsetFileMap(mineTf, theirsTf)) return false;
     }
   }
-  for (const f of mine.files) {
-    if (mineManifestMeta.has(f)) continue;
-    if (!theirsFiles.has(f)) return false;
+  if (mine.files.length > 0) {
+    const theirsFiles = opts.theirsFiles ?? new Set(theirs.files);
+    for (const f of mine.files) {
+      if (mineManifestMeta.has(f)) continue;
+      if (!theirsFiles.has(f)) return false;
+    }
   }
   return true;
 }

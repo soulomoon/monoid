@@ -1,5 +1,6 @@
-import { bearerToken, readJson, reply } from "./auth";
+import { reply } from "./auth";
 import type { Env } from "./env";
+import { hubBearerToken, readRequestBytes, sha256B64Url } from "./hub-identity";
 
 export const HUB_COUNTERS = [
   "bytes_in", "bytes_out", "messages_routed", "inbox_delivered", "fanout_frames", "client_life_fanned",
@@ -15,13 +16,6 @@ export type HubLoad = { hub_id: string; time: number; nats_connected: boolean } 
 
 const MAX_REPORT_BYTES = 64 * 1024;
 
-export const hubReportUrl = (origin: string) => `${origin.replace(/\/+$/, "")}/v1/hub/load`;
-
-export async function hubReportTokenHash(token: string): Promise<string> {
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 function parseHubLoad(input: Record<string, unknown>): HubLoad | null {
   const { hub_id, time, nats_connected } = input;
   if (typeof hub_id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(hub_id)) return null;
@@ -36,18 +30,28 @@ function parseHubLoad(input: Record<string, unknown>): HubLoad | null {
 }
 
 export async function receiveHubLoad(request: Request, env: Env): Promise<Response> {
-  const token = bearerToken(request);
-  const directory = env.DIRECTORY.getByName("primary");
-  if (!token || !await directory.verifyHubReportToken(await hubReportTokenHash(token))) return reply({ error: "forbidden" }, 403);
-  if (Number(request.headers.get("content-length")) > MAX_REPORT_BYTES) return reply({ error: "body_too_large" }, 413);
-  let input: Record<string, unknown>;
+  const token = hubBearerToken(request);
+  if (!token) return reply({ error: "forbidden" }, 403);
+  let rawBytes: Uint8Array;
   try {
-    input = await readJson(request, MAX_REPORT_BYTES);
+    rawBytes = await readRequestBytes(request, MAX_REPORT_BYTES);
   } catch (error) {
     const tooLarge = error instanceof Error && error.message === "body_too_large";
     return reply({ error: tooLarge ? "body_too_large" : "invalid_request" }, tooLarge ? 413 : 400);
   }
-  const load = parseHubLoad(input);
+  const bsh = await sha256B64Url(rawBytes);
+  const directory = env.DIRECTORY.getByName("primary");
+  const authResult = await directory.verifyHubLoad(token, bsh);
+  if (authResult === "unavailable") return reply({ error: "hub_identity_unavailable" }, 503);
+  if (authResult !== "ok") return reply({ error: "forbidden" }, 403);
+  let input: unknown;
+  try {
+    input = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(rawBytes));
+  } catch {
+    return reply({ error: "invalid_request" }, 400);
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) return reply({ error: "invalid_request" }, 400);
+  const load = parseHubLoad(input as Record<string, unknown>);
   if (load === null) return reply({ error: "invalid_request" }, 400);
   await env.RELAY_LOAD.getByName("primary").recordHubLoad(load);
   return reply({ ok: true });

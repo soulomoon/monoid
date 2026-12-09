@@ -1,0 +1,414 @@
+import "base_codec"
+import "crypto"
+import "form"
+import "station_cloud"
+import "station_mesh"
+import "station_rules_bridge"
+
+// Adversarial security & protocol parity tests for waiting moved station hello
+// `lock.{person,bodies}` mending + rotated `cloud_keys` re-verification
+// (Node `station/src/mesh/serve.ts` `broughtForState` / `inLockBringing` / `check`,
+//  `station/test/lock-moved.test.ts:165-183, 273-443`).
+
+fn lmh_make_jwt(kid : String, seed : Bytes, ws : String, sub : String, role : String, dev : String, now : Int64) -> String {
+  let head = base_codec::json_stringify(base_codec::json_obj([
+    ("alg", base_codec::json_str("EdDSA")),
+    ("typ", base_codec::json_str("stillfail-member+jwt")),
+    ("kid", base_codec::json_str(kid)),
+  ]))
+  let claims = base_codec::json_stringify(base_codec::json_obj([
+    ("iss", base_codec::json_str("stillfail-cloud")),
+    ("sub", base_codec::json_str(sub)),
+    ("email", base_codec::json_str(sub + "@x")),
+    ("name", base_codec::json_str(sub)),
+    ("ws", base_codec::json_str(ws)),
+    ("role", base_codec::json_str(role)),
+    ("device", base_codec::json_str(dev)),
+    ("sid", base_codec::json_str("s1")),
+    ("iat", base_codec::json_int64(now)),
+    ("exp", base_codec::json_int64(now + 3600L)),
+  ]))
+  let h64 = base_codec::base64url_encode(head.to_bytes())
+  let c64 = base_codec::base64url_encode(claims.to_bytes())
+  let msg = h64 + "." + c64
+  let sig = match crypto::ed25519_sign(seed, msg.to_bytes()) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  msg + "." + base_codec::base64url_encode(sig)
+}
+
+fn lmh_jwk_set(kid : String, seed : Bytes) -> form::Json {
+  let pk = match crypto::ed25519_public_key(seed) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  let x = base_codec::base64url_encode(pk)
+  form::Json::Obj([
+    ("keys", form::Json::Arr([
+      form::Json::Obj([
+        ("kty", form::Json::Str("OKP")),
+        ("crv", form::Json::Str("Ed25519")),
+        ("kid", form::Json::Str(kid)),
+        ("x", form::Json::Str(x)),
+      ]),
+    ])),
+  ])
+}
+
+fn lmh_genesis_with_keys(
+  ws : String,
+  members : Array[form::Json],
+  devices : Array[form::Json],
+  stations : Array[String],
+  cloud_keys : form::Json,
+  owner_seed : Bytes,
+) -> form::Json {
+  let st_arr : Array[form::Json] = []
+  for i in 0..<stations.length() {
+    st_arr.push(form::Json::Obj([("key", form::Json::Str(stations[i])), ("name", form::Json::Str("s" + i.to_string()))]))
+  }
+  let body = form::Json::Obj([
+    ("owner", form::Json::Str("alice")),
+    ("origins", form::Json::Arr([form::Json::Str("https://app.still.fail")])),
+    ("rp_id", form::Json::Str("app.still.fail")),
+    ("cloud_keys", cloud_keys),
+    ("members", form::Json::Arr(members)),
+    ("devices", form::Json::Arr(devices)),
+    ("passkeys", form::Json::Arr([])),
+    ("stations", form::Json::Arr(st_arr)),
+    ("gateways", form::Json::Arr([])),
+  ])
+  let (_, raw) = match sign_lock_entry_json(ws, 0L, None, "genesis", form::json_stringify(body), owner_seed) {
+    Ok(p) => p
+    Err(_) => ("", "{}")
+  }
+  match form::parse_json(raw) { Ok(j) => j; Err(_) => form::Json::Null }
+}
+
+fn lmh_endpoint_proof(ws : String, base_seed : Bytes, device_id : String) -> String {
+  let msg = endpoint_signed_bytes(ws, device_id)
+  let sig = match crypto::ed25519_sign(base_seed, msg) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  crypto::bytes_to_hex(sig)
+}
+
+fn lmh_hello_line(
+  kid : String,
+  grant_s : Bytes,
+  ws : String,
+  sub : String,
+  role : String,
+  dev_seed : Bytes,
+  now : Int64,
+  extra_lock : Array[(String, base_codec::Json)],
+) -> base_codec::Json {
+  let dev_pk = lp_pub_hex(dev_seed)
+  let lock_fields : Array[(String, base_codec::Json)] = [
+    ("device", base_codec::json_str(dev_pk)),
+    ("proof", base_codec::json_str(lmh_endpoint_proof(ws, dev_seed, dev_pk))),
+  ]
+  for kv in extra_lock { lock_fields.push(kv) }
+  base_codec::json_obj([
+    ("credential", base_codec::json_str(lmh_make_jwt(kid, grant_s, ws, sub, role, dev_pk, now))),
+    ("lock", base_codec::json_obj(lock_fields)),
+  ])
+}
+
+fn lmh_is_waiting(store : station_cloud::CloudStore, now_d : Double) -> Bool {
+  match store.locked(now_d) { Some(l) => l.waiting; None => false }
+}
+
+test "waiting moved station: hello carrying owner lock.{person,bodies} (and person-only) mends waiting via verify_member and admits" {
+  let ws = "ws-wait-mend"
+  let now = 1700000500L
+  let now_d = now.to_double()
+  let st0 = lp_pub_hex(lp_seed(2101))
+  let alice_s = lp_seed(2102)
+  let bob_s = lp_seed(2103)
+  let alice_pk = lp_pub_hex(alice_s)
+  let bob_pk = lp_pub_hex(bob_s)
+  let grant_s = lp_seed(2104)
+  let jwks = lmh_jwk_set("k1", grant_s)
+
+  let a_gen = lp_person_genesis("alice", alice_s, "alice")
+  let a_root = station_cloud::hash_of_entry(a_gen)
+  let b_gen = lp_person_genesis("bob", bob_s, "bob")
+  let b_root = station_cloud::hash_of_entry(b_gen)
+
+  let g = lmh_genesis_with_keys(
+    ws,
+    [lrp_member_j("alice", "owner"), lrp_member_j("bob", "admin")],
+    [lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk), lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk)],
+    [st0],
+    jwks,
+    alice_s,
+  )
+  let mv = lrp_moved(ws, station_cloud::hash_of_entry(g), a_root, alice_s)
+
+  let (ae1, ab1) = lp_person_say("alice", alice_s, a_gen, a_gen, 1L, ws, "open", [
+    ("origins", form::Json::Arr([form::Json::Str("https://app.still.fail")])),
+    ("rp_id", form::Json::Str("app.still.fail")),
+    ("cloud_keys", jwks),
+    ("email", form::Json::Str("alice@x")),
+  ], None, lrp_rep("a1", 16))
+  let (ae2, ab2) = lp_person_say("alice", alice_s, a_gen, ae1, 2L, ws, "member", [
+    ("sub", form::Json::Str("bob")),
+    ("email", form::Json::Str("bob@x")),
+    ("lock", form::Json::Str(b_root)),
+    ("role", form::Json::Str("admin")),
+  ], Some(station_rules_bridge::body_hash(ab1).unwrap_or("")), lrp_rep("a2", 16))
+  let (ae3, ab3) = lp_person_say("alice", alice_s, a_gen, ae2, 3L, ws, "station", [
+    ("key", form::Json::Str(st0)),
+  ], Some(station_rules_bridge::body_hash(ab2).unwrap_or("")), lrp_rep("a3", 16))
+  let a_entries_b : Array[base_codec::Json] = [
+    station_rules_bridge::form_to_base(a_gen),
+    station_rules_bridge::form_to_base(ae1),
+    station_rules_bridge::form_to_base(ae2),
+    station_rules_bridge::form_to_base(ae3),
+  ]
+  let a_bodies_b : Array[base_codec::Json] = [
+    station_rules_bridge::form_to_base(ab1),
+    station_rules_bridge::form_to_base(ab2),
+    station_rules_bridge::form_to_base(ab3),
+  ]
+
+  let fs = FaultFs::new()
+  let cloud_j = base_codec::json_obj([
+    ("origin", base_codec::json_str("https://app.still.fail")),
+    ("station", base_codec::json_str(st0)),
+    ("workspace", base_codec::json_str(ws)),
+    ("workspace_name", base_codec::json_str("Team")),
+    ("name", base_codec::json_str("s0")),
+    ("relay_url", base_codec::json_str("")),
+    ("relay_urls", base_codec::json_arr([])),
+    ("grant_keys", station_rules_bridge::form_to_base(jwks)),
+    ("peers", base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str(st0))])])),
+    ("revocations", base_codec::json_arr([])),
+  ])
+  fs.files.set("/w1/mesh/cloud.json", base_codec::json_stringify(cloud_j))
+  let store = station_cloud::CloudStore::open("/w1", fs.as_fs())
+  debug_assert(store.take_lock([g, mv], Some(now_d)).is_ok(), "take_lock")
+  let _ = take_person_chain(store, "bob", ws, [b_gen], true, now_d)
+  let plane = lo_plane(store, 2101, st0, false)
+  debug_assert(lmh_is_waiting(store, now_d), "station must start waiting without root log")
+
+  // Bob without root log is refused with NOT_GIVEN_WAITING / lock_station.
+  let bob_plain = lmh_hello_line("k1", grant_s, ws, "bob", "admin", bob_s, now, [])
+  match plane.verify_member(bob_plain, bob_pk, now) {
+    Err((_, why, reason)) => {
+      debug_assert(why == station_mesh::NOT_GIVEN_WAITING, "waiting refusal message")
+      debug_assert(reason == "lock_station", "waiting refusal reason")
+    }
+    Ok(_) => debug_assert(false, "bob must not be admitted while waiting")
+  }
+
+  // Alice's hello carries lock.{person, bodies}: mends waiting and admits Alice as owner.
+  let alice_full = lmh_hello_line("k1", grant_s, ws, "alice", "owner", alice_s, now, [
+    ("person", base_codec::json_arr(a_entries_b)),
+    ("bodies", base_codec::json_arr(a_bodies_b)),
+  ])
+  match plane.verify_member(alice_full, alice_pk, now) {
+    Ok((v, _, _, _, _, _)) => debug_assert(v.role == "owner", "alice admitted as owner")
+    Err((_, why, _)) => debug_assert(false, "alice should be admitted: " + why)
+  }
+  debug_assert(plane.members.recheck, "mending waiting must flag recheck")
+  debug_assert(!lmh_is_waiting(store, now_d), "station must no longer be waiting")
+  debug_assert(store.bodies().values().length() == 3, "all 3 committed bodies persisted")
+
+  // Bob is now admitted normally without needing hello.lock.
+  match plane.verify_member(bob_plain, bob_pk, now) {
+    Ok((v, _, _, _, _, _)) => debug_assert(v.role == "admin", "bob admitted as admin after mend")
+    Err((_, why, _)) => debug_assert(false, "bob should be admitted after mend: " + why)
+  }
+
+  // Real client hello shape (only lock.person, no lock.bodies) also exits waiting and admits owner.
+  let fs2 = FaultFs::new()
+  fs2.files.set("/w2/mesh/cloud.json", base_codec::json_stringify(cloud_j))
+  let store2 = station_cloud::CloudStore::open("/w2", fs2.as_fs())
+  debug_assert(store2.take_lock([g, mv], Some(now_d)).is_ok(), "take_lock2")
+  let plane2 = lo_plane(store2, 2101, st0, false)
+  let alice_person_only = lmh_hello_line("k1", grant_s, ws, "alice", "owner", alice_s, now, [
+    ("person", base_codec::json_arr(a_entries_b)),
+  ])
+  match plane2.verify_member(alice_person_only, alice_pk, now) {
+    Ok((v, _, _, _, _, _)) => debug_assert(v.role == "owner", "person-only hello admits owner")
+    Err((_, why, _)) => debug_assert(false, "person-only hello should admit: " + why)
+  }
+  debug_assert(!lmh_is_waiting(store2, now_d), "person-only hello clears waiting")
+}
+
+test "waiting moved station: adversarial hellos (non-root, forged, bad json, >64 bodies cap, cross-ws, unauth, rotated cloud_keys) fail closed" {
+  let ws = "ws-wait-adv"
+  let ws_other = "ws-wait-other"
+  let now = 1700000600L
+  let now_d = now.to_double()
+  let st0 = lp_pub_hex(lp_seed(2111))
+  let alice_s = lp_seed(2112)
+  let bob_s = lp_seed(2113)
+  let rogue_s = lp_seed(2114)
+  let alice_pk = lp_pub_hex(alice_s)
+  let bob_pk = lp_pub_hex(bob_s)
+  let rogue_pk = lp_pub_hex(rogue_s)
+  let old_grant_s = lp_seed(2115)
+  let new_grant_s = lp_seed(2116)
+  let fake_grant_s = lp_seed(2117)
+  let old_jwks = lmh_jwk_set("k-old", old_grant_s)
+  let new_jwks = lmh_jwk_set("k-new", new_grant_s)
+  let fake_jwks = lmh_jwk_set("k-fake", fake_grant_s)
+
+  let a_gen = lp_person_genesis("alice", alice_s, "alice")
+  let a_root = station_cloud::hash_of_entry(a_gen)
+  let b_gen = lp_person_genesis("bob", bob_s, "bob")
+  let r_gen = lp_person_genesis("alice", rogue_s, "rogue-alice")
+  let (re1, rb1) = lp_person_say("alice", rogue_s, r_gen, r_gen, 1L, ws_other, "open", [
+    ("origins", form::Json::Arr([form::Json::Str("https://app.still.fail")])),
+    ("rp_id", form::Json::Str("app.still.fail")),
+    ("cloud_keys", old_jwks),
+    ("email", form::Json::Str("alice@x")),
+  ], None, lrp_rep("b1", 16))
+
+  let g = lmh_genesis_with_keys(
+    ws,
+    [lrp_member_j("alice", "owner"), lrp_member_j("bob", "admin")],
+    [lrp_device_j(alice_pk, "alice", "ed25519:" + alice_pk), lrp_device_j(bob_pk, "bob", "ed25519:" + bob_pk)],
+    [st0],
+    old_jwks,
+    alice_s,
+  )
+  let mv = lrp_moved(ws, station_cloud::hash_of_entry(g), a_root, alice_s)
+
+  // Alice's real root log rotates cloud_keys to new_jwks!
+  let (ae1, ab1) = lp_person_say("alice", alice_s, a_gen, a_gen, 1L, ws, "open", [
+    ("origins", form::Json::Arr([form::Json::Str("https://app.still.fail")])),
+    ("rp_id", form::Json::Str("app.still.fail")),
+    ("cloud_keys", new_jwks),
+    ("email", form::Json::Str("alice@x")),
+  ], None, lrp_rep("c1", 16))
+  let a_entries_b : Array[base_codec::Json] = [station_rules_bridge::form_to_base(a_gen), station_rules_bridge::form_to_base(ae1)]
+  let a_bodies_b : Array[base_codec::Json] = [station_rules_bridge::form_to_base(ab1)]
+
+  let fs = FaultFs::new()
+  let cloud_j = base_codec::json_obj([
+    ("origin", base_codec::json_str("https://app.still.fail")),
+    ("station", base_codec::json_str(st0)),
+    ("workspace", base_codec::json_str(ws)),
+    ("workspace_name", base_codec::json_str("Team")),
+    ("name", base_codec::json_str("s0")),
+    ("relay_url", base_codec::json_str("")),
+    ("relay_urls", base_codec::json_arr([])),
+    ("grant_keys", station_rules_bridge::form_to_base(fake_jwks)),
+    ("peers", base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str(st0))])])),
+    ("revocations", base_codec::json_arr([])),
+  ])
+  fs.files.set("/wa/mesh/cloud.json", base_codec::json_stringify(cloud_j))
+  let store = station_cloud::CloudStore::open("/wa", fs.as_fs())
+  debug_assert(store.take_lock([g, mv], Some(now_d)).is_ok(), "take_lock adv")
+  let plane = lo_plane(store, 2111, st0, false)
+  let pc_path = station_cloud::person_chains_path(store.data)
+  let bodies_path = store.bodies().path.unwrap_or("")
+
+  // (a) Unauthenticated / fake-plane-key JWT carrying valid alice root + bodies MUST NOT exit waiting or write disk/memory.
+  let unauth_line = lmh_hello_line("k-fake", fake_grant_s, ws, "alice", "owner", alice_s, now, [
+    ("person", base_codec::json_arr(a_entries_b)),
+    ("bodies", base_codec::json_arr(a_bodies_b)),
+  ])
+  match plane.verify_member(unauth_line, alice_pk, now) {
+    Err((None, _, reason)) => debug_assert(reason == "credential_refused", "unauth hello must fail credential_refused")
+    _ => debug_assert(false, "unauth hello must not admit")
+  }
+  debug_assert(lmh_is_waiting(store, now_d), "unauth hello must not exit waiting")
+  debug_assert(store.person_chains.length() == 0 && store.bodies().values().length() == 0, "unauth zero memory pollution")
+  debug_assert(!fs.files.contains(pc_path) && !fs.files.contains(bodies_path), "unauth zero disk pollution")
+
+  // (b) Non-owner (Bob) bringing his own log (genesis != root) + uncommitted body: fail-closed, zero pollution.
+  let bob_hello = lmh_hello_line("k-old", old_grant_s, ws, "bob", "admin", bob_s, now, [
+    ("person", base_codec::json_arr([station_rules_bridge::form_to_base(b_gen)])),
+    ("bodies", base_codec::json_arr([station_rules_bridge::form_to_base(ab1)])),
+  ])
+  match plane.verify_member(bob_hello, bob_pk, now) {
+    Err((_, _, reason)) => debug_assert(reason == "lock_station", "non-root log must stay waiting")
+    Ok(_) => debug_assert(false, "non-root log must not admit")
+  }
+  debug_assert(store.person_chains.length() == 0 && store.bodies().values().length() == 0, "non-root zero pollution")
+
+  // (c) Cross-workspace / rogue-owner log (genesis != root) + cross-ws body: fail-closed, zero pollution.
+  let rogue_hello = lmh_hello_line("k-old", old_grant_s, ws, "alice", "owner", alice_s, now, [
+    ("person", base_codec::json_arr([station_rules_bridge::form_to_base(r_gen), station_rules_bridge::form_to_base(re1)])),
+    ("bodies", base_codec::json_arr([station_rules_bridge::form_to_base(rb1)])),
+  ])
+  match plane.verify_member(rogue_hello, alice_pk, now) {
+    Err((_, _, reason)) => debug_assert(reason == "lock_station", "rogue/cross-ws log must stay waiting")
+    Ok(_) => debug_assert(false, "rogue/cross-ws log must not admit")
+  }
+  debug_assert(store.person_chains.length() == 0 && store.bodies().values().length() == 0, "cross-ws zero pollution")
+
+  // (d) Tampered signature on root log + malformed JSON shapes: fail-closed, zero pollution.
+  let tampered_gen = match station_rules_bridge::form_to_base(a_gen) {
+    Obj(fs_a) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in fs_a {
+        if kv.0 == "sig" { out.push(("sig", base_codec::json_str(lrp_rep("00", 64)))) } else { out.push(kv) }
+      }
+      base_codec::json_obj(out)
+    }
+    other => other
+  }
+  let bad_extras : Array[Array[(String, base_codec::Json)]] = [
+    [("person", base_codec::json_arr([tampered_gen]))],
+    [("person", base_codec::json_str("not-an-array")), ("bodies", base_codec::json_int(42))],
+    [("person", base_codec::json_arr([])), ("bodies", base_codec::json_arr([base_codec::json_str("junk")]))],
+  ]
+  for extra in bad_extras {
+    let bh = lmh_hello_line("k-old", old_grant_s, ws, "alice", "owner", alice_s, now, extra)
+    match plane.verify_member(bh, alice_pk, now) {
+      Err((_, _, reason)) => debug_assert(reason == "lock_station", "corrupt hello must stay waiting")
+      Ok(_) => debug_assert(false, "corrupt hello must not admit")
+    }
+  }
+  debug_assert(store.person_chains.length() == 0 && store.bodies().values().length() == 0, "corrupt hellos zero pollution")
+  debug_assert(!fs.files.contains(pc_path) && !fs.files.contains(bodies_path), "corrupt hellos zero disk writes")
+
+  // (e) M10: hello.lock.bodies exceeding BROUGHT_MOST (64) MUST be ignored (65 bodies -> 0 taken),
+  //     while bringing the valid root log still works without accepting the oversized bodies batch.
+  let fs_cap = FaultFs::new()
+  fs_cap.files.set("/wc/mesh/cloud.json", base_codec::json_stringify(cloud_j))
+  let store_cap = station_cloud::CloudStore::open("/wc", fs_cap.as_fs())
+  debug_assert(store_cap.take_lock([g, mv], Some(now_d)).is_ok(), "take_lock cap")
+  let over_bodies : Array[base_codec::Json] = [station_rules_bridge::form_to_base(ab1)]
+  for _ in 0..<BROUGHT_MOST { over_bodies.push(base_codec::json_obj([("kind", base_codec::json_str("pad"))])) }
+  debug_assert(over_bodies.length() == BROUGHT_MOST + 1, "65 bodies exceeds BROUGHT_MOST")
+  let cap_hello = base_codec::json_obj([
+    ("lock", base_codec::json_obj([
+      ("person", base_codec::json_arr(a_entries_b)),
+      ("bodies", base_codec::json_arr(over_bodies)),
+    ])),
+  ])
+  debug_assert(brought_for_state(store_cap, ws, None, cap_hello, now_d), "root log taken")
+  debug_assert(store_cap.bodies().values().length() == 0, "M10: >64 hello.lock.bodies MUST NOT be persisted")
+
+  // (f) Rotated cloud_keys re-verification: old-key JWT on UNAPPROVED rogue device brings valid alice root + rotated `open`:
+  //     exits waiting, immediately re-verifies JWT against new_jwks, rejects with plain credential_refused (viewer=None)
+  //     and ZERO lock metadata leaked in refusal!
+  let rotated_line = lmh_hello_line("k-old", old_grant_s, ws, "alice", "owner", rogue_s, now, [
+    ("person", base_codec::json_arr(a_entries_b)),
+    ("bodies", base_codec::json_arr(a_bodies_b)),
+  ])
+  match plane.verify_member(rotated_line, rogue_pk, now) {
+    Err((viewer_opt, why, reason)) => {
+      debug_assert(viewer_opt is None, "rotated key failure must NOT return viewer (no lock metadata leak)")
+      debug_assert(reason == "credential_refused", "rotated key failure must be credential_refused")
+      let ref_line = build_lock_refusal(store, viewer_opt, why, reason, rotated_line, now).line
+      debug_assert(base_codec::json_get(ref_line, "code") is None, "no code leaked")
+      debug_assert(base_codec::json_get(ref_line, "lock") is None, "no lock head leaked")
+      debug_assert(base_codec::json_get(ref_line, "person") is None, "no person chains leaked")
+      debug_assert(base_codec::json_get(ref_line, "entries") is None, "no entries leaked")
+      debug_assert(base_codec::json_get(ref_line, "left") is None, "no left approvers leaked")
+      debug_assert(base_codec::json_get(ref_line, "out") is None, "no out removals leaked")
+    }
+    Ok(_) => debug_assert(false, "old grant key must NOT be admitted after open rotated cloud_keys")
+  }
+  debug_assert(!lmh_is_waiting(store, now_d), "station exited waiting after valid root+open")
+
+  // (g) Reconnecting with new_grant_s on Alice's approved device succeeds!
+  let good_line = lmh_hello_line("k-new", new_grant_s, ws, "alice", "owner", alice_s, now, [
+    ("person", base_codec::json_arr(a_entries_b)),
+  ])
+  match plane.verify_member(good_line, alice_pk, now) {
+    Ok((v, _, _, _, _, _)) => debug_assert(v.role == "owner", "new grant key admits alice as owner")
+    Err((_, why, _)) => debug_assert(false, "new grant key should admit alice: " + why)
+  }
+}

@@ -19,6 +19,7 @@ import { calledCode } from "../src/move/scheduler.ts";
 import { sayCodeOf } from "../src/move/module.ts";
 import { Refused } from "../src/mesh/bus.ts";
 import { RenewRefused, renewAnswer } from "../src/accounts/console.ts";
+import { ModelUnsupportedError } from "../src/agents/runtime.ts";
 import { errorBack } from "../src/sessions/mb-actor.ts";
 import { leaderNameOf } from "../src/sessions/chat-configure.ts";
 import type { ThreadRow } from "../src/store/rows.ts";
@@ -178,6 +179,14 @@ test("an agent that could not start: a Said's code nested as why, a provider's f
     const bare = cannotStartWordsCoded(new Error("spawn ENOENT"));
     assert.equal(bare.text, withSaid(t("station.notice.cannotStart"), "spawn ENOENT"));
     assert.deepEqual(bare.code, { key: "station.notice.cannotStart" });
+    // (FB-121: ModelUnsupportedError formats with actionable station.failure.modelUnsupported, including across errorBack)
+    const unsupported = cannotStartWordsCoded(new ModelUnsupportedError("agy session/set_model: Unknown model ID: gemini-4-argon", "p1"));
+    assert.equal(unsupported.text, withSaid(t("station.notice.cannotStartWhy", { why: t("station.failure.modelUnsupported") }), "agy session/set_model: Unknown model ID: gemini-4-argon"));
+    assert.deepEqual(unsupported.code, { key: "station.notice.cannotStartWhy", args: { why: { key: "station.failure.modelUnsupported" } } });
+    valid(unsupported.code);
+    const roundTripped = errorBack({ message: "agy session/set_model: Unknown model ID: gemini-4-argon", said: false, modelUnsupported: true, modelUnsupportedProfile: "p1" });
+    assert.ok(roundTripped instanceof ModelUnsupportedError);
+    assert.deepEqual(cannotStartWordsCoded(roundTripped).code, unsupported.code);
     // (a Said made in another language than the station's: its words as it said them, its code the same)
     const other = new Said(code("station.claudeAuth.lockFailed"), lang === "zh" ? "en" : "zh");
     assert.equal(cannotStartWordsCoded(other).text, t("station.notice.cannotStartWhy", { why: other.message }));

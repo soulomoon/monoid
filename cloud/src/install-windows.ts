@@ -80,24 +80,317 @@ __PRODUCTS__
 if (-not $Token -and $env:STILLFAIL_TOKEN) { $Token = $env:STILLFAIL_TOKEN }
 function Say([string]$text) { Write-Host $text }
 function Fail([string]$text) { [Console]::Error.WriteLine($text); exit 1 }
-# Downloads $url to $file (none: its answer returned), tried again after each of STILLFAIL_DOWNLOAD_PAUSES (seconds; a
-# test's 0 0 0) where it failed on the way: no answer, a connection broken (main 0a099ace's station-update 43880021498,
-# 2026-11-16, on macOS's curl), a gateway's 502, 503 or 504. A refusal (404, 403, 500) is the same when asked again.
+# Downloads $url to $file (none: its answer returned). For files on servers supporting HTTP byte ranges with a strong
+# ETag (app.still.fail's /releases/), files >= STILLFAIL_DOWNLOAD_MIN_PARALLEL (default 4 MiB) are fetched across
+# STILLFAIL_DOWNLOAD_JOBS (default 4) parallel range streams, each resuming with If-Range on disconnect without
+# discarding downloaded bytes, and restarting cleanly if the ETag changes mid-transfer. Smaller files and non-Range
+# servers use a single resumable stream. Transient network errors and 502/503/504 are retried after each of
+# STILLFAIL_DOWNLOAD_PAUSES (seconds; default 1 2 4 4 8 8 10 10; a test's 0 0 0); 4xx/500 refusals fail immediately.
 function Download([string]$url, [string]$file) {
-  $pauses = if ($null -ne $env:STILLFAIL_DOWNLOAD_PAUSES) { @(-split $env:STILLFAIL_DOWNLOAD_PAUSES) } else { @(1, 2, 4) }
-  for ($i = 0; ; $i++) {
-    try {
-      if ($file) { Invoke-WebRequest -UseBasicParsing $url -OutFile $file; return }
-      return Invoke-WebRequest -UseBasicParsing $url
-    } catch {
-      $status = $null
-      try { $status = [int]$_.Exception.Response.StatusCode } catch {}
-      if ($file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
-      if ($i -ge $pauses.Count -or ($status -and $status -notin 502, 503, 504)) { throw }
-      $seconds = $pauses[$i]
-      [Console]::Error.WriteLine(__SAY(cloud.install.downloadAgain, seconds=$seconds))
-      Start-Sleep -Seconds ([int]$seconds)
+  $pauses = if ($null -ne $env:STILLFAIL_DOWNLOAD_PAUSES) { @(-split $env:STILLFAIL_DOWNLOAD_PAUSES) } else { @(1, 2, 4, 4, 8, 8, 10, 10) }
+  if (-not $file) {
+    for ($i = 0; ; $i++) {
+      try {
+        return Invoke-WebRequest -UseBasicParsing $url
+      } catch {
+        $status = $null
+        try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+        if ($i -ge $pauses.Count -or ($status -and $status -notin 502, 503, 504)) { throw }
+        $seconds = $pauses[$i]
+        [Console]::Error.WriteLine(__SAY(cloud.install.downloadAgain, seconds=$seconds))
+        Start-Sleep -Seconds ([int]$seconds)
+      }
     }
+  }
+  $jobs = 4
+  if ($env:STILLFAIL_DOWNLOAD_JOBS -and ($env:STILLFAIL_DOWNLOAD_JOBS -as [int]) -ge 1) { $jobs = [int]$env:STILLFAIL_DOWNLOAD_JOBS }
+  $minPar = 4194304
+  if ($env:STILLFAIL_DOWNLOAD_MIN_PARALLEL -and ($env:STILLFAIL_DOWNLOAD_MIN_PARALLEL -as [long]) -ge 0) { $minPar = [long]$env:STILLFAIL_DOWNLOAD_MIN_PARALLEL }
+  Add-Type -AssemblyName System.Net.Http
+  $handler = New-Object System.Net.Http.HttpClientHandler
+  $handler.AllowAutoRedirect = $true
+  $client = New-Object System.Net.Http.HttpClient($handler)
+  $client.Timeout = [TimeSpan]::FromSeconds(120)
+  try {
+    for ($round = 0; $round -lt 3; $round++) {
+      $total = $null
+      $etag = $null
+      $probed = $false
+      $doneWhole = $false
+      if ($jobs -gt 1) {
+        for ($i = 0; ; $i++) {
+          $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $url)
+          $req.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue(0, 0)
+          $resp = $null
+          $status = $null
+          try {
+            $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            $status = [int]$resp.StatusCode
+            if ($status -eq 200) {
+              $fs = [IO.File]::Create($file)
+              try {
+                $s = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                $buf = New-Object byte[] 65536
+                while ($true) {
+                  $rt = $s.ReadAsync($buf, 0, $buf.Length)
+                  if (-not $rt.Wait(30000)) { try { $resp.Dispose() } catch {}; throw (New-Object System.IO.IOException('download stalled')) }
+                  $n = $rt.GetAwaiter().GetResult()
+                  if ($n -le 0) { break }
+                  $fs.Write($buf, 0, $n)
+                }
+              } finally { $fs.Dispose() }
+              $doneWhole = $true
+              break
+            }
+            if ($status -eq 206) {
+              $cr = $resp.Content.Headers.ContentRange
+              if ($cr -and $cr.Length) { $total = [long]$cr.Length }
+              if ($resp.Headers.ETag -and -not $resp.Headers.ETag.IsWeak) { $etag = $resp.Headers.ETag.Tag }
+              $fs = [IO.File]::Create($file)
+              try {
+                $s = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                $buf = New-Object byte[] 4096
+                while ($true) {
+                  $rt = $s.ReadAsync($buf, 0, $buf.Length)
+                  if (-not $rt.Wait(30000)) { try { $resp.Dispose() } catch {}; throw (New-Object System.IO.IOException('download stalled')) }
+                  $n = $rt.GetAwaiter().GetResult()
+                  if ($n -le 0) { break }
+                  $fs.Write($buf, 0, $n)
+                }
+              } finally { $fs.Dispose() }
+              $probed = $true
+              break
+            }
+            $ex = New-Object System.Exception("HTTP $status")
+            $ex | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = $status }) -Force
+            throw $ex
+          } catch {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            if ($i -ge $pauses.Count -or ($status -and $status -notin 200, 206, 502, 503, 504)) { throw }
+            $seconds = $pauses[$i]
+            [Console]::Error.WriteLine(__SAY(cloud.install.downloadAgain, seconds=$seconds))
+            Start-Sleep -Seconds ([int]$seconds)
+          } finally {
+            if ($resp) { $resp.Dispose() }
+            $req.Dispose()
+          }
+        }
+        if ($doneWhole) { return }
+        if (-not $probed) { throw (New-Object System.Exception('download probe failed')) }
+        if ($total -and $total -eq 1) { return }
+      }
+      if ($total -and $total -ge $minPar -and $jobs -gt 1 -and $etag) {
+        $pdir = Join-Path ([IO.Path]::GetTempPath()) ('stillfail-dl-' + [guid]::NewGuid().ToString('N'))
+        New-Object IO.DirectoryInfo($pdir) | Out-Null
+        [IO.Directory]::CreateDirectory($pdir) | Out-Null
+        try {
+          Move-Item -LiteralPath $file (Join-Path $pdir 'part.0') -Force
+          $chunkSz = [long][Math]::Ceiling($total / [double]$jobs)
+          $workerScript = {
+            param($wUrl, $wEtag, $wStart, $wEnd, $wPart, $wPauses)
+            Add-Type -AssemblyName System.Net.Http
+            $wh = New-Object System.Net.Http.HttpClientHandler
+            $wh.AllowAutoRedirect = $true
+            $wc = New-Object System.Net.Http.HttpClient($wh)
+            $wc.Timeout = [TimeSpan]::FromSeconds(120)
+            $want = $wEnd - $wStart + 1
+            $stalls = 0
+            try {
+              while ($true) {
+                $have = if (Test-Path -LiteralPath $wPart) { (Get-Item -LiteralPath $wPart).Length } else { 0L }
+                if ($have -eq $want) { return 'OK' }
+                if ($have -gt $want) { return 'ERR:overflow' }
+                $from = $wStart + $have
+                $wreq = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $wUrl)
+                $wreq.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue($from, $wEnd)
+                $wreq.Headers.TryAddWithoutValidation('If-Range', $wEtag) | Out-Null
+                $wresp = $null
+                $wstatus = $null
+                $gained = 0L
+                try {
+                  $wresp = $wc.SendAsync($wreq, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                  $wstatus = [int]$wresp.StatusCode
+                  if ($wstatus -eq 200) { return 'ETAG_CHANGED' }
+                  if ($wstatus -ne 206) {
+                    if ($wstatus -notin 502, 503, 504) { return "ERR:HTTP $wstatus" }
+                    throw (New-Object System.Exception("HTTP $wstatus"))
+                  }
+                  $ws = $wresp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                  $wfs = [IO.File]::Open($wPart, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+                  try {
+                    $wbuf = New-Object byte[] 65536
+                    while ($true) {
+                      $wrt = $ws.ReadAsync($wbuf, 0, $wbuf.Length)
+                      if (-not $wrt.Wait(30000)) { try { $wresp.Dispose() } catch {}; throw (New-Object System.IO.IOException('download stalled')) }
+                      $wn = $wrt.GetAwaiter().GetResult()
+                      if ($wn -le 0) { break }
+                      $wfs.Write($wbuf, 0, $wn)
+                      $gained += $wn
+                    }
+                  } finally { $wfs.Dispose() }
+                } catch {
+                  if ($wstatus -and $wstatus -notin 200, 206, 502, 503, 504) { return "ERR:HTTP $wstatus" }
+                  if ($gained -gt 0) {
+                    $stalls = 0
+                    Start-Sleep -Seconds 1
+                    continue
+                  }
+                  if ($stalls -ge $wPauses.Count) { return ('ERR:' + $_.Exception.Message) }
+                  $wsec = [int]$wPauses[$stalls]
+                  $stalls++
+                  if ($wsec -gt 0) { Start-Sleep -Seconds $wsec }
+                } finally {
+                  if ($wresp) { $wresp.Dispose() }
+                  $wreq.Dispose()
+                }
+              }
+            } finally {
+              $wc.Dispose()
+              $wh.Dispose()
+            }
+          }
+          $pool = [RunspaceFactory]::CreateRunspacePool(1, $jobs)
+          $pool.Open()
+          $tasks = @()
+          try {
+            for ($c = 0; $c -lt $jobs; $c++) {
+              $cs = $c * $chunkSz
+              if ($cs -ge $total) { break }
+              $ce = [Math]::Min($total - 1, $cs + $chunkSz - 1)
+              $ps = [PowerShell]::Create()
+              $ps.RunspacePool = $pool
+              $null = $ps.AddScript($workerScript).AddArgument($url).AddArgument($etag).AddArgument($cs).AddArgument($ce).AddArgument((Join-Path $pdir ("part." + $c))).AddArgument($pauses)
+              $tasks += @{ Ps = $ps; Handle = $ps.BeginInvoke(); Part = (Join-Path $pdir ("part." + $c)) }
+            }
+            $etagChanged = $false
+            $firstErr = $null
+            foreach ($t in $tasks) {
+              $res = $t.Ps.EndInvoke($t.Handle)
+              $t.Ps.Dispose()
+              $val = if ($res -and $res.Count -gt 0) { [string]$res[$res.Count - 1] } else { 'ERR:empty' }
+              if ($val -eq 'ETAG_CHANGED') { $etagChanged = $true }
+              elseif ($val -ne 'OK' -and -not $firstErr) { $firstErr = $val }
+            }
+          } finally {
+            $pool.Close()
+            $pool.Dispose()
+          }
+          if ($etagChanged) { continue }
+          if ($firstErr) { throw (New-Object System.Exception("parallel download failed: $firstErr")) }
+          $outFs = [IO.File]::Create($file)
+          try {
+            $mbuf = New-Object byte[] 131072
+            foreach ($t in $tasks) {
+              $inFs = [IO.File]::OpenRead($t.Part)
+              try {
+                while (($mn = $inFs.Read($mbuf, 0, $mbuf.Length)) -gt 0) { $outFs.Write($mbuf, 0, $mn) }
+              } finally { $inFs.Dispose() }
+            }
+          } finally { $outFs.Dispose() }
+          if ((Get-Item -LiteralPath $file).Length -ne $total) {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            throw (New-Object System.Exception('downloaded size mismatch'))
+          }
+          return
+        } finally {
+          Remove-Item -LiteralPath $pdir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      }
+      # Single-stream download: resume with Range+If-Range only when a strong ETag guarantees the same representation;
+      # without a strong ETag, discard the 1-byte probe and fetch a complete 200 response to avoid cross-version splicing.
+      if (-not $etag) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue; $total = $null }
+      $stalls = 0
+      $bestOffset = if ($etag -and (Test-Path -LiteralPath $file)) { (Get-Item -LiteralPath $file).Length } else { 0L }
+      $restartRound = $false
+      while ($true) {
+        $have = if ($etag -and (Test-Path -LiteralPath $file)) { (Get-Item -LiteralPath $file).Length } else { 0L }
+        if ($total -and $etag -and $have -eq $total) { return }
+        $sreq = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $url)
+        if ($have -gt 0 -and $etag) {
+          $sreq.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue($have, $null)
+          $sreq.Headers.TryAddWithoutValidation('If-Range', $etag) | Out-Null
+        }
+        $sresp = $null
+        $status = $null
+        try {
+          $sresp = $client.SendAsync($sreq, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+          $status = [int]$sresp.StatusCode
+          if ($status -eq 200) {
+            # Switch ETag and expected total BEFORE overwriting $file so a mid-body disconnect never compares
+            # new bytes against a stale representation's length. Reset high-water mark only on a genuinely new ETag.
+            $prevEtag = $etag
+            $etag = if ($sresp.Headers.ETag -and -not $sresp.Headers.ETag.IsWeak) { $sresp.Headers.ETag.Tag } else { $null }
+            if ($etag -ne $prevEtag) { $bestOffset = 0L }
+            $total = if ($null -ne $sresp.Content.Headers.ContentLength) { [long]$sresp.Content.Headers.ContentLength } else { $null }
+            $sfs = [IO.File]::Create($file)
+            try {
+              $ss = $sresp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+              $sbuf = New-Object byte[] 65536
+              while ($true) {
+                $srt = $ss.ReadAsync($sbuf, 0, $sbuf.Length)
+                if (-not $srt.Wait(30000)) { try { $sresp.Dispose() } catch {}; throw (New-Object System.IO.IOException('download stalled')) }
+                $sn = $srt.GetAwaiter().GetResult()
+                if ($sn -le 0) { break }
+                $sfs.Write($sbuf, 0, $sn)
+              }
+            } finally { $sfs.Dispose() }
+            if ($null -ne $total -and (Get-Item -LiteralPath $file).Length -ne $total) {
+              throw (New-Object System.Exception('response ended early'))
+            }
+            return
+          }
+          if ($status -eq 206 -and $etag) {
+            $sfs = [IO.File]::Open($file, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            try {
+              $ss = $sresp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+              $sbuf = New-Object byte[] 65536
+              while ($true) {
+                $srt = $ss.ReadAsync($sbuf, 0, $sbuf.Length)
+                if (-not $srt.Wait(30000)) { try { $sresp.Dispose() } catch {}; throw (New-Object System.IO.IOException('download stalled')) }
+                $sn = $srt.GetAwaiter().GetResult()
+                if ($sn -le 0) { break }
+                $sfs.Write($sbuf, 0, $sn)
+              }
+            } finally { $sfs.Dispose() }
+            $haveNow = (Get-Item -LiteralPath $file).Length
+            if (-not $total -or $haveNow -eq $total) { return }
+            throw (New-Object System.Exception('partial stream ended early'))
+          }
+          if ($status -eq 416) {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            $restartRound = $true
+            break
+          }
+          $ex = New-Object System.Exception("HTTP $status")
+          $ex | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = $status }) -Force
+          throw $ex
+        } catch {
+          if ($status -and $status -notin 200, 206, 502, 503, 504) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue; throw }
+          if (-not $etag) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+          $haveAfter = if ($etag -and (Test-Path -LiteralPath $file)) { (Get-Item -LiteralPath $file).Length } else { 0L }
+          if ($etag -and $haveAfter -gt $bestOffset) {
+            $bestOffset = $haveAfter
+            $stalls = 0
+            [Console]::Error.WriteLine(__SAY(cloud.install.downloadAgain, seconds=1))
+            Start-Sleep -Seconds 1
+            continue
+          }
+          if ($stalls -ge $pauses.Count) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue; throw }
+          $seconds = $pauses[$stalls]
+          $stalls++
+          [Console]::Error.WriteLine(__SAY(cloud.install.downloadAgain, seconds=$seconds))
+          Start-Sleep -Seconds ([int]$seconds)
+        } finally {
+          if ($sresp) { $sresp.Dispose() }
+          $sreq.Dispose()
+        }
+      }
+      if ($restartRound) { continue }
+    }
+    throw (New-Object System.Exception('download failed after ETag restarts'))
+  } finally {
+    $client.Dispose()
+    $handler.Dispose()
   }
 }
 
@@ -238,7 +531,7 @@ while (-not $installLock) {
     $installLock.Flush()
   } catch [IO.IOException] {
     if ($installLock) { try { $installLock.Dispose() } catch {}; $installLock = $null }
-    if ((Get-Date) -ge $lockDeadline) { Fail 'another stillfail installer is still running for this data directory after 900 s' }
+    if ((Get-Date) -ge $lockDeadline) { Fail (__SAY(cloud.install.busyHere, product=$product)) }
     Start-Sleep 1
   }
 }
@@ -518,7 +811,7 @@ if (-not $Token -and $station -and $sameTask -and $said.handoff -eq 1) {
 }
 
 # By <app> in their command lines: the release's, and one moved aside (app.old-…) on a handover or rollback.
-$ours = { Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($app) -and $_.Name -in 'node.exe', 'stillfail-station.exe', 'stillfail-station-w.exe', 'stillfail-reader.exe', 'stillfail-pion.exe', 'stillfail-station-pion.exe' } }
+$ours = { Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($app) -and $_.Name -in 'node.exe', 'stillfail-station.exe', 'stillfail-station-w.exe', 'stillfail-reader.exe', 'stillfail-pion.exe', 'stillfail-station-pion.exe', 'stillfail-cli.exe' } }
 $prevStarted = if ($said) { $said.startedAt } else { $null }
 $hadPrevTask = $haveTask
 $registeredNewTask = $false
@@ -619,7 +912,7 @@ if (-not $handed) {
     $left = @(& $ours)
     if ($left.Count -gt 0) {
       $pids = ($left | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ', '
-      [Console]::Error.WriteLine("stillfail install: processes still running from release dir: $pids")
+      [Console]::Error.WriteLine(__SAY(cloud.install.win.stillRunning, product=$product; pids=$pids))
     }
   }
   if (-not $swap.done) {

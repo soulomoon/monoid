@@ -1,0 +1,502 @@
+import "base_codec"
+import "jscase"
+import "lock"
+import "sql_db"
+import "station_rules_bridge"
+import "station_vault"
+import "vault"
+
+let LISTING_PREFIX : Int = 32
+
+struct FoundListing {
+  vault : String
+  item : String
+  name : String
+  about : String
+  modes : Array[String]
+  hosts : Array[String]
+  lasts : String
+  owner : String
+  cross : Option[(String, String, String)]
+}
+
+fn with_find_snapshot[T](db : sql_db::Db, sp : String, f : (sql_db::Db) -> Result[T, GrantError]) -> Result[T, GrantError] {
+  if db.autocommit() {
+    db.read_snapshot_err(storage, fn() -> Result[T, GrantError] { f(db) })
+  } else {
+    db.savepoint_err(sp, f, storage)
+  }
+}
+
+fn plain_row_match(row : Map[String, base_codec::Json], owner : String, target : String) -> Result[Option[FoundListing], GrantError] {
+  let id = row_text(row, "id")
+  let body = from_row(row, "body")?
+  match base_codec::json_get(body, "deleted") {
+    Some(Bool(true)) => return Ok(None)
+    _ => ()
+  }
+  let listing = base_codec::json_get(body, "listing").unwrap_or(base_codec::json_null())
+  let name = match field(listing, "name") { "" => field(body, "name"); s => s }
+  if jscase::lower(id) != target && jscase::lower(name) != target {
+    return Ok(None)
+  }
+  let about = match field(listing, "about") { "" => field(body, "about"); s => s }
+  Ok(Some(FoundListing::{
+    vault: "plain",
+    item: id,
+    name: name,
+    about: about,
+    modes: arr(listing, "modes"),
+    hosts: arr(listing, "hosts"),
+    lasts: field(listing, "lasts"),
+    owner: match field(body, "owner") { "" => owner; s => jscase::lower(s) },
+    cross: None,
+  }))
+}
+
+// 32-row prefix early-stop scan for plain listings in one SQLite snapshot (secrets.ts `#findListing`).
+fn find_plain_listing(db : sql_db::Db, ws : String, owner : String, wanted : String) -> Result[Option[FoundListing], GrantError] {
+  let target = jscase::lower(wanted.trim())
+  if target == "" || owner == "" { return Ok(None) }
+  let owner_lc = jscase::lower(owner)
+  with_find_snapshot(db, "vault_find_listing", fn(s : sql_db::Db) -> Result[Option[FoundListing], GrantError] {
+    let prefix = match s.all(
+      "SELECT id, body FROM vault_plain WHERE ws=?1 AND owner<>'' AND LOWER(owner)=?2 ORDER BY id LIMIT ?3",
+      [text(ws), text(owner_lc), base_codec::json_int(LISTING_PREFIX)],
+    ) {
+      Ok(rs) => rs
+      Err(_) => return Err(Storage)
+    }
+    let mut last_id = ""
+    for row in prefix {
+      last_id = row_text(row, "id")
+      match plain_row_match(row, owner_lc, target)? {
+        Some(found) => return Ok(Some(found))
+        None => ()
+      }
+    }
+    if prefix.length() < LISTING_PREFIX {
+      return Ok(None)
+    }
+    let rest = match s.all(
+      "SELECT id, body FROM vault_plain WHERE ws=?1 AND owner<>'' AND LOWER(owner)=?2 AND id>?3 ORDER BY id",
+      [text(ws), text(owner_lc), text(last_id)],
+    ) {
+      Ok(rs) => rs
+      Err(_) => return Err(Storage)
+    }
+    for row in rest {
+      match plain_row_match(row, owner_lc, target)? {
+        Some(found) => return Ok(Some(found))
+        None => ()
+      }
+    }
+    Ok(None)
+  })
+}
+
+fn encrypted_item_match(
+  row : Map[String, base_codec::Json],
+  vault_id : String,
+  vault_epoch : Int64,
+  vault_lasts : String,
+  target : String,
+) -> Result[Option[FoundListing], GrantError] {
+  let id = row_text(row, "id")
+  let body = from_row(row, "body")?
+  match base_codec::json_get(body, "deleted") {
+    Some(Bool(true)) => return Ok(None)
+    _ => ()
+  }
+  let epoch = integer(body, "epoch").unwrap_or(0L)
+  if epoch != vault_epoch { return Ok(None) }
+  let listing = base_codec::json_get(body, "listing").unwrap_or(base_codec::json_null())
+  let name = match field(listing, "name") { "" => field(body, "name"); s => s }
+  if jscase::lower(id) != target && jscase::lower(name) != target {
+    return Ok(None)
+  }
+  let about = match field(listing, "about") { "" => field(body, "about"); s => s }
+  let own_lasts = field(listing, "lasts")
+  Ok(Some(FoundListing::{
+    vault: vault_id,
+    item: id,
+    name: name,
+    about: about,
+    modes: arr(listing, "modes"),
+    hosts: arr(listing, "hosts"),
+    lasts: if own_lasts != "" { own_lasts } else { vault_lasts },
+    owner: "",
+    cross: None,
+  }))
+}
+
+fn scan_vault_items(
+  s : sql_db::Db,
+  ws : String,
+  vrow : Map[String, base_codec::Json],
+  member_sub : String,
+  target : String,
+  short : Bool,
+) -> Result[Option[FoundListing], GrantError] {
+  let vid = row_text(vrow, "id")
+  let vbody = from_row(vrow, "body")?
+  match base_codec::json_get(vbody, "deleted") {
+    Some(Bool(true)) => return Ok(None)
+    _ => ()
+  }
+  if !arr(vbody, "members").contains(member_sub) {
+    return Ok(None)
+  }
+  let v_epoch = integer(vbody, "epoch").unwrap_or(0L)
+  let v_lasts = field(vbody, "lasts")
+  if !short {
+    let rows = match s.all(
+      "SELECT id, body FROM vault_items WHERE ws=?1 AND vault=?2 ORDER BY id",
+      [text(ws), text(vid)],
+    ) {
+      Ok(rs) => rs
+      Err(_) => return Err(Storage)
+    }
+    for row in rows {
+      match encrypted_item_match(row, vid, v_epoch, v_lasts, target)? {
+        Some(found) => return Ok(Some(found))
+        None => ()
+      }
+    }
+    return Ok(None)
+  }
+  let prefix = match s.all(
+    "SELECT id, body FROM vault_items WHERE ws=?1 AND vault=?2 ORDER BY id LIMIT ?3",
+    [text(ws), text(vid), base_codec::json_int(LISTING_PREFIX)],
+  ) {
+    Ok(rs) => rs
+    Err(_) => return Err(Storage)
+  }
+  let mut last_id = ""
+  for row in prefix {
+    last_id = row_text(row, "id")
+    match encrypted_item_match(row, vid, v_epoch, v_lasts, target)? {
+      Some(found) => return Ok(Some(found))
+      None => ()
+    }
+  }
+  if prefix.length() < LISTING_PREFIX {
+    return Ok(None)
+  }
+  let rest = match s.all(
+    "SELECT id, body FROM vault_items WHERE ws=?1 AND vault=?2 AND id>?3 ORDER BY id",
+    [text(ws), text(vid), text(last_id)],
+  ) {
+    Ok(rs) => rs
+    Err(_) => return Err(Storage)
+  }
+  for row in rest {
+    match encrypted_item_match(row, vid, v_epoch, v_lasts, target)? {
+      Some(found) => return Ok(Some(found))
+      None => ()
+    }
+  }
+  Ok(None)
+}
+
+// 32-row prefix early-stop scan for encrypted vaults & items in one SQLite snapshot (secrets.ts `#findListing`).
+fn find_encrypted_listing(db : sql_db::Db, ws : String, member_sub : String, wanted : String) -> Result[Option[FoundListing], GrantError] {
+  let target = jscase::lower(wanted.trim())
+  if target == "" || member_sub == "" { return Ok(None) }
+  with_find_snapshot(db, "vault_find_listing", fn(s : sql_db::Db) -> Result[Option[FoundListing], GrantError] {
+    let prefix = match s.all(
+      "SELECT id, body FROM vaults WHERE ws=?1 ORDER BY id LIMIT ?2",
+      [text(ws), base_codec::json_int(LISTING_PREFIX)],
+    ) {
+      Ok(rs) => rs
+      Err(_) => return Err(Storage)
+    }
+    let mut last_vid = ""
+    for vrow in prefix {
+      last_vid = row_text(vrow, "id")
+      match scan_vault_items(s, ws, vrow, member_sub, target, true)? {
+        Some(found) => return Ok(Some(found))
+        None => ()
+      }
+    }
+    if prefix.length() < LISTING_PREFIX {
+      return Ok(None)
+    }
+    let rest = match s.all(
+      "SELECT id, body FROM vaults WHERE ws=?1 AND id>?2 ORDER BY id",
+      [text(ws), text(last_vid)],
+    ) {
+      Ok(rs) => rs
+      Err(_) => return Err(Storage)
+    }
+    for vrow in rest {
+      match scan_vault_items(s, ws, vrow, member_sub, target, false)? {
+        Some(found) => return Ok(Some(found))
+        None => ()
+      }
+    }
+    Ok(None)
+  })
+}
+
+fn cross_entry_to_found(raw : base_codec::Json, owner_lc : String) -> Option[FoundListing] {
+  let listing = base_codec::json_get(raw, "listing").unwrap_or(base_codec::json_null())
+  let item = field(raw, "item")
+  if item == "" || owner_lc == "" { return None }
+  let row_owner = jscase::lower(field(raw, "owner").trim())
+  if row_owner == "" || row_owner != owner_lc { return None }
+  Some(FoundListing::{
+    vault: field(raw, "vault"),
+    item: item,
+    name: field(listing, "name"),
+    about: field(listing, "about"),
+    modes: arr(listing, "modes"),
+    hosts: arr(listing, "hosts"),
+    lasts: field(listing, "lasts"),
+    owner: row_owner,
+    cross: Some((field(raw, "sourceWs"), field(raw, "sourceWsName"), field(raw, "vaultName"))),
+  })
+}
+
+fn cross_rows_for_session(db : sql_db::Db, ws : String, session : String, owner : String) -> Array[FoundListing] {
+  let out : Array[FoundListing] = []
+  let owner_lc = jscase::lower(owner.trim())
+  if owner_lc == "" || session == "" { return out }
+  match db.first("SELECT archived_at FROM sessions WHERE key = ?", [text(session)]) {
+    Ok(Some(r)) => match r.get("archived_at") {
+      Some(Num(_, _)) => return out
+      _ => ()
+    }
+    Ok(None) => return out
+    Err(_) => return out
+  }
+  let rows = match db.all("SELECT body FROM vault_cross_listings WHERE ws = ? AND session = ? ORDER BY item", [text(ws), text(session)]) {
+    Ok(rs) => rs
+    Err(_) => return out
+  }
+  for r in rows {
+    let raw = match base_codec::json_parse(row_text(r, "body")) { Ok(v) => v; Err(_) => continue }
+    match cross_entry_to_found(raw, owner_lc) {
+      Some(f) => out.push(f)
+      None => ()
+    }
+  }
+  out
+}
+
+fn check_local_cross_collision(
+  db : sql_db::Db,
+  ws : String,
+  session : String,
+  local : FoundListing,
+  wanted : String,
+  owner : String,
+) -> Result[FoundListing, GrantError] {
+  let target = jscase::lower(wanted.trim())
+  if jscase::lower(local.item) == target {
+    return Ok(local)
+  }
+  let cross_matches : Array[FoundListing] = []
+  for c in cross_rows_for_session(db, ws, session, owner) {
+    if jscase::lower(c.name) == target { cross_matches.push(c) }
+  }
+  if cross_matches.length() > 0 {
+    let choices : Array[String] = [local.item + " (this workspace)"]
+    for c in cross_matches {
+      match c.cross {
+        Some((_, ws_name, v_name)) => choices.push(c.item + " (" + ws_name + " / " + v_name + ")")
+        None => choices.push(c.item)
+      }
+    }
+    return Err(Refused(400, "Multiple secrets named \"" + local.name + "\": pass the item id instead: " + choices.join(", ") + "."))
+  }
+  Ok(local)
+}
+
+fn find_cross_listing(
+  db : sql_db::Db,
+  ws : String,
+  session : String,
+  wanted : String,
+  owner : String,
+) -> Result[Option[FoundListing], GrantError] {
+  let target = jscase::lower(wanted.trim())
+  let entries = cross_rows_for_session(db, ws, session, owner)
+  for e in entries {
+    if jscase::lower(e.item) == target { return Ok(Some(e)) }
+  }
+  let by_name : Array[FoundListing] = []
+  for e in entries {
+    if jscase::lower(e.name) == target { by_name.push(e) }
+  }
+  if by_name.length() == 1 { return Ok(Some(by_name[0])) }
+  if by_name.length() > 1 {
+    let choices : Array[String] = []
+    for c in by_name {
+      match c.cross {
+        Some((_, ws_name, v_name)) => choices.push(c.item + " (" + ws_name + " / " + v_name + ")")
+        None => choices.push(c.item)
+      }
+    }
+    return Err(Refused(400, "Multiple cross-workspace secrets are named \"" + by_name[0].name + "\": pass the item id instead: " + choices.join(", ") + "."))
+  }
+  Ok(None)
+}
+
+// Unified single-snapshot listing lookup for `VaultDoor::ask`:
+// 32-row prefix early stop on plain or encrypted vaults/items + cross-workspace collision & fallback.
+fn find_listing(
+  db : sql_db::Db,
+  ws : String,
+  session : String,
+  owner : String,
+  member_sub : String,
+  is_plain : Bool,
+  wanted : String,
+) -> Result[Option[FoundListing], GrantError] {
+  with_find_snapshot(db, "vault_find_listing", fn(s : sql_db::Db) -> Result[Option[FoundListing], GrantError] {
+    let local = if is_plain {
+      find_plain_listing(s, ws, owner, wanted)?
+    } else if member_sub != "" {
+      find_encrypted_listing(s, ws, member_sub, wanted)?
+    } else {
+      None
+    }
+    match local {
+      Some(found) => Ok(Some(check_local_cross_collision(s, ws, session, found, wanted, owner)?))
+      None => find_cross_listing(s, ws, session, wanted, owner)
+    }
+  })
+}
+
+fn lock_has_device(st : lock::LockState, device : String) -> Bool {
+  if st.devices.contains(device) { return true }
+  for i in 0..<st.extra_devices.length() {
+    if st.extra_devices[i].0.id == device { return true }
+  }
+  false
+}
+
+fn admitted_box_devices(
+  db : sql_db::Db,
+  ws : String,
+  st : lock::LockState,
+  owner_sub : String,
+  allowed_devices : Array[String],
+) -> Map[String, Bool] {
+  let admitted : Map[String, Bool] = Map::new()
+  if allowed_devices.length() == 0 { return admitted }
+  let lv = station_vault::lock_view_of(st)
+  let check_rows = fn(rows : Array[Map[String, base_codec::Json]]) -> Unit {
+    for r in rows {
+      let dev = row_text(r, "device")
+      if !allowed_devices.contains(dev) { continue }
+      let body = match base_codec::json_parse(row_text(r, "body")) { Ok(j) => j; Err(_) => continue }
+      if field(body, "ws") != ws || field(body, "device") != dev { continue }
+      let form_body = station_rules_bridge::base_to_form(body)
+      if !station_vault::cert_ok_for_lock(st, form_body) { continue }
+      let sig_key = match base_codec::json_get(body, "sig") { Some(s) => field(s, "key"); None => "" }
+      let signers = vault::signers_of(lv, sig_key)
+      for si in 0..<signers.length() {
+        if signers[si].0 == owner_sub && signers[si].1 == dev {
+          admitted.set(dev, true)
+          break
+        }
+      }
+    }
+  }
+  match db.all("SELECT device, body FROM vault_box_signers WHERE ws=? ORDER BY device, signer", [text(ws)]) {
+    Ok(rs) => check_rows(rs)
+    Err(_) => ()
+  }
+  match db.all("SELECT device, body FROM vault_boxes WHERE ws=? ORDER BY device", [text(ws)]) {
+    Ok(rs) => check_rows(rs)
+    Err(_) => ()
+  }
+  admitted
+}
+
+// 32-row prefix early-stop owner vault selection (secrets.ts `#vaultFor` + FB-72).
+// Returns "" without reading `vaults` when the owner has no admitted device box key.
+fn choose_owner_vault(
+  db : sql_db::Db,
+  st : lock::LockState,
+  sub : String,
+  allowed_devices : Array[String],
+) -> Result[String, GrantError] {
+  let has_boxes = db.first("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('vault_boxes','vault_box_signers') LIMIT 1", []).unwrap_or(None).is_some()
+  let admitted = if has_boxes { admitted_box_devices(db, st.ws, st, sub, allowed_devices) } else { Map::new() }
+  if has_boxes && admitted.length() == 0 {
+    return Ok("")
+  }
+  with_find_snapshot(db, "vault_choose_owner", fn(s : sql_db::Db) -> Result[String, GrantError] {
+    let mut first_healthy = ""
+    let mut first_fallback = ""
+    let mut owned_fallback = ""
+    let check_batch = fn(rows : Array[Map[String, base_codec::Json]]) -> Result[Option[String], GrantError] {
+      for r in rows {
+        let vid = row_text(r, "id")
+        let vbody = from_row(r, "body")?
+        match base_codec::json_get(vbody, "deleted") {
+          Some(Bool(true)) => continue
+          _ => ()
+        }
+        if field(vbody, "scope") == "workspace" || !arr(vbody, "members").contains(sub) {
+          continue
+        }
+        let mut has_admitted = !has_boxes
+        let mut all_healthy = true
+        match base_codec::json_get(vbody, "keys") {
+          Some(Arr(ks)) => {
+            for k in ks {
+              let cert = base_codec::json_get(k, "cert").unwrap_or(base_codec::json_null())
+              let dev = field(cert, "device")
+              if admitted.contains(dev) { has_admitted = true }
+              if dev == "" || !lock_has_device(st, dev) { all_healthy = false }
+            }
+          }
+          _ => ()
+        }
+        if !has_admitted { continue }
+        if all_healthy {
+          if first_healthy == "" { first_healthy = vid }
+        } else if first_fallback == "" {
+          first_fallback = vid
+        }
+        if field(vbody, "owner") == sub {
+          if all_healthy { return Ok(Some(vid)) }
+          if owned_fallback == "" { owned_fallback = vid }
+        }
+      }
+      Ok(None)
+    }
+    let prefix = match s.all(
+      "SELECT id, body FROM vaults WHERE ws=?1 ORDER BY id LIMIT ?2",
+      [text(st.ws), base_codec::json_int(LISTING_PREFIX)],
+    ) {
+      Ok(rs) => rs
+      Err(_) => return Err(Storage)
+    }
+    match check_batch(prefix)? {
+      Some(vid) => return Ok(vid)
+      None => ()
+    }
+    if prefix.length() == LISTING_PREFIX {
+      let last_id = row_text(prefix[prefix.length() - 1], "id")
+      let rest = match s.all(
+        "SELECT id, body FROM vaults WHERE ws=?1 AND id>?2 ORDER BY id",
+        [text(st.ws), text(last_id)],
+      ) {
+        Ok(rs) => rs
+        Err(_) => return Err(Storage)
+      }
+      match check_batch(rest)? {
+        Some(vid) => return Ok(vid)
+        None => ()
+      }
+    }
+    if owned_fallback != "" { return Ok(owned_fallback) }
+    if first_healthy != "" { return Ok(first_healthy) }
+    Ok(first_fallback)
+  })
+}

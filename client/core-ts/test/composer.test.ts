@@ -125,6 +125,52 @@ test("a_failed_upload_goes_up_again_from_the_composer", async () => {
   t.core.close();
 });
 
+test("a_failed_file_holds_the_message_back_and_says_whether_it_can_go_up_again", async () => {
+  const t = await setup();
+  (t.core.inner.stations.requests as J).uploadPart = () => Effect.fail(new CoreError("upload", "connection closed"));
+  await t.watch(1, "ws/st:k");
+  call(t.core, t.ui, 100, "composer.text", { key: "ws/st:k", text: "看这个" });
+  await t.settle();
+  assert.equal(v(t.values, 1).ready, true);
+  // one whose upload failed: its source is held, so it can go up again; the message waits for it or its removal
+  call(t.core, t.ui, 101, "composer.add", { key: "ws/st:k", station: "ws/st", files: [{ id: "f1", name: "image.png", size: 3, blob: new Blob([new Uint8Array([1, 2, 3])]) }] });
+  await t.settle();
+  assert.deepEqual([v(t.values, 1).files[0].error, v(t.values, 1).files[0].retryable, v(t.values, 1).ready], ["connection closed", true, false]);
+  // one that never went (over the most a file may be): only taken out
+  call(t.core, t.ui, 102, "composer.add", { key: "ws/st:k", station: "ws/st", files: [{ id: "f2", name: "big.bin", size: 2 * 1024 * 1024 * 1024, blob: new Blob([]) }] });
+  await t.settle();
+  const big = v(t.values, 1).files[1];
+  assert.equal(typeof big.error, "string");
+  assert.equal(big.retryable, undefined);
+  call(t.core, t.ui, 103, "composer.retry", { key: "ws/st:k", id: "f2" });
+  await t.settle();
+  assert.equal(typeof v(t.values, 1).files[1].error, "string");
+  call(t.core, t.ui, 104, "composer.remove", { key: "ws/st:k", id: "f1" });
+  await t.settle();
+  assert.equal(v(t.values, 1).ready, false, "the other failed one still holds it back");
+  call(t.core, t.ui, 105, "composer.remove", { key: "ws/st:k", id: "f2" });
+  await t.settle();
+  assert.deepEqual([v(t.values, 1).files.length, v(t.values, 1).ready], [0, true]);
+  t.core.close();
+});
+
+test("files_of_a_message_taken_back_are_put_back_as_the_station_keeps_them", async () => {
+  const t = await setup();
+  await t.watch(1, "ws/st:k");
+  const kept = { name: "report.pdf", path: "/u/report.pdf", size: 9 };
+  call(t.core, t.ui, 101, "composer.attach", { key: "ws/st:k", files: [kept, { name: "going.png", path: "upload:f9", size: 3 }, kept] });
+  await t.settle();
+  const files = v(t.values, 1).files;
+  // the one the station has, once; the one not up yet is not put (the page says so)
+  assert.deepEqual(files.map((f: J) => [f.name, f.done?.path, f.error]), [["report.pdf", "/u/report.pdf", undefined]]);
+  assert.equal(v(t.values, 1).ready, true);
+  // again: what is written holds it already
+  call(t.core, t.ui, 102, "composer.attach", { key: "ws/st:k", files: [kept] });
+  await t.settle();
+  assert.equal(v(t.values, 1).files.length, 1);
+  t.core.close();
+});
+
 test("a_file_the_station_has_already_is_not_sent_again", async () => {
   const t = await setup();
   const asked: J[] = [];
@@ -1693,4 +1739,37 @@ test("real_avif_image_measured_from_ispe_carries_dimensions_into_take_and_sent_a
   assert.equal(taken.uploads.length, 0);
   assert.deepEqual([taken.attachments[0]?.width, taken.attachments[0]?.height], [160, 240]);
   t.core.close();
+});
+
+test("chat_discard_in_releases_pending_and_first_send_upload_handles", async () => {
+  const t = await setup();
+  try {
+    let releasedPending = 0;
+    let releasedFirst = 0;
+    const pendingBlob = new FileSource(3, "", () => Promise.resolve(new Uint8Array([1, 2, 3]).buffer), () => { releasedPending++; });
+    const firstBlob = new FileSource(3, "", () => Promise.resolve(new Uint8Array([4, 5, 6]).buffer), () => { releasedFirst++; });
+
+    await t.ask("add", { key: "new:ws", station: "ws/st", files: [{ id: "u-pend", name: "p.bin", size: 3, blob: pendingBlob }] });
+    const takenPending = t.core.inner.composers.take("new:ws", "ws/st");
+    await t.ask("add", { key: "new:ws", station: "ws/st", files: [{ id: "u-first", name: "f.bin", size: 3, blob: firstBlob }] });
+    const takenFirst = t.core.inner.composers.take("new:ws", "ws/st");
+    assert.equal(releasedPending, 0);
+    assert.equal(releasedFirst, 0);
+
+    const local = t.core.inner.views.local;
+    const pendKey = local.pendingNew("ws/st", { runtime: "claude" });
+    const pendId = local.pendingQueue(pendKey, { text: "hi", attachments: [], uploads: takenPending.uploads })!;
+    const [firstId] = local.firstQueue("ws/st", "sess-1", { text: "yo", attachments: [], uploads: takenFirst.uploads });
+
+    call(t.core, t.ui, 950, "chat.discard", { station: "ws/st", session: pendKey, id: pendId });
+    call(t.core, t.ui, 951, "chat.discard", { station: "ws/st", session: "sess-1", id: firstId });
+    await t.host.settle();
+    const out = t.host.takeEmitted();
+    assert.ok("ok" in (answers(out, 950) as J), "pending discardIn ok");
+    assert.ok("ok" in (answers(out, 951) as J), "first-send discardIn ok");
+    assert.equal(releasedPending, 1, "chat.discardIn must release pendingNew upload handles");
+    assert.equal(releasedFirst, 1, "chat.discardIn must release first-send upload handles");
+  } finally {
+    t.core.close();
+  }
 });

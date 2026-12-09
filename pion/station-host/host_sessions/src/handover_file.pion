@@ -36,10 +36,10 @@ fn handed_turn(db : sql_db::Db, key : String, turn : String) -> base_codec::Json
 // `agent`: what is said of its process, Node's agent snapshot (acp_warm.pion), "" for none: then it is taken up as one
 // found after a crash, its output read again.
 // `notices`: what the station told it and it has not taken yet (actor.ts `notices`), given to it by the next station.
-fn left_snapshot(key : String, runtime : String, idle_ms : Int64, turn : base_codec::Json, waiting : Option[(Int64, Int64)], agent~ : String = "", notices~ : Array[String] = []) -> base_codec::Json {
+fn left_snapshot(key : String, runtime : String, idle_ms : Int64, turn : base_codec::Json, waiting : Option[(Int64, Int64)], agent~ : String = "", notices~ : Array[String] = [], mid_waiting~ : Option[(Int64, Int64, Int64)] = None, tools_unheard~ : Bool = false, tools_restarts~ : Int = 0, tools_retry_ms~ : Option[Int64] = None) -> base_codec::Json {
   let told : Array[base_codec::Json] = []
   for n in notices { told.push(base_codec::json_str(n)) }
-  base_codec::json_obj([
+  let fields : Array[(String, base_codec::Json)] = [
     ("key", base_codec::json_str(key)),
     ("runtime", base_codec::json_str(runtime)),
     ("agent", match base_codec::json_parse(agent) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_null() }),
@@ -51,7 +51,21 @@ fn left_snapshot(key : String, runtime : String, idle_ms : Int64, turn : base_co
     ("nudges", base_codec::json_int(0)),
     ("stopRequested", base_codec::json_bool(false)),
     ("idleMs", base_codec::json_int64(if idle_ms > 0L { idle_ms } else { 0L })),
-  ])
+  ]
+  match mid_waiting {
+    Some((ms, secs, decl_seq)) => {
+      fields.push(("midWaitingMs", base_codec::json_int64(ms)))
+      fields.push(("midWaitingSeconds", base_codec::json_int64(secs)))
+      if decl_seq > 0L {
+        fields.push(("midWaitingDeclSeq", base_codec::json_int64(decl_seq)))
+      }
+    }
+    None => ()
+  }
+  if tools_unheard { fields.push(("toolsUnheard", base_codec::json_bool(true))) }
+  if tools_restarts > 0 { fields.push(("toolsRestarts", base_codec::json_int(tools_restarts))) }
+  match tools_retry_ms { Some(ms) => fields.push(("toolsRetryMs", base_codec::json_int64(if ms > 0L { ms } else { 0L }))); None => () }
+  base_codec::json_obj(fields)
 }
 
 // Writes the handover naming `sessions` to `<run>/handover.json`, whole or not at all, 0600, no link followed.
@@ -70,7 +84,7 @@ fn write_handover_file(run : String, sessions : Array[base_codec::Json]) -> Resu
 // process) are looked up, one by one, each told as of its runner's runtime; then each session waiting (`waiting`) whose
 // runner is not left; then each session with notices told it and not taken (`notices`, hub.ts `handOver` snapshots every
 // actor that has any), its notices with it.
-fn left_running(db : sql_db::Db, data : String, now : Int64, runners : Array[(String, String, String)], handed : Map[String, String], now_mono : Int64 = 0L, waiting : Option[Map[String, WaitingTimer]] = None, notices : Map[String, Array[String]] = Map::new()) -> Array[base_codec::Json] {
+fn left_running(db : sql_db::Db, data : String, now : Int64, runners : Array[(String, String, String)], handed : Map[String, String], now_mono : Int64 = 0L, waiting : Option[Map[String, WaitingTimer]] = None, notices : Map[String, Array[String]] = Map::new(), mid_waiting : Option[Map[String, (Int64, Int64, Int64)]] = None, tools : Option[ToolsReachState] = None) -> Array[base_codec::Json] {
   let out : Array[base_codec::Json] = []
   let told = fn(key : String) -> Array[String] {
     let raw = notices.get(key).unwrap_or([])
@@ -102,7 +116,13 @@ fn left_running(db : sql_db::Db, data : String, now : Int64, runners : Array[(St
           None => wait_left(db, key, now)
         }
       } else { None }
-      out.push(left_snapshot(key, runtime, now - at, turn, wait_opt, agent=agent, notices=told(key)))
+      let mid_opt = if !(turn is Null) {
+        match mid_waiting { Some(mmap) => mmap.get(key); None => None }
+      } else { None }
+      let t_unheard = match tools { Some(ts) => ts.is_process_unheard(key); None => false }
+      let t_restarts = match tools { Some(ts) => ts.restarts.get(key).unwrap_or(0); None => 0 }
+      let t_retry = match tools { Some(ts) => match ts.retry_due.get(key) { Some(r) => Some(if r.due_ms > now_mono { r.due_ms - now_mono } else { 0L }); None => None }; None => None }
+      out.push(left_snapshot(key, runtime, now - at, turn, wait_opt, agent=agent, notices=told(key), mid_waiting=mid_opt, tools_unheard=t_unheard, tools_restarts=t_restarts, tools_retry_ms=t_retry))
     }
   }
   match waiting {
@@ -120,6 +140,25 @@ fn left_running(db : sql_db::Db, data : String, now : Int64, runners : Array[(St
         let t = wmap[key]
         let left_ms = if t.due_mono_ms > now_mono { t.due_mono_ms - now_mono } else { 0L }
         out.push(left_snapshot(key, rt, now - at, base_codec::json_null(), Some((left_ms, t.seconds)), notices=told(key)))
+      }
+    }
+    None => ()
+  }
+  match tools {
+    Some(ts) => {
+      for key in ts.retry_due.keys() {
+        if seen.contains(key) || handed.contains(key) { continue }
+        seen.set(key, true)
+        let row = match db.first("SELECT runtime,last_active_at FROM sessions WHERE key=?1 AND archived_at IS NULL", [base_codec::json_str(key)]) {
+          Ok(Some(r)) => r
+          _ => continue
+        }
+        let rt_raw = text_column(row, "runtime")
+        let rt = if rt_raw != "" { rt_raw } else { "claude" }
+        let at = match sql_db::row_val(row, "last_active_at") { Num(n, _) => n.to_int64(); _ => now }
+        let r = ts.retry_due[key]
+        let left_ms = if r.due_ms > now_mono { r.due_ms - now_mono } else { 0L }
+        out.push(left_snapshot(key, rt, now - at, base_codec::json_null(), None, notices=told(key), tools_restarts=ts.restarts.get(key).unwrap_or(0), tools_retry_ms=Some(left_ms)))
       }
     }
     None => ()
@@ -206,10 +245,11 @@ fn runner_keys(owner : TurnOwner, told : Map[String, String]) -> Array[(String, 
 // what was said of each warm process let go.
 fn hand_over(w : World, data : String, db : sql_db::Db, owner : TurnOwner, handed : Map[String, String], told : Map[String, String]) -> Unit {
   let _ = station_sys::mkdir_p(data + "/run")
-  match write_handover_file(data + "/run", left_running(db, data, host_shim::wall_ms(), runner_keys(owner, told), handed, now_mono=clock_monotonic_us() / 1000L, waiting=Some(owner.waiting), notices=pending_notices(owner.notices))) {
+  match write_handover_file(data + "/run", left_running(db, data, owner.wall_ms(w), runner_keys(owner, told), handed, now_mono=owner.mono_ms(), waiting=Some(owner.waiting), notices=pending_notices(owner.notices), mid_waiting=Some(snapshot_mid_turn_waits(data, owner.mono_ms())), tools=Some(owner.failover.tools))) {
     Ok(_) => ()
     Err(e) => io_eprintln(w, "handover: " + e)
   }
+  owner.model_servers.close()
 }
 
 // The handover the process before left, claimed: the turn each session had under way by it (key to turn id), and what
@@ -223,16 +263,24 @@ struct ClaimedHandover {
   agents : Map[String, String]
   // Sessions handed over with an active wait timer: key -> (remaining_ms, waiting_seconds).
   waiting : Map[String, (Int64, Int64)]
+  // Sessions handed over with an active mid-turn wait timer: key -> (turn_id, remaining_ms, mid_waiting_seconds, decl_seq).
+  mid_waiting : Map[String, (String, Int64, Int64, Int64)]
   // The notices each handed-over session was told and had not taken (`snap.notices`), given to it again here.
   notices : Map[String, Array[String]]
   // True when a valid handover snapshot was parsed (false on cold start / crash / corrupt / oversized).
   has_snapshot : Bool
+  // True when any handover file was discovered on disk (valid, corrupt, oversized, or unreadable), matching hub.ts `discovered !== null`.
+  found : Bool
   // Claims dead processes left that the one taken supersedes (hub.ts `discoverHandoverCandidates`).
   superseded : Array[String]
+  // FB-66: sessions whose handed-over process was unheard, or had restarts/backoff in flight.
+  tools_unheard : Map[String, Bool]
+  tools_restarts : Map[String, Int]
+  tools_retry_ms : Map[String, Int64]
 }
 
 fn ClaimedHandover::none(run : String) -> ClaimedHandover {
-  ClaimedHandover::{ run: run, claimed: "", turns: Map::new(), agents: Map::new(), waiting: Map::new(), notices: Map::new(), has_snapshot: false, superseded: [] }
+  ClaimedHandover::{ run: run, claimed: "", turns: Map::new(), agents: Map::new(), waiting: Map::new(), mid_waiting: Map::new(), notices: Map::new(), has_snapshot: false, found: false, superseded: [], tools_unheard: Map::new(), tools_restarts: Map::new(), tools_retry_ms: Map::new() }
 }
 
 // What was handed over taken up: the claimed file and the dead claims it superseded let go.
@@ -290,9 +338,69 @@ fn take_up_notices(db : sql_db::Db, owner : TurnOwner, notices : Map[String, Arr
 
 // What the process before left its sessions, taken up: their waits armed again, and what it told them and they had not
 // taken told them again (hub.ts `takeUp`).
+fn handed_tools_state(sessions : Array[base_codec::Json]) -> (Map[String, Bool], Map[String, Int], Map[String, Int64]) {
+  let unheard : Map[String, Bool] = Map::new()
+  let restarts : Map[String, Int] = Map::new()
+  let retry_ms : Map[String, Int64] = Map::new()
+  for snap in sessions {
+    let key = match base_codec::json_get(snap, "key") { Some(Str(k)) if k != "" => k; _ => continue }
+    if base_codec::json_get(snap, "toolsUnheard") is Some(Bool(true)) { unheard.set(key, true) }
+    match base_codec::json_get(snap, "toolsRestarts") { Some(Num(n, _)) if n > 0.0 => restarts.set(key, n.to_int()); _ => () }
+    match base_codec::json_get(snap, "toolsRetryMs") { Some(Num(ms, _)) => retry_ms.set(key, if ms > 0.0 { ms.to_int64() } else { 0L }); _ => () }
+  }
+  (unheard, restarts, retry_ms)
+}
+
+fn seed_handed_tools_unheard(owner : TurnOwner, handed : ClaimedHandover) -> Unit {
+  for k in handed.tools_unheard.keys() { owner.failover.tools.handed_unheard.set(k, true) }
+}
+
 fn restore_handed(db : sql_db::Db, owner : TurnOwner, handed : ClaimedHandover, now : Int64, now_mono : Int64) -> Unit {
   restore_waiting_timers(db, owner, handed.waiting, now, now_mono)
+  restore_mid_turn_waits(db, owner, handed.mid_waiting, now_mono)
   take_up_notices(db, owner, handed.notices, now)
+  for k in handed.tools_restarts.keys() { owner.failover.tools.restarts.set(k, handed.tools_restarts[k]) }
+  for k in handed.tools_retry_ms.keys() {
+    let left_ms = handed.tools_retry_ms[k]
+    let tid = match session_notice_thread(db, k) { Ok(Some(t)) => t; _ => 0L }
+    owner.failover.tools.retry_due.set(k, PendingToolsRetry::{ key: k, due_ms: now_mono + left_ms, thread_id: tid, trigger_ts: "", pending: None })
+  }
+  owner.model_servers.settled()
+}
+
+fn settle_and_restore_handed(db : sql_db::Db, owner : TurnOwner, handed : ClaimedHandover, now : Int64, now_mono : Int64) -> Unit {
+  handed.settle()
+  restore_handed(db, owner, handed, now, now_mono)
+}
+
+// The mid-turn waiting timers each handed-over active-turn session names (key -> (turn_id, midWaitingMs, midWaitingSeconds, midWaitingDeclSeq)).
+fn handed_mid_waiting(sessions : Array[base_codec::Json]) -> Map[String, (String, Int64, Int64, Int64)] {
+  let out : Map[String, (String, Int64, Int64, Int64)] = Map::new()
+  for snap in sessions {
+    let key = match base_codec::json_get(snap, "key") { Some(Str(k)) if k != "" => k; _ => continue }
+    let turn_id = match base_codec::json_get(snap, "turn") {
+      Some(t) => match base_codec::json_get(t, "id") { Some(Str(id)) if id != "" => id; _ => continue }
+      None => continue
+    }
+    match base_codec::json_get(snap, "midWaitingMs") {
+      Some(Num(ms, _)) => {
+        let left_ms = if ms > 0.0 { ms.to_int64() } else { 0L }
+        let secs = match base_codec::json_get(snap, "midWaitingSeconds") {
+          Some(Num(s, _)) if s > 0.0 => s.to_int64()
+          _ => 0L
+        }
+        let decl_seq = match base_codec::json_get(snap, "midWaitingDeclSeq") {
+          Some(Num(q, _)) if q > 0.0 => q.to_int64()
+          _ => 0L
+        }
+        if secs > 0L {
+          out.set(key, (turn_id, left_ms, secs, decl_seq))
+        }
+      }
+      _ => ()
+    }
+  }
+  out
 }
 
 // The waiting timers each handed-over idle session names (key -> (waitingMs, waitingSeconds)).
@@ -344,21 +452,57 @@ fn claim_handover_file(run : String) -> (ClaimedHandover, Option[String]) {
     match station_sys::publish_replace_under_nofollow(run, found.winner, claimed) {
       Ok(_) => ()
       Err(_) if station_sys::lstat_raw(run + "/" + found.winner).is_none() => return (none, None)
-      Err(rc) => return (none, Some("handover: " + found.winner + " not claimed (" + rc.to_string() + ")"))
+      Err(rc) => return (ClaimedHandover::{ ..none, found: true, superseded: superseded }, Some("handover: " + found.winner + " not claimed (" + rc.to_string() + ")"))
     }
   }
   match station_sys::read_file_under_nofollow_capped(run, claimed, station_sessions_host::HANDOVER_MAX_BYTES) {
     Err(-6) => {
       let _ = station_sys::publish_replace_under_nofollow(run, claimed, "handover.json.oversized")
-      (ClaimedHandover::{ ..none, superseded: superseded }, Some("handover: " + found.winner + " is over what this station reads; set aside, its sessions taken up as found"))
+      (ClaimedHandover::{ ..none, found: true, superseded: superseded }, Some("handover: " + found.winner + " is over what this station reads; set aside, its sessions taken up as found"))
     }
-    Err(rc) => (none, Some("handover: " + claimed + " does not read (" + rc.to_string() + "); kept"))
+    Err(rc) => (ClaimedHandover::{ ..none, found: true, superseded: superseded }, Some("handover: " + claimed + " does not read (" + rc.to_string() + "); kept"))
     Ok(raw) => match station_sessions_host::decode_handover_json(raw.to_string()) {
       Err(e) => {
         let _ = station_sys::publish_replace_under_nofollow(run, claimed, "handover.json.corrupt")
-        (ClaimedHandover::{ ..none, superseded: superseded }, Some("handover: " + e + "; set aside, its sessions taken up as found"))
+        (ClaimedHandover::{ ..none, found: true, superseded: superseded }, Some("handover: " + e + "; set aside, its sessions taken up as found"))
       }
-      Ok(file) => (ClaimedHandover::{ run: run, claimed: claimed, turns: handed_turns(file.sessions), agents: handed_agents(file.sessions), waiting: handed_waiting(file.sessions), notices: handed_notices(file.sessions), has_snapshot: true, superseded: superseded }, None)
+      Ok(file) => {
+        let (tu, tr, tm) = handed_tools_state(file.sessions)
+        (ClaimedHandover::{ run: run, claimed: claimed, turns: handed_turns(file.sessions), agents: handed_agents(file.sessions), waiting: handed_waiting(file.sessions), mid_waiting: handed_mid_waiting(file.sessions), notices: handed_notices(file.sessions), has_snapshot: true, found: true, superseded: superseded, tools_unheard: tu, tools_restarts: tr, tools_retry_ms: tm }, None)
+      }
+    }
+  }
+}
+
+// True when an active turn aborted mid-open during handover (`station stopped`, `run.opening == true` before
+// `Request::Written`) has no pending user input/delivery and is unarchived: preserve `running=1` and the open turn
+// so the next station's `adopt_left_turns` resumes it (matching Node `hub.ts:1282-1288` `abortedHandoverOpens`,
+// covering non-input `resume` and `nudge` opens without misclassifying already-running `resume` turns).
+fn is_aborted_recovery_open(db : sql_db::Db, owner : TurnOwner, key : String, run : Running, error : Option[String]) -> Bool {
+  if !run.opening || error != Some("station stopped") || run.pending.is_some() { return false }
+  if has_pending_delivery(db, key, notices=Some(owner.notices)) { return false }
+  match db.first("SELECT archived_at FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(s)) if sql_db::row_val(s, "archived_at") is Null => ()
+    _ => return false
+  }
+  match db.first("SELECT 1 FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL", [base_codec::json_str(run.turn), base_codec::json_str(key)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn finish_remaining_active_stopping(w : World, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, left_turns : Map[String, String]) -> Unit {
+  for key in owner.active.keys() {
+    match owner.active.get(key) {
+      Some(run) if left_turns.get(key) != Some(run.turn) => {
+        host_runtime::cancel(run.stop)
+        if is_aborted_recovery_open(db, owner, key, run, Some("station stopped")) {
+          let _ = e.store("setRunning", [base_codec::json_str(key), base_codec::json_bool(true)])
+        } else {
+          let _ = finish(w, e, db, key, run.turn, Some("station stopped"))
+        }
+      }
+      _ => ()
     }
   }
 }
@@ -367,9 +511,10 @@ fn claim_handover_file(run : String) -> (ClaimedHandover, Option[String]) {
 // writes (hub.ts `handOver` settles its actors first): every warm runner let go, left running (`leave` before `stop`),
 // and waited for a while; what its turn said meanwhile taken in (the input it wrote acknowledged, so the next process
 // gives none twice). A turn under way on a runner left is handed over (returned, key to turn id) for the next
-// process to follow; every other turn under way is ended here, the runner's process ending with it. Returns those turns
-// and what was said of each process let go (its agent snapshot), by session.
-fn settle_for_handover(w : World, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, box : host_runtime::Mailbox[Request]) -> (Map[String, String], Map[String, String]) {
+// process to follow; every other turn under way is ended here, the runner's process ending with it, except a non-input
+// open aborted before `Written`, which preserves `running=1` and its open turn for the next station.
+fn settle_for_handover_at(w_opt : Option[World], e : SessionEngine, db : sql_db::Db, owner : TurnOwner, box : host_runtime::Mailbox[Request], wall_now : () -> Int64, wait_ms~ : Int64 = SETTLE_RUNNERS_MS, lengths~ : Option[TranscriptLengthsGatherer] = None) -> (Map[String, String], Map[String, String]) {
+  let log_err = fn(msg : String) -> Unit { match w_opt { Some(w) => io_eprintln(w, msg); None => () } }
   let waiting : Array[(String, Channel[Bool])] = []
   for key in owner.warm.keys() {
     let r = owner.warm[key]
@@ -380,7 +525,7 @@ fn settle_for_handover(w : World, e : SessionEngine, db : sql_db::Db, owner : Tu
   let told : Map[String, String] = Map::new()
   // (left: those whose runner may still run; one not told in time may)
   let left : Map[String, Bool] = Map::new()
-  let until = clock_monotonic_us() / 1000L + SETTLE_RUNNERS_MS
+  let until = clock_monotonic_us() / 1000L + wait_ms
   for pair in waiting {
     let (key, ch) = pair
     let ms = until - clock_monotonic_us() / 1000L
@@ -390,11 +535,11 @@ fn settle_for_handover(w : World, e : SessionEngine, db : sql_db::Db, owner : Tu
     }
     match owner.warm.get(key) { Some(r) => match r.told.try_recv() { Ok(Some(said)) => told.set(key, said); _ => () }; None => () }
   }
-  let ended : Map[String, Option[String]] = Map::new()
+  let ended : Map[String, (Option[String], TurnFailKind)] = Map::new()
   while true {
     match followed_taken(owner, box.receive()) {
       Some(Written(key, turn)) => match owner.active.get(key) {
-        Some(r) if r.turn == turn => match acknowledge(w, db, owner.notices, key, r) { Err(err) => io_eprintln(w, err.message); _ => () }
+        Some(r) if r.turn == turn => match acknowledge(db, owner, key, r, wall_now()) { Err(err) => log_err(err.message); _ => () }
         _ => ()
       }
       Some(RuntimeId(key, turn, id)) => match owner.active.get(key) {
@@ -402,29 +547,54 @@ fn settle_for_handover(w : World, e : SessionEngine, db : sql_db::Db, owner : Tu
         _ => ()
       }
       // (a turn that ended before its runner was let go ends here; one cut by the letting go is the next process's)
-      Some(Ended(key, turn, error)) => match owner.active.get(key) {
-        Some(r) if r.turn == turn && !(left.contains(key) && error == Some("agent stopped")) => ended.set(key, error)
+      Some(Ended(key, turn, error, fail_kind)) => match owner.active.get(key) {
+        Some(r) if r.turn == turn && !(left.contains(key) && error == Some("agent stopped")) => ended.set(key, (error, fail_kind))
         _ => ()
       }
       Some(WarmClosed(_, _, _)) => ()
-      Some(req) => refuse_stopping(req)
+      Some(TranscriptLengthRead(key, ver, n)) => match lengths {
+        Some(l) => { let _ = l.apply_read(db, key, ver, n, owner.mono_ms()) }
+        None => ()
+      }
+      // Apply committed off-actor state writes before `hand_over()` snapshots `MID_TURN_WAITS`
+      // so an acknowledged mid-turn `waiting` timer is captured in `handover.json`.
+      Some(StateWriteDone(key, turn_id, kind, wait_secs, is_watch, set_progress, decl_seq, progress_seq, done_opt)) => {
+        apply_state_write_post_commit(owner, key, turn_id, kind, wait_secs, is_watch, owner.mono_ms(), set_progress, kind == "", decl_seq=decl_seq, progress_seq=progress_seq, db=Some(db))
+        match done_opt {
+          Some((done, rep)) => { let _ = done.send(rep) }
+          None => ()
+        }
+      }
+      Some(req) => drain_stopping_request(owner, req)
       None => break
     }
   }
   let handed : Map[String, String] = Map::new()
   for key in owner.active.keys() {
     let run = owner.active[key]
-    let error = match ended.get(key) {
-      Some(error) => error
+    let (error, fail_kind) = match ended.get(key) {
+      Some(pair) => pair
       None if left.contains(key) => { handed.set(key, run.turn); continue }
-      None => { host_runtime::cancel(run.stop); Some("station stopped") }
+      None => { host_runtime::cancel(run.stop); (Some("station stopped"), TurnFailKind::Other) }
     }
-    match finish(w, e, db, key, run.turn, error, group_bridge=Some(owner.group_bridge), data=owner.data) {
-      Ok(_) => if error.is_none() { let _ = owner.active.remove(key); arm_waiting_after_turn(db, owner, key, run.turn, clock_monotonic_us() / 1000L) }
-      Err(why) => io_eprintln(w, "handover: a turn under way not ended: " + why)
+    if is_aborted_recovery_open(db, owner, key, run, error) {
+      let _ = owner.active.remove(key)
+      wake_turn_waiters(owner, key)
+      match w_opt { Some(w) => run.input.release(w); None => () }
+      let _ = e.store("setRunning", [base_codec::json_str(key), base_codec::json_bool(true)])
+      continue
+    }
+    match finish_with(w_opt, e, db, key, run.turn, error, wall_now(), group_bridge=Some(owner.group_bridge), data=owner.data, fail_kind=fail_kind, owner=Some(owner)) {
+      Ok(_) => if error.is_none() { let _ = owner.active.remove(key); wake_turn_waiters(owner, key); arm_waiting_after_turn(db, owner, key, run.turn, owner.mono_ms()) }
+      Err(why) => log_err("handover: a turn under way not ended: " + why)
     }
   }
+  match w_opt { Some(w) => settle_auth_recheck_for_handover(w, e, db, owner); None => () }
   (handed, told)
+}
+
+fn settle_for_handover(w : World, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, box : host_runtime::Mailbox[Request], lengths~ : Option[TranscriptLengthsGatherer] = None) -> (Map[String, String], Map[String, String]) {
+  settle_for_handover_at(Some(w), e, db, owner, box, fn() -> Int64 { hooks_wall_ms(w, owner.hooks) }, lengths=lengths)
 }
 
 // How long a stopping station waits for its warm runners' threads to let their runners go.

@@ -250,13 +250,22 @@ export class BoardDraftViews implements Owner {
     }
   }
 
-  /// The board's drafts of `ws` as it has them now (newest first): each new one made, each changed one a change more,
-  /// each it no longer has a deletion; kept and carried.
-  put(ws: string, given: unknown): void {
+  /// The board's drafts of `ws`: either a full list replacement (default, legacy) or a merge-safe upsert/remove
+  /// (`merge: true`, optional `remove: string[]`) so concurrent edits never tombstone another draft.
+  put(ws: string, given: unknown, opts?: { merge?: boolean; remove?: unknown }): void {
     const inner = this.#inner;
     const who = whoIn(inner, ws);
     if (who === null) throw CoreError.invalid(t("core-misc.presets.signedOut"));
     if (!Array.isArray(given)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "drafts" }));
+    const merge = opts?.merge === true;
+    const removeIds = new Set<string>();
+    if (opts?.remove !== undefined) {
+      if (!Array.isArray(opts.remove)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "remove" }));
+      for (const r of opts.remove) {
+        if (typeof r !== "string" || r.length === 0) throw CoreError.invalid(t("core-misc.params.invalid", { error: "remove" }));
+        removeIds.add(r);
+      }
+    }
     this.#takeKept(ws);
     const held = heldOf(inner.data, ws);
     const now = inner.host.nowMs();
@@ -284,6 +293,7 @@ export class BoardDraftViews implements Owner {
     });
     for (const [id, was] of Object.entries(held.drafts)) {
       if (isGoneDraft(was) || was.owner !== who.sub || named.has(id)) continue;
+      if (merge && !removeIds.has(id)) continue;
       made.push({ id, owner: who.sub, rev: was.rev + 1, gone: true, updatedAt: now });
     }
     if (made.length === 0) return;
@@ -339,14 +349,24 @@ export function install(inner: Inner): BoardDraftViews {
   const views = new BoardDraftViews(inner);
   inner.router.owners.push(views);
   handlers.boardDrafts = (core, call) =>
-    Effect.try({
-      try: () => {
-        const c = call as Of;
-        core.boardDrafts.put(c.workspace, c.drafts);
-        return { ok: true };
-      },
-      catch: (e) => (e instanceof CoreError ? e : CoreError.invalid(String(e))),
-    });
+    Effect.flatMap(
+      Effect.try({
+        try: () => {
+          const c = call as Of;
+          if (!core.data.isWorkspaceWritable(c.workspace)) {
+            throw new CoreError("sql_error", "workspace account database is not on disk");
+          }
+          core.boardDrafts.put(c.workspace, c.drafts, { merge: c.merge, remove: c.remove });
+          return c.workspace;
+        },
+        catch: (e) => (e instanceof CoreError ? e : CoreError.invalid(String(e))),
+      }),
+      (ws) =>
+        Effect.mapError(
+          Effect.as(core.data.writtenDurableForWorkspace(ws), { ok: true }),
+          (e) => new CoreError("sql_error", e.message),
+        ),
+    );
   inner.stations.also.push({
     read: (address) => Effect.ignore(views.carry(address)),
     event: (address, name, data) => {

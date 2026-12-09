@@ -1,7 +1,7 @@
 import { MbBackfill } from "../read/mb-reader.ts";
 import { log } from "../ops/log.ts";
 import { releaseStoppedBackfill } from "../store/backfill.ts";
-import { runnerNameSessions, runnerTakeUpSessions, sandboxIndexEnabled, sandboxIndexReady, sandboxSessions } from "../store/sandbox-index.ts";
+import { readRunnerNameSessions, readRunnerTakeUpSessions, sandboxIndexEnabled, sandboxIndexState, sandboxSessions } from "../store/sandbox-index.ts";
 import type { SessionRow, Store } from "../store/store.ts";
 
 /// Prepare the session-name lookup only when an idle sandbox or a runner needs it. Old sessions and old writers'
@@ -34,10 +34,8 @@ export class SandboxNameBuilder {
     await Promise.resolve();
     try {
       while (!this.stopped && this.enabled()) {
-        if (sandboxIndexEnabled(this.store.db)) {
-          const sessions = sandboxSessions(this.store.db, names);
-          if (sessions !== null) return sessions;
-        }
+        const sessions = sandboxSessions(this.store.db, names);
+        if (sessions !== null) return sessions;
         const preparing = this.prepare();
         // The old station may take a long time to leave. The caller can keep the existing immediate sweep meanwhile;
         // one shared preparation starts after it leaves.
@@ -59,7 +57,8 @@ export class SandboxNameBuilder {
       // rebuild all historical names; no lookup is installed on a station that has never needed it.
       if (this.forRunners && !this.stopped) {
         try {
-          if (!sandboxIndexEnabled(this.store.db) || !sandboxIndexReady(this.store.db)) void this.prepare();
+          const state = sandboxIndexState(this.store.db);
+          if (state === null || !state.ready) void this.prepare();
         } catch (error) {
           log.warn("hub", "the runner name lookup could not be checked", { error: (error as Error).message });
         }
@@ -69,13 +68,11 @@ export class SandboxNameBuilder {
     if (this.stopped) return "fallback";
     this.forRunners = true;
     try {
-      if (sandboxIndexEnabled(this.store.db)) {
-        const sessions = runnerNameSessions(this.store.db, runners);
-        if (sessions !== null) {
-          // The answer may include a bounded overlay of keys the worker still needs to save.
-          if (!sandboxIndexReady(this.store.db)) void this.prepare();
-          return sessions;
-        }
+      const { sessions, dirty } = readRunnerNameSessions(this.store.db, runners);
+      if (sessions !== null) {
+        // The answer may include a bounded overlay of keys the worker still needs to save.
+        if (dirty) void this.prepare();
+        return sessions;
       }
     } catch (error) {
       log.warn("hub", "the runner name lookup could not be read", { error: (error as Error).message });
@@ -89,12 +86,10 @@ export class SandboxNameBuilder {
     if (this.stopped) return "fallback";
     if (parts.length !== 0) this.forRunners = true;
     try {
-      if (parts.length === 0 || sandboxIndexEnabled(this.store.db)) {
-        const sessions = runnerTakeUpSessions(this.store.db, parts);
-        if (sessions !== null) {
-          if (parts.length !== 0 && !sandboxIndexReady(this.store.db)) void this.prepare();
-          return sessions;
-        }
+      const { sessions, dirty } = readRunnerTakeUpSessions(this.store.db, parts);
+      if (sessions !== null) {
+        if (parts.length !== 0 && dirty) void this.prepare();
+        return sessions;
       }
     } catch (error) {
       log.warn("hub", "the runner takeup lookup could not be read", { error: (error as Error).message });
@@ -105,6 +100,8 @@ export class SandboxNameBuilder {
 
   /// Let callers that need to know when a requested preparation settled wait without starting another one.
   async settled(): Promise<void> { await this.pending; await this.disabling; }
+
+  isNeeded(): boolean { return this.needed(); }
 
   private needed(): boolean { return this.enabled() || this.forRunners; }
 

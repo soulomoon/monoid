@@ -369,3 +369,128 @@ test "legacy-letter-recovery parity: headed_from and pre-letter DB migration via
   let _ = station_sys::unlink(path + "-shm")
   let _ = station_sys::rmdir(dir)
 }
+
+test "legacy-decision-time-query parity: policy_checks_json_str returns null when complete=0 and matches native with indexed plan when complete=1" {
+  let st = lpl_open()
+  let db = st.db
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.exec(
+      "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,created_at,last_active_at,scope,ws) VALUES" +
+      "('mine','ember','claude','cc','/w','tok-mine',1,1,'','mine')," +
+      "('other','ember','claude','cc','/w','tok-other',1,1,'','other')," +
+      "('home','ember','claude','cc','/w','tok-home',1,1,'',NULL);",
+    )?
+    for i in 0..<80 {
+      let sess = if i % 2 == 1 { "other" } else { "missing" }
+      let at = ((i * 53) % 100).to_int64()
+      let res = "{\"result\":{\"selected\":\"keep\"},\"accepted\":false}"
+      let _ = t.run(
+        "INSERT INTO decision_checks(session,created_at,result) VALUES(?1,?2,?3)",
+        [base_codec::json_str(sess), sql_db::int64_to_json(at), base_codec::json_str(res)],
+      )?
+    }
+    let _ = t.exec(
+      "INSERT INTO decision_checks(session,created_at,result) VALUES" +
+      "('mine',91,'{\"result\":{\"selected\":\"archive\"},\"accepted\":true}')," +
+      "('home',83,'{\"result\":{\"selected\":\"home_opt\"},\"accepted\":true}');",
+    )?
+    // Newer id with older timestamp for 'mine' (verifies MAX(id) among created_at>=since).
+    for _ in 0..<70 {
+      let _ = t.run(
+        "INSERT INTO decision_checks(session,created_at,result) VALUES('mine',5,'{\"result\":{\"selected\":\"old\"},\"accepted\":false}')",
+        [],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed policy checks: " + e.message)
+  }
+  let make_args = fn(since : Int64, ws : String, home : Bool) -> base_codec::Json {
+    base_codec::json_obj([
+      ("since", sql_db::int64_to_json(since)),
+      ("viewer", base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("home", base_codec::json_bool(home))])),
+    ])
+  }
+  let scopes : Array[(String, Bool)] = [("mine", false), ("other", false), ("missing", false), ("mine", true)]
+  let sinces : Array[Int64] = [0L, 6L, 50L, 90L, 101L]
+  let native_out : Map[String, String] = Map::new()
+  for i in 0..<sinces.length() {
+    for j in 0..<scopes.length() {
+      let (ws, home) = scopes[j]
+      let k = sinces[i].to_string() + "|" + ws + "|" + (if home { "1" } else { "0" })
+      match readops_core::policy_checks_json_str(db, make_args(sinces[i], ws, home)) {
+        Ok(v) => {
+          lpl_must(v != "null", "native policy_checks must not be null for " + k)
+          native_out.set(k, v)
+        }
+        Err(e) => panic("native policy_checks failed: " + readops_core::read_error_message(e))
+      }
+    }
+  }
+  // Switch from native time index to legacy_decision_time (initially complete=0).
+  lpl_exec(
+    db,
+    "DROP INDEX decision_checks_lately;" +
+    "CREATE TABLE legacy_decision_time_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL,cursor INTEGER,end_id INTEGER) WITHOUT ROWID;" +
+    "INSERT INTO legacy_decision_time_meta VALUES(1,1,0,NULL,(SELECT MAX(id) FROM decision_checks));" +
+    "CREATE TABLE legacy_decision_time(id INTEGER PRIMARY KEY,created_at INTEGER NOT NULL,session TEXT NOT NULL);" +
+    "CREATE INDEX legacy_decision_time_at ON legacy_decision_time(created_at,session);",
+  )
+  // complete=0 must return "null" for both home=false and home=true.
+  for j in 0..<scopes.length() {
+    let (ws, home) = scopes[j]
+    match readops_core::policy_checks_json_str(db, make_args(50L, ws, home)) {
+      Ok(v) => lpl_must(v == "null", "complete=0 must return null, got " + v)
+      Err(e) => panic("complete=0 policy_checks err: " + readops_core::read_error_message(e))
+    }
+  }
+  // Backfill legacy_decision_time to complete=1 via production decision_time_step.
+  let mut done = false
+  let mut steps = 0
+  while !done {
+    steps = steps + 1
+    match builders_legacy::decision_time_step(db) {
+      Ok(d) => done = d
+      Err(e) => panic("decision_time_step: " + lpl_step_err(e))
+    }
+    lpl_must(steps <= 10, "bounded decision_time_step")
+  }
+  lpl_must(lpl_count(db, "SELECT complete AS n FROM legacy_decision_time_meta WHERE id=1", []) == 1, "complete=1 after backfill")
+  // complete=1 must match native output 1:1 across all (since, ws, home) combinations.
+  for i in 0..<sinces.length() {
+    for j in 0..<scopes.length() {
+      let (ws, home) = scopes[j]
+      let k = sinces[i].to_string() + "|" + ws + "|" + (if home { "1" } else { "0" })
+      let want = native_out.get(k).unwrap_or("")
+      match readops_core::policy_checks_json_str(db, make_args(sinces[i], ws, home)) {
+        Ok(got) => lpl_must(got == want, "legacy policy_checks mismatch for " + k + ": got=" + got + " want=" + want)
+        Err(e) => panic("legacy policy_checks err for " + k + ": " + readops_core::read_error_message(e))
+      }
+    }
+  }
+  // Workspace isolation sanity: 'mine' non-home sees archive (1), never 'other', 'missing', or 'home_opt';
+  // home=true sees 'mine', 'home' (ws IS NULL), and 'missing' (no session row), never 'other'.
+  let mine_only = native_out.get("50|mine|0").unwrap_or("")
+  lpl_must(mine_only.contains("\"archive\"") && !mine_only.contains("\"home_opt\"") && !mine_only.contains("\"other\"") && !mine_only.contains("\"missing\""), "mine isolation: " + mine_only)
+  let mine_home = native_out.get("50|mine|1").unwrap_or("")
+  lpl_must(mine_home.contains("\"archive\"") && mine_home.contains("\"home_opt\"") && mine_home.contains("\"missing\"") && !mine_home.contains("\"other\""), "home isolation: " + mine_home)
+  // EXPLAIN QUERY PLAN must use legacy_decision_time_at and never full-scan decision_checks or legacy_decision_time.
+  let plan_scoped = lpl_plan(
+    db,
+    readops_core::LEGACY_LATEST_DECISIONS_SCOPED_SQL,
+    [sql_db::int64_to_json(50L), base_codec::json_str("mine"), sql_db::int64_to_json(0L)],
+  )
+  lpl_must(plan_scoped.contains("legacy_decision_time_at"), "scoped plan uses legacy_decision_time_at: " + plan_scoped)
+  lpl_must(!plan_scoped.contains("SCAN decision_checks"), "scoped plan must not full-scan decision_checks: " + plan_scoped)
+  lpl_must(!plan_scoped.contains("SCAN legacy_decision_time"), "scoped plan must not full-scan legacy_decision_time: " + plan_scoped)
+  let plan_fallback = lpl_plan(
+    db,
+    readops_core::LEGACY_LATEST_DECISIONS_SCOPED_FALLBACK_SQL,
+    [sql_db::int64_to_json(50L), base_codec::json_str("mine"), sql_db::int64_to_json(1L)],
+  )
+  lpl_must(plan_fallback.contains("legacy_decision_time_at"), "fallback plan uses legacy_decision_time_at: " + plan_fallback)
+  lpl_must(!plan_fallback.contains("SCAN decision_checks"), "fallback plan must not full-scan decision_checks: " + plan_fallback)
+  lpl_must(!plan_fallback.contains("SCAN legacy_decision_time"), "fallback plan must not full-scan legacy_decision_time: " + plan_fallback)
+  db.close()
+}

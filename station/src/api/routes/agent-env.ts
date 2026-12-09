@@ -3,7 +3,7 @@
 // owners and admins: `{text}`, all of them as a .env file's lines (a secret left as shown, masked, is kept), or `{env}`, a
 // patch (a string sets one, null removes it, one left out stays). The sessions' processes take them now if idle, else
 // before their next turn.
-import { type Answer, type Request, error, json } from "../request.ts";
+import { type Answer, type Request, error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { managesStation } from "../../mesh/credential.ts";
 import type { ConfigFile } from "../../ops/config.ts";
@@ -41,7 +41,7 @@ export const routes = ({ config, changed, restart }: AgentEnvDeps): Route[] => [
         const parsed = JSON.parse(r.body.toString("utf8") || "{}");
         body = isObject(parsed) ? parsed : {};
       } catch {
-        return error(400, "invalid JSON");
+        return genericError(400, "invalid JSON");
       }
       const before = agentEnv(config.raw());
       // As written (`text`, a .env file's lines): all of them, a secret left masked kept as it was; else a patch (`env`).

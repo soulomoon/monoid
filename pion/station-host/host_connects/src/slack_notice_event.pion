@@ -1,0 +1,376 @@
+import "base_codec"
+import "http"
+
+// Slack Socket Mode message & notice event classification (`station/src/slack/surface.ts:211-226`),
+// shared strict own-bot/own-app matchers, and core Slack/Feishu `findNoticeInHistory` scanners.
+
+fn slack_msg_is_own_bot(m : base_codec::Json, own_bot_id : String, own_user_id : String) -> Bool {
+  (own_bot_id != "" && j_str(m, "bot_id") == own_bot_id) || (own_user_id != "" && j_str(m, "user") == own_user_id)
+}
+
+fn feishu_item_is_own_app(item : base_codec::Json, own_app_id : String, own_bot_open_id : String) -> Bool {
+  let sender = base_codec::json_get(item, "sender").unwrap_or(base_codec::json_null())
+  if j_str(sender, "sender_type") != "app" { return false }
+  let sid_a = j_str(sender, "id").trim()
+  let sid = if sid_a != "" {
+    sid_a
+  } else {
+    j_str(base_codec::json_get(sender, "sender_id").unwrap_or(base_codec::json_null()), "open_id").trim()
+  }
+  if sid == "" { return false }
+  (own_app_id != "" && sid == own_app_id) || (own_bot_open_id != "" && sid == own_bot_open_id)
+}
+
+fn classify_slack_talk_event(
+  cfg : LiveConnectConfig,
+  team_id : String,
+  bot_uid : String,
+  bot_id : String,
+  payload : base_codec::Json,
+  ev : base_codec::Json,
+) -> Option[ConnectInboundEvent] {
+  let etype = j_str(ev, "type")
+  let subtype = j_str(ev, "subtype")
+  let is_talk = subtype == "" || subtype == "file_share" || subtype == "thread_broadcast" || subtype == "bot_message"
+  if (etype != "app_mention" && etype != "message") || !is_talk { return None }
+  let ev_bot = j_str(ev, "bot_id")
+  let ev_user = j_str(ev, "user")
+  let ch = j_str(ev, "channel")
+  let ts = j_str(ev, "ts")
+  if ts == "" { return None }
+  let tts = j_str(ev, "thread_ts")
+  let root_ts = if tts != "" { tts } else { ts }
+  let ev_text = slack_message_text(ev)
+  let ev_team = j_str(payload, "team_id")
+  let tid = if ev_team != "" { ev_team } else { team_id }
+  let surface = "slack:" + tid
+
+  // 1. Own bot notice ending with U+2063 -> `slack-own-notice` for proposal outbox reconciliation alone.
+  let is_own = (bot_id != "" && ev_bot == bot_id) || (bot_uid != "" && ev_user == bot_uid)
+  if is_own {
+    if !slack_is_notice(ev_text) { return None }
+    return Some(ConnectInboundEvent::{
+      kind: "slack-own-notice",
+      connect_id: cfg.id,
+      workspace: cfg.workspace,
+      surface: surface,
+      channel: ch,
+      thread_ts: root_ts,
+      message_ts: ts,
+      author: if ev_user != "" { ev_user } else { ev_bot },
+      text: ev_text,
+      attachments: None,
+      is_mention: false,
+      bind_runtime: cfg.bind_runtime,
+      bind_profile: cfg.bind_profile,
+      explicit_runtime: "",
+      explicit_model: "",
+      ack: None,
+      files_json: "",
+      quoted: "",
+      from_bot: true,
+    })
+  }
+
+  // 2. Another bot's notice ending with U+2063 -> `slack-bot-notice` (checked by host_sessions against
+  //    this station's other local connects for cross-connect dual-bot echo, never waking any agent).
+  if ev_bot != "" && slack_is_notice(ev_text) {
+    return Some(ConnectInboundEvent::{
+      kind: "slack-bot-notice",
+      connect_id: cfg.id,
+      workspace: cfg.workspace,
+      surface: surface,
+      channel: ch,
+      thread_ts: root_ts,
+      message_ts: ts,
+      author: if ev_user != "" { ev_user } else { ev_bot },
+      text: ev_text,
+      attachments: None,
+      is_mention: false,
+      bind_runtime: cfg.bind_runtime,
+      bind_profile: cfg.bind_profile,
+      explicit_runtime: "",
+      explicit_model: "",
+      ack: None,
+      files_json: "",
+      quoted: "",
+      from_bot: true,
+    })
+  }
+
+  // 3. Normal person or other app's non-notice bot talk message (including DM `channel_type == "im"`).
+  let author = if ev_user != "" { ev_user } else { ev_bot }
+  if author == "" { return None }
+  let ev_files = slack_message_files(ev)
+  let files_json = if ev_files.length() > 0 { base_codec::json_stringify(base_codec::json_arr(ev_files)) } else { "" }
+  let is_dm = j_str(ev, "channel_type") == "im"
+  let is_at = etype == "app_mention" || is_dm || (bot_uid != "" && ev_text.contains("<@" + bot_uid + ">"))
+  let ev_model = base_codec::json_get(ev, "model").unwrap_or(base_codec::json_null())
+  let from_bot = subtype == "bot_message" || ev_bot != "" || ev_user == "USLACKBOT" || (match base_codec::json_get(ev, "bot_profile") { Some(base_codec::Json::Obj(_)) => true; _ => false })
+  Some(ConnectInboundEvent::{
+    kind: "slack",
+    connect_id: cfg.id,
+    workspace: cfg.workspace,
+    surface: surface,
+    channel: ch,
+    thread_ts: root_ts,
+    message_ts: ts,
+    author: author,
+    text: ev_text,
+    attachments: None,
+    is_mention: is_at,
+    bind_runtime: cfg.bind_runtime,
+    bind_profile: cfg.bind_profile,
+    explicit_runtime: j_str(ev_model, "runtime"),
+    explicit_model: j_str(ev_model, "model"),
+    ack: None,
+    files_json: files_json,
+    quoted: "",
+    from_bot,
+  })
+}
+
+/// Core Slack `conversations.replies` notice scanner parameterized by `post_form`.
+fn slack_find_notice_in_history_with(
+  post_form : (String, Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String],
+  bot_user_id : String,
+  channel : String,
+  thread_ts : String,
+  opts : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  let (resolved_bot_user, resolved_bot_id) = if bot_user_id != "" {
+    (bot_user_id, "")
+  } else {
+    match post_form("auth.test", []) {
+      Ok(res) => (j_str(res, "user_id"), j_str(res, "bot_id"))
+      Err(_) => ("", "")
+    }
+  }
+  let proposal_id = j_str(opts, "proposalId")
+  let marker = j_str(opts, "marker")
+  let since_sec = match base_codec::json_get(opts, "sinceSec") {
+    Some(Num(n, _)) => n.to_int64().to_string()
+    _ => "0"
+  }
+  let max_pages = match base_codec::json_get(opts, "maxPages") {
+    Some(Num(n, _)) => { let v = n.to_int(); if v < 1 { 1 } else { v } }
+    _ => 1
+  }
+  let mut cursor = ""
+  let mut saved_since = ""
+  let raw_cursor = j_str(opts, "cursor")
+  if raw_cursor != "" {
+    match base_codec::json_parse(raw_cursor) {
+      Ok(cj) if cj is Obj(_) => {
+        let c = j_str(cj, "c")
+        if c != "" {
+          cursor = c
+          saved_since = j_str(cj, "s")
+        } else {
+          cursor = raw_cursor
+        }
+      }
+      _ => cursor = raw_cursor
+    }
+  }
+  let mut oldest = since_sec
+  for _ in 0..<max_pages {
+    let params : Array[(String, base_codec::Json)] = [
+      ("channel", base_codec::json_str(channel)),
+      ("ts", base_codec::json_str(thread_ts)),
+      ("limit", base_codec::json_str("200")),
+      ("oldest", base_codec::json_str(oldest)),
+    ]
+    if cursor != "" { params.push(("cursor", base_codec::json_str(cursor))) }
+    let page = match post_form("conversations.replies", params) {
+      Ok(p) => p
+      Err(err) => {
+        if cursor != "" && http::ascii_lower(err).contains("invalid_cursor") {
+          cursor = ""
+          oldest = if saved_since != "" { saved_since } else { since_sec }
+          post_form("conversations.replies", [
+            ("channel", base_codec::json_str(channel)),
+            ("ts", base_codec::json_str(thread_ts)),
+            ("limit", base_codec::json_str("200")),
+            ("oldest", base_codec::json_str(oldest)),
+          ])?
+        } else {
+          return Err(err)
+        }
+      }
+    }
+    let msgs = match base_codec::json_get(page, "messages") {
+      Some(Arr(ms)) => ms
+      _ => []
+    }
+    for m in msgs {
+      let ts = j_str(m, "ts")
+      if ts != "" {
+        let tv = parse_slack_ts_double(ts).unwrap_or(0.0)
+        let sv = parse_slack_ts_double(saved_since).unwrap_or(0.0)
+        if saved_since == "" || tv > sv { saved_since = ts }
+      }
+    }
+    let mut i = msgs.length() - 1
+    while i >= 0 {
+      let m = msgs[i]
+      let body = slack_message_text(m)
+      if slack_is_notice(body) && slack_matches_proposal_notice(body, proposal_id, marker) {
+        if slack_msg_is_own_bot(m, resolved_bot_id, resolved_bot_user) {
+          let ts = j_str(m, "ts")
+          if ts != "" {
+            return Ok(base_codec::json_obj([
+              ("ts", base_codec::json_str(ts)),
+              ("cursor", base_codec::json_null()),
+              ("done", base_codec::json_bool(true)),
+            ]))
+          }
+        }
+      }
+      i = i - 1
+    }
+    let meta = base_codec::json_get(page, "response_metadata").unwrap_or(base_codec::json_null())
+    cursor = j_str(meta, "next_cursor")
+    if cursor == "" {
+      return Ok(base_codec::json_obj([
+        ("ts", base_codec::json_null()),
+        ("cursor", base_codec::json_null()),
+        ("done", base_codec::json_bool(true)),
+      ]))
+    }
+  }
+  let encoded = if cursor != "" {
+    let fs : Array[(String, base_codec::Json)] = [("c", base_codec::json_str(cursor))]
+    if saved_since != "" { fs.push(("s", base_codec::json_str(saved_since))) }
+    base_codec::json_str(base_codec::json_stringify(base_codec::json_obj(fs)))
+  } else {
+    base_codec::json_null()
+  }
+  Ok(base_codec::json_obj([
+    ("ts", base_codec::json_null()),
+    ("cursor", encoded),
+    ("done", base_codec::json_bool(false)),
+  ]))
+}
+
+/// Core Feishu `im/v1/messages` notice scanner parameterized by `fetch_get` (URL -> parsed JSON).
+fn feishu_find_notice_in_history_with(
+  fetch_get : (String) -> Result[base_codec::Json, String],
+  base : String,
+  data : String,
+  connect_id : String,
+  app_id : String,
+  bot_open_id : String,
+  channel : String,
+  thread_ts : String,
+  opts : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  let mut ctype = "chat"
+  let mut cid = channel
+  if thread_ts.starts_with("omt_") {
+    ctype = "thread"
+    cid = thread_ts
+  } else if feishu_threads_topic_root(data, connect_id, thread_ts).is_some() {
+    match fetch_get(base + "/open-apis/im/v1/messages/" + url_encode_form_part(thread_ts)) {
+      Ok(gj) => match base_codec::json_get(base_codec::json_get(gj, "data").unwrap_or(base_codec::json_null()), "items") {
+        Some(Arr(xs)) if xs.length() > 0 => {
+          let tid = j_str(xs[0], "thread_id")
+          if tid != "" { ctype = "thread"; cid = tid }
+        }
+        _ => ()
+      }
+      Err(_) => ()
+    }
+  }
+  let proposal_id = j_str(opts, "proposalId")
+  let marker = j_str(opts, "marker")
+  let since_sec = match base_codec::json_get(opts, "sinceSec") {
+    Some(Num(n, _)) => n.to_int64().to_string()
+    _ => "0"
+  }
+  let max_pages = match base_codec::json_get(opts, "maxPages") {
+    Some(Num(n, _)) => { let v = n.to_int(); if v < 1 { 1 } else { v } }
+    _ => 1
+  }
+  let mut page_tok = j_str(opts, "cursor")
+  for _ in 0..<max_pages {
+    let build_url = fn(pt : String) -> String {
+      let mut u = base + "/open-apis/im/v1/messages?container_id_type=" + ctype + "&container_id=" + url_encode_form_part(cid) + "&sort_type=ByCreateTimeAsc&page_size=50"
+      if ctype == "chat" { u = u + "&start_time=" + since_sec }
+      if pt != "" { u = u + "&page_token=" + url_encode_form_part(pt) }
+      u
+    }
+    let parsed = match fetch_get(build_url(page_tok)) {
+      Ok(p) => p
+      Err(err) => {
+        let low = http::ascii_lower(err)
+        if page_tok != "" && (low.contains("page_token") || low.contains("invalid") || low.contains("230001")) {
+          page_tok = ""
+          fetch_get(build_url(""))?
+        } else {
+          return Err(err)
+        }
+      }
+    }
+    let d = base_codec::json_get(parsed, "data").unwrap_or(base_codec::json_null())
+    match base_codec::json_get(d, "items") {
+      Some(Arr(items)) => {
+        for item in items {
+          if !feishu_item_is_own_app(item, app_id, bot_open_id) { continue }
+          let raw_body = j_str(base_codec::json_get(item, "body").unwrap_or(base_codec::json_null()), "content")
+          let body = feishu_extract_body_text(raw_body)
+          if slack_is_notice(body) && slack_matches_proposal_notice(body, proposal_id, marker) {
+            let mid = j_str(item, "message_id")
+            if mid != "" {
+              return Ok(base_codec::json_obj([
+                ("ts", base_codec::json_str(mid)),
+                ("cursor", base_codec::json_null()),
+                ("done", base_codec::json_bool(true)),
+              ]))
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    page_tok = j_str(d, "page_token")
+    if !j_bool(d, "has_more", false) || page_tok == "" {
+      return Ok(base_codec::json_obj([
+        ("ts", base_codec::json_null()),
+        ("cursor", base_codec::json_null()),
+        ("done", base_codec::json_bool(true)),
+      ]))
+    }
+  }
+  Ok(base_codec::json_obj([
+    ("ts", base_codec::json_null()),
+    ("cursor", if page_tok != "" { base_codec::json_str(page_tok) } else { base_codec::json_null() }),
+    ("done", base_codec::json_bool(false)),
+  ]))
+}
+
+fn feishu_find_notice_in_history_at(
+  base : String,
+  data : String,
+  connect_id : String,
+  app_id : String,
+  app_secret : String,
+  bot_open_id : String,
+  channel : String,
+  thread_ts : String,
+  opts : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  if app_id == "" || app_secret == "" {
+    return Ok(base_codec::json_obj([("ts", base_codec::json_null()), ("cursor", base_codec::json_null()), ("done", base_codec::json_bool(true))]))
+  }
+  let tok = feishu_tenant_token(base, app_id, app_secret)?
+  let hdrs = [("Authorization", "Bearer " + tok)]
+  let fetch_get = fn(url : String) -> Result[base_codec::Json, String] {
+    let (st, resp, _) = match http_request("GET", url, hdrs, "", 15000) {
+      Ok(r) => r
+      Err(_) => return Err("Feishu history request failed")
+    }
+    feishu_check_json_response(st, resp, "Feishu history")
+  }
+  feishu_find_notice_in_history_with(fetch_get, base, data, connect_id, app_id, bot_open_id, channel, thread_ts, opts)
+}

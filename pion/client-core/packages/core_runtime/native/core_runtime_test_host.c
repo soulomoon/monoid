@@ -13,6 +13,7 @@
 //   read back by `pion_rt_test_listen_answered`.
 
 #include "core_former_file.h"
+#include "core_worker_slot.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,8 +93,27 @@ void pion_rt_test_set_now_ms(int64_t ms) {
     g_now_ms = ms;
 }
 
+int32_t pion_core_perf_on(void) {
+    return 0;
+}
+
+void pion_core_perf_note(const char *line, int64_t len) {
+    (void)line;
+    (void)len;
+}
+
 int64_t pion_core_wall_now_ms(void) {
     return g_now_ms;
+}
+
+static int32_t g_dscp_supported = 1;
+
+int32_t pion_core_dscp_supported(void) {
+    return g_dscp_supported;
+}
+
+void pion_rt_test_set_dscp_supported(int32_t on) {
+    g_dscp_supported = on ? 1 : 0;
 }
 
 int32_t pion_core_utc_offset_min(int64_t ms) {
@@ -332,6 +352,20 @@ int32_t pion_core_secure_test_asked(void) {
 
 // ── `kept.read`, `picked.*`, `listen.*` (core_app_calls.h's calls) ──
 
+void pion_core_kept_stage(int64_t id, const char *json, int64_t json_len, const uint8_t *bytes, int64_t len) {
+    static const char query[] = "{\"name\":\"phone-test.txt\",\"offset\":-1}";
+    static const char append[] = "{\"name\":\"phone-test.txt\",\"offset\":2}";
+    if (json_len == sizeof(query) - 1 && !memcmp(json, query, sizeof(query) - 1) && len == 0) {
+        secure_answer(id, "{\"path\":\"/staged/phone-test.txt\",\"size\":2}");
+    } else if (json_len == sizeof(append) - 1 && !memcmp(json, append, sizeof(append) - 1) &&
+               len == 3 && !memcmp(bytes, "end", 3)) {
+        secure_answer(id, "{\"path\":\"/staged/phone-test.txt\",\"size\":5}");
+    } else {
+        secure_answer(id, "stage unavailable");
+        g_secure_tail->frame[8] = 2;
+    }
+}
+
 void pion_core_kept_read(int64_t id, const char *at, int64_t at_len, int64_t start, int64_t end) {
     if (at == NULL || at_len <= 0 || start < 0 || end < start) {
         secure_answer_bytes(id, "kept.read: at, start and end", NULL, 0);
@@ -567,4 +601,21 @@ int32_t pion_rt_test_file_gone(const char *path, int64_t path_len) {
     memcpy(p, path, (size_t)path_len);
     p[path_len] = '\0';
     return remove(p) == 0 ? 1 : 0;
+}
+
+int32_t pion_core_e2e_device_mode(void) { return 0; }
+int32_t pion_core_e2e_handover_auto(void) { return 0; }
+int32_t pion_core_e2e_handover_by_tests(void) { return 0; }
+int32_t pion_core_e2e_trace_requests(void) { return 0; }
+int32_t pion_core_e2e_use_mesh(void) { return 0; }
+void pion_core_e2e_emit_trace_line(const char *line, int64_t len) {
+    (void)line;
+    (void)len;
+}
+
+void *pion_core_collate_names(const char *ask, int64_t ask_len, int64_t *out_len) {
+  (void)ask;
+  (void)ask_len;
+  *out_len = 0;
+  return NULL;
 }

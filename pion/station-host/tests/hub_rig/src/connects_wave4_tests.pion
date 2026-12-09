@@ -1,0 +1,255 @@
+import "base_codec"
+import "host_connects"
+import "host_sessions"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Wave 4 Connects parity suites running against the real `host_sessions::run` (`actor.pion::run`) loop.
+
+fn rig_install_counts(rig : HubTestRig) -> Unit {
+  let db = rig.db()
+  match station_store::install_session_counts(db) {
+    Ok(_) => ()
+    Err(e) => panic("install_session_counts: " + e.message)
+  }
+  db.close()
+}
+
+fn mk_slack_inbound(
+  connect_id : String,
+  surface : String,
+  channel : String,
+  thread_ts : String,
+  message_ts : String,
+  author : String,
+  text : String,
+  is_mention~ : Bool = true,
+  kind~ : String = "slack",
+  ack~ : Option[Channel[Bool]] = None,
+) -> host_connects::ConnectInboundEvent {
+  host_connects::ConnectInboundEvent::{
+    kind: kind,
+    connect_id: connect_id,
+    workspace: "ws",
+    surface: surface,
+    channel: channel,
+    thread_ts: thread_ts,
+    message_ts: message_ts,
+    author: author,
+    text: text,
+    attachments: None,
+    is_mention: is_mention,
+    bind_runtime: "claude",
+    bind_profile: "cc",
+    explicit_runtime: "",
+    explicit_model: "",
+    ack: ack,
+    files_json: "",
+    quoted: "",
+    from_bot: false,
+  }
+}
+
+fn HubTestRig::send_connect_inbound(self : HubTestRig, ev : host_connects::ConnectInboundEvent) -> Unit {
+  rig_assert(self.box.send(host_sessions::Request::ConnectInbound(ev)), "send ConnectInbound")
+  host_sessions::wake()
+}
+
+// 1. slack-stop.test.ts:
+// Real `actor.pion::run` handling of `ConnectInbound(kind="slack")` + `ConnectInbound(kind="slack-stop")`:
+// - Stop while runtime is starting (turn spawned, `mark_written()` NOT yet called) interrupts turn immediately
+//   (`FakeTurn.is_stopped() == true`) and ACKs via `ev.ack`.
+// - Steered turn is still stopped by a stop timestamp after trigger_ts.
+// - Duplicate stop with the same ts is deduplicated via `slack_stops` without double-stopping a new turn.
+// - Clock-ahead station compares stop against Slack's ts when no Date-header localAt is present.
+fn suite_slack_stop_wave4(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // Set station wall clock 600s ahead of Slack ts (1700000600000 vs 1700000000.000100) to cover
+    // `without a Slack Date header, a stop is compared to the Slack message time` simultaneously.
+    let rig = HubTestRig::start(w, s, initial_wall_ms=1700000600000L)
+    rig_install_counts(rig)
+
+    let put_rep = rig.http(host_sessions::Command::Connects(
+      "PUT",
+      "/connects/cl",
+      "",
+      "en",
+      base_codec::json_stringify(base_codec::json_obj([
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("profile", base_codec::json_str("cc"))])),
+      ])),
+    ))
+    rig_assert(put_rep.status == 200, "PutConnect cl status=" + put_rep.status.to_string() + " body=" + put_rep.body)
+
+    // Case A: stop clicked while runtime is starting (before mark_written) interrupts immediately.
+    rig.send_connect_inbound(mk_slack_inbound("cl", "slack:T1", "C1", "1700000000.000100", "1700000000.000100", "U1", "start work"))
+    let t1 = rig.wait_turn()
+    rig_assert(t1.prompt.contains("start work"), "t1 prompt has start work: " + t1.prompt)
+    rig_assert(!t1.is_stopped(), "t1 not stopped initially")
+
+    // Do NOT call t1.mark_written() — simulate runtime still starting.
+    // Deliver the exact same stop twice: both ACK true, only 1 abort, and NO stopped notice before t1 ends.
+    let ack1 : Channel[Bool] = Channel::new(1)
+    let ack1_dup : Channel[Bool] = Channel::new(1)
+    rig.send_connect_inbound(mk_slack_inbound(
+      "cl", "slack:T1", "C1", "1700000000.000100", "1700000001.000000", "U1", "",
+      is_mention=false, kind="slack-stop", ack=Some(ack1),
+    ))
+    rig.send_connect_inbound(mk_slack_inbound(
+      "cl", "slack:T1", "C1", "1700000000.000100", "1700000001.000000", "U1", "",
+      is_mention=false, kind="slack-stop", ack=Some(ack1_dup),
+    ))
+    let got_ack1 = match ack1.recv_timeout(5000L) {
+      Ok(Some(v)) => v
+      _ => false
+    }
+    let got_ack1_dup = match ack1_dup.recv_timeout(5000L) {
+      Ok(Some(v)) => v
+      _ => false
+    }
+    rig_assert(got_ack1 && got_ack1_dup, "startup slack-stop and duplicate both ACKed true")
+    rig_assert(t1.is_stopped(), "startup slack-stop cancelled starting turn immediately")
+    let stopped_notice_count = fn() -> Int {
+      let db_n = rig.db()
+      let n = match db_n.first("SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%station.notice.stopped%'", []) {
+        Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(v, _) => v.to_int(); _ => -1 }
+        _ => -1
+      }
+      db_n.close()
+      n
+    }
+    rig_assert(stopped_notice_count() == 0, "interrupt alone must not post station.notice.stopped before turn ends")
+    t1.fail("stopped")
+    rig.wait_idle(t1.key)
+    rig_assert(stopped_notice_count() == 1, "completed stop posts station.notice.stopped exactly once")
+
+    // Verify `slack_stops` table recorded the stop for deduplication.
+    let db1 = rig.db()
+    let stop_cnt = match db1.first(
+      "SELECT COUNT(*) AS c FROM slack_stops WHERE session=?1 AND connect='cl' AND channel='C1' AND thread_ts='1700000000.000100'",
+      [base_codec::json_str(t1.key)],
+    ) {
+      Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(n, _) => n.to_int(); _ => 0 }
+      _ => 0
+    }
+    db1.close()
+    rig_assert(stop_cnt == 1, "slack_stops recorded 1 row, got " + stop_cnt.to_string())
+
+    // Case B: duplicate stop with older/same ts must NOT interrupt a later turn on the same thread.
+    rig.send_connect_inbound(mk_slack_inbound("cl", "slack:T1", "C1", "1700000000.000100", "1700000002.000100", "U1", "turn two"))
+    let t2 = rig.wait_turn()
+    t2.mark_written()
+    let ack_dup : Channel[Bool] = Channel::new(1)
+    rig.send_connect_inbound(mk_slack_inbound(
+      "cl", "slack:T1", "C1", "1700000000.000100", "1700000001.000000", "U1", "",
+      is_mention=false, kind="slack-stop", ack=Some(ack_dup),
+    ))
+    let got_ack_dup = match ack_dup.recv_timeout(5000L) {
+      Ok(Some(v)) => v
+      _ => false
+    }
+    rig_assert(got_ack_dup, "duplicate older slack-stop ACKed true")
+    rig_assert(!t2.is_stopped(), "older duplicate slack-stop must NOT stop turn 2")
+
+    // Case C: a later message (1700000002.200000) steers turn 2 (triggered at 1700000002.000100);
+    // a stop timestamped AFTER trigger_ts and BEFORE steer (1700000002.100000) must still stop turn 2
+    // (proving steer does not advance trigger_ts).
+    rig.send_connect_inbound(mk_slack_inbound("cl", "slack:T1", "C1", "1700000000.000100", "1700000002.200000", "U1", "another detail"))
+    let steered = t2.take_steer(w, timeout_ms=2000L)
+    rig_assert(steered.is_some(), "turn 2 received steer")
+    let ack2 : Channel[Bool] = Channel::new(1)
+    rig.send_connect_inbound(mk_slack_inbound(
+      "cl", "slack:T1", "C1", "1700000000.000100", "1700000002.100000", "U1", "",
+      is_mention=false, kind="slack-stop", ack=Some(ack2),
+    ))
+    let got_ack2 = match ack2.recv_timeout(5000L) {
+      Ok(Some(v)) => v
+      _ => false
+    }
+    rig_assert(got_ack2, "post-steer pre-steer-ts slack-stop ACKed true")
+    rig_assert(t2.is_stopped(), "post-steer pre-steer-ts slack-stop cancelled turn 2 (steer must not advance trigger_ts)")
+    t2.fail("stopped")
+    rig.wait_idle(t2.key)
+    rig_assert(stopped_notice_count() == 2, "turn 2 stop posted second station.notice.stopped")
+    rig.close()
+  })
+}
+
+// 2. slack-routes.test.ts:
+// Live `PUT /connects/:id`, invalid edit rejection leaving config untouched, `DELETE /connects/:id`,
+// and live Slack `app_mention` arriving at `actor.pion::run` creating the session, thread, and turn.
+fn suite_slack_routes_wave4(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    rig_install_counts(rig)
+
+    // Create connect `ds` bound to claude/cc.
+    let put_ds = rig.http(host_sessions::Command::Connects(
+      "PUT",
+      "/connects/ds",
+      "",
+      "en",
+      base_codec::json_stringify(base_codec::json_obj([
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("profile", base_codec::json_str("cc"))])),
+      ])),
+    ))
+    rig_assert(put_ds.status == 200, "PUT /connects/ds status=" + put_ds.status.to_string() + " body=" + put_ds.body)
+
+    // Invalid edits are refused (400) and leave config.json unchanged.
+    let cfg_before = match station_sys::read_file_strict(rig.data + "/config.json") {
+      Ok(b) => b.to_string()
+      Err(_) => panic("read config.json before failed")
+    }
+    let bad_rt = rig.http(host_sessions::Command::Connects(
+      "PUT",
+      "/connects/badx",
+      "",
+      "en",
+      base_codec::json_stringify(base_codec::json_obj([
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("nope"))])),
+      ])),
+    ))
+    rig_assert(bad_rt.status == 400 && bad_rt.body.contains("unknown runtime"), "unknown runtime 400: " + bad_rt.body)
+    let bad_empty = rig.http(host_sessions::Command::Connects("PUT", "/connects/bady", "", "en", "{}"))
+    rig_assert(bad_empty.status == 400, "empty bind 400: " + bad_empty.body)
+    let cfg_after = match station_sys::read_file_strict(rig.data + "/config.json") {
+      Ok(b) => b.to_string()
+      Err(_) => panic("read config.json after failed")
+    }
+    rig_assert(cfg_before == cfg_after && !cfg_after.contains("nope"), "invalid PutConnect left config.json unchanged")
+
+    // Live app_mention on `ds` reaches `actor.pion::run`, creates session & thread, and delivers turn.
+    rig.send_connect_inbound(mk_slack_inbound("ds", "slack:T1", "C1", "11.000001", "11.000001", "U42", "<@UBOT> hi"))
+    let t1 = rig.wait_turn()
+    rig_assert(t1.prompt.contains("hi"), "app_mention turn prompt contains hi: " + t1.prompt)
+    t1.mark_written()
+    let done_rep = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("all_done")),
+      ("done", base_codec::json_str("replied to mention")),
+    ]))
+    rig_assert(done_rep.status == 200, "all_done 200")
+    t1.complete()
+    rig.wait_idle(t1.key)
+
+    let db = rig.db()
+    let srow = match db.first("SELECT key, created_by FROM sessions WHERE key=?1", [base_codec::json_str(t1.key)]) {
+      Ok(Some(r)) => r
+      _ => panic("missing session " + t1.key)
+    }
+    let created_by = match sql_db::row_val(srow, "created_by") { Str(v) => v; _ => "" }
+    rig_assert(created_by == "slack:ds:U42" || created_by == "U42", "created_by=" + created_by)
+    let trow = db.first(
+      "SELECT id FROM threads WHERE surface='slack:T1' AND channel='C1' AND thread_ts='11.000001'",
+      [],
+    )
+    rig_assert(trow is Ok(Some(_)), "thread created under slack:T1/C1/11.000001")
+    db.close()
+
+    // Delete connect `ds`, then second delete returns 400.
+    let del1 = rig.http(host_sessions::Command::Connects("DELETE", "/connects/ds", "", "en", ""))
+    rig_assert(del1.status == 200, "DELETE /connects/ds status=" + del1.status.to_string() + " body=" + del1.body)
+    let del2 = rig.http(host_sessions::Command::Connects("DELETE", "/connects/ds", "", "en", ""))
+    rig_assert((del2.status == 400 || del2.status == 404) && del2.body.contains("unknown connect ds"), "second DELETE /connects/ds refused: status=" + del2.status.to_string() + " body=" + del2.body)
+    rig.close()
+  })
+}

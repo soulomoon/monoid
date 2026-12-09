@@ -1,0 +1,507 @@
+// Top-level production parity tests for ReadIndexBuilder + member_reads::answer_read_at_with_cancel
+// handover gating, coalesced waiter cancel-sharing, round-robin fairness, and WAL snapshot isolation:
+// - station/test/chat-history-pending-card.test.ts
+// - station/test/chat-history-reader.test.ts
+// - station/test/chat-list-index-reader.test.ts
+// - station/test/chat-list-worker.test.ts
+// - station/test/actor-card-state-reader.test.ts
+// - station/test/messages-page-legacy-edits.test.ts
+// - station/test/messages-page-legacy-letters.test.ts
+// - station/test/messages-page-legacy-said.test.ts
+// - station/test/messages-page-unprepared-said.test.ts
+// - station/test/opened-chat-said.test.ts
+
+import "base_codec"
+import "builders_core"
+import "builders_recent"
+import "builders_requested"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn rihc_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-rihc-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn rihc_rm(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn rihc_open_db(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  db
+}
+
+fn rihc_drain(b : ReadIndexBuilder, db : sql_db::Db, max_steps : Int = 200) -> Int {
+  let cc = builders_requested::Cc::new()
+  let said_scans : Map[Int64, builders_requested::SaidScan] = Map::new()
+  let turn_scans : Map[String, builders_requested::TurnScan] = Map::new()
+  let mut steps = 0
+  for _ in 0..<max_steps {
+    let w = b.next_work()
+    match w { ReadIndexWork::NoneWork => break; _ => () }
+    match b.run_work_with(db, w, cc, said_scans=Some(said_scans), turn_scans=Some(turn_scans)) {
+      Ok(true) => steps += 1
+      Ok(false) => break
+      Err(e) => panic("rihc_drain failed: " + step_error_text(e))
+    }
+  }
+  steps
+}
+
+fn rihc_recv_ok(ch : Channel[Result[Unit, String]]) -> Unit {
+  match ch.recv_timeout(50L) {
+    Ok(Some(Ok(_))) => ()
+    Ok(Some(Err(e))) => panic("expected Ok from waiter, got Err: " + e)
+    _ => panic("expected waiter channel to receive Ok")
+  }
+}
+
+test "rihc parity(chat-history-pending-card): handover gate and shared card_posts preparation when one reader cancels" {
+  let dir = rihc_dir("hist-card")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(station_store::install_card_post_index(db).is_ok(), "install_card_post_index")
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"Pick\"}]}"
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1)", []).is_ok(), "t1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'chat','CHAT','2.1',1)", []).is_ok(), "t2")
+  debug_assert(db.run("DELETE FROM card_post_scopes WHERE thread=1", []).is_ok(), "unprepare t1")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,1,'message','1.1','agent','worker','ask',?1,1)", [base_codec::json_str(card)])?
+      for n in 2..<152 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,card,at) VALUES(1,?1,'edit',1,'agent','worker','ask',?2,?1)", [base_codec::json_int(n), base_codec::json_str(card)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 151 entries",
+  )
+  let parent = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent, handover_open=false)
+  let tok_a = host_runtime::CancelToken::new()
+  let tok_b = host_runtime::CancelToken::new()
+  let ch_a = b.try_register_waiter(card_posts_key(1L), tok_a).unwrap_or(Channel::new(1))
+  let ch_b = b.try_register_waiter(card_posts_key(1L), tok_b).unwrap_or(Channel::new(1))
+  // Short thread answers immediately via top-level answer_read_at_with_cancel while handover is held.
+  let short_rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "historyPendingCard", [("thread", base_codec::json_int(2))], 100L, tok_b)
+  debug_assert(short_rep.status == 200 && short_rep.body.to_string().trim() == "null", "short thread answers null before handover")
+  // Before handover, builder performs zero work.
+  debug_assert(rihc_drain(b, db) == 0, "no card_posts work before handover")
+  // Cancel waiter A; waiter B remains alive.
+  host_runtime::cancel(tok_a)
+  b.prune_cancelled_key(card_posts_key(1L))
+  b.release_handover()
+  debug_assert(rihc_drain(b, db) >= 1, "card_posts prepares after handover for kept waiter B")
+  rihc_recv_ok(ch_b)
+  let _ = ch_a
+  let rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "historyPendingCard", [("thread", base_codec::json_int(1))], 100L, tok_b)
+  debug_assert(rep.status == 200 && rep.body.to_string().trim() == "1", "historyPendingCard returns 1 after shared prep: " + rep.body.to_string())
+  b.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(chat-history-reader): handover gate and shared page_letters preparation via top-level answer_read_at_with_cancel" {
+  let dir = rihc_dir("hist-letters")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1)", []).is_ok(), "t1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'chat','CHAT','2.1',1)", []).is_ok(), "t2")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,letter,author_kind,author,text,at) VALUES(1,1,'message','1.1',NULL,'agent','worker','kept',1)", [])?
+      for n in 2..<152 {
+        let ts_j = if n == 2 { base_codec::json_str("edit.1") } else { base_codec::json_null() }
+        let _ = t.run("INSERT INTO entries(thread,n,kind,ts,letter,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'letter','agent','worker','other',?1)", [base_codec::json_int(n), ts_j])?
+      }
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,letter,author_kind,author,text,at) VALUES(2,1,'message','short.1',NULL,'agent','worker','short',1)", [])?
+      Ok(())
+    }).is_ok(),
+    "seed letter entries",
+  )
+  // Gate closed -> top-level answer_read_at_with_cancel returns 503 without preparing.
+  set_legacy_edits_handover_ready(false)
+  let tok_cancel = host_runtime::CancelToken::new()
+  let tok_live = host_runtime::CancelToken::new()
+  let gated = answer_read_at_with_cancel(db, dir, Map::new(), "en", "chatHistoryMessages", [("thread", base_codec::json_int(1)), ("before", base_codec::json_null()), ("limit", base_codec::json_int(1))], 100L, tok_live, bring_cancel=Some(tok_live))
+  debug_assert(gated.status == 503, "gated chatHistoryMessages returns 503 before handover")
+  // Short thread and before="edit.1" still answer immediately with exact top-level JSON shapes.
+  let short_rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "chatHistoryMessages", [("thread", base_codec::json_int(2)), ("before", base_codec::json_null()), ("limit", base_codec::json_int(1))], 100L, tok_live, bring_cancel=Some(tok_live))
+  debug_assert(short_rep.status == 200, "short thread status 200")
+  match base_codec::json_parse(short_rep.body.to_string()) {
+    Ok(base_codec::Json::Arr(items)) => {
+      debug_assert(items.length() == 1, "short thread must return 1-element array")
+      debug_assert(field(items[0], "text") == "short", "short thread item[0].text must equal short")
+    }
+    _ => panic("short thread chatHistoryMessages must return top-level JSON array, got: " + short_rep.body.to_string())
+  }
+  let edit_rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "chatHistoryMessages", [("thread", base_codec::json_int(1)), ("before", base_codec::json_str("edit.1")), ("limit", base_codec::json_int(1))], 100L, tok_live, bring_cancel=Some(tok_live))
+  debug_assert(edit_rep.status == 200 && base_codec::json_parse(edit_rep.body.to_string()) is Ok(base_codec::Json::Null), "before=edit.1 must return JSON null, got: " + edit_rep.body.to_string())
+  // Verify top-level answer_read_at_with_cancel -> bring_on routes PAGE_LETTER_PENDING to active
+  // ReadIndexBuilder::prepare_page_letters AND forwards caller cancel token (not a fresh token).
+  let parent = host_runtime::CancelToken::new()
+  let b_stop = ReadIndexBuilder::new(path, parent, handover_open=true)
+  b_stop.stop()
+  set_active_read_index_builder(Some(b_stop))
+  let routed_rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "chatHistoryMessages", [("thread", base_codec::json_int(1)), ("before", base_codec::json_null()), ("limit", base_codec::json_int(1))], 100L, tok_live, bring_cancel=Some(tok_live))
+  let tok_pre_cancelled = host_runtime::CancelToken::new()
+  host_runtime::cancel(tok_pre_cancelled)
+  let cancel_fwd_rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "chatHistoryMessages", [("thread", base_codec::json_int(1)), ("before", base_codec::json_null()), ("limit", base_codec::json_int(1))], 100L, tok_live, bring_cancel=Some(tok_pre_cancelled))
+  set_active_read_index_builder(None)
+  debug_assert(routed_rep.status == 503 && routed_rep.body.to_string().contains("station stopping"), "bring_on must dispatch PAGE_LETTER_PENDING through active builder prepare_page_letters: " + routed_rep.body.to_string())
+  debug_assert(cancel_fwd_rep.status == 503 && cancel_fwd_rep.body.to_string().contains("read cancelled"), "bring_on must forward caller cancel token to prepare_page_letters: " + cancel_fwd_rep.body.to_string())
+  // Shared ReadIndexBuilder handover + cancel sharing + instance_id slot ownership guard.
+  let b = ReadIndexBuilder::new(path, parent, handover_open=false)
+  set_active_read_index_builder(Some(b))
+  b_stop.clear_active_if_self()
+  debug_assert(active_read_index_builder() is Some(_), "late exit of stopped builder must not clear successor slot")
+  let _ = b.try_register_waiter(page_letters_key(1L), tok_cancel)
+  let ch_live = b.try_register_waiter(page_letters_key(1L), tok_live).unwrap_or(Channel::new(1))
+  debug_assert(rihc_drain(b, db) == 0, "no page_letters work before handover")
+  host_runtime::cancel(tok_cancel)
+  b.prune_cancelled_key(page_letters_key(1L))
+  b.release_handover()
+  set_legacy_edits_handover_ready(true)
+  debug_assert(rihc_drain(b, db) >= 1, "page_letters prepares after handover")
+  rihc_recv_ok(ch_live)
+  let final_rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "chatHistoryMessages", [("thread", base_codec::json_int(1)), ("before", base_codec::json_null()), ("limit", base_codec::json_int(1))], 100L, tok_live, bring_cancel=Some(tok_live))
+  debug_assert(final_rep.status == 200, "chatHistoryMessages final status 200")
+  match base_codec::json_parse(final_rep.body.to_string()) {
+    Ok(base_codec::Json::Arr(items)) => {
+      debug_assert(items.length() == 1, "chatHistoryMessages must return 1-element array, got " + items.length().to_string())
+      debug_assert(field(items[0], "text") == "kept", "chatHistoryMessages item[0].text must equal kept, got: " + field(items[0], "text"))
+    }
+    _ => panic("chatHistoryMessages must return top-level JSON array, got: " + final_rep.body.to_string())
+  }
+  b.clear_active_if_self()
+  debug_assert(active_read_index_builder() is None, "active builder clears own slot on exit")
+  b.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(chat-history-reader): production MCP chat_query runs before-boundary and page query in one SQLite read snapshot" {
+  let dir = rihc_dir("mcp-hist-snap")
+  let path = dir + "/stillfail.db"
+  let db1 = rihc_open_db(path)
+  debug_assert(db1.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','s1',1,1,'w1')", []).is_ok(), "s1")
+  debug_assert(db1.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1.1','s1',1)", []).is_ok(), "t1")
+  debug_assert(db1.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','short',1)", []).is_ok(), "m1")
+  debug_assert(db1.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','2.2','person','p','second',2)", []).is_ok(), "m2")
+  debug_assert(db1.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,3,'message','2.3','person','p','third',3)", []).is_ok(), "m3")
+  let db2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("open db2: " + e.message) }
+  let mut writer_fired = false
+  db1.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+    if !writer_fired && sql.contains("AND ts=?2") {
+      writer_fired = true
+      let upd = db2.run("UPDATE entries SET kind='edit' WHERE thread=1 AND n=2", [])
+      debug_assert(upd is Ok(1), "concurrent db2 update must modify 1 row")
+    }
+  }))
+  let args = base_codec::json_obj([
+    ("to", base_codec::json_str("CHAT/1.1")),
+    ("before", base_codec::json_str("2.3")),
+    ("limit", base_codec::json_int(10)),
+  ])
+  let out = match chat_query(db1, "s1", "chat_history", args) {
+    Ok(s) => s
+    Err(e) => panic("chat_query failed: " + e.message)
+  }
+  db1.set_query_observer(None)
+  debug_assert(writer_fired, "observer must have fired concurrent db2 update between boundary and page query")
+  debug_assert(out.contains("short") && out.contains("second"), "chat_query must see both short and second in one snapshot, got: " + out)
+  db2.close()
+  db1.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(chat-list-index-reader & chat-list-worker): handover gate, abandoned cancel, shared prep, and short-before-busy round-robin" {
+  let dir = rihc_dir("recent-list")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('here','ember','here','claude','cc','/w','here',1,1,'here')", [])?
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(1,'chat','CHAT','named','Named','here',1)", [])?
+      for i in 0..<300 {
+        let k = "busy-" + i.to_string()
+        let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w',?1,1,1,'busy')", [base_codec::json_str(k)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed recent chat fixture",
+  )
+  let parent = host_runtime::CancelToken::new()
+  // Case 1: abandoned read before handover never creates recent_scope_tracked.
+  let b1 = ReadIndexBuilder::new(path, parent, handover_open=false)
+  let tok_ab = host_runtime::CancelToken::new()
+  let k_here = recent_chat_scope_key(Some("here"), Some("home"))
+  let _ = b1.try_register_waiter(k_here, tok_ab)
+  // limit=0 answers empty immediately without preparing.
+  let tok_empty = host_runtime::CancelToken::new()
+  let empty_rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "recentChatList", [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(0))], 100L, tok_empty)
+  debug_assert(empty_rep.status == 200 && empty_rep.body.to_string().contains("\"total\":0"), "limit=0 returns empty immediately")
+  host_runtime::cancel(tok_ab)
+  b1.release_handover()
+  let _ = rihc_drain(b1, db)
+  let has_tracked = match db.first("SELECT 1 FROM sqlite_master WHERE name='recent_scope_tracked'", []) { Ok(Some(_)) => true; _ => false }
+  debug_assert(!has_tracked, "abandoned recentChatList must not create recent_scope_tracked")
+  b1.stop()
+
+  // Case 2: short scope 'here' finishes while 300-session 'busy' scope is still scan_done=0 (round-robin fairness).
+  let b2 = ReadIndexBuilder::new(path, parent, handover_open=true)
+  let tok_busy = host_runtime::CancelToken::new()
+  let tok_here = host_runtime::CancelToken::new()
+  let k_busy = recent_chat_scope_key(Some("busy"), Some("home"))
+  let _ = b2.try_register_waiter(k_busy, tok_busy)
+  let ch_here = b2.try_register_waiter(k_here, tok_here).unwrap_or(Channel::new(1))
+  let cc = builders_requested::Cc::new()
+  let mut here_done = false
+  for _ in 0..<20 {
+    let w = b2.next_work()
+    let _ = b2.run_work_with(db, w, cc)
+    match ch_here.recv_timeout(0L) {
+      Ok(Some(Ok(_))) => { here_done = true; break }
+      _ => ()
+    }
+  }
+  debug_assert(here_done, "short scope 'here' must finish while 'busy' has 300 sessions")
+  let busy_done = match db.first("SELECT scan_done FROM recent_scope_tracked WHERE kind=1 AND ws='busy'", []) {
+    Ok(Some(r)) => int_column(r, "scan_done")
+    _ => 0L
+  }
+  debug_assert(busy_done == 0L, "busy scope must still be unfinished (scan_done=0) when short scope completes")
+  host_runtime::cancel(tok_busy)
+  b2.prune_cancelled_key(k_busy)
+  // Top-level recentChatList now serves 'here' with status 200 and includes 'Named'.
+  let rep_here = answer_read_at_with_cancel(db, dir, Map::new(), "en", "recentChatList", [("ws", base_codec::json_str("here")), ("home", base_codec::json_str("home")), ("limit", base_codec::json_int(5))], 100L, tok_here)
+  debug_assert(rep_here.status == 200 && rep_here.body.to_string().contains("Named"), "recentChatList returns Named: " + rep_here.body.to_string())
+  b2.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(actor-card-state-reader & messages-page-legacy-edits): handover + cancel sharing for legacy edits" {
+  let dir = rihc_dir("leg-edits")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1)", []).is_ok(), "t1")
+  debug_assert(db.exec("DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target;").is_ok(), "drop edit indexes")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','agent','a','original',1)", [])?
+      let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,2,'edit',1,'agent','a','edited',2)", [])?
+      for n in 3..<160 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','a','other',?1)", [base_codec::json_int(n), base_codec::json_int(n + 1000)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed legacy edits",
+  )
+  debug_assert(station_store::install_legacy_edits(db).is_ok(), "install_legacy_edits")
+  set_legacy_edits_handover_ready(false)
+  let tok_a = host_runtime::CancelToken::new()
+  let tok_b = host_runtime::CancelToken::new()
+  // Before handover, top-level latestMessages returns 503 LEGACY_EDITS_PENDING.
+  let r0 = answer_read_at_with_cancel(db, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(10))], 100L, tok_a, bring_cancel=Some(tok_a))
+  debug_assert(r0.status == 503, "latestMessages gated before handover, got " + r0.status.to_string() + ": " + r0.body.to_string())
+  // Cancelled token returns 503 read cancelled without preparing.
+  host_runtime::cancel(tok_a)
+  let r_cancel = answer_read_at_with_cancel(db, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(10))], 100L, tok_a, bring_cancel=Some(tok_a))
+  debug_assert(r_cancel.status == 503 && r_cancel.body.to_string().contains("read cancelled"), "cancelled reader gets read cancelled")
+  // Release handover -> kept reader B triggers bring_on and succeeds with merged text 'edited'.
+  set_legacy_edits_handover_ready(true)
+  let r_ok = answer_read_at_with_cancel(db, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(10))], 100L, tok_b, bring_cancel=Some(tok_b))
+  debug_assert(r_ok.status == 200 && r_ok.body.to_string().contains("edited"), "latestMessages succeeds with edited text: " + r_ok.body.to_string())
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(messages-page-legacy-letters, legacy-said, unprepared-said & opened-chat-said): handover, cancel sharing, and WAL snapshot" {
+  let dir = rihc_dir("said-letters")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(station_store::install_said_state_index(db).is_ok(), "install_said_state_index")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1)", []).is_ok(), "t1")
+  let _ = db.run("DELETE FROM said_state_guard WHERE thread=1", [])
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','hello',1)", [])?
+      for n in 2..<160 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','station','s','status',?1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed unprepared said entries",
+  )
+  let parent = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent, handover_open=false)
+  let tok_a = host_runtime::CancelToken::new()
+  let tok_b = host_runtime::CancelToken::new()
+  let _ = b.try_register_waiter(said_key(1L), tok_a)
+  let ch_b = b.try_register_waiter(said_key(1L), tok_b).unwrap_or(Channel::new(1))
+  debug_assert(rihc_drain(b, db) == 0, "no said prep before handover")
+  host_runtime::cancel(tok_a)
+  b.prune_cancelled_key(said_key(1L))
+  b.release_handover()
+  debug_assert(rihc_drain(b, db) >= 1, "said prepares after handover for kept waiter B")
+  rihc_recv_ok(ch_b)
+  // Verify top-level latestMessages and openedChatSaid both succeed with status 200.
+  let mp = answer_read_at_with_cancel(db, dir, Map::new(), "en", "latestMessages", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(10))], 100L, tok_b, bring_cancel=Some(tok_b))
+  debug_assert(mp.status == 200 && mp.body.to_string().contains("status"), "latestMessages succeeds after said prep: " + mp.body.to_string())
+  let oc = answer_read_at_with_cancel(db, dir, Map::new(), "en", "openedChatSaid", [("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(10))], 100L, tok_b, bring_cancel=Some(tok_b))
+  debug_assert(oc.status == 200, "openedChatSaid succeeds after said prep: " + oc.body.to_string())
+  // Verify dual-connection WAL single-snapshot isolation: open a second writer while reading.
+  let writer = match sql_db::Db::attach(path, wait_ms=2000) { Ok(w) => w; Err(e) => panic("attach writer: " + e.message) }
+  let snap_ok = db.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[Bool, readops_core::ReadError] {
+    let before = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=1", []) { Ok(Some(r)) => int_column(r, "c"); _ => 0L }
+    let ins = writer.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,999,'message','999.1','person','p','concurrent',999)", [])
+    debug_assert(ins is Ok(1), "concurrent writer insert must succeed")
+    let after = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=1", []) { Ok(Some(r)) => int_column(r, "c"); _ => 0L }
+    Ok(before == after)
+  })
+  debug_assert(snap_ok is Ok(true), "WAL read_snapshot_err must isolate concurrent writer")
+  writer.close()
+  b.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(chat-share-index): empty DB zero write tx, XShares::shares() drains 65 post-startup dirty shares without wait_key, and fg_writes yields ChatShare" {
+  // 1) P1-1 + P1-2: empty DB startup writes nothing; post-startup XShares::shares() re-schedules KEY_CHAT_SHARE.
+  let (dir, x, _, _) = xs_harness("share-idx-drain")
+  let path = dir + "/stillfail.db"
+  debug_assert(read_indexes(x.db).is_ok(), "read_indexes before startup pre-enqueue")
+  let obs = match sql_db::Db::attach(path, wait_ms=2000) { Ok(d) => d; Err(e) => panic("attach obs: " + e.message) }
+  let dv0 = match obs.first("PRAGMA data_version", []) {
+    Ok(Some(r)) => int_column(r, "data_version")
+    _ => -1L
+  }
+  let parent = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent, handover_open=true)
+  set_active_read_index_builder(Some(b))
+  b.enqueue_keys(startup_preenqueue_keys())
+  let _ = rihc_drain(b, x.db)
+  let dv1 = match obs.first("PRAGMA data_version", []) {
+    Ok(Some(r)) => int_column(r, "data_version")
+    _ => -2L
+  }
+  debug_assert(dv0 > 0L && dv0 == dv1, "empty DB startup ChatShare pre-enqueue must perform 0 write tx")
+  debug_assert(match x.db.has_schema("table", "chat_share_index_meta") { Ok(false) => true; _ => false }, "chat_share_index_meta must not be created on empty DB")
+
+  // Add 65 shares after startup, then call normal XShares::shares() (no wait_key).
+  let now = x.now()
+  for i in 0..<65 {
+    let key = "sh-a-" + i.to_string()
+    xs_session(x.db, key, None, "lin@example.com")
+    debug_assert(station_store::set_chat_share(x.db, key, [("w2", "W2")], false, "lin@example.com", None, now).is_ok(), "set share a")
+  }
+  let got1 = x.shares()
+  debug_assert(got1.length() == 65, "XShares::shares() returns 65 live shares")
+  debug_assert(rihc_drain(b, x.db) >= 1, "normal XShares::shares() must schedule KEY_CHAT_SHARE")
+  debug_assert(match x.db.first("SELECT phase FROM chat_share_index_meta WHERE id=1", []) { Ok(Some(r)) => int_column(r, "phase") == 1L; _ => false }, "chat_share_index_meta phase=1")
+  debug_assert(match x.db.first("SELECT COUNT(*) AS c FROM chat_share_dirty", []) { Ok(Some(r)) => int_column(r, "c") == 0L; _ => false }, "all dirty drained after first 65")
+  debug_assert(match x.db.first("SELECT COUNT(*) AS c FROM chat_share_targets", []) { Ok(Some(r)) => int_column(r, "c") == 65L; _ => false }, "65 indexed targets")
+
+  // Add 65 MORE shares after phase=1 (creating 65 dirty rows), then call normal XShares::shares() (no wait_key).
+  for i in 0..<65 {
+    let key = "sh-b-" + i.to_string()
+    xs_session(x.db, key, None, "lin@example.com")
+    debug_assert(station_store::set_chat_share(x.db, key, [("w2", "W2")], false, "lin@example.com", None, now).is_ok(), "set share b")
+  }
+  debug_assert(match x.db.first("SELECT COUNT(*) AS c FROM chat_share_dirty", []) { Ok(Some(r)) => int_column(r, "c") == 65L; _ => false }, "65 dirty keys before XShares::shares()")
+  let got2 = x.shares()
+  debug_assert(got2.length() == 130, "XShares::shares() returns 130 live shares")
+  debug_assert(rihc_drain(b, x.db) >= 2, "normal XShares::shares() must re-schedule KEY_CHAT_SHARE to drain 65 dirty keys in >=2 batches")
+  debug_assert(match x.db.first("SELECT COUNT(*) AS c FROM chat_share_dirty", []) { Ok(Some(r)) => int_column(r, "c") == 0L; _ => false }, "all 65 post-startup dirty keys drained automatically")
+  debug_assert(match x.db.first("SELECT COUNT(*) AS c FROM chat_share_targets", []) { Ok(Some(r)) => int_column(r, "c") == 130L; _ => false }, "130 indexed targets")
+
+  clear_active_read_index_builder(path)
+  b.stop()
+  obs.close()
+  x.db.close()
+  rihc_rm(dir)
+
+  // 2) P1-3 + P2 threshold: <= 32 rows does NOT create chat_share_index_meta; 33rd row triggers install;
+  //    fg_writes > 0 yields ChatShare without creating/writing chat_share_index_meta.
+  let dir2 = rihc_dir("share-fg-yield")
+  let path2 = dir2 + "/stillfail.db"
+  let db2 = rihc_open_db(path2)
+  for i in 0..<32 {
+    let key = "small-" + i.to_string()
+    debug_assert(db2.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w',?1,1,1,'w1')", [base_codec::json_str(key)]).is_ok(), "small session")
+    debug_assert(station_store::set_chat_share(db2, key, [("w2", "W2")], false, "lin@example.com", None, 1000L).is_ok(), "seed small share")
+  }
+  let b2 = ReadIndexBuilder::new(path2, parent, handover_open=true)
+  let cc = builders_requested::Cc::new()
+  match b2.run_work_with(db2, ReadIndexWork::ChatShare, cc) {
+    Ok(true) => ()
+    _ => panic("expected Ok(true) for <= 32 shares")
+  }
+  debug_assert(match db2.has_schema("table", "chat_share_index_meta") { Ok(false) => true; _ => false }, "<= 32 shares must not create chat_share_index_meta")
+  // Add 33rd share -> exceeds threshold (LIMIT 1 OFFSET 32), but fg_writes=1 must yield without creating meta.
+  debug_assert(db2.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('small-32','ember','small-32','claude','cc','/w','small-32',1,1,'w1')", []).is_ok(), "33rd session")
+  debug_assert(station_store::set_chat_share(db2, "small-32", [("w2", "W2")], false, "lin@example.com", None, 1000L).is_ok(), "seed 33rd share")
+  b2.fg_writes.store(1)
+  match b2.run_work_with(db2, ReadIndexWork::ChatShare, cc) {
+    Ok(false) => ()
+    _ => panic("expected Ok(false) when fg_writes=1")
+  }
+  debug_assert(match db2.has_schema("table", "chat_share_index_meta") { Ok(false) => true; _ => false }, "fg_writes=1 must prevent ChatShare from creating chat_share_index_meta")
+  b2.fg_writes.store(0)
+  match b2.run_work_with(db2, ReadIndexWork::ChatShare, cc) {
+    Ok(true) => ()
+    _ => panic("expected Ok(true) when fg_writes=0")
+  }
+  debug_assert(match db2.has_schema("table", "chat_share_index_meta") { Ok(true) => true; _ => false }, "33 shares with fg_writes=0 allows ChatShare to create chat_share_index_meta")
+  b2.stop()
+  db2.close()
+  rihc_rm(dir2)
+}
+
+test "r2-overlap share read after worker final clean probe must survive acknowledgement" {
+  let (dir, x, _, _) = xs_harness("r2-overlap")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::attach(path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let b = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=true)
+  set_active_read_index_builder(Some(b))
+  let now = x.now()
+  for i in 0..<33 {
+    let k = "before-" + i.to_string()
+    xs_session(x.db, k, None, "lin@example.com")
+    debug_assert(station_store::set_chat_share(x.db, k, [("w2", "W2")], false, "lin@example.com", None, now).is_ok(), "seed")
+  }
+  let _ = x.shares()
+  let _ = rihc_drain(b, db)
+  let hits = AtomicInt::new(0)
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], rows : Int, _cost : Int) -> Unit {
+    if sql == "SELECT 1 FROM chat_share_dirty LIMIT 1" && rows == 0 && hits.fetch_add(1) == 0 {
+      for i in 0..<65 {
+        let k = "after-" + i.to_string()
+        xs_session(x.db, k, None, "lin@example.com")
+        debug_assert(station_store::set_chat_share(x.db, k, [("w2", "W2")], false, "lin@example.com", None, now).is_ok(), "add")
+      }
+      debug_assert(x.shares().length() == 98, "normal read sees all 98")
+    }
+  }))
+  let _ = x.shares()
+  let _ = rihc_drain(b, db)
+  db.set_query_observer(None)
+  let _ = rihc_drain(b, db)
+  let dirty = ap_count(db, "SELECT COUNT(*) AS n FROM chat_share_dirty", [])
+  debug_assert(hits.load() > 0, "clean check observed")
+  clear_active_read_index_builder(path)
+  b.stop()
+  db.close()
+  x.db.close()
+  rihc_rm(dir)
+  debug_assert(dirty == 0L, "dirty keys after second normal read and drain: " + dirty.to_string())
+}

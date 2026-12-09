@@ -1,0 +1,413 @@
+// Static SQLite raw-transaction-SQL guard + real mutation-detection parity test for:
+// - station/test/reader-contract-builders.test.ts:726-812
+// - station/test/builders-index.test.ts:815-859
+// - station/test/builders-legacy.test.ts:1108-1137
+// - station/test/builders-recent.test.ts:930-963
+// - station/test/builders-requested.test.ts:1209-1250
+// - station/test/builders-stateful.test.ts:1371-1414
+// - station/test/builders-vault.test.ts:884-929
+
+import "station_sys"
+
+fn txg_is_word_ch(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 36
+}
+
+fn txg_upper(s : String) -> String {
+  let b = s.to_bytes()
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    out[i] = if c >= 97 && c <= 122 { (c - 32) as Byte } else { b[i] }
+  }
+  out.to_string()
+}
+
+// Extract Pion double-quoted string expressions (folding adjacent `"a" + "b"` literals across whitespace)
+// with 1-based starting line numbers.
+fn txg_extract_strings(src : String) -> Array[(Int, String)] {
+  let out : Array[(Int, String)] = []
+  let b = src.to_bytes()
+  let n = b.length()
+  let mut i = 0
+  let mut line = 1
+  while i < n {
+    let c = b[i].to_int() & 0xFF
+    if c == 10 {
+      line += 1
+      i += 1
+    } else if c == 47 && i + 1 < n && (b[i + 1].to_int() & 0xFF) == 47 {
+      while i < n && (b[i].to_int() & 0xFF) != 10 { i += 1 }
+    } else if c == 34 {
+      let start_line = line
+      let buf : Array[Byte] = []
+      while true {
+        i += 1
+        while i < n {
+          let sc = b[i].to_int() & 0xFF
+          if sc == 92 && i + 1 < n {
+            let nx = b[i + 1].to_int() & 0xFF
+            if nx == 110 { buf.push(10 as Byte) }
+            else if nx == 114 { buf.push(13 as Byte) }
+            else if nx == 116 { buf.push(9 as Byte) }
+            else if nx == 117 && i + 2 < n && (b[i + 2].to_int() & 0xFF) == 123 {
+              let mut j = i + 3
+              while j < n && (b[j].to_int() & 0xFF) != 125 { j += 1 }
+              i = j - 1
+            } else {
+              buf.push(b[i + 1])
+            }
+            i += 2
+          } else if sc == 34 {
+            i += 1
+            break
+          } else {
+            if sc == 10 { line += 1 }
+            buf.push(b[i])
+            i += 1
+          }
+        }
+        // Check if followed by `+` (literal or interpolated `+ expr + "..."` concatenation within one expression)
+        let mut peek = i
+        let mut peek_line = line
+        while peek < n {
+          let pc = b[peek].to_int() & 0xFF
+          if pc == 32 || pc == 9 || pc == 13 { peek += 1 }
+          else if pc == 10 { peek_line += 1; peek += 1 }
+          else { break }
+        }
+        if peek < n && (b[peek].to_int() & 0xFF) == 43 {
+          peek += 1
+          let mut pdepth = 0
+          let mut found_next_str = false
+          let mut direct_lit = true
+          while peek < n {
+            let pc = b[peek].to_int() & 0xFF
+            if pc == 32 || pc == 9 || pc == 13 { peek += 1 }
+            else if pc == 10 { peek_line += 1; peek += 1 }
+            else if pc == 34 && pdepth == 0 {
+              found_next_str = true
+              break
+            } else if pc == 40 || pc == 91 || pc == 123 {
+              direct_lit = false
+              pdepth += 1
+              peek += 1
+            } else if pc == 41 || pc == 93 || pc == 125 {
+              if pdepth == 0 { break }
+              pdepth -= 1
+              peek += 1
+            } else if pc == 34 && pdepth > 0 {
+              // Skip string literal inside call arg (e.g. scope_mark_member("..."))
+              peek += 1
+              while peek < n {
+                let qc = b[peek].to_int() & 0xFF
+                if qc == 92 && peek + 1 < n { peek += 2 }
+                else if qc == 34 { peek += 1; break }
+                else {
+                  if qc == 10 { peek_line += 1 }
+                  peek += 1
+                }
+              }
+            } else if pdepth == 0 && (pc == 44 || pc == 59) {
+              break
+            } else {
+              if pc != 43 { direct_lit = false }
+              peek += 1
+            }
+          }
+          if found_next_str {
+            if !direct_lit { buf.push(32 as Byte) }
+            i = peek
+            line = peek_line
+            continue
+          }
+        }
+        break
+      }
+      let raw = Bytes::new(buf.length())
+      for k in 0..<buf.length() { raw[k] = buf[k] }
+      out.push((start_line, raw.to_string()))
+    } else {
+      i += 1
+    }
+  }
+  out
+}
+
+struct TxgState {
+  mut in_trigger_head : Bool
+  mut trigger_depth : Int
+  mut case_depth : Int
+}
+
+// Tokenize a SQL string into uppercase SQL statements (ignoring single-quoted SQL literals and SQL comments,
+// and tracking CREATE TRIGGER ... BEGIN ... END blocks including nested CASE ... END across concatenated strings).
+fn txg_scan_sql_violations(st : TxgState, file : String, line_no : Int, sql : String) -> Array[String] {
+  let out : Array[String] = []
+  let b = sql.to_bytes()
+  let n = b.length()
+  let tokens : Array[String] = []
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int() & 0xFF
+    // Skip UTF-8 BOM (EF BB BF)
+    if c == 0xEF && i + 2 < n && (b[i + 1].to_int() & 0xFF) == 0xBB && (b[i + 2].to_int() & 0xFF) == 0xBF {
+      i += 3
+    } else if c == 32 || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else if c == 45 && i + 1 < n && (b[i + 1].to_int() & 0xFF) == 45 {
+      // SQL line comment
+      while i < n && (b[i].to_int() & 0xFF) != 10 { i += 1 }
+    } else if c == 39 {
+      // Single-quoted SQL string literal
+      i += 1
+      while i < n {
+        if (b[i].to_int() & 0xFF) == 39 {
+          i += 1
+          if i < n && (b[i].to_int() & 0xFF) == 39 { i += 1 } else { break }
+        } else {
+          i += 1
+        }
+      }
+      tokens.push("'STR'")
+    } else if c == 59 {
+      tokens.push(";")
+      i += 1
+    } else if c == 46 {
+      tokens.push(".")
+      i += 1
+    } else if txg_is_word_ch(c) {
+      let start = i
+      while i < n && txg_is_word_ch(b[i].to_int() & 0xFF) { i += 1 }
+      let slice = Bytes::new(i - start)
+      for k in 0..<(i - start) { slice[k] = b[start + k] }
+      tokens.push(txg_upper(slice.to_string()))
+    } else {
+      i += 1
+    }
+  }
+
+  let mut at_stmt_start = true
+  let mut ti = 0
+  while ti < tokens.length() {
+    let tok = tokens[ti]
+    let prev = if ti > 0 { tokens[ti - 1] } else { "" }
+    if tok == ";" {
+      at_stmt_start = true
+      ti += 1
+      continue
+    }
+    if st.trigger_depth > 0 {
+      if tok == "CASE" && prev != "." {
+        st.case_depth += 1
+      } else if tok == "END" && prev != "." {
+        if st.case_depth > 0 {
+          st.case_depth -= 1
+        } else {
+          st.trigger_depth -= 1
+        }
+      }
+      at_stmt_start = false
+      ti += 1
+      continue
+    }
+    if st.in_trigger_head {
+      if tok == "BEGIN" && prev != "." {
+        st.in_trigger_head = false
+        st.trigger_depth = 1
+        st.case_depth = 0
+      }
+      at_stmt_start = false
+      ti += 1
+      continue
+    }
+    if at_stmt_start {
+      if tok == "CREATE" && ti + 1 < tokens.length() {
+        let nx = tokens[ti + 1]
+        let nx2 = if ti + 2 < tokens.length() { tokens[ti + 2] } else { "" }
+        if nx == "TRIGGER" || ((nx == "TEMP" || nx == "TEMPORARY") && nx2 == "TRIGGER") {
+          st.in_trigger_head = true
+          at_stmt_start = false
+          ti += 1
+          continue
+        }
+      }
+      if tok == "CASE" && prev != "." {
+        st.case_depth += 1
+        at_stmt_start = false
+        ti += 1
+        continue
+      }
+      if tok == "END" && prev != "." && st.case_depth > 0 {
+        st.case_depth -= 1
+        at_stmt_start = false
+        ti += 1
+        continue
+      }
+      let is_forbidden = tok == "BEGIN" || tok == "COMMIT" || tok == "END" || tok == "SAVEPOINT" || tok == "RELEASE" || (tok == "ROLLBACK" && file != "builder_loop.pion")
+      if is_forbidden {
+        out.push(file + ":" + line_no.to_string() + ": raw tx SQL " + tok)
+      }
+    } else if tok == "CASE" && prev != "." {
+      st.case_depth += 1
+    } else if tok == "END" && prev != "." && st.case_depth > 0 {
+      st.case_depth -= 1
+    }
+    at_stmt_start = false
+    ti += 1
+  }
+  out
+}
+
+fn txg_find_violations(file : String, content : String) -> Array[String] {
+  let out : Array[String] = []
+  let strs = txg_extract_strings(content)
+  for pair in strs {
+    let (ln, s) = pair
+    // Each string expression gets isolated trigger state so an unclosed trigger literal
+    // never suppresses raw tx SQL in a subsequent expression.
+    let st = TxgState::{ in_trigger_head: false, trigger_depth: 0, case_depth: 0 }
+    for v in txg_scan_sql_violations(st, file, ln, s) {
+      out.push(v)
+    }
+  }
+  out
+}
+
+fn txg_repo_root() -> Option[String] {
+  let cwd = match station_sys::getcwd() {
+    Some(c) => c
+    None => return None
+  }
+  let candidates = [cwd, cwd + "/..", cwd + "/../..", cwd + "/../../.."]
+  for cand in candidates {
+    if station_sys::stat_raw(cand + "/pion/station/packages/builders_core/src").is_some() {
+      return Some(cand)
+    }
+  }
+  None
+}
+
+test "parity(builders-tx-guard): static SQLite transaction guard rejects raw tx SQL, catches mutations, and passes all 8 real packages" {
+  // Positive cases (all must be caught)
+  let positives : Array[(String, String)] = [
+    ("bare BEGIN", "let _ = db.exec(\"BEGIN\")"),
+    ("BEGIN IMMEDIATE", "let _ = db.exec(\"BEGIN IMMEDIATE\")"),
+    ("BEGIN DEFERRED", "let _ = db.exec(\"BEGIN DEFERRED\")"),
+    ("BEGIN EXCLUSIVE", "let _ = db.exec(\"BEGIN EXCLUSIVE\")"),
+    ("BEGIN TRANSACTION", "let _ = db.exec(\"BEGIN TRANSACTION\")"),
+    ("COMMIT", "let _ = db.exec(\"COMMIT\")"),
+    ("END", "let _ = db.exec(\"END\")"),
+    ("END TRANSACTION", "let _ = db.exec(\"END TRANSACTION\")"),
+    ("SAVEPOINT", "let _ = db.exec(\"SAVEPOINT sp1\")"),
+    ("RELEASE", "let _ = db.exec(\"RELEASE s\")"),
+    ("RELEASE SAVEPOINT", "let _ = db.exec(\"RELEASE SAVEPOINT sp1\")"),
+    ("ROLLBACK", "let _ = db.exec(\"ROLLBACK\")"),
+    ("UTF-8 BOM before BEGIN", "let _ = db.exec(\"\\u{FEFF}BEGIN IMMEDIATE\")"),
+    ("UTF-8 BOM after semicolon", "let _ = db.exec(\"SELECT 1; \\u{FEFF}BEGIN IMMEDIATE\")"),
+    ("BEGIN after '--' string literal", "let _ = db.exec(\"SELECT '--'; BEGIN IMMEDIATE\")"),
+    ("BEGIN after CREATE TRIGGER", "let _ = db.exec(\"CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END; BEGIN IMMEDIATE\")"),
+    ("BEGIN after CREATE TRIGGER nested CASE", "let _ = db.exec(\"CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT CASE WHEN 1 THEN 2 ELSE 3 END; END; BEGIN IMMEDIATE\")"),
+    ("BEGIN after CREATE TRIGGER use$case", "let _ = db.exec(\"CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT NEW.use$case; END; BEGIN IMMEDIATE\")"),
+    ("folded ROLL + BACK", "let _ = tx_db.exec(\"ROLL\" + \"BACK\")"),
+    ("unclosed trigger never suppresses next expr COMMIT", "let a = \"CREATE TRIGGER x BEGIN\"\nlet _ = tx_db.exec(\"COMMIT\")"),
+  ]
+  for pos in positives {
+    let (label, code) = pos
+    let vs = txg_find_violations("foo.pion", code)
+    debug_assert(vs.length() > 0, "must catch " + label)
+  }
+
+  // Negative cases (0 false positives)
+  let negatives : Array[(String, String, String)] = [
+    ("foo.pion", "SELECT 'begin'", "let _ = db.all(\"SELECT 'begin'\", [])"),
+    ("foo.pion", "CREATE TRIGGER BEGIN END", "let _ = db.exec(\"CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END\")"),
+    ("foo.pion", "CREATE TRIGGER nested CASE", "let _ = db.exec(\"CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT CASE WHEN 1 THEN 2 ELSE 3 END; END\")"),
+    ("foo.pion", "CREATE TRIGGER NEW.end", "let _ = db.exec(\"CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT NEW.end; END\")"),
+    ("builder_loop.pion", "builder_loop leak-guard ROLLBACK", "let _ = db.exec(\"ROLLBACK\")"),
+  ]
+  for neg in negatives {
+    let (fname, label, code) = neg
+    let vs = txg_find_violations(fname, code)
+    debug_assert(vs.length() == 0, "false positive on " + label + ": " + vs.length().to_string())
+  }
+
+  // Scan ALL real business .pion files across all 8 builder/reader packages AND verify real mutation detection.
+  let root = match txg_repo_root() {
+    Some(r) => r
+    None => panic("could not locate monoid repo root for static tx guard")
+  }
+  let pkgs = [
+    "builders_core",
+    "builders_index",
+    "builders_legacy",
+    "builders_recent",
+    "builders_requested",
+    "builders_stateful",
+    "builders_vault",
+    "reader_serve",
+  ]
+  let mut scanned_files = 0
+  for pkg in pkgs {
+    let src_dir = root + "/pion/station/packages/" + pkg + "/src"
+    let names = match station_sys::read_dir(src_dir) {
+      Some(ns) => ns
+      None => panic("read_dir failed for " + src_dir)
+    }
+    let mut pkg_files = 0
+    for name in names {
+      if !name.ends_with(".pion") || name.ends_with("_test.pion") {
+        continue
+      }
+      let full = src_dir + "/" + name
+      let raw = match station_sys::read_file_strict(full) {
+        Ok(b) => b.to_string()
+        Err(_) => panic("read_file_strict failed for " + full)
+      }
+      let vs = txg_find_violations(name, raw)
+      debug_assert(vs.length() == 0, "raw tx SQL in " + pkg + "/" + name + ": " + (if vs.length() > 0 { vs[0] } else { "" }))
+      // Real mutation test on first business file of each package: injecting raw COMMIT inside a real
+      // closure (if present) or appended function must report the exact 1-based file:line!
+      if pkg_files == 0 {
+        let mut line_count = 1
+        let rb = raw.to_bytes()
+        for k in 0..<rb.length() {
+          if (rb[k].to_int() & 0xFF) == 10 { line_count += 1 }
+        }
+        let expected_line = line_count + 1
+        let mutated = raw + "\nfn __mut_test() -> Unit { let _ = db.exec(\"COMMIT\") }\n"
+        let mvs = txg_find_violations(name, mutated)
+        debug_assert(
+          mvs.length() == 1 && mvs[0].starts_with(name + ":" + expected_line.to_string() + ":"),
+          "mutation check must report exact " + name + ":" + expected_line.to_string() + ", got: " + (if mvs.length() > 0 { mvs[0] } else { "none" }),
+        )
+      }
+      pkg_files += 1
+      scanned_files += 1
+    }
+    debug_assert(pkg_files > 0, "expected business .pion files in " + pkg)
+  }
+  debug_assert(scanned_files >= 20, "expected >= 20 scanned builder/reader business files, got " + scanned_files.to_string())
+
+  // Real in-closure injection on builders_stateful/src/{archive_last,page_letters}.pion:
+  // inject COMMIT, BEGIN IMMEDIATE, and "ROLL" + "BACK" directly inside real `db.tx_err(fn(tx_db : sql_db::Db) -> Result[...])` closures (lines 108/115).
+  for sf in ["archive_last.pion", "page_letters.pion"] {
+    let full = root + "/pion/station/packages/builders_stateful/src/" + sf
+    let raw = match station_sys::read_file_strict(full) {
+      Ok(b) => b.to_string()
+      Err(_) => panic("read_file_strict failed for " + full)
+    }
+    let anchor = "fn(tx_db : sql_db::Db) -> Result["
+    let idx = raw.index_of(anchor)
+    debug_assert(idx >= 0, "expected tx_err closure anchor in " + sf)
+    let tail = raw.slice(idx, raw.length())
+    let rel = tail.index_of("{")
+    let brace = if rel >= 0 { idx + rel } else { -1 }
+    debug_assert(brace >= 0, "expected closure brace in " + sf)
+    for stmt in ["let _ = tx_db.exec(\"COMMIT\")", "let _ = tx_db.exec(\"BEGIN IMMEDIATE\")", "let _ = tx_db.exec(\"ROLL\" + \"BACK\")"] {
+      let mutated = raw.slice(0, brace + 1) + "\n    " + stmt + "\n" + raw.slice(brace + 1, raw.length())
+      let hits = txg_find_violations(sf, mutated)
+      debug_assert(hits.length() == 1, sf + ": in-closure injection must report 1 violation for " + stmt + ", got " + hits.length().to_string())
+    }
+  }
+}

@@ -1,0 +1,409 @@
+// Wave 8 Track 1 parity tests for `test_coverage_wave4_o1.json` & `test_coverage_wave4_o2.json`.
+// Covers opened-chat-said PageLetters handover/cancel via Readers (ReadIndexBuilder + answer_read_at_with_cancel)
+// and additional host_sessions parity assertions.
+
+fn w8_temp_dir(tag : String) -> String {
+  rihc_dir("w8t1-" + tag)
+}
+
+fn w8_rm_dir(dir : String) -> Unit {
+  rihc_rm(dir)
+}
+
+test "parity(opened-chat-said): PageLetters handover and concurrent cancel through ReadIndexBuilder and answer_read_at_with_cancel" {
+  for missing_index in [false, true] {
+    let dir = w8_temp_dir("ocs-" + missing_index.to_string())
+    let path = dir + "/stillfail.db"
+    let st = match station_store::Store::open(path) {
+      Ok(s) => s
+      Err(e) => panic("Store::open: " + e.message)
+    }
+    let _ = st.db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','old-letter',1),(2,'ember','CHAT','empty',1);" +
+      "INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES(1,1,'message',NULL,'agent','opener','opening',1);",
+    )
+    let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 2..<302 {
+        let letter = if missing_index { base_codec::Json::Null } else { base_codec::json_str("letter") }
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,letter,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'agent','other','edit',?1)",
+          [base_codec::json_int(n), letter],
+        )?
+      }
+      Ok(())
+    })
+    if missing_index {
+      let _ = st.db.exec("DROP INDEX IF EXISTS entries_letters;")
+    }
+
+    let stop = host_runtime::CancelToken::new()
+    let b = ReadIndexBuilder::new(path, stop, handover_open=false)
+    set_active_read_index_builder(Some(b))
+
+    // 1. Empty thread returns 200 false immediately even while handover is held.
+    let empty_tok = host_runtime::CancelToken::new()
+    let empty_rep = answer_read_at_with_cancel(
+      st.db,
+      dir,
+      Map::new(),
+      "en",
+      "openedChatSaid",
+      [("thread", base_codec::json_int(2)), ("author", base_codec::json_str("opener")), ("agentOnly", base_codec::json_bool(true))],
+      100L,
+      empty_tok,
+      bring_cancel=Some(empty_tok),
+    )
+    debug_assert(empty_rep.status == 200 && empty_rep.body.to_string() == "false", "empty thread must answer false during handover: " + empty_rep.body.to_string())
+
+    // 2. Two concurrent waiters register on page_letters_key(1); cancelling one does not disturb the other;
+    //    nothing runs before handover is released.
+    let tok_a = host_runtime::CancelToken::new()
+    let tok_b = host_runtime::CancelToken::new()
+    let _ = b.try_register_waiter(page_letters_key(1L), tok_a)
+    let ch_b = b.try_register_waiter(page_letters_key(1L), tok_b).unwrap_or(Channel::new(1))
+    let ran_before = match b.step_one(st.db) { Ok(v) => v; Err(_) => false }
+    debug_assert(!ran_before, "PageLetters must not run before handover opens")
+
+    // Cancel waiter A and verify answer_read_at_with_cancel with cancelled token returns 503 read cancelled.
+    host_runtime::cancel(tok_a)
+    b.prune_cancelled_key(page_letters_key(1L))
+    let cancelled_rep = answer_read_at_with_cancel(
+      st.db,
+      dir,
+      Map::new(),
+      "en",
+      "openedChatSaid",
+      [("thread", base_codec::json_int(1)), ("author", base_codec::json_str("opener")), ("agentOnly", base_codec::json_bool(true))],
+      100L,
+      tok_a,
+      bring_cancel=Some(tok_a),
+    )
+    debug_assert(
+      cancelled_rep.status == 503 && cancelled_rep.body.to_string().contains("read cancelled"),
+      "cancelled openedChatSaid must return 503 read cancelled: " + cancelled_rep.body.to_string(),
+    )
+
+    // 3. Release handover: builder completes PageLetters for kept waiter B, and openedChatSaid returns 200 true.
+    b.release_handover()
+    let mut prepared = false
+    for _ in 0..<64 {
+      let _ = b.step_one(st.db)
+      match ch_b.recv_timeout(0L) {
+        Ok(Some(Ok(_))) => { prepared = true; break }
+        Ok(Some(Err(m))) => panic("PageLetters err: " + m)
+        _ => ()
+      }
+    }
+    debug_assert(prepared, "kept waiter B must receive Ok after handover release")
+    let kept_rep = answer_read_at_with_cancel(
+      st.db,
+      dir,
+      Map::new(),
+      "en",
+      "openedChatSaid",
+      [("thread", base_codec::json_int(1)), ("author", base_codec::json_str("opener")), ("agentOnly", base_codec::json_bool(true))],
+      100L,
+      tok_b,
+      bring_cancel=Some(tok_b),
+    )
+    debug_assert(kept_rep.status == 200 && kept_rep.body.to_string() == "true", "openedChatSaid must return true after PageLetters prep: " + kept_rep.body.to_string())
+
+    clear_active_read_index_builder(path)
+    b.stop()
+    st.db.close()
+    w8_rm_dir(dir)
+  }
+}
+
+test "parity(old-turn-count-startup): all 5 production TURN_* slice SQLs use turns_by_session without TEMP B-TREE and resume across 150 new turns" {
+  let dir = w8_temp_dir("otcs")
+  let path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(path) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  let _ = st.db.exec(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('long','ember','thread','claude','cc','/w/l','l',1,1);",
+  )
+  let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<150 {
+      let _ = t.run(
+        "INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'long','input',1)",
+        [base_codec::json_int(i - 75), base_codec::json_str("old-" + i.to_string())],
+      )?
+    }
+    let _ = t.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(-200,'older-0','long','input',0)", [])?
+    let _ = t.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(9007199254740992,'large-a','long','input',1)", [])?
+    Ok(())
+  })
+  let _ = st.db.exec("DELETE FROM session_turns;")
+
+  // Capture every distinct production slice SQL executed by builders_requested::turn_counts_step
+  let seen_sql : Map[String, Array[base_codec::Json]] = Map::new()
+  let mut max_rows = 0
+  st.db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, _vm : Int) -> Unit {
+    if sql.contains("INDEXED BY turns_by_session") && sql.contains("rowid AS rid") {
+      if seen_sql.get(sql).is_none() {
+        seen_sql.set(sql, params)
+      }
+      if rows > max_rows {
+        max_rows = rows
+      }
+    }
+  }))
+
+  let step1 = match builders_requested::turn_counts_step(st.db, "long", None, fn() -> String { "tok-w8" }, fn() -> Bool { true }) {
+    Ok((done, sc)) => {
+      debug_assert(!done, "step1 must not finish yet")
+      sc
+    }
+    Err(e) => panic("step1: " + step_err(e))
+  }
+  let step2 = match builders_requested::turn_counts_step(st.db, "long", step1, fn() -> String { "tok-w8" }, fn() -> Bool { true }) {
+    Ok((done, sc)) => {
+      debug_assert(!done, "step2 must not finish yet")
+      sc
+    }
+    Err(e) => panic("step2: " + step_err(e))
+  }
+  // Insert 1 same-timestamp tail turn (rowid > boundary) + 150 newer turns (started_at=2) mid-scan!
+  let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(9007199254740993,'large-b','long','input',1)", [])?
+    for i in 0..<150 {
+      let _ = t.run(
+        "INSERT INTO turns(id,session_key,kind,started_at) VALUES(?1,'long','input',2)",
+        [base_codec::json_str("new-" + i.to_string())],
+      )?
+    }
+    Ok(())
+  })
+  let mut cur = step2
+  let mut finished = false
+  let mut resume_steps = 0
+  for _ in 0..<40 {
+    resume_steps += 1
+    match builders_requested::turn_counts_step(st.db, "long", cur, fn() -> String { "tok-w8" }, fn() -> Bool { true }) {
+      Ok((true, _)) => {
+        finished = true
+        break
+      }
+      Ok((false, next_sc)) => cur = next_sc
+      Err(e) => panic("resume: " + step_err(e))
+    }
+  }
+  st.db.set_query_observer(None)
+
+  debug_assert(finished, "in-flight turn_counts_step scan must converge across 150 new turns")
+  debug_assert(max_rows > 0 && max_rows <= builders_requested::TURN_BATCH, "every slice must stay <= 64 rows, got " + max_rows.to_string())
+  debug_assert(resume_steps >= 4, "resuming across remaining old + 151 new turns must take multiple bounded steps, got " + resume_steps.to_string())
+  let final_n = match st.db.first("SELECT n FROM session_turns WHERE session='long'", []) {
+    Ok(Some(r)) => int_column(r, "n")
+    _ => -1L
+  }
+  debug_assert(final_n == 303L, "expected 303 turns (150 old + 1 older + 2 large + 150 new), got " + final_n.to_string())
+
+  // Verify EXPLAIN QUERY PLAN on all 5 production TURN_* slice SQLs (plus boundary query) captured from turn_counts_step.
+  debug_assert(seen_sql.length() >= 5, "expected all 5 production TURN_* slice SQLs observed, got " + seen_sql.length().to_string())
+  let mut saw_first = false
+  let mut saw_after = false
+  let mut saw_earlier = false
+  let mut saw_tail_same = false
+  let mut saw_tail_newer = false
+  for sql in seen_sql.keys() {
+    let params = seen_sql.get(sql).unwrap_or([])
+    let plan = lpn_plan(st.db, sql, params)
+    debug_assert(
+      plan.contains("turns_by_session"),
+      "slice SQL must use turns_by_session: " + sql + " => " + plan,
+    )
+    debug_assert(!plan.contains("TEMP B-TREE"), "slice SQL must not use TEMP B-TREE: " + sql + " => " + plan)
+    if sql.contains("rowid <= ?3") {
+      debug_assert(plan.contains("started_at"), "TURN_FIRST must seek started_at: " + plan)
+      saw_first = true
+    } else if sql.contains("rowid < ?3") {
+      debug_assert(plan.contains("started_at") && plan.contains("rowid<?"), "TURN_AFTER must seek started_at and rowid<?: " + plan)
+      saw_after = true
+    } else if sql.contains("started_at < ?2") {
+      debug_assert(plan.contains("started_at"), "TURN_EARLIER must seek started_at: " + plan)
+      saw_earlier = true
+    } else if sql.contains("rowid > ?3") {
+      debug_assert(plan.contains("started_at"), "TURN_TAIL_SAME must seek started_at: " + plan)
+      saw_tail_same = true
+    } else if sql.contains("started_at > ?2") {
+      debug_assert(plan.contains("started_at"), "TURN_TAIL_NEWER must seek started_at: " + plan)
+      saw_tail_newer = true
+    }
+  }
+  debug_assert(
+    saw_first && saw_after && saw_earlier && saw_tail_same && saw_tail_newer,
+    "must observe all 5 production TURN_* slice SQLs",
+  )
+
+  st.db.close()
+  w8_rm_dir(dir)
+}
+
+test "parity(notice-code): overageCreditsCode and ccCoded produce valid codes matching rendered words across zh and en" {
+  for lang in ["zh", "en"] {
+    let l = station_ops::lang_of(Some(lang))
+    let words = failover_words(None, "").in_lang(lang)
+    // 1. overageCreditsCode (unlimited, CU balance, decimal balance, integer balance)
+    let cases : Array[(Bool, Option[String])] = [
+      (true, None),
+      (false, Some("1234.5 CU")),
+      (false, Some("1234.567")),
+      (false, Some("12")),
+    ]
+    for item in cases {
+      let (unlim, bal) = item
+      let (code, text) = overage_credits_notice(words, "Team Max", unlim, bal)
+      debug_assert(station_ops::valid_code(code), "overage_credits_notice code must be valid: " + base_codec::json_stringify(code))
+      debug_assert(
+        station_ops::notice_words(l, code) == text,
+        "overage_credits_notice rendered words must match notice_words(" + lang + ")",
+      )
+    }
+    let (bal_code, _) = overage_credits_notice(words, "Team Max", false, Some("12"))
+    let args = prop(bal_code, "args")
+    let nested = prop(args, "credits")
+    debug_assert(field(nested, "key") == "station.notice.creditsBalance", "nested creditsBalance key")
+    debug_assert(field(prop(nested, "args"), "balance") == "12", "nested creditsBalance balance=12")
+
+    // 2. ccCoded (non-empty body sets restAt pointing at body; empty body omits restAt)
+    let (cc_text, cc_code) = cc_coded(words, "<@UADA>", "can you look at #42?")
+    debug_assert(station_ops::valid_code(cc_code), "cc_coded code must be valid: " + base_codec::json_stringify(cc_code))
+    debug_assert(cc_text.ends_with("\n\ncan you look at #42?"), "cc_coded text format: " + cc_text)
+    let rest_at = match base_codec::json_get(cc_code, "restAt") {
+      Some(Num(v, _)) => v.to_int()
+      _ => -1
+    }
+    debug_assert(rest_at > 0 && rest_at == cc_utf16_len(words.tr("station.cc.said", [("who", "<@UADA>")])) + 2, "cc_coded restAt must point to body")
+    let (_, cc_empty_code) = cc_coded(words, "Ada", "")
+    debug_assert(station_ops::valid_code(cc_empty_code), "empty cc_coded code must be valid")
+    debug_assert(base_codec::json_get(cc_empty_code, "restAt").is_none(), "empty cc_coded must omit restAt")
+  }
+}
+
+test "parity(orphan-runners): periodic sweep terminates timed-out live orphan runners only after take_up, before handover, and never held/new/terminal" {
+  let dir = w8_temp_dir("orphan-live-sweep")
+  let runners_dir = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(runners_dir), "mkdir runners")
+  let sp = StatusProcesses::new()
+  let owner = wt_test_owner(dir)
+  let kept_id = match warm_runner_id("claude", "chat:cl:kept-live") { Some(id) => id; None => panic("kept_id") }
+  owner.left.set(kept_id, LeftRunner::{ due: 999999L, key: "chat:cl:kept-live", agent: "" })
+  sp.sync_runners(owner.active, owner.warm, owner.left)
+
+  let left_ms = station_drivers::RUNNER_LEFT_MS
+  let now = 10L * left_ms
+  // 1. Before take_up_left: never end any live runner.
+  debug_assert(!sp.should_end_live_orphan("claude-left", now - left_ms, now), "before take_up must not end orphan")
+
+  // 2. After take_up_left: held, just-started, and terminal runners stay; timed-out unowned runner ends.
+  sp.mark_taken_up()
+  debug_assert(!sp.should_end_live_orphan(kept_id, now - left_ms, now), "held runner must not be ended")
+  debug_assert(!sp.should_end_live_orphan("claude-new", now - left_ms + 1L, now), "just-started runner must not be ended")
+  debug_assert(!sp.should_end_live_orphan("term-2", now - left_ms, now), "terminal runner must not be ended")
+  debug_assert(sp.should_end_live_orphan("claude-left", now - left_ms, now), "timed-out unowned runner must be ended")
+
+  // 3. End-to-end patrol_runner_sweep terminates a real timed-out live stillfail-runner (including SIGTERM-ignoring child)
+  //    via end_left_runner_hard, confirming OS process exit and disk metadata cleanup.
+  let tok = host_runtime::CancelToken::new()
+  match rl_runner_bin() {
+    Some(bin) => {
+      let (orphan_id, ready) = mbw_spawn_runner_script(
+        bin,
+        dir,
+        station_drivers::RuntimeKind::Claude,
+        "k-orphan-live",
+        "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 1; done\n",
+        919002L,
+      )
+      let (started, child_pid, child_pgid) = match station_sys::read_file_strict(runners_dir + "/" + orphan_id + ".json") {
+        Ok(b) => match base_codec::json_parse(b.to_string()) {
+          Ok(j) => {
+            let st = json_int64_field(j, "startedAt")
+            let cp = json_int64_field(j, "pid").to_int()
+            let pg_raw = json_int64_field(j, "pgid").to_int()
+            (st, cp, if pg_raw > 1 { pg_raw } else { cp })
+          }
+          Err(_) => (1000L, 0, 0)
+        }
+        Err(_) => (1000L, 0, 0)
+      }
+      debug_assert(child_pid > 1 && child_pid != ready.runner, "runner metadata must record live agent child pid != runner pid")
+      debug_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(child_pid, station_sys::SIG_PROBE, false)), "agent child pid must be alive before sweep")
+      debug_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(child_pgid, station_sys::SIG_PROBE, true)), "agent child process group must be alive before sweep")
+      // Too young: must not terminate; process stays alive and metadata remains.
+      let early = host_upkeep::patrol_runner_sweep(
+        dir,
+        started + left_ms - 1L,
+        tok,
+        end_live_orphan=Some(fn(rdir : String, id : String, st : Int64, n : Int64) -> Bool { sp.end_live_orphan(rdir, id, st, n) }),
+      )
+      debug_assert(early.length() == 0, "too-young live runner must not be swept")
+      debug_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready.runner, station_sys::SIG_PROBE, false)), "too-young runner must remain alive")
+      debug_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(child_pid, station_sys::SIG_PROBE, false)), "too-young agent child must remain alive")
+      debug_assert(station_sys::stat_raw(runners_dir + "/" + orphan_id + ".json").is_some(), "too-young runner metadata must remain")
+
+      // Timed out: patrol_runner_sweep terminates runner + child process group via end_left_runner_hard and deletes metadata.
+      let swept = host_upkeep::patrol_runner_sweep(
+        dir,
+        started + left_ms,
+        tok,
+        end_live_orphan=Some(fn(rdir : String, id : String, st : Int64, n : Int64) -> Bool { sp.end_live_orphan(rdir, id, st, n) }),
+      )
+      debug_assert(swept.length() == 1 && swept[0] == orphan_id, "timed-out live orphan must be terminated by patrol_runner_sweep")
+      debug_assert(station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready.runner, station_sys::SIG_PROBE, false)), "swept orphan runner pid must be dead")
+      debug_assert(wait_pid_exited(child_pid, 3000L).is_ok(), "swept orphan agent child pid must exit")
+      debug_assert(station_sys::proc_kill_is_esrch(station_sys::proc_kill(child_pid, station_sys::SIG_PROBE, false)), "swept orphan agent child pid must be dead (ESRCH)")
+      // Wait for PID 1 to reap any SIGKILL'd grandchild (e.g. `sleep 1`) in `child_pgid` before asserting group ESRCH.
+      let pgid_deadline = clock_monotonic_us() / 1000L + 3000L
+      while !station_sys::proc_kill_is_esrch(station_sys::proc_kill(child_pgid, station_sys::SIG_PROBE, true)) && clock_monotonic_us() / 1000L < pgid_deadline {
+        let _ = usleep(20000)
+      }
+      debug_assert(station_sys::proc_kill_is_esrch(station_sys::proc_kill(child_pgid, station_sys::SIG_PROBE, true)), "swept orphan agent process group must be dead (ESRCH)")
+      debug_assert(station_sys::stat_raw(runners_dir + "/" + orphan_id + ".json").is_none(), "swept orphan metadata must be deleted")
+      debug_assert(station_sys::stat_raw(ready.socket).is_none(), "swept orphan socket must be deleted")
+    }
+    None => ()
+  }
+
+  // 4. Socket-less live runner fails closed (never bare-killed; metadata preserved).
+  let opts = station_sys::SpawnOptions::{
+    program: "/bin/sleep",
+    args: ["30"],
+    env: None,
+    cwd: dir,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: false,
+    pipe_stdout: false,
+    pipe_stderr: false,
+  }
+  let cp = match station_sys::proc_spawn(919003L, opts) {
+    Ok(c) => c
+    Err(e) => panic("spawn sleep: " + e)
+  }
+  let cpid = cp.pid
+  let started_sl = station_sys::proc_start_time_ms(cpid).unwrap_or(1000L)
+  let meta = "{\"id\":\"claude-nosock\",\"runner\":" + cpid.to_string() + ",\"startedAt\":" + started_sl.to_string() + "}"
+  debug_assert(station_sys::write_file_atomic(runners_dir + "/claude-nosock.json", meta.to_bytes(), 384), "seed socket-less live orphan")
+  let nosock = host_upkeep::patrol_runner_sweep(
+    dir,
+    started_sl + left_ms,
+    tok,
+    end_live_orphan=Some(fn(rdir : String, id : String, st : Int64, n : Int64) -> Bool { sp.end_live_orphan(rdir, id, st, n) }),
+  )
+  debug_assert(nosock.length() == 0, "socket-less live runner must fail closed")
+  debug_assert(station_sys::stat_raw(runners_dir + "/claude-nosock.json").is_some(), "socket-less runner metadata must be preserved")
+  let _ = station_sys::proc_kill(cpid, station_sys::SIG_KILL, false)
+  let _ = cp.close()
+  let _ = wait_pid_exited(cpid, 3000L)
+
+  // 5. After handover: never end any live runner (next station owns them).
+  sp.mark_handing_over()
+  debug_assert(!sp.should_end_live_orphan("claude-other", now - left_ms, now), "after handover must not end runner")
+
+  w8_rm_dir(dir)
+}

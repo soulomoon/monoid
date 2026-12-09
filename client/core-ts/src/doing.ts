@@ -20,6 +20,7 @@ const REDACTED_DOING_KEYS = new Set([
   "refreshToken",
   "accessToken",
   "secret",
+  "wakeToken",
 ]);
 
 export class Doing {

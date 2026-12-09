@@ -313,17 +313,38 @@ setup_bare() {
   [ "$rc_x64" -eq 0 ] || return "$rc_x64"
   [ "$rc_arch" -eq 0 ] || return "$rc_arch"
 }
+write_asinvoker_manifest() {
+  cat > "$1" <<'MANIFEST'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+MANIFEST
+}
 setup_bare_for() {
   local out=$A/out/setup-bare
   [ "$1" = x64 ] || out=$A/out/setup-bare-$1
   [ "$out/setup-bare.exe" -nt "$A/windows/setup.c" ] && [ "$out/setup-bare.exe" -nt "$NATIVE/station_uninstall.h" ] && [ "$out/setup-bare.exe" -nt "$NATIVE/station_with_app.h" ] && return 0
   mkdir -p "$out"
   local t0=$SECONDS
+  # Embed an asInvoker UAC manifest so Windows Installer Detection does not
+  # prompt for elevation or fail with ERROR_ELEVATION_REQUIRED (740) on per-user installs.
+  write_asinvoker_manifest "$out/asinvoker.manifest"
+  printf '1 24 "asinvoker.manifest"\n' > "$out/setup.rc"
+  (cd "$out" && rc.exe -nologo -fo setup.res setup.rc) || return 1
   if [ "$1" = x64 ]; then
-    (cd "$A" && cl.exe -nologo -O2 -W3 -utf-8 windows/setup.c -Fe"$(cygpath -w "$out/setup-bare.exe.tmp.exe")" -Fo"$(cygpath -w "$out/")" > "$out/build.log") ||
+    (cd "$A" && cl.exe -nologo -O2 -W3 -utf-8 windows/setup.c "$(cygpath -w "$out/setup.res")" \
+      -Fe"$(cygpath -w "$out/setup-bare.exe.tmp.exe")" -Fo"$(cygpath -w "$out/")" > "$out/build.log") ||
       { cat "$out/build.log"; return 1; }
   else
-    (. "$AD/win-compiler.sh" && arm64_env > /dev/null && cd "$A" && "$MBC_REAL_CC" -nologo -O2 -W3 -utf-8 windows/setup.c \
+    (. "$AD/win-compiler.sh" && arm64_env > /dev/null && cd "$A" && "$MBC_REAL_CC" -nologo -O2 -W3 -utf-8 \
+      windows/setup.c "$(cygpath -w "$out/setup.res")" \
       -Fe"$(cygpath -w "$out/setup-bare.exe.tmp.exe")" -Fo"$(cygpath -w "$out/")" > "$out/build.log" 2>&1) || { cat "$out/build.log"; return 1; }
   fi
   mv -f "$out/setup-bare.exe.tmp.exe" "$out/setup-bare.exe"
@@ -422,9 +443,11 @@ setup() {
   local stub_obj=$out/stub-obj
   mkdir -p "$stub_obj"
   cp "$icon" "$stub_obj/app.ico"
+  write_asinvoker_manifest "$stub_obj/asinvoker.manifest"
   printf 'MBUI_APP_ID=%s\nMBUI_APP_NAME=%s\nMBUI_VERSION=0.1.%s\nMBUI_BUILD=%s\n' "$id" "$name" "$n" "$n" > "$stub_obj/stub.env"
   cat > "$stub_obj/stub.rc" <<RC
 1 ICON "app.ico"
+1 24 "asinvoker.manifest"
 MBUI_ENV RCDATA "stub.env"
 1 VERSIONINFO
  FILEVERSION 0,1,$n,0

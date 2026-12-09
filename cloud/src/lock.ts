@@ -46,7 +46,7 @@ export class LockAppendRefused extends Error {
  * one a station would refuse is refused here, with the rest: kept, it would leave every entry after it refused at the
  * stations. `now`: the cloud's time (unix seconds). Throws LockAppendRefused.
  */
-export function extendLock(kept: LockEntry[], incoming: LockEntry[], now: number): { restart: boolean; adding: { e: LockEntry; hash: string }[] } {
+export function extendLock(kept: LockEntry[], incoming: LockEntry[], now: number): { restart: boolean; adding: { e: LockEntry; hash: string }[]; states?: KeptStates } {
   const refuse = (status: number, code: string): never => {
     throw new LockAppendRefused(status, code);
   };
@@ -73,9 +73,11 @@ export function extendLock(kept: LockEntry[], incoming: LockEntry[], now: number
     head = { seq: e.seq, hash, genesis: e.seq === 0 ? hash : head!.genesis };
     lastKind = e.kind;
   }
+  let states: KeptStates | undefined;
   if (adding.length > 0) {
     let state: LockState | null = null;
     if (!restart) for (const e of kept) state = state === null ? genesis(e as Entry) : apply(state, e as Entry, null);
+    const before = state;
     for (const { e } of adding) {
       // A new entry signed with a device or passkey someone else put in under the signer's name: a station would fold
       // it and let it change nothing (one from before keeps a chain whole); none is kept from now on.
@@ -86,9 +88,13 @@ export function extendLock(kept: LockEntry[], incoming: LockEntry[], now: number
         refuse(409, "lock_refused");
       }
     }
+    states = { before, after: state! };
   }
-  return { restart, adding };
+  return { restart, adding, states };
 }
+
+/** The rules' state of the chain kept before a write (null: none, or a restart) and after it, as they folded it. */
+export type KeptStates = { before: LockState | null; after: LockState };
 
 /** A lock as the cloud keeps it: its chain gone by from the genesis (what every reader of it reads), the entries off it. */
 export type KeptLock = { entries: LockEntry[]; aside: LockEntry[] };
@@ -98,17 +104,18 @@ export type KeptLock = { entries: LockEntry[]; aside: LockEntry[] };
  * whether the chain's head is another. `fork`: brought as what another keeper took (a station of the lock, a device
  * saying `keep`), every entry the rules take after a parent kept, the chain the rules' fork choice among all of them
  * (station/src/cloud/log-keep.ts `keep`): one that loses is kept aside, one that wins moves the chain to its branch.
- * Else, and for a genesis, a lock turned off or none kept, as `extendLock`: only what goes on from the head. `now`: the
+ * Else, and for a genesis, a lock turned off or none kept, as `extendLock`: only what goes on from the head, with the
+ * rules' states before and after it (`states`, as `extendLock` folded them; none from a fork choice). `now`: the
  * cloud's time (unix seconds). Throws LockAppendRefused.
  */
-export function keepLockAt(kept: KeptLock, incoming: LockEntry[], now: number, fork: boolean): { kept: KeptLock; restart: boolean; changed: boolean; moved: boolean } {
+export function keepLockAt(kept: KeptLock, incoming: LockEntry[], now: number, fork: boolean): { kept: KeptLock; restart: boolean; changed: boolean; moved: boolean; states?: KeptStates } {
   const first = kept.entries[0];
   const last = kept.entries.at(-1);
   if (!fork || first === undefined || last!.kind === "disable" || incoming.some((e) => e.seq === 0 && entryHash(e) !== entryHash(first))) {
-    const { restart, adding } = extendLock(kept.entries, incoming, now);
+    const { restart, adding, states } = extendLock(kept.entries, incoming, now);
     if (adding.length === 0) return { kept, restart: false, changed: false, moved: false };
     const entries = [...(restart ? [] : kept.entries), ...adding.map((a) => a.e)];
-    return { kept: { entries, aside: restart ? [] : kept.aside }, restart, changed: true, moved: true };
+    return { kept: { entries, aside: restart ? [] : kept.aside }, restart, changed: true, moved: true, states };
   }
   const root = entryHash(first);
   const states = new Map<string, LockState>();

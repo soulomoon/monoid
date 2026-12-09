@@ -163,6 +163,9 @@ export class Tabs {
   /// Inherited workspace for popups opened from a non-session tab (e.g. a joined workspace login tab's OAuth popup).
   readonly #inheritedWorkspaces = new Map<string, string | null>();
   readonly #views = new Set<ActiveView>();
+  /// Per-target token of the active view that owns `Emulation.setDeviceMetricsOverride`, so overlapping reopens never clear a newer fit.
+  readonly #fitOwners = new Map<string, number>();
+  #fitSeq = 0;
   #unlisten: () => void = () => {};
   #closed = false;
   /// Past the tabs that were there at start (told as created): what comes now is the browser being used.
@@ -410,6 +413,19 @@ export class Tabs {
       const view: TabView = new TabView({
         cdp, session: sessionId, targetId, now: () => this.#p.now(),
         helper: this.#helper,
+        fitSlot: {
+          claim: () => {
+            const token = ++this.#fitSeq;
+            this.#fitOwners.set(targetId, token);
+            return token;
+          },
+          releaseIfOwner: (token: number) => {
+            if (this.#fitOwners.get(targetId) !== token) return false;
+            this.#fitOwners.delete(targetId);
+            return true;
+          },
+          clearActive: () => this.#fitOwners.delete(targetId),
+        },
         ...(this.#p.ownPasskey ? { ownPasskey: (rpId: string) => this.#p.ownPasskey!(targetId, rpId) } : {}),
         sized: (size) => hooks.sized(size),
         used: () => hooks.used?.(),
@@ -443,6 +459,7 @@ export class Tabs {
     };
     const info = e.params?.targetInfo;
     if (typeof info?.targetId === "string" && typeof info.browserContextId === "string") this.#contexts.set(info.targetId, info.browserContextId);
+    if (e.method === "Target.targetDestroyed") this.#fitOwners.delete(e.params?.targetId);
     if (e.method === "Target.targetDestroyed" && !this.#tabs.has(e.params?.targetId)) this.#contexts.delete(e.params?.targetId);
     switch (e.method) {
       case "Target.targetCreated":

@@ -40,6 +40,10 @@ const leftFor = (c: C, d: { base: any }, sub: string, person?: Entry[]) => {
 /// POST /lock of `entries` (and, moved, the logs and bodies) by `sub`'s device `d` in role `role`: its status and body.
 const post = (c: C, sub: string, d: { base: any }, role: string, entries: Entry[], logs?: Log[]) => {
   const said = { entries, ...(logs ? { logs: logs.map((l) => l.entries), bodies: logs.flatMap((l) => [...l.bodies.values()]) } : {}) };
+  // (the control plane's lock head, as its state frame says a chain that moved before: only such a chain is pinned
+  // when brought, serve.ts `lockRoute`)
+  const movedAt = entries.find((e) => e.kind === "moved");
+  if (movedAt !== undefined) c.planeLockHashes.set("", entryHash(movedAt));
   return lockRoute(c, "POST", [], Buffer.from(JSON.stringify(said)), viewerOf(sub, d, role) as never);
 };
 /// The next entry of `c`'s chain (the home one), signed by `key`.

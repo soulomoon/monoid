@@ -1,0 +1,279 @@
+import "base_codec"
+import "builders_core"
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "reader_serve"
+import "sql_db"
+import "station_store"
+
+// Member and local `POST /threads/:id/messages` quote sanitization (`reader_serve::quotes_of`),
+// client header sanitization (stripping C0/DEL/C1 `\p{Cc}` control chars), and pending-card
+// close-option 409 guard (`station_store::pending_card_header_if_ready`, matching
+// `station/src/api/routes/hub.ts:797-833`). Unprepared threads prepare `card_posts`
+// asynchronously on `WaitPool` via `ReadIndexBuilder`, never blocking the sessions actor.
+
+let CARD_POSTS_WAITERS : Mutex[Map[Int64, (Result[Unit, String]) -> Unit]] = Mutex::new(Map::new())
+let CARD_POSTS_NEXT_ID : AtomicInt = AtomicInt::new(1)
+
+pub struct CardPostsPrepJob {
+  data : String
+  thread : Int64
+  req_id : Int64
+  box : host_runtime::Mailbox[Request]
+  stop : host_runtime::CancelToken
+  cancel : host_runtime::CancelToken
+}
+
+fn CardPostsPrepJob::run(self : CardPostsPrepJob) -> Unit {
+  let res = prepare_card_posts_off_actor(self.data, self.thread, self.stop, self.cancel)
+  if self.box.send(Request::CardPostsPrepared(self.req_id, res)) {
+    wake()
+  } else {
+    let m = CARD_POSTS_WAITERS.lock()
+    let _ = m.remove(self.req_id)
+    CARD_POSTS_WAITERS.unlock()
+  }
+}
+
+fn finish_card_posts_prep(req_id : Int64, res : Result[Unit, String]) -> Unit {
+  let m = CARD_POSTS_WAITERS.lock()
+  let cb = m.get(req_id)
+  if cb.is_some() { let _ = m.remove(req_id) }
+  CARD_POSTS_WAITERS.unlock()
+  match cb {
+    Some(f) => f(res)
+    None => ()
+  }
+}
+
+fn submit_card_posts_prep(
+  owner : TurnOwner,
+  pool : WaitPool,
+  thread : Int64,
+  cancel : host_runtime::CancelToken,
+  on_done : (Result[Unit, String]) -> Unit,
+) -> Bool {
+  let id = CARD_POSTS_NEXT_ID.fetch_add(1).to_int64()
+  let m = CARD_POSTS_WAITERS.lock()
+  m.set(id, on_done)
+  CARD_POSTS_WAITERS.unlock()
+  let job = Job::PrepareCardPosts(CardPostsPrepJob::{
+    data: owner.data,
+    thread: thread,
+    req_id: id,
+    box: owner.box,
+    stop: owner.stop,
+    cancel: cancel,
+  })
+  if pool.submit(job) { return true }
+  let m2 = CARD_POSTS_WAITERS.lock()
+  let _ = m2.remove(id)
+  CARD_POSTS_WAITERS.unlock()
+  false
+}
+
+fn prepare_card_posts_off_actor(
+  data : String,
+  thread : Int64,
+  stop : host_runtime::CancelToken,
+  cancel : host_runtime::CancelToken,
+) -> Result[Unit, String] {
+  if host_runtime::cancelled(stop) { return Err("station stopping") }
+  if host_runtime::cancelled(cancel) { return Err("read cancelled") }
+  let tok = host_runtime::CancelToken::any(stop, cancel)
+  match active_read_index_builder() {
+    Some(b) => b.prepare_card_posts([thread], tok)
+    None => {
+      let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+        Ok(d) => d
+        Err(e) => return Err(e.message)
+      }
+      match station_store::install_card_post_index(db) {
+        Ok(_) => ()
+        Err(e) => { db.close(); return Err(e.message) }
+      }
+      let mut out : Result[Unit, String] = Err("card lookup preparation did not finish")
+      for _ in 0..<4096 {
+        if host_runtime::cancelled(tok) { out = Err("cancelled"); break }
+        match builders_core::card_posts_step(db, thread, limit=128) {
+          Ok(true) => { out = Ok(()); break }
+          Ok(false) => ()
+          Err(builders_core::StepError::Sql(e)) => { out = Err(e.message); break }
+          Err(_) => { out = Err("card_posts step fallback"); break }
+        }
+      }
+      db.close()
+      out
+    }
+  }
+}
+
+// Strip Unicode Cc control characters (C0 U+0000..U+001F, DEL U+007F, C1 U+0080..U+009F)
+// and cap at 80 code points (`station/src/api/routes/hub.ts:823`).
+fn sanitize_client_header(raw : base_codec::Json) -> Option[String] {
+  let s = match raw { Str(v) => v.trim(); _ => return None }
+  if s == "" { return None }
+  let sb = StringBuilder()
+  let mut count = 0
+  let mut i = 0
+  while i < s.length() && count < 80 {
+    let c = s.code_unit_at(i)
+    if c < 32 || c == 127 {
+      i += 1
+      continue
+    }
+    // UTF-8 C1 controls U+0080..U+009F are encoded as 0xC2 followed by 0x80..0x9F.
+    if c == 0xC2 && i + 1 < s.length() {
+      let c2 = s.code_unit_at(i + 1)
+      if c2 >= 0x80 && c2 <= 0x9F {
+        i += 2
+        continue
+      }
+    }
+    let step = if (c & 0x80) == 0 { 1 } else if (c & 0xE0) == 0xC0 { 2 } else if (c & 0xF0) == 0xE0 { 3 } else { 4 }
+    if i + step > s.length() { break }
+    sb.write_string(s.slice(i, i + step))
+    i += step
+    count += 1
+  }
+  let out = sb.to_string()
+  if out == "" { None } else { Some(out) }
+}
+
+fn parse_message_quotes(w : World, data : String, given : base_codec::Json) -> (Option[String], Int) {
+  let default_author = host_upkeep::config_lang(w, data).tr("station.quote.author", [])
+  let quotes = reader_serve::quotes_of(Some(js_json::jval_from_json(given)), default_author=default_author)
+  if quotes.length() == 0 {
+    (None, 0)
+  } else {
+    (Some(js_json::stringify(js_json::JValue::Arr(quotes))), quotes.length())
+  }
+}
+
+fn has_named_quote(given : base_codec::Json) -> Bool {
+  match given {
+    Arr(xs) => {
+      for q in xs {
+        match base_codec::json_get(q, "ts") {
+          Some(Str(_)) => return true
+          _ => ()
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn quote_matches_ts(given : base_codec::Json, target_ts : String) -> Bool {
+  match given {
+    Arr(xs) => {
+      for q in xs {
+        match base_codec::json_get(q, "ts") {
+          Some(Str(ts)) if ts == target_ts => return true
+          _ => ()
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+enum QuotedCardCheck {
+  Allow(Option[Int64])
+  Conflict(host_http::Reply)
+  NeedPrep(Int64)
+}
+
+fn check_quoted_card_option(
+  w : World,
+  data : String,
+  lang : String,
+  db : sql_db::Db,
+  thread : Int64,
+  text : String,
+  has_files : Bool,
+  raw_quotes : base_codec::Json,
+) -> Result[QuotedCardCheck, sql_db::SqlError] {
+  if !has_named_quote(raw_quotes) {
+    return Ok(QuotedCardCheck::Allow(None))
+  }
+  match station_store::pending_card_header_if_ready(db, thread)? {
+    NotReady => Ok(QuotedCardCheck::NeedPrep(thread))
+    Ready(None) => Ok(QuotedCardCheck::Allow(None))
+    Ready(Some(hdr)) => {
+      let quoted = quote_matches_ts(raw_quotes, hdr.ts)
+      if !quoted {
+        return Ok(QuotedCardCheck::Allow(None))
+      }
+      let mut selected = false
+      match base_codec::json_get(hdr.card, "options") {
+        Some(Arr(opts)) => {
+          for o in opts {
+            if field(o, "label") == text && field(o, "action") == "close" {
+              selected = true
+              break
+            }
+          }
+        }
+        _ => ()
+      }
+      if !has_files && selected {
+        let msg = host_upkeep::config_lang(w, data).in_lang(lang).tr("station.admin.updateClientForOption", [])
+        return Ok(QuotedCardCheck::Conflict(coded(409, msg, "station.admin.updateClientForOption")))
+      }
+      Ok(QuotedCardCheck::Allow(Some(hdr.n)))
+    }
+  }
+}
+
+fn message_needs_card_posts_prep(db : sql_db::Db, thread_str : String, body : String) -> Option[Int64] {
+  let tid = match sql_db::parse_int64_strict(thread_str) { Some(i) if i > 0L => i; _ => return None }
+  let raw_quotes = match base_codec::json_parse(body) {
+    Ok(j) => base_codec::json_get(j, "quotes").unwrap_or(base_codec::json_null())
+    Err(_) => return None
+  }
+  if !has_named_quote(raw_quotes) { return None }
+  match station_store::pending_card_header_if_ready(db, tid) {
+    Ok(station_store::PendingCardHeader::NotReady) => Some(tid)
+    _ => None
+  }
+}
+
+fn command_message_async(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  pool : WaitPool,
+  remoting : Remoting,
+  id : String,
+  body : String,
+  pending : host_http::Pending,
+) -> Option[host_http::Reply] {
+  let ws = home_workspace(w, owner.data).unwrap_or("")
+  match message_needs_card_posts_prep(db, id, body) {
+    Some(tid) => {
+      if submit_card_posts_prep(owner, pool, tid, owner.stop, fn(pr : Result[Unit, String]) -> Unit {
+        match pr {
+          Ok(_) => {
+            let r = message(w, db, owner.data, id, body, "local", events=Some(remoting.events), owner=Some(owner), viewer_ws=ws)
+            let _ = pending.send(r)
+            if r.status == 200 {
+              match deliver_pending(w, s, engine, db, owner) { Err(e) => io_eprintln(w, e); _ => () }
+            }
+          }
+          Err(e) => { let _ = pending.send(said(503, e)) }
+        }
+      }) {
+        return None
+      }
+      Some(said(503, "the station is busy; try again shortly"))
+    }
+    None => Some(message(w, db, owner.data, id, body, "local", events=Some(remoting.events), owner=Some(owner), viewer_ws=ws))
+  }
+}

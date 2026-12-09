@@ -1,0 +1,265 @@
+// Parity tests for `station/test/config-file.test.ts` against production `host_upkeep::update_config_with`.
+import "base_codec"
+import "station_ops"
+import "station_sys"
+
+fn upkeep_ops_fs() -> station_ops::OpsFs {
+  station_ops::OpsFs::{
+    read_bytes: fn(p : String) -> Result[Bytes, station_ops::FsErr] {
+      match station_sys::read_file_strict(p) {
+        Ok(b) => Ok(b)
+        Err(_) => match station_sys::lstat_raw(p) {
+          None => Err(station_ops::FsErr::NotFound)
+          Some(_) => Err(station_ops::FsErr::Other("read failed: " + p))
+        }
+      }
+    },
+    write_bytes: fn(p : String, b : Bytes, mode : Int) -> Result[Unit, station_ops::FsErr] {
+      if station_sys::write_file_mode(p, b, mode=mode) { Ok(()) } else { Err(station_ops::FsErr::Other("write failed: " + p)) }
+    },
+    rename: fn(from : String, to : String) -> Result[Unit, station_ops::FsErr] {
+      if station_sys::rename(from, to) { Ok(()) } else { Err(station_ops::FsErr::Other("rename failed: " + to)) }
+    },
+    remove: fn(p : String) -> Result[Unit, station_ops::FsErr] {
+      let _ = station_sys::unlink(p)
+      Ok(())
+    },
+    mkdir_p: fn(p : String) -> Result[Unit, station_ops::FsErr] {
+      if station_sys::mkdir_p(p) { Ok(()) } else { Err(station_ops::FsErr::Other("mkdir failed: " + p)) }
+    },
+    stat: fn(p : String) -> Result[station_ops::FileMeta, station_ops::FsErr] {
+      match station_sys::stat_raw(p) {
+        Some(raw) => {
+          let parts = raw.split("|")
+          let size = if parts.length() > 1 { base_codec::parse_int64_str(parts[1]).unwrap_or(0L) } else { 0L }
+          let mtime = if parts.length() > 3 { base_codec::parse_int64_str(parts[3]).unwrap_or(0L) } else { 0L }
+          let ino = if parts.length() > 5 { base_codec::parse_int64_str(parts[5]).unwrap_or(0L) } else { 0L }
+          let mode = if parts.length() > 6 { base_codec::parse_int64_str(parts[6]).unwrap_or(0L).to_int() } else { 0 }
+          Ok(station_ops::FileMeta::{ is_dir: parts.length() > 0 && parts[0] == "dir", is_file: parts.length() > 0 && parts[0] == "file", is_link: false, size: size, mtime_ms: mtime, mtime_exact: "", ino: ino, mode: mode })
+        }
+        None => Err(station_ops::FsErr::NotFound)
+      }
+    },
+    lstat: fn(p : String) -> Result[station_ops::FileMeta, station_ops::FsErr] {
+      match station_sys::lstat_raw(p) {
+        Some(_) => Err(station_ops::FsErr::Other("lstat"))
+        None => Err(station_ops::FsErr::NotFound)
+      }
+    },
+    readlink: fn(_p : String) -> Result[String, station_ops::FsErr] { Err(station_ops::FsErr::NotFound) },
+    realpath: fn(p : String) -> Result[String, station_ops::FsErr] { Ok(station_sys::realpath(p).unwrap_or(p)) },
+    truncate: fn(_p : String, _n : Int64) -> Result[Unit, station_ops::FsErr] { Ok(()) },
+    readdir: fn(p : String) -> Result[Array[String], station_ops::FsErr] { Ok(station_sys::read_dir(p).unwrap_or([])) },
+    rotate_in_place_native: None,
+  }
+}
+
+struct UpkeepConfigDriver {
+  file : station_ops::ConfigFile
+}
+
+fn UpkeepConfigDriver::open(data : String) -> Result[UpkeepConfigDriver, String] {
+  match station_ops::ConfigFile::open(upkeep_ops_fs(), data) {
+    Ok(f) => Ok(UpkeepConfigDriver::{ file: f })
+    Err(e) => Err(station_ops::config_err_msg(e))
+  }
+}
+
+fn UpkeepConfigDriver::update_soon_persist(
+  self : UpkeepConfigDriver,
+  edit : (base_codec::Json) -> Result[base_codec::Json, String],
+  on_inflight~ : Option[() -> Unit] = None,
+) -> Result[base_codec::Json, String] {
+  upkeep_config_lock()
+  let queued = match self.file.try_update_soon(edit) {
+    Ok(v) => v
+    Err(e) => {
+      upkeep_config_unlock()
+      return Err(station_ops::config_err_msg(e))
+    }
+  }
+  upkeep_config_unlock()
+  match on_inflight { Some(cb) => cb(); None => () }
+  upkeep_config_lock()
+  let mut err_out : Option[String] = None
+  for item in self.file.flush_all_writes() {
+    if item.0 == queued.0 {
+      match item.1 {
+        Ok(_) => ()
+        Err(e) => err_out = Some(station_ops::config_err_msg(e))
+      }
+    }
+  }
+  let doc = self.file.value
+  if err_out.is_none() { sync_station_log_enabled_from_doc(self.file.data, doc) }
+  upkeep_config_unlock()
+  match err_out {
+    Some(e) => Err(e)
+    None => Ok(doc)
+  }
+}
+
+fn UpkeepConfigDriver::update_sync(
+  self : UpkeepConfigDriver,
+  edit : (base_codec::Json) -> Result[base_codec::Json, String],
+) -> Result[base_codec::Json, String] {
+  upkeep_config_lock()
+  let res = match self.file.try_update(edit) {
+    Ok(v) => {
+      sync_station_log_enabled_from_doc(self.file.data, v)
+      Ok(v)
+    }
+    Err(e) => Err(station_ops::config_err_msg(e))
+  }
+  upkeep_config_unlock()
+  res
+}
+
+fn config_test_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/upkeep-config-parity-" + tag + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_mode(dir, 448) is Ok, "mkdir " + dir)
+  dir
+}
+
+fn read_disk_opt(path : String) -> Option[Result[String, String]] {
+  match station_sys::read_file_strict(path) {
+    Ok(bs) => Some(Ok(bs.to_string()))
+    Err(_) => None
+  }
+}
+
+fn read_disk_str(path : String) -> String {
+  match station_sys::read_file_strict(path) {
+    Ok(bs) => bs.to_string()
+    Err(_) => panic("failed to read " + path)
+  }
+}
+
+test "parity(config-file): corrupt config refused without clobbering, unknown fields kept, 0600 private write, and failed edit rollback" {
+  let dir = config_test_dir("main")
+  let path = dir + "/config.json"
+
+  // 1. Corrupt / non-JSON initial config is refused without clobbering the file
+  let corrupt = "%TSD-Header-###%secret"
+  debug_assert(station_sys::write_file_atomic(path, corrupt.to_bytes(), 384), "write corrupt")
+  let mut fail_called = false
+  let r_corrupt = update_config_with(
+    dir,
+    read_disk_opt,
+    fn(_fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] { Ok(true) },
+    on_fail=Some(fn() -> Unit { fail_called = true }),
+  )
+  debug_assert(r_corrupt.is_err(), "corrupt config refused")
+  debug_assert(fail_called, "on_fail called inside lock on corrupt config")
+  debug_assert(read_disk_str(path) == corrupt, "corrupt file contents untouched")
+
+  // 2. Non-object JSON (e.g. array) is also refused without clobbering
+  debug_assert(station_sys::write_file_atomic(path, "[1,2,3]".to_bytes(), 384), "write array")
+  let r_arr = update_config_with(dir, read_disk_opt, fn(_f : Array[(String, base_codec::Json)]) -> Result[Bool, String] { Ok(true) })
+  debug_assert(r_arr.is_err(), "non-object JSON refused")
+  debug_assert(read_disk_str(path) == "[1,2,3]", "array file untouched")
+
+  // 3. Valid edit preserves unknown fields, writes privately (0600)
+  debug_assert(station_sys::write_file_atomic(path, "{\"someday\":{\"x\":1}}".to_bytes(), 420), "write seed")
+  let r_edit = update_config_with(dir, read_disk_opt, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    base_codec::json_obj_set(fields, "profiles", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("cc")), ("home", base_codec::json_str("homes/cc"))]),
+    ]))
+    Ok(true)
+  })
+  debug_assert(r_edit is Ok(_), "valid edit succeeds")
+  match station_sys::stat_raw(path) {
+    Some(raw) => {
+      // sts_stat format: kind|size|exec|mtime_ms|dev|ino|mode_07777|uid (0o600 == 384)
+      let parts = raw.split("|")
+      debug_assert(parts.length() >= 7 && parts[0] == "file", "config.json is a regular file: " + raw)
+      if station_sys::os_name() != "win32" {
+        debug_assert(parts[6] == "384", "config.json mode must be 0600 (384), got " + parts[6])
+      }
+    }
+    None => debug_assert(false, "config.json exists")
+  }
+  let stored = match base_codec::json_parse(read_disk_str(path)) {
+    Ok(j) => j
+    Err(e) => panic("parse stored: " + e)
+  }
+  debug_assert(base_codec::json_get(stored, "someday") is Some(_), "unknown field preserved")
+  debug_assert(base_codec::json_get(stored, "profiles") is Some(_), "profiles written")
+
+  // 4. Failed validation leaves file unchanged and invokes on_fail
+  let mut validation_fail = false
+  let r_bad = update_config_with(
+    dir,
+    read_disk_opt,
+    fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+      base_codec::json_obj_set(fields, "bad", base_codec::json_bool(true))
+      Err("bad is refused")
+    },
+    on_fail=Some(fn() -> Unit { validation_fail = true }),
+  )
+  debug_assert(r_bad == Err("bad is refused"), "validation error propagated")
+  debug_assert(validation_fail, "on_fail invoked on validation error")
+  let after_bad = match base_codec::json_parse(read_disk_str(path)) {
+    Ok(j) => j
+    Err(e) => panic("parse after_bad: " + e)
+  }
+  debug_assert(base_codec::json_get(after_bad, "bad") is None, "failed edit did not write")
+
+  // 5. Ok(false) leaves file untouched
+  let r_noop = update_config_with(dir, read_disk_opt, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    base_codec::json_obj_set(fields, "noop", base_codec::json_bool(true))
+    Ok(false)
+  })
+  debug_assert(r_noop is Ok(_), "noop ok")
+  let after_noop = match base_codec::json_parse(read_disk_str(path)) {
+    Ok(j) => j
+    Err(e) => panic("parse after_noop: " + e)
+  }
+  debug_assert(base_codec::json_get(after_noop, "noop") is None, "Ok(false) did not write")
+
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(config-file): UpkeepConfigDriver single-writer real disk ENOTEMPTY recovery and in-flight update_soon + update race" {
+  let dir = config_test_dir("driver")
+  let path = dir + "/config.json"
+  debug_assert(station_sys::write_file_atomic(path, "{\"kept\":true}\n".to_bytes(), 384), "seed config")
+  let drv = match UpkeepConfigDriver::open(dir) {
+    Ok(d) => d
+    Err(e) => panic("open driver: " + e)
+  }
+
+  // 1. Real disk write failure (non-empty directory at config.json) surfaces Err to caller and recovers once cleared.
+  debug_assert(station_sys::unlink(path), "unlink config.json")
+  debug_assert(station_sys::mkdir_p(path + "/in-the-way"), "mkdir dir in the way")
+  let set_field = fn(k : String, v : base_codec::Json) -> (base_codec::Json) -> Result[base_codec::Json, String] {
+    fn(raw : base_codec::Json) -> Result[base_codec::Json, String] {
+      let fs : Array[(String, base_codec::Json)] = match raw { Obj(xs) => xs; _ => [] }
+      base_codec::json_obj_set(fs, k, v)
+      Ok(base_codec::json_obj(fs))
+    }
+  }
+  debug_assert(drv.update_soon_persist(set_field("n", base_codec::json_int(1))).is_err(), "dir in the way must fail persist")
+  let _ = station_sys::rmdir(path + "/in-the-way")
+  let _ = station_sys::rmdir(path)
+  debug_assert(drv.update_soon_persist(set_field("n", base_codec::json_int(3))).is_ok(), "persist recovers after dir removed")
+  debug_assert(read_disk_str(path).contains("\"n\": 3"), "disk holds n=3")
+
+  // 2. Real in-flight `update_soon_persist` interleaved with synchronous `update_sync` keeps BOTH edits on disk and in memory.
+  let race_res = drv.update_soon_persist(
+    set_field("team", base_codec::json_str("T1")),
+    on_inflight=Some(fn() -> Unit {
+      let tok = base_codec::json_obj([("cl", base_codec::json_str("x"))])
+      debug_assert(drv.update_sync(set_field("tokens", tok)).is_ok(), "concurrent sync update succeeds")
+    }),
+  )
+  debug_assert(race_res.is_ok(), "in-flight update_soon_persist succeeds")
+  let final_disk = read_disk_str(path)
+  debug_assert(final_disk.contains("\"team\": \"T1\"") && final_disk.contains("\"tokens\""), "both edits persisted on disk: " + final_disk)
+  let in_mem = drv.file.raw()
+  debug_assert(base_codec::json_get(in_mem, "team") is Some(Str("T1")) && base_codec::json_get(in_mem, "tokens") is Some(_), "both edits in memory")
+
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::rmdir(dir)
+}

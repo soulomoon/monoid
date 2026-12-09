@@ -68,6 +68,9 @@ function station(w: W, i = 0): Cloud {
     grant_keys: { keys: [] }, peers: w.stations.map((s) => ({ id: s.hex, name: "s" })), revocations: [],
   });
   const c = new Cloud(data, false);
+  // (the stations' own leveling of a chain, which only a chain that moved or another control plane's still has:
+  // `Cloud.cloudLevel` said off, as there; what a chain that did not move does instead is lock-cloud-level.test.ts's)
+  c.cloudLevel = () => false;
   c.takeLock([w.first]);
   return c;
 }
@@ -188,10 +191,10 @@ test("a device that says a station took its entries is answered as before where 
   assert.deepEqual(post(c, [w.first, alices], w.alice, true), [200, { taken: 1, head: { seq: 1, hash: entryHash(alices), genesis: g } }]);
   // dan's loses to alice's by weight: kept aside, answered as a fork was, with the head and why.
   const head = { seq: 1, hash: entryHash(alices), genesis: g };
-  assert.deepEqual(post(c, [w.first, dans], w.dan, true), [409, { error: FORK, head, off: [{ why: "beaten", winner: entryHash(alices), step: "weight", hash: entryHash(dans), seq: 1, kept: true }] }]);
+  assert.deepEqual(post(c, [w.first, dans], w.dan, true), [409, { error: FORK, errorCode: { key: "station.refused.lock.fork" }, head, off: [{ why: "beaten", winner: entryHash(alices), step: "weight", hash: entryHash(dans), seq: 1, kept: true }] }]);
   // bob's again, and one of bob's below it: lost, and below one that lost.
   const below = member(bobs, "hal", w.bob.signer);
-  assert.deepEqual(post(c, [w.first, bobs, below], w.bob, true), [409, { error: FORK, head, off: [
+  assert.deepEqual(post(c, [w.first, bobs, below], w.bob, true), [409, { error: FORK, errorCode: { key: "station.refused.lock.fork" }, head, off: [
     { why: "beaten", winner: entryHash(alices), step: "weight", hash: entryHash(bobs), seq: 1, kept: true },
     { why: "below", under: entryHash(bobs), hash: entryHash(below), seq: 2, kept: true },
   ] }]);
@@ -348,7 +351,7 @@ test("what a device brings itself, its hello and the control plane are taken onl
   const other = child(w.first, "device", { id: ed().hex, sub: "carol", kind: "app", label: "laptop" }, w.carol.signer);
   assert.deepEqual(post(c, [w.first, device], w.carol), [200, { taken: 1, head: { seq: 1, hash: entryHash(device), genesis: g } }]);
   const head = { seq: 1, hash: entryHash(device), genesis: g };
-  assert.deepEqual(post(c, [w.first, other], w.carol), [409, { error: FORK, head, off: [{ why: "not on the head", hash: entryHash(other), seq: 1, kept: false }] }]);
+  assert.deepEqual(post(c, [w.first, other], w.carol), [409, { error: FORK, errorCode: { key: "station.refused.lock.fork" }, head, off: [{ why: "not on the head", hash: entryHash(other), seq: 1, kept: false }] }]);
   // Brought in a hello, or by the control plane: not kept either.
   const v = viewerOf({ sub: "carol", base: ed() });
   const third = child(w.first, "device", { id: ed().hex, sub: "carol", kind: "app", label: "phone" }, w.carol.signer);

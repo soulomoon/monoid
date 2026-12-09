@@ -1,0 +1,490 @@
+// A workspace's installed plugins as the workspace declares them (`registry.json`): the model, its one canonical
+// text, and how two stations' copies settle.
+//
+// Only what the workspace decides is here: which plugins, which versions, enabled or not, what each was granted and
+// who approved it. What one station sees of a plugin as it runs (traps, a quarantine) is that station's alone
+// (`local.pion`) and never moves the workspace's epoch.
+//
+// The registry has exactly one text for one content: entries ordered by id, fields in a fixed order, compact
+// `plugin_proto` JSON. `parse_registry` takes only that text (anything else is refused, not normalised). Its body
+// (everything but `head_sig`) is what an owner signs as the registry's head (`approval.pion`); two copies settle by
+// `(epoch, body_sha256)` alone, never a clock: a higher epoch wins, an equal epoch with another body goes to the
+// greater hash, and a lower epoch is a rollback and refused.
+
+import "crypto"
+import "plugin_proto" as proto
+
+pub let REGISTRY_SCHEMA : Int64 = 1L
+/// Most plugins one workspace's registry holds.
+pub let MAX_PLUGINS : Int = 128
+/// Most bytes of one registry's text.
+pub let MAX_REGISTRY_BYTES : Int = 2097152
+/// Most bytes of one plugin module.
+pub let MAX_WASM_BYTES : Int = 4194304
+/// Highest epoch (2^53 - 1: exact in every client's numbers); a registry there takes no further change.
+pub let MAX_EPOCH : Int64 = 9007199254740991L
+/// Most bytes of a member's `sub`, a reason or a signer.
+let MAX_FIELD : Int = 256
+/// Most bytes of a workspace id.
+let MAX_WORKSPACE : Int = 128
+
+/// An owner device's Ed25519 signature (an install's approval, or a registry's head).
+pub struct OwnerApprovalSig {
+  /// `ed25519:<64 lowercase hex>`, the device's signing key as the workspace lock names it.
+  pub key_id : String
+  /// The member the lock says that device is; checked against the lock, never taken from here.
+  pub signer_sub : String
+  /// 128 lowercase hex.
+  pub sig_hex : String
+}
+
+pub struct InstalledPlugin {
+  pub id : String
+  pub version : String
+  pub enabled : Bool
+  pub manifest_json : String
+  pub manifest_sha256 : String
+  pub wasm_sha256 : String
+  pub wasm_size : Int64
+  pub tier : proto::Tier
+  /// Canonical JSON array of the grants given (`plugin_proto`'s `grants_text`), a subset of the manifest's in its order.
+  pub granted_caps : String
+  pub installed_by : String
+  pub installed_epoch : Int64
+  pub approval_sig : Option[OwnerApprovalSig]
+}
+
+pub struct PluginRegistry {
+  pub schema : Int64
+  pub workspace : String
+  pub epoch : Int64
+  pub entries : Array[InstalledPlugin]
+  /// An owner device's signature over `registry_head_payload` (needed in safe mode).
+  pub head_sig : Option[OwnerApprovalSig]
+}
+
+pub fn empty_registry(workspace : String) -> PluginRegistry {
+  PluginRegistry::{ schema: REGISTRY_SCHEMA, workspace, epoch: 0L, entries: [], head_sig: None }
+}
+
+/// `[A-Za-z0-9_-]{1,128}`: a workspace id, safe in a path and free of the payloads' NUL.
+pub fn is_workspace_id(ws : String) -> Bool {
+  if ws.length() == 0 || ws.length() > MAX_WORKSPACE {
+    return false
+  }
+  for i in 0..<ws.length() {
+    let c = ws.code_unit_at(i) & 0xFF
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45) {
+      return false
+    }
+  }
+  true
+}
+
+/// Bytewise `a < b` (every compared string here is ASCII).
+pub fn str_lt(a : String, b : String) -> Bool {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<n {
+    let x = a.code_unit_at(i)
+    let y = b.code_unit_at(i)
+    if x != y {
+      return x < y
+    }
+  }
+  a.length() < b.length()
+}
+
+fn is_hex_len(s : String, n : Int) -> Bool {
+  if s.length() != n {
+    return false
+  }
+  for i in 0..<n {
+    let c = s.code_unit_at(i) & 0xFF
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+/// `ed25519:<64 lowercase hex>`.
+pub fn is_ed25519_key_id(k : String) -> Bool {
+  k.starts_with("ed25519:") && is_hex_len(k.slice(8, k.length()), 64)
+}
+
+pub fn is_sig_hex(s : String) -> Bool {
+  is_hex_len(s, 128)
+}
+
+/// Printable, NUL-free text of 1..256 bytes (a `sub`, a reason).
+pub fn is_field(s : String) -> Bool {
+  if s.length() == 0 || s.length() > MAX_FIELD || !proto::is_valid_utf8(s) {
+    return false
+  }
+  for i in 0..<s.length() {
+    if (s.code_unit_at(i) & 0xFF) < 32 {
+      return false
+    }
+  }
+  true
+}
+
+pub fn tier_of_name(name : String) -> Option[proto::Tier] {
+  for t in [proto::Tier::Tier0Ephemeral, proto::Tier::Tier1PureWorkspace, proto::Tier::Tier2Networked, proto::Tier::Tier3Privileged] {
+    if proto::tier_name(t) == name {
+      return Some(t)
+    }
+  }
+  None
+}
+
+// ---- canonical text ----
+
+fn sig_json(s : Option[OwnerApprovalSig]) -> proto::Json {
+  match s {
+    None => proto::Json::Null
+    Some(a) => proto::obj([("key_id", proto::js(a.key_id)), ("signer_sub", proto::js(a.signer_sub)), ("sig_hex", proto::js(a.sig_hex))])
+  }
+}
+
+pub fn entry_json(e : InstalledPlugin) -> proto::Json {
+  proto::obj([
+    ("id", proto::js(e.id)),
+    ("version", proto::js(e.version)),
+    ("enabled", proto::Json::Bool(e.enabled)),
+    ("manifest_json", proto::js(e.manifest_json)),
+    ("manifest_sha256", proto::js(e.manifest_sha256)),
+    ("wasm_sha256", proto::js(e.wasm_sha256)),
+    ("wasm_size", proto::ji(e.wasm_size)),
+    ("tier", proto::js(proto::tier_name(e.tier))),
+    ("granted_caps", proto::js(e.granted_caps)),
+    ("installed_by", proto::js(e.installed_by)),
+    ("installed_epoch", proto::ji(e.installed_epoch)),
+    ("approval_sig", sig_json(e.approval_sig)),
+  ])
+}
+
+fn sorted_entries(xs : Array[InstalledPlugin]) -> Array[InstalledPlugin] {
+  let out : Array[InstalledPlugin] = []
+  for x in xs {
+    out.push(x)
+  }
+  // (insertion sort: at most MAX_PLUGINS entries)
+  for i in 1..<out.length() {
+    let mut j = i
+    while j > 0 && str_lt(out[j].id, out[j - 1].id) {
+      let t = out[j]
+      out[j] = out[j - 1]
+      out[j - 1] = t
+      j = j - 1
+    }
+  }
+  out
+}
+
+fn body_fields(reg : PluginRegistry) -> Array[(String, proto::Json)] {
+  let es : Array[proto::Json] = []
+  for e in sorted_entries(reg.entries) {
+    es.push(entry_json(e))
+  }
+  [("schema", proto::ji(reg.schema)), ("workspace", proto::js(reg.workspace)), ("epoch", proto::ji(reg.epoch)), ("entries", proto::Json::Arr(es))]
+}
+
+/// The registry's one text: entries by id, every field in its fixed order, compact, `head_sig` last.
+pub fn canonical_json(reg : PluginRegistry) -> String {
+  let fields = body_fields(reg)
+  fields.push(("head_sig", sig_json(reg.head_sig)))
+  proto::json_text(proto::obj(fields))
+}
+
+/// SHA-256 of the whole text (what travels and is kept).
+pub fn registry_sha256(reg : PluginRegistry) -> String {
+  crypto::sha256_hex(canonical_json(reg).to_bytes())
+}
+
+/// SHA-256 of the body (`canonical_json` without `head_sig`): what a head signature covers and copies settle by.
+pub fn body_sha256(reg : PluginRegistry) -> String {
+  crypto::sha256_hex(proto::json_text(proto::obj(body_fields(reg))).to_bytes())
+}
+
+pub fn sha256_text(s : String) -> String {
+  crypto::sha256_hex(s.to_bytes())
+}
+
+// ---- strict parse ----
+
+pub fn keys_exactly(v : proto::Json, keys : Array[String]) -> Bool {
+  match v {
+    proto::Json::Obj(fields) => {
+      if fields.length() != keys.length() {
+        return false
+      }
+      for i, f in fields {
+        if f.0 != keys[i] {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn need_str(v : proto::Json, k : String) -> Result[String, String] {
+  match proto::jstr(v, k) {
+    Some(s) => Ok(s)
+    None => Err("`" + k + "` must be a string")
+  }
+}
+
+fn need_epoch(v : proto::Json, k : String) -> Result[Int64, String] {
+  match proto::jint(v, k) {
+    Some(n) => if n >= 0L && n <= MAX_EPOCH { Ok(n) } else { Err("`" + k + "` is out of range") }
+    None => Err("`" + k + "` must be an integer")
+  }
+}
+
+fn parse_sig(v : proto::Json, what : String) -> Result[Option[OwnerApprovalSig], String] {
+  match v {
+    proto::Json::Null => Ok(None)
+    _ => {
+      if !keys_exactly(v, ["key_id", "signer_sub", "sig_hex"]) {
+        return Err("`" + what + "` has other fields")
+      }
+      let key_id = need_str(v, "key_id")?
+      let signer_sub = need_str(v, "signer_sub")?
+      let sig_hex = need_str(v, "sig_hex")?
+      if !is_ed25519_key_id(key_id) || !is_field(signer_sub) || !is_sig_hex(sig_hex) {
+        return Err("`" + what + "` is malformed")
+      }
+      Ok(Some(OwnerApprovalSig::{ key_id, signer_sub, sig_hex }))
+    }
+  }
+}
+
+/// The shape of one entry (types and formats); what it says against its manifest and approval is
+/// `approval::entry_state`'s.
+fn parse_entry(v : proto::Json) -> Result[InstalledPlugin, String] {
+  let keys = [
+    "id", "version", "enabled", "manifest_json", "manifest_sha256", "wasm_sha256", "wasm_size", "tier", "granted_caps",
+    "installed_by", "installed_epoch", "approval_sig",
+  ]
+  if !keys_exactly(v, keys) {
+    return Err("an entry's fields are not the registry's")
+  }
+  let id = need_str(v, "id")?
+  if !proto::is_valid_plugin_id(id) {
+    return Err("entry id `" + id + "` is not a plugin id")
+  }
+  let version = need_str(v, "version")?
+  if !proto::is_valid_semver(version) {
+    return Err(id + ": version is not SemVer")
+  }
+  let enabled = match proto::jbool(v, "enabled") {
+    Some(b) => b
+    None => return Err(id + ": `enabled` must be a boolean")
+  }
+  let manifest_sha256 = need_str(v, "manifest_sha256")?
+  let wasm_sha256 = need_str(v, "wasm_sha256")?
+  if !proto::is_sha256_hex(manifest_sha256) || !proto::is_sha256_hex(wasm_sha256) {
+    return Err(id + ": a SHA-256 is not 64 lowercase hex")
+  }
+  let wasm_size = match proto::jint(v, "wasm_size") {
+    Some(n) if n > 0L && n <= MAX_WASM_BYTES.to_int64() => n
+    _ => return Err(id + ": wasm_size is out of range")
+  }
+  let tier = match tier_of_name(need_str(v, "tier")?) {
+    Some(t) => t
+    None => return Err(id + ": unknown tier")
+  }
+  let installed_by = need_str(v, "installed_by")?
+  if !is_field(installed_by) {
+    return Err(id + ": `installed_by` is malformed")
+  }
+  Ok(InstalledPlugin::{
+    id,
+    version,
+    enabled,
+    manifest_json: need_str(v, "manifest_json")?,
+    manifest_sha256,
+    wasm_sha256,
+    wasm_size,
+    tier,
+    granted_caps: need_str(v, "granted_caps")?,
+    installed_by,
+    installed_epoch: need_epoch(v, "installed_epoch")?,
+    approval_sig: parse_sig(proto::jget(v, "approval_sig").unwrap_or(proto::Json::Null), "approval_sig")?,
+  })
+}
+
+/// Parses a registry's text, which must be its canonical text (every other spelling is refused).
+pub fn parse_registry(text : String) -> Result[PluginRegistry, String] {
+  if text.length() > MAX_REGISTRY_BYTES {
+    return Err("the registry is larger than 2 MiB")
+  }
+  let j = match proto::parse_json_limited(text, proto::JSON_MAX_NODES) {
+    Ok(j) => j
+    Err(e) => return Err("the registry is not JSON: " + e)
+  }
+  if !keys_exactly(j, ["schema", "workspace", "epoch", "entries", "head_sig"]) {
+    return Err("the registry's fields are not schema 1's")
+  }
+  if proto::jint(j, "schema") != Some(REGISTRY_SCHEMA) {
+    return Err("only registry schema 1 is understood")
+  }
+  let workspace = need_str(j, "workspace")?
+  if !is_workspace_id(workspace) {
+    return Err("the registry's workspace is not a workspace id")
+  }
+  let epoch = need_epoch(j, "epoch")?
+  let raw = match proto::jget(j, "entries") {
+    Some(proto::Json::Arr(xs)) => xs
+    _ => return Err("`entries` must be an array")
+  }
+  if raw.length() > MAX_PLUGINS {
+    return Err("a registry holds at most 128 plugins")
+  }
+  let entries : Array[InstalledPlugin] = []
+  for x in raw {
+    let e = parse_entry(x)?
+    if entries.length() > 0 && !str_lt(entries[entries.length() - 1].id, e.id) {
+      return Err("entries are not in strict id order")
+    }
+    if e.installed_epoch > epoch {
+      return Err(e.id + ": installed after the registry's epoch")
+    }
+    entries.push(e)
+  }
+  let head_sig = parse_sig(proto::jget(j, "head_sig").unwrap_or(proto::Json::Null), "head_sig")?
+  let reg = PluginRegistry::{ schema: REGISTRY_SCHEMA, workspace, epoch, entries, head_sig }
+  if canonical_json(reg) != text {
+    return Err("the registry is not in its canonical form")
+  }
+  Ok(reg)
+}
+
+// ---- settling two copies ----
+
+pub enum Merge {
+  /// Both have the same body.
+  Same
+  /// The remote copy wins and replaces the local one.
+  TakeRemote
+  /// The local copy wins (an equal epoch whose body hashes lower).
+  KeepLocal
+  /// The remote copy is older than the local one: a rollback, refused.
+  Rollback
+  /// The remote copy is of another workspace.
+  Foreign
+}
+
+/// How a remote copy settles against the local one, by `(epoch, body_sha256)` alone.
+pub fn merge_registry(local : PluginRegistry, remote : PluginRegistry) -> Merge {
+  if remote.workspace != local.workspace {
+    return Merge::Foreign
+  }
+  if remote.epoch < local.epoch {
+    return Merge::Rollback
+  }
+  if remote.epoch > local.epoch {
+    return Merge::TakeRemote
+  }
+  let l = body_sha256(local)
+  let r = body_sha256(remote)
+  if l == r {
+    Merge::Same
+  } else if str_lt(l, r) {
+    Merge::TakeRemote
+  } else {
+    Merge::KeepLocal
+  }
+}
+
+/// Whether a head `(epoch, body sha256)` beats the local copy (what is worth fetching).
+pub fn head_wins(local : PluginRegistry, epoch : Int64, body_sha : String) -> Bool {
+  epoch > local.epoch || (epoch == local.epoch && str_lt(body_sha256(local), body_sha))
+}
+
+// ---- the workspace's changes (each one epoch on; in safe mode an owner signs the result's head) ----
+
+pub fn find_entry(reg : PluginRegistry, id : String) -> Option[InstalledPlugin] {
+  for e in reg.entries {
+    if e.id == id {
+      return Some(e)
+    }
+  }
+  None
+}
+
+fn next_epoch(reg : PluginRegistry) -> Result[Int64, String] {
+  if reg.epoch >= MAX_EPOCH {
+    Err("the registry is at its last epoch")
+  } else {
+    Ok(reg.epoch + 1L)
+  }
+}
+
+fn with_entries(reg : PluginRegistry, epoch : Int64, entries : Array[InstalledPlugin]) -> PluginRegistry {
+  PluginRegistry::{ schema: reg.schema, workspace: reg.workspace, epoch, entries: sorted_entries(entries), head_sig: None }
+}
+
+/// Installs or upgrades `entry` (by id), enabled, as of the next epoch (unsigned: `sign_registry_head` signs it).
+pub fn install_entry(reg : PluginRegistry, entry : InstalledPlugin) -> Result[PluginRegistry, String] {
+  let epoch = next_epoch(reg)?
+  let out : Array[InstalledPlugin] = []
+  for e in reg.entries {
+    if e.id != entry.id {
+      out.push(e)
+    }
+  }
+  if out.length() >= MAX_PLUGINS {
+    return Err("a workspace holds at most 128 plugins")
+  }
+  out.push(InstalledPlugin::{ ..entry, enabled: true, installed_epoch: epoch })
+  Ok(with_entries(reg, epoch, out))
+}
+
+pub fn uninstall(reg : PluginRegistry, id : String) -> Result[PluginRegistry, String] {
+  let out : Array[InstalledPlugin] = []
+  for e in reg.entries {
+    if e.id != id {
+      out.push(e)
+    }
+  }
+  if out.length() == reg.entries.length() {
+    return Err("no plugin " + id + " is installed")
+  }
+  Ok(with_entries(reg, next_epoch(reg)?, out))
+}
+
+/// Enables or disables a plugin for the workspace (a station's own quarantine is `local.pion`'s, untouched here).
+pub fn set_enabled(reg : PluginRegistry, id : String, on : Bool) -> Result[PluginRegistry, String] {
+  let epoch = next_epoch(reg)?
+  let out : Array[InstalledPlugin] = []
+  let mut found = false
+  for e in reg.entries {
+    if e.id == id {
+      found = true
+      out.push(InstalledPlugin::{ ..e, enabled: on })
+    } else {
+      out.push(e)
+    }
+  }
+  if !found {
+    return Err("no plugin " + id + " is installed")
+  }
+  Ok(with_entries(reg, epoch, out))
+}
+
+/// The modules a registry names, each once, with its size.
+pub fn referenced_blobs(reg : PluginRegistry) -> Array[(String, Int64)] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[(String, Int64)] = []
+  for e in reg.entries {
+    if !seen.contains(e.wasm_sha256) {
+      seen.set(e.wasm_sha256, true)
+      out.push((e.wasm_sha256, e.wasm_size))
+    }
+  }
+  out
+}

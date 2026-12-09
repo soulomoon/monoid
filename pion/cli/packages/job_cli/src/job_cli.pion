@@ -1,0 +1,466 @@
+///| `stillfail-job`: what a still.fail job runs by name (its `jobs/bin` is on the job's PATH), on every platform.
+///| `stillfail-job notify <words>` (or the words on stdin) tells the agent that started the job;
+///| `stillfail-job screen <command>...` runs the command with the machine's screen, one task's at a time (asking for it
+///| again each second while another has it, `/jobs/screen`, station `jobs.ts` `screenEndpoint`), and gives it back when
+///| the command ends or this process is told to stop; `stillfail-job show <command>...` waits as `screen` does, then
+///| gives the screen back at once and runs the command holding nothing. A job of a station from before the screen (no
+///| `STILLFAIL_JOB_SCREEN`) runs the command as it is; one whose station has not answered for a minute runs it, said.
+import "os"
+import "proc"
+import "http"
+
+pub let USAGE : String = "usage: stillfail-job notify <words> | stillfail-job screen <command>... | stillfail-job show <command>..."
+
+/// How many unanswered asks in a row (one a second) before the command runs without the screen.
+pub let UNHEARD_MOST : Int = 60
+
+/// How long a command told to stop with this process has to end before its tree is ended.
+let STOP_GRACE_MS : Int = 2000
+
+/// How long a command's tree has, asked to end (POSIX SIGTERM), before it is killed.
+let KILL_AFTER_MS : Int = 1000
+
+/// An `http://host[:port]/path` the station gave: host, port, path.
+pub struct Endpoint {
+  pub host : String
+  pub port : Int
+  pub path : String
+}
+
+/// The station's endpoint in `url`: plain `http://` on loopback only ever (the station's agents door), no control
+/// characters or whitespace (they would end up in the request line).
+pub fn parse_endpoint(url : String) -> Result[Endpoint, String] {
+  let scheme = "http://"
+  if !url.starts_with(scheme) {
+    return Err("not an http:// URL")
+  }
+  let mut i = 0
+  while i < url.length() {
+    let c = url.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return Err("a control character or space in the URL")
+    }
+    i = i + 1
+  }
+  let rest = url.slice(scheme.length(), url.length())
+  let slash = rest.index_of("/")
+  let authority = if slash >= 0 { rest.slice(0, slash) } else { rest }
+  let path = if slash >= 0 { rest.slice(slash, rest.length()) } else { "/" }
+  if authority.contains("@") || authority.starts_with("[") {
+    return Err("an unsupported host")
+  }
+  let colon = authority.index_of(":")
+  let host = if colon >= 0 { authority.slice(0, colon) } else { authority }
+  if host.length() == 0 {
+    return Err("no host")
+  }
+  let mut port = 80
+  if colon >= 0 {
+    let digits = authority.slice(colon + 1, authority.length())
+    if digits.length() == 0 || digits.length() > 5 {
+      return Err("a bad port")
+    }
+    port = 0
+    let mut k = 0
+    while k < digits.length() {
+      let d = digits.code_unit_at(k)
+      if d < 48 || d > 57 {
+        return Err("a bad port")
+      }
+      port = port * 10 + (d - 48)
+      k = k + 1
+    }
+    if port == 0 || port > 65535 {
+      return Err("a bad port")
+    }
+  }
+  Ok(Endpoint::{ host: host, port: port, path: path })
+}
+
+/// The request `stillfail-job` sends: one POST, closed after the answer.
+pub fn post_request(at : Endpoint, token : String, content_type : String, body : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("POST " + at.path + " HTTP/1.1\r\n")
+  sb.write_string("Host: " + at.host + ":" + at.port.to_string() + "\r\n")
+  sb.write_string("Authorization: Bearer " + token + "\r\n")
+  if content_type.length() > 0 {
+    sb.write_string("Content-Type: " + content_type + "\r\n")
+  }
+  sb.write_string("Content-Length: " + body.length().to_string() + "\r\n")
+  sb.write_string("Connection: close\r\n\r\n")
+  sb.write_string(body)
+  sb.to_string()
+}
+
+/// POSTs `body` to `at`: the station's answer (any status), or why there was none.
+fn post(w : World, at : Endpoint, token : String, content_type : String, body : String) -> Result[http::HttpResponse, String] {
+  let fd = tcp_connect(w, at.host, at.port)
+  if fd < 0 {
+    return Err("could not connect to " + at.host + ":" + at.port.to_string())
+  }
+  let req = post_request(at, token, content_type, body)
+  if tcp_write(w, fd, req) != req.length() {
+    tcp_close(w, fd)
+    return Err("could not send the request")
+  }
+  let resp = http::read_http_response(w, fd)
+  tcp_close(w, fd)
+  resp
+}
+
+/// A token or header value as sent: anything that would split the request line or a header is refused.
+fn header_safe(v : String) -> Bool {
+  let mut i = 0
+  while i < v.length() {
+    let c = v.code_unit_at(i)
+    if c < 32 || c == 127 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn env_or_empty(w : World, key : String) -> String {
+  match env_get(w, key) {
+    Some(v) => v
+    None => ""
+  }
+}
+
+/// `notify`: the words (joined by one space), or stdin's bytes as they are.
+fn notify(w : World, words : Array[String]) -> Int {
+  let text = if words.length() > 0 {
+    words.join(" ")
+  } else {
+    match os::stdin_read_all_bytes(w) {
+      Ok(b) => b.to_string()
+      Err(e) => {
+        io_eprintln(w, "stillfail-job notify: could not read stdin: " + e)
+        return 1
+      }
+    }
+  }
+  let url = env_or_empty(w, "STILLFAIL_JOB_NOTIFY")
+  let at = match parse_endpoint(url) {
+    Ok(a) => a
+    Err(e) => {
+      io_eprintln(w, "stillfail-job notify: STILLFAIL_JOB_NOTIFY is not the station's (" + e + "); run it inside a still.fail job")
+      return 1
+    }
+  }
+  let token = env_or_empty(w, "STILLFAIL_JOB_TOKEN")
+  if !header_safe(token) {
+    io_eprintln(w, "stillfail-job notify: STILLFAIL_JOB_TOKEN holds a control character")
+    return 1
+  }
+  match post(w, at, token, "text/plain; charset=utf-8", text) {
+    Ok(resp) =>
+    if resp.status >= 200 && resp.status < 300 {
+      0
+    } else {
+      io_eprintln(w, "stillfail-job notify: the station answered " + resp.status.to_string() + ": " + resp.body)
+      1
+    }
+    Err(e) => {
+      io_eprintln(w, "stillfail-job notify: " + e)
+      1
+    }
+  }
+}
+
+/// What the station said of the screen: `"yours"`, `"waiting"` (with who has it, maybe), an `"error"`, or nothing
+/// it could be read as (the station not answering: restarting, or gone).
+pub enum Said {
+  Yours
+  Waiting(String)
+  Refused(String)
+  Unheard
+}
+
+/// The `who` of a waiting answer (`"who":"..."`), as the shell script's `sed` took it: up to the next quote.
+pub fn who_of(body : String) -> String {
+  let key = "\"who\":\""
+  let at = body.index_of(key)
+  if at < 0 {
+    return ""
+  }
+  let from = at + key.length()
+  let rest = body.slice(from, body.length())
+  let end = rest.index_of("\"")
+  if end < 0 {
+    ""
+  } else {
+    rest.slice(0, end)
+  }
+}
+
+/// An answer to `take`, read as the shell script read it: by the words it holds, in this order.
+pub fn said_of(body : String) -> Said {
+  if body.contains("\"yours\"") {
+    Said::Yours
+  } else if body.contains("\"waiting\"") {
+    Said::Waiting(who_of(body))
+  } else if body.contains("\"error\"") {
+    Said::Refused(body)
+  } else {
+    Said::Unheard
+  }
+}
+
+/// Asks the station for (`take`) or gives back (`give`) the screen for process `pid`: its answer's body, or "" when
+/// it did not answer.
+fn ask(w : World, at : Endpoint, token : String, how : String, pid : Int) -> String {
+  match post(w, at, token, "", how + " " + pid.to_string()) {
+    Ok(resp) => resp.body
+    Err(_) => ""
+  }
+}
+
+/// The exit code a command's end is passed on as: its own, or 128 + the signal that ended it.
+pub fn code_of(st : proc::ExitStatus) -> Int {
+  match st {
+    proc::ExitStatus::Exited(n) => n
+    proc::ExitStatus::Signaled(s) => os::exit_code_for_signal(s)
+  }
+}
+
+/// Splits `s` at `;`, leaving out empty parts and the quotes around one (`"C:\Program Files\x"`).
+fn semi_parts(s : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in s.split(";") {
+    let p = if part.length() >= 2 && part.starts_with("\"") && part.ends_with("\"") {
+      part.slice(1, part.length() - 1)
+    } else {
+      part
+    }
+    if p.length() > 0 {
+      out.push(p)
+    }
+  }
+  out
+}
+
+/// The program Windows runs for `prog` as cmd and the shells find it: a name with no extension is looked for with
+/// each of PATHEXT's (`.COM;.EXE;.BAT;.CMD` when unset) where it is (a path) or in each PATH directory, never as the
+/// bare name: npm's and pnpm's directories hold both a POSIX `npm` script, which CreateProcess cannot run, and the
+/// `npm.cmd` meant for Windows. `prog` as it is when it has an extension or nothing is found (std/proc then looks as
+/// it does).
+pub fn win_program(prog : String, path_env : String, pathext_env : String, is_file : (String) -> Bool) -> String {
+  // (the last `\`, `/` or `:`: where the name begins)
+  let mut last_sep = -1
+  let mut i = 0
+  while i < prog.length() {
+    let c = prog.code_unit_at(i)
+    if c == 92 || c == 47 || c == 58 {
+      last_sep = i
+    }
+    i = i + 1
+  }
+  let name = prog.slice(last_sep + 1, prog.length())
+  if name.length() == 0 || name.contains(".") {
+    return prog
+  }
+  let exts = semi_parts(if pathext_env.length() > 0 { pathext_env } else { ".COM;.EXE;.BAT;.CMD" })
+  if last_sep >= 0 {
+    for ext in exts {
+      if is_file(prog + ext) {
+        return prog + ext
+      }
+    }
+    return prog
+  }
+  for dir in semi_parts(path_env) {
+    let base = if dir.ends_with("\\") || dir.ends_with("/") { dir + prog } else { dir + "\\" + prog }
+    for ext in exts {
+      if is_file(base + ext) {
+        return base + ext
+      }
+    }
+  }
+  prog
+}
+
+/// Runs `cmd` on this process's own stdio to its end, supervised (`supervise`): its code, 128 + the signal this
+/// process was told to stop by, or 127 when it could not be started.
+fn run_supervised(w : World, cmd : Array[String]) -> Int {
+  let argv = cmd.copy()
+  if os::is_windows() {
+    argv[0] = win_program(cmd[0], env_or_empty(w, "PATH"), env_or_empty(w, "PATHEXT"), fn(p : String) -> Bool {
+      fs_exists(w, p) && !fs_is_dir(w, p)
+    })
+  }
+  match proc::child_spawn_inherit(w, argv, proc::spawn_options()) {
+    Ok(child) => supervise(w, child)
+    Err(e) => {
+      io_eprintln(w, "stillfail-job: " + cmd[0] + ": " + e)
+      127
+    }
+  }
+}
+
+/// `screen` / `show`: waits for the screen, then runs `cmd` (see the file's head).
+fn with_screen(w : World, how : String, cmd : Array[String]) -> Int {
+  if cmd.length() == 0 {
+    io_eprintln(w, "usage: stillfail-job " + how + " <command>...")
+    return 2
+  }
+  // (told to stop while waiting or running: the command ended and the screen given back before this process ends)
+  match os::install_terminate_handler(w) {
+    Ok(_) => ()
+    Err(e) => io_eprintln(w, "stillfail-job " + how + ": " + e)
+  }
+  let url = env_or_empty(w, "STILLFAIL_JOB_SCREEN")
+  if url.length() == 0 {
+    return run_supervised(w, cmd)
+  }
+  let token = env_or_empty(w, "STILLFAIL_JOB_TOKEN")
+  let at = match parse_endpoint(url) {
+    Ok(a) if header_safe(token) => a
+    Ok(_) => {
+      io_eprintln(w, "stillfail-job " + how + ": STILLFAIL_JOB_TOKEN holds a control character")
+      return 1
+    }
+    Err(e) => {
+      io_eprintln(w, "stillfail-job " + how + ": STILLFAIL_JOB_SCREEN is not the station's (" + e + ")")
+      return 1
+    }
+  }
+  let pid = os::pid(w)
+  let mut told = false
+  let mut was = ""
+  let mut unheard = 0
+  while true {
+    match said_of(ask(w, at, token, "take", pid)) {
+      Said::Yours => break
+      Said::Waiting(who) => {
+        unheard = 0
+        // (who has it: said once, and again when it is someone else)
+        if !told || who != was {
+          let holder = if who.length() > 0 { who } else { "another task has it" }
+          io_eprintln(w, "stillfail-job " + how + ": waiting for the screen (" + holder + ")")
+        }
+        told = true
+        was = who
+      }
+      Said::Refused(body) => {
+        io_eprintln(w, "stillfail-job screen: " + body)
+        return 1
+      }
+      Said::Unheard => {
+        unheard = unheard + 1
+        if unheard >= UNHEARD_MOST {
+          io_eprintln(w, "stillfail-job screen: the station has not answered for a minute; running it without waiting for the screen")
+          break
+        }
+      }
+    }
+    let sig = os::wait_terminated(w, 1000)
+    if sig != 0 {
+      // (stopped before it had the screen: nothing of ours to give back but a place in the queue)
+      let _ = ask(w, at, token, "give", pid)
+      return os::exit_code_for_signal(sig)
+    }
+  }
+  // (show: the screen free, the window put up holding nothing)
+  if how == "show" {
+    let _ = ask(w, at, token, "give", pid)
+    return run_supervised(w, cmd)
+  }
+  let code = run_supervised(w, cmd)
+  let _ = ask(w, at, token, "give", pid)
+  code
+}
+
+fn still_running(w : World, child : proc::Child) -> Bool {
+  match proc::child_try_wait(w, child) {
+    Ok(None) => true
+    _ => false
+  }
+}
+
+/// Whether `child` ended within `ms`, looked at every 20 ms.
+fn ended_within(w : World, child : proc::Child, ms : Int) -> Bool {
+  let mut waited = 0
+  while still_running(w, child) {
+    if waited >= ms {
+      return false
+    }
+    sleep_ms(w, 20)
+    waited = waited + 20
+  }
+  true
+}
+
+/// Waits for `child` to end, or for this process to be told to stop: then the child has STOP_GRACE_MS to end (on a
+/// terminal, a process group or Windows' console it was told too) before its tree is asked to end, and KILL_AFTER_MS
+/// more before it is killed. The child's code, or 128 + the signal this process was told to stop by.
+fn supervise(w : World, child : proc::Child) -> Int {
+  while true {
+    match proc::child_try_wait(w, child) {
+      Ok(Some(st)) => {
+        proc::child_close(w, child)
+        return code_of(st)
+      }
+      Ok(None) => ()
+      Err(_) => break
+    }
+    let sig = os::wait_terminated(w, 20)
+    if sig != 0 {
+      let _ = ended_within(w, child, STOP_GRACE_MS)
+      if still_running(w, child) {
+        let _ = proc::child_terminate_tree(w, child)
+        // (one that will not end when asked is ended: the screen is given back in any case)
+        if !ended_within(w, child, KILL_AFTER_MS) {
+          let _ = proc::child_kill_tree(w, child)
+        }
+      }
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+      return os::exit_code_for_signal(sig)
+    }
+  }
+  let code = match proc::child_wait(w, child) {
+    Ok(st) => code_of(st)
+    Err(_) => 1
+  }
+  proc::child_close(w, child)
+  code
+}
+
+/// Restores what the Windows Git Bash trampoline (`jobs/bin/stillfail-job`) set for this process alone: it turns off
+/// MSYS2's argument conversion so `/tmp/x` reaches here as typed, and keeps the caller's own setting in
+/// `STILLFAIL_JOB_MSYS2_ARG_CONV_EXCL`, which the commands `screen` and `show` run get back.
+pub fn restore_msys_env(w : World) -> Unit {
+  match env_get(w, "STILLFAIL_JOB_MSYS2_ARG_CONV_EXCL") {
+    Some(v) => {
+      if v.length() > 0 {
+        let _ = os::env_set(w, "MSYS2_ARG_CONV_EXCL", v)
+      } else {
+        let _ = os::env_unset(w, "MSYS2_ARG_CONV_EXCL")
+      }
+      let _ = os::env_unset(w, "STILLFAIL_JOB_MSYS2_ARG_CONV_EXCL")
+    }
+    None => ()
+  }
+}
+
+/// `stillfail-job <args>` (`args` without the program's name): its exit code.
+pub fn run(w : World, args : Array[String]) -> Int {
+  restore_msys_env(w)
+  let sub = if args.length() > 0 { args[0] } else { "" }
+  let rest : Array[String] = []
+  let mut i = 1
+  while i < args.length() {
+    rest.push(args[i])
+    i = i + 1
+  }
+  if sub == "notify" {
+    notify(w, rest)
+  } else if sub == "screen" || sub == "show" {
+    with_screen(w, sub, rest)
+  } else {
+    io_eprintln(w, USAGE)
+    2
+  }
+}

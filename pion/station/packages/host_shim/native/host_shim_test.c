@@ -7,6 +7,7 @@
 #endif
 
 #include "station_host.h"
+#include "job_memory_fence.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -553,7 +554,65 @@ static void test_side_lane(void) {
     stub_wait_all_workers_done();
 }
 
+// The same cases as the Node station's runner (station/native/runner/src/job_memory.rs tests): both engines fence a
+// job alike.
+static void test_job_memory_limit(void) {
+    const uint64_t MIB = (uint64_t)1 << 20, GIB = (uint64_t)1 << 30;
+    char buf[32];
+    assert(sf_job_memory_limit(64 * GIB, NULL) == 48 * GIB);
+    assert(sf_job_memory_limit(32 * GIB, NULL) == 24 * GIB);
+    assert(sf_job_memory_limit(16 * GIB, NULL) == 12 * GIB);
+    assert(sf_job_memory_limit(8 * GIB, NULL) == 4 * GIB);
+    assert(sf_job_memory_limit(6 * GIB, NULL) == 2 * GIB);
+    assert(sf_job_memory_limit(4 * GIB, NULL) == GIB);
+    assert(sf_job_memory_limit(3 * GIB, NULL) == GIB);
+    assert(sf_job_memory_limit(2 * GIB, NULL) == GIB);
+    assert(sf_job_memory_limit(1536 * MIB, NULL) == 768 * MIB);
+    assert(sf_job_memory_limit(512 * MIB, NULL) == 512 * MIB);
+    assert(sf_job_memory_limit(0, NULL) == 0);
+    assert(sf_job_memory_limit(0, "123") == 0);
+    assert(sf_job_memory_limit(16 * GIB, "0") == 0);
+    assert(sf_job_memory_limit(16 * GIB, " 0 ") == 0);
+    assert(sf_job_memory_limit(16 * GIB, "1073741824") == GIB);
+    assert(sf_job_memory_limit(16 * GIB, "+1073741824") == GIB);
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(14 * GIB));
+    assert(sf_job_memory_limit(16 * GIB, buf) == 14 * GIB);
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(64 * GIB));
+    assert(sf_job_memory_limit(16 * GIB, buf) == 15 * GIB);
+    assert(sf_job_memory_limit(16 * GIB, "18446744073709551615") == 15 * GIB);
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(4 * GIB));
+    assert(sf_job_memory_limit(GIB, buf) == 512 * MIB);
+    const char *not_numbers[] = { "", "  ", "-1", "1.5", "12GiB", "18446744073709551616", "0x10", "+", "?" };
+    for (size_t i = 0; i < sizeof(not_numbers) / sizeof(*not_numbers); i++)
+        assert(sf_job_memory_limit(16 * GIB, not_numbers[i]) == 12 * GIB);
+    // Never less for more asked: a small machine's default stands above its memory less 1 GiB.
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(2 * GIB));
+    assert(sf_job_memory_limit(1536 * MIB, buf) == 768 * MIB);
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(600 * MIB));
+    assert(sf_job_memory_limit(1536 * MIB, buf) == 600 * MIB);
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(4 * GIB));
+    assert(sf_job_memory_limit(2 * GIB, buf) == GIB);
+
+    // The variable as a child's environment block has it (station_sys.c's `sts_proc_spawn` with an explicit env).
+    char out[SF_JOB_MEMORY_ENV_CAP];
+    assert(sf_job_memory_env_in(L"PATH=C:\\bin\0" L"STILLFAIL_JOB_MEMORY_LIMIT_BYTES=0\0", out) != NULL);
+    assert(strcmp(out, "0") == 0);
+    assert(sf_job_memory_limit(16 * GIB, sf_job_memory_env_in(L"STILLFAIL_JOB_MEMORY_LIMIT_BYTES=0\0", out)) == 0);
+    assert(sf_job_memory_limit(16 * GIB, sf_job_memory_env_in(L"=C:=C:\\\0Stillfail_Job_Memory_Limit_Bytes=1073741824\0", out)) == GIB);
+    // Not there, or only a longer or shorter name: the default.
+    assert(sf_job_memory_env_in(L"PATH=x\0", out) == NULL);
+    assert(sf_job_memory_env_in(L"STILLFAIL_JOB_MEMORY_LIMIT_BYTES_X=0\0STILLFAIL_JOB_MEMORY_LIMIT=0\0", out) == NULL);
+    assert(sf_job_memory_env_in(L"\0", out) == NULL);
+    assert(sf_job_memory_env_in(NULL, out) == NULL);
+    assert(sf_job_memory_limit(16 * GIB, sf_job_memory_env_in(L"PATH=x\0", out)) == 12 * GIB);
+    // What is not ASCII, or too long, is no number.
+    assert(sf_job_memory_limit(16 * GIB, sf_job_memory_env_in(L"STILLFAIL_JOB_MEMORY_LIMIT_BYTES=\x4e00\0", out)) == 12 * GIB);
+    assert(sf_job_memory_limit(16 * GIB, sf_job_memory_env_in(
+        L"STILLFAIL_JOB_MEMORY_LIMIT_BYTES=0000000000000000000000000000000000000000000000000000000000000001\0", out)) == 12 * GIB);
+}
+
 int main(void) {
+    test_job_memory_limit();
     test_stdin_backpressure_strict_cap();
     test_sth_stop_preserves_stdin_and_eof();
     test_sth_stop_wakes_indefinite_wait_on_empty_queue();

@@ -432,6 +432,17 @@ export class Accounts {
     return kept ?? (!row.profilePinned && row.profiles && row.profiles.length > 0 ? row.profiles : null);
   }
 
+  /// Closed-catalog runtimes (Antigravity ACP) strictly resolve models against each account's live availableModels;
+  /// skipping accounts whose last ok check already omits the model avoids routing sessions into doomed opens (e.g.
+  /// Google Vertex AI omitting Claude models) while preserving unlisted custom-model failover on open-catalog runtimes
+  /// like Codex.
+  private liveCheckOmitsModel(p: Profile, runtime: RuntimeKind, model: string | null | undefined): boolean {
+    if (runtime !== "agy" || !model) return false;
+    const chk = this.health(p.id).check;
+    if (chk?.state !== "ok" || !Array.isArray(chk.models) || chk.models.length === 0) return false;
+    return !runs({ ...p, models: chk.models }, model);
+  }
+
   /// The profiles session `row` could go on on other than its own, left to the station: those of its runtime allowed in
   /// its workspace (and in its chosen set, when kept to several) that run its model, or, when none does, all of them (as
   /// `runOn` and `spend`). Kept to one: none.
@@ -440,7 +451,7 @@ export class Accounts {
     if (!runtime || row.profilePinned) return [];
     const workspaceAll = this.deps.config().profiles.filter((p) => p.runtimes.includes(runtime) && this.allows(row.key, p));
     const [all] = this.poolFor(row, workspaceAll);
-    return all.filter((p) => p.id !== row.profile && fitsModel(all, p, row.model));
+    return all.filter((p) => p.id !== row.profile && fitsModel(all, p, row.model) && !this.liveCheckOmitsModel(p, runtime, row.model));
   }
 
   /// When the model group of `model` (null: profile `id`'s default) ran into its allowance on `id`'s account, while it
@@ -657,7 +668,7 @@ export class Accounts {
       }
       return withSpelling(current);
     }
-    const fits = (p: Profile) => fitsModel(candidates, p, row.model);
+    const fits = (p: Profile) => fitsModel(candidates, p, row.model) && !this.liveCheckOmitsModel(p, runtime, row.model);
     if (!candidates.some(fits)) {
       const moved = elsewhere(keptProfiles);
       if (moved) return moved;
@@ -715,7 +726,14 @@ export class Accounts {
             keptProfiles === null &&
             model !== null &&
             config.profiles.some(
-              (p) => !p.runtimes.includes(runtime) && billedPerUse(p) && apiKeyPriority(p) < curPrio && runs(p, model) && this.allows(key, p) && this.can(p.id, model),
+              (p) =>
+                !p.runtimes.includes(runtime) &&
+                billedPerUse(p) &&
+                apiKeyPriority(p) < curPrio &&
+                runs(p, model) &&
+                p.runtimes.some((r) => r !== runtime && !config.disabledRuntimes.includes(r) && !this.liveCheckOmitsModel(p, r, model)) &&
+                this.allows(key, p) &&
+                this.can(p.id, model),
             );
           const allowHigherKey = hasHigherElsewhere && (row.runtimeSessionId === null || this.cheapToLeave(key));
           const moved = elsewhere(keptProfiles, true, true, allowHigherKey ? curPrio : undefined);
@@ -795,7 +813,7 @@ export class Accounts {
       const active = this.activeMap(key);
       const others = candidates.filter((p) => {
         if (p.id === row.profile) return false;
-        if (!fitsModel(candidates, p, row.model)) return false;
+        if (!fitsModel(candidates, p, row.model) || this.liveCheckOmitsModel(p, runtime, row.model)) return false;
         if (!this.can(p.id, row.model) || quotaUnavailable(this.healthOf(p.id)) || this.toolsOutOf(p.id, runtime)) return false;
         if (current && !billedPerUse(current) && billedPerUse(p)) return false;
         const cap = billedPerUse(p) ? undefined : this.accountMaxSessions(p.id);
@@ -887,7 +905,7 @@ export class Accounts {
     // enabled), all of its runtime's.
     const workspaceAll = config.profiles.filter((p) => p.runtimes.includes(runtime) && this.allows(key, p));
     const [all, keptProfiles] = this.poolFor(row, workspaceAll);
-    const candidates = all.filter((p) => p.id !== left && fitsModel(all, p, row.model) && this.can(p.id, row.model) && !this.toolsOutOf(p.id, runtime));
+    const candidates = all.filter((p) => p.id !== left && fitsModel(all, p, row.model) && !this.liveCheckOmitsModel(p, runtime, row.model) && this.can(p.id, row.model) && !this.toolsOutOf(p.id, runtime));
     const active = this.activeMap(key);
     const activeOf = (p: Profile) => active.get(this.accountKey(p.id)) ?? 0;
     const capOf = (p: Profile) => (billedPerUse(p) ? undefined : this.accountMaxSessions(p.id));
@@ -961,6 +979,7 @@ export class Accounts {
       (p) =>
         !excluded.has(p.id) &&
         fitsModel(all, p, row.model) &&
+        !this.liveCheckOmitsModel(p, runtime, row.model) &&
         !this.isModelUnsupported(p.id, row.model) &&
         this.can(p.id, row.model) &&
         !this.toolsOutOf(p.id, runtime),
@@ -1046,6 +1065,7 @@ export class Accounts {
       (p) =>
         p.id !== left &&
         fitsModel(all, p, row.model) &&
+        !this.liveCheckOmitsModel(p, kind, row.model) &&
         this.can(p.id, row.model) &&
         !this.toolsOutOf(p.id, kind) &&
         (!paid || !billedPerUse(p)) &&
@@ -1088,9 +1108,12 @@ export class Accounts {
     const config = this.deps.config();
     // (what the config says first, the workspace's allowance and the sessions' counts, which read the store, after: asked
     // before each turn, this reads nothing where no profile of another runtime runs the model)
-    // (the runtime it would run there: another that runs the model, one whose processes there kept missing the station's
-    // tools passed over, FB-66)
-    const targetOf = (p: Profile) => p.runtimes.find((r) => r !== runtime && !this.toolsOutOf(p.id, r));
+    // (the runtime it would run there: another enabled runtime that runs the model, one whose processes there kept
+    // missing the station's tools passed over, FB-66)
+    const targetOf = (p: Profile) =>
+      p.runtimes.find(
+        (r) => r !== runtime && !config.disabledRuntimes.includes(r) && !this.toolsOutOf(p.id, r) && !this.liveCheckOmitsModel(p, r, model),
+      );
     const tierOk = (p: Profile) => !onlyPaid || !billedPerUse(p) || (maxApiPriority !== undefined && apiKeyPriority(p) < maxApiPriority);
     const matching = config.profiles.filter(
       (p) => !p.runtimes.includes(runtime) && !excludeProfiles?.has(p.id) && tierOk(p) && runs(p, model) && targetOf(p) !== undefined && this.allows(key, p) && this.can(p.id, model),
@@ -1132,19 +1155,43 @@ export class Accounts {
     const config = this.deps.config();
     const workspaceAll = config.profiles.filter((p) => p.runtimes.includes(runtime) && this.allows(row.key, p));
     if (this.poolFor(row, workspaceAll)[1] !== null) return [];
-    return config.profiles.filter((p) => !p.runtimes.includes(runtime) && this.allows(row.key, p) && runs(p, row.model!));
+    return config.profiles.filter(
+      (p) =>
+        !p.runtimes.includes(runtime) &&
+        p.runtimes.some((r) => r !== runtime && !config.disabledRuntimes.includes(r) && !this.liveCheckOmitsModel(p, r, row.model)) &&
+        this.allows(row.key, p) &&
+        runs(p, row.model!),
+    );
   }
 
   /// When session `key`, which ran into its allowance (or its model into its own limit), is expected to run again: when
   /// its own profile is (`refillOf`), or, left to the station, the first of those it could go on on, another runtime's
-  /// too (`runOn` moves it there as it wakes): one that can run it now at once, one that cannot sign in never.
+  /// too (`runOn` moves it there as it wakes): one that can actually run it now (not tools-out, disabled, or at its
+  /// session cap) at once, one that cannot sign in never.
   refillsAt(key: string): number {
     const row = this.deps.store.getSession(key);
     const now = this.deps.clock.currentTimeMillisUnsafe();
     if (!row) return now + SPENT_FOR_MS;
     const own = this.refillOf(row.profile, row.model, this.deps.store.lastTurn(key)?.endedAt ?? now);
-    const others = [...this.others(row), ...this.acrossOthers(row)].filter((p) => signsIn(this.healthOf(p.id)));
-    return Math.min(own, ...others.map((p) => (this.can(p.id, row.model) ? now : this.refillOf(p.id, row.model, now))));
+    const config = this.deps.config();
+    const runtime = runtimeNamed(row.runtime);
+    const same = this.others(row).filter((p) => signsIn(this.healthOf(p.id)));
+    const across = this.acrossOthers(row).filter((p) => signsIn(this.healthOf(p.id)));
+    const active = same.length > 0 || across.length > 0 ? this.activeMap(key) : null;
+    const capped = (p: Profile) =>
+      active !== null && !billedPerUse(p) && isSessionCapped(p, this.accountMaxSessions(p.id), active.get(this.accountKey(p.id)) ?? 0);
+    const sameCanNow = (p: Profile) =>
+      runtime !== null && !config.disabledRuntimes.includes(runtime) && this.can(p.id, row.model) && !this.toolsOutOf(p.id, runtime) && !capped(p);
+    const acrossCanNow = (p: Profile) =>
+      runtime !== null &&
+      this.can(p.id, row.model) &&
+      p.runtimes.some((r) => r !== runtime && !config.disabledRuntimes.includes(r) && !this.toolsOutOf(p.id, r) && !this.liveCheckOmitsModel(p, r, row.model)) &&
+      !capped(p);
+    return Math.min(
+      own,
+      ...same.map((p) => (sameCanNow(p) ? now : this.refillOf(p.id, row.model, now))),
+      ...across.map((p) => (acrossCanNow(p) ? now : this.refillOf(p.id, row.model, now))),
+    );
   }
 
   /// When profile `id`, unable to run `model` now, is expected to: the last refill of its used-up windows, or, none
@@ -1155,8 +1202,10 @@ export class Accounts {
     const full = overageCredits(quota) ? [] : windowsOf(quota).filter((w) => Number(w.usedPercent) >= 100 && typeof w.resetsAt === "number" && w.resetsAt > now);
     if (full.length > 0) return Math.max(...full.map((w) => w.resetsAt as number));
     const creditAt = this.creditSpent.get(this.accountKey(id));
-    if (creditAt !== undefined) return creditAt + CREDIT_COOLDOWN_MS;
-    return (this.spent.get(this.accountKey(id)) ?? this.scopeSpentAt(id, model) ?? this.modelSpentAt(id, model) ?? since) + SPENT_FOR_MS;
+    if (creditAt !== undefined && creditAt + CREDIT_COOLDOWN_MS > now) return creditAt + CREDIT_COOLDOWN_MS;
+    const spentAt = this.spent.get(this.accountKey(id)) ?? this.scopeSpentAt(id, model) ?? this.modelSpentAt(id, model);
+    if (spentAt !== undefined && spentAt + SPENT_FOR_MS > now) return spentAt + SPENT_FOR_MS;
+    return since + SPENT_FOR_MS;
   }
 
   /// Whether session `row`, waiting for an allowance, could go on once profile `id`'s is reset: on its own account, or,

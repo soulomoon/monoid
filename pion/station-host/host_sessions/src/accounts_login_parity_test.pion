@@ -1,0 +1,351 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "station_sys"
+
+// Parity tests for `station/test/accounts-login.test.ts`:
+// - ANSI CSI stripping, device code parsing (`XXXX-YYYY` / `XXXX-YYYYYY`), device URL & Claude authorize URL extraction
+// - `claude_code_of`: valid `code#state`, callback URL extraction, `/authorize` rejection, state mismatch refusal
+// - `slugify_profile_id`, `is_scrubbed_login_var`, `tail_utf8_bytes`
+// - `ProfileLogins` state machine: `overview_json` visibility, `submit_code` bad-code refusal preserving state,
+//   `drop_login` workspace isolation vs owner cancel, and `tick` expiry
+
+test "parity(accounts-login): ANSI stripping, device code/URL extraction, claude_code_of, slugify, and env scrubbing" {
+  let raw_dev = "\x1b[32mOpen https://auth.openai.com/codex/device and enter code \x1b[1mABCD-12345\x1b[0m\n"
+  let clean = strip_ansi_csi(raw_dev)
+  debug_assert(!clean.contains("\x1b"), "ANSI CSI stripped")
+  debug_assert(parse_device_code(clean) == Some("ABCD-12345"), "device code parsed")
+  debug_assert(parse_device_code("no code here abcd-1234") == None, "lowercase code ignored")
+  debug_assert(find_device_url(clean, "https://auth.openai.com") == Some("https://auth.openai.com/codex/device"), "device URL extracted")
+  debug_assert(find_device_url("visit https://auth.openai.com/home", "https://auth.openai.com") == None, "non-device URL ignored")
+
+  let auth_line = "\x1b[36mhttps://claude.ai/oauth/authorize?client_id=abc&state=st_xyz_99\x1b[0m"
+  let auth_url = find_claude_auth_url(strip_ansi_csi(auth_line))
+  debug_assert(auth_url == Some("https://claude.ai/oauth/authorize?client_id=abc&state=st_xyz_99"), "claude auth URL extracted")
+  debug_assert(find_claude_auth_url("https://claude.ai/oauth/authorize?") == None, "empty query authorize URL rejected")
+
+  debug_assert(claude_code_of("  mycode#st_xyz_99  ", auth_url) == Ok("mycode#st_xyz_99"), "valid code#state accepted")
+  debug_assert(
+    claude_code_of("https://console.anthropic.com/oauth/code/callback?code=cb123&state=st_xyz_99#frag", auth_url) == Ok("cb123#st_xyz_99"),
+    "callback URL parsed to code#state",
+  )
+  debug_assert(claude_code_of("", auth_url).is_err(), "empty code refused")
+  debug_assert(claude_code_of("onlycode_no_hash", auth_url).is_err(), "missing #state refused")
+  debug_assert(claude_code_of("mycode#wrong_state", auth_url).is_err(), "mismatched state refused")
+  debug_assert(
+    claude_code_of("https://claude.ai/oauth/authorize?code=fake&state=st_xyz_99", auth_url).is_err(),
+    "authorize URL refused as callback",
+  )
+
+  debug_assert(slugify_profile_id("  My Claude! Pro  ", 24) == "my-claude-pro", "slugify normalizes")
+  debug_assert(is_scrubbed_login_var("ANTHROPIC_API_KEY") && is_scrubbed_login_var("OPENAI_API_KEY"), "provider keys scrubbed")
+  debug_assert(!is_scrubbed_login_var("PATH"), "PATH not scrubbed")
+  let utf8_tail = tail_utf8_bytes("中文测试abc", 6)
+  debug_assert(utf8_tail.length() <= 6 && utf8_tail.ends_with("abc"), "UTF-8 safe tail")
+}
+
+test "parity(accounts-login): ProfileLogins submit_code validation, workspace isolation, overview_json, and tick expiry" {
+  let logins = open_profile_logins("/tmp/nonexistent-login-parity")
+  let now = 1800000000000L
+  let child = match station_sys::proc_spawn(1L, station_sys::SpawnOptions::{
+    program: "/bin/sh",
+    args: ["-c", "read line"],
+    env: None,
+    cwd: "/tmp",
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: true,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }) {
+    Ok(ch) => ch
+    Err(e) => panic("proc_spawn failed: " + e)
+  }
+  let p = ProfileLogin::{
+    id: "lg-claude-1",
+    runtime: "claude",
+    service: "",
+    home: "/tmp/nonexistent-login-parity/homes/cc-sub",
+    fresh: true,
+    workspace: "ws-1",
+    state: "needs_code",
+    url: Some("https://claude.ai/oauth/authorize?client_id=c&state=good_state"),
+    user_code: None,
+    error: None,
+    started_at: now,
+    expires_at: now + 60000L,
+    created: None,
+    create_error: None,
+    child: Some(child),
+    event_id: 1L,
+    out_eof: false,
+    err_eof: false,
+    exited: false,
+    exit_code: None,
+    raw_output: "",
+    output: "",
+    opened: "",
+    page: host_connects::LoginPageLife::new(),
+    browser: false,
+    screen: None,
+    kiro: None,
+    agy: None,
+    words: host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() },
+  }
+  logins.pending.set(p.id, p)
+
+  // 1. `overview_json` exposes login to ws-1 owner, hides from read-only viewer and cross-workspace ws-2.
+  let v_w1 = host_mesh::Viewer::{ sub: "u1", email: "o@example.com", name: "O", role: "owner", workspace: "ws-1", home: true, device: "d1", lock_base: None, lock_proof: None }
+  let v_ro = host_mesh::Viewer::{ sub: "u2", email: "v@example.com", name: "V", role: "viewer", workspace: "ws-1", home: true, device: "d2", lock_base: None, lock_proof: None }
+  let v_w2 = host_mesh::Viewer::{ sub: "u3", email: "w2@example.com", name: "W2", role: "owner", workspace: "ws-2", home: false, device: "d3", lock_base: None, lock_proof: None }
+  debug_assert(logins.overview_json(viewer=Some(v_w1)).length() == 1, "ws-1 owner sees active login")
+  debug_assert(logins.overview_json(viewer=Some(v_ro)).length() == 0, "read-only viewer does not see active login")
+  debug_assert(logins.overview_json(viewer=Some(v_w2)).length() == 0, "ws-2 owner does not see ws-1 login")
+
+  // 2. Bad Claude code reaches claude_code_of, is refused 400 with state-mismatch error, and keeps state=needs_code.
+  let (bad_rep, bad_changed) = logins.submit_code("lg-claude-1", "{\"code\":\"wrong#bad_state\"}", workspace=Some("ws-1"))
+  debug_assert(bad_rep.status == 400 && !bad_changed, "mismatched state refused 400 without ending login")
+  debug_assert(bad_rep.body.contains("state") || bad_rep.body.contains("match"), "bad code error must come from claude_code_of, not not_waiting: " + bad_rep.body)
+  debug_assert(p.state == "needs_code", "login stays needs_code after bad code")
+
+  // 3. Cross-workspace submit_code (403/404) and drop_login (404) refused without mutating ws-1 login.
+  let (x_rep, _) = logins.submit_code("lg-claude-1", "{\"code\":\"ok#good_state\"}", workspace=Some("ws-2"))
+  debug_assert(x_rep.status == 403 || x_rep.status == 404, "cross-workspace submit_code refused: " + x_rep.status.to_string())
+  let drop_x = logins.drop_login("lg-claude-1", workspace=Some("ws-2"))
+  debug_assert(drop_x.status == 403 || drop_x.status == 404, "cross-workspace drop_login refused: " + drop_x.status.to_string())
+  debug_assert(logins.pending.contains("lg-claude-1"), "ws-1 login untouched by ws-2")
+
+  // 4. Positive control: valid Claude code `ok#good_state` is accepted (200, changed=true) and transitions to verifying.
+  let (ok_rep, ok_changed) = logins.submit_code("lg-claude-1", "{\"code\":\"ok#good_state\"}", workspace=Some("ws-1"))
+  debug_assert(ok_rep.status == 200 && ok_changed, "valid code#state accepted 200: " + ok_rep.body)
+  debug_assert(p.state == "verifying", "valid code transitions login to verifying")
+  child.close_stdin()
+  let _ = child.kill(station_sys::SIG_KILL, false)
+  logins.pending.remove("lg-claude-1")
+
+  // 5. `tick` past expires_at expires a stuck login cleanly.
+  let p_exp = ProfileLogin::{ ..p, id: "lg-claude-exp", state: "needs_code", child: None, expires_at: now + 60000L, error: None }
+  logins.pending.set(p_exp.id, p_exp)
+  debug_assert(!logins.tick_with(fn(_) { () }, now + 1000L).0, "not expired before expires_at")
+  debug_assert(logins.tick_with(fn(_) { () }, now + 60001L).0, "expired past expires_at")
+  debug_assert(p_exp.state == "failed" && p_exp.error.is_some(), "expired login transitions to failed")
+
+  // 6. Owner `drop_login` on an active login cancels and removes it.
+  let p2 = ProfileLogin::{ ..p_exp, id: "lg-codex-2", runtime: "codex", state: "needs_code", error: None }
+  logins.pending.set(p2.id, p2)
+  let drop_ok = logins.drop_login("lg-codex-2", workspace=Some("ws-1"))
+  debug_assert(drop_ok.status == 200, "owner drop_login succeeds 200")
+  debug_assert(!logins.pending.contains("lg-codex-2"), "dropped login removed from pending map")
+}
+
+test "parity(accounts-login): Kiro .before-sign-in backup, restore on cancel/fail, drop on done, active guard, and fail-closed non-ENOENT" {
+  let root = "/tmp/sf-kiro-backup-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  let home = root + "/homes/k1"
+  let kdata = kiro_data_dir(home)
+  debug_assert(station_sys::mkdir_p(kdata), "mkdir kiro data dir")
+  debug_assert(station_sys::write_file_atomic(kdata + "/data.sqlite3", "orig-db".to_bytes(), mode=384), "write orig db")
+  debug_assert(station_sys::write_file_atomic(kdata + "/data.sqlite3-wal", "orig-wal".to_bytes(), mode=384), "write orig wal")
+  debug_assert(station_sys::write_file_atomic(kdata + "/data.sqlite3-shm", "orig-shm".to_bytes(), mode=384), "write orig shm")
+
+  // 1. Set aside moves db + wal + shm to .before-sign-in.
+  debug_assert(kiro_set_aside(kdata).is_ok(), "kiro_set_aside succeeds")
+  debug_assert(station_sys::lstat_raw(kdata + "/data.sqlite3").is_none(), "orig db moved aside")
+  debug_assert(station_sys::read_file_strict(kdata + "/data.sqlite3.before-sign-in") == Ok("orig-db".to_bytes()), "backup db matches")
+  debug_assert(station_sys::read_file_strict(kdata + "/data.sqlite3-wal.before-sign-in") == Ok("orig-wal".to_bytes()), "backup wal matches")
+
+  // 2. While active sign-in is marked, kiro_restore_if_idle must NOT restore prematurely.
+  kiro_mark_active(kdata)
+  debug_assert(kiro_restore_if_idle(home).is_ok(), "active restore returns Ok no-op")
+  debug_assert(station_sys::lstat_raw(kdata + "/data.sqlite3").is_none(), "active login backup stays set aside")
+  kiro_unmark_active(kdata)
+
+  // 3. Failed/cancelled re-login that wrote partial new DB restores original byte-for-byte.
+  debug_assert(station_sys::write_file_atomic(kdata + "/data.sqlite3", "partial-failed".to_bytes(), mode=384), "write partial")
+  debug_assert(kiro_finish_aside(kdata, false).is_ok(), "kiro_finish_aside(false) restores")
+  debug_assert(station_sys::read_file_strict(kdata + "/data.sqlite3") == Ok("orig-db".to_bytes()), "original db restored")
+  debug_assert(station_sys::read_file_strict(kdata + "/data.sqlite3-wal") == Ok("orig-wal".to_bytes()), "original wal restored")
+  debug_assert(station_sys::lstat_raw(kdata + "/data.sqlite3.before-sign-in").is_none(), "backup moved back")
+
+  // 4. Successful re-login drops .before-sign-in and keeps new DB.
+  debug_assert(kiro_set_aside(kdata).is_ok(), "set aside again")
+  debug_assert(station_sys::write_file_atomic(kdata + "/data.sqlite3", "fresh-db".to_bytes(), mode=384), "write fresh db")
+  debug_assert(kiro_finish_aside(kdata, true).is_ok(), "kiro_finish_aside(true) drops backup")
+  debug_assert(station_sys::read_file_strict(kdata + "/data.sqlite3") == Ok("fresh-db".to_bytes()), "fresh db kept")
+  debug_assert(station_sys::lstat_raw(kdata + "/data.sqlite3.before-sign-in").is_none(), "backup dropped")
+
+  // 5. Stranded backup (station crashed mid-sign-in) is restored by kiro_restore_if_idle.
+  debug_assert(kiro_set_aside(kdata).is_ok(), "simulate stranded backup")
+  debug_assert(kiro_restore_if_idle(home).is_ok(), "idle restore recovers stranded backup")
+  debug_assert(station_sys::read_file_strict(kdata + "/data.sqlite3") == Ok("fresh-db".to_bytes()), "stranded db restored")
+
+  // 6. Fail-closed on non-ENOENT error (EACCES when data dir is unreadable/unsearchable).
+  let denied = root + "/denied-dir"
+  debug_assert(station_sys::mkdir_p(denied), "create denied dir")
+  debug_assert(station_sys::chmod(denied, 0), "chmod 000")
+  if station_sys::geteuid() != 0 {
+    debug_assert(kiro_put_back(denied).is_err(), "kiro_put_back fails closed on non-ENOENT EACCES")
+    debug_assert(kiro_set_aside(denied).is_err(), "kiro_set_aside fails closed on non-ENOENT EACCES")
+  }
+  let _ = station_sys::chmod(denied, 448)
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "parity(accounts-login): Kiro/Agy/Devin interactive PTY flows, OSC ANSI stripping, and Claude --claudeai --email" {
+  let root = "/tmp/sf-login-pty-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(root + "/homes"), "mkdir root")
+  let words = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let now = 1800000000000L
+
+  // 1. OSC hyperlink stripping (Devin prints OSC 8 hyperlinks).
+  let osc = "\x1b]8;;https://app.devin.ai/auth/cli/x?code_challenge=abc\x07https://app.devin.ai/auth/cli/x?code_challenge=abc\x1b]8;;\x07\nPaste it here"
+  let clean_osc = strip_ansi_csi(osc)
+  debug_assert(!clean_osc.contains("\x1b"), "OSC sequence stripped")
+  debug_assert(find_devin_auth_url(clean_osc) == Some("https://app.devin.ai/auth/cli/x?code_challenge=abc"), "Devin auth URL extracted")
+
+  // 2. Kiro method parsing & link validation (`kiroChose`, `kiroLinked`, `find_kiro_auth_url`).
+  debug_assert(kiro_chose("Select login method · Use with Google\n") == Some("google"), "kiroChose google")
+  debug_assert(kiro_chose("Select login method · Use with AWS Builder ID\n") == Some("builder-id"), "kiroChose builder-id")
+  debug_assert(kiro_linked("Visit https://app.kiro.dev/signin/device?login_provider=google ") == Some("google"), "kiroLinked google")
+  debug_assert(kiro_linked("Visit https://view.awsapps.com/start/#/device ") == Some("builder-id"), "kiroLinked builder-id")
+  debug_assert(find_kiro_auth_url("https://view.awsapps.com/start/#/device", "google").is_none(), "builder-id URL rejected for google")
+
+  // 3. Kiro ProfileLogins flow: wrong method fails before showing link; matching method transitions to needs_approval.
+  let logins = open_profile_logins(root)
+  let khome = root + "/homes/kiro-1"
+  let kdata = kiro_data_dir(khome)
+  debug_assert(station_sys::mkdir_p(kdata), "mkdir kdata")
+  debug_assert(station_sys::write_file_atomic(kdata + "/data.sqlite3", "old-kiro".to_bytes(), mode=384), "seed old kiro")
+  debug_assert(kiro_set_aside(kdata).is_ok(), "set aside")
+  let ks = KiroLoginSteps::new("google", kdata)
+  ks.aside_set = true
+  let kp = ProfileLogin::{
+    id: "kiro-1", runtime: "kiro", service: "", home: khome, fresh: false, workspace: "ws-1",
+    state: "starting", url: None, user_code: None, error: None, started_at: now, expires_at: now + 60000L,
+    created: None, create_error: None, child: None, event_id: PROFILE_LOGIN_EVENTS + 10L,
+    out_eof: false, err_eof: false, exited: false, exit_code: None, raw_output: "", output: "",
+    opened: "", page: host_connects::LoginPageLife::new(), browser: false, screen: None,
+    kiro: Some(ks), agy: None, words: words,
+  }
+  logins.pending.set(kp.id, kp)
+  logins.events.set(kp.event_id, kp.id)
+  let (chg1, err1) = profile_login_parse_output(kp, "")
+  debug_assert(!chg1 && err1.is_none(), "empty output no-op")
+  kp.raw_output = "Open https://app.kiro.dev/signin/device?login_provider=google code WXYZ-1234\n"
+  let (chg2, err2) = profile_login_parse_output(kp, kp.raw_output)
+  debug_assert(chg2 && err2.is_none() && kp.state == "needs_approval" && kp.user_code == Some("WXYZ-1234"), "kiro google -> needs_approval")
+  // Cancel restores .before-sign-in backup!
+  let drop_k = logins.drop_login("kiro-1", workspace=Some("ws-1"))
+  debug_assert(drop_k.status == 200, "kiro drop_login 200")
+  debug_assert(station_sys::read_file_strict(kdata + "/data.sqlite3") == Ok("old-kiro".to_bytes()), "kiro cancel restored .before-sign-in")
+
+  // Wrong method refusal:
+  let ks_bad = KiroLoginSteps::new("google", kdata)
+  let kp_bad = ProfileLogin::{ ..kp, id: "kiro-bad", state: "starting", url: None, user_code: None, raw_output: "Select login method · Use with AWS Builder ID\n", kiro: Some(ks_bad) }
+  let (_, wrong_err) = profile_login_parse_output(kp_bad, kp_bad.raw_output)
+  debug_assert(wrong_err.is_some() && kp_bad.url.is_none(), "wrong kiro method refused before link shown")
+
+  // 4. Agy PTY flow: OAuth URL extraction, callback code state check, needs_project, and full tick settlement
+  //    through ProfileDoor::tick_logins_with (both fresh=true creating config.json profile & bumping generation,
+  //    and existing fresh=false bumping generation & cleaning stage dir).
+  let (door, door_db) = ar_make_door(root)
+  door_db.close()
+  let ahome = root + "/homes/agy-1"
+  let astage = root + "/run/agy-login/agy-1-1"
+  debug_assert(station_sys::mkdir_p(astage + "/.gemini/antigravity-cli"), "mkdir agy stage")
+  let ast = AgyLoginSteps::new(true, astage)
+  let ap = ProfileLogin::{
+    ..kp, id: "agy-1", runtime: "agy", home: ahome, fresh: false, state: "starting", url: None, user_code: None,
+    raw_output: "Open https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=st42\nEnter authorization code:",
+    kiro: None, agy: Some(ast),
+  }
+  let (achg, aerr) = profile_login_parse_output(ap, ap.raw_output)
+  debug_assert(achg && aerr.is_none() && ap.state == "needs_code" && ap.url.is_some(), "agy -> needs_code")
+  debug_assert(agy_callback_code(Some("https://antigravity.google/oauth-callback?code=g123&state=st42"), ap.url) == Some("g123"), "agy callback code matches state")
+  debug_assert(agy_callback_code(Some("https://antigravity.google/oauth-callback?code=g123&state=wrong"), ap.url).is_none(), "agy callback rejects wrong state")
+  ap.state = "verifying"
+  ast.after = Some("")
+  let (pchg, perr) = profile_login_parse_output(ap, "Provide Google Cloud project\n")
+  debug_assert(pchg && perr.is_none() && ap.state == "needs_project", "agy enterprise prompts needs_project")
+  ap.state = "verifying"
+  ast.project = Some("my-gcp-proj")
+  let tok_json = "{\"token\":{\"access_token\":\"agy-tok-1\"},\"auth_method\":\"enterprise\",\"project_id\":\"my-gcp-proj\",\"id_token_email\":\"lin@example.com\"}"
+  debug_assert(station_sys::write_file_atomic(agy_stage_token_path(astage), tok_json.to_bytes(), mode=384), "write staged agy token")
+  logins.pending.set(ap.id, ap)
+  let gen_before_existing = door.tokens.login_generation_of("agy-1")
+  let mut settled_existing = false
+  debug_assert(door.tick_logins_with(logins, fn(_p : ProfileLogin) -> Unit { settled_existing = true }, now + 500L), "tick settles existing agy")
+  debug_assert(settled_existing && ap.state == "done", "existing agy ran settle and transitioned to done")
+  debug_assert(door.tokens.login_generation_of("agy-1") == gen_before_existing + 1L, "existing agy bumped login_generation")
+  debug_assert(station_sys::read_file_strict(ahome + "/agy/.gemini/antigravity-cli/antigravity-oauth-token") == Ok(tok_json.to_bytes()), "agy token copied to home")
+  debug_assert(station_sys::read_file_strict(ahome + "/agy/account.json").unwrap_or(Bytes::new(0)).to_string().contains("lin@example.com"), "agy email noted")
+  debug_assert(station_sys::lstat_raw(astage).is_none(), "agy stage cleaned up")
+
+  // Fresh Agy login (fresh=true) via tick_logins_with invokes settle_done, moves temp home, and bumps login_generation!
+  let fresh_tmp = root + "/homes/new-agy-tmp"
+  let fresh_stage = root + "/run/agy-login/agy-fresh-2"
+  debug_assert(station_sys::mkdir_p(fresh_tmp) && station_sys::mkdir_p(fresh_stage + "/.gemini/antigravity-cli"), "mkdir fresh agy dirs")
+  debug_assert(station_sys::write_file_atomic(agy_stage_token_path(fresh_stage), tok_json.to_bytes(), mode=384), "write fresh staged token")
+  let ast_fresh = AgyLoginSteps::new(true, fresh_stage)
+  let ap_fresh = ProfileLogin::{
+    ..ap, id: "agy-fresh", home: fresh_tmp, fresh: true, state: "verifying", created: None, create_error: None, agy: Some(ast_fresh),
+  }
+  logins.pending.set(ap_fresh.id, ap_fresh)
+  let mut settled_fresh_id = ""
+  debug_assert(door.tick_logins_with(logins, fn(p : ProfileLogin) -> Unit {
+    let dest = root + "/homes/agy-subscription"
+    if station_sys::rename(p.home, dest) { p.created = Some("agy-subscription"); settled_fresh_id = "agy-subscription" }
+  }, now + 600L), "tick settles fresh agy")
+  debug_assert(settled_fresh_id == "agy-subscription" && ap_fresh.created == Some("agy-subscription"), "fresh agy ran settle_done")
+  debug_assert(station_sys::lstat_raw(fresh_tmp).is_none(), "fresh agy temp home moved/cleaned")
+  debug_assert(station_sys::lstat_raw(root + "/homes/agy-subscription/agy/.gemini/antigravity-cli/antigravity-oauth-token").is_some(), "fresh agy token lives in new profile home")
+  debug_assert(door.tokens.login_generation_of("agy-subscription") == 2L, "fresh agy bumped login_generation for created profile")
+
+  // 4b. macOS Kiro auth-home symlink isolation via prepare_cli_login_spec(os_name="darwin") + created_mac_home cleanup on failure.
+  let kmac_home = root + "/homes/kiro-mac"
+  let kmac_env : Array[String] = ["HOME=/should/be/replaced"]
+  match prepare_cli_login_spec(root, "kiro-mac-id", "kiro", kmac_home, "", "google", false, 9L, kmac_env, words, os_name="darwin") {
+    Ok((_, _, _, k_opt, a_opt)) => {
+      let want_home = "HOME=" + kmac_home + "/kiro/mac-home"
+      debug_assert(kmac_env.contains(want_home), "macOS kiro login sets isolated mac-home HOME")
+      debug_assert(station_sys::readlink(kmac_home + "/kiro/mac-home/Library/Application Support/kiro-cli") == Some("../../../data/kiro-cli"), "macOS kiro-cli symlink points to ../../../data/kiro-cli")
+      debug_assert(kiro_is_active(kiro_data_dir(kmac_home)), "kiro_begin_aside marked active before launch")
+      profile_login_finalize_pty_parts(k_opt, a_opt, false)
+      debug_assert(!kiro_is_active(kiro_data_dir(kmac_home)), "launch-failure finalize unmarked active")
+      debug_assert(station_sys::lstat_raw(kmac_home + "/kiro/mac-home").is_none(), "failed login cleaned up newly created mac-home")
+    }
+    Err((_, e)) => panic("prepare_cli_login_spec darwin kiro failed: " + e)
+  }
+
+  // 4c. P1 regression: late FinalizeKiroAside worker arriving AFTER a newer login's kiro_begin_aside
+  //     must NOT unlink or overwrite the newer login's data.sqlite3!
+  let race_dir = root + "/homes/kiro-race/kiro/data/kiro-cli"
+  debug_assert(station_sys::mkdir_p(race_dir), "mkdir kiro race dir")
+  debug_assert(station_sys::write_file_atomic(race_dir + "/data.sqlite3", "orig-v0".to_bytes(), mode=384), "seed orig-v0")
+  let gen1 = match kiro_begin_aside(race_dir) { Ok(g) => g; Err(e) => panic("gen1: " + e) }
+  // Login 1 cancelled -> schedules async finalize for gen1 (not run yet!).
+  debug_assert(kiro_schedule_finalize(race_dir, gen1, false, ""), "schedule gen1 finalize")
+  // Before gen1's worker runs, login 2 starts on the same dir -> drains gen1 synchronously and starts gen2!
+  let gen2 = match kiro_begin_aside(race_dir) { Ok(g) => g; Err(e) => panic("gen2: " + e) }
+  debug_assert(gen2 > gen1, "gen2 advanced past gen1")
+  debug_assert(station_sys::write_file_atomic(race_dir + "/data.sqlite3", "new-login2-token".to_bytes(), mode=384), "login 2 writes new token")
+  // Now the LATE worker for gen1 finally wakes up and tries to run!
+  debug_assert(!kiro_run_scheduled_finalize(race_dir, gen1), "late gen1 worker MUST skip after gen2 superseded it")
+  debug_assert(station_sys::read_file_strict(race_dir + "/data.sqlite3") == Ok("new-login2-token".to_bytes()), "late gen1 worker must NOT overwrite login 2 token")
+  debug_assert(kiro_finish_aside_and_unmark(race_dir, gen2, true).is_ok(), "gen2 finishes cleanly")
+  debug_assert(station_sys::read_file_strict(race_dir + "/data.sqlite3") == Ok("new-login2-token".to_bytes()), "gen2 token kept")
+  debug_assert(station_sys::lstat_raw(race_dir + "/data.sqlite3.before-sign-in").is_none(), "gen2 dropped aside backup")
+  debug_assert(!kiro_is_active(race_dir), "race_dir idle after gen2 finish")
+
+  // 5. Claude `--claudeai --email` command & email resolution.
+  let chome = root + "/homes/claude-1"
+  debug_assert(station_sys::mkdir_p(chome), "mkdir claude home")
+  debug_assert(station_sys::write_file_atomic(chome + "/.claude.json", "{\"oauthAccount\":{\"emailAddress\":\"lin@example.com\"}}".to_bytes(), mode=384), "write .claude.json")
+  debug_assert(claude_email_for_profile(chome, "My Claude") == "lin@example.com", "reads email from .claude.json")
+  let (cprog, cargs) = claude_login_command("lin@example.com")
+  debug_assert(cprog == "claude" && cargs == ["auth", "login", "--claudeai", "--email", "lin@example.com"], "claude --claudeai --email args")
+  let (_, cargs_no_email) = claude_login_command("")
+  debug_assert(cargs_no_email == ["auth", "login", "--claudeai"], "claude --claudeai without email")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

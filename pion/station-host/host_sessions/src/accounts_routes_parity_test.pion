@@ -1,0 +1,303 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+// Top-level parity tests for `station/test/accounts-routes.test.ts`:
+// - `apply_quota_checked` stripping `recheck`, triggering background check once when `ok`, and recovering check on `ok` quota
+// - Subscription plan switching (`Pro <-> Free` / `Pro <-> Max`) via `modelsPlan` + `tier_stale` + `profile_view_with` filtering without mutating `config.json`
+// - `PUT /profiles/:id` `disabledModels` strict validation, `addModel`, sibling isolation, and decision-capability re-probe
+
+fn ar_make_door(data : String) -> (ProfileDoor, sql_db::Db) {
+  let stop = host_runtime::CancelToken::new()
+  let mbox_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(32)
+  let mbox = match mbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let pool = WaitPool::new(1, 16)
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic("db: " + e.message) }
+  let _ = db.exec(
+    "CREATE TABLE IF NOT EXISTS profile_status (profile TEXT PRIMARY KEY, check_json TEXT, checked_at INTEGER, quota_json TEXT, quota_at INTEGER); CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, profile TEXT, runtime TEXT, archived_at INTEGER);",
+  )
+  let door = ProfileDoor::{
+    data: data, stop: stop, box: mbox, pool: pool, share: None,
+    logins: open_profile_logins(data), machine: open_logins(data),
+    tokens: TokenQuotas::new(suppress_bg_io=true), login_cooldown: ProfileLoginCooldown::new(),
+    asks: Map::new(), pending_overviews: PendingOverviews::new(),
+    next: 0L, next_round: 0L, next_kimi_renew: 0L, kimi_scan_in_flight: false, kimi_backoff: Map::new(),
+  }
+  (door, db)
+}
+
+fn ar_ask(method : String, path : String, body : String, role : String) -> host_mesh::MemberAsk {
+  let viewer = host_mesh::Viewer::{
+    sub: "u-1", email: "lin@example.com", name: "Lin", role: role,
+    workspace: "ws-1", home: true, device: "d-1", lock_base: None, lock_proof: None,
+  }
+  host_mesh::MemberAsk::new(viewer, method, path, "{}", body, 1L, host_mesh::PlaneInbox::new())
+}
+
+test "parity(accounts-routes): apply_quota_checked strips recheck, triggers check once when ok, and recovers check on later ok quota" {
+  let root = "/tmp/sf-ar-recheck-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(root), "mkdir root")
+  let prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cc")),
+    ("runtime", base_codec::json_str("claude")),
+    ("home", base_codec::json_str("homes/cc")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let (door, db) = ar_make_door(root)
+  let words = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let now = 1800000000000L
+
+  keep_checked_at(db, "cc", base_codec::json_obj([("state", base_codec::json_str("ok")), ("detail", base_codec::json_str("signed in")), ("checkedAt", base_codec::json_int64(now))]), "", false, now)
+  debug_assert(door.tokens.checks.get("cc").is_none(), "no check ticket yet")
+
+  // 1. Quota returns recheck:true while check is ok -> strips recheck, spawns check (ticket advances).
+  let (t1, _) = door.tokens.begin_quota("cc")
+  let q_recheck = "{\"state\":\"unavailable\",\"windows\":[],\"detail\":\"retry later\",\"checkedAt\":1,\"recheck\":true}"
+  let (_, out1, _) = door.apply_quota_checked(db, "cc", q_recheck, now, t1, 1L, Some(prof), None, words, stands=false)
+  let out1_s = base_codec::json_stringify(out1)
+  debug_assert(out1_s.contains("\"state\":\"unavailable\"") && !out1_s.contains("\"recheck\""), "recheck stripped from returned quota: " + out1_s)
+  let chk_t1 = door.tokens.checks.get("cc").unwrap_or(0L)
+  debug_assert(chk_t1 > 0L, "recheck:true while check=ok triggered background check")
+
+  // 2. Subsequent quota with recheck:true while check is failed does NOT re-trigger check.
+  keep_checked_at(db, "cc", base_codec::json_obj([("state", base_codec::json_str("failed")), ("detail", base_codec::json_str("renew failed")), ("checkedAt", base_codec::json_int64(now))]), "", false, now)
+  let (t2, _) = door.tokens.begin_quota("cc")
+  let _ = door.apply_quota_checked(db, "cc", q_recheck, now + 1000L, t2, 1L, Some(prof), None, words, stands=false)
+  debug_assert(door.tokens.checks.get("cc").unwrap_or(0L) == chk_t1, "already failed profile not rechecked on recheck:true")
+
+  // 3. Subsequent quota returning ok recovers a failed check (spawns check).
+  let (t3, _) = door.tokens.begin_quota("cc")
+  let q_ok = "{\"state\":\"ok\",\"windows\":[{\"label\":\"5 小时\",\"usedPercent\":10,\"resetsAt\":null}],\"detail\":null,\"checkedAt\":2}"
+  let _ = door.apply_quota_checked(db, "cc", q_ok, now + 2000L, t3, 1L, Some(prof), None, words, stands=false)
+  let chk_t3 = door.tokens.checks.get("cc").unwrap_or(0L)
+  debug_assert(chk_t3 > chk_t1, "ok quota triggered recovery check from failed")
+
+  // 4. Ok quota also recovers from login state.
+  keep_checked_at(db, "cc", base_codec::json_obj([("state", base_codec::json_str("login")), ("detail", base_codec::json_str("signed out")), ("checkedAt", base_codec::json_int64(now))]), "", false, now)
+  let (t4, _) = door.tokens.begin_quota("cc")
+  let _ = door.apply_quota_checked(db, "cc", q_ok, now + 3000L, t4, 1L, Some(prof), None, words, stands=false)
+  debug_assert(door.tokens.checks.get("cc").unwrap_or(0L) > chk_t3, "ok quota triggered recovery check from login")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "parity(accounts-routes): subscription Pro <-> Free plan switching triggers recheck via modelsPlan and filters view without editing config.json" {
+  let root = "/tmp/sf-ar-plan-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(root), "mkdir root")
+  let prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cx")),
+    ("name", base_codec::json_str("Codex Sub")),
+    ("runtime", base_codec::json_str("codex")),
+    ("home", base_codec::json_str("homes/cx")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+    ("model", base_codec::json_str("gpt-6.2-astra")),
+    ("models", base_codec::json_arr([base_codec::json_str("gpt-6-luna"), base_codec::json_str("gpt-6.2-astra")])),
+  ])
+  let (door, db) = ar_make_door(root)
+  let words = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let now = 1800000000000L
+
+  // 1. Pro check stamped with modelsPlan = "pro".
+  let pro_check_raw = base_codec::json_obj([
+    ("state", base_codec::json_str("ok")), ("plan", base_codec::json_str("pro")),
+    ("models", base_codec::json_arr([base_codec::json_str("gpt-6.1-terra"), base_codec::json_str("gpt-6.2-astra"), base_codec::json_str("gpt-6-luna")])),
+  ])
+  let pro_check = stamp_check_models_plan(pro_check_raw, None, None)
+  debug_assert(field(pro_check, "modelsPlan") == "pro", "modelsPlan stamped pro")
+  keep_checked_at(db, "cx", pro_check, "", false, now)
+
+  let v_pro = profile_view_with(root, prof, pro_check, base_codec::json_null(), base_codec::json_null(), [], None, None, fn(_) { Err("no") }, fn(_) { true })
+  debug_assert(string_items(prop(v_pro, "named")) == ["gpt-6-luna", "gpt-6.2-astra"], "Pro view keeps both named models")
+  debug_assert(field(v_pro, "model") == "gpt-6.2-astra", "Pro view keeps default model")
+
+  // 2. Quota naming "pro" does NOT re-trigger check.
+  let (t1, _) = door.tokens.begin_quota("cx")
+  let _ = door.apply_quota_checked(db, "cx", "{\"state\":\"ok\",\"windows\":[],\"plan\":\"pro\"}", now, t1, 1L, Some(prof), None, words, stands=false)
+  debug_assert(door.tokens.checks.get("cx").is_none(), "same plan pro triggers no check")
+
+  // 3. Quota switching to "free" triggers recheck (`tier_stale` == true).
+  let (t2, _) = door.tokens.begin_quota("cx")
+  let _ = door.apply_quota_checked(db, "cx", "{\"state\":\"ok\",\"windows\":[],\"plan\":\"free\"}", now + 1000L, t2, 1L, Some(prof), None, words, stands=false)
+  let chk_free = door.tokens.checks.get("cx").unwrap_or(0L)
+  debug_assert(chk_free > 0L, "Pro -> Free quota triggered background recheck")
+
+  // 4. Free check updates modelsPlan (using quota plan when check omits plan) and filters view without editing prof.
+  let free_check_raw = base_codec::json_obj([
+    ("state", base_codec::json_str("ok")),
+    ("models", base_codec::json_arr([base_codec::json_str("gpt-5.6-luna"), base_codec::json_str("gpt-5.6-terra"), base_codec::json_str("gpt-6-luna")])),
+  ])
+  let (_, stored_q) = status_of(db, "cx")
+  let free_check = stamp_check_models_plan(free_check_raw, Some(pro_check), stored_q)
+  debug_assert(field(free_check, "modelsPlan") == "free", "modelsPlan stamped free from stored quota")
+  keep_checked_at(db, "cx", free_check, "", false, now + 2000L)
+
+  let v_free = profile_view_with(root, prof, free_check, stored_q.unwrap_or(base_codec::json_null()), base_codec::json_null(), [], None, None, fn(_) { Err("no") }, fn(_) { true })
+  debug_assert(string_items(prop(v_free, "named")) == ["gpt-6-luna"], "Free view drops Pro-only named model")
+  debug_assert(string_items(prop(v_free, "models")) == ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-terra"], "Free view offers tier models")
+  debug_assert(prop(v_free, "model") is Null, "Free view clears unavailable Pro default model")
+  debug_assert(string_items(prop(prof, "models")) == ["gpt-6-luna", "gpt-6.2-astra"] && field(prof, "model") == "gpt-6.2-astra", "config.json preserved")
+
+  // 5. Same plan "free" again triggers no extra check; switching back to "pro" triggers recheck.
+  let (t3, _) = door.tokens.begin_quota("cx")
+  let _ = door.apply_quota_checked(db, "cx", "{\"state\":\"ok\",\"windows\":[],\"plan\":\"free\"}", now + 3000L, t3, 1L, Some(prof), None, words, stands=false)
+  debug_assert(door.tokens.checks.get("cx").unwrap_or(0L) == chk_free, "same plan free triggers no extra check")
+
+  let (t4, _) = door.tokens.begin_quota("cx")
+  let _ = door.apply_quota_checked(db, "cx", "{\"state\":\"ok\",\"windows\":[],\"plan\":\"pro\"}", now + 4000L, t4, 1L, Some(prof), None, words, stands=false)
+  debug_assert(door.tokens.checks.get("cx").unwrap_or(0L) > chk_free, "Free -> Pro quota triggered background recheck")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+fn ar_update_config_local(data : String, f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+  let fields = read_config_fields_local(data)
+  let changed = f(fields)?
+  if changed {
+    let raw = base_codec::json_stringify(base_codec::json_obj(fields))
+    if !station_sys::write_file_atomic(data + "/config.json", raw.to_bytes(), mode=384) {
+      return Err("write config.json failed")
+    }
+  }
+  Ok(())
+}
+
+test "parity(accounts-routes): PUT /profiles/:id disabledModels validation, addModel, view filtering, and decision-capability re-probe" {
+  let root = "/tmp/sf-ar-disabled-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(root), "mkdir root")
+  let cfg_json = "{\"profiles\":[{\"id\":\"p1\",\"name\":\"Claude 1\",\"runtime\":\"claude\",\"home\":\"homes/p1\",\"access\":{\"kind\":\"subscription\"}},{\"id\":\"p2\",\"name\":\"Claude 2\",\"runtime\":\"claude\",\"home\":\"homes/p2\",\"access\":{\"kind\":\"subscription\"}},{\"id\":\"ds\",\"name\":\"DeepSeek\",\"home\":\"homes/ds\",\"access\":{\"kind\":\"api-provider\",\"provider\":\"deepseek\",\"key\":\"sk-test\"}}],\"connects\":[]}"
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", cfg_json.to_bytes(), mode=384), "write config.json")
+  let (door, db) = ar_make_door(root)
+  let now = 1800000000000L
+  let claude_chk = base_codec::json_obj([("state", base_codec::json_str("ok")), ("models", base_codec::json_arr([base_codec::json_str("claude-opus-5-5"), base_codec::json_str("claude-sonnet-5")]))])
+  keep_checked_at(db, "p1", claude_chk, "", false, now)
+  keep_checked_at(db, "p2", claude_chk, "", false, now)
+  let ds_chk = base_codec::json_obj([("state", base_codec::json_str("ok")), ("models", base_codec::json_arr([base_codec::json_str("deepseek-v4-flash"), base_codec::json_str("deepseek-v4")]))])
+  keep_checked_at(db, "ds", ds_chk, "", false, now)
+  let dummy_ov = fn() -> OverviewBuild { OverviewBuild::Ready(base_codec::json_obj([])) }
+  let do_put = fn(pid : String, body : String) -> Option[host_http::Reply] {
+    let ask = ar_ask("PUT", "/profiles/" + pid, body, "owner")
+    door.edit_profile_with(
+      config_profile_local(root, pid),
+      fn(f) { ar_update_config_local(root, f) },
+      pid,
+      ask,
+      dummy_ov,
+      on_updated=Some(fn(keys, np) { door.maybe_recheck_after_edit(db, pid, keys, np) }),
+    )
+  }
+
+  // 1. Invalid disabledModels: [123] refused 400.
+  match do_put("p1", "{\"disabledModels\":[123]}") {
+    Some(r) => debug_assert(r.status == 400, "non-string disabledModels -> 400")
+    None => panic("expected 400 for disabledModels:[123]")
+  }
+
+  // 2. PUT disabledModels on subscription p1 (no decision capability) succeeds, skips check, filters view, leaves p2 untouched.
+  debug_assert(do_put("p1", "{\"disabledModels\":[\"claude-sonnet-5\"]}").is_none(), "PUT disabledModels p1 succeeds")
+  debug_assert(door.tokens.checks.get("p1").is_none(), "disabledModels on non-decision profile skips external check")
+  let p1_after = config_profile_local(root, "p1").unwrap_or(base_codec::json_null())
+  let p2_after = config_profile_local(root, "p2").unwrap_or(base_codec::json_null())
+  let v1 = profile_view_with(root, p1_after, claude_chk, base_codec::json_null(), base_codec::json_null(), [], None, None, fn(_) { Err("no") }, fn(_) { true })
+  let v2 = profile_view_with(root, p2_after, claude_chk, base_codec::json_null(), base_codec::json_null(), [], None, None, fn(_) { Err("no") }, fn(_) { true })
+  debug_assert(string_items(prop(v1, "models")) == ["claude-opus-5-5"], "p1 view excludes disabled model")
+  debug_assert(string_items(prop(v1, "disabledModels")) == ["claude-sonnet-5"], "p1 view exposes disabledModels")
+  debug_assert(string_items(prop(v2, "models")) == ["claude-opus-5-5", "claude-sonnet-5"], "p2 sibling unaffected")
+
+  // 3. PUT addModel re-enables disabled model and clears disabledModels.
+  debug_assert(do_put("p1", "{\"addModel\":\"claude-sonnet-5\"}").is_none(), "PUT addModel succeeds")
+  let p1_re = config_profile_local(root, "p1").unwrap_or(base_codec::json_null())
+  debug_assert(string_items(prop(p1_re, "disabledModels")).length() == 0, "addModel removed from disabledModels")
+
+  // 4. PUT disabledModels on DeepSeek api-provider (has decision capability) DOES trigger decision re-probe!
+  debug_assert(do_put("ds", "{\"disabledModels\":[\"deepseek-v4-flash\"]}").is_none(), "PUT disabledModels ds succeeds")
+  let ds_t1 = door.tokens.checks.get("ds").unwrap_or(0L)
+  debug_assert(ds_t1 > 0L, "disabledModels on decision-capable profile triggered CheckAny re-probe")
+  let ds_after1 = config_profile_local(root, "ds").unwrap_or(base_codec::json_null())
+  let no_http = fn(_m : String, _u : String, _h : Array[(String, String)], _b : String, _t : Int) -> Result[(Int, String), String] { Err("no http") }
+  let ok_probs : Map[String, Double] = Map::new()
+  ok_probs.set("complete", 0.95)
+  let ok_probe = fn(cfg : DecisionConfig, _q : ChoiceQuestion, _ev : base_codec::Json) -> Result[ChoiceResult, String] {
+    Ok(ChoiceResult::{ selected: "complete", probabilities: ok_probs, model: cfg.model, source: "chat_logprobs", retained_mass: 1.0 })
+  }
+  let cap1 = discover_decision_capability_core(root, ds_after1, ds_chk, no_http, ok_probe)
+  debug_assert(field(cap1, "state") == "ready" && string_items(prop(cap1, "models")) == ["deepseek-v4"], "decision capability reflects disabled model")
+
+  // 5. Disabling all models transitions decision to unsupported, and re-enabling still re-probes.
+  debug_assert(do_put("ds", "{\"disabledModels\":[\"deepseek-v4-flash\",\"deepseek-v4\"]}").is_none(), "PUT disable all succeeds")
+  let ds_t2 = door.tokens.checks.get("ds").unwrap_or(0L)
+  debug_assert(ds_t2 > ds_t1, "disabling all models triggered re-probe")
+  let ds_after2 = config_profile_local(root, "ds").unwrap_or(base_codec::json_null())
+  let cap2 = discover_decision_capability_core(root, ds_after2, ds_chk, no_http, ok_probe)
+  debug_assert(field(cap2, "state") != "ready" && field(cap2, "reason") == "none_verified" && string_items(prop(cap2, "models")).length() == 0, "all disabled -> none_verified")
+
+  debug_assert(do_put("ds", "{\"disabledModels\":[]}").is_none(), "PUT re-enable all succeeds")
+  debug_assert(door.tokens.checks.get("ds").unwrap_or(0L) > ds_t2, "re-enabling models triggered re-probe")
+
+  // 6. Decision capability caching (`attach_decision_to_check_with`): 0 billed probes when unchanged,
+  //    re-probes on fingerprint/disabledModels change, signed_out reason, or explicit rediscover.
+  let mut probe_calls = 0
+  let fake_discover = fn(p : base_codec::Json, _c : base_codec::Json) -> base_codec::Json {
+    probe_calls += 1
+    base_codec::json_obj([
+      ("state", base_codec::json_str("ready")),
+      ("reason", base_codec::json_str("verified")),
+      ("fingerprint", base_codec::json_str(decision_fingerprint_fs(root, p))),
+    ])
+  }
+  let ds_base = config_profile_local(root, "ds").unwrap_or(base_codec::json_null())
+  let chk_first = attach_decision_to_check_with(root, ds_base, ds_chk, None, false, fake_discover)
+  debug_assert(probe_calls == 1, "first check probes once")
+  let _ = attach_decision_to_check_with(root, ds_base, ds_chk, Some(chk_first), false, fake_discover)
+  debug_assert(probe_calls == 1, "repeat check with unchanged fingerprint & models makes 0 billed calls")
+  let _ = attach_decision_to_check_with(root, ds_base, ds_chk, Some(chk_first), true, fake_discover)
+  debug_assert(probe_calls == 2, "explicit rediscover=true re-probes")
+  let signed_out_prev = base_codec::json_obj([
+    ("state", base_codec::json_str("ok")),
+    ("models", prop(ds_chk, "models")),
+    ("decision", base_codec::json_obj([
+      ("state", base_codec::json_str("unavailable")),
+      ("reason", base_codec::json_str("signed_out")),
+      ("fingerprint", base_codec::json_str(decision_fingerprint_fs(root, ds_base))),
+    ])),
+  ])
+  let _ = attach_decision_to_check_with(root, ds_base, ds_chk, Some(signed_out_prev), false, fake_discover)
+  debug_assert(probe_calls == 3, "signed_out previous decision re-probes")
+  let ds_disabled = base_codec::json_obj([
+    ("id", base_codec::json_str("ds")),
+    ("runtime", base_codec::json_str("pi")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("api-provider")), ("provider", base_codec::json_str("deepseek")), ("apiKey", base_codec::json_str("sk-test"))])),
+    ("disabledModels", base_codec::json_arr([base_codec::json_str("deepseek-v4-flash")])),
+  ])
+  let _ = attach_decision_to_check_with(root, ds_disabled, ds_chk, Some(chk_first), false, fake_discover)
+  debug_assert(probe_calls == 4, "disabledModels fingerprint change re-probes")
+
+  // 7. Codex quota follow-up guard (P2-4) & borrowed PUT {enabled:true} recheck (P2-5).
+  let cx_prof = base_codec::json_obj([("id", base_codec::json_str("cx1")), ("runtime", base_codec::json_str("codex")), ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))]))])
+  let cx_failed = base_codec::json_obj([("state", base_codec::json_str("failed")), ("models", base_codec::json_arr([base_codec::json_str("gpt-5")])), ("modelsPlan", base_codec::json_str("pro"))])
+  let cx_ok_q = base_codec::json_obj([("state", base_codec::json_str("ok")), ("plan", base_codec::json_str("pro"))])
+  debug_assert(!door.on_quota_checked_followups("cx1", Some(cx_prof), Some(cx_failed), cx_ok_q, false, false), "codex ok quota without codexRevoked or plan change skips extra check")
+  let cx_revoked = base_codec::json_obj([("state", base_codec::json_str("login")), ("codexRevoked", base_codec::json_bool(true)), ("models", base_codec::json_arr([base_codec::json_str("gpt-5")])), ("modelsPlan", base_codec::json_str("pro"))])
+  debug_assert(door.on_quota_checked_followups("cx1", Some(cx_prof), Some(cx_revoked), cx_ok_q, false, false), "codex ok quota with codexRevoked triggers recovery check")
+
+  let borrowed_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("bor1")), ("name", base_codec::json_str("Borrowed")),
+    ("runtime", base_codec::json_str("claude")), ("enabled", base_codec::json_bool(false)),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+    ("shared", base_codec::json_obj([("host", base_codec::json_str("station-host-1"))])),
+  ])
+  let bor_cfg = base_codec::json_stringify(base_codec::json_obj([("profiles", base_codec::json_arr([borrowed_prof]))]))
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", bor_cfg.to_bytes(), mode=384), "write borrowed config")
+  let prev_bor_t = door.tokens.checks.get("bor1").unwrap_or(0L)
+  debug_assert(do_put("bor1", "{\"enabled\":true}").is_none(), "borrowed PUT {enabled:true} succeeds")
+  debug_assert(door.tokens.checks.get("bor1").unwrap_or(0L) > prev_bor_t, "borrowed PUT {enabled:true} triggered host check")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

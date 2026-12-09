@@ -1,0 +1,356 @@
+// Session handover parity tests covering double-handover turn continuity,
+// missing-runner cut-off vs ended-while-down cleanup, and ACP warm snapshot round-trip.
+
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn make_handover_test_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/sf-ho-parity-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/run/runners"), "mkdir runners")
+  dir
+}
+
+fn open_handover_test_db(path : String) -> sql_db::Db {
+  match sql_db::Db::create(path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("open db failed: " + e.message)
+  }
+}
+
+test "parity(sessions-handover): double handover within one turn preserves turn id, notices, wait timer, and settles once" {
+  let data = make_handover_test_dir("double")
+  let run = data + "/run"
+  let runners = run + "/runners"
+  let db = open_handover_test_db(data + "/stillfail.db")
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+
+  let key = "chat:double-ho"
+  let wait_key = "chat:waiting-ho"
+  let rid = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, key)
+  let me = "{\"runner\":" + host_shim::pid().to_string() + "}"
+  debug_assert(station_sys::write_file_mode(runners + "/" + rid + ".json", me.to_bytes(), 384, false), "write live runner")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES(?1,'chat','s','claude','cc','m','/tmp','tok-1',1,1000,2000,NULL),(?2,'chat','s','claude','cc','m','/tmp','tok-2',0,1000,2000,NULL)",
+      [base_codec::json_str(key), base_codec::json_str(wait_key)],
+    ).is_ok(),
+    "seed sessions",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,thread,kind,started_at,declared,wait_seconds,ended_at) VALUES('turn-orig',?1,0,'message',2000,NULL,NULL,NULL),('turn-wait',?2,0,'message',1500,'waiting',12,2000)",
+      [base_codec::json_str(key), base_codec::json_str(wait_key)],
+    ).is_ok(),
+    "seed open turn and waiting turn",
+  )
+
+  // Handover 1 (station 1 -> station 2) with open turn, pending notice, and active waiting timer
+  let handed1 : Map[String, String] = Map::new()
+  handed1.set(key, "turn-orig")
+  let notices1 : Map[String, Array[String]] = Map::new()
+  notices1.set(key, ["steered-before-ho1"])
+  let waiting1 : Map[String, WaitingTimer] = Map::new()
+  waiting1.set(wait_key, WaitingTimer::{ due_mono_ms: 15000L, seconds: 12L })
+  let left1 = left_running(db, data, 5000L, [(key, rid, "")], handed1, now_mono=10000L, waiting=Some(waiting1), notices=notices1)
+  debug_assert(left1.length() == 2, "two handed sessions on ho1 (running turn + waiting timer)")
+  debug_assert(write_handover_file(run, left1).is_ok(), "write ho1")
+
+  let (claimed1, err1) = claim_handover_file(run)
+  debug_assert(err1.is_none() && claimed1.has_snapshot, "claim ho1")
+  // Directly assert snapshot-carried turn ID, notices, and remaining wait timer (not just DB fallback)
+  let ho1_turn = match claimed1.turns.get(key) {
+    Some(id) => id
+    None => panic("ho1 snapshot must preserve open turn id")
+  }
+  debug_assert(ho1_turn == "turn-orig", "ho1 snapshot turn id == turn-orig")
+  debug_assert(turn_left_under_way(db, key, Some(ho1_turn)) == Some("turn-orig"), "ho1 turn_left_under_way matches turn-orig")
+  let ho1_notices = claimed1.notices.get(key).unwrap_or([])
+  debug_assert(ho1_notices == ["steered-before-ho1"], "ho1 preserves notice")
+  let (ho1_wait_ms, ho1_wait_secs) = match claimed1.waiting.get(wait_key) {
+    Some(pair) => pair
+    None => panic("ho1 snapshot must preserve waiting timer")
+  }
+  debug_assert(ho1_wait_ms == 5000L && ho1_wait_secs == 12L, "ho1 preserves remaining 5000ms of 12s wait")
+  claimed1.settle()
+  debug_assert(station_sys::read_dir(run).unwrap_or([]).length() == 1, "only runners dir remains after ho1 settle")
+
+  // Handover 2 (station 2 -> station 3) built directly from claimed1's turn ID, notices, and remaining wait
+  let handed2 : Map[String, String] = Map::new()
+  handed2.set(key, ho1_turn)
+  let next_notices : Array[String] = []
+  for n in ho1_notices { next_notices.push(n) }
+  next_notices.push("steered-before-ho2")
+  let notices2 : Map[String, Array[String]] = Map::new()
+  notices2.set(key, next_notices)
+  let waiting2 : Map[String, WaitingTimer] = Map::new()
+  waiting2.set(wait_key, WaitingTimer::{ due_mono_ms: 10000L + ho1_wait_ms, seconds: ho1_wait_secs })
+  let left2 = left_running(db, data, 8000L, [(key, rid, "")], handed2, now_mono=12000L, waiting=Some(waiting2), notices=notices2)
+  debug_assert(left2.length() == 2, "two handed sessions on ho2")
+  debug_assert(write_handover_file(run, left2).is_ok(), "write ho2")
+
+  let (claimed2, err2) = claim_handover_file(run)
+  debug_assert(err2.is_none() && claimed2.has_snapshot, "claim ho2")
+  debug_assert(claimed2.turns.get(key) == Some("turn-orig"), "ho2 snapshot preserves same turn-orig")
+  debug_assert(turn_left_under_way(db, key, claimed2.turns.get(key)) == Some("turn-orig"), "ho2 turn_left_under_way matches turn-orig")
+  debug_assert(claimed2.notices.get(key).unwrap_or([]) == ["steered-before-ho1", "steered-before-ho2"], "ho2 preserves notices in order")
+  debug_assert(claimed2.waiting.get(wait_key) == Some((3000L, 12L)), "ho2 preserves remaining 3000ms of 12s wait")
+  claimed2.settle()
+
+  // Followed turn completes on station 3: followed_taken releases warm slot into owner.left and returns Ended once
+  let ev_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(4)
+  let ev_box = match ev_r { Ok(m) => m; Err(e) => panic(e) }
+  let req_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
+  let req_box = match req_r { Ok(m) => m; Err(e) => panic(e) }
+  let owner = TurnOwner::{
+    signin_values: Map::new(),
+    memory: None,
+    moves: None,
+    mcp: None,
+    opener: None,
+    remote_live: None,
+    cmft: CmftState::new(),
+    tiers: TierWaits::new(),
+    told: None,
+    connect_bots: Map::new(),
+    projects_told: Map::new(),
+    failover: FailoverState::new(), chat_made: None, model_servers: ModelServersHub::new(),
+    site_instructions: "",
+    rooms: RoomUses::new(),
+    inbox_changed: false,
+    assets: "",
+    notices: InboxNotices::new(),
+    failed_input: Map::new(),
+    quota_generation: Map::new(),
+    warm: Map::new(),
+    left: Map::new(),
+    warm_count: 4,
+    warm_grace: 60000L,
+    accounts: Map::new(),
+    events: ev_box,
+    active: Map::new(),
+    box: req_box,
+    data: data,
+    port: 0,
+    nudging: Map::new(),
+    stopping: Map::new(), suspending: Map::new(),
+    progress_reminded: Map::new(),
+    active_progress: Map::new(),
+    interrupted: Map::new(),
+    read_back: Map::new(), long_chat_pending: Map::new(), hooks: None,
+    waiting: Map::new(),
+    archived: [],
+    borrow: Borrowing::new(None),
+    comma_bridge: host_connects::CommaBridge::new(),
+    group_bridge: host_connects::GroupBridge::new(),
+    owner_active: OwnerActivity::new(),
+    tar_waiters: Map::new(),
+    tar_lock_waiters: Map::new(),
+    next_tar_id: usage_shell_id + 1L,
+    stop: host_runtime::CancelToken::new(),
+    copies: None,
+    once: host_mesh::OnceBook::new(),
+    names: Map::new(),
+  }
+  let wbox_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox = match wbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let told : Channel[String] = Channel::new(1)
+  let _ = told.send("{\"runtime\":\"agy\",\"id\":\"conv-double\"}")
+  owner.warm.set(
+    key,
+    WarmRunner::{
+      id: rid,
+      stamp: "turn-orig",
+      signature: "",
+      box: wbox,
+      stop: host_runtime::CancelToken::new(),
+      leave: host_runtime::CancelToken::new(),
+      joined: Channel::new(1),
+      told: told,
+      idle_at: -1L, no_local_tools: false, lease: None,
+    },
+  )
+  let out_req = followed_taken(owner, Some(Request::FollowedEnded(key, "turn-orig", true, false, None, TurnFailKind::Other)))
+  debug_assert(match out_req { Some(Ended(k, t, None, _)) => k == key && t == "turn-orig"; _ => false }, "followed_taken yields Ended(key, turn-orig, None)")
+  debug_assert(!owner.warm.contains(key), "warm slot released after followed turn completes")
+  match owner.left.get(rid) {
+    Some(l) => debug_assert(l.key == key && l.agent == "{\"runtime\":\"agy\",\"id\":\"conv-double\"}", "runner kept in owner.left with agent snapshot")
+    None => panic("expected runner in owner.left")
+  }
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "parity(sessions-handover): ended-while-down turn is not aborted and missing-runner open turn is ended cut-off once" {
+  let data = make_handover_test_dir("cutoff")
+  let db = open_handover_test_db(data + "/stillfail.db")
+  match station_store::init_schema(db, 1) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(50,'web','CHAT','50',1000)", []).is_ok(), "thread")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('s-open','chat','CHAT/50','claude','cc','m','/tmp','tok-o',1,1000,1000,NULL),('s-ended','chat','CHAT/50','claude','cc','m','/tmp','tok-e',1,1000,1000,NULL)",
+      [],
+    ).is_ok(),
+    "sessions",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,outcome) VALUES('t-open','s-open',50,'message',1000,NULL,NULL),('t-ended','s-ended',50,'message',1000,2000,'completed')",
+      [],
+    ).is_ok(),
+    "turns",
+  )
+
+  // Session whose latest turn already completed while down: turn_left_under_way returns None even if named or running=1
+  debug_assert(turn_left_under_way(db, "s-ended", Some("t-ended")) == None, "already-ended turn is never re-adopted")
+  debug_assert(turn_left_under_way(db, "s-ended", None) == None, "running=1 with completed latest turn returns None")
+  // Session whose turn is still open: turn_left_under_way returns Some("t-open")
+  debug_assert(turn_left_under_way(db, "s-open", Some("t-open")) == Some("t-open"), "open named turn is returned")
+  debug_assert(turn_left_under_way(db, "s-open", None) == Some("t-open"), "open running turn is returned without snapshot")
+
+  // Ending cut-off turn transitions it once to aborted + running=0; second call is a no-op
+  debug_assert(end_cut_off_in_db(db, "s-open", "t-open", 3000L) is Ok(true), "first end_cut_off succeeds")
+  debug_assert(end_cut_off_in_db(db, "s-open", "t-open", 3500L) is Ok(false), "second end_cut_off is idempotent false")
+  debug_assert(end_cut_off_in_db(db, "s-ended", "t-ended", 3500L) is Ok(false), "already-completed turn is untouched by end_cut_off")
+  match db.first("SELECT outcome FROM turns WHERE id='t-ended'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "outcome") == "completed", "completed turn outcome preserved")
+    _ => panic("missing t-ended")
+  }
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "parity(sessions-handover): ACP warm snapshot round-trip preserves session, owner, models, tools fallback, and retune" {
+  let empty_io = AgentIo::{
+    write: fn(_ : String) -> Result[Unit, String] { Ok(()) },
+    read: fn() -> Result[AgentOutput, String] { Ok(AgentOutput::Idle) },
+    consumed: fn(_ : Int64) -> Unit { () },
+    pid: 0,
+  }
+  let p = AcpProcess::{
+    io: empty_io,
+    parts: pieces::Pieces::new(),
+    kept: KeptTranscript::new("/tmp", "agy"),
+    state: AgyState::{ tracker: station_drivers::AgyStateTracker::new("", None), root: "/tmp/state", leaf: "leaf-1", fd: -1, last_proxy_seq: 0L, proxy_rearms: 0 },
+    session: "agy-conv-42",
+    models: base_codec::json_null(),
+    default_model: "",
+    tools: "http://127.0.0.1:41001/mcp",
+    owner: "prompt:9",
+    opening: false,
+    proxied: false,
+    transport_unknown: false,
+    fast_reset: None,
+    warm: AcpWarmMeta::empty(),
+    pending_lines: [],
+    runtime: "agy", profile_id: "", sign_in_until: None, sign_in_opened_at: None, last_said: "",
+  }
+  let open_res = match base_codec::json_parse("{\"models\":{\"currentModelId\":\"gemini-4-neon-medium\",\"availableModels\":[{\"modelId\":\"gemini-4-neon-low\"},{\"modelId\":\"gemini-4-neon-medium\"},{\"modelId\":\"gemini-4-neon-high\"}]}}") {
+    Ok(j) => j
+    Err(e) => panic(e)
+  }
+  p.opened_on(open_res)
+  let snap_raw = p.snapshot("agy-runner-1")
+  let snap_json = match base_codec::json_parse(snap_raw) {
+    Ok(j) => j
+    Err(e) => panic(e)
+  }
+  debug_assert(field(snap_json, "id") == "agy-conv-42", "snapshot id")
+  debug_assert(field(snap_json, "owner") == "prompt:9", "snapshot owner")
+  debug_assert(field(snap_json, "tools") == "http://127.0.0.1:41001/mcp", "snapshot tools")
+  debug_assert(field(snap_json, "stateDir") == "/tmp/state/leaf-1", "snapshot stateDir")
+
+  // Adopt on next station with full snapshot
+  let q = AcpProcess::{
+    io: empty_io,
+    parts: pieces::Pieces::new(),
+    kept: KeptTranscript::new("/tmp", "agy"),
+    state: AgyState::{ tracker: station_drivers::AgyStateTracker::new("", None), root: "", leaf: "", fd: -1, last_proxy_seq: 0L, proxy_rearms: 0 },
+    session: "",
+    models: base_codec::json_null(),
+    default_model: "",
+    tools: "",
+    owner: "",
+    opening: false,
+    proxied: false,
+    transport_unknown: false,
+    fast_reset: None,
+    warm: AcpWarmMeta::empty(),
+    pending_lines: [],
+    runtime: "agy", profile_id: "", sign_in_until: None, sign_in_opened_at: None, last_said: "",
+  }
+  q.take(snap_json, "fallback-id", "http://127.0.0.1:42002/mcp", true)
+  debug_assert(q.session == "agy-conv-42" && q.owner == "prompt:9" && q.tools == "http://127.0.0.1:41001/mcp", "adopted fields match snapshot")
+
+  // Retune effort to high -> emits optional session/set_model; answered updates currentModelId; same effort -> Ok(None)
+  let run_high = AcpRun::{
+    runtime: "agy",
+    label: "agy",
+    home: "/tmp",
+    asked: "gemini-4-neon",
+    effort: "high",
+    instructions: "",
+    meta: None,
+    opening: [],
+    header: [],
+    keeps: true,
+    secrets: [],
+    agy_log: None,
+    agy_consumer: false,
+    agy_retry_experiments: false,
+    devin_key: None,
+    options: base_codec::json_null(),
+    model: "",
+    context: [],
+    devin_run: "",
+    calls: 0,
+    last_call: "",
+    windows: Map::new(),
+  }
+  match acp_retune(run_high, q) {
+    Ok(asks) if asks.length() == 1 => {
+      let ask = asks[0]
+      debug_assert(ask.method == "session/set_model" && field(ask.params, "modelId") == "gemini-4-neon-high" && ask.optional, "retune asks session/set_model high")
+      q.answered(ask)
+    }
+    _ => panic("expected [set_model] for high effort")
+  }
+  debug_assert(match acp_retune(run_high, q) { Ok(asks) if asks.length() == 0 => true; _ => false }, "retune after answered is no-op")
+
+  // Unsupported model returns Err("model_unsupported")
+  let run_bad = AcpRun::{ ..run_high, asked: "nonexistent-model" }
+  debug_assert(match acp_retune(run_bad, q) { Err(e) => e == "model_unsupported"; _ => false }, "unsupported model refused")
+
+  // Crash adoption without snapshot: same_peers=false marks tools "(elsewhere)" and falls back to resume session id
+  let r = AcpProcess::{
+    io: empty_io,
+    parts: pieces::Pieces::new(),
+    kept: KeptTranscript::new("/tmp", "agy"),
+    state: AgyState::{ tracker: station_drivers::AgyStateTracker::new("", None), root: "", leaf: "", fd: -1, last_proxy_seq: 0L, proxy_rearms: 0 },
+    session: "",
+    models: base_codec::json_null(),
+    default_model: "",
+    tools: "",
+    owner: "",
+    opening: false,
+    proxied: false,
+    transport_unknown: false,
+    fast_reset: None,
+    warm: AcpWarmMeta::empty(),
+    pending_lines: [],
+    runtime: "agy", profile_id: "", sign_in_until: None, sign_in_opened_at: None, last_said: "",
+  }
+  r.take(base_codec::json_null(), "resume-from-db", "http://127.0.0.1:43003/mcp", false)
+  debug_assert(r.session == "resume-from-db" && r.tools == "(elsewhere)" && r.owner == "", "crash take fallback")
+}

@@ -1,0 +1,396 @@
+// 1:1 parity suite for Wave B6e-1a:
+// - `client/core-ts/test/composer-alias.test.ts` (6 cases: live `pending` -> `made` alias joining, `edited` ordering over upload progress, `taken` restore across alias, account switch isolation, whitespace vs quote/file draft snapshots)
+// - `client/core-ts/test/draft-id.test.ts` (3 cases: `draft-<18hex>` persistence across restart, new id on empty `draft.put`, new id after `take` and original id restored on `restore`)
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+
+fn b6e1a_cad_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("b6e1a_composer_alias_draft_test failed: " + msg)
+  }
+}
+
+fn b6e1a_cad_parse(s : String) -> base_codec::Json {
+  match base_codec::json_parse(s) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("bad json: " + e + " in: " + s)
+  }
+}
+
+fn b6e1a_cad_wire(core : ClientCore, msg : String, bytes : Option[Bytes] = None) -> String {
+  match core.handle_wire(msg, bytes=bytes) {
+    Some((txt, _)) => txt
+    None => ""
+  }
+}
+
+fn b6e1a_cad_ok(core : ClientCore, msg : String) -> base_codec::Json {
+  let raw = b6e1a_cad_wire(core, msg)
+  match base_codec::json_get(b6e1a_cad_parse(raw), "ok") {
+    Some(v) => v
+    None => panic("expected ok, got: " + raw)
+  }
+}
+
+fn b6e1a_cad_last_val(core : ClientCore, sub_id : Int, initial : String) -> base_codec::Json {
+  let mut cur = match base_codec::json_get(b6e1a_cad_parse(initial), "value") {
+    Some(v) => v
+    None => base_codec::Json::Null
+  }
+  let tag = "\"id\":" + sub_id.to_string() + ","
+  for ev in core.pending_wire_events {
+    if ev.json.contains(tag) {
+      let ej = b6e1a_cad_parse(ev.json)
+      match base_codec::json_get(ej, "value") {
+        Some(v) => cur = v
+        None => match base_codec::json_get(ej, "delta") {
+          Some(base_codec::Json::Arr(ops)) => cur = protocol::apply_keyed(cur, ops)
+          _ => ()
+        }
+      }
+    }
+  }
+  cur
+}
+
+fn b6e1a_cad_open_core(rt : effect::Runtime, sim : SimAccountDb, st : AgStation, acct : String) -> (ClientCore, String) {
+  let db = match sql::Sql::open(sim.sh, acct) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let station = CH_WS + "/st1"
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(
+    core.db,
+    CH_WS,
+    "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"st1\"},{\"id\":\"other\",\"name\":\"other\"}]}",
+  )
+  core.attach_station_transport(station, st.transport())
+  core.attach_station_transport(CH_WS + "/other", st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  core.note_station_link(CH_WS + "/other", ConnectionState::Connected)
+  let _ = core.local_outbox.load_from_db()
+  (core, station)
+}
+
+fn b6e1a_cad_setup_pending(rt : effect::Runtime, acct : String) -> (ClientCore, SimAccountDb, AgStation, String, String, String, String) {
+  let sim = SimAccountDb::new(rt)
+  let st = AgStation::new()
+  let (core, station) = b6e1a_cad_open_core(rt, sim, st, acct)
+  let pend = "new:cad-pend-1"
+  match core.local_outbox.ask_new_chat(rt, pend, base_codec::json_obj([("runtime", base_codec::json_str("claude"))]), 1L, station) {
+    Ok(_) => ()
+    Err(e) => panic("ask_new_chat: " + e)
+  }
+  let _ = rt.run_ready()
+  let old_key = station + ":" + pend
+  let made_key = station + ":ember:made"
+  (core, sim, st, station, pend, old_key, made_key)
+}
+
+fn b6e1a_cad_make(rt : effect::Runtime, st : AgStation) -> Unit {
+  st.answer("POST", "/sessions", 200, "{\"key\":\"ember:made\",\"thread\":{\"id\":9}}")
+  let _ = rt.run_ready()
+}
+
+fn b6e1a_cad_is_draft_id(id : String) -> Bool {
+  if !id.starts_with("draft-") || id.length() < 8 || id.length() > 64 {
+    return false
+  }
+  let hex = id.slice(6, id.length()).to_bytes()
+  if hex.length() == 0 {
+    return false
+  }
+  for i in 0..<hex.length() {
+    let c = hex[i].to_int()
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+// ── 1. `composer-alias.test.ts` (6 cases) ──
+
+test "b6e1a composer-alias 1/6: late_aliases_join_live_edits_and_a_sent_draft_does_not_return_after_restart" {
+  let rt = effect::Runtime::new()
+  let (core, sim, st, _station, _pend, old_key, made_key) = b6e1a_cad_setup_pending(rt, "acct-cad-1")
+
+  let s1 = b6e1a_cad_wire(core, "{\"id\":1,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + old_key + "\"}}")
+  let s2 = b6e1a_cad_wire(core, "{\"id\":2,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + made_key + "\"}}")
+  let _ = b6e1a_cad_wire(core, "{\"id\":10,\"call\":\"composer.text\",\"params\":{\"key\":\"" + old_key + "\",\"text\":\"earlier draft\"}}")
+  let _ = b6e1a_cad_wire(core, "{\"id\":11,\"call\":\"composer.text\",\"params\":{\"key\":\"" + made_key + "\",\"text\":\"latest draft\"}}")
+  let _ = b6e1a_cad_wire(core, "{\"id\":12,\"call\":\"composer.error\",\"params\":{\"key\":\"" + made_key + "\",\"error\":\"keep this state\"}}")
+  let _ = b6e1a_cad_wire(core, "{\"id\":13,\"call\":\"composer.starting\",\"params\":{\"key\":\"" + made_key + "\",\"starting\":true}}")
+  rt.advance(400)
+  let _ = rt.run_ready()
+  core.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "composer" || t.name == "draft" })
+
+  let v2_before = b6e1a_cad_last_val(core, 2, s2)
+  let rev_before = match base_codec::json_get(v2_before, "rev") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => 0 }
+
+  b6e1a_cad_make(rt, st)
+  rt.advance(60)
+  let _ = rt.run_ready()
+
+  for pair in [(1, s1), (2, s2)] {
+    let v = b6e1a_cad_last_val(core, pair.0, pair.1)
+    let vs = base_codec::json_stringify(v)
+    let rev_now = match base_codec::json_get(v, "rev") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => 0 }
+    b6e1a_cad_must(
+      vs.contains("\"text\":\"latest draft\"") && vs.contains("\"error\":\"keep this state\"") &&
+      vs.contains("\"starting\":true") && rev_now > rev_before,
+      "sub " + pair.0.to_string() + " joined latest draft & bumped rev: " + vs,
+    )
+  }
+
+  let took = b6e1a_cad_ok(core, "{\"id\":14,\"call\":\"composer.take\",\"params\":{\"key\":\"" + made_key + "\"}}")
+  b6e1a_cad_must(base_codec::json_stringify(took).contains("\"text\":\"latest draft\""), "take returns latest draft")
+  rt.advance(400)
+  let _ = rt.run_ready()
+  core.stop()
+
+  // Restart over the same DB: neither `old_key` nor `made_key` resurrects the sent draft!
+  let st2 = AgStation::new()
+  let (again, _) = b6e1a_cad_open_core(rt, sim, st2, "acct-cad-1")
+  for k in [old_key, made_key] {
+    let v = again.composers.value(k)
+    b6e1a_cad_must(cj_string(v, "text") == Some(""), "cleared after restart on " + k + ": " + base_codec::json_stringify(v))
+  }
+}
+
+test "b6e1a composer-alias 2/6: a_late_empty_alias_subscription_is_told_of_the_existing_draft" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, _station, _pend, old_key, made_key) = b6e1a_cad_setup_pending(rt, "acct-cad-2")
+
+  let s1 = b6e1a_cad_wire(core, "{\"id\":1,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + old_key + "\"}}")
+  let _ = b6e1a_cad_wire(core, "{\"id\":10,\"call\":\"composer.text\",\"params\":{\"key\":\"" + old_key + "\",\"text\":\"already written\"}}")
+  rt.advance(60)
+  let _ = rt.run_ready()
+  core.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "composer" || t.name == "draft" })
+
+  let s2 = b6e1a_cad_wire(core, "{\"id\":2,\"subscribe\":{\"topic\":\"composer\",\"key\":\"" + made_key + "\"}}")
+  b6e1a_cad_must(base_codec::json_stringify(b6e1a_cad_last_val(core, 2, s2)).contains("\"text\":\"\""), "empty before made")
+
+  b6e1a_cad_make(rt, st)
+  rt.advance(60)
+  let _ = rt.run_ready()
+
+  b6e1a_cad_must(base_codec::json_stringify(b6e1a_cad_last_val(core, 1, s1)).contains("\"text\":\"already written\""), "sub 1 keeps already written")
+  b6e1a_cad_must(base_codec::json_stringify(b6e1a_cad_last_val(core, 2, s2)).contains("\"text\":\"already written\""), "sub 2 pushed already written on made")
+}
+
+test "b6e1a composer-alias 3/6: upload_progress_does_not_outrank_a_later_edit_on_the_other_name" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, station, _pend, old_key, made_key) = b6e1a_cad_setup_pending(rt, "acct-cad-3")
+
+  let _ = b6e1a_cad_wire(
+    core,
+    "{\"id\":10,\"call\":\"composer.add\",\"params\":{\"key\":\"" + old_key + "\",\"station\":\"" + station + "\",\"files\":[{\"id\":\"slow\",\"name\":\"a.txt\",\"size\":1,\"blob\":{\"hostBytes\":[0,1]}}]}}",
+    bytes=Some("a".to_bytes()),
+  )
+  let _ = rt.run_ready()
+  // User types on `made_key` BEFORE the upload on `old_key` completes!
+  let _ = b6e1a_cad_wire(core, "{\"id\":11,\"call\":\"composer.text\",\"params\":{\"key\":\"" + made_key + "\",\"text\":\"latest text\"}}")
+
+  // Upload on `old_key` finishes AFTER `made_key` was edited: upload completion MUST NOT bump `old_key.edited` above `made_key.edited`!
+  st.answer("POST", "/uploads/parts?", 200, "{\"have\":1,\"file\":{\"name\":\"a.txt\",\"size\":1,\"path\":\"/u/a.txt\"}}")
+  let _ = rt.run_ready()
+  b6e1a_cad_must(base_codec::json_stringify(core.composers.value(old_key)).contains("\"/u/a.txt\""), "upload done on old_key")
+
+  b6e1a_cad_make(rt, st)
+  let _ = rt.run_ready()
+  b6e1a_cad_must(cj_string(core.composers.value(old_key), "text") == Some("latest text"), "old_key took latest text")
+  b6e1a_cad_must(cj_string(core.composers.value(made_key), "text") == Some("latest text"), "made_key kept latest text")
+}
+
+test "b6e1a composer-alias 4/6: a_send_before_the_alias_is_known_can_still_restore_its_taken_draft" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, _station, _pend, old_key, made_key) = b6e1a_cad_setup_pending(rt, "acct-cad-4")
+
+  let _ = b6e1a_cad_wire(core, "{\"id\":10,\"call\":\"composer.text\",\"params\":{\"key\":\"" + old_key + "\",\"text\":\"earlier draft\"}}")
+  let _ = b6e1a_cad_wire(core, "{\"id\":11,\"call\":\"composer.text\",\"params\":{\"key\":\"" + made_key + "\",\"text\":\"sent draft\"}}")
+  let _ = b6e1a_cad_wire(core, "{\"id\":12,\"call\":\"composer.take\",\"params\":{\"key\":\"" + made_key + "\"}}")
+
+  b6e1a_cad_make(rt, st)
+  let _ = rt.run_ready()
+  b6e1a_cad_must(cj_string(core.composers.value(old_key), "text") == Some(""), "old_key empty after join")
+
+  let _ = b6e1a_cad_wire(core, "{\"id\":13,\"call\":\"composer.restore\",\"params\":{\"key\":\"" + old_key + "\",\"error\":\"failed\",\"unlessWritten\":false}}")
+  let v = core.composers.value(made_key)
+  b6e1a_cad_must(
+    cj_string(v, "text") == Some("sent draft") &&
+    cj_string(v, "error") == Some("failed"),
+    "restore on old_key restores sent draft + error onto joined state: " + base_codec::json_stringify(v),
+  )
+}
+
+test "b6e1a composer-alias 5/6: pending_aliases_and_cached_composers_do_not_cross_account_databases" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, st, station, pend, old_key, made_key) = b6e1a_cad_setup_pending(rt, "acct-cad-5a")
+
+  b6e1a_cad_make(rt, st)
+  let _ = rt.run_ready()
+  let _ = b6e1a_cad_wire(core, "{\"id\":10,\"call\":\"composer.text\",\"params\":{\"key\":\"" + old_key + "\",\"text\":\"account A draft\"}}")
+  b6e1a_cad_must(cj_string(core.composers.value(made_key), "text") == Some("account A draft"), "account A alias active")
+
+  // Account A signs out; Account B mounts its own database on the same workspace.
+  let sim_mem = SimAccountDb::new(rt)
+  let mem_db = match sql::Sql::open(sim_mem.sh, "acct-cad-5-mem") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open mem failed")
+  }
+  core.switch_to_unauthenticated_db(mem_db)
+  let sim_b = SimAccountDb::new(rt)
+  let db_b = match sql::Sql::open(sim_b.sh, "acct-cad-5b") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open b failed")
+  }
+  let _ = core.switch_account_db(db_b, "u-bob")
+  let _ = core.commit_cloud_me(mt_make_me("u-bob", "bob@example.com", [(CH_WS, "W", "owner")]), req_seq=2L)
+  core.set_viewer("bob@example.com", sub="u-bob", role="owner")
+  core.set_online(true)
+  core.rebind_default_station(station, CH_WS)
+  let _ = store::upsert_workspace(
+    core.db,
+    CH_WS,
+    "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"st1\"}]}",
+  )
+
+  b6e1a_cad_must(core.resolve_composer_alias(station, "ember:made").is_none(), "account A alias cleared")
+  b6e1a_cad_must(core.resolve_composer_alias(station, pend).is_none(), "account A reverse alias cleared")
+  for k in [made_key, old_key] {
+    b6e1a_cad_must(cj_string(core.composers.value(k), "text") == Some(""), "account B starts empty on " + k)
+  }
+  let _ = b6e1a_cad_wire(core, "{\"id\":20,\"call\":\"composer.text\",\"params\":{\"key\":\"" + made_key + "\",\"text\":\"account B draft\"}}")
+  b6e1a_cad_must(cj_string(core.composers.value(old_key), "text") == Some(""), "old_key unlinked in account B")
+  b6e1a_cad_must(cj_string(core.composers.value(made_key), "text") == Some("account B draft"), "made_key isolated in account B")
+}
+
+test "b6e1a composer-alias 6/6: draft_snapshots_clear_whitespace_but_keep_quotes_or_uploaded_files_without_text" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let st = AgStation::new()
+  let (core, _) = b6e1a_cad_open_core(rt, sim, st, "acct-cad-6")
+
+  let _ = core.composers.put_draft(CH_WS, "new", b6e1a_cad_parse("{\"text\":\"  \"}"))
+  let d0 = core.composers.read_draft(CH_WS, "new")
+  b6e1a_cad_must(
+    cj_string(d0, "text") == Some("") &&
+    present::cj_arr(d0, "quotes").length() == 0 &&
+    present::cj_arr(d0, "files").length() == 0 &&
+    cj_string(core.composers.value("new:" + CH_WS), "text") == Some(""),
+    "whitespace-only draft cleared",
+  )
+
+  let _ = core.composers.put_draft(CH_WS, "new", b6e1a_cad_parse("{\"quotes\":[{\"author\":\"agent\",\"text\":\"quoted\",\"comment\":\"\"}]}"))
+  let d1 = core.composers.read_draft(CH_WS, "new")
+  b6e1a_cad_must(present::cj_arr(d1, "quotes").length() == 1 && base_codec::json_stringify(d1).contains("quoted"), "quote-only draft kept")
+
+  let _ = core.composers.put_draft(CH_WS, "new", b6e1a_cad_parse("{\"files\":[{\"name\":\"a.txt\",\"path\":\"/u/a.txt\",\"size\":1}]}"))
+  let d2 = core.composers.read_draft(CH_WS, "new")
+  b6e1a_cad_must(present::cj_arr(d2, "files").length() == 1 && base_codec::json_stringify(d2).contains("/u/a.txt"), "file-only draft kept")
+}
+
+// ── 2. `draft-id.test.ts` (3 cases) ──
+
+test "b6e1a draft-id 1/3: a_draft_has_a_name_from_the_core_kept_with_it_across_a_restart" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let st = AgStation::new()
+  let (core, station) = b6e1a_cad_open_core(rt, sim, st, "acct-did-1")
+  let key = station + ":ember:a"
+
+  let g1 = b6e1a_cad_ok(core, "{\"id\":1,\"call\":\"draft.get\",\"params\":{\"key\":\"" + key + "\"}}")
+  let first = match base_codec::json_get(g1, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+  b6e1a_cad_must(b6e1a_cad_is_draft_id(first), "valid draft-<hex> id: " + first)
+
+  let p1 = b6e1a_cad_ok(
+    core,
+    "{\"id\":2,\"call\":\"draft.put\",\"params\":{\"key\":\"" + key + "\",\"text\":\"写到一半\",\"quotes\":[],\"files\":[{\"name\":\"a.png\",\"path\":\"/u/a.png\",\"size\":3}]}}",
+  )
+  b6e1a_cad_must(cj_string(p1, "id") == Some(first), "same id kept on write")
+
+  let p2 = b6e1a_cad_ok(
+    core,
+    "{\"id\":3,\"call\":\"draft.put\",\"params\":{\"key\":\"" + key + "\",\"id\":\"not-its-name\",\"text\":\"再写一点\",\"quotes\":[],\"files\":[{\"name\":\"a.png\",\"path\":\"/u/a.png\",\"size\":3}]}}",
+  )
+  b6e1a_cad_must(cj_string(p2, "id") == Some(first), "caller-supplied id ignored; core's id kept")
+  rt.advance(400)
+  let _ = rt.run_ready()
+  core.stop()
+
+  let st2 = AgStation::new()
+  let (again, _) = b6e1a_cad_open_core(rt, sim, st2, "acct-did-1")
+  let g2 = b6e1a_cad_ok(again, "{\"id\":4,\"call\":\"draft.get\",\"params\":{\"key\":\"" + key + "\"}}")
+  b6e1a_cad_must(cj_string(g2, "id") == Some(first), "draft id persisted across restart")
+}
+
+test "b6e1a draft-id 2/3: sent_or_put_back_empty_the_next_draft_is_another" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let st = AgStation::new()
+  let (core, station) = b6e1a_cad_open_core(rt, sim, st, "acct-did-2")
+  let key_a = station + ":ember:a"
+  let key_b = station + ":ember:b"
+
+  let p1 = b6e1a_cad_ok(
+    core,
+    "{\"id\":1,\"call\":\"draft.put\",\"params\":{\"key\":\"" + key_a + "\",\"text\":\"写到一半\",\"quotes\":[],\"files\":[{\"name\":\"a.png\",\"path\":\"/u/a.png\",\"size\":3}]}}",
+  )
+  let first = match base_codec::json_get(p1, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+
+  let p_blank = b6e1a_cad_ok(
+    core,
+    "{\"id\":2,\"call\":\"draft.put\",\"params\":{\"key\":\"" + key_a + "\",\"text\":\"\",\"quotes\":[],\"files\":[]}}",
+  )
+  let next = match base_codec::json_get(p_blank, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+  b6e1a_cad_must(next != first && b6e1a_cad_is_draft_id(next), "emptying draft mints a fresh id: " + first + " vs " + next)
+
+  let g_next = b6e1a_cad_ok(core, "{\"id\":3,\"call\":\"draft.get\",\"params\":{\"key\":\"" + key_a + "\"}}")
+  b6e1a_cad_must(cj_string(g_next, "id") == Some(next), "draft.get returns next id")
+
+  let p_again = b6e1a_cad_ok(
+    core,
+    "{\"id\":4,\"call\":\"draft.put\",\"params\":{\"key\":\"" + key_a + "\",\"text\":\"写到一半\",\"quotes\":[],\"files\":[]}}",
+  )
+  b6e1a_cad_must(cj_string(p_again, "id") == Some(next), "writing again keeps next id")
+
+  let new_key = "new:" + CH_WS
+  let p_new = b6e1a_cad_ok(core, "{\"id\":5,\"call\":\"draft.put\",\"params\":{\"key\":\"" + new_key + "\",\"text\":\"新对话\",\"quotes\":[],\"files\":[]}}")
+  let p_new_blank = b6e1a_cad_ok(core, "{\"id\":6,\"call\":\"draft.put\",\"params\":{\"key\":\"" + new_key + "\",\"text\":\"\",\"quotes\":[],\"files\":[]}}")
+  b6e1a_cad_must(cj_string(p_new, "id") != cj_string(p_new_blank, "id"), "new:ws emptied gets new id")
+
+  let g_other = b6e1a_cad_ok(core, "{\"id\":7,\"call\":\"draft.get\",\"params\":{\"key\":\"" + key_b + "\"}}")
+  b6e1a_cad_must(cj_string(g_other, "id") != Some(next), "another chat has its own draft id")
+}
+
+test "b6e1a draft-id 3/3: taken_to_send_the_next_is_another_and_put_back_it_is_the_one_taken" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let st = AgStation::new()
+  let (core, station) = b6e1a_cad_open_core(rt, sim, st, "acct-did-3")
+  let key = station + ":ember:a"
+
+  let p1 = b6e1a_cad_ok(
+    core,
+    "{\"id\":1,\"call\":\"draft.put\",\"params\":{\"key\":\"" + key + "\",\"text\":\"写到一半\",\"quotes\":[],\"files\":[{\"name\":\"a.png\",\"path\":\"/u/a.png\",\"size\":3}]}}",
+  )
+  let first = match base_codec::json_get(p1, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+
+  let _ = b6e1a_cad_ok(core, "{\"id\":2,\"call\":\"composer.take\",\"params\":{\"key\":\"" + key + "\"}}")
+  let g_after_take = b6e1a_cad_ok(core, "{\"id\":3,\"call\":\"draft.get\",\"params\":{\"key\":\"" + key + "\"}}")
+  let next = match base_codec::json_get(g_after_take, "id") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+  b6e1a_cad_must(next != first && b6e1a_cad_is_draft_id(next), "after take, next draft id is distinct")
+
+  let _ = b6e1a_cad_ok(core, "{\"id\":4,\"call\":\"composer.restore\",\"params\":{\"key\":\"" + key + "\",\"error\":\"没发出去\",\"unlessWritten\":false}}")
+  let g_restored = b6e1a_cad_ok(core, "{\"id\":5,\"call\":\"draft.get\",\"params\":{\"key\":\"" + key + "\"}}")
+  b6e1a_cad_must(cj_string(g_restored, "id") == Some(first), "restore puts back the exact taken draft id")
+}

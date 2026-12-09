@@ -1,0 +1,881 @@
+// Pure-Pion in-process `tcp_listen` loopback E2E parity tests for Wave 7 Part B driving
+// the REAL `host_sessions::run` actor through its top-level production entrypoints:
+// 1. `station/test/cc.test.ts:60-154,185-191` via real `PlaneMessage::Members` -> `members.pion` `POST /threads/:id/messages`
+// 2. `station/test/feishu-quoted.test.ts:128,173` via real `Request::ConnectInbound` -> `connect_peer_forward.pion` (including concurrent double-reply in-flight dedupe)
+// 3. `station/test/feishu.test.ts:442-929,1145-1240` via real `run_feishu_worker` WS protobuf + `connect.call` `working` 1s trailing-edge flush + real Hub `Command::Mcp` `chat_post` to `oc_`/`ou_` + contact `batch_get_id` cache
+
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn w7b_http_read(w : World, fd : Int) -> (String, String, String, String) {
+  let mut acc = ""
+  while !acc.contains("\r\n\r\n") && acc.length() < 32768 {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { break }
+    acc = acc + chunk
+  }
+  let hdr_end = acc.index_of("\r\n\r\n")
+  if hdr_end < 0 { return ("", "", "", "") }
+  let head = acc.slice(0, hdr_end)
+  let mut body = acc.slice(hdr_end + 4, acc.length())
+  let lines = head.split("\r\n")
+  let mut method = ""
+  let mut target = ""
+  if lines.length() > 0 {
+    let parts = lines[0].split(" ")
+    if parts.length() >= 2 { method = parts[0]; target = parts[1] }
+  }
+  let mut content_len = 0
+  for i in 1..<lines.length() {
+    let line = lines[i]
+    let colon = line.index_of(":")
+    if colon > 0 {
+      let k = line.slice(0, colon).trim()
+      if k == "Content-Length" || k == "content-length" {
+        content_len = base_codec::parse_int64_str(line.slice(colon + 1, line.length()).trim()).unwrap_or(0L).to_int()
+      }
+    }
+  }
+  while body.to_bytes().length() < content_len {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" { break }
+    body = body + chunk
+  }
+  (method, target, head, body)
+}
+
+fn w7b_http_send(w : World, fd : Int, status : Int, body : String) -> Unit {
+  let reason = if status == 200 { "OK" } else if status == 400 { "Bad Request" } else { "Error" }
+  let resp = "HTTP/1.1 " + status.to_string() + " " + reason + "\r\nContent-Type: application/json\r\nContent-Length: " + body.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+  let _ = tcp_write(w, fd, resp)
+}
+
+fn w7b_ws_send_bin(w : World, fd : Int, payload : Bytes) -> Bool {
+  let n = payload.length()
+  let hdr_len = if n < 126 { 2 } else if n <= 65535 { 4 } else { 10 }
+  let frame = Bytes::new(hdr_len + n)
+  frame[0] = 0x82.to_byte()
+  if n < 126 {
+    frame[1] = n.to_byte()
+  } else if n <= 65535 {
+    frame[1] = 126.to_byte()
+    frame[2] = ((n >> 8) & 0xFF).to_byte()
+    frame[3] = (n & 0xFF).to_byte()
+  } else {
+    frame[1] = 127.to_byte()
+    for i in 0..<4 { frame[2 + i] = 0.to_byte() }
+    frame[6] = ((n >> 24) & 0xFF).to_byte()
+    frame[7] = ((n >> 16) & 0xFF).to_byte()
+    frame[8] = ((n >> 8) & 0xFF).to_byte()
+    frame[9] = (n & 0xFF).to_byte()
+  }
+  for i in 0..<n { frame[hdr_len + i] = payload[i] }
+  tcp_write(w, fd, frame.to_string()) == frame.length()
+}
+
+fn w7b_ws_recv_bin(w : World, conn : E2eWsBuf) -> Option[Bytes] {
+  while true {
+    let h2 = match conn.read_exact(w, 2) { Some(b) => b; None => return None }
+    let op = h2[0].to_int() & 0x0F
+    let masked = (h2[1].to_int() & 0x80) != 0
+    let len0 = h2[1].to_int() & 0x7F
+    let plen = if len0 < 126 {
+      len0
+    } else if len0 == 126 {
+      let b2 = match conn.read_exact(w, 2) { Some(b) => b; None => return None }
+      ((b2[0].to_int() & 0xFF) << 8) | (b2[1].to_int() & 0xFF)
+    } else {
+      let b8 = match conn.read_exact(w, 8) { Some(b) => b; None => return None }
+      ((b8[4].to_int() & 0xFF) << 24) | ((b8[5].to_int() & 0xFF) << 16) | ((b8[6].to_int() & 0xFF) << 8) | (b8[7].to_int() & 0xFF)
+    }
+    let mask = if masked { match conn.read_exact(w, 4) { Some(b) => b; None => return None } } else { Bytes::new(4) }
+    let body = if plen > 0 { match conn.read_exact(w, plen) { Some(b) => b; None => return None } } else { Bytes::new(0) }
+    if masked {
+      for i in 0..<plen { body[i] = ((body[i].to_int() & 0xFF) ^ (mask[i & 3].to_int() & 0xFF)).to_byte() }
+    }
+    if op == 8 { return None }
+    if op == 9 {
+      let pong = Bytes::new(2)
+      pong[0] = 0x8A.to_byte()
+      pong[1] = 0.to_byte()
+      let _ = tcp_write(w, conn.fd, pong.to_string())
+      continue
+    }
+    if op == 10 { continue }
+    return Some(body)
+  }
+  None
+}
+
+fn w7b_pub_box() -> Result[host_runtime::Mailbox[host_http::Publication], String] {
+  host_runtime::Mailbox::new(32)
+}
+
+fn w7b_req_box() -> Result[host_runtime::Mailbox[host_sessions::Request], String] {
+  host_runtime::Mailbox::new(64)
+}
+
+fn w7b_wait_until(w : World, max_ms : Int, pred : () -> Bool) -> Bool {
+  let mut waited = 0
+  while waited < max_ms {
+    if pred() { return true }
+    sleep_ms(w, 20)
+    waited = waited + 20
+  }
+  pred()
+}
+
+extern "C" fn sth_push_sys(kind : Int64, data : Ptr, len : Int64) -> Unit
+
+fn w7b_wake_mesh(wake_id : Int64) -> Unit {
+  sth_push_sys(wake_id, ptr_null(), 0L)
+}
+
+fn w7b_drain_plane_queues(w : World, plane : host_mesh::PlaneInbox) -> (Option[(host_mesh::MemberQueue, Int64)], Option[(host_mesh::PeerQueue, Int64)]) {
+  let mut mq : Option[(host_mesh::MemberQueue, Int64)] = None
+  let mut pq : Option[(host_mesh::PeerQueue, Int64)] = None
+  for _ in 0..<150 {
+    while true {
+      match plane.input.try_recv() {
+        Ok(Some(host_mesh::PlaneMessage::Members(q, wid))) => mq = Some((q, wid))
+        Ok(Some(host_mesh::PlaneMessage::Serve(methods, _, q, wid, _, _, _))) => {
+          if methods.contains("connect.call") { pq = Some((q, wid)) }
+        }
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+    if mq.is_some() && pq.is_some() { break }
+    sleep_ms(w, 10)
+  }
+  (mq, pq)
+}
+
+fn w7b_await_member_told(w : World, plane : host_mesh::PlaneInbox, want_tok : Int64) -> Option[(Int, String)] {
+  for _ in 0..<250 {
+    while true {
+      match plane.input.try_recv() {
+        Ok(Some(host_mesh::PlaneMessage::Told(tok, status, _, body))) if tok == want_tok => return Some((status, body))
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+    sleep_ms(w, 10)
+  }
+  None
+}
+
+fn w7b_await_peer_answered(w : World, plane : host_mesh::PlaneInbox) -> Result[Unit, String] {
+  for _ in 0..<250 {
+    while true {
+      match plane.input.try_recv() {
+        Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(_), _))) => return Ok(())
+        Ok(Some(host_mesh::PlaneMessage::Answered(_, Err(e), _))) => return Err("peer answered Err: " + e)
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+    sleep_ms(w, 10)
+  }
+  Err("peer answer timed out")
+}
+
+// ── 1. CC Async Forwarding E2E through REAL `host_sessions::run` -> `members.pion` `POST /threads/:id/messages` ──
+
+fn test_wave7b_cc_async_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w7b-cc"
+  let s1_ws = data + "/sessions/chat/s1/workspace"
+  if !station_sys::mkdir_p(s1_ws + "/uploads") || !station_sys::mkdir_p(data + "/uploads") { return Err("mkdir w7b-cc") }
+  let cfg_json = "{\"lang\":\"en\",\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}],\"connects\":[{\"id\":\"cl\",\"kind\":\"slack\",\"slack\":{\"botToken\":\"xoxb-test\",\"appToken\":\"xapp-test\"},\"bind\":{\"runtime\":\"claude\"}}]}"
+  if !station_sys::write_file_atomic(data + "/config.json", cfg_json.to_bytes()) { return Err("write cc config") }
+  let staged_path = s1_ws + "/uploads/shot.png"
+  if !station_sys::write_file_atomic(staged_path, "png".to_bytes()) { return Err("write staged upload") }
+
+  // Seed SQLite DB BEFORE starting `host_sessions::run`:
+  let st_init = match station_store::Store::open(data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+  let _ = station_store::install_cc_index(st_init.db)
+  let _ = st_init.db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','ember','thread','claude','cc',?1,'t1',1,1)", [base_codec::json_str(s1_ws)])
+  let chat_id = match st_init.db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('chat','CHAT','1700.1',1) RETURNING id", []) { Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }; _ => 0L }
+  let ok_tid = match st_init.db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','C1','1700.100',1) RETURNING id", []) { Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }; _ => 0L }
+  let fail_tid = match st_init.db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','CFAIL','1700.200',200) RETURNING id", []) { Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }; _ => 0L }
+  let _ = st_init.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','ember',1)", [sql_db::int64_to_json(chat_id)])
+  let _ = st_init.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','cl',1)", [sql_db::int64_to_json(ok_tid)])
+  let _ = st_init.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','cl',200)", [sql_db::int64_to_json(fail_tid)])
+  // Give `ok_tid` 1 spoken entry (at=10, created_at=1), then insert 19 more NEWER empty Slack
+  // threads (created_at=100..118) alongside empty `fail_tid` (created_at=200) = 20 newer empty
+  // targets total. With `threadviews.pion:344` NULL-preserving order, spoken `ok_tid` ranks #1
+  // ahead of all 20 newer empty targets inside `LIMIT 20`.
+  let _ = st_init.db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,1,'message','1700.100','person','u1','spoken ok',10)", [sql_db::int64_to_json(ok_tid)])
+  for i in 0..<19 {
+    let empty_ts = "1800." + i.to_string()
+    let empty_at = 100L + i.to_int64()
+    let empty_tid = match st_init.db.first(
+      "INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('slack:T1','CEMPTY',?1,?2) RETURNING id",
+      [base_codec::json_str(empty_ts), sql_db::int64_to_json(empty_at)],
+    ) {
+      Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+      _ => 0L
+    }
+    if empty_tid > 0L {
+      let _ = st_init.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','cl',?2)", [sql_db::int64_to_json(empty_tid), sql_db::int64_to_json(empty_at)])
+    }
+  }
+  st_init.close()
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen cc") }
+  let port = tcp_local_port(w, lfd)
+  let origin = "http://127.0.0.1:" + port.to_string()
+  let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), origin.as_cstr(), 1)
+
+  let calls : Mutex[Array[String]] = Mutex::new([])
+  let posted_bodies : Mutex[Array[String]] = Mutex::new([])
+  let done_flag = AtomicInt::new(0)
+  let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while done_flag.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        if done_flag.load() != 0 { tcp_close(w, cfd); break }
+        let (method, target, _, body) = w7b_http_read(w, cfd)
+        if method == "" { tcp_close(w, cfd); continue }
+        let g = calls.lock()
+        g.push(method + " " + target)
+        calls.unlock()
+        if target == "/users.lookupByEmail" {
+          if body.contains("ada%40x.com") || body.contains("ada@x.com") {
+            w7b_http_send(w, cfd, 200, "{\"ok\":true,\"user\":{\"id\":\"UADA\"}}")
+          } else {
+            w7b_http_send(w, cfd, 200, "{\"ok\":false,\"error\":\"users_not_found\"}")
+          }
+        } else if target == "/files.getUploadURLExternal" {
+          w7b_http_send(w, cfd, 200, "{\"ok\":true,\"upload_url\":\"" + origin + "/upload/F1\",\"file_id\":\"F1\"}")
+        } else if target == "/upload/F1" {
+          w7b_http_send(w, cfd, 200, "ok")
+        } else if target == "/files.completeUploadExternal" {
+          w7b_http_send(w, cfd, 200, "{\"ok\":true,\"ts\":\"1700.file1\"}")
+        } else if target == "/chat.postMessage" {
+          let pb = posted_bodies.lock()
+          pb.push(body)
+          posted_bodies.unlock()
+          if body.contains("channel=CFAIL") {
+            w7b_http_send(w, cfd, 200, "{\"ok\":false,\"error\":\"not_in_channel\"}")
+          } else {
+            w7b_http_send(w, cfd, 200, "{\"ok\":true,\"ts\":\"1700.900\"}")
+          }
+        } else {
+          w7b_http_send(w, cfd, 404, "{\"ok\":false,\"error\":\"unknown\"}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let admin_box = match w7b_pub_box() { Ok(b) => b; Err(_) => return }
+    let events_box = match w7b_pub_box() { Ok(b) => b; Err(_) => return }
+    let req_box = match w7b_req_box() { Ok(b) => b; Err(_) => return }
+    let ready : Channel[Bool] = Channel::new(1)
+    let stop_actor = host_runtime::CancelToken::new()
+    let plane = host_mesh::PlaneInbox::new()
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop_actor
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c))
+    })
+
+    let res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      if ready.recv() != Some(true) { return Err("host_sessions::run not ready") }
+      let (mq_opt, _) = w7b_drain_plane_queues(w, plane)
+      let (mq, mq_wid) = match mq_opt { Some(pair) => pair; None => return Err("missing MemberQueue from plane") }
+      let viewer_ada = host_mesh::Viewer::{ sub: "u1", email: "Ada@X.com", name: "Ada Lovelace", role: "member", workspace: "", device: "d1", home: true, lock_base: None, lock_proof: None }
+      let viewer_bo = host_mesh::Viewer::{ sub: "u2", email: "bo@x.com", name: "Bo", role: "member", workspace: "", device: "d2", home: true, lock_base: None, lock_proof: None }
+      let post_path = "/threads/" + chat_id.to_string() + "/messages"
+      let hdrs = "{\"stillfail-lang\":\"en\"}"
+
+      // 1) POST /threads/:id/messages WITHOUT `cc` -> 200 OK, 0 Slack calls.
+      let ask1 = host_mesh::MemberAsk::new(viewer_ada, "POST", post_path, hdrs, "{\"text\":\"just here\"}", 101L, plane)
+      let _ = mq.put(host_mesh::MemberNote::Asked(ask1))
+      w7b_wake_mesh(mq_wid)
+      match w7b_await_member_told(w, plane, 101L) {
+        Some((st, _)) if st == 200 => ()
+        Some((st, b)) => return Err("POST without cc returned " + st.to_string() + ": " + b)
+        None => return Err("POST without cc timed out")
+      }
+      sleep_ms(w, 80)
+      let g0 = calls.lock()
+      let n0 = g0.length()
+      calls.unlock()
+      if n0 != 0 { return Err("expected 0 Slack calls without cc, got " + n0.to_string()) }
+
+      // 2) POST /threads/:id/messages WITH `cc: [ok_tid]` + staged attachment -> penetrates `members.pion` -> `connect_pool`!
+      let body2 = "{\"text\":\"and there\",\"cc\":[" + ok_tid.to_string() + "],\"attachments\":[{\"name\":\"shot.png\",\"path\":\"" + staged_path + "\",\"size\":3}]}"
+      let ask2 = host_mesh::MemberAsk::new(viewer_ada, "POST", post_path, hdrs, body2, 102L, plane)
+      let _ = mq.put(host_mesh::MemberNote::Asked(ask2))
+      w7b_wake_mesh(mq_wid)
+      match w7b_await_member_told(w, plane, 102L) {
+        Some((st, _)) if st == 200 => ()
+        Some((st, b)) => return Err("POST with cc returned " + st.to_string() + ": " + b)
+        None => return Err("POST with cc timed out")
+      }
+      let ok_done = w7b_wait_until(w, 3000, fn() -> Bool {
+        match station_store::Store::open(data + "/stillfail.db") {
+          Ok(st) => {
+            let n = match st.db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND author_kind='station'", [sql_db::int64_to_json(ok_tid)]) {
+              Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => 0 }
+              _ => 0
+            }
+            st.close()
+            n >= 1
+          }
+          Err(_) => false
+        }
+      })
+      if !ok_done { return Err("CC destination entry never arrived via members.pion -> connect_pool") }
+
+      let g1 = calls.lock()
+      let seq = g1.to_imm()
+      calls.unlock()
+      if seq.length() != 5 || seq[0] != "POST /users.lookupByEmail" || seq[1] != "POST /files.getUploadURLExternal" || seq[2] != "POST /upload/F1" || seq[3] != "POST /chat.postMessage" || seq[4] != "POST /files.completeUploadExternal" {
+        return Err("unexpected Slack CC call sequence: len=" + seq.length().to_string())
+      }
+      let pb = posted_bodies.lock()
+      let p0 = if pb.length() > 0 { pb[0] } else { "" }
+      posted_bodies.unlock()
+      if !p0.contains("UADA") || (!p0.contains("and+there") && !p0.contains("and%20there")) {
+        return Err("expected <@UADA> mention and body in chat.postMessage, got: " + p0)
+      }
+      let st_chk = match station_store::Store::open(data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+      let dest_row = match st_chk.db.first("SELECT author_kind, text, notice FROM entries WHERE thread=?1 ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(ok_tid)]) {
+        Ok(Some(r)) => r
+        _ => { st_chk.close(); return Err("missing destination entry") }
+      }
+      let d_ak = match sql_db::row_val(dest_row, "author_kind") { Str(x) => x; _ => "" }
+      let d_txt = match sql_db::row_val(dest_row, "text") { Str(x) => x; _ => "" }
+      let d_not = match sql_db::row_val(dest_row, "notice") { Str(x) => x; _ => "" }
+      let deliv_n = match st_chk.db.first("SELECT COUNT(*) AS n FROM deliveries WHERE thread=?1", [sql_db::int64_to_json(ok_tid)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => -1 }
+        _ => -1
+      }
+      st_chk.close()
+      if d_ak != "station" || !d_txt.contains("<@UADA>") || !d_not.contains("station.cc.said") || !d_not.contains("restAt") || deliv_n != 0 {
+        return Err("unexpected dest entry or deliveries: ak=" + d_ak + " deliv=" + deliv_n.to_string())
+      }
+
+      // 3) Failure in Slack post (`not_in_channel`) -> 0 entries in CFAIL thread, `station.cc.failed` notice in origin chat!
+      let body3 = "{\"text\":\"hi\",\"cc\":[" + fail_tid.to_string() + "]}"
+      let ask3 = host_mesh::MemberAsk::new(viewer_bo, "POST", post_path, hdrs, body3, 103L, plane)
+      let _ = mq.put(host_mesh::MemberNote::Asked(ask3))
+      w7b_wake_mesh(mq_wid)
+      match w7b_await_member_told(w, plane, 103L) {
+        Some((st, _)) if st == 200 => ()
+        _ => return Err("POST with failing cc did not return 200")
+      }
+      let fail_done = w7b_wait_until(w, 3000, fn() -> Bool {
+        match station_store::Store::open(data + "/stillfail.db") {
+          Ok(st) => {
+            let n = match st.db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND author_kind='station' AND notice LIKE '%station.cc.failed%'", [sql_db::int64_to_json(chat_id)]) {
+              Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => 0 }
+              _ => 0
+            }
+            st.close()
+            n >= 1
+          }
+          Err(_) => false
+        }
+      })
+      if !fail_done { return Err("missing station.cc.failed notice in origin chat") }
+      let st_f = match station_store::Store::open(data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+      let fail_dest_n = match st_f.db.first("SELECT COUNT(*) AS n FROM entries WHERE thread=?1", [sql_db::int64_to_json(fail_tid)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => -1 }
+        _ => -1
+      }
+      st_f.close()
+      if fail_dest_n != 0 { return Err("failed cc must leave 0 entries in dest thread") }
+      Ok(())
+    })()
+
+    host_runtime::cancel(stop_actor)
+    req_box.stop()
+    host_sessions::wake()
+    let _ = outcome.send(res)
+    done_flag.store(1)
+    let wake_fd = tcp_connect(w, "127.0.0.1", port)
+    if wake_fd >= 0 { tcp_close(w, wake_fd) }
+    tcp_close(w, lfd)
+  })
+  let _ = unsetenv("STILLFAIL_SLACK_API".as_cstr())
+  outcome.recv().unwrap_or(Err("no cc e2e outcome"))
+}
+
+// ── 2. Feishu Quoted HTTP GET Call-Count + Concurrent In-Flight Dedupe E2E through REAL `host_sessions::run` ──
+
+fn test_wave7b_feishu_quoted_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w7b-fsq"
+  if !station_sys::mkdir_p(data) { return Err("mkdir w7b-fsq") }
+  let cfg_json = "{\"connects\":[{\"id\":\"fs\",\"kind\":\"feishu\",\"mode\":\"multi-session\",\"feishu\":{\"appId\":\"cli_test\",\"appSecret\":\"sec_test\",\"domain\":\"feishu\"},\"bind\":{\"runtime\":\"claude\",\"profile\":\"cc\"}}],\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}"
+  if !station_sys::write_file_atomic(data + "/config.json", cfg_json.to_bytes()) { return Err("write fsq config") }
+  let st_init = match station_store::Store::open(data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+  st_init.close()
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen fsq") }
+  let port = tcp_local_port(w, lfd)
+  let origin = "http://127.0.0.1:" + port.to_string()
+  let _ = setenv("STILLFAIL_FEISHU_API".as_cstr(), origin.as_cstr(), 1)
+
+  let get_counts : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+  let done_flag = AtomicInt::new(0)
+  let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while done_flag.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        if done_flag.load() != 0 { tcp_close(w, cfd); break }
+        let (method, target, _, _) = w7b_http_read(w, cfd)
+        if method == "" { tcp_close(w, cfd); continue }
+        if target == "/open-apis/auth/v3/tenant_access_token/internal" {
+          w7b_http_send(w, cfd, 200, "{\"code\":0,\"tenant_access_token\":\"t-tok\",\"expire\":7200}")
+        } else if method == "GET" && target.starts_with("/open-apis/im/v1/messages/") {
+          let mid = target.slice(26, target.length())
+          let g = get_counts.lock()
+          g.set(mid, g.get(mid).unwrap_or(0) + 1)
+          get_counts.unlock()
+          if mid == "om_t" {
+            // Delay 150ms so two back-to-back concurrent replies (`om_q` + `om_r`) overlap in-flight!
+            sleep_ms(w, 150)
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"items\":[{\"message_id\":\"om_t\",\"msg_type\":\"text\",\"body\":{\"content\":\"{\\\"text\\\":\\\"原话\\\"}\"},\"sender\":{\"id\":\"ou_bob\",\"sender_type\":\"user\"}}]}}")
+          } else if mid == "om_bot9" {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"items\":[{\"message_id\":\"om_bot9\",\"msg_type\":\"text\",\"body\":{\"content\":\"{\\\"text\\\":\\\"之前的回答\\\"}\"},\"sender\":{\"id\":\"cli_test\",\"sender_type\":\"app\"}}]}}")
+          } else if mid == "om_gone" {
+            w7b_http_send(w, cfd, 200, "{\"code\":230011,\"msg\":\"The message was recalled\"}")
+          } else if mid == "om_img" {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"items\":[{\"message_id\":\"om_img\",\"msg_type\":\"image\",\"body\":{\"content\":\"{\\\"image_key\\\":\\\"img_k\\\"}\"},\"sender\":{\"id\":\"ou_bob\",\"sender_type\":\"user\"}}]}}")
+          } else {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"items\":[{\"message_id\":\"" + mid + "\",\"msg_type\":\"text\",\"body\":{\"content\":\"{\\\"text\\\":\\\"other\\\"}\"},\"sender\":{\"id\":\"ou_bob\",\"sender_type\":\"user\"}}]}}")
+          }
+        } else {
+          w7b_http_send(w, cfd, 404, "{\"code\":404}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let admin_box = match w7b_pub_box() { Ok(b) => b; Err(_) => return }
+    let events_box = match w7b_pub_box() { Ok(b) => b; Err(_) => return }
+    let req_box = match w7b_req_box() { Ok(b) => b; Err(_) => return }
+    let ready : Channel[Bool] = Channel::new(1)
+    let stop_actor = host_runtime::CancelToken::new()
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop_actor
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c)
+    })
+
+    let res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      if ready.recv() != Some(true) { return Err("fsq host_sessions::run not ready") }
+      let send_in = fn(tts : String, mts : String, txt : String, mention : Bool, parent : String) -> Unit {
+        if parent != "" { host_connects::feishu_record_inbound_parent("fs", mts, parent) }
+        let ev = host_connects::ConnectInboundEvent::{
+          kind: "feishu", connect_id: "fs", workspace: "", surface: "feishu:fs", channel: "oc_g",
+          thread_ts: tts, message_ts: mts, author: "ou_alice", text: txt, attachments: None,
+          is_mention: mention, bind_runtime: "claude", bind_profile: "cc", explicit_runtime: "",
+          explicit_model: "", ack: None, files_json: "", quoted: "",
+          from_bot: false,
+        }
+        let _ = req_box.send(host_sessions::Request::ConnectInbound(ev))
+        host_sessions::wake()
+      }
+
+      // Case A: already-present `om_a` quoted by `om_b` -> 0 GETs!
+      send_in("om_a", "om_a", "帮我看看", true, "")
+      let got_a = w7b_wait_until(w, 2000, fn() -> Bool {
+        match station_store::Store::open(data + "/stillfail.db") {
+          Ok(st) => {
+            let ok = match st.db.first("SELECT 1 FROM entries WHERE ts='om_a'", []) { Ok(Some(_)) => true; _ => false }
+            st.close()
+            ok
+          }
+          Err(_) => false
+        }
+      })
+      if !got_a { return Err("om_a not stored") }
+      send_in("om_a", "om_b", "就是这条", true, "om_a")
+
+      // Case B: CONCURRENT double reply (`om_q` + `om_r`) quoting `om_t` while 150ms GET is in-flight -> exact 1 GET!
+      send_in("om_q", "om_q", "看看这个", true, "om_t")
+      send_in("om_q", "om_r", "再补一句", false, "om_t")
+
+      // Cases C, D, E: bot's own `om_bot9`, recalled `om_gone`, quoted image `om_img`
+      send_in("om_qb", "om_qb", "再解释一下", true, "om_bot9")
+      send_in("om_qg", "om_qg", "这个呢", true, "om_gone")
+      send_in("om_qi", "om_qi", "这张图是什么", true, "om_img")
+
+      let all_stored = w7b_wait_until(w, 4000, fn() -> Bool {
+        match station_store::Store::open(data + "/stillfail.db") {
+          Ok(st) => {
+            let n = match st.db.first("SELECT COUNT(*) AS n FROM entries WHERE ts IN ('om_b','om_q','om_r','om_qb','om_qg','om_qi')", []) {
+              Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => 0 }
+              _ => 0
+            }
+            st.close()
+            n == 6
+          }
+          Err(_) => false
+        }
+      })
+      if !all_stored { return Err("not all 6 quoted inbound entries stored via real actor") }
+
+      let g = get_counts.lock()
+      let c_a = g.get("om_a").unwrap_or(0)
+      let c_t = g.get("om_t").unwrap_or(0)
+      let c_bot = g.get("om_bot9").unwrap_or(0)
+      let c_gone = g.get("om_gone").unwrap_or(0)
+      let c_img = g.get("om_img").unwrap_or(0)
+      get_counts.unlock()
+
+      if c_a != 0 { return Err("expected 0 GETs for already-present om_a, got " + c_a.to_string()) }
+      if c_t != 1 { return Err("expected exactly 1 GET for concurrent om_q+om_r quoting om_t, got " + c_t.to_string()) }
+      if c_bot != 1 || c_gone != 1 || c_img != 1 { return Err("expected 1 GET each for bot/gone/img") }
+
+      let st = match station_store::Store::open(data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+      let q_txt = match st.db.first("SELECT text FROM entries WHERE ts='om_q'", []) { Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(x) => x; _ => "" }; _ => "" }
+      let r_txt = match st.db.first("SELECT text FROM entries WHERE ts='om_r'", []) { Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(x) => x; _ => "" }; _ => "" }
+      let qb_txt = match st.db.first("SELECT text FROM entries WHERE ts='om_qb'", []) { Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(x) => x; _ => "" }; _ => "" }
+      let qg_txt = match st.db.first("SELECT text FROM entries WHERE ts='om_qg'", []) { Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(x) => x; _ => "" }; _ => "" }
+      let def_n = match st.db.first("SELECT COUNT(*) AS n FROM deferred_files WHERE file_id='img_k'", []) { Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => 0 }; _ => 0 }
+      st.close()
+      if !q_txt.contains("> 原话") || r_txt != "再补一句" || qb_txt != "再解释一下" || qg_txt != "这个呢" || def_n != 1 {
+        return Err("quoted text/deferred mismatch: q=" + q_txt + " r=" + r_txt + " qb=" + qb_txt + " qg=" + qg_txt + " def=" + def_n.to_string())
+      }
+      Ok(())
+    })()
+
+    host_runtime::cancel(stop_actor)
+    req_box.stop()
+    host_sessions::wake()
+    let _ = outcome.send(res)
+    done_flag.store(1)
+    let wake_fd = tcp_connect(w, "127.0.0.1", port)
+    if wake_fd >= 0 { tcp_close(w, wake_fd) }
+    tcp_close(w, lfd)
+  })
+  let _ = unsetenv("STILLFAIL_FEISHU_API".as_cstr())
+  outcome.recv().unwrap_or(Err("no fsq e2e outcome"))
+}
+
+// ── 3. Feishu WS Protobuf + Real 1s Trailing-Edge Flush + Hub MCP `chat_post` `oc_`/`ou_` + Contact Cache E2E ──
+
+fn test_wave7b_feishu_ws_and_surface_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/w7b-fsws"
+  if !station_sys::mkdir_p(data + "/mesh") { return Err("mkdir w7b-fsws") }
+  if !station_sys::write_file_atomic(data + "/mesh/cloud.json", "{\"station\":\"st-here\",\"workspace\":\"ws1\"}".to_bytes()) { return Err("write fsws cloud.json") }
+  let cfg_json = "{\"lang\":\"zh\",\"connects\":[{\"id\":\"fs\",\"kind\":\"feishu\",\"workspace\":\"ws1\",\"feishu\":{\"appId\":\"cli_ws\",\"appSecret\":\"sec_ws\",\"domain\":\"feishu\",\"directThreads\":true},\"bind\":{\"runtime\":\"claude\",\"profile\":\"cc\"}},{\"id\":\"fs_flat\",\"kind\":\"feishu\",\"workspace\":\"ws1\",\"feishu\":{\"appId\":\"cli_ws\",\"appSecret\":\"sec_ws\",\"domain\":\"feishu\",\"directThreads\":false},\"bind\":{\"runtime\":\"claude\",\"profile\":\"cc\"}}],\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}"
+  if !station_sys::write_file_atomic(data + "/config.json", cfg_json.to_bytes()) { return Err("write fsws config") }
+
+  // Seed a Feishu session `fs:oc_g:om_a` with token `tok-fs` for real Hub MCP `chat_post` to `oc_`/`ou_`!
+  let st_init = match station_store::Store::open(data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+  let _ = st_init.db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,ws,token,created_at,last_active_at) VALUES('fs:oc_g:om_a','fs','thread','claude','cc','/w/fs','ws1','tok-fs',1,1)")
+  let orig_tid = match st_init.db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('feishu:fs','oc_g','om_a',1) RETURNING id", []) { Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }; _ => 0L }
+  let _ = st_init.db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'fs:oc_g:om_a','fs',1)", [sql_db::int64_to_json(orig_tid)])
+  st_init.close()
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen fsws") }
+  let port = tcp_local_port(w, lfd)
+  let origin = "http://127.0.0.1:" + port.to_string()
+  let ws_origin = "ws://127.0.0.1:" + port.to_string() + "/ws"
+  let _ = setenv("STILLFAIL_FEISHU_API".as_cstr(), origin.as_cstr(), 1)
+
+  let card_puts : Mutex[Array[String]] = Mutex::new([])
+  let card_deletes = AtomicInt::new(0)
+  let batch_get_calls = AtomicInt::new(0)
+  let batch_denied = AtomicInt::new(0)
+  let ws_acks : Mutex[Array[String]] = Mutex::new([])
+  let done_flag = AtomicInt::new(0)
+  let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while done_flag.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        if done_flag.load() != 0 { tcp_close(w, cfd); break }
+        let (method, target, head, body) = w7b_http_read(w, cfd)
+        if method == "" { tcp_close(w, cfd); continue }
+        if target == "/ws" {
+          let mut ws_key = ""
+          for line in head.split("\r\n") {
+            let colon = line.index_of(":")
+            if colon > 0 {
+              let k = line.slice(0, colon).trim()
+              if k == "Sec-WebSocket-Key" || k == "sec-websocket-key" {
+                ws_key = line.slice(colon + 1, line.length()).trim()
+              }
+            }
+          }
+          if ws_key != "" {
+            let sha_hex = crypto::sha1_hex((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes())
+            match base_codec::hex_decode(sha_hex) {
+              Some(sha_bytes) => {
+                let accept = base_codec::base64_encode(sha_bytes)
+                let _ = tcp_write(w, cfd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+                let ev_payload = "{\"header\":{\"event_id\":\"ev1\",\"event_type\":\"im.message.receive_v1\",\"tenant_key\":\"t1\"},\"event\":{\"sender\":{\"sender_id\":{\"open_id\":\"ou_ada\"},\"sender_type\":\"user\"},\"message\":{\"message_id\":\"om_ws1\",\"chat_id\":\"oc_g\",\"chat_type\":\"group\",\"message_type\":\"text\",\"parent_id\":\"om_parent1\",\"content\":\"{\\\"text\\\":\\\"@_user_1 看看\\\"}\",\"mentions\":[{\"key\":\"@_user_1\",\"id\":{\"open_id\":\"ou_bot\"},\"name\":\"Bot\"}]}}}"
+                let frame = host_connects::FeishuFrame::{
+                  seq_id: 1L, log_id: 1L, service: 1, method: 1,
+                  headers: [("type", "event"), ("message_id", "m1")],
+                  payload_encoding: None, payload_type: None, log_id_new: None,
+                  payload: ev_payload.to_bytes(),
+                }
+                let _ = w7b_ws_send_bin(w, cfd, host_connects::feishu_frame_encode(frame))
+                let conn = E2eWsBuf::new(cfd)
+                match w7b_ws_recv_bin(w, conn) {
+                  Some(ack_bytes) => match host_connects::feishu_frame_decode(ack_bytes) {
+                    Ok(ack_f) => {
+                      let g = ws_acks.lock()
+                      g.push(ack_f.payload.to_string())
+                      ws_acks.unlock()
+                    }
+                    Err(_) => ()
+                  }
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          }
+          tcp_close(w, cfd)
+          continue
+        }
+        if target == "/open-apis/auth/v3/tenant_access_token/internal" {
+          w7b_http_send(w, cfd, 200, "{\"code\":0,\"tenant_access_token\":\"t-ws\",\"expire\":7200}")
+        } else if target == "/open-apis/bot/v3/info" {
+          w7b_http_send(w, cfd, 200, "{\"code\":0,\"bot\":{\"open_id\":\"ou_bot\"}}")
+        } else if target == "/callback/ws/endpoint" {
+          w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"URL\":\"" + ws_origin + "\"}}")
+        } else if target == "/open-apis/cardkit/v1/cards" {
+          w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"card_id\":\"card_1\"}}")
+        } else if method == "PUT" && target.starts_with("/open-apis/cardkit/v1/cards/") {
+          let g = card_puts.lock()
+          g.push(body)
+          card_puts.unlock()
+          w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{}}")
+        } else if method == "DELETE" && target.starts_with("/open-apis/im/v1/messages/") {
+          let _ = card_deletes.fetch_add(1)
+          w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{}}")
+        } else if method == "POST" && target.starts_with("/open-apis/im/v1/messages") {
+          if target.contains("receive_id_type=open_id") {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"message_id\":\"om_dm1\",\"chat_id\":\"oc_dmbob\"}}")
+          } else if body.contains("oc_t") {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"message_id\":\"om_t1\",\"thread_id\":\"omt_1\"}}")
+          } else {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"message_id\":\"om_bot1\"}}")
+          }
+        } else if method == "POST" && target.starts_with("/open-apis/contact/v3/users/batch_get_id") {
+          let _ = batch_get_calls.fetch_add(1)
+          if batch_denied.load() != 0 {
+            w7b_http_send(w, cfd, 200, "{\"code\":99991672,\"msg\":\"Access denied\"}")
+          } else if body.contains("ada@example.test") {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"user_list\":[{\"email\":\"ada@example.test\",\"user_id\":\"ou_ada\"}]}}")
+          } else {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"user_list\":[{\"email\":\"bo@example.test\"}]}}")
+          }
+        } else {
+          w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{}}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let admin_box = match w7b_pub_box() { Ok(b) => b; Err(_) => return }
+    let events_box = match w7b_pub_box() { Ok(b) => b; Err(_) => return }
+    let req_box = match w7b_req_box() { Ok(b) => b; Err(_) => return }
+    let ready : Channel[Bool] = Channel::new(1)
+    let stop_actor = host_runtime::CancelToken::new()
+    let plane = host_mesh::PlaneInbox::new()
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop_actor
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c))
+    })
+
+    let res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      if ready.recv() != Some(true) { return Err("fsws host_sessions::run not ready") }
+      let (_, pq_opt) = w7b_drain_plane_queues(w, plane)
+      let (pq, pq_wid) = match pq_opt { Some(pair) => pair; None => return Err("missing PeerQueue for connect.call") }
+
+      // A) Live WS protobuf frame through real `start_live_connects` -> `run_feishu_worker`:
+      let stop_ws = host_runtime::CancelToken::new()
+      let inbound : Channel[host_connects::ConnectInboundEvent] = Channel::new(8)
+      let on_change : Channel[Bool] = Channel::new(8)
+      let ctl : Channel[host_connects::ConnectsCtl] = Channel::new(4)
+      let mut got_ws_ev = false
+      let mut got_parent = ""
+      let _ = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+        scope(w, fn(s2 : Scope) -> Unit {
+          host_connects::start_live_connects(w, s2, data, h.clone(), inbound, on_change, stop_ws, ctl)
+          for _ in 0..<100 {
+            match inbound.try_recv() {
+              Ok(Some(ev)) if ev.kind == "feishu" && ev.message_ts == "om_ws1" => {
+                got_ws_ev = ev.is_mention && ev.channel == "oc_g" && ev.author == "ou_ada"
+                got_parent = host_connects::feishu_take_inbound_parent(ev.connect_id, "om_ws1")
+                break
+              }
+              _ => sleep_ms(w, 20)
+            }
+          }
+          host_runtime::cancel(stop_ws)
+          let _ = ctl.send(host_connects::ConnectsCtl::Reload)
+        })
+      })
+      if !got_ws_ev || got_parent != "om_parent1" {
+        return Err("WS protobuf event not received cleanly: got_ws_ev=" + got_ws_ev.to_string() + " parent=" + got_parent)
+      }
+      let ga = ws_acks.lock()
+      let ack_n = ga.length()
+      ws_acks.unlock()
+      if ack_n < 1 { return Err("expected protobuf WS ACK frame, got 0") }
+
+      // B) Real 1s trailing-edge status-card flush through `connect.call` -> `remote_connects.pion::feishu_working_dispatch`!
+      //    Send "正在运行命令…" ONCE within the first second (NO manual second send!), assert 0 PUTs at 150ms,
+      //    then wait for the real 1s trailing-edge timer to auto-flush PUT sequence=1, then mark spoke + Done -> PUT sequence=2!
+      let send_ccall = fn(call_method : String, args_json : String) -> Unit {
+        let req_str = "{\"method\":\"connect.call\",\"connect\":{\"id\":\"fs\",\"origin\":\"st-here\"},\"op\":\"" + call_method + "\",\"args\":" + args_json + "}"
+        let _ = pq.try_put(host_mesh::PeerRequest::local("ws1", "peer-1", req_str, plane))
+        w7b_wake_mesh(pq_wid)
+      }
+      send_ccall("working", "[{\"channel\":\"oc_g\",\"threadTs\":\"om_a\"},\"om_a\",\"正在思考…\",\"https://still.test/o/w/s/k\"]")
+      w7b_await_peer_answered(w, plane)?
+      // Send progress ONCE immediately (< 100ms after open):
+      send_ccall("working", "[{\"channel\":\"oc_g\",\"threadTs\":\"om_a\"},\"om_a\",\"正在运行命令…\",\"\"]")
+      sleep_ms(w, 150)
+      let gp0 = card_puts.lock()
+      let puts_early = gp0.length()
+      card_puts.unlock()
+      if puts_early != 0 { return Err("expected 0 PUTs within 1s window, got " + puts_early.to_string()) }
+      // Wait for real 1s trailing-edge auto-flush WITHOUT sending any second status event!
+      let flushed = w7b_wait_until(w, 1800, fn() -> Bool {
+        let g = card_puts.lock()
+        let n = g.length()
+        card_puts.unlock()
+        n >= 1
+      })
+      if !flushed { return Err("1s trailing-edge status-card flush did not fire automatically") }
+      w7b_await_peer_answered(w, plane)?
+      let call_mcp = fn(args_json : String) -> Result[String, String] {
+        let ch : Channel[host_http::Reply] = Channel::new(1)
+        let rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"chat_post\",\"arguments\":" + args_json + "}}"
+        let _ = req_box.send(host_sessions::Request::Http(host_sessions::Command::Mcp("Bearer tok-fs", rpc), host_http::Pending::waiting(ch)))
+        host_sessions::wake()
+        match ch.recv() {
+          Some(rep) => Ok(rep.body)
+          None => Err("mcp chat_post no reply")
+        }
+      }
+
+      // Mark spoke via REAL local `Command::Mcp -> chat_post` to `oc_g/om_a` (must mark `spoke=true`
+      // on `connect_stands`), then end turn (`""`) -> PUT sequence=2 with history link and 0 DELETEs!
+      let r_spoke = call_mcp("{\"to\":\"oc_g/om_a\",\"text\":\"好了\"}")?
+      if !r_spoke.contains("Posted to oc_g/om_a") { return Err("local MCP chat_post oc_g/om_a failed: " + r_spoke) }
+      send_ccall("working", "[{\"channel\":\"oc_g\",\"threadTs\":\"om_a\"},\"om_a\",\"\",\"\"]")
+      w7b_await_peer_answered(w, plane)?
+      let gp1 = card_puts.lock()
+      let puts = gp1.to_imm()
+      card_puts.unlock()
+      if puts.length() != 2 || !puts[0].contains("\"sequence\":1") || !puts[0].contains("正在运行命令…") || !puts[1].contains("\"sequence\":2") || !puts[1].contains("https://still.test/o/w/s/k") {
+        return Err("status-card 1s trailing-edge/done mismatch: len=" + puts.length().to_string())
+      }
+      if card_deletes.load() != 0 {
+        return Err("spoken local MCP chat_post turn must not DELETE status card, got " + card_deletes.load().to_string())
+      }
+      // Silent turn (no chat_post) still recalls card via DELETE (1 PUT + 1 DELETE):
+      send_ccall("working", "[{\"channel\":\"oc_g\",\"threadTs\":\"om_b\"},\"om_b\",\"正在运行命令…\",\"\"]")
+      w7b_await_peer_answered(w, plane)?
+      send_ccall("working", "[{\"channel\":\"oc_g\",\"threadTs\":\"om_b\"},\"om_b\",\"仍在运行…\",\"\"]")
+      let silent_flushed = w7b_wait_until(w, 1800, fn() -> Bool {
+        let g = card_puts.lock()
+        let n = g.length()
+        card_puts.unlock()
+        n >= 3
+      })
+      if !silent_flushed { return Err("silent turn 1s trailing-edge PUT did not fire") }
+      w7b_await_peer_answered(w, plane)?
+      send_ccall("working", "[{\"channel\":\"oc_g\",\"threadTs\":\"om_b\"},\"om_b\",\"\",\"\"]")
+      w7b_await_peer_answered(w, plane)?
+      if card_deletes.load() != 1 { return Err("expected 1 DELETE recall on silent turn, got " + card_deletes.load().to_string()) }
+
+      // C) Real Hub MCP `chat_post` to `oc_new`, `oc_t/`, and `ou_bob` through `Request::Http(Command::Mcp)`!
+      let r_oc = call_mcp("{\"to\":\"oc_new\",\"text\":\"大家好\",\"title\":\"项目同步\"}")?
+      if !r_oc.contains("Posted to oc_new/om_bot1") { return Err("Hub chat_post oc_new mismatch: " + r_oc) }
+      let r_topic = call_mcp("{\"to\":\"oc_t/\",\"text\":\"开个话题\"}")?
+      if !r_topic.contains("Posted to oc_t/") || !r_topic.contains("now one of your conversations") { return Err("Hub chat_post oc_t/ mismatch: " + r_topic) }
+      let r_ou = call_mcp("{\"to\":\"ou_bob\",\"text\":\"你好 Bob\"}")?
+      if !r_ou.contains("Posted to ") || !r_ou.contains("now one of your conversations") { return Err("Hub chat_post ou_bob mismatch: " + r_ou) }
+
+      // Verify Hub joined the session `fs:oc_g:om_a` to all 3 new threads in SQLite!
+      let st_chk = match station_store::Store::open(data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+      let joined_n = match st_chk.db.first(
+        "SELECT COUNT(*) AS n FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session='fs:oc_g:om_a' AND t.channel IN ('oc_new','oc_t','oc_dmbob','ou_bob')",
+        [],
+      ) {
+        Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => 0 }
+        _ => 0
+      }
+      st_chk.close()
+      if joined_n != 3 { return Err("Hub chat_post must join session to oc_new, oc_t, oc_dmbob; got " + joined_n.to_string()) }
+
+      // D) Contact `batch_get_id` email cache (feishu.test.ts:1173-1190):
+      let u1 = host_connects::feishu_user_of(w, data, "fs", "ws1", "ws1", "Ada@example.test")
+      let u2 = host_connects::feishu_user_of(w, data, "fs", "ws1", "ws1", "bo@example.test")
+      if u1 != Some("ou_ada") || u2.is_some() { return Err("batch_get_id lookup mismatch") }
+      if batch_get_calls.load() != 2 { return Err("expected 2 batch_get_id HTTP calls, got " + batch_get_calls.load().to_string()) }
+      batch_denied.store(1)
+      let u1_cached = host_connects::feishu_user_of(w, data, "fs", "ws1", "ws1", "ada@example.test")
+      let u2_denied = host_connects::feishu_user_of(w, data, "fs", "ws1", "ws1", "bo@example.test")
+      if u1_cached != Some("ou_ada") || u2_denied.is_some() { return Err("cached email lookup failed under 99991672") }
+      if batch_get_calls.load() != 3 { return Err("expected cache hit (0 extra calls for ada, 1 for bo), got " + batch_get_calls.load().to_string()) }
+      Ok(())
+    })()
+
+    host_runtime::cancel(stop_actor)
+    req_box.stop()
+    host_sessions::wake()
+    let _ = outcome.send(res)
+    done_flag.store(1)
+    let wake_fd = tcp_connect(w, "127.0.0.1", port)
+    if wake_fd >= 0 { tcp_close(w, wake_fd) }
+    tcp_close(w, lfd)
+  })
+  let _ = unsetenv("STILLFAIL_FEISHU_API".as_cstr())
+  outcome.recv().unwrap_or(Err("no fsws e2e outcome"))
+}
+
+fn test_wave7b_cc_feishu_failover_e2e(w : World, base : String) -> Result[Unit, String] {
+  test_wave7b_cc_async_e2e(w, base)?
+  test_wave7b_feishu_quoted_e2e(w, base)?
+  test_wave7b_feishu_ws_and_surface_e2e(w, base)
+}

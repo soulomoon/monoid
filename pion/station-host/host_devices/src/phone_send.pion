@@ -52,6 +52,88 @@ pub struct PhoneSendOutcome {
   pub last_at : Int64
 }
 
+pub struct PhoneFetchFailure {
+  pub error : String
+  pub at : Int64
+  pub size : Int64
+  pub old : Bool
+}
+
+// Mirrors Node `station/src/adb/module.ts:252-253` user-facing error prompts for phone_send.
+pub fn format_phone_send_failure(f : PhoneFetchFailure) -> String {
+  if f.old {
+    "The still.fail app on the phone is too old to take files this way: use adb push, or ask its person to update the app."
+  } else {
+    "Not all there: the phone has " + f.at.to_string() + " of " + f.size.to_string() + " bytes (" + f.error + "). Call phone_send again to go on from there."
+  }
+}
+
+struct PhoneFetchFold {
+  staged : StagedUpload
+  mut last_at : Int64
+}
+
+fn PhoneFetchFold::new(staged : StagedUpload) -> PhoneFetchFold {
+  PhoneFetchFold::{ staged: staged, last_at: 0L }
+}
+
+// Steps one NDJSON line from the phone fetch stream (`station/src/adb/send.ts:51-63`),
+// returning `Some(Ok(outcome))` on completion, `Some(Err(failure))` on error, or `None` on progress.
+fn PhoneFetchFold::step_line(
+  self : PhoneFetchFold,
+  line_str : String,
+  on_progress : (Int64) -> Unit,
+) -> Option[Result[PhoneSendOutcome, PhoneFetchFailure]] {
+  let reply = match adb_wire_proto::PhoneFetchReply::from_json(line_str) {
+    Ok(r) => r
+    Err(e) => {
+      return Some(Err(PhoneFetchFailure::{
+        error: "invalid phone fetch reply: " + e,
+        at: self.last_at,
+        size: self.staged.size,
+        old: false,
+      }))
+    }
+  }
+  match reply.path {
+    Some(p) => {
+      return Some(Ok(PhoneSendOutcome::{
+        saved_path: p,
+        staged_name: self.staged.name,
+        staged_path: self.staged.staged_path,
+        size: self.staged.size,
+        last_at: self.last_at,
+      }))
+    }
+    None => ()
+  }
+  match reply.error {
+    Some(err_msg) => {
+      let at = match reply.at { Some(a) => a; None => self.last_at }
+      let old = reply.at.is_none() && err_msg == "无法识别的通道"
+      return Some(Err(PhoneFetchFailure::{ error: err_msg, at: at, size: self.staged.size, old: old }))
+    }
+    None => ()
+  }
+  match reply.at {
+    Some(at_val) => {
+      self.last_at = at_val
+      on_progress(at_val)
+    }
+    None => ()
+  }
+  None
+}
+
+fn PhoneFetchFold::finish_err(self : PhoneFetchFold, err_msg : String) -> PhoneFetchFailure {
+  let msg = if err_msg == "peer closed stream before line" || err_msg == "eof" || err_msg == "" {
+    "the phone ended the fetch"
+  } else {
+    err_msg
+  }
+  PhoneFetchFailure::{ error: msg, at: self.last_at, size: self.staged.size, old: false }
+}
+
 pub struct PhoneSendHandle {
   pub transfer_id : String
   pub cancel_token : host_runtime::CancelToken
@@ -178,6 +260,13 @@ pub fn stage_phone_send_file(
   let safe = sanitize_upload_basename(if display_name.length() > 0 { display_name } else { resolved })
   let staged_name = prefix + "-" + safe
   let staged_path = uploads_dir + "/" + staged_name
+  let existing_sz = hd_file_size(staged_path.as_cstr())
+  let _ = staged_path.length()
+  if existing_sz == total {
+    let _ = hd_unlink(tmp_path.as_cstr())
+    let _ = tmp_path.length()
+    return Ok(StagedUpload::{ name: staged_name, size: total, staged_path: staged_path })
+  }
   let ren = hd_rename(tmp_path.as_cstr(), staged_path.as_cstr())
   let _ = tmp_path.length()
   let _ = staged_path.length()
@@ -356,6 +445,7 @@ pub fn run_phone_send_worker(
   staged : StagedUpload,
   token : host_runtime::CancelToken,
   done_chan : Channel[Result[PhoneSendOutcome, String]],
+  on_progress : (Int64) -> Unit = fn(_) {},
 ) -> Unit {
   if host_runtime::cancelled(token) {
     let _ = done_chan.send(Err("cancelled"))
@@ -372,7 +462,7 @@ pub fn run_phone_send_worker(
       return
     }
   }
-  run_phone_send_worker_on_fd(w, phone_fd, session_key, staged, token, done_chan)
+  run_phone_send_worker_on_fd(w, phone_fd, session_key, staged, token, done_chan, on_progress=on_progress)
 }
 
 pub fn run_phone_send_worker_on_fd(
@@ -382,9 +472,9 @@ pub fn run_phone_send_worker_on_fd(
   staged : StagedUpload,
   token : host_runtime::CancelToken,
   done_chan : Channel[Result[PhoneSendOutcome, String]],
+  on_progress : (Int64) -> Unit = fn(_) {},
 ) -> Unit {
   let staged_name = staged.name
-  let staged_path = staged.staged_path
   let total_size = staged.size
   if host_runtime::cancelled(token) {
     tcp_close(w, phone_fd)
@@ -409,9 +499,11 @@ pub fn run_phone_send_worker_on_fd(
   }
   let _ = hd_shutdown_wr(phone_fd)
 
-  let mut last_at = 0L
+  let fold = PhoneFetchFold::new(staged)
   let mut carry = Bytes::new(0)
-  let mut result : Result[PhoneSendOutcome, String] = Err("the phone ended the fetch")
+  let mut result : Result[PhoneSendOutcome, String] = Err(
+    format_phone_send_failure(fold.finish_err("peer closed stream before line")),
+  )
   while !host_runtime::cancelled(token) {
     let mut line_str = ""
     let mut nl_idx = -1
@@ -436,41 +528,23 @@ pub fn run_phone_send_worker_on_fd(
           carry = more
         }
         Err(e) => {
-          result = Err(if host_runtime::cancelled(token) { "cancelled" } else { e })
+          result = if host_runtime::cancelled(token) {
+            Err("cancelled")
+          } else {
+            Err(format_phone_send_failure(fold.finish_err(e)))
+          }
           break
         }
       }
     }
-    let reply = match adb_wire_proto::PhoneFetchReply::from_json(line_str) {
-      Ok(r) => r
-      Err(e) => {
-        result = Err("invalid phone fetch reply: " + e)
+    match fold.step_line(line_str, on_progress) {
+      Some(Ok(out)) => {
+        result = Ok(out)
         break
       }
-    }
-    match reply.path {
-      Some(p) => {
-        result = Ok(PhoneSendOutcome::{
-          saved_path: p,
-          staged_name: staged_name,
-          staged_path: staged_path,
-          size: total_size,
-          last_at: last_at,
-        })
+      Some(Err(fail)) => {
+        result = Err(format_phone_send_failure(fail))
         break
-      }
-      None => ()
-    }
-    match reply.error {
-      Some(err_msg) => {
-        result = Err(err_msg)
-        break
-      }
-      None => ()
-    }
-    match reply.at {
-      Some(at_val) => {
-        last_at = at_val
       }
       None => ()
     }
@@ -592,6 +666,10 @@ fn handle_start_phone_send(
         let _ = done.send(Err(e))
       }
       Ok(staged) => {
+        let touch_gid = own_str(spawn_gid)
+        let on_prog = fn(_at : Int64) -> Unit {
+          let _ = actor_mailbox.send(DeviceCommand::TouchPhoneGrant(own_str(touch_gid)))
+        }
         if spawn_use_rev {
           let rep : Channel[Result[(Int, host_runtime::CancelToken, Channel[Result[Unit, String]]), String]] = Channel::new(1)
           let cmd = DeviceCommand::OpenPhoneReverseTunnel(spawn_phone_key, spawn_ws, spawn_sess, spawn_gid, "fetch", false, Some(send_tok), 10000L, rep)
@@ -603,7 +681,7 @@ fn handle_start_phone_send(
               Ok((lfd, ctok, rdy)) => {
                 match await_reverse_tunnel_ready(w, lfd, ctok, rdy, 10000L) {
                   Ok((rfd, rtok)) => {
-                    run_phone_send_worker_on_fd(w, rfd, spawn_sess, staged, rtok, done)
+                    run_phone_send_worker_on_fd(w, rfd, spawn_sess, staged, rtok, done, on_progress=on_prog)
                     host_runtime::cancel(rtok)
                   }
                   Err(e) => { let _ = done.send(Err(e)) }
@@ -612,7 +690,7 @@ fn handle_start_phone_send(
             }
           }
         } else {
-          run_phone_send_worker(w, send_host, send_port, spawn_sess, staged, send_tok, done)
+          run_phone_send_worker(w, send_host, send_port, spawn_sess, staged, send_tok, done, on_progress=on_prog)
         }
         alive.store(0)
       }

@@ -50,13 +50,14 @@ export type Topic =
   | { topic: "machineLoginScreen"; station: string; id: string }
   | { topic: "loginSessions"; account: string }
   // `feedback`: bug reports about still.fail (a cloud from before has none: an error).
-  | { topic: "admin"; account: string; list: "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys" | "hub" }
+  | { topic: "admin"; account: string; list: "me" | "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys" | "hub" }
   | { topic: "adminList"; account: string; list: "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys"; query: string; filter?: string; sort?: string; limit?: number; messages?: number }
   | { topic: "adminItem"; account: string; list: "users" | "workspaces" | "feedback"; id: string }
   | { topic: "adminOverview"; account: string }
   // still.fail's relays and the load on each over the last day or week (a cloud from before has none: a 404).
   | { topic: "adminRelays"; account: string; range?: "day" | "week" }
   | { topic: "adminHubLoad"; account: string; range?: "day" | "week" }
+  | { topic: "adminClientMetrics"; account: string; range?: "day" | "week" }
   // Views: put together by the core from the topics above.
   | { topic: "chats"; scope: string; mine: boolean; watching?: boolean }
   // With `drive`: those with a drive, this machine's (`here`) first.
@@ -115,7 +116,7 @@ export type Topic =
   | { topic: "profiles"; scope: string }
   // What the agents of a scope's stations spent over its last `days` (7 or 30), by day, person, chat, profile and model
   // (client/core-ts/src/views/usage.ts). A core from before it answers an error.
-  | { topic: "usage"; scope: string; days?: number; split?: string; only?: { list: string; key: string }; day?: string; all?: boolean; prices?: boolean }
+  | { topic: "usage"; scope: string; days?: number; split?: string; only?: { list: string; key: string }; day?: string; all?: boolean; prices?: boolean; autoToOwner?: boolean }
   // What the settings say of the scope as a whole: how many stations have the automatic decisions on
   // (client/core-ts/src/views/settings.ts).
   | { topic: "settings"; scope: string }
@@ -151,6 +152,9 @@ export type Topic =
   // A core from before it has neither.
   | { topic: "lock"; workspace: string }
   | { topic: "lockDraft"; workspace: string }
+  // A page that decides of the lock shown (设置 › 安全, the vault, waiting to be let in): what the lock's stations keep
+  // is read while it shows, `lock` and `vaults` alone reading none of it behind a Hub.
+  | { topic: "lockLive"; workspace: string }
   | { topic: "lockPrompts" }
   // A station in several workspaces (client/core-ts/src/views/memberships.ts): the stations of the viewer's other
   // workspaces that could be added to this one, and the workspaces a station is in. A core from before has neither.

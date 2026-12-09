@@ -1,5 +1,5 @@
 // The two kinds of card a chat waits on (2026-11-16, the status refactor):
-// - a system card (a login, a vault's secret, a phone, a rig, a sign-in) is settled only where it is decided: its
+// - a system card (a login, a vault's secret, a phone, a rig, a sign-in, a plugin install) is settled only where it is decided: its
 //   outcome or its withdrawal closes it (closed_cards). A person's message never does: 「稍等我拿手机」 in a Slack
 //   thread must not take the code field of a login away. Several may wait at once in one chat (pending_system_cards).
 // - a conversational card (options, a text field) is settled as a person's message reaches its agent: any person's
@@ -18,7 +18,7 @@ export const systemCardSql = (col: string): string =>
   `(CASE WHEN ${col} IS NULL OR NOT json_valid(${col}) THEN 0 ELSE COALESCE(json_extract(${col}, '$.type') = 'login'` +
   ` OR json_type(${col}, '$.vault') = 'object' OR json_type(${col}, '$.adb') = 'object'` +
   ` OR json_type(${col}, '$.rig') = 'object' OR json_type(${col}, '$.signin') = 'object'` +
-  ` OR json_type(${col}, '$.password') = 'object', 0) END)`;
+  ` OR json_type(${col}, '$.password') = 'object' OR json_type(${col}, '$.plugin') = 'object', 0) END)`;
 
 const isObject = (v: unknown): boolean => v !== null && typeof v === "object" && !Array.isArray(v);
 
@@ -26,7 +26,7 @@ const isObject = (v: unknown): boolean => v !== null && typeof v === "object" &&
 export function isSystemCard(card: unknown): boolean {
   if (!isObject(card)) return false;
   const c = card as Record<string, unknown>;
-  return c.type === "login" || isObject(c.vault) || isObject(c.adb) || isObject(c.rig) || isObject(c.signin) || isObject(c.password);
+  return c.type === "login" || isObject(c.vault) || isObject(c.adb) || isObject(c.rig) || isObject(c.signin) || isObject(c.password) || isObject(c.plugin);
 }
 
 /// Whether the person's message at `n` (SQL) of thread `thread` (SQL) reached an agent: in a still.fail chat any, in a

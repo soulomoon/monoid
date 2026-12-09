@@ -1,0 +1,544 @@
+import "builders_core"
+import "builders_legacy"
+import "host_connects"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+
+// Workspace-activity readiness sinks, module-level enqueue entrypoints, and legacy-said/login step
+// helpers for `ReadIndexBuilder`.
+
+struct WorkspaceActivitySinkState {
+  sinks : Map[String, host_runtime::Mailbox[Request]]
+  undelivered : Map[String, Bool]
+  stopped : Map[String, Bool]
+  pending_archived_stops : Map[String, Map[String, (Int64, String)]]
+  undelivered_archived_stops : Map[String, Array[(String, Int64, String)]]
+}
+
+let WORKSPACE_ACTIVITY_SINKS : Mutex[WorkspaceActivitySinkState] = Mutex::new(
+  WorkspaceActivitySinkState::{
+    sinks: Map::new(),
+    undelivered: Map::new(),
+    stopped: Map::new(),
+    pending_archived_stops: Map::new(),
+    undelivered_archived_stops: Map::new(),
+  },
+)
+
+fn clear_archived_job_stops_stopped(db_path : String) -> Unit {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  let _ = st.stopped.remove(key)
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+}
+
+fn register_workspace_activity_sink(db_path : String, box : host_runtime::Mailbox[Request]) -> Unit {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  st.sinks.set(key, box)
+  let _ = st.stopped.remove(key)
+  let pending = st.undelivered.get(key).unwrap_or(false)
+  let has_archived = match st.undelivered_archived_stops.get(key) { Some(xs) => xs.length() > 0; None => false }
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  if pending || has_archived {
+    let _ = flush_workspace_activity_ready(key)
+  }
+}
+
+fn unregister_workspace_activity_sink(db_path : String) -> Unit {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  let _ = st.sinks.remove(key)
+  let _ = st.undelivered.remove(key)
+  let _ = st.stopped.remove(key)
+  let _ = st.pending_archived_stops.remove(key)
+  let _ = st.undelivered_archived_stops.remove(key)
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+}
+
+fn drain_and_unregister_sessions_sinks(db : sql_db::Db, jobs : station_jobs::JobManager, db_path : String) -> Unit {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  st.stopped.set(key, true)
+  let to_stop : Array[(String, Int64, String)] = []
+  match st.undelivered_archived_stops.get(key) {
+    Some(xs) => {
+      for item in xs { to_stop.push(item) }
+      let _ = st.undelivered_archived_stops.remove(key)
+    }
+    None => ()
+  }
+  match st.pending_archived_stops.get(key) {
+    Some(per_db) => {
+      for skey in per_db.keys() {
+        let (at, stopped_csv) = per_db[skey]
+        to_stop.push((skey, at, stopped_csv))
+      }
+      let _ = st.pending_archived_stops.remove(key)
+    }
+    None => ()
+  }
+  let _ = st.sinks.remove(key)
+  let _ = st.undelivered.remove(key)
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  unregister_session_counts_sink(db_path)
+  for item in to_stop {
+    let (skey, at, stopped_csv) = item
+    let _ = finish_archived_session_job_stops(db, jobs, skey, at, stopped_csv)
+  }
+}
+
+fn handle_workspace_activity_ready(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  connects : Option[host_connects::ConnectsHandle],
+  awaiting : Map[String, Bool],
+  db_path : String,
+) -> Unit {
+  let _ = take_undelivered_workspace_activity_ready(db_path)
+  let waiting_ws : Array[String] = []
+  for ws in awaiting.keys() { waiting_ws.push(ws) }
+  for ws in waiting_ws { handle_workspace_back(w, s, engine, db, owner, connects, awaiting, ws) }
+}
+
+fn has_undelivered_workspace_activity_ready(db_path : String) -> Bool {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  let pending = st.undelivered.get(key).unwrap_or(false)
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  pending
+}
+
+fn should_retry_workspace_activity_ready(db_path : String) -> Bool {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  let has_wa = st.undelivered.get(key).unwrap_or(false)
+  let has_arch = match st.undelivered_archived_stops.get(key) { Some(xs) => xs.length() > 0; None => false }
+  let retry = (has_wa || has_arch) && st.sinks.contains(key)
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  retry
+}
+
+fn take_undelivered_workspace_activity_ready(db_path : String) -> Bool {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  let pending = st.undelivered.get(key).unwrap_or(false)
+  if pending {
+    let _ = st.undelivered.remove(key)
+  }
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  pending
+}
+
+fn flush_workspace_activity_ready(db_path : String) -> Bool {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  let need_wa = st.undelivered.get(key).unwrap_or(false)
+  let queued_arch : Array[(String, Int64, String)] = match st.undelivered_archived_stops.get(key) {
+    Some(xs) => xs
+    None => []
+  }
+  if !need_wa && queued_arch.length() == 0 {
+    WORKSPACE_ACTIVITY_SINKS.unlock()
+    return true
+  }
+  let sink = st.sinks.get(key)
+  if sink.is_none() {
+    WORKSPACE_ACTIVITY_SINKS.unlock()
+    return false
+  }
+  // Atomically take pending items under lock so concurrent callers never duplicate-send or clobber new appends.
+  if need_wa { let _ = st.undelivered.remove(key) }
+  if queued_arch.length() > 0 { let _ = st.undelivered_archived_stops.remove(key) }
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  let box = match sink { Some(b) => b; None => return false }
+  let mut all_ok = true
+  let mut sent_any = false
+  let mut wa_failed = false
+  if need_wa {
+    if box.try_send(Request::WorkspaceActivityReady) {
+      sent_any = true
+    } else {
+      wa_failed = true
+      all_ok = false
+    }
+  }
+  let failed_arch : Array[(String, Int64, String)] = []
+  if queued_arch.length() > 0 {
+    let mut blocked = false
+    for item in queued_arch {
+      if blocked {
+        failed_arch.push(item)
+        continue
+      }
+      let (skey, at, stopped_csv) = item
+      if box.try_send(Request::ArchivedSessionUpJobsDone(skey, at, stopped_csv)) {
+        sent_any = true
+      } else {
+        blocked = true
+        all_ok = false
+        failed_arch.push(item)
+      }
+    }
+  }
+  if wa_failed || failed_arch.length() > 0 {
+    let st2 = WORKSPACE_ACTIVITY_SINKS.lock()
+    if wa_failed { st2.undelivered.set(key, true) }
+    if failed_arch.length() > 0 {
+      let existing = st2.undelivered_archived_stops.get(key).unwrap_or([])
+      for item in existing { failed_arch.push(item) }
+      st2.undelivered_archived_stops.set(key, failed_arch)
+    }
+    WORKSPACE_ACTIVITY_SINKS.unlock()
+  }
+  if sent_any { wake() }
+  all_ok
+}
+
+fn defer_archived_session_up_jobs(db_path : String, session_key : String, now : Int64, stopped_ids_csv : String) -> Bool {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  if !st.sinks.contains(key) || st.stopped.get(key).unwrap_or(false) {
+    WORKSPACE_ACTIVITY_SINKS.unlock()
+    return false
+  }
+  let per_db = match st.pending_archived_stops.get(key) {
+    Some(m) => m
+    None => {
+      let m : Map[String, (Int64, String)] = Map::new()
+      st.pending_archived_stops.set(key, m)
+      m
+    }
+  }
+  per_db.set(session_key, (now, stopped_ids_csv))
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  true
+}
+
+fn notify_archived_session_up_jobs_done(db_path : String, session_key : String) -> Unit {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  let due_entry = match st.pending_archived_stops.get(key) {
+    Some(per_db) => {
+      let found = per_db.get(session_key)
+      let _ = per_db.remove(session_key)
+      if per_db.keys().length() == 0 { let _ = st.pending_archived_stops.remove(key) }
+      found
+    }
+    None => None
+  }
+  match due_entry {
+    Some((at, stopped_csv)) => {
+      let q = st.undelivered_archived_stops.get(key).unwrap_or([])
+      q.push((session_key, at, stopped_csv))
+      st.undelivered_archived_stops.set(key, q)
+      WORKSPACE_ACTIVITY_SINKS.unlock()
+      let _ = flush_workspace_activity_ready(key)
+    }
+    None => WORKSPACE_ACTIVITY_SINKS.unlock()
+  }
+}
+
+fn flush_archived_job_stops_on_stop(db_path : String) -> Unit {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  st.stopped.set(key, true)
+  let mut added = false
+  match st.pending_archived_stops.get(key) {
+    Some(per_db) => {
+      let q = st.undelivered_archived_stops.get(key).unwrap_or([])
+      for skey in per_db.keys() {
+        let (at, stopped_csv) = per_db[skey]
+        q.push((skey, at, stopped_csv))
+        added = true
+      }
+      st.undelivered_archived_stops.set(key, q)
+      let _ = st.pending_archived_stops.remove(key)
+    }
+    None => ()
+  }
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  if added {
+    let _ = flush_workspace_activity_ready(key)
+  }
+}
+
+fn on_read_index_work_finished(db_path : String, work : ReadIndexWork, result : Result[Unit, String]) -> Unit {
+  match work {
+    SessionBindings | ArchiveMarks | ArchiveLast(_) => {
+      if result.is_ok() {
+        let _ = AUTOARCHIVE_BINDINGS_GEN.fetch_add(1)
+      } else {
+        let _ = AUTOARCHIVE_BINDINGS_FAIL_GEN.fetch_add(1)
+      }
+      wake()
+    }
+    SessionUp(session_key) => {
+      if result.is_ok() {
+        let _ = AUTOARCHIVE_BINDINGS_GEN.fetch_add(1)
+      } else {
+        let _ = AUTOARCHIVE_BINDINGS_FAIL_GEN.fetch_add(1)
+      }
+      notify_archived_session_up_jobs_done(db_path, session_key)
+      wake()
+    }
+    WorkspaceActivity if result.is_ok() => notify_workspace_activity_ready(db_path)
+    _ => ()
+  }
+}
+
+fn notify_workspace_activity_ready(db_path : String) -> Unit {
+  let key = canonical_db_path(db_path)
+  let st = WORKSPACE_ACTIVITY_SINKS.lock()
+  st.undelivered.set(key, true)
+  WORKSPACE_ACTIVITY_SINKS.unlock()
+  let _ = flush_workspace_activity_ready(key)
+}
+
+pub fn enqueue_job_ends() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_JOB_ENDS])
+    None => ()
+  }
+}
+
+pub fn enqueue_workspace_activity() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_WORKSPACE_ACTIVITY])
+    None => ()
+  }
+}
+
+fn enqueue_awake_waits() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_AWAKE_WAITS])
+    None => ()
+  }
+}
+
+pub fn enqueue_archive_policy() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_ARCHIVE_POLICY])
+    None => ()
+  }
+}
+
+fn enqueue_legacy_said() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_LEGACY_SAID])
+    None => ()
+  }
+}
+
+pub fn enqueue_session_bindings() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_SESSION_BINDINGS])
+    None => ()
+  }
+}
+
+pub fn enqueue_session_bindings_with_cancel(cancel : host_runtime::CancelToken) -> Bool {
+  match active_read_index_builder() {
+    Some(b) => b.try_register_waiter(KEY_SESSION_BINDINGS, cancel).is_some()
+    None => false
+  }
+}
+
+fn enqueue_archive_marks() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_ARCHIVE_MARKS])
+    None => ()
+  }
+}
+
+fn enqueue_archive_marks_with_cancel(cancel : host_runtime::CancelToken) -> Bool {
+  match active_read_index_builder() {
+    Some(b) => b.try_register_waiter(KEY_ARCHIVE_MARKS, cancel).is_some()
+    None => false
+  }
+}
+
+fn ReadIndexBuilder::prepare_archive_marks(self : ReadIndexBuilder, cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  self.wait_key(KEY_ARCHIVE_MARKS, cancel)
+}
+
+fn ReadIndexBuilder::prepare_latest_thread(self : ReadIndexBuilder, session : String, cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  if session == "" { return Ok(()) }
+  self.wait_key(KEY_LATEST_THREAD_PREFIX + session, cancel)
+}
+
+pub fn ReadIndexBuilder::waiter_count(self : ReadIndexBuilder, key : String) -> Int {
+  let ws_map = self.waiters.lock()
+  let n = match ws_map.get(key) { Some(xs) => xs.length(); None => 0 }
+  self.waiters.unlock()
+  n
+}
+
+pub fn ReadIndexBuilder::prepare_session_bindings(self : ReadIndexBuilder, cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  self.wait_key(KEY_SESSION_BINDINGS, cancel)
+}
+
+pub fn ReadIndexBuilder::prepare_session_list(self : ReadIndexBuilder, cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  self.wait_key(KEY_SESSION_LIST, cancel)
+}
+
+pub fn ReadIndexBuilder::prepare_session_directory(self : ReadIndexBuilder, cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  self.wait_key(KEY_SESSION_DIR, cancel)
+}
+
+pub fn ReadIndexBuilder::prepare_session_up_jobs(self : ReadIndexBuilder, sessions : Array[String], cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  for s in sessions {
+    if s == "" { continue }
+    self.wait_key(KEY_SESSION_PREFIX + s, cancel)?
+  }
+  Ok(())
+}
+
+pub fn ReadIndexBuilder::prepare_session_chat(self : ReadIndexBuilder, sessions : Array[String], cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  for s in sessions {
+    if s == "" { continue }
+    self.wait_key(KEY_CHAT_PREFIX + s, cancel)?
+  }
+  Ok(())
+}
+
+pub fn enqueue_session_directory() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_SESSION_DIR])
+    None => ()
+  }
+}
+
+pub fn enqueue_process_jobs() -> Unit {
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_PROCESS_JOBS])
+    None => ()
+  }
+}
+
+let KEY_LATEST_THREAD_PREFIX : String = "lt:"
+
+let LATEST_THREAD_REQUESTER_SLOT : Mutex[Array[(Int, (String) -> Unit)]] = Mutex::new([])
+
+let LATEST_THREAD_REQ_SEQ : AtomicInt = AtomicInt::new(0)
+
+fn follow_latest_thread_requests(on_request : (String) -> Unit) -> () -> Unit {
+  let gen = LATEST_THREAD_REQ_SEQ.fetch_add(1) + 1
+  let slot = LATEST_THREAD_REQUESTER_SLOT.lock()
+  slot.clear()
+  slot.push((gen, on_request))
+  LATEST_THREAD_REQUESTER_SLOT.unlock()
+  fn() -> Unit {
+    let cur = LATEST_THREAD_REQUESTER_SLOT.lock()
+    if cur.length() > 0 && cur[0].0 == gen {
+      cur.clear()
+    }
+    LATEST_THREAD_REQUESTER_SLOT.unlock()
+  }
+}
+
+fn enqueue_latest_thread(session : String) -> Unit {
+  if session == "" { return }
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_LATEST_THREAD_PREFIX + session])
+    None => ()
+  }
+}
+
+fn request_latest_thread(session : String) -> Unit {
+  if session == "" { return }
+  let slot = LATEST_THREAD_REQUESTER_SLOT.lock()
+  let handler : Option[(String) -> Unit] = if slot.length() > 0 { Some(slot[0].1) } else { None }
+  LATEST_THREAD_REQUESTER_SLOT.unlock()
+  match handler {
+    Some(f) => f(session)
+    None => enqueue_latest_thread(session)
+  }
+}
+
+fn step_latest_thread(db : sql_db::Db, session : String) -> Result[Bool, builders_core::StepError] {
+  match station_store::install_latest_thread_index(db) {
+    Ok(_) => builders_requested::cc_latest_step(db, session, limit=64)
+    Err(e) => Err(builders_core::StepError::Sql(e))
+  }
+}
+
+fn is_step_busy(e : builders_core::StepError) -> Bool {
+  match e {
+    builders_core::StepError::Sql(sq) => sql_db::is_busy(sq)
+    _ => false
+  }
+}
+
+fn step_error_text(e : builders_core::StepError) -> String {
+  match e {
+    builders_core::StepError::Sql(sq) => sq.message
+    builders_core::StepError::App(m) => m
+    builders_core::StepError::Fallback => "index step fell back"
+  }
+}
+
+pub fn enqueue_session_chat(session : String) -> Unit {
+  if session == "" { return }
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys([KEY_CHAT_PREFIX + session])
+    None => ()
+  }
+}
+
+pub fn enqueue_read_signals(signals : readops_core::ReadSignals) -> Unit {
+  let keys : Array[String] = []
+  if signals.prepare_workspace_up_jobs {
+    keys.push(KEY_WORKSPACE_UP)
+  }
+  match signals.prepare_up_jobs {
+    Some(session) => keys.push(KEY_SESSION_PREFIX + session)
+    None => ()
+  }
+  if keys.length() == 0 {
+    return
+  }
+  match active_read_index_builder() {
+    Some(b) => b.enqueue_keys(keys)
+    None => ()
+  }
+}
+
+fn step_legacy_said(db : sql_db::Db) -> Result[Bool, builders_core::StepError] {
+  match db.has_schema("view", "legacy_said") {
+    Ok(false) => return Ok(true)
+    Ok(true) => ()
+    Err(e) => return Err(builders_core::StepError::Sql(e))
+  }
+  match db.first("SELECT version,scanned FROM legacy_said_meta WHERE id=1", []) {
+    Ok(Some(r)) if sql_db::row_int(r, "version") == 1 && sql_db::row_int(r, "scanned") == 1 => {
+      match db.first("SELECT 1 FROM legacy_said_dirty LIMIT 1", []) {
+        Ok(None) => return Ok(true)
+        Ok(Some(_)) => ()
+        Err(e) => return Err(builders_core::StepError::Sql(e))
+      }
+    }
+    Ok(_) => ()
+    Err(e) => return Err(builders_core::StepError::Sql(e))
+  }
+  builders_legacy::said_maintenance(db)
+}
+
+fn step_legacy_login(db : sql_db::Db) -> Result[Bool, builders_core::StepError] {
+  match db.has_schema("table", "login_card_meta") {
+    Ok(false) => return Ok(true)
+    Ok(true) => ()
+    Err(e) => return Err(builders_core::StepError::Sql(e))
+  }
+  match db.first("SELECT version,scanned FROM login_card_meta WHERE id=1", []) {
+    Ok(Some(r)) if sql_db::row_int(r, "version") == 1 && sql_db::row_int(r, "scanned") == 1 => return Ok(true)
+    Ok(_) => ()
+    Err(e) => return Err(builders_core::StepError::Sql(e))
+  }
+  builders_legacy::login_cards_maintenance(db)
+}

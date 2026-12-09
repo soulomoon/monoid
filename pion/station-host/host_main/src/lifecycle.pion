@@ -1,22 +1,222 @@
 import "base_codec"
 import "host_passwords"
+import "host_upkeep"
+import "station_ops"
 import "station_sys"
 import "host_http"
 import "net"
 import "host_runtime"
 import "json"
+import "host_mesh"
+import "sql_db"
 
 enum Control { Signal; ChannelReady; Directory; Previous }
 
-fn supervise(w : World, data : String, dir : String, ver : String, mcp : Int, api : Int, control : Launcher, signals : Int, watch : Int, token : host_runtime::CancelToken, events : host_runtime::Mailbox[host_http::Publication]) -> Result[Unit, String] {
+fn supervise(w : World, data : String, dir : String, ver : String, mcp : Int, api : Int, control : Launcher, signals : Int, watch : AtomicInt, token : host_runtime::CancelToken, events : host_runtime::Mailbox[host_http::Publication], plane : Option[host_mesh::PlaneInbox] = None, carried_wait_ms : Int64 = 5000L) -> Result[Unit, String] {
   let r : host_runtime::Reactor[Control] = host_runtime::Reactor::open(w, token)?
-  let res = supervise_with(w, data, dir, ver, mcp, api, control, signals, watch, r, token, events)
+  let monitor = HealthMonitor::new()
+  let mut res : Result[Unit, String] = Ok(())
+  match plane {
+    Some(p) => {
+      let probe_stop = host_runtime::CancelToken::new()
+      let probe_box : host_runtime::Mailbox[Bool] = host_runtime::Mailbox::new(1)?
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit { run_peer_probe_worker(w, data, p, probe_stop, monitor, probe_box) })
+        res = supervise_with(w, data, dir, ver, mcp, api, control, signals, watch, r, token, events, plane=Some(p), carried_wait_ms=carried_wait_ms, monitor=Some(monitor), probe_box=Some(probe_box))
+        host_runtime::cancel(probe_stop)
+        probe_box.stop()
+      })
+      probe_box.release(w)
+    }
+    None => {
+      res = supervise_with(w, data, dir, ver, mcp, api, control, signals, watch, r, token, events, plane=None, carried_wait_ms=carried_wait_ms, monitor=Some(monitor), probe_box=None)
+    }
+  }
   r.close(w)
   res
 }
 
-fn supervise_with(w : World, data : String, dir : String, ver : String, mcp : Int, api : Int, control : Launcher, signals : Int, watch : Int, r : host_runtime::Reactor[Control], token : host_runtime::CancelToken, events : host_runtime::Mailbox[host_http::Publication]) -> Result[Unit, String] {
-  if !r.add(w,watch,Directory,net::EV_READ) || !r.add(w, signals, Signal, net::EV_READ) || (control.fd >= 0 && !r.add(w, control.fd, ChannelReady, net::EV_READ)) { return Err("cannot watch launcher") }
+/// Writes `health.json` with transient rename-lock retry, logs write errors without aborting
+/// `supervise_with`, and publishes the periodic `"health"` event when `events` is `Some`.
+fn supervise_write_health_with(
+  dir : String,
+  update : String,
+  pid : Int,
+  seq : Int,
+  events : Option[host_runtime::Mailbox[host_http::Publication]],
+  token : host_runtime::CancelToken,
+  write_fn : (String, String, Int, Int) -> Result[Unit, String],
+  on_err : (String) -> Unit,
+) -> Result[Unit, String] {
+  match write_fn(dir + "/health.json", update, pid, seq) {
+    Ok(_) => ()
+    Err(e) => on_err("health write failed: " + e)
+  }
+  match events {
+    Some(ev) => if !ev.send(host_http::Publication::{ name: "health", data: update }) {
+      return if host_runtime::cancelled(token) { Ok(()) } else { Err("events actor exited") }
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+struct SuperviseLoopOps {
+  add_watch : (Int) -> Bool
+  remove_watch : (Int) -> Unit
+  close_watch : (Int) -> Unit
+  clear_watch : (Int) -> Int
+  now_us : () -> Int64
+  wait_events : (Int) -> Result[Array[host_runtime::Ready[Control]], String]
+  on_heartbeat : (Int) -> Result[Bool, String]
+  on_channel_ready : () -> Result[Bool, String]
+  poll_carried : (Int64) -> Int64
+  answer_requests : () -> Unit
+  log_err : (String) -> Unit
+  log_slow_sql : (sql_db::SqlQueryWindow) -> Unit
+}
+
+fn take_watch_fd(watch : AtomicInt) -> Int {
+  let fd = watch.load()
+  if fd >= 0 { watch.store(-1) }
+  fd
+}
+
+fn disable_watch_once_with(
+  watch : AtomicInt,
+  remove_watch : (Int) -> Unit,
+  close_watch : (Int) -> Unit,
+  log_err : (String) -> Unit,
+) -> Unit {
+  let fd = take_watch_fd(watch)
+  if fd >= 0 {
+    remove_watch(fd)
+    close_watch(fd)
+    log_err("run directory watch failed; falling back to heartbeat polling")
+  }
+}
+
+fn handle_directory_watch_event(
+  watch : AtomicInt,
+  mask : Int,
+  clear_watch : (Int) -> Int,
+  remove_watch : (Int) -> Unit,
+  close_watch : (Int) -> Unit,
+  log_err : (String) -> Unit,
+) -> Unit {
+  if (mask & net::EV_ERR) != 0 {
+    disable_watch_once_with(watch, remove_watch, close_watch, log_err)
+    return
+  }
+  let fd = watch.load()
+  if fd >= 0 && clear_watch(fd) < 0 {
+    disable_watch_once_with(watch, remove_watch, close_watch, log_err)
+  }
+}
+
+fn disable_watch_once(watch : AtomicInt, ops : SuperviseLoopOps) -> Unit {
+  disable_watch_once_with(watch, ops.remove_watch, ops.close_watch, ops.log_err)
+}
+
+fn drain_or_disable_watch(watch : AtomicInt, ops : SuperviseLoopOps) -> Unit {
+  handle_directory_watch_event(watch, 0, ops.clear_watch, ops.remove_watch, ops.close_watch, ops.log_err)
+}
+
+fn supervise_loop_with(
+  watch : AtomicInt,
+  cpu_profile : CpuProfileCoordinator,
+  ops : SuperviseLoopOps,
+  monitor : Option[HealthMonitor] = None,
+) -> Result[Unit, String] {
+  let initial_fd = watch.load()
+  if initial_fd < 0 {
+    (ops.log_err)("not watching run directory for diagnostic requests")
+  } else if !(ops.add_watch)(initial_fd) {
+    let fd = take_watch_fd(watch)
+    if fd >= 0 { (ops.close_watch)(fd) }
+    (ops.log_err)("not watching run directory for diagnostic requests")
+  }
+  drain_or_disable_watch(watch, ops)
+  (ops.answer_requests)()
+  let mut next_heartbeat = (ops.now_us)() + 1000000L
+  let mut lag_window_start = (ops.now_us)()
+  let mut health_seq = 1
+  let handle_evs = fn(evs : Array[host_runtime::Ready[Control]]) -> Result[Bool, String] {
+    for event in evs {
+      match event {
+        Cancelled => { cpu_profile.mark_stopping(); return Ok(false) }
+        Source(Signal, _) => { cpu_profile.mark_stopping(); return Ok(false) }
+        Source(ChannelReady, _) => if !(ops.on_channel_ready)()? { cpu_profile.mark_stopping(); return Ok(false) }
+        Source(Directory, mask) => {
+          handle_directory_watch_event(watch, mask, ops.clear_watch, ops.remove_watch, ops.close_watch, ops.log_err)
+          (ops.answer_requests)()
+        }
+        Source(Previous, _) => ()
+        Timeout => ()
+      }
+    }
+    Ok(true)
+  }
+  while true {
+    let now_us = (ops.now_us)()
+    let carried_left = (ops.poll_carried)(now_us)
+    match monitor {
+      Some(mon) => {
+        let (keep_running, next_hb, next_win) = supervise_step_at(
+          ops.now_us,
+          next_heartbeat,
+          lag_window_start,
+          carried_left,
+          mon,
+          fn() -> Result[Bool, String] {
+            if !(ops.on_heartbeat)(health_seq)? {
+              cpu_profile.mark_stopping()
+              return Ok(false)
+            }
+            health_seq += 1
+            drain_or_disable_watch(watch, ops)
+            (ops.answer_requests)()
+            let sql_win = sql_db::take_query_window()
+            if sql_win.slow_count > 0 || sql_win.by.length() > 0 {
+              (ops.log_slow_sql)(sql_win)
+            }
+            Ok(true)
+          },
+          ops.wait_events,
+          handle_evs,
+        )?
+        next_heartbeat = next_hb
+        lag_window_start = next_win
+        if !keep_running { return Ok(()) }
+      }
+      None => {
+        let left = next_heartbeat - now_us
+        if left <= 0L {
+          if !(ops.on_heartbeat)(health_seq)? {
+            cpu_profile.mark_stopping()
+            return Ok(())
+          }
+          health_seq += 1
+          drain_or_disable_watch(watch, ops)
+          (ops.answer_requests)()
+          let sql_win = sql_db::take_query_window()
+          if sql_win.slow_count > 0 || sql_win.by.length() > 0 {
+            (ops.log_slow_sql)(sql_win)
+          }
+          next_heartbeat = (ops.now_us)() + 1000000L
+          continue
+        }
+        let wait_us = if carried_left > 0L && carried_left < left { carried_left } else { left }
+        let evs = (ops.wait_events)(((wait_us + 999L) / 1000L).to_int())?
+        if !handle_evs(evs)? { return Ok(()) }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn supervise_with(w : World, data : String, dir : String, ver : String, mcp : Int, api : Int, control : Launcher, signals : Int, watch : AtomicInt, r : host_runtime::Reactor[Control], token : host_runtime::CancelToken, events : host_runtime::Mailbox[host_http::Publication], plane : Option[host_mesh::PlaneInbox] = None, carried_wait_ms : Int64 = 5000L, monitor : Option[HealthMonitor] = None, probe_box : Option[host_runtime::Mailbox[Bool]] = None, cpu_profile : CpuProfileCoordinator = g_cpu_profile) -> Result[Unit, String] {
+  if !r.add(w, signals, Signal, net::EV_READ) || (control.fd >= 0 && !r.add(w, control.fd, ChannelReady, net::EV_READ)) { return Err("cannot watch launcher") }
   let pid = getpid().to_string()
   let (admin_port, mcp_port) = (tcp_local_port(w, api), tcp_local_port(w, mcp))
   let a = shown_port(admin_port, control.shown_admin).to_string()
@@ -24,54 +224,121 @@ fn supervise_with(w : World, data : String, dir : String, ver : String, mcp : In
   fs_write_atomic_bytes(dir + "/ports.json", ("{\"admin\":" + a + "}").to_bytes())?
   control.ports_id = file_id(dir + "/ports.json")
   fs_write_atomic_bytes(dir + "/hub.json", ("{\"pid\":" + pid + "}").to_bytes())?
-  fs_write_atomic_bytes(dir + "/health.json", health(w,pid,ver).to_bytes())?
+  let write_health = fn(p : String, body : String, p_id : Int, seq : Int) -> Result[Unit, String] {
+    host_upkeep::write_private_retrying(w, p, body, p_id, seq)
+  }
+  let log_health_err = fn(msg : String) -> Unit { io_eprintln(w, msg) }
+  let mon = match monitor { Some(hm) => hm; None => HealthMonitor::new() }
+  let _ = supervise_write_health_with(dir, health(w, pid, ver, plane=plane, monitor=Some(mon)), getpid(), 0, None, token, write_health, log_health_err)
   fs_write_atomic_bytes(dir + "/mcp.json", ("{\"port\":" + m + "}").to_bytes())?
   control.mcp_id = file_id(dir + "/mcp.json")
-  host_clear_watch(watch)
-  answer_requests(w,data,dir)
   // (as the Node station says it: what its agents and the side tests find the door by)
   io_eprintln(w, "agents' door open url=http://127.0.0.1:" + m + "/mcp")
   if control.fd >= 0 {
-    if control.announce(w,ver).is_err() || control.serving(w, admin_port, mcp_port).is_err() { return Ok(()) }
+    if control.announce(w,ver).is_err() || control.serving(w, admin_port, mcp_port).is_err() {
+      control.finish_pending_vault()
+      return Ok(())
+    }
   }
   if !events.send(host_http::Publication::{name: "ready", data: "{\"pid\":" + pid + "}"}) { return if host_runtime::cancelled(token) { Ok(()) } else { Err("events actor exited") } }
-  let mut next_heartbeat = clock_monotonic_us() + 1000000L
-  while true {
-    let left = next_heartbeat - clock_monotonic_us()
-    if left <= 0L {
-      let update = health(w, pid,ver)
-      fs_write_atomic_bytes(dir + "/health.json", update.to_bytes())?
-      host_clear_watch(watch)
-      answer_requests(w,data,dir)
-      if !events.send(host_http::Publication::{name: "health", data: update}) { return if host_runtime::cancelled(token) { Ok(()) } else { Err("events actor exited") } }
-      if control.fd >= 0 { let ping = "{\"heartbeat\":true}\n"; if tcp_write(w,control.fd,ping) != ping.length() { return Ok(()) } }
-      next_heartbeat = clock_monotonic_us() + 1000000L
-      continue
-    }
-    for event in r.wait(w, ((left + 999L) / 1000L).to_int())? {
-      match event {
-        Cancelled => return Ok(())
-        Source(Signal, _) => return Ok(())
-        Source(ChannelReady, _) => if !control.read(w, data, dir)? { return Ok(()) }
-        Source(Directory, _) => { host_clear_watch(watch); answer_requests(w,data,dir) }
-        Source(Previous, _) => ()
-        Timeout => ()
+  let mut next_probe_ms = 0L
+  let mut last_on_mesh = false
+  let mut pending_reprobe = false
+  // timer: bound waiting for a late `"carried"` frame after `wait_for_owner` observed the previous station exit
+  // (if the previous station crashed or was killed without handing over, release `previous_gone` at the deadline).
+  let carried_deadline = if control.expecting_carried() { clock_monotonic_us() + carried_wait_ms * 1000L } else { -1L }
+  let ops = SuperviseLoopOps::{
+    add_watch: fn(fd : Int) -> Bool { r.add(w, fd, Directory, net::EV_READ) },
+    remove_watch: fn(fd : Int) -> Unit { r.remove(w, fd) },
+    close_watch: fn(fd : Int) -> Unit { tcp_close(w, fd) },
+    clear_watch: host_clear_watch,
+    now_us: fn() -> Int64 { clock_monotonic_us() },
+    wait_events: fn(timeout_ms : Int) -> Result[Array[host_runtime::Ready[Control]], String] { r.wait(w, timeout_ms) },
+    on_heartbeat: fn(seq : Int) -> Result[Bool, String] {
+      match (plane, probe_box) {
+        (Some(p), Some(pbox)) => {
+          let cur_on_mesh = p.on_mesh()
+          let (fire, is_attach, keep_pending, next_due) = advance_peer_probe_heartbeat(
+            cur_on_mesh,
+            last_on_mesh,
+            pending_reprobe,
+            clock_now_ms(w),
+            mon,
+            next_probe_ms,
+          )
+          last_on_mesh = cur_on_mesh
+          pending_reprobe = keep_pending
+          next_probe_ms = next_due
+          if fire { let _ = trigger_peer_probe_nonblocking(pbox, is_attach) }
+        }
+        _ => ()
       }
-    }
+      let update = health(w, pid, ver, plane=plane, monitor=Some(mon))
+      supervise_write_health_with(dir, update, getpid(), seq, Some(events), token, write_health, log_health_err)?
+      match control.heartbeat_line() {
+        Some(ping) => if tcp_write(w, control.fd, ping) != ping.length() {
+          control.finish_pending_vault()
+          return Ok(false)
+        }
+        None => ()
+      }
+      Ok(true)
+    },
+    on_channel_ready: fn() -> Result[Bool, String] { control.read(w, data, dir) },
+    poll_carried: fn(now_us : Int64) -> Int64 { control.poll_carried_deadline(now_us, carried_deadline) },
+    answer_requests: fn() -> Unit { answer_requests(w, data, dir, cpu_profile=cpu_profile) },
+    log_err: fn(msg : String) -> Unit { io_eprintln(w, msg) },
+    log_slow_sql: fn(win : sql_db::SqlQueryWindow) -> Unit {
+      for ev in win.slow_events {
+        let mut fields : Array[(String, base_codec::Json)] = [
+          ("sql", base_codec::json_str(ev.sql)),
+          ("ms", base_codec::json_int64(ev.ms)),
+          ("rows", base_codec::json_int(ev.rows)),
+          ("by", base_codec::json_str(ev.by)),
+        ]
+        match ev.failed { Some(err) => fields.push(("error", base_codec::json_str(err))); None => () }
+        host_upkeep::station_log_warn(w, "store", "slow query", fields)
+      }
+      if win.by.length() > 0 {
+        let summary = sql_db::format_longest_waits(win.by)
+        if summary.length() > 0 {
+          host_upkeep::station_log_warn(w, "station", "sql waits", [
+            ("windowQueries", base_codec::json_int(win.count)),
+            ("windowQueriesMs", base_codec::json_int64(win.total_ms)),
+            ("longestQueryMs", base_codec::json_int64(win.max_ms)),
+            ("queriedBy", base_codec::json_str(summary)),
+          ])
+        }
+      }
+    },
   }
-  Ok(())
+  supervise_loop_with(watch, cpu_profile, ops, monitor=Some(mon))
 }
 
 extern "C" fn host_watch_dir(path : Ptr) -> Int
-extern "C" fn host_clear_watch(fd : Int) -> Unit
+extern "C" fn host_clear_watch(fd : Int) -> Int
 extern "C" fn host_owner_fd(pid : Int) -> Int
 extern "C" fn host_file_id(path : Ptr) -> Int64
 
+struct VaultHandoverHooks {
+  export_carried : () -> Option[base_codec::Json]
+  import_carried : (base_codec::Json) -> Unit
+  finish : () -> Unit
+}
+
 struct Launcher {
   fd : Int
+  carries : Bool
+  heartbeats : Bool
+  sleep_capable : Bool
+  sleep_exit : AtomicInt
   mut pending : String
   mut ready : Bool
   carried : Mutex[json::JsonValue]
+  handover : AtomicInt
+  handed_over : AtomicInt
+  took_over : AtomicInt
+  vault_finished : AtomicInt
   // (which files ports.json and mcp.json were as this process wrote them, -1 before: leave_run's)
   mut ports_id : Int64
   mut mcp_id : Int64
@@ -81,6 +348,7 @@ struct Launcher {
   shown_mcp : Int
   shown_admin : Int
   mut passwords : Option[host_passwords::PasswordsService]
+  mut vault : Option[VaultHandoverHooks]
   // The updates, which answer what `stillfail-station channel` and `replace --wait` ask (updates.ts `answerChannelAsk`).
   mut updates : Option[host_upkeep::UpdatesDoor]
 }
@@ -124,19 +392,80 @@ fn default_carried() -> json::JsonValue {
   ])
 }
 
-/// P2-1: Strip the `"passwords"` field from the launcher's carried object once imported so
-/// decrypted grant secrets and box private keys are never retained in `self.carried`.
-fn strip_passwords_field(v : json::JsonValue) -> json::JsonValue {
+fn strip_carried_field(v : json::JsonValue, key : String) -> json::JsonValue {
   match v {
     JObj(fs) => {
       let kept : Array[json::JsonField] = []
       for f in fs {
-        if f.key != "passwords" { kept.push(f) }
+        if f.key != key { kept.push(f) }
       }
       obj(kept)
     }
     _ => v
   }
+}
+
+/// P2-1: Strip the `"passwords"` field from the launcher's carried object once imported so
+/// decrypted grant secrets and box private keys are never retained in `self.carried`.
+fn strip_passwords_field(v : json::JsonValue) -> json::JsonValue {
+  strip_carried_field(v, "passwords")
+}
+
+fn apply_carried_vault_with(carried : json::JsonValue, apply : (base_codec::Json) -> Unit) -> Unit {
+  match field_value(carried, "vault") {
+    JObj(fs) if fs.length() > 0 => match base_codec::json_parse(json::stringify(obj(fs))) {
+      Ok(bj) => apply(bj)
+      Err(_) => ()
+    }
+    _ => ()
+  }
+}
+
+fn Launcher::expecting_carried(self : Launcher) -> Bool {
+  self.carries && self.took_over.load() == 1 && self.handed_over.load() == 0 && self.vault_finished.load() == 0
+}
+
+fn Launcher::finish_pending_vault(self : Launcher) -> Unit {
+  match self.vault {
+    Some(v) => if self.vault_finished.fetch_add(1) == 0 { (v.finish)() }
+    None => ()
+  }
+}
+
+/// Returns remaining microseconds until the handover `"carried"` wait deadline expires (-1 if not waiting or already finished).
+/// When `now_us >= deadline_us`, releases the vault handover barrier once via `finish_pending_vault()` and returns -1.
+fn Launcher::poll_carried_deadline(self : Launcher, now_us : Int64, deadline_us : Int64) -> Int64 {
+  if deadline_us < 0L || !self.expecting_carried() {
+    return -1L
+  }
+  let rem = deadline_us - now_us
+  if rem <= 0L {
+    self.finish_pending_vault()
+    return -1L
+  }
+  rem
+}
+
+fn Launcher::attach_vault_hooks(self : Launcher, hooks : VaultHandoverHooks) -> Unit {
+  self.vault = Some(hooks)
+  let cur = self.carried.lock()
+  apply_carried_vault_with(cur, hooks.import_carried)
+  self.carried.set(strip_carried_field(cur, "vault"))
+  self.carried.unlock()
+  if !self.expecting_carried() {
+    self.finish_pending_vault()
+  }
+}
+
+fn Launcher::attach_vault(self : Launcher, w : World, door : host_vault::VaultDoor, on_finish : () -> Unit = fn() -> Unit { () }) -> Unit {
+  self.attach_vault_hooks(VaultHandoverHooks::{
+    export_carried: fn() -> Option[base_codec::Json] { door.actor.carried_json() },
+    import_carried: fn(bj : base_codec::Json) -> Unit { door.carry_handover(w, bj) },
+    finish: fn() -> Unit {
+      door.finish_handover(w)
+      on_finish()
+    },
+  })
 }
 
 fn apply_carried_passwords(w : World, pw : host_passwords::PasswordsService, carried : json::JsonValue) -> Unit {
@@ -169,31 +498,49 @@ fn Launcher::say(self : Launcher, w : World, text : String) -> Result[Unit,Strin
   if self.fd >= 0 && tcp_write(w,self.fd,line) != line.length() { Err("launcher disconnected") } else { Ok(()) }
 }
 
-fn Launcher::read(self : Launcher, w : World, data : String, dir : String) -> Result[Bool,String] {
-  let chunk = tcp_read(w,self.fd,8192)
-  if chunk == "" { return Ok(false) }
-  let lines = (self.pending + chunk).split("\n")
-  self.pending = lines[lines.length()-1]
-  if self.pending.length() > 8388608 { return Err("oversized launcher message") }
-  for i in 0..<lines.length()-1 {
-    if lines[i] == "" { continue }
-    let m = json::parse(lines[i])?
-    match string_field(m,"op") {
-      "stop" => return Ok(false)
-      "hup" => if data != "" && dir != "" { match self.updates { Some(u) => { heap_request(w, dir); u.hup() }; None => answer_requests(w, data, dir) } }
-      "handover" => {
+fn Launcher::heartbeat_line(self : Launcher) -> Option[String] {
+  if self.fd >= 0 && self.heartbeats { Some("{\"heartbeat\":true}\n") } else { None }
+}
+
+fn Launcher::handle_control_line(
+  self : Launcher,
+  line : String,
+  on_say : (String) -> Result[Unit, String],
+  on_hup : () -> Unit,
+  on_freeze_passwords : () -> Option[json::JsonValue],
+  on_apply_passwords : (json::JsonValue) -> Unit,
+  on_warn : (String) -> Unit = fn(_ : String) -> Unit {},
+) -> Result[Bool, String] {
+  let m = json::parse(line)?
+  match string_field(m, "op") {
+    "stop" => return Ok(false)
+    "hup" => on_hup()
+    "handover" => {
+      if self.carries {
         let cur = self.carried.lock()
-        let out_val = match (self.passwords, cur) {
-          (Some(pw), JObj(fs)) => {
+        let out_val = match cur {
+          JObj(fs) => {
             let merged : Array[json::JsonField] = []
             for f in fs {
-              if f.key != "passwords" { merged.push(f) }
+              if f.key == "passwords" { continue }
+              if f.key == "vault" && self.vault.is_some() { continue }
+              merged.push(f)
             }
-            // P1-1 & P1-4: freeze passwords service before exporting; omit `"passwords"` when empty.
-            match pw.freeze_for_handover(clock_now_ms(w) / 1000L) {
-              Some(pw_j) => match json::parse(base_codec::json_stringify(pw_j)) {
-                Ok(pv) => merged.push(json::field("passwords", pv))
-                Err(_) => ()
+            match on_freeze_passwords() {
+              Some(pv) => merged.push(json::field("passwords", pv))
+              None => ()
+            }
+            // Export live vault boxes, attributed grants, and unsaved secrets; keep empty `"vault": {}` for handover parity.
+            match self.vault {
+              Some(v) => match (v.export_carried)() {
+                Some(vj) => match json::parse(base_codec::json_stringify(vj)) {
+                  Ok(vv) => merged.push(json::field("vault", vv))
+                  Err(_) => {
+                    on_warn("vault handover export parse failed; falling back to empty vault")
+                    merged.push(json::field("vault", obj([])))
+                  }
+                }
+                None => merged.push(json::field("vault", obj([])))
               }
               None => ()
             }
@@ -203,27 +550,73 @@ fn Launcher::read(self : Launcher, w : World, data : String, dir : String) -> Re
         }
         let out = json::stringify(obj([json::field("carry", out_val)]))
         self.carried.unlock()
-        self.say(w, out)?
-        return Ok(false)
+        on_say(out)?
       }
-      "drain" => self.say(w,"{\"drained\":\"idle\"}")?
-      "carried" => match field_value(m,"carried") {
-        JObj(fs) => {
-          let carried_obj = obj(fs)
-          let _ = self.carried.lock()
-          match self.passwords {
-            Some(pw) => {
-              apply_carried_passwords(w, pw, carried_obj)
-              self.carried.set(strip_passwords_field(carried_obj))
-            }
-            None => self.carried.set(carried_obj)
-          }
-          self.carried.unlock()
-        }
-        _ => return Err("invalid handover data")
-      }
-      _ => ()
+      self.handover.store(1)
+      return Ok(false)
     }
+    "drain" => on_say("{\"drained\":\"idle\"}")?
+    "carried" => match field_value(m, "carried") {
+      JObj(fs) => {
+        let mut next_carried = obj(fs)
+        let _ = self.carried.lock()
+        on_apply_passwords(next_carried)
+        if self.passwords.is_some() { next_carried = strip_passwords_field(next_carried) }
+        match self.vault {
+          Some(v) => {
+            apply_carried_vault_with(next_carried, v.import_carried)
+            next_carried = strip_carried_field(next_carried, "vault")
+          }
+          None => ()
+        }
+        self.carried.set(next_carried)
+        self.carried.unlock()
+        self.handed_over.store(1)
+        self.finish_pending_vault()
+      }
+      _ => return Err("invalid handover data")
+    }
+    _ => ()
+  }
+  Ok(true)
+}
+
+fn Launcher::read(self : Launcher, w : World, data : String, dir : String) -> Result[Bool,String] {
+  let chunk = tcp_read(w,self.fd,8192)
+  if chunk == "" {
+    self.finish_pending_vault()
+    return Ok(false)
+  }
+  let lines = (self.pending + chunk).split("\n")
+  self.pending = lines[lines.length()-1]
+  if self.pending.length() > 8388608 { return Err("oversized launcher message") }
+  for i in 0..<lines.length()-1 {
+    if lines[i] == "" { continue }
+    let keep = self.handle_control_line(
+      lines[i],
+      fn(text : String) -> Result[Unit, String] { self.say(w, text) },
+      fn() -> Unit {
+        if data != "" && dir != "" {
+          match self.updates { Some(u) => { heap_request(w, dir); cpu_profile_request(w, dir); u.hup() }; None => answer_requests(w, data, dir) }
+        }
+      },
+      fn() -> Option[json::JsonValue] {
+        match self.passwords {
+          Some(pw) => match pw.freeze_for_handover(clock_now_ms(w) / 1000L) {
+            Some(pw_j) => match json::parse(base_codec::json_stringify(pw_j)) { Ok(pv) => Some(pv); Err(_) => None }
+            None => None
+          }
+          None => None
+        }
+      },
+      fn(carried_obj : json::JsonValue) -> Unit {
+        match self.passwords { Some(pw) => apply_carried_passwords(w, pw, carried_obj); None => () }
+      },
+      on_warn=fn(msg : String) -> Unit {
+        host_upkeep::station_log_warn(w, "vault", msg, [])
+      },
+    )?
+    if !keep { return Ok(false) }
   }
   Ok(true)
 }
@@ -231,7 +624,7 @@ fn Launcher::read(self : Launcher, w : World, data : String, dir : String) -> Re
 fn owner(w : World, path : String) -> Int {
   let m = read_object(w,path).unwrap_or(obj([]))
   let pid = json::as_int(field_value(m,"pid")).unwrap_or(0L)
-  if pid > 0L && pid <= 2147483647L && host_pid_alive(pid.to_int()) == 1 { pid.to_int() } else { 0 }
+  if pid > 0L && pid <= 2147483647L && pid.to_int() != getpid() && host_pid_alive(pid.to_int()) == 1 { pid.to_int() } else { 0 }
 }
 
 fn try_acquire(w : World, dir : String, standalone : Bool) -> Int {
@@ -241,7 +634,7 @@ fn try_acquire(w : World, dir : String, standalone : Bool) -> Int {
   lock
 }
 
-fn acquire(w : World, dir : String, ver : String, control : Launcher, signals : Int, watch : Int) -> Result[Int,String] {
+fn acquire(w : World, dir : String, ver : String, control : Launcher, signals : Int, watch : AtomicInt) -> Result[Int,String] {
   let standalone = control.fd < 0
   let lock = try_acquire(w,dir,standalone)
   if lock == -1 { return Err("cannot lock run directory") }
@@ -253,34 +646,77 @@ fn acquire(w : World, dir : String, ver : String, control : Launcher, signals : 
   result
 }
 
-fn wait_for_owner(w : World, dir : String, control : Launcher, signals : Int, watch : Int, r : host_runtime::Reactor[Control]) -> Result[Int,String] {
-  if !r.add(w,signals,Signal,net::EV_READ) || !r.add(w,watch,Directory,net::EV_READ) || !r.add(w,control.fd,ChannelReady,net::EV_READ) { return Err("cannot watch previous station") }
-  control.say(w,"{\"taking\":true}")?
-  let mut next_taking = clock_monotonic_us() + 5000000L
+struct WaitOwnerOps {
+  add_watch : (Int) -> Bool
+  remove_watch : (Int) -> Unit
+  close_watch : (Int) -> Unit
+  clear_watch : (Int) -> Int
+  try_lock : () -> Int
+  open_owner_fd : () -> Int
+  add_owner : (Int) -> Bool
+  remove_close_owner : (Int) -> Unit
+  wait_events : (Int) -> Result[Array[host_runtime::Ready[Control]], String]
+  on_channel_ready : () -> Result[Bool, String]
+  say_taking : () -> Result[Unit, String]
+  now_us : () -> Int64
+  log_err : (String) -> Unit
+}
+
+fn wait_for_owner_with(watch : AtomicInt, ops : WaitOwnerOps) -> Result[Int, String] {
+  let wfd = watch.load()
+  if wfd >= 0 && !(ops.add_watch)(wfd) {
+    let fd = take_watch_fd(watch)
+    if fd >= 0 { (ops.close_watch)(fd) }
+    (ops.log_err)("not watching run directory for diagnostic requests")
+  }
+  (ops.say_taking)()?
+  let mut next_taking = (ops.now_us)() + 5000000L
   while true {
-    let old = host_owner_fd(owner(w,dir + "/hub.json"))
-    if old >= 0 && !r.add(w,old,Previous,net::EV_READ) { tcp_close(w,old); return Err("cannot watch owner pid") }
-    let lock = try_acquire(w,dir,false)
+    let old = (ops.open_owner_fd)()
+    if old >= 0 && !(ops.add_owner)(old) { return Err("cannot watch owner pid") }
+    let lock = (ops.try_lock)()
     // Without a pidfd the lock can become free without a directory event.
     let retry_ms = if old < 0 { 50 } else { 5000 }
-    let batch = if lock == -2 { r.wait(w,retry_ms) } else { Ok([]) }
-    if old >= 0 { r.remove(w,old); tcp_close(w,old) }
+    let batch = if lock == -2 { (ops.wait_events)(retry_ms) } else { Ok([]) }
+    if old >= 0 { (ops.remove_close_owner)(old) }
     if lock == -1 { return Err("cannot lock run directory") }
     if lock >= 0 { return Ok(lock) }
     for event in batch? {
       match event {
-        Source(ChannelReady,_) => if !control.read(w, "", dir)? { return Ok(-3) }
+        Source(ChannelReady,_) => if !(ops.on_channel_ready)()? { return Ok(-3) }
         Source(Signal,_) => return Ok(-3)
-        Source(Directory,_) => host_clear_watch(watch)
-        Timeout => if clock_monotonic_us() >= next_taking {
-          control.say(w,"{\"taking\":true}")?
-          next_taking = clock_monotonic_us() + 5000000L
+        Source(Directory,mask) => handle_directory_watch_event(watch, mask, ops.clear_watch, ops.remove_watch, ops.close_watch, ops.log_err)
+        Timeout => if (ops.now_us)() >= next_taking {
+          (ops.say_taking)()?
+          next_taking = (ops.now_us)() + 5000000L
         }
         _ => ()
       }
     }
   }
   Err("takeover ended")
+}
+
+fn wait_for_owner(w : World, dir : String, control : Launcher, signals : Int, watch : AtomicInt, r : host_runtime::Reactor[Control]) -> Result[Int,String] {
+  if !r.add(w,signals,Signal,net::EV_READ) || !r.add(w,control.fd,ChannelReady,net::EV_READ) { return Err("cannot watch previous station") }
+  control.took_over.store(1)
+  wait_for_owner_with(watch, WaitOwnerOps::{
+    add_watch: fn(fd : Int) -> Bool { r.add(w, fd, Directory, net::EV_READ) },
+    remove_watch: fn(fd : Int) -> Unit { r.remove(w, fd) },
+    close_watch: fn(fd : Int) -> Unit { tcp_close(w, fd) },
+    clear_watch: host_clear_watch,
+    try_lock: fn() -> Int { try_acquire(w, dir, false) },
+    open_owner_fd: fn() -> Int { host_owner_fd(owner(w, dir + "/hub.json")) },
+    add_owner: fn(fd : Int) -> Bool {
+      if !r.add(w, fd, Previous, net::EV_READ) { tcp_close(w, fd); false } else { true }
+    },
+    remove_close_owner: fn(fd : Int) -> Unit { r.remove(w, fd); tcp_close(w, fd) },
+    wait_events: fn(ms : Int) -> Result[Array[host_runtime::Ready[Control]], String] { r.wait(w, ms) },
+    on_channel_ready: fn() -> Result[Bool, String] { control.read(w, "", dir) },
+    say_taking: fn() -> Result[Unit, String] { control.say(w, "{\"taking\":true}") },
+    now_us: fn() -> Int64 { clock_monotonic_us() },
+    log_err: fn(msg : String) -> Unit { io_eprintln(w, msg) },
+  })
 }
 
 fn file_id(path : String) -> Int64 { host_file_id(path.as_cstr()) }
@@ -299,9 +735,10 @@ fn pid_in(path : String) -> Int64 {
 // own before this one has gone (a Node one renames its status.sock in and writes ports.json as it starts, hub.json as
 // it takes the sessions up), and the launcher's ports.json, its port, stays for the next (as Node leaves it). hub.json
 // and health.json are this process's by the pid they name (sessions/agents.ts), the rest by which file it wrote (`host_file_id`).
-fn leave_run(dir : String, pid : Int64, control : Launcher, status_id : Int64) -> Unit {
+fn leave_run(dir : String, pid : Int64, control : Launcher, status_id : Int64, mcp_unix_id : Int64 = -1L) -> Unit {
   let gone = fn(name : String, mine : Bool) -> Unit { if mine { let _ = station_sys::unlink(dir + "/" + name) } }
   gone("status.sock", status_id >= 0L && file_id(dir + "/status.sock") == status_id)
+  gone("mcp.sock", mcp_unix_id >= 0L && file_id(dir + "/mcp.sock") == mcp_unix_id)
   gone("health.json", pid_in(dir + "/health.json") == pid)
   gone("mcp.json", control.mcp_id >= 0L && file_id(dir + "/mcp.json") == control.mcp_id)
   gone("ports.json", control.fd < 0 && control.ports_id >= 0L && file_id(dir + "/ports.json") == control.ports_id)

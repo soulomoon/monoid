@@ -21,6 +21,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 
 mod ghostty;
+mod job_memory;
 mod shim;
 #[cfg_attr(unix, path = "sys/unix.rs")]
 #[cfg_attr(windows, path = "sys/windows.rs")]
@@ -37,7 +38,8 @@ enum Signal {
 }
 
 const USAGE: &str = "usage: stillfail-runner --dir <run/runners> --id <id> [--cwd <dir>] [--pty <cols>x<rows>] -- <program> <args…>
-       (Windows) stillfail-runner --job -- <program> <args…>";
+       (Windows) stillfail-runner --job -- <program> <args…>
+       (Windows) stillfail-runner --ps | --suspend <pid>… | --resume <pid>…";
 /// How long a runner whose agent has exited waits for a `done` before it cleans up by itself.
 const LINGER: Duration = Duration::from_secs(24 * 3600);
 /// After the agent exits, how long its output may take to end (something it started can hold the pipes open).
@@ -242,6 +244,19 @@ fn main() {
             Some("--") if raw.len() > 2 => sys::run_job(&raw[2], &raw[3..]),
             _ => {
                 eprintln!("stillfail-runner: usage: stillfail-runner --job -- <program> <args…>");
+                std::process::exit(2);
+            }
+        }
+    }
+    // Windows only: the processes for the station's watch over memory, and pausing one (platform/windows.ts).
+    #[cfg(windows)]
+    if let Some(flag @ ("--ps" | "--suspend" | "--resume")) = raw.first().map(String::as_str) {
+        let pids: Option<Vec<u32>> = raw[1..].iter().map(|pid| pid.parse().ok()).collect();
+        match (flag, pids) {
+            ("--ps", Some(pids)) if pids.is_empty() => std::process::exit(sys::print_processes()),
+            ("--suspend" | "--resume", Some(pids)) if !pids.is_empty() => std::process::exit(sys::suspend(&pids, flag == "--suspend")),
+            _ => {
+                eprintln!("stillfail-runner: usage: stillfail-runner --ps | --suspend <pid>… | --resume <pid>…");
                 std::process::exit(2);
             }
         }

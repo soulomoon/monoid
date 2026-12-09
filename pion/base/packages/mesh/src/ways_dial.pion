@@ -31,7 +31,8 @@ fn Mesh::dial_main_raced_k(
   credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
   fresh : Bool,
   k : (effect::Exit[Link]) -> Unit,
-  traceparent : String = "",
+  traceparent : () -> Option[String] = fn() -> Option[String] { None },
+  round : Option[DialRound] = None,
 ) -> Unit {
   self.dialling_main += 1
   self.open_k(
@@ -62,9 +63,13 @@ fn Mesh::dial_main_raced_k(
         effect::Exit::Interrupted => k(effect::Exit::Interrupted)
       }
     },
-    traceparent=traceparent,
+    traceparent=traceparent, round=round,
   )
 }
+
+/// How long a relay that timed out before connecting is passed over, unless a new network comes first (`mesh.ts`
+/// `DEAD_RELAY_MS`).
+pub let dead_relay_ms : Int = 240000
 
 // A relay that timed out before connecting may work again after four minutes or on a new network.
 fn Mesh::live_relays(self : Mesh, candidates : Array[String], other_way : Bool) -> Array[String] {
@@ -90,7 +95,8 @@ fn Mesh::dial_pinned_k(
   credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
   fresh : Bool,
   k : (effect::Exit[Link]) -> Unit,
-  traceparent : String = "",
+  traceparent : () -> Option[String] = fn() -> Option[String] { None },
+  round : Option[DialRound] = None,
 ) -> Unit {
   let generation = self.network_generation
   let key = relay_key(way)
@@ -101,6 +107,7 @@ fn Mesh::dial_pinned_k(
       effect::Exit::Succeeded(link) => k(effect::Exit::Succeeded(link))
       effect::Exit::Interrupted => {
         self.release_pinned()
+        if self.dialing == 0 { self.schedule_hot_sync() }
         k(effect::Exit::Interrupted)
       }
       effect::Exit::Failed(e) => {
@@ -133,7 +140,7 @@ fn Mesh::dial_pinned_k(
                 Some(false) => {
                   let failures = self.relay_timeouts.get(key).unwrap_or(0) + 1
                   if failures >= 2 || !self.on_a_relay(endpoint) {
-                    self.dead_relays.set(key, self.now_ms() + 240000L)
+                    self.dead_relays.set(key, self.now_ms() + dead_relay_ms.to_int64())
                     self.relay_timeouts.remove(key)
                   } else { self.relay_timeouts.set(key, failures) }
                 }
@@ -143,7 +150,7 @@ fn Mesh::dial_pinned_k(
             }
           }
           finish(ex)
-        }, on=Some((way, endpoint)), traceparent=traceparent)
+        }, on=Some((way, endpoint)), traceparent=traceparent, round=round)
       }
     }
   })
@@ -178,7 +185,7 @@ fn Mesh::pinned_endpoint_k(self : Mesh, way : String, k : (effect::Exit[Option[b
   let handed = if at_address { "" } else { self.relay_token_for(key) }
   effect::uninterruptible_k(
     fn(uk : (effect::Exit[Option[base_codec::Json]]) -> Unit) -> Unit {
-      bind_k(self.sh, relays, relay_only, Binding::none(), [], key, relay_token=handed, relay_allowlist=Some(relays), dht=!at_address, fn(bex : effect::Exit[base_codec::Json]) -> Unit {
+      bind_k(self.sh, relays, relay_only, Binding::none(), [], key, relay_token=handed, relay_allowlist=Some(relays), dht=!at_address, backup_timing=self.options.backup_timing, fn(bex : effect::Exit[base_codec::Json]) -> Unit {
         let ours = !self.closed && match self.pinned.get(way) {
           Some(now) => now.uid == uid
           None => false
@@ -278,7 +285,8 @@ fn Mesh::dial_at(
   kind : String,
   credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
   fresh : Bool,
-  traceparent : String = "",
+  traceparent : () -> Option[String] = fn() -> Option[String] { None },
+  round : Option[DialRound] = None,
 ) -> Option[((effect::Exit[Link]) -> Unit) -> Unit] {
   let at = self.said_at(place, kind)
   let ws = self.ways_at(place)
@@ -295,20 +303,28 @@ fn Mesh::dial_at(
       None => ()
     }
   }
-  ws.tried.set(kind, str_join(at, " "))
-  ws.at_dialled_at.set(kind, self.now_ms())
-  ws.at_dialling.set(kind, true)
+  ws.at_dial_sequence += 1
+  let reservation = ws.at_dial_sequence
+  ws.at_dialling.set(kind, reservation)
   Some(fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+    if ws.at_dialling.get(kind) != Some(reservation) {
+      tk(effect::Exit::Interrupted)
+      return
+    }
+    ws.tried.set(kind, str_join(at, " "))
+    ws.at_dialled_at.set(kind, self.now_ms())
     self.dial_pinned_k(
       place,
       kind,
       credentials,
       fresh,
       fn(ex : effect::Exit[Link]) -> Unit {
-        ws.at_dialling.remove(kind)
+        if ws.at_dialling.get(kind) == Some(reservation) {
+          ws.at_dialling.remove(kind)
+        }
         tk(ex)
       },
-      traceparent=traceparent,
+      traceparent=traceparent, round=round,
     )
   })
 }
@@ -342,11 +358,56 @@ fn Mesh::dial_at_if(
   }
   match self.dial_at(place, kind, credentials, false) {
     Some(dial) => {
-      let _ = self.fibers.fork_named("mesh way dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      let _ = self.fork_place_dial(place, "mesh way dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
         self.each_adopted_k(place, [dial], fk)
       })
     }
     None => ()
+  }
+}
+
+/// Fork a dial that can outlive its winning sibling. Keep it under the mesh scope and by place for idle release.
+fn Mesh::fork_place_dial(
+  self : Mesh, place : Place, name : String, body : ((effect::Exit[Unit]) -> Unit) -> Unit,
+) -> effect::Fiber[Unit] {
+  let key = place.map_key()
+  let active = match self.way_dials.get(key) {
+    Some(active) => active
+    None => {
+      let active = Map::new()
+      self.way_dials.set(key, active)
+      active
+    }
+  }
+  // An interrupted fiber may have been stopped before its body started.
+  for old in active.keys() {
+    if let Some(f) = active.get(old) {
+      if f.is_done() { active.remove(old) }
+    }
+  }
+  let id = next_uid()
+  let f = self.fibers.fork_named(name, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    body(fn(ex : effect::Exit[Unit]) -> Unit {
+      if let Some(dials) = self.way_dials.get(key) {
+        if dials.contains(id) {
+          dials.remove(id)
+          if dials.length() == 0 { self.way_dials.remove(key) }
+        }
+      }
+      done(ex)
+    })
+  })
+  active.set(id, f)
+  f
+}
+
+fn Mesh::cancel_place_dials(self : Mesh, place : Place) -> Unit {
+  let key = place.map_key()
+  // Queued fibers can be interrupted before they run a callback.
+  if let Some(ws) = self.ways_of.get(key) { ws.at_dialling.clear() }
+  if let Some(active) = self.way_dials.get(key) {
+    self.way_dials.remove(key)
+    for id in active.keys() { active[id].interrupt() }
   }
 }
 
@@ -363,10 +424,15 @@ fn Mesh::dial_all_k(
   credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
   fresh : Bool,
   k : (effect::Exit[Link]) -> Unit,
-  traceparent : String = "",
+  traceparent : () -> Option[String] = fn() -> Option[String] { None },
   wake : Bool = false,
   suspect : Option[Suspect] = None,
+  existing_round : Option[DialRound] = None,
 ) -> Unit {
+  let round = match existing_round {
+    Some(_) => existing_round
+    None => Some(self.start_dial_round(place))
+  }
   let ws = self.ways_at(place)
   let now = self.now_ms()
   ws.explored_at = Some(now)
@@ -382,28 +448,28 @@ fn Mesh::dial_all_k(
         let hedges = self.pick_hedge_relays(place, 2, suspect)
         if hedges.length() > 0 {
           let grace = if self.wake_dial(wake) { wake_hedge_dial_ms } else { hedge_dial_ms }
-          self.dial_hedged_k(place, credentials, fresh, hedges, grace, k, traceparent=traceparent)
+          self.dial_hedged_k(place, credentials, fresh, hedges, grace, k, traceparent=traceparent, round=round)
           return
         }
       }
-      self.open_k(place, credentials, fresh, k, traceparent=traceparent)
+      self.open_k(place, credentials, fresh, k, traceparent=traceparent, round=round)
       return
     }
     attempts.push((true, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
-      self.dial_main_raced_k(place, credentials, fresh, tk, traceparent=traceparent)
+      self.dial_main_raced_k(place, credentials, fresh, tk, traceparent=traceparent, round=round)
     }))
     let candidates = if unanswered { self.ways_for(place) } else { self.pinnable(place) }
     let relays = self.live_relays(candidates, true)
     for i in 0..<relays.length() {
       let r = relays[i]
       attempts.push((false, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
-        self.dial_pinned_k(place, r, credentials, fresh, tk, traceparent=traceparent)
+        self.dial_pinned_k(place, r, credentials, fresh, tk, traceparent=traceparent, round=round)
       }))
     }
   } else {
     let kinds = [lan_name, tailnet_name]
     for i in 0..<kinds.length() {
-      match self.dial_at(place, kinds[i], credentials, fresh, traceparent=traceparent) {
+      match self.dial_at(place, kinds[i], credentials, fresh, traceparent=traceparent, round=round) {
         Some(dial) => attempts.push((false, dial))
         None => ()
       }
@@ -412,7 +478,7 @@ fn Mesh::dial_all_k(
     for i in 0..<pins.length() {
       let r = pins[i]
       attempts.push((false, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
-        self.dial_pinned_k(place, r, credentials, fresh, tk, traceparent=traceparent)
+        self.dial_pinned_k(place, r, credentials, fresh, tk, traceparent=traceparent, round=round)
       }))
     }
   }
@@ -426,16 +492,17 @@ fn Mesh::dial_all_k(
     return
   }
   let won : effect::Deferred[Link] = effect::Deferred::new()
+  let releases = self.releases(place.peer, link_scope=place.link_scope)
   let st = DialAllState::{ winner: None, taken: false, left: attempts.length(), main_failure: None }
   for i in 0..<attempts.length() {
     let (is_main, dial) = attempts[i]
-    let _ = self.fibers.fork_named("mesh way dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let _ = self.fork_place_dial(place, "mesh way dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
       dial(fn(ex : effect::Exit[Link]) -> Unit {
         match ex {
           effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
           effect::Exit::Succeeded(link) => {
             if st.taken || st.winner.is_some() {
-              self.adopt_way(place, link)
+              self.adopt_way(place, link, releases)
             } else {
               st.winner = Some(link)
               let _ = won.succeed(link)
@@ -470,7 +537,7 @@ fn Mesh::dial_all_k(
         if !st.taken {
           st.taken = true
           match st.winner {
-            Some(link) => self.adopt_way(place, link)
+            Some(link) => self.adopt_way(place, link, releases)
             None => ()
           }
         }

@@ -1,0 +1,236 @@
+// Production callback assembly for `ProcessWatchHandle::start` (extracted from `process_watch_run.pion`
+// so `process_watch_run.pion` stays compact and integration tests exercise the exact production wiring).
+
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_sys"
+
+struct PressureWirePorts {
+  read_pressure : () -> (Option[String], Int64)
+  cwds_fn : (Array[Int]) -> Option[Map[Int, String]]
+  session_at : (String) -> Option[String]
+  cgroup_fn : () -> Option[CgroupMemory]
+  kill_first : (Array[Int]) -> Unit
+  signal : (Int, Int) -> Unit
+  pause : Option[(Array[Int], Bool) -> Bool]
+  close_pause : Option[(Array[Int], Bool) -> Bool]
+  save_paused : (Array[Int]) -> Unit
+  self_pid : Int
+  warn : (String) -> Unit
+}
+
+struct ProcessWatchCallbacks {
+  on_start : () -> Unit
+  on_seen : (Seen) -> Unit
+  on_close : () -> Unit
+  flush_kills : (Int64) -> Unit
+}
+
+fn resolve_session_by_dir(data : String, dir : String) -> Option[String] {
+  if dir == "" { return None }
+  let db = match sql_db::Db::attach(data + "/stillfail.db") { Ok(d) => d; Err(_) => return None }
+  let cache = {
+    let m = PROC_CWD_ARCHIVED_CACHE.lock()
+    let c = match m.get(data) {
+      Some(existing) => existing
+      None => {
+        let created = ArchivedDirCache::new()
+        m.set(data, created)
+        created
+      }
+    }
+    PROC_CWD_ARCHIVED_CACHE.unlock()
+    c
+  }
+  let found = session_at_dir(db, dir, cache)
+  db.close()
+  found
+}
+
+/// Parses `lsof -a -d cwd -p <pids> -Fpn` output into `pid -> cwd` (1:1 with `station/src/platform/unix.ts` `cwds`).
+fn parse_lsof_cwds(text : String) -> Map[Int, String] {
+  let out : Map[Int, String] = Map::new()
+  let mut cur_pid : Option[Int] = None
+  for raw in text.split("\n") {
+    let line = if raw.ends_with("\r") { raw.slice(0, raw.length() - 1) } else { raw }
+    if line.starts_with("p") {
+      match base_codec::parse_int64_str(line.slice(1, line.length()).trim()) {
+        Some(n) if n > 0L => cur_pid = Some(n.to_int())
+        _ => cur_pid = None
+      }
+    } else if line.starts_with("n") {
+      match cur_pid {
+        Some(p) => {
+          let path = line.slice(1, line.length())
+          if path != "" { out.set(p, path) }
+        }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+/// Platform process-cwd lookup: Linux reads `/proc/<pid>/cwd`, macOS runs `lsof -a -d cwd -p <pids> -Fpn`
+/// (tolerating exit code 1 when a listed pid has exited while keeping stdout for the live pids), Windows returns None.
+fn production_cwds(w : World, token : host_runtime::CancelToken, pids : Array[Int]) -> Option[Map[Int, String]] {
+  if pids.length() == 0 { return Some(Map::new()) }
+  let os = station_sys::os_name()
+  if os == "linux" {
+    let out : Map[Int, String] = Map::new()
+    for pid in pids {
+      match station_sys::readlink("/proc/" + pid.to_string() + "/cwd") {
+        Some(dir) if dir != "" => out.set(pid, dir)
+        _ => ()
+      }
+    }
+    return Some(out)
+  }
+  if os == "darwin" {
+    let parts : Array[String] = []
+    for pid in pids { if pid > 0 { parts.push(pid.to_string()) } }
+    if parts.length() == 0 { return Some(Map::new()) }
+    let pid_csv = parts.join(",")
+    match command(w, token, ["sh", "-c", "lsof -a -d cwd -p \"$1\" -Fpn 2>/dev/null; ec=$?; if [ \"$ec\" -le 1 ]; then exit 0; else exit \"$ec\"; fi", "_", pid_csv], 5000) {
+      Ok(text) => return Some(parse_lsof_cwds(text))
+      Err(_) => return None
+    }
+  }
+  None
+}
+
+fn production_pressure_ports(
+  w : World,
+  data : String,
+  token : host_runtime::CancelToken,
+  paused_file : String,
+  warn : (String) -> Unit,
+) -> PressureWirePorts {
+  let sig_fn = fn(pid : Int, sig : Int) -> Unit { let _ = station_sys::proc_kill(pid, sig, false) }
+  PressureWirePorts::{
+    read_pressure: fn() -> (Option[String], Int64) {
+      let (reading, total_bytes) = sample_memory("/proc/meminfo", "/proc/pressure/memory")
+      let pstr : Option[String] = match reading {
+        Normal => Some("normal")
+        High => Some("high")
+        Critical => Some("critical")
+        Unknown => None
+      }
+      (pstr, total_bytes)
+    },
+    cwds_fn: fn(pids : Array[Int]) -> Option[Map[Int, String]] { production_cwds(w, token, pids) },
+    session_at: fn(dir : String) -> Option[String] { resolve_session_by_dir(data, dir) },
+    cgroup_fn: fn() -> Option[CgroupMemory] { read_self_cgroup_memory() },
+    kill_first: fn(pids : Array[Int]) -> Unit { write_oom_first(w, pids) },
+    signal: sig_fn,
+    pause: production_pause(w, token, warn),
+    close_pause: production_close_pause(w, warn),
+    save_paused: fn(pids : Array[Int]) -> Unit { save_paused_commands(paused_file, pids) },
+    self_pid: getpid(),
+    warn: warn,
+  }
+}
+
+/// Assembles the exact production `on_start`, `on_seen`, `on_close`, and `flush_kills` callbacks
+/// wired into `drive_process_watch`. Used by `start_process_watch_loop` (and `ProcessWatchHandle::start`).
+fn assemble_process_watch_callbacks(
+  h : ProcessWatchHandle,
+  lp : WatchLoop,
+  data : String,
+  paused_file : String,
+  ports : PressureWirePorts,
+) -> ProcessWatchCallbacks {
+  let start_pause : Option[(Array[Int], Bool) -> Unit] = match ports.pause {
+    Some(pfn) => Some(fn(pids : Array[Int], stop : Bool) -> Unit { let _ = pfn(pids, stop) })
+    None => None
+  }
+  let on_start = fn() -> Unit {
+    production_on_start(paused_file, ports.signal, ports.warn, pause=start_pause)
+  }
+  let mut ever_pressed = false
+  let on_seen = fn(seen : Seen) -> Unit {
+    let (pstr, total_bytes) = (ports.read_pressure)()
+    lp.pressure.step(
+      seen.at,
+      pstr,
+      seen.table,
+      total_bytes,
+      seen.jobs,
+      seen.runners,
+      ports.self_pid,
+      orphan_roots_for(data),
+      ports.cwds_fn,
+      ports.session_at,
+      ports.cgroup_fn,
+      ports.kill_first,
+      ports.signal,
+      ports.pause,
+      ports.save_paused,
+      fn(jid : String) -> Unit { deliver_stop_job(h, jid, on_warn=ports.warn) },
+      fn(u : PressureUnit, text : String) -> Unit {
+        match u.session {
+          Some(sess) => deliver_oom_attribution(h, u.job, sess, text, on_warn=ports.warn)
+          None => ()
+        }
+      },
+      fn(p_eff : Option[String]) -> Unit {
+        if p_eff == Some("high") || p_eff == Some("critical") {
+          ever_pressed = true
+          let _ = deliver_pressure_update(h, p_eff)
+        } else if ever_pressed {
+          if deliver_pressure_update(h, p_eff) {
+            ever_pressed = false
+          }
+        }
+      },
+      fn(msg : String, fields : base_codec::Json) -> Unit {
+        (ports.warn)("memory: " + msg + " " + base_codec::json_stringify(fields))
+      },
+    )
+  }
+  let on_close = fn() -> Unit {
+    lp.pressure.close(ports.signal, ports.close_pause, ports.save_paused)
+    if ever_pressed && !lp.pressure.holding_queue() {
+      if deliver_pressure_update(h, Some("normal")) {
+        ever_pressed = false
+      }
+    }
+  }
+  let flush_kills = fn(now : Int64) -> Unit {
+    lp.pressure.flush_due_kills(now, ports.signal)
+  }
+  ProcessWatchCallbacks::{ on_start: on_start, on_seen: on_seen, on_close: on_close, flush_kills: flush_kills }
+}
+
+/// Shared production watch-loop driver used by `ProcessWatchHandle::start` and directly by integration tests
+/// so removing `on_seen` or `on_close` wiring here fails tests immediately.
+fn start_process_watch_loop(
+  h : ProcessWatchHandle,
+  lp : WatchLoop,
+  os_name : String,
+  data : String,
+  paused_file : String,
+  ports : PressureWirePorts,
+  now_fn : () -> Int64,
+  look_fn : ((Seen) -> Unit) -> Unit,
+  sample_fn : ((Seen) -> Unit) -> Unit,
+  chores_fn : (Int64) -> Unit,
+) -> Unit {
+  let cbs = assemble_process_watch_callbacks(h, lp, data, paused_file, ports)
+  let oom_sample = production_oom_sample_option(os_name, fn() -> Unit { sample_fn(cbs.on_seen) })
+  drive_process_watch(
+    h,
+    lp,
+    now_fn,
+    fn() -> Unit { look_fn(cbs.on_seen) },
+    chores=fn() -> Unit {
+      let now = now_fn()
+      (cbs.flush_kills)(now)
+      chores_fn(now)
+    },
+    on_start=cbs.on_start,
+    oom_sample=oom_sample,
+    on_close=cbs.on_close,
+  )
+}

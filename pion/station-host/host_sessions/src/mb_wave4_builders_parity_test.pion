@@ -1,0 +1,646 @@
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_recent"
+import "builders_requested"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+// Wave 4 SQLite builder full-parity tests (100% assertion closure):
+// - station/test/mb-archive-marks.test.ts
+// - station/test/mb-widget-sources.test.ts
+// - station/test/mb-session-lookups.test.ts
+// - station/test/mb-session-backfill.test.ts
+// - station/test/mb-turn-counts.test.ts
+// - station/test/mb-said.test.ts
+// - station/test/mb-recent-chat.test.ts
+
+// 1. station/test/mb-archive-marks.test.ts
+test "w4-archive-marks: dispatch backfills 600 pins with gaps + 300 kept chats, exact meta/EXCEPT parity, late pin, idempotent re-ask, invalid scope" {
+  let db = mb2_fresh_db()
+  mb2_drop_triggers_like(db, "archive_pin_%")
+  mb2_drop_triggers_like(db, "archive_keep_%")
+  mb2_exec(
+    db,
+    "DROP TABLE IF EXISTS archive_pin_rows; DROP TABLE IF EXISTS archive_keep_rows; DROP TABLE IF EXISTS archive_pin_replaced; DROP TABLE IF EXISTS archive_keep_replaced; DROP TABLE IF EXISTS archive_mark_meta;",
+  )
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    for i in 0..<600 {
+      mb2_run(
+        tx,
+        "INSERT OR REPLACE INTO pins(viewer,session,at) VALUES(?1,?2,?3)",
+        [
+          base_codec::json_str("person" + (i % 7).to_string()),
+          base_codec::json_str("session-" + (i % 211).to_string()),
+          base_codec::json_int(i),
+        ],
+      )
+    }
+    mb2_exec(tx, "DELETE FROM pins WHERE rowid % 13 = 0")
+    for i in 0..<300 {
+      mb2_run(
+        tx,
+        "INSERT OR REPLACE INTO kept_chats(viewer,thread) VALUES(?1,?2)",
+        [base_codec::json_str("person" + (i % 5).to_string()), base_codec::json_int(i * 3)],
+      )
+    }
+  })
+  debug_assert(station_store::install_archive_mark_index(db).is_ok(), "install_archive_mark_index")
+
+  let mut steps = 0
+  let mut done = false
+  for _ in 0..<20 {
+    steps = steps + 1
+    let d = match builders_core::archive_marks_dispatch(db, base_codec::json_obj([("scope", base_codec::json_str("all"))])) {
+      Ok(Some(v)) => v
+      Ok(None) => panic("unexpected None")
+      Err(e) => panic(mb2_step_err(e))
+    }
+    if d {
+      done = true
+      break
+    }
+  }
+  debug_assert(done && steps >= 4, "archive_marks >= 4 batches, got " + steps.to_string())
+  debug_assert(
+    mb2_i64(db, "SELECT COUNT(*) AS n FROM archive_mark_meta WHERE version=1 AND complete=1 AND last_rowid=end_rowid") == 2L,
+    "both meta rows version=1 complete=1 last_rowid=end_rowid",
+  )
+  debug_assert(
+    mb2_i64(db, "SELECT COUNT(*) AS n FROM (SELECT session, rowid AS position FROM pins EXCEPT SELECT session, position FROM archive_pin_rows)") == 0L,
+    "pins \\ archive_pin_rows == 0",
+  )
+  debug_assert(
+    mb2_i64(db, "SELECT COUNT(*) AS n FROM (SELECT session, position FROM archive_pin_rows EXCEPT SELECT session, rowid AS position FROM pins)") == 0L,
+    "archive_pin_rows \\ pins == 0",
+  )
+  debug_assert(
+    mb2_i64(db, "SELECT COUNT(*) AS n FROM (SELECT thread, rowid AS position FROM kept_chats EXCEPT SELECT thread, position FROM archive_keep_rows)") == 0L,
+    "kept_chats \\ archive_keep_rows == 0",
+  )
+  debug_assert(
+    mb2_i64(db, "SELECT COUNT(*) AS n FROM (SELECT thread, position FROM archive_keep_rows EXCEPT SELECT thread, rowid AS position FROM kept_chats)") == 0L,
+    "archive_keep_rows \\ kept_chats == 0",
+  )
+  // Late pin maintained by trigger; re-ask stays done=true; bad scope returns error
+  mb2_exec(db, "INSERT INTO pins(viewer,session,at) VALUES('late','session-late',9)")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM archive_pin_rows WHERE session='session-late'") == 1L, "trigger indexed late pin")
+  match builders_core::archive_marks_dispatch(db, base_codec::json_obj([("scope", base_codec::json_str("all"))])) {
+    Ok(Some(true)) => ()
+    _ => panic("expected Ok(Some(true)) on re-ask")
+  }
+  let bad = builders_core::archive_marks_dispatch(db, base_codec::json_obj([("scope", base_codec::json_str("bad"))]))
+  let bad_s = builders_core::format_step_response("archive mark", bad)
+  debug_assert(bad_s.contains("invalid archive mark preparation request"), "bad scope msg: " + bad_s)
+  db.close()
+}
+
+// 2. station/test/mb-widget-sources.test.ts
+test "w4-widget-sources: bidirectional EXCEPT parity on rows, invalid, and scopes across two threads + missing 999" {
+  let db = mb2_fresh_db()
+  mb2_run(db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','old-long',1)", [])
+  mb2_run(db, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'ember','CHAT','old-short',1)", [])
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    for n in 1..<601 {
+      let files = "[{\"path\":\"/w/" + n.to_string() + ".html\",\"name\":\"" + n.to_string() + ".html\"},{\"path\":\"/w/" + n.to_string() + ".png\"},{\"name\":\"no path\"}]"
+      let atts = if n % 10 == 0 {
+        files
+      } else if n % 37 == 0 {
+        "not json"
+      } else if n % 41 == 0 {
+        "[\"{bad\"]"
+      } else {
+        "[]"
+      }
+      let kind = if n % 23 == 0 { "status" } else { "message" }
+      let letter = if n % 29 == 0 { base_codec::json_str("letter") } else { base_codec::json_null() }
+      mb2_run(
+        tx,
+        "INSERT INTO entries(thread,n,kind,author_kind,author,at,attachments,letter) VALUES(1,?1,?2,'agent','wanted',?1,?3,?4)",
+        [base_codec::json_int(n), base_codec::json_str(kind), base_codec::json_str(atts), letter],
+      )
+    }
+    mb2_run(
+      tx,
+      "INSERT INTO entries(thread,n,kind,author_kind,author,at,attachments,letter) VALUES(2,1,'message','agent','wanted',1000,'[{\"path\":\"/w/1.html\",\"name\":\"1.html\"},{\"path\":\"/w/1.png\"},{\"name\":\"no path\"}]',NULL)",
+      [],
+    )
+  })
+  mb2_drop_triggers_like(db, "widget_source_%")
+  mb2_exec(
+    db,
+    "DROP TABLE IF EXISTS widget_source_rows; DROP TABLE IF EXISTS widget_source_invalid; DROP TABLE IF EXISTS widget_source_scopes; DROP TABLE IF EXISTS widget_source_meta;",
+  )
+  match read_indexes(db) {
+    Ok(_) => ()
+    Err(e) => panic("read_indexes: " + e)
+  }
+
+  let mut long_steps = 0
+  for tid in [2L, 1L, 999L] {
+    let mut done = false
+    for _ in 0..<12 {
+      if tid == 1L {
+        long_steps = long_steps + 1
+      }
+      let d = match builders_core::widget_sources_dispatch(db, base_codec::json_obj([("thread", base_codec::json_int(tid.to_int()))])) {
+        Ok(Some(v)) => v
+        Ok(None) => panic("unexpected None")
+        Err(e) => panic(mb2_step_err(e))
+      }
+      if d {
+        done = true
+        break
+      }
+    }
+    debug_assert(done, "thread " + tid.to_string() + " done")
+  }
+  debug_assert(long_steps >= 4, "long thread >= 4 batches")
+  // Bidirectional EXCEPT on widget_source_rows: every message (or letter) with valid JSON array items having string path
+  let exp_rows = "SELECT m.thread, m.n, CASE WHEN a.type = 'object' THEN json_extract(a.value, '$.path') END AS path, m.at, CASE WHEN a.type = 'object' AND json_type(a.value, '$.name') = 'text' THEN json_extract(a.value, '$.name') ELSE NULL END AS name FROM entries m JOIN json_each(CASE WHEN json_valid(m.attachments) THEN CASE WHEN json_type(m.attachments) = 'array' THEN m.attachments ELSE '[]' END ELSE '[]' END) a WHERE (m.kind = 'message' OR m.letter IS NOT NULL) AND m.attachments IS NOT NULL AND a.type = 'object' AND json_type(a.value, '$.path') = 'text'"
+  let act_rows = "SELECT thread, n, path, at, name FROM widget_source_rows"
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + exp_rows + " EXCEPT " + act_rows + ")") == 0L, "expected \\ widget_source_rows == 0")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + act_rows + " EXCEPT " + exp_rows + ")") == 0L, "widget_source_rows \\ expected == 0")
+  // Bidirectional EXCEPT on widget_source_invalid: every message (or letter) with malformed JSON attachments or non-JSON array elements
+  let exp_inv = "SELECT m.thread, m.n FROM entries m WHERE (m.kind = 'message' OR m.letter IS NOT NULL) AND m.attachments IS NOT NULL AND (NOT json_valid(m.attachments) OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.attachments) THEN m.attachments ELSE '[]' END) a WHERE a.value IS NOT NULL AND NOT json_valid(a.value)))"
+  let act_inv = "SELECT thread, n FROM widget_source_invalid"
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + exp_inv + " EXCEPT " + act_inv + ")") == 0L, "expected \\ widget_source_invalid == 0")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + act_inv + " EXCEPT " + exp_inv + ")") == 0L, "widget_source_invalid \\ expected == 0")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM widget_source_rows") > 100L, "rows > 100")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM widget_source_invalid") > 10L, "invalid > 10")
+  for tid in [1, 2] {
+    debug_assert(
+      mb2_i64(db, "SELECT (complete=1 AND last_n=end_n) AS n FROM widget_source_scopes WHERE thread=?1", [base_codec::json_int(tid)]) == 1L,
+      "scope complete & last_n==end_n for thread " + tid.to_string(),
+    )
+  }
+  // Idempotent re-ask
+  match builders_core::widget_sources_dispatch(db, base_codec::json_obj([("thread", base_codec::json_int(1))])) {
+    Ok(Some(true)) => ()
+    _ => panic("expected idempotent Ok(Some(true))")
+  }
+  db.close()
+}
+
+// 3. station/test/mb-session-lookups.test.ts
+fn w4_seed_lookups(db : sql_db::Db) -> Unit {
+  mb2_drop_triggers_like(db, "session_dir%")
+  mb2_drop_triggers_like(db, "chat_share%")
+  mb2_exec(
+    db,
+    "DROP TABLE IF EXISTS session_dir_meta; DROP TABLE IF EXISTS session_dir_rows; DROP TABLE IF EXISTS session_dir_dirty; DROP TABLE IF EXISTS chat_share_index_meta; DROP TABLE IF EXISTS chat_share_targets; DROP TABLE IF EXISTS chat_share_uncertain; DROP TABLE IF EXISTS chat_share_dirty;",
+  )
+  let hour = 3600000L
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    for i in 0..<300 {
+      let pad = if i < 10 { "00" + i.to_string() } else if i < 100 { "0" + i.to_string() } else { i.to_string() }
+      let key = "s" + pad
+      let ws_dir = if i % 5 == 0 { "" } else { "/w/" + (i % 7).to_string() }
+      let cwd = if i % 3 == 0 {
+        if i % 2 == 1 { base_codec::json_str("/c/" + i.to_string()) } else { base_codec::json_str("") }
+      } else {
+        base_codec::json_null()
+      }
+      mb2_run(
+        tx,
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,cwd,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc',?2,?3,?1,1,1,NULL)",
+        [base_codec::json_str(key), base_codec::json_str(ws_dir), cwd],
+      )
+      let at = 1700000000000L + i.to_int64()
+      let m = i % 9
+      let (shared_s, at_v) = if m == 0 {
+        ("[{\"workspace\":\"w" + i.to_string() + "\",\"name\":\"W\",\"used\":" + (at + hour).to_string() + "}]", at)
+      } else if m == 1 {
+        ("[{\"workspace\":\"w" + i.to_string() + "\"},{\"workspace\":\"x\",\"used\":" + at.to_string() + "}]", at)
+      } else if m == 2 {
+        ("[{\"workspace\":\"w\",\"used\":1.5}]", at)
+      } else if m == 3 {
+        ("[{\"workspace\":\"w\",\"used\":1152921504606846976}]", at)
+      } else if m == 4 {
+        ("not json", at)
+      } else if m == 5 {
+        ("{\"workspace\":\"w\"}", at)
+      } else if m == 6 {
+        ("[null,3,{\"name\":\"n\"},{\"workspace\":\"ok\",\"used\":10}]", at)
+      } else if m == 7 {
+        let mut arr = "["
+        for k in 0..<17 {
+          if k > 0 { arr = arr + "," }
+          arr = arr + "{\"workspace\":\"m" + k.to_string() + "\",\"used\":" + at.to_string() + "}"
+        }
+        (arr + "]", at)
+      } else {
+        ("[{\"workspace\":\"w\"}]", 9007199254740986L)
+      }
+      if i == 8 {
+        mb2_run(tx, "INSERT INTO chat_shares(session,shared,write,by,at) VALUES(?1,CAST('blob' AS BLOB),0,'a',?2)", [base_codec::json_str(key), base_codec::json_num(at_v.to_double())])
+      } else {
+        mb2_run(tx, "INSERT INTO chat_shares(session,shared,write,by,at) VALUES(?1,?2,0,'a',?3)", [base_codec::json_str(key), base_codec::json_str(shared_s), base_codec::json_num(at_v.to_double())])
+      }
+    }
+  })
+}
+
+test "w4-session-lookups: isolated directory & chat-share backfills with mid-build writes and full bidirectional row-set parity" {
+  // Part A: directory lookup on fresh DB
+  let ddb = mb_c_db()
+  w4_seed_lookups(ddb)
+  let dcell = builders_legacy::LettersCell::new()
+  let mut dn = 0
+  let mut ddone = false
+  for step in 0..<30 {
+    if step == 1 {
+      mb2_tx(ddb, fn(tx : sql_db::Db) -> Unit {
+        mb2_exec(tx, "UPDATE sessions SET workspace='/moved' WHERE key='s001'; UPDATE sessions SET cwd='/late' WHERE key='s290'; DELETE FROM sessions WHERE key='s002';")
+      })
+    }
+    dn = dn + 1
+    let d = match builders_legacy::dispatch_session_backfill(ddb, dcell, base_codec::json_obj([("kind", base_codec::json_str("directory"))]), 1000L) {
+      Ok(Some(v)) => v
+      Ok(None) => panic("unexpected None")
+      Err(e) => panic(mb2_step_err(e))
+    }
+    if d { ddone = true; break }
+  }
+  debug_assert(ddone && dn >= 5, "directory >= 5 batches")
+  let exp_dir = "SELECT session, root FROM (SELECT key AS session, workspace AS root FROM sessions WHERE workspace <> '' UNION SELECT key AS session, cwd AS root FROM sessions WHERE cwd IS NOT NULL AND cwd <> '')"
+  let act_dir = "SELECT session, root FROM session_dir_rows"
+  debug_assert(mb2_i64(ddb, "SELECT COUNT(*) AS n FROM (" + exp_dir + " EXCEPT " + act_dir + ")") == 0L, "expected \\ session_dir_rows == 0")
+  debug_assert(mb2_i64(ddb, "SELECT COUNT(*) AS n FROM (" + act_dir + " EXCEPT " + exp_dir + ")") == 0L, "session_dir_rows \\ expected == 0")
+  debug_assert(mb2_i64(ddb, "SELECT COUNT(*) AS n FROM session_dir_dirty") == 0L, "session_dir_dirty drained")
+  debug_assert(mb2_i64(ddb, "SELECT phase AS n FROM session_dir_meta") == 1L, "session_dir_meta phase=1")
+  ddb.close()
+
+  // Part B: chat-share lookup on fresh DB
+  let cdb = mb_c_db()
+  w4_seed_lookups(cdb)
+  let ccell = builders_legacy::LettersCell::new()
+  let mut cn = 0
+  let mut cdone = false
+  for step in 0..<30 {
+    if step == 1 {
+      mb2_tx(cdb, fn(tx : sql_db::Db) -> Unit {
+        mb2_exec(tx, "UPDATE chat_shares SET shared='[{\"workspace\":\"again\",\"used\":5}]' WHERE session IN ('s004','s295'); DELETE FROM chat_shares WHERE session='s010'; INSERT INTO chat_shares(session,shared,write,by,at) VALUES('zz','[]',0,'a',1);")
+      })
+    }
+    cn = cn + 1
+    let d = match builders_legacy::dispatch_session_backfill(cdb, ccell, base_codec::json_obj([("kind", base_codec::json_str("chat-share"))]), 1000L) {
+      Ok(Some(v)) => v
+      Ok(None) => panic("unexpected None")
+      Err(e) => panic(mb2_step_err(e))
+    }
+    if d { cdone = true; break }
+  }
+  debug_assert(cdone && cn >= 5, "chat-share >= 5 batches")
+  let unc = mb2_i64(cdb, "SELECT COUNT(*) AS n FROM chat_share_uncertain")
+  debug_assert(unc > 100L && unc < 250L, "uncertain in (100,250): " + unc.to_string())
+  // Independent ground-truth tables for chat_share_targets (session, ordinal, workspace, used) and chat_share_uncertain (session)
+  // computed directly from the 300-row seed formula + step-1 mutations (s004/s295 updated, s010 deleted, zz inserted)
+  mb2_exec(
+    cdb,
+    "CREATE TEMP TABLE exp_share_targets(session TEXT NOT NULL, ordinal INTEGER NOT NULL, workspace TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY(session, ordinal)) WITHOUT ROWID; CREATE TEMP TABLE exp_share_uncertain(session TEXT PRIMARY KEY) WITHOUT ROWID;",
+  )
+  let hour = 3600000L
+  mb2_tx(cdb, fn(tx : sql_db::Db) -> Unit {
+    for i in 0..<300 {
+      if i == 10 { continue } // s010 deleted at step 1
+      let pad = if i < 10 { "00" + i.to_string() } else if i < 100 { "0" + i.to_string() } else { i.to_string() }
+      let key = "s" + pad
+      if i == 4 || i == 295 {
+        mb2_run(tx, "INSERT INTO exp_share_targets VALUES(?1,0,'again',5)", [base_codec::json_str(key)])
+        continue
+      }
+      if i == 8 {
+        mb2_run(tx, "INSERT INTO exp_share_uncertain VALUES(?1)", [base_codec::json_str(key)])
+        continue
+      }
+      let at = 1700000000000L + i.to_int64()
+      let m = i % 9
+      if m == 0 {
+        mb2_run(tx, "INSERT INTO exp_share_targets VALUES(?1,0,?2,?3)", [base_codec::json_str(key), base_codec::json_str("w" + i.to_string()), base_codec::json_num((at + hour).to_double())])
+      } else if m == 1 {
+        mb2_run(tx, "INSERT INTO exp_share_targets VALUES(?1,0,?2,?3)", [base_codec::json_str(key), base_codec::json_str("w" + i.to_string()), base_codec::json_num(at.to_double())])
+        mb2_run(tx, "INSERT INTO exp_share_targets VALUES(?1,1,'x',?2)", [base_codec::json_str(key), base_codec::json_num(at.to_double())])
+      } else if m == 2 || m == 3 || m == 7 || m == 8 {
+        mb2_run(tx, "INSERT INTO exp_share_uncertain VALUES(?1)", [base_codec::json_str(key)])
+      } else if m == 6 {
+        mb2_run(tx, "INSERT INTO exp_share_targets VALUES(?1,0,'ok',10)", [base_codec::json_str(key)])
+      }
+    }
+  })
+  debug_assert(
+    mb2_i64(cdb, "SELECT COUNT(*) AS n FROM (SELECT session, ordinal, workspace, used FROM exp_share_targets EXCEPT SELECT session, ordinal, workspace, used FROM chat_share_targets)") == 0L,
+    "exp_share_targets \\ chat_share_targets == 0",
+  )
+  debug_assert(
+    mb2_i64(cdb, "SELECT COUNT(*) AS n FROM (SELECT session, ordinal, workspace, used FROM chat_share_targets EXCEPT SELECT session, ordinal, workspace, used FROM exp_share_targets)") == 0L,
+    "chat_share_targets \\ exp_share_targets == 0",
+  )
+  debug_assert(
+    mb2_i64(cdb, "SELECT COUNT(*) AS n FROM (SELECT session FROM exp_share_uncertain EXCEPT SELECT session FROM chat_share_uncertain)") == 0L,
+    "exp_share_uncertain \\ chat_share_uncertain == 0",
+  )
+  debug_assert(
+    mb2_i64(cdb, "SELECT COUNT(*) AS n FROM (SELECT session FROM chat_share_uncertain EXCEPT SELECT session FROM exp_share_uncertain)") == 0L,
+    "chat_share_uncertain \\ exp_share_uncertain == 0",
+  )
+  debug_assert(mb2_i64(cdb, "SELECT COUNT(*) AS n FROM chat_share_dirty") == 0L, "chat_share_dirty drained")
+  debug_assert(mb2_i64(cdb, "SELECT phase AS n FROM chat_share_index_meta") == 1L, "chat_share_index_meta phase=1")
+  cdb.close()
+}
+
+// 4. station/test/mb-session-backfill.test.ts
+test "w4-session-backfill: bidirectional EXCEPT parity across activity, recovery, and awake with mid-build writes + unknown kind error" {
+  for kind in ["activity", "recovery", "awake"] {
+    let db = mb_c_db()
+    mb2_exec(
+      db,
+      "CREATE TABLE IF NOT EXISTS workspace_activity(ws TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY(ws,session)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS workspace_activity_meta(id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, complete INTEGER NOT NULL) WITHOUT ROWID; INSERT OR REPLACE INTO workspace_activity_meta VALUES(1,NULL,0); CREATE TABLE IF NOT EXISTS session_recover_waits(session TEXT PRIMARY KEY, awake_deadline INTEGER) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS session_recover_wait_meta(id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, complete INTEGER NOT NULL) WITHOUT ROWID; INSERT OR REPLACE INTO session_recover_wait_meta VALUES(1,NULL,0); CREATE TABLE IF NOT EXISTS session_awake_deadlines(deadline INTEGER NOT NULL, session TEXT NOT NULL, PRIMARY KEY(deadline,session)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS session_awake_wait_meta(id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, complete INTEGER NOT NULL) WITHOUT ROWID; INSERT OR REPLACE INTO session_awake_wait_meta VALUES(1,NULL,0);",
+    )
+    mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+      for i in 0..<600 {
+        let pad = if i < 10 { "00" + i.to_string() } else if i < 100 { "0" + i.to_string() } else { i.to_string() }
+        let key = "s" + pad
+        let ws = if i % 5 == 0 { base_codec::json_null() } else { base_codec::json_str("W" + (i % 3).to_string()) }
+        let running = if i % 3 == 0 { 1 } else { 0 }
+        mb2_run(
+          tx,
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1,?2,?3)",
+          [base_codec::json_str(key), ws, base_codec::json_int(running)],
+        )
+        if i % 11 == 0 {
+          mb2_run(tx, "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,?1,?2,NULL)", [base_codec::json_int(i), base_codec::json_str(key)])
+        }
+        if i % 13 == 0 {
+          mb2_run(tx, "INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,?1,?2,NULL)", [base_codec::json_int(i), base_codec::json_str(key)])
+        }
+        if i % 4 != 3 {
+          let outcome = if i % 4 == 1 { "failed" } else { "completed" }
+          let decl = if i % 4 == 0 { base_codec::json_str("waiting") } else { base_codec::json_null() }
+          let wsec = if i % 8 == 0 { base_codec::json_int(600) } else { base_codec::json_null() }
+          let det = if i % 4 == 1 { base_codec::json_str("rate_limit: soon") } else { base_codec::json_null() }
+          mb2_run(
+            tx,
+            "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds,detail) VALUES(?1,?2,'user',?3,?4,?5,?6,?7,?8)",
+            [
+              base_codec::json_str("t" + i.to_string()),
+              base_codec::json_str(key),
+              base_codec::json_int(i),
+              base_codec::json_int(i + 1),
+              base_codec::json_str(outcome),
+              decl,
+              wsec,
+              det,
+            ],
+          )
+        }
+      }
+      mb2_exec(
+        db,
+        "DELETE FROM workspace_activity; UPDATE workspace_activity_meta SET cursor=NULL, complete=0 WHERE id=1; DELETE FROM session_recover_waits; UPDATE session_recover_wait_meta SET cursor=NULL, complete=0 WHERE id=1; DELETE FROM session_awake_deadlines; UPDATE session_awake_wait_meta SET cursor=NULL, complete=0 WHERE id=1;",
+      )
+    })
+    let cell = builders_legacy::LettersCell::new()
+    if kind == "awake" {
+      for _ in 0..<30 {
+        match builders_legacy::recovery_step(db) {
+          Ok(true) => break
+          Ok(false) => continue
+          Err(e) => panic(mb2_step_err(e))
+        }
+      }
+    }
+    let mut n = 0
+    let mut done = false
+    for step in 0..<30 {
+      if step == 1 {
+        mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+          mb2_exec(
+            tx,
+            "UPDATE sessions SET running=1 WHERE key='s599'; UPDATE sessions SET running=0 WHERE key='s003'; INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,'s150',NULL); UPDATE sessions SET archived_at=5 WHERE key='s004'; INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('late','s590','user',900,901,'completed','waiting',60);",
+          )
+        })
+      } else if step == 3 {
+        mb2_exec(db, "DELETE FROM sessions WHERE key IN ('s008','s580')")
+      }
+      n = n + 1
+      let d = match builders_legacy::dispatch_session_backfill(db, cell, base_codec::json_obj([("kind", base_codec::json_str(kind))]), 1000L) {
+        Ok(Some(v)) => v
+        Ok(None) => panic("unexpected None")
+        Err(e) => panic(mb2_step_err(e))
+      }
+      if d { done = true; break }
+    }
+    debug_assert(done && n >= 3, kind + " >= 3 batches")
+    if kind == "activity" {
+      debug_assert(mb2_i64(db, "SELECT complete AS n FROM workspace_activity_meta") == 1L, "activity complete=1")
+      let exp_act = "SELECT s.ws AS ws, s.key AS session FROM sessions s WHERE s.ws IS NOT NULL AND (s.running = 1 OR EXISTS (SELECT 1 FROM deliveries d WHERE d.session = s.key AND d.delivered_at IS NULL) OR EXISTS (SELECT 1 FROM letter_deliveries l WHERE l.session = s.key AND l.delivered_at IS NULL))"
+      let act_act = "SELECT ws, session FROM workspace_activity"
+      debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + exp_act + " EXCEPT " + act_act + ")") == 0L, "expected \\ workspace_activity == 0")
+      debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + act_act + " EXCEPT " + exp_act + ")") == 0L, "workspace_activity \\ expected == 0")
+    } else if kind == "recovery" {
+      debug_assert(mb2_i64(db, "SELECT complete AS n FROM session_recover_wait_meta") == 1L, "recovery complete=1")
+      let exp_rec = "SELECT s.key AS session, CASE WHEN t.declared = 'waiting' THEN t.ended_at + COALESCE(t.wait_seconds, 0) * 1000 ELSE NULL END AS awake_deadline FROM sessions s JOIN turns t ON t.rowid = (SELECT t2.rowid FROM turns t2 WHERE t2.session_key = s.key ORDER BY t2.started_at DESC, t2.rowid DESC LIMIT 1) WHERE s.archived_at IS NULL AND s.running != 1 AND t.ended_at IS NOT NULL AND (t.declared = 'waiting' OR (t.outcome = 'failed' AND substr(t.detail, 1, 11) = 'rate_limit:'))"
+      let act_rec = "SELECT session, awake_deadline FROM session_recover_waits"
+      debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + exp_rec + " EXCEPT " + act_rec + ")") == 0L, "expected \\ session_recover_waits == 0")
+      debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + act_rec + " EXCEPT " + exp_rec + ")") == 0L, "session_recover_waits \\ expected == 0")
+    } else {
+      debug_assert(mb2_i64(db, "SELECT complete AS n FROM session_awake_wait_meta") == 1L, "awake complete=1")
+      // Independently compute expected (deadline, session) directly from sessions + turns (never from session_recover_waits)
+      let exp_aw = "SELECT t.ended_at + COALESCE(t.wait_seconds, 0) * 1000 AS deadline, s.key AS session FROM sessions s JOIN turns t ON t.rowid = (SELECT t2.rowid FROM turns t2 WHERE t2.session_key = s.key ORDER BY t2.started_at DESC, t2.rowid DESC LIMIT 1) WHERE s.archived_at IS NULL AND s.running != 1 AND t.ended_at IS NOT NULL AND t.declared = 'waiting'"
+      let act_aw = "SELECT deadline, session FROM session_awake_deadlines"
+      debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + exp_aw + " EXCEPT " + act_aw + ")") == 0L, "expected \\ session_awake_deadlines == 0")
+      debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM (" + act_aw + " EXCEPT " + exp_aw + ")") == 0L, "session_awake_deadlines \\ expected == 0")
+      let unk = builders_legacy::dispatch_session_backfill(db, cell, base_codec::json_obj([("kind", base_codec::json_str("not-a-kind"))]), 1000L)
+      let msg = builders_core::format_step_response("session backfill", unk)
+      debug_assert(msg.contains("invalid session backfill preparation request"), "unknown kind msg: " + msg)
+      debug_assert(builders_legacy::dispatch_session_backfill(db, cell, base_codec::json_obj([("kind", base_codec::json_str("activity"))]), 1000L).is_ok(), "continues after unknown")
+    }
+    db.close()
+  }
+}
+
+// 5. station/test/mb-turn-counts.test.ts (permit gate)
+test "w4-turn-counts: no-permit writes nothing, with-permit writes 1 guard with scan token" {
+  let db = mb2_fresh_db()
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    mb2_run(tx, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('long','ember','thread','claude','cc','/w','long',1,1)", [])
+    for n in 0..<300 {
+      let started = if n < 200 { 1 } else { n }
+      mb2_run(tx, "INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'long','input',?3)", [base_codec::json_int(n - 150), base_codec::json_str("old-" + n.to_string()), base_codec::json_int(started)])
+    }
+  })
+  mb2_drop_triggers_like(db, "session_turns_%")
+  mb2_exec(db, "DROP TABLE IF EXISTS session_turns_guard; DROP TABLE IF EXISTS session_turns;")
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "reinstall session_turns")
+
+  // 1. No permit -> (false, None), 0 guards
+  let (d0, s0) = match builders_requested::turn_counts_step(db, "long", None, fn() -> String { "tok-0" }, fn() -> Bool { false }) {
+    Ok(v) => v
+    Err(e) => panic(mb2_step_err(e))
+  }
+  debug_assert(!d0 && s0.is_none(), "no-permit returns (false, None)")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM session_turns_guard") == 0L, "0 guards without permit")
+
+  // 2. With permit -> (false, Some(scan)), 1 guard with expected token
+  let (d1, s1) = match builders_requested::turn_counts_step(db, "long", None, fn() -> String { "tok-1" }, fn() -> Bool { true }) {
+    Ok(v) => v
+    Err(e) => panic(mb2_step_err(e))
+  }
+  debug_assert(!d1 && s1.is_some(), "with-permit returns (false, Some)")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM session_turns_guard") == 1L, "1 guard written with permit")
+  let tok = match s1 {
+    Some(sc) => sc.token()
+    None => panic("expected Some(scan)")
+  }
+  debug_assert(tok == "tok-1", "scan token matches")
+  debug_assert(mb2_str(db, "SELECT token AS v FROM session_turns_guard WHERE session='long'") == "tok-1", "guard token persisted")
+  db.close()
+}
+
+// 6. station/test/mb-said.test.ts (exact thread_state + no-permit guard)
+test "w4-said: exact thread_state for [300,3,1,70] with mid-scan restart and no-permit guard" {
+  let db = mb_c_db()
+  let lengths = [300, 3, 1, 70]
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    for i in 0..<lengths.length() {
+      let k = "s" + i.to_string()
+      let tid = i + 1
+      mb2_run(tx, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1)", [base_codec::json_str(k)])
+      mb2_run(tx, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'ember','CHAT',?2,1)", [base_codec::json_int(tid), base_codec::json_str("chat" + i.to_string())])
+      mb2_run(tx, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [base_codec::json_int(tid), base_codec::json_str(k)])
+      mb2_run(tx, "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(?1,1,'message','agent',?2,?3,1)", [base_codec::json_int(tid), base_codec::json_str(k), base_codec::json_str("first-" + i.to_string())])
+      for n in 2..<(lengths[i] + 1) {
+        mb2_run(tx, "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(?1,?2,'message','person','me',?3,?2)", [base_codec::json_int(tid), base_codec::json_int(n), base_codec::json_str("t" + i.to_string() + "-" + n.to_string())])
+      }
+      mb2_run(tx, "UPDATE thread_state SET said_other_known=0 WHERE thread=?1", [base_codec::json_int(tid)])
+    }
+  })
+  // Without permit -> writes no guard
+  let (nd, ns) = match builders_requested::said_step(db, 1L, None, fn() -> String { "no-p" }, fn() -> Bool { false }) {
+    Ok(v) => v
+    Err(e) => panic(mb2_step_err(e))
+  }
+  debug_assert(!nd && ns.is_none(), "no-permit returns (false, None)")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM said_state_guard") == 0L, "0 guards without permit")
+
+  let mut steps = 0
+  let mut tok = 0
+  for tid in [1L, 2L, 3L, 4L] {
+    let mut scan : Option[builders_requested::SaidScan] = None
+    let mut done = false
+    for k in 0..<25 {
+      steps = steps + 1
+      let (d, next_sc) = match builders_requested::said_step(db, tid, scan, fn() -> String { tok = tok + 1; "tok-" + tok.to_string() }, fn() -> Bool { true }) {
+        Ok(v) => v
+        Err(e) => panic(mb2_step_err(e))
+      }
+      scan = next_sc
+      if tid == 1L && k == 2 {
+        mb2_run(db, "INSERT INTO entries(thread,n,kind,author_kind,author,ts,at) VALUES(1,301,'message','person','me','late',301)", [])
+      }
+      if d { done = true; break }
+    }
+    debug_assert(done, "thread " + tid.to_string() + " done")
+  }
+  debug_assert(steps >= 8, "steps >= 8")
+  debug_assert(mb2_i64(db, "SELECT said_n AS n FROM thread_state WHERE thread=1") == 301L, "t1 said_n=301")
+  debug_assert(mb2_i64(db, "SELECT said_other_n AS n FROM thread_state WHERE thread=1") == 1L, "t1 said_other_n=1")
+  debug_assert(mb2_i64(db, "SELECT said_n AS n FROM thread_state WHERE thread=2") == 3L, "t2 said_n=3")
+  debug_assert(mb2_i64(db, "SELECT said_other_n AS n FROM thread_state WHERE thread=2") == 1L, "t2 said_other_n=1")
+  debug_assert(mb2_i64(db, "SELECT said_n AS n FROM thread_state WHERE thread=3") == 1L, "t3 said_n=1")
+  debug_assert(mb2_str(db, "SELECT said_other_n AS v FROM thread_state WHERE thread=3") == "<null>", "t3 said_other_n IS NULL")
+  debug_assert(mb2_i64(db, "SELECT said_n AS n FROM thread_state WHERE thread=4") == 70L, "t4 said_n=70")
+  debug_assert(mb2_i64(db, "SELECT said_other_n AS n FROM thread_state WHERE thread=4") == 1L, "t4 said_other_n=1")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM thread_state WHERE thread IN (1,2,4) AND said_other_known=1") == 3L, "threads 1,2,4 known=1")
+  debug_assert(mb2_i64(db, "SELECT COUNT(*) AS n FROM said_state_guard") == 0L, "guard empty")
+  db.close()
+}
+
+// 7. station/test/mb-recent-chat.test.ts (prepared page vs direct ground-truth SQL equality across all 3 scopes)
+test "w4-recent-chat: prepared recent_chat_list matches ground-truth SQL across global, home, and workspace scopes" {
+  let db = mb_c_db()
+  mb2_tx(db, fn(tx : sql_db::Db) -> Unit {
+    for pair in [("a", Some("A")), ("b", Some("B")), ("h", None), ("a2", Some("A"))] {
+      let wv = match pair.1 { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      mb2_run(tx, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1,?2)", [base_codec::json_str(pair.0), wv])
+    }
+    for i in 0..<70 {
+      mb2_run(tx, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,'thread','claude','cc','/w',?1,1,1,?3)", [base_codec::json_str("w" + i.to_string()), base_codec::json_str("c" + i.to_string()), base_codec::json_str("W" + i.to_string())])
+    }
+    let owners = ["a", "b", "h", "a2"]
+    let homes = ["b", "a", "h", "nobody"]
+    for i in 0..<120 {
+      let tid = i + 1
+      let owner = owners[i % 4]
+      let home = if i % 5 == 0 { base_codec::json_str(homes[i % 4]) } else if i % 3 == 0 { base_codec::json_null() } else { base_codec::json_str(owner) }
+      mb2_run(tx, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'ember','CHAT',?2,?3,?4,?5)", [base_codec::json_int(tid), base_codec::json_str("chat-" + i.to_string()), base_codec::json_str("chat " + i.to_string()), base_codec::json_int(i), home])
+      if i % 5 != 0 { mb2_run(tx, "INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [base_codec::json_int(tid), base_codec::json_str(owner)]) }
+      if i % 7 == 0 { mb2_run(tx, "INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'b','ember',1)", [base_codec::json_int(tid)]) }
+      if i % 4 != 0 { mb2_run(tx, "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person','ann@x','body',?2)", [base_codec::json_int(tid), base_codec::json_int(1000 + (i * 37) % 300)]) }
+    }
+  })
+
+  // Settle all 3 scopes with Preparation
+  let scopes : Array[(Option[String], Option[String])] = [(None, Some("A")), (Some("B"), Some("A")), (Some("A"), Some("A"))]
+  let prep = match builders_recent::Preparation::new(db, limit=64) { Ok(p) => p; Err(e) => panic(mb2_step_err(e)) }
+  for sc in scopes {
+    let mut done = false
+    for _ in 0..<50 {
+      if (match prep.step(sc.0, sc.1) { Ok(v) => v; Err(e) => panic(mb2_step_err(e)) }) {
+        done = true
+        break
+      }
+    }
+    debug_assert(done, "scope settled")
+  }
+  let extract_ids = fn(j : base_codec::Json) -> String {
+    match base_codec::json_get(j, "threads") {
+      Some(base_codec::Json::Arr(items)) => {
+        let ids : Array[String] = []
+        for item in items {
+          match base_codec::json_get(item, "thread") {
+            Some(t) => match base_codec::json_get(t, "id") {
+              Some(base_codec::Json::Num(d, _)) => ids.push(d.to_int64().to_string())
+              _ => ()
+            }
+            None => ()
+          }
+        }
+        ids.join(",")
+      }
+      _ => panic("expected threads array in " + sql_db::stringify_json(j))
+    }
+  }
+  let sql_ids = fn(sql : String) -> String {
+    let rows = match db.all(sql, []) { Ok(r) => r; Err(e) => panic(e.message) }
+    let ids : Array[String] = []
+    for row in rows {
+      match sql_db::row_val(row, "id") {
+        base_codec::Json::Num(d, _) => ids.push(d.to_int64().to_string())
+        _ => ()
+      }
+    }
+    ids.join(",")
+  }
+  let order_sql = " ORDER BY COALESCE((SELECT MAX(at) FROM entries e WHERE e.thread = t.id AND e.kind = 'message' AND e.letter IS NULL), t.created_at) DESC, t.id DESC LIMIT 400"
+  let gt_global = sql_ids("SELECT t.id FROM threads t WHERE t.hidden_at IS NULL" + order_sql)
+  let gt_ws_b = sql_ids(
+    "SELECT t.id FROM threads t WHERE t.hidden_at IS NULL AND (EXISTS (SELECT 1 FROM sessions s WHERE s.key = t.home AND s.ws = 'B') OR (t.home IS NULL AND EXISTS (SELECT 1 FROM thread_sessions m JOIN sessions s ON s.key = m.session WHERE m.thread = t.id AND s.ws = 'B')))" + order_sql,
+  )
+  let gt_home_a = sql_ids(
+    "SELECT t.id FROM threads t WHERE t.hidden_at IS NULL AND ((t.home IS NOT NULL AND (EXISTS (SELECT 1 FROM sessions s WHERE s.key = t.home AND (s.ws = 'A' OR s.ws IS NULL)) OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.key = t.home))) OR (t.home IS NULL AND EXISTS (SELECT 1 FROM thread_sessions m LEFT JOIN sessions s ON s.key = m.session WHERE m.thread = t.id AND (s.key IS NULL OR s.ws = 'A' OR s.ws IS NULL))))" + order_sql,
+  )
+  let gts = [gt_global, gt_ws_b, gt_home_a]
+  for i in 0..<scopes.length() {
+    let wv = match scopes[i].0 { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    let hv = match scopes[i].1 { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    let got = match readops_core::recent_chat_list(db, base_codec::json_obj([("ws", wv), ("home", hv), ("limit", base_codec::json_int(400))])) {
+      Ok(j) => extract_ids(j)
+      Err(_) => panic("recent_chat_list failed for scope " + i.to_string())
+    }
+    debug_assert(got == gts[i], "scope " + i.to_string() + " mismatch:\n  got=" + got + "\n  gt =" + gts[i])
+  }
+  db.close()
+}

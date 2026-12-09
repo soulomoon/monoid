@@ -1,0 +1,256 @@
+// Unit and end-to-end tests for MCP entry-point parameter validation (`mcp_arg_checks.pion`),
+// relays 5-action parity, local `chat_create` file attachment copy, `feedback_send.logs`, and `workspace_limit`.
+
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+fn mac_j(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("bad json: " + e)
+  }
+}
+
+test "parity(mcp-args): fail-closed validation for chat_post, chat_create, chat_list, session_history, feedback, relays, skill_read, and workspace_limit" {
+  // chat_post
+  debug_assert(validate_chat_post_args(mac_j("{\"text\":\"hi\",\"title\":\"t\",\"kind\":\"all_done\",\"done\":\"ok\",\"files\":[\"a.txt\"],\"watch\":false,\"seconds\":10,\"card\":{\"type\":\"options\"}}")).is_ok(), "valid chat_post")
+  debug_assert(validate_chat_post_args(mac_j("{\"files\":[123]}")).is_err(), "non-string files rejected")
+  debug_assert(validate_chat_post_args(mac_j("{\"card\":\"bad\"}")).is_err(), "non-object card rejected")
+
+  // chat_create & chat_list
+  debug_assert(validate_chat_create_args(mac_j("{\"station\":\"st2\",\"files\":[\"/tmp/a\"]}")).is_ok(), "valid chat_create")
+  debug_assert(validate_chat_create_args(mac_j("{\"files\":\"not-array\"}")).is_err(), "non-array files rejected")
+  debug_assert(validate_chat_list_args(mac_j("{\"station\":\"all\"}")).is_ok(), "valid chat_list")
+  debug_assert(validate_chat_list_args(mac_j("{\"station\":42}")).is_err(), "non-string station rejected")
+
+  // session_history
+  debug_assert(validate_session_history_args(mac_j("{\"chat\":\"c1\",\"before\":5,\"limit\":10,\"max_chars\":500}")).is_ok(), "valid session_history")
+  debug_assert(validate_session_history_args(mac_j("{\"limit\":10}")).is_err(), "missing chat rejected")
+  debug_assert(validate_session_history_args(mac_j("{\"chat\":\"c1\",\"limit\":\"ten\"}")).is_err(), "non-number limit rejected")
+
+  // feedback_reply & feedback_send
+  debug_assert(validate_feedback_reply_args(mac_j("{\"number\":42,\"text\":\"thanks\"}")).is_ok(), "valid feedback_reply")
+  debug_assert(validate_feedback_reply_args(mac_j("{\"number\":0,\"text\":\"thanks\"}")).is_err(), "zero number rejected")
+  debug_assert(validate_feedback_reply_args(mac_j("{\"number\":42,\"text\":\"\"}")).is_err(), "empty text rejected")
+  debug_assert(validate_feedback_send_args(mac_j("{\"title\":\"bug\",\"body\":\"details\",\"area\":\"station\",\"desktopPlatform\":\"macos\",\"logs\":\"tail output\",\"reporter\":\"lin@example.com\",\"to\":\"eng\"}")).is_ok(), "valid feedback_send")
+  debug_assert(validate_feedback_send_args(mac_j("{\"title\":\"bug\",\"body\":\"details\",\"logs\":true}")).is_err(), "boolean logs rejected")
+  debug_assert(validate_feedback_send_args(mac_j("{\"title\":\"\",\"body\":\"details\"}")).is_err(), "empty title rejected")
+  debug_assert(validate_feedback_send_args(mac_j("{\"title\":\"bug\",\"body\":\"\"}")).is_err(), "empty body rejected")
+
+  // relays: all 5 schema+handler actions accepted; undeclared actions rejected
+  for act in ["list", "add", "remove", "enroll", "revoke"] {
+    debug_assert(validate_relays_args(mac_j("{\"action\":\"" + act + "\",\"name\":\"r1\",\"url\":\"https://r.example.com\",\"node\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}")).is_ok(), "valid relays action: " + act)
+  }
+  for bad in ["drop_all", "enable", "disable", "probe"] {
+    debug_assert(validate_relays_args(mac_j("{\"action\":\"" + bad + "\"}")).is_err(), "unknown relays action rejected: " + bad)
+  }
+
+  // skill_read
+  debug_assert(validate_skill_read_args(mac_j("{\"name\":\"stillfail-jobs\",\"file\":\"SKILL.md\",\"station\":\"st1\"}")).is_ok(), "valid skill_read")
+  debug_assert(validate_skill_read_args(mac_j("{\"file\":\"SKILL.md\"}")).is_err(), "missing skill name rejected")
+
+  // workspace_limit
+  debug_assert(validate_workspace_limit_args(mac_j("{\"limit_gib\":12,\"station\":\"st1\"}")).is_ok(), "valid workspace_limit")
+  debug_assert(validate_workspace_limit_args(mac_j("{\"limit_gib\":-1}")).is_err(), "negative limit_gib rejected")
+}
+
+test "parity(mcp-args): local chat_create copies files into child uploads and attaches to first message, feedback_send includes logs, workspace_limit updates quota" {
+  let dir = scratch("mcp-args-e2e")
+  let _ = station_sys::mkdir_p(dir + "/sessions/chat/parent/workspace")
+  let src_file = dir + "/sessions/chat/parent/workspace/brief.txt"
+  let payload = "mega-pr2-attachment-bytes"
+  debug_assert(station_sys::write_file_atomic(src_file, payload.to_bytes()), "write source attachment")
+
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let parent_ws = dir + "/sessions/chat/parent/workspace"
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,title,runtime,profile,workspace,token,ws,created_by,created_at,last_active_at) VALUES('chat:parent','chat','chat:parent','Parent','claude','cc',?1,'tok','ws1','lin@example.com',1000,1000)",
+      [base_codec::json_str(parent_ws)],
+    ).is_ok(),
+    "seed parent session",
+  )
+
+  let args = mac_j("{\"for\":\"me\",\"key\":\"child-with-file\",\"text\":\"read the brief\",\"files\":[\"brief.txt\"]}")
+  debug_assert(validate_chat_create_args(args).is_ok(), "chat_create args valid")
+  let made : Array[String] = []
+  let created = create_chat_in_db(
+    db,
+    dir,
+    "chat:parent",
+    args,
+    2000L,
+    host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() },
+    mac_j("{\"workspace\":\"ws1\",\"station\":\"st1\"}"),
+    fn(_n, _w) { None },
+    fn(_ws, _home, _rt, _m) { Ok(station_drivers::Profile::default("cc", Some(station_drivers::RuntimeKind::Claude), dir + "/homes/cc")) },
+    fn(p) { station_sys::mkdir_p(p) },
+    made=made,
+  )
+  debug_assert(created.is_ok() && made.length() == 1, "local chat_create succeeded")
+  let child_key = made[0]
+  let child_row = match db.first("SELECT workspace FROM sessions WHERE key=?1", [base_codec::json_str(child_key)]) {
+    Ok(Some(r)) => r
+    _ => panic("child session missing")
+  }
+  let child_ws = text_column(child_row, "workspace")
+  let entry_row = match db.first("SELECT e.attachments FROM entries e JOIN thread_sessions ts ON ts.thread=e.thread WHERE ts.session=?1 ORDER BY e.n ASC LIMIT 1", [base_codec::json_str(child_key)]) {
+    Ok(Some(r)) => r
+    _ => panic("child first entry missing")
+  }
+  let att_raw = text_column(entry_row, "attachments")
+  debug_assert(att_raw != "", "first message must carry attachments")
+  let att_arr = match base_codec::json_parse(att_raw) {
+    Ok(Arr(xs)) => xs
+    _ => panic("attachments must be JSON array: " + att_raw)
+  }
+  debug_assert(att_arr.length() == 1, "one attachment expected")
+  let copied_path = field(att_arr[0], "path")
+  let child_ws_real = station_sys::realpath(child_ws).unwrap_or(child_ws)
+  let copied_real = station_sys::realpath(copied_path).unwrap_or(copied_path)
+  debug_assert(copied_real.starts_with(child_ws_real + "/uploads/") && field(att_arr[0], "name") == "brief.txt", "attachment copied into child uploads: " + copied_path)
+  let copied_bytes = match station_sys::read_file_strict(copied_path) {
+    Ok(b) => b.to_string()
+    Err(_) => panic("copied attachment missing on disk: " + copied_path)
+  }
+  debug_assert(copied_bytes == payload, "copied attachment bytes match")
+
+  // P1-2: attachment failure cleans up staged dir and does NOT consume the idempotent key, so retry with same key succeeds.
+  let missing_src = parent_ws + "/does-not-exist.txt"
+  let retry_args_bad = base_codec::json_obj([
+    ("for", base_codec::json_str("me")),
+    ("key", base_codec::json_str("retry-key-1")),
+    ("text", base_codec::json_str("retry with same key")),
+    ("files", base_codec::json_arr([base_codec::json_str(missing_src)])),
+  ])
+  let made_bad : Array[String] = []
+  let bad_res = create_chat_in_db(
+    db, dir, "chat:parent", retry_args_bad, 2001L,
+    host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() },
+    base_codec::json_obj([("workspace", base_codec::json_str("ws1"))]),
+    fn(_ : String, _ : Option[String]) -> Option[base_codec::Json] { None },
+    fn(_ : String, _ : String, _ : String, _ : Option[String]) -> Result[station_drivers::Profile, sql_db::SqlError] { Err(reject("unexpected profile pick")) },
+    fn(wd : String) -> Bool { station_sys::mkdir_p(wd) },
+    made=made_bad,
+  )
+  debug_assert(bad_res.is_err() && made_bad.length() == 0, "missing attachment fails without creating chat")
+  // No leftover c-* staged dir besides parent and first child:
+  let chat_dirs_after_fail = station_sys::read_dir(dir + "/sessions/chat").unwrap_or([])
+  debug_assert(chat_dirs_after_fail.length() == 2, "failed staged dir cleaned up; got " + chat_dirs_after_fail.length().to_string())
+  // Retry with the exact same key and valid file succeeds:
+  let retry_args_ok = base_codec::json_obj([
+    ("for", base_codec::json_str("me")),
+    ("key", base_codec::json_str("retry-key-1")),
+    ("text", base_codec::json_str("retry with same key")),
+    ("files", base_codec::json_arr([base_codec::json_str(src_file)])),
+  ])
+  let made_retry : Array[String] = []
+  let retry_res = create_chat_in_db(
+    db, dir, "chat:parent", retry_args_ok, 2002L,
+    host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() },
+    base_codec::json_obj([("workspace", base_codec::json_str("ws1"))]),
+    fn(_ : String, _ : Option[String]) -> Option[base_codec::Json] { None },
+    fn(_ : String, _ : String, _ : String, _ : Option[String]) -> Result[station_drivers::Profile, sql_db::SqlError] { Err(reject("unexpected profile pick")) },
+    fn(wd : String) -> Bool { station_sys::mkdir_p(wd) },
+    made=made_retry,
+  )
+  debug_assert(retry_res.is_ok() && made_retry.length() == 1, "same-key retry after attachment failure succeeds")
+  // Second call with the same key returns idempotent already-opened without leaking a new staged dir:
+  let made_dup : Array[String] = []
+  let dup_res = create_chat_in_db(
+    db, dir, "chat:parent", retry_args_ok, 2003L,
+    host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() },
+    base_codec::json_obj([("workspace", base_codec::json_str("ws1"))]),
+    fn(_ : String, _ : Option[String]) -> Option[base_codec::Json] { None },
+    fn(_ : String, _ : String, _ : String, _ : Option[String]) -> Result[station_drivers::Profile, sql_db::SqlError] { Err(reject("unexpected profile pick")) },
+    fn(wd : String) -> Bool { station_sys::mkdir_p(wd) },
+    made=made_dup,
+  )
+  debug_assert(match dup_res { Ok(s) => s.starts_with("already opened "); Err(_) => false }, "duplicate key returns already opened")
+  debug_assert(made_dup.length() == 0, "duplicate key creates no new session")
+
+  // P1-3: `copy_chat_create_stage` claims `<data>/sessions/chat/<id>` via `mkdir_exclusive` and retries on collision;
+  // pre-existing session directory is NEVER deleted on failure or rollback.
+  let existing_id = "c-existing1"
+  let existing_ws = dir + "/sessions/chat/" + existing_id + "/workspace"
+  debug_assert(station_sys::mkdir_p(existing_ws), "mkdir existing session")
+  let sentinel_path = existing_ws + "/keep.txt"
+  debug_assert(station_sys::write_file_atomic(sentinel_path, "do-not-delete".to_bytes()), "write sentinel")
+  let fail_stage = copy_chat_create_stage(dir, parent_ws, existing_id, [missing_src], 2004L)
+  debug_assert(fail_stage.is_err(), "colliding preferred_id with missing file fails")
+  debug_assert(match station_sys::read_file_strict(sentinel_path) { Ok(b) => b.to_string() == "do-not-delete"; Err(_) => false }, "pre-existing colliding dir preserved on failure")
+  let ok_stage = copy_chat_create_stage(dir, parent_ws, existing_id, [src_file], 2005L)
+  let claimed_id = match ok_stage { Ok((cid, _)) => cid; Err(e) => panic("expected retry to claim fresh id: " + e) }
+  debug_assert(claimed_id != existing_id, "mkdir_exclusive skipped colliding id: " + claimed_id)
+  discard_chat_create_stage(dir, claimed_id)
+  debug_assert(match station_sys::read_file_strict(sentinel_path) { Ok(b) => b.to_string() == "do-not-delete"; Err(_) => false }, "pre-existing colliding dir preserved after discarding claimed dir")
+
+  // P2-4: `start_create_chat_files` -> `WaitPool` -> `ChatCreateFilesJob::run` -> `Request::ChatCreateFiled` -> `refuse_stopping`:
+  let mbox_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let mbox = match mbox_res { Ok(b) => b; Err(e) => panic(e) }
+  let wpool = WaitPool::new(1, 4)
+  let rep_ch : Channel[host_http::Reply] = Channel::new(1)
+  let pending_done = host_http::Pending::waiting(rep_ch)
+  let wp_args = base_codec::json_obj([
+    ("for", base_codec::json_str("me")),
+    ("key", base_codec::json_str("waitpool-stop-1")),
+    ("text", base_codec::json_str("staged on waitpool")),
+    ("files", base_codec::json_arr([base_codec::json_str(src_file)])),
+  ])
+  let immediate = start_create_chat_files(db, wpool, dir, mbox, "chat:parent", wp_args, [src_file], "42", pending_done)
+  debug_assert(immediate.is_none(), "start_create_chat_files offloads to WaitPool (returns None)")
+  match wpool.queue.recv() {
+    Some(Job::ChatCreateFiles(job)) => job.run()
+    _ => panic("expected Job::ChatCreateFiles on WaitPool")
+  }
+  match mbox.receive() {
+    Some(Request::ChatCreateFiled(f)) => {
+      debug_assert(f.owned && f.why == "" && f.child_id != "", "WaitPool job claimed exclusive dir")
+      let staged_dir = dir + "/sessions/chat/" + f.child_id
+      debug_assert(station_sys::lstat_raw(staged_dir).is_some(), "staged dir exists before refuse_stopping")
+      refuse_stopping(Request::ChatCreateFiled(f))
+      debug_assert(station_sys::lstat_raw(staged_dir).is_none(), "refuse_stopping cleaned up owned staged dir")
+      debug_assert(match rep_ch.recv_timeout(500L) { Ok(Some(r)) => r.body.contains("station stopping"); _ => false }, "refuse_stopping answered station stopping")
+    }
+    _ => panic("expected Request::ChatCreateFiled in mailbox")
+  }
+  mbox.stop()
+  wpool.stop()
+
+  // feedback_send: non-empty string logs enters constructed report payload
+  let parent_row = match db.first("SELECT * FROM sessions WHERE key='chat:parent'", []) {
+    Ok(Some(r)) => r
+    _ => panic("parent row missing")
+  }
+  let fb_args = mac_j("{\"title\":\"crash\",\"body\":\"stack trace\",\"area\":\"station\",\"desktopPlatform\":\"macos\",\"logs\":\"ERR line 42\\n\",\"reporter\":\"lin@example.com\",\"to\":\"CHAT/1\"}")
+  debug_assert(validate_feedback_send_args(fb_args).is_ok(), "feedback_send string logs valid")
+  let report = match feedback_report(parent_row, fb_args, "https://app.example/c") {
+    Ok(v) => v
+    Err(e) => panic("feedback_report failed: " + e)
+  }
+  debug_assert(field(report, "logs") == "ERR line 42", "feedback report carries logs string")
+  debug_assert(field(prop(report, "context"), "desktopPlatform") == "macos", "feedback report carries desktopPlatform")
+
+  // workspace_limit: end-to-end quota write and readback
+  let watch = host_upkeep::WorkspaceWatch::new(dir)
+  let wl_set_args = mac_j("{\"limit_gib\":24}")
+  debug_assert(validate_workspace_limit_args(wl_set_args).is_ok(), "workspace_limit args valid")
+  let set_out = match watch.limit_sys("chat:parent", "ws1", "", wl_set_args) {
+    Ok(s) => mac_j(s)
+    Err(e) => panic("workspace_limit set failed: " + e)
+  }
+  debug_assert(match prop(set_out, "limit_gib") { Num(v, _) => v == 24.0; _ => false }, "workspace_limit set returned 24 GiB")
+  let get_out = match watch.limit_sys("chat:parent", "ws1", "", mac_j("{}")) {
+    Ok(s) => mac_j(s)
+    Err(e) => panic("workspace_limit get failed: " + e)
+  }
+  debug_assert(match prop(get_out, "limit_gib") { Num(v, _) => v == 24.0; _ => false }, "workspace_limit persisted 24 GiB")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

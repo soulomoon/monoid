@@ -1,0 +1,80 @@
+// Parity tests for `station/test/projects-jsonl-and-sync.test.ts` HTTP proposal-resolve & PROJECTS.jsonl matrix:
+// - Pre-validated resolve 400, 200+infoError when PROJECTS.jsonl is corrupt, DB info_synced 0->1 reconciliation on retry
+// - Explicit clear of note/refs on resolve, GET /projects/info lenient corruptLines
+// - Tombstone prevents resurrection on replay, and delete_session cleans proposal_outcomes.
+
+test "parity(projects-jsonl-and-sync): resolve HTTP matrix, 200+infoError reconciliation, corruptLines, explicit clear, and tombstone" {
+  let dir = scratch("pjs-resolve-matrix")
+  let home = dir + "/home"
+  debug_assert(station_sys::mkdir_p(home), "mkdir home")
+  let db = si_open_store()
+  let ev = MemberEvents::{ data: dir, db: db, log: host_http::EventLog::new("run-1"), clients: Map::new(), local_clients: Map::new(), next_local: 1L, last_overview: None, overview_seq: 0L, live_now: Map::new(), handed: Map::new(), listened: 0L, local_listened: false, next_ping: 0L, samples: EventSamples::new(), told_overviews: Map::new(), status_sink: None, status_procs: None, last_rows_made_with: None, shared: SharedEventsState::new() }
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','chat','thread','claude','cc','/w/1','t1',10,10,'ws-1');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1.1','s1',10);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','chat',10);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,proposal,at) VALUES" +
+      " (1,1,'message','1.2','agent','s1','propose','{\"id\":\"prop-1\",\"name\":\"alpha\",\"status\":\"pending\",\"note\":\"old note\",\"refs\":[\"https://github.com/AFK-surf/monoid\"]}',20);",
+    ).is_ok(),
+    "seed proposal fixture",
+  )
+
+  // 1) Pre-validated resolve 400 (invalid action / bad note type)
+  let bad = resolve_proposal_route(db, ev, home, "ws-1", "ada@example.com", "u1", "1", "1", "{\"action\":\"bogus\"}", 100L)
+  debug_assert(bad.status == 400, "invalid action returns 400, got " + bad.status.to_string())
+
+  // 2) Corrupt PROJECTS.jsonl -> GET /projects/info lenient returns corruptLines=1.
+  let pfile = home + "/PROJECTS.jsonl"
+  debug_assert(station_sys::write_file_mode(pfile, "{not valid json\n".to_bytes(), mode=420), "write corrupt PROJECTS.jsonl")
+  let get_lenient = match projects_route(db, ev, home, "ws-1", "GET", "/projects/info", "", 110L) { Some(r) => r; None => panic("GET /projects/info") }
+  debug_assert(get_lenient.status == 200, "lenient GET returns 200")
+  let gl_j = match base_codec::json_parse(get_lenient.body) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(match prop(gl_j, "corruptLines") { Num(n, _) => n == 1.0; _ => false }, "corruptLines=1 reported")
+
+  // 2b) Unwritable PROJECTS.jsonl (directory) -> resolve_proposal_route commits DB decision with info_synced=0 and returns 200 + infoError!
+  let _ = station_sys::unlink(pfile)
+  debug_assert(station_sys::mkdir_p(pfile), "make PROJECTS.jsonl a dir to fail write")
+  let r_corrupt = resolve_proposal_route(
+    db, ev, home, "ws-1", "ada@example.com", "u1", "1", "1",
+    "{\"action\":\"accept\",\"name\":\"alpha\",\"note\":null,\"refs\":[]}",
+    120L,
+  )
+  debug_assert(r_corrupt.status == 200, "resolve returns 200 even when PROJECTS.jsonl write fails, got " + r_corrupt.status.to_string())
+  let rc_j = match base_codec::json_parse(r_corrupt.body) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(field(rc_j, "infoError") != "", "200 includes infoError on failed PROJECTS.jsonl write")
+  let synced_before = match db.first("SELECT info_synced FROM proposal_outcomes WHERE thread=1 AND n=1", []) { Ok(Some(r)) => int_column(r, "info_synced"); _ => -1L }
+  debug_assert(synced_before == 0L, "info_synced stays 0 until file write succeeds")
+
+  // 3) Repair PROJECTS.jsonl and replay resolve -> reconciles cleanly, sets info_synced=1, clears note & refs!
+  let _ = (station_jobs::sys_fs().remove_dir_all)(pfile)
+  debug_assert(station_sys::write_file_mode(pfile, "".to_bytes(), mode=420), "repair PROJECTS.jsonl")
+  let r_retry = resolve_proposal_route(
+    db, ev, home, "ws-1", "ada@example.com", "u1", "1", "1",
+    "{\"action\":\"accept\",\"name\":\"alpha\",\"note\":null,\"refs\":[]}",
+    130L,
+  )
+  debug_assert(r_retry.status == 200, "replay resolve returns 200")
+  let rr_j = match base_codec::json_parse(r_retry.body) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(field(rr_j, "infoError") == "", "no infoError after repair: " + r_retry.body)
+  let synced_after = match db.first("SELECT info_synced FROM proposal_outcomes WHERE thread=1 AND n=1", []) { Ok(Some(r)) => int_column(r, "info_synced"); _ => -1L }
+  debug_assert(synced_after == 1L, "info_synced flipped to 1 on reconciliation")
+
+  let get_after = match projects_route(db, ev, home, "ws-1", "GET", "/projects/info", "", 140L) { Some(r) => r; None => panic("GET after") }
+  let ga_j = match base_codec::json_parse(get_after.body) { Ok(j) => j; Err(e) => panic(e) }
+  let alpha = prop(prop(ga_j, "projects"), "alpha")
+  debug_assert(alpha is Obj(_), "alpha registered in PROJECTS.jsonl")
+  debug_assert(base_codec::json_get(alpha, "note").is_none(), "explicit null note cleared on resolve")
+  debug_assert(string_items(prop(alpha, "refs")).length() == 0, "explicit empty refs cleared on resolve")
+
+  // 4) Tombstone delete at t=200 prevents resurrection by older replay at t=150
+  debug_assert(update_project_info(home, "alpha", None, None, true, 200.0, None).is_ok(), "delete alpha tombstone")
+  let (doc_after_old, _, _) = match apply_proposal_info(home, "alpha", Some(base_codec::json_str("late")), None, 150.0, Some("op-old")) {
+    Ok(v) => v
+    Err(e) => panic("apply_proposal_info old: " + e)
+  }
+  debug_assert(base_codec::json_get(public_projects(doc_after_old), "alpha").is_none(), "tombstone blocks older resurrection")
+
+  db.close()
+  jno_rm_dir(dir)
+}

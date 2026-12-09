@@ -1,19 +1,24 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// `stillfail admin` (bin/stillfail, bin/stillfail.ps1) runs Node's admin CLI, a release's or a clone's: there is no other
+// `stillfail admin` (bin/stillfail, bin/stillfail.cmd, bin/stillfail.ps1, all through stillfail-cli: pion/cli, STILLFAIL_CLI
+// as `node scripts/native.ts run cli --` gives it) runs Node's admin CLI, a release's or a clone's: there is no other
 // engine. A release without Node or the admin CLI says to update or reinstall, and never runs the `stillfail-reader` an
 // older release left beside it.
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const unix = process.platform !== "win32";
 const skipUnix = unix ? false : "bin/stillfail is the Unix command (bin/stillfail.ps1 is Windows')";
+
+const onWindows = process.platform === "win32";
+const stillfailCli = process.env.STILLFAIL_CLI ?? "";
+assert.ok(stillfailCli && existsSync(stillfailCli), "STILLFAIL_CLI names stillfail-cli: node scripts/native.ts run cli -- node --test test/stillfail-admin-wrapper.test.ts");
 
 interface Run {
   code: number;
@@ -82,6 +87,8 @@ function layout(t: TestContext, parts: { js?: boolean; ts?: boolean; reader?: bo
   mkdirSync(join(app, "station"), { recursive: true });
   copyFileSync(join(root, "bin", "stillfail"), join(app, "bin", "stillfail"));
   chmodSync(join(app, "bin", "stillfail"), 0o755);
+  copyFileSync(stillfailCli, join(app, "station", "stillfail-cli"));
+  chmodSync(join(app, "station", "stillfail-cli"), 0o755);
   if (parts.js) writeFileSync(join(app, "station", "admin-cli.js"), reportJs("admin-cli.js"));
   // Type annotations: Node runs the clone's TypeScript as it is.
   if (parts.ts) writeFileSync(join(app, "bin", "admin-cli.ts"), `const typed: string = "ts";\nvoid typed;\n${reportJs("admin-cli.ts")}`);
@@ -199,6 +206,7 @@ test("bin/stillfail admin is bin/admin-cli.ts run directly, against a local clou
     PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
     HOME: base,
     STILLFAIL_NODE: process.execPath,
+    STILLFAIL_CLI: stillfailCli,
     STILLFAIL_DATA: data,
   };
   const cases: { argv: string[]; env?: Record<string, string> }[] = [
@@ -282,7 +290,7 @@ test("admin-cli takes --data, the last one given, over STILLFAIL_DATA; --data wi
     return dir;
   };
   const [envData, first, last] = [await dataWith("env"), await dataWith("first"), await dataWith("last")];
-  const env = { PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter), HOME: base, STILLFAIL_NODE: process.execPath, STILLFAIL_DATA: envData, STILLFAIL_ADMIN_KEY: "sfa_k" };
+  const env = { PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter), HOME: base, STILLFAIL_NODE: process.execPath, STILLFAIL_CLI: stillfailCli, STILLFAIL_DATA: envData, STILLFAIL_ADMIN_KEY: "sfa_k" };
   const cli = join(root, "bin", "admin-cli.ts");
   const byEnv = await run(process.execPath, [cli, "whoami"], env);
   assert.equal(byEnv.code, 0, byEnv.stderr);
@@ -319,7 +327,7 @@ test("admin-cli run through a link to it runs, as it does by its own path", { sk
   copyFileSync(join(root, "bin", "stillfail"), join(app, "bin", "stillfail"));
   chmodSync(join(app, "bin", "stillfail"), 0o755);
   symlinkSync(join(root, "bin", "admin-cli.ts"), join(app, "bin", "admin-cli.ts"));
-  const viaCommand = await run(join(app, "bin", "stillfail"), ["admin", "--help"], { ...env, STILLFAIL_NODE: process.execPath, STILLFAIL_DATA: base });
+  const viaCommand = await run(join(app, "bin", "stillfail"), ["admin", "--help"], { ...env, STILLFAIL_NODE: process.execPath, STILLFAIL_CLI: stillfailCli, STILLFAIL_DATA: base });
   assert.deepEqual(viaCommand, direct);
 });
 
@@ -336,54 +344,27 @@ test("bin/stillfail does not concatenate partial stdout when readlink -f fails",
   rmSync(join(tools, "readlink"));
   writeFileSync(join(tools, "readlink"), "#!/bin/sh\nprintf '%s\\n' '/nonexistent/.stillfail/app'\nexit 1\n");
   chmodSync(join(tools, "readlink"), 0o755);
-  const env = { PATH: [tools, dirname(process.execPath)].join(delimiter), HOME: base, STILLFAIL_NODE: process.execPath, STILLFAIL_DATA: base };
+  const env = { PATH: [tools, dirname(process.execPath)].join(delimiter), HOME: base, STILLFAIL_NODE: process.execPath, STILLFAIL_CLI: stillfailCli, STILLFAIL_DATA: base };
   const r = await run(join(app, "bin", "stillfail"), ["admin", "--help"], env);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /^Usage: stillfail admin/);
 });
 
-// Windows' command, read for the same order everywhere, and run under every PowerShell there (CI's ui-windows).
-function adminBlock(): string {
+// Windows' scripts keep what removes the release with no stillfail-cli.exe; every other command is stillfail-cli.exe's
+// alone, `update` and `replace` from a copy of it beside a copy of stillfail.cmd.
+test("bin/stillfail.ps1 and bin/stillfail.cmd have no command of stillfail-cli's of their own", () => {
   const ps1 = readFileSync(join(root, "bin", "stillfail.ps1"), "utf8");
-  const start = ps1.indexOf("{ $a[0] -eq 'admin' } {");
-  const end = ps1.indexOf("default { [Console]::Error.WriteLine($usage)", start);
-  assert.ok(start > 0 && end > start, "bin/stillfail.ps1 has its admin branch");
-  return ps1.slice(start, end);
-}
-
-test("bin/stillfail.ps1's admin branch runs Node's admin CLI alone, as bin/stillfail does", () => {
-  const block = adminBlock();
-  const at = (s: string) => {
-    const i = block.indexOf(s);
-    assert.ok(i >= 0, `the admin branch says ${s}`);
-    return i;
-  };
-  const cmd = at("if (-not $env:STILLFAIL_CMD) { $env:STILLFAIL_CMD = ");
-  const rest = at("$rest = @(if ($a.Count -gt 1)");
-  const native = at("$start.UseShellExecute = $false");
-  const nodeOrder = at("@($env:STILLFAIL_NODE, (Join-Path $here 'node\\node.exe'))");
-  const byPath = at("Get-Command node");
-  const built = at("Join-Path $here 'station\\admin-cli.js'");
-  const src = at("Join-Path $here 'bin\\admin-cli.ts'");
-  const byNode = at("RunNative $node (@($entry) + $rest)");
-  const told = at("update ($($env:STILLFAIL_CMD) update) or reinstall still.fail");
-  assert.ok(cmd < rest && rest < native && native < nodeOrder && nodeOrder < byPath && byPath < built && built < src && src < byNode && byNode < told);
-  assert.equal(block.split("RunNative ").length, 2, "Node is called in one place, and nothing else is");
-  assert.doesNotMatch(block, /stillfail-reader|STILLFAIL_ADMIN_ENGINE|STILLFAIL_MB_READER/);
-});
-
-test("bin/stillfail.ps1 guards every trailing argument slice so short invocations never pass $null", () => {
-  const ps1 = readFileSync(join(root, "bin", "stillfail.ps1"), "utf8");
+  const branches = ps1.slice(ps1.indexOf("\nswitch ("));
+  const firsts = [...branches.matchAll(/^  \{ \$a\[0\] -eq '([a-z-]+)'/gm)].map((m) => m[1]);
+  assert.deepEqual(firsts, ["uninstall"]);
+  assert.doesNotMatch(ps1, /replace-prepare|STILLFAIL_ARCHIVE|-Verb RunAs|handover/);
+  assert.match(branches, /\n  default \{ RunCli \}\n\}\n$/);
+  assert.doesNotMatch(ps1, /admin-cli|stillfail-station-pion'|STILLFAIL_NODE'/);
   assert.doesNotMatch(ps1, /\$a\[\d+\.\.\(\$a\.Count\)\]/, "no unguarded slice ending at $a.Count");
-  for (const needle of [
-    "if ($a.Count -gt 1) { $a[1..($a.Count - 1)]",
-    "if ($a.Count -gt 2) { $a[2..($a.Count - 1)]",
-  ]) {
-    assert.ok(ps1.includes(needle), `expected guarded slice: ${needle}`);
-  }
+  const cmd = readFileSync(join(root, "bin", "stillfail.cmd"), "utf8");
+  const gotos = [...cmd.matchAll(/^if \/i "%~([12])"=="([a-z-]+)" goto (\w+)/gm)].map((m) => m.slice(1).join(" "));
+  assert.deepEqual(gotos, ["1 uninstall aside", "1 update aside", "1 replace aside", "1 uninstall uninstall"]);
 });
-
-const onWindows = process.platform === "win32";
 
 // A PowerShell literal: single-quoted, its quotes doubled.
 const psLiteral = (s: string) => `'${s.replace(/'/g, "''")}'`;
@@ -396,6 +377,7 @@ test("bin/stillfail.ps1 admin under Windows PowerShell 5.1 and PowerShell 7", { 
   mkdirSync(join(app, "station"), { recursive: true });
   const script = join(app, "bin", "stillfail.ps1");
   copyFileSync(join(root, "bin", "stillfail.ps1"), script);
+  copyFileSync(stillfailCli, join(app, "station", "stillfail-cli.exe"));
   const adminJs = join(app, "station", "admin-cli.js");
   writeFileSync(adminJs, reportJs("admin-cli.js"));
   const data = join(base, "data dir");
@@ -415,7 +397,7 @@ test("bin/stillfail.ps1 admin under Windows PowerShell 5.1 and PowerShell 7", { 
 
   for (const { exe, version } of shells) {
     await t.test(`${exe} (${version})`, async () => {
-      // As stillfail.cmd runs it.
+      // As a caller of its own runs it (stillfail.cmd runs stillfail-cli.exe itself).
       const byFile = (argv: string[], more: Record<string, string> = {}) =>
         run(exe, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "admin", ...argv], { ...env, ...more });
       // Each argument exactly as PowerShell holds it (no command line of powershell.exe's own in between).
@@ -461,4 +443,120 @@ test("bin/stillfail.ps1 admin under Windows PowerShell 5.1 and PowerShell 7", { 
       }
     });
   }
+});
+
+// One argument as a batch file's `%*` hands it on and CommandLineToArgvW reads it back: quoted, its quotes escaped with
+// the backslashes before them doubled. (No `%`, and no `"` beside cmd's own special characters: cmd would read those.)
+function cmdArg(s: string): string {
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+// What `cmd.exe /d /s /c` is given to run `script` with `argv`: the whole line in quotes of its own, which /s takes off.
+const cmdLine = (script: string, argv: string[]): string => `/d /s /c "${[cmdArg(script), ...argv.map(cmdArg)].join(" ")}"`;
+
+test("a line for cmd.exe quotes each argument", () => {
+  assert.equal(cmdArg("status"), '"status"');
+  assert.equal(cmdArg(""), '""');
+  assert.equal(cmdArg("C:\\dir with space\\"), '"C:\\dir with space\\\\"');
+  assert.equal(cmdArg('say "hi"'), '"say \\"hi\\""');
+  assert.equal(cmdArg('a\\"b'), '"a\\\\\\"b"');
+  assert.equal(cmdLine("C:\\a b\\x.cmd", ["admin", ""]), '/d /s /c ""C:\\a b\\x.cmd" "admin" """');
+});
+
+test("bin/stillfail.cmd runs stillfail-cli.exe itself, with no PowerShell", { skip: onWindows ? false : "bin/stillfail.cmd is Windows'" }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "sf-cmd-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const app = join(home, ".monoid", "app");
+  for (const d of ["bin", "station", "node"]) mkdirSync(join(app, d), { recursive: true });
+  const script = join(app, "bin", "stillfail.cmd");
+  copyFileSync(join(root, "bin", "stillfail.cmd"), script);
+  copyFileSync(stillfailCli, join(app, "station", "stillfail-cli.exe"));
+  for (const file of ["admin-cli.js", "main.js"]) writeFileSync(join(app, "station", file), reportJs(file));
+  // The launcher is Node, which takes its first argument (the launcher's command) for a script here to run.
+  const cwd = join(home, "at");
+  mkdirSync(cwd);
+  for (const file of ["status", "id", "enroll", "lock", "heap"]) writeFileSync(join(cwd, file), reportJs(file));
+  // What a station leaves running as it ends: a process of its own, answering on a port it says.
+  const port = join(home, "port");
+  writeFileSync(join(cwd, "left"), `require("node:http").createServer((q, r) => { r.end("still here", () => process.exit(0)); }).listen(0, "127.0.0.1", function () { require("node:fs").writeFileSync(${JSON.stringify(port)}, String(this.address().port)); });`);
+  writeFileSync(join(cwd, "run"), `${reportJs("run")}
+const fs = require("node:fs");
+require("node:child_process").spawn(process.execPath, ["left"], { detached: true, stdio: "ignore" }).unref();
+(function until() { if (!fs.existsSync(${JSON.stringify(port)}) || fs.readFileSync(${JSON.stringify(port)}, "utf8") === "") setImmediate(until); })();`);
+  // (no PowerShell on the PATH, nor anything else)
+  const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined && !/^STILLFAIL_|^FAKE_|^path$/i.test(e[0])));
+  Object.assign(env, { PATH: "", USERPROFILE: home, STILLFAIL_STATION_BIN: process.execPath, STILLFAIL_NODE: process.execPath, STILLFAIL_STATION_ENGINE: "node" });
+  const call = (argv: string[], more: Record<string, string> = {}): Promise<Run> => new Promise((resolve, reject) => {
+    const child = spawn(env.ComSpec ?? env.COMSPEC ?? "C:\\Windows\\System32\\cmd.exe", [cmdLine(script, argv)], { env: { ...env, ...more }, cwd, windowsVerbatimArguments: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+    child.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+  });
+  const own = join(home, ".monoid");
+  const told = ["--data", own];
+  const cases: { argv: string[]; who: string; args: string[]; cmd?: string; data?: string }[] = [
+    { argv: ["status", "--json"], who: "status", args: ["--json", ...told] },
+    { argv: ["STATION", "status"], who: "status", args: told },
+    { argv: ["station", "id"], who: "id", args: told },
+    { argv: ["station", "enroll", "https://cloud.example.test", "tok", "--rig", "a;b,c=d"], who: "enroll", args: ["https://cloud.example.test", "tok", "--rig", "a;b,c=d", ...told] },
+    { argv: ["lock", "reset", "--workspace", "w 1"], who: "lock", args: ["reset", "--workspace", "w 1", ...told] },
+    { argv: ["heap"], who: "heap", args: told },
+    { argv: ["worktree", "add", "a path"], who: "main.js", args: ["worktree", "add", "a path"] },
+    { argv: ["-C", "r r", "worktree", "add"], who: "main.js", args: ["worktree", "-C", "r r", "add"] },
+    { argv: ["-Cr", "worktree", "add"], who: "main.js", args: ["worktree", "-C", "r", "add"] },
+    { argv: ["admin", "pre", "", "post", 'say "hi there"', "C:\\dir with space\\", "中 文", "x & y", "(p)"], who: "admin-cli.js", args: ["pre", "", "post", 'say "hi there"', "C:\\dir with space\\", "中 文", "x & y", "(p)"], cmd: "monoid", data: own },
+  ];
+  for (const c of cases) {
+    const r = await call(c.argv, { FAKE_EXIT: "7" });
+    assert.equal(r.code, 7, `${c.argv.join(" ")}: ${r.stderr}`);
+    assert.deepEqual(parseReport(r.stdout), { who: c.who, args: c.args, cmd: c.cmd ?? null, data: c.data ?? null }, c.argv.join(" "));
+    assert.equal(r.stderr, `to stderr from ${c.who}\n`, c.argv.join(" "));
+  }
+  const usage = await call([]);
+  assert.equal(usage.code, 2);
+  assert.match(usage.stderr, /^usage: stillfail start .* \| stillfail screen-service install\|uninstall\|status \| /);
+  const version = await call(["--version"]);
+  assert.deepEqual(version, usage, "stillfail-cli's own words are no command of stillfail's");
+  const screen = await call(["screen-service", "status"]);
+  assert.equal(screen.code === 1 ? screen.stderr.trim() : "", `stillfail screen-service: stillfail-screen-svc.exe not found in ${app}`);
+  for (const sub of ["install", "uninstall"]) {
+    const missing = await call(["screen-service", sub]);
+    assert.equal(missing.code === 1 ? missing.stderr.trim() : "", `stillfail screen-service: stillfail-screen-svc.exe not found in ${app}`);
+  }
+  // update and replace: from copies of stillfail.cmd and of stillfail-cli.exe in the temporary folder (the program's
+  // taken away after), the launcher's `update` (Node running the script `update` here) saying what to run: Windows PowerShell's installer, told the data and
+  // what the launcher let through, its exit code the command's.
+  const toldFile = join(home, "told");
+  const asked = join(home, "asked");
+  const installer = join(home, "installer.ps1");
+  writeFileSync(installer, `[IO.File]::WriteAllLines(${psLiteral(toldFile)}, [string[]]@(Get-ChildItem env: | Where-Object { $_.Name -like 'STILLFAIL_*' } | Sort-Object Name | ForEach-Object { $_.Name + '=' + $_.Value }))\nexit 5\n`);
+  const plan = [`script=${installer}`, "STILLFAIL_ORIGIN=https://cloud.example.test", "STILLFAIL_CHANNEL=beta", "STILLFAIL_RELEASE_SHA256=aa11", "STILLFAIL_NODE_SHA256=bb22", "STILLFAIL_INSTALL_LANG=zh", "STILLFAIL_ARCHIVE=C:\\a b\\made.tar", "STILLFAIL_OTHER=no"];
+  writeFileSync(join(cwd, "update"), `require("node:fs").writeFileSync(${JSON.stringify(asked)}, JSON.stringify(process.argv.slice(2)));
+if (process.argv.includes("--replace-status")) { console.log("replace status"); process.exitCode = 3; } else console.log(${JSON.stringify(plan.join("\n"))});`);
+  const copies = () => readdirSync(tmpdir()).filter((n) => /^stillfail-\d+-cli\.exe$/i.test(n)).sort();
+  const before = copies();
+  const updated = await call(["update", "--beta"]);
+  assert.equal(updated.code, 5, updated.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(asked, "utf8")), ["--beta", "--app", app, "--data", own]);
+  const passed = readFileSync(toldFile, "utf8").trim().split(/\r?\n/).filter((l) => !/^STILLFAIL_(STATION_BIN|NODE|STATION_ENGINE)=/.test(l));
+  assert.deepEqual(passed, ["STILLFAIL_ARCHIVE=C:\\a b\\made.tar", "STILLFAIL_CHANNEL=beta", `STILLFAIL_DATA=${own}`, "STILLFAIL_INSTALL_LANG=zh", "STILLFAIL_NODE_SHA256=bb22", "STILLFAIL_ORIGIN=https://cloud.example.test", "STILLFAIL_RELEASE_SHA256=aa11"]);
+  const status = await call(["replace", "--status"]);
+  assert.equal(status.code, 3, status.stderr);
+  assert.equal(status.stdout.trim(), "replace status");
+  assert.deepEqual(JSON.parse(readFileSync(asked, "utf8")), ["--replace-status", "--app", app, "--data", own]);
+  assert.deepEqual(copies(), before, "the copies of stillfail-cli.exe are taken away");
+  // Another stillfail-cli.exe than the release's, then none.
+  rmSync(join(app, "station", "stillfail-cli.exe"));
+  assert.equal(parseReport((await call(["status"], { STILLFAIL_CLI: stillfailCli })).stdout).who, "status");
+  const none = await call(["status"]);
+  assert.equal(none.code, 1);
+  assert.match(none.stderr, /stillfail-cli\.exe"; reinstall still\.fail/);
+  // The station `start` ran has ended, and stillfail-cli.exe with it: what it left runs on, the next station's to take up.
+  const started = await call(["start", "--port", "1"], { STILLFAIL_CLI: stillfailCli, STILLFAIL_DATA: "D:\\mine" });
+  assert.equal(started.code, 0, started.stderr);
+  assert.deepEqual(parseReport(started.stdout).args, ["--app", app, "--data", "D:\\mine", "--port", "1"]);
+  const left = await fetch(`http://127.0.0.1:${readFileSync(port, "utf8")}/`);
+  assert.equal(await left.text(), "still here");
 });

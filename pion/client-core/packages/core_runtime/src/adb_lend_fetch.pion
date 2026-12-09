@@ -1,0 +1,153 @@
+// A station sends a file to the phone's app-owned staging directory.
+import "base_codec"
+import "effect"
+import "mesh"
+import "sync"
+
+let ADB_FETCH_PART : Int64 = 4194304L
+
+struct AdbFetch {
+  run : AdbLendRun
+  stream : mesh::Inbound
+  held : sync::FileHeld
+  key : String
+  name : String
+  size : Int64
+}
+
+fn adb_fetch_word(j : base_codec::Json, field : String) -> String {
+  match base_codec::json_get(j, field) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn adb_fetch_number(j : base_codec::Json, field : String) -> Option[Int64] {
+  match base_codec::json_get(j, field) {
+    Some(base_codec::Json::Num(n, _)) if n >= 0.0 && n <= 9007199254740991.0 && n == n.to_int64().to_double() =>
+    Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn adb_fetch_reverse_k(run : AdbLendRun, stream : mesh::Inbound, resources : effect::EffectScope, ask : base_codec::Json, done : (effect::Exit[Unit]) -> Unit) -> Unit {
+  let key = adb_fetch_word(ask, "key")
+  let name = adb_fetch_word(ask, "name")
+  let size = adb_fetch_number(ask, "size")
+  if size.is_none() || key == "" || name == "" || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\u{0}") {
+    adb_refuse_reverse_k(run, stream, "invalid fetch", false, done)
+    return
+  }
+  if run.fetching.contains(name) {
+    adb_refuse_reverse_k(run, stream, "file transfer already running", false, done)
+    return
+  }
+  run.fetching.set(name, true)
+  let held = sync::FileHeld::new()
+  resources.add_finalizer(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    held.stop()
+    run.fetching.remove(name)
+    k(effect::Exit::Succeeded(()))
+  })
+  let fetch = AdbFetch::{ run, stream, held, key, name, size: size.unwrap_or(0L) }
+  adb_fetch_stage_k(fetch, -1L, Bytes::new(0), fn(result : effect::Exit[Result[(String, Int64), String]]) -> Unit {
+    match result {
+      effect::Exit::Succeeded(Ok((path, had))) if had > 0L && had <= fetch.size =>
+      adb_fetch_part_k(fetch, had, path, done)
+      effect::Exit::Succeeded(Ok(_)) =>
+      adb_fetch_stage_k(fetch, 0L, Bytes::new(0), fn(wrote : effect::Exit[Result[(String, Int64), String]]) -> Unit {
+        adb_fetch_staged_k(fetch, 0L, 0L, wrote, done)
+      })
+      _ => adb_fetch_staged_k(fetch, 0L, 0L, result, done)
+    }
+  })
+}
+
+fn adb_fetch_stage_k(fetch : AdbFetch, at : Int64, bytes : Bytes, k : (effect::Exit[Result[(String, Int64), String]]) -> Unit) -> Unit {
+  if !(fetch.run.may)() || effect::is_interrupted() { k(effect::Exit::Interrupted); return }
+  let reply : effect::Deferred[Result[(String, Int64), String]] = effect::Deferred::new()
+  kept_stage_k(fetch.name, at, bytes, fn(r : Result[base_codec::Json, String]) -> Unit {
+    let result = match r {
+      Ok(j) => {
+        let path = adb_fetch_word(j, "path")
+        match adb_fetch_number(j, "size") {
+          Some(n) if path != "" => Ok((path, n))
+          _ => Err("invalid stage response")
+        }
+      }
+      Err(e) => Err(e)
+    }
+    let _ = reply.succeed(result)
+  })
+  reply.wait_k(k)
+}
+
+fn adb_fetch_say_k(fetch : AdbFetch, fields : Array[(String, base_codec::Json)], k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if !(fetch.run.may)() { k(effect::Exit::Interrupted); return }
+  fetch.stream.out.write_k((base_codec::json_stringify(base_codec::json_obj(fields)) + "\n").to_bytes(), k)
+}
+
+fn adb_fetch_end_k(fetch : AdbFetch, fields : Array[(String, base_codec::Json)], done : (effect::Exit[Unit]) -> Unit) -> Unit {
+  adb_fetch_say_k(fetch, fields, fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(_) => adb_finish_reverse_k(fetch.stream, done)
+      _ => done(ex)
+    }
+  })
+}
+
+fn adb_fetch_fail_k(fetch : AdbFetch, at : Int64, why : String, done : (effect::Exit[Unit]) -> Unit) -> Unit {
+  adb_fetch_end_k(fetch, [("error", base_codec::json_str(why)), ("at", base_codec::json_int64(at))], done)
+}
+
+fn adb_fetch_staged_k(fetch : AdbFetch, before : Int64, at : Int64, result : effect::Exit[Result[(String, Int64), String]], done : (effect::Exit[Unit]) -> Unit) -> Unit {
+  match result {
+    effect::Exit::Succeeded(Ok((path, wrote))) if wrote == at => {
+      if at == before {
+        adb_fetch_part_k(fetch, at, path, done)
+      } else {
+        adb_fetch_say_k(fetch, [("at", base_codec::json_int64(at))], fn(ex : effect::Exit[Unit]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(_) => adb_fetch_part_k(fetch, at, path, done)
+            _ => done(ex)
+          }
+        })
+      }
+    }
+    effect::Exit::Succeeded(Ok(_)) => adb_fetch_fail_k(fetch, before, "unexpected staged size", done)
+    effect::Exit::Succeeded(Err(why)) => adb_fetch_fail_k(fetch, before, why, done)
+    effect::Exit::Failed(e) => adb_fetch_fail_k(fetch, before, effect_err_msg(e), done)
+    effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+  }
+}
+
+fn adb_fetch_part_k(fetch : AdbFetch, at : Int64, path : String, done : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if !(fetch.run.may)() { done(effect::Exit::Interrupted); return }
+  if at == fetch.size {
+    adb_fetch_end_k(fetch, [("path", base_codec::json_str(path))], done)
+    return
+  }
+  let remaining = fetch.size - at
+  let limit = if remaining < ADB_FETCH_PART { remaining } else { ADB_FETCH_PART }
+  let reply : effect::Deferred[Result[(sync::PartHead, Bytes), sync::FileFail]] = effect::Deferred::new()
+  fetch.run.core.adb_file_part_k(fetch.run.station, fetch.key, fetch.name, at, limit, fetch.held, fn(r : Result[(sync::PartHead, Bytes), sync::FileFail]) -> Unit {
+    let _ = reply.succeed(r)
+  })
+  reply.wait_k(fn(got : effect::Exit[Result[(sync::PartHead, Bytes), sync::FileFail]]) -> Unit {
+    match got {
+      effect::Exit::Succeeded(Ok((head, bytes))) => {
+        let count = bytes.length().to_int64()
+        if head.total != fetch.size || count == 0L || count > limit {
+          adb_fetch_fail_k(fetch, at, "unexpected station file size", done)
+        } else {
+          adb_fetch_stage_k(fetch, at, bytes, fn(wrote : effect::Exit[Result[(String, Int64), String]]) -> Unit {
+            adb_fetch_staged_k(fetch, at, at + count, wrote, done)
+          })
+        }
+      }
+      effect::Exit::Succeeded(Err(f)) => adb_fetch_fail_k(fetch, at, f.error.message, done)
+      effect::Exit::Failed(e) => adb_fetch_fail_k(fetch, at, effect_err_msg(e), done)
+      effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+    }
+  })
+}

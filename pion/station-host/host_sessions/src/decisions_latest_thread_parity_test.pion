@@ -1,0 +1,437 @@
+// Independent parity tests for Track Parity-Decisions-LetterDeliveries-And-LatestThread:
+// - `station/test/archive-policy-read.test.ts` on `decisions_member.pion` (`dec_gather_undecided_with_home`)
+// - `station/test/latest-thread-bounded.test.ts` on `station_store::latest_thread`
+
+import "base_codec"
+import "builders_requested"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn dlt_must_run(db : sql_db::Db, sql : String, params : Array[base_codec::Json], label : String) -> Unit {
+  match db.run(sql, params) {
+    Ok(_) => ()
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn dlt_plan(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message)
+  }
+  let sb = StringBuilder()
+  for i in 0..<rows.length() {
+    if i > 0 { sb.write_string("\n") }
+    sb.write_string(text_column(rows[i], "detail"))
+  }
+  sb.to_string()
+}
+
+fn dlt_open_tmp_db(tag : String) -> (String, sql_db::Db) {
+  let path = station_sys::tmpdir() + "/stillfail-dlt-" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000") + ".db"
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("Db::create failed: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      let _ = station_sys::unlink(path)
+      panic("init_schema failed: " + e.message)
+    }
+  }
+  (path, db)
+}
+
+fn dlt_close_tmp_db(path : String, db : sql_db::Db) -> Unit {
+  db.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+}
+
+fn dlt_seed_done_session(db : sql_db::Db, key : String, ws : Option[String], tid : Int64) -> Unit {
+  let ws_j = match ws { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  dlt_must_run(
+    db,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'cl','chat','claude','cc','/w/' || ?1,?1,100,100,?2)",
+    [base_codec::json_str(key), ws_j],
+    "insert session " + key,
+  )
+  dlt_must_run(
+    db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'cl','cl',?2,NULL,100,NULL)",
+    [sql_db::int64_to_json(tid), base_codec::json_str("ts-" + key)],
+    "insert thread " + key,
+  )
+  dlt_must_run(
+    db,
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'cl',100)",
+    [sql_db::int64_to_json(tid), base_codec::json_str(key)],
+    "join thread " + key,
+  )
+  dlt_must_run(
+    db,
+    "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES(?1,?2,'input',100,200,'completed','all_done')",
+    [base_codec::json_str("turn-" + key), base_codec::json_str(key)],
+    "insert turn " + key,
+  )
+}
+
+test "parity(archive-policy-read): dec_gather_undecided uses deliveries_pending and letter_deliveries_pending and suppresses orphaned undelivered letters with delivered positive control" {
+  let (path, db) = dlt_open_tmp_db("undel")
+  let cands : ImmArray[(String, DecisionConfig)] = []
+
+  // Verify EXPLAIN QUERY PLAN for both pending delivery checks.
+  let p_del = dlt_plan(db, "SELECT 1 AS x FROM deliveries INDEXED BY deliveries_pending WHERE session = ?1 AND delivered_at IS NULL LIMIT 1", [base_codec::json_str("s")])
+  debug_assert(p_del.contains("deliveries_pending"), "must use deliveries_pending index: " + p_del)
+  debug_assert(!p_del.contains("deliveries_session"), "must not fall back to deliveries_session: " + p_del)
+  debug_assert(!p_del.contains("SCAN "), "must not scan deliveries: " + p_del)
+
+  let p_let = dlt_plan(db, "SELECT 1 AS x FROM letter_deliveries INDEXED BY letter_deliveries_pending WHERE session = ?1 AND delivered_at IS NULL LIMIT 1", [base_codec::json_str("s")])
+  debug_assert(p_let.contains("letter_deliveries_pending"), "must use letter_deliveries_pending index: " + p_let)
+  debug_assert(!p_let.contains("SCAN "), "must not scan letter_deliveries: " + p_let)
+
+  dlt_seed_done_session(db, "s", None, 10L)
+
+  // Insert 500 orphaned undelivered rows into deliveries (no entries rows).
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<501 {
+      let _ = t.run("INSERT INTO deliveries(thread,n,session) VALUES(10,?1,'s')", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed 500 deliveries: " + e.message)
+  }
+
+  let mut saw_del_pending = 0
+  let mut saw_let_pending = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("deliveries INDEXED BY deliveries_pending") { saw_del_pending += 1 }
+    if sql.contains("letter_deliveries INDEXED BY letter_deliveries_pending") { saw_let_pending += 1 }
+  }))
+  let r1 = match dec_gather_undecided_with_home(db, None, "m1", cands) {
+    Ok(xs) => xs
+    Err(e) => panic("gather r1: " + e)
+  }
+  db.set_query_observer(None)
+  debug_assert(r1.length() == 0, "orphaned undelivered messages keep session out of undecided")
+  debug_assert(saw_del_pending == 1, "must query deliveries INDEXED BY deliveries_pending once")
+  debug_assert(saw_let_pending == 0, "must short-circuit before letter_deliveries when deliveries already pending")
+
+  // Remove deliveries, insert an orphaned undelivered letter_delivery -> must still suppress undecided.
+  dlt_must_run(db, "DELETE FROM deliveries WHERE session = 's'", [], "clear deliveries")
+  dlt_must_run(db, "INSERT INTO letter_deliveries(thread,n,session) VALUES(10,1,'s')", [], "insert orphaned undelivered letter")
+
+  saw_del_pending = 0
+  saw_let_pending = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("deliveries INDEXED BY deliveries_pending") { saw_del_pending += 1 }
+    if sql.contains("letter_deliveries INDEXED BY letter_deliveries_pending") { saw_let_pending += 1 }
+  }))
+  let r2 = match dec_gather_undecided_with_home(db, None, "m1", cands) {
+    Ok(xs) => xs
+    Err(e) => panic("gather r2: " + e)
+  }
+  db.set_query_observer(None)
+  debug_assert(r2.length() == 0, "orphaned undelivered letter_deliveries must suppress undecided")
+  debug_assert(saw_del_pending == 1 && saw_let_pending == 1, "must check both deliveries_pending and letter_deliveries_pending")
+
+  // Positive control: once the letter_delivery is marked delivered (delivered_at IS NOT NULL), session enters undecided.
+  dlt_must_run(db, "UPDATE letter_deliveries SET delivered_at = 999 WHERE session = 's'", [], "mark letter delivered")
+  let r3 = match dec_gather_undecided_with_home(db, None, "m1", cands) {
+    Ok(xs) => xs
+    Err(e) => panic("gather r3: " + e)
+  }
+  debug_assert(r3.length() == 1 && r3[0].session == "s", "delivered letter_deliveries must allow session into undecided")
+
+  dlt_close_tmp_db(path, db)
+}
+
+test "parity(archive-policy-read): dec_gather_undecided reads each workspace policy once per sweep and sees changes on next pass" {
+  let (path, db) = dlt_open_tmp_db("policy-cache")
+  ensure_archive_policy_table(db)
+  let cands : ImmArray[(String, DecisionConfig)] = []
+
+  // Insert policy id=10 for home (ws IS NULL) and id=20 for workspace B.
+  let pol_json = "{\"policy\":\"keep open work\",\"options\":[{\"id\":\"done\",\"name\":\"Done\",\"rubric\":\"done\",\"archive\":true},{\"id\":\"open\",\"name\":\"Open\",\"rubric\":\"open\",\"archive\":false}]}"
+  dlt_must_run(
+    db,
+    "INSERT INTO archive_policy(id,at,policy,author,summary,ws) VALUES(10,100,?1,'{}','init',NULL)",
+    [base_codec::json_str(pol_json)],
+    "insert home policy 10",
+  )
+  dlt_must_run(
+    db,
+    "INSERT INTO archive_policy(id,at,policy,author,summary,ws) VALUES(20,100,?1,'{}','init B','B')",
+    [base_codec::json_str(pol_json)],
+    "insert B policy 20",
+  )
+
+  // Seed 12 sessions: 4 with ws=NULL, 4 with ws="W" (home), 4 with ws="B".
+  // Each already has a clean decision_checks row matching its current policyAt & thread version (0).
+  for i in 0..<12 {
+    let key = "s" + i.to_string()
+    let ws : Option[String] = if i < 4 { None } else if i < 8 { Some("W") } else { Some("B") }
+    let tid = (100 + i).to_int64()
+    dlt_seed_done_session(db, key, ws, tid)
+    let pat = if i < 8 { 10L } else { 20L }
+    let detail = "{\"purpose\":\"archive\",\"policyAt\":" + pat.to_string() + ",\"model\":\"m1\",\"result\":{\"selected\":\"open\"},\"error\":null,\"threads\":[[" + tid.to_string() + ",0]]}"
+    dlt_must_run(
+      db,
+      "INSERT INTO decision_checks(session,created_at,result) VALUES(?1,300,?2)",
+      [base_codec::json_str(key), base_codec::json_str(detail)],
+      "insert decision_check " + key,
+    )
+  }
+
+  let mut policy_reads = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("FROM archive_policy") { policy_reads += 1 }
+  }))
+  let pass1 = match dec_gather_undecided_with_home(db, Some("W"), "m1", cands) {
+    Ok(xs) => xs
+    Err(e) => panic("pass1: " + e)
+  }
+  db.set_query_observer(None)
+  debug_assert(pass1.length() == 0, "all 12 sessions already decided under current policies")
+  debug_assert(policy_reads == 2, "must read archive_policy once per distinct workspace (home + B = 2), got " + policy_reads.to_string())
+
+  // Update policy for workspace B to id=21 -> next sweep must see it and re-gather only B's 4 sessions.
+  dlt_must_run(
+    db,
+    "INSERT INTO archive_policy(id,at,policy,author,summary,ws) VALUES(21,400,?1,'{}','updated B','B')",
+    [base_codec::json_str(pol_json)],
+    "insert B policy 21",
+  )
+
+  policy_reads = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("FROM archive_policy") { policy_reads += 1 }
+  }))
+  let pass2 = match dec_gather_undecided_with_home(db, Some("W"), "m1", cands) {
+    Ok(xs) => xs
+    Err(e) => panic("pass2: " + e)
+  }
+  db.set_query_observer(None)
+  debug_assert(pass2.length() == 4, "next sweep must pick up all 4 workspace-B sessions under policy 21, got " + pass2.length().to_string())
+  for t in pass2 {
+    debug_assert(t.policy_at == 21L, "task must carry updated policy_at=21")
+  }
+  debug_assert(policy_reads == 2, "second sweep must also read archive_policy once per workspace (2), got " + policy_reads.to_string())
+
+  dlt_close_tmp_db(path, db)
+}
+
+test "parity(latest-thread-bounded): latest_thread follows delivery order, pending deliveries, orphan exclusion, legacy DBs, and single-chat fast path" {
+  let (path, db) = dlt_open_tmp_db("latest-order")
+
+  dlt_must_run(db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s','ember','chat','claude','cc','/w/s','s',1,1)", [], "insert s")
+
+  // Empty session returns None.
+  match station_store::latest_thread(db, "s") {
+    Ok(None) => ()
+    _ => panic("empty session must return None")
+  }
+
+  dlt_must_run(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'ember','CHAT','first',NULL,1,NULL)", [], "first")
+  dlt_must_run(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(2,'ember','CHAT','second',NULL,1,NULL)", [], "second")
+  dlt_must_run(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(3,'ember','CHAT','unjoined',NULL,1,NULL)", [], "unjoined")
+  dlt_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','first-connect',1)", [], "join 1")
+  dlt_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'s','second-connect',1)", [], "join 2")
+  // Orphan membership with high joined_at must be ignored.
+  dlt_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(999999,'s','missing',999)", [], "orphan")
+
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((tr, conn))) => debug_assert(tr.id == 2L && conn == "second-connect", "fallback picks latest valid membership")
+    _ => panic("expected thread 2")
+  }
+
+  // Pending delivery on thread 1 (rowid 101) beats delivered on thread 2 (rowid 100); unjoined (102) and other session (103) ignored.
+  dlt_must_run(db, "INSERT INTO deliveries(rowid,thread,n,session,delivered_at) VALUES(100,2,1,'s',10)", [], "d100")
+  dlt_must_run(db, "INSERT INTO deliveries(rowid,thread,n,session,delivered_at) VALUES(101,1,1,'s',NULL)", [], "d101")
+  dlt_must_run(db, "INSERT INTO deliveries(rowid,thread,n,session,delivered_at) VALUES(102,3,1,'s',10)", [], "d102")
+  dlt_must_run(db, "INSERT INTO deliveries(rowid,thread,n,session,delivered_at) VALUES(103,1,1,'other',10)", [], "d103")
+
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((tr, conn))) => debug_assert(tr.id == 1L && conn == "first-connect", "pending delivery wins")
+    _ => panic("expected thread 1")
+  }
+
+  dlt_must_run(db, "DELETE FROM deliveries WHERE rowid = 101", [], "del 101")
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((tr, _))) => debug_assert(tr.id == 2L, "thread 2 wins after 101 deleted")
+    _ => panic("expected thread 2")
+  }
+
+  dlt_must_run(db, "DELETE FROM deliveries WHERE rowid = 100", [], "del 100")
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((tr, _))) => debug_assert(tr.id == 2L, "fallback still picks thread 2")
+    _ => panic("expected thread 2")
+  }
+
+  // Single orphan membership returns None with 0 delivery queries.
+  dlt_must_run(db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('orphan','ember','chat','claude','cc','/w/o','o',1,1)", [], "insert orphan")
+  dlt_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(888888,'orphan','ember',1)", [], "join orphan")
+  let mut deliv_hits = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("deliveries") { deliv_hits += 1 }
+  }))
+  match station_store::latest_thread(db, "orphan") {
+    Ok(None) => ()
+    _ => panic("single orphan membership must return None")
+  }
+  db.set_query_observer(None)
+  debug_assert(deliv_hits == 0, "single orphan membership must not touch deliveries")
+
+  // Incompatible latest_thread_meta version fails cleanly.
+  dlt_must_run(db, "UPDATE latest_thread_meta SET version = 2 WHERE id = 1", [], "bump version")
+  match station_store::latest_thread(db, "s") {
+    Err(e) => debug_assert(e.message.contains("incompatible"), "expected incompatible error: " + e.message)
+    Ok(_) => panic("incompatible latest_thread_meta version must error")
+  }
+
+  // Legacy DB without latest_thread_meta: single-chat skips deliveries (0 hits) and multi-chat orders by deliveries.
+  dlt_must_run(db, "DROP TABLE latest_thread_meta", [], "drop meta")
+  dlt_must_run(db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('solo','ember','chat','claude','cc','/w/solo','solo',1,1)", [], "insert solo")
+  dlt_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'solo','solo-c',1)", [], "join solo")
+  dlt_must_run(db, "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'solo',1)", [], "solo delivery")
+  deliv_hits = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("deliveries") { deliv_hits += 1 }
+  }))
+  match station_store::latest_thread(db, "solo") {
+    Ok(Some((tr, conn))) => debug_assert(tr.id == 1L && conn == "solo-c", "legacy solo fast path returns thread 1")
+    _ => panic("expected legacy solo thread 1")
+  }
+  db.set_query_observer(None)
+  debug_assert(deliv_hits == 0, "legacy solo fast path must touch deliveries 0 times")
+
+  dlt_must_run(db, "INSERT INTO deliveries(rowid,thread,n,session,delivered_at) VALUES(200,1,1,'s',1)", [], "legacy d200")
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((tr, conn))) => debug_assert(tr.id == 1L && conn == "first-connect", "legacy multi-chat orders by deliveries")
+    _ => panic("expected thread 1 on legacy multi-chat")
+  }
+
+  dlt_close_tmp_db(path, db)
+}
+
+test "parity(latest-thread-bounded): latest_thread with builders_requested::cc_latest_step is bounded across 40 vs 400 rows" {
+  let (path, db) = dlt_open_tmp_db("latest-bounded")
+
+  dlt_must_run(db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s','ember','chat','claude','cc','/w/s','s',1,1)", [], "insert s")
+  dlt_must_run(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'ember','CHAT','t1',NULL,1,NULL)", [], "t1")
+  dlt_must_run(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(2,'ember','CHAT','t2',NULL,1,NULL)", [], "t2")
+  dlt_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','c1',1)", [], "join 1")
+
+  // Single-chat fast path: 0 touches to deliveries even with 100 deliveries.
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<101 {
+      let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,?1,'s',1)", [base_codec::json_int(n)])?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed 100 deliveries: " + e.message)
+  }
+
+  let mut deliv_hits = 0
+  let mut observed_attempt_sql = ""
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    if sql.contains("deliveries") { deliv_hits += 1 }
+    if sql.contains("_latest_version") { observed_attempt_sql = sql }
+  }))
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((tr, conn))) => debug_assert(tr.id == 1L && conn == "c1", "single-chat fast path returns thread 1")
+    _ => panic("expected thread 1")
+  }
+  db.set_query_observer(None)
+  debug_assert(deliv_hits == 0, "single-chat fast path must not touch deliveries")
+  debug_assert(observed_attempt_sql != "", "must execute attempt SQL")
+
+  // Verify EXPLAIN QUERY PLAN of the observed production attempt SQL seeks indexes with zero table SCAN and zero TEMP B-TREE.
+  let plan = dlt_plan(db, observed_attempt_sql, [base_codec::json_str("s")])
+  debug_assert(plan.contains("SEARCH thread_sessions USING INDEX thread_sessions_session (session=?)"), "attempt plan must seek thread_sessions_session: " + plan)
+  debug_assert(plan.contains("SEARCH r USING PRIMARY KEY (session=?)"), "attempt plan must seek latest_thread_rows PK (alias r): " + plan)
+  debug_assert(!plan.contains("TEMP B-TREE"), "attempt plan must not use TEMP B-TREE: " + plan)
+  debug_assert(
+    !plan.contains("SCAN deliveries") && !plan.contains("SCAN threads") && !plan.contains("SCAN thread_sessions") && !plan.contains("SCAN latest_thread_rows"),
+    "attempt plan must not full-scan any table: " + plan,
+  )
+
+  // Join second thread and add newer pending delivery on thread 2, then prepare via builders_requested::cc_latest_step.
+  dlt_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'s','c2',1)", [], "join 2")
+  dlt_must_run(db, "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,'s',NULL)", [], "pending delivery on 2")
+  let mut ready = false
+  for _ in 0..<200 {
+    match builders_requested::cc_latest_step(db, "s", existing=false, limit=8) {
+      Ok(true) => { ready = true; break }
+      Ok(false) => ()
+      Err(err) => panic("cc_latest_step failed: " + step_error_text(err))
+    }
+  }
+  debug_assert(ready, "cc_latest_step must complete")
+
+  // Compare VM steps at 40 vs 400 unrelated sessions/threads/deliveries.
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<41 {
+      let sk = "u-" + i.to_string()
+      let tid = (1000 + i).to_int64()
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','chat','claude','cc','/w',?1,1,1)", [base_codec::json_str(sk)])?
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'ember','CHAT',?2,NULL,1,NULL)", [sql_db::int64_to_json(tid), base_codec::json_str(sk)])?
+      let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [sql_db::int64_to_json(tid), base_codec::json_str(sk)])?
+      let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,1,?2,1)", [sql_db::int64_to_json(tid), base_codec::json_str(sk)])?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed 40: " + e.message)
+  }
+
+  let mut steps_40 = 0
+  deliv_hits = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm_steps : Int) -> Unit {
+    steps_40 += vm_steps
+    if sql.contains("deliveries") { deliv_hits += 1 }
+  }))
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((tr, conn))) => debug_assert(tr.id == 2L && conn == "c2", "40 rows: thread 2 wins")
+    _ => panic("40 rows: expected thread 2")
+  }
+  db.set_query_observer(None)
+  debug_assert(deliv_hits == 0, "prepared multi-chat must not touch deliveries")
+
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 41..<401 {
+      let sk = "u-" + i.to_string()
+      let tid = (1000 + i).to_int64()
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','chat','claude','cc','/w',?1,1,1)", [base_codec::json_str(sk)])?
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'ember','CHAT',?2,NULL,1,NULL)", [sql_db::int64_to_json(tid), base_codec::json_str(sk)])?
+      let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [sql_db::int64_to_json(tid), base_codec::json_str(sk)])?
+      let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,1,?2,1)", [sql_db::int64_to_json(tid), base_codec::json_str(sk)])?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed 400: " + e.message)
+  }
+
+  let mut steps_400 = 0
+  deliv_hits = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm_steps : Int) -> Unit {
+    steps_400 += vm_steps
+    if sql.contains("deliveries") { deliv_hits += 1 }
+  }))
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((tr, conn))) => debug_assert(tr.id == 2L && conn == "c2", "400 rows: thread 2 wins")
+    _ => panic("400 rows: expected thread 2")
+  }
+  db.set_query_observer(None)
+  debug_assert(deliv_hits == 0, "400 rows: prepared multi-chat must not touch deliveries")
+  debug_assert(steps_400 <= steps_40 + 40, "VM steps must stay bounded (40=" + steps_40.to_string() + ", 400=" + steps_400.to_string() + ")")
+
+  dlt_close_tmp_db(path, db)
+}

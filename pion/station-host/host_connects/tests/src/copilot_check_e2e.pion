@@ -1,0 +1,220 @@
+// Real World-bearing production E2E tests for Copilot account check & process-tree cleanup:
+// 1. `host_sessions::check_profile_full` for `access.kind == "env"` Copilot profile:
+//    catalog (ok + models), empty catalog (login + []), and 401 auth error (login + null).
+// 2. Production `host_sessions::copilot_run_bridge_proc` kills same-process-group grandchildren
+//    (with closed stdio) BEFORE reaping the leader on normal exit, mid-run cancel, AND timeout.
+
+import "base_codec"
+import "host_runtime"
+import "host_sessions"
+
+fn copilot_pid_gone(w : World, pid : Int) -> Bool {
+  if pid <= 1 {
+    return false
+  }
+  if kill(pid, 0) != 0 {
+    return true
+  }
+  let wt = host_runtime::CancelToken::new()
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, wt)
+  match opened {
+    Ok(r) => {
+      let mut i = 0
+      while i < 30 {
+        let _ = r.wait(w, 10)
+        if kill(pid, 0) != 0 {
+          r.close(w)
+          return true
+        }
+        i = i + 1
+      }
+      r.close(w)
+    }
+    Err(_) => ()
+  }
+  kill(pid, 0) != 0
+}
+
+fn copilot_read_pid(w : World, path : String) -> Int {
+  match fs_read(w, path) {
+    Ok(s) => s.trim().to_int().unwrap_or(0)
+    Err(_) => 0
+  }
+}
+
+fn test_copilot_env_profile_check_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/copilot-env-data"
+  let assets = base + "/copilot-env-assets"
+  let home = data + "/homes/cp-env"
+  let sdk = data + "/runtimes/copilot/node_modules/@microsoft/copilot-sdk"
+  if !fs_mkdir_p(w, home + "/copilot") || !fs_mkdir_p(w, assets) || !fs_mkdir_p(w, sdk) {
+    return Err("mkdir copilot env e2e dirs")
+  }
+  fs_write(w, sdk + "/package.json", "{\"name\":\"@microsoft/copilot-sdk\"}\n")?
+  let mode_file = data + "/bridge-mode.txt"
+  let bridge = assets + "/copilot-bridge.mjs"
+  let bridge_src =
+  "#!/bin/sh\n" +
+  "IFS= read -r req\n" +
+  "mode=$(cat '" + mode_file + "')\n" +
+  "case \"$mode\" in\n" +
+  "  ok) echo '{\"models\":[{\"id\":\"sdk-model\",\"capabilities\":{\"type\":\"chat\"}}]}' ;;\n" +
+  "  empty) echo '{\"models\":[]}' ;;\n" +
+  "  auth401) echo '{\"error\":\"Request failed: {\\\"status\\\":401}\"}'; exit 1 ;;\n" +
+  "  *) echo '{\"error\":\"bad mode\"}'; exit 1 ;;\n" +
+  "esac\n"
+  fs_write(w, bridge, bridge_src)?
+  let _ = chmod(bridge.as_cstr(), 493)
+
+  let old_node = env_get(w, "STILLFAIL_NODE")
+  let old_api = env_get(w, "STILLFAIL_COPILOT_API_URL")
+  let _ = setenv("STILLFAIL_NODE".as_cstr(), "/bin/sh".as_cstr(), 1)
+  let _ = setenv("STILLFAIL_COPILOT_API_URL".as_cstr(), "http://127.0.0.1:1".as_cstr(), 1)
+
+  let prof = match base_codec::json_parse("{\"id\":\"cp-env\",\"runtime\":\"copilot\",\"home\":\"homes/cp-env\",\"access\":{\"kind\":\"env\"},\"env\":{\"COPILOT_GITHUB_TOKEN\":\"gho_env_token\"}}") {
+    Ok(j) => j
+    Err(e) => return Err(e)
+  }
+  let stop = host_runtime::CancelToken::new()
+
+  let run_cases = fn() -> Result[Unit, String] {
+    fs_write(w, mode_file, "ok")?
+    let c_ok = host_sessions::check_profile_full(w, stop, data, prof, false, assets=assets)
+    if str_of(c_ok, "state") != "ok" {
+      return Err("copilot env ok expected state=ok, got: " + base_codec::json_stringify(c_ok))
+    }
+    let ok_str = base_codec::json_stringify(c_ok)
+    if !ok_str.contains("\"sdk-model\"") {
+      return Err("copilot env ok expected sdk-model, got: " + ok_str)
+    }
+
+    fs_write(w, mode_file, "empty")?
+    let c_empty = host_sessions::check_profile_full(w, stop, data, prof, false, assets=assets)
+    if str_of(c_empty, "state") != "login" || !base_codec::json_stringify(c_empty).contains("\"models\":[]") {
+      return Err("copilot env empty expected state=login models=[], got: " + base_codec::json_stringify(c_empty))
+    }
+
+    fs_write(w, mode_file, "auth401")?
+    let c_401 = host_sessions::check_profile_full(w, stop, data, prof, false, assets=assets)
+    if str_of(c_401, "state") != "login" || !base_codec::json_stringify(c_401).contains("\"models\":null") {
+      return Err("copilot env 401 expected state=login models=null, got: " + base_codec::json_stringify(c_401))
+    }
+    Ok(())
+  }
+  let res = run_cases()
+  match old_node {
+    Some(v) => { let _ = setenv("STILLFAIL_NODE".as_cstr(), v.as_cstr(), 1) }
+    None => { let _ = unsetenv("STILLFAIL_NODE".as_cstr()) }
+  }
+  match old_api {
+    Some(v) => { let _ = setenv("STILLFAIL_COPILOT_API_URL".as_cstr(), v.as_cstr(), 1) }
+    None => { let _ = unsetenv("STILLFAIL_COPILOT_API_URL".as_cstr()) }
+  }
+  res
+}
+
+fn test_copilot_bridge_tree_cleanup_e2e(w : World, base : String) -> Result[Unit, String] {
+  let dir = base + "/copilot-tree-e2e"
+  if !fs_mkdir_p(w, dir) {
+    return Err("mkdir copilot tree e2e dir")
+  }
+  let env_pairs : Array[(String, String)] = [("PATH", "/usr/bin:/bin")]
+
+  // 1. Normal exit with a background same-pgrp grandchild that closed stdio:
+  //    `with_child_status` must kill the grandchild BEFORE reaping the leader.
+  let gc_ok_pid_file = dir + "/gc-ok.pid"
+  let ok_script = dir + "/bridge-gc-ok.sh"
+  let ok_src =
+  "#!/bin/sh\n" +
+  "IFS= read -r _req\n" +
+  "(exec 0</dev/null 1>&- 2>&-; sleep 30) &\n" +
+  "echo $! > '" + gc_ok_pid_file + "'\n" +
+  "echo '{\"models\":[{\"id\":\"sdk-model\",\"capabilities\":{\"type\":\"chat\"}}]}'\n" +
+  "exit 0\n"
+  fs_write(w, ok_script, ok_src)?
+  let _ = chmod(ok_script.as_cstr(), 493)
+  let r_ok = host_sessions::copilot_run_bridge_proc(w, host_runtime::CancelToken::new(), "/bin/sh", ok_script, dir, env_pairs, "{\"token\":\"t\"}\n", 5000L)
+  match r_ok {
+    Ok((code, out_s, _)) => {
+      if code != 0 || !out_s.contains("sdk-model") {
+        return Err("bridge normal exit expected code=0 sdk-model, got code=" + code.to_string() + " out=" + out_s)
+      }
+    }
+    Err(e) => return Err("bridge normal exit failed: " + e)
+  }
+  let gc_ok_pid = copilot_read_pid(w, gc_ok_pid_file)
+  if !copilot_pid_gone(w, gc_ok_pid) {
+    let _ = kill(gc_ok_pid, 9)
+    return Err("grandchild survived normal bridge exit: pid=" + gc_ok_pid.to_string())
+  }
+
+  // 2. Mid-run CancelToken cancellation: kills bridge + same-pgrp grandchild promptly.
+  let gc_cancel_pid_file = dir + "/gc-cancel.pid"
+  let cancel_script = dir + "/bridge-gc-cancel.sh"
+  let cancel_src =
+  "#!/bin/sh\n" +
+  "IFS= read -r _req\n" +
+  "(exec 0</dev/null 1>&- 2>&-; sleep 30) &\n" +
+  "echo $! > '" + gc_cancel_pid_file + "'\n" +
+  "sleep 30\n"
+  fs_write(w, cancel_script, cancel_src)?
+  let _ = chmod(cancel_script.as_cstr(), 493)
+  let cancel_tok = host_runtime::CancelToken::new()
+  let mut cancel_res : Result[(Int, String, String), String] = Err("not run")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let wt = host_runtime::CancelToken::new()
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, wt)
+      match opened {
+        Ok(r) => {
+          let mut waited = 0
+          while waited < 20 && copilot_read_pid(w, gc_cancel_pid_file) <= 1 {
+            let _ = r.wait(w, 25)
+            waited = waited + 1
+          }
+          r.close(w)
+        }
+        Err(_) => ()
+      }
+      host_runtime::cancel(cancel_tok)
+    })
+    cancel_res = host_sessions::copilot_run_bridge_proc(w, cancel_tok, "/bin/sh", cancel_script, dir, env_pairs, "{\"token\":\"t\"}\n", 5000L)
+  })
+  match cancel_res {
+    Err(e) if e.contains("cancelled") => ()
+    other => return Err("expected cancelled error, got: " + match other { Ok(_) => "Ok"; Err(e) => e })
+  }
+  let gc_cancel_pid = copilot_read_pid(w, gc_cancel_pid_file)
+  if !copilot_pid_gone(w, gc_cancel_pid) {
+    let _ = kill(gc_cancel_pid, 9)
+    return Err("grandchild survived cancelled bridge: pid=" + gc_cancel_pid.to_string())
+  }
+
+  // 3. Timeout: kills bridge + same-pgrp grandchild promptly.
+  let gc_to_pid_file = dir + "/gc-timeout.pid"
+  let to_script = dir + "/bridge-gc-timeout.sh"
+  let to_src =
+  "#!/bin/sh\n" +
+  "IFS= read -r _req\n" +
+  "(exec 0</dev/null 1>&- 2>&-; sleep 30) &\n" +
+  "echo $! > '" + gc_to_pid_file + "'\n" +
+  "sleep 30\n"
+  fs_write(w, to_script, to_src)?
+  let _ = chmod(to_script.as_cstr(), 493)
+  let r_to = host_sessions::copilot_run_bridge_proc(w, host_runtime::CancelToken::new(), "/bin/sh", to_script, dir, env_pairs, "{\"token\":\"t\"}\n", 200L)
+  match r_to {
+    Err(e) if e.contains("timed out") => ()
+    other => return Err("expected timed out error, got: " + match other { Ok(_) => "Ok"; Err(e) => e })
+  }
+  let gc_to_pid = copilot_read_pid(w, gc_to_pid_file)
+  if !copilot_pid_gone(w, gc_to_pid) {
+    let _ = kill(gc_to_pid, 9)
+    return Err("grandchild survived timed-out bridge: pid=" + gc_to_pid.to_string())
+  }
+  Ok(())
+}
+
+pub fn run_copilot_check_e2e(w : World, base : String) -> Result[Unit, String] {
+  test_copilot_env_profile_check_e2e(w, base)?
+  test_copilot_bridge_tree_cleanup_e2e(w, base)
+}

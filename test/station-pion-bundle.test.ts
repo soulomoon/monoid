@@ -37,6 +37,8 @@ function makeBundleSandbox(t: { after: (fn: () => void) => void }) {
     "natives/ghostty-vt.dll",
     "natives/stillfail-pion",
     "natives/stillfail-pion.exe",
+    "natives/stillfail-cli",
+    "natives/stillfail-cli.exe",
     "natives/still.fail Helper.app/Contents/MacOS/helper",
     "pion/rules/js/rules-wasm.mjs",
     "pion/rules/js/pion_wasm_rt.mjs",
@@ -64,6 +66,7 @@ case "$1" in
       rescue) name=stillfail-rescue; case "$4" in win32-*) name=stillfail-rescue.exe ;; esac ;;
       helper) name='still.fail Helper.app' ;;
       pion-reader) name=stillfail-pion; case "$4" in win32-*) name=stillfail-pion.exe ;; esac ;;
+      cli) name=stillfail-cli; case "$4" in win32-*) name=stillfail-cli.exe ;; esac ;;
       station-pion)
         if [ -n "\${STILLFAIL_STATION_PION:-}" ]; then
           printf '%s\\n' "$STILLFAIL_STATION_PION"
@@ -185,6 +188,8 @@ test("existing targets' cache keys remain byte-for-byte identical to origin/main
 
   // (the station's parts, readers and shells of every target origin/main has: Windows on ARM64's station parts are new
   // targets beside them, and the keys of those before stay theirs)
+  const mainHasNetwatch = show.stdout.includes('"vendor/netwatch"');
+  const netwatchParts = new Set(["mesh", "rescue", "pion-reader", "shell-station", "shell", "shell-apple"]);
   const station = ["darwin-arm64", "linux-x64", "linux-arm64", "win32-x64"];
   const checks: [string, string][] = [
     ...["launcher", "mesh", "runner", "rescue", "pion-reader"].flatMap((p) => station.map((t): [string, string] => [p, t])),
@@ -201,6 +206,10 @@ test("existing targets' cache keys remain byte-for-byte identical to origin/main
   for (const [part, target] of checks) {
     const mainKey = execFileSync(process.execPath, [mainScript, "key", part, target], { cwd: repoRoot, encoding: "utf8" }).trim();
     const headKey = key(part, target as never);
+    if (!mainHasNetwatch && netwatchParts.has(part)) {
+      assert.notEqual(headKey, mainKey, `${part}:${target} must incorporate vendor/netwatch into its cache key`);
+      continue;
+    }
     assert.equal(headKey, mainKey, `${part}:${target} cache key changed from origin/main`);
   }
 });

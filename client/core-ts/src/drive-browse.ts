@@ -546,7 +546,8 @@ const KEPT = 2000;
 /// What a place holds of itself: the folder (and how) it was last at, what is chosen there, what is being typed.
 type PlaceState = { for: string; chosen: Chosen; typing: Typing };
 /// Where a place is, as its topic (or a call on it) says.
-type At = { owner: string; place: string; view: View; station: string; root: string; path: string; write: boolean };
+/// `filter`: what the folder shown is filtered by (its entries whose names have it, case aside), trimmed and in small.
+type At = { owner: string; place: string; view: View; station: string; root: string; path: string; write: boolean; filter: string };
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const objectOf = (v: unknown): Params => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Params) : {});
@@ -555,7 +556,7 @@ const chosenShown = (c: Chosen): ChosenShown => ({ folder: c.folder, names: [...
 
 function atOf(v: Params): At {
   const view = v.view === "tree" || v.view === "list" ? v.view : "columns";
-  return { owner: str(v.owner) ?? "", place: str(v.place) ?? "", view, station: str(v.station) ?? "", root: str(v.root) ?? "", path: str(v.path) ?? "", write: v.write === true };
+  return { owner: str(v.owner) ?? "", place: str(v.place) ?? "", view, station: str(v.station) ?? "", root: str(v.root) ?? "", path: str(v.path) ?? "", write: v.write === true, filter: (str(v.filter) ?? "").trim().toLowerCase() };
 }
 
 /// `value` kept under `key`, the most lately put last; the oldest let go past KEPT.
@@ -628,10 +629,12 @@ export class Browsing {
     return arrangementOf(objectOf(objectOf(this.#d.prefs()).driveViews));
   }
 
-  /// The place at `at` as `key` and the rest take it, its folders read and ordered as they are asked for (once each).
+  /// The place at `at` as `key` and the rest take it, its folders read and ordered as they are asked for (once each);
+  /// the folder shown filtered (`at.filter`) as the rows and the keys go over it, `read` as it is whole.
   #place(at: At, a: Arrangement): Place & { read: (folder: string) => Ordered[] | null; hasHidden: (folder: string) => boolean } {
     const read = new Map<string, Ordered[] | null>();
     const total = new Map<string, number>();
+    let matching: Ordered[] | null = null;
     const shown = (folder: string): Ordered[] | null => {
       if (!read.has(folder)) {
         const held = this.#d.entries(at.station, at.root, folder);
@@ -645,7 +648,11 @@ export class Browsing {
       path: at.path,
       write: at.write,
       open: new Set(this.#trees.get(keyOf(at.owner, at.station, at.root, at.path)) ?? []),
-      entries: (folder) => shown(folder) ?? [],
+      entries: (folder) => {
+        const es = shown(folder) ?? [];
+        if (at.filter === "" || folder !== at.path) return es;
+        return (matching ??= es.filter((e) => e.name.toLowerCase().includes(at.filter)));
+      },
       read: shown,
       hasHidden: (folder) => (total.get(folder) ?? 0) > (shown(folder)?.length ?? 0),
     };
@@ -659,6 +666,25 @@ export class Browsing {
     return firstChosen(at.view, at.path, this.#opened.get(keyOf(at.owner, at.station, at.root, at.path)));
   }
 
+  /// What is chosen in the folder shown, of what its filter leaves shown alone (none of it acted on, copied or dragged
+  /// unseen): the one the keys move from and the one ⇧ goes from none where they are not shown. As it is where nothing
+  /// filters it, or its folder is not read.
+  #shownOnly(at: At, place: Place & { read: (folder: string) => Ordered[] | null }, chosen: Chosen): Chosen {
+    if (at.filter === "" || place.read(at.path) === null) return chosen;
+    const shown = new Set(place.entries(at.path).map((e) => e.name));
+    if (chosen.folder !== at.path) {
+      // (a tree's folder under one the filter hides: none of it chosen; columns show the folders before theirs whole)
+      if (at.view !== "tree") return chosen;
+      const prefix = at.path === "" ? "" : `${at.path}/`;
+      const top = chosen.folder.startsWith(prefix) ? (chosen.folder.slice(prefix.length).split("/")[0] ?? "") : "";
+      return top !== "" && shown.has(top) ? chosen : chosen.names.length === 0 && chosen.anchor === null && chosen.lead === null ? chosen : { folder: chosen.folder, names: [], anchor: null, lead: null };
+    }
+    const names = chosen.names.filter((n) => shown.has(n));
+    const anchor = chosen.anchor !== null && shown.has(chosen.anchor) ? chosen.anchor : null;
+    const lead = chosen.lead !== null && shown.has(chosen.lead) ? chosen.lead : null;
+    return names.length === chosen.names.length && anchor === chosen.anchor && lead === chosen.lead ? chosen : { folder: chosen.folder, names, anchor, lead };
+  }
+
   /// The `driveBrowse` topic: each folder the place shows, its entries' names in the order shown (the folder and those
   /// before it in columns; it and the folders open under it in a tree), what is chosen, the tree's folders open, the
   /// columns' widths dragged, the keys that act now (KEYS: the others are the page's).
@@ -666,19 +692,20 @@ export class Browsing {
     const at = atOf(topic);
     const a = this.arrangement();
     const place = this.#place(at, a);
-    const chosen = this.#chosen(at);
+    const chosen = this.#shownOnly(at, place, this.#chosen(at));
     const folders: Record<string, string[]> = {};
     let countText: string | undefined;
-    const add = (folder: string): Ordered[] => {
+    // (the count is of the folder whole, whatever it is filtered by: what is in it, not what matches)
+    const add = (folder: string): readonly { name: string; dir: boolean }[] => {
       const es = place.read(folder);
-      if (es !== null) {
-        folders[folder] = es.map((e) => e.name);
-        if (folder === at.path) {
-          const dirs = es.filter((e) => e.dir).length;
-          countText = this.#d.countText(dirs, es.length - dirs, es.length === 0 && place.hasHidden(folder));
-        }
+      if (es === null) return [];
+      const rows = place.entries(folder);
+      folders[folder] = rows.map((e) => e.name);
+      if (folder === at.path) {
+        const dirs = es.filter((e) => e.dir).length;
+        countText = this.#d.countText(dirs, es.length - dirs, es.length === 0 && place.hasHidden(folder));
       }
-      return es ?? [];
+      return rows;
     };
     const parts = at.path.split("/").filter(Boolean);
     const columns = ["", ...parts.map((_, i) => parts.slice(0, i + 1).join("/"))];
@@ -791,7 +818,7 @@ export class Browsing {
     this.#need(p.place, "place");
     const a = this.arrangement();
     const place = this.#place(at, a);
-    const chosen = this.#chosen(at);
+    const chosen = this.#shownOnly(at, place, this.#chosen(at));
     let typing = this.#places.get(at.place)?.typing ?? TYPED_NONE;
     let done: Done | null;
     switch (act) {

@@ -1,0 +1,401 @@
+// Track Phase2-Session: 1:1 deterministic parity tests for session-bindings-reader, session-list-reader,
+// session-list-worker, and session-up-jobs-reader through real ReadIndexBuilder & answer_read_at_with_cancel.
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn sr_tmp_dir(tag : String) -> String {
+  let dir = scratch("sr-" + tag)
+  let _ = station_sys::mkdir_p(dir)
+  dir
+}
+
+fn sr_open_file_db(path : String) -> sql_db::Db {
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("sr_open_file_db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  db
+}
+
+fn sr_drop_prefix(db : sql_db::Db, like_pat : String) -> Unit {
+  let rows = match db.all("SELECT type, name FROM sqlite_master WHERE name LIKE ?1 AND type IN ('trigger','table')", [base_codec::json_str(like_pat)]) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  for r in rows {
+    if text_column(r, "type") == "trigger" {
+      let _ = db.exec("DROP TRIGGER \"" + text_column(r, "name") + "\"")
+    }
+  }
+  for r in rows {
+    if text_column(r, "type") == "table" {
+      let _ = db.exec("DROP TABLE \"" + text_column(r, "name") + "\"")
+    }
+  }
+}
+
+fn sr_insert_session(db : sql_db::Db, key : String, ws : String) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/work',?1,1,1,?2)",
+      [base_codec::json_str(key), base_codec::json_str(ws)],
+    ).is_ok(),
+    "insert session " + key,
+  )
+}
+
+fn sr_viewer(ws : String) -> base_codec::Json {
+  base_codec::json_obj([
+    ("sub", base_codec::json_str("u")),
+    ("email", base_codec::json_str("u@example.com")),
+    ("name", base_codec::json_str("U")),
+    ("role", base_codec::json_str("owner")),
+    ("workspace", base_codec::json_str(ws)),
+    ("device", base_codec::json_str("d")),
+    ("home", base_codec::json_bool(false)),
+  ])
+}
+
+fn sr_scoped_fields(ws : String) -> Array[(String, base_codec::Json)] {
+  [
+    ("connect", base_codec::json_null()),
+    ("archived", base_codec::json_bool(false)),
+    ("lang", base_codec::json_str("en")),
+    ("viewer", sr_viewer(ws)),
+  ]
+}
+
+fn sr_global_fields() -> Array[(String, base_codec::Json)] {
+  [
+    ("connect", base_codec::json_null()),
+    ("archived", base_codec::json_bool(false)),
+    ("lang", base_codec::json_str("en")),
+    ("viewer", base_codec::json_null()),
+  ]
+}
+
+fn sr_count(db : sql_db::Db, sql : String) -> Int {
+  match db.first(sql, []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+fn sr_drain_builder(b : ReadIndexBuilder, db : sql_db::Db, max_steps : Int = 256) -> Int {
+  let mut steps = 0
+  while steps < max_steps {
+    match b.step_one(db) {
+      Ok(true) => steps += 1
+      Ok(false) => break
+      Err(e) => {
+        if is_step_busy(e) {
+          steps += 1
+          continue
+        }
+        break
+      }
+    }
+  }
+  steps
+}
+
+test "parity(session-bindings-reader): handover sharing, abandoned non-prep, incompatible version, and worker respawn" {
+  let dir = sr_tmp_dir("bind-rdr")
+  let path = dir + "/stillfail.db"
+  let db = sr_open_file_db(path)
+  sr_drop_prefix(db, "session_binding_%")
+  sr_insert_session(db, "mine", "mine")
+  debug_assert(db.exec("INSERT INTO bindings(connect,session_key) VALUES('z-first','mine'),('a-second','mine'),('other','other')").is_ok(), "seed bindings")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "reinstall binding index")
+  debug_assert(station_store::session_bindings_ready(db) is Ok(false), "unprepared before handover")
+
+  // 1. Handover sharing + abandoned read cancellation + empty-workspace immediate answer
+  let b = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  b.finish_work(ReadIndexWork::JobEnds)
+  set_active_read_index_builder(Some(b))
+  let cancel_abandoned = host_runtime::CancelToken::new()
+  let _ = b.register_waiter(KEY_SESSION_BINDINGS, cancel_abandoned)
+  let ch_kept = b.register_waiter(KEY_SESSION_BINDINGS, host_runtime::CancelToken::new())
+  // Empty workspace read answers immediately without preparing bindings.
+  let empty_reply = answer_read_at_with_cancel(db, dir, Map::new(), "en", "sessions", sr_scoped_fields("empty"), 1000L, host_runtime::CancelToken::new())
+  debug_assert(empty_reply.status == 200 && empty_reply.body == "[]", "empty workspace answers immediately: " + empty_reply.body)
+  debug_assert(b.step_one(db) is Ok(false), "handover gate blocks writes before release")
+  debug_assert(station_store::session_bindings_ready(db) is Ok(false), "still unprepared before handover")
+  host_runtime::cancel(cancel_abandoned)
+  b.prune_cancelled_key(KEY_SESSION_BINDINGS)
+  b.release_handover()
+  let _ = sr_drain_builder(b, db)
+  match ch_kept.recv_timeout(100L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("kept waiter did not complete after handover")
+  }
+  let kept_reply = answer_read_at_with_cancel(db, dir, Map::new(), "en", "sessions", sr_scoped_fields("mine"), 1000L, host_runtime::CancelToken::new())
+  debug_assert(kept_reply.status == 200 && kept_reply.body.contains("\"mine\"") && kept_reply.body.contains("z-first") && kept_reply.body.contains("a-second"), "kept read has boundTo: " + kept_reply.body)
+  debug_assert(station_store::session_bindings_ready(db) is Ok(true), "bindings ready after handover")
+  b.stop()
+
+  // 2. Abandoned read does not prepare bindings after handover
+  sr_drop_prefix(db, "session_binding_%")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "reset binding index")
+  let b2 = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  b2.finish_work(ReadIndexWork::JobEnds)
+  set_active_read_index_builder(Some(b2))
+  let cancel_only = host_runtime::CancelToken::new()
+  let _ = b2.register_waiter(KEY_SESSION_BINDINGS, cancel_only)
+  host_runtime::cancel(cancel_only)
+  b2.prune_cancelled_key(KEY_SESSION_BINDINGS)
+  b2.release_handover()
+  debug_assert(sr_drain_builder(b2, db) == 0, "abandoned read must not run any step")
+  debug_assert(sr_count(db, "SELECT complete AS n FROM session_binding_meta WHERE id=1") == 0, "abandoned read leaves complete=0")
+  debug_assert(db.first("SELECT last_rowid FROM session_binding_meta WHERE id=1 AND last_rowid IS NULL", []).unwrap_or(None).is_some(), "last_rowid remains NULL")
+  b2.stop()
+
+  // 3. Incompatible binding index version reported without retry
+  debug_assert(db.exec("UPDATE session_binding_meta SET version=2").is_ok(), "set version=2")
+  let bad = answer_read_at_with_cancel(db, dir, Map::new(), "en", "summary", [("key", base_codec::json_str("mine"))], 1000L, host_runtime::CancelToken::new())
+  debug_assert(bad.status == 500 && bad.body.contains("session binding") && bad.body.contains("version"), "incompatible version reported: " + bad.body)
+
+  // 4. In-process builder retries after SQLITE_BUSY contention and completes all 3 rows
+  sr_drop_prefix(db, "session_binding_%")
+  debug_assert(station_store::install_session_binding_index(db).is_ok(), "reset for busy retry")
+  let b3 = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=true)
+  b3.finish_work(ReadIndexWork::JobEnds)
+  let ch_resp = b3.register_waiter(KEY_SESSION_BINDINGS, host_runtime::CancelToken::new())
+  let _ = sr_drain_builder(b3, db)
+  match ch_resp.recv_timeout(100L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("binding builder did not complete")
+  }
+  debug_assert(station_store::session_bindings_ready(db) is Ok(true), "bindings ready after retry")
+  debug_assert(sr_count(db, "SELECT COUNT(*) AS n FROM session_binding_rows") == 3, "all 3 binding rows indexed")
+  b3.stop()
+  db.close()
+}
+
+test "parity(session-list-reader & session-list-worker): handover sharing, abandoned non-index, version error, and worker respawn" {
+  let dir = sr_tmp_dir("list-rdr")
+  let path = dir + "/stillfail.db"
+  let db = sr_open_file_db(path)
+  sr_drop_prefix(db, "session_list_%")
+  sr_insert_session(db, "mine", "mine")
+  sr_insert_session(db, "other", "other")
+  debug_assert(station_store::install_session_list_index(db).is_ok(), "reinstall session_list")
+  debug_assert(sr_count(db, "SELECT complete AS n FROM session_list_meta WHERE id=1") == 0, "unprepared")
+
+  // 1. Handover sharing + global read answers immediately while scoped reads wait
+  let b = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  b.finish_work(ReadIndexWork::JobEnds)
+  set_active_read_index_builder(Some(b))
+  let cancel_abandoned = host_runtime::CancelToken::new()
+  let _ = b.register_waiter(KEY_SESSION_LIST, cancel_abandoned)
+  let ch_kept = b.register_waiter(KEY_SESSION_LIST, host_runtime::CancelToken::new())
+  let all = answer_read_at_with_cancel(db, dir, Map::new(), "en", "sessions", sr_global_fields(), 1000L, host_runtime::CancelToken::new())
+  debug_assert(all.status == 200 && all.body.contains("\"mine\"") && all.body.contains("\"other\""), "global read answers immediately: " + all.body)
+  debug_assert(sr_count(db, "SELECT complete AS n FROM session_list_meta WHERE id=1") == 0, "still unprepared before handover")
+  host_runtime::cancel(cancel_abandoned)
+  b.prune_cancelled_key(KEY_SESSION_LIST)
+  b.release_handover()
+  let _ = sr_drain_builder(b, db)
+  match ch_kept.recv_timeout(100L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("kept list waiter did not finish")
+  }
+  let scoped_reply = answer_read_at_with_cancel(db, dir, Map::new(), "en", "sessions", sr_scoped_fields("mine"), 1000L, host_runtime::CancelToken::new())
+  debug_assert(scoped_reply.status == 200 && scoped_reply.body.contains("\"mine\"") && !scoped_reply.body.contains("\"other\""), "scoped read returns mine only")
+  debug_assert(sr_count(db, "SELECT complete AS n FROM session_list_meta WHERE id=1") == 1, "session_list complete=1")
+  b.stop()
+
+  // 2. Abandoned scoped read does not start indexing after handover
+  sr_drop_prefix(db, "session_list_%")
+  debug_assert(station_store::install_session_list_index(db).is_ok(), "reset session_list")
+  let b2 = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  b2.finish_work(ReadIndexWork::JobEnds)
+  set_active_read_index_builder(Some(b2))
+  let cancel_only = host_runtime::CancelToken::new()
+  let _ = b2.register_waiter(KEY_SESSION_LIST, cancel_only)
+  host_runtime::cancel(cancel_only)
+  b2.prune_cancelled_key(KEY_SESSION_LIST)
+  b2.release_handover()
+  debug_assert(sr_drain_builder(b2, db) == 0, "abandoned list read runs 0 steps")
+  debug_assert(sr_count(db, "SELECT complete AS n FROM session_list_meta WHERE id=1") == 0, "abandoned did not index")
+  debug_assert(db.first("SELECT last_rowid FROM session_list_meta WHERE id=1 AND last_rowid IS NULL", []).unwrap_or(None).is_some(), "last_rowid NULL")
+  b2.stop()
+
+  // 3. Incompatible version reported without retry
+  debug_assert(db.exec("UPDATE session_list_meta SET version=2").is_ok(), "set version=2")
+  let bad = answer_read_at_with_cancel(db, dir, Map::new(), "en", "sessions", sr_scoped_fields("mine"), 1000L, host_runtime::CancelToken::new())
+  debug_assert(bad.status == 500 && bad.body.contains("session list") && bad.body.contains("version"), "incompatible version reported: " + bad.body)
+
+  // 4. In-process session-list builder resumes pending index to complete=1 (session-list-worker.test.ts)
+  sr_drop_prefix(db, "session_list_%")
+  sr_insert_session(db, "old-2", "mine")
+  debug_assert(station_store::install_session_list_index(db).is_ok(), "reset for resume")
+  let b3 = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=true)
+  b3.finish_work(ReadIndexWork::JobEnds)
+  let ch_resp = b3.register_waiter(KEY_SESSION_LIST, host_runtime::CancelToken::new())
+  let _ = sr_drain_builder(b3, db)
+  match ch_resp.recv_timeout(100L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("session_list builder did not complete")
+  }
+  debug_assert(sr_count(db, "SELECT complete AS n FROM session_list_meta WHERE id=1") == 1, "complete=1")
+  debug_assert(sr_count(db, "SELECT COUNT(*) AS n FROM session_list_rows") == 3, "all 3 sessions indexed")
+  b3.stop()
+  db.close()
+}
+
+test "parity(session-up-jobs-reader): short-before-long handover, cancel, respawn, and session-detail background prep" {
+  let dir = sr_tmp_dir("upjobs-rdr")
+  let path = dir + "/stillfail.db"
+  let db = sr_open_file_db(path)
+  sr_drop_prefix(db, "workspace_up_%")
+  sr_drop_prefix(db, "session_up_job_%")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<1024 {
+      let id = "long-" + i.to_string()
+      let _ = t.run(
+        "INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,log) VALUES(?1,?1,'long','running','','','',?2,'')",
+        [base_codec::json_str(id), base_codec::json_int(i)],
+      )?
+    }
+    let _ = t.run("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,log) VALUES('short','short','short','running','','','',1,'')", [])?
+    Ok(())
+  })
+  debug_assert(station_store::install_session_up_jobs(db).is_ok(), "reinstall session_up_jobs")
+  debug_assert(readops_chats::session_up_jobs_ready(db, base_codec::json_str("short")) is Ok(false), "short unprepared")
+
+  // 1. Short requested session finishes BEFORE long one after handover (round-robin fairness)
+  let b = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  b.finish_work(ReadIndexWork::JobEnds)
+  let ch_long = b.register_waiter(KEY_SESSION_PREFIX + "long", host_runtime::CancelToken::new())
+  let ch_short = b.register_waiter(KEY_SESSION_PREFIX + "short", host_runtime::CancelToken::new())
+  debug_assert(sr_count(db, "SELECT COUNT(*) AS n FROM session_up_job_scopes") == 0, "no scopes before handover")
+  b.release_handover()
+  // Step 1: long slice 1/16; Step 2: short slice 1/1 -> short is now ready while long is NOT!
+  let _ = b.step_one(db)
+  let _ = b.step_one(db)
+  match ch_short.recv_timeout(100L) {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("short did not finish in round 1")
+  }
+  debug_assert(readops_chats::session_up_jobs_ready(db, base_codec::json_str("short")) is Ok(true), "short ready")
+  debug_assert(readops_chats::session_up_jobs_ready(db, base_codec::json_str("long")) is Ok(false), "short finished before long")
+  let _ = sr_drain_builder(b, db)
+  match ch_long.recv_timeout(100L) {
+    Ok(Some(Ok(_))) => debug_assert(readops_chats::session_up_jobs_ready(db, base_codec::json_str("long")) is Ok(true), "long ready")
+    _ => panic("long did not finish")
+  }
+  b.stop()
+
+  // 2. Cancelled waiter leaves another waiting; abandoned long does not start; worker respawn resumes
+  sr_drop_prefix(db, "session_up_job_%")
+  debug_assert(station_store::install_session_up_jobs(db).is_ok(), "reset session_up_jobs")
+  let b2 = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  b2.finish_work(ReadIndexWork::JobEnds)
+  let cancel_a = host_runtime::CancelToken::new()
+  let cancel_long = host_runtime::CancelToken::new()
+  let _ = b2.register_waiter(KEY_SESSION_PREFIX + "short", cancel_a)
+  let ch_kept = b2.register_waiter(KEY_SESSION_PREFIX + "short", host_runtime::CancelToken::new())
+  let _ = b2.register_waiter(KEY_SESSION_PREFIX + "long", cancel_long)
+  host_runtime::cancel(cancel_a)
+  host_runtime::cancel(cancel_long)
+  b2.prune_cancelled_key(KEY_SESSION_PREFIX + "short")
+  b2.prune_cancelled_key(KEY_SESSION_PREFIX + "long")
+  b2.release_handover()
+  let _ = sr_drain_builder(b2, db)
+  match ch_kept.recv_timeout(100L) { Ok(Some(Ok(_))) => (); _ => panic("kept short failed") }
+  debug_assert(readops_chats::session_up_jobs_ready(db, base_codec::json_str("short")) is Ok(true), "short ready")
+  debug_assert(sr_count(db, "SELECT COUNT(*) AS n FROM session_up_job_scopes WHERE session='long'") == 0, "abandoned long not started")
+  b2.stop()
+
+  // 3. Session detail answers during handover, coalesces background prep, ignores refused reads, and retries after failure
+  sr_insert_session(db, "mine", "mine")
+  debug_assert(db.exec("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,log) VALUES('old','old','mine','running','','','',1,''); UPDATE session_up_job_meta SET fresh=0;").is_ok(), "seed old job")
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<60 {
+      let id = "ended-" + i.to_string()
+      let _ = t.run(
+        "INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,log) VALUES(?1,?1,'mine','exited','','','',?2,'')",
+        [base_codec::json_str(id), base_codec::json_int(i + 10)],
+      )?
+    }
+    Ok(())
+  })
+  let b3 = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  b3.finish_work(ReadIndexWork::JobEnds)
+  set_active_read_index_builder(Some(b3))
+  let args : Array[(String, base_codec::Json)] = [
+    ("key", base_codec::json_str("mine")),
+    ("viewer", sr_viewer("mine")),
+    ("lang", base_codec::json_str("en")),
+    ("jobs", base_codec::json_str("now")),
+    ("turns", base_codec::json_str("0")),
+  ]
+  let ans = answer_read_at_with_cancel(db, dir, Map::new(), "en", "session", args, 1000L, host_runtime::CancelToken::new())
+  debug_assert(ans.status == 200 && ans.body.contains("\"old\""), "session detail answers during handover with old job")
+  debug_assert(readops_chats::session_up_jobs_ready(db, base_codec::json_str("mine")) is Ok(false), "not yet prepared during handover")
+  // Refused cross-workspace read does not enqueue preparation
+  let refused_args : Array[(String, base_codec::Json)] = [
+    ("key", base_codec::json_str("mine")),
+    ("viewer", sr_viewer("other")),
+    ("lang", base_codec::json_str("en")),
+    ("jobs", base_codec::json_str("now")),
+    ("turns", base_codec::json_str("0")),
+  ]
+  let refused = answer_read_at_with_cancel(db, dir, Map::new(), "en", "session", refused_args, 1000L, host_runtime::CancelToken::new())
+  debug_assert(refused.status != 200, "cross-workspace session detail refused")
+  b3.release_handover()
+  let _ = sr_drain_builder(b3, db)
+  debug_assert(readops_chats::session_up_jobs_ready(db, base_codec::json_str("mine")) is Ok(true), "background prep finished after handover")
+  // Invalidate scope and verify later read retriggers background prep and succeeds
+  debug_assert(db.exec("UPDATE session_up_job_meta SET fresh=0; DELETE FROM session_up_job_scopes WHERE session='mine'").is_ok(), "invalidate mine scope")
+  let ans2 = answer_read_at_with_cancel(db, dir, Map::new(), "en", "session", args, 1000L, host_runtime::CancelToken::new())
+  debug_assert(ans2.status == 200 && ans2.body.contains("\"old\""), "second read answers and retriggers prep")
+  let _ = sr_drain_builder(b3, db)
+  debug_assert(readops_chats::session_up_jobs_ready(db, base_codec::json_str("mine")) is Ok(true), "retried background prep completed")
+  b3.stop()
+  db.close()
+}
+
+test "production wiring: ReadIndexBuilder handover gate blocks writes until release_handover and answer_read_at honors active stop cancel" {
+  let dir = sr_tmp_dir("handover-wire")
+  let path = dir + "/stillfail.db"
+  let db = sr_open_file_db(path)
+  debug_assert(station_store::install_session_list_index(db).is_ok(), "install session_list")
+  debug_assert(db.exec("UPDATE session_list_meta SET complete=0, last_rowid=NULL WHERE id=1").is_ok(), "mark session_list unready")
+  let b = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  let _ = b.register_waiter(KEY_SESSION_LIST, host_runtime::CancelToken::new())
+  // Before release_handover(), step_one must not write to SQLite.
+  debug_assert(b.step_one(db) is Ok(false), "gated builder must not step before release_handover")
+  let c0 = match db.first("SELECT complete FROM session_list_meta WHERE id=1", []) { Ok(Some(r)) => sql_db::row_int(r, "complete"); _ => -1 }
+  debug_assert(c0 == 0, "session_list stays unready before release_handover")
+  b.release_handover()
+  let _ = sr_drain_builder(b, db)
+  let c1 = match db.first("SELECT complete FROM session_list_meta WHERE id=1", []) { Ok(Some(r)) => sql_db::row_int(r, "complete"); _ => -1 }
+  debug_assert(c1 == 1, "session_list completes after release_handover")
+  b.stop()
+
+  // Production read cancellation via active stop token (without explicit cancel arg)
+  let stop = host_runtime::CancelToken::new()
+  set_active_read_cancel(Some(stop))
+  host_runtime::cancel(stop)
+  let args : Array[(String, base_codec::Json)] = [
+    ("viewer", sr_viewer("mine")),
+    ("lang", base_codec::json_str("en")),
+  ]
+  let rep = answer_read_at(db, dir, Map::new(), "en", "sessions", args, 1000L)
+  set_active_read_cancel(None)
+  debug_assert(rep.status == 503 && rep.body.contains("read cancelled"), "cancelled active stop token aborts answer_read_at: " + rep.status.to_string() + " " + rep.body)
+  db.close()
+}

@@ -2,7 +2,7 @@
 // runs, through still.fail Helper (helper/files.ts), which holds the grants. The same few operations either way, on
 // paths the drive has already checked (the helper checks them again against the roots it is told).
 import { constants, createReadStream } from "node:fs";
-import { type FileHandle, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
+import { type FileHandle, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { cloneFile } from "../ops/clone.ts";
@@ -52,6 +52,8 @@ export interface Fs {
   /// `truncate` and synced, as asked.
   write(path: string, w: Write): Promise<Written>;
   rename(from: string, to: string): Promise<void>;
+  /// Move `from` to `to` without overwriting an existing destination (`EEXIST` if `to` already exists).
+  renameNoReplace?(from: string, to: string): Promise<void>;
   mkdir(path: string, recursive: boolean): Promise<void>;
   /// A folder with all it holds; anything else (a link too) itself.
   remove(path: string): Promise<void>;
@@ -131,6 +133,30 @@ export const direct: Fs = {
     }
   },
   rename: (from, to) => rename(from, to),
+  async renameNoReplace(from, to) {
+    const s = await lstat(from);
+    if (s.isFile()) {
+      let linked = false;
+      try {
+        await link(from, to);
+        linked = true;
+        await unlink(from);
+        return;
+      } catch (e) {
+        if (linked) {
+          await unlink(to).catch(() => {});
+          throw e;
+        }
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "EEXIST") throw e;
+        if (code !== "EXDEV" && code !== "EPERM" && code !== "ENOSYS" && code !== "ENOTSUP" && code !== "EINVAL") throw e;
+      }
+    }
+    if (await lstat(to).then(() => true, () => false)) {
+      throw Object.assign(new Error("there is already one by that name"), { code: "EEXIST" });
+    }
+    await rename(from, to);
+  },
   mkdir: async (path, recursive) => void (await mkdir(path, { recursive })),
   async remove(path) {
     await lstat(path);

@@ -1,0 +1,955 @@
+// Feature-6 Vault & Secrets Handover parity tests:
+// - vault-box-version-race: Secrets.carry() legacy grant handover recovery & fail-closed attribution
+// - vault-boxed-bounded: Secrets.carry() unscoped & scoped late-write sealing in O(1) vm_steps
+// - vault-held-bounded: Secrets.carry() session order, expiry pruning, O(1) per-session lookup, exhausted once retention
+// - vault-once-handover: previousGone handover barrier for restored one-use grants
+// - vault-reboxed-bounded: Secrets.carry() / reconcile_carried_saves_in_db handover recovery & EQP
+
+import "base_codec"
+import "builders_vault"
+import "crypto"
+import "form"
+import "host_runtime"
+import "lock"
+import "sql_db"
+import "station_rules_bridge"
+import "station_store"
+import "station_sys"
+import "station_vault"
+
+fn f6_ok[T, E](r : Result[T, E], label : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(_) => panic("f6 unexpected error: " + label)
+  }
+}
+
+fn f6_actor(db_path : String, previous_gone : Bool = true) -> VaultActor {
+  let reads : host_runtime::Mailbox[Read] = f6_ok(host_runtime::Mailbox::new(4), "mailbox")
+  VaultActor::{
+    reads,
+    path: db_path,
+    stop: host_runtime::CancelToken::new(),
+    held: Mutex::new(Map::new()),
+    unsaved: Mutex::new(Map::new()),
+    browser_changes: Mutex::new(Map::new()),
+    handover: VaultHandover::new(previous_gone=previous_gone),
+  }
+}
+
+fn f6_sign_ed25519(seed : Bytes, payload : base_codec::Json, tag : String) -> base_codec::Json {
+  test_sign_vault_record(station_rules_bridge::base_to_form(payload), tag, seed)
+}
+
+fn f6_setup_vault_db(path : String) -> sql_db::Db {
+  let db = f6_ok(sql_db::Db::create(path, wait_ms=2000), "create db")
+  let _ = f6_ok(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  let _ = f6_ok(db.exec(
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, ws TEXT, token TEXT, started_at INTEGER, archived_at INTEGER, created_by TEXT);" +
+    "CREATE TABLE IF NOT EXISTS vaults(ws TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_items(ws TEXT NOT NULL, vault TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,vault,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_boxes(ws TEXT NOT NULL, device TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,device));" +
+    "CREATE TABLE IF NOT EXISTS vault_box_signers(ws TEXT NOT NULL, device TEXT NOT NULL, signer TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,device,signer));" +
+    "CREATE TABLE IF NOT EXISTS vault_requests(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, thread INTEGER, card_ts TEXT, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_grants(ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "CREATE TABLE IF NOT EXISTS vault_cross_listings(ws TEXT NOT NULL, session TEXT NOT NULL, item TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(ws,session,item)) WITHOUT ROWID;"
+  ), "ddl")
+  let _ = f6_ok(ensure_vault_use_index_schema(db), "vault schema")
+  db
+}
+
+test "parity(vault-box-version-race): Secrets.carry drops unattributed/forged/colliding legacy grants fail-closed, recovers unique verified local & cross-workspace signers, and enforces live revocation" {
+  let dir = "/tmp/f6_carry_legacy_" + ulid(1700001000000L)
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = f6_setup_vault_db(db_path)
+
+  let seed_a = test_seed32(41)
+  let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (lock_state, _, dev_a, key_a) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  let now_sec = 3000L
+  let vault_id = "v_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+  let item_id = "i_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+  let vault_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("ws", text("w")),
+    ("id", text(vault_id)),
+    ("seq", base_codec::json_int(0)),
+    ("owner", text("alice")),
+    ("name", text("Web")),
+    ("members", strings(["alice"])),
+    ("epoch", base_codec::json_int(0)),
+    ("keys", base_codec::json_arr([])),
+    ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_VAULT)
+  let item_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("ws", text("w")),
+    ("vault", text(vault_id)),
+    ("id", text(item_id)),
+    ("version", base_codec::json_int(0)),
+    ("epoch", base_codec::json_int(0)),
+    ("ct", text("AA==")),
+    ("listing", base_codec::json_obj([("name", text("Tok")), ("kind", text("token")), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+    ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_ITEM)
+  let _ = f6_ok(db.run("INSERT INTO vaults(ws,id,body) VALUES('w',?1,?2)", [text(vault_id), text(base_codec::json_stringify(vault_doc))]), "ins vault")
+  let _ = f6_ok(db.run("INSERT INTO vault_items(ws,vault,id,body) VALUES('w',?1,?2,?3)", [text(vault_id), text(item_id), text(base_codec::json_stringify(item_doc))]), "ins item")
+  let _ = f6_ok(db.run("INSERT INTO sessions(key,ws,token,started_at) VALUES('s1','w','tok-s1',1000)", []), "ins session")
+
+  let valid_grant = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_legacy_valid")),
+    ("vault", text(vault_id)), ("item", text(item_id)), ("mode", text("env")),
+    ("hosts", base_codec::json_arr([])), ("scope", text("chat")), ("exp", base_codec::json_int64(now_sec + 3600L)),
+    ("secret", text("sealed-placeholder")), ("at", base_codec::json_int64(now_sec)),
+  ]), station_vault::TAG_GRANT)
+
+  let cross_grant = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_legacy_cross")),
+    ("vault", text("v_other_ws")), ("item", text("i_other_ws")), ("mode", text("env")),
+    ("hosts", base_codec::json_arr([])), ("scope", text("chat")), ("exp", base_codec::json_int64(now_sec + 3600L)),
+    ("sourceWs", text("ws_source")), ("secret", text("sealed-cross")), ("at", base_codec::json_int64(now_sec)),
+  ]), station_vault::TAG_GRANT)
+
+  let mismatched_grant = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_other")),
+    ("vault", text(vault_id)), ("item", text(item_id)), ("mode", text("env")),
+    ("hosts", base_codec::json_arr([])), ("scope", text("chat")), ("exp", base_codec::json_int64(now_sec + 3600L)),
+    ("secret", text("sealed-placeholder")), ("at", base_codec::json_int64(now_sec)),
+  ]), station_vault::TAG_GRANT)
+
+  let bad_sig_grant = base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_legacy_badsig")),
+    ("vault", text(vault_id)), ("item", text(item_id)), ("mode", text("env")),
+    ("hosts", base_codec::json_arr([])), ("scope", text("hour")), ("exp", base_codec::json_int64(now_sec + 3600L)),
+    ("secret", text("")), ("at", base_codec::json_int64(now_sec)),
+    ("sig", base_codec::json_obj([("key", text(key_a)), ("alg", text("Ed25519")), ("sig", text("00"))])),
+  ])
+
+  let mk_req = fn(id : String, v : String, it : String, cross : Bool) -> base_codec::Json {
+    let fs : Array[(String, base_codec::Json)] = [
+      ("ws", text("w")), ("id", text(id)), ("vault", text(v)), ("item", text(it)),
+      ("session", text("s1")), ("chat", text("c1")), ("mode", text("env")),
+      ("hosts", base_codec::json_arr([])), ("reason", text("x")), ("at", base_codec::json_int64(now_sec)),
+      ("box", text("")), ("status", text("granted")),
+    ]
+    if cross {
+      fs.push(("owner", text("alice@example.test")))
+      fs.push(("cross", base_codec::json_obj([("workspace", text("ws_source")), ("workspaceName", text("Other")), ("vaultName", text("Personal"))])))
+    }
+    base_codec::json_obj(fs)
+  }
+  let mk_sec = fn(v : String) -> base_codec::Json {
+    base_codec::json_obj([("kind", text("token")), ("name", text("Tok")), ("fields", base_codec::json_obj([("value", text(v))]))])
+  }
+
+  let carried_payload = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([
+      ("boxes", base_codec::json_arr([])),
+      ("held", base_codec::json_arr([
+        // 1. Unattributed with bad signature -> MUST DROP fail-closed
+        base_codec::json_obj([("request", mk_req("r_legacy_badsig", vault_id, item_id, false)), ("grant", bad_sig_grant), ("secret", mk_sec("sk_bad")), ("uses", base_codec::json_int(0))]),
+        // 2. Properly attributed -> MUST SURVIVE
+        base_codec::json_obj([
+          ("request", mk_req("r_attr", vault_id, item_id, false)), ("grant", bad_sig_grant), ("secret", mk_sec("sk_attr")), ("uses", base_codec::json_int(0)),
+          ("signer", base_codec::json_obj([("sub", text("alice")), ("device", text(dev_a)), ("signKey", text(key_a))])),
+        ]),
+        // 3. Verified pre-Wave-6C-1 local vault grant -> MUST RECOVER signer
+        base_codec::json_obj([("request", mk_req("r_legacy_valid", vault_id, item_id, false)), ("grant", valid_grant), ("secret", mk_sec("sk_valid")), ("uses", base_codec::json_int(0))]),
+        // 4. Verified pre-Wave-6C-1 cross-workspace grant -> MUST RECOVER signer
+        base_codec::json_obj([("request", mk_req("r_legacy_cross", "v_other_ws", "i_other_ws", true)), ("grant", cross_grant), ("secret", mk_sec("sk_cross")), ("uses", base_codec::json_int(0))]),
+        // 5. Mismatched request/grant id -> MUST DROP fail-closed
+        base_codec::json_obj([("request", mk_req("r_legacy_mismatch", vault_id, item_id, false)), ("grant", mismatched_grant), ("secret", mk_sec("sk_mis")), ("uses", base_codec::json_int(0))]),
+      ])),
+    ])),
+    ("unsaved", base_codec::json_arr([])),
+  ])
+
+  let actor = f6_actor(db_path)
+  let lock_fn = fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } }
+  actor.carry_json(carried_payload, lock_fn, now_sec)
+
+  let active_ids = actor.held_for_session("s1", now_sec)
+  debug_assert(!active_ids.contains("r_legacy_badsig"), "unattributed bad-sig legacy grant dropped")
+  debug_assert(!active_ids.contains("r_legacy_mismatch"), "mismatched request/grant id dropped")
+  debug_assert(active_ids.contains("r_attr"), "attributed grant kept")
+  debug_assert(active_ids.contains("r_legacy_valid"), "verified local legacy grant recovered")
+  debug_assert(active_ids.contains("r_legacy_cross"), "verified cross-workspace legacy grant recovered")
+
+  // Re-export via carried_json() must include recovered explicit signer attribution!
+  let exported = match actor.carried_json() { Some(j) => j; None => panic("expected carried_json") }
+  let exp_held = match base_codec::json_get(base_codec::json_get(exported, "keeper").unwrap_or(base_codec::json_null()), "held") {
+    Some(Arr(xs)) => xs
+    _ => panic("expected keeper.held")
+  }
+  let mut found_recovered_signer = false
+  for h in exp_held {
+    let rid = field(base_codec::json_get(h, "request").unwrap_or(base_codec::json_null()), "id")
+    if rid == "r_legacy_valid" {
+      let sg = base_codec::json_get(h, "signer").unwrap_or(base_codec::json_null())
+      debug_assert(field(sg, "sub") == "alice" && field(sg, "device") == dev_a && field(sg, "signKey") == key_a, "re-carried signer matches")
+      found_recovered_signer = true
+    }
+  }
+  debug_assert(found_recovered_signer, "recovered legacy grant exported with explicit signer")
+
+  // Removing alice's device from lock_state MUST immediately revoke recovered local & cross grants on recheck_locked!
+  let _ = lock_state.devices.remove(dev_a)
+  let evicted = actor.recheck_locked(Some("w"), lock_fn, now_sec)
+  debug_assert(evicted == 3, "all 3 grants revoked when signer device removed")
+  debug_assert(actor.held_for_session("s1", now_sec).length() == 0, "no active grants remain after device removal")
+
+  // Colliding sign_key across two vault members (alice & bob) MUST drop unattributed legacy grant fail-closed!
+  let (coll_lock, _, dev_c, key_c) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  coll_lock.members.set("bob", lock::Member::{ sub: "bob", email: "bob@example.test", role: "member" })
+  coll_lock.extra_devices.push((lock::Device::{ id: dev_c, sub: "bob", kind: "app", label: "Bob", own: true, sign_key: Some(key_c), endpoints: None, exp: None, by: Some("bob") }, [key_c]))
+  let team_vault = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("id", text(vault_id)), ("seq", base_codec::json_int(1)),
+    ("owner", text("alice")), ("name", text("Team")), ("members", strings(["alice", "bob"])),
+    ("epoch", base_codec::json_int(0)), ("keys", base_codec::json_arr([])), ("at", base_codec::json_int64(1001L)),
+  ]), station_vault::TAG_VAULT)
+  let _ = f6_ok(db.run("UPDATE vaults SET body=?1 WHERE ws='w' AND id=?2", [text(base_codec::json_stringify(team_vault)), text(vault_id)]), "upd team vault")
+
+  let ambig_grant = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_ambig")),
+    ("vault", text(vault_id)), ("item", text(item_id)), ("mode", text("env")),
+    ("hosts", base_codec::json_arr([])), ("scope", text("hour")), ("exp", base_codec::json_int64(now_sec + 3600L)),
+    ("secret", text("sealed-ambig")), ("at", base_codec::json_int64(now_sec)),
+  ]), station_vault::TAG_GRANT)
+  let ambig_payload = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([
+      ("boxes", base_codec::json_arr([])),
+      ("held", base_codec::json_arr([
+        base_codec::json_obj([("request", mk_req("r_ambig", vault_id, item_id, false)), ("grant", ambig_grant), ("secret", mk_sec("sk_ambig")), ("uses", base_codec::json_int(0))]),
+      ])),
+    ])),
+    ("unsaved", base_codec::json_arr([])),
+  ])
+  let actor2 = f6_actor(db_path)
+  actor2.carry_json(ambig_payload, fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(coll_lock) } else { None } }, now_sec)
+  debug_assert(actor2.held_for_session("s1", now_sec).length() == 0, "ambiguous colliding sign_key legacy grant dropped fail-closed")
+
+  db.close()
+}
+
+test "parity(vault-boxed-bounded): Secrets.carry unscoped & scoped saves seal via boxed_in_db in O(1) vm_steps across 40/400 other rows and deterministic sorted order" {
+  let seed_a = test_seed32(42)
+  let box_priv = test_seed32(43)
+  let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (lock_state, _, dev_a, _) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  let box_pub = deep_x25519_pub(box_priv)
+  let cert = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("ws", text("w")),
+    ("device", text(dev_a)),
+    ("box", text(box_pub)),
+    ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_BOX)
+
+  // 1. O(1) vm_steps bound for unscoped carried save across 40 vs 400 other-owner rows!
+  let steps : Array[Int] = []
+  for others in [40, 400] {
+    let dir = "/tmp/f6_boxed_carry_" + others.to_string() + "_" + ulid(1700001001000L + others.to_int64())
+    let _ = station_sys::mkdir_p(dir)
+    let db_path = dir + "/stillfail.db"
+    let db = f6_setup_vault_db(db_path)
+    let put_req = fn(id : String, status : String, owner : String) -> Unit {
+      let body = base_codec::json_obj([
+        ("ws", text("w")), ("id", text(id)), ("session", text("s")), ("vault", text("v")),
+        ("owner", text(owner)), ("at", base_codec::json_int64(0L)), ("item", text("i")), ("mode", text("env")),
+        ("status", text(status)), ("box", text("")),
+        ("save", base_codec::json_obj([("kind", text("token")), ("name", text(id)), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+        ("sealed", base_codec::json_arr([])),
+      ])
+      let _ = f6_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w',?1,'s',?2,?3)", [text(id), text(status), text(base_codec::json_stringify(body))]), "ins req")
+    }
+    put_req("mine", "pending", "alice@example.test")
+    let unsaved_items : Array[base_codec::Json] = [
+      base_codec::json_arr([text("mine"), base_codec::json_obj([("value", text("test-secret"))])]),
+    ]
+    for i in 0..<others {
+      let oid = "other-" + i.to_string()
+      put_req(oid, if i % 2 == 1 { "denied" } else { "pending" }, "bob@example.test")
+      if i % 2 == 0 {
+        unsaved_items.push(base_codec::json_arr([text(oid), base_codec::json_obj([("value", text("other-secret-" + i.to_string()))])]))
+      }
+    }
+    let mut done_rb = false
+    while !done_rb { done_rb = f6_ok(builders_vault::backfill_rebox(db, 64), "backfill rebox") }
+
+    let actor = f6_actor(db_path, previous_gone=true)
+    let unscoped_carry = base_codec::json_obj([
+      ("keeper", base_codec::json_obj([("boxes", base_codec::json_arr([])), ("held", base_codec::json_arr([]))])),
+      ("unsaved", base_codec::json_arr(unsaved_items)),
+    ])
+    actor.carry_json(unscoped_carry, fn(_ : String) -> Option[lock::LockState] { None }, 1000L)
+    // Reconcile before alice registers her box: recovers scoped (ws, owner) for all carried pending saves
+    // and removes resolved unscoped entries so bob's 40/400 saves never leak into alice's boxed_in_db!
+    let _ = actor.reconcile_carried_saves_in_db(db, fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } })
+    let _ = f6_ok(db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?1,?2)", [text(dev_a), text(base_codec::json_stringify(cert))]), "ins box")
+
+    let total_steps = AtomicInt::new(0)
+    db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      let _ = total_steps.fetch_add(vm_steps)
+    }))
+    let ok = actor.boxed_in_db(db, lock_state, station_rules_bridge::base_to_form(cert))
+    db.set_query_observer(None)
+    debug_assert(ok, "boxed_in_db succeeded")
+    steps.push(total_steps.load())
+
+    // Verify sealed ciphertext decrypts to {"value":"test-secret"} with saveContext("w","mine")
+    let row = match f6_ok(db.first("SELECT body FROM vault_requests WHERE ws='w' AND id='mine'", []), "read mine") {
+      Some(r) => r
+      None => panic("mine missing")
+    }
+    let saved = deep_parse_json(row_text(row, "body"), "parse mine")
+    let sealed_ct = match base_codec::json_get(saved, "sealed") {
+      Some(Arr(xs)) if xs.length() == 1 => field(xs[0], "secret")
+      _ => panic("expected 1 sealed copy")
+    }
+    let plain_bytes = f6_ok(open_sealed_bytes(box_priv, "stillfail-vault-save/1\x00w\x00mine", sealed_ct), "open seal")
+    let plain_j = deep_parse_json(plain_bytes.to_string(), "parse plain")
+    debug_assert(field(plain_j, "value") == "test-secret", "decrypted carried save matches")
+    db.close()
+  }
+  debug_assert(steps[0] > 0 && steps[1] <= steps[0] + 64, "boxed_in_db O(1) across 40 vs 400 other rows")
+
+  // 2. Scoped carried saves ["z", "a"] told in deterministic sorted order ["a", "z"].
+  let dir2 = "/tmp/f6_boxed_order_" + ulid(1700001002000L)
+  let _ = station_sys::mkdir_p(dir2)
+  let db_path2 = dir2 + "/stillfail.db"
+  let db2 = f6_setup_vault_db(db_path2)
+  let _ = f6_ok(db2.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?1,?2)", [text(dev_a), text(base_codec::json_stringify(cert))]), "ins box2")
+  for id in ["z", "a"] {
+    let body = base_codec::json_obj([
+      ("ws", text("w")), ("id", text(id)), ("session", text("s")), ("vault", text("v")),
+      ("owner", text("alice@example.test")), ("at", base_codec::json_int64(0L)), ("item", text("i")), ("mode", text("env")),
+      ("status", text("pending")), ("box", text("")),
+      ("save", base_codec::json_obj([("kind", text("token")), ("name", text(id)), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+      ("sealed", base_codec::json_arr([])),
+    ])
+    let _ = f6_ok(db2.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w',?1,'s','pending',?2)", [text(id), text(base_codec::json_stringify(body))]), "ins " + id)
+  }
+  let actor2 = f6_actor(db_path2, previous_gone=false)
+  let scoped_carry = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([("boxes", base_codec::json_arr([])), ("held", base_codec::json_arr([]))])),
+    ("unsaved", base_codec::json_arr([
+      base_codec::json_arr([text("z"), base_codec::json_obj([("value", text("vz"))]), base_codec::json_arr([base_codec::json_obj([("ws", text("w")), ("owner", text("alice@example.test"))])])]),
+      base_codec::json_arr([text("a"), base_codec::json_obj([("value", text("va"))]), base_codec::json_arr([base_codec::json_obj([("ws", text("w")), ("owner", text("alice@example.test"))])])]),
+    ])),
+  ])
+  actor2.carry_json(scoped_carry, fn(_ : String) -> Option[lock::LockState] { None }, 1000L)
+  let told : Array[String] = []
+  let ok2 = actor2.boxed_in_db(db2, lock_state, station_rules_bridge::base_to_form(cert), on_told=Some(fn(id : String) -> Unit { told.push(id) }))
+  debug_assert(ok2, "boxed_in_db order ok")
+  debug_assert(told == ["a", "z"], "carried saves told in sorted order")
+  db2.close()
+}
+
+test "parity(vault-held-bounded): Secrets.carry preserves session order, prunes expired grants, keeps O(1) per-session lookup, and retains exhausted one-use until end_session" {
+  let dir = "/tmp/f6_held_carry_" + ulid(1700001003000L)
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = f6_setup_vault_db(db_path)
+
+  let seed_a = test_seed32(44)
+  let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (lock_state, _, dev_a, key_a) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  let vault_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("id", text("v")), ("seq", base_codec::json_int(0)),
+    ("owner", text("alice")), ("name", text("Web")), ("members", strings(["alice"])),
+    ("epoch", base_codec::json_int(0)), ("keys", base_codec::json_arr([])), ("at", base_codec::json_int64(1L)),
+  ]), station_vault::TAG_VAULT)
+  let _ = f6_ok(db.run("INSERT INTO vaults(ws,id,body) VALUES('w','v',?1)", [text(base_codec::json_stringify(vault_doc))]), "ins v")
+  let lock_fn = fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } }
+
+  let before = f6_actor(db_path)
+  let mk_lease = fn(sess : String, once : Bool) -> Lease {
+    Lease::{
+      vault: "v", item: "i", cross_ws: "", cross_owner: "", scope_name: if once { "once" } else { "chat" },
+      session: sess, mode: "env", hosts: empty_imm_strings(), signer: "alice", device: dev_a, sign_key: key_a,
+      filename: "", secret: "x", username: "", once: once, idle_sec: 0L, run_on: "", run_on_name: "", at: 0L, exp: 0L,
+    }
+  }
+  let put_mem = fn(a : VaultActor, id : String, sess : String, exp : Int64, once : Bool, uses : Int) -> Unit {
+    let k = held_key("w", id)
+    let entries = a.held.lock()
+    entries.set(k, Held::Granted(mk_lease(sess, once), exp, uses))
+    a.held.unlock()
+    a.index_held_grant(k, sess)
+  }
+
+  put_mem(before, "expired", "s", 10L, false, 0)
+  put_mem(before, "other", "other", 1000L, false, 0)
+  put_mem(before, "first_live", "s", 1000L, false, 0)
+  put_mem(before, "second_live", "s", 1000L, false, 0)
+  put_mem(before, "spent_once", "s", 1000L, true, 1)
+
+  let carried = match before.carried_json() { Some(j) => j; None => panic("expected carried_json") }
+  let after = f6_actor(db_path)
+  after.carry_json(carried, lock_fn, 5L)
+
+  // Advance now to 11: "expired" pruned, "first_live" & "second_live" preserved in exact insertion order!
+  debug_assert(after.held_for_session("s", 11L) == ["first_live", "second_live"], "order preserved & expired pruned")
+  debug_assert(after.holds_session("s"), "holds_session true")
+  debug_assert(after.held_for_session("other", 11L) == ["other"], "other session intact")
+
+  // Drop the two live grants: exhausted one-use grant STILL keeps holds_session("s") == true while held_for_session == []!
+  let _ = after.revoke_locked("w", "alice", station_vault::lock_view_of(lock_state), "first_live")
+  let _ = after.revoke_locked("w", "alice", station_vault::lock_view_of(lock_state), "second_live")
+  debug_assert(after.holds_session("s"), "exhausted one-use retains holds_session until end_session")
+  debug_assert(after.held_for_session("s", 11L) == [], "exhausted one-use excluded from active held_for_session")
+
+  let forgotten = after.end_session("s")
+  debug_assert(forgotten == ["w:spent_once"], "end_session clears remaining exhausted once grant")
+  debug_assert(!after.holds_session("s"), "holds_session false after end_session")
+  debug_assert(after.held_for_session("other", 11L) == ["other"], "other session untouched by end_session")
+  db.close()
+}
+
+test "parity(vault-reboxed-bounded): Secrets.carry and reconcile_carried_saves_in_db recover scoped/unscoped saves via REBOX_READY_SQL PK plan and discard stale boxes" {
+  let dir = "/tmp/f6_rebox_carry_" + ulid(1700001004000L)
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = f6_setup_vault_db(db_path)
+
+  let seed_a = test_seed32(45)
+  let box_priv = test_seed32(46)
+  let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (lock_state, _, dev_a, _) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  let box_pub = deep_x25519_pub(box_priv)
+  let cert = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("device", text(dev_a)),
+    ("box", text(box_pub)), ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_BOX)
+  let _ = f6_ok(db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?1,?2)", [text(dev_a), text(base_codec::json_stringify(cert))]), "ins box")
+
+  let put_save = fn(id : String, status : String) -> Unit {
+    let body = base_codec::json_obj([
+      ("ws", text("w")), ("id", text(id)), ("session", text("s")), ("vault", text("v")),
+      ("owner", text("alice@example.test")), ("at", base_codec::json_int64(10L)), ("item", text("i")), ("mode", text("env")),
+      ("status", text(status)), ("box", text("old")),
+      ("save", base_codec::json_obj([("kind", text("token")), ("name", text(id)), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+      ("sealed", base_codec::json_arr([])),
+    ])
+    let _ = f6_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w',?1,'s',?2,?3)", [text(id), text(status), text(base_codec::json_stringify(body))]), "ins " + id)
+  }
+  put_save("r_z", "pending")
+  put_save("r_a", "pending")
+  put_save("r_gone", "denied")
+  for i in 0..<40 { put_save("r_decided_" + i.to_string(), "granted") }
+
+  // Complete rebox index and verify EXPLAIN QUERY PLAN uses PK lookup with zero full scan / TEMP B-TREE.
+  let mut done = false
+  while !done {
+    done = f6_ok(builders_vault::backfill_rebox(db, 64), "backfill rebox")
+  }
+  let plan_rows = f6_ok(db.all("EXPLAIN QUERY PLAN " + REBOX_READY_SQL, []), "eqp")
+  let mut plan_text = ""
+  for r in plan_rows { plan_text = plan_text + row_text(r, "detail") + "\n" }
+  debug_assert(!plan_text.contains("SCAN vault_requests") && !plan_text.contains("TEMP B-TREE"), "REBOX_READY_SQL bounded plan: " + plan_text)
+
+  let actor = f6_actor(db_path, previous_gone=false)
+  let priv_b64 = base_codec::base64_encode(test_seed32(47))
+  let payload = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([
+      ("boxes", base_codec::json_arr([
+        base_codec::json_arr([text("r_gone"), text(priv_b64), text("w"), base_codec::json_int64(9999L)]),
+      ])),
+      ("held", base_codec::json_arr([])),
+    ])),
+    ("unsaved", base_codec::json_arr([
+      // Scoped r_z
+      base_codec::json_arr([text("r_z"), base_codec::json_obj([("value", text("sec-z"))]), base_codec::json_arr([base_codec::json_obj([("ws", text("w")), ("owner", text("alice@example.test"))])])]),
+      // Legacy unscoped r_a
+      base_codec::json_arr([text("r_a"), base_codec::json_obj([("value", text("sec-a"))])]),
+      // Already decided r_gone -> must be forgotten & its stale box discarded!
+      base_codec::json_arr([text("r_gone"), base_codec::json_obj([("value", text("sec-gone"))]), base_codec::json_arr([base_codec::json_obj([("ws", text("w")), ("owner", text("alice@example.test"))])])]),
+    ])),
+  ])
+  let lock_fn = fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } }
+  actor.carry_json(payload, lock_fn, 1000L)
+
+  // While previous_gone == 0, carried saves are NOT reconciled yet!
+  let before_row = match f6_ok(db.first("SELECT body FROM vault_requests WHERE ws='w' AND id='r_a'", []), "read r_a") { Some(r) => r; None => panic("r_a") }
+  debug_assert(row_text(before_row, "body").contains("\"sealed\":[]"), "not reconciled before previous_gone")
+
+  // Now previous_gone resolves -> reconcile_carried_saves_in_db seals r_a and r_z in sorted order and forgets r_gone!
+  actor.mark_previous_gone()
+  let told : Array[String] = []
+  let count = actor.reconcile_carried_saves_in_db(db, lock_fn, on_told=Some(fn(id : String) -> Unit { told.push(id) }))
+  debug_assert(count == 2, "reconciled 2 pending saves")
+  debug_assert(told == ["r_a", "r_z"], "reconciled in sorted order: r_a then r_z")
+
+  // Stale box & unsaved entry for r_gone were discarded.
+  let entries = actor.held.lock()
+  let stale_box_kept = entries.contains(held_key("w", "r_gone"))
+  actor.held.unlock()
+  debug_assert(!stale_box_kept, "stale box for decided r_gone discarded")
+
+  // Decrypt r_a sealed payload to prove end-to-end sealing worked!
+  let after_row = match f6_ok(db.first("SELECT body FROM vault_requests WHERE ws='w' AND id='r_a'", []), "read r_a after") { Some(r) => r; None => panic("r_a") }
+  let saved_a = deep_parse_json(row_text(after_row, "body"), "parse r_a")
+  let ct_a = match base_codec::json_get(saved_a, "sealed") { Some(Arr(xs)) if xs.length() == 1 => field(xs[0], "secret"); _ => panic("expected sealed r_a") }
+  let dec_a = f6_ok(open_sealed_bytes(box_priv, "stillfail-vault-save/1\x00w\x00r_a", ct_a), "open r_a")
+  debug_assert(field(deep_parse_json(dec_a.to_string(), "json a"), "value") == "sec-a", "r_a secret matches")
+  db.close()
+}
+
+test "parity(vault-once-handover): previousGone barrier waits on channel, unlocks on mark_previous_gone, and claim_plain_checked enforces single spend" {
+  let dir = "/tmp/f6_once_unit_" + ulid(1700001005000L)
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = f6_setup_vault_db(db_path)
+  let _ = f6_ok(db.exec("CREATE TABLE IF NOT EXISTS vault_plain(ws TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id)); CREATE TABLE IF NOT EXISTS vault_plain_lasts(ws TEXT NOT NULL, owner TEXT NOT NULL, lasts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(ws,owner));"), "plain ddl")
+  let now = 2000L
+  let _ = f6_ok(db.run("INSERT INTO sessions(key,ws,token,started_at) VALUES('s1','w','tok-s1',?1)", [base_codec::json_int64(now)]), "ins sess")
+  let item_body = "{\"ws\":\"w\",\"id\":\"i1\",\"owner\":\"p@example.com\",\"version\":0,\"kind\":\"token\",\"name\":\"tok\",\"fields\":{\"value\":\"sec\"},\"notes\":\"\",\"listing\":{\"name\":\"tok\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]},\"at\":2000}"
+  let _ = f6_ok(db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w','i1','p@example.com',0,?1)", [text(item_body)]), "ins plain")
+  let req_body = "{\"id\":\"r1\",\"ws\":\"w\",\"vault\":\"plain\",\"item\":\"i1\",\"session\":\"s1\",\"chat\":\"c\",\"owner\":\"p@example.com\",\"mode\":\"env\",\"hosts\":[],\"reason\":\"t\",\"box\":\"\",\"at\":2000,\"status\":\"granted\"}"
+  let _ = f6_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r1','s1','granted',?1)", [text(req_body)]), "ins req")
+  let grant_body = "{\"request\":" + req_body + ",\"grant\":{\"v\":1,\"ws\":\"w\",\"request\":\"r1\",\"vault\":\"plain\",\"item\":\"i1\",\"mode\":\"env\",\"hosts\":[],\"scope\":\"once\",\"exp\":5600,\"at\":2000},\"uses\":0}"
+  let _ = f6_ok(db.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w','r1','s1',?1)", [text(grant_body)]), "ins grant")
+
+  let actor = f6_actor(db_path, previous_gone=false)
+  // Cancelled stop token unblocks wait_previous_gone fail-closed
+  let cstop = host_runtime::CancelToken::new()
+  host_runtime::cancel(cstop)
+  debug_assert(!actor.wait_previous_gone(cstop), "cancelled stop returns false")
+  // mark_previous_gone unblocks wait_previous_gone immediately and allows single spend
+  actor.mark_previous_gone()
+  debug_assert(actor.wait_previous_gone(actor.stop), "marked previous_gone returns true")
+  let c = Caller::{ workspace: "w", token: "tok-s1" }
+  let g1 = f6_ok(actor.claim_plain_checked(db, c, "w", "r1", "env", now, fn() -> Bool { true }), "first claim ok")
+  debug_assert(g1.secret == "sec", "claimed secret")
+  debug_assert(actor.claim_plain_checked(db, c, "w", "r1", "env", now, fn() -> Bool { true }).is_err(), "second once claim refused")
+  db.close()
+}
+
+test "parity(vault-keeper): RunGrant incoming validation, scrubber raw+base64 redaction, and NUL boundary rejection" {
+  let token = "ghp_f6_keeper_token_1234567890abcdef"
+  let sec = base_codec::json_obj([
+    ("kind", text("token")),
+    ("name", text("gh")),
+    ("fields", base_codec::json_obj([("value", text(token))])),
+  ])
+  let grant = f6_ok(RunGrant::incoming("r_env", "env", [], sec), "incoming grant")
+  let sc = grant.scrubber()
+  let b64 = base_codec::base64_encode(token.to_bytes())
+  let redacted = sc.push(("raw=" + token + "\nb64=" + b64 + "\ndone\n").to_bytes()).to_string() + sc.end().to_string()
+  debug_assert(!redacted.contains(token) && !redacted.contains(b64), "raw and base64 scrubbed")
+  debug_assert(redacted.contains("done"), "stderr/stdout non-secret preserved")
+  let empty_env : Map[String, String] = Map::new()
+  debug_assert(nul_boundary_error("echo hi\x00", empty_env).is_some(), "NUL in command refused")
+}
+
+test "parity(vault-elsewhere): locked claim_locked preserves runOn across approve and Secrets.carry, and cross-workspace request_locked persists runOn" {
+  let dir = "/tmp/f6_locked_runon_" + ulid(1700001006000L)
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = f6_setup_vault_db(db_path)
+
+  let seed_a = test_seed32(51)
+  let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (lock_state, _, dev_a, _) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  let now_sec = 4000L
+  let vault_id = "v_01ARZ3NDEKTSV4RRFFQ69G5FB1"
+  let item_id = "i_01ARZ3NDEKTSV4RRFFQ69G5FB1"
+
+  let vault_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("id", text(vault_id)), ("seq", base_codec::json_int(0)),
+    ("owner", text("alice")), ("name", text("Web")), ("members", strings(["alice"])),
+    ("epoch", base_codec::json_int(0)), ("keys", base_codec::json_arr([])), ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_VAULT)
+  let item_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("vault", text(vault_id)), ("id", text(item_id)),
+    ("version", base_codec::json_int(0)), ("epoch", base_codec::json_int(0)), ("ct", text("AA==")),
+    ("listing", base_codec::json_obj([("name", text("Tok")), ("kind", text("token")), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+    ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_ITEM)
+  let _ = f6_ok(db.run("INSERT INTO vaults(ws,id,body) VALUES('w',?1,?2)", [text(vault_id), text(base_codec::json_stringify(vault_doc))]), "ins vault")
+  let _ = f6_ok(db.run("INSERT INTO vault_items(ws,vault,id,body) VALUES('w',?1,?2,?3)", [text(vault_id), text(item_id), text(base_codec::json_stringify(item_doc))]), "ins item")
+  let _ = f6_ok(db.run("INSERT INTO sessions(key,ws,token,started_at) VALUES('s1','w','tok-s1',1000)", []), "ins session")
+  let cross_listing = base_codec::json_obj([
+    ("sourceWs", text("ws_src")), ("vault", text("v_src")), ("item", text("i_src")),
+    ("owner", text("alice@example.test")), ("vaultLasts", text("hour")),
+    ("listing", base_codec::json_obj([("name", text("Cross")), ("kind", text("token")), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+  ])
+  let _ = f6_ok(db.run("INSERT INTO vault_cross_listings(ws,session,item,body,at) VALUES('w','s1','i_src',?1,1000)", [text(base_codec::json_stringify(cross_listing))]), "ins cross")
+
+  let actor = f6_actor(db_path)
+  let caller = Caller::{ workspace: "w", token: "tok-s1" }
+  let q = UseRequest::{ id: "r_runon", item: item_id, mode: "env", hosts: [], reason: "remote", command: "pwd", timeout: ("idle", 3600) }
+  let box_pub = f6_ok(actor.request_locked(caller, "w", vault_id, q, now_sec, fn(_ : String, _ : String, _ : String) -> Bool { true }, run_on=Some(("st-orchard", "orchard"))), "request_locked with runOn")
+
+  let sec_payload = base_codec::json_stringify(base_codec::json_obj([
+    ("kind", text("token")), ("name", text("Tok")), ("fields", base_codec::json_obj([("value", text("sk_remote_only"))])),
+  ]))
+  let sealed = f6_ok(seal_to_box(box_pub, station_vault::TAG_GRANT + "\x00w\x00r_runon", sec_payload.to_bytes()), "seal grant")
+  let grant_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_runon")), ("vault", text(vault_id)),
+    ("item", text(item_id)), ("mode", text("env")), ("hosts", base_codec::json_arr([])), ("scope", text("hour")),
+    ("exp", base_codec::json_int64(now_sec + 3600L)), ("timeout", base_codec::json_obj([("kind", text("idle")), ("seconds", base_codec::json_int(3600))])),
+    ("secret", text(sealed)), ("at", base_codec::json_int64(now_sec)),
+  ]), station_vault::TAG_GRANT)
+  let _ = f6_ok(actor.approve_locked("w", "w", "alice", station_vault::lock_view_of(lock_state), grant_doc, now_sec), "approve_locked")
+
+  // 1) claim_locked MUST preserve run_on & run_on_name so remote grants NEVER fall back to local execution!
+  let claimed = f6_ok(actor.claim_locked(caller, "w", "r_runon", "env", now_sec), "claim_locked")
+  debug_assert(claimed.run_on == "st-orchard" && claimed.run_on_name == "orchard", "claim_locked preserved runOn")
+  debug_assert(claimed.secret_json.contains("sk_remote_only"), "claim_locked populated secret_json")
+
+  // 2) Secrets.carried() -> Secrets.carry() MUST also preserve runOn on the carried locked lease!
+  let carried = match actor.carried_json() { Some(j) => j; None => panic("expected carried") }
+  let actor2 = f6_actor(db_path)
+  actor2.carry_json(carried, fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } }, now_sec)
+  let claimed2 = f6_ok(actor2.claim_locked(caller, "w", "r_runon", "env", now_sec), "claim_locked after carry")
+  debug_assert(claimed2.run_on == "st-orchard" && claimed2.run_on_name == "orchard", "carried claim_locked preserved runOn")
+
+  // 3) Cross-workspace request_locked persists runOn in vault_requests.body!
+  let q_cross = UseRequest::{ id: "r_cross_runon", item: "i_src", mode: "env", hosts: [], reason: "remote cross", command: "pwd", timeout: ("idle", 3600) }
+  let _ = f6_ok(actor2.request_locked(caller, "w", "v_src", q_cross, now_sec, fn(_ : String, _ : String, _ : String) -> Bool { true }, cross=Some(("ws_src", "Other", "Personal")), cross_owner="alice@example.test", run_on=Some(("st-orchard", "orchard"))), "cross request_locked with runOn")
+  let crow = match f6_ok(db.first("SELECT body FROM vault_requests WHERE ws='w' AND id='r_cross_runon'", []), "read cross req") { Some(r) => r; None => panic("missing cross req") }
+  debug_assert(row_text(crow, "body").contains("\"runOn\":{\"id\":\"st-orchard\",\"name\":\"orchard\"}"), "cross request persisted runOn")
+  let _ = dev_a
+  db.close()
+}
+
+test "parity(vault-box-version-race): recover_legacy_signer strictly rejects empty, null, or non-string sourceWs on local legacy grants" {
+  let dir = "/tmp/f6_strict_srcws_" + ulid(1700001007000L)
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = f6_setup_vault_db(db_path)
+
+  let seed_a = test_seed32(52)
+  let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (lock_state, _, _, _) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  let now_sec = 3000L
+  let vault_id = "v_01ARZ3NDEKTSV4RRFFQ69G5FB2"
+  let item_id = "i_01ARZ3NDEKTSV4RRFFQ69G5FB2"
+  let vault_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("id", text(vault_id)), ("seq", base_codec::json_int(0)),
+    ("owner", text("alice")), ("name", text("Web")), ("members", strings(["alice"])),
+    ("epoch", base_codec::json_int(0)), ("keys", base_codec::json_arr([])), ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_VAULT)
+  let _ = f6_ok(db.run("INSERT INTO vaults(ws,id,body) VALUES('w',?1,?2)", [text(vault_id), text(base_codec::json_stringify(vault_doc))]), "ins vault")
+
+  let mk_bad = fn(id : String, src_val : base_codec::Json) -> base_codec::Json {
+    let g = f6_sign_ed25519(seed_a, base_codec::json_obj([
+      ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text(id)), ("vault", text(vault_id)),
+      ("item", text(item_id)), ("mode", text("env")), ("hosts", base_codec::json_arr([])), ("scope", text("hour")),
+      ("exp", base_codec::json_int64(now_sec + 3600L)), ("sourceWs", src_val),
+      ("secret", text("sealed")), ("at", base_codec::json_int64(now_sec)),
+    ]), station_vault::TAG_GRANT)
+    let req = base_codec::json_obj([
+      ("ws", text("w")), ("id", text(id)), ("vault", text(vault_id)), ("item", text(item_id)),
+      ("session", text("s1")), ("chat", text("c1")), ("mode", text("env")),
+      ("hosts", base_codec::json_arr([])), ("reason", text("x")), ("at", base_codec::json_int64(now_sec)),
+      ("box", text("")), ("status", text("granted")),
+    ])
+    let sec = base_codec::json_obj([("kind", text("token")), ("name", text("Tok")), ("fields", base_codec::json_obj([("value", text("sk"))]))])
+    base_codec::json_obj([("request", req), ("grant", g), ("secret", sec), ("uses", base_codec::json_int(0))])
+  }
+  let payload = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([
+      ("boxes", base_codec::json_arr([])),
+      ("held", base_codec::json_arr([
+        mk_bad("r_empty_src", text("")),
+        mk_bad("r_null_src", base_codec::json_null()),
+        mk_bad("r_num_src", base_codec::json_int(123)),
+      ])),
+    ])),
+    ("unsaved", base_codec::json_arr([])),
+  ])
+  let actor = f6_actor(db_path)
+  actor.carry_json(payload, fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } }, now_sec)
+  debug_assert(actor.held_for_session("s1", now_sec).length() == 0, "local legacy grants with empty/null/non-string sourceWs all dropped fail-closed")
+  db.close()
+}
+
+test "parity(vault-reboxed-bounded & vault-boxed-bounded): transient SQL error and late-written request never drop carried in-memory secrets or retry queue" {
+  let dir = "/tmp/f6_late_retry_" + ulid(1700001008000L)
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = f6_setup_vault_db(db_path)
+
+  let seed_a = test_seed32(53)
+  let box_priv = test_seed32(54)
+  let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (lock_state, _, dev_a, _) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  let box_pub = deep_x25519_pub(box_priv)
+  let cert = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("device", text(dev_a)),
+    ("box", text(box_pub)), ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_BOX)
+  let _ = f6_ok(db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?1,?2)", [text(dev_a), text(base_codec::json_stringify(cert))]), "ins box")
+  let lock_fn = fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } }
+
+  // 1) Late-write handover order: carry_json runs FIRST (even with previous_gone=true!) BEFORE request row is written,
+  //    THEN request row is written, THEN boxed_in_db / reconcile_carried_saves_in_db seals it!
+  let actor = f6_actor(db_path, previous_gone=true)
+  let late_carry = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([("boxes", base_codec::json_arr([])), ("held", base_codec::json_arr([]))])),
+    ("unsaved", base_codec::json_arr([
+      base_codec::json_arr([text("r_late"), base_codec::json_obj([("value", text("late-secret"))])]),
+    ])),
+  ])
+  actor.carry_json(late_carry, lock_fn, 1000L)
+  // Staged secret & retry queue MUST still be retained!
+  let staged_check = actor.unsaved.lock()
+  let still_staged = staged_check.contains(unsaved_key("", "r_late"))
+  actor.unsaved.unlock()
+  debug_assert(still_staged, "late-written unscoped carried save was NOT prematurely dropped")
+
+  // Now write the pending request row and seal via boxed_in_db!
+  let req_body = base_codec::json_obj([
+    ("ws", text("w")), ("id", text("r_late")), ("session", text("s")), ("vault", text("v")),
+    ("owner", text("alice@example.test")), ("at", base_codec::json_int64(10L)), ("item", text("i")), ("mode", text("env")),
+    ("status", text("pending")), ("box", text("")),
+    ("save", base_codec::json_obj([("kind", text("token")), ("name", text("late")), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+    ("sealed", base_codec::json_arr([])),
+  ])
+  let _ = f6_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r_late','s','pending',?1)", [text(base_codec::json_stringify(req_body))]), "ins r_late")
+  debug_assert(actor.boxed_in_db(db, lock_state, station_rules_bridge::base_to_form(cert)), "boxed_in_db sealed late-written save")
+  let late_row = match f6_ok(db.first("SELECT body FROM vault_requests WHERE ws='w' AND id='r_late'", []), "read r_late") { Some(r) => r; None => panic("r_late") }
+  let late_ct = match base_codec::json_get(deep_parse_json(row_text(late_row, "body"), "late"), "sealed") { Some(Arr(xs)) if xs.length() == 1 => field(xs[0], "secret"); _ => panic("expected sealed r_late") }
+  let late_plain = f6_ok(open_sealed_bytes(box_priv, "stillfail-vault-save/1\x00w\x00r_late", late_ct), "open r_late")
+  debug_assert(field(deep_parse_json(late_plain.to_string(), "late plain"), "value") == "late-secret", "late-written secret decrypted")
+
+  // 2) Transient SQL error during reconcile_carried_saves_in_db MUST preserve unsaved, carried_saves, and Pending box!
+  let actor2 = f6_actor(db_path, previous_gone=false)
+  let priv_b64 = base_codec::base64_encode(test_seed32(55))
+  let retry_req = base_codec::json_obj([
+    ("ws", text("w")), ("id", text("r_retry")), ("session", text("s")), ("vault", text("v")),
+    ("owner", text("alice@example.test")), ("at", base_codec::json_int64(10L)), ("item", text("i")), ("mode", text("env")),
+    ("status", text("pending")), ("box", text("")),
+    ("save", base_codec::json_obj([("kind", text("token")), ("name", text("retry")), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+    ("sealed", base_codec::json_arr([])),
+  ])
+  let _ = f6_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r_retry','s','pending',?1)", [text(base_codec::json_stringify(retry_req))]), "ins r_retry")
+  let retry_carry = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([
+      ("boxes", base_codec::json_arr([base_codec::json_arr([text("r_retry"), text(priv_b64), text("w"), base_codec::json_int64(9999L)])])),
+      ("held", base_codec::json_arr([])),
+    ])),
+    ("unsaved", base_codec::json_arr([
+      base_codec::json_arr([text("r_retry"), base_codec::json_obj([("value", text("retry-secret"))]), base_codec::json_arr([base_codec::json_obj([("ws", text("w")), ("owner", text("alice@example.test"))])])]),
+    ])),
+  ])
+  actor2.carry_json(retry_carry, lock_fn, 1000L)
+  actor2.mark_previous_gone()
+
+  // Inject transient SQL error via BEFORE UPDATE trigger on vault_requests and verify production
+  // automatic retry (`reconcile_carried_saves_with_retry`) preserves queue and succeeds once cleared!
+  let _ = f6_ok(db.exec("CREATE TRIGGER f6_transient_fail BEFORE UPDATE ON vault_requests BEGIN SELECT RAISE(ABORT, 'transient busy'); END;"), "add trigger")
+  let mut retry_callbacks = 0
+  let count_auto = actor2.reconcile_carried_saves_with_retry(db, lock_fn, fn(attempt : Int) -> Unit {
+    retry_callbacks += 1
+    let still_in_queue = actor2.handover.carried_saves.lock().contains("r_retry")
+    actor2.handover.carried_saves.unlock()
+    debug_assert(still_in_queue, "r_retry retained in carried_saves retry queue after SQL error")
+    let still_box = actor2.held.lock().contains(held_key("w", "r_retry"))
+    actor2.held.unlock()
+    debug_assert(still_box, "Pending box retained after transient SQL error")
+    if attempt == 1 {
+      let _ = f6_ok(db.exec("DROP TRIGGER f6_transient_fail;"), "drop trigger before retry")
+    }
+  })
+  debug_assert(retry_callbacks == 1 && count_auto == 1, "automatic retry reconciled r_retry on retry 1")
+  let queue_after = actor2.handover.carried_saves.lock().length()
+  actor2.handover.carried_saves.unlock()
+  debug_assert(queue_after == 0, "carried_saves queue drained after automatic retry")
+  db.close()
+}
+
+test "parity(vault-once-handover & vault-held-bounded): repeat carry_json preserves max(uses) on once grant and list_locked uses O(1) per-session index" {
+  let dir = "/tmp/f6_repeat_list_" + ulid(1700001009000L)
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = f6_setup_vault_db(db_path)
+
+  let seed_a = test_seed32(56)
+  let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let (lock_state, _, dev_a, key_a) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+  let now_sec = 4000L
+  let vault_id = "v_01ARZ3NDEKTSV4RRFFQ69G5FB3"
+  let item_id = "i_01ARZ3NDEKTSV4RRFFQ69G5FB3"
+  let vault_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("id", text(vault_id)), ("seq", base_codec::json_int(0)),
+    ("owner", text("alice")), ("name", text("Web")), ("members", strings(["alice"])),
+    ("epoch", base_codec::json_int(0)), ("keys", base_codec::json_arr([])), ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_VAULT)
+  let item_doc = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("vault", text(vault_id)), ("id", text(item_id)),
+    ("version", base_codec::json_int(0)), ("epoch", base_codec::json_int(0)), ("ct", text("AA==")),
+    ("listing", base_codec::json_obj([("name", text("Tok")), ("kind", text("token")), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+    ("at", base_codec::json_int64(1000L)),
+  ]), station_vault::TAG_ITEM)
+  let _ = f6_ok(db.run("INSERT INTO vaults(ws,id,body) VALUES('w',?1,?2)", [text(vault_id), text(base_codec::json_stringify(vault_doc))]), "ins vault")
+  let _ = f6_ok(db.run("INSERT INTO vault_items(ws,vault,id,body) VALUES('w',?1,?2,?3)", [text(vault_id), text(item_id), text(base_codec::json_stringify(item_doc))]), "ins item")
+  let _ = f6_ok(db.run("INSERT INTO sessions(key,ws,token,started_at,created_by) VALUES('s1','w','tok-s1',1000,'alice@example.test')", []), "ins s1")
+
+  let actor = f6_actor(db_path)
+  let lock_fn = fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } }
+  let once_carry = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([
+      ("boxes", base_codec::json_arr([])),
+      ("held", base_codec::json_arr([
+        base_codec::json_obj([
+          ("request", base_codec::json_obj([
+            ("ws", text("w")), ("id", text("r_once")), ("vault", text(vault_id)), ("item", text(item_id)),
+            ("session", text("s1")), ("chat", text("c1")), ("mode", text("env")), ("hosts", base_codec::json_arr([])),
+            ("reason", text("x")), ("at", base_codec::json_int64(now_sec)), ("box", text("")), ("status", text("granted")),
+          ])),
+          ("grant", base_codec::json_obj([
+            ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_once")), ("vault", text(vault_id)),
+            ("item", text(item_id)), ("mode", text("env")), ("hosts", base_codec::json_arr([])), ("scope", text("once")),
+            ("exp", base_codec::json_int64(now_sec + 3600L)), ("secret", text("")), ("at", base_codec::json_int64(now_sec)),
+          ])),
+          ("secret", base_codec::json_obj([("kind", text("token")), ("name", text("Tok")), ("fields", base_codec::json_obj([("value", text("sk_once"))]))])),
+          ("uses", base_codec::json_int(0)),
+          ("signer", base_codec::json_obj([("sub", text("alice")), ("device", text(dev_a)), ("signKey", text(key_a))])),
+        ]),
+      ])),
+    ])),
+    ("unsaved", base_codec::json_arr([])),
+  ])
+  actor.carry_json(once_carry, lock_fn, now_sec)
+  let caller = Caller::{ workspace: "w", token: "tok-s1" }
+
+  // 1) Top-level list_locked (secret_list) sees r_once via by_session index (even with 50 other sessions in actor.held)
+  for i in 0..<50 {
+    let ok_key = held_key("w", "other-" + i.to_string())
+    let other_lease = Lease::{
+      vault: vault_id, item: item_id, cross_ws: "", cross_owner: "", scope_name: "hour",
+      session: "other-sess-" + i.to_string(), mode: "env", hosts: empty_imm_strings(),
+      signer: "alice", device: dev_a, sign_key: key_a, filename: "", secret: "x", username: "",
+      once: false, idle_sec: 0L, run_on: "", run_on_name: "", at: 0L, exp: 0L,
+    }
+    actor.held.lock().set(ok_key, Held::Granted(other_lease, now_sec + 3600L, 0))
+    actor.held.unlock()
+    actor.index_held_grant(ok_key, "other-sess-" + i.to_string())
+  }
+  let listed_raw = f6_ok(list_locked(actor, caller, "w", "", now_sec, lock_state), "list_locked")
+  debug_assert(listed_raw.contains("\"grant\":\"r_once\"") && !listed_raw.contains("other-0"), "list_locked returns only s1's grant")
+
+  // 2) Spend once grant -> uses becomes 1; repeat carry_json with exact 6-field match MUST NOT reset uses,
+  //    mismatched carry MUST NOT overwrite or extend expiry, and carried_json() freezes further claims!
+  let _ = f6_ok(actor.claim_locked(caller, "w", "r_once", "env", now_sec), "first once claim succeeds")
+  actor.carry_json(once_carry, lock_fn, now_sec)
+  debug_assert(actor.claim_locked(caller, "w", "r_once", "env", now_sec).is_err(), "repeat carry_json preserved uses=1 and prevented double-spend")
+  let mismatched_carry = base_codec::json_obj([
+    ("keeper", base_codec::json_obj([
+      ("boxes", base_codec::json_arr([])),
+      ("held", base_codec::json_arr([
+        base_codec::json_obj([
+          ("request", base_codec::json_obj([
+            ("ws", text("w")), ("id", text("r_once")), ("vault", text(vault_id)), ("item", text(item_id)),
+            ("session", text("s1")), ("chat", text("c1")), ("mode", text("env")), ("hosts", base_codec::json_arr([])),
+            ("reason", text("x")), ("at", base_codec::json_int64(now_sec)), ("box", text("")), ("status", text("granted")),
+          ])),
+          ("grant", base_codec::json_obj([
+            ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_once")), ("vault", text(vault_id)),
+            ("item", text(item_id)), ("mode", text("env")), ("hosts", base_codec::json_arr([])), ("scope", text("hour")),
+            ("exp", base_codec::json_int64(now_sec + 99999L)), ("secret", text("")), ("at", base_codec::json_int64(now_sec + 1L)),
+          ])),
+          ("secret", base_codec::json_obj([("kind", text("token")), ("name", text("Tok")), ("fields", base_codec::json_obj([("value", text("sk_forged"))]))])),
+          ("uses", base_codec::json_int(0)),
+          ("signer", base_codec::json_obj([("sub", text("alice")), ("device", text(dev_a)), ("signKey", text(key_a))])),
+        ]),
+      ])),
+    ])),
+    ("unsaved", base_codec::json_arr([])),
+  ])
+  actor.carry_json(mismatched_carry, lock_fn, now_sec)
+  debug_assert(actor.claim_locked(caller, "w", "r_once", "env", now_sec).is_err(), "mismatched repeat carry_json never overwrote existing once grant")
+  let listed_after = f6_ok(list_locked(actor, caller, "w", "", now_sec, lock_state), "list_locked after spend")
+  debug_assert(!listed_after.contains("\"grant\":\"r_once\""), "spent once grant excluded from list_locked")
+
+  // 3) carried_json() atomically freezes further claim_locked AND approve_locked on the outgoing actor
+  let actor_out = f6_actor(db_path)
+  actor_out.carry_json(once_carry, lock_fn, now_sec)
+  let q_pending = UseRequest::{ id: "r_freeze_approve", item: item_id, mode: "env", hosts: [], reason: "freeze", command: "pwd", timeout: ("idle", 3600) }
+  let freeze_pub = f6_ok(actor_out.request_locked(caller, "w", vault_id, q_pending, now_sec, fn(_ : String, _ : String, _ : String) -> Bool { true }), "request_locked before freeze")
+  let exported = actor_out.carried_json()
+  debug_assert(exported.is_some(), "outgoing actor exported carried_json")
+  match actor_out.claim_locked(caller, "w", "r_once", "env", now_sec) {
+    Err(Refused(503, _)) => ()
+    _ => panic("claim_locked MUST fail with 503 after carried_json() freezes handover")
+  }
+  let sec_freeze = base_codec::json_stringify(base_codec::json_obj([
+    ("kind", text("token")), ("name", text("Tok")), ("fields", base_codec::json_obj([("value", text("sk_freeze"))])),
+  ]))
+  let sealed_freeze = f6_ok(seal_to_box(freeze_pub, station_vault::TAG_GRANT + "\x00w\x00r_freeze_approve", sec_freeze.to_bytes()), "seal freeze grant")
+  let grant_freeze = f6_sign_ed25519(seed_a, base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", text("w")), ("request", text("r_freeze_approve")), ("vault", text(vault_id)),
+    ("item", text(item_id)), ("mode", text("env")), ("hosts", base_codec::json_arr([])), ("scope", text("once")),
+    ("exp", base_codec::json_int64(now_sec + 3600L)), ("secret", text(sealed_freeze)), ("at", base_codec::json_int64(now_sec)),
+  ]), station_vault::TAG_GRANT)
+  match actor_out.approve_locked("w", "w", "alice", station_vault::lock_view_of(lock_state), grant_freeze, now_sec) {
+    Err(Refused(503, _)) => ()
+    _ => panic("approve_locked MUST fail with 503 after carried_json() freezes handover")
+  }
+  let freeze_row = match f6_ok(db.first("SELECT status FROM vault_requests WHERE ws='w' AND id='r_freeze_approve'", []), "read freeze req") {
+    Some(r) => r
+    None => panic("r_freeze_approve row missing")
+  }
+  debug_assert(row_text(freeze_row, "status") == "pending", "frozen approve_locked MUST leave vault_requests row pending")
+  db.close()
+}
+
+test "parity(vault-reboxed-bounded): unscoped late-written save in reconcile_carried_saves_in_db is O(1) vm_steps across 40/400 decided rows with zero SCAN" {
+  let measure = fn(decided_count : Int) -> Int {
+    let dir = "/tmp/f6_rebox_o1_" + decided_count.to_string() + "_" + ulid(1700001012000L)
+    let _ = station_sys::mkdir_p(dir)
+    let db_path = dir + "/stillfail.db"
+    let db = f6_setup_vault_db(db_path)
+    let seed_a = test_seed32(55)
+    let st_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let (lock_state, _, _, _) = test_make_signed_genesis("w", "alice", "alice@example.test", st_hex, seed_a)
+    for i in 0..<decided_count {
+      let id = "r_hist_" + i.to_string()
+      let body = base_codec::json_obj([
+        ("ws", text("w")), ("id", text(id)), ("session", text("s")), ("vault", text("v")),
+        ("owner", text("alice@example.test")), ("at", base_codec::json_int64(10L)), ("item", text("i")), ("mode", text("env")),
+        ("status", text("granted")), ("box", text("old")),
+        ("save", base_codec::json_obj([("kind", text("token")), ("name", text(id)), ("modes", strings(["env"])), ("hosts", base_codec::json_arr([]))])),
+        ("sealed", base_codec::json_arr([])),
+      ])
+      let _ = f6_ok(db.run("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w',?1,'s','granted',?2)", [text(id), text(base_codec::json_stringify(body))]), "ins hist")
+    }
+    let mut done = false
+    while !done { done = f6_ok(builders_vault::backfill_rebox(db, 64), "backfill rebox") }
+
+    let actor = f6_actor(db_path, previous_gone=true)
+    let lock_fn = fn(ws : String) -> Option[lock::LockState] { if ws == "w" { Some(lock_state) } else { None } }
+    let payload = base_codec::json_obj([
+      ("keeper", base_codec::json_obj([("boxes", base_codec::json_arr([])), ("held", base_codec::json_arr([]))])),
+      ("unsaved", base_codec::json_arr([
+        base_codec::json_arr([text("r_unwritten_late"), base_codec::json_obj([("value", text("sec-late"))])]),
+      ])),
+    ])
+    actor.carry_json(payload, lock_fn, 1000L)
+
+    let mut steps = 0
+    let mut saw_requests_scan = false
+    db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      steps += vm_steps
+      if sql.contains("vault_requests WHERE id=") { saw_requests_scan = true }
+    }))
+    let n = actor.reconcile_carried_saves_in_db(db, lock_fn)
+    db.set_query_observer(None)
+    debug_assert(n == 0, "unwritten late save not reconciled yet")
+    debug_assert(!saw_requests_scan, "zero unscoped vault_requests WHERE id= table scan")
+    let staged = actor.unsaved.lock()
+    let kept = staged.contains(unsaved_key("", "r_unwritten_late"))
+    actor.unsaved.unlock()
+    debug_assert(kept, "unwritten late save retained in memory")
+    db.close()
+    steps
+  }
+  let s40 = measure(40)
+  let s400 = measure(400)
+  debug_assert(s40 > 0 && s400 == s40, "O(1) constant vm_steps across 40 (" + s40.to_string() + ") vs 400 (" + s400.to_string() + ") decided rows")
+}

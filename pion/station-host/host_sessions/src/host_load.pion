@@ -23,16 +23,18 @@ fn running_load(db : sql_db::Db) -> Result[station_jobs::RunningCounts,sql_db::S
 
 fn configured_sandboxes(cfg : base_codec::Json) -> Array[station_drivers::Sandbox] {
   let boxes : Array[station_drivers::Sandbox] = []
+  let seen : Map[String, Bool] = Map::new()
   match prop(cfg,"sandboxes") {
     Arr(items) => { for item in items {
-      let name = field(item,"name").trim()
-      let gpu = field(item,"gpu")
-      let target = field(item,"target")
-      if name == "" { continue }
-      if field(item,"kind") == "colab" {
-        if ["G4","L4","T4","A100","H100"].contains(gpu) { boxes.push(station_drivers::Sandbox::{name:name,kind:station_drivers::SandboxKind::Colab(gpu)}) }
-      } else if target != "" {
-        boxes.push(station_drivers::Sandbox::{name:name,kind:station_drivers::SandboxKind::L4es(target,None,None)})
+      match parse_one_sandbox(item) {
+        Ok(s) => {
+          let lower = station_common::ascii_lower(s.name)
+          if seen.get(lower) != Some(true) {
+            seen.set(lower, true)
+            boxes.push(s)
+          }
+        }
+        Err(_) => ()
       }
     } }
     _ => ()
@@ -40,7 +42,7 @@ fn configured_sandboxes(cfg : base_codec::Json) -> Array[station_drivers::Sandbo
   boxes
 }
 
-fn usable_colab_profiles(w : World, data : String, cfg : base_codec::Json) -> Array[(base_codec::Json,String)] {
+fn usable_colab_profiles(data : String, cfg : base_codec::Json) -> Array[(base_codec::Json,String)] {
   let usable : Array[(base_codec::Json,String)] = []
   match prop(cfg,"profiles") {
     Arr(profiles) => { for p in profiles {
@@ -51,28 +53,43 @@ fn usable_colab_profiles(w : World, data : String, cfg : base_codec::Json) -> Ar
       let given = field(p,"home")
       let home = if given == "" { nodepath::join(sep,[data,"homes",id]) } else if nodepath::is_absolute(sep,given) { given } else { nodepath::join(sep,[data,given]) }
       let auth = nodepath::join(sep,[home,station_drivers::COLAB_AUTH_FILE])
-      if fs_exists(w,auth) { usable.push((p,auth)) }
+      if station_sys::stat_raw(auth).is_some() { usable.push((p,auth)) }
     } }
     _ => ()
   }
   usable
 }
 
-fn colab_advertisements(w : World, data : String, cfg : base_codec::Json, cloud : base_codec::Json) -> base_codec::Json {
-  let profiles = usable_colab_profiles(w,data,cfg)
+// A profile's allowance as last read, null where none is kept.
+fn quota_kept(db : sql_db::Db, id : String) -> base_codec::Json {
+  match db.first("SELECT quota_json FROM profile_status WHERE profile=?",[base_codec::json_str(id)]) {
+    Ok(Some(r)) => match base_codec::json_parse(text_column(r,"quota_json")) { Ok(q) => q; Err(_) => base_codec::json_null() }
+    _ => base_codec::json_null()
+  }
+}
+
+// `quota_of`: a profile's allowance as last read (`quota_kept`); nothing is asked of Google here.
+fn colab_advertisements(data : String, cfg : base_codec::Json, cloud : base_codec::Json, quota_of : (String) -> base_codec::Json) -> base_codec::Json {
+  let profiles = usable_colab_profiles(data,cfg)
   let configured = configured_sandboxes(cfg)
   let home = field(cloud,"workspace")
   let workspaces = [home]
   match prop(cloud,"joined") { Arr(items) => { for j in items { let ws = field(j,"workspace"); if ws != "" { workspaces.push(ws) } } }; _ => () }
   let all : Array[(String,base_codec::Json)] = []
   for ws in workspaces {
-    let mut count = 0
-    for item in profiles { if profile_serves_ws(item.0,optional(ws),optional(home)) { count += 1 } }
+    let quotas : Array[base_codec::Json] = []
+    for item in profiles { if profile_serves_ws(item.0,optional(ws),optional(home)) { quotas.push(quota_of(field(item.0,"id"))) } }
+    let count = quotas.length()
     if count == 0 { continue }
+    let units = colab_units_of(quotas)
     let ads : Array[base_codec::Json] = []
     for sandbox in station_drivers::effective_sandboxes(configured,count) {
       match sandbox.kind {
-        Colab(gpu) => ads.push(base_codec::json_obj([("name",base_codec::json_str(sandbox.name)),("kind",base_codec::json_str("colab")),("gpu",base_codec::json_str(gpu)),("accounts",base_codec::json_int(count))]))
+        Colab(gpu) => {
+          let ad = [("name",base_codec::json_str(sandbox.name)),("kind",base_codec::json_str("colab")),("gpu",base_codec::json_str(gpu)),("accounts",base_codec::json_int(count))]
+          if units is Obj(_) { ad.push(("computeUnits",units)) }
+          ads.push(base_codec::json_obj(ad))
+        }
         _ => ()
       }
     }
@@ -151,6 +168,7 @@ pub fn run_host_load(w : World, data : String, plane : host_mesh::PlaneInbox, st
       (Some(free),Some(total)) => disk_low = station_ops::next_disk_low_paused(disk_low,station_ops::disk_tier(free,total))
       _ => ()
     }
+    let read_at = plane.scheduling_read_at()
     let cfg = disk_json(w,data+"/config.json").unwrap_or(base_codec::json_null())
     let cloud = disk_json(w,data+"/mesh/cloud.json").unwrap_or(base_codec::json_null())
     let pressure = if sample.os == "linux" {
@@ -165,15 +183,22 @@ pub fn run_host_load(w : World, data : String, plane : host_mesh::PlaneInbox, st
       }
     }
     let accepts = prop(cfg,"acceptAutoChats") is Bool(true)
-    let boxes = colab_advertisements(w,data,cfg,cloud)
+    let boxes = colab_advertisements(data,cfg,cloud,fn(id : String) -> base_codec::Json { match db { Some(d) => quota_kept(d,id); None => base_codec::json_null() } })
+    let scheduling = host_upkeep::station_scheduling_of(cfg)
     let models = if plane.has_hub_connectors() {
       let statuses = match db { Some(d) => statuses_kept(d); None => Map::new() }
       connector_models(cfg, cloud, statuses)
     } else { base_codec::json_null() }
-    plane.set_host_description(info,disk_low,accepts,boxes,pressure,connector_models=models)
+    // (the machine as members read it, made here as GET /host makes it: the elastic VM's dom0 asked on this thread)
+    let host = sampled_host_json(w,stop,data,match sample.cpu_busy { Some(b) => Some(b.share); None => None })
+    plane.set_host_description(info,disk_low,accepts,boxes,pressure,connector_models=models,scheduling=scheduling,read_at=read_at,host=host)
     gpus = host_upkeep::probe_host_gpus(w,stop)
     match info { Obj(fields) => base_codec::json_obj_set(fields,"gpus",gpus); _ => () }
-    plane.set_host_description(info,disk_low,accepts,boxes,pressure,connector_models=models)
+    // (read again after the probe, which takes its time; one said meanwhile by PUT /scheduling/station is never said over,
+    // `read_at`)
+    let read_at = plane.scheduling_read_at()
+    let scheduling = host_upkeep::station_scheduling_of(disk_json(w,data+"/config.json").unwrap_or(base_codec::json_null()))
+    plane.set_host_description(info,disk_low,accepts,boxes,pressure,connector_models=models,scheduling=scheduling,read_at=read_at,host=host)
     // timer: sample changes to the local machine at the same cadence as the Node host.
     match poll.wait(w,sample_ms) { Ok(_) => (); Err(_) => break }
   }
@@ -204,6 +229,32 @@ fn Remoting::disk_low(self : Remoting) -> Bool {
   match self.plane { Some(p) => p.host_disk_low(); None => false }
 }
 
+fn merge_host_pressure(plane_pressure : Option[String], watch_pressure : Option[String]) -> Option[String] {
+  match watch_pressure {
+    Some("critical") => Some("critical")
+    Some("high") => match plane_pressure {
+      Some("critical") => Some("critical")
+      _ => Some("high")
+    }
+    Some("normal") => match plane_pressure {
+      Some("high") | Some("critical") => plane_pressure
+      _ => Some("normal")
+    }
+    _ => plane_pressure
+  }
+}
+
 fn Remoting::host_pressure(self : Remoting) -> Option[String] {
-  match self.plane { Some(p) => p.host_pressure(); None => None }
+  let base = match self.plane { Some(p) => p.host_pressure(); None => None }
+  merge_host_pressure(base, self.memory_watch_pressure)
+}
+
+fn Remoting::set_memory_pressure(self : Remoting, pressure : Option[String]) -> Unit {
+  self.memory_watch_pressure = pressure
+  match self.hosts {
+    Some(hosts) => {
+      let _ = hosts.jobs.memory_seen(self.host_pressure(), fn(_ : Result[base_codec::Json, String]) -> Unit { () })
+    }
+    None => ()
+  }
 }

@@ -188,7 +188,7 @@ export class ScreenPeripherals {
   #next = PERIPHERAL_FIRST;
   /// the microphone open: its stream, its context, the view and epoch it goes to (read as each packet goes)
   #mic: MicOpen | null = null;
-  #padsSent = new Map<number, { input: string; at: number }>();
+  #padsSent = new Map<number, { view: string; input: string; at: number }>();
   #padLoop = 0;
   #keysLocked = false;
   #locked: string | null = null;
@@ -381,15 +381,16 @@ export class ScreenPeripherals {
       there.add(p.index);
       const input = padInput(p);
       const was = this.#padsSent.get(p.index);
-      if (padDue(input, was, at)) {
-        this.#padsSent.set(p.index, { input: JSON.stringify(input), at });
+      if (was && was.view !== view) this.#call("screen.input", { view: was.view, input: padGone(p.index) });
+      if (padDue(input, was?.view === view ? was : undefined, at)) {
+        this.#padsSent.set(p.index, { view, input: JSON.stringify(input), at });
         this.#call("screen.input", { view, input });
       }
     }
-    for (const index of [...this.#padsSent.keys()]) {
+    for (const [index, sent] of this.#padsSent) {
       if (!there.has(index)) {
         this.#padsSent.delete(index);
-        this.#call("screen.input", { view, input: padGone(index) });
+        this.#call("screen.input", { view: sent.view, input: padGone(index) });
       }
     }
     return pads.length > 0;
@@ -399,8 +400,7 @@ export class ScreenPeripherals {
     if (this.#padLoop !== 0) cancelAnimationFrame(this.#padLoop);
     this.#padLoop = 0;
     // (to the view they drove, gone or not: the core lets a call to a view gone be)
-    const view = this.views.last ?? null;
-    for (const index of this.#padsSent.keys()) if (view !== null) this.#call("screen.input", { view, input: padGone(index) });
+    for (const [index, sent] of this.#padsSent) this.#call("screen.input", { view: sent.view, input: padGone(index) });
     this.#padsSent.clear();
   }
 

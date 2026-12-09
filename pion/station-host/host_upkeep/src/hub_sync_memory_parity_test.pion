@@ -1,0 +1,296 @@
+// End-to-end parity tests closing `station/test/hub-sync.test.ts:96-175`:
+// Drives TWO real `host_mesh::HubPlaneDriver` (`Plane`) instances + an in-process Hub wire-frame router
+// connected to real `Memory` (`look_all_on`, `hub_changed_on`, `heard_on`, `watch_hub_memory`, `watch_rosters_latch`),
+// covering BOTH critical arrival orders:
+//   1) `state.put.err(cas_mismatch, currentSeq, currentValue)` arriving BEFORE the winner's `state.event`
+//   2) Startup `Welcome` triggering `look_all_on` BEFORE `state.sync.ok` arrives
+// Verifies 3-way merge converges without losing either side's edits and with 0 `MEMORY_RETRY_MS` backoff.
+
+import "base_codec"
+import "host_mesh"
+
+struct MockHubEntry {
+  seq : Int64
+  from : String
+  value : base_codec::Json
+}
+
+fn hs_str(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) { Some(Str(s)) => s; _ => "" }
+}
+
+fn hs_i64(j : base_codec::Json, key : String) -> Int64 {
+  match base_codec::json_get(j, key) { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+}
+
+fn hs_run_e2e_scenario(name : String, welcome_before_sync : Bool) -> Unit {
+  let ws = "01HZZZZZZZZZZZZZZZZZZZZZZZ"
+  let id_a = mp_hex("a", 64)
+  let id_b = mp_hex("b", 64)
+  let hub_peer = host_mesh::hub_peer_id()
+  let peers = [(id_a, "ccvm"), (id_b, "Studio")]
+
+  let w = MemWorld::open(name)
+  let a = w.add(id_a, "ccvm", ws, peers)
+  let b = w.add(id_b, "Studio", ws, peers)
+  mw_put(a.home, "MEMORY.md", "# 全局记忆\n\n- /tmp 各会话共用。\n- ccvm 盘小，不编译。\n")
+  mw_put(b.home, "MEMORY.md", "# 全局记忆\n\n- /tmp 各会话共用。\n- UI 改动先出图。\n")
+
+  // Two REAL host_mesh Planes wired to each station's real data/mesh/cloud.json.
+  let plane_a = host_mesh::HubPlaneDriver::new(id_a, ws, a.data)
+  let plane_b = host_mesh::HubPlaneDriver::new(id_b, ws, b.data)
+  let inbox_a = plane_a.inbox()
+  let inbox_b = plane_b.inbox()
+  let answers_a = host_mesh::ReplyQueue::new(32)
+  let answers_b = host_mesh::ReplyQueue::new(32)
+  let roster_a = host_mesh::RosterLatch::new()
+  let roster_b = host_mesh::RosterLatch::new()
+  let hub_mem_a = host_mesh::HubMemoryLatch::new()
+  let hub_mem_b = host_mesh::HubMemoryLatch::new()
+  let _ = inbox_a.watch_rosters_latch(roster_a)
+  let _ = inbox_b.watch_rosters_latch(roster_b)
+  inbox_a.watch_hub_memory(hub_mem_a)
+  inbox_b.watch_hub_memory(hub_mem_b)
+  let _ = plane_a.step_inbox(1000L, 1000L)
+  let _ = plane_b.step_inbox(1000L, 1000L)
+
+  let asked_a : Array[String] = []
+  let asked_b : Array[String] = []
+  let send_a = fn(rws : String, rpeer : String, tok : Int64, req : base_codec::Json) -> Unit {
+    asked_a.push(rpeer + ":" + hs_str(req, "method"))
+    let _ = inbox_a.ask_to(Some(rws), rpeer, req, None, host_mesh::Reply::{ queue: answers_a, token: tok, wake: 0L })
+  }
+  let send_b = fn(rws : String, rpeer : String, tok : Int64, req : base_codec::Json) -> Unit {
+    asked_b.push(rpeer + ":" + hs_str(req, "method"))
+    let _ = inbox_b.ask_to(Some(rws), rpeer, req, None, host_mesh::Reply::{ queue: answers_b, token: tok, wake: 0L })
+  }
+  let look_a = fn() -> Unit { a.mem.look_all_on(1000000L, a.levels, inbox_a, send_a) }
+  let look_b = fn() -> Unit { b.mem.look_all_on(1000000L, b.levels, inbox_b, send_b) }
+
+  // In-process MockHub wire-frame state store (only speaks state.sync / state.put / state.event).
+  let hub_state : Map[String, MockHubEntry] = Map::new()
+  let mut head_seq = 0L
+  let mut cas_errs = 0
+  let mut delayed_sync_b : Option[base_codec::Json] = None
+  let held_puts : Array[(String, base_codec::Json)] = []
+  let mut held_seen = 0
+  let pending_events : Array[(String, base_codec::Json)] = []
+  let mut now = 2000L
+
+  let process_hub_frame = fn(who : String, frame : base_codec::Json) -> Unit {
+    let ftype = hs_str(frame, "type")
+    let sender_plane = if who == "a" { plane_a } else { plane_b }
+    let other_who = if who == "a" { "b" } else { "a" }
+    let sender_id = if who == "a" { id_a } else { id_b }
+    if ftype == "state.sync" {
+      let items : Array[base_codec::Json] = []
+      for k in hub_state.keys() {
+        let e = hub_state[k]
+        items.push(base_codec::json_obj([
+          ("kind", base_codec::json_str("memory")),
+          ("key", base_codec::json_str(k)),
+          ("seq", base_codec::json_int64(e.seq)),
+          ("from", base_codec::json_str(e.from)),
+          ("value", e.value),
+        ]))
+      }
+      let ok = base_codec::json_obj([
+        ("type", base_codec::json_str("state.sync.ok")),
+        ("id", base_codec::json_str(hs_str(frame, "id"))),
+        ("workspace", base_codec::json_str(ws)),
+        ("items", base_codec::json_arr(items)),
+        ("headSeq", base_codec::json_int64(head_seq)),
+      ])
+      if welcome_before_sync && who == "b" && delayed_sync_b.is_none() {
+        // Hold B's state.sync.ok until AFTER B's Welcome-triggered memory.put hits cas_mismatch!
+        delayed_sync_b = Some(ok)
+      } else {
+        sender_plane.deliver_frame(ok, now, 1000L)
+      }
+      return
+    }
+    if ftype == "state.put" {
+      let kind = hs_str(frame, "kind")
+      let key = hs_str(frame, "key")
+      let id = hs_str(frame, "id")
+      let value = base_codec::json_get(frame, "value").unwrap_or(base_codec::json_null())
+      if kind != "memory" {
+        head_seq += 1L
+        sender_plane.deliver_frame(base_codec::json_obj([
+          ("type", base_codec::json_str("state.put.ok")),
+          ("id", base_codec::json_str(id)),
+          ("seq", base_codec::json_int64(head_seq)),
+        ]), now, 1000L)
+        return
+      }
+      let expected = match base_codec::json_get(frame, "expectedSeq") { Some(Num(n, _)) => Some(n.to_int64()); _ => None }
+      let cur_seq = match hub_state.get(key) { Some(e) => e.seq; None => 0L }
+      let cur_val = match hub_state.get(key) { Some(e) => e.value; None => base_codec::json_null() }
+      match expected {
+        Some(exp) if exp != cur_seq => {
+          cas_errs += 1
+          sender_plane.deliver_frame(base_codec::json_obj([
+            ("type", base_codec::json_str("state.put.err")),
+            ("id", base_codec::json_str(id)),
+            ("code", base_codec::json_str("cas_mismatch")),
+            ("error", base_codec::json_str("conflict")),
+            ("currentSeq", base_codec::json_int64(cur_seq)),
+            ("currentValue", cur_val),
+          ]), now, 1000L)
+          return
+        }
+        _ => ()
+      }
+      head_seq += 1L
+      hub_state.set(key, MockHubEntry::{ seq: head_seq, from: sender_id, value })
+      sender_plane.deliver_frame(base_codec::json_obj([
+        ("type", base_codec::json_str("state.put.ok")),
+        ("id", base_codec::json_str(id)),
+        ("seq", base_codec::json_int64(head_seq)),
+      ]), now, 1000L)
+      // Queue state.event AFTER put replies so cas_mismatch arrives BEFORE winner's state.event!
+      pending_events.push((other_who, base_codec::json_obj([
+        ("type", base_codec::json_str("state.event")),
+        ("workspace", base_codec::json_str(ws)),
+        ("kind", base_codec::json_str("memory")),
+        ("key", base_codec::json_str(key)),
+        ("seq", base_codec::json_int64(head_seq)),
+        ("from", base_codec::json_str(sender_id)),
+        ("value", value),
+      ])))
+    }
+  }
+
+  let drain_actor_events = fn() -> Bool {
+    let mut moved = false
+    if roster_a.wait_timeout(0L) { moved = true; look_a() }
+    if roster_b.wait_timeout(0L) { moved = true; look_b() }
+    for changed_ws in hub_mem_a.wait_timeout(0L) {
+      moved = true
+      a.mem.hub_changed_on(a.levels, changed_ws)
+      look_a()
+    }
+    for changed_ws in hub_mem_b.wait_timeout(0L) {
+      moved = true
+      b.mem.hub_changed_on(b.levels, changed_ws)
+      look_b()
+    }
+    if plane_a.step_inbox(now, 1000L) > 0 { moved = true }
+    if plane_b.step_inbox(now, 1000L) > 0 { moved = true }
+    while true {
+      match answers_a.recv_timeout(0L) {
+        Ok(Some(r)) => {
+          moved = true
+          let res : Result[base_codec::Json, String] = match r.result { Ok(pa) => Ok(pa.json()); Err(e) => Err(e) }
+          a.mem.heard_on(a.levels, r.token, res, false, send_a, look_a)
+        }
+        _ => break
+      }
+    }
+    while true {
+      match answers_b.recv_timeout(0L) {
+        Ok(Some(r)) => {
+          moved = true
+          let res : Result[base_codec::Json, String] = match r.result { Ok(pa) => Ok(pa.json()); Err(e) => Err(e) }
+          b.mem.heard_on(b.levels, r.token, res, false, send_b, look_b)
+        }
+        _ => break
+      }
+    }
+    moved
+  }
+
+  if welcome_before_sync {
+    // Scenario 2: A welcomes & syncs MEMORY.md to Hub first (seq=1), THEN B welcomes and races before state.sync.ok!
+    plane_a.welcome(now, 1000L)
+    for _ in 0..<40 {
+      now += 1L
+      let _ = drain_actor_events()
+      for f in plane_a.drain_outbox() { process_hub_frame("a", f) }
+    }
+    pending_events.clear()
+    debug_assert(hub_state.contains("MEMORY.md"), "A synced MEMORY.md to Hub before B welcomed")
+    // Now B welcomes; its state.sync.ok is held back while RosterLatch immediately fires look_all_on!
+    plane_b.welcome(now, 1000L)
+  } else {
+    // Scenario 1: Both A and B welcome concurrently; hold both initial memory state.puts so they collide!
+    plane_a.welcome(now, 1000L)
+    plane_b.welcome(now, 1000L)
+  }
+
+  for _ in 0..<200 {
+    now += 1L
+    let mut progress = drain_actor_events()
+    let out_a = plane_a.drain_outbox()
+    let out_b = plane_b.drain_outbox()
+    for f in out_a {
+      progress = true
+      if !welcome_before_sync && hs_str(f, "type") == "state.put" && hs_str(f, "kind") == "memory" && held_seen < 2 {
+        held_seen += 1
+        held_puts.push(("a", f))
+      } else {
+        process_hub_frame("a", f)
+      }
+    }
+    for f in out_b {
+      progress = true
+      if !welcome_before_sync && hs_str(f, "type") == "state.put" && hs_str(f, "kind") == "memory" && held_seen < 2 {
+        held_seen += 1
+        held_puts.push(("b", f))
+      } else {
+        process_hub_frame("b", f)
+      }
+    }
+    if held_puts.length() == 2 {
+      progress = true
+      // A wins seq=1, then B immediately gets cas_mismatch(currentSeq=1, currentValue=A) BEFORE state.event!
+      let p0 = held_puts[0]
+      let p1 = held_puts[1]
+      held_puts.clear()
+      process_hub_frame(p0.0, p0.1)
+      process_hub_frame(p1.0, p1.1)
+    }
+    if welcome_before_sync && cas_errs > 0 {
+      match delayed_sync_b {
+        Some(sync_ok) => {
+          progress = true
+          delayed_sync_b = None
+          plane_b.deliver_frame(sync_ok, now, 1000L)
+        }
+        None => ()
+      }
+    }
+    if !progress && pending_events.length() > 0 {
+      progress = true
+      let evs : Array[(String, base_codec::Json)] = []
+      for ev in pending_events { evs.push(ev) }
+      pending_events.clear()
+      for ev in evs {
+        if ev.0 == "a" { plane_a.deliver_frame(ev.1, now, 1000L) }
+        else { plane_b.deliver_frame(ev.1, now, 1000L) }
+      }
+    }
+    // Verify NO retry backoff was ever scheduled on either station!
+    debug_assert(a.levels.retries.length() == 0 && b.levels.retries.length() == 0, name + ": no MEMORY_RETRY_MS backoff scheduled")
+    if !progress { break }
+  }
+
+  let merged_a = mw_read(a.home, "MEMORY.md").unwrap_or("")
+  let merged_b = mw_read(b.home, "MEMORY.md").unwrap_or("")
+  debug_assert(merged_a == merged_b, name + ": both stations converged identically:\nA=" + merged_a + "\nB=" + merged_b)
+  debug_assert(merged_a.contains("- /tmp 各会话共用。"), name + ": shared line kept")
+  debug_assert(merged_a.contains("ccvm 盘小，不编译。"), name + ": A line kept (no overwrite)")
+  debug_assert(merged_a.contains("UI 改动先出图。"), name + ": B line kept (no overwrite)")
+  debug_assert(merged_a.split("全局记忆").length() == 2, name + ": heading appears exactly once")
+  debug_assert(cas_errs == 1, name + ": exactly one station lost CAS once, got " + cas_errs.to_string())
+  debug_assert(asked_a.length() > 0 && asked_b.length() > 0, name + ": both stations queried HUB_PEER")
+  for entry in asked_a { debug_assert(entry.starts_with(hub_peer + ":"), name + ": A asked hub alone: " + entry) }
+  for entry in asked_b { debug_assert(entry.starts_with(hub_peer + ":"), name + ": B asked hub alone: " + entry) }
+  debug_assert(hub_state.contains("MEMORY.md"), name + ": hub kept MEMORY.md")
+  w.close()
+}
+
+test "parity(hub-sync): real dual-Plane + MemorySync E2E converges on cas_mismatch before state.event and Welcome before state.sync.ok" {
+  hs_run_e2e_scenario("hub-sync-e2e-err-before-event", false)
+  hs_run_e2e_scenario("hub-sync-e2e-welcome-before-sync", true)
+}

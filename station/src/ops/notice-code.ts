@@ -2,12 +2,14 @@
 // what one is and when a client takes it): what a `Said` is made of, what a notice keeps in `entries.notice`, what the
 // program asking for words is given back. Its text here is `render` of it, so the two never say different things.
 import enStation from "../../../client/i18n/catalog/en/station.json" with { type: "json" };
+import enRefused from "../../../client/i18n/catalog/en/station.refused.json" with { type: "json" };
 import type { NoticeArg, NoticeCode } from "../../../client/i18n/notice-code.ts";
 import { type Lang, Said, stationLang, tr } from "./i18n.ts";
 
 export type { NoticeArg, NoticeCode };
 
-const EN = enStation as Record<string, string | Record<string, string>>;
+/// (with what a request is refused, station.refused.json: a refusal's code is one too)
+const EN = { ...enStation, ...enRefused } as Record<string, string | Record<string, string>>;
 const placeholders = new Map<string, string[]>();
 
 /// The `{names}` the en words of `key` take, in their order (a plural's every form), each once.
@@ -127,4 +129,38 @@ function validArg(v: unknown, depth: number): boolean {
     return Object.keys(v).length === 1 && Array.isArray(list) && list.length <= MAX_LIST && list.every((s) => typeof s === "string" && s.length <= MAX_TEXT);
   }
   return validCode(v, depth);
+}
+
+/// A refusal that may carry a code (`errorCode`, sent beside its text): every refusal class that can reach a device
+/// extends it (api/request.ts `Refused`, a part's own), so one answer builder (api/request.ts `thrownAnswer`) finds its
+/// code. Its message is always text (what the refusal said before codes); `errorCode` is what a new client says instead.
+export class CodedRefusal extends Error {
+  readonly errorCode: NoticeCode | undefined;
+  constructor(message: string, opts: { errorCode?: NoticeCode } = {}) {
+    super(message);
+    this.errorCode = opts.errorCode;
+  }
+}
+
+/// The code a thrown error is said with, when it has one a client takes (`validCode`): a `Said`'s (when it has one), or
+/// any error's `errorCode` (a `CodedRefusal`'s). None otherwise: there is no generic code to fall back on.
+export function errorCodeOf(error: unknown): NoticeCode | undefined {
+  const c = error instanceof Said ? (error.code ?? undefined) : error !== null && typeof error === "object" ? (error as { errorCode?: unknown }).errorCode : undefined;
+  return c !== undefined && validCode(c) ? c : undefined;
+}
+
+/// The generic refusal of an answer's status, for a refusal no person causes with a current app (a protocol's or the
+/// station's own failure): its words stay the telemetry cause. `route`: a 404 that found no route. A 401, 403 or 501
+/// has no code (no site makes a generic one; who is refused has the words of its own site).
+export function genericCode(status: number, route?: { method: string; path: string }): NoticeCode | undefined {
+  if (route !== undefined && status === 404) return code("station.refused.noRoute", { method: route.method, path: route.path });
+  if (status < 400 || status === 401 || status === 403 || status === 501) return undefined;
+  const name =
+    status === 404 || status === 410 ? "notFound"
+    : status === 409 || status === 412 ? "conflict"
+    : status === 413 ? "tooLarge"
+    : status === 408 || status === 429 || status === 503 ? "busy"
+    : status >= 500 ? "failed"
+    : "badRequest";
+  return code(`station.refused.${name}`, { status });
 }

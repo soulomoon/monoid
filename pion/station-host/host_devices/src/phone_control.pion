@@ -3,6 +3,7 @@ import "base_codec"
 import "grant_proto"
 import "host_runtime"
 import "net"
+import "station_ops"
 
 pub let GRANT_REFUSED_CODE : String = "adb_grant_refused"
 
@@ -18,6 +19,44 @@ pub struct ReverseTunnelHandoff {
 pub struct PhoneControlReply {
   pub status : Int
   pub body : String
+}
+
+fn sanitize_phone_text(raw : String, max_chars : Int) -> String {
+  if max_chars <= 0 || raw.length() == 0 { return "" }
+  let b = raw.to_bytes()
+  let n = b.length()
+  let sb = StringBuilder()
+  let mut i = 0
+  let mut count = 0
+  while i < n && count < max_chars {
+    let b0 = b[i].to_int() & 255
+    if b0 < 0x80 {
+      if b0 >= 0x20 && b0 != 0x7f {
+        sb.write_string(raw.slice(i, i + 1))
+        count = count + 1
+      }
+      i = i + 1
+    } else if (b0 & 0xe0) == 0xc0 && i + 1 < n {
+      let b1 = b[i + 1].to_int() & 255
+      let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+      if cp < 0x80 || cp > 0x9f {
+        sb.write_string(raw.slice(i, i + 2))
+        count = count + 1
+      }
+      i = i + 2
+    } else if (b0 & 0xf0) == 0xe0 && i + 2 < n {
+      sb.write_string(raw.slice(i, i + 3))
+      count = count + 1
+      i = i + 3
+    } else if (b0 & 0xf8) == 0xf0 && i + 3 < n {
+      sb.write_string(raw.slice(i, i + 4))
+      count = count + 1
+      i = i + 4
+    } else {
+      i = i + 1
+    }
+  }
+  sb.to_string()
 }
 
 pub fn is_valid_android_package(name : String) -> Bool {
@@ -204,9 +243,10 @@ pub fn DevicesService::handle_phone_control(
   if host_runtime::cancelled(cancel) {
     return PhoneControlReply::{ status: 499, body: phone_msg_json("cancelled") }
   }
+  let lang = phone_lang_of_head_json(head_json)
   let head = match base_codec::json_parse(head_json) {
     Ok(v) => v
-    Err(_) => return PhoneControlReply::{ status: 400, body: phone_msg_json("invalid adb ask") }
+    Err(_) => return PhoneControlReply::{ status: 400, body: phone_msg_json(phone_tr(lang, self.product, "station.adb.unknownAsk")) }
   }
   let ask = match base_codec::json_get(head, "adb") {
     Some(Obj(fs)) => base_codec::json_obj(fs)
@@ -223,135 +263,18 @@ pub fn DevicesService::handle_phone_control(
     let typed = match base_codec::json_get(ask, "code") { Some(Str(s)) => s; _ => "" }
     let code = filter_digits(typed)
     if code.length() != 6 {
-      return PhoneControlReply::{ status: 422, body: phone_msg_json("pairing code must be 6 digits") }
+      return PhoneControlReply::{ status: 422, body: phone_msg_json(phone_tr(lang, self.product, "station.adb.codeDigits")) }
     }
-    return self.run_phone_pair_op(w, phone_key, workspace, code, cancel)
+    return self.run_phone_pair_op(w, phone_key, workspace, code, lang, cancel)
   }
   if op == "grant" {
-    return self.run_phone_grant_op(w, phone_key, workspace, cancel)
+    return self.run_phone_grant_op(w, phone_key, workspace, lang, cancel)
   }
   let reply : Channel[PhoneControlReply] = Channel::new(1)
   if !self.mailbox.send(DeviceCommand::PhoneControlOp(phone_key, owner_email, workspace, head_json, reply)) {
     return PhoneControlReply::{ status: 503, body: phone_msg_json("devices actor stopped") }
   }
   reply.recv().unwrap_or(PhoneControlReply::{ status: 503, body: phone_msg_json("devices actor stopped") })
-}
-
-fn handle_share_phone_reverse(
-  w : World,
-  s : Scope,
-  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
-  actor_token : host_runtime::CancelToken,
-  phones : Map[String, ActivePhone],
-  retired_phones : Map[Int64, ActivePhone],
-  offer_id : Int64,
-  conn_fd : Int,
-  phone_key : String,
-  owner_email : String,
-  owner_name : String,
-  workspace : String,
-  handoff_ch : Channel[ReverseTunnelHandoff],
-  reply : Channel[Result[SharePhoneResult, String]],
-) -> Unit {
-  let parsed = match read_ndjson_line(w, conn_fd, actor_token, 16384, 5000) {
-    Ok(pair) => pair
-    Err(e) => {
-      tcp_close(w, conn_fd)
-      handoff_ch.close()
-      let _ = reply.send(Err(e))
-      return
-    }
-  }
-  let (head_line, saw_fin) = parsed
-  let ask = match parse_adb_share_head(head_line) {
-    Ok(a) => a
-    Err(e) => {
-      tcp_close(w, conn_fd)
-      handoff_ch.close()
-      let _ = reply.send(Err("invalid adb ask: " + e))
-      return
-    }
-  }
-  let is_share = match ask.op {
-    adb_proto::AdbOp::Share => true
-    _ => false
-  }
-  match phones.get(phone_key) {
-    Some(old) => {
-      old.alive.store(0)
-      host_runtime::cancel(old.token)
-      old.state_wake.stop()
-      match old.reverse_handoff { Some(ch) => ch.close(); None => () }
-      retired_phones.set(old.offer_id, old)
-    }
-    None => ()
-  }
-  let opened_wake : Result[host_runtime::Mailbox[Int], String] = host_runtime::Mailbox::new(64)
-  let state_wake = match opened_wake {
-    Ok(b) => b
-    Err(e) => {
-      tcp_close(w, conn_fd)
-      handoff_ch.close()
-      let _ = reply.send(Err(e))
-      return
-    }
-  }
-  let state_queue : Mutex[Array[String]] = Mutex::new([])
-  let tunnel_tokens : Mutex[Array[(String, String, host_runtime::CancelToken)]] = Mutex::new([])
-  let share_token = host_runtime::CancelToken::new()
-  let alive = AtomicInt::new(1)
-  // P0: NEVER fabricate "connected" or "reverse:..." when adbd is off or connect port is absent!
-  let adbd_ready = ask.adbd != Some(false) && ask.connect.is_some()
-  let initial_state = if adbd_ready {
-    adb_proto::AdbStateEvent::{ serial: "", adb: "connecting", message: "", screens: None }
-  } else {
-    adb_proto::AdbStateEvent::{ serial: "", adb: "off", message: "wireless debugging is off on the phone", screens: None }
-  }
-  let initial_json = initial_state.to_json()
-  let entry = ActivePhone::{
-    key: phone_key,
-    offer_id: offer_id,
-    workspace: workspace,
-    owner_email: owner_email,
-    owner_name: owner_name,
-    device_name: ask.device.unwrap_or("android"),
-    android: ask.android.unwrap_or(""),
-    package_name: ask.package_name.unwrap_or(""),
-    pair_open: ask.pair.unwrap_or(false),
-    serial: "",
-    listen_port: 0,
-    transport_host: "",
-    transport_port: 0,
-    reverse_handoff: Some(handoff_ch),
-    state: initial_state,
-    state_wake: state_wake,
-    state_queue: state_queue,
-    token: share_token,
-    alive: alive,
-    tunnel_tokens: tunnel_tokens,
-  }
-  phones.set(phone_key, entry)
-  let spawn_init_json = own_str(initial_json)
-  let spawn_key = own_str(phone_key)
-  let online_ch : Channel[Bool] = Channel::new(1)
-  spawn(s, fn() -> Unit {
-    run_phone_share_connection(w, conn_fd, is_share, saw_fin, spawn_init_json, state_wake, state_queue, share_token, online_ch, alive, actor_mailbox, spawn_key, offer_id)
-  })
-  if online_ch.recv() == Some(true) {
-    if adbd_ready {
-      let probe_key = own_str(phone_key)
-      let probe_ws = own_str(workspace)
-      spawn(s, fn() -> Unit {
-        run_phone_connect_probe_sync(actor_mailbox, w, probe_key, probe_ws, share_token)
-      })
-    }
-    let _ = reply.send(Ok(SharePhoneResult::{ serial: "", offer_id: offer_id }))
-  } else {
-    handoff_ch.close()
-    retired_phones.set(offer_id, entry)
-    let _ = phones.remove(phone_key)
-    let _ = reply.send(Err("phone share closed before coming online"))
-  }
 }
 
 fn handle_open_phone_reverse_tunnel(
@@ -474,16 +397,21 @@ fn handle_phone_control_op(
   doors : Map[String, ActiveDoor],
   phones : Map[String, ActivePhone],
   event_subs : Array[DeviceEventsQueue],
+  product : station_ops::Product,
   now_ms : Int64,
   now_secs : Int64,
   owner_email : String,
   workspace : String,
   head_json : String,
   reply : Channel[PhoneControlReply],
+  phone_displays : Option[PhoneDisplays] = None,
+  grant_servers : Option[GrantServers] = None,
+  on_granted : () -> Unit = fn() -> Unit { () },
 ) -> Unit {
+  let lang = phone_lang_of_head_json(head_json)
   let head = match base_codec::json_parse(head_json) {
     Ok(v) => v
-    Err(_) => { let _ = reply.send(PhoneControlReply::{ status: 400, body: phone_msg_json("invalid adb ask") }); return }
+    Err(_) => { let _ = reply.send(PhoneControlReply::{ status: 400, body: phone_msg_json(phone_tr(lang, product, "station.adb.unknownAsk")) }); return }
   }
   let ask = match base_codec::json_get(head, "adb") {
     Some(Obj(fs)) => base_codec::json_obj(fs)
@@ -532,7 +460,7 @@ fn handle_phone_control_op(
               match store.get_phone_request(req_id) {
                 Ok(Some(g)) => {
                   if ascii_lower(g.owner) == email_lc && store.session_workspace(g.session) == Ok(Some(workspace)) {
-                    cut_phone_grant_tunnels(doors, phones, req_id, email_lc, workspace)
+                    let _ = revoke_grant_teardown(phone_displays, grant_servers, doors, phones, req_id, email_lc, workspace)
                   }
                 }
                 _ => ()
@@ -617,7 +545,7 @@ fn handle_phone_control_op(
           _ => ()
         }
         let _ = store.replay_card_outcomes(now_ms)
-        cut_phone_grant_tunnels(doors, phones, id, email_lc, workspace)
+        let _ = revoke_grant_teardown(phone_displays, grant_servers, doors, phones, id, email_lc, workspace)
         let shown = phone_request_shown_json(store, ended)
         emit_device_event(event_subs, DeviceEvent::{
           name: "adb-grant",
@@ -729,10 +657,11 @@ fn handle_phone_control_op(
           email: email_lc,
           key: "adb-grant\u{0}" + updated.id,
         })
+        if scope_opt.is_some() { on_granted() }
         let _ = reply.send(PhoneControlReply::{ status: 200, body: "{\"request\":" + shown + "}" })
       }
     }
     return
   }
-  let _ = reply.send(PhoneControlReply::{ status: 400, body: phone_msg_json("unknown adb ask") })
+  let _ = reply.send(PhoneControlReply::{ status: 400, body: phone_msg_json(phone_tr(lang, product, "station.adb.unknownAsk")) })
 }

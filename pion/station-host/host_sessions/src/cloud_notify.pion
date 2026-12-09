@@ -1,0 +1,654 @@
+// Cloud push notifier with 1s gathering window, login-card deadline suffix, and 4h billed-fallback cooldown
+// (1:1 port of `station/src/cloud/notify.ts` `BilledCooldown` + `Notifier`, wired to `signed_cloud_post`).
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_cloud"
+import "station_drivers"
+import "station_ops"
+
+let NOTIFY_GATHER_MS : Int64 = 1000L
+let NOTIFY_MAX_BATCH : Int = 50
+let BILLED_NOTIFY_COOLDOWN_MS : Int64 = 14400000L
+
+/// Per-(workspace, runtime) 4-hour cooldown gate so pay-as-you-go fallback alerts never spam managers.
+struct BilledCooldown {
+  last : Map[String, Int64]
+}
+
+fn BilledCooldown::new() -> BilledCooldown {
+  BilledCooldown::{ last: Map::new() }
+}
+
+fn BilledCooldown::take(self : BilledCooldown, workspace : String, runtime : String, at : Int64) -> Bool {
+  let key = workspace + "\u{0000}" + runtime
+  match self.last.get(key) {
+    Some(prev) if at - prev < BILLED_NOTIFY_COOLDOWN_MS => false
+    _ => {
+      self.last.set(key, at)
+      true
+    }
+  }
+}
+
+struct CloudNotifier {
+  mut since : Int64
+  ended : Map[String, Int64]
+  billed_cooldown : BilledCooldown
+  waiting : Array[base_codec::Json]
+  mut gather_due_at : Option[Int64]
+}
+
+fn CloudNotifier::new(since_ms : Int64) -> CloudNotifier {
+  CloudNotifier::{
+    since: since_ms,
+    ended: Map::new(),
+    billed_cooldown: BilledCooldown::new(),
+    waiting: [],
+    gather_due_at: None,
+  }
+}
+
+fn cloud_notifier_membership_name(cloud : base_codec::Json, ws : String) -> String {
+  if ws == "" { return "still.fail" }
+  if field(cloud, "workspace") == ws {
+    let n = field(cloud, "name")
+    return if n != "" { n } else { "still.fail" }
+  }
+  match prop(cloud, "joined") {
+    Arr(items) => {
+      for item in items {
+        if field(item, "workspace") == ws {
+          let n = field(item, "name")
+          if n != "" { return n }
+        }
+      }
+    }
+    _ => ()
+  }
+  let fallback = field(cloud, "name")
+  if fallback != "" { fallback } else { "still.fail" }
+}
+
+fn cloud_notifier_is_removed(cloud : base_codec::Json) -> Bool {
+  !matches_null(prop(cloud, "removed_at"))
+}
+
+/// Applies `station.notice.loginWithin` suffix to `block` notices whose thread has a pending local
+/// login card with a live deadline (`station/src/cloud/notify.ts` `timed`).
+fn cloud_notifier_apply_login_deadline(
+  db : sql_db::Db,
+  notice : base_codec::Json,
+  now_ms : Int64,
+  words : host_upkeep::Words,
+  deadline_fn : (String) -> Option[Int64],
+) -> base_codec::Json {
+  if field(notice, "kind") != "block" { return notice }
+  let thread_id = match prop(notice, "thread") { Num(n, _) => n.to_int64(); _ => return notice }
+  if thread_id <= 0L { return notice }
+  let card_raw = match db.first(
+    "SELECT card FROM entries WHERE thread=?1 AND kind='message' AND card IS NOT NULL AND n > COALESCE((SELECT MAX(n) FROM entries WHERE thread=?1 AND kind='message' AND author_kind='person'), 0) ORDER BY n DESC LIMIT 1",
+    [sql_db::int64_to_json(thread_id)],
+  ) {
+    Ok(Some(r)) => text_column(r, "card")
+    _ => return notice
+  }
+  let card = match base_codec::json_parse(card_raw) { Ok(j) => j; Err(_) => return notice }
+  if field(card, "type") != "login" { return notice }
+  let login_id = field(card, "login")
+  if login_id == "" { return notice }
+  // Remote station login cards carry `station`: leave their text unchanged.
+  if !matches_null(prop(card, "station")) { return notice }
+  let ends = match deadline_fn(login_id) { Some(v) => v; None => return notice }
+  let rem = ends - now_ms
+  if rem <= 0L { return notice }
+  let minutes = (rem + 59999L) / 60000L
+  let text = field(notice, "text")
+  let updated = words.tr("station.notice.loginWithin", [("text", text), ("minutes", minutes.to_string())])
+  with_key(notice, "text", base_codec::json_str(updated))
+}
+
+fn CloudNotifier::enqueue(self : CloudNotifier, notices : Array[base_codec::Json], now_ms : Int64) -> Unit {
+  if notices.length() == 0 { return }
+  for n in notices { self.waiting.push(n) }
+  if self.gather_due_at is None {
+    self.gather_due_at = Some(now_ms + NOTIFY_GATHER_MS)
+  }
+}
+
+/// Earliest pending 1s gather deadline relative to `now_ms` (`-1` when nothing is queued).
+/// Wired into `actor.pion` `wait_ms` so idle stations flush within ~1s instead of waiting for the 5m round timer.
+fn CloudNotifier::next_delay_ms(self : CloudNotifier, now_ms : Int64) -> Int64 {
+  match self.gather_due_at {
+    Some(due) => if due > now_ms { due - now_ms } else { 0L }
+    None => -1L
+  }
+}
+
+fn cloud_notify_lang_str(words : host_upkeep::Words) -> String {
+  match words.lang {
+    station_ops::Lang::Zh => "zh"
+    station_ops::Lang::ZhTw => "zh-TW"
+    station_ops::Lang::En => "en"
+    station_ops::Lang::Ja => "ja"
+    station_ops::Lang::Ko => "ko"
+  }
+}
+
+fn cloud_notify_is_led(db : sql_db::Db, key : String) -> Bool {
+  match db.first("SELECT 1 AS x FROM opened_chats WHERE child_station='' AND child=?1 AND led=1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn cloud_notify_gather_turn_notices_json(db : sql_db::Db, data : String, key : String, since_ms : Int64, lang_str : String) -> String {
+  let req = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("key", base_codec::json_str(key)),
+      ("since", sql_db::int64_to_json(since_ms)),
+      ("ended", base_codec::json_null()),
+      ("lang", base_codec::json_str(lang_str)),
+    ])),
+    ("names", base_codec::json_arr([])),
+    ("processes", base_codec::json_arr([])),
+    ("clientKeys", base_codec::json_arr([])),
+  ])
+  let shell_dir = data + "/shell"
+  let _ = station_sys::mkdir_p(shell_dir)
+  let shell_owned = host_native::acquire_shell(shell_dir)
+  let client = builders_core::ShellClient::new()
+  let res = readops_chats::turn_notices(db, client, data, "/", req)
+  if shell_owned { host_native::release_shell() }
+  match res {
+    Ok(v) => match readops_core::json_val_or_null(v, "notices") {
+      Arr(items) if items.length() > 0 => base_codec::json_stringify(base_codec::json_arr(items))
+      _ => ""
+    }
+    Err(_) => ""
+  }
+}
+
+fn cloud_notify_gather_said_notices_json(db : sql_db::Db, data : String, thread_id : Int64, entries_json : String, since_ms : Int64, lang_str : String) -> String {
+  let entries = match base_codec::json_parse(entries_json) { Ok(Arr(xs)) => xs; _ => return "" }
+  let req = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("thread", sql_db::int64_to_json(thread_id)),
+      ("entries", base_codec::json_arr(entries)),
+      ("since", sql_db::int64_to_json(since_ms)),
+      ("lang", base_codec::json_str(lang_str)),
+    ])),
+    ("names", base_codec::json_arr([])),
+    ("processes", base_codec::json_arr([])),
+    ("clientKeys", base_codec::json_arr([])),
+  ])
+  let shell_dir = data + "/shell"
+  let _ = station_sys::mkdir_p(shell_dir)
+  let shell_owned = host_native::acquire_shell(shell_dir)
+  let client = builders_core::ShellClient::new()
+  let res = readops_chats::said_notices(db, client, data, "/", req)
+  if shell_owned { host_native::release_shell() }
+  match res {
+    Ok(Arr(items)) if items.length() > 0 => base_codec::json_stringify(base_codec::json_arr(items))
+    _ => ""
+  }
+}
+
+/// Inspects a session whose turn ended, computes `turnNotices` on real SQLite, annotates local login
+/// card deadlines, and enqueues into the 1s gather buffer (skipping led chats and already-noticed turns).
+fn CloudNotifier::on_session_changed(
+  self : CloudNotifier,
+  db : sql_db::Db,
+  data : String,
+  key : String,
+  now_ms : Int64,
+  words : host_upkeep::Words,
+  deadline_fn : (String) -> Option[Int64],
+) -> Unit {
+  if cloud_notify_is_led(db, key) { return }
+  let ended_at = match db.first("SELECT ended_at FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => match r.get("ended_at") { Some(Num(n, _)) => n.to_int64(); _ => return }
+    _ => return
+  }
+  if ended_at < self.since { return }
+  match self.ended.get(key) {
+    Some(prev) if prev == ended_at => return
+    _ => ()
+  }
+  self.ended.set(key, ended_at)
+  let raw = cloud_notify_gather_turn_notices_json(db, data, key, self.since, cloud_notify_lang_str(words))
+  if raw == "" { return }
+  match base_codec::json_parse(raw) {
+    Ok(Arr(items)) => {
+      let out : Array[base_codec::Json] = []
+      for n in items {
+        out.push(cloud_notifier_apply_login_deadline(db, n, now_ms, words, deadline_fn))
+      }
+      self.enqueue(out, now_ms)
+    }
+    _ => ()
+  }
+}
+
+/// Inspects new thread entries for person messages or station `⚠️` warnings, computes `saidNotices`
+/// on real SQLite, and enqueues into the 1s gather buffer.
+fn CloudNotifier::on_thread_entries(
+  self : CloudNotifier,
+  db : sql_db::Db,
+  data : String,
+  thread_id : Int64,
+  entries : Array[base_codec::Json],
+  now_ms : Int64,
+  words : host_upkeep::Words,
+  deadline_fn : (String) -> Option[Int64],
+) -> Unit {
+  if !cloud_notify_entries_worth(entries, self.since) { return }
+  let raw = cloud_notify_gather_said_notices_json(db, data, thread_id, base_codec::json_stringify(base_codec::json_arr(entries)), self.since, cloud_notify_lang_str(words))
+  if raw == "" { return }
+  match base_codec::json_parse(raw) {
+    Ok(Arr(items)) => {
+      let out : Array[base_codec::Json] = []
+      for n in items {
+        out.push(cloud_notifier_apply_login_deadline(db, n, now_ms, words, deadline_fn))
+      }
+      self.enqueue(out, now_ms)
+    }
+    _ => ()
+  }
+}
+
+fn cloud_notify_entries_worth(entries : Array[base_codec::Json], since_ms : Int64) -> Bool {
+  for e in entries {
+    let kind = field(e, "kind")
+    let at = match prop(e, "at") { Num(n, _) => n.to_int64(); _ => 0L }
+    let ak = field(e, "authorKind")
+    let txt = field(e, "text")
+    if kind == "message" && at >= since_ms && (ak == "person" || (ak == "station" && txt.starts_with("⚠️"))) {
+      return true
+    }
+  }
+  false
+}
+
+/// Enqueues a manager-only billed-per-use fallback notice subject to the 4-hour per-(workspace, runtime)
+/// cooldown (`station/src/cloud/notify.ts` `notifyBilledFallback`).
+fn CloudNotifier::notify_billed_fallback(
+  self : CloudNotifier,
+  cloud : base_codec::Json,
+  workspace : Option[String],
+  runtime : String,
+  runtime_title : String,
+  profile : String,
+  at_ms : Int64,
+  now_ms : Int64,
+  cooled : Bool = false,
+) -> Bool {
+  let ws = match workspace {
+    Some(w) if w != "" => w
+    _ => field(cloud, "workspace")
+  }
+  if ws == "" || !cloud_has_membership(cloud, ws) { return false }
+  if !cooled && !self.billed_cooldown.take(ws, runtime, at_ms) { return false }
+  let title = cloud_notifier_membership_name(cloud, ws)
+  let notice = base_codec::json_obj([
+    ("to", base_codec::json_arr([])),
+    ("audience", base_codec::json_str("managers")),
+    ("kind", base_codec::json_str("billed")),
+    ("session", base_codec::json_str("billed:" + runtime)),
+    ("thread", base_codec::json_int(0)),
+    ("seq", base_codec::json_null()),
+    ("title", base_codec::json_str(title)),
+    ("by", base_codec::json_str(runtime_title)),
+    ("text", base_codec::json_str(profile)),
+    ("at", sql_db::int64_to_json(at_ms)),
+    ("ws", base_codec::json_str(ws)),
+  ])
+  self.enqueue([notice], now_ms)
+  true
+}
+
+fn strip_ws_field(notice : base_codec::Json) -> base_codec::Json {
+  match notice {
+    Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in fs {
+        if kv.0 != "ws" { out.push(kv) }
+      }
+      base_codec::json_obj(out)
+    }
+    _ => notice
+  }
+}
+
+/// Extracts due workspace batches once the 1-second window elapses (home -> `None`, joined -> `Some(ws)`),
+/// dropping unjoined workspaces and stripping internal `ws`. Used by both `flush_due` and `cloud_notify_tick`.
+fn CloudNotifier::take_due_batches(
+  self : CloudNotifier,
+  db : sql_db::Db,
+  cloud : base_codec::Json,
+  now_ms : Int64,
+) -> Array[(Option[String], Array[base_codec::Json])] {
+  let empty : Array[(Option[String], Array[base_codec::Json])] = []
+  match self.gather_due_at {
+    Some(due) if now_ms >= due => ()
+    _ => return empty
+  }
+  self.gather_due_at = None
+  let take = if self.waiting.length() < NOTIFY_MAX_BATCH { self.waiting.length() } else { NOTIFY_MAX_BATCH }
+  let batch : Array[base_codec::Json] = []
+  let rest : Array[base_codec::Json] = []
+  for i in 0..<self.waiting.length() {
+    if i < take { batch.push(self.waiting[i]) } else { rest.push(self.waiting[i]) }
+  }
+  self.waiting.clear()
+  for r in rest { self.waiting.push(r) }
+  if self.waiting.length() > 0 {
+    self.gather_due_at = Some(now_ms + NOTIFY_GATHER_MS)
+  }
+  if cloud_notifier_is_removed(cloud) || field(cloud, "origin") == "" {
+    return empty
+  }
+  let home = field(cloud, "workspace")
+  let group_keys : Array[String] = []
+  let group_ws : Map[String, Option[String]] = Map::new()
+  let groups : Map[String, Array[base_codec::Json]] = Map::new()
+  for notice in batch {
+    let explicit_ws = field(notice, "ws")
+    let ws = if explicit_ws != "" {
+      explicit_ws
+    } else {
+      let sess = field(notice, "session")
+      let db_ws = match db.first("SELECT ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(sess)]) {
+        Ok(Some(r)) => text_column(r, "ws")
+        _ => ""
+      }
+      if db_ws != "" { db_ws } else { home }
+    }
+    if ws == "" || !cloud_has_membership(cloud, ws) { continue }
+    let (gk, target_opt) : (String, Option[String]) = if ws == home { ("", None) } else { (ws, Some(ws)) }
+    if !groups.contains(gk) {
+      group_keys.push(gk)
+      group_ws.set(gk, target_opt)
+      groups.set(gk, [])
+    }
+    let list = groups.get(gk).unwrap_or([])
+    list.push(strip_ws_field(notice))
+    groups.set(gk, list)
+  }
+  let out : Array[(Option[String], Array[base_codec::Json])] = []
+  for gk in group_keys {
+    let ws_opt = group_ws.get(gk).unwrap_or(None)
+    let notices = groups.get(gk).unwrap_or([])
+    if notices.length() > 0 { out.push((ws_opt, notices)) }
+  }
+  out
+}
+
+/// Flushes gathered notices once the 1-second window elapses and invokes `post_fn(workspace_opt, wire_notices)`.
+fn CloudNotifier::flush_due(
+  self : CloudNotifier,
+  db : sql_db::Db,
+  cloud : base_codec::Json,
+  now_ms : Int64,
+  post_fn : (Option[String], Array[base_codec::Json]) -> Result[Unit, String],
+) -> Int {
+  let batches = self.take_due_batches(db, cloud, now_ms)
+  let mut posted = 0
+  for item in batches {
+    if post_fn(item.0, item.1).is_ok() { posted += 1 }
+  }
+  posted
+}
+
+/// Applies live login-card deadlines and enqueues off-actor gathered notices back on the sessions actor.
+fn cloud_notify_apply_ready(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  notices_json : String,
+  now_ms : Int64,
+  deadline_fn : (String) -> Option[Int64],
+) -> Unit {
+  if notices_json == "" { return }
+  let words = match w_opt {
+    Some(w) => host_upkeep::config_lang(w, data)
+    None => host_upkeep::Words::{ lang: station_ops::lang_of(None), product: station_ops::stillfail_product() }
+  }
+  match base_codec::json_parse(notices_json) {
+    Ok(Arr(items)) => {
+      let out : Array[base_codec::Json] = []
+      for n in items {
+        out.push(cloud_notifier_apply_login_deadline(db, n, now_ms, words, deadline_fn))
+      }
+      owner.failover.cloud_notifier.enqueue(out, now_ms)
+    }
+    _ => ()
+  }
+}
+
+/// Production hook called from `actor_handle_ended_with` (`actor.pion`) after a turn finishes.
+/// Dispatches `readops_chats::turn_notices` off-actor onto `owner.cmft.pool` when running on a live station.
+fn cloud_notify_turn_ended(w_opt : Option[World], db : sql_db::Db, data : String, owner : TurnOwner, key : String, now_ms : Int64) -> Unit {
+  if data == "" || cloud_notify_is_led(db, key) { return }
+  let words = match w_opt {
+    Some(w) => host_upkeep::config_lang(w, data)
+    None => host_upkeep::Words::{ lang: station_ops::lang_of(None), product: station_ops::stillfail_product() }
+  }
+  match owner.cmft.pool {
+    Some(pool) => {
+      let ended_at = match db.first("SELECT ended_at FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1", [base_codec::json_str(key)]) {
+        Ok(Some(r)) => match r.get("ended_at") { Some(Num(n, _)) => n.to_int64(); _ => return }
+        _ => return
+      }
+      if ended_at < owner.failover.cloud_notifier.since { return }
+      match owner.failover.cloud_notifier.ended.get(key) { Some(prev) if prev == ended_at => return; _ => () }
+      owner.failover.cloud_notifier.ended.set(key, ended_at)
+      let _ = pool.submit(Profile(ProfileJob::{ work: ProfileWork::GatherTurnNotices(key, owner.failover.cloud_notifier.since, now_ms, cloud_notify_lang_str(words)), data: data, stop: owner.stop, box: owner.box, share: None, ask: 0L }))
+    }
+    None => owner.failover.cloud_notifier.on_session_changed(db, data, key, now_ms, words, fn(_ : String) -> Option[Int64] { None })
+  }
+}
+
+/// Production hook called from `delivery.pion` `message` when a person or station entry is recorded.
+/// Dispatches `readops_chats::said_notices` off-actor onto `owner.cmft.pool` when running on a live station.
+fn cloud_notify_said_entries(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  thread_id : Int64,
+  entries : Array[base_codec::Json],
+  now_ms : Int64,
+) -> Unit {
+  if data == "" || entries.length() == 0 { return }
+  if !cloud_notify_entries_worth(entries, owner.failover.cloud_notifier.since) { return }
+  let words = match w_opt {
+    Some(w) => host_upkeep::config_lang(w, data)
+    None => host_upkeep::Words::{ lang: station_ops::lang_of(None), product: station_ops::stillfail_product() }
+  }
+  match owner.cmft.pool {
+    Some(pool) => {
+      let raw = base_codec::json_stringify(base_codec::json_arr(entries))
+      let _ = pool.submit(Profile(ProfileJob::{ work: ProfileWork::GatherSaidNotices(thread_id, raw, owner.failover.cloud_notifier.since, now_ms, cloud_notify_lang_str(words)), data: data, stop: owner.stop, box: owner.box, share: None, ask: 0L }))
+    }
+    None => owner.failover.cloud_notifier.on_thread_entries(db, data, thread_id, entries, now_ms, words, fn(_ : String) -> Option[Int64] { None })
+  }
+}
+
+fn cloud_notify_profile_display_name(cfg : base_codec::Json, prof_id : String) -> String {
+  match prop(cfg, "profiles") {
+    Arr(ps) => {
+      for p in ps {
+        if field(p, "id") == prof_id {
+          let n = field(p, "name")
+          if n != "" { return n }
+        }
+      }
+    }
+    _ => ()
+  }
+  prof_id
+}
+
+fn cloud_is_stillfail_plane(cloud : base_codec::Json) -> Bool {
+  station_cloud::provider_eq(station_cloud::provider_of(field(cloud, "provider")), station_cloud::Provider::Stillfail)
+}
+
+fn cloud_notify_spec_for(cloud : base_codec::Json) -> station_cloud::ProviderSpec {
+  station_cloud::spec_of(station_cloud::provider_of(field(cloud, "provider")))
+}
+
+fn cloud_notify_person_entry_json(n : Int64, author : String, text : String, at : Int64) -> base_codec::Json {
+  base_codec::json_obj([
+    ("kind", base_codec::json_str("message")),
+    ("n", sql_db::int64_to_json(n)),
+    ("authorKind", base_codec::json_str("person")),
+    ("author", base_codec::json_str(author)),
+    ("text", base_codec::json_str(text)),
+    ("at", sql_db::int64_to_json(at)),
+  ])
+}
+
+fn cloud_notify_station_warning(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  thread_id : Int64,
+  n : Int64,
+  text : String,
+  at : Int64,
+) -> Unit {
+  if !text.starts_with("⚠️") { return }
+  let entry = base_codec::json_obj([
+    ("kind", base_codec::json_str("message")),
+    ("n", sql_db::int64_to_json(n)),
+    ("authorKind", base_codec::json_str("station")),
+    ("author", base_codec::json_str("station")),
+    ("text", base_codec::json_str(text)),
+    ("at", sql_db::int64_to_json(at)),
+  ])
+  let eff_data = if data != "" { data } else { owner.data }
+  cloud_notify_said_entries(w_opt, db, eff_data, owner, thread_id, [entry], at)
+}
+
+/// Production hook called from `maybe_failover_before_turn_with_config` (`failover.pion`) on billed-per-use fallback.
+/// Aligns with Node `notifyBilledFallback`: only fires on the `stillfail` control plane when failing over FROM a
+/// non-billed profile TO a billed-per-use profile on a session that has not been handed over.
+fn cloud_notify_billed_fallback_for(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  cfg : base_codec::Json,
+  owner : TurnOwner,
+  key : String,
+  ws : Option[String],
+  prev_rt : String,
+  prev_prof_id : String,
+  next_rt : String,
+  next_prof : station_drivers::Profile,
+  now_ms : Int64,
+) -> Unit {
+  if owner.data == "" { return }
+  match parse_profile_config(cfg, owner.data, prev_prof_id, prev_rt) {
+    Ok(prev_p) if station_drivers::billed_per_use(prev_p) => return
+    _ => ()
+  }
+  match db.first("SELECT 1 AS x FROM handed_over WHERE session=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(_)) => return
+    _ => ()
+  }
+  let cloud = match failover_disk_json(w_opt, owner.data + "/mesh/cloud.json") { Ok(j) => j; Err(_) => return }
+  if !cloud_is_stillfail_plane(cloud) { return }
+  let rt_title = runtime_title_of(next_rt)
+  let prof_label = cloud_notify_profile_display_name(cfg, next_prof.id)
+  let _ = owner.failover.cloud_notifier.notify_billed_fallback(cloud, ws, next_rt, rt_title, prof_label, now_ms, now_ms)
+}
+
+/// Production tick called from `ProfileDoor::round` (`profiles_member.pion`): flushes due 1s batches
+/// asynchronously onto `WaitPool` (`ProfileWork::PushCloudBatches`) without blocking the sessions actor.
+fn cloud_notify_tick(
+  w : World,
+  stop : host_runtime::CancelToken,
+  pool : WaitPool,
+  box : host_runtime::Mailbox[Request],
+  data : String,
+  share : Option[host_upkeep::ShareHandle],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  now_ms : Int64,
+) -> Unit {
+  if owner.failover.cloud_notifier.waiting.length() == 0 { return }
+  let cloud = match failover_disk_json(Some(w), data + "/mesh/cloud.json") { Ok(j) => j; Err(_) => return }
+  let batches = owner.failover.cloud_notifier.take_due_batches(db, cloud, now_ms)
+  if batches.length() == 0 { return }
+  let wire : Array[(Option[String], String)] = []
+  for item in batches {
+    wire.push((item.0, base_codec::json_stringify(base_codec::json_arr(item.1))))
+  }
+  let _ = pool.submit(Profile(ProfileJob::{ work: ProfileWork::PushCloudBatches(wire), data: data, stop: stop, box: box, share: share, ask: 0L }))
+}
+
+/// Core wire sender shared by production `post_cloud_notify_batch` and tests: resolves the active control-plane
+/// spec from `mesh/cloud.json`, builds `{ notices, workspace? }`, and invokes `send_signed(path, tag, body)`.
+fn post_cloud_notify_batch_with(
+  data : String,
+  ws_opt : Option[String],
+  notices : Array[base_codec::Json],
+  read_cloud : (String) -> Result[base_codec::Json, String],
+  send_signed : (String, String, base_codec::Json) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let spec = match read_cloud(data + "/mesh/cloud.json") {
+    Ok(cloud) => cloud_notify_spec_for(cloud)
+    Err(_) => station_cloud::stillfail_spec()
+  }
+  let fields : Array[(String, base_codec::Json)] = [("notices", base_codec::json_arr(notices))]
+  match ws_opt {
+    Some(ws) => fields.push(("workspace", base_codec::json_str(ws)))
+    None => ()
+  }
+  send_signed(spec.notify_path, spec.notify_tag, base_codec::json_obj(fields))
+}
+
+/// Production wire sender: signs and POSTs a workspace batch to the active control plane's notify
+/// endpoint (`/v1/stations/notify` on stillfail, `/v1/comma/stations/notify` on Comma) via `signed_cloud_post`.
+fn post_cloud_notify_batch(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  ws_opt : Option[String],
+  notices : Array[base_codec::Json],
+) -> Result[Unit, String] {
+  post_cloud_notify_batch_with(
+    data,
+    ws_opt,
+    notices,
+    fn(path : String) -> Result[base_codec::Json, String] { failover_disk_json(Some(w), path) },
+    fn(path : String, tag : String, body : base_codec::Json) -> Result[Unit, String] {
+      let _ = signed_cloud_post(w, stop, data, path, tag, body)?
+      Ok(())
+    },
+  )
+}
+
+fn post_cloud_notify_batches_json(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  batches : Array[(Option[String], String)],
+) -> Result[Int, String] {
+  let mut sent = 0
+  for item in batches {
+    let notices = match base_codec::json_parse(item.1) { Ok(Arr(xs)) => xs; _ => continue }
+    if notices.length() == 0 { continue }
+    post_cloud_notify_batch(w, stop, data, item.0, notices)?
+    sent += 1
+  }
+  Ok(sent)
+}

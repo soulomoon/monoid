@@ -427,3 +427,168 @@ test("invariant: an older client advertising a subset of RUNTIME_KINDS on GET /e
   await it.return?.();
   await reading;
 });
+
+test("runtime-compat projects profilesPatch items (including frames without set and omitting profilesPatch when all filtered)", async () => {
+  const { Events } = await import("../src/api/events.ts");
+  const { routes } = await import("../src/api/routes/events.ts");
+  const { settle, testClock } = await import("./hub-fakes.ts");
+  const olderRuntimes = RUNTIME_KINDS.slice(0, -1);
+  const newestRuntime = RUNTIME_KINDS.at(-1)!;
+  let oldPercent = 10;
+  let newPercent = 20;
+  const time = testClock();
+  const events = new Events({
+    readers: { read: async (op: string) => (op === "sharedOf" ? JSON.stringify({ rows: [], scope: null }) : "[]") } as any,
+    said: () => [],
+    subscribe: () => () => {},
+    host: async () => ({ cpu: 1 }),
+    jobLog: () => null,
+    logNow: async () => null,
+    sessionExists: () => true,
+    clock: time.clock,
+  });
+  events.follow({
+    overview: async () => ({
+      counts: { running: 1 },
+      profiles: [
+        { id: "p-old", runtime: olderRuntimes[0], quota: { state: "ok", windows: [{ usedPercent: oldPercent }] } },
+        { id: "p-new", runtime: newestRuntime, quota: { state: "ok", windows: [{ usedPercent: newPercent }] } },
+      ],
+    }),
+  });
+  const handler = routes({ events, sessionExists: () => true } as any)[0]!.handle;
+  const req = {
+    method: "GET",
+    path: "/events",
+    query: [["overviewPatch", "1"], ["profilePatch", "1"]],
+    headers: { "stillfail-runtimes": olderRuntimes.join(",") },
+    body: Buffer.alloc(0),
+    lang: "zh" as const,
+    viewer: { email: "lin@example.com", workspace: "ws-1", sub: "u1", role: "owner", home: true, device: "dev-old" } as any,
+  };
+  const answer = runtimeCompatible(req as any, await handler(req as any, [] as any));
+  assert.equal(answer.status, 200);
+  const it = (answer.body as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+  const got: { event: string; data: any }[] = [];
+  let buf = "";
+  const reading = (async () => {
+    for (;;) {
+      const next = await it.next();
+      if (next.done) break;
+      buf += next.value.toString("utf8");
+      for (let at; (at = buf.indexOf("\n\n")) >= 0; ) {
+        const raw = buf.slice(0, at);
+        buf = buf.slice(at + 2);
+        let event = "";
+        let payload = "";
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("event: ")) event = line.slice(7);
+          else if (line.startsWith("data: ")) payload = line.slice(6);
+        }
+        if (event) got.push({ event, data: JSON.parse(payload) });
+      }
+    }
+  })();
+
+  events.overviewChanged();
+  await settle();
+
+  // 1. Supported profile changes -> frame has profilesPatch.set with p-old (no set.profiles).
+  oldPercent = 35;
+  events.overviewChanged();
+  await settle();
+
+  // 2. Unsupported profile changes -> runtime-compat strips p-new and omits profilesPatch.
+  newPercent = 55;
+  events.overviewChanged();
+  await settle();
+
+  const patches = got.filter((e) => e.event === "overview-patch");
+  assert.equal(patches.length, 2);
+  assert.deepEqual(patches[0]!.data.profilesPatch.set.map((p: any) => p.id), ["p-old"]);
+  assert.equal(patches[0]!.data.profilesPatch.set[0].quota.windows[0].usedPercent, 35);
+  assert.equal(patches[1]!.data.profilesPatch, undefined, "unsupported-only profilesPatch must be omitted after projection");
+  assert.ok(!JSON.stringify(got).includes(`"${newestRuntime}"`), "newest unknown runtime stays projected out");
+
+  await it.return?.();
+  await reading;
+});
+
+test("runtime-compat same-ID runtime change to unsupported falls back to set.profiles so older clients remove the profile", async () => {
+  const { Events } = await import("../src/api/events.ts");
+  const { routes } = await import("../src/api/routes/events.ts");
+  const { settle, testClock } = await import("./hub-fakes.ts");
+  const olderRuntimes = RUNTIME_KINDS.slice(0, -1);
+  const newestRuntime = RUNTIME_KINDS.at(-1)!;
+  let p1Runtime = olderRuntimes[0]!;
+  const time = testClock();
+  const events = new Events({
+    readers: { read: async (op: string) => (op === "sharedOf" ? JSON.stringify({ rows: [], scope: null }) : "[]") } as any,
+    said: () => [],
+    subscribe: () => () => {},
+    host: async () => ({ cpu: 1 }),
+    jobLog: () => null,
+    logNow: async () => null,
+    sessionExists: () => true,
+    clock: time.clock,
+  });
+  events.follow({
+    overview: async () => ({
+      counts: { running: 1 },
+      profiles: [
+        { id: "p1", runtime: p1Runtime },
+        { id: "p2", runtime: olderRuntimes[0] },
+      ],
+    }),
+  });
+  const handler = routes({ events, sessionExists: () => true } as any)[0]!.handle;
+  const req = {
+    method: "GET",
+    path: "/events",
+    query: [["overviewPatch", "1"], ["profilePatch", "1"]],
+    headers: { "stillfail-runtimes": olderRuntimes.join(",") },
+    body: Buffer.alloc(0),
+    lang: "zh" as const,
+    viewer: { email: "lin@example.com", workspace: "ws-1", sub: "u1", role: "owner", home: true, device: "dev-old" } as any,
+  };
+  const answer = runtimeCompatible(req as any, await handler(req as any, [] as any));
+  const it = (answer.body as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+  const got: { event: string; data: any }[] = [];
+  let buf = "";
+  const reading = (async () => {
+    for (;;) {
+      const next = await it.next();
+      if (next.done) break;
+      buf += next.value.toString("utf8");
+      for (let at; (at = buf.indexOf("\n\n")) >= 0; ) {
+        const raw = buf.slice(0, at);
+        buf = buf.slice(at + 2);
+        let event = "";
+        let payload = "";
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("event: ")) event = line.slice(7);
+          else if (line.startsWith("data: ")) payload = line.slice(6);
+        }
+        if (event) got.push({ event, data: JSON.parse(payload) });
+      }
+    }
+  })();
+
+  events.overviewChanged();
+  await settle();
+  const baseline = got.find((e) => e.event === "overview")!.data;
+  assert.deepEqual(baseline.profiles.map((p: any) => p.id), ["p1", "p2"]);
+
+  // Same ID p1 changes runtime from supported -> unsupported: must fall back to set.profiles projected to [p2].
+  p1Runtime = newestRuntime;
+  events.overviewChanged();
+  await settle();
+
+  const patch = got.find((e) => e.event === "overview-patch")!.data;
+  assert.equal(patch.profilesPatch, undefined, "must fall back to set.profiles instead of profilesPatch");
+  assert.deepEqual(patch.set.profiles.map((p: any) => p.id), ["p2"], "older client cleanly drops p1");
+  assert.ok(!JSON.stringify(got).includes(`"${newestRuntime}"`));
+
+  await it.return?.();
+  await reading;
+});

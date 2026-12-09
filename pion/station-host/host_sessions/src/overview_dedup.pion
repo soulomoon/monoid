@@ -1,0 +1,402 @@
+// Single-flight & TTL deduplication for GET /overview's `automaticDecisions` and `processes` memory
+// (1:1 port of `station/src/api/overview.ts` `decisionsView`/`keptMemory`, wired into `overview_admin.pion`).
+
+import "base_codec"
+import "host_mesh"
+import "sql_db"
+import "station_sys"
+
+let OVERVIEW_DECISIONS_KEPT_MS : Int64 = 60000L
+let OVERVIEW_MEMORY_KEPT_MS : Int64 = 5000L
+
+enum DedupStart {
+  Hit(String)
+  Wait(Channel[Result[String, String]])
+  Lead(Int64)
+}
+
+fn dedup_parse_json(raw : String) -> Result[base_codec::Json, String] {
+  match base_codec::json_parse(raw) {
+    Ok(j) => Ok(j)
+    Err(_) => Err("invalid overview json")
+  }
+}
+
+struct KeptDecisionsEntry {
+  token : Int64
+  at : Int64
+  stamp : String
+  view_json : String
+}
+
+struct InFlightDecisionsEntry {
+  token : Int64
+  stamp : String
+  waiters : Array[Channel[Result[String, String]]]
+}
+
+struct DecisionsDedupState {
+  kept : Map[String, KeptDecisionsEntry]
+  in_flight : Map[String, InFlightDecisionsEntry]
+  mut next_token : Int64
+}
+
+struct DecisionsDedup {
+  state : Mutex[DecisionsDedupState]
+}
+
+fn DecisionsDedup::new() -> DecisionsDedup {
+  DecisionsDedup::{
+    state: Mutex::new(DecisionsDedupState::{
+      kept: Map::new(),
+      in_flight: Map::new(),
+      next_token: 1L,
+    }),
+  }
+}
+
+/// Scope key matching Node `overview.ts:387`: `${manages}\0${home}\0${workspace}` (plus `data` dir isolation).
+fn overview_decisions_key(data : String, manages : Bool, home : Bool, workspace : String) -> String {
+  data + "\u{0000}" + (if manages { "1" } else { "0" }) + "\u{0000}" + (if home { "1" } else { "0" }) + "\u{0000}" + workspace
+}
+
+fn DecisionsDedup::begin(self : DecisionsDedup, whose : String, stamp : String, now_ms : Int64) -> DedupStart {
+  let st = self.state.lock()
+  match st.kept.get(whose) {
+    Some(k) if k.stamp == stamp && now_ms - k.at < OVERVIEW_DECISIONS_KEPT_MS => {
+      let cached = k.view_json
+      self.state.unlock()
+      return DedupStart::Hit(cached)
+    }
+    _ => ()
+  }
+  let flight_key = whose + "\u{0000}" + stamp
+  match st.in_flight.get(flight_key) {
+    Some(f) => {
+      let ch : Channel[Result[String, String]] = Channel::new(1)
+      f.waiters.push(ch)
+      self.state.unlock()
+      return DedupStart::Wait(ch)
+    }
+    None => ()
+  }
+  let tok = st.next_token
+  st.next_token += 1L
+  st.in_flight.set(flight_key, InFlightDecisionsEntry::{ token: tok, stamp: stamp, waiters: [] })
+  self.state.unlock()
+  DedupStart::Lead(tok)
+}
+
+fn DecisionsDedup::finish(
+  self : DecisionsDedup,
+  whose : String,
+  token : Int64,
+  stamp : String,
+  now_ms : Int64,
+  res : Result[String, String],
+) -> Unit {
+  let flight_key = whose + "\u{0000}" + stamp
+  let waiters : Array[Channel[Result[String, String]]] = []
+  {
+    let st = self.state.lock()
+    match st.in_flight.get(flight_key) {
+      Some(f) if f.token == token => {
+        for ch in f.waiters { waiters.push(ch) }
+        let _ = st.in_flight.remove(flight_key)
+        match res {
+          Ok(raw) => {
+            let keep_ok = match st.kept.get(whose) { Some(prev) => token >= prev.token; None => true }
+            if keep_ok { st.kept.set(whose, KeptDecisionsEntry::{ token: token, at: now_ms, stamp: stamp, view_json: raw }) }
+          }
+          Err(_) => ()
+        }
+      }
+      _ => ()
+    }
+    self.state.unlock()
+  }
+  for ch in waiters {
+    let _ = ch.send(res)
+  }
+}
+
+/// Single-flight + 60s stamp-keyed cache for `automaticDecisions` views.
+/// Returns a freshly parsed `base_codec::Json` per caller (matching Node `structuredClone`).
+fn DecisionsDedup::get_or_compute(
+  self : DecisionsDedup,
+  whose : String,
+  stamp : String,
+  now_ms : Int64,
+  compute : () -> Result[base_codec::Json, String],
+) -> Result[base_codec::Json, String] {
+  match self.begin(whose, stamp, now_ms) {
+    DedupStart::Hit(cached) => dedup_parse_json(cached)
+    DedupStart::Wait(ch) => match ch.recv() {
+      Some(Ok(raw)) => dedup_parse_json(raw)
+      Some(Err(e)) => Err(e)
+      None => Err("decisions dedup waiter closed")
+    }
+    DedupStart::Lead(tok) => {
+      let res = match compute() {
+        Ok(j) => Ok(base_codec::json_stringify(j))
+        Err(e) => Err(e)
+      }
+      self.finish(whose, tok, stamp, now_ms, res)
+      match res {
+        Ok(raw) => dedup_parse_json(raw)
+        Err(e) => Err(e)
+      }
+    }
+  }
+}
+
+struct KeptMemoryEntry {
+  token : Int64
+  at : Int64
+  pgids_key : String
+  encoded : String
+}
+
+struct InFlightMemoryEntry {
+  token : Int64
+  pgids_key : String
+  waiters : Array[Channel[Result[String, String]]]
+}
+
+struct ProcessMemoryDedupState {
+  kept : Map[String, KeptMemoryEntry]
+  in_flight : Map[String, InFlightMemoryEntry]
+  mut next_token : Int64
+}
+
+struct ProcessMemoryDedup {
+  state : Mutex[ProcessMemoryDedupState]
+}
+
+fn ProcessMemoryDedup::new() -> ProcessMemoryDedup {
+  ProcessMemoryDedup::{
+    state: Mutex::new(ProcessMemoryDedupState::{
+      kept: Map::new(),
+      in_flight: Map::new(),
+      next_token: 1L,
+    }),
+  }
+}
+
+fn pgids_cache_key(pgids : Array[Int]) -> String {
+  let parts : Array[String] = []
+  for p in pgids { parts.push(p.to_string()) }
+  parts.join(",")
+}
+
+fn encode_memory_map(src : Map[Int, Int64]) -> String {
+  let parts : Array[String] = []
+  for k in src.keys() {
+    match src.get(k) { Some(v) => parts.push(k.to_string() + "=" + v.to_string()); None => () }
+  }
+  parts.join(",")
+}
+
+fn decode_memory_map(raw : String) -> Map[Int, Int64] {
+  let out : Map[Int, Int64] = Map::new()
+  if raw == "" { return out }
+  for item in raw.split(",") {
+    let kv = item.split("=")
+    if kv.length() == 2 {
+      match (base_codec::json_parse(kv[0]), base_codec::json_parse(kv[1])) {
+        (Ok(Num(k, _)), Ok(Num(v, _))) => out.set(k.to_int(), v.to_int64())
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+fn ProcessMemoryDedup::begin(self : ProcessMemoryDedup, data_scope : String, pgids_key : String, now_ms : Int64) -> DedupStart {
+  let st = self.state.lock()
+  match st.kept.get(data_scope) {
+    Some(k) if k.pgids_key == pgids_key && now_ms - k.at < OVERVIEW_MEMORY_KEPT_MS => {
+      let cached = k.encoded
+      self.state.unlock()
+      return DedupStart::Hit(cached)
+    }
+    _ => ()
+  }
+  let flight_key = data_scope + "\u{0000}" + pgids_key
+  match st.in_flight.get(flight_key) {
+    Some(f) => {
+      let ch : Channel[Result[String, String]] = Channel::new(1)
+      f.waiters.push(ch)
+      self.state.unlock()
+      return DedupStart::Wait(ch)
+    }
+    None => ()
+  }
+  let tok = st.next_token
+  st.next_token += 1L
+  st.in_flight.set(flight_key, InFlightMemoryEntry::{ token: tok, pgids_key: pgids_key, waiters: [] })
+  self.state.unlock()
+  DedupStart::Lead(tok)
+}
+
+fn ProcessMemoryDedup::finish(
+  self : ProcessMemoryDedup,
+  data_scope : String,
+  token : Int64,
+  pgids_key : String,
+  now_ms : Int64,
+  res : Result[String, String],
+) -> Unit {
+  let flight_key = data_scope + "\u{0000}" + pgids_key
+  let waiters : Array[Channel[Result[String, String]]] = []
+  {
+    let st = self.state.lock()
+    match st.in_flight.get(flight_key) {
+      Some(f) if f.token == token => {
+        for ch in f.waiters { waiters.push(ch) }
+        let _ = st.in_flight.remove(flight_key)
+        match res {
+          Ok(raw) => {
+            let keep_ok = match st.kept.get(data_scope) { Some(prev) => token >= prev.token; None => true }
+            if keep_ok { st.kept.set(data_scope, KeptMemoryEntry::{ token: token, at: now_ms, pgids_key: pgids_key, encoded: raw }) }
+          }
+          Err(_) => ()
+        }
+      }
+      _ => ()
+    }
+    self.state.unlock()
+  }
+  for ch in waiters {
+    let _ = ch.send(res)
+  }
+}
+
+/// Single-flight + 5s (`OVERVIEW_MEMORY_KEPT_MS`) cache for process group RSS memory (kB).
+fn ProcessMemoryDedup::get_or_measure(
+  self : ProcessMemoryDedup,
+  data_scope : String,
+  pgids : Array[Int],
+  now_ms : Int64,
+  measure : (Array[Int]) -> Result[Map[Int, Int64], String],
+) -> Result[Map[Int, Int64], String] {
+  if pgids.length() == 0 { return Ok(Map::new()) }
+  let key = pgids_cache_key(pgids)
+  match self.begin(data_scope, key, now_ms) {
+    DedupStart::Hit(raw) => Ok(decode_memory_map(raw))
+    DedupStart::Wait(ch) => match ch.recv() {
+      Some(Ok(raw)) => Ok(decode_memory_map(raw))
+      Some(Err(e)) => Err(e)
+      None => Err("process memory dedup waiter closed")
+    }
+    DedupStart::Lead(tok) => {
+      let res = measure(pgids)
+      let wire : Result[String, String] = match res {
+        Ok(m) => Ok(encode_memory_map(m))
+        Err(e) => Err(e)
+      }
+      self.finish(data_scope, tok, key, now_ms, wire)
+      res
+    }
+  }
+}
+
+let OVERVIEW_DECISIONS_DEDUP : DecisionsDedup = DecisionsDedup::new()
+let OVERVIEW_MEMORY_DEDUP : ProcessMemoryDedup = ProcessMemoryDedup::new()
+
+fn overview_decisions_stamp(db : sql_db::Db, data : String, ws : Option[String]) -> String {
+  let dec_sig = match db.first("SELECT COALESCE(MAX(id), 0) AS i, COALESCE(MAX(created_at), 0) AS m FROM decision_checks", []) {
+    Ok(Some(r)) => int_column(r, "i").to_string() + ":" + int_column(r, "m").to_string()
+    _ => "0:0"
+  }
+  let pol_sig = match ws {
+    Some(ws_id) => match db.first("SELECT COUNT(*) AS c, COALESCE(MAX(at), 0) AS u, COALESCE(MAX(id), 0) AS i FROM archive_policy WHERE ws = ?1", [base_codec::json_str(ws_id)]) {
+      Ok(Some(r)) => int_column(r, "c").to_string() + ":" + int_column(r, "u").to_string() + ":" + int_column(r, "i").to_string()
+      _ => "0:0:0"
+    }
+    None => match db.first("SELECT COUNT(*) AS c, COALESCE(MAX(at), 0) AS u, COALESCE(MAX(id), 0) AS i FROM archive_policy WHERE ws IS NULL", []) {
+      Ok(Some(r)) => int_column(r, "c").to_string() + ":" + int_column(r, "u").to_string() + ":" + int_column(r, "i").to_string()
+      _ => "0:0:0"
+    }
+  }
+  let cfg = match failover_disk_json(None, data + "/config.json") { Ok(c) => c; Err(_) => base_codec::json_obj([]) }
+  let ad = base_codec::json_stringify(prop(cfg, "automaticDecisions"))
+  let models_sig = base_codec::json_stringify(prop(cfg, "profiles"))
+  dec_sig + "|" + pol_sig + "|" + ad + "|" + models_sig
+}
+
+/// Top-level cached/coalesced `automaticDecisions` overview builder wired into `overview_admin.pion`.
+fn overview_decisions_view_cached(w : World, db : sql_db::Db, data : String, viewer : Option[host_mesh::Viewer]) -> base_codec::Json {
+  let manages = match viewer { Some(v) => v.manages(); None => true }
+  if !manages {
+    return base_codec::json_obj([
+      ("canEdit", base_codec::json_bool(false)),
+      ("settings", base_codec::json_obj([])),
+      ("models", base_codec::json_arr([])),
+      ("recent", base_codec::json_arr([])),
+    ])
+  }
+  let home = match viewer { Some(v) => v.home; None => true }
+  let ws_str = match viewer { Some(v) => v.workspace; None => "" }
+  let ws_opt = match viewer { Some(v) if !v.home => Some(v.workspace); _ => None }
+  let whose = overview_decisions_key(data, true, home, ws_str)
+  let stamp = overview_decisions_stamp(db, data, ws_opt)
+  let now = clock_now_ms(w)
+  match OVERVIEW_DECISIONS_DEDUP.get_or_compute(whose, stamp, now, fn() -> Result[base_codec::Json, String] {
+    Ok(automatic_decisions_view(w, db, data, viewer))
+  }) {
+    Ok(j) => j
+    Err(_) => automatic_decisions_view(w, db, data, viewer)
+  }
+}
+
+fn measure_group_memory_kb(pgids : Array[Int]) -> Result[Map[Int, Int64], String] {
+  let out : Map[Int, Int64] = Map::new()
+  match base_codec::json_parse(station_sys::process_usage_json(pgids)) {
+    Ok(Arr(rows)) => {
+      for r in rows {
+        let pid = match base_codec::json_get(r, "pid") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+        let bytes = match base_codec::json_get(r, "rssBytes") {
+          Some(Num(n, _)) => n.to_int64()
+          _ => match base_codec::json_get(r, "footprint") { Some(Num(n, _)) => n.to_int64(); _ => -1L }
+        }
+        if pid > 0 && bytes >= 0L {
+          out.set(pid, (bytes + 512L) / 1024L)
+        }
+      }
+      Ok(out)
+    }
+    _ => Ok(out)
+  }
+}
+
+/// Builds the `processes` array for `GET /overview`, using `OVERVIEW_MEMORY_DEDUP` (5s TTL + single-flight).
+fn overview_processes_view(w : World, db : sql_db::Db, data : String) -> base_codec::Json {
+  let rows = match db.all("SELECT pgid, started_at, runtime, label FROM processes WHERE runtime != 'job' ORDER BY started_at", []) {
+    Ok(rs) => rs
+    Err(_) => return base_codec::json_arr([])
+  }
+  if rows.length() == 0 { return base_codec::json_arr([]) }
+  let pgids : Array[Int] = []
+  for r in rows {
+    let p = int_column(r, "pgid").to_int()
+    if p > 0 { pgids.push(p) }
+  }
+  let mem = OVERVIEW_MEMORY_DEDUP.get_or_measure(data, pgids, clock_now_ms(w), measure_group_memory_kb).unwrap_or(Map::new())
+  let out : Array[base_codec::Json] = []
+  for r in rows {
+    let p = int_column(r, "pgid").to_int()
+    let rss_mb = match mem.get(p) {
+      Some(kb) => base_codec::json_int64((kb + 512L) / 1024L)
+      None => base_codec::json_null()
+    }
+    out.push(base_codec::json_obj([
+      ("pgid", base_codec::json_int(p)),
+      ("startedAt", base_codec::json_int64(int_column(r, "started_at"))),
+      ("runtime", base_codec::json_str(text_column(r, "runtime"))),
+      ("label", base_codec::json_str(text_column(r, "label"))),
+      ("rssMb", rss_mb),
+    ]))
+  }
+  base_codec::json_arr(out)
+}

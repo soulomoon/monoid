@@ -140,7 +140,10 @@ test("project_manage MCP, proposals/resolve, projects/rename|merge, and presets/
       if (req.method === "POST" && url.includes("/open-apis/im/v1/messages")) {
         if (failNextFeishuPost) {
           failNextFeishuPost = false;
-          try { lastFailedFeishuText = JSON.parse(body?.content || "{}").text || ""; } catch {}
+          try {
+            const c = JSON.parse(body?.content || "{}");
+            lastFailedFeishuText = c.text || c.zh_cn?.content?.[0]?.[0]?.text || "";
+          } catch {}
           res.statusCode = 500;
           res.end(JSON.stringify({ code: 500, msg: "transient error" }));
           return;

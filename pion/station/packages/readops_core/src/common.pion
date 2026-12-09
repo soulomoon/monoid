@@ -12,15 +12,75 @@ import "locate"
 import "sql_db"
 
 /// Unified error type for all `readops_*` operations.
-/// `Refused(status, message)` maps 1:1 to MB `suberror Refused(Int, String)`.
+/// `Refused(status, message)` maps 1:1 to MB `suberror Refused(Int, String)`. `RefusedCoded(status, message, code)`:
+/// one with its station code (`{key, args?}`, plan §8.2) beside its words, sent on as `errorCode`.
 pub enum ReadError {
   Refused(Int, String)
+  RefusedCoded(Int, String, base_codec::Json)
   Sql(sql_db::SqlError)
   App(String)
 }
 
 pub fn refused(status : Int, message : String) -> ReadError {
   ReadError::Refused(status, message)
+}
+
+/// A refusal with its code: `key` with `args` (in the order of its en placeholders) beside `message`. A reader has
+/// no catalog: its words are the English its site gives, and a client says the code in its reader's language.
+pub fn refused_coded(status : Int, message : String, key : String, args : Array[(String, base_codec::Json)] = []) -> ReadError {
+  ReadError::RefusedCoded(status, message, refusal_code(key, args))
+}
+
+/// A refusal no person causes with a current app (tier C): `cause` (English) beside the generic code of `status`.
+pub fn refused_generic(status : Int, cause : String) -> ReadError {
+  match generic_refusal_code(status) {
+    base_codec::Json::Null => ReadError::Refused(status, cause)
+    c => ReadError::RefusedCoded(status, cause, c)
+  }
+}
+
+/// `{key, args?}` (args left out when none).
+pub fn refusal_code(key : String, args : Array[(String, base_codec::Json)] = []) -> base_codec::Json {
+  if args.length() == 0 {
+    base_codec::json_obj([("key", base_codec::json_str(key))])
+  } else {
+    base_codec::json_obj([("key", base_codec::json_str(key)), ("args", base_codec::json_obj(args))])
+  }
+}
+
+/// The generic refusal code of an answer's status: the reader's copy of `station_ops::generic_code` and Node
+/// `genericCode` (a reader cannot depend on station-main; each copy is pinned by its own unit tests).
+/// A status under 400, a 401, 403 or 501 has none (null).
+pub fn generic_refusal_code(status : Int) -> base_codec::Json {
+  if status < 400 || status == 401 || status == 403 || status == 501 {
+    return base_codec::json_null()
+  }
+  let name = if status == 404 || status == 410 {
+    "notFound"
+  } else if status == 409 || status == 412 {
+    "conflict"
+  } else if status == 413 {
+    "tooLarge"
+  } else if status == 408 || status == 429 || status == 503 {
+    "busy"
+  } else if status >= 500 {
+    "failed"
+  } else {
+    "badRequest"
+  }
+  if name == "tooLarge" {
+    refusal_code("station.refused." + name)
+  } else {
+    refusal_code("station.refused." + name, args=[("status", base_codec::json_int(status))])
+  }
+}
+
+/// A refusal's code, when it has one (None: not a refusal, or one without a code).
+pub fn read_error_code(e : ReadError) -> Option[base_codec::Json] {
+  match e {
+    ReadError::RefusedCoded(_, _, c) => Some(c)
+    _ => None
+  }
 }
 
 pub fn map_sql_err(e : sql_db::SqlError) -> ReadError {
@@ -38,6 +98,7 @@ pub fn map_step_err(e : builders_core::StepError) -> ReadError {
 pub fn read_error_message(e : ReadError) -> String {
   match e {
     ReadError::Refused(_, m) => m
+    ReadError::RefusedCoded(_, m, _) => m
     ReadError::Sql(se) => se.message
     ReadError::App(m) => m
   }
@@ -46,14 +107,21 @@ pub fn read_error_message(e : ReadError) -> String {
 // ── Process-lifetime state (`ReaderState`) vs per-outer-request signals (`ReadSignals`) ──
 
 pub struct PlaceCache {
-  pub listed : Map[String, (Double, Array[String])]
-  pub tree_listed : Map[String, (String, Array[String])]
-  pub session_repos : Map[String, (Double, Array[String])]
+  pub mut listed : Map[String, (Double, String, Array[String])]
+  pub mut tree_listed : Map[String, (String, Array[String])]
+  pub mut git_refs : Map[String, (Double, String, Option[(String, Double)])]
+  pub mut session_repos : Map[String, (Double, String, Array[String])]
   pub mut mounted : Option[(Double, Array[String])]
 }
 
 pub fn PlaceCache::new() -> PlaceCache {
-  PlaceCache::{ listed: Map::new(), tree_listed: Map::new(), session_repos: Map::new(), mounted: None }
+  PlaceCache::{
+    listed: Map::new(),
+    tree_listed: Map::new(),
+    git_refs: Map::new(),
+    session_repos: Map::new(),
+    mounted: None,
+  }
 }
 
 /// Process-lifetime state created once per `Reader` and passed explicitly to `readops_*` ops.
@@ -97,10 +165,11 @@ pub fn ReaderState::learn_catalog(self : ReaderState, models : base_codec::Json)
 pub struct ReadSignals {
   pub mut prepare_up_jobs : Option[String]
   pub mut prepare_workspace_up_jobs : Bool
+  pub mut shared_etag : Option[String]
 }
 
 pub fn ReadSignals::new() -> ReadSignals {
-  ReadSignals::{ prepare_up_jobs: None, prepare_workspace_up_jobs: false }
+  ReadSignals::{ prepare_up_jobs: None, prepare_workspace_up_jobs: false, shared_etag: None }
 }
 
 // ── 20 Pure Hoisted Helpers (exact L0 closure) ──
@@ -143,6 +212,16 @@ pub fn js_text(v : base_codec::Json) -> String {
       }
     }
     other => sql_db::stringify_json(other)
+  }
+}
+
+/// Exact string key for an SQLite integer or text ID, preserving full 64-bit integer
+/// precision (> 2^53) from the raw decimal representation whenever present.
+pub fn id_key(v : base_codec::Json) -> String {
+  match v {
+    base_codec::Json::Str(s) => s
+    base_codec::Json::Num(_, repr) => if repr != "" { repr } else { js_text(v) }
+    _ => js_text(v)
   }
 }
 
@@ -552,11 +631,11 @@ pub fn str_split_byte(s : String, sep : Int) -> Array[String] {
   let mut start = 0
   for i in 0..<b.length() {
     if (b[i].to_int() & 0xFF) == sep {
-      out.push(host_shim::str_slice_bytes(s, start, i))
+      out.push(host_shim::slice_bytes_str(b, start, i))
       start = i + 1
     }
   }
-  out.push(host_shim::str_slice_bytes(s, start, b.length()))
+  out.push(host_shim::slice_bytes_str(b, start, b.length()))
   out
 }
 

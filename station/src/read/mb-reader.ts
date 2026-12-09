@@ -6,6 +6,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { accessSync, constants, statSync } from "node:fs";
+import { access as accessAsync, stat as statAsync } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -19,7 +20,7 @@ import { type TelemetryEngine, classifyProgram, readerTelemetry } from "./reader
 /// A read asked of a reader (reader_data `answer`).
 export type Ask = { id: number; op: string; args: any; lang: Lang; names: [string, string][]; processes: [string, string][]; clientKeys: [string, string][]; catalog?: Record<string, unknown> };
 /// A read's answer. `body`: the text as its bytes, as the program gives it (`Said`).
-export type Answer = { id: number; text?: string; body?: Buffer; status?: number; error?: string; prepareUpJobs?: string; prepareWorkspaceUpJobs?: boolean };
+export type Answer = { id: number; text?: string; body?: Buffer; status?: number; error?: string; errorCode?: unknown; prepareUpJobs?: string; prepareWorkspaceUpJobs?: boolean; etag?: string };
 /// Said once, as a reader is ready: how long it took from its first line (its code read in) to its store opened.
 export type Ready = { ready: { loadedMs: number; openedMs: number } };
 
@@ -27,6 +28,16 @@ function isExecutableFile(path: string): boolean {
   try {
     if (!statSync(path).isFile()) return false; // sync: startup/explicit binary resolution, cached on success
     if (platform.os !== "windows") accessSync(path, constants.X_OK); // sync: startup/explicit binary resolution, cached on success
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isExecutableFileAsync(path: string): Promise<boolean> {
+  try {
+    if (!(await statAsync(path)).isFile()) return false;
+    if (platform.os !== "windows") await accessAsync(path, constants.X_OK);
     return true;
   } catch {
     return false;
@@ -42,6 +53,8 @@ let pionBinaryMissUntil = 0;
 export function invalidatePionBinaryCache(): void {
   foundPionBinary.clear();
   pionBinaryMissUntil = 0;
+  foundStationPionBinary.clear();
+  stationPionBinaryMissUntil = 0;
 }
 
 /// The reader/builder binary (`stillfail-pion`):
@@ -68,11 +81,82 @@ export function pionBinary(): string | null {
     : undefined;
   const candidates = [
     fileURLToPath(new URL(`./${platform.exe("stillfail-pion")}`, import.meta.url)),
+    fileURLToPath(new URL(`./${platform.exe("stillfail-station-pion")}`, import.meta.url)),
     hostBuild,
   ];
   const found = candidates.find((p) => p !== undefined && p !== "" && isExecutableFile(p)) ?? null;
   foundPionBinary.set("", found);
   pionBinaryMissUntil = found === null ? wall.now() + PION_BINARY_MISS_COOLDOWN_MS : 0;
+  return found;
+}
+
+const foundStationPionBinary = new Map<string, string | null>();
+let stationPionBinaryMissUntil = 0;
+
+/// The Pion station binary (`stillfail-station-pion`), shipped beside `stillfail-pion` in every station bundle
+/// and reused by the Node station for `stillfail-station-pion agy-upstream-proxy` (zero JS duplicate):
+/// 1. Explicit `STILLFAIL_STATION_PION` env override
+/// 2. Bundled beside the station's code (`stillfail-station-pion` / `stillfail-station-pion.exe`)
+/// 3. Checkout dev build (`pion/station-host/_build/stillfail-station-pion-<host>`)
+export function stationPionBinary(): string | null {
+  const explicitRaw = (process.env.STILLFAIL_STATION_PION?.trim() || process.env.STILLFAIL_MB_STATION_BIN?.trim()) ?? "";
+  if (explicitRaw !== "") {
+    const resolved = resolve(explicitRaw);
+    const cacheKey = `explicit:${resolved}`;
+    const had = foundStationPionBinary.get(cacheKey);
+    if (had !== undefined && had !== null) return had;
+    if (!isExecutableFile(resolved)) return null;
+    foundStationPionBinary.set(cacheKey, resolved);
+    return resolved;
+  }
+  const had = foundStationPionBinary.get("");
+  if (had !== undefined && had !== null) return had;
+  if (had === null && wall.now() < stationPionBinaryMissUntil) return null;
+  const hostBuild = import.meta.url.endsWith(".ts") && platform.buildOs !== null
+    ? fileURLToPath(new URL(`../../../pion/station-host/_build/${platform.exe(`stillfail-station-pion-${platform.buildOs}-${process.arch}`)}`, import.meta.url))
+    : undefined;
+  const candidates = [
+    fileURLToPath(new URL(`./${platform.exe("stillfail-station-pion")}`, import.meta.url)),
+    hostBuild,
+  ];
+  const found = candidates.find((p) => p !== undefined && p !== "" && isExecutableFile(p)) ?? null;
+  foundStationPionBinary.set("", found);
+  stationPionBinaryMissUntil = found === null ? wall.now() + PION_BINARY_MISS_COOLDOWN_MS : 0;
+  return found;
+}
+
+/// Async equivalent of `stationPionBinary()` for runtime paths (such as session opening) that must never perform
+/// synchronous filesystem I/O on the main thread. Shares the same lookup cache.
+export async function findStationPionBinary(): Promise<string | null> {
+  const explicitRaw = (process.env.STILLFAIL_STATION_PION?.trim() || process.env.STILLFAIL_MB_STATION_BIN?.trim()) ?? "";
+  if (explicitRaw !== "") {
+    const resolved = resolve(explicitRaw);
+    const cacheKey = `explicit:${resolved}`;
+    const had = foundStationPionBinary.get(cacheKey);
+    if (had !== undefined && had !== null) return had;
+    if (!(await isExecutableFileAsync(resolved))) return null;
+    foundStationPionBinary.set(cacheKey, resolved);
+    return resolved;
+  }
+  const had = foundStationPionBinary.get("");
+  if (had !== undefined && had !== null) return had;
+  if (had === null && wall.now() < stationPionBinaryMissUntil) return null;
+  const hostBuild = import.meta.url.endsWith(".ts") && platform.buildOs !== null
+    ? fileURLToPath(new URL(`../../../pion/station-host/_build/${platform.exe(`stillfail-station-pion-${platform.buildOs}-${process.arch}`)}`, import.meta.url))
+    : undefined;
+  const candidates = [
+    fileURLToPath(new URL(`./${platform.exe("stillfail-station-pion")}`, import.meta.url)),
+    hostBuild,
+  ];
+  let found: string | null = null;
+  for (const p of candidates) {
+    if (p !== undefined && p !== "" && (await isExecutableFileAsync(p))) {
+      found = p;
+      break;
+    }
+  }
+  foundStationPionBinary.set("", found);
+  stationPionBinaryMissUntil = found === null ? wall.now() + PION_BINARY_MISS_COOLDOWN_MS : 0;
   return found;
 }
 
@@ -109,6 +193,14 @@ export interface ReaderLike {
 /// What a program says on its stdout: a line of JSON at a time, each told whole as it ends; a line that says `bytes` has
 /// that many bytes after it, its body, told with it as `body` as they are (the reader's answer: stillfail-pion `say_answer`),
 /// never decoded or unescaped here. A line is ended by its `\n` alone (readline also took U+2028 and U+2029 for ends).
+export type SaidOptions = {
+  /// Strict JSON-line mode: never interpret `{ bytes: N }` as a binary-body frame header, reject empty or
+  /// non-JSON lines, and optionally cap line length via `maxLineBytes` (calling `onMalformed` instead of skipping).
+  jsonLinesOnly?: boolean;
+  maxLineBytes?: number;
+  onMalformed?: (error: Error) => void;
+};
+
 export class Said {
   #carry: Buffer[] = [];
   #size = 0;
@@ -116,9 +208,28 @@ export class Said {
   #head: Record<string, unknown> | null = null;
   #wanted = 0;
   readonly #tell: (said: unknown) => void;
-  constructor(tell: (said: unknown) => void) { this.#tell = tell; }
+  readonly #jsonLinesOnly: boolean;
+  readonly #maxLineBytes: number;
+  readonly #onMalformed: ((error: Error) => void) | undefined;
+  #broken = false;
+  constructor(tell: (said: unknown) => void, options: SaidOptions = {}) {
+    this.#tell = tell;
+    this.#jsonLinesOnly = options.jsonLinesOnly === true;
+    this.#maxLineBytes = options.maxLineBytes ?? Infinity;
+    this.#onMalformed = options.onMalformed;
+  }
+
+  #failMalformed(message: string) {
+    this.#broken = true;
+    this.#carry = [];
+    this.#size = 0;
+    this.#head = null;
+    this.#wanted = 0;
+    this.#onMalformed?.(new Error(message));
+  }
 
   push(bytes: Buffer) {
+    if (this.#broken) return;
     let at = 0;
     while (at < bytes.length) {
       if (this.#head !== null) {
@@ -137,8 +248,18 @@ export class Said {
       }
       const end = bytes.indexOf(10, at);
       if (end < 0) {
+        const chunkLen = bytes.length - at;
+        if (this.#jsonLinesOnly && this.#size + chunkLen > this.#maxLineBytes) {
+          this.#failMalformed(`a reader program emitted a line exceeding ${this.#maxLineBytes} bytes`);
+          return;
+        }
         this.#carry.push(bytes.subarray(at));
-        this.#size += bytes.length - at;
+        this.#size += chunkLen;
+        return;
+      }
+      const partLen = end - at;
+      if (this.#jsonLinesOnly && this.#size + partLen > this.#maxLineBytes) {
+        this.#failMalformed(`the measure's program emitted a line exceeding ${this.#maxLineBytes} bytes`);
         return;
       }
       this.#carry.push(bytes.subarray(at, end));
@@ -146,48 +267,81 @@ export class Said {
       this.#carry = [];
       this.#size = 0;
       at = end + 1;
-      if (line === "") continue;
+      if (line === "") {
+        if (this.#jsonLinesOnly) {
+          this.#failMalformed("a reader program returned an empty line");
+          return;
+        }
+        continue;
+      }
       let head: unknown;
       try { head = JSON.parse(line); }
       catch {
         log.warn("readers", "a reader program said what is not JSON", { line: line.slice(0, 200) });
-        continue;
-      }
-      const wanted = (head as { bytes?: unknown } | null)?.bytes;
-      if (typeof wanted === "number" && Number.isInteger(wanted) && wanted >= 0) {
-        const { bytes: _, ...rest } = head as Record<string, unknown>;
-        this.#head = rest;
-        this.#wanted = wanted;
-        if (wanted === 0) {
-          this.#head = null;
-          this.#tell({ ...rest, body: Buffer.alloc(0) });
+        if (this.#jsonLinesOnly) {
+          this.#failMalformed("a reader program returned non-JSON output");
+          return;
         }
         continue;
+      }
+      if (!this.#jsonLinesOnly) {
+        const wanted = (head as { bytes?: unknown } | null)?.bytes;
+        if (typeof wanted === "number" && Number.isInteger(wanted) && wanted >= 0) {
+          const { bytes: _, ...rest } = head as Record<string, unknown>;
+          this.#head = rest;
+          this.#wanted = wanted;
+          if (wanted === 0) {
+            this.#head = null;
+            this.#tell({ ...rest, body: Buffer.alloc(0) });
+          }
+          continue;
+        }
       }
       this.#tell(head);
     }
   }
 }
 
-/// The builders nobody waits on: what the station drives itself, a batch at a time (MbBackfill's kinds), the export
-/// of the chats' copies, and a directory's size measured on disk (sessions/footprint.ts). Every other builder answers a request as it is asked (a search, the vault's uses, the usage
-/// page, a live session found, the outflow's chats), or holds the backfill permit for its batch as a read waits on it
-/// (read/requested-builder.ts), or is waited on by a person (a restore, the mesh's): under PRIO_DARWIN_BG's throttled IO
-/// on a busy Mac each would take many times as long, holding up the person or the permit.
-const BACKGROUND_BUILDERS = new Set(["replica-export", "footprint", "session-backfill", "post-blocks", "session-counts", "usage-counter", "usage-retire", "signin-save"]);
+/// Non-interactive builders that never acquire SQLite write locks on `stillfail.db` (`replica-export`, `footprint`):
+/// safe under `platform.backgrounded` (`taskpolicy -b` = `PRIO_DARWIN_BG` + `IOPOL_THROTTLE` on macOS, `ionice` + `nice`
+/// on Linux) so their disk scans yield to foreground work without write-lock priority inversion.
+const BACKGROUND_BUILDERS = new Set(["replica-export", "footprint"]);
 
-/// Whether the program with `args` is the station's background work by default: a builder of BACKGROUND_BUILDERS
+/// Non-interactive background builders that acquire `BEGIN IMMEDIATE` write locks on `stillfail.db` (`MbBackfill` and
+/// `usage-counter`): yield CPU via `platform.lowered(..., 10)` (`nice -n 10`) instead of `platform.backgrounded`.
+/// Under macOS `taskpolicy -b` (`PRIO_DARWIN_BG` + `IOPOL_THROTTLE`), a process holding SQLite's cross-process WAL
+/// write lock has no kernel priority inheritance and can stall hundreds of times slower under heavy load, blocking
+/// foreground main-thread writes until `database is locked`.
+const LOWERED_BUILDERS = new Set(["usage-cache", "usage-counter", "usage-retire", "session-backfill", "post-blocks", "session-counts", "signin-save"]);
+
+/// CPU nice step used for SQLite-writing background builders (`platform.lowered`).
+export const BUILDER_NICE = 10;
+
+/// Whether the program with `args` is disk-background work by default: a builder of BACKGROUND_BUILDERS
 /// (`--builder <kind>`). The readers that answer devices as they ask (`--data`, `--serve`, `--sessions`) are not.
 export function backgroundByDefault(args: readonly string[]): boolean {
   const at = args.indexOf("--builder");
   return at >= 0 && BACKGROUND_BUILDERS.has(args[at + 1] ?? "");
 }
 
-/// What is spawned for the program `binary` with `args`: under platform.backgrounded when it is background work
-/// (`background`, else backgroundByDefault), so the builders scanning the database and the disk on their own yield the
-/// CPU and the disk to the station's foreground and the agents'; as it is otherwise.
-export function mbSpawned(binary: string, args: string[], options: { background?: boolean } = {}): [string, string[]] {
-  return (options.background ?? backgroundByDefault(args)) ? platform.backgrounded(binary, args) : [binary, args];
+/// Whether the program with `args` is a SQLite-writing background builder by default: a builder of LOWERED_BUILDERS
+/// (`--builder <kind>`), run with lowered CPU priority (`nice`) without `PRIO_DARWIN_BG` / `IOPOL_THROTTLE`.
+export function loweredByDefault(args: readonly string[]): boolean {
+  const at = args.indexOf("--builder");
+  return at >= 0 && LOWERED_BUILDERS.has(args[at + 1] ?? "");
+}
+
+/// What is spawned for the program `binary` with `args`:
+/// - `platform.backgrounded` when `options.background === true` or `backgroundByDefault(args)` (unless opted out);
+/// - `platform.lowered(..., BUILDER_NICE)` when `options.lowered === true` or `loweredByDefault(args)` (unless opted out);
+/// - `[binary, args]` otherwise.
+export function mbSpawned(binary: string, args: string[], options: { background?: boolean; lowered?: boolean } = {}): [string, string[]] {
+  if (options.background === true) return platform.backgrounded(binary, args);
+  if (options.lowered === true) return platform.lowered(binary, args, BUILDER_NICE);
+  if (options.background === false) return [binary, args];
+  if (backgroundByDefault(args)) return platform.backgrounded(binary, args);
+  if (options.lowered !== false && loweredByDefault(args)) return platform.lowered(binary, args, BUILDER_NICE);
+  return [binary, args];
 }
 
 /// The most of what is written to a program's stdin that it has not read yet, which Node keeps: a program that stopped
@@ -243,14 +397,21 @@ export class MbProcess extends EventEmitter {
   }
 
   /// `options.background`: whether it runs as the system's background work (mbSpawned), else as its args say;
-  /// `stdinMost`: STDIN_MOST but in tests; `engine`/`mode`: explicit telemetry identity when known at spawn.
-  constructor(binary: string, args: string[], options: { background?: boolean; stdinMost?: number; engine?: TelemetryEngine; mode?: string } = {}) {
+  /// `stdinMost`: STDIN_MOST but in tests; `engine`/`mode`: explicit telemetry identity when known at spawn;
+  /// `jsonLinesOnly`/`maxLineBytes`: strict bounded JSON-line mode emitting `"malformed"` instead of skipping bad lines
+  /// or interpreting `{ bytes: N }` as a binary-body frame header.
+  constructor(
+    binary: string,
+    args: string[],
+    options: { background?: boolean; lowered?: boolean; stdinMost?: number; engine?: TelemetryEngine; mode?: string; jsonLinesOnly?: boolean; maxLineBytes?: number } = {},
+  ) {
     super();
     const identity = classifyProgram(binary, args);
     this.engine = options.engine ?? identity.engine;
     this.mode = options.mode ?? identity.mode;
-    const background = options.background ?? backgroundByDefault(args);
-    const [command, given] = mbSpawned(binary, args, { background });
+    const background = options.background === true || options.lowered === true
+      || (options.background !== false && (backgroundByDefault(args) || (options.lowered !== false && loweredByDefault(args))));
+    const [command, given] = mbSpawned(binary, args, { background: options.background, lowered: options.lowered });
     this.#wrapped = command !== binary;
     this.#args = args;
     this.#stdinMost = options.stdinMost ?? STDIN_MOST;
@@ -302,7 +463,12 @@ export class MbProcess extends EventEmitter {
       }
     });
     if (this.#child.pid !== undefined) MbProcess.#live.set(this, { pid: this.#child.pid, binary, args, background, startedAt: wall.now(), engine: this.engine, mode: this.mode });
-    const said = new Said((answer) => this.emit("message", answer));
+    const said = new Said(
+      (answer) => this.emit("message", answer),
+      options.jsonLinesOnly
+        ? { jsonLinesOnly: true, maxLineBytes: options.maxLineBytes, onMalformed: (err) => this.emit("malformed", err) }
+        : undefined,
+    );
     this.#child.stdout?.on("data", (bytes: Buffer) => {
       if (bytes.length > 0 && !this.#sawStdout) {
         this.#sawStdout = true;
@@ -475,8 +641,9 @@ export class MbBackfill extends EventEmitter {
   }
 
   #spawn(binary: string) {
-    // (a backfill is the station's own, nobody waiting on it: the system's background work, whatever its kind)
-    const proc = new MbProcess(binary, this.#args, { background: true });
+    // Backfills write to `stillfail.db` under `BEGIN IMMEDIATE` and hold the backfill permit: lower CPU priority
+    // (`nice -n 10`) without macOS `PRIO_DARWIN_BG` / `IOPOL_THROTTLE` so they never invert SQLite write locks.
+    const proc = new MbProcess(binary, this.#args, { lowered: true });
     this.#process = proc;
     proc.on("message", (result: { done: boolean; error?: string }) => {
       if (this.#askedAt > 0) {

@@ -1,7 +1,14 @@
+import "base_codec"
+import "form"
+import "jscase"
+import "sql_db"
 import "station_cloud"
+import "station_rules_bridge"
 import "station_sys"
+import "station_vault"
 import "host_native"
 import "lock"
+import "vault"
 
 fn absent(path : String) -> Bool {
   match station_sys::lstat_raw_err(path) { Err(-2) => true; _ => false }
@@ -56,4 +63,211 @@ fn workspace_lock_with(data : String, id : String, ws : String, files : station_
 
 fn workspace_lock(w : World, data : String, id : String, ws : String) -> Option[lock::LockState] {
   workspace_lock_with(data, id, ws, host_native::cloud_files(w), clock_now_ms(w))
+}
+
+// Read `<data>/mesh/seen-devices.json` into member email & role maps for `ws`.
+// Latest `last_seen` per `sub` wins so a newer mesh hello (`saw`) overrides a stale `remember` role.
+fn read_seen_members(data : String, ws : String, files : station_cloud::CloudFs) -> (Map[String, String], Map[String, String]) {
+  let emails : Map[String, String] = Map::new()
+  let roles : Map[String, String] = Map::new()
+  let best_seen : Map[String, Int64] = Map::new()
+  if data == "" || ws == "" { return (emails, roles) }
+  let raw = match (files.read_text)(data + "/mesh/seen-devices.json") {
+    Ok(Some(text)) => text
+    _ => return (emails, roles)
+  }
+  let items = match base_codec::json_parse(raw) {
+    Ok(Arr(a)) => a
+    _ => return (emails, roles)
+  }
+  for it in items {
+    let row_ws = field(it, "workspace")
+    if row_ws != ws { continue }
+    let sub = field(it, "sub")
+    if sub == "" { continue }
+    let seen = match base_codec::json_get(it, "last_seen") {
+      Some(Num(n, _)) => n.to_int64()
+      _ => match base_codec::json_get(it, "lastSeen") {
+        Some(Num(n, _)) => n.to_int64()
+        _ => 0L
+      }
+    }
+    let prev = best_seen.get(sub).unwrap_or(-1L)
+    let email = jscase::lower(field(it, "email").trim())
+    let role = field(it, "role").trim()
+    if seen >= prev {
+      best_seen.set(sub, seen)
+      if email != "" { emails.set(sub, email) }
+      if role != "" { roles.set(sub, role) }
+    } else {
+      if email != "" && !emails.contains(sub) { emails.set(sub, email) }
+      if role != "" && !roles.contains(sub) { roles.set(sub, role) }
+    }
+  }
+  (emails, roles)
+}
+
+fn personal_lock_sources_from(
+  data : String,
+  ws : String,
+  store : station_cloud::CloudStore,
+  files : station_cloud::CloudFs,
+  db : Option[sql_db::Db] = None,
+) -> station_cloud::PersonalLockSources {
+  let (member_emails, member_roles) = read_seen_members(data, ws, files)
+  let vaults_out : Array[station_cloud::VaultRecordSummary] = []
+  let boxes_out : Array[station_cloud::BoxCertSummary] = []
+  match db {
+    Some(d) => {
+      match d.all("SELECT body FROM vaults WHERE ws = ?", [text(ws)]) {
+        Ok(rows) => {
+          for r in rows {
+            match base_codec::json_parse(row_text(r, "body")) {
+              Ok(body) => {
+                let owner = field(body, "owner")
+                let deleted = base_codec::json_get(body, "deleted") is Some(Bool(true))
+                let sig_key = match base_codec::json_get(body, "sig") {
+                  Some(sig) => field(sig, "key")
+                  None => ""
+                }
+                let members = arr(body, "members")
+                if owner != "" {
+                  vaults_out.push(station_cloud::VaultRecordSummary::{ owner, deleted, sig_key, members })
+                }
+              }
+              Err(_) => ()
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      match d.all("SELECT body FROM vault_boxes WHERE ws = ?", [text(ws)]) {
+        Ok(rows) => {
+          for r in rows {
+            match base_codec::json_parse(row_text(r, "body")) {
+              Ok(body) => {
+                let device = field(body, "device")
+                let at = integer(body, "at").unwrap_or(0L)
+                if device != "" {
+                  boxes_out.push(station_cloud::BoxCertSummary::{
+                    device,
+                    at,
+                    raw: station_rules_bridge::base_to_form(body),
+                  })
+                }
+              }
+              Err(_) => ()
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    None => ()
+  }
+  let vc = station_rules_bridge::vault_crypto_with(None)
+  station_cloud::PersonalLockSources::{
+    chains: store.person_chains,
+    member_emails,
+    member_roles,
+    vaults: vaults_out,
+    boxes: boxes_out,
+    cert_ok: fn(l : lock::LockState, c : station_cloud::BoxCertSummary) -> Bool {
+      vault::cert_ok(station_vault::lock_view_of(l), Some(c.raw), false, vc) is None
+    },
+  }
+}
+
+// Vault lock for `ws` (1:1 with `Cloud.vaultLock`):
+// - In security mode: returns the pinned workspace lock (`genesis != ""`), or `None` if waiting/broken/unadmitted.
+// - Outside security mode: returns the synthesized `personal_vault_lock` (`genesis == ""`) from kept personal
+//   chains + seen members + workspace vault/box records, or `None` if not enrolled in `ws` or pending/rig.
+fn vault_lock_with(
+  data : String,
+  id : String,
+  ws : String,
+  files : station_cloud::CloudFs,
+  now_ms : Int64,
+  db : Option[sql_db::Db] = None,
+) -> Option[lock::LockState] {
+  if !valid_workspace(ws) { return None }
+  let store = station_cloud::CloudStore::open(data, files)
+  let s = match store.state { Some(s) if s.removed_at.is_none() && s.station == id => s; _ => return None }
+  let pending = if s.workspace == ws { station_cloud::pending_lock_path(data) } else { station_cloud::joined_pending_path(data, ws) }
+  if (files.exists)(pending) || s.rig_due.contains(ws) { return None }
+  let now = now_ms.to_double() / 1000.0
+  match store.membership(ws, now) { Some(m) if m.rig.is_none() => (); _ => return None }
+  match store.locked(now, ws=Some(ws)) {
+    Some(e) if !e.waiting => match e.state { Some(l) if l.ws == ws && !l.disabled && l.stations.contains(id) => Some(l); _ => None }
+    Some(_) => None
+    None => {
+      let sources = personal_lock_sources_from(data, ws, store, files, db=db)
+      Some(station_cloud::personal_vault_lock(ws, sources))
+    }
+  }
+}
+
+fn vault_lock(w : World, data : String, id : String, ws : String, db : Option[sql_db::Db] = None) -> Option[lock::LockState] {
+  vault_lock_with(data, id, ws, host_native::cloud_files(w), clock_now_ms(w), db=db)
+}
+
+fn personal_chains_for_boxes(
+  data : String,
+  ws : String,
+  files : station_cloud::CloudFs,
+  db : Option[sql_db::Db],
+) -> form::Json {
+  let store = station_cloud::CloudStore::open(data, files)
+  let sources = personal_lock_sources_from(data, ws, store, files, db=db)
+  let chains = station_cloud::personal_vault_chains(ws, sources)
+  let out : Array[(String, form::Json)] = []
+  for k in chains.keys() {
+    match chains.get(k) {
+      Some(c) => out.push((k, form::Json::Arr(c)))
+      None => ()
+    }
+  }
+  form::Json::Obj(out)
+}
+
+fn personal_own_chains_for_boxes(
+  data : String,
+  ws : String,
+  sub : String,
+  files : station_cloud::CloudFs,
+  db : Option[sql_db::Db],
+) -> Array[form::Json] {
+  let store = station_cloud::CloudStore::open(data, files)
+  let sources = personal_lock_sources_from(data, ws, store, files, db=db)
+  let chains = station_cloud::personal_own_vault_chains(sources, sub)
+  let out : Array[form::Json] = []
+  for i in 0..<chains.length() {
+    out.push(form::Json::Arr(chains[i]))
+  }
+  out
+}
+
+fn personal_chain_paths_for_boxes(
+  data : String,
+  ws : String,
+  files : station_cloud::CloudFs,
+  db : Option[sql_db::Db],
+) -> form::Json {
+  let store = station_cloud::CloudStore::open(data, files)
+  let sources = personal_lock_sources_from(data, ws, store, files, db=db)
+  let paths = station_cloud::personal_vault_chain_paths(ws, sources)
+  let out : Array[(String, form::Json)] = []
+  for k in paths.keys() {
+    match paths.get(k) {
+      Some(ps) => {
+        let arr : Array[form::Json] = []
+        for j in 0..<ps.length() {
+          arr.push(form::Json::Arr(ps[j]))
+        }
+        out.push((k, form::Json::Arr(arr)))
+      }
+      None => ()
+    }
+  }
+  form::Json::Obj(out)
 }

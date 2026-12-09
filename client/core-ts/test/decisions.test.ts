@@ -202,9 +202,40 @@ test("a_rows_mark_for_its_viewer_waits_only_on_what_they_decide", () => {
   const need: J = { state: "block", creator: { email: "ana@x.com" }, need: { seq: 7, message: { seq: 7, text: "要 key" } } };
   assert.deepEqual([d.tone(need, ana), d.tone(need, lin)], ["wait", "busy"]);
   assert.equal(d.tone({ ...need, opener: { led: true } }, ana), "busy");
-  // (an agent needing someone where its station says not what: whoever looks, as before)
-  assert.equal(d.tone({ state: "block" }, lin), "wait");
-  assert.equal(d.tone({ state: "failed", card: row.card }, lin), "alert");
+  // (an agent needing someone where its station says not what, e.g. an external-connect thread with no still.fail chat
+  // thread: not running and nothing the viewer can answer here, so neither 等你处理 nor 工作中)
+  assert.equal(d.tone({ state: "block" }, lin), null);
+  assert.equal(d.presentRow({ state: "block", mine: true, unread: true }, lin).tone, undefined);
+  // (a failure is its starter's alone, as the bell tells it: another's lights nothing red)
+  // (another's failure whose card a colleague decides: at work for the viewer, as any card of a colleague's)
+  assert.equal(d.tone({ state: "failed", card: row.card }, lin), "busy");
+  assert.equal(d.tone({ state: "failed" }, lin), null);
+  assert.equal(d.tone({ state: "failed", mine: true, creator: { email: "lin@x.com" } }, lin), "alert");
+  assert.equal(d.tone({ state: "failed", mine: true, creator: { email: "ana@x.com" } }, lin), null);
+  // (one they take part in and did not start is read or unread as any other)
+  assert.equal(d.tone({ state: "failed", mine: true, unread: true, creator: { email: "ana@x.com" } }, lin), "done");
+});
+
+test("the_sidebars_mark_and_the_bells_are_one_rule", () => {
+  const lin = { id: "lin@example.com", email: "lin@example.com" };
+  const card = (assignee: string): J => ({ ...textCard(5), card: { type: "text", assignee } });
+  // Unread, of a chat someone else started and the viewer takes no part in: no blue mark (the bell lists none either).
+  assert.equal(d.attention({ state: null, unread: true, mine: false }, lin), null);
+  assert.equal(d.presentRow({ state: null, unread: true, mine: false }, lin).tone, undefined);
+  assert.equal(d.presentRow({ state: null, unread: true }, lin).tone, undefined, "a row that does not say: none");
+  assert.equal(d.presentRow({ state: null, unread: true, mine: true }, lin).tone, "done");
+  // An agent still asking what the viewer let go of: nothing asks them, nor is it unread under it.
+  const letGo: J = { state: "block", mine: true, unread: true, creator: { email: "lin@example.com" }, card: { ...card("lin@example.com"), dismissed: true } };
+  assert.equal(d.attention(letGo, lin, "block"), null);
+  const shown = d.presentRow(letGo, lin);
+  assert.deepEqual([shown.state, shown.tone], [undefined, undefined]);
+  // A card of theirs in a chat that then went wrong: theirs to answer first, as the bell lists it.
+  assert.equal(d.attention({ mine: true, creator: { email: "lin@example.com" }, card: card("lin@example.com") }, lin, "failed"), "wait");
+  // A colleague deciding: at work for the viewer, unread or not (the bell counts nothing of it).
+  assert.equal(d.attention({ state: null, mine: true, unread: true, card: card("ana@example.com") }, lin), "busy");
+  // What it asks left out (`asks` false, as rowTone reads it once answered here and for the `chat.tone` column).
+  assert.equal(d.attention({ state: null, mine: true, unread: true, card: card("ana@example.com") }, lin, null, false), "done");
+  assert.equal(d.attention({ state: "block", mine: true, unread: true }, null, "block", false), null);
 });
 
 const said = (seq: number, kind: string, text: string): J => ({ seq, ts: `9.00000${seq}`, authorKind: kind, text, quotes: [], mine: false, by: { name: kind === "person" ? "林晓" : "Claude" } });
@@ -498,4 +529,34 @@ test("a_picked_approval_option_is_the_cards_own_label_and_id_however_it_was_show
   inLang("ja", () => assert.deepEqual(d.resolveOption(row(mcpCard(true)), "承認して適用")?.label, "批准并应用"));
   inLang("ko", () => assert.deepEqual(d.resolveOption(row(retireCard("start")), "이전 시작")?.id, "confirm"));
   inLang("zh-TW", () => assert.deepEqual(d.resolveOption(row(moveCard(true)), "先不遷")?.id, "decline"));
+});
+
+// (the same cards and what they show as pion/client-core's views `chat_password_card_test.pion` holds the Pion core to)
+const PLUGIN_CARDS: [string, string][] = [
+  [
+    '{"type":"plugin","plugin":{"request":"pa_0123456789abcdef0123456789abcdef","ws":"ws-plugins","kind":"install","pluginId":"dev.example.ask","version":"1.2.0","name":"Ask demo","wasmSize":524288,"status":"pending"}}',
+    '{"type":"plugin","pluginAsk":{"request":"pa_0123456789abcdef0123456789abcdef","ws":"ws-plugins","kind":"install","pluginId":"dev.example.ask","version":"1.2.0","name":"Ask demo","wasmSize":524288}}',
+  ],
+  [
+    `{"type":"plugin","assignee":"lin@example.com","plugin":{"request":" pa_1 ","ws":"ws-plugins","kind":"reapprove","pluginId":"dev.example.ask","version":"1.2.0","name":"${"名".repeat(22)}","wasmSize":4194305,"status":"pending","outcome":{"status":"approved"}}}`,
+    '{"type":"plugin","assignee":"lin@example.com","pluginAsk":{"request":"pa_1","ws":"ws-plugins","kind":"reapprove","pluginId":"dev.example.ask","version":"1.2.0","name":"","wasmSize":0,"status":"approved"}}',
+  ],
+  ['{"type":"plugin","plugin":{"request":"pa_2","pluginId":"p.q","kind":"other","status":"expired"}}', '{"type":"plugin","pluginAsk":{"request":"pa_2","ws":"","kind":"install","pluginId":"p.q","version":"","name":"","wasmSize":0,"status":"expired"}}'],
+  ['{"type":"plugin","plugin":{"request":"pa_3","pluginId":"p.q","status":"weird"}}', '{"type":"plugin","pluginAsk":{"request":"pa_3","ws":"","kind":"install","pluginId":"p.q","version":"","name":"","wasmSize":0}}'],
+  ['{"type":"plugin","plugin":{"pluginId":"p.q"}}', '{"type":"plugin"}'],
+  [`{"type":"plugin","plugin":{"request":"pa_4","pluginId":"${"p".repeat(65)}"}}`, '{"type":"plugin"}'],
+];
+
+test("a plugin ask's card says which plugin, its module's size and how it ended, nothing it may do", () => {
+  for (const [raw, shown] of PLUGIN_CARDS) {
+    const v = d.cardShown(JSON.parse(raw));
+    assert.equal(JSON.stringify(v), shown, raw);
+    shape("MessageCard", v);
+  }
+  // (the same ask twice is one: the earlier card keeps no ask)
+  const card = JSON.parse(PLUGIN_CARDS[0]![0]);
+  const msgs = [1, 2].map((seq) => ({ seq, ts: `9.00000${seq}`, authorKind: "agent", card }));
+  const out = d.inMessages(msgs as J, null, []);
+  assert.equal((out[0] as J).card.pluginAsk, undefined);
+  assert.equal((out[1] as J).card.pluginAsk.request, "pa_0123456789abcdef0123456789abcdef");
 });

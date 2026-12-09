@@ -1,0 +1,376 @@
+import "base_codec"
+import "flate"
+
+// Simulator framebuffer mask PDF parser (`screens/sim-mask.ts`): reads the panel's
+// MediaBox and first curved outline from compressed (FlateDecode) or uncompressed PDF
+// content streams, computing each corner radius as a share of the panel's width.
+
+let SIM_MASK_CURVE_STEPS : Int = 16
+let SIM_MASK_MAX_PDF_BYTES : Int = 8 * 1024 * 1024
+let SIM_MASK_MAX_INFLATE_TOTAL : Int = 8 * 1024 * 1024
+let SIM_MASK_MAX_STREAMS : Int = 64
+let SIM_MASK_MAX_FAILED_STREAMS : Int = 8
+let SIM_MASK_FAIL_STREAM_PENALTY : Int = 65536
+let SIM_MASK_MAX_TOKENS : Int = 65536
+let SIM_MASK_MAX_TOKEN_LEN : Int = 64
+let SIM_MASK_MAX_OPERANDS : Int = 64
+let SIM_MASK_MAX_POINTS : Int = 16384
+
+fn sim_mask_is_ws(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn sim_mask_is_digit(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn sim_mask_sqrt(x : Double) -> Double {
+  if x <= 0.0 { return 0.0 }
+  let mut g = if x > 1.0 { x } else { 1.0 }
+  for _ in 0..<32 {
+    g = 0.5 * (g + x / g)
+  }
+  g
+}
+
+fn sim_mask_bytes_match(data : Bytes, at : Int, pat : Bytes) -> Bool {
+  if at < 0 || at + pat.length() > data.length() { return false }
+  for i in 0..<pat.length() {
+    if data[at + i] != pat[i] { return false }
+  }
+  true
+}
+
+fn sim_mask_find_bytes(data : Bytes, pat : Bytes, from : Int) -> Int {
+  let limit = data.length() - pat.length()
+  if limit < from { return -1 }
+  let mut i = from
+  while i <= limit {
+    if sim_mask_bytes_match(data, i, pat) { return i }
+    i += 1
+  }
+  -1
+}
+
+fn sim_mask_skip_ws(data : Bytes, start : Int) -> Int {
+  let mut i = start
+  while i < data.length() && sim_mask_is_ws(data[i].to_int()) { i += 1 }
+  i
+}
+
+// Consumes `0` or `0.0+` followed by whitespace; returns next index or -1.
+fn sim_mask_skip_zero(data : Bytes, start : Int) -> Int {
+  let i = sim_mask_skip_ws(data, start)
+  if i >= data.length() || data[i].to_int() != 48 { return -1 }
+  let mut j = i + 1
+  if j < data.length() && data[j].to_int() == 46 {
+    j += 1
+    let dot_start = j
+    while j < data.length() && data[j].to_int() == 48 { j += 1 }
+    if j == dot_start { return -1 }
+  }
+  if j >= data.length() || !sim_mask_is_ws(data[j].to_int()) { return -1 }
+  j
+}
+
+fn sim_mask_parse_double(s : String) -> Option[Double] {
+  if s == "" { return None }
+  let mut norm = s
+  if norm.starts_with("+") { norm = norm.slice(1, norm.length()) }
+  if norm.starts_with(".") { norm = "0" + norm }
+  if norm.starts_with("-.") { norm = "-0." + norm.slice(2, norm.length()) }
+  match base_codec::json_parse(norm) {
+    Ok(Num(v, _)) if v == v => Some(v)
+    _ => None
+  }
+}
+
+fn sim_mask_parse_pos_num(data : Bytes, start : Int) -> Option[(Double, Int)] {
+  let i = sim_mask_skip_ws(data, start)
+  let mut j = i
+  let mut has_digit = false
+  while j < data.length() && (sim_mask_is_digit(data[j].to_int()) || data[j].to_int() == 46) {
+    if sim_mask_is_digit(data[j].to_int()) { has_digit = true }
+    j += 1
+  }
+  if !has_digit { return None }
+  let s = data.slice(i, j).to_string()
+  match sim_mask_parse_double(s) {
+    Some(v) if v > 0.0 => Some((v, j))
+    _ => None
+  }
+}
+
+fn sim_mask_media_box(pdf : Bytes) -> Option[(Double, Double)] {
+  let pat = "/MediaBox".to_bytes()
+  let mut pos = 0
+  while pos < pdf.length() {
+    let at = sim_mask_find_bytes(pdf, pat, pos)
+    if at < 0 { return None }
+    let mut i = sim_mask_skip_ws(pdf, at + pat.length())
+    if i < pdf.length() && pdf[i].to_int() == 91 {
+      i += 1
+      let z1 = sim_mask_skip_zero(pdf, i)
+      if z1 >= 0 {
+        let z2 = sim_mask_skip_zero(pdf, z1)
+        if z2 >= 0 {
+          if let Some((w, j1)) = sim_mask_parse_pos_num(pdf, z2) {
+            if let Some((h, j2)) = sim_mask_parse_pos_num(pdf, j1) {
+              let k = sim_mask_skip_ws(pdf, j2)
+              if k < pdf.length() && pdf[k].to_int() == 93 {
+                return Some((w, h))
+              }
+            }
+          }
+        }
+      }
+    }
+    pos = at + pat.length()
+  }
+  None
+}
+
+fn sim_mask_stream_has_flate(pdf : Bytes, stream_at : Int) -> Bool {
+  let lookback = if stream_at > 512 { stream_at - 512 } else { 0 }
+  let flate_pat = "/FlateDecode".to_bytes()
+  let endobj_pat = "endobj".to_bytes()
+  let endstream_pat = "endstream".to_bytes()
+  let mut start = lookback
+  let eo = sim_mask_find_bytes(pdf, endobj_pat, lookback)
+  if eo >= 0 && eo < stream_at { start = eo + endobj_pat.length() }
+  let es = sim_mask_find_bytes(pdf, endstream_pat, start)
+  if es >= 0 && es < stream_at { start = es + endstream_pat.length() }
+  let hit = sim_mask_find_bytes(pdf, flate_pat, start)
+  hit >= 0 && hit < stream_at
+}
+
+fn sim_mask_looks_zlib(body : Bytes) -> Bool {
+  if body.length() < 2 { return false }
+  let b0 = body[0].to_int()
+  let b1 = body[1].to_int()
+  (b0 & 15) == 8 && ((b0 * 256 + b1) % 31) == 0
+}
+
+// Inflates a FlateDecode/zlib stream within `budget` bytes, returning None on error/overflow
+// (never falling back to raw compressed bytes). Uncompressed streams pass through within `budget`.
+fn sim_mask_decode_stream(body : Bytes, declared_flate : Bool, budget : Int) -> Option[Bytes] {
+  if budget <= 0 { return None }
+  if declared_flate || sim_mask_looks_zlib(body) {
+    match flate::zlib_decompress_with_limit(body, budget) {
+      Ok(out) => return Some(out)
+      Err(_) => ()
+    }
+    // PDF streams commonly have trailing CR/LF before `endstream`.
+    let mut end = body.length()
+    while end > 0 && (body[end - 1].to_int() == 10 || body[end - 1].to_int() == 13) { end -= 1 }
+    if end < body.length() {
+      match flate::zlib_decompress_with_limit(body.slice(0, end), budget) {
+        Ok(out) => return Some(out)
+        Err(_) => ()
+      }
+    }
+    return None
+  }
+  if body.length() > budget { return None }
+  Some(body)
+}
+
+fn sim_mask_is_tok_byte(b : Int) -> Bool {
+  b > 32 && b <= 126
+}
+
+fn sim_mask_parse_pdf_num(word : String) -> Option[Double] {
+  if word == "" { return None }
+  let b0 = word.code_unit_at(0)
+  if !((b0 >= 48 && b0 <= 57) || b0 == 45 || b0 == 43 || b0 == 46) { return None }
+  sim_mask_parse_double(word)
+}
+
+// Streams tokens directly from `raw_path` without copying the stream or allocating a split array.
+fn sim_mask_outline_of(raw_path : Bytes, token_budget : Int) -> (Array[(Double, Double)], Int, Bool) {
+  let mut points : Array[(Double, Double)] = []
+  let mut curved = false
+  let mut overflow = false
+  let mut tokens = 0
+  let mut ma = 1.0
+  let mut mb = 0.0
+  let mut mc = 0.0
+  let mut md = 1.0
+  let mut me = 0.0
+  let mut mf = 0.0
+  let mut at_x = 0.0
+  let mut at_y = 0.0
+  let said : Array[Double] = []
+
+  let on_page = fn(x : Double, y : Double) -> (Double, Double) {
+    (ma * x + mc * y + me, mb * x + md * y + mf)
+  }
+
+  let add_curve = fn(x1 : Double, y1 : Double, x2 : Double, y2 : Double, x3 : Double, y3 : Double) -> Bool {
+    if points.length() + SIM_MASK_CURVE_STEPS > SIM_MASK_MAX_POINTS {
+      overflow = true
+      return false
+    }
+    let x0 = at_x
+    let y0 = at_y
+    for i in 1..<(SIM_MASK_CURVE_STEPS + 1) {
+      let t = i.to_double() / SIM_MASK_CURVE_STEPS.to_double()
+      let u = 1.0 - t
+      let px = u * u * u * x0 + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3
+      let py = u * u * u * y0 + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3
+      points.push(on_page(px, py))
+    }
+    at_x = x3
+    at_y = y3
+    curved = true
+    true
+  }
+
+  let len = raw_path.length()
+  let mut pos = 0
+  while pos < len {
+    while pos < len && !sim_mask_is_tok_byte(raw_path[pos].to_int()) { pos += 1 }
+    if pos >= len { break }
+    let start = pos
+    while pos < len && sim_mask_is_tok_byte(raw_path[pos].to_int()) { pos += 1 }
+    tokens += 1
+    if tokens > token_budget {
+      overflow = true
+      break
+    }
+    if pos - start > SIM_MASK_MAX_TOKEN_LEN {
+      said.clear()
+      continue
+    }
+    let word = raw_path.slice(start, pos).to_string()
+    if let Some(n) = sim_mask_parse_pdf_num(word) {
+      if said.length() >= SIM_MASK_MAX_OPERANDS {
+        overflow = true
+        break
+      }
+      said.push(n)
+      continue
+    }
+    let sl = said.length()
+    if word == "cm" && sl >= 6 {
+      let a2 = said[sl - 6]
+      let b2 = said[sl - 5]
+      let c2 = said[sl - 4]
+      let d2 = said[sl - 3]
+      let e2 = said[sl - 2]
+      let f2 = said[sl - 1]
+      let na = a2 * ma + b2 * mc
+      let nb = a2 * mb + b2 * md
+      let nc = c2 * ma + d2 * mc
+      let nd = c2 * mb + d2 * md
+      let ne = e2 * ma + f2 * mc + me
+      let nf = e2 * mb + f2 * md + mf
+      ma = na
+      mb = nb
+      mc = nc
+      md = nd
+      me = ne
+      mf = nf
+    } else if word == "m" {
+      if curved { break }
+      points = []
+    }
+    if (word == "m" || word == "l") && sl >= 2 {
+      if points.length() + 1 > SIM_MASK_MAX_POINTS {
+        overflow = true
+        break
+      }
+      at_x = said[sl - 2]
+      at_y = said[sl - 1]
+      points.push(on_page(at_x, at_y))
+    } else if word == "c" && sl >= 6 {
+      if !add_curve(said[sl - 6], said[sl - 5], said[sl - 4], said[sl - 3], said[sl - 2], said[sl - 1]) { break }
+    } else if word == "v" && sl >= 4 {
+      if !add_curve(at_x, at_y, said[sl - 4], said[sl - 3], said[sl - 2], said[sl - 1]) { break }
+    } else if word == "y" && sl >= 4 {
+      if !add_curve(said[sl - 4], said[sl - 3], said[sl - 2], said[sl - 1], said[sl - 2], said[sl - 1]) { break }
+    }
+    said.clear()
+  }
+
+  if overflow { ([], tokens, true) } else if curved { (points, tokens, false) } else { ([], tokens, false) }
+}
+
+fn sim_mask_round4(v : Double) -> Double {
+  let scaled = v * 10000.0
+  let rounded = if scaled >= 0.0 { (scaled + 0.5).to_int64() } else { (scaled - 0.5).to_int64() }
+  rounded.to_double() / 10000.0
+}
+
+fn sim_mask_corner_radius(outline : Array[(Double, Double)], cx : Double, cy : Double, width : Double) -> Double {
+  let mut nearest = 1.0e308
+  for pt in outline {
+    let dx = pt.0 - cx
+    let dy = pt.1 - cy
+    let dist = sim_mask_sqrt(dx * dx + dy * dy)
+    if dist < nearest { nearest = dist }
+  }
+  let denom = sim_mask_sqrt(2.0) - 1.0
+  sim_mask_round4(nearest / denom / width)
+}
+
+/// Parses a simulator framebuffer mask PDF into its panel dimensions and four corner radii
+/// (top-left, top-right, bottom-right, bottom-left) as shares of the panel width.
+pub fn sim_mask_panel_of(pdf : Bytes) -> Option[SimMask] {
+  if pdf.length() == 0 || pdf.length() > SIM_MASK_MAX_PDF_BYTES { return None }
+  let (width, height) = match sim_mask_media_box(pdf) {
+    Some(dims) => dims
+    None => return None
+  }
+  let stream_pat = "stream".to_bytes()
+  let end_pat = "endstream".to_bytes()
+  let end_prefix = "end".to_bytes()
+  let mut pos = 0
+  let mut streams_seen = 0
+  let mut failed_streams = 0
+  let mut inflate_left = SIM_MASK_MAX_INFLATE_TOTAL
+  let mut tokens_left = SIM_MASK_MAX_TOKENS
+  while pos < pdf.length() && streams_seen < SIM_MASK_MAX_STREAMS && failed_streams < SIM_MASK_MAX_FAILED_STREAMS && inflate_left > 0 && tokens_left > 0 {
+    let at = sim_mask_find_bytes(pdf, stream_pat, pos)
+    if at < 0 { break }
+    let after_kw = at + stream_pat.length()
+    pos = after_kw
+    if at >= 3 && sim_mask_bytes_match(pdf, at - 3, end_prefix) { continue }
+    let start = if after_kw < pdf.length() && pdf[after_kw].to_int() == 10 {
+      after_kw + 1
+    } else if after_kw + 1 < pdf.length() && pdf[after_kw].to_int() == 13 && pdf[after_kw + 1].to_int() == 10 {
+      after_kw + 2
+    } else {
+      continue
+    }
+    let end = sim_mask_find_bytes(pdf, end_pat, start)
+    if end < 0 { break }
+    pos = end + end_pat.length()
+    streams_seen += 1
+    let body = pdf.slice(start, end)
+    let declared_flate = sim_mask_stream_has_flate(pdf, at)
+    let raw_path = match sim_mask_decode_stream(body, declared_flate, inflate_left) {
+      Some(b) => b
+      None => {
+        failed_streams += 1
+        let penalty = if body.length() > SIM_MASK_FAIL_STREAM_PENALTY { body.length() } else { SIM_MASK_FAIL_STREAM_PENALTY }
+        inflate_left -= penalty
+        continue
+      }
+    }
+    inflate_left -= raw_path.length()
+    let (outline, used_tokens, overflow) = sim_mask_outline_of(raw_path, tokens_left)
+    tokens_left -= used_tokens
+    if overflow { return None }
+    if outline.length() == 0 { continue }
+    let c0 = sim_mask_corner_radius(outline, 0.0, height, width)
+    let c1 = sim_mask_corner_radius(outline, width, height, width)
+    let c2 = sim_mask_corner_radius(outline, width, 0.0, width)
+    let c3 = sim_mask_corner_radius(outline, 0.0, 0.0, width)
+    if c0 <= 0.5 && c1 <= 0.5 && c2 <= 0.5 && c3 <= 0.5 {
+      return Some(SimMask::{ size: sim_size(width, height), corners: [c0, c1, c2, c3] })
+    }
+    return None
+  }
+  None
+}

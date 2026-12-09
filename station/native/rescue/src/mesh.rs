@@ -136,6 +136,51 @@ pub struct MeshConfig {
     pub disable_relays: bool,
     /// The station's relay token handed on to this daemon (`identity::read_relay_token`), on its custom relays.
     pub relay_token: Option<String>,
+    /// Optional DSCP (1..=63) from `STILLFAIL_MESH_DSCP` to mark all iroh UDP and relay TCP packets.
+    pub dscp: Option<u32>,
+}
+
+/// Validates a DSCP value (1 to 63) and checks platform support without mutating process-global state.
+pub fn validate_dscp(dscp: u32) -> Result<u8, String> {
+    let dscp = u8::try_from(dscp)
+        .ok()
+        .filter(|d| (1..=63).contains(d))
+        .ok_or_else(|| format!("the DSCP to mark the mesh's packets with must be 1 to 63, not {dscp}"))?;
+    if !cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")) {
+        return Err(format!(
+            "the mesh's packets cannot be marked with a DSCP ({dscp}) on this system"
+        ));
+    }
+    Ok(dscp)
+}
+
+/// Parses `STILLFAIL_MESH_DSCP` (1 to 63). Returns `Ok(None)` when unset and fails closed on non-UTF-8 or
+/// out-of-range values so `stillfail-rescue` never silently sends unmarked traffic when marking was requested.
+pub fn parse_dscp_env(raw: Option<&std::ffi::OsStr>) -> Result<Option<u32>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Some(raw) = raw.to_str() else {
+        return Err("STILLFAIL_MESH_DSCP must be valid UTF-8, 1 to 63".into());
+    };
+    if raw.is_empty() || raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("STILLFAIL_MESH_DSCP must be a DSCP, 1 to 63, not {raw:?}"));
+    }
+    let value: u32 = raw
+        .parse()
+        .map_err(|_| format!("STILLFAIL_MESH_DSCP must be a DSCP, 1 to 63, not {raw:?}"))?;
+    validate_dscp(value)?;
+    Ok(Some(value))
+}
+
+fn apply_dscp(dscp: Option<u32>) -> Result<(), String> {
+    let Some(dscp) = dscp else {
+        return Ok(());
+    };
+    let dscp = validate_dscp(dscp)?;
+    noq_udp::set_dscp(dscp);
+    iroh::set_relay_dscp(dscp);
+    Ok(())
 }
 
 pub fn linux_malloc_trim() {
@@ -318,11 +363,14 @@ pub async fn bind_endpoint(
     cfg: MeshConfig,
     trust: &TrustStore,
 ) -> Result<(Endpoint, RelayState), String> {
+    apply_dscp(cfg.dscp)?;
     let (relay_mode, relay_state) = build_relay_mode(trust, cfg.disable_relays, cfg.relay_token);
     let mut builder = Endpoint::builder(Minimal)
         .secret_key(cfg.secret_key)
         .alpns(vec![RESCUE_ALPN.to_vec()])
         .relay_mode(relay_mode)
+        .home_on_every_relay()
+        .net_report_config(iroh::NetReportConfig::minimal())
         .transport_config(rescue_transport_config());
     if let Some(addr) = cfg.bind_addr {
         builder = builder
@@ -723,6 +771,7 @@ mod tests {
                 bind_addr: Some("127.0.0.1:0".parse().unwrap()),
                 disable_relays: true,
                 relay_token: None,
+                dscp: None,
             },
             &trust,
         )
@@ -854,6 +903,7 @@ mod tests {
                 bind_addr: Some("127.0.0.1:0".parse().unwrap()),
                 disable_relays: false,
                 relay_token: None,
+                dscp: None,
             },
             &trust,
         )
@@ -1151,5 +1201,43 @@ mod tests {
         assert!(!wrote);
 
         let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn parse_dscp_env_accepts_valid_range_and_rejects_invalid() {
+        use std::ffi::OsStr;
+
+        assert_eq!(parse_dscp_env(None), Ok(None));
+        for (raw, expected) in [("1", 1), ("43", 43), ("63", 63)] {
+            let res = parse_dscp_env(Some(OsStr::new(raw)));
+            if cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")) {
+                assert_eq!(res, Ok(Some(expected)));
+            } else {
+                assert!(res.is_err(), "expected unsupported-platform error for {raw:?}");
+            }
+        }
+        for bad in ["", "0", "64", "999", "43a", "-1", " 43", "0043"] {
+            assert!(parse_dscp_env(Some(OsStr::new(bad))).is_err(), "expected error for {bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+            assert!(parse_dscp_env(Some(non_utf8)).is_err());
+        }
+    }
+
+    #[test]
+    fn validate_dscp_checks_range_and_platform() {
+        assert!(validate_dscp(0).is_err());
+        assert!(validate_dscp(64).is_err());
+        assert!(validate_dscp(u32::MAX).is_err());
+        if cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")) {
+            assert_eq!(validate_dscp(1), Ok(1));
+            assert_eq!(validate_dscp(43), Ok(43));
+            assert_eq!(validate_dscp(63), Ok(63));
+        } else {
+            assert!(validate_dscp(43).is_err());
+        }
     }
 }

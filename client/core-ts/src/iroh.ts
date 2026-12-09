@@ -136,6 +136,8 @@ export type BindOptions = {
   lookup: boolean;
   /// With `lookup`, in the DHT too (true when not said): false looks on the LAN alone.
   dht?: boolean;
+  /// DSCP (1 to 63) to mark this process's iroh packets with, `null` to clear a previous mark, or omitted to leave unchanged.
+  dscp?: number | null;
   /// Relays alone, no IP transports (what measures a relay's way must not go direct).
   relayOnly: boolean;
   /// The ALPNs it takes connections on (`accept`): none, it takes none.
@@ -143,6 +145,10 @@ export type BindOptions = {
   /// The relay token the device's relays ask of this endpoint, given every relay from the first connect (a host from
   /// before ignores it).
   relayToken?: string;
+  /// Slower keep-alive interval and max idle timeout (ms) for `Backup` paths while an `Available` path is open
+  /// (both or neither; omitted keeps transport defaults).
+  backupKeepAliveMs?: number;
+  backupIdleMs?: number;
 };
 
 export interface Iroh {

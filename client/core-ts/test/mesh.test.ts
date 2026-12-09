@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
 import { suite, test as register, type TestOptions } from "node:test";
-import { Deferred, Effect, Fiber, Queue } from "effect";
+import { Deferred, Effect, Fiber, Queue, Scope } from "effect";
 import type { Credential } from "../src/cloud.ts";
 import type { Inner } from "../src/core.ts";
 import { CoreError, HostError } from "../src/error.ts";
@@ -23,7 +23,7 @@ import { claimBy, lockClaim } from "../src/lock.ts";
 import { TRACES } from "../src/route.ts";
 import { keptFirst } from "../src/station/calls.ts";
 import { ALPN, BULK_CRAWL_MS, BULK_STALL_MS, LockUnconfirmed, MeshWire, STATION_MESH, meshEnv, presented, refusedForLock } from "../src/station/mesh-wire.ts";
-import { BATCH_LINES, BULK, BULK_LANE, NDJSON, NO_HEDGE, READS } from "../src/station/requests.ts";
+import { BATCH_LINES, BULK, BULK_LANE, HUB_FALLBACK_CODE, NDJSON, NO_HEDGE, READS, WAKE } from "../src/station/requests.ts";
 import { Runner } from "../src/runtime.ts";
 import { StationAddr } from "../src/station/addr.ts";
 import { readAll, type RequestHead } from "../src/station/wire.ts";
@@ -149,6 +149,139 @@ function wireOf(s: Sim, mesh: Mesh) {
 }
 
 const network = (host: FakeHost) => new Wake(host.nowMs(), 0, true, false);
+
+sim("an on-demand link holds a bulk body through EOF and reopens a released link", async (s) => {
+  const relay = s.relay("https://192.0.2.1/");
+  const station = await s.stationOn(relay, []);
+  const ttl = 110;
+  const mesh = await s.run(Mesh.make({
+    ...env(s), iroh: s.net.iroh({ relayControls: true }),
+    hotRelays: HOT_RELAYS, idleHotRelays: IDLE_HOT_RELAYS, onDemandIdleFgMs: ttl,
+  }, [relay]));
+  const addr = `ws/${station.id()}`;
+  const wire = wireOf(s, mesh);
+  mesh.addAddr(station.addr());
+  mesh.setOnDemand(addr, true);
+
+  const scope = s.runner.child();
+  try {
+    const link = await s.run(mesh.link(addr, grants("ok", { n: 0 })));
+    const req = { method: "GET", path: "/admin/api/part?length=524288", headers: [[BULK, "1"]] as [string, string][] };
+    const body = await s.run(Effect.provideService(wire.request(StationAddr.parse(addr), req, new Uint8Array()), Scope.Scope, scope.scope));
+    const first = await s.run(body.body.take);
+    assert.ok(first?.length);
+    assert.equal(mesh.endpoint().relayStatus().length, 1);
+    await s.time.pass(ttl * 2);
+    assert.equal(mesh.current(addr), link, "the bulk reply body keeps its lease after the head");
+    assert.equal(mesh.busy(addr), true);
+    const rest = await s.run(readAll(body.body));
+    assert.equal(first.length + rest.length, 524288);
+    assert.equal(mesh.busy(addr), false, "EOF releases the lease while the caller's scope is still open");
+
+    const health = s.runner.fork(mesh.healthChange(addr, true));
+    const replaced = s.runner.fork(mesh.replaced(addr, link));
+    await s.time.pass(ttl + 1);
+    assert.equal(mesh.isStandby(addr), true);
+    assert.equal(mesh.net(addr), null);
+    assert.equal(mesh.ways(addr).length, 0);
+    await s.until(() => mesh.endpoint().relayStatus().length === 0, 1000);
+    await s.until(() => station.conns.every((conn) => conn.closeReason() !== null), 1000);
+    assert.equal(health.pollUnsafe(), undefined, "release leaves health observers waiting");
+    assert.equal(replaced.pollUnsafe(), undefined, "release leaves replacement observers waiting");
+
+    const dialled = station.conns.length;
+    const pings = station.grants.length;
+    s.wakes.wake(network(s.host));
+    await s.time.pass(IDLE_TICK_MS + TICK_MS);
+    assert.equal(station.conns.length, dialled, "a released address is absent on network wake");
+    assert.equal(station.grants.length, pings, "a released address no longer has steered wires");
+
+    const got = await request(s, link, head("/after-release"));
+    assert.equal(got.status, 200, "a caller already holding the old link can still send");
+    got.cancel();
+    assert.notEqual(mesh.current(addr), link);
+    assert.equal(mesh.isStandby(addr), false);
+    assert.equal(replaced.pollUnsafe(), undefined);
+  } finally {
+    s.runner.close(scope);
+    await s.run(mesh.close());
+    await station.close();
+  }
+});
+
+sim("a duplex keeps its lease after response EOF until the outbound half closes", async (s) => {
+  const station = await s.station();
+  const ttl = 100;
+  const mesh = await s.run(Mesh.make({ ...env(s), onDemandIdleFgMs: ttl }, []));
+  const addr = `ws/${station.id()}`;
+  try {
+    mesh.addAddr(station.addr());
+    mesh.setOnDemand(addr, true);
+    const link = await s.run(mesh.link(addr, grants("ok", { n: 0 })));
+    const [reply, send] = await s.run(link.duplex(head("/screen"), { screen: {} }));
+    assert.ok((await s.run(readAll(reply.body))).length > 0);
+    await s.time.pass(ttl * 2);
+    assert.equal(mesh.current(addr), link);
+    assert.equal(mesh.busy(addr), true);
+    send.finish();
+    await s.until(() => !mesh.busy(addr), 1000);
+    await s.time.pass(ttl);
+    assert.equal(mesh.isStandby(addr), true);
+  } finally {
+    await close(s, station, mesh);
+  }
+});
+
+sim("interrupted holds restore idle reclamation and Hub fallback cancels its deadline", async (s) => {
+  const station = await s.station();
+  const ttl = 1000;
+  const bg = 200;
+  const mesh = await s.run(Mesh.make({ ...env(s), onDemandIdleFgMs: ttl, onDemandIdleBgMs: bg }, []));
+  const addr = `ws/${station.id()}`;
+  mesh.addAddr(station.addr());
+  mesh.setOnDemand(addr, true);
+
+  const began = Deferred.makeUnsafe<void>();
+  const held = s.runner.fork(Effect.scoped(Effect.andThen(mesh.hold(addr, "detail-view"),
+    Effect.andThen(Deferred.succeed(began, undefined), Effect.never))));
+  await s.run(Deferred.await(began));
+  const link = await s.run(mesh.link(addr, grants("ok", { n: 0 })));
+  await s.time.pass(ttl * 2);
+  assert.equal(mesh.current(addr), link);
+  await s.run(Fiber.interrupt(held));
+  assert.equal(mesh.busy(addr), false);
+
+  await s.time.pass(ttl - bg);
+  mesh.setOnDemand(addr, false);
+  await s.time.pass(ttl * 2);
+  assert.equal(mesh.current(addr), link, "fallback must not be reclaimed");
+  mesh.setOnDemand(addr, true);
+  await s.time.pass(bg / 2);
+  mesh.setBackground(true);
+  // Returning to foreground before the background deadline restores the foreground TTL from the original idleStart.
+  await s.time.pass(bg / 4);
+  mesh.setBackground(false);
+  await s.time.pass(bg);
+  assert.equal(mesh.current(addr), link, "returning to foreground extends idle deadline back to foreground TTL");
+  // Entering background after already exceeding bg TTL reclaims immediately.
+  mesh.setBackground(true);
+  await s.time.pass(1);
+  assert.equal(mesh.isStandby(addr), true, "background shortens the current idle deadline from original idle start");
+  await s.run(mesh.close());
+  await station.close();
+});
+
+sim("a request queued at the same time as release redials instead of opening the closed stream", async (s) => {
+  const { mesh, station } = await setup(s);
+  const addr = `ws/${station.id()}`;
+  const old = await s.run(mesh.link(addr, grants("ok", { n: 0 })));
+  mesh.setOnDemand(addr, true);
+  const [, reply] = await s.run(Effect.all([mesh.release(addr), old.request(head("/again"), new Uint8Array())], { concurrency: "unbounded" }));
+  assert.equal(reply.status, 200);
+  assert.ok((await s.run(readAll(reply.body))).length > 0);
+  await s.run(mesh.close());
+  await station.close();
+});
 
 // A handshake alone is not an opened link: getting its credential, opening the control stream and writing the
 // credential must all end. None may leave every later caller joining the same opening forever.
@@ -416,6 +549,32 @@ sim("a_dial_tells_the_station_its_trace", async (s) => {
   await close(s, st, mesh);
 });
 
+/// A request the Hub handed to the P2P link says why (hub-wire.ts, `HUB_FALLBACK_CODE`, the wire's alone): its dial's
+/// span owns it as `stillfail.hub_fallback_code`, and the station is never sent it.
+sim("a_dial_for_a_request_the_hub_fell_back_on_says_why", async (s) => {
+  const st = await s.station();
+  const e = env(s);
+  const said = new Map<string, unknown>();
+  e.tracer.setExport((body) =>
+    Effect.sync(() => {
+      for (const r of JSON.parse(Buffer.from(body).toString()).resourceSpans)
+        for (const sc of r.scopeSpans)
+          for (const sp of sc.spans)
+            if (sp.name === "mesh.connect") for (const a of sp.attributes as { key: string; value: Record<string, unknown> }[]) said.set(a.key, Object.values(a.value)[0]);
+    }),
+  );
+  const mesh = await s.run(Mesh.make(e, []));
+  mesh.addAddr(st.addr());
+  const get: RequestHead = { method: "GET", path: "/admin/api/overview", headers: [[HUB_FALLBACK_CODE, "hub_down"]] };
+  await s.run(Effect.scoped(Effect.flatMap(wireOf(s, mesh).request(new StationAddr("w", st.id()), get, new Uint8Array()), (r) => readAll(r.body))));
+  await s.until(() => (e.tracer.flush(), said.size > 0));
+  assert.equal(said.get("stillfail.hub_fallback_code"), "hub_down");
+  assert.equal(said.get("stillfail.asker"), "GET /admin/api/overview");
+  assert.equal(st.served.length, 1);
+  assert.ok(st.served.every((r: J) => !JSON.stringify(r).includes(HUB_FALLBACK_CODE)), "never sent to the station");
+  await close(s, st, mesh);
+});
+
 /// What a credential's source says with it (`Presented.also`; the still.fail core's, the device's claim for a
 /// workspace's lock: mesh-wire.ts `presented`) goes in the link's first line after `protocol` and before the dial's
 /// trace: the text a station has always been sent, `{credential, protocol, admitCheck, lock, traceparent}`, in that order.
@@ -483,17 +642,37 @@ sim("the_main_endpoint_looks_in_the_dht_as_its_user_says_and_is_bound_anew_as_th
   const binds: BindOptions[] = [];
   const relay = s.relay("https://a.relay.test/");
   let dht = false;
-  const mesh = await s.run(Mesh.make({ ...env(s), iroh: noting(s, binds), dht: () => dht }, [relay]));
-  assert.deepEqual(binds.map((o) => [o.lookup, o.dht]), [[true, false]]);
+  let dscp: number | null = 43;
+  const mesh = await s.run(Mesh.make({ ...env(s), iroh: noting(s, binds), dht: () => dht, dscp: () => dscp }, [relay]));
+  assert.deepEqual(binds.map((o) => [o.lookup, o.dht, o.dscp]), [[true, false, 43]]);
   dht = true;
+  dscp = null;
   mesh.relook();
   await s.until(() => binds.length === 2);
-  assert.deepEqual(binds.map((o) => [o.lookup, o.dht]), [[true, false], [true, undefined]]);
+  assert.deepEqual(binds.map((o) => [o.lookup, o.dht, o.dscp]), [[true, false, 43], [true, undefined, null]]);
   await s.run(mesh.close());
   const plain: BindOptions[] = [];
   const other = await s.run(Mesh.make({ ...env(s), iroh: noting(s, plain) }, [relay]));
-  assert.deepEqual(plain.map((o) => [o.lookup, o.dht]), [[true, undefined]]);
+  assert.deepEqual(plain.map((o) => [o.lookup, o.dht, o.dscp, o.backupKeepAliveMs, o.backupIdleMs]), [[true, undefined, undefined, 5000, 15000]]);
   await s.run(other.close());
+
+  // Disabling via MeshEnv.backupTiming=null or STILLFAIL_NO_BACKUP_SLOW_TIMING=1 omits backupKeepAliveMs & backupIdleMs.
+  const disabledBinds: BindOptions[] = [];
+  const disabledMesh = await s.run(Mesh.make({ ...env(s), iroh: noting(s, disabledBinds), backupTiming: null }, [relay]));
+  assert.deepEqual(disabledBinds.map((o) => [o.backupKeepAliveMs, o.backupIdleMs]), [[undefined, undefined]]);
+  await s.run(disabledMesh.close());
+
+  const prevEnv = process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING;
+  process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING = "1";
+  try {
+    const envDisabledBinds: BindOptions[] = [];
+    const envDisabledMesh = await s.run(Mesh.make({ ...env(s), iroh: noting(s, envDisabledBinds), backupTiming: process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING === "1" ? null : undefined }, [relay]));
+    assert.deepEqual(envDisabledBinds.map((o) => [o.backupKeepAliveMs, o.backupIdleMs]), [[undefined, undefined]]);
+    await s.run(envDisabledMesh.close());
+  } finally {
+    if (prevEnv === undefined) delete process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING;
+    else process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING = prevEnv;
+  }
 });
 
 /// Another program's mesh, no station's: the protocol it names is dialled; a line of the control stream says its
@@ -1327,6 +1506,108 @@ for (const relays of [1, 2]) sim(`a_link_whose_station_stops_answering_on_it_is_
   assert.notEqual(next, old);
   assert.equal((await request(s, next, head("/admin/api/overview"))).status, 200);
   await close(s, station, mesh);
+});
+
+/// A station reached another way meanwhile (on demand: the Hub carries it), nothing holding it and no stream open on it:
+/// its link lost (its pings unanswered, the way it went turned off) is let go of into standby, never dialled again for
+/// no one (`again`); the next to ask dials it. Held, or off demand, it is dialled again at once as before.
+for (const mode of ["idle on demand", "held on demand", "off demand"] as const) {
+  sim(`a_lost_link_${mode.replaceAll(" ", "_")}_${mode === "idle on demand" ? "stands_by_undialled" : "is_dialled_again"}`, async (s) => {
+    const a = s.relay("https://a.relay.test/", { device: { ms: 20 }, station: { ms: 20 } });
+    const station = await s.stationOn(a, []);
+    const mesh = await s.run(Mesh.make({ ...env(s), onDemandIdleFgMs: 60 * 60_000 }, [a]));
+    const id = station.id();
+    const scope = s.runner.child();
+    try {
+      if (mode !== "off demand") mesh.setOnDemand(id, true);
+      if (mode === "held on demand") s.runner.fork(Effect.scoped(Effect.andThen(mesh.hold(id, "detail-view"), Effect.never)), scope);
+      const old = await s.run(mesh.link(id, grants("ok", { n: 0 })));
+      await s.run(readAll((await request(s, old, head("/admin/api/overview"))).body));
+      await s.time.pass(2 * TICK_MS);
+      if (mode !== "held on demand") assert.equal(mesh.busy(id), false, "nothing on it");
+      const tries = s.net.tries.length;
+      station.deadBelow = Number.MAX_SAFE_INTEGER;
+      await s.time.pass(6 * TICK_MS);
+      if (mode === "idle on demand") {
+        assert.equal(s.net.tries.length, tries, "nothing dialled for no one");
+        assert.equal(mesh.isStandby(id), true, "let go of into standby");
+        assert.equal(old.usable(), false);
+        // The next to ask dials it.
+        station.deadBelow = 0;
+        const next = await s.run(mesh.link(id, grants("ok", { n: 0 })));
+        assert.notEqual(next, old);
+        assert.equal((await request(s, next, head("/admin/api/overview"))).status, 200);
+      } else {
+        assert.ok(s.net.tries.length > tries, "dialled again at once");
+        assert.equal(mesh.isStandby(id), false);
+      }
+    } finally {
+      s.runner.close(scope);
+      await close(s, station, mesh);
+    }
+  });
+
+  sim(`the_way_turned_off_under_a_link_${mode.replaceAll(" ", "_")}_${mode === "idle on demand" ? "stands_it_by_undialled" : "dials_it_again"}`, async (s) => {
+    const ours = s.relay("https://a.relay.test/", { device: { ms: 20 }, station: { ms: 20 } });
+    const own = s.relay("https://own.relay.test/", { device: { ms: 30 }, station: { ms: 30 } });
+    const station = await s.stationOn(ours, [own]);
+    const mesh = await s.run(Mesh.make({ ...env(s), onDemandIdleFgMs: 60 * 60_000 }, [ours]));
+    const id = `w/${station.id()}`;
+    const scope = s.runner.child();
+    try {
+      if (mode !== "off demand") mesh.setOnDemand(id, true);
+      if (mode === "held on demand") s.runner.fork(Effect.scoped(Effect.andThen(mesh.hold(id, "detail-view"), Effect.never)), scope);
+      const first = await s.run(mesh.link(id, grants("ok", { n: 0 }), [], []));
+      assert.ok(sameRelay(first.via(), ours), `${first.via()}`);
+      await s.time.pass(TICK_MS);
+      const tries = s.net.tries.length;
+      mesh.setWays(id, [own], ["ours"]);
+      assert.equal(first.usable(), false, "the way turned off is closed");
+      if (mode === "idle on demand") {
+        await s.time.pass(CONNECT_TIMEOUT_MS);
+        assert.equal(s.net.tries.length, tries, "nothing dialled for no one");
+        assert.equal(mesh.isStandby(id), true, "let go of into standby");
+        const next = await s.run(mesh.link(id, grants("ok", { n: 0 }), [own], ["ours"]));
+        assert.ok(sameRelay(next.pinned, own) || next.pinned === fencedOf([own]), `${next.pinned}`);
+        assert.equal((await request(s, next, head("/admin/api/overview"))).status, 200);
+      } else {
+        await s.until(() => mesh.current(id)?.usable() === true, CONNECT_TIMEOUT_MS);
+        assert.ok(s.net.tries.length > tries, "dialled again without a request");
+      }
+    } finally {
+      s.runner.close(scope);
+      await close(s, station, mesh);
+    }
+  });
+}
+
+/// A lost idle on-demand link's release is decided under its lease's lock (`#releaseLost`, as `lease.pion` `release`
+/// answers at once): one that asks for the station in the same turn (a hold, a request) never gets the dead link; it
+/// finds the place standing by and dials it, or, held before the release took the lock, has it dialled again.
+sim("a_caller_in_the_same_turn_as_a_lost_idle_on_demand_link_never_gets_the_dead_link", async (s) => {
+  const ours = s.relay("https://a.relay.test/", { device: { ms: 20 }, station: { ms: 20 } });
+  const own = s.relay("https://own.relay.test/", { device: { ms: 30 }, station: { ms: 30 } });
+  const station = await s.stationOn(ours, [own]);
+  const mesh = await s.run(Mesh.make({ ...env(s), onDemandIdleFgMs: 60 * 60_000 }, [ours]));
+  const id = `w/${station.id()}`;
+  const scope = s.runner.child();
+  try {
+    mesh.setOnDemand(id, true);
+    const first = await s.run(mesh.link(id, grants("ok", { n: 0 }), [], []));
+    await s.time.pass(TICK_MS);
+    mesh.setWays(id, [own], ["ours"]);
+    // (in the same turn: a page holds it and a request asks for it)
+    s.runner.fork(Effect.scoped(Effect.andThen(mesh.hold(id, "detail-view"), Effect.never)), scope);
+    const asked = s.runner.run(mesh.link(id, grants("ok", { n: 0 }), [own], ["ours"]));
+    const next = await s.settle(asked);
+    assert.notEqual(next, first);
+    assert.equal(next.usable(), true, "a live link, never the dead one");
+    assert.equal((await request(s, next, head("/admin/api/overview"))).status, 200);
+    assert.equal(mesh.isStandby(id), false);
+  } finally {
+    s.runner.close(scope);
+    await close(s, station, mesh);
+  }
 });
 
 /// The core closed while a link is dialled beside one gone quiet: the link that opens after it is let go, not left
@@ -2834,10 +3115,13 @@ sim("prune_keeps_the_fastest_bulk_relay_and_bulk_header_never_reaches_the_statio
   assert.ok(mesh.ways(id).length <= KEEP_WAYS, `${mesh.ways(id).length} ways open`);
   assert.equal(mesh.current(id)?.path(), "direct");
   assert.ok(mesh.ways(id).some((w) => w.link.via() === d), `fastest bulk relay d must survive prune: ${mesh.ways(id).map((w) => w.key()).join(", ")}`);
+  await s.run(Effect.scoped(Effect.flatMap(wire.request(addr, {
+    method: "GET", path: "/admin/api/big", headers: [["Stillfail-Wake", "1"]],
+  }, new Uint8Array()), (r) => readAll(r.body))));
   assert.ok(station.served.length > 0);
   for (const req of station.served) {
     const keys = Object.keys(req.headers ?? {}).map((k) => k.toLowerCase());
-    assert.ok(!keys.includes(BULK), `stillfail-bulk leaked to station: ${JSON.stringify(req.headers)}`);
+    assert.ok(!keys.includes(BULK) && !keys.includes(WAKE), `client routing header leaked to station: ${JSON.stringify(req.headers)}`);
   }
   await close(s, station, mesh);
 });
@@ -5209,8 +5493,10 @@ sim("sidebar_host_and_way_topics_do_not_keep_idle_station_active", async (s) => 
     { topic: "host", station: addr },
     { topic: "way", station: addr },
   ];
+  let onDemand = false;
   const inner = {
-    host: Object.assign(Object.create(s.host), { appKeys: true }),
+    meshNow: () => ({ isOnDemand: () => onDemand }),
+    host: Object.assign(Object.create(s.host), { appKeys: false }),
     runner: s.runner,
     tracer: new Tracer(s.host, s.runner, 1, TRACES),
     wakes: s.wakes,
@@ -5235,6 +5521,12 @@ sim("sidebar_host_and_way_topics_do_not_keep_idle_station_active", async (s) => 
   topics.pop();
   topics.push({ topic: "net", station: addr });
   assert.equal(e.idle!(addr), false, "network diagnostics panel must keep station active");
+
+  onDemand = true;
+  topics.push({ topic: "live", station: addr });
+  assert.equal(e.idle!(addr), true, "Hub-only chat and live focus leave the Web mesh idle");
+  assert.equal(e.idleHotRelays, IDLE_HOT_RELAYS);
+  assert.equal(meshEnv(inner, s.iroh, () => true).idle!(addr), false, "iroh traffic keeps it active");
 });
 
 sim("dialAll_retry_respects_setWays_and_isolates_dead_relay_cache_across_retries_and_network_wakes", async (s) => {
@@ -7239,6 +7531,22 @@ sim("same_network_moderate_wake_gives_probe_head_start_before_dialling", async (
     await s.time.pass(2_500);
   } finally {
     await s.run(mesh.close());
+  }
+});
+
+sim("meshEnv_gates_slow_backup_timing_by_beta_channel_and_env_override", async (s) => {
+  const inner = { host: s.host, runner: s.runner, tracer: new Tracer(s.host, s.runner, 1, TRACES), wakes: s.wakes, data: { get: () => undefined } } as unknown as Inner;
+  s.host.onTestChannel = false;
+  assert.equal(meshEnv(inner, s.iroh).backupTiming, null, "stable channel disables slow backup timing");
+  s.host.onTestChannel = true;
+  assert.equal(meshEnv(inner, s.iroh).backupTiming, undefined, "beta channel enables slow backup timing by default");
+  const prev = process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING;
+  process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING = "1";
+  try {
+    assert.equal(meshEnv(inner, s.iroh).backupTiming, null, "env override disables slow backup timing on beta");
+  } finally {
+    if (prev === undefined) delete process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING;
+    else process.env.STILLFAIL_NO_BACKUP_SLOW_TIMING = prev;
   }
 });
 

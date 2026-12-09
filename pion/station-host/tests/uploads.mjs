@@ -41,7 +41,7 @@ await writeFile(join(data, "config.json"), JSON.stringify({ language: "en", prof
 const child = spawn(binary, ["run", "--app", data, "--data", data, "--launcher-fds", "3,4,5"], {
   stdio: ["ignore", "ignore", "inherit", ...listeners.map((s) => s._handle.fd), "pipe"],
   // (no agent's runtime on its PATH: a message's turn ends at once)
-  env: { ...process.env, PATH: "/usr/bin:/bin", STILLFAIL_LOCAL_ADMIN: "1" },
+  env: { ...process.env, PATH: "/usr/bin:/bin", STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_JOB_CGROUP: "0" },
 });
 for (const s of listeners) s.close();
 const ended = once(child, "exit");
@@ -119,6 +119,26 @@ try {
     db.prepare("UPDATE sessions SET workspace = ? WHERE key = ?").run(data, session.key);
   } finally {
     db.close();
+  }
+  // Foreground writes on the sessions actor (POST /admin-api/sessions) must wait out a brief
+  // background SQLite writer (> 250 ms) via busy_timeout instead of returning 500 "database is locked".
+  {
+    const holder = new DatabaseSync(join(data, "stillfail.db"), { timeout: 5000 });
+    let locked = false;
+    try {
+      holder.exec("BEGIN IMMEDIATE");
+      locked = true;
+      const pending = json("/admin-api/sessions", { runtime: "claude", profile: "cc" });
+      // timer: hold BEGIN IMMEDIATE past the former 250 ms busy_timeout so POST /admin-api/sessions exercises the 5000 ms wait
+      await new Promise((r) => setTimeout(r, 400));
+      holder.exec("COMMIT");
+      locked = false;
+      const waited = await pending;
+      assert.equal(waited.status, 200, waited.text);
+    } finally {
+      if (locked) holder.exec("ROLLBACK");
+      holder.close();
+    }
   }
   const upSame = await post(port, "/admin-api/uploads?name=same.txt", Buffer.from("same\n"));
   assert.equal(upSame.status, 200, upSame.text);

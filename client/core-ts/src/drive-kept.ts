@@ -29,10 +29,13 @@
 // keeps files, where the app can read it back (Host.savedRead), is that file's copy on the device: what was kept of it
 // goes, and it is read from where it was saved (`saved`) until it is no longer there (moved, deleted, changed), then
 // read and kept as any other again.
+// A workspace plugin's module the app runs is kept here too (`plugin`, views/plugin-module.ts): by the account, its
+// workspace and the module's hash, one part whole, the least lately read let go past PLUGINS_MAX, and let go with
+// the account, the workspace or the last registry naming it.
 import { Effect } from "effect";
 import type { Host, Sql } from "./host.ts";
 
-export type KeepKind = "file" | "played" | "chat" | "sent" | "outbox";
+export type KeepKind = "file" | "played" | "chat" | "sent" | "outbox" | "plugin";
 
 /// Files read whole or from their start: the least lately read go past this.
 export const FILES_MAX = 512 * 1024 * 1024;
@@ -40,6 +43,8 @@ export const FILES_MAX = 512 * 1024 * 1024;
 export const PLAYED_MAX = 1536 * 1024 * 1024;
 /// Files sent up from here: the least lately read go past this (a phone's video alone can be a few hundred MB).
 export const SENT_MAX = 1024 * 1024 * 1024;
+/// Workspace plugins' modules (`plugin.module`, views/plugin-module.ts): the least lately read go past this.
+export const PLUGINS_MAX = 64 * 1024 * 1024;
 /// How long a file going up with a message is kept for it at most: one left behind (its message gone some other way).
 export const OUTBOX_KEPT_MS = 7 * 24 * 3600_000;
 /// How seldom a file's last reading is written down: a video read a part a second is not a write a second.
@@ -85,6 +90,17 @@ export function sentKeptId(station: string, name: string): string {
 /// A file going up with a message, among those kept: its upload's id (`outbox` first: no station's is so).
 export function outboxKeptId(id: string): string {
   return `outbox\n${id}`;
+}
+
+/// A workspace plugin's module among those kept: the account it was read for, its workspace, its SHA-256 (`plugin`
+/// first: no station's is so). One account's or workspace's are never another's, the same module or not.
+export function pluginKeptId(sub: string, ws: string, sha: string): string {
+  return `plugin\n${sub}\n${ws}\n${sha}`;
+}
+
+/// What every plugin module kept of account `sub` (of its workspace `ws`, where given) starts with.
+export function pluginKeptFrom(sub: string, ws?: string): string {
+  return ws === undefined ? `plugin\n${sub}\n` : `plugin\n${sub}\n${ws}\n`;
 }
 
 /// A file kept in part (`unfinished`): what it is kept as, `have` bytes of it, the first of it not kept (`at`,
@@ -177,7 +193,7 @@ export class DriveKept {
   /// Whether `part_bytes` is kept (ensurePartBytes): what each file's parts take is read of it, or summed of them.
   #partBytes = false;
 
-  constructor(host: Host, most: Record<KeepKind, number> = { file: FILES_MAX, played: PLAYED_MAX, chat: Number.POSITIVE_INFINITY, sent: SENT_MAX, outbox: Number.POSITIVE_INFINITY }) {
+  constructor(host: Host, most: Record<KeepKind, number> = { file: FILES_MAX, played: PLAYED_MAX, chat: Number.POSITIVE_INFINITY, sent: SENT_MAX, outbox: Number.POSITIVE_INFINITY, plugin: PLUGINS_MAX }) {
     this.#host = host;
     this.#most = most;
   }
@@ -230,7 +246,7 @@ export class DriveKept {
   #kept(sql: Sql, id: string): Kept | null {
     const r = sql.all("SELECT kind, mtime, size, type, used FROM kept WHERE id = ?", [id])[0];
     if (r === undefined) return null;
-    return { kind: r[0] === "played" || r[0] === "chat" || r[0] === "sent" || r[0] === "outbox" ? r[0] : "file", mtime: Number(r[1]), size: Number(r[2]), type: String(r[3] ?? ""), used: Number(r[4]) };
+    return { kind: r[0] === "played" || r[0] === "chat" || r[0] === "sent" || r[0] === "outbox" || r[0] === "plugin" ? r[0] : "file", mtime: Number(r[1]), size: Number(r[2]), type: String(r[3] ?? ""), used: Number(r[4]) };
   }
 
   /// A file and its parts let go: their rows at once, their bytes after.
@@ -665,15 +681,15 @@ export class DriveKept {
     });
   }
 
-  /// The bytes kept of the drives' files and of those sent from here (not the chats').
+  /// The bytes kept of the drives' files, of those sent from here and of plugins' modules (not the chats').
   usage(): Effect.Effect<number> {
     return Effect.map(this.#db(), (sql) =>
       sql === null ? 0 : this.#allBytes(sql, "k.kind != 'chat'"),
     );
   }
 
-  /// The drives' files kept and those sent from here let go (read from the stations again when opened), but what is
-  /// being written.
+  /// The drives' files kept, those sent from here and plugins' modules let go (read from the stations again when
+  /// opened), but what is being written.
   clear(): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
       const sql = yield* this.#db();
@@ -701,6 +717,42 @@ export class DriveKept {
         out.push({ station, key, name: name.join("\n"), size: Number(r[1]), bytes: Number(r[3]), used: Number(r[2]) });
       }
       return out;
+    });
+  }
+
+  /// The key of the one part holding the whole of the file `id`, `size` long (kept so: `keep` of it whole at 0), its
+  /// bytes not read; null where it is not kept so, or its bytes are still being written (a reader then would find
+  /// them missing and let go of what the writer is about to answer with).
+  partKey(id: string, size: number): Effect.Effect<string | null> {
+    return Effect.map(this.#db(), (sql) => {
+      const kept = sql === null ? null : this.#kept(sql, id);
+      if (sql === null || kept === null || kept.size !== size) return null;
+      const r = sql.all("SELECT at, length, key FROM part WHERE id = ? AND at < ? AND at + length > ? ORDER BY at", [id, size, 0]).find((p) => Number(p[0]) === 0 && Number(p[1]) === size);
+      return r === undefined || this.#putting.has(String(r[2])) ? null : String(r[2]);
+    });
+  }
+
+  /// The file `id` written down as read now (at most once in USED_EVERY_MS): the least lately read go first.
+  touch(id: string): Effect.Effect<void> {
+    return Effect.map(this.#db(), (sql) => {
+      const kept = sql === null ? null : this.#kept(sql, id);
+      const now = this.#host.nowMs();
+      if (sql !== null && kept !== null && now - kept.used >= USED_EVERY_MS) sql.run("UPDATE kept SET used = ? WHERE id = ?", [now, id]);
+    });
+  }
+
+  /// The files kept whose names start with `from` (which ends with "\n") let go, but those `stays` keeps and what is
+  /// being written.
+  forgetFrom(from: string, stays: (id: string) => boolean = () => false): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      const sql = yield* this.#db();
+      if (sql === null || !from.endsWith("\n")) return;
+      // (every name that starts so: up to the start with its last character, "\n", one more)
+      const to = `${from.slice(0, -1)}\u000b`;
+      for (const r of sql.all("SELECT id FROM kept WHERE id > ? AND id < ?", [from, to])) {
+        const id = String(r[0]);
+        if (!stays(id)) yield* this.forget(id);
+      }
     });
   }
 

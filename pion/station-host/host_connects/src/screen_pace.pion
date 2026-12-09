@@ -1,0 +1,281 @@
+// station/src/mesh/screen-pace.ts. The view owns one clock and its outstanding frames.
+extern "C" fn exp(x : Double) -> Double
+
+let PACE_START_RATE : Double = 1500000.0
+let PACE_RTT_WINDOW : Double = 10000.0
+let PACE_DELIVERY_WINDOW : Double = 1000.0
+let PACE_MIN_RATE : Double = 300000.0
+let PACE_NEVER : Double = -1000000000000000.0
+let PACE_STALL_TICK_MS : Double = 10.0
+
+struct ScreenLoopStall {
+  mut total : Double
+  mut last : Double
+  mut users : Int
+}
+
+fn ScreenLoopStall::new(now : Double) -> ScreenLoopStall {
+  ScreenLoopStall::{ total: 0.0, last: now, users: 0 }
+}
+
+fn ScreenLoopStall::use_at(self : ScreenLoopStall, now : Double) -> Unit {
+  if self.users == 0 { self.last = now }
+  self.users += 1
+}
+
+fn ScreenLoopStall::done(self : ScreenLoopStall) -> Unit {
+  if self.users > 0 { self.users -= 1 }
+}
+
+fn ScreenLoopStall::tick(self : ScreenLoopStall, now : Double) -> Unit {
+  self.total += pace_max(0.0, now - self.last - PACE_STALL_TICK_MS)
+  self.last = now
+}
+
+fn ScreenLoopStall::stalled(self : ScreenLoopStall, now : Double) -> Double {
+  self.total + pace_max(0.0, now - self.last - PACE_STALL_TICK_MS)
+}
+
+/// Accounts for an expected poll wait of `budget_ms`: intentional wait up to `budget_ms`
+/// is excluded, while scheduling overshoot beyond `budget_ms + PACE_STALL_TICK_MS` IS counted
+/// as local stall.
+fn ScreenLoopStall::skip(self : ScreenLoopStall, from_ms : Double, to_ms : Double, budget_ms : Double) -> Unit {
+  let elapsed = pace_max(0.0, to_ms - from_ms)
+  self.total += pace_max(0.0, elapsed - pace_max(0.0, budget_ms) - PACE_STALL_TICK_MS)
+  self.last = to_ms
+}
+
+/// Advances the stall baseline past a blocking network write wait so a slow remote reader
+/// causing socket backpressure is never misattributed as local host stall.
+fn ScreenLoopStall::pause_until(self : ScreenLoopStall, now : Double) -> Unit {
+  self.last = now
+}
+
+struct ScreenFlight { stamp : Int64; at : Double; bytes : Int; key : Bool }
+struct TrackedFlight { frame : ScreenFlight; stall : Double }
+struct PaceSample { at : Double; value : Double }
+
+struct ScreenPacer {
+  mut outstanding : Array[TrackedFlight]
+  mut trips : Array[PaceSample]
+  mut viewer_waits : Array[PaceSample]
+  mut delivered : Array[PaceSample]
+  mut sent : Array[PaceSample]
+  mut latest_ack : Int64
+  mut last_ack_at : Double
+  mut last_trip : Option[Double]
+  mut jitter : Double
+  mut smooth_queue : Double
+  mut queue_streak : Int
+  mut cut_streak : Int
+  mut loss : Double
+  mut last_lost : Double
+  mut last_lost_cut : Double
+  mut pixels : Int
+  mut rate : Double
+  mut ceiling : Double
+  mut down : Double
+  mut up : Double
+  mut held_since : Option[Double]
+  mut held_at : Double
+  mut first_ack : Option[Double]
+  gap : Double
+  mut due : Double
+}
+
+fn pace_min(a : Double, b : Double) -> Double { if a < b { a } else { b } }
+fn pace_max(a : Double, b : Double) -> Double { if a > b { a } else { b } }
+
+fn ScreenPacer::new(rate : Double, fps : Int) -> ScreenPacer {
+  ScreenPacer::{outstanding:[],trips:[],viewer_waits:[],delivered:[],sent:[],latest_ack:-1L,last_ack_at:PACE_NEVER,
+    last_trip:None,jitter:0.0,smooth_queue:0.0,queue_streak:0,cut_streak:0,loss:0.0,last_lost:PACE_NEVER,last_lost_cut:PACE_NEVER,
+    pixels:0,rate,ceiling:0.0,down:PACE_NEVER,up:PACE_NEVER,held_since:None,held_at:PACE_NEVER,first_ack:None,
+    gap:if fps > 0 { 1000.0/fps.to_double() } else { 0.0 },due:PACE_NEVER}
+}
+
+fn pace_window(samples : Array[PaceSample], floor : Double, keep_tail : Bool = false) -> Array[PaceSample] {
+  if samples.length() == 0 || samples[0].at >= floor { return samples }
+  let kept : Array[PaceSample] = []
+  for sample in samples { if sample.at >= floor { kept.push(sample) } }
+  if keep_tail && kept.length() == 0 { kept.push(samples[samples.length()-1]) }
+  kept
+}
+
+fn ScreenPacer::configure(self : ScreenPacer, width : Int, height : Int, cap : Double) -> Unit {
+  self.ceiling = cap
+  self.rate = pace_min(self.rate,cap)
+  if width > 0 && height > 0 { self.pixels = width*height }
+}
+
+fn pace_queue(rtt : Double, jitter : Double) -> Double {
+  pace_min(180.0,pace_max(45.0,rtt*0.6+jitter*2.5))
+}
+
+fn pace_severe(budget : Double) -> Double { pace_max(120.0,budget*2.0) }
+
+fn ScreenPacer::rtt(self : ScreenPacer) -> Option[Double] {
+  if self.trips.length() == 0 { return None }
+  let mut best = self.trips[0].value
+  for trip in self.trips { best = pace_min(best,trip.value) }
+  Some(best)
+}
+
+fn ScreenPacer::waited(self : ScreenPacer, now : Double, rtt : Double, stalled : Double = 0.0) -> Double {
+  let mut viewer = 0.0
+  for sample in self.viewer_waits { viewer = pace_max(viewer,sample.value) }
+  let mut key = 0.0
+  for item in self.outstanding {
+    if item.frame.key {
+      key = 25.0
+      break
+    }
+  }
+  let head = self.outstanding[0]
+  let stall_delta = pace_max(0.0, stalled - head.stall)
+  now - head.frame.at - stall_delta - rtt - pace_min(100.0, viewer) - key
+}
+
+fn ScreenPacer::free(self : ScreenPacer, now : Double, stalled : Double = 0.0) -> Bool {
+  let count = self.outstanding.length()
+  if count == 0 { return true }
+  let trip = match self.rtt() { Some(rtt) => rtt; None => return count < 2 }
+  if count >= 16 { return false }
+  let budget = pace_queue(trip,self.jitter)
+  let waited = self.waited(now,trip,stalled=stalled)
+  if waited > pace_severe(budget) { return false }
+  if count < 3 || waited <= budget { return true }
+  if self.smooth_queue > budget { return false }
+  let rate = self.rate/8.0
+  let limit = pace_max(rate*(trip+budget)*0.0015,pace_max(rate*0.12,64000.0))
+  let mut bytes = 0.0
+  for item in self.outstanding { bytes += item.frame.bytes.to_double() }
+  bytes <= limit
+}
+
+fn ScreenPacer::backlogged(self : ScreenPacer, now : Double, stalled : Double = 0.0) -> Bool {
+  if self.outstanding.length() <= 1 { return false }
+  match self.rtt() { Some(rtt) => self.waited(now,rtt,stalled=stalled)>pace_queue(rtt,self.jitter); None => false }
+}
+
+fn ScreenPacer::may_send(self : ScreenPacer, now : Double, stalled : Double = 0.0) -> Bool {
+  if !self.free(now,stalled=stalled) {
+    if let Some(rtt) = self.rtt() { self.queuing(now,self.waited(now,rtt,stalled=stalled)>pace_severe(pace_queue(rtt,self.jitter))) }
+    let head = self.outstanding[0]
+    let quiet = pace_min(now - head.frame.at - pace_max(0.0, stalled - head.stall), now - self.last_ack_at)
+    if quiet < pace_max(2000.0,8.0*self.rtt().unwrap_or(0.0)) { return false }
+    self.outstanding.clear()
+  }
+  now >= self.due
+}
+
+fn ScreenPacer::sent_frame(self : ScreenPacer, frame : ScreenFlight, stalled : Double = 0.0) -> Unit {
+  self.outstanding.push(TrackedFlight::{ frame, stall: stalled })
+  self.sent.push(PaceSample::{at:frame.at,value:frame.bytes.to_double()})
+  self.sent = pace_window(self.sent,frame.at-PACE_DELIVERY_WINDOW)
+  if self.gap > 0.0 { self.due = pace_max(self.due+self.gap,frame.at+self.gap/2.0) }
+}
+
+fn ScreenPacer::missing_keyframe(self : ScreenPacer, now : Double) -> Unit {
+  self.outstanding.clear()
+  self.last_lost = now
+  if self.rtt().is_some() && now-self.last_lost_cut >= 1000.0 && now-self.down >= 850.0 {
+    self.last_lost_cut = now
+    self.down = now
+    self.held_at = now
+    self.rate = pace_max(self.floor(false),self.rate*0.88)
+  }
+}
+
+fn ScreenPacer::ack(self : ScreenPacer, stamp : Int64, viewer_ms : Double, now : Double, stalled : Double = 0.0) -> Option[ScreenFlight] {
+  if stamp <= self.latest_ack { return None }
+  let keep : Array[TrackedFlight] = []
+  let mut last : Option[TrackedFlight] = None
+  let mut key = false
+  for item in self.outstanding {
+    if item.frame.stamp <= stamp {
+      last = Some(item)
+      key = key || item.frame.key
+      self.delivered.push(PaceSample::{at:now,value:item.frame.bytes.to_double()})
+    } else { keep.push(item) }
+  }
+  let newest_tracked = last?
+  let newest = newest_tracked.frame
+  self.outstanding = keep
+  self.latest_ack = newest.stamp
+  if self.first_ack.is_none() { self.first_ack = Some(now) }
+  self.delivered = pace_window(self.delivered,now-PACE_DELIVERY_WINDOW)
+  let total = pace_max(0.0, now - newest.at - pace_max(0.0, stalled - newest_tracked.stall))
+  let viewer = if viewer_ms > 0.0 && viewer_ms <= total { viewer_ms } else { 0.0 }
+  self.viewer_waits.push(PaceSample::{at:now,value:viewer})
+  self.viewer_waits = pace_window(self.viewer_waits,now-PACE_RTT_WINDOW,keep_tail=true)
+  let trip = total-viewer
+  let baseline = self.rtt()
+  if let Some(before) = self.last_trip {
+    let delta = (trip-before).abs()
+    self.jitter += 0.125*(pace_min(delta,50.0)-self.jitter)
+  }
+  self.last_trip = Some(trip)
+  self.trips.push(PaceSample::{at:now,value:trip})
+  self.trips = pace_window(self.trips,now-PACE_RTT_WINDOW,keep_tail=true)
+  if let Some(base) = baseline {
+    let budget = pace_queue(base,self.jitter)
+    let queue = pace_max(0.0,trip-base-(if key { 25.0 } else { 0.0 }))
+    let dt = if self.last_ack_at == PACE_NEVER { 0.0 } else { pace_max(0.0,now-self.last_ack_at) }
+    let decay = if dt > 100.0 { exp(-dt/500.0) } else { 1.0 }
+    self.smooth_queue = self.smooth_queue*decay*0.75 + queue*0.25
+    self.queue_streak = if queue > budget { self.queue_streak+1 } else { 0 }
+    let severe = queue > pace_severe(budget)
+    if severe || (queue > budget*0.5 && (self.smooth_queue > budget || (queue > budget && self.queue_streak >= 3))) {
+      self.queuing(now,severe)
+    } else if self.smooth_queue <= budget*0.7 || queue <= budget*0.5 { self.steady(now) }
+  } else { self.steady(now) }
+  self.last_ack_at = now
+  Some(newest)
+}
+
+fn pace_rate(samples : Array[PaceSample], now : Double, since : Double) -> Double {
+  let mut bytes = 0.0
+  for sample in samples { bytes += sample.value }
+  bytes*8000.0/pace_max(100.0,pace_min(PACE_DELIVERY_WINDOW,now-since))
+}
+
+fn ScreenPacer::floor(self : ScreenPacer, sustained : Bool) -> Double {
+  let soft = if self.pixels >= 3317760 { 4000000.0 } else if self.pixels >= 1866240 { 2500000.0 } else { PACE_MIN_RATE }
+  let rtt = self.rtt().unwrap_or(0.0)
+  if self.loss >= 2.0 || rtt > 150.0 || self.smooth_queue > pace_max(120.0,pace_queue(rtt,self.jitter)*1.5) || sustained { return PACE_MIN_RATE }
+  if self.ceiling > 0.0 { pace_min(soft,self.ceiling) } else { soft }
+}
+
+fn ScreenPacer::queuing(self : ScreenPacer, now : Double, severe : Bool) -> Unit {
+  let since = self.held_since.unwrap_or(now)
+  self.held_since = Some(since)
+  self.held_at = now
+  let rtt = self.rtt().unwrap_or(0.0)
+  if now-since < pace_max(550.0,2.0*rtt) || now-self.down < pace_max(850.0,rtt+550.0) || now-self.first_ack.unwrap_or(now) < 500.0 { return }
+  self.down = now
+  self.cut_streak += 1
+  self.delivered = pace_window(self.delivered,now-PACE_DELIVERY_WINDOW)
+  self.sent = pace_window(self.sent,now-PACE_DELIVERY_WINDOW)
+  let through = pace_rate(self.delivered,now,self.first_ack.unwrap_or(now))
+  let saturated = now-self.last_lost >= 1000.0 && self.delivered.length() >= 15 && self.sent.length() > 0 && pace_rate(self.sent,now,self.sent[0].at) >= self.rate*0.65
+  let persistent = now-since >= 1100.0 && self.cut_streak >= 2
+  let bottleneck = persistent && self.sent.length() >= 15
+  let factor = if severe || self.loss > 5.0 || self.cut_streak >= 3 { 0.72 } else if self.cut_streak == 1 { 0.88 } else { 0.85 }
+  let desired = if saturated && through > 0.0 { pace_min(self.rate*0.88,pace_max(self.rate*factor,through*0.85)) }
+  else { self.rate*(if bottleneck { factor } else { 0.88 }) }
+  self.rate = pace_max(self.floor(bottleneck),pace_min(self.rate,desired))
+}
+
+fn ScreenPacer::steady(self : ScreenPacer, now : Double) -> Unit {
+  if self.held_since.is_some() {
+    if now-self.held_at <= pace_max(1500.0,2.0*self.rtt().unwrap_or(0.0)) { return }
+    self.held_since = None
+    self.cut_streak = 0
+    self.smooth_queue = 0.0
+    self.queue_streak = 0
+  }
+  if self.loss >= 1.0 || self.rate >= self.ceiling || now-self.down < 1500.0 || now-self.up < 500.0 { return }
+  self.up = now
+  let step = if self.down == PACE_NEVER { 1.25 } else if now-pace_max(self.down,self.held_at) >= 4000.0 { 1.12 } else { 1.05 }
+  self.rate = pace_min(self.ceiling,self.rate*step)
+}

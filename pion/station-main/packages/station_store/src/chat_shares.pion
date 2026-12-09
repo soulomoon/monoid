@@ -105,10 +105,81 @@ pub fn chat_share(db : sql_db::Db, session : String, now : Int64) -> Result[Opti
   }
 }
 
+let SHARE_INDEX_VERSION : Int64 = 1L
+let SHARE_DIRTY_LIMIT : Int = 64
+let SHARE_CHARS_LIMIT : Int = 16384
+let SHARE_TARGET_LIMIT : Int = 16
+
+let SHARE_CLEAN_PRED : String = "NOT EXISTS (SELECT 1 FROM chat_share_dirty d WHERE d.session = t.session) AND NOT EXISTS (SELECT 1 FROM chat_share_uncertain u WHERE u.session = t.session)"
+let SHARE_LIVE_SQL : String = "WITH keys AS (SELECT t.session FROM chat_share_targets t INDEXED BY chat_share_target_time WHERE t.used > ?1 AND " + SHARE_CLEAN_PRED + " UNION SELECT session FROM chat_share_dirty UNION SELECT session FROM chat_share_uncertain) SELECT c.* FROM keys k CROSS JOIN chat_shares c ON c.session = k.session ORDER BY c.rowid"
+let SHARE_DUE_SQL : String = "WITH keys AS (SELECT t.session FROM chat_share_targets t INDEXED BY chat_share_target_time WHERE t.used > ?1 AND t.used <= ?2 AND " + SHARE_CLEAN_PRED + " UNION SELECT session FROM chat_share_dirty UNION SELECT session FROM chat_share_uncertain) SELECT c.* FROM keys k CROSS JOIN chat_shares c ON c.session = k.session ORDER BY c.rowid"
+let SHARE_NEXT_TIME_SQL : String = "SELECT t.used FROM chat_share_targets t INDEXED BY chat_share_target_time WHERE t.used > ?1 AND " + SHARE_CLEAN_PRED + " ORDER BY t.used LIMIT 1"
+let SHARE_LAPSED_WS_SQL : String = "SELECT 1 FROM chat_share_targets t INDEXED BY chat_share_target_workspace WHERE t.workspace = ?1 AND t.used <= ?2 AND " + SHARE_CLEAN_PRED + " LIMIT 1"
+let SHARE_OVERLAY_SQL : String = "WITH keys AS (SELECT session FROM chat_share_dirty UNION SELECT session FROM chat_share_uncertain) SELECT c.* FROM keys k CROSS JOIN chat_shares c ON c.session = k.session"
+
+fn share_row_indexable(row : Map[String, base_codec::Json]) -> Bool {
+  match sql_db::row_val(row, "shared") {
+    Str(raw) => {
+      if raw.length() > SHARE_CHARS_LIMIT { return false }
+      let to = to_chat_share(row).to
+      to.length() <= SHARE_TARGET_LIMIT
+    }
+    _ => false
+  }
+}
+
+fn chat_share_index_snapshot[T](
+  db : sql_db::Db,
+  read : (sql_db::Db) -> Result[T, sql_db::SqlError],
+) -> Result[Option[T], sql_db::SqlError] {
+  match db.has_schema("table", "chat_share_index_meta") {
+    Ok(true) => ()
+    _ => return Ok(None)
+  }
+  match db.read_snapshot_err(
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    fn() -> Result[Option[T], sql_db::SqlError] {
+      match db.first("SELECT 1 FROM chat_share_index_meta WHERE id = 1 AND version = ?1 AND phase = 1", [sql_db::int64_to_json(SHARE_INDEX_VERSION)])? {
+        None => return Ok(None)
+        Some(_) => ()
+      }
+      let dirty_rows = db.all("SELECT session FROM chat_share_dirty LIMIT ?1", [sql_db::int64_to_json((SHARE_DIRTY_LIMIT + 1).to_int64())])?
+      if dirty_rows.length() > SHARE_DIRTY_LIMIT {
+        return Ok(None)
+      }
+      if db.first("SELECT 1 FROM chat_shares WHERE session IS NULL LIMIT 1", [])? is Some(_) {
+        return Ok(None)
+      }
+      if db.first("SELECT 1 FROM chat_share_uncertain LIMIT 1", [])? is Some(_) {
+        return Ok(None)
+      }
+      for dr in dirty_rows {
+        let s = match sql_db::row_val(dr, "session") { Str(k) => k; _ => return Ok(None) }
+        match db.first("SELECT * FROM chat_shares WHERE session = ?1", [base_codec::json_str(s)])? {
+          Some(row) if !share_row_indexable(row) => return Ok(None)
+          _ => ()
+        }
+      }
+      Ok(Some(read(db)?))
+    },
+  ) {
+    Ok(v) => Ok(v)
+    // Match TS try/catch fallback to full table scan when index tables/queries error.
+    Err(_) => Ok(None)
+  }
+}
+
 /// store.ts `chatShares`: every chat shared with another workspace now, by its session key, in the table's order.
 pub fn chat_shares(db : sql_db::Db, now : Int64) -> Result[Array[(String, ChatShare)], sql_db::SqlError] {
+  let cutoff = now - XSHARE_IDLE_MS
+  let rows = match chat_share_index_snapshot(db, fn(t : sql_db::Db) -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] {
+    t.all(SHARE_LIVE_SQL, [sql_db::int64_to_json(cutoff)])
+  })? {
+    Some(r) => r
+    None => db.all("SELECT * FROM chat_shares ORDER BY rowid", [])?
+  }
   let out : Array[(String, ChatShare)] = []
-  for r in db.all("SELECT * FROM chat_shares ORDER BY rowid", [])? {
+  for r in rows {
     let key = match sql_db::row_val(r, "session") { Str(k) => k; _ => continue }
     match live_share(to_chat_share(r), now) { Some(s) => out.push((key, s)); None => () }
   }
@@ -131,6 +202,31 @@ pub fn chat_share_lapsed(db : sql_db::Db, session : String, workspaces : Option[
 
 /// store.ts `lapsedShareWorkspaces`: of `workspaces` (None: any), those some chat's share with lapsed.
 pub fn lapsed_share_workspaces(db : sql_db::Db, workspaces : Option[Array[String]], now : Int64) -> Result[Array[String], sql_db::SqlError] {
+  match workspaces {
+    Some(ws_list) => {
+      let cutoff = now - XSHARE_IDLE_MS
+      match chat_share_index_snapshot(db, fn(t : sql_db::Db) -> Result[Array[String], sql_db::SqlError] {
+        let out : Array[String] = []
+        for ws in ws_list {
+          if !out.contains(ws) && t.first(SHARE_LAPSED_WS_SQL, [base_codec::json_str(ws), sql_db::int64_to_json(cutoff)])? is Some(_) {
+            out.push(ws)
+          }
+        }
+        for r in t.all(SHARE_OVERLAY_SQL, [])? {
+          for st in to_chat_share(r).to {
+            if ws_list.contains(st.workspace) && !share_live(st, now) && !out.contains(st.workspace) {
+              out.push(st.workspace)
+            }
+          }
+        }
+        Ok(out)
+      })? {
+        Some(found) => return Ok(found)
+        None => ()
+      }
+    }
+    None => ()
+  }
   let out : Array[String] = []
   for r in db.all("SELECT * FROM chat_shares ORDER BY rowid", [])? {
     for t in to_chat_share(r).to {
@@ -162,6 +258,35 @@ pub fn used_chat_share(db : sql_db::Db, session : String, workspaces : Array[Str
 /// store.ts `lapseChatShares`: the chats whose share with a workspace lapsed after `since` and by `now` (their views
 /// change: shared with it no longer), and when the next one lapses (None: none will).
 pub fn lapse_chat_shares(db : sql_db::Db, since : Int64, now : Int64) -> Result[(Array[String], Option[Int64]), sql_db::SqlError] {
+  let since_cut = since - XSHARE_IDLE_MS
+  let now_cut = now - XSHARE_IDLE_MS
+  match chat_share_index_snapshot(db, fn(t : sql_db::Db) -> Result[(Array[Map[String, base_codec::Json]], Option[Int64]), sql_db::SqlError] {
+    let rows = t.all(SHARE_DUE_SQL, [sql_db::int64_to_json(since_cut), sql_db::int64_to_json(now_cut)])?
+    let earliest = match t.first(SHARE_NEXT_TIME_SQL, [sql_db::int64_to_json(now_cut)])? {
+      Some(r) => match json_i64(sql_db::row_val(r, "used")) { Some(u) => Some(u + XSHARE_IDLE_MS); None => None }
+      None => None
+    }
+    Ok((rows, earliest))
+  })? {
+    Some((rows, indexed_next)) => {
+      let lapsed : Array[String] = []
+      let mut next = indexed_next
+      for r in rows {
+        let key = match sql_db::row_val(r, "session") { Str(k) => k; _ => continue }
+        let mut gone = false
+        for t in to_chat_share(r).to {
+          let end = t.used + XSHARE_IDLE_MS
+          if end > since && end <= now { gone = true }
+          if end > now {
+            next = match next { Some(n) if n <= end => Some(n); _ => Some(end) }
+          }
+        }
+        if gone && !lapsed.contains(key) { lapsed.push(key) }
+      }
+      return Ok((lapsed, next))
+    }
+    None => ()
+  }
   let lapsed : Array[String] = []
   let mut next : Option[Int64] = None
   for r in db.all("SELECT * FROM chat_shares ORDER BY rowid", [])? {

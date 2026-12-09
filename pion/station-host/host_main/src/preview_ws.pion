@@ -1,0 +1,682 @@
+// Preview WebSocket proxy (station/src/jobs/preview.ts:103-383, station/src/mesh/serve.ts:1282-1306):
+// bridges a preview page's framed mesh `socket` duplex stream (`[kind:1][len:4 BE][payload]`) to a
+// local loopback WebSocket service on `ws://localhost:<port><path>`.
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "station_common"
+import "station_ops"
+import "station_sys"
+import "websocket"
+
+let PREVIEW_WS_FRAME_TEXT : Int = 1
+let PREVIEW_WS_FRAME_BINARY : Int = 2
+let PREVIEW_WS_FRAME_CLOSE : Int = 8
+let PREVIEW_WS_MAX_FRAME : Int = 16777216
+let PREVIEW_WS_OPEN_MS : Int = 20000
+let PREVIEW_WS_CLOSE_ANSWER_MS : Int64 = 5000L
+
+fn preview_ws_encode_frame(kind : Int, payload : Bytes) -> Bytes {
+  let n = payload.length()
+  let mut out = Bytes::new(5 + n)
+  out[0] = (kind & 0xFF).to_byte()
+  out[1] = ((n >> 24) & 0xFF).to_byte()
+  out[2] = ((n >> 16) & 0xFF).to_byte()
+  out[3] = ((n >> 8) & 0xFF).to_byte()
+  out[4] = (n & 0xFF).to_byte()
+  for i in 0..<n {
+    out[5 + i] = payload[i]
+  }
+  out
+}
+
+fn preview_ws_close_payload(code : Int, reason : String) -> Bytes {
+  let rb = reason.to_bytes()
+  let mut out = Bytes::new(2 + rb.length())
+  out[0] = ((code >> 8) & 0xFF).to_byte()
+  out[1] = (code & 0xFF).to_byte()
+  for i in 0..<rb.length() {
+    out[2 + i] = rb[i]
+  }
+  out
+}
+
+struct PreviewFrameReader {
+  mut header : Bytes
+  mut header_bytes : Int
+  mut body_len : Int
+  mut body_left : Int
+  body_parts : Array[Bytes]
+  mut tail : Bytes
+  mut tail_at : Int
+  mut eof : Bool
+}
+
+fn PreviewFrameReader::new(carry : Bytes) -> PreviewFrameReader {
+  PreviewFrameReader::{
+    header: Bytes::new(5),
+    header_bytes: 0,
+    body_len: 0,
+    body_left: 0,
+    body_parts: [],
+    tail: carry,
+    tail_at: 0,
+    eof: false,
+  }
+}
+
+fn PreviewFrameReader::feed(self : PreviewFrameReader, chunk : Bytes) -> Unit {
+  if chunk.length() == 0 {
+    self.eof = true
+    return
+  }
+  if self.tail_at >= self.tail.length() {
+    self.tail = chunk
+    self.tail_at = 0
+  } else {
+    let rem = self.tail.slice(self.tail_at, self.tail.length())
+    self.tail = station_common::bytes_concat_all([rem, chunk])
+    self.tail_at = 0
+  }
+}
+
+fn PreviewFrameReader::next_frame(self : PreviewFrameReader) -> Result[Option[(Int, Bytes)], String] {
+  while true {
+    if self.tail_at < self.tail.length() {
+      if self.header_bytes < 5 {
+        let need = 5 - self.header_bytes
+        let avail = self.tail.length() - self.tail_at
+        let take = if avail < need { avail } else { need }
+        for i in 0..<take {
+          self.header[self.header_bytes + i] = self.tail[self.tail_at + i]
+        }
+        self.header_bytes += take
+        self.tail_at += take
+        if self.header_bytes < 5 {
+          self.tail = Bytes::new(0)
+          self.tail_at = 0
+          continue
+        }
+        let b1 = self.header[1].to_int() & 0xFF
+        let b2 = self.header[2].to_int() & 0xFF
+        let b3 = self.header[3].to_int() & 0xFF
+        let b4 = self.header[4].to_int() & 0xFF
+        let len_i64 = (b1.to_int64() << 24L) | (b2.to_int64() << 16L) | (b3.to_int64() << 8L) | b4.to_int64()
+        if len_i64 > PREVIEW_WS_MAX_FRAME.to_int64() {
+          return Err("frame too long")
+        }
+        self.body_len = len_i64.to_int()
+        self.body_left = self.body_len
+      }
+      let mut payload : Option[Bytes] = None
+      if self.body_left == 0 {
+        payload = Some(if self.body_parts.length() > 0 { station_common::bytes_concat_all(self.body_parts) } else { Bytes::new(0) })
+      } else {
+        let avail = self.tail.length() - self.tail_at
+        let take = if avail < self.body_left { avail } else { self.body_left }
+        let part = if self.tail_at == 0 && take == self.tail.length() {
+          self.tail
+        } else {
+          self.tail.slice(self.tail_at, self.tail_at + take)
+        }
+        self.tail_at += take
+        self.body_left -= take
+        if self.body_left == 0 {
+          if self.body_parts.length() > 0 {
+            self.body_parts.push(part)
+            payload = Some(station_common::bytes_concat_all(self.body_parts))
+          } else {
+            payload = Some(part)
+          }
+        } else if take > 0 {
+          self.body_parts.push(part)
+        }
+      }
+      if self.tail_at >= self.tail.length() {
+        self.tail = Bytes::new(0)
+        self.tail_at = 0
+      }
+      match payload {
+        Some(p) => {
+          let kind = self.header[0].to_int() & 0xFF
+          self.body_parts.clear()
+          self.header_bytes = 0
+          return Ok(Some((kind, p)))
+        }
+        None => ()
+      }
+    }
+    if self.header_bytes == 5 && self.body_left == 0 {
+      let kind = self.header[0].to_int() & 0xFF
+      self.body_parts.clear()
+      self.header_bytes = 0
+      return Ok(Some((kind, Bytes::new(0))))
+    }
+    if self.eof {
+      if self.header_bytes == 0 {
+        return Ok(None)
+      }
+      return Err("the stream ended inside a frame")
+    }
+    return Ok(None)
+  }
+  Ok(None)
+}
+
+fn preview_ws_new_key() -> String {
+  match station_sys::random_bytes(16) {
+    Ok(b) => base_codec::base64_encode(b)
+    Err(_) => base_codec::base64_encode(crypto::sha256_hex(clock_monotonic_us().to_string().to_bytes()).slice(0, 16).to_bytes())
+  }
+}
+
+fn preview_ws_mask() -> UInt {
+  match station_sys::random_bytes(4) {
+    Ok(b) if b.length() == 4 =>
+    ((b[0].to_int() << 24) | (b[1].to_int() << 16) | (b[2].to_int() << 8) | b[3].to_int()).to_uint()
+    _ => (clock_monotonic_us() & 0xFFFFFFFFL).to_int().to_uint()
+  }
+}
+
+fn preview_ws_no_answer(port : Int, words : host_upkeep::Words, detail : String) -> String {
+  if detail == "" {
+    words.tr("station.preview.noAnswer", [("port", port.to_string())])
+  } else {
+    words.tr("station.preview.noAnswerSaying", [("port", port.to_string()), ("error", detail)])
+  }
+}
+
+// WHATWG UTF-8 lossy decoder (replaces invalid/overlong/surrogate/truncated byte sequences with U+FFFD),
+// matching Node `Buffer.toString("utf8")` so TEXT/CLOSE payloads never violate RFC 6455 UTF-8 validity.
+fn preview_ws_utf8_lossy(data : Bytes) -> String {
+  let n = data.length()
+  let out : Array[Byte] = []
+  let push_fffd = fn() -> Unit {
+    out.push((0xEF).to_byte())
+    out.push((0xBF).to_byte())
+    out.push((0xBD).to_byte())
+  }
+  let mut i = 0
+  while i < n {
+    let b0 = data[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      out.push(b0.to_byte())
+      i += 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 < n {
+        let b1 = data[i + 1].to_int() & 0xFF
+        if (b1 & 0xC0) == 0x80 {
+          out.push(b0.to_byte())
+          out.push(b1.to_byte())
+          i += 2
+          continue
+        }
+      }
+      push_fffd()
+      i += 1
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 < n {
+        let b1 = data[i + 1].to_int() & 0xFF
+        let b2 = data[i + 2].to_int() & 0xFF
+        let b1_ok = if b0 == 0xE0 {
+          b1 >= 0xA0 && b1 <= 0xBF
+        } else if b0 == 0xED {
+          b1 >= 0x80 && b1 <= 0x9F
+        } else {
+          (b1 & 0xC0) == 0x80
+        }
+        if b1_ok && (b2 & 0xC0) == 0x80 {
+          out.push(b0.to_byte())
+          out.push(b1.to_byte())
+          out.push(b2.to_byte())
+          i += 3
+          continue
+        }
+      }
+      push_fffd()
+      i += 1
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 < n {
+        let b1 = data[i + 1].to_int() & 0xFF
+        let b2 = data[i + 2].to_int() & 0xFF
+        let b3 = data[i + 3].to_int() & 0xFF
+        let b1_ok = if b0 == 0xF0 {
+          b1 >= 0x90 && b1 <= 0xBF
+        } else if b0 == 0xF4 {
+          b1 >= 0x80 && b1 <= 0x8F
+        } else {
+          (b1 & 0xC0) == 0x80
+        }
+        if b1_ok && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+          out.push(b0.to_byte())
+          out.push(b1.to_byte())
+          out.push(b2.to_byte())
+          out.push(b3.to_byte())
+          i += 4
+          continue
+        }
+      }
+      push_fffd()
+      i += 1
+    } else {
+      push_fffd()
+      i += 1
+    }
+  }
+  let mut res = Bytes::new(out.length())
+  for j in 0..<out.length() { res[j] = out[j] }
+  res.to_string()
+}
+
+fn preview_ws_encode_close_msg(code : Int, reason : String) -> websocket::Message {
+  let valid_code = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+  // RFC 6455 §5.5: control frame payload must be <= 125 bytes (2-byte code + <= 123-byte UTF-8 reason).
+  if valid_code && reason.to_bytes().length() <= 123 {
+    websocket::Message::Close(Some(websocket::CloseFrame::{ code: code, reason: reason }))
+  } else {
+    websocket::Message::Close(None)
+  }
+}
+
+fn preview_ws_dial_loopback(port : Int, cancel_fd : Int) -> Result[Int64, String] {
+  match host_native::sock_dial("127.0.0.1", port, cancel_fd, PREVIEW_WS_OPEN_MS) {
+    Ok(h) => Ok(h)
+    Err(e4) => match host_native::sock_dial("::1", port, cancel_fd, PREVIEW_WS_OPEN_MS) {
+      Ok(h) => Ok(h)
+      Err(_) => Err(e4)
+    }
+  }
+}
+
+fn preview_ws_parse_status(head : String) -> Int {
+  let sp1 = head.index_of(" ")
+  if sp1 < 0 { return 0 }
+  let rest = head.slice(sp1 + 1, head.length())
+  let mut code = 0
+  let mut digits = 0
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c >= 48 && c <= 57 {
+      code = code * 10 + (c - 48)
+      digits += 1
+      if digits == 3 { break }
+    } else {
+      break
+    }
+  }
+  if digits == 3 { code } else { 0 }
+}
+
+struct PreviewWsConn {
+  conn : Int64
+  protocol : Option[String]
+  leftover : Bytes
+}
+
+fn open_preview_ws(
+  headers : Array[(String, String)],
+  port : Int,
+  path : String,
+  zh : Bool,
+  cancel_fd : Int,
+  asker_peer : Bool = false,
+  lang : String = "",
+) -> Result[PreviewWsConn, (Int, String)] {
+  let eff_lang = if lang != "" { lang } else if zh { "zh" } else { "en" }
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some(eff_lang)), product: station_ops::stillfail_product() }
+  if port < 1 || port > 65535 || !path.starts_with("/") {
+    return Err((400, "invalid preview target"))
+  }
+  let protocols : Array[String] = []
+  let extra : Array[(String, String)] = []
+  for pair in headers {
+    let kl = station_common::ascii_lower(pair.0)
+    let ok = kl == "sec-websocket-protocol" || kl == "cookie" || kl == "user-agent" || (asker_peer && kl == "authorization")
+    if !ok { continue }
+    if kl == "sec-websocket-protocol" {
+      for p in pair.1.split(",") {
+        let trimmed = p.trim()
+        if trimmed != "" { protocols.push(trimmed) }
+      }
+    } else {
+      extra.push((pair.0, pair.1))
+    }
+  }
+  let host = "localhost:" + port.to_string()
+  let key = preview_ws_new_key()
+  let base_head = match websocket::try_build_client_handshake(host, path, key, protocols) {
+    Ok(h) => h
+    Err(e) => return Err((400, websocket::ws_error_string(e)))
+  }
+  let sb = StringBuilder()
+  sb.write_string(base_head.slice(0, base_head.length() - 2))
+  sb.write_string("Origin: http://localhost:" + port.to_string() + "\r\n")
+  for pair in extra {
+    if !pair.1.contains("\r") && !pair.1.contains("\n") {
+      sb.write_string(pair.0 + ": " + pair.1 + "\r\n")
+    }
+  }
+  sb.write_string("\r\n")
+  let req_bytes = sb.to_string().to_bytes()
+
+  let conn = match preview_ws_dial_loopback(port, cancel_fd) {
+    Ok(h) => h
+    Err(e) => return Err((502, preview_ws_no_answer(port, words, e)))
+  }
+  match host_native::sock_write(conn, req_bytes, cancel_fd, PREVIEW_WS_OPEN_MS) {
+    Ok(_) => ()
+    Err(e) => {
+      host_native::sock_close(conn)
+      return Err((502, preview_ws_no_answer(port, words, e)))
+    }
+  }
+  let parts : Array[Bytes] = []
+  let mut rx_len = 0
+  let mut split = -1
+  let mut rx = Bytes::new(0)
+  while split < 0 && rx_len < 65536 {
+    match host_native::sock_read(conn, cancel_fd, PREVIEW_WS_OPEN_MS) {
+      Ok(b) if b.length() > 0 => {
+        parts.push(b)
+        rx_len += b.length()
+        rx = station_common::bytes_concat_all(parts)
+        split = find_header_end(rx)
+      }
+      Ok(_) => break
+      Err(e) => {
+        host_native::sock_close(conn)
+        return Err((502, preview_ws_no_answer(port, words, e)))
+      }
+    }
+  }
+  if split < 0 {
+    host_native::sock_close(conn)
+    return Err((502, preview_ws_no_answer(port, words, "incomplete handshake")))
+  }
+  let head_str = rx.slice(0, split + 4).to_string()
+  let leftover = rx.slice(split + 4, rx.length())
+  let status = preview_ws_parse_status(head_str)
+  if status != 101 {
+    host_native::sock_close(conn)
+    let code = if status < 400 { 502 } else { status }
+    let msg = words.tr("station.preview.socketRefused", [("port", port.to_string()), ("status", status.to_string())])
+    return Err((code, msg))
+  }
+  match websocket::verify_server_handshake(head_str, key, protocols) {
+    Ok(resp) => Ok(PreviewWsConn::{ conn: conn, protocol: resp.protocol, leftover: leftover })
+    Err(e) => {
+      host_native::sock_close(conn)
+      Err((502, websocket::ws_error_string(e)))
+    }
+  }
+}
+
+fn preview_ws_send_close(conn : Int64, mu : Mutex[Int], sent_flag : AtomicInt, code : Int, reason : String, cancel_fd : Int) -> Unit {
+  if sent_flag.fetch_add(1) != 0 { return }
+  let msg = preview_ws_encode_close_msg(code, reason)
+  let encoded = websocket::encode_message(msg, Some(preview_ws_mask()))
+  let _ = mu.lock()
+  let _ = host_native::sock_write(conn, encoded, cancel_fd, 5000)
+  mu.unlock()
+}
+
+fn pump_preview_ws(
+  w : World,
+  ws : PreviewWsConn,
+  client_fd : Int,
+  carry : Bytes,
+  stop : host_runtime::CancelToken,
+) -> Unit {
+  let _ = host_fd_set_nonblocking(client_fd)
+  let up_cancel = host_runtime::CancelToken::new()
+  let down_cancel = host_runtime::CancelToken::new()
+  let write_mu = Mutex::new(0)
+  let close_sent = AtomicInt::new(0)
+  let down_done : Channel[Bool] = Channel::new(1)
+  let up_done : Channel[Bool] = Channel::new(1)
+  let conn = ws.conn
+  let initial_up = ws.leftover
+
+  scope(w, fn(s : Scope) -> Unit {
+    // Propagate external stop into both pump directions for the entire lifetime of the socket (no 1h expiry).
+    let stop_watch = host_runtime::subscribe(stop)
+    let sw_cancel = host_runtime::CancelToken::new()
+    spawn(s, fn() -> Unit {
+      if stop_watch >= 0 {
+        let sw_cfd = host_runtime::subscribe(sw_cancel)
+        let b = ptr_alloc(1L)
+        while !host_runtime::cancelled(stop) && !host_runtime::cancelled(sw_cancel) {
+          let rc = host_fd_read_cancellable(stop_watch, b, 1, sw_cfd, 3600000)
+          if rc != -2 { break }
+        }
+        ptr_free(b)
+        if sw_cfd >= 0 { host_runtime::unsubscribe(w, sw_cancel, sw_cfd) }
+        if host_runtime::cancelled(stop) {
+          host_runtime::cancel(up_cancel)
+          host_runtime::cancel(down_cancel)
+        }
+      }
+    })
+
+    // Upstream WS -> framed client_fd (no idle read timeout: long-lived sockets like Vite HMR stay open until EOF/error/cancel).
+    spawn(s, fn() -> Unit {
+      let dcfd = host_runtime::subscribe(down_cancel)
+      let dec = websocket::Decoder::new(websocket::Role::Client, PREVIEW_WS_MAX_FRAME)
+      let mut sent_close = false
+      let mut pending = move initial_up
+      let mut alive = true
+      while alive && !host_runtime::cancelled(down_cancel) && !host_runtime::cancelled(stop) {
+        if pending.length() > 0 {
+          dec.feed(pending)
+          pending = Bytes::new(0)
+        } else {
+          match host_native::sock_read(conn, dcfd, 0) {
+            Ok(b) if b.length() > 0 => dec.feed(b)
+            _ => break
+          }
+        }
+        while alive {
+          match dec.next_message() {
+            Ok(None) => break
+            Ok(Some(websocket::Message::Text(t))) => {
+              let framed = preview_ws_encode_frame(PREVIEW_WS_FRAME_TEXT, t.to_bytes())
+              if !write_bytes_fd(client_fd, framed, dcfd, 5000) { alive = false }
+            }
+            Ok(Some(websocket::Message::Binary(b))) => {
+              let framed = preview_ws_encode_frame(PREVIEW_WS_FRAME_BINARY, b)
+              if !write_bytes_fd(client_fd, framed, dcfd, 5000) { alive = false }
+            }
+            Ok(Some(websocket::Message::Ping(p))) => {
+              let pong = websocket::encode_message(websocket::Message::Pong(p), Some(preview_ws_mask()))
+              let _ = write_mu.lock()
+              let _ = host_native::sock_write(conn, pong, dcfd, 5000)
+              write_mu.unlock()
+            }
+            Ok(Some(websocket::Message::Pong(_))) => ()
+            Ok(Some(websocket::Message::Close(cf))) => {
+              let (code, reason) = match cf {
+                Some(c) => (c.code, c.reason)
+                None => (1005, "")
+              }
+              // Echo close back to upstream if client did not initiate close, completing RFC 6455 close handshake.
+              preview_ws_send_close(conn, write_mu, close_sent, code, reason, dcfd)
+              let framed = preview_ws_encode_frame(PREVIEW_WS_FRAME_CLOSE, preview_ws_close_payload(code, reason))
+              let _ = write_bytes_fd(client_fd, framed, dcfd, 5000)
+              sent_close = true
+              alive = false
+            }
+            Err(_) => {
+              alive = false
+            }
+          }
+        }
+      }
+      if !sent_close && !host_runtime::cancelled(down_cancel) && !host_runtime::cancelled(stop) {
+        let framed = preview_ws_encode_frame(PREVIEW_WS_FRAME_CLOSE, preview_ws_close_payload(1006, ""))
+        let _ = write_bytes_fd(client_fd, framed, dcfd, 2000)
+      }
+      if dcfd >= 0 { host_runtime::unsubscribe(w, down_cancel, dcfd) }
+      host_runtime::cancel(up_cancel)
+      let _ = down_done.send(true)
+    })
+
+    // Framed client_fd -> Upstream WS
+    spawn(s, fn() -> Unit {
+      let ucfd = host_runtime::subscribe(up_cancel)
+      let reader = PreviewFrameReader::new(move carry)
+      let mut alive = true
+      while alive && !host_runtime::cancelled(up_cancel) && !host_runtime::cancelled(stop) {
+        while alive {
+          match reader.next_frame() {
+            Ok(Some((kind, payload))) => {
+              if kind == PREVIEW_WS_FRAME_CLOSE {
+                let code = if payload.length() >= 2 {
+                  ((payload[0].to_int() & 0xFF) << 8) | (payload[1].to_int() & 0xFF)
+                } else {
+                  1000
+                }
+                let reason = if payload.length() > 2 { preview_ws_utf8_lossy(payload.slice(2, payload.length())) } else { "" }
+                preview_ws_send_close(conn, write_mu, close_sent, code, reason, ucfd)
+                alive = false
+              } else if kind == PREVIEW_WS_FRAME_TEXT || kind == PREVIEW_WS_FRAME_BINARY {
+                let msg = if kind == PREVIEW_WS_FRAME_TEXT {
+                  websocket::Message::Text(preview_ws_utf8_lossy(payload))
+                } else {
+                  websocket::Message::Binary(payload)
+                }
+                let encoded = websocket::encode_message(msg, Some(preview_ws_mask()))
+                let _ = write_mu.lock()
+                let wr = host_native::sock_write(conn, encoded, ucfd, 15000)
+                write_mu.unlock()
+                if wr.is_err() { alive = false }
+              }
+            }
+            Ok(None) => {
+              if reader.eof {
+                preview_ws_send_close(conn, write_mu, close_sent, 1001, "", ucfd)
+                alive = false
+              } else {
+                break
+              }
+            }
+            Err(_) => {
+              preview_ws_send_close(conn, write_mu, close_sent, 1001, "", ucfd)
+              alive = false
+            }
+          }
+        }
+        if !alive { break }
+        match read_chunk_fd(client_fd, 65536, ucfd, 300000) {
+          Got(chunk) => reader.feed(chunk)
+          Eof => reader.feed(Bytes::new(0))
+          TimedOut => ()
+          Cancelled | Failed => {
+            if !host_runtime::cancelled(up_cancel) {
+              preview_ws_send_close(conn, write_mu, close_sent, 1001, "", ucfd)
+            }
+            alive = false
+          }
+        }
+      }
+      if ucfd >= 0 { host_runtime::unsubscribe(w, up_cancel, ucfd) }
+      let _ = up_done.send(true)
+    })
+
+    // Wait for client side (`up`) to finish, then allow upstream up to 5s to answer close.
+    let _ = up_done.recv()
+    let _ = down_done.recv_timeout(PREVIEW_WS_CLOSE_ANSWER_MS)
+    host_runtime::cancel(down_cancel)
+    host_runtime::cancel(up_cancel)
+    host_runtime::cancel(sw_cancel)
+    host_native::sock_close(conn)
+    if stop_watch >= 0 { host_runtime::unsubscribe(w, stop, stop_watch) }
+  })
+}
+
+fn serve_member_preview_socket(w : World, data : String, open : host_mesh::MemberDuplexOpen) -> Unit {
+  if host_runtime::cancelled(open.cancel) {
+    open.release_aborted(w)
+    return
+  }
+  let rest = if open.path.starts_with("/admin/api/") {
+    open.path.slice(10, open.path.length())
+  } else {
+    open.path
+  }
+  let (port, upstream_path) = match parse_preview_target(rest, "/preview/") {
+    Some(t) => t
+    None => {
+      open.reply_error(w, 404, "only a preview's WebSocket is opened over the mesh")
+      return
+    }
+  }
+  let headers : Array[(String, String)] = []
+  let mut lang_hdr = ""
+  match base_codec::json_parse(open.head_json) {
+    Ok(head) => match base_codec::json_get(head, "headers") {
+      Some(Obj(fs)) => {
+        for kv in fs {
+          match kv.1 {
+            Str(v) => {
+              let kl = station_common::ascii_lower(kv.0)
+              if kl == "stillfail-lang" || (kl == "accept-language" && lang_hdr == "") {
+                lang_hdr = v
+              }
+              headers.push((kl, v))
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+  let zh = preview_is_zh(w, data, lang_hdr)
+  let cfd = host_runtime::subscribe(open.cancel)
+  let ws = match open_preview_ws(headers, port, upstream_path, zh, cfd, lang=lang_hdr) {
+    Ok(c) => c
+    Err((status, msg)) => {
+      if cfd >= 0 { host_runtime::unsubscribe(w, open.cancel, cfd) }
+      open.reply_error(w, status, msg)
+      return
+    }
+  }
+  if cfd >= 0 { host_runtime::unsubscribe(w, open.cancel, cfd) }
+  let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+    Ok(pair) => pair
+    Err(e) => {
+      host_native::sock_close(ws.conn)
+      open.reply_error(w, 503, e)
+      return
+    }
+  }
+  let resp_hdrs : Array[(String, base_codec::Json)] = match ws.protocol {
+    Some(p) => [("sec-websocket-protocol", base_codec::json_str(p))]
+    None => []
+  }
+  let head_line = base_codec::json_stringify(base_codec::json_obj([
+    ("status", base_codec::json_int(101)),
+    ("headers", base_codec::json_obj(resp_hdrs)),
+  ])) + "\n"
+  let carry = open.carry.to_bytes()
+  let cancel = open.cancel
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let wcfd = host_runtime::subscribe(cancel)
+      let ok = write_bytes_fd(app_fd, head_line.to_bytes(), wcfd, 5000)
+      if wcfd >= 0 { host_runtime::unsubscribe(w, cancel, wcfd) }
+      if ok {
+        pump_preview_ws(w, move ws, app_fd, move carry, cancel)
+      } else {
+        host_native::sock_close(ws.conn)
+      }
+      tcp_close(w, app_fd)
+    })
+    let _ = open.pump_socket(w, mesh_fd, close_on_app_eof=true)
+    host_runtime::cancel(cancel)
+  })
+}

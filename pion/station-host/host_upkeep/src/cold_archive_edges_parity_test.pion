@@ -1,0 +1,508 @@
+// Edge-case parity tests for `station/test/cold-archive.test.ts`:
+// 1. Corrupt & truncated transcript archive refusal keeping only the good copy (cold-archive.test.ts:123-154)
+// 2. Corrupt workspace archive refusal preserving archive and new files (cold-archive.test.ts:156-166)
+// 3. Interrupted `workspace.retiring` overlay (cold-archive.test.ts:168-176)
+// 4. Read-only Go module cache dirs (0555) overlaid via production `overlay_dir` with mode preservation
+//    and cleaned via `remove_tree_under_root` (cold-archive.test.ts:178-204, Unix-guarded).
+
+import "base_codec"
+
+fn cae_parse_refused(v : Option[base_codec::Json]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let obj = match v { Some(j) => j; None => return out }
+  match base_codec::json_get(obj, "refused") {
+    Some(Arr(items)) => {
+      for item in items {
+        match item {
+          Arr(pair) if pair.length() >= 2 => {
+            match (pair[0], pair[1]) { (Str(p), Str(t)) => out.push((p, t)); _ => () }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+import "builders_core"
+import "host_native"
+import "host_runtime"
+import "station_sys"
+
+fn cae_tmp_root() -> String {
+  let raw = station_sys::tmpdir()
+  real(raw).unwrap_or(raw)
+}
+
+fn cae_tmp(tag : String) -> String {
+  let base = cae_tmp_root() + "/sf-cae-" + tag + "-" + station_sys::random_hex(6).unwrap_or("1")
+  debug_assert(station_sys::mkdir_p(base), "mkdir_p " + base)
+  real(base).unwrap_or(base)
+}
+
+fn cae_read(path : String) -> String {
+  cc_read_bytes(path).to_string()
+}
+
+test "parity(cold-archive): corrupt and truncated transcript & workspace archives are refused without data loss" {
+  let root = cae_tmp("corrupt")
+  let shell_dir = root + "/shell"
+  debug_assert(station_sys::mkdir_p(shell_dir), "mkdir shell")
+  debug_assert(host_native::acquire_shell(shell_dir), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+
+  // 1) Transcript pack + corrupt archive refusal.
+  let hist = root + "/history.jsonl"
+  let hist_zst = hist + ".zst"
+  let b = StringBuilder()
+  for i in 0..<2000 { b.write_string("{\"n\":" + i.to_string() + "}\n") }
+  cold_test_write(hist, b.to_string())
+  let pack_res = client.shell_call_wait(
+    "zstd.segments",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(hist)),
+      ("out", base_codec::json_str(hist_zst)),
+      ("unzstd", base_codec::json_bool(false)),
+      ("segment", base_codec::json_int(262144)),
+    ]),
+    None,
+  )
+  debug_assert(pack_res.is_ok(), "zstd.segments pack ok")
+  debug_assert(client.shell_call_wait("zstd.check", base_codec::json_obj([("path", base_codec::json_str(hist_zst))]), None).is_ok(), "valid zst checks ok")
+  debug_assert(station_sys::unlink(hist), "remove plain hist")
+
+  // Corrupt bytes -> zstd.check refuses, plain hist not created, corrupt archive preserved.
+  cold_test_write(hist_zst, "broken archive")
+  debug_assert(client.shell_call_wait("zstd.check", base_codec::json_obj([("path", base_codec::json_str(hist_zst))]), None).is_err(), "corrupt transcript zst refused")
+  debug_assert(stat(hist).kind == 0 && stat(hist_zst).kind == 2, "only archive remains after corrupt refusal")
+
+  // 2) Truncated transcript archive (-7 bytes) -> refused, never restored short.
+  let hist2 = root + "/history2.jsonl"
+  let hist2_zst = hist2 + ".zst"
+  cold_test_write(hist2, b.to_string())
+  debug_assert(
+    client.shell_call_wait(
+      "zstd.segments",
+      base_codec::json_obj([
+        ("path", base_codec::json_str(hist2)),
+        ("out", base_codec::json_str(hist2_zst)),
+        ("unzstd", base_codec::json_bool(false)),
+        ("segment", base_codec::json_int(262144)),
+      ]),
+      None,
+    ).is_ok(),
+    "pack hist2",
+  )
+  debug_assert(station_sys::unlink(hist2), "remove plain hist2")
+  let whole = cc_read_bytes(hist2_zst)
+  debug_assert(whole.length() > 16, "non-trivial zst")
+  let cut = whole.slice(0, whole.length() - 7)
+  debug_assert(fs_write_atomic_bytes(hist2_zst, cut).is_ok(), "write truncated zst")
+  debug_assert(client.shell_call_wait("zstd.check", base_codec::json_obj([("path", base_codec::json_str(hist2_zst))]), None).is_err(), "truncated transcript zst refused")
+  debug_assert(stat(hist2).kind == 0, "truncated transcript not restored short")
+
+  // 3) Corrupt workspace.tar.zst refusal preserves workspace/new.txt and archive.
+  let room = root + "/room"
+  let ws = room + "/workspace"
+  let arch = room + "/workspace.tar.zst"
+  cold_test_write(ws + "/new.txt", "new")
+  cold_test_write(arch, "broken archive")
+  debug_assert(client.shell_call_wait("zstd.check", base_codec::json_obj([("path", base_codec::json_str(arch))]), None).is_err(), "corrupt workspace archive refused")
+  debug_assert(cae_read(ws + "/new.txt") == "new", "new file preserved on failed workspace restore")
+  debug_assert(stat(arch).kind == 2, "workspace archive preserved on failed restore")
+
+  host_native::release_shell()
+  debug_assert(remove_tree_under_root(cae_tmp_root(), root).is_ok(), "cleanup corrupt fixture")
+}
+
+test "parity(cold-archive): interrupted workspace.retiring overlay and read-only Go module cache dirs" {
+  let root = cae_tmp("overlay")
+  let room = root + "/room"
+  let stage = room + "/workspace.restoring"
+  let retiring = room + "/workspace.retiring"
+  let tok = host_runtime::CancelToken::new()
+  let refused : Map[String, String] = Map::new()
+
+  // 1) Interrupted workspace.retiring overlays newer original over unpacked snapshot.
+  cold_test_write(stage + "/source.rs", "snapshot")
+  cold_test_write(retiring + "/source.rs", "latest surviving original")
+  debug_assert(overlay_dir(tok, retiring, stage, refused).is_ok(), "overlay_dir succeeds")
+  debug_assert(cae_read(stage + "/source.rs") == "latest surviving original", "retiring overlaid snapshot")
+
+  // 2) Read-only Go module cache dirs (0555): overlaid without EACCES, mode 0555 preserved, and removed cleanly.
+  if station_sys::os_name() != "win32" {
+    let cache = stage + "/gopath/mod/example.com/m@v1.0.0"
+    let wf = cache + "/.github/workflows"
+    cold_test_write(wf + "/build.yml", "on: push")
+    cold_test_write(cache + "/go.mod", "module example.com/m")
+    debug_assert(station_sys::chmod(wf, 365), "chmod 0555 workflows")
+    debug_assert(station_sys::chmod(cache + "/.github", 365), "chmod 0555 .github")
+    debug_assert(station_sys::chmod(cache, 365), "chmod 0555 cache")
+
+    let ret_cache = retiring + "/gopath/mod/example.com/m@v1.0.0"
+    cold_test_write(ret_cache + "/go.mod", "module example.com/m // edited")
+    debug_assert(station_sys::chmod(ret_cache, 365), "chmod 0555 retiring cache")
+
+    debug_assert(overlay_dir(tok, retiring, stage, refused).is_ok(), "overlay_dir handles read-only 0555 dirs")
+    debug_assert(cae_read(wf + "/build.yml") == "on: push", "workflow file preserved")
+    debug_assert(cae_read(cache + "/go.mod") == "module example.com/m // edited", "edited go.mod overlaid into 0555 dir")
+    let cache_mode = match lstat_fields(cache) { Some(f) => mode_of(f) & 511; None => 0 }
+    let wf_mode = match lstat_fields(wf) { Some(f) => mode_of(f) & 511; None => 0 }
+    debug_assert(cache_mode == 365 && wf_mode == 365, "0555 mode preserved after overlay")
+
+    debug_assert(remove_tree_under_root(root, retiring).is_ok(), "remove_tree_under_root clears 0555 retiring")
+    debug_assert(stat(retiring).kind == 0, "retiring removed")
+  }
+
+  debug_assert(remove_tree_under_root(cae_tmp_root(), root).is_ok(), "cleanup root including 0555 dirs")
+  debug_assert(stat(root).kind == 0, "root removed")
+}
+
+struct CaeUstarEntry {
+  name : String
+  kind : Int
+  mode : Int
+  mtime : Int64
+  linkname : String
+  body : Bytes
+}
+
+fn cae_ustar_put_str(buf : Bytes, off : Int, s : String, max_len : Int) -> Unit {
+  let bs = s.to_bytes()
+  let n = if bs.length() < max_len { bs.length() } else { max_len }
+  for i in 0..<n { buf[off + i] = bs[i] }
+}
+
+fn cae_ustar_put_oct(buf : Bytes, off : Int, width : Int, num : Int64) -> Unit {
+  let mut v = num
+  let digits = width - 1
+  for i in 0..<digits {
+    let d = (v & 7L).to_int()
+    buf[off + digits - 1 - i] = (48 + d).to_byte()
+    v = v >> 3
+  }
+  buf[off + digits] = (0).to_byte()
+}
+
+fn cae_build_ustar_bytes(entries : Array[CaeUstarEntry]) -> Bytes {
+  let blocks : Array[Bytes] = []
+  for e in entries {
+    let hdr = Bytes::new(512)
+    cae_ustar_put_str(hdr, 0, e.name, 100)
+    cae_ustar_put_oct(hdr, 100, 8, e.mode.to_int64())
+    cae_ustar_put_oct(hdr, 108, 8, 0L)
+    cae_ustar_put_oct(hdr, 116, 8, 0L)
+    cae_ustar_put_oct(hdr, 124, 12, e.body.length().to_int64())
+    cae_ustar_put_oct(hdr, 136, 12, e.mtime)
+    for i in 148..<156 { hdr[i] = (32).to_byte() }
+    hdr[156] = e.kind.to_byte()
+    cae_ustar_put_str(hdr, 157, e.linkname, 100)
+    cae_ustar_put_str(hdr, 257, "ustar", 6)
+    hdr[263] = (48).to_byte(); hdr[264] = (48).to_byte()
+    let mut sum = 0L
+    for i in 0..<512 { sum += (hdr[i].to_int() & 0xFF).to_int64() }
+    cae_ustar_put_oct(hdr, 148, 7, sum)
+    hdr[155] = (32).to_byte()
+    blocks.push(hdr)
+    if e.body.length() > 0 {
+      let padded = ((e.body.length() + 511) / 512) * 512
+      let data_blk = Bytes::new(padded)
+      for i in 0..<e.body.length() { data_blk[i] = e.body[i] }
+      blocks.push(data_blk)
+    }
+  }
+  blocks.push(Bytes::new(1024))
+  let mut total = 0
+  for b in blocks { total += b.length() }
+  let out = Bytes::new(total)
+  let mut pos = 0
+  for b in blocks {
+    for i in 0..<b.length() { out[pos] = b[i]; pos += 1 }
+  }
+  out
+}
+
+fn cae_zstd_compress_file(raw_path : String, zst_path : String) -> Unit {
+  let req = base_codec::json_stringify(base_codec::json_obj([
+    ("path", base_codec::json_str(raw_path)),
+    ("out", base_codec::json_str(zst_path)),
+    ("unzstd", base_codec::json_bool(false)),
+    ("segment", base_codec::json_int(262144)),
+  ]))
+  match host_native::shell_run("zstd.segments", req, None, -1, 60000) {
+    Ok(_) => ()
+    Err(e) => panic("cae_zstd_compress_file failed: " + e)
+  }
+}
+
+fn cae_parse_i64(s : String) -> Int64 {
+  let bs = s.to_bytes()
+  let mut v = 0L
+  for i in 0..<bs.length() {
+    let c = bs[i].to_int()
+    if c >= 48 && c <= 57 { v = v * 10L + (c - 48).to_int64() }
+  }
+  v
+}
+
+test "parity(cold-archive): host_native tar.unpack restore fails closed on truncated header/padding/cancel, preserves USTAR '7' & mtime, and materializes refused symlinks" {
+  let root = cae_tmp("refused-links")
+  let data = root + "/data"
+  let room = data + "/sessions/chat/c-refused"
+  let ws = room + "/workspace"
+  let archive = room + "/workspace.tar.zst"
+  let raw_tar = room + "/workspace.raw.tar"
+  let tok = host_runtime::CancelToken::new()
+  debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+  let run_restore = fn(ct : host_runtime::CancelToken) -> Result[Unit, String] {
+    restore_workspace_body(
+      ct,
+      data,
+      room,
+      [room],
+      fn(arch : String, stg : String) -> Result[Array[(String, String)], String] {
+        unpack_archive_native(ct, root, arch, stg)
+      },
+      fn(from : String, to : String) -> Bool { station_sys::rename(from, to) },
+      fn(r : String, target : String) -> Result[Unit, String] { remove_tree_under_root(r, target) },
+      fn(target : String, at : String, stand_ins : station_ops::StandIns) -> Result[station_ops::Made, station_ops::LinkErr] {
+        station_ops::link_os(target, at, stand_ins)
+      },
+    )
+  }
+
+  // Cross-platform ustar archive with USTAR contiguous file ('7'), historical mtime (2020-01-02), and real type-2 symlinks
+  // (current-time dir link `z-lib`, historical `2020-01-02` file link `entry`, and historical `dangling` link).
+  let main_rs_body = "fn main() { 123 }"
+  let contig_body = "contiguous-17byte"
+  debug_assert(main_rs_body.length() == 17 && contig_body.length() == 17, "17-byte fixtures")
+  let full_tar = cae_build_ustar_bytes([
+    CaeUstarEntry::{ name: "project", kind: 53, mode: 493, mtime: 1796750000L, linkname: "", body: Bytes::new(0) },
+    CaeUstarEntry::{ name: "project/main.rs", kind: 48, mode: 420, mtime: 1577923200L, linkname: "", body: main_rs_body.to_bytes() },
+    CaeUstarEntry::{ name: "project/contig.txt", kind: 55, mode: 420, mtime: 1577923200L, linkname: "", body: contig_body.to_bytes() },
+    CaeUstarEntry::{ name: "z-lib", kind: 50, mode: 511, mtime: 1796750000L, linkname: "project", body: Bytes::new(0) },
+    CaeUstarEntry::{ name: "entry", kind: 50, mode: 511, mtime: 1577923200L, linkname: "project/main.rs", body: Bytes::new(0) },
+    CaeUstarEntry::{ name: "dangling", kind: 50, mode: 511, mtime: 1577923200L, linkname: "no/such/target", body: Bytes::new(0) },
+  ])
+
+  // (a) Truncated first header (128B wrapped in a valid zstd frame) -> production unpack_archive_native MUST fail closed & keep archive!
+  let trunc_hdr = full_tar.slice(0, 128)
+  debug_assert(station_sys::write_file_atomic(raw_tar, trunc_hdr, 384), "write 128B truncated header tar")
+  cae_zstd_compress_file(raw_tar, archive)
+  let r_hdr = run_restore(tok)
+  debug_assert(r_hdr.is_err(), "truncated 128B tar header MUST fail closed")
+  debug_assert(stat(archive).kind == 2, "source archive preserved after truncated header")
+
+  // (b) Truncated padding (512B header + 17B body + 2B padding wrapped in a valid zstd frame) -> MUST fail closed & keep archive!
+  let one_file_tar = cae_build_ustar_bytes([
+    CaeUstarEntry::{ name: "main.rs", kind: 48, mode: 420, mtime: 1577923200L, linkname: "", body: main_rs_body.to_bytes() },
+  ])
+  let trunc_pad = one_file_tar.slice(0, 512 + 17 + 2)
+  debug_assert(station_sys::write_file_atomic(raw_tar, trunc_pad, 384), "write truncated-padding tar")
+  cae_zstd_compress_file(raw_tar, archive)
+  let r_pad = run_restore(tok)
+  debug_assert(r_pad.is_err(), "truncated tar padding MUST fail closed")
+  debug_assert(stat(archive).kind == 2, "source archive preserved after truncated padding")
+
+  // (c) Pre-cancelled CancelToken -> MUST fail closed, write 0 files, & keep archive!
+  debug_assert(station_sys::write_file_atomic(raw_tar, full_tar, 384), "write full valid tar")
+  cae_zstd_compress_file(raw_tar, archive)
+  let cancel_tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancel_tok)
+  let r_cancel = run_restore(cancel_tok)
+  debug_assert(r_cancel.is_err(), "pre-cancelled restore MUST fail closed")
+  debug_assert(stat(archive).kind == 2, "source archive preserved after cancel")
+  debug_assert(stat(room + "/workspace.restoring").kind == 0, "stage not left behind after pre-cancel")
+
+  // (d) Valid archive with USTAR '7', historical mtime (2020-01-02), and real type-2 symlinks:
+  //     unpack_archive_native restores files, mtime, and symlinks (or returns native refused list on unprivileged Windows).
+  let r_ok = run_restore(tok)
+  debug_assert(r_ok.is_ok(), "restore succeeds on USTAR '0' + '7' + type-2 symlink archive")
+  debug_assert(stat(archive).kind == 0, "workspace.tar.zst removed after clean restore")
+  debug_assert(cae_read(ws + "/project/main.rs") == main_rs_body, "regular file restored byte-for-byte")
+  debug_assert(cae_read(ws + "/project/contig.txt") == contig_body, "USTAR type '7' contiguous file restored byte-for-byte")
+  match lstat_fields(ws + "/project/main.rs") {
+    Some(f) if f.length() >= 4 => {
+      let mtime_ms = cae_parse_i64(f[3])
+      debug_assert(mtime_ms / 1000L == 1577923200L, "historical mtime 1577923200 preserved, got " + mtime_ms.to_string())
+    }
+    _ => panic("expected lstat_fields for restored main.rs")
+  }
+  if station_sys::os_name() != "win32" {
+    debug_assert(station_sys::readlink(ws + "/z-lib") == Some("project"), "real type-2 dir symlink restored")
+    debug_assert(station_sys::readlink(ws + "/entry") == Some("project/main.rs"), "real type-2 2020-01-02 file symlink restored")
+    debug_assert(station_sys::readlink(ws + "/dangling") == Some("no/such/target"), "real type-2 dangling symlink restored")
+  } else {
+    debug_assert(cae_read(ws + "/z-lib/main.rs") == main_rs_body, "dir link or stand-in reads project/main.rs")
+    debug_assert(cae_read(ws + "/entry") == main_rs_body, "file link or stand-in reads project/main.rs")
+  }
+
+  // (e) Refused-symlink stand-in handoff unit check: when tar.unpack returns refused pairs,
+  //     restore_workspace_body materializes junction/copy stand-ins at final ws/ path and skips dangling links.
+  let _ = remove_tree_under_root(root, ws)
+  debug_assert(station_sys::mkdir_p(ws), "recreate ws")
+  let no_link_tar = cae_build_ustar_bytes([
+    CaeUstarEntry::{ name: "project", kind: 53, mode: 493, mtime: 1796750000L, linkname: "", body: Bytes::new(0) },
+    CaeUstarEntry::{ name: "project/main.rs", kind: 48, mode: 420, mtime: 1577923200L, linkname: "", body: main_rs_body.to_bytes() },
+  ])
+  debug_assert(station_sys::write_file_atomic(raw_tar, no_link_tar, 384), "write base tar for stand-in handoff")
+  cae_zstd_compress_file(raw_tar, archive)
+  let stand_in_paths : Array[String] = []
+  let res = restore_workspace_body(
+    tok,
+    data,
+    room,
+    [room],
+    fn(arch : String, stg : String) -> Result[Array[(String, String)], String] {
+      let native_refused = unpack_archive_native(tok, root, arch, stg)?
+      debug_assert(native_refused.length() == 0, "no-link archive has 0 native refused items")
+      Ok([(stg + "/z-lib", "project"), (stg + "/entry", "project/main.rs"), (stg + "/dangling", "no/such/target")])
+    },
+    fn(from : String, to : String) -> Bool { station_sys::rename(from, to) },
+    fn(r : String, target : String) -> Result[Unit, String] { remove_tree_under_root(r, target) },
+    fn(target : String, at : String, stand_ins : station_ops::StandIns) -> Result[station_ops::Made, station_ops::LinkErr] {
+      if stand_ins.junction || stand_ins.copy { stand_in_paths.push(at) }
+      station_ops::link_with(target, at, stand_ins, links_os_refusing_maker)
+    },
+  )
+  debug_assert(res.is_ok(), "restore_workspace_body succeeded with refused symlinks")
+  debug_assert(stat(room + "/workspace.restoring").kind == 0, "workspace.restoring removed")
+  debug_assert(stat(archive).kind == 0, "workspace.tar.zst removed")
+  debug_assert(stand_in_paths.contains(ws + "/z-lib") && stand_in_paths.contains(ws + "/entry"), "stand-ins created at final ws path, not staging")
+  debug_assert(station_sys::realpath(ws + "/z-lib") == station_sys::realpath(ws + "/project"), "dir stand-in resolves to final ws/project")
+  debug_assert(cae_read(ws + "/z-lib/main.rs") == main_rs_body, "dir stand-in reads project/main.rs")
+  debug_assert(cae_read(ws + "/entry") == main_rs_body, "file stand-in copied project/main.rs")
+  debug_assert(station_sys::lstat_raw(ws + "/dangling").is_none(), "dangling refused symlink is not restored")
+  debug_assert(remove_tree_under_root(cae_tmp_root(), root).is_ok(), "cleanup refused-links fixture")
+}
+
+test "parity(cold-archive): restore_workspace_body and take_uploads_dir fail closed on non-ENOENT errors and preserve archive" {
+  let root = cae_tmp("standin-fail")
+  let data = root + "/data"
+  let room = data + "/sessions/chat/c-standin-fail"
+  let ws = room + "/workspace"
+  let archive = room + "/workspace.tar.zst"
+  let tok = host_runtime::CancelToken::new()
+  let shell_dir = data + "/shell"
+  debug_assert(station_sys::mkdir_p(shell_dir) && host_native::acquire_shell(shell_dir), "acquire_shell")
+  let client = builders_core::ShellClient::new()
+  cold_test_write(ws + "/project/main.rs", "fn main() {}")
+  let packed = client.shell_call_wait(
+    "tar.pack",
+    base_codec::json_obj([("dir", base_codec::json_str(ws)), ("out", base_codec::json_str(archive))]),
+    None,
+  )
+  debug_assert(packed.is_ok() && stat(archive).kind == 2, "tar.pack workspace.tar.zst created")
+  debug_assert(remove_tree_under_root(root, ws).is_ok(), "clear live ws")
+  debug_assert(station_sys::mkdir_p(ws), "recreate live ws for overlay")
+
+  let res = restore_workspace_body(
+    tok,
+    data,
+    room,
+    [room],
+    fn(arch : String, stg : String) -> Result[Array[(String, String)], String] {
+      match client.shell_call_wait("tar.unpack", base_codec::json_obj([("path", base_codec::json_str(arch)), ("dest", base_codec::json_str(stg))]), None) {
+        Ok(_) => Ok([(stg + "/entry", "project/main.rs")])
+        Err(e) => Err("tar.unpack failed: " + e.message)
+      }
+    },
+    fn(from : String, to : String) -> Bool { station_sys::rename(from, to) },
+    fn(r : String, target : String) -> Result[Unit, String] { remove_tree_under_root(r, target) },
+    fn(_target : String, _at : String, stand_ins : station_ops::StandIns) -> Result[station_ops::Made, station_ops::LinkErr] {
+      if stand_ins.junction || stand_ins.copy { Err(station_ops::LinkErr::PermissionDenied) } else { Ok(station_ops::Made::Refused) }
+    },
+  )
+  host_native::release_shell()
+  debug_assert(res.is_err(), "stand-in non-ENOENT error must fail closed")
+  debug_assert(stat(archive).kind == 2, "workspace.tar.zst must be preserved when stand-in fails")
+  debug_assert(stat(room + "/workspace.restored-old").kind == 1, "workspace.restored-old must be preserved when stand-in fails")
+
+  // Non-ENOENT readdir/lstat failure in take_uploads_dir & overlay_dir must fail closed (Unix non-root).
+  if station_sys::os_name() != "win32" {
+    let locked_from = root + "/locked-from"
+    let locked_up = locked_from + "/uploads"
+    cold_test_write(locked_up + "/keep.txt", "precious")
+    debug_assert(station_sys::chmod(locked_up, 0), "chmod 0000 uploads")
+    // Only assert fail-closed when the OS actually denies read_dir (non-root).
+    if station_sys::read_dir(locked_up).is_none() {
+      debug_assert(take_uploads_dir(locked_from, ws).is_err(), "take_uploads_dir must fail closed on unreadable uploads")
+      let stage_dst = root + "/stage-dst"
+      debug_assert(station_sys::mkdir_p(stage_dst), "mkdir stage-dst")
+      debug_assert(overlay_dir(tok, locked_from, stage_dst, Map::new()).is_err(), "overlay_dir must fail closed on unreadable source subdir")
+    }
+    let _ = station_sys::chmod(locked_up, 448)
+  }
+  // P1-4: Failing to restore directory mode or file mode during overlay must fail closed and preserve archive + live workspace.
+  if station_sys::os_name() != "win32" {
+    let mroot = cae_tmp("chmod-fail")
+    let mdata = mroot + "/data"
+    let mroom = mdata + "/sessions/chat/c-chmod-fail"
+    let mws = mroom + "/workspace"
+    let march = mroom + "/workspace.tar.zst"
+    let mshell = mdata + "/shell"
+    debug_assert(station_sys::mkdir_p(mshell) && host_native::acquire_shell(mshell), "acquire_shell chmod-fail")
+    let mc = builders_core::ShellClient::new()
+    cold_test_write(mws + "/ro/old.txt", "from-archive")
+    debug_assert(station_sys::chmod(mws + "/ro", 365), "chmod 0555 ro dir")
+    debug_assert(mc.shell_call_wait("tar.pack", base_codec::json_obj([("dir", base_codec::json_str(mws)), ("out", base_codec::json_str(march))]), None).is_ok(), "pack chmod-fail")
+    let _ = station_sys::chmod(mws + "/ro", 448)
+    debug_assert(remove_tree_under_root(mroot, mws).is_ok(), "clear live ws")
+    cold_test_write(mws + "/ro/new.txt", "live-overlay")
+    // Fail when overlay_dir tries to restore 0555 mode on ro dir -> restore must fail closed and keep archive + live ws.
+    let res_dir_chmod = restore_workspace_body(
+      tok,
+      mdata,
+      mroom,
+      [mroom],
+      fn(arch : String, stg : String) -> Result[Array[(String, String)], String] {
+        match mc.shell_call_wait("tar.unpack", base_codec::json_obj([("path", base_codec::json_str(arch)), ("dest", base_codec::json_str(stg))]), None) {
+          Ok((v, _)) => Ok(cae_parse_refused(v))
+          Err(e) => Err(e.message)
+        }
+      },
+      fn(from : String, to : String) -> Bool { station_sys::rename(from, to) },
+      fn(r : String, target : String) -> Result[Unit, String] { remove_tree_under_root(r, target) },
+      fn(target : String, at : String, stand_ins : station_ops::StandIns) -> Result[station_ops::Made, station_ops::LinkErr] {
+        station_ops::link_os(target, at, stand_ins)
+      },
+      chmod_fn=fn(p : String, m : Int) -> Bool {
+        if p.ends_with("/ro") && m == 365 { return false }
+        station_sys::chmod(p, m)
+      },
+    )
+    debug_assert(res_dir_chmod.is_err(), "dir chmod restore failure must fail closed")
+    debug_assert(stat(march).kind == 2, "archive preserved on dir chmod restore failure")
+    debug_assert(cae_read(mws + "/ro/new.txt") == "live-overlay", "live workspace preserved untouched on dir chmod failure")
+
+    // Fail when overlay_entries tries to chmod overlaid file -> restore must fail closed and keep archive + live ws.
+    let res_file_chmod = restore_workspace_body(
+      tok,
+      mdata,
+      mroom,
+      [mroom],
+      fn(arch : String, stg : String) -> Result[Array[(String, String)], String] {
+        match mc.shell_call_wait("tar.unpack", base_codec::json_obj([("path", base_codec::json_str(arch)), ("dest", base_codec::json_str(stg))]), None) {
+          Ok((v, _)) => Ok(cae_parse_refused(v))
+          Err(e) => Err(e.message)
+        }
+      },
+      fn(from : String, to : String) -> Bool { station_sys::rename(from, to) },
+      fn(r : String, target : String) -> Result[Unit, String] { remove_tree_under_root(r, target) },
+      fn(target : String, at : String, stand_ins : station_ops::StandIns) -> Result[station_ops::Made, station_ops::LinkErr] {
+        station_ops::link_os(target, at, stand_ins)
+      },
+      chmod_fn=fn(p : String, m : Int) -> Bool {
+        if p.ends_with("/new.txt") { return false }
+        station_sys::chmod(p, m)
+      },
+    )
+    host_native::release_shell()
+    debug_assert(res_file_chmod.is_err(), "file chmod failure must fail closed")
+    debug_assert(stat(march).kind == 2, "archive preserved on file chmod failure")
+    debug_assert(cae_read(mws + "/ro/new.txt") == "live-overlay", "live workspace preserved on file chmod failure")
+    debug_assert(remove_tree_under_root(cae_tmp_root(), mroot).is_ok(), "cleanup chmod-fail")
+  }
+  debug_assert(remove_tree_under_root(cae_tmp_root(), root).is_ok(), "cleanup standin-fail fixture")
+}

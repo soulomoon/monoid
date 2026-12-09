@@ -2,6 +2,7 @@ import "base_codec"
 import "crypto"
 import "host_http"
 import "js_json"
+import "nodepath"
 import "sql_db"
 import "station_jobs"
 import "station_sys"
@@ -452,7 +453,10 @@ fn in_own_room(data : String, ws : String, real : String) -> Bool {
 // What is under it is opened from it a part at a time, no link followed (`file_in`).
 fn uploads_of(data : String, ws : String) -> Option[String] {
   let up = ws + "/uploads"
-  let staged = real_dir(staged_dir(data))
+  let staged = match station_sys::realpath(staged_dir(data)) {
+    Some(r) => r
+    None => real_dir(data) + "/uploads"
+  }
   let real = match station_sys::lstat_raw(up) {
     // (not made yet: where it would be, its workspace as it really is)
     None => return if real_dir(ws) + "/uploads" != staged && in_own_room(data, ws, real_dir(ws)) { Some(up) } else { None }
@@ -573,6 +577,187 @@ fn take_upload(staged : String, name : String, dest : String) -> Result[Unit, St
     Ok(_) | Err(-2) => Ok(())
     Err(_) => Err("the file was taken in but could not be let go of in the uploads: send it again")
   }
+}
+
+struct ArchivedAttachmentItem {
+  room : String
+  ws : String
+  target : String
+  parts : Array[String]
+}
+
+// Inspects `POST /threads/:id/messages` attachments and returns deduplicated entries that are
+// absent on disk (`lstat_raw` is None — never overwriting symlinks or existing files) inside an
+// archived session workspace (`<room>/workspace.tar.zst`).
+fn find_archived_message_attachments(
+  db : sql_db::Db,
+  data : String,
+  thread_str : String,
+  body : String,
+) -> Array[ArchivedAttachmentItem] {
+  let out : Array[ArchivedAttachmentItem] = []
+  let thread = match sql_db::parse_int64_strict(thread_str) { Some(i) if i > 0L => i; _ => return out }
+  let items = match base_codec::json_parse(body) {
+    Ok(j) => match base_codec::json_get(j, "attachments") { Some(Arr(xs)) => xs; _ => return out }
+    Err(_) => return out
+  }
+  if items.length() == 0 { return out }
+  let wss : Array[String] = []
+  match db.all("SELECT s.workspace FROM thread_sessions t JOIN sessions s ON s.key=t.session WHERE t.thread=?1 ORDER BY t.rowid", [sql_db::int64_to_json(thread)]) {
+    Ok(rows) => { for r in rows { match sql_db::row_val(r, "workspace") { Str(ws) if ws != "" => wss.push(ws); _ => () } } }
+    Err(_) => return out
+  }
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<items.length() {
+    if i >= 20 { break }
+    let path = match base_codec::json_get(items[i], "path") { Some(Str(p)) => p; _ => "" }
+    if path == "" { continue }
+    for ws in wss {
+      let up = ws + "/uploads"
+      if !inside_dir(path, up) { continue }
+      // Never overwrite an existing file, symlink, or permission-error entry.
+      if station_sys::lstat_raw(path).is_some() { break }
+      let raw_rel = path.slice(up.length() + 1, path.length())
+      let parts = match nodepath::relative_parts("/", raw_rel) {
+        Some(xs) if xs.length() > 0 => xs
+        _ => break
+      }
+      let target = up + "/" + parts.join("/")
+      if station_sys::lstat_raw(target).is_some() { break }
+      if seen.contains(target) { break }
+      match room_of(data, ws) {
+        Some(room) if station_sys::stat_raw(room + "/workspace.tar.zst").is_some() => {
+          seen.set(target, true)
+          out.push(ArchivedAttachmentItem::{ room: room, ws: ws, target: target, parts: parts })
+        }
+        _ => ()
+      }
+      break
+    }
+  }
+  out
+}
+
+fn start_upload_tar_file_with_lock(
+  owner : TurnOwner,
+  lock_h : station_sys::FlockHandle,
+  item : ArchivedAttachmentItem,
+  on_step : (Result[Unit, String]) -> Unit,
+) -> Unit {
+  let archive = item.room + "/workspace.tar.zst"
+  if station_sys::stat_raw(archive).is_none() || station_sys::lstat_raw(item.target).is_some() {
+    let _ = lock_h.unlock()
+    on_step(Ok(()))
+    return
+  }
+  let id = owner.next_tar_id
+  owner.next_tar_id = id + 1L
+  let tag = station_sys::random_hex(8).unwrap_or(id.to_string())
+  let out_path = item.room + "/workspace.tar.zst.reading-" + tag
+  let wanted : Array[base_codec::Json] = [base_codec::json_str("uploads")]
+  for seg in item.parts { wanted.push(base_codec::json_str(seg)) }
+  let on_done = fn(r : Result[String, String]) -> Unit {
+    match r {
+      Ok(_) => on_step(Ok(()))
+      Err(e) => on_step(Err(e))
+    }
+  }
+  owner.tar_waiters.set(id, TarInflight::{
+    reply: Some(on_done),
+    on_shell_done: fn(d : host_shim::ShellDone, reply_opt : Option[(Result[String, String]) -> Unit]) -> Unit {
+      let mut moved = false
+      match reply_opt {
+        Some(cb) => {
+          if d.error == "" {
+            let found = match base_codec::json_parse(d.json) {
+              Ok(j) => match base_codec::json_get(j, "found") { Some(Bool(true)) => true; _ => false }
+              Err(_) => false
+            }
+            if found && station_sys::lstat_raw(item.target).is_none() {
+              let mut parent = item.ws + "/uploads"
+              for i in 0..<(item.parts.length() - 1) { parent = parent + "/" + item.parts[i] }
+              if station_sys::mkdir_p(parent) && station_sys::rename(out_path, item.target) {
+                moved = true
+              }
+            }
+          }
+          if !moved { let _ = station_sys::unlink(out_path) }
+          let _ = lock_h.unlock()
+          cb(Ok(""))
+        }
+        None => {
+          let _ = station_sys::unlink(out_path)
+          let _ = lock_h.unlock()
+        }
+      }
+    },
+  })
+  let args = base_codec::json_stringify(base_codec::json_obj([
+    ("path", base_codec::json_str(archive)),
+    ("wanted", base_codec::json_arr(wanted)),
+    ("out", base_codec::json_str(out_path)),
+  ]))
+  host_shim::shell_call(id, "tar.file", args, None)
+}
+
+// Restores archived uploads one by one off the sessions actor thread via async `tar.file` +
+// non-blocking `archive.lock` acquisition (`tar_lock_waiters` / `tar_waiters` / `tar_settle`).
+fn restore_archived_attachments_async(
+  w : World,
+  s : Scope,
+  owner : TurnOwner,
+  items : Array[ArchivedAttachmentItem],
+  idx : Int,
+  on_finish : (Result[Unit, String]) -> Unit,
+) -> Unit {
+  if idx >= items.length() {
+    on_finish(Ok(()))
+    return
+  }
+  let item = items[idx]
+  let on_step = fn(res : Result[Unit, String]) -> Unit {
+    match res {
+      Ok(_) => restore_archived_attachments_async(w, s, owner, items, idx + 1, on_finish)
+      Err(e) => on_finish(Err(e))
+    }
+  }
+  let lock_path = item.room + "/archive.lock"
+  match station_sys::flock_try_nofollow(lock_path, true) {
+    Acquired(fh) => { start_upload_tar_file_with_lock(owner, fh, item, on_step); return }
+    Error | Missing => { on_finish(Err("failed to lock archive")); return }
+    Busy => ()
+  }
+  let req_id = owner.next_tar_id
+  owner.next_tar_id = req_id + 1L
+  owner.tar_lock_waiters.set(req_id, fn(res : Result[station_sys::FlockHandle, String]) -> Unit {
+    match res {
+      Ok(fh) => start_upload_tar_file_with_lock(owner, fh, item, on_step)
+      Err(e) => on_finish(Err(e))
+    }
+  })
+  let stop = owner.stop
+  let box = owner.box
+  spawn(s, fn() -> Unit {
+    let deadline = clock_now_ms(w) + 30000L
+    let mut result : Result[station_sys::FlockHandle, String] = Err("station stopping")
+    while !host_runtime::cancelled(stop) {
+      match station_sys::flock_try_nofollow(lock_path, true) {
+        Acquired(fh) => { result = Ok(fh); break }
+        Error | Missing => { result = Err("failed to lock archive"); break }
+        Busy => ()
+      }
+      if clock_now_ms(w) >= deadline {
+        result = Err("archive lock timed out")
+        break
+      }
+      sleep_watch_ms(w, stop, 25)
+    }
+    if !box.send(Request::TarLockAcquired(req_id, result)) {
+      match result { Ok(fh) => { let _ = fh.unlock() }; Err(_) => () }
+    } else {
+      wake()
+    }
+  })
 }
 
 // The files a message names (hub.ts `attachments`, at most 20): one waiting in the uploads moves into the uploads of

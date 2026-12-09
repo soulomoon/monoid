@@ -33,6 +33,11 @@ test("a cloud's accounts, workspaces, stations and sessions go whole into anothe
 
     const admin = (h: typeof from, token = h.adminToken) => ({ authorization: `Bearer ${token}` });
     assert.equal((await from.fetch("/v1/admin/move/export", { method: "POST" })).status, 401, "the admin's token only");
+    // A cloud in use is neither exported nor written over until MOVING is enabled.
+    const notMovingExport = await from.fetch("/v1/admin/move/export", { method: "POST", headers: admin(from) });
+    assert.equal(notMovingExport.status, 409);
+    assert.deepEqual(await notMovingExport.json(), { error: "not_moving" });
+    await from.setMoving(true);
     const exported = await (await from.fetch("/v1/admin/move/export", { method: "POST", headers: admin(from) })).json() as { directory: Record<string, Record<string, unknown>[]>; accounts: Record<string, Record<string, unknown>> };
     assert.equal(exported.directory.users!.length, 2);
     assert.equal(exported.directory.workspaces!.length, 1);
@@ -42,6 +47,7 @@ test("a cloud's accounts, workspaces, stations and sessions go whole into anothe
     assert.ok(Object.values(exported.accounts).every((a) => (a.account as { sessions: unknown[] }).sessions.length === 1), "each account's session goes with it");
 
     // A cloud in use is never written over.
+    await from.setMoving(false);
     assert.equal((await from.fetch("/v1/admin/move/import", { method: "POST", headers: { ...admin(from), "content-type": "application/json" }, body: JSON.stringify(exported) })).status, 409);
 
     // The one moving takes it whole, and gives back the same.

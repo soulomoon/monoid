@@ -1,0 +1,613 @@
+// Single-frame -> segmented seekable zstd transcript conversion (`station/src/sessions/archive.ts` `segmentFile`,
+// `station/src/sessions/cold.ts` `segmentHistories`) using `libstillfail_shell.a` (`zstd.segments`, `zstd.check`,
+// `fs.put`) with strict trusted-root confinement, `O_NOFOLLOW` lock files, and bounded `sessions_put_away` paging.
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "host_runtime"
+import "locate"
+import "sql_db"
+import "station_sys"
+
+let SEGMENT_BYTES_DEFAULT : Int = 16777216
+let SEEK_FOOTER : Int = 9
+let STORED_DESC : Int = 0xe0
+let SEGMENTED_MARKER : String = "transcripts-segmented"
+
+fn seg_u32(hi : Int, lo : Int) -> Int64 {
+  ((hi.to_int64() & 0xFFFFL) << 16L) | (lo.to_int64() & 0xFFFFL)
+}
+
+fn seg_le32(b : Bytes, at : Int) -> Int64 {
+  let b0 = b[at].to_int().to_int64() & 0xFFL
+  let b1 = b[at + 1].to_int().to_int64() & 0xFFL
+  let b2 = b[at + 2].to_int().to_int64() & 0xFFL
+  let b3 = b[at + 3].to_int().to_int64() & 0xFFL
+  b0 | (b1 << 8L) | (b2 << 16L) | (b3 << 24L)
+}
+
+fn seg_put32(out : Bytes, at : Int, v : Int64) -> Unit {
+  for i in 0..<4 {
+    let shift = (i * 8).to_int64()
+    out[at + i] = ((v >> shift) & 0xFFL).to_int() as Byte
+  }
+}
+
+fn seg_seek_table(frames : Array[(Int64, Int64)]) -> Bytes {
+  let length = 8 + frames.length() * 8 + SEEK_FOOTER
+  let out = Bytes::new(length)
+  seg_put32(out, 0, seg_u32(0x184d, 0x2a5e))
+  seg_put32(out, 4, (length - 8).to_int64())
+  for i in 0..<frames.length() {
+    let (packed, size) = frames[i]
+    seg_put32(out, 8 + i * 8, packed)
+    seg_put32(out, 12 + i * 8, size)
+  }
+  let end = 8 + frames.length() * 8
+  seg_put32(out, end, frames.length().to_int64())
+  out[end + 4] = 0 as Byte
+  seg_put32(out, end + 5, seg_u32(0x8f92, 0xeab1))
+  out
+}
+
+fn seg_parse_i64(s : String) -> Option[Int64] {
+  if s.length() == 0 { return None }
+  let mut n = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    n = n * 10L + (c - 48).to_int64()
+  }
+  Some(n)
+}
+
+// Parse seekable zstd footer & table from `path`, returning frame tuples `(at, packed, size)` if valid.
+fn seg_read_frames(path : String) -> Option[Array[(Int64, Int64, Int64)]] {
+  let size = match lstat_fields(path) {
+    Some(fields) if fields.length() >= 2 && fields[0] == "file" => match seg_parse_i64(fields[1]) {
+      Some(n) => n
+      None => return None
+    }
+    _ => return None
+  }
+  let f = match station_sys::file_open_ro(path) { Ok(h) => h; Err(_) => return None }
+  let res = fn() -> Option[Array[(Int64, Int64, Int64)]] {
+    let min_len = (8 + SEEK_FOOTER).to_int64()
+    if size < min_len { return None }
+    let foot = match f.pread(size - SEEK_FOOTER.to_int64(), SEEK_FOOTER.to_int64()) { Ok(b) => b; Err(_) => return None }
+    if foot.length() < SEEK_FOOTER || seg_le32(foot, 5) != seg_u32(0x8f92, 0xeab1) { return None }
+    let desc = foot[4].to_int() & 0xFF
+    if (desc & 0x7F) != 0 { return None }
+    let entry = if (desc & 0x80) != 0 { 12L } else { 8L }
+    let table_len = 8L + seg_le32(foot, 0) * entry + SEEK_FOOTER.to_int64()
+    if table_len > size || table_len < min_len { return None }
+    let tbl = match f.pread(size - table_len, table_len) { Ok(b) => b; Err(_) => return None }
+    if tbl.length().to_int64() != table_len { return None }
+    if seg_le32(tbl, 0) != seg_u32(0x184d, 0x2a5e) || seg_le32(tbl, 4) != table_len - 8L { return None }
+    let n = (table_len - 8L - SEEK_FOOTER.to_int64()) / entry
+    let out : Array[(Int64, Int64, Int64)] = []
+    let mut at = 0L
+    let mut i = 0L
+    while i < n {
+      let off = (8L + i * entry).to_int()
+      let packed = seg_le32(tbl, off)
+      let raw_sz = seg_le32(tbl, off + 4)
+      out.push((at, packed, raw_sz))
+      at += packed
+      i += 1L
+    }
+    if at == size - table_len { Some(out) } else { None }
+  }()
+  f.close()
+  res
+}
+
+fn seg_is_already_segmented(path : String) -> Bool {
+  let frames = match seg_read_frames(path) { Some(fs) => fs; None => return false }
+  let f = match station_sys::file_open_ro(path) { Ok(h) => h; Err(_) => return false }
+  let mut ok = true
+  let magic = seg_u32(0xfd2f, 0xb528)
+  for fr in frames {
+    let (at, packed, _) = fr
+    if packed < 5L { continue }
+    match f.pread(at, 5L) {
+      Ok(head) if head.length() >= 5 => {
+        if seg_le32(head, 0) == magic && (head[4].to_int() & 0xFF) == STORED_DESC {
+          ok = false
+          break
+        }
+      }
+      _ => { ok = false; break }
+    }
+  }
+  f.close()
+  ok
+}
+
+fn seg_shell_json(client : builders_core::ShellClient, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Result[base_codec::Json, String] {
+  match client.shell_call_wait(op, args, bytes) {
+    Ok((Some(j), _)) => Ok(j)
+    Ok((None, _)) => Ok(base_codec::json_obj([]))
+    Err(e) => Err(e.message)
+  }
+}
+
+fn seg_extract_sha256(j : base_codec::Json) -> Result[String, String] {
+  match base_codec::json_get(j, "sha256") {
+    Some(Str(s)) if s != "" => Ok(s)
+    _ => Err("zstd.check missing sha256")
+  }
+}
+
+fn seg_with_file_lock[T](
+  t : host_runtime::CancelToken,
+  path : String,
+  most_ms : Int,
+  do_wait : (Int) -> Bool,
+  f : () -> Result[T, String],
+) -> Result[T, String] {
+  let started = clock_monotonic_us()
+  let mut held : Option[station_sys::FlockHandle] = None
+  while held.is_none() {
+    match station_sys::flock_try_nofollow(path, true) {
+      Acquired(h) => held = Some(h)
+      Missing | Error => return Err("cannot lock " + path)
+      Busy => {
+        if host_runtime::cancelled(t) { return Err("segment cancelled") }
+        if clock_monotonic_us() - started > most_ms.to_int64() * 1000L { return Err("timed out waiting for " + path) }
+        if !do_wait(25) { return Err("segment cancelled") }
+      }
+    }
+  }
+  let result = f()
+  match held { Some(h) => { let _ = h.unlock() }; None => () }
+  result
+}
+
+fn seg_basename(path : String) -> String {
+  let bs = uses_backslash_sep(path)
+  let mut i = path.length() - 1
+  while i >= 0 && path.code_unit_at(i) != 47 && (!bs || path.code_unit_at(i) != 92) { i -= 1 }
+  path.slice(i + 1, path.length())
+}
+
+// Convert a single-frame (or stored-frame) `.jsonl.zst` transcript into a multi-frame seekable zstd archive,
+// strictly confined under `data`'s canonical root and protected by `<stem>.jsonl.archive-lock`.
+fn segment_transcript(
+  t : host_runtime::CancelToken,
+  data : String,
+  path : String,
+  do_wait : (Int) -> Bool,
+  segment_bytes : Int = SEGMENT_BYTES_DEFAULT,
+) -> Result[Bool, String] {
+  let trusted = real(data).unwrap_or(data)
+  let parent = match real(parent_of(path)) {
+    Some(p) if within(p, trusted) => p
+    _ => return Err("transcript outside station data directory: " + path)
+  }
+  let name = seg_basename(path)
+  if name == "" || name.contains("/") || (uses_backslash_sep(path) && name.contains("\\")) || name.contains("..") {
+    return Err("invalid transcript name: " + path)
+  }
+  let confined = parent + "/" + name
+  let source = confined + ".zst"
+  match lstat_fields(source) {
+    Some(f) if f[0] == "link" => return Err("refusing symlinked transcript archive: " + source)
+    _ => ()
+  }
+  seg_with_file_lock(t, with_extension(confined, "jsonl.archive-lock"), 30000, do_wait, fn() -> Result[Bool, String] {
+    if stat(confined).kind != 0 || stat(source).kind != 2 { return Ok(false) }
+    match lstat_fields(source) {
+      Some(f) if f[0] == "file" => ()
+      _ => return Err("refusing non-regular transcript archive: " + source)
+    }
+    if seg_is_already_segmented(source) { return Ok(false) }
+    let temp = with_extension(source, "zst.writing")
+    let _ = station_sys::unlink(temp)
+    let seg_sz = if segment_bytes > 0 { segment_bytes } else { SEGMENT_BYTES_DEFAULT }
+    if !host_native::acquire_shell(data + "/shell") {
+      return Err("this station's shell is not available")
+    }
+    let work = fn() -> Result[Bool, String] {
+      let client = builders_core::ShellClient::new()
+      let made = seg_shell_json(
+        client,
+        "zstd.segments",
+        base_codec::json_obj([
+          ("path", base_codec::json_str(source)),
+          ("out", base_codec::json_str(temp)),
+          ("unzstd", base_codec::json_bool(true)),
+          ("segment", base_codec::json_int(seg_sz)),
+        ]),
+        None,
+      )?
+      let listed = match base_codec::json_get(made, "frames") {
+        Some(Arr(items)) if items.length() > 0 => items
+        _ => return Err("zstd.segments produced no frames for " + source)
+      }
+      let sizes : Array[(Int64, Int64)] = []
+      let frame_tuples : Array[base_codec::Json] = []
+      let mut at = 0L
+      for item in listed {
+        match item {
+          Arr(pair) if pair.length() == 2 => {
+            let packed = match pair[0] { Num(n, _) => n.to_int64(); _ => return Err("bad frame packed size") }
+            let raw_sz = match pair[1] { Num(n, _) => n.to_int64(); _ => return Err("bad frame raw size") }
+            sizes.push((packed, raw_sz))
+            frame_tuples.push(base_codec::json_arr([
+              base_codec::json_int64(at),
+              base_codec::json_int64(packed),
+              base_codec::json_int64(raw_sz),
+            ]))
+            at += packed
+          }
+          _ => return Err("bad frame entry from zstd.segments")
+        }
+      }
+      let _ = seg_shell_json(
+        client,
+        "fs.put",
+        base_codec::json_obj([("path", base_codec::json_str(temp)), ("sync", base_codec::json_bool(true))]),
+        Some(seg_seek_table(sizes)),
+      )?
+      match seg_read_frames(temp) {
+        Some(fs) if fs.length() == sizes.length() => ()
+        _ => return Err(temp + ": seek table does not read back")
+      }
+      let orig_check = seg_shell_json(
+        client,
+        "zstd.check",
+        base_codec::json_obj([("path", base_codec::json_str(source))]),
+        None,
+      )?
+      let new_check = seg_shell_json(
+        client,
+        "zstd.check",
+        base_codec::json_obj([
+          ("path", base_codec::json_str(temp)),
+          ("frames", base_codec::json_arr(frame_tuples)),
+        ]),
+        None,
+      )?
+      if seg_extract_sha256(orig_check)? != seg_extract_sha256(new_check)? {
+        return Err("segmented transcript sha256 mismatch for " + source)
+      }
+      let renamed = rename_retrying_with(
+        temp,
+        source,
+        WORKSPACE_RENAME_BACKOFF,
+        fn(a : String, b : String) -> Int {
+          let rc = upkeep_rename_status(a.as_cstr(), b.as_cstr())
+          let _ = a.length()
+          let _ = b.length()
+          rc
+        },
+        do_wait,
+      )
+      if !renamed {
+        return Err("cannot replace segmented transcript " + source)
+      }
+      if upkeep_sync(parent.as_cstr()) != 0 {
+        return Err("cannot sync segmented transcript directory " + parent)
+      }
+      Ok(true)
+    }()
+    host_native::release_shell()
+    if work.is_err() { let _ = station_sys::unlink(temp) }
+    work
+  })
+}
+
+fn seg_world_wait(w : World, t : host_runtime::CancelToken) -> (Int) -> Bool {
+  fn(delay_ms : Int) -> Bool {
+    if host_runtime::cancelled(t) { return false }
+    let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, t)
+    match opened {
+      Ok(r) => {
+        let _ = r.wait(w, delay_ms)
+        r.close(w)
+        !host_runtime::cancelled(t)
+      }
+      Err(_) => false
+    }
+  }
+}
+
+fn archived_session_transcripts(db : sql_db::Db, data : String, key : String) -> Result[Array[String], String] {
+  session_history_files(db, data, key, false)
+}
+
+pub let TRANSCRIPT_CHANGED_BACKOFF : Array[Int] = [100, 300]
+
+fn seg_wait_default(ms : Int) -> Bool {
+  let ch : Channel[Bool] = Channel::new(1)
+  // timer: bounded retry interval while waiting for transcript lock or trailing flush
+  let _ = ch.recv_timeout(ms.to_int64())
+  true
+}
+
+// Pack a plain `.jsonl` transcript into a segmented seekable `.jsonl.zst` archive (`archive.ts` `packFileIf`):
+// strictly confined under `data`'s canonical root, protected by `<stem>.jsonl.archive-lock`, verified byte-for-byte
+// against the original via `zstd.check` (`same`), retrying boundedly if the transcript changed mid-pack while still
+// ready, and rechecking `still_ready()` (`ready() && unused()`) before publishing and before unlinking the original so
+// a session that became hot mid-pack never loses its live file.
+pub fn pack_transcript_file(
+  t : host_runtime::CancelToken,
+  data : String,
+  path : String,
+  still_ready : () -> Bool,
+  do_wait : (Int) -> Bool = seg_wait_default,
+  segment_bytes : Int = SEGMENT_BYTES_DEFAULT,
+  changed_backoff : Array[Int] = TRANSCRIPT_CHANGED_BACKOFF,
+  on_before_check : Option[(Int) -> Unit] = None,
+  on_before_unlink : Option[(Int) -> Unit] = None,
+) -> Result[Bool, String] {
+  let trusted = real(data).unwrap_or(data)
+  let parent = match real(parent_of(path)) {
+    Some(p) if within(p, trusted) => p
+    _ => return Err("transcript outside station data directory: " + path)
+  }
+  let name = seg_basename(path)
+  if name == "" || name.contains("/") || (uses_backslash_sep(path) && name.contains("\\")) || name.contains("..") {
+    return Err("invalid transcript name: " + path)
+  }
+  let confined = parent + "/" + name
+  let dest = confined + ".zst"
+  match lstat_fields(confined) {
+    Some(f) if f[0] == "link" => return Err("refusing symlinked transcript: " + confined)
+    _ => ()
+  }
+  seg_with_file_lock(t, with_extension(confined, "jsonl.archive-lock"), 30000, do_wait, fn() -> Result[Bool, String] {
+    if stat(confined).kind != 2 { return Ok(false) }
+    match lstat_fields(confined) {
+      Some(f) if f[0] == "file" => ()
+      _ => return Err("refusing non-regular transcript: " + confined)
+    }
+    if host_runtime::cancelled(t) || !still_ready() { return Ok(false) }
+    let temp = with_extension(dest, "zst.writing")
+    let _ = station_sys::unlink(temp)
+    let seg_sz = if segment_bytes > 0 { segment_bytes } else { SEGMENT_BYTES_DEFAULT }
+    if !host_native::acquire_shell(data + "/shell") {
+      return Err("this station's shell is not available")
+    }
+    let work = fn() -> Result[Bool, String] {
+      let client = builders_core::ShellClient::new()
+      let mut attempt = 0
+      while true {
+        if attempt > 0 {
+          if host_runtime::cancelled(t) || !still_ready() || stat(confined).kind != 2 {
+            return Ok(false)
+          }
+        }
+        let before_stat = station_sys::lstat_raw(confined)
+        match before_stat {
+          Some(raw) if raw.starts_with("file|") => ()
+          _ => return Ok(false)
+        }
+        let _ = station_sys::unlink(temp)
+        let made = seg_shell_json(
+          client,
+          "zstd.segments",
+          base_codec::json_obj([
+            ("path", base_codec::json_str(confined)),
+            ("out", base_codec::json_str(temp)),
+            ("unzstd", base_codec::json_bool(false)),
+            ("segment", base_codec::json_int(seg_sz)),
+          ]),
+          None,
+        )?
+        let listed = match base_codec::json_get(made, "frames") {
+          Some(Arr(items)) if items.length() > 0 => items
+          _ => return Err("zstd.segments produced no frames for " + confined)
+        }
+        let sizes : Array[(Int64, Int64)] = []
+        let frame_tuples : Array[base_codec::Json] = []
+        let mut at = 0L
+        for item in listed {
+          match item {
+            Arr(pair) if pair.length() == 2 => {
+              let packed = match pair[0] { Num(n, _) => n.to_int64(); _ => return Err("bad frame packed size") }
+              let raw_sz = match pair[1] { Num(n, _) => n.to_int64(); _ => return Err("bad frame raw size") }
+              sizes.push((packed, raw_sz))
+              frame_tuples.push(base_codec::json_arr([
+                base_codec::json_int64(at),
+                base_codec::json_int64(packed),
+                base_codec::json_int64(raw_sz),
+              ]))
+              at += packed
+            }
+            _ => return Err("bad frame entry from zstd.segments")
+          }
+        }
+        let _ = seg_shell_json(
+          client,
+          "fs.put",
+          base_codec::json_obj([("path", base_codec::json_str(temp)), ("sync", base_codec::json_bool(true))]),
+          Some(seg_seek_table(sizes)),
+        )?
+        match seg_read_frames(temp) {
+          Some(fs) if fs.length() == sizes.length() => ()
+          _ => return Err(temp + ": seek table does not read back")
+        }
+        match on_before_check {
+          Some(hook) => hook(attempt)
+          None => ()
+        }
+        let checked = seg_shell_json(
+          client,
+          "zstd.check",
+          base_codec::json_obj([
+            ("path", base_codec::json_str(temp)),
+            ("frames", base_codec::json_arr(frame_tuples)),
+            ("same", base_codec::json_str(confined)),
+          ]),
+          None,
+        )?
+        match base_codec::json_get(checked, "differs") {
+          Some(Str(reason)) => {
+            let _ = station_sys::unlink(temp)
+            if host_runtime::cancelled(t) || !still_ready() { return Ok(false) }
+            if attempt < changed_backoff.length() {
+              if !do_wait(changed_backoff[attempt]) || host_runtime::cancelled(t) { return Ok(false) }
+              attempt += 1
+              continue
+            }
+            let msg = if reason == "shortened" {
+              "transcript shortened while archiving"
+            } else {
+              "transcript changed while archiving " + confined
+            }
+            return Err("busy: " + msg)
+          }
+          _ => ()
+        }
+        if host_runtime::cancelled(t) || !still_ready() { return Ok(false) }
+        if station_sys::lstat_raw(confined) != before_stat {
+          let _ = station_sys::unlink(temp)
+          if host_runtime::cancelled(t) || !still_ready() { return Ok(false) }
+          if attempt < changed_backoff.length() {
+            if !do_wait(changed_backoff[attempt]) || host_runtime::cancelled(t) { return Ok(false) }
+            attempt += 1
+            continue
+          }
+          return Err("busy: transcript changed while archiving " + confined)
+        }
+        let renamed = rename_retrying_with(
+          temp,
+          dest,
+          WORKSPACE_RENAME_BACKOFF,
+          fn(a : String, b : String) -> Int {
+            let rc = upkeep_rename_status(a.as_cstr(), b.as_cstr())
+            let _ = a.length()
+            let _ = b.length()
+            rc
+          },
+          do_wait,
+        )
+        if !renamed {
+          return Err("cannot publish packed transcript " + dest)
+        }
+        if upkeep_sync(parent.as_cstr()) != 0 {
+          return Err("cannot sync packed transcript directory " + parent)
+        }
+        match on_before_unlink {
+          Some(hook) => hook(attempt)
+          None => ()
+        }
+        if host_runtime::cancelled(t) || !still_ready() {
+          let _ = station_sys::unlink(dest)
+          return Ok(false)
+        }
+        if station_sys::lstat_raw(confined) != before_stat {
+          if !station_sys::unlink(dest) && stat(dest).kind != 0 {
+            return Err("busy: cannot remove stale packed transcript " + dest)
+          }
+          if host_runtime::cancelled(t) || !still_ready() { return Ok(false) }
+          if attempt < changed_backoff.length() {
+            if !do_wait(changed_backoff[attempt]) || host_runtime::cancelled(t) { return Ok(false) }
+            attempt += 1
+            continue
+          }
+          return Err("busy: transcript changed while archiving " + confined)
+        }
+        if !station_sys::unlink(confined) && stat(confined).kind != 0 {
+          return Err("cannot remove original transcript " + confined)
+        }
+        return Ok(true)
+      }
+      Ok(false)
+    }()
+    host_native::release_shell()
+    match work {
+      Ok(true) => ()
+      _ => { let _ = station_sys::unlink(temp) }
+    }
+    work
+  })
+}
+
+// Bounded sweep over archived sessions converting single-frame `.jsonl.zst` transcripts into segmented seekable zstd
+// (`cold.ts` `segmentHistories`): snapshots `through` on `sessions_put_away`, pages <=64 rows per query without
+// TEMP B-TREE, skips live and later-archived sessions, and writes `<data>/transcripts-segmented` once complete so
+// subsequent calls perform zero DB reads.
+fn segment_histories(
+  t : host_runtime::CancelToken,
+  db : sql_db::Db,
+  data : String,
+  history_files : (String) -> Result[Array[String], String],
+  do_wait : (Int) -> Bool = fn(_ : Int) -> Bool { true },
+  segment_bytes : Int = SEGMENT_BYTES_DEFAULT,
+) -> Result[Int, String] {
+  let marker = data + "/" + SEGMENTED_MARKER
+  if stat(marker).kind != 0 { return Ok(0) }
+  let through = match db.first(
+    "SELECT key, archived_at FROM sessions INDEXED BY sessions_put_away WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, key DESC LIMIT 1",
+    [],
+  ) {
+    Ok(Some(r)) => {
+      let k = match r.get("key") { Some(Str(s)) => s; _ => "" }
+      let at = match r.get("archived_at") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+      Some((at, k))
+    }
+    Ok(None) => None
+    Err(e) => return Err(e.message)
+  }
+  let mut done = 0
+  let mut failed = false
+  match through {
+    None => ()
+    Some((through_at, through_key)) => {
+      let mut has_after = false
+      let mut after_at = 0L
+      let mut after_key = ""
+      while true {
+        if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+        let rows = if has_after {
+          match db.all(
+            "SELECT key, archived_at FROM sessions INDEXED BY sessions_put_away WHERE archived_at IS NOT NULL AND archived_at <= ?1 AND (archived_at, key) <= (?1, ?2) AND (archived_at, key) > (?3, ?4) ORDER BY archived_at, key LIMIT 64",
+            [sql_db::int64_to_json(through_at), base_codec::json_str(through_key), sql_db::int64_to_json(after_at), base_codec::json_str(after_key)],
+          ) {
+            Ok(rs) => rs
+            Err(e) => return Err(e.message)
+          }
+        } else {
+          match db.all(
+            "SELECT key, archived_at FROM sessions INDEXED BY sessions_put_away WHERE archived_at IS NOT NULL AND archived_at <= ?1 AND (archived_at, key) <= (?1, ?2) ORDER BY archived_at, key LIMIT 64",
+            [sql_db::int64_to_json(through_at), base_codec::json_str(through_key)],
+          ) {
+            Ok(rs) => rs
+            Err(e) => return Err(e.message)
+          }
+        }
+        if rows.length() == 0 { break }
+        for row in rows {
+          if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+          let key = match row.get("key") { Some(Str(s)) => s; _ => continue }
+          let at = match row.get("archived_at") { Some(Num(n, _)) => n.to_int64(); _ => continue }
+          after_at = at
+          after_key = key
+          has_after = true
+          match history_files(key) {
+            Ok(files) => {
+              for path in files {
+                if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+                match segment_transcript(t, data, path, do_wait, segment_bytes=segment_bytes) {
+                  Ok(true) => done += 1
+                  Ok(false) => ()
+                  Err(_) => failed = true
+                }
+              }
+            }
+            Err(_) => failed = true
+          }
+        }
+        if rows.length() < 64 { break }
+      }
+    }
+  }
+  if !failed && !host_runtime::cancelled(t) {
+    let _ = fs_write_atomic_bytes(marker, "".to_bytes())
+  }
+  Ok(done)
+}

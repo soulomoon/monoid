@@ -1,0 +1,422 @@
+// Deep parity tests for `station/test/new-account-cap.test.ts` through top-level production entry points:
+// - `station_drivers::{pick_profile,is_session_capped,check_config,DEFAULT_NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS}`:
+//   legacy urgency vs capped pace=1.0 ceiling, warm idle load != active, overflow to legacy, no spill to billed-per-use,
+//   and config schema validation for maxConcurrentSessions & newAccountProtection;
+// - `ProfileDoor::edit_profile_with`: preserving protection on rename, setting custom cap clearing
+//   newAccountProtection, rejecting invalid cap values (400), clearing cap on 0/null, and allowing machine profile cap edits;
+// - `stop_waiting_session` (`waiting_timers.pion`): aborting `other: session_cap` turns cleanly without stale queued state;
+// - `select_profile_with_config`: cross-station TOCTOU cap failover to uncapped local profile.
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn nac_quota(now : Int64, five_pct : Int, week_pct : Int, week_resets_in_ms : Int64) -> station_drivers::ProfileQuota {
+  let hour : Int64 = 3_600_000L
+  station_drivers::ProfileQuota::{
+    state: "ok",
+    checked_at: now,
+    windows: [
+      station_drivers::QuotaWindow::{ label: "5 小时", used_percent: five_pct, resets_at: Some(now + 3L * hour), minutes: Some(300), model_scope: None },
+      station_drivers::QuotaWindow::{ label: "每周", used_percent: week_pct, resets_at: Some(now + week_resets_in_ms), minutes: Some(10080), model_scope: None },
+    ],
+    scoped: [],
+    resets: [],
+    credits: None,
+    extra_usage: None,
+    detail: None,
+  }
+}
+
+fn nac_read_profile(dir : String, id : String) -> base_codec::Json {
+  let raw = match station_sys::read_file_strict(dir + "/config.json") { Ok(b) => b.to_string(); Err(_) => panic("read config failed") }
+  let cfg = match base_codec::json_parse(raw) { Ok(v) => v; Err(e) => panic(e) }
+  match prop(cfg, "profiles") {
+    Arr(ps) => {
+      for p in ps {
+        if field(p, "id") == id { return p }
+      }
+      panic("missing profile " + id)
+    }
+    _ => panic("missing profiles array")
+  }
+}
+
+fn nac_door(dir : String) -> ProfileDoor {
+  let req_box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let req_box = match req_box_res { Ok(b) => b; Err(e) => panic(e) }
+  ProfileDoor::{
+    data: dir,
+    stop: host_runtime::CancelToken::new(),
+    box: req_box,
+    pool: WaitPool::new(1, 16),
+    share: None,
+    logins: open_profile_logins(dir),
+    machine: open_logins(dir),
+    tokens: TokenQuotas::new(),
+    login_cooldown: ProfileLoginCooldown::new(),
+    asks: Map::new(),
+    pending_overviews: PendingOverviews::new(),
+    next: 0L,
+    next_round: 0L,
+    next_kimi_renew: 0L,
+    kimi_scan_in_flight: false,
+    kimi_backoff: Map::new(),
+  }
+}
+
+test "parity(new-account-cap): pool pace cap 1.0, warm idle != active, overflow to legacy, and never spilling to billed-per-use" {
+  let now : Int64 = 1_800_000_000_000L
+  let day : Int64 = 86_400_000L
+  debug_assert(station_drivers::DEFAULT_NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS == 8, "default new subscription cap is 8")
+
+  let legacy = station_drivers::Profile::{
+    ..station_drivers::Profile::default("legacy", Some(station_drivers::RuntimeKind::Claude), "/h/legacy"),
+    access_kind: station_drivers::AccessKind::Subscription,
+    models: ["opus"],
+    max_concurrent_sessions: None,
+  }
+  let capped = station_drivers::Profile::{
+    ..station_drivers::Profile::default("capped", Some(station_drivers::RuntimeKind::Claude), "/h/capped"),
+    access_kind: station_drivers::AccessKind::Subscription,
+    models: ["opus"],
+    max_concurrent_sessions: Some(2),
+  }
+  let openrouter = station_drivers::Profile::{
+    ..station_drivers::Profile::default("openrouter", Some(station_drivers::RuntimeKind::Claude), "/h/or"),
+    access_kind: station_drivers::AccessKind::ApiProvider,
+    models: ["opus"],
+    max_concurrent_sessions: None,
+  }
+
+  debug_assert(!station_drivers::is_session_capped(legacy, None, 100), "unlimited legacy never capped")
+  debug_assert(!station_drivers::is_session_capped(capped, Some(2), 1), "capped at 1/2 not capped")
+  debug_assert(station_drivers::is_session_capped(capped, Some(2), 2), "capped at 2/2 is capped")
+  debug_assert(!station_drivers::is_session_capped(openrouter, Some(1), 10), "billed-per-use ignores session cap")
+
+  let health_fn = fn(id : String) -> station_drivers::ProfileHealth {
+    if id == "legacy" {
+      // pace = 0.8 * 7 / 2.8 = 2.0
+      station_drivers::ProfileHealth::{
+        check: Some(station_drivers::ProfileCheck::{ state: "ok", detail: "", models: [], checked_at: now }),
+        quota: Some(nac_quota(now, 10, 20, (day * 28L) / 10L)),
+        spent: false,
+        host_unreachable: false,
+      }
+    } else if id == "capped" {
+      // raw pace = 5.6 -> capped at 1.0
+      station_drivers::ProfileHealth::{
+        check: Some(station_drivers::ProfileCheck::{ state: "ok", detail: "", models: [], checked_at: now }),
+        quota: Some(nac_quota(now, 10, 20, day)),
+        spent: false,
+        host_unreachable: false,
+      }
+    } else {
+      station_drivers::ProfileHealth::{
+        check: Some(station_drivers::ProfileCheck::{ state: "ok", detail: "", models: [], checked_at: now }),
+        quota: Some(station_drivers::ProfileQuota::{ state: "unsupported", checked_at: now, windows: [], scoped: [], resets: [], credits: None, extra_usage: None, detail: None }),
+        spent: false,
+        host_unreachable: false,
+      }
+    }
+  }
+
+  // 1) Near-expiry capped account (raw pace 5.6 -> capped at 1.0) must NOT steal traffic from legacy (pace 2.0).
+  let sig_pace = station_drivers::PoolSignals::{
+    now_ms: now, health_fn: health_fn, load_fn: fn(_ : String) -> Int { 0 },
+    local_active_fn: fn(_ : String) -> Int { 0 }, remote_active_fn: fn(_ : String) -> Int { 0 },
+    last_picked_fn: fn(_ : String) -> Int64 { 0L }, max_sessions_fn: fn(id : String) -> Option[Int] { if id == "capped" { Some(2) } else { None } },
+  }
+  match station_drivers::pick_profile([legacy, capped], Some("opus"), sig_pace, true) {
+    Ok(p) => debug_assert(p.id == "legacy", "capped account must not steal traffic with pace > 1.0, got " + p.id)
+    Err(e) => panic(e)
+  }
+
+  // 2) Warm idle processes (load=4, active=0) do NOT count toward the cap.
+  let sig_warm = station_drivers::PoolSignals::{
+    now_ms: now, health_fn: health_fn, load_fn: fn(id : String) -> Int { if id == "capped" { 4 } else { 0 } },
+    local_active_fn: fn(_ : String) -> Int { 0 }, remote_active_fn: fn(_ : String) -> Int { 0 },
+    last_picked_fn: fn(_ : String) -> Int64 { 0L }, max_sessions_fn: fn(id : String) -> Option[Int] { if id == "capped" { Some(2) } else { None } },
+  }
+  match station_drivers::pick_profile([capped, openrouter], Some("opus"), sig_warm, true) {
+    Ok(p) => debug_assert(p.id == "capped", "warm idle processes must not trigger cap, got " + p.id)
+    Err(e) => panic(e)
+  }
+
+  // 3) When capped has active >= 2, legacy is preferred even if legacy has load=10.
+  let sig_overflow = station_drivers::PoolSignals::{
+    now_ms: now, health_fn: health_fn, load_fn: fn(id : String) -> Int { if id == "legacy" { 10 } else { 2 } },
+    local_active_fn: fn(id : String) -> Int { if id == "legacy" { 10 } else { 2 } }, remote_active_fn: fn(_ : String) -> Int { 0 },
+    last_picked_fn: fn(_ : String) -> Int64 { 0L }, max_sessions_fn: fn(id : String) -> Option[Int] { if id == "capped" { Some(2) } else { None } },
+  }
+  match station_drivers::pick_profile([capped, legacy], Some("opus"), sig_overflow, true) {
+    Ok(p) => debug_assert(p.id == "legacy", "overflow must route to legacy, got " + p.id)
+    Err(e) => panic(e)
+  }
+
+  // 4) When only capped subscription + billed-per-use remain, capped subscription still outranks OpenRouter.
+  let sig_no_billed = station_drivers::PoolSignals::{
+    now_ms: now, health_fn: health_fn, load_fn: fn(_ : String) -> Int { 2 },
+    local_active_fn: fn(_ : String) -> Int { 2 }, remote_active_fn: fn(_ : String) -> Int { 0 },
+    last_picked_fn: fn(_ : String) -> Int64 { 0L }, max_sessions_fn: fn(id : String) -> Option[Int] { if id == "capped" { Some(2) } else { None } },
+  }
+  match station_drivers::pick_profile([capped, openrouter], Some("opus"), sig_no_billed, true) {
+    Ok(p) => debug_assert(p.id == "capped", "must never spill from capped subscription to billed-per-use, got " + p.id)
+    Err(e) => panic(e)
+  }
+}
+
+test "parity(new-account-cap): ProfileDoor PUT /profiles/:id cap lifecycle, validation, machine profile edit, and check_config" {
+  let dir = station_sys::tmpdir() + "/nac-crud-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let init_cfg = "{\"profiles\":[" +
+  "{\"id\":\"sub-auto\",\"name\":\"Auto\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/sub-auto\",\"maxConcurrentSessions\":8,\"newAccountProtection\":true}," +
+  "{\"id\":\"machine-claude\",\"name\":\"Machine\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/machine-claude\",\"machine\":true}" +
+  "],\"connects\":[]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", init_cfg.to_bytes(), 384), "write init config")
+
+  let door = nac_door(dir)
+  let viewer = host_mesh::Viewer::{
+    sub: "u1", name: "Owner", email: "owner@example.com", role: "owner", workspace: "w1", home: true, device: "d1", lock_base: None, lock_proof: None,
+  }
+  let updater = fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] {
+    ac_update_config_file(dir, f)
+  }
+  let ov = fn() -> OverviewBuild { OverviewBuild::NotReady }
+  let put = fn(id : String, body : String) -> Option[host_http::Reply] {
+    let existing = nac_read_profile(dir, id)
+    let ask = host_mesh::MemberAsk::new(viewer, "PUT", "/profiles/" + id, "{}", body, 10L, host_mesh::PlaneInbox::new())
+    door.edit_profile_with(Some(existing), updater, id, ask, ov)
+  }
+
+  // 1) Editing unrelated field (`name`) preserves maxConcurrentSessions=8 and newAccountProtection=true.
+  debug_assert(put("sub-auto", "{\"name\":\"Renamed\"}").is_none(), "rename succeeds")
+  let p1 = nac_read_profile(dir, "sub-auto")
+  debug_assert(base_codec::json_get(p1, "maxConcurrentSessions") is Some(Num(n, _)) && n == 8.0, "cap 8 preserved on rename")
+  debug_assert(base_codec::json_get(p1, "newAccountProtection") is Some(Bool(true)), "protection preserved on rename")
+
+  // 2) Setting custom cap=3 updates cap and automatically clears newAccountProtection.
+  debug_assert(put("sub-auto", "{\"maxConcurrentSessions\":3}").is_none(), "set cap=3 succeeds")
+  let p2 = nac_read_profile(dir, "sub-auto")
+  debug_assert(base_codec::json_get(p2, "maxConcurrentSessions") is Some(Num(n, _)) && n == 3.0, "cap updated to 3")
+  debug_assert(base_codec::json_get(p2, "newAccountProtection").is_none(), "custom cap exits newAccountProtection")
+
+  // 3) Invalid values (-1, 2.5, "4") rejected with 400 "positive integer or null".
+  for bad in ["{\"maxConcurrentSessions\":-1}", "{\"maxConcurrentSessions\":2.5}", "{\"maxConcurrentSessions\":\"4\"}"] {
+    match put("sub-auto", bad) {
+      Some(r) => debug_assert(r.status == 400 && r.body.to_string().contains("positive integer or null"), "expected 400 for " + bad + ", got " + r.body.to_string())
+      None => panic("expected 400 rejection for " + bad)
+    }
+  }
+
+  // 4) Clearing cap with 0 or null removes maxConcurrentSessions and newAccountProtection.
+  // Explicit maxConcurrentSessions ALWAYS exits newAccountProtection even if newAccountProtection:true is passed in the same patch;
+  // and newAccountProtection:true without a positive cap is never persisted (accounts/index.ts:964-974).
+  debug_assert(put("sub-auto", "{\"maxConcurrentSessions\":0}").is_none(), "clear cap with 0 succeeds")
+  let p4 = nac_read_profile(dir, "sub-auto")
+  debug_assert(base_codec::json_get(p4, "maxConcurrentSessions").is_none(), "cap=0 clears maxConcurrentSessions")
+  debug_assert(put("sub-auto", "{\"newAccountProtection\":true}").is_none(), "protection without positive cap succeeds as no-op")
+  let p4b = nac_read_profile(dir, "sub-auto")
+  debug_assert(base_codec::json_get(p4b, "newAccountProtection").is_none(), "newAccountProtection:true without positive cap must NOT be persisted")
+  debug_assert(put("sub-auto", "{\"maxConcurrentSessions\":5,\"newAccountProtection\":true}").is_none(), "set cap=5 + protection succeeds")
+  let p4c = nac_read_profile(dir, "sub-auto")
+  debug_assert(base_codec::json_get(p4c, "maxConcurrentSessions") is Some(Num(n, _)) && n == 5.0, "cap updated to 5")
+  debug_assert(base_codec::json_get(p4c, "newAccountProtection").is_none(), "explicit maxConcurrentSessions edit exits newAccountProtection even when newAccountProtection:true is sent")
+  debug_assert(put("sub-auto", "{\"maxConcurrentSessions\":null,\"newAccountProtection\":false}").is_none(), "clear cap with null succeeds")
+  let p5 = nac_read_profile(dir, "sub-auto")
+  debug_assert(base_codec::json_get(p5, "maxConcurrentSessions").is_none() && base_codec::json_get(p5, "newAccountProtection").is_none(), "null clears both")
+
+  // 5) Machine profile also allows editing maxConcurrentSessions.
+  debug_assert(put("machine-claude", "{\"maxConcurrentSessions\":6}").is_none(), "machine profile cap edit succeeds")
+  let pm = nac_read_profile(dir, "machine-claude")
+  debug_assert(base_codec::json_get(pm, "maxConcurrentSessions") is Some(Num(n, _)) && n == 6.0, "machine profile cap updated to 6")
+
+  // 6) station_drivers::check_config validates non-negative integer maxConcurrentSessions & boolean newAccountProtection.
+  let ok_cfg = match base_codec::json_parse("{\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"h/p1\",\"maxConcurrentSessions\":0,\"newAccountProtection\":false}]}") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(station_drivers::check_config(ok_cfg, []).is_ok(), "check_config accepts maxConcurrentSessions=0 and bool protection")
+  let bad_neg = match base_codec::json_parse("{\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"h/p1\",\"maxConcurrentSessions\":-1}]}") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(station_drivers::check_config(bad_neg, []).is_err(), "check_config rejects negative cap")
+  let bad_float = match base_codec::json_parse("{\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"h/p1\",\"maxConcurrentSessions\":1.5}]}") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(station_drivers::check_config(bad_float, []).is_err(), "check_config rejects float cap")
+  let bad_prot = match base_codec::json_parse("{\"profiles\":[{\"id\":\"p1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"h/p1\",\"newAccountProtection\":\"yes\"}]}") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(station_drivers::check_config(bad_prot, []).is_err(), "check_config rejects non-bool newAccountProtection")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(new-account-cap): stop_waiting_session aborts session_cap turn and TOCTOU slot cap falls back to uncapped local profile" {
+  let dir = station_sys::tmpdir() + "/nac-stop-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg_str = "{\"profiles\":[" +
+  "{\"id\":\"borrowed-full\",\"name\":\"Full Shared\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/bf\",\"models\":[\"opus\"],\"maxConcurrentSessions\":2,\"share\":{\"id\":\"sh-full\",\"borrowed\":true,\"host\":\"host-x\"}}," +
+  "{\"id\":\"local-free\",\"name\":\"Local Free\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/lf\",\"models\":[\"opus\"]}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(v) => v; Err(e) => panic(e) }
+
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,profile_pinned,model,workspace,token,created_at,last_active_at,ws) " +
+      "VALUES('s-cap','ember','s-cap','claude','borrowed-full',0,'opus','/w','tok1',1,1,'W1');" +
+      "INSERT INTO turns(id,session_key,kind,outcome,detail,started_at,ended_at) " +
+      "VALUES('t-cap','s-cap','message','failed','other: session_cap',10,20);",
+    ).is_ok(),
+    "seed session_cap turn",
+  )
+
+  // 1) stop_waiting_session aborts the `other: session_cap` turn cleanly so a freed slot never wakes a stopped session.
+  debug_assert(stop_waiting_session(db, owner, "s-cap"), "stop_waiting_session must abort session_cap turn")
+  let tr = ma_row(db, "SELECT outcome, detail FROM turns WHERE id='t-cap'")
+  debug_assert(text_column(tr, "outcome") == "aborted" && text_column(tr, "detail") != "other: session_cap", "session_cap turn aborted cleanly")
+
+  // 2) Cross-station TOCTOU fallback: when borrowed-full is marked slot_capped, select_profile_with_config(tried=["borrowed-full"]) picks local-free.
+  let now : Int64 = 1_800_000_000_000L
+  match select_profile_with_config(None, db, owner, cfg, Some("W1"), now, "claude", Some("opus"), Some("W1"), [], ["borrowed-full"], false) {
+    Ok(p) => debug_assert(p.id == "local-free", "TOCTOU fallback must select local-free, got " + p.id)
+    Err(e) => panic("TOCTOU fallback failed: " + e)
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn nac_fake_running(prof : String, key : String, tid : Int64) -> Running {
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  Running::{
+    progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: prof, prompt: "", steerable: false,
+    input: steer, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0,
+    stop: host_runtime::CancelToken::new(), turn: "t-" + key, thread_id: tid, trigger_ts: "",
+    opening: false,
+  }
+}
+
+fn nac_run_deliver(db : sql_db::Db, owner : TurnOwner, now_ms : Int64) -> Array[String] {
+  let started : Array[String] = []
+  let res = deliver_pending_with(
+    db,
+    owner,
+    None,
+    fn(_p : String, _s : host_runtime::CancelToken, _b : host_runtime::Mailbox[Request]) -> Unit { () },
+    fn(_k : String) -> Bool { true },
+    fn(_r : Map[String, base_codec::Json]) -> Option[String] { None },
+    fn(row : Map[String, base_codec::Json], key : String, rt : String, prof : String, pinned : Bool) -> Bool {
+      preturn_prepare_turn(None, db, owner, row, key, rt, prof, pinned, now_ms)
+    },
+    fn(_tids : Array[Int64]) -> Unit { () },
+    fn(_b : InputBatch, row : Map[String, base_codec::Json], key : String, _ka : base_codec::Json, _th : Option[String], _pr : String, _pend : PendingInput, _nw : String) -> Result[Bool, String] {
+      started.push(key)
+      let p = text_column(row, "profile")
+      owner.active.set(key, nac_fake_running(p, key, 1L))
+      let _ = db.run("DELETE FROM deliveries WHERE session=?1", [base_codec::json_str(key)])
+      Ok(true)
+    },
+    now_ms,
+  )
+  debug_assert(res.is_ok(), "deliver_pending_with ok")
+  started
+}
+
+test "parity(new-account-cap): real TurnOwner deliver_pending_with FIFO queue, slot-release drain, retryFailed/direct-reply jump, and no billed-per-use spill" {
+  let dir = station_sys::tmpdir() + "/sf-nac-fifo-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let cfg_cap2 = "{\"language\":\"zh\",\"profiles\":[" +
+  "{\"id\":\"cc\",\"name\":\"新订阅号A\",\"runtime\":\"claude\",\"home\":\"" + dir + "/cc\",\"enabled\":true,\"maxConcurrentSessions\":2,\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"api\",\"name\":\"按量API\",\"runtime\":\"claude\",\"home\":\"" + dir + "/api\",\"enabled\":true,\"access\":{\"kind\":\"apiKey\"}}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_cap2.to_bytes()), "write config.json")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  for i in 1..<6 {
+    let k = "s" + i.to_string()
+    let tid = i.to_int64()
+    debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc',?2,?3,1,1,'W1')", [base_codec::json_str(k), base_codec::json_str(dir), base_codec::json_str("tok-" + k)]).is_ok(), "sess")
+    debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(?1,'chat','C1',?2,?3,1)", [sql_db::int64_to_json(tid), base_codec::json_str(i.to_string() + "000.1"), base_codec::json_str(k)]).is_ok(), "thread")
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [sql_db::int64_to_json(tid), base_codec::json_str(k)]).is_ok(), "ts")
+  }
+  let owner = wt_test_owner(dir)
+  // s1 and s2 occupy both slots (2/2) on profile "cc".
+  owner.active.set("s1", nac_fake_running("cc", "s1", 1L))
+  owner.active.set("s2", nac_fake_running("cc", "s2", 2L))
+
+  // Enqueue inbox deliveries for s3, s4, s5 while 2/2 active.
+  for i in 3..<6 {
+    let k = "s" + i.to_string()
+    let tid = i.to_int64()
+    let ts = "100" + i.to_string() + ".1"
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,1,'message',?2,'person','lin@example.com','go',?3)", [sql_db::int64_to_json(tid), base_codec::json_str(ts), sql_db::int64_to_json(1000L + tid)]).is_ok(), "entry")
+    debug_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,1,?2)", [sql_db::int64_to_json(tid), base_codec::json_str(k)]).is_ok(), "deliv")
+  }
+
+  // 1) Top-level deliver_pending_with at 2/2: none start, none spill to billed-per-use `api`, all 3 queued with 1 notice each.
+  let started0 = nac_run_deliver(db, owner, 2000L)
+  debug_assert(started0.length() == 0, "at 2/2 no session may start or spill to billed-per-use api")
+  debug_assert(owner.failover.cap_queue.is_queued("s3") && owner.failover.cap_queue.is_queued("s4") && owner.failover.cap_queue.is_queued("s5"), "s3/s4/s5 queued on TurnOwner")
+  let prof_s3 = ma_row(db, "SELECT profile FROM sessions WHERE key='s3'")
+  debug_assert(text_column(prof_s3, "profile") == "cc", "s3 stayed on cc (never spilled to billed api)")
+  // Re-kick while still 2/2 must NOT emit duplicate notices.
+  let started0_dup = nac_run_deliver(db, owner, 2050L)
+  debug_assert(started0_dup.length() == 0, "re-kick at 2/2 still holds")
+  let n3 = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=3 AND author_kind='station'", []) { Ok(Some(r)) => int_column(r, "c"); _ => 0L }
+  let n4 = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=4 AND author_kind='station'", []) { Ok(Some(r)) => int_column(r, "c"); _ => 0L }
+  debug_assert(n3 == 1L && n4 == 1L, "exactly 1 cap notice per queued thread (deduped)")
+  let e3 = ma_row(db, "SELECT text, notice FROM entries WHERE thread=3 AND author_kind='station' LIMIT 1")
+  debug_assert(text_column(e3, "text").contains("新订阅号A") && text_column(e3, "text").contains("2/2"), "notice text has profile & 2/2: " + text_column(e3, "text"))
+  let nc3 = match base_codec::json_parse(text_column(e3, "notice")) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(field(nc3, "key") == "station.notice.accountCapPaused" && station_ops::valid_code(nc3), "valid accountCapPaused noticeCode")
+  let t3 = ma_row(db, "SELECT outcome, detail, about_thread, about_n FROM turns WHERE session_key='s3' LIMIT 1")
+  debug_assert(text_column(t3, "outcome") == "failed" && text_column(t3, "detail") == "other: session_cap" && int_column(t3, "about_thread") == 3L && int_column(t3, "about_n") == 2L, "session_cap turn bound to about")
+
+  // 2) Slot release (s1 finishes -> 1/2 active): deliver_pending_with calls cap_order_batches -> wakes ONLY FIFO head s3!
+  owner.active.remove("s1")
+  let started1 = nac_run_deliver(db, owner, 2100L)
+  debug_assert(started1.length() == 1 && started1[0] == "s3", "FIFO drain wakes ONLY s3")
+  debug_assert(!owner.failover.cap_queue.is_queued("s3") && owner.failover.cap_queue.is_queued("s4") && owner.failover.cap_queue.is_queued("s5"), "s4 and s5 stay queued")
+  let n4_after = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=4 AND author_kind='station'", []) { Ok(Some(r)) => int_column(r, "c"); _ => 0L }
+  debug_assert(n4_after == 1L, "s4 receives zero duplicate notices")
+
+  // 3) Manual jump-the-queue via retryFailed (`owner.failover.cap_queue.force_jump("s4")`) while 2/2 active: s4 starts!
+  owner.failover.cap_queue.force_jump("s4")
+  let started2 = nac_run_deliver(db, owner, 2200L)
+  debug_assert(started2.length() == 1 && started2[0] == "s4", "retryFailed force_jump starts s4 while capped")
+  debug_assert(owner.failover.cap_queue.is_queued("s5"), "s5 still queued")
+
+  // 4) Second station notice or agent message on queued s5 MUST NOT jump the cap queue (`new-account-cap.test.ts:355`).
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(5,3,'message','1055.3','station','station','system ping',2220),(5,4,'message','1055.4','agent','other','peer note',2230)", []).is_ok(), "s5 non-person entries")
+  debug_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(5,3,'s5'),(5,4,'s5')", []).is_ok(), "s5 non-person deliv")
+  let started_no_jump = nac_run_deliver(db, owner, 2240L)
+  debug_assert(started_no_jump.length() == 0 && owner.failover.cap_queue.is_queued("s5"), "station notice / agent letter must NOT jump s5 past cap")
+
+  // 5) Direct user reply (`author_kind='person'`) on queued s5 advances `cap_latest_person_msg` -> auto-jumps s5!
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(5,5,'message','1055.5','person','lin@example.com','run now',2250)", []).is_ok(), "s5 direct reply")
+  debug_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(5,5,'s5')", []).is_ok(), "s5 direct reply deliv")
+  let started3 = nac_run_deliver(db, owner, 2300L)
+  debug_assert(started3.length() == 1 && started3[0] == "s5", "direct person reply auto-jumps s5 past cap")
+  debug_assert(owner.failover.cap_queue.len() == 0, "cap_queue empty after all drained")
+
+  // 6) Multi-profile shared accountKey cap aggregation (`cap_account_state`): cc1 (cap 2) + cc2 (cap 3) share the same account -> min_cap=2, active summed across both!
+  let cfg_shared = "{\"language\":\"zh\",\"profiles\":[" +
+  "{\"id\":\"cc1\",\"name\":\"共用A1\",\"runtime\":\"claude\",\"home\":\"" + dir + "/cc1\",\"enabled\":true,\"maxConcurrentSessions\":2,\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"cc2\",\"name\":\"共用A2\",\"runtime\":\"claude\",\"home\":\"" + dir + "/cc2\",\"enabled\":true,\"maxConcurrentSessions\":3,\"access\":{\"kind\":\"subscription\"}}" +
+  "]}"
+  let cfg_shared_j = match base_codec::json_parse(cfg_shared) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(db.run("INSERT OR REPLACE INTO profile_status(profile, check_json, checked_at) VALUES('cc1', '{\"state\":\"ok\",\"account\":\"acct-shared\"}', 1),('cc2', '{\"state\":\"ok\",\"account\":\"acct-shared\"}', 1)", []).is_ok(), "shared acct status")
+  owner.active.clear()
+  owner.active.set("s1", nac_fake_running("cc1", "s1", 1L))
+  owner.active.set("s2", nac_fake_running("cc2", "s2", 2L))
+  match cap_account_state(None, db, owner, cfg_shared_j, "cc2", "s3") {
+    Some((_, _, cap_o, act, _, acc_k)) => debug_assert(cap_o == Some(2) && act == 2 && acc_k.contains("acct-shared"), "shared accountKey aggregates min_cap=2 and active=2 across cc1+cc2")
+    None => panic("expected shared account state")
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

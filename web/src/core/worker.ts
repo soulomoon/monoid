@@ -209,6 +209,14 @@ function local(data: unknown): void {
     if (mine !== null) gone(mine);
     return;
   }
+  if (typeof data === "object" && data !== null && "join" in data) {
+    guard(() => {
+      if (mine !== null) gone(mine);
+      mine = running.connect();
+      clients.set(mine, toPage);
+    });
+    return;
+  }
   guard(() => {
     if (mine === null) {
       mine = running.connect();
@@ -254,8 +262,10 @@ function follow(id: string): void {
   leader = id;
   if (before !== null) {
     // The core this page talked to is gone: what was asked of it is lost, and the page asks the new one again.
+    // Connect on the new leader immediately so pages with no focus/reports still receive the fresh `{ auth }` snapshot.
     queued = [];
     toPage({ rejoin: true });
+    relay.postMessage({ from: tab, to: id, up: { join: true } } satisfies Relayed);
     return;
   }
   const waiting = queued;
@@ -270,6 +280,19 @@ function fromTab(id: string, message: unknown): void {
     let client = remotes.get(id);
     if (typeof message === "object" && message !== null && "bye" in message) {
       if (client !== undefined) gone(client);
+      return;
+    }
+    if (typeof message === "object" && message !== null && "join" in message) {
+      guard(() => {
+        if (client !== undefined) gone(client);
+        client = running.connect();
+        remotes.set(id, client);
+        clients.set(client, (out) => relay.postMessage({ from: tab, to: id, down: out } satisfies Relayed));
+        const c = client;
+        void navigator.locks.request(tabLock(id), () => {
+          if (remotes.get(id) === c) gone(c);
+        });
+      });
       return;
     }
     guard(() => {
@@ -340,8 +363,10 @@ async function lead(): Promise<void> {
   relay.postMessage({ leader: tab } satisfies Relayed);
   if (followed) {
     // This page talked to the core of another tab, gone now: it asks this one again.
+    // Connect locally right after posting `rejoin` so `{ auth }` arrives in FIFO order even without upstream calls.
     queued = [];
     toPage({ rejoin: true });
+    local({ join: true });
   } else {
     const waiting = queued;
     queued = [];

@@ -1,0 +1,251 @@
+// The workspace's provider plugins on this station (`contributes.provider`).
+//
+// A `credentials` provider gives a connect's secret (`PluginTools::provider_secret`): asked with `OP_CRED_REQUEST`
+// `{key, host, workspace, plugin}` (`plugin`: who the secret is for), it answers `{"value": <the secret>}`, or
+// `{"value": null}` (or an error) where it has none. It runs as a tool's call runs (one reckoning, its effective manifest alone, an
+// instance of its own, its traps counted), within `CRED_OP_MS`, and its own requests' secrets come from the vault
+// alone, never from a provider. What it gives goes to the host's handshake or request and into the asker's `given`
+// (nothing echoing it reaches the asker), never to disk, a log or an agent; an error's code and words are the
+// provider's own, so neither is said.
+//
+// A `signal` provider (granted `sched.signal` too) runs on every full station, as schedule signals are a station's own
+// (signals.pion). It is started, told its timers and stopped as a connect is (`ConnectDriver`, `OP_CONNECT_START`,
+// `_TIMER`, `_STOP`): the protocol lets only that class set a timer, and with no `contributes.connect` every socket and
+// message it asks for is refused. A plugin with a connect signals from its connect, never run twice.
+
+import "host_mesh"
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_cloud"
+import "station_store"
+
+pub let CRED_OP_MS : Int64 = 10000L
+/// The longest secret taken from a provider (it goes into one header).
+pub let CRED_VALUE_MOST : Int = 4096
+/// The shortest timer of a signal provider: what it looks at has no push of its own, and a signal lives up to an hour.
+pub let SIGNAL_TIMER_MS : Int64 = 5000L
+
+/// Plugin `e` as provider of `kind` where the workspace granted it and this station speaks the version it says (another is
+/// passed over before its module is read, never a trap).
+fn provider_of(e : reg::InstalledPlugin, kind : String) -> Option[proto::Manifest] {
+  match effective_of(e) {
+    Some(m) if m.contributes.provider == Some(kind) && api_refusal(m, "provider." + kind) == "" => Some(m)
+    _ => None
+  }
+}
+
+// A provider's value as the host takes it: one header's worth of printable ASCII.
+fn cred_value(j : proto::Json) -> Result[Option[String], String] {
+  let v = match proto::jget(j, "value") {
+    Some(proto::Json::Str(v)) => v
+    Some(proto::Json::Null) | None => return Ok(None)
+    _ => return Err("bad_value")
+  }
+  let b = v.to_bytes()
+  if b.length() > CRED_VALUE_MOST {
+    return Err("secret_too_long")
+  }
+  for i in 0..<b.length() {
+    if b[i].to_int() < 32 || b[i].to_int() > 126 {
+      return Err("secret_invalid")
+    }
+  }
+  match proto::check_secret_value(v) {
+    Ok(_) => Ok(Some(v))
+    Err(pe) => Err(pe.code)
+  }
+}
+
+/// Secret `key` of plugin `plugin` for `host` from the workspace's `credentials` providers, the first in the registry's
+/// order that has one (never `plugin` itself); None where none has. `env.secret` is what a provider's own requests are
+/// given; `policy_now` is the policy in force as it is asked, again for `active`; `said` is told why a provider gave none (its id and the host's own word for it, never the provider's).
+pub fn PluginTools::provider_secret(self : PluginTools, ws : String, policy_now : () -> Option[reg::SafeModePolicy], plugin : String, key : String, host : String, env : CallEnv, said : (String) -> Unit) -> Option[Secret] {
+  let deadline = (env.clock)() + CRED_OP_MS
+  let rk = match policy_now() {
+    Some(policy) =>
+    match reckon(self.data, ws, policy, tally=Some(self.tally)) {
+      Ok(rk) => rk
+      Err(_) => return None
+    }
+    None => return None
+  }
+  for entry in rk.registry.entries {
+    let m = match provider_of(entry, "credentials") {
+      Some(m) if entry.id != plugin && rk.usable(entry.id) is Ok(_) => m
+      _ => continue
+    }
+    if host_runtime::cancelled(env.stop) || (env.clock)() >= deadline {
+      return None
+    }
+    let wasm = match load_entry(self.data, rk, entry.id) {
+      Ok((_, b)) => b
+      Err(_) => {
+        said("the provider " + entry.id + " cannot run here")
+        continue
+      }
+    }
+    let run = Run::{ tools: self, ws, id: entry.id, m, cls: proto::OpClass::Cred, op: proto::OP_CRED_REQUEST, env: CallEnv::{ ..env, now_ms: (env.clock)() }, given: [], deadline, signalled: 0, fx: None }
+    let req = proto::obj([("key", proto::js(key)), ("host", proto::js(host)), ("workspace", proto::js(ws)), ("plugin", proto::js(plugin))])
+    let gave = match self.kept(ws, entry.id, entry.wasm_sha256, run.go(wasm, req)) {
+      Ran::Trapped(_) => Err("trap")
+      Ran::Answered(proto::InvokeResult::Done(j)) => cred_value(j)
+      Ran::Answered(proto::InvokeResult::Err(_, _)) => Err("error")
+      Ran::Answered(proto::InvokeResult::Pending(_, _)) => Err("pending")
+    }
+    match gave {
+      Ok(Some(value)) => {
+        let (id, sha) = (entry.id, entry.wasm_sha256)
+        // (in force while that very provider still may run here)
+        return Some(Secret::{ value, active: fn() { still_provides(self.data, ws, policy_now, id, sha) } })
+      }
+      Ok(None) => ()
+      Err(code) => said("the provider " + entry.id + " gave no secret (" + code + ")")
+    }
+  }
+  None
+}
+
+fn still_provides(data : String, ws : String, policy_now : () -> Option[reg::SafeModePolicy], id : String, sha : String) -> Bool {
+  let policy = match policy_now() {
+    Some(p) => p
+    None => return false
+  }
+  match reckon(data, ws, policy) {
+    Ok(rk) =>
+    match rk.usable(id) {
+      Ok(e) => e.wasm_sha256 == sha && provider_of(e, "credentials") is Some(_)
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+/// Whether plugin manifest `m` (effective) runs as a signal provider here.
+fn signals_alone(m : proto::Manifest) -> Bool {
+  m.contributes.provider == Some("signal") && m.contributes.connect.is_none() && m.capabilities.sched_signal_prefix.is_some() && api_refusal(m, "provider.signal") == ""
+}
+
+/// Whether plugin manifest `m` (effective) may take its external users for members who claimed them.
+fn claims_identities(m : proto::Manifest) -> Bool {
+  match m.contributes.connect {
+    Some(cc) => cc.identity_mode == "claimed" && m.capabilities.identity_claim && connect_here(m)
+    None => false
+  }
+}
+
+/// The plugins of this reckoning that may claim identities: usable here, the claim granted.
+pub fn Reckoning::claiming(self : Reckoning) -> Array[String] {
+  let out : Array[String] = []
+  for e in self.registry.entries {
+    match effective_of(e) {
+      Some(m) if claims_identities(m) && self.usable(e.id) is Ok(_) => out.push(e.id)
+      _ => ()
+    }
+  }
+  out
+}
+
+// (one settling at a time, its reckoning made under it: what is kept last is never from a registry or lock read before)
+let GATES_SETTLING : Mutex[Bool] = Mutex::new(false)
+
+/// What workspace `ws`'s plugins may do on their own here, as the registry, `local-state.json`, the rosters and the lock
+/// say now: which may signal the scheduler (`settle_signals`) and which may take external users for members (kept for every
+/// judgment of a session, station_store `plugin_identity.pion`). Called after every change of any of them, on whatever
+/// thread heard of it.
+pub fn settle_gates(w : World, data : String, signals : SignalStore, ws : String) -> Unit {
+  let _ = GATES_SETTLING.lock()
+  settle_gates_at(store_of(w, data), data, signals, ws, now_secs())
+  GATES_SETTLING.unlock()
+}
+
+fn settle_gates_at(store : station_cloud::CloudStore, data : String, signals : SignalStore, ws : String, now : Double) -> Unit {
+  let full = is_full_here(store, ws)
+  let policy = policy_of(store, ws, now)
+  settle_signals_at(data, signals, ws, full, policy)
+  let members = if full { lock_writers(store, ws, policy, now) } else { [] }
+  let ids = if members.length() == 0 { [] } else {
+    match reckon(data, ws, policy) {
+      Ok(rk) => rk.claiming()
+      Err(_) => []
+    }
+  }
+  if station_store::open_plugin_identities(ws, ids, members) {
+    CLAIMS_WAKE.notify()
+  }
+}
+
+/// The emails of the members the lock in force here names that may write (a read-only member's external account runs
+/// nothing): none with no lock, or one not whole here.
+fn lock_writers(store : station_cloud::CloudStore, ws : String, policy : reg::SafeModePolicy, now : Double) -> Array[String] {
+  let out : Array[String] = []
+  match (policy, store.locked(now, ws=Some(ws))) {
+    (reg::SafeModePolicy::Locked(_), Some(eff)) =>
+    match eff.state {
+      Some(st) if !eff.waiting && !st.disabled => {
+        for m in st.members.values() {
+          if m.role == "owner" || m.role == "admin" || m.role == "member" {
+            out.push(m.email)
+          }
+        }
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+  out
+}
+
+/// After a lock or the rosters changed: the gates of every workspace this is a full station of, and of every one any gate
+/// stood for, settled now, and whoever runs the connects told to look again (a plugin approved no more runs no more).
+pub fn settle_all_gates(w : World, data : String, signals : SignalStore) -> Unit {
+  let wss = signals.workspaces()
+  for ws in station_store::open_identity_workspaces() {
+    if !wss.contains(ws) {
+      wss.push(ws)
+    }
+  }
+  for m in store_of(w, data).full_memberships(now_secs()) {
+    if !wss.contains(m.workspace) {
+      wss.push(m.workspace)
+    }
+  }
+  for ws in wss {
+    settle_gates(w, data, signals, ws)
+  }
+  ALL_SETTLED.store(1)
+  connects_changed()
+}
+
+let ALL_SETTLED : AtomicInt = AtomicInt::new(0)
+
+/// Whether every workspace's gates were settled since this process started: before that, none standing says nothing.
+pub fn gates_settled() -> Bool {
+  ALL_SETTLED.load() != 0
+}
+
+// Woken as which plugins may claim whom changed. One for the process: a latch, so no change is ever dropped.
+let CLAIMS_WAKE : host_mesh::RosterLatch = host_mesh::RosterLatch::new()
+
+/// Waits until which plugins may claim whom changed (`claims_changed`), at once where it did meanwhile.
+pub fn claims_wait() -> Unit {
+  let _ = CLAIMS_WAKE.wait()
+}
+
+pub fn claims_changed() -> Unit {
+  CLAIMS_WAKE.notify()
+}
+
+/// Secret `key` of plugin `id`'s connect of `ws` for `host`: a `credentials` provider's, else the vault's word on item
+/// `plugin/<id>/<key>` opened to the workspace (`vault(item, host)`). A provider's own secrets are the vault's alone.
+pub fn PluginTools::connect_secret(self : PluginTools, w : World, ws : String, id : String, key : String, host : String, vault : (String, String) -> Result[Secret, proto::PolicyError], net : Net, stop : host_runtime::CancelToken, said : (String) -> Unit) -> Result[Secret, proto::PolicyError] {
+  let item = fn(plugin : String, k : String, h : String) { vault("plugin/" + plugin + "/" + k, h) }
+  if self.policy(w, ws) is None {
+    return Err(proto::policy_err("secret_unavailable", "this is no full station of the workspace now"))
+  }
+  let env = CallEnv::{ secret: item, net, stop, now_ms: wall_clock(), clock: wall_clock }
+  match self.provider_secret(ws, fn() { self.policy(w, ws) }, id, key, host, env, said) {
+    Some(s) => Ok(s)
+    None => item(id, key, host)
+  }
+}

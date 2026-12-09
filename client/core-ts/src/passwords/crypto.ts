@@ -18,6 +18,14 @@ export const PASSWORD_SEAL_INFO = "stillfail-password-seal/1";
 
 export type PasswordMode = "proxy" | "env" | "ssh" | "file";
 export type PasswordKind = "token" | "login" | "ssh_key";
+export type PasswordScope = "once" | "hour" | "chat";
+export type PasswordTimeout = { kind: "idle" | "fixed"; seconds: number };
+
+export const PASSWORD_LASTS: Record<PasswordScope, number> = {
+  once: 3600,
+  hour: 3600,
+  chat: 30 * 86400,
+};
 
 export type PasswordSecret = {
   kind: PasswordKind;
@@ -34,8 +42,9 @@ export type PasswordGrant = {
   matchedName: string;
   mode: PasswordMode;
   hosts: string[];
-  scope: "once";
+  scope: PasswordScope;
   exp: number;
+  timeout?: PasswordTimeout;
   secret: string;
   at: number;
   sig: Sig;
@@ -69,6 +78,7 @@ export type PasswordRequest = {
   command?: string;
   mode: PasswordMode;
   hosts: string[];
+  timeout?: PasswordTimeout;
   box: string;
   at: number;
   status: "pending" | "granted" | "denied" | "expired" | "withdrawn";

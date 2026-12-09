@@ -1,0 +1,380 @@
+// Parity tests for `station/test/cloud-transport.test.ts`:
+// live TLS direct-vs-entry 1s hedge race, certificate rejection before HTTP handoff,
+// shared blackhole deadline, and cancel/shutdown immediately destroying pending dials.
+
+import "base_codec"
+import "host_shim"
+import "station_common"
+import "station_sys"
+
+let CT_TEST_CA : String =
+"-----BEGIN CERTIFICATE-----\n" +
+"MIIBqzCCAVGgAwIBAgIUEfcXGC5BQ2SQUNWOzL6+N3T8gIQwCgYIKoZIzj0EAwIw\n" +
+"IjEgMB4GA1UEAwwXc3RpbGxmYWlsIHRlc3QgY2xvdWQgQ0EwIBcNMjYxMjAzMTY0\n" +
+"MTI3WhgPMjEyNjExMDkxNjQxMjdaMCIxIDAeBgNVBAMMF3N0aWxsZmFpbCB0ZXN0\n" +
+"IGNsb3VkIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZE1l2y2V8WMdijgH\n" +
+"7eRRGmzSvOQ4diLa/008IJkqXkCNOVUojv66ivIX12HO6UFgdop1S9EWQapFPx1U\n" +
+"r+GxRKNjMGEwHQYDVR0OBBYEFOObGN73d581iGEmEBu2N8MhwHNGMB8GA1UdIwQY\n" +
+"MBaAFOObGN73d581iGEmEBu2N8MhwHNGMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P\n" +
+"AQH/BAQDAgIEMAoGCCqGSM49BAMCA0gAMEUCIQC3Aj7ILUT5mF98jMbyBY/IsIaQ\n" +
+"ghrWT/yUFhdRyyVqUwIgGBYTF/5cv+FdZqxQ81pQDhM5QGlS8EfzgBjB9GKc6uA=\n" +
+"-----END CERTIFICATE-----\n"
+
+let CT_TEST_LEAF : String =
+"-----BEGIN CERTIFICATE-----\n" +
+"MIIBszCCAVigAwIBAgIUBKrOw9bpCkTDQmjxTlK5cBKDXdcwCgYIKoZIzj0EAwIw\n" +
+"IjEgMB4GA1UEAwwXc3RpbGxmYWlsIHRlc3QgY2xvdWQgQ0EwIBcNMjYxMjAzMTY0\n" +
+"MTI3WhgPMjEyNjExMDkxNjQxMjdaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMG\n" +
+"ByqGSM49AgEGCCqGSM49AwEHA0IABHY3efzXkwOfJELoz+D5DYqHo72gYBDDEDKg\n" +
+"VTsjYEnUNK+swKLfudyNS+7JgkcDPr3FRcVr/STB2f0M3C+BhY6jeDB2MBQGA1Ud\n" +
+"EQQNMAuCCWxvY2FsaG9zdDAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMB\n" +
+"MB0GA1UdDgQWBBRNrDtqzM3gAukKeDxiXYq3zPPTWTAfBgNVHSMEGDAWgBTjmxje\n" +
+"93efNYhhJhAbtjfDIcBzRjAKBggqhkjOPQQDAgNJADBGAiEAkhczBe9dCDKbXtWm\n" +
+"2o5fF1Xuz2+/2GZfSXqL2EbFREYCIQC+WuOmY+zp8mVFdNl7EJ6Qv5OABGyVGM+/\n" +
+"zuYQLUX3Qg==\n" +
+"-----END CERTIFICATE-----\n"
+
+let CT_TEST_KEY : String =
+"-----BEGIN PRIVATE KEY-----\n" +
+"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9JsUNcVKaHlhMubq\n" +
+"zerIs25CcKQg4NStzNdZHpnWcnKhRANCAAR2N3n815MDnyRC6M/g+Q2Kh6O9oGAQ\n" +
+"wxAyoFU7I2BJ1DSvrMCi37ncjUvuyYJHAz69xUXFa/0kwdn9DNwvgYWO\n" +
+"-----END PRIVATE KEY-----\n"
+
+struct CtSeq {
+  mut n : Int64
+}
+
+fn CtSeq::next(self : CtSeq) -> Int64 {
+  let v = self.n
+  self.n += 1L
+  v
+}
+
+fn ct_ensure_shell() -> Unit {
+  if !host_shim::shell_active() {
+    let _ = host_shim::start(station_sys::tmpdir(), false)
+  }
+}
+
+fn ct_listen(seq : CtSeq) -> (Int64, Int) {
+  let cid = seq.next()
+  host_shim::shell_call(cid, "tcp.listen", "{\"host\":\"127.0.0.1\",\"port\":0}", None)
+  for _ in 0..<200 {
+    match host_shim::wait(100L) {
+      Some(ShellDone(d)) if d.id == cid => {
+        debug_assert(d.error == "", "tcp.listen failed: " + d.error)
+        let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(e) => panic(e) }
+        let lid = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+        let port = station_common::json_int64_field(j, "port").unwrap_or(0L).to_int()
+        debug_assert(lid >= 0L && port > 0, "valid listener")
+        return (lid, port)
+      }
+      _ => ()
+    }
+  }
+  panic("tcp.listen timed out")
+}
+
+fn ct_close_handle(seq : CtSeq, op : String, handle : Int64) -> Unit {
+  if handle >= 0L {
+    host_shim::shell_call(seq.next(), op, "{\"id\":" + handle.to_string() + "}", None)
+  }
+}
+
+fn ct_fetch_args(url : String, entry_port : Option[Int], ca_pem : Option[String], timeout_ms : Int) -> String {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("method", base_codec::json_str("GET")),
+    ("url", base_codec::json_str(url)),
+    ("timeoutMs", base_codec::json_int(timeout_ms)),
+  ]
+  if let Some(pem) = ca_pem {
+    fields.push(("caPem", base_codec::json_str(pem)))
+  }
+  if let Some(ep) = entry_port {
+    // Use the real CloudEntry::race_fields shape (tested for canonical origin scoping in cloud_entry_test.pion)
+    // directed at the local loopback entry port.
+    let canonical = CloudEntry::{ origin: "https://app.still.fail", host: "127.0.0.1", port: ep }
+    let race_fields = canonical.race_fields("https://app.still.fail/ping")
+    debug_assert(race_fields.length() == 3, "CloudEntry::race_fields emits entry, race, hedgeMs")
+    for f in race_fields {
+      fields.push(f)
+    }
+  }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+fn ct_tls_upgrade_args(conn : Int64) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_int64(conn)),
+    ("certPem", base_codec::json_str(CT_TEST_LEAF)),
+    ("keyPem", base_codec::json_str(CT_TEST_KEY)),
+    ("alpn", base_codec::json_arr([base_codec::json_str("http/1.1")])),
+    ("timeoutMs", base_codec::json_int(3000)),
+  ]))
+}
+
+fn ct_http_ok(body : String) -> Bytes {
+  ("HTTP/1.1 200 OK\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body).to_bytes()
+}
+
+/// Runs one direct-vs-entry live TLS scenario through `host_shim::shell_call("fetch", ...)`.
+/// Each side's mode is `"tls:<label>"`, `"blackhole"`, or `"refused"` (closed port 1).
+struct CtRaceOutcome {
+  ok : Bool
+  body : String
+  error : String
+  elapsed_ms : Int64
+  direct_accepted : Bool
+  entry_accepted : Bool
+  direct_http : Bool
+  entry_http : Bool
+  direct_closed : Bool
+  entry_closed : Bool
+}
+
+fn ct_run_race(
+  seq : CtSeq,
+  direct_mode : String,
+  entry_mode : String,
+  host_in_url : String,
+  ca_pem : Option[String],
+  timeout_ms : Int,
+  cancel_on_direct_accept : Bool,
+) -> CtRaceOutcome {
+  ct_ensure_shell()
+  let (d_lid, d_port) = if direct_mode == "refused" { (-1L, 1) } else { ct_listen(seq) }
+  let (e_lid, e_port) = if entry_mode == "refused" { (-1L, 1) } else { ct_listen(seq) }
+  let d_acc_cid = if d_lid >= 0L { let c = seq.next(); host_shim::shell_call(c, "tcp.accept", "{\"id\":" + d_lid.to_string() + "}", None); c } else { -1L }
+  let e_acc_cid = if e_lid >= 0L { let c = seq.next(); host_shim::shell_call(c, "tcp.accept", "{\"id\":" + e_lid.to_string() + "}", None); c } else { -1L }
+
+  let fetch_cid = seq.next()
+  let url = "https://" + host_in_url + ":" + d_port.to_string() + "/ping"
+  let t0 = clock_monotonic_us()
+  host_shim::shell_call(fetch_cid, "fetch", ct_fetch_args(url, Some(e_port), ca_pem, timeout_ms), None)
+
+  let mut d_conn = -1L
+  let mut e_conn = -1L
+  let mut d_tls_cid = -1L
+  let mut e_tls_cid = -1L
+  let mut d_tls = -1L
+  let mut e_tls = -1L
+  let mut d_read_cid = -1L
+  let mut e_read_cid = -1L
+  let mut d_write_cid = -1L
+  let mut e_write_cid = -1L
+  let mut d_req = ""
+  let mut e_req = ""
+
+  let mut direct_accepted = false
+  let mut entry_accepted = false
+  let mut direct_http = false
+  let mut entry_http = false
+  let mut direct_closed = false
+  let mut entry_closed = false
+  let mut fetch_done = false
+  let mut fetch_ok = false
+  let mut fetch_body = ""
+  let mut fetch_error = ""
+  let mut elapsed_ms = 0L
+  let mut cancelled = false
+
+  let deadline_us = t0 + (timeout_ms.to_int64() + 4000L) * 1000L
+  let mut drain_until_us = 0L
+  while clock_monotonic_us() < deadline_us {
+    if fetch_done {
+      let need_d_close = direct_mode == "blackhole" && direct_accepted && !direct_closed
+      let need_e_close = entry_mode == "blackhole" && entry_accepted && !entry_closed
+      if !need_d_close && !need_e_close { break }
+      if drain_until_us == 0L { drain_until_us = clock_monotonic_us() + 2000000L }
+      if clock_monotonic_us() >= drain_until_us { break }
+    }
+    match host_shim::wait(50L) {
+      Some(ShellDone(d)) => {
+        if d.id == d_acc_cid && d.error == "" {
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(_) => base_codec::json_null() }
+          d_conn = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+          direct_accepted = d_conn >= 0L
+          if direct_accepted {
+            if cancel_on_direct_accept && !cancelled {
+              cancelled = true
+              let _ = host_shim::shell_sync("fetch.cancel", "{\"id\":" + fetch_cid.to_string() + "}")
+            }
+            if direct_mode.starts_with("tls:") {
+              d_tls_cid = seq.next()
+              host_shim::shell_call(d_tls_cid, "tls.upgrade_server", ct_tls_upgrade_args(d_conn), None)
+            } else if direct_mode == "blackhole" {
+              d_read_cid = seq.next()
+              host_shim::shell_call(d_read_cid, "tcp.read", "{\"id\":" + d_conn.to_string() + "}", None)
+            }
+          }
+        } else if d.id == e_acc_cid && d.error == "" {
+          let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(_) => base_codec::json_null() }
+          e_conn = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+          entry_accepted = e_conn >= 0L
+          if entry_accepted {
+            if entry_mode.starts_with("tls:") {
+              e_tls_cid = seq.next()
+              host_shim::shell_call(e_tls_cid, "tls.upgrade_server", ct_tls_upgrade_args(e_conn), None)
+            } else if entry_mode == "blackhole" {
+              e_read_cid = seq.next()
+              host_shim::shell_call(e_read_cid, "tcp.read", "{\"id\":" + e_conn.to_string() + "}", None)
+            }
+          }
+        } else if d.id == d_tls_cid {
+          if d.error == "" {
+            let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(_) => base_codec::json_null() }
+            d_tls = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+            if d_tls >= 0L {
+              d_conn = -1L
+              d_read_cid = seq.next()
+              host_shim::shell_call(d_read_cid, "tcp.read", "{\"id\":" + d_tls.to_string() + "}", None)
+            }
+          } else {
+            direct_closed = true
+            d_conn = -1L
+          }
+        } else if d.id == e_tls_cid {
+          if d.error == "" {
+            let j = match base_codec::json_parse(d.json) { Ok(v) => v; Err(_) => base_codec::json_null() }
+            e_tls = station_common::json_int64_field(j, "id").unwrap_or(-1L)
+            if e_tls >= 0L {
+              e_conn = -1L
+              e_read_cid = seq.next()
+              host_shim::shell_call(e_read_cid, "tcp.read", "{\"id\":" + e_tls.to_string() + "}", None)
+            }
+          } else {
+            entry_closed = true
+            e_conn = -1L
+          }
+        } else if d.id == d_read_cid {
+          let chunk = d.bytes.unwrap_or(Bytes::new(0))
+          if direct_mode == "blackhole" {
+            if d.error != "" || chunk.length() == 0 {
+              direct_closed = true
+            } else {
+              d_read_cid = seq.next()
+              host_shim::shell_call(d_read_cid, "tcp.read", "{\"id\":" + d_conn.to_string() + "}", None)
+            }
+          } else if d.error == "" && chunk.length() > 0 {
+            d_req += chunk.to_string()
+            if d_req.contains("\r\n\r\n") {
+              direct_http = d_req.starts_with("GET ")
+              let label = direct_mode.slice(4, direct_mode.length())
+              d_write_cid = seq.next()
+              host_shim::shell_call(d_write_cid, "tcp.write", "{\"id\":" + d_tls.to_string() + "}", Some(ct_http_ok(label)))
+            } else {
+              d_read_cid = seq.next()
+              host_shim::shell_call(d_read_cid, "tcp.read", "{\"id\":" + d_tls.to_string() + "}", None)
+            }
+          } else {
+            direct_closed = true
+          }
+        } else if d.id == e_read_cid {
+          let chunk = d.bytes.unwrap_or(Bytes::new(0))
+          if entry_mode == "blackhole" {
+            if d.error != "" || chunk.length() == 0 {
+              entry_closed = true
+            } else {
+              e_read_cid = seq.next()
+              host_shim::shell_call(e_read_cid, "tcp.read", "{\"id\":" + e_conn.to_string() + "}", None)
+            }
+          } else if d.error == "" && chunk.length() > 0 {
+            e_req += chunk.to_string()
+            if e_req.contains("\r\n\r\n") {
+              entry_http = e_req.starts_with("GET ")
+              let label = entry_mode.slice(4, entry_mode.length())
+              e_write_cid = seq.next()
+              host_shim::shell_call(e_write_cid, "tcp.write", "{\"id\":" + e_tls.to_string() + "}", Some(ct_http_ok(label)))
+            } else {
+              e_read_cid = seq.next()
+              host_shim::shell_call(e_read_cid, "tcp.read", "{\"id\":" + e_tls.to_string() + "}", None)
+            }
+          } else {
+            entry_closed = true
+          }
+        } else if d.id == d_write_cid {
+          ct_close_handle(seq, "tcp.close", d_tls)
+          d_tls = -1L
+        } else if d.id == e_write_cid {
+          ct_close_handle(seq, "tcp.close", e_tls)
+          e_tls = -1L
+        } else if d.id == fetch_cid {
+          fetch_done = true
+          elapsed_ms = (clock_monotonic_us() - t0) / 1000L
+          if d.error == "" {
+            fetch_ok = true
+            fetch_body = d.bytes.unwrap_or(Bytes::new(0)).to_string()
+          } else {
+            fetch_error = d.error
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  ct_close_handle(seq, "tcp.close", d_tls)
+  ct_close_handle(seq, "tcp.close", e_tls)
+  ct_close_handle(seq, "tcp.close", d_conn)
+  ct_close_handle(seq, "tcp.close", e_conn)
+  ct_close_handle(seq, "tcp.unlisten", d_lid)
+  ct_close_handle(seq, "tcp.unlisten", e_lid)
+  debug_assert(fetch_done, "fetch settled within test bound")
+  CtRaceOutcome::{
+    ok: fetch_ok, body: fetch_body, error: fetch_error, elapsed_ms,
+    direct_accepted, entry_accepted, direct_http, entry_http, direct_closed, entry_closed,
+  }
+}
+
+test "parity(cloud-transport): live TLS direct-vs-entry 1s hedge race (fast direct, hung direct, refused direct)" {
+  let seq = CtSeq::{ n: 810001L }
+
+  // 1) Fast direct wins without dialing entry.
+  let r1 = ct_run_race(seq, "tls:direct", "tls:entry", "localhost", Some(CT_TEST_CA), 5000, false)
+  debug_assert(r1.ok && r1.body == "direct", "fast direct wins: " + r1.body + " err=" + r1.error)
+  debug_assert(r1.direct_accepted && r1.direct_http, "direct received HTTP")
+  debug_assert(!r1.entry_accepted && !r1.entry_http, "entry never dialed when direct succeeds fast")
+
+  // 2) Hung direct triggers 1s hedge to entry; entry wins and destroys direct socket.
+  let r2 = ct_run_race(seq, "blackhole", "tls:entry", "localhost", Some(CT_TEST_CA), 5000, false)
+  debug_assert(r2.ok && r2.body == "entry", "entry wins after hedge: " + r2.body + " err=" + r2.error)
+  debug_assert(r2.direct_accepted && !r2.direct_http, "direct was dialed first and got no HTTP")
+  debug_assert(r2.direct_closed, "losing direct socket destroyed when entry won")
+  debug_assert(r2.entry_accepted && r2.entry_http, "entry received HTTP once")
+
+  // 3) Refused direct (closed port 1) dials entry and succeeds.
+  let r3 = ct_run_race(seq, "refused", "tls:entry-fast", "localhost", Some(CT_TEST_CA), 5000, false)
+  debug_assert(r3.ok && r3.body == "entry-fast", "entry wins on refused direct: " + r3.body + " err=" + r3.error)
+  debug_assert(r3.entry_accepted && r3.entry_http, "entry received HTTP after refused direct")
+}
+
+test "parity(cloud-transport): certificate rejection never hands candidate to HTTP" {
+  let seq = CtSeq::{ n: 820001L }
+
+  // 1) Untrusted issuer (no caPem) rejects before HTTP handoff.
+  let r1 = ct_run_race(seq, "tls:secret", "refused", "localhost", None, 5000, false)
+  debug_assert(!r1.ok, "untrusted cert must fail")
+  debug_assert(r1.direct_accepted && !r1.direct_http, "untrusted cert rejected before any HTTP bytes")
+
+  // 2) Hostname/SAN mismatch (cert is for localhost, dialed as 127.0.0.1 with trusted CA) rejects before HTTP handoff.
+  let r2 = ct_run_race(seq, "tls:secret", "refused", "127.0.0.1", Some(CT_TEST_CA), 5000, false)
+  debug_assert(!r2.ok, "SAN mismatch cert must fail")
+  debug_assert(r2.direct_accepted && !r2.direct_http, "SAN mismatch rejected before any HTTP bytes")
+}
+
+test "parity(cloud-transport): blackholes share one deadline and cancel destroys pending dials immediately" {
+  let seq = CtSeq::{ n: 830001L }
+
+  // 1) Both direct and entry blackhole: both dialed during shared 1400ms budget, then both sockets destroyed on timeout.
+  let r1 = ct_run_race(seq, "blackhole", "blackhole", "localhost", Some(CT_TEST_CA), 1400, false)
+  debug_assert(!r1.ok, "double blackhole must time out")
+  debug_assert(r1.direct_accepted && r1.entry_accepted, "both direct and entry dialed during shared budget")
+  debug_assert(r1.direct_closed && r1.entry_closed, "both blackholed pending dials destroyed on timeout")
+
+  // 2) Cancel immediately on deterministic direct TCP accept barrier: aborts before 1s hedge and destroys pending socket.
+  let r2 = ct_run_race(seq, "blackhole", "blackhole", "localhost", Some(CT_TEST_CA), 10000, true)
+  debug_assert(!r2.ok, "cancelled dial must fail")
+  debug_assert(r2.direct_accepted, "direct accept barrier observed before cancel")
+  debug_assert(!r2.entry_accepted, "cancel aborted before 1s entry hedge fired")
+  debug_assert(r2.direct_closed, "pending dial socket destroyed on cancel")
+}

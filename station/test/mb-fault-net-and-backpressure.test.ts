@@ -14,7 +14,6 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createSocket } from "node:dgram";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as httpServer, request } from "node:http";
 import { type AddressInfo, createServer as tcpServer, type Server, type Socket } from "node:net";
@@ -121,14 +120,6 @@ function toolsPath(): string {
   return dir;
 }
 
-const freeUdpPort = async () => {
-  const s = createSocket("udp4");
-  await new Promise<void>((r) => s.bind(0, "127.0.0.1", () => r()));
-  const port = s.address().port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return port;
-};
-
 /// The data's station key, as the program says it.
 const stationId = (data: string) => {
   const r = spawnSync(binary!, ["id", "--data", data], { env: { PATH: "/usr/bin:/bin", HOME: data }, encoding: "utf8" });
@@ -136,7 +127,7 @@ const stationId = (data: string) => {
   return r.stdout.trim();
 };
 
-type Launched = { child: ChildProcess; door: number; ended: Promise<number | null>; err: () => string; stop: () => Promise<void> };
+type Launched = { child: ChildProcess; door: number; ended: Promise<number | null>; err: () => string; meshPort: () => number | null; stop: () => Promise<void> };
 
 /// The program's `run` with the launcher's descriptors (ops/launcher.ts), its control channel the fourth's pipe, ready
 /// and serving its agents' door.
@@ -185,7 +176,14 @@ async function launch(data: string, env: Record<string, string> = {}): Promise<L
     channel.write(`${JSON.stringify({ op: "stop" })}\n`);
     assert.equal(await ended, 0, err.slice(-4000));
   };
-  return { child, door, ended, err: () => err, stop };
+  const meshPort = () => {
+    let port: number | null = null;
+    for (const m of err.matchAll(/mesh listening\b[^\n]*?\bsockets=[^\n]*?"127\.0\.0\.1:(\d+)"/g)) {
+      port = Number(m[1]);
+    }
+    return port;
+  };
+  return { child, door, ended, err: () => err, meshPort, stop };
 }
 
 /// One GET of the station's status socket (api/status.ts): its status, its JSON and how long it took.
@@ -211,10 +209,14 @@ function statusAsk(data: string): Promise<{ status: number; json: any; ms: numbe
 /// what the stations said on it (`heard`: tool results); `upgrades` every Upgrade asked, by path.
 async function controlPlane(provider: "stillfail" | "comma", state: (station: string) => Record<string, unknown>) {
   const sockets: WebSocket[] = [];
+  const bySocket = new Map<WebSocket, string>();
   const upgrades: string[] = [];
   const heard: any[] = [];
   const told: (() => void)[] = [];
   const connect = provider === "comma" ? "/v1/comma/stations/connect" : "/v1/stations/connect";
+  const sendState = (ws: WebSocket, st: string) => {
+    if (ws.readyState === 1) ws.send(JSON.stringify({ type: "state", relay_urls: [], revocations: [], ...state(st) }));
+  };
   const server = httpServer((req, res) => {
     req.resume();
     req.on("end", () => void res.writeHead(200, { "content-type": "application/json" }).end("{}"));
@@ -226,13 +228,16 @@ async function controlPlane(provider: "stillfail" | "comma", state: (station: st
     const st = String(req.headers[`x-${provider}-station`] ?? req.headers["x-stillfail-station"] ?? "");
     wss.handleUpgrade(req, socket, head, (ws) => {
       sockets.push(ws);
+      bySocket.set(ws, st);
+      ws.on("close", () => bySocket.delete(ws));
+      ws.on("error", () => bySocket.delete(ws));
       ws.on("message", (m) => {
         const text = String(m);
         if (text === "ping") return void ws.send("pong");
         try { heard.push(JSON.parse(text)); } catch {}
         for (const t of told.splice(0)) t();
       });
-      ws.send(JSON.stringify({ type: "state", relay_urls: [], revocations: [], ...state(st) }));
+      sendState(ws, st);
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
@@ -261,7 +266,10 @@ async function controlPlane(provider: "stillfail" | "comma", state: (station: st
       look();
     });
   };
-  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, sockets, upgrades, heard, tool };
+  const push = () => {
+    for (const [ws, st] of bySocket) sendState(ws, st);
+  };
+  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, sockets, upgrades, heard, tool, push };
 }
 
 // ── 1. cloudEntry ──
@@ -278,8 +286,7 @@ test("config.json's cloudEntry not right: presence.json says so and no socket is
     origin: CLOUD_ORIGIN, station: id, workspace: "w1", workspace_name: "Team", name: "here", relay_url: "", relay_urls: [], grant_keys: null, peers: [], revocations: [],
   }));
   writeFileSync(join(data, "config.json"), JSON.stringify({ language: "en", cloudEntry: { origin: CLOUD_ORIGIN, host: "127.0.0.1", port: 0 } }));
-  const meshPort = await freeUdpPort();
-  const s = await launch(data, { STILLFAIL_MESH_BIND_ADDR: `127.0.0.1:${meshPort}` });
+  const s = await launch(data, { STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
   const presence = () => readJson(join(data, "run", "presence.json"));
   // (the station's log is its stderr, as the launcher keeps it)
   const log = () => s.err();
@@ -330,9 +337,8 @@ async function memberAsk(conn: Connection, method: string, path: string, body?: 
 test("two stations keep one workspace's ways: a relay of its own and still.fail's turned off, kept in ways.json and brought level on the other; the last relay never off; the stations reach each other throughout", { skip: skipMesh, timeout: 90_000 }, async () => {
   const [dataA, dataB] = [fresh("wa"), fresh("wb")];
   const [idA, idB] = [stationId(dataA), stationId(dataB)];
-  const [portA, portB] = [await freeUdpPort(), await freeUdpPort()];
   const grant = new GrantKey();
-  const peers = [{ id: idA, name: "alpha", ips: [`127.0.0.1:${portA}`] }, { id: idB, name: "beta", ips: [`127.0.0.1:${portB}`] }];
+  const peers = [{ id: idA, name: "alpha", ips: [] as string[] }, { id: idB, name: "beta", ips: [] as string[] }];
   const placeOf = (st: string) => ({ workspace: "w1", workspace_name: "Team", name: st === idA ? "alpha" : "beta", peers, grant_keys: { keys: [grant.jwk] } });
   const plane = await controlPlane("stillfail", placeOf);
   for (const [data, id] of [[dataA, idA], [dataB, idB]] as const) {
@@ -341,10 +347,26 @@ test("two stations keep one workspace's ways: a relay of its own and still.fail'
     writeFileSync(join(data, "config.json"), JSON.stringify({ language: "en" }));
   }
   const [a, b] = await Promise.all([
-    launch(dataA, { STILLFAIL_MESH_BIND_ADDR: `127.0.0.1:${portA}` }),
-    launch(dataB, { STILLFAIL_MESH_BIND_ADDR: `127.0.0.1:${portB}` }),
+    launch(dataA, { STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" }),
+    launch(dataB, { STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" }),
   ]);
   const detail = () => `A ${a.err().slice(-2000)}\nB ${b.err().slice(-2000)}`;
+  const [portA, portB] = await Promise.all([
+    within("A mesh listening", 20_000, () => a.meshPort(), detail),
+    within("B mesh listening", 20_000, () => b.meshPort(), detail),
+  ]);
+  peers[0]!.ips = [`127.0.0.1:${portA}`];
+  peers[1]!.ips = [`127.0.0.1:${portB}`];
+  for (const data of [dataA, dataB]) {
+    await within("online at the plane", 20_000, () => readJson(join(data, "run", "presence.json"))?.online === true, detail);
+  }
+  plane.push();
+  for (const data of [dataA, dataB]) {
+    await within("peers updated", 20_000, () => {
+      const ps = readJson(join(data, "mesh", "cloud.json"))?.peers;
+      return Array.isArray(ps) && ps.length === 2 && ps.every((p: any) => Array.isArray(p.ips) && p.ips.length === 1);
+    }, detail);
+  }
   const client = await addon!.bind({ secretKey: randomBytes(32), alpns: [Buffer.from("client/1")], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
   closers.push(() => void client.close());
   const credential = () => {
@@ -429,8 +451,9 @@ test("two stations keep one workspace's ways: a relay of its own and still.fail'
     // A restarted with B gone keeps what it was brought to: from its own ways.json, no peer to bring it level
     await b.stop();
     await a.stop();
-    const a2 = await launch(dataA, { STILLFAIL_MESH_BIND_ADDR: `127.0.0.1:${portA}` });
-    const toA2 = await member(idA, portA);
+    const a2 = await launch(dataA, { STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
+    const portA2 = await within("A2 mesh listening", 20_000, () => a2.meshPort(), () => a2.err().slice(-2000));
+    const toA2 = await member(idA, portA2);
     const [s6, v6] = await memberAsk(toA2, "GET", "/admin/api/ways");
     assert.equal(s6, 200);
     assert.deepEqual([v6.relays, v6.off, v6.at, v6.station], [r5.relays, r5.off, r5.at, r5.station]);
@@ -454,8 +477,7 @@ test("a device tool's process that stops reading its stdin: the station's loop n
     origin: plane.origin, provider: "comma", station: id, workspace: "w1", workspace_name: "Team", name: "here", relay_url: "", relay_urls: [], grant_keys: null, peers: [], revocations: [],
   }));
   writeFileSync(join(data, "config.json"), JSON.stringify({ language: "en", tools: { access: "full" } }));
-  const meshPort = await freeUdpPort();
-  const s = await launch(data, { STILLFAIL_MESH_BIND_ADDR: `127.0.0.1:${meshPort}` });
+  const s = await launch(data, { STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
   const detail = () => `upgrades ${JSON.stringify(plane.upgrades)}; stderr ${s.err().slice(-3000)}`;
   try {
     await within("the device tools on the presence socket", 30_000, async () => {

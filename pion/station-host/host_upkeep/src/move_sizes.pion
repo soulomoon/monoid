@@ -1,10 +1,16 @@
 import "base_codec"
 import "builders_replica"
 import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
 
-// `move.sizes` (station/src/move/station.ts): what this station has where another's chats would go, sized as a move
-// would gather them (builders_replica's `carry_sizes`, the gathering's own walk), a batch at most, so the station
-// moving them knows what a whole move adds to this disk before it holds anything.
+// `move.sizes` and incremental per-chat size ledger (`station/src/move/sizes.ts`, `station.ts` `addsThere`/`roomForAll`/`room`,
+// `tools/move.ts` `roomWords`): each session's room and transcripts sized by `builders_replica::carry_sizes`, persisted
+// as `KeptLog<SizeLine>` in `<data>/move/sizes.log` against its activity/archive/job stamp, measured again only when
+// its stamp changes and never while a move turn is running; a whole move settles stale entries, asks the target
+// (`move.open`, `move.sizes`), and refuses before holding anything when free space would fall below `HEADROOM`.
 
 // sizes.ts SIZES_BATCH: the places of one ask at most.
 pub let MOVE_SIZES_BATCH : Int = 50
@@ -12,6 +18,731 @@ pub let MOVE_SIZES_BATCH : Int = 50
 let MOVE_SIZE_MOST : Int = 500000
 // carry.ts SIZED_TRANSCRIPTS: a place's transcripts sized at most.
 let MOVE_SIZED_TRANSCRIPTS : Int = 64
+// handover.ts FLOOR_MIN (20 GiB) and FLOOR_SHARE (10%): reminder floor, not a hard limit.
+let MOVE_FLOOR_MIN : Double = 21474836480.0
+let MOVE_FLOOR_SHARE : Double = 0.1
+// chats.ts HISTORY_ASK_BYTES (1 GiB): threshold above which station_move asks whether to carry execution history.
+pub let HISTORY_ASK_BYTES : Double = 1073741824.0
+
+fn sizes_log_path(data : String) -> String { data + "/move/sizes.log" }
+
+fn floor_of(total : Option[Double]) -> Double {
+  let share = match total {
+    Some(t) if t > 0.0 => (t * MOVE_FLOOR_SHARE).to_int64().to_double()
+    _ => 0.0
+  }
+  if share > MOVE_FLOOR_MIN { share } else { MOVE_FLOOR_MIN }
+}
+
+// chats.ts `stampOf`: "<lastActiveAt>/<archivedAt ?? "">/<job ?? "">".
+fn move_stamp_of(last_active_at : Int64, archived_at : Option[Int64], job_mark : Option[String]) -> String {
+  let arch = match archived_at { Some(a) => a.to_string(); None => "" }
+  last_active_at.to_string() + "/" + arch + "/" + job_mark.unwrap_or("")
+}
+
+fn row_i64_opt_j(row : Map[String, base_codec::Json], col : String) -> Option[Int64] {
+  match sql_db::row_val(row, col) {
+    Num(d, _) => Some(d.to_int64())
+    _ => None
+  }
+}
+
+fn load_sizes_map(data : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  match station_sys::read_file_strict(sizes_log_path(data)) {
+    Ok(b) => {
+      let log = station_replica::KeptLog::from_jsonl(b.to_string())
+      for k in log.keys() {
+        match log.get(k) {
+          Some(v) => out.set("l:" + k, v)
+          None => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+fn serialize_sizes_map(m : Map[String, String]) -> String {
+  let log = station_replica::KeptLog::new()
+  for k in m.keys() {
+    if k.starts_with("l:") {
+      match m.get(k) {
+        Some(v) => { let _ = log.set(k.slice(2, k.length()), v) }
+        None => ()
+      }
+    }
+  }
+  log.compact_jsonl()
+}
+
+fn write_sizes_log(data : String, content : String) -> Result[Unit, String] {
+  if !station_sys::mkdir_p(data + "/move") { return Err("cannot make " + data + "/move") }
+  if station_sys::write_file_atomic(sizes_log_path(data), content.to_bytes()) {
+    Ok(())
+  } else {
+    Err("cannot write " + sizes_log_path(data))
+  }
+}
+
+pub struct MoveSizes {
+  data : String
+  // Single mutex over `l:<key>` (SizeLine JSON), `s:<key>` (stale stamp), `k:<chat_id>` (JSON array of session keys),
+  // and `quiet` ("1" during a move turn); never held across filesystem walks or disk writes so `seen()` stays fast.
+  state : Mutex[Map[String, String]]
+  // Serializes batch measurement and `sizes.log` persistence across the background `read_pass` thread and whole-move `settle`.
+  pass_lock : Mutex[Int]
+  measured : AtomicInt
+}
+
+pub fn MoveSizes::open(data : String) -> MoveSizes {
+  MoveSizes::{
+    data: data,
+    state: Mutex::new(load_sizes_map(data)),
+    pass_lock: Mutex::new(0),
+    measured: AtomicInt::new(0),
+  }
+}
+
+pub fn MoveSizes::set_quiet(self : MoveSizes, on : Bool) -> Unit {
+  let m = self.state.lock()
+  if on { m.set("quiet", "1") } else { let _ = m.remove("quiet") }
+  self.state.unlock()
+}
+
+fn parse_size_line(raw : String) -> Option[base_codec::Json] {
+  match base_codec::json_parse(raw) {
+    Ok(Obj(fs)) => Some(base_codec::json_obj(fs))
+    _ => None
+  }
+}
+
+fn keys_of_locked(m : Map[String, String], id : String) -> Array[String] {
+  match m.get("k:" + id) {
+    Some(raw) => match base_codec::json_parse(raw) {
+      Ok(Arr(xs)) => {
+        let out : Array[String] = []
+        for x in xs { match x { Str(s) if s != "" => out.push(s); _ => () } }
+        if out.length() > 0 { out } else { [id] }
+      }
+      _ => [id]
+    }
+    None => [id]
+  }
+}
+
+// Records chat `id`'s sessions and stamps from a plan read (`sizes.ts` `seen`).
+fn MoveSizes::seen(self : MoveSizes, id : String, sessions : Array[(String, String)]) -> Unit {
+  let m = self.state.lock()
+  let ks : Array[base_codec::Json] = []
+  for pair in sessions {
+    let (key, stamp) = pair
+    ks.push(base_codec::json_str(key))
+    let matched = match m.get("l:" + key) {
+      Some(raw) => match parse_size_line(raw) {
+        Some(j) => jstr(j, "stamp") == stamp
+        None => false
+      }
+      None => false
+    }
+    if matched {
+      let _ = m.remove("s:" + key)
+    } else {
+      m.set("s:" + key, stamp)
+    }
+  }
+  m.set("k:" + id, base_codec::json_stringify(base_codec::json_arr(ks)))
+  self.state.unlock()
+}
+
+// Shared page->seen helper for both `chat_items` (`move_plan.pion`) and `seed_ws_live_stamps` (`move_room_for_all`):
+// queries `jobs_mark_of` once for all live (non-handed) rows in `rows`, feeds `sizes.seen`, and returns live keys.
+fn seen_live_chat_page(
+  db : sql_db::Db,
+  rows : Array[Map[String, base_codec::Json]],
+  sizes : MoveSizes,
+) -> Result[Array[String], String] {
+  let live_rows : Array[(String, Int64, Option[Int64])] = []
+  let live_keys : Array[String] = []
+  for r in rows {
+    let key = match sql_db::row_val(r, "key") { Str(k) => k; _ => continue }
+    let station = match sql_db::row_val(r, "station") { Str(s) => s; _ => "" }
+    if station != "" { continue }
+    let last_active = row_i64_opt_j(r, "last_active_at").unwrap_or(0L)
+    let archived = row_i64_opt_j(r, "archived_at")
+    live_rows.push((key, last_active, archived))
+    live_keys.push(key)
+  }
+  let jobs = match station_store::jobs_mark_of(db, live_keys) {
+    Ok(m) => m
+    Err(e) => return Err(e.message)
+  }
+  for lr in live_rows {
+    let (key, last_active, archived) = lr
+    sizes.seen(key, [(key, move_stamp_of(last_active, archived, jobs.get(key)))])
+  }
+  Ok(live_keys)
+}
+
+fn measure_keys_raw(data : String, db_path : String, keys : Array[String]) -> Result[Array[base_codec::Json], String] {
+  if keys.length() == 0 { return Ok([]) }
+  with_files(data, fn(files : builders_replica::Files) -> Result[Array[base_codec::Json], String] {
+    let sized = jv(builders_replica::carry_sizes(files, data, db_path, keys, MOVE_SIZE_MOST, None)?)
+    match sized {
+      Arr(xs) => Ok(xs)
+      _ => Ok([])
+    }
+  })
+}
+
+fn emit_warn(log_warn : Option[(String) -> Unit], msg : String) -> Unit {
+  match log_warn {
+    Some(f) => f(msg)
+    None => ()
+  }
+}
+
+fn is_cancelled(cancelled : Option[() -> Bool]) -> Bool {
+  match cancelled {
+    Some(f) => f()
+    None => false
+  }
+}
+
+// Measures a batch via `carry_sizes` (`sizes.ts:86-90`): `carry_sizes` itself handles per-session EACCES/missing
+// entries; a whole-batch error logs once, clears that batch's unchanged stale entries, and continues to later batches.
+fn measure_batch(data : String, db_path : String, keys : Array[String], log_warn : Option[(String) -> Unit]) -> Map[String, base_codec::Json] {
+  let out : Map[String, base_codec::Json] = Map::new()
+  match measure_keys_raw(data, db_path, keys) {
+    Ok(xs) => {
+      for x in xs {
+        let k = jstr(x, "key")
+        if k != "" { out.set(k, x) }
+      }
+    }
+    Err(e) => {
+      emit_warn(log_warn, "move: chats' sizes not measured (batch=" + keys.length().to_string() + "): " + e)
+    }
+  }
+  out
+}
+
+fn handed_over_subset(db_path : String, keys : Array[String]) -> Result[Array[String], String] {
+  if keys.length() == 0 { return Ok([]) }
+  let db = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let gone : Array[String] = []
+  let mut i = 0
+  while i < keys.length() {
+    let chunk : Array[base_codec::Json] = []
+    let mut j = 0
+    while i < keys.length() && j < 200 {
+      chunk.push(base_codec::json_str(keys[i]))
+      i += 1
+      j += 1
+    }
+    match db.all(
+      "SELECT session FROM handed_over WHERE session IN (SELECT value FROM json_each(?1))",
+      [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(chunk)))],
+    ) {
+      Ok(rows) => {
+        for r in rows {
+          match sql_db::row_val(r, "session") {
+            Str(sk) if sk != "" => gone.push(sk)
+            _ => ()
+          }
+        }
+      }
+      Err(e) => {
+        db.close()
+        return Err(e.message)
+      }
+    }
+  }
+  db.close()
+  Ok(gone)
+}
+
+fn sorted_keys(ks : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for k in ks { out.push(k) }
+  for i in 1..<out.length() {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 && out[j - 1] > cur {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = cur
+  }
+  out
+}
+
+fn MoveSizes::run_pass(
+  self : MoveSizes,
+  db_path : String,
+  respect_quiet : Bool,
+  prune_gone : Bool,
+  log_warn : Option[(String) -> Unit],
+  cancelled : Option[() -> Bool],
+) -> Unit {
+  while true {
+    if is_cancelled(cancelled) { return }
+    let _ = self.pass_lock.lock()
+    let m = self.state.lock()
+    if respect_quiet && m.get("quiet") == Some("1") {
+      self.state.unlock()
+      self.pass_lock.unlock()
+      return
+    }
+    let stale_keys : Array[String] = []
+    for k in m.keys() {
+      if k.starts_with("s:") { stale_keys.push(k.slice(2, k.length())) }
+    }
+    if stale_keys.length() == 0 {
+      self.state.unlock()
+      self.pass_lock.unlock()
+      break
+    }
+    let ks = sorted_keys(stale_keys)
+    let batch : Array[(String, String)] = []
+    let batch_keys : Array[String] = []
+    let mut n = 0
+    for k in ks {
+      if n >= MOVE_SIZES_BATCH { break }
+      match m.get("s:" + k) {
+        Some(st) => {
+          batch.push((k, st))
+          batch_keys.push(k)
+          n += 1
+        }
+        None => ()
+      }
+    }
+    self.state.unlock()
+    if batch.length() == 0 {
+      self.pass_lock.unlock()
+      break
+    }
+    let by_key = measure_batch(self.data, db_path, batch_keys, log_warn)
+    let m2 = self.state.lock()
+    let mut dirty = false
+    for pair in batch {
+      let (key, stamp) = pair
+      // (seen again meanwhile with another stamp: keep the newer stamp for a later batch)
+      if m2.get("s:" + key) == Some(stamp) { let _ = m2.remove("s:" + key) }
+      match by_key.get(key) {
+        Some(got) => {
+          let bytes = match jget(got, "bytes") { Num(b, _) => b; _ => 0.0 }
+          let complete = jtrue(got, "complete")
+          let room = jget(got, "room")
+          let transcripts = match jget(got, "transcripts") { Arr(ts) => base_codec::json_arr(ts); _ => base_codec::json_arr([]) }
+          let fields : Array[(String, base_codec::Json)] = [
+            ("bytes", base_codec::json_num(bytes)),
+          ]
+          match jget(got, "transcriptBytes") {
+            Num(tb, _) => fields.push(("transcriptBytes", base_codec::json_num(tb)))
+            _ => ()
+          }
+          fields.push(("complete", base_codec::json_bool(complete)))
+          fields.push(("stamp", base_codec::json_str(stamp)))
+          fields.push(("room", room))
+          fields.push(("transcripts", transcripts))
+          m2.set("l:" + key, base_codec::json_stringify(base_codec::json_obj(fields)))
+          let _ = self.measured.fetch_add(1)
+          dirty = true
+        }
+        None => ()
+      }
+    }
+    let payload = if dirty { Some(serialize_sizes_map(m2)) } else { None }
+    self.state.unlock()
+    match payload {
+      Some(text) => match write_sizes_log(self.data, text) {
+        Ok(_) => ()
+        Err(e) => emit_warn(log_warn, "move: chats' sizes not kept: " + e)
+      }
+      None => ()
+    }
+    self.pass_lock.unlock()
+  }
+  if prune_gone && !is_cancelled(cancelled) {
+    let _ = self.pass_lock.lock()
+    let m = self.state.lock()
+    let is_quiet = m.get("quiet") == Some("1")
+    let all_keys : Array[String] = []
+    if !is_quiet {
+      for k in m.keys() {
+        if k.starts_with("l:") { all_keys.push(k.slice(2, k.length())) }
+      }
+    }
+    self.state.unlock()
+    if !is_quiet && all_keys.length() > 0 {
+      match handed_over_subset(db_path, all_keys) {
+        Ok(gone) if gone.length() > 0 => {
+          let m2 = self.state.lock()
+          let mut removed = false
+          if m2.get("quiet") != Some("1") {
+            for k in gone {
+              if !m2.contains("s:" + k) && m2.contains("l:" + k) {
+                let _ = m2.remove("l:" + k)
+                removed = true
+              }
+            }
+          }
+          let payload = if removed { Some(serialize_sizes_map(m2)) } else { None }
+          self.state.unlock()
+          match payload {
+            Some(text) => match write_sizes_log(self.data, text) {
+              Ok(_) => ()
+              Err(e) => emit_warn(log_warn, "move: chats' sizes prune not kept: " + e)
+            }
+            None => ()
+          }
+        }
+        Ok(_) => ()
+        Err(e) => emit_warn(log_warn, "move: chats' sizes prune check failed: " + e)
+      }
+    }
+    self.pass_lock.unlock()
+  }
+}
+
+// Background pass at rest (`sizes.ts` `read`): suppressed while a move turn is running (`quiet == true`).
+pub fn MoveSizes::read_pass(
+  self : MoveSizes,
+  db_path : String,
+  prune_gone : Bool = false,
+  log_warn : Option[(String) -> Unit] = None,
+) -> Unit {
+  self.run_pass(db_path, true, prune_gone, log_warn, None)
+}
+
+// Measures all stale entries immediately, even during a turn (`sizes.ts` `settled`); respects `cancelled` between batches.
+fn MoveSizes::settle(
+  self : MoveSizes,
+  db_path : String,
+  log_warn : Option[(String) -> Unit] = None,
+  cancelled : Option[() -> Bool] = None,
+) -> Unit {
+  self.run_pass(db_path, false, false, log_warn, cancelled)
+}
+
+fn gb_tenths(bytes : Double) -> String {
+  let t = ((bytes / 1073741824.0) * 10.0 + 0.5).to_int64()
+  (t / 10L).to_string() + "." + (t % 10L).to_string() + " GB"
+}
+
+// Refreshes stamps for workspace-authorized `keys` from SQLite (`sizes.ts` `historyOf`).
+fn MoveSizes::seed_keys_from_db(self : MoveSizes, db_path : String, home : String, ws : String, keys : Array[String]) -> Array[String] {
+  let matched : Array[String] = []
+  if keys.length() == 0 { return matched }
+  let db = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(_) => return matched }
+  let arr : Array[base_codec::Json] = []
+  for k in keys { arr.push(base_codec::json_str(k)) }
+  let rows = db.all("SELECT key, last_active_at, archived_at FROM sessions WHERE key IN (SELECT value FROM json_each(?1)) AND COALESCE(ws, ?2) = ?3", [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(arr))), base_codec::json_str(home), base_codec::json_str(ws)]).unwrap_or([])
+  let jobs = station_store::jobs_mark_of(db, keys).unwrap_or(Map::new())
+  db.close()
+  for r in rows {
+    let key = match sql_db::row_val(r, "key") { Str(k) => k; _ => continue }
+    let st = move_stamp_of(row_i64_opt_j(r, "last_active_at").unwrap_or(0L), row_i64_opt_j(r, "archived_at"), jobs.get(key))
+    self.seen(key, [(key, st)])
+    matched.push(key)
+  }
+  matched
+}
+
+// Total transcript bytes of workspace-authorized `keys` (`sizes.ts` `historyOf`).
+// When `fresh == true`, measures authorized keys directly via `measure_keys_raw` without relying on mutable `stale` flags.
+fn MoveSizes::history_of(self : MoveSizes, db_path : String, home : String, ws : String, keys : Array[String], fresh : Bool = false) -> Option[Double] {
+  if keys.length() == 0 { return None }
+  let matched = self.seed_keys_from_db(db_path, home, ws, keys)
+  if matched.length() == 0 { return None }
+  if fresh {
+    let measured = match measure_keys_raw(self.data, db_path, matched) { Ok(xs) => xs; Err(_) => return None }
+    let mut sum = 0.0
+    let mut any = false
+    for x in measured {
+      if !matched.contains(jstr(x, "key")) { continue }
+      match jget(x, "transcriptBytes") { Num(tb, _) => { sum += tb; any = true }; _ => () }
+    }
+    return if any { Some(sum) } else { None }
+  }
+  let mut needs_settle = false
+  let m0 = self.state.lock()
+  for k in matched { if m0.contains("s:" + k) || !m0.contains("l:" + k) { needs_settle = true; break } }
+  self.state.unlock()
+  if needs_settle { self.settle(db_path) }
+  let m = self.state.lock()
+  let mut sum = 0.0
+  let mut any = false
+  for k in matched {
+    match m.get("l:" + k) {
+      Some(raw) => match parse_size_line(raw) { Some(j) => match jget(j, "transcriptBytes") { Num(tb, _) => { sum += tb; any = true }; _ => () }; None => () }
+      None => ()
+    }
+  }
+  self.state.unlock()
+  if any { Some(sum) } else { None }
+}
+
+// Whether moving `keys` in workspace `ws` is refused (`chats.ts` `historyAsked`).
+pub fn history_asked(sizes : MoveSizes, db_path : String, home : String, ws : String, keys : Array[String], label : String, most : Double, ask_history : Bool, history : String, lang : Words, fresh : Bool = false) -> Option[String] {
+  if !ask_history || history == "with" || history == "without" { return None }
+  let bytes = match sizes.history_of(db_path, home, ws, keys, fresh=fresh) { Some(b) => b; None => return None }
+  if bytes <= most { return None }
+  Some(lang.tr("station.move.askHistory", [("chat", label), ("size", gb_tenths(bytes))]))
+}
+
+fn MoveSizes::places_of(self : MoveSizes, id : String) -> Array[base_codec::Json] {
+  let m = self.state.lock()
+  let ks = keys_of_locked(m, id)
+  let out : Array[base_codec::Json] = []
+  for k in ks {
+    match m.get("l:" + k) {
+      Some(raw) => match parse_size_line(raw) {
+        Some(j) => {
+          out.push(base_codec::json_obj([
+            ("key", base_codec::json_str(k)),
+            ("room", jget(j, "room")),
+            ("transcripts", match jget(j, "transcripts") { Arr(ts) => base_codec::json_arr(ts); _ => base_codec::json_arr([]) }),
+          ]))
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  self.state.unlock()
+  out
+}
+
+fn MoveSizes::bytes_of(self : MoveSizes, key : String) -> Double {
+  let m = self.state.lock()
+  let out = match m.get("l:" + key) {
+    Some(raw) => match parse_size_line(raw) {
+      Some(j) => match jget(j, "bytes") { Num(b, _) => b; _ => 0.0 }
+      None => 0.0
+    }
+    None => 0.0
+  }
+  self.state.unlock()
+  out
+}
+
+struct SizesSum {
+  bytes : Double
+  known : Int
+  of : Int
+  measuring : Int
+  at_least : Bool
+}
+
+fn MoveSizes::sum(self : MoveSizes, ids : Array[String]) -> SizesSum {
+  let m = self.state.lock()
+  let mut bytes = 0.0
+  let mut known = 0
+  let mut measuring = 0
+  let mut at_least = false
+  for id in ids {
+    let ks = keys_of_locked(m, id)
+    let mut ready = true
+    for k in ks {
+      if m.contains("s:" + k) || !m.contains("l:" + k) {
+        ready = false
+        break
+      }
+    }
+    if !ready {
+      measuring += 1
+      continue
+    }
+    known += 1
+    for k in ks {
+      match m.get("l:" + k) {
+        Some(raw) => match parse_size_line(raw) {
+          Some(j) => {
+            match jget(j, "bytes") { Num(b, _) => bytes += b; _ => () }
+            if !jtrue(j, "complete") { at_least = true }
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+  }
+  self.state.unlock()
+  SizesSum::{ bytes: bytes, known: known, of: ids.length(), measuring: measuring, at_least: at_least }
+}
+
+// What a move to `to` would send of chats `ids` and what is free there (`station.ts` `room`).
+fn move_room_summary(sizes : MoveSizes, ids : Array[String], there_disk : Option[(Double, Option[Double])]) -> base_codec::Json {
+  let sum = sizes.sum(ids)
+  let sends = (if sum.at_least { "at least " } else { "" }) + gb(sum.bytes)
+  let fs : Array[(String, base_codec::Json)] = [
+    ("sends", base_codec::json_str(sends)),
+    ("sendsBytes", base_codec::json_num(sum.bytes)),
+    ("known", base_codec::json_int(sum.known)),
+    ("of", base_codec::json_int(sum.of)),
+    ("measuring", base_codec::json_int(sum.measuring)),
+  ]
+  match there_disk {
+    Some((free, total)) => {
+      let floor = floor_of(total)
+      fs.push(("freeThere", base_codec::json_str(gb(free))))
+      fs.push(("floorThere", base_codec::json_str(gb(floor))))
+      if free - sum.bytes < floor {
+        fs.push(("belowFloor", base_codec::json_bool(true)))
+      }
+    }
+    None => ()
+  }
+  base_codec::json_obj(fs)
+}
+
+// Human-readable room summary (`tools/move.ts` `roomWords`).
+fn move_room_words(r : base_codec::Json) -> String {
+  let known_n = match jget(r, "known") { Num(n, _) => n.to_int(); _ => 0 }
+  let of_n = match jget(r, "of") { Num(n, _) => n.to_int(); _ => 0 }
+  let measuring_n = match jget(r, "measuring") { Num(n, _) => n.to_int(); _ => 0 }
+  let known = if measuring_n > 0 {
+    known_n.to_string() + " of " + of_n.to_string() + " chats measured, " + measuring_n.to_string() + " being measured"
+  } else {
+    "all " + of_n.to_string() + " chats measured"
+  }
+  let free_there = jstr(r, "freeThere")
+  let floor_there = jstr(r, "floorThere")
+  let below = if jtrue(r, "belowFloor") {
+    " Moving them would leave less than " + floor_there + " free there, the room it should keep: a reminder, not a limit (only a full disk is refused), so tell the person before moving."
+  } else {
+    ""
+  }
+  let there = if free_there != "" {
+    " " + free_there + " free there, " + floor_there + " of it should stay free; what is in place there already is not sent again, so a whole move asks it first what it has of each room." + below
+  } else {
+    ""
+  }
+  "Their files: " + jstr(r, "sends") + " (" + known + ")." + there
+}
+
+// Seeds `sizes` with the current stamps of all live (non-handed, non-archived) chats in workspace `ws`
+// using bounded cursor pagination (`chat_sessions_page_of_ws` + shared `seen_live_chat_page`).
+fn seed_ws_live_stamps(db : sql_db::Db, home : String, ws : String, sizes : MoveSizes) -> Result[Array[String], String] {
+  let ids : Array[String] = []
+  let mut after = ""
+  while true {
+    let rows = match station_store::chat_sessions_page_of_ws(db, home, ws, after, 200) {
+      Ok(r) => r
+      Err(e) => return Err(e.message)
+    }
+    for r in rows {
+      match sql_db::row_val(r, "key") { Str(k) => after = k; _ => () }
+    }
+    for k in seen_live_chat_page(db, rows, sizes)? { ids.push(k) }
+    if rows.length() < 200 { break }
+  }
+  Ok(ids)
+}
+
+fn ceil_twentieth(adds : Double) -> Double {
+  let raw = adds / 20.0
+  let trunc = raw.to_int64().to_double()
+  if raw > trunc { trunc + 1.0 } else { trunc }
+}
+
+// Preflight room check before a whole move (`station.ts` `addsThere` + `roomForAll`):
+// settles stale local sizes, asks target `move.open` and `move.sizes` (counting what is already in place there),
+// and refuses before holding anything when remaining free space would drop below `HEADROOM` (reused from handover_files.pion).
+// Unanswered or legacy peer without `move.sizes` / `move.open` disk info falls back to `Ok(None)` (per-chat check).
+pub fn move_room_for_all(
+  data : String,
+  db : sql_db::Db,
+  lang : Words,
+  home : String,
+  ws : String,
+  to_name : String,
+  sizes : MoveSizes,
+  ask : (base_codec::Json) -> Result[base_codec::Json, String],
+  log_warn : Option[(String) -> Unit] = None,
+  cancelled : Option[() -> Bool] = None,
+) -> Result[Option[String], String] {
+  let ids = seed_ws_live_stamps(db, home, ws, sizes)?
+  if ids.length() == 0 || is_cancelled(cancelled) { return Ok(None) }
+  let open = match ask(base_codec::json_obj([("method", base_codec::json_str("move.open")), ("workspace", base_codec::json_str(ws))])) {
+    Ok(j) => j
+    Err(_) => return Ok(None)
+  }
+  let free = match jget(open, "free") { Num(f, _) => f; _ => return Ok(None) }
+  let total : Option[Double] = match jget(open, "total") { Num(t, _) => Some(t); _ => None }
+  sizes.settle(data + "/stillfail.db", log_warn=log_warn, cancelled=cancelled)
+  if is_cancelled(cancelled) { return Ok(None) }
+  let mut adds = 0.0
+  let mut idx = 0
+  while idx < ids.length() {
+    if is_cancelled(cancelled) { return Ok(None) }
+    let places : Array[base_codec::Json] = []
+    let mut step = 0
+    while idx < ids.length() && step < MOVE_SIZES_BATCH {
+      for p in sizes.places_of(ids[idx]) { places.push(p) }
+      idx += 1
+      step += 1
+    }
+    if places.length() == 0 { continue }
+    let req = base_codec::json_obj([
+      ("method", base_codec::json_str("move.sizes")),
+      ("workspace", base_codec::json_str(ws)),
+      ("places", base_codec::json_arr(places)),
+      ("fromData", base_codec::json_str(data)),
+    ])
+    let ans = match ask(req) {
+      Ok(j) => j
+      Err(e) => {
+        emit_warn(log_warn, "move: target room sizes unavailable, skipping whole-move sum check: " + e)
+        return Ok(None)
+      }
+    }
+    let there : Map[String, Double] = Map::new()
+    match jget(ans, "sized") {
+      Arr(xs) => {
+        for x in xs {
+          let k = jstr(x, "key")
+          match jget(x, "bytes") {
+            Num(b, _) if k != "" => there.set(k, b)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    for p in places {
+      let pk = jstr(p, "key")
+      let here = sizes.bytes_of(pk)
+      let on_target = there.get(pk).unwrap_or(here)
+      if here > on_target { adds += here - on_target }
+    }
+  }
+  let need = adds + ceil_twentieth(adds)
+  let floor = floor_of(total)
+  let left = free - need
+  if left >= HEADROOM {
+    if left < floor {
+      emit_warn(log_warn, "move: a whole move goes below the room kept free there: a reminder, not a limit")
+    }
+    return Ok(None)
+  }
+  let msg = lang.tr("station.move.why.allNoRoom", [
+    ("station", to_name),
+    ("free", gb(free)),
+    ("adds", gb(need)),
+    ("floor", gb(HEADROOM)),
+    ("short", gb(HEADROOM - left)),
+    ("n", ids.length().to_string()),
+  ])
+  Ok(Some(msg))
+}
 
 pub fn move_sizes_answer(data : String, request : base_codec::Json) -> Result[base_codec::Json, String] {
   let from = jstr(request, "fromData")

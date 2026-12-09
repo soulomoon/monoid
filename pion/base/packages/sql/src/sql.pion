@@ -15,16 +15,28 @@ pub struct Sql {
   pub verified_tables : Map[String, Bool]
   pub temporary : Bool
   mut on_failure : Option[(String) -> Unit]
+  mut on_write : Option[(String) -> Unit]
   mut trace_reads : Option[(String) -> Unit]
   pub mut full_error : Option[String]
   mut full_changed : Bool
   mut page_bytes : Int64
   mut generation : Int64
+  mut any_table_gen : Int64
+  table_gens : Map[String, Int64]
+  pub row_caches : Map[String, (Int64, Map[String, (Option[Int64], String)])]
   mut occupied : Option[Int64]
   mut closed : Bool
+  mut soon_open : Bool
+  mut soon_ready : Option[Array[Bool]]
+  mut soon_losses : Int64
+  mut cancel_soon : Option[() -> Unit]
   /// Held read-only (a database another, newer program wrote): every `exec` and `run` is answered as done and never
   /// sent, so nothing is written through this handle; reads go as ever.
   mut read_only : Bool
+  /// Opened as a temporary in-memory fallback after the real account database on disk was unavailable:
+  /// online cache reads/writes may proceed, but durable user-authored writes (outbox) must refuse instead of
+  /// promising persistence that will vanish on restart.
+  mut non_durable : Bool
 }
 
 fn handle_of(op : String, answer : base_codec::Json) -> SqlResult[Int] {
@@ -40,7 +52,7 @@ pub fn Sql::open(sh : shell::Shell, name : String) -> SqlResult[Sql] {
     shell::AskResult::Ok(ans) =>
     match handle_of("sql.open", ans) {
       SqlResult::Err(e) => SqlResult::Err(e)
-      SqlResult::Ok(id) => SqlResult::Ok(Sql::{ shell: sh, id: id, verified_tables: Map::new(), temporary: name == ":memory:", on_failure: None, trace_reads: None, full_error: None, full_changed: false, closed: false, read_only: false, page_bytes: 0L, occupied: None, generation: 0L })
+      SqlResult::Ok(id) => SqlResult::Ok(Sql::{ shell: sh, id: id, verified_tables: Map::new(), temporary: name == ":memory:", on_failure: None, on_write: None, trace_reads: None, full_error: None, full_changed: false, closed: false, read_only: false, non_durable: false, page_bytes: 0L, occupied: None, generation: 0L, any_table_gen: 0L, table_gens: Map::new(), row_caches: Map::new(), soon_open: false, soon_ready: None, soon_losses: 0L, cancel_soon: None })
     }
   }
 }
@@ -61,7 +73,7 @@ pub fn Sql::attach(
     shell::AskResult::Ok(ans) =>
     match handle_of("sql.attach", ans) {
       SqlResult::Err(e) => SqlResult::Err(e)
-      SqlResult::Ok(id) => SqlResult::Ok(Sql::{ shell: sh, id: id, verified_tables: Map::new(), temporary: false, on_failure: None, trace_reads: None, full_error: None, full_changed: false, closed: false, read_only: false, page_bytes: 0L, occupied: None, generation: 0L })
+      SqlResult::Ok(id) => SqlResult::Ok(Sql::{ shell: sh, id: id, verified_tables: Map::new(), temporary: false, on_failure: None, on_write: None, trace_reads: None, full_error: None, full_changed: false, closed: false, read_only: false, non_durable: false, page_bytes: 0L, occupied: None, generation: 0L, any_table_gen: 0L, table_gens: Map::new(), row_caches: Map::new(), soon_open: false, soon_ready: None, soon_losses: 0L, cancel_soon: None })
     }
   }
 }
@@ -71,12 +83,132 @@ pub fn Sql::write_generation(self : Sql) -> Int64 {
   self.generation
 }
 
+/// Fail-open per-table write generation: advances on any write targeting `table` and on any
+/// rollback, DDL, or multi-statement execution.
+pub fn Sql::table_generation(self : Sql, table : String) -> Int64 {
+  self.any_table_gen + self.table_gens.get(table).unwrap_or(0L)
+}
+
+fn sql_is_space(u : Int) -> Bool {
+  u == 32 || u == 9 || u == 10 || u == 13
+}
+
+fn sql_is_ident(u : Int) -> Bool {
+  (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || (u >= 48 && u <= 57) || u == 95
+}
+
+fn sql_ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let u = s.code_unit_at(i)
+    if u >= 65 && u <= 90 {
+      sb.write_byte((u + 32).to_byte())
+    } else {
+      sb.write_byte(u.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn sql_next_word(s : String, start : Int) -> (String, Int) {
+  let n = s.length()
+  let mut i = start
+  while i < n && sql_is_space(s.code_unit_at(i)) {
+    i += 1
+  }
+  let word_start = i
+  while i < n && sql_is_ident(s.code_unit_at(i)) {
+    i += 1
+  }
+  (sql_ascii_lower(s.slice(word_start, i)), i)
+}
+
+/// Extract the single DML target table name when unambiguous; returns `None` (fail-open) on
+/// multi-statement SQL, DDL, qualified/quoted names, or unrecognized syntax.
+fn sql_write_target_table(sql : String) -> Option[String] {
+  let n = sql.length()
+  let mut end = n
+  while end > 0 && sql_is_space(sql.code_unit_at(end - 1)) {
+    end -= 1
+  }
+  if end > 0 && sql.code_unit_at(end - 1) == 59 {
+    end -= 1
+  }
+  for i in 0..<end {
+    if sql.code_unit_at(i) == 59 {
+      return None
+    }
+  }
+  let (w0, p0) = sql_next_word(sql, 0)
+  let (tbl, pt) = match w0 {
+    "insert" => {
+      let (w1, p1) = sql_next_word(sql, p0)
+      if w1 == "into" {
+        sql_next_word(sql, p1)
+      } else if w1 == "or" {
+        let (_, p2) = sql_next_word(sql, p1)
+        let (w3, p3) = sql_next_word(sql, p2)
+        if w3 == "into" { sql_next_word(sql, p3) } else { ("", p3) }
+      } else {
+        ("", p1)
+      }
+    }
+    "replace" => {
+      let (w1, p1) = sql_next_word(sql, p0)
+      if w1 == "into" { sql_next_word(sql, p1) } else { ("", p1) }
+    }
+    "update" => {
+      let (w1, p1) = sql_next_word(sql, p0)
+      if w1 == "or" {
+        let (_, p2) = sql_next_word(sql, p1)
+        sql_next_word(sql, p2)
+      } else {
+        (w1, p1)
+      }
+    }
+    "delete" => {
+      let (w1, p1) = sql_next_word(sql, p0)
+      if w1 == "from" { sql_next_word(sql, p1) } else { ("", p1) }
+    }
+    _ => ("", p0)
+  }
+  if tbl.length() == 0 {
+    return None
+  }
+  if pt < end {
+    let next = sql.code_unit_at(pt)
+    if !sql_is_space(next) && next != 40 {
+      return None
+    }
+  }
+  Some(tbl)
+}
+
+fn Sql::note_write(self : Sql, sql : String, is_exec : Bool) -> Unit {
+  if is_exec {
+    if sql == "BEGIN IMMEDIATE" || sql == "COMMIT" {
+      return
+    }
+    self.any_table_gen += 1L
+    return
+  }
+  match sql_write_target_table(sql) {
+    Some(tbl) => self.table_gens.set(tbl, self.table_gens.get(tbl).unwrap_or(0L) + 1L)
+    None => self.any_table_gen += 1L
+  }
+}
+
 pub fn Sql::is_closed(self : Sql) -> Bool {
   self.closed
 }
 
 /// Hold this handle read-only from now (or writable again): see `read_only`.
 pub fn Sql::set_read_only(self : Sql, read_only : Bool) -> Unit {
+  if read_only { let _ = self.flush_soon() }
+  if self.read_only != read_only {
+    self.any_table_gen += 1L
+    self.row_caches.clear()
+  }
   self.read_only = read_only
 }
 
@@ -84,8 +216,20 @@ pub fn Sql::is_read_only(self : Sql) -> Bool {
   self.read_only
 }
 
+pub fn Sql::set_non_durable(self : Sql, non_durable : Bool) -> Unit {
+  self.non_durable = non_durable
+}
+
+pub fn Sql::is_non_durable(self : Sql) -> Bool {
+  self.non_durable
+}
+
 pub fn Sql::observe_errors(self : Sql, f : (String) -> Unit) -> Unit {
   self.on_failure = Some(f)
+}
+
+pub fn Sql::observe_writes(self : Sql, f : (String) -> Unit) -> Unit {
+  self.on_write = Some(f)
 }
 
 fn Sql::failed[T](self : Sql, e : shell::ShellError) -> SqlResult[T] {
@@ -117,10 +261,23 @@ pub fn Sql::in_transaction(self : Sql) -> SqlResult[Bool] {
 }
 
 pub fn Sql::exec(self : Sql, sql : String) -> SqlResult[Unit] {
+  // An explicit transaction or DDL has its own boundaries.
+  match self.flush_soon() {
+    SqlResult::Ok(_) => {
+      if sql == "ROLLBACK" && !self.read_only { self.soon_losses += 1L }
+      self.exec_now(sql)
+    }
+    SqlResult::Err(e) => SqlResult::Err(e)
+  }
+}
+
+fn Sql::exec_now(self : Sql, sql : String) -> SqlResult[Unit] {
   if self.read_only {
     return SqlResult::Ok(())
   }
   self.generation += 1L
+  self.note_write(sql, true)
+  match self.on_write { Some(f) => f(sql); None => () }
   self.occupied = None
   // Arbitrary DDL may contain a VACUUM that applies a new page size.
   if self.page_bytes > 0L && sql != "BEGIN IMMEDIATE" && sql != "COMMIT" && sql != "ROLLBACK" {
@@ -137,10 +294,26 @@ pub fn Sql::exec(self : Sql, sql : String) -> SqlResult[Unit] {
 }
 
 pub fn Sql::run(self : Sql, sql : String, params : Array[base_codec::Json] = []) -> SqlResult[Int] {
+  match self.run_now(sql, params) {
+    SqlResult::Ok(n) =>
+    match self.flush_soon() {
+      SqlResult::Ok(_) => SqlResult::Ok(n)
+      SqlResult::Err(e) => SqlResult::Err(e)
+    }
+    SqlResult::Err(e) => {
+      if self.soon_open { self.rollback_soon() }
+      SqlResult::Err(e)
+    }
+  }
+}
+
+fn Sql::run_now(self : Sql, sql : String, params : Array[base_codec::Json]) -> SqlResult[Int] {
   if self.read_only {
     return SqlResult::Ok(0)
   }
   self.generation += 1L
+  self.note_write(sql, false)
+  match self.on_write { Some(f) => f(sql); None => () }
   self.occupied = None
   let args = base_codec::json_obj([
     ("id", base_codec::json_int(self.id)),
@@ -223,8 +396,11 @@ pub fn Sql::close(self : Sql) -> Unit {
   if self.closed {
     return
   }
+  let _ = self.flush_soon()
   self.closed = true
   self.on_failure = None
+  self.on_write = None
+  self.row_caches.clear()
   let _ = self.shell.ask("sql.close", base_codec::json_obj([("id", base_codec::json_int(self.id))]))
 }
 

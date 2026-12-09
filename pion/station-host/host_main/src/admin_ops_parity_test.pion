@@ -1,0 +1,320 @@
+import "base_codec"
+import "host_upkeep"
+import "station_sys"
+
+test "parity(egress): admin_ops host_sample_cached refreshes egress and slow host sample off-thread without blocking" {
+  let replies : Array[Result[String, String]] = [
+    Ok("loc=JP\ncolo=NRT\n"),
+    Err("offline"),
+  ]
+  let calls = AtomicInt::new(0)
+  let egress = host_upkeep::EgressLook::new(fn() -> Result[String, String] {
+    let idx = calls.fetch_add(1)
+    if idx < replies.length() { replies[idx] } else { Err("done") }
+  })
+  let cache = host_upkeep::HostSampleCache::new(host_upkeep::GpuSampleCache::new())
+  let sample_info = fn() -> base_codec::Json {
+    base_codec::json_obj([("hostname", base_codec::json_str("box"))])
+  }
+  let no_load = base_codec::json_obj([])
+
+  // 1. Egress lookup is queued off-thread (not run synchronously during the request).
+  // Host cold-seed runs immediately in bg_immediate, while egress is deferred in pending_egress.
+  let pending_bg : Array[() -> Unit] = []
+  let mut defer_first = true
+  let spawn_defer_egress = fn(job : () -> Unit) -> Unit {
+    if defer_first {
+      defer_first = false
+      pending_bg.push(job)
+    } else {
+      job()
+    }
+  }
+  let first = host_sample_cached(1_000_000L, spawn_defer_egress, sample_info, no_load, cache, egress)
+  debug_assert(pending_bg.length() == 1, "egress lookup scheduled asynchronously")
+  debug_assert(calls.load() == 0, "egress ask did not block request thread")
+  debug_assert(base_codec::json_get(first, "egress") is None, "egress omitted before async lookup completes")
+
+  // 2. Once background egress finishes, next request immediately sees JP/NRT.
+  pending_bg[0]()
+  debug_assert(calls.load() == 1, "background egress ran once")
+  let second = host_sample_cached(1_000_000L + 1_000L, fn(j) { j() }, sample_info, no_load, cache, egress)
+  let eg2 = match base_codec::json_get(second, "egress") {
+    Some(v) => v
+    None => panic("expected egress after background lookup")
+  }
+  debug_assert(base_codec::json_stringify(eg2) == "{\"country\":\"JP\",\"colo\":\"NRT\"}", "JP/NRT attached")
+
+  // 3. Slow host refresh while stale cache (<60s) exists: info_read stays pending in background;
+  // request falls back to stale reading after INFO_WAIT_MS without running slow info_read synchronously.
+  let stalled : Array[() -> Unit] = []
+  let slow_info_called = AtomicInt::new(0)
+  let slow_info = fn() -> base_codec::Json {
+    let _ = slow_info_called.fetch_add(1)
+    base_codec::json_obj([("hostname", base_codec::json_str("fresh"))])
+  }
+  let stale_reply = host_sample_cached(
+    1_000_000L + 10_000L,
+    fn(job : () -> Unit) -> Unit { stalled.push(job) },
+    slow_info,
+    no_load,
+    cache,
+    egress,
+  )
+  debug_assert(stalled.length() >= 1, "slow refresh spawned off-thread")
+  debug_assert(slow_info_called.load() == 0, "slow sampler did not block caller")
+  debug_assert(base_codec::json_get(stale_reply, "hostname") is Some(_), "stale reading returned on 400ms timeout")
+  // Complete the deferred background refresh before the +1h check.
+  for job in stalled { job() }
+  debug_assert(slow_info_called.load() == 1, "deferred background sampler completed")
+
+  // 4. After 30m+ recheck fails -> last-good egress retained.
+  let third = host_sample_cached(1_000_000L + 3_600_000L, fn(j) { j() }, sample_info, no_load, cache, egress)
+  let eg3 = match base_codec::json_get(third, "egress") {
+    Some(v) => v
+    None => panic("expected retained egress after failed recheck")
+  }
+  debug_assert(base_codec::json_stringify(eg3) == "{\"country\":\"JP\",\"colo\":\"NRT\"}", "JP/NRT retained")
+}
+
+// Mirrors `station/test/profiles-service.test.ts:29-47`.
+test "parity(profiles-service): validate_config_put validates service registry, service id, and forbids runtime" {
+  let parse = fn(s : String) -> base_codec::Json {
+    match base_codec::json_parse(s) {
+      Ok(v) => v
+      Err(e) => panic("json parse failed: " + e)
+    }
+  }
+  let base = parse("{\"profiles\":[{\"id\":\"gpu-1\",\"home\":\"homes/gpu-1\",\"access\":{\"kind\":\"service\",\"service\":\"fake-gpu\"}}]}")
+  debug_assert(validate_config_put_with_services(base, ["fake-gpu"]).is_ok(), "registered service passes")
+
+  // Unregistered service is rejected.
+  match validate_config_put_with_services(base, []) {
+    Err(e) => debug_assert(e.contains("unknown service fake-gpu"), "expected unknown service error, got: " + e)
+    Ok(_) => panic("unregistered service must fail")
+  }
+  match validate_config_put(base) {
+    Err(e) => debug_assert(e.contains("unknown service fake-gpu"), "default registry rejects fake-gpu: " + e)
+    Ok(_) => panic("default registry must reject fake-gpu")
+  }
+  let colab = parse("{\"profiles\":[{\"id\":\"gpu-1\",\"home\":\"homes/gpu-1\",\"access\":{\"kind\":\"service\",\"service\":\"colab\"}}]}")
+  debug_assert(validate_config_put(colab).is_ok(), "default registry accepts colab")
+
+  // Invalid service id is rejected (both custom registry and production validate_config_put).
+  let bad_id = parse("{\"profiles\":[{\"id\":\"gpu-1\",\"home\":\"homes/gpu-1\",\"access\":{\"kind\":\"service\",\"service\":\"BAD_ID\"}}]}")
+  match validate_config_put_with_services(bad_id, ["fake-gpu", "BAD_ID"]) {
+    Err(e) => debug_assert(e.contains("valid service id"), "expected valid service id error, got: " + e)
+    Ok(_) => panic("invalid service id must fail")
+  }
+  match validate_config_put(bad_id) {
+    Err(e) => debug_assert(e.contains("valid service id"), "validate_config_put rejects BAD_ID: " + e)
+    Ok(_) => panic("validate_config_put must reject BAD_ID")
+  }
+
+  // Setting runtime on a service profile is rejected (both custom registry and production validate_config_put).
+  let with_rt = parse("{\"profiles\":[{\"id\":\"gpu-1\",\"home\":\"homes/gpu-1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"service\",\"service\":\"fake-gpu\"}}]}")
+  match validate_config_put_with_services(with_rt, ["fake-gpu"]) {
+    Err(e) => debug_assert(e.contains("cannot specify a runtime"), "expected runtime-forbid error, got: " + e)
+    Ok(_) => panic("service profile with runtime must fail")
+  }
+  let colab_rt = parse("{\"profiles\":[{\"id\":\"gpu-1\",\"home\":\"homes/gpu-1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"service\",\"service\":\"colab\"}}]}")
+  match validate_config_put(colab_rt) {
+    Err(e) => debug_assert(e.contains("cannot specify a runtime"), "validate_config_put rejects runtime on colab: " + e)
+    Ok(_) => panic("validate_config_put must reject runtime on colab")
+  }
+
+  // Real POST /parts/ask/config.put route handler: invalid profiles return 400 and leave config.json untouched;
+  // valid colab service profile returns 200 and persists to config.json.
+  let dir = station_sys::tmpdir() + "/config-put-svc-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir config-put")
+  let cfg_path = dir + "/config.json"
+  let initial_cfg = "{\"profiles\":[{\"id\":\"orig\",\"home\":\"homes/orig\",\"access\":{\"kind\":\"service\",\"service\":\"colab\"}}]}"
+  debug_assert(station_sys::write_file_atomic(cfg_path, initial_cfg.to_bytes(), 384), "write initial config.json")
+  let mut notify_count = 0
+  let write_disk = fn(whole : Array[(String, base_codec::Json)]) -> Result[Unit, String] {
+    let text = base_codec::json_stringify(base_codec::json_obj(whole))
+    if station_sys::write_file_atomic(cfg_path, text.to_bytes(), 384) { Ok(()) } else { Err("write failed") }
+  }
+  let on_written = fn() -> Unit { notify_count += 1 }
+
+  for bad_raw in [
+    "{\"profiles\":[{\"id\":\"gpu-1\",\"home\":\"homes/gpu-1\",\"access\":{\"kind\":\"service\",\"service\":\"fake-gpu\"}}]}",
+    "{\"profiles\":[{\"id\":\"gpu-1\",\"home\":\"homes/gpu-1\",\"access\":{\"kind\":\"service\",\"service\":\"BAD_ID\"}}]}",
+    "{\"profiles\":[{\"id\":\"gpu-1\",\"home\":\"homes/gpu-1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"service\",\"service\":\"colab\"}}]}",
+  ] {
+    let reply = handle_config_put_request(bad_raw, write_disk, on_written)
+    debug_assert(reply.status == 400, "POST /parts/ask/config.put must return 400 for invalid service profile, got " + reply.status.to_string())
+    debug_assert(notify_count == 0, "invalid config.put must not notify share actor")
+    let on_disk = match station_sys::read_file_strict(cfg_path) { Ok(b) => b.to_string(); Err(_) => panic("read config.json") }
+    debug_assert(on_disk == initial_cfg, "config.json must stay unchanged after rejected config.put")
+  }
+
+  let ok_raw = "{\"profiles\":[{\"id\":\"gpu-2\",\"home\":\"homes/gpu-2\",\"access\":{\"kind\":\"service\",\"service\":\"colab\"}}]}"
+  let ok_reply = handle_config_put_request(ok_raw, write_disk, on_written)
+  debug_assert(ok_reply.status == 200 && notify_count == 1, "valid colab config.put returns 200 and notifies share")
+  let updated = match station_sys::read_file_strict(cfg_path) { Ok(b) => b.to_string(); Err(_) => panic("read updated config.json") }
+  debug_assert(updated.contains("\"gpu-2\""), "config.json updated with valid colab profile")
+  let _ = station_sys::unlink(cfg_path)
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(accounts-config): /parts/ask/config.put validates via validate_config_put before writing" {
+  let writes : Array[Int] = [0]
+  let writer = fn(_whole : Array[(String, base_codec::Json)]) -> Result[Unit, String] {
+    writes[0] = writes[0] + 1
+    Ok(())
+  }
+  let noop = fn() -> Unit { () }
+  // 1. Valid config with dsh effort=max, grok effort=high, devin effort=high, and colab service passes 200 and writes.
+  let ok_rep = handle_config_put_request(
+    "{\"profiles\":[{\"id\":\"cb\",\"home\":\"homes/cb\",\"access\":{\"kind\":\"service\",\"service\":\"colab\"}}],\"connects\":[{\"id\":\"a\",\"bind\":{\"runtime\":\"dsh\",\"effort\":\"max\"}},{\"id\":\"b\",\"bind\":{\"runtime\":\"grok\",\"effort\":\"high\"}},{\"id\":\"c\",\"bind\":{\"runtime\":\"devin\",\"effort\":\"high\"}}]}",
+    writer,
+    noop,
+  )
+  debug_assert(ok_rep.status == 200, "valid config.put returns 200: " + ok_rep.body)
+  debug_assert(writes[0] == 1, "valid config.put calls writer once")
+
+  // 2. Invalid drive.roots=4 -> 400, writer NOT called.
+  let bad_drive = handle_config_put_request("{\"drive\":{\"roots\":4}}", writer, noop)
+  debug_assert(bad_drive.status == 400 && bad_drive.body.contains("drive.roots"), "bad drive.roots rejected 400: " + bad_drive.body)
+  debug_assert(writes[0] == 1, "bad drive.roots does not write")
+
+  // 3. Unknown service -> 400, writer NOT called.
+  let bad_svc = handle_config_put_request("{\"profiles\":[{\"id\":\"s\",\"home\":\"homes/s\",\"access\":{\"kind\":\"service\",\"service\":\"unknown-svc\"}}]}", writer, noop)
+  debug_assert(bad_svc.status == 400 && bad_svc.body.contains("unknown service"), "unknown service rejected 400: " + bad_svc.body)
+  debug_assert(writes[0] == 1, "unknown service does not write")
+
+  // 4. Unknown field in automaticDecisions.completion -> 400, writer NOT called.
+  let bad_dec = handle_config_put_request("{\"automaticDecisions\":{\"completion\":{\"enabled\":true,\"extra\":1}}}", writer, noop)
+  debug_assert(bad_dec.status == 400 && bad_dec.body.contains("unknown field"), "bad automaticDecisions rejected 400: " + bad_dec.body)
+  debug_assert(writes[0] == 1, "bad automaticDecisions does not write")
+}
+
+test "parity(load): /admin-api/host reads plane.host_load().cpuBusy.share" {
+  let plane = host_mesh::PlaneInbox::new()
+  // Before any host_load description is published, plane_cpu_busy_share is None -> cpuBusy: null.
+  let before = host_sample_body(1000L, "/tmp", "test-host", "Test CPU", 0.5, [0.5, 0.25, 0.1], base_codec::json_null(), egress=None, cpu_busy=plane_cpu_busy_share(plane.host_load()))
+  debug_assert(base_codec::json_get(before, "cpuBusy") is Some(Null), "cpuBusy is null before plane publishes host_load")
+
+  // Publish host_load with 60s rolling cpuBusy.share = 0.425 -> /admin-api/host reads rounded 0.43.
+  let load = base_codec::json_obj([
+    ("os", base_codec::json_str("linux")),
+    ("cpuBusy", base_codec::json_obj([("share", base_codec::json_num(0.425)), ("seconds", base_codec::json_int(60))])),
+    ("gpus", base_codec::json_arr([base_codec::json_obj([("name", base_codec::json_str("Test GPU"))])])),
+  ])
+  plane.set_host_description(load, false, false, base_codec::json_obj([]), "normal")
+  let got_share = plane_cpu_busy_share(plane.host_load())
+  debug_assert(got_share == Some(0.43), "plane_cpu_busy_share reads rounded cpuBusy.share")
+
+  let cache = host_upkeep::HostSampleCache::new(host_upkeep::GpuSampleCache::new())
+  let egress = host_upkeep::EgressLook::new(fn() -> Result[String, String] { Err("offline") })
+  let info_calls = AtomicInt::new(0)
+  let read_info = fn() -> base_codec::Json {
+    let _ = info_calls.fetch_add(1)
+    host_sample_body(1000L, "/tmp", "test-host", "Test CPU", 0.5, [0.5, 0.25, 0.1], base_codec::json_null(), egress=None)
+  }
+
+  // Request at startup before run_host_load finishes its first GPU/CPU probe must not poison
+  // the 10 s cache with `gpus: null` or `cpuBusy: null`.
+  let early_plane = host_mesh::PlaneInbox::new()
+  let early_body = host_sample_cached(1000L, fn(job : () -> Unit) -> Unit { job() }, read_info, early_plane.host_load(), cache, egress)
+  debug_assert(base_codec::json_get(early_body, "gpus") is Some(Null), "early gpus is null before first probe")
+  debug_assert(base_codec::json_get(early_body, "cpuBusy") is Some(Null), "early cpuBusy is null before first probe")
+  debug_assert(info_calls.load() == 1, "cold host info sampled once")
+
+  // Intermediate run_host_load publication (`gpus: null` before probe_host_gpus finishes)
+  let pre_gpu_load = base_codec::json_obj([
+    ("os", base_codec::json_str("linux")),
+    ("gpus", base_codec::json_null()),
+  ])
+  early_plane.set_host_description(pre_gpu_load, false, false, base_codec::json_obj([]), "normal")
+  let mid_body = host_sample_cached(1010L, fn(job : () -> Unit) -> Unit { job() }, read_info, early_plane.host_load(), cache, egress)
+  debug_assert(base_codec::json_get(mid_body, "gpus") is Some(Null), "pre-probe gpus stays null")
+  debug_assert(info_calls.load() == 1, "cached host info reused within 10 s")
+
+  // 25 ms later (well within SAMPLE_FRESH_MS = 10 s), plane publishes real GPUs + cpuBusy.
+  // /admin-api/host must surface both immediately while still reusing cached host info.
+  let body = host_sample_cached(1025L, fn(job : () -> Unit) -> Unit { job() }, read_info, plane.host_load(), cache, egress)
+  debug_assert(info_calls.load() == 1, "cached host info still reused when plane load updates")
+  match base_codec::json_get(body, "cpuBusy") {
+    Some(Num(v, _)) => debug_assert(v == 0.43, "host_sample_cached returns live cpuBusy 0.43, got " + v.to_string())
+    _ => panic("expected numeric cpuBusy in /admin-api/host body")
+  }
+  match base_codec::json_get(body, "gpus") {
+    Some(Arr(gs)) => debug_assert(gs.length() == 1, "host_sample_cached attaches live gpus from plane")
+    _ => panic("expected gpus array in /admin-api/host body")
+  }
+}
+
+fn load_slow_int(j : base_codec::Json, key : String) -> Int {
+  match base_codec::json_get(j, key) {
+    Some(Num(v, _)) => v.to_int()
+    _ => -1
+  }
+}
+
+fn load_slow_str(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+
+test "parity(load-slow): host_sample_cached non-blocking slow host info, live plane GPU attachment, stale-while-revalidate, single-flight coalescing, and >STALE_MS cold wait" {
+  // 1) Deadlines strictly below LOAD_WAIT_MS; slow GPU/host never stalls /admin-api/host;
+  //    live plane_load gpus attach immediately without 10s null cache poisoning (load-slow.test.ts:60-121).
+  debug_assert(host_upkeep::GPU_SAMPLE_MS < host_upkeep::LOAD_WAIT_MS && host_upkeep::INFO_WAIT_MS < host_upkeep::LOAD_WAIT_MS, "deadlines < LOAD_WAIT_MS")
+  let egress1 = host_upkeep::EgressLook::new(fn() -> Result[String, String] { Err("off") })
+  let gpus1 = host_upkeep::GpuSampleCache::new()
+  let host1 = host_upkeep::HostSampleCache::new(gpus1)
+  let mut info_look = 0
+  let read_info1 = fn() -> base_codec::Json {
+    info_look = info_look + 1
+    base_codec::json_obj([
+      ("cpus", base_codec::json_int(8)),
+      ("look", base_codec::json_int(info_look)),
+      ("memory", base_codec::json_obj([("totalBytes", base_codec::json_int64(17179869184L)), ("usedBytes", base_codec::json_int64(4294967296L))])),
+    ])
+  }
+  let no_gpu_load = base_codec::json_obj([("gpus", base_codec::json_null())])
+  let apple_gpu_load = base_codec::json_obj([
+    ("gpus", base_codec::json_arr([base_codec::json_obj([("name", base_codec::json_str("Apple M2")), ("cores", base_codec::json_int(10)), ("busy", base_codec::json_num(0.12))])])),
+  ])
+  let first = host_sample_cached(1_000_000L, fn(j) { j() }, read_info1, no_gpu_load, host1, egress1, info_wait_ms=10L)
+  debug_assert(base_codec::json_get(first, "gpus") is Some(Null), "first sample before GPU probe returns null gpus")
+  debug_assert(load_slow_int(first, "cpus") == 8, "first sample keeps cpus=8")
+
+  // Once background GPU probe populates plane_load, next request immediately reflects Apple M2 without stale null poisoning.
+  let second = host_sample_cached(1_001_000L, fn(j) { j() }, read_info1, apple_gpu_load, host1, egress1, info_wait_ms=10L)
+  match base_codec::json_get(second, "gpus") {
+    Some(Arr(gs)) => debug_assert(gs.length() == 1 && load_slow_str(gs[0], "name") == "Apple M2", "live plane_load attaches Apple M2 immediately")
+    _ => panic("expected Apple M2 on second sample")
+  }
+
+  // 2) Slow host info on busy machine (load-slow.test.ts:123-169):
+  //    cold look=1 runs in full; at +15s (<STALE_MS) slow look=2 returns stale look=1 and coalesces concurrent call;
+  //    releasing look=2 updates cache; past STALE_MS+1 waits for fresh look=3.
+  let gpus3 = host_upkeep::GpuSampleCache::new()
+  let host3 = host_upkeep::HostSampleCache::new(gpus3)
+  let looks3 = AtomicInt::new(0)
+  let read_info3 = fn() -> base_codec::Json {
+    let n = looks3.fetch_add(1) + 1
+    base_codec::json_obj([("look", base_codec::json_int(n)), ("cpus", base_codec::json_int(8))])
+  }
+  let cold3 = host_sample_cached(1_000_000L, fn(j) { j() }, read_info3, no_gpu_load, host3, egress1, info_wait_ms=10L)
+  debug_assert(load_slow_int(cold3, "look") == 1, "cold start look == 1")
+
+  let held3 : Array[() -> Unit] = []
+  let stale3a = host_sample_cached(1_015_000L, fn(j) { held3.push(j) }, read_info3, no_gpu_load, host3, egress1, info_wait_ms=10L)
+  debug_assert(load_slow_int(stale3a, "look") == 1, "15s slow look returns stale look=1")
+  let stale3b = host_sample_cached(1_015_000L, fn(j) { held3.push(j) }, read_info3, no_gpu_load, host3, egress1, info_wait_ms=10L)
+  debug_assert(load_slow_int(stale3b, "look") == 1, "concurrent slow look coalesced to stale look=1")
+  for j in held3 { j() }
+  debug_assert(looks3.load() == 2, "one fresh look at a time (looks==2)")
+  let fresh3 = host_sample_cached(1_015_500L, fn(j) { j() }, read_info3, no_gpu_load, host3, egress1, info_wait_ms=10L)
+  debug_assert(load_slow_int(fresh3, "look") == 2, "fresh look=2 served after background finishes")
+
+  // Past STALE_MS + 1: WaitCold waits in full for look=3 (never returns stale look=2).
+  let late3 = host_sample_cached(1_015_000L + host_upkeep::STALE_MS + 1L, fn(j) { j() }, read_info3, no_gpu_load, host3, egress1, info_wait_ms=10L)
+  debug_assert(load_slow_int(late3, "look") == 3, "past STALE_MS waits for fresh look=3")
+}

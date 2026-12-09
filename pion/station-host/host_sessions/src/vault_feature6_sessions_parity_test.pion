@@ -1,0 +1,155 @@
+// Feature-6 host_sessions Vault & Signin parity tests:
+// - vault-elsewhere: end-to-end sender `save_secret_non_browser` -> `capture_elsewhere_on` ->
+//   receiver `incoming_capture_refusal` / `claim_capture_delivery` + `vault.done` correlation,
+//   peer/workspace isolation, non-zero exit scrubbing, malformed `tooLong` fail-closed, file raw base64,
+//   and command-required guard.
+// - vault-signin-latest-bounded: bounded `prepare_signin_latest_thread_on` + `SIGNIN_LATEST_THREAD_SQL`
+//   EXPLAIN QUERY PLAN (zero TEMP B-TREE) + cancel/archive guards.
+
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "host_vault"
+import "sql_db"
+import "station_ops"
+
+fn f6s_ok[T, E](r : Result[T, E], label : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(_) => panic("f6s unexpected Err: " + label)
+  }
+}
+
+test "parity(vault-elsewhere): save_secret_non_browser remote capture RPC -> incoming_capture_refusal & claim_capture_delivery -> vault.done E2E" {
+  let away : Mutex[Map[String, Away]] = Mutex::new(Map::new())
+  let stopped = AtomicInt::new(0)
+  let token = "ghp_remote_capture_secret_987654321"
+  let resolve_orchard = fn(given : String) -> Result[Option[(String, String)], String] {
+    if given == "orchard" { Ok(Some(("st-orchard", "orchard"))) } else { Err("no station " + given) }
+  }
+  let saved_args : Array[base_codec::Json] = []
+  let fake_save = fn(final_args : base_codec::Json) -> Result[host_vault::MutationCard, String] {
+    saved_args.push(final_args)
+    Ok(host_vault::MutationCard::{ request_id: "r_cap1", owner: "bob@example.test", text: "save", card_json: "{}", reply_text: "ok" })
+  }
+
+  // 1) Remote save without command MUST refuse with "give command" (vault-elsewhere.test.ts:170)
+  let no_cmd = base_codec::json_obj([
+    ("name", base_codec::json_str("V")), ("kind", base_codec::json_str("token")),
+    ("reason", base_codec::json_str("x")), ("value", base_codec::json_str("v")),
+    ("station", base_codec::json_str("orchard")),
+  ])
+  match save_secret_non_browser(away, stopped, "s1", "ws1", "token", no_cmd, resolve_orchard, fn(_ : String, _ : base_codec::Json) -> Result[base_codec::Json, String] { Ok(base_codec::json_null()) }, fake_save) {
+    Err(e) => debug_assert(e.contains("give command"), "missing command refused: " + e)
+    Ok(_) => panic("expected give command refusal")
+  }
+
+  // 2) Full sender save_secret_non_browser -> receiver incoming_capture_refusal + claim_capture_delivery -> vault.done!
+  let with_cmd = base_codec::json_obj([
+    ("name", base_codec::json_str("1Password item")), ("kind", base_codec::json_str("token")),
+    ("reason", base_codec::json_str("keep it")), ("command", base_codec::json_str("printf ok")),
+    ("station", base_codec::json_str("orchard")),
+  ])
+  let recv_sent : Mutex[Map[String, Sent]] = Mutex::new(Map::new())
+  let card = f6s_ok(save_secret_non_browser(away, stopped, "s1", "ws1", "token", with_cmd, resolve_orchard, fn(peer : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+    debug_assert(peer == "st-orchard", "target peer")
+    debug_assert(field(req, "method") == "vault.capture", "method is vault.capture")
+    // Receiver validates capture request via production incoming_capture_refusal!
+    debug_assert(incoming_capture_refusal(req).is_none(), "valid capture request admitted")
+    let id = field(req, "id")
+    let key = sent_key("ws1", "st-cedar", id)
+    let sm = recv_sent.lock()
+    sm.set(key, Sent::{ until: Mutex::new(9007199254740991L) })
+    recv_sent.unlock()
+    // Wrong peer / wrong ws MUST NOT settle sender's away entry!
+    debug_assert(taken_from(away, id, "st-other", "ws1", true).is_none(), "wrong peer rejected")
+    debug_assert(taken_from(away, id, "st-orchard", "ws2", true).is_none(), "wrong ws rejected")
+    // Receiver arbitrates delivery via claim_capture_delivery, then sends vault.done!
+    debug_assert(claim_capture_delivery(recv_sent, key, 1000L), "capture delivery claimed")
+    debug_assert(!claim_capture_delivery(recv_sent, key, 1000L), "second claim rejected")
+    let a = match taken_from(away, id, "st-orchard", "ws1", true) { Some(v) => v; None => panic("expected away") }
+    debug_assert(a.remote.is_none(), "capture away has remote=None")
+    let reply = base_codec::json_obj([
+      ("code", base_codec::json_int(0)), ("out", base_codec::json_str(token)), ("raw", base_codec::json_str("dG9r")),
+      ("err", base_codec::json_str("")), ("timedOut", base_codec::json_bool(false)), ("tooLong", base_codec::json_bool(false)),
+    ])
+    let _ = a.done.send(base_codec::json_stringify(reply))
+    Ok(base_codec::json_obj([("started", base_codec::json_bool(true))]))
+  }, fake_save), "remote save_secret_non_browser succeeds")
+  debug_assert(card.request_id == "r_cap1", "returned mutation card")
+  debug_assert(saved_args.length() == 1, "do_save called once")
+  debug_assert(field(saved_args[0], "value") == token, "captured token injected into save args")
+  let ro = base_codec::json_get(saved_args[0], "runOn").unwrap_or(base_codec::json_null())
+  debug_assert(field(ro, "id") == "st-orchard" && field(ro, "name") == "orchard", "runOn attached to save args")
+
+  // 3) Receiver incoming_capture_refusal rejects traversal & empty command; revoked capture skips delivery!
+  let bad_trav = base_codec::json_obj([
+    ("id", base_codec::json_str("x_01HZZZZZZZZZZZZZZZZZZZZZZZ")), ("session", base_codec::json_str("s1")),
+    ("command", base_codec::json_str("pwd")), ("under", base_codec::json_str("../etc")),
+  ])
+  debug_assert(incoming_capture_refusal(bad_trav).is_some(), "capture traversal refused")
+  let rk = sent_key("ws1", "st-cedar", "x_01HZZZZZZZZZZZZZZZZZZZZZZY")
+  let sm2 = recv_sent.lock()
+  let rev_until = Mutex::new(9007199254740991L)
+  sm2.set(rk, Sent::{ until: rev_until })
+  recv_sent.unlock()
+  revoke(rev_until)
+  debug_assert(!claim_capture_delivery(recv_sent, rk, 1000L), "revoked capture refuses delivery")
+
+  // 4) Malformed tooLong (non-bool), tooLong=true, non-zero exit, and missing file raw all fail closed!
+  let run_cap = fn(kind : String, reply_json : base_codec::Json) -> Result[String, String] {
+    capture_elsewhere_on(away, stopped, "ws1", "s1", "st-orchard", "orchard", "printf ok", kind, fn(_ : String, req : base_codec::Json) -> Result[base_codec::Json, String] {
+      let id = field(req, "id")
+      let a = match taken_from(away, id, "st-orchard", "ws1", true) { Some(v) => v; None => panic("expected away") }
+      let _ = a.done.send(base_codec::json_stringify(reply_json))
+      Ok(base_codec::json_obj([("started", base_codec::json_bool(true))]))
+    })
+  }
+  debug_assert(run_cap("token", base_codec::json_obj([("code", base_codec::json_int(0)), ("out", base_codec::json_str("x")), ("err", base_codec::json_str("")), ("tooLong", base_codec::json_str("yes"))])).is_err(), "non-bool tooLong fails closed")
+  match run_cap("token", base_codec::json_obj([("code", base_codec::json_int(0)), ("out", base_codec::json_str("")), ("err", base_codec::json_str("")), ("timedOut", base_codec::json_bool(false)), ("tooLong", base_codec::json_bool(true))])) {
+    Err(e) => debug_assert(e.contains("more than 64 KB"), "tooLong error: " + e)
+    Ok(_) => panic("expected tooLong failure")
+  }
+  match run_cap("token", base_codec::json_obj([("code", base_codec::json_int(2)), ("out", base_codec::json_str("")), ("err", base_codec::json_str("oops [已隐藏]")), ("timedOut", base_codec::json_bool(false)), ("tooLong", base_codec::json_bool(false))])) {
+    Err(e) => debug_assert(e.contains("exit code 2") && e.contains("oops [已隐藏]") && !e.contains(token), "exit 2 error scrubbed")
+    Ok(_) => panic("expected exit 2 failure")
+  }
+  debug_assert(run_cap("file", base_codec::json_obj([("code", base_codec::json_int(0)), ("out", base_codec::json_str("abc")), ("err", base_codec::json_str("")), ("timedOut", base_codec::json_bool(false)), ("tooLong", base_codec::json_bool(false))])).is_err(), "file without raw fails closed")
+  match resolve_vault_peer(None, "ws1", "mini") {
+    Err(e) => debug_assert(e.contains("no station mini"), "unknown station refused")
+    Ok(_) => panic("expected unknown station error")
+  }
+}
+
+test "parity(vault-signin-latest-bounded): bounded prepare_signin_latest_thread_on multi-step prep and SIGNIN_LATEST_THREAD_SQL PK plan" {
+  let db = vsp_db()
+  let now = 1700000000000L
+  let mut idx = 2
+  while idx <= 80 {
+    let ts = "t_" + idx.to_string()
+    let _ = f6s_ok(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,1)", [base_codec::json_int(idx), base_codec::json_str(ts)]), "ins thread")
+    let _ = f6s_ok(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','chat',?2)", [base_codec::json_int(idx), base_codec::json_int64(now + idx.to_int64())]), "ins ts")
+    let _ = f6s_ok(db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,1,'s1',?2)", [base_codec::json_int(idx), base_codec::json_int64(now + idx.to_int64())]), "ins deliv")
+    idx = idx + 1
+  }
+  let _ = f6s_ok(db.exec("DELETE FROM latest_thread_scopes WHERE session='s1'; DELETE FROM latest_thread_rows WHERE session='s1'; DELETE FROM latest_thread_members WHERE session='s1';"), "reset latest")
+
+  let cancelled_tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled_tok)
+  match prepare_signin_latest_thread_on(db, "s1", cancelled_tok) {
+    Err(e) => debug_assert(e == "cancelled", "cancelled prep returns cancelled")
+    Ok(_) => panic("expected cancelled prep error")
+  }
+
+  let ok_tok = host_runtime::CancelToken::new()
+  f6s_ok(prepare_signin_latest_thread_on(db, "s1", ok_tok), "bounded prep completes across >64 threads")
+
+  let eqp = f6s_ok(db.all("EXPLAIN QUERY PLAN " + SIGNIN_LATEST_THREAD_SQL, [base_codec::json_str("s1")]), "eqp latest")
+  let mut plan = ""
+  for r in eqp { plan = plan + text_column(r, "detail") + "\n" }
+  debug_assert(!plan.contains("TEMP B-TREE"), "SIGNIN_LATEST_THREAD_SQL uses PK without TEMP B-TREE: " + plan)
+
+  let target = f6s_ok(signin_thread(db, "s1"), "signin_thread")
+  debug_assert(f6s_ok(row_id(target, "id"), "tid") == 80L, "picked latest thread 80")
+  db.close()
+}

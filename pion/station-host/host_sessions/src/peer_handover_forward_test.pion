@@ -1,0 +1,181 @@
+// Parity tests for stale-link handover delivery resolution and forwarding guards in
+// `peer_put` (`session.put`) and `letter_from_peer` (`session.message`), matching
+// `station/src/sessions/peer-files.ts:348-377`, `station/src/sessions/messages.ts:230-245`,
+// and `station/src/sessions/others.ts:309-355`.
+
+import "base_codec"
+import "host_mesh"
+import "host_shim"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn phf_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-sessions-phf-" + tag + "-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir phf dir")
+  dir
+}
+
+fn phf_init_station_a(data_a : String, dest_station : String, handed_ws : String) -> Unit {
+  debug_assert(station_sys::mkdir_p(data_a + "/remote/spool"), "mkdir spool_a")
+  let db = match sql_db::Db::create(data_a + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat-1','ember','thread','claude','cc',?1,'chat-1',1,1,?2)",
+      [base_codec::json_str(data_a + "/ws-old"), base_codec::json_str("handed:" + handed_ws)],
+    ).is_ok(),
+    "insert handed session on A",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('chat-1',?1,?2,10,10,100)",
+      [base_codec::json_str(dest_station), base_codec::json_str(handed_ws)],
+    ).is_ok(),
+    "insert handed_over on A",
+  )
+  db.close()
+}
+
+test "stale-link handover forwarding: resolve_handover_delivery routes same-workspace and blocks anti-loop/cross-workspace" {
+  let root = phf_dir("resolve")
+  let data_a = root + "/a"
+  phf_init_station_a(data_a, "st-b", "ws1")
+  let db_a = match sql_db::Db::attach(data_a + "/stillfail.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let plane_a = host_mesh::PlaneInbox::new()
+
+  // 1. Same-workspace stale-link delivery resolves to (st-b, ws1).
+  let ok_body = base_codec::json_obj([
+    ("method", base_codec::json_str("session.put")),
+    ("session", base_codec::json_str("sender-c")),
+    ("to", base_codec::json_str("chat-1")),
+    ("toWorkspace", base_codec::json_str("ws1")),
+    ("id", base_codec::json_str("id-1")),
+  ])
+  let ok_req = host_mesh::PeerRequest::local("ws1", "st-c", base_codec::json_stringify(ok_body), plane_a)
+  let resolved = match resolve_handover_delivery(db_a, "ws1", ok_req, ok_body, "chat-1") {
+    Ok(v) => v
+    Err(e) => panic("resolve failed: " + e.message)
+  }
+  debug_assert(resolved == Some(("st-b", "ws1")), "same-workspace resolves to st-b/ws1")
+
+  // 2. Same-workspace without explicit toWorkspace inherits handed_ws.
+  let no_tw_body = base_codec::json_obj([
+    ("method", base_codec::json_str("session.put")),
+    ("session", base_codec::json_str("sender-c")),
+    ("to", base_codec::json_str("chat-1")),
+    ("id", base_codec::json_str("id-1")),
+  ])
+  let no_tw_req = host_mesh::PeerRequest::local("ws1", "st-c", base_codec::json_stringify(no_tw_body), plane_a)
+  debug_assert(
+    resolve_handover_delivery(db_a, "ws1", no_tw_req, no_tw_body, "chat-1").unwrap_or(None) == Some(("st-b", "ws1")),
+    "inherits handed_ws",
+  )
+
+  // 3. Anti-loop: handed.station == req.peer ("st-b") fails closed.
+  let loop_req = host_mesh::PeerRequest::local("ws1", "st-b", base_codec::json_stringify(ok_body), plane_a)
+  debug_assert(resolve_handover_delivery(db_a, "ws1", loop_req, ok_body, "chat-1").is_err(), "anti-loop refused")
+
+  // 4. Cross-workspace outside request never forwards.
+  let out_req = host_mesh::PeerRequest::{ ..ok_req, outside: true }
+  debug_assert(resolve_handover_delivery(db_a, "ws1", out_req, ok_body, "chat-1").is_err(), "outside refused")
+
+  // 5. Foreign caller workspace or mismatched toWorkspace fails closed.
+  let wrong_ws_req = host_mesh::PeerRequest::local("ws2", "st-c", base_codec::json_stringify(ok_body), plane_a)
+  debug_assert(resolve_handover_delivery(db_a, "ws1", wrong_ws_req, ok_body, "chat-1").is_err(), "wrong ws refused")
+
+  // 6. Non-handed session returns Ok(None).
+  debug_assert(
+    resolve_handover_delivery(db_a, "ws1", ok_req, ok_body, "other-session").unwrap_or(Some(("x", "y"))).is_none(),
+    "non-handed returns None",
+  )
+
+  db_a.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "stale-link handover forwarding: peer_put validates spooled/chunked inputs and fails closed on stopped plane or guards" {
+  let root = phf_dir("peer-put")
+  let data_a = root + "/a"
+  phf_init_station_a(data_a, "st-b", "ws1")
+  let db_a = match sql_db::Db::attach(data_a + "/stillfail.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let plane_a = host_mesh::PlaneInbox::new()
+
+  let put_body = base_codec::json_obj([
+    ("method", base_codec::json_str("session.put")),
+    ("session", base_codec::json_str("sender")),
+    ("to", base_codec::json_str("chat-1")),
+    ("toWorkspace", base_codec::json_str("ws1")),
+    ("id", base_codec::json_str("id-1")),
+    ("name", base_codec::json_str("a.txt")),
+    ("offset", base_codec::json_int(0)),
+    ("data", base_codec::json_str(base_codec::base64_encode("hi".to_bytes()))),
+    ("final", base_codec::json_bool(true)),
+  ])
+  let put_raw = base_codec::json_stringify(put_body)
+
+  // 1. Anti-loop refuses without enqueuing any RPC on plane.
+  let loop_req = host_mesh::PeerRequest::local("ws1", "st-b", put_raw, plane_a)
+  debug_assert(peer_put(db_a, data_a, "ws1", loop_req, put_body, plane=Some(plane_a)).is_err(), "anti-loop refuses peer_put")
+  debug_assert(plane_a.input.try_recv().is_err(), "anti-loop enqueues zero RPC")
+
+  // 2. Cross-workspace outside refuses without enqueuing any RPC.
+  let out_req = host_mesh::PeerRequest::{ ..host_mesh::PeerRequest::local("ws1", "st-ext", put_raw, plane_a), outside: true }
+  debug_assert(peer_put(db_a, data_a, "ws1", out_req, put_body, plane=Some(plane_a)).is_err(), "outside refuses peer_put")
+  debug_assert(plane_a.input.try_recv().is_err(), "outside enqueues zero RPC")
+
+  // 3. plane = None refuses cleanly.
+  let ok_req = host_mesh::PeerRequest::local("ws1", "st-c", put_raw, plane_a)
+  debug_assert(peer_put(db_a, data_a, "ws1", ok_req, put_body, plane=None).is_err(), "missing plane refuses peer_put")
+
+  // 4. Spooled size mismatch fails before plane.ask_file.
+  let sp_a = real_dir(data_a) + "/remote/spool/from-c"
+  debug_assert(station_sys::write_file_atomic(sp_a, "abc".to_bytes()), "write spool")
+  let bad_size = base_codec::json_obj([
+    ("method", base_codec::json_str("session.put")),
+    ("session", base_codec::json_str("sender")),
+    ("to", base_codec::json_str("chat-1")),
+    ("toWorkspace", base_codec::json_str("ws1")),
+    ("id", base_codec::json_str("id-2")),
+    ("name", base_codec::json_str("a.txt")),
+    ("size", base_codec::json_int64(99L)),
+  ])
+  let sp_req = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("ws1", "st-c", base_codec::json_stringify(bad_size), plane_a),
+    spool: Some(host_mesh::Spooled::{ path: sp_a, sha256: "ok", error: "" }),
+  }
+  match peer_put(db_a, data_a, "ws1", sp_req, bad_size, plane=Some(plane_a)) {
+    Err(e) => debug_assert(e.message == "the file did not all come", "spooled size mismatch: " + e.message)
+    Ok(_) => panic("expected size mismatch refusal")
+  }
+  debug_assert(plane_a.input.try_recv().is_err(), "size mismatch enqueues zero RPC")
+
+  // 5. Stopped plane returns clean error on valid spooled & chunked forward attempts (proving forward path is entered).
+  plane_a.input.close()
+  match peer_put(db_a, data_a, "ws1", ok_req, put_body, plane=Some(plane_a)) {
+    Err(e) => debug_assert(e.message == "station mesh stopped", "chunked forward entered plane.ask: " + e.message)
+    Ok(_) => panic("expected mesh stopped")
+  }
+  let good_sp = base_codec::json_obj([
+    ("method", base_codec::json_str("session.put")),
+    ("session", base_codec::json_str("sender")),
+    ("to", base_codec::json_str("chat-1")),
+    ("toWorkspace", base_codec::json_str("ws1")),
+    ("id", base_codec::json_str("id-3")),
+    ("name", base_codec::json_str("a.txt")),
+    ("size", base_codec::json_int64(3L)),
+  ])
+  let good_sp_req = host_mesh::PeerRequest::{
+    ..host_mesh::PeerRequest::local("ws1", "st-c", base_codec::json_stringify(good_sp), plane_a),
+    spool: Some(host_mesh::Spooled::{ path: sp_a, sha256: "ok", error: "" }),
+  }
+  match peer_put(db_a, data_a, "ws1", good_sp_req, good_sp, plane=Some(plane_a)) {
+    Err(e) => debug_assert(e.message == "station mesh stopped", "spooled forward entered plane.ask_file: " + e.message)
+    Ok(_) => panic("expected mesh stopped")
+  }
+
+  db_a.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

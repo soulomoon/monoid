@@ -1,0 +1,629 @@
+// Permanent Round-3 regression suite closing Astra R2 + Neon R2 review findings (9 items):
+// - `astra_r2_test.pion` (3 probes: P1-1 `chatSearch(messages=10)`, P1-2 `chatThings` 31+ PRs settle, P2-1 `check_restores` atomic tx)
+// - `astra_edge_test.pion` (3 probes: P2-2 stale 503 read fence, P2-3 workspace drop attend/restore purge, P2-6 empty `chatSearch` unpinned rank)
+// - Additional R3 closure probes (P2-4 `chat_view_params` optimistic unarchive, P2-5 `on_chats_changed` `run_epoch`, P2-7 >100k SQLite filter + O(n log n) sort)
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+import "views"
+import "wire"
+
+test "r3_probe 1/6: chatSearch(messages=10) returns matching message hits within visible chats and respects exclude/station" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-stc-7-r3") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = SimStation::new(rt)
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  sim.lists.set(station, true)
+  core.events.viewer_email = "a@example.com"
+  core.events.shared_viewer = Some(SharedViewer::{ me: "a@example.com", selves: ["a@example.com"], hidden_known: true, muted_known: true })
+  core.events.marks_pending = false
+
+  let other_shared = "{\"id\":\"other\",\"session\":\"other\",\"thread\":null,\"title\":\"另一个\",\"unread\":false,\"mine\":true,\"lastActiveAt\":5000,\"lastActive\":5000,\"agents\":[{\"key\":\"other\",\"runtime\":\"claude\"}],\"mineOf\":[{\"id\":\"a@example.com\",\"email\":\"a@example.com\"}],\"said\":null}"
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-0a"), name: "chat-shared", data: other_shared },
+    wire::Event::{ id: Some("p-0b"), name: "chat-shared", data: b6e1a_merged_row_json("k1", "k2", "7", "") },
+    wire::Event::{ id: Some("p-0c"), name: "chat-shared", data: b6e1a_merged_row_json("k8", "k9", "8", "") },
+  ])
+  // Archived chat on thread 999 -> skipped in chatSearch message hits:
+  sim.chat_order.push(station + ":1:c-arch")
+  sim.chats.set(station + ":1:c-arch", SimChatRow::{
+    station,
+    archived: 1,
+    id: "c-arch",
+    ord: 1.0,
+    thread: Some(999),
+    session: Some("c-arch"),
+    pinned_at: None,
+    last_active: 500L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: "{\"id\":\"c-arch\",\"session\":\"c-arch\",\"thread\":999,\"archived\":true,\"title\":\"Archived\"}",
+  })
+
+  sim.said.push((station, 7, 1, 1, 1000L, "typed words: needle"))
+  sim.said.push((station, 8, 1, 1, 1500L, "visible k8 needle"))
+  sim.said.push((station, 999, 1, 1, 2000L, "archived needle ignored"))
+  let _ = b6e1a_cc_wire(core, "{\"id\":1301,\"subscribe\":{\"topic\":\"search\",\"scope\":\"" + CH_WS + "\",\"query\":\"needle\"}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":1302,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"needle\",\"messages\":10}}")
+  let _ = rt.run_ready()
+  let pushed_lines : Array[String] = []
+  for pair in core.drain_pending_wire_events() {
+    pushed_lines.push(pair.0)
+  }
+  let pushed = pushed_lines.join("\n")
+  b6e1a_cc_must(pushed.contains("\"id\":1301") && pushed.contains("words: needle"), "positive control: " + pushed)
+  let mut shown = ""
+  for ev in pushed_lines {
+    if ev.contains("\"id\":1302") {
+      shown = ev
+    }
+  }
+  b6e1a_cc_must(
+    shown.contains("words: needle") &&
+    shown.contains("k8 needle") &&
+    shown.contains("\"id\":\"k1\"") &&
+    shown.contains("\"id\":\"k8\"") &&
+    !shown.contains("archived needle ignored") &&
+    !shown.contains("999") &&
+    !shown.contains("\"messages\":[]"),
+    "chatSearch(messages=10) must return visible chat message hits: " + shown,
+  )
+
+  // `exclude: "k9"` (non-anchor member key of k8/thread 8) excludes thread 8's messages while keeping thread 7:
+  let _ = b6e1a_cc_wire(core, "{\"id\":1303,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"needle\",\"exclude\":\"k9\",\"messages\":10}}")
+  let _ = rt.run_ready()
+  let mut excl = ""
+  for pair in core.drain_pending_wire_events() {
+    if pair.0.contains("\"id\":1303") {
+      excl = pair.0
+    }
+  }
+  b6e1a_cc_must(!excl.contains("k8 needle") && !excl.contains("\"id\":\"k8\"") && excl.contains("words: needle") && excl.contains("\"id\":\"k1\""), "excluded chat messages omitted from chatSearch: " + excl)
+}
+
+test "r3_probe 2/6: single chatThings subscription with 31 PRs settles at 31 requests without infinite eviction loop" {
+  let rt = effect::Runtime::new()
+  rt.advance(50000)
+  let pr0 = "https://github.com/acme/app/pull/100"
+  let entries : Array[(Int, String)] = [
+    (1, "{\"thread\":7,\"n\":1,\"kind\":\"message\",\"ts\":\"1.0\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"PR " + pr0 + "\",\"at\":1000}"),
+  ]
+  for i in 1..<31 {
+    let n = i + 1
+    entries.push((n, "{\"thread\":7,\"n\":" + n.to_string() + ",\"kind\":\"message\",\"ts\":\"" + n.to_string() + ".0\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"other https://github.com/acme/app/pull/" + (100 + i).to_string() + "\",\"at\":" + (1000 + i).to_string() + "}"))
+  }
+  let (core, _sim, st, station) = b6e1a_things_core(rt, entries, "r3-things-settle-31")
+  let path0 = "/link-preview?url=" + encode_uri_component(pr0)
+
+  let _ = b6e1a_ct_wire(core, "{\"id\":80,\"subscribe\":{\"topic\":\"chatThings\",\"station\":\"" + station + "\",\"thread\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<31 {
+    let path = "/link-preview?url=" + encode_uri_component("https://github.com/acme/app/pull/" + (100 + i).to_string())
+    b6e1a_ct_must(st.count("GET", path) == 1, "initial fetch issued once for URL " + i.to_string())
+    rt.advance(10)
+    st.answer("GET", path, 200, "{\"kind\":\"github_pull_request\",\"title\":\"PR " + (100 + i).to_string() + "\",\"state\":\"open\"}")
+    let _ = rt.run_ready()
+  }
+  let mut total_gets = 0
+  for i in 0..<31 {
+    let path = "/link-preview?url=" + encode_uri_component("https://github.com/acme/app/pull/" + (100 + i).to_string())
+    total_gets += st.count("GET", path)
+  }
+  b6e1a_ct_must(st.count("GET", path0) == 1 && total_gets == 31, "31 PRs must settle at 31 total requests without eviction refetch loop, got total=" + total_gets.to_string())
+
+  // Unsubscribing sub 80 and subscribing fresh sub 81 re-reads the evicted PR 100 once and settles at 32:
+  let _ = b6e1a_ct_wire(core, "{\"id\":80,\"unsubscribe\":true}")
+  let _ = b6e1a_ct_wire(core, "{\"id\":81,\"subscribe\":{\"topic\":\"chatThings\",\"station\":\"" + station + "\",\"thread\":7}}")
+  let _ = rt.run_ready()
+  b6e1a_ct_must(st.count("GET", path0) == 2, "fresh subscription after unsubscribe re-fetches evicted PR 100 once")
+  st.answer("GET", path0, 200, "{\"kind\":\"github_pull_request\",\"title\":\"PR 100 Reloaded\",\"state\":\"open\"}")
+  let _ = rt.run_ready()
+  b6e1a_ct_must(st.count("GET", "/link-preview?url=" + encode_uri_component("https://github.com/acme/app/pull/101")) == 1, "re-fetching PR 100 settles without cascading refetch of PR 101")
+}
+
+test "r3_probe 3/6: check_restores SQL delete failure rolls back atomically and retains restore retry state" {
+  let rt = effect::Runtime::new()
+  let (core, sim, st, station) = b6e1a_cc_rig(rt, "r3-settle-restore")
+  let _ = b6e1a_cc_wire(core, "{\"id\":10,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"thread\":8,\"archived\":true}}")
+  let _ = rt.run_ready()
+  st.answer("POST", "/threads/8/archive", 200, "{}")
+  let _ = rt.run_ready()
+  let _ = b6e1a_cc_wire(core, "{\"id\":11,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"thread\":8,\"archived\":false}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_chats_row(core, CH_WS, "k2").is_some(), "optimistic restore shown before station check")
+  st.answer("DELETE", "/threads/8/archive", 200, "{}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("GET", "/chats?shared=1&session=k2&thread=8") == 1, "checkRestores issued scoped GET /chats?shared=1")
+
+  // 1) Failure on first DELETE (`DELETE FROM chat`) retains restore retry state:
+  sim.fail_sql_contains = "DELETE FROM chat WHERE station = ? AND archived = 0 AND id = ?"
+  st.answer("GET", "/chats?shared=1&session=k2&thread=8", 200, "{\"rows\":[]}")
+  let _ = rt.run_ready()
+  sim.fail_sql_contains = ""
+  b6e1a_cc_must(core.local_outbox.restores_of(station).length() == 1, "restore retry state MUST be retained when DELETE FROM chat fails")
+
+  // 2) Failure on third DELETE (`DELETE FROM changing`) rolls back `chats` deletion and retains restore retry state:
+  sim.chats.set(station + ":0:k2", SimChatRow::{
+    station,
+    archived: 0,
+    id: "k2",
+    ord: 1.0,
+    thread: Some(8),
+    session: Some("k2"),
+    pinned_at: None,
+    last_active: 5000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: "{\"id\":\"k2\",\"session\":\"k2\",\"thread\":8,\"title\":\"Ghost\"}",
+  })
+  sim.chat_order.push(station + ":0:k2")
+  core.check_restores(station, waiting_only=true)
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("GET", "/chats?shared=1&session=k2&thread=8") == 2, "retried GET /chats?shared=1")
+  sim.fail_sql_contains = "DELETE FROM changing"
+  st.answer("GET", "/chats?shared=1&session=k2&thread=8", 200, "{\"rows\":[]}")
+  let _ = rt.run_ready()
+  sim.fail_sql_contains = ""
+  b6e1a_cc_must(core.local_outbox.restores_of(station).length() == 1 && sim.chats.get(station + ":0:k2").is_some(), "DELETE FROM changing failure rolled back chat deletion and kept retry state")
+
+  // 3) Clean retry commits all deletes atomically and settles restore:
+  core.check_restores(station, waiting_only=true)
+  let _ = rt.run_ready()
+  st.answer("GET", "/chats?shared=1&session=k2&thread=8", 200, "{\"rows\":[]}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(core.local_outbox.restores_of(station).length() == 0 && sim.chats.get(station + ":0:k2").is_none(), "clean retry settled restore and removed ghost row")
+}
+
+test "r3_probe 4/6: older HTTP 503 refusal does not reset newer live read cursor and 2xx reclaims token" {
+  let rt = effect::Runtime::new()
+  rt.advance(10000)
+  let (core, sim, st, station) = b6e1a_cc_rig(rt, "r3-stale-503-read")
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  sim.threads.set(station + ":7", "{\"id\":7,\"session\":\"k1\",\"title\":\"Chat 7\",\"read\":1,\"last\":3}")
+  sim.thread_reads.set(station + ":7", (1, 2))
+  for n in 1..<4 {
+    let k = n.to_string()
+    sim.put_entry_row(station, 7, n, "{\"thread\":7,\"n\":" + k + ",\"kind\":\"message\",\"ts\":\"" + k + "\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"m" + k + "\",\"at\":1000}")
+    core.chat_entry_changed(station, 7, n)
+  }
+  let _ = b6e1a_cc_wire(core, "{\"id\":1,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"" + station + "\",\"thread\":7,\"end\":false,\"seen\":2}}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":2,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"thread\":7}}")
+  rt.advance(5)
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("PUT", "/threads/7/read") == 1, "PUT /threads/7/read sent for seen=2")
+  let _ = b6e1a_cc_wire(core, "{\"id\":3,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"" + station + "\",\"thread\":7,\"end\":true,\"endSeq\":3,\"seen\":3}}}")
+  rt.advance(5)
+  let _ = rt.run_ready()
+  let tkey = station + "\u{01}7"
+  b6e1a_cc_must(st.count("PUT", "/threads/7/read") == 1 && core.read_recovery.queued_target.get(tkey) == Some(3), "seen=3 coalesced while seen=2 is in flight")
+  // Older in-flight request (seen=2) answers 503 -> immediately pumps coalesced seen=3 without locking attend_failed:
+  st.answer("PUT", "/threads/7/read", 503, "{}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("PUT", "/threads/7/read") == 2, "503 on seen=2 immediately pumped queued seen=3")
+  let _ = b6e1a_cc_wire(core, "{\"id\":4,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"thread\":7}}")
+  rt.advance(5)
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("PUT", "/threads/7/read") == 2, "stale 503 refusal for seen=2 must NOT duplicate seen=3")
+  // Newer in-flight request (seen=3) answers 200 OK -> reclaims read_recovery held_reads, in_flight, and queued_target:
+  st.answer("PUT", "/threads/7/read", 200, "{\"n\":3}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(core.read_recovery.held_reads.get(tkey).is_none() && core.read_recovery.in_flight.get(tkey).is_none() && core.read_recovery.queued_target.get(tkey).is_none(), "2xx completion reclaimed read_recovery state")
+}
+
+test "r3_probe 5/6: removed workspace purges attend_held_reads, attend_read_tokens, and restore_check_seqs and re-join works cleanly" {
+  let rt = effect::Runtime::new()
+  rt.advance(10000)
+  let (core, sim, st, station) = b6e1a_cc_rig(rt, "r3-purge-ws-attend")
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  sim.threads.set(station + ":7", "{\"id\":7,\"session\":\"k1\",\"title\":\"Chat 7\",\"read\":1,\"last\":3}")
+  sim.thread_reads.set(station + ":7", (1, 2))
+  for n in 1..<4 {
+    let k = n.to_string()
+    sim.put_entry_row(station, 7, n, "{\"thread\":7,\"n\":" + k + ",\"kind\":\"message\",\"ts\":\"" + k + "\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"m" + k + "\",\"at\":1000}")
+    core.chat_entry_changed(station, 7, n)
+  }
+  let _ = b6e1a_cc_wire(core, "{\"id\":1,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"" + station + "\",\"thread\":7,\"end\":false,\"seen\":2}}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":2,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"thread\":7}}")
+  rt.advance(5)
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("PUT", "/threads/7/read") == 1, "PUT /threads/7/read sent for seen=2")
+  let key = station + "\u{01}7"
+  let rkey = station + "\u{01}99"
+  core.restore_check_seqs.set(rkey, 1L)
+  b6e1a_cc_must(core.read_recovery.held_reads.get(key) == Some(2), "unconfirmed read outstanding")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", []), req_seq=2L)
+  st.answer("PUT", "/threads/7/read", 200, "{\"n\":2}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(!core.can_read_station(station), "station actually revoked")
+  b6e1a_cc_must(
+    core.read_recovery.held_reads.get(key).is_none() &&
+    core.read_recovery.in_flight.get(key).is_none() &&
+    core.restore_check_seqs.get(rkey).is_none(),
+    "workspace drop must purge read_recovery and restore_check_seqs",
+  )
+
+  // Re-join the same workspace and verify auto-read works again cleanly from fresh state:
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=3L)
+  let _ = core.commit_cloud_workspace(mt_make_ws(CH_WS, "W", "owner", ["st1"], sub="s1"), req_seq=4L)
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  sim.lists.set(station, true)
+  sim.chat_order.push(station + ":0:k1")
+  sim.chats.set(station + ":0:k1", SimChatRow::{
+    station,
+    archived: 0,
+    id: "k1",
+    ord: 1000.0,
+    thread: Some(7),
+    session: Some("k1"),
+    pinned_at: None,
+    last_active: 1000L,
+    unread: 1,
+    tone: None,
+    asks: 0,
+    json: "{\"id\":\"k1\",\"session\":\"k1\",\"thread\":7,\"title\":\"Chat 7\",\"agents\":[{\"key\":\"k1\",\"runtime\":\"claude\"}]}",
+  })
+  sim.threads.set(station + ":7", "{\"id\":7,\"session\":\"k1\",\"title\":\"Chat 7\",\"read\":1,\"last\":3}")
+  sim.thread_reads.set(station + ":7", (1, 2))
+  for n in 1..<4 {
+    let k = n.to_string()
+    sim.put_entry_row(station, 7, n, "{\"thread\":7,\"n\":" + k + ",\"kind\":\"message\",\"ts\":\"" + k + "\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"m" + k + "\",\"at\":1000}")
+    core.chat_entry_changed(station, 7, n)
+  }
+  let _ = b6e1a_cc_wire(core, "{\"id\":5,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"" + station + "\",\"thread\":7,\"end\":true,\"endSeq\":3,\"seen\":3}}}")
+  let sub6 = b6e1a_cc_wire(core, "{\"id\":6,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"thread\":7}}")
+  let _ = rt.run_ready()
+  rt.advance(5)
+  let _ = rt.run_ready()
+  let puts = st.count("PUT", "/threads/7/read")
+  b6e1a_cc_must(
+    puts == 2,
+    "re-joined workspace sends fresh auto-read PUT /threads/7/read: puts=" + puts.to_string() +
+    " can_st=" + core.can_read_station(station).to_string() +
+    " can_key=" + core.can_read_station_key(station, "chat:" + station + "/7").to_string() +
+    " online=" + core.local_outbox.online.to_string() +
+    " has_tr=" + core.local_outbox.transport_for(station).is_some().to_string() +
+    " sub6=" + sub6,
+  )
+}
+
+test "r3_probe 6/6: empty chatSearch(query='', limit=1) ranks freshest unpinned chat ahead of older pinned chats" {
+  let rt = effect::Runtime::new()
+  let (core, sim, _st, station) = b6e1a_cc_rig(rt, "r3-empty-search-pinned")
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  let _ = store::upsert_workspace(
+    core.db,
+    CH_WS,
+    "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"studio\",\"online\":true}]}",
+    confirmed=Some(1000L),
+  )
+  sim.chats.clear()
+  sim.chat_order.clear()
+  let mut idx = 3
+  while idx >= 1 {
+    let cid = "c-" + idx.to_string()
+    let title = if idx == 1 { "freshest unpinned" } else { "older pinned " + idx.to_string() }
+    let ts = (4 - idx).to_int64() * 100L
+    let ck = station + ":0:" + cid
+    sim.chat_order.push(ck)
+    sim.chats.set(ck, SimChatRow::{
+      station,
+      archived: 0,
+      id: cid,
+      ord: (201 - idx).to_double(),
+      thread: Some(idx),
+      session: Some(cid),
+      pinned_at: if idx > 1 { Some(idx.to_int64()) } else { None },
+      last_active: ts,
+      unread: 0,
+      tone: None,
+      asks: 0,
+      json: "{\"id\":\"" + cid + "\",\"session\":\"" + cid + "\",\"thread\":" + idx.to_string() + ",\"title\":\"" + title + "\",\"lastActiveAt\":" + ts.to_string() + ",\"agents\":[{\"key\":\"" + cid + "\",\"runtime\":\"claude\"}]}",
+    })
+    idx -= 1
+  }
+  let result = b6e1a_cc_wire(core, "{\"id\":61,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"\",\"limit\":1}}")
+  b6e1a_cc_must(result.contains("\"id\":\"c-1\"") && !result.contains("\"id\":\"c-2\""), "freshest unpinned c-1 must rank first: " + result)
+
+  // Recently opened older chat (`c-3`) overrides recency and ranks first on empty query:
+  let _ = b6e1a_cc_wire(core, "{\"id\":62,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"" + station + "\",\"session\":\"c-3\",\"thread\":3}}}")
+  let result_opened = b6e1a_cc_wire(core, "{\"id\":63,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"\",\"limit\":1}}")
+  b6e1a_cc_must(result_opened.contains("\"id\":\"c-3\""), "opened older chat c-3 ranks first on empty query: " + result_opened)
+}
+
+test "r3_extra 7/9: chat_view_params optimistic unarchive overrides stale chat_doc.archived true" {
+  let rt = effect::Runtime::new()
+  let (core, sim, _st, station) = b6e1a_cc_rig(rt, "r3-unchatted-unarchive")
+  let ck = station + ":1:u-arch"
+  sim.chat_order.push(ck)
+  sim.chats.set(ck, SimChatRow::{
+    station,
+    archived: 1,
+    id: "u-arch",
+    ord: 1.0,
+    thread: None,
+    session: Some("u-arch"),
+    pinned_at: None,
+    last_active: 1000L,
+    unread: 0,
+    tone: None,
+    asks: 0,
+    json: "{\"id\":\"u-arch\",\"session\":\"u-arch\",\"thread\":null,\"archived\":true,\"title\":\"Archived Session\",\"agents\":[{\"key\":\"u-arch\",\"runtime\":\"claude\"}]}",
+  })
+  let before = b6e1a_cc_wire(core, "{\"id\":70,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"session\":\"u-arch\"}}")
+  b6e1a_cc_must(before.contains("\"archived\":true"), "initially archived=true: " + before)
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":71,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + station + "\",\"session\":\"u-arch\",\"archived\":false}}")
+  let _ = rt.run_ready()
+  let after = b6e1a_cc_wire(core, "{\"id\":72,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"session\":\"u-arch\"}}")
+  b6e1a_cc_must(after.contains("\"archived\":false"), "optimistic unarchive must override chat_doc.archived=true: " + after)
+}
+
+test "r3_extra 8/9: on_chats_changed deferred rt.after(0) checks run_epoch after core.stop()" {
+  let rt = effect::Runtime::new()
+  let (core, _sim, _st, station) = b6e1a_cc_rig(rt, "r3-chats-changed-stop")
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-stop-0"), name: "chat-shared", data: "{\"id\":\"c-new\",\"session\":\"c-new\",\"thread\":7,\"title\":\"Initial\",\"unread\":false,\"mine\":true,\"lastActiveAt\":9000,\"lastActive\":9000,\"agents\":[{\"key\":\"c-new\",\"runtime\":\"claude\"}],\"said\":null}" },
+  ])
+  rt.advance(5)
+  let _ = rt.run_ready()
+  let _ = b6e1a_cc_wire(core, "{\"id\":80,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"session\":\"c-new\"}}")
+  let _ = core.drain_pending_wire_events()
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-stop-1"), name: "chat-shared", data: "{\"id\":\"c-new\",\"session\":\"c-new\",\"thread\":7,\"title\":\"Fresh\",\"unread\":false,\"mine\":true,\"lastActiveAt\":9999,\"lastActive\":9999,\"agents\":[{\"key\":\"c-new\",\"runtime\":\"claude\"}],\"said\":null}" },
+  ])
+  let _ = core.drain_pending_wire_events()
+  // Stop core BEFORE the 0ms `on_chats_changed` timer runs:
+  core.stop()
+  rt.advance(5)
+  let _ = rt.run_ready()
+  let post_stop = core.drain_pending_wire_events()
+  b6e1a_cc_must(post_stop.length() == 0, "stopped core run_epoch must suppress deferred on_chats_changed push")
+}
+
+test "r3_extra 9/9: multi-page listed_search_hits chatSearch finds oldest match across 21 pages with Unicode fold and opened rank" {
+  let rt = effect::Runtime::new()
+  let (core, sim, _st, station) = b6e1a_cc_rig(rt, "r3-large-ws-paged")
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  let _ = store::upsert_workspace(
+    core.db,
+    CH_WS,
+    "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"studio\",\"online\":true}]}",
+    confirmed=Some(1000L),
+  )
+  sim.chats.clear()
+  sim.chat_order.clear()
+  // Insert 2,565 active chats (>20 pages of SEARCH_CHAT_PAGE = 128); ONLY the very last & oldest row matches "équipe2565",
+  // plus 600 rows matching "commonbatch" across pages:
+  for i in 1..<2566 {
+    let cid = if i == 2565 { "z-last-2565" } else { "c-" + (10000 + i).to_string() }
+    let ck = station + ":0:" + cid
+    let ts = (200000 - i).to_int64()
+    let title = if i == 2565 {
+      "Oldest Équipe2565 Target"
+    } else if i <= 600 {
+      "commonbatch item " + i.to_string()
+    } else {
+      "plain chat"
+    }
+    sim.chat_order.push(ck)
+    sim.chats.set(ck, SimChatRow::{
+      station,
+      archived: 0,
+      id: cid,
+      ord: i.to_double(),
+      thread: Some(i),
+      session: Some(cid),
+      pinned_at: None,
+      last_active: ts,
+      unread: 0,
+      tone: None,
+      asks: 0,
+      json: "{\"id\":\"" + cid + "\",\"session\":\"" + cid + "\",\"thread\":" + i.to_string() + ",\"title\":\"" + title + "\",\"lastActiveAt\":" + ts.to_string() + ",\"agents\":[]}",
+    })
+  }
+  let res_oldest = b6e1a_cc_wire(core, "{\"id\":91,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"équipe2565\",\"limit\":5}}")
+  b6e1a_cc_must(res_oldest.contains("\"id\":\"z-last-2565\""), "oldest Unicode match on 21st page found: " + res_oldest)
+
+  let res_batch = b6e1a_cc_wire(core, "{\"id\":92,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"commonbatch\",\"limit\":3}}")
+  b6e1a_cc_must(res_batch.contains("\"id\":\"c-10001\"") && res_batch.contains("\"id\":\"c-10002\"") && res_batch.contains("\"id\":\"c-10003\""), "600 matching rows across pages ranked with top-3 freshest first: " + res_batch)
+
+  // Recently opened older match (`c-10500`) ranks ahead of fresher `c-10001` within title bucket:
+  let _ = b6e1a_cc_wire(core, "{\"id\":93,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"" + station + "\",\"session\":\"c-10500\",\"thread\":500}}}")
+  let res_opened = b6e1a_cc_wire(core, "{\"id\":94,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"commonbatch\",\"limit\":1}}")
+  b6e1a_cc_must(res_opened.contains("\"id\":\"c-10500\""), "opened older match c-10500 ranks first on non-empty query: " + res_opened)
+}
+
+fn review_r13_read_receipt(finish : Bool, hold_win : Bool = false, hold_open : Bool = false, cut : String = "", check_next_hub : Bool = false) -> Unit {
+  let rt = effect::Runtime::new()
+  rt.advance(10000)
+  let (core, sim, st, station) = b6e1a_cc_rig(rt, "r3-stale-503-read")
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  let h = FakeHub::new(rt=rt)
+  let warm : Array[effect::Exit[HttpReply]] = []
+  h.get("/warm", warm)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let back = st.transport()
+  let via = h.station.transport()
+  let reads = [0]
+  core.attach_station_transport(station, StationTransport::{
+    request_k: fn(m, path, hdr, body, done) -> Unit {
+      if path == "/threads/7/read" {
+        reads[0] += 1
+        (via.request_k)(m, path, hdr, body, done)
+      } else {
+        (back.request_k)(m, path, hdr, body, done)
+      }
+    },
+    stream_k: back.stream_k,
+  }, workspace=CH_WS)
+  sim.threads.set(station + ":7", "{\"id\":7,\"session\":\"k1\",\"title\":\"Chat 7\",\"read\":1,\"last\":3}")
+  sim.thread_reads.set(station + ":7", (1, 2))
+  for n in 1..<4 {
+    let k = n.to_string()
+    sim.put_entry_row(station, 7, n, "{\"thread\":7,\"n\":" + k + ",\"kind\":\"message\",\"ts\":\"" + k + "\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"m" + k + "\",\"at\":1000}")
+    core.chat_entry_changed(station, 7, n)
+  }
+  h.hold_sends = hold_open
+  let _ = b6e1a_cc_wire(core, "{\"id\":1,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"" + station + "\",\"thread\":7,\"end\":false,\"seen\":2}}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":2,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"thread\":7}}")
+  rt.advance(5)
+  let _ = rt.run_ready()
+  b6e1a_cc_must(reads[0] == 1, "PUT /threads/7/read sent for seen=2")
+  h.drain()
+  b6e1a_cc_must(h.sent.length() >= 2 && j_str(h.meta(h.sent.length() - 1), "path").ends_with("/threads/7/read"), "first read reached the Hub")
+  h.hold_sends = hold_win
+  h.frame(hub_test_res(h.last_open_sid, if finish { HUB_FIN } else { 0 }, "{\"status\":200,\"headers\":[]}", if finish { "{\"n\":2}".to_bytes() } else if hold_win { "{".to_bytes() } else { Bytes::new(0) }))
+  h.hold_sends = false
+  if hold_win || hold_open { b6e1a_cc_must(h.held_sends.length() == 1, "held exactly one host write acknowledgement") }
+  if cut == "rst" {
+    h.frame(hub_test_frame(HUB_RST, h.last_open_sid, 0, hub_number(HUB_STATION_OFFLINE.to_int64(), 2)))
+  }
+  if cut == "eof" {
+    let receive = h.receive
+    h.receive = 0L
+    h.sh.answer(receive, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+    h.drain()
+  }
+  let _ = b6e1a_cc_wire(core, "{\"id\":3,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"" + station + "\",\"thread\":7,\"end\":true,\"endSeq\":3,\"seen\":3}}}")
+  rt.advance(5)
+  let _ = rt.run_ready()
+  let tkey = station + "\u{01}7"
+  let mut pong = ""
+  let mut pongs = 0
+  for _ in 0..<420 {
+    rt.advance(1000)
+    h.drain()
+    if h.text.length() > 0 {
+      let last = h.text[h.text.length() - 1]
+      let id = j_str(last, "id")
+      if j_str(last, "type") == "ping" && id != pong {
+        h.control("{\"type\":\"pong\",\"id\":\"" + id + "\"}")
+        pong = id
+        pongs += 1
+      }
+    }
+  }
+  b6e1a_cc_must(reads[0] >= 2, "read PUTs=" + reads[0].to_string() + " pongs=" + pongs.to_string() + " inflight=" + core.read_recovery.in_flight.get(tkey).is_some().to_string() + " queued3=" + (core.read_recovery.queued_target.get(tkey) == Some(3)).to_string())
+  if check_next_hub {
+    let before = h.last_open_sid
+    let out : Array[effect::Exit[HttpReply]] = []
+    h.get("/overview", out)
+    for _ in 0..<30 {
+      if h.last_open_sid > before || out.length() > 0 { break }
+      rt.advance(1000)
+      h.drain()
+    }
+    hub_must(h.last_open_sid > before && j_str(h.meta(h.sent.length() - 1), "path").ends_with("/overview"),
+      "a new read must use a working Hub after 420s: last OPEN=" + before.to_string() + " next=" + h.last_open_sid.to_string() + " pongs=" + pongs.to_string() + " fallback=" + h.fallback.join(","))
+  }
+}
+
+test "review R13 a completed read receipt lets the next receipt reach the station" {
+  review_r13_read_receipt(true)
+}
+
+test "review R13 a read receipt with a stalled Hub body lets the next receipt reach the station" {
+  review_r13_read_receipt(false)
+}
+
+fn review_r13_send(finish : Bool) -> Unit {
+  let rt = effect::Runtime::new()
+  rt.advance(10000)
+  let (core, _, st, station) = b6e1a_cc_rig(rt, "r3-stale-503-read")
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  let h = FakeHub::new(rt=rt)
+  let warm : Array[effect::Exit[HttpReply]] = []
+  h.get("/warm", warm)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let back = st.transport()
+  let via = h.station.transport()
+  let reads = [0]
+  core.attach_station_transport(station, StationTransport::{
+    request_k: fn(m, path, hdr, body, done) -> Unit {
+      if path == "/threads/7/messages" {
+        reads[0] += 1
+        (via.request_k)(m, path, hdr, body, done)
+      } else {
+        (back.request_k)(m, path, hdr, body, done)
+      }
+    },
+    stream_k: back.stream_k,
+  }, workspace=CH_WS)
+  let first = ch_ok(core, 300, "chat.send", "{\"station\":\"" + station + "\",\"thread\":7,\"text\":\"first\",\"clientKey\":\"r13-first\"}")
+  let _ = ch_ok(core, 301, "chat.send", "{\"station\":\"" + station + "\",\"thread\":7,\"text\":\"second\",\"clientKey\":\"r13-second\"}")
+  h.drain()
+  b6e1a_cc_must(h.sent.length() >= 2 && j_str(h.meta(h.sent.length() - 1), "path").ends_with("/threads/7/messages"), "first message reached the Hub: " + base_codec::json_stringify(first))
+  h.frame(hub_test_res(h.last_open_sid, if finish { HUB_FIN } else { 0 }, "{\"status\":200,\"headers\":[]}", if finish { "{\"n\":4}".to_bytes() } else { Bytes::new(0) }))
+  let mut pong = ""
+  let mut pongs = 0
+  for _ in 0..<420 {
+    rt.advance(1000)
+    h.drain()
+    if h.text.length() > 0 {
+      let last = h.text[h.text.length() - 1]
+      let id = j_str(last, "id")
+      if j_str(last, "type") == "ping" && id != pong {
+        h.control("{\"type\":\"pong\",\"id\":\"" + id + "\"}")
+        pong = id
+        pongs += 1
+      }
+    }
+  }
+  let active : Array[String] = []
+  for key in core.local_outbox.delivering_threads.keys() { active.push(core.local_outbox.delivering_threads.get(key).unwrap_or("")) }
+  let first_still_delivering = active.join(",").contains("r13-first")
+  b6e1a_cc_must(!first_still_delivering, "first message still delivering after 420s: " + active.join(",") + " posts=" + reads[0].to_string() + " pongs=" + pongs.to_string())
+}
+test "review R13 a completed first send releases the outbox slot" { review_r13_send(true) }
+test "review R13 a stalled message acknowledgement releases the first send for reconciliation" { review_r13_send(false) }
+
+test "review R14 Pion read progresses when the socket accepted WIN but its local write acknowledgement stalls" {
+  review_r13_read_receipt(false, hold_win=true)
+}
+test "review R14 Pion read progresses when the station answers before a stalled local OPEN acknowledgement" {
+  review_r13_read_receipt(false, hold_open=true)
+}
+
+test "review R15 local OPEN acknowledgement and a station reset release queued receipts" {
+  review_r13_read_receipt(false, hold_open=true, cut="rst")
+}
+
+test "review R15 local WIN acknowledgement and websocket EOF release queued receipts" {
+  review_r13_read_receipt(false, hold_win=true, cut="eof")
+}
+
+test "review R16 one lost local OPEN ack leaves subsequent independent Hub traffic serviceable" {
+  review_r13_read_receipt(false, hold_open=true, cut="rst", check_next_hub=true)
+}
+
+test "review R16 an acknowledged OPEN lets the next independent request reach the Hub" {
+  review_r13_read_receipt(true, check_next_hub=true)
+}

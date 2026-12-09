@@ -1,0 +1,157 @@
+import "base_codec"
+import "host_runtime"
+import "station_sys"
+
+// The process watch on Windows, which has no ps and no SIGSTOP or SIGCONT (station/src/platform/windows.ts
+// `processTable`, `runnerProcessTable`; station/src/jobs/memory.ts `runnerPause`): the runner lists the processes
+// (`stillfail-runner --ps`) and suspends or resumes them (`--suspend|--resume <pid>…`, NtSuspendProcess), a unit's
+// processes in one call.
+
+extern "C" fn upkeep_exe_dir(length : Ptr) -> Ptr
+
+/// How long one runner call may take (memory.ts `PAUSE_WAIT_MS`, windows.ts `processTable`'s timeout).
+pub let RUNNER_WAIT_MS : Int = 5000
+/// The most pids one runner call is given: a command line holds 32767 characters on Windows (`PAUSE_PIDS_MOST`).
+pub let PAUSE_PIDS_MOST : Int = 1000
+
+fn runner_count(row : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(row, key) {
+    Some(Num(d, _)) if d >= 0.0 && d <= 9007199254740991.0 && d.to_int64().to_double() == d => Some(d.to_int64())
+    _ => None
+  }
+}
+
+/// `stillfail-runner --ps`'s table (`[{"pid","ppid","bytes","command"}]`, windows.ts `runnerProcessTable`): each
+/// process its own group (a job's group is its `stillfail-runner --job`, whose pid the job keeps as its pgid, and what
+/// that one started under it); entries without a pid, a parent or bytes passed over; None for what is not such an array.
+pub fn parse_runner_ps(text : String) -> Option[Array[WatchedProc]] {
+  let rows = match base_codec::json_parse(text) {
+    Ok(Arr(xs)) => xs
+    _ => return None
+  }
+  let out : Array[WatchedProc] = []
+  for row in rows {
+    match (runner_count(row, "pid"), runner_count(row, "ppid"), runner_count(row, "bytes")) {
+      (Some(pid), Some(ppid), Some(bytes)) if pid > 0L && pid <= 2147483647L && ppid <= 2147483647L => {
+        let command = match base_codec::json_get(row, "command") {
+          Some(Str(s)) => s
+          _ => ""
+        }
+        out.push(WatchedProc::{ pid: pid.to_int(), ppid: ppid.to_int(), pgid: pid.to_int(), bytes: bytes, command: command })
+      }
+      _ => ()
+    }
+  }
+  Some(out)
+}
+
+/// Where the runner may be, in order: `STILLFAIL_RUNNER`, then beside this executable (a release's `station/`), then
+/// the release's `station/` beside the directory it is in (host_connects `find_term_runner_binary`).
+pub fn win_runner_candidates(env : Option[String], exe_dir : Option[String]) -> Array[String] {
+  let out : Array[String] = []
+  match env {
+    Some(p) if p != "" => out.push(p)
+    _ => ()
+  }
+  match exe_dir {
+    Some(d) if d != "" => {
+      out.push(d + "\\stillfail-runner.exe")
+      out.push(d + "\\..\\station\\stillfail-runner.exe")
+    }
+    _ => ()
+  }
+  out
+}
+
+/// The first of `paths` that `exists` says is there.
+pub fn first_existing(paths : Array[String], exists : (String) -> Bool) -> Option[String] {
+  for p in paths {
+    if exists(p) { return Some(p) }
+  }
+  None
+}
+
+fn exe_dir() -> Option[String] {
+  let n = ptr_alloc(4L)
+  ptr_write_i32(n, 0L, 0)
+  let p = upkeep_exe_dir(n)
+  if ptr_is_null(p) {
+    ptr_free(n)
+    return None
+  }
+  let text = bytes_from_ptr(p, ptr_read_i32(n, 0L)).to_string()
+  ptr_free(n)
+  ptr_free(p)
+  Some(text)
+}
+
+/// The runner this station would run (`stillfail-runner.exe`), None where none is there.
+fn win_runner(w : World) -> Option[String] {
+  first_existing(win_runner_candidates(env_of(w, "STILLFAIL_RUNNER"), exe_dir()), fn(p : String) -> Bool {
+    station_sys::stat_raw(p).is_some()
+  })
+}
+
+/// The machine's processes through the runner; None where there is no runner, it fails or says no table.
+fn win_ps_table(w : World, token : host_runtime::CancelToken) -> Option[Array[WatchedProc]] {
+  let runner = win_runner(w)?
+  match command(w, token, [runner, "--ps"], RUNNER_WAIT_MS) {
+    Ok(t) => parse_runner_ps(t)
+    Err(_) => None
+  }
+}
+
+/// The runner's calls that pause (`stop`) or let go on `pids`: PAUSE_PIDS_MOST at most a call, in their order.
+pub fn runner_pause_calls(runner : String, pids : Array[Int], stop : Bool) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  let mut at = 0
+  while at < pids.length() {
+    let args = [runner, if stop { "--suspend" } else { "--resume" }]
+    let end = if at + PAUSE_PIDS_MOST < pids.length() { at + PAUSE_PIDS_MOST } else { pids.length() }
+    for i in at..<end { args.push(pids[i].to_string()) }
+    out.push(args)
+    at = end
+  }
+  out
+}
+
+/// Pauses or lets go on `pids` through `runner`, each call run by `run` (true: it exited 0) one after another; a call
+/// that fails is said and the others still go. With no runner nothing is done, and that is said.
+/// Returns `true` iff every call succeeded (or `pids` was empty).
+pub fn runner_pause(runner : Option[String], pids : Array[Int], stop : Bool, run : (Array[String]) -> Bool, on_warn : (String) -> Unit) -> Bool {
+  if pids.length() == 0 { return true }
+  let r = match runner {
+    Some(r) => r
+    None => {
+      on_warn("memory: no stillfail-runner to " + (if stop { "pause " } else { "let go on " }) + pids.length().to_string() + " processes")
+      return false
+    }
+  }
+  let mut all_ok = true
+  for call in runner_pause_calls(r, pids, stop) {
+    if !run(call) {
+      all_ok = false
+      on_warn("memory: the runner did not " + (if stop { "pause all" } else { "let all go on" }) + " (" + (call.length() - 2).to_string() + " pids)")
+    }
+  }
+  all_ok
+}
+
+/// How the watch pauses and lets go on where signals cannot (Windows: the runner, each call waited for); None elsewhere,
+/// where SIGSTOP and SIGCONT do.
+fn production_pause(w : World, token : host_runtime::CancelToken, on_warn : (String) -> Unit) -> Option[(Array[Int], Bool) -> Bool] {
+  if station_sys::os_name() != "win32" { return None }
+  Some(fn(pids : Array[Int], stop : Bool) -> Bool {
+    runner_pause(win_runner(w), pids, stop, fn(args : Array[String]) -> Bool { command(w, token, args, RUNNER_WAIT_MS).is_ok() }, on_warn)
+  })
+}
+
+/// Shutdown resume callback on Windows: uses a fresh uncancelled `CancelToken` bounded by `RUNNER_WAIT_MS` per call
+/// so canceling the station's shutdown token before `resources.stop()` never aborts resuming paused commands.
+fn production_close_pause(w : World, on_warn : (String) -> Unit) -> Option[(Array[Int], Bool) -> Bool] {
+  if station_sys::os_name() != "win32" { return None }
+  Some(fn(pids : Array[Int], stop : Bool) -> Bool {
+    let close_token = host_runtime::CancelToken::new()
+    runner_pause(win_runner(w), pids, stop, fn(args : Array[String]) -> Bool { command(w, close_token, args, RUNNER_WAIT_MS).is_ok() }, on_warn)
+  })
+}

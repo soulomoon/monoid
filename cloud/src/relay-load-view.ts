@@ -1,6 +1,6 @@
 // What the console shows of a relay's load (relay-load.ts), worked out from its counters when asked: rates from what
 // they grew by. Kept apart from the Durable Object so tests can run it.
-import type { Load } from "./relay-metrics";
+import type { ClosedCounts, Load, SizeCounts } from "./relay-metrics";
 
 /** Two samples further apart than this are a gap: no rate is made of them. */
 export const GAP = 600;
@@ -94,7 +94,26 @@ export type RelayMinute = {
   token_missing?: number;
   token_invalid?: number;
   token_denied?: number;
-};
+} & RelayMinuteBuckets;
+
+/**
+ * What else a relay from after them says each minute, flat as Cloud Logging's attributes are, where both samples say
+ * them: its connections closed by how long each lived and whether it relayed (Load `closed`: `closed_lt1s_idle` the
+ * probes and handshakes that went nowhere), and the datagram frames it received and their bytes by datagram size
+ * (Load `sizes`: `recv_frames_le128`, `recv_bytes_gt1200`).
+ */
+export type RelayMinuteBuckets = Partial<Record<`closed_${keyof ClosedCounts}` | `recv_${keyof SizeCounts}`, number>>;
+
+/**
+ * What each of two samples' counters of a kind grew by, named `<prefix><counter>`; none unless both have them. The kind's
+ * counters start over together: where the relay started again between them (`restarted`, or any of them fell), each is
+ * what it says now, never what it grew by on its own (a sparse one that rose past its old count anyway would count short).
+ */
+function grewAll(prefix: string, a: Record<string, number> | undefined, b: Record<string, number> | undefined, restarted: boolean): Record<string, number> {
+  if (!a || !b) return {};
+  const over = restarted || Object.keys(b).some((k) => a[k] !== undefined && b[k]! < a[k]!);
+  return Object.fromEntries(Object.keys(b).map((k) => [`${prefix}${k}`, over ? b[k]! : grew(a[k], b[k])]));
+}
 
 export function relayMinute(before: Sample | null, after: Sample): RelayMinute | null {
   if (before === null) return null;
@@ -120,6 +139,9 @@ export function relayMinute(before: Sample | null, after: Sample): RelayMinute |
           token_denied: grew(a.load.tokens.denied, b.load.tokens.denied),
         }
       : {}),
+    // (a relay started again: its connections closed fell, whatever its buckets say)
+    ...grewAll("closed_", a.load.closed, b.load.closed, b.load.disconnects < a.load.disconnects),
+    ...grewAll("recv_", a.load.sizes, b.load.sizes, b.load.disconnects < a.load.disconnects),
   };
 }
 
@@ -132,7 +154,7 @@ export function relayLoadView(url: string, received: Sample[], now: number): Rel
   if (recent.length >= 2 && recent.at(-1)!.at > recent[0]!.at) {
     const secs = recent.at(-1)!.at - recent[0]!.at;
     // Step by step: a restart between two of them counts from zero there.
-    const sum = (key: Exclude<keyof Load, "tokens">) => recent.slice(1).reduce((n, b, i) => n + grew(recent[i]!.load[key], b.load[key]), 0);
+    const sum = (key: Exclude<keyof Load, "tokens" | "closed" | "sizes">) => recent.slice(1).reduce((n, b, i) => n + grew(recent[i]!.load[key], b.load[key]), 0);
     const machine = (key: "rx" | "tx") => (recent.every((s) => s.load[key] !== undefined) ? Math.round(sum(key) / secs) : null);
     const packets = sum("packets"), dropped = sum("dropped");
     current = {

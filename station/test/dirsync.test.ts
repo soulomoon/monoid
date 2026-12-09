@@ -1235,9 +1235,11 @@ describe("dirsync", { concurrency: true }, () => {
       p.A,
       withBytes({ method: "sync.put", session: "s1", key: "reg-A2", id: bA2.id, blobs: [[staleHash, staleBytes.length, 0, staleBytes.length]] }, oneBytes(zstdCompressSync(staleBytes))),
     );
-    // Backdate sync dir/files AND slot assignedAt so both sync and prepare leases expire
+    // Backdate sync dir/files (including state.json.updatedAt) AND slot assignedAt so both sync and prepare leases expire
     const syncDir = join(room, "sync", slotName);
     const oldDate = new Date(Date.now() - 2 * 3600_000);
+    const syncStatePath = join(syncDir, "state.json");
+    if (existsSync(syncStatePath)) writeJson(syncStatePath, { ...readJson(syncStatePath), updatedAt: oldDate.getTime() });
     for (const entry of readdirSync(syncDir)) utimesSync(join(syncDir, entry), oldDate, oldDate);
     utimesSync(syncDir, oldDate, oldDate);
     writeJson(slotPath, { ...readJson(slotPath), assignedAt: Date.now() - 40 * 60_000 });

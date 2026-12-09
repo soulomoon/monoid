@@ -1,0 +1,409 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_native"
+import "host_shim"
+import "js_json"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+// Domain 6 parity tests (Part 1):
+// - sending-flush.test.ts: flush_once runs sync and flushes `<dir>/flushed`
+// - move-sizes.test.ts: send_files_inner tight-disk pre-send handover.lacking byte subtraction
+// - cross-os-move-paths.test.ts: carried_to, import_rows_tx, import_usage_in_tx, and carry_place for Windows-origin paths
+
+fn d6_tmpdir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-d6-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn d6_cleanup(dir : String) -> Unit {
+  let _ = upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000)
+}
+
+test "parity(sending-flush): flush_once flushes directory filesystem and writes flushed marker" {
+  let dir = d6_tmpdir("flush-once")
+  let ran = match flush_once(dir) {
+    Ok(v) => v
+    Err(e) => { d6_cleanup(dir); panic("flush_once failed: " + e) }
+  }
+  if station_sys::os_name() != "win32" {
+    debug_assert(ran, "flush_once runs on POSIX")
+    debug_assert(file_size(dir + "/flushed") == 0L, "flushed marker file exists")
+    debug_assert(flush_once(dir + "/does-not-exist").is_err(), "flush_once fails on missing directory")
+  }
+  d6_cleanup(dir)
+}
+
+fn d6_setup_move_sizes_data(data : String, key : String, payload_bytes : Int) -> Unit {
+  let ws_dir = data + "/sessions/chat/c1/workspace"
+  debug_assert(station_sys::mkdir_p(ws_dir), "mkdir ws")
+  let sb = StringBuilder::new()
+  for _ in 0..<(payload_bytes / 64) {
+    sb.write_string("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  }
+  debug_assert(station_sys::write_file_atomic(ws_dir + "/big.bin", sb.to_string().to_bytes()), "write big.bin")
+  let db = match sql_db::Db::create(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let ins = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', 'cc', ?2, 'tok', 1, 1, 'ws1')",
+      [base_codec::json_str(key), base_codec::json_str(ws_dir)],
+    )?
+    Ok(())
+  })
+  debug_assert(ins.is_ok(), "insert session")
+  db.close()
+}
+
+test "parity(move-sizes): send_files asks handover.lacking first on tight disk, refuses when lacking exceeds headroom, succeeds when destination holds copy, and skips pre-check when ample" {
+  let key = "chat:c1"
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+
+  // 1) Tight disk (HEADROOM + 50 KiB) with 200 KiB file, destination lacks everything -> refused with noRoom and 0 handover.put calls.
+  let d_no = d6_tmpdir("ms-no")
+  d6_setup_move_sizes_data(d_no, key, 200 * 1024)
+  let mut no_lacking_calls = 0
+  let mut no_put_calls = 0
+  let begun_tight = base_codec::json_obj([("free", base_codec::json_num(HEADROOM + 50.0 * 1024.0))])
+  let res_no = send_files_inner(
+    d_no, "id-no", "ws1", [key], begun_tight, lang, "B", false,
+    fn(req : base_codec::Json, _body : Option[String]) -> Result[base_codec::Json, String] {
+      let m = jstr(req, "method")
+      if m == "handover.lacking" {
+        no_lacking_calls += 1
+        return Ok(base_codec::json_obj([("lacking", jget(req, "hashes"))]))
+      }
+      if m == "handover.put" { no_put_calls += 1 }
+      Ok(base_codec::json_obj([]))
+    },
+    fn(_req : base_codec::Json, _f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      no_put_calls += 1
+      Ok(base_codec::json_obj([]))
+    },
+  )
+  match res_no {
+    Err(msg) => debug_assert(msg.contains("kept free there") || msg.contains("1.0 GB"), "expected noRoom error, got: " + msg)
+    Ok(_) => panic("tight disk without copy must refuse with noRoom")
+  }
+  debug_assert(no_lacking_calls >= 1, "tight disk must ask handover.lacking before refusing")
+  debug_assert(no_put_calls == 0, "must send 0 handover.put calls when refused")
+  d6_cleanup(d_no)
+
+  // 2) Tight disk (HEADROOM + 50 KiB) with 200 KiB file, destination ALREADY has file (lacking: []) -> succeeds!
+  let d_yes = d6_tmpdir("ms-yes")
+  d6_setup_move_sizes_data(d_yes, key, 200 * 1024)
+  let mut tight_lacking_calls = 0
+  let res_yes = send_files_inner(
+    d_yes, "id-yes", "ws1", [key], begun_tight, lang, "B", false,
+    fn(req : base_codec::Json, _body : Option[String]) -> Result[base_codec::Json, String] {
+      if jstr(req, "method") == "handover.lacking" {
+        tight_lacking_calls += 1
+        return Ok(base_codec::json_obj([("lacking", base_codec::json_arr([]))]))
+      }
+      Ok(base_codec::json_obj([]))
+    },
+    fn(_req : base_codec::Json, _f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      Ok(base_codec::json_obj([]))
+    },
+  )
+  match res_yes {
+    Ok(h) => debug_assert(h.length() == 64, "tight disk with destination copy succeeds with index hash")
+    Err(e) => { d6_cleanup(d_yes); panic("tight disk with destination copy must succeed, got: " + e) }
+  }
+  d6_cleanup(d_yes)
+
+  // 3) Ample disk (HEADROOM + 1 GiB) -> skips pre-send handover.lacking pass (ample_lacking_calls < tight_lacking_calls).
+  let d_ample = d6_tmpdir("ms-ample")
+  d6_setup_move_sizes_data(d_ample, key, 200 * 1024)
+  let mut ample_lacking_calls = 0
+  let begun_ample = base_codec::json_obj([("free", base_codec::json_num(HEADROOM + 1073741824.0))])
+  let res_ample = send_files_inner(
+    d_ample, "id-ample", "ws1", [key], begun_ample, lang, "B", false,
+    fn(req : base_codec::Json, _body : Option[String]) -> Result[base_codec::Json, String] {
+      if jstr(req, "method") == "handover.lacking" {
+        ample_lacking_calls += 1
+        return Ok(base_codec::json_obj([("lacking", base_codec::json_arr([]))]))
+      }
+      Ok(base_codec::json_obj([]))
+    },
+    fn(_req : base_codec::Json, _f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      Ok(base_codec::json_obj([]))
+    },
+  )
+  debug_assert(res_ample.is_ok(), "ample disk succeeds")
+  debug_assert(ample_lacking_calls > 0 && tight_lacking_calls > ample_lacking_calls, "tight disk asks lacking more times than ample: tight=" + tight_lacking_calls.to_string() + " ample=" + ample_lacking_calls.to_string())
+  d6_cleanup(d_ample)
+
+  // 4) Tight disk with pack: "zstd" shares the exact same handover.lacking subtraction path (no bypass).
+  let d_pack = d6_tmpdir("ms-pack-tight")
+  d6_setup_move_sizes_data(d_pack, key, 200 * 1024)
+  let mut pack_lacking_calls = 0
+  let begun_pack_tight = base_codec::json_obj([
+    ("free", base_codec::json_num(HEADROOM + 50.0 * 1024.0)),
+    ("pack", base_codec::json_str("zstd")),
+  ])
+  let res_pack_no = send_files_inner(
+    d_pack, "id-pack-no", "ws1", [key], begun_pack_tight, lang, "B", false,
+    fn(req : base_codec::Json, _body : Option[String]) -> Result[base_codec::Json, String] {
+      if jstr(req, "method") == "handover.lacking" {
+        pack_lacking_calls += 1
+        return Ok(base_codec::json_obj([("lacking", jget(req, "hashes"))]))
+      }
+      Ok(base_codec::json_obj([]))
+    },
+    fn(_req : base_codec::Json, _f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      Ok(base_codec::json_obj([]))
+    },
+  )
+  debug_assert(res_pack_no.is_err() && pack_lacking_calls >= 1, "pack:zstd tight disk asks lacking and refuses noRoom")
+  let res_pack_yes = send_files_inner(
+    d_pack, "id-pack-yes", "ws1", [key], begun_pack_tight, lang, "B", false,
+    fn(req : base_codec::Json, _body : Option[String]) -> Result[base_codec::Json, String] {
+      if jstr(req, "method") == "handover.lacking" {
+        return Ok(base_codec::json_obj([("lacking", base_codec::json_arr([]))]))
+      }
+      Ok(base_codec::json_obj([]))
+    },
+    fn(_req : base_codec::Json, _f : station_sys::ReadOnlyFile) -> Result[base_codec::Json, String] {
+      Ok(base_codec::json_obj([]))
+    },
+  )
+  debug_assert(res_pack_yes.is_ok(), "pack:zstd tight disk succeeds when destination already holds copy")
+  d6_cleanup(d_pack)
+}
+
+test "parity(cross-os-move-paths): carried_to, import_rows_tx, import_usage_in_tx, and carry_place rewrite Windows source paths" {
+  let base = d6_tmpdir("cross-os")
+  let data_dir = base + "/data"
+  let from_dir = base + "/from"
+  debug_assert(station_sys::mkdir_p(data_dir), "mkdir data")
+  debug_assert(station_sys::mkdir_p(from_dir), "mkdir from")
+  let win_data = "C:\\Users\\alice\\.stillfail"
+
+  // 1) carried_to remaps Windows Claude transcript path without keeping C--old-ws.
+  let ok_carried = with_files(data_dir, fn(files : builders_replica::Files) -> Result[Unit, String] {
+    let room = data_dir + "/sessions/chat/c1/workspace"
+    let claude_win = win_data + "\\transcripts\\claude\\C--old-ws\\sess.jsonl"
+    let remapped = builders_replica::carried_to(files, claude_win, win_data, data_dir, Some(room))
+    debug_assert(remapped.starts_with(data_dir + "/transcripts/claude"), "remapped starts with local transcripts/claude: " + remapped)
+    debug_assert(remapped.ends_with("sess.jsonl"), "remapped ends with sess.jsonl: " + remapped)
+    debug_assert(!remapped.contains("C--old-ws"), "remapped drops C--old-ws: " + remapped)
+    Ok(())
+  })
+  debug_assert(ok_carried.is_ok(), "carried_to check")
+
+  // 2) import_rows_tx and import_usage_in_tx rewrite Windows paths in SQLite.
+  let db = match sql_db::Db::create(data_dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let s0 = station_store::HandoverImportState::new(
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    win_data,
+    data_dir,
+    "coming:ws1",
+    here_station=Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+  )
+  let now = 1700000000000L
+  let t_row : Map[String, base_codec::Json] = Map::new()
+  t_row.set("id", base_codec::json_int(1))
+  t_row.set("surface", base_codec::json_str("chat"))
+  t_row.set("channel", base_codec::json_str("CHAT"))
+  t_row.set("thread_ts", base_codec::json_str("1700.001"))
+  t_row.set("title", base_codec::json_str("cross-os"))
+  t_row.set("created_by", base_codec::json_str("a@x"))
+  t_row.set("created_at", sql_db::int64_to_json(now))
+  let (_, s1) = match station_store::import_rows_tx(db, s0, "threads", [t_row]) { Ok(v) => v; Err(e) => panic(e.message) }
+
+  let sess_row : Map[String, base_codec::Json] = Map::new()
+  sess_row.set("key", base_codec::json_str("chat:c-win"))
+  sess_row.set("connect", base_codec::json_str("chat"))
+  sess_row.set("scope", base_codec::json_str("all"))
+  sess_row.set("runtime", base_codec::json_str("agy"))
+  sess_row.set("profile", base_codec::json_str("p1"))
+  sess_row.set("workspace", base_codec::json_str(win_data + "\\sessions\\chat\\c-win\\workspace"))
+  sess_row.set("cwd", base_codec::json_str(win_data + "\\sessions\\chat\\c-win\\workspace\\sub"))
+  sess_row.set("token", base_codec::json_str("tok-win"))
+  sess_row.set("running", base_codec::json_int(0))
+  sess_row.set("created_at", sql_db::int64_to_json(now))
+  sess_row.set("last_active_at", sql_db::int64_to_json(now))
+  sess_row.set("ws", base_codec::json_str("ws1"))
+  let (_, s2) = match station_store::import_rows_tx(db, s1, "sessions", [sess_row]) { Ok(v) => v; Err(e) => panic(e.message) }
+
+  let ts_row : Map[String, base_codec::Json] = Map::new()
+  ts_row.set("thread", base_codec::json_int(1))
+  ts_row.set("session", base_codec::json_str("chat:c-win"))
+  ts_row.set("connect", base_codec::json_str("chat"))
+  ts_row.set("joined_at", sql_db::int64_to_json(now))
+  let (_, s3) = match station_store::import_rows_tx(db, s2, "thread_sessions", [ts_row]) { Ok(v) => v; Err(e) => panic(e.message) }
+
+  let att_json = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_obj([
+      ("name", base_codec::json_str("a.png")),
+      ("path", base_codec::json_str(win_data + "\\sessions\\chat\\c-win\\workspace\\uploads\\a.png")),
+      ("size", base_codec::json_int(12)),
+    ]),
+  ]))
+  let e_row : Map[String, base_codec::Json] = Map::new()
+  e_row.set("id", base_codec::json_int(1))
+  e_row.set("thread", base_codec::json_int(1))
+  e_row.set("n", base_codec::json_int(1))
+  e_row.set("ts", base_codec::json_str("1700.002"))
+  e_row.set("kind", base_codec::json_str("message"))
+  e_row.set("author_kind", base_codec::json_str("person"))
+  e_row.set("author", base_codec::json_str("a@x"))
+  e_row.set("text", base_codec::json_str("shot"))
+  e_row.set("attachments", base_codec::json_str(att_json))
+  e_row.set("at", sql_db::int64_to_json(now))
+  let (_, s4) = match station_store::import_rows_tx(db, s3, "entries", [e_row]) { Ok(v) => v; Err(e) => panic(e.message) }
+
+  let uf1 : Map[String, base_codec::Json] = Map::new()
+  uf1.set("path", base_codec::json_str(win_data + "\\transcripts\\agy\\conv-1.jsonl"))
+  uf1.set("session", base_codec::json_str("chat:c-win"))
+  uf1.set("offset", base_codec::json_int(100))
+  let (_, s5) = match station_store::import_rows_tx(db, s4, "usage_files", [uf1]) { Ok(v) => v; Err(e) => panic(e.message) }
+
+  // Verify rewritten session workspace/cwd, entry attachments, and usage_files.
+  let got_s = match db.first("SELECT workspace, cwd FROM sessions WHERE key = 'chat:c-win'", []) { Ok(Some(r)) => r; _ => panic("missing session") }
+  debug_assert(match sql_db::row_val(got_s, "workspace") { Str(v) => v == data_dir + "/sessions/chat/c-win/workspace"; _ => false }, "workspace rewritten")
+  debug_assert(match sql_db::row_val(got_s, "cwd") { Str(v) => v == data_dir + "/sessions/chat/c-win/workspace/sub"; _ => false }, "cwd rewritten")
+
+  let got_e = match db.first("SELECT attachments FROM entries WHERE n = 1", []) { Ok(Some(r)) => r; _ => panic("missing entry") }
+  let raw_att = match sql_db::row_val(got_e, "attachments") { Str(v) => v; _ => "" }
+  let parsed_att = match base_codec::json_parse(raw_att) { Ok(Arr(xs)) => xs; _ => panic("bad attachments") }
+  debug_assert(jstr(parsed_att[0], "path") == data_dir + "/sessions/chat/c-win/workspace/uploads/a.png", "attachment path rewritten")
+
+  let got_uf1 = match db.first("SELECT path FROM usage_files WHERE session = 'chat:c-win'", []) { Ok(Some(r)) => r; _ => panic("missing uf1") }
+  debug_assert(match sql_db::row_val(got_uf1, "path") { Str(v) => v == data_dir + "/transcripts/agy/conv-1.jsonl"; _ => false }, "usage_files path rewritten")
+
+  // Also test import_usage_in_tx rewriting a second Windows usage_files row.
+  let uf2 : Map[String, base_codec::Json] = Map::new()
+  uf2.set("path", base_codec::json_str(win_data + "\\transcripts\\agy\\conv-2.jsonl"))
+  uf2.set("session", base_codec::json_str("chat:c-win"))
+  uf2.set("offset", base_codec::json_int(200))
+  let usage_res = db.tx_err(fn(t : sql_db::Db) -> Result[station_store::HandoverImportState, String] {
+    import_usage_in_tx(t, s5, "chat:c-win", fn(accept : (UsagePage) -> Result[Unit, String]) -> Result[Unit, String] {
+      accept(UsagePage::{ table: "usage_files", rows: [uf2] })
+    })
+  }, fn(e : sql_db::SqlError) -> String { e.message })
+  debug_assert(usage_res.is_ok(), "import_usage_in_tx succeeded")
+  let got_uf2 = match db.first("SELECT path FROM usage_files WHERE path = ?1", [base_codec::json_str(data_dir + "/transcripts/agy/conv-2.jsonl")]) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  debug_assert(got_uf2.is_some(), "import_usage_in_tx rewrote conv-2.jsonl path")
+  db.close()
+
+  // 3) builders_replica::carry_place places Windows-origin carry files onto local dataDir.
+  let ws_body = "hello from windows"
+  let ws_hash = crypto::sha256_hex(ws_body.to_bytes())
+  debug_assert(station_sys::write_file_atomic(from_dir + "/" + ws_hash, ws_body.to_bytes()), "write ws blob")
+  let tr_body = "{\"type\":\"start\"}\n"
+  let tr_hash = crypto::sha256_hex(tr_body.to_bytes())
+  debug_assert(station_sys::write_file_atomic(from_dir + "/" + tr_hash, tr_body.to_bytes()), "write tr blob")
+
+  let line1 = base_codec::json_stringify(base_codec::json_obj([
+    ("path", base_codec::json_str(win_data + "\\sessions\\chat\\c-win\\workspace\\notes.txt")),
+    ("hash", base_codec::json_str(ws_hash)),
+    ("size", base_codec::json_int(ws_body.to_bytes().length())),
+    ("mode", base_codec::json_int(420)),
+    ("mtimeMs", sql_db::int64_to_json(now)),
+  ]))
+  let line2 = base_codec::json_stringify(base_codec::json_obj([
+    ("path", base_codec::json_str(win_data + "\\transcripts\\agy\\conv-win.jsonl")),
+    ("hash", base_codec::json_str(tr_hash)),
+    ("size", base_codec::json_int(tr_body.to_bytes().length())),
+    ("mode", base_codec::json_int(420)),
+    ("mtimeMs", sql_db::int64_to_json(now)),
+  ]))
+  debug_assert(station_sys::write_file_atomic(from_dir + "/list.jsonl", (line1 + "\n" + line2 + "\n").to_bytes()), "write list.jsonl")
+
+  let index_path = from_dir + "/index.json"
+  let total_bytes = ws_body.to_bytes().length() + tr_body.to_bytes().length()
+  let index_json = base_codec::json_stringify(base_codec::json_obj([
+    ("v", base_codec::json_int(2)),
+    ("dataDir", base_codec::json_str(win_data)),
+    ("sessions", base_codec::json_arr([
+      base_codec::json_obj([
+        ("key", base_codec::json_str("chat:c-win")),
+        ("workspace", base_codec::json_str(win_data + "\\sessions\\chat\\c-win\\workspace")),
+        ("room", base_codec::json_str(win_data + "\\sessions\\chat\\c-win")),
+        ("list", base_codec::json_str("list.jsonl")),
+        ("files", base_codec::json_int(2)),
+        ("bytes", base_codec::json_int(total_bytes)),
+        ("at", base_codec::json_str("")),
+      ]),
+    ])),
+    ("gits", base_codec::json_arr([])),
+    ("skipped", base_codec::json_arr([])),
+    ("jobs", base_codec::json_arr([])),
+    ("bundles", base_codec::json_obj([])),
+    ("files", base_codec::json_int(2)),
+    ("bytes", base_codec::json_int(total_bytes)),
+    ("agent", base_codec::json_null()),
+  ]))
+  debug_assert(station_sys::write_file_atomic(index_path, index_json.to_bytes()), "write index.json")
+
+  let room_here = data_dir + "/sessions/chat/c-win"
+  let ws_here = room_here + "/workspace"
+  let tr_here = data_dir + "/transcripts/agy/conv-win.jsonl"
+  let allowed_rooms : Map[String, String] = Map::new()
+  allowed_rooms.set("chat:c-win", room_here)
+  let allowed_ws : Map[String, String] = Map::new()
+  allowed_ws.set("chat:c-win", ws_here)
+
+  let placed_res = with_files(data_dir, fn(files : builders_replica::Files) -> Result[base_codec::Json, String] {
+    let p = builders_replica::carry_place(
+      files, data_dir, index_path, from_dir, None, None, None, true,
+      allowed_rooms=Some(allowed_rooms),
+      allowed_workspaces=Some(allowed_ws),
+      allowed_transcripts=Some([tr_here]),
+    )?
+    Ok(jv(p))
+  })
+  let placed = match placed_res { Ok(v) => v; Err(e) => panic("carry_place failed: " + e) }
+  debug_assert(match base_codec::json_get(placed, "placed") { Some(Num(n, _)) => n.to_int() == 2; _ => false }, "expected 2 placed files")
+  debug_assert(match base_codec::json_get(placed, "missing") { Some(Num(n, _)) => n.to_int() == 0; _ => false }, "expected 0 missing files")
+  match station_sys::read_file_strict(ws_here + "/notes.txt") {
+    Ok(b) => debug_assert(b.to_string() == ws_body, "notes.txt content")
+    Err(_) => { d6_cleanup(base); panic("notes.txt missing") }
+  }
+  match station_sys::read_file_strict(tr_here) {
+    Ok(b) => debug_assert(b.to_string() == tr_body, "conv-win.jsonl content")
+    Err(_) => { d6_cleanup(base); panic("conv-win.jsonl missing") }
+  }
+  d6_cleanup(base)
+}
+
+test "parity(move-kept): shared_save writes atomically and fails immediately without retry on non-transient rename error" {
+  let base = d6_tmpdir("shared-save")
+  let ok_dir = base + "/ok"
+  let ok_waits : Array[Int] = []
+  debug_assert(shared_save_with(ok_dir, ["share-a", "share-b"], fn(ms : Int) -> Unit { ok_waits.push(ms) }).is_ok(), "shared_save succeeds")
+  debug_assert(ok_waits.length() == 0, "0 waits on happy path")
+  match station_sys::read_file_strict(ok_dir + "/move/accounts-shared.json") {
+    Ok(b) => debug_assert(b.to_string() == "[\"share-a\",\"share-b\"]", "saved JSON matches: " + b.to_string())
+    Err(_) => { d6_cleanup(base); panic("accounts-shared.json missing") }
+  }
+  debug_assert(file_size(ok_dir + "/move/accounts-shared.json.tmp") == -1L, "no leftover tmp after success")
+
+  // Target path is a non-empty directory -> upkeep_rename_status returns non-transient -1 (EISDIR/ENOTEMPTY),
+  // must fail immediately with 0 retries/waits and clean up .tmp.
+  let bad_dir = base + "/bad"
+  debug_assert(station_sys::mkdir_p(bad_dir + "/move/accounts-shared.json/blocker"), "mkdir blocking dir")
+  let bad_waits : Array[Int] = []
+  let bad_res = shared_save_with(bad_dir, ["share-c"], fn(ms : Int) -> Unit { bad_waits.push(ms) })
+  debug_assert(bad_res.is_err(), "shared_save fails when target is a directory")
+  debug_assert(bad_waits.length() == 0, "non-transient rename error must trigger 0 retries, got " + bad_waits.length().to_string())
+  debug_assert(file_size(bad_dir + "/move/accounts-shared.json.tmp") == -1L, "tmp cleaned on non-transient failure")
+  d6_cleanup(base)
+}

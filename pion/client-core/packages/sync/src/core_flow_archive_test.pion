@@ -1,0 +1,261 @@
+// Restore confirmation and delayed shared-list reads, through the public archive call.
+import "base_codec"
+import "effect"
+import "sql"
+import "wire"
+
+fn flow_archive(core : ClientCore, id : Int, station : String, archived : Bool) -> Unit {
+  let params = "{\"station\":\"" + station + "\",\"session\":\"k1\",\"thread\":7,\"archived\":" + archived.to_string() + "}"
+  ch_start(core, id, "chat.archive", params)
+}
+
+fn flow_answer_restore_read(station : ChStation, path : String, index : Int, body : String) -> Unit {
+  let mut see = 0
+  for i in 0..<station.asked.length() {
+    let (m, p, _, reply) = station.asked[i]
+    if m == "GET" && p == path {
+      if see == index {
+        station.answered[i] = true
+        reply(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: body.to_bytes() }))
+        return
+      }
+      see += 1
+    }
+  }
+  panic("the restore read was not sent")
+}
+
+test "core-flows: an old restore read cannot settle a newer check after a completed check" {
+  let rt = effect::Runtime::new()
+  let (core, _, station, address) = b6e1a_cc_rig(rt, "restore-order")
+  let path = "/chats?shared=1&session=k1&thread=7"
+  flow_archive(core, 1, address, true)
+  let _ = rt.run_ready()
+  station.answer("POST", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_none(), "archive hides the row")
+  flow_archive(core, 2, address, false)
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some(), "undo shows the row before the reply")
+  let _ = rt.run_ready()
+  station.answer("DELETE", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  core.check_restores(address)
+  let _ = rt.run_ready()
+  flow_answer_restore_read(station, path, 1, #|{"rows":[{"id":"k1"}],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+  core.check_restores(address)
+  let _ = rt.run_ready()
+  flow_answer_restore_read(station, path, 0, #|{"rows":[],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some(), "the old empty reply cannot delete the restored row")
+  flow_answer_restore_read(station, path, 2, #|{"rows":[{"id":"k1"}],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+}
+
+test "core-flows: the confirmed restore is checked again by a core opened from the same database" {
+  let rt = effect::Runtime::new()
+  let (core, sim, station, address) = b6e1a_cc_rig(rt, "restore-restart")
+  let path = "/chats?shared=1&session=k1&thread=7"
+  flow_archive(core, 1, address, true)
+  let _ = rt.run_ready()
+  station.answer("POST", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  flow_archive(core, 2, address, false)
+  let _ = rt.run_ready()
+  station.answer("DELETE", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  flow_answer_restore_read(station, path, 0, #|{"rows":[{"id":"k1"}],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+
+  let db = match sql::Sql::open(sim.sh, "restore-restart") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic(e.to_string())
+  }
+  let next_rt = effect::Runtime::new()
+  let next_station = ChStation::new()
+  let next_core = ClientCore::new(CH_WS, address, next_rt, db, next_station.transport(), fn() -> Unit {})
+  next_core.set_viewer("a@example.com", sub="s1", role="owner")
+  next_core.set_online(true)
+  next_core.note_station_link(address, ConnectionState::Connected)
+  let _ = next_rt.run_ready()
+  ch_must(next_station.count("GET", path) == 1, "reconnect checks the confirmed restore from disk")
+  ch_must(next_station.count("DELETE", "/threads/7/archive") == 0, "a confirmed restore is never sent again")
+  next_station.answer("GET", path, 200, #|{"rows":[],"scope":["k1"]}
+  )
+  let _ = next_rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(next_core, CH_WS, "k1").is_none(), "the confirmed absence removes the stale row")
+}
+
+test "core-flows: a failed scoped restore read retries and removes a chat archived elsewhere" {
+  let rt = effect::Runtime::new()
+  let (core, _, station, address) = b6e1a_cc_rig(rt, "restore-retry")
+  let path = "/chats?shared=1&session=k1&thread=7"
+  flow_archive(core, 1, address, true)
+  let _ = rt.run_ready()
+  station.answer("POST", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  flow_archive(core, 2, address, false)
+  let _ = rt.run_ready()
+  station.answer("DELETE", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  station.answer("GET", path, 500, "{}")
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some(), "a failed verification keeps the restored row visible")
+  rt.advance(read_retry_ms() - 1)
+  ch_must(station.count("GET", path) == 1, "no restore verification retry before the backoff")
+  rt.advance(1)
+  let _ = rt.run_ready()
+  ch_must(station.count("GET", path) == 2, "failed restore verification gets a scoped retry")
+  station.answer("GET", path, 200, #|{"rows":[],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_none(), "reconciliation removes the chat archived elsewhere")
+}
+
+test "core-flows: an unsent pending chat is archived locally and an in-flight one waits for its station" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let at = ch_st("st1")
+  let first = ch_s(ch_ok(core, 11, "chat.create", "{\"station\":\"" + at + "\",\"runtime\":\"claude\",\"model\":\"claude-opus-5-5\"}"), "key")
+  let _ = rt.run_ready()
+  let lose = "{\"station\":\"" + at + "\",\"session\":\"" + first + "\""
+  let (making, _) = ch_refused(core, 12, "chat.archive", lose + ",\"archived\":true}")
+  ch_must(making == "bad_params" || making == "invalid_params", "a chat whose creation is held refuses archive")
+  let _ = ch_ok(core, 13, "chat.send", lose + ",\"text\":\"a message\"}")
+  station.answer("POST", "/sessions", 404, "{}")
+  let _ = rt.run_ready()
+  let chats = "{\"topic\":\"chats\",\"scope\":\"" + CH_WS + "\"}"
+  ch_must(base_codec::json_stringify(ch_topic(core, 14, chats)).contains(first), "failed creation still shows its pending row")
+  ch_start(core, 15, "chat.archive", lose + ",\"archived\":true}")
+  let _ = rt.run_ready()
+  ch_must(!base_codec::json_stringify(ch_topic(core, 16, chats)).contains(first) &&
+    station.count("POST", "/sessions/" + encode_uri_component(first) + "/archive") == 0, "discarded pending archive only removes the local row")
+  let (gone, _) = ch_refused(core, 17, "chat.archive", lose + ",\"archived\":false}")
+  ch_must(gone == "bad_params" || gone == "invalid_params", "a discarded pending chat cannot be restored")
+}
+
+fn flow_shared_event(id : String, thread : Int, title : String) -> wire::Event {
+  wire::Event::{ id: None, name: "chat-shared", data: "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + thread.to_string() + ",\"title\":\"" + title + "\",\"lastActiveAt\":9000,\"agents\":[{\"key\":\"" + id + "\",\"runtime\":\"claude\"}],\"said\":null}" }
+}
+
+test "core-flows: an unrelated shared row preserves the guard when the original archive removal arrives late" {
+  let rt = effect::Runtime::new()
+  let (core, _, station, address) = b6e1a_cc_rig(rt, "restore-shared-guard")
+  let path = "/chats?shared=1&session=k1&thread=7"
+  flow_archive(core, 1, address, true)
+  let _ = rt.run_ready()
+  station.answer("POST", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  flow_archive(core, 2, address, false)
+  let _ = rt.run_ready()
+  station.answer("DELETE", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  station.answer("GET", path, 200, #|{"rows":[{"id":"k1"}],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([flow_shared_event("k2", 8, "Other changed")])
+  let _ = rt.run_ready()
+  ch_must(station.count("GET", path) == 1, "another shared row never retires or rereads the guard")
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: None, name: "chat-shared-removed", data: "{\"id\":\"k1\"}" }])
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some() && station.count("GET", path) == 2, "late removal keeps the restored row while the scope is checked")
+  let _ = core.events.apply_sse_batch([flow_shared_event("k1", 7, "Restored")])
+  let _ = rt.run_ready()
+  flow_answer_restore_read(station, path, 1, #|{"rows":[],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some() && station.count("GET", path) == 3, "a newer shared row supersedes the held remove check")
+  flow_answer_restore_read(station, path, 2, #|{"rows":[{"id":"k1"}],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some(), "the final station confirmation keeps the row")
+}
+
+test "core-flows: a chat-changed event rechecks a restore the station coalesced with a new archive" {
+  let rt = effect::Runtime::new()
+  let (core, _, station, address) = b6e1a_cc_rig(rt, "restore-coalesced")
+  let path = "/chats?shared=1&session=k1&thread=7"
+  flow_archive(core, 1, address, true)
+  let _ = rt.run_ready()
+  station.answer("POST", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: None, name: "chat-shared-removed", data: "{\"id\":\"k1\"}" }])
+  flow_archive(core, 2, address, false)
+  let _ = rt.run_ready()
+  station.answer("DELETE", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some(), "the restore shows through while the shared list is still behind")
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: None, name: "chat-changed", data: "{\"thread\":7}" }])
+  let _ = rt.run_ready()
+  ch_must(station.count("GET", path) == 2, "chat-changed triggers a fresh verification without a shared removal")
+  flow_answer_restore_read(station, path, 1, #|{"rows":[],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_none(), "the latest station confirmation removes the independently archived chat")
+}
+
+test "core-flows: a refused undo rolls back and can be tried from either archive route" {
+  for threaded in [true, false] {
+    let rt = effect::Runtime::new()
+    let (core, _, station, address) = b6e1a_cc_rig(rt, "restore-refusal")
+    let session = if threaded { "k1" } else { "session-only" }
+    let route = if threaded { "/threads/7/archive" } else { "/sessions/session-only/archive" }
+    let scope_path = if threaded { "/chats?shared=1&session=k1&thread=7" } else { "/chats?shared=1&session=session-only" }
+    if !threaded {
+      sc_put_chat(core, address, session, 1.0, session, #|{"id":"session-only","session":"session-only","thread":null,"title":"Example","agents":[{"key":"session-only","runtime":"claude"}],"lastActiveAt":9000}
+      )
+    }
+    let params = "{\"station\":\"" + address + "\",\"session\":\"" + session + "\"" + (if threaded { ",\"thread\":7" } else { "" }) + ",\"archived\":"
+    ch_start(core, 1, "chat.archive", params + "true}")
+    let _ = rt.run_ready()
+    station.answer("POST", route, 200, "{}")
+    let _ = rt.run_ready()
+    let none = wire::Event::{ id: None, name: "chat-shared-removed", data: "{\"id\":\"" + session + "\"}" }
+    let _ = core.events.apply_sse_batch([none])
+    ch_must(b6e1a_cc_chats_row(core, CH_WS, session).is_none(), "the shared removal makes the archive visible")
+    ch_start(core, 2, "chat.archive", params + "false}")
+    ch_must(b6e1a_cc_chats_row(core, CH_WS, session).is_some(), "undo brings back the row while the request is held")
+    let _ = rt.run_ready()
+    station.answer("DELETE", route, 409, "{\"error\":\"refused\"}")
+    let _ = rt.run_ready()
+    ch_must(b6e1a_cc_chats_row(core, CH_WS, session).is_none(), "a refused undo rolls the row back")
+    ch_start(core, 3, "chat.archive", params + "false}")
+    ch_must(b6e1a_cc_chats_row(core, CH_WS, session).is_some(), "retry still has the saved row after refusal")
+    let _ = rt.run_ready()
+    station.answer("DELETE", route, 200, "{}")
+    let _ = rt.run_ready()
+    station.answer("GET", scope_path, 200, "{\"rows\":[{\"id\":\"" + session + "\"}],\"scope\":[\"" + session + "\"]}")
+    let _ = rt.run_ready()
+    ch_must(b6e1a_cc_chats_row(core, CH_WS, session).is_some(), "the station confirms the retry and the row stays")
+  }
+}
+
+test "core-flows: a shared removal and an unrelated update settle only the rearchived chat" {
+  let rt = effect::Runtime::new()
+  let (core, _, station, address) = b6e1a_cc_rig(rt, "restore-shared-burst")
+  let path = "/chats?shared=1&session=k1&thread=7"
+  flow_archive(core, 1, address, true)
+  let _ = rt.run_ready()
+  station.answer("POST", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  flow_archive(core, 2, address, false)
+  let _ = rt.run_ready()
+  station.answer("DELETE", "/threads/7/archive", 200, "{}")
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_some(), "the restore shows until the station checks it")
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: None, name: "chat-shared-removed", data: "{\"id\":\"k1\"}" },
+    flow_shared_event("k2", 8, "Only this row changed"),
+  ])
+  let _ = rt.run_ready()
+  flow_answer_restore_read(station, path, 1, #|{"rows":[],"scope":["k1"]}
+  )
+  let _ = rt.run_ready()
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k1").is_none(), "only the scoped absence retires the restored row")
+  ch_must(b6e1a_cc_chats_row(core, CH_WS, "k2").is_some(), "the unrelated shared row remains")
+}

@@ -5,11 +5,14 @@
 // decisions and ends are told in the chat; the owner's devices hear of the grants (`adb-grants`), and their phone lends
 // itself to the station while one is live.
 import type { DatabaseSync } from "node:sqlite";
+import type { Clock } from "effect";
 import type { CardOutcomeSaver } from "../store/card-outbox.ts";
 import { UNDECIDED, threadAddress } from "../agents/instructions.ts";
+import { Fibers } from "../ops/fibers.ts";
 import { stationLang, tr } from "../ops/i18n.ts";
 import { CARD_OCCUPIED, cardPlace, postCard } from "../sessions/card-place.ts";
 import { starterOf } from "../sessions/starter.ts";
+import type { PartCards } from "../sessions/system-cards.ts";
 import { STILLFAIL_SURFACE, type SessionThread } from "../store/store.ts";
 
 /// How long a grant lasts (2026-11-10: a device's timeouts, idle or fixed, as a vault's): `hour` fixed an hour, `idle`
@@ -28,6 +31,14 @@ const SCOPE_KEY: Record<Scope, string> = { hour: "scopeHour", idle: "scopeIdle",
 const scopeWords = (s: Scope) => word(SCOPE_KEY[s], `${SCOPE_KEY[s]}Detail`);
 /// Why a grant ended, in the station's language (`station.adb.ended.*`).
 const endedWhy = (why: "archived" | "expired" | "idle" | "revoked" | "released"): string => tr(stationLang(), `station.adb.ended.${why}`);
+/// Why a request nobody decided within a day was let go (a rig's request's words, the same).
+const unattended = (): string => tr(stationLang(), "station.rig.ended.unattended");
+/// A request no one decided is let go after a day, as a rig's and a vault's.
+const PENDING_SECS = 86400;
+/// How many requests past their day are let go a step (one read of `adb_requests_by_status_at` each).
+const DUE_PAGE = 64;
+/// A sweep one of whose requests could not be let go (its card's outcome not saved) is tried again after this.
+const DUE_RETRY_MS = 60_000;
 /// Whether `s` is a scope.
 export const isScope = (s: unknown): s is Scope => SCOPES.includes(s as Scope);
 
@@ -73,6 +84,7 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS adb_requests (
 );
 CREATE INDEX IF NOT EXISTS adb_requests_by_owner ON adb_requests (owner, status);
 CREATE INDEX IF NOT EXISTS adb_requests_by_session ON adb_requests (session, status);
+CREATE INDEX IF NOT EXISTS adb_requests_by_status_at ON adb_requests (status, json_extract(body, '$.at'));
 -- (each owner's 默认最长授权 of before, read no longer: kept, as the schema only goes forward)
 CREATE TABLE IF NOT EXISTS adb_lasts (
   owner TEXT PRIMARY KEY,
@@ -120,6 +132,10 @@ export type GrantsDeps = {
     notify(session: string, text: string): void;
     /// The email a platform said of a session's starter (hub.ts `memberEmailOf`, sessions/starter.ts).
     memberEmailOf?(session: string): string | null;
+    /// The hub's clock: a pending request's day is waited on it (none: let go only as it is read).
+    clock?: Clock.Clock;
+    /// Told which phone cards still wait on a request here (sessions/system-cards.ts).
+    systemCards?: PartCards;
   };
   /// The station's home workspace, for sessions from before workspace membership was recorded.
   home(): string | null;
@@ -140,6 +156,11 @@ export class PhoneGrants {
   readonly #titles = new Map<string, { session: string; title: string | null }>();
   readonly #shownBySession = new Map<string, Set<string>>();
   readonly #used = new Map<string, number>();
+  readonly #fibers: Fibers | null;
+  /// The day of the request pending longest, waited on: when it ends (ms) and how it is called off.
+  #due: { at: number; cancel: () => void } | null = null;
+  /// Letting go those past their day (each settled re-arms after, not as it goes).
+  #sweeping = false;
 
   constructor(d: GrantsDeps) {
     this.#d = d;
@@ -177,6 +198,63 @@ export class PhoneGrants {
         }
       }
     });
+    this.#fibers = d.hub.clock === undefined ? null : new Fibers("phone grants", d.hub.clock);
+    d.hub.systemCards?.holds("adb", (card) => this.get(card.request.id)?.status === "pending");
+    // (once the station has taken up what the process before left: those past their day let go quietly, then armed)
+    if (d.hub.systemCards) d.hub.systemCards.onStart(() => this.#letGo());
+    else this.#arm();
+  }
+
+  /// The day of the request pending longest waited on, so one nobody reads is let go as it ends (its card closed,
+  /// its agent told), not left waiting for ever. (Its first sweep runs after the constructor: what `told` reaches may
+  /// not be there before.)
+  #arm(retry = 0): void {
+    if (this.#fibers === null || this.#sweeping || this.#d.hub.systemCards?.started === false) return;
+    const row = this.#d.db.prepare("SELECT json_extract(body, '$.at') AS at FROM adb_requests WHERE status = 'pending' ORDER BY json_extract(body, '$.at') LIMIT 1").get() as { at: unknown } | undefined;
+    // (an `at` that is no number: let go at once, as #live does)
+    const at = row === undefined ? null : Math.max(((typeof row.at === "number" && Number.isFinite(row.at) ? row.at : 0) + PENDING_SECS) * 1000, this.#d.now() + retry);
+    if (this.#due !== null && this.#due.at === at) return;
+    this.#due?.cancel();
+    this.#due = null;
+    if (at === null) return;
+    // timer: a deadline (a pending request's 24 h)
+    const cancel = this.#fibers.after(at - this.#d.now(), () => {
+      this.#due = null;
+      this.#letGo();
+    });
+    this.#due = { at, cancel };
+  }
+
+  /// The requests past their day let go (`#live`), a page at a time; then the next day waited on.
+  #letGo(): void {
+    let failed = false;
+    this.#sweeping = true;
+    try {
+      for (;;) {
+        const rows = this.#load(
+          "SELECT body FROM adb_requests WHERE status = 'pending' AND json_extract(body, '$.at') <= ? ORDER BY json_extract(body, '$.at') LIMIT ?",
+          this.#secs() - PENDING_SECS, DUE_PAGE,
+        );
+        let gone = 0;
+        for (const r of rows) {
+          try {
+            if (!this.#live(r)) gone++;
+          } catch {
+            failed = true;
+          }
+        }
+        if (rows.length < DUE_PAGE || gone === 0) break;
+      }
+    } finally {
+      this.#sweeping = false;
+    }
+    this.#arm(failed ? DUE_RETRY_MS : 0);
+  }
+
+  /// Stops waiting on the requests' days.
+  async close(): Promise<void> {
+    this.#due = null;
+    await this.#fibers?.close();
   }
 
   #secs(): number {
@@ -250,8 +328,13 @@ export class PhoneGrants {
     return this.#load("SELECT body FROM adb_requests WHERE id = ?", id)[0] ?? null;
   }
 
-  /// A granted request whose scope ran out is ended as it is read.
+  /// A granted request whose scope ran out is ended as it is read; a pending one nobody decided within a day is let go
+  /// (refused, `unattended`) as it is read or its day ends (`#arm`).
   #live(r: PhoneRequest): boolean {
+    if (r.status === "pending" && this.#secs() - r.at >= PENDING_SECS) {
+      this.#end(r, unattended());
+      return false;
+    }
     if (r.status !== "granted") return r.status === "pending";
     if ((r.exp ?? 0) <= this.#secs() || this.#ended(r.session)) {
       this.#end(r, endedWhy((r.exp ?? 0) <= this.#secs() ? "expired" : "archived"));
@@ -305,7 +388,9 @@ export class PhoneGrants {
     const held = this.held(session).find((r) => r.owner === owner);
     if (held !== undefined) return held;
     if (reason.trim() === "") throw new Refused("say why you need the phone (reason)");
-    const pending = this.#load("SELECT body FROM adb_requests WHERE session = ? AND owner = ? AND status = 'pending' ORDER BY rowid LIMIT 1", session, owner)[0];
+    const asked = this.#load("SELECT body FROM adb_requests WHERE session = ? AND owner = ? AND status = 'pending' ORDER BY rowid LIMIT 1", session, owner)[0];
+    // (one past its day is let go here, and asked anew)
+    const pending = asked !== undefined && this.#live(asked) ? asked : undefined;
     // A still-joined original chat already proves the session has a chat. A reused request does not need to choose
     // the latest one: a reasked card goes back to its original place. Older requests may not record that place.
     const original = pending?.thread == null ? null : this.#d.hub.store.sessionThreadById(session, pending.thread);
@@ -330,6 +415,22 @@ export class PhoneGrants {
       id: this.#d.id?.() ?? `p_${this.#d.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
       session, chat: threadAddress(thread.thread.channel, thread.thread.threadTs), owner, reason: reason.trim(), at: this.#secs(), status: "pending",
     };
+    if (pending !== undefined && pending.cardTs == null && thread.thread.surface === STILLFAIL_SURFACE) {
+      // Recover a pending request whose initial card post failed before its cardTs was recorded.
+      const posted = await this.#post(session, thread, r, true, signal);
+      const current = this.get(r.id);
+      if (current === null || current.status !== "pending") {
+        if (posted !== null) this.#d.hub.store.withdrawCard(session, thread.thread.id, posted);
+        return current ?? r;
+      }
+      if (posted !== null) {
+        current.thread = thread.thread.id;
+        current.cardTs = posted;
+        this.#save(current);
+      }
+      this.#tell(current, "grant");
+      return current;
+    }
     if (pending !== undefined && reask) {
       const place = cardPlace(this.#d.hub.store, session, r.thread, r.cardTs);
       if (place === undefined) {
@@ -361,7 +462,17 @@ export class PhoneGrants {
     }
     if (pending === undefined) {
       this.#save(r);
-      const posted = await this.#post(session, thread, r);
+      this.#arm();
+      let posted: string | null;
+      try {
+        posted = await this.#post(session, thread, r);
+      } catch (error) {
+        const current = this.get(r.id);
+        if (current !== null && current.status === "pending" && current.cardTs == null) {
+          this.#d.db.prepare("DELETE FROM adb_requests WHERE id = ? AND status = 'pending'").run(r.id);
+        }
+        throw error;
+      }
       if (posted !== null) {
         r.thread = thread.thread.id;
         r.cardTs = posted;
@@ -564,7 +675,7 @@ export class PhoneGrants {
     // Last use is only needed while the grant can appear in the person's list.
     if (status === "ended" || status === "denied") delete r.lastUsedAt;
     this.#saveAndRestate(r, true);
-    if (status !== "pending" && notify) {
+    if (status !== "pending" && notify && !this.#d.hub.systemCards?.quiet) {
       try {
         this.#d.hub.notify(r.session, said(r));
       } catch {
@@ -576,6 +687,7 @@ export class PhoneGrants {
       this.#forgetTitle(r.id);
       this.#used.delete(r.id);
     }
+    this.#arm();
   }
 }
 

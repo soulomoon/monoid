@@ -44,6 +44,8 @@ export type Addon = {
     dht?: boolean;
     relayOnly?: boolean;
     relayToken?: string;
+    backupKeepAliveMs?: number;
+    backupIdleMs?: number;
   }): Promise<NEndpoint>;
 };
 
@@ -72,6 +74,8 @@ export function addonIroh(addon: Addon): Iroh {
         ...(o.dht === false ? { dht: false } : {}),
         relayOnly: o.relayOnly,
         ...(o.relayToken ? { relayToken: o.relayToken } : {}),
+        ...(o.backupKeepAliveMs !== undefined ? { backupKeepAliveMs: o.backupKeepAliveMs } : {}),
+        ...(o.backupIdleMs !== undefined ? { backupIdleMs: o.backupIdleMs } : {}),
       }) as Promise<BoundEndpoint>,
     (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
     // (its `insertRelay` gives the relays a relay token as it comes: `Mesh.relayToken`; with no `setDisabledRelays`

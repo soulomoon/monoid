@@ -8,6 +8,7 @@
 // given again and dropped as seen.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as pqSign, verify as pqVerify, type KeyObject } from "node:crypto";
 import { close as closeFd, existsSync, readFileSync } from "node:fs";
+import { stationWakeHandle } from "./wake-handle.ts";
 import { isIP, Socket as NetSocket } from "node:net";
 import type { Duplex } from "node:stream";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
@@ -341,6 +342,7 @@ export type HubClientOptions = {
   pqKey?: HubPqKey;
   /// Where the cursor is kept (null: in memory only, as in tests).
   cursorPath: string | null;
+  wakeHandleFile?: string;
   dial?: HubDial;
   /// `f` once, `ms` from now; gives what calls it off (wall.after; a test's clock).
   after?: (ms: number, f: () => void) => () => void;
@@ -578,7 +580,7 @@ export class HubClient {
     if (this.#helloSent || this.#socket === null) return;
     this.#helloSent = true;
     const sock = this.#socket;
-    const finish = (token: string | undefined, tokenWorkspaces: ReadonlySet<string> | null) => {
+    const send = (token: string | undefined, tokenWorkspaces: ReadonlySet<string> | null, handle?: string) => {
       if (this.#stopped || this.#socket !== sock) return;
       const latest = this.#opts.workspaces();
       const sendWs = tokenWorkspaces ? latest.filter((w) => tokenWorkspaces.has(w)) : latest;
@@ -590,7 +592,13 @@ export class HubClient {
         publicKey: this.#pqKey.publicKey,
         signature: this.#pqKey.sign(msg),
         ...(token ? { token } : {}),
+        ...(handle ? { wake: { handle } } : {}),
       });
+    };
+    const finish = (token: string | undefined, tokenWorkspaces: ReadonlySet<string> | null) => {
+      const handle = stationWakeHandle(this.#opts.wakeHandleFile, this.mode === "serverless");
+      if (handle instanceof Promise) void handle.then((value) => send(token, tokenWorkspaces, value));
+      else send(token, tokenWorkspaces, handle);
     };
     if (this.#opts.token) return finish(this.#opts.token, null);
     if (!this.#opts.tokenProvider) return finish(undefined, null);

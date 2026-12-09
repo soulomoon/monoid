@@ -5,6 +5,8 @@ import "base_codec"
 import "station_common"
 import "crypto"
 
+pub let multipart_threshold : Int = 16 * 1024 * 1024
+pub let multipart_part_size : Int = 8 * 1024 * 1024
 pub let delete_objects_batch : Int = 1000
 
 fn upper_hex_char(n : Int) -> Byte {
@@ -593,19 +595,100 @@ pub struct S3DeleteResult {
   pub errors : Array[S3DeleteError]
 }
 
+/// Optional upload pacer attached to `S3Client` (1:1 with `S3ClientOptions.pace` in `s3.ts`).
+/// `sleep` returns `true` when the wait completes, or `false` if cancelled.
+pub struct S3Pace {
+  /// The shared `Pace::take_wait_ms` (every upload of a backup takes from one rate: the copies' and the cloud
+  /// archive's alike, from their own threads).
+  pub take_wait : (Int, Double, Double, Array[RttSample]) -> Double
+  pub rate : () -> Double
+  pub now_ms : () -> Double
+  pub rtts : () -> Array[RttSample]
+  pub sleep : (Double) -> Bool
+}
+
 /// Injectable HTTP transport port for `S3Client`.
 pub struct S3Client {
   pub target : NormalizedS3Target
   now_ms : () -> Int64
   send : (String, String, Map[String, String], Bytes) -> Result[S3HttpResponse, String]
+  abort_send : Option[(String, String, Map[String, String], Bytes) -> Result[S3HttpResponse, String]]
+  multipart_threshold : Int
+  multipart_part_size : Int
+  pace : Option[S3Pace]
 }
 
 pub fn S3Client::new(
   target : NormalizedS3Target,
   now_ms : () -> Int64,
   send : (String, String, Map[String, String], Bytes) -> Result[S3HttpResponse, String],
+  multipart_threshold~ : Int = multipart_threshold,
+  multipart_part_size~ : Int = multipart_part_size,
+  pace~ : Option[S3Pace] = None,
+  abort_send~ : Option[(String, String, Map[String, String], Bytes) -> Result[S3HttpResponse, String]] = None,
 ) -> S3Client {
-  S3Client::{ target: target, now_ms: now_ms, send: send }
+  S3Client::{
+    target: target,
+    now_ms: now_ms,
+    send: send,
+    abort_send: abort_send,
+    multipart_threshold: multipart_threshold,
+    multipart_part_size: multipart_part_size,
+    pace: pace,
+  }
+}
+
+fn header_get_ci(headers : Map[String, String], name : String) -> Option[String] {
+  let target_lower = station_common::ascii_lower(name)
+  let keys = headers.keys()
+  for i in 0..<keys.length() {
+    if station_common::ascii_lower(keys[i]) == target_lower {
+      return headers.get(keys[i])
+    }
+  }
+  None
+}
+
+fn s3_status_error(status : Int, body : Bytes) -> S3ErrorKind {
+  match status {
+    401 | 403 => S3ErrorKind::Auth
+    404 => S3ErrorKind::NotFound
+    s => {
+      let text = body.to_string()
+      let msg = match extract_xml_tag(text, "Message") {
+        Some(m) => m
+        None => ""
+      }
+      S3ErrorKind::HttpError(s, msg)
+    }
+  }
+}
+
+fn S3Client::pace_body(self : S3Client, method_name : String, body_len : Int) -> Result[Unit, S3ErrorKind] {
+  let sends = method_name != "GET" && method_name != "HEAD" && method_name != "DELETE"
+  if !sends || body_len <= 0 {
+    return Ok(())
+  }
+  let p = match self.pace {
+    Some(v) => v
+    None => return Ok(())
+  }
+  let mut rem = body_len
+  while rem > 0 {
+    let ceiling = (p.rate)()
+    if !(ceiling > 0.0) {
+      return Ok(())
+    }
+    let chunk = if rem > pace_slice { pace_slice } else { rem }
+    let wait_ms = (p.take_wait)(chunk, ceiling, (p.now_ms)(), (p.rtts)())
+    if wait_ms > 0.0 {
+      if !(p.sleep)(wait_ms) {
+        return Err(S3ErrorKind::Offline)
+      }
+    }
+    rem = rem - chunk
+  }
+  Ok(())
 }
 
 fn S3Client::request(
@@ -628,6 +711,7 @@ fn S3Client::request(
   if method_name == "PUT" || method_name == "POST" {
     hdrs.set("content-length", body.length().to_string())
   }
+  self.pace_body(method_name, body.length())?
   let signed = sign_s3_request(self.target, method_name, key, query, body, hdrs, (self.now_ms)())
   match (self.send)(method_name, signed.url, signed.headers, body) {
     Ok(res) => Ok(res)
@@ -635,7 +719,87 @@ fn S3Client::request(
   }
 }
 
+fn S3Client::abort_multipart(self : S3Client, key : String, upload_id : String) -> Unit {
+  let query : Map[String, String] = Map::new()
+  query.set("uploadId", upload_id)
+  // Unconditional best-effort DELETE (aligned with Node `s3.ts:408-411`): uses `abort_send` when provided
+  // so an already-cancelled caller token never suppresses orphan part cleanup.
+  let signed = sign_s3_request(self.target, "DELETE", key, query, Bytes::new(0), Map::new(), (self.now_ms)())
+  let transport = match self.abort_send {
+    Some(f) => f
+    None => self.send
+  }
+  let _ = transport("DELETE", signed.url, signed.headers, Bytes::new(0))
+}
+
+fn S3Client::put_multipart(self : S3Client, key : String, body : Bytes) -> Result[Bytes, S3ErrorKind] {
+  let init_query : Map[String, String] = Map::new()
+  init_query.set("uploads", "")
+  let init_extra : Map[String, String] = Map::new()
+  init_extra.set("content-type", "application/octet-stream")
+  let init_res = self.request("POST", key, init_query, Bytes::new(0), init_extra)?
+  if init_res.status < 200 || init_res.status >= 300 {
+    return Err(s3_status_error(init_res.status, init_res.body))
+  }
+  let upload_id = match extract_xml_tag(init_res.body.to_string(), "UploadId") {
+    Some(id) if id != "" => id
+    _ => return Err(S3ErrorKind::ProtocolError("S3 CreateMultipartUpload returned no UploadId"))
+  }
+  let part_size = if self.multipart_part_size > 0 { self.multipart_part_size } else { multipart_part_size }
+  let parts : Array[(Int, String)] = []
+  let mut offset = 0
+  while offset < body.length() {
+    let end = if offset + part_size < body.length() { offset + part_size } else { body.length() }
+    let chunk = station_common::bytes_slice(body, offset, end)
+    let part_num = parts.length() + 1
+    let pq : Map[String, String] = Map::new()
+    pq.set("partNumber", part_num.to_string())
+    pq.set("uploadId", upload_id)
+    let pres = match self.request("PUT", key, pq, chunk, Map::new()) {
+      Ok(r) => r
+      Err(e) => {
+        self.abort_multipart(key, upload_id)
+        return Err(e)
+      }
+    }
+    if pres.status < 200 || pres.status >= 300 {
+      self.abort_multipart(key, upload_id)
+      return Err(s3_status_error(pres.status, pres.body))
+    }
+    let etag = header_get_ci(pres.headers, "etag").unwrap_or("")
+    parts.push((part_num, etag))
+    offset = end
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("<CompleteMultipartUpload>")
+  for i in 0..<parts.length() {
+    sb.write_string("<Part><PartNumber>")
+    sb.write_string(parts[i].0.to_string())
+    sb.write_string("</PartNumber><ETag>")
+    sb.write_string(parts[i].1)
+    sb.write_string("</ETag></Part>")
+  }
+  sb.write_string("</CompleteMultipartUpload>")
+  let cq : Map[String, String] = Map::new()
+  cq.set("uploadId", upload_id)
+  let ce : Map[String, String] = Map::new()
+  ce.set("content-type", "application/xml")
+  let cres = match self.request("POST", key, cq, sb.to_string().to_bytes(), ce) {
+    Ok(r) => r
+    Err(e) => {
+      self.abort_multipart(key, upload_id)
+      return Err(e)
+    }
+  }
+  if cres.status < 200 || cres.status >= 300 {
+    self.abort_multipart(key, upload_id)
+    return Err(s3_status_error(cres.status, cres.body))
+  }
+  Ok(cres.body)
+}
+
 /// PUT, GET and LIST requests used by the host's backup worker.
+/// PUT objects larger than `multipart_threshold` automatically use S3 Multipart Upload and abort on failure.
 pub fn S3Client::object_request(
   self : S3Client,
   method_name : String,
@@ -643,15 +807,14 @@ pub fn S3Client::object_request(
   query : Map[String, String],
   body : Bytes,
 ) -> Result[Bytes, S3ErrorKind] {
+  if method_name == "PUT" && query.length() == 0 && body.length() > self.multipart_threshold {
+    return self.put_multipart(key, body)
+  }
   let extra : Map[String, String] = Map::new()
   if method_name == "PUT" { extra.set("content-type", "application/octet-stream") }
   let res = self.request(method_name, key, query, body, extra)?
   if res.status >= 200 && res.status < 300 { return Ok(res.body) }
-  Err(match res.status {
-    401 | 403 => S3ErrorKind::Auth
-    404 => S3ErrorKind::NotFound
-    status => S3ErrorKind::HttpError(status, "")
-  })
+  Err(s3_status_error(res.status, res.body))
 }
 
 /// `POST /copies/s3/test` (`s3.ts` `testConnection`): one ListObjectsV2 of at most one key under the target's prefix.

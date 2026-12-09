@@ -214,3 +214,49 @@ test("Antigravity CLI's protojson PostToolUse queues AGENTS.md and CLAUDE.md rul
   );
   assert.deepEqual(agyCall({ hookEventName: "PostInvocation", invocationNum: 3, initialNumSteps: 11 }), {});
 });
+
+test("the same rules in another worktree are told as one line naming the first; words a file is known to say not again", () => {
+  const words = "# One repository\n\nworktree rule GANNET\n";
+  for (const name of ["wt-a", "wt-b", "wt-c", "wt-d"]) {
+    mkdirSync(join(workspace, name, ".git"), { recursive: true });
+    mkdirSync(join(workspace, name, "src"), { recursive: true });
+    writeFileSync(join(workspace, name, "AGENTS.md"), words);
+  }
+  let clock = Date.now();
+  /// `name`'s rules made to say `text`, as a checkout would, later than before.
+  const rewrite = (name: string, text: string) => {
+    const at = new Date((clock += 10_000));
+    writeFileSync(join(workspace, name, "AGENTS.md"), text);
+    utimesSync(join(workspace, name, "AGENTS.md"), at, at);
+  };
+  const ls = (...names: string[]) => told({ tool_name: "Bash", tool_input: { command: `ls ${names.map((n) => `${n}/src`).join(" ")}` } }, "s8");
+
+  assert.match(ls("wt-a"), /wt-a\/AGENTS\.md[\s\S]*GANNET/);
+  const both = ls("wt-b", "wt-c");
+  assert.doesNotMatch(both, /GANNET/);
+  assert.match(both, /wt-b\/AGENTS\.md says the same as .*wt-a\/AGENTS\.md, told before: follow it in .*wt-b\/ too\./);
+  assert.match(both, /wt-c\/AGENTS\.md says the same as .*wt-a\/AGENTS\.md/);
+  // Rewritten with the same words, the first or one named as saying them: nothing.
+  rewrite("wt-a", words);
+  rewrite("wt-c", words);
+  assert.equal(ls("wt-a", "wt-c"), "");
+  // Changed: told whole; changed back: told whole again, not taken for what it said before.
+  rewrite("wt-a", `${words}and PETREL\n`);
+  assert.match(ls("wt-a"), /GANNET[\s\S]*PETREL/);
+  rewrite("wt-a", words);
+  assert.match(ls("wt-a"), /^Contents of .*wt-a\/AGENTS\.md[\s\S]*GANNET/);
+  // The file first told some words says others now: a worktree still saying them is told them whole, not sent to it.
+  rewrite("wt-a", `${words}and SKUA\n`);
+  assert.match(ls("wt-a"), /SKUA/);
+  assert.match(ls("wt-d"), /^Contents of .*wt-d\/AGENTS\.md[\s\S]*GANNET/);
+  // Words it wrote itself are known to it: written back by a checkout, nothing; written otherwise, told whole.
+  const own = join(workspace, "wt-d", "AGENTS.md");
+  rewrite("wt-d", `${words}and TERN\n`);
+  assert.equal(told({ tool_name: "Edit", tool_input: { file_path: own } }, "s8"), "");
+  rewrite("wt-d", `${words}and TERN\n`);
+  assert.equal(ls("wt-d"), "");
+  rewrite("wt-d", words);
+  assert.match(ls("wt-d"), /^Contents of .*wt-d\/AGENTS\.md[\s\S]*GANNET/);
+  // Another session is told them whole.
+  assert.match(told({ tool_name: "Bash", tool_input: { command: "ls wt-c/src" } }, "s9"), /GANNET/);
+});

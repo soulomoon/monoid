@@ -46,10 +46,10 @@ function old() {
   return { dir, path, store, record, close: () => { store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
-/// Every usage table's rows (the counter's wall-clock times aside), a line each, sorted.
+/// Every usage table's rows (the counter's and the cache statistic's fill's wall-clock times aside), a line each, sorted.
 function tables(store: Store): string[] {
   const db = store.db;
-  const names = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'usage%' AND name <> 'usage_counter' ORDER BY name").all() as { name: string }[]).map((r) => r.name);
+  const names = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'usage%' AND name NOT IN ('usage_counter', 'usage_cache_fill') ORDER BY name").all() as { name: string }[]).map((r) => r.name);
   return [...names.map((n) => `table ${n}`), ...names.flatMap((name) => (db.prepare(`SELECT * FROM "${name}"`).all() as object[]).map((r) => `${name} ${JSON.stringify(r)}`))].sort();
 }
 

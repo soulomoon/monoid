@@ -13,7 +13,7 @@ import { measuredUpToReference } from "./footprint-reference.ts";
 import { rolloutsIn } from "./reference/machine.ts";
 import { WINDOWS, platform } from "../src/platform/index.ts";
 import { backgroundedOn } from "../src/platform/unix.ts";
-import { backgroundByDefault, mbSpawned } from "../src/read/mb-reader.ts";
+import { BUILDER_NICE, MbBackfill, backgroundByDefault, loweredByDefault, mbSpawned } from "../src/read/mb-reader.ts";
 
 const dirs: string[] = [];
 after(() => {
@@ -184,21 +184,76 @@ test("background work is wrapped so its CPU and disk yield: taskpolicy, ionice a
   assert.deepEqual(backgroundedOn({ kind: "none" }, "/bin/x", ["-a"]), ["/bin/x", ["-a"]]);
 });
 
-test("only the builders nobody waits on run as background work, not those answering requests or the readers", () => {
-  for (const kind of ["replica-export", "footprint", "session-backfill", "post-blocks", "session-counts", "usage-counter", "usage-retire", "signin-save"]) {
+test("read-only disk builders run backgrounded, SQLite-writing builders run lowered (nice), and request/reader programs stay normal", () => {
+  for (const kind of ["replica-export", "footprint"]) {
     assert.equal(backgroundByDefault(["--builder", kind, "--db", "x"]), true, kind);
+    assert.equal(loweredByDefault(["--builder", kind, "--db", "x"]), false, kind);
+    assert.deepEqual(mbSpawned("/r", ["--builder", kind, "--db", "x"]), platform.backgrounded("/r", ["--builder", kind, "--db", "x"]), kind);
+  }
+  for (const kind of ["usage-cache", "usage-counter", "usage-retire", "session-backfill", "post-blocks", "session-counts", "signin-save"]) {
+    assert.equal(backgroundByDefault(["--builder", kind, "--db", "x"]), false, kind);
+    assert.equal(loweredByDefault(["--builder", kind, "--db", "x"]), true, kind);
+    assert.deepEqual(mbSpawned("/r", ["--builder", kind, "--db", "x"]), platform.lowered("/r", ["--builder", kind, "--db", "x"], BUILDER_NICE), kind);
+    if (process.platform === "darwin") {
+      const [cmd] = mbSpawned("/r", ["--builder", kind, "--db", "x"]);
+      assert.ok(!cmd.endsWith("taskpolicy"), `${kind} must not run under taskpolicy -b (PRIO_DARWIN_BG write-lock inversion)`);
+    }
   }
   for (const kind of ["search", "vault-uses", "usage-check", "live-locator", "outflow-chats", "session-list", "card-posts", "cc-index", "replica-restore", "mesh"]) {
     assert.equal(backgroundByDefault(["--builder", kind, "--db", "x"]), false, kind);
+    assert.equal(loweredByDefault(["--builder", kind, "--db", "x"]), false, kind);
   }
   assert.equal(backgroundByDefault(["--data", "d", "--sep", "/"]), false);
   assert.equal(backgroundByDefault(["--data", "d", "--sep", "/", "--serve", "p"]), false);
   assert.equal(backgroundByDefault(["--sessions", "1", "--data", "d"]), false);
   assert.deepEqual(mbSpawned("/r", ["--data", "d"]), ["/r", ["--data", "d"]]);
   assert.deepEqual(mbSpawned("/r", ["--builder", "cc-index"]), ["/r", ["--builder", "cc-index"]]);
-  assert.deepEqual(mbSpawned("/r", ["--builder", "replica-export"]), platform.backgrounded("/r", ["--builder", "replica-export"]));
   assert.deepEqual(mbSpawned("/r", ["--builder", "replica-export"], { background: false }), ["/r", ["--builder", "replica-export"]]);
+  assert.deepEqual(mbSpawned("/r", ["--builder", "usage-counter"], { background: false }), ["/r", ["--builder", "usage-counter"]]);
+  assert.deepEqual(mbSpawned("/r", ["--builder", "usage-cache"], { lowered: false }), ["/r", ["--builder", "usage-cache"]]);
   assert.deepEqual(mbSpawned("/r", ["--builder", "session-list"], { background: true }), platform.backgrounded("/r", ["--builder", "session-list"]));
+  assert.deepEqual(mbSpawned("/r", ["--builder", "session-list"], { lowered: true }), platform.lowered("/r", ["--builder", "session-list"], BUILDER_NICE));
+});
+
+test("MbBackfill spawns with platform.lowered rather than platform.backgrounded", async () => {
+  const origBackgrounded = platform.backgrounded;
+  const origLowered = platform.lowered;
+  let bgCalls = 0;
+  let loweredCalls = 0;
+  let worker: MbBackfill | null = null;
+  try {
+    (platform as { backgrounded: typeof platform.backgrounded }).backgrounded = (cmd, args) => {
+      bgCalls++;
+      return origBackgrounded(cmd, args);
+    };
+    (platform as { lowered: typeof platform.lowered }).lowered = (cmd, args, by) => {
+      loweredCalls++;
+      assert.equal(by, BUILDER_NICE);
+      return origLowered(cmd, args, by);
+    };
+    const script = "process.stdin.once('data', () => { process.stdout.write(JSON.stringify({ done: true }) + '\\n'); });";
+    worker = new MbBackfill(process.execPath, ["-e", script], undefined, 10);
+    const reply = await new Promise<{ done: boolean }>((resolve, reject) => {
+      const onExit = (code: number) => reject(new Error(`MbBackfill exited with code ${code} before replying`));
+      worker!.once("exit", onExit);
+      worker!.once("error", (err) => {
+        worker!.off("exit", onExit);
+        reject(err);
+      });
+      worker!.once("message", (msg: { done: boolean }) => {
+        worker!.off("exit", onExit);
+        resolve(msg);
+      });
+      worker!.postMessage({ kind: "test" });
+    });
+    assert.deepEqual(reply, { done: true });
+    assert.equal(bgCalls, 0, "MbBackfill must not invoke platform.backgrounded");
+    assert.equal(loweredCalls, 1, "MbBackfill must invoke platform.lowered once");
+  } finally {
+    if (worker !== null) await worker.terminate();
+    (platform as { backgrounded: typeof platform.backgrounded }).backgrounded = origBackgrounded;
+    (platform as { lowered: typeof platform.lowered }).lowered = origLowered;
+  }
 });
 
 test("a command started as background work keeps its pid, its stdin and stdout, and its exit code", async () => {

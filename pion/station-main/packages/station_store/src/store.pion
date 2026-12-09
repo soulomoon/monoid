@@ -10,13 +10,26 @@ import "jscase"
 import "sql_db"
 import "station_common"
 import "station_conv"
+import "station_ops"
 
 pub struct Store {
   pub db : sql_db::Db
   pub path : String
   pub schema_version : Int
   pub tracker : TimedTracker
+  pub efforts_index : Bool
 }
+
+pub struct EffortCount {
+  pub effort : String
+  pub n : Int64
+}
+
+pub let EFFORTS_USED_BY : String =
+"SELECT effort, COUNT(*) AS n, MAX(created_at) AS last FROM sessions INDEXED BY sessions_efforts WHERE created_by = ?1 AND runtime = ?2 AND model IS ?3 AND created_at >= ?4 AND effort IS NOT NULL AND effort != '' GROUP BY effort ORDER BY n DESC, last DESC"
+
+pub let EFFORTS_USED_BY_BEFORE_INDEX : String =
+"SELECT effort, COUNT(*) AS n, MAX(created_at) AS last FROM sessions INDEXED BY sessions_models WHERE created_by = ?1 AND runtime = ?2 AND model IS ?3 AND created_at >= ?4 AND effort IS NOT NULL AND effort != '' GROUP BY effort ORDER BY n DESC, last DESC"
 
 pub struct NewSession {
   pub key : String
@@ -134,7 +147,11 @@ pub fn notice_kept(text : String, code : String) -> Option[String] {
     Some(base_codec::Json::Num(n, raw)) => out.push(("restAt", base_codec::Json::Num(n, raw)))
     _ => ()
   }
-  Some(base_codec::json_stringify(base_codec::json_obj(out)))
+  let built = base_codec::json_obj(out)
+  if !station_ops::valid_code(built) {
+    return None
+  }
+  Some(base_codec::json_stringify(built))
 }
 
 pub struct ChatListFilter {
@@ -165,19 +182,66 @@ pub fn Store::open(
   path : String,
   wait_ms : Int = 5000,
   now_ms : Int64 = 0.to_int64(),
+  read_archive : Option[(Int64, (String) -> Result[Unit, String]) -> Result[Unit, String]] = None,
+  remove_archive : Option[(Int64) -> Unit] = None,
 ) -> Result[Store, sql_db::SqlError] {
   let db = match sql_db::Db::create(path, wait_ms=wait_ms) {
     Ok(d) => d
     Err(e) => return Err(e)
   }
-  let ver = match init_schema(db, wait_ms=wait_ms, now_ms=now_ms) {
+  let ver = match init_schema(db, wait_ms=wait_ms, now_ms=now_ms, read_archive=read_archive, remove_archive=remove_archive) {
     Ok(v) => v
     Err(e) => {
       db.close()
       return Err(e)
     }
   }
-  Ok(Store::{ db: db, path: path, schema_version: ver, tracker: TimedTracker::new() })
+  let efforts_index = db.has_schema("index", "sessions_efforts").unwrap_or(false)
+  let tracker = TimedTracker::new()
+  db.enable_global_timing(true)
+  db.set_timing_hook(Some(fn(who : String, sql : String, ms : Int64, rows : Int, failed : Option[String]) -> Unit { tracker.record(sql, ms, rows, who, failed=failed) }))
+  Ok(Store::{ db: db, path: path, schema_version: ver, tracker: tracker, efforts_index: efforts_index })
+}
+
+/// Counts efforts `created_by` used on `(runtime, model)` since `since`, ordered by most used then latest
+/// (`station/src/store/store.ts` `effortsUsedBy`). Uses `sessions_efforts` when installed, else
+/// falls back to `sessions_models` (`EFFORTS_USED_BY_BEFORE_INDEX`) without scanning older or other users' rows.
+pub fn efforts_used_by_db(
+  db : sql_db::Db,
+  has_index : Bool,
+  created_by : String,
+  runtime : String,
+  model : Option[String],
+  since : Int64,
+) -> Result[Array[EffortCount], sql_db::SqlError] {
+  let sql = if has_index { EFFORTS_USED_BY } else { EFFORTS_USED_BY_BEFORE_INDEX }
+  let rows = db.with_timing_label("efforts_used_by", fn() -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] {
+    db.all(sql, [
+      base_codec::json_str(created_by),
+      base_codec::json_str(runtime),
+      opt_str_to_json(model),
+      sql_db::int64_to_json(since),
+    ])
+  })?
+  let out : Array[EffortCount] = []
+  for r in rows {
+    let effort = row_str(r, "effort", "")
+    let n = row_i64(r, "n", 0L)
+    if effort != "" && n > 0L {
+      out.push(EffortCount::{ effort: effort, n: n })
+    }
+  }
+  Ok(out)
+}
+
+pub fn Store::efforts_used_by(
+  self : Store,
+  created_by : String,
+  runtime : String,
+  model : Option[String],
+  since : Int64,
+) -> Result[Array[EffortCount], sql_db::SqlError] {
+  efforts_used_by_db(self.db, self.efforts_index, created_by, runtime, model, since)
 }
 
 pub fn Store::close(self : Store) -> Unit {
@@ -199,27 +263,6 @@ pub fn Store::tx_retry_busy[T](
   f : (sql_db::Db) -> Result[T, sql_db::SqlError],
 ) -> Result[T, sql_db::SqlError] {
   self.db.tx(f)
-}
-
-pub fn Store::timed_all(
-  self : Store,
-  by : String,
-  sql : String,
-  params : Array[base_codec::Json],
-) -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] {
-  let t0 = host_shim::wall_ms()
-  let res = self.db.all(sql, params)
-  let elapsed = host_shim::wall_ms() - t0
-  match res {
-    Ok(rows) => {
-      self.tracker.record(sql, elapsed, rows.length(), by, failed=None)
-      Ok(rows)
-    }
-    Err(e) => {
-      self.tracker.record(sql, elapsed, -1, by, failed=Some(e.message))
-      Err(e)
-    }
-  }
 }
 
 // ── Sessions ──
@@ -318,7 +361,7 @@ pub fn Store::insert_session(self : Store, s : NewSession) -> Result[Unit, sql_d
 }
 
 pub fn Store::get_session(self : Store, key : String) -> Result[Option[SessionRow], sql_db::SqlError] {
-  match self.db.first("SELECT * FROM sessions WHERE key = ?1", [base_codec::json_str(key)]) {
+  match self.db.with_timing_label("get_session", fn() -> Result[Option[Map[String, base_codec::Json]], sql_db::SqlError] { self.db.first("SELECT * FROM sessions WHERE key = ?1", [base_codec::json_str(key)]) }) {
     Ok(Some(r)) => Ok(Some(decode_session_row(r)))
     Ok(None) => Ok(None)
     Err(e) => Err(e)
@@ -410,7 +453,6 @@ fn delete_session_in_tx(t : sql_db::Db, key : String) -> Result[Bool, sql_db::Sq
     ("letter_deliveries", "DELETE FROM letter_deliveries WHERE session = ?1"),
     ("turns", "DELETE FROM turns WHERE session_key = ?1"),
     ("runtime_sessions", "DELETE FROM runtime_sessions WHERE session_key = ?1"),
-    ("bindings", "DELETE FROM bindings WHERE session_key = ?1"),
     ("job_notices", "DELETE FROM job_notices WHERE job_id IN (SELECT id FROM jobs WHERE session_key = ?1)"),
     ("jobs", "DELETE FROM jobs WHERE session_key = ?1"),
     ("session_up_job_scopes", "DELETE FROM session_up_job_scopes WHERE session = ?1"),
@@ -420,14 +462,9 @@ fn delete_session_in_tx(t : sql_db::Db, key : String) -> Result[Bool, sql_db::Sq
     ("pending_proposals", "DELETE FROM pending_proposals WHERE author = ?1"),
     ("session_creators", "DELETE FROM session_creators WHERE session_key = ?1"),
   ]
-  match delete_session_pins_in_tx(t, key_j) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  match delete_tables_for_arg(t, sess_stmts, key_j) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
+  delete_session_pins_in_tx(t, key_j)?
+  delete_session_bindings_in_tx(t, key_j)?
+  delete_tables_for_arg(t, sess_stmts, key_j)?
   let deleted = match t.run("DELETE FROM sessions WHERE key = ?1", [key_j]) {
     Ok(n) => n > 0
     Err(e) => return Err(e)
@@ -513,11 +550,73 @@ pub fn Store::ensure_thread(
 }
 
 pub fn Store::get_thread(self : Store, id : Int64) -> Result[Option[ThreadRow], sql_db::SqlError] {
-  match self.db.first("SELECT * FROM threads WHERE id = ?1", [sql_db::int64_to_json(id)]) {
+  match self.db.with_timing_label("get_thread", fn() -> Result[Option[Map[String, base_codec::Json]], sql_db::SqlError] { self.db.first("SELECT * FROM threads WHERE id = ?1", [sql_db::int64_to_json(id)]) }) {
     Ok(Some(r)) => Ok(Some(decode_thread_row(r)))
     Ok(None) => Ok(None)
     Err(e) => Err(e)
   }
+}
+
+pub fn join_thread(
+  db : sql_db::Db,
+  thread_id : Int64,
+  session_key : String,
+  connect : String,
+  joined_at : Int64,
+  born : Option[String] = None,
+) -> Result[Bool, sql_db::SqlError] {
+  if db.first(
+    "SELECT 1 FROM thread_sessions WHERE thread = ?1 AND session = ?2 AND left_at IS NULL LIMIT 1",
+    [sql_db::int64_to_json(thread_id), base_codec::json_str(session_key)],
+  )?.is_some() {
+    return Ok(false)
+  }
+  let join_sql = "INSERT INTO thread_sessions (thread, session, connect, joined_at)" +
+  " SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM thread_sessions WHERE thread = ?1 AND session = ?2 AND left_at IS NULL)" +
+  " ON CONFLICT (thread, session) DO UPDATE SET left_at = NULL WHERE thread_sessions.left_at IS NOT NULL"
+  let join_args = [
+    sql_db::int64_to_json(thread_id),
+    base_codec::json_str(session_key),
+    base_codec::json_str(own_name(connect)),
+    sql_db::int64_to_json(joined_at),
+  ]
+  let is_thread_scope = match db.first("SELECT scope FROM sessions WHERE key = ?1", [base_codec::json_str(session_key)])? {
+    Some(r) => row_str(r, "scope", "") == "thread"
+    None => false
+  }
+  if !is_thread_scope {
+    let n = db.run(join_sql, join_args)?
+    return Ok(n > 0)
+  }
+  let is_birth = match db.first("SELECT channel, thread_ts FROM threads WHERE id = ?1", [sql_db::int64_to_json(thread_id)])? {
+    Some(r) => {
+      let ch = row_str(r, "channel", "")
+      let ts = row_str(r, "thread_ts", "")
+      ch != "" && ts != "" && session_key.ends_with(":" + ch + ":" + ts)
+    }
+    None => false
+  }
+  if !is_birth {
+    let n = db.run(join_sql, join_args)?
+    return Ok(n > 0)
+  }
+  with_write_tx(db, "st_join_thread", fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let eff_born = match born {
+      Some(b) => Some(b)
+      None => {
+        let sk = base_codec::json_str(session_key)
+        let is_born = t.first("SELECT 1 FROM thread_sessions WHERE session = ?1 LIMIT 1", [sk])?.is_none() &&
+        t.first("SELECT 1 FROM turns WHERE session_key = ?1 LIMIT 1", [sk])?.is_none() &&
+        t.first("SELECT 1 FROM chat_shares WHERE session = ?1 LIMIT 1", [sk])?.is_none()
+        if is_born { Some(session_key) } else { None }
+      }
+    }
+    let n = t.run(join_sql, join_args)?
+    if n > 0 {
+      let _ = settle_conversation_in_tx(t, thread_id, joined_at, born=eff_born)?
+    }
+    Ok(n > 0)
+  })
 }
 
 pub fn Store::join_thread(
@@ -528,26 +627,8 @@ pub fn Store::join_thread(
   joined_at : Int64,
   born : Option[String] = None,
 ) -> Result[Unit, sql_db::SqlError] {
-  with_write_tx(self.db, "st_join_thread", fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
-    match t.run(
-      "INSERT INTO thread_sessions (thread, session, connect, joined_at)" +
-      " SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM thread_sessions WHERE thread = ?1 AND session = ?2 AND left_at IS NULL)" +
-      " ON CONFLICT (thread, session) DO UPDATE SET left_at = NULL WHERE thread_sessions.left_at IS NOT NULL",
-      [
-        sql_db::int64_to_json(thread_id),
-        base_codec::json_str(session_key),
-        base_codec::json_str(own_name(connect)),
-        sql_db::int64_to_json(joined_at),
-      ],
-    ) {
-      Ok(_) => ()
-      Err(e) => return Err(e)
-    }
-    match settle_conversation_in_tx(t, thread_id, joined_at, born=born) {
-      Ok(_) => Ok(())
-      Err(e) => Err(e)
-    }
-  })
+  let _ = join_thread(self.db, thread_id, session_key, connect, joined_at, born=born)?
+  Ok(())
 }
 
 pub fn Store::update_thread_metadata(
@@ -1089,14 +1170,15 @@ pub fn format_message_ts(at_ms : Int64, seq : Int64) -> String {
   sb.to_string()
 }
 
-let ENTRY_INSERT_SQL : String = "INSERT INTO entries (thread, n, kind, ts, author_kind, author, agent_identity, text, attachments, quotes, declared, at, client, options, card, proposal, profile, runtime, change, notice)" +
-" VALUES (?1, ?2, 'message', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
+let ENTRY_INSERT_SQL : String = "INSERT INTO entries (thread, n, kind, ts, author_kind, author, agent_identity, text, attachments, quotes, declared, at, client, options, card, proposal, profile, runtime, change, notice, from_bot)" +
+" VALUES (?1, ?2, 'message', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
 
 pub fn insert_message_in_tx(
   t : sql_db::Db,
   msg : NewMessage,
   deliver_to : Array[String] = [],
   notice : Option[EntryNotice] = None,
+  from_bot : Bool = false,
 ) -> Result[(Int64, Bool), sql_db::SqlError] {
   let tid_j = sql_db::int64_to_json(msg.thread)
   let explicit_ts : Option[String] = msg.ts
@@ -1162,6 +1244,7 @@ pub fn insert_message_in_tx(
       opt_str_to_json(n_runtime),
       opt_str_to_json(n_change),
       opt_str_to_json(n_code),
+      if from_bot { base_codec::json_int(1) } else { base_codec::json_null() },
     ],
   ) {
     Ok(_) => ()
@@ -1188,6 +1271,7 @@ pub fn Store::insert_message(
   msg : NewMessage,
   deliver_to : Array[String] = [],
   notice : Option[EntryNotice] = None,
+  from_bot : Bool = false,
 ) -> Result[(Int64, Bool), sql_db::SqlError] {
   // Read-only fast path before acquiring the write lock (matches Node Store.insertMessage):
   // an already-recorded message ts returns immediately even while another writer holds BEGIN IMMEDIATE.
@@ -1202,7 +1286,7 @@ pub fn Store::insert_message(
     None => ()
   }
   with_write_tx(self.db, "st_insert_message", fn(t : sql_db::Db) -> Result[(Int64, Bool), sql_db::SqlError] {
-    insert_message_in_tx(t, msg, deliver_to=deliver_to, notice=notice)
+    insert_message_in_tx(t, msg, deliver_to=deliver_to, notice=notice, from_bot=from_bot)
   })
 }
 
@@ -1622,17 +1706,92 @@ pub let PENDING_HANDED_LETTERS_SQL : String =
 "JOIN thread_sessions ts ON ts.thread = t.id AND ts.session = d.session " +
 "WHERE d.session = ?1 AND d.delivered_at IS NULL ORDER BY d.rowid LIMIT ?2"
 
-pub fn Store::has_pending(self : Store, session : String) -> Result[Bool, sql_db::SqlError] {
-  match self.db.first(HAS_PENDING_MESSAGE_SQL, [base_codec::json_str(session)]) {
+pub let PENDING_SESSIONS_SQL : String =
+"SELECT session FROM (" +
+"SELECT session FROM (SELECT session FROM deliveries WHERE delivered_at IS NULL AND session > ?1 ORDER BY session LIMIT 1) " +
+"UNION ALL " +
+"SELECT session FROM (SELECT session FROM letter_deliveries WHERE delivered_at IS NULL AND session > ?1 ORDER BY session LIMIT 1)" +
+") ORDER BY session LIMIT 1"
+
+pub fn has_any_pending_db(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  Ok(db.first(PENDING_SESSIONS_SQL, [base_codec::json_str("")])?.is_some())
+}
+
+pub fn has_pending_db(db : sql_db::Db, session : String) -> Result[Bool, sql_db::SqlError] {
+  match db.first(HAS_PENDING_MESSAGE_SQL, [base_codec::json_str(session)]) {
     Ok(Some(_)) => return Ok(true)
     Ok(None) => ()
     Err(e) => return Err(e)
   }
-  match self.db.first(HAS_PENDING_LETTER_SQL, [base_codec::json_str(session)]) {
+  match db.first(HAS_PENDING_LETTER_SQL, [base_codec::json_str(session)]) {
     Ok(Some(_)) => Ok(true)
     Ok(None) => Ok(false)
     Err(e) => Err(e)
   }
+}
+
+pub fn Store::has_pending(self : Store, session : String) -> Result[Bool, sql_db::SqlError] {
+  has_pending_db(self.db, session)
+}
+
+/// Mirrors `station/src/store/store.ts` `pendingHanded`: merges pending message and apart-letter
+/// deliveries by timestamp (`at`), breaking ties in favor of messages, bounded to `limit`.
+pub fn pending_handed_db(
+  db : sql_db::Db,
+  session : String,
+  limit : Int = 1000,
+) -> Result[Array[HandedToken], sql_db::SqlError] {
+  if limit <= 0 { return Ok([]) }
+  let params = [base_codec::json_str(session), base_codec::json_int(limit)]
+  let said = db.all(PENDING_HANDED_MESSAGES_SQL, params)?
+  let letters = db.all(PENDING_HANDED_LETTERS_SQL, params)?
+  let out : Array[HandedToken] = []
+  let mut i = 0
+  let mut j = 0
+  while out.length() < limit && (i < said.length() || j < letters.length()) {
+    let take_said = if j >= letters.length() {
+      true
+    } else if i >= said.length() {
+      false
+    } else {
+      row_i64(said[i], "at") <= row_i64(letters[j], "at")
+    }
+    if take_said {
+      let r = said[i]
+      i += 1
+      out.push(HandedToken::{ thread: row_i64(r, "thread"), n: row_i64(r, "n"), apart: false })
+    } else {
+      let r = letters[j]
+      j += 1
+      out.push(HandedToken::{ thread: row_i64(r, "thread"), n: row_i64(r, "n"), apart: true })
+    }
+  }
+  Ok(out)
+}
+
+/// Mirrors `station/src/store/store.ts` `markDelivered`: marks only the captured `(thread, n, apart)`
+/// deliveries for `session` as delivered in one write transaction and returns the updated row count.
+pub fn mark_handed_delivered_db(
+  db : sql_db::Db,
+  session : String,
+  handed : Array[HandedToken],
+  now_ms : Int64,
+) -> Result[Int, sql_db::SqlError] {
+  if handed.length() == 0 { return Ok(0) }
+  let now = sql_db::int64_to_json(now_ms)
+  let s = base_codec::json_str(session)
+  with_write_tx(db, "st_mark_handed_delivered", fn(t : sql_db::Db) -> Result[Int, sql_db::SqlError] {
+    let mut marked = 0
+    for h in handed {
+      let sql = if h.apart {
+        "UPDATE letter_deliveries SET delivered_at = ?1 WHERE thread = ?2 AND n = ?3 AND session = ?4 AND delivered_at IS NULL"
+      } else {
+        "UPDATE deliveries SET delivered_at = ?1 WHERE thread = ?2 AND n = ?3 AND session = ?4 AND delivered_at IS NULL"
+      }
+      marked += t.run(sql, [now, sql_db::int64_to_json(h.thread), sql_db::int64_to_json(h.n), s])?
+    }
+    Ok(marked)
+  })
 }
 
 // ── Viewer Marks (`reads`, `hidden_chats`, `muted_chats`, `kept_chats`, `dismissed`, `pins`) ──
@@ -1677,13 +1836,37 @@ pub fn Store::set_chat_hidden(
   hidden : Bool,
 ) -> Result[Unit, sql_db::SqlError] {
   with_write_tx(self.db, "st_set_chat_hidden", fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
-    let sql = if hidden {
-      "INSERT OR IGNORE INTO hidden_chats (viewer, thread) VALUES (?1, ?2)"
-    } else {
-      "DELETE FROM hidden_chats WHERE viewer = ?1 AND thread = ?2"
+    let args = [base_codec::json_str(viewer), sql_db::int64_to_json(thread)]
+    for sql in chat_hidden_sql(hidden) {
+      match t.run(sql, args) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
     }
-    match t.run(sql, [base_codec::json_str(viewer), sql_db::int64_to_json(thread)]) {
-      Ok(_) => Ok(())
+    Ok(())
+  })
+}
+
+/// What a viewer's hiding (`true`) or showing of a chat writes (`?1` the viewer, `?2` the thread): shown again, a chat
+/// its connect hid by default (`default_hidden`) is kept shown for this viewer alone (`shown_chats`).
+pub fn chat_hidden_sql(hidden : Bool) -> Array[String] {
+  if hidden {
+    ["INSERT OR IGNORE INTO hidden_chats (viewer, thread) VALUES (?1, ?2)", "DELETE FROM shown_chats WHERE viewer = ?1 AND thread = ?2"]
+  } else {
+    [
+      "DELETE FROM hidden_chats WHERE viewer = ?1 AND thread = ?2",
+      "INSERT OR IGNORE INTO shown_chats (viewer, thread) SELECT ?1, id FROM threads WHERE id = ?2 AND default_hidden = 1",
+    ]
+  }
+}
+
+/// A chat its connect keeps out of the list by default, or lets back in (1:1 with `store.ts` `setDefaultHidden`):
+/// whether it changed (told as its chat changed, so each device reads its marks of it again).
+pub fn Store::set_default_hidden(self : Store, thread : Int64, hidden : Bool) -> Result[Bool, sql_db::SqlError] {
+  let v = if hidden { 1 } else { 0 }
+  with_write_tx(self.db, "st_set_default_hidden", fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    match t.run("UPDATE threads SET default_hidden = ?1 WHERE id = ?2 AND default_hidden != ?1", [base_codec::json_int(v), sql_db::int64_to_json(thread)]) {
+      Ok(n) => Ok(n > 0)
       Err(e) => Err(e)
     }
   })

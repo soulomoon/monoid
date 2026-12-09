@@ -1,0 +1,119 @@
+// Parity tests closing assertions of:
+// - `station/test/hub-routes.test.ts`: `POST /uploads/parts` (resume, overlap, duplicate, bounds, SHA-256 reuse),
+//   and `save_upload` + `take_upload` (idempotent & conflict)
+// - `station/test/hub-parts.test.ts`: `station_connects::split_for_slack` paragraph splitting and `builders_search::brief`
+//   history elision (thinking first line, Bash tool_call, Slack tool_result {ok, ts}, chat_post/chat_state/slack_api kept whole)
+
+import "base_codec"
+import "builders_search"
+import "crypto"
+import "station_connects"
+import "station_sys"
+
+test "parity(hub-routes): UploadPartsBook save_part chunked resume/overlap/SHA256-reuse & take_upload idempotent/conflict" {
+  let dir = rl_temp_dir("hub-routes-uploads")
+  let data = dir + "/data"
+  let ws_dir = dir + "/ws"
+  debug_assert(station_sys::mkdir_p(data) && station_sys::mkdir_p(ws_dir + "/uploads"), "mkdir upload dirs")
+  let book = UploadPartsBook::new()
+  let now = 1760000000000L
+
+  let part = fn(id : String, name : String, size : Int64, offset : Int64, body : String, sha : Option[String]) -> host_http::Reply {
+    book.save_part(data, UploadPartAsk::{ id, name, size, offset, sha256: sha }, body, now)
+  }
+
+  // 1) Chunked upload: offset 0, duplicate retry, ahead-of-end no-op, overlap append, final assembly, post-assembly replay.
+  let r1 = part("abcdefgh12", "big.bin", 10L, 0L, "0123", None)
+  debug_assert(r1.status == 200 && r1.body == "{\"have\":4}", "first part have=4: " + r1.body)
+  let r2 = part("abcdefgh12", "big.bin", 10L, 0L, "0123", None)
+  debug_assert(r2.status == 200 && r2.body == "{\"have\":4}", "duplicate retry have=4")
+  let r3 = part("abcdefgh12", "big.bin", 10L, 8L, "89", None)
+  debug_assert(r3.status == 200 && r3.body == "{\"have\":4}", "ahead-of-end adds nothing")
+  let r4 = part("abcdefgh12", "big.bin", 10L, 2L, "234567", None)
+  debug_assert(r4.status == 200 && r4.body == "{\"have\":8}", "overlap appends tail only: " + r4.body)
+  let part_bytes = match station_sys::read_file_strict(data + "/uploads/.part-abcdefgh12") { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(part_bytes == "01234567", "part file holds exact bytes")
+  let r5 = part("abcdefgh12", "big.bin", 10L, 8L, "89", None)
+  debug_assert(r5.status == 200, "final part 200: " + r5.body)
+  let j5 = match base_codec::json_parse(r5.body) { Ok(v) => v; Err(e) => panic(e) }
+  let f5 = prop(j5, "file")
+  let p5 = field(f5, "path")
+  debug_assert(field(f5, "name") == "big.bin" && p5.ends_with("-big.bin"), "assembled file metadata: " + r5.body)
+  debug_assert(match station_sys::read_file_strict(p5) { Ok(b) => b.to_string() == "0123456789"; Err(_) => false }, "assembled content exact")
+  debug_assert(station_sys::lstat_raw(data + "/uploads/.part-abcdefgh12").is_none(), ".part file removed after assembly")
+  // Post-assembly replay returns exact same file!
+  let r6 = part("abcdefgh12", "big.bin", 10L, 8L, "89", None)
+  debug_assert(r6.status == 200 && r6.body == r5.body, "post-assembly replay idempotent")
+
+  // 2) Bounds & validation: size > MAX_PARTS_UPLOAD (413), invalid id (400), offset+len > size (413), invalid sha256 (400).
+  debug_assert(part("toolarge12", "big.bin", 1073741825L, 0L, "x", None).status == 413, "size > 1GiB refused 413")
+  debug_assert(part("../../etc", "big.bin", 10L, 0L, "x", None).status == 400, "traversal id refused 400")
+  debug_assert(part("pastsize12", "big.bin", 10L, 0L, "01234567890", None).status == 413, "body > size refused 413")
+  debug_assert(part("badsha1234", "big.bin", 10L, 0L, "", Some("nothex")).status == 400, "invalid sha256 refused 400")
+
+  // 3) SHA-256 reuse: same hash+size copies immediately; different hash or size returns {have:0}.
+  let h10 = crypto::sha256_hex("0123456789".to_bytes())
+  let h_other = crypto::sha256_hex("x".to_bytes())
+  let r_reuse = part("secondone1", "shot.png", 10L, 0L, "", Some(h10))
+  debug_assert(r_reuse.status == 200, "sha256 reuse 200: " + r_reuse.body)
+  let j_reuse = match base_codec::json_parse(r_reuse.body) { Ok(v) => v; Err(e) => panic(e) }
+  let p_reuse = field(prop(j_reuse, "file"), "path")
+  debug_assert(p_reuse != "" && p_reuse != p5, "reuse creates its own copy")
+  debug_assert(match station_sys::read_file_strict(p_reuse) { Ok(b) => b.to_string() == "0123456789"; Err(_) => false }, "reused copy matches bytes")
+  debug_assert(part("thirdone12", "shot.png", 10L, 0L, "", Some(h_other)).body == "{\"have\":0}", "different hash not reused")
+  debug_assert(part("fourthone1", "shot.png", 9L, 0L, "", Some(h10)).body == "{\"have\":0}", "different size not reused")
+
+  // 4) save_upload + take_upload into session uploads: move, idempotent same_there, and conflict refusal.
+  let up = save_upload(data, "report.txt", "hello-upload", now)
+  debug_assert(up.status == 200, "save_upload 200")
+  let up_path = field(match base_codec::json_parse(up.body) { Ok(v) => v; Err(e) => panic(e) }, "path")
+  let up_name = basename_of(up_path)
+  let staged_real = real_dir(data + "/uploads")
+  let dest_real = real_dir(ws_dir + "/uploads")
+  debug_assert(take_upload(staged_real, up_name, dest_real).is_ok(), "take_upload moves into chat uploads")
+  debug_assert(match station_sys::read_file_strict(dest_real + "/" + up_name) { Ok(b) => b.to_string() == "hello-upload"; Err(_) => false }, "moved file readable")
+  // Same file staged again -> same_there returns Ok (idempotent).
+  debug_assert(station_sys::write_file_atomic(staged_real + "/" + up_name, "hello-upload".to_bytes()), "restage identical")
+  debug_assert(take_upload(staged_real, up_name, dest_real).is_ok(), "take_upload identical is idempotent")
+  // Different bytes with same name -> conflict Err!
+  debug_assert(station_sys::write_file_atomic(staged_real + "/" + up_name, "different-bytes".to_bytes()), "restage conflicting")
+  debug_assert(take_upload(staged_real, up_name, dest_real).is_err(), "take_upload conflicting file refused")
+  rl_rm_tree(dir)
+}
+
+test "parity(hub-parts): split_for_slack paragraph boundaries and builders_search::brief history elision" {
+  // 1) split_for_slack paragraph boundaries (hub-parts.test.ts:36-40)
+  let para = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  let five = [para, para, para, para, para].join("\n\n")
+  let chunks = station_connects::split_for_slack(five, 130)
+  debug_assert(chunks.length() == 3 && chunks[0] == para + "\n\n" + para && chunks[1] == para + "\n\n" + para && chunks[2] == para, "5x60 split at 130")
+  debug_assert(station_connects::split_for_slack("", 3500) == [""], "empty split returns [\"\"]")
+
+  // 2) builders_search::brief (hub-parts.test.ts:151-186)
+  let long_buf = StringBuilder()
+  for _ in 0..<450 { long_buf.write_string("ab") }
+  let long_tail = long_buf.to_string()
+  let mk = fn(kind : String, text : String, tool : Option[String], said : Option[String]) -> builders_search::Entry {
+    builders_search::Entry::{ at: Some("2026-10-05T00:00:00Z"), kind, text, text_units: None, tool, ok: Some(true), call_id: Some("c1"), subagent: false, said, in_script: false }
+  }
+  // Long thinking -> elided to first line
+  let (b_think, is_b_think) = builders_search::brief(mk("thinking", "first-line\n" + long_tail, None, None))
+  debug_assert(is_b_think && b_think.text == "first-line", "thinking brief keeps first line")
+  // Long Bash tool_call -> uses `said` summary (brief=true)
+  let (b_bash, is_b_bash) = builders_search::brief(mk("tool_call", long_tail, Some("Bash"), Some("{\"description\":\"Run tests\"}")))
+  debug_assert(is_b_bash && b_bash.text == "{\"description\":\"Run tests\"}", "Bash tool_call brief uses said")
+  // chat_post / chat_state / slack_api -> kept whole (brief=false)
+  for kept_tool in ["mcp__stillfail__chat_post", "mcp__stillfail__chat_state", "mcp__stillfail__slack_api"] {
+    let (b_k, is_b_k) = builders_search::brief(mk("tool_call", long_tail, Some(kept_tool), None))
+    debug_assert(!is_b_k && b_k.text == long_tail, kept_tool + " kept whole")
+  }
+  // Long plain tool_result -> empty text (brief=true)
+  let (b_res, is_b_res) = builders_search::brief(mk("tool_result", long_tail, None, None))
+  debug_assert(is_b_res && b_res.text == "", "plain tool_result brief is empty")
+  // Long Slack JSON tool_result -> {ok, ts} (brief=true)
+  let (b_slack, is_b_slack) = builders_search::brief(mk("tool_result", "{\"ok\":true,\"ts\":\"1.2\",\"message\":{\"text\":\"" + long_tail + "\"}}", None, None))
+  debug_assert(is_b_slack && b_slack.text == "{\"ok\":true,\"ts\":\"1.2\"}", "Slack tool_result brief keeps {ok, ts}: " + b_slack.text)
+  // Short entries -> untouched (brief=false)
+  let (b_short, is_b_short) = builders_search::brief(mk("tool_result", "short", None, None))
+  debug_assert(!is_b_short && b_short.text == "short", "short entry kept whole")
+}

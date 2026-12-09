@@ -11,6 +11,7 @@ import type { NameBook } from "../connects/names.ts";
 import { log } from "../ops/log.ts";
 import { type CommaPeerInfo, type CommaProduct, commaDisplayName, commaPeerFromConfig, commaTeamLabel } from "./identity.ts";
 import { type CommaChats, type CommaCmftBridge, type CommaIndexes, type CommaTaskPeers, type CommaWorkspaceMeta, CommaSurface } from "./surface.ts";
+import type { DynamicMcpSpec } from "../tools/managed-mcp.ts";
 import { CommaTasks } from "./tasks.ts";
 
 type Json = any;
@@ -108,6 +109,8 @@ export type CommaOptions = ConnectsOptions & {
   /// How connect `connect` of workspace `workspace` reaches the workspace's other stations for the Tasks Comma asks to
   /// run there (`start.station`); none, every Task runs here.
   peers?: (workspace: string, connect: string) => CommaTaskPeers;
+  /// Registers or clears an ephemeral workspace-scoped MCP server advertised by connect `connectId`'s `connected` frame.
+  onMcp?: (connectId: string, spec: DynamicMcpSpec | null) => void;
 };
 
 export type CommaParts = ReturnType<typeof makeComma>;
@@ -155,7 +158,8 @@ export function makeComma(options: CommaOptions) {
         onOwnerActiveChange: isIn ? options.onOwnerActiveChange : undefined,
         stationId: options.stationId,
         cmft: isIn ? (options.cmft ?? null) : null,
-        peers: isIn && workspace !== null && options.peers ? options.peers(workspace, c.id) : null });
+        peers: isIn && workspace !== null && options.peers ? options.peers(workspace, c.id) : null,
+        onMcp: isIn && options.onMcp ? (spec) => options.onMcp!(c.id, spec) : undefined });
     });
   let livePeerOf = (_id: string): CommaPeerInfo | null => null;
   const connects = makeConnects<ScopedConnect>(options, {

@@ -208,6 +208,27 @@ try {
   assert.equal((await screens(path + "/close", {})).status, 200);
   assert.equal(await listing(), undefined);
 
+  if (process.platform === "linux") {
+    const browserState = async () => JSON.parse(await readFile(join(data, "browser", "state.json"), "utf8"));
+    const oldProcess = (await browserState()).running;
+    const didClose = once(native, "close", { signal: AbortSignal.timeout(10000) });
+    native.send(JSON.stringify({ id: ++id, method: "Browser.close" }));
+    await didClose;
+    const { setTimeout: delay } = await import("node:timers/promises");
+    const signal = AbortSignal.timeout(10000);
+    for (;;) {
+      const stat = await readFile("/proc/" + oldProcess.pid + "/stat", "utf8").catch(error => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      if (stat === "" || stat[stat.lastIndexOf(")") + 2] === "Z") break;
+      await delay(20, undefined, { signal });
+    }
+    const reopened = await open(a, await browser(a));
+    assert.match((await answer(reopened, "Browser.getVersion")).product, /Chrome|Chromium/);
+    assert.notEqual((await browserState()).running.pid, oldProcess.pid);
+  }
+
   const missing = new WebSocket("ws://127.0.0.1:" + info.port + "/browser/" + Buffer.from("missing").toString("base64url"));
   sockets.push(missing);
   missing.on("error", () => {});

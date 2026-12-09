@@ -181,7 +181,7 @@ test("a station joins a second workspace: named there; its home's at the top of 
   }
 });
 
-test("joining and leaving workspaces keeps their memberships; an old custom station limit cannot lower the fixed cap", async () => {
+test("joining and leaving workspaces keeps their memberships; joining stops at the workspace's station limit", async () => {
   const h = await harness();
   try {
     const alice = h.as(await h.login("alice"));
@@ -197,12 +197,10 @@ test("joining and leaving workspaces keeps their memberships; an old custom stat
     assert.equal((await enroll(h, x, await token(bob, lab, "x in lab"), true)).status, 200);
     assert.equal((await enroll(h, z, await token(bob, lab, "z"))).status, 200);
     assert.equal((await enroll(h, y, late, true)).status, 200, "a third station can join the free workspace");
+    // The free plan's three are its limit; a limit of its own lets one more in.
+    assert.deepEqual(await enroll(h, extra, extraToken, true), { status: 429, body: { error: "too_many_stations" } });
     const admin = h.as(await h.login("alice"), "admin");
-    assert.equal((await admin("POST", `/v1/admin/workspaces/${lab}/limits`, { members: 1, stations: 3 })).status, 200);
-    const namespace: any = await h.mf.getDurableObjectNamespace("DIRECTORY", "api");
-    const directory = namespace.get(namespace.idFromName("primary")) as { legacyStationLimit(workspace: string, limit: number): Promise<void> };
-    await directory.legacyStationLimit(lab, 3);
-    // An old custom cap of 3 no longer prevents another station joining.
+    assert.equal((await admin("POST", `/v1/admin/workspaces/${lab}/limits`, { members: 1, stations: 4 })).status, 200);
     assert.equal((await enroll(h, extra, extraToken, true)).status, 200);
     assert.equal((await bob("DELETE", `/v1/workspaces/${lab}/stations/${extra.id}`)).status, 200);
     assert.deepEqual([await count(alice, home), await count(bob, lab)], [2, 3]);
@@ -282,7 +280,7 @@ test("a station whose home is locked joins locked workspaces only; each one's lo
 });
 
 test("a workspace whose lock moved, on or off by what its root's log says (never here): joined as a locked one, joined from as the home with no refusal of the cloud's guess", async () => {
-  const h = await harness();
+  const h = await harness({ allowMoved: true });
   try {
     const alice = h.as(await h.login("alice"));
     const [moved, open, locked] = [await create(alice, "M"), await create(alice, "O"), await create(alice, "L")];

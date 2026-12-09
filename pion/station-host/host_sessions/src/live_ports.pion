@@ -1,0 +1,310 @@
+import "base_codec"
+import "builders_core"
+import "readops_core"
+import "readops_local"
+import "sql_db"
+import "station_sessions_host"
+import "station_sys"
+
+// Disjoint from PROC_BASE (30<<32), LOGIN_EVENTS (31<<32), and PROFILE_LOGIN_EVENTS (32<<32).
+let LIVE_WATCH_BASE : Int64 = 141733920768L
+
+fn live_reader_state() -> readops_core::ReaderState {
+  readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+}
+
+fn live_session_identity(db : sql_db::Db, key : String) -> Option[base_codec::Json] {
+  match db.first("SELECT runtime, model, effort FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(row)) => Some(base_codec::json_obj([
+      ("model", sql_db::row_val(row, "model")),
+      ("effort", sql_db::row_val(row, "effort")),
+      ("runtime", sql_db::row_val(row, "runtime")),
+    ]))
+    _ => None
+  }
+}
+
+/// Computes `SessionUsage` matching `station/src/read/usage.ts:81,103` and `client/core-ts/src/views/brief.ts:237`:
+/// `modelCalls`, `inputTokens` (`input + cache_read + cache_write + cache_write_long`), `cachedTokens`,
+/// `outputTokens`, `cost`, `unpricedCalls`, plus `model`/`contextWindow` from `session_usage` when saved.
+fn live_session_usage(db : sql_db::Db, reader : readops_core::ReaderState, key : String) -> Option[base_codec::Json] {
+  let rows = match db.all(
+    "SELECT model, fast, calls, input, cache_read, cache_write, cache_write_long, output FROM usage_totals WHERE session=?1",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(rs) => rs
+    Err(_) => return None
+  }
+  let mut calls = 0.0
+  let mut input = 0.0
+  let mut cached = 0.0
+  let mut output = 0.0
+  let mut cost = 0.0
+  let mut unpriced = 0.0
+  let mut last_model : Option[String] = None
+  for r in rows {
+    let rc = count_number(r, "calls")
+    let ri = count_number(r, "input")
+    let rcr = count_number(r, "cache_read")
+    let rcw = count_number(r, "cache_write")
+    let rcwl = count_number(r, "cache_write_long")
+    let ro = count_number(r, "output")
+    let is_fast = count_number(r, "fast") != 0.0
+    calls += rc
+    input += ri + rcr + rcw + rcwl
+    cached += rcr
+    output += ro
+    match sql_db::row_val(r, "model") {
+      Str(m) if m != "" => {
+        last_model = Some(m)
+        match readops_local::price(reader, m) {
+          Some(p) => {
+            let base = (ri * p.input + rcw * readops_local::cache_write_price(p) + rcwl * p.input * 2.0 + rcr * p.cache_read + ro * p.output) / 1000000.0
+            cost += if is_fast { base * 2.0 } else { base }
+          }
+          None => unpriced += rc
+        }
+      }
+      _ => unpriced += rc
+    }
+  }
+  // Align with `station/src/sessions/live.ts:177` (`noUsage()`): always return a complete SessionUsage object even at 0 calls.
+  let saved = match db.first("SELECT usage FROM session_usage WHERE session=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(row)) => match sql_db::row_val(row, "usage") {
+      Str(raw) => match base_codec::json_parse(raw) { Ok(v) => Some(v); Err(_) => None }
+      _ => None
+    }
+    _ => None
+  }
+  let model_j = match saved {
+    Some(s) => match base_codec::json_get(s, "model") {
+      Some(Str(m)) if m != "" => base_codec::json_str(m)
+      _ => match last_model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }
+    }
+    None => match last_model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }
+  }
+  let window_j = match saved {
+    Some(s) => match base_codec::json_get(s, "contextWindow") {
+      Some(v) => v
+      None => base_codec::json_null()
+    }
+    None => base_codec::json_null()
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("modelCalls", base_codec::json_num(calls)),
+    ("inputTokens", base_codec::json_num(input)),
+    ("cachedTokens", base_codec::json_num(cached)),
+    ("outputTokens", base_codec::json_num(output)),
+    ("cost", base_codec::json_num(cost)),
+    ("unpricedCalls", base_codec::json_num(unpriced)),
+    ("model", model_j),
+    ("contextWindow", window_j),
+  ]
+  match saved {
+    Some(s) => {
+      for extra in ["contextTokens", "lastCallAt", "cacheMs", "rereadCost"] {
+        match base_codec::json_get(s, extra) {
+          Some(v) if !(v is Null) => fields.push((extra, v))
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  Some(base_codec::json_obj(fields))
+}
+
+fn live_write_transcript_length(db : sql_db::Db, key : String, n : Int) -> Unit {
+  let _ = db.run(
+    "INSERT INTO transcript_lengths(session, n) VALUES(?1, ?2) ON CONFLICT(session) DO UPDATE SET n = excluded.n",
+    [base_codec::json_str(key), sql_db::int64_to_json(n.to_int64())],
+  )
+}
+
+fn live_ports_for(
+  db : sql_db::Db,
+  data : String,
+  on_live : (String, String) -> Unit,
+  on_log_line : (String) -> Unit,
+  on_count_cb : (String) -> Unit = fn(_ : String) -> Unit { () },
+) -> station_sessions_host::LiveHostPorts {
+  let reader = live_reader_state()
+  load_catalog_into_reader_state(reader, data)
+  station_sessions_host::LiveHostPorts::{
+    locate: fn(key : String, _following : Bool, reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit) -> Unit {
+      match readops_local::transcripts_of_with_current(db, reader, data, base_codec::json_str(key)) {
+        Ok(Some((runtime, pairs, current))) => {
+          let paths : Array[base_codec::Json] = []
+          for pair in pairs {
+            if pair.1 != runtime {
+              paths.push(base_codec::json_obj([("path", base_codec::json_str(pair.0)), ("runtime", base_codec::json_str(pair.1))]))
+            } else {
+              paths.push(base_codec::json_str(pair.0))
+            }
+          }
+          reply(Ok(base_codec::json_obj([
+            ("runtime", base_codec::json_str(runtime)),
+            ("paths", base_codec::json_arr(paths)),
+            ("current", base_codec::json_bool(current)),
+          ])))
+        }
+        Ok(None) => reply(Ok(base_codec::json_null()))
+        Err(e) => reply(Err(rpc_err(readops_core::read_error_message(e))))
+      }
+    },
+    page: fn(key : String, before : Int, limit : Int, in_brief : Bool, reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit) -> Unit {
+      let eff_before = if before > 0 { before } else { 2147483647 }
+      let args : Array[(String, base_codec::Json)] = [
+        ("key", base_codec::json_str(key)),
+        ("before", base_codec::json_str(eff_before.to_string())),
+      ]
+      if limit > 0 { args.push(("limit", base_codec::json_str(limit.to_string()))) }
+      if in_brief { args.push(("brief", base_codec::json_str("1"))) }
+      let ask = base_codec::json_obj([("args", base_codec::json_obj(args))])
+      match readops_local::timeline(db, reader, data, ask) {
+        Ok(p) => reply(Ok(p))
+        Err(e) => reply(Err(rpc_err(readops_core::read_error_message(e))))
+      }
+    },
+    state: fn(key : String, reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit) -> Unit {
+      // `live.pion:2792` expects the raw `states` array (or null), not the `{states:[...]}` wrapper.
+      let args = base_codec::json_obj([("key", base_codec::json_str(key))])
+      match readops_local::transcript_state(db, reader, data, args) {
+        Ok(st) => reply(Ok(match base_codec::json_get(st, "states") { Some(v) => v; None => base_codec::json_null() }))
+        Err(e) => reply(Err(rpc_err(readops_core::read_error_message(e))))
+      }
+    },
+    tail_read: fn(runtime : String, st : base_codec::Json, reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit) -> Unit {
+      let args = base_codec::json_obj([("runtime", base_codec::json_str(runtime)), ("state", st)])
+      match readops_local::tail_read(reader, args) {
+        Ok(res) => reply(Ok(res))
+        Err(e) => reply(Err(rpc_err(readops_core::read_error_message(e))))
+      }
+    },
+    on_held_told: fn(key : String, msg : base_codec::Json) -> Unit {
+      on_live(key, base_codec::json_stringify(msg))
+    },
+    on_length: fn(key : String, n : Int) -> Unit {
+      live_write_transcript_length(db, key, n)
+    },
+    on_count: fn(key : String) -> Unit { on_count_cb(key) },
+    on_log: fn(lvl : String, msg : String, _fields : base_codec::Json) -> Unit {
+      if lvl == "error" || lvl == "warn" { on_log_line("live(" + lvl + "): " + msg) }
+    },
+    usage_of: fn(key : String) -> Option[base_codec::Json] { live_session_usage(db, reader, key) },
+    identity_of: fn(key : String) -> Option[base_codec::Json] { live_session_identity(db, key) },
+  }
+}
+
+fn Remoting::live_ports(self : Remoting) -> station_sessions_host::LiveHostPorts {
+  live_ports_for(
+    self.db,
+    self.data,
+    fn(key : String, text : String) -> Unit { self.events.tell_live(key, text) },
+    fn(line : String) -> Unit { io_eprintln(self.world(), line) },
+    on_count_cb=fn(key : String) -> Unit { (self.on_usage_count)(key) },
+  )
+}
+
+fn Remoting::notify_usage_counted(self : Remoting, key : String) -> Unit {
+  match self.hosts {
+    Some(h) => h.live.notify_usage(key)
+    None => ()
+  }
+}
+
+fn spare_open_keys(ev : MemberEvents, viewer : host_mesh::Viewer, path : String) -> Array[String] {
+  let out : Array[String] = []
+  for key in query_params(path, "open") {
+    if key == "" || out.contains(key) { continue }
+    if ev.sees(viewer, base_codec::json_obj([("session", base_codec::json_str(key))])) {
+      out.push(key)
+      if out.length() >= 16 { break }
+    }
+  }
+  out
+}
+
+fn open_live_watch_hub() -> station_sessions_host::LiveFsWatchHub {
+  station_sessions_host::LiveFsWatchHub::new_with(
+    LIVE_WATCH_BASE,
+    fn(p : String) -> Bool { station_sys::stat_raw_err(p).is_ok() },
+    fn(ev_id : Int64, p : String) -> Option[Int64] { match station_sys::fs_watch_open(ev_id, p) { Some(h) => Some(h.id); None => None } },
+    fn(h : Int64) -> Bool { (station_sys::FsWatchHandle::{ id: h }).close() },
+  )
+}
+
+fn parse_nonneg_query_int(raw : String) -> Option[Int] {
+  let s = raw.trim()
+  if s == "" { return None }
+  let body = if s.starts_with("+") { s.slice(1, s.length()) } else { s }
+  if body == "" { return None }
+  let bs = body.to_bytes()
+  for i in 0..<bs.length() {
+    let ch = bs[i].to_int()
+    if ch < 48 || ch > 57 { return None }
+  }
+  match base_codec::parse_int64_str(body) {
+    Some(n) if n >= 0L => Some(if n > 2147483647L { 2147483647 } else { n.to_int() })
+    _ => None
+  }
+}
+
+/// Subscribes explicit `live=<key>&from=<n>&last=<m>` query entries by index (`station/src/api/routes/events.ts:20-32`):
+/// - Each `live[i]` pairs with `from[i]` (default 0) and `last[i]` (`0` or missing => `None`, i.e. unbounded from `from[i]`).
+/// - `open=<key>` under `running=1&spare=1` is NEVER subscribed here (it only filters running-session live broadcasts).
+fn attach_member_live_subs(
+  ev : MemberEvents,
+  tok : Int64,
+  client : EventClient,
+  ask : host_mesh::MemberAsk,
+  lh : station_sessions_host::LiveHost,
+) -> Unit {
+  let lives = query_params(ask.path, "live")
+  let froms = query_params(ask.path, "from")
+  let lasts = query_params(ask.path, "last")
+  let brief = query_param(ask.path, "brief") == Some("1")
+  for i in 0..<lives.length() {
+    let key = lives[i]
+    if key == "" || !ev.sees(ask.viewer, base_codec::json_obj([("session", base_codec::json_str(key))])) {
+      continue
+    }
+    let from_i = if i < froms.length() {
+      match base_codec::parse_int64_str(froms[i].trim()) {
+        Some(n) if n > 0L => if n > 2147483647L { 2147483647 } else { n.to_int() }
+        _ => 0
+      }
+    } else {
+      0
+    }
+    let last_i = if i < lasts.length() {
+      match parse_nonneg_query_int(lasts[i]) {
+        Some(n) if n > 0 => Some(n)
+        _ => None
+      }
+    } else {
+      None
+    }
+    let sid = lh.subscribe(key, from_i, last_i, brief, fn(msg : base_codec::Json) -> Unit {
+      tell_live_to_member(ev, tok, key, msg)
+    })
+    if sid > 0 {
+      client.live_subs.push(fn() -> Unit { lh.unsubscribe(key, sid) })
+    }
+  }
+}
+
+fn tell_live_to_member(ev : MemberEvents, token : Int64, key : String, msg : base_codec::Json) -> Unit {
+  let client = match ev.clients.get(token) { Some(c) => c; None => return }
+  if !ev.sees(client.ask.viewer, base_codec::json_obj([("session", base_codec::json_str(key))])) { return }
+  let payload = match msg {
+    Obj(fields) => {
+      let merged : Array[(String, base_codec::Json)] = []
+      for kv in fields { if kv.0 != "key" { merged.push(kv) } }
+      merged.push(("key", base_codec::json_str(key)))
+      base_codec::json_stringify(base_codec::json_obj(merged))
+    }
+    _ => base_codec::json_stringify(msg)
+  }
+  let _ = client.ask.more("event: live\ndata: " + payload + "\n\n", false)
+}

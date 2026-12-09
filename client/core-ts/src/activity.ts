@@ -12,12 +12,30 @@ export function toolName(tool: string): string {
   return s;
 }
 
+/// Unwraps Antigravity CLI 1.5.26+ lazy-MCP calls (`tool: "MCP Tool <name>"` with
+/// `{ ServerName, ToolName, Arguments }`) from stations that have not normalized them yet.
+export function unwrapMcpCall(tool: string, raw: Record<string, J> | null): [string, Record<string, J> | null] {
+  if (!tool.startsWith("MCP Tool ") || raw === null) return [tool, raw];
+  const srv = typeof raw.ServerName === "string" ? raw.ServerName : "";
+  const tn = typeof raw.ToolName === "string" ? raw.ToolName : "";
+  const inner = raw.Arguments !== null && typeof raw.Arguments === "object" && !Array.isArray(raw.Arguments) ? raw.Arguments : null;
+  if (srv !== "" && tn !== "") return [`mcp__${srv}__${tn}`, inner ?? {}];
+  if (inner !== null && Object.keys(raw).length === 1) return [tool.slice(9), inner];
+  return [tool, raw];
+}
+
+/// Normalizes a call's tool name and parsed input object together (including agy 1.5.26+ `MCP Tool` wrappers).
+export function callArgs(tool: string, text: string): [string, Record<string, J> | null] {
+  const [t, a] = unwrapMcpCall(tool, args(text));
+  return [toolName(t), a];
+}
+
 /// What kind of thing a tool does, for its icon and its verb. Claude Code's names, Codex's, DeepSeek Harness's
 /// (lowercase: read, bash, …), and ACP/Antigravity's ("File …", read_file, edit_file, write_file, run_command, …).
 export function kindOf(tool: string, input?: string | Record<string, J> | null): string {
-  const name = toolName(tool);
+  const [unwrappedTool, a] = unwrapMcpCall(tool, typeof input === "string" ? args(input) : input ?? null);
+  const name = toolName(unwrappedTool);
   if (name.endsWith(" on Web")) return "web";
-  const a = typeof input === "string" ? args(input) : input ?? null;
   if (
     name.startsWith("File ") ||
     name === "read_file" ||
@@ -143,10 +161,10 @@ export function kindOf(tool: string, input?: string | Record<string, J> | null):
 /// tool can do many different things, so its importance is not guessed from its words. Routine reads, searches and
 /// remote task status checks can instead be coalesced when the agent moves on at once.
 export function importantCall(tool: string, input: string): boolean {
-  const name = toolName(tool);
+  const [name, a] = callArgs(tool, input);
   const kind = kindOf(tool, input);
   if (kind === "edit" || kind === "agent") return true;
-  if (name === "station_task") return args(input)?.action === "start";
+  if (name === "station_task") return a?.action === "start";
   return ["request_user_input", "request_user_input_async", "chat_create", "session_send", "job_start"].includes(name);
 }
 
@@ -251,15 +269,29 @@ function taskOf(a: Record<string, J>): string {
   return name || (typeof a.command === "string" ? commandLine(a.command) : "");
 }
 
+const taskCallKept = new WeakMap<object, { text: string; entry: [string, string] | null }>();
+const agentCallKept = new WeakMap<object, { text: string; callId: string; label: string | null; ids: string[] }>();
+const agentResultKept = new WeakMap<object, { text: string; aid: string | null; chatKey: string | null }>();
+const agentNotifKept = new WeakMap<object, { text: string; pairs: [string, string][] }>();
+
 /// The tasks a transcript prepares on other stations (station_task prepare), by `<station>/<key>`: what each runs.
 export function tasksOf(timeline: J[]): Map<string, string> {
   const out = new Map<string, string>();
   for (const e of timeline) {
-    if (e?.kind !== "tool_call" || typeof e.tool !== "string" || toolName(e.tool) !== "station_task" || typeof e.text !== "string") continue;
-    const a = args(e.text);
-    if (a?.action !== "prepare" || typeof a.station !== "string" || typeof a.key !== "string") continue;
-    const what = taskOf(a);
-    if (what) out.set(`${a.station}/${a.key}`, what);
+    if (e?.kind !== "tool_call" || typeof e.tool !== "string" || typeof e.text !== "string") continue;
+    if (toolName(e.tool) !== "station_task" && !e.tool.startsWith("MCP Tool ")) continue;
+    let kept = taskCallKept.get(e);
+    if (kept === undefined || kept.text !== e.text) {
+      const [name, a] = callArgs(e.tool, e.text);
+      let entry: [string, string] | null = null;
+      if (name === "station_task" && a?.action === "prepare" && typeof a.station === "string" && typeof a.key === "string") {
+        const what = taskOf(a);
+        if (what) entry = [`${a.station}/${a.key}`, what];
+      }
+      kept = { text: e.text, entry };
+      taskCallKept.set(e, kept);
+    }
+    if (kept.entry !== null) out.set(kept.entry[0], kept.entry[1]);
   }
   return out;
 }
@@ -284,40 +316,65 @@ export function agentsOf(timeline: J[], threads?: J[]): Map<string, string> {
   let lastLabel = "";
   for (const e of timeline) {
     if (e?.kind === "tool_call" && typeof e.tool === "string" && typeof e.text === "string") {
-      const name = toolName(e.tool);
-      if (!["Agent", "Task", "spawn_agent", "subagent", "invoke_subagent", "chat_create", "swarm"].includes(name)) continue;
-      const a = args(e.text);
-      if (!a) continue;
-      const cand = [a.name, a.Role, a.role, a.title, a.description, a.subagent_type, a.TypeName, a.task_name].find(
-        (v) => typeof v === "string" && v.trim() !== "" && !isOpaqueId(v.trim()),
-      );
-      if (typeof cand === "string") {
-        const label = firstLine(cand);
-        lastLabel = label;
-        if (typeof e.callId === "string" && e.callId) byCallId.set(e.callId, label);
-        for (const idField of [a.agent_id, a.id, a.chat]) {
-          if (typeof idField === "string" && idField.trim() !== "") out.set(idField.trim(), label);
+      const quickName = toolName(e.tool);
+      const isAgentTool = (n: string) => ["Agent", "Task", "spawn_agent", "subagent", "invoke_subagent", "chat_create", "swarm"].includes(n);
+      if (!isAgentTool(quickName) && !e.tool.startsWith("MCP Tool ")) continue;
+      const cid = typeof e.callId === "string" ? e.callId : "";
+      let kept = agentCallKept.get(e);
+      if (kept === undefined || kept.text !== e.text || kept.callId !== cid) {
+        const [name, a] = callArgs(e.tool, e.text);
+        let label: string | null = null;
+        const ids: string[] = [];
+        if (isAgentTool(name) && a) {
+          const cand = [a.name, a.Role, a.role, a.title, a.description, a.subagent_type, a.TypeName, a.task_name].find(
+            (v) => typeof v === "string" && v.trim() !== "" && !isOpaqueId(v.trim()),
+          );
+          if (typeof cand === "string") {
+            label = firstLine(cand);
+            for (const idField of [a.agent_id, a.id, a.chat]) {
+              if (typeof idField === "string" && idField.trim() !== "") ids.push(idField.trim());
+            }
+          }
         }
+        kept = { text: e.text, callId: cid, label, ids };
+        agentCallKept.set(e, kept);
+      }
+      if (kept.label !== null) {
+        lastLabel = kept.label;
+        if (kept.callId) byCallId.set(kept.callId, kept.label);
+        for (const id of kept.ids) out.set(id, kept.label);
       }
     } else if (e?.kind === "tool_result" && typeof e.text === "string") {
       const label = (typeof e.callId === "string" ? byCallId.get(e.callId) : undefined) ?? lastLabel;
       if (!label) continue;
-      const aid = /\b(?:agentId|agent_id|conversationId|Conversation ID|task_id)["'\s:=]+["']?([A-Za-z0-9_-]{6,})/i.exec(e.text)?.[1];
-      if (aid) out.set(aid, label);
-      const chatKey = /\/chats\/(c-[A-Za-z0-9_-]+)/.exec(e.text)?.[1];
-      if (chatKey) out.set(chatKey, label);
-    } else if (e?.kind === "user" && typeof e.text === "string" && e.text.includes("<task-notification>")) {
-      const re = /<task-notification>([\s\S]*?)<\/task-notification>/g;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(e.text)) !== null) {
-        const block = m[1] ?? "";
-        const tid = /<task-id>([^<]+)<\/task-id>/.exec(block)?.[1]?.trim();
-        const sum = /<summary>([\s\S]*?)<\/summary>/.exec(block)?.[1]?.trim() ?? "";
-        const said = /^Agent "([\s\S]*)" (?:completed|failed|finished|was stopped)/.exec(sum)?.[1]?.trim();
-        if (tid && said && !isOpaqueId(said)) {
-          out.set(tid, firstLine(said));
-        }
+      let kept = agentResultKept.get(e);
+      if (kept === undefined || kept.text !== e.text) {
+        const aid = /\b(?:agentId|agent_id|conversationId|Conversation ID|task_id)["'\s:=]+["']?([A-Za-z0-9_-]{6,})/i.exec(e.text)?.[1] ?? null;
+        const chatKey = /\/chats\/(c-[A-Za-z0-9_-]+)/.exec(e.text)?.[1] ?? null;
+        kept = { text: e.text, aid, chatKey };
+        agentResultKept.set(e, kept);
       }
+      if (kept.aid !== null) out.set(kept.aid, label);
+      if (kept.chatKey !== null) out.set(kept.chatKey, label);
+    } else if (e?.kind === "user" && typeof e.text === "string" && e.text.includes("<task-notification>")) {
+      let kept = agentNotifKept.get(e);
+      if (kept === undefined || kept.text !== e.text) {
+        const pairs: [string, string][] = [];
+        const re = /<task-notification>([\s\S]*?)<\/task-notification>/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(e.text)) !== null) {
+          const block = m[1] ?? "";
+          const tid = /<task-id>([^<]+)<\/task-id>/.exec(block)?.[1]?.trim();
+          const sum = /<summary>([\s\S]*?)<\/summary>/.exec(block)?.[1]?.trim() ?? "";
+          const said = /^Agent "([\s\S]*)" (?:completed|failed|finished|was stopped)/.exec(sum)?.[1]?.trim();
+          if (tid && said && !isOpaqueId(said)) {
+            pairs.push([tid, firstLine(said)]);
+          }
+        }
+        kept = { text: e.text, pairs };
+        agentNotifKept.set(e, kept);
+      }
+      for (const [tid, label] of kept.pairs) out.set(tid, label);
     }
   }
   return out;
@@ -326,8 +383,7 @@ export function agentsOf(timeline: J[], threads?: J[]): Map<string, string> {
 /// A call of still.fail's own tools said in words rather than by its name: what it does on which station (station_task,
 /// station_file), the tools it loads (ToolSearch's `select:`), and still.fail's workspace/chat/job/skill tools; null for any other.
 export function told(tool: string, input: string, known: Known = {}): string | null {
-  const name = toolName(tool);
-  const a = args(input);
+  const [name, a] = callArgs(tool, input);
   if (name.endsWith(" on Web")) {
     const q = typeof a?.query === "string" && a.query ? firstLine(a.query) : firstLine(name.slice(0, -7).replace(/^["']|["']$/g, ""));
     return q ? t("core-logic.activity.web.searchFor", { query: q }) : t("core-logic.activity.web.search");
@@ -520,7 +576,8 @@ export function told(tool: string, input: string, known: Known = {}): string | n
 export function doing(tool: string, input: string, known: Known = {}): string {
   const own = told(tool, input, known);
   if (own) return own;
-  const a = args(input) ?? {};
+  const [unwrappedTool, rawA] = unwrapMcpCall(tool, args(input));
+  const a = rawA ?? {};
   const desc = typeof a.description === "string"
     ? a.description
     : typeof a.toolSummary === "string"
@@ -530,7 +587,7 @@ export function doing(tool: string, input: string, known: Known = {}): string {
     : "";
   const said = firstLine(desc);
   if (said) return said;
-  const kind = kindOf(tool, a);
+  const kind = kindOf(unwrappedTool, a);
   const keys =
     kind === "search"
       ? ["pattern", "Pattern", "query", "Query", "queries", "path", "Path", "target_directory", "DirectoryPath", "SearchDirectory", "SearchPath", "file_path", "url"]
@@ -547,13 +604,14 @@ export function doing(tool: string, input: string, known: Known = {}): string {
     target = kind === "read" || kind === "edit" ? (line.split(/[/\\]/).filter(Boolean).pop() ?? line) : line;
     break;
   }
-  if (!target && tool.startsWith("File ")) {
-    const p = cleanPath(tool.slice(5).trim());
+  const tname = toolName(unwrappedTool);
+  if (!target && unwrappedTool.startsWith("File ")) {
+    const p = cleanPath(unwrappedTool.slice(5).trim());
     target = p.split(/[/\\]/).filter(Boolean).pop() ?? p;
-  } else if (!target && kind === "command" && !["Bash", "bash", "run_command", "run_terminal_command", "exec", "exec_command", "shell", "local_shell"].includes(toolName(tool))) {
-    target = firstLine(summaryCommand(toolName(tool)));
+  } else if (!target && kind === "command" && !["Bash", "bash", "run_command", "run_terminal_command", "exec", "exec_command", "shell", "local_shell"].includes(tname)) {
+    target = firstLine(summaryCommand(tname));
   }
-  return `${kind === "other" ? toolName(tool) : verb(kind)} ${target}`.trim();
+  return `${kind === "other" ? tname : verb(kind)} ${target}`.trim();
 }
 
 /// Milliseconds since the epoch of an RFC 3339 time; null for anything else.

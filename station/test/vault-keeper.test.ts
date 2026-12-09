@@ -3,6 +3,8 @@
 // the ssh-agent's signatures, output with the value hidden, and a request from the tool to the grant. Servers listen on
 // loopback ports of the run's own; nothing waits on time (the keeper's clock is the test's).
 import assert from "node:assert/strict";
+
+import { requestRefusalCode, vaultRefusalCode } from "../src/vault/refusal-codes.ts";
 import { type KeyObject, X509Certificate, createPublicKey, generateKeyPairSync, randomBytes, sign as nodeSign, verify } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { type IncomingMessage, request as httpRequest } from "node:http";
@@ -87,6 +89,7 @@ test("a prepared grant checks its box and expiry again when it is taken", () => 
   assert.equal(typeof takeOld, "function");
   keeper.open(old.id);
   assert.match((takeOld as () => string | null)()!, /no longer holds the request's box/);
+  assert.equal(requestRefusalCode((takeOld as () => string | null)()!)?.key, "station.refused.request.lostOnRestart");
   assert.equal(typeof keeper.usable(old.session, old.id), "string");
 
   const expiring = requestOf("r_expiring", keeper.open("r_expiring"));
@@ -551,6 +554,7 @@ for (const action of ["grant", "save"] as const) for (const changed of ["vault",
       const why = action === "grant" ? secrets.grant(w.state, "alice", grant)
         : secrets.saved(w.state, "alice", { request: id, vault: VAULT, grant });
       assert.match(why!, /vault or item changed/);
+      assert.equal(vaultRefusalCode("vault_refused", why!)?.key, "station.refused.vault.itemChanged");
       assert.equal(secrets.keeper.waiting(id), true);
       assert.equal(secrets.held("s1").length, 0);
       assert.equal(db.prepare("SELECT status FROM vault_requests WHERE ws=? AND id=?").get(WS, id)?.status, "pending");
@@ -744,6 +748,7 @@ test("the plain library (no security mode): listed for its owner's chats, decide
     const [pending] = secrets.pending(ws, null, bob);
     lock = world().state;
     assert.match(secrets.grantPlain(ws, lock, bob.email, { request: pending!.id, scope: "once" })!, /moved into the encrypted vault/);
+    assert.equal(vaultRefusalCode("vault_refused", secrets.grantPlain(ws, lock, bob.email, { request: pending!.id, scope: "once" })!)?.key, "station.refused.vault.nowEncrypted");
     assert.equal(secrets.denyPlain(ws, bob.email, { request: pending!.id }), null);
     await third;
   } finally {

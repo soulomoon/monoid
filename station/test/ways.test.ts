@@ -158,11 +158,21 @@ test("a member's device reads and changes the ways; a read-only member only read
   assert.deepEqual(said.relays, [{ url: "https://relay.pvg.test:8445", by: "Ana" }]);
   assert.equal(waysRoute(s.cloud, "POST", body({ way: "lan", on: false }), viewer())[0], 200);
   assert.deepEqual((waysRoute(s.cloud, "GET", Buffer.alloc(0), viewer())[1] as any).off, ["lan"]);
-  assert.equal(waysRoute(s.cloud, "POST", body({ relays: ["ftp://x"] }), viewer())[0], 400);
+  const badUrl = waysRoute(s.cloud, "POST", body({ relays: ["ftp://x"] }), viewer());
+  assert.equal(badUrl[0], 400);
+  assert.deepEqual((badUrl[1] as any).errorCode, { key: "station.refused.relay.badUrl" });
+  const unknown = waysRoute(s.cloud, "POST", body({ way: "nope", on: true }), viewer());
+  assert.deepEqual([unknown[0], (unknown[1] as any).errorCode], [400, { key: "station.refused.relay.noSuchWay" }]);
+  const many = waysRoute(s.cloud, "POST", body({ relays: Array.from({ length: 5 }, (_, i) => `https://r${i}.pvg.test:8445`) }), viewer());
+  assert.deepEqual([many[0], (many[1] as any).errorCode], [400, { key: "station.refused.relay.tooMany", args: { limit: 4 } }]);
   assert.equal(waysRoute(s.cloud, "POST", body({ nothing: true }), viewer())[0], 400);
   assert.equal(waysRoute(s.cloud, "POST", body({ way: "lan", on: true }), viewer("viewer"))[0], 403);
   for (const u of [...OURS]) waysRoute(s.cloud, "POST", body({ way: u, on: false }), viewer());
-  assert.equal(waysRoute(s.cloud, "POST", body({ way: "https://relay.pvg.test:8445", on: false }), viewer())[0], 409);
+  const last = waysRoute(s.cloud, "POST", body({ way: "https://relay.pvg.test:8445", on: false }), viewer());
+  assert.equal(last[0], 409);
+  assert.deepEqual((last[1] as any).errorCode, { key: "station.refused.relay.lastOn" });
+  // (a refusal this route words itself keeps no code: the key set is the ways' own four)
+  assert.equal((waysRoute(s.cloud, "POST", body({ nothing: true }), viewer())[1] as any).errorCode, undefined);
 });
 
 test("an agent adds a relay only once this station reached it as one, by its chat's name", async () => {

@@ -105,6 +105,10 @@ export const work = {
   /// Models a control's panel annotated with how each runs picked there (choose.ts #pick: each option's `usual`, its
   /// words, its star): a panel's, never a page's.
   annotated: 0,
+  /// Other-workspace rows that matched a query's title and entered bounded ranking (refs.ts `searchOutside`), and
+  /// chosen other-workspace rows copied with outside workspace markers (views.ts `#outsideFound`).
+  outsideRanked: 0,
+  outsideCopied: 0,
 };
 
 export type Work = typeof work;

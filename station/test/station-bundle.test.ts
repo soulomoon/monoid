@@ -19,7 +19,7 @@ test("a station release includes every worker built, including workers in new di
     for (const path of ["bin/stillfail", "bin/stillfail.cmd", "bin/stillfail.ps1", ".node-version", "natives/stillfail-station",
       "natives/stillfail-station-w.exe", "natives/mesh.node", "natives/stillfail-runner", "natives/stillfail-rescue", "natives/stillfail-rescue.exe",
       "natives/stillfail-screen.exe", "natives/stillfail-screen-linux", "natives/agent-desktop.exe", "natives/ghostty-vt.dll",
-      "natives/stillfail-pion", "natives/stillfail-pion.exe", "natives/stillfail-station-pion", "natives/stillfail-station-pion.exe",
+      "natives/stillfail-pion", "natives/stillfail-pion.exe", "natives/stillfail-station-pion", "natives/stillfail-station-pion.exe", "natives/stillfail-cli", "natives/stillfail-cli.exe",
       "natives/still.fail Helper.app/Contents/MacOS/helper"]) file(path);
     // the lock's and vault's rules in Pion (shared/rules-runtime.ts PION_RULES_AT), copied whole beside main.js
     for (const path of ["pion/rules/js/rules-wasm.mjs", "pion/rules/js/pion_wasm_rt.mjs", "pion/rules/js/rules.wasm"]) file(path, path);
@@ -31,7 +31,7 @@ case "$1" in
   */posthog-key.ts) mkdir -p "$BUNDLE_TEST_ROOT/dist/admin"; printf '{}' > "$BUNDLE_TEST_ROOT/dist/admin/posthog.json" ;;
   */native.ts) [ "$2" != check-win ] || { printf '%s %s %s %s\\n' "$3" "$4" "$5" "$6" >> "$BUNDLE_TEST_ROOT/check-win.log"; exit 0; }; case "$3" in
     launcher) name=stillfail-station ;; mesh) name=mesh.node ;; runner) name=stillfail-runner ;; rescue) name=stillfail-rescue; case "$4" in win32-*) name=stillfail-rescue.exe ;; esac ;;
-    helper) name='still.fail Helper.app' ;; pion-reader) name=stillfail-pion; case "$4" in win32-*) name=stillfail-pion.exe ;; esac ;; station-pion) name=stillfail-station-pion; case "$4" in win32-*) name=stillfail-station-pion.exe ;; esac ;; screen) name=stillfail-screen.exe ;; screen-linux) name=stillfail-screen-linux ;; agent-desktop) name=agent-desktop.exe ;;
+    helper) name='still.fail Helper.app' ;; pion-reader) name=stillfail-pion; case "$4" in win32-*) name=stillfail-pion.exe ;; esac ;; station-pion) name=stillfail-station-pion; case "$4" in win32-*) name=stillfail-station-pion.exe ;; esac ;; cli) name=stillfail-cli; case "$4" in win32-*) name=stillfail-cli.exe ;; esac ;; screen) name=stillfail-screen.exe ;; screen-linux) name=stillfail-screen-linux ;; agent-desktop) name=agent-desktop.exe ;;
     *) exit 1 ;;
   esac; printf '%s/natives/%s\\n' "$BUNDLE_TEST_ROOT" "$name" ;;
   */installers.ts) : ;;
@@ -65,9 +65,10 @@ done
       assert.equal(existsSync(join(station, "linux-portal.py")), platform.startsWith("linux-"));
       assert.equal(existsSync(join(station, "linux-gamepad.py")), platform.startsWith("linux-"));
       assert.equal(existsSync(join(station, "stillfail-screen-linux")), platform.startsWith("linux-"), `${platform}: native Linux screen helper`);
-      // the Pion reader (scripts/native.ts `pion-reader`) and opt-in full Pion station (`station-pion`), every platform's
-      assert.ok(existsSync(join(station, win ? "stillfail-pion.exe" : "stillfail-pion")), `${platform}: the Pion reader`);
+      // Multi-call Pion binary (`stillfail-station-pion`, symlinked as `stillfail-pion` on Unix; Windows resolves `stillfail-station-pion.exe` directly).
       assert.ok(existsSync(join(station, win ? "stillfail-station-pion.exe" : "stillfail-station-pion")), `${platform}: the Pion station`);
+      assert.equal(existsSync(join(station, win ? "stillfail-pion.exe" : "stillfail-pion")), !win, `${platform}: Unix symlink, no Windows duplicate`);
+      assert.ok(existsSync(join(station, win ? "stillfail-cli.exe" : "stillfail-cli")), `${platform}: stillfail-cli, each job's stillfail-job`);
       assert.ok(existsSync(join(root, "out/stillfail/rescue", win ? "stillfail-rescue.exe" : "stillfail-rescue")), `${platform}: the rescue daemon seed`);
       assert.equal(existsSync(join(station, "stillfail-screen.exe")), win, `${platform}: the Windows screen helper`);
       assert.equal(existsSync(join(station, "agent-desktop.exe")), win, `${platform}: agent-desktop`);
@@ -92,7 +93,7 @@ test("a bundle told the station is built takes dist/admin and station/dist as th
     mkdirSync(join(root, "scripts"), { recursive: true });
     cpSync(fileURLToPath(new URL("../../scripts/station-bundle.sh", import.meta.url)), join(root, "scripts/station-bundle.sh"));
     for (const path of ["bin/stillfail", ".node-version", "natives/stillfail-station", "natives/mesh.node", "natives/stillfail-runner",
-      "natives/stillfail-rescue", "natives/stillfail-pion", "natives/stillfail-station-pion", "natives/stillfail-screen-linux",
+      "natives/stillfail-rescue", "natives/stillfail-pion", "natives/stillfail-station-pion", "natives/stillfail-cli", "natives/stillfail-screen-linux",
       "pion/rules/js/rules-wasm.mjs", "pion/rules/js/pion_wasm_rt.mjs", "pion/rules/js/rules.wasm"]) file(path);
     file("dist/admin/posthog.json", "built before");
     file("station/dist/main.js", "built before");
@@ -101,7 +102,7 @@ set -eu
 case "$1" in
   */posthog-key.ts) echo "posthog-key.ts run again" >&2; exit 9 ;;
   */native.ts) [ "$2" != check-win ] || { printf '%s %s %s %s\\n' "$3" "$4" "$5" "$6" >> "$BUNDLE_TEST_ROOT/check-win.log"; exit 0; }; case "$3" in
-    launcher) name=stillfail-station ;; mesh) name=mesh.node ;; runner) name=stillfail-runner ;; rescue) name=stillfail-rescue ;; pion-reader) name=stillfail-pion ;; station-pion) name=stillfail-station-pion ;;
+    launcher) name=stillfail-station ;; mesh) name=mesh.node ;; runner) name=stillfail-runner ;; rescue) name=stillfail-rescue ;; pion-reader) name=stillfail-pion ;; station-pion) name=stillfail-station-pion ;; cli) name=stillfail-cli ;;
     screen-linux) name=stillfail-screen-linux ;; *) exit 1 ;;
   esac; printf '%s/natives/%s\\n' "$BUNDLE_TEST_ROOT" "$name" ;;
   */installers.ts) : ;;

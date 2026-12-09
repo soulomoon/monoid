@@ -20,6 +20,7 @@
 // Android's are `core_secure_android.c`'s (the Keystore, through dev.mbui.CoreHost): built for Android, this file
 // fails every call closed, never keeping a value in a plain file there.
 #include "core_secure.h"
+#include "core_secure_slot.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -248,61 +249,24 @@ static int keyring(const char *dir) {
   return kr_there;
 }
 
-// `p`'s real path (malloc'd), else `p` as it is.
-static char *real_or_same(const char *p) {
-  char *r = realpath(p, NULL);
-  if (r) return r;
-  r = strdup(p);
-  if (!r) abort();
-  return r;
-}
-
-// A key's marker: none, this file's (exactly "dir\n"), linux_core.c's (exactly empty: as it writes it), or not read
-// (anything else, a cut or spoilt one too: `errno` EINVAL).
-enum { MARK_NONE, MARK_DIR, MARK_LEGACY, MARK_ERR };
-static int kr_marker(const char *kr_path) {
-  int fd = open(kr_path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return errno == ENOENT ? MARK_NONE : MARK_ERR;
-  char b[5];
-  ssize_t n;
-  do n = read(fd, b, sizeof b);
-  while (n < 0 && errno == EINTR);
-  int e = errno;
-  close(fd);
-  if (n == 0) return MARK_LEGACY;
-  if (n == 4 && !memcmp(b, "dir\n", 4)) return MARK_DIR;
-  errno = n < 0 ? e : EINVAL;
-  return MARK_ERR;
-}
+// A key's marker (core_secure_slot.h): none, this file's (exactly "dir\n"), linux_core.c's (exactly empty: as it writes
+// it), or not read (anything else, a cut or spoilt one too: `errno` EINVAL).
+enum { MARK_NONE = CORE_SECURE_MARK_NONE, MARK_DIR = CORE_SECURE_MARK_DIR, MARK_LEGACY = CORE_SECURE_MARK_LEGACY, MARK_ERR = CORE_SECURE_MARK_ERR };
 
 // The slot of a key of `<data>/secure` whose marker is `kr_path` (malloc'd into `*slot`: the data directory's real
 // path; NULL for linux_core.c's schema, where its marker is in its default directory) and that marker's kind in
 // `*mark`: 0, else -1 with `why` (a marker not read).
 static int kr_slot_for(const char *secure, const char *kr_path, char **slot, int *mark, const char *op, char *why, size_t wl) {
   *slot = NULL;
-  *mark = kr_marker(kr_path);
+  *mark = core_secure_marker(kr_path);
   if (*mark == MARK_ERR) {
     snprintf(why, wl, "%s: marker not read (%s)", op, strerror(errno));
     return -1;
   }
-  size_t n = strlen(secure);
-  char *data = strdup(secure);
-  if (!data) abort();
-  if (n > 7 && !strcmp(data + n - 7, "/secure")) data[n - 7] = 0;
-  *slot = real_or_same(data);
-  free(data);
-  if (*mark != MARK_LEGACY) return 0;
-  // (only `$HOME/.local/share`'s: two sessions with other XDG_DATA_HOMEs on one keyring never share an item)
-  const char *home = getenv("HOME");
-  char def[4096];
-  if (home && *home && snprintf(def, sizeof def, "%s/.local/share/fail.still.mbui/core", home) < (int)sizeof def) {
-    char *d = real_or_same(def);
-    int same = !strcmp(d, *slot);
-    free(d);
-    if (same) {
-      free(*slot);
-      *slot = NULL;
-    }
+  *slot = core_secure_dir_slot(secure);
+  if (*mark == MARK_LEGACY && core_secure_default_dir(*slot)) {
+    free(*slot);
+    *slot = NULL;
   }
   return 0;
 }
@@ -924,3 +888,10 @@ void pion_core_secure_ask(int64_t id, const char *reason, int64_t reason_len) {
 
 // kept.read, listen.* and picked.* (core_app_calls.h): linux_core.c's, a saved file read on the core's thread.
 #include "core_app_calls.h"
+
+void *pion_core_collate_names(const char *ask, int64_t ask_len, int64_t *out_len) {
+  (void)ask;
+  (void)ask_len;
+  *out_len = 0;
+  return NULL;
+}

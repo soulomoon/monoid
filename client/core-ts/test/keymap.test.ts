@@ -55,8 +55,14 @@ test("the_keymap_is_the_actions_own_keys_and_on_the_desktop_those_changed_there"
   ]);
   assert.equal(of(km, "chat.said.prev").labels[0], "Alt+Shift+↑");
   assert.equal(of(km, "chat.find").changed, false);
-  assert.equal(of(km, "nav.back").listed, false);
-  assert.equal(of(km, "nav.back").text, t("web-main.shortcuts.unset"));
+  // Back and forward are a page's too (and a tablet's keyboard's); the desktop app's own stay its alone.
+  assert.deepEqual([of(km, "nav.back").keys, of(km, "nav.back").listed, of(km, "nav.back").text], [["Mod+["], true, "Ctrl+["]);
+  assert.deepEqual([of(km, "nav.forward").keys, of(km, "nav.forward").listed, of(km, "nav.forward").text], [["Mod+]"], true, "Ctrl+]"]);
+  assert.equal(of(km, "settings").listed, false);
+  assert.equal(of(km, "settings").text, t("web-main.shortcuts.unset"));
+  // How a message is sent is a page's to choose too: said whichever app this is.
+  assert.deepEqual([km.send.by, km.send.choices.map((c: J) => c.by)], ["enter", ["enter", "mod"]]);
+  assert.equal((view({ device: { app: "ios", mac: true }, sendKey: "mod" }) as J).send.send, "⌘↩");
   assert.equal(of(km, "composer.focus").typing, "no");
   assert.equal(of(km, "chat.latest").typing, "empty");
   assert.equal(of(km, "chat.switch").name, t("web-main.keymap.chat.switch"));

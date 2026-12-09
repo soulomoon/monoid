@@ -1,0 +1,319 @@
+// Parity tests for:
+// - `station/test/archive-policy-current-bounded.test.ts` (full parity)
+// - `station/test/latest-message-bounded.test.ts` (full parity on readops_chats::last_message + observer VM_STEP + production SQL plans)
+// - `station/test/archive-policy-read.test.ts` (incremental: production dec_gather_undecided_page)
+// - `station/test/latest-thread-bounded.test.ts` (incremental: station_store::latest_thread fallback)
+
+import "base_codec"
+import "builders_legacy"
+import "builders_stateful"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+fn alb_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("alb_exec failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn alb_run(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, args) {
+    Ok(_) => ()
+    Err(e) => panic("alb_run failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn alb_plan(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message + " :: " + sql)
+  }
+  let parts : Array[String] = []
+  for r in rows { parts.push(text_column(r, "detail")) }
+  parts.join(" | ")
+}
+
+fn alb_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create :memory:: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  db
+}
+
+test "parity(archive-policy-current-bounded): archive_policy_by_ws and legacy archive_policy_lookup seek per workspace after ANALYZE" {
+  let targets : Array[(String, Option[String], Bool)] = [
+    ("mine", Some("mine"), true),
+    ("home", None, true),
+    ("missing", Some("missing"), false),
+  ]
+  for tc in targets {
+    let (label, target, has_mine) = tc
+    let target_j = match target { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    for other_changes in [40, 400] {
+      let db = alb_open_mem()
+      match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        if has_mine {
+          let _ = t.run(
+            "INSERT INTO archive_policy(id, at, policy, author, summary, ws) VALUES(1, 1, ?1, ?2, 'mine', ?3)",
+            [
+              base_codec::json_str("{\"policy\":\"mine-rule\",\"options\":[{\"id\":\"keep\",\"name\":\"Keep\",\"rubric\":\"keep\",\"archive\":false}]}"),
+              base_codec::json_str("{\"kind\":\"agent\"}"),
+              target_j,
+            ],
+          )?
+        }
+        for i in 0..<other_changes {
+          let id = (i + 2).to_int64()
+          let _ = t.run(
+            "INSERT INTO archive_policy(id, at, policy, author, summary, ws) VALUES(?1, ?1, ?2, ?3, 'other', 'other')",
+            [
+              sql_db::int64_to_json(id),
+              base_codec::json_str("{\"policy\":\"other-rule\",\"options\":[{\"id\":\"keep\",\"name\":\"Keep\",\"rubric\":\"keep\",\"archive\":false}]}"),
+              base_codec::json_str("{\"kind\":\"person\"}"),
+            ],
+          )?
+        }
+        Ok(())
+      }) {
+        Ok(_) => ()
+        Err(e) => panic("seed tx failed: " + e.message)
+      }
+      alb_exec(db, "ANALYZE")
+      let plan = alb_plan(db, station_store::ARCHIVE_POLICY_SQL, [target_j])
+      debug_assert(plan.contains("archive_policy_by_ws"), label + " (" + other_changes.to_string() + ") must seek archive_policy_by_ws: " + plan)
+      debug_assert(!plan.contains("SCAN archive_policy"), label + " must not SCAN archive_policy: " + plan)
+      debug_assert(!plan.contains("USE TEMP B-TREE"), label + " must not use TEMP B-TREE: " + plan)
+      let (id, pol, meta) = match dec_read_policy_for_key(db, target) {
+        Ok(r) => r
+        Err(e) => panic(label + " dec_read_policy_for_key failed: " + e)
+      }
+      if has_mine {
+        debug_assert(id == 1L && pol.policy == "mine-rule", label + " returned expected policy")
+        match meta {
+          Some((at, summary, _)) => debug_assert(at == 1L && summary == "mine", label + " metadata exact")
+          None => panic(label + " missing metadata")
+        }
+      } else {
+        debug_assert(id == 0L && meta is None, label + " missing workspace returns default/None")
+      }
+
+      // Also verify legacy DB path (archive_policy_lookup + archive_policy_lookup_ws) when >= 64 rows exist.
+      if other_changes >= 400 {
+        alb_exec(db, "DROP INDEX archive_policy_by_ws;")
+        match station_store::install_archive_policy_index(db) {
+          Ok(_) => ()
+          Err(e) => panic("install_archive_policy_index: " + e.message)
+        }
+        let mut done = false
+        for _ in 0..<256 {
+          match builders_legacy::policy_step(db) {
+            Ok(true) => { done = true; break }
+            Ok(false) => ()
+            Err(e) => panic("policy_step: " + step_error_text(e))
+          }
+        }
+        debug_assert(done, "legacy policy backfill completed")
+        debug_assert(match station_store::has_legacy_archive_policy(db) { Ok(true) => true; _ => false }, label + " has_legacy_archive_policy == Ok(true)")
+        let comp = match db.first("SELECT complete FROM archive_policy_lookup_meta WHERE id = 1", []) {
+          Ok(Some(r)) => match r.get("complete") { Some(Num(v, _)) => v.to_int64(); _ => -1L }
+          _ => -1L
+        }
+        debug_assert(comp == 1L, label + " archive_policy_lookup_meta.complete == 1")
+        alb_exec(db, "ANALYZE")
+        let mut saw_legacy_sql = false
+        let mut saw_plain_sql = false
+        db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _vm_steps : Int) -> Unit {
+          if sql.contains("archive_policy_lookup") { saw_legacy_sql = true }
+          if sql == station_store::ARCHIVE_POLICY_SQL { saw_plain_sql = true }
+        }))
+        let (lid, lpol, lmeta) = match dec_read_policy_for_key(db, target) {
+          Ok(r) => r
+          Err(e) => panic(label + " legacy dec_read_policy_for_key failed: " + e)
+        }
+        db.set_query_observer(None)
+        debug_assert(saw_legacy_sql && !saw_plain_sql, label + " dec_read_policy_for_key must execute legacy archive_policy_lookup query")
+        if has_mine {
+          debug_assert(lid == 1L && lpol.policy == "mine-rule" && !(lmeta is None), label + " legacy read exact")
+        } else {
+          debug_assert(lid == 0L && lmeta is None, label + " legacy missing read exact")
+        }
+      }
+      db.close()
+    }
+  }
+}
+
+test "parity(latest-message-bounded): trailing edits, legacy letters, DROP INDEX entries_letters, and EXPLAIN QUERY PLAN" {
+  // 1) 40 -> 400 trailing edits: observe production readops_chats::last_message VM_STEP invariance and exact executed SQLs.
+  let db = alb_open_mem()
+  alb_exec(db, "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(10, 'ember', 'CHAT', 'last-message', 1), (11, 'ember', 'CHAT', 'other', 1);")
+  alb_exec(db, "INSERT INTO entries(thread, n, kind, target, author_kind, author, text, at) VALUES(10, 1, 'message', NULL, 'person', 'viewer', 'original', 1);")
+  match builders_stateful::Archive::new(db).step(10L, 64) {
+    Ok(_) => ()
+    Err(e) => panic("archive_last install: " + step_error_text(e))
+  }
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 2..<42 {
+      let _ = t.run(
+        "INSERT INTO entries(thread, n, kind, target, author_kind, author, text, at) VALUES(10, ?1, 'edit', 1, 'person', 'viewer', ?2, ?1)",
+        [sql_db::int64_to_json(n.to_int64()), base_codec::json_str("edit-" + n.to_string())],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed 40 edits: " + e.message)
+  }
+  let mut steps_40 = 0
+  let mut saw_index_path_40 = false
+  let mut saw_merged_scan = false
+  let observed_40 : Array[(String, Array[base_codec::Json])] = []
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    steps_40 += vm_steps
+    if sql.contains("archive_last_guard") || sql.contains("entries_said") { saw_index_path_40 = true }
+    if sql.contains("FROM merged") && !sql.contains("n =") && !sql.contains("n=") { saw_merged_scan = true }
+    if sql.starts_with("SELECT") && !sql.contains("sqlite_master") {
+      observed_40.push((sql, params))
+    }
+  }))
+  let m41 = match readops_chats::last_message(db, sql_db::int64_to_json(10L)) {
+    Ok(v) => v
+    Err(e) => panic("last_message 41: " + readops_core::read_error_message(e))
+  }
+  db.set_query_observer(None)
+  debug_assert(field(m41, "text") == "edit-41", "40 edits -> edit-41, got: " + field(m41, "text"))
+  debug_assert(steps_40 > 0 && saw_index_path_40 && !saw_merged_scan, "40 edits must execute bounded archive_last/entries_said path without merged scan")
+
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 42..<402 {
+      let _ = t.run(
+        "INSERT INTO entries(thread, n, kind, target, author_kind, author, text, at) VALUES(10, ?1, 'edit', 1, 'person', 'viewer', ?2, ?1)",
+        [sql_db::int64_to_json(n.to_int64()), base_codec::json_str("edit-" + n.to_string())],
+      )?
+    }
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed 400 edits: " + e.message)
+  }
+  let mut steps_400 = 0
+  let mut saw_index_path_400 = false
+  db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    steps_400 += vm_steps
+    if sql.contains("archive_last_guard") || sql.contains("entries_said") { saw_index_path_400 = true }
+    if sql.contains("FROM merged") && !sql.contains("n =") && !sql.contains("n=") { saw_merged_scan = true }
+  }))
+  let m401 = match readops_chats::last_message(db, sql_db::int64_to_json(10L)) {
+    Ok(v) => v
+    Err(e) => panic("last_message 401: " + readops_core::read_error_message(e))
+  }
+  db.set_query_observer(None)
+  debug_assert(field(m401, "text") == "edit-401", "400 edits -> edit-401, got: " + field(m401, "text"))
+  debug_assert(match prop(m401, "n") { Num(v, _) => v.to_int64() == 1L; _ => false }, "n stays 1")
+  debug_assert(saw_index_path_400 && !saw_merged_scan, "400 edits must execute bounded index path without merged scan")
+  debug_assert(
+    steps_400 <= steps_40 + 4,
+    "readops_chats::last_message VM_STEP must stay bounded between 40 and 400 edits: 40=" + steps_40.to_string() + " 400=" + steps_400.to_string(),
+  )
+
+  // 2) EXPLAIN QUERY PLAN on the exact production SQL statements observed from readops_chats::last_message.
+  debug_assert(observed_40.length() > 0, "observer captured production last_message queries")
+  let mut checked_plans = 0
+  for q in observed_40 {
+    let plan = alb_plan(db, q.0, q.1)
+    debug_assert(!plan.contains("SCAN entries"), "production last_message SQL must not SCAN entries: " + plan + " :: " + q.0)
+    debug_assert(!plan.contains("USE TEMP B-TREE"), "production last_message SQL must not use TEMP B-TREE: " + plan + " :: " + q.0)
+    if plan.contains("SEARCH") { checked_plans += 1 }
+  }
+  debug_assert(checked_plans > 0, "at least one production last_message query uses SEARCH index plan")
+  db.close()
+
+  // 3) Old letters, edits, original entry order, and DROP INDEX entries_letters: whole-message equality vs merged oracle.
+  let db2 = alb_open_mem()
+  alb_exec(db2, "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(1, 'ember', 'CHAT', 'last-message', 1), (2, 'ember', 'CHAT', 'other', 1);")
+  match builders_stateful::Archive::new(db2).step(1L, 64) {
+    Ok(_) => ()
+    Err(e) => panic("archive_last install db2: " + step_error_text(e))
+  }
+  let check_vs_merged = fn(step : String) -> Unit {
+    let actual = match readops_chats::last_message(db2, sql_db::int64_to_json(1L)) {
+      Ok(v) => v
+      Err(e) => panic(step + ": last_message err: " + readops_core::read_error_message(e))
+    }
+    let exp_row = match db2.first("SELECT * FROM merged WHERE thread = 1 ORDER BY n DESC LIMIT 1", []) {
+      Ok(r) => r
+      Err(e) => panic(step + ": merged oracle err: " + e.message)
+    }
+    match exp_row {
+      None => debug_assert(actual is Null, step + ": expected null")
+      Some(r) => {
+        let expected = readops_core::to_message(r)
+        debug_assert(
+          base_codec::json_eq(actual, expected),
+          step + ": whole message mismatch: actual=" + base_codec::json_stringify(actual) + " expected=" + base_codec::json_stringify(expected),
+        )
+      }
+    }
+  }
+  let letter = "{\"way\":\"in\",\"title\":\"old\",\"link\":null}"
+  check_vs_merged("empty")
+  alb_run(db2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(2,100,'message',NULL,'agent','author','other',100,NULL)", [])
+  alb_run(db2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(1,1,'message',NULL,'agent','author','normal',300,NULL)", [])
+  check_vs_merged("normal")
+  alb_run(db2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(1,2,'message',NULL,'agent','author','old letter',100,?1)", [base_codec::json_str(letter)])
+  alb_run(db2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(1,3,'edit',2,'agent','author','edited letter',400,NULL)", [])
+  check_vs_merged("edited letter")
+  alb_run(db2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(1,4,'message',NULL,'agent','author','later normal',20,NULL)", [])
+  alb_run(db2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(1,5,'edit',4,'agent','author','edited normal',500,NULL)", [])
+  alb_run(db2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(1,6,'edit',2,'agent','author','letter edit with metadata',600,?1)", [base_codec::json_str(letter)])
+  check_vs_merged("edited normal + letter edit")
+  alb_run(db2, "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,letter) VALUES(1,7,'message',NULL,'agent','author','latest letter',10,?1)", [base_codec::json_str(letter)])
+  check_vs_merged("latest letter")
+  alb_exec(db2, "DROP INDEX entries_letters;")
+  check_vs_merged("after DROP INDEX entries_letters")
+  alb_exec(db2, "DELETE FROM entries WHERE thread = 1 AND n = 7;")
+  check_vs_merged("after DELETE n=7")
+  db2.close()
+}
+
+test "parity(archive-policy-read): dec_gather_undecided_page returns undecided session" {
+  let db = alb_open_mem()
+  alb_exec(db, "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at) VALUES('s', 'cl', 'default', 'claude', 'cc', '/w/s', 'tok-s', 1, 1);")
+  alb_exec(db, "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(1, 'cl', 'cl', 'chat', 1);")
+  alb_exec(db, "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(1, 's', 'cl', 1);")
+  alb_exec(db, "INSERT INTO entries(thread, n, kind, target, author_kind, author, text, at) VALUES(1, 1, 'message', NULL, 'person', 'u', 'hi', 1);")
+  alb_exec(db, "INSERT INTO turns(id, session_key, kind, started_at, ended_at, outcome, declared) VALUES('done', 's', 'message', 1, 2, 'completed', 'all_done');")
+  let page = match dec_gather_undecided_page(db, false, 0L, "") {
+    Ok(rs) => rs
+    Err(e) => panic("dec_gather_undecided_page: " + e)
+  }
+  debug_assert(page.length() == 1 && text_column(page[0], "key") == "s", "session surfaced by undecided page")
+  db.close()
+}
+
+test "parity(latest-thread-bounded): station_store::latest_thread ignores orphan memberships and orders by joined_at DESC, rowid DESC" {
+  let db = alb_open_mem()
+  alb_exec(db, "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at) VALUES('s', 'ember', 'default', 'claude', 'cc', '/w/s', 'tok-s', 1, 1);")
+  debug_assert(match station_store::latest_thread(db, "s") { Ok(None) => true; _ => false }, "empty -> None")
+  debug_assert(match station_store::latest_thread(db, "missing") { Ok(None) => true; _ => false }, "missing -> None")
+  alb_exec(db, "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(1, 'ember', 'CHAT', 'first', 1), (2, 'ember', 'CHAT', 'second', 1);")
+  alb_exec(db, "INSERT INTO thread_sessions(rowid, thread, session, connect, joined_at) VALUES(10, 1, 's', 'first-connect', 1), (20, 2, 's', 'second-connect', 1), (30, 999999, 's', 'missing', 999);")
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((th, conn))) => debug_assert(th.id == 2L && conn == "second-connect", "orphan ignored, rowid DESC tiebreak picks thread 2")
+    _ => panic("expected thread 2")
+  }
+  alb_exec(db, "UPDATE thread_sessions SET joined_at = 50 WHERE thread = 1 AND session = 's';")
+  match station_store::latest_thread(db, "s") {
+    Ok(Some((th, conn))) => debug_assert(th.id == 1L && conn == "first-connect", "higher joined_at wins over higher rowid")
+    _ => panic("expected thread 1")
+  }
+  db.close()
+}

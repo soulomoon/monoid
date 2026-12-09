@@ -17,6 +17,9 @@ Without the keychain's secrets (a maintainer's own Mac), nothing is set up: the 
     python3 .github/mac_signing.py notarize APP --no-staple
                                                      notarized only: Gatekeeper asks Apple for its ticket as it
                                                      opens downloaded (the mbui app: below)
+    python3 .github/mac_signing.py notarize APP --best-effort-staple
+                                                     notarized (required), then stapled with retries (warns and
+                                                     continues with online ticket lookup on CloudKit failure)
 """
 import base64
 import contextlib
@@ -144,17 +147,21 @@ def submitted(args, wait=time.sleep):
         wait(again)
 
 
-def notarize(app, staple=True):
+def notarize(app, staple=True, best_effort_staple=False):
     """Sends `app` to Apple's notary service, waits for its verdict (its log printed when not Accepted) and staples the
     ticket to it, so Gatekeeper lets it open downloaded, offline too. In `run`'s keychain (STILLFAIL_NOTARY_PROFILE)."""
     profile = os.environ.get('STILLFAIL_NOTARY_PROFILE')
     if not profile:
         raise SystemExit('mac_signing: notarize runs under `mac_signing.py run` (no STILLFAIL_NOTARY_PROFILE)')
     auth = ['--keychain-profile', profile, '--keychain', os.environ['STILLFAIL_SIGNING_KEYCHAIN']]
-    with tempfile.TemporaryDirectory(prefix='stillfail-notarize-', dir=os.environ.get('RUNNER_TEMP')) as directory:
-        archive = str(Path(directory) / (Path(app).stem + '.zip'))
-        run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, archive])
-        verdict = submitted(['xcrun', 'notarytool', 'submit', archive, *auth, '--wait', '--output-format', 'json'])
+    is_dmg = Path(app).suffix.lower() == '.dmg'
+    if is_dmg:
+        verdict = submitted(['xcrun', 'notarytool', 'submit', app, *auth, '--wait', '--output-format', 'json'])
+    else:
+        with tempfile.TemporaryDirectory(prefix='stillfail-notarize-', dir=os.environ.get('RUNNER_TEMP')) as directory:
+            archive = str(Path(directory) / (Path(app).stem + '.zip'))
+            run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, archive])
+            verdict = submitted(['xcrun', 'notarytool', 'submit', archive, *auth, '--wait', '--output-format', 'json'])
     print(f"notarytool: {verdict.get('id')} {verdict.get('status')}", flush=True)
     if verdict.get('status') != 'Accepted':
         subprocess.run(['xcrun', 'notarytool', 'log', verdict.get('id', ''), *auth])
@@ -165,8 +172,25 @@ def notarize(app, staple=True):
     # (Gatekeeper's verdict only on what is stapled: unstapled, spctl asks Apple for a ticket it may not yet hand out
     # seconds after Accepted, "Unnotarized Developer ID", which failed main's mbui beta, run 40053983329)
     if staple:
-        run(['xcrun', 'stapler', 'staple', app])
-        run(['spctl', '--assess', '--type', 'execute', '-vv', app])
+        stapled = False
+        attempts = 3 if best_effort_staple else 1
+        for attempt in range(1, attempts + 1):
+            r = subprocess.run(['xcrun', 'stapler', 'staple', app])
+            if r.returncode == 0:
+                stapled = True
+                break
+            if attempt < attempts:
+                print(f'mac_signing: stapler attempt {attempt}/{attempts} failed (rc={r.returncode}); retrying in 5s', flush=True)
+                time.sleep(5)
+        if not stapled:
+            if not best_effort_staple:
+                raise SystemExit(f'mac_signing: xcrun stapler staple {app} failed')
+            print(f'mac_signing: warning: stapler failed for {app} after {attempts} attempts; continuing with online notarization ticket', flush=True)
+        else:
+            if is_dmg:
+                run(['spctl', '--assess', '--type', 'open', '--context', 'context:primary-signature', '-vv', app])
+            else:
+                run(['spctl', '--assess', '--type', 'execute', '-vv', app])
 
 
 if __name__ == '__main__':
@@ -174,6 +198,8 @@ if __name__ == '__main__':
         notarize(sys.argv[2])
     elif sys.argv[1:2] == ['notarize'] and sys.argv[3:] == ['--no-staple']:
         notarize(sys.argv[2], staple=False)
+    elif sys.argv[1:2] == ['notarize'] and sys.argv[3:] == ['--best-effort-staple']:
+        notarize(sys.argv[2], staple=True, best_effort_staple=True)
     elif sys.argv[1:3] == ['run', '--'] and len(sys.argv) > 3:
         with keychain() as opened:
             code = subprocess.run(sys.argv[3:], env=signing_env(opened)).returncode

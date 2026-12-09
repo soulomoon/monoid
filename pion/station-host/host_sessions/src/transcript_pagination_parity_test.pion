@@ -1,0 +1,289 @@
+// End-to-end production parity tests for `station/test/transcripts.test.ts`:
+// Exercises `builders_search::{TranscriptCache, chain_of, entries_of, length_of, state_json, tail_read}`
+// over real files, on-disk marks, and real zstd archives via `builders_core::ShellClient`.
+
+import "base_codec"
+import "builders_core"
+import "builders_search"
+import "host_shim"
+import "station_sys"
+
+fn tp_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("transcripts parity failed: " + msg)
+  }
+}
+
+fn tp_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+fn tp_temp_dir(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  tp_must(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn tp_said(text : String, id : String) -> String {
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"message\":{\"id\":\"" + id +
+  "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text +
+  "\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n"
+}
+
+fn tp_call(id : String, cmd : String) -> String {
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"message\":{\"id\":\"" + id +
+  "\",\"content\":[{\"type\":\"tool_use\",\"id\":\"" + id +
+  "\",\"name\":\"Bash\",\"input\":{\"command\":\"" + cmd + "\",\"description\":\"Step " + id + "\"}}]}}\n"
+}
+
+fn tp_codex_said(text : String) -> String {
+  "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + text + "\"}]}}\n"
+}
+
+fn tp_texts(entries : Array[base_codec::Json]) -> Array[String] {
+  let out : Array[String] = []
+  for e in entries {
+    match base_codec::json_get(e, "text") {
+      Some(Str(s)) => out.push(s)
+      _ => out.push("")
+    }
+  }
+  out
+}
+
+fn tp_field(e : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(e, k) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+
+test "parity(transcripts): chunked pagination, partial-line tail resume, multi-runtime continuity, and missing-chain-entry boundary" {
+  let dir = tp_temp_dir("tp-chunk-multi")
+  let _ = host_shim::start(dir, false)
+  let client = builders_core::ShellClient::new()
+
+  // 1. Multi-piece transcript (> 130 KB) with uneven lines + half-written tail resume.
+  let p1 = dir + "/chunked.jsonl"
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while sb.to_string().to_bytes().length() < 140000 {
+    if i % 3 == 0 {
+      sb.write_string(tp_call("c" + i.to_string(), "echo " + tp_repeat("x", i % 1500)))
+    } else {
+      sb.write_string(tp_said(i.to_string() + " " + tp_repeat("y", (i * 37) % 3000), "m" + i.to_string()))
+    }
+    i = i + 1
+  }
+  let initial_bytes = sb.to_string().to_bytes()
+  tp_must(station_sys::write_file_atomic(p1, initial_bytes), "write chunked.jsonl")
+
+  let cache = builders_search::TranscriptCache::new()
+  let chain1 = match builders_search::chain_of(cache, client, "/", [(p1, "claude")], None) {
+    Ok(c) => c
+    Err(e) => panic("chain_of chunked: " + e)
+  }
+  let total1 = builders_search::length_of(chain1)
+  tp_must(total1 == i, "chunked count matches lines: got " + total1.to_string() + " want " + i.to_string())
+  let mid_slice = builders_search::entries_of(cache, client, "claude", chain1, 10.0, 15.0, false)
+  let mid_brief = builders_search::entries_of(cache, client, "claude", chain1, 10.0, 15.0, true)
+  tp_must(mid_slice.length() == 5 && mid_brief.length() == 5, "slice and brief return 5 entries")
+
+  // Resume via tail_read with a half-written line -> yields 0 new entries until newline arrives.
+  let st1 = builders_search::state_json(chain1[0].state)
+  let half = tp_said("later", "mz")
+  let half_a = half.slice(0, 20)
+  let half_b = half.slice(20, half.length())
+  let with_half = sb.to_string() + half_a
+  tp_must(station_sys::write_file_atomic(p1, with_half.to_bytes()), "append half line")
+  let r_half = match builders_search::tail_read(client, "claude", st1) {
+    Ok(v) => v
+    Err(e) => panic("tail_read half: " + e)
+  }
+  let half_entries = match base_codec::json_get(r_half, "entries") { Some(Arr(xs)) => xs; _ => [] }
+  tp_must(half_entries.length() == 0, "half-written line yields 0 entries")
+  let st_after_half = match base_codec::json_get(r_half, "state") { Some(s) => s; None => st1 }
+
+  tp_must(station_sys::write_file_atomic(p1, (with_half + half_b).to_bytes()), "finish half line")
+  let r_full = match builders_search::tail_read(client, "claude", st_after_half) {
+    Ok(v) => v
+    Err(e) => panic("tail_read full: " + e)
+  }
+  let full_entries = match base_codec::json_get(r_full, "entries") { Some(Arr(xs)) => xs; _ => [] }
+  tp_must(full_entries.length() == 1 && tp_field(full_entries[0], "text") == "later", "completed line read cleanly")
+
+  // 2. Multi-runtime history continuity (Claude -> Codex) + live tail_read resume on Codex.
+  let p_cl = dir + "/claude.jsonl"
+  let p_cx = dir + "/codex.jsonl"
+  tp_must(station_sys::write_file_atomic(p_cl, tp_said("before", "a").to_bytes()), "write claude.jsonl")
+  tp_must(station_sys::write_file_atomic(p_cx, tp_codex_said("after").to_bytes()), "write codex.jsonl")
+  let cache2 = builders_search::TranscriptCache::new()
+  let chain2 = match builders_search::chain_of(cache2, client, "/", [(p_cl, "claude"), (p_cx, "codex")], None) {
+    Ok(c) => c
+    Err(e) => panic("chain_of multi-runtime: " + e)
+  }
+  let both = tp_texts(builders_search::entries_of(cache2, client, "codex", chain2, 0.0, 2.0, false))
+  tp_must(both.length() == 2 && both[0] == "before" && both[1] == "after", "multi-runtime chain reads both")
+  let cx_state = builders_search::state_json(chain2[1].state)
+  tp_must(station_sys::write_file_atomic(p_cx, (tp_codex_said("after") + tp_codex_said("later")).to_bytes()), "append codex")
+  let r_cx = match builders_search::tail_read(client, "codex", cx_state) {
+    Ok(v) => v
+    Err(e) => panic("tail_read codex: " + e)
+  }
+  let cx_more = match base_codec::json_get(r_cx, "entries") { Some(Arr(xs)) => xs; _ => [] }
+  tp_must(cx_more.length() == 1 && tp_field(cx_more[0], "text") == "later", "live resume on codex reads later")
+
+  // 3. Removed transcript in a chain ends the page without shifting later transcripts into its slots.
+  let pa = dir + "/a.jsonl"
+  let pb = dir + "/b.jsonl"
+  tp_must(station_sys::write_file_atomic(pa, (tp_said("a1", "a1") + tp_said("a2", "a2")).to_bytes()), "write a.jsonl")
+  tp_must(station_sys::write_file_atomic(pb, tp_said("b1", "b1").to_bytes()), "write b.jsonl")
+  let cache3 = builders_search::TranscriptCache::new()
+  let chain3 = match builders_search::chain_of(cache3, client, "/", [(pa, "claude"), (pb, "claude")], None) {
+    Ok(c) => c
+    Err(e) => panic("chain_of ab: " + e)
+  }
+  let _ = station_sys::unlink(pa)
+  let empty_head = builders_search::entries_of(cache3, client, "claude", chain3, 0.0, 3.0, false)
+  let tail_b = tp_texts(builders_search::entries_of(cache3, client, "claude", chain3, 2.0, 3.0, false))
+  tp_must(empty_head.length() == 0, "missing head stops page instead of shifting b")
+  tp_must(tail_b.length() == 1 && tail_b[0] == "b1", "reading past missing head returns b1")
+
+  let _ = station_sys::unlink(p1)
+  let _ = station_sys::unlink(p_cl)
+  let _ = station_sys::unlink(p_cx)
+  let _ = station_sys::unlink(pb)
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(transcripts): on-disk marks resume, archived zstd fallback, BOM handling, queued attachments, Codex script marks, and ACP/AGY tool metadata" {
+  let dir = tp_temp_dir("tp-marks-zst")
+  let marks = dir + "/marks"
+  tp_must(station_sys::mkdir_p(marks), "mkdir marks")
+  let _ = host_shim::start(dir, false)
+  let client = builders_core::ShellClient::new()
+
+  // 1. On-disk marks persistence + archived `.jsonl.zst` fallback across > 2*MARK_EVERY (410 lines).
+  let p_big = dir + "/big.jsonl"
+  let sb = StringBuilder::new()
+  for k in 0..<410 {
+    if k % 7 == 0 {
+      sb.write_string(tp_call("c" + k.to_string(), "ls " + k.to_string()))
+    } else {
+      sb.write_string(tp_said("msg-" + k.to_string(), "m" + k.to_string()))
+    }
+  }
+  let big_text = sb.to_string()
+  tp_must(station_sys::write_file_atomic(p_big, big_text.to_bytes()), "write big.jsonl")
+  let c_plain = builders_search::TranscriptCache::new()
+  let ch_plain = match builders_search::chain_of(c_plain, client, "/", [(p_big, "claude")], Some(marks)) {
+    Ok(c) => c
+    Err(e) => panic("chain_of big: " + e)
+  }
+  let big_len = builders_search::length_of(ch_plain)
+  tp_must(big_len == 410, "410 entries indexed: got " + big_len.to_string())
+  let expected_mid = tp_texts(builders_search::entries_of(c_plain, client, "claude", ch_plain, 205.0, 209.0, false))
+  let expected_end = tp_texts(builders_search::entries_of(c_plain, client, "claude", ch_plain, 406.0, 410.0, false))
+
+  // Compress to `.jsonl.zst` and delete `.jsonl`: archived fallback reads identical slices.
+  let compressed = match client.shell_call_wait("zstd.compress", base_codec::json_obj([]), Some(big_text.to_bytes())) {
+    Ok((_, Some(b))) => b
+    _ => panic("zstd.compress failed")
+  }
+  tp_must(station_sys::write_file_atomic(p_big + ".zst", compressed), "write big.jsonl.zst")
+  let _ = station_sys::unlink(p_big)
+  let c_zst = builders_search::TranscriptCache::new()
+  let ch_zst = match builders_search::chain_of(c_zst, client, "/", [(p_big, "claude")], None) {
+    Ok(c) => c
+    Err(e) => panic("chain_of zst: " + e)
+  }
+  tp_must(builders_search::length_of(ch_zst) == 410, "archived zst length == 410")
+  let got_mid = tp_texts(builders_search::entries_of(c_zst, client, "claude", ch_zst, 205.0, 209.0, false))
+  let got_end = tp_texts(builders_search::entries_of(c_zst, client, "claude", ch_zst, 406.0, 410.0, false))
+  tp_must(got_mid == expected_mid && got_end == expected_end, "archived zst slices match plain slices")
+
+  // 2. UTF-8 BOM at line start is skipped as non-record.
+  let p_bom = dir + "/bom.jsonl"
+  let bom = "\u{FEFF}"
+  let bom_content = bom + tp_said("first", "m1") + tp_said("two", "m2") + bom + tp_said("three", "m3") + tp_said("four", "m4")
+  tp_must(station_sys::write_file_atomic(p_bom, bom_content.to_bytes()), "write bom.jsonl")
+  let c_bom = builders_search::TranscriptCache::new()
+  let ch_bom = match builders_search::chain_of(c_bom, client, "/", [(p_bom, "claude")], None) {
+    Ok(c) => c
+    Err(e) => panic("chain_of bom: " + e)
+  }
+  let bom_texts = tp_texts(builders_search::entries_of(c_bom, client, "claude", ch_bom, 0.0, 10.0, false))
+  tp_must(bom_texts.length() == 2 && bom_texts[0] == "two" && bom_texts[1] == "four", "BOM lines skipped")
+
+  // 3. Claude queued_command attachments become user entries; total_tokens_reminder skipped.
+  let p_att = dir + "/att.jsonl"
+  let att_content =
+  "{\"type\":\"attachment\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"queued-one\"}}\n" +
+  "{\"type\":\"attachment\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":[{\"type\":\"text\",\"text\":\"queued-two\"}],\"commandMode\":\"task-notification\"}}\n" +
+  "{\"type\":\"attachment\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"attachment\":{\"type\":\"total_tokens_reminder\",\"text\":\"1 tokens left\"}}\n"
+  tp_must(station_sys::write_file_atomic(p_att, att_content.to_bytes()), "write att.jsonl")
+  let c_att = builders_search::TranscriptCache::new()
+  let ch_att = match builders_search::chain_of(c_att, client, "/", [(p_att, "claude")], None) {
+    Ok(c) => c
+    Err(e) => panic("chain_of att: " + e)
+  }
+  let att_entries = builders_search::entries_of(c_att, client, "claude", ch_att, 0.0, 10.0, false)
+  tp_must(
+    att_entries.length() == 2 &&
+    tp_field(att_entries[0], "kind") == "user" && tp_field(att_entries[0], "text") == "queued-one" &&
+    tp_field(att_entries[1], "kind") == "user" && tp_field(att_entries[1], "text") == "queued-two",
+    "queued_command attachments parsed as user, total_tokens_reminder ignored",
+  )
+
+  // 4. Codex script calls across mark boundary preserve callId expansion and clear state.inner.
+  let p_cx = dir + "/rollout.jsonl"
+  let cx_sb = StringBuilder::new()
+  cx_sb.write_string("{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"x1\",\"input\":\"const a = await tools.exec_command({\\\"cmd\\\":\\\"ls\\\"}); const b = await tools.exec_command({\\\"cmd\\\":\\\"pwd\\\"}); console.log(a, b)\"}}\n")
+  for k in 0..<215 {
+    cx_sb.write_string(tp_codex_said(k.to_string()))
+  }
+  cx_sb.write_string("{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x1\",\"output\":\"done\"}}\n")
+  tp_must(station_sys::write_file_atomic(p_cx, cx_sb.to_string().to_bytes()), "write rollout.jsonl")
+  let c_cx = builders_search::TranscriptCache::new()
+  let ch_cx = match builders_search::chain_of(c_cx, client, "/", [(p_cx, "codex")], None) {
+    Ok(c) => c
+    Err(e) => panic("chain_of codex script: " + e)
+  }
+  let cx_len = builders_search::length_of(ch_cx)
+  let cx_last = builders_search::entries_of(c_cx, client, "codex", ch_cx, (cx_len - 3).to_double(), cx_len.to_double(), false)
+  tp_must(
+    cx_last.length() == 3 &&
+    tp_field(cx_last[0], "callId") == "x1" &&
+    tp_field(cx_last[1], "callId") == "x1#0" &&
+    tp_field(cx_last[2], "callId") == "x1#1",
+    "codex script outputs across mark boundary carry x1, x1#0, x1#1",
+  )
+  tp_must(ch_cx[0].state.inner.length() == 0, "completed script cleared from state.inner")
+
+  // 5. ACP/AGY tool calls preserve toolSummary, Path, StartLine/EndLine, and timestamps in brief view.
+  let p_agy = dir + "/agy.jsonl"
+  let agy_lines =
+  "{\"time\":1794521282000,\"type\":\"tool\",\"id\":\"call_1\",\"name\":\"File a.ts\",\"status\":\"completed\",\"args\":{\"Path\":\"/w/a.ts\",\"StartLine\":1,\"EndLine\":120,\"ExtraNoise\":\"" + tp_repeat("x", 700) + "\"},\"result\":\"Created At: 2026-11-13T04:28:00+08:00\\nCompleted At: 2026-11-13T04:28:02+08:00\\nShowing lines 1-120\"}\n" +
+  "{\"time\":1794521290500,\"startedAt\":1794521289100,\"type\":\"tool\",\"id\":\"call_2\",\"name\":\"git status\",\"status\":\"completed\",\"args\":{\"CommandLine\":\"git status\",\"toolSummary\":\"Git status check\",\"ExtraNoise\":\"" + tp_repeat("y", 700) + "\"},\"result\":\"ok\"}\n"
+  tp_must(station_sys::write_file_atomic(p_agy, agy_lines.to_bytes()), "write agy.jsonl")
+  let c_agy = builders_search::TranscriptCache::new()
+  let ch_agy = match builders_search::chain_of(c_agy, client, "/", [(p_agy, "agy")], None) {
+    Ok(c) => c
+    Err(e) => panic("chain_of agy: " + e)
+  }
+  let agy_brief = builders_search::entries_of(c_agy, client, "agy", ch_agy, 0.0, 10.0, true)
+  tp_must(agy_brief.length() == 4, "agy produces 2 tool_call + 2 tool_result")
+  tp_must(tp_field(agy_brief[0], "text").contains("\"/w/a.ts\"") && tp_field(agy_brief[0], "text").contains("120"), "agy brief keeps Path and line numbers")
+  tp_must(tp_field(agy_brief[2], "text").contains("Git status check") && tp_field(agy_brief[2], "text").contains("git status"), "agy brief keeps toolSummary and CommandLine")
+
+  let _ = station_sys::unlink(p_big + ".zst")
+  let _ = station_sys::unlink(p_bom)
+  let _ = station_sys::unlink(p_att)
+  let _ = station_sys::unlink(p_cx)
+  let _ = station_sys::unlink(p_agy)
+  // Best-effort cleanup of marks dir
+  let _ = station_sys::rmdir(marks)
+  let _ = station_sys::rmdir(dir)
+}

@@ -9,7 +9,7 @@ import { otlpBody } from "../mesh/traces.ts";
 import { nowSecs } from "../ops/files.ts";
 import { type StationKey, sha256hex } from "./key.ts";
 import { presence } from "./presence.ts";
-import { type Accepted, type Provider, type ProviderSpec, signedHeaders, specOf } from "./provider.ts";
+import { type Accepted, type Provider, type ProviderSpec, signedHeaders, specOf, telemetryOrigin } from "./provider.ts";
 import { signedPost } from "./signed.ts";
 import type { Cloud as CloudState } from "./state.ts";
 
@@ -77,8 +77,9 @@ export function makeControlPlane({ state, changes, key, up, provider, traceResou
         const body = made(s.station);
         const ts = nowSecs();
         const digest = sha256hex(body);
-        const headers = { "content-type": "application/json", ...signedHeaders(plane.telemetry.prefixes, s.station, ts, (prefix) => key.sign(`${prefix}-station-telemetry-v1:${s.origin}:${s.station}:${ts}:${digest}`)) };
-        const response = await (plane.provider === "stillfail" ? state.request : fetch)(`${s.origin}${to}`, { method: "POST", headers, body, signal: AbortSignal.timeout(30_000) });
+        const targetOrigin = plane.provider === "stillfail" ? telemetryOrigin(s.origin) : s.origin;
+        const headers = { "content-type": "application/json", ...signedHeaders(plane.telemetry.prefixes, s.station, ts, (prefix) => key.sign(`${prefix}-station-telemetry-v1:${targetOrigin}:${s.station}:${ts}:${digest}`)) };
+        const response = await (plane.provider === "stillfail" ? state.request : fetch)(`${targetOrigin}${to}`, { method: "POST", headers, body, signal: AbortSignal.timeout(30_000) });
         await response.body?.cancel();
         if (!response.ok) throw Object.assign(new Error(`${plane.name} answered ${response.status}`), { status: response.status });
       },

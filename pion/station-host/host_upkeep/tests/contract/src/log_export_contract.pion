@@ -1,0 +1,172 @@
+// Contract test for LogExportHandle background worker over in-process native loopback TCP/HTTP:
+// 1. Disabled -> emit -> re-enable -> flush sends 0 requests to loopback collector (privacy no-leak).
+// 2. Real loopback HTTP/1.1 POST /v1/telemetry/logs retries 503, delivers scrubbed 200 with Ed25519 headers,
+//    drops 400 refused batch, and delivers subsequent 200 batch.
+// 3. Slow 8-second collector with in-flight HTTP request is cancelled within the 5-second shutdown budget.
+import "host_upkeep"
+import "station_sys"
+
+fn lower_ascii(s : String) -> String {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 { b[i] = (c + 32).to_byte() }
+  }
+  b.to_string()
+}
+
+fn parse_content_length(head : String) -> Int {
+  for line in head.split("\r\n") {
+    let low = lower_ascii(line)
+    if low.starts_with("content-length:") {
+      let s = low.slice(15, low.length()).trim()
+      let mut n = 0
+      for i in 0..<s.length() {
+        let d = s.code_unit_at(i) - 48
+        if d >= 0 && d <= 9 { n = n * 10 + d }
+      }
+      return n
+    }
+  }
+  0
+}
+
+fn read_http_req(w : World, fd : Int) -> String {
+  let mut buf = ""
+  let mut want = -1
+  for _ in 0..<64 {
+    let chunk = tcp_read(w, fd, 65536)
+    if chunk.length() == 0 { break }
+    buf = buf + chunk
+    if want < 0 {
+      let sep = buf.index_of("\r\n\r\n")
+      if sep >= 0 { want = sep + 4 + parse_content_length(buf.slice(0, sep)) }
+    }
+    if want >= 0 && buf.length() >= want { break }
+  }
+  buf
+}
+
+fn log_export_shutdown_case(w : World, root : String) -> Result[Unit, String] {
+  if !fs_mkdir_p(w, root + "/mesh") { return Err("mkdir mesh failed") }
+  let seed = "0123456789abcdef0123456789abcdef".to_bytes()
+  if !station_sys::write_file_atomic(root + "/mesh/secret.key", seed) { return Err("write secret.key failed") }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  if listener < 0 { return Err("tcp_listen failed") }
+  let port = tcp_local_port(w, listener)
+  let cloud_json = "{\"provider\":\"stillfail\",\"station\":\"st-contract\",\"origin\":\"http://127.0.0.1:" + port.to_string() + "\"}"
+  if !station_sys::write_file_atomic(root + "/mesh/cloud.json", cloud_json.to_bytes()) {
+    tcp_close(w, listener)
+    return Err("write cloud.json failed")
+  }
+  if !station_sys::write_file_atomic(root + "/config.json", "{\"telemetry\":{\"logs\":false}}".to_bytes()) {
+    tcp_close(w, listener)
+    return Err("write config.json failed")
+  }
+
+  let accepted_slow : Channel[Bool] = Channel::new(2)
+  let srv_done = AtomicInt::new(0)
+  let req_count = AtomicInt::new(0)
+  let captured : Mutex[Array[String]] = Mutex::new([])
+  let mut shutdown_elapsed_ms = 0L
+
+  scope(w, fn(srv_scope : Scope) -> Unit {
+    spawn(srv_scope, fn() -> Unit {
+      // Serve 4 fast HTTP/1.1 responses (503, 200, 400, 200), then 1 slow 8-second response.
+      let fast_replies = [
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+      ]
+      for i in 0..<5 {
+        let fd = tcp_accept(w, listener)
+        if fd < 0 { break }
+        let _ = req_count.fetch_add(1)
+        let raw = read_http_req(w, fd)
+        let arr = captured.lock()
+        arr.push(raw)
+        captured.set(arr)
+        captured.unlock()
+        if i < 4 {
+          let _ = tcp_write(w, fd, fast_replies[i])
+          tcp_close(w, fd)
+        } else {
+          let _ = accepted_slow.send(true)
+          let mut waited = 0
+          while waited < 8000 && srv_done.load() == 0 {
+            sleep_ms(w, 50)
+            waited += 50
+          }
+          let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+          tcp_close(w, fd)
+        }
+      }
+    })
+
+    let mut t0 = 0L
+    scope(w, fn(log_scope : Scope) -> Unit {
+      let exporter = host_upkeep::LogExportHandle::start(w, log_scope, root, "0.1.99", "/Users/alice", "station", every_ms=60000L)
+      host_upkeep::set_station_log(Some(exporter))
+
+      // 1. Privacy check: disabled -> emit -> re-enable via update_config -> flush must NOT contact collector.
+      host_upkeep::station_log_info(w, "contract", "disabled-secret-line")
+      let _ = host_upkeep::update_config(w, root, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        fs.clear()
+        fs.push(("telemetry", base_codec::json_obj([("logs", base_codec::json_bool(true))])))
+        Ok(true)
+      })
+      debug_assert(exporter.flush(2000L), "empty flush succeeds")
+      debug_assert(req_count.load() == 0, "collector received 0 requests for disabled line")
+
+      // 2. Real loopback HTTP wire: 503 retries -> 200 delivers scrubbed signed POST -> 400 drops -> 200 delivers next.
+      host_upkeep::station_log_warn(
+        w,
+        "contract",
+        "user bob@example.com token sk-ant-api03-abcdefghijklmnopqrstuv at /Users/alice/x",
+        [("text", base_codec::json_str("private msg")), ("workspace", base_codec::json_str("Acme Inc"))],
+      )
+      debug_assert(!exporter.flush(2000L), "503 triggers retryable failure")
+      debug_assert(exporter.flush(2000L), "retry succeeds on 200")
+      host_upkeep::station_log_info(w, "contract", "refused-line")
+      debug_assert(!exporter.flush(2000L), "400 drops refused batch")
+      host_upkeep::station_log_info(w, "contract", "shutdown-final-line")
+      debug_assert(exporter.flush(2000L), "subsequent batch succeeds on 200")
+
+      // 3. Slow collector in-flight HTTP request must be cancelled within 5s shutdown budget.
+      host_upkeep::station_log_info(w, "contract", "slow-inflight-line")
+      let _ = exporter.flush_async()
+      debug_assert(accepted_slow.recv_timeout(3000L) == Ok(Some(true)), "collector accepted in-flight POST")
+
+      t0 = clock_monotonic_us() / 1000L
+      exporter.shutdown(host_upkeep::LOG_SHUTDOWN_MS)
+      host_upkeep::set_station_log(None)
+    })
+    shutdown_elapsed_ms = clock_monotonic_us() / 1000L - t0
+    srv_done.store(1)
+  })
+  tcp_close(w, listener)
+
+  if req_count.load() != 5 {
+    return Err("expected exactly 5 collector requests, got " + req_count.load().to_string())
+  }
+  let seen = captured.lock()
+  captured.unlock()
+  let r2_low = lower_ascii(seen[1])
+  if !seen[1].starts_with("POST /v1/telemetry/logs HTTP/1.1") { return Err("req2 wrong request line") }
+  if !r2_low.contains("x-stillfail-station: st-contract") || !r2_low.contains("x-stillfail-signature:") {
+    return Err("req2 missing signed headers")
+  }
+  if seen[1].contains("bob@example.com") || seen[1].contains("sk-ant-api03-abcdefghijklmnopqrstuv") || seen[1].contains("/Users/alice") || seen[1].contains("private msg") || seen[1].contains("Acme Inc") {
+    return Err("req2 leaked unredacted PII/secret/WRITTEN/workspace")
+  }
+  if !seen[1].contains("user <email> token <secret> at ~/x") { return Err("req2 missing scrubbed body") }
+  if !seen[3].contains("shutdown-final-line") || seen[3].contains("refused-line") || seen[3].contains("disabled-secret-line") {
+    return Err("req4 leaked refused or disabled line")
+  }
+  if shutdown_elapsed_ms >= 5500L {
+    return Err("shutdown exceeded 5s budget: elapsed " + shutdown_elapsed_ms.to_string() + " ms")
+  }
+  io_println(w, "log-export-shutdown ok elapsed_ms=" + shutdown_elapsed_ms.to_string())
+  Ok(())
+}

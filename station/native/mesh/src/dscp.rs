@@ -258,6 +258,40 @@ mod tests {
         }
     }
 
+    /// An `EINVAL` caused by an invalid destination (such as port 0 or a route/source mismatch on a Mainline DHT
+    /// socket) must not latch `sendmsg_einval` and drop `IP_TOS` DSCP marking on later datagrams from the same socket.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn einval_from_bad_destination_does_not_drop_dscp() {
+        let to = receiver(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let state = UdpSocketState::new((&from).into()).unwrap();
+
+        let bad_transmit = Transmit {
+            destination: std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ecn: None,
+            contents: b"bad",
+            segment_size: None,
+            src_ip: None,
+        };
+        let err = state
+            .try_send_with_dscp((&from).into(), &bad_transmit, 43)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+        let good_transmit = Transmit {
+            destination: to.local_addr().unwrap(),
+            ecn: Some(EcnCodepoint::Ect0),
+            contents: b"marked?",
+            segment_size: None,
+            src_ip: None,
+        };
+        state
+            .try_send_with_dscp((&from).into(), &good_transmit, 43)
+            .unwrap();
+        assert_eq!(received_byte(&to), 43 << 2 | 0b10);
+    }
+
     /// A value outside 1..=63 is refused, before anything is marked.
     #[test]
     fn a_dscp_out_of_range_is_refused() {

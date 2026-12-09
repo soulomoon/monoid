@@ -8,19 +8,56 @@
 import "base_codec"
 import "i18n"
 import "protocol"
+import "sql"
+import "store"
 import "views"
 
 /// How many folders are held at most (the latest shown kept).
 let DRIVE_HELD_MOST : Int = 64
 
+/// One active list per folder. Work asked during it waits for one later list.
+struct DriveFolderRead {
+  seq : Int64
+  epoch : Int64
+  gen : Int
+  replies : Array[DriveReadReply]
+  mut again : Bool
+  next_replies : Array[DriveReadReply]
+}
+
+/// A pending call holds only its result and authorization, never a continuation back to the core.
+enum DriveReadCaller {
+  Refresh
+  Upload(String, Int)
+  Op(String, Int)
+}
+
+struct DriveReadReply {
+  id : Int64
+  event : protocol::CoreEvent
+  station : String
+  epoch : Int64
+  caller : DriveReadCaller
+  mut remaining : Int
+}
+
+fn DriveReadReply::take(self : DriveReadReply) -> Bool {
+  self.remaining -= 1
+  self.remaining == 0
+}
+
+struct DriveFolderDoc {
+  value : base_codec::Json
+  persisted : Bool
+}
+
 /// What was read of each folder, by its topic's key: the station's answer, or why there is none.
 struct DriveFolders {
-  held : Map[String, base_codec::Json]
+  held : Map[String, DriveFolderDoc]
   refused : Map[String, protocol::CoreError]
   /// The `authGen` of its station's workspace each was read (or refused) in.
   gens : Map[String, Int]
-  /// The latest read of each (its number): an older one answering after it is dropped.
-  seqs : Map[String, Int64]
+  reads : Map[String, DriveFolderRead]
   mut next : Int64
   order : Array[String]
   /// Each folder shown's watch (`driveWatch`), by its topic's key (`cc_station_drive_watch.pion`).
@@ -28,20 +65,36 @@ struct DriveFolders {
 }
 
 fn DriveFolders::new() -> DriveFolders {
-  DriveFolders::{ held: Map::new(), refused: Map::new(), gens: Map::new(), seqs: Map::new(), next: 0L, order: [], watches: Map::new() }
+  DriveFolders::{ held: Map::new(), refused: Map::new(), gens: Map::new(), reads: Map::new(), next: 0L, order: [], watches: Map::new() }
 }
 
-fn DriveFolders::clear(self : DriveFolders) -> Unit {
+fn DriveFolderRead::collect_replies(self : DriveFolderRead, out : Array[DriveReadReply]) -> Unit {
+  for reply in self.replies {
+    out.push(reply)
+  }
+  for reply in self.next_replies {
+    out.push(reply)
+  }
+}
+
+fn DriveFolders::clear(self : DriveFolders) -> Array[DriveReadReply] {
+  let dropped : Array[DriveReadReply] = []
+  for key in self.reads.keys() {
+    if self.reads.get(key) is Some(read) {
+      read.collect_replies(dropped)
+    }
+  }
   self.held.clear()
   self.refused.clear()
   self.gens.clear()
-  self.seqs.clear()
+  self.reads.clear()
   self.order.clear()
   self.stop_watches(fn(_w : DriveWatch) -> Bool { true })
+  dropped
 }
 
-fn DriveFolders::keep(self : DriveFolders, key : String, value : base_codec::Json, gen : Int) -> Unit {
-  self.held.set(key, value)
+fn DriveFolders::keep(self : DriveFolders, key : String, value : base_codec::Json, gen : Int, persisted : Bool) -> Unit {
+  self.held.set(key, DriveFolderDoc::{ value, persisted })
   self.gens.set(key, gen)
   let next : Array[String] = []
   for i in 0..<self.order.length() {
@@ -64,7 +117,7 @@ fn DriveFolders::keep(self : DriveFolders, key : String, value : base_codec::Jso
 }
 
 /// What was read of `stations`' folders let go of (their workspace gone).
-fn DriveFolders::forget_stations(self : DriveFolders, gone_station : (String) -> Bool) -> Unit {
+fn DriveFolders::forget_stations(self : DriveFolders, gone_station : (String) -> Bool) -> Array[DriveReadReply] {
   let of_gone = fn(key : String) -> Bool {
     match base_codec::json_parse(key) {
       base_codec::JsonParseResult::Ok(j) => match base_codec::json_get(j, "station") { Some(base_codec::Json::Str(st)) => gone_station(st); _ => false }
@@ -96,40 +149,182 @@ fn DriveFolders::forget_stations(self : DriveFolders, gone_station : (String) ->
     self.held.remove(key)
     self.refused.remove(key)
     self.gens.remove(key)
-    self.seqs.remove(key)
   }
+  let dropped : Array[DriveReadReply] = []
+  for key in self.reads.keys() {
+    if of_gone(key) {
+      if self.reads.get(key) is Some(read) {
+        read.collect_replies(dropped)
+      }
+      self.reads.remove(key)
+    }
+  }
+  dropped
 }
 
 /// A folder shown (`driveShown` then `#drive`): read again.
 fn ClientCore::drive_shown(self : ClientCore, topic : protocol::Topic) -> Unit {
-  self.drive_read(topic, fn() -> Unit { () })
+  self.drive_read(topic)
 }
 
-/// A folder read (`#drive`), `done` told once its read ended (taken, dropped or not sent: no station reached).
-fn ClientCore::drive_read(self : ClientCore, topic : protocol::Topic, done : () -> Unit) -> Unit {
+/// A write refreshes the affected folders that are shown or held before the call answers (`afterWrite`).
+fn ClientCore::drive_read_changed(self : ClientCore, st : String, root : String, paths : Array[String], reply : DriveReadReply) -> Unit {
+  let topics : Array[protocol::Topic] = []
+  let seen : Map[String, Bool] = Map::new()
+  let active : Map[String, Bool] = Map::new()
+  for topic in self.all_active_topics() {
+    if topic.name == "drive" {
+      active.set(protocol::topic_key(topic), true)
+    }
+  }
+  for path in paths {
+    if seen.get(path).is_some() {
+      continue
+    }
+    seen.set(path, true)
+    let topic = protocol::Topic::{
+      name: "drive",
+      params: [("station", base_codec::json_str(st)), ("root", base_codec::json_str(root)), ("path", base_codec::json_str(path))],
+    }
+    let key = protocol::topic_key(topic)
+    if active.get(key).is_some() || self.drive_held(topic, key).is_some() {
+      topics.push(topic)
+    }
+  }
+  if topics.is_empty() {
+    self.drive_reply_after_read(reply)
+    return
+  }
+  reply.remaining = topics.length()
+  for topic in topics {
+    self.drive_read(topic, reply=Some(reply))
+  }
+}
+
+fn ClientCore::drive_reply_after_read(self : ClientCore, reply : DriveReadReply) -> Unit {
+  if !reply.take() {
+    return
+  }
+  let id = reply.id
+  let st = reply.station
+  let same = self.account_epoch == reply.epoch
+  let event = match reply.caller {
+    DriveReadCaller::Refresh =>
+    if same && self.station_is_accounts(st) { reply.event } else { protocol::CoreEvent::Err(id, self.gate_err()) }
+    DriveReadCaller::Upload(ws, gen) =>
+    if same && self.auth.workspace_auth_gen(ws) == gen && self.station_read_open(st) {
+      reply.event
+    } else {
+      protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "auth_stale", message: i18n::tr(self.lang, "core-misc.auth.stale") })
+    }
+    DriveReadCaller::Op(ws, gen) =>
+    if self.station_op_readable(st, ws, gen, reply.epoch, true) {
+      reply.event
+    } else {
+      protocol::CoreEvent::Err(id, self.station_op_fence_err(st, ws, true))
+    }
+  }
+  self.reply_later(event)
+}
+
+/// The TypeScript core's station document for this root and relative path (`data.ts` `driveDoc`).
+fn drive_doc(topic : protocol::Topic) -> String {
+  "drive\n" + topic_text(topic, "root") + "\n" + topic_text(topic, "path")
+}
+
+fn ClientCore::drive_held(self : ClientCore, topic : protocol::Topic, key : String) -> Option[base_codec::Json] {
+  let st = topic_text(topic, "station")
+  if !self.station_read_open(st) || self.drive_folders.refused.get(key).is_some() {
+    return None
+  }
+  if self.drive_folders.gens.get(key) is Some(gen) && gen != self.station_gen(st) {
+    return None
+  }
+  match self.drive_folders.held.get(key) {
+    Some(doc) => Some(doc.value)
+    None =>
+    match store::get_station_doc(self.db, st, kind=drive_doc(topic)) {
+      sql::SqlResult::Ok(Some(row)) =>
+      match base_codec::json_parse(row.json) {
+        base_codec::JsonParseResult::Ok(value) => Some(value)
+        base_codec::JsonParseResult::Err(_) => None
+      }
+      _ => None
+    }
+  }
+}
+
+/// Finish pending RPCs after their workspace or account was let go, without reading SQLite.
+fn ClientCore::drive_replies_stale(self : ClientCore, replies : Array[DriveReadReply]) -> Unit {
+  for reply in replies {
+    if reply.take() {
+      self.reply_later(protocol::CoreEvent::Err(reply.id, protocol::CoreError::{ code: "auth_stale", message: i18n::tr(self.lang, "core-misc.auth.stale") }))
+    }
+  }
+}
+
+fn ClientCore::drive_read(self : ClientCore, topic : protocol::Topic, reply : Option[DriveReadReply] = None) -> Unit {
   let st = topic_text(topic, "station")
   let key = protocol::topic_key(topic)
+  if self.drive_folders.reads.get(key) is Some(read) {
+    if read.epoch == self.account_epoch && read.gen == self.station_gen(st) {
+      read.again = true
+      if reply is Some(waiting) {
+        read.next_replies.push(waiting)
+      }
+      return
+    }
+    self.drive_folders.reads.remove(key)
+    let dropped : Array[DriveReadReply] = []
+    read.collect_replies(dropped)
+    self.drive_replies_stale(dropped)
+  }
+  self.drive_start_read(topic, key, match reply { Some(waiting) => [waiting]; None => [] })
+}
+
+fn ClientCore::drive_start_read(self : ClientCore, topic : protocol::Topic, key : String, replies : Array[DriveReadReply]) -> Unit {
+  let st = topic_text(topic, "station")
   let path = "/drive/list?root=" + encode_uri_component(topic_text(topic, "root")) + "&path=" + encode_uri_component(topic_text(topic, "path"))
   self.drive_folders.next += 1L
   let seq = self.drive_folders.next
-  self.drive_folders.seqs.set(key, seq)
+  self.drive_folders.reads.set(key, DriveFolderRead::{ seq, epoch: self.account_epoch, gen: self.station_gen(st), replies, again: false, next_replies: [] })
+  let drop = fn() -> Unit { self.drive_finish_read(topic, key, seq, None) }
   let sent = self.station_get_k(st, path, "drive", fn(got : StationGot) -> Unit {
-    self.drive_took(topic, key, seq, got)
-    done()
-  }, on_drop=done)
+    self.drive_finish_read(topic, key, seq, Some(got))
+  }, on_drop=drop, require_json=true, bounded=true)
   if !sent {
-    done()
+    drop()
   }
 }
 
-/// What a folder's read brought, taken where it is still the latest read of it.
-fn ClientCore::drive_took(self : ClientCore, topic : protocol::Topic, key : String, seq : Int64, got : StationGot) -> Unit {
+fn ClientCore::drive_finish_read(self : ClientCore, topic : protocol::Topic, key : String, seq : Int64, got : Option[StationGot]) -> Unit {
+  let read = match self.drive_folders.reads.get(key) {
+    Some(current) if current.seq == seq => current
+    _ => return
+  }
+  self.drive_folders.reads.remove(key)
   let st = topic_text(topic, "station")
-  // (a newer read of it out or answered: this one's answer is not what it is now)
-  if self.drive_folders.seqs.get(key) != Some(seq) {
+  if self.account_epoch != read.epoch || self.station_gen(st) != read.gen {
+    let dropped : Array[DriveReadReply] = []
+    read.collect_replies(dropped)
+    self.drive_replies_stale(dropped)
     return
   }
+  if got is Some(answer) {
+    self.drive_took(topic, key, answer)
+  }
+  for reply in read.replies {
+    self.drive_reply_after_read(reply)
+  }
+  if read.again {
+    self.drive_start_read(topic, key, read.next_replies)
+  }
+}
+
+fn ClientCore::drive_took(self : ClientCore, topic : protocol::Topic, key : String, got : StationGot) -> Unit {
+  let st = topic_text(topic, "station")
   let gen = self.station_gen(st)
+  let held = self.drive_held(topic, key)
   // (what was held in an authorization before this one is none)
   if self.drive_folders.gens.get(key) != Some(gen) {
     self.drive_folders.held.remove(key)
@@ -140,19 +335,40 @@ fn ClientCore::drive_took(self : ClientCore, topic : protocol::Topic, key : Stri
     StationGot::Answered(status, said) =>
     if status >= 200 && status < 300 {
       self.drive_folders.refused.remove(key)
-      self.drive_folders.keep(key, said, gen)
+      let changed = match held {
+        Some(before) => !base_codec::json_eq(before, said)
+        None => true
+      }
+      let dirty = match self.drive_folders.held.get(key) {
+        Some(doc) => !doc.persisted
+        None => false
+      }
+      let persisted = if changed || dirty {
+        store::upsert_station_doc(self.db, st, drive_doc(topic), base_codec::json_stringify(said), confirmed=Some(self.rt.now())) is sql::SqlResult::Ok(_)
+      } else {
+        true
+      }
+      self.drive_folders.keep(key, said, gen, persisted)
     } else if status >= 400 && status < 500 {
       // not there now: what was held of it let go, for the refusal to be what is shown
       self.drive_folders.refused.set(key, self.station_refusal(status, said))
       self.drive_folders.held.remove(key)
-    } else if self.drive_folders.held.get(key).is_none() {
+      let _ = store::delete_station_doc(self.db, st, drive_doc(topic))
+    } else if held.is_none() {
       self.drive_folders.refused.set(key, self.station_refusal(status, said))
     } else {
       return
     }
     StationGot::NotAnswered(why) =>
-    if self.drive_folders.held.get(key).is_none() {
-      self.drive_folders.refused.set(key, host_failure(self.lang, why))
+    if held.is_none() {
+      let refused = if why == IDLE_TIMEOUT {
+        protocol::CoreError::{ code: "timeout", message: i18n::tr(self.lang, "core-logic.mesh.timed_out") }
+      } else if why == "bad_response" {
+        protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.invalidReply") }
+      } else {
+        host_failure(self.lang, why)
+      }
+      self.drive_folders.refused.set(key, refused)
     } else {
       return
     }
@@ -175,11 +391,9 @@ fn ClientCore::evaluate_drive_topic(self : ClientCore, id : Int64, topic : proto
   let key = protocol::topic_key(topic)
   // (only what was read in its workspace's current authorization)
   let current = self.drive_folders.gens.get(key) == Some(self.station_gen(st))
-  if current {
-    match self.drive_folders.held.get(key) {
-      Some(raw) => return Some(protocol::CoreEvent::Value(id, views::project_drive_folder(raw, self.rt.now(), self.utc_offset_min, lang=self.lang), None))
-      None => ()
-    }
+  match self.drive_held(topic, key) {
+    Some(raw) => return Some(protocol::CoreEvent::Value(id, views::project_drive_folder(raw, self.rt.now(), self.utc_offset_min, lang=self.lang), None))
+    None => ()
   }
   // (nothing held: a station down says so rather than a wait until it is back, `topics.ts` `case "drive"`)
   match self.drive_offline(st) {

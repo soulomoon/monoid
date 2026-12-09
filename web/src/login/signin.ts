@@ -1,22 +1,21 @@
 // Signing in on the web without the core: this page goes to still.fail cloud's sign-in itself
 // (PKCE: GET /v1/auth/google/start, then POST /v1/auth/token with the code it brings back) and leaves the account
-// it got for the page that comes next, whose core takes it in as its own (`take`, the core's `migrate`), as a page
+// it got for the page that comes next, whose core takes it in as its own (handed.ts, the core's `migrate`), as a page
 // before the core handed over the accounts it kept. The cloud is this page's own origin (its /v1 routes).
 import { base64url } from "../../../client/core-ts/src/util.ts";
+import { hand } from "./handed.ts";
 
 /** What a sign-in begun here keeps until it comes back (this tab's alone). */
 const PENDING = "stillfail.login";
-/** The accounts signed in here, for the next page's core to take. */
-const HANDED = "stillfail.signedIn";
 
 type Pending = { verifier: string; state: string; returnTo: string; redirectUri: string };
-/** An account as the core's `migrate` takes it. */
-export type Handed = { sub: string; email: string; name: string; picture: string; access: string; refresh: string; accessExpires: number };
 
 /** Why a sign-in did not finish: its words' key (web-login.*), or what the cloud said. */
 export class SignInError extends Error {
-  constructor(readonly key: "cancelled" | "failed" | "expired" | "stateMismatch" | "wrongPassword", message = key) {
+  readonly key: "cancelled" | "failed" | "expired" | "stateMismatch" | "wrongPassword";
+  constructor(key: "cancelled" | "failed" | "expired" | "stateMismatch" | "wrongPassword", message = key) {
     super(message);
+    this.key = key;
   }
 }
 
@@ -35,6 +34,12 @@ export function deviceName(words: (browser: string, os: string) => string): stri
 }
 
 export { returnTo } from "./return-to.ts";
+import { begunAt } from "./return-to.ts";
+
+/** Where the sign-in this tab keeps began (read before `complete`, which lets go of it): where trying again goes. */
+export const pendingReturn = (): string => {
+  try { return begunAt(sessionStorage.getItem(PENDING)); } catch { return "/"; }
+};
 
 /** Sends the browser to still.fail cloud's sign-in, which brings it back to /auth/callback. */
 export async function begin(to: string, name: string): Promise<void> {
@@ -51,17 +56,24 @@ export async function begin(to: string, name: string): Promise<void> {
 export async function complete(query: string): Promise<string> {
   const params = new URLSearchParams(query);
   const raw = sessionStorage.getItem(PENDING);
-  // A sign-in is good for one try, whatever its outcome.
-  sessionStorage.removeItem(PENDING);
   const error = params.get("error");
-  if (error) throw new SignInError(error === "login_cancelled" ? "cancelled" : "failed");
+  if (error) {
+    sessionStorage.removeItem(PENDING);
+    throw new SignInError(error === "login_cancelled" ? "cancelled" : "failed");
+  }
   let pending: Pending | null = null;
   try { pending = raw ? JSON.parse(raw) as Pending : null; } catch { /* not ours */ }
-  if (!pending || params.get("state") !== pending.state) throw new SignInError("stateMismatch");
+  if (!pending || params.get("state") !== pending.state) {
+    sessionStorage.removeItem(PENDING);
+    throw new SignInError("stateMismatch");
+  }
+  // Keep PENDING while /v1/auth/token is still in flight so reloading on a slow response retries cleanly
+  // instead of immediately failing with stateMismatch; consume it once the cloud responds.
   const answer = await fetch("/v1/auth/token", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ code: params.get("code"), code_verifier: pending.verifier, redirect_uri: pending.redirectUri }),
   });
+  sessionStorage.removeItem(PENDING);
   if (!handTokens(answer.ok ? await answer.json() : null)) throw new SignInError("expired");
   return pending.returnTo;
 }
@@ -81,28 +93,4 @@ function handTokens(tokens: unknown): boolean {
   if (typeof access_token !== "string" || typeof refresh_token !== "string" || typeof subject !== "string" || typeof email !== "string" || typeof expires_at !== "number") return false;
   hand({ sub: subject, email, name: typeof name === "string" ? name : "", picture: "", access: access_token, refresh: refresh_token, accessExpires: expires_at });
   return true;
-}
-
-function hand(account: Handed): void {
-  const was = taken(localStorage.getItem(HANDED)).filter((a) => a.sub !== account.sub);
-  localStorage.setItem(HANDED, JSON.stringify([...was, account]));
-}
-
-function taken(raw: string | null): Handed[] {
-  try {
-    const list = raw ? JSON.parse(raw) as unknown : [];
-    return Array.isArray(list) ? list as Handed[] : [];
-  } catch { return []; }
-}
-
-/** The accounts signed in here since the core last took them, taken (gone from here): for its `migrate`. */
-export function take(): Handed[] {
-  const list = taken(localStorage.getItem(HANDED));
-  localStorage.removeItem(HANDED);
-  return list;
-}
-
-/** Puts back accounts taken that the core did not keep (it failed): the next page's core takes them. */
-export function putBack(list: Handed[]): void {
-  for (const a of list) hand(a);
 }

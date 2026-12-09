@@ -1,0 +1,750 @@
+// Parity tests for Group B bounded SQLite query / index / scan guardrails:
+// - `station/test/efforts-upgrade-bounded.test.ts`: mid-BEGIN IMMEDIATE 65-row concurrent writer race
+//   and mid-CREATE INDEX fault rollback + retry via real `station_store::init_schema`.
+// - `station/test/job-chat-latest-prepared-bounded.test.ts`: 9 / 40 / 400 / 4000 own-chat OFFSET 8 boundary,
+//   constant vm_steps, zero total_changes() mutation, 8 vs 9 prepared external candidates & fallback counts.
+// - `station/test/kept-viewer-bounded.test.ts`: KEPT_CHATS_BY_VIEWER_SQL covering index skipping 5,000
+//   other-viewer rows and null-viewer selecting all 5,000 kept threads.
+// - `station/test/left-behind-job-bounded.test.ts`: production `start_end_left_behind_job` across 40 vs 400
+//   unrelated processes, zero full scans, SEARCH processes USING INTEGER PRIMARY KEY (rowid=?), and other runtime retained.
+// - `station/test/search-bounded.test.ts`: builders_search::Pages title/at/tie ordering + offset/more
+//   + EXPLAIN QUERY PLAN covering index & skipping other workspaces before reading bodies.
+// - `station/test/adb-ask-latest-bounded.test.ts`: 40 vs 400 memberships with ReadIndexBuilder
+//   LatestThread handover gating, zero unbounded sort queries, delivery update during prep, and
+//   concurrent ask dedup / removed-session abort / failed-prep fail-closed.
+
+import "base_codec"
+import "builders_requested"
+import "builders_search"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "readops_local"
+import "readops_views"
+import "sessions_core"
+import "sessions_jobs_live"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn sbg_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("store-bounded-guardrails parity failed: " + msg)
+  }
+}
+
+fn sbg_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn sbg_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+fn sbg_temp_dir(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  sbg_must(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn sbg_rm_db(dir : String, path : String) -> Unit {
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn sbg_plan(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("plan failed: " + e.message + " sql=" + sql)
+  }
+  let parts : Array[String] = []
+  for r in rows { parts.push(text_column(r, "detail")) }
+  parts.join(" | ")
+}
+
+test "parity(efforts-upgrade-bounded): concurrent 65-row writer race before BEGIN IMMEDIATE and fault rollback/retry" {
+  // 1. External writer adds 65 sessions right before init_schema's OFFSET 63 check under writer lock -> index skipped
+  let dir = sbg_temp_dir("sbg-efforts-race")
+  let path = dir + "/stillfail.db"
+  let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+  let writer = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  sbg_exec(st.db, "DROP INDEX IF EXISTS sessions_efforts;")
+  let mut added = false
+  st.db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if !added && sql.contains("OFFSET 64") {
+      added = true
+      let _ = writer.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<65 {
+          let k = "s" + i.to_string()
+          let _ = t.run(
+            "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','thread','codex','cc',?2,?1,?3,?3)",
+            [base_codec::json_str(k), base_codec::json_str("/w/" + k), base_codec::json_int(i)],
+          )?
+        }
+        Ok(())
+      })
+    }
+  }))
+  sbg_must(station_store::add_effort_index(st.db).is_ok(), "add_effort_index with 65-row concurrent race")
+  st.db.set_query_observer(None)
+  sbg_must(added, "concurrent 65-row race fired")
+  sbg_must(!st.db.has_schema("index", "sessions_efforts").unwrap_or(true), "sessions_efforts NOT built on 65-row race")
+  sbg_must(sbg_count(st.db, "SELECT COUNT(*) AS n FROM sessions", []) == 65, "65 sessions present")
+  writer.close()
+  st.db.close()
+  sbg_rm_db(dir, path)
+
+  // 2. Colliding object interrupts small-store CREATE INDEX -> rolls back cleanly -> retry installs sessions_efforts
+  let st2 = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+  sbg_exec(st2.db, "DROP INDEX IF EXISTS sessions_efforts; CREATE VIEW sessions_efforts AS SELECT 1;")
+  sbg_must(station_store::init_schema(st2.db, 1).is_err(), "colliding view interrupts sessions_efforts install")
+  sbg_must(!st2.db.has_schema("index", "sessions_efforts").unwrap_or(true), "no partial index after rollback")
+  sbg_exec(st2.db, "DROP VIEW sessions_efforts;")
+  sbg_must(station_store::init_schema(st2.db, 1).is_ok(), "retry after fault succeeds")
+  sbg_must(st2.db.has_schema("index", "sessions_efforts").unwrap_or(false), "sessions_efforts installed on retry")
+  st2.db.close()
+}
+
+test "parity(job-chat-latest-prepared-bounded): 9/40/400/4000 own-chat OFFSET 8 boundary, constant vm_steps, 0 mutations, and 8 vs 9 external candidates" {
+  // 0. Exact 8 vs 9 vs 10 vs 40 total-membership boundary (0 external threads, so thread_sessions has EXACTLY N rows):
+  //    - 9 rows: OFFSET 8 finds the 9th row -> possible_rows == 1, prepared_calls == 1, old_calls == 0 (kills OFFSET 8 -> 9!)
+  //    - 8 rows: OFFSET 8 finds 0 rows -> possible_rows == 0, prepared_calls == 0, old_calls == 1 (kills OFFSET 8 -> 7!)
+  //    - 9 vs 10 vs 40 rows: LATEST_NAMING_ORIGIN_POSSIBLE_SQL vm_steps MUST be identical at 9, 10, and 40 rows
+  //      (proving SQLite stops after visiting at most 9 rows; mutating to "read up to 10 rows then check >= 9" visits row 10 on N=10/40 and diverges from N=9!).
+  let exact_possible_vms : Array[Int] = []
+  for exact_own in [8, 9, 10, 40] {
+    let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+    sbg_must(read_indexes(st.db).is_ok(), "read_indexes exact")
+    sbg_exec(st.db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('member','ember','thread','claude','cc','/w/m','m',1,1);")
+    let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<exact_own {
+        let tid = i + 10
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,1)", [base_codec::json_int(tid), base_codec::json_str("own-" + i.to_string())])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'member','chat',1)", [base_codec::json_int(tid)])?
+      }
+      Ok(())
+    })
+    let cc = builders_requested::Cc::new()
+    while !(match cc.names_step(st.db, "member", existing=true, limit=64) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+    let mut possible_rows = 0
+    let mut possible_vm = 0
+    let mut prepared_calls = 0
+    let mut old_calls = 0
+    st.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, vm : Int) -> Unit {
+      if sql == readops_local::LATEST_NAMING_ORIGIN_POSSIBLE_SQL {
+        possible_rows += rows
+        possible_vm += vm
+      } else if sql == readops_local::LATEST_NAMING_ORIGIN_PREPARED_SQL {
+        prepared_calls += 1
+      } else if sql == readops_local::LATEST_NAMING_ORIGIN_SQL {
+        old_calls += 1
+      }
+    }))
+    let origins = match readops_views::latest_naming_origins(st.db, ["member"]) {
+      Ok(m) => m
+      Err(e) => panic("latest_naming_origins exact: " + readops_core::read_error_message(e))
+    }
+    st.db.set_query_observer(None)
+    sbg_must(origins.length() == 0, "0 external origins -> empty array")
+    if exact_own >= 9 {
+      sbg_must(possible_rows == 1 && prepared_calls == 1 && old_calls == 0, "exact " + exact_own.to_string() + " rows MUST qualify via OFFSET 8 (got possible=" + possible_rows.to_string() + " prep=" + prepared_calls.to_string() + " old=" + old_calls.to_string() + ")")
+      exact_possible_vms.push(possible_vm)
+    } else {
+      sbg_must(possible_rows == 0 && prepared_calls == 0 && old_calls == 1, "exact 8 rows MUST NOT qualify via OFFSET 8 (got possible=" + possible_rows.to_string() + " prep=" + prepared_calls.to_string() + " old=" + old_calls.to_string() + ")")
+    }
+    st.db.close()
+  }
+  sbg_must(
+    exact_possible_vms[0] == exact_possible_vms[1] && exact_possible_vms[1] == exact_possible_vms[2] && exact_possible_vms[0] > 0,
+    "LATEST_NAMING_ORIGIN_POSSIBLE_SQL must stop at 9th row (vm_steps at 9/10/40 must be identical): " + exact_possible_vms[0].to_string() + " vs " + exact_possible_vms[1].to_string() + " vs " + exact_possible_vms[2].to_string(),
+  )
+
+  // 1. Exact OFFSET 8 boundary: 9 own chats MUST hit prepared path (0 calls to LATEST_NAMING_ORIGIN_SQL);
+  //    8 own chats MUST NOT qualify for LATEST_NAMING_ORIGIN_POSSIBLE_SQL.
+  //    Across 9 / 40 / 400 / 4000 own chats, latest_naming_origins vm_steps stays constant and total_changes() == 0.
+  let vms : Array[Int] = []
+  for own_count in [9, 40, 400, 4000] {
+    let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+    sbg_must(read_indexes(st.db).is_ok(), "read_indexes")
+    sbg_exec(
+      st.db,
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('member','ember','thread','claude','cc','/w/m','m',1,1);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack','C','ext-1',100);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'member','slack',100);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','p','hi',100);",
+    )
+    let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<own_count {
+        let tid = i + 10
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,1)", [base_codec::json_int(tid), base_codec::json_str("own-" + i.to_string())])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'member','chat',1)", [base_codec::json_int(tid)])?
+      }
+      Ok(())
+    })
+    let cc = builders_requested::Cc::new()
+    while !(match cc.names_step(st.db, "member", existing=true, limit=64) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+    let changes_before = sbg_count(st.db, "SELECT total_changes() AS n", [])
+    let mut total_vm = 0
+    let mut possible_rows = 0
+    let mut prepared_calls = 0
+    let mut old_calls = 0
+    st.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], rows : Int, vm : Int) -> Unit {
+      total_vm += vm
+      if sql == readops_local::LATEST_NAMING_ORIGIN_POSSIBLE_SQL {
+        possible_rows += rows
+      } else if sql == readops_local::LATEST_NAMING_ORIGIN_PREPARED_SQL {
+        prepared_calls += 1
+      } else if sql == readops_local::LATEST_NAMING_ORIGIN_SQL {
+        old_calls += 1
+      }
+    }))
+    let origins = match readops_views::latest_naming_origins(st.db, ["member"]) {
+      Ok(m) => m
+      Err(e) => panic("latest_naming_origins: " + readops_core::read_error_message(e))
+    }
+    st.db.set_query_observer(None)
+    let changes_after = sbg_count(st.db, "SELECT total_changes() AS n", [])
+    sbg_must(changes_before == changes_after, "read must not mutate DB")
+    sbg_must(possible_rows == 1, "own_count=" + own_count.to_string() + " must qualify via OFFSET 8 (got possible_rows=" + possible_rows.to_string() + ")")
+    sbg_must(prepared_calls == 1, "own_count=" + own_count.to_string() + " must run prepared query once")
+    sbg_must(old_calls == 0, "own_count=" + own_count.to_string() + " must NOT fall back to LATEST_NAMING_ORIGIN_SQL (got " + old_calls.to_string() + ")")
+    sbg_must(origins.length() == 1 && base_codec::json_stringify(origins[0]) == "1", "found external origin thread 1")
+    vms.push(total_vm)
+    st.db.close()
+  }
+  sbg_must(vms[0] == vms[1] && vms[1] == vms[2] && vms[2] == vms[3], "vm_steps must be invariant across 9/40/400/4000 own chats: " + vms[0].to_string() + "/" + vms[1].to_string() + "/" + vms[2].to_string() + "/" + vms[3].to_string())
+
+  // 2. 8 vs 9 prepared external candidates: 8 stays on prepared path (0 fallback calls), 9 falls back (1 fallback call),
+  //    both preserve latest message order (ignoring newer edit on older thread).
+  for ext_count in [8, 9] {
+    let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+    sbg_must(read_indexes(st.db).is_ok(), "read_indexes")
+    sbg_exec(st.db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('member','ember','thread','claude','cc','/w/m','m',1,1);")
+    // Seed 9 own chats so member qualifies for LATEST_NAMING_ORIGIN_POSSIBLE_SQL
+    let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<9 {
+        let tid = i + 100
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT',?2,1)", [base_codec::json_int(tid), base_codec::json_str("own-" + i.to_string())])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'member','chat',1)", [base_codec::json_int(tid)])?
+      }
+      Ok(())
+    })
+    for i in 0..<(ext_count - 1) {
+      let tid = i + 1
+      sbg_exec(
+        st.db,
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(" + tid.to_string() + ",'slack','C','old-" + i.to_string() + "'," + (i + 1).to_string() + ");" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(" + tid.to_string() + ",'member','slack'," + (i + 1).to_string() + ");" +
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(" + tid.to_string() + ",1,'message','person','p','old'," + (i + 1).to_string() + ");",
+      )
+    }
+    let latest_tid = ext_count
+    sbg_exec(
+      st.db,
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(" + latest_tid.to_string() + ",'slack','C','latest',100);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(" + latest_tid.to_string() + ",'member','slack',100);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(" + latest_tid.to_string() + ",1,'message','person','p','latest',100);" +
+      "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,2,'edit',1,'person','p','edited',500);",
+    )
+    let cc = builders_requested::Cc::new()
+    while !(match cc.names_step(st.db, "member", existing=true, limit=64) { Ok(d) => d; Err(e) => panic(step_err(e)) }) {}
+    let mut prepared_calls = 0
+    let mut fallback_calls = 0
+    st.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+      if sql == readops_local::LATEST_NAMING_ORIGIN_PREPARED_SQL {
+        prepared_calls += 1
+      } else if sql == readops_local::LATEST_NAMING_ORIGIN_SQL {
+        fallback_calls += 1
+      }
+    }))
+    let origins = match readops_views::latest_naming_origins(st.db, ["member"]) {
+      Ok(m) => m
+      Err(e) => panic("latest_naming_origins ext: " + readops_core::read_error_message(e))
+    }
+    st.db.set_query_observer(None)
+    sbg_must(prepared_calls == 1, "ext_count=" + ext_count.to_string() + " must run prepared query once")
+    let expected_fallback = if ext_count == 8 { 0 } else { 1 }
+    sbg_must(fallback_calls == expected_fallback, "ext_count=" + ext_count.to_string() + " expected fallback=" + expected_fallback.to_string() + ", got " + fallback_calls.to_string())
+    sbg_must(origins.length() == 1 && base_codec::json_stringify(origins[0]) == latest_tid.to_string(), "latest origin is " + latest_tid.to_string() + " for ext_count=" + ext_count.to_string())
+    st.db.close()
+  }
+}
+
+test "parity(kept-viewer-bounded): KEPT_CHATS_BY_VIEWER_SQL covering index skips 5000 other-viewer rows and null viewer reads all 5000" {
+  let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+  sbg_must(read_indexes(st.db).is_ok(), "read_indexes")
+  let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<5001 {
+      let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES('other',?1)", [base_codec::json_int(n)])?
+    }
+    let _ = t.exec("INSERT INTO kept_chats(viewer,thread) VALUES('mine',1),('mine',3);")?
+    Ok(())
+  })
+  // Production KEPT_CHATS_BY_VIEWER_SQL uses covering index on viewer=? without scanning 'other's 5000 rows
+  let plan_scoped = sbg_plan(st.db, readops_chats::KEPT_CHATS_BY_VIEWER_SQL, [base_codec::json_str("mine")])
+  sbg_must(!plan_scoped.contains("SCAN") && plan_scoped.contains("SEARCH kept_chats USING COVERING INDEX"), "KEPT_CHATS_BY_VIEWER_SQL uses covering index: " + plan_scoped)
+  let mut mine_vm = 0
+  st.db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { mine_vm += vm }))
+  let mine_kept = match st.db.all(readops_chats::KEPT_CHATS_BY_VIEWER_SQL, [base_codec::json_str("mine")]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  st.db.set_query_observer(None)
+  sbg_must(mine_kept.length() == 2 && int_column(mine_kept[0], "thread") == 1L && int_column(mine_kept[1], "thread") == 3L, "mine kept_chats returns [1, 3]")
+  sbg_must(mine_vm > 0 && mine_vm < 60, "mine kept_chats skips 5000 other rows, vm=" + mine_vm.to_string())
+  let absent_kept = match st.db.all(readops_chats::KEPT_CHATS_BY_VIEWER_SQL, [base_codec::json_str("absent")]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  sbg_must(absent_kept.length() == 0, "absent viewer returns []")
+  // Null viewer (cross-viewer) read selects all 5,000 marks across all viewers, and archive_keep_rows
+  // stays synchronized with kept_chats for O(1) cross-viewer lookups (other's thread 2 + mine's 1,3).
+  let all_cnt = sbg_count(st.db, "SELECT COUNT(DISTINCT thread) AS n FROM kept_chats", [])
+  sbg_must(all_cnt == 5000, "null viewer selects all 5,000 kept threads, got " + all_cnt.to_string())
+  let keep_idx_cnt = sbg_count(st.db, "SELECT COUNT(DISTINCT thread) AS n FROM archive_keep_rows", [])
+  sbg_must(keep_idx_cnt == 5000, "archive_keep_rows tracks all 5,000 cross-viewer kept threads, got " + keep_idx_cnt.to_string())
+
+  // Production readops_chats::viewer_chat_list with archived page (chat_scope = Some(sc)) executes
+  // the subset query `SELECT thread FROM kept_chats WHERE viewer = ? AND thread = ?` with covering index
+  // and bounded vm_steps across 5,000 other-viewer rows; absent viewer visits zero kept_chats marks.
+  let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for tid in [1, 2, 3] {
+      let sid = "kv-" + tid.to_string()
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,runtime,profile,workspace,token,scope,created_at,last_active_at,archived_at,created_by,ws) VALUES(?1,'ember','claude','cc','/w',?1,'chat',1,?2,?2,'lin@example.com','ws-kv')",
+        [base_codec::json_str(sid), base_codec::json_int(1000 + tid)],
+      )?
+      let _ = t.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'chat','CHAT',?2,'T',1,?2)",
+        [base_codec::json_int(tid), base_codec::json_str(sid)],
+      )?
+      let _ = t.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)",
+        [base_codec::json_int(tid), base_codec::json_str(sid)],
+      )?
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(?1,1,'1','message','person','lin@example.com','hi',?2)",
+        [base_codec::json_int(tid), base_codec::json_int(1000 + tid)],
+      )?
+      let _ = t.run(
+        "INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,1,1,1,0)",
+        [base_codec::json_int(tid)],
+      )?
+    }
+    Ok(())
+  })
+  let subset_plan = sbg_plan(st.db, "SELECT thread FROM kept_chats WHERE viewer = ? AND thread = ?", [base_codec::json_str("mine"), base_codec::json_int(1)])
+  sbg_must(!subset_plan.contains("SCAN") && subset_plan.contains("SEARCH kept_chats USING COVERING INDEX"), "subset kept_chats uses covering index: " + subset_plan)
+  let mut subset_kept_vm = 0
+  let mut subset_kept_hits = 0
+  st.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+    if sql.contains("FROM kept_chats") {
+      subset_kept_vm += vm
+      subset_kept_hits += 1
+    }
+  }))
+  let viewer_mine = base_codec::json_obj([("email", base_codec::json_str("mine")), ("workspace", base_codec::json_str("ws-kv"))])
+  let paged = conv_read(
+    st.db,
+    "chats",
+    [("viewer", viewer_mine), ("archived", base_codec::json_bool(true)), ("page", base_codec::json_str("9007199254740991:zzzz")), ("limit", base_codec::json_int(10))],
+    now=5000L,
+  )
+  st.db.set_query_observer(None)
+  sbg_must(subset_kept_hits >= 3 && subset_kept_vm < 150, "scoped viewer_chat_list subset kept_chats skips 5000 other rows, hits=" + subset_kept_hits.to_string() + " vm=" + subset_kept_vm.to_string())
+  let page_rows = values(prop(paged, "rows"))
+  sbg_must(page_rows.length() == 3, "archived page returns 3 chats, got " + page_rows.length().to_string())
+  let mut k1 = false
+  let mut k2 = false
+  let mut k3 = false
+  for r in page_rows {
+    let id = field(r, "id")
+    let is_k = prop(r, "archiveReminderDismissed") is Bool(true)
+    if id == "kv-1" { k1 = is_k }
+    if id == "kv-2" { k2 = is_k }
+    if id == "kv-3" { k3 = is_k }
+  }
+  sbg_must(k1 && !k2 && k3, "scoped viewer_chat_list marks kv-1 and kv-3 kept, kv-2 unkept")
+  // Absent viewer on scoped viewer_chat_list sees zero kept marks with bounded vm_steps.
+  let mut absent_vm = 0
+  st.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+    if sql.contains("FROM kept_chats") { absent_vm += vm }
+  }))
+  let viewer_absent = base_codec::json_obj([("email", base_codec::json_str("absent")), ("workspace", base_codec::json_str("ws-kv"))])
+  let paged_absent = conv_read(
+    st.db,
+    "chats",
+    [("viewer", viewer_absent), ("archived", base_codec::json_bool(true)), ("page", base_codec::json_str("9007199254740991:zzzz")), ("limit", base_codec::json_int(10))],
+    now=5000L,
+  )
+  st.db.set_query_observer(None)
+  sbg_must(absent_vm > 0 && absent_vm < 150, "absent viewer scoped kept_chats bounded vm=" + absent_vm.to_string())
+  for r in values(prop(paged_absent, "rows")) {
+    sbg_must(!(prop(r, "archiveReminderDismissed") is Bool(true)), "absent viewer sees no kept marks")
+  }
+  st.db.close()
+}
+
+test "parity(left-behind-job-bounded): production sessions_jobs_live::JobsCtx stop + start_end_left_behind_job never scans 40/400 processes, persists state=stopped, and retains other runtime" {
+  let vms : Array[Int] = []
+  for unrelated in [40, 400] {
+    let dir = sbg_temp_dir("sbg-left-job")
+    let path = dir + "/stillfail.db"
+    let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+    let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<unrelated {
+        let _ = t.run("INSERT INTO processes(pgid,started_at,runtime,label) VALUES(?1,1,'job','other')", [base_codec::json_int(10000 + i)])?
+      }
+      let _ = t.exec("INSERT INTO processes(pgid,started_at,runtime,label) VALUES(987654321,1,'codex','other runtime');")?
+      let _ = t.exec("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,pgid,started_at,log) VALUES('old-job','old-job','mine','running','old-job','','',987654321,1,'');")?
+      Ok(())
+    })
+    let plan = sbg_plan(st.db, station_store::PROCESS_BY_GROUP_SQL, [sql_db::int64_to_json(987654321L)])
+    sbg_must(plan.contains("SEARCH processes USING INTEGER PRIMARY KEY (rowid=?)"), "PROCESS_BY_GROUP_SQL uses PK: " + plan)
+    let mut full_scan_calls = 0
+    let mut pk_lookup_calls = 0
+    let mut pk_vm = 0
+    st.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, step_vm : Int) -> Unit {
+      if sql.contains("FROM processes") {
+        if sql == station_store::PROCESS_BY_GROUP_SQL {
+          pk_lookup_calls += 1
+          pk_vm += step_vm
+        } else if sql == station_store::DELETE_JOB_PROCESS_SQL {
+          pk_vm += step_vm
+        } else {
+          full_scan_calls += 1
+        }
+      }
+    }))
+    // Drive the real production `sessions_jobs_live::JobsCtx` `"stop"` entrypoint over a pure SQLite-only left-behind job
+    // (empty in-memory `JobManager`, matching `station/test/left-behind-job-bounded.test.ts:29`) + `start_end_left_behind_job`
+    // + production `jobs_store_dispatch_op` (`"getJob"` and `"jobEnded"` SQLite fallback).
+    let mem = sessions_core::MemHostTransport::new()
+    let host = sessions_core::SessionHost::for_test(mem)
+    let gen = sessions_core::HubGen::new(host, 0)
+    let jstate = sessions_jobs_live::JobsState::new()
+    let jctx = sessions_jobs_live::JobsCtx::new(host, gen, jstate, sessions_core::SessionDispatch::stub())
+    let jobs_mgr = abp_jobs(dir)
+    let sandboxes : Map[String, base_codec::Json] = Map::new()
+    let pending : Array[PendingLeftBehind] = []
+    let signaled : Array[Int] = []
+    let mut cursor = 0
+    let mut returned_state = ""
+    jctx.handle_call(1.0, "stop", [sessions_core::jstr("old-job")])
+    for _ in 0..<32 {
+      host.tick()
+      let mut progressed = false
+      while cursor < mem.stdout_lines.length() {
+        let line = mem.stdout_lines[cursor]
+        cursor = cursor + 1
+        progressed = true
+        match sessions_core::parse_json_strict(line) {
+          Ok(j) => {
+            match sessions_core::num_of(sessions_core::jget(j, "rpc")) {
+              Some(rid_f) => {
+                let rid = rid_f.to_int()
+                let f = sessions_core::text_of(j, "fn")
+                let args : Array[base_codec::Json] = match sessions_core::jget(j, "args") {
+                  Some(base_codec::Json::Arr(a)) => a
+                  _ => []
+                }
+                if f == "store.getJob" || f == "store.jobEnded" {
+                  let op = if f == "store.getJob" { "getJob" } else { "jobEnded" }
+                  let ans = match jobs_store_dispatch_op(op, st.db, jobs_mgr, sandboxes, args) {
+                    Some(Ok(res_val)) => base_codec::json_obj([("answer", sessions_core::jint(rid)), ("value", res_val)])
+                    Some(Err(msg)) => base_codec::json_obj([("answer", sessions_core::jint(rid)), ("error", sessions_core::jstr(msg))])
+                    None => base_codec::json_obj([("answer", sessions_core::jint(rid)), ("value", base_codec::json_null())])
+                  }
+                  gen.handle_answer(host, rid, ans)
+                } else if f == "node.endLeftBehind" {
+                  let pgid = match sessions_core::num_of(if args.length() > 0 { Some(args[0]) } else { None }) {
+                    Some(n) => n.to_int()
+                    None => 0
+                  }
+                  let jid = match sessions_core::str_of(if args.length() > 1 { Some(args[1]) } else { None }) {
+                    Some(s) => s
+                    None => ""
+                  }
+                  let mut done = false
+                  let queued = start_end_left_behind_job(
+                    st.db,
+                    pending,
+                    pgid,
+                    jid,
+                    [],
+                    1000L,
+                    true,
+                    5000L,
+                    fn(_id : String) -> Unit {},
+                    fn(_p : Int) -> Option[Int64] { None },
+                    fn(_p : Int) -> Bool { false },
+                    fn(p : Int, _sig : Int) -> Unit { signaled.push(p) },
+                    fn() -> Unit { done = true },
+                  )
+                  sbg_must(!queued && done, "non-job left-behind process finishes without signaling")
+                  gen.handle_answer(host, rid, base_codec::json_obj([("answer", sessions_core::jint(rid)), ("value", base_codec::json_null())]))
+                } else {
+                  panic("unexpected rpc in left-behind stop: " + f)
+                }
+              }
+              None => ()
+            }
+            match sessions_core::jget(j, "returned") {
+              Some(_) => {
+                match sessions_core::jget(j, "value") {
+                  Some(v) => returned_state = sessions_core::str_of(sessions_core::jget(v, "state")).unwrap_or("")
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      if returned_state != "" || !progressed { break }
+    }
+    st.db.set_query_observer(None)
+    sbg_must(returned_state == "stopped", "JobsCtx.stop must return state='stopped', got: " + returned_state)
+    let persisted_state = match st.db.first("SELECT state FROM jobs WHERE id = 'old-job'", []) {
+      Ok(Some(r)) => text_column(r, "state")
+      _ => ""
+    }
+    sbg_must(persisted_state == "stopped", "SQLite jobs.state must be 'stopped', got: " + persisted_state)
+    sbg_must(signaled.length() == 0, "other runtime process must not receive signal")
+    sbg_must(full_scan_calls == 0, "stop must NEVER full-scan processes (got " + full_scan_calls.to_string() + ")")
+    sbg_must(pk_lookup_calls == 1, "stop must run PROCESS_BY_GROUP_SQL once (got " + pk_lookup_calls.to_string() + ")")
+    sbg_must(sbg_count(st.db, "SELECT COUNT(*) AS n FROM processes WHERE pgid = 987654321 AND runtime = 'codex'", []) == 1, "another runtime's process record is retained")
+    vms.push(pk_vm)
+    st.db.close()
+    sbg_rm_db(dir, path)
+  }
+  sbg_must(vms[0] == vms[1] && vms[0] > 0 && vms[0] < 80, "PROCESS_BY_GROUP_SQL + DELETE_JOB_PROCESS_SQL vm_steps invariant across 40 vs 400: " + vms[0].to_string() + " vs " + vms[1].to_string())
+
+  // Fault injection: SQLite BEFORE UPDATE ABORT on jobs must surface an RPC error to JobsCtx.stop
+  // (never silently return state='running' as Ok); after clearing the trigger, retry succeeds with state='stopped'.
+  let dir_f = sbg_temp_dir("lbj-fault")
+  let path_f = dir_f + "/stillfail.db"
+  let st_f = match station_store::Store::open(path_f) { Ok(s) => s; Err(e) => panic(e.message) }
+  sbg_exec(
+    st_f.db,
+    "INSERT INTO processes(pgid,started_at,runtime,label) VALUES(987654321,1,'codex','other runtime');" +
+    "INSERT INTO jobs(id,token,session_key,state,name,command,cwd,pgid,started_at,log) VALUES('old-job','old-job','mine','running','old-job','','',987654321,1,'');" +
+    "CREATE TRIGGER abort_job_stop BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT, 'injected-stop-write-fail'); END;",
+  )
+  let run_stop = fn(call_id : Double) -> (String, String) {
+    let mem = sessions_core::MemHostTransport::new()
+    let host = sessions_core::SessionHost::for_test(mem)
+    let gen = sessions_core::HubGen::new(host, 0)
+    let jstate = sessions_jobs_live::JobsState::new()
+    let jctx = sessions_jobs_live::JobsCtx::new(host, gen, jstate, sessions_core::SessionDispatch::stub())
+    let jobs_mgr = abp_jobs(dir_f)
+    let sandboxes : Map[String, base_codec::Json] = Map::new()
+    let pending : Array[PendingLeftBehind] = []
+    let mut cursor = 0
+    let mut ret_state = ""
+    let mut ret_err = ""
+    jctx.handle_call(call_id, "stop", [sessions_core::jstr("old-job")])
+    for _ in 0..<32 {
+      host.tick()
+      let mut progressed = false
+      while cursor < mem.stdout_lines.length() {
+        let line = mem.stdout_lines[cursor]
+        cursor = cursor + 1
+        progressed = true
+        match sessions_core::parse_json_strict(line) {
+          Ok(j) => {
+            match sessions_core::num_of(sessions_core::jget(j, "rpc")) {
+              Some(rid_f) => {
+                let rid = rid_f.to_int()
+                let f = sessions_core::text_of(j, "fn")
+                let args : Array[base_codec::Json] = match sessions_core::jget(j, "args") {
+                  Some(base_codec::Json::Arr(a)) => a
+                  _ => []
+                }
+                if f == "store.getJob" || f == "store.jobEnded" {
+                  let op = if f == "store.getJob" { "getJob" } else { "jobEnded" }
+                  let ans = match jobs_store_dispatch_op(op, st_f.db, jobs_mgr, sandboxes, args) {
+                    Some(Ok(res_val)) => base_codec::json_obj([("answer", sessions_core::jint(rid)), ("value", res_val)])
+                    Some(Err(msg)) => base_codec::json_obj([("answer", sessions_core::jint(rid)), ("error", sessions_core::jstr(msg))])
+                    None => base_codec::json_obj([("answer", sessions_core::jint(rid)), ("value", base_codec::json_null())])
+                  }
+                  gen.handle_answer(host, rid, ans)
+                } else if f == "node.endLeftBehind" {
+                  let _ = start_end_left_behind_job(
+                    st_f.db,
+                    pending,
+                    987654321,
+                    "old-job",
+                    [],
+                    1000L,
+                    true,
+                    5000L,
+                    fn(_id : String) -> Unit {},
+                    fn(_p : Int) -> Option[Int64] { None },
+                    fn(_p : Int) -> Bool { false },
+                    fn(_p : Int, _sig : Int) -> Unit {},
+                    fn() -> Unit {},
+                  )
+                  gen.handle_answer(host, rid, base_codec::json_obj([("answer", sessions_core::jint(rid)), ("value", base_codec::json_null())]))
+                } else {
+                  panic("unexpected rpc in fault test: " + f)
+                }
+              }
+              None => ()
+            }
+            match sessions_core::jget(j, "returned") {
+              Some(_) => {
+                match sessions_core::jget(j, "error") {
+                  Some(ev) => ret_err = sessions_core::str_of(Some(ev)).unwrap_or("error")
+                  None => ()
+                }
+                match sessions_core::jget(j, "value") {
+                  Some(v) => ret_state = sessions_core::str_of(sessions_core::jget(v, "state")).unwrap_or("")
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      if ret_state != "" || ret_err != "" || !progressed { break }
+    }
+    (ret_state, ret_err)
+  }
+  let (st1, err1) = run_stop(1.0)
+  sbg_must(err1.contains("injected-stop-write-fail") && st1 == "", "SQLite ABORT must propagate error to JobsCtx.stop (got state=" + st1 + " err=" + err1 + ")")
+  let db_st1 = match st_f.db.first("SELECT state FROM jobs WHERE id = 'old-job'", []) { Ok(Some(r)) => text_column(r, "state"); _ => "" }
+  sbg_must(db_st1 == "running", "SQLite stays running during ABORT fault, got: " + db_st1)
+  sbg_exec(st_f.db, "DROP TRIGGER abort_job_stop;")
+  let (st2, err2) = run_stop(2.0)
+  sbg_must(st2 == "stopped" && err2 == "", "retry after dropping fault trigger must succeed with stopped (got state=" + st2 + " err=" + err2 + ")")
+  let db_st2 = match st_f.db.first("SELECT state FROM jobs WHERE id = 'old-job'", []) { Ok(Some(r)) => text_column(r, "state"); _ => "" }
+  sbg_must(db_st2 == "stopped", "SQLite transitions to stopped on retry, got: " + db_st2)
+  st_f.db.close()
+  sbg_rm_db(dir_f, path_f)
+}
+
+test "parity(search-bounded): builders_search Pages priority/ties/offset and SQLite covering index skipping other workspaces" {
+  // 1. builders_search::Pages preserves title priority, timestamps, input order ties, limit/offset, and more flag
+  let asker = builders_search::Asker::{ workspace: "W2", home: false, scopes: ["write"] }
+  let pages = builders_search::Pages::new(["needle"], asker, 7, 8)
+  for i in 0..<100 {
+    let title = if i % 13 == 0 { "needle title" } else { "" }
+    let at : Option[Double] = if i % 7 == 0 { None } else { Some((i % 5).to_double()) }
+    let doc = builders_search::Doc::{
+      key: i.to_string(),
+      kind: "message",
+      ws: Some("W2"),
+      doc_scope: None,
+      title: title,
+      body: "needle " + i.to_string(),
+      at: at,
+      refs: [],
+    }
+    pages.add(doc)
+  }
+  let res = pages.result_raw()
+  sbg_must(res.length() == 1, "1 search kind bucket")
+  let parsed_res = match base_codec::json_parse(res[0]) { Ok(v) => v; Err(_) => panic("invalid search json: " + res[0]) }
+  let hits = match base_codec::json_get(parsed_res, "hits") { Some(Arr(xs)) => xs; _ => [] }
+  let more = match base_codec::json_get(parsed_res, "more") { Some(Bool(b)) => b; _ => false }
+  sbg_must(hits.length() == 7 && more, "limit=7, offset=8, more=true")
+  // Title matches come first (indices 0,13,26,39,52,65,78,91 = 8 title matches -> offset=8 skips all 8 title matches!)
+  // So first hit at offset=8 must have highest non-title timestamp (at=4, first index with i%5==4 and i%7!=0 and i%13!=0 => i=4)
+  let first_key = match base_codec::json_get(hits[0], "key") { Some(Str(s)) => s; _ => "" }
+  sbg_must(first_key == "4", "offset=8 first non-title hit is key 4, got " + first_key)
+
+  // 2. Real SQLite: entries_said / sessions_of_ws covering index skips other workspaces before reading bodies
+  let st = match station_store::Store::open("") { Ok(s) => s; Err(e) => panic(e.message) }
+  sbg_exec(
+    st.db,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES" +
+    "('other','W1','ember','thread','claude','cc','/w/o','o',1,1)," +
+    "('own','W2','ember','thread','claude','cc','/w/own','own',1,1);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','other',1),(2,'ember','CHAT','own',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'other','ember',1),(2,'own','ember',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','a','needle hidden',1);",
+  )
+  let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<257 {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(2,?1,'message','person','a',?2,?1)", [base_codec::json_int(i), base_codec::json_str("needle " + i.to_string())])?
+    }
+    Ok(())
+  })
+  let plan_ws = sbg_plan(st.db, "SELECT key FROM sessions WHERE COALESCE(ws, '') = ?1 ORDER BY key", [base_codec::json_str("W2")])
+  sbg_must(plan_ws.contains("sessions_of_ws") && !plan_ws.contains("SCAN"), "workspace filter uses sessions_of_ws: " + plan_ws)
+  let plan_msgs = sbg_plan(st.db, "SELECT n, text FROM entries WHERE thread = ?1 AND n > ?2 ORDER BY n LIMIT 64", [sql_db::int64_to_json(2L), base_codec::json_int(0)])
+  sbg_must(plan_msgs.contains("SEARCH entries") && !plan_msgs.contains("SCAN"), "bounded batch search uses entries PK: " + plan_msgs)
+  st.db.close()
+}
+
+test "parity(adb-ask-latest-bounded): 40 vs 400 memberships ReadIndexBuilder LatestThread handover, 0 unbounded sorts, and delivery update" {
+  for older in [40, 400] {
+    let dir = sbg_temp_dir("sbg-adb-latest")
+    let path = dir + "/stillfail.db"
+    let st = match station_store::Store::open(path) { Ok(s) => s; Err(e) => panic(e.message) }
+    sbg_must(read_indexes(st.db).is_ok(), "read_indexes")
+    sbg_exec(
+      st.db,
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s','slack','thread','claude','cc','/w/s','s',1,1);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack','C','latest',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','slack',1);" +
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'s',1);",
+    )
+    let _ = st.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 0..<older {
+        let tid = n + 2
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'slack','C',?2,1)", [base_codec::json_int(tid), base_codec::json_str("old-" + n.to_string())])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s','slack',1)", [base_codec::json_int(tid)])?
+      }
+      Ok(())
+    })
+    let mut slow_reads = 0
+    st.db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+      if sql.contains("ORDER BY (SELECT d.rowid FROM deliveries") { slow_reads += 1 }
+    }))
+    // Handover closed -> ReadIndexBuilder::LatestThread("s") waits; delivery to thread 2 arrives before release
+    let stop = host_runtime::CancelToken::new()
+    let b = ReadIndexBuilder::new(path, stop, handover_open=false)
+    let ch1 = b.register_waiter(KEY_LATEST_THREAD_PREFIX + "s", host_runtime::CancelToken::new())
+    let ch2 = b.register_waiter(KEY_LATEST_THREAD_PREFIX + "s", host_runtime::CancelToken::new())
+    sbg_must(b.step_one(st.db) is Ok(false), "no LatestThread work before handover")
+    sbg_exec(st.db, "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,'s',2);")
+    b.release_handover()
+    for _ in 0..<64 {
+      let _ = b.step_one(st.db)
+      match ch1.recv_timeout(0L) {
+        Ok(Some(Ok(_))) => break
+        Ok(Some(Err(m))) => panic("LatestThread err: " + m)
+        _ => ()
+      }
+    }
+    match ch2.recv_timeout(50L) {
+      Ok(Some(Ok(_))) => ()
+      _ => panic("coalesced second waiter must settle Ok")
+    }
+    st.db.set_query_observer(None)
+    sbg_must(slow_reads == 0, "0 unbounded latest sorts")
+    // Verify latest_thread index recorded thread 2 (old-0) after delivery update during preparation
+    let latest_row = match st.db.first("SELECT thread FROM latest_thread_rows WHERE session = 's' LIMIT 1", []) {
+      Ok(Some(r)) => int_column(r, "thread")
+      _ => -1L
+    }
+    sbg_must(latest_row == 2L, "latest thread follows delivery during preparation (expected 2, got " + latest_row.to_string() + ")")
+    b.stop()
+    st.db.close()
+    sbg_rm_db(dir, path)
+  }
+}

@@ -1,0 +1,765 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "net"
+import "station_ops"
+
+// ModelServers types, view/error helpers, and dedicated async actor handle
+// (`station/src/agents/model-servers.ts`).
+// All blocking operations (start, end, take_up scan, evict_idle) run off both the sessions actor
+// and the model-server actor loop, reporting completion back as typed `ModelServerCmd` events
+// carrying `proc_gen` / `token` identity.
+
+/// Outcome of a recipe start attempt: immediate (`Done`) or async (`Pending(token)`).
+enum StartOutcome {
+  Done(Result[ServerProcess, String])
+  Pending(Int64)
+}
+
+/// Outcome of a process end attempt.
+enum EndOutcome {
+  Done
+  Failed(String)
+  Pending
+}
+
+struct ServerView {
+  state : String
+  error : Option[String]
+}
+
+struct ModelServerError {
+  words : Option[ModelServerWords]
+  plain : String
+}
+
+fn ModelServerError::from_words(w : ModelServerWords) -> ModelServerError {
+  ModelServerError::{ words: Some(w), plain: "" }
+}
+
+fn ModelServerError::from_plain(msg : String) -> ModelServerError {
+  ModelServerError::{ words: None, plain: msg }
+}
+
+fn ModelServerError::message(self : ModelServerError, lang : String) -> String {
+  match self.words {
+    Some(w) => model_server_words_tr(w, lang)
+    None => self.plain
+  }
+}
+
+fn station_lang_code(w : World, data : String) -> String {
+  match host_upkeep::config_lang(w, data).lang {
+    station_ops::Lang::Zh => "zh"
+    station_ops::Lang::ZhTw => "zh-TW"
+    station_ops::Lang::Ja => "ja"
+    station_ops::Lang::Ko => "ko"
+    station_ops::Lang::En => "en"
+  }
+}
+
+struct ModelServersDeps {
+  data : String
+  now_ms : () -> Int64
+  recipes : Array[ModelServerRecipe]
+  users : (String) -> Int
+  query_users : Option[(String, Int64) -> Unit]
+  changed : Option[() -> Unit]
+  moved : Option[(String) -> Unit]
+  start : (ModelServerRecipe, Int, Option[ModelServerCommand]) -> StartOutcome
+  end_proc : Option[(String, ServerProcess) -> EndOutcome]
+  found : (ModelServerRecipe) -> Array[FoundModelServer]
+  healthy : (ModelServerRecipe, Int) -> Bool
+  port_free : (Int) -> Bool
+  free_port : () -> Result[Int, String]
+  warm_ms : Int64
+  ready_ms : Int64
+}
+
+enum EntryState {
+  Cold
+  Starting
+  Up
+  Stopping
+  Failed
+}
+
+struct PendingStartOp {
+  token : Int64
+  port : Int
+  deadline : Int64
+  from_restart : Bool
+  restart_why : Option[ModelServerWords]
+}
+
+struct PendingReadyOp {
+  proc : ServerProcess
+  port : Int
+  deadline : Int64
+  next_probe : Int64
+  step : Int
+  adopted : Bool
+  from_restart : Bool
+  restart_why : Option[ModelServerWords]
+}
+
+struct ModelServerEntry {
+  recipe : ModelServerRecipe
+  mut state : EntryState
+  mut process : Option[ServerProcess]
+  mut proc_gen : Int64
+  mut external : Bool
+  mut port : Option[Int]
+  mut error : Option[ModelServerWords]
+  mut starting_waiters : Option[Array[(Result[String, ModelServerError]) -> Unit]]
+  mut pending_start : Option[PendingStartOp]
+  mut pending_ready : Option[PendingReadyOp]
+  mut pending_end_ensure : Option[Option[String]]
+  mut pending_end_query : Option[(Int64, Bool)]
+  mut ending_in_flight : Bool
+  mut idle_due : Int64
+  mut end_retry_due : Int64
+  spares : Array[ServerProcess]
+  mut pressed_until : Int64
+  mut reading : Int
+  mut unplaced : Bool
+  mut told : String
+  mut restarts : Int
+  mut restart_due : Int64
+  mut restart_why : Option[ModelServerWords]
+  mut runs : Bool
+  mut looked : Option[Int64]
+  mut up_since : Int64
+}
+
+struct ModelServers {
+  deps : ModelServersDeps
+  entries : Map[String, ModelServerEntry]
+  mut ready : Bool
+  mut closed : Bool
+  mut ports_loaded : Bool
+  ports : Map[String, Int]
+  given : Map[String, Int]
+  mut next_query_id : Int64
+}
+
+fn ModelServers::view_state(self : ModelServers, e : ModelServerEntry) -> String {
+  if e.restart_due >= 0L { return "starting" }
+  match e.state {
+    EntryState::Failed => "failed"
+    EntryState::Stopping => match e.error {
+      Some(_) => "failed"
+      None => if self.users(e) > 0 { "using" } else { "warm" }
+    }
+    EntryState::Up => if self.users(e) > 0 { "using" } else { "warm" }
+    EntryState::Starting => "starting"
+    EntryState::Cold => "cold"
+  }
+}
+
+fn ModelServers::view(self : ModelServers, id : String, lang~ : String = "en") -> Option[ServerView] {
+  let e = match self.entries.get(id) { Some(v) => v; None => return None }
+  let st = self.view_state(e)
+  let err = if st == "failed" {
+    match e.error { Some(w) => Some(model_server_words_tr(w, lang)); None => None }
+  } else {
+    None
+  }
+  Some(ServerView::{ state: st, error: err })
+}
+
+fn ModelServers::view_json(self : ModelServers, id : String, lang~ : String = "en") -> base_codec::Json {
+  match self.view(id, lang=lang) {
+    None => base_codec::json_obj([("state", base_codec::json_str("cold"))])
+    Some(v) => {
+      let fields : Array[(String, base_codec::Json)] = [("state", base_codec::json_str(v.state))]
+      match v.error { Some(err) => fields.push(("error", base_codec::json_str(err))); None => () }
+      base_codec::json_obj(fields)
+    }
+  }
+}
+
+fn ModelServers::tell(self : ModelServers, e : ModelServerEntry) -> Unit {
+  let st = self.view_state(e)
+  let err_sig = if st == "failed" {
+    match e.error {
+      Some(w) => {
+        let mut s = w.key
+        for kv in w.args { s = s + "\u{0001}" + kv.0 + "=" + kv.1 }
+        s
+      }
+      None => ""
+    }
+  } else {
+    ""
+  }
+  let now = st + "\u{0000}" + err_sig
+  if now == e.told { return }
+  e.told = now
+  match self.deps.changed { Some(f) => f(); None => () }
+}
+
+fn ModelServers::running(self : ModelServers, id : String) -> Option[String] {
+  match self.entries.get(id) {
+    Some(e) if e.state is EntryState::Up => match e.port { Some(p) => Some(server_address(p)); None => None }
+    _ => None
+  }
+}
+
+fn ModelServers::address(self : ModelServers, id : String) -> Option[String] {
+  match self.entries.get(id) {
+    Some(e) => match e.port { Some(p) => Some(server_address(p)); None => None }
+    None => None
+  }
+}
+
+fn ModelServers::missing(self : ModelServers, id : String, lang~ : String = "en") -> Option[String] {
+  match self.entries.get(id) {
+    None => Some("unknown model server " + id)
+    Some(e) => match (e.recipe.missing)() {
+      None => None
+      Some(w) => Some(model_server_words_tr(w, lang))
+    }
+  }
+}
+
+fn ModelServers::offered(self : ModelServers, id : String) -> Bool {
+  let e = match self.entries.get(id) { Some(v) => v; None => return false }
+  let now = self.now()
+  let stale = match e.looked {
+    None => true
+    Some(at) => now - at >= MODEL_SERVER_OFFERED_MS
+  }
+  if stale && !self.closed {
+    e.looked = Some(now)
+    let runs = (e.recipe.missing)().is_none()
+    if runs != e.runs {
+      e.runs = runs
+      match self.deps.changed { Some(f) => f(); None => () }
+    }
+  }
+  e.runs
+}
+
+struct ServerSnap {
+  state : String
+  error_key : String
+  error_args : Array[(String, String)]
+  running : Option[String]
+  address : Option[String]
+  offered : Bool
+  external : Bool
+}
+
+struct ModelServersSnapBook {
+  by_id : Map[String, ServerSnap]
+  user_counts : Map[String, Int]
+}
+
+pub enum ModelServerEvent {
+  Ready(String, Result[String, String])
+  Moved(String)
+  Changed
+  QueryUsers(String, Int64)
+}
+
+enum ModelServerCmd {
+  EnsureAsync(String, Option[String], String, host_runtime::Mailbox[Request])
+  UseBegin(String, Option[String], String, Channel[Result[String, String]])
+  UseEnd(String)
+  Missing(String, String, Channel[Option[String]])
+  UsersChanged
+  UsersReply(String, Int64, Int)
+  Settled
+  TakeUp
+  TakeUpReady(ImmArray[(String, Bool, ImmArray[(ModelRunnerInfo, Int)])])
+  EvictIdle
+  StartRunnerReady(String, Int64, Result[ModelRunnerInfo, String])
+  EndFinished(String, Int64, Result[Unit, String])
+  ProcessExited(String, Int64, String)
+  Close
+}
+
+/// Thread-safe handle to the background `ModelServers` actor (`Send` across sessions actor and WaitPool).
+struct ModelServersHandle {
+  box : host_runtime::Mailbox[ModelServerCmd]
+  snap : Mutex[ModelServersSnapBook]
+  stop : host_runtime::CancelToken
+}
+
+let ACTIVE_MODEL_SERVERS : Mutex[Array[Option[ModelServersHandle]]] = Mutex::new([None])
+
+fn register_active_model_servers(h : Option[ModelServersHandle]) -> Unit {
+  let g = ACTIVE_MODEL_SERVERS.lock()
+  g[0] = h
+  ACTIVE_MODEL_SERVERS.unlock()
+}
+
+fn active_model_servers() -> Option[ModelServersHandle] {
+  let g = ACTIVE_MODEL_SERVERS.lock()
+  let h = g[0]
+  ACTIVE_MODEL_SERVERS.unlock()
+  h
+}
+
+fn ms_snap_view_json(snap : ServerSnap, lang : String) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [("state", base_codec::json_str(snap.state))]
+  if snap.error_key != "" {
+    let words = ModelServerWords::{ key: snap.error_key, args: snap.error_args }
+    fields.push(("error", base_codec::json_str(model_server_words_tr(words, lang))))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn ms_refresh_snapshot(ms : ModelServers, snap_lock : Mutex[ModelServersSnapBook]) -> Unit {
+  let next : Array[(String, ServerSnap)] = []
+  for id in ms.entries.keys() {
+    let e = ms.entries[id]
+    let st = ms.view_state(e)
+    let (ek, ea) = match e.error {
+      Some(w) if st == "failed" => (w.key, w.args)
+      _ => ("", [])
+    }
+    next.push((id, ServerSnap::{
+      state: st,
+      error_key: ek,
+      error_args: ea,
+      running: ms.running(id),
+      address: ms.address(id),
+      offered: e.runs,
+      external: e.external,
+    }))
+  }
+  let book = snap_lock.lock()
+  book.by_id.clear()
+  for kv in next { book.by_id.set(kv.0, kv.1) }
+  snap_lock.unlock()
+}
+
+/// Synchronously loads persisted `at` ports from `<data>/run/model-servers.json` into the initial snapshot
+/// before the background actor starts scanning runners, so `adopt_left_turns` immediately resolves real addresses.
+fn ms_seed_initial_at_ports(data : String, snap_lock : Mutex[ModelServersSnapBook]) -> Unit {
+  let (_, given) = read_model_server_ports(data)
+  if given.length() == 0 { return }
+  let book = snap_lock.lock()
+  for id in given.keys() {
+    let port = given[id]
+    book.by_id.set(id, ServerSnap::{
+      state: "cold",
+      error_key: "",
+      error_args: [],
+      running: None,
+      address: Some(server_address(port)),
+      offered: false,
+      external: false,
+    })
+  }
+  snap_lock.unlock()
+}
+
+/// Starts the dedicated `ModelServers` actor thread on `s` using `host_runtime::Reactor` (zero polling).
+/// Blocking spawn/end/take_up operations run asynchronously on worker threads so neither the sessions actor
+/// nor the model-server actor loop blocks, and `READY_MS` genuinely governs production startup.
+struct ModelServerTakeUpGate {
+  mut in_flight : Bool
+  mut pending_settled : Bool
+  pending : Array[ModelServerCmd]
+}
+
+fn ModelServerTakeUpGate::new() -> ModelServerTakeUpGate {
+  ModelServerTakeUpGate::{ in_flight: false, pending_settled: false, pending: [] }
+}
+
+fn ModelServerTakeUpGate::dispatch_or_queue(
+  self : ModelServerTakeUpGate,
+  cmd : ModelServerCmd,
+  run_ensure : (String, Option[String], String, host_runtime::Mailbox[Request]) -> Unit,
+  run_use : (String, Option[String], String, Channel[Result[String, String]]) -> Unit,
+) -> Bool {
+  if self.in_flight {
+    self.pending.push(cmd)
+    return false
+  }
+  match cmd {
+    ModelServerCmd::EnsureAsync(id, model, lang, sbox) => run_ensure(id, model, lang, sbox)
+    ModelServerCmd::UseBegin(id, model, lang, ch) => run_use(id, model, lang, ch)
+    _ => ()
+  }
+  true
+}
+
+fn ModelServerTakeUpGate::finish(
+  self : ModelServerTakeUpGate,
+  run_ensure : (String, Option[String], String, host_runtime::Mailbox[Request]) -> Unit,
+  run_use : (String, Option[String], String, Channel[Result[String, String]]) -> Unit,
+  run_settled : () -> Unit,
+) -> Unit {
+  self.in_flight = false
+  let drained : Array[ModelServerCmd] = []
+  for q in self.pending { drained.push(q) }
+  self.pending.clear()
+  for q in drained {
+    match q {
+      ModelServerCmd::EnsureAsync(id, model, lang, sbox) => run_ensure(id, model, lang, sbox)
+      ModelServerCmd::UseBegin(id, model, lang, ch) => run_use(id, model, lang, ch)
+      _ => ()
+    }
+  }
+  if self.pending_settled {
+    self.pending_settled = false
+    run_settled()
+  }
+}
+
+fn ModelServerTakeUpGate::abort_all(self : ModelServerTakeUpGate) -> Unit {
+  for q in self.pending {
+    match q {
+      ModelServerCmd::EnsureAsync(id, _, _, sbox) => {
+        if sbox.send(Request::ModelServerEvent(ModelServerEvent::Ready(id, Err("model server manager stopped")))) { wake() }
+      }
+      ModelServerCmd::UseBegin(_, _, _, ch) => {
+        let _ = ch.send(Err("model server manager stopped"))
+      }
+      _ => ()
+    }
+  }
+  self.pending.clear()
+}
+
+fn start_model_servers_actor(
+  w : World,
+  s : Scope,
+  data : String,
+  assets : String,
+  sessions_box : host_runtime::Mailbox[Request],
+) -> Result[ModelServersHandle, String] {
+  let box : host_runtime::Mailbox[ModelServerCmd] = host_runtime::Mailbox::new(64)?
+  let snap : Mutex[ModelServersSnapBook] = Mutex::new(ModelServersSnapBook::{
+    by_id: Map::new(),
+    user_counts: Map::new(),
+  })
+  ms_seed_initial_at_ports(data, snap)
+  let stop = host_runtime::CancelToken::new()
+  let handle = ModelServersHandle::{ box: box, snap: snap, stop: stop }
+  let next_start_tok = AtomicInt::new(1)
+  spawn(s, fn() -> Unit {
+    let recipes = default_model_server_recipes(w, stop)
+    let wire_exit = fn(recipe_id : String, proc : ServerProcess) -> Unit {
+      let gen = proc.gen
+      (proc.on_exit)(fn() -> Unit {
+        let _ = box.send(ModelServerCmd::ProcessExited(recipe_id, gen, (proc.errors)()))
+      })
+    }
+    let ms = ModelServers::new(ModelServersDeps::{
+      data: data,
+      now_ms: fn() -> Int64 { clock_monotonic_us() / 1000L },
+      recipes: recipes,
+      users: fn(id : String) -> Int {
+        let b = snap.lock()
+        let n = b.user_counts.get(id).unwrap_or(0)
+        snap.unlock()
+        n
+      },
+      query_users: Some(fn(id : String, req_id : Int64) -> Unit {
+        if sessions_box.send(Request::ModelServerEvent(ModelServerEvent::QueryUsers(id, req_id))) { wake() }
+      }),
+      changed: Some(fn() -> Unit {
+        if sessions_box.send(Request::ModelServerEvent(ModelServerEvent::Changed)) { wake() }
+      }),
+      moved: Some(fn(id : String) -> Unit {
+        if sessions_box.send(Request::ModelServerEvent(ModelServerEvent::Moved(id))) { wake() }
+      }),
+      start: fn(recipe : ModelServerRecipe, port : Int, cmd : Option[ModelServerCommand]) -> StartOutcome {
+        let (dir, id, prepared) = match prepare_model_server_spawn(data, recipe, port, cmd) {
+          Ok(v) => v
+          Err(e) => return StartOutcome::Done(Err(e))
+        }
+        let tok = next_start_tok.fetch_add(1).to_int64()
+        let rid = recipe.id
+        let prog = prepared.program
+        let args = prepared.args.to_imm()
+        let env = prepared.env.to_imm()
+        spawn(s, fn() -> Unit {
+          let res = run_prepared_model_server_runner(w, stop, assets, dir, id, prog, args, env)
+          let _ = box.send(ModelServerCmd::StartRunnerReady(rid, tok, res))
+        })
+        StartOutcome::Pending(tok)
+      },
+      end_proc: Some(fn(id : String, proc : ServerProcess) -> EndOutcome {
+        let gen = proc.gen
+        let end_fn = proc.end
+        let run_end = fn() -> Unit {
+          let res = end_fn()
+          let _ = box.send(ModelServerCmd::EndFinished(id, gen, res))
+        }
+        spawn(s, run_end)
+        EndOutcome::Pending
+      }),
+      found: fn(recipe : ModelServerRecipe) -> Array[FoundModelServer] {
+        let list = found_model_servers(w, s, stop, data, recipe)
+        for item in list { wire_exit(recipe.id, item.process) }
+        list
+      },
+      healthy: fn(recipe : ModelServerRecipe, port : Int) -> Bool {
+        match probe_at_http(w, stop, server_address(port) + recipe.health, timeout_ms=2000) {
+          Some((ok, _)) => ok
+          None => false
+        }
+      },
+      port_free: fn(port : Int) -> Bool { port_free_local(w, port) },
+      free_port: fn() -> Result[Int, String] { free_port_local() },
+      warm_ms: MODEL_SERVER_WARM_MS,
+      ready_ms: MODEL_SERVER_READY_MS,
+    })
+    ms.load_ports()
+    for id in ms.entries.keys() {
+      let e = ms.entries[id]
+      if e.port.is_none() { e.port = ms.given.get(id) }
+    }
+    ms_refresh_snapshot(ms, snap)
+    let gate = ModelServerTakeUpGate::new()
+    let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+    let reactor = match opened {
+      Ok(r) => r
+      Err(_) => { abort_model_server_box(gate, box); ms.close(); ms_refresh_snapshot(ms, snap); box.release(w); return }
+    }
+    if !reactor.add(w, box.fd, 1, net::EV_READ) {
+      abort_model_server_box(gate, box); reactor.close(w); ms.close(); ms_refresh_snapshot(ms, snap); box.release(w)
+      return
+    }
+    let mut keep_running = true
+    let dispatch_ensure = fn(id : String, model : Option[String], lang : String, sbox : host_runtime::Mailbox[Request]) -> Unit {
+      ms.ensure_begin(id, fn(res : Result[String, ModelServerError]) -> Unit {
+        ms_refresh_snapshot(ms, snap)
+        let wire = match res {
+          Ok(addr) => Ok(addr)
+          Err(err) => Err(err.message(lang))
+        }
+        if sbox.send(Request::ModelServerEvent(ModelServerEvent::Ready(id, wire))) { wake() }
+      }, model=model)
+    }
+    let dispatch_use_begin = fn(id : String, model : Option[String], lang : String, ch : Channel[Result[String, String]]) -> Unit {
+      ms.use_begin(id, fn(res : Result[String, ModelServerError]) -> Unit {
+        ms_refresh_snapshot(ms, snap)
+        let wire = match res {
+          Ok(addr) => Ok(addr)
+          Err(err) => Err(err.message(lang))
+        }
+        let _ = ch.send(wire)
+      }, model=model)
+    }
+    while keep_running && !host_runtime::cancelled(stop) {
+      while true {
+        match box.receive() {
+          None => break
+          Some(ModelServerCmd::Close) => {
+            gate.abort_all()
+            ms.close()
+            ms_refresh_snapshot(ms, snap)
+            keep_running = false
+            break
+          }
+          Some(ModelServerCmd::TakeUp) => {
+            if !gate.in_flight {
+              gate.in_flight = true
+              spawn(s, fn() -> Unit {
+                let bg_recipes = default_model_server_recipes(w, stop)
+                let rows : Array[(String, Bool, ImmArray[(ModelRunnerInfo, Int)])] = []
+                for r in bg_recipes {
+                  let runs = (r.missing)().is_none()
+                  let scanned = scan_model_server_runners(w, data, r.id)
+                  rows.push((r.id, runs, scanned))
+                }
+                let _ = box.send(ModelServerCmd::TakeUpReady(rows.to_imm()))
+              })
+            }
+          }
+          Some(ModelServerCmd::TakeUpReady(rows)) => {
+            ms.load_ports()
+            for row in rows {
+              let (rid, runs, scanned) = row
+              match ms.entries.get(rid) {
+                Some(e) => {
+                  let list : Array[FoundModelServer] = []
+                  for pair in scanned {
+                    let (info, port) = pair
+                    let proc = attach_model_runner(w, s, stop, info)
+                    wire_exit(rid, proc)
+                    list.push(FoundModelServer::{ process: proc, port: port, started_at: info.started_at.unwrap_or(0L) })
+                  }
+                  ms.take_up_entry(e, runs, list)
+                }
+                None => ()
+              }
+            }
+            gate.finish(dispatch_ensure, dispatch_use_begin, fn() -> Unit { ms.settled() })
+            ms_refresh_snapshot(ms, snap)
+          }
+          Some(ModelServerCmd::Settled) => {
+            if gate.in_flight {
+              gate.pending_settled = true
+            } else {
+              ms.settled()
+              ms_refresh_snapshot(ms, snap)
+            }
+          }
+          Some(ModelServerCmd::UsersChanged) => {
+            ms.used()
+            ms_refresh_snapshot(ms, snap)
+          }
+          Some(ModelServerCmd::UsersReply(id, req_id, count)) => {
+            ms.on_users_reply(id, req_id, count)
+            ms_refresh_snapshot(ms, snap)
+          }
+          Some(ModelServerCmd::EvictIdle) => {
+            let _ = ms.evict_idle()
+            ms_refresh_snapshot(ms, snap)
+          }
+          Some(ModelServerCmd::Missing(id, lang, ch)) => {
+            let _ = ch.send(ms.missing(id, lang=lang))
+          }
+          Some(ModelServerCmd::EnsureAsync(id, model, lang, sbox)) => {
+            if gate.dispatch_or_queue(ModelServerCmd::EnsureAsync(id, model, lang, sbox), dispatch_ensure, dispatch_use_begin) {
+              ms_refresh_snapshot(ms, snap)
+            }
+          }
+          Some(ModelServerCmd::UseBegin(id, model, lang, ch)) => {
+            if gate.dispatch_or_queue(ModelServerCmd::UseBegin(id, model, lang, ch), dispatch_ensure, dispatch_use_begin) {
+              ms_refresh_snapshot(ms, snap)
+            }
+          }
+          Some(ModelServerCmd::UseEnd(id)) => {
+            ms.use_end(id)
+            ms_refresh_snapshot(ms, snap)
+          }
+          Some(ModelServerCmd::StartRunnerReady(id, tok, res)) => {
+            let proc_res = match res {
+              Ok(info) => {
+                let proc = attach_model_runner(w, s, stop, info)
+                wire_exit(id, proc)
+                Ok(proc)
+              }
+              Err(e) => Err(e)
+            }
+            ms.complete_start(id, tok, proc_res)
+            ms_refresh_snapshot(ms, snap)
+          }
+          Some(ModelServerCmd::EndFinished(id, proc_gen, res)) => {
+            ms.on_end_finished(id, proc_gen, res)
+            ms_refresh_snapshot(ms, snap)
+          }
+          Some(ModelServerCmd::ProcessExited(id, proc_gen, err_text)) => {
+            ms.on_process_exited(id, proc_gen=proc_gen, err_text=err_text)
+            ms_refresh_snapshot(ms, snap)
+          }
+        }
+      }
+      if !keep_running { break }
+      ms.tick()
+      ms_refresh_snapshot(ms, snap)
+      let due = ms.next_due_ms()
+      let wait_ms = if due < 0L {
+        -1
+      } else {
+        let now = clock_monotonic_us() / 1000L
+        let rem = due - now
+        if rem <= 0L { 1 } else if rem > 60000L { 60000 } else { rem.to_int() }
+      }
+      let _ = reactor.wait(w, wait_ms)
+    }
+    abort_model_server_box(gate, box)
+    reactor.close(w)
+    ms.close()
+    ms_refresh_snapshot(ms, snap)
+    box.release(w)
+  })
+  Ok(handle)
+}
+
+fn abort_model_server_box(gate : ModelServerTakeUpGate, box : host_runtime::Mailbox[ModelServerCmd]) -> Unit {
+  gate.abort_all()
+  box.stop()
+  while true {
+    match box.receive() {
+      None => break
+      Some(ModelServerCmd::Missing(_, _, ch)) => { let _ = ch.send(Some("station is stopping")) }
+      Some(ModelServerCmd::UseBegin(_, _, _, ch)) => { let _ = ch.send(Err("station is stopping")) }
+      Some(ModelServerCmd::EnsureAsync(id, _, _, sbox)) => {
+        let _ = sbox.try_send(Request::ModelServerEvent(ModelServerEvent::Ready(id, Err("station is stopping"))))
+        wake()
+      }
+      Some(_) => ()
+    }
+  }
+}
+
+fn ModelServersHandle::running(self : ModelServersHandle, id : String) -> Option[String] {
+  let b = self.snap.lock()
+  let res = match b.by_id.get(id) { Some(sn) => sn.running; None => None }
+  self.snap.unlock()
+  res
+}
+
+fn ModelServersHandle::address(self : ModelServersHandle, id : String) -> Option[String] {
+  let b = self.snap.lock()
+  let res = match b.by_id.get(id) { Some(sn) => sn.address; None => None }
+  self.snap.unlock()
+  res
+}
+
+fn ModelServersHandle::view_json(self : ModelServersHandle, id : String, lang : String) -> base_codec::Json {
+  let b = self.snap.lock()
+  let res = match b.by_id.get(id) {
+    Some(sn) => ms_snap_view_json(sn, lang)
+    None => base_codec::json_obj([("state", base_codec::json_str("cold"))])
+  }
+  self.snap.unlock()
+  res
+}
+
+fn ModelServersHandle::take_up(self : ModelServersHandle) -> Unit {
+  let _ = self.box.send(ModelServerCmd::TakeUp)
+}
+
+fn ModelServersHandle::settled(self : ModelServersHandle) -> Unit {
+  let _ = self.box.send(ModelServerCmd::Settled)
+}
+
+fn ModelServersHandle::sync_users(self : ModelServersHandle, counts : Array[(String, Int)]) -> Unit {
+  {
+    let b = self.snap.lock()
+    b.user_counts.clear()
+    for kv in counts { b.user_counts.set(kv.0, kv.1) }
+    self.snap.unlock()
+  }
+  let _ = self.box.send(ModelServerCmd::UsersChanged)
+}
+
+fn ModelServersHandle::evict_idle(self : ModelServersHandle) -> Unit {
+  let _ = self.box.send(ModelServerCmd::EvictIdle)
+}
+
+fn ModelServersHandle::missing(self : ModelServersHandle, id : String, lang : String) -> Option[String] {
+  let ch : Channel[Option[String]] = Channel::new(1)
+  if !self.box.send(ModelServerCmd::Missing(id, lang, ch)) { return Some("station is stopping") }
+  ch.recv().unwrap_or(Some("station is stopping"))
+}
+
+fn ModelServersHandle::use_blocking[A](self : ModelServersHandle, id : String, lang : String, work : (String) -> A, model~ : Option[String] = None) -> Result[A, String] {
+  let ch : Channel[Result[String, String]] = Channel::new(1)
+  if !self.box.send(ModelServerCmd::UseBegin(id, model, lang, ch)) {
+    return Err("station is stopping")
+  }
+  let res = match ch.recv() {
+    Some(Ok(addr)) => Ok(work(addr))
+    Some(Err(e)) => Err(e)
+    None => Err("station is stopping")
+  }
+  let _ = self.box.send(ModelServerCmd::UseEnd(id))
+  res
+}
+
+fn ModelServersHandle::close(self : ModelServersHandle) -> Unit {
+  host_runtime::cancel(self.stop)
+  let _ = self.box.send(ModelServerCmd::Close)
+}

@@ -91,3 +91,81 @@ test "copilot_door (P0-2): hn_write_all_fd retries EAGAIN on non-blocking socket
   ptr_free(rbuf)
   for fd in [rfd, wfd, ca_r, ca_w] { let _ = close(fd) }
 }
+
+test "parity(copilot-door): auth gating, revoked share 503, 401 lease renewal + POST body replay, and GET zero-body forwarding" {
+  let root = station_sys::tmpdir() + "/stillfail-copilot-door-parity-" + clock_monotonic_us().to_string()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), root)
+  debug_assert(station_sys::mkdir_p(root + "/mesh"), "mkdir mesh")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"station\":\"st-b\",\"workspace\":\"ws-home\",\"joined\":[]}".to_bytes()), "cloud.json")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"profiles\":[{\"id\":\"p\",\"runtime\":\"copilot\",\"enabled\":true,\"access\":{\"kind\":\"subscription\"},\"share\":{\"id\":\"sh-1\",\"borrowed\":true,\"host\":\"st-a\",\"workspaces\":[\"ws-home\"]}}]}".to_bytes()), "config.json")
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, token TEXT, profile TEXT, runtime TEXT, ws TEXT, archived_at INTEGER)")
+  let _ = db.exec("INSERT INTO sessions VALUES ('chat:key','secret','p','copilot','ws-home',NULL)")
+  db.close()
+
+  let run_req = fn(
+    method : String,
+    parsed : CopilotDoorRoute,
+    bearer : String,
+    body : String,
+    content_length : Int64,
+    ask_lease : (String) -> Result[host_upkeep::CopilotLease, String],
+    stream_once : (host_upkeep::CopilotLease, Bytes, Int) -> Int,
+  ) -> String {
+    let sv = ptr_alloc(8L)
+    debug_assert(socketpair(1, 1, 0, sv) == 0, "socketpair")
+    let rfd = ptr_read_i32(sv, 0L)
+    let wfd = ptr_read_i32(sv, 4L)
+    ptr_free(sv)
+    run_copilot_door_request(wfd, body.to_bytes(), -1, root, method, parsed, bearer, content_length, false, ask_lease, stream_once)
+    let _ = close(wfd)
+    let rbuf = ptr_alloc(8192L)
+    let n = host_fd_read_cancellable(rfd, rbuf, 8192, -1, 2000)
+    let out = if n > 0 {
+      let b = Bytes::new(n)
+      for i in 0..<n { b[i] = ptr_read_u8(rbuf, i.to_int64()).to_byte() }
+      b.to_string()
+    } else {
+      ""
+    }
+    ptr_free(rbuf)
+    let _ = close(rfd)
+    out
+  }
+
+  let tok = host_upkeep::copilot_door_token("secret", "p")
+  let mut asks = 0
+  let fail_lease = fn(_r : String) -> Result[host_upkeep::CopilotLease, String] { asks = asks + 1; Err("revoked") }
+  let noop_stream = fn(_l : host_upkeep::CopilotLease, _b : Bytes, _s : Int) -> Int { 0 }
+
+  // 1. Unauthorized key / profile / raw secret -> 403 without calling lease; revoked share -> 503 with 1 lease call.
+  debug_assert(run_req("GET", CopilotDoorRoute::{ key: "chat:other", profile: "p", rest: "/models" }, tok, "", 0L, fail_lease, noop_stream).starts_with("HTTP/1.1 403"), "wrong key 403")
+  debug_assert(run_req("GET", CopilotDoorRoute::{ key: "chat:key", profile: "other", rest: "/models" }, tok, "", 0L, fail_lease, noop_stream).starts_with("HTTP/1.1 403"), "wrong profile 403")
+  debug_assert(run_req("GET", CopilotDoorRoute::{ key: "chat:key", profile: "p", rest: "/models" }, "secret", "", 0L, fail_lease, noop_stream).starts_with("HTTP/1.1 403"), "raw secret 403")
+  debug_assert(asks == 0, "no lease calls on 403")
+  debug_assert(run_req("GET", CopilotDoorRoute::{ key: "chat:key", profile: "p", rest: "/models" }, tok, "", 0L, fail_lease, noop_stream).starts_with("HTTP/1.1 503"), "revoked share 503")
+  debug_assert(asks == 1, "1 lease call on 503")
+
+  // 2. 401 on first attempt renews lease with rejected='first' and replays exact POST body 'prompt' once.
+  let rejected : Array[String] = []
+  let calls : Array[(String, String, Int)] = []
+  let renew_lease = fn(refused : String) -> Result[host_upkeep::CopilotLease, String] {
+    rejected.push(refused)
+    Ok(host_upkeep::CopilotLease::{ api: "http://127.0.0.1:9", token: if refused == "" { "first" } else { "second" }, expires_at: 9999999999999L })
+  }
+  let replay_stream = fn(l : host_upkeep::CopilotLease, b : Bytes, stop_on_401 : Int) -> Int {
+    calls.push((l.token, b.to_string(), stop_on_401))
+    if calls.length() == 1 { 401 } else { 0 }
+  }
+  let _ = run_req("POST", CopilotDoorRoute::{ key: "chat:key", profile: "p", rest: "/responses" }, tok, "prompt", 6L, renew_lease, replay_stream)
+  debug_assert(rejected.length() == 2 && rejected[0] == "" && rejected[1] == "first", "rejected tokens tracked")
+  debug_assert(calls.length() == 2 && calls[0].0 == "first" && calls[0].1 == "prompt" && calls[0].2 == 1 && calls[1].0 == "second" && calls[1].1 == "prompt" && calls[1].2 == 0, "401 renewed and replayed exact POST body")
+
+  // 3. GET with content-length 5 forwards 0-byte body (never sends GET body).
+  let get_lens : Array[Int] = []
+  let get_stream = fn(_l : host_upkeep::CopilotLease, b : Bytes, _s : Int) -> Int { get_lens.push(b.length()); 0 }
+  let _ = run_req("GET", CopilotDoorRoute::{ key: "chat:key", profile: "p", rest: "/models" }, tok, "hello", 5L, renew_lease, get_stream)
+  debug_assert(get_lens.length() == 1 && get_lens[0] == 0, "GET forwards 0-byte body")
+
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), root)
+}

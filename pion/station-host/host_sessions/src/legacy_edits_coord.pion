@@ -1,0 +1,460 @@
+// Shared single-flight background coordinator for legacy edit-index preparation
+// (`LEGACY_EDITS_PENDING`), matching Node `station/src/read/pool.ts` and
+// `station/src/store/legacy-edits.ts`.
+//
+// Multiple concurrent readers (`chatMarks`, `reviewPendingCard`) share one
+// background preparation pass on a dedicated SQLite connection, respect the
+// handover readiness gate (`handover_ready`) so no write lock is taken before
+// `serving`, yield on `SQLITE_BUSY`, and support independent per-reader
+// cancellation via `host_runtime::CancelToken`.
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+let LEGACY_EDITS_HANDOVER_READY : AtomicInt = AtomicInt::new(1)
+
+pub fn set_legacy_edits_handover_ready(ready : Bool) -> Unit {
+  let next = if ready { 1 } else { 0 }
+  let prev = LEGACY_EDITS_HANDOVER_READY.load()
+  if prev != next {
+    LEGACY_EDITS_HANDOVER_READY.store(next)
+    if ready {
+      wake_active_legacy_edits_coordinator()
+      wake_active_post_blocks_coordinator()
+    }
+  }
+}
+
+pub fn legacy_edits_handover_ready() -> Bool {
+  LEGACY_EDITS_HANDOVER_READY.load() != 0
+}
+
+struct LegacyEditsWaiter {
+  id : Int64
+  ch : Channel[Result[Unit, String]]
+}
+
+pub struct LegacyEditsCoordinator {
+  db_path : String
+  waiters : Mutex[Array[LegacyEditsWaiter]]
+  next_waiter_id : AtomicInt
+  prep_runs : AtomicInt
+  requested : AtomicInt
+  wake_notified : AtomicInt
+  wake : Channel[Bool]
+  stop : host_runtime::CancelToken
+  parent_stop : host_runtime::CancelToken
+  on_ready : Option[Channel[Bool]]
+}
+
+let LEGACY_EDITS_COORD_SLOT : Mutex[Array[LegacyEditsCoordinator]] = Mutex::new([])
+
+fn set_active_legacy_edits_coordinator(next : Option[LegacyEditsCoordinator]) -> Unit {
+  let cur = LEGACY_EDITS_COORD_SLOT.lock()
+  cur.clear()
+  match next {
+    Some(c) => cur.push(c)
+    None => ()
+  }
+  LEGACY_EDITS_COORD_SLOT.unlock()
+}
+
+fn canonical_db_path(p : String) -> String {
+  if p == "" || p == ":memory:" {
+    return p
+  }
+  match station_sys::realpath(p) {
+    Some(r) => return r
+    None => ()
+  }
+  let mut slash = -1
+  for i in 0..<p.length() {
+    let c = p.code_unit_at(i)
+    if c == 47 || c == 92 {
+      slash = i
+    }
+  }
+  if slash > 0 && slash + 1 < p.length() {
+    let parent = p.slice(0, slash)
+    let name = p.slice(slash + 1, p.length())
+    match station_sys::realpath(parent) {
+      Some(rp) => return rp + "/" + name
+      None => ()
+    }
+  }
+  p
+}
+
+fn clear_active_legacy_edits_coordinator(db_path : String) -> Unit {
+  let want = canonical_db_path(db_path)
+  let cur = LEGACY_EDITS_COORD_SLOT.lock()
+  if cur.length() > 0 && canonical_db_path(cur[0].db_path) == want {
+    cur.clear()
+  }
+  LEGACY_EDITS_COORD_SLOT.unlock()
+}
+
+fn active_legacy_edits_coordinator(db_path : String) -> Option[LegacyEditsCoordinator] {
+  let want = canonical_db_path(db_path)
+  let cur = LEGACY_EDITS_COORD_SLOT.lock()
+  let mut out : Option[LegacyEditsCoordinator] = None
+  for c in cur {
+    if canonical_db_path(c.db_path) == want {
+      out = Some(c)
+      break
+    }
+  }
+  LEGACY_EDITS_COORD_SLOT.unlock()
+  out
+}
+
+fn LegacyEditsCoordinator::signal_wake(self : LegacyEditsCoordinator) -> Unit {
+  if self.wake_notified.fetch_add(1) == 0 {
+    let _ = self.wake.send(true)
+  }
+}
+
+fn has_active_legacy_edits_coordinator() -> Bool {
+  let cur = LEGACY_EDITS_COORD_SLOT.lock()
+  let has = cur.length() > 0
+  LEGACY_EDITS_COORD_SLOT.unlock()
+  has
+}
+
+fn wake_active_legacy_edits_coordinator() -> Unit {
+  let cur = LEGACY_EDITS_COORD_SLOT.lock()
+  let mut target : Option[LegacyEditsCoordinator] = None
+  if cur.length() > 0 {
+    target = Some(cur[0])
+  }
+  LEGACY_EDITS_COORD_SLOT.unlock()
+  match target {
+    Some(c) => c.request_background()
+    None => ()
+  }
+}
+
+pub fn LegacyEditsCoordinator::new(
+  db_path : String,
+  parent_stop : host_runtime::CancelToken,
+  on_ready : Option[Channel[Bool]] = None,
+) -> LegacyEditsCoordinator {
+  LegacyEditsCoordinator::{
+    db_path: canonical_db_path(db_path),
+    waiters: Mutex::new([]),
+    next_waiter_id: AtomicInt::new(1),
+    prep_runs: AtomicInt::new(0),
+    requested: AtomicInt::new(0),
+    wake_notified: AtomicInt::new(0),
+    wake: Channel::new(1),
+    stop: host_runtime::CancelToken::new(),
+    parent_stop: parent_stop,
+    on_ready: on_ready,
+  }
+}
+
+pub fn LegacyEditsCoordinator::start(
+  owners : Scope,
+  db_path : String,
+  parent_stop : host_runtime::CancelToken,
+  handover_ready : Bool = true,
+  on_ready : Option[Channel[Bool]] = None,
+) -> LegacyEditsCoordinator {
+  LEGACY_EDITS_HANDOVER_READY.store(if handover_ready { 1 } else { 0 })
+  let c = LegacyEditsCoordinator::new(db_path, parent_stop, on_ready=on_ready)
+  set_active_legacy_edits_coordinator(Some(c))
+  spawn(owners, fn() -> Unit { c.run() })
+  c
+}
+
+pub fn LegacyEditsCoordinator::stop(self : LegacyEditsCoordinator) -> Unit {
+  clear_active_legacy_edits_coordinator(self.db_path)
+  host_runtime::cancel(self.stop)
+  self.broadcast(Err("station stopping"))
+  self.wake.close()
+}
+
+pub fn LegacyEditsCoordinator::runs_started(self : LegacyEditsCoordinator) -> Int {
+  self.prep_runs.load()
+}
+
+fn LegacyEditsCoordinator::stopped(self : LegacyEditsCoordinator) -> Bool {
+  host_runtime::cancelled(self.stop) || host_runtime::cancelled(self.parent_stop)
+}
+
+fn LegacyEditsCoordinator::has_waiters(self : LegacyEditsCoordinator) -> Bool {
+  let ws = self.waiters.lock()
+  let n = ws.length()
+  self.waiters.unlock()
+  n > 0
+}
+
+fn LegacyEditsCoordinator::broadcast(self : LegacyEditsCoordinator, res : Result[Unit, String]) -> Unit {
+  let ws = self.waiters.lock()
+  let copy : Array[LegacyEditsWaiter] = []
+  for item in ws {
+    copy.push(item)
+  }
+  ws.clear()
+  self.waiters.unlock()
+  for item in copy {
+    let _ = item.ch.send(res)
+  }
+}
+
+fn LegacyEditsCoordinator::remove_waiter(self : LegacyEditsCoordinator, id : Int64) -> Unit {
+  let ws = self.waiters.lock()
+  let kept : Array[LegacyEditsWaiter] = []
+  for item in ws {
+    if item.id != id {
+      kept.push(item)
+    }
+  }
+  ws.clear()
+  for item in kept {
+    ws.push(item)
+  }
+  self.waiters.unlock()
+}
+
+pub fn LegacyEditsCoordinator::register_waiter(self : LegacyEditsCoordinator) -> (Int64, Channel[Result[Unit, String]]) {
+  let id = self.next_waiter_id.fetch_add(1).to_int64()
+  let ch : Channel[Result[Unit, String]] = Channel::new(1)
+  let ws = self.waiters.lock()
+  ws.push(LegacyEditsWaiter::{ id: id, ch: ch })
+  self.waiters.unlock()
+  self.signal_wake()
+  (id, ch)
+}
+
+pub fn LegacyEditsCoordinator::waiter_count(self : LegacyEditsCoordinator) -> Int {
+  let ws = self.waiters.lock()
+  let n = ws.length()
+  self.waiters.unlock()
+  n
+}
+
+fn LegacyEditsCoordinator::wait_ms(self : LegacyEditsCoordinator, ms : Int64) -> Bool {
+  match self.wake.recv_timeout(ms) {
+    Ok(None) => false
+    Ok(Some(_)) => {
+      self.wake_notified.store(0)
+      true
+    }
+    Err(_) => true
+  }
+}
+
+pub fn LegacyEditsCoordinator::wait_ready(
+  self : LegacyEditsCoordinator,
+  cancel : Option[host_runtime::CancelToken],
+) -> Result[Unit, String] {
+  if self.stopped() {
+    return Err("station stopping")
+  }
+  match cancel {
+    Some(tok) if host_runtime::cancelled(tok) => return Err("read cancelled")
+    _ => ()
+  }
+  let (id, ch) = self.register_waiter()
+  while true {
+    match ch.recv_timeout(5L) {
+      Ok(Some(res)) => return res
+      Ok(None) => {
+        self.remove_waiter(id)
+        return Err("station stopping")
+      }
+      Err(_) => ()
+    }
+    match cancel {
+      Some(tok) if host_runtime::cancelled(tok) => {
+        self.remove_waiter(id)
+        return Err("read cancelled")
+      }
+      _ => ()
+    }
+    if self.stopped() {
+      self.remove_waiter(id)
+      return Err("station stopping")
+    }
+  }
+  Err("read cancelled")
+}
+
+fn LegacyEditsCoordinator::prepare_once(self : LegacyEditsCoordinator) -> Result[Unit, String] {
+  let _ = self.prep_runs.fetch_add(1)
+  let mut delay_ms = 10
+  while !self.stopped() {
+    if !legacy_edits_handover_ready() {
+      if !self.wait_ms(10L) { break }
+      continue
+    }
+    let wdb = match sql_db::Db::attach(self.db_path) {
+      Ok(d) => d
+      Err(e) if sql_db::is_busy(e) => {
+        if !self.wait_ms(delay_ms.to_int64()) { break }
+        delay_ms = if delay_ms * 2 > 100 { 100 } else { delay_ms * 2 }
+        continue
+      }
+      Err(e) => return Err(e.message)
+    }
+    delay_ms = 10
+    let mut done = false
+    let mut out : Result[Unit, String] = Ok(())
+    while !self.stopped() {
+      if !legacy_edits_handover_ready() {
+        if !self.wait_ms(10L) { break }
+        continue
+      }
+      match builders_legacy::edits_step(wdb) {
+        Ok(true) => {
+          done = true
+          out = Ok(())
+          break
+        }
+        Ok(false) => {
+          delay_ms = 10
+        }
+        Err(builders_core::StepError::Fallback) => {
+          match station_store::install_legacy_edits(wdb, prefer_native=false) {
+            Ok(_) => { delay_ms = 10 }
+            Err(e) if sql_db::is_busy(e) => {
+              if !self.wait_ms(delay_ms.to_int64()) { break }
+              delay_ms = if delay_ms * 2 > 100 { 100 } else { delay_ms * 2 }
+            }
+            Err(e) => {
+              done = true
+              out = Err(e.message)
+              break
+            }
+          }
+        }
+        Err(builders_core::StepError::Sql(e)) if sql_db::is_busy(e) => {
+          if !self.wait_ms(delay_ms.to_int64()) { break }
+          delay_ms = if delay_ms * 2 > 100 { 100 } else { delay_ms * 2 }
+        }
+        Err(e) => {
+          done = true
+          out = Err(step_err(e))
+          break
+        }
+      }
+    }
+    wdb.close()
+    if done {
+      return out
+    }
+  }
+  Err("station stopping")
+}
+
+fn LegacyEditsCoordinator::has_work(self : LegacyEditsCoordinator) -> Bool {
+  self.requested.load() != 0 || self.has_waiters()
+}
+
+pub fn LegacyEditsCoordinator::request_background(self : LegacyEditsCoordinator) -> Unit {
+  self.requested.store(1)
+  self.signal_wake()
+}
+
+/// Run one deterministic coordinator turn (used by `run()` and unit tests):
+/// returns `true` if a preparation pass ran and broadcast to waiters, `false`
+/// if handover is still closed or there is no pending work.
+pub fn LegacyEditsCoordinator::step_once(self : LegacyEditsCoordinator) -> Bool {
+  if self.stopped() || !self.has_work() || !legacy_edits_handover_ready() {
+    return false
+  }
+  self.requested.store(0)
+  let res = self.prepare_once()
+  self.broadcast(res)
+  match (res, self.on_ready) {
+    (Ok(_), Some(ch)) => { let _ = ch.send(true) }
+    _ => ()
+  }
+  true
+}
+
+fn LegacyEditsCoordinator::run(self : LegacyEditsCoordinator) -> Unit {
+  while !self.stopped() {
+    if !self.has_work() {
+      match self.wake.recv() {
+        Some(_) => self.wake_notified.store(0)
+        None => break
+      }
+      continue
+    }
+    if !legacy_edits_handover_ready() {
+      if !self.wait_ms(10L) { break }
+      continue
+    }
+    let _ = self.step_once()
+  }
+}
+
+fn db_main_file_path(db : sql_db::Db) -> String {
+  match db.all("PRAGMA database_list", []) {
+    Ok(rows) => {
+      for r in rows {
+        if text_column(r, "name") == "main" {
+          return text_column(r, "file")
+        }
+      }
+      ""
+    }
+    Err(_) => ""
+  }
+}
+
+/// Wait for legacy edit preparation via the shared background coordinator when active,
+/// or fall back to a cancel-checked bounded prepare on `:memory:` / standalone test DBs.
+pub fn wait_legacy_edits_ready(
+  db : sql_db::Db,
+  cancel : Option[host_runtime::CancelToken] = None,
+) -> Result[Unit, String] {
+  match cancel {
+    Some(tok) if host_runtime::cancelled(tok) => return Err("read cancelled")
+    _ => ()
+  }
+  let path = db_main_file_path(db)
+  if path != "" {
+    match active_legacy_edits_coordinator(path) {
+      Some(coord) => {
+        if cancel.is_none() {
+          // Never block the sessions actor thread (before or after handover):
+          // wake the background coordinator and return 503 immediately.
+          coord.request_background()
+          return Err(readops_core::LEGACY_EDITS_PENDING)
+        }
+        return coord.wait_ready(cancel)
+      }
+      None => ()
+    }
+  }
+  if !legacy_edits_handover_ready() {
+    return Err(readops_core::LEGACY_EDITS_PENDING)
+  }
+  for _ in 0..<4096 {
+    match cancel {
+      Some(tok) if host_runtime::cancelled(tok) => return Err("read cancelled")
+      _ => ()
+    }
+    match builders_legacy::edits_step(db) {
+      Ok(true) => return Ok(())
+      Ok(false) => ()
+      Err(builders_core::StepError::Fallback) => {
+        match station_store::install_legacy_edits(db, prefer_native=false) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      Err(e) => return Err(step_err(e))
+    }
+  }
+  Err("legacy edit preparation did not finish")
+}

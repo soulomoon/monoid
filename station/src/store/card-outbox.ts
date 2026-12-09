@@ -1,6 +1,6 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 
-export type CardOutcomeField = "adb" | "password" | "rig" | "signin" | "vault";
+export type CardOutcomeField = "adb" | "password" | "plugin" | "rig" | "signin" | "vault";
 export type CardOutcome = {
   id: string;
   thread: number;
@@ -16,7 +16,26 @@ export type CardEditPage = { kind: "found"; card: string } | { kind: "next"; bef
 export type CardMessagePage = { kind: "found"; n: string } | { kind: "next"; before: string } | { kind: "end" };
 /// A live guard acquired before paging. It is only an in-process capability, never stored in the queue.
 export type CardEditScan = { thread: number; ts: string; agent: string; target: string; token: string; schema: number };
-const installed = new WeakMap<DatabaseSync, number>();
+const outboxState = new WeakMap<DatabaseSync, { schema: number; present: boolean }>();
+const schemaStatements = new WeakMap<DatabaseSync, StatementSync>();
+const versionStatements = new WeakMap<DatabaseSync, { schema: number; stmt: StatementSync }>();
+
+function schemaVersion(db: DatabaseSync): number {
+  let stmt = schemaStatements.get(db);
+  if (!stmt) {
+    stmt = db.prepare("PRAGMA schema_version");
+    schemaStatements.set(db, stmt);
+  }
+  return Number(stmt.get()!.schema_version);
+}
+
+function outboxVersion(db: DatabaseSync, schema: number): unknown {
+  const entry = versionStatements.get(db);
+  if (entry && entry.schema === schema) return entry.stmt.get()?.version;
+  const stmt = db.prepare("SELECT version FROM card_outbox_meta WHERE id=1");
+  if (!db.isTransaction) versionStatements.set(db, { schema, stmt });
+  return stmt.get()?.version;
+}
 
 /// Find an old message's last target entry in small pages without preparing the entire database. A guard spanning the
 /// pages is checked before the result is used; the cursor and result stay SQLite integers encoded as strings.
@@ -50,16 +69,16 @@ export function cardEditPage(db: DatabaseSync, thread: number, target: string, b
 
 /// The queue's table, under `name`.
 const outboxTable = (name: string) => `CREATE TABLE IF NOT EXISTS ${name}(thread INTEGER NOT NULL,ts TEXT NOT NULL,id INTEGER NOT NULL,
-        agent TEXT NOT NULL,field TEXT NOT NULL CHECK(field IN ('adb','password','rig','signin','vault')),
+        agent TEXT NOT NULL,field TEXT NOT NULL CHECK(field IN ('adb','password','plugin','rig','signin','vault')),
         close_card INTEGER NOT NULL CHECK(close_card IN (0,1)),outcome TEXT NOT NULL,
         PRIMARY KEY(thread,ts,id)) WITHOUT ROWID`;
 
-/// A queue made before a rig's or password's card had an outcome names the fields it takes in a CHECK, which SQLite
+/// A queue made before a rig's, password's or plugin install's card had an outcome names the fields it takes in a CHECK, which SQLite
 /// does not alter: made again with one more, the outcomes waiting in it kept (a few rows at most: it is emptied as
 /// they are applied). A caller's savepoint holds it.
 function takeRigOutcomes(db: DatabaseSync): void {
   const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='card_outbox'").get()?.sql;
-  if (typeof sql !== "string" || (sql.includes("'rig'") && sql.includes("'password'"))) return;
+  if (typeof sql !== "string" || (sql.includes("'rig'") && sql.includes("'password'") && sql.includes("'plugin'"))) return;
   db.exec(`${outboxTable("card_outbox_wider")};
     INSERT INTO card_outbox_wider SELECT thread,ts,id,agent,field,close_card,outcome FROM card_outbox;
     DROP TABLE card_outbox;
@@ -90,21 +109,31 @@ export function installCardOutbox(db: DatabaseSync): void {
 
 /// A store from before the queue has no work; an unknown queue version must not be consumed.
 export function hasCardOutbox(db: DatabaseSync): boolean {
-  const schema = Number(db.prepare("PRAGMA schema_version").get()!.schema_version);
-  if (installed.get(db) === schema) {
+  const schema = schemaVersion(db);
+  const cached = outboxState.get(db);
+  if (cached !== undefined && cached.schema === schema) {
+    if (!cached.present) return false;
     // A version change is a row update and does not change SQLite's schema cookie.
-    if (db.prepare("SELECT version FROM card_outbox_meta WHERE id=1").get()?.version !== 1)
+    if (outboxVersion(db, schema) !== 1)
       throw new Error("card outcome outbox has an unsupported version");
     return true;
   }
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_outbox_meta'").get()) return false;
-  if (db.prepare("SELECT version FROM card_outbox_meta WHERE id=1").get()?.version !== 1)
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_outbox_meta'").get()) {
+    // A savepoint may still be rolled back by its caller (e.g. a rolled-back DROP TABLE).
+    // Its schema cookie can later be reused by unrelated DDL, so cache only committed schema.
+    if (!db.isTransaction) {
+      versionStatements.delete(db);
+      outboxState.set(db, { schema, present: false });
+    }
+    return false;
+  }
+  if (outboxVersion(db, schema) !== 1)
     throw new Error("card outcome outbox has an unsupported version");
   if (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('card_outbox','card_outbox_head')").get()?.n !== 2)
     throw new Error("card outcome outbox tables are missing");
   // A savepoint may still be rolled back by its caller. Its schema cookie can later be reused by unrelated DDL,
   // so cache only schema that has actually committed.
-  if (!db.isTransaction) installed.set(db, schema);
+  if (!db.isTransaction) outboxState.set(db, { schema, present: true });
   return true;
 }
 
@@ -130,7 +159,7 @@ export function saveWithCardOutcome(db: DatabaseSync, item: Omit<CardOutcome, "i
   db.exec("SAVEPOINT card_outbox_save");
   try {
     if (!hasCardOutbox(db)) installCardOutbox(db);
-    if (item.field === "rig" || item.field === "password") takeRigOutcomes(db);
+    if (item.field === "rig" || item.field === "password" || item.field === "plugin") takeRigOutcomes(db);
     save();
     const id = enqueueCardOutcome(db, item);
     db.exec("RELEASE card_outbox_save");

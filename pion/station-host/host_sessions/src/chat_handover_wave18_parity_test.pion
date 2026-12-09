@@ -1,0 +1,244 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn w18s_tmp(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/sf-w18-sess-" + tag + "-" + host_upkeep::random_hex(4)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp: " + dir)
+  dir
+}
+
+fn w18s_en_words() -> host_upkeep::Words {
+  host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+}
+
+fn w18s_dummy_move_handle(data : String) -> MoveHandle {
+  MoveHandle::{
+    asks: Channel::new(8),
+    peers: host_mesh::PeerQueue::new(),
+    turns: Channel::new(8),
+    state: Mutex::new(Map::new()),
+    share: None,
+    waiting: Mutex::new(Map::new()),
+    pending: Mutex::new(Map::new()),
+    logins: host_upkeep::MachineLogins::new(),
+    rosters: host_mesh::RosterLatch::new(),
+    exchanging: Mutex::new(Map::new()),
+    exchanging_waiter: Mutex::new(Map::new()),
+    unanswered: Mutex::new(Map::new()),
+    sizes: host_upkeep::MoveSizes::open(data),
+    sizes_wake: host_mesh::RosterLatch::new(),
+    usage_wake: host_mesh::RosterLatch::new(),
+    usage_stop: AtomicInt::new(0),
+    usage_pending: Mutex::new([]),
+    held_plan: host_upkeep::HeldMovePlans::new(),
+    stop_token: host_runtime::CancelToken::new(),
+    once: host_mesh::OnceBook::new(data=data),
+    move_off: AtomicInt::new(0),
+    turn_wait_ch: Mutex::new(Map::new()),
+  }
+}
+
+fn w18s_waiter_count(owner : TurnOwner, key : String) -> Int {
+  let m = owner.rooms.turn_waiters.lock()
+  let n = match m.get(key) { Some(xs) => xs.length(); None => 0 }
+  owner.rooms.turn_waiters.unlock()
+  n
+}
+
+test "parity(chat-handover-told): HoldAllOrWait multi-key non-freezing, turnLate timeout, auth-recheck wakeup, and stop_turn cancel pruning" {
+  let data = w18s_tmp("turn-wait")
+  let room1 = data + "/sessions/c1/workspace"
+  let room2 = data + "/sessions/c2/workspace"
+  debug_assert(station_sys::mkdir_p(room1) && station_sys::mkdir_p(room2), "mkdir rooms")
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at,running) VALUES('c1','chat','thread','claude','cc',?1,'tok-1','w1',1000,1000,0),('c2','chat','thread','claude','cc',?2,'tok-2','w1',1000,1000,0)",
+      [base_codec::json_str(room1), base_codec::json_str(room2)],
+    ).is_ok(),
+    "insert sessions",
+  )
+  let owner = wt_test_owner(data)
+  let jobs = station_jobs::JobManager::new(data, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let mv = w18s_dummy_move_handle(data)
+  mv.set("moving", base_codec::json_obj([("module", base_codec::json_str("chats")), ("id", base_codec::json_str("c1")), ("ws", base_codec::json_str("w1"))]))
+
+  // 1. Multi-key [c1, c2]: c1 idle, c2 active -> waits on c2 WITHOUT freezing c1!
+  owner.active.set("c2", ssl_mk_running("t2", 2L, "2"))
+  let ch1 : Channel[HoldOutcome] = Channel::new(1)
+  handle_hold_all_or_wait(db, jobs, owner, ["c1", "c2"], ch1)
+  let (wk, wid, wch) = match ch1.recv() {
+    Some(HoldOutcome::WaitTurn(k, id, c)) => (k, id, c)
+    _ => panic("expected WaitTurn on c2")
+  }
+  debug_assert(wk == "c2" && wid > 0L, "waits on busy c2")
+  debug_assert(!owner.rooms.held("c1"), "idle c1 must NOT be frozen while waiting for c2")
+  debug_assert(w18s_waiter_count(owner, "c2") == 1, "waiter registered for c2")
+
+  // End c2 turn -> waiter wakes -> next HoldAllOrWait holds BOTH c1 and c2 atomically.
+  let _ = owner.active.remove("c2")
+  wake_turn_waiters(owner, "c2")
+  debug_assert(wch.recv() == Some(true), "wake_turn_waiters delivers true")
+  let ch2 : Channel[HoldOutcome] = Channel::new(1)
+  handle_hold_all_or_wait(db, jobs, owner, ["c1", "c2"], ch2)
+  debug_assert(match ch2.recv() { Some(HoldOutcome::Held) => true; _ => false }, "both keys held once c2 finishes")
+  debug_assert(owner.rooms.held("c1") && owner.rooms.held("c2"), "both c1 and c2 are held")
+  owner.rooms.end("c1")
+  owner.rooms.end("c2")
+
+  // 2. Timeout through real hold_all_for_move_with loop returns station.move.why.turnLate and prunes stale waiter.
+  owner.active.set("c1", ssl_mk_running("t1", 1L, "1"))
+  let mut now_ms = 1000L
+  let late = mv.hold_all_for_move_with(
+    w18s_en_words(), ["c1"],
+    fn(ks : Array[String]) -> Option[HoldOutcome] {
+      let ch : Channel[HoldOutcome] = Channel::new(1)
+      handle_hold_all_or_wait(db, jobs, owner, ks, ch)
+      now_ms = now_ms + TURN_WAIT_MS + 1L
+      ch.recv()
+    },
+    fn(k : String, id : Int64) -> Unit { prune_turn_waiter(owner, k, id) },
+    fn() -> Int64 { now_ms },
+    TURN_WAIT_MS,
+  )
+  match late {
+    Err(msg) => debug_assert(msg.contains("still in its turn after 10 min"), "timeout must return turnLate: " + msg)
+    Ok(_) => debug_assert(false, "timeout must fail with turnLate")
+  }
+  debug_assert(w18s_waiter_count(owner, "c1") == 0, "timed-out waiter must be pruned from rooms.turn_waiters")
+  debug_assert(field(mv.get("moving"), "waits") == "", "waits cleared after timeout")
+  let _ = owner.active.remove("c1")
+
+  // 3. Auth-recheck suspended turn: HoldAllOrWait waits, abort_auth_recheck_for_session wakes it, then Held.
+  owner.failover.auth_recheck_waiters.set("cc", [SuspendedAuthTurn::{ key: "c1", run: ssl_mk_running("t-auth", 1L, "1"), error_msg: "401", fail_kind: TurnFailKind::Auth, login_gen: 1L }])
+  let ch_auth : Channel[HoldOutcome] = Channel::new(1)
+  handle_hold_all_or_wait(db, jobs, owner, ["c1"], ch_auth)
+  let wch_auth = match ch_auth.recv() {
+    Some(HoldOutcome::WaitTurn(k, _, c)) if k == "c1" => c
+    _ => panic("auth-recheck waiter must return WaitTurn")
+  }
+  abort_auth_recheck_for_session(db, owner, "c1", "aborted by test", 2000L)
+  debug_assert(wch_auth.recv() == Some(true), "abort_auth_recheck_for_session must wake turn waiter")
+  let ch_auth2 : Channel[HoldOutcome] = Channel::new(1)
+  handle_hold_all_or_wait(db, jobs, owner, ["c1"], ch_auth2)
+  debug_assert(match ch_auth2.recv() { Some(HoldOutcome::Held) => true; _ => false }, "after auth-recheck abort HoldAllOrWait returns Held")
+  owner.rooms.end("c1")
+
+  // 4. Cancel race closure + stale waiter pruning: stop_turn sets stopping before recv -> returns Err and prunes waiter.
+  owner.active.set("c1", ssl_mk_running("t-cancel", 1L, "1"))
+  let st = mv.state.lock()
+  st.set("busy", "true")
+  st.set("turn_ws", "w1")
+  mv.state.unlock()
+  let mut cancelled_in_ask = false
+  let stopped = mv.hold_all_for_move_with(
+    w18s_en_words(), ["c1"],
+    fn(ks : Array[String]) -> Option[HoldOutcome] {
+      let ch : Channel[HoldOutcome] = Channel::new(1)
+      handle_hold_all_or_wait(db, jobs, owner, ks, ch)
+      let res = ch.recv()
+      if !cancelled_in_ask {
+        cancelled_in_ask = true
+        let _ = mv.stop_turn("w1", "lin@example.com")
+      }
+      res
+    },
+    fn(k : String, id : Int64) -> Unit { prune_turn_waiter(owner, k, id) },
+    fn() -> Int64 { 1000L },
+    TURN_WAIT_MS,
+  )
+  debug_assert(stopped.is_err(), "stop_turn during registration must cancel wait immediately")
+  debug_assert(w18s_waiter_count(owner, "c1") == 0, "cancelled waiter must be pruned from rooms.turn_waiters")
+  let _ = owner.active.remove("c1")
+  db.close()
+}
+
+test "parity(chat-handover-told): moveOn test hook gates MoveHandle, NOTICE_MARK filters bot notices, and OnceBook transfers across MoveHandle" {
+  let data = w18s_tmp("moveon")
+  let mv_a = w18s_dummy_move_handle(data)
+  let mv_b = w18s_dummy_move_handle(data)
+  debug_assert(mv_a.move_is_on(), "moveOn defaults to true")
+  mv_a.set_move_on(false)
+  debug_assert(!mv_a.move_is_on(), "set_move_on(false) turns moving off")
+  mv_a.set_move_on(true)
+  debug_assert(mv_a.move_is_on(), "set_move_on(true) restores moving on")
+
+  // NOTICE_MARK filtering via connect_peer::is_told_bot_notice.
+  let bots : Mutex[Map[String, Array[String]]] = Mutex::new(Map::new())
+  let bm = bots.lock()
+  bm.set("station-a", ["UBOT"])
+  bots.unlock()
+  debug_assert(is_told_bot_notice(bots, "UBOT", "the chat stopped" + NOTICE_MARK), "reported bot notice with NOTICE_MARK is suppressed")
+  debug_assert(!is_told_bot_notice(bots, "UBOT", "ordinary bot reply"), "ordinary bot message without NOTICE_MARK is taken")
+  debug_assert(!is_told_bot_notice(bots, "UUSER", "person text" + NOTICE_MARK), "non-bot user message is not suppressed")
+
+  // OnceBook transfer through MoveHandle's kept_sends_fn / keep_sends_fn.
+  let threads : Map[Int64, Int64] = Map::new()
+  threads.set(7L, 19L)
+  let empty = (mv_a.kept_sends_fn())(threads)
+  debug_assert(empty.length() == 0, "empty OnceBook exports 0 sends")
+  let now = host_shim::wall_ms()
+  let incoming = [base_codec::json_obj([
+    ("viewer", base_codec::json_str("lin@example.com")),
+    ("thread", base_codec::json_int64(19L)),
+    ("key", base_codec::json_str("k-handover")),
+    ("at", base_codec::json_int64(now)),
+    ("status", base_codec::json_int(200)),
+    ("headers", base_codec::json_obj([("content-type", base_codec::json_str("application/json"))])),
+    ("body", base_codec::json_str(base_codec::base64_encode("{\"ok\":true}".to_bytes()))),
+  ])]
+  (mv_b.keep_sends_fn())(incoming, "w1")
+  let back_map : Map[Int64, Int64] = Map::new()
+  back_map.set(19L, 7L)
+  let round = (mv_b.kept_sends_fn())(back_map)
+  debug_assert(round.length() == 1 && field(round[0], "key") == "k-handover", "MoveHandle keep_sends_fn -> kept_sends_fn round-trips send")
+}
+
+test "parity(chat-handover-moves): MoveScheduler isolates middle chat failure and chat-failures records/clears single-chat failures" {
+  let data = w18s_tmp("moves")
+  let moved : Array[String] = []
+  let mods : Array[station_replica::MoveModule] = [
+    noop_move_module(
+      "chats", [],
+      fn(_ws : String, _to : String) -> Result[Array[station_replica::MoveItem], String] {
+        Ok([
+          station_replica::MoveItem::{ module_id: "chats", id: "c1", label: "c1", needs: [], cannot: None, again: false, size: None, leaves: None },
+          station_replica::MoveItem::{ module_id: "chats", id: "c2", label: "c2", needs: [], cannot: None, again: false, size: None, leaves: None },
+          station_replica::MoveItem::{ module_id: "chats", id: "c3", label: "c3", needs: [], cannot: None, again: false, size: None, leaves: None },
+        ])
+      },
+      fn(it : station_replica::MoveItem, _dst : String, _wf : Option[station_replica::MoveWaits]) -> Result[Unit, String] {
+        if it.id == "c2" { return Err("disk full on target") }
+        moved.push(it.id)
+        Ok(())
+      },
+      fn(_it : station_replica::MoveItem, _src : String, _wf : Option[station_replica::MoveWaits]) -> Result[Unit, String] { Ok(()) },
+      fn(it : station_replica::MoveItem) -> station_replica::MoveItemStateKind {
+        if moved.contains(it.id) { station_replica::MoveItemStateKind::There } else { station_replica::MoveItemStateKind::Here }
+      },
+    ),
+  ]
+  let sched = match station_replica::MoveScheduler::new(mods) { Ok(s) => s; Err(e) => panic(e) }
+  let sel = station_replica::MoveSelection::{ module_id: None, item: None, all: true, with_needs: true, follow: [], arrive_stopped: false, history: None, ask_history: false }
+  let out = match sched.move_forward("w1", "B", sel) { Ok(o) => o; Err(e) => panic(e) }
+  debug_assert(moved.length() == 2 && moved.contains("c1") && moved.contains("c3"), "c1 and c3 moved despite c2 failing")
+  debug_assert(out.failures.length() == 1 && out.failures[0].item.id == "c2", "exactly c2 recorded in failures")
+
+  // chat-failures.json records single-chat failure and clears on retry.
+  chat_failures_record(data, "w1", "c2", "B", "disk full on target", 2000L)
+  let raw1 = match station_sys::read_file_strict(data + "/move/chat-failures.json") { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(raw1.contains("c2") && raw1.contains("disk full on target"), "chat-failures records c2 failure")
+  let _ = chat_failures_clear(data, "w1", "c2")
+  let raw2 = match station_sys::read_file_strict(data + "/move/chat-failures.json") { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(!raw2.contains("\"c2\""), "chat-failures clears c2 on retry")
+}

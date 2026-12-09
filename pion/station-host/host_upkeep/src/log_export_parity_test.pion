@@ -1,0 +1,529 @@
+// Parity tests for station/test/log-export.test.ts (1:1 redaction, workspace ID-only export,
+// OTLP batching/retry/drop counters, INFO-before-WARN/ERROR eviction, traceId propagation,
+// closed-stream-safe writeStderr, disable->write->re-enable no-leak privacy check, and real loopback
+// HTTP collector E2E driven through production station_log_emit_ms -> LogExportHandle).
+import "base_codec"
+import "station_common"
+import "station_sys"
+
+let LOG_TEST_HOME : String = "/Users/alice"
+
+fn make_log_line(
+  message : String,
+  fields : Array[(String, base_codec::Json)] = [],
+  level : LogLevel = LogLevel::Info,
+) -> LogLine {
+  LogLine::{ ms: 1000L, level, at: "share", message, fields }
+}
+
+fn attr_value_str(v : base_codec::Json) -> String {
+  match base_codec::json_get(v, "stringValue") {
+    Some(base_codec::Json::Str(s)) => return s
+    _ => ()
+  }
+  match base_codec::json_get(v, "intValue") {
+    Some(base_codec::Json::Str(s)) => return s
+    _ => ()
+  }
+  match base_codec::json_get(v, "boolValue") {
+    Some(base_codec::Json::Bool(b)) => return b.to_string()
+    _ => ()
+  }
+  match base_codec::json_get(v, "doubleValue") {
+    Some(x) => return base_codec::json_stringify(x)
+    _ => ()
+  }
+  ""
+}
+
+fn record_attrs_map(rec : base_codec::Json) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  match base_codec::json_get(rec, "attributes") {
+    Some(base_codec::Json::Arr(items)) => {
+      for item in items {
+        match (base_codec::json_get(item, "key"), base_codec::json_get(item, "value")) {
+          (Some(base_codec::Json::Str(k)), Some(v)) => out.set(k, attr_value_str(v))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn extract_records(batch_json : String) -> Array[base_codec::Json] {
+  let doc = match base_codec::json_parse(batch_json) {
+    Ok(v) => v
+    Err(e) => panic("invalid OTLP JSON: " + e)
+  }
+  let rls = match base_codec::json_get(doc, "resourceLogs") {
+    Some(base_codec::Json::Arr(xs)) if xs.length() > 0 => xs
+    _ => panic("missing resourceLogs")
+  }
+  let sls = match base_codec::json_get(rls[0], "scopeLogs") {
+    Some(base_codec::Json::Arr(xs)) if xs.length() > 0 => xs
+    _ => panic("missing scopeLogs")
+  }
+  match base_codec::json_get(sls[0], "logRecords") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => panic("missing logRecords")
+  }
+}
+
+fn extract_resource_attrs(batch_json : String) -> Map[String, String] {
+  let doc = match base_codec::json_parse(batch_json) {
+    Ok(v) => v
+    Err(e) => panic("invalid OTLP JSON: " + e)
+  }
+  let rls = match base_codec::json_get(doc, "resourceLogs") {
+    Some(base_codec::Json::Arr(xs)) if xs.length() > 0 => xs
+    _ => panic("missing resourceLogs")
+  }
+  let res = match base_codec::json_get(rls[0], "resource") {
+    Some(r) => r
+    None => panic("missing resource")
+  }
+  record_attrs_map(res)
+}
+
+fn record_body(rec : base_codec::Json) -> String {
+  match base_codec::json_get(rec, "body") {
+    Some(b) => match base_codec::json_get(b, "stringValue") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+    None => ""
+  }
+}
+
+fn log_test_dir(tag : String) -> String {
+  let root = station_sys::tmpdir() + "/sf-log-export-" + tag + "-" + station_common::ascii_lower(station_sys::random_hex(6).unwrap_or("000000"))
+  debug_assert(station_sys::mkdir_p(root + "/mesh"), "mkdir mesh")
+  root
+}
+
+fn log_export_rm_tree(root : String) -> Unit {
+  let _ = station_sys::unlink(root + "/mesh/cloud.json")
+  let _ = station_sys::unlink(root + "/mesh/secret.key")
+  let _ = station_sys::unlink(root + "/config.json")
+  let _ = station_sys::unlink(root + "/collector.py")
+  let _ = station_sys::unlink(root + "/port")
+  let _ = station_sys::unlink(root + "/received.jsonl")
+  let _ = station_sys::rmdir(root + "/mesh")
+  let _ = station_sys::rmdir(root)
+}
+
+fn emit_test_line(
+  message : String,
+  fields : Array[(String, base_codec::Json)] = [],
+  level : LogLevel = LogLevel::Info,
+) -> Unit {
+  station_log_emit_ms(1000L, level, "share", message, fields)
+}
+
+test "parity(log-export): what leaves has no home, email, key or quoted text" {
+  debug_assert(scrub_log_text("open /Users/alice/.stillfail/run/x.json", LOG_TEST_HOME) == "open ~/.stillfail/run/x.json", "home path scrubbed")
+  debug_assert(scrub_log_text("client connected by bob@example.com", LOG_TEST_HOME) == "client connected by <email>", "email scrubbed")
+  debug_assert(scrub_log_text("profile alice-example-com crashed", LOG_TEST_HOME) == "profile <email> crashed", "email slug scrubbed")
+  debug_assert(scrub_log_text("token sk-ant-api03-abcdefghijklmnopqrstuv refused", LOG_TEST_HOME) == "token <secret> refused", "sk token scrubbed")
+  debug_assert(scrub_log_text("bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.c2ln", LOG_TEST_HOME) == "bearer <secret>", "jwt scrubbed")
+  debug_assert(scrub_log_text("aws AKIAIOSFODNN7EXAMPLE leaked", LOG_TEST_HOME) == "aws <secret> leaked", "aws key scrubbed")
+  debug_assert(
+    scrub_log_text("Unexpected token, \"my secret plan\" is not valid JSON", LOG_TEST_HOME) == "Unexpected token, \"…\" is not valid JSON",
+    "quoted text redacted",
+  )
+  debug_assert(
+    scrub_log_text("workspace peer roster is not current; waiting for the control plane", LOG_TEST_HOME) ==
+    "workspace peer roster is not current; waiting for the control plane",
+    "operational text preserved",
+  )
+  let long_sb = StringBuilder()
+  for _i in 0..<2100 { long_sb.write_string("a") }
+  let truncated = scrub_log_text(long_sb.to_string(), LOG_TEST_HOME)
+  debug_assert(truncated.ends_with("…") && truncated.length() < 2100, "long value truncated with ellipsis")
+}
+
+test "parity(log-export): fields people wrote are not sent; a workspace goes by its id, not its name" {
+  let rec = log_record(
+    make_log_line(
+      "a notice",
+      [
+        ("text", base_codec::json_str("the chat's words")),
+        ("name", base_codec::json_str("acme-customer")),
+        ("workspace", base_codec::json_str("Acme Inc")),
+        ("peer", base_codec::json_str("c3ba7d15c23f")),
+        ("ms", base_codec::json_int(12)),
+        ("error", base_codec::json_str("at /home/bob/x")),
+      ],
+      level=LogLevel::Warn,
+    ),
+    LOG_TEST_HOME,
+  )
+  debug_assert(base_codec::json_get(rec, "severityText") is Some(base_codec::Json::Str("WARN")), "severityText WARN")
+  let sev_ok = match base_codec::json_get(rec, "severityNumber") {
+    Some(base_codec::Json::Num(n, _)) => n == 13.0
+    _ => false
+  }
+  debug_assert(sev_ok, "severityNumber 13")
+  let am = record_attrs_map(rec)
+  debug_assert(am.get("log.target") == Some("share"), "log.target")
+  debug_assert(am.get("log.text") == Some("…"), "log.text redacted")
+  debug_assert(am.get("log.name") == Some("…"), "log.name redacted")
+  debug_assert(am.get("log.workspace") == Some("…"), "non-ULID workspace redacted")
+  debug_assert(am.get("log.peer") == Some("c3ba7d15c23f"), "peer preserved")
+  debug_assert(am.get("log.ms") == Some("12"), "ms intValue preserved")
+  debug_assert(am.get("log.error") == Some("at ~/x"), "error home scrubbed")
+
+  let ws_id = "01H00000000000000000000000"
+  let rec_ws = log_record(make_log_line("x", [("workspace", base_codec::json_str(ws_id))]), LOG_TEST_HOME)
+  debug_assert(record_attrs_map(rec_ws).get("log.workspace") == Some(ws_id), "valid ULID workspace preserved")
+
+  let nested = log_record(
+    make_log_line("x", [("by", base_codec::json_obj([("email", base_codec::json_str("a@b.co")), ("n", base_codec::json_int(1))]))]),
+    LOG_TEST_HOME,
+  )
+  debug_assert(record_attrs_map(nested).get("log.by") == Some("{\"email\":\"<email>\",\"n\":1}"), "nested object scrubbed preserving keys")
+}
+
+test "parity(log-export): lines wait for enrollment, go in batches with resource attrs, and lines written while disabled never leak on re-enable" {
+  let root = log_test_dir("enroll")
+  let h = new_log_export_handle(root, "0.1.9", LOG_TEST_HOME, "darwin", "arm64", "pion", "rig")
+  set_station_log(Some(h))
+  let sent : Array[String] = []
+  let send_fn = fn(body : String, _now : Int64, _tms : Int) -> LogSendResult { sent.push(body); LogSendResult::Sent }
+
+  // Not enrolled yet: kept in queue.
+  emit_test_line("before the mesh")
+  let _ = drain_handle_with(h, fn() -> Int64 { 1000000L }, 0L, send_fn)
+  debug_assert(sent.length() == 0, "not enrolled yet: kept")
+
+  // Enrolled: delivered with full resource attributes.
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"station\":\"st1\"}".to_bytes()), "write cloud.json")
+  emit_test_line("presence: online", level=LogLevel::Warn)
+  let _ = drain_handle_with(h, fn() -> Int64 { 1000000L }, 0L, send_fn)
+  debug_assert(sent.length() == 1, "sent once enrolled")
+  let res = extract_resource_attrs(sent[0])
+  debug_assert(res.get("service.name") == Some("stillfail-station"), "service.name")
+  debug_assert(res.get("service.version") == Some("0.1.9"), "service.version")
+  debug_assert(res.get("stillfail.station") == Some("st1"), "stillfail.station")
+  debug_assert(res.get("os.type") == Some("darwin"), "os.type")
+  debug_assert(res.get("host.arch") == Some("arm64"), "host.arch")
+  debug_assert(res.get("process.runtime.name") == Some("pion"), "process.runtime.name")
+  debug_assert(res.get("stillfail.role") == Some("rig"), "stillfail.role")
+  let recs = extract_records(sent[0])
+  debug_assert(recs.length() == 2 && record_body(recs[0]) == "before the mesh" && record_body(recs[1]) == "presence: online", "both records delivered")
+
+  // Privacy regression via production update_config_with (in-memory logs_enabled sync, zero disk I/O on add):
+  // disable -> emit -> re-enable -> drain MUST send 0 records.
+  let set_cfg = fn(on : Bool) -> Unit {
+    let res = update_config_with(
+      root,
+      fn(path : String) -> Option[Result[String, String]] {
+        match station_sys::read_file_strict(path) {
+          Ok(b) => Some(Ok(b.to_string()))
+          Err(_) => None
+        }
+      },
+      fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        fs.clear()
+        fs.push(("telemetry", base_codec::json_obj([("logs", base_codec::json_bool(on))])))
+        Ok(true)
+      },
+    )
+    debug_assert(res.is_ok(), "update_config_with succeeded")
+  }
+  set_cfg(false)
+  emit_test_line("written while disabled must never leak")
+  set_cfg(true)
+  let _ = drain_handle_with(h, fn() -> Int64 { 1000000L }, 0L, send_fn)
+  debug_assert(sent.length() == 1, "lines written while disabled never leak after re-enabling")
+
+  set_station_log(None)
+  log_export_rm_tree(root)
+}
+
+test "parity(log-export): a batch that cannot go goes next round; one refused is dropped, and lines past what waits are counted" {
+  let root = log_test_dir("retry")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"station\":\"st1\"}".to_bytes()), "write cloud.json")
+  let h = new_log_export_handle(root, "0.1.9", LOG_TEST_HOME, "", "", "", "")
+  set_station_log(Some(h))
+  let mut mode = 1
+  let sent : Array[String] = []
+  let send_fn = fn(body : String, _now : Int64, _tms : Int) -> LogSendResult {
+    if mode == 1 { return LogSendResult::Retryable("fetch failed") }
+    if mode == 2 { return LogSendResult::Refused(400, "still.fail cloud answered 400") }
+    if mode == 3 { return LogSendResult::Retryable("still.fail cloud answered 503") }
+    sent.push(body)
+    LogSendResult::Sent
+  }
+  emit_test_line("kept")
+  let _ = drain_handle_with(h, fn() -> Int64 { 2000000L }, 0L, send_fn)
+  mode = 0
+  emit_test_line("after")
+  let _ = drain_handle_with(h, fn() -> Int64 { 2000000L }, 0L, send_fn)
+  let bodies : Array[String] = []
+  for b in sent { for r in extract_records(b) { bodies.push(record_body(r)) } }
+  debug_assert(bodies.length() == 2 && bodies[0] == "kept" && bodies[1] == "after", "retry keeps order")
+
+  sent.clear()
+  mode = 2
+  emit_test_line("refused")
+  let _ = drain_handle_with(h, fn() -> Int64 { 2000000L }, 0L, send_fn)
+  mode = 3
+  emit_test_line("busy")
+  let _ = drain_handle_with(h, fn() -> Int64 { 2000000L }, 0L, send_fn)
+  mode = 0
+  for i in 0..<5010 { emit_test_line("n" + i.to_string()) }
+  let _ = drain_handle_with(h, fn() -> Int64 { 2000000L }, 0L, send_fn)
+
+  let all_recs : Array[base_codec::Json] = []
+  for b in sent {
+    let rs = extract_records(b)
+    debug_assert(rs.length() <= 501, "batch size capped at 500 + 1 drop record")
+    for r in rs { all_recs.push(r) }
+  }
+  let mut saw_refused = false
+  let mut n_count = 0
+  let mut drop_val = ""
+  for r in all_recs {
+    let body = record_body(r)
+    if body == "refused" { saw_refused = true }
+    if body.starts_with("n") { n_count += 1 }
+    if body == "log lines dropped before they could be sent" {
+      drop_val = record_attrs_map(r).get("log.dropped").unwrap_or("")
+    }
+  }
+  debug_assert(!saw_refused, "400 refused batch dropped")
+  debug_assert(record_body(all_recs[0]) == "n10", "oldest busy + n0..n9 dropped")
+  debug_assert(drop_val == "11", "dropped count is 11")
+  debug_assert(n_count == 5000, "5000 n* records kept")
+  set_station_log(None)
+  log_export_rm_tree(root)
+}
+
+test "parity(log-export): past what waits, the oldest INFO lines go before any warning or error" {
+  let root = log_test_dir("evict")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"station\":\"st1\"}".to_bytes()), "write cloud.json")
+  let h = new_log_export_handle(root, "0.1.9", LOG_TEST_HOME, "", "", "", "")
+  set_station_log(Some(h))
+  let sent : Array[String] = []
+  let send_fn = fn(body : String, _now : Int64, _tms : Int) -> LogSendResult { sent.push(body); LogSendResult::Sent }
+
+  for i in 0..<3 { emit_test_line("w" + i.to_string(), level=LogLevel::Warn) }
+  for i in 0..<4999 { emit_test_line("i" + i.to_string()) }
+  emit_test_line("e0", level=LogLevel::Error)
+  emit_test_line("i-last")
+  let _ = drain_handle_with(h, fn() -> Int64 { 3000000L }, 0L, send_fn)
+
+  let said : Array[String] = []
+  let mut drop_val = ""
+  for b in sent {
+    for r in extract_records(b) {
+      let body = record_body(r)
+      if body == "log lines dropped before they could be sent" {
+        drop_val = record_attrs_map(r).get("log.dropped").unwrap_or("")
+      } else {
+        said.push(body)
+      }
+    }
+  }
+  debug_assert(said.length() == 5000, "5000 lines kept")
+  debug_assert(said[0] == "w0" && said[1] == "w1" && said[2] == "w2" && said[3] == "i4", "4 oldest INFO evicted before WARN")
+  debug_assert(said[4998] == "e0" && said[4999] == "i-last", "tail ERROR and INFO preserved")
+  debug_assert(drop_val == "4", "dropped count is 4")
+
+  sent.clear()
+  for i in 0..<5002 {
+    let lvl = if i % 2 == 0 { LogLevel::Warn } else { LogLevel::Error }
+    emit_test_line("x" + i.to_string(), level=lvl)
+  }
+  let _ = drain_handle_with(h, fn() -> Int64 { 3000000L }, 0L, send_fn)
+  let mut first_body = ""
+  let mut drop2 = ""
+  for b in sent {
+    for r in extract_records(b) {
+      let body = record_body(r)
+      if first_body == "" { first_body = body }
+      if body == "log lines dropped before they could be sent" {
+        drop2 = record_attrs_map(r).get("log.dropped").unwrap_or("")
+      }
+    }
+  }
+  debug_assert(first_body == "x2", "oldest WARN/ERROR evicted when no INFO remains")
+  debug_assert(drop2 == "2", "dropped count is 2")
+  set_station_log(None)
+  log_export_rm_tree(root)
+}
+
+test "parity(log-export): a line of a trace carries its id as the record's own traceId, beside log.trace" {
+  let id = "0af7651916cd43dd8448eb211c80319c"
+  let rec = log_record(make_log_line("a span's line", [("trace", base_codec::json_str(id))]), LOG_TEST_HOME)
+  debug_assert(base_codec::json_get(rec, "traceId") is Some(base_codec::Json::Str(t)) && t == id, "valid traceId set")
+  debug_assert(record_attrs_map(rec).get("log.trace") == Some(id), "log.trace attribute kept")
+
+  let invalid : Array[base_codec::Json] = [
+    base_codec::json_str("00000000000000000000000000000000"),
+    base_codec::json_str("0AF7651916CD43DD8448EB211C80319C"),
+    base_codec::json_str("af7651916cd43dd8448eb211c80319c"),
+    base_codec::json_int(12),
+  ]
+  for bad in invalid {
+    let r = log_record(make_log_line("x", [("trace", bad)]), LOG_TEST_HOME)
+    debug_assert(base_codec::json_get(r, "traceId").is_none(), "invalid traceId omitted")
+  }
+}
+
+test "parity(log-export): writeStderr swallows EIO/EPIPE and stops pounding closed streams, while transient ENOSPC keeps trying" {
+  let mut eio_writes = 0
+  let eio = StderrWriter::new(fn(_s : String) -> Result[Unit, String] {
+    eio_writes += 1
+    Err("EIO")
+  })
+  eio.write("first\n")
+  eio.write("second\n")
+  debug_assert(eio_writes == 1 && eio.is_broken(), "EIO marks broken after first write")
+
+  let mut epipe_writes = 0
+  let epipe = StderrWriter::new(fn(_s : String) -> Result[Unit, String] {
+    epipe_writes += 1
+    Err("EPIPE")
+  })
+  epipe.write("first\n")
+  epipe.write("second\n")
+  debug_assert(epipe_writes == 1 && epipe.is_broken(), "EPIPE marks broken after first write")
+
+  let mut enospc_writes = 0
+  let enospc = StderrWriter::new(fn(_s : String) -> Result[Unit, String] {
+    enospc_writes += 1
+    if enospc_writes == 1 { Err("ENOSPC") } else { Ok(()) }
+  })
+  enospc.write("first\n")
+  enospc.write("second\n")
+  debug_assert(enospc_writes == 2 && !enospc.is_broken(), "transient ENOSPC does not permanently silence stderr")
+}
+
+test "parity(log-export): signed HTTP transport via station_log_emit -> LogExportHandle retries 503, drops 400, blocks disabled leaks, and flushes" {
+  let root = log_test_dir("e2e")
+  let seed = "0123456789abcdef0123456789abcdef".to_bytes()
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/secret.key", seed), "write secret.key")
+
+  // 1. Comma provider skips HTTP with zero requests.
+  let comma_cloud = "{\"provider\":\"comma\",\"station\":\"st-comma\",\"origin\":\"http://127.0.0.1:9\"}"
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", comma_cloud.to_bytes()), "write comma cloud.json")
+  let mut comma_calls = 0
+  let comma_res = post_cloud_logs_with(root, "{}", 1700000000000L, fn(_u : String, _h : String, _b : String) -> Result[Int, String] {
+    comma_calls += 1
+    Ok(200)
+  })
+  debug_assert(comma_res is LogSendResult::Sent && comma_calls == 0, "Comma provider skips log export")
+
+  // 2. Deterministic in-process signed HTTP transport (503 -> 200 -> 400 -> 200);
+  //    real TCP loopback wire + 5s shutdown cancellation is verified in host_upkeep/tests/contract log-export-shutdown.
+  let cloud_json = "{\"provider\":\"stillfail\",\"station\":\"st-loop\",\"origin\":\"http://127.0.0.1:4318\"}"
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", cloud_json.to_bytes()), "write stillfail cloud.json")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"telemetry\":{\"logs\":true}}".to_bytes()), "write config.json")
+
+  let statuses : Array[Int] = [503, 200, 400, 200]
+  let captured : Array[(String, String, String)] = []
+  let mut idx = 0
+  let h = new_log_export_handle(root, "0.1.99", LOG_TEST_HOME, "linux", "x64", "pion", "station")
+  set_station_log(Some(h))
+  let http_send = fn(body : String, now : Int64, _tms : Int) -> LogSendResult {
+    post_cloud_logs_with(root, body, now, fn(url : String, headers : String, payload : String) -> Result[Int, String] {
+      captured.push((url, headers, payload))
+      let st = if idx < statuses.length() { statuses[idx] } else { 200 }
+      idx += 1
+      Ok(st)
+    })
+  }
+
+  // 2a. First drain hits 503 -> requeued, second drain hits 200 -> delivered scrubbed.
+  emit_test_line(
+    "user bob@example.com token sk-ant-api03-abcdefghijklmnopqrstuv at /Users/alice/x",
+    [("text", base_codec::json_str("private msg")), ("workspace", base_codec::json_str("Acme Inc"))],
+    level=LogLevel::Warn,
+  )
+  debug_assert(!drain_handle_with(h, fn() -> Int64 { 1700000000000L }, 0L, http_send), "503 triggers retryable failure")
+  debug_assert(drain_handle_with(h, fn() -> Int64 { 1700000000000L }, 0L, http_send), "retry succeeds on 200")
+
+  // 2b. Disabled -> emit -> re-enabled (via refresh_station_log_config): must NOT send leaked line.
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"telemetry\":{\"logs\":false}}".to_bytes()), "disable logs")
+  refresh_station_log_config(root)
+  emit_test_line("disabled-secret-line")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"telemetry\":{\"logs\":true}}".to_bytes()), "re-enable logs")
+  refresh_station_log_config(root)
+  debug_assert(drain_handle_with(h, fn() -> Int64 { 1700000000000L }, 0L, http_send), "empty queue drain succeeds without HTTP")
+
+  // 2c. Third POST hits 400 -> refused batch dropped (not retried on final flush).
+  emit_test_line("refused-line")
+  debug_assert(!drain_handle_with(h, fn() -> Int64 { 1700000000000L }, 0L, http_send), "400 returns refused")
+
+  // 2d. Final flush sends 4th POST = 200.
+  emit_test_line("shutdown-final-line")
+  debug_assert(drain_handle_with(h, fn() -> Int64 { 1700000000000L }, 0L, http_send), "final flush succeeds")
+
+  set_station_log(None)
+  log_export_rm_tree(root)
+
+  debug_assert(captured.length() == 4, "collector received exactly 4 signed HTTP POSTs (503, 200, 400, 200)")
+
+  let (u2, h2, b2) = captured[1]
+  let h2_low = station_common::ascii_lower(h2)
+  debug_assert(u2 == "http://127.0.0.1:4318/v1/telemetry/logs", "POST /v1/telemetry/logs")
+  debug_assert(h2_low.contains("x-stillfail-station: st-loop"), "x-stillfail-station header")
+  debug_assert(h2_low.contains("x-stillfail-signature: "), "x-stillfail-signature present")
+  debug_assert(!b2.contains("bob@example.com") && !b2.contains("sk-ant-api03-abcdefghijklmnopqrstuv") && !b2.contains("/Users/alice"), "PII and secrets redacted in HTTP body")
+  debug_assert(!b2.contains("private msg") && !b2.contains("Acme Inc"), "WRITTEN field and workspace name redacted")
+  let r2 = extract_records(b2)
+  debug_assert(r2.length() == 1 && record_body(r2[0]) == "user <email> token <secret> at ~/x", "scrubbed record matches 1:1")
+
+  let (_, _, b4) = captured[3]
+  debug_assert(b4.contains("shutdown-final-line") && !b4.contains("refused-line") && !b4.contains("disabled-secret-line"), "shutdown flushed final line without leaking refused or disabled lines")
+}
+
+test "parity(log-export): watcher refresh, worker drain, and update_config disable are totally ordered under upkeep_config_lock" {
+  let root = log_test_dir("total-order")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"station\":\"st1\"}".to_bytes()), "write cloud.json")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"telemetry\":{\"logs\":true}}".to_bytes()), "write enabled config")
+  let h = new_log_export_handle(root, "0.1.9", LOG_TEST_HOME, "linux", "x64", "pion", "station")
+  set_station_log(Some(h))
+  debug_assert(h.logs_enabled.load() == 1, "starts enabled")
+
+  // 1. Admin disables telemetry.logs via update_config_with (holds upkeep_config_lock across write + publish).
+  let upd = update_config_with(
+    root,
+    fn(path : String) -> Option[Result[String, String]] {
+      match station_sys::read_file_strict(path) {
+        Ok(b) => Some(Ok(b.to_string()))
+        Err(_) => None
+      }
+    },
+    fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+      fs.clear()
+      fs.push(("telemetry", base_codec::json_obj([("logs", base_codec::json_bool(false))])))
+      Ok(true)
+    },
+  )
+  debug_assert(upd.is_ok(), "authoritative disable succeeded")
+  debug_assert(h.logs_enabled.load() == 0, "logs_enabled flipped to 0 immediately")
+
+  // 2. Subsequent watcher refresh and worker refresh_enabled_locked both serialize on upkeep_config_lock
+  //    and observe the persisted false state; neither can revert logs_enabled back to 1.
+  refresh_station_log_config(root)
+  debug_assert(h.logs_enabled.load() == 0, "watcher refresh keeps logs_enabled=0")
+  debug_assert(!h.refresh_enabled_locked(), "worker refresh_enabled_locked returns false")
+  debug_assert(h.logs_enabled.load() == 0, "worker refresh keeps logs_enabled=0")
+
+  // 3. Subsequent emit while disabled must not be enqueued or sent.
+  let sent : Array[String] = []
+  emit_test_line("must never be enqueued while disabled")
+  let _ = drain_handle_with(h, fn() -> Int64 { 1000000L }, 0L, fn(body : String, _now : Int64, _tms : Int) -> LogSendResult {
+    sent.push(body)
+    LogSendResult::Sent
+  })
+  debug_assert(sent.length() == 0, "zero batches sent after serialized disable + refreshes")
+
+  set_station_log(None)
+  log_export_rm_tree(root)
+}

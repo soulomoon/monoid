@@ -1,0 +1,171 @@
+// `cloud.ts` forgetGoneStations: a workspace can stay while one of its stations goes.
+
+import "base_codec"
+import "present"
+import "protocol"
+import "sql"
+
+/// The station inventory in `db/account.ts`. Seek past each distinct address in the workspace's key range,
+/// so an unchanged roster costs one indexed lookup per station and table, even with many held chat rows.
+fn station_inventory_sql() -> String {
+  let walks : Array[String] = []
+  let reads : Array[String] = []
+  for table in ["station", "list", "chat", "session", "thread", "job", "slack_app", "outbox", "pending", "first", "changing", "draft"] {
+    let name = "station_inventory_" + table
+    let col = if table == "station" { "address" } else { "station" }
+    let seek = "SELECT " + col + " FROM " + table + " WHERE " + col
+    let end = " AND " + col + " < ?2 ORDER BY " + col + " LIMIT 1)"
+    walks.push(name + "(address) AS (SELECT (" + seek + " >= ?1" + end +
+      " UNION ALL SELECT (" + seek + " > " + name + ".address" + end +
+      " FROM " + name + " WHERE address IS NOT NULL)")
+    reads.push("SELECT address FROM " + name + " WHERE address IS NOT NULL")
+  }
+  "WITH RECURSIVE " + walks.join(", ") + " " + reads.join(" UNION ")
+}
+
+fn ClientCore::cloud_stations_gone(self : ClientCore, b : sql::Burst, ws : CloudWorkspace, previous : base_codec::Json) -> sql::SqlResult[Array[String]] {
+  if self.db.is_read_only() { return sql::SqlResult::Ok([]) }
+  let raw = match base_codec::json_get(ws.raw, "stations") {
+    Some(base_codec::Json::Arr(rows)) => rows
+    _ => return sql::SqlResult::Ok([])
+  }
+  if raw.length() != ws.stations.length() { return sql::SqlResult::Ok([]) }
+  let wanted : Map[String, Bool] = Map::new()
+  for row in ws.stations {
+    match resolve_station_for_workspace(ws.id, row.id) {
+      Ok(addr) => wanted.set(addr, true)
+      Err(_) => return sql::SqlResult::Ok([])
+    }
+  }
+  let prefix = ws.id + "/"
+  let bounds = [base_codec::json_str(prefix), base_codec::json_str(ws.id + "0")]
+  let gone : Map[String, Bool] = Map::new()
+  // A listed station may have active readers before its first document is stored.
+  // A manually connected station outside both rosters can keep its link.
+  match previous {
+    base_codec::Json::Arr(stations) => {
+      for station in stations {
+        match resolve_station_for_workspace(ws.id, j_str(station, "id")) {
+          Ok(st) if wanted.get(st).is_none() => gone.set(st, true)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let rows = match b.all(station_inventory_sql(), params=bounds) {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+  }
+  for row in rows {
+    let st = sql::col_text(row, 0)
+    if st.starts_with(prefix) && wanted.get(st).is_none() { gone.set(st, true) }
+  }
+  sql::SqlResult::Ok(gone.keys())
+}
+
+// Roster inputs to project_profiles, in the order used to break representative ties.
+fn workspace_profile_station_roster(raw : base_codec::Json) -> base_codec::Json {
+  let stations : Array[base_codec::Json] = []
+  for row in present::cj_arr(raw, "stations") {
+    let overview = present::cj_at(row, "overview")
+    let fields = [
+      ("overview.sharing", present::cj_at(overview, "sharing")),
+      ("overview.profiles", present::cj_at(overview, "profiles")),
+    ]
+    for key in ["id", "name", "joined", "online", "sharing", "profiles"] {
+      fields.push((key, present::cj_at(row, key)))
+    }
+    stations.push(base_codec::json_obj(fields))
+  }
+  base_codec::json_arr(stations)
+}
+
+/// Release station-owned view state after its stored documents have been removed.
+fn ClientCore::drop_station_memory(self : ClientCore, stations : Array[String], owns : (String) -> Bool) -> Array[String] {
+  self.drop_md_stores_for(stations)
+  self.archive_forget_where(owns)
+  self.memory_docs.drop_stations(stations)
+  self.link_cards.drop_stations(stations)
+  self.station_resources.drop_stations(stations)
+  self.board_drop_stations(stations)
+  self.browse_held.forget_stations(owns)
+  self.profile_models.drop_stations(owns)
+  self.overview_cache.drop_stations(owns)
+  self.drive_replies_stale(self.drive_folders.forget_stations(owns))
+  self.drive_folders.stop_watches(fn(w : DriveWatch) -> Bool { owns(topic_text(w.topic, "station")) })
+  self.composer_uploads.drop_stations(stations)
+  self.station_host.drop_stations(stations)
+  self.chat_page_reads.drop_stations(stations)
+  self.station_cards.drop_stations(stations)
+  self.transcripts.drop_stations(stations)
+  self.history.drop_stations(stations)
+  self.read_recovery.drop_stations(stations)
+  self.chat_open_sync.drop_stations(stations)
+  self.jobs_kept.drop_stations(stations)
+  self.rigs_devices.drop_stations(stations)
+  self.plugins.drop_stations(stations)
+  self.machine_logins.drop_stations(stations)
+  let owns_st_key = fn(k : String, sep : String) -> Bool {
+    let idx = k.index_of(sep)
+    idx > 0 && owns(k.slice(0, idx))
+  }
+  for k in self.restore_check_seqs.keys() {
+    if owns_st_key(k, "\u{01}") {
+      self.restore_check_seqs.remove(k)
+    }
+  }
+  let next_uh_order : Array[String] = []
+  for uk in self.uploaded_here_order {
+    if owns_st_key(uk, "\n") {
+      self.uploaded_here.remove(uk)
+    } else {
+      next_uh_order.push(uk)
+    }
+  }
+  self.uploaded_here_order.clear()
+  for uk in next_uh_order {
+    self.uploaded_here_order.push(uk)
+  }
+  for st in stations {
+    self.chat_move_reads.remove(st)
+    self.profile_pace.remove(st)
+    self.profile_pace_reads.remove(st)
+    self.ws_settings_read.remove(st)
+    for kind in ["screens", "terminals"] {
+      let key = screens_key(kind, st)
+      self.screens.held.remove(key)
+      self.screens.kept.remove(key)
+    }
+    self.screens.let_go_link(st)
+    self.station_presets.remove(st)
+    self.station_presets_refused.remove(st)
+    self.station_presets_seqs.remove(st)
+    self.chat_peeks.invalidate_station(st)
+  }
+  self.drop_station_searches(owns)
+}
+
+fn ClientCore::forget_station_memory(self : ClientCore, stations : Array[String]) -> Array[String] {
+  let parents = self.drop_station_memory(stations, fn(st : String) -> Bool { stations.contains(st) })
+  self.pills.drop_stations(stations, "")
+  for st in stations {
+    self.detach_station_transport(st)
+    self.local_outbox.clear_station(st)
+    self.composers.clear_station(st)
+    self.forget_drawn_chats(st, [])
+    self.forget_chat_pages(st + "\u{01}")
+    self.station_links.remove(st)
+  }
+  parents
+}
+
+fn ClientCore::refresh_forgotten_stations(self : ClientCore, stations : Array[String], parents : Array[String]) -> Unit {
+  let affected = fn(topic : protocol::Topic) -> Bool {
+    if parents.contains(protocol::topic_key(topic)) { return true }
+    let address = topic_text(topic, "station")
+    address != "" && stations.contains(self.membership.canonicalize(address, fallback_ws=self.workspace))
+  }
+  self.router.invalidate_kept_where(affected)
+  self.push_subs_where(affected)
+}

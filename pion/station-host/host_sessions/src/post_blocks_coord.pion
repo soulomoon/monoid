@@ -1,0 +1,278 @@
+// Background `post_blocks` suffix preparation coordinator, mirroring `legacy_edits_coord.pion`.
+// Runs off the sessions actor on its own SQLite connection, obeys `legacy_edits_handover_ready()`,
+// backs off on SQLITE_BUSY, does 0 writes on fresh DBs or idle startups, and wakes the actor once done.
+
+import "builders_core"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+struct PostBlockCoordinator {
+  db_path : String
+  stop : host_runtime::CancelToken
+  wake_notified : AtomicInt
+  wake_ch : Channel[Bool]
+  pending : Mutex[Map[Int64, Int64]]
+  on_ready : Option[Channel[Bool]]
+  runs : AtomicInt
+}
+
+let POST_BLOCKS_COORD_SLOT : Mutex[Array[PostBlockCoordinator]] = Mutex::new([])
+
+fn set_active_post_blocks_coordinator(next : Option[PostBlockCoordinator]) -> Unit {
+  POST_BLOCKS_COORD_SLOT.with_lock(fn(slot : Array[PostBlockCoordinator]) -> Unit {
+    slot.clear()
+    match next {
+      Some(c) => slot.push(c)
+      None => ()
+    }
+  })
+}
+
+fn clear_active_post_blocks_coordinator(db_path : String) -> Unit {
+  let canon = canonical_db_path(db_path)
+  POST_BLOCKS_COORD_SLOT.with_lock(fn(slot : Array[PostBlockCoordinator]) -> Unit {
+    if slot.length() > 0 && canonical_db_path(slot[0].db_path) == canon {
+      slot.clear()
+    }
+  })
+}
+
+fn PostBlockCoordinator::new(
+  db_path : String,
+  parent_stop : host_runtime::CancelToken,
+  on_ready : Option[Channel[Bool]] = None,
+) -> PostBlockCoordinator {
+  PostBlockCoordinator::{
+    db_path: db_path,
+    stop: parent_stop,
+    wake_notified: AtomicInt::new(0),
+    wake_ch: Channel::new(1),
+    pending: Mutex::new(Map::new()),
+    on_ready: on_ready,
+    runs: AtomicInt::new(0),
+  }
+}
+
+fn PostBlockCoordinator::start(
+  s : Scope,
+  db_path : String,
+  parent_stop : host_runtime::CancelToken,
+  on_ready : Option[Channel[Bool]] = None,
+) -> PostBlockCoordinator {
+  let c = PostBlockCoordinator::new(db_path, parent_stop, on_ready=on_ready)
+  set_active_post_blocks_coordinator(Some(c))
+  spawn(s, fn() -> Unit { c.worker_loop() })
+  c
+}
+
+fn PostBlockCoordinator::stop(self : PostBlockCoordinator) -> Unit {
+  clear_active_post_blocks_coordinator(self.db_path)
+  self.wake_ch.close()
+}
+
+fn PostBlockCoordinator::stopped(self : PostBlockCoordinator) -> Bool {
+  host_runtime::cancelled(self.stop)
+}
+
+fn PostBlockCoordinator::request(self : PostBlockCoordinator, positions : Array[station_store::PostPosition]) -> Unit {
+  if positions.length() == 0 { return }
+  let mut added = false
+  self.pending.with_lock(fn(m : Map[Int64, Int64]) -> Unit {
+    for p in positions {
+      match m.get(p.thread) {
+        Some(cur) if cur <= p.n => ()
+        _ => {
+          m.set(p.thread, p.n)
+          added = true
+        }
+      }
+    }
+  })
+  if added && self.wake_notified.fetch_add(1) == 0 {
+    let _ = self.wake_ch.send(true)
+  }
+}
+
+fn request_post_blocks_prep(positions : Array[station_store::PostPosition]) -> Unit {
+  if positions.length() == 0 { return }
+  let mut target : Option[PostBlockCoordinator] = None
+  POST_BLOCKS_COORD_SLOT.with_lock(fn(slot : Array[PostBlockCoordinator]) -> Unit {
+    if slot.length() > 0 { target = Some(slot[0]) }
+  })
+  match target {
+    Some(c) => c.request(positions)
+    None => ()
+  }
+}
+
+fn PostBlockCoordinator::take_snapshot(self : PostBlockCoordinator) -> Array[(Int64, Int64)] {
+  let out : Array[(Int64, Int64)] = []
+  self.pending.with_lock(fn(m : Map[Int64, Int64]) -> Unit {
+    for tid in m.keys() {
+      match m.get(tid) {
+        Some(n) => out.push((tid, n))
+        None => ()
+      }
+    }
+  })
+  out
+}
+
+fn PostBlockCoordinator::mark_done(self : PostBlockCoordinator, thread : Int64, covered_after : Int64) -> Unit {
+  self.pending.with_lock(fn(m : Map[Int64, Int64]) -> Unit {
+    match m.get(thread) {
+      Some(cur) if cur >= covered_after => { let _ = m.remove(thread) }
+      _ => ()
+    }
+  })
+}
+
+fn wake_active_post_blocks_coordinator() -> Unit {
+  let mut target : Option[PostBlockCoordinator] = None
+  POST_BLOCKS_COORD_SLOT.with_lock(fn(slot : Array[PostBlockCoordinator]) -> Unit {
+    if slot.length() > 0 { target = Some(slot[0]) }
+  })
+  match target {
+    Some(c) => {
+      if c.wake_notified.fetch_add(1) == 0 {
+        let _ = c.wake_ch.send(true)
+      }
+    }
+    None => ()
+  }
+}
+
+fn PostBlockCoordinator::wait_ms(self : PostBlockCoordinator, ms : Int64) -> Bool {
+  match self.wake_ch.recv_timeout(ms) {
+    Ok(None) => false
+    Ok(Some(_)) => {
+      self.wake_notified.store(0)
+      true
+    }
+    Err(_) => true
+  }
+}
+
+fn PostBlockCoordinator::drop_failed(self : PostBlockCoordinator, failed : Array[(Int64, Int64)]) -> Unit {
+  self.pending.with_lock(fn(m : Map[Int64, Int64]) -> Unit {
+    for item in failed {
+      match m.get(item.0) {
+        Some(cur) if cur >= item.1 => { let _ = m.remove(item.0) }
+        _ => ()
+      }
+    }
+  })
+}
+
+fn PostBlockCoordinator::process_pending_once(self : PostBlockCoordinator) -> Bool {
+  let batch = self.take_snapshot()
+  if batch.length() == 0 { return false }
+  if !legacy_edits_handover_ready() { return false }
+  let _ = self.runs.fetch_add(1)
+  let mut delay_ms = 10
+  let mut wdb_opt : Option[sql_db::Db] = None
+  while !self.stopped() && wdb_opt.is_none() {
+    if !legacy_edits_handover_ready() { return false }
+    match sql_db::Db::attach(self.db_path) {
+      Ok(d) => wdb_opt = Some(d)
+      Err(e) if sql_db::is_busy(e) => {
+        if !self.wait_ms(delay_ms.to_int64()) { return false }
+        delay_ms = if delay_ms * 2 > 100 { 100 } else { delay_ms * 2 }
+      }
+      Err(_) => return false
+    }
+  }
+  let wdb = match wdb_opt { Some(d) => d; None => return false }
+  delay_ms = 10
+  while !self.stopped() {
+    match station_store::install_post_blocks(wdb) {
+      Ok(_) => break
+      Err(e) if sql_db::is_busy(e) => {
+        if !self.wait_ms(delay_ms.to_int64()) { wdb.close(); return false }
+        delay_ms = if delay_ms * 2 > 100 { 100 } else { delay_ms * 2 }
+      }
+      Err(_) => { wdb.close(); return false }
+    }
+  }
+  let mut did_any = false
+  for item in batch {
+    let tid = item.0
+    let after = item.1
+    if self.stopped() { break }
+    let already = match station_store::post_blocks_ready(wdb, tid, after) {
+      Ok(v) => v
+      Err(_) => false
+    }
+    if already {
+      self.mark_done(tid, after)
+      did_any = true
+      continue
+    }
+    delay_ms = 10
+    while !self.stopped() {
+      if !legacy_edits_handover_ready() { break }
+      match builders_core::post_blocks_step(wdb, tid, after) {
+        Ok(true) => {
+          self.mark_done(tid, after)
+          did_any = true
+          break
+        }
+        Ok(false) => { delay_ms = 10 }
+        Err(builders_core::StepError::Sql(e)) if sql_db::is_busy(e) => {
+          if !self.wait_ms(delay_ms.to_int64()) { break }
+          delay_ms = if delay_ms * 2 > 100 { 100 } else { delay_ms * 2 }
+        }
+        Err(_) => break
+      }
+    }
+  }
+  wdb.close()
+  if did_any && !self.stopped() {
+    match self.on_ready {
+      Some(ch) => { let _ = ch.send(true) }
+      None => ()
+    }
+  }
+  did_any
+}
+
+fn PostBlockCoordinator::worker_loop(self : PostBlockCoordinator) -> Unit {
+  let mut consecutive_failures = 0
+  let mut fail_backoff_ms : Int64 = 50L
+  while !self.stopped() {
+    let snap = self.take_snapshot()
+    if snap.length() == 0 {
+      consecutive_failures = 0
+      fail_backoff_ms = 50L
+      match self.wake_ch.recv() {
+        None => break
+        Some(_) => self.wake_notified.store(0)
+      }
+      if self.stopped() { break }
+      continue
+    }
+    if !legacy_edits_handover_ready() {
+      if !self.wait_ms(20L) { break }
+      continue
+    }
+    if self.process_pending_once() {
+      consecutive_failures = 0
+      fail_backoff_ms = 50L
+      continue
+    }
+    if self.stopped() || !legacy_edits_handover_ready() {
+      continue
+    }
+    consecutive_failures = consecutive_failures + 1
+    if consecutive_failures >= 5 {
+      self.drop_failed(snap)
+      consecutive_failures = 0
+      fail_backoff_ms = 50L
+      continue
+    }
+    if !self.wait_ms(fail_backoff_ms) { break }
+    fail_backoff_ms = if fail_backoff_ms * 2L > 1000L { 1000L } else { fail_backoff_ms * 2L }
+  }
+  clear_active_post_blocks_coordinator(self.db_path)
+}

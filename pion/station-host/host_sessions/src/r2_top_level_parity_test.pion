@@ -1,0 +1,909 @@
+// Top-level R2 parity tests exercising the real production entrypoints in `host_sessions`:
+// 1. `actor_handle_ended_with` + `wire_failover_profile_hooks` (402 15s->30s->failover via waiting timer,
+//    auth recheck + run.tried bounded rotation + shared account_key spent cooldown, Codex model_unsupported
+//    + sibling auth.json account_id + coded station.notice.modelWhy via finish_with, FB-66 3-miss failover)
+// 2. `deliver_pending_with` + `preturn_prepare_turn` (pre-turn failover on exhausted unpinned profile)
+// 3. `ProfileDoor::apply_quota_reset_done` (409/502 keeps spent, 200 clears spent + account_key)
+// 4. `resolve_due_refill` (spent + disabled + ws=NULL home workspace filtering)
+// 5. `maybe_post_overage_notice` (per-(session, account, window) dedup across two sessions, account switch, restart)
+
+import "base_codec"
+import "effect"
+import "host_runtime"
+import "host_shim"
+import "js_json"
+import "sessions_actors"
+import "sessions_core"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_sessions_host"
+import "station_store"
+import "station_sys"
+
+fn r2_test_engine(data : String, admin : host_runtime::Mailbox[host_http::Publication]) -> SessionEngine {
+  let live = sessions_core::HostTransport::live()
+  let base = sessions_core::HostTransport::{
+    ..live,
+    attach_db: fn(path : String, _ : Int) -> Result[sql_db::Db, sql_db::SqlError] { attach_host_db(path) },
+    exit_process: fn(_ : Int) -> Unit {},
+  }
+  let tr = station_sessions_host::InProcessSessionsTransport::new_with(effect::Runtime::live(live.now_ms), base, "/", sessions_actors::default_sql_store_db, js_json::num_text)
+  (tr.as_transport().set_on_frame)(fn(frame : station_sessions_host::SaidFrame) -> Unit {
+    match base_codec::json_get(frame.head, "changes") {
+      Some(Arr(rows)) if rows.length() > 0 => { let _ = admin.send(host_http::Publication::{ name: "changes", data: base_codec::json_stringify(base_codec::json_arr(rows)) }) }
+      _ => ()
+    }
+  })
+  tr.start()
+  let app = tr.app
+  app.heard_json(base_codec::json_obj([("db", base_codec::json_str(data + "/stillfail.db"))]))
+  tr.drain()
+  let engine = SessionEngine::{ app: app, tr: tr, hooks: HookFeed::new() }
+  debug_assert(app.gen().resources.db.is_some(), "r2_test_engine attached db")
+  engine
+}
+
+fn r2_make_run(profile : String, turn : String, tried : Array[String]) -> Running {
+  let steer_res : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let steer = match steer_res { Ok(m) => m; Err(e) => panic(e) }
+  Running::{
+    progress_post: false, progress_seq: 0L,
+    pending: None,
+    tried: tried,
+    profile: profile,
+    prompt: "hello",
+    steerable: false,
+    input: steer,
+    unread: false, unread_threads: Map::new(),
+    held: Map::new(),
+    next_held: 0,
+    stop: host_runtime::CancelToken::new(),
+    turn: turn,
+    thread_id: 1L,
+    trigger_ts: "1000.001", opening: false,
+  }
+}
+
+fn fo_session_profile(db : sql_db::Db, key : String) -> String {
+  match db.first("SELECT profile FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => text_column(r, "profile")
+    _ => ""
+  }
+}
+
+fn r2_seed_turn(db : sql_db::Db, key : String, turn : String, profile : String, kind : String, started_at : Int64) -> Unit {
+  let tid = match db.first("SELECT id FROM threads WHERE home=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 1L }
+    _ => 1L
+  }
+  let res = db.run(
+    "INSERT INTO turns(id,session_key,kind,profile,thread,started_at) VALUES(?1,?2,?3,?4,?5,?6)",
+    [
+      base_codec::json_str(turn),
+      base_codec::json_str(key),
+      base_codec::json_str(kind),
+      base_codec::json_str(profile),
+      sql_db::int64_to_json(tid),
+      sql_db::int64_to_json(started_at),
+    ],
+  )
+  debug_assert(res.is_ok(), "seed turn " + turn)
+}
+
+test "R2 top-level: actor_handle_ended_with 402 15s->30s->failover, auth recheck+tried cap+accountKey spent, Codex modelWhy" {
+  let dir = station_sys::tmpdir() + "/r2-ended-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/homes/cx1"), "mkdir cx1")
+  debug_assert(station_sys::mkdir_p(dir + "/homes/cx1_sib"), "mkdir cx1_sib")
+  let auth_json = "{\"tokens\":{\"account_id\":\"shared-codex-acct\",\"id_token\":\"eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1LXNoYXJlZCJ9.sig\"}}"
+  debug_assert(station_sys::write_file_atomic(dir + "/homes/cx1/auth.json", auth_json.to_bytes(), 384), "write cx1 auth")
+  debug_assert(station_sys::write_file_atomic(dir + "/homes/cx1_sib/auth.json", auth_json.to_bytes(), 384), "write cx1_sib auth")
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"api1\",\"name\":\"API 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"anthropic-api\"},\"home\":\"homes/api1\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"sub1\",\"name\":\"Sub 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/sub1\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc1\",\"name\":\"CC 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc1\",\"models\":[\"sonnet\"]}," +
+  "{\"id\":\"cc1_sib\",\"name\":\"CC 1 Sib\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc1_sib\",\"models\":[\"sonnet\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"CC 2\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc2\",\"models\":[\"sonnet\"]}," +
+  "{\"id\":\"cx1\",\"name\":\"CX 1\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cx1\",\"models\":[\"gpt-6.2-astra\"]}," +
+  "{\"id\":\"cx1_sib\",\"name\":\"CX 1 Sib\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cx1_sib\",\"models\":[\"gpt-6.2-astra\"]}," +
+  "{\"id\":\"ag1\",\"name\":\"AG 1\",\"runtime\":\"agy\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/ag1\",\"models\":[\"gemini-4-argon\"]}," +
+  "{\"id\":\"ag2\",\"name\":\"AG 2\",\"runtime\":\"agy\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/ag2\",\"models\":[\"gemini-4-argon\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config.json")
+
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let ev_big_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(256)
+  let ev_big = match ev_big_res { Ok(m) => m; Err(e) => panic(e) }
+  let owner = TurnOwner::{ ..wt_test_owner(dir), events: ev_big }
+  let engine = r2_test_engine(dir, owner.events)
+  let door = nac_door(dir)
+  wire_failover_profile_hooks(db, owner, door)
+
+  let now : Int64 = 1_800_000_000_000L
+  let mono : Int64 = 50_000L
+  let ok_chk = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"models\":[]}"
+  let ok_q = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"windows\":[{\"label\":\"5h\",\"usedPercent\":10,\"resetsAt\":1800003600000,\"minutes\":300}]}"
+  fo_set_status(db, "api1", ok_chk, ok_q)
+  fo_set_status(db, "sub1", ok_chk, ok_q)
+  fo_set_status(db, "cc1", "{\"state\":\"ok\",\"account\":\"acct-shared-cc\",\"checkedAt\":1800000000000,\"models\":[]}", ok_q)
+  fo_set_status(db, "cc1_sib", "{\"state\":\"ok\",\"account\":\"acct-shared-cc\",\"checkedAt\":1800000000000,\"models\":[]}", ok_q)
+  fo_set_status(db, "cc2", "{\"state\":\"ok\",\"account\":\"acct-cc2\",\"checkedAt\":1800000000000,\"models\":[]}", ok_q)
+  fo_set_status(db, "cx1", ok_chk, ok_q)
+  fo_set_status(db, "cx1_sib", ok_chk, ok_q)
+  fo_set_status(db, "ag1", ok_chk, ok_q)
+  fo_set_status(db, "ag2", ok_chk, ok_q)
+
+  let started_on : Array[String] = []
+  let on_start = Some(fn(row : Map[String, base_codec::Json], _t : String, _p : String, _tr : Array[String]) -> Result[Unit, String] {
+    started_on.push(text_column(row, "profile"))
+    Ok(())
+  })
+
+  // --- 1) 402 CreditGraceRetry through actor_handle_ended_with: 15s -> 30s -> failover ---
+  fo_seed_session(db, "s-402", "claude", "api1", 0, "NULL", "opus")
+  r2_seed_turn(db, "s-402", "t402-1", "api1", "message", now)
+  owner.active.set("s-402", r2_make_run("api1", "t402-1", ["api1"]))
+  let handled1 = actor_handle_ended_with(None, None, engine, db, owner, "s-402", "t402-1", Some("402 Insufficient credits"), dir, now, mono, on_start=on_start)
+  debug_assert(handled1, "strike 1 handled as timed grace retry")
+  debug_assert(fo_session_profile(db, "s-402") == "api1", "strike 1 stays on api1")
+  let w1 = match owner.waiting.get("s-402") { Some(wt) => wt; None => panic("strike 1 must arm owner.waiting") }
+  debug_assert(w1.seconds == 15L && w1.due_mono_ms == mono + 15_000L, "strike 1 arms 15s wait")
+  let t1_row = ma_row(db, "SELECT outcome,declared,wait_seconds,detail FROM turns WHERE id='t402-1'")
+  debug_assert(text_column(t1_row, "outcome") == "failed" && text_column(t1_row, "declared") == "waiting" && text_column(t1_row, "detail") == "overloaded:credit_grace", "strike 1 persisted as retrying wait")
+
+  // Strike 2 (+15s) -> 30s wait on api1
+  r2_seed_turn(db, "s-402", "t402-2", "api1", "resume", now + 15_000L)
+  owner.active.set("s-402", r2_make_run("api1", "t402-2", ["api1"]))
+  let handled2 = actor_handle_ended_with(None, None, engine, db, owner, "s-402", "t402-2", Some("402 Insufficient credits"), dir, now + 15_000L, mono + 15_000L, on_start=on_start)
+  debug_assert(handled2, "strike 2 handled as timed grace retry")
+  debug_assert(fo_session_profile(db, "s-402") == "api1", "strike 2 stays on api1")
+  let w2 = match owner.waiting.get("s-402") { Some(wt) => wt; None => panic("strike 2 must arm owner.waiting") }
+  debug_assert(w2.seconds == 30L && w2.due_mono_ms == mono + 45_000L, "strike 2 arms 30s wait")
+
+  // Strike 3 (+45s) -> fails over api1 -> sub1 and starts runner on sub1
+  started_on.clear()
+  r2_seed_turn(db, "s-402", "t402-3", "api1", "resume", now + 45_000L)
+  owner.active.set("s-402", r2_make_run("api1", "t402-3", ["api1"]))
+  let handled3 = actor_handle_ended_with(None, None, engine, db, owner, "s-402", "t402-3", Some("402 Insufficient credits"), dir, now + 45_000L, mono + 45_000L, on_start=on_start)
+  debug_assert(handled3, "strike 3 fails over")
+  debug_assert(fo_session_profile(db, "s-402") == "sub1", "strike 3 switches to sub1, got " + fo_session_profile(db, "s-402"))
+  debug_assert(started_on.length() == 1 && started_on[0] == "sub1", "strike 3 restarts runner on sub1")
+
+  // --- 2) Auth recheck hook + run.tried bounded rotation + shared account_key spent cooldown ---
+  // Mark cc1 spent via spend_profile_plan -> cc1_sib (same account_key acct-shared-cc) is ALSO treated as spent!
+  fo_seed_session(db, "s-sib", "claude", "cc1", 0, "NULL", "sonnet")
+  match spend_profile_plan(None, db, owner, "s-sib", "cc1", "rate limit exceeded", now) {
+    Switched(_, _, _, next_id) => debug_assert(next_id == "cc2", "shared account_key must skip cc1_sib and pick cc2, got " + next_id)
+    _ => panic("expected cc1 -> cc2 skipping cc1_sib")
+  }
+  owner.failover.reset_allowance(db, "cc1", account_key="acct-shared-cc")
+
+  // Two-account auth loop bounded by run.tried: cc1 -> cc2, then cc2 with tried=[cc1,cc2] stops (never ping-pongs back to cc1).
+  let before_tickets = door.tokens.tickets
+  fo_seed_session(db, "s-auth", "claude", "cc1", 0, "'[\"cc1\",\"cc2\"]'", "sonnet")
+  r2_seed_turn(db, "s-auth", "ta-1", "cc1", "message", now)
+  owner.active.set("s-auth", r2_make_run("cc1", "ta-1", ["cc1"]))
+  started_on.clear()
+  let auth1 = actor_handle_ended_with(None, None, engine, db, owner, "s-auth", "ta-1", Some("401 Unauthorized: token expired"), dir, now, mono, on_start=on_start)
+  debug_assert(auth1 && fo_session_profile(db, "s-auth") == "cc2", "auth1 switches cc1 -> cc2")
+  debug_assert(door.tokens.tickets > before_tickets, "production on_recheck_profile hook submitted CheckAny")
+  // Now cc2 also fails with 401 and tried already has [cc1, cc2] -> must NOT ping-pong back to cc1!
+  owner.active.set("s-auth", r2_make_run("cc2", "ta-1", ["cc1", "cc2"]))
+  let auth2 = actor_handle_ended_with(None, None, engine, db, owner, "s-auth", "ta-1", Some("401 Unauthorized: token expired"), dir, now, mono, on_start=on_start)
+  debug_assert(!auth2 && fo_session_profile(db, "s-auth") == "cc2", "run.tried prevents infinite ping-pong back to cc1")
+
+  // --- 3) Codex driver -> actor_handle_ended_with -> finish_with: preserves raw provider reason in station.notice.modelWhy ---
+  let before_cx_tickets = door.tokens.tickets
+  fo_seed_session(db, "s-cx", "codex", "cx1", 0, "NULL", "gpt-6.2-astra")
+  r2_seed_turn(db, "s-cx", "tcx-1", "cx1", "message", now)
+  owner.active.set("s-cx", r2_make_run("cx1", "tcx-1", ["cx1"]))
+  let cx_inbox_res : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let cx_inbox = match cx_inbox_res { Ok(m) => m; Err(e) => panic(e) }
+  let cx_state = CodexState::{
+    profile: "cx1",
+    sessions: owner.box,
+    pending: Map::new(),
+    turns: Map::new(),
+    loaded: Map::new(),
+    refused: Map::new(),
+    next_id: 2,
+    ready: true,
+  }
+  let cx_input = RunnerInput::{
+    compact: false, data: dir, profile_home: dir + "/homes/cx1", mcp_url: "http://127.0.0.1:0/mcp",
+    credential: "tok", model: "gpt-6.2-astra", effort: "", instructions: "", skills_dir: None, resume: "",
+    sessions: owner.box, inbox: cx_inbox, events: owner.events, key: "s-cx", turn: "tcx-1",
+    stop: host_runtime::CancelToken::new(),
+  }
+  cx_state.turns.set("s-cx", ThreadTurn::{
+    request: CodexTurn::{ input: cx_input, options: "{}", prompt: "hello", stop: host_runtime::CancelToken::new() },
+    turn_id: "ct-1", cancel_at: 0L, interrupt_sent: false, thread_id: "thr-1", restarting: false, fresh: false,
+  })
+  let raw_provider_msg = "The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account."
+  let cx_params = match base_codec::json_parse("{\"threadId\":\"thr-1\",\"turn\":{\"id\":\"ct-1\",\"status\":\"failed\",\"error\":{\"message\":\"" + raw_provider_msg + "\",\"codexErrorInfo\":\"badRequest\"}}}") {
+    Ok(j) => j
+    Err(e) => panic(e)
+  }
+  codex_turn_completed(cx_state, cx_params)
+  let (driver_why, driver_kind) = match owner.box.receive() {
+    Some(Request::Ended(k, t, why, kind)) if k == "s-cx" && t == "tcx-1" => (why, kind)
+    _ => panic("codex_turn_completed must emit Request::Ended")
+  }
+  let cx_handled = actor_handle_ended_with(None, None, engine, db, owner, "s-cx", "tcx-1", driver_why, dir, now, mono, on_start=on_start, fail_kind=driver_kind)
+  debug_assert(!cx_handled, "cx1_sib shares auth.json account_id so no fallback remains")
+  debug_assert(door.tokens.tickets > before_cx_tickets, "production on_refresh_models hook submitted CheckAny")
+  let cx_notice_row = ma_row(db, "SELECT text, notice FROM entries WHERE thread=(SELECT id FROM threads WHERE home='s-cx' LIMIT 1) ORDER BY n DESC LIMIT 1")
+  let cx_notice_json = text_column(cx_notice_row, "notice")
+  debug_assert(cx_notice_json.contains("station.notice.modelWhy") && cx_notice_json.contains(raw_provider_msg), "Codex driver delivery preserves raw provider reason in station.notice.modelWhy: " + cx_notice_json)
+  debug_assert(!cx_notice_json.contains("\"station.notice.auth\""), "model_unsupported never posts station.notice.auth")
+
+  engine.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R2 top-level: deliver_pending_with + preturn_prepare_turn fails over exhausted unpinned profile before turn start" {
+  let dir = station_sys::tmpdir() + "/r2-deliver-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"cc1\",\"name\":\"CC 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc1\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"CC 2\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc2\",\"models\":[\"opus\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config.json")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let now : Int64 = 1_800_000_000_000L
+  let ok_chk = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"models\":[]}"
+  let full_q = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"windows\":[{\"label\":\"5h\",\"usedPercent\":100,\"resetsAt\":1800003600000,\"minutes\":300}]}"
+  let ok_q = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"windows\":[{\"label\":\"5h\",\"usedPercent\":5,\"resetsAt\":1800003600000,\"minutes\":300}]}"
+  fo_set_status(db, "cc1", ok_chk, full_q)
+  fo_set_status(db, "cc2", ok_chk, ok_q)
+  fo_seed_session(db, "s-del", "claude", "cc1", 0, "NULL", "opus")
+  let tid = match db.first("SELECT id FROM threads WHERE home='s-del' LIMIT 1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 1L }
+    _ => 1L
+  }
+  let msg_n = match db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s-del','ember',1)", [sql_db::int64_to_json(tid)])?
+    let (n, _) = station_store::insert_message_in_tx(t, station_store::NewMessage::{
+      thread: tid, ts: None, author_kind: "person", author: "u1", agent_identity: None,
+      text: Some("hi"), attachments: None, quotes: None, declared: None, client: None,
+      card: None, options: None, proposal: None, at: 1000L,
+    })?
+    let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,?2,'s-del',NULL)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(n)])?
+    Ok(n)
+  }) { Ok(n) => n; Err(e) => panic("seed pending delivery: " + e.message) }
+  debug_assert(msg_n > 0L, "seeded entry")
+  let started_prof : Array[String] = []
+  let res = deliver_pending_with(
+    db,
+    owner,
+    None,
+    fn(_p, _st, _bx) {},
+    fn(_k) { true },
+    fn(_r) { None },
+    fn(row, key, rt_in, prof_in, pinned) { preturn_prepare_turn(None, db, owner, row, key, rt_in, prof_in, pinned, now) },
+    fn(_tids) {},
+    fn(_b, row, _k, _ka, _th, _pr, _pe, _nw) {
+      started_prof.push(text_column(row, "profile"))
+      Ok(true)
+    }, now)
+  debug_assert(res.is_ok(), "deliver_pending_with succeeds")
+  debug_assert(started_prof.length() == 1 && started_prof[0] == "cc2", "deliver_pending must failover cc1 -> cc2 before turn start, len=" + started_prof.length().to_string() + " db_prof=" + fo_session_profile(db, "s-del"))
+  debug_assert(fo_session_profile(db, "s-del") == "cc2", "sessions.profile updated to cc2")
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R2 top-level: ProfileDoor::apply_quota_reset_done keeps spent on 409/502 and clears on 200" {
+  let dir = station_sys::tmpdir() + "/r2-qreset-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let door = nac_door(dir)
+  let now : Int64 = 1_800_000_000_000L
+  fo_set_status(db, "cc1", "{\"state\":\"ok\",\"account\":\"acct-r\",\"checkedAt\":1800000000000,\"models\":[]}", "{}")
+  owner.failover.mark_spent("acct-r", false, now)
+  debug_assert(candidate_health_at(db, "cc1", Some(owner), now).spent, "cc1 initially spent")
+
+  let _ = door.apply_quota_reset_done(None, db, owner, 0L, "cc1", "k1", 409, "{\"error\":\"conflict\"}", "", false)
+  debug_assert(candidate_health_at(db, "cc1", Some(owner), now).spent, "409 refusal must keep spent")
+
+  let _ = door.apply_quota_reset_done(None, db, owner, 0L, "cc1", "k1", 502, "{\"error\":\"bad gateway\"}", "", false)
+  debug_assert(candidate_health_at(db, "cc1", Some(owner), now).spent, "502 failure must keep spent")
+
+  // R3 Counterexample 1: alreadyRedeemed + 100% exhausted returns HTTP 200 with notify_share=false -> must KEEP spent!
+  let words = failover_words(None, dir)
+  let full_q_json = match base_codec::json_parse("{\"state\":\"ok\",\"windows\":[{\"label\":\"5h\",\"usedPercent\":100}]}") { Ok(j) => j; Err(e) => panic(e) }
+  let (st_ar, body_ar, notify_ar) = map_reset_outcome("alreadyRedeemed", full_q_json, words)
+  debug_assert(st_ar == 200 && !notify_ar, "alreadyRedeemed + 100% maps to 200 with notify=false")
+  let _ = door.apply_quota_reset_done(None, db, owner, 0L, "cc1", "k1", st_ar, body_ar, "", notify_ar)
+  debug_assert(candidate_health_at(db, "cc1", Some(owner), now).spent, "alreadyRedeemed + 100% (notify=false) must keep spent")
+
+  // Actual reset (notify_share=true) clears spent.
+  let (st_ok, body_ok, notify_ok) = map_reset_outcome("reset", full_q_json, words)
+  debug_assert(st_ok == 200 && notify_ok, "reset maps to 200 with notify=true")
+  let _ = door.apply_quota_reset_done(None, db, owner, 0L, "cc1", "k1", st_ok, body_ok, "", notify_ok)
+  debug_assert(!candidate_health_at(db, "cc1", Some(owner), now).spent, "confirmed reset (notify=true) must clear spent")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R2 top-level: resolve_due_refill honors spent, enabled:false, and ws=NULL home workspace filtering" {
+  let dir = station_sys::tmpdir() + "/r2-refill-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg_str = "{\"profiles\":[" +
+  "{\"id\":\"cc1\",\"name\":\"CC 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc1\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"CC 2\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc2\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc3\",\"name\":\"CC 3\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc3\",\"models\":[\"opus\"],\"withheld\":[\"ws-home\"]}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(v) => v; Err(e) => panic(e) }
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let now : Int64 = 1_800_000_000_000L
+  let mono : Int64 = 100_000L
+  let reset_at = now + 3_600_000L
+  let ok_chk = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"models\":[]}"
+  let full_q = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"windows\":[{\"label\":\"5h\",\"usedPercent\":100,\"resetsAt\":" + reset_at.to_string() + ",\"minutes\":300}]}"
+  let ok_q = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"windows\":[{\"label\":\"5h\",\"usedPercent\":10,\"resetsAt\":" + reset_at.to_string() + ",\"minutes\":300}]}"
+  fo_set_status(db, "cc1", ok_chk, full_q)
+  fo_set_status(db, "cc2", ok_chk, ok_q)
+  fo_set_status(db, "cc3", ok_chk, ok_q)
+  fo_seed_session(db, "s-ref", "claude", "cc1", 0, "NULL", "opus")
+  debug_assert(db.run("UPDATE sessions SET ws=NULL WHERE key='s-ref'", []).is_ok(), "set legacy ws=NULL")
+  let srow = ma_row(db, "SELECT * FROM sessions WHERE key='s-ref'")
+  let last : Map[String, base_codec::Json] = Map::new()
+  last.set("ended_at", sql_db::int64_to_json(now - 60_000L))
+
+  // When cc2 is exhausted AND cc3 is withheld from ws-home (disallowed for ws=NULL with home=ws-home),
+  // resolve_due_refill must NOT resume immediately (returns None and re-arms waiting timer to reset_at).
+  fo_set_status(db, "cc2", ok_chk, full_q)
+  let r_blocked = resolve_due_refill(db, cfg, owner, "s-ref", srow, last, now, mono, home=Some("ws-home"))
+  debug_assert(r_blocked.is_none(), "resolve_due_refill must defer when cc2 is exhausted and cc3 is withheld from home ws")
+  debug_assert(owner.waiting.contains("s-ref"), "resolve_due_refill re-armed waiting timer")
+
+  // Once cc2 regains quota headroom, resolve_due_refill resumes immediately.
+  fo_set_status(db, "cc2", ok_chk, ok_q)
+  let r_ok = resolve_due_refill(db, cfg, owner, "s-ref", srow, last, now, mono, home=Some("ws-home"))
+  debug_assert(r_ok == Some(("resume", station_drivers::GO_ON_AFTER_SPENT)), "resolve_due_refill resumes when healthy fallback is eligible")
+
+  // R3 Counterexample 4: if the only profile with headroom (cc2) is disabled (`enabled: false`) while cc3 is withheld,
+  // resolve_due_refill MUST keep waiting (never resurrect disabled profile via default fallback).
+  let cfg_disabled_str = "{\"profiles\":[" +
+  "{\"id\":\"cc1\",\"name\":\"CC 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc1\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"cc2\",\"name\":\"CC 2\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc2\",\"models\":[\"opus\"],\"enabled\":false}," +
+  "{\"id\":\"cc3\",\"name\":\"CC 3\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc3\",\"models\":[\"opus\"],\"withheld\":[\"ws-home\"]}" +
+  "]}"
+  let cfg_disabled = match base_codec::json_parse(cfg_disabled_str) { Ok(v) => v; Err(e) => panic(e) }
+  let r_dis = resolve_due_refill(db, cfg_disabled, owner, "s-ref", srow, last, now, mono, home=Some("ws-home"))
+  debug_assert(r_dis.is_none(), "resolve_due_refill must defer when only headroom profile cc2 is disabled")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R2 top-level: overage notice dedupes per (session, account, window) across two sessions, account switch, and restart" {
+  let dir = station_sys::tmpdir() + "/r2-overage-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let now : Int64 = 1_800_000_000_000L
+  let reset_at = now + 3_600_000L
+  let over_q = station_drivers::parse_stored_profile_quota(
+    "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"windows\":[{\"label\":\"5h\",\"usedPercent\":100,\"resetsAt\":" + reset_at.to_string() + ",\"minutes\":300}],\"credits\":{\"hasCredits\":true,\"unlimited\":false,\"balance\":\"42.5\"}}",
+  )
+  fo_seed_session(db, "s-ov-1", "codex", "cx-over", 0, "NULL", "gpt-6.2-astra")
+  fo_seed_session(db, "s-ov-2", "codex", "cx-over", 0, "NULL", "gpt-6.2-astra")
+
+  // Both sessions sharing cx-over get 1 notice each.
+  debug_assert(maybe_post_overage_notice(None, db, owner, "s-ov-1", "cx-over", "over1@example.com", over_q, now, account_key="acc-over-1"), "s-ov-1 gets notice")
+  debug_assert(maybe_post_overage_notice(None, db, owner, "s-ov-2", "cx-over", "over1@example.com", over_q, now, account_key="acc-over-1"), "s-ov-2 also gets notice")
+  debug_assert(!maybe_post_overage_notice(None, db, owner, "s-ov-1", "cx-over", "over1@example.com", over_q, now + 1000L, account_key="acc-over-1"), "s-ov-1 dedupes same window")
+
+  // Switching s-ov-1 to a different overage account with the EXACT SAME display name posts the second notice (R3 Counterexample 2).
+  debug_assert(maybe_post_overage_notice(None, db, owner, "s-ov-1", "cx-over-2", "over1@example.com", over_q, now + 2000L, account_key="acc-over-2"), "same display name but distinct account_key must post second notice")
+
+  // Restart (fresh TurnOwner over same DB) dedupes both accounts on s-ov-1 and s-ov-2 via SQLite `entries.profile`.
+  let owner2 = wt_test_owner(dir)
+  debug_assert(!maybe_post_overage_notice(None, db, owner2, "s-ov-1", "cx-over", "over1@example.com", over_q, now + 3000L, account_key="acc-over-1"), "restart dedupes s-ov-1 acc-over-1")
+  debug_assert(!maybe_post_overage_notice(None, db, owner2, "s-ov-1", "cx-over-2", "over1@example.com", over_q, now + 3000L, account_key="acc-over-2"), "restart dedupes s-ov-1 acc-over-2")
+  debug_assert(!maybe_post_overage_notice(None, db, owner2, "s-ov-2", "cx-over", "over1@example.com", over_q, now + 3000L, account_key="acc-over-1"), "restart dedupes s-ov-2 acc-over-1")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R4 P1 #1: stop_session_at takes precedence over late 402 credit grace retry in actor_handle_ended_with" {
+  let dir = station_sys::tmpdir() + "/r4-stop-402-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"api1\",\"name\":\"API 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"anthropic-api\"},\"home\":\"homes/api1\",\"models\":[\"opus\"]}," +
+  "{\"id\":\"sub1\",\"name\":\"Sub 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/sub1\",\"models\":[\"opus\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config.json")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let ev_big_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+  let ev_big = match ev_big_res { Ok(m) => m; Err(e) => panic(e) }
+  let owner = TurnOwner::{ ..wt_test_owner(dir), events: ev_big }
+  let engine = r2_test_engine(dir, owner.events)
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let now : Int64 = 1_800_000_000_000L
+  let mono : Int64 = 50_000L
+  fo_seed_session(db, "s-stop-402", "claude", "api1", 0, "NULL", "opus")
+  r2_seed_turn(db, "s-stop-402", "ts-402", "api1", "message", now)
+  owner.active.set("s-stop-402", r2_make_run("api1", "ts-402", ["api1"]))
+
+  // User explicitly stops the active turn.
+  debug_assert(stop_session_at(db, owner, "s-stop-402", jobs, now, fn() { Ok(()) }).is_ok(), "stop_session_at succeeds")
+  debug_assert(owner.stopping.get("s-stop-402") == Some("ts-402"), "stopping marker recorded")
+
+  // Late 402 arrives for the same stopped turn -> must follow stopping path, NEVER arm 15s waiting timer or failover.
+  let mut stopped_called = false
+  let handled = actor_handle_ended_with(
+    None, None, engine, db, owner, "s-stop-402", "ts-402", Some("402 Insufficient credits"), dir, now, mono,
+    on_stopping=fn(_r) { stopped_called = true },
+  )
+  debug_assert(!handled, "stopped turn must not be handled as failover/retry")
+  debug_assert(stopped_called, "on_stopping callback must run")
+  debug_assert(!owner.waiting.contains("s-stop-402"), "stopped turn must NOT arm waiting timer")
+  debug_assert(fo_session_profile(db, "s-stop-402") == "api1", "stopped turn must NOT switch profile")
+
+  engine.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R7 P1 #1: fire_due_waiting defers borrowed Claude without cached lease by 500ms instead of starting runner" {
+  let dir = station_sys::tmpdir() + "/r7-wait-lease-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let owner = wt_test_owner(dir)
+  let mono : Int64 = 100_000L
+
+  // Borrowed Claude without cached lease -> borrow_waiting=true re-arms at now_mono_ms + 500L without starting runner.
+  debug_assert(defer_due_waiting_if_blocked(owner, "s-bor-claude", 15L, mono, true), "borrowed waiting must defer")
+  match owner.waiting.get("s-bor-claude") {
+    Some(t) => debug_assert(t.due_mono_ms == mono + 500L && t.seconds == 15L, "re-arms 500ms preserving secs")
+    None => panic("waiting timer must be re-armed")
+  }
+
+  // Once lease is ready (borrow_waiting=false) and not CMFT-settling -> proceeds without deferring.
+  let _ = owner.waiting.remove("s-bor-claude")
+  debug_assert(!defer_due_waiting_if_blocked(owner, "s-bor-claude", 15L, mono + 500L, false), "ready lease proceeds")
+  debug_assert(!owner.waiting.contains("s-bor-claude"), "must not re-arm when ready")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R7 P1 #2: auth failure instant failover refuses direct start_runner onto borrowed Codex requiring remote slot claim" {
+  let dir = station_sys::tmpdir() + "/r7-auth-bor-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"own-codex\",\"name\":\"Own Codex\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/own\",\"models\":[\"gpt-6.2-astra\"]}," +
+  "{\"id\":\"bor-codex\",\"name\":\"Borrowed Codex\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/bor\",\"models\":[\"gpt-6.2-astra\"],\"share\":{\"borrowed\":true,\"host\":\"host-1\",\"workspaces\":[\"W1\"]}}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config.json")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let ev_big_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+  let ev_big = match ev_big_res { Ok(m) => m; Err(e) => panic(e) }
+  let owner = TurnOwner::{ ..wt_test_owner(dir), events: ev_big }
+  let engine = r2_test_engine(dir, owner.events)
+  let now : Int64 = 1_800_000_000_000L
+  let mono : Int64 = 100_000L
+
+  fo_seed_session(db, "s-auth-bor", "codex", "own-codex", 0, "NULL", "gpt-6.2-astra")
+  let _ = db.run("UPDATE sessions SET ws='W1' WHERE key='s-auth-bor'", [])
+  r2_seed_turn(db, "s-auth-bor", "ta-1", "own-codex", "input", now)
+  let run = r2_make_run("own-codex", "ta-1", ["own-codex"])
+  let mut starts = 0
+  let handled = handle_turn_ended_failover_with(
+    None, None, engine, db, owner, "s-auth-bor", run,
+    "401 unauthorized: token expired", now, mono,
+    on_start=Some(fn(_row, _t, _p, _tr) { starts += 1; Ok(()) }),
+  )
+  debug_assert(!handled, "borrowed Codex failover must hand off to normal delivery instead of instant start")
+  debug_assert(starts == 0, "must NOT bypass waits_slot via instant start_runner, got starts=" + starts.to_string())
+  debug_assert(fo_session_profile(db, "s-auth-bor") == "bor-codex", "session profile switches to bor-codex for next delivery")
+
+  engine.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R9 E2E regression: non-strict select_profile allows explicit profile after model_unsupported while preferring healthy and strict rejects" {
+  let dir = station_sys::tmpdir() + "/r9-nonstrict-unsup-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg_str = "{\"profiles\":[" +
+  "{\"id\":\"pa\",\"name\":\"PA\",\"runtime\":\"agy\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/pa\",\"models\":[\"gemini-4-neon\"]}," +
+  "{\"id\":\"pa-backup\",\"name\":\"PA Backup\",\"runtime\":\"agy\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/pa2\",\"models\":[\"gemini-4-neon\"]}" +
+  "]}"
+  let cfg = match base_codec::json_parse(cfg_str) { Ok(v) => v; Err(e) => panic(e) }
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let now : Int64 = 1_800_000_000_000L
+
+  owner.failover.mark_model_unsupported("pa", "gemini-4-neon", now)
+
+  // 1) Explicit profile open (allow_unhealthy_fallback=true, listed=["pa"]) must NOT fail with "no profile to run on".
+  match select_profile_with_config(None, db, owner, cfg, None, now, "agy", Some("gemini-4-neon"), None, ["pa"], [], false, allow_unhealthy_fallback=true) {
+    Ok(p) => debug_assert(p.id == "pa", "explicit non-strict open returns pa, got " + p.id)
+    Err(e) => panic("explicit non-strict open must succeed after model_unsupported: " + e)
+  }
+
+  // 2) Pool open (allow_unhealthy_fallback=true, listed=["pa", "pa-backup"]) still ranks healthy pa-backup ahead of unsupported pa.
+  match select_profile_with_config(None, db, owner, cfg, None, now, "agy", Some("gemini-4-neon"), None, ["pa", "pa-backup"], [], false, allow_unhealthy_fallback=true) {
+    Ok(p) => debug_assert(p.id == "pa-backup", "non-strict pool prefers healthy pa-backup, got " + p.id)
+    Err(e) => panic("non-strict pool open failed: " + e)
+  }
+
+  // 3) Default failover (allow_unhealthy_fallback=false, even with strict=false) still excludes model_unsupported pa.
+  debug_assert(
+    select_profile_with_config(None, db, owner, cfg, None, now, "agy", Some("gemini-4-neon"), None, ["pa"], [], false).is_err(),
+    "failover must exclude model_unsupported pa even when strict=false",
+  )
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R10 regression: switch_unsupported_plan on unlisted custom model never switches to sibling sharing cooled-down account_key" {
+  let dir = station_sys::tmpdir() + "/r10-custom-unsup-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let cfg_str = "{\"profiles\":[" +
+  "{\"id\":\"a\",\"name\":\"Codex A\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/a\",\"models\":[\"gpt-5.4\"]}," +
+  "{\"id\":\"b\",\"name\":\"Codex B\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/b\",\"models\":[\"gpt-5.4\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg_str.to_bytes(), 384), "write config.json")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let now : Int64 = 1_800_000_000_000L
+
+  // Both profiles share the same account_key (`acct-shared`) and only list `gpt-5.4`.
+  let chk = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"account\":\"acct-shared\",\"models\":[\"gpt-5.4\"]}"
+  let ok_q = "{\"state\":\"ok\",\"checkedAt\":1800000000000,\"windows\":[{\"label\":\"5h\",\"usedPercent\":10,\"resetsAt\":1800003600000,\"minutes\":300}]}"
+  fo_set_status(db, "a", chk, ok_q)
+  fo_set_status(db, "b", chk, ok_q)
+  fo_seed_session(db, "s-custom", "codex", "a", 0, "NULL", "gpt-custom-preview")
+
+  // Unlisted custom model triggers switch_unsupported_plan with strict=false; sibling `b` shares `acct-shared`
+  // which just rejected `gpt-custom-preview`, so switch_unsupported_plan MUST return None and keep profile on `a`.
+  let switched = switch_unsupported_plan(None, db, owner, "s-custom", "a", [], now)
+  debug_assert(switched.is_none(), "switch_unsupported_plan must NOT switch to sibling sharing rejected account_key")
+  debug_assert(fo_session_profile(db, "s-custom") == "a", "session must stay on profile a")
+
+  // When model is omitted (None / ""), select_profile_with_config checks each profile's default model (`prof.model`)
+  // against is_model_unsupported and picks healthy `d` over unsupported `c`.
+  let cfg_def_str = "{\"profiles\":[" +
+  "{\"id\":\"c\",\"name\":\"Codex C\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/c\",\"model\":\"gpt-5.4\",\"models\":[\"gpt-5.4\"]}," +
+  "{\"id\":\"d\",\"name\":\"Codex D\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/d\",\"model\":\"gpt-5.4\",\"models\":[\"gpt-5.4\"]}" +
+  "]}"
+  let cfg_def = match base_codec::json_parse(cfg_def_str) { Ok(v) => v; Err(e) => panic(e) }
+  owner.failover.mark_model_unsupported("c", "gpt-5.4", now)
+  match select_profile_with_config(None, db, owner, cfg_def, None, now, "codex", None, None, ["c", "d"], [], false, allow_unhealthy_fallback=true) {
+    Ok(p) => debug_assert(p.id == "d", "omitted model checks profile default model and picks healthy d, got " + p.id)
+    Err(e) => panic("omitted model open failed: " + e)
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "reviewer R10 shared account different profile defaults" {
+  let dir = fo_temp("r10-shared-default-a")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let owner = wt_test_owner(dir)
+  let raw = "{\"profiles\":[{\"id\":\"a\",\"runtime\":\"codex\",\"home\":\"homes/a\",\"model\":\"m1\",\"models\":[\"m1\"]},{\"id\":\"b\",\"runtime\":\"codex\",\"home\":\"homes/b\",\"model\":\"m2\",\"models\":[\"m2\"]}]}"
+  let cfg = match base_codec::json_parse(raw) { Ok(c) => c; Err(e) => panic(e) }
+  let chk = "{\"state\":\"ok\",\"account\":\"shared\",\"checkedAt\":100}"
+  fo_set_status(store.db, "a", chk, "{}")
+  fo_set_status(store.db, "b", chk, "{}")
+  owner.failover.mark_model_unsupported("shared", "m1", 1000000L)
+  let got = match select_profile_with_config(None, store.db, owner, cfg, None, 1000000L, "codex", None, None, [], [], false, allow_unhealthy_fallback=true) { Ok(p) => p.id; Err(e) => e }
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(got == "b", "default m1 rejected for shared account, m2 eligible: expected b, got " + got)
+}
+
+test "reviewer R10 default model failover records failed model" {
+  let dir = fo_temp("r10-shared-default-b")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let owner = wt_test_owner(dir)
+  let raw = "{\"profiles\":[{\"id\":\"a\",\"runtime\":\"codex\",\"home\":\"homes/a\",\"model\":\"m1\",\"models\":[\"m1\"]},{\"id\":\"b\",\"runtime\":\"codex\",\"home\":\"homes/b\",\"model\":\"m1\",\"models\":[\"m1\"]}]}"
+  let chk = "{\"state\":\"ok\",\"account\":\"shared\",\"checkedAt\":100}"
+  fo_set_status(store.db, "a", chk, "{}")
+  fo_set_status(store.db, "b", chk, "{}")
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", raw.to_bytes(), 384), "write config")
+  fo_seed_session(store.db, "s", "codex", "a", 0, "NULL", "m1")
+  debug_assert(store.db.exec("UPDATE sessions SET model=NULL WHERE key='s'").is_ok(), "set default")
+  let res = switch_unsupported_plan(None, store.db, owner, "s", "a", [], 1000000L)
+  let got = fo_session_profile(store.db, "s")
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(res.is_none() && got == "a", "both profiles on same account use rejected default; stored profile=" + got)
+}
+
+test "R11 no named profile default" {
+  let dir = fo_temp("r11-no-named-default")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let owner = wt_test_owner(dir)
+  let raw = "{\"profiles\":[{\"id\":\"a\",\"runtime\":\"codex\",\"home\":\"homes/a\",\"models\":[\"m1\"]},{\"id\":\"b\",\"runtime\":\"codex\",\"home\":\"homes/b\",\"models\":[\"m1\"]}]}"
+  let chk = "{\"state\":\"ok\",\"account\":\"shared\",\"checkedAt\":100}"
+  fo_set_status(store.db, "a", chk, "{}")
+  fo_set_status(store.db, "b", chk, "{}")
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", raw.to_bytes(), 384), "write config")
+  fo_seed_session(store.db, "s", "codex", "a", 0, "NULL", "m1")
+  debug_assert(store.db.exec("UPDATE sessions SET model=NULL WHERE key='s'").is_ok(), "set default")
+  let res = switch_unsupported_plan(None, store.db, owner, "s", "a", [], 1000000L)
+  let got = fo_session_profile(store.db, "s")
+  // Named model `m1` on the same shared account remains unaffected by the unnamed default rejection.
+  let cfg = match base_codec::json_parse(raw) { Ok(c) => c; Err(e) => panic(e) }
+  let named_ok = select_profile_with_config(None, store.db, owner, cfg, None, 1000000L, "codex", Some("m1"), None, [], [], false)
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(res.is_none() && got == "a", "both profiles on same account use rejected default; stored profile=" + got)
+  debug_assert(named_ok.is_ok(), "named model m1 must remain eligible when unnamed runtime default was rejected")
+}
+
+test "review R12 unnamed model ttl and isolation" {
+  let f = FailoverState::new()
+  let now = 1000000L
+  let check = Some(station_drivers::ProfileCheck::{ state: "ok", detail: "", models: ["m2"], checked_at: now + 1L })
+  f.mark_model_unsupported("acc", "", now)
+  debug_assert(f.is_model_unsupported("acc", "", check, now + 1L), "unnamed survives a newer model list")
+  debug_assert(!f.is_model_unsupported("acc", "m2", check, now + 1L), "explicit model eligible")
+  debug_assert(!f.is_model_unsupported("other", "", check, now + 1L), "other account eligible")
+  debug_assert(f.is_model_unsupported("acc", "", check, now + MODEL_UNSUPPORTED_FOR_MS), "ttl boundary")
+  debug_assert(!f.is_model_unsupported("acc", "", check, now + MODEL_UNSUPPORTED_FOR_MS + 1L), "expired")
+}
+
+fn review_switched_prompt(error : String) -> Unit {
+  let dir = aas_temp_dir("r12-retry")
+  aas_write_config(dir, dir + "/cc", dir + "/cc2")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let engine = r2_test_engine(dir, owner.events)
+  let key = "chat:r12"
+  let old_id = "11111111-1111-4111-8111-111111111111"
+  aas_seed_session_and_thread(db, key, old_id)
+  r2_seed_turn(db, key, "old-turn", "cc", "message", 1000L)
+  let prompt = user_line("continue")
+  let r = r2_make_run("cc", "old-turn", ["cc"])
+  owner.active.set(key, Running::{ ..r, prompt: prompt })
+  let observed : Array[String] = []
+  let handled = actor_handle_ended_with(None, None, engine, db, owner, key, "old-turn", Some(error), dir, 2000L, 2000L, on_start=Some(fn(row, _, given, _) {
+    let (_, _, _, actual) = build_turn_prompt(db, owner, row, key, given, false)
+    observed.push(actual)
+    Ok(())
+  }))
+  let profile = fo_session_profile(db, key)
+  let saved = aas_first_row(db, "SELECT count(*) AS n FROM runtime_sessions WHERE session_key=?1 AND id=?2", [base_codec::json_str(key), base_codec::json_str(old_id)])
+  let count = int_column(saved, "n").to_string()
+  let final_prompt = if observed.length() == 1 { observed[0] } else { "<no restart>" }
+  engine.close()
+  store.close()
+  aas_rm(dir)
+  debug_assert(
+    handled &&
+    profile == "cc2" &&
+    count == "1" &&
+    final_prompt.contains("This is a new conversation") &&
+    final_prompt.contains("continue") &&
+    !final_prompt.contains("People cleared your context") &&
+    final_prompt.split("This is a new conversation").length() == 2,
+    "profile=" + profile + " saved_runtime_rows=" + count + " retry_prompt=" + final_prompt,
+  )
+}
+
+test "review R12 afresh during model failover" { review_switched_prompt("model_unsupported") }
+
+test "review R12 afresh during rate limit failover" { review_switched_prompt("rate_limit") }
+
+fn review_long_switch(error : String) -> Unit {
+  let dir = aas_temp_dir("r14-long-retry")
+  aas_write_config(dir, dir + "/cc", dir + "/cc2")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let engine = r2_test_engine(dir, owner.events)
+  let key = "chat:r14"
+  let old_id = "11111111-1111-4111-8111-111111111111"
+  aas_seed_session_and_thread(db, key, old_id)
+  for n in 1..<22 {
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','person','a','hi',0)", [base_codec::json_int(n)]).is_ok(), "seed")
+  }
+  r2_seed_turn(db, key, "old-turn", "cc", "message", 1000L)
+  let prompt = user_line("continue")
+  let r = r2_make_run("cc", "old-turn", ["cc"])
+  owner.active.set(key, Running::{ ..r, prompt: prompt })
+  let observed : Array[String] = []
+  let handled = actor_handle_ended_with(None, None, engine, db, owner, key, "old-turn", Some(error), dir, 2000L, 2000L, on_start=Some(fn(row, _, given, _) {
+    let (_, _, _, actual) = build_turn_prompt(db, owner, row, key, given, false)
+    observed.push(actual)
+    Ok(())
+  }))
+  let profile = fo_session_profile(db, key)
+  let saved = aas_first_row(db, "SELECT count(*) AS n FROM runtime_sessions WHERE session_key=?1 AND id=?2", [base_codec::json_str(key), base_codec::json_str(old_id)])
+  let count = int_column(saved, "n").to_string()
+  let final_prompt = if observed.length() == 1 { observed[0] } else { "<no restart>" }
+  engine.close()
+  store.close()
+  aas_rm(dir)
+  debug_assert(
+    handled &&
+    profile == "cc2" &&
+    count == "1" &&
+    final_prompt.contains("This is a new conversation") &&
+    final_prompt.contains("continue") &&
+    final_prompt.contains("This chat is long") &&
+    !final_prompt.contains("People cleared your context") &&
+    final_prompt.split("This is a new conversation").length() == 2,
+    "profile=" + profile + " saved_runtime_rows=" + count + " retry_prompt=" + final_prompt,
+  )
+}
+
+test "review R14 long chat during model failover" { review_long_switch("model_unsupported") }
+
+test "review R14 long chat during rate limit failover" { review_long_switch("rate_limit") }
+
+test "review R14 quoted wording after manual clear" {
+  let db = context_db()
+  let owner = wt_test_owner(scratch("r14-clear"))
+  let key = "chat:c1"
+  debug_assert(db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat:c1','r1',NULL,1,'claude')", []).is_ok(), "ran in one")
+  context_cleared(db, owner, key, false)
+  let row = aas_first_row(db, "SELECT * FROM sessions WHERE key='chat:c1'", [])
+  let (_, _, _, actual) = build_turn_prompt(db, owner, row, key, user_line("What does this log mean? This is a new conversation: your earlier one in this session is no longer used."), false)
+  db.close()
+  debug_assert(actual.contains("People cleared your context"), actual)
+}
+
+fn check_second_switch(has_second_id : Bool) -> Unit {
+  let dir = aas_temp_dir("r2-second-switch")
+  let profiles : Array[base_codec::Json] = []
+  for id in ["cc", "cc2", "cc3"] {
+    profiles.push(base_codec::json_obj([("id", base_codec::json_str(id)), ("name", base_codec::json_str(id)), ("runtime", base_codec::json_str("claude")), ("home", base_codec::json_str(dir + "/" + id)), ("models", base_codec::json_arr([base_codec::json_str("opus")]))]))
+  }
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr(profiles))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes()), "config")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let engine = r2_test_engine(dir, owner.events)
+  let key = "chat:second"
+  let turn = "t1"
+  aas_seed_session_and_thread(db, key, "11111111-1111-4111-8111-111111111111")
+  r2_seed_turn(db, key, turn, "cc", "message", 1000L)
+  let r = r2_make_run("cc", turn, ["cc"])
+  owner.active.set(key, Running::{ ..r, prompt: user_line("continue") })
+  let prompts : Array[String] = []
+  let launch = fn(row : Map[String, base_codec::Json], t : String, given : String, prior : Array[String]) -> Result[Unit, String] {
+    let (_, _, _, actual) = build_turn_prompt(db, owner, row, key, given, false)
+    let next = text_column(row, "profile")
+    prior.push(next)
+    let active = r2_make_run(next, t, prior)
+    // Mirrors start_runner (turns.pion): Running.prompt stores raw undecorated `given`.
+    owner.active.set(key, Running::{ ..active, prompt: given })
+    prompts.push(actual)
+    Ok(())
+  }
+  debug_assert(actor_handle_ended_with(None, None, engine, db, owner, key, turn, Some("model_unsupported"), dir, 2000L, 2000L, on_start=Some(launch)), "first retry")
+  debug_assert(acknowledge(db, owner, key, owner.active[key], 2010L).is_ok(), "Written")
+  if has_second_id {
+    debug_assert(db.run("UPDATE sessions SET runtime_session_id='22222222-2222-4222-8222-222222222222' WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "second ID")
+  }
+  debug_assert(actor_handle_ended_with(None, None, engine, db, owner, key, turn, Some("model_unsupported"), dir, 2050L, 2050L, on_start=Some(launch)), "second retry")
+  engine.close()
+  store.close()
+  aas_rm(dir)
+  debug_assert(prompts.length() == 2, "second retry missing")
+  let result = prompts[1]
+  debug_assert(result.contains("continue") && !result.contains("People cleared your context") && result.split("This is a new conversation").length() == 2, result)
+}
+
+test "review iteration two chained switches after new runtime ID" { check_second_switch(true) }
+
+test "review iteration two chained switches before new runtime ID" { check_second_switch(false) }
+
+test "Written and Read re-trigger deliver_pending for queued user steer messages" {
+  let dir = station_sys::tmpdir() + "/r2-steer-ack-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let key = "s-steer-ack"
+  fo_seed_session(db, key, "claude", "cc1", 0, "NULL", "opus")
+  let tid = match db.first("SELECT id FROM threads WHERE home=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 1L }
+    _ => 1L
+  }
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [sql_db::int64_to_json(tid), base_codec::json_str(key)]).is_ok(), "join thread")
+  let enqueue = fn(text : String, at : Int64) -> Int64 {
+    match db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+      let (n, _) = station_store::insert_message_in_tx(t, station_store::NewMessage::{
+        thread: tid, ts: None, author_kind: "person", author: "u1", agent_identity: None,
+        text: Some(text), attachments: None, quotes: None, declared: None, client: None,
+        card: None, options: None, proposal: None, at: at,
+      })?
+      let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,?2,?3,NULL)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(n), base_codec::json_str(key)])?
+      Ok(n)
+    }) { Ok(n) => n; Err(e) => panic("enqueue: " + e.message) }
+  }
+  let deliver_once = fn(at : Int64) -> Unit {
+    let res = deliver_pending_with(
+      db, owner, Some([key]),
+      fn(_p, _st, _bx) {}, fn(_k) { true }, fn(_r) { None },
+      fn(_r, _k, _rt, _p, _pin) { true }, fn(_tids) {},
+      fn(_b, _r, _k, _ka, _th, _pr, _pe, _nw) { panic("must steer active run, not start new turn") },
+      at,
+    )
+    debug_assert(res.is_ok(), "deliver_pending_with ok")
+  }
+
+  // 1) Initial turn is active with `pending` still unacknowledged (before `Request::Written`).
+  let n0 = enqueue("STEER_WAIT_TURN", 1000L)
+  let p0 = PendingInput::{
+    deliveries: [InputMark::{ thread: sql_db::int64_to_json(tid), n: sql_db::int64_to_json(n0), letter: false }],
+    notices_upto: 0L, choices: [], widgets: [], newest: "1000",
+  }
+  let base_run = r2_make_run("cc1", "t1", ["cc1"])
+  let run = Running::{ ..base_run, steerable: true, pending: Some(p0), unread: false }
+  owner.active.set(key, run)
+
+  // User sends steer #1 before `Request::Written` arrives: deliver_pending skips it while `pending` is set.
+  let _ = enqueue("steer-1", 1010L)
+  deliver_once(1010L)
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "steer-1 skipped while pending is Some")
+  // Wrong turn ID is ignored and does not trigger redelivery.
+  debug_assert(handle_turn_written(db, owner, key, "wrong-turn", 1015L) is Ok(false), "wrong turn ignored on Written")
+  debug_assert(run.pending.is_some(), "wrong turn leaves pending intact")
+
+  // `Request::Written` runs `handle_turn_written`: clears `pending`, commits n0, and signals redelivery for steer-1.
+  owner.failed_input.set(key, "1000")
+  owner.long_chat_pending.set(key, "t1")
+  let wake_written = match handle_turn_written(db, owner, key, "t1", 1020L) { Ok(b) => b; Err(e) => panic(e.message) }
+  debug_assert(!owner.notices.pending.contains(key), "steer-1 is a regular message, not an in-memory notice")
+  debug_assert(!owner.failed_input.contains(key) && !owner.long_chat_pending.contains(key), "Written clears failure/long-chat markers")
+  debug_assert(wake_written, "handle_turn_written must signal redelivery for queued user steer")
+  if wake_written { deliver_once(1020L) }
+  match run.input.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("steer-1"), "steer-1 delivered after Written: " + msg)
+    _ => debug_assert(false, "expected steer-1 in runner inbox after Written")
+  }
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "steer-1 delivered exactly once")
+  debug_assert(run.pending.is_some() && run.unread, "steer-1 sets pending and unread")
+
+  // 2) User sends steer #2 while `unread` is true: `Written` clears `pending` but must NOT wake while `unread` holds.
+  let _ = enqueue("steer-2", 1030L)
+  debug_assert(handle_turn_written(db, owner, key, "t1", 1040L) is Ok(false), "handle_turn_written must wait while unread is true")
+  debug_assert(!handle_turn_read(db, owner, key, "wrong-turn"), "wrong turn ignored on Read")
+  debug_assert(run.unread, "wrong turn leaves unread intact")
+
+  // `Request::Read` runs `handle_turn_read`: clears `unread` and signals redelivery for queued steer-2.
+  let wake_read = handle_turn_read(db, owner, key, "t1")
+  debug_assert(wake_read, "handle_turn_read must signal redelivery for queued steer-2")
+  if wake_read { deliver_once(1050L) }
+  match run.input.try_recv() {
+    Ok(Some(msg)) => debug_assert(msg.contains("steer-2"), "steer-2 delivered after Read: " + msg)
+    _ => debug_assert(false, "expected steer-2 in runner inbox after Read")
+  }
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "steer-2 delivered exactly once")
+
+  // 3) Once acknowledged and read with no remaining deliveries, both handlers return false; non-steerable also returns false.
+  debug_assert(handle_turn_written(db, owner, key, "t1", 1060L) is Ok(false), "no pending deliveries -> Written false")
+  debug_assert(!handle_turn_read(db, owner, key, "t1"), "no pending deliveries -> Read false")
+  let _ = enqueue("steer-3", 1070L)
+  owner.active.set(key, Running::{ ..run, steerable: false, pending: None, unread: true })
+  debug_assert(!handle_turn_read(db, owner, key, "t1"), "non-steerable run -> Read false")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

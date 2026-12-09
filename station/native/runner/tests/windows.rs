@@ -703,3 +703,105 @@ fn relay_pty_runs_a_program_on_a_conpty_of_the_size_asked_on_the_runners_pipes()
     assert!(String::from_utf8_lossy(&out).contains("GOT:hello"), "{:?}", String::from_utf8_lossy(&out));
     assert_eq!(child.wait().unwrap().code(), Some(0));
 }
+
+/// A job's command fenced to 256 MiB (`STILLFAIL_JOB_MEMORY_LIMIT_BYTES`): it is refused what goes over, where without
+/// the variable (the default fence, most of the machine) it is given it.
+#[test]
+fn a_job_is_refused_memory_over_its_fence() {
+    let script = "try { $a = New-Object byte[] (512MB); $a[0] = 1; 'given' } catch { 'refused' }";
+    let run = |limit: Option<&str>| {
+        let mut command = runner_command();
+        command.args(["--job", "--", "powershell", "-NoProfile", "-NonInteractive", "-Command", script]);
+        match limit {
+            Some(bytes) => command.env("STILLFAIL_JOB_MEMORY_LIMIT_BYTES", bytes),
+            None => command.env_remove("STILLFAIL_JOB_MEMORY_LIMIT_BYTES"),
+        };
+        let out = command.output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(run(Some("268435456")), "refused");
+    assert_eq!(run(None), "given");
+    assert_eq!(run(Some("0")), "given");
+}
+
+/// `--ps`: every process with its parent, what it committed and its executable, as the station's memory watch reads them.
+#[test]
+fn ps_lists_each_process_with_its_parent_memory_and_program() {
+    let mut ping = Command::new("ping").args(["-n", "600", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+    let out = runner_command().arg("--ps").output().unwrap();
+    let _ = ping.kill();
+    let _ = ping.wait();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let table: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let table = table.as_array().unwrap();
+    let find = |pid: u32| table.iter().find(|p| p["pid"] == json!(pid)).unwrap_or_else(|| panic!("pid {pid} not listed"));
+    let child = find(ping.id());
+    assert_eq!(child["ppid"], json!(std::process::id()));
+    assert!(child["bytes"].as_u64().unwrap() > 0, "{child}");
+    assert!(child["command"].as_str().unwrap().to_ascii_lowercase().ends_with("\\ping.exe"), "{child}");
+    assert!(find(std::process::id())["bytes"].as_u64().unwrap() > 0);
+}
+
+/// How many times each thread of `pid` is suspended (taken from SuspendThread's answer, then given back).
+fn suspended(pid: u32) -> Vec<u32> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
+    let mut counts = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    let previous = SuspendThread(thread);
+                    assert_ne!(previous, u32::MAX, "thread {} of {pid} not suspended to look", entry.th32ThreadID);
+                    counts.push(previous);
+                    ResumeThread(thread);
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    counts
+}
+
+/// `--suspend` and `--resume`: every thread of each process held, then let go on (SIGSTOP and SIGCONT elsewhere), the
+/// processes of a unit in one call.
+#[test]
+fn suspend_holds_every_thread_and_resume_lets_them_go() {
+    let start = || Command::new("ping").args(["-n", "600", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+    let (mut a, mut b) = (start(), start());
+    let pids = [a.id().to_string(), b.id().to_string()];
+    let status = |flag: &str, pids: &[String]| runner_command().arg(flag).args(pids).status().unwrap().code();
+    assert_eq!(status("--suspend", &pids), Some(0));
+    for pid in [a.id(), b.id()] {
+        let held = suspended(pid);
+        assert!(!held.is_empty() && held.iter().all(|&n| n >= 1), "{pid}: {held:?}");
+    }
+    assert_eq!(status("--resume", &pids), Some(0));
+    for pid in [a.id(), b.id()] {
+        let going = suspended(pid);
+        assert!(!going.is_empty() && going.iter().all(|&n| n == 0), "{pid}: {going:?}");
+    }
+    // One not there fails the call, the others still done.
+    let gone = a.id();
+    let _ = a.kill();
+    let _ = a.wait();
+    drop(a);
+    let mixed = [gone.to_string(), b.id().to_string()];
+    assert_eq!(status("--suspend", &mixed), Some(1));
+    let held = suspended(b.id());
+    assert!(!held.is_empty() && held.iter().all(|&n| n >= 1), "{held:?}");
+    assert_eq!(status("--resume", &[b.id().to_string()]), Some(0));
+    let _ = b.kill();
+    let _ = b.wait();
+    // Never itself nor pid 0; what is not a pid is a usage error.
+    assert_eq!(status("--suspend", &["0".to_string()]), Some(1));
+    assert_eq!(status("--suspend", &["x".to_string()]), Some(2));
+    assert_eq!(status("--suspend", &[]), Some(2));
+}

@@ -11,10 +11,141 @@ pub let HELD_LONG_MS : Double = 600000.0
 /// every later small task back while plain tasks pass it by.
 pub let SMALL_SLOT_MS : Double = 600000.0
 
+/// Consecutive `"normal"` pressure readings required after `"high"` or `"critical"` before the task queue treats the
+/// machine's memory as eased (matching `MemoryWatch`'s `EASED_LOOKS`).
+pub let MEMORY_EASED_LOOKS : Int = 2
+
+/// Minimum elapsed time (ms) after the last `"high"` or `"critical"` reading before the task queue treats memory as
+/// eased, so rapid back-to-back readings cannot clear hysteresis prematurely.
+pub let MEMORY_EASED_MS : Double = 10000.0
+
+/// Maximum time (ms) a latched gate holds `"high"` while pressure stays continuously unreadable (`None`) before
+/// failing open so ordinary tasks are never starved permanently by a broken pressure sensor.
+pub let MEMORY_UNREAD_FAILOPEN_MS : Double = 60000.0
+
+let MEMORY_NORMAL_STEP_MS : Double = 1000.0
+
+/// Hysteresis gate for memory pressure feeding the task admission queue: once `"high"` or `"critical"` is seen, a
+/// single `"normal"` (or brief unreadable `None`) reading does not reopen ordinary task admission until
+/// `MEMORY_EASED_LOOKS` spaced `"normal"` readings have passed over at least `MEMORY_EASED_MS`. While waiting to ease,
+/// `"critical"` relaxes to `"high"` so `small` tasks can still run while heavy tasks wait. If pressure stays
+/// continuously unreadable for `MEMORY_UNREAD_FAILOPEN_MS`, the gate fails open to avoid permanent starvation.
+pub struct MemoryGate {
+  pub mut pressed : Bool
+  mut last_pressed_at : Double
+  pub mut eased_looks : Int
+  mut last_normal_at : Double
+  mut unread_since : Option[Double]
+}
+
+pub fn MemoryGate::new() -> MemoryGate {
+  MemoryGate::{
+    pressed: false,
+    last_pressed_at: 0.0,
+    eased_looks: 0,
+    last_normal_at: -1.0,
+    unread_since: None,
+  }
+}
+
+pub fn MemoryGate::reset(self : MemoryGate) -> Unit {
+  self.pressed = false
+  self.last_pressed_at = 0.0
+  self.eased_looks = 0
+  self.last_normal_at = -1.0
+  self.unread_since = None
+}
+
+pub fn MemoryGate::observe(self : MemoryGate, raw : Option[String], now : Double) -> Option[String] {
+  let valid_now = now == now
+  match raw {
+    Some("high") | Some("critical") => {
+      self.pressed = true
+      if valid_now {
+        self.last_pressed_at = now
+      }
+      self.eased_looks = 0
+      self.last_normal_at = -1.0
+      self.unread_since = None
+      raw
+    }
+    Some("normal") => {
+      self.unread_since = None
+      if !self.pressed {
+        return Some("normal")
+      }
+      if !valid_now {
+        return Some("high")
+      }
+      if now < self.last_pressed_at {
+        self.last_pressed_at = now
+      }
+      if self.eased_looks == 0 || now - self.last_normal_at >= MEMORY_NORMAL_STEP_MS || now < self.last_normal_at {
+        self.eased_looks = self.eased_looks + 1
+        self.last_normal_at = now
+      }
+      if self.eased_looks >= MEMORY_EASED_LOOKS && now - self.last_pressed_at >= MEMORY_EASED_MS {
+        self.pressed = false
+        self.eased_looks = 0
+        self.last_normal_at = -1.0
+        Some("normal")
+      } else {
+        Some("high")
+      }
+    }
+    _ => {
+      if !self.pressed {
+        self.unread_since = None
+        return raw
+      }
+      self.eased_looks = 0
+      self.last_normal_at = -1.0
+      if valid_now {
+        let since = match self.unread_since {
+          Some(t) => {
+            if now < t {
+              self.unread_since = Some(now)
+              now
+            } else {
+              t
+            }
+          }
+          None => {
+            self.unread_since = Some(now)
+            now
+          }
+        }
+        if now - since >= MEMORY_UNREAD_FAILOPEN_MS {
+          self.pressed = false
+          self.unread_since = None
+          return raw
+        }
+      }
+      Some("high")
+    }
+  }
+}
+
+/// Read-only view of effective pressure without mutating gate state (for `queue_info`).
+pub fn MemoryGate::peek(self : MemoryGate, raw : Option[String]) -> Option[String] {
+  match raw {
+    Some("high") | Some("critical") => raw
+    _ => if self.pressed { Some("high") } else { raw }
+  }
+}
+
 /// Whether a running task holds the small-work slot: a small one, started (`ran_at`) less than `SMALL_SLOT_MS` ago.
 pub fn holds_small_slot(small : Bool, ran_at : Double, now : Double) -> Bool {
   small && now - ran_at < SMALL_SLOT_MS
 }
+
+/// How long a task the free task CPU slots cannot hold may wait while tasks behind it start in what is free
+/// (backfill) before it is held for: then nothing else starts until it has.
+pub let BACKFILL_HOLD_MS : Double = 300000.0
+
+/// How many tasks started since a waiting task was queued may run at once before it is held for, so a stream of
+/// small tasks cannot keep taking the slots a bigger one waits for (`BACKFILL_HOLD_MS` bounds a slower stream).
+pub let MAX_BACKFILL_AHEAD : Int = 4
 
 pub struct Waiting {
   pub id : String
@@ -22,6 +153,8 @@ pub struct Waiting {
   pub screen : Bool
   pub queued_at : Double
   pub small : Bool
+  /// The task CPU slots it takes (its spec's `cpus`; 1 where it said none).
+  pub cpus : Int
 }
 
 pub struct Started {
@@ -29,6 +162,10 @@ pub struct Started {
   pub screen : Bool
   /// Holds the small-work slot (`holds_small_slot`), not merely started as small.
   pub small : Bool
+  /// The task CPU slots it takes: 0 for a small task, or one that runs elsewhere (a sandbox's).
+  pub cpus : Int
+  /// When it started.
+  pub ran_at : Double
 }
 
 pub struct Claim {
@@ -171,6 +308,10 @@ fn in_line(waiting : Array[Waiting], last_of : (String) -> Option[Double]) -> Ar
   sorted
 }
 
+/// The next task to start, or why none does. `slots`: the task CPU slots the station gives (config.json
+/// `scheduling.taskCpuSlots`; 0 gives none), -1 where it says none: then tasks start as they did before slots were
+/// counted. A small task takes no slot (it has the small-work slot, and its scope one core). `now`: the clock the waits
+/// are timed by (`BACKFILL_HOLD_MS`).
 pub fn pick(
   waiting : Array[Waiting],
   running : Array[Started],
@@ -178,6 +319,8 @@ pub fn pick(
   person : Bool,
   last_of : (String) -> Option[Double],
   claims : Claims,
+  slots : Int = -1,
+  now : Double = 0.0,
 ) -> Option[Picked] {
   if waiting.length() == 0 {
     return None
@@ -247,7 +390,78 @@ pub fn pick(
   if ready.length() == 0 {
     return Some(Picked::Wait("small"))
   }
-  Some(Picked::Start(in_line(ready, last_of)[0]))
+  let line = in_line(ready, last_of)
+  if slots < 0 {
+    return Some(Picked::Start(line[0]))
+  }
+  Some(within_slots(line, running, slots, now))
+}
+
+// The slots a waiting task takes: none for a small one; else 1 at least and all the station's at most, so none waits
+// for more than there are.
+fn slots_of(w : Waiting, slots : Int) -> Int {
+  if w.small {
+    0
+  } else if w.cpus < 1 {
+    1
+  } else if slots >= 1 && w.cpus > slots {
+    slots
+  } else {
+    w.cpus
+  }
+}
+
+// Of `line`, in its order, the first whose slots are free starts; one behind a task they cannot hold starts in what is
+// free (backfill), never one taking the screen ahead of a task in line waiting for it. A task waiting since
+// `BACKFILL_HOLD_MS`, or behind `MAX_BACKFILL_AHEAD` running tasks that take slots and started since it was queued, is
+// held for: the longest waiting of those alone may take slots, as soon as what runs leaves it room. Small tasks take
+// none and wait for no slot. Where the station gives none, a task that takes some waits for good, and is told so
+// ("no_cpu_slots").
+fn within_slots(line : Array[Waiting], running : Array[Started], slots : Int, now : Double) -> Picked {
+  let mut free = slots
+  for r in running {
+    free = free - (if r.cpus > 0 { r.cpus } else { 0 })
+  }
+  // (none left, never fewer, where what runs takes more than the slots: they were cut, or a task asked more)
+  if free < 0 {
+    free = 0
+  }
+  let mut held : Option[Waiting] = None
+  for w in line {
+    if w.small {
+      continue
+    }
+    let mut ahead = 0
+    for r in running {
+      if r.cpus > 0 && r.ran_at > w.queued_at {
+        ahead = ahead + 1
+      }
+    }
+    if now - w.queued_at >= BACKFILL_HOLD_MS || ahead >= MAX_BACKFILL_AHEAD {
+      match held {
+        Some(h) if h.queued_at <= w.queued_at => ()
+        _ => held = Some(w)
+      }
+    }
+  }
+  let mut screen_waited = false
+  for w in line {
+    let takes = slots_of(w, slots)
+    // (while one is held for, the others that take slots are not in line before anything)
+    let may = match held {
+      Some(h) => takes == 0 || h.id == w.id
+      None => true
+    }
+    if !may {
+      continue
+    }
+    if takes > 0 && takes > free {
+      screen_waited = screen_waited || w.screen
+    } else if !(w.screen && screen_waited) {
+      return Picked::Start(w)
+    }
+  }
+  Picked::Wait(if slots == 0 { "no_cpu_slots" } else { "cpu_slots" })
 }
 
 pub fn place(waiting : Array[Waiting], id : String, last_of : (String) -> Option[Double]) -> Option[Int] {

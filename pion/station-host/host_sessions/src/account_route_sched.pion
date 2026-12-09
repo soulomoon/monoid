@@ -1,0 +1,202 @@
+import "base_codec"
+import "form"
+import "host_plugins"
+import "sched_core"
+import "sql_db"
+import "station_drivers"
+import "station_rules_bridge"
+
+// Which account a session on this station runs on when the workspace's scheduling policy is in force (`mode`
+// "enforce") and says anything of accounts: pion/sched's `turn_account_route` over this station and the candidates
+// failover.pion `select_profile` found (enabled, of the workspace, signed in, with quota and a free session: a policy
+// narrows and orders them, it never brings one back), each with its labels, taints and egress group from config.json
+// and what the station knows of its health. An account whose egress group is not this station's is never picked, a
+// borrowed one whose share scope does not reach it neither. With no policy, one off or only shadowed, or one with
+// nothing of accounts in it over accounts that set none of these, `station_drivers::pick_profile` picks as before.
+
+// A workspace's policy where it is in force, as pion/sched takes it: its rules as pion/sched reads them, and whether it
+// names any account policy.
+struct SchedRoutePolicy {
+  policy : form::Json
+  rules : Array[sched_core::Rule]
+  account_policies : Array[sched_core::AccountPolicy]
+}
+
+// Whether the policy's own words say anything of this pick: an account policy, or a rule the request matches (as
+// pion/sched matches it; with none, its built-in rule would pick, which is the pick as before in other words).
+fn SchedRoutePolicy::of_accounts(self : SchedRoutePolicy, request : base_codec::Json, now_ms : Int64) -> Bool {
+  if self.account_policies.length() > 0 { return true }
+  let asked = sched_core::request_of(station_rules_bridge::base_to_form(request))
+  for rule in self.rules { if sched_core::rule_matches(rule,asked,now_ms.to_double()) { return true } }
+  false
+}
+
+// A workspace's policy as last read: which one it was (`SchedPolicy::mark`), what it came to where it is in force,
+// and the account policies it names where it is not off (in force or only shadowed: what a station says of its
+// accounts is the same either way, so turning a shadowed policy on changes no summary), and whether it holds a
+// requester to less than all of the workspace's work (`fair`: scheduling_fair_share.pion). Read again only once the
+// policy changed.
+struct SchedRouteKept {
+  mark : String
+  enforced : Option[SchedRoutePolicy]
+  said : Array[sched_core::AccountPolicy]
+  fair : Bool
+}
+
+let SCHED_ROUTE_POLICIES : Mutex[Map[String,SchedRouteKept]] = Mutex::new(Map::new())
+
+fn sched_route_policy_of(policy : base_codec::Json) -> SchedRoutePolicy {
+  let taken = station_rules_bridge::base_to_form(policy)
+  let rules : Array[sched_core::Rule] = []
+  for r in sched_core::jarr(taken,"rules") { rules.push(sched_core::rule_of(r)) }
+  SchedRoutePolicy::{policy:taken,rules:rules,account_policies:sched_core::policy_of(taken).account_policies}
+}
+
+// What stands for workspace `ws` (none kept: no policy). A store that cannot be read never reads as no policy: what
+// was last read stands, and with nothing read yet the error is said, so nothing is judged without the policy that may
+// be in force. Where the store says another policy stands now and its text cannot be read, the error is said too:
+// the one read before is not the one in force.
+fn sched_route_kept(db : sql_db::Db, ws : String) -> Result[Option[SchedRouteKept],String] {
+  if ws == "" { return Ok(None) }
+  let mut kept : Option[SchedRouteKept] = None
+  SCHED_ROUTE_POLICIES.with_lock(fn(m : Map[String,SchedRouteKept]) -> Unit { kept = m.get(ws) })
+  let mark = match db.first("SELECT epoch, policy_hash FROM scheduling_policy WHERE ws=?1",[base_codec::json_str(ws)]) {
+    Ok(Some(r)) => (match sql_db::row_val(r,"epoch") { Num(n,_) => n.to_int64(); _ => 0L }).to_string() + ":" + text_column(r,"policy_hash")
+    Ok(None) => {
+      SCHED_ROUTE_POLICIES.with_lock(fn(m : Map[String,SchedRouteKept]) -> Unit { let _ = m.remove(ws) })
+      return Ok(None)
+    }
+    Err(e) => return match kept { Some(k) => Ok(Some(k)); None => Err("cannot read the scheduling policy: " + e.message) }
+  }
+  match kept { Some(k) if k.mark == mark => return Ok(Some(k)); _ => () }
+  let read = match sched_policy_read(db,ws) {
+    Ok(p) => {
+      let policy = p.policy()
+      let live = p.epoch >= 1L && field(policy,"mode") != "off"
+      SchedRouteKept::{
+        mark:mark,enforced:match p.enforced() { Some(e) => Some(sched_route_policy_of(e)); None => None },
+        said:if live { sched_core::policy_of(station_rules_bridge::base_to_form(policy)).account_policies } else { [] },
+        fair:live && (match prop(prop(policy,"fairShare"),"perRequesterMaxShare") { Num(n,_) => n < 1.0; _ => false }),
+      }
+    }
+    // (another policy stands now than the one read before: what that one said is no word of this one)
+    Err(e) => return Err(e)
+  }
+  SCHED_ROUTE_POLICIES.with_lock(fn(m : Map[String,SchedRouteKept]) -> Unit { m.set(ws,read) })
+  Ok(Some(read))
+}
+
+// The policy in force for workspace `ws` (none: no policy kept, one off or only shadowed).
+fn sched_route_policy(db : sql_db::Db, ws : String) -> Result[Option[SchedRoutePolicy],String] {
+  match sched_route_kept(db,ws)? { Some(k) => Ok(k.enforced); None => Ok(None) }
+}
+
+// The account policies a station folds into what it says of its accounts in workspace `ws`: those of its policy
+// where it is in force or shadowed.
+fn sched_said_account_policies(db : sql_db::Db, ws : String) -> Result[Array[sched_core::AccountPolicy],String] {
+  match sched_route_kept(db,ws)? { Some(k) => Ok(k.said); None => Ok([]) }
+}
+
+// Whether a profile of config.json's sets anything a policy judges an account by: an egress group, a taint, a label or
+// a share selector; or is another station's login lent here, which the policy judges by what its lender said of it.
+fn sched_account_marked(entry : base_codec::Json) -> Bool {
+  prop(entry,"egressGroup") is Str(_) || values(prop(entry,"taints")).length() > 0 ||
+  (match prop(entry,"labels") { Obj(ls) => ls.length() > 0; _ => false }) || !(prop(prop(entry,"share"),"selector") is Null) ||
+  prop(prop(entry,"share"),"borrowed") is Bool(true)
+}
+
+// What is asked of the policy for a pick on this station.
+fn sched_route_request(here : String, runtime : String, model : Option[String]) -> base_codec::Json {
+  let request : Array[(String,base_codec::Json)] = [
+    ("kind",base_codec::json_str("turn_account_route")),("stationId",base_codec::json_str(here)),("runtime",base_codec::json_str(runtime)),
+  ]
+  match model { Some(m) if m != "" => request.push(("model",base_codec::json_str(m))); _ => () }
+  base_codec::json_obj(request)
+}
+
+// Whether any of `candidates` (their entries in `raw`, config.json's profiles) sets what a policy judges an account by.
+fn sched_candidates_marked(raw : Array[base_codec::Json], candidates : Array[station_drivers::Profile]) -> Bool {
+  for entry in raw {
+    if sched_account_marked(entry) && candidate_named(candidates,field(entry,"id")) { return true }
+  }
+  false
+}
+
+fn candidate_named(candidates : Array[station_drivers::Profile], id : String) -> Bool {
+  for p in candidates { if p.id == id { return true } }
+  false
+}
+
+// A candidate as a pion/sched account: config.json's entry as the live world reads it (scheduling_world.pion), running
+// the runtime asked for (what made it a candidate), its models left to the station's own reading of them, and its
+// health as the pick's signals say it: the sessions on it here and elsewhere against its cap (a subscription's alone,
+// as `is_session_capped`), whether its host can be reached, how its quota paces, whether its short window is crowded and
+// its circuit (circuit_breaker.pion).
+fn sched_route_account(entry : base_codec::Json, prof : station_drivers::Profile, here : String, runtime : String, model : Option[String], signals : station_drivers::PoolSignals, host_down : Bool, circuit~ : AccountCircuit = CIRCUIT_CLOSED) -> base_codec::Json {
+  let fields = sched_account_fields(entry,here,[])
+  base_codec::json_obj_set(fields,"runtime",base_codec::json_str(runtime))
+  fields_drop(fields,"models")
+  fields_drop(fields,"disabledModels")
+  let health_now = (signals.health_fn)(prof.id)
+  let eff_model = match model { Some(m) if m != "" => Some(m); _ => prof.model }
+  let pace = station_drivers::urgency(station_drivers::quota_for_model(health_now.quota,eff_model),signals.now_ms)
+  let health : Array[(String,base_codec::Json)] = [
+    ("globalActiveSessions",base_codec::json_int((signals.load_fn)(prof.id))),("hostReachable",base_codec::json_bool(!host_down)),
+    ("quotaUnavailable",base_codec::json_bool(station_drivers::quota_unavailable(health_now))),
+    ("paceWeight",base_codec::json_num(pace.weight)),("shortWindowPercent",base_codec::json_num(if pace.crowded { sched_core::crowded_percent } else { 0.0 })),
+  ]
+  match (signals.max_sessions_fn)(prof.id) {
+    Some(cap) if !station_drivers::billed_per_use(prof) => health.push(("maxConcurrentSessions",base_codec::json_int(cap)))
+    _ => ()
+  }
+  for kv in circuit.fields() { health.push(kv) }
+  fields.push(("health",base_codec::json_obj(health)))
+  base_codec::json_obj(fields)
+}
+
+// This station as the one target of the decision: what config.json says of its scheduling (its labels, taints and
+// egress group), read as a row of the station directory is.
+fn sched_route_station(cfg : base_codec::Json, here : String) -> base_codec::Json {
+  let row : Array[(String,base_codec::Json)] = [("id",base_codec::json_str(here)),("here",base_codec::json_bool(true))]
+  match host_upkeep::station_scheduling_of(cfg) { Obj(s) => row.push(("scheduling",base_codec::json_obj(s))); _ => () }
+  sched_target(base_codec::json_obj(row))
+}
+
+// The candidates that serve the model as `pick_profile` reads it (those serving it; where none does and the pick is not
+// strict, those not refusing it), and the world a policy judges them in: `station` (this one) and them.
+fn sched_route_world(station : base_codec::Json, here : String, raw : Array[base_codec::Json], candidates : Array[station_drivers::Profile], runtime : String, model : Option[String], strict : Bool, signals : station_drivers::PoolSignals, down : Map[String,Bool], circuits~ : Map[String,AccountCircuit] = Map::new()) -> (Array[station_drivers::Profile],form::Json) {
+  let mut serving : Array[station_drivers::Profile] = []
+  for p in candidates { if station_drivers::profile_serves_model(p,model) { serving.push(p) } }
+  if serving.length() == 0 && !strict { for p in candidates { if !station_drivers::profile_refuses_model(p,model) { serving.push(p) } } }
+  let accounts : Array[base_codec::Json] = []
+  for p in serving {
+    for entry in raw {
+      if field(entry,"id") == p.id { accounts.push(sched_route_account(entry,p,here,runtime,model,signals,down.get(p.id).unwrap_or(false),circuit=circuits.get(p.id).unwrap_or(CIRCUIT_CLOSED))); break }
+    }
+  }
+  (serving,station_rules_bridge::base_to_form(base_codec::json_obj([("targets",base_codec::json_arr([station])),("accounts",base_codec::json_arr(accounts))])))
+}
+
+// Why a decision gave no account: the first thing the policy refused, else its own word.
+fn sched_refusal(out : base_codec::Json) -> String {
+  let refusals = values(prop(prop(out,"trace"),"filteredOut"))
+  if refusals.length() > 0 { field(refusals[0],"code") + ": " + field(refusals[0],"detail") } else { match prop(prop(out,"decision"),"why") { Str(s) => s; _ => field(out,"error") } }
+}
+
+// The policy's pick among the candidates that serve the model, on the sessions actor: pion/sched alone, no plugin run,
+// the plugins' live signals `soft` on this station and the accounts they name (scheduling_soft.pion). A decision with
+// no account is said with the first thing the policy refused, and what to change.
+fn sched_pick_account(policy : form::Json, request : base_codec::Json, cfg : base_codec::Json, here : String, raw : Array[base_codec::Json], candidates : Array[station_drivers::Profile], runtime : String, model : Option[String], strict : Bool, signals : station_drivers::PoolSignals, down : Map[String,Bool], now_ms : Int64, soft~ : Array[host_plugins::SoftTaint] = [], circuits~ : Map[String,AccountCircuit] = Map::new()) -> Result[station_drivers::Profile,String] {
+  let (serving,world) = sched_route_world(sched_route_station(cfg,here),here,raw,candidates,runtime,model,strict,signals,down,circuits~)
+  let out = sched_decide_actor_soft(soft,[("policy",policy),("world",world),("nowMs",station_rules_bridge::base_to_form(base_codec::json_int64(now_ms)))],request)
+  let chosen = field(prop(prop(out,"decision"),"selected"),"accountId")
+  for p in serving { if chosen != "" && p.id == chosen { return Ok(p) } }
+  let why = sched_refusal(out)
+  let next = if why.starts_with("CIRCUIT_OPEN") { "try again in a few minutes, choose another account, or change the policy" } else { "change the policy, or the account's egress group, labels or taints" }
+  Err(SCHED_REFUSED + " of this station run " + runtime + " here (" + why + "); " + next)
+}
+
+// A workspace's policy was kept anew: what was read of the one before is let go, so the next judgment reads this one.
+fn sched_route_forget(ws : String) -> Unit {
+  SCHED_ROUTE_POLICIES.with_lock(fn(m : Map[String,SchedRouteKept]) -> Unit { let _ = m.remove(ws) })
+}

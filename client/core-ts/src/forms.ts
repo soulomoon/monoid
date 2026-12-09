@@ -400,6 +400,12 @@ const feishuKey = (f: J) => JSON.stringify([str(f.appId).trim(), str(f.appSecret
 
 const FEISHU_STEPS = ["feishuBind", "feishuWay", "feishuScan", "feishuApp"];
 
+/// The WeChat (ClawBot / iLink) path's own: model + mode, then QR scan (and optional verification code).
+const WEIXIN_STEPS = ["weixinBind", "weixinScan"];
+const weixinBlank = (rebind: string | null = null): J => ({
+  rebind, code: "", registration: null, registered: null, tried: null, creating: false, error: null, connect: null,
+});
+
 /// The Comma path's own: its agents' model, then the line Comma's still.fail plugin shows (`comma <server> <token>`).
 const COMMA_STEPS = ["commaBind", "commaLine"];
 
@@ -428,11 +434,13 @@ const commaLineReady = (line: string) => /^comma\s+(https?|wss?):\/\/\S+\s+[A-Za
 function initial(input: J): J {
   const name = brand.name();
   const resume = typeof get(input, "resume") === "string";
+  const rebindWeixin = typeof get(input, "rebindWeixin") === "string" && (get(input, "rebindWeixin") as string).trim() !== "" ? (get(input, "rebindWeixin") as string).trim() : null;
   return {
-    // Where the station has the Feishu connect, the platform first (value: a station without it starts at Slack).
-    step: resume ? "install" : "platform",
-    platform: resume ? "slack" : null,
+    // Where the station has additional platforms, the platform first (value: a station with only Slack starts at Slack).
+    step: rebindWeixin !== null ? "weixinScan" : resume ? "install" : "platform",
+    platform: rebindWeixin !== null ? "weixin" : resume ? "slack" : null,
     feishu: feishuBlank(),
+    weixin: weixinBlank(rebindWeixin),
     comma: { line: "", error: null },
     group: groupBlank(),
     resume: get(input, "resume") ?? null,
@@ -466,6 +474,12 @@ export type FlowHooks = { ready(topic: Topic): void };
 function registrationOf(overview: J, f: J): J {
   if (typeof get(f, "registration") !== "string") return null;
   return arr(get(overview, "feishuRegistrations")).find((r) => get(r, "id") === f.registration) ?? f.registered ?? null;
+}
+
+/// A WeChat registration's state as the station follows it (the overview), else as it was started.
+function weixinRegistrationOf(overview: J, w: J): J {
+  if (typeof get(w, "registration") !== "string") return null;
+  return arr(get(overview, "weixinRegistrations")).find((r) => get(r, "id") === w.registration) ?? w.registered ?? null;
 }
 
 /// What the wizard reads besides its own: the model control of the connect being added (choose.ts).
@@ -549,7 +563,7 @@ export class ConnectFlows {
     for (const field of ["adding", "requireMention", "threads"]) if (get(patch, field) !== undefined && typeof patch[field] !== "boolean") throw CoreError.invalid(t("core-misc.params.not_bool"));
     if (get(patch, "mode") !== undefined && patch.mode !== "single-session" && patch.mode !== "multi-session") throw CoreError.invalid(t("core-misc.connect.no_such_mode"));
     const platform = get(patch, "platform");
-    if (platform !== undefined && platform !== "slack" && platform !== "feishu" && platform !== "comma" && platform !== "group") throw CoreError.invalid(t("core-misc.connect.not_ready"));
+    if (platform !== undefined && platform !== "slack" && platform !== "feishu" && platform !== "weixin" && platform !== "comma" && platform !== "group") throw CoreError.invalid(t("core-misc.connect.not_ready"));
     const comma = get(patch, "comma");
     if (comma !== undefined) {
       if (!isObject(comma) || (get(comma, "line") !== undefined && typeof comma.line !== "string")) throw CoreError.invalid(t("core-misc.params.not_text"));
@@ -570,6 +584,13 @@ export class ConnectFlows {
       if (get(feishu, "way") !== undefined && feishu.way !== "scan" && feishu.way !== "app") throw CoreError.invalid(t("core-misc.connect.not_ready"));
       for (const field of ["way", "appId", "appSecret", "lark"]) if (get(feishu, field) !== undefined) d.value.feishu[field] = feishu[field];
     }
+    const weixin = get(patch, "weixin");
+    if (weixin !== undefined) {
+      if (!isObject(weixin)) throw CoreError.invalid(t("core-misc.params.not_text"));
+      if (get(weixin, "code") !== undefined && typeof weixin.code !== "string") throw CoreError.invalid(t("core-misc.params.not_text"));
+      d.value.weixin ??= weixinBlank();
+      if (typeof weixin.code === "string") Object.assign(d.value.weixin, { code: weixin.code, error: null });
+    }
     for (const field of ["team", "adding", "settings", "icon", "iconError", "config", "mode", "requireMention", "threads", "platform"]) if (get(patch, field) !== undefined) d.value[field] = patch[field];
     if (typeof get(patch, "config") === "string") d.value.config = patch.config.trim();
     this.#store.invalidate(topic);
@@ -582,12 +603,13 @@ export class ConnectFlows {
     const step = str(view.step, "team");
     const allowed =
       to === "back" ||
-      (step === "platform" && (target === "team" || (target === "feishuBind" && view.platforms.includes("feishu")) || (target === "commaBind" && view.platforms.includes("comma")) || (target === "groupBind" && view.platforms.includes("group")))) ||
+      (step === "platform" && (target === "team" || (target === "feishuBind" && view.platforms.includes("feishu")) || (target === "weixinBind" && view.platforms.includes("weixin")) || (target === "commaBind" && view.platforms.includes("comma")) || (target === "groupBind" && view.platforms.includes("group")))) ||
       (step === "groupBind" && target === "groupForm" && view.canCreate === true) ||
       (step === "commaBind" && target === "commaLine" && view.canCreate === true) ||
       (step === "feishuBind" && target === "feishuWay" && view.canCreate === true) ||
       (step === "feishuWay" && target === "feishuApp") ||
       ((step === "feishuScan" || step === "feishuApp") && target === "feishuWay") ||
+      (step === "weixinScan" && target === "weixinBind" && get(view.weixin, "rebind") === null) ||
       (step === "team" && (target === "token" || target === "manual")) ||
       (step === "team" && target === "app" && view.chosen !== null) ||
       ((step === "app" || step === "manual") && target === "team") ||
@@ -595,7 +617,7 @@ export class ConnectFlows {
     if (!allowed) throw CoreError.invalid(t("core-misc.connect.not_ready"));
     const d = this.#own(topic, owner);
     if (d.pending) throw CoreError.invalid(t("core-misc.connect.busy"));
-    if (step === "platform") d.value.platform = target === "team" ? "slack" : target === "commaBind" ? "comma" : target === "groupBind" ? "group" : "feishu";
+    if (step === "platform") d.value.platform = target === "team" ? "slack" : target === "weixinBind" ? "weixin" : target === "commaBind" ? "comma" : target === "groupBind" ? "group" : "feishu";
     d.value.step = target;
     this.#store.invalidate(topic);
     return {};
@@ -616,18 +638,30 @@ export class ConnectFlows {
     const picked = p !== undefined ? p.ok : null;
     // A station without the Feishu connect (one from before it) says no `feishuRegistrations`: Slack's at once.
     const feishuOffered = Array.isArray(get(overview, "feishuRegistrations"));
+    // One with the WeChat connect says `weixin` or `weixinRegistrations` in its overview.
+    const weixinOffered = get(overview, "weixin") === true || Array.isArray(get(overview, "weixinRegistrations"));
     // One with the Comma connect says `comma` in its overview.
     // One with the group connect says `group`.
-    v.platforms = [...(feishuOffered ? ["slack", "feishu"] : ["slack"]), ...(get(overview, "comma") === true ? ["comma"] : []), ...(get(overview, "group") === true ? ["group"] : [])];
+    v.platforms = [
+      "slack",
+      ...(feishuOffered ? ["feishu"] : []),
+      ...(weixinOffered ? ["weixin"] : []),
+      ...(get(overview, "comma") === true ? ["comma"] : []),
+      ...(get(overview, "group") === true ? ["group"] : []),
+    ];
+    const multiPlatform = v.platforms.length > 1;
     let step = str(v.step, "team");
-    if (step === "platform" && !feishuOffered) step = "team";
+    if (step === "platform" && !multiPlatform) step = "team";
     v.step = step;
     const feishu = v.platform === "feishu" && (FEISHU_STEPS.includes(step) || step === "done");
+    const weixin = v.platform === "weixin" && (WEIXIN_STEPS.includes(step) || step === "done");
+    const weixinRebind = weixin && typeof get(v.weixin, "rebind") === "string";
     const comma = v.platform === "comma" && (COMMA_STEPS.includes(step) || step === "done");
     const group = v.platform === "group" && (GROUP_STEPS.includes(step) || step === "done");
     const mobile = v.mobile === true;
     const title = step === "platform" ? "core-misc.connect.title.platform"
-      : step === "feishuBind" || step === "commaBind" || step === "groupBind" ? "core-misc.connect.title.bind"
+      : step === "feishuBind" || step === "weixinBind" || step === "commaBind" || step === "groupBind" ? "core-misc.connect.title.bind"
+      : step === "weixinScan" ? "core-misc.connect.title.weixinScan"
       : step === "commaLine" ? "core-misc.connect.title.commaLine"
       : step === "groupForm" ? "core-misc.connect.title.groupForm"
       : FEISHU_STEPS.includes(step) ? `core-misc.connect.title.${step}`
@@ -645,18 +679,23 @@ export class ConnectFlows {
       ? ["platform", ...COMMA_STEPS]
       : group
       ? ["platform", ...GROUP_STEPS]
+      : weixinRebind
+      ? ["weixinScan"]
+      : weixin
+      ? ["platform", ...WEIXIN_STEPS]
       : feishu
       ? ["platform", "feishuBind", "feishuWay", step === "feishuApp" ? "feishuApp" : "feishuScan"]
-      : feishuOffered && typeof v.resume !== "string" ? ["platform", ...slackOrder] : slackOrder;
+      : multiPlatform && typeof v.resume !== "string" ? ["platform", ...slackOrder] : slackOrder;
     const back =
       step === "platform" ? "close"
-        : step === "feishuBind" || step === "commaBind" || step === "groupBind" ? "platform"
+        : step === "feishuBind" || step === "weixinBind" || step === "commaBind" || step === "groupBind" ? "platform"
+        : step === "weixinScan" ? (weixinRebind ? "close" : "weixinBind")
         : step === "commaLine" ? "commaBind"
         : step === "groupForm" ? "groupBind"
         : step === "feishuWay" ? "feishuBind"
         : step === "feishuScan" || step === "feishuApp" ? "feishuWay"
         : step === "team"
-        ? feishuOffered && typeof v.resume !== "string" ? "platform" : "close"
+        ? multiPlatform && typeof v.resume !== "string" ? "platform" : "close"
         : step === "token" || step === "app" || step === "manual"
           ? "team"
           : step === "install" && typeof v.resume === "string"
@@ -671,7 +710,7 @@ export class ConnectFlows {
     v.number = order.indexOf(step) >= 0 ? order.indexOf(step) + 1 : 1;
     v.total = order.length;
     v.gettingToken = step === "team" && !mobile && (teams.length === 0 || v.adding === true);
-    v.noProfile = (v.resume === null || v.resume === undefined) && Array.isArray(get(overview, "profiles")) && overview.profiles.length === 0;
+    v.noProfile = (v.resume === null || v.resume === undefined) && !weixinRebind && Array.isArray(get(overview, "profiles")) && overview.profiles.length === 0;
     v.configReady = typeof v.config === "string" && v.config.startsWith("xoxe-1-") && v.config.length > 20;
     v.configError = typeof v.config === "string" && v.config.startsWith("xoxe.xoxp-") ? t("core-misc.connect.access_token") : null;
     v.canMake = chosen !== null && typeof get(v.settings, "name") === "string" && v.settings.name.trim() !== "";
@@ -681,9 +720,10 @@ export class ConnectFlows {
     v.made = made;
     v.pick = picked;
     v.feishu = feishuView(v.feishu, overview, d.pending);
+    v.weixin = weixinView(v.weixin ?? weixinBlank(), overview, d.pending);
     v.comma = { line: str(v.comma?.line), ready: commaLineReady(str(v.comma?.line)), error: v.comma?.error ?? null };
     v.group = groupView(v.group ?? groupBlank());
-    v.modeWords = present.modeWords(feishu ? "feishu" : group ? "group" : null);
+    v.modeWords = present.modeWords(feishu ? "feishu" : weixin ? "weixin" : group ? "group" : null);
     v.sections = present.slackSections();
     return v;
   }
@@ -699,10 +739,20 @@ export class ConnectFlows {
     else if (action === "make" && step === "app" && v.canMake === true) [name, p] = ["slack.makeApp", { team: get(v.chosen, "teamId") ?? null, settings: v.settings, icon: v.icon ?? null }];
     else if (action === "verify" && (step === "install" || step === "manual")) [name, p] = ["slack.verify", { ...tokenInput, install: get(v.made, "state") ?? null }];
     else if (action === "register" && v.canCreate === true && (step === "feishuWay" || (step === "feishuScan" && v.feishu.failed === true))) [name, p] = ["feishu.register", { bind: bindOf(v.pick), mode: v.mode, requireMention: v.requireMention, threads: v.threads }];
+    else if (action === "register" && ((step === "weixinBind" && v.canCreate === true) || (step === "weixinScan" && (v.weixin.failed === true || (v.weixin.rebind !== null && (v.weixin.registration === null || v.weixin.registration === undefined)))))) {
+      if (v.weixin.rebind !== null) [name, p] = ["weixin.register", { rebindConnectId: v.weixin.rebind }];
+      else [name, p] = ["weixin.register", { bind: bindOf(v.pick), mode: v.mode, requireMention: v.requireMention }];
+    }
+    else if (action === "verify" && step === "weixinScan" && v.weixin.canVerify === true && typeof get(v.weixin.registration, "id") === "string") [name, p] = ["weixin.verify", { id: get(v.weixin.registration, "id"), code: v.weixin.code.trim() }];
     else if (action === "verify" && step === "feishuApp" && v.feishu.canVerify === true) [name, p] = ["feishu.verify", feishuApp(v.feishu)];
     else if (action === "create" && v.canCreate === true && ((step === "feishuApp" && v.feishu.verified === true) || (step === "feishuScan" && get(v.feishu.registration, "state") === "done"))) {
       const app = step === "feishuApp" ? feishuApp(v.feishu) : { registration: get(v.feishu.registration, "id") };
       [name, p] = ["feishu.createConnect", { feishu: v.threads === true ? { ...app, threads: true } : app, bind: bindOf(v.pick), mode: v.mode, requireMention: v.requireMention }];
+    }
+    else if (action === "create" && step === "weixinScan" && get(v.weixin.registration, "state") === "done" && (v.weixin.rebind !== null || v.canCreate === true)) {
+      const weixin: J = { registration: get(v.weixin.registration, "id") };
+      if (v.weixin.rebind !== null) weixin.rebindConnectId = v.weixin.rebind;
+      [name, p] = ["weixin.createConnect", v.weixin.rebind !== null ? { weixin } : { weixin, bind: bindOf(v.pick), mode: v.mode, requireMention: v.requireMention }];
     }
     else if (action === "create" && step === "commaLine" && v.canCreate === true && v.comma.ready === true) [name, p] = ["comma.createConnect", { line: v.comma.line.trim(), bind: bindOf(v.pick) }];
     else if (action === "create" && step === "groupForm" && v.canCreate === true && v.group.ready === true) {
@@ -723,6 +773,8 @@ export class ConnectFlows {
     d.pending = true;
     if (name === "feishu.createConnect") Object.assign(d.value.feishu, { creating: true, error: null });
     if (name === "feishu.register") d.value.feishu.error = null;
+    if (name === "weixin.createConnect") Object.assign((d.value.weixin ??= weixinBlank()), { creating: true, error: null });
+    if (name === "weixin.register" || name === "weixin.verify") (d.value.weixin ??= weixinBlank()).error = null;
     this.#store.invalidate(topic);
     return [d.generation, name, p];
   }
@@ -738,7 +790,33 @@ export class ConnectFlows {
   /// create request once its app and the picker are ready.
   ready(topic: Topic): boolean {
     const d = this.#drafts.get(topicKey(topic));
-    if (!d || d.pending || d.value.platform !== "feishu" || d.value.step !== "feishuScan") return false;
+    if (!d || d.pending) return false;
+    if (d.value.platform === "weixin" && d.value.step === "weixinScan") {
+      let v: J;
+      try {
+        const overview = overviewOf(this.#store, topic.station as string);
+        const w = (d.value.weixin ??= weixinBlank());
+        const r = weixinRegistrationOf(overview, w);
+        if (get(r, "state") === "done") {
+          const connectId = str(get(r, "connectId"));
+          if (connectId !== "") {
+            w.connect = connectId;
+            d.value.step = "done";
+            this.#store.invalidate(topic);
+            return false;
+          }
+        }
+        v = this.value(topic);
+      } catch {
+        return false;
+      }
+      const r = v.weixin.registration;
+      const canFinish = v.weixin.rebind !== null || v.canCreate === true;
+      if (get(r, "state") !== "done" || !canFinish || d.value.weixin.tried === get(r, "id")) return false;
+      d.value.weixin.tried = get(r, "id");
+      return true;
+    }
+    if (d.value.platform !== "feishu" || d.value.step !== "feishuScan") return false;
     let v: J;
     try {
       const overview = overviewOf(this.#store, topic.station as string);
@@ -767,21 +845,40 @@ export class ConnectFlows {
     const d = this.#drafts.get(topicKey(topic));
     if (!d || d.generation !== generation) return false;
     d.pending = false;
-    if (action === "create") d.value.feishu.creating = false;
+    if (action === "create") {
+      d.value.feishu.creating = false;
+      if (d.value.weixin) d.value.weixin.creating = false;
+    }
     if ("err" in result && d.value.platform === "feishu" && (action === "create" || action === "register")) d.value.feishu.error = result.err.message;
+    if ("err" in result && d.value.platform === "weixin" && (action === "create" || action === "register" || action === "verify")) (d.value.weixin ??= weixinBlank()).error = result.err.message;
     if ("err" in result && d.value.platform === "comma" && action === "create") d.value.comma.error = result.err.message;
     if ("err" in result && d.value.platform === "group" && action === "create") (d.value.group ??= groupBlank()).error = result.err.message;
     if ("ok" in result) {
       const r = result.ok;
       if (action === "config") Object.assign(d.value, { team: get(r, "teamId") ?? null, config: "", adding: false, step: "app" });
       else if (action === "make") Object.assign(d.value, { madeId: get(r, "appId") ?? null, iconError: get(r, "iconError") ?? null, step: "install" });
+      else if (action === "register" && d.value.platform === "weixin") {
+        const w = (d.value.weixin ??= weixinBlank());
+        const registered = { id: get(r, "id"), url: get(r, "url"), expiresAt: get(r, "expiresAt"), state: "waiting", error: null, botId: null, connectId: null, rebindConnectId: w.rebind };
+        Object.assign(w, { registration: get(r, "id") ?? null, registered, code: "", tried: null, error: null, connect: null });
+        d.value.step = "weixinScan";
+      }
       else if (action === "register") {
         const registered = { id: get(r, "id"), url: get(r, "url"), expiresAt: get(r, "expiresAt"), state: "waiting" };
         Object.assign(d.value.feishu, { registration: get(r, "id") ?? null, registered, tried: null, error: null, connect: null });
         d.value.step = "feishuScan";
       }
+      else if (action === "verify" && d.value.platform === "weixin" && d.value.step === "weixinScan") {
+        const w = (d.value.weixin ??= weixinBlank());
+        w.code = "";
+        w.error = null;
+      }
       else if (action === "create" && d.value.platform === "feishu" && FEISHU_STEPS.includes(d.value.step)) {
         d.value.feishu.connect = get(r, "id") ?? null;
+        d.value.step = "done";
+      }
+      else if (action === "create" && d.value.platform === "weixin" && WEIXIN_STEPS.includes(d.value.step)) {
+        (d.value.weixin ??= weixinBlank()).connect = get(r, "id") ?? null;
         d.value.step = "done";
       }
       else if (action === "create") d.value.step = "done";
@@ -789,7 +886,7 @@ export class ConnectFlows {
       else if (action === "verify" && get(r, "identity") !== undefined && r.identity !== null && Array.isArray(get(r, "errors")) && r.errors.length === 0) d.value.step = "bind";
     }
     this.#store.invalidate(topic);
-    if (d.value.platform === "feishu" && d.value.step === "feishuScan") this.#hooks.ready(topic);
+    if ((d.value.platform === "feishu" && d.value.step === "feishuScan") || (d.value.platform === "weixin" && d.value.step === "weixinScan")) this.#hooks.ready(topic);
     return true;
   }
 }
@@ -865,6 +962,44 @@ function feishuView(f: J, overview: J, pending: boolean): J {
   if (state === "waiting" && url !== "") {
     const code = qrOf(url);
     if (code !== null) out.qr = code;
+  }
+  return out;
+}
+
+/// The WeChat path as drawn: the registration under way (its QR code while waiting or scanned, PIN verification state,
+/// where it stands in words), the connect being added and why that failed.
+function weixinView(w: J, overview: J, pending: boolean): J {
+  const reg = weixinRegistrationOf(overview, w);
+  const state = str(get(reg, "state"));
+  const url = str(get(reg, "url"));
+  const needsVerify = state === "verify";
+  const code = str(w.code);
+  const regErr = str(get(reg, "error"));
+  const effErr = w.error ?? (state === "done" && regErr !== "" ? regErr : null);
+  const stateText =
+    reg === null ? null
+      : state === "waiting" ? t("core-misc.connect.weixin.waiting")
+      : state === "scanned" ? t("core-misc.connect.weixin.scanned")
+      : state === "verify" ? t("core-misc.connect.weixin.verify")
+      : state === "done" ? (effErr === null ? t("core-misc.connect.weixin.made") : t("core-misc.connect.weixin.made_failed"))
+      : state === "expired" ? t("core-misc.connect.weixin.expired")
+      : regErr !== "" ? t("core-misc.connect.weixin.failed_because", { error: regErr })
+      : t("core-misc.connect.weixin.failed");
+  const out: J = {
+    rebind: typeof w.rebind === "string" ? w.rebind : null,
+    code,
+    needsVerify,
+    canVerify: !pending && needsVerify && code.trim() !== "",
+    failed: state === "expired" || state === "failed",
+    creating: w.creating === true,
+    error: effErr,
+    connect: w.connect ?? null,
+  };
+  if (reg !== null) out.registration = reg;
+  if (stateText !== null) out.stateText = stateText;
+  if ((state === "waiting" || state === "scanned") && url !== "") {
+    const qrCode = qrOf(url);
+    if (qrCode !== null) out.qr = qrCode;
   }
   return out;
 }

@@ -1,0 +1,765 @@
+import "base_codec"
+import "builders_core"
+import "crypto"
+import "host_native"
+import "locate"
+import "memory"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Wave 6 Part 1 real-disk + real-SQLite parity tests in host_upkeep:
+// - station/test/mb-live-locator.test.ts (all 9 runtimes, symlinks, history_sources, 140-source pagination, repeat/interleaved)
+// - station/test/mb-memory-merge.test.ts (real-disk memory::answer scan + decide + blobs 0600 + 150-iter seeded fuzz)
+
+fn w6_mkdir_parent_write(path : String, body : Bytes) -> Unit {
+  let parts = path.split("/")
+  if parts.length() > 1 {
+    let mut dir = ""
+    for i in 0..<(parts.length() - 1) {
+      if i > 0 { dir = dir + "/" }
+      dir = dir + parts[i]
+    }
+    if dir != "" {
+      debug_assert(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+    }
+  }
+  debug_assert(station_sys::write_file_atomic(path, body), "write " + path)
+}
+
+fn w6_put_str(path : String, text : String) -> Unit {
+  w6_mkdir_parent_write(path, text.to_bytes())
+}
+
+fn w6_cproj(dir : String) -> String {
+  match locate::claude_project(dir) {
+    Some(s) => s
+    None => panic("claude_project none for " + dir)
+  }
+}
+
+fn w6_sha256(b : Bytes) -> String {
+  crypto::sha256_hex(b)
+}
+
+// Shared frame handler matching station/src/sessions/live-locator.ts:211-212:
+// `batch` frames only collect (path|runtime) items; `done` frame alone supplies top-level (runtime, current).
+fn w6_handle_locator_frame(
+  loc : locate::Locator,
+  rid : Int,
+  hints_json : String,
+  j : base_codec::Json,
+  entries : Array[String],
+) -> Option[(String, Bool)] {
+  let ty = match base_codec::json_get(j, "type") { Some(Str(s)) => s; _ => "" }
+  if ty == "hints" || ty == "need" {
+    loc.heard("{\"type\":\"hints\",\"id\":" + rid.to_string() + ",\"hints\":" + hints_json + "}")
+    None
+  } else if ty == "found" || ty == "batch" {
+    match base_codec::json_get(j, "paths") {
+      Some(Arr(items)) => {
+        for item in items {
+          let p = match base_codec::json_get(item, "path") { Some(Str(s)) => s; _ => "" }
+          let rt = match base_codec::json_get(item, "runtime") { Some(Str(s)) => s; _ => "" }
+          entries.push(p + "|" + rt)
+        }
+      }
+      _ => ()
+    }
+    loc.heard("{\"type\":\"accepted\",\"id\":" + rid.to_string() + ",\"accepted\":true}")
+    None
+  } else if ty == "done" {
+    let done_rt = match base_codec::json_get(j, "runtime") { Some(Str(s)) => s; _ => "" }
+    let done_cur = match base_codec::json_get(j, "current") { Some(Bool(b)) => b; _ => false }
+    Some((done_rt, done_cur))
+  } else {
+    None
+  }
+}
+
+fn w6_drive_locator(
+  loc : locate::Locator,
+  emitted : Array[String],
+  id : Int,
+  key : String,
+  profiles_json : String,
+  hints_json : String,
+) -> (Bool, Array[String], String, Bool) {
+  let start_idx = emitted.length()
+  let id_tag = "\"id\":" + id.to_string()
+  loc.heard("{\"type\":\"locate\",\"id\":" + id.to_string() + ",\"key\":\"" + key + "\",\"profiles\":" + profiles_json + "}")
+  let mut cursor = start_idx
+  let mut done = false
+  let mut done_rt = ""
+  let mut done_cur = false
+  let entries : Array[String] = []
+  for _ in 0..<40 {
+    while cursor < emitted.length() {
+      let msg = emitted[cursor]
+      cursor += 1
+      if !msg.contains(id_tag) { continue }
+      match base_codec::json_parse(msg) {
+        Ok(j) => {
+          match w6_handle_locator_frame(loc, id, hints_json, j, entries) {
+            Some((rt, cur)) => {
+              done = true
+              done_rt = rt
+              done_cur = cur
+            }
+            None => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if done { break }
+  }
+  (done, entries, done_rt, done_cur)
+}
+
+fn w6_paths_eq(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+fn w6_has_suffix(paths : Array[String], suffix : String) -> Bool {
+  for p in paths {
+    if p.ends_with(suffix) { return true }
+  }
+  false
+}
+
+test "w6-live-locator: all 9 runtimes, symlinks, realpath, Codex days/hints, 140-source pagination, and repeat/interleaved parity" {
+  let data = mb2_up_dir("w6-live-locator")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  let own = data + "/own-home"
+  let linked = data + "/linked-home"
+  let real = data + "/real-work"
+  let work = data + "/work"
+  let shared_claude = data + "/transcripts/claude"
+  let shared_codex = data + "/transcripts/codex"
+  debug_assert(station_sys::mkdir_p(real), "mkdir real")
+  debug_assert(station_sys::symlink(real, work, is_dir=true), "symlink work->real")
+  debug_assert(station_sys::mkdir_p(linked), "mkdir linked")
+  debug_assert(station_sys::mkdir_p(shared_claude), "mkdir shared_claude")
+  debug_assert(station_sys::symlink(shared_claude, linked + "/projects", is_dir=true), "symlink linked/projects")
+  let real_canon = match station_sys::realpath(real) { Some(p) => p; None => real }
+
+  // 1. Claude files: realpath, symlink, elsewhere, own home, zst, moved
+  let c_real_p = shared_claude + "/" + w6_cproj(real_canon) + "/c-real.jsonl"
+  let c_link_p = shared_claude + "/" + w6_cproj(work) + "/c-link.jsonl"
+  let c_else_p = shared_claude + "/" + w6_cproj("/elsewhere") + "/c-else.jsonl"
+  let c_own_p = own + "/projects/" + w6_cproj(work) + "/c-own.jsonl"
+  let c_zst_p = shared_claude + "/" + w6_cproj(work) + "/c-zst.jsonl.zst"
+  let c_moved_p = shared_claude + "/" + w6_cproj("/moved") + "/c-moved.jsonl"
+  for p in [c_real_p, c_link_p, c_else_p, c_own_p, c_zst_p, c_moved_p] { w6_put_str(p, "") }
+
+  // 2. Codex files: by day, linked day, zst, own home, remembered rollouts
+  let x1_p = shared_codex + "/2026/11/01/rollout-2026-11-01T00-00-00-x-1.jsonl"
+  let x2_real = data + "/days/02/rollout-2026-11-02T00-00-00-x-2.jsonl"
+  let x3_p = shared_codex + "/2026/11/03/rollout-2026-11-03T00-00-00-x-3.jsonl.zst"
+  let x4_p = own + "/sessions/2026/10/09/rollout-2026-10-09T00-00-00-x-4.jsonl"
+  let x5_p = shared_codex + "/2026/11/04/rollout-2026-11-04T00-00-00-x-5.jsonl"
+  let x6_p = own + "/sessions/2026/11/05/rollout-2026-11-05T00-00-00-x-6.jsonl"
+  for p in [x1_p, x2_real, x3_p, x4_p, x5_p] { w6_put_str(p, "") }
+  debug_assert(station_sys::mkdir_p(shared_codex + "/2026/11"), "mkdir codex/2026/11")
+  debug_assert(station_sys::symlink(data + "/days/02", shared_codex + "/2026/11/02", is_dir=true), "symlink codex day 02")
+
+  // 3. DSH versions (2, 10, 010, 9 valid; vx invalid), Grok .zst, Cursor/Devin/Hermes/Agy/Copilot + own cursor-2
+  for v in ["2", "10", "010", "9", "x"] {
+    w6_put_str(data + "/transcripts/dsh/-w/d-1/session.v" + v + ".jsonl", "")
+  }
+  w6_put_str(data + "/transcripts/grok/-w/g-1/chat_history.jsonl.zst", "")
+  for rt in ["cursor", "devin", "hermes", "agy", "copilot"] {
+    w6_put_str(data + "/transcripts/" + rt + "/" + rt + "-1.jsonl", "")
+  }
+  w6_put_str(own + "/cursor/sessions/cursor-2.jsonl", "")
+
+  // 4. 140-source pagination files
+  for id in ["m-0", "m-64", "m-128", "m-current"] {
+    w6_put_str(shared_claude + "/" + w6_cproj("/w") + "/" + id + ".jsonl", "")
+  }
+
+  // Seed SQLite sessions + runtime_sessions
+  mb2_up_tx(db, fn(tx : sql_db::Db) -> Unit {
+    mb2_up_run(
+      tx,
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,cwd,token,runtime_session_id,created_at,last_active_at,ws) VALUES" +
+      "('claude','ember','claude','claude','own',?1,'/moved','t-claude','c-zst',1,1,'mine')," +
+      "('codex','ember','codex','codex','own','/w',NULL,'t-codex','x-6',1,1,'mine')," +
+      "('mixed','ember','mixed','dsh','own','/w','/w','t-mixed','agy-1',1,1,'mine')," +
+      "('many','ember','many','claude','own','/w',NULL,'t-many','m-current',1,1,'mine')," +
+      "('unknown','ember','unknown','unknown','own','/w',NULL,'t-unknown','u-2',1,1,'mine')," +
+      "('empty','ember','empty','claude','own','/w',NULL,'t-empty',NULL,1,1,'mine')",
+      [base_codec::json_str(work)],
+    )
+    let claude_rs : Array[(String, Option[String], Option[String])] = [
+      ("c-real", Some("claude"), Some("own")),
+      ("c-link", None, Some("linked")),
+      ("c-else", Some("claude"), None),
+      ("c-own", Some("claude"), Some("own")),
+      ("c-zst", Some("claude"), Some("gone")),
+      ("c-moved", Some("claude"), Some("linked")),
+      ("c-none", Some("claude"), None),
+    ]
+    for i in 0..<claude_rs.length() {
+      let r = claude_rs[i]
+      let rt_j = match r.1 { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      let pr_j = match r.2 { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      mb2_up_run(tx, "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('claude',?1,?2,?3,?4)", [base_codec::json_str(r.0), pr_j, base_codec::json_int(i), rt_j])
+    }
+    let codex_rs : Array[(String, Option[String], Option[String])] = [
+      ("x-1", None, None),
+      ("x-2", Some("codex"), Some("own")),
+      ("x-3", Some("codex"), None),
+      ("x-4", Some("codex"), Some("own")),
+      ("x-5", Some("codex"), None),
+      ("x-6", Some("codex"), Some("own")),
+    ]
+    for i in 0..<codex_rs.length() {
+      let r = codex_rs[i]
+      let rt_j = match r.1 { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      let pr_j = match r.2 { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      mb2_up_run(tx, "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('codex',?1,?2,?3,?4)", [base_codec::json_str(r.0), pr_j, base_codec::json_int(i), rt_j])
+    }
+    let mixed_rs : Array[(String, String, Option[String])] = [
+      ("d-1", "dsh", None),
+      ("g-1", "grok", None),
+      ("cursor-1", "cursor", None),
+      ("cursor-2", "cursor", Some("own")),
+      ("devin-1", "devin", None),
+      ("hermes-1", "hermes", None),
+      ("agy-1", "agy", None),
+      ("copilot-1", "copilot", None),
+      ("u-1", "unknown", None),
+    ]
+    for i in 0..<mixed_rs.length() {
+      let r = mixed_rs[i]
+      let pr_j = match r.2 { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+      mb2_up_run(tx, "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('mixed',?1,?2,?3,?4)", [base_codec::json_str(r.0), pr_j, base_codec::json_int(i), base_codec::json_str(r.1)])
+    }
+    for i in 0..<140 {
+      let id = if i == 7 { "m-current" } else { "m-" + i.to_string() }
+      mb2_up_run(tx, "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('many',?1,NULL,?2,'claude')", [base_codec::json_str(id), base_codec::json_int(i)])
+    }
+    mb2_up_run(tx, "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('unknown','u-2',NULL,0,'claude')", [])
+  })
+
+  let profiles_json = "[{\"id\":\"own\",\"home\":\"" + own + "\"},{\"id\":\"linked\",\"home\":\"" + linked + "\"},{\"id\":\"gone\",\"home\":\"" + data + "/no-home\"}]"
+  let hints_json = "{\"elsewhere\":[[\"" + shared_claude + "\\u0000c-else\",\"" + c_else_p + "\"]],\"rollouts\":[],\"said\":[[\"x-5\",\"" + x5_p + "\"],[\"x-6\",\"" + x6_p + "\"]]}"
+
+  let emitted : Array[String] = []
+  let loc = locate::Locator::new(
+    builders_core::ShellClient::new(),
+    db,
+    data,
+    "/",
+    emit=Some(fn(line : String) -> Unit { emitted.push(line) }),
+  )
+
+  // Verify each session twice with full (path|runtime, done.runtime, done.current) deep equality
+  let (c_ok, c_paths, c_rt, c_cur) = w6_drive_locator(loc, emitted, 1, "claude", profiles_json, hints_json)
+  debug_assert(c_ok && c_paths.length() == 6 && c_rt == "claude" && c_cur, "claude locate done with exact 6 paths, runtime=claude, current=true")
+  for suf in ["c-real.jsonl|claude", "c-link.jsonl|claude", "c-else.jsonl|claude", "c-own.jsonl|claude", "c-zst.jsonl|claude", "c-moved.jsonl|claude"] {
+    debug_assert(w6_has_suffix(c_paths, suf), "claude missing " + suf)
+  }
+  debug_assert(!w6_has_suffix(c_paths, "c-none.jsonl|claude"), "claude must not include c-none")
+  let (c_ok2, c_paths2, c_rt2, c_cur2) = w6_drive_locator(loc, emitted, 2, "claude", profiles_json, hints_json)
+  debug_assert(c_ok2 && c_rt2 == c_rt && c_cur2 == c_cur && w6_paths_eq(c_paths, c_paths2), "claude repeat deep-equal")
+
+  let (x_ok, x_paths, x_rt, x_cur) = w6_drive_locator(loc, emitted, 3, "codex", profiles_json, hints_json)
+  debug_assert(x_ok && x_paths.length() == 5 && x_rt == "codex" && !x_cur, "codex locate done with exact 5 paths, runtime=codex, current=false")
+  for suf in ["x-1.jsonl|codex", "x-2.jsonl|codex", "x-3.jsonl|codex", "x-4.jsonl|codex", "x-5.jsonl|codex"] {
+    debug_assert(w6_has_suffix(x_paths, suf), "codex missing " + suf)
+  }
+  let (x_ok2, x_paths2, x_rt2, x_cur2) = w6_drive_locator(loc, emitted, 30, "codex", profiles_json, hints_json)
+  debug_assert(x_ok2 && x_rt2 == x_rt && x_cur2 == x_cur && w6_paths_eq(x_paths, x_paths2), "codex repeat deep-equal")
+
+  let (m_ok, m_paths, m_rt, m_cur) = w6_drive_locator(loc, emitted, 4, "mixed", profiles_json, hints_json)
+  debug_assert(m_ok && m_paths.length() == 8 && m_rt == "dsh" && m_cur, "mixed locate done with exact 8 paths, runtime=dsh, current=true")
+  for suf in ["chat_history.jsonl|grok", "cursor-1.jsonl|cursor", "cursor-2.jsonl|cursor", "devin-1.jsonl|devin", "hermes-1.jsonl|hermes", "agy-1.jsonl|agy", "copilot-1.jsonl|copilot"] {
+    debug_assert(w6_has_suffix(m_paths, suf), "mixed missing " + suf)
+  }
+  debug_assert(w6_has_suffix(m_paths, "session.v010.jsonl|dsh") || w6_has_suffix(m_paths, "session.v10.jsonl|dsh"), "mixed picks highest numeric dsh version (10) with runtime=dsh")
+  debug_assert(!w6_has_suffix(m_paths, "session.v2.jsonl|dsh") && !w6_has_suffix(m_paths, "session.v9.jsonl|dsh"), "mixed excludes older dsh versions")
+  debug_assert(!w6_has_suffix(m_paths, "session.vx.jsonl|dsh"), "mixed must exclude session.vx.jsonl")
+  debug_assert(!w6_has_suffix(m_paths, "u-1.jsonl|unknown"), "mixed must exclude unknown runtime u-1")
+  let (m_ok2, m_paths2, m_rt2, m_cur2) = w6_drive_locator(loc, emitted, 40, "mixed", profiles_json, hints_json)
+  debug_assert(m_ok2 && m_rt2 == m_rt && m_cur2 == m_cur && w6_paths_eq(m_paths, m_paths2), "mixed repeat deep-equal")
+
+  let (many_ok, many_paths, many_rt, many_cur) = w6_drive_locator(loc, emitted, 5, "many", profiles_json, hints_json)
+  debug_assert(many_ok && many_paths.length() == 4 && many_rt == "claude" && many_cur, "many locate done with exact 4 paths, runtime=claude, current=true")
+  for suf in ["m-0.jsonl|claude", "m-64.jsonl|claude", "m-128.jsonl|claude", "m-current.jsonl|claude"] {
+    debug_assert(w6_has_suffix(many_paths, suf), "many missing " + suf)
+  }
+  let (many_ok2, many_paths2, many_rt2, many_cur2) = w6_drive_locator(loc, emitted, 50, "many", profiles_json, hints_json)
+  debug_assert(many_ok2 && many_rt2 == many_rt && many_cur2 == many_cur && w6_paths_eq(many_paths, many_paths2), "many repeat deep-equal")
+
+  let (unk_ok, unk_paths, unk_rt, unk_cur) = w6_drive_locator(loc, emitted, 6, "unknown", profiles_json, hints_json)
+  debug_assert(unk_ok && unk_paths.length() == 0 && !unk_cur, "unknown session yields 0 paths")
+  let (emp_ok, emp_paths, emp_rt, emp_cur) = w6_drive_locator(loc, emitted, 7, "empty", profiles_json, hints_json)
+  debug_assert(emp_ok && emp_paths.length() == 0 && emp_rt == "claude" && !emp_cur, "empty session yields 0 paths")
+  let (mis_ok, mis_paths, _mis_rt, mis_cur) = w6_drive_locator(loc, emitted, 8, "missing", profiles_json, hints_json)
+  debug_assert(mis_ok && mis_paths.length() == 0 && !mis_cur, "missing session yields 0 paths")
+
+  // Interleaved concurrent locates for all 6 sessions simultaneously (reusing w6_handle_locator_frame)
+  let keys_all = ["claude", "codex", "mixed", "many", "unknown", "empty"]
+  let expected_all = [c_paths, x_paths, m_paths, many_paths, unk_paths, emp_paths]
+  let expected_rt = [c_rt, x_rt, m_rt, many_rt, unk_rt, emp_rt]
+  let expected_cur = [c_cur, x_cur, m_cur, many_cur, unk_cur, emp_cur]
+  let cur_start = emitted.length()
+  let got_all : Array[Array[String]] = [[], [], [], [], [], []]
+  let got_rt : Array[String] = ["", "", "", "", "", ""]
+  let got_cur : Array[Bool] = [false, false, false, false, false, false]
+  let done_all : Array[Bool] = [false, false, false, false, false, false]
+  for i in 0..<keys_all.length() {
+    let rid = 100 + i
+    loc.heard("{\"type\":\"locate\",\"id\":" + rid.to_string() + ",\"key\":\"" + keys_all[i] + "\",\"profiles\":" + profiles_json + "}")
+  }
+  let mut icur = cur_start
+  for _ in 0..<60 {
+    while icur < emitted.length() {
+      let msg = emitted[icur]
+      icur += 1
+      match base_codec::json_parse(msg) {
+        Ok(j) => {
+          let rid = match base_codec::json_get(j, "id") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+          let idx = rid - 100
+          if idx >= 0 && idx < keys_all.length() {
+            match w6_handle_locator_frame(loc, rid, hints_json, j, got_all[idx]) {
+              Some((rt, cur)) => {
+                got_rt[idx] = rt
+                got_cur[idx] = cur
+                done_all[idx] = true
+              }
+              None => ()
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    let mut all_finished = true
+    for d in done_all { if !d { all_finished = false } }
+    if all_finished { break }
+  }
+  for i in 0..<keys_all.length() {
+    debug_assert(done_all[i], "interleaved locate finished for " + keys_all[i])
+    debug_assert(got_rt[i] == expected_rt[i], "interleaved done.runtime exact for " + keys_all[i])
+    debug_assert(got_cur[i] == expected_cur[i], "interleaved done.current exact for " + keys_all[i])
+    debug_assert(w6_paths_eq(got_all[i], expected_all[i]), "interleaved path+runtime deep-equal for " + keys_all[i])
+  }
+
+  db.close()
+  host_native::release_shell()
+  mb2_up_rm_rf(data)
+}
+
+fn w6_rec(
+  hash : String,
+  at : Int,
+  by : String,
+  prev : Array[String],
+  size : Int,
+  mode : Int,
+  origin : Bool,
+) -> base_codec::Json {
+  let prev_j : Array[base_codec::Json] = []
+  for p in prev { prev_j.push(base_codec::json_str(p)) }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("hash", base_codec::json_str(hash)),
+    ("at", base_codec::json_int(at)),
+    ("by", base_codec::json_str(by)),
+    ("prev", base_codec::json_arr(prev_j)),
+    ("size", base_codec::json_int(size)),
+    ("mode", base_codec::json_int(mode)),
+  ]
+  if origin { fields.push(("origin", base_codec::json_bool(true))) }
+  base_codec::json_obj(fields)
+}
+
+test "w6-memory-merge: real-disk scan, blobs 0600, empty/private/held rules, decide cases, and 150-iter seeded fuzz" {
+  let root = mb2_up_dir("w6-mem-merge")
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  let host = memory::MemoryHost::new()
+  let client = builders_core::ShellClient::new()
+
+  // Part 1: real-disk scan covering all mb-memory-merge.test.ts lines 318-423 rules
+  let home = root + "/home"
+  let put_m = fn(rel : String, body : Bytes, mode : Int) -> Unit {
+    let p = home + "/" + rel
+    w6_mkdir_parent_write(p, body)
+    if station_sys::os_name() != "win32" {
+      debug_assert(station_sys::chmod(p, mode), "chmod " + rel)
+    }
+  }
+  put_m("MEMORY.md", "# 全局记忆\n- 一条。\n".to_bytes(), 420)
+  put_m("skills/proj/SKILL.md", "---\nname: proj\n---\n- a\n".to_bytes(), 420)
+  put_m("skills/proj/run.sh", "#!/bin/sh\n".to_bytes(), 493)
+  put_m("skills/proj/key", "secret\n".to_bytes(), 384) // 0o600: excluded!
+  put_m("skills/proj/b/c/d.txt", "deep\n".to_bytes(), 420)
+  put_m("skills/proj/a.txt", "a\n".to_bytes(), 420)
+  put_m("skills/proj/node_modules/x.js", "x\n".to_bytes(), 420)
+  put_m("skills/proj/.hidden", "h\n".to_bytes(), 420)
+  put_m("skills/proj/bad:name", "n\n".to_bytes(), 420)
+  let bin_b = Bytes::new(4)
+  bin_b[0] = 0 as Byte; bin_b[1] = 1 as Byte; bin_b[2] = 2 as Byte; bin_b[3] = 255 as Byte
+  put_m("skills/proj/bin", bin_b, 420)
+  debug_assert(station_sys::symlink(home + "/skills/proj/a.txt", home + "/skills/proj/link.txt", is_dir=false), "symlink link.txt")
+  put_m("skills/draft/notes.md", "- later\n".to_bytes(), 420)
+  put_m("skills/stillfail-jobs/SKILL.md", "built in\n".to_bytes(), 420)
+  put_m("skills/__pycache__/SKILL.md", "x\n".to_bytes(), 420)
+  debug_assert(station_sys::symlink(home + "/skills/proj", home + "/skills/linked", is_dir=true), "symlink linked")
+  put_m("skills/loose.md", "x\n".to_bytes(), 420)
+  put_m("skills/con/SKILL.md", "x\n".to_bytes(), 420)
+  put_m("skills/trail./SKILL.md", "x\n".to_bytes(), 420)
+  // Over-limits: many (>200 files), large (>512KiB), heavy (>4MiB); edge (exact 512KiB)
+  put_m("skills/many/SKILL.md", "---\nname: many\n---\n".to_bytes(), 420)
+  for i in 0..<200 { put_m("skills/many/f" + i.to_string(), "i\n".to_bytes(), 420) }
+  put_m("skills/large/SKILL.md", "---\nname: large\n---\n".to_bytes(), 420)
+  put_m("skills/large/big", Bytes::new(512 * 1024 + 1), 420)
+  put_m("skills/heavy/SKILL.md", "---\nname: heavy\n---\n".to_bytes(), 420)
+  for i in 0..<9 { put_m("skills/heavy/part" + i.to_string(), Bytes::new(500 * 1024), 420) }
+  put_m("skills/edge/SKILL.md", "---\nname: edge\n---\n".to_bytes(), 420)
+  put_m("skills/edge/exact", Bytes::new(512 * 1024), 420)
+  put_m("skills/中文技能/SKILL.md", "---\nname: 中文技能\n---\n- 中\n".to_bytes(), 420)
+  put_m("skills/Ünï/SKILL.md", "---\nname: Ünï\n---\n".to_bytes(), 420)
+
+  let blobs1 = root + "/blobs1"
+  debug_assert(station_sys::mkdir_p(blobs1), "mkdir blobs1")
+  let scan_res = match memory::answer(
+    host,
+    base_codec::json_obj([
+      ("op", base_codec::json_str("scan")),
+      ("dir", base_codec::json_str(home)),
+      ("blobs", base_codec::json_str(blobs1)),
+      ("kept", base_codec::json_obj([])),
+      ("builtin", base_codec::json_arr([base_codec::json_str("stillfail-jobs")])),
+      ("skipped", base_codec::json_arr([base_codec::json_str("node_modules"), base_codec::json_str("__pycache__")])),
+      ("fileMost", base_codec::json_int(512 * 1024)),
+      ("skillMost", base_codec::json_int(4 * 1024 * 1024)),
+      ("skillFiles", base_codec::json_int(200)),
+    ]),
+    "/",
+  ) {
+    Ok(j) => j
+    Err(e) => panic("scan failed: " + e)
+  }
+  let files_arr = match base_codec::json_get(scan_res, "files") { Some(Arr(a)) => a; _ => panic("no files") }
+  let held_arr = match base_codec::json_get(scan_res, "held") { Some(Arr(a)) => a; _ => panic("no held") }
+  let got_paths : Array[String] = []
+  let kept_pairs : Array[(String, base_codec::Json)] = []
+  for f in files_arr {
+    let p = match base_codec::json_get(f, "path") { Some(Str(s)) => s; _ => "" }
+    let h = match base_codec::json_get(f, "hash") { Some(Str(s)) => s; _ => "" }
+    let sz = match base_codec::json_get(f, "size") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+    let fm = match base_codec::json_get(f, "mode") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+    got_paths.push(p)
+    kept_pairs.push((p, base_codec::json_str(h)))
+    // Verify exact blob bytes, hash, size, and mode (mb-memory-merge.test.ts:366-374)
+    let orig_b = match client.read_bytes(home + "/" + p) { Ok(Some(b)) => b; _ => panic("read orig " + p) }
+    let blob_b = match client.read_bytes(blobs1 + "/" + h) { Ok(Some(b)) => b; _ => panic("read blob " + p) }
+    debug_assert(sz == orig_b.length(), "scan size matches disk for " + p)
+    debug_assert(h == w6_sha256(orig_b), "scan hash matches sha256 for " + p)
+    debug_assert(blob_b.length() == orig_b.length() && w6_sha256(blob_b) == h, "blob bytes exact for " + p)
+    if station_sys::os_name() != "win32" {
+      let want_mode = if p == "skills/proj/run.sh" { 493 } else { 420 }
+      debug_assert(fm == want_mode, "scan mode exact for " + p)
+      match lstat_fields(blobs1 + "/" + h) {
+        Some(fields) => debug_assert((mode_of(fields) & 511) == 384, "blob 0600 for " + p)
+        None => panic("missing blob stat")
+      }
+    }
+  }
+  // Exact path ordering & set parity (mb-memory-merge.test.ts:366)
+  let want_order_unix = [
+    "MEMORY.md",
+    "skills/edge/SKILL.md",
+    "skills/edge/exact",
+    "skills/proj/SKILL.md",
+    "skills/proj/a.txt",
+    "skills/proj/b/c/d.txt",
+    "skills/proj/bin",
+    "skills/proj/run.sh",
+    "skills/Ünï/SKILL.md",
+    "skills/中文技能/SKILL.md",
+  ]
+  if station_sys::os_name() != "win32" {
+    debug_assert(w6_paths_eq(got_paths, want_order_unix), "scan paths & order exact")
+    debug_assert(!got_paths.contains("skills/proj/key"), "0600 skill file omitted on Unix")
+  } else {
+    for must_have in want_order_unix {
+      debug_assert(got_paths.contains(must_have), "scan missing " + must_have)
+    }
+  }
+  for must_omit in ["skills/proj/node_modules/x.js", "skills/proj/.hidden", "skills/proj/bad:name", "skills/proj/link.txt", "skills/draft/notes.md", "skills/stillfail-jobs/SKILL.md", "skills/__pycache__/SKILL.md", "skills/linked/SKILL.md", "skills/loose.md", "skills/con/SKILL.md", "skills/trail./SKILL.md", "skills/many/SKILL.md", "skills/large/SKILL.md", "skills/heavy/SKILL.md"] {
+    debug_assert(!got_paths.contains(must_omit), "scan must omit " + must_omit)
+  }
+  let held_strs : Array[String] = []
+  for h in held_arr {
+    match h { Str(s) => held_strs.push(s); _ => () }
+  }
+  for must_hold in ["skills/many/", "skills/large/", "skills/heavy/", "skills/linked/", "skills/loose.md/"] {
+    debug_assert(held_strs.contains(must_hold), "held missing " + must_hold)
+  }
+
+  // Kept files are NOT rewritten to a fresh blobs dir
+  let blobs2 = root + "/blobs2"
+  debug_assert(station_sys::mkdir_p(blobs2), "mkdir blobs2")
+  let scan2 = match memory::answer(
+    host,
+    base_codec::json_obj([
+      ("op", base_codec::json_str("scan")),
+      ("dir", base_codec::json_str(home)),
+      ("blobs", base_codec::json_str(blobs2)),
+      ("kept", base_codec::json_obj(kept_pairs)),
+      ("builtin", base_codec::json_arr([base_codec::json_str("stillfail-jobs")])),
+      ("skipped", base_codec::json_arr([base_codec::json_str("node_modules"), base_codec::json_str("__pycache__")])),
+      ("fileMost", base_codec::json_int(512 * 1024)),
+      ("skillMost", base_codec::json_int(4 * 1024 * 1024)),
+      ("skillFiles", base_codec::json_int(200)),
+    ]),
+    "/",
+  ) {
+    Ok(j) => j
+    Err(e) => panic("scan2 failed: " + e)
+  }
+  let files2 = match base_codec::json_get(scan2, "files") { Some(Arr(a)) => a; _ => panic("no files2") }
+  debug_assert(files2.length() == files_arr.length(), "kept scan returns same file count")
+  for kp in kept_pairs {
+    let h = match kp.1 { Str(s) => s; _ => "" }
+    debug_assert(lstat_fields(blobs2 + "/" + h).is_none(), "kept blob must not be rewritten")
+  }
+
+  // Empty MEMORY.md vs 0600 MEMORY.md (still synced as 0644) vs 0600 skill file (omitted)
+  let h_empty = root + "/home-empty"
+  w6_put_str(h_empty + "/MEMORY.md", "# still.fail memory\n")
+  let b_empty = root + "/blobs-empty"
+  debug_assert(station_sys::mkdir_p(b_empty), "mkdir b_empty")
+  let r_empty = match memory::answer(
+    host,
+    base_codec::json_obj([
+      ("op", base_codec::json_str("scan")),
+      ("dir", base_codec::json_str(h_empty)),
+      ("blobs", base_codec::json_str(b_empty)),
+      ("kept", base_codec::json_obj([])),
+      ("builtin", base_codec::json_arr([])),
+      ("skipped", base_codec::json_arr([])),
+      ("fileMost", base_codec::json_int(512 * 1024)),
+      ("skillMost", base_codec::json_int(4 * 1024 * 1024)),
+      ("skillFiles", base_codec::json_int(200)),
+    ]),
+    "/",
+  ) { Ok(j) => j; Err(e) => panic(e) }
+  let ef = match base_codec::json_get(r_empty, "files") { Some(Arr(a)) => a[0]; _ => panic("no empty file") }
+  debug_assert(base_codec::json_get(ef, "empty") is Some(Bool(true)), "empty MEMORY.md flagged empty:true")
+  let eh = match base_codec::json_get(ef, "hash") { Some(Str(s)) => s; _ => "" }
+  debug_assert(lstat_fields(b_empty + "/" + eh).is_none(), "empty MEMORY.md not written to blobs")
+
+  if station_sys::os_name() != "win32" {
+    let h_priv = root + "/home-priv"
+    w6_put_str(h_priv + "/MEMORY.md", "- one\n")
+    debug_assert(station_sys::chmod(h_priv + "/MEMORY.md", 384), "chmod MEMORY.md 0600")
+    w6_put_str(h_priv + "/skills/p/SKILL.md", "- a\n")
+    debug_assert(station_sys::chmod(h_priv + "/skills/p/SKILL.md", 420), "chmod SKILL.md 0644")
+    w6_put_str(h_priv + "/skills/p/secret", "key\n")
+    debug_assert(station_sys::chmod(h_priv + "/skills/p/secret", 384), "chmod secret 0600")
+    let b_priv = root + "/blobs-priv"
+    debug_assert(station_sys::mkdir_p(b_priv), "mkdir b_priv")
+    let r_priv = match memory::answer(
+      host,
+      base_codec::json_obj([
+        ("op", base_codec::json_str("scan")),
+        ("dir", base_codec::json_str(h_priv)),
+        ("blobs", base_codec::json_str(b_priv)),
+        ("kept", base_codec::json_obj([])),
+        ("builtin", base_codec::json_arr([])),
+        ("skipped", base_codec::json_arr([])),
+        ("fileMost", base_codec::json_int(512 * 1024)),
+        ("skillMost", base_codec::json_int(4 * 1024 * 1024)),
+        ("skillFiles", base_codec::json_int(200)),
+      ]),
+      "/",
+    ) { Ok(j) => j; Err(e) => panic(e) }
+    let pf = match base_codec::json_get(r_priv, "files") { Some(Arr(a)) => a; _ => panic("no priv files") }
+    debug_assert(pf.length() == 2, "0600 MEMORY.md included and 0600 skill secret excluded")
+    let pf0_mode = match base_codec::json_get(pf[0], "mode") { Some(Num(d, _)) => d.to_int(); _ => 0 }
+    debug_assert(pf0_mode == 420, "0600 MEMORY.md normalized to 0644")
+  }
+
+  // Part 2: real-disk memory::answer("decide") deterministic cases + 150-iter seeded fuzz
+  let st_a = w4_up_repeat("a", 64)
+  let st_b = w4_up_repeat("b", 64)
+  let names_j = base_codec::json_obj([(st_a, base_codec::json_str("ccvm")), (st_b, base_codec::json_str("Mini 1"))])
+  let blobs_d = root + "/blobs-decide"
+  debug_assert(station_sys::mkdir_p(blobs_d), "mkdir blobs_d")
+
+  let base_t = "- one\n- two\n"
+  let mine_t = "- one\n- two\n- mine\n"
+  let theirs_t = "- zero\n- one\n- two\n"
+  let hb = w6_sha256(base_t.to_bytes())
+  let hm = w6_sha256(mine_t.to_bytes())
+  let ht = w6_sha256(theirs_t.to_bytes())
+  w6_put_str(blobs_d + "/" + hb, base_t)
+  w6_put_str(blobs_d + "/" + hm, mine_t)
+
+  // 3-way clean merge -> writes merged blob 0600 containing both mine & theirs
+  let d_merge = match memory::answer(
+    host,
+    base_codec::json_obj([
+      ("op", base_codec::json_str("decide")),
+      ("path", base_codec::json_str("MEMORY.md")),
+      ("mine", w6_rec(hm, 2, st_a, [hb], mine_t.length(), 420, false)),
+      ("theirs", w6_rec(ht, 3, st_b, [hb], theirs_t.length(), 420, false)),
+      ("blobs", base_codec::json_str(blobs_d)),
+      ("given", base_codec::json_obj([(ht, base_codec::json_str(base_codec::hex_encode(theirs_t.to_bytes())))])),
+      ("names", names_j),
+      ("prevMost", base_codec::json_int(32)),
+    ]),
+    "/",
+  ) { Ok(j) => j; Err(e) => panic("decide merge failed: " + e) }
+  debug_assert(base_codec::json_get(d_merge, "kind") is Some(Str("merge")), "3-way merge returns kind=merge")
+  let mrec = match base_codec::json_get(d_merge, "rec") { Some(r) => r; None => panic("no rec") }
+  let mhash = match base_codec::json_get(mrec, "hash") { Some(Str(s)) => s; _ => panic("no hash") }
+  let mbytes = match client.read_bytes(blobs_d + "/" + mhash) { Ok(Some(b)) => b; _ => panic("merged blob missing") }
+  debug_assert(mbytes.to_string() == "- zero\n- one\n- two\n- mine\n", "3-way merged content exact: " + mbytes.to_string())
+  if station_sys::os_name() != "win32" {
+    match lstat_fields(blobs_d + "/" + mhash) {
+      Some(fields) => debug_assert((mode_of(fields) & 511) == 384, "merged blob 0600")
+      None => panic("missing merged blob stat")
+    }
+  }
+
+  // Binary non-text conflict -> kept beside, never line-merged
+  let bin1 = Bytes::new(3); bin1[0] = 0 as Byte; bin1[1] = 1 as Byte; bin1[2] = 255 as Byte
+  let bin2 = Bytes::new(3); bin2[0] = 237 as Byte; bin2[1] = 160 as Byte; bin2[2] = 128 as Byte
+  let hbin1 = w6_sha256(bin1); let hbin2 = w6_sha256(bin2)
+  w6_mkdir_parent_write(blobs_d + "/" + hbin1, bin1)
+  let d_bin = match memory::answer(
+    host,
+    base_codec::json_obj([
+      ("op", base_codec::json_str("decide")),
+      ("path", base_codec::json_str("skills/p/blob")),
+      ("mine", w6_rec(hbin1, 2, st_a, [hb], 3, 420, false)),
+      ("theirs", w6_rec(hbin2, 3, st_b, [hb], 3, 420, false)),
+      ("blobs", base_codec::json_str(blobs_d)),
+      ("given", base_codec::json_obj([(hbin2, base_codec::json_str(base_codec::hex_encode(bin2)))])),
+      ("names", names_j),
+      ("prevMost", base_codec::json_int(32)),
+    ]),
+    "/",
+  ) { Ok(j) => j; Err(e) => panic("decide bin failed: " + e) }
+  debug_assert(base_codec::json_get(d_bin, "kind") is Some(Str("merge")), "binary conflict produces merge+beside")
+  debug_assert(base_codec::json_get(d_bin, "beside") is Some(Obj(_)), "binary conflict records beside path")
+
+  // 150-iteration deterministic seeded fuzz over memory::answer("decide") with exact expected kind & content assertions
+  let words = ["a", "b", "- x", "- y", "# h", "中文"]
+  let mut rng_s = 23L
+  let next_r = fn() -> Int {
+    rng_s = (rng_s * 1103515245L + 12345L) & 0x7FFFFFFFL
+    (rng_s >> 16L).to_int()
+  }
+  let mk_doc = fn(tag : String) -> String {
+    let n = 2 + (next_r() % 4)
+    let sb = StringBuilder::new()
+    for k in 0..<n {
+      sb.write_string(tag + "-" + k.to_string() + "-" + words[next_r() % words.length()] + "\n")
+    }
+    sb.to_string()
+  }
+  let mut take_cnt = 0
+  let mut keep_cnt = 0
+  let mut merge_cnt = 0
+  for i in 0..<150 {
+    let bdoc = mk_doc("base" + i.to_string())
+    let mine_tail = "- mine-only-" + i.to_string() + "\n"
+    let theirs_head = "- theirs-only-" + i.to_string() + "\n"
+    let mdoc = bdoc + mine_tail
+    let tdoc = theirs_head + bdoc
+    let h0 = w6_sha256(bdoc.to_bytes())
+    let h1 = w6_sha256(mdoc.to_bytes())
+    let h2 = w6_sha256(tdoc.to_bytes())
+    w6_put_str(blobs_d + "/" + h0, bdoc)
+    w6_put_str(blobs_d + "/" + h1, mdoc)
+    let path = if i % 2 == 0 { "MEMORY.md" } else { "skills/p/SKILL.md" }
+    let mode_case = i % 5
+    let ask_fields : Array[(String, base_codec::Json)] = [
+      ("op", base_codec::json_str("decide")),
+      ("path", base_codec::json_str(path)),
+      ("blobs", base_codec::json_str(blobs_d)),
+      ("names", names_j),
+      ("prevMost", base_codec::json_int(32)),
+    ]
+    let want_kind = if mode_case == 0 {
+      // No local record -> MUST take
+      ask_fields.push(("theirs", w6_rec(h2, 2, st_b, [], tdoc.length(), 420, false)))
+      ask_fields.push(("given", base_codec::json_obj([(h2, base_codec::json_str(base_codec::hex_encode(tdoc.to_bytes())))])))
+      "take"
+    } else if mode_case == 1 {
+      // Identical hash with mine newer (at=3 > at=2) -> MUST keep
+      ask_fields.push(("mine", w6_rec(h1, 3, st_a, [h0], mdoc.length(), 420, false)))
+      ask_fields.push(("theirs", w6_rec(h1, 2, st_b, [h0], mdoc.length(), 420, false)))
+      ask_fields.push(("given", base_codec::json_obj([])))
+      "keep"
+    } else if mode_case == 2 {
+      // theirs is strict descendant of mine -> MUST take
+      ask_fields.push(("mine", w6_rec(h1, 2, st_a, [h0], mdoc.length(), 420, false)))
+      ask_fields.push(("theirs", w6_rec(h2, 3, st_b, [h1], tdoc.length(), 420, false)))
+      ask_fields.push(("given", base_codec::json_obj([(h2, base_codec::json_str(base_codec::hex_encode(tdoc.to_bytes())))])))
+      "take"
+    } else if mode_case == 3 {
+      // mine is strict descendant of theirs -> MUST keep
+      ask_fields.push(("mine", w6_rec(h1, 3, st_a, [h2], mdoc.length(), 420, false)))
+      ask_fields.push(("theirs", w6_rec(h2, 2, st_b, [h0], tdoc.length(), 420, false)))
+      ask_fields.push(("given", base_codec::json_obj([])))
+      "keep"
+    } else {
+      // Divergent 3-way merge from shared base h0 -> MUST merge with exact bytes theirs_head + bdoc + mine_tail
+      ask_fields.push(("mine", w6_rec(h1, 2, st_a, [h0], mdoc.length(), 420, false)))
+      ask_fields.push(("theirs", w6_rec(h2, 3, st_b, [h0], tdoc.length(), 420, false)))
+      ask_fields.push(("given", base_codec::json_obj([(h2, base_codec::json_str(base_codec::hex_encode(tdoc.to_bytes())))])))
+      "merge"
+    }
+    let r = match memory::answer(host, base_codec::json_obj(ask_fields), "/") {
+      Ok(j) => j
+      Err(e) => panic("fuzz decide " + i.to_string() + ": " + e)
+    }
+    let kind = match base_codec::json_get(r, "kind") { Some(Str(s)) => s; _ => panic("bad kind") }
+    debug_assert(kind == want_kind, "fuzz " + i.to_string() + " expected " + want_kind + ", got " + kind)
+    if kind == "take" {
+      take_cnt += 1
+      debug_assert(base_codec::json_get(r, "content") is Some(Bool(true)), "take has content=true")
+    } else if kind == "keep" {
+      keep_cnt += 1
+    } else {
+      merge_cnt += 1
+      let rec = match base_codec::json_get(r, "rec") { Some(x) => x; None => panic("no merge rec") }
+      let rh = match base_codec::json_get(rec, "hash") { Some(Str(s)) => s; _ => panic("no rh") }
+      let rsz = match base_codec::json_get(rec, "size") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+      let prev_arr = match base_codec::json_get(rec, "prev") {
+        Some(Arr(a)) => a
+        _ => panic("merge rec missing prev array")
+      }
+      let prev_strs : Array[String] = []
+      for pv in prev_arr {
+        match pv { Str(s) => prev_strs.push(s); _ => panic("non-string in prev") }
+      }
+      debug_assert(w6_paths_eq(prev_strs, [h2, h0, h1]), "fuzz " + i.to_string() + " exact prev=[h2, h0, h1]")
+      debug_assert(base_codec::json_get(r, "beside") is None || base_codec::json_get(r, "beside") is Some(Null), "clean 3-way merge has no beside")
+      let bl = match client.read_bytes(blobs_d + "/" + rh) { Ok(Some(b)) => b; _ => panic("missing fuzz merged blob") }
+      let want_merged = theirs_head + bdoc + mine_tail
+      debug_assert(bl.to_string() == want_merged, "fuzz " + i.to_string() + " exact 3-way merged text")
+      debug_assert(rsz == bl.length() && w6_sha256(bl) == rh, "fuzz merged blob size & sha256 match rec")
+    }
+  }
+  debug_assert(take_cnt == 60 && keep_cnt == 60 && merge_cnt == 30, "all 3 decide outcomes exercised 60/60/30")
+
+  host_native::release_shell()
+  mb2_up_rm_rf(root)
+}

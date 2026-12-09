@@ -1215,12 +1215,22 @@ export class ChatShares {
     const state = this.readState();
     // Its own workspace is the one it is in.
     const own = this.chatWs(chat);
+    const prevShare = this.deps.store.chatShare(chat);
+    const prevTargets = new Set((prevShare?.to ?? []).map((w) => w.workspace));
     const parsed: { workspace: string; name: string; stations: Record<string, string> }[] = [];
     for (const t of to) {
       if (!isId(t.workspace) || t.workspace === own) throw new Error("to: other workspaces, each {workspace, name, stations}");
+      // Untouched recipient workspace not in the caller's own roster: client sends `stations: []`, preserve existing roster.
+      if (Array.isArray(t.stations) && t.stations.length === 0 && prevTargets.has(t.workspace)) {
+        const kept = this.chatGuestStations(state, chat, t.workspace);
+        if (kept && Object.keys(kept.stations).length > 0) {
+          parsed.push({ workspace: t.workspace, name: text(t.name, 80) || kept.name || t.workspace, stations: { ...kept.stations } });
+          continue;
+        }
+      }
       parsed.push({ workspace: t.workspace, name: t.name, stations: Object.fromEntries(stationsOf(t.stations).map((s) => [s.id, s.name])) });
     }
-    const namedTo = to.map((t) => ({ workspace: t.workspace, name: text(t.name, 80) || t.workspace }));
+    const namedTo = parsed.map((t) => ({ workspace: t.workspace, name: text(t.name, 80) || t.workspace }));
     this.sharing.set(chat, (this.sharing.get(chat) ?? 0) + 1);
     try {
       // Keep client-supplied stations strictly per-chat under `hosted[chat].guests` (never widening top-level `guests`).
@@ -1246,7 +1256,6 @@ export class ChatShares {
           const hosted = (state.hosted[chat] ??= { version: 0, hash: "", told: {} });
           hosted.guests = Object.fromEntries(parsed.map((p) => [p.workspace, { name: p.name, stations: p.stations }]));
         };
-        const prevShare = this.deps.store.chatShare(chat);
         const tighteningWrite = prevShare !== null && prevShare.write && !write;
         if (tighteningWrite) {
           // Tighten write permission in SQLite first so a crash can never pair a new roster with an old writable share.

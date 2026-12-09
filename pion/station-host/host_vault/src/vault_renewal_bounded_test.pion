@@ -1,0 +1,313 @@
+// Parity tests for `station/test/vault-renewal-bounded.test.ts`:
+// 1. Plain browser renewal (`keep_plain_browser_renewal_on`) routes back to its original workspace
+//    in O(1) SQLite VM steps (40 vs 400 unrelated requests + cross-workspace id collision) via
+//    PRIMARY KEY index lookup, observed directly on the renewal transaction, rejecting different-session
+//    and missing-workspace renewals.
+// 2. Older kept browser context with empty workspace restores via `browser_use_on` (matching session ws)
+//    and writes refreshed cookies back via `keep_plain_browser_renewal_on`.
+
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+
+fn vrb_assert(ok : Bool, why : String) -> Unit {
+  if !ok { panic("vault_renewal_bounded_test: " + why) }
+}
+
+fn vrb_setup_mem_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  vrb_assert(db.exec(schema()).is_ok(), "install vault schema")
+  vrb_assert(
+    db.exec("CREATE TABLE sessions(key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER);").is_ok(),
+    "create sessions table",
+  )
+  db
+}
+
+fn vrb_plain_cookies(db : sql_db::Db, ws : String, item_id : String) -> String {
+  let row = match db.first("SELECT body FROM vault_plain WHERE ws=?1 AND id=?2", [text(ws), text(item_id)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing vault_plain row for " + ws + "/" + item_id)
+  }
+  let doc = match from_row(row, "body") {
+    Ok(d) => d
+    Err(e) => panic(grant_error(e))
+  }
+  let fields = base_codec::json_get(doc, "fields").unwrap_or(base_codec::json_null())
+  field(fields, "cookies")
+}
+
+fn vrb_seed_browser_grant(
+  db : sql_db::Db,
+  ws : String,
+  req_id : String,
+  session : String,
+  item_id : String,
+  owner : String,
+  cookies : String,
+  until : Int64,
+  uses : Int64,
+) -> String {
+  let listing = base_codec::json_obj([
+    ("name", text("Test")),
+    ("kind", text("browser")),
+    ("modes", base_codec::json_arr([text("browser")])),
+    ("hosts", base_codec::json_arr([text("example.test")])),
+  ])
+  let item = base_codec::json_obj([
+    ("ws", text(ws)),
+    ("id", text(item_id)),
+    ("owner", text(owner)),
+    ("version", base_codec::json_int64(0L)),
+    ("kind", text("browser")),
+    ("name", text("Test")),
+    ("fields", base_codec::json_obj([("cookies", text(cookies))])),
+    ("notes", text("")),
+    ("listing", listing),
+    ("at", base_codec::json_int64(0L)),
+  ])
+  vrb_assert(
+    db.run(
+      "INSERT INTO vault_plain(ws,id,owner,version,body) VALUES(?1,?2,?3,0,?4)",
+      [text(ws), text(item_id), text(owner), text(base_codec::json_stringify(item))],
+    ).is_ok(),
+    "insert vault_plain item",
+  )
+  let req = base_codec::json_obj([
+    ("ws", text(ws)),
+    ("id", text(req_id)),
+    ("session", text(session)),
+    ("vault", text("plain")),
+    ("item", text(item_id)),
+    ("owner", text(owner)),
+    ("mode", text("browser")),
+    ("status", text("granted")),
+  ])
+  let grant = base_codec::json_obj([
+    ("v", base_codec::json_int64(1L)),
+    ("ws", text(ws)),
+    ("request", text(req_id)),
+    ("vault", text("plain")),
+    ("item", text(item_id)),
+    ("mode", text("browser")),
+    ("hosts", base_codec::json_arr([text("example.test")])),
+    ("scope", text("hour")),
+    ("exp", base_codec::json_int64(until)),
+    ("at", base_codec::json_int64(until - 60L)),
+  ])
+  let grant_row_body = base_codec::json_obj([
+    ("request", req),
+    ("grant", grant),
+    ("uses", base_codec::json_int64(uses)),
+    ("until", base_codec::json_int64(until)),
+  ])
+  vrb_assert(
+    db.run(
+      "INSERT INTO vault_requests(ws,id,session,status,body) VALUES(?1,?2,?3,'granted',?4)",
+      [text(ws), text(req_id), text(session), text(base_codec::json_stringify(req))],
+    ).is_ok(),
+    "insert vault_requests row",
+  )
+  vrb_assert(
+    db.run(
+      "INSERT INTO vault_grants(ws,id,session,body) VALUES(?1,?2,?3,?4)",
+      [text(ws), text(req_id), text(session), text(base_codec::json_stringify(grant_row_body))],
+    ).is_ok(),
+    "insert vault_grants row",
+  )
+  base_codec::json_stringify(grant)
+}
+
+test "parity(vault-renewal-bounded): plain browser renewal routes to original workspace in O(1) vm_steps and rejects wrong session or missing workspace" {
+  let vm_counts : Array[Int] = []
+  let item_id = "i_00000000000000000000000000"
+  let cookies = "[{\"name\":\"session\",\"value\":\"new\",\"domain\":\"example.test\",\"path\":\"/\"}]"
+  for others in [40, 400] {
+    let db = vrb_setup_mem_db()
+    let now_sec = 1000L
+    let until = 995L
+    vrb_assert(
+      db.exec(
+        "INSERT INTO sessions VALUES('session','z-origin','tok_session','alice@example.test',NULL);" +
+        "INSERT INTO sessions VALUES('another-session','z-origin','tok_other','bob@example.test',NULL);" +
+        "INSERT INTO sessions VALUES('missing-session','missing','tok_missing','alice@example.test',NULL);",
+      ).is_ok(),
+      "insert test sessions",
+    )
+    let seeded = db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<others {
+        let ws_i = "a" + i.to_string()
+        let id_i = "other-" + i.to_string()
+        let _ = tx.run(
+          "INSERT INTO vault_requests(ws,id,session,status,body) VALUES(?1,?2,'other','denied','{}')",
+          [text(ws_i), text(id_i)],
+        )?
+        let _ = tx.run(
+          "INSERT INTO vault_grants(ws,id,session,body) VALUES(?1,?2,'other','{}')",
+          [text(ws_i), text(id_i)],
+        )?
+      }
+      Ok(())
+    })
+    vrb_assert(seeded.is_ok(), "bulk insert unrelated rows")
+    let collision_req = "{\"ws\":\"a-collision\",\"id\":\"request\",\"session\":\"session\",\"vault\":\"plain\",\"item\":\"" + item_id + "\",\"owner\":\"alice@example.test\",\"mode\":\"browser\",\"status\":\"granted\"}"
+    vrb_assert(
+      db.run(
+        "INSERT INTO vault_requests(ws,id,session,status,body) VALUES('a-collision','request','session','granted',?1)",
+        [text(collision_req)],
+      ).is_ok(),
+      "insert collision request",
+    )
+    let grant_ver = vrb_seed_browser_grant(db, "z-origin", "request", "session", item_id, "alice@example.test", "[]", until, 1L)
+
+    let opened : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
+    let reads = match opened {
+      Ok(b) => b
+      Err(e) => panic(e)
+    }
+    let stop = host_runtime::CancelToken::new()
+    let actor = VaultActor::{
+      reads,
+      path: ":memory:",
+      stop,
+      held: Mutex::new(Map::new()),
+      unsaved: Mutex::new(Map::new()),
+      browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new(),
+    }
+    let door = VaultDoor::{ data: "", actor, stop, station: "st1" }
+    let caller = Caller::{ token: "tok_session", workspace: "z-origin" }
+    let run_grant = RunGrant::{
+      id: "request",
+      mode: "browser",
+      hosts: ["example.test"].to_imm(),
+      secret: "[]",
+      signer: "",
+      device: "",
+      sign_key: "",
+      filename: "",
+      variable: "",
+      username: "",
+      version: grant_ver,
+      locked: false,
+      until,
+      run_on: "",
+      run_on_name: "",
+      secret_json: "",
+      timeout_json: "",
+      extra_scrub: [].to_imm(),
+    }
+    let buse = BrowserUse::{ use: run_grant, caller, home: "current", grant_ws: caller.workspace }
+
+    // Observe SQLite vm_steps directly inside the real `keep_plain_browser_renewal_on` transaction.
+    let mut observed_steps = 0
+    let mut observed_sql = ""
+    db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      if sql.contains("FROM vault_grants") && sql.contains("vault_requests") {
+        observed_steps = observed_steps + vm_steps
+        observed_sql = sql
+      }
+    }))
+    door.keep_plain_browser_renewal_on(db, buse, until, cookies, now_sec)
+    db.set_query_observer(None)
+    vrb_assert(observed_steps > 0, "observer recorded vm_steps during renewal")
+    vm_counts.push(observed_steps)
+    let plan = match db.all("EXPLAIN QUERY PLAN " + observed_sql, [text("z-origin"), text("request"), text("session")]) {
+      Ok(rows) => rows
+      Err(e) => panic(e.message)
+    }
+    let mut saw_grants_pk = false
+    let mut saw_requests_pk = false
+    for r in plan {
+      let detail = row_text(r, "detail")
+      vrb_assert(!detail.contains("SCAN "), "no table scan in renewal lookup: " + detail)
+      if detail.contains("SEARCH g USING INDEX sqlite_autoindex_vault_grants_1 (ws=? AND id=?)") {
+        saw_grants_pk = true
+      }
+      if detail.contains("SEARCH r USING INDEX sqlite_autoindex_vault_requests_1 (ws=? AND id=?)") {
+        saw_requests_pk = true
+      }
+    }
+    vrb_assert(saw_grants_pk && saw_requests_pk, "EXPLAIN QUERY PLAN uses PK indexes on vault_grants and vault_requests")
+
+    vrb_assert(vrb_plain_cookies(db, "z-origin", item_id) == cookies, "original workspace cookies updated")
+    vrb_assert(
+      db.first(
+        "SELECT 1 FROM vault_audit WHERE ws='z-origin' AND request='request' AND vault='plain' AND item=?1 AND session='session' AND kind='renewed'",
+        [text(item_id)],
+      ) is Ok(Some(_)),
+      "vault_audit recorded plain renewal",
+    )
+    let published = actor.take_browser_changes()
+    vrb_assert(published.length() == 1, "browser change event published")
+
+    // Different session cannot renew the request.
+    let updated_grant = RunGrant::{ ..run_grant, secret: cookies }
+    let other_use = BrowserUse::{
+      use: updated_grant,
+      caller: Caller::{ token: "tok_other", workspace: "z-origin" },
+      home: "current",
+      grant_ws: "z-origin",
+    }
+    door.keep_plain_browser_renewal_on(db, other_use, until, "[]", now_sec)
+    vrb_assert(vrb_plain_cookies(db, "z-origin", item_id) == cookies, "a different session cannot renew the request")
+
+    // Missing workspace cannot fall back to another workspace.
+    let missing_use = BrowserUse::{
+      use: updated_grant,
+      caller: Caller::{ token: "tok_missing", workspace: "missing" },
+      home: "current",
+      grant_ws: "missing",
+    }
+    door.keep_plain_browser_renewal_on(db, missing_use, until, "[]", now_sec)
+    vrb_assert(vrb_plain_cookies(db, "z-origin", item_id) == cookies, "a missing workspace cannot fall back to another one")
+
+    reads.stop()
+    db.close()
+  }
+  vrb_assert(vm_counts.length() == 2 && vm_counts[0] == vm_counts[1], "O(1) vm_steps invariance between 40 and 400 rows")
+}
+
+test "parity(vault-renewal-bounded): older kept browser context with empty workspace restores and renews cookies" {
+  let db = vrb_setup_mem_db()
+  let item_id = "i_00000000000000000000000000"
+  let now_sec = 1000L
+  let future_until = 4600L
+  vrb_assert(
+    db.exec("INSERT INTO sessions VALUES('session','old','tok_old','alice@example.test',NULL);").is_ok(),
+    "insert old session",
+  )
+  let _ = vrb_seed_browser_grant(db, "old", "request", "session", item_id, "alice@example.test", "[]", future_until, 1L)
+  let opened : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
+  let reads = match opened {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+  let stop = host_runtime::CancelToken::new()
+  let actor = VaultActor::{
+    reads,
+    path: ":memory:",
+    stop,
+    held: Mutex::new(Map::new()),
+    unsaved: Mutex::new(Map::new()),
+    browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new(),
+  }
+  let door = VaultDoor::{ data: "", actor, stop, station: "st1" }
+  // Empty workspace string restores within the session's workspace via `browser_use_on`.
+  let restored = match door.browser_use_on(db, "", "request", "session", true, "current", now_sec, fn(_ws : String) -> Bool { true }) {
+    Ok(Some(u)) => u
+    Ok(None) => panic("expected restored BrowserUse for legacy empty workspace")
+    Err(e) => panic("browser_use_on failed: " + e)
+  }
+  vrb_assert(restored.workspace() == "old", "legacy restore resolved original workspace 'old'")
+  vrb_assert(restored.state() == "[]", "legacy restore loaded prior cookies")
+
+  let legacy_cookies = "[{\"name\":\"session\",\"value\":\"legacy\",\"domain\":\"example.test\",\"path\":\"/\"}]"
+  door.keep_plain_browser_renewal_on(db, restored, future_until, legacy_cookies, future_until + 5L)
+  vrb_assert(vrb_plain_cookies(db, "old", item_id) == legacy_cookies, "legacy context returned its cookies")
+
+  reads.stop()
+  db.close()
+}

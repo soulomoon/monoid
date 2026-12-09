@@ -603,6 +603,44 @@ test("待处理_lists_the_unread_the_badge_counts_last_of_all_with_how_far_to_re
   assert.deepEqual([listed(), marks.value.badge], [[["wait", "k1", 5], ["done", "person", 30]], 2]);
 });
 
+test("a_chat_silenced_counts_only_what_asks_its_person_by_name", async () => {
+  const t = setup();
+  const marks = ui();
+  t.subscribe(1, { topic: "workspaceMarks" });
+  await t.readAll([[marks, 1]]);
+  t.set({ topic: "workspaces" }, [{ workspaces: [{ id: "ws" }] }]);
+  t.set(workspace(), oneStation());
+  t.set(prefs(), {});
+  t.set(link("ws/st"), { state: "online" });
+  const now = t.host.nowMs();
+  const unread = (id: string, at: number, muted: boolean) => {
+    const r = row(id, at);
+    r.mine = true;
+    r.unread = true;
+    r.thread = 20;
+    r.last = { seq: 30, authorKind: "agent" };
+    if (muted) r.muted = true;
+    return r;
+  };
+  const failed = row("broke", now - 1500);
+  failed.mine = true;
+  failed.muted = true;
+  failed.agents[0].lastTurn = { kind: "message", outcome: "failed", detail: "auth: 401", startedAt: 1, endedAt: 1 };
+  const waits = deciding("k1", 7, 5, now - 3000, false);
+  waits.muted = true;
+  t.set(rows("ws/st"), [unread("quiet", now - 2000, true), unread("heard", now - 1000, false), failed, waits]);
+  await t.readAll([[marks, 1]]);
+  const ws = () => marks.value.workspaces.ws;
+  const listed = () => ws().items.map((i: J) => [i.kind, i.session]);
+  // its unread and its failure are off the badge, the workspace's mark and 待处理; the card that names them stays
+  assert.deepEqual(listed(), [["wait", "k1"], ["done", "heard"]]);
+  assert.deepEqual([ws().alert, ws().wait, ws().unread, ws().badge, marks.value.badge], [0, 1, 1, 2, 2]);
+  // heard again: all of it counts
+  t.set(rows("ws/st"), [unread("quiet", now - 2000, false), unread("heard", now - 1000, false), { ...failed, muted: false }, waits]);
+  await t.readAll([[marks, 1]]);
+  assert.deepEqual([ws().alert, ws().wait, ws().unread, marks.value.badge], [1, 1, 2, 4]);
+});
+
 test("待处理_is_what_went_wrong_till_let_go_and_what_waits_till_answered_of_what_the_badge_counts", async () => {
   const t = setup();
   const marks = ui();
@@ -744,7 +782,9 @@ test("a_text_card_is_on_its_row_whatever_its_agent_does", async () => {
   assert.deepEqual([k1.stateText, k1.stateAbout, k1.tone], ["待处理 · Stripe 的测试 key 是多少？", undefined, "wait"]);
   assert.deepEqual([(await wholeOf(t, v)).k1.decision.card.type, k1.decision, k1.card], ["text", undefined, undefined]);
   const k2 = of("k2");
-  assert.deepEqual([k2.stateText, k2.stateAbout, k2.tone], ["需要你处理：要 key", undefined, "wait"]);
+  // (its agent asks, but its row names nothing to answer (no `need`): not running and nothing the viewer could find to
+  // clear, so neither wait nor busy: decisions.ts attention)
+  assert.deepEqual([k2.stateText, k2.stateAbout, k2.tone], ["需要你处理：要 key", undefined, undefined]);
 });
 
 test("what_is_worth_a_look_about_a_session_is_its_account_its_quota_running_out_and_the_disk_filling_up", () => {
@@ -1444,6 +1484,18 @@ test("mine_keeps_the_rows_the_station_says_are_the_viewers", async () => {
   assert.deepEqual(ids(all.value), ["1", "k", "1", "j"]);
   assert.deepEqual(ids(mine.value), ["1", "j"]);
   assert.equal(mine.value.days[0].items[1].station, "ws/b");
+});
+
+test("a_chat_silenced_says_so_on_its_lists_row_and_one_heard_carries_nothing_for_it", async () => {
+  const t = setup();
+  const all = ui();
+  t.subscribe(1, { topic: "chats", scope: "ws" });
+  t.set(workspace(), oneStation());
+  const now = t.host.nowMs();
+  t.set(rows("ws/st"), [{ ...row("7", now), muted: true }, { ...row("8", now - 1), muted: false }, row("9", now - 2)]);
+  await t.readAll([[all, 1]]);
+  const items = all.value.days.flatMap((d: J) => d.items);
+  assert.deepEqual(items.map((i: J) => [i.id, i.muted, "muted" in i]), [["7", true, true], ["8", undefined, false], ["9", undefined, false]]);
 });
 
 test("a_hidden_chat_stays_out_of_normal_lists_but_is_findable_and_can_be_restored", async () => {
@@ -2254,6 +2306,58 @@ test("connects_lists_every_online_stations_connects", async () => {
   t.subscribe(2, { topic: "connects", scope: "ws", mine: true });
   await t.read(mine, 2);
   assert.deepEqual(mine.value.items.map((i: J) => i.connect.id), ["c1"]);
+});
+
+test("a_down_stations_connects_show_of_the_directory_and_never_a_hub_ones", async () => {
+  const hubRows = signal<J[]>([{ connectId: "hx", kind: "slack", state: "connected", enabled: true, leaseHeld: true, revision: 1, fingerprint: "f", autoStation: false, allowlist: [] }]);
+  const t = setup({ env: () => ({ hubConnectorsOf: () => ({ hubConnectorsAvailable: true, hubCanManage: true, rows: hubRows.get() }) }) });
+  const list = ui(), page = ui();
+  const view = { id: "ws", role: "owner", stations: [
+    { id: "a", name: "alpha-station", last_seen: null, version: null },
+    { id: "b", name: "rig-station", last_seen: null, version: null, mode: "tasks" },
+    { id: "c", name: "beta-station", last_seen: null, version: null },
+  ] };
+  t.subscribe(1, { topic: "connects", scope: "ws" });
+  t.subscribe(2, { topic: "connect", scope: "ws", station: "ws/c", id: "c1" });
+  t.subscribe(3, { topic: "connect", scope: "ws", station: "ws/c", id: "c1@c" });
+  t.set(workspace(), view);
+  const byKey = ui();
+  await t.readAll([[list, 1], [page, 2], [byKey, 3]]);
+  t.set(link("ws/a"), { state: "online" });
+  t.set(link("ws/b"), { state: "online" });
+  t.set(link("ws/c"), { state: "offline" });
+  const claim = (id: string, holder: string, epoch: number, extra: J = {}): J => ({
+    id, origin: "c", local: `${id}@c`, kind: "slack", name: `${id} bot`, botImage: null, team: "Acme", mode: "multi-session", allowlist: null, holder, epoch, ...extra,
+  });
+  // (each told by the station that says it: `local` is Maple's own name of it, never what the page goes by)
+  const dirA = [claim("c1", "c", 3, { name: "Shelly Bot" }), claim("live", "a", 1, { origin: "a", local: "live" }), claim("h1", "hub", 9), claim("hx", "c", 2), claim("hh", "c", 2, { hubHosted: true }), claim("f1", "c", 1, { kind: "group", name: "Group bot" })];
+  t.set(overview("ws/a"), { ...overviewOf([connect("live", "Live bot")], []), connectDirectory: dirA });
+  t.set(overview("ws/b"), { ...overviewOf([], []), connectDirectory: [claim("c1", "c", 2, { name: "Old name", local: "c1@c" }), claim("c2", "c", 3, { origin: "z", local: "c2@z", name: "Other origin" })] });
+  await t.readAll([[list, 1], [page, 2], [byKey, 3]]);
+  // (the same connect by its <id>@<origin>; a group connect a station does not take over; another origin's by its own)
+  assert.equal(byKey.value.directoryId, "c1");
+  const others = list.value.items.filter((i: J) => i.offline && i.connect.id !== "c1").map((i: J) => i.connect.id).sort();
+  assert.deepEqual(others, ["c2@z", "f1"]);
+  const rows = list.value.items.filter((i: J) => !(i.offline && i.connect.id !== "c1"));
+  assert.deepEqual(rows.map((i: J) => [i.station, i.connect.id, i.offline ?? false, i.hubHosted ?? false]), [
+    ["ws/a", "live", false, false], ["hub", "hx", false, true], ["ws/c", "c1", true, false],
+  ]);
+  const off = rows[2];
+  assert.deepEqual([off.stationName, off.connect.name, off.connect.presence], ["beta-station", "Shelly Bot", "offline"]);
+  // its page: the card of the directory, who may take it over and to where (never a tasks-only station)
+  assert.deepEqual({ offline: page.value.offline, origin: page.value.origin, directoryId: page.value.directoryId, epoch: page.value.epoch, canTakeover: page.value.canTakeover, targets: page.value.targets },
+    { offline: true, origin: "c", directoryId: "c1", epoch: 3, canTakeover: true, targets: [{ station: "ws/a", stationName: "alpha-station" }] });
+  // a member may see it but not take it over
+  t.set(workspace(), { ...view, role: "member" });
+  await t.read(page, 2);
+  assert.equal(page.value.canTakeover, undefined);
+  // its station back: its own row again, the directory's gone
+  t.set(link("ws/c"), { state: "online" });
+  t.set(overview("ws/c"), overviewOf([connect("c1", "Shelly Bot")], []));
+  await t.readAll([[list, 1], [page, 2]]);
+  assert.deepEqual(list.value.items.map((i: J) => [i.station, i.connect.id, i.offline ?? false]), [["ws/a", "live", false], ["ws/c", "c1", false], ["hub", "hx", false]]);
+  // (its page, open through it all, is the connect's own again: the id it went by is its holder's)
+  assert.deepEqual([page.value.offline, page.value.connect.id, page.value.stationName], [undefined, "c1", "beta-station"]);
 });
 
 test("Hub status changes update the list and detail without altering Station rows", async () => {

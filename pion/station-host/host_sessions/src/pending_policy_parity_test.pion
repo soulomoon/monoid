@@ -1,0 +1,767 @@
+// Parity tests for `wave4_p1` partial upgrades:
+// - `station/test/people-at-unused.test.ts`
+// - `station/test/policy-checks-bounded.test.ts`
+// - `station/test/pending-handed-bounded.test.ts`
+// - `station/test/pending-existence.test.ts`
+// - `station/test/policy-decisions-bounded.test.ts`
+
+import "base_codec"
+import "nodepath"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "parity(people-at-unused): reopening older store never rebuilds unused indexes while existing stores preserve them" {
+  let sep = peer_path_sep()
+  for kind in ["entries_people_at", "closed_cards_at"] {
+    for size in [40, 400] {
+      let dir = nodepath::join(sep, [station_sys::tmpdir(), "pau-" + kind + "-" + size.to_string() + "-" + clock_monotonic_us().to_string()])
+      debug_assert(station_sys::mkdir_p(dir), "mkdir")
+      let path = nodepath::join(sep, [dir, "station.db"])
+      let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+      debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+      debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','p',1)").is_ok(), "thread")
+      debug_assert(
+        db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          for n in 1..<(size + 1) {
+            if kind == "entries_people_at" {
+              let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,?1,'message','person','p',?1)", [base_codec::json_int(n)])?
+            } else {
+              let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,?1,'p',?1)", [base_codec::json_int(n)])?
+            }
+          }
+          Ok(())
+        }).is_ok(),
+        "seed rows",
+      )
+      debug_assert(db.exec("DROP INDEX IF EXISTS " + kind).is_ok(), "drop unused idx")
+      let _ = db.close()
+
+      let reopened = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+      let mut rebuilt_count = 0
+      reopened.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, _changes : Int) -> Unit {
+        if sql.contains("CREATE INDEX") && sql.contains(kind) { rebuilt_count = rebuilt_count + 1 }
+      }))
+      debug_assert(station_store::init_schema(reopened, 1).is_ok(), "reopen init_schema")
+      reopened.set_query_observer(None)
+      debug_assert(rebuilt_count == 0, kind + " must never be rebuilt on reopen")
+      let has_idx = match reopened.has_schema("index", kind) { Ok(b) => b; Err(e) => panic(e.message) }
+      debug_assert(!has_idx, kind + " remains absent on reopen")
+      let _ = reopened.close()
+      let _ = station_sys::unlink(path)
+      let _ = station_sys::rmdir(dir)
+    }
+  }
+
+  // Existing store with both indexes keeps them usable by concurrent connections after reopen.
+  let dir = nodepath::join(sep, [station_sys::tmpdir(), "pau-keep-" + clock_monotonic_us().to_string()])
+  debug_assert(station_sys::mkdir_p(dir), "mkdir keep")
+  let path = nodepath::join(sep, [dir, "station.db"])
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(!match db.has_schema("index", "entries_people_at") { Ok(b) => b; Err(e) => panic(e.message) }, "fresh omits entries_people_at")
+  debug_assert(!match db.has_schema("index", "closed_cards_at") { Ok(b) => b; Err(e) => panic(e.message) }, "fresh omits closed_cards_at")
+  debug_assert(
+    db.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','old-writer',1);" +
+      "CREATE INDEX IF NOT EXISTS entries_people_at ON entries (at) WHERE author_kind = 'person' AND kind = 'message';" +
+      "CREATE INDEX IF NOT EXISTS closed_cards_at ON closed_cards (at);",
+    ).is_ok(),
+    "create legacy indexes",
+  )
+  let _ = db.close()
+
+  let old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let reopened = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(reopened, 1).is_ok(), "reopen")
+  debug_assert(match reopened.has_schema("index", "entries_people_at") { Ok(b) => b; Err(e) => panic(e.message) }, "existing keeps entries_people_at")
+  debug_assert(match reopened.has_schema("index", "closed_cards_at") { Ok(b) => b; Err(e) => panic(e.message) }, "existing keeps closed_cards_at")
+  debug_assert(old.exec("INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,1,'message','person','p',1)").is_ok(), "old insert entry")
+  debug_assert(old.exec("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,1,'p',1)").is_ok(), "old insert closed")
+  debug_assert(
+    match old.first("SELECT n FROM entries INDEXED BY entries_people_at WHERE author_kind='person' AND kind='message' AND at>=0", []) {
+      Ok(Some(r)) => int_column(r, "n") == 1L
+      _ => false
+    },
+    "old connection queries entries_people_at",
+  )
+  debug_assert(
+    match old.first("SELECT n FROM closed_cards INDEXED BY closed_cards_at WHERE at>=0", []) {
+      Ok(Some(r)) => int_column(r, "n") == 1L
+      _ => false
+    },
+    "old connection queries closed_cards_at",
+  )
+  let _ = old.close()
+  let _ = reopened.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(policy-checks-bounded): 100 vs 1000 chats caps each option at 20 chats and keeps payload size bounded (< 400B delta)" {
+  let sizes : Array[Int] = []
+  let now = 1700000000000L
+  let since = now - 7L * 86400000L
+  for chats in [100, 1000] {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<chats {
+          let ws = if i % 3 == 0 { "elsewhere" } else { "mine" }
+          let key = "s" + i.to_string()
+          let _ = t.run(
+            "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1,?2)",
+            [base_codec::json_str(key), base_codec::json_str(ws)],
+          )?
+          let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES(?1,?2,?3)", [
+            base_codec::json_str(key),
+            sql_db::int64_to_json(now - 3L * 86400000L),
+            base_codec::json_str("{\"result\":{\"selected\":\"agent_work\"}}"),
+          ])?
+          let latest_res = if i % 5 == 0 {
+            "{\"error\":\"unreachable\"}"
+          } else {
+            let sel = if i % 2 == 0 { "complete" } else { "human_needed" }
+            let acc = if i % 4 == 0 { "true" } else { "false" }
+            "{\"result\":{\"selected\":\"" + sel + "\"},\"accepted\":" + acc + "}"
+          }
+          let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES(?1,?2,?3)", [
+            base_codec::json_str(key),
+            sql_db::int64_to_json(now - 86400000L + i.to_int64()),
+            base_codec::json_str(latest_res),
+          ])?
+          let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES(?1,?2,?3)", [
+            base_codec::json_str(key),
+            sql_db::int64_to_json(now - 30L * 86400000L),
+            base_codec::json_str("{\"result\":{\"selected\":\"uncertain\"}}"),
+          ])?
+        }
+        Ok(())
+      }).is_ok(),
+      "seed chats",
+    )
+    for is_home in [false, true] {
+      let args = base_codec::json_obj([
+        ("since", sql_db::int64_to_json(since)),
+        ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(is_home))])),
+      ])
+      let raw = match readops_core::policy_checks_json_str(db, args) {
+        Ok(s) => s
+        Err(_) => panic("policy_checks_json_str failed")
+      }
+      let parsed = match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => panic(e) }
+      match base_codec::json_get(parsed, "options") {
+        Some(Obj(opts)) => {
+          for pair in opts {
+            let (_, opt_val) = pair
+            match base_codec::json_get(opt_val, "chats") {
+              Some(Arr(cs)) => debug_assert(cs.length() <= 20, "option chats capped at 20")
+              _ => panic("expected chats array")
+            }
+          }
+        }
+        _ => panic("expected options object: " + raw)
+      }
+      if !is_home {
+        sizes.push(raw.length())
+      }
+    }
+    let _ = db.close()
+  }
+  debug_assert(sizes.length() == 2 && sizes[1] - sizes[0] < 400, "payload size growth must be < 400 bytes: " + sizes[0].to_string() + " -> " + sizes[1].to_string())
+}
+
+test "parity(pending-handed-bounded): 40 vs 4000 backlog vm_steps invariance and combined message+letter timestamp merge ordering" {
+  let sep = peer_path_sep()
+  let msg_steps : Array[Int] = []
+  let let_steps : Array[Int] = []
+  for size in [40, 4000] {
+    let dir = nodepath::join(sep, [station_sys::tmpdir(), "phb-" + size.to_string() + "-" + clock_monotonic_us().to_string()])
+    debug_assert(station_sys::mkdir_p(dir), "mkdir")
+    let path = nodepath::join(sep, [dir, "store.db"])
+    let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.exec(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','ember','thread','claude','cc','/w','s1',1,1),('other','ember','thread','claude','cc','/w','other',1,1);" +
+          "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','c1',1),(2,'chat','CHAT','c2',1);" +
+          "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1),(2,'other','ember',1);",
+        )?
+        for i in 1..<(size + 1) {
+          let idx_s = i.to_string()
+          let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,?1,'message',?2,'person','p','hi',?1)", [base_codec::json_int(i), base_codec::json_str("d." + idx_s)])?
+          let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,?1,'s1',?1)", [base_codec::json_int(i)])?
+          let _ = t.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,?1,?2,'agent','a','note',?1,'{}')", [base_codec::json_int(i), base_codec::json_str("ld." + idx_s)])?
+          let _ = t.run("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,?1,'s1',?1)", [base_codec::json_int(i)])?
+          let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,?1,'message',?2,'person','p','hi',?1)", [base_codec::json_int(i), base_codec::json_str("o." + idx_s)])?
+          let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,?1,'other',NULL)", [base_codec::json_int(i)])?
+          let _ = t.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(2,?1,?2,'agent','a','note',?1,'{}')", [base_codec::json_int(i), base_codec::json_str("lo." + idx_s)])?
+          let _ = t.run("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(2,?1,'other',NULL)", [base_codec::json_int(i)])?
+          let n = size + i
+          let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,?1,'message',?2,'person','p','hi',?1)", [base_codec::json_int(n), base_codec::json_str("p." + idx_s)])?
+          let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,?1,'s1',NULL)", [base_codec::json_int(n)])?
+          let _ = t.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,?1,?2,'agent','a','note',?1,'{}')", [base_codec::json_int(n), base_codec::json_str("lp." + idx_s)])?
+          let _ = t.run("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,?1,'s1',NULL)", [base_codec::json_int(n)])?
+        }
+        Ok(())
+      }).is_ok(),
+      "seed backlog",
+    )
+    let _ = db.close()
+    let (fs_m, vm_m) = d4_measure_steps(path, station_store::PENDING_HANDED_MESSAGES_SQL, fn(s : Ptr) -> Unit {
+      let _ = sqlite3_bind_text(s, 1, "s1".as_cstr(), -1, ptr_null())
+      let _ = sqlite3_bind_int64(s, 2, 5L)
+    })
+    let (fs_l, vm_l) = d4_measure_steps(path, station_store::PENDING_HANDED_LETTERS_SQL, fn(s : Ptr) -> Unit {
+      let _ = sqlite3_bind_text(s, 1, "s1".as_cstr(), -1, ptr_null())
+      let _ = sqlite3_bind_int64(s, 2, 5L)
+    })
+    debug_assert(fs_m == 0 && fs_l == 0, "zero fullscan steps")
+    msg_steps.push(vm_m)
+    let_steps.push(vm_l)
+    let _ = station_sys::unlink(path)
+    let _ = station_sys::rmdir(dir)
+  }
+  debug_assert(msg_steps[1] <= msg_steps[0] + 64, "msg vm_steps bounded across 40 vs 4000: " + msg_steps[0].to_string() + " vs " + msg_steps[1].to_string())
+  debug_assert(let_steps[1] <= let_steps[0] + 64, "letter vm_steps bounded across 40 vs 4000: " + let_steps[0].to_string() + " vs " + let_steps[1].to_string())
+
+  // Combined message+letter timestamp merge ordering, orphan/delivered exclusion, and limit 3 & 0.
+  let mdb = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(mdb, 1).is_ok(), "init merge db")
+  debug_assert(
+    mdb.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','ember','thread','claude','cc','/w','s1',1,1);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','c1',1),(2,'chat','CHAT','unjoined',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','a',10),(1,2,'message','2.1','person','p','b',30),(1,3,'message','3.1','person','p','done',5),(2,1,'message','u.1','person','p','orphan',1);" +
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'s1',NULL),(1,2,'s1',NULL),(1,3,'s1',5),(2,1,'s1',NULL);" +
+      "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'l.1','agent','a','L1',20,'{}'),(1,2,'l.2','agent','a','L2',30,'{}'),(1,3,'l.3','agent','a','L3',40,'{}');" +
+      "INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,1,'s1',NULL),(1,2,'s1',NULL),(1,3,'s1',NULL);",
+    ).is_ok(),
+    "seed merge rows",
+  )
+  let to_tuples = fn(xs : Array[station_store::HandedToken]) -> Array[(Int64, Int64, Bool)] {
+    let out : Array[(Int64, Int64, Bool)] = []
+    for h in xs { out.push((h.thread, h.n, h.apart)) }
+    out
+  }
+  // Full merged list via production station_store::pending_handed_db (mirrors Store.pendingHanded).
+  let all_handed = match station_store::pending_handed_db(mdb, "s1") { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(
+    to_tuples(all_handed) == [(1L, 1L, false), (1L, 1L, true), (1L, 2L, false), (1L, 2L, true), (1L, 3L, true)],
+    "merged order matches Store.pendingHanded",
+  )
+  // limit=3 truncates the merged stream at 3 items.
+  let lim3 = match station_store::pending_handed_db(mdb, "s1", limit=3) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(
+    to_tuples(lim3) == [(1L, 1L, false), (1L, 1L, true), (1L, 2L, false)],
+    "limit=3 returns first 3 merged tokens",
+  )
+  // limit=0 returns empty immediately.
+  let lim0 = match station_store::pending_handed_db(mdb, "s1", limit=0) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(lim0.length() == 0, "limit=0 returns empty")
+  // Production drop_pending (session_actions.pion) captures at most 1000 HandedTokens and marks only those delivered.
+  debug_assert(drop_pending(mdb, "s1", 100L) is Ok(true), "drop_pending returns true when real pending exists")
+  debug_assert(mdb.exec("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,99,'s1',NULL)").is_ok(), "seed orphan")
+  debug_assert(drop_pending(mdb, "s1", 101L) is Ok(false), "drop_pending returns false for orphan-only delivery")
+
+  // Bounded 1000-token consumption: 1006 pending deliveries -> first drop_pending marks 1000 and leaves 6;
+  // second drop_pending marks the remaining 6 and leaves 0.
+  debug_assert(
+    mdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.exec(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s_big','ember','thread','claude','cc','/w','s_big',1,1);" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s_big','ember',1);",
+      )?
+      for n in 10..<1016 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,?1,'message',?2,'person','p','m',?1)", [base_codec::json_int(n), base_codec::json_str("b." + n.to_string())])?
+        let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,?1,'s_big',NULL)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 1006 pending for s_big",
+  )
+  debug_assert(drop_pending(mdb, "s_big", 200L) is Ok(true), "first bounded drop_pending returns true")
+  let rem1 = match mdb.first("SELECT COUNT(*) AS n FROM deliveries WHERE session='s_big' AND delivered_at IS NULL", []) {
+    Ok(Some(r)) => int_column(r, "n")
+    _ => -1L
+  }
+  debug_assert(rem1 == 6L, "1006 pending -> bounded drop_pending(1000) must leave exactly 6, got " + rem1.to_string())
+  debug_assert(drop_pending(mdb, "s_big", 201L) is Ok(true), "second drop_pending clears remaining 6")
+  let rem2 = match mdb.first("SELECT COUNT(*) AS n FROM deliveries WHERE session='s_big' AND delivered_at IS NULL", []) {
+    Ok(Some(r)) => int_column(r, "n")
+    _ => -1L
+  }
+  debug_assert(rem2 == 0L, "remaining 6 cleared on second drop_pending")
+
+  // >2^53 64-bit sequence precision: real message n=9007199254740993 + adjacent orphan n=9007199254740992.
+  // Production drop_pending must mark 9007199254740993 delivered=1 and leave orphan 9007199254740992 delivered=0.
+  debug_assert(
+    mdb.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s_i64','ember','thread','claude','cc','/w','s_i64',1,1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s_i64','ember',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,9007199254740993,'message','hi64','person','p','m',500);" +
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,9007199254740993,'s_i64',NULL);" +
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,9007199254740992,'s_i64',NULL);",
+    ).is_ok(),
+    "seed >2^53 real message and adjacent orphan",
+  )
+  debug_assert(drop_pending(mdb, "s_i64", 300L) is Ok(true), "drop_pending marks >2^53 message")
+  let hi_delivered = match mdb.first("SELECT delivered_at IS NOT NULL AS d FROM deliveries WHERE thread=1 AND n=9007199254740993 AND session='s_i64'", []) {
+    Ok(Some(r)) => int_column(r, "d")
+    _ => -1L
+  }
+  let orphan_delivered = match mdb.first("SELECT delivered_at IS NOT NULL AS d FROM deliveries WHERE thread=1 AND n=9007199254740992 AND session='s_i64'", []) {
+    Ok(Some(r)) => int_column(r, "d")
+    _ => -1L
+  }
+  debug_assert(hi_delivered == 1L, "n=9007199254740993 must be marked delivered=1, got " + hi_delivered.to_string())
+  debug_assert(orphan_delivered == 0L, "adjacent orphan n=9007199254740992 must stay delivered=0, got " + orphan_delivered.to_string())
+  let _ = mdb.close()
+}
+
+test "parity(pending-existence): 2000 pending messages stops after 1 row, never reads body columns, and merges multi-session pending order" {
+  let sep = peer_path_sep()
+  let dir = nodepath::join(sep, [station_sys::tmpdir(), "pe-" + clock_monotonic_us().to_string()])
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let path = nodepath::join(sep, [dir, "store.db"])
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.exec(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s','ember','thread','claude','cc','/w','s',1,1);" +
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','ember','chat',1);" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','ember',1);",
+      )?
+      for n in 1..<2001 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message','person','a','body',?1)", [base_codec::json_int(n)])?
+        let _ = t.run("INSERT INTO deliveries(thread,n,session) VALUES(1,?1,'s')", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 2000",
+  )
+
+  // Verify HAS_PENDING_MESSAGE_SQL and HAS_PENDING_LETTER_SQL never select body columns.
+  for col in ["text", "attachments", "quotes"] {
+    debug_assert(!station_store::HAS_PENDING_MESSAGE_SQL.contains(col), "HAS_PENDING_MESSAGE_SQL must not read " + col)
+    debug_assert(!station_store::HAS_PENDING_LETTER_SQL.contains(col), "HAS_PENDING_LETTER_SQL must not read " + col)
+  }
+  let _ = db.close()
+
+  // Verify O(1) stop after 1 row on 2000 pending messages via sqlite3_stmt_status.
+  let (fs, vm) = d4_measure_steps(path, station_store::HAS_PENDING_MESSAGE_SQL, fn(s : Ptr) -> Unit {
+    let _ = sqlite3_bind_text(s, 1, "s".as_cstr(), -1, ptr_null())
+  })
+  debug_assert(fs == 0 && vm < 120, "O(1) existence check on 2000 rows: fs=" + fs.to_string() + " vm=" + vm.to_string())
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::rmdir(dir)
+
+  // Multi-session pending enumeration merges messages and letters in sorted order, once each.
+  let mdb = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(mdb, 1).is_ok(), "init mdb")
+  debug_assert(
+    mdb.exec(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','ember','c',1);" +
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'s',NULL),(1,2,'z',NULL),(1,3,'hidden',1);" +
+      "INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,1,'s',NULL),(1,2,'a',NULL),(1,3,'delivered',1);",
+    ).is_ok(),
+    "seed multi-session",
+  )
+  let pending_sql = "WITH RECURSIVE next_pending(session) AS (" +
+  " VALUES ((SELECT MIN(session) FROM (" +
+  "   SELECT session FROM (SELECT session FROM deliveries INDEXED BY deliveries_pending WHERE delivered_at IS NULL ORDER BY session LIMIT 1)" +
+  "   UNION ALL" +
+  "   SELECT session FROM (SELECT session FROM letter_deliveries INDEXED BY letter_deliveries_pending WHERE delivered_at IS NULL ORDER BY session LIMIT 1)" +
+  " )))" +
+  " UNION ALL" +
+  " SELECT (SELECT MIN(session) FROM (" +
+  "   SELECT session FROM (SELECT session FROM deliveries INDEXED BY deliveries_pending WHERE delivered_at IS NULL AND session > next_pending.session ORDER BY session LIMIT 1)" +
+  "   UNION ALL" +
+  "   SELECT session FROM (SELECT session FROM letter_deliveries INDEXED BY letter_deliveries_pending WHERE delivered_at IS NULL AND session > next_pending.session ORDER BY session LIMIT 1)" +
+  " )) FROM next_pending WHERE session IS NOT NULL" +
+  ") SELECT session FROM next_pending WHERE session IS NOT NULL"
+  let rows = match mdb.all(pending_sql, []) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(rows.length() == 3 && text_column(rows[0], "session") == "a" && text_column(rows[1], "session") == "s" && text_column(rows[2], "session") == "z", "merged sorted unique sessions")
+  let plan = sn_eqp(mdb, pending_sql, [])
+  debug_assert(plan.contains("deliveries_pending (session>?)") && plan.contains("letter_deliveries_pending (session>?)"), "seeks both pending indexes: " + plan)
+  let _ = mdb.close()
+
+  // Rejoining workspace resumes running sessions and valid pending messages/letters only (never orphans, offline, or other ws).
+  let wdb = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(wdb, 1).is_ok(), "init wdb")
+  debug_assert(station_store::install_workspace_activity(wdb).is_ok(), "install workspace_activity")
+  debug_assert(
+    wdb.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES" +
+      " ('running','cl','thread','claude','cc','/w/r','running',1,9,'W2',1)," +
+      " ('message','cl','thread','claude','cc','/w/m','message',1,8,'W2',0)," +
+      " ('letter','cl','thread','claude','cc','/w/l','letter',1,7,'W2',0)," +
+      " ('orphan','cl','thread','claude','cc','/w/o','orphan',1,6,'W2',0)," +
+      " ('offline','offline','thread','claude','cc','/w/off','offline',1,5,'W2',1)," +
+      " ('other','cl','thread','claude','cc','/w/ot','other',1,4,'W1',1);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'cl','cl','chat',1),(2,'offline','offline','chat',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'running','cl',1),(1,'message','cl',1),(1,'letter','cl',1),(1,'orphan','cl',1),(1,'other','cl',1),(2,'offline','offline',1);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','a','body',1);" +
+      "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,2,'l','agent','a','letter',1,'{}');" +
+      "INSERT INTO deliveries(thread,n,session) VALUES(1,1,'message'),(1,1,'running'),(1,999,'orphan');" +
+      "INSERT INTO letter_deliveries(thread,n,session) VALUES(1,2,'letter');",
+    ).is_ok(),
+    "seed rejoin fixture",
+  )
+  let awaiting : Map[String, Bool] = Map::new()
+  let resumed : Array[String] = []
+  let ok_rejoin = match back_in_workspace_with(
+    wdb,
+    "W2",
+    awaiting,
+    fn(_ : String) -> Bool { true },
+    fn(conn : String) -> Bool { conn != "offline" },
+    fn(k : String) -> Unit { resumed.push("recover:" + k) },
+    fn(k : String) -> Unit { resumed.push("kick:" + k) },
+  ) {
+    Ok(b) => b
+    Err(e) => panic("back_in_workspace_with failed: " + e)
+  }
+  debug_assert(ok_rejoin, "back_in_workspace_with succeeded")
+  debug_assert(resumed == ["recover:running", "kick:message", "kick:letter"], "rejoin resumes running/message/letter only (no orphan/offline/other)")
+  let _ = wdb.close()
+
+  // Single-snapshot WAL test for back_in_workspace_with: moving the only pending delivery from z-new to a-old
+  // on a second WAL connection after WORKSPACE_ACTIVITY_SQL must NOT tear the snapshot into [].
+  let sdir = nodepath::join(sep, [station_sys::tmpdir(), "pe-snap-" + clock_monotonic_us().to_string()])
+  debug_assert(station_sys::mkdir_p(sdir), "mkdir pe-snap")
+  let spath = nodepath::join(sep, [sdir, "stillfail.db"])
+  let sdb = match sql_db::Db::create(spath) { Ok(d) => d; Err(e) => panic(e.message) }
+  let w2 = match sql_db::Db::attach(spath) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(sdb, 1).is_ok(), "init snap")
+  debug_assert(station_store::install_workspace_activity(sdb).is_ok(), "install wa snap")
+  debug_assert(
+    sdb.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES" +
+      " ('z-new','cl','thread','claude','cc','/w/z','z-new',1,20,'W2',0)," +
+      " ('a-old','cl','thread','claude','cc','/w/a','a-old',1,10,'W2',0);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'cl','cl','chat',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'z-new','cl',1),(1,'a-old','cl',1);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','p','hi',1),(1,2,'message','person','p','hi2',2);" +
+      "INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'z-new',NULL);",
+    ).is_ok(),
+    "seed snap",
+  )
+  let mut moved = false
+  sdb.set_query_observer(Some(fn(sql : String, _ : Array[base_codec::Json], _ : Int, _ : Int) -> Unit {
+    if !moved && sql.contains("FROM workspace_activity") {
+      moved = true
+      debug_assert(w2.exec("UPDATE deliveries SET delivered_at = 5 WHERE thread = 1 AND n = 1 AND session = 'z-new'; INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,2,'a-old',NULL);").is_ok(), "w2 move pending")
+    }
+  }))
+  let snap_res1 : Array[String] = []
+  let snap_await : Map[String, Bool] = Map::new()
+  let snap_ok1 = match back_in_workspace_with(
+    sdb,
+    "W2",
+    snap_await,
+    fn(_ : String) -> Bool { true },
+    fn(_ : String) -> Bool { true },
+    fn(k : String) -> Unit { snap_res1.push("recover:" + k) },
+    fn(k : String) -> Unit { snap_res1.push("kick:" + k) },
+  ) {
+    Ok(b) => b
+    Err(e) => panic("snap1 failed: " + e)
+  }
+  sdb.set_query_observer(None)
+  debug_assert(moved && snap_ok1, "observer fired and rejoin ok")
+  debug_assert(snap_res1 == ["kick:z-new"], "single snapshot must see z-new, not torn []: " + snap_res1.join(","))
+  let snap_res2 : Array[String] = []
+  let snap_ok2 = match back_in_workspace_with(
+    sdb,
+    "W2",
+    snap_await,
+    fn(_ : String) -> Bool { true },
+    fn(_ : String) -> Bool { true },
+    fn(k : String) -> Unit { snap_res2.push("recover:" + k) },
+    fn(k : String) -> Unit { snap_res2.push("kick:" + k) },
+  ) {
+    Ok(b) => b
+    Err(e) => panic("snap2 failed: " + e)
+  }
+  debug_assert(snap_ok2 && snap_res2 == ["kick:a-old"], "second call sees committed a-old: " + snap_res2.join(","))
+  let _ = w2.close()
+  let _ = sdb.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(sdir)
+}
+
+test "parity(policy-decisions-bounded): 100 vs 1000 unrelated checks stays O(1) via decision_checks_session, mode before global scan, and 64-bit id isolation" {
+  let sep = peer_path_sep()
+  let steps : Array[Int] = []
+  let fullscans : Array[Int] = []
+  for other_checks in [100, 1000] {
+    let dir = nodepath::join(sep, [station_sys::tmpdir(), "pdb-" + other_checks.to_string() + "-" + clock_monotonic_us().to_string()])
+    debug_assert(station_sys::mkdir_p(dir), "mkdir")
+    let path = nodepath::join(sep, [dir, "store.db"])
+    let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = t.exec(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('mine','ember','thread','claude','cc','/w','tm',1,1,'mine'),('other','ember','thread','claude','cc','/w','to',1,1,'elsewhere');",
+        )?
+        for _ in 0..<other_checks {
+          let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('other',100,'{}')", [])?
+        }
+        let _ = t.exec(
+          "INSERT INTO decision_checks(session,created_at,result) VALUES('mine',100,'{\"result\":{\"selected\":\"earlier\"}}');" +
+          "INSERT INTO decision_checks(session,created_at,result) VALUES('mine',90,'{\"result\":{\"selected\":\"latest\"}}');" +
+          "INSERT INTO decision_checks(session,created_at,result) VALUES('mine',10,'{\"result\":{\"selected\":\"old\"}}');" +
+          "INSERT INTO decision_checks(id,session,created_at,result) VALUES(9223372036854775806,'other',100,'{}');",
+        )?
+        Ok(())
+      }).is_ok(),
+      "seed checks",
+    )
+    let plan = sn_eqp(db, readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(50), base_codec::json_str("mine"), base_codec::json_int(0)])
+    debug_assert(plan.contains("sessions_by_connect"), "uses sessions_by_connect: " + plan)
+    debug_assert(plan.contains("decision_checks_session"), "uses decision_checks_session: " + plan)
+    let rows = match db.all(readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(50), base_codec::json_str("mine"), base_codec::json_int(0)]) {
+      Ok(xs) => xs
+      Err(e) => panic(e.message)
+    }
+    debug_assert(rows.length() == 1 && text_column(rows[0], "session") == "mine" && text_column(rows[0], "result").contains("latest"), "exact mine latest row (64-bit other id ignored)")
+    let _ = db.close()
+
+    let (fs, vm) = d4_measure_steps(path, readops_core::LATEST_DECISIONS_SCOPED_SQL, fn(s : Ptr) -> Unit {
+      let _ = sqlite3_bind_int64(s, 1, 50L)
+      let _ = sqlite3_bind_text(s, 2, "mine".as_cstr(), -1, ptr_null())
+      let _ = sqlite3_bind_int64(s, 3, 0L)
+    })
+    fullscans.push(fs)
+    steps.push(vm)
+    let _ = station_sys::unlink(path)
+    let _ = station_sys::rmdir(dir)
+  }
+  debug_assert(fullscans[1] == fullscans[0], "fullscan steps must stay invariant across 100 vs 1000 other checks: " + fullscans[0].to_string() + " vs " + fullscans[1].to_string())
+  debug_assert(steps[1] <= steps[0] + 128, "scoped decision vm_steps bounded across 100 vs 1000 other checks: " + steps[0].to_string() + " vs " + steps[1].to_string())
+
+  // Boundary scenarios (short window, 64/65 out-of-order, 64/65 sessions, 64/65 connects) match global LATEST_DECISIONS.
+  let scenarios : Array[(Int, Int, Int, Int)] = [
+    (1, 1, 4, 0),
+    (1, 1, 100, 64),
+    (1, 1, 100, 65),
+    (64, 1, 100, 0),
+    (65, 1, 100, 0),
+    (1, 64, 100, 0),
+    (1, 65, 100, 0),
+  ]
+  for sc in scenarios {
+    let (own, connects, other_c, old_after) = sc
+    let sdb = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(sdb, 1).is_ok(), "init scenario")
+    debug_assert(
+      sdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<own {
+          let k = "mine-" + i.to_string()
+          let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'connect-0','thread','claude','cc','/w',?1,1,1,'mine')", [base_codec::json_str(k)])?
+        }
+        for i in 0..<connects {
+          let k = "other-" + i.to_string()
+          let c = "connect-" + i.to_string()
+          let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,'thread','claude','cc','/w',?1,1,1,'elsewhere')", [base_codec::json_str(k), base_codec::json_str(c)])?
+        }
+        for _ in 0..<other_c {
+          let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('other-0',100,'{}')", [])?
+        }
+        for i in 0..<own {
+          let k = "mine-" + i.to_string()
+          let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES(?1,?2,?3)", [base_codec::json_str(k), base_codec::json_int(100 + i), base_codec::json_str("{\"selected\":" + i.to_string() + "}")])?
+        }
+        for _ in 0..<old_after {
+          let _ = t.run("INSERT INTO decision_checks(session,created_at,result) VALUES('mine-0',10,'{}')", [])?
+        }
+        Ok(())
+      }).is_ok(),
+      "seed scenario",
+    )
+    let scoped = match sdb.all(readops_core::LATEST_DECISIONS_SCOPED_SQL, [base_codec::json_int(50), base_codec::json_str("mine"), base_codec::json_int(0)]) {
+      Ok(xs) => xs
+      Err(e) => panic(e.message)
+    }
+    let fallback = match sdb.all(readops_core::LATEST_DECISIONS_SCOPED_FALLBACK_SQL, [base_codec::json_int(50), base_codec::json_str("mine"), base_codec::json_int(0)]) {
+      Ok(xs) => xs
+      Err(e) => panic(e.message)
+    }
+    debug_assert(scoped.length() == own && scoped.length() == fallback.length(), "scoped matches fallback across boundary scenario")
+    for idx in 0..<scoped.length() {
+      debug_assert(text_column(scoped[idx], "session") == text_column(fallback[idx], "session") && int_column(scoped[idx], "id") == int_column(fallback[idx], "id"), "row parity")
+    }
+    let _ = sdb.close()
+  }
+}
+
+test "parity(pending-existence): has_any_pending_db uses pending indexes and skips remaining 1999 rows in O(1)" {
+  let sep = peer_path_sep()
+  let dir = nodepath::join(sep, [station_sys::tmpdir(), "pe-list-" + clock_monotonic_us().to_string()])
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let path = nodepath::join(sep, [dir, "store.db"])
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+
+  // 0) Empty DB and delivered-only rows return false.
+  debug_assert(match station_store::has_any_pending_db(db) { Ok(b) => !b; Err(e) => panic(e.message) }, "empty db has no pending")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','C','T',1)", [])?
+      let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'done',1)", [])?
+      let _ = t.run("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,1,'done',1)", [])?
+      Ok(())
+    }).is_ok(),
+    "seed delivered rows",
+  )
+  debug_assert(match station_store::has_any_pending_db(db) { Ok(b) => !b; Err(e) => panic(e.message) }, "delivered-only db has no pending")
+
+  // 1) Pending letter delivery alone triggers has_any_pending_db = true.
+  debug_assert(db.exec("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,2,'a',NULL)").is_ok(), "seed pending letter")
+  debug_assert(match station_store::has_any_pending_db(db) { Ok(b) => b; Err(e) => panic(e.message) }, "pending letter returns true")
+  debug_assert(db.exec("UPDATE letter_deliveries SET delivered_at = 2 WHERE n = 2").is_ok(), "deliver letter")
+  debug_assert(match station_store::has_any_pending_db(db) { Ok(b) => !b; Err(e) => panic(e.message) }, "cleared letter returns false")
+
+  // 2) Seed 2,000 pending deliveries for 's': has_any_pending_db returns true via O(1) index seeks.
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 2..=2001 {
+        let _ = t.run("INSERT INTO deliveries(thread,n,session) VALUES(1,?1,'s')", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 2000 deliveries",
+  )
+  debug_assert(match station_store::has_any_pending_db(db) { Ok(b) => b; Err(e) => panic(e.message) }, "2000 pending deliveries returns true")
+
+  // Verify EXPLAIN QUERY PLAN uses both partial pending indexes.
+  let plan_rows = match db.all("EXPLAIN QUERY PLAN " + station_store::PENDING_SESSIONS_SQL, [base_codec::json_str("")]) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  let mut has_del_idx = false
+  let mut has_let_idx = false
+  for r in plan_rows {
+    if let Some(Str(d)) = r.get("detail") {
+      if d.contains("deliveries_pending") { has_del_idx = true }
+      if d.contains("letter_deliveries_pending") { has_let_idx = true }
+    }
+  }
+  debug_assert(has_del_idx && has_let_idx, "PENDING_SESSIONS_SQL must use deliveries_pending and letter_deliveries_pending indexes")
+
+  // Measure vm_steps on 2,000 rows: O(1) index seek skips the remaining 1,999 deliveries!
+  let (fs, vm) = d4_measure_steps(path, station_store::PENDING_SESSIONS_SQL, fn(s : Ptr) -> Unit {
+    let _ = sqlite3_bind_text(s, 1, "".as_cstr(), -1, ptr_null())
+  })
+  debug_assert(fs == 0 && vm < 300, "PENDING_SESSIONS_SQL must skip remaining deliveries in O(1) (fs=" + fs.to_string() + ", vm=" + vm.to_string() + ")")
+
+  // 3) pending_batches_read fast-path when no pending deliveries exist returns empty without error.
+  let empty_db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(empty_db, 1).is_ok(), "init empty")
+  let (batches, unprep) = match pending_batches_read(empty_db, InboxNotices::new()) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  debug_assert(batches.length() == 0 && !unprep, "pending_batches_read short-circuits cleanly on empty pending sessions")
+  let _ = empty_db.close()
+  let _ = db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+// Mirrors `station/test/pending-existence.test.ts:178-253`:
+// 1. Leaving a workspace (`cancel_waiting_for_downgrade`) inspects only live waiting keys via `SELECT ws FROM sessions WHERE key=?1`,
+//    never scanning 200 unrelated sessions, and cancels only the departed workspace's timers.
+// 2. Restart take-up with only a shared runtime host (`runner_takeup_sessions(db, [])`) reads only running Codex sessions without scanning 200 idle sessions.
+// 3. Resuming an idle session (`has_pending_delivery` + `retry_prompt_words`) checks pending existence without loading message bodies.
+test "parity(pending-existence): leftWorkspace timer cancel, shared-host takeUp, and idle goOn avoid scanning history or loading bodies" {
+  let st = jpi_open_mem()
+  let db = st.db
+  jno_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<200 {
+      let k = "old" + i.to_string()
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc',?2,?1,0,1,1,'W1')",
+        [base_codec::json_str(k), base_codec::json_str("/w/" + i.to_string())],
+      )?
+    }
+    for pair in [("here", "W2"), ("elsewhere", "W1"), ("timer-here", "W2"), ("timer-elsewhere", "W1")] {
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc',?2,?1,0,1,1,?3)",
+        [base_codec::json_str(pair.0), base_codec::json_str("/w/" + pair.0), base_codec::json_str(pair.1)],
+      )?
+      let _ = t.run(
+        "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES(?1,?2,'user',1,2,'completed','waiting',30)",
+        [base_codec::json_str("t-" + pair.0), base_codec::json_str(pair.0)],
+      )?
+    }
+    Ok(())
+  })
+
+  // 1) leftWorkspace ("W2"): only checks the 4 live waiting keys, never scans the 200 old sessions.
+  let owner = wt_test_owner("")
+  for k in ["here", "elsewhere", "timer-here", "timer-elsewhere"] {
+    owner.waiting.set(k, WaitingTimer::{ due_mono_ms: 50000L, seconds: 30L })
+  }
+  let checked : Array[String] = []
+  let mut full_session_scans = 0
+  db.set_query_observer(
+    Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+      if sql == "SELECT ws FROM sessions WHERE key=?1" {
+        if params.length() > 0 {
+          if let Str(k) = params[0] { checked.push(k) }
+        }
+      } else if sql.contains("FROM sessions") {
+        full_session_scans = full_session_scans + 1
+      }
+    }),
+  )
+  cancel_waiting_for_downgrade(db, owner, ["W2"], "W1", false)
+  db.set_query_observer(None)
+  debug_assert(full_session_scans == 0, "leftWorkspace must not scan session history")
+  debug_assert(!owner.waiting.contains("here") && !owner.waiting.contains("timer-here"), "W2 timers cancelled")
+  debug_assert(owner.waiting.contains("elsewhere") && owner.waiting.contains("timer-elsewhere"), "W1 timers preserved")
+  debug_assert(checked.length() == 4, "checked exactly the 4 live timer keys, got " + checked.length().to_string())
+  for k in ["elsewhere", "here", "timer-elsewhere", "timer-here"] {
+    debug_assert(checked.contains(k), "expected key checked: " + k)
+  }
+
+  // 2) Restart takeUp with only a shared runtime host (empty per-session runner parts):
+  //    reads only running Codex sessions without scanning the 200 idle sessions.
+  jno_must_run(
+    db,
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES('running-codex','ember','thread','codex','cx','/w/codex','running-codex',1,1,1,'W1')",
+    [],
+  )
+  let mut takeup_scans = 0
+  let mut takeup_indexed = 0
+  db.set_query_observer(
+    Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+      if sql == RUNNER_TAKEUP_SESSIONS_SQL {
+        takeup_indexed = takeup_indexed + 1
+      } else if sql.contains("FROM sessions") {
+        takeup_scans = takeup_scans + 1
+      }
+    }),
+  )
+  let taken = match runner_takeup_sessions(db, []) {
+    Ok(Some(rows)) => rows
+    Ok(None) => panic("expected Some from runner_takeup_sessions(db, [])")
+    Err(e) => panic("runner_takeup_sessions failed: " + e.message)
+  }
+  db.set_query_observer(None)
+  debug_assert(takeup_scans == 0 && takeup_indexed == 1, "shared-host takeUp uses RUNNER_TAKEUP_SESSIONS_SQL only")
+  debug_assert(taken.length() == 1 && text_column(taken[0], "key") == "running-codex", "only running-codex taken up")
+
+  // 3) Idle session pending existence check and RESUME_AFTER_RESTART prompt selection.
+  debug_assert(!has_pending_delivery(db, "elsewhere"), "idle session has no pending work")
+  let prompt = retry_prompt_words(Some("aborted"), None, Some("cut_off: restart"))
+  debug_assert(prompt.contains("Check where you were"), "resume prompt must match RESUME_AFTER_RESTART: " + prompt)
+
+  st.close()
+}

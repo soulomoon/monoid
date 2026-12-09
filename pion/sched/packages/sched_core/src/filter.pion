@@ -1,0 +1,532 @@
+///| Hard filters: what may never run where. Each check is a blocker function answering `(code, detail)` (`("", "")`
+///| when it passes), so a fresh placement and a session keeping its account judge by the same facts. Every refusal
+///| feeds the spillover reason of the branch being tried (four flags, reset as each branch starts: constant memory,
+///| never the deduplicated or cut trace) and is shown in the trace's `filteredOut` (an account refused for itself once
+///| a tier, at most `max_filtered` entries, `filteredOutTruncated` past that).
+
+import "form"
+
+pub let max_filtered : Int = 200
+
+///| What one decision works with, and the trace it writes as it goes.
+pub struct Ctx {
+  policy : Policy
+  req : Request
+  now : Double
+  seed : String
+  targets : Array[Target]
+  accounts : Array[Account]
+  swarm : form::Json
+  hooks : PluginHooks
+  filtered : Array[form::Json]
+  mut truncated : Bool
+  mut spill_any : Bool
+  mut spill_all_offline : Bool
+  mut spill_capacity : Bool
+  mut spill_circuit : Bool
+  tiers_trace : Array[form::Json]
+}
+
+pub fn Ctx::refuse(self : Ctx, target_id : String, account_id : String, tier : String, code : String, detail : String) -> Unit {
+  self.count_refusal(code)
+  self.note(target_id, account_id, tier, code, detail)
+}
+
+///| Feeds a refusal's code into the spillover reason of the branch being tried.
+fn Ctx::count_refusal(self : Ctx, code : String) -> Unit {
+  self.spill_any = true
+  if code != "TARGET_OFFLINE" && code != "TARGET_SLEEPING" {
+    self.spill_all_offline = false
+  }
+  if code == "CAPACITY_FULL" || code == "GLOBAL_CAP_REACHED" || code == "CPU_SLOTS_FULL" || code == "MEMORY_CRITICAL" ||
+  code == "SCREEN_HELD" ||
+  code == "QUEUE_HEAD" {
+    self.spill_capacity = true
+  }
+  if code == "CIRCUIT_OPEN" {
+    self.spill_circuit = true
+  }
+}
+
+///| Says a refusal in the trace alone (`filteredOut`), leaving the spillover reason as it is.
+pub fn Ctx::note(self : Ctx, target_id : String, account_id : String, tier : String, code : String, detail : String) -> Unit {
+  // An account refused for itself ("*") is said once a tier, however many of its pools are tried.
+  if target_id == "*" {
+    let mut i = 0
+    while i < self.filtered.length() {
+      let f = self.filtered[i]
+      if jstr(f, "targetId", "") == "*" && jstr(f, "accountId", "") == account_id && jstr(f, "tier", "") == tier &&
+      jstr(f, "code", "") == code {
+        return
+      }
+      i = i + 1
+    }
+  }
+  if self.filtered.length() >= max_filtered {
+    self.truncated = true
+    return
+  }
+  self.filtered.push(form::Json::Obj([
+    ("targetId", form::Json::Str(target_id)),
+    ("accountId", if account_id == "" { form::Json::Null } else { form::Json::Str(account_id) }),
+    ("tier", form::Json::Str(tier)),
+    ("code", form::Json::Str(code)),
+    ("detail", form::Json::Str(detail)),
+  ]))
+}
+
+///| Starts counting a branch's refusals afresh.
+pub fn Ctx::reset_spill(self : Ctx) -> Unit {
+  self.spill_any = false
+  self.spill_all_offline = true
+  self.spill_capacity = false
+  self.spill_circuit = false
+}
+
+fn pass() -> (String, String) {
+  ("", "")
+}
+
+///| Whether a target is in a pool: "" is every target; a pool's `members` (when given; `[]` is none), `labels` (all
+///| equal) and `expr` (true over `target` and `nowMs`) must all hold. A pool the policy does not have holds none.
+pub fn Ctx::in_pool(self : Ctx, name : String, t : Target) -> Bool {
+  if name == "" {
+    return true
+  }
+  let mut i = 0
+  while i < self.policy.pools.length() {
+    let p = self.policy.pools[i]
+    if p.name == name {
+      if p.has_members && !has_str(p.members, t.id) {
+        return false
+      }
+      match p.labels {
+        form::Json::Obj(e) => {
+          let mut j = 0
+          while j < e.length() {
+            match (e[j].1, target_label(t, e[j].0)) {
+              (form::Json::Str(want), Some(have)) => if want != have { return false }
+              _ => return false
+            }
+            j = j + 1
+          }
+        }
+        _ => ()
+      }
+      if p.expr != "" {
+        return match cel_holds(p.expr, [("target", t.raw), ("nowMs", form::Json::Num(self.now))]) {
+          Ok(b) => b
+          Err(_) => false
+        }
+      }
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn Ctx::has_pool(self : Ctx, name : String) -> Bool {
+  let mut i = 0
+  while i < self.policy.pools.length() {
+    if self.policy.pools[i].name == name {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| The first live `NoSchedule` taint the tolerations do not cover (`NoBorrow`, which only borrowing obeys, aside).
+pub fn untolerated(taints : Array[Taint], tols : Array[Toleration], now : Double) -> Option[Taint] {
+  let mut i = 0
+  while i < taints.length() {
+    let t = taints[i]
+    if t.key != "NoBorrow" && t.effect == effect_no_schedule && taint_live(t, now) && !tolerates(tols, t) {
+      return Some(t)
+    }
+    i = i + 1
+  }
+  None
+}
+
+///| Live `PreferNoSchedule` taints the tolerations do not cover (each costs a fixed score penalty).
+pub fn soft_untolerated(taints : Array[Taint], tols : Array[Toleration], now : Double) -> Int {
+  let mut n = 0
+  let mut i = 0
+  while i < taints.length() {
+    let t = taints[i]
+    if t.effect == effect_prefer_no_schedule && taint_live(t, now) && !tolerates(tols, t) {
+      n = n + 1
+    }
+    i = i + 1
+  }
+  n
+}
+
+pub fn wake_text(t : Target) -> String {
+  t.id + " is " + t.wake
+}
+
+fn num_text(d : Double) -> String {
+  form::json_stringify(form::Json::Num(d))
+}
+
+///| Whether a target that said its runtimes lacks `runtime` (an unsaid list checks nothing).
+pub fn runtime_missing(t : Target, runtime : String) -> Bool {
+  t.has_runtimes && runtime != "" && !has_str(t.runtimes, runtime)
+}
+
+///| Target filters of a chat placement (the account is judged apart): a station, awake (or sleeping where the tier
+///| wakes), every `NoSchedule` taint tolerated, the runtime installed, a free session slot.
+pub fn Ctx::chat_target_ok(self : Ctx, t : Target, tier : Tier, tols : Array[Toleration]) -> Bool {
+  let (code, detail) = if t.kind != "station" {
+    ("TARGET_KIND", t.id + " is a " + t.kind + ", not a station")
+  } else if t.wake == "offline" {
+    ("TARGET_OFFLINE", wake_text(t))
+  } else if t.wake == "sleeping" && !tier.allow_sleeping {
+    ("TARGET_SLEEPING", wake_text(t))
+  } else {
+    match untolerated(t.taints, tols, self.now) {
+      Some(x) => ("TAINT_NOT_TOLERATED", taint_label(x))
+      None =>
+      if runtime_missing(t, self.req.runtime) {
+        ("RUNTIME_MISSING", self.req.runtime + " is not installed on " + t.id)
+      } else if t.max_sessions > 0.0 && t.active_sessions >= t.max_sessions {
+        ("CAPACITY_FULL", num_text(t.active_sessions) + "/" + num_text(t.max_sessions) + " sessions")
+      } else {
+        pass()
+      }
+    }
+  }
+  if code != "" {
+    self.refuse(t.id, "", tier.name, code, detail)
+    return false
+  }
+  true
+}
+
+///| Whether an account does not serve `model`. Names compare exactly as given: the driver's `model_key` folding and
+///| its Antigravity and Devin variants are not repeated here. Turned off (`disabledModels`) by its name or, for a
+///| context variant (`claude-opus-5-5[1m]`), by its base before the first `[` (the driver's
+///| `profile_model_disabled_for`); else, where it lists `models`, not listed by its own name (a listed base never
+///| serves its variant). Turned off wins over listed.
+fn model_refused(a : Account, model : String) -> Bool {
+  if has_str(a.disabled_models, model) {
+    return true
+  }
+  let bracket = model.index_of("[")
+  if bracket >= 0 && has_str(a.disabled_models, model.slice(0, bracket)) {
+    return true
+  }
+  a.models.length() > 0 && !has_str(a.models, model)
+}
+
+///| What keeps an account from any target, whatever its runtime: excluded by the request, its model not served
+///| (`model_refused`), an
+///| untolerated `NoSchedule` taint of its own, its circuit open, its quota spent, its global session cap reached
+///| (`at_cap_blocks`: at the cap for a new session; otherwise only past it, for a session already counted), or
+///| metered where the tier takes none.
+pub fn Ctx::account_blocker(self : Ctx, a : Account, tier : Tier, tols : Array[Toleration], at_cap_blocks : Bool) -> (String, String) {
+  if has_str(self.req.excluded, a.profile_id) || has_str(self.req.excluded, a.id) {
+    return ("EXCLUDED_PROFILE", a.profile_id + " is excluded by the request")
+  }
+  if self.req.model != "" && model_refused(a, self.req.model) {
+    return ("MODEL_UNSUPPORTED", a.id + " does not serve " + self.req.model)
+  }
+  match untolerated(a.taints, tols, self.now) {
+    Some(x) => return ("TAINT_NOT_TOLERATED", a.id + " " + taint_label(x))
+    None => ()
+  }
+  if a.circuit == "open" {
+    return ("CIRCUIT_OPEN", a.id + "'s circuit is open")
+  }
+  if a.quota_exhausted {
+    return ("QUOTA_EXHAUSTED", a.id + "'s quota is spent")
+  }
+  if a.max_concurrent > 0.0 &&
+  (a.global_active > a.max_concurrent || (at_cap_blocks && a.global_active >= a.max_concurrent)) {
+    return ("GLOBAL_CAP_REACHED", num_text(a.global_active) + "/" + num_text(a.max_concurrent) + " sessions across stations")
+  }
+  if !tier.allow_metered && a.billing == "metered" {
+    return ("METERED_DISALLOWED", "tier " + tier.name + " takes no metered account")
+  }
+  pass()
+}
+
+///| Account filters for a fresh pick; an account of another runtime is passed over unsaid. Its refusal is always
+///| said, but feeds the spillover reason only where it `counts`: where a target of the branch may run it at all
+///| (`scope_blocker`), so another station's full cap or open circuit never spills a branch it could not serve.
+pub fn Ctx::account_ok(self : Ctx, a : Account, tier : Tier, tols : Array[Toleration], counts : Bool) -> Bool {
+  if self.req.runtime != "" && a.runtime != self.req.runtime {
+    return false
+  }
+  let (code, detail) = self.account_blocker(a, tier, tols, true)
+  if code != "" {
+    if counts {
+      self.refuse("*", a.id, tier.name, code, detail)
+    } else {
+      self.note("*", a.id, tier.name, code, detail)
+    }
+    return false
+  }
+  true
+}
+
+///| Whether an account's host is unreachable past `hostDisconnectGraceMs` (it lends itself to no one then).
+pub fn Ctx::host_gone(self : Ctx, a : Account) -> Bool {
+  let grace = a.host_last_seen_ms >= 0.0 && self.now - a.host_last_seen_ms <= self.policy.resilience.host_grace_ms
+  !a.host_reachable && !grace
+}
+
+///| What keeps an account from a target by where it may run at all: its runtime not installed there; a borrowed copy
+///| (`borrowedCopy`) on its own host; when it is borrowed (hosted elsewhere) a live `NoBorrow` taint, its host gone
+///| (`host_gone`), or a share scope (all, its stations, the `auto` pool or its share selector) that does not reach the
+///| target; an egress group (when it has one) not the target's. An account's own refusals (its health, caps and
+///| circuit) feed a spillover reason only where this passes (`account_ok`'s `counts`).
+pub fn Ctx::scope_blocker(self : Ctx, t : Target, a : Account) -> (String, String) {
+  if runtime_missing(t, a.runtime) {
+    return ("RUNTIME_MISSING", a.runtime + " (of " + a.id + ") is not installed on " + t.id)
+  }
+  if a.borrowed_copy && a.host != "" && a.host == t.id {
+    return ("SHARE_SCOPE_DENIED", a.id + " is a borrowed copy observed on another station")
+  }
+  if a.host != t.id {
+    if account_no_borrow(a, self.now) {
+      return ("NO_BORROW", a.id + " is protected from borrowing (NoBorrow)")
+    }
+    if self.host_gone(a) {
+      return ("HOST_UNREACHABLE", a.host + " (host of " + a.id + ") is unreachable")
+    }
+    let auto_ok = a.share_auto && self.has_pool("auto") && self.in_pool("auto", t)
+    if !(a.share_all || has_str(a.share_stations, t.id) || auto_ok || share_selector_holds(a, t)) {
+      return ("SHARE_SCOPE_DENIED", a.id + " is not shared with " + t.id)
+    }
+  }
+  if a.egress != "" && a.egress != t.egress {
+    return (
+      "EGRESS_MISMATCH",
+      a.id + " egresses via " + a.egress + ", " + t.id + " via " + (if t.egress == "" { "(none)" } else { t.egress }),
+    )
+  }
+  pass()
+}
+
+///| What keeps an account from a target: where it may not run (`scope_blocker`), then the tier's constraints. A
+///| plugin's filter is asked after, of the whole batch (`hook_filter`).
+pub fn Ctx::pair_blocker(self : Ctx, t : Target, a : Account, tier : Tier, constraints : Array[(String, Program)]) -> (String, String) {
+  let (code, detail) = self.scope_blocker(t, a)
+  if code != "" {
+    return (code, detail)
+  }
+  self.constraints_blocker(t, Some(a), constraints)
+}
+
+pub fn Ctx::pair_ok(self : Ctx, t : Target, a : Account, tier : Tier, constraints : Array[(String, Program)]) -> Bool {
+  let (code, detail) = self.pair_blocker(t, a, tier, constraints)
+  if code != "" {
+    self.refuse(t.id, a.id, tier.name, code, detail)
+    return false
+  }
+  true
+}
+
+///| Compiles a tier's constraints once (validation already proved they compile).
+pub fn compile_constraints(tier : Tier) -> Array[(String, Program)] {
+  let out : Array[(String, Program)] = []
+  let mut i = 0
+  while i < tier.constraints.length() {
+    match cel_check(tier.constraints[i]) {
+      Ok(p) => out.push((tier.constraints[i], p))
+      Err(_) => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn Ctx::cel_env(self : Ctx, t : Target, a : Option[Account]) -> Array[(String, form::Json)] {
+  [
+    ("target", t.raw),
+    (
+      "account",
+      match a {
+        Some(x) => x.raw
+        None => form::Json::Null
+      },
+    ),
+    ("req", self.req.raw),
+    ("nowMs", form::Json::Num(self.now)),
+  ]
+}
+
+pub fn Ctx::constraints_blocker(self : Ctx, t : Target, a : Option[Account], cs : Array[(String, Program)]) -> (String, String) {
+  if cs.length() == 0 {
+    return pass()
+  }
+  let env = self.cel_env(t, a)
+  let mut i = 0
+  while i < cs.length() {
+    match cel_eval(cs[i].1, env) {
+      Ok(form::Json::Bool(true)) => ()
+      Ok(form::Json::Bool(false)) => return ("CONSTRAINT_FALSE", cs[i].0)
+      Ok(_) => return ("CONSTRAINT_ERROR", cs[i].0 + ": not a bool")
+      Err(e) => return ("CONSTRAINT_ERROR", cs[i].0 + ": " + e)
+    }
+    i = i + 1
+  }
+  pass()
+}
+
+///| Hardware and placement filters of a compute task: a station, rig or sandbox, awake (or sleeping where the tier
+///| wakes), taints tolerated, and what `require` asks of its OS and architecture (by `canon_os` and `canon_arch`,
+///| whichever word each side says), GPU, memory, disk, cores (its CPUs and its slots both), screen and labels.
+///| A sandbox takes only a task that asks for one (`sandbox_asked`, in the branch's `pool`); one it was not asked for
+///| is no place the task may run at all, said in the trace (`note`) and never counted in the spillover reason.
+pub fn Ctx::task_hardware_ok(self : Ctx, t : Target, tier : Tier, pool : String, tols : Array[Toleration], cs : Array[(String, Program)]) -> Bool {
+  if t.kind == "sandbox" && !self.sandbox_asked(t, pool) {
+    self.note(t.id, "", tier.name, "TARGET_KIND", t.id + " is a sandbox: no GPU, label, pool or name asks for it")
+    return false
+  }
+  let (code, detail) = self.task_hardware_blocker(t, tier, tols, cs)
+  if code != "" {
+    self.refuse(t.id, "", tier.name, code, detail)
+    return false
+  }
+  true
+}
+
+///| `task_hardware_ok` with nothing said or counted: which rows a task's plugin filter is asked of before any is gone
+///| through (`task.pion`).
+pub fn Ctx::task_hardware_fits(self : Ctx, t : Target, tier : Tier, pool : String, tols : Array[Toleration], cs : Array[(String, Program)]) -> Bool {
+  if t.kind == "sandbox" && !self.sandbox_asked(t, pool) {
+    return false
+  }
+  self.task_hardware_blocker(t, tier, tols, cs).0 == ""
+}
+
+///| Whether a task asks for a sandbox `t` may be (a Colab VM woken for it costs its accounts' quota, another holds
+///| none of the station's checkouts): it names it, requires a GPU or labels, or the branch's pool names its sandboxes
+///| (by `members`, which hold `t`, by `labels`, or by an `expr` that says "sandbox"). A pool of every target, or of
+///| every Linux one, asks for none.
+fn Ctx::sandbox_asked(self : Ctx, t : Target, pool : String) -> Bool {
+  let labels = match jget(self.req.require, "labels") {
+    Some(form::Json::Obj(e)) => e.length() > 0
+    _ => false
+  }
+  if t.id == self.req.explicit_station || jbool(self.req.require, "gpu", false) || labels {
+    return true
+  }
+  let mut i = 0
+  while pool != "" && i < self.policy.pools.length() {
+    let p = self.policy.pools[i]
+    if p.name == pool {
+      let named = match p.labels {
+        form::Json::Obj(e) => e.length() > 0
+        _ => false
+      }
+      return p.has_members || named || p.expr.contains("sandbox")
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn Ctx::task_hardware_blocker(self : Ctx, t : Target, tier : Tier, tols : Array[Toleration], cs : Array[(String, Program)]) -> (String, String) {
+  if t.kind != "station" && t.kind != "rig" && t.kind != "sandbox" {
+    return ("TARGET_KIND", t.id + " is a " + t.kind)
+  }
+  if t.wake == "offline" {
+    return ("TARGET_OFFLINE", wake_text(t))
+  }
+  if t.wake == "sleeping" && !tier.allow_sleeping {
+    return ("TARGET_SLEEPING", wake_text(t))
+  }
+  match untolerated(t.taints, tols, self.now) {
+    Some(x) => return ("TAINT_NOT_TOLERATED", taint_label(x))
+    None => ()
+  }
+  let r = self.req.require
+  let os = jstr(r, "os", "")
+  if os != "" && canon_os(t.os) != canon_os(os) {
+    return ("REQUIRE_OS", "needs " + os + ", " + t.id + " runs " + t.os)
+  }
+  let arch = jstr(r, "arch", "")
+  if arch != "" && canon_arch(t.arch) != canon_arch(arch) {
+    return ("REQUIRE_ARCH", "needs " + arch + ", " + t.id + " is " + t.arch)
+  }
+  if jbool(r, "gpu", false) && !t.gpu {
+    return ("REQUIRE_GPU", t.id + " has no GPU")
+  }
+  let mem = jnum(r, "minMemGiB", 0.0)
+  if mem > 0.0 && t.mem_gib < mem {
+    return ("REQUIRE_MEMORY", "needs " + num_text(mem) + " GiB, " + t.id + " has " + num_text(t.mem_gib))
+  }
+  let disk = jnum(r, "minDiskGiB", 0.0)
+  if disk > 0.0 && t.disk_gib < disk {
+    return ("REQUIRE_DISK", "needs " + num_text(disk) + " GiB disk, " + t.id + " has " + num_text(t.disk_gib))
+  }
+  if (t.cpus > 0.0 && t.cpus < self.req.cpus) || ((t.has_cpu_slots || t.cpu_slots > 0.0) && t.cpu_slots < self.req.cpus) {
+    return (
+      "REQUIRE_CPUS",
+      "needs " + num_text(self.req.cpus) + " cores, " + t.id + " has " + num_text(t.cpus) + " (" + num_text(t.cpu_slots) +
+      " slots)",
+    )
+  }
+  if jbool(r, "screen", false) && !t.screen {
+    return ("REQUIRE_SCREEN", t.id + " has no screen")
+  }
+  match jget(r, "labels") {
+    Some(form::Json::Obj(e)) => {
+      let mut i = 0
+      while i < e.length() {
+        let ok = match (e[i].1, target_label(t, e[i].0)) {
+          (form::Json::Str(want), Some(have)) => want == have
+          _ => false
+        }
+        if !ok {
+          return ("REQUIRE_LABEL", "needs label " + e[i].0)
+        }
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+  self.constraints_blocker(t, None, cs)
+}
+
+///| Why a task that fits a target's hardware cannot start there now: "person" or "screen" (its screen is held),
+///| "memory" (critical pressure), "cpu_slots" (fewer free slots than it needs), "queue_head" (the slots are free but
+///| promised to tasks queued before it: `queuedTasks`, or free less `reservedCpuSlots` short of it), or "" (it can
+///| start now). A sleeping target's slots are all free, and a sandbox that says none keeps its own (a Colab account's
+///| leases, a VM's own queue).
+pub fn Ctx::task_blocker(self : Ctx, t : Target) -> String {
+  if jbool(self.req.require, "screen", false) && t.screen_held_by != "" {
+    return if t.screen_held_by == "person" { "person" } else { "screen" }
+  }
+  if t.mem_pressure == "critical" {
+    return "memory"
+  }
+  if t.wake == "sleeping" || (t.kind == "sandbox" && !t.has_cpu_slots && t.cpu_slots <= 0.0) {
+    return ""
+  }
+  if t.free_cpu_slots < self.req.cpus {
+    return "cpu_slots"
+  }
+  if t.queued_tasks > 0.0 || t.free_cpu_slots - t.reserved_cpu_slots < self.req.cpus {
+    return "queue_head"
+  }
+  ""
+}
+
+pub fn blocker_code(why : String) -> String {
+  if why == "person" || why == "screen" {
+    "SCREEN_HELD"
+  } else if why == "memory" {
+    "MEMORY_CRITICAL"
+  } else if why == "queue_head" {
+    "QUEUE_HEAD"
+  } else {
+    "CPU_SLOTS_FULL"
+  }
+}

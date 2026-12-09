@@ -40,9 +40,29 @@ export type Load = {
    * with none, with one that did not verify, and those refused (enforcing). Absent where it does not check them.
    */
   tokens?: TokenCounts;
+  /**
+   * Its closed connections since it started, by how long each lived and whether it relayed any datagram (`fwd`) or
+   * none (`idle`: a probe, a handshake that went nowhere, pings alone); their sum is `disconnects`. Absent from an
+   * iroh-relay from before them (zzj3720/iroh `conns_closed_*`).
+   */
+  closed?: ClosedCounts;
+  /**
+   * The datagram frames it received to relay since it started, and their bytes, by the size of one datagram in each
+   * (control below 128 bytes; a full QUIC packet at QUIC's least, 1200 bytes, in `le1200`, and only one whose path
+   * MTU was raised past it in `gt1200`). Absent from an iroh-relay from before them
+   * (zzj3720/iroh `recv_frames_*`, `recv_bytes_*`).
+   */
+  sizes?: SizeCounts;
 };
 
 export type TokenCounts = { valid: number; missing: number; invalid: number; denied: number };
+
+/** How long a closed connection lived. */
+export const LIVES = ["lt1s", "1s_10s", "10s_60s", "ge60s"] as const;
+export type ClosedCounts = Record<`${(typeof LIVES)[number]}_${"fwd" | "idle"}`, number>;
+/** The size of one datagram in a frame received. */
+export const SIZES = ["le128", "le512", "le1200", "gt1200"] as const;
+export type SizeCounts = Record<`${"frames" | "bytes"}_${(typeof SIZES)[number]}`, number>;
 
 export function relayLoad(text: string): Load {
   const value = (name: string) => Number(new RegExp(`^${name} (\\S+)$`, "m").exec(text)?.[1] ?? NaN);
@@ -60,6 +80,13 @@ export function relayLoad(text: string): Load {
   // (an iroh-relay from before them says none of these lines: no `tokens` then)
   if (/^relayserver_access_token_valid_total /m.test(text)) {
     load.tokens = { valid: counter("access_token_valid"), missing: counter("access_token_missing"), invalid: counter("access_token_invalid"), denied: counter("access_token_denied") };
+  }
+  // (nor these, from an iroh-relay from before them: no `closed`, no `sizes` then)
+  if (/^relayserver_conns_closed_lt1s_fwd_total /m.test(text)) {
+    load.closed = Object.fromEntries(LIVES.flatMap((life) => (["fwd", "idle"] as const).map((k) => [`${life}_${k}`, counter(`conns_closed_${life}_${k}`)]))) as ClosedCounts;
+  }
+  if (/^relayserver_recv_frames_le128_total /m.test(text)) {
+    load.sizes = Object.fromEntries(SIZES.flatMap((size) => (["frames", "bytes"] as const).map((k) => [`${k}_${size}`, counter(`recv_${k}_${size}`)]))) as SizeCounts;
   }
   for (const key of ["rx", "tx", "load1", "time"] as const) {
     const v = value(`node_${key}`);

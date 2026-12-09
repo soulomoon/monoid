@@ -1,0 +1,337 @@
+// Parity tests for `station/test/workspace-sweep-bounded.test.ts` and
+// `station/test/workspace-working-bounded.test.ts`:
+// bounded sweep selection (`SESSIONS_AT_WORK_SQL` + pre-upgrade fallback + `MEASURED_MOST`),
+// single-workspace recheck (`workspace_working` + `RUNNING_JOBS_AT_LEAST_SQL`), and `measure_working` isolation.
+
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn ws_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  db
+}
+
+fn ws_add_session(db : sql_db::Db, key : String, workspace : String, last_active_at : Int64 = 1L) -> Unit {
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember','thread','claude','cc',?2,?1,1,?3)",
+      [base_codec::json_str(key), base_codec::json_str(workspace), base_codec::json_int64(last_active_at)],
+    ).is_ok(),
+    "insert session " + key,
+  )
+}
+
+fn ws_add_job(db : sql_db::Db, id : String, session : String, state : String, port : Option[Int], watch : Bool, queued : Bool = false) -> Unit {
+  let port_j = match port { Some(p) => base_codec::json_int(p); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT OR REPLACE INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch,queued) VALUES(?1,?2,'job','true','/',?3,?1,?4,NULL,NULL,1,NULL,0,'/dev/null',?5,?6)",
+      [
+        base_codec::json_str(id),
+        base_codec::json_str(session),
+        port_j,
+        base_codec::json_str(state),
+        base_codec::json_int(if watch { 1 } else { 0 }),
+        base_codec::json_int(if queued { 1 } else { 0 }),
+      ],
+    ).is_ok(),
+    "insert job " + id,
+  )
+}
+
+fn ws_keys(xs : Array[(String, String)]) -> Array[String] {
+  let out : Array[String] = []
+  for pair in xs { out.push(pair.0) }
+  out
+}
+
+fn ws_explain(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let parts : Array[String] = []
+  for r in rows { parts.push(text_column(r, "detail")) }
+  parts.join(" | ")
+}
+
+test "workspace-sweep-bounded parity: sweep ignores unrelated running jobs and uses indexed seeks with bounded VM steps" {
+  for matching in [false, true] {
+    let vms : Array[Int] = []
+    for unrelated in [40, 400] {
+      let db = ws_open_mem()
+      ws_add_session(db, "mine", "/w")
+      debug_assert(
+        db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          for i in 0..<unrelated {
+            t.run(
+              "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch,queued) VALUES(?1,?2,'queued','true','/',NULL,?1,'running',NULL,NULL,?3,NULL,0,'/dev/null',0,1)",
+              [base_codec::json_str("remote_" + i.to_string()), base_codec::json_str("other-" + i.to_string()), base_codec::json_int(i)],
+            )?
+          }
+          Ok(())
+        }).is_ok(),
+        "seed unrelated jobs",
+      )
+      if matching {
+        ws_add_job(db, "mine-job", "mine", "running", None, false)
+      }
+      let vm_total = [0]
+      db.set_query_observer(
+        Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+          vm_total[0] = vm_total[0] + vm
+        }),
+      )
+      let got = match station_store::workspace_sessions_to_measure(db, []) { Ok(v) => ws_keys(v); Err(e) => panic(e.message) }
+      db.set_query_observer(None)
+      debug_assert(vm_total[0] > 0, "observer recorded non-zero VM steps")
+      vms.push(vm_total[0])
+      let want : Array[String] = if matching { ["mine"] } else { [] }
+      debug_assert(got == want, "matching mismatch")
+      let plan = ws_explain(db, station_store::SESSIONS_AT_WORK_SQL, [base_codec::json_str("[]"), base_codec::json_int(station_store::MEASURED_MOST)])
+      debug_assert(plan.contains("sessions_live"), "uses sessions_live: " + plan)
+      debug_assert(plan.contains("active_watch_jobs_session"), "uses active_watch_jobs_session: " + plan)
+      debug_assert(plan.contains("SEARCH active_other_jobs USING PRIMARY KEY (session=?)"), "uses active_other_jobs PK: " + plan)
+      debug_assert(!plan.contains("SCAN jobs"), "never scans jobs table: " + plan)
+      db.close()
+    }
+    // 10x more unrelated running jobs (40 -> 400) must NOT scale SQLite VM steps linearly.
+    debug_assert(vms[1] <= vms[0] + 50, "sweep VM steps grew with unrelated jobs: 40=" + vms[0].to_string() + " 400=" + vms[1].to_string())
+  }
+}
+
+test "workspace-sweep-bounded parity: includes running sessions, processes, jobs and waits only" {
+  let db = ws_open_mem()
+  for key in ["idle", "turn", "process", "service", "waiting", "archived"] {
+    ws_add_session(db, key, "/w/" + key)
+  }
+  debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='turn'").is_ok(), "turn")
+  ws_add_job(db, "service-job", "service", "running", Some(9000), false)
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('t','waiting','user',0,1,'completed','waiting')").is_ok(), "waiting")
+  debug_assert(db.exec("UPDATE sessions SET archived_at=1 WHERE key='archived'").is_ok(), "archived")
+  let got = match station_store::workspace_sessions_to_measure(db, ["process"]) { Ok(v) => ws_keys(v); Err(e) => panic(e.message) }
+  got.sort()
+  debug_assert(got == ["process", "service", "turn", "waiting"], "selected=" + got.join(","))
+  db.close()
+}
+
+test "workspace-sweep-bounded parity: falls back while active-job lookup tables are absent" {
+  let db = ws_open_mem()
+  ws_add_session(db, "job", "/w/job")
+  ws_add_session(db, "idle", "/w/idle")
+  ws_add_job(db, "watch", "job", "running", None, true)
+  debug_assert(db.exec("DROP TABLE active_watch_jobs; DROP TABLE active_other_jobs").is_ok(), "drop active_jobs")
+  let got = match station_store::workspace_sessions_to_measure(db, []) { Ok(v) => ws_keys(v); Err(e) => panic(e.message) }
+  debug_assert(got == ["job"], "fallback sweep returned job")
+  debug_assert(match station_store::workspace_working(db, fn(_ : String) -> Bool { false }, "job") { Ok(true) => true; _ => false }, "fallback working true")
+  debug_assert(match station_store::workspace_working(db, fn(_ : String) -> Bool { false }, "idle") { Ok(false) => true; _ => false }, "fallback working false")
+  db.close()
+}
+
+test "workspace-sweep-bounded parity: follows changing sessions and jobs across 120 mutations" {
+  let db = ws_open_mem()
+  for i in 0..<8 { ws_add_session(db, "s" + i.to_string(), "/w/" + i.to_string()) }
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('t','s3','user',0,1,'completed','waiting')").is_ok(), "waiting s3")
+  let mut seed : Int64 = 0x54821L
+  let next = fn(n : Int) -> Int {
+    seed = (seed * 1664525L + 1013904223L) & 0xffffffffL
+    (seed % n.to_int64()).to_int()
+  }
+  let proc_running = fn(k : String) -> Bool { k == "s5" }
+  for _ in 0..<120 {
+    let jid = "job-" + next(16).to_string()
+    let sk = "s" + next(8).to_string()
+    let st = if next(3) == 0 { "exited" } else { "running" }
+    let watch = next(2) == 1
+    ws_add_job(db, jid, sk, st, None, watch)
+    let run_flag = if next(4) == 0 { 1 } else { 0 }
+    let arch_j = if next(5) == 0 { base_codec::json_int(1) } else { base_codec::json_null() }
+    let target = "s" + next(8).to_string()
+    debug_assert(
+      db.run("UPDATE sessions SET running=?1, archived_at=?2 WHERE key=?3", [base_codec::json_int(run_flag), arch_j, base_codec::json_str(target)]).is_ok(),
+      "update session",
+    )
+    let live = match db.all("SELECT key FROM sessions INDEXED BY sessions_live WHERE archived_at IS NULL ORDER BY last_active_at DESC, rowid DESC", []) {
+      Ok(rs) => rs
+      Err(e) => panic(e.message)
+    }
+    let expected : Array[String] = []
+    for r in live {
+      let k = text_column(r, "key")
+      if (match station_store::workspace_working(db, proc_running, k) { Ok(v) => v; Err(e) => panic(e.message) }) {
+        expected.push(k)
+      }
+    }
+    let actual = match station_store::workspace_sessions_to_measure(db, ["s5"]) { Ok(v) => ws_keys(v); Err(e) => panic(e.message) }
+    debug_assert(actual == expected, "mutation mismatch: actual=" + actual.join(",") + " expected=" + expected.join(","))
+  }
+  db.close()
+}
+
+test "workspace-sweep-bounded parity: MEASURED_MOST caps latest-active live sessions and skips archived" {
+  let db = ws_open_mem()
+  for i in 0..<30 { ws_add_session(db, "old-" + i.to_string(), "/w/old-" + i.to_string(), last_active_at=1L) }
+  debug_assert(db.exec("UPDATE sessions SET archived_at = 2, running = 1").is_ok(), "archive old")
+  for i in 0..<6 { ws_add_session(db, "s" + i.to_string(), "/w/" + i.to_string(), last_active_at=(10 + i).to_int64()) }
+  let got = match station_store::workspace_sessions_to_measure(db, ["s1", "s4"], most=4) { Ok(v) => ws_keys(v); Err(e) => panic(e.message) }
+  debug_assert(got == ["s4"], "latest 4 live sessions includes s4 but not s1: " + got.join(","))
+  db.close()
+}
+
+test "workspace-working-bounded parity: recheck uses indexed job lookup with bounded VM steps and follows session, jobs, and waiting turn" {
+  for target in ["idle", "command", "watched"] {
+    let vms : Array[Int] = []
+    for unrelated in [40, 400] {
+      let db = ws_open_mem()
+      ws_add_session(db, "target", "/w")
+      debug_assert(
+        db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          for i in 0..<unrelated {
+            t.run(
+              "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES(?1,?2,'work','true','/',NULL,?1,'running',NULL,NULL,?3,NULL,0,'/dev/null',0)",
+              [base_codec::json_str("job-" + i.to_string()), base_codec::json_str("other-" + i.to_string()), base_codec::json_int(i)],
+            )?
+          }
+          Ok(())
+        }).is_ok(),
+        "seed unrelated",
+      )
+      if target != "idle" {
+        ws_add_job(db, "target-job", "target", "running", if target == "watched" { Some(9000) } else { None }, target == "watched")
+      }
+      let vm_total = [0]
+      db.set_query_observer(
+        Some(fn(_sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+          vm_total[0] = vm_total[0] + vm
+        }),
+      )
+      let w = match station_store::workspace_working(db, fn(_ : String) -> Bool { false }, "target") { Ok(v) => v; Err(e) => panic(e.message) }
+      db.set_query_observer(None)
+      debug_assert(vm_total[0] > 0, "observer recorded non-zero VM steps")
+      vms.push(vm_total[0])
+      debug_assert(w == (target != "idle"), "target=" + target)
+      let plan = ws_explain(db, station_store::RUNNING_JOBS_AT_LEAST_SQL, [base_codec::json_str("target"), base_codec::json_int(1)])
+      debug_assert(plan.contains("active_watch_jobs_session"), "watch seek: " + plan)
+      debug_assert(plan.contains("SEARCH active_other_jobs USING PRIMARY KEY (session=?)"), "other seek: " + plan)
+      db.close()
+    }
+    debug_assert(vms[1] <= vms[0] + 50, "working VM steps grew with unrelated jobs (" + target + "): 40=" + vms[0].to_string() + " 400=" + vms[1].to_string())
+  }
+  let db = ws_open_mem()
+  let cold = fn(_ : String) -> Bool { false }
+  ws_add_session(db, "s", "/w")
+  debug_assert(match station_store::workspace_working(db, cold, "missing") { Ok(false) => true; _ => false }, "missing")
+  debug_assert(match station_store::workspace_working(db, cold, "s") { Ok(false) => true; _ => false }, "idle")
+  debug_assert(match station_store::workspace_working(db, fn(_ : String) -> Bool { true }, "s") { Ok(true) => true; _ => false }, "process running")
+  ws_add_job(db, "service", "s", "running", Some(9000), false)
+  debug_assert(match station_store::workspace_working(db, cold, "s") { Ok(true) => true; _ => false }, "running service")
+  debug_assert(db.exec("UPDATE jobs SET state='exited' WHERE id='service'").is_ok(), "exit service")
+  debug_assert(match station_store::workspace_working(db, cold, "s") { Ok(false) => true; _ => false }, "exited service")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('t','s','user',0,1,'completed','waiting')").is_ok(), "waiting turn")
+  debug_assert(match station_store::workspace_working(db, cold, "s") { Ok(true) => true; _ => false }, "waiting turn")
+  debug_assert(db.exec("UPDATE sessions SET archived_at=1 WHERE key='s'").is_ok(), "archive")
+  debug_assert(match station_store::workspace_working(db, cold, "s") { Ok(false) => true; _ => false }, "archived")
+  db.close()
+}
+
+fn ws_write_small_limit(data : String, session : String, bytes : Int64) -> Unit {
+  debug_assert(station_sys::mkdir_p(data + "/workspace-limits"), "mkdir workspace-limits")
+  let file = data + "/workspace-limits/" + crypto::sha256_hex(session.to_bytes()) + ".json"
+  let body = "{\"local\":{\"bytes\":" + bytes.to_string() + ",\"over\":false,\"told\":null}}"
+  debug_assert(station_sys::write_file_atomic(file, body.to_bytes()), "write limit for " + session)
+}
+
+test "measure_working production entry continues past failing workspace, warns over-limit own-room chats, honors live in-memory processes, and skips external rooms" {
+  let dir = station_sys::tmpdir() + "/host-sessions-mw-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  let ok_ws = dir + "/sessions/chat/s-ok/workspace"
+  let missing_ws = dir + "/sessions/chat/s-missing/workspace"
+  let mem_ws = dir + "/sessions/chat/s-mem/workspace"
+  let ext_ws = dir + "/external-room"
+  let personal_ws = dir + "/sessions/chat/s-personal/personal-project"
+  debug_assert(station_sys::mkdir_p(ok_ws), "mkdir ok_ws")
+  debug_assert(station_sys::mkdir_p(mem_ws), "mkdir mem_ws")
+  debug_assert(station_sys::mkdir_p(ext_ws), "mkdir ext_ws")
+  debug_assert(station_sys::mkdir_p(personal_ws), "mkdir personal_ws")
+  let payload = Bytes::new(4096)
+  debug_assert(station_sys::write_file_atomic(ok_ws + "/big.bin", payload), "write ok payload")
+  debug_assert(station_sys::write_file_atomic(mem_ws + "/big.bin", payload), "write mem payload")
+  debug_assert(station_sys::write_file_atomic(ext_ws + "/big.bin", payload), "write ext payload")
+  debug_assert(station_sys::write_file_atomic(personal_ws + "/big.bin", payload), "write personal payload")
+  ws_write_small_limit(dir, "s-ok", 100L)
+  ws_write_small_limit(dir, "s-mem", 100L)
+  ws_write_small_limit(dir, "s-ext", 100L)
+  ws_write_small_limit(dir, "s-personal", 100L)
+
+  let db = ws_open_mem()
+  ws_add_session(db, "s-missing", missing_ws, last_active_at=30L)
+  ws_add_session(db, "s-ext", ext_ws, last_active_at=25L)
+  ws_add_session(db, "s-personal", personal_ws, last_active_at=22L)
+  ws_add_session(db, "s-ok", ok_ws, last_active_at=20L)
+  ws_add_session(db, "s-mem", mem_ws, last_active_at=10L)
+  // s-missing, s-ext, s-personal, s-ok have DB running=1; s-mem has DB running=0 (only active in memory).
+  debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key IN ('s-missing','s-ext','s-personal','s-ok')").is_ok(), "run db sessions")
+
+  let limits = host_upkeep::WorkspaceWatch::new(dir)
+  let opened : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match opened { Ok(b) => b; Err(e) => panic(e) }
+  let stop = host_runtime::CancelToken::new()
+
+  // 1. Live sweep with s-mem active in memory:
+  //    - running_in_mem snapshot is called ONCE (never per room)
+  //    - s-missing fails without blocking s-ok
+  //    - s-ext AND s-personal (`sessions/chat/s-personal/personal-project`) are filtered out by comma_session_room_of
+  //    - BOTH s-ok and s-mem receive StationNotice!
+  let live_mem = [true]
+  let snapshot_calls = [0]
+  let per_key_calls = [0]
+  let running_in_mem = fn() -> Array[String] {
+    snapshot_calls[0] = snapshot_calls[0] + 1
+    if live_mem[0] { ["s-mem"] } else { [] }
+  }
+  let is_running_in_mem = fn(k : String) -> Bool {
+    per_key_calls[0] = per_key_calls[0] + 1
+    live_mem[0] && k == "s-mem"
+  }
+  debug_assert(measure_working_with(dir, db, box, limits, 1000L, stop, running_in_mem, is_running_in_mem).is_ok(), "measure_working_with 1")
+  debug_assert(snapshot_calls[0] == 1, "snapshot called once per sweep, got " + snapshot_calls[0].to_string())
+  debug_assert(per_key_calls[0] > 0, "per-key callback used for recheck")
+  let warned : Array[String] = []
+  while true {
+    match box.receive() {
+      Some(Request::StationNotice(k, text)) => {
+        debug_assert(text.contains("above its"), "notice text: " + text)
+        warned.push(k)
+      }
+      Some(_) => panic("unexpected non-StationNotice request")
+      None => break
+    }
+  }
+  warned.sort()
+  debug_assert(warned == ["s-mem", "s-ok"], "expected s-mem and s-ok warned (not s-ext or s-personal): " + warned.join(","))
+
+  // 2. Within 1h reminder window, persisted over-limit state suppresses duplicate notices.
+  debug_assert(measure_working_with(dir, db, box, limits, 2000L, stop, running_in_mem, is_running_in_mem).is_ok(), "measure_working_with 2")
+  debug_assert(box.receive() is None, "reminder window suppresses repeat notice")
+
+  // 3. After >1h, once s-mem exits memory (live_mem=false), only s-ok is reminded; s-mem is NOT warned.
+  live_mem[0] = false
+  debug_assert(measure_working_with(dir, db, box, limits, 4000000L, stop, running_in_mem, is_running_in_mem).is_ok(), "measure_working_with 3")
+  let warned2 : Array[String] = []
+  while true {
+    match box.receive() {
+      Some(Request::StationNotice(k, _)) => warned2.push(k)
+      Some(_) => panic("unexpected request")
+      None => break
+    }
+  }
+  debug_assert(warned2 == ["s-ok"], "only s-ok reminded once s-mem exits memory: " + warned2.join(","))
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

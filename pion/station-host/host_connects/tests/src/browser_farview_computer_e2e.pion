@@ -1,0 +1,800 @@
+// Live E2E parity suite for:
+// 1. `station/test/computer.test.ts` — `browser:*` capture & input dispatch via real
+//    `host_sessions::run` MCP `tools/call` `computer` -> `ComputerPixelsJob` -> `BrowserAgentSession`.
+// 2. `station/test/farview.test.ts` — legacy migration before vault cleanup, per-viewer frame-port
+//    screen bridge (`serve_browser_screen`), clipboard paste/copy, `openTab`/`closeTab`, popup `ids.json`
+//    & handover adoption (`hc_farview_host_state` + `hc_farview_window_id`), `closed:true` tab-0 vs
+//    live/exited non-zero reaping, passkeys + old-host + fail-closed probe I/O, and archive cleanup.
+
+import "base_codec"
+import "browser_proto"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "net"
+import "station_sys"
+
+let BF_FAKE_HOST_C : String =
+"#include <arpa/inet.h>\n" +
+"#include <netinet/in.h>\n" +
+"#include <pthread.h>\n" +
+"#include <signal.h>\n" +
+"#include <stdint.h>\n" +
+"#include <stdio.h>\n" +
+"#include <stdlib.h>\n" +
+"#include <string.h>\n" +
+"#include <sys/socket.h>\n" +
+"#include <unistd.h>\n" +
+"static const char *g_dir, *g_prof, *g_url, *g_tab, *g_opn, *g_org;\n" +
+"static int g_old = 0, g_broken_probe = 0, g_broken_pk_get = 0, g_asked_open = 0;\n" +
+"static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;\n" +
+"static void on_term(int s) { (void)s; _exit(0); }\n" +
+"static int mk_listen(int *out_port) {\n" +
+"  int fd = socket(AF_INET, SOCK_STREAM, 0);\n" +
+"  int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));\n" +
+"  struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));\n" +
+"  sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);\n" +
+"  if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(fd, 16) < 0) _exit(2);\n" +
+"  socklen_t sl = sizeof(sa); getsockname(fd, (struct sockaddr *)&sa, &sl);\n" +
+"  *out_port = ntohs(sa.sin_port); return fd;\n" +
+"}\n" +
+"static void write_all(int fd, const void *buf, size_t n) {\n" +
+"  const uint8_t *p = (const uint8_t *)buf;\n" +
+"  while (n > 0) { ssize_t w = write(fd, p, n); if (w <= 0) return; p += w; n -= (size_t)w; }\n" +
+"}\n" +
+"static void append_file(const char *name, const char *s) {\n" +
+"  char p[1024]; snprintf(p, sizeof(p), \"%s/%s\", g_dir, name);\n" +
+"  pthread_mutex_lock(&g_mu);\n" +
+"  FILE *f = fopen(p, \"a\"); if (f) { fputs(s, f); fclose(f); }\n" +
+"  pthread_mutex_unlock(&g_mu);\n" +
+"}\n" +
+"static int rd_varint(const uint8_t *b, size_t n, size_t *i) {\n" +
+"  uint32_t u = 0; int sh = 0;\n" +
+"  while (*i < n) { uint8_t c = b[(*i)++]; u |= (uint32_t)(c & 0x7f) << sh; sh += 7; if (c < 0x80) break; }\n" +
+"  return (int)((u >> 1) ^ (uint32_t)(-(int32_t)(u & 1)));\n" +
+"}\n" +
+"static size_t wr_varint(uint8_t *out, uint32_t v) {\n" +
+"  size_t k = 0; while (v >= 0x80) { out[k++] = (uint8_t)((v & 0x7f) | 0x80); v >>= 7; }\n" +
+"  out[k++] = (uint8_t)v; return k;\n" +
+"}\n" +
+"static void send_val(int fd, const char *v) {\n" +
+"  size_t vl = strlen(v); uint8_t hdr[16]; size_t hl = 0;\n" +
+"  hdr[hl++] = 66; hl += wr_varint(hdr + hl, (uint32_t)(vl * 2));\n" +
+"  uint32_t tot = (uint32_t)(hl + vl);\n" +
+"  uint8_t len4[4] = { (uint8_t)(tot>>24), (uint8_t)(tot>>16), (uint8_t)(tot>>8), (uint8_t)tot };\n" +
+"  write_all(fd, len4, 4); write_all(fd, hdr, hl); write_all(fd, v, vl);\n" +
+"}\n" +
+"static int host_matches(const char *host, const char *site) {\n" +
+"  size_t hl = strlen(host), sl = strlen(site);\n" +
+"  if (hl == sl && strcmp(host, site) == 0) return 1;\n" +
+"  return hl > sl && host[hl - sl - 1] == '.' && strcmp(host + hl - sl, site) == 0;\n" +
+"}\n" +
+"static void handle_cookies(int fd, const char *verb, const char *arg) {\n" +
+"  char p[1024]; snprintf(p, sizeof(p), \"%s/cookies.txt\", g_prof ? g_prof : g_dir);\n" +
+"  pthread_mutex_lock(&g_mu);\n" +
+"  if (strcmp(verb, \"get\") == 0) {\n" +
+"    char out[4096]; strcpy(out, \"[\"); int first = 1;\n" +
+"    FILE *f = fopen(p, \"r\");\n" +
+"    if (f) {\n" +
+"      char ln[256];\n" +
+"      while (fgets(ln, sizeof(ln), f)) {\n" +
+"        size_t l = strlen(ln); while (l > 0 && (ln[l-1]=='\\n' || ln[l-1]=='\\r')) ln[--l] = 0;\n" +
+"        if (l == 0 || ln[0] == '#') continue;\n" +
+"        char item[512]; snprintf(item, sizeof(item), \"%s{\\\"name\\\":\\\"sid\\\",\\\"value\\\":\\\"v1\\\",\\\"domain\\\":\\\"%s\\\",\\\"path\\\":\\\"/\\\"}\", first ? \"\" : \",\", ln);\n" +
+"        if (strlen(out) + strlen(item) + 4 < sizeof(out)) { strcat(out, item); first = 0; }\n" +
+"      }\n" +
+"      fclose(f);\n" +
+"    }\n" +
+"    strcat(out, \"]\"); pthread_mutex_unlock(&g_mu); send_val(fd, out); return;\n" +
+"  }\n" +
+"  if (strcmp(verb, \"clear\") == 0) {\n" +
+"    char kept[4096] = {0}; FILE *f = fopen(p, \"r\");\n" +
+"    if (f) {\n" +
+"      char ln[256];\n" +
+"      while (fgets(ln, sizeof(ln), f)) {\n" +
+"        char clean[256]; strncpy(clean, ln, sizeof(clean)-1); clean[sizeof(clean)-1]=0;\n" +
+"        size_t l = strlen(clean); while (l > 0 && (clean[l-1]=='\\n' || clean[l-1]=='\\r')) clean[--l] = 0;\n" +
+"        if (l > 0 && clean[0] != '#' && host_matches(clean, arg)) continue;\n" +
+"        if (strlen(kept) + strlen(ln) + 1 < sizeof(kept)) strcat(kept, ln);\n" +
+"      }\n" +
+"      fclose(f);\n" +
+"      f = fopen(p, \"w\"); if (f) { fputs(kept, f); fclose(f); }\n" +
+"    }\n" +
+"  }\n" +
+"  pthread_mutex_unlock(&g_mu); send_val(fd, \"ok\");\n" +
+"}\n" +
+"static void handle_passkeys(int fd, const char *verb, const char *arg) {\n" +
+"  if (g_broken_pk_get && strcmp(verb, \"get\") == 0) { close(fd); return; }\n" +
+"  char p[1024]; snprintf(p, sizeof(p), \"%s/passkeys.txt\", g_prof ? g_prof : g_dir);\n" +
+"  pthread_mutex_lock(&g_mu);\n" +
+"  if (strcmp(verb, \"get\") == 0) {\n" +
+"    char out[4096]; strcpy(out, \"[\"); int first = 1;\n" +
+"    FILE *f = fopen(p, \"r\");\n" +
+"    if (f) {\n" +
+"      char ln[256];\n" +
+"      while (fgets(ln, sizeof(ln), f)) {\n" +
+"        size_t l = strlen(ln); while (l > 0 && (ln[l-1]=='\\n' || ln[l-1]=='\\r')) ln[--l] = 0;\n" +
+"        char *sep = strchr(ln, '|'); if (!sep) continue; *sep = 0;\n" +
+"        char item[512]; snprintf(item, sizeof(item), \"%s{\\\"credentialId\\\":\\\"%s\\\",\\\"rpId\\\":\\\"%s\\\",\\\"userHandle\\\":\\\"dQ==\\\",\\\"privateKey\\\":\\\"a2V5\\\",\\\"signCount\\\":1}\", first ? \"\" : \",\", sep + 1, ln);\n" +
+"        if (strlen(out) + strlen(item) + 4 < sizeof(out)) { strcat(out, item); first = 0; }\n" +
+"      }\n" +
+"      fclose(f);\n" +
+"    }\n" +
+"    strcat(out, \"]\"); pthread_mutex_unlock(&g_mu); send_val(fd, out); return;\n" +
+"  }\n" +
+"  if (strcmp(verb, \"clear\") == 0) {\n" +
+"    char kept[4096] = {0}; FILE *f = fopen(p, \"r\");\n" +
+"    if (f) {\n" +
+"      char ln[256];\n" +
+"      while (fgets(ln, sizeof(ln), f)) {\n" +
+"        char rp[256]; strncpy(rp, ln, sizeof(rp)-1); rp[sizeof(rp)-1]=0;\n" +
+"        char *sep = strchr(rp, '|'); if (sep) *sep = 0;\n" +
+"        if (sep && host_matches(rp, arg)) continue;\n" +
+"        if (strlen(kept) + strlen(ln) + 1 < sizeof(kept)) strcat(kept, ln);\n" +
+"      }\n" +
+"      fclose(f);\n" +
+"      f = fopen(p, \"w\"); if (f) { fputs(kept, f); fclose(f); }\n" +
+"    }\n" +
+"  }\n" +
+"  pthread_mutex_unlock(&g_mu); send_val(fd, \"ok\");\n" +
+"}\n" +
+"static void *agent_conn(void *arg) {\n" +
+"  int fd = *(int *)arg; free(arg);\n" +
+"  for (;;) {\n" +
+"    uint8_t len4[4]; size_t got = 0;\n" +
+"    while (got < 4) { ssize_t r = read(fd, len4 + got, 4 - got); if (r <= 0) { close(fd); return NULL; } got += (size_t)r; }\n" +
+"    uint32_t bl = ((uint32_t)len4[0]<<24)|((uint32_t)len4[1]<<16)|((uint32_t)len4[2]<<8)|len4[3];\n" +
+"    if (bl > 1048576) { close(fd); return NULL; }\n" +
+"    uint8_t *b = (uint8_t *)malloc(bl + 1); got = 0;\n" +
+"    while (got < bl) { ssize_t r = read(fd, b + got, bl - got); if (r <= 0) { free(b); close(fd); return NULL; } got += (size_t)r; }\n" +
+"    size_t i = 0; int kind = rd_varint(b, bl, &i);\n" +
+"    if (kind == 32) { append_file(\"asked.txt\", \"eval\\n\"); if (g_broken_probe) { free(b); close(fd); return NULL; } send_val(fd, g_old ? \"false\" : \"true\"); free(b); continue; }\n" +
+"    int vl = rd_varint(b, bl, &i); char verb[32] = {0};\n" +
+"    if (vl > 0 && vl < 31 && i + (size_t)vl <= bl) { memcpy(verb, b + i, (size_t)vl); }\n" +
+"    i += (size_t)(vl > 0 ? vl : 0);\n" +
+"    int al = rd_varint(b, bl, &i); char val[256] = {0};\n" +
+"    if (al > 0 && al < 255 && i + (size_t)al <= bl) { memcpy(val, b + i, (size_t)al); }\n" +
+"    char logline[64]; snprintf(logline, sizeof(logline), \"%s %s\\n\", kind == 42 ? \"passkeys\" : \"cookies\", verb);\n" +
+"    append_file(\"asked.txt\", logline);\n" +
+"    if (kind == 42 && g_old) _exit(3);\n" +
+"    if (kind == 35) handle_cookies(fd, verb, val);\n" +
+"    else handle_passkeys(fd, verb, val);\n" +
+"    free(b);\n" +
+"  }\n" +
+"}\n" +
+"static void *frame_conn(void *arg) {\n" +
+"  int fd = *(int *)arg; free(arg);\n" +
+"  append_file(\"conns.txt\", \"frame\\n\");\n" +
+"  pthread_mutex_lock(&g_mu);\n" +
+"  int first = !g_asked_open;\n" +
+"  if (strncmp(g_url, \"https://opener.test/\", 20) == 0 && first) {\n" +
+"    g_asked_open = 1;\n" +
+"    const char *m = \"{\\\"openTab\\\":\\\"https://opened.test/\\\"}\\n\";\n" +
+"    write_all(fd, m, strlen(m));\n" +
+"  } else if (strncmp(g_url, \"https://popup.test/\", 19) == 0 && first) {\n" +
+"    g_asked_open = 1;\n" +
+"    char m[512]; snprintf(m, sizeof(m), \"{\\\"openTab\\\":\\\"https://oauth.test/\\\",\\\"window\\\":\\\"w_popup\\\",\\\"opener\\\":\\\"%s\\\",\\\"origin\\\":\\\"https://popup.test\\\"}\\n\", g_tab);\n" +
+"    write_all(fd, m, strlen(m));\n" +
+"  } else if (strncmp(g_url, \"https://keeppop-opener.test/\", 28) == 0 && first) {\n" +
+"    g_asked_open = 1;\n" +
+"    char m[512]; snprintf(m, sizeof(m), \"{\\\"openTab\\\":\\\"https://keeppop.test/\\\",\\\"window\\\":\\\"w_keep\\\",\\\"opener\\\":\\\"%s\\\",\\\"origin\\\":\\\"https://keeppop-opener.test\\\"}\\n\", g_tab);\n" +
+"    write_all(fd, m, strlen(m));\n" +
+"  }\n" +
+"  pthread_mutex_unlock(&g_mu);\n" +
+"  if (strncmp(g_url, \"https://oauth.test/\", 19) == 0 || strncmp(g_url, \"https://closer.test/\", 20) == 0) {\n" +
+"    if (g_prof && strncmp(g_url, \"https://oauth.test/\", 19) == 0) { char mp[1024]; snprintf(mp, sizeof(mp), \"%s/popup_seen.txt\", g_prof); FILE *mf = fopen(mp, \"w\"); if (mf) { fputs(\"seen\", mf); fclose(mf); } }\n" +
+"    const char *m = \"{\\\"closeTab\\\":true}\\n\"; write_all(fd, m, strlen(m));\n" +
+"  }\n" +
+"  char buf[8192]; size_t bl = 0;\n" +
+"  for (;;) {\n" +
+"    ssize_t r = read(fd, buf + bl, sizeof(buf) - 1 - bl);\n" +
+"    if (r <= 0) break;\n" +
+"    bl += (size_t)r; buf[bl] = 0;\n" +
+"    char *nl;\n" +
+"    while ((nl = strchr(buf, '\\n')) != NULL) {\n" +
+"      *nl = 0;\n" +
+"      char rec[4096]; snprintf(rec, sizeof(rec), \"%s\\n\", buf); append_file(\"heard.jsonl\", rec);\n" +
+"      if (strstr(buf, \"\\\"frame\\\"\") != NULL) {\n" +
+"        char cp[1024]; snprintf(cp, sizeof(cp), \"%s/corrupt_frame.txt\", g_dir);\n" +
+"        FILE *cf = fopen(cp, \"r\");\n" +
+"        if (cf) {\n" +
+"          int mode = fgetc(cf); fclose(cf);\n" +
+"          if (mode == '2') {\n" +
+"            /* P2-1 (R3): Valid 640x360 SOF0 header truncated mid-scan (300 bytes) */\n" +
+"            const char *fp = getenv(\"FV_FIXTURE_JPG\");\n" +
+"            FILE *jf = fp ? fopen(fp, \"rb\") : NULL;\n" +
+"            uint8_t tbuf[300]; size_t tlen = jf ? fread(tbuf, 1, 300, jf) : 0;\n" +
+"            if (jf) fclose(jf);\n" +
+"            char h[256]; snprintf(h, sizeof(h), \"{\\\"frame\\\":{\\\"seq\\\":4,\\\"width\\\":640,\\\"height\\\":360,\\\"format\\\":\\\"jpeg\\\",\\\"bytes\\\":%zu}}\\n\", tlen);\n" +
+"            write_all(fd, h, strlen(h)); write_all(fd, tbuf, tlen);\n" +
+"          } else {\n" +
+"            const char *h = \"{\\\"frame\\\":{\\\"seq\\\":4,\\\"width\\\":640,\\\"height\\\":360,\\\"format\\\":\\\"jpeg\\\",\\\"bytes\\\":6}}\\n\";\n" +
+"            write_all(fd, h, strlen(h));\n" +
+"            uint8_t bad[6] = { 0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9 }; write_all(fd, bad, 6);\n" +
+"          }\n" +
+"        } else {\n" +
+"          const char *fp = getenv(\"FV_FIXTURE_JPG\");\n" +
+"          FILE *jf = fp ? fopen(fp, \"rb\") : NULL;\n" +
+"          uint8_t *jbuf = NULL; size_t jlen = 0;\n" +
+"          if (jf) {\n" +
+"            fseek(jf, 0, SEEK_END); long sz = ftell(jf); fseek(jf, 0, SEEK_SET);\n" +
+"            if (sz > 0 && sz < 1048576) { jbuf = (uint8_t *)malloc((size_t)sz); if (jbuf) jlen = fread(jbuf, 1, (size_t)sz, jf); }\n" +
+"            fclose(jf);\n" +
+"          }\n" +
+"          char h[256]; snprintf(h, sizeof(h), \"{\\\"frame\\\":{\\\"seq\\\":3,\\\"width\\\":640,\\\"height\\\":360,\\\"format\\\":\\\"jpeg\\\",\\\"bytes\\\":%zu}}\\n\", jlen);\n" +
+"          write_all(fd, h, strlen(h));\n" +
+"          if (jbuf && jlen >= 2) {\n" +
+"            write_all(fd, jbuf, 2);\n" +
+"            write_all(fd, jbuf + 2, jlen - 2);\n" +
+"          }\n" +
+"          free(jbuf);\n" +
+"          char tail[256]; int n = snprintf(tail, sizeof(tail), \"{\\\"page\\\":{\\\"url\\\":\\\"%s\\\",\\\"title\\\":\\\"Docs\\\"}}\\n\", g_url);\n" +
+"          write_all(fd, tail, (size_t)n);\n" +
+"        }\n" +
+"      } else if (strstr(buf, \"\\\"key\\\"\") && strstr(buf, \"\\\"c\\\"\") && strstr(buf, \"\\\"mods\\\":4\")) {\n" +
+"        /* P1-2: Send a >256 KiB (300 KiB) clipboard JSON event first to verify SocketStream does not cap Farview at 256 KiB. */\n" +
+"        size_t big_n = 307200;\n" +
+"        char *big = (char *)malloc(big_n + 64);\n" +
+"        if (big) {\n" +
+"          memcpy(big, \"{\\\"copied\\\":\\\"\", 11);\n" +
+"          memset(big + 11, 'A', big_n);\n" +
+"          memcpy(big + 11 + big_n, \"\\\"}\\n\", 3);\n" +
+"          write_all(fd, big, big_n + 14);\n" +
+"          free(big);\n" +
+"        }\n" +
+"        const char *c = \"{\\\"copied\\\":\\\"copied words\\\"}\\n\"; write_all(fd, c, strlen(c));\n" +
+"      }\n" +
+"      size_t rem = bl - (size_t)(nl - buf + 1);\n" +
+"      memmove(buf, nl + 1, rem); bl = rem; buf[bl] = 0;\n" +
+"    }\n" +
+"  }\n" +
+"  close(fd); return NULL;\n" +
+"}\n" +
+"static void *accept_loop(void *arg) {\n" +
+"  int *pair = (int *)arg; int srv = pair[0], is_frame = pair[1];\n" +
+"  for (;;) {\n" +
+"    int c = accept(srv, NULL, NULL); if (c < 0) break;\n" +
+"    int *p = (int *)malloc(sizeof(int)); *p = c;\n" +
+"    pthread_t th; pthread_create(&th, NULL, is_frame ? frame_conn : agent_conn, p); pthread_detach(th);\n" +
+"  }\n" +
+"  return NULL;\n" +
+"}\n" +
+"int main(int argc, char **argv) {\n" +
+"  signal(SIGTERM, on_term); signal(SIGPIPE, SIG_IGN);\n" +
+"  g_dir = getenv(\"FV_STATE_DIR\"); g_prof = getenv(\"FV_PROFILE_DIR\");\n" +
+"  g_tab = getenv(\"FV_TAB_ID\"); g_opn = getenv(\"FV_OPENER_ID\"); g_org = getenv(\"FV_OPENER_ORIGIN\");\n" +
+"  g_url = argc > 1 ? argv[argc - 1] : \"about:blank\";\n" +
+"  if (!g_dir) return 2;\n" +
+"  g_old = strncmp(g_url, \"https://old.test/\", 17) == 0;\n" +
+"  g_broken_probe = strncmp(g_url, \"https://broken-probe.test/\", 26) == 0;\n" +
+"  g_broken_pk_get = strncmp(g_url, \"https://broken-pk-get.test/\", 27) == 0;\n" +
+"  int p_cli = 0, p_agt = 0, p_frm = 0;\n" +
+"  int s_cli = mk_listen(&p_cli), s_agt = mk_listen(&p_agt), s_frm = mk_listen(&p_frm);\n" +
+"  (void)s_cli;\n" +
+"  int a_pair[2] = { s_agt, 0 }, f_pair[2] = { s_frm, 1 };\n" +
+"  pthread_t t1, t2; pthread_create(&t1, NULL, accept_loop, a_pair); pthread_create(&t2, NULL, accept_loop, f_pair);\n" +
+"  char path[1024]; FILE *f;\n" +
+"  snprintf(path, sizeof(path), \"%s/url\", g_dir); f = fopen(path, \"w\"); if (f) { fputs(g_url, f); fclose(f); }\n" +
+"  snprintf(path, sizeof(path), \"%s/ids.json\", g_dir); f = fopen(path, \"w\");\n" +
+"  if (f) { fprintf(f, \"{\\\"tab\\\":\\\"%s\\\",\\\"opener\\\":\\\"%s\\\",\\\"origin\\\":\\\"%s\\\"}\", g_tab?g_tab:\"\", g_opn?g_opn:\"\", g_org?g_org:\"\"); fclose(f); }\n" +
+"  snprintf(path, sizeof(path), \"%s/said.json\", g_dir); f = fopen(path, \"w\");\n" +
+"  if (f) { fprintf(f, \"{\\\"url\\\":\\\"%s\\\",\\\"profile\\\":\\\"%s\\\",\\\"newTabs\\\":\\\"%s\\\"}\", g_url, g_prof?g_prof:\"\", getenv(\"FV_NEW_TABS\")?getenv(\"FV_NEW_TABS\"):\"\"); fclose(f); }\n" +
+"  snprintf(path, sizeof(path), \"%s/host.json\", g_dir); f = fopen(path, \"w\");\n" +
+"  if (f) { fprintf(f, \"{\\\"pid\\\":%d,\\\"port\\\":%d,\\\"agent\\\":%d,\\\"frame\\\":%d}\", (int)getpid(), p_cli, p_agt, p_frm); fclose(f); }\n" +
+"  for (;;) pause();\n" +
+"}\n"
+
+fn bf_compile_fake_host(w : World, base : String) -> Result[String, String] {
+  let rel_bin = base + "/release/bin"
+  if !station_sys::mkdir_p(rel_bin) { return Err("mkdir release/bin failed") }
+  let jpg_path = base + "/fixture_640x360.jpg"
+  match base_codec::base64_decode(bf_real_jpeg_640x360_b64()) {
+    Some(jb) => { let _ = station_sys::write_file_atomic(jpg_path, jb) }
+    None => return Err("decode fixture jpeg failed")
+  }
+  ldm_set_env("FV_FIXTURE_JPG", jpg_path)
+  let src = base + "/fake_farview_host.c"
+  let bin = rel_bin + "/host.exe"
+  if fs_write(w, src, BF_FAKE_HOST_C).is_err() { return Err("write fake_farview_host.c failed") }
+  if fs_write(w, rel_bin + "/agent.exe", "stub").is_err() { return Err("write agent.exe failed") }
+  match host_upkeep::command(w, host_runtime::CancelToken::new(), ["cc", "-O0", "-pthread", "-o", bin, src], 15000) {
+    Ok(_) => Ok(bin)
+    Err(e) => Err("cc fake host err: " + e)
+  }
+}
+
+fn test_computer_browser_parity_e2e(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/comp_browser"
+  let data = root + "/data"
+  if !station_sys::mkdir_p(data) { return Err("mkdir data") }
+  let _ = bf_compile_fake_host(w, root)?
+  let cfg = base_codec::json_obj([("browser", base_codec::json_obj([("farview", base_codec::json_str(root + "/release")), ("engine", base_codec::json_str("farview"))]))])
+  if fs_write(w, data + "/config.json", base_codec::json_stringify(cfg)).is_err() { return Err("write config.json") }
+  bf_seed_db(data, [("chat:s1", "tok1", "ws1"), ("chat:other", "tok2", "ws2")])?
+
+  let mut err_msg : Option[String] = None
+  let mut ran = false
+  let wc = host_connects::with_connects(w, data, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    ran = true
+    let ep = match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:s1", action: "endpoint", tab: None, url: None, engine: None }) {
+      Ok(r) => r
+      Err(e) => { err_msg = Some("endpoint failed: " + e); return }
+    }
+    if ep.tabs.length() != 1 { err_msg = Some("expected 1 tab"); return }
+    let screen_id = "browser:" + ep.tabs[0].id
+    let heard_path = ep.chat_dir + "/tabs/0/heard.jsonl"
+    let conns_path = ep.chat_dir + "/tabs/0/conns.txt"
+    let corrupt_flag = ep.chat_dir + "/tabs/0/corrupt_frame.txt"
+    let _ = bf_wait_until(w, host_runtime::CancelToken::new(), 1000, fn() -> Bool { bf_line_count(conns_path) >= 1 })
+
+    let s_stop = host_runtime::CancelToken::new()
+    let s_box_r : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+    let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let events_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let (s_box, admin_box, events_box) = match (s_box_r, admin_r, events_r) {
+      (Ok(a), Ok(b), Ok(c)) => (a, b, c)
+      _ => { err_msg = Some("mailbox init failed"); return }
+    }
+    admin_box.stop()
+    events_box.stop()
+    let ready : Channel[Bool] = Channel::new(1)
+    let views = connects.screen_views
+    let res_ch : Channel[Result[Unit, String]] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let views = move views
+        let out = (fn() -> Result[Unit, String] {
+          if ready.recv_timeout(5000L) != Ok(Some(true)) {
+            return Err("sessions actor did not start")
+          }
+          // 0. Cold refusal while Pat is driving: MUST NOT dial Farview or send `size` or input.
+          let cold_pat = views.join(screen_id, host_connects::ScreenReader::{ name: "Pat", device: "d0", client: "web", app: "still.fail", self_id: "" }, true, false, 1000L)
+          let conns_cold = bf_line_count(conns_path)
+          let _ = station_sys::unlink(heard_path)
+          let cold_refused = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([
+            ("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("type")),
+            ("text", base_codec::json_str("cold")), ("screenshot", base_codec::json_bool(false)),
+          ]))?
+          views.leave(cold_pat.id)
+          if !(base_codec::json_get(cold_refused, "isError") is Some(Bool(true))) || !bf_first_text(cold_refused).contains("Pat is driving") {
+            return Err("expected cold Pat takeover refusal")
+          }
+          if bf_read_heard(heard_path).length() != 0 || bf_line_count(conns_path) != conns_cold {
+            return Err("cold refusal sent size/input or opened frame connection")
+          }
+          // 1. Screenshot + click + scroll + key + type reuse ONE underlying Farview frame connection.
+          let conns_before = bf_line_count(conns_path)
+          let shot = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id))]))?
+          let want_b64 = bf_real_jpeg_640x360_b64()
+          let items = match base_codec::json_get(shot, "content") { Some(Arr(a)) => a; _ => [] }
+          if items.length() != 2 || !bf_str(items[0], "text").contains("screenshot 640×360 px") || bf_str(items[1], "mimeType") != "image/jpeg" || bf_str(items[1], "data") != want_b64 {
+            return Err("bad screenshot content: " + base_codec::json_stringify(shot))
+          }
+          match base_codec::base64_decode(bf_str(items[1], "data")) {
+            Some(decoded_jpg) => match base_codec::media_facts_bytes(decoded_jpg) {
+              Some(dims) if dims.width == 640 && dims.height == 360 => ()
+              _ => return Err("decoded screenshot is not a valid 640x360 JPEG")
+            }
+            None => return Err("screenshot base64 decode failed")
+          }
+          // P1-6 & P2-1: Corrupt 6-byte JPEG and valid-SOF-but-truncated-scan JPEG MUST both be rejected!
+          for mode in ["1", "2"] {
+            let _ = fs_write(w, corrupt_flag, mode)
+            let bad_shot = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id))]))?
+            let _ = station_sys::unlink(corrupt_flag)
+            if !(base_codec::json_get(bad_shot, "isError") is Some(Bool(true))) || !bf_first_text(bad_shot).contains("Farview did not return a JPEG picture") {
+              return Err("corrupt/truncated JPEG mode=" + mode + " must fail, got: " + base_codec::json_stringify(bad_shot))
+            }
+          }
+          // Re-establish clean connection after corrupt frame closed/aborted the session.
+          let conns_before = bf_line_count(conns_path)
+          let shot_ok = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id))]))?
+          if base_codec::json_get(shot_ok, "isError") is Some(Bool(true)) {
+            return Err("clean screenshot after corrupt rejection failed: " + base_codec::json_stringify(shot_ok))
+          }
+          // 2. Click (160, 270) -> (320, 600), screenshot:false sends only 1 frame ask.
+          let _ = station_sys::unlink(heard_path)
+          let click_args = base_codec::json_obj([
+            ("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("click")),
+            ("x", base_codec::json_num(160.0)), ("y", base_codec::json_num(270.0)),
+            ("wait", base_codec::json_num(0.0)), ("screenshot", base_codec::json_bool(false)),
+          ])
+          let clk = bf_mcp_call(s_box, "tok1", "computer", click_args)?
+          let rclk = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("click")), ("x", base_codec::json_num(160.0)), ("y", base_codec::json_num(270.0)), ("button", base_codec::json_str("right")), ("wait", base_codec::json_num(0.0)), ("screenshot", base_codec::json_bool(false))]))?
+          let mclk = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("click")), ("x", base_codec::json_num(160.0)), ("y", base_codec::json_num(270.0)), ("button", base_codec::json_str("middle")), ("wait", base_codec::json_num(0.0)), ("screenshot", base_codec::json_bool(false))]))?
+          if base_codec::json_get(clk, "isError") is Some(Bool(true)) || base_codec::json_get(rclk, "isError") is Some(Bool(true)) || base_codec::json_get(mclk, "isError") is Some(Bool(true)) {
+            return Err("click error: " + base_codec::json_stringify(clk))
+          }
+          // Synchronous frame barrier on the SAME reused TCP socket guarantees all prior pointer lines are flushed.
+          let _ = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id))]))?
+          let mut frames = 0
+          let ptrs : Array[String] = []
+          for m in bf_read_heard(heard_path) {
+            if base_codec::json_get(m, "frame").is_some() { frames += 1 }
+            if let Some(p) = base_codec::json_get(m, "pointer") {
+              ptrs.push(bf_str(p, "type") + ":" + bf_int(p, "x").to_string() + "," + bf_int(p, "y").to_string() + ":" + bf_int(p, "button").to_string() + "/" + bf_int(p, "buttons").to_string())
+            }
+          }
+          if frames != 4 || ptrs != ["move:320,600:0/0", "down:320,600:0/1", "up:320,600:0/0", "move:320,600:0/0", "down:320,600:2/2", "up:320,600:2/0", "move:320,600:0/0", "down:320,600:1/4", "up:320,600:1/0"] {
+            return Err("click dispatch mismatch: frames=" + frames.to_string() + " ptrs=" + ptrs.join(";"))
+          }
+          // 3. Scroll, key (cmd+c), and type ("hi\nthere"), synchronized via frame barrier (zero polling).
+          let _ = station_sys::unlink(heard_path)
+          let a = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("scroll")), ("x", base_codec::json_num(320.0)), ("y", base_codec::json_num(180.0)), ("dy", base_codec::json_num(400.0)), ("screenshot", base_codec::json_bool(false))]))?
+          let b = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("key")), ("key", base_codec::json_str("cmd+c")), ("screenshot", base_codec::json_bool(false))]))?
+          let c = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("type")), ("text", base_codec::json_str("hi\nthere")), ("screenshot", base_codec::json_bool(false))]))?
+          if base_codec::json_get(a, "isError") is Some(Bool(true)) || base_codec::json_get(b, "isError") is Some(Bool(true)) || base_codec::json_get(c, "isError") is Some(Bool(true)) {
+            return Err("scroll/key/type returned error")
+          }
+          let _ = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id))]))?
+          let mut saw_wh = false; let mut saw_kc = false; let mut saw_hi = false; let mut saw_en = false; let mut saw_th = false
+          for m in bf_read_heard(heard_path) {
+            if let Some(wh) = base_codec::json_get(m, "wheel") { if bf_int(wh, "x") == 640 && bf_int(wh, "y") == 400 && bf_int(wh, "dy") == 400 { saw_wh = true } }
+            if let Some(k) = base_codec::json_get(m, "key") {
+              if bf_str(k, "type") == "down" && bf_str(k, "key") == "c" && bf_str(k, "code") == "KeyC" && bf_int(k, "mods") == 4 { saw_kc = true }
+              if bf_str(k, "type") == "down" && bf_str(k, "key") == "Enter" && bf_str(k, "code") == "Enter" { saw_en = true }
+            }
+            if bf_str(m, "text") == "hi" { saw_hi = true }
+            if bf_str(m, "text") == "there" { saw_th = true }
+          }
+          let conns_after = bf_line_count(conns_path)
+          if !saw_wh || !saw_kc || !saw_hi || !saw_en || !saw_th {
+            return Err("scroll/key/type missing events")
+          }
+          if conns_after - conns_before != 1 {
+            return Err("expected 1 reused Farview frame connection, got " + (conns_after - conns_before).to_string())
+          }
+          // 4. Warm takeover blocks input with ZERO bytes sent, screenshot shows "Also on this screen", cross-ws & userTab refused.
+          let vic = views.join(screen_id, host_connects::ScreenReader::{ name: "Vic", device: "d1", client: "web", app: "still.fail", self_id: "" }, false, false, 1000L)
+          let pat = views.join(screen_id, host_connects::ScreenReader::{ name: "Pat", device: "d2", client: "web", app: "still.fail", self_id: "" }, true, false, 1000L)
+          let _ = station_sys::unlink(heard_path)
+          let blocked = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("type")), ("text", base_codec::json_str("nope")), ("screenshot", base_codec::json_bool(false))]))?
+          let warm_leaked = bf_read_heard(heard_path).length()
+          let with_people = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id))]))?
+          let cross = bf_mcp_call(s_box, "tok2", "computer", click_args)?
+          let ut = "browser:u_deadbeef1234"
+          let pat_u = views.join(ut, host_connects::ScreenReader::{ name: "Pat", device: "d3", client: "web", app: "still.fail", self_id: "" }, true, false, 1000L)
+          let ut_res = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(ut)), ("action", base_codec::json_str("click")), ("x", base_codec::json_num(10.0)), ("y", base_codec::json_num(10.0))]))?
+          views.leave(pat_u.id); views.leave(pat.id); views.leave(vic.id)
+          if !(base_codec::json_get(blocked, "isError") is Some(Bool(true))) || !bf_first_text(blocked).contains("Pat is driving") || warm_leaked != 0 {
+            return Err("warm Pat refusal failed or leaked bytes: " + warm_leaked.to_string())
+          }
+          if !bf_first_text(with_people).contains("Also on this screen:") || !bf_first_text(with_people).contains("Vic") || !bf_first_text(with_people).contains("Pat") {
+            return Err("missing Also on this screen: " + bf_first_text(with_people))
+          }
+          if !(base_codec::json_get(cross, "isError") is Some(Bool(true))) || !bf_first_text(cross).contains("no screen " + screen_id) || bf_first_text(cross).contains("Pat") {
+            return Err("cross-workspace tab leaked or not refused")
+          }
+          if !(base_codec::json_get(ut_res, "isError") is Some(Bool(true))) || !bf_first_text(ut_res).contains("no screen " + ut) || bf_first_text(ut_res).contains("Pat") {
+            return Err("userTab leaked or not refused")
+          }
+          let _ = station_sys::unlink(heard_path)
+          let post = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id)), ("action", base_codec::json_str("type")), ("text", base_codec::json_str("ok")), ("screenshot", base_codec::json_bool(false))]))?
+          if base_codec::json_get(post, "isError") is Some(Bool(true)) {
+            return Err("post-leave type failed")
+          }
+          let _ = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id))]))?
+          let mut saw_ok = false
+          for m in bf_read_heard(heard_path) { if bf_str(m, "text") == "ok" { saw_ok = true } }
+          if !saw_ok {
+            return Err("post-leave type did not reach Farview")
+          }
+          if bf_line_count(conns_path) - conns_before != 1 {
+            return Err("post-leave opened extra connection")
+          }
+          // 5. Source ended -> reopen seamlessly when tab restarts via MCP browser tool.
+          let _ = bf_mcp_call(s_box, "tok1", "browser", base_codec::json_obj([("action", base_codec::json_str("stop"))]))?
+          let _ = bf_mcp_call(s_box, "tok1", "browser", base_codec::json_obj([("action", base_codec::json_str("endpoint"))]))?
+          let shot2 = bf_mcp_call(s_box, "tok1", "computer", base_codec::json_obj([("screen", base_codec::json_str(screen_id))]))?
+          if !bf_first_text(shot2).contains("screenshot 640×360 px") {
+            return Err("reopen after source ended failed: " + bf_first_text(shot2))
+          }
+          Ok(())
+        })()
+        let _ = res_ch.send(out)
+        host_runtime::cancel(s_stop)
+      })
+      let _ = host_sessions::run(w, data, "", 0, admin_box, events_box, s_box, ready, s_stop, connects=Some(connects))
+    })
+    match res_ch.recv_timeout(1000L) {
+      Ok(Some(Ok(()))) => ()
+      Ok(Some(Err(e))) => { err_msg = Some(e) }
+      _ => { err_msg = Some("computer E2E worker did not report completion") }
+    }
+    s_box.stop(); admin_box.stop(); events_box.stop()
+    let _ = connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:s1", action: "stop", tab: None, url: None, engine: None })
+  })
+  if let Err(e) = wc { return Err("with_connects failed: " + e) }
+  if !ran { return Err("with_connects callback did not run") }
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}
+
+fn bf_pkt(kind : Int, payload : String) -> String {
+  host_connects::screen_packet(kind, payload)
+}
+
+fn test_farview_screen_bridge_and_lifecycle_e2e(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/fv_life"
+  let data = root + "/data"
+  if !station_sys::mkdir_p(data + "/browser") { return Err("mkdir fv_life data") }
+  let _ = bf_compile_fake_host(w, root)?
+  let cfg = base_codec::json_obj([("browser", base_codec::json_obj([("farview", base_codec::json_str(root + "/release")), ("sessions", base_codec::json_arr([base_codec::json_str("chat:listed")]))]))])
+  if fs_write(w, data + "/config.json", base_codec::json_stringify(cfg)).is_err() { return Err("write config.json") }
+  bf_seed_db(data, [("chat:listed", "tok_l", "ws1"), ("chat:old", "tok_o", "ws1"), ("chat:broken", "tok_b", "ws1"), ("chat:broken_pk", "tok_bp", "ws1")])?
+
+  // Seed legacy flat chat directory for chat:listed + a revoked farview sign-in in contexts.json
+  // + passkeys for both revoked.example.com and kept.example.com so clean_inherited_farview strips
+  // ONLY revoked.example.com cookies & passkeys while preserving kept.example.com!
+  let chat = host_connects::browser_chat_dir_path(data, "chat:listed")
+  if !station_sys::mkdir_p(chat + "/profile") { return Err("mkdir legacy chat") }
+  let _ = fs_write(w, chat + "/session", "chat:listed")
+  let _ = fs_write(w, chat + "/cookies.txt", "revoked.example.com\nkept.example.com\n")
+  let _ = fs_write(w, chat + "/profile/passkeys.txt", "revoked.example.com|cred_rev\nkept.example.com|cred_kept\n")
+  let _ = fs_write(w, chat + "/url", "https://kept.test/")
+  let contexts = "{\"ws\":\"\",\"contexts\":{},\"signedIn\":{\"chat:listed\":[{\"request\":\"req-rev\",\"engine\":\"farview\",\"sites\":[\"revoked.example.com\"],\"until\":1}]}}\n"
+  if fs_write(w, data + "/browser/contexts.json", contexts).is_err() { return Err("write contexts.json") }
+
+  let mut err_msg : Option[String] = None
+  let mut tab0_agent = 0
+  let mut keeppop_id = ""
+  let mut keeppop_agent = 0
+  let mut closed_tab_num = ""
+  let handover = AtomicInt::new(1)
+  let mut ran1 = false
+
+  // Phase 1: Legacy migration before vault cleanup, serve_browser_screen bridge, open/tabs/close,
+  // popup ids.json, new-host passkeys + old-host + broken-probe fail-closed, and handover.
+  let wc1 = host_connects::with_connects(w, data, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    ran1 = true
+    let ep = match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "endpoint", tab: None, url: None, engine: None }) {
+      Ok(r) => r
+      Err(e) => { handover.store(0); err_msg = Some("endpoint: " + e); return }
+    }
+    if ep.tabs.length() != 1 { handover.store(0); err_msg = Some("expected 1 tab after endpoint"); return }
+    tab0_agent = ep.tabs[0].agent_port
+    let tab0_id = ep.tabs[0].id
+    let said0 = fs_read(w, chat + "/tabs/0/said.json").unwrap_or("")
+    let prof_cookies = fs_read(w, chat + "/profile/cookies.txt").unwrap_or("")
+    if !said0.contains("https://kept.test/") || !said0.contains("\"newTabs\":\"1\"") || fs_exists(w, chat + "/cookies.txt") || prof_cookies.contains("revoked.example.com") || !prof_cookies.contains("kept.example.com") {
+      handover.store(0)
+      err_msg = Some("legacy migration/cleanup order mismatch: cookies=" + prof_cookies + " said=" + said0)
+      return
+    }
+
+    // Single-site strip verification: revoked.example.com passkey & cookie stripped by clean_inherited_farview,
+    // while kept.example.com cookie & passkey are preserved and captured!
+    if connects.browser_vault().capture("chat:listed", ["revoked.example.com"], false).is_ok() {
+      handover.store(0); err_msg = Some("revoked.example.com passkey/cookie should have been cleared"); return
+    }
+    match connects.browser_vault().capture("chat:listed", ["kept.example.com"], false) {
+      Ok(raw) if raw.contains("cred_kept") && !raw.contains("cred_rev") => ()
+      Ok(raw) => { handover.store(0); err_msg = Some("kept.example.com passkey mismatch: " + raw); return }
+      Err(e) => { handover.store(0); err_msg = Some("kept.example.com capture failed: " + e); return }
+    }
+
+    // Per-viewer frame-port screen bridge via real serve_browser_screen over loopback TCP.
+    let heard0 = chat + "/tabs/0/heard.jsonl"
+    let _ = station_sys::unlink(heard0)
+    let srv = tcp_listen(w, "127.0.0.1", 0)
+    if srv < 0 { handover.store(0); err_msg = Some("tcp_listen failed"); return }
+    let srv_port = tcp_local_port(w, srv)
+    let v_stop = host_runtime::CancelToken::new()
+    let got_clip = AtomicInt::new(0)
+    let got_jpeg = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let cfd = tcp_connect(w, "127.0.0.1", srv_port)
+        if cfd >= 0 {
+          let _ = tcp_write(w, cfd, bf_pkt(16, "{\"t\":\"pointer\",\"kind\":\"down\",\"x\":0.5,\"y\":0.5,\"buttons\":1}") + bf_pkt(19, "\x01\x01pasted") + bf_pkt(16, "{\"t\":\"key\",\"kind\":\"down\",\"key\":\"c\",\"code\":\"KeyC\",\"mods\":4}"))
+          let buf = StringBuilder()
+          let end = clock_monotonic_us() + 3000000L
+          let _ = tcp_set_nonblock(w, cfd, true)
+          let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, v_stop)
+          let r = match opened { Ok(r) => r; Err(_) => { tcp_close(w, cfd); host_runtime::cancel(v_stop); return } }
+          let _ = r.add(w, cfd, 0, net::EV_READ)
+          while clock_monotonic_us() < end {
+            let chunk = StringBuilder()
+            let n = tcp_read_nb(w, cfd, chunk, 16384)
+            if n > 0 {
+              buf.write_string(chunk.to_string())
+              let cur = buf.to_string()
+              if cur.contains("application/x-stillfail-screen") && cur.contains("\"farview\":true") && cur.contains("\"width\":640") { got_jpeg.store(1) }
+              if cur.contains("copied words") { got_clip.store(1); break }
+            }
+            let _ = r.wait(w, 30)
+          }
+          r.close(w)
+          tcp_close(w, cfd)
+        }
+        host_runtime::cancel(v_stop)
+      })
+      let fd = tcp_accept(w, srv)
+      if fd >= 0 {
+        let reader = host_connects::ScreenReader::{ name: "Lin", device: "d1", client: "web", app: "still.fail", self_id: "" }
+        let opts = "{\"codecs\":[\"jpeg\"],\"control\":true,\"fit\":{\"width\":400,\"height\":800,\"scale\":2}}"
+        host_connects::serve_browser_screen(w, v_stop, fd, data, connects, reader, "browser:" + tab0_id, opts, false, "ws1", fn(_ : String) -> Bool { true })
+      }
+    })
+    tcp_close(w, srv)
+    if got_jpeg.load() != 1 || got_clip.load() != 1 {
+      handover.store(0)
+      err_msg = Some("serve_browser_screen bridge failed: jpeg=" + got_jpeg.load().to_string() + " clip=" + got_clip.load().to_string())
+      return
+    }
+    let mut saw_sz = false; let mut saw_pt = false; let mut saw_paste = false
+    for m in bf_read_heard(heard0) {
+      if let Some(sz) = base_codec::json_get(m, "size") { if bf_int(sz, "width") == 400 && bf_int(sz, "height") == 800 && bf_int(sz, "scale") == 2 { saw_sz = true } }
+      if let Some(p) = base_codec::json_get(m, "pointer") { if bf_str(p, "type") == "down" && bf_int(p, "x") == 400 && bf_int(p, "y") == 800 { saw_pt = true } }
+      if bf_str(m, "text") == "pasted" { saw_paste = true }
+    }
+    if !saw_sz || !saw_pt || !saw_paste { handover.store(0); err_msg = Some("frame-port bridge missing size/pointer/paste"); return }
+    if let Err(e) = bf_check_member_rejects_trunc_jpeg(w, data, connects, tab0_id, chat + "/tabs/0/corrupt_frame.txt") {
+      handover.store(0); err_msg = Some(e); return
+    }
+
+    // Open b.test (tab 1), opener.test (tab 2 -> auto-opens opened.test tab 3).
+    let t1 = match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "open", tab: None, url: Some("https://b.test/"), engine: None }) {
+      Ok(r) => r; Err(e) => { handover.store(0); err_msg = Some("open b.test: " + e); return }
+    }
+    if t1.tabs.length() != 2 || t1.tabs[1].agent_port == tab0_agent { handover.store(0); err_msg = Some("tab 1 bad"); return }
+    let tab1_id = t1.tabs[1].id
+    let _ = connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "open", tab: None, url: Some("https://opener.test/"), engine: None })
+    let stop_w = host_runtime::CancelToken::new()
+    if !bf_wait_until(w, stop_w, 4000, fn() -> Bool {
+      match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "tabs", tab: None, url: None, engine: None }) {
+        Ok(r) => r.tabs.length() >= 4
+        Err(_) => false
+      }
+    }) { handover.store(0); err_msg = Some("opener.test did not auto-open opened.test"); return }
+
+    // Close tab 1 succeeds and deletes tabs/1; closing tab 0 refused.
+    if connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "close", tab: Some(tab1_id), url: None, engine: None }).is_err() || fs_exists(w, chat + "/tabs/1") {
+      handover.store(0); err_msg = Some("close tab 1 failed or dir remained"); return
+    }
+    if connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "close", tab: Some(tab0_id), url: None, engine: None }).is_ok() {
+      handover.store(0); err_msg = Some("closing tab 0 must be refused"); return
+    }
+
+    // Popup (popup.test -> oauth.test with w_popup -> writes popup_seen.txt -> closeTab:true auto-closes).
+    let _ = connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "open", tab: None, url: Some("https://popup.test/"), engine: None })
+    if !bf_wait_until(w, stop_w, 4000, fn() -> Bool {
+      fs_exists(w, chat + "/profile/popup_seen.txt") && match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "tabs", tab: None, url: None, engine: None }) {
+        Ok(r) => r.tabs.length() == 4 && !fs_exists(w, chat + "/tabs/5")
+        Err(_) => false
+      }
+    }) { handover.store(0); err_msg = Some("popup oauth.test was not observed created and auto-closed"); return }
+
+    // Persistent popup (keeppop-opener.test -> keeppop.test with window w_keep) verifies ids.json & survives handover!
+    let _ = connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "open", tab: None, url: Some("https://keeppop-opener.test/"), engine: None })
+    if !bf_wait_until(w, stop_w, 4000, fn() -> Bool {
+      match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "tabs", tab: None, url: None, engine: None }) {
+        Ok(r) => r.tabs.length() >= 6
+        Err(_) => false
+      }
+    }) { handover.store(0); err_msg = Some("keeppop-opener.test did not open persistent popup"); return }
+    match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "tabs", tab: None, url: None, engine: None }) {
+      Ok(r) => {
+        let last = r.tabs[r.tabs.length() - 1]
+        keeppop_id = last.id
+        keeppop_agent = last.agent_port
+      }
+      Err(e) => { handover.store(0); err_msg = Some("tabs before handover: " + e); return }
+    }
+    let pop_parts = keeppop_id.split("_")
+    let pop_num = pop_parts[pop_parts.length() - 1]
+    let pop_ids = fs_read(w, chat + "/tabs/" + pop_num + "/ids.json").unwrap_or("")
+    if !pop_ids.contains("\"tab\":\"w_keep\"") || !pop_ids.contains("\"origin\":\"https://keeppop-opener.test\"") || !pop_ids.contains("\"opener\":\"fv_") {
+      handover.store(0); err_msg = Some("popup ids.json mismatch (" + pop_num + "): " + pop_ids); return
+    }
+    closed_tab_num = "2"
+
+    // Old host without PublicKeyCredential: BOTH BrowserVault::capture AND capture_signin_state (site_signin_keep)
+    // must probe eval -> false, never send passkeys, and keep host alive.
+    let old_chat = host_connects::browser_chat_dir_path(data, "chat:old")
+    let _ = station_sys::mkdir_p(old_chat + "/tabs/0")
+    let _ = station_sys::mkdir_p(old_chat + "/profile")
+    let _ = fs_write(w, old_chat + "/tabs/0/url", "https://old.test/")
+    let _ = fs_write(w, old_chat + "/profile/cookies.txt", "old.test\n")
+    let old_ep = match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:old", action: "endpoint", tab: None, url: None, engine: Some(browser_proto::BrowserEngine::Farview) }) {
+      Ok(r) => r
+      Err(e) => { handover.store(0); err_msg = Some("old.test endpoint failed: " + e); return }
+    }
+    if let Err(e) = connects.browser_vault().capture("chat:old", ["old.test"], false) {
+      handover.store(0); err_msg = Some("old.test browser_vault capture failed: " + e); return
+    }
+    if let Err(e) = connects.capture_signin_state(w, "chat:old", old_ep.tabs[0].id, "old.test") {
+      handover.store(0); err_msg = Some("old.test capture_signin_state failed: " + e); return
+    }
+    let old_asked = fs_read(w, old_chat + "/tabs/0/asked.txt").unwrap_or("")
+    if !old_asked.contains("eval") || old_asked.contains("passkeys") {
+      handover.store(0); err_msg = Some("old.test must probe eval and never send passkeys, got: " + old_asked); return
+    }
+    match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:old", action: "status", tab: None, url: None, engine: None }) {
+      Ok(st) if st.running => ()
+      _ => { handover.store(0); err_msg = Some("old.test host crashed after capture"); return }
+    }
+    let _ = connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:old", action: "stop", tab: None, url: None, engine: None })
+
+    // Broken-probe host: BOTH BrowserVault::capture AND capture_signin_state MUST fail closed on probe I/O error!
+    let brk_chat = host_connects::browser_chat_dir_path(data, "chat:broken")
+    let _ = station_sys::mkdir_p(brk_chat + "/tabs/0")
+    let _ = station_sys::mkdir_p(brk_chat + "/profile")
+    let _ = fs_write(w, brk_chat + "/tabs/0/url", "https://broken-probe.test/")
+    let _ = fs_write(w, brk_chat + "/profile/cookies.txt", "broken-probe.test\n")
+    let brk_ep = match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:broken", action: "endpoint", tab: None, url: None, engine: Some(browser_proto::BrowserEngine::Farview) }) {
+      Ok(r) => r
+      Err(e) => { handover.store(0); err_msg = Some("broken-probe endpoint failed: " + e); return }
+    }
+    if connects.browser_vault().capture("chat:broken", ["broken-probe.test"], false).is_ok() {
+      handover.store(0); err_msg = Some("broken-probe browser_vault capture must fail closed"); return
+    }
+    if connects.capture_signin_state(w, "chat:broken", brk_ep.tabs[0].id, "broken-probe.test").is_ok() {
+      handover.store(0); err_msg = Some("broken-probe capture_signin_state must fail closed"); return
+    }
+    let _ = connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:broken", action: "stop", tab: None, url: None, engine: None })
+    let bpk_chat = host_connects::browser_chat_dir_path(data, "chat:broken_pk")
+    let _ = station_sys::mkdir_p(bpk_chat + "/tabs/0"); let _ = station_sys::mkdir_p(bpk_chat + "/profile")
+    let _ = fs_write(w, bpk_chat + "/tabs/0/url", "https://broken-pk-get.test/")
+    let _ = fs_write(w, bpk_chat + "/profile/cookies.txt", "broken-pk-get.test\n")
+    let bpk_ep = match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:broken_pk", action: "endpoint", tab: None, url: None, engine: Some(browser_proto::BrowserEngine::Farview) }) {
+      Ok(r) => r
+      Err(e) => { handover.store(0); err_msg = Some("broken-pk-get endpoint failed: " + e); return }
+    }
+    if connects.browser_vault().capture("chat:broken_pk", ["broken-pk-get.test"], false).is_ok() || connects.capture_signin_state(w, "chat:broken_pk", bpk_ep.tabs[0].id, "broken-pk-get.test").is_ok() {
+      handover.store(0); err_msg = Some("broken-pk-get capture must fail closed"); return
+    }
+    let _ = connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:broken_pk", action: "stop", tab: None, url: None, engine: None })
+  }, handover=handover)
+  if let Err(e) = wc1 { return Err("phase1 with_connects failed: " + e) }
+  if !ran1 { return Err("phase1 with_connects did not run") }
+  if let Some(e) = err_msg { return Err(e) }
+
+  // Mark tabs/0 (must NOT be killed!) and tabs/2 (live non-zero -> reaped & removed) closed:true,
+  // and add already-exited tabs/9 with closed:true (must ALSO be removed!).
+  for tab_n in ["0", closed_tab_num] {
+    let hf_path = chat + "/tabs/" + tab_n + "/host.json"
+    let hf_raw = fs_read(w, hf_path).unwrap_or("")
+    if let Ok(Obj(fields)) = base_codec::json_parse(hf_raw) {
+      base_codec::json_obj_set(fields, "closed", base_codec::json_bool(true))
+      let _ = fs_write(w, hf_path, base_codec::json_stringify(base_codec::json_obj(fields)))
+    }
+  }
+  let _ = station_sys::mkdir_p(chat + "/tabs/9")
+  let _ = fs_write(w, chat + "/tabs/9/host.json", "{\"pid\":999999,\"port\":1,\"agent\":2,\"frame\":3,\"closed\":true}")
+
+  // Phase 2: Fresh station adopts live tabs (including tab 0 despite closed:true & persistent popup w_keep),
+  // reaps & deletes closed:true tabs/2 and already-exited tabs/9, and archives session cleanly.
+  let mut ran2 = false
+  let wc2 = host_connects::with_connects(w, data, "", fn(connects : host_connects::ConnectsHandle) -> Unit {
+    ran2 = true
+    let tabs = match connects.handle_browser(browser_proto::BrowserToolRequest::{ session: "chat:listed", action: "tabs", tab: None, url: None, engine: None }) {
+      Ok(r) => r.tabs
+      Err(e) => { err_msg = Some("post-handover tabs: " + e); return }
+    }
+    if fs_exists(w, chat + "/tabs/" + closed_tab_num) {
+      err_msg = Some("closed:true live tab directory was not removed on handover resume"); return
+    }
+    if fs_exists(w, chat + "/tabs/9") {
+      err_msg = Some("closed:true already-exited tab directory was not removed on handover resume"); return
+    }
+    let mut found_t0 = false
+    let mut found_pop = false
+    for t in tabs {
+      if t.agent_port == tab0_agent { found_t0 = true }
+      if t.id == keeppop_id && t.agent_port == keeppop_agent { found_pop = true }
+    }
+    if !found_t0 || !found_pop {
+      err_msg = Some("handover adoption missed tab0 or persistent popup")
+      return
+    }
+    connects.archive_browser("chat:listed")
+    let stop_a = host_runtime::CancelToken::new()
+    if !bf_wait_until(w, stop_a, 4000, fn() -> Bool { !fs_exists(w, chat) }) {
+      err_msg = Some("archive_browser did not remove chat directory")
+    }
+  })
+  if let Err(e) = wc2 { return Err("phase2 with_connects failed: " + e) }
+  if !ran2 { return Err("phase2 with_connects did not run") }
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}

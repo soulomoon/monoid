@@ -46,6 +46,9 @@ test("Cloud.reload() reloads lock.json and clears joinedLocks after home promoti
     rig: { owner: "alice", owner_email: "alice@example.com", owner_name: "Alice", person: w.alice.genesis },
   });
   const cloud = new Cloud(data, false);
+  // (the stations' own leveling of a chain, which only a chain that moved or another control plane's still has:
+  // `Cloud.cloudLevel` said off, as there; what a chain that did not move does instead is lock-cloud-level.test.ts's)
+  cloud.cloudLevel = () => false;
   cloud.takeLock([w.first], null);
   assert.equal(cloud.chain(null)?.state?.ws, wsA);
   // Premature state frame for wsB sets planeLockSeq >= 0 while wsA is still home.
@@ -103,6 +106,9 @@ test("applyState with wrongHome preserves home workspace fields, skips foreign l
     },
   });
   const cloud = new Cloud(data, false);
+  // (the stations' own leveling of a chain, which only a chain that moved or another control plane's still has:
+  // `Cloud.cloudLevel` said off, as there; what a chain that did not move does instead is lock-cloud-level.test.ts's)
+  cloud.cloudLevel = () => false;
   cloud.takeLock([w.first], null);
 
   const sent: unknown[] = [];
@@ -146,7 +152,8 @@ test("applyState with wrongHome preserves home workspace fields, skips foreign l
 
 test("followLock bounds concurrent rig syncs to RIG_SYNC_CONCURRENCY while draining all rigs and keeping full peers unthrottled", async () => {
   const w = world();
-  const s0 = station(w, 0, false);
+  // (a chain that moved: the stations' own to keep level; one that did not asks no rig, lock-cloud-level.test.ts)
+  const s0 = station(w, 0);
   const fullPeer = w.stations[1]!.hex;
   const rigIds = Array.from({ length: LOCK_RIG_CAP * 2 + 4 }, () => ed().hex);
   s0.rigVouched = () => true;

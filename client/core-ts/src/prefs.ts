@@ -14,8 +14,8 @@ import { ofAddress } from "./workspace.ts";
 import { equal, isObject } from "./util.ts";
 import { isBuildStale, ownBuiltAt, setOwnBuild, setOwnBuiltAt, STALE_BUILD_MS } from "./station/oldest.ts";
 
-const FIELDS = ["onlyMine", "onlyWatching", "listFilter", "listGroups", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "appearance", "accent", "groundTint", "profileProviderGroups", "windowZoom", "terminalZoom", "motion", "glass", "glassFrost", "haptics", "dht", "otherWorkspaces", "appUpdate", "rowPicture", "absoluteTime", "language", "keys", "workspace", "lastChat", "chatTabs", "dropFiles", "dropAs", "archiveHint", "screenTouch", "screenQuality", "screenBitrate", "screenChroma444", "screenGamepadMouse", "screenFps", "screenCodec", "screenMouse", "screenKeyMap", "screenKeepCtrl", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "workspaceOrder", "resume", "invite", "badge", "badgeKinds", "reader", "lockNotice", "monoidHintDismissed", "rail", "rails", "bars", "barsBy", "fonts", "typography", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "fillOff", "fillMax", "shareLook", "cpuDial", "sendKey", "moveTo", "experimental", "reports"];
-const MAPS = ["listFilter", "listGroups", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "keys", "lastChat", "chatTabs", "dropFiles", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "resume", "lockNotice", "rails", "barsBy", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "moveTo", "experimental"];
+const FIELDS = ["onlyMine", "onlyWatching", "listFilter", "listGroups", "listScope", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "appearance", "accent", "groundTint", "profileProviderGroups", "windowZoom", "terminalZoom", "motion", "glass", "glassFrost", "haptics", "swipeArchive", "dht", "meshDscp", "otherWorkspaces", "appUpdate", "rowPicture", "absoluteTime", "language", "keys", "workspace", "lastChat", "chatTabs", "dropFiles", "dropAs", "openLinks", "archiveHint", "screenTouch", "screenQuality", "screenBitrate", "screenChroma444", "screenGamepadMouse", "screenHoldMenu", "screenAutoFit", "screenBrowserDesktop", "screenFps", "screenCodec", "screenMouse", "screenKeyMap", "screenKeepCtrl", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "workspaceOrder", "workspaceWindows", "resume", "invite", "badge", "badgeKinds", "reader", "lockNotice", "monoidHintDismissed", "rail", "rails", "bars", "barsBy", "fonts", "typography", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "fillOff", "fillMax", "shareLook", "cpuDial", "rateOverlay", "sendKey", "pokeModel", "moveTo", "saveTo", "webPartitions", "experimental", "reports"];
+const MAPS = ["listFilter", "listGroups", "listScope", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "keys", "lastChat", "chatTabs", "dropFiles", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "resume", "lockNotice", "rails", "barsBy", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "moveTo", "saveTo", "webPartitions", "experimental"];
 const TABS_KEPT = 200;
 /// At most this many jobs kept as looked at in one workspace's bell.
 const JOBS_SEEN_KEPT = 200;
@@ -29,6 +29,9 @@ const UTF8 = new TextEncoder();
 const BOARD_DRAFTS_KEPT = 200;
 const BOARD_GROUPS = ["state", "station", "person", "project"];
 const LIST_GROUPS = ["project"];
+/// The model Poke asks (`pokeModel`): a runtime, one space, then a model id of 1 to 200 ASCII characters that begins with
+/// a letter or digit (no leading `-`, no shell metacharacter, as the stations take `--model <m>`).
+const POKE_MODEL = /^(claude|codex|agy|dsh) [A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,199}$/;
 
 /// Validated serialized `groupCollapsed` entry per workspace: JSON `{"d":bool,"x":string[]}`.
 /// Returns `""` when equivalent to default (all expanded, no exceptions), or `null` when malformed.
@@ -56,6 +59,40 @@ function groupCollapsedOf(v: unknown): string | null {
   if (UTF8.encode(out).length > GROUP_COLLAPSED_BYTES_MAX) return null;
   return out;
 }
+
+/// Validated serialized `listScope` entry per workspace (the chat list's project, tag and unread filters as last chosen
+/// on this device): JSON `{"p"?:string,"c"?:true,"t"?:string,"r"?:true}` (a project by name, or `c` the unclassified;
+/// a tag; unread alone), written again in that order with what is not said left out. Returns `""` where it says none
+/// (the whole list), or `null` when malformed (a project and `c` both, a name too long, anything else).
+export function listScopeOf(v: unknown): string | null {
+  if (typeof v !== "string" || v.length > LIST_SCOPE_MOST) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(v);
+  } catch {
+    return null;
+  }
+  if (!isObject(parsed)) return null;
+  const out: Record<string, unknown> = {};
+  if (parsed.p !== undefined) {
+    if (typeof parsed.p !== "string" || parsed.p === "" || parsed.p.length > 80) return null;
+    out.p = parsed.p;
+  }
+  if (parsed.c !== undefined) {
+    if (parsed.c !== true || out.p !== undefined) return null;
+    out.c = true;
+  }
+  if (parsed.t !== undefined) {
+    if (typeof parsed.t !== "string" || parsed.t === "" || parsed.t.length > 48) return null;
+    out.t = parsed.t;
+  }
+  if (parsed.r !== undefined) {
+    if (parsed.r !== true) return null;
+    out.r = true;
+  }
+  return Object.keys(out).length === 0 ? "" : JSON.stringify(out);
+}
+const LIST_SCOPE_MOST = 512;
 
 /// A workspace's drafts as given, each whole and within its bounds (newest first, the newest kept), or null where one
 /// is not.
@@ -373,6 +410,16 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
         }
         // A workspace's list grouping: `project` (none: default `time`).
         if (field === "listGroups" && !LIST_GROUPS.includes(entry as string)) throw CoreError.invalid(t("core-misc.params.invalid", { error: `listGroups.${key}` }));
+        // A workspace's list filters on this device (none: the whole list deletes its entry).
+        if (field === "listScope") {
+          const norm = listScopeOf(entry);
+          if (norm === null) throw CoreError.invalid(t("core-misc.params.invalid", { error: `listScope.${key}` }));
+          if (norm === "") {
+            delete map[key];
+            continue;
+          }
+          entry = norm;
+        }
         // A workspace's collapsed project groups on this device: JSON `{"d":bool,"x":[groupKey,...]}` (empty default deletes entry).
         if (field === "groupCollapsed") {
           const norm = groupCollapsedOf(entry);
@@ -437,19 +484,27 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
   if ("profileProviderGroups" in prefs && prefs.profileProviderGroups !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "profileProviderGroups" }));
   if ("groundTint" in prefs && prefs.groundTint !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "groundTint" }));
   if ("haptics" in prefs && prefs.haptics !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "haptics" }));
+  if ("swipeArchive" in prefs && prefs.swipeArchive !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "swipeArchive" }));
   if ("dht" in prefs && prefs.dht !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "dht" }));
+  if ("meshDscp" in prefs && !(typeof prefs.meshDscp === "string" && /^([1-9]|[1-5][0-9]|6[0-3])$/.test(prefs.meshDscp))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "meshDscp" }));
   if ("workspaceOrder" in prefs && (!Array.isArray(prefs.workspaceOrder) || prefs.workspaceOrder.some((id) => typeof id !== "string"))) {
     throw CoreError.invalid(t("core-misc.params.invalid", { error: "workspaceOrder" }));
+  }
+  if ("workspaceWindows" in prefs && (!Array.isArray(prefs.workspaceWindows) || prefs.workspaceWindows.some((id) => typeof id !== "string"))) {
+    throw CoreError.invalid(t("core-misc.params.invalid", { error: "workspaceWindows" }));
   }
   if ("otherWorkspaces" in prefs && prefs.otherWorkspaces !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "otherWorkspaces" }));
   if ("appUpdate" in prefs && prefs.appUpdate !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "appUpdate" }));
   if ("windowZoom" in prefs && !["50", "67", "75", "80", "90", "110", "125", "150", "175", "200"].includes(prefs.windowZoom as string)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "windowZoom" }));
   if ("terminalZoom" in prefs && !(typeof prefs.terminalZoom === "string" && /^(6[0-9]|[7-9][0-9]|1[0-9]{2}|200)$/.test(prefs.terminalZoom))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "terminalZoom" }));
   if (isObject(prefs.remoteTabs) && Object.values(prefs.remoteTabs).some((v) => typeof v !== "string" || v.length > 16384)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "remoteTabs" }));
+  if ("pokeModel" in prefs && !(typeof prefs.pokeModel === "string" && POKE_MODEL.test(prefs.pokeModel))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "pokeModel" }));
   if ("sendKey" in prefs && prefs.sendKey !== "mod") throw CoreError.invalid(t("core-misc.params.invalid", { error: "sendKey" }));
   if ("reports" in prefs && prefs.reports !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "reports" }));
   if ("dropAs" in prefs && prefs.dropAs !== "file" && prefs.dropAs !== "path") throw CoreError.invalid(t("core-misc.params.invalid", { error: "dropAs" }));
+  if ("openLinks" in prefs && prefs.openLinks !== "app" && prefs.openLinks !== "system") throw CoreError.invalid(t("core-misc.params.invalid", { error: "openLinks" }));
   if ("cpuDial" in prefs && prefs.cpuDial !== "busy") throw CoreError.invalid(t("core-misc.params.invalid", { error: "cpuDial" }));
+  if ("rateOverlay" in prefs && !(typeof prefs.rateOverlay === "string" && /^(mini|compact|expanded),(tl|tr|bl|br)$/.test(prefs.rateOverlay))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "rateOverlay" }));
   if ("shareLook" in prefs && !(typeof prefs.shareLook === "string" && SHARE_LOOK.test(prefs.shareLook))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "shareLook" }));
   if ("archiveHint" in prefs && !["off", "done", "reviewed"].includes(prefs.archiveHint as string)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "archiveHint" }));
   if ("screenTouch" in prefs && prefs.screenTouch !== "direct" && prefs.screenTouch !== "pad") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenTouch" }));
@@ -457,6 +512,9 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
   if ("screenBitrate" in prefs && !SCREEN_BITRATES.includes(prefs.screenBitrate as ScreenBitrate)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenBitrate" }));
   if ("screenChroma444" in prefs && prefs.screenChroma444 !== "on") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenChroma444" }));
   if ("screenGamepadMouse" in prefs && prefs.screenGamepadMouse !== "on") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenGamepadMouse" }));
+  if ("screenHoldMenu" in prefs && prefs.screenHoldMenu !== "on") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenHoldMenu" }));
+  if ("screenAutoFit" in prefs && prefs.screenAutoFit !== "on") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenAutoFit" }));
+  if ("screenBrowserDesktop" in prefs && prefs.screenBrowserDesktop !== "on") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenBrowserDesktop" }));
   if ("screenFps" in prefs && !SCREEN_FPS.includes(prefs.screenFps as ScreenFps)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenFps" }));
   if ("screenCodec" in prefs && prefs.screenCodec !== "h264") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenCodec" }));
   if ("screenMouse" in prefs && prefs.screenMouse !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenMouse" }));
@@ -626,6 +684,12 @@ function withLang(prefs: Map_): Lang {
 /// filter marks the DHT as risky, the LAN's mDNS kept either way (mesh-wire.ts `meshEnv`).
 export function dhtOn(data: Data): boolean {
   return kept(data).dht !== "off";
+}
+
+/// The DSCP (1 to 63) this device marks its iroh packets with (`meshDscp`), or null when off.
+export function meshDscpOf(data: Data): number | null {
+  const v = kept(data).meshDscp;
+  return typeof v === "string" && /^([1-9]|[1-5][0-9]|6[0-3])$/.test(v) ? Number(v) : null;
 }
 
 /// Whether this device keeps workspaces other than the one in view linked (`otherWorkspaces`: `off`, or none for on):

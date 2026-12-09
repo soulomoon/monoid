@@ -10,6 +10,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { wall } from "./fibers.ts";
 import { log } from "./log.ts";
+import { CodedRefusal, code } from "./notice-code.ts";
 
 const IDENTITIES_FILE = "git-identities.json";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -70,8 +71,9 @@ export function normalizeMemberEmail(raw: string | null | undefined): string | n
 
 function checkLine(label: string, value: string): string {
   const trimmed = value.trim();
-  if (trimmed === "") throw new Error(`${label} cannot be empty`);
-  if (trimmed.length > MAX_FIELD || /[\0\r\n]/.test(trimmed)) throw new Error(`${label} must be a single line of at most ${MAX_FIELD} characters`);
+  const name = label === "gitName";
+  if (trimmed === "") throw new CodedRefusal(`${label} cannot be empty`, { errorCode: code(name ? "station.refused.git.nameEmpty" : "station.refused.git.emailEmpty") });
+  if (trimmed.length > MAX_FIELD || /[\0\r\n]/.test(trimmed)) throw new CodedRefusal(`${label} must be a single line of at most ${MAX_FIELD} characters`, { errorCode: code(name ? "station.refused.git.nameLine" : "station.refused.git.emailLine", { limit: MAX_FIELD }) });
   return trimmed;
 }
 
@@ -230,9 +232,9 @@ export async function setGitIdentity(dataDir: string, input: GitIdentityInput, n
   const prev = wsMap[email];
   const gitName = input.gitName === undefined ? (prev?.gitName ?? "") : input.gitName === null ? "" : checkLine("gitName", input.gitName);
   const gitEmail = input.gitEmail === undefined ? (prev?.gitEmail ?? "") : input.gitEmail === null ? "" : checkLine("gitEmail", input.gitEmail);
-  if (gitEmail !== "" && !EMAIL_RE.test(gitEmail)) throw new Error(`invalid gitEmail: ${gitEmail}`);
+  if (gitEmail !== "" && !EMAIL_RE.test(gitEmail)) throw new CodedRefusal(`invalid gitEmail: ${gitEmail}`, { errorCode: code("station.refused.git.badEmail", { email: gitEmail }) });
   if (gitName === "" && gitEmail === "") {
-    throw new Error("provide at least gitName or gitEmail");
+    throw new CodedRefusal("provide at least gitName or gitEmail", { errorCode: code("station.refused.git.nothing") });
   }
   const next: MemberGitIdentity = {
     workspace: ws,

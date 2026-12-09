@@ -1,0 +1,482 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Non-chat module planners for `build_snapshot` (station/src/move/{repos,connects,jobs,vault,settings}.ts):
+// linked git worktrees (`repos`), routed/non-routed connects (`connects`), running/kept/moved jobs (`jobs`),
+// vault owners (`vault`), and station settings (`settings`).
+
+fn path_parent(p : String) -> String {
+  let trimmed = if p.length() > 1 && p.ends_with("/") { p.slice(0, p.length() - 1) } else { p }
+  let mut idx = -1
+  for i in 0..<trimmed.length() { if trimmed.code_unit_at(i) == 47 { idx = i } }
+  if idx <= 0 { "/" } else { trimmed.slice(0, idx) }
+}
+
+fn path_base(p : String) -> String {
+  let trimmed = if p.length() > 1 && p.ends_with("/") { p.slice(0, p.length() - 1) } else { p }
+  let mut idx = -1
+  for i in 0..<trimmed.length() { if trimmed.code_unit_at(i) == 47 { idx = i } }
+  if idx < 0 { trimmed } else { trimmed.slice(idx + 1, trimmed.length()) }
+}
+
+// Parses `[remote "origin"] ... url = ...` from a git config file (Node `repos.ts:79-81`).
+fn parse_origin_url(config : String) -> String {
+  let mut in_origin = false
+  for raw in config.split("\n") {
+    let line = raw.trim()
+    if line.starts_with("[") {
+      in_origin = line == "[remote \"origin\"]"
+      continue
+    }
+    if in_origin {
+      let eq = line.index_of("=")
+      if eq > 0 && line.slice(0, eq).trim() == "url" {
+        return line.slice(eq + 1, line.length()).trim()
+      }
+    }
+  }
+  ""
+}
+
+// The remote of the canonical clone a linked worktree at `dir` hangs on (its `.git` a file naming `gitdir: ...`,
+// Node `repos.ts:72-82`). Returns `Some((canonical_repo_dir, url))` or `None`.
+fn worktree_remote(dir : String) -> Option[(String, String)] {
+  let git_file = dir + "/.git"
+  match station_sys::lstat_raw(git_file) {
+    Some(st) if !st.starts_with("dir|") => ()
+    _ => return None
+  }
+  let said = match station_sys::read_file_strict(git_file) { Ok(b) => b.to_string(); Err(_) => return None }
+  if !said.starts_with("gitdir:") { return None }
+  let gitdir = said.slice(7, said.length()).trim()
+  if gitdir == "" || (!gitdir.starts_with("/") && !(gitdir.length() >= 3 && gitdir.code_unit_at(1) == 58)) { return None }
+  match station_sys::lstat_raw(gitdir) {
+    Some(st) if st.starts_with("dir|") => ()
+    _ => return None
+  }
+  let common = path_parent(path_parent(gitdir))
+  let config = match station_sys::read_file_strict(common + "/config") { Ok(b) => b.to_string(); Err(_) => "" }
+  let url = parse_origin_url(config)
+  if url == "" { return None }
+  let repo = if path_base(common) == ".git" { path_parent(common) } else { common }
+  Some((repo, url))
+}
+
+// Linked worktree `(item_id, canonical_repo_dir, label)` entries under workspace `wd` (root + immediate subdirs).
+fn workspace_repo_entries(wd : String) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  let seen : Array[String] = []
+  if wd == "" { return out }
+  match station_sys::lstat_raw(wd) {
+    Some(st) if st.starts_with("dir|") => ()
+    _ => return out
+  }
+  let add = fn(dir : String) -> Unit {
+    match worktree_remote(dir) {
+      Some((repo, url)) => {
+        let id = "repo:" + url
+        if !seen.contains(id) {
+          seen.push(id)
+          out.push((id, repo, path_base(repo)))
+        }
+      }
+      None => ()
+    }
+  }
+  add(wd)
+  for e in station_sys::read_dir(wd).unwrap_or([]) {
+    if e == "" || e.starts_with(".") { continue }
+    let sub = wd + "/" + e
+    match station_sys::lstat_raw(sub) {
+      Some(st) if st.starts_with("dir|") => add(sub)
+      _ => ()
+    }
+  }
+  out
+}
+
+// All linked worktrees hanging off sessions (live, archived, and handed) in workspace `ws` (Node `repos.ts:85-94`).
+// Returns `(item_id, canonical_repo_dir, label)` deduplicated by `item_id` (`repo:<url>`).
+pub fn repo_worktree_map(db : sql_db::Db, home : String, ws : String) -> Result[Array[(String, String, String)], String] {
+  let out : Array[(String, String, String)] = []
+  let seen : Array[String] = []
+  let mut after = ""
+  while true {
+    let rows = match station_store::chat_sessions_page_of_ws(db, home, ws, after, PLAN_PAGE) { Ok(r) => r; Err(e) => return Err(e.message) }
+    for r in rows {
+      let key = match sql_db::row_val(r, "key") { Str(k) => k; _ => continue }
+      after = key
+      let rws = match sql_db::row_val(r, "ws") { Str(s) => s; _ => "" }
+      if rws.starts_with("coming:") { continue }
+      let wd = match sql_db::row_val(r, "workspace") { Str(s) => s; _ => "" }
+      for entry in workspace_repo_entries(wd) {
+        let (id, _, _) = entry
+        if !seen.contains(id) {
+          seen.push(id)
+          out.push(entry)
+        }
+      }
+    }
+    if rows.length() < PLAN_PAGE { break }
+  }
+  Ok(out)
+}
+
+fn repo_items_from(data : String, ws : String, to : String, entries : Array[(String, String, String)]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let moved = move_repos_moved_load(data)
+  let prefix = ws + "\n" + to + "\n"
+  for entry in entries {
+    let (id, _, label) = entry
+    let is_there = to != "" && moved.contains(prefix + id)
+    out.push(base_codec::json_obj([
+      ("id", base_codec::json_str(id)),
+      ("label", base_codec::json_str(label)),
+      ("state", base_codec::json_str(if is_there { "there" } else { "here" })),
+      ("needs", base_codec::json_arr([])),
+    ]))
+  }
+  out
+}
+
+fn vault_items(data : String, db : sql_db::Db, ws : String) -> Result[Array[base_codec::Json], String] {
+  let out : Array[base_codec::Json] = []
+  let moved = move_vault_moved_load(data)
+  let mut after = ""
+  while true {
+    let rows = match db.all(
+      "SELECT DISTINCT o AS owner FROM (SELECT owner AS o FROM vault_plain WHERE ws=?1 UNION SELECT json_extract(body,'$.owner') AS o FROM vaults WHERE ws=?1) WHERE o>?2 ORDER BY o LIMIT 200",
+      [base_codec::json_str(ws), base_codec::json_str(after)],
+    ) { Ok(r) => r; Err(e) => return Err(e.message) }
+    for r in rows {
+      match sql_db::row_val(r, "owner") {
+        Str(o) if o != "" => {
+          after = o
+          let id = "vault:" + o + "@" + ws
+          let st = if moved.contains(id) { "there" } else { "here" }
+          out.push(base_codec::json_obj([
+            ("id", base_codec::json_str(id)),
+            ("label", base_codec::json_str(o + "'s secrets")),
+            ("state", base_codec::json_str(st)),
+            ("needs", base_codec::json_arr([])),
+          ]))
+        }
+        _ => ()
+      }
+    }
+    if rows.length() < 200 { break }
+  }
+  Ok(out)
+}
+
+fn connect_chat_needs(db : sql_db::Db, home : String, ws : String, connect_id : String) -> Result[Array[base_codec::Json], String] {
+  let out : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  let home_too = if ws == home && ws != "" { 1 } else { 0 }
+  let handed_ws = "handed:" + ws
+  let mut after = ""
+  while true {
+    let keys = match station_store::sessions_of_connect(db, connect_id, PLAN_PAGE, after=after) { Ok(ks) => ks; Err(e) => return Err(e.message) }
+    if keys.length() == 0 { break }
+    after = keys[keys.length() - 1]
+    let keys_json : Array[base_codec::Json] = []
+    for k in keys { keys_json.push(base_codec::json_str(k)) }
+    let keys_str = base_codec::json_stringify(base_codec::json_arr(keys_json))
+    // Keep only sessions belonging to the current workspace (ws, handed:ws, or NULL/'' when ws is home).
+    let ws_rows = match db.all(
+      "SELECT key FROM sessions WHERE key IN (SELECT value FROM json_each(?1)) AND (COALESCE(ws,'')=?2 OR ws=?3 OR (?4=1 AND COALESCE(ws,'')=''))",
+      [base_codec::json_str(keys_str), base_codec::json_str(ws), base_codec::json_str(handed_ws), base_codec::json_int(home_too)],
+    ) { Ok(r) => r; Err(e) => return Err(e.message) }
+    if ws_rows.length() > 0 {
+      let in_ws : Array[String] = []
+      let in_ws_json : Array[base_codec::Json] = []
+      for r in ws_rows {
+        match sql_db::row_val(r, "key") {
+          Str(k) if k != "" => { in_ws.push(k); in_ws_json.push(base_codec::json_str(k)) }
+          _ => ()
+        }
+      }
+      // Align 1:1 with Node `store.ts` `stillfailHomes` + `handover.ts` `together`:
+      // resolve first home thread (`t.home = COALESCE(NULLIF(s.conv,''), s.key)`) requiring still.fail surface,
+      // plus `sessions.conv` group peers, strictly filtering every candidate member to live in-ws sessions.
+      let ws_member_cond = "(COALESCE(ms.ws,'')=?3 OR (?5=1 AND COALESCE(ms.ws,'')=''))"
+      let ws_p_cond = "(COALESCE(p.ws,'')=?3 OR (?5=1 AND COALESCE(p.ws,'')=''))"
+      let owned_p = "(p.ws IS NULL OR (p.ws NOT LIKE 'handed:%' AND p.ws NOT LIKE 'coming:%'))"
+      let homes_sql =
+      "SELECT kind, id, k, surface, member, in_ws FROM (" +
+      "SELECT 0 AS kind, t.id AS id, j.value AS k, t.surface AS surface, m.session AS member, " +
+      "CASE WHEN ms.key IS NOT NULL AND " + ws_member_cond + " THEN 1 ELSE 0 END AS in_ws, " +
+      "m.joined_at AS j, m.rowid AS r " +
+      "FROM json_each(?1) j " +
+      "JOIN sessions s ON s.key = j.value " +
+      "JOIN threads t ON t.home = COALESCE(NULLIF(s.conv, ''), s.key) " +
+      "LEFT JOIN thread_sessions m ON m.thread = t.id " +
+      "LEFT JOIN sessions ms ON ms.key = m.session " +
+      "UNION ALL " +
+      "SELECT 1 AS kind, 0 AS id, j.value AS k, 'chat' AS surface, p.key AS member, " +
+      "CASE WHEN " + ws_p_cond + " THEN 1 ELSE 0 END AS in_ws, " +
+      "0 AS j, 0 AS r " +
+      "FROM json_each(?1) j " +
+      "JOIN sessions s ON s.key = j.value " +
+      "JOIN sessions p ON p.conv IS NOT NULL AND p.conv != p.key " +
+      "AND p.conv = COALESCE(NULLIF(s.conv, ''), s.key) AND " + owned_p + " " +
+      "UNION ALL " +
+      "SELECT 1 AS kind, 0 AS id, s.key AS k, 'chat' AS surface, s.conv AS member, " +
+      "CASE WHEN ms.key IS NOT NULL AND " + ws_member_cond + " THEN 1 ELSE 0 END AS in_ws, " +
+      "0 AS j, 0 AS r " +
+      "FROM sessions s " +
+      "LEFT JOIN sessions ms ON ms.key = s.conv " +
+      "WHERE s.key IN (SELECT value FROM json_each(?1)) " +
+      "AND s.conv IS NOT NULL AND s.conv != '' AND s.conv != s.key" +
+      ") ORDER BY kind, id, j, r LIMIT ?2"
+      let member_rows = match db.all(
+        homes_sql,
+        [
+          base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(in_ws_json))),
+          base_codec::json_int(in_ws.length() * 64),
+          base_codec::json_str(ws),
+          base_codec::json_str(handed_ws),
+          base_codec::json_int(home_too),
+        ],
+      ) { Ok(r) => r; Err(e) => return Err(e.message) }
+      let first_thread : Map[String, Int64] = Map::new()
+      let primary_by_key : Map[String, String] = Map::new()
+      for r in member_rows {
+        let k = match sql_db::row_val(r, "k") { Str(s) => s; _ => "" }
+        if k == "" { continue }
+        let kind = match sql_db::row_val(r, "kind") { Num(n, _) => n.to_int(); _ => -1 }
+        if kind == 0 {
+          let tid = match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => -1L }
+          let first_id = match first_thread.get(k) {
+            Some(fid) => fid
+            None => { first_thread.set(k, tid); tid }
+          }
+          let surf = match sql_db::row_val(r, "surface") { Str(s) => s; _ => "" }
+          if tid != first_id || (surf != "chat" && surf != "ember" && surf != "stillfail") { continue }
+        }
+        let ok_ws = match sql_db::row_val(r, "in_ws") { Num(n, _) => n.to_int() == 1; _ => false }
+        if !ok_ws { continue }
+        let mem = match sql_db::row_val(r, "member") { Str(s) => s; _ => "" }
+        if mem != "" {
+          let cur = primary_by_key.get(k).unwrap_or(k)
+          if mem < cur { primary_by_key.set(k, mem) } else if !primary_by_key.contains(k) { primary_by_key.set(k, cur) }
+        }
+      }
+      for k in in_ws {
+        let primary = primary_by_key.get(k).unwrap_or(k)
+        if !seen.contains(primary) {
+          seen.set(primary, true)
+          out.push(base_codec::json_str("chats " + primary))
+        }
+      }
+    }
+    if keys.length() < PLAN_PAGE { break }
+  }
+  Ok(out)
+}
+
+fn connect_items_of(
+  db : sql_db::Db,
+  here : String,
+  home : String,
+  ws : String,
+  to : String,
+  last : base_codec::Json,
+  connects : Array[base_codec::Json],
+  chats_by_connect : Map[String, Array[String]] = Map::new(),
+) -> Result[Array[base_codec::Json], String] {
+  let out : Array[base_codec::Json] = []
+  let seen : Array[String] = []
+  for c in connects {
+    let id = jstr(c, "id")
+    let item = if id.contains("@") { id } else { id + "@" + here }
+    seen.push(item)
+    // Only routed connects (Slack/Feishu non-single-session) depend on their chats; non-routed connects go first
+    // and would stop their live chats here if moved alone (Node `connects.ts` + `scheduler.ts:363-367`).
+    let routed = match jget(c, "routed") { Bool(b) => b; _ => false }
+    let needs = if routed { connect_chat_needs(db, home, ws, id)? } else { [] }
+    let fields : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(item)),
+      ("label", base_codec::json_str(jstr(c, "name"))),
+      ("state", base_codec::json_str("here")),
+      ("needs", base_codec::json_arr(needs)),
+    ]
+    if !routed {
+      let dep = chats_by_connect.get(item).unwrap_or([])
+      if dep.length() > 0 {
+        let ws_arr : Array[base_codec::Json] = []
+        for ck in dep { ws_arr.push(base_codec::json_str("chats " + ck)) }
+        fields.push(("wouldStop", base_codec::json_arr(ws_arr)))
+      }
+    }
+    out.push(base_codec::json_obj(fields))
+  }
+  if jstr(last, "station") == to && jstr(last, "ws") == ws {
+    match jget(last, "done") {
+      Arr(xs) => {
+        for x in xs {
+          match x {
+            Str(d) if d.starts_with("connects ") && !seen.contains(d.slice(9, d.length())) => {
+              let item = d.slice(9, d.length())
+              seen.push(item)
+              out.push(base_codec::json_obj([
+                ("id", base_codec::json_str(item)),
+                ("label", base_codec::json_str(item)),
+                ("state", base_codec::json_str("there")),
+                ("needs", base_codec::json_arr([])),
+              ]))
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  Ok(out)
+}
+
+// The jobs module's items of `ws` (station/src/move/jobs.ts `plan`): all running/starting jobs of sessions in `ws`
+// (unbounded cursor pagination) plus kept/moved jobs in `move/jobs.log`, identified by `<session>#<name>`.
+// `primary_by_session` maps grouped member session keys to their primary chat item id (`chatOf`).
+fn job_items(
+  data : String,
+  db : sql_db::Db,
+  home : String,
+  ws : String,
+  to : String,
+  primary_by_session : Map[String, String] = Map::new(),
+) -> Result[Array[base_codec::Json], String] {
+  let out : Array[base_codec::Json] = []
+  let seen : Array[String] = []
+  let mut after = ""
+  while true {
+    let rows = match db.all(
+      "SELECT j.id, j.session_key, j.name, j.command FROM jobs j JOIN sessions s ON s.key=j.session_key WHERE j.id>?1 AND j.state IN ('running','starting') AND s.archived_at IS NULL AND (s.ws=?2 OR (?2=?3 AND s.ws IS NULL)) ORDER BY j.id LIMIT 200",
+      [base_codec::json_str(after), base_codec::json_str(ws), base_codec::json_str(home)],
+    ) {
+      Ok(r) => r
+      Err(_) => break
+    }
+    for r in rows {
+      let jid = match sql_db::row_val(r, "id") { Str(s) => s; _ => continue }
+      after = jid
+      let skey = match sql_db::row_val(r, "session_key") { Str(s) => s; _ => "" }
+      let nm = match sql_db::row_val(r, "name") { Str(s) if s != "" => s; _ => jid }
+      let cmd = match sql_db::row_val(r, "command") { Str(s) => s; _ => "" }
+      let item_id = skey + "#" + nm
+      if skey == "" || seen.contains(item_id) { continue }
+      seen.push(item_id)
+      let chat_id = primary_by_session.get(skey).unwrap_or(skey)
+      let label = if cmd != "" { nm + " (" + cmd + ")" } else { nm }
+      out.push(base_codec::json_obj([
+        ("id", base_codec::json_str(item_id)),
+        ("label", base_codec::json_str(label)),
+        ("state", base_codec::json_str("here")),
+        ("needs", base_codec::json_arr([base_codec::json_str("chats " + chat_id)])),
+      ]))
+    }
+    if rows.length() < 200 { break }
+  }
+  let loaded_jobs = move_jobs_load(data)
+  let job_ws_map : Map[String, String] = Map::new()
+  let job_keys : Array[base_codec::Json] = []
+  let job_key_seen : Map[String, Bool] = Map::new()
+  for kv in loaded_jobs {
+    let (_, entry) = kv
+    let j = match jget(entry, "moved") { Obj(_) => jget(entry, "moved"); _ => jget(entry, "kept") }
+    let skey = jstr(j, "session")
+    if skey != "" && !job_key_seen.contains(skey) {
+      job_key_seen.set(skey, true)
+      job_keys.push(base_codec::json_str(skey))
+    }
+  }
+  if job_keys.length() > 0 {
+    match db.all(
+      "SELECT key, ws FROM sessions WHERE key IN (SELECT value FROM json_each(?1))",
+      [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(job_keys)))],
+    ) {
+      Ok(rows) => {
+        for r in rows {
+          let k = match sql_db::row_val(r, "key") { Str(s) => s; _ => continue }
+          let rws = match sql_db::row_val(r, "ws") { Str(s) => s; _ => home }
+          let shown = if rws.starts_with("handed:") { rws.slice(7, rws.length()) } else { rws }
+          job_ws_map.set(k, shown)
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  for kv in loaded_jobs {
+    let (item_id, entry) = kv
+    if seen.contains(item_id) { continue }
+    let (j, state, at) = match jget(entry, "moved") {
+      Obj(_) => (jget(entry, "moved"), "there", jstr(entry, "to"))
+      _ => match jget(entry, "kept") { Obj(_) => (jget(entry, "kept"), "stopped", ""); _ => continue }
+    }
+    let skey = jstr(j, "session")
+    if skey == "" || job_ws_map.get(skey) != Some(ws) { continue }
+    seen.push(item_id)
+    let chat_id = primary_by_session.get(skey).unwrap_or(skey)
+    let nm = jstr(j, "name")
+    let cmd = jstr(j, "command")
+    let label = if cmd != "" { nm + " (" + cmd + ")" } else { nm }
+    let fs : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(item_id)),
+      ("label", base_codec::json_str(label)),
+      ("state", base_codec::json_str(state)),
+      ("needs", base_codec::json_arr([base_codec::json_str("chats " + chat_id)])),
+    ]
+    if state == "there" && at != "" && to != "" && at != to { fs.push(("at", base_codec::json_str(at))) }
+    out.push(base_codec::json_obj(fs))
+  }
+  Ok(out)
+}
+
+fn setting_items(
+  data : String,
+  lang : Words,
+  cfg : base_codec::Json,
+  peer_settings : Map[String, base_codec::Json],
+  peer_settings_err : String,
+) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let moved = move_settings_moved_load(data)
+  for k in MOVED_SETTINGS {
+    let mine = jget(cfg, k)
+    match mine {
+      Null => ()
+      _ => {
+        let id = "setting:" + k
+        let is_moved = moved.contains(id)
+        let state = if is_moved { "there" } else { "here" }
+        let fs : Array[(String, base_codec::Json)] = [
+          ("id", base_codec::json_str(id)),
+          ("label", base_codec::json_str(k)),
+          ("state", base_codec::json_str(state)),
+          ("needs", base_codec::json_arr([])),
+        ]
+        if !is_moved {
+          if peer_settings_err != "" {
+            fs.push(("cannot", base_codec::json_str("the other station did not answer (" + short_label(peer_settings_err) + "): try again")))
+            fs.push(("again", base_codec::json_bool(true)))
+          } else {
+            match peer_settings.get(k) {
+              Some(theirs) => {
+                let both_maps = (mine is Obj(_)) && (theirs is Obj(_))
+                if !(theirs is Null) && !both_maps && base_codec::json_stringify(theirs) != base_codec::json_stringify(mine) {
+                  fs.push(("cannot", base_codec::json_str(lang.tr("station.move.sched.settingThere", [("key", k), ("value", short_label(base_codec::json_stringify(theirs)))]))))
+                }
+              }
+              None => ()
+            }
+          }
+        }
+        out.push(base_codec::json_obj(fs))
+      }
+    }
+  }
+  out
+}

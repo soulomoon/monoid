@@ -1,0 +1,115 @@
+import "effect"
+import "sync"
+
+test "history.detail and shown station cards can read while the background history batch is pending" {
+  let h = Harness::new()
+  let streams = rh_streams()
+  let (sess, st, d, station) = rh_session(h, streams=Some(streams.streams()))
+  rh_lists(h, st)
+  rh_must(streams.reads.length() == 1 && streams.reads[0].0 == "/batch", "background batch is held")
+  let headers = streams.headers[0]
+  rh_must(headers.contains(("accept", "application/vnd.stillfail.batch-lines+json, application/json")), "the batch asks for lines and whole JSON fallback")
+  for header in headers {
+    rh_must(header.0 != "idempotency-key", "a read batch has no write key")
+  }
+
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":90,\"call\":\"history.detail\",\"params\":{\"station\":\"" + station + "\",\"key\":\"s1\",\"from\":0,\"to\":1}}")
+  let detail = "/sessions/s1/timeline?from=0&to=1"
+  rh_must(st.count("GET", detail) == 1, "step detail goes out before the batch returns")
+  st.answer("GET", detail, 200, "{\"start\":0,\"entries\":[]}")
+  let _ = h.rt.run_ready()
+  let _ = drain_and_emit(sess)
+  rh_must(emitted("\"id\":90,\"ok\"") == 1, "the opened step's request was answered")
+
+  send(h, sess, "{\"id\":91,\"subscribe\":{\"topic\":\"machineLogin\",\"station\":\"" + station + "\",\"id\":\"l1\"}}")
+  rh_must(st.count("GET", "/machine-logins") == 1, "login card's list is read while history waits")
+  st.answer("GET", "/machine-logins", 200, "{\"logins\":[]}")
+  let _ = h.rt.run_ready()
+  send(h, sess, "{\"id\":92,\"subscribe\":{\"topic\":\"job\",\"station\":\"" + station + "\",\"id\":\"j1\"}}")
+  rh_must(st.count("GET", "/jobs/j1") == 1, "job card is fetched while history waits")
+  st.answer("GET", "/jobs/j1", 404, "{}")
+  let _ = h.rt.run_ready()
+  rh_must(rh_held(d, station, 11).length() == 0 && !streams.cut[0], "the original background read is still pending")
+  stop_runtime_session(sess)
+}
+
+test "a history batch rejects malformed line boundaries and retries the unanswered suffix" {
+  for tail in ["\n", "{\"status\":200,\"body\":{}}", ""] {
+    let h = Harness::new()
+    let streams = rh_streams()
+    let (sess, st, d, station) = rh_session(h, streams=Some(streams.streams()))
+    rh_lists(h, st)
+    let first = streams.reads[0]
+    (first.1)(200, [("Content-Type", "Application/X-NDJSON; charset=utf-8")])
+    (first.2)((rh_entries_line(11, 3) + "\n" + tail).to_bytes())
+    let _ = first.3.succeed(())
+    let _ = h.rt.run_ready()
+    rh_must(rh_held(d, station, 11) == [1, 2, 3] && rh_held(d, station, 12).length() == 0, "only the complete first line was applied")
+    h.rt.advance(sync::HISTORY_RETRY_MS)
+    rh_must(streams.reads.length() == 2, "the malformed or short reply is retried")
+    rh_must(sess.core.history_asked_log()[1] == "batch:/threads/12/entries?limit=50|/sessions/s1?turns=0&jobs=now", "retry only the suffix")
+    stop_runtime_session(sess)
+  }
+}
+
+test "a history batch never puts an unrequested extra answer into the database" {
+  let h = Harness::new()
+  let streams = rh_streams()
+  let (sess, st, d, station) = rh_session(h, streams=Some(streams.streams()))
+  rh_lists(h, st)
+  let first = streams.reads[0]
+  (first.1)(200, [("Content-Type", "application/vnd.stillfail.batch-lines+json")])
+  let lines = [rh_entries_line(11, 3), rh_entries_line(12, 3), rh_detail_line("s1"), rh_entries_line(21, 3)]
+  (first.2)((lines.join("\n") + "\n").to_bytes())
+  let _ = h.rt.run_ready()
+  rh_must(streams.cut[0], "an extra line terminates the read")
+  rh_must(rh_held(d, station, 11) == [1, 2, 3] && rh_held(d, station, 12) == [1, 2, 3], "the requested entries were kept")
+  rh_must(rh_held(d, station, 21).length() == 0, "the extra answer did not write entries")
+  stop_runtime_session(sess)
+}
+
+fn queued_job_at(lane : effect::Scheduler, priority : String) -> Bool {
+  for task in lane.pending() {
+    if task.contains("/jobs@") && task.ends_with("@" + priority) { return true }
+  }
+  false
+}
+
+test "a shown job raises the queued background list and the last unsubscribe lowers it" {
+  let h = Harness::new()
+  let (sess, st, _, station) = rh_session(h, hold_jobs=true)
+  let sy = match sess.core.station_sync(station) { Some(s) => s; None => panic("no station scheduler") }
+  let lane = sy.lane
+  let held : effect::Deferred[Unit] = effect::Deferred::new()
+  // Fill both the normal and urgent slots so the queued job's effective priority stays observable.
+  for i in 0..<4 {
+    let _ = h.rt.fork_quiet_named("busy-read", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      lane.run_k("busy:" + i.to_string(), effect::priority_asked(), fn(_ : effect::Preempt, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        held.wait_k(k)
+      }, done)
+    })
+  }
+  let _ = h.rt.run_ready()
+  let _ = h.rt.fork_quiet_named("background-jobs", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sy.fetch_jobs_k(effect::priority_background(), fn(_ : effect::Exit[Int]) -> Unit { done(effect::Exit::Succeeded(())) })
+  })
+  let _ = h.rt.run_ready()
+  let posts = st.count("GET", "/jobs?chats=0")
+  rh_must(queued_job_at(lane, "0"), "background list waits at priority 0: " + lane.pending().join(", "))
+  let subscribe = "\"subscribe\":{\"topic\":\"job\",\"station\":\"" + station + "\",\"id\":\"j1\"}}"
+  send(h, sess, "{\"id\":93," + subscribe)
+  send(h, sess, "{\"id\":94," + subscribe)
+  rh_must(queued_job_at(lane, "20"), "card raises the same job list: " + lane.pending().join(", "))
+  rh_must(st.count("GET", "/jobs?chats=0") == posts && st.count("GET", "/jobs/j1") == 0, "the queued single flight waits for a slot")
+  send(h, sess, "{\"id\":93,\"unsubscribe\":true}")
+  rh_must(queued_job_at(lane, "20"), "one reader still holds the boost")
+  send(h, sess, "{\"id\":94,\"unsubscribe\":true}")
+  rh_must(queued_job_at(lane, "0"), "last reader returns the list to background")
+  let _ = held.succeed(())
+  let _ = h.rt.run_ready()
+  rh_must(st.count("GET", "/jobs?chats=0") == posts + 1, "one background list now starts")
+  st.answer("GET", "/jobs?chats=0", 200, "[]")
+  let _ = h.rt.run_ready()
+  stop_runtime_session(sess)
+}

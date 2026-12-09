@@ -1,0 +1,458 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Chats module planner for `build_snapshot` (station/src/move/chats.ts `plan`, replica/handover.ts `accountsOf`,
+// `pastLeft`, `linkedRooms`, `check`): bounded cursor pagination, multi-session conversation grouping, merged
+// member needs (accounts, non-routed connects, linked worktrees, vault grants), `pastLeft`/`leaves` for past
+// machine logins, and external-directory refusal (`filesOutside`) skipping archived chats and symlinked rooms.
+
+let PLAN_PAGE : Int = 200
+
+fn short_chat_key(key : String) -> String {
+  if key.starts_with("chat:") { key.slice(5, key.length()) } else { key }
+}
+
+fn parse_json_str_list(v : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  let s = match v { Str(t) => t; _ => return out }
+  if s == "" || s == "[]" { return out }
+  match base_codec::json_parse(s) {
+    Ok(Arr(xs)) => {
+      for x in xs {
+        match x {
+          Str(p) if p != "" => out.push(p)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn chat_needs_batch(db : sql_db::Db, ws : String, keys : Array[String]) -> Result[Map[String, Array[String]], String] {
+  let out : Map[String, Array[String]] = Map::new()
+  if keys.length() == 0 { return Ok(out) }
+  let keys_arr : Array[base_codec::Json] = []
+  for k in keys { keys_arr.push(base_codec::json_str(k)) }
+  let rows = match db.all(
+    "SELECT session, body FROM vault_grants WHERE ws=?1 AND session IN (SELECT value FROM json_each(?2))",
+    [base_codec::json_str(ws), base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(keys_arr)))],
+  ) { Ok(r) => r; Err(e) => return Err(e.message) }
+  for r in rows {
+    let sk = match sql_db::row_val(r, "session") { Str(s) if s != "" => s; _ => continue }
+    let owner = match sql_db::row_val(r, "body") {
+      Str(b) => match base_codec::json_parse(b) { Ok(j) => jstr(jget(j, "request"), "owner"); Err(_) => "" }
+      _ => ""
+    }
+    if owner == "" { continue }
+    let need = "vault:" + owner + "@" + ws
+    let list = out.get(sk).unwrap_or([])
+    if !list.contains(need) { list.push(need); out.set(sk, list) }
+  }
+  Ok(out)
+}
+
+// Batch-resolves multi-session conversation groups (`threads.home` still.fail surface + `sessions.conv`) for a page
+// of live in-workspace session keys in 1 indexed SQL query (0 table SCAN). Strictly filters candidate members to
+// live sessions of `ws` (excluding `handed:%`, `coming:%`, and other workspaces): this intentionally fixes a bug in
+// Node `stillfailHomes` where merging a `handed:<ws>` member could hijack a live group's primary key or emit duplicate
+// chat item IDs when `handed:<ws>` and live peers share `conv`.
+fn chat_page_conv_groups(
+  db : sql_db::Db,
+  home : String,
+  ws : String,
+  live_keys : Array[String],
+) -> Result[Map[String, Array[String]], String] {
+  let out : Map[String, Array[String]] = Map::new()
+  if live_keys.length() == 0 { return Ok(out) }
+  let keys_json : Array[base_codec::Json] = []
+  for k in live_keys { keys_json.push(base_codec::json_str(k)) }
+  let home_too = if ws == home && ws != "" { 1 } else { 0 }
+  let live_ms_cond = "(COALESCE(ms.ws,'')=?3 OR (?4=1 AND COALESCE(ms.ws,'')=''))"
+  let live_p_cond = "(COALESCE(p.ws,'')=?3 OR (?4=1 AND COALESCE(p.ws,'')=''))"
+  let owned_p = "(p.ws IS NULL OR (p.ws NOT LIKE 'handed:%' AND p.ws NOT LIKE 'coming:%'))"
+  let sql =
+  "SELECT kind, id, k, surface, member, in_ws FROM (" +
+  "SELECT 0 AS kind, t.id AS id, j.value AS k, t.surface AS surface, m.session AS member, " +
+  "CASE WHEN ms.key IS NOT NULL AND " + live_ms_cond + " THEN 1 ELSE 0 END AS in_ws, " +
+  "m.joined_at AS j, m.rowid AS r " +
+  "FROM json_each(?1) j " +
+  "JOIN sessions s ON s.key = j.value " +
+  "JOIN threads t ON t.home = COALESCE(NULLIF(s.conv, ''), s.key) " +
+  "LEFT JOIN thread_sessions m ON m.thread = t.id " +
+  "LEFT JOIN sessions ms ON ms.key = m.session " +
+  "UNION ALL " +
+  "SELECT 1 AS kind, 0 AS id, j.value AS k, 'chat' AS surface, p.key AS member, " +
+  "CASE WHEN " + live_p_cond + " THEN 1 ELSE 0 END AS in_ws, " +
+  "0 AS j, 0 AS r " +
+  "FROM json_each(?1) j " +
+  "JOIN sessions s ON s.key = j.value " +
+  "JOIN sessions p ON p.conv IS NOT NULL AND p.conv != p.key " +
+  "AND p.conv = COALESCE(NULLIF(s.conv, ''), s.key) AND " + owned_p + " " +
+  "UNION ALL " +
+  "SELECT 1 AS kind, 0 AS id, s.key AS k, 'chat' AS surface, s.conv AS member, " +
+  "CASE WHEN ms.key IS NOT NULL AND " + live_ms_cond + " THEN 1 ELSE 0 END AS in_ws, " +
+  "0 AS j, 0 AS r " +
+  "FROM sessions s " +
+  "LEFT JOIN sessions ms ON ms.key = s.conv " +
+  "WHERE s.key IN (SELECT value FROM json_each(?1)) " +
+  "AND s.conv IS NOT NULL AND s.conv != '' AND s.conv != s.key" +
+  ") ORDER BY kind, id, j, r LIMIT ?2"
+  let rows = match db.all(
+    sql,
+    [
+      base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(keys_json))),
+      base_codec::json_int(live_keys.length() * 64),
+      base_codec::json_str(ws),
+      base_codec::json_int(home_too),
+    ],
+  ) { Ok(r) => r; Err(e) => return Err(e.message) }
+  let first_thread : Map[String, Int64] = Map::new()
+  for r in rows {
+    let k = match sql_db::row_val(r, "k") { Str(s) => s; _ => "" }
+    if k == "" { continue }
+    let kind = match sql_db::row_val(r, "kind") { Num(n, _) => n.to_int(); _ => -1 }
+    if kind == 0 {
+      let tid = match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => -1L }
+      let first_id = match first_thread.get(k) {
+        Some(fid) => fid
+        None => { first_thread.set(k, tid); tid }
+      }
+      let surf = match sql_db::row_val(r, "surface") { Str(s) => s; _ => "" }
+      if tid != first_id || (surf != "chat" && surf != "ember" && surf != "stillfail") { continue }
+    }
+    let ok_ws = match sql_db::row_val(r, "in_ws") { Num(n, _) => n.to_int() == 1; _ => false }
+    if !ok_ws { continue }
+    let mem = match sql_db::row_val(r, "member") { Str(s) => s; _ => "" }
+    if mem == "" { continue }
+    let list = out.get(k).unwrap_or([])
+    if !list.contains(mem) { list.push(mem); out.set(k, list) }
+  }
+  Ok(out)
+}
+
+// Batch-fetches off-page group member rows by PRIMARY KEY seek (0 table SCAN).
+fn fetch_missing_session_rows(
+  db : sql_db::Db,
+  missing : Array[String],
+) -> Result[Array[Map[String, base_codec::Json]], String] {
+  if missing.length() == 0 { return Ok([]) }
+  let keys_json : Array[base_codec::Json] = []
+  for k in missing { keys_json.push(base_codec::json_str(k)) }
+  let ran = "(SELECT json_group_array(profile) FROM (SELECT profile, MIN(id) AS first FROM runtime_sessions WHERE session_key = s.key AND profile IS NOT NULL GROUP BY profile ORDER BY first))"
+  let sql =
+  "SELECT s.key, s.title, s.ws, s.connect, s.profile, s.profiles, s.workspace, s.last_active_at, s.archived_at, s.conv, h.station, " +
+  ran +
+  " AS h_ran FROM sessions s LEFT JOIN handed_over h ON h.session = s.key WHERE s.key IN (SELECT value FROM json_each(?1))"
+  match db.all(sql, [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(keys_json)))]) {
+    Ok(r) => Ok(r)
+    Err(e) => Err(e.message)
+  }
+}
+
+// Whether `workspace` is a room of this station's `data/sessions` reached through a symlinked alias of `data`
+// (Node `handover.ts:880-894` `linkedRooms`): strictly validates 4 segments `sessions/<a>/<b>/workspace`
+// (matching Node `parts.at(-4) === "sessions"`), rejecting deeper paths such as `sessions/a/b/c/workspace`.
+fn linked_room_match(data : String, workspace : String) -> Bool {
+  let real_sessions = match station_sys::realpath(data + "/sessions") { Some(p) => p; None => return false }
+  let real_ws = match station_sys::realpath(workspace) { Some(p) => p; None => return false }
+  let prefix = if real_sessions.ends_with("/") { real_sessions } else { real_sessions + "/" }
+  if !real_ws.starts_with(prefix) { return false }
+  let rel = real_ws.slice(prefix.length(), real_ws.length())
+  let segs = rel.split("/")
+  if segs.length() != 3 || segs[0] == "" || segs[1] == "" || segs[2] != "workspace" { return false }
+  let trimmed = if workspace.ends_with("/") { workspace.slice(0, workspace.length() - 1) } else { workspace }
+  trimmed.ends_with("/sessions/" + rel)
+}
+
+// External-directory refusal (`filesOutside`, Node `handover.ts:929-931`) across all members of a live chat group:
+// skips archived sessions (`archived_at IS NOT NULL`), paths under `<data>/sessions`, and symlinked rooms (`linkedRooms`).
+fn chat_external_cannot(
+  data : String,
+  lang : Words,
+  members : Array[Map[String, base_codec::Json]],
+) -> Option[String] {
+  if data == "" { return None }
+  let sessions_root = if data.ends_with("/") { data + "sessions" } else { data + "/sessions" }
+  for m in members {
+    match sql_db::row_val(m, "archived_at") {
+      Null => ()
+      _ => continue
+    }
+    let wd = match sql_db::row_val(m, "workspace") { Str(s) => s; _ => "" }
+    if wd == "" || wd.starts_with(sessions_root) || linked_room_match(data, wd) { continue }
+    let mk = match sql_db::row_val(m, "key") { Str(s) => s; _ => "" }
+    let mt = match sql_db::row_val(m, "title") { Str(s) if s != "" => s; _ => short_chat_key(mk) }
+    return Some(why_in(lang, "filesOutside", [("chat", mt), ("dir", wd)]))
+  }
+  None
+}
+
+// Node `handover.ts:938-957` `accountsOf` + `pastLeft` over a chat group's member rows:
+// merges `row.profile`, `row.profiles`, and `runtime_sessions` (`h_ran`); past-only profiles that have
+// `account_of == None` (this machine's own logins or removed profiles not currently active on any member) are
+// excluded from `needed` and reported in `left` (`leaves`).
+fn chat_group_accounts(
+  profiles : Array[base_codec::Json],
+  known : Map[String, base_codec::Json],
+  here : String,
+  members : Array[Map[String, base_codec::Json]],
+) -> (Array[String], Array[String], Array[String]) {
+  let all : Array[String] = []
+  let now : Array[String] = []
+  for m in members {
+    match sql_db::row_val(m, "profile") {
+      Str(p) if p != "" => {
+        if !now.contains(p) { now.push(p) }
+        if !all.contains(p) { all.push(p) }
+      }
+      _ => ()
+    }
+    for p in parse_json_str_list(sql_db::row_val(m, "profiles")) {
+      if !all.contains(p) { all.push(p) }
+    }
+    for p in parse_json_str_list(sql_db::row_val(m, "h_ran")) {
+      if !all.contains(p) { all.push(p) }
+    }
+  }
+  let needed : Array[String] = []
+  let left : Array[String] = []
+  for pid in all {
+    let is_unmovable = resolve_account_of(profiles, known, here, pid).is_none()
+    if is_unmovable && !now.contains(pid) {
+      left.push(pid)
+    } else {
+      needed.push(pid)
+    }
+  }
+  (all, needed, left)
+}
+
+fn chat_items(
+  data : String,
+  db : sql_db::Db,
+  lang : Words,
+  here : String,
+  home : String,
+  ws : String,
+  to : String,
+  moving : String,
+  failed : (String, String),
+  stopped_map : Map[String, base_codec::Json],
+  profiles : Array[base_codec::Json],
+  connects : Array[base_codec::Json],
+  used : Array[String],
+  chats_by_profile : Map[String, Array[String]],
+  chats_by_connect : Map[String, Array[String]],
+  primary_by_session : Map[String, String],
+  discovered_repos : Array[(String, String, String)],
+  failed_err : (String) -> String,
+  name : (String) -> String = fn(id : String) -> String { id },
+  sizes : Option[MoveSizes] = None,
+) -> Result[Array[base_codec::Json], String] {
+  let out : Array[base_codec::Json] = []
+  let (failed_key, _) = failed
+  let seen : Map[String, Bool] = Map::new()
+  let repo_ids_seen : Map[String, Bool] = Map::new()
+  let known_accounts = load_accounts_known(data)
+  let non_routed_connects : Map[String, String] = Map::new()
+  for c in connects {
+    let cid = jstr(c, "id")
+    if cid == "" { continue }
+    let routed = match jget(c, "routed") { Bool(b) => b; _ => false }
+    if !routed {
+      let item = if cid.contains("@") { cid } else { cid + "@" + here }
+      non_routed_connects.set(cid, item)
+    }
+  }
+  let mut after = ""
+  while true {
+    let rows = match station_store::chat_sessions_page_of_ws(db, home, ws, after, PLAN_PAGE) { Ok(r) => r; Err(e) => return Err(e.message) }
+    let row_by_key : Map[String, Map[String, base_codec::Json]] = Map::new()
+    let live_page_keys : Array[String] = []
+    for r in rows {
+      let k = match sql_db::row_val(r, "key") { Str(s) => s; _ => continue }
+      row_by_key.set(k, r)
+      let rws = match sql_db::row_val(r, "ws") { Str(s) => s; _ => "" }
+      if !rws.starts_with("coming:") && !rws.starts_with("handed:") {
+        live_page_keys.push(k)
+      }
+    }
+    let groups_map = chat_page_conv_groups(db, home, ws, live_page_keys)?
+    let kept : Array[(String, Array[String])] = []
+    let missing_keys : Array[String] = []
+    let all_kept_keys : Array[String] = []
+    for r in rows {
+      let key = match sql_db::row_val(r, "key") { Str(k) => k; _ => continue }
+      after = key
+      if seen.contains(key) { continue }
+      let rws = match sql_db::row_val(r, "ws") { Str(s) => s; _ => "" }
+      if rws.starts_with("coming:") { continue }
+      let keys : Array[String] = if rws.starts_with("handed:") {
+        [key]
+      } else {
+        let g : Array[String] = [key]
+        for m in groups_map.get(key).unwrap_or([]) {
+          if !seen.contains(m) && !g.contains(m) { g.push(m) }
+        }
+        g.sort()
+        g
+      }
+      for k in keys {
+        seen.set(k, true)
+        all_kept_keys.push(k)
+        if !row_by_key.contains(k) && !missing_keys.contains(k) {
+          missing_keys.push(k)
+        }
+      }
+      kept.push((keys[0], keys))
+    }
+    for mr in fetch_missing_session_rows(db, missing_keys)? {
+      match sql_db::row_val(mr, "key") {
+        Str(k) if k != "" => row_by_key.set(k, mr)
+        _ => ()
+      }
+    }
+    let page_needs = chat_needs_batch(db, ws, all_kept_keys)?
+    match sizes {
+      Some(sz) => { let _ = seen_live_chat_page(db, rows, sz)? }
+      None => ()
+    }
+    for entry in kept {
+      let (chat_id, keys) = entry
+      let primary_row = match row_by_key.get(chat_id) {
+        Some(r) => r
+        None => return Err("move plan: missing primary session row " + chat_id)
+      }
+      let members : Array[Map[String, base_codec::Json]] = []
+      for k in keys {
+        primary_by_session.set(k, chat_id)
+        match row_by_key.get(k) {
+          Some(mr) => members.push(mr)
+          None => return Err("move plan: missing member session row " + k + " of chat " + chat_id)
+        }
+      }
+      let station = match sql_db::row_val(primary_row, "station") { Str(s) => s; _ => "" }
+      let title = match sql_db::row_val(primary_row, "title") { Str(t) if t != "" => t; _ => chat_id }
+      let fields : Array[(String, base_codec::Json)] = [
+        ("id", base_codec::json_str(chat_id)),
+        ("label", base_codec::json_str(title)),
+      ]
+      if chat_id == moving {
+        fields.push(("state", base_codec::json_str("moving")))
+      } else if station != "" {
+        fields.push(("state", base_codec::json_str("there")))
+        if station != to { fields.push(("at", base_codec::json_str(name(station)))) }
+      } else if stopped_map.get(chat_id).is_some() {
+        fields.push(("state", base_codec::json_str("stopped")))
+        match stopped_map.get(chat_id) {
+          Some(s) => {
+            let wf = jget(s, "waitsFor")
+            let wf_mod = jstr(wf, "module")
+            let wf_id = jstr(wf, "id")
+            if wf_mod != "" && wf_id != "" {
+              fields.push(("waitsFor", base_codec::json_str(wf_mod + " " + wf_id)))
+            }
+            let wf_at = jstr(wf, "at")
+            if wf_at != "" {
+              fields.push(("waitsAt", base_codec::json_str(name(wf_at))))
+            }
+          }
+          None => ()
+        }
+      } else if chat_id == failed_key {
+        fields.push(("state", base_codec::json_str("failed")))
+        fields.push(("error", base_codec::json_str(failed_err(chat_id))))
+      } else {
+        fields.push(("state", base_codec::json_str("here")))
+      }
+      let needs : Array[base_codec::Json] = []
+      let need_seen : Array[String] = []
+      let push_need = fn(named : String) -> Unit {
+        if !need_seen.contains(named) {
+          need_seen.push(named)
+          needs.push(base_codec::json_str(named))
+        }
+      }
+      // 1. Accounts across all group members (`accountsOf` + `pastLeft`, including handed chats for parity).
+      let (all_pids, needed_pids, left_pids) = chat_group_accounts(profiles, known_accounts, here, members)
+      for pid in all_pids {
+        if !used.contains(pid) { used.push(pid) }
+      }
+      for pid in needed_pids {
+        let aid = account_item_id_of(pid, resolve_account_of(profiles, known_accounts, here, pid))
+        push_need("accounts " + aid)
+        if station == "" {
+          let list = chats_by_profile.get(pid).unwrap_or([])
+          if !list.contains(chat_id) { list.push(chat_id); chats_by_profile.set(pid, list) }
+        }
+      }
+      // 2. Non-routed connects across all group members (`chats.ts:133-141`).
+      for m in members {
+        let c = match sql_db::row_val(m, "connect") { Str(s) => s; _ => "" }
+        if c == "" || c == "ember" || c == "chat" { continue }
+        match non_routed_connects.get(c) {
+          Some(cid) => {
+            push_need("connects " + cid)
+            if station == "" {
+              let list = chats_by_connect.get(cid).unwrap_or([])
+              if !list.contains(chat_id) { list.push(chat_id); chats_by_connect.set(cid, list) }
+            }
+          }
+          None => ()
+        }
+      }
+      // 3. Linked git worktrees across all group members (`chats.ts:143-148`).
+      for m in members {
+        let wd = match sql_db::row_val(m, "workspace") { Str(s) => s; _ => "" }
+        if wd == "" { continue }
+        for re in workspace_repo_entries(wd) {
+          let (rid, _, _) = re
+          push_need("repos " + rid)
+          if !repo_ids_seen.contains(rid) {
+            repo_ids_seen.set(rid, true)
+            discovered_repos.push(re)
+          }
+        }
+      }
+      // 4. Vault grants across all group members (`chats.ts:149`).
+      for k in keys {
+        for vn in page_needs.get(k).unwrap_or([]) { push_need("vault " + vn) }
+      }
+      // 5. External directory check (`filesOutside`, skipping archived & linkedRooms) for live chats.
+      if station == "" {
+        match chat_external_cannot(data, lang, members) {
+          Some(why) => fields.push(("cannot", base_codec::json_str(why)))
+          None => ()
+        }
+      }
+      if left_pids.length() > 0 {
+        fields.push(("leaves", base_codec::json_str(lang.tr("station.move.leavesLogins", [("names", left_pids.join(", "))]))))
+      }
+      fields.push(("needs", base_codec::json_arr(needs)))
+      out.push(base_codec::json_obj(fields))
+    }
+    if rows.length() < PLAN_PAGE { break }
+  }
+  Ok(out)
+}
+
+pub fn chat_needs(db : sql_db::Db, ws : String, key : String) -> Result[Array[String], String] {
+  let out : Array[String] = []
+  let rows = match db.all(
+    "SELECT body FROM vault_grants WHERE ws=?1 AND session=?2 LIMIT 500",
+    [base_codec::json_str(ws), base_codec::json_str(key)],
+  ) { Ok(r) => r; Err(e) => return Err(e.message) }
+  for r in rows {
+    let owner = match sql_db::row_val(r, "body") {
+      Str(b) => match base_codec::json_parse(b) { Ok(j) => jstr(jget(j, "request"), "owner"); Err(_) => "" }
+      _ => ""
+    }
+    let need = "vault:" + owner + "@" + ws
+    if owner != "" && !out.contains(need) { out.push(need) }
+  }
+  Ok(out)
+}

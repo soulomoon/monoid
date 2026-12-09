@@ -28,7 +28,7 @@ import { Fibers } from "../ops/fibers.ts";
 import { PrivateFile, renameRetrying, writePrivateSoon } from "../ops/files.ts";
 import { FollowedTree, type Watch } from "../ops/follow.ts";
 import { log } from "../ops/log.ts";
-import { Refused } from "../api/request.ts";
+import { Refused, codedRefusal } from "../api/request.ts";
 import { PROJECTS_INFO_FILE, PROJECTS_INFO_MAX_BYTES, withProjectsFileLock } from "../projects/info.ts";
 import { portableName } from "../ops/paths.ts";
 import { BUILTIN_SKILLS, FEEDBACK_SKILL, RETIRED_SKILLS, workspaceAgentHome, workspaceAgentHomePath } from "../sessions/agent-home.ts";
@@ -798,7 +798,7 @@ export class MemorySync {
     if (!editablePath(path)) throw new Refused(400, "not a file of the memory a person edits");
     if (typeof text !== "string") throw new Refused(400, "text must be a string");
     const bytes = Buffer.from(text, "utf8");
-    if (bytes.length > FILE_MOST) throw new Refused(413, `a file of the memory is at most ${FILE_MOST} bytes`);
+    if (bytes.length > FILE_MOST) throw codedRefusal(413, `a file of the memory is at most ${FILE_MOST} bytes`, "station.refused.memory.tooLarge", { most: FILE_MOST });
     if (baseHash !== undefined && baseHash !== null && (typeof baseHash !== "string" || (baseHash !== "" && !HEX64.test(baseHash)))) throw new Refused(400, "baseHash must be a SHA-256");
     const base = typeof baseHash === "string" ? (baseHash === "" ? sha(Buffer.alloc(0)) : baseHash) : null;
     return this.#lane(ws, async () => {
@@ -823,14 +823,14 @@ export class MemorySync {
           if (parts.length === 1) break;
           throw new Refused(404, i === dirs.length - 1 ? "no such skill" : "no skills here");
         }
-        if (st.isSymbolicLink() || !st.isDirectory()) throw new Refused(403, "a linked skill is edited where it is kept");
+        if (st.isSymbolicLink() || !st.isDirectory()) throw codedRefusal(403, "a linked skill is edited where it is kept", "station.refused.memory.linkedSkill");
       }
       const full = join(home, ...parts);
       const now = await lstat(full).catch(() => null);
       if (now !== null && (now.isSymbolicLink() || !now.isFile())) throw new Refused(403, "not a plain file");
       // (a file only its owner reads stays this machine's: never widened to be shared)
-      if (now !== null && own(now.mode)) throw new Refused(403, "a private file of this station's");
-      if (base !== null && !(await sameAs(full, now !== null, base, path === "MEMORY.md"))) throw new Refused(409, "the file changed since it was read");
+      if (now !== null && own(now.mode)) throw codedRefusal(403, "a private file of this station's", "station.refused.memory.privateFile");
+      if (base !== null && !(await sameAs(full, now !== null, base, path === "MEMORY.md"))) throw codedRefusal(409, "the file changed since it was read", "station.refused.memory.changed");
       await mkdir(dirname(full), { recursive: true });
       // (beside it under a short name of its own, made anew: never a name past the system's, never one already there)
       const tmp = join(dirname(full), `.sf-mem-${process.pid}-${randomBytes(6).toString("hex")}.tmp`);

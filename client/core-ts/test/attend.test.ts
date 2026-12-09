@@ -399,6 +399,29 @@ test("F2a: endSeq clamps end-based read advancement across catchup, tall message
   assert.deepEqual(attend.chat("ws/st", null, { ...chat(10, false, msgs(25)), thread: { id: 8, read: 10 } }).due, [{ read: { thread: 8, seq: 25 } }]);
 });
 
+test("its_end_laid_out_reads_past_entries_never_shown_but_never_past_a_message_not_laid_out", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const msgs = (n: number) => Array.from({ length: n }, (_, i) => [i + 1, 0, false] as [number, number, boolean]);
+  // Messages 1-5 shown; entries 6-8 follow that are never shown (a letter, a notice folded away): the page at its end.
+  const view = (read: number, n: number, last: number, newer = false): J => ({ ...chat(read, false, msgs(n)), lastEntry: last, newer });
+  // 1. The newest shown (5) not laid out yet (`endSeq` 4): read to 4 alone, never past a message not seen.
+  attend.focus(1, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 7, end: true, endSeq: 4 } }));
+  assert.deepEqual(attend.chat("ws/st", null, view(0, 5, 8)).due, [{ read: { thread: 7, seq: 4 } }]);
+  // 2. Laid out to its newest (`endSeq` 5): read to the last entry, 8, or its station keeps it unread for good.
+  attend.focus(1, focus({ chat: { station: "ws/st", thread: 7, end: true, endSeq: 5 } }));
+  assert.deepEqual(attend.chat("ws/st", null, view(4, 5, 8)).due, [{ read: { thread: 7, seq: 8 } }]);
+  // 3. A window short of its end (`newer`): its end is not the chat's, so nothing is read by it, the tail least of all.
+  attend.focus(2, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 9, end: true, endSeq: 5 } }));
+  assert.deepEqual(attend.chat("ws/st", null, { ...view(0, 5, 8, true), thread: { id: 9, read: 0 } }).due, []);
+  // 4. A client from before `endSeq`: its end shown is all laid out, as before, and the tail with it.
+  attend.focus(3, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 10, end: true } }));
+  assert.deepEqual(attend.chat("ws/st", null, { ...view(0, 5, 8), thread: { id: 10, read: 0 } }).due, [{ read: { thread: 10, seq: 8 } }]);
+  // 5. Only a message seen whole (`seen`, end not shown): never the tail.
+  attend.focus(4, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 11, end: false, seen: 5 } }));
+  assert.deepEqual(attend.chat("ws/st", null, { ...view(0, 5, 8), thread: { id: 11, read: 0 } }).due, [{ read: { thread: 11, seq: 5 } }]);
+});
+
 test("queued_agent_marks_started_immediately_and_keeps_it_into_running", async () => {
   const host = new FakeHost();
   const attend = await run(Attend.load(host));
@@ -559,4 +582,131 @@ test("current_thread_caught_up_while_other_threads_still_catching_animates_new_q
   assert.deepEqual(started(attend.chat("ws/st", null, snap("idle"), { catching: false, epoch: 2 }).value), []);
   // User sends a message in this caught-up thread -> idle -> queued must animate immediately
   assert.deepEqual(started(attend.chat("ws/st", null, snap("queued"), { catching: false, epoch: 2 }).value), ["a"]);
+});
+
+test("a live message from a slower station clock keeps the unread divider absent", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const at = host.nowMs();
+  attend.focus(1, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 7 } }));
+  const first = chat(2, false, [[2, at - 5000, false]]);
+  assert.equal(attend.chat("ws/st", null, first).value.unreadLine, null);
+  const live = chat(2, false, [[2, at - 5000, false], [3, at - 2000, false]]);
+  const value = attend.chat("ws/st", null, { ...live, told: [3] }).value;
+  assert.equal(value.messages.at(-1)?.said, true);
+  assert.equal(value.unreadLine, null);
+  // Hiding the window clears said animation state, but must NOT resurrect unreadLine for a message already received live.
+  attend.focus(1, focus({ visible: false, focused: false, chat: { station: "ws/st", thread: 7 } }));
+  const hidden = attend.chat("ws/st", null, live).value;
+  assert.equal(hidden.unreadLine, null);
+});
+
+test("live event while hidden preserves this visit's original divider", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const at = host.nowMs();
+  const here = { station: "ws/st", thread: 7 };
+  attend.focus(1, focus({ visible: true, focused: true, chat: here }));
+  assert.equal(attend.chat("ws/st", null, chat(2, false, [[2, at - 5000, false]])).value.unreadLine, null);
+  attend.focus(1, focus({ visible: false, focused: false, chat: here }));
+  const live = { ...chat(2, false, [[2, at - 5000, false], [3, at - 2000, false]]), told: [3] };
+  attend.chat("ws/st", null, live);
+  attend.focus(1, focus({ visible: true, focused: true, chat: here }));
+  const result = attend.chat("ws/st", null, live).value;
+  assert.ok(!result.messages.at(-1)?.said);
+  assert.equal(result.unreadLine, null);
+});
+
+test("first projection on resume preserves an existing live event without marking said", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const at = host.nowMs();
+  const here = { station: "ws/st", thread: 7 };
+  attend.focus(1, focus({ visible: true, focused: true, chat: here }));
+  assert.equal(attend.chat("ws/st", null, chat(2, false, [[2, at - 5000, false]])).value.unreadLine, null);
+  attend.focus(1, focus({ visible: false, focused: false, chat: here }));
+  const live = { ...chat(2, false, [[2, at - 5000, false], [3, at - 2000, false]]), told: [3] };
+  // No chat projection while the window was hidden.
+  attend.focus(1, focus({ visible: true, focused: true, chat: here }));
+  const result = attend.chat("ws/st", null, live).value;
+  assert.ok(!result.messages.at(-1)?.said);
+  assert.equal(result.unreadLine, null);
+});
+
+test("liveSeen remains bounded during a long visit", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const at = host.nowMs();
+  const here = { station: "ws/st", thread: 7 };
+  attend.focus(1, focus({ visible: true, focused: true, chat: here }));
+  assert.equal(attend.chat("ws/st", null, chat(1, false, [[1, at - 5000, false]])).value.unreadLine, null);
+  // Normal clock live messages (createdAt > visit.at) add zero liveSeen entries.
+  const normalMsgs: [number, number, boolean][] = [[1, at - 5000, false]];
+  for (let s = 2; s <= 20; s++) normalMsgs.push([s, at + s * 1000, false]);
+  attend.chat("ws/st", null, { ...chat(1, false, normalMsgs), told: Array.from({ length: 19 }, (_, i) => i + 2) });
+  const visit = attend.visits.get("ws/st\u00017");
+  assert.equal(visit?.liveSeen.size, 0);
+  // Under clock skew (createdAt <= visit.at), contiguous live arrivals coalesce into a single [lo, hi] interval
+  // in O(1) at the tail, sparse intervals remain exact, and closing the visit clears liveSeen.
+  const skewedMsgs: [number, number, boolean][] = [];
+  const told: number[] = [];
+  for (let s = 21; s <= 700; s++) {
+    skewedMsgs.push([s, at - 1000, false]);
+    told.push(s);
+  }
+  attend.chat("ws/st", null, { ...chat(1, false, skewedMsgs), told });
+  assert.equal(visit?.liveSeen.size, 1, "contiguous live arrivals coalesce into 1 interval");
+  attend.focus(1, focus({ visible: true, focused: true, chat: null }));
+  assert.equal(attend.visits.get("ws/st\u00017"), undefined, "leaving the chat clears visit state");
+});
+
+test("r5 P2-9: an evicted live message stays on the live side when revisited", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const at = host.nowMs();
+  attend.focus(1, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 7 } }));
+  assert.equal(attend.chat("ws/st", null, chat(1, false, [[1, at - 5000, false]])).value.unreadLine, null);
+  for (let s = 2; s <= 514; s++) {
+    attend.chat("ws/st", null, { ...chat(1, true, [[s, at - 1000, false]]), told: [s] });
+  }
+  const older = chat(514, false, [[1, at - 5000, false], [2, at - 1000, false]]);
+  assert.equal(attend.chat("ws/st", null, older).value.unreadLine, null);
+});
+
+test("r6 P2-7: historical hole between evicted live messages keeps its divider", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const at = host.nowMs();
+  attend.focus(1, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 7 } }));
+  attend.chat("ws/st", null, chat(1, false, [[1, at - 5000, false]]));
+  for (let s = 2; s <= 517; s++) {
+    if (s === 3) continue;
+    attend.chat("ws/st", null, { ...chat(1, true, [[s, at - 1000, false]]), told: [s] });
+  }
+  const history = chat(517, false, [[1, at - 5000, false], [2, at - 1000, false], [3, at - 5000, false], [4, at - 1000, false]]);
+  assert.equal(attend.chat("ws/st", null, { ...history, told: [] }).value.unreadLine, 3);
+});
+
+test("r7 P2-7: sparse live messages keep the original divider throughout one visit", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const at = host.nowMs();
+  attend.focus(1, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 7 } }));
+  assert.equal(attend.chat("ws/st", null, chat(1, false, [[1, at - 5000, false]])).value.unreadLine, null);
+  for (let s = 2; s <= 1026; s += 2) {
+    attend.chat("ws/st", null, { ...chat(1, true, [[s, at - 1000, false]]), told: [s] });
+  }
+  const older = chat(1026, false, [[1, at - 5000, false], [2, at - 1000, false]]);
+  assert.equal(attend.chat("ws/st", null, older).value.unreadLine, null);
+});
+
+test("review R7 a live message first projected on an older page keeps its classification", async () => {
+  const host = new FakeHost();
+  const attend = await run(Attend.load(host));
+  const at = host.nowMs();
+  attend.focus(1, focus({ visible: true, focused: true, chat: { station: "ws/st", thread: 7 } }));
+  attend.chat("ws/st", null, chat(1, false, [[1, at - 5000, false]]));
+  attend.chat("ws/st", null, { ...chat(1, true, [[4, at - 1000, false]]), told: [4] });
+  const page = { ...chat(4, false, [[1, at - 5000, false], [2, at - 1000, false], [3, at - 1000, false]]), told: [2, 3] };
+  assert.equal(attend.chat("ws/st", null, page).value.unreadLine, null);
 });

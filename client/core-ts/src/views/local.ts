@@ -40,6 +40,8 @@ export type Pending = {
   queue: J[];
   /// Why it could not be made, the last time it was tried.
   failed: string | null;
+  /// That refusal as its station's code (`errorCode`), to say it in the language then (notice-code.ts `codeWords`).
+  failedCode?: unknown;
   /// Its session and thread, once made.
   made: [string, number] | null;
   /// Its station has listed it: from then on its row is the station's alone.
@@ -51,7 +53,8 @@ export type Pending = {
 };
 
 /// An agent's first messages, sent before it has a chat.
-export type First = { queue: J[]; making: boolean; failed: string | null };
+/// (`failedCode`: its failure as its station's code, as a pending chat's)
+export type First = { queue: J[]; making: boolean; failed: string | null; failedCode?: unknown };
 
 /// A chat changed from here (`chat.rename`, `chat.pin`, `chat.keep`, `chat.archive`), until its station's rows have it.
 export type Change = {
@@ -70,7 +73,29 @@ export type Change = {
   /// Done: how often its station's rows had changed when it answered (`undefined`: not answered); shown so until they
   /// change again.
   done?: { rev: number };
+  /// An archive its station was not reached for: kept as it is (a restart keeps it too, forgetUnanswered) and asked of
+  /// the station as it is reached again (calls.ts `stationBack`), until it answers.
+  held?: true;
 };
+
+/// A `changing` record as it was kept, by either core: pion/client-core's (`local_outbox_changing.pion`) names its id
+/// `opId` (its row's key is the same), and keeps no `row`, and no `thread` or `session` where it had none. Read as a
+/// Change, so it is let go of, sent and removed by the key it is kept under; null where no id can be read of it.
+function keptChange(station: string, key: string, kept: Record<string, unknown>): Change | null {
+  const id = typeof kept.id === "number" ? kept.id : typeof kept.opId === "number" ? kept.opId : Number(key);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const c = kept as unknown as Change;
+  if (c.id === id && typeof c.station === "string" && isObject(c.row) && c.thread !== undefined && typeof c.session === "string" && c.archived !== undefined) return c;
+  return {
+    ...(kept as object),
+    id,
+    station: typeof kept.station === "string" ? kept.station : station,
+    thread: typeof kept.thread === "number" ? kept.thread : null,
+    session: typeof kept.session === "string" ? kept.session : typeof kept.chat === "string" ? kept.chat : "",
+    row: isObject(kept.row) ? (kept.row as Record<string, unknown>) : {},
+    archived: typeof kept.archived === "boolean" ? kept.archived : null,
+  } as Change;
+}
 
 /// What changed here: what read it is made again.
 type LocalChange =
@@ -170,8 +195,9 @@ export class Local {
       if (f.making) firsts.push([station, key]);
     }
     const changing: [string, number][] = [];
-    for (const [, , change] of db.locals(CHANGING)) if (isObject(change)) {
-      const c = change as unknown as Change;
+    for (const [station, key, change] of db.locals(CHANGING)) if (isObject(change)) {
+      const c = keptChange(station, key, change);
+      if (c === null) continue;
       changing.push([c.station, c.id]);
       if (!this.#changing.some((x) => x.station === c.station && x.id === c.id)) this.#changing.push(c);
     }
@@ -237,9 +263,18 @@ export class Local {
     if (chat) this.#data.putLocal(PENDING, chat.station, key, chat);
   }
 
+  /// Refuse durable local outbox/pending mutations when the station's account DB fell back to an ephemeral memory DB.
+  #requireDurable(station: string): void {
+    const db = this.#data.of(station);
+    if (db !== undefined && !this.#data.isPersistentDb(db)) {
+      throw new CoreError("sql_error", "local account database is temporary");
+    }
+  }
+
   /// `key`: the one the page named it by as its first words were sent (the `newChat` topic's `next`), else one made now.
   pendingNew(station: string, ask: J, key: string = pendingKeyMade()): string {
     if (!key.startsWith(PENDING_PREFIX) || this.#pending.has(key)) throw CoreError.invalid("newChat.create: a key already used");
+    this.#requireDurable(station);
     const now = this.#now();
     this.#pending.set(key, { station, ask, createdAt: now, queue: [], failed: null, made: null, listed: false, making: false });
     const db = this.#data.of(station);
@@ -289,11 +324,13 @@ export class Local {
     const chat = this.#pending.get(key);
     if (!chat || chat.made) return null;
     chat.failed = null;
+    chat.failedCode = undefined;
     chat.making = true;
     chat.unsent = undefined;
     for (const m of chat.queue) {
       m.state = "sending";
       m.error = null;
+      delete m.errorCode;
       delete m.unreached;
     }
     this.#savePending(key);
@@ -305,18 +342,21 @@ export class Local {
   pendingQueue(key: string, message: J): string | null {
     const chat = this.#pending.get(key);
     if (!chat || chat.made) return null;
+    this.#requireDurable(chat.station);
     const id = this.#nextId();
-    chat.queue.push({ ...message, id, after: 0, createdAt: Math.round(this.#now()), state: chat.failed !== null ? "failed" : "sending", error: chat.failed, ...(chat.failed !== null && chat.unsent === true ? { unreached: true } : {}) });
+    chat.queue.push({ ...message, id, after: 0, createdAt: Math.round(this.#now()), state: chat.failed !== null ? "failed" : "sending", error: chat.failed, ...(chat.failed !== null && chat.failedCode !== undefined ? { errorCode: chat.failedCode } : {}), ...(chat.failed !== null && chat.unsent === true ? { unreached: true } : {}) });
     this.#savePending(key);
     this.#changed({ kind: "pending", key });
     return id;
   }
 
-  /// Drops a message waiting for its chat to be made; a chat whose every message is dropped after it failed is given
-  /// up (true then).
-  pendingDiscard(key: string, id: string): boolean {
+  /// Drops a message waiting for its chat to be made, returning any pending uploads it held so the caller can release
+  /// them; a chat whose every message is dropped after it failed is given up.
+  pendingDiscard(key: string, id: string): { id: string }[] {
     const chat = this.#pending.get(key);
-    if (!chat || chat.made) return false;
+    if (!chat || chat.made) return [];
+    const removed = chat.queue.find((m) => m.id === id);
+    const uploads = removed ? (arr(get(removed, "uploads")) as { id: string }[]) : [];
     chat.queue = chat.queue.filter((m) => m.id !== id);
     const gone = chat.queue.length === 0 && chat.failed !== null;
     if (gone) {
@@ -325,7 +365,7 @@ export class Local {
       this.#data.putLocal(PENDING, chat.station, key, undefined);
     } else this.#savePending(key);
     this.#changed({ kind: "pending", key });
-    return gone;
+    return uploads;
   }
 
   /// Gives up a chat asked for here that its station has not made and is not being asked to make (archived from its
@@ -349,15 +389,18 @@ export class Local {
   }
 
   /// `unsent`: it was not asked for (its station down), and is once the station is reached again.
-  pendingFailed(key: string, error: string, unsent = false): void {
+  pendingFailed(key: string, error: string, unsent = false, code?: unknown): void {
     const chat = this.#pending.get(key);
     if (chat && !chat.made) {
       chat.failed = error;
+      chat.failedCode = code;
       chat.making = false;
       chat.unsent = unsent || undefined;
       for (const m of chat.queue) {
         m.state = "failed";
         m.error = error;
+        if (code !== undefined) m.errorCode = code;
+        else delete m.errorCode;
         if (unsent) m.unreached = true;
         else delete m.unreached;
       }
@@ -441,6 +484,7 @@ export class Local {
 
   /// A message sent to an agent with no chat yet: its id, and whether its chat is to be asked for now.
   firstQueue(station: string, key: string, message: J): [string, boolean] {
+    this.#requireDurable(station);
     const k = this.#firstKey(station, key);
     const id = this.#nextId();
     let first = this.#firsts.get(k);
@@ -462,9 +506,11 @@ export class Local {
     if (!first || first.queue.length === 0) return false;
     first.making = true;
     first.failed = null;
+    first.failedCode = undefined;
     for (const m of first.queue) {
       m.state = "sending";
       m.error = null;
+      delete m.errorCode;
     }
     this.#saveFirst(k);
     this.#changed({ kind: "first", station, key });
@@ -498,30 +544,38 @@ export class Local {
     return out;
   }
 
-  firstFailed(station: string, key: string, error: string): void {
+  /// `code`: the station's refusal as a code, kept beside the words (`errorCode`) as an outbox message's.
+  firstFailed(station: string, key: string, error: string, code?: unknown): void {
     const k = this.#firstKey(station, key);
     const first = this.#firsts.get(k);
     if (first) {
       first.making = false;
       first.failed = error;
+      first.failedCode = code;
       for (const m of first.queue) {
         m.state = "failed";
         m.error = error;
+        if (code !== undefined) m.errorCode = code;
+        else delete m.errorCode;
       }
       this.#saveFirst(k);
     }
     this.#changed({ kind: "first", station, key });
   }
 
-  firstDiscard(station: string, key: string, id: string): void {
+  firstDiscard(station: string, key: string, id: string): { id: string }[] {
     const k = this.#firstKey(station, key);
     const first = this.#firsts.get(k);
+    let uploads: { id: string }[] = [];
     if (first) {
+      const removed = first.queue.find((m) => m.id === id);
+      if (removed) uploads = arr(get(removed, "uploads")) as { id: string }[];
       first.queue = first.queue.filter((m) => m.id !== id);
       if (first.queue.length === 0 && !first.making) this.#firsts.delete(k);
       this.#saveFirst(k);
     }
     this.#changed({ kind: "first", station, key });
+    return uploads;
   }
 
   firstMade(station: string, key: string, thread: number): [string, J][] {
@@ -628,6 +682,7 @@ export class Local {
 
   /// A message on its way to a chat: shown in it at once, as `sending`. `after`: the chat's newest entry then.
   outboxAdd(station: string, thread: number, message: J, after: number): string {
+    this.#requireDurable(station);
     const id = this.#nextId();
     this.#outboxPut(station, thread, [...this.outbox(station, thread), { ...message, id, after, createdAt: Math.round(this.#now()), state: "sending" }]);
     this.#changed({ kind: "outbox", station, thread });
@@ -696,8 +751,10 @@ export class Local {
   /// Marks an outgoing message `sending` again, or `failed` with the error's message (`final`: refused as it is, not to
   /// be sent again).
   /// `unreached`: it failed as its station was not reached (sent again once it is: its idempotency key makes it go once).
-  outboxState(station: string, thread: number, id: string, failed: string | null, final = false, unreached = false): void {
-    const list = this.outbox(station, thread).map((m) => (m.id === id ? { ...m, state: failed !== null ? "failed" : "sending", error: failed, final: failed !== null && final ? true : undefined, unreached: failed !== null && unreached ? true : undefined } : m));
+  /// `code`: the station's refusal as a code, kept beside the words (`errorCode`) to say them again in the language then
+  /// (views.ts `drawn`); a message kept before it has none, and says its words.
+  outboxState(station: string, thread: number, id: string, failed: string | null, final = false, unreached = false, code?: unknown): void {
+    const list = this.outbox(station, thread).map((m) => (m.id === id ? { ...m, state: failed !== null ? "failed" : "sending", error: failed, errorCode: failed !== null ? code : undefined, final: failed !== null && final ? true : undefined, unreached: failed !== null && unreached ? true : undefined } : m));
     this.#outboxPut(station, thread, list);
     this.#changed({ kind: "outbox", station, thread });
   }
@@ -852,6 +909,7 @@ export class Local {
     if (i < 0) return;
     const change = this.#changing[i];
     if (ok) {
+      delete change.held;
       change.done = { rev };
       this.#data.putLocal(CHANGING, change.station, String(id), change);
       return;
@@ -859,6 +917,20 @@ export class Local {
     this.#changing.splice(i, 1);
     this.#data.putLocal(CHANGING, change.station, String(id), undefined);
     this.#changed({ kind: "changing", station: change.station });
+  }
+
+  /// Whether `station` has any completed local decision/change waiting to settle against `data.rowsRev(station)`.
+  hasPendingSettle(station: string): boolean {
+    if (this.#lettingGo.length === 0 && this.#changing.length === 0) return false;
+    for (let i = 0; i < this.#lettingGo.length; i++) {
+      const l = this.#lettingGo[i]!;
+      if (l.station === station && l.done !== undefined) return true;
+    }
+    for (let i = 0; i < this.#changing.length; i++) {
+      const c = this.#changing[i]!;
+      if (c.station === station && c.done !== undefined) return true;
+    }
+    return false;
   }
 
   /// Lets go of what is done that its station's rows have had since. A restore with a saved row is settled separately
@@ -950,7 +1022,14 @@ export class Local {
   static #matchesRow(c: Change, station: string, row: J): boolean {
     if (c.station !== station) return false;
     const thread = typeof get(row, "thread") === "number" ? (row.thread as number) : null;
-    if (c.thread !== null) return thread === c.thread;
+    if (c.thread !== null) {
+      if (thread === c.thread) return true;
+      if (thread === null) {
+        const origin = get(row, "origin");
+        return typeof get(origin, "thread") === "number" && (get(origin, "thread") as number) === c.thread;
+      }
+      return false;
+    }
     return get(row, "session") === c.session || get(row, "id") === c.session;
   }
 
@@ -962,6 +1041,18 @@ export class Local {
       if (c.restoreGuard || !Local.#matchesRow(c, station, row)) continue;
       if (out === row) out = { ...row };
       Object.assign(out, c.row);
+    }
+    return out;
+  }
+
+  /// The tags the changes from here put on a station's chats and its rows do not say yet, by thread, the latest
+  /// asked winning (a chat whose station's tags no longer name what it shows).
+  tagsChanging(station: string): Map<number, string[]> {
+    this.#seen.changing.read(station);
+    const out = new Map<number, string[]>();
+    for (const c of this.#changing) {
+      if (c.station !== station || c.restoreGuard || c.thread === null || !Array.isArray(c.row.tags)) continue;
+      out.set(c.thread, (c.row.tags as unknown[]).filter((x): x is string => typeof x === "string"));
     }
     return out;
   }
@@ -1019,11 +1110,55 @@ export class Local {
     return { threads, sessions };
   }
 
-  /// Changes not answered when the core last stopped: their answers will not come; refused, as they were.
+  /// An archive whose station was not reached: held for it (Change `held`), the row out of the lists meanwhile.
+  hold(id: number): void {
+    const c = this.#changing.find((x) => x.id === id);
+    if (c === undefined || c.held) return;
+    c.held = true;
+    this.#data.putLocal(CHANGING, c.station, String(id), c);
+  }
+
+  /// The archives held for a station (`hold`), oldest first.
+  held(station: string): Change[] {
+    return this.#changing.filter((c) => c.station === station && c.held === true && c.done === undefined);
+  }
+
+  /// The stations with archives held for them among what `db` kept (`opened`, until `clearOpenedFor`).
+  heldStationsFor(db: AccountDb): string[] {
+    const stations = new Set<string>();
+    for (const [station] of this.#openedRows.get(db)?.changing ?? []) if (this.held(station).length > 0) stations.add(station);
+    return [...stations];
+  }
+
+  /// An undo of an archive held for its station and not being asked of it now (`asking`): it goes here alone, as if it
+  /// was never done, its station never told. Whether there was one.
+  unhold(station: string, thread: number | null, session: string, asking: (id: number) => boolean): boolean {
+    for (let i = this.#changing.length - 1; i >= 0; i--) {
+      const c = this.#changing[i];
+      if (c.station !== station || !c.held || c.done !== undefined || c.archived !== true || asking(c.id)) continue;
+      if (!((thread !== null && c.thread === thread) || (session !== "" && c.session === session))) continue;
+      this.#changing.splice(i, 1);
+      this.#data.putLocal(CHANGING, station, String(c.id), undefined);
+      this.#changed({ kind: "changing", station });
+      return true;
+    }
+    return false;
+  }
+
+  /// A station no longer of its workspace (data.ts `retain`, which drops its rows of every table): what was done here
+  /// to its chats goes, held archives too.
+  forgetStation(station: string): void {
+    const before = this.#changing.length;
+    for (let i = this.#changing.length - 1; i >= 0; i--) if (this.#changing[i].station === station) this.#changing.splice(i, 1);
+    if (this.#changing.length !== before) this.#changed({ kind: "changing", station });
+  }
+
+  /// Changes not answered when the core last stopped: their answers will not come; refused, as they were. An archive
+  /// held for its station stays held (`hold`).
   forgetUnanswered(): void {
     for (let i = this.#changing.length - 1; i >= 0; i--) {
       const c = this.#changing[i];
-      if (c.done !== undefined) continue;
+      if (c.done !== undefined || c.held) continue;
       this.#changing.splice(i, 1);
       this.#data.putLocal(CHANGING, c.station, String(c.id), undefined);
     }
@@ -1041,7 +1176,7 @@ export class Local {
     if (keys.size === 0) return;
     for (let i = this.#changing.length - 1; i >= 0; i--) {
       const c = this.#changing[i];
-      if (c.done !== undefined || !keys.has(`${c.station}${SEP}${c.id}`)) continue;
+      if (c.done !== undefined || c.held || !keys.has(`${c.station}${SEP}${c.id}`)) continue;
       this.#changing.splice(i, 1);
       db.putLocal(CHANGING, c.station, String(c.id), undefined);
     }

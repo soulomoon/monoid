@@ -85,6 +85,16 @@ export const COMMA: ProviderSpec = {
 
 export const specOf = (provider: Provider): ProviderSpec => (provider === "comma" ? COMMA : STILLFAIL);
 
+const MOVED_TELEMETRY_ORIGINS = new Set(["https://app.still.fail", "https://app.youdid.wtf", "https://ember.3720.org"]);
+export const MONOID_ORIGIN = "https://app.monoid.build";
+
+/// Where a station sends its telemetry: still.fail's moved origins go directly to monoid's cloud instead of through
+/// stillfail-cloud's reverse proxy, while self-hosted, local test and Comma origins stay as configured.
+export function telemetryOrigin(origin: string): string {
+  const trimmed = origin.replace(/\/+$/, "");
+  return MOVED_TELEMETRY_ORIGINS.has(trimmed) ? MONOID_ORIGIN : trimmed;
+}
+
 /// The x-<prefix>-* headers of a request signed by `prefixes`: the station, the time, and each prefix's own signature
 /// of `message(prefix)`. The signing scheme every provider shares; `x-stillfail-*` always carries the first prefix's.
 export function signedHeaders(prefixes: readonly string[], station: string, ts: number, sign: (prefix: string) => string, extra: Record<string, string> = {}): Record<string, string> {

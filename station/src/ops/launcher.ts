@@ -5,7 +5,16 @@ import { Socket, createConnection } from "node:net";
 import { log } from "./log.ts";
 import { flag } from "./files.ts";
 
+export const SLEEP_EXIT = 42;
+
+/// A standalone station stops itself. An older launcher cannot stop without restarting its child.
+export function sleepAction(control: Pick<Control, "managed" | "sleep">, stop: () => void): (() => void) | undefined {
+  return control.managed ? control.sleep : stop;
+}
+
 export type Control = {
+  managed: boolean;
+  sleep?: () => void;
   /// The MCP and loopback listeners' fds, when the launcher bound them and hands them down (Unix).
   mcpFd?: number;
   loopbackFd?: number;
@@ -69,7 +78,7 @@ export function launcher(args: string[]): Control {
   if (!handed && pipe === undefined) {
     // On its own: SIGTERM and ^C stop it, as they would through a launcher.
     for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => handlers.get("stop")?.forEach((f) => f()));
-    return { ready() {}, serving() {}, taking() {}, failed() {}, drained() {}, on, carries: false, carry() {}, carried, handedOver: () => false, heartbeat() {} };
+    return { managed: false, ready() {}, serving() {}, taking() {}, failed() {}, drained() {}, on, carries: false, carry() {}, carried, handedOver: () => false, heartbeat() {} };
   }
   const given = flag(args, "--launcher-ports")?.split(",").map(Number);
   const ports = given && given.length === 2 && given.every((n) => Number.isInteger(n) && n > 0) ? { mcp: given[0]!, admin: given[1]! } : undefined;
@@ -115,6 +124,8 @@ export function launcher(args: string[]): Control {
   // Signals reach the launcher; this process hears of them on the channel.
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGUSR1", "SIGUSR2"] as const) process.on(signal, () => {});
   return {
+    managed: true,
+    ...(args.includes("--launcher-sleep") ? { sleep: () => say({ sleep: true }) } : {}),
     mcpFd,
     loopbackFd,
     ports,

@@ -578,3 +578,13 @@ void pion_core_secure_ask(int64_t id, const char *reason, int64_t reason_len) {
 
 // kept.read, listen.* and picked.* (core_app_calls.h): win_core.c's, a saved file read on the core's thread.
 #include "core_app_calls.h"
+
+#include "../../../../../client/hermes-host/win_collate.h"
+
+void *pion_core_collate_names(const char *ask, int64_t ask_len, int64_t *out_len) {
+  *out_len = 0;
+  if (!ask || ask_len <= 0) return NULL;
+  char *answer = win_collate_answer(ask, (size_t)ask_len, NULL);
+  if (answer) *out_len = (int64_t)strlen(answer);
+  return answer;
+}

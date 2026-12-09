@@ -15,7 +15,7 @@ import { type Places, type Told, nothingTold } from "./export.ts";
 import { BATCH, GEN, HASH, type Head, STATION, VERSION, WORKSPACE, asHead, genMade } from "./format.ts";
 import { loadLocalTranscriptFiles, loadTranscriptManifest, readStreamBounded } from "./manifest.ts";
 import { FolderPlace, type Held, type Known, type Levelled, type Place, handOver, holdsAllLogical, level } from "./places.ts";
-import { type Ask, COPIES, MOST, PeerPlace, keepers, ranked, serve } from "./peers.ts";
+import { type Ask, COPIES, MOST, PeerPlace, REPLICA_ENCODINGS, keepers, ranked, serve } from "./peers.ts";
 import { NoLink, Refused, type Rtt, bytesOf, withBytes } from "../mesh/bus.ts";
 import { Pace, bytesPerSecond } from "./pace.ts";
 import { readBytes } from "../mesh/files.ts";
@@ -31,6 +31,23 @@ export type RestoreFrom = { station: string } | { s3: string };
 
 /// What the store says is gathered this long before the export's thread is told (a burst of changes, one pass).
 export const GATHER_MS = 1_000;
+/// Minimum interval between consecutive successful peer keeper syncs during continuous write bursts when wire `head.json`
+/// is large (`>= PEER_LEVEL_COALESCE_BYTES`; idle stations and small heads still sync immediately after `GATHER_MS`, and
+/// `settle()` / `now: true` flush without waiting).
+export const PEER_LEVEL_MIN_MS = 15_000;
+export const PEER_LEVEL_COALESCE_BYTES = 16 * 1024;
+
+function estimatedPeerHeadBytes(head: Head): number {
+  if (head.transcriptManifest !== undefined) return PEER_LEVEL_COALESCE_BYTES;
+  const tfCount = head.transcriptFiles !== undefined ? Object.keys(head.transcriptFiles).length : 0;
+  return (
+    Object.keys(head.files).length * 76 +
+    tfCount * 76 +
+    head.batches.length * 48 +
+    head.runs.length * 48 +
+    256
+  );
+}
 /// Transcript scans are debounced separately so chat sync stays sub-second while active turns write transcripts.
 export const TRANSCRIPT_GATHER_MS = 30_000;
 /// A place that could not be brought level is tried again after this, twice as long each time, up to RETRY_MOST_MS.
@@ -217,6 +234,7 @@ export function tell(t: Told, change: StoreChange): boolean {
       return true;
     case "hidden":
       t.marks.push({ table: "hidden_chats", key: { viewer: change.viewer, thread: change.thread } });
+      t.marks.push({ table: "shown_chats", key: { viewer: change.viewer, thread: change.thread } });
       return true;
     case "muted":
       t.marks.push({ table: "muted_chats", key: { viewer: change.viewer, thread: change.thread } });
@@ -322,7 +340,10 @@ export class Copies {
   readonly #formerly = new Map<string, Map<string, string>>();
   #handing: Promise<void> | null = null;
   #handAgain: (() => void) | null = null;
-  #handTries = 0;
+  #handDirty = false;
+  #handErrTries = 0;
+  readonly #handBackoff = new Map<string, { tries: number; nextAt: number }>();
+  readonly #peerZstd = new Map<string, boolean>();
   /// Per `(ws, origin)` incoming write tracking and atomic rename gate for safe handover removal.
   readonly #activeWrites = new Map<string, number>();
   readonly #writeSeq = new Map<string, number>();
@@ -367,6 +388,10 @@ export class Copies {
 
   /// The one rate every upload of a backup shares, to keepers and S3/R2 alike (pace.ts).
   readonly #pace: Pace;
+  /// That rate, for the cloud archive's uploads too (cloud-archive.ts).
+  get pace(): Pace {
+    return this.#pace;
+  }
   /// `ask`, the bytes a request sends at that rate.
   readonly #ask: Ask = (station, request) => {
     const bytes = bytesOf(request);
@@ -589,6 +614,16 @@ export class Copies {
       while (this.#passing !== null) await this.#passing;
     } while (this.#again && !this.#closed);
     for (;;) {
+      // Flush any coalescing peer-level timers (non-error pacing waits) so settle() leaves keepers level.
+      for (const [k, v] of [...this.#keeping.entries()]) {
+        if (v.busy || v.again === null || v.error !== null) continue;
+        const [ws, dest] = k.split("\n");
+        if (ws === undefined || dest === undefined || dest.startsWith("s3:")) continue;
+        if (!this.#targets(ws).includes(dest)) continue;
+        v.again();
+        v.again = null;
+        this.#level(ws, dest, { now: true });
+      }
       const busy = [...this.#keeping.values()].some((k) => k.busy);
       if (!busy && this.#handing === null && this.#savingHistory === null) break;
       await Promise.all([...this.#levelling.values(), this.#handing, this.#savingHistory]);
@@ -637,6 +672,7 @@ export class Copies {
       if (!this.#closed && this.#passed?.empty === true) for (const ws of ins) void this.look(ws).catch(() => {});
     });
     this.#hello();
+    this.#handBackoff.clear();
     this.#handOverSoon();
   }
 
@@ -704,6 +740,7 @@ export class Copies {
       if (this.#passed?.empty === true) void this.look(ws).catch(() => {});
     }
     this.#hello();
+    this.#handBackoff.clear();
     this.#handOverSoon();
     this.#changed(0);
   }
@@ -751,11 +788,19 @@ export class Copies {
 
   /// `peer` told this station is up in `ws` (`replica.hello`, a few bytes its station's process answers): "up" where it
   /// answers, "old" where it refuses as a station from before copies does, "away" where the request fails.
+  #peerPlace(peer: string): PeerPlace {
+    return new PeerPlace(peer, this.#ask, {
+      zstd: this.#peerZstd.get(peer) === true,
+      onZstd: (v) => { this.#peerZstd.set(peer, v); },
+    });
+  }
+
   #sayHello(ws: string, peer: string, formerly = this.#was, acceptCopies = this.#acceptingCopies()): Promise<"up" | "old" | "away"> {
-    return this.#d.ask(peer, { method: "replica.hello", workspace: ws, formerly, acceptCopies }).then(
+    return this.#d.ask(peer, { method: "replica.hello", workspace: ws, formerly, acceptCopies, encodings: [...REPLICA_ENCODINGS] }).then(
       (answer) => {
         this.#old.delete(peer);
         this.#online.add(peer);
+        this.#peerZstd.set(peer, Array.isArray(answer?.encodings) && answer.encodings.includes("zstd"));
         const accepts = answer?.acceptCopies !== false;
         const prev = this.#peerAccepts.get(peer);
         this.#peerAccepts.set(peer, accepts);
@@ -796,10 +841,12 @@ export class Copies {
 
   /// Another station is up (`replica.hello`): it is brought what it keeps of this one; what this station keeps and
   /// should hand over may go to it now. What this station once was, said back.
-  heard(peer: string, ws: string, formerly: string[], acceptCopies = true): string[] {
+  heard(peer: string, ws: string, formerly: string[], acceptCopies = true, encodings?: string[]): string[] {
     this.#heardFormerly(ws, peer, formerly);
     this.#old.delete(peer);
+    const wasOnline = this.#online.has(peer);
     this.#online.add(peer);
+    if (encodings !== undefined) this.#peerZstd.set(peer, encodings.includes("zstd"));
     const prev = this.#peerAccepts.get(peer);
     this.#peerAccepts.set(peer, acceptCopies);
     if (prev !== acceptCopies) this.#changed(0);
@@ -810,6 +857,10 @@ export class Copies {
       this.#level(ws, peer, { now: true, fresh: true });
     } else if (!acceptCopies && this.#backup().mode === "auto") {
       this.#levelAll(ws);
+    }
+    const acceptChanged = prev !== undefined ? prev !== acceptCopies : !acceptCopies;
+    if (!wasOnline || acceptChanged) {
+      this.#resetHandBackoffForPeer(ws, peer, acceptChanged);
     }
     this.#handOverSoon();
     return this.#was;
@@ -840,7 +891,7 @@ export class Copies {
     return serve({
       place: this.kept,
       inWorkspace: (peer, ws) => this.inWorkspace(peer, ws),
-      hello: (peer, ws, formerly, acceptCopies) => this.heard(peer, ws, formerly, acceptCopies),
+      hello: (peer, ws, formerly, acceptCopies, encodings) => this.heard(peer, ws, formerly, acceptCopies, encodings),
       acceptOthers: () => this.#backup().acceptOthers,
       diskLow: () => this.#diskLowPaused,
       guardWrite: (ws, origin, fn) => this.#guardWrite(ws, origin, fn),
@@ -854,9 +905,10 @@ export class Copies {
   /// up all the same). One that does not answer may still run, cut off: nothing here takes it for gone.
   async answering(ws: string, station: string): Promise<boolean> {
     try {
-      const answer = await this.#d.ask(station, { method: "replica.hello", workspace: ws, formerly: this.#was, acceptCopies: this.#acceptingCopies() });
+      const answer = await this.#d.ask(station, { method: "replica.hello", workspace: ws, formerly: this.#was, acceptCopies: this.#acceptingCopies(), encodings: [...REPLICA_ENCODINGS] });
       this.#old.delete(station);
       this.#online.add(station);
+      this.#peerZstd.set(station, Array.isArray(answer?.encodings) && answer.encodings.includes("zstd"));
       this.#peerAccepts.set(station, answer?.acceptCopies !== false);
       this.#heardFormerly(ws, station, Array.isArray(answer?.formerly) ? answer.formerly : []);
       return true;
@@ -1053,6 +1105,29 @@ export class Copies {
     // (a place level with this head already: nothing to send)
     const said = headSaid(head);
     if (k.known !== null && k.head === said && k.error === null) return;
+    // Coalesce rapid repeat peer pushes during active write bursts when wire `head.json` is large: the first sync after
+    // idle goes immediately, while back-to-back updates within PEER_LEVEL_MIN_MS wait once and send the latest head together.
+    if (
+      !now &&
+      o.fresh !== true &&
+      k.error === null &&
+      k.known !== null &&
+      k.at !== null &&
+      estimatedPeerHeadBytes(head) >= PEER_LEVEL_COALESCE_BYTES
+    ) {
+      const elapsed = this.#d.fibers.now() - k.at;
+      if (elapsed >= 0 && elapsed < PEER_LEVEL_MIN_MS) {
+        if (!this.#closed) {
+          const keeping = k;
+          keeping.again = this.#d.fibers.after(PEER_LEVEL_MIN_MS - elapsed, () => { // timer: coalesce burst peer syncs
+            keeping.again = null;
+            if (!this.#targets(ws).includes(peer)) return;
+            this.#level(ws, peer, { now: true });
+          });
+        }
+        return;
+      }
+    }
     // (a stand-in's first copy is the whole copy, over the uplink the keepers it stands in for share: one at a time in
     // a workspace, the next begun as it ends)
     const standingIn = !k.whole && this.#standIns(ws).includes(peer);
@@ -1078,7 +1153,7 @@ export class Copies {
       const traces = this.#d.traces?.() ?? null;
       const span = traces?.startRoot() ?? null;
       try {
-        const place = new PeerPlace(peer, this.#ask);
+        const place = this.#peerPlace(peer);
         let { head: syncedHead, done } = await levelNewest(
           head,
           keeping.known,
@@ -1205,7 +1280,7 @@ export class Copies {
       }
       if (keeping.asked && !this.#closed) {
         keeping.asked = false;
-        if (this.#targets(ws).includes(peer)) this.#level(ws, peer, { now: keeping.error === null });
+        if (this.#targets(ws).includes(peer)) this.#level(ws, peer, {});
       }
       if (!keeping.busy && keeping.again === null && !this.#targets(ws).includes(peer)) {
         if (this.#keeping.get(key) === keeping) this.#keeping.delete(key);
@@ -1423,34 +1498,75 @@ export class Copies {
 
   // ── what this station keeps of others ──
 
-  #handOverSoon(): void {
-    if (this.#handing !== null || this.#closed) return;
+  #resetHandBackoffForPeer(ws: string, peer: string, clearWorkspace: boolean): void {
+    const prefix = `${ws}\n`;
+    if (clearWorkspace) {
+      for (const k of [...this.#handBackoff.keys()]) if (k.startsWith(prefix)) this.#handBackoff.delete(k);
+      return;
+    }
+    const here = this.#d.here();
+    const roster = this.#d.roster(ws);
+    if (here === null || roster === null) return;
+    const acceptOthers = this.#backup().acceptOthers;
+    const eligible = acceptOthers
+      ? roster.map((s) => s.id)
+      : roster.filter((s) => s.id !== here && this.#peerAccepts.get(s.id) !== false).map((s) => s.id);
+    for (const k of [...this.#handBackoff.keys()]) {
+      if (!k.startsWith(prefix)) continue;
+      const origin = k.slice(prefix.length);
+      if (keepers(ws, origin, eligible).includes(peer)) this.#handBackoff.delete(k);
+    }
+  }
+
+  #handOverSoon(external = true): void {
+    if (this.#closed) return;
+    if (this.#handing !== null) {
+      if (external) this.#handDirty = true;
+      return;
+    }
     this.#handAgain?.();
     this.#handAgain = null;
     this.#handing = this.#handOver()
-      .then((left) => {
-        this.#handTries = 0;
-        if (left && !this.#closed) this.#retryHand();
+      .then((nextWait) => {
+        this.#handErrTries = 0;
+        this.#handing = null;
+        if (this.#closed) return;
+        if (this.#handDirty) {
+          this.#handDirty = false;
+          this.#handOverSoon(false);
+          return;
+        }
+        if (nextWait !== null) {
+          this.#handAgain = this.#d.fibers.after(nextWait, () => {
+            this.#handAgain = null;
+            this.#handOverSoon(false);
+          }); // timer: next per-origin handover retry or quiet-window expiry
+        }
       }, (e) => {
+        this.#handing = null;
         log.warn("copies", "copies not handed over", { error: (e as Error).message });
-        this.#retryHand();
-      })
-      .finally(() => (this.#handing = null));
-  }
-
-  #retryHand(): void {
-    const wait = Math.min(RETRY_MS * 2 ** this.#handTries, RETRY_MOST_MS);
-    this.#handTries++;
-    this.#handAgain = this.#d.fibers.after(wait, () => this.#handOverSoon()); // timer: a retry after a failure
+        if (this.#closed) return;
+        const wait = Math.min(RETRY_MS * 2 ** this.#handErrTries, RETRY_MOST_MS);
+        this.#handErrTries++;
+        this.#handAgain = this.#d.fibers.after(wait, () => {
+          this.#handAgain = null;
+          this.#handOverSoon(false);
+        }); // timer: a retry after a failure
+      });
   }
 
   /// The copies this station keeps that are not its to keep now (the stations that keep each are worked out again as
   /// stations come and go): handed to those that should keep them, and let go once each of them says it holds as much.
-  /// Whether some are left to hand over (one of those stations not reached).
-  async #handOver(): Promise<boolean> {
+  /// Returns the earliest delay (ms) until any remaining origin is due, or `null` when nothing is left to retry.
+  async #handOver(): Promise<number | null> {
     const here = this.#d.here();
-    if (here === null) return false;
-    let left = false;
+    if (here === null) return null;
+    let minWait: number | null = null;
+    const noteWait = (ms: number) => {
+      const w = Math.max(1, ms);
+      minWait = minWait === null ? w : Math.min(minWait, w);
+    };
+    const seen = new Set<string>();
     for (const { workspace: ws } of this.#d.places().workspaces) {
       const roster = this.#d.roster(ws);
       if (roster === null) continue;
@@ -1467,15 +1583,39 @@ export class Copies {
           ? roster.map((s) => s.id)
           : roster.filter((s) => s.id !== here && this.#peerAccepts.get(s.id) !== false).map((s) => s.id);
         const should = keepers(ws, origin, eligible);
-        if (should.includes(here)) continue;
         const key = `${ws}\n${origin}`;
+        if (should.includes(here)) {
+          this.#handBackoff.delete(key);
+          continue;
+        }
+        seen.add(key);
+        const now = this.#d.fibers.now();
+        const prev = this.#handBackoff.get(key);
+        if (prev !== undefined && now < prev.nextAt) {
+          noteWait(prev.nextAt - now);
+          continue;
+        }
+        const deferQuiet = (waitMs: number) => {
+          const w = Math.max(1, waitMs);
+          this.#handBackoff.set(key, { tries: prev?.tries ?? 0, nextAt: this.#d.fibers.now() + w });
+          noteWait(w);
+        };
+        const deferFail = (reason: string) => {
+          const tries = prev?.tries ?? 0;
+          const wait = Math.min(RETRY_MS * 2 ** tries, RETRY_MOST_MS);
+          this.#handBackoff.set(key, { tries: tries + 1, nextAt: this.#d.fibers.now() + wait });
+          noteWait(wait);
+          if (tries === 0 || tries % 10 === 0) {
+            log.warn("copies", "handover deferred", { ws, origin, reason, tries: tries + 1, nextWaitMs: wait });
+          }
+        };
         if ((this.#activeWrites.get(key) ?? 0) > 0) {
-          left = true;
+          deferQuiet(acceptOthers ? HANDOVER_QUIET_MS : RETRY_MS);
           continue;
         }
         const lastWrite = this.#lastWriteAt.get(key);
-        if (acceptOthers && lastWrite !== undefined && this.#d.fibers.now() - lastWrite < HANDOVER_QUIET_MS) {
-          left = true;
+        if (acceptOthers && lastWrite !== undefined && now - lastWrite < HANDOVER_QUIET_MS) {
+          deferQuiet(HANDOVER_QUIET_MS - (now - lastWrite));
           continue;
         }
         const seqBefore = this.#writeSeq.get(key) ?? 0;
@@ -1483,11 +1623,11 @@ export class Copies {
         try {
           mine = await this.kept.heldStrict(ws, origin);
         } catch {
-          left = true;
+          deferFail("held_strict_error");
           continue;
         }
         if (mine.hasUnverifiedHead === true) {
-          left = true;
+          deferFail("unverified_head");
           continue;
         }
         // (one of them from before copies is asked nothing: the others are handed it as ever, and once they hold it, it
@@ -1495,42 +1635,59 @@ export class Copies {
         // retry, a stand-in asked it every RETRY_MOST_MS forever)
         const waitsOld = should.some((p) => this.#old.has(p));
         let all = should.length > 0;
-        for (const peer of should) {
+        let lastUploadedIdx = -1;
+        for (let i = 0; i < should.length; i++) {
+          const peer = should[i]!;
           if (this.#old.has(peer)) continue;
+          let uploaded = false;
           try {
-            if (!(await handOver(this.kept, new PeerPlace(peer, this.#ask), ws, origin))) all = false;
+            const ok = await handOver(this.kept, this.#peerPlace(peer), ws, origin, {
+              mine,
+              onUploaded: () => { uploaded = true; },
+            });
+            if (uploaded) lastUploadedIdx = i;
+            if (!ok) all = false;
           } catch {
             all = false;
           }
         }
         if (waitsOld) {
-          if (!all) left = true;
+          if (!all) deferFail("waits_old_incomplete");
+          else this.#handBackoff.delete(key);
           continue;
         }
         if (all) {
-          // (each of them holds as much as this one did: asked again just before it goes)
+          // `handOver` already verified `holdsAllLogical` on each peer's latest `held()`. Only re-check earlier peers
+          // if a subsequent peer had to upload (avoiding redundant double `replica.held` RPCs on every steady-state pass).
+          const toRecheck = lastUploadedIdx > 0 ? should.slice(0, lastUploadedIdx) : [];
           const readMine = (hash: string, maxBytes: number) => this.kept.readBounded(ws, origin, null, hash, maxBytes);
-          const still = await Promise.all(
-            should.map(async (p) => {
-              const peerPlace = new PeerPlace(p, this.#ask);
-              try {
-                const h = await peerPlace.held(ws, origin);
-                const readTheirs = async (hash: string, maxBytes: number) => {
+          const still = toRecheck.length === 0
+            ? []
+            : await Promise.all(
+                toRecheck.map(async (p) => {
+                  const peerPlace = this.#peerPlace(p);
                   try {
-                    return await readBytes(await peerPlace.read(ws, origin, null, hash), Math.min(MOST, maxBytes));
+                    const h = await peerPlace.held(ws, origin);
+                    const readTheirs = async (hash: string, maxBytes: number) => {
+                      try {
+                        return await readBytes(await peerPlace.read(ws, origin, null, hash), Math.min(MOST, maxBytes));
+                      } catch {
+                        return null;
+                      }
+                    };
+                    return await holdsAllLogical(mine, h, { readMine, readTheirs });
                   } catch {
-                    return null;
+                    return false;
                   }
-                };
-                return await holdsAllLogical(mine, h, { readMine, readTheirs });
-              } catch {
-                return false;
-              }
-            }),
-          );
+                }),
+              );
           if (still.every((x) => x)) {
             if ((this.#activeWrites.get(key) ?? 0) > 0 || (this.#writeSeq.get(key) ?? 0) !== seqBefore) {
-              left = true;
+              const lw = this.#lastWriteAt.get(key);
+              const q = acceptOthers && lw !== undefined
+                ? Math.max(1, HANDOVER_QUIET_MS - (this.#d.fibers.now() - lw))
+                : (acceptOthers ? HANDOVER_QUIET_MS : RETRY_MS);
+              deferQuiet(q);
               continue;
             }
             const dropping = join(wsDir, `.dropping-${origin}-${randomBytes(4).toString("hex")}`);
@@ -1542,6 +1699,7 @@ export class Copies {
               renamed = true;
               this.kept.forget(ws, origin);
               this.#lastWriteAt.delete(key);
+              this.#handBackoff.delete(key);
             } catch (e) {
               if (!isEnoent(e)) throw e;
             } finally {
@@ -1557,10 +1715,11 @@ export class Copies {
             continue;
           }
         }
-        left = true;
+        deferFail(all ? "recheck_failed" : "peer_incomplete");
       }
     }
-    return left;
+    for (const k of [...this.#handBackoff.keys()]) if (!seen.has(k)) this.#handBackoff.delete(k);
+    return minWait;
   }
 
   // ── backup & restore history ──
@@ -1753,7 +1912,7 @@ export class Copies {
           const said = Array.isArray(answer?.formerly) ? answer.formerly.filter((f: unknown): f is string => typeof f === "string") : [];
           this.#heardFormerly(ws, s.id, said);
           for (const f of said) taken.add(f);
-          for (const o of await new PeerPlace(s.id, this.#ask).origins(ws)) {
+          for (const o of await this.#peerPlace(s.id).origins(ws)) {
             for (const h of o.heads as Head[]) add(h, { key: `station:${s.id}`, item: { station: s.id, name: names.get(s.id) ?? "" } });
           }
         } catch {}
@@ -1797,7 +1956,7 @@ export class Copies {
     await this.settleExport();
     const head = this.#passed?.heads[ws];
     if (head === undefined) throw new Error("no copy of this workspace's chats");
-    const done = await level(new PeerPlace(peer, this.#ask), ws, this.#own(head));
+    const done = await level(this.#peerPlace(peer), ws, this.#own(head));
     if (done.behind) throw new Error("that station keeps more of this station's chats than it has");
     if (done.missing > 0) {
       throw new Error(`retired copy incomplete: ${done.missing} file${done.missing === 1 ? "" : "s"} missing or changed while sending`);
@@ -1860,7 +2019,7 @@ export class Copies {
       held = await place.held(ws, origin);
       stream = async (g, name) => place.stream(ws, origin, g, name);
     } else {
-      const place = new PeerPlace(from.station, this.#ask);
+      const place = this.#peerPlace(from.station);
       held = await place.held(ws, origin);
       stream = (g, name) => place.read(ws, origin, g, name);
     }

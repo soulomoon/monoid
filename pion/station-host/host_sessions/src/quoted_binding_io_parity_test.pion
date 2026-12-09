@@ -1,0 +1,179 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_cloud"
+import "station_jobs"
+import "station_rig"
+import "station_sys"
+
+// WaveQ Batch C parity tests in host_sessions:
+// - station/test/quoted-file.test.ts
+// - station/test/single-binding.test.ts
+// - station/test/services-io-main-thread.test.ts
+
+test "parity(quoted-file): format_incoming_message deduplicates quoted image path, keeps fresh attachment, and handles missing attachment" {
+  let shot_path = "/w/uploads/2026-10-23T01-00-00-shot.png"
+  let shot_att = "[{\"name\":\"shot.png\",\"path\":\"" + shot_path + "\",\"size\":120,\"width\":40,\"height\":30}]"
+  let quote_json = "[{\"author\":\"Claude\",\"role\":\"agent\",\"ts\":\"1.000001\",\"text\":\"shot.png\",\"comment\":\"左上角\",\"file\":\"shot.png\"}]"
+
+  // 1. Quoting an earlier message's image names its path inline and does NOT re-list it under Attached files.
+  let prompt = format_incoming_message("这里的按钮歪了", shot_att, quote_json)
+  let want_prefix = "[Quote] From your own earlier message 1.000001 in this conversation, its file " + shot_path + " (sent with that message, not again):\n> shot.png\nTheir comment on it: 左上角\n\n这里的按钮歪了"
+  debug_assert(prompt.starts_with(want_prefix), "quoted image prompt prefix mismatch: " + prompt)
+  debug_assert(!prompt.contains("Attached files"), "quoted image must not appear in Attached files: " + prompt)
+
+  // 2. Beside a freshly attached file: only the fresh file appears in Attached files.
+  let fresh_path = "/w/uploads/b.mp4"
+  let both_att = "[{\"name\":\"shot.png\",\"path\":\"" + shot_path + "\",\"size\":120,\"width\":40,\"height\":30},{\"name\":\"b.mp4\",\"path\":\"" + fresh_path + "\",\"size\":9}]"
+  let both = format_incoming_message("这里的按钮歪了", both_att, quote_json)
+  debug_assert(both.starts_with(want_prefix), "both prompt keeps quoted prefix")
+  debug_assert(both.ends_with("Attached files:\n- " + fresh_path + " (b.mp4, 9 bytes)"), "only fresh file attached: " + both)
+  debug_assert(!both.contains("shot.png, 120 bytes"), "quoted shot.png not duplicated in Attached files")
+
+  // 3. A quote naming a file the message does not carry says only whose it is.
+  let without = format_incoming_message("这里的按钮歪了", "[]", quote_json)
+  debug_assert(without.starts_with("[Quote] From your own earlier message 1.000001 in this conversation:\n"), "missing attachment omits file path: " + without)
+  debug_assert(!without.contains("sent with that message"), "missing attachment omits dedup note")
+}
+
+test "parity(single-binding): bind_single_in preserves later binding over new session, routes subsequent messages, and recovers after failure" {
+  let dir = wq_tmp_dir("single-bind")
+  let db = mb_c_db()
+  let owner = tar_owner(dir)
+  let cfg = match base_codec::json_parse("{\"connects\":[{\"id\":\"team\",\"kind\":\"slack\",\"mode\":\"single-session\",\"ws\":\"ws1\",\"bind\":{\"runtime\":\"claude\",\"profile\":\"default\"}}]}") {
+    Ok(v) => v
+    Err(_) => panic("cfg json")
+  }
+  // Seed an existing chosen session on claude in ws1, plus a wrong-runtime and wrong-ws session.
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chosen','chat','thread','claude','default','/w','tok-c',1,1,'ws1')", [])
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('wrong-rt','chat','thread','codex','default','/w','tok-r',1,1,'ws1')", [])
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('wrong-ws','chat','thread','claude','default','/w','tok-w',1,1,'ws2')", [])
+
+  let cur_binding = fn() -> String {
+    match db.first("SELECT session_key FROM bindings WHERE connect='team'", []) {
+      Ok(Some(r)) => text_column(r, "session_key")
+      _ => ""
+    }
+  }
+
+  // 1. First bind creates a fresh session; subsequent bind to `chosen` replaces it and stays bound.
+  let fresh = match bind_single_in(db, owner, dir, cfg, "ws1", 1000L, "team", "", "new", "local") {
+    Ok(k) => k
+    Err(e) => panic("first bind_single_in: " + e)
+  }
+  debug_assert(fresh != "chosen" && cur_binding() == fresh, "fresh session created and bound")
+  let selected = match bind_single_in(db, owner, dir, cfg, "ws1", 1001L, "team", "chosen", "", "local") {
+    Ok(k) => k
+    Err(e) => panic("second bind_single_in: " + e)
+  }
+  debug_assert(selected == "chosen" && cur_binding() == "chosen", "later choice stays bound")
+
+  // 2. Failed bindings (unknown session, wrong runtime, wrong workspace) preserve existing binding and allow recovery.
+  debug_assert(bind_single_in(db, owner, dir, cfg, "ws1", 1002L, "team", "missing", "", "local").is_err(), "unknown session rejected")
+  debug_assert(bind_single_in(db, owner, dir, cfg, "ws1", 1003L, "team", "wrong-rt", "", "local").is_err(), "wrong runtime rejected")
+  debug_assert(bind_single_in(db, owner, dir, cfg, "ws1", 1004L, "team", "wrong-ws", "", "local").is_err(), "wrong workspace rejected")
+  debug_assert(cur_binding() == "chosen", "failed bindings did not clobber chosen binding")
+
+  // 3. Recovery: a new session can still be created and bound after failures.
+  let after_fail = match bind_single_in(db, owner, dir, cfg, "ws1", 1005L, "team", "", "after failure", "local") {
+    Ok(k) => k
+    Err(e) => panic("after failure bind_single_in: " + e)
+  }
+  debug_assert(after_fail != "chosen" && after_fail != fresh && cur_binding() == after_fail, "queue accepts fresh session after failure")
+  db.close()
+  wq_rm(dir)
+}
+
+test "parity(services-io-main-thread): persisted Feishu threads, Comma chunked file reads, person-chains 0600 & unwritable rejection, log tail, and rig 4MB rotation" {
+  let dir = wq_tmp_dir("services-io")
+
+  // 1. Feishu threads persisted write & reread.
+  debug_assert(host_connects::feishu_threads_begin(dir, "f", "oc_1", "om_1").is_ok(), "feishu begin")
+  debug_assert(host_connects::feishu_threads_heard_topic(dir, "f", "omt_1", "om_2").is_ok(), "feishu heard_topic")
+  debug_assert(host_connects::feishu_threads_current(dir, "f", "oc_1") == Some("om_1"), "feishu current reread")
+  debug_assert(host_connects::feishu_threads_topic_root(dir, "f", "omt_1") == Some("om_2"), "feishu topic reread")
+
+  // 2. Chunked offset/size file read (1000 bytes at offset 400 -> 600 bytes) and missing file error.
+  let posted = dir + "/posted.bin"
+  let buf = Bytes::new(1000)
+  for i in 0..<1000 { buf[i] = 7.to_byte() }
+  debug_assert(station_sys::write_file_atomic(posted, buf), "write posted.bin")
+  match station_sys::file_open_ro(posted) {
+    Ok(ro) => {
+      debug_assert(ro.size == 1000L, "posted.bin size=1000")
+      match ro.pread(400L, 1024L) {
+        Ok(part) => debug_assert(part.length() == 600 && part[0] == 7.to_byte(), "chunked read offset=400 len=600")
+        Err(e) => panic("pread failed: " + e.to_string())
+      }
+      let _ = ro.close()
+    }
+    Err(e) => panic("file_open_ro failed: " + e.to_string())
+  }
+  debug_assert(station_sys::file_open_ro(dir + "/gone").is_err(), "missing file returns error")
+
+  // 3. Persisted person-chains.json: 0600 permissions on write, reread parity, and directory-at-path write rejection.
+  let mesh_dir = dir + "/mesh"
+  debug_assert(station_sys::mkdir_p(mesh_dir), "mkdir mesh")
+  let pc_path = station_cloud::person_chains_path(dir)
+  let pc_doc = "{\"chains\":{\"g1\":[{\"v\":1,\"seq\":0}]}}"
+  debug_assert(station_sys::write_file_atomic(pc_path, pc_doc.to_bytes(), mode=384), "write person-chains 0600")
+  match station_sys::lstat_raw(pc_path) {
+    Some(raw_st) => {
+      let parts = raw_st.split("|")
+      let mode = if parts.length() > 6 { base_codec::parse_int64_str(parts[6]).unwrap_or(0L).to_int() } else { 0 }
+      debug_assert((mode & 511) == 384, "person-chains.json mode is 0600: " + raw_st)
+    }
+    None => panic("person-chains.json missing")
+  }
+  let bad_dir = dir + "/unwritable/mesh/person-chains.json"
+  debug_assert(station_sys::mkdir_p(bad_dir), "mkdir directory at file path")
+  debug_assert(!station_sys::write_file_atomic(bad_dir, pc_doc.to_bytes(), mode=384), "write onto directory fails cleanly")
+
+  // 4. Rig CommandLog append, 4 MB rotation to commands.log.1, and reread of newest entries.
+  let rig_dir = dir + "/rig"
+  debug_assert(station_sys::mkdir_p(rig_dir), "mkdir rig")
+  let log_path = rig_dir + "/commands.log"
+  let backend = station_rig::LogBackend::{
+    stat_size: fn(p : String) -> Int64 {
+      match station_sys::lstat_raw(p) {
+        Some(raw_st) => {
+          let parts = raw_st.split("|")
+          if parts.length() > 1 { base_codec::parse_int64_str(parts[1]).unwrap_or(-1L) } else { -1L }
+        }
+        None => -1L
+      }
+    },
+    ensure_dir: fn(_p : String) -> Bool { station_sys::mkdir_p(rig_dir) },
+    rename: fn(a : String, b : String) -> Bool { station_sys::rename(a, b) },
+    append: fn(p : String, b : Bytes) -> Bool {
+      let prev = match station_sys::read_file_strict(p) { Ok(pb) => pb.to_string(); Err(_) => "" }
+      station_sys::write_file_atomic(p, (prev + b.to_string()).to_bytes())
+    },
+    read_tail: fn(p : String, max_bytes : Int64) -> Option[(Bytes, Int64)] {
+      match station_sys::file_open_ro(p) {
+        Ok(ro) => {
+          let start = if ro.size > max_bytes { ro.size - max_bytes } else { 0L }
+          let res = match ro.pread(start, ro.size - start) { Ok(b) => Some((b, start)); Err(_) => None }
+          let _ = ro.close()
+          res
+        }
+        Err(_) => None
+      }
+    },
+  }
+  let cmd_log = station_rig::CommandLog::new(log_path, backend)
+  cmd_log.add(station_rig::Command::{ at: 1L, station: "s", session: "c", key: "a", name: "n", command: "make", kind: station_rig::CommandKind::Task, workspace: None })
+  // Push file past 4 MiB so next add rotates commands.log -> commands.log.1.
+  debug_assert(station_sys::write_file_atomic(log_path, "seed\n".to_bytes()), "init commands.log")
+  debug_assert(station_sys::truncate_in_place(log_path, 4194306L), "seed >4MB commands.log")
+  cmd_log.add(station_rig::Command::{ at: 2L, station: "s", session: "c", key: "b", name: "n", command: "make", kind: station_rig::CommandKind::Task, workspace: None })
+  cmd_log.add(station_rig::Command::{ at: 3L, station: "s", session: "c", key: "c", name: "n", command: "make", kind: station_rig::CommandKind::Task, workspace: None })
+  let last = cmd_log.last(5, None, true)
+  debug_assert(last.length() == 2 && last[0].key == "c" && last[1].key == "b", "rotated CommandLog reads newest keys [c, b]")
+  debug_assert(station_sys::lstat_raw(log_path + ".1").is_some(), "commands.log.1 rotated file exists")
+
+  wq_rm(dir)
+}

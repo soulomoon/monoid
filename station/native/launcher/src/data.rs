@@ -192,6 +192,15 @@ fn rig_self_valid(raw: Option<&Value>) -> bool {
     owner_ok && person_ok
 }
 
+/// Whether this machine is in a workspace (cloud.json names one, not removed from it): a station's mesh runs only
+/// then (station/src/mesh/mesh.ts waits for `cloud.state.state`), so off it before is no fault (lifecycle.rs
+/// `watch_mesh`).
+pub fn is_enrolled(data: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(data.join("mesh").join("cloud.json")) else { return false };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    obj.get("workspace").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) && !obj.contains_key("removed_at")
+}
+
 /// Whether this machine is rig-only now (enrolled in at least one workspace, `removed_at` key absent,
 /// home workspace has a valid `RigSelf`, and every valid entry in `joined` has a valid `RigSelf`).
 /// Matches `station/src/cloud/state.ts` (`readState`/`rigSelfOf`/`joinedOf`) + `station/src/cli.ts` `isRig` 1:1.

@@ -1,0 +1,453 @@
+import "base_codec"
+import "crypto"
+import "host_shim"
+import "mesh_door"
+import "mesh_wire"
+import "station_common"
+
+// Devices enter transport scopes only on their existing authenticated member connection
+// (station/src/mesh/leaf.ts `LeafAttachments`, serve.ts `/admin/api/mesh/leaf{,/events}`).
+// The native front owns each attachment across station handovers.
+
+let LEAF_BODY_MAX : Int = 16384
+
+struct LeafScopeSnapshot {
+  sid : String
+  peers : Array[base_codec::Json]
+  relay_urls : Array[String]
+  global_relays : base_codec::Json
+  stations : Array[String]
+  ready : Bool
+}
+
+struct LeafMember {
+  workspace : String
+  expires : Int64
+}
+
+struct LeafStream {
+  conn : Int64
+  workspace : String
+}
+
+struct PendingLeafAttach {
+  conn : Int64
+  sid : Int64
+  workspace : String
+  target : String
+  member_expires : Int64
+  scope_id : String
+  policy_key : String
+  config_json : base_codec::Json
+}
+
+struct LeafLease {
+  scope_id : String
+  attachment_id : base_codec::Json
+}
+
+struct MemberLeaves {
+  mut available : Bool
+  scopes : Map[String, LeafScopeSnapshot]
+  members : Map[Int64, LeafMember]
+  streams : Map[Int64, LeafStream]
+  attaching : Map[Int64, PendingLeafAttach]
+  leases : Map[Int64, Array[LeafLease]]
+}
+
+fn MemberLeaves::new() -> MemberLeaves {
+  MemberLeaves::{
+    available: false,
+    scopes: Map::new(),
+    members: Map::new(),
+    streams: Map::new(),
+    attaching: Map::new(),
+    leases: Map::new(),
+  }
+}
+
+// Leaf transport is advertised and served only when both the mesh directory and native endpoint are available
+// (matching Node `mesh.ts:275`: `meshDirectory && endpoint.meshAttachLeaf`).
+fn Plane::leaf_available(self : Plane) -> Bool {
+  self.members.leaves.available && self.net.endpoint >= 0L
+}
+
+fn Plane::leaf_set_available(self : Plane, available : Bool) -> Unit {
+  self.members.leaves.available = available
+}
+
+fn leaf_scope_json(snap : LeafScopeSnapshot) -> base_codec::Json {
+  let relays : Array[base_codec::Json] = []
+  for u in snap.relay_urls { relays.push(base_codec::json_str(u)) }
+  let stations : Array[base_codec::Json] = []
+  for s in snap.stations { stations.push(base_codec::json_str(s)) }
+  base_codec::json_obj([
+    ("scope", base_codec::json_str(snap.sid)),
+    ("transit", base_codec::json_bool(false)),
+    ("peers", base_codec::json_arr(snap.peers)),
+    ("relayUrls", base_codec::json_arr(relays)),
+    ("globalRelays", snap.global_relays),
+    ("stations", base_codec::json_arr(stations)),
+  ])
+}
+
+fn leaf_policy_key(snap : LeafScopeSnapshot) -> String {
+  let relays : Array[base_codec::Json] = []
+  for u in snap.relay_urls { relays.push(base_codec::json_str(u)) }
+  base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_str(snap.sid),
+    base_codec::json_arr(relays),
+    snap.global_relays,
+  ]))
+}
+
+fn leaf_binding_endpoint_hex(descriptor : base_codec::Json) -> Option[String] {
+  let binding = base_codec::json_get(descriptor, "binding")?
+  let ep = byte_array(base_codec::json_get(binding, "endpoint"), 32)?
+  Some(crypto::bytes_to_hex(ep))
+}
+
+fn leaf_filter_peers(records : Array[base_codec::Json], self_id : String, ready : Bool) -> Array[base_codec::Json] {
+  if !ready { return [] }
+  let mut has_self = false
+  for p in records {
+    if leaf_binding_endpoint_hex(p) == Some(self_id) {
+      has_self = true
+      break
+    }
+  }
+  if has_self { records } else { [] }
+}
+
+fn leaf_issuer_matches(peers : Array[base_codec::Json], self_id : String, attachment : base_codec::Json) -> Bool {
+  let att_issuer = match base_codec::json_get(attachment, "issuer") { Some(v) if v is Obj(_) => v; _ => return false }
+  let mut found : Option[base_codec::Json] = None
+  for p in peers {
+    if leaf_binding_endpoint_hex(p) == Some(self_id) {
+      found = base_codec::json_get(p, "binding")
+      break
+    }
+  }
+  let issuer = match found { Some(v) if v is Obj(_) => v; _ => return false }
+  let same_gen = match (base_codec::json_get(issuer, "generation"), base_codec::json_get(att_issuer, "generation")) {
+    (Some(a), Some(b)) => base_codec::json_stringify(a) == base_codec::json_stringify(b)
+    _ => false
+  }
+  if !same_gen { return false }
+  let left = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_get(issuer, "policy").unwrap_or(base_codec::json_null()),
+    base_codec::json_get(issuer, "neighbor").unwrap_or(base_codec::json_null()),
+  ]))
+  let right = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_get(att_issuer, "policy").unwrap_or(base_codec::json_null()),
+    base_codec::json_get(att_issuer, "neighbor").unwrap_or(base_codec::json_null()),
+  ]))
+  left == right
+}
+
+fn leaf_parse_snapshot(raw : String) -> Option[LeafScopeSnapshot] {
+  let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return None }
+  let sid = station_common::json_str_field(j, "scope").unwrap_or("")
+  if sid == "" { return None }
+  let peers = match base_codec::json_get(j, "peers") { Some(Arr(xs)) => xs; _ => [] }
+  let relay_urls : Array[String] = []
+  match base_codec::json_get(j, "relayUrls") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(s) => relay_urls.push(s); _ => () } } }
+    _ => ()
+  }
+  let global_relays = base_codec::json_get(j, "globalRelays").unwrap_or(base_codec::json_arr([]))
+  let stations : Array[String] = []
+  match base_codec::json_get(j, "stations") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(s) => stations.push(s); _ => () } } }
+    _ => ()
+  }
+  let ready = match base_codec::json_get(j, "ready") { Some(Bool(b)) => b; _ => false }
+  Some(LeafScopeSnapshot::{ sid, peers, relay_urls, global_relays, stations, ready })
+}
+
+fn Plane::leaf_view(self : Plane, workspace : String, secs : Int64) -> Result[LeafScopeSnapshot, String] {
+  let store = self.client.store
+  let st = match store.state { Some(s) => s; None => return Err("leaf workspace removed") }
+  let membership = match store.membership(workspace, secs.to_double()) { Some(m) => m; None => return Err("leaf workspace removed") }
+  let sid = workspace_scope(st.origin, workspace)
+  match self.members.leaves.scopes.get(workspace) {
+    Some(snap) if snap.sid == sid => {
+      let peers = leaf_filter_peers(snap.peers, self.client.key.id, snap.ready)
+      Ok(LeafScopeSnapshot::{ ..snap, peers })
+    }
+    _ => {
+      let ways = self.effective_ways(secs)
+      let stations = [self.client.key.id]
+      for p in membership.peers {
+        let id = station_common::json_str_field(p, "id").unwrap_or("")
+        if id != "" && !stations.contains(id) { stations.push(id) }
+      }
+      let globals = st.mesh_relays.unwrap_or(base_codec::json_arr([]))
+      Ok(LeafScopeSnapshot::{
+        sid: sid,
+        peers: [],
+        relay_urls: ways.workspace_relays(workspace),
+        global_relays: globals,
+        stations,
+        ready: false,
+      })
+    }
+  }
+}
+
+fn Plane::leaf_event_line(self : Plane, conn : Int64, workspace : String, secs : Int64) -> Result[String, String] {
+  let snap = self.leaf_view(workspace, secs)?
+  let fields = match leaf_scope_json(snap) { Obj(fs) => fs; _ => [] }
+  let exp_ms = match self.members.leaves.members.get(conn) { Some(m) => m.expires * 1000L; None => 0L }
+  fields.push(("credentialExpiresUnixMs", base_codec::json_int64(exp_ms)))
+  Ok(base_codec::json_stringify(base_codec::json_obj(fields)) + "\n")
+}
+
+// The device's control stream sends its credential again on every ping (5 s): the same one changes nothing,
+// so its view is not written again; a renewal or another workspace is (leaf.ts `authenticated`).
+fn Plane::leaf_authenticated(self : Plane, conn : Int64, workspace : String, expires : Int64, secs : Int64) -> Unit {
+  match self.members.leaves.members.get(conn) {
+    Some(cur) if cur.workspace == workspace && cur.expires == expires => return
+    _ => ()
+  }
+  self.members.leaves.members.set(conn, LeafMember::{ workspace, expires })
+  for token in self.members.leaves.streams.keys() {
+    let ls = match self.members.leaves.streams.get(token) { Some(v) => v; None => continue }
+    if ls.conn != conn { continue }
+    match self.leaf_event_line(conn, ls.workspace, secs) {
+      Ok(line) => self.stream_more(token, line, false)
+      Err(_) => self.stream_more(token, "", true)
+    }
+  }
+}
+
+fn Plane::leaf_scope_update(self : Plane, workspace : String, raw : Option[String], secs : Int64) -> Unit {
+  match raw {
+    Some(text) => match leaf_parse_snapshot(text) {
+      Some(snap) => {
+        self.members.leaves.available = true
+        self.members.leaves.scopes.set(workspace, snap)
+      }
+      None => ()
+    }
+    None => { let _ = self.members.leaves.scopes.remove(workspace) }
+  }
+  for token in self.members.leaves.streams.keys() {
+    let ls = match self.members.leaves.streams.get(token) { Some(v) => v; None => continue }
+    if ls.workspace != workspace { continue }
+    match self.leaf_event_line(ls.conn, ls.workspace, secs) {
+      Ok(line) => self.stream_more(token, line, false)
+      Err(_) => self.stream_more(token, "", true)
+    }
+  }
+}
+
+fn Plane::leaf_stream_gone(self : Plane, token : Int64) -> Unit {
+  let _ = self.members.leaves.streams.remove(token)
+}
+
+fn Plane::leaf_detach_one(self : Plane, scope_id : String, attachment_id : base_codec::Json) -> Unit {
+  if self.net.endpoint < 0L { return }
+  let args = base_codec::json_obj([
+    ("id", base_codec::json_int64(self.net.endpoint)),
+    ("scope", base_codec::json_str(scope_id)),
+    ("attachmentId", attachment_id),
+  ])
+  let _ = self.issue(mesh_door::ShellEnvelope::{ op: "iroh.meshDetachLeaf", args, bytes: None })
+}
+
+fn Plane::leaf_conn_closed(self : Plane, conn : Int64) -> Unit {
+  let _ = self.members.leaves.members.remove(conn)
+  for token in self.members.leaves.streams.keys() {
+    match self.members.leaves.streams.get(token) {
+      Some(ls) if ls.conn == conn => { let _ = self.members.leaves.streams.remove(token) }
+      _ => ()
+    }
+  }
+  match self.members.leaves.leases.get(conn) {
+    Some(ls) => {
+      let _ = self.members.leaves.leases.remove(conn)
+      for lease in ls { self.leaf_detach_one(lease.scope_id, lease.attachment_id) }
+    }
+    None => ()
+  }
+}
+
+fn Plane::leaf_events_open(self : Plane, door : Door, sid : Int64, viewer : Viewer, secs : Int64) -> Unit {
+  if !self.leaf_available() {
+    self.member_reply(door, sid, 404, "application/json", "{\"error\":\"no leaf transport\"}")
+    return
+  }
+  let first = match self.leaf_event_line(door.conn, viewer.workspace, secs) {
+    Ok(line) => line
+    Err(e) => {
+      self.member_reply(door, sid, 403, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+      return
+    }
+  }
+  self.serial -= 1L
+  let token = self.serial
+  let head = mesh_wire::encode_line(base_codec::json_obj([
+    ("status", base_codec::json_int(200)),
+    ("headers", base_codec::json_obj([("content-type", base_codec::json_str("application/x-ndjson"))])),
+  ]))
+  self.members.streams.set(token, MemberStream::{
+    conn: door.conn, sid: sid, key: viewer_key(viewer),
+    queue: [], queued: 0, writing: false, ending: false, want: false,
+    zstd_opening: false, zstd_id: -1L, zstd_pushing: false, zstd_finished: false,
+    zstd_head: None, raw_queue: [], raw_queued: 0,
+  })
+  self.members.leaves.streams.set(token, LeafStream::{ conn: door.conn, workspace: viewer.workspace })
+  self.stream_push(token, station_common::bytes_concat_all([head, first.to_bytes()]), false)
+}
+
+fn Plane::leaf_route(self : Plane, door : Door, sid : Int64, viewer : Viewer, method : String, body : Bytes, secs : Int64) -> Unit {
+  if !self.leaf_available() {
+    self.member_reply(door, sid, 404, "application/json", "{\"error\":\"no leaf transport\"}")
+    return
+  }
+  if method == "GET" {
+    match self.leaf_view(viewer.workspace, secs) {
+      Ok(snap) => self.member_reply(door, sid, 200, "application/json", base_codec::json_stringify(leaf_scope_json(snap)))
+      Err(e) => self.member_reply(door, sid, 403, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    }
+    return
+  }
+  if method != "POST" || body.length() > LEAF_BODY_MAX {
+    self.member_reply(door, sid, 400, "application/json", "{\"error\":\"invalid leaf attachment request\"}")
+    return
+  }
+  let input = match base_codec::json_parse(body.to_string()) {
+    Ok(v) => v
+    Err(_) => {
+      self.member_reply(door, sid, 403, "application/json", "{\"error\":\"invalid leaf attachment request\"}")
+      return
+    }
+  }
+  let target = match base_codec::json_get(input, "target") {
+    Some(Str(t)) => t
+    _ => {
+      self.member_reply(door, sid, 400, "application/json", "{\"error\":\"missing leaf target\"}")
+      return
+    }
+  }
+  let raw_desc = base_codec::json_get(input, "descriptor").unwrap_or(base_codec::json_null())
+  let member = match self.members.leaves.members.get(door.conn) {
+    Some(m) if m.workspace == viewer.workspace => m
+    _ => {
+      self.member_reply(door, sid, 403, "application/json", "{\"error\":\"leaf member connection ended\"}")
+      return
+    }
+  }
+  let membership = match self.client.store.membership(viewer.workspace, secs.to_double()) {
+    Some(m) => m
+    None => {
+      self.member_reply(door, sid, 403, "application/json", "{\"error\":\"leaf member connection ended\"}")
+      return
+    }
+  }
+  if !leaf_target_in_membership(self.client.key.id, membership, target) {
+    self.member_reply(door, sid, 403, "application/json", "{\"error\":\"leaf target is not a workspace station\"}")
+    return
+  }
+  let config = match self.leaf_view(viewer.workspace, secs) {
+    Ok(c) => c
+    Err(e) => {
+      self.member_reply(door, sid, 403, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+      return
+    }
+  }
+  match descriptor_of(raw_desc, config.sid, door.device) {
+    Ok((_, true)) => {
+      self.member_reply(door, sid, 403, "application/json", "{\"error\":\"a device cannot provide transit\"}")
+      return
+    }
+    Ok((_, false)) => ()
+    Err(e) => {
+      self.member_reply(door, sid, 403, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+      return
+    }
+  }
+  if self.net.endpoint < 0L {
+    self.member_reply(door, sid, 403, "application/json", "{\"error\":\"native leaf transport is unavailable\"}")
+    return
+  }
+  let args = base_codec::json_obj([
+    ("id", base_codec::json_int64(self.net.endpoint)),
+    ("connection", base_codec::json_int64(door.conn)),
+    ("scope", base_codec::json_str(config.sid)),
+    ("descriptor", raw_desc),
+    ("target", base_codec::json_str(target)),
+    ("expiresUnixMs", base_codec::json_int64(member.expires * 1000L)),
+  ])
+  let serial = self.issue(mesh_door::ShellEnvelope::{ op: "iroh.meshAttachLeaf", args, bytes: None })
+  self.members.leaves.attaching.set(serial, PendingLeafAttach::{
+    conn: door.conn,
+    sid,
+    workspace: viewer.workspace,
+    target,
+    member_expires: member.expires,
+    scope_id: config.sid,
+    policy_key: leaf_policy_key(config),
+    config_json: leaf_scope_json(config),
+  })
+}
+
+fn leaf_target_in_membership(self_id : String, membership : station_cloud::Membership, target : String) -> Bool {
+  if target == self_id { return true }
+  for p in membership.peers {
+    if station_common::json_str_field(p, "id") == Some(target) { return true }
+  }
+  false
+}
+
+fn Plane::leaf_attach_completed(self : Plane, d : host_shim::ShellDone, secs : Int64) -> Bool {
+  let pending = match self.members.leaves.attaching.get(d.id) { Some(p) => p; None => return false }
+  let _ = self.members.leaves.attaching.remove(d.id)
+  if d.error != "" {
+    match self.members.doors.get(pending.conn) {
+      Some(door) => self.member_reply(door, pending.sid, 403, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(d.error))])))
+      None => ()
+    }
+    return true
+  }
+  let attachment = decoded(d.json)
+  let attachment_id = base_codec::json_get(attachment, "id").unwrap_or(base_codec::json_null())
+  // Admission can be revoked while native configuration is awaited; recheck before handing out the lease (leaf.ts:67-86).
+  let door_opt = self.members.doors.get(pending.conn)
+  let same_member = match self.members.leaves.members.get(pending.conn) {
+    Some(m) => m.workspace == pending.workspace && m.expires >= pending.member_expires
+    None => false
+  }
+  let latest_ok = match self.client.store.membership(pending.workspace, secs.to_double()) {
+    Some(m) => leaf_target_in_membership(self.client.key.id, m, pending.target)
+    None => false
+  }
+  let (same_policy, same_issuer) = match self.leaf_view(pending.workspace, secs) {
+    Ok(cur) => (leaf_policy_key(cur) == pending.policy_key, leaf_issuer_matches(cur.peers, self.client.key.id, attachment))
+    Err(_) => (false, false)
+  }
+  let admitted = door_opt.is_some() && same_member && latest_ok && same_policy && same_issuer
+  if !admitted {
+    self.leaf_detach_one(pending.scope_id, attachment_id)
+    match door_opt {
+      Some(door) => self.member_reply(door, pending.sid, 403, "application/json", "{\"error\":\"leaf admission changed\"}")
+      None => ()
+    }
+    return true
+  }
+  let leases = self.members.leaves.leases.get(pending.conn).unwrap_or([])
+  leases.push(LeafLease::{ scope_id: pending.scope_id, attachment_id })
+  self.members.leaves.leases.set(pending.conn, leases)
+  match door_opt {
+    Some(door) => {
+      let reply = base_codec::json_obj([
+        ("attachment", attachment),
+        ("config", pending.config_json),
+      ])
+      self.member_reply(door, pending.sid, 200, "application/json", base_codec::json_stringify(reply))
+    }
+    None => ()
+  }
+  true
+}

@@ -31,11 +31,13 @@ int upkeep_write_private(const char *path, const char *bytes, int length) {
     wchar_t *wpath = sf_to_wide(path);
     if (!wpath) return 0;
     size_t n = strlen(path);
-    char *tmp = (char *)malloc(n + 40);
+    char *tmp = (char *)malloc(n + 48);
     if (!tmp) { free(wpath); return 0; }
     DWORD pid = GetCurrentProcessId();
+    static volatile LONG64 sf_win_tmp_seq = 0;
     for (int tries = 0; tries < 16; ++tries) {
-        snprintf(tmp, n + 40, "%s.%lu.%d.tmp", path, (unsigned long)pid, tries);
+        unsigned long long seq = (unsigned long long)InterlockedIncrement64(&sf_win_tmp_seq);
+        snprintf(tmp, n + 48, "%s.%lu.%llu.tmp", path, (unsigned long)pid, seq);
         wchar_t *wtmp = sf_to_wide(tmp);
         if (!wtmp) break;
         HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -90,6 +92,27 @@ int upkeep_remove_file(const char *path) {
 static SRWLOCK upkeep_config_mutex = SRWLOCK_INIT;
 void upkeep_config_lock(void) { AcquireSRWLockExclusive(&upkeep_config_mutex); }
 void upkeep_config_unlock(void) { ReleaseSRWLockExclusive(&upkeep_config_mutex); }
+
+// Writes bytes to stderr: returns 0 on success, 1 on closed-stream error, 2 on transient error.
+int upkeep_write_stderr(const char *bytes, int length) {
+    if (!bytes || length <= 0) return 0;
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h == NULL || h == INVALID_HANDLE_VALUE) return 1;
+    int off = 0;
+    while (off < length) {
+        DWORD wrote = 0;
+        if (!WriteFile(h, bytes + off, (DWORD)(length - off), &wrote, NULL)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA || err == ERROR_INVALID_HANDLE || err == ERROR_BAD_PIPE) {
+                return 1;
+            }
+            return 2;
+        }
+        if (wrote == 0) return 1;
+        off += (int)wrote;
+    }
+    return 0;
+}
 #else
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -112,10 +135,12 @@ void upkeep_config_unlock(void) { ReleaseSRWLockExclusive(&upkeep_config_mutex);
 int upkeep_write_private(const char *path, const char *bytes, int length) {
     if (!path || !bytes || length < 0) return 0;
     size_t n = strlen(path);
-    char *tmp = malloc(n + 32);
+    char *tmp = malloc(n + 48);
     if (!tmp) return 0;
+    static unsigned long long sf_posix_tmp_seq = 0;
     for (int tries = 0; tries < 16; ++tries) {
-        snprintf(tmp, n + 32, "%s.%d.%d.tmp", path, (int)getpid(), tries);
+        unsigned long long seq = __atomic_add_fetch(&sf_posix_tmp_seq, 1ULL, __ATOMIC_RELAXED);
+        snprintf(tmp, n + 48, "%s.%d.%llu.tmp", path, (int)getpid(), seq);
         int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) { if (errno == EEXIST) continue; break; }
         int ok = 1;
@@ -153,4 +178,21 @@ int upkeep_remove_file(const char *path) {
 static pthread_mutex_t upkeep_config_mutex = PTHREAD_MUTEX_INITIALIZER;
 void upkeep_config_lock(void) { pthread_mutex_lock(&upkeep_config_mutex); }
 void upkeep_config_unlock(void) { pthread_mutex_unlock(&upkeep_config_mutex); }
+
+// Writes bytes to stderr (fd 2): returns 0 on success, 1 on closed-stream error (EIO/EPIPE/EBADF), 2 on transient error.
+int upkeep_write_stderr(const char *bytes, int length) {
+    if (!bytes || length <= 0) return 0;
+    int off = 0;
+    while (off < length) {
+        ssize_t n = write(2, bytes + off, (size_t)(length - off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EIO || errno == EPIPE || errno == EBADF) return 1;
+            return 2;
+        }
+        if (n == 0) return 1;
+        off += (int)n;
+    }
+    return 0;
+}
 #endif

@@ -1,0 +1,344 @@
+// An agent's asks to install (`asks.pion`, `asks_store.pion`) against a real database: the whole way from the tool to
+// the registry on disk, an approval asked again, and every refusal. The clock is each call's `now_ms`: nothing sleeps.
+
+import "base_codec"
+import "crypto"
+import "plugin_registry" as reg
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+let T0 : Int64 = 1700000000000L
+
+/// A station's database at `data` with chats `s1`..`s<n>` of workspace `WS`, each with a thread.
+fn asks_data(tag : String, sessions : Int) -> (String, sql_db::Db) {
+  let d = temp_data(tag)
+  let db = match sql_db::Db::create(d + "/stillfail.db", wait_ms=2000) {
+    Ok(db) => db
+    Err(e) => panic(e.message)
+  }
+  let made = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.exec(station_store::core_schema_ddl())?
+    for i in 1..<(sessions + 1) {
+      let key = base_codec::json_str("s" + i.to_string())
+      let _ = t.run("INSERT INTO sessions (key, connect, scope, title, ws, workspace, runtime, profile, token, created_by, created_at, last_active_at) VALUES (?1, 'chat', 'chat', 'Build', ?2, '/tmp', 'claude', 'default', ?1, 'lin@example.com', 1000, 1000)", [key, base_codec::json_str(WS)])?
+      let _ = t.run("INSERT INTO threads (id, surface, channel, thread_ts, home, created_at) VALUES (?2, 'chat', 'CHAT', ?3, ?1, 1000)", [key, base_codec::json_int(i), base_codec::json_str(i.to_string() + ".0")])?
+      let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?2, ?1, 'chat', 1000)", [key, base_codec::json_int(i)])?
+    }
+    Ok(())
+  })
+  match made {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  db.close()
+  let asks = must(asks_db(d), "asks db")
+  must(ensure_asks_schema(asks), "the asks' table, as the sessions actor makes it")
+  (d, asks)
+}
+
+fn ask_rows(db : sql_db::Db, sql : String) -> Int {
+  match db.first(sql, []) {
+    Ok(Some(row)) => int_of(row, "n").to_int()
+    _ => panic("count: " + sql)
+  }
+}
+
+fn status(db : sql_db::Db, id : String) -> String {
+  match load_ask(db, WS, id) {
+    Ok(Some(a)) => a.status
+    _ => "none"
+  }
+}
+
+fn asked(r : (String, OpenedAsk)) -> String {
+  let text = r.0
+  match base_codec::json_parse(text) {
+    Ok(j) =>
+    match base_codec::json_get(j, "request") {
+      Some(base_codec::Json::Str(id)) => id
+      _ => panic("no request in " + text)
+    }
+    Err(_) => panic(text)
+  }
+}
+
+fn staged(d : String, id : String) -> Bool {
+  station_sys::lstat_raw(asks_dir(d, WS) + "/" + id).is_some()
+}
+
+fn said_of[T](r : Result[T, AskRefusal]) -> String {
+  match r {
+    Ok(_) => "200"
+    Err(x) => x.status.to_string() + " " + x.code
+  }
+}
+
+/// The module of `key` read as a device reads it: piece by piece, checking each piece's length and the total said.
+fn pulled(db : sql_db::Db, d : String, by_ask : Bool, key : String, policy : reg::SafeModePolicy, now : Int64) -> Bytes {
+  let cache = BlobCache::new()
+  let parts : Array[Bytes] = []
+  let mut total = 1
+  let mut got = 0
+  while got < total {
+    let (piece, size) = match module_piece(Some(db), d, WS, by_ask, key, got, policy, cache, now) {
+      Ok(p) => p
+      Err(x) => panic("piece at " + got.to_string() + ": " + x.why)
+    }
+    total = size
+    ck(piece.length() == reg::MAX_CHUNK || got + piece.length() == total, "a piece is MAX_CHUNK but the last")
+    parts.push(piece)
+    got = got + piece.length()
+  }
+  ck(parts.length() <= reg::MAX_PIECES, "MAX_PIECES at most")
+  let out = Bytes::new(total)
+  let mut at = 0
+  for p in parts {
+    for i in 0..<p.length() {
+      out[at + i] = p[i]
+    }
+    at = at + p.length()
+  }
+  out
+}
+
+fn same(a : Bytes, b : Bytes) -> Bool {
+  a.length() == b.length() && crypto::sha256_hex(a) == crypto::sha256_hex(b)
+}
+
+/// `cards` cards closed, each by `viewer`, and no card's entry rewritten: none says a state (its outcome is an edit's).
+fn cards_closed(db : sql_db::Db, cards : Int, viewer : String) -> Bool {
+  ask_rows(db, "SELECT COUNT(*) AS n FROM closed_cards c JOIN plugin_asks p ON p.card_thread = c.thread AND p.card_n = c.n WHERE c.viewer = '" + viewer + "'") == cards &&
+  ask_rows(db, "SELECT COUNT(*) AS n FROM entries WHERE card IS NOT NULL AND json_extract(card, '$.plugin.status') IS NOT NULL") == 0
+}
+
+fn installed[T](r : Result[AskInstalled, AskRefusal]) -> AskInstalled {
+  match r {
+    Ok(x) => x
+    Err(x) => panic(x.status.to_string() + " " + x.why)
+  }
+}
+
+test "asks: plugin_install to the registry on disk: listed, its manifest and module read byte for byte, installed by its ask, approved once, nothing left staged" {
+  let (d, db) = asks_data("aa", 1)
+  let w = plugin_module("vn", 600000)
+  let m = vn_manifest(crypto::sha256_hex(w), "0.1.0")
+  let id = asked(must(ask_install(db, d, WS, "s1", m, w, "route Vietnamese chats", T0), "asked"))
+  ck(is_ask_id(id) && staged(d, id), "staged under its id")
+  // the card: in the asking chat, under 1 KiB, no manifest and no permission in it
+  let card = match db.first("SELECT card, text FROM entries WHERE thread = 1", []) {
+    Ok(Some(row)) => text_of(row, "card")
+    _ => panic("no card")
+  }
+  ck(card.length() < 1024 && card.contains("\"request\":\"" + id + "\"") && !card.contains("\"status\"") && !card.contains("contributes") && !card.contains("permissions"), "the card: " + card)
+  let listed = base_codec::json_stringify(base_codec::json_obj(match asks_here(db, d, WS, T0 + 1000L) {
+    Ok(f) => f
+    Err(x) => panic(x.why)
+  }))
+  ck(listed.contains("\"id\":\"" + id + "\"") && listed.contains("\"wasmSha256\":\"" + crypto::sha256_hex(w) + "\"") && listed.contains("\"manifestSha256\":\"" + reg::sha256_text(m) + "\""), "listed with both hashes")
+  ck(listed.contains("\"expectedEpoch\":0") && listed.contains("\"wasmSize\":" + w.length().to_string()) && !listed.contains("permissions") && !listed.contains("tier"), "the row alone: " + listed)
+  ck(ask_manifest_here(db, d, WS, id, T0 + 1000L) is Ok(text) && text == m, "the manifest as it was given")
+  ck(w.length() > 2 * reg::MAX_CHUNK && same(pulled(db, d, true, id, reg::SafeModePolicy::Open, T0 + 1000L), w), "the module, three pieces, byte for byte")
+  ck(said_of(module_piece(Some(db), d, WS, true, id, 7, reg::SafeModePolicy::Open, BlobCache::new(), T0)) == "400 ", "an offset off a piece's start")
+  ck(said_of(module_piece(Some(db), d, WS, true, id, reg::MAX_PIECES * reg::MAX_CHUNK, reg::SafeModePolicy::Open, BlobCache::new(), T0)) == "413 ", "past MAX_PIECES")
+  // a registry that installs something else is not this ask's
+  let w2 = plugin_module("other", 64)
+  let other = reg::canonical_json(next_registry(d, vn_manifest(crypto::sha256_hex(w2), "0.1.0"), w2, 0, ""))
+  ck(said_of(install_ask_here(db, d, WS, other, id, 0L, "sub_lin", open_policy(), admitted(), BlobCache::new(), T0 + 2000L)) == "400 " && status(db, id) == "pending", "another module's registry")
+  let text = reg::canonical_json(next_registry(d, m, w, 0, ""))
+  ck(said_of(install_ask_here(db, d, WS, text, id, 3L, "sub_lin", open_policy(), admitted(), BlobCache::new(), T0 + 2000L)) == "409 " && status(db, id) == "pending" && staged(d, id), "a stale epoch leaves the ask waiting")
+  ck(said_of(install_ask_here(db, d, WS, text, id, 0L, "sub_lin", open_policy(), admitted(), BlobCache::new(), T0 + 2000L)) == "200", "installed")
+  ck(reg::canonical_json(must(load_registry(d, WS), "disk")) == text && same(file(blob_path(d, WS, crypto::sha256_hex(w))), w), "registry and module on disk")
+  ck(status(db, id) == "approved" && !staged(d, id) && cards_closed(db, 1, "sub_lin"), "approved, its card closed by who approved, its entry as it was, nothing staged")
+  ck(ask_rows(db, "SELECT COUNT(*) AS n FROM plugin_asks WHERE decided_by = 'sub_lin' AND decided_at = " + ((T0 + 2000L) / 1000L).to_string()) == 1, "who and when")
+  // once: again, or rejected after, is 410
+  ck(said_of(install_ask_here(db, d, WS, text, id, 0L, "sub_lin", open_policy(), admitted(), BlobCache::new(), T0 + 3000L)) == "410 plugin_ask_gone", "approved once")
+  ck(said_of(reject_here(db, d, WS, id, "sub_lin", T0 + 3000L)) == "410 plugin_ask_gone" && status(db, id) == "approved", "no reject after")
+  ck(must(settle_ask(db, id, "rejected", "x", T0), "settle").is_none() && cards_closed(db, 1, "sub_lin"), "the row leaves pending once")
+  refused(settle_ask(db, id, "approved", "", T0), "decided by a person", "no one decides for nobody")
+  db.close()
+  remove_tree(d)
+}
+
+test "asks: an installed plugin approved again by its ask stages nothing; one that waits for no approval is not asked" {
+  let (d, db) = asks_data("ab", 1)
+  let w = plugin_module("vn", 64)
+  let m = vn_manifest(crypto::sha256_hex(w), "0.1.0")
+  let _ = install_on(d, m, w, 1)
+  refused(ask_reapprove(db, d, must(reckon(d, WS, locked()), "reckon"), "s1", VN, "again", T0), "does not wait", "ready")
+  refused(ask_reapprove(db, d, must(reckon(d, WS, locked()), "reckon"), "s1", "monoid.none", "again", T0), "no plugin", "unknown")
+  // device 1 left the lock: owner 2 has to approve it again
+  let after = reg::SafeModePolicy::Locked([reg::OwnerKey::{ key_id: key_id_of(2), sub: sub_of(2) }])
+  let id = asked(must(ask_reapprove(db, d, must(reckon(d, WS, after), "reckon"), "s1", VN, "its approver left", T0), "asked"))
+  ck(!staged(d, id) && station_sys::lstat_raw(asks_dir(d, WS)).is_none(), "nothing staged")
+  ck(ask_manifest_here(db, d, WS, id, T0) is Ok(text) && text == m && same(pulled(db, d, true, id, after, T0), w), "its bytes are the installed ones")
+  // the head alone signed again by owner 2 leaves the entry approved by a device that left: nothing is approved
+  let head_only = must(reg::sign_registry_head(seed(2), sub_of(2), must(load_registry(d, WS), "load")), "head only")
+  match install_ask_here(db, d, WS, reg::canonical_json(head_only), id, 1L, sub_of(2), policy_is(after), admitted(), BlobCache::new(), T0 + 500L) {
+    Err(x) => ck(x.status == 400 && x.why.contains("waiting for an owner's approval"), x.why)
+    Ok(_) => panic("a head signed again approved an entry no current owner approved")
+  }
+  ck(status(db, id) == "pending" && ask_rows(db, "SELECT COUNT(*) AS n FROM closed_cards") == 0 && must(load_registry(d, WS), "disk").head_sig is Some(h) && h.signer_sub == sub_of(1), "still pending, the registry as it was")
+  let card = must(reg::build_approval_request(WS, m, w), "card")
+  let e = reg::entry_of_request(card, "sub_member", Some(must(reg::sign_install_ed25519(seed(2), sub_of(2), card), "sign")))
+  let r = must(reg::sign_registry_head(seed(2), sub_of(2), must(reg::install_entry(must(load_registry(d, WS), "load"), e), "entry")), "head")
+  ck(said_of(install_ask_here(db, d, WS, reg::canonical_json(r), id, 1L, sub_of(2), policy_is(after), admitted(), BlobCache::new(), T0 + 1000L)) == "200", "approved again")
+  ck(status(db, id) == "approved" && cards_closed(db, 1, sub_of(2)) && must(plugin_states(d, WS, after), "states")[0].1 == "ready", "ready under the lock as it is")
+  db.close()
+  remove_tree(d)
+}
+
+test "asks: a package that fails its checks, a quota that is full or a chat that cannot take a card stages nothing and posts nothing" {
+  let (d, db) = asks_data("ac", 5)
+  let w = plugin_module("vn", 64)
+  let m = vn_manifest(crypto::sha256_hex(w), "0.1.0")
+  let nothing = fn(what : String) {
+    ck(ask_rows(db, "SELECT COUNT(*) AS n FROM plugin_asks") == 0 && ask_rows(db, "SELECT COUNT(*) AS n FROM entries") == 0 && station_sys::read_dir(asks_dir(d, WS)).unwrap_or([]).length() == 0, what + ": nothing kept")
+  }
+  // the static audit: a module that is not the manifest's, one that is no module, a manifest that is none
+  refused(ask_install(db, d, WS, "s1", m, plugin_module("vn", 65), "r", T0), "refused", "another module")
+  nothing("another module")
+  refused(ask_install(db, d, WS, "s1", vn_manifest(crypto::sha256_hex("junk".to_bytes()), "0.1.0"), "junk".to_bytes(), "r", T0), "the module is refused", "no module")
+  refused(ask_install(db, d, WS, "s1", "{}", w, "r", T0), "the manifest is refused", "no manifest")
+  refused(ask_install(db, d, WS, "s1", m + rep(" ", MAX_MANIFEST_BYTES), w, "r", T0), "64 KiB", "manifest too large")
+  refused(ask_install(db, d, WS, "s1", m, Bytes::new(reg::MAX_WASM_BYTES + 1), "r", T0), "4 MiB", "over 4 MiB")
+  // names that would leave the workspace's directory
+  refused(ask_install(db, d, "../" + WS, "s1", m, w, "r", T0), "not a workspace id", "a workspace that is a path")
+  refused(ask_install(db, d, WS, "s9", m, w, "r", T0), "has no thread", "no such chat")
+  // a chat whose latest thread is Slack's, Feishu's or a group's, or of another workspace, takes no card
+  let _ = db.exec("UPDATE threads SET surface = 'slack' WHERE id = 5")
+  refused(ask_install(db, d, WS, "s5", m, w, "r", T0), "a still.fail chat", "a Slack thread")
+  let _ = db.exec("INSERT INTO threads (id, surface, channel, thread_ts, home, created_at) VALUES (9, 'chat', 'CHAT', '9.0', 's5', 1000); INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (9, 's5', 'chat', 900)")
+  refused(ask_install(db, d, WS, "s5", m, w, "r", T0), "a still.fail chat", "an older chat thread beside the Slack one it joined last")
+  let _ = db.exec("DELETE FROM thread_sessions WHERE thread = 9; DELETE FROM threads WHERE id = 9; UPDATE threads SET surface = 'chat' WHERE id = 5; UPDATE sessions SET ws = 'ws_other' WHERE key = 's5'")
+  refused(ask_install(db, d, WS, "s5", m, w, "r", T0), "of another workspace", "another workspace's chat")
+  let _ = db.exec("UPDATE sessions SET ws = '" + WS + "' WHERE key = 's5'")
+  nothing("refused")
+  ck(!is_ask_id("../../etc") && !is_ask_id("pa_" + rep("A", 32)) && !is_ask_id("pa_" + rep("a", 31) + "/"), "an id is pa_ and 32 hex")
+  ck(said_of(ask_manifest_here(db, d, WS, "../plugins", T0)) == "410 plugin_ask_gone" && said_of(reject_here(db, d, WS, "pa_../../x", "u", T0)) == "410 plugin_ask_gone", "a path is no ask")
+  unstage(d, WS, "../plugins")
+  unstage(d, "../x", "pa_" + rep("a", 32))
+  // two a chat, eight a workspace
+  let ids : Array[String] = []
+  for s in ["s1", "s1", "s2", "s2", "s3", "s3", "s4", "s4"] {
+    ids.push(asked(must(ask_install(db, d, WS, s, m, w, "r", T0), "asked")))
+  }
+  refused(ask_install(db, d, WS, "s1", m, w, "r", T0), "this chat already has 2", "a third of one chat")
+  refused(ask_install(db, d, WS, "s5", m, w, "r", T0), "the workspace already has 8", "a ninth of the workspace")
+  ck(ask_rows(db, "SELECT COUNT(*) AS n FROM plugin_asks") == 8 && station_sys::read_dir(asks_dir(d, WS)).unwrap_or([]).length() == 8 && ask_rows(db, "SELECT COUNT(*) AS n FROM entries") == 8, "eight kept, the refused left nothing")
+  // 32 MiB of modules staged a workspace
+  ck(quota_refusal(7, 1, ASKS_STAGED_MOST - 100L, 100L) is None && quota_refusal(1, 0, ASKS_STAGED_MOST - 100L, 101L) is Some(why) && why.contains("32 MiB"), "the staged bytes' quota")
+  // an archived chat's asks are withdrawn with their cards, and make room
+  let _ = db.exec("UPDATE sessions SET archived_at = 5 WHERE key = 's1'")
+  let _ = must(withdraw_asks(db, d, "s1", T0 + 1000L), "withdraw")
+  ck(status(db, ids[0]) == "withdrawn" && status(db, ids[1]) == "withdrawn" && status(db, ids[2]) == "pending" && !staged(d, ids[0]) && !staged(d, ids[1]) && staged(d, ids[2]), "withdrawn and unstaged")
+  ck(cards_closed(db, 2, "s1") && ask_rows(db, "SELECT COUNT(*) AS n FROM closed_cards") == 2, "their cards closed by the session itself, as no person's answer")
+  ck(said_of(reject_here(db, d, WS, ids[0], "u", T0 + 2000L)) == "410 plugin_ask_gone", "a withdrawn ask is gone")
+  let _ = must(ask_install(db, d, WS, "s5", m, w, "r", T0 + 2000L), "room again")
+  db.close()
+  remove_tree(d)
+}
+
+test "asks: a staged byte changed is 409 plugin_ask_hash; past a day an ask is 410 and unstaged; a reject closes it once" {
+  let (d, db) = asks_data("ad", 2)
+  let w = plugin_module("vn", 5000)
+  let m = vn_manifest(crypto::sha256_hex(w), "0.1.0")
+  let text = reg::canonical_json(next_registry(d, m, w, 0, ""))
+  let a = asked(must(ask_install(db, d, WS, "s1", m, w, "r", T0), "a"))
+  let path = asks_dir(d, WS) + "/" + a + "/plugin.wasm"
+  let bad = file(path)
+  bad[bad.length() - 1] = (bad[bad.length() - 1].to_int() ^ 1) as Byte
+  ck(station_sys::write_file_atomic(path, bad), "one byte changed")
+  ck(said_of(install_ask_here(db, d, WS, text, a, 0L, "u", open_policy(), admitted(), BlobCache::new(), T0)) == "409 plugin_ask_hash", "the install")
+  ck(said_of(module_piece(Some(db), d, WS, true, a, 0, reg::SafeModePolicy::Open, BlobCache::new(), T0)) == "409 plugin_ask_hash", "its pieces")
+  ck(station_sys::lstat_raw(registry_path(d, WS)).is_none() && blob_files(d) == 0 && status(db, a) == "pending", "nothing installed, the ask still to be rejected")
+  ck(said_of(reject_here(db, d, WS, a, "sub_lin", T0 + 1000L)) == "200" && status(db, a) == "rejected" && !staged(d, a) && cards_closed(db, 1, "sub_lin"), "rejected: closed by who rejected and unstaged")
+  ck(said_of(reject_here(db, d, WS, a, "sub_lin", T0 + 1000L)) == "410 plugin_ask_gone" && said_of(install_ask_here(db, d, WS, text, a, 0L, "u", open_policy(), admitted(), BlobCache::new(), T0)) == "410 plugin_ask_gone", "once")
+  // a day on
+  let b = asked(must(ask_install(db, d, WS, "s2", m, w, "r", T0), "b"))
+  let last = T0 + ASK_TTL_SECS * 1000L - 1000L
+  ck(ask_manifest_here(db, d, WS, b, last) is Ok(_) && staged(d, b), "still waiting a second before")
+  // past its time a read no longer finds it and writes nothing: the row and its bytes wait for the next write
+  ck(said_of(ask_manifest_here(db, d, WS, b, last + 1000L)) == "410 plugin_ask_gone" && said_of(module_piece(Some(db), d, WS, true, b, 0, reg::SafeModePolicy::Open, BlobCache::new(), last + 1000L)) == "410 plugin_ask_gone", "gone for a read")
+  ck(asks_here(db, d, WS, last + 1000L) is Ok(f) && base_codec::json_stringify(base_codec::json_obj(f)).contains("\"asks\":[]"), "none listed")
+  ck(status(db, b) == "pending" && staged(d, b) && ask_rows(db, "SELECT COUNT(*) AS n FROM closed_cards") == 1, "the reads wrote nothing")
+  ck(said_of(install_ask_here(db, d, WS, text, b, 0L, "u", open_policy(), admitted(), BlobCache::new(), last + 1000L)) == "410 plugin_ask_gone", "expired")
+  ck(status(db, b) == "expired" && !staged(d, b) && cards_closed(db, 1, "s2") && ask_rows(db, "SELECT COUNT(*) AS n FROM closed_cards") == 2 && station_sys::lstat_raw(registry_path(d, WS)).is_none(), "expired: closed by the session itself, unstaged, nothing installed")
+  ck(asks_here(db, d, WS, last + 1000L) is Ok(f) && base_codec::json_stringify(base_codec::json_obj(f)).contains("\"asks\":[]"), "none listed")
+  db.close()
+  remove_tree(d)
+}
+
+test "asks: an installed module is served by its hash only while its plugin is usable here; pruning modules and a start leave a pending ask's bytes" {
+  let (d, db) = asks_data("ae", 1)
+  let w = plugin_module("vn", 300000)
+  let sha = crypto::sha256_hex(w)
+  let m = vn_manifest(sha, "0.1.0")
+  let open = reg::SafeModePolicy::Open
+  let by_hash = fn() { said_of(module_piece(None, d, WS, false, sha, 0, open, BlobCache::new(), T0)) }
+  ck(by_hash() == "404 plugin_module_unavailable", "not installed")
+  let id = asked(must(ask_install(db, d, WS, "s1", m, w, "r", T0), "asked"))
+  ck(by_hash() == "404 plugin_module_unavailable", "an ask's module is not an installed one")
+  // what prunes `plugins/blobs` never reaches `plugin-asks`
+  let orphan = plugin_module("orphan", 64)
+  must(write_blob(d, WS, crypto::sha256_hex(orphan), orphan), "orphan")
+  prune_to_disk(d, WS)
+  prune_blobs(d, reg::empty_registry(WS))
+  ck(blob_files(d) == 0 && staged(d, id) && same(pulled(db, d, true, id, open, T0), w), "the module pruned, the ask's bytes whole")
+  // a start: a directory no pending ask names goes, the pending one stays
+  let stray = asks_dir(d, WS) + "/pa_" + rep("0", 32)
+  ck(station_sys::mkdir_p(stray) && station_sys::write_file_atomic(stray + "/plugin.wasm", w), "a stray staging")
+  sweep_asks(db, d, T0)
+  ck(station_sys::lstat_raw(stray).is_none() && staged(d, id), "swept but the pending ask")
+  // installed: served by its hash; disabled or quarantined: not
+  ck(said_of(install_ask_here(db, d, WS, reg::canonical_json(next_registry(d, m, w, 0, "")), id, 0L, "u", open_policy(), admitted(), BlobCache::new(), T0)) == "200", "installed")
+  ck(same(pulled(db, d, false, sha, open, T0), w), "served by its hash")
+  ck(said_of(module_piece(None, d, WS, false, rep("ab", 32), 0, open, BlobCache::new(), T0)) == "404 plugin_module_unavailable", "another hash")
+  let r = must(load_registry(d, WS), "load")
+  let mut st = must(load_local(d, WS), "local")
+  for t in [1000L, 2000L, 3000L] {
+    st = reg::record_trap(st, VN, t, "unreachable")
+  }
+  must(save_local(d, st), "quarantined")
+  ck(by_hash() == "404 plugin_module_unavailable", "quarantined here")
+  must(save_local(d, must(reg::clear_quarantine(st, VN), "clear")), "lifted")
+  ck(by_hash() == "200", "usable again")
+  must(save_registry(d, must(reg::set_enabled(r, VN, false), "disable")), "disabled")
+  ck(by_hash() == "404 plugin_module_unavailable", "disabled")
+  sweep_asks(db, d, T0 + ASK_TTL_SECS * 1000L)
+  ck(station_sys::read_dir(asks_dir(d, WS)).unwrap_or([]).length() == 0, "nothing staged at the end")
+  db.close()
+  remove_tree(d)
+}
+
+test "asks: an install whose ask cannot be closed keeps what it staged; the same request again closes it and spends no epoch" {
+  let (d, db) = asks_data("af", 1)
+  let w = plugin_module("vn", 5000)
+  let m = vn_manifest(crypto::sha256_hex(w), "0.1.0")
+  let id = asked(must(ask_install(db, d, WS, "s1", m, w, "r", T0), "asked"))
+  let text = reg::canonical_json(next_registry(d, m, w, 0, ""))
+  let mut tried = 0
+  let busy = fn() -> Result[Option[SettledAsk], String] {
+    tried = tried + 1
+    Err("database is locked")
+  }
+  let first = installed(install_ask_here(db, d, WS, text, id, 0L, "sub_lin", open_policy(), admitted(), BlobCache::new(), T0 + 1000L, settle=Some(busy)))
+  ck(!first.closed && tried == 2 && first.registry.epoch == 1L && reg::canonical_json(must(load_registry(d, WS), "disk")) == text, "installed, the close tried twice and not written")
+  ck(status(db, id) == "pending" && staged(d, id) && ask_rows(db, "SELECT COUNT(*) AS n FROM closed_cards") == 0, "the ask still pending with its bytes")
+  // the same request again: the registry is here already, so only the ask closes (never a 409 for good)
+  let again = installed(install_ask_here(db, d, WS, text, id, 0L, "sub_lin", open_policy(), admitted(), BlobCache::new(), T0 + 2000L))
+  ck(again.closed && again.registry.epoch == 1L && status(db, id) == "approved" && !staged(d, id) && cards_closed(db, 1, "sub_lin"), "closed, no epoch spent")
+  db.close()
+  remove_tree(d)
+}
+
+test "mailbox: an ask's reads are bounded with the reads, its install and reject with the writes" {
+  let box = SyncBox::new()
+  let a = an_ask("").bare()
+  for i in 0..<MAX_READS {
+    ck(box.local("w1", if i % 3 == 0 { Local::Asks(a) } else if i % 3 == 1 { Local::AskManifest("pa_x", a) } else { Local::Module(true, "pa_x", 0, a) }), "a read")
+  }
+  ck(!box.local("w1", Local::Asks(a)) && !box.local("w1", Local::Read(a)), "past MAX_READS")
+  ck(box.local("w1", Local::InstallAsk("{}", "pa_x", 0L, a)) && box.local("w1", Local::Reject("pa_x", a)), "writes still kept")
+  box.close()
+}

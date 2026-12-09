@@ -1,0 +1,136 @@
+// Parity tests for `station/test/load-slow.test.ts`:
+// non-blocking slow GPU command fallback to cached readings, single-flight GPU probing,
+// and >1s busy-machine host info sample stale-while-revalidate caching.
+
+import "base_codec"
+import "station_common"
+
+fn ls_assert(cond : Bool, msg : String) -> Unit {
+  if !cond { panic(msg) }
+}
+
+fn ls_should_start_gpu(step : GpuReadStep) -> Bool {
+  match step {
+    Fresh(_) => false
+    StaleWhileRevalidate(_, start) => start
+    Wait(_, start) => start
+  }
+}
+
+fn ls_should_start_info(step : InfoReadStep) -> Bool {
+  match step {
+    Fresh(_) => false
+    WaitCold(_, start) => start
+    WaitWithStale(_, _, start) => start
+  }
+}
+
+fn ls_is_null_field(j : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(j, key) {
+    Some(Null) => true
+    _ => false
+  }
+}
+
+test "parity(load-slow): slow GPU command never stalls sample; cached reading stands in and refreshes single-flight" {
+  ls_assert(GPU_SAMPLE_MS < LOAD_WAIT_MS && INFO_WAIT_MS < LOAD_WAIT_MS, "deadlines < LOAD_WAIT_MS")
+
+  let gpus = GpuSampleCache::new()
+  let host = HostSampleCache::new(gpus)
+  host.finish_info(1000000L, "{\"cpus\":8}")
+
+  // First sample: slow GPU times out at short deadline (25ms), returns null GPUs + full CPU info.
+  let step1 = gpus.begin_read(1000000L)
+  ls_assert(ls_should_start_gpu(step1), "first GPU probe starts")
+  let first = host_sample_attach(host.await_info(host.begin_info(1000000L)), gpus.await_step(step1, wait_ms=25L), None)
+  ls_assert(ls_is_null_field(first, "gpus"), "first sample gpus null")
+  ls_assert(station_common::json_int64_field(first, "cpus") == Some(8L), "first sample cpus 8")
+
+  // Slow GPU finishes later in background and populates cache.
+  gpus.finish_read(1000500L, "[{\"name\":\"Apple M2\",\"cores\":10,\"busy\":0.12}]")
+  ls_assert(!(gpus.cached() is Null), "background GPU probe populated cache")
+
+  // Within 10s fresh window: served from cache without starting a new probe.
+  let step_fresh = gpus.begin_read(1005000L)
+  ls_assert(!ls_should_start_gpu(step_fresh), "fresh cache skips probe")
+
+  // Next sample past 10s: returns cached reading immediately while launching a single refresh.
+  let step2 = gpus.begin_read(1011000L)
+  ls_assert(ls_should_start_gpu(step2), "stale-while-revalidate starts second probe")
+  // Concurrent third sample while second is in flight does NOT start a third probe.
+  let step3 = gpus.begin_read(1011000L)
+  ls_assert(!ls_should_start_gpu(step3), "single-flight suppresses duplicate probe")
+
+  let second = host_sample_attach(base_codec::json_obj([("cpus", base_codec::json_int(8))]), gpus.await_step(step2, wait_ms=25L), None)
+  match base_codec::json_get(second, "gpus") {
+    Some(Arr(items)) => {
+      ls_assert(items.length() == 1, "one cached GPU")
+      ls_assert(station_common::json_str_field(items[0], "name") == Some("Apple M2"), "cached Apple M2")
+    }
+    _ => panic("expected cached GPU array")
+  }
+  gpus.finish_read(1011500L, "[{\"name\":\"Apple M2\",\"cores\":10,\"busy\":0.12}]")
+}
+
+test "parity(load-slow): GPU reader that never answers falls back to cached() at GPU_SAMPLE_MS" {
+  let gpus = GpuSampleCache::new()
+  gpus.seed_cached(
+    base_codec::json_arr([base_codec::json_obj([("name", base_codec::json_str("Known GPU"))])]),
+    100000L, // stale (>10s old) so a refresh is triggered
+  )
+  let step = gpus.begin_read(200000L)
+  ls_assert(ls_should_start_gpu(step), "stale cache triggers refresh")
+  let got = gpus.await_step(step, wait_ms=25L)
+  match got {
+    Arr(items) => {
+      ls_assert(items.length() == 1 && station_common::json_str_field(items[0], "name") == Some("Known GPU"), "cached Known GPU returned")
+    }
+    _ => panic("expected Known GPU fallback")
+  }
+}
+
+test "parity(load-slow): fresh look on busy machine serves <60s stale reading, coalesces concurrent looks, and waits past STALE_MS" {
+  let gpus = GpuSampleCache::new()
+  let host = HostSampleCache::new(gpus)
+
+  // 1. Cold start: WaitCold (waits for the first look in full, never stale fallback).
+  let step1 = host.begin_info(1000000L)
+  ls_assert(ls_should_start_info(step1), "cold start starts look 1")
+  match step1 {
+    WaitCold(_, _) => ()
+    _ => panic("cold start must use WaitCold")
+  }
+  host.finish_info(1000000L, "{\"look\":1,\"cpus\":8}")
+  let cold = host.await_info(step1, wait_ms=25L)
+  ls_assert(station_common::json_int64_field(cold, "look") == Some(1L), "cold look == 1")
+
+  // 2. 15s later (>10s fresh, <60s stale): slow look returns stale look=1 at deadline;
+  // a second sample while still slow coalesces onto the same in-flight look.
+  let step2 = host.begin_info(1015000L)
+  ls_assert(ls_should_start_info(step2), "stale triggers look 2")
+  let stale1 = host.await_info(step2, wait_ms=25L)
+  ls_assert(station_common::json_int64_field(stale1, "look") == Some(1L), "stale1 look == 1")
+
+  let step2b = host.begin_info(1015000L)
+  ls_assert(!ls_should_start_info(step2b), "concurrent look coalesced")
+  let stale2 = host.await_info(step2b, wait_ms=25L)
+  ls_assert(station_common::json_int64_field(stale2, "look") == Some(1L), "stale2 look == 1")
+
+  // Finish look 2; next sample returns look=2 immediately from fresh cache.
+  host.finish_info(1015500L, "{\"look\":2,\"cpus\":8}")
+  let step_fresh = host.begin_info(1016000L)
+  ls_assert(!ls_should_start_info(step_fresh), "fresh cache hit")
+  let fresh2 = host.await_info(step_fresh, wait_ms=25L)
+  ls_assert(station_common::json_int64_field(fresh2, "look") == Some(2L), "fresh look == 2")
+
+  // 3. Past STALE_MS (>60s): waits for fresh look=3 in full (WaitCold, no stale fallback).
+  let step3 = host.begin_info(1015500L + STALE_MS + 1L)
+  ls_assert(ls_should_start_info(step3), "past STALE_MS starts look 3")
+  match step3 {
+    WaitCold(_, _) => ()
+    _ => panic("past STALE_MS must use WaitCold")
+  }
+  host.finish_info(1015500L + STALE_MS + 1L, "{\"look\":3,\"cpus\":8}")
+  let late = host.await_info(step3, wait_ms=25L)
+  ls_assert(station_common::json_int64_field(late, "look") == Some(3L), "past STALE_MS waits for look=3")
+}

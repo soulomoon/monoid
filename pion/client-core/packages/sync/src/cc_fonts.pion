@@ -4,9 +4,7 @@
 // {sha256}` + the file); `fonts.file {sha256}` gives back either, saying which. A face's preview (`fonts.preview {id}`)
 // is fetched once and kept, as is a file of the share card's looks the app does not carry (`fonts.share {file}`, kept
 // only once it is the file the site's table says, how far it is on the topic, its failure until asked again). All of it
-// through the asks' host (`set_asks_host`: its fetch, its storage). That host's fetch answers whole, so a file's progress
-// is said as each file comes, never within one; and its storage gives no file's path nor a check of it off the core's
-// thread (`storagePath`, `storageGetVerified`), so `fonts.file` reads every file back whole.
+// through host storage. The native host streams the downloads, supplies storage paths, and verifies unzipped files off-thread.
 
 import "base_codec"
 import "crypto"
@@ -16,19 +14,62 @@ import "protocol"
 import "store"
 import "views"
 
+/// The native shell's off-thread check. An older shell can still return bytes without verifying them.
+pub enum FontRead {
+  Missing
+  Damaged
+  BytesRead(Bytes, Bool)
+}
+
+pub struct FontStorage {
+  pub fetch_parts_k : (String, Option[Int64], (Int64) -> Unit, (Result[AskReply, String]) -> Unit) -> Unit
+  pub path : (String) -> Option[String]
+  pub read_verified_k : (String, String, (Result[FontRead, String]) -> Unit) -> Unit
+}
+
+pub fn ClientCore::set_font_storage(self : ClientCore, storage : FontStorage) -> Unit {
+  self.device_pages.fonts.storage = Some(storage)
+}
+
+/// A call's page is independent of the device's cache write.
+struct FontCall {
+  mut active : Bool
+  mut keep_bytes : Option[Bytes]
+  mut wire_gen : Option[protocol::WireOutGen]
+}
+
+struct FontWaiter {
+  call : Option[FontCall]
+  resume : (ClientCore) -> Unit
+}
+
+fn font_remove_waiter(waiting : Array[FontWaiter], call : FontCall) -> Unit {
+  let previous = waiting.copy()
+  waiting.clear()
+  for waiter in previous {
+    match waiter.call {
+      Some(queued) if physical_equal(queued, call) => ()
+      _ => waiting.push(waiter)
+    }
+  }
+}
+
 /// What the faces' files are as the core holds them (`FontFiles`' fields).
 struct FontsState {
+  mut storage : Option[FontStorage]
+  calls : Map[Int64, FontCall]
   /// What is kept, by file's hash, in its order (`gz` as fetched, `ttf` as the app checked it); `None` till read.
   mut kept : Option[Array[(String, String)]]
   mut index_reading : Bool
-  index_waiters : Array[() -> Unit]
+  // The draining core is a parameter so a queued continuation need not retain the core or this state.
+  index_waiters : Array[FontWaiter]
   /// A face being fetched: how far, 0 to 1; one whose fetch failed: why; those waiting on a fetch under way.
   fetching : Array[(String, Double)]
   failed : Array[(String, String)]
   fetch_waiters : Map[String, Array[(Result[Unit, protocol::CoreError]) -> Unit]]
   /// Each file's writes counted, and the writes waiting on one under way, by hash (`#gen`, `#writing`).
   gen : Map[String, Int]
-  writing : Map[String, Array[() -> Unit]]
+  writing : Map[String, Array[FontWaiter]]
   /// A share file being fetched: its bytes here; one whose fetch failed: why.
   sharing : Array[(String, Int64)]
   share_failed : Array[(String, String)]
@@ -36,6 +77,8 @@ struct FontsState {
 
 fn FontsState::new() -> FontsState {
   FontsState::{
+    storage: None,
+    calls: Map::new(),
     kept: None,
     index_reading: false,
     index_waiters: [],
@@ -147,7 +190,7 @@ fn ClientCore::evaluate_fonts_topic(self : ClientCore, id : Int64, topic : proto
   let _ = topic
   let st = self.device_pages.fonts
   if st.kept.is_none() {
-    self.fonts_index(fn() { self.fonts_changed() })
+    self.fonts_index(fn(core : ClientCore) { core.fonts_changed() })
   }
   let whole : Array[base_codec::Json] = []
   match st.kept {
@@ -201,13 +244,13 @@ fn ClientCore::evaluate_fonts_topic(self : ClientCore, id : Int64, topic : proto
 
 /// `#index`: what is kept, read once of the host's storage (a read that fails, or none: nothing kept), those asking
 /// meanwhile waiting on the one read.
-fn ClientCore::fonts_index(self : ClientCore, k : () -> Unit) -> Unit {
+fn ClientCore::fonts_index(self : ClientCore, k : (ClientCore) -> Unit, call : Option[FontCall] = None) -> Unit {
   let st = self.device_pages.fonts
   if st.kept.is_some() {
-    k()
+    k(self)
     return
   }
-  st.index_waiters.push(k)
+  st.index_waiters.push(FontWaiter::{ call, resume: k })
   if st.index_reading {
     return
   }
@@ -244,7 +287,7 @@ fn ClientCore::fonts_index(self : ClientCore, k : () -> Unit) -> Unit {
     let ws = st.index_waiters.copy()
     st.index_waiters.clear()
     for w in ws {
-      w()
+      (w.resume)(self)
     }
   })
 }
@@ -286,78 +329,125 @@ fn ClientCore::fonts_bump(self : ClientCore, sha256 : String) -> Int {
 }
 
 /// `#withShaWrite`: `body` run once no other write of the same file is under way, the next let go as it says it is done.
-fn ClientCore::fonts_sha_write(self : ClientCore, sha256 : String, body : (() -> Unit) -> Unit) -> Unit {
+fn ClientCore::fonts_sha_write(self : ClientCore, sha256 : String, body : (ClientCore, () -> Unit) -> Unit, call : Option[FontCall] = None) -> Unit {
   let st = self.device_pages.fonts
   match st.writing.get(sha256) {
     Some(waiting) => {
-      waiting.push(fn() { self.fonts_sha_write(sha256, body) })
+      waiting.push(FontWaiter::{ call, resume: fn(core : ClientCore) { core.fonts_sha_write(sha256, body, call=call) } })
       return
     }
     None => ()
   }
   st.writing.set(sha256, [])
-  body(fn() {
+  body(self, fn() {
     let waiting = match st.writing.get(sha256) {
       Some(w) => w
       None => []
     }
     st.writing.remove(sha256)
     for w in waiting {
-      w()
+      (w.resume)(self)
     }
   })
 }
 
 /// Runs `k` once no write of `sha256` is under way.
-fn ClientCore::fonts_after_writes(self : ClientCore, sha256 : String, k : () -> Unit) -> Unit {
+fn ClientCore::fonts_after_writes(self : ClientCore, sha256 : String, k : (ClientCore) -> Unit) -> Unit {
   match self.device_pages.fonts.writing.get(sha256) {
-    Some(waiting) => waiting.push(fn() { self.fonts_after_writes(sha256, k) })
-    None => k()
+    Some(waiting) => waiting.push(FontWaiter::{ call: None, resume: fn(core : ClientCore) { core.fonts_after_writes(sha256, k) } })
+    None => k(self)
   }
 }
 
 /// `#clearEntry`: a stale or damaged entry (and its file where `delete_file`) let go of, only where no newer write came
 /// since `expected`; the record written before the file goes. `Ok(false)`: another write raced it.
-fn ClientCore::fonts_clear_entry(self : ClientCore, sha256 : String, how : String, expected : Int, delete_file : Bool, k : (Result[Bool, protocol::CoreError]) -> Unit) -> Unit {
-  self.fonts_sha_write(sha256, fn(done : () -> Unit) {
-    let kept = match self.device_pages.fonts.kept {
+fn ClientCore::fonts_clear_entry(self : ClientCore, sha256 : String, how : String, expected : Int, delete_file : Bool, k : (ClientCore, Result[Bool, protocol::CoreError]) -> Unit) -> Unit {
+  self.fonts_sha_write(sha256, fn(core : ClientCore, done : () -> Unit) {
+    let kept = match core.device_pages.fonts.kept {
       Some(x) => x
       None => {
         done()
-        k(Ok(false))
+        k(core, Ok(false))
         return
       }
     }
-    if self.fonts_gen(sha256) != expected || pairs_get_str(kept, sha256) != Some(how) {
+    if core.fonts_gen(sha256) != expected || pairs_get_str(kept, sha256) != Some(how) {
       done()
-      k(Ok(false))
+      k(core, Ok(false))
       return
     }
-    let clean = self.fonts_bump(sha256)
+    let clean = core.fonts_bump(sha256)
     pairs_drop_str(kept, sha256)
-    self.fonts_save(fn(saved : Result[Unit, protocol::CoreError]) {
+    core.fonts_save(fn(saved : Result[Unit, protocol::CoreError]) {
       match saved {
         Err(e) => {
-          if self.fonts_gen(sha256) == clean {
+          if core.fonts_gen(sha256) == clean {
             pairs_put_str(kept, sha256, how)
           }
           done()
-          k(Err(e))
+          k(core, Err(e))
         }
         Ok(_) => {
-          if delete_file && self.fonts_gen(sha256) == clean {
-            match self.asks.host {
-              Some(h) => (h.kept.delete_k)(present::font_file_key(sha256), fn(_r : Result[Unit, String]) { })
+          let finish = fn() -> Unit {
+            core.fonts_changed()
+            done()
+            k(core, Ok(true))
+          }
+          if delete_file {
+            match core.asks.host {
+              Some(h) => {
+                (h.kept.delete_k)(present::font_file_key(sha256), fn(_r : Result[Unit, String]) { finish() })
+                return
+              }
               None => ()
             }
           }
-          self.fonts_changed()
-          done()
-          k(Ok(true))
+          finish()
         }
       }
     })
   })
+}
+
+fn FontsState::cancel_waiter(self : FontsState, call : FontCall) -> Unit {
+  call.active = false
+  if call.keep_bytes.is_none() {
+    return
+  }
+  call.keep_bytes = None
+  font_remove_waiter(self.index_waiters, call)
+  for hash in self.writing.keys() {
+    match self.writing.get(hash) {
+      Some(waiting) => font_remove_waiter(waiting, call)
+      None => ()
+    }
+  }
+}
+
+fn ClientCore::font_call_cancel(self : ClientCore, id : Int64, code : String, message : String) -> Unit {
+  match self.device_pages.fonts.calls.get(id) {
+    Some(call) => {
+      let gen = call.wire_gen
+      call.wire_gen = None
+      self.device_pages.fonts.cancel_waiter(call)
+      self.device_pages.fonts.calls.remove(id)
+      let ev = protocol::CoreEvent::Err(id, protocol::CoreError::{ code, message })
+      self.client_reports.finish_call_span(ev)
+      let (text, bytes) = match gen {
+        Some(g) => protocol::encode_sub_event_with_auth(ev, g)
+        None => protocol::encode_core_event(ev)
+      }
+      self.emit_wire_out(text, bytes=bytes)
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::font_calls_let_go(self : ClientCore) -> Unit {
+  let message = i18n::tr(self.lang, "core-misc.auth.stale")
+  for id in self.device_pages.fonts.calls.keys() {
+    self.font_call_cancel(id, "auth_stale", message)
+  }
 }
 
 /// The calls on the faces' files: `fonts.fetch`, `fonts.preview`, `fonts.share`, `fonts.file`, `fonts.keep`, each
@@ -380,10 +470,38 @@ fn ClientCore::call_fonts(self : ClientCore, id : Int64, call_name : String, par
   if self.asks.host.is_none() {
     return Some(protocol::CoreEvent::Err(id, no_asks_host(lang)))
   }
+  let calls = self.device_pages.fonts.calls
+  match calls.get(id) {
+    Some(old) => self.device_pages.fonts.cancel_waiter(old)
+    None => ()
+  }
+  let wire_gen = self.take_call_wire_gen(id)
+  let call = FontCall::{ active: true, keep_bytes: if call_name == "fonts.keep" { bytes } else { None }, wire_gen }
+  calls.set(id, call)
+  let sink = self.wire_sink
+  let pending = self.pending_wire_events
+  let reports = self.client_reports
+  // Capture only `sink`/`pending`/`reports`/`call` (never `self`) so `fetch_waiters` never forms an RC cycle with `ClientCore`.
   let answer = fn(r : Result[(base_codec::Json, Option[Bytes]), protocol::CoreError]) -> Unit {
-    match r {
-      Ok((j, b)) => self.reply_later(protocol::CoreEvent::Ok(id, j, b))
-      Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+    if !call.active {
+      return
+    }
+    call.active = false
+    let gen = call.wire_gen
+    call.wire_gen = None
+    calls.remove(id)
+    let event = match r {
+      Ok((j, b)) => protocol::CoreEvent::Ok(id, j, b)
+      Err(e) => protocol::CoreEvent::Err(id, e)
+    }
+    reports.finish_call_span(event)
+    let (text, bytes) = match gen {
+      Some(g) => protocol::encode_sub_event_with_auth(event, g)
+      None => protocol::encode_core_event(event)
+    }
+    match sink {
+      Some(emit) => emit(text, bytes)
+      None => queue_wire_event(pending, text, bytes, false)
     }
   }
   match call_name {
@@ -394,16 +512,33 @@ fn ClientCore::call_fonts(self : ClientCore, id : Int64, call_name : String, par
     "fonts.share" => self.fonts_share(value, answer)
     "fonts.file" => self.fonts_file(value, 0, answer)
     _ => {
-      let given = match bytes {
-        Some(b) => b
-        None => return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(lang, "core-misc.params.missing", [("field", "bytes")]))))
-      }
-      self.fonts_keep(value, given, fn(r : Result[Unit, protocol::CoreError]) {
+      self.fonts_keep(value, call, fn(r : Result[Unit, protocol::CoreError]) {
         answer(match r { Ok(_) => Ok((base_codec::json_null(), None)); Err(e) => Err(e) })
       })
     }
   }
   None
+}
+
+/// Whole response for storage, with cumulative progress reported from the host's stream.
+fn ClientCore::fonts_download(
+  self : ClientCore,
+  host : AsksHost,
+  url : String,
+  limit : Option[Int64],
+  progress : (Int64) -> Unit,
+  k : (Result[AskReply, String]) -> Unit,
+) -> Unit {
+  match self.device_pages.fonts.storage {
+    Some(storage) => (storage.fetch_parts_k)(url, limit, progress, k)
+    None => (host.fetch_k)("GET", url, [], None, fn(got : Result[AskReply, String]) {
+      match got {
+        Ok(r) if r.status == 200 => progress(r.body.length().to_int64())
+        _ => ()
+      }
+      k(got)
+    })
+  }
 }
 
 /// The address of a face's file, under the cloud's releases (`face`).
@@ -429,15 +564,16 @@ fn ClientCore::fonts_fetch(self : ClientCore, id : String, k : (Result[Unit, pro
     None => ()
   }
   st.fetch_waiters.set(id, [k])
-  self.fonts_index(fn() {
+  self.fonts_index(fn(core : ClientCore) {
+    let st = core.device_pages.fonts
     fetching_put(st.fetching, id, 0.0)
     pairs_drop_str(st.failed, id)
-    self.fonts_changed()
+    core.fonts_changed()
     let mut total = 0L
     for f in e.files {
       total = total + f.bytes
     }
-    self.fonts_fetch_file(e, 0, 0L, total)
+    core.fonts_fetch_file(e, 0, 0L, total)
   })
 }
 
@@ -465,7 +601,18 @@ fn ClientCore::fonts_fetch_file(self : ClientCore, e : store::FontEntry, i : Int
     }
   }
   let lang = self.lang
-  (host.fetch_k)("GET", self.fonts_base(e) + "/" + f.file, [], None, fn(got : Result[AskReply, String]) -> Unit {
+  let progress = fn(size : Int64) -> Unit {
+    let at = (done + size) * 100L / (if total > 1L { total } else { 1L })
+    let p = (if at < 100L { at } else { 100L }).to_double() / 100.0
+    for current in st.fetching {
+      if current.0 == e.id && current.1 == p {
+        return
+      }
+    }
+    fetching_put(st.fetching, e.id, p)
+    self.fonts_changed()
+  }
+  self.fonts_download(host, self.fonts_base(e) + "/" + f.file, None, progress, fn(got : Result[AskReply, String]) -> Unit {
     let r = match got {
       Err(said) => {
         self.fonts_fetched(e.id, Err(fonts_err(lang, said)))
@@ -477,31 +624,26 @@ fn ClientCore::fonts_fetch_file(self : ClientCore, e : store::FontEntry, i : Int
       self.fonts_fetched(e.id, Err(fonts_status_err(lang, r.status)))
       return
     }
-    // (said each percent, not each part: here each file, as the host's fetch answers whole)
-    let size = r.body.length().to_int64()
-    let at = (done + size) * 100L / (if total > 1L { total } else { 1L })
-    let p = (if at < 100L { at } else { 100L }).to_double() / 100.0
-    fetching_put(st.fetching, e.id, p)
-    self.fonts_changed()
-    self.fonts_sha_write(f.sha256, fn(written : () -> Unit) {
-      let _ = self.fonts_bump(f.sha256)
+    self.fonts_sha_write(f.sha256, fn(core : ClientCore, written : () -> Unit) {
+      let st = core.device_pages.fonts
+      let _ = core.fonts_bump(f.sha256)
       (host.kept.set_k)(present::font_file_key(f.sha256), r.body, fn(set : Result[Unit, String]) {
         match set {
           Err(said) => {
             written()
-            self.fonts_fetched(e.id, Err(fonts_err(lang, said)))
+            core.fonts_fetched(e.id, Err(fonts_err(lang, said)))
           }
           Ok(_) => {
             match st.kept {
               Some(kept) => pairs_put_str(kept, f.sha256, "gz")
               None => st.kept = Some([(f.sha256, "gz")])
             }
-            let _ = self.fonts_bump(f.sha256)
-            self.fonts_save(fn(saved : Result[Unit, protocol::CoreError]) {
+            let _ = core.fonts_bump(f.sha256)
+            core.fonts_save(fn(saved : Result[Unit, protocol::CoreError]) {
               written()
               match saved {
-                Err(err) => self.fonts_fetched(e.id, Err(err))
-                Ok(_) => self.fonts_fetch_file(e, i + 1, done + f.bytes, total)
+                Err(err) => core.fonts_fetched(e.id, Err(err))
+                Ok(_) => core.fonts_fetch_file(e, i + 1, done + f.bytes, total)
               }
             })
           }
@@ -538,9 +680,9 @@ fn ClientCore::fonts_file(self : ClientCore, sha256 : String, attempt : Int, k :
     k(Err(fonts_not_found(lang, sha256)))
     return
   }
-  self.fonts_index(fn() {
-    self.fonts_after_writes(sha256, fn() {
-      let how = match self.device_pages.fonts.kept {
+  self.fonts_index(fn(core : ClientCore) {
+    core.fonts_after_writes(sha256, fn(core : ClientCore) {
+      let how = match core.device_pages.fonts.kept {
         Some(kept) => pairs_get_str(kept, sha256)
         None => None
       }
@@ -551,43 +693,71 @@ fn ClientCore::fonts_file(self : ClientCore, sha256 : String, attempt : Int, k :
           return
         }
       }
-      let gen = self.fonts_gen(sha256)
-      let host = match self.asks.host {
+      let gen = core.fonts_gen(sha256)
+      let host = match core.asks.host {
         Some(h) => h
         None => {
           k(Err(no_asks_host(lang)))
           return
         }
       }
-      (host.kept.get_k)(present::font_file_key(sha256), fn(got : Result[Option[Bytes], String]) {
+      let path = present::font_file_key(sha256)
+      let accept = fn(got : Result[FontRead, String]) -> Unit {
         match got {
           Err(_) => k(Err(fonts_not_found(lang, sha256)))
-          Ok(None) =>
-          self.fonts_clear_entry(sha256, how, gen, false, fn(state : Result[Bool, protocol::CoreError]) {
-            match state {
-              Ok(false) => self.fonts_file(sha256, attempt + 1, k)
-              Ok(true) => k(Err(fonts_not_found(lang, sha256)))
-              Err(e) => k(Err(e))
-            }
-          })
-          Ok(Some(b)) =>
-          if self.fonts_gen(sha256) != gen || self.device_pages.fonts.writing.get(sha256).is_some() {
-            self.fonts_file(sha256, attempt + 1, k)
+          Ok(FontRead::Missing) | Ok(FontRead::Damaged) => {
+            let damaged = match got { Ok(FontRead::Damaged) => true; _ => false }
+            core.fonts_clear_entry(sha256, how, gen, damaged, fn(owner : ClientCore, state : Result[Bool, protocol::CoreError]) {
+              match state {
+                Ok(false) => owner.fonts_file(sha256, attempt + 1, k)
+                Ok(true) => k(Err(fonts_not_found(lang, sha256)))
+                Err(e) => k(Err(e))
+              }
+            })
+          }
+          Ok(FontRead::BytesRead(b, verified)) =>
+          if core.fonts_gen(sha256) != gen || core.device_pages.fonts.writing.get(sha256).is_some() {
+            core.fonts_file(sha256, attempt + 1, k)
           } else {
-            k(Ok((base_codec::json_obj([("zipped", base_codec::json_bool(how == "gz"))]), Some(b))))
+            let fields = [("zipped", base_codec::json_bool(how == "gz"))]
+            if verified {
+              fields.push(("verified", base_codec::json_bool(true)))
+            }
+            k(Ok((base_codec::json_obj(fields), Some(b))))
           }
         }
-      })
+      }
+      match core.device_pages.fonts.storage {
+        Some(storage) if how == "ttf" => (storage.read_verified_k)(path, sha256, accept)
+        _ => (host.kept.get_k)(path, fn(got : Result[Option[Bytes], String]) {
+          accept(match got {
+            Ok(Some(b)) => Ok(FontRead::BytesRead(b, false))
+            Ok(None) => Ok(FontRead::Missing)
+            Err(e) => Err(e)
+          })
+        })
+      }
     })
   })
 }
 
 /// `keep`: a file as the app unzipped and checked it, kept instead of what was fetched.
-fn ClientCore::fonts_keep(self : ClientCore, sha256 : String, given : Bytes, k : (Result[Unit, protocol::CoreError]) -> Unit) -> Unit {
+fn ClientCore::fonts_keep(self : ClientCore, sha256 : String, call : FontCall, k : (Result[Unit, protocol::CoreError]) -> Unit) -> Unit {
   let lang = self.lang
-  self.fonts_index(fn() {
-    self.fonts_sha_write(sha256, fn(done : () -> Unit) {
-      let kept = match self.device_pages.fonts.kept {
+  self.fonts_index(fn(core : ClientCore) {
+    if !call.active {
+      return
+    }
+    core.fonts_sha_write(sha256, fn(core : ClientCore, done : () -> Unit) {
+      let given = match call.keep_bytes {
+        Some(bytes) => bytes
+        None => {
+          done()
+          return
+        }
+      }
+      call.keep_bytes = None
+      let kept = match core.device_pages.fonts.kept {
         Some(x) => x
         None => []
       }
@@ -596,7 +766,7 @@ fn ClientCore::fonts_keep(self : ClientCore, sha256 : String, given : Bytes, k :
         k(Err(fonts_not_found(lang, sha256)))
         return
       }
-      let host = match self.asks.host {
+      let host = match core.asks.host {
         Some(h) => h
         None => {
           done()
@@ -604,7 +774,7 @@ fn ClientCore::fonts_keep(self : ClientCore, sha256 : String, given : Bytes, k :
           return
         }
       }
-      let _ = self.fonts_bump(sha256)
+      let _ = core.fonts_bump(sha256)
       (host.kept.set_k)(present::font_file_key(sha256), given, fn(set : Result[Unit, String]) {
         match set {
           Err(said) => {
@@ -613,16 +783,16 @@ fn ClientCore::fonts_keep(self : ClientCore, sha256 : String, given : Bytes, k :
           }
           Ok(_) => {
             pairs_put_str(kept, sha256, "ttf")
-            let _ = self.fonts_bump(sha256)
-            self.fonts_save(fn(saved : Result[Unit, protocol::CoreError]) {
+            let _ = core.fonts_bump(sha256)
+            core.fonts_save(fn(saved : Result[Unit, protocol::CoreError]) {
               done()
               k(saved)
             })
           }
         }
       })
-    })
-  })
+    }, call=Some(call))
+  }, call=Some(call))
 }
 
 /// `#keptOrFetched`: what is kept under `key`, else fetched of `url` and kept.
@@ -650,8 +820,9 @@ fn ClientCore::fonts_kept_or_fetched(self : ClientCore, key : String, url : Stri
         if reply.status != 200 {
           k(Err(fonts_status_err(lang, reply.status)))
         } else {
-          (host.kept.set_k)(key, reply.body, fn(_s : Result[Unit, String]) { })
-          k(Ok((base_codec::json_obj([]), Some(reply.body))))
+          (host.kept.set_k)(key, reply.body, fn(_s : Result[Unit, String]) {
+            k(Ok((base_codec::json_obj([]), Some(reply.body))))
+          })
         }
       }
     })
@@ -695,7 +866,6 @@ fn ClientCore::fonts_share(self : ClientCore, file : String, k : (Result[(base_c
     Some(u) => u
     None => ""
   }
-  let st = self.device_pages.fonts
   (host.kept.get_k)(present::share_looks_key(file), fn(got : Result[Option[Bytes], String]) {
     match got {
       Ok(Some(b)) => {
@@ -704,45 +874,67 @@ fn ClientCore::fonts_share(self : ClientCore, file : String, k : (Result[(base_c
       }
       _ => ()
     }
-    // (one kept before files were checked: perhaps the site's page)
-    (host.kept.delete_k)(present::share_looks_unchecked_key(file), fn(_d : Result[Unit, String]) { })
-    sharing_put(st.sharing, file, 0L)
-    pairs_drop_str(st.share_failed, file)
+    // A core from before verification may have kept the site's HTML page under this key.
+    (host.kept.delete_k)(present::share_looks_unchecked_key(file), fn(_ : Result[Unit, String]) {
+      self.fonts_share_fetch(host, file, url, want_bytes, want_sha, k)
+    })
+  })
+}
+
+fn ClientCore::fonts_share_fetch(
+  self : ClientCore,
+  host : AsksHost,
+  file : String,
+  url : String,
+  want_bytes : Int64,
+  want_sha : String,
+  k : (Result[(base_codec::Json, Option[Bytes]), protocol::CoreError]) -> Unit,
+) -> Unit {
+  let st = self.device_pages.fonts
+  let lang = self.lang
+  sharing_put(st.sharing, file, 0L)
+  pairs_drop_str(st.share_failed, file)
+  self.fonts_changed()
+  let over = fn(r : Result[Bytes, protocol::CoreError]) -> Unit {
+    sharing_drop(st.sharing, file)
+    match r {
+      Err(e) => pairs_put_str(st.share_failed, file, e.message)
+      Ok(_) => ()
+    }
     self.fonts_changed()
-    let over = fn(r : Result[Bytes, protocol::CoreError]) -> Unit {
-      sharing_drop(st.sharing, file)
-      match r {
-        Err(e) => pairs_put_str(st.share_failed, file, e.message)
-        Ok(_) => ()
-      }
+    match r {
+      Ok(b) => k(Ok((base_codec::json_obj([]), Some(b))))
+      Err(e) => k(Err(e))
+    }
+  }
+  let not_the_file = protocol::CoreError::{ code: "fonts", message: i18n::tr(lang, "core-misc.shareLooks.notTheFile") }
+  let last_percent = [0L]
+  let progress = fn(size : Int64) -> Unit {
+    if size > want_bytes {
+      return
+    }
+    sharing_put(st.sharing, file, size)
+    let percent = size * 100L / want_bytes
+    if percent != last_percent[0] {
+      last_percent[0] = percent
       self.fonts_changed()
-      match r {
-        Ok(b) => k(Ok((base_codec::json_obj([]), Some(b))))
-        Err(e) => k(Err(e))
+    }
+  }
+  self.fonts_download(host, url, Some(want_bytes), progress, fn(r : Result[AskReply, String]) {
+    match r {
+      Err(said) => over(Err(fonts_err(lang, said)))
+      Ok(reply) =>
+      if reply.status != 200 {
+        over(Err(fonts_status_err(lang, reply.status)))
+      } else {
+        if reply.body.length().to_int64() != want_bytes || crypto::sha256_hex(reply.body) != want_sha {
+          over(Err(not_the_file))
+          return
+        }
+        (host.kept.set_k)(present::share_looks_key(file), reply.body, fn(_s : Result[Unit, String]) {
+          over(Ok(reply.body))
+        })
       }
     }
-    let not_the_file = protocol::CoreError::{ code: "fonts", message: i18n::tr(lang, "core-misc.shareLooks.notTheFile") }
-    (host.fetch_k)("GET", url, [], None, fn(r : Result[AskReply, String]) {
-      match r {
-        Err(said) => over(Err(fonts_err(lang, said)))
-        Ok(reply) =>
-        if reply.status != 200 {
-          over(Err(fonts_status_err(lang, reply.status)))
-        } else {
-          let size = reply.body.length().to_int64()
-          if size > want_bytes {
-            over(Err(not_the_file))
-            return
-          }
-          sharing_put(st.sharing, file, size)
-          if size != want_bytes || crypto::sha256_hex(reply.body) != want_sha {
-            over(Err(not_the_file))
-            return
-          }
-          (host.kept.set_k)(present::share_looks_key(file), reply.body, fn(_s : Result[Unit, String]) { })
-          over(Ok(reply.body))
-        }
-      }
-    })
   })
 }

@@ -1,0 +1,380 @@
+import "base_codec"
+import "host_shim"
+import "mesh_door"
+import "mesh_wire"
+import "station_devices"
+
+// The mesh device-tools listener (`comma/tools/1`, station/src/mesh/tools.ts `serveTools`):
+// admits only control-plane gateways (`gateway_keys`), accepts concurrent bidirectional streams
+// per connection, reads one JSON request line up to 12 MiB (`LineStreamReader`) within 120 s,
+// dispatches through `PresenceTools` with gateway re-check on every request, writes one JSON
+// reply line, and finishes the stream.
+
+let TOOLS_ALPN_MAX_CONNS : Int = 32
+let TOOLS_ALPN_MAX_STREAMS : Int = 128
+let TOOLS_ALPN_MAX_LINE : Int = 12 * 1024 * 1024
+let TOOLS_ALPN_READ_DEADLINE_MS : Int64 = 120000L
+let TOOLS_ALPN_WRITE_DEADLINE_MS : Int64 = 15000L
+let TOOLS_ALPN_WS_GEN : Int64 = -1L
+
+enum ToolsAlpnStage {
+  ToolsReadLine
+  ToolsWaitAnswer
+  ToolsWriteReply
+  ToolsFinishStream
+}
+
+struct ToolsAlpnConn {
+  id : Int64
+  conn : Int64
+  remote : String
+  mut accept_call_id : Int64
+}
+
+struct ToolsAlpnStream {
+  id : Int64
+  conn_id : Int64
+  remote : String
+  stream : Int64
+  mut stage : ToolsAlpnStage
+  mut deadline : Int64
+  mut call_id : Int64
+  reader : mesh_wire::LineStreamReader
+}
+
+struct ToolsAlpnState {
+  conns : Map[Int64, ToolsAlpnConn]
+  by_accept_call : Map[Int64, Int64]
+  streams : Map[Int64, ToolsAlpnStream]
+  by_stream_call : Map[Int64, Int64]
+  by_async_id : Map[String, Int64]
+  mut next_conn : Int64
+  mut next_stream : Int64
+}
+
+fn ToolsAlpnState::new() -> ToolsAlpnState {
+  ToolsAlpnState::{
+    conns: Map::new(),
+    by_accept_call: Map::new(),
+    streams: Map::new(),
+    by_stream_call: Map::new(),
+    by_async_id: Map::new(),
+    next_conn: 0L,
+    next_stream: 0L,
+  }
+}
+
+fn tools_alpn_is_gateway(self : Plane, remote : String) -> Bool {
+  if self.client.store.removed() {
+    return false
+  }
+  match self.client.store.state {
+    Some(cs) => {
+      let gws = cs.gateway_keys.unwrap_or([])
+      for i in 0..<gws.length() {
+        if gws[i] == remote {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn Plane::tools_alpn_drop_conn(self : Plane, tc : ToolsAlpnConn, code : Int, reason : String) -> Unit {
+  let st = self.mesh_ops.tools_alpn
+  if tc.accept_call_id != 0L {
+    let _ = st.by_accept_call.remove(tc.accept_call_id)
+    tc.accept_call_id = 0L
+  }
+  let _ = st.conns.remove(tc.id)
+  self.release_accepted_conn(tc.conn)
+  let _ = self.issue(mesh_door::direct_conn_close(tc.conn, code, reason))
+}
+
+fn Plane::tools_alpn_drop_stream(self : Plane, ts : ToolsAlpnStream, reset~ : Bool = false) -> Unit {
+  let st = self.mesh_ops.tools_alpn
+  if ts.call_id != 0L {
+    let _ = st.by_stream_call.remove(ts.call_id)
+    ts.call_id = 0L
+  }
+  let _ = st.by_async_id.remove("alpn:" + ts.id.to_string())
+  let _ = st.streams.remove(ts.id)
+  if reset && ts.stream >= 0L {
+    let _ = self.issue(mesh_door::direct_istream_reset(ts.stream, 1))
+  }
+}
+
+fn Plane::tools_alpn_issue_stream(self : Plane, ts : ToolsAlpnStream, stage : ToolsAlpnStage, op : mesh_door::ShellEnvelope) -> Unit {
+  let st = self.mesh_ops.tools_alpn
+  if ts.call_id != 0L {
+    let _ = st.by_stream_call.remove(ts.call_id)
+  }
+  ts.stage = stage
+  let serial = self.issue(op)
+  ts.call_id = serial
+  st.by_stream_call.set(serial, ts.id)
+}
+
+fn Plane::tools_alpn_send_reply(self : Plane, ts : ToolsAlpnStream, reply_json : String, now : Int64) -> Unit {
+  ts.deadline = now + TOOLS_ALPN_WRITE_DEADLINE_MS
+  self.tools_alpn_issue_stream(ts, ToolsWriteReply, mesh_door::direct_istream_write(ts.stream, (reply_json + "\n").to_bytes()))
+}
+
+fn Plane::tools_alpn_accepted(self : Plane, handle : Int64, remote : String, _now : Int64) -> Unit {
+  if !tools_alpn_is_gateway(self, remote) {
+    self.release_accepted_conn(handle)
+    let _ = self.issue(mesh_door::direct_conn_close(handle, 1, "not_a_gateway"))
+    return
+  }
+  let st = self.mesh_ops.tools_alpn
+  if st.conns.length() >= TOOLS_ALPN_MAX_CONNS {
+    self.release_accepted_conn(handle)
+    let _ = self.issue(mesh_door::direct_conn_close(handle, 1, "too_many_connections"))
+    return
+  }
+  st.next_conn += 1L
+  let id = st.next_conn
+  let tc = ToolsAlpnConn::{ id: id, conn: handle, remote: remote, accept_call_id: 0L }
+  st.conns.set(id, tc)
+  let serial = self.issue(mesh_door::direct_conn_accept_bi(handle))
+  tc.accept_call_id = serial
+  st.by_accept_call.set(serial, id)
+}
+
+fn tools_alpn_wire_err(err : mesh_wire::WireError) -> String {
+  match err {
+    mesh_wire::WireError::HeadTooLarge(_) => "head too large"
+    mesh_wire::WireError::EndedMidLine => "stream ended mid-line"
+    mesh_wire::WireError::InvalidJson(msg) => msg
+    _ => "invalid tools request"
+  }
+}
+
+fn Plane::tools_alpn_dispatch_req(self : Plane, w : Option[World], ts : ToolsAlpnStream, req_j : base_codec::Json, now : Int64) -> Unit {
+  let async_id = "alpn:" + ts.id.to_string()
+  let st = self.mesh_ops.tools_alpn
+  st.by_async_id.set(async_id, ts.id)
+  ts.stage = ToolsWaitAnswer
+  ts.deadline = 0L
+  let immediate = match w {
+    Some(world) =>
+    self.tools.handle_async(
+      world,
+      self.client.store,
+      req_j,
+      async_id,
+      TOOLS_ALPN_WS_GEN,
+      self.inbox,
+      self.members.sink.is_some(),
+      self.client.key.id,
+      remote_id=Some(ts.remote),
+    )
+    None =>
+    Some(
+      self.tools.handle(
+        self.client.store,
+        req_j,
+        inbox=Some(self.inbox),
+        has_sessions=self.members.sink.is_some(),
+        station_id=self.client.key.id,
+        remote_id=Some(ts.remote),
+      ),
+    )
+  }
+  match immediate {
+    Some(resp) => {
+      let _ = st.by_async_id.remove(async_id)
+      self.tools_alpn_send_reply(ts, base_codec::json_stringify(resp), now)
+    }
+    None => ()
+  }
+}
+
+fn Plane::tools_alpn_completed(self : Plane, w : Option[World], d : host_shim::ShellDone, now : Int64) -> Bool {
+  let st = self.mesh_ops.tools_alpn
+  match st.by_accept_call.get(d.id) {
+    Some(cid) => {
+      let _ = st.by_accept_call.remove(d.id)
+      let tc = match st.conns.get(cid) {
+        Some(c) => c
+        None => return true
+      }
+      tc.accept_call_id = 0L
+      if d.error != "" {
+        self.tools_alpn_drop_conn(tc, 0, "tools connection ended")
+        return true
+      }
+      let sid = station_common::json_int64_field(decoded(d.json), "id").unwrap_or(-1L)
+      if sid < 0L {
+        self.tools_alpn_drop_conn(tc, 0, "tools connection ended")
+        return true
+      }
+      // Keep accepting concurrent streams on this gateway connection.
+      let next_accept = self.issue(mesh_door::direct_conn_accept_bi(tc.conn))
+      tc.accept_call_id = next_accept
+      st.by_accept_call.set(next_accept, tc.id)
+      if st.streams.length() >= TOOLS_ALPN_MAX_STREAMS {
+        let _ = self.issue(mesh_door::direct_istream_reset(sid, 1))
+        return true
+      }
+      st.next_stream += 1L
+      let stream_id = st.next_stream
+      let ts = ToolsAlpnStream::{
+        id: stream_id,
+        conn_id: tc.id,
+        remote: tc.remote,
+        stream: sid,
+        stage: ToolsReadLine,
+        deadline: now + TOOLS_ALPN_READ_DEADLINE_MS,
+        call_id: 0L,
+        reader: mesh_wire::LineStreamReader::new(max_line=TOOLS_ALPN_MAX_LINE),
+      }
+      st.streams.set(stream_id, ts)
+      self.tools_alpn_issue_stream(ts, ToolsReadLine, mesh_door::direct_istream_read(sid))
+      return true
+    }
+    None => ()
+  }
+  let stream_id = match st.by_stream_call.get(d.id) {
+    Some(id) => id
+    None => return false
+  }
+  let _ = st.by_stream_call.remove(d.id)
+  let ts = match st.streams.get(stream_id) {
+    Some(s) => s
+    None => return true
+  }
+  ts.call_id = 0L
+  match ts.stage {
+    ToolsReadLine => {
+      if d.error != "" {
+        self.tools_alpn_send_reply(ts, base_codec::json_stringify(station_devices::dt_err("invalid_request", d.error)), now)
+        return true
+      }
+      let chunk = d.bytes.unwrap_or(Bytes::new(0))
+      if chunk.length() == 0 {
+        ts.reader.mark_eof()
+      } else {
+        ts.reader.feed(chunk)
+      }
+      match ts.reader.try_line() {
+        Err(why) => self.tools_alpn_send_reply(ts, base_codec::json_stringify(station_devices::dt_err("invalid_request", tools_alpn_wire_err(why))), now)
+        Ok(None) =>
+        if chunk.length() == 0 {
+          self.tools_alpn_send_reply(ts, base_codec::json_stringify(station_devices::dt_err("invalid_request", "unexpected end of stream")), now)
+        } else {
+          self.tools_alpn_issue_stream(ts, ToolsReadLine, mesh_door::direct_istream_read(ts.stream))
+        }
+        Ok(Some(req_j)) => self.tools_alpn_dispatch_req(w, ts, req_j, now)
+      }
+      true
+    }
+    ToolsWriteReply => {
+      if d.error != "" {
+        self.tools_alpn_drop_stream(ts, reset=true)
+        return true
+      }
+      ts.deadline = now + TOOLS_ALPN_WRITE_DEADLINE_MS
+      self.tools_alpn_issue_stream(ts, ToolsFinishStream, mesh_door::direct_istream_finish(ts.stream))
+      true
+    }
+    ToolsFinishStream => {
+      self.tools_alpn_drop_stream(ts, reset=d.error != "")
+      true
+    }
+    ToolsWaitAnswer => true
+  }
+}
+
+fn Plane::tools_alpn_result(self : Plane, async_id : String, resp_json : String, now : Int64) -> Bool {
+  let st = self.mesh_ops.tools_alpn
+  let stream_id = match st.by_async_id.get(async_id) {
+    Some(id) => id
+    None => return false
+  }
+  let _ = st.by_async_id.remove(async_id)
+  let ts = match st.streams.get(stream_id) {
+    Some(s) => s
+    None => return false
+  }
+  self.tools_alpn_send_reply(ts, resp_json, now)
+  true
+}
+
+fn Plane::tools_alpn_tick(self : Plane, now : Int64) -> Unit {
+  let st = self.mesh_ops.tools_alpn
+  let timed_out_read : Array[ToolsAlpnStream] = []
+  let timed_out_write : Array[ToolsAlpnStream] = []
+  for id in st.streams.keys() {
+    let ts = st.streams[id]
+    if ts.deadline > 0L && now >= ts.deadline {
+      match ts.stage {
+        ToolsReadLine => timed_out_read.push(ts)
+        ToolsWriteReply | ToolsFinishStream => timed_out_write.push(ts)
+        ToolsWaitAnswer => ()
+      }
+    }
+  }
+  for ts in timed_out_read {
+    self.tools_alpn_send_reply(ts, base_codec::json_stringify(station_devices::dt_err("invalid_request", "tools request timed out")), now)
+  }
+  for ts in timed_out_write {
+    self.tools_alpn_drop_stream(ts, reset=true)
+  }
+}
+
+fn Plane::handle_tool_result_msg(self : Plane, call_id : String, req_ws_gen : Int64, resp_json : String, now : Int64, secs : Int64) -> Unit {
+  if req_ws_gen == TOOLS_ALPN_WS_GEN {
+    let _ = self.tools_alpn_result(call_id, resp_json, now)
+  } else {
+    let _ = self.take_tool_result(call_id, req_ws_gen, resp_json, now, secs)
+  }
+}
+
+fn Plane::handle_tool_proc_started_msg(self : Plane, call_id : String, req_ws_gen : Int64, tok : Int64, err_json : String, now : Int64, secs : Int64) -> Unit {
+  let kept_opt = self.tools.take_pending_proc(tok)
+  if req_ws_gen == TOOLS_ALPN_WS_GEN {
+    if self.mesh_ops.tools_alpn.by_async_id.contains(call_id) {
+      let resp_json = match kept_opt {
+        Some(kept) => base_codec::json_stringify(self.tools.register_started_proc(kept))
+        None => if err_json.length() > 0 { err_json } else { base_codec::json_stringify(station_devices::dt_err("failed", "process failed to start")) }
+      }
+      let _ = self.tools_alpn_result(call_id, resp_json, now)
+    } else {
+      match kept_opt { Some(kept) => stop_kept_proc(kept); None => () }
+    }
+  } else if req_ws_gen != self.tools.ws_gen || self.client.ws_handle.is_none() {
+    match kept_opt { Some(kept) => stop_kept_proc(kept); None => () }
+  } else {
+    let resp_json = match kept_opt {
+      Some(kept) => base_codec::json_stringify(self.tools.register_started_proc(kept))
+      None => if err_json.length() > 0 { err_json } else { base_codec::json_stringify(station_devices::dt_err("failed", "process failed to start")) }
+    }
+    let _ = self.take_tool_result(call_id, req_ws_gen, resp_json, now, secs)
+  }
+}
+
+fn Plane::tools_alpn_close_all(self : Plane) -> Unit {
+  let st = self.mesh_ops.tools_alpn
+  let sids : Array[Int64] = []
+  for sid in st.streams.keys() { sids.push(sid) }
+  for sid in sids {
+    match st.streams.get(sid) {
+      Some(ts) => self.tools_alpn_drop_stream(ts, reset=true)
+      None => ()
+    }
+  }
+  let cids : Array[Int64] = []
+  for cid in st.conns.keys() { cids.push(cid) }
+  for cid in cids {
+    match st.conns.get(cid) {
+      Some(tc) => self.tools_alpn_drop_conn(tc, 0, "station stopping")
+      None => ()
+    }
+  }
+  st.streams.clear()
+  st.by_stream_call.clear()
+  st.by_async_id.clear()
+}

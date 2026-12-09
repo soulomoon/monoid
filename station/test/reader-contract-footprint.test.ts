@@ -656,3 +656,95 @@ test("UTF-8 CJK filenames and invalid non-UTF-8 POSIX filenames match TS oracle 
     assert.equal(createdRawNonUtf8, true, "expected Linux tmpfs/ext4 to allow raw non-UTF-8 filename creation");
   }
 });
+
+test("--builder footprint --keep-open serves sequential requests on one process and exits 0 cleanly on EOF", async () => {
+  const root = freshDir("footprint-keep-open-");
+  writeSized(join(root, "src/index.ts"), 4096);
+  writeSized(join(root, "app/node_modules/pkg/a.js"), 16384);
+  const missing = join(root, "no-such-dir");
+
+  const refRoom = await measureRoomReference(root);
+  const refStop = await measuredUpToReference(root, 1024);
+
+  const child = spawn(CANDIDATE, ["--builder", "footprint", "--sep", sep, "--keep-open"], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  const parser = new StrictFrameParser();
+  let stderr = "";
+  let exited = false;
+  let onMessage: (() => void) | null = null;
+  child.stdout!.on("data", (chunk: Buffer) => {
+    parser.push(chunk);
+    onMessage?.();
+  });
+  child.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code, signal) => { exited = true; resolve({ code, signal }); });
+  });
+
+  const ask = async (line: string): Promise<FootprintRawResponse> => {
+    const before = parser.messages.length;
+    child.stdin!.write(`${line}\n`);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`keep-open request timed out (stderr: ${stderr})`)), CHILD_TIMEOUT_MS);
+      const check = () => {
+        if (parser.messages.length > before) {
+          clearTimeout(timer);
+          onMessage = null;
+          resolve();
+        }
+      };
+      onMessage = check;
+      check();
+    });
+    assert.equal(exited, false, "keep-open worker must stay alive while stdin remains open");
+    return parser.messages[before] as FootprintRawResponse;
+  };
+
+  try {
+    // 1. Full room with rebuildables
+    const r1 = await ask(JSON.stringify({ path: root, base: normalize(root), finding: true, strict: false, maxEntries: MEASURE_ROOM.maxEntries, maxDurationMs: MEASURE_ROOM.maxDurationMs }));
+    assert.deepEqual({ bytes: r1.size, rebuild: r1.rebuild ?? [], complete: r1.complete }, refRoom);
+
+    // 2. Early stopAfter
+    const r2 = await ask(JSON.stringify({ path: root, base: normalize(root), finding: false, strict: true, stopAfter: 1024, maxEntries: MEASURE_UP_TO.maxEntries, maxDurationMs: MEASURE_UP_TO.maxDurationMs }));
+    assert.equal(r2.size, refStop.bytes);
+    assert.equal(r2.complete, false);
+    assert.equal(r2.enough, true);
+
+    // 3. Missing directory
+    const r3 = await ask(JSON.stringify({ path: missing, base: normalize(missing), finding: false, strict: true, maxEntries: MEASURE_UP_TO.maxEntries, maxDurationMs: MEASURE_UP_TO.maxDurationMs }));
+    assert.deepEqual(r3, { size: 0, complete: true });
+
+    // 4. Malformed JSON followed by valid NUL check — worker stays synced
+    const r4 = await ask("{bad json");
+    assert.deepEqual(r4, { error: "not JSON", code: "EINVAL" });
+
+    const r5 = await ask(JSON.stringify({ path: `${root}\0bad`, base: normalize(root), finding: false, strict: true }));
+    assert.deepEqual(r5, { error: "path must not contain NUL bytes", code: "EINVAL" });
+
+    // 5. Trailing unterminated fragment at EOF exits 0 quietly with zero extra replies (bounded by deadline).
+    child.stdin!.end('{"path":"/tmp"}');
+    const done = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        void closed.finally(() => reject(new Error(`keep-open worker did not exit on EOF within ${CHILD_TIMEOUT_MS}ms (stderr: ${stderr})`)));
+      }, CHILD_TIMEOUT_MS);
+      closed.then(
+        (res) => { clearTimeout(timer); resolve(res); },
+        (err) => { clearTimeout(timer); reject(err); },
+      );
+    });
+    assert.equal(done.code, 0, `expected exit 0 on EOF (stderr: ${stderr})`);
+    assert.equal(done.signal, null);
+    assert.equal(parser.messages.length, 5);
+    parser.assertCleanEof();
+  } finally {
+    if (!exited) {
+      child.kill("SIGKILL");
+      await closed.catch(() => {});
+    }
+  }
+});

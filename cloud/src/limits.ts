@@ -23,3 +23,11 @@ export const LIMITS = {
 
 /** Trace batches each sender may send a minute (tracing.ts): a client or station sends one every few seconds at most. */
 export const TELEMETRY_BATCHES_PER_MINUTE = 60;
+
+/** Per-IP burst and auth-failure limits for Admin (`sfa_`) and Provisioning (`sfpk_`) API keys (login.ts `LoginLimiter`). */
+export const API_KEY_RATE = {
+  windowSec: 60,
+  maxReq: 120,
+  failWindowSec: 60,
+  maxFail: 10,
+} as const;

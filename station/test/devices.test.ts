@@ -19,7 +19,7 @@ import { AirPlayError, type AirPlayAdapter, type AirPlayControlAction, type AirP
 import { PyAtvAdapter, airplayWorkerScript } from "../src/devices/airplay/worker.ts";
 import { DeviceRegistry } from "../src/devices/registry.ts";
 import { reachDevice } from "../src/devices/connect.ts";
-import { reachedAt } from "../src/devices/tool.ts";
+import { deviceTools, reachedAt } from "../src/devices/tool.ts";
 import { Forwards } from "../src/mesh/peer-forward.ts";
 import { DeviceRefused, PEER_HTTP_ALPN, PeerHttp, peerNamed, serveHttp } from "../src/mesh/peer-http.ts";
 import { PEER_ALPN } from "../src/mesh/peer.ts";
@@ -727,4 +727,17 @@ for raw in sys.stdin:
     await adapter.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("empty device_list tells agents to request Android phones directly via device_use", async () => {
+  const [listTool] = deviceTools({
+    list: async () => [],
+    use: async () => "",
+    done: async () => "",
+    control: async () => "",
+  });
+  const text = await listTool!.run("s1", {});
+  assert.match(text, /device_use/);
+  assert.match(text, /owner-email/);
+  assert.match(text, /does not appear here beforehand/);
 });

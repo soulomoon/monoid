@@ -109,7 +109,10 @@ export function bridge(port: MessagePort, { call, station, service, serve, strea
         post({ id: asked.id, end: true });
       },
       (error: unknown) => { if (!stop.signal.aborted) post({ id: asked.id, error: failure(error) }); },
-    ).finally(() => running.delete(key));
+    ).finally(() => {
+      cached.finish();
+      running.delete(key);
+    });
   };
   const socket = (sid: string, path: string, protocols: string[]) => {
     const stop = new AbortController();

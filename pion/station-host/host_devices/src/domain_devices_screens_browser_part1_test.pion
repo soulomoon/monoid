@@ -1,0 +1,423 @@
+import "adb_wire_proto"
+import "base_codec"
+import "grant_proto"
+import "host_runtime"
+import "sqlite_ffi"
+import "station_sys"
+
+fn d3_dev_req(
+  id : String,
+  session : String,
+  chat : String,
+  status : grant_proto::GrantStatus,
+  thread : Option[Int64] = None,
+  card_ts : Option[String] = None,
+) -> grant_proto::PhoneRequestRecord {
+  grant_proto::PhoneRequestRecord::{
+    id: id,
+    session: session,
+    chat: chat,
+    owner: "person@example.com",
+    reason: "debug",
+    at: 1800000000L,
+    status: status,
+    grant_scope: None,
+    exp: None,
+    thread: thread,
+    card_ts: card_ts,
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+}
+
+fn d3_seed_outbox_rig(store : DevicesStore) -> Int64 {
+  let ddl =
+  "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, title TEXT, auto_title TEXT);" +
+  "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT, author TEXT, text TEXT, at INTEGER, card TEXT, PRIMARY KEY(thread, n));"
+  debug_assert(store.db.exec(ddl).is_ok(), "create threads/entries")
+  debug_assert(store.ensure_card_outbox().is_ok(), "ensure_card_outbox")
+  let card_json = "{\"type\":\"options\",\"adb\":{\"request\":\"p1\",\"reason\":\"debug\"}}"
+  let tx_res = store.with_immediate_tx(fn() -> Result[Unit, String] {
+    if !store.db.exec("INSERT INTO sessions(key,workspace,ws) VALUES('agent','/tmp/agent','work')").is_ok() {
+      return Err("insert session")
+    }
+    if !store.db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title) VALUES(1,'ember','CHAT','phone',NULL,NULL)").is_ok() {
+      return Err("insert thread")
+    }
+    let ins_m = match store.db.prepare("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,?1,'message',?2,'person','p','other',?1)") {
+      Ok(s) => s
+      Err(e) => return Err(sql_err(e))
+    }
+    for n in 1..<101 {
+      let _ = ins_m.reset()
+      let _ = ins_m.bind_int64(1, n.to_int64())
+      let _ = ins_m.bind_text(2, "other-" + n.to_string())
+      let _ = ins_m.step()
+    }
+    let _ = ins_m.finalize()
+    let ins_e = match store.db.prepare("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'person','p','other edit',?1)") {
+      Ok(s) => s
+      Err(e) => return Err(sql_err(e))
+    }
+    for n in 101..<201 {
+      let _ = ins_e.reset()
+      let _ = ins_e.bind_int64(1, n.to_int64())
+      let _ = ins_e.bind_int64(2, (n - 100).to_int64())
+      let _ = ins_e.step()
+    }
+    let _ = ins_e.finalize()
+    let ins_c = match store.db.prepare("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,201,'message','card','agent','agent','question',201,?1)") {
+      Ok(s) => s
+      Err(e) => return Err(sql_err(e))
+    }
+    let _ = ins_c.bind_text(1, card_json)
+    let _ = ins_c.step()
+    let _ = ins_c.finalize()
+    Ok(())
+  })
+  debug_assert(tx_res.is_ok(), "seed 201 entries in tx")
+  let req = d3_dev_req("p1", "agent", "CHAT/phone", grant_proto::GrantStatus::Pending, thread=Some(1L), card_ts=Some("card"))
+  debug_assert(store.create_phone_request(req).is_ok(), "create pending p1")
+  1L
+}
+
+fn d3_read_outbox_edit_outcomes(db : sqlite_ffi::Db, thread : Int64) -> Array[String] {
+  let out : Array[String] = []
+  let stmt = match db.prepare("SELECT card FROM entries WHERE thread = ?1 AND kind = 'edit' AND target = 201 ORDER BY n ASC") {
+    Ok(s) => s
+    Err(e) => panic(sql_err(e))
+  }
+  let _ = stmt.bind_int64(1, thread)
+  while stmt.step() == sqlite_ffi::SQLITE_ROW {
+    let card_s = stmt.column_text(0)
+    match base_codec::json_parse(card_s) {
+      Ok(v) => match base_codec::json_get(v, "adb") {
+        Some(adb_v) => match base_codec::json_get(adb_v, "outcome") {
+          Some(o) => out.push(base_codec::json_stringify(o))
+          None => ()
+        }
+        None => ()
+      }
+      Err(_) => ()
+    }
+  }
+  let _ = stmt.finalize()
+  out
+}
+
+fn d3_count_rows(db : sqlite_ffi::Db, sql : String) -> Int {
+  let stmt = match db.prepare(sql) { Ok(s) => s; Err(e) => panic(sql_err(e)) }
+  let n = if stmt.step() == sqlite_ffi::SQLITE_ROW { stmt.column_int64(0).to_int() } else { 0 }
+  let _ = stmt.finalize()
+  n
+}
+
+// ── 1. adb-grant-title-bounded.test.ts ──
+
+test "parity(adb-grant-title-bounded): known title, chat/stillfail, and empty/mention-only skip latest lookup (0 calls) and cap UTF-8 safely" {
+  let store = match DevicesStore::open(":memory:", "w") { Ok(s) => s; Err(e) => panic(e) }
+  let ddl =
+  "ALTER TABLE sessions ADD COLUMN title TEXT;" +
+  "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, title TEXT, auto_title TEXT);" +
+  "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, joined_at INTEGER NOT NULL, left_at INTEGER);" +
+  "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT, author TEXT, text TEXT, at INTEGER, card TEXT, PRIMARY KEY(thread, n));"
+  debug_assert(store.db.exec(ddl).is_ok(), "ddl")
+
+  let cjk_30 = "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中"
+  let cjk_26 = "中中中中中中中中中中中中中中中中中中中中中中中中中中"
+  let seed_ok = store.with_immediate_tx(fn() -> Result[Unit, String] {
+    if !store.db.exec("INSERT INTO sessions(key,workspace,ws,title) VALUES('s','/tmp/s','w',NULL)").is_ok() { return Err("session") }
+    if !store.db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title) VALUES(1,'ember','CHAT','own','Own title',NULL)").is_ok() { return Err("own") }
+    if !store.db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title) VALUES(2,'chat','CHAT','sf_unnamed',NULL,NULL)").is_ok() { return Err("sf") }
+    if !store.db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title) VALUES(3,'slack','C','empty',NULL,NULL)").is_ok() { return Err("empty") }
+    if !store.db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title) VALUES(4,'slack','C','mention',NULL,NULL)").is_ok() { return Err("mention") }
+    if !store.db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title) VALUES(5,'slack','C','words',NULL,NULL)").is_ok() { return Err("words") }
+    if !store.db.exec("INSERT INTO thread_sessions(thread,session,joined_at,left_at) VALUES(1,'s',1,NULL),(2,'s',2,NULL),(3,'s',3,NULL),(4,'s',4,NULL),(5,'s',5,NULL)").is_ok() { return Err("joins") }
+    if !store.db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(4,1,'message','m4','person','p','<@U123>',10,NULL)").is_ok() { return Err("m4") }
+    let ins_cjk = match store.db.prepare("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(5,1,'message','m5','person','p',?1,11,NULL)") {
+      Ok(s) => s
+      Err(e) => return Err(sql_err(e))
+    }
+    let _ = ins_cjk.bind_text(1, cjk_30)
+    let _ = ins_cjk.step()
+    let _ = ins_cjk.finalize()
+    Ok(())
+  })
+  debug_assert(seed_ok.is_ok(), "seed")
+
+  let mut latest_calls = 0
+  let spy_latest = fn() -> Option[(Int64, String, String, Option[String], Option[String])] {
+    latest_calls = latest_calls + 1
+    latest_session_thread_row(store.db, "s")
+  }
+
+  // 1. Named own chat, unnamed chat/stillfail, empty slack, and mention-only slack: ZERO latest lookups!
+  debug_assert(store.grant_chat_title_with(d3_dev_req("p", "s", "CHAT/own", grant_proto::GrantStatus::Pending), spy_latest) == Some("Own title"), "known own title")
+  debug_assert(latest_calls == 0, "known own title must not query latest")
+  debug_assert(store.grant_chat_title_with(d3_dev_req("p", "s", "CHAT/sf_unnamed", grant_proto::GrantStatus::Pending), spy_latest) is None, "unnamed chat/stillfail")
+  debug_assert(latest_calls == 0, "chat/stillfail must not query latest")
+  debug_assert(store.grant_chat_title_with(d3_dev_req("p", "s", "C/empty", grant_proto::GrantStatus::Pending), spy_latest) == Some("C"), "unnamed slack without text")
+  debug_assert(latest_calls == 0, "empty slack must not query latest")
+  debug_assert(store.grant_chat_title_with(d3_dev_req("p", "s", "C/mention", grant_proto::GrantStatus::Pending), spy_latest) == Some("C"), "mention-only slack")
+  debug_assert(latest_calls == 0, "mention-only slack must not query latest")
+
+  // 2. Unnamed slack with real CJK text (90 UTF-8 bytes) IS latest -> 1 lookup, UTF-8 safe cap to 78 bytes (26 chars).
+  let capped = store.grant_chat_title_with(d3_dev_req("p", "s", "C/words", grant_proto::GrantStatus::Pending), spy_latest)
+  debug_assert(capped == Some(cjk_26), "UTF-8 safe 80-byte cap keeps 26 complete CJK chars (78 bytes)")
+  debug_assert(latest_calls == 1, "unnamed slack with text queries latest exactly once")
+
+  // 3. Missing original chat falls back to latest -> 1 lookup.
+  let fallback = store.grant_chat_title_with(d3_dev_req("p", "s", "C/missing", grant_proto::GrantStatus::Pending), spy_latest)
+  debug_assert(fallback == Some(cjk_26), "missing chat falls back to latest")
+  debug_assert(latest_calls == 2, "missing chat queries latest once")
+
+  // 4. Scale to 40, then 400 extra Slack threads: known own title still makes 0 latest calls.
+  let mut next_id = 10
+  for target_count in [40, 400] {
+    let batch = store.with_immediate_tx(fn() -> Result[Unit, String] {
+      let ins_t = match store.db.prepare("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title) VALUES(?1,'slack','C',?2,NULL,NULL)") { Ok(s) => s; Err(e) => return Err(sql_err(e)) }
+      let ins_m = match store.db.prepare("INSERT INTO thread_sessions(thread,session,joined_at,left_at) VALUES(?1,'s',?1,NULL)") { Ok(s) => s; Err(e) => return Err(sql_err(e)) }
+      while next_id < target_count + 10 {
+        let _ = ins_t.reset()
+        let _ = ins_t.bind_int64(1, next_id.to_int64())
+        let _ = ins_t.bind_text(2, "extra-" + next_id.to_string())
+        let _ = ins_t.step()
+        let _ = ins_m.reset()
+        let _ = ins_m.bind_int64(1, next_id.to_int64())
+        let _ = ins_m.step()
+        next_id = next_id + 1
+      }
+      let _ = ins_t.finalize()
+      let _ = ins_m.finalize()
+      Ok(())
+    })
+    debug_assert(batch.is_ok(), "insert extra threads")
+    let before = latest_calls
+    debug_assert(store.grant_chat_title_with(d3_dev_req("p", "s", "CHAT/own", grant_proto::GrantStatus::Pending), spy_latest) == Some("Own title"), "known own title at scale")
+    debug_assert(latest_calls == before, "zero latest lookups even with 400 extra chats")
+  }
+  store.close()
+}
+
+// ── 2. adb-send.test.ts ──
+
+test "parity(adb-send): stage_phone_send_file dedups content-addressed upload and PhoneFetchFold handles progress/path/error/EOF/old-app prompts" {
+  let base_tmp = station_sys::tmpdir()
+  let dir = base_tmp + "/sf-d3-adb-send-" + station_sys::random_hex(6).unwrap_or("s")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir ws")
+  let apk_path = dir + "/app.apk"
+  debug_assert(station_sys::write_file_atomic(apk_path, "apk bytes".to_bytes(), mode=420), "write app.apk")
+  let tok = host_runtime::CancelToken::new()
+
+  let first = match stage_phone_send_file(dir, "app.apk", "", tok) { Ok(u) => u; Err(e) => panic("stage first: " + e) }
+  debug_assert(first.size == 9L && first.name.ends_with("-app.apk") && first.name.length() == 24, "16-hex prefix + -app.apk")
+  let st1 = match station_sys::lstat_raw(first.staged_path) { Some(s) => s; None => panic("lstat 1") }
+  let second = match stage_phone_send_file(dir, apk_path, "", tok) { Ok(u) => u; Err(e) => panic("stage second: " + e) }
+  debug_assert(second.name == first.name && second.size == first.size, "second stage identical")
+  let st2 = match station_sys::lstat_raw(first.staged_path) { Some(s) => s; None => panic("lstat 2") }
+  debug_assert(st1 == st2, "reused existing staged file without overwriting")
+  match read_staged_part(first.staged_path, 4L, 5) {
+    Ok(part) => debug_assert(part.to_string() == "bytes", "ranged read_staged_part")
+    Err(e) => panic("read_staged_part: " + e)
+  }
+  debug_assert(station_sys::write_file_atomic(apk_path, "other bytes".to_bytes(), mode=420), "overwrite app.apk")
+  let changed = match stage_phone_send_file(dir, "app.apk", "", tok) { Ok(u) => u; Err(e) => panic("stage changed: " + e) }
+  debug_assert(changed.name != first.name && changed.size == 11L, "new content -> new hash name")
+  match stage_phone_send_file(dir, "none.apk", "", tok) {
+    Ok(_) => panic("expected error for missing file")
+    Err(e) => debug_assert(e.contains("no such file"), "missing file error: " + e)
+  }
+
+  // PhoneFetchFold: Branch 1 (progress callbacks + completion path)
+  let heard : Array[Int64] = []
+  let f1 = PhoneFetchFold::new(first)
+  debug_assert(f1.step_line("{\"at\":4}", fn(a) { heard.push(a) }) is None, "at 4")
+  debug_assert(f1.step_line("{\"at\":9}", fn(a) { heard.push(a) }) is None, "at 9")
+  match f1.step_line("{\"path\":\"/sdcard/x/app.apk\"}", fn(a) { heard.push(a) }) {
+    Some(Ok(out)) => debug_assert(out.saved_path == "/sdcard/x/app.apk" && out.last_at == 9L && out.size == 9L, "done outcome")
+    _ => panic("expected Ok outcome")
+  }
+  debug_assert(heard.length() == 2 && heard[0] == 4L && heard[1] == 9L, "heard progress [4, 9]")
+
+  // PhoneFetchFold: Branch 2 (error with at -> old=false + resume prompt)
+  let f2 = PhoneFetchFold::new(first)
+  let _ = f2.step_line("{\"at\":4}", fn(_) {})
+  match f2.step_line("{\"error\":\"the link went\",\"at\":4}", fn(_) {}) {
+    Some(Err(fail)) => {
+      debug_assert(!fail.old && fail.at == 4L && fail.error == "the link went", "mid-fetch error preserves at")
+      debug_assert(
+        format_phone_send_failure(fail) == "Not all there: the phone has 4 of 9 bytes (the link went). Call phone_send again to go on from there.",
+        "resume prompt matches Node",
+      )
+    }
+    _ => panic("expected Err failure")
+  }
+
+  // PhoneFetchFold: Branch 3 (premature stream EOF after at:4 -> read_ndjson_line_with_carry returns "peer closed stream before line")
+  let f3 = PhoneFetchFold::new(first)
+  let _ = f3.step_line("{\"at\":4}", fn(_) {})
+  let eof_fail = f3.finish_err("peer closed stream before line")
+  debug_assert(!eof_fail.old && eof_fail.at == 4L && eof_fail.error == "the phone ended the fetch", "eof failure preserves at")
+  debug_assert(
+    format_phone_send_failure(eof_fail) == "Not all there: the phone has 4 of 9 bytes (the phone ended the fetch). Call phone_send again to go on from there.",
+    "eof resume prompt matches Node",
+  )
+
+  // PhoneFetchFold: Branch 4 (old app refusal without at -> old=true + adb push prompt)
+  let f4 = PhoneFetchFold::new(first)
+  match f4.step_line("{\"error\":\"无法识别的通道\"}", fn(_) {}) {
+    Some(Err(fail)) => {
+      debug_assert(fail.old && fail.at == 0L && fail.error == "无法识别的通道", "old app detected")
+      debug_assert(
+        format_phone_send_failure(fail) == "The still.fail app on the phone is too old to take files this way: use adb push, or ask its person to update the app.",
+        "old-app prompt matches Node",
+      )
+    }
+    _ => panic("expected old-app Err")
+  }
+
+  let _ = station_sys::unlink(first.staged_path)
+  let _ = station_sys::unlink(changed.staged_path)
+  let _ = station_sys::rmdir(dir + "/uploads")
+  let _ = station_sys::unlink(apk_path)
+  let _ = station_sys::rmdir(dir)
+}
+
+// ── 3. phone-outcome-outbox.test.ts (driven through real production handlers + whole-JSON equality) ──
+
+test "parity(phone-outcome-outbox): decide+link close card immediately and replay exact ordered outcomes" {
+  let store = match DevicesStore::open(":memory:", "work") { Ok(s) => s; Err(e) => panic(e) }
+  let thread = d3_seed_outbox_rig(store)
+  let rep1 : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, 1800000000000L, 1800000000L, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "person@example.com", workspace: "work",
+    grant_scope: Some(grant_proto::GrantScope::Hour), thread: Some(thread), card_n: Some(201L),
+  }, rep1)
+  debug_assert(rep1.recv().unwrap_or(Err("closed")).is_ok(), "decide hour ok")
+  debug_assert(store.is_card_closed(thread, 201L) == Ok(true), "card 201 closed immediately")
+
+  notify_phone_link_change(store, [], "person@example.com", "work", "connected", 1800000001000L)
+  debug_assert(store.card_outcome_heads_count() == Ok(0), "heads drained")
+  let edits = d3_read_outbox_edit_outcomes(store.db, thread)
+  debug_assert(edits.length() == 2, "2 edit entries written")
+  debug_assert(edits[0] == "{\"status\":\"granted\",\"scope\":\"hour\"}", "edit 0 exact: " + edits[0])
+  debug_assert(edits[1] == "{\"status\":\"granted\",\"scope\":\"hour\",\"link\":\"connected\"}", "edit 1 exact: " + edits[1])
+  store.close()
+}
+
+test "parity(phone-outcome-outbox): trigger failure on card_outbox rolls back handle_decide_phone_grant status, closed_cards, and heads" {
+  let store = match DevicesStore::open(":memory:", "work") { Ok(s) => s; Err(e) => panic(e) }
+  let thread = d3_seed_outbox_rig(store)
+  debug_assert(
+    store.db.exec("CREATE TRIGGER fail_phone_outcome BEFORE INSERT ON card_outbox BEGIN SELECT RAISE(ABORT,'queue failed'); END").is_ok(),
+    "create abort trigger",
+  )
+  let rep : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(store, 1800000000000L, 1800000000L, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "person@example.com", workspace: "work",
+    grant_scope: Some(grant_proto::GrantScope::Hour), thread: Some(thread), card_n: Some(201L),
+  }, rep)
+  match rep.recv().unwrap_or(Ok("")) {
+    Ok(_) => panic("expected rollback on trigger abort")
+    Err(e) => debug_assert(e.contains("queue failed"), "error mentions queue failed: " + e)
+  }
+  match store.get_phone_request("p1") {
+    Ok(Some(r)) => debug_assert(r.status is grant_proto::GrantStatus::Pending, "status rolled back to pending")
+    _ => panic("expected p1 pending")
+  }
+  debug_assert(d3_count_rows(store.db, "SELECT COUNT(*) FROM closed_cards WHERE thread = 1") == 0, "closed_cards rolled back")
+  debug_assert(store.card_outcome_heads_count() == Ok(0), "card_outbox_head empty")
+  store.close()
+}
+
+test "parity(phone-outcome-outbox): denied, decide->sign->link->revoke 4-step prod sequence, expiry sweep, and restart handover edit" {
+  // Case A: denied via handle_decide_phone_grant -> exact {"status":"denied"} (no why field)
+  let s1 = match DevicesStore::open(":memory:", "work") { Ok(s) => s; Err(e) => panic(e) }
+  let th1 = d3_seed_outbox_rig(s1)
+  let r_den : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(s1, 1800000000000L, 1800000000L, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "person@example.com", workspace: "work",
+    grant_scope: None, thread: Some(th1), card_n: Some(201L),
+  }, r_den)
+  debug_assert(r_den.recv().unwrap_or(Err("closed")).is_ok(), "decide denied ok")
+  debug_assert(s1.is_card_closed(th1, 201L) == Ok(true), "denied card closed")
+  let e1 = d3_read_outbox_edit_outcomes(s1.db, th1)
+  debug_assert(e1.length() == 1 && e1[0] == "{\"status\":\"denied\"}", "denied edit exact: " + e1[0])
+  s1.close()
+
+  // Case B: decide -> sign_phone_request -> notify_phone_link_change -> handle_revoke_phone_grant
+  let s2 = match DevicesStore::open(":memory:", "work") { Ok(s) => s; Err(e) => panic(e) }
+  let th2 = d3_seed_outbox_rig(s2)
+  let r_dec : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(s2, 1800000000000L, 1800000000L, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "person@example.com", workspace: "work",
+    grant_scope: Some(grant_proto::GrantScope::Hour), thread: Some(th2), card_n: Some(201L),
+  }, r_dec)
+  debug_assert(r_dec.recv().unwrap_or(Err("closed")).is_ok(), "step 1 decide")
+  let signed_body = base_codec::json_obj([("body", base_codec::json_str("signed")), ("sig", base_codec::json_str("signature"))])
+  debug_assert(s2.sign_phone_request("person@example.com", "p1", "work", signed_body, now_ms=1800000001000L).is_ok(), "step 2 sign")
+  debug_assert(s2.replay_card_outcomes(1800000001000L) == Ok(1), "replay sign")
+  notify_phone_link_change(s2, [], "person@example.com", "work", "connected", 1800000002000L)
+  let r_rev : Channel[Result[Unit, String]] = Channel::new(1)
+  handle_revoke_phone_grant(s2, Map::new(), Map::new(), 1800000003000L, 1800000003L, "p1", "person@example.com", "work", r_rev)
+  debug_assert(r_rev.recv().unwrap_or(Err("closed")).is_ok(), "step 4 revoke")
+  let e2 = d3_read_outbox_edit_outcomes(s2.db, th2)
+  debug_assert(e2.length() == 4, "4 edits in order")
+  debug_assert(e2[0] == "{\"status\":\"granted\",\"scope\":\"hour\"}", "e2[0]: " + e2[0])
+  debug_assert(e2[1] == "{\"status\":\"granted\",\"scope\":\"hour\"}", "e2[1]: " + e2[1])
+  debug_assert(e2[2] == "{\"status\":\"granted\",\"scope\":\"hour\",\"link\":\"connected\"}", "e2[2]: " + e2[2])
+  debug_assert(e2[3] == "{\"status\":\"ended\",\"scope\":\"hour\",\"why\":\"已收回\"}", "e2[3]: " + e2[3])
+  s2.close()
+
+  // Case C: expiry sweep via sweep_expired_phone_tunnels -> exact {"status":"ended","scope":"hour","why":"授权已到期"}
+  let s3 = match DevicesStore::open(":memory:", "work") { Ok(s) => s; Err(e) => panic(e) }
+  let th3 = d3_seed_outbox_rig(s3)
+  let r_exp : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(s3, 1800000000000L, 1800000000L, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "person@example.com", workspace: "work",
+    grant_scope: Some(grant_proto::GrantScope::Hour), thread: Some(th3), card_n: Some(201L),
+  }, r_exp)
+  debug_assert(r_exp.recv().unwrap_or(Err("closed")).is_ok(), "grant before expiry")
+  let doors3 : Map[String, ActiveDoor] = Map::new()
+  doors3.set("p1", ActiveDoor::{ grant_id: "p1", port: 0, adb_server_port: 0, adb_server_pid: 0, adb_door_token: None, token: host_runtime::CancelToken::new(), tunnel_tokens: [], internal_tokens: [] })
+  let _ = sweep_expired_phone_tunnels(s3, doors3, Map::new(), [], 1800004000000L, 1800004000L)
+  let e3 = d3_read_outbox_edit_outcomes(s3.db, th3)
+  debug_assert(e3.length() == 2 && e3[1] == "{\"status\":\"ended\",\"scope\":\"hour\",\"why\":\"授权已到期\"}", "expiry sweep exact: " + e3[1])
+  s3.close()
+
+  // Case D: file-backed restart persistence & handover following preceding station's edit
+  let base_tmp = station_sys::tmpdir()
+  let dir = base_tmp + "/sf-d3-outbox-restart-" + station_sys::random_hex(6).unwrap_or("r")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir restart dir")
+  let db_path = dir + "/stillfail.db"
+  let s4 = match DevicesStore::open(db_path, "work") { Ok(s) => s; Err(e) => panic(e) }
+  let th4 = d3_seed_outbox_rig(s4)
+  let r_rst : Channel[Result[String, String]] = Channel::new(1)
+  handle_decide_phone_grant(s4, 1800000000000L, 1800000000L, grant_proto::PhoneDecideRequest::{
+    request_id: "p1", email: "person@example.com", workspace: "work",
+    grant_scope: Some(grant_proto::GrantScope::Hour), thread: Some(th4), card_n: Some(201L),
+  }, r_rst)
+  debug_assert(r_rst.recv().unwrap_or(Err("closed")).is_ok(), "decide before sign")
+  // Queue a sign outcome without replaying yet (simulating crash/handover before worker drains).
+  debug_assert(s4.sign_phone_request("person@example.com", "p1", "work", signed_body, now_ms=1800000001000L).is_ok(), "queued sign before restart")
+  debug_assert(s4.card_outcome_heads_count() == Ok(1), "1 head persisted before restart")
+  // Preceding station wrote an edit at n=203 before exiting.
+  debug_assert(
+    s4.db.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(1,203,'edit',201,'agent','agent','question',1800000002000,'{\"type\":\"options\",\"adb\":{\"request\":\"p1\",\"outcome\":{\"status\":\"granted\",\"scope\":\"hour\"}}}')").is_ok(),
+    "preceding station edit",
+  )
+  s4.close()
+
+  let s5 = match DevicesStore::open(db_path, "work") { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(s5.card_outcome_heads_count() == Ok(1), "head survived restart")
+  debug_assert(s5.replay_card_outcomes(1800000005000L) == Ok(1), "replayed after restart")
+  debug_assert(d3_count_rows(s5.db, "SELECT MAX(n) FROM entries WHERE thread = 1") == 204, "replayed edit follows preceding station's n=203 as n=204")
+  s5.close()
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}

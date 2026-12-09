@@ -163,6 +163,23 @@ test("the client core says every station key, and the pills' words and classes o
   assert.throws(() => generateClientCore(root), /colour is read by no client/);
 });
 
+test("a station.refused.json key reaches the station catalog and the client core, and the notice classes stay as they were", () => {
+  const base = repo({ [VIEW]: SAYS });
+  const root = repo({ [VIEW]: SAYS }, (_lang, p) => {
+    p["station.refused"] = { "station.refused.thing": "拒绝了 {what}" };
+  });
+  const station = run({ targets: ["station"], check: false, root });
+  assert.deepEqual(station, []);
+  assert.match(readFileSync(join(root, STATION_OUT), "utf8"), /"station\.refused\.thing" => Some/);
+  assert.match(generateClientCore(root), /"station\.refused\.thing" => Some\(LangEntries/);
+  // notice-codes.json is untouched, so what the notice classes say does not change
+  const codes = (r: string) => {
+    run({ targets: ["client-core"], check: false, root: r });
+    return readFileSync(join(r, CLIENT_CORE_STATION_CODES_OUT), "utf8");
+  };
+  assert.equal(codes(root), codes(base));
+});
+
 test("the client core's sources are its own files, not the catalog's or the notice classes the generator writes", () => {
   const root = repo({ [VIEW]: SAYS, "client/i18n/notice-codes.json": JSON.stringify({ "station.ok": {} }) });
   assert.deepEqual(run({ targets: ["client-core"], check: false, root }), []);

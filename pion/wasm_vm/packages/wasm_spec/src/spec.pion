@@ -1,0 +1,338 @@
+///| Replays official spec-test bundles (`tests/spec/*.bin`, made by
+///| `tests/gen/wast2bundle.py`) against `wasm_vm`, with the standard `spectest` host
+///| module. Every command is checked; text-format-only commands are counted as skipped.
+
+import "wasm_vm"
+
+pub struct SpecResult {
+  mut passed : Int
+  mut failed : Int
+  mut skipped : Int
+  failures : Array[String]
+}
+
+struct BR {
+  b : Bytes
+  mut pos : Int
+}
+
+fn BR::u8(self : BR) -> Int {
+  let v = self.b[self.pos].to_int()
+  self.pos += 1
+  v
+}
+
+fn BR::u32(self : BR) -> Int {
+  let v = self.b.read_i32_le(self.pos)
+  self.pos += 4
+  v
+}
+
+fn BR::u64(self : BR) -> Int64 {
+  let v = self.b.read_i64_le(self.pos)
+  self.pos += 8
+  v
+}
+
+fn BR::str(self : BR) -> String {
+  let n = self.u32()
+  let s = self.b.view(self.pos, self.pos + n).to_string()
+  self.pos += n
+  s
+}
+
+fn BR::blob(self : BR) -> Bytes {
+  let n = self.u32()
+  let s = self.b.view(self.pos, self.pos + n).to_bytes()
+  self.pos += n
+  s
+}
+
+val struct Val {
+  tag : Int
+  bits : Int64
+}
+
+fn BR::value(self : BR) -> Val {
+  let t = self.u8()
+  let v = self.u64()
+  Val::{ tag: t, bits: v }
+}
+
+struct Action {
+  kind : Int
+  module : String
+  field : String
+  args : Array[Val]
+}
+
+fn BR::action(self : BR) -> Action {
+  let kind = self.u8()
+  let module = self.str()
+  let field = self.str()
+  let n = self.u32()
+  let args : Array[Val] = []
+  for _ in 0..<n {
+    args.push(self.value())
+  }
+  Action::{ kind, module, field, args }
+}
+
+fn val_matches(v : Val, got : Int64) -> Bool {
+  match v.tag {
+    0 | 2 => (got & 0xffffffffL) == (v.bits & 0xffffffffL)
+    1 | 3 => got == v.bits
+    4 => (got & 0x7fffffffL) == 0x7fc00000L
+    5 => (got & 0x7fc00000L) == 0x7fc00000L
+    6 => (got & 0x7fffffffffffffffL) == 0x7ff8000000000000L
+    _ => (got & 0x7ff8000000000000L) == 0x7ff8000000000000L
+  }
+}
+
+///| The spec's trap text names the trap kind; ours must be the same kind.
+fn trap_matches(text : String, code : Int) -> Bool {
+  let name = wasm_vm::trap_name(code)
+  if text.starts_with(name) || name.starts_with(text) {
+    return true
+  }
+  // Older suites say "undefined" / "uninitialized" for the table element traps.
+  (code == wasm_vm::TRAP_TABLE_OOB && text.starts_with("undefined")) || (code == wasm_vm::TRAP_UNINIT_ELEM && text.starts_with("uninitialized"))
+}
+
+pub fn spec_config() -> wasm_vm::WasmConfig {
+  wasm_vm::WasmConfig::{
+    ..wasm_vm::WasmConfig::default(),
+    initial_fuel: SPEC_FUEL,
+    max_pages: 4096L,
+    max_table_elems: 10000000L,
+    stack_slots: 262144,
+  }
+}
+
+///| An immutable `spectest` global holding `bits` (a valid value type, so `new` cannot refuse it).
+fn spectest_global(ty : Int, bits : Int64) -> wasm_vm::Extern {
+  match wasm_vm::GlobalRef::new(ty, false, bits) {
+    Ok(g) => wasm_vm::Extern::Glob(g)
+    Err(e) => panic("spectest global: \{e}")
+  }
+}
+
+fn spectest(linker : wasm_vm::HostLinker) -> Unit {
+  let none = fn(_i : wasm_vm::WasmInstance, _a : Array[Int64]) -> Result[Array[Int64], wasm_vm::WasmTrap] { Ok([]) }
+  let i32 = wasm_vm::T_I32
+  let i64 = wasm_vm::T_I64
+  let f32 = wasm_vm::T_F32
+  let f64 = wasm_vm::T_F64
+  linker.define_func("spectest", "print", [], [], none)
+  linker.define_func("spectest", "print_i32", [i32], [], none)
+  linker.define_func("spectest", "print_i64", [i64], [], none)
+  linker.define_func("spectest", "print_f32", [f32], [], none)
+  linker.define_func("spectest", "print_f64", [f64], [], none)
+  linker.define_func("spectest", "print_i32_f32", [i32, f32], [], none)
+  linker.define_func("spectest", "print_f64_f64", [f64, f64], [], none)
+  linker.define("spectest", "global_i32", spectest_global(i32, 666L))
+  linker.define("spectest", "global_i64", spectest_global(i64, 666L))
+  linker.define("spectest", "global_f32", spectest_global(f32, 666.6f.to_bits().to_int64()))
+  linker.define("spectest", "global_f64", spectest_global(f64, 666.6.to_bits()))
+  linker.define("spectest", "table", wasm_vm::Extern::Tbl(wasm_vm::Table::new(10L, 20L)))
+  linker.define("spectest", "memory", wasm_vm::Extern::Mem(wasm_vm::Memory::new(1L, 2L)))
+}
+
+struct Runner {
+  linker : wasm_vm::HostLinker
+  named : Map[String, wasm_vm::WasmInstance]
+  mut current : Option[wasm_vm::WasmInstance]
+  res : SpecResult
+}
+
+fn Runner::fail(self : Runner, line : Int, msg : String) -> Unit {
+  self.res.failed += 1
+  if self.res.failures.length() < 50 {
+    self.res.failures.push("line \{line}: \{msg}")
+  }
+}
+
+fn Runner::target(self : Runner, name : String) -> Option[wasm_vm::WasmInstance] {
+  if name.length() == 0 {
+    self.current
+  } else {
+    self.named.get(name)
+  }
+}
+
+fn Runner::act(self : Runner, a : Action) -> Result[Array[Int64], wasm_vm::WasmTrap] {
+  let inst = match self.target(a.module) {
+    Some(i) => i
+    None => return Err(wasm_vm::WasmTrap::host("no module \{a.module}"))
+  }
+  if a.kind == 1 {
+    return match inst.global(a.field) {
+      Some(v) => Ok([v])
+      None => Err(wasm_vm::WasmTrap::host("no global \{a.field}"))
+    }
+  }
+  let args : Array[Int64] = []
+  for v in a.args {
+    args.push(v.bits)
+  }
+  // Every call gets a fresh budget, so a miscompiled loop fails instead of hanging.
+  inst.set_fuel(SPEC_FUEL)
+  inst.call(a.field, args)
+}
+
+let SPEC_FUEL : Int64 = 200000000L
+
+fn Runner::instantiate(self : Runner, b : Bytes) -> Result[wasm_vm::WasmInstance, String] {
+  let cfg = spec_config()
+  let m = wasm_vm::compile(b, cfg)?
+  self.instantiate_module(m)
+}
+
+fn Runner::instantiate_module(self : Runner, m : wasm_vm::WasmModule) -> Result[wasm_vm::WasmInstance, String] {
+  let cfg = spec_config()
+  let i = wasm_vm::instantiate(m, self.linker, cfg)?
+  i.set_fuel(SPEC_FUEL)
+  Ok(i)
+}
+
+pub fn run_bundle(b : Bytes) -> SpecResult {
+  let r = BR::{ b, pos: 8 }
+  let linker = wasm_vm::HostLinker::new()
+  spectest(linker)
+  let run = Runner::{ linker, named: Map([]), current: None, res: SpecResult::{ passed: 0, failed: 0, skipped: 0, failures: [] } }
+  while r.pos < b.length() {
+    let kind = r.u8()
+    let line = r.u32()
+    match kind {
+      1 => {
+        let name = r.str()
+        let wasm = r.blob()
+        match run.instantiate(wasm) {
+          Ok(i) => {
+            run.current = Some(i)
+            if name.length() > 0 {
+              run.named.set(name, i)
+            }
+            run.res.passed += 1
+          }
+          Err(e) => {
+            run.current = None
+            run.fail(line, "module: " + e)
+          }
+        }
+      }
+      2 => {
+        let as_name = r.str()
+        let name = r.str()
+        match run.target(name) {
+          Some(i) => {
+            run.linker.define_instance(as_name, i)
+            run.res.passed += 1
+          }
+          None => run.fail(line, "register: no module")
+        }
+      }
+      3 => {
+        let a = r.action()
+        let n = r.u32()
+        let exp : Array[Val] = []
+        for _ in 0..<n {
+          exp.push(r.value())
+        }
+        match run.act(a) {
+          Ok(got) => {
+            let mut ok = got.length() == exp.length()
+            if ok {
+              for k in 0..<exp.length() {
+                if !val_matches(exp[k], got[k]) {
+                  ok = false
+                }
+              }
+            }
+            if ok {
+              run.res.passed += 1
+            } else {
+              let gs = if got.length() > 0 { got[0].to_string(radix=16) } else { "-" }
+              let es = if exp.length() > 0 { exp[0].bits.to_string(radix=16) } else { "-" }
+              run.fail(line, "\{a.field}: got \{gs} want \{es}")
+            }
+          }
+          Err(e) => run.fail(line, "\{a.field}: unexpected " + e.to_string())
+        }
+      }
+      4 | 5 => {
+        let a = r.action()
+        let text = r.str()
+        match run.act(a) {
+          Ok(_) => run.fail(line, "\{a.field}: expected trap \{text}")
+          Err(e) => {
+            if kind == 5 && e.code != wasm_vm::TRAP_STACK_OVERFLOW {
+              run.fail(line, "\{a.field}: expected exhaustion, got " + e.to_string())
+            } else if kind == 4 && !trap_matches(text, e.code) {
+              run.fail(line, "\{a.field}: expected trap \{text}, got " + e.to_string())
+            } else {
+              run.res.passed += 1
+            }
+          }
+        }
+      }
+      6 | 7 => {
+        let wasm = r.blob()
+        let text = r.str()
+        // assert_malformed must fail decoding, assert_invalid validation.
+        let want = if kind == 7 { "malformed:" } else { "invalid:" }
+        match wasm_vm::compile(wasm, spec_config()) {
+          Ok(_) => run.fail(line, "compiled a module that must be rejected: \{text}")
+          Err(e) =>
+          if e.starts_with(want) {
+            run.res.passed += 1
+          } else {
+            run.fail(line, "expected \{want} \{text}, got \{e}")
+          }
+        }
+      }
+      8 | 9 => {
+        let wasm = r.blob()
+        let text = r.str()
+        // Linking and instantiation errors: the module itself compiles.
+        let want = if kind == 8 { "unlinkable:" } else { "uninstantiable:" }
+        match wasm_vm::compile(wasm, spec_config()) {
+          Err(e) => run.fail(line, "\{want} module failed to compile: \{e}")
+          Ok(m) =>
+          match run.instantiate_module(m) {
+            Ok(_) => run.fail(line, "instantiated a module that must fail: \{text}")
+            Err(e) =>
+            if e.starts_with(want) {
+              run.res.passed += 1
+            } else {
+              run.fail(line, "expected \{want} \{text}, got \{e}")
+            }
+          }
+        }
+      }
+      10 => {
+        let a = r.action()
+        match run.act(a) {
+          Ok(_) => run.res.passed += 1
+          Err(e) => run.fail(line, "action \{a.field}: " + e.to_string())
+        }
+      }
+      _ => {
+        let _ = r.str()
+        run.res.skipped += 1
+      }
+    }
+  }
+  run.res
+}
+
+///| Finds a spec bundle whether tests run from the repository root or `pion/wasm_vm`.
+pub fn load_bundle(name : String) -> Option[Bytes] {
+  for prefix in ["pion/wasm_vm/tests/spec/", "tests/spec/", "../../tests/spec/", "../tests/spec/"] {
+    match fs_mmap_ro(prefix + name + ".bin") {
+      Ok(b) => return Some(b)
+      Err(_) => ()
+    }
+  }
+  None
+}

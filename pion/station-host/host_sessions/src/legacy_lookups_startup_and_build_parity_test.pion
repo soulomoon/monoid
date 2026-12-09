@@ -1,0 +1,641 @@
+// Real-SQLite parity tests for:
+// `legacy-closed-index-startup`, `legacy-closed-index-build`,
+// `legacy-people-since-startup`, and `legacy-people-since-build`.
+
+import "base_codec"
+import "builders_core"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+fn llsb_must_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("llsb_must_exec failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn llsb_must_run(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, args) {
+    Ok(_) => ()
+    Err(e) => panic("llsb_must_run failed: " + e.message + " :: " + sql)
+  }
+}
+
+fn llsb_must_tx(db : sql_db::Db, f : (sql_db::Db) -> Result[Unit, sql_db::SqlError]) -> Unit {
+  match db.tx(f) {
+    Ok(_) => ()
+    Err(e) => panic("llsb_must_tx failed: " + e.message)
+  }
+}
+
+fn llsb_has(db : sql_db::Db, kind : String, name : String) -> Bool {
+  match db.has_schema(kind, name) {
+    Ok(b) => b
+    Err(e) => panic("has_schema failed: " + e.message)
+  }
+}
+
+fn llsb_count(db : sql_db::Db, sql : String) -> Int {
+  match db.first(sql, []) {
+    Ok(Some(r)) => readops_core::num(readops_core::field(r, "n")).to_int()
+    Ok(None) => 0
+    Err(e) => panic("count failed: " + e.message)
+  }
+}
+
+fn llsb_closed_drain(db : sql_db::Db, thread : Int64) -> Unit {
+  for _ in 0..<2000 {
+    match builders_core::closed_cards_step(db, thread, limit=64) {
+      Ok(true) => return
+      Ok(false) => ()
+      Err(e) => panic("closed_cards_step failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+    }
+  }
+  panic("closed_cards_step did not finish")
+}
+
+fn llsb_people_drain(db : sql_db::Db, thread : Int64) -> Unit {
+  for _ in 0..<2000 {
+    match builders_core::people_since_step(db, thread, limit=64) {
+      Ok(true) => return
+      Ok(false) => ()
+      Err(e) => panic("people_since_step failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+    }
+  }
+  panic("people_since_step did not finish")
+}
+
+fn llsb_closed_eq(db : sql_db::Db) -> Bool {
+  let diff1 = llsb_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT thread,n,at,source_rowid FROM legacy_closed_cards EXCEPT SELECT thread,n,at,rowid FROM closed_cards WHERE thread IN (1,2))",
+  )
+  let diff2 = llsb_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT thread,n,at,rowid FROM closed_cards WHERE thread IN (1,2) EXCEPT SELECT thread,n,at,source_rowid FROM legacy_closed_cards)",
+  )
+  diff1 == 0 && diff2 == 0
+}
+
+fn llsb_people_eq(db : sql_db::Db) -> Bool {
+  let diff1 = llsb_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT source_rowid,thread,n,at FROM legacy_people_time_rows EXCEPT SELECT rowid,thread,n,at FROM entries WHERE kind='message' AND author_kind='person')",
+  )
+  let diff2 = llsb_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT rowid,thread,n,at FROM entries WHERE kind='message' AND author_kind='person' EXCEPT SELECT source_rowid,thread,n,at FROM legacy_people_time_rows)",
+  )
+  diff1 == 0 && diff2 == 0
+}
+
+test "parity(legacy-closed-index-startup): bounded 40/400 install, writer-lock write/index races, rollback, v2 coexistence, and cleanup race" {
+  // 1) Bounded installation across 40 vs 400 closed_cards
+  let mut steps_40 = -1
+  let mut steps_400 = -1
+  for size in [40, 400] {
+    let db = match sql_db::Db::create(":memory:") {
+      Ok(d) => d
+      Err(e) => panic("Db::create failed: " + e.message)
+    }
+    llsb_must_exec(db, "CREATE TABLE threads(id INTEGER PRIMARY KEY); CREATE TABLE closed_cards(thread INTEGER NOT NULL,n INTEGER NOT NULL,viewer TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));")
+    llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(size + 1) {
+        let _ = t.run("INSERT INTO closed_cards VALUES(1,?1,'p',?1)", [sql_db::int64_to_json(n.to_int64())])?
+      }
+      Ok(())
+    })
+    let mut probe_steps = 0
+    db.set_query_observer(
+      Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+        if sql == "SELECT 1 FROM closed_cards LIMIT 1 OFFSET 63" {
+          probe_steps = probe_steps + steps
+        }
+      }),
+    )
+    match builders_core::closed_cards_step(db, 1L, limit=1) {
+      Ok(_) => ()
+      Err(e) => panic("closed_cards_step failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+    }
+    db.set_query_observer(None)
+    debug_assert(llsb_has(db, "index", "closed_cards_thread_at") == (size < 64), "native iff size < 64")
+    debug_assert(llsb_has(db, "table", "legacy_closed_meta") == (size > 64), "legacy iff size > 64")
+    if size == 40 { steps_40 = probe_steps } else { steps_400 = probe_steps }
+    db.close()
+  }
+  debug_assert(steps_40 > 0 && steps_400 > 0 && steps_400 <= steps_40 * 3, "bounded probe vm_steps across 40 vs 400")
+
+  // 2) Writer-lock recheck for both "write" (63->64) and "index" (native created by other)
+  for change in ["write", "index"] {
+    let dir = scratch("closed-cards-race-" + change)
+    let file = dir + "/old.db"
+    let db = match sql_db::Db::create(file, wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => panic("create failed: " + e.message)
+    }
+    llsb_must_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE threads(id INTEGER PRIMARY KEY); CREATE TABLE closed_cards(thread INTEGER NOT NULL,n INTEGER NOT NULL,viewer TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));")
+    let count = if change == "write" { 63 } else { 65 }
+    llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(count + 1) {
+        let _ = t.run("INSERT INTO closed_cards VALUES(1,?1,'p',?1)", [sql_db::int64_to_json(n.to_int64())])?
+      }
+      Ok(())
+    })
+    let other = match sql_db::Db::attach(file, wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => panic("attach failed: " + e.message)
+    }
+    let mut raced = false
+    db.set_query_observer(
+      Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+        if !raced && sql == "BEGIN IMMEDIATE" {
+          raced = true
+          if change == "write" {
+            llsb_must_exec(other, "INSERT INTO closed_cards VALUES(1,64,'p',64);")
+          } else {
+            llsb_must_exec(other, "CREATE INDEX closed_cards_thread_at ON closed_cards(thread,at);")
+          }
+        }
+      }),
+    )
+    match builders_core::closed_cards_step(db, 1L, limit=1) {
+      Ok(_) => ()
+      Err(e) => panic("race closed_cards_step failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+    }
+    db.set_query_observer(None)
+    debug_assert(raced, "race fired for " + change)
+    debug_assert(llsb_has(db, "index", "closed_cards_thread_at") == (change == "index"), "native matches " + change)
+    debug_assert(llsb_has(db, "table", "legacy_closed_meta") == (change == "write"), "legacy matches " + change)
+    other.close()
+    db.close()
+    jno_rm_dir(dir)
+  }
+
+  // 3) Failed installation rollback leaves all 64 closed_cards untouched, retry succeeds after dropping colliding trigger
+  let db3 = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create failed: " + e.message)
+  }
+  llsb_must_exec(
+    db3,
+    "CREATE TABLE closed_cards(thread INTEGER NOT NULL,n INTEGER NOT NULL,viewer TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));" +
+    "CREATE TRIGGER legacy_closed_insert BEFORE INSERT ON closed_cards BEGIN SELECT 1; END;",
+  )
+  llsb_must_tx(db3, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<65 {
+      let _ = t.run("INSERT INTO closed_cards VALUES(1,?1,'p',?1)", [sql_db::int64_to_json(n.to_int64())])?
+    }
+    Ok(())
+  })
+  match builders_core::closed_cards_step(db3, 1L, limit=1) {
+    Err(e) => {
+      let msg = readops_core::read_error_message(readops_core::map_step_err(e))
+      debug_assert(msg.contains("already exists"), "expected trigger collision, got " + msg)
+    }
+    Ok(_) => panic("expected install failure on colliding legacy_closed_insert")
+  }
+  debug_assert(!llsb_has(db3, "table", "legacy_closed_meta"), "rolled back legacy_closed_meta")
+  debug_assert(!llsb_has(db3, "index", "closed_cards_thread_at"), "no native index created")
+  debug_assert(llsb_count(db3, "SELECT COUNT(*) AS n FROM closed_cards") == 64, "all 64 closed_cards untouched")
+  llsb_must_exec(db3, "DROP TRIGGER legacy_closed_insert;")
+  match builders_core::closed_cards_step(db3, 1L, limit=1) {
+    Ok(_) => ()
+    Err(e) => panic("retry failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+  }
+  debug_assert(llsb_has(db3, "table", "legacy_closed_meta"), "retry installed legacy_closed_meta")
+  db3.close()
+
+  // 4) Native index coexists with newer v2 legacy_closed_meta without creating legacy_closed_drop_thread
+  let db4 = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create failed: " + e.message)
+  }
+  llsb_must_exec(
+    db4,
+    "CREATE TABLE threads(id INTEGER PRIMARY KEY);" +
+    "CREATE TABLE closed_cards(thread INTEGER NOT NULL,n INTEGER NOT NULL,viewer TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));" +
+    "CREATE INDEX closed_cards_thread_at ON closed_cards(thread,at);" +
+    "CREATE TABLE legacy_closed_meta(id INTEGER PRIMARY KEY,version INTEGER NOT NULL);" +
+    "CREATE TABLE legacy_closed_scopes(thread INTEGER PRIMARY KEY);" +
+    "INSERT INTO legacy_closed_meta VALUES(1,2); INSERT INTO legacy_closed_scopes VALUES(1);",
+  )
+  match builders_core::closed_cards_step(db4, 1L, limit=1) {
+    Ok(true) => ()
+    _ => panic("expected Ok(true) with native index + v2 meta")
+  }
+  debug_assert(llsb_count(db4, "SELECT version AS n FROM legacy_closed_meta") == 2, "v2 meta preserved")
+  debug_assert(!llsb_has(db4, "trigger", "legacy_closed_drop_thread"), "no cleanup trigger installed over v2 meta")
+  db4.close()
+
+  // 5) Two openers concurrently installing cleanup trigger legacy_closed_drop_thread
+  let dir5 = scratch("closed-cards-cleanup-race")
+  let file5 = dir5 + "/old.db"
+  let db5 = match sql_db::Db::create(file5, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("create failed: " + e.message)
+  }
+  llsb_must_exec(db5, "PRAGMA journal_mode=WAL; CREATE TABLE threads(id INTEGER PRIMARY KEY); CREATE TABLE closed_cards(thread INTEGER NOT NULL,n INTEGER NOT NULL,viewer TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));")
+  llsb_must_tx(db5, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<65 {
+      let _ = t.run("INSERT INTO closed_cards VALUES(1,?1,'p',?1)", [sql_db::int64_to_json(n.to_int64())])?
+    }
+    Ok(())
+  })
+  match builders_core::closed_cards_step(db5, 1L, limit=1) {
+    Ok(_) => ()
+    Err(e) => panic("initial install failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+  }
+  llsb_must_exec(db5, "DROP TRIGGER legacy_closed_drop_thread;")
+  let other5 = match sql_db::Db::attach(file5, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("attach failed: " + e.message)
+  }
+  let mut raced5 = false
+  db5.set_query_observer(
+    Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+      if !raced5 && sql == "BEGIN IMMEDIATE" {
+        raced5 = true
+        llsb_must_exec(other5, "CREATE TRIGGER legacy_closed_drop_thread AFTER DELETE ON threads BEGIN DELETE FROM legacy_closed_scopes WHERE thread=OLD.id; END;")
+      }
+    }),
+  )
+  match builders_core::closed_cards_step(db5, 1L, limit=1) {
+    Ok(_) => ()
+    Err(e) => panic("cleanup race failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+  }
+  db5.set_query_observer(None)
+  debug_assert(raced5 && llsb_has(db5, "trigger", "legacy_closed_drop_thread"), "cleanup trigger race resolved")
+  other5.close()
+  db5.close()
+  jno_rm_dir(dir5)
+}
+
+test "parity(legacy-closed-index-build): first-read probe vm_steps budget and nested trigger install-order matrix" {
+  // 1) First-read probes (CLOSED_CHAT_SAMPLE_SQL & CLOSED_TIME_SAMPLE_SQL) + prepared LEGACY_CLOSED_CARDS_SQL bounded across 40/400/4000
+  let mut chat_40 = -1
+  let mut chat_4000 = -1
+  let mut time_40 = -1
+  let mut time_4000 = -1
+  let mut ans_40 = -1
+  let mut ans_4000 = -1
+  for size in [40, 400, 4000] {
+    let db = match sql_db::Db::create(":memory:") {
+      Ok(d) => d
+      Err(e) => panic("create failed: " + e.message)
+    }
+    llsb_must_exec(db, "CREATE TABLE closed_cards(thread INTEGER NOT NULL,n INTEGER NOT NULL,viewer TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n)); CREATE INDEX closed_cards_at ON closed_cards(at);")
+    llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO closed_cards VALUES(1,1,'p',100)", [])?
+      for n in 2..<(size + 2) {
+        let _ = t.run("INSERT INTO closed_cards VALUES(1,?1,'p',0)", [sql_db::int64_to_json(n.to_int64())])?
+        let _ = t.run("INSERT INTO closed_cards VALUES(2,?1,'p',100)", [sql_db::int64_to_json(n.to_int64())])?
+      }
+      Ok(())
+    })
+    let mut last_steps = 0
+    db.set_query_observer(
+      Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+        last_steps = steps
+      }),
+    )
+    match db.all(readops_core::CLOSED_CHAT_SAMPLE_SQL, [sql_db::int64_to_json(1L), sql_db::int64_to_json(50L)]) {
+      Ok(_) => ()
+      Err(e) => panic("CLOSED_CHAT_SAMPLE_SQL failed: " + e.message)
+    }
+    let cs = last_steps
+    match db.all(readops_core::CLOSED_TIME_SAMPLE_SQL, [sql_db::int64_to_json(50L), base_codec::json_str("[1]")]) {
+      Ok(_) => ()
+      Err(e) => panic("CLOSED_TIME_SAMPLE_SQL failed: " + e.message)
+    }
+    let ts = last_steps
+    db.set_query_observer(None)
+    if size == 40 { chat_40 = cs; time_40 = ts }
+    if size == 4000 { chat_4000 = cs; time_4000 = ts }
+    // Prepared answer window skips old & unrelated closed cards
+    llsb_closed_drain(db, 1L)
+    llsb_closed_drain(db, 2L)
+    db.set_query_observer(
+      Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+        last_steps = steps
+      }),
+    )
+    let got = match db.all(readops_core::LEGACY_CLOSED_CARDS_SQL, [sql_db::int64_to_json(1L), sql_db::int64_to_json(50L)]) {
+      Ok(rs) => rs
+      Err(e) => panic("LEGACY_CLOSED_CARDS_SQL failed: " + e.message)
+    }
+    db.set_query_observer(None)
+    debug_assert(got.length() == 1, "only 1 closed card in window at size=" + size.to_string())
+    if size == 40 { ans_40 = last_steps }
+    if size == 4000 { ans_4000 = last_steps }
+    db.close()
+  }
+  debug_assert(chat_40 > 0 && chat_4000 <= chat_40 * 4, "CLOSED_CHAT_SAMPLE_SQL bounded across 40 vs 4000")
+  debug_assert(time_40 > 0 && time_4000 <= time_40 * 3, "CLOSED_TIME_SAMPLE_SQL bounded across 40 vs 4000")
+  debug_assert(ans_40 > 0 && ans_4000 <= ans_40 * 3, "LEGACY_CLOSED_CARDS_SQL bounded across 40 vs 4000")
+
+  // 2) Nested trigger installation order matrix: recursive OFF/ON x BEFORE/AFTER x number/rowid x installFirst
+  for rec in [false, true] {
+    for when in ["BEFORE", "AFTER"] {
+      for by in ["number", "rowid"] {
+        for install_first in [false, true] {
+          let db = match sql_db::Db::create(":memory:") {
+            Ok(d) => d
+            Err(e) => panic("create failed: " + e.message)
+          }
+          llsb_must_exec(
+            db,
+            (if rec { "PRAGMA recursive_triggers=1;" } else { "PRAGMA recursive_triggers=0;" }) +
+            "CREATE TABLE closed_cards(thread INTEGER NOT NULL,n INTEGER NOT NULL,viewer TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));",
+          )
+          llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+            for n in 1..<65 {
+              let _ = t.run("INSERT INTO closed_cards(rowid,thread,n,viewer,at) VALUES(?1,99,?2,'old',?2)", [sql_db::int64_to_json((10000 + n).to_int64()), sql_db::int64_to_json(n.to_int64())])?
+            }
+            Ok(())
+          })
+          let nested = "CREATE TRIGGER nested " + when + " INSERT ON closed_cards WHEN NEW.viewer='outer' BEGIN " +
+          "INSERT OR REPLACE INTO closed_cards(rowid,thread,n,viewer,at) VALUES(" +
+          (if by == "rowid" { "NEW.rowid" } else { "900" }) + "," +
+          (if by == "rowid" { "2" } else { "NEW.thread" }) + "," +
+          (if by == "number" { "NEW.n" } else { "99" }) + ",'inner',999); END;"
+          if install_first { llsb_closed_drain(db, 1L); llsb_closed_drain(db, 2L) }
+          llsb_must_exec(db, nested)
+          if !install_first { llsb_closed_drain(db, 1L); llsb_closed_drain(db, 2L) }
+          llsb_must_exec(db, "INSERT INTO closed_cards(rowid,thread,n,viewer,at) VALUES(1,1,1,'a',10),(2,1,2,'b',20);")
+          debug_assert(llsb_closed_eq(db), "insert base eq")
+          llsb_must_exec(db, "INSERT OR REPLACE INTO closed_cards(rowid,thread,n,viewer,at) VALUES(3,1,3,'outer',30);")
+          debug_assert(llsb_closed_eq(db), "nested replace eq")
+          llsb_must_exec(db, "INSERT OR IGNORE INTO closed_cards(rowid,thread,n,viewer,at) VALUES(4,1,1,'ignored',50);")
+          debug_assert(llsb_closed_eq(db), "ignore eq")
+          llsb_must_exec(db, "UPDATE OR REPLACE closed_cards SET rowid=1,thread=2,n=4,at=60 WHERE thread=1 AND n=2;")
+          debug_assert(llsb_closed_eq(db), "uor eq")
+          llsb_must_exec(db, "DELETE FROM closed_cards WHERE thread=2 AND n=4;")
+          debug_assert(llsb_closed_eq(db), "delete eq")
+          db.close()
+        }
+      }
+    }
+  }
+
+  // 3) Nested UPDATE & DELETE trigger matrix
+  for rec in [false, true] {
+    for when in ["BEFORE", "AFTER"] {
+      for op in ["UPDATE", "DELETE"] {
+        for install_first in [false, true] {
+          let db = match sql_db::Db::create(":memory:") {
+            Ok(d) => d
+            Err(e) => panic("create failed: " + e.message)
+          }
+          llsb_must_exec(
+            db,
+            (if rec { "PRAGMA recursive_triggers=1;" } else { "PRAGMA recursive_triggers=0;" }) +
+            "CREATE TABLE closed_cards(thread INTEGER NOT NULL,n INTEGER NOT NULL,viewer TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));",
+          )
+          llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+            for n in 1..<65 {
+              let _ = t.run("INSERT INTO closed_cards(rowid,thread,n,viewer,at) VALUES(?1,99,?2,'old',?2)", [sql_db::int64_to_json((10000 + n).to_int64()), sql_db::int64_to_json(n.to_int64())])?
+            }
+            Ok(())
+          })
+          let rid_expr = if op == "UPDATE" { "NEW.rowid" } else if when == "BEFORE" { "3" } else { "OLD.rowid" }
+          let nested = "CREATE TRIGGER nested " + when + " " + op + " ON closed_cards WHEN " +
+          (if op == "UPDATE" { "NEW.viewer" } else { "OLD.viewer" }) + "='outer' BEGIN " +
+          "INSERT OR REPLACE INTO closed_cards(rowid,thread,n,viewer,at) VALUES(" + rid_expr + ",2,99,'inner',999); END;"
+          if install_first { llsb_closed_drain(db, 1L); llsb_closed_drain(db, 2L) }
+          llsb_must_exec(db, nested)
+          if !install_first { llsb_closed_drain(db, 1L); llsb_closed_drain(db, 2L) }
+          llsb_must_exec(
+            db,
+            "INSERT INTO closed_cards(rowid,thread,n,viewer,at) VALUES(1,1,1," +
+            (if op == "DELETE" { "'outer'" } else { "'a'" }) + ",10);" +
+            "INSERT INTO closed_cards(rowid,thread,n,viewer,at) VALUES(2,2,2,'b',20);",
+          )
+          if op == "UPDATE" {
+            llsb_must_exec(db, "UPDATE OR REPLACE closed_cards SET rowid=3,n=3,viewer='outer',at=30 WHERE rowid=1;")
+          } else {
+            llsb_must_exec(db, "DELETE FROM closed_cards WHERE rowid=1;")
+          }
+          debug_assert(llsb_closed_eq(db), "nested " + when + " " + op + " eq")
+          db.close()
+        }
+      }
+    }
+  }
+}
+
+test "parity(legacy-people-since-startup): bounded 40/400 install, writer-lock write/index races, and failed install rollback" {
+  let people_ddl = "CREATE TABLE threads(id INTEGER PRIMARY KEY);" +
+  "CREATE TABLE entries(thread INTEGER NOT NULL,n INTEGER NOT NULL,kind TEXT NOT NULL,ts TEXT,author_kind TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));" +
+  "CREATE UNIQUE INDEX entries_ts ON entries(thread,ts) WHERE ts IS NOT NULL;"
+
+  // 1) Bounded installation across 40 vs 400 entries
+  let mut steps_40 = -1
+  let mut steps_400 = -1
+  for size in [40, 400] {
+    let db = match sql_db::Db::create(":memory:") {
+      Ok(d) => d
+      Err(e) => panic("create failed: " + e.message)
+    }
+    llsb_must_exec(db, people_ddl)
+    llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(size + 1) {
+        let _ = t.run("INSERT INTO entries VALUES(1,?1,'message',NULL,'person',?1)", [sql_db::int64_to_json(n.to_int64())])?
+      }
+      Ok(())
+    })
+    let mut probe_steps = 0
+    db.set_query_observer(
+      Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit {
+        if sql == "SELECT 1 FROM entries LIMIT 1 OFFSET 63" {
+          probe_steps = probe_steps + steps
+        }
+      }),
+    )
+    match builders_core::people_since_step(db, 1L, limit=1) {
+      Ok(_) => ()
+      Err(e) => panic("people_since_step failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+    }
+    db.set_query_observer(None)
+    debug_assert(llsb_has(db, "index", "entries_people_since") == (size < 64), "native iff size < 64")
+    debug_assert(llsb_has(db, "table", "legacy_people_time_meta") == (size > 64), "legacy iff size > 64")
+    if size == 40 { steps_40 = probe_steps } else { steps_400 = probe_steps }
+    db.close()
+  }
+  debug_assert(steps_40 > 0 && steps_400 > 0 && steps_400 <= steps_40 * 3, "bounded probe vm_steps across 40 vs 400")
+
+  // 2) Writer-lock recheck for both "write" (63->64) and "index"
+  for change in ["write", "index"] {
+    let dir = scratch("people-since-race-" + change)
+    let file = dir + "/old.db"
+    let db = match sql_db::Db::create(file, wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => panic("create failed: " + e.message)
+    }
+    llsb_must_exec(db, "PRAGMA journal_mode=WAL; " + people_ddl)
+    let count = if change == "write" { 63 } else { 65 }
+    llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<(count + 1) {
+        let _ = t.run("INSERT INTO entries VALUES(1,?1,'message',NULL,'person',?1)", [sql_db::int64_to_json(n.to_int64())])?
+      }
+      Ok(())
+    })
+    let other = match sql_db::Db::attach(file, wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => panic("attach failed: " + e.message)
+    }
+    let mut raced = false
+    db.set_query_observer(
+      Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+        if !raced && sql == "BEGIN IMMEDIATE" {
+          raced = true
+          if change == "write" {
+            llsb_must_exec(other, "INSERT INTO entries VALUES(1,64,'message',NULL,'person',64);")
+          } else {
+            llsb_must_exec(other, "CREATE INDEX entries_people_since ON entries(thread,at) WHERE author_kind='person' AND kind='message';")
+          }
+        }
+      }),
+    )
+    match builders_core::people_since_step(db, 1L, limit=1) {
+      Ok(_) => ()
+      Err(e) => panic("race people_since_step failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+    }
+    db.set_query_observer(None)
+    debug_assert(raced, "race fired for " + change)
+    debug_assert(llsb_has(db, "index", "entries_people_since") == (change == "index"), "native matches " + change)
+    debug_assert(llsb_has(db, "table", "legacy_people_time_meta") == (change == "write"), "legacy matches " + change)
+    other.close()
+    db.close()
+    jno_rm_dir(dir)
+  }
+
+  // 3) Failed installation rollback on colliding legacy_people_time_insert trigger, retry succeeds
+  let db3 = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create failed: " + e.message)
+  }
+  llsb_must_exec(db3, people_ddl + "CREATE TRIGGER legacy_people_time_insert BEFORE INSERT ON entries BEGIN SELECT 1; END;")
+  llsb_must_tx(db3, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<65 {
+      let _ = t.run("INSERT INTO entries VALUES(1,?1,'message',NULL,'person',?1)", [sql_db::int64_to_json(n.to_int64())])?
+    }
+    Ok(())
+  })
+  match builders_core::people_since_step(db3, 1L, limit=1) {
+    Err(e) => {
+      let msg = readops_core::read_error_message(readops_core::map_step_err(e))
+      debug_assert(msg.contains("already exists"), "expected trigger collision, got " + msg)
+    }
+    Ok(_) => panic("expected install failure on colliding legacy_people_time_insert")
+  }
+  debug_assert(!llsb_has(db3, "table", "legacy_people_time_meta"), "rolled back legacy_people_time_meta")
+  debug_assert(!llsb_has(db3, "index", "entries_people_since"), "no native index created")
+  debug_assert(llsb_count(db3, "SELECT COUNT(*) AS n FROM entries") == 64, "all 64 entries untouched")
+  llsb_must_exec(db3, "DROP TRIGGER legacy_people_time_insert;")
+  match builders_core::people_since_step(db3, 1L, limit=1) {
+    Ok(_) => ()
+    Err(e) => panic("retry failed: " + readops_core::read_error_message(readops_core::map_step_err(e)))
+  }
+  debug_assert(llsb_has(db3, "table", "legacy_people_time_meta"), "retry installed legacy_people_time_meta")
+  db3.close()
+}
+
+test "parity(legacy-people-since-build): triple displacement (rowid+n+ts) and nested trigger install-order matrix" {
+  let people_ddl = "CREATE TABLE threads(id INTEGER PRIMARY KEY);" +
+  "CREATE TABLE entries(thread INTEGER NOT NULL,n INTEGER NOT NULL,kind TEXT NOT NULL,ts TEXT,author_kind TEXT NOT NULL,author TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(thread,n));" +
+  "CREATE UNIQUE INDEX entries_ts ON entries(thread,ts) WHERE ts IS NOT NULL;" +
+  "INSERT INTO threads VALUES(1),(2);"
+
+  // 1) Triple displacement: single INSERT OR REPLACE displaces 3 people via rowid, (thread,n), and (thread,ts)
+  let db1 = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create failed: " + e.message)
+  }
+  llsb_must_exec(db1, people_ddl)
+  llsb_must_tx(db1, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<65 {
+      let _ = t.run("INSERT INTO entries(rowid,thread,n,kind,ts,author_kind,author,at) VALUES(?1,99,?2,'message',NULL,'agent','a',?2)", [sql_db::int64_to_json((10000 + n).to_int64()), sql_db::int64_to_json(n.to_int64())])?
+    }
+    Ok(())
+  })
+  llsb_people_drain(db1, 1L)
+  llsb_people_drain(db1, 2L)
+  llsb_must_exec(
+    db1,
+    "INSERT INTO entries(rowid,thread,n,kind,ts,author_kind,author,at) VALUES" +
+    "(1,2,1,'message','other','person','p',10)," +
+    "(2,1,2,'message','number','person','p',20)," +
+    "(3,1,3,'message','timestamp','person','p',30);" +
+    "INSERT OR REPLACE INTO entries(rowid,thread,n,kind,ts,author_kind,author,at) VALUES(1,1,2,'message','timestamp','person','p',40);",
+  )
+  debug_assert(llsb_people_eq(db1), "triple displacement keeps legacy_people_time_rows exact")
+  debug_assert(llsb_count(db1, "SELECT COUNT(*) AS n FROM legacy_people_time_rows") == 1, "only 1 surviving person row")
+  db1.close()
+
+  // 2) Nested INSERT trigger matrix: recursive OFF/ON x BEFORE/AFTER x installedFirst false/true
+  for rec in [false, true] {
+    for when in ["BEFORE", "AFTER"] {
+      for install_first in [false, true] {
+        let db = match sql_db::Db::create(":memory:") {
+          Ok(d) => d
+          Err(e) => panic("create failed: " + e.message)
+        }
+        llsb_must_exec(db, (if rec { "PRAGMA recursive_triggers=1;" } else { "PRAGMA recursive_triggers=0;" }) + people_ddl)
+        llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          for n in 1..<65 {
+            let _ = t.run("INSERT INTO entries(rowid,thread,n,kind,ts,author_kind,author,at) VALUES(?1,99,?2,'message',NULL,'agent','a',?2)", [sql_db::int64_to_json((10000 + n).to_int64()), sql_db::int64_to_json(n.to_int64())])?
+          }
+          Ok(())
+        })
+        let nested = "CREATE TRIGGER people_time_nested " + when + " INSERT ON entries WHEN NEW.author='outer' BEGIN " +
+        "INSERT OR REPLACE INTO entries(rowid,thread,n,kind,ts,author_kind,author,at) VALUES(NEW.rowid,2,99,'message','nested','person','inner',999); END;"
+        if install_first { llsb_people_drain(db, 1L); llsb_people_drain(db, 2L) }
+        llsb_must_exec(db, nested)
+        if !install_first { llsb_people_drain(db, 1L); llsb_people_drain(db, 2L) }
+        llsb_must_exec(db, "INSERT OR REPLACE INTO entries(rowid,thread,n,kind,ts,author_kind,author,at) VALUES(1,1,1,'message','one','person','outer',10);")
+        debug_assert(llsb_people_eq(db), "nested insert " + when + " eq")
+        db.close()
+      }
+    }
+  }
+
+  // 3) Nested UPDATE & DELETE trigger matrix: recursive OFF/ON x BEFORE/AFTER x installedFirst false/true x update/delete
+  for rec in [false, true] {
+    for when in ["BEFORE", "AFTER"] {
+      for install_first in [false, true] {
+        for action in ["update", "delete"] {
+          let db = match sql_db::Db::create(":memory:") {
+            Ok(d) => d
+            Err(e) => panic("create failed: " + e.message)
+          }
+          llsb_must_exec(db, (if rec { "PRAGMA recursive_triggers=1;" } else { "PRAGMA recursive_triggers=0;" }) + people_ddl)
+          llsb_must_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+            for n in 1..<65 {
+              let _ = t.run("INSERT INTO entries(rowid,thread,n,kind,ts,author_kind,author,at) VALUES(?1,99,?2,'message',NULL,'agent','a',?2)", [sql_db::int64_to_json((10000 + n).to_int64()), sql_db::int64_to_json(n.to_int64())])?
+            }
+            Ok(())
+          })
+          llsb_must_exec(
+            db,
+            "INSERT INTO entries(rowid,thread,n,kind,ts,author_kind,author,at) VALUES" +
+            "(1,1,1,'message','outer','person','outer',10),(2,2,2,'message','inner','person','inner',20);",
+          )
+          let nested = "CREATE TRIGGER people_time_nested " + when + " " +
+          (if action == "update" { "UPDATE" } else { "DELETE" }) + " ON entries WHEN OLD.author='outer' BEGIN " +
+          (if action == "update" { "UPDATE entries SET at=200,author_kind='agent' WHERE rowid=2;" } else { "DELETE FROM entries WHERE rowid=2;" }) + " END;"
+          if install_first { llsb_people_drain(db, 1L); llsb_people_drain(db, 2L) }
+          llsb_must_exec(db, nested)
+          if !install_first { llsb_people_drain(db, 1L); llsb_people_drain(db, 2L) }
+          if action == "update" {
+            llsb_must_exec(db, "UPDATE entries SET at=100 WHERE rowid=1;")
+          } else {
+            llsb_must_exec(db, "DELETE FROM entries WHERE rowid=1;")
+          }
+          debug_assert(llsb_people_eq(db), "nested " + when + " " + action + " eq")
+          db.close()
+        }
+      }
+    }
+  }
+}

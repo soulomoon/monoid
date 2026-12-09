@@ -1,0 +1,261 @@
+import "base_codec"
+import "host_sessions"
+import "sql_db"
+import "station_sys"
+
+// 7. lifecycle-waits.test.ts:
+// DeleteSession removes session row and session workspace directory while preserving external files.
+fn suite_lifecycle_waits(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="lifecycle-del")
+    rig_assert(rig.send_message(tid, "hello lifecycle").status == 200, "send hello")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    let _ = rig.mcp(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t1.complete()
+    rig.wait_idle(key)
+
+    let db = rig.db()
+    let ws_path = match db.first("SELECT workspace FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "workspace") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    db.close()
+    rig_assert(ws_path != "", "session workspace path recorded")
+    let _ = station_sys::mkdir_p(ws_path)
+    rig_assert(station_sys::write_file_atomic(ws_path + "/scratch.txt", "temp".to_bytes()), "write workspace file")
+    let ext_file = rig.data + "/external-transcript.jsonl"
+    rig_assert(station_sys::write_file_atomic(ext_file, "{}\n".to_bytes()), "write external file")
+
+    let drep = rig.http(host_sessions::Command::DeleteSession(key))
+    rig_assert(drep.status == 200, "DeleteSession status=" + drep.status.to_string() + " body=" + drep.body)
+
+    let db2 = rig.db()
+    let exists_row = match db2.first("SELECT 1 FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(_)) => true
+      _ => false
+    }
+    db2.close()
+    rig_assert(!exists_row, "session row removed after DeleteSession")
+    rig_assert(station_sys::lstat_raw(ws_path).is_none(), "session workspace directory removed after DeleteSession")
+    rig_assert(station_sys::lstat_raw(ext_file).is_some(), "external transcript file preserved")
+    rig.close()
+  })
+}
+
+// 8. review-pending-card-reader.test.ts:
+// Options card posted in chat, edited in place, reflected in entries, then closed via CloseCard.
+fn suite_review_pending_card(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="pending-card")
+    rig_assert(rig.send_message(tid, "check card").status == 200, "send check card")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    let to_addr = rig.thread_addr(tid)
+    let _ = rig.mcp_ok(t1.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(to_addr)),
+      ("text", base_codec::json_str("original request")),
+      ("kind", base_codec::json_str("need_human")),
+      ("need", base_codec::json_str("confirm")),
+      ("card", base_codec::json_obj([
+        ("type", base_codec::json_str("options")),
+        ("assignee", base_codec::json_str("lin@example.com")),
+        ("options", base_codec::json_arr([
+          base_codec::json_obj([("label", base_codec::json_str("Yes")), ("action", base_codec::json_str("close"))]),
+          base_codec::json_obj([("label", base_codec::json_str("No"))]),
+        ])),
+      ])),
+    ]))
+    t1.complete()
+    rig.wait_idle(key)
+
+    let db = rig.db()
+    let card_row = match db.first("SELECT n, ts, card FROM entries WHERE thread=?1 AND card IS NOT NULL ORDER BY n DESC LIMIT 1", [base_codec::json_str(tid)]) {
+      Ok(Some(r)) => r
+      _ => panic("expected options card entry")
+    }
+    let card_n = match sql_db::row_val(card_row, "n") { Num(v, _) => v.to_int64(); _ => 0L }
+    let card_ts = match sql_db::row_val(card_row, "ts") { Str(v) => v; _ => "" }
+    // Append an edit entry targeting the card message (append-only edit model).
+    let _ = db.run(
+      "INSERT INTO entries(thread,n,ts,kind,target,author_kind,author,text,at) VALUES(?1,?2,'9000.0002','edit',?3,'agent',?4,'edited request',1700000005000)",
+      [base_codec::json_str(tid), sql_db::int64_to_json(card_n + 1L), sql_db::int64_to_json(card_n), base_codec::json_str(key)],
+    )
+    db.close()
+
+    let erep = rig.http(host_sessions::Command::Entries(tid))
+    rig_assert(erep.status == 200 && erep.body.contains("edited request"), "entries reflects edited card text")
+
+    // Close the card via CloseCard and verify it is accepted.
+    let crep = rig.http(host_sessions::Command::CloseCard(tid, base_codec::json_stringify(base_codec::json_obj([
+      ("n", sql_db::int64_to_json(card_n)),
+      ("ts", base_codec::json_str(card_ts)),
+      ("option", base_codec::json_str("Yes")),
+      ("from", base_codec::json_str("lin@example.com")),
+    ]))))
+    rig_assert(crep.status == 200, "CloseCard status=" + crep.status.to_string() + " body=" + crep.body)
+    rig.close()
+  })
+}
+
+// 9. actor-card-state-reader.test.ts:
+// Options card posted -> need_human -> person replies -> card closes & next turn starts -> all_done.
+fn suite_actor_card_state(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="card-state")
+    rig_assert(rig.send_message(tid, "need choice").status == 200, "send need choice")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    let to_addr = rig.thread_addr(tid)
+    let _ = rig.mcp_ok(t1.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(to_addr)),
+      ("text", base_codec::json_str("Pick one")),
+      ("kind", base_codec::json_str("need_human")),
+      ("need", base_codec::json_str("pick option")),
+      ("card", base_codec::json_obj([
+        ("type", base_codec::json_str("options")),
+        ("assignee", base_codec::json_str("lin@example.com")),
+        ("options", base_codec::json_arr([
+          base_codec::json_obj([("label", base_codec::json_str("Deploy"))]),
+          base_codec::json_obj([("label", base_codec::json_str("Skip"))]),
+        ])),
+      ])),
+    ]))
+    t1.complete()
+    rig.wait_idle(key)
+
+    // Person replies in thread -> closes pending card and starts turn 2.
+    rig_assert(rig.send_message(tid, "Deploy").status == 200, "send Deploy")
+    let t2 = rig.wait_turn()
+    rig_assert(t2.prompt.contains("Deploy"), "turn 2 received reply: " + t2.prompt)
+    t2.mark_written()
+    let _ = rig.mcp(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("deployed"))]))
+    t2.complete()
+    rig.wait_idle(key)
+
+    let db = rig.db()
+    let last_decl = match db.first("SELECT declared FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "declared") { Str(v) => v; _ => "" }
+      _ => ""
+    }
+    db.close()
+    rig_assert(last_decl == "all_done", "final turn declared all_done: " + last_decl)
+    rig.close()
+  })
+}
+
+// 10. waiting-progress.test.ts:
+// Waiting timer fires at exact virtual deadline; user message mid-wait cancels timer;
+// watch: true with active watch job re-arms without waking agent until watch job stops.
+fn suite_waiting_progress(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // Keep virtual monotonic time far above real OS uptime so any raw `clock_monotonic_us()` leak
+    // in waiting-timer arming/polling fails deterministically instead of only on fresh CI VMs.
+    let rig = HubTestRig::start(w, s, initial_mono_ms=1000000000000L)
+    let (key, tid) = rig.open_chat(runtime="claude", title="wait-prog")
+    rig_assert(rig.send_message(tid, "kick off").status == 200, "send kick off")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    rig_assert(rig.mcp(t1.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("waiting")),
+      ("for", base_codec::json_str("ci run")),
+      ("seconds", base_codec::json_int(30)),
+    ])).status == 200, "waiting 30s")
+    t1.complete()
+    rig.wait_idle(key)
+
+    // Advance 29s: must NOT fire. Advance +1s: fires waitOver!
+    rig.advance_ms(29000L)
+    rig_assert(rig.try_wait_turn(timeout_ms=50L).is_none(), "no waitOver at 29s")
+    rig.advance_ms(1000L)
+    let t2 = rig.wait_turn()
+    rig_assert(t2.prompt.contains("30 seconds"), "waitOver 30s prompt: " + t2.prompt)
+    t2.mark_written()
+    rig_assert(rig.mcp(t2.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("waiting")),
+      ("for", base_codec::json_str("longer check")),
+      ("seconds", base_codec::json_int(120)),
+    ])).status == 200, "waiting 120s")
+    t2.complete()
+    rig.wait_idle(key)
+
+    // User message arrives mid-wait -> cancels 120s timer and delivers user message immediately!
+    rig.advance_ms(10000L)
+    rig_assert(rig.send_message(tid, "cancel wait and proceed").status == 200, "send cancel wait")
+    let t3 = rig.wait_turn()
+    rig_assert(t3.prompt.contains("cancel wait and proceed") && !t3.prompt.contains("120 seconds"), "user message cancelled wait timer")
+    t3.mark_written()
+    // Insert an active watch job BEFORE declaring chat_state(waiting, watch=true).
+    let db = rig.db()
+    let _ = db.run(
+      "INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,restarts,log,watch) VALUES('watch-1',?1,'ci-watch','sleep 99','/tmp','tok-w1','running',1700000000000,0,'/dev/null',1)",
+      [base_codec::json_str(key)],
+    )
+    db.close()
+    let _ = rig.mcp_ok(t3.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("waiting")),
+      ("for", base_codec::json_str("watching")),
+      ("watch", base_codec::json_bool(true)),
+    ]))
+    t3.complete()
+    rig.wait_idle(key)
+    rig.advance_ms(60000L)
+    rig_assert(rig.try_wait_turn(timeout_ms=60L).is_none(), "active watch job suppresses waitOver wakeup")
+
+    // Once watch job exits, next 60s tick wakes the agent!
+    let db2 = rig.db()
+    let _ = db2.run("UPDATE jobs SET state='exited', ended_at=1700000070000 WHERE id='watch-1'", [])
+    db2.close()
+    rig.advance_ms(60000L)
+    let t4 = rig.wait_turn()
+    rig_assert(t4.prompt.contains("60 seconds"), "watch job stopped -> waitOver wakes agent")
+    t4.mark_written()
+    let _ = rig.mcp(t4.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done"))]))
+    t4.complete()
+    rig.wait_idle(key)
+    rig.close()
+  })
+}
+
+// 11. open-stuck.test.ts:
+// Start failure does not leave session stuck running; Evict & Archive cancel active turn cleanly.
+fn suite_open_stuck(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="open-stuck")
+
+    // Inject start failure on first message -> session must NOT stay running=1.
+    rig.fail_next_start("runner open timed out")
+    rig_assert(rig.send_message(tid, "first try").status == 200, "send first try")
+    rig.wait_idle(key)
+    rig_assert(!rig.is_running(key), "session not stuck running after start error")
+
+    // Next message recovers cleanly and opens a live turn.
+    rig_assert(rig.send_message(tid, "second try").status == 200, "send second try")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    rig_assert(!t1.is_stopped(), "turn not stopped yet")
+
+    // Evict cancels the active turn's CancelToken immediately.
+    let ev_rep = rig.http(host_sessions::Command::Evict(key))
+    rig_assert(ev_rep.status == 200, "Evict 200")
+    rig_assert(t1.is_stopped(), "Evict cancelled active turn stop token")
+    t1.fail("aborted")
+    rig.wait_idle(key)
+
+    // Archive on an idle session marks archived_at in SQLite.
+    let ar_rep = rig.http(host_sessions::Command::Archive(key))
+    rig_assert(ar_rep.status == 200, "Archive 200")
+    let db = rig.db()
+    let archived = match db.first("SELECT archived_at FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "archived_at") { Num(_, _) => true; _ => false }
+      _ => false
+    }
+    db.close()
+    rig_assert(archived, "session marked archived_at in SQLite")
+    rig.close()
+  })
+}

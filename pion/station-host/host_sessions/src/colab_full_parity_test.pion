@@ -1,0 +1,536 @@
+// Full top-level parity tests for Colab service login/check/quota/overview (`station/test/colab-service.test.ts`)
+// and cross-station Colab mesh dispatch (`station/test/colab-mesh-dispatch.test.ts`).
+
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "station_common"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+import "url"
+
+fn colab_parity_viewer(role : String, ws : String) -> host_mesh::Viewer {
+  host_mesh::Viewer::{
+    sub: "u1",
+    email: "owner@example.com",
+    name: "Owner",
+    role,
+    workspace: ws,
+    device: "d1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+}
+
+test "parity(colab-service): top-level start_login -> wrong state 400 -> submit_code -> WaitPool settle -> check/quota/re-login/overview compat" {
+  let dir = station_sys::tmpdir() + "/sf-colab-e2e-" + station_sys::random_hex(6).unwrap_or("0")
+  let _ = station_sys::mkdir_p(dir)
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[],\"connects\":[]}\n".to_bytes())
+  let pool = WaitPool::new(1, 16)
+  let box = il_new_box()
+  let stop = host_runtime::CancelToken::new()
+  let pl = open_profile_logins(dir, pool=Some(pool), box=Some(box), stop=Some(stop))
+  let door = il_make_door(dir, pool, box, stop, pl)
+  let viewer = colab_parity_viewer("owner", "ws1")
+  let words_en = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let mock_urls = ColabUrls::{
+    auth_uri: "http://127.0.0.1:1/oauth2/auth",
+    token_uri: "http://127.0.0.1:1/token",
+    userinfo_uri: "http://127.0.0.1:1/userinfo",
+    colab_domain: "http://127.0.0.1:1",
+  }
+  let empty_curls = CursorUrls::{ website: "", backend: "", api: "" }
+
+  // 1. POST /logins {"service":"colab"} via the real top-level ProfileLogins::start_login.
+  let start_rep = pl.start_login("{\"service\":\"colab\"}", workspace="ws1", words=Some(words_en))
+  debug_assert(start_rep.status == 200, "POST /logins colab status 200, got " + start_rep.status.to_string() + ": " + start_rep.body)
+  let start_doc = match base_codec::json_parse(start_rep.body) { Ok(j) => j; Err(e) => panic(e) }
+  let login_id = field(start_doc, "id")
+  let job = prop(start_doc, "job")
+  debug_assert(login_id != "", "login id assigned")
+  debug_assert(field(job, "service") == "colab", "job.service == colab")
+  debug_assert(field(job, "state") == "needs_code", "job.state == needs_code")
+  let auth_url_str = field(job, "url")
+  debug_assert(auth_url_str.starts_with(colab_urls_env().auth_uri + "?"), "job.url starts with authUri")
+  let parsed_auth = match url::Url::parse(auth_url_str) { Ok(u) => u; Err(_) => panic("invalid auth url") }
+  let expected_state = colab_query_param(parsed_auth, "state").unwrap_or("")
+  debug_assert(expected_state != "", "auth url carries PKCE state")
+
+  // 2. Submitting callback URL with mismatched state fails 400 synchronously WITHOUT aborting login job.
+  let bad_cb = "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-e2e&state=wrong-state"
+  let (bad_rep, bad_changed) = pl.submit_code(
+    login_id,
+    base_codec::json_stringify(base_codec::json_obj([("code", base_codec::json_str(bad_cb))])),
+    words=Some(words_en),
+    workspace=Some("ws1"),
+  )
+  debug_assert(bad_rep.status == 400 && !bad_changed, "wrong-state returns 400 unchanged")
+  debug_assert(pl.pending[login_id].state == "needs_code", "login stays needs_code after wrong state")
+
+  // 3. Submitting valid callback URL transitions to verifying and queues LoginFinish on WaitPool.
+  let good_cb = "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-e2e&state=" + expected_state
+  let (good_rep, good_changed) = pl.submit_code(
+    login_id,
+    base_codec::json_stringify(base_codec::json_obj([("code", base_codec::json_str(good_cb))])),
+    words=Some(words_en),
+    workspace=Some("ws1"),
+  )
+  debug_assert(good_rep.status == 200 && good_changed, "valid code returns 200 changed")
+  debug_assert(pl.pending[login_id].state == "verifying", "login transitions to verifying")
+
+  // 4. Execute queued WaitPool LoginFinish against mock Colab OAuth + userinfo + ccu-info HTTP handler.
+  let mock_http = fn(method : String, target : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    if method == "POST" && target == mock_urls.token_uri {
+      debug_assert(body.contains("code=4%2F0A-e2e") || body.contains("code=4/0A-e2e"), "token exchange sends code")
+      debug_assert(body.contains("code_verifier="), "token exchange sends PKCE code_verifier")
+      return Ok((200, "{\"access_token\":\"ya29.e2e\",\"refresh_token\":\"1//refresh-token\",\"expires_in\":3600,\"scope\":\"openid https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/userinfo.email\"}"))
+    }
+    if method == "GET" && target == mock_urls.userinfo_uri {
+      return Ok((200, "{\"email\":\"colab-user@example.com\"}"))
+    }
+    if method == "GET" && target == mock_urls.colab_domain + "/tun/m/ccu-info?authuser=0" {
+      let mut has_agent = false
+      for kv in hdrs {
+        if station_common::ascii_lower(kv.0) == "x-colab-client-agent" && kv.1 == "colab-cli" { has_agent = true }
+      }
+      debug_assert(has_agent, "ccu-info sends X-Colab-Client-Agent: colab-cli")
+      return Ok((200, ")]}'\n{\"currentBalance\":2500.0,\"consumptionRateHourly\":1.5,\"assignmentsCount\":2}"))
+    }
+    Ok((404, "{}"))
+  }
+  let updater = il_config_updater(dir)
+  let mut created_id = ""
+  match pool.queue.try_recv() {
+    Ok(Some(Job::Profile(job_item))) => match job_item.work {
+      LoginFinish(fid, run_id, provider, rt, home, fresh, dev_id, acc, ref_tok, exp_ms, org, lcancel, gate) => {
+        debug_assert(fid == login_id && provider == "colab" && fresh, "queued LoginFinish is for colab")
+        job_item.run_login_finish(fid, run_id, provider, rt, lcancel, fn(kind : InteractiveLoginKind) -> Result[LoginSettled, (String, String)] {
+          run_interactive_finish_and_settle_with(
+            lcancel, gate, job_item.data, fid, kind, rt, home, fresh, dev_id, acc, ref_tok, exp_ms, org,
+            1_700_000_000_000L, "", empty_curls, "", Some(words_en), mock_http, updater,
+            colab_urls=Some(mock_urls),
+          )
+        })
+        match box.receive() {
+          Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+            let share_notified : Array[String] = []
+            let delivered = door.apply_interactive_login_finished_with(rid, rrun, rres, fn(pid : String) -> Unit { share_notified.push(pid) })
+            debug_assert(delivered && share_notified.length() == 0, "colab finish delivered without share notify")
+            match rres {
+              Ok(LoginSettled::Created(pid)) => created_id = pid
+              _ => panic("expected Created profile id")
+            }
+          }
+          _ => panic("expected LoginFinished in mailbox")
+        }
+      }
+      _ => panic("expected LoginFinish job")
+    }
+    _ => panic("expected queued WaitPool job")
+  }
+  debug_assert(created_id != "", "created colab profile id")
+  debug_assert(pl.pending[login_id].state == "done", "login job settled done")
+  debug_assert(pl.pending[login_id].created == Some(created_id), "login job records created profile id")
+
+  // 5. Verify config.json profile & 0600 colab-auth.json persistence.
+  let prof = il_find_profile(dir, created_id)
+  debug_assert(prop(prof, "runtime") is Null, "colab profile has no runtime")
+  debug_assert(field(prof, "service") == "colab", "colab profile service == colab")
+  debug_assert(field(prof, "name") == "colab-user@example.com", "colab profile name == email")
+  let auth_disk = match read_colab_auth_disk(dir + "/homes/" + created_id) {
+    Ok(Some(a)) => a
+    _ => panic("colab-auth.json missing on disk")
+  }
+  debug_assert(auth_disk.email == Some("colab-user@example.com") && auth_disk.refresh_token == "1//refresh-token", "colab-auth.json persisted")
+
+  // 6. Explicit check & quota via colab_check_ask / colab_quota_ask on created home.
+  let chk = colab_check_ask(dir + "/homes/" + created_id, mock_urls, words_en, 1_700_000_000_000L, mock_http)
+  debug_assert(field(chk, "state") == "ok" && field(chk, "detail").contains("colab-user@example.com"), "check returns ok with email")
+  let quota = colab_quota_ask(dir + "/homes/" + created_id, mock_urls, words_en, 1_700_000_000_000L, mock_http)
+  debug_assert(field(quota, "state") == "ok" && field(prop(quota, "credits"), "balance") == "2500.00 CU", "quota returns 2500.00 CU")
+
+  // 7. Re-login on existing Colab profile via the real top-level ProfileDoor::login_profile.
+  let relogin_rep = door.login_profile(created_id, words_en, workspace="ws1")
+  debug_assert(relogin_rep.status == 200, "existing colab re-login status 200, got " + relogin_rep.status.to_string() + ": " + relogin_rep.body)
+  let relogin_job = prop(match base_codec::json_parse(relogin_rep.body) { Ok(j) => j; Err(e) => panic(e) }, "job")
+  debug_assert(field(relogin_job, "service") == "colab" && field(relogin_job, "state") == "needs_code", "existing colab re-login starts needs_code")
+
+  // 8. Browser URL auto-callback (ProfileLogins::on_login_page_url -> colab_callback_code -> auto submit_code).
+  let re_st = pl.interactive[created_id]
+  debug_assert(!pl.on_login_page_url(created_id, re_st.run_id, "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-tab&state=wrong"), "wrong state ignored by browser callback")
+  debug_assert(pl.pending[created_id].state == "needs_code", "still needs_code after wrong state browser URL")
+  let good_tab_url = "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-tab&state=" + re_st.cursor_uuid
+  debug_assert(pl.on_login_page_url(created_id, re_st.run_id, good_tab_url), "matching browser callback URL auto-submits code")
+  debug_assert(pl.pending[created_id].state == "verifying", "browser callback transitions login to verifying")
+
+  // 9. Legacy clients without stillfail-profile-services omit colab profile; modern clients see it.
+  let ov_doc = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([prof])),
+    ("logins", base_codec::json_arr(pl.overview_json(viewer=Some(viewer)))),
+  ])
+  let ov_body = base_codec::json_stringify(ov_doc)
+  let old_hdrs = "{\"stillfail-runtimes\":\"claude,codex\"}"
+  let new_hdrs = "{\"stillfail-runtimes\":\"claude,codex\",\"stillfail-profile-services\":\"1\"}"
+  let old_out = match base_codec::json_parse(runtime_compatible_reply("/overview", old_hdrs, "", reply(200, ov_body)).body) {
+    Ok(j) => j
+    Err(e) => panic(e)
+  }
+  let new_out = match base_codec::json_parse(runtime_compatible_reply("/overview", new_hdrs, "", reply(200, ov_body)).body) {
+    Ok(j) => j
+    Err(e) => panic(e)
+  }
+  debug_assert(values(prop(old_out, "profiles")).length() == 0, "legacy client omits colab profile")
+  debug_assert(values(prop(old_out, "logins")).length() == 0, "legacy client omits colab login")
+  debug_assert(values(prop(new_out, "profiles")).length() == 1 && field(values(prop(new_out, "profiles"))[0], "service") == "colab", "profile-services client includes colab profile")
+  debug_assert(values(prop(new_out, "logins")).length() == 1, "profile-services client includes colab login")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(colab-service): stale token refresh never overwrites newer re-login credentials, and non-ENOENT read error fails closed" {
+  let dir = station_sys::tmpdir() + "/sf-colab-race-" + station_sys::random_hex(6).unwrap_or("0")
+  let home = dir + "/homes/p1"
+  let _ = station_sys::mkdir_p(home)
+  let urls = ColabUrls::{
+    auth_uri: "http://127.0.0.1:1/oauth2/auth",
+    token_uri: "http://127.0.0.1:1/token",
+    userinfo_uri: "http://127.0.0.1:1/userinfo",
+    colab_domain: "http://127.0.0.1:1",
+  }
+  let words_en = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+
+  // 1. Seed initial credentials A (expired so refresh is triggered).
+  let auth_a = ColabAuth::{
+    token: "ya29.old-a",
+    refresh_token: "1//refresh-A",
+    token_uri: urls.token_uri,
+    client_id: COLAB_CLIENT_ID,
+    client_secret: COLAB_CLIENT_SECRET,
+    scopes: [COLAB_REQUIRED_SCOPE],
+    expiry: Some("2020-01-01T00:00:00.000Z"),
+    email: Some("old@example.com"),
+  }
+  debug_assert(write_colab_auth(home, auth_a), "seed auth A")
+
+  // 2. While old refresh HTTP call is in flight, a re-login writes fresh credentials B to disk!
+  let auth_b = ColabAuth::{
+    token: "ya29.new-b",
+    refresh_token: "1//refresh-B",
+    token_uri: urls.token_uri,
+    client_id: COLAB_CLIENT_ID,
+    client_secret: COLAB_CLIENT_SECRET,
+    scopes: [COLAB_REQUIRED_SCOPE],
+    expiry: Some("2099-01-01T00:00:00.000Z"),
+    email: Some("new@example.com"),
+  }
+  let race_http = fn(_m : String, _t : String, _h : Array[(String, String)], _b : String) -> Result[(Int, String), String] {
+    // Re-login lands B on disk while old refresh is waiting on HTTP.
+    debug_assert(write_colab_auth(home, auth_b), "re-login writes B mid-refresh")
+    Ok((200, "{\"access_token\":\"ya29.stale-a-refreshed\",\"refresh_token\":\"1//refresh-A-2\",\"expires_in\":3600,\"scope\":\"https://www.googleapis.com/auth/colaboratory\"}"))
+  }
+  match ensure_colab_token_with(home, urls, 1_700_000_000_000L, true, race_http) {
+    TokenOk(tok, returned) => {
+      debug_assert(tok == "ya29.new-b" && returned.refresh_token == "1//refresh-B", "superseded refresh returns newer B credentials")
+    }
+    TokenErr(_, e) => panic("unexpected refresh error: " + e)
+  }
+  // Disk MUST still hold B (never overwritten by stale A').
+  match read_colab_auth_disk(home) {
+    Ok(Some(on_disk)) => {
+      debug_assert(on_disk.refresh_token == "1//refresh-B" && on_disk.token == "ya29.new-b", "disk preserved newer re-login refresh_token B, got " + on_disk.refresh_token)
+    }
+    _ => panic("missing colab-auth.json after race")
+  }
+
+  // 3. Non-ENOENT read error (colab-auth.json is a directory -> EISDIR/Other) fails closed as state="failed", NOT "login"!
+  let bad_home = dir + "/homes/bad"
+  let _ = station_sys::mkdir_p(bad_home + "/" + COLAB_AUTH_FILE)
+  debug_assert(read_colab_auth_disk(bad_home).is_err(), "non-ENOENT read returns Err")
+  let no_http = fn(_m : String, _t : String, _h : Array[(String, String)], _b : String) -> Result[(Int, String), String] { Err("should not call http") }
+  let chk_err = colab_check_ask(bad_home, urls, words_en, 1_700_000_000_000L, no_http)
+  debug_assert(field(chk_err, "state") == "failed", "non-ENOENT read fails closed as state=failed, got " + field(chk_err, "state"))
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(colab-mesh-dispatch): discovery, mixed-case canonicalization, remote l4es refusal, and withheld workspace refusal" {
+  let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let ws_home = "ws-home"
+  let ws_joined = "ws-joined"
+  let dir_b = station_sys::tmpdir() + "/sf-colab-mesh-b-" + station_sys::random_hex(6).unwrap_or("0")
+  let _ = station_sys::mkdir_p(dir_b + "/homes/colab-1")
+  let _ = station_sys::write_file_atomic(dir_b + "/homes/colab-1/" + COLAB_AUTH_FILE, "{\"token\":\"tok\",\"refresh_token\":\"ref\"}\n".to_bytes(), 384)
+
+  // 1. Station B advertises Colab sandboxes (g4/l4/t4) and omits local l4es sandbox from remote discovery.
+  let cfg_b = base_codec::json_obj([
+    ("sandboxes", base_codec::json_arr([
+      base_codec::json_obj([("name", base_codec::json_str("l4es-only")), ("target", base_codec::json_str("{name}.ws@l4es.local"))]),
+    ])),
+    ("profiles", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("colab-1")),
+        ("enabled", base_codec::json_bool(true)),
+        ("home", base_codec::json_str("homes/colab-1")),
+        ("service", base_codec::json_str("colab")),
+        ("access", base_codec::json_obj([("kind", base_codec::json_str("service")), ("service", base_codec::json_str("colab"))])),
+      ]),
+    ])),
+  ])
+  let cloud_b = base_codec::json_obj([
+    ("workspace", base_codec::json_str(ws_home)),
+    ("joined", base_codec::json_arr([base_codec::json_obj([("workspace", base_codec::json_str(ws_joined))])])),
+  ])
+  let adv = colab_advertisements(dir_b, cfg_b, cloud_b, fn(_ : String) -> base_codec::Json { base_codec::json_null() })
+  let boxes_joined = values(prop(adv, ws_joined))
+  debug_assert(boxes_joined.length() == 3, "advertises 3 colab GPUs (g4, l4, t4) for ws-joined")
+  let station_rows = [
+    base_codec::json_obj([
+      ("id", base_codec::json_str(id_b)),
+      ("name", base_codec::json_str("station-b")),
+      ("sandboxes", base_codec::json_arr(boxes_joined)),
+    ]),
+  ]
+  let listed = listed_colab_sandboxes(station_rows, false)
+  debug_assert(listed.length() == 3, "listed_colab_sandboxes emits 3 remote colab entries")
+  let mut saw_g4 = false
+  for row in listed {
+    debug_assert(field(row, "sandboxKind") == "colab" && field(row, "hostId") == id_b && field(row, "host") == "station-b", "remote colab metadata")
+    if field(row, "name") == "colab-g4" {
+      saw_g4 = true
+      debug_assert(field(row, "id") == "sandbox:" + id_b + ":colab-g4" && field(row, "gpu") == "G4", "g4 id and gpu")
+    }
+  }
+  debug_assert(saw_g4, "discovered sandbox:<B>:colab-g4")
+
+  // 2. Withholding ws-joined removes Colab sandboxes for ws-joined while keeping ws-home.
+  let cfg_withheld = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("colab-1")),
+        ("enabled", base_codec::json_bool(true)),
+        ("withheld", base_codec::json_arr([base_codec::json_str(ws_joined)])),
+        ("home", base_codec::json_str("homes/colab-1")),
+        ("service", base_codec::json_str("colab")),
+        ("access", base_codec::json_obj([("kind", base_codec::json_str("service")), ("service", base_codec::json_str("colab"))])),
+      ]),
+    ])),
+  ])
+  let adv_w = colab_advertisements(dir_b, cfg_withheld, cloud_b, fn(_ : String) -> base_codec::Json { base_codec::json_null() })
+  debug_assert(values(prop(adv_w, ws_joined)).length() == 0, "withheld ws-joined advertises 0 colab sandboxes")
+  debug_assert(values(prop(adv_w, ws_home)).length() == 3, "ws-home still advertises 3 colab sandboxes")
+
+  // 3. remote_colab_id parses sandbox:<host>:<name> and colab_name matches mixed case.
+  debug_assert(remote_colab_id("sandbox:" + id_b + ":COLAB-G4") == Some((id_b, "COLAB-G4")), "remote_colab_id parses mixed case")
+  match colab_name(boxes_joined, "COLAB-G4") {
+    Some(box) => debug_assert(field(box, "name") == "colab-g4", "colab_name canonicalizes COLAB-G4 to colab-g4")
+    None => panic("expected colab_name match for COLAB-G4")
+  }
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir_b)
+}
+
+test "parity(colab-service): refresh writeback never resurrects deleted colab-auth.json" {
+  let dir = station_sys::tmpdir() + "/sf-colab-del-" + station_sys::random_hex(6).unwrap_or("0")
+  let home = dir + "/homes/p1"
+  let _ = station_sys::mkdir_p(home)
+  let urls = ColabUrls::{
+    auth_uri: "http://127.0.0.1:1/oauth2/auth",
+    token_uri: "http://127.0.0.1:1/token",
+    userinfo_uri: "http://127.0.0.1:1/userinfo",
+    colab_domain: "http://127.0.0.1:1",
+  }
+  let old_auth = ColabAuth::{
+    token: "ya29.old",
+    refresh_token: "1//old-rt",
+    token_uri: urls.token_uri,
+    client_id: COLAB_CLIENT_ID,
+    client_secret: COLAB_CLIENT_SECRET,
+    scopes: [COLAB_REQUIRED_SCOPE],
+    expiry: Some("2020-01-01T00:00:00.000Z"),
+    email: Some("user@example.com"),
+  }
+  debug_assert(write_colab_auth(home, old_auth), "seed colab-auth.json")
+  let ask = fn(_m : String, _u : String, _h : Array[(String, String)], _b : String) -> Result[(Int, String), String] {
+    // Externally delete colab-auth.json while refresh HTTP request is in flight (no generation bump).
+    let _ = (station_jobs::sys_fs().remove_file)(home + "/" + COLAB_AUTH_FILE)
+    Ok((200, "{\"access_token\":\"ya29.resurrected\",\"expires_in\":3600}"))
+  }
+  match ensure_colab_token_with(home, urls, 1_700_000_000_000L, true, ask) {
+    TokenErr(_, msg) => debug_assert(msg.contains("removed"), "refresh after external delete must fail: " + msg)
+    TokenOk(_, _) => panic("refresh must not succeed after colab-auth.json was deleted")
+  }
+  match read_colab_auth_disk(home) {
+    Ok(None) => ()
+    Ok(Some(a)) => panic("deleted colab-auth.json was resurrected: " + a.token)
+    Err(e) => panic("unexpected disk error: " + e)
+  }
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(colab-service): drain_login_page_urls rejects wrong state and dispatches valid callback into WaitPool LoginFinish" {
+  let dir = station_sys::tmpdir() + "/sf-colab-drain-" + station_sys::random_hex(6).unwrap_or("0")
+  let _ = station_sys::mkdir_p(dir)
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[],\"connects\":[]}\n".to_bytes())
+  let pool = WaitPool::new(1, 16)
+  let box = il_new_box()
+  let stop = host_runtime::CancelToken::new()
+  let pl = open_profile_logins(dir, pool=Some(pool), box=Some(box), stop=Some(stop))
+  let words_en = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let start_rep = pl.start_login("{\"service\":\"colab\"}", workspace="ws1", words=Some(words_en))
+  debug_assert(start_rep.status == 200, "start_login colab 200")
+  let start_doc = match base_codec::json_parse(start_rep.body) { Ok(j) => j; Err(e) => panic(e) }
+  let login_id = field(start_doc, "id")
+  let auth_url_str = field(prop(start_doc, "job"), "url")
+  let parsed_auth = match url::Url::parse(auth_url_str) { Ok(u) => u; Err(_) => panic("invalid auth url") }
+  let expected_state = colab_query_param(parsed_auth, "state").unwrap_or("")
+  debug_assert(expected_state != "", "expected_state present")
+
+  // 1. Wrong state URL in LoginPageLife is ignored by drain_login_page_urls without queueing LoginFinish.
+  let _ = pl.pending[login_id].page.last_url.lock()
+  pl.pending[login_id].page.last_url.set("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-bad&state=wrong")
+  pl.pending[login_id].page.last_url.unlock()
+  debug_assert(!pl.drain_login_page_urls(), "wrong state returns false")
+  debug_assert(pl.pending[login_id].state == "needs_code", "state stays needs_code")
+  debug_assert(!(pool.queue.try_recv() is Ok(Some(_))), "WaitPool has no job queued for wrong state")
+
+  // 2. Valid callback URL in LoginPageLife transitions to verifying and queues LoginFinish on WaitPool.
+  let _ = pl.pending[login_id].page.last_url.lock()
+  pl.pending[login_id].page.last_url.set("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-drain&state=" + expected_state)
+  pl.pending[login_id].page.last_url.unlock()
+  debug_assert(pl.drain_login_page_urls(), "valid callback returns true")
+  debug_assert(pl.pending[login_id].state == "verifying", "state transitions to verifying")
+  match pool.queue.try_recv() {
+    Ok(Some(Job::Profile(job_item))) => match job_item.work {
+      LoginFinish(fid, _, provider, _, _, _, _, _, _, _, _, _, _) => debug_assert(fid == login_id && provider == "colab", "queued LoginFinish matches colab login")
+      _ => panic("expected LoginFinish job")
+    }
+    _ => panic("expected LoginFinish queued on WaitPool")
+  }
+  // 3. Subsequent drain is a no-op (URL consumed).
+  debug_assert(!pl.drain_login_page_urls(), "second drain is idempotent false")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(colab-service): closing an open Chrome login page (closedKey) end-to-end when WaitPool finishes OAuth code exchange" {
+  let dir = station_sys::tmpdir() + "/sf-colab-close-page-" + station_sys::random_hex(6).unwrap_or("0")
+  let _ = station_sys::mkdir_p(dir)
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[],\"connects\":[]}\n".to_bytes())
+  let pool = WaitPool::new(1, 16)
+  let box = il_new_box()
+  let stop = host_runtime::CancelToken::new()
+  let pl = open_profile_logins(dir, pool=Some(pool), box=Some(box), stop=Some(stop))
+  let door = il_make_door(dir, pool, box, stop, pl)
+  let words_en = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let mock_urls = ColabUrls::{
+    auth_uri: "http://127.0.0.1:1/oauth2/auth",
+    token_uri: "http://127.0.0.1:1/token",
+    userinfo_uri: "http://127.0.0.1:1/userinfo",
+    colab_domain: "http://127.0.0.1:1",
+  }
+  let empty_curls = CursorUrls::{ website: "", backend: "", api: "" }
+  let mock_http = fn(method : String, target : String, _hdrs : Array[(String, String)], _body : String) -> Result[(Int, String), String] {
+    if method == "POST" && target == mock_urls.token_uri {
+      return Ok((200, "{\"access_token\":\"ya29.closed\",\"refresh_token\":\"1//rt-closed\",\"expires_in\":3600,\"scope\":\"openid https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/userinfo.email\"}"))
+    }
+    if method == "GET" && target == mock_urls.userinfo_uri {
+      return Ok((200, "{\"email\":\"lin@example.com\"}"))
+    }
+    Ok((404, "{}"))
+  }
+  let updater = il_config_updater(dir)
+
+  // 1. Fresh Colab login with open Chrome login page: callback -> WaitPool -> settle closes page with created home.
+  let start_rep = pl.start_login("{\"service\":\"colab\"}", workspace="ws1", words=Some(words_en))
+  debug_assert(start_rep.status == 200, "start_login 200")
+  let start_doc = match base_codec::json_parse(start_rep.body) { Ok(j) => j; Err(e) => panic(e) }
+  let login_id = field(start_doc, "id")
+  let auth_url_str = field(prop(start_doc, "job"), "url")
+  let parsed_auth = match url::Url::parse(auth_url_str) { Ok(u) => u; Err(_) => panic("invalid auth url") }
+  let expected_state = colab_query_param(parsed_auth, "state").unwrap_or("")
+
+  let p1 = pl.pending[login_id]
+  p1.screen = Some(("ws1", "browser:tab-colab-1"))
+  let _ = station_sys::write_file_atomic(p1.opened, "https://accounts.google.com/o/oauth2/auth\n".to_bytes())
+  p1.page.arm_url_wake(1)
+
+  let _ = p1.page.last_url.lock()
+  p1.page.last_url.set("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-close1&state=" + expected_state)
+  p1.page.last_url.unlock()
+  debug_assert(pl.drain_login_page_urls(), "drain_login_page_urls dispatches callback")
+
+  let mut created_id = ""
+  match pool.queue.try_recv() {
+    Ok(Some(Job::Profile(job_item))) => match job_item.work {
+      LoginFinish(fid, run_id, provider, rt, home, fresh, dev_id, acc, ref_tok, exp_ms, org, lcancel, gate) => {
+        job_item.run_login_finish(fid, run_id, provider, rt, lcancel, fn(kind : InteractiveLoginKind) -> Result[LoginSettled, (String, String)] {
+          run_interactive_finish_and_settle_with(
+            lcancel, gate, job_item.data, fid, kind, rt, home, fresh, dev_id, acc, ref_tok, exp_ms, org,
+            1_700_000_000_000L, "", empty_curls, "", Some(words_en), mock_http, updater,
+            colab_urls=Some(mock_urls),
+          )
+        })
+        match box.receive() {
+          Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+            let delivered = door.apply_interactive_login_finished_with(rid, rrun, rres, fn(_ : String) -> Unit {})
+            debug_assert(delivered, "fresh colab finish delivered")
+            match rres {
+              Ok(LoginSettled::Created(pid)) => created_id = pid
+              _ => panic("expected Created")
+            }
+          }
+          _ => panic("expected LoginFinished")
+        }
+      }
+      _ => panic("expected LoginFinish")
+    }
+    _ => panic("expected WaitPool job")
+  }
+  debug_assert(p1.state == "done", "fresh colab state done")
+  debug_assert(p1.screen is None, "fresh colab screen cleared by close_page on settle")
+  debug_assert(station_sys::read_file_strict(p1.opened).is_err(), "fresh colab opened file unlinked by close_page")
+
+  // 2. Existing-profile re-login with open Chrome login page: settles Updated and invokes close_page.
+  while pool.queue.try_recv() is Ok(Some(_)) {}
+  let re_rep = door.login_profile(created_id, words_en, workspace="ws1")
+  debug_assert(re_rep.status == 200, "re-login 200")
+  let re_doc = match base_codec::json_parse(re_rep.body) { Ok(j) => j; Err(e) => panic(e) }
+  let re_auth = match url::Url::parse(field(prop(re_doc, "job"), "url")) { Ok(u) => u; Err(_) => panic("invalid re-login auth url") }
+  let re_state = colab_query_param(re_auth, "state").unwrap_or("")
+  let p2 = pl.pending[created_id]
+  p2.screen = Some(("ws1", "browser:tab-colab-2"))
+  let _ = station_sys::write_file_atomic(p2.opened, "https://accounts.google.com/o/oauth2/auth\n".to_bytes())
+  p2.page.arm_url_wake(1)
+  let _ = p2.page.last_url.lock()
+  p2.page.last_url.set("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-close2&state=" + re_state)
+  p2.page.last_url.unlock()
+  debug_assert(pl.drain_login_page_urls(), "re-login callback dispatched")
+  match pool.queue.try_recv() {
+    Ok(Some(Job::Profile(job_item))) => match job_item.work {
+      LoginFinish(fid, run_id, provider, rt, home, fresh, dev_id, acc, ref_tok, exp_ms, org, lcancel, gate) => {
+        job_item.run_login_finish(fid, run_id, provider, rt, lcancel, fn(kind : InteractiveLoginKind) -> Result[LoginSettled, (String, String)] {
+          run_interactive_finish_and_settle_with(
+            lcancel, gate, job_item.data, fid, kind, rt, home, fresh, dev_id, acc, ref_tok, exp_ms, org,
+            1_700_000_001_000L, "", empty_curls, "", Some(words_en), mock_http, updater,
+            colab_urls=Some(mock_urls),
+          )
+        })
+        match box.receive() {
+          Some(Request::Profiled(ProfileDone::LoginFinished(rid, rrun, rres))) => {
+            let delivered = door.apply_interactive_login_finished_with(rid, rrun, rres, fn(_ : String) -> Unit {})
+            debug_assert(delivered, "re-login finish delivered")
+          }
+          _ => panic("expected re-login LoginFinished")
+        }
+      }
+      _ => panic("expected re-login LoginFinish")
+    }
+    _ => panic("expected re-login WaitPool job")
+  }
+  debug_assert(p2.state == "done", "re-login state done")
+  debug_assert(p2.screen is None, "re-login screen cleared by close_page on settle")
+  debug_assert(station_sys::read_file_strict(p2.opened).is_err(), "re-login opened file unlinked by close_page")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

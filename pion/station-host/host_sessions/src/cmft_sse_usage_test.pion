@@ -1,0 +1,185 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "sql_db"
+
+test "CMFT session_mcp kind=sse validates same-origin, refreshes headers, and cancels synchronously on drop/stop_all" {
+  let servers = base_codec::json_obj([
+    (
+      "cft_sse",
+      base_codec::json_obj([
+        ("type", base_codec::json_str("sse")),
+        ("url", base_codec::json_str("https://cue.example/api/sse")),
+        ("auth", base_codec::json_str("bearer")),
+        ("token", base_codec::json_str("tok-1")),
+      ]),
+    ),
+  ])
+  let specs = match cmft_validate_session_mcp(servers, "https://cue.example") {
+    Ok(xs) => xs
+    Err(e) => panic("expected valid sse spec: " + e)
+  }
+  debug_assert(specs.length() == 1 && specs[0].kind == "sse", "one sse spec")
+
+  // Cross-origin SSE must still be rejected
+  let cross = base_codec::json_obj([
+    (
+      "evil",
+      base_codec::json_obj([
+        ("type", base_codec::json_str("sse")),
+        ("url", base_codec::json_str("https://evil.example/sse")),
+      ]),
+    ),
+  ])
+  debug_assert(cmft_validate_session_mcp(cross, "https://cue.example").is_err(), "cross-origin sse rejected")
+
+  // Mount creates SseMcp instance, remount refreshes headers without dropping, drop cancels synchronously
+  let state = CmftState::new()
+  let key = "channel:c:cm:t_sse_1"
+  state.mount(key, specs, 1000L)
+  let srv = state.servers[key]["cft_sse"]
+  debug_assert(srv.conn.sse.is_some(), "CmftMcpConn initializes SseMcp for kind=sse")
+  debug_assert(!host_runtime::cancelled(srv.conn.stop), "live before drop")
+
+  // Mark healthy, then refresh bearer token on same URL/kind
+  srv.settled = true
+  srv.failed = false
+  let refreshed = [CmftMcpSpec::{ name: "cft_sse", kind: "sse", url: "https://cue.example/api/sse", headers: [("Authorization", "Bearer tok-2")] }]
+  state.mount(key, refreshed, 1100L)
+  debug_assert(!host_runtime::cancelled(srv.conn.stop), "same URL/kind preserves connection on header refresh")
+  let hdrs = srv.conn.headers.lock()
+  srv.conn.headers.unlock()
+  debug_assert(hdrs == [("Authorization", "Bearer tok-2")], "bearer header refreshed on outer conn")
+
+  // Drop cancels stop token synchronously
+  state.drop(key)
+  debug_assert(host_runtime::cancelled(srv.conn.stop), "drop cancels sse conn.stop")
+  debug_assert(!state.mounted(key), "session removed on drop")
+}
+
+test "CMFT SSE stream drop withdraws tools immediately, rejects post-drop calls, and ignores late Ok" {
+  let state = CmftState::new()
+  let key = "channel:c:cm:t_sse_drop"
+  let spec = CmftMcpSpec::{ name: "cft_sse", kind: "sse", url: "https://cue.example/sse", headers: [("Authorization", "Bearer t1")] }
+  state.mount(key, [spec], 1000L)
+  let srv = state.servers[key]["cft_sse"]
+  let _ = srv.conn.outcome.lock()
+  srv.conn.outcome.set(Some(Ok("[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\"}}]")))
+  srv.conn.outcome.unlock()
+  let _ = state.settle_outcomes(1050L)
+  debug_assert(state.tools(key).length() == 1, "tool exported while healthy")
+
+  // Simulate terminal SSE stream drop (as pump on_exit sets)
+  srv.conn.dead.store(1)
+  host_runtime::cancel(srv.conn.stop)
+  let _ = srv.conn.outcome.lock()
+  srv.conn.outcome.set(Some(Err("SSE stream closed by server")))
+  srv.conn.outcome.unlock()
+  let (_, errs) = state.settle_outcomes(1100L)
+  debug_assert(errs.length() == 1, "drop error logged")
+  debug_assert(srv.failed && srv.conn.is_dead(), "server marked failed and dead")
+  debug_assert(state.tools(key).length() == 0, "old tools immediately withdrawn on SSE drop")
+
+  // Late Ok(tools) from an in-flight Handshake/Relist must NOT resurrect the dead connection
+  let _ = srv.conn.outcome.lock()
+  srv.conn.outcome.set(Some(Ok("[{\"name\":\"zombie\",\"description\":\"Stale\",\"inputSchema\":{\"type\":\"object\"}}]")))
+  srv.conn.outcome.unlock()
+  let _ = state.settle_outcomes(1200L)
+  debug_assert(srv.failed && srv.tools.length() == 0, "late Ok cannot revive dead SSE conn")
+  debug_assert(state.tools(key).length() == 0, "no zombie tools exported")
+}
+
+test "cmft_turns: settling waits for UsageCounter flush and honours station_stop cancellation cleanly" {
+  let key = "channel:c:cm:t_usage_wait_cancel"
+  let db = cmft_test_usage_db(key)
+  let counter = UsageCounter::new()
+  let state = CmftState::new()
+  state.counter = Some(counter)
+  let bridge = host_connects::CommaBridge::new()
+  let ch : Channel[host_connects::CommaOutboundCmd] = Channel::new(8)
+  bridge.register_worker("cm", ch)
+
+  // Queue a settling turn with flush_gen from UsageCounter
+  let g1 = counter.changed_seq(key)
+  state.settling.push(CmftSettling::{
+    turn: cmft_test_turn(1L, key),
+    turn_id: "t_wait",
+    ended_at: 2000L,
+    flush_gen: g1,
+    retry_at_mono: 0L,
+    backoff_ms: CMFT_USAGE_RETRY_MIN_MS,
+  })
+  // Delay is bounded (<= 50ms) and does not emit while flush is pending
+  let d = cmft_turns_delay_on(state, 5000L)
+  debug_assert(d >= 0L && d <= CMFT_USAGE_SETTLE_POLL_MS, "bounded wakeup delay while waiting on counter")
+  debug_assert(!cmft_settle_tick_on(db, state, bridge, 5050L), "does not emit before UsageCounter flushes")
+  debug_assert(ch.try_recv().is_err(), "no premature usage emitted")
+
+  // Cancel station_stop -> delay becomes -1 and settle_tick drops pending cleanly without emitting 0-token usage
+  host_runtime::cancel(state.station_stop)
+  debug_assert(cmft_turns_delay_on(state, 5100L) == -1L, "cancelled station_stop returns -1 delay")
+  debug_assert(!cmft_settle_tick_on(db, state, bridge, 5100L), "cancelled station_stop does not drain as emitted")
+  debug_assert(state.settling.length() == 0, "cancelled station_stop clears settling queue")
+  debug_assert(ch.try_recv().is_err(), "no fake 0-token usage emitted on cancellation")
+  db.close()
+}
+
+test "cmft_turns: real cmft_turns_tick_at fallback requests UsageCounter generation instead of bypassing with 0" {
+  let key = "channel:c:cm:t_fallback_wait"
+  let db = cmft_test_usage_db(key)
+  let owner = wt_test_owner("/tmp/cmft-fallback-tick")
+  let counter = UsageCounter::new()
+  owner.cmft.counter = Some(counter)
+  let ch : Channel[host_connects::CommaOutboundCmd] = Channel::new(8)
+  owner.comma_bridge.register_worker("cm", ch)
+
+  // Seed an active CMFT turn whose session is no longer in `owner.active` and has running=0 in SQLite.
+  owner.cmft.turns.set(key, cmft_test_turn(1L, key))
+  debug_assert(db.run("UPDATE sessions SET running=0 WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "mark session not running")
+
+  // Drive REAL production cmft_turns_tick_at: must move turn into settling with non-zero flush_gen and hold usage.
+  let _ = cmft_turns_tick_at(db, owner, 2500L, 5000L)
+  debug_assert(!owner.cmft.turns.contains(key), "fallback ended active turn")
+  debug_assert(owner.cmft.settling.length() == 1, "turn queued in settling waiting for UsageCounter")
+  let gen = owner.cmft.settling[0].flush_gen
+  debug_assert(gen > 0L, "fallback requested non-zero flush_gen from UsageCounter, got " + gen.to_string())
+
+  // Drain any idle draft; verify NO cmft.usage was emitted before UsageCounter flushes.
+  let mut saw_usage_early = false
+  while true {
+    match ch.try_recv() {
+      Ok(Some(host_connects::CommaOutboundCmd::Notify("cmft.usage", _))) => saw_usage_early = true
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  debug_assert(!saw_usage_early, "no premature cmft.usage emitted before UsageCounter flush")
+
+  // UsageCounter flushes real usage_totals -> next cmft_turns_tick_at emits exact post-flush delta.
+  debug_assert(
+    db.run(
+      "INSERT INTO usage_totals(session,runtime,model,fast,calls,input,cache_read,cache_write,cache_write_long,output) VALUES(?1,'claude','claude-sonnet-4-5',0,1,95,0,0,0,40)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed usage_totals",
+  )
+  counter.mark_flushed([(key, gen)])
+  debug_assert(cmft_turns_tick_at(db, owner, 2550L, 5050L), "drains once counter flushes")
+  debug_assert(owner.cmft.settling.length() == 0, "settling queue drained")
+  let mut saw_usage = false
+  while true {
+    match ch.try_recv() {
+      Ok(Some(host_connects::CommaOutboundCmd::Notify("cmft.usage", raw))) => {
+        let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(e) => panic(e) }
+        let inp = match base_codec::json_get(j, "input_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+        let outp = match base_codec::json_get(j, "output_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+        debug_assert(inp == 95L && outp == 40L, "exact post-flush tokens emitted: " + inp.to_string() + "/" + outp.to_string())
+        saw_usage = true
+      }
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  debug_assert(saw_usage, "expected cmft.usage after counter flush")
+  db.close()
+}

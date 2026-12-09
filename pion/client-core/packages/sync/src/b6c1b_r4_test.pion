@@ -1,0 +1,751 @@
+import "base_codec"
+import "effect"
+import "flate"
+import "shell"
+import "sql"
+import "store"
+
+test "a destination session list removes the cached row of an offline origin" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let dest = ChStation::new()
+  let core = ch_core(rt, source)
+  let a = ch_st("st1")
+  let b = ch_st("st2")
+  core.attach_station_transport(b, dest.transport())
+  b6b_event(core, "chat-shared", "{\"id\":\"chat\",\"session\":\"chat\",\"thread\":7,\"title\":\"from A\",\"at\":100}")
+  let events = match core.extra_events.get(b) {
+    Some(e) => e
+    None => panic("destination events not attached")
+  }
+  match events.apply_sse_batch([
+    wire::Event::{ id: None, name: "chat-shared", data: "{\"id\":\"chat\",\"session\":\"chat\",\"thread\":42,\"title\":\"on B\",\"at\":200}" },
+  ]) {
+    sql::SqlResult::Err(e) => panic(e.to_string())
+    _ => ()
+  }
+  let _ = rt.run_ready()
+  ch_must(b6b_moved_to(core, a, "chat").is_none(), "matching chat IDs alone do not imply a move")
+  core.sessions_read(b)
+  let _ = rt.run_ready()
+  dest.answer("GET", "/sessions", 200, "[{\"key\":\"chat\",\"from\":\"st1\"}]")
+  let _ = rt.run_ready()
+  match b6b_moved_to(core, a, "chat") {
+    Some(route) => ch_must(route.station == b && route.thread == Some(7) && route.there == Some(42), "both stations' thread numbers are kept")
+    None => panic("the destination summary must establish the incoming move")
+  }
+  ch_must(store::get_chat_by_session(core.db, a, "chat") is sql::SqlResult::Ok(None), "the original cached row is removed")
+  ch_must(store::get_chat_by_session(core.db, b, "chat") is sql::SqlResult::Ok(Some(_)), "the destination row is kept")
+  core.stop()
+}
+
+fn r3_incoming_archived_chat(fail_read : Bool) -> Unit {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let core = ch_core(rt, ChStation::new(), backing=Some(sim))
+  let a = ch_st("st1")
+  let b = ch_st("st2")
+  let dest = ChStation::new()
+  core.attach_station_transport(b, dest.transport())
+  let nil = base_codec::json_null()
+  let zero = base_codec::json_int(0)
+  let archived = core.db.run(sql_chat_upsert(), params=[
+    base_codec::json_str(a), base_codec::json_str("chat"), base_codec::json_int(1), zero,
+    base_codec::json_int(7), base_codec::json_str("chat"), nil, zero, nil, zero, zero, zero, nil, zero, nil,
+    base_codec::json_str("{\"id\":\"chat\",\"session\":\"chat\",\"thread\":7}"), nil, zero,
+  ])
+  ch_must(archived is sql::SqlResult::Ok(_), "the source has an archived row")
+  let events = b6b_required(core.station_events(b))
+  ch_must(events.apply_sse_batch([
+    wire::Event::{ id: None, name: "chat-shared", data: "{\"id\":\"chat\",\"session\":\"chat\",\"thread\":42,\"title\":\"Destination\"}" },
+  ]) is sql::SqlResult::Ok(_), "the destination has an active row")
+  if fail_read {
+    sim.fail_sql_contains = "SELECT thread FROM chat WHERE station = ? AND session = ?"
+  }
+  let saved : Array[Bool] = []
+  core.sessions_read(b, done=Some(fn(ok : Bool) -> Unit { saved.push(ok) }))
+  let _ = rt.run_ready()
+  dest.answer("GET", "/sessions", 200, "[{\"key\":\"chat\",\"from\":\"st1\"}]")
+  let _ = rt.run_ready()
+  ch_must(saved == [!fail_read], "the list read reports its transaction outcome")
+  if fail_read {
+    ch_must(b6b_moved_to(core, a, "chat").is_none(), "a failed source read must leave routing unchanged")
+    ch_must(store::get_chat_by_session_any(core.db, a, "chat") is sql::SqlResult::Ok(Some(_)), "the archived source row survives the failed read")
+  } else {
+    ch_must(store::get_chat_by_session_any(core.db, a, "chat") is sql::SqlResult::Ok(None), "the archived source row is removed")
+    match core.resolve_consistent_chat_target(a, Some(7), None) {
+      Ok((station, thread, session)) =>
+      ch_must(station == b && thread == Some(42) && session == Some("chat"), "opening the old thread resolves to the destination")
+      Err(e) => panic(e)
+    }
+  }
+  core.stop()
+}
+
+test "R3 parity: opening an archived source thread follows its incoming chat move" {
+  r3_incoming_archived_chat(false)
+}
+
+test "R3 parity: a failure to read the source thread aborts the incoming chat move" {
+  r3_incoming_archived_chat(true)
+}
+
+fn r2_destination_batch(fail_write : Bool) -> Unit {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let core = ch_core(rt, ChStation::new(), backing=Some(sim))
+  let a = ch_st("st1")
+  let b = ch_st("st2")
+  let dest = ChStation::new()
+  core.attach_station_transport(b, dest.transport())
+  let events = b6b_required(core.station_events(b))
+  for n in 1..<3 {
+    let key = "moved-" + n.to_string()
+    let row = "{\"id\":\"" + key + "\",\"session\":\"" + key + "\",\"thread\":"
+    b6b_event(core, "chat-shared", row + n.to_string() + ",\"title\":\"source\"}")
+    let _ = store::put_draft(core.db, a, key, "{\"text\":\"draft\"}")
+    let placed = row + (n + 10).to_string() + ",\"title\":\"destination\"}"
+    match events.apply_sse_batch([wire::Event::{ id: None, name: "chat-shared", data: placed }]) {
+      sql::SqlResult::Err(e) => panic(e.to_string())
+      _ => ()
+    }
+  }
+  let _ = rt.run_ready()
+  let _ = core.outbox.take(most=Some(1000))
+  if fail_write {
+    sim.fail_sql_contains = "INSERT INTO session"
+  }
+  let done : Array[Bool] = []
+  core.sessions_read(b, done=Some(fn(ok : Bool) -> Unit { done.push(ok) }))
+  let _ = rt.run_ready()
+  dest.answer("GET", "/sessions", 200, "[{\"key\":\"moved-1\",\"from\":\"st1\"},{\"key\":\"moved-2\",\"from\":\"st1\"}]")
+  let _ = rt.run_ready()
+  for key in ["moved-1", "moved-2"] {
+    if fail_write {
+      ch_must(b6b_moved_to(core, a, key).is_none(), "a failed summary write must leave routing unchanged")
+      ch_must(store::get_chat_by_session(core.db, a, key) is sql::SqlResult::Ok(Some(_)), "a failed summary write must keep the source row")
+      ch_must(store::get_draft(core.db, a, key) is sql::SqlResult::Ok(Some(_)), "a failed summary write must keep the source draft")
+    } else {
+      ch_must(b6b_moved_to(core, a, key).is_some(), "both routes are committed")
+      ch_must(store::get_chat_by_session(core.db, a, key) is sql::SqlResult::Ok(None), "both source rows are removed")
+      ch_must(store::get_draft(core.db, b, key) is sql::SqlResult::Ok(Some(_)), "both drafts follow the move")
+    }
+  }
+  ch_must(done == [!fail_write], "the list read reports its transaction outcome")
+  let mut source_changes = 0
+  let mut destination_changes = 0
+  let mut draft_changes = 0
+  for event in core.outbox.take(most=Some(1000)) {
+    match event {
+      CoreEvent::ChatsChanged(st, _) if st == a => source_changes += 1
+      CoreEvent::ChatsChanged(st, _) if st == b => destination_changes += 1
+      CoreEvent::OverlayApplied(st, _, "draft") if st == a => draft_changes += 1
+      _ => ()
+    }
+  }
+  let expected = if fail_write { 0 } else { 1 }
+  ch_must(source_changes == expected && destination_changes == expected, "the batch refreshes each station once after commit")
+  ch_must(draft_changes == expected, "the batch refreshes drafts once per source station")
+  core.stop()
+}
+
+test "R2 parity: failed destination summaries leave moves and drafts untouched" {
+  r2_destination_batch(true)
+}
+
+test "R2 parity: incoming summaries refresh each affected station once" {
+  r2_destination_batch(false)
+}
+
+test "r3recheck first unknown destination thread must not use source number" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let dest = ChStation::new()
+  let core = ch_core(rt, source)
+  let st = ch_st("st1")
+  core.attach_station_transport(ch_st("st2"), dest.transport())
+  b6b_event(core, "chat-moved", "{\"session\":\"chat\",\"station\":\"st2\",\"thread\":7,\"there\":null}")
+  ch_start(core, 1, "chat.hide", b6b_params(st, fields=",\"thread\":7,\"hidden\":true"))
+  let _ = rt.run_ready()
+  ch_must(dest.count("PUT", "/threads/7/hidden") == 0, "a source-local thread was used on the destination")
+  core.stop()
+}
+
+test "r3recheck first authoritative later rename must be visible" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  b6b_event(core, "chat-shared", "{\"id\":\"chat\",\"session\":\"chat\",\"thread\":7,\"title\":\"initial\",\"at\":100}")
+  ch_start(core, 1, "chat.rename", b6b_params(st, fields=",\"session\":\"chat\",\"thread\":7,\"title\":\"mine\""))
+  let _ = rt.run_ready()
+  b6b_event(core, "chat-shared", "{\"id\":\"chat\",\"session\":\"chat\",\"thread\":7,\"title\":\"mine\",\"at\":101}")
+  station.answer("PUT", "/threads/7/title", 200, "{}")
+  let _ = rt.run_ready()
+  b6b_event(core, "chat-shared", "{\"id\":\"chat\",\"session\":\"chat\",\"thread\":7,\"title\":\"next\",\"at\":102}")
+  ch_must(core.local_outbox.queued_overlays.length() == 0, "my acknowledged title still masks the newer authoritative row")
+  core.stop()
+}
+
+test "r3recheck first earlier overview cannot end runtime update" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let _ = ch_call(core, 1, "software.updateAll", b6b_params(ch_st("st1")))
+  let _ = rt.run_ready()
+  let updates = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\"}]"
+  station.answer("GET", "/overview", 200, "{\"updates\":" + updates + "}")
+  let _ = rt.run_ready()
+  b6b_event(core, "overview", "{\"updates\":" + updates + "}")
+  station.answer("POST", "/updates", 200, "[{\"id\":\"claude\",\"state\":\"updating\"}]")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1, "station update starts before runtime completes")
+  core.stop()
+}
+
+test "r3recheck first catchup preserves a move learned from an HTTP reply" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let stream = SimStation::new(rt)
+  let dest = ChStation::new()
+  let core = ch_core(rt, source)
+  let st = ch_st("st1")
+  core.attach_station_transport(st, b6b_sim_with_http(stream, source))
+  core.attach_station_transport(ch_st("st2"), dest.transport())
+  core.start()
+  rt.advance(10)
+  ch_must(source.count("GET", "/moved?after=&limit=500") == 1, "snapshot in progress")
+  ch_start(core, 1, "chat.hide", b6b_params(st, fields=",\"thread\":7,\"hidden\":true"))
+  let _ = rt.run_ready()
+  source.answer("PUT", "/threads/7/hidden", 409, "{\"moved\":" + b6b_moved_row("chat", "st2", 7, 42) + "}")
+  let _ = rt.run_ready()
+  ch_must(b6b_moved_to(core, st, "chat").is_some(), "response established the move")
+  source.answer("GET", "/moved?after=&limit=500", 200, "{\"moved\":[]}")
+  let _ = rt.run_ready()
+  ch_must(b6b_moved_to(core, st, "chat").is_some(), "an older snapshot discarded a current route from the station")
+  core.stop()
+}
+
+test "r3recheck first invalid refresh preserves the widget cache" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let params = b6b_params(ch_st("st1"), fields=",\"key\":\"k\",\"path\":\"a.html\"")
+  let path = "/sessions/k/widget-state?path=a.html"
+  let _ = ch_call(core, 1, "widget.state", params)
+  let _ = rt.run_ready()
+  station.answer("GET", path, 200, "{\"state\":{\"n\":1}}")
+  let _ = rt.run_ready()
+  shape_same(ch_ok(core, 2, "widget.state", params), "{\"state\":{\"n\":1}}", "prior cache")
+  let _ = rt.run_ready()
+  station.answer("GET", path, 200, "{")
+  let _ = rt.run_ready()
+  shape_same(ch_ok(core, 3, "widget.state", params), "{\"state\":{\"n\":1}}", "the malformed reply cleared the cached widget")
+  core.stop()
+}
+
+test "r3recheck second overview patch unrelated to software" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let _ = ch_call(core, 1, "software.updateAll", b6b_params(ch_st("st1")))
+  let _ = rt.run_ready()
+  let updates = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\"}]"
+  station.answer("GET", "/overview", 200, "{\"updates\":" + updates + "}")
+  let _ = rt.run_ready()
+  b6b_event(core, "overview", "{\"updates\":" + updates + "}")
+  station.answer("POST", "/updates", 200, "[{\"id\":\"claude\",\"state\":\"updating\"}]")
+  let _ = rt.run_ready()
+  b6b_event(core, "overview-patch", "{\"set\":{\"name\":\"renamed\"}}")
+  ch_must(station.count("POST", "/updates") == 1, "station update starts before runtime completes")
+  core.stop()
+}
+
+test "r3recheck second draft follows 409" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let stream = SimStation::new(rt)
+  let dest = ChStation::new()
+  let core = ch_core(rt, source)
+  let st = ch_st("st1")
+  core.attach_station_transport(st, b6b_sim_with_http(stream, source))
+  core.attach_station_transport(ch_st("st2"), dest.transport())
+  let _ = store::put_draft(core.db, st, "chat", "{\"text\":\"draft\"}")
+  core.start()
+  rt.advance(10)
+  ch_must(source.count("GET", "/moved?after=&limit=500") == 1, "snapshot in progress")
+  ch_start(core, 1, "chat.hide", b6b_params(st, fields=",\"thread\":7,\"hidden\":true"))
+  let _ = rt.run_ready()
+  source.answer("PUT", "/threads/7/hidden", 409, "{\"moved\":" + b6b_moved_row("chat", "st2", 7, 42) + "}")
+  let _ = rt.run_ready()
+  ch_must(b6b_moved_to(core, st, "chat").is_some(), "response established the move")
+  ch_must(store::get_draft(core.db, ch_st("st2"), "chat") is sql::SqlResult::Ok(Some(_)), "draft missing on destination after 409")
+  core.stop()
+}
+
+test "r3recheck second authorized profilePace subscription starts reading after confirmation" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  let gen = core.auth.workspace_auth_gen(CH_WS).to_int64()
+  let _ = core.membership.install_pending_auth_confirm(CH_WS, gen, 2L)
+  let _ = ch_wire(core, "{\"id\":18,\"subscribe\":{\"topic\":\"profilePace\",\"station\":\"" + st + "\"}}")
+  let _ = rt.run_ready()
+  ch_must(station.count("GET", "/profiles/pace?v=2") == 0, "pending")
+  ch_must(core.confirm_station_auth_key(CH_WS, "chats:" + st, gen, 2L), "confirmation applies")
+  let _ = rt.run_ready()
+  ch_must(station.count("GET", "/profiles/pace?v=2") == 1, "first read missing after confirmation")
+  core.stop()
+}
+
+test "r3recheck second gzip preview stream delivers a piece before EOF" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  let _ = dl_call(core, 1, "station.preview", "{\"station\":\"" + DL_ST + "\",\"port\":8080,\"method\":\"GET\",\"path\":\"/feed\",\"stream\":true}")
+  let _ = rt.run_ready()
+  let read = sx.reads[0]
+  (read.on_head)(200, [("content-type", "text/event-stream"), ("content-encoding", "gzip")])
+  (read.on_piece)(flate::gzip_compress_default("data: hello\n\n".to_bytes()))
+  let _ = rt.run_ready()
+  ch_must(sx_of(sx_said(core), 1).length() == 2, "no gzip preview body delivered before EOF")
+  core.stop()
+}
+
+test "r3recheck second Node Station page filtered to zero still has a later visible session" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let stream = SimStation::new(rt)
+  let core = ch_core(rt, source)
+  let st = ch_st("st1")
+  b6b_event(core, "chat-moved", b6b_moved_row("k0500", "st2", 7, 42))
+  core.attach_station_transport(st, b6b_sim_with_http(stream, source))
+  core.start()
+  rt.advance(10)
+  source.answer("GET", "/moved?after=&limit=500", 200, "{\"moved\":[]}")
+  let _ = rt.run_ready()
+  ch_must(b6b_moved_to(core, st, "k0500").is_some(), "a later visible move was incorrectly removed by the first page")
+  core.stop()
+}
+
+fn r3_moved_fixture() -> ClientCore {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let stream = SimStation::new(rt)
+  let dest = ChStation::new()
+  let core = ch_core(rt, source)
+  let st = ch_st("st1")
+  core.attach_station_transport(st, b6b_sim_with_http(stream, source))
+  core.attach_station_transport(ch_st("st2"), dest.transport())
+  let _ = ch_ok(core, 20, "draft.put", b6b_params(st, fields=",\"chat\":\"chat\",\"value\":{\"text\":\"unfinished\"}"))
+  let dest_params = b6b_params(ch_st("st2"), fields=",\"chat\":\"chat\"")
+  let before = ch_ok(core, 21, "draft.get", dest_params)
+  ch_must(j_str(before, "text") == "", "destination initially has no draft")
+  core.start()
+  rt.advance(10)
+  ch_must(source.count("GET", "/moved?after=&limit=500") == 1, "snapshot in progress")
+  ch_start(core, 1, "chat.hide", b6b_params(st, fields=",\"thread\":7,\"hidden\":true"))
+  let _ = rt.run_ready()
+  source.answer("PUT", "/threads/7/hidden", 409, "{\"moved\":" + b6b_moved_row("chat", "st2", 7, 42) + "}")
+  let _ = rt.run_ready()
+  ch_must(b6b_moved_to(core, st, "chat").is_some(), "response established the move")
+  ch_must(store::get_draft(core.db, ch_st("st2"), "chat") is sql::SqlResult::Ok(Some(_)), "draft missing on destination after 409")
+  core
+}
+
+test "consumerR3 read draft from already opened destination" {
+  let core = r3_moved_fixture()
+  let after = ch_ok(core, 22, "draft.get", b6b_params(ch_st("st2"), fields=",\"chat\":\"chat\""))
+  ch_must(j_str(after, "text") == "unfinished", "the destination composer still shows an empty draft")
+  ch_must(store::get_draft(core.db, ch_st("st1"), "chat") is sql::SqlResult::Ok(None), "the source SQLite draft was cleared")
+  core.stop()
+}
+
+test "consumerR3 draft notification matches runtime event" {
+  let core = r3_moved_fixture()
+  let mut valid = false
+  let mut reversed = false
+  for ev in core.outbox.take(most=Some(1000)) {
+    match ev {
+      CoreEvent::OverlayApplied(_, target, kind) => {
+        if kind == "draft" && target == "chat" { valid = true }
+        if target == "draft" && kind == "chat" { reversed = true }
+      }
+      _ => ()
+    }
+  }
+  ch_must(!reversed, "draft and session swapped at producer")
+  ch_must(valid, "no draft notification with the expected kind")
+  core.stop()
+}
+
+test "consumerR3 runtime finished before POST response" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let _ = ch_call(core, 1, "software.updateAll", b6b_params(ch_st("st1")))
+  let _ = rt.run_ready()
+  let updates = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\"}]"
+  station.answer("GET", "/overview", 200, "{\"updates\":" + updates + "}")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1, "runtime update underway")
+  b6b_event(core, "overview", "{\"updates\":[{\"id\":\"claude\",\"state\":\"updating\"}]}")
+  b6b_event(core, "overview-patch", "{\"set\":{\"updates\":[{\"id\":\"claude\",\"state\":\"idle\",\"version\":\"2\",\"newer\":false}]}}")
+  station.answer("POST", "/updates", 200, "[{\"id\":\"claude\",\"state\":\"updating\"}]")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 2, "runtime completion seen before the HTTP response was lost")
+  let held = b6b_required(core.choose_overview(ch_st("st1")))
+  let shown = base_codec::json_stringify(b6b_required(base_codec::json_get(held, "updates")))
+  ch_must(shown.contains("\"version\":\"2\"") && shown.contains("\"state\":\"idle\""), "stale POST reply must not overwrite fresh SSE overview: " + shown)
+  core.stop()
+}
+
+test "r4 software failure before POST response aborts without restarting station" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let _ = ch_call(core, 1, "software.updateAll", b6b_params(ch_st("st1")))
+  let _ = rt.run_ready()
+  let updates = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\"}]"
+  station.answer("GET", "/overview", 200, "{\"updates\":" + updates + "}")
+  let _ = rt.run_ready()
+  b6b_event(core, "overview", "{\"updates\":[{\"id\":\"claude\",\"state\":\"updating\"}]}")
+  b6b_event(core, "overview-patch", "{\"set\":{\"updates\":[{\"id\":\"claude\",\"state\":\"failed\",\"message\":\"checksum mismatch\"}]}}")
+  station.answer("POST", "/updates", 200, "[{\"id\":\"claude\",\"state\":\"updating\"}]")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1 && err_code(frame_of(ops_frames(core), 1)).length() > 0, "runtime failure before POST response aborts before station update")
+  core.stop()
+}
+
+test "r4 draft move on SSE updates opened destination composer and preserves existing destination draft" {
+  let rt = effect::Runtime::new()
+  let source = ChStation::new()
+  let dest = ChStation::new()
+  let core = ch_core(rt, source)
+  let a = ch_st("st1")
+  let b = ch_st("st2")
+  core.attach_station_transport(b, dest.transport())
+  let _ = ch_ok(core, 10, "draft.put", b6b_params(a, fields=",\"chat\":\"moved-sse\",\"value\":{\"text\":\"from-origin\"}"))
+  let empty_dest = ch_ok(core, 11, "draft.get", b6b_params(b, fields=",\"chat\":\"moved-sse\""))
+  ch_must(j_str(empty_dest, "text") == "", "destination cached empty before SSE move")
+  let _ = core.outbox.take(most=Some(1000))
+  b6b_event(core, "chat-moved", b6b_moved_row("moved-sse", "st2", 7, 42))
+  let after_sse = ch_ok(core, 12, "draft.get", b6b_params(b, fields=",\"chat\":\"moved-sse\""))
+  ch_must(j_str(after_sse, "text") == "from-origin", "SSE move updated cached destination composer")
+  ch_must(store::get_draft(core.db, a, "moved-sse") is sql::SqlResult::Ok(None), "source draft row cleared on SSE move")
+  ch_must(store::get_draft(core.db, b, "moved-sse") is sql::SqlResult::Ok(Some(_)), "destination draft row stored on SSE move")
+  let mut sse_event_ok = false
+  for ev in core.outbox.take(most=Some(1000)) {
+    match ev {
+      CoreEvent::OverlayApplied(_, target, kind) => {
+        ch_must(!(target == "draft" && kind == "moved-sse"), "OverlayApplied swapped on SSE move")
+        if target == "moved-sse" && kind == "draft" { sse_event_ok = true }
+      }
+      _ => ()
+    }
+  }
+  ch_must(sse_event_ok, "SSE move emitted OverlayApplied(st, session, \"draft\")")
+
+  // Existing destination draft must never be overwritten on either SSE or 409 move.
+  for mode in ["sse", "409"] {
+    let sess = "keep-" + mode
+    let th = if mode == "sse" { 17 } else { 18 }
+    let _ = ch_ok(core, 20, "draft.put", b6b_params(a, fields=",\"chat\":\"" + sess + "\",\"value\":{\"text\":\"stale-origin\"}"))
+    let _ = ch_ok(core, 21, "draft.put", b6b_params(b, fields=",\"chat\":\"" + sess + "\",\"value\":{\"text\":\"existing-dest\"}"))
+    let _ = core.outbox.take(most=Some(1000))
+    if mode == "sse" {
+      b6b_event(core, "chat-moved", b6b_moved_row(sess, "st2", th, 52))
+    } else {
+      ch_start(core, 22, "chat.hide", b6b_params(a, fields=",\"thread\":" + th.to_string() + ",\"hidden\":true"))
+      let _ = rt.run_ready()
+      source.answer("PUT", "/threads/" + th.to_string() + "/hidden", 409, "{\"moved\":" + b6b_moved_row(sess, "st2", th, 53) + "}")
+      let _ = rt.run_ready()
+    }
+    let got_dest = ch_ok(core, 23, "draft.get", b6b_params(b, fields=",\"chat\":\"" + sess + "\""))
+    let got_via_origin = ch_ok(core, 24, "draft.get", b6b_params(a, fields=",\"chat\":\"" + sess + "\""))
+    ch_must(j_str(got_dest, "text") == "existing-dest", "existing destination draft overwritten on " + mode)
+    ch_must(j_str(got_via_origin, "text") == "existing-dest", "origin lookup after move must resolve to preserved destination draft on " + mode)
+    match store::get_draft(core.db, b, sess) {
+      sql::SqlResult::Ok(Some(row)) => ch_must(row.json.contains("existing-dest"), "SQLite destination draft overwritten on " + mode)
+      _ => panic("SQLite destination draft missing on " + mode)
+    }
+  }
+  core.stop()
+}
+
+test "r4 moved complete true clears offline returned route while legacy omitted complete preserves cached route" {
+  // 1) Legacy Node Station without `complete`: preserves k0500 while still applying explicit rows.
+  let rt1 = effect::Runtime::new()
+  let old_source = ChStation::new()
+  let old_stream = SimStation::new(rt1)
+  let core1 = ch_core(rt1, old_source)
+  let st1 = ch_st("st1")
+  b6b_event(core1, "chat-moved", b6b_moved_row("k0500", "st2", 7, 42))
+  core1.attach_station_transport(st1, b6b_sim_with_http(old_stream, old_source))
+  core1.start()
+  rt1.advance(10)
+  old_source.answer("GET", "/moved?after=&limit=500", 200, "{\"moved\":[" + b6b_moved_row("k0001", "st2", 3, 12) + "]}")
+  let _ = rt1.run_ready()
+  old_source.answer("GET", "/moved?after=k0001&limit=500", 200, "{\"moved\":[]}")
+  let _ = rt1.run_ready()
+  ch_must(b6b_moved_to(core1, st1, "k0001").is_some(), "legacy explicit moved row is recorded")
+  ch_must(b6b_moved_to(core1, st1, "k0500").is_some(), "legacy incomplete empty page must not drop k0500")
+  core1.stop()
+
+  // 2) Updated station with `complete: true`: clears route that returned while offline in one request.
+  let rt2 = effect::Runtime::new()
+  let new_source = ChStation::new()
+  let new_stream = SimStation::new(rt2)
+  let core2 = ch_core(rt2, new_source)
+  let st2 = ch_st("st1")
+  b6b_event(core2, "chat-moved", b6b_moved_row("returned-offline", "st2", 7, 42))
+  core2.attach_station_transport(st2, b6b_sim_with_http(new_stream, new_source))
+  core2.start()
+  rt2.advance(10)
+  new_source.answer("GET", "/moved?after=&limit=500", 200, "{\"moved\":[],\"complete\":true}")
+  let _ = rt2.run_ready()
+  ch_must(new_source.count("GET", "/moved?after=&limit=500") == 1, "single complete page read")
+  ch_must(b6b_moved_to(core2, st2, "returned-offline").is_none(), "complete empty page clears returned route")
+  core2.stop()
+}
+
+test "edgeAuditR4 one SSE burst before HTTP acknowledgment" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let _ = ch_call(core, 1, "software.updateAll", b6b_params(ch_st("st1")))
+  let _ = rt.run_ready()
+  let updates = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\"}]"
+  station.answer("GET", "/overview", 200, "{\"updates\":" + updates + "}")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1, "runtime update underway")
+  match core.events.apply_sse_batch([
+    wire::Event::{ id: None, name: "overview", data: "{\"updates\":[{\"id\":\"claude\",\"state\":\"updating\"}]}" },
+    wire::Event::{ id: None, name: "overview-patch", data: "{\"set\":{\"updates\":[{\"id\":\"claude\",\"state\":\"idle\",\"version\":\"2\",\"newer\":false}]}}" },
+  ]) { sql::SqlResult::Err(e) => panic(e.to_string()); _ => () }
+  let _ = rt.run_ready()
+  station.answer("POST", "/updates", 200, "[{\"id\":\"claude\",\"state\":\"updating\"}]")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 2, "runtime completion seen before the HTTP response was lost")
+  core.stop()
+}
+
+test "edgeAuditR4 failed send can restore taken draft after handover" {
+  let rt = effect::Runtime::new()
+  let core = ch_core(rt, ChStation::new())
+  let a = ch_st("st1")
+  let b = ch_st("st2")
+  core.attach_station_transport(b, ChStation::new().transport())
+  let _ = ch_ok(core, 20, "draft.put", b6b_params(a, fields=",\"chat\":\"chat\",\"value\":{\"text\":\"unsent\",\"quotes\":[{\"id\":\"q\",\"text\":\"quoted\"}]}"))
+  let params = "{\"key\":\"" + draft_key_for(a, "chat") + "\"}"
+  let taken = ch_ok(core, 21, "composer.take", params)
+  ch_must(j_str(taken, "text") == "unsent", "take must succeed before move")
+  ch_must(store::get_draft(core.db, a, "chat") is sql::SqlResult::Ok(None), "taken held only in memory")
+  b6b_event(core, "chat-moved", b6b_moved_row("chat", "st2", 7, 42))
+  ch_must(b6b_moved_to(core, a, "chat").is_some(), "handover recorded")
+  let restored = ch_ok(core, 22, "composer.restore", params)
+  ch_must(base_codec::json_get(restored, "back") is Some(base_codec::Json::Bool(true)), "taken draft cannot be restored after the move")
+  core.stop()
+}
+
+test "edgeAuditR4 editing by old chat link and opening destination share one draft" {
+  let rt = effect::Runtime::new()
+  let core = ch_core(rt, ChStation::new())
+  let a = ch_st("st1")
+  let b = ch_st("st2")
+  core.attach_station_transport(b, ChStation::new().transport())
+  let _ = ch_ok(core, 20, "draft.put", b6b_params(a, fields=",\"chat\":\"chat\",\"value\":{\"text\":\"first\"}"))
+  b6b_event(core, "chat-moved", b6b_moved_row("chat", "st2", 7, 42))
+  let pa = b6b_params(a, fields=",\"chat\":\"chat\"")
+  ch_must(j_str(ch_ok(core, 21, "draft.get", pa), "text") == "first", "old address follows route")
+  let _ = ch_ok(core, 22, "composer.text", "{\"key\":\"" + draft_key_for(a, "chat") + "\",\"text\":\"edited\"}")
+  match store::get_draft(core.db, b, "chat") {
+    sql::SqlResult::Ok(Some(row)) => ch_must(row.json.contains("edited"), "edit reached destination disk")
+    _ => panic("missing destination row")
+  }
+  let taken = ch_ok(core, 23, "composer.take", "{\"key\":\"" + draft_key_for(b, "chat") + "\"}")
+  ch_must(store::get_draft(core.db, b, "chat") is sql::SqlResult::Ok(None), "take cleared the persisted draft")
+  ch_must(j_str(taken, "text") == "edited", "take returned " + j_str(taken, "text") + " after the edit was persisted")
+  core.stop()
+}
+
+fn audit_r5_items(checked : Int, state : String) -> String {
+  let station = "{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\",\"checkedAt\":" + checked.to_string() + "}"
+  let runtime = "{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":true,\"version\":\"1.0.0\",\"latest\":\"2.0.0\",\"state\":\"" + state + "\",\"checkedAt\":" + checked.to_string() + "}"
+  "[" + station + "," + runtime + "]"
+}
+
+test "finishAuditR5 a routine version check cannot finish a running update" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  let initial = audit_r5_items(100, "idle")
+  let checked = audit_r5_items(200, "idle")
+  let running = audit_r5_items(200, "updating")
+  b6b_event(core, "overview", "{\"updates\":" + initial + "}")
+  let _ = ch_call(core, 41, "software.updateAll", b6b_params(st))
+  let _ = rt.run_ready()
+  station.answer("GET", "/overview", 200, "{\"updates\":" + initial + "}")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1, "runtime update requested")
+  b6b_event(core, "overview-patch", "{\"set\":{\"updates\":" + checked + "}}")
+  station.answer("POST", "/updates", 200, running)
+  let _ = rt.run_ready()
+  let count = station.count("POST", "/updates")
+  ch_must(count == 1, "only checkedAt changed before the runtime began; observed " + count.to_string() + " update requests")
+  core.stop()
+}
+
+test "r6 same-batch routine version check followed by updating waits until real idle completion" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  let initial = audit_r5_items(100, "idle")
+  let checked = audit_r5_items(200, "idle")
+  let running = audit_r5_items(200, "updating")
+  let finished = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\",\"checkedAt\":200},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":false,\"version\":\"2.0.0\",\"latest\":\"2.0.0\",\"state\":\"idle\",\"checkedAt\":200}]"
+  b6b_event(core, "overview", "{\"updates\":" + initial + "}")
+  let _ = ch_call(core, 42, "software.updateAll", b6b_params(st))
+  let _ = rt.run_ready()
+  station.answer("GET", "/overview", 200, "{\"updates\":" + initial + "}")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1, "runtime update requested")
+  let prepared = core.events.prepare_sse_chunk([
+    wire::Event::{ id: Some("1"), name: "overview-patch", data: "{\"set\":{\"updates\":" + checked + "}}" },
+    wire::Event::{ id: Some("2"), name: "overview-patch", data: "{\"set\":{\"updates\":" + running + "}}" },
+  ])
+  match core.events.apply_sse_batch(prepared, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic(e.to_string())
+    _ => ()
+  }
+  station.answer("POST", "/updates", 200, running)
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1, "idle(checkedAt=200) -> updating must stay waiting for runtime completion")
+  b6b_event(core, "overview-patch", "{\"set\":{\"updates\":" + finished + "}}")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 2, "real idle completion advances to station update")
+  core.stop()
+}
+
+test "r6 two overview-patch updates transitions in live prepare_sse_chunk complete before late POST reply" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  let initial = audit_r5_items(100, "idle")
+  let running = audit_r5_items(100, "updating")
+  let finished = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\",\"checkedAt\":100},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":false,\"version\":\"2.0.0\",\"latest\":\"2.0.0\",\"state\":\"idle\",\"checkedAt\":100}]"
+  b6b_event(core, "overview", "{\"updates\":" + initial + "}")
+  let _ = ch_call(core, 43, "software.updateAll", b6b_params(st))
+  let _ = rt.run_ready()
+  station.answer("GET", "/overview", 200, "{\"updates\":" + initial + "}")
+  let _ = rt.run_ready()
+  let prepared = core.events.prepare_sse_chunk([
+    wire::Event::{ id: Some("10"), name: "overview-patch", data: "{\"set\":{\"updates\":" + running + "}}" },
+    wire::Event::{ id: Some("11"), name: "overview-patch", data: "{\"set\":{\"updates\":" + finished + "}}" },
+  ])
+  match core.events.apply_sse_batch(prepared, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic(e.to_string())
+    _ => ()
+  }
+  station.answer("POST", "/updates", 200, running)
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 2, "live chunk updating -> idle overview-patch sequence advances to station update")
+  core.stop()
+}
+
+test "r6 rolled-back SSE burst never delivers batch_updates" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let fail_commit = [false]
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if fail_commit[0] && op == "sql.exec" && j_str(args, "sql") == "COMMIT" {
+        return shell::AskResult::Err(shell::ShellError::{ message: "SQLITE_IOERR_COMMIT" })
+      }
+      sim_db.answer(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, "acct-r6-rollback") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let station = ChStation::new()
+  let st = ch_st("st1")
+  let core = ClientCore::new(CH_WS, st, rt, db, station.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  match core.commit_cloud_me(mt_make_me("u-alice", "lin@example.com", [(CH_WS, "Core", "owner")]), req_seq=1L) {
+    Ok(true) => ()
+    _ => ch_must(false, "me committed")
+  }
+  core.set_viewer("lin@example.com", sub="u-alice", role="owner")
+  core.set_online(true)
+  let initial = audit_r5_items(100, "idle")
+  let running = audit_r5_items(100, "updating")
+  let finished = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\",\"checkedAt\":100},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":false,\"version\":\"2.0.0\",\"latest\":\"2.0.0\",\"state\":\"idle\",\"checkedAt\":100}]"
+  b6b_event(core, "overview", "{\"updates\":" + initial + "}")
+  let _ = ch_call(core, 44, "software.updateAll", b6b_params(st))
+  let _ = rt.run_ready()
+  station.answer("GET", "/overview", 200, "{\"updates\":" + initial + "}")
+  let _ = rt.run_ready()
+  fail_commit[0] = true
+  let rolled_back = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("r1"), name: "overview-patch", data: "{\"set\":{\"updates\":" + running + "}}" },
+    wire::Event::{ id: Some("r2"), name: "overview-patch", data: "{\"set\":{\"updates\":" + finished + "}}" },
+  ])
+  fail_commit[0] = false
+  ch_must(rolled_back is sql::SqlResult::Err(_), "burst failed and rolled back")
+  station.answer("POST", "/updates", 200, running)
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1, "rolled-back burst must not advance software batch")
+  core.stop()
+}
+
+fn review_after_ack_items(checked : Int, state : String) -> String {
+  let station = "{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\",\"checkedAt\":" + checked.to_string() + "}"
+  let runtime = "{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":true,\"version\":\"1.0.0\",\"latest\":\"2.0.0\",\"state\":\"" + state + "\",\"checkedAt\":" + checked.to_string() + "}"
+  "[" + station + "," + runtime + "]"
+}
+
+test "independentArrival a committed burst ending in updating cannot start the station" {
+  let rt = effect::Runtime::new()
+  let station = ChStation::new()
+  let core = ch_core(rt, station)
+  let st = ch_st("st1")
+  let initial = review_after_ack_items(100, "idle")
+  let checked = review_after_ack_items(200, "idle")
+  let running = review_after_ack_items(200, "updating")
+  let finished = "[{\"id\":\"station\",\"installed\":true,\"updatable\":true,\"newer\":true,\"state\":\"idle\",\"checkedAt\":200},{\"id\":\"claude\",\"installed\":true,\"updatable\":true,\"newer\":false,\"version\":\"2.0.0\",\"latest\":\"2.0.0\",\"state\":\"idle\",\"checkedAt\":200}]"
+  b6b_event(core, "overview", "{\"updates\":" + initial + "}")
+  let _ = ch_call(core, 42, "software.updateAll", b6b_params(st))
+  let _ = rt.run_ready()
+  station.answer("GET", "/overview", 200, "{\"updates\":" + initial + "}")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 1, "runtime update requested")
+  station.answer("POST", "/updates", 200, running)
+  let _ = rt.run_ready()
+  let prepared = core.events.prepare_sse_chunk([
+    wire::Event::{ id: Some("1"), name: "overview-patch", data: "{\"set\":{\"updates\":" + checked + "}}" },
+    wire::Event::{ id: Some("2"), name: "overview-patch", data: "{\"set\":{\"updates\":" + running + "}}" },
+  ])
+  match core.events.apply_sse_batch(prepared, already_coalesced=true) {
+    sql::SqlResult::Err(e) => panic(e.to_string())
+    _ => ()
+  }
+  let _ = rt.run_ready()
+  let held = b6b_required(core.choose_overview(st))
+  ch_must(base_codec::json_stringify(held).contains("\"state\":\"updating\""), "committed runtime is updating")
+  let sent = station.count("POST", "/updates")
+  ch_must(sent == 1, "committed runtime is updating, observed " + sent.to_string() + " POSTs")
+  b6b_event(core, "overview-patch", "{\"set\":{\"updates\":" + finished + "}}")
+  let _ = rt.run_ready()
+  ch_must(station.count("POST", "/updates") == 2, "real idle completion advances to station update")
+  core.stop()
+}

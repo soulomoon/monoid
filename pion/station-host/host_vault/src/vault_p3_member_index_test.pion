@@ -1,0 +1,215 @@
+import "base_codec"
+import "form"
+import "lock"
+import "sql_db"
+import "station_vault"
+
+test "p3(vault-member-list): second-connection commit interleaved between readiness check and candidate read keeps snapshot" {
+  let (dir, path) = p3_wal_dir("mlist_snap")
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db1.exec("PRAGMA journal_mode=WAL"), "sql")
+  let db2 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let store2 = match station_vault::VaultStore::new(db2) { Ok(s) => s; Err(e) => panic(e) }
+
+  // Seed 35 vaults (> 32 threshold so member_vaults uses vault_member_lookup)
+  p3_ok_sql(db2.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<35 {
+      let id = "v" + mi_pad3(i)
+      let sub = if i == 0 { "alice" } else { "bob" }
+      mi_put_raw(db2, "w", id, 0, "{\"ws\":\"w\",\"id\":\"" + id + "\",\"seq\":0,\"members\":[\"" + sub + "\"]}")
+    }
+    Ok(())
+  }), "tx")
+  while store2.backfill_vault_members("w", limit=35) == Ok(false) {}
+
+  // Interleave db2 adding alice to v001 right before db1 executes MEMBER_VAULTS_SQL inside read_tx
+  let interleaved : Array[Bool] = [false]
+  let port1 = p3_observed_port(
+    db1,
+    "",
+    P3Counter::{ count: 0 },
+    before_sql_match="vault_member_lookup",
+    on_before=Some(fn() -> Unit {
+      if !interleaved[0] {
+        interleaved[0] = true
+        mi_put_raw(db2, "w", "v001", 1, "{\"ws\":\"w\",\"id\":\"v001\",\"seq\":1,\"members\":[\"alice\",\"bob\"]}")
+      }
+    }),
+  )
+  let store1 = match station_vault::VaultStore::new_with_port(port1) { Ok(s) => s; Err(e) => panic(e) }
+  // First read sees consistent pre-commit snapshot (only v000) because read_tx already started its snapshot
+  let mv1 = match store1.member_vaults("w", "alice") { Ok(xs) => xs; Err(e) => panic(e) }
+  debug_assert(interleaved[0], "interleaved write ran")
+  debug_assert(mv1.length() == 1 && form::json_stringify(mv1[0]).contains("\"v000\""), "read_tx snapshot stays consistent")
+
+  // Next read after commit sees both v000 and v001
+  let mv2 = match store1.member_vaults("w", "alice") { Ok(xs) => xs; Err(e) => panic(e) }
+  debug_assert(mv2.length() == 2, "subsequent read sees committed v001")
+
+  db2.close()
+  db1.close()
+  p3_wal_cleanup(dir, path)
+}
+
+test "p3(vault-member-duplicate): background audit keeps old member index available while another connection mutates vaults" {
+  let seed = test_seed32(111)
+  let (st, _, dev_id, _) = test_make_signed_genesis("w", "alice", "alice@example.test", p_rep("12", 32), seed)
+  let (dir, path) = p3_wal_dir("mdup_bg")
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db1.exec("PRAGMA journal_mode=WAL"), "sql")
+  let db2 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let store1 = match station_vault::VaultStore::new(db1) { Ok(s) => s; Err(e) => panic(e) }
+  let _store2 = match station_vault::VaultStore::new(db2) { Ok(s) => s; Err(e) => panic(e) }
+
+  p3_ok_sql(db1.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<36 {
+      let id = "v" + mi_pad3(i)
+      let sub = if i == 0 || i == 35 { "alice" } else { "bob" }
+      mi_put_raw(db1, "w", id, 0, "{\"ws\":\"w\",\"id\":\"" + id + "\",\"seq\":0,\"members\":[\"" + sub + "\"]}")
+    }
+    Ok(())
+  }), "tx")
+  while store1.backfill_vault_members("w", limit=36) == Ok(false) {}
+
+  // Simulate old completed member index whose duplicate audit v2 has not finished yet
+  p3_ok_sql(db1.run("UPDATE vault_member_audit_v2 SET after_id=NULL, done=0 WHERE ws='w'", []), "sql")
+  // Step one small batch (not complete yet)
+  debug_assert(store1.backfill_vault_members("w", limit=4) == Ok(false), "partial dup audit batch")
+  // List remains available during background audit
+  let ctx = p_ctx(store1, fn(_w : String) -> Option[lock::LockState] { Some(st) })
+  let mid_resp = station_vault::handle_get_vaults(ctx, p_viewer("w", "alice", "owner", dev_id))
+  debug_assert(mid_resp.status == 200 && form::json_stringify(mid_resp.body).contains("\"v000\""), "list available during dup audit")
+
+  // Second connection writes duplicate-key vault behind cursor (v000) and ahead of cursor (v035)
+  mi_put_raw(db2, "w", "v000", 1, "{\"ws\":\"w\",\"id\":\"v000\",\"seq\":1,\"members\":[\"alice\"],\"members\":[\"bob\"]}")
+  mi_put_raw(db2, "w", "v035", 1, "{\"ws\":\"w\",\"id\":\"v035\",\"seq\":1,\"members\":[\"bob\"],\"members\":[\"alice\"]}")
+  while store1.backfill_vault_members("w", limit=4) == Ok(false) {}
+
+  let after_resp = station_vault::handle_get_vaults(ctx, p_viewer("w", "alice", "owner", dev_id))
+  let after_str = form::json_stringify(after_resp.body)
+  debug_assert(!after_str.contains("\"v000\"") && after_str.contains("\"v035\""), "dup audit converged on both sides of cursor")
+
+  db2.close()
+  db1.close()
+  p3_wal_cleanup(dir, path)
+}
+
+test "p3(vault-member-nul): old writer, concurrent writes on both sides of cursor, and background availability during NUL audit" {
+  let seed = test_seed32(112)
+  let (st, _, dev_id, _) = test_make_signed_genesis("w", "alice", "alice@example.test", p_rep("13", 32), seed)
+  let (dir, path) = p3_wal_dir("mnul_bg")
+  let db_old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db_old.exec("PRAGMA journal_mode=WAL; CREATE TABLE vaults (ws TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));"), "sql")
+  // Seed vaults before new station installs NUL audit triggers
+  p3_ok_sql(db_old.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<36 {
+      let id = "v" + mi_pad3(i)
+      let sub = if i == 0 { "alice" } else { "bob" }
+      mi_put_raw(db_old, "w", id, 0, "{\"ws\":\"w\",\"id\":\"" + id + "\",\"seq\":0,\"members\":[\"" + sub + "\"]}")
+    }
+    Ok(())
+  }), "tx")
+
+  // New station opens and prepares member index
+  let db_new = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let store_new = match station_vault::VaultStore::new(db_new) { Ok(s) => s; Err(e) => panic(e) }
+  while store_new.backfill_vault_members("w", limit=36) == Ok(false) {}
+
+  // Re-open NUL audit v4 as in-progress and run in batches while old connection writes both sides of cursor
+  p3_ok_sql(db_new.run("UPDATE vault_member_nul_audit_v4 SET after_id=NULL, done=0 WHERE ws='w'", []), "sql")
+  debug_assert(store_new.backfill_vault_members("w", limit=4) == Ok(false), "partial nul audit batch")
+
+  // Previously prepared list stays available during background NUL audit
+  let ctx = p_ctx(store_new, fn(_w : String) -> Option[lock::LockState] { Some(st) })
+  let mid_resp = station_vault::handle_get_vaults(ctx, p_viewer("w", "alice", "owner", dev_id))
+  debug_assert(mid_resp.status == 200 && form::json_stringify(mid_resp.body).contains("\"v000\""), "list available during nul audit")
+
+  // Old connection writes NUL-suffixed members key behind cursor (v001) and unrelated NUL key ahead (v034)
+  mi_put_raw(db_old, "w", "v001", 1, "{\"ws\":\"w\",\"id\":\"v001\",\"seq\":1,\"members\\u0000x\":[\"bob\"],\"members\":[\"alice\"]}")
+  mi_put_raw(db_old, "w", "v034", 1, "{\"ws\":\"w\",\"id\":\"v034\",\"seq\":1,\"other\\u0000k\":1,\"members\":[\"alice\"]}")
+  while store_new.backfill_vault_members("w", limit=4) == Ok(false) {}
+
+  // v001 flagged in vault_member_nul_v4; unrelated NUL key on v034 NOT flagged; both visible to alice
+  let nul_rows = match db_new.all("SELECT vault FROM vault_member_nul_v4 WHERE ws='w' ORDER BY vault", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(nul_rows.length() == 1 && row_text(nul_rows[0], "vault") == "v001", "only members\\u0000 key flagged")
+  let final_str = form::json_stringify(station_vault::handle_get_vaults(ctx, p_viewer("w", "alice", "owner", dev_id)).body)
+  debug_assert(final_str.contains("\"v001\"") && final_str.contains("\"v034\""), "alice sees both v001 and v034")
+
+  db_new.close()
+  db_old.close()
+  p3_wal_cleanup(dir, path)
+}
+
+test "p3(vault-member-type): old writer interleaved with batched type audit converges invalid markers and lookup" {
+  let (dir, path) = p3_wal_dir("mtype_bg")
+  let db_old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db_old.exec("PRAGMA journal_mode=WAL; CREATE TABLE vaults (ws TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));"), "sql")
+  p3_ok_sql(db_old.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<10 {
+      let id = "v" + mi_pad3(i)
+      let body = if i == 8 { "{\"ws\":\"w\",\"id\":\"" + id + "\",\"seq\":0,\"members\":\"alice\"}" } else { "{\"ws\":\"w\",\"id\":\"" + id + "\",\"seq\":0,\"members\":[\"alice\"]}" }
+      mi_put_raw(db_old, "w", id, 0, body)
+    }
+    Ok(())
+  }), "tx")
+
+  let db_new = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let store_new = match station_vault::VaultStore::new(db_new) { Ok(s) => s; Err(e) => panic(e) }
+  // Step first batch of backfill/type audit
+  debug_assert(store_new.backfill_vault_members("w", limit=2) == Ok(false), "first batch incomplete")
+  // Old writer mutates behind cursor (v000: array -> string) and ahead of cursor (v008: string -> array)
+  mi_put_raw(db_old, "w", "v000", 1, "{\"ws\":\"w\",\"id\":\"v000\",\"seq\":1,\"members\":\"alice\"}")
+  mi_put_raw(db_old, "w", "v008", 1, "{\"ws\":\"w\",\"id\":\"v008\",\"seq\":1,\"members\":[\"alice\"]}")
+  while store_new.backfill_vault_members("w", limit=2) == Ok(false) {}
+
+  let inv = match db_new.all("SELECT vault FROM vault_member_invalid WHERE ws='w' ORDER BY vault", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(inv.length() == 1 && row_text(inv[0], "vault") == "v000", "v000 marked invalid and v008 cleared")
+  let alice_vs = mi_members_of(db_new, "w", "alice")
+  debug_assert(alice_vs.contains("v008") && !alice_vs.contains("v000"), "lookup updated accurately")
+
+  db_new.close()
+  db_old.close()
+  p3_wal_cleanup(dir, path)
+}
+
+test "p3(vault-schema-handover): startup while second connection holds write lock skips write when complete and fails fast when missing" {
+  let (dir, path) = p3_wal_dir("schema_ho")
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db1.exec("PRAGMA journal_mode=WAL"), "sql")
+  debug_assert(ensure_vault_use_index_schema(db1).is_ok(), "initial schema install")
+
+  let db2 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  p3_ok_sql(db2.exec("PRAGMA busy_timeout = 0"), "sql")
+
+  // 1. While db1 holds BEGIN IMMEDIATE write lock, complete schema on db2 succeeds without waiting
+  let res1 = db1.tx(fn(w : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = w.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w','g1','s','{}')", [])?
+    debug_assert(ensure_vault_use_index_schema(db2).is_ok(), "complete schema does not take write lock")
+    debug_assert(db2.autocommit(), "no transaction left open on db2")
+    Ok(())
+  })
+  debug_assert(res1.is_ok(), "db1 tx committed")
+  debug_assert(db2.first("SELECT 1 FROM vault_grants WHERE id='g1'", []).unwrap_or(None).is_some(), "db2 sees db1 write")
+
+  // 2. Drop a trigger and seed row; while db1 holds write lock, db2 fails immediately with database is locked
+  p3_ok_sql(db1.exec("DROP TRIGGER vault_use_lookup_add; DELETE FROM vault_use_backfill_all;"), "sql")
+  let res2 = db1.tx(fn(w : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = w.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w','g2','s','{}')", [])?
+    let missing_err = ensure_vault_use_index_schema(db2)
+    debug_assert(missing_err.is_err(), "missing schema refuses immediately under write lock")
+    debug_assert(db2.autocommit(), "no transaction left open on db2 after busy")
+    debug_assert(db2.first("SELECT 1 FROM sqlite_schema WHERE name='vault_use_lookup_add'", []).unwrap_or(None).is_none(), "trigger not half-installed")
+    Ok(())
+  })
+  debug_assert(res2.is_ok(), "db1 tx2 committed")
+
+  // 3. Once db1 releases lock, db2 installs missing trigger and seed row atomically
+  debug_assert(ensure_vault_use_index_schema(db2).is_ok(), "db2 installs schema after lock released")
+  debug_assert(db2.autocommit(), "autocommit restored")
+  debug_assert(db2.first("SELECT 1 FROM sqlite_schema WHERE name='vault_use_lookup_add'", []).unwrap_or(None).is_some(), "trigger restored")
+  debug_assert(db2.first("SELECT 1 FROM vault_use_backfill_all WHERE id=1", []).unwrap_or(None).is_some(), "seed row restored")
+
+  db2.close()
+  db1.close()
+  p3_wal_cleanup(dir, path)
+}

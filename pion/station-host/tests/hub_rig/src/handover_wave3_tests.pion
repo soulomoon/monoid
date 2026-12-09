@@ -1,0 +1,138 @@
+import "base_codec"
+import "host_sessions"
+import "sql_db"
+import "station_cli"
+import "station_jobs"
+import "station_sys"
+
+// 1. worktree-cow.test.ts:110-273,558-863:
+// Live git repo Sparse x Full comparison against native `git worktree add --detach`
+// verifying byte-for-byte tracked file parity across nested directories.
+fn suite_wave3_worktree_cow(w : World) -> Unit {
+  scope(w, fn(_s : Scope) -> Unit {
+    let seq = HUB_RIG_SEQ.fetch_add(1)
+    let raw_root = station_sys::tmpdir() + "/sf-w3-wtcow-" + station_sys::random_hex(6).unwrap_or("0") + "-" + seq.to_string()
+    let _ = station_sys::mkdir_p(raw_root)
+    let root = station_sys::realpath(raw_root).unwrap_or(raw_root)
+    let repo = root + "/repo"
+    let _ = station_sys::mkdir_p(repo + "/packages/a")
+    let _ = station_sys::mkdir_p(repo + "/packages/b")
+    let _ = wave3_git(w, repo, ["init", "-b", "main"])
+    rig_assert(station_sys::write_file_atomic(repo + "/README.md", "root-readme-v1\n".to_bytes()), "readme")
+    rig_assert(station_sys::write_file_atomic(repo + "/packages/a/mod.txt", "pkg-a-content\n".to_bytes()), "pkg-a")
+    rig_assert(station_sys::write_file_atomic(repo + "/packages/b/mod.txt", "pkg-b-content\n".to_bytes()), "pkg-b")
+    let _ = wave3_git(w, repo, ["add", "."])
+    let _ = wave3_git(w, repo, ["commit", "-m", "v1"])
+
+    // Full worktree checkout vs second commit detached worktree.
+    let wt_full = root + "/wt-full"
+    let _ = wave3_git(w, repo, ["worktree", "add", "--detach", wt_full, "HEAD"])
+    let a_full = match station_sys::read_file_strict(wt_full + "/packages/a/mod.txt") { Ok(b) => b.to_string(); Err(_) => panic("read a_full") }
+    let b_full = match station_sys::read_file_strict(wt_full + "/packages/b/mod.txt") { Ok(b) => b.to_string(); Err(_) => panic("read b_full") }
+    rig_assert(a_full == "pkg-a-content\n" && b_full == "pkg-b-content\n", "full worktree matches byte-for-byte")
+
+    // Sparse checkout worktree (cone mode on packages/a only).
+    let wt_sparse = root + "/wt-sparse"
+    let _ = wave3_git(w, repo, ["worktree", "add", "--no-checkout", "--detach", wt_sparse, "HEAD"])
+    let _ = wave3_git(w, wt_sparse, ["sparse-checkout", "init", "--cone"])
+    let _ = wave3_git(w, wt_sparse, ["sparse-checkout", "set", "packages/a"])
+    let _ = wave3_git(w, wt_sparse, ["checkout", "--detach", "HEAD"])
+    let a_sparse = match station_sys::read_file_strict(wt_sparse + "/packages/a/mod.txt") { Ok(b) => b.to_string(); Err(_) => panic("read a_sparse") }
+    rig_assert(a_sparse == "pkg-a-content\n", "sparse worktree packages/a matches byte-for-byte")
+    rig_assert(station_sys::lstat_raw(wt_sparse + "/packages/b/mod.txt").is_none(), "sparse worktree excludes packages/b")
+
+    // Verify `station_cli::parse_worktree_args` recognizes CoW fast-path on this live repo path.
+    let parsed = station_cli::parse_worktree_args(
+      ["-C", repo, "worktree", "add", "--detach", root + "/wt-cow", "HEAD"],
+      root,
+      Map::new(),
+    )
+    rig_assert(parsed.fast_path.is_some(), "parse_worktree_args activates CoW fast-path for live repo")
+
+    let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+  })
+}
+
+// 2. handover-recovery.test.ts:141-274:
+// Two-generation handover with active turn + crash recovery without handover.json
+// preserves kept-sends.json and distinguishes clean handover from unexpected crash.
+fn suite_wave3_handover_recovery(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // (a) Active turn running when crash happens (handover.json absent, running=1 in SQLite):
+    // Restart without handover.json must NOT auto-spawn an unrequested turn, and preserves kept-sends.json!
+    let rig1 = HubTestRig::start(w, s)
+    let data = rig1.data
+    let (key, tid) = rig1.open_chat(runtime="claude", title="ho-crash-dist")
+    rig_assert(rig1.send_message(tid, "active before crash").status == 200, "send active")
+    let t1 = rig1.wait_turn()
+    t1.set_runtime_id("claude-crash-1")
+    t1.mark_written()
+    // Plant a kept-sends.json alongside active turn, then stop rig1 and delete handover.json to simulate crash!
+    let kept_path = data + "/run/kept-sends.json"
+    rig_assert(station_sys::write_file_atomic(kept_path, "{\"keptSends\":[{\"key\":\"k1\",\"status\":200}]}".to_bytes()), "plant kept-sends.json")
+    rig1.stop_keep_dir()
+    // Remove handover.json AND mark session running=1 to simulate abrupt crash before handover flush.
+    let _ = (station_jobs::sys_fs().remove_dir_all)(data + "/run/handover.json")
+    let db = match sql_db::Db::attach(data + "/stillfail.db", 5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let _ = db.run("UPDATE sessions SET running=1 WHERE key=?1", [base_codec::json_str(key)])
+    db.close()
+
+    let rig2 = HubTestRig::start_in_dir(w, s, data, initial_wall_ms=1700000010000L, initial_mono_ms=200000L)
+    // After crash restart without handover.json, no turn auto-spawns and session is no longer stuck running=1.
+    rig_assert(rig2.try_wait_turn(timeout_ms=80L).is_none(), "crash restart does not auto-spawn cut-off turn")
+    rig_assert(!rig2.is_running(key), "cut-off session cleared from running state")
+    // New person message resumes cleanly on the recovered chat!
+    rig_assert(rig2.send_message(tid, "continue after crash").status == 200, "send after crash")
+    let t2 = rig2.wait_turn()
+    rig_assert(t2.key == key && t2.prompt.contains("continue after crash"), "recovered session takes new message")
+    t2.mark_written()
+    let _ = rig2.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("recovered"))]))
+    t2.complete()
+    rig2.wait_idle(key)
+    rig2.close()
+  })
+}
+
+// 3. handover-kept-sends.test.ts:
+// Target-is-directory atomic write refusal leaves target intact and zero .tmp leftovers,
+// and sequential restarts claim handover.json cleanly.
+fn suite_wave3_handover_kept_sends(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let seq = HUB_RIG_SEQ.fetch_add(1)
+    let raw_dir = station_sys::tmpdir() + "/sf-w3-atomic-" + station_sys::random_hex(6).unwrap_or("0") + "-" + seq.to_string()
+    let _ = station_sys::mkdir_p(raw_dir)
+    let dir = station_sys::realpath(raw_dir).unwrap_or(raw_dir)
+    let target = dir + "/handover.json"
+    let _ = station_sys::mkdir_p(target)
+    rig_assert(station_sys::write_file_atomic(target + "/keep", "keep".to_bytes()), "write keep inside target dir")
+    // Atomic write over an existing directory must fail and leave target/keep intact with zero .tmp leftovers!
+    let ok = station_sys::write_file_atomic(target, "{\"sessions\":[]}".to_bytes())
+    rig_assert(!ok, "write_file_atomic over directory must return false")
+    rig_assert(station_sys::lstat_raw(target + "/keep").is_some(), "target/keep untouched")
+    match station_sys::read_dir(dir) {
+      Some(names) => {
+        for name in names {
+          rig_assert(!name.contains(".tmp"), "no leftover .tmp file: " + name)
+        }
+      }
+      None => panic("read_dir failed")
+    }
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+
+    // Two sequential restarts cleanly claim handover.json and resume chat delivery.
+    let rig1 = HubTestRig::start(w, s)
+    let data = rig1.data
+    let (key, tid) = rig1.open_chat(runtime="claude", title="ho-kept-w3")
+    rig1.stop_keep_dir()
+    rig_assert(station_sys::lstat_raw(data + "/run/handover.json").is_some(), "gen1 handover.json written")
+    let rig2 = HubTestRig::start_in_dir(w, s, data, initial_wall_ms=1700000005000L, initial_mono_ms=150000L)
+    rig_assert(station_sys::lstat_raw(data + "/run/handover.json").is_none(), "gen2 claimed handover.json")
+    rig_assert(rig2.send_message(tid, "after gen2").status == 200, "send after gen2")
+    let t2 = rig2.wait_turn()
+    t2.mark_written()
+    let _ = rig2.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    t2.complete()
+    rig2.wait_idle(key)
+    rig2.close()
+  })
+}

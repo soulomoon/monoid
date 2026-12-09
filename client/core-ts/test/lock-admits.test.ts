@@ -17,7 +17,7 @@ import { key, signed } from "../../../station/test/lock-world-sim.ts";
 import { CoreError } from "../src/error.ts";
 import { type Entry, type Head, type Signer, WEB_DEVICE_SECS, entryHash, next, shortCode } from "../src/lock.ts";
 import { bodyHash, inForce, wsTag } from "../src/lock-moved.ts";
-import { added, enrolled, held, inForceOf, lockView, offOwnLock, outOf, pairs, read, roster } from "../src/views/lock.ts";
+import { Lock, added, enrolled, held, inForceOf, lockView, offOwnLock, outOf, pairs, read, roster } from "../src/views/lock.ts";
 import * as brand from "../src/brand.ts";
 import * as format from "../src/format.ts";
 import * as prefs from "../src/prefs.ts";
@@ -64,7 +64,7 @@ type Asked = { at: string; method: string; path: string; body: string };
 /// `root: "alice"`: alice's log (r1) is the root and says those, and s1 as `mine` (`none`: not at all). `view`: the
 /// workspace's view's members (the control plane's word of each one's role). `own`: s1's own log, this device on it
 /// (`on`), none at all (`none`), or one of another device of theirs this device is not on (`other`).
-async function setUp(o: { w2?: "moved" | "chain"; root?: "me" | "alice"; mine?: "owner" | "admin" | "member" | "none"; view?: { sub: string; email: string; role: string }[]; own?: "on" | "none" | "other"; keyMade?: number; quiet?: "A" | "C"; origins?: string[]; rp_id?: string; keepCarriedS2?: boolean; carriedS2App?: boolean } = {}) {
+async function setUp(o: { w2?: "moved" | "chain"; w2Web?: string; root?: "me" | "alice"; mine?: "owner" | "admin" | "member" | "none"; view?: { sub: string; email: string; role: string }[]; own?: "on" | "none" | "other"; keyMade?: number; quiet?: "A" | "C"; origins?: string[]; rp_id?: string; keepCarriedS2?: boolean; carriedS2App?: boolean } = {}) {
   const g = grant();
   const settings = { origins: o.origins ?? ["https://stillfail.test"], rp_id: o.rp_id ?? "stillfail.test", cloud_keys: g.keys };
   const me = person("s1", MINE, ME);
@@ -89,7 +89,7 @@ async function setUp(o: { w2?: "moved" | "chain"; root?: "me" | "alice"; mine?: 
   const s2App = o.carriedS2App ? [{ id: "22".repeat(32), sub: "s2", kind: "app", label: "s2's old app", sign_key: key(6222).id }] : [];
   const r = await rig((signer) => ((mine = signer), {
     ws: genesis("ws", signer, true, [{ key: A, name: "a" }], g.keys, ME, s2App),
-    ...(o.w2 === "moved" ? { w2: genesis("w2", signer, true, [{ key: B, name: "b" }], g.keys, ME) } : o.w2 === "chain" ? { w2: genesis("w2", signer, true, [], g.keys, ME) } : {}),
+    ...(o.w2 === "moved" ? { w2: genesis("w2", signer, true, [{ key: B, name: "b" }], g.keys, ME) } : o.w2 === "chain" ? { w2: genesis("w2", signer, true, [], g.keys, ME, o.w2Web === undefined ? [] : [{ id: o.w2Web, sub: "s1", kind: "web", label: "old page", exp: 4102444800 }]) } : {}),
   }), (host) => {
     // (`keyMade`: a key of its own made before, on no log, as an app that made one and never began)
     if (o.keyMade !== undefined) {
@@ -264,18 +264,73 @@ test("a web page asking in two moved workspaces: one `web` entry lets it into bo
   assert.equal(inForceOf(w.inner, "w2").f.devices.get(WEB)?.kind, "web");
 });
 
-test("a web page asking in a moved workspace and one whose chain did not move: one `web` entry, one chain `device` entry, in the same approval", async () => {
+/// w2's chain (moved nowhere) binding s1 to the log this device is on: `bindPerson` signs it as w2 is read, its stations
+/// taking `person`.
+async function boundW2(w: Awaited<ReturnType<typeof setUp>>) {
+  await w.r.host.time.passUntil(20_000, () => w.r.cloud.posted.some((p) => p.ws === "w2" && p.kind === "person"));
+  await w.run(read(w.inner, "w2"));
+  assert.equal(held(w.inner, "w2")?.entries.at(-1)?.kind, "person", "w2's chain binds s1 to their own log");
+}
+
+test("a web page asking in a moved workspace and one whose chain did not move but binds the person to their own log: one `web` entry lets it into both, nothing on either chain", async () => {
   const w = await setUp({ w2: "chain" });
+  await boundW2(w);
   const before = w.asked();
   const { page, answer } = await w.hello(["ws", "w2"]);
   assert.deepEqual(answer, { t: "code", workspaces: ["ws", "w2"] });
   const done = await w.prove(page, ["ws", "w2"]);
   assert.equal(done.error, undefined, done.error?.message);
   assert.deepEqual([...(done.ok as { approved: { workspaces: string[] } }).approved.workspaces].sort(), ["w2", "ws"]);
-  assert.equal(w.asked() - before, 1, "the person asked once (the chain's signer asks nobody, as before)");
+  assert.equal(w.asked() - before, 1, "the person asked once for both");
   assert.deepEqual(w.said(), ["web eeee"]);
-  assert.deepEqual(w.r.cloud.posted.filter((p) => p.ws === "w2" && p.kind !== "person").map((p) => `${p.kind} ${p.id?.slice(0, 4)}`), ["device eeee"], "w2's chain: its `device` entry (and the person's own log bound there, `bindPerson`, as before)");
+  assert.deepEqual(w.r.cloud.posted.filter((p) => p.ws === "w2" && p.kind !== "person").map((p) => `${p.kind} ${p.id?.slice(0, 4)}`), [], "w2's chain: nothing but the binding (`bindPerson`)");
   assert.equal(w.r.cloud.posted.filter((p) => p.ws === "ws").length, 0, "nothing on ws's chain");
+  assert.equal(inForceOf(w.inner, "w2").f.devices.get(WEB)?.kind, "web", "let into w2 by the person's own log");
+  assert.equal(inForceOf(w.inner, "ws").f.devices.get(WEB)?.kind, "web", "and into ws");
+});
+
+test("where the chain moved nowhere and binds the person: their log's web page renewed and taken off on their log (a copy the chain names too taken off it as well); one the chain alone names taken off the chain", async () => {
+  const OLD = "e1".repeat(32);
+  const w = await setUp({ w2: "chain", w2Web: OLD });
+  await boundW2(w);
+  const { page } = await w.hello(["w2"]);
+  const done = await w.prove(page, ["w2"]);
+  assert.equal(done.error, undefined, done.error?.message);
+  assert.deepEqual(w.said(), ["web eeee"], "approved on the person's own log");
+  const before = w.asked();
+  const renewed = await w.ask("lock.renew", { workspace: "w2", device: WEB });
+  assert.equal(renewed.error, undefined, renewed.error?.message);
+  assert.deepEqual(w.said(), ["web eeee", "web eeee"], "renewed on their log");
+  const off = await w.ask("lock.removeDevice", { workspace: "w2", device: WEB });
+  assert.equal(off.error, undefined, off.error?.message);
+  assert.equal(w.asked() - before, 2, "the person asked once each");
+  assert.deepEqual(w.said(), ["web eeee", "web eeee", "web.remove eeee"], "taken off their log");
+  assert.deepEqual(w.r.cloud.posted.filter((p) => p.ws === "w2" && p.kind !== "person").map((p) => p.kind), [], "nothing on w2's chain for it");
+  assert.equal(inForceOf(w.inner, "w2").f.devices.has(WEB), false, "out of w2 at once");
+  // (one only the chain names, approved there before: taken off the chain, the log not touched)
+  assert.equal(inForceOf(w.inner, "w2").f.devices.get(OLD)?.kind, "web", "the chain's own page still by its entry");
+  const old = await w.ask("lock.removeDevice", { workspace: "w2", device: OLD });
+  assert.equal(old.error, undefined, old.error?.message);
+  assert.deepEqual(w.r.cloud.posted.filter((p) => p.ws === "w2" && p.kind !== "person").map((p) => `${p.kind} ${p.id?.slice(0, 4)}`), ["device.remove e1e1"], "taken off the chain");
+  assert.deepEqual(w.said(), ["web eeee", "web eeee", "web.remove eeee"], "their log as it was");
+});
+
+test("where the chain moved nowhere and binds the person: a web page both their log and the chain name is taken off both", async () => {
+  const w = await setUp({ w2: "chain" });
+  await boundW2(w);
+  const { page } = await w.hello(["w2"]);
+  const done = await w.prove(page, ["w2"]);
+  assert.equal(done.error, undefined, done.error?.message);
+  assert.deepEqual(w.said(), ["web eeee"]);
+  // (the same page on the chain too, as an app from before signs one there)
+  const copy = await w.run(new Lock(w.inner, "w2", "s1", null).append("device", { id: WEB, sub: "s1", kind: "web", label: "Chrome", exp: Math.floor(w.r.host.nowMs() / 1000) + 86400 }));
+  assert.equal(copy.error, undefined, copy.error?.message);
+  const off = await w.ask("lock.removeDevice", { workspace: "w2", device: WEB });
+  assert.equal(off.error, undefined, off.error?.message);
+  assert.deepEqual(w.said(), ["web eeee", "web.remove eeee"], "off their log");
+  assert.deepEqual(w.r.cloud.posted.filter((p) => p.ws === "w2" && p.kind !== "person").map((p) => `${p.kind} ${p.id?.slice(0, 4)}`), ["device eeee", "device.remove eeee"], "and off the chain: no copy left");
+  await w.run(read(w.inner, "w2"));
+  assert.equal(inForceOf(w.inner, "w2").f.devices.has(WEB), false);
 });
 
 test("someone else's web page (another member's credential): no code where the chain moved, nothing signed, nobody asked", async () => {
@@ -1780,4 +1835,22 @@ test("monoidHint and mixedBrands follow Scheme A (still.fail-only migration hint
   prefs.set(w.inner.data, { monoidHintDismissed: true }, false, 1000);
   const shownPrefs = prefs.shown(w.inner.data.shared({ topic: "prefs" })) as { monoidHintDismissed?: boolean };
   assert.equal(shownPrefs.monoidHintDismissed, true);
+});
+
+test("a web page refused where the chain moved nowhere and binds its person: the person's own log the refusal brings is kept, and says the page in and out at once", async () => {
+  const w = await setUp({ w2: "chain", own: "other" });
+  const bound = await w.run(new Lock(w.inner, "w2", "s1", null).append("person", { sub: "s1", person: gOf(w.me) }));
+  assert.equal(bound.error, undefined, bound.error?.message);
+  (w.inner.host as { appKeys?: boolean }).appKeys = false;
+  const at = Math.floor(w.r.host.nowMs() / 1000);
+  const add = (kind: string, body: unknown) => {
+    const last = w.me.chain[w.me.chain.length - 1]!;
+    w.me.chain.push(signed({ v: 1, ws: "person:s1", seq: w.me.chain.length, prev: stationHash(last), at, kind, body } as Omit<StationEntry, "sig">, w.me.k));
+  };
+  add("web", { id: WEB, label: "Chrome", exp: at + 86400 });
+  hooks.lockRefused!(w.inner, "w2", "st", null, { person: [{ genesis: gOf(w.me), entries: [...w.me.chain] }] });
+  assert.equal(inForceOf(w.inner, "w2").f.devices.get(WEB)?.kind, "web", "its person's log kept: the page is in by it");
+  add("web.remove", { id: WEB });
+  hooks.lockRefused!(w.inner, "w2", "st", null, { person: [{ genesis: gOf(w.me), entries: [...w.me.chain] }] });
+  assert.equal(inForceOf(w.inner, "w2").f.devices.has(WEB), false, "taken off there: out at once, nothing stale shown");
 });

@@ -28,11 +28,65 @@ fn ss_add_session(db : sql_db::Db, key : String, ws : Option[String]) -> Unit {
   )
 }
 
-fn ss_drain_scope(db : sql_db::Db, limit : Int = 1) -> Unit {
+fn ss_explain_plan(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> (String, Bool) {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN QUERY PLAN failed for " + sql + ": " + e.message)
+  }
+  let mut out = ""
+  let mut has_table_scan = false
+  for r in rows {
+    let detail = text_column(r, "detail")
+    if detail.starts_with("SCAN ") && detail != "SCAN CONSTANT ROW" {
+      has_table_scan = true
+    }
+    if out.length() > 0 { out = out + "; " }
+    out = out + detail
+  }
+  (out, has_table_scan)
+}
+
+fn ss_is_scope_scan_sql(sql : String) -> Bool {
+  sql.contains("FROM threads WHERE id") ||
+  sql.contains("FROM thread_sessions WHERE rowid") ||
+  sql.contains("FROM thread_sessions INDEXED BY thread_sessions_session")
+}
+
+fn ss_drain_scope(db : sql_db::Db, limit : Int = 1, max_step_vm : Int = 0) -> Int {
   let mut turn = 0
   let mut done = false
+  let checked_plans : Map[String, Bool] = Map::new()
   for _ in 0..<400 {
-    match builders_index::search_scope_step(db, turn, limit=limit) {
+    let mut step_visited = 0
+    let mut step_vm = 0
+    let step_sqls : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(
+      Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, vm : Int) -> Unit {
+        step_vm += vm
+        if ss_is_scope_scan_sql(sql) {
+          step_visited += rows
+          step_sqls.push((sql, params))
+        }
+      }),
+    )
+    let res = builders_index::search_scope_step(db, turn, limit=limit)
+    db.set_query_observer(None)
+    for item in step_sqls {
+      let (q, qp) = item
+      if !checked_plans.contains(q) {
+        let (plan, has_table_scan) = ss_explain_plan(db, q, qp)
+        debug_assert(plan.contains("SEARCH"), "expected SEARCH plan for " + q + ", got: " + plan)
+        debug_assert(!has_table_scan, "forbidden full-table SCAN plan for " + q + ", got: " + plan)
+        debug_assert(!plan.contains("USE TEMP B-TREE"), "forbidden TEMP B-TREE for " + q + ", got: " + plan)
+        checked_plans.set(q, true)
+      }
+    }
+    debug_assert(step_vm > 0, "search_scope_step observed non-zero vm_steps")
+    if max_step_vm > 0 {
+      debug_assert(step_vm <= max_step_vm, "search_scope_step vm_steps " + step_vm.to_string() + " > max_step_vm " + max_step_vm.to_string())
+    }
+    debug_assert(step_visited <= limit, "search_scope_step visited " + step_visited.to_string() + " > limit " + limit.to_string())
+    match res {
       Ok((d, next_turn)) => {
         turn = next_turn
         if d { done = true; break }
@@ -41,6 +95,7 @@ fn ss_drain_scope(db : sql_db::Db, limit : Int = 1) -> Unit {
     }
   }
   debug_assert(done, "search_scope_step did not finish")
+  checked_plans.length()
 }
 
 fn ss_refs(db : sql_db::Db, kind : Int, ws : String, thread : Int64) -> Option[Int] {
@@ -77,6 +132,28 @@ fn ss_meta_snapshot(db : sql_db::Db) -> String {
   }
 }
 
+test "parity(search-scope-index): failed search-scope installation leaves no partial state and can be retried" {
+  let db = ss_open_store()
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'ember','CHAT','old','Old',1)").is_ok(), "seed thread")
+  // Inject mid-DDL failure at `CREATE TRIGGER search_scope_thread_add` (after tables & earlier triggers in search_scope_schema).
+  debug_assert(db.exec("CREATE TRIGGER search_scope_thread_add AFTER INSERT ON threads BEGIN SELECT 1; END").is_ok(), "inject conflicting trigger")
+  debug_assert(builders_index::search_scope_step(db, 0).is_err(), "conflicting trigger must fail scope_install")
+  match db.first("SELECT 1 FROM sqlite_master WHERE name = 'search_scope_meta'", []) {
+    Ok(None) => ()
+    _ => panic("failed scope_install left partial search_scope_meta")
+  }
+  debug_assert(
+    ss_scalar_int(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'search_scope_%' AND name != 'search_scope_thread_add'", "n") == 0,
+    "failed scope_install left partial search_scope_* objects",
+  )
+  debug_assert(db.exec("DROP TRIGGER search_scope_thread_add").is_ok(), "drop conflicting trigger")
+  // Retry installation twice (idempotent) and verify search_scope_meta is installed.
+  debug_assert(builders_index::search_scope_step(db, 0).is_ok(), "retry scope_install")
+  debug_assert(builders_index::search_scope_step(db, 0).is_ok(), "idempotent second scope_install")
+  debug_assert(ss_scalar_int(db, "SELECT version AS n FROM search_scope_meta WHERE id = 1", "n") == 1, "search_scope_meta v1 installed")
+  db.close()
+}
+
 test "parity(search-scope-index): candidate scopes follow old rows, rowid replacements, non-ASCII ws, and missing sessions" {
   for recursive in [false, true] {
     let db = ss_open_store()
@@ -96,7 +173,7 @@ test "parity(search-scope-index): candidate scopes follow old rows, rowid replac
     // Mutate sources on both sides of cursor and add unknown session.
     debug_assert(db.exec("UPDATE sessions SET ws='here' WHERE key='c'").is_ok(), "move c")
     debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'old','ember',1),(3,'unknown','ember',1)").is_ok(), "join old & unknown")
-    ss_drain_scope(db, limit=1)
+    let _ = ss_drain_scope(db, limit=1)
 
     debug_assert(ss_refs(db, 1, "here", 1L) == Some(2), "shared has 2 refs in here")
     debug_assert(ss_refs(db, 1, "here", 3L) == Some(1), "later has 1 ref in here")
@@ -112,18 +189,18 @@ test "parity(search-scope-index): candidate scopes follow old rows, rowid replac
       _ => panic("rid")
     }
     debug_assert(db.exec("INSERT OR REPLACE INTO thread_sessions(rowid,thread,session,connect,joined_at) VALUES(" + rid + ",3,'a','ember',1)").is_ok(), "rowid replace")
-    ss_drain_scope(db, limit=1)
+    let _ = ss_drain_scope(db, limit=1)
     debug_assert(ss_refs(db, 1, "here", 1L) == None, "displaced membership removed from shared")
     debug_assert(ss_has_orphan(db, 1L), "shared became orphan")
     debug_assert(ss_refs(db, 1, "here", 3L) == Some(2), "later has 2 refs")
 
     // Non-ASCII workspace -> kind=2 conservative bucket; deleting session -> kind=0 default bucket.
     debug_assert(db.exec("UPDATE sessions SET ws='非ASCII' WHERE key='a'").is_ok(), "non-ascii")
-    ss_drain_scope(db, limit=1)
+    let _ = ss_drain_scope(db, limit=1)
     debug_assert(ss_refs(db, 1, "here", 3L) == Some(1), "here ref dropped to 1")
     debug_assert(ss_refs(db, 2, "", 3L) == Some(1), "non-ASCII in kind=2")
     debug_assert(db.exec("DELETE FROM sessions WHERE key='c'").is_ok(), "del c")
-    ss_drain_scope(db, limit=1)
+    let _ = ss_drain_scope(db, limit=1)
     debug_assert(ss_refs(db, 1, "here", 3L) == None, "no here refs left")
     debug_assert(ss_refs(db, 0, "", 3L) == Some(2), "missing session keeps chat in default kind=0")
     db.close()
@@ -159,8 +236,44 @@ test "parity(search-scope-lifecycle): failed old-membership batch rolls cursor a
   }
   debug_assert(failed, "expected trigger failure")
   debug_assert(db.exec("DROP TRIGGER fail_ss").is_ok(), "drop trigger")
-  ss_drain_scope(db, limit=1)
+  let _ = ss_drain_scope(db, limit=1)
   debug_assert(ss_refs(db, 1, "mine", 1L) == Some(1) && ss_refs(db, 1, "mine", 2L) == Some(1) && ss_refs(db, 1, "mine", 3L) == Some(1), "all 3 threads indexed after retry")
+  db.close()
+}
+
+test "parity(search-scope-index): 1200-row table near-end cursor stays O(limit) with SEARCH plan and strict VM-step bound" {
+  let db = ss_open_store()
+  ss_add_session(db, "s", Some("mine"))
+  debug_assert(
+    db.tx_err(
+      fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 1..<1201 {
+          let _ = t.run(
+            "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(?1,'ember','CHAT',?2,'T',1)",
+            [base_codec::json_int(i), base_codec::json_str("ts-" + i.to_string())],
+          )?
+          let _ = t.run(
+            "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s','ember',1)",
+            [base_codec::json_int(i)],
+          )?
+        }
+        Ok(())
+      },
+      fn(e) { e },
+    ).is_ok(),
+    "seed 1200 threads and memberships",
+  )
+  // Install search_scope_meta and advance cursors near the end (1195 of 1200).
+  debug_assert(builders_index::search_scope_step(db, 0, limit=1).is_ok(), "install search_scope_meta")
+  debug_assert(
+    db.exec("UPDATE search_scope_meta SET thread_after=1195, threads_done=0, member_after=1195, members_done=0 WHERE id=1").is_ok(),
+    "advance cursors near end",
+  )
+  // Drain remaining 5 rows with limit=1: every step must use PK/rowid SEARCH (never SCAN)
+  // and stay strictly under 5000 SQLite VM steps (full-table scan like WHERE id+0 > takes ~60k+ VM steps).
+  let checked = ss_drain_scope(db, limit=1, max_step_vm=5000)
+  debug_assert(checked >= 2, "expected EXPLAIN QUERY PLAN checks for both threads and thread_sessions, got " + checked.to_string())
+  debug_assert(ss_refs(db, 1, "mine", 1200L) == Some(1), "tail thread 1200 indexed")
   db.close()
 }
 

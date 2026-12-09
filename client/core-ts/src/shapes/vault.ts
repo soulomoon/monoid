@@ -26,6 +26,7 @@ export const VAULT_SHAPES: Record<string, Shape> = {
     ["answer", opt("String"), { doc: "How it is answered on this device, from the vault as the core holds it (views/vault.ts askAnswers): approve\n(允许 / 存入), setUp (a secret to keep while this device's vault is not on: 开启密钥库 first), elsewhere (approved only in an\napp that keeps keys), notHere (a secret to keep not sealed to this device: approved on another, VaultRequest `notHere`), noKey\n(this device does not hold a key to this encrypted vault yet: cannot approve/save/change/remove here, VaultRequest `noKey`),\nempty (browse request with no eligible personal secrets in other workspaces on this device). The chat's cards; absent on a core from before." }],
     ["lasts", opt("String"), { doc: "With answer approve, a use: the longest it may be given for (once | hour | chat)." }],
     ["saveTargets", opt(vec("VaultTarget")), { doc: "With answer approve, a save when more than one keyed vault exists: personal vaults first, workspace vaults after." }],
+    ["savePlain", opt("bool"), { doc: "With a secret_save card: true when the request is against a legacy plaintext vault without typed user input (client cannot unseal it for an external password manager)." }],
   ], { doc: "An agent's request to use a vault item, or to keep one, as its card in the chat says it (station/src/vault/secrets.ts)." }),
   VaultBrowse: struct([
     ["workspace", opt("String"), { said: true, doc: "Optional workspace hint requested by the agent." }],

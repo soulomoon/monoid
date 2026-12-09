@@ -58,6 +58,7 @@ pub enum AuthBoundaryEvent {
   VaultWorkspace(String, Int)
   WorkspaceAndVault(String, Int, Int)
   VaultAll(Int)
+  WithVaultDependents(AuthBoundaryEvent, Array[String])
 }
 
 struct BoundaryListener {
@@ -70,6 +71,12 @@ struct BoundaryListener {
 pub struct AuthGenTracker {
   pub owner_id : Int64
   conn_seq : Int64
+  // (the connection's protected writes held to what they say they were asked under: `store.ts` `setAuthEnforced`,
+  // one for the connection whichever account's core a call reaches)
+  mut call_auth_enforced : Bool
+  // Whether this connection has emitted `{id: 0, auth}` (`connect({ authHandshake: true })` / `client.syncAuth`):
+  // from then on every call's progress and answer frames carry `{conn, authGen, vaultGen?}` (`core.ts` `callGen`).
+  mut auth_handshake_sent : Bool
   mut global_gen : Int
   mut aggregate_auth_gen : Int
   mut vault_global_gen : Int
@@ -89,6 +96,8 @@ pub fn AuthGenTracker::new(conn_seq : Int64 = 1L) -> AuthGenTracker {
   AuthGenTracker::{
     owner_id: alloc_tracker_owner_id(),
     conn_seq: eff_conn,
+    call_auth_enforced: false,
+    auth_handshake_sent: false,
     global_gen: 1,
     aggregate_auth_gen: 1,
     vault_global_gen: 1,
@@ -123,9 +132,9 @@ pub fn AuthGenTracker::set_default_workspace_resolver(
   self.default_workspace_resolver = Some(resolver)
 }
 
-fn is_default_workspace_scoped_topic(name : String) -> Bool {
-  name == "chats" || name == "chat" || name == "chatRow" || name == "chatJobs" ||
-  name == "stations" || name == "profiles" || name == "profilesOverview" ||
+pub fn is_default_workspace_scoped_topic(name : String) -> Bool {
+  name == "chats" || name == "chat" || name == "chatRow" || name == "chatWatch" || name == "chatJobs" ||
+  name == "stations" || name == "profiles" || name == "profilesOverview" || name == "modelCache" ||
   name == "settings" || name == "stationUpdates" ||
   name == "archive" || name == "fleet" || name == "usage" || name == "usageWorkload" || name == "agentRates" ||
   name == "longJobs" || name == "search" || name == "chatSearch" ||
@@ -229,6 +238,14 @@ pub fn AuthGenTracker::open_with_device(
 
 pub fn AuthGenTracker::conn_seq(self : AuthGenTracker) -> Int64 {
   self.conn_seq
+}
+
+pub fn AuthGenTracker::mark_auth_handshake_sent(self : AuthGenTracker) -> Unit {
+  self.auth_handshake_sent = true
+}
+
+pub fn AuthGenTracker::call_gen_active(self : AuthGenTracker) -> Bool {
+  self.conn_seq > 0L && (self.auth_handshake_sent || self.call_auth_enforced)
 }
 
 pub fn AuthGenTracker::global_gen(self : AuthGenTracker) -> Int {
@@ -357,13 +374,30 @@ fn AuthGenTracker::notify(self : AuthGenTracker, ev : AuthBoundaryEvent) -> Unit
   }
 }
 
+/// The source of an authorization change. Other workspaces only invalidate their aggregate vault page.
+pub fn AuthBoundaryEvent::source(self : AuthBoundaryEvent) -> AuthBoundaryEvent {
+  match self {
+    AuthBoundaryEvent::WithVaultDependents(source, _) => source
+    _ => self
+  }
+}
+
+fn AuthGenTracker::notify_with_vault_dependents(self : AuthGenTracker, source : AuthBoundaryEvent, dependents : Array[String]) -> Unit {
+  if dependents.length() > 0 {
+    self.notify(AuthBoundaryEvent::WithVaultDependents(source, dependents))
+  } else {
+    self.notify(source)
+  }
+}
+
 /// Advance `authGen` for one workspace and `aggregateAuthGen`, notifying `on_boundary` listeners.
-pub fn AuthGenTracker::bump_workspace(self : AuthGenTracker, ws : String) -> Int {
+pub fn AuthGenTracker::bump_workspace(self : AuthGenTracker, ws : String, dependent_workspaces : Array[String] = []) -> Int {
   let next = self.workspace_auth_gen(ws) + 1
   self.ws_gens.set(ws, next)
   let next_agg = self.aggregate_auth_gen() + 1
   self.aggregate_auth_gen = if next > next_agg { next } else { next_agg }
-  self.notify(AuthBoundaryEvent::Workspace(ws, next))
+  self.bump_dependent_vault_workspaces(ws, dependent_workspaces)
+  self.notify_with_vault_dependents(AuthBoundaryEvent::Workspace(ws, next), dependent_workspaces)
   next
 }
 
@@ -374,9 +408,20 @@ pub fn AuthGenTracker::bump_aggregate(self : AuthGenTracker) -> Int {
   next
 }
 
+/// Invalidate the dependent vaults pages while preserving their individual vault capabilities.
+fn AuthGenTracker::bump_dependent_vault_workspaces(self : AuthGenTracker, source : String, workspaces : Array[String]) -> Unit {
+  let advanced : Array[String] = []
+  for ws in workspaces {
+    if ws != source && !advanced.contains(ws) {
+      self.vault_ws_gens.set(ws, self.vault_workspace_gen(ws) + 1)
+      advanced.push(ws)
+    }
+  }
+}
+
 /// Advance `vaultGen` for all vaults of workspace `ws`.
-pub fn AuthGenTracker::bump_vault_workspace(self : AuthGenTracker, ws : String) -> Int {
-  self.bump_vault(ws)
+pub fn AuthGenTracker::bump_vault_workspace(self : AuthGenTracker, ws : String, dependent_workspaces : Array[String] = []) -> Int {
+  self.bump_vault(ws, dependent_workspaces=dependent_workspaces)
 }
 
 /// Advance `vaultGen` for one vault (`ws/vault_id`) or all vaults of `ws` without bumping
@@ -386,16 +431,26 @@ pub fn AuthGenTracker::bump_vault(
   self : AuthGenTracker,
   ws : String,
   vault_id : String = "",
+  dependent_workspaces : Array[String] = [],
 ) -> Int {
   if vault_id.length() > 0 {
     let key = ws + "/" + vault_id
     let cur_item = self.vault_gen(ws, vault_id)
     let cur_ws = self.vault_workspace_gen(ws)
-    let max_seen = if cur_item > cur_ws { cur_item } else { cur_ws }
+    let mut max_seen = if cur_item > cur_ws { cur_item } else { cur_ws }
+    for dep in dependent_workspaces {
+      let dep_gen = self.vault_workspace_gen(dep)
+      if dep_gen > max_seen {
+        max_seen = dep_gen
+      }
+    }
     let next = max_seen + 1
     self.vault_item_gens.set(key, next)
     self.vault_ws_gens.set(ws, next)
-    self.notify(AuthBoundaryEvent::Vault(ws, vault_id, next))
+    for dep in dependent_workspaces {
+      self.vault_ws_gens.set(dep, next)
+    }
+    self.notify_with_vault_dependents(AuthBoundaryEvent::Vault(ws, vault_id, next), dependent_workspaces)
     next
   } else {
     let mut max_g = self.vault_workspace_gen(ws)
@@ -417,7 +472,8 @@ pub fn AuthGenTracker::bump_vault(
         self.vault_item_gens.set(ks[i], next)
       }
     }
-    self.notify(AuthBoundaryEvent::VaultWorkspace(ws, next))
+    self.bump_dependent_vault_workspaces(ws, dependent_workspaces)
+    self.notify_with_vault_dependents(AuthBoundaryEvent::VaultWorkspace(ws, next), dependent_workspaces)
     next
   }
 }
@@ -430,6 +486,7 @@ pub fn AuthGenTracker::bump_workspace_and_vault(
   self : AuthGenTracker,
   ws : String,
   emit : Bool = true,
+  dependent_workspaces : Array[String] = [],
 ) -> (Int, Int) {
   let next_ag = self.workspace_auth_gen(ws) + 1
   self.ws_gens.set(ws, next_ag)
@@ -455,8 +512,9 @@ pub fn AuthGenTracker::bump_workspace_and_vault(
       self.vault_item_gens.set(vks[i], next_vg)
     }
   }
+  self.bump_dependent_vault_workspaces(ws, dependent_workspaces)
   if emit {
-    self.notify(AuthBoundaryEvent::WorkspaceAndVault(ws, next_ag, next_vg))
+    self.notify_with_vault_dependents(AuthBoundaryEvent::WorkspaceAndVault(ws, next_ag, next_vg), dependent_workspaces)
   }
   (next_ag, next_vg)
 }
@@ -652,11 +710,19 @@ pub fn AuthGenTracker::matches_topic(
   topic : protocol::Topic,
   event : AuthBoundaryEvent,
 ) -> Bool {
-  let _ = self
   if is_device_global_topic(topic.name) {
     return false
   }
   match event {
+    AuthBoundaryEvent::WithVaultDependents(source, dependents) => {
+      if topic.name == "vaults" {
+        match self.resolve_topic_workspace(topic) {
+          Some(ws) => if dependents.contains(ws) { return true }
+          None => ()
+        }
+      }
+      self.matches_topic(topic, source)
+    }
     AuthBoundaryEvent::Global(_, _) => true
     AuthBoundaryEvent::VaultAll(_) => is_vault_topic(topic.name)
     AuthBoundaryEvent::Workspace(ws, _) | AuthBoundaryEvent::WorkspaceAndVault(ws, _, _) => {
@@ -756,6 +822,20 @@ pub fn AuthGenTracker::handshake_json(self : AuthGenTracker) -> base_codec::Json
     }
     vault_fields.push((k, base_codec::json_int(vg)))
   }
+  let vault_all_keys : Array[String] = []
+  for i in 0..<vwa_ks.length() {
+    vault_all_keys.push(vwa_ks[i])
+  }
+  sort_strings_ac(vault_all_keys)
+  let vault_all_fields : Array[(String, base_codec::Json)] = []
+  for i in 0..<vault_all_keys.length() {
+    let ws = vault_all_keys[i]
+    let ag = match self.vault_ws_all_gens.get(ws) {
+      Some(v) => if v > self.vault_global_gen { v } else { self.vault_global_gen }
+      None => self.vault_global_gen
+    }
+    vault_all_fields.push((ws, base_codec::json_int(ag)))
+  }
   let auth_obj = base_codec::json_obj([
     ("conn", base_codec::json_int64(self.conn_seq)),
     ("global", base_codec::json_int(self.global_gen)),
@@ -764,6 +844,7 @@ pub fn AuthGenTracker::handshake_json(self : AuthGenTracker) -> base_codec::Json
     ("scopes", base_codec::json_obj(scope_fields)),
     ("workspaces", base_codec::json_obj(ws_fields)),
     ("vaults", base_codec::json_obj(vault_fields)),
+    ("vaultsAll", base_codec::json_obj(vault_all_fields)),
   ])
   base_codec::json_obj([
     ("id", base_codec::json_int(0)),
@@ -1082,6 +1163,37 @@ fn ac_opt_str_json(v : Option[String]) -> base_codec::Json {
   }
 }
 
+fn lock_device_json(id : String, d : lock::Device) -> base_codec::Json {
+  let exp_j = match d.exp {
+    Some(e) => base_codec::json_int64(e.to_int64())
+    None => base_codec::json_null()
+  }
+  let eps : Array[String] = []
+  match d.endpoints {
+    Some(xs) => {
+      for j in 0..<xs.length() {
+        eps.push(xs[j])
+      }
+      sort_strings_ac(eps)
+    }
+    None => ()
+  }
+  let eps_j : Array[base_codec::Json] = []
+  for j in 0..<eps.length() {
+    eps_j.push(base_codec::json_str(eps[j]))
+  }
+  base_codec::json_arr([
+    base_codec::json_str(id),
+    base_codec::json_str(d.sub),
+    base_codec::json_str(d.kind),
+    ac_opt_str_json(d.sign_key),
+    base_codec::json_bool(d.own),
+    exp_j,
+    ac_opt_str_json(d.by),
+    base_codec::json_arr(eps_j),
+  ])
+}
+
 /// Compute full-set structured canonical JSON lock digests `(full_digest, security_boundary_digest)`
 /// from a verified `lock::LockState`:
 /// - Uses `base_codec::json_stringify` over sorted canonical tuple arrays (eliminating delimiter ambiguity).
@@ -1090,9 +1202,10 @@ fn ac_opt_str_json(v : Option[String]) -> base_codec::Json {
 ///   (with `own`), sorted `signed`, sorted `persons`, sorted `gateways`, canonical `cloud_keys`, `moved`,
 ///   and sorted `stations` (in `full_digest`).
 /// - Strictly EXCLUDES volatile `head` / `seq` so non-boundary updates never cause spurious bumps.
+/// - `omit_device` subtracts exactly one primary device and its history when checking a Vault handoff.
 /// - NEVER derives `revoked` from `lock.members` (newcomers awaiting approval and migrated members
 ///   are legitimately absent from `lock.members`).
-pub fn canonical_lock_digest(st : lock::LockState) -> (String, String) {
+pub fn canonical_lock_digest(st : lock::LockState, omit_device : Option[String] = None) -> (String, String) {
   let origins_copy : Array[String] = []
   for i in 0..<st.origins.length() {
     origins_copy.push(st.origins[i])
@@ -1121,43 +1234,16 @@ pub fn canonical_lock_digest(st : lock::LockState) -> (String, String) {
   let ds = st.devices.entries()
   for i in 0..<ds.length() {
     let (id, d) = ds[i]
-    let exp_j = match d.exp {
-      Some(e) => base_codec::json_int64(e.to_int64())
-      None => base_codec::json_null()
+    if omit_device != Some(id) {
+      devices_k.push((id, lock_device_json(id, d)))
     }
-    let eps : Array[String] = []
-    match d.endpoints {
-      Some(xs) => {
-        for j in 0..<xs.length() {
-          eps.push(xs[j])
-        }
-        sort_strings_ac(eps)
-      }
-      None => ()
-    }
-    let eps_j : Array[base_codec::Json] = []
-    for j in 0..<eps.length() {
-      eps_j.push(base_codec::json_str(eps[j]))
-    }
-    devices_k.push((
-      id,
-      base_codec::json_arr([
-        base_codec::json_str(id),
-        base_codec::json_str(d.sub),
-        base_codec::json_str(d.kind),
-        ac_opt_str_json(d.sign_key),
-        base_codec::json_bool(d.own),
-        exp_j,
-        ac_opt_str_json(d.by),
-        base_codec::json_arr(eps_j),
-      ]),
-    ))
   }
 
   let sign_keys_k : Array[(String, base_codec::Json)] = []
   let sks = st.sign_keys.entries()
   for i in 0..<sks.length() {
     let (dev_id, keys) = sks[i]
+    if omit_device == Some(dev_id) { continue }
     let kcopy : Array[String] = []
     for j in 0..<keys.length() {
       kcopy.push(keys[j])

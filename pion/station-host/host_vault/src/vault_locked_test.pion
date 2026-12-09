@@ -232,6 +232,7 @@ fn test_mem_cloud_fs(files : Map[String, String]) -> station_cloud::CloudFs {
     rename_file: fn(_a : String, _b : String) -> Result[Unit, String] { Err("unsupported") },
     mkdir_p: fn(_p : String) -> Result[Unit, String] { Ok(()) },
     exists: fn(p : String) -> Bool { files.contains(p) },
+    with_lock: None,
   }
 }
 
@@ -282,7 +283,7 @@ test "R3 P1-1: production VaultDoor member route settles POST /vault/saves, /vau
   let opened_box : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
   let reads = match opened_box { Ok(b) => b; Err(e) => panic(e) }
   let stop = host_runtime::CancelToken::new()
-  let actor = VaultActor::{ reads: reads, path: db_path, stop: stop, held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()) }
+  let actor = VaultActor::{ reads: reads, path: db_path, stop: stop, held: Mutex::new(Map::new()), unsaved:Mutex::new(Map::new()),browser_changes:Mutex::new(Map::new()), handover: VaultHandover::new() }
   let door = VaultDoor::{ data: dir, actor: actor, stop: stop, station: station_id }
   let caller = Caller::{ token: "tok1", workspace: "w1" }
   let alice = Member::{ sub: "sub_alice", email: "alice@example.com", workspace: "w1", role: "owner", device: dev_id, lock_base: None, lock_proof: None }
@@ -332,6 +333,11 @@ test "R3 P1-1: production VaultDoor member route settles POST /vault/saves, /vau
   ]))
   let (st_save, _) = door.member_with(alice, "POST", "/saves", "", saves_body, now_ms, "w1", fn() -> Bool { false }, lock_fn)
   debug_assert(st_save == 200, "POST /vault/saves succeeds (got " + st_save.to_string() + ")")
+  // Verify immediate grant is indexed in by_session so list_locked exposes it.
+  match list_locked(actor, caller, "w1", "", now_sec + 1L, loaded_lock) {
+    Ok(listed) => debug_assert(listed.contains("\"grant\":\"" + save_card.request_id + "\""), "list_locked includes immediate grant from POST /vault/saves: " + listed)
+    Err(e) => panic("list_locked after POST /vault/saves failed: " + grant_error(e))
+  }
   match actor.claim_locked(caller, "w1", save_card.request_id, "env", now_sec + 1L) {
     Ok(rg) => debug_assert(rg.secret == "sk_e2e_999", "immediate grant decrypted & claimable")
     Err(e) => panic("claim_locked after POST /vault/saves failed: " + grant_error(e))
@@ -375,6 +381,57 @@ test "R3 P1-1: production VaultDoor member route settles POST /vault/saves, /vau
   debug_assert(st_del_ok == 200, "POST /vault/removed succeeds after deleted item brought")
   debug_assert(actor.claim_locked(caller, "w1", save_card.request_id, "env", now_sec + 2L).is_err(), "grant revoked after /vault/removed")
 
+  // 4. Verify POST /vault/saves immediate grant is evicted from held by end_session via by_session index!
+  let save_args2 = base_codec::json_obj([
+    ("kind", text("token")), ("name", text("Prod API 2")), ("about", text("Second desc")), ("reason", text("Deploy 2")), ("value", text("sk_e2e_end_sess")),
+  ])
+  let d_end = match sql_db::Db::attach(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let save_card2 = match request_save_in_db(d_end, caller, "w1", save_args2, now_ms + 300L, false, Some(actor.unsaved), lock_state=Some(loaded_lock), held=Some(actor.held)) {
+    Ok(c) => c
+    Err(e) => panic("request_save_in_db 2 failed: " + grant_error(e))
+  }
+  let _ = d_end.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,4,'message','agent','s1','save2',?,1700001000300)", [text(save_card2.card_json)])
+  let req2_body = match d_end.first("SELECT body FROM vault_requests WHERE ws='w1' AND id=?", [text(save_card2.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("save_card2 request row missing")
+  }
+  let req2_j = match base_codec::json_parse(req2_body) { Ok(j) => j; Err(_) => panic("json 2") }
+  let req2_box = field(req2_j, "box")
+  let item2_id = field(req2_j, "item")
+  let _ = d_end.run("INSERT INTO vault_items(ws,vault,id,body) VALUES('w1','v_enc',?,?)", [text(item2_id), text("{\"epoch\":1,\"listing\":{\"name\":\"Prod API 2\",\"about\":\"Second desc\",\"kind\":\"token\",\"modes\":[\"env\"]}}")])
+  d_end.close()
+  let g2_ct = match seal_to_box(req2_box, station_vault::TAG_GRANT + "\x00w1\x00" + save_card2.request_id, "{\"kind\":\"token\",\"name\":\"Prod API 2\",\"fields\":{\"value\":\"sk_e2e_end_sess\"}}".to_bytes()) {
+    Ok(ct) => ct
+    Err(e) => panic("seal_to_box 2 failed: " + grant_error(e))
+  }
+  let g2_unsigned = form::Json::Obj([
+    ("v", form::Json::Num(1.0)), ("ws", form::Json::Str("w1")), ("request", form::Json::Str(save_card2.request_id)),
+    ("vault", form::Json::Str("v_enc")), ("item", form::Json::Str(item2_id)), ("mode", form::Json::Str("env")),
+    ("hosts", form::Json::Arr([])), ("scope", form::Json::Str("hour")), ("exp", form::Json::Num((now_sec + 3600L).to_double())),
+    ("at", form::Json::Num(now_sec.to_double())),
+    ("timeout", form::Json::Obj([("kind", form::Json::Str("idle")), ("seconds", form::Json::Num(3600.0))])),
+    ("secret", form::Json::Str(g2_ct)),
+  ])
+  let g2_signed = test_sign_vault_record(g2_unsigned, station_vault::TAG_GRANT, owner_seed)
+  let saves2_body = base_codec::json_stringify(base_codec::json_obj([
+    ("request", text(save_card2.request_id)), ("vault", text("v_enc")), ("grant", g2_signed),
+  ]))
+  let (st_save2, _) = door.member_with(alice, "POST", "/saves", "", saves2_body, now_ms + 300L, "w1", fn() -> Bool { false }, lock_fn)
+  debug_assert(st_save2 == 200, "second POST /vault/saves succeeds")
+  match list_locked(actor, caller, "w1", "", now_sec + 2L, loaded_lock) {
+    Ok(listed2) => debug_assert(listed2.contains("\"grant\":\"" + save_card2.request_id + "\""), "list_locked includes second immediate grant")
+    Err(e) => panic("list_locked 2 failed: " + grant_error(e))
+  }
+  let held_before = actor.held.lock()
+  let present_before = held_before.contains(held_key("w1", save_card2.request_id))
+  actor.held.unlock()
+  debug_assert(present_before, "immediate grant present in held before end_session")
+  actor.end_session("s1")
+  let held_after = actor.held.lock()
+  let present_after = held_after.contains(held_key("w1", save_card2.request_id))
+  actor.held.unlock()
+  debug_assert(!present_after, "end_session evicted immediate grant from held")
+
   // Verify all 3 requests settled as granted and all 3 cards closed!
   let d4 = match sql_db::Db::attach(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
   let settled_cnt = match d4.first("SELECT COUNT(*) AS c FROM vault_requests WHERE ws='w1' AND status='granted'", []) {
@@ -386,8 +443,8 @@ test "R3 P1-1: production VaultDoor member route settles POST /vault/saves, /vau
     _ => -1
   }
   d4.close()
-  debug_assert(settled_cnt == 3, "all 3 requests settled granted")
-  debug_assert(closed_cnt == 3, "all 3 chat cards closed in closed_cards")
+  debug_assert(settled_cnt == 4, "all 4 requests settled granted")
+  debug_assert(closed_cnt == 4, "all 4 chat cards closed in closed_cards")
   reads.stop()
   let _ = test_unlink(db_path.as_cstr())
   let _ = test_unlink((db_path + "-wal").as_cstr())
@@ -467,7 +524,7 @@ test "R4 P1-1 & P1-2: client cardShown contract on save/describe/remove cards an
   let opened_box : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
   let reads = match opened_box { Ok(b) => b; Err(e) => panic(e) }
   let stop = host_runtime::CancelToken::new()
-  let actor = VaultActor::{ reads: reads, path: db_path, stop: stop, held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()) }
+  let actor = VaultActor::{ reads: reads, path: db_path, stop: stop, held: Mutex::new(Map::new()), unsaved:Mutex::new(Map::new()),browser_changes:Mutex::new(Map::new()), handover: VaultHandover::new() }
   let door = VaultDoor::{ data: dir, actor: actor, stop: stop, station: station_id }
   let caller = Caller::{ token: "tok1", workspace: "w1" }
   let alice = Member::{ sub: "sub_alice", email: "alice@example.com", workspace: "w1", role: "owner", device: dev_id, lock_base: None, lock_proof: None }
@@ -717,7 +774,7 @@ test "R6 P1-3: approve_locked attributes lease to authenticated viewer under sha
   let opened_box : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(4)
   let reads = match opened_box { Ok(b) => b; Err(e) => panic(e) }
   let stop = host_runtime::CancelToken::new()
-  let actor = VaultActor::{ reads: reads, path: db_path, stop: stop, held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()) }
+  let actor = VaultActor::{ reads: reads, path: db_path, stop: stop, held: Mutex::new(Map::new()), unsaved:Mutex::new(Map::new()),browser_changes:Mutex::new(Map::new()), handover: VaultHandover::new() }
   let hm = actor.held.lock()
   hm.set(held_key("w1", "r1"), Held::Pending(box_priv.to_string(), now_sec + 600L))
   actor.held.unlock()

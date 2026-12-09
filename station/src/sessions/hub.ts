@@ -19,6 +19,12 @@
 // every actor into <data>/run/handover.json; the runners keep the processes. A starting hub takes them up from that
 // file (`takeUp`), and from the runners a crashed station left (no snapshot), then `recover` resumes the turns marked
 // running that nothing took up.
+import { pluginAskWaits, SystemCards } from "./system-cards.ts";
+import type { CloudArchive } from "../replica/cloud-archive.ts";
+
+/// What the hub asks of the cloud archive (replica/cloud-archive.ts `CloudArchive`).
+export type HubCloudArchive = Pick<CloudArchive, "kick" | "bringBack" | "evicted" | "chats" | "transcripts" | "attachment">;
+import { CONTEXT_RUNTIMES } from "./context-cap.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -26,6 +32,9 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { Clock, Effect, Fiber } from "effect";
 import { liveClock, wall, within } from "../ops/fibers.ts";
+import { askOf, decisionTransport, firstDecisionModel } from "./model-tiers.ts";
+import { chooseNew, visibilityOf, type NewChoice } from "./visibility.ts";
+import type { Capability } from "./decision.ts";
 import { recordTracePayload, type Traces } from "../mesh/traces.ts";
 import { RUNTIME_KINDS, type AgentDriver, type AgentSession, type RuntimeKind } from "../agents/runtime.ts";
 import { billedPerUse, servedAt, servedBy } from "../agents/profiles.ts";
@@ -43,7 +52,7 @@ import { type Coded, code, coded, failedCode, type NoticeCode, render } from "..
 import { iso, sessionPlaces } from "../read/transcript.ts";
 import * as titles from "../../../client/core-ts/src/titles.ts";
 import { transcriptSourcesSoon } from "../read/transcript-soon.ts";
-import { type ArchivedWorkspace, type Attachment, AUTO, type DeferredFileRow, deferredFileId, MANUAL, MessageWriteBusy, safeUploadName, type SessionRow, type Store, STILLFAIL_SURFACE, feishuSurface, commaSurface, groupSurface, slackSurface, type MessageRow, type ThreadRow, type ThreadSummary } from "../store/store.ts";
+import { type ArchivedWorkspace, type Attachment, AUTO, type DeferredFileRow, deferredFileId, MANUAL, MessageWriteBusy, safeUploadName, type SessionRow, type Store, STILLFAIL_SURFACE, feishuSurface, commaSurface, groupSurface, weixinSurface, slackSurface, type MessageRow, type ThreadRow, type ThreadSummary } from "../store/store.ts";
 import { dir as thumbsDir } from "../drive/thumbs.ts";
 import type { KeptSend } from "../api/admin.ts";
 import type { DeliveryCardState, InWorkspace, PendingMessage } from "../store/rows.ts";
@@ -75,7 +84,7 @@ import { threadCommand, type Args } from "./args.ts";
 import type { CardPage } from "../logins/index.ts";
 import type { ChatEvent, ChatSurface, InboundFile, InboundMessage, ModelChoice, Person, ThreadRef } from "./chat.ts";
 import { toolStatus } from "./chat.ts";
-import { type Connect, type HubConfig, type Profile, allowedIn, profilesFor, runtimeNamed, runtimeTitle } from "./config.ts";
+import { type AutoBind, type Connect, type DefaultVisibility, type HubConfig, type Profile, allowedIn, profilesFor, runtimeNamed, runtimeTitle } from "./config.ts";
 import { modelKey } from "../read/usage.ts";
 import { FEW_MOST, USED_WITHIN_MS, candidates as modelsRun, few } from "./model-choice.ts";
 import { CHAT_KEY, INTERNAL_CONNECT, type InternalChat, nextTsAt, sessionRoomDirOf } from "./internal.ts";
@@ -88,7 +97,7 @@ import { BoardDrafts } from "./board-drafts.ts";
 import { Clones } from "./clones.ts";
 import { type Roots, roots as machineRoots } from "../read/machine.ts";
 import { carrySubagents, goesAfresh, startsAfresh, toldCleared, toldLongChat, toldResumeLost } from "./afresh.ts";
-import { serves } from "./pool.ts";
+import { serves, usable } from "./pool.ts";
 import { archive, archiveBy } from "./lifecycle.ts";
 import { settled } from "./opened.ts";
 import { type PeerDeliveryRequest, type PeerSender, sendDelivery } from "./others.ts";
@@ -421,6 +430,9 @@ export class Retiring extends Error {
   }
 }
 
+/// Deterministic configuration error while opening a session (retrying will not succeed until config changes).
+class PermanentSessionError extends Error {}
+
 /// What a station retired from `ws` says its chats there are of once the station they went to took them: no workspace
 /// it is in, so they are out of every device's sight here (replica/retire.ts).
 export const retiredWs = (ws: string) => `retired:${ws}`;
@@ -516,8 +528,12 @@ export class Hub {
   prepareSessionUpJobs: ((session: string) => Promise<void>) | null = null;
   /// The station's logins (logins/module.ts sets it): the page a Slack login card opens for one (null: no card there,
   /// as for a loopback login), and the code from that page handed to it, entered by `by` on its card. Unset: no logins
-  /// here. `deadline`: when one under way runs out of time (its ask's push says so).
-  logins: { page(id: string): CardPage | null; answer(id: string, code: string, by?: Person): void; deadline?(id: string): number | null } | null = null;
+  /// here. `deadline`: when one under way runs out of time (its ask's push says so). `live`: whether a card for login
+  /// `id` (on `station`, null: this one) would wait on a login under way (one on another station is taken as so).
+  logins: { page(id: string): CardPage | null; answer(id: string, code: string, by?: Person): void; deadline?(id: string): number | null; live?(id: string, station: string | null): boolean } | null = null;
+  /// The system cards waiting on requests of this station's parts: those whose request no longer waits closed
+  /// (system-cards.ts).
+  readonly systemCards: SystemCards;
   /// Stops following the store's sessions starting and stopping (live.ts `running`).
   private unlistenRunning: () => void = () => {};
   readonly actors = new Map<string, Actor>();
@@ -546,6 +562,9 @@ export class Hub {
   leftPackCursor: { key: string; id: string } | null = null;
   /// When this Hub instance started (by its clock), used for the short startup grace before periodic archive upkeep.
   readonly startedAt: number;
+  /// The immutable cloud archive of archived conversations (replica/cloud-archive.ts), set by the copies' part; null:
+  /// none, as in tests that make no copies.
+  cloudArchive: HubCloudArchive | null = null;
   /// Last time periodic archive backfill & idle rebuildable cleanup ran (`lifecycle.ts` `runArchiveUpkeepIfDue`),
   /// loaded lazily from `<data>/upkeep-state.json`.
   lastArchiveUpkeepAt: number | null = null;
@@ -695,6 +714,9 @@ export class Hub {
     this.clock = options.clock ?? liveClock;
     this.startedAt = this.now();
     this.store = options.store;
+    this.systemCards = new SystemCards(this.store, (session, text) => this.notify(session, text));
+    // (no part here asks plugin installs: an ask the Pion station left in this store still waits, any other card is closed)
+    this.systemCards.holds("plugin", (card) => pluginAskWaits(this.store, card.request.id));
     this.internal = options.internal ?? null;
     this.drivers = new Map(options.drivers.map((d) => [d.runtime(), d]));
     this.link = options.link ?? (() => undefined);
@@ -1796,14 +1818,23 @@ export class Hub {
       const seen = existing === null ? null : this.store.messageNumberAt(existing.id, message.ts);
       if (existing !== null && seen !== null && this.store.wasDelivered(existing.id, seen, key)) return;
       // Mentioned: shown again as by hand, its whole conversation. Another bot's first mention here leaves it archived.
-      if (sessionRow !== null && sessionRow.archivedAt !== null) archive(this, key, false);
+      if (sessionRow !== null && sessionRow.archivedAt !== null) {
+        try {
+          await archive(this, key, false);
+        } catch (error) {
+          // (left archived: its message is recorded, and the next mention or showing brings it back)
+          log.warn("hub", "a mentioned conversation not brought back from its cloud archive", { session: key, error: (error as Error).message });
+        }
+      }
       if (existing !== null && existing.hiddenAt !== null) this.store.setThreadHidden(existing.id, false, MANUAL);
       restored = true;
     }
     const createdBy = `slack:${connect.id}:${message.user}`;
+    // (a new session's: whether its connect keeps it out of the lists, visibility.ts)
+    let madeHidden: boolean | Promise<boolean> = false;
     if (wanted && !exists) {
       try {
-        if (!single) await this.createSession(config, key, connect, "thread", message, null, createdBy);
+        if (!single) madeHidden = (await this.createSession(config, key, connect, "thread", message, null, createdBy, existing !== null)).hidden;
         else {
           // A single-session connect's one session, made once: messages of two channels at once (each its own
           // thread's turn) find the one the first made and bound.
@@ -1811,13 +1842,17 @@ export class Hub {
           key = await this.oneSingle(connect.id, async () => {
             const now = this.store.binding(connect.id);
             if (now !== null && this.store.getSession(now) !== null) return now;
-            await this.createSession(config, making, connect, "all", message, null, createdBy);
+            madeHidden = (await this.createSession(config, making, connect, "all", message, null, createdBy, existing !== null)).hidden;
             this.store.setBinding(connect.id, making);
             return making;
           });
         }
       } catch (error) {
         log.error("hub", "cannot create session", { session: key, error: (error as Error).message });
+        // Durable-cursor transports like WeChat must not acknowledge or advance their cursor on transient failures.
+        if (connect.kind === "weixin" && !(error instanceof PermanentSessionError)) {
+          throw error;
+        }
         await chat.post(here, markNotice(`⚠️ ${tr(stationLang(), "station.slack.sessionFailed", { error: (error as Error).message })}`), []);
         return;
       }
@@ -1831,6 +1866,19 @@ export class Hub {
     }
     const thread = existing ?? (await this.openSlackThread(chat, surface, message, createdBy, key));
     if (wanted) this.store.joinThread(thread.id, key, connect.id);
+    // (only a conversation this message began: one joined in a thread already there keeps its listing)
+    if (existing === null && madeHidden !== false) {
+      const hide = (hidden: boolean) => {
+        if (!hidden) return;
+        try {
+          this.store.hideNew(thread.id);
+        } catch (error) {
+          log.warn("hub", "new session not kept out of the lists", { session: key, error: (error as Error).message });
+        }
+      };
+      if (madeHidden === true) hide(true);
+      else void madeHidden.then(hide);
+    }
     // Platform files are recorded as deferred metadata and downloaded on demand by the agent (`chat_history {to, fetch}`),
     // never eagerly downloaded during message ingestion. Quoted messages still bring in their blockquote text when an
     // active agent is present (their files are deferred alongside the message's own files).
@@ -1864,7 +1912,8 @@ export class Hub {
       }
       said = { text: [said.text, ...missing].filter((t) => t !== "").join("\n\n"), attachments: said.attachments };
     }
-    const [n, fresh] = this.store.insertMessage({ thread: thread.id, ts: message.ts, authorKind: "person", author: message.user, ...said });
+    const fromBot = message.fromBot === true || chat.knownPerson?.(message.user)?.bot === true;
+    const [n, fresh] = this.store.insertMessage({ thread: thread.id, ts: message.ts, authorKind: "person", author: message.user, ...said, ...(fromBot ? { fromBot: true } : {}) });
     if (fresh) {
       const deferred = [...quotedFiles, ...deferredMessageFiles];
       if (deferred.length > 0) this.store.recordDeferredFiles(thread.id, n, deferred);
@@ -1918,7 +1967,7 @@ export class Hub {
   /// (without deliveries), so the thread on the pages and chat_history are complete and the log keeps Slack's order.
   /// Historical files are recorded as deferred metadata instead of eagerly downloaded during thread open.
   private async openSlackThread(chat: ChatSurface, surface: string, message: InboundMessage, createdBy: string, _key: string): Promise<ThreadRow> {
-    let earlier: { ts: string; user: string; text: string; files?: InboundFile[] }[] = [];
+    let earlier: { ts: string; user: string; text: string; fromBot?: boolean; files?: InboundFile[] }[] = [];
     if (message.ts !== message.threadTs) {
       try {
         earlier = (await chat.history?.({ channel: message.channel, threadTs: message.threadTs }, message.ts, 200)) ?? [];
@@ -1929,7 +1978,7 @@ export class Hub {
     // Asked before the thread exists, so a connect seeing the same message meanwhile cannot record it ahead of these.
     const thread = this.store.openThread(surface, message.channel, message.threadTs, null, createdBy);
     for (const m of earlier) {
-      const [n, fresh] = this.store.insertMessage({ thread: thread.id, ts: m.ts, authorKind: "person", author: m.user, text: m.text, attachments: [] });
+      const [n, fresh] = this.store.insertMessage({ thread: thread.id, ts: m.ts, authorKind: "person", author: m.user, text: m.text, attachments: [], ...(m.fromBot === true ? { fromBot: true } : {}) });
       if (fresh && m.files && m.files.length > 0) this.store.recordDeferredFiles(thread.id, n, m.files);
     }
     return thread;
@@ -2361,6 +2410,20 @@ export class Hub {
           void this.actors.get(row.key)?.changed(true).catch(() => {});
         }
       }
+      if (prev && (prev.agyFastReset === true) !== (p.agyFastReset === true)) {
+        for (const row of this.store.listSessions()) {
+          if (row.profile !== p.id || row.runtime !== "agy" || this.handedOver(row.key)) continue;
+          void this.actors.get(row.key)?.changed(true).catch(() => {});
+        }
+      }
+      // Its default most context is what a process of a chat that chose none starts with (context-cap.ts): a new one
+      // takes it, an idle one at once, a busy one once its turn ends.
+      if (prev && (prev.contextDefault ?? null) !== (p.contextDefault ?? null)) {
+        for (const row of this.store.listSessions()) {
+          if (row.profile !== p.id || typeof row.context === "number" || !CONTEXT_RUNTIMES.includes(row.runtime) || this.handedOver(row.key)) continue;
+          void this.actors.get(row.key)?.changed(true).catch(() => {});
+        }
+      }
     }
     const changed = after.filter((p) => !previous.has(p.id) || scope(previous.get(p.id)!) !== scope(p));
     if (changed.length === 0) return;
@@ -2438,6 +2501,7 @@ export class Hub {
   /// The lookup of sessions by their sandbox's name a station kept while sessions ran in sandboxes, taken down (its
   /// triggers on sessions with it). Every `SWEEP_MS` (agents.ts), till there is none.
   async sweepSandboxes() {
+    if (this.sandboxNames?.isNeeded()) return;
     if (sandboxIndexEnabled(this.store.db)) await this.sandboxNameLookup().disable();
   }
 
@@ -2763,6 +2827,23 @@ export class Hub {
     });
   }
 
+  /// Session `key`'s conversation wholly on the disk: what its cloud archive holds brought back (replica/cloud-archive.ts).
+  /// Throws when it cannot be (its archive not reached, or no cloud archive on this station to read it).
+  async cloudHere(key: string): Promise<void> {
+    const anchor = this.store.conversationOf(key);
+    const cloud = this.cloudArchive;
+    if (cloud === null) {
+      if (this.store.cloudConversation(anchor).evicted) throw new Error("this conversation is in its cloud archive, which this station does not read now");
+      return;
+    }
+    if (cloud.evicted(anchor)) await cloud.bringBack(anchor);
+  }
+
+  /// Whether a session's files are being restored now (`trackRestore`).
+  restoring(key: string): boolean {
+    return (this.restores.get(key)?.size ?? 0) > 0;
+  }
+
   async waitRestore(key: string): Promise<void> {
     for (;;) {
       const set = this.restores.get(key);
@@ -2885,7 +2966,11 @@ export class Hub {
 
   chatOf(connect: string): ChatSurface | undefined {
     if (connect === INTERNAL_CONNECT) return this.internal ?? undefined;
-    return this.options.chats(connect);
+    const external = this.options.chats(connect);
+    if (external) return external;
+    // CMFT sessions live on an internal still.fail home thread joined under connect="channel" (comma/cmft.ts).
+    if (connect === "channel") return this.internal ?? undefined;
+    return undefined;
   }
 
   /// Where a connect's threads live; the rule the v10 migration follows too. A Feishu connect's are its own (its people's
@@ -2896,6 +2981,8 @@ export class Hub {
     if (kind === "feishu") return feishuSurface(connect);
     if (kind === "comma") return commaSurface(connect);
     if (kind === "group") return groupSurface(connect);
+    if (kind === "weixin") return weixinSurface(connect);
+    if (connect === "channel" && kind === undefined) return STILLFAIL_SURFACE;
     return slackSurface(connect, this.chatOf(connect)?.workspace() ?? null);
   }
 
@@ -2983,15 +3070,34 @@ export class Hub {
   /// A session for a connect: the connect's own profile when it keeps to one (and it still can run it); else any of its
   /// runtime, the model's first (pool.ts). A message sent to a model (`model`) starts one on that model instead, on any
   /// profile of the connect's workspace that runs it.
-  async createSession(config: HubConfig, key: string, connect: Connect, scope: "thread" | "all", message: InboundMessage | null, title: string | null, createdBy: string | null): Promise<void> {
+  /// Whether it is kept out of the lists (visibility.ts): decided as it is made where it waits for its tier anyway, else
+  /// after, the session not waiting for it; false for one made by a person (no first message) or one joining a chat
+  /// already there (`joins`), whose listing is never asked.
+  async createSession(config: HubConfig, key: string, given: Connect, scope: "thread" | "all", message: InboundMessage | null, title: string | null, createdBy: string | null, joins = false): Promise<{ hidden: boolean | Promise<boolean> }> {
     const home = this.workspaces()[0] ?? null;
     const chosen = message?.model ?? null;
+    const visibility = message === null || joins ? "show" : visibilityOf(given, false);
+    // (an automatic run's: the tier its first message is, the connect's own run otherwise; its listing asked with it)
+    const tiering = chosen === null && message !== null && given.bind.auto !== undefined;
+    let hidden: boolean | Promise<boolean> = visibility === "hide";
+    let connect = given;
+    if (tiering) {
+      const choice = await this.choseNew(key, { connect: given.id, ws: given.workspace ?? null, auto: given.bind.auto }, message!.text, true, visibility);
+      connect = { ...given, bind: given.bind.auto!.tiers[choice.tier!.tier] };
+      hidden = choice.hidden;
+    } else if (visibility === "auto") {
+      // (never failing: one left behind by a session not made after all is let be)
+      hidden = this.choseNew(key, { connect: given.id, ws: given.workspace ?? null }, message!.text, false, visibility).then((c) => c.hidden, (error) => {
+        log.warn("hub", "new session's listing not decided", { session: key, error: (error as Error).message });
+        return false;
+      });
+    }
     const runtime = chosen === null ? connect.bind.runtime : runtimeNamed(chosen.runtime);
-    if (runtime === null) throw new Error(`unknown runtime ${chosen?.runtime}`);
+    if (runtime === null) throw new PermanentSessionError(`unknown runtime ${chosen?.runtime}`);
     const model = chosen === null ? (connect.bind.model ?? null) : chosen.model;
     const fits = chosen === null ? profilesFor(config, connect, home) : config.profiles.filter((p) => p.enabled !== false && p.runtimes.includes(runtime) && allowedIn(p, connect.workspace ?? null, home) && serves(p, model));
-    if (fits.length === 0 && chosen !== null) throw new Error(tr(stationLang(), "station.session.noProfileForModel", { model: model ?? runtimeTitle(runtime), runtime: runtimeTitle(runtime) }));
-    if (fits.length === 0 && profilesFor(config, connect).length > 0) throw new Error(tr(stationLang(), "station.session.noProfileHere", { runtime: runtimeTitle(connect.bind.runtime) }));
+    if (fits.length === 0 && chosen !== null) throw new PermanentSessionError(tr(stationLang(), "station.session.noProfileForModel", { model: model ?? runtimeTitle(runtime), runtime: runtimeTitle(runtime) }));
+    if (fits.length === 0 && profilesFor(config, connect).length > 0) throw new PermanentSessionError(tr(stationLang(), "station.session.noProfileHere", { runtime: runtimeTitle(connect.bind.runtime) }));
     const boundIds = chosen === null && connect.bind.profiles && connect.bind.profiles.length > 0
       ? connect.bind.profiles
       : chosen === null && connect.bind.profile !== undefined
@@ -3009,7 +3115,7 @@ export class Hub {
     const workspace = join(roomDir, "workspace");
     await Promise.all([mkdir(workspace, { recursive: true }), mkdir(join(config.dataDir, "repos"), { recursive: true })]);
     // (made meanwhile by what was waiting on the same key: as it is)
-    if (this.store.getSession(key) !== null) return;
+    if (this.store.getSession(key) !== null) return { hidden: false };
     const now = this.now();
     this.store.insertSession({
       key,
@@ -3038,7 +3144,45 @@ export class Hub {
     if (boundFits.length !== 1 && billedPerUse(profile) && pool.some((p) => !billedPerUse(p))) {
       this.noteBilledFallback({ session: key, workspace: connect.workspace ?? null, runtime, profile });
     }
+    // (wrapped: an async function's promise would wait for one given back bare)
+    return { hidden };
   }
+
+  /// How to ask decision model `model` now for a connect of workspace `ws`: on the first profile that workspace may use,
+  /// usable now and with that model verified (none: no such profile).
+  decisionTransport(model: string, ws: string | null) {
+    const allowed = this.profilesIn(ws).filter((p) => usable(this.accounts.healthOf(p.id)));
+    return decisionTransport(allowed, (p) => this.accounts.healthOf(p.id)?.check?.decision as Capability | undefined, model);
+  }
+
+  /// A new session's tier (`tier`: its connect runs by tiers) and listing from its first message `text`, one request of
+  /// one decision model (visibility.ts `chooseNew`): its automatic run's, else the first its workspace's profiles have
+  /// verified now. `medium` and shown where none answers in time.
+  async choseNew(key: string, of: { connect: string; ws: string | null; auto?: AutoBind }, text: string, tier: boolean, visibility: DefaultVisibility): Promise<NewChoice> {
+    let ask: ReturnType<typeof askOf>;
+    try {
+      const model = of.auto?.decisionModel ?? (visibility === "auto" ? this.firstDecisionModel(of.ws) : undefined);
+      ask = model === undefined ? undefined : askOf(this.decisionTransport(model, of.ws));
+    } catch (error) {
+      log.warn("hub", "no decision model for a new session", { session: key, error: (error as Error).message });
+      ask = undefined;
+    }
+    const choice = await chooseNew(text, { tier, visibility }, ask, this.clock);
+    log.info("hub", "new session decided", {
+      session: key,
+      connect: of.connect,
+      ...(choice.tier ? { tier: choice.tier.tier, ...(choice.tier.decided ? {} : { fallback: choice.tier.why }) } : {}),
+      ...(choice.listed ? { hidden: choice.hidden, ...(choice.listed.decided ? {} : { listedFallback: choice.listed.why ?? "" }) } : {}),
+    });
+    return choice;
+  }
+
+  /// The first decision model a profile workspace `ws` may use, usable now, has verified (model-tiers.ts).
+  firstDecisionModel(ws: string | null): string | undefined {
+    const allowed = this.profilesIn(ws).filter((p) => usable(this.accounts.healthOf(p.id)));
+    return firstDecisionModel(allowed, (p) => this.accounts.healthOf(p.id)?.check?.decision as Capability | undefined);
+  }
+
 
   /// Reports an automatic fallback to a billed-per-use profile unless the session was handed over.
   noteBilledFallback(info: BilledFallback): void {
@@ -3096,7 +3240,7 @@ export class Hub {
     if (this.modelServers === null) throw new Error(`session ${key}: this station runs no model server`);
     this.servedSessions.set(key, server);
     try {
-      return servedAt(profile, await this.modelServers.ensure(server));
+      return servedAt(profile, await this.modelServers.ensure(server, profile.model));
     } catch (error) {
       this.servedSessions.delete(key);
       this.releaseClaim(key);
@@ -3524,9 +3668,12 @@ export class Hub {
       carrySubagents: (from, to, on, ids) => carrySubagents(this, from, to, on, ids),
       ranIn: (key, id, profile) => this.store.ranIn(key, id, profile),
       idle: (key) => this.idleNow(key),
-      archiveIsCold: async (key) => this.restores.has(key) || (await this.cold.isCold(key)),
+      archiveIsCold: async (key) => this.restores.has(key) || this.cloudArchive?.evicted(this.store.conversationOf(key)) === true || (await this.cold.isCold(key)),
       restoreArchive: async (key) => {
         await this.waitRestore(key);
+        // (what its cloud archive holds first, however it came to be shown again: a runtime never resumes without
+        // what it ran by; one that cannot be brought back keeps it from starting, its reason said)
+        await this.cloudHere(key);
         if (await this.cold.isCold(key)) await this.cold.restore(key);
       },
       cleanArchive: (key) => this.cold.pack(key),
@@ -3571,6 +3718,8 @@ export class Hub {
       },
       settled: (key, state, words) => {
         if (state === "all_done" || state === "need_human") this.accounts.toolsReached(key);
+        // (a chat its connect hid, asking a person now: shown again, never missed in 待处理)
+        if (state === "need_human") this.store.surfaceAsked(key);
         return settled(this, key, state, words);
       },
       toolStatus,

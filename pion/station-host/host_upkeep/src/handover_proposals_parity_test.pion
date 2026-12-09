@@ -1,0 +1,135 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+// Parity tests for handover `proposal_outcomes` & `threads` catch-up + rollback
+// (`station/test/projects-jsonl-and-sync.test.ts:481-542, 845-896, 2377`).
+
+fn open_handover_test_db() -> sql_db::Db {
+  match station_store::Store::open(":memory:") { Ok(s) => s.db; Err(e) => panic(e.message) }
+}
+
+fn h_i64(r : Map[String, base_codec::Json], k : String) -> Int64 {
+  match sql_db::row_val(r, k) { Num(d, _) => d.to_int64(); _ => -1L }
+}
+
+fn h_str(r : Map[String, base_codec::Json], k : String) -> String {
+  match sql_db::row_val(r, k) { Str(s) => s; _ => "" }
+}
+
+fn h_get_pair(xs : Array[(Int64, Int64)], k : Int64) -> Option[Int64] {
+  for p in xs { if p.0 == k { return Some(p.1) } }
+  None
+}
+
+test "parity(projects-jsonl-and-sync): handover catch-up preserves ns, updates A->B, maps proposal_outcomes to n=2, and drop_import restores thread and open_proposals" {
+  let dir = "/tmp/sf-handover-prop"
+  let src = open_handover_test_db()
+  let dst = open_handover_test_db()
+
+  // Target has existing external thread with entry n=1 and unlocked project "old-dst".
+  let _ = dst.run("INSERT INTO threads (surface, channel, thread_ts, created_by, project, project_locked, created_at) VALUES ('slack:T1', 'C1', '100.1', 'lin@example.com', 'old-dst', 0, 10)", [])
+  let dst_tid = match dst.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => h_i64(r, "id"); _ => 0L }
+  let _ = dst.run("INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, at) VALUES (?1, 1, '100.1', 'message', 'person', 'lin', 'dst-first', 10)", [sql_db::int64_to_json(dst_tid)])
+
+  // Source has same external thread with proposal at n=1 (different ts -> maps to target n=2) and locked project "A".
+  let _ = src.run("INSERT INTO threads (surface, channel, thread_ts, created_by, project, project_locked, created_at) VALUES ('slack:T1', 'C1', '100.1', 'lin@example.com', 'A', 1, 10)", [])
+  let src_tid = match src.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => h_i64(r, "id"); _ => 0L }
+  let prop_json = "{\"id\":\"prop-r3\",\"name\":\"A\",\"proposer\":\"chat:c-src\",\"status\":\"pending\"}"
+  let _ = src.run("INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, proposal, at) VALUES (?1, 1, '100.2', 'message', 'agent', 'chat:c-src', 'propose A', ?2, 11)", [sql_db::int64_to_json(src_tid), base_codec::json_str(prop_json)])
+
+  // Round 1 import: threads + entries.
+  let st0 = station_store::HandoverImportState::new("st-src", dir, dir, "ws-1", here_station=Some("st-dst"))
+  let t_rows1 = match src.all("SELECT * FROM threads WHERE id = ?1", [sql_db::int64_to_json(src_tid)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let e_rows1 = match src.all("SELECT * FROM entries WHERE thread = ?1", [sql_db::int64_to_json(src_tid)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let (_, st1) = match station_store::import_rows_tx(dst, st0, "threads", t_rows1) { Ok(v) => v; Err(e) => panic(e.message) }
+  let (_, st2) = match station_store::import_rows_tx(dst, st1, "entries", e_rows1) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(h_get_pair(st2.threads[0].ns, 1L) == Some(2L), "round 1 maps source n=1 to target n=2")
+  let proj1 = match dst.first("SELECT project FROM threads WHERE id = ?1", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => h_str(r, "project"); _ => "" }
+  debug_assert(proj1 == "A", "round 1 updates project to A")
+  let open_before = match dst.first("SELECT n FROM open_proposals WHERE thread = ?1 AND proposer = 'chat:c-src' AND name = 'A'", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => h_i64(r, "n"); _ => 0L }
+  debug_assert(open_before == 2L, "open_proposals trigger must index imported pending proposal at n=2")
+
+  // Source updates project A -> B and resolves proposal n=1!
+  let _ = src.run("UPDATE threads SET project = 'B', project_locked = 1 WHERE id = ?1", [sql_db::int64_to_json(src_tid)])
+  let _ = src.run("INSERT INTO proposal_outcomes (thread, n, status, project, resolved_by, resolved_at, info_synced, info_op_id) VALUES (?1, 1, 'accepted', 'B', 'lin@example.com', 20, 1, 'proposal:r3')", [sql_db::int64_to_json(src_tid)])
+
+  // Round 2 catch-up: re-send threads + proposal_outcomes.
+  let t_rows2 = match src.all("SELECT * FROM threads WHERE id = ?1", [sql_db::int64_to_json(src_tid)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let po_rows2 = match src.all("SELECT * FROM proposal_outcomes WHERE thread = ?1", [sql_db::int64_to_json(src_tid)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let (_, st3) = match station_store::import_rows_tx(dst, st2, "threads", t_rows2) { Ok(v) => v; Err(e) => panic(e.message) }
+  let (_, st4) = match station_store::import_rows_tx(dst, st3, "proposal_outcomes", po_rows2) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(h_get_pair(st4.threads[0].ns, 1L) == Some(2L), "catch-up must preserve ns mapping 1 -> 2")
+  let proj2 = match dst.first("SELECT project FROM threads WHERE id = ?1", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => h_str(r, "project"); _ => "" }
+  debug_assert(proj2 == "B", "catch-up must update thread project A -> B")
+  let po_n1 = match dst.first("SELECT status FROM proposal_outcomes WHERE thread = ?1 AND n = 1", [sql_db::int64_to_json(dst_tid)]) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(po_n1.is_none(), "target n=1 must NOT receive source n=1 outcome")
+  let po_n2 = match dst.first("SELECT status, project FROM proposal_outcomes WHERE thread = ?1 AND n = 2", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => (h_str(r, "status"), h_str(r, "project")); _ => ("", "") }
+  debug_assert(po_n2 == ("accepted", "B"), "target n=2 must receive resolved outcome")
+  let open_resolved = match dst.first("SELECT n FROM open_proposals WHERE thread = ?1 AND n = 2", [sql_db::int64_to_json(dst_tid)]) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(open_resolved.is_none(), "open_proposals removed when outcome imported")
+
+  // Rollback via drop_import_in_tx: restores original thread classification!
+  let _ = dst.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { station_store::drop_import_in_tx(t, st4) })
+  let restored = match dst.first("SELECT project, project_locked FROM threads WHERE id = ?1", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => (h_str(r, "project"), h_i64(r, "project_locked")); _ => ("", -1L) }
+  debug_assert(restored == ("old-dst", 0L), "rollback must restore target original project & unlocked state")
+
+  // Verify R8 open_proposals restore on deleting an imported outcome for a pre-existing target entry.
+  let _ = dst.run("INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, proposal, at) VALUES (?1, 3, '100.3', 'message', 'agent', 'chat:c-dst', 'propose Keep', '{\"id\":\"prop-k\",\"name\":\"Keep\",\"proposer\":\"chat:c-dst\",\"status\":\"pending\"}', 30)", [sql_db::int64_to_json(dst_tid)])
+  let open_k0 = match dst.first("SELECT n FROM open_proposals WHERE thread = ?1 AND n = 3", [sql_db::int64_to_json(dst_tid)]) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(open_k0.is_some(), "open_proposals has n=3 before outcome")
+  let _ = dst.run("INSERT INTO proposal_outcomes (thread, n, status, project, resolved_by, resolved_at, info_synced) VALUES (?1, 3, 'accepted', 'Keep', 'lin@example.com', 31, 0)", [sql_db::int64_to_json(dst_tid)])
+  let open_k1 = match dst.first("SELECT n FROM open_proposals WHERE thread = ?1 AND n = 3", [sql_db::int64_to_json(dst_tid)]) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(open_k1.is_none(), "outcome removes n=3 from open_proposals")
+  let _ = dst.run("DELETE FROM proposal_outcomes WHERE thread = ?1 AND n = 3", [sql_db::int64_to_json(dst_tid)])
+  let open_k2 = match dst.first("SELECT n FROM open_proposals WHERE thread = ?1 AND n = 3", [sql_db::int64_to_json(dst_tid)]) { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(open_k2.is_some(), "deleting outcome restores n=3 in open_proposals via trigger")
+
+  src.close()
+  dst.close()
+}
+
+test "parity(projects-jsonl-and-sync): handover preserves target mid-move human lock and rolls back proposal_outcomes info_synced 1->0" {
+  let dir = "/tmp/sf-handover-r43"
+  let src = open_handover_test_db()
+  let dst = open_handover_test_db()
+
+  let _ = dst.run("INSERT INTO threads (surface, channel, thread_ts, created_by, project, project_locked, created_at) VALUES ('slack:T1', 'C2', '200.1', 'lin@example.com', 'old', 0, 10)", [])
+  let dst_tid = match dst.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => h_i64(r, "id"); _ => 0L }
+  let _ = dst.run("INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, at) VALUES (?1, 1, '200.1', 'message', 'agent', 'chat:c1', 'p', 10)", [sql_db::int64_to_json(dst_tid)])
+  let _ = dst.run("INSERT INTO proposal_outcomes (thread, n, status, project, resolved_by, resolved_at, info_synced, info_op_id) VALUES (?1, 1, 'accepted', 'P1', 'lin@example.com', 50, 0, 'proposal:op-sync')", [sql_db::int64_to_json(dst_tid)])
+
+  let _ = src.run("INSERT INTO threads (surface, channel, thread_ts, created_by, project, project_locked, created_at) VALUES ('slack:T1', 'C2', '200.1', 'lin@example.com', 'SrcA', 1, 10)", [])
+  let src_tid = match src.first("SELECT last_insert_rowid() AS id", []) { Ok(Some(r)) => h_i64(r, "id"); _ => 0L }
+  let _ = src.run("INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, at) VALUES (?1, 1, '200.1', 'message', 'agent', 'chat:c1', 'p', 10)", [sql_db::int64_to_json(src_tid)])
+  let _ = src.run("INSERT INTO proposal_outcomes (thread, n, status, project, resolved_by, resolved_at, info_synced, info_op_id) VALUES (?1, 1, 'accepted', 'P1', 'lin@example.com', 50, 1, 'proposal:op-sync')", [sql_db::int64_to_json(src_tid)])
+
+  let st0 = station_store::HandoverImportState::new("st-src", dir, dir, "ws-1", here_station=Some("st-dst"))
+  let t1 = match src.all("SELECT * FROM threads WHERE id = ?1", [sql_db::int64_to_json(src_tid)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let (_, st1) = match station_store::import_rows_tx(dst, st0, "threads", t1) { Ok(v) => v; Err(e) => panic(e.message) }
+
+  // Target human locks thread to "HumanChoice" mid-move!
+  let _ = dst.run("UPDATE threads SET project = 'HumanChoice', project_locked = 1 WHERE id = ?1", [sql_db::int64_to_json(dst_tid)])
+  // Source updates to "SrcB" and sends catch-up threads + proposal_outcomes (info_synced=1).
+  let _ = src.run("UPDATE threads SET project = 'SrcB', project_locked = 1 WHERE id = ?1", [sql_db::int64_to_json(src_tid)])
+  let t2 = match src.all("SELECT * FROM threads WHERE id = ?1", [sql_db::int64_to_json(src_tid)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let po2 = match src.all("SELECT * FROM proposal_outcomes WHERE thread = ?1", [sql_db::int64_to_json(src_tid)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let (_, st2) = match station_store::import_rows_tx(dst, st1, "threads", t2) { Ok(v) => v; Err(e) => panic(e.message) }
+  let (_, st3) = match station_store::import_rows_tx(dst, st2, "proposal_outcomes", po2) { Ok(v) => v; Err(e) => panic(e.message) }
+
+  // Mid-move human lock preserved; info_synced upgraded 0 -> 1.
+  let p_mid = match dst.first("SELECT project FROM threads WHERE id = ?1", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => h_str(r, "project"); _ => "" }
+  debug_assert(p_mid == "HumanChoice", "catch-up must preserve target mid-move human lock")
+  let synced1 = match dst.first("SELECT info_synced FROM proposal_outcomes WHERE thread = ?1 AND n = 1", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => h_i64(r, "info_synced"); _ => -1L }
+  debug_assert(synced1 == 1L, "catch-up must upgrade matching proposal_outcomes.info_synced 0 -> 1")
+
+  // Rollback via drop_import_in_tx: keeps HumanChoice AND rolls info_synced back 1 -> 0!
+  let _ = dst.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { station_store::drop_import_in_tx(t, st3) })
+  let p_after = match dst.first("SELECT project FROM threads WHERE id = ?1", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => h_str(r, "project"); _ => "" }
+  debug_assert(p_after == "HumanChoice", "rollback must preserve target mid-move human lock")
+  let synced0 = match dst.first("SELECT info_synced FROM proposal_outcomes WHERE thread = ?1 AND n = 1", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => h_i64(r, "info_synced"); _ => -1L }
+  debug_assert(synced0 == 0L, "rollback must restore proposal_outcomes.info_synced 1 -> 0")
+
+  src.close()
+  dst.close()
+}

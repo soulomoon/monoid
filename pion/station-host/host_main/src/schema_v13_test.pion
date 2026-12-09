@@ -94,3 +94,483 @@ test "parity(v13-ran-at): open_schema_db under write lock then update_job_state 
   db2.close()
   v13_cleanup_db(path2)
 }
+
+test "parity(search): open_schema_db removes legacy search.db on startup" {
+  let root = station_sys::tmpdir()
+  let dir = root + "/sf-search-db-rm-" + station_sys::proc_ppid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir dir")
+  let legacy = dir + "/search.db"
+  debug_assert(station_sys::write_file_atomic(legacy, "an index of before".to_bytes()), "seed search.db")
+  debug_assert(station_sys::read_file_strict(legacy).is_ok(), "search.db exists before open_schema_db")
+  let db_path = dir + "/stillfail.db"
+  debug_assert(open_schema_db(db_path, 1000L).is_ok(), "open_schema_db ok")
+  debug_assert(station_sys::read_file_strict(legacy).is_err(), "legacy search.db removed on startup")
+  v13_cleanup_db(db_path)
+  let _ = station_sys::rmdir(dir)
+}
+
+test "parity(startup-db-lock): open_schema_db waits out transient WAL exclusive lock (>250ms)" {
+  let root = station_sys::tmpdir() + "/sf-schema-excl-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(root), "mkdir root")
+  let db_path = root + "/stillfail.db"
+  let ready_path = root + "/ready"
+  let seed = match sql_db::Db::create(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(seed.exec("PRAGMA journal_mode = WAL").is_ok(), "wal")
+  debug_assert(seed.exec("PRAGMA user_version = 13").is_ok(), "v13")
+  debug_assert(seed.exec("CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)").is_ok(), "probe table")
+  seed.close()
+
+  let py_holder = "import os, sqlite3, sys, time\ndb, ready = sys.argv[1], sys.argv[2]\nc = sqlite3.connect(db, isolation_level=None)\nc.execute('PRAGMA locking_mode = EXCLUSIVE')\nc.execute('BEGIN EXCLUSIVE')\nc.execute('INSERT INTO lock_probe VALUES (1)')\nc.execute('COMMIT')\nwith open(ready + '.tmp', 'w') as f: f.write('1')\nos.replace(ready + '.tmp', ready)\ntime.sleep(0.45)\nc.close()\n"
+  let eid = clock_monotonic_us() * 1000L + 31L
+  let child = match station_sys::proc_spawn(
+    eid,
+    station_sys::SpawnOptions::{
+      program: "python3",
+      args: ["-c", py_holder, db_path, ready_path],
+      env: None,
+      cwd: root,
+      new_pgid: false,
+      strip_malloc_space_efficient: true,
+      pipe_stdin: false,
+      pipe_stdout: true,
+      pipe_stderr: true,
+    },
+  ) {
+    Ok(c) => c
+    Err(e) => panic("spawn lock holder failed: " + e)
+  }
+
+  let mut locked = false
+  let mut tries = 0
+  while !locked && tries < 250 {
+    tries += 1
+    match station_sys::read_file_strict(ready_path) {
+      Ok(_) => locked = true
+      Err(_) => { let _ = host_shim::wait(20L) }
+    }
+  }
+  debug_assert(locked, "lock holder acquired WAL exclusive lock")
+
+  let res = open_schema_db(db_path, 1000L)
+  child.close()
+  match res {
+    Ok(_) => ()
+    Err(e) => panic("open_schema_db must wait out transient 450ms WAL exclusive lock, got: " + e)
+  }
+  v13_cleanup_db(db_path)
+  let _ = station_sys::unlink(ready_path)
+  let _ = station_sys::rmdir(root)
+}
+
+fn v13_seed_legacy_turns_db(path : String) -> Unit {
+  let db = match sql_db::Db::create(path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("create v13 turns db: " + e.message)
+  }
+  debug_assert(db.exec("PRAGMA user_version = 13").is_ok(), "set v13")
+  debug_assert(
+    db.exec(
+      "CREATE TABLE turns (" +
+      "id TEXT PRIMARY KEY, session_key TEXT NOT NULL, kind TEXT NOT NULL, started_at INTEGER NOT NULL," +
+      "ended_at INTEGER, outcome TEXT, detail TEXT, declared TEXT, wait_seconds INTEGER, wait_for TEXT," +
+      "need TEXT, about_thread INTEGER, about_n INTEGER, about_ts TEXT, wait_watch INTEGER," +
+      "profile TEXT, person TEXT, thread INTEGER)",
+    ).is_ok(),
+    "create legacy v13 turns without state_seq/progress_seq",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,declared) VALUES('t-v13','chat:c-1','input',1000,'waiting')",
+      [],
+    ).is_ok(),
+    "seed legacy turn",
+  )
+  db.close()
+}
+
+fn v13_has_turn_col(db : sql_db::Db, col : String) -> Bool {
+  match db.first("SELECT 1 AS x FROM pragma_table_info('turns') WHERE name = '" + col + "' LIMIT 1", []) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+test "parity(v13-turn-seq): open_schema_db migrates legacy v13 turns and stays non-blocking under write lock" {
+  let ts = host_shim::wall_ms().to_string() + "-" + clock_monotonic_us().to_string()
+
+  // Case 1: Unlocked Node/older-Pion v13 DB without state_seq/progress_seq -> open_schema_db adds both columns.
+  let path1 = "/tmp/sf-v13-tseq-open-" + ts + ".sqlite"
+  v13_seed_legacy_turns_db(path1)
+  debug_assert(open_schema_db(path1, 1000L).is_ok(), "open_schema_db migrates unlocked v13 turns")
+  let db1 = match sql_db::Db::attach(path1, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(v13_has_turn_col(db1, "state_seq"), "open_schema_db added turns.state_seq")
+  debug_assert(v13_has_turn_col(db1, "progress_seq"), "open_schema_db added turns.progress_seq")
+  debug_assert(station_store::ensure_turn_seq_columns(db1).is_ok(), "ensure_turn_seq_columns is idempotent")
+  db1.close()
+  v13_cleanup_db(path1)
+
+  // Case 2: Locked legacy v13 DB under BEGIN IMMEDIATE -> open_schema_db succeeds non-blockingly,
+  // and ensure_turn_seq_columns adds both columns cleanly once the lock releases.
+  let path2 = "/tmp/sf-v13-tseq-lock-" + ts + ".sqlite"
+  v13_seed_legacy_turns_db(path2)
+  let lock2 = match sql_db::Db::attach(path2, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(lock2.exec("BEGIN IMMEDIATE").is_ok(), "lock2 BEGIN IMMEDIATE")
+  debug_assert(open_schema_db(path2, 1000L).is_ok(), "open_schema_db succeeds despite locked turn seq migration")
+  let _ = lock2.exec("ROLLBACK")
+  lock2.close()
+  let db2 = match sql_db::Db::attach(path2, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(!v13_has_turn_col(db2, "state_seq"), "locked open_schema_db deferred state_seq migration")
+  debug_assert(station_store::ensure_turn_seq_columns(db2).is_ok(), "ensure_turn_seq_columns migrates after lock release")
+  debug_assert(v13_has_turn_col(db2, "state_seq") && v13_has_turn_col(db2, "progress_seq"), "both turn seq columns present")
+  db2.close()
+  v13_cleanup_db(path2)
+}
+
+fn v13_table_cols(db : sql_db::Db, table : String) -> Array[String] {
+  let rows = match db.all("SELECT name FROM pragma_table_info('" + table + "') ORDER BY name", []) {
+    Ok(rs) => rs
+    Err(e) => panic("pragma_table_info(" + table + "): " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    match sql_db::row_val(r, "name") {
+      Str(name) => out.push(name)
+      _ => ()
+    }
+  }
+  out
+}
+
+// Frozen v13 legacy baseline DDL (66 core tables incl. 4 mesh_* tables, minus jobs.ran_at and
+// turns.{state_seq,progress_seq}, plus the 7 non-core persistent v13 tables: letters, letter_deliveries,
+// entry_proposals, pending_proposals, open_proposals, cloud_archives, cloud_archive_objects;
+// intentionally omitting startup-installed card_outcomes, signin_asks, and signin_save_*).
+// Updating core_ddl.pion, init_schema, or startup DDL without bumping SCHEMA_VERSION or adding a
+// fast-path migration in open_schema_db will fail parity(v13-fast-path) below.
+fn v13_legacy_baseline_ddl() -> String {
+  let stmts : Array[String] = [
+    "CREATE TABLE IF NOT EXISTS archive_suggestions ( thread INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS archive_policy ( id INTEGER PRIMARY KEY, at INTEGER NOT NULL, policy TEXT NOT NULL, author TEXT NOT NULL, summary TEXT NOT NULL, ws TEXT)",
+    "CREATE TABLE IF NOT EXISTS archive_verdicts ( thread INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, verdict TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS decision_checks ( id INTEGER PRIMARY KEY, session TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions ( key TEXT PRIMARY KEY, connect TEXT NOT NULL, scope TEXT NOT NULL, title TEXT, created_by TEXT, runtime TEXT NOT NULL, profile TEXT NOT NULL, profile_pinned INTEGER NOT NULL DEFAULT 0, profiles TEXT, model TEXT, effort TEXT, fast INTEGER, speed TEXT, tui INTEGER, afresh INTEGER, context INTEGER, context_before INTEGER, compactions INTEGER, runtime_session_id TEXT, workspace TEXT NOT NULL, token TEXT NOT NULL UNIQUE, running INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, archived_at INTEGER, archived_by TEXT, shown_at INTEGER, cwd TEXT, original_runtime TEXT, conv TEXT, told_notes INTEGER, ws TEXT, came_from TEXT, began_on TEXT, cloud_evicted_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS threads ( id INTEGER PRIMARY KEY AUTOINCREMENT, surface TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, title TEXT, created_by TEXT, created_at INTEGER NOT NULL, archived_at INTEGER, home TEXT, hidden_at INTEGER, hidden_by TEXT, shown_at INTEGER, auto_title TEXT, auto_title_n INTEGER, auto_title_changes INTEGER NOT NULL DEFAULT 0, links TEXT, project TEXT, project_locked INTEGER NOT NULL DEFAULT 0, tags TEXT, default_hidden INTEGER NOT NULL DEFAULT 0, cloud_evicted_at INTEGER, UNIQUE (surface, channel, thread_ts))",
+    "CREATE TABLE IF NOT EXISTS thread_sessions ( thread INTEGER NOT NULL, session TEXT NOT NULL, connect TEXT NOT NULL, joined_at INTEGER NOT NULL, left_at INTEGER, PRIMARY KEY (thread, session))",
+    "CREATE TABLE IF NOT EXISTS slack_stops ( session TEXT NOT NULL, connect TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, event_ts TEXT NOT NULL, turn_id TEXT, PRIMARY KEY (session, connect, channel, thread_ts))",
+    "CREATE TABLE IF NOT EXISTS entries ( thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT, attachments TEXT, quotes TEXT, declared TEXT, at INTEGER NOT NULL, client TEXT, profile TEXT, runtime TEXT, options TEXT, card TEXT, proposal TEXT, agent_identity TEXT, change TEXT, letter TEXT, notice TEXT, from_bot INTEGER, PRIMARY KEY (thread, n))",
+    "CREATE TABLE IF NOT EXISTS proposal_outcomes ( thread INTEGER NOT NULL, n INTEGER NOT NULL, status TEXT NOT NULL, project TEXT, resolved_by TEXT NOT NULL, resolved_at INTEGER NOT NULL, info_note TEXT, info_refs TEXT, info_synced INTEGER NOT NULL DEFAULT 0, info_op_id TEXT, PRIMARY KEY (thread, n))",
+    "CREATE TABLE IF NOT EXISTS deferred_files ( thread INTEGER NOT NULL, n INTEGER NOT NULL, file_id TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, url TEXT, ord INTEGER NOT NULL, resolved_at INTEGER, thumb_url TEXT, width INTEGER, height INTEGER, upload_name TEXT, PRIMARY KEY (thread, n, file_id))",
+    "CREATE TABLE IF NOT EXISTS downloaded_files ( scope TEXT NOT NULL, file_id TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (scope, file_id))",
+    "CREATE TABLE IF NOT EXISTS comma_router_once ( id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, thread INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, pending INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS comma_router_once_targets ( id INTEGER NOT NULL, position INTEGER NOT NULL, session TEXT NOT NULL, PRIMARY KEY (id, position)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS comma_router_connects ( thread INTEGER NOT NULL, connect TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (thread, connect))",
+    "CREATE TABLE IF NOT EXISTS comma_task_participants ( thread INTEGER NOT NULL, connect TEXT NOT NULL, email TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (thread, connect, email))",
+    "CREATE TABLE IF NOT EXISTS deliveries ( thread INTEGER NOT NULL, n INTEGER NOT NULL, session TEXT NOT NULL, delivered_at INTEGER, PRIMARY KEY (thread, n, session))",
+    "CREATE TABLE IF NOT EXISTS reads ( viewer TEXT NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (viewer, thread))",
+    "CREATE TABLE IF NOT EXISTS hidden_chats ( viewer TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (viewer, thread))",
+    "CREATE TABLE IF NOT EXISTS shown_chats ( viewer TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (viewer, thread))",
+    "CREATE TABLE IF NOT EXISTS muted_chats ( viewer TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (viewer, thread))",
+    "CREATE TABLE IF NOT EXISTS profile_status ( profile TEXT PRIMARY KEY, check_json TEXT, checked_at INTEGER, quota_json TEXT, quota_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS profile_quota_hours ( profile TEXT NOT NULL, hour INTEGER NOT NULL, windows_json TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (profile, hour)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS bindings ( connect TEXT PRIMARY KEY, session_key TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS turns ( id TEXT PRIMARY KEY, session_key TEXT NOT NULL, kind TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, detail TEXT, declared TEXT, wait_seconds INTEGER, wait_for TEXT, need TEXT, about_thread INTEGER, about_n INTEGER, about_ts TEXT, wait_watch INTEGER, profile TEXT, person TEXT, thread INTEGER)",
+    "CREATE TABLE IF NOT EXISTS processes ( pgid INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, runtime TEXT NOT NULL, label TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS jobs ( id TEXT PRIMARY KEY, session_key TEXT NOT NULL, name TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, port INTEGER, token TEXT NOT NULL UNIQUE, state TEXT NOT NULL, pgid INTEGER, exit_code INTEGER, started_at INTEGER NOT NULL, ended_at INTEGER, restarts INTEGER NOT NULL DEFAULT 0, log TEXT NOT NULL, watch INTEGER NOT NULL DEFAULT 0, queued INTEGER, screen INTEGER, size TEXT, small INTEGER)",
+    "CREATE TABLE IF NOT EXISTS host_15m ( quarter INTEGER PRIMARY KEY, cpu_last_at INTEGER NOT NULL, cpu_up_ms INTEGER NOT NULL, cpu_core_ms INTEGER NOT NULL, cpu_peak_milli INTEGER NOT NULL, mem_last_at INTEGER NOT NULL, mem_up_ms INTEGER NOT NULL, mem_kib_ms INTEGER NOT NULL, mem_peak_kib INTEGER NOT NULL, cpus INTEGER NOT NULL, mem_total_kib INTEGER NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS job_notices ( job_id TEXT NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS identities ( viewer TEXT NOT NULL, slack_user TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (viewer, slack_user))",
+    "CREATE TABLE IF NOT EXISTS pins ( viewer TEXT NOT NULL, session TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (viewer, session))",
+    "CREATE TABLE IF NOT EXISTS widget_states ( session TEXT NOT NULL, path TEXT NOT NULL, state TEXT NOT NULL, model TEXT, updated_at INTEGER NOT NULL, told_at INTEGER, PRIMARY KEY (session, path))",
+    "CREATE TABLE IF NOT EXISTS dismissed ( viewer TEXT NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (viewer, thread, n))",
+    "CREATE TABLE IF NOT EXISTS kept_chats ( viewer TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (viewer, thread))",
+    "CREATE TABLE IF NOT EXISTS closed_cards ( thread INTEGER NOT NULL, n INTEGER NOT NULL, viewer TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (thread, n))",
+    "CREATE TABLE IF NOT EXISTS card_choices ( thread INTEGER NOT NULL, n INTEGER NOT NULL, session TEXT NOT NULL, ts TEXT, viewer TEXT NOT NULL, option TEXT NOT NULL, at INTEGER NOT NULL, told_at INTEGER, PRIMARY KEY (thread, n))",
+    "CREATE TABLE IF NOT EXISTS moved_notes ( session TEXT PRIMARY KEY, text TEXT NOT NULL, told_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS usage ( id TEXT PRIMARY KEY, at INTEGER NOT NULL, session TEXT NOT NULL, turn TEXT, thread INTEGER, person TEXT, profile TEXT, runtime TEXT NOT NULL, model TEXT, subagent INTEGER NOT NULL DEFAULT 0, fast INTEGER NOT NULL DEFAULT 0, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cache_write_long INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL DEFAULT 1, context INTEGER, context_window INTEGER, rollup_counted INTEGER NOT NULL DEFAULT 0, gen_ms INTEGER NOT NULL DEFAULT 0, gen_output INTEGER NOT NULL DEFAULT 0, compact_counted INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS runtime_sessions ( session_key TEXT NOT NULL, id TEXT NOT NULL, profile TEXT, at INTEGER NOT NULL, runtime TEXT, PRIMARY KEY (session_key, id))",
+    "CREATE TABLE IF NOT EXISTS usage_files ( path TEXT PRIMARY KEY, session TEXT, offset INTEGER NOT NULL, model TEXT)",
+    "CREATE TABLE IF NOT EXISTS opened_chats ( child_station TEXT NOT NULL, child TEXT NOT NULL, parent_station TEXT NOT NULL, parent TEXT NOT NULL, key TEXT NOT NULL, title TEXT, link TEXT, state TEXT, created_at INTEGER NOT NULL, opener_title TEXT, led INTEGER, PRIMARY KEY (child_station, child))",
+    "CREATE TABLE IF NOT EXISTS chat_shares ( session TEXT PRIMARY KEY, shared TEXT NOT NULL, write INTEGER NOT NULL DEFAULT 0, by TEXT NOT NULL, at INTEGER NOT NULL, thread INTEGER)",
+    "CREATE TABLE IF NOT EXISTS relayed_to ( connect TEXT NOT NULL, channel TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (connect, channel))",
+    "CREATE TABLE IF NOT EXISTS connect_threads ( connect TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, station TEXT NOT NULL, PRIMARY KEY (connect, channel, thread_ts))",
+    "CREATE TABLE IF NOT EXISTS remote_runs ( job TEXT PRIMARY KEY, at INTEGER NOT NULL, session TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS transcript_lengths ( session TEXT PRIMARY KEY, n INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS session_usage ( session TEXT PRIMARY KEY, usage TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS device_builds ( id TEXT PRIMARY KEY, build INTEGER NOT NULL, at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS device_builds_since ( one INTEGER PRIMARY KEY CHECK (one = 1), at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS model_stars ( ws TEXT NOT NULL, sub TEXT NOT NULL, stars TEXT NOT NULL, PRIMARY KEY (ws, sub))",
+    "CREATE TABLE IF NOT EXISTS progress_prefs ( ws TEXT NOT NULL, sub TEXT NOT NULL, email TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY (ws, sub))",
+    "CREATE TABLE IF NOT EXISTS workspace_settings ( ws TEXT PRIMARY KEY, json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS scheduling_policy ( ws TEXT PRIMARY KEY, epoch INTEGER NOT NULL, policy_hash TEXT NOT NULL, json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS preset_projects ( workspace TEXT NOT NULL, sub TEXT NOT NULL, json TEXT NOT NULL, meta TEXT, PRIMARY KEY (workspace, sub))",
+    "CREATE TABLE IF NOT EXISTS session_creators ( session_key TEXT PRIMARY KEY, email_lower TEXT, sub TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS project_rename_events ( seq INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL, action TEXT NOT NULL DEFAULT 'rename', from_name TEXT NOT NULL, to_name TEXT NOT NULL, renamed_at INTEGER NOT NULL, wall_at INTEGER NOT NULL DEFAULT 0, origin_seq INTEGER NOT NULL DEFAULT 0, op_key TEXT, op_id TEXT, pending_peers TEXT NOT NULL DEFAULT '[]', pending_roster INTEGER NOT NULL DEFAULT 0, pending_info INTEGER NOT NULL DEFAULT 0, local_updated INTEGER NOT NULL DEFAULT 0, remote_updated INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS project_rename_op_keys ( workspace TEXT NOT NULL, op_key TEXT NOT NULL, event_seq INTEGER NOT NULL, PRIMARY KEY (workspace, op_key))",
+    "CREATE TABLE IF NOT EXISTS board_drafts ( ws TEXT NOT NULL, sub TEXT NOT NULL, drafts TEXT NOT NULL, PRIMARY KEY (ws, sub))",
+    "CREATE TABLE IF NOT EXISTS handed_over ( session TEXT PRIMARY KEY, station TEXT NOT NULL, ws TEXT, thread INTEGER, there INTEGER, at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS handover_in ( id TEXT PRIMARY KEY, ctx TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS rig_adds ( ws TEXT NOT NULL, rig TEXT NOT NULL, body TEXT NOT NULL, pin TEXT, PRIMARY KEY (ws, rig))",
+    "CREATE TABLE IF NOT EXISTS rig_outbox ( n INTEGER PRIMARY KEY AUTOINCREMENT, ws TEXT NOT NULL, rig TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS letters (thread INTEGER NOT NULL, n INTEGER NOT NULL, ts TEXT NOT NULL, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, attachments TEXT, at INTEGER NOT NULL, letter TEXT NOT NULL, PRIMARY KEY (thread, n))",
+    "CREATE TABLE IF NOT EXISTS letter_deliveries (thread INTEGER NOT NULL, n INTEGER NOT NULL, session TEXT NOT NULL, delivered_at INTEGER, PRIMARY KEY (thread, n, session))",
+    "CREATE TABLE IF NOT EXISTS entry_proposals (thread INTEGER NOT NULL, n INTEGER NOT NULL, proposal TEXT NOT NULL, PRIMARY KEY (thread, n))",
+    "CREATE TABLE IF NOT EXISTS pending_proposals (thread INTEGER NOT NULL, author TEXT NOT NULL, name TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, posted_ts TEXT, base_n INTEGER NOT NULL DEFAULT 0, sending INTEGER NOT NULL DEFAULT 0, connect TEXT NOT NULL DEFAULT '', history_cursor TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (thread, author, name))",
+    "CREATE TABLE IF NOT EXISTS mesh_relay_tokens (hash TEXT PRIMARY KEY, scope TEXT NOT NULL, name TEXT NOT NULL, made_by TEXT NOT NULL, expires INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS mesh_relay_registrations (scope TEXT NOT NULL, node TEXT NOT NULL, issuer TEXT NOT NULL, generation INTEGER NOT NULL, name TEXT NOT NULL, made_by TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope, node))",
+    "CREATE TABLE IF NOT EXISTS mesh_announcements (scope TEXT NOT NULL, node TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, signature TEXT NOT NULL, PRIMARY KEY(scope, node))",
+    "CREATE TABLE IF NOT EXISTS mesh_relay_records (scope TEXT NOT NULL, node TEXT NOT NULL, issuer TEXT NOT NULL, generation INTEGER NOT NULL, body TEXT NOT NULL, signature TEXT NOT NULL, PRIMARY KEY(scope, node))",
+    "CREATE TABLE IF NOT EXISTS cloud_archives (conversation_key TEXT NOT NULL, target_id TEXT NOT NULL, ws TEXT NOT NULL, archive_id TEXT NOT NULL, manifest_key TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, max_archived_at INTEGER NOT NULL, max_entry_n_json TEXT NOT NULL, has_chat INTEGER NOT NULL, has_transcripts INTEGER NOT NULL, uploaded_at INTEGER NOT NULL, evicted_at INTEGER, touched_at INTEGER, bytes_chat INTEGER NOT NULL DEFAULT 0, bytes_transcripts INTEGER NOT NULL DEFAULT 0, bytes_uploads INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '', PRIMARY KEY (conversation_key, target_id))",
+    "CREATE TABLE IF NOT EXISTS cloud_archive_objects (target_id TEXT NOT NULL, key TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, uploaded_at INTEGER NOT NULL, PRIMARY KEY (target_id, key)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS open_proposals (thread INTEGER NOT NULL, proposer TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (thread, proposer, name, n))",
+  ]
+  stmts.join(";\n") + ";"
+}
+
+fn v13_fresh_tables_except(fresh_db : sql_db::Db, lazy_derived : Array[String]) -> Array[String] {
+  let rows = match fresh_db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", []) {
+    Ok(rs) => rs
+    Err(e) => panic("list fresh_db tables: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    match sql_db::row_val(r, "name") {
+      Str(name) => {
+        let mut skip = false
+        for ex in lazy_derived {
+          if ex == name {
+            skip = true
+          }
+        }
+        if !skip {
+          out.push(name)
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn v13_find_schema_drift(legacy_db : sql_db::Db, fresh_db : sql_db::Db, tables : Array[String]) -> Array[String] {
+  let drift : Array[String] = []
+  for tbl in tables {
+    let want = v13_table_cols(fresh_db, tbl)
+    debug_assert(want.length() > 0, "fresh_db missing expected business table: " + tbl)
+    let got = v13_table_cols(legacy_db, tbl)
+    if got.length() == 0 {
+      drift.push("missing table " + tbl)
+      continue
+    }
+    for col in want {
+      let mut has = false
+      for g in got {
+        if g == col {
+          has = true
+        }
+      }
+      if !has {
+        drift.push("missing column " + tbl + "." + col)
+      }
+    }
+  }
+  drift
+}
+
+test "parity(v13-fast-path): open_schema_db on frozen full v13 baseline matches fresh DB across all non-derived tables and catches drift" {
+  let ts = host_shim::wall_ms().to_string() + "-" + clock_monotonic_us().to_string()
+  let legacy_path = "/tmp/sf-v13-parity-legacy-" + ts + ".sqlite"
+  let fresh_path = "/tmp/sf-v13-parity-fresh-" + ts + ".sqlite"
+  let drifted_path = "/tmp/sf-v13-parity-drifted-" + ts + ".sqlite"
+  v13_cleanup_db(legacy_path)
+  v13_cleanup_db(fresh_path)
+  v13_cleanup_db(drifted_path)
+
+  let seed = match sql_db::Db::create(legacy_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("create legacy parity db: " + e.message)
+  }
+  debug_assert(seed.exec("PRAGMA user_version = 13").is_ok(), "set v13")
+  debug_assert(seed.exec(v13_legacy_baseline_ddl()).is_ok(), "seed frozen full v13 baseline DDL")
+  seed.close()
+
+  debug_assert(open_schema_db(legacy_path, 1000L).is_ok(), "open_schema_db on legacy v13 db")
+  debug_assert(open_schema_db(fresh_path, 1000L).is_ok(), "open_schema_db on fresh db")
+
+  let fresh_db = match sql_db::Db::attach(fresh_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("attach fresh db: " + e.message)
+  }
+  let legacy_db = match sql_db::Db::attach(legacy_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("attach legacy db: " + e.message)
+  }
+  // Enumerate every table created by open_schema_db on a fresh DB and exclude ONLY the
+  // explicit derived/builder/index tables that init_schema / fresh_schema installs lazily
+  // (existing v13 DBs rebuild these on demand via read_indexes / background builders).
+  // Any new persistent table added to core_ddl.pion, init_schema, or open_schema_db
+  // (such as signin_save_pending / signin_asks / card_outcomes) is automatically checked.
+  let lazy_derived : Array[String] = [
+    "_project_index_meta",
+    "active_other_jobs",
+    "active_other_replaced",
+    "active_thread_index",
+    "active_thread_tags",
+    "active_watch_jobs",
+    "archive_keep_replaced",
+    "archive_keep_rows",
+    "archive_mark_meta",
+    "archive_pin_replaced",
+    "archive_pin_rows",
+    "cc_index_meta",
+    "cc_order_dispatch",
+    "cc_order_turn",
+    "cc_session_dirty",
+    "cc_session_rows",
+    "cc_sessions",
+    "job_ended_by_time",
+    "job_ended_time_by_id",
+    "job_ended_time_meta",
+    "job_ended_time_replaced",
+    "job_ends",
+    "job_ends_meta",
+    "job_ends_replaced",
+    "job_name_first",
+    "job_name_first_meta",
+    "latest_thread_change_ids",
+    "latest_thread_changed",
+    "latest_thread_members",
+    "latest_thread_meta",
+    "latest_thread_rows",
+    "latest_thread_scopes",
+    "latest_thread_updating",
+    "login_card_keys",
+    "login_card_meta",
+    "pending_cards",
+    "pending_cards_from",
+    "pending_system_cards",
+    "post_blocks",
+    "post_blocks_coverage",
+    "post_blocks_meta",
+    "post_blocks_replaced",
+    "remote_run_by_job",
+    "remote_run_by_time",
+    "remote_run_counts",
+    "remote_run_lookup",
+    "remote_run_progress",
+    "remote_run_total",
+    "said_state_guard",
+    "session_awake_deadlines",
+    "session_awake_wait_meta",
+    "session_chat_meta",
+    "session_chat_rows",
+    "session_chat_scopes",
+    "session_count_groups",
+    "session_count_meta",
+    "session_count_replaced",
+    "session_count_seen",
+    "session_count_totals",
+    "session_first",
+    "session_recover_session_stage",
+    "session_recover_turn_stage",
+    "session_recover_wait_meta",
+    "session_recover_waits",
+    "session_turns",
+    "session_turns_guard",
+    "session_up_job_meta",
+    "session_up_job_replaced",
+    "session_up_job_rows",
+    "session_up_job_scopes",
+    "session_work",
+    "session_work_from",
+    "thread_people",
+    "thread_state",
+    "usage_15m",
+    "usage_15m_meta",
+    "usage_15m_replace",
+    "usage_cache_15m",
+    "usage_cache_dirty",
+    "usage_cache_fill",
+    "usage_chat_cards",
+    "usage_chat_dirty",
+    "usage_chat_dirty_scope",
+    "usage_chat_members",
+    "usage_chat_progress",
+    "usage_chat_scopes",
+    "usage_chat_stats",
+    "usage_chat_totals",
+    "usage_compactions",
+    "usage_contexts",
+    "usage_files_by_session",
+    "usage_files_session_by_path",
+    "usage_files_session_meta",
+    "usage_minute_scope",
+    "usage_quarter_totals",
+    "usage_scope_totals",
+    "usage_span",
+    "usage_totals",
+    "widget_source_changed",
+    "widget_source_invalid",
+    "widget_source_meta",
+    "widget_source_rows",
+    "widget_source_scopes",
+    "workspace_activity",
+    "workspace_activity_meta",
+    "workspace_activity_replaced",
+    "workspace_up_meta",
+    "workspace_up_session_replaced",
+    "workspace_up_sessions",
+  ]
+  let tables = v13_fresh_tables_except(fresh_db, lazy_derived)
+  debug_assert(tables.length() >= 78, "expected >= 78 business/startup tables, got " + tables.length().to_string())
+  let mut has_signin_pending = false
+  for t in tables {
+    if t == "signin_save_pending" {
+      has_signin_pending = true
+    }
+  }
+  debug_assert(has_signin_pending, "fresh_db enumeration must include startup-installed signin_save_pending")
+  let drift = v13_find_schema_drift(legacy_db, fresh_db, tables)
+  debug_assert(drift.length() == 0, "v13 fast-path schema drift: " + drift.join("; "))
+  legacy_db.close()
+
+  // Negative proof: an unmigrated column missing on a core table (sessions.began_on),
+  // a startup-installed persistent queue table (signin_save_pending.status),
+  // and a missing table (rig_adds) must all be reported by v13_find_schema_drift.
+  let dseed = match sql_db::Db::create(drifted_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("create drifted parity db: " + e.message)
+  }
+  debug_assert(dseed.exec("PRAGMA user_version = 13").is_ok(), "set drifted v13")
+  debug_assert(dseed.exec(v13_legacy_baseline_ddl()).is_ok(), "seed drifted baseline DDL")
+  debug_assert(dseed.exec("ALTER TABLE sessions DROP COLUMN began_on").is_ok(), "drop sessions.began_on")
+  debug_assert(dseed.exec("DROP TABLE rig_adds").is_ok(), "drop rig_adds")
+  debug_assert(
+    dseed.exec("CREATE TABLE signin_save_pending (session TEXT NOT NULL, save TEXT NOT NULL, PRIMARY KEY (session, save)) WITHOUT ROWID").is_ok(),
+    "seed legacy signin_save_pending without status",
+  )
+  dseed.close()
+  debug_assert(open_schema_db(drifted_path, 1000L).is_ok(), "open_schema_db on drifted v13 db")
+  let drifted_db = match sql_db::Db::attach(drifted_path, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("attach drifted db: " + e.message)
+  }
+  let neg_drift = v13_find_schema_drift(drifted_db, fresh_db, tables)
+  let neg_joined = neg_drift.join("; ")
+  debug_assert(
+    neg_joined.contains("missing column sessions.began_on"),
+    "expected sessions.began_on drift, got: " + neg_joined,
+  )
+  debug_assert(
+    neg_joined.contains("missing column signin_save_pending.status"),
+    "expected signin_save_pending.status drift, got: " + neg_joined,
+  )
+  debug_assert(
+    neg_joined.contains("missing table rig_adds"),
+    "expected rig_adds table drift, got: " + neg_joined,
+  )
+  drifted_db.close()
+  fresh_db.close()
+  v13_cleanup_db(legacy_path)
+  v13_cleanup_db(fresh_path)
+  v13_cleanup_db(drifted_path)
+}

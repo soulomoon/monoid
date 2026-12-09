@@ -1,0 +1,620 @@
+import "base_codec"
+import "host_mesh"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_mesh"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn acp_open_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("acp_open_db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn acp_json(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) {
+    Ok(j) => j
+    Err(e) => panic("acp_json: " + e)
+  }
+}
+
+// ── 1. GET /host real cpuBusy ──────────────────────────────────────────────────────────────────────────────────
+
+test "GET /host cpuBusy reuses plane load, computes delta within 60s, polls on first sample, and parses live OS ticks" {
+  // 1a. Reuses plane.host_load() cpuBusy.share immediately with zero sleeps.
+  let plane_json = base_codec::json_obj([
+    ("cpuBusy", base_codec::json_obj([("share", base_codec::json_num(0.6789)), ("seconds", base_codec::json_int(60))])),
+  ])
+  let s1 = station_jobs::CpuSample::{ total_ms: 1000L, idle_ms: 400L, at_ms: 10000L }
+  let mut sleeps = 0
+  let (b1, seen1) = sample_host_cpu_busy(
+    Some(plane_json),
+    None,
+    Some(s1),
+    fn() -> Int64 { 10000L },
+    fn() -> Option[station_jobs::CpuSample] { None },
+    fn(_ms : Int) -> Bool { sleeps += 1; true },
+  )
+  debug_assert(b1 == Some(0.68), "plane cpuBusy share rounded to 2 decimals")
+  debug_assert(sleeps == 0, "plane cpuBusy does not sleep")
+  debug_assert(seen1.is_some(), "records latest sample")
+
+  // 1b. Delta against prev_seen within 60s without sleeping.
+  let prev = station_jobs::CpuSample::{ total_ms: 1000L, idle_ms: 500L, at_ms: 10000L }
+  let curr = station_jobs::CpuSample::{ total_ms: 2000L, idle_ms: 750L, at_ms: 20000L }
+  let (b2, _) = sample_host_cpu_busy(
+    None,
+    Some(prev),
+    Some(curr),
+    fn() -> Int64 { 20000L },
+    fn() -> Option[station_jobs::CpuSample] { None },
+    fn(_ms : Int) -> Bool { sleeps += 1; true },
+  )
+  debug_assert(b2 == Some(0.75), "delta within 60s computes exact 0.75")
+  debug_assert(sleeps == 0, "warm delta does not sleep")
+
+  // 1c. First sample (or stale > 60s) waits 500 ms then polls until ticks advance.
+  let mut clock_v = 100000L
+  let mut poll_n = 0
+  let stale = station_jobs::CpuSample::{ total_ms: 100L, idle_ms: 50L, at_ms: 1000L }
+  let (b3, _) = sample_host_cpu_busy(
+    None,
+    Some(stale),
+    Some(prev),
+    fn() -> Int64 { clock_v },
+    fn() -> Option[station_jobs::CpuSample] {
+      poll_n += 1
+      if poll_n == 1 {
+        Some(prev)
+      } else {
+        Some(station_jobs::CpuSample::{ total_ms: 2000L, idle_ms: 1000L, at_ms: clock_v })
+      }
+    },
+    fn(ms : Int) -> Bool { clock_v += ms.to_int64(); sleeps += 1; true },
+  )
+  debug_assert(b3 == Some(0.5), "polls until ticks advance")
+  debug_assert(sleeps == 2 && clock_v == 100600L, "waited 500ms + 100ms")
+
+  // 1d. Cancellation during poll aborts immediately and returns None.
+  let (b4, _) = sample_host_cpu_busy(
+    None,
+    None,
+    Some(prev),
+    fn() -> Int64 { 10000L },
+    fn() -> Option[station_jobs::CpuSample] { Some(curr) },
+    fn(_ms : Int) -> Bool { false },
+  )
+  debug_assert(b4 is None, "cancelled sleep returns None")
+
+  // 1e. Live OS machine_stats_json produces valid positive CpuSample ticks.
+  let live_ticks = cpu_sample_from_stats_json(station_sys::machine_stats_json(), host_shim::wall_ms())
+  match live_ticks {
+    Some(t) => debug_assert(t.total_ms > 0L, "live OS ticks total_ms > 0")
+    None => debug_assert(false, "expected live OS CPU ticks")
+  }
+
+  // 1f. Unavailable OS ticks (None) returns cpuBusy=None without sleeping, preserves prev_seen, and recovers on next beat.
+  let sleeps_before_unavail = sleeps
+  let (b5, seen5) = sample_host_cpu_busy(
+    None,
+    Some(prev),
+    None,
+    fn() -> Int64 { 20000L },
+    fn() -> Option[station_jobs::CpuSample] { None },
+    fn(_ms : Int) -> Bool { sleeps += 1; true },
+  )
+  debug_assert(b5 is None, "unavailable ticks yields cpuBusy=None")
+  debug_assert(sleeps == sleeps_before_unavail, "unavailable counter is not retried")
+  let (b6, _) = sample_host_cpu_busy(
+    None,
+    seen5,
+    Some(curr),
+    fn() -> Int64 { 25000L },
+    fn() -> Option[station_jobs::CpuSample] { None },
+    fn(_ms : Int) -> Bool { sleeps += 1; true },
+  )
+  debug_assert(b6 == Some(0.75), "recovers on next beat once ticks are readable again")
+}
+
+// ── 2. hub.openings fold + Slack channels:join + 429 Retry-After ───────────────────────────────────────────────
+
+test "Slack 429 Retry-After parsing and x-oauth-scopes channels:join tracking" {
+  debug_assert(slack_retry_after_ms("Content-Type: application/json\nRetry-After: 3\n") == 3000, "Retry-After: 3 -> 3000ms")
+  debug_assert(slack_retry_after_ms("retry-after: 0\r\n") == 0, "retry-after: 0 -> 0ms")
+  debug_assert(slack_retry_after_ms("Retry-After: invalid\n") == 1000, "non-digit falls back to 1000ms")
+  debug_assert(slack_retry_after_ms("X-Other: 5\n") == 1000, "missing Retry-After falls back to 1000ms")
+  debug_assert(slack_retry_after_ms("Retry-After: 9999\n") == 300000, "clamps extreme Retry-After")
+
+  let tok = "xoxb-parity-scope-test"
+  debug_assert(!slack_token_has_scope(tok, "channels:join"), "false before any response")
+  slack_record_scopes(tok, "x-oauth-scopes: chat:write, channels:join, users:read\n")
+  debug_assert(slack_token_has_scope(tok, "channels:join"), "tracks channels:join from x-oauth-scopes")
+  debug_assert(slack_token_has_scope(tok, "chat:write"), "tracks chat:write")
+  debug_assert(!slack_token_has_scope(tok, "im:write"), "absent scope is false")
+}
+
+test "hub.openings fold claims once, updates restAt, and persists edit entry in SQLite" {
+  let db = acp_open_db()
+  let now = host_shim::wall_ms()
+  let tid = match db.first(
+    "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES('slack:T1','C1','1700.001',NULL,'alice',?1,'s-relay') RETURNING id",
+    [sql_db::int64_to_json(now)],
+  ) {
+    Ok(Some(r)) => match row_id(r, "id") { Ok(id) => id; Err(_) => { debug_assert(false, "row_id"); return } }
+    _ => { debug_assert(false, "insert thread"); return }
+  }
+  let opening_text = "Alice relayed chat"
+  let opening_code = base_codec::json_stringify(station_ops::notice_code("station.relay.opening", args=[("who", base_codec::json_str("Alice")), ("chat", base_codec::json_str("demo"))]))
+  let ins = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let msg = station_store::NewMessage::{
+      thread: tid, ts: Some("1700.001"), author_kind: "station", author: "station",
+      agent_identity: None, text: Some(opening_text), attachments: None, quotes: None,
+      declared: None, client: None, card: None, options: None, proposal: None, at: now,
+    }
+    let _ = station_store::insert_message_in_tx(t, msg, notice=Some(station_store::EntryNotice::{ profile: None, runtime: None, change: None, notice: station_store::notice_kept(opening_text, opening_code) }))?
+    Ok(())
+  })
+  debug_assert(ins.is_ok(), "insert opening message")
+
+  register_relay_opening(tid, "s-relay", "1700.001", opening_text, opening_code)
+  debug_assert(claim_relay_opening(tid, "s-other") is None, "other session cannot claim opening")
+  let claimed = match claim_relay_opening(tid, "s-relay") {
+    Some(p) => p
+    None => { debug_assert(false, "first claim must succeed"); return }
+  }
+  debug_assert(claimed.ts == "1700.001", "claimed ts matches")
+  debug_assert(claim_relay_opening(tid, "s-relay") is None, "second claim becomes normal reply")
+
+  let notice_opt = opening_notice_with_rest_at(claimed.notice_json, opening_text)
+  match notice_opt {
+    Some(nj) => {
+      let parsed = acp_json(nj)
+      match prop(parsed, "restAt") {
+        Num(n, _) => debug_assert(n.to_int() == utf16_len(opening_text) + 2, "restAt set to opening.len + 2")
+        _ => debug_assert(false, "expected numeric restAt")
+      }
+    }
+    None => debug_assert(false, "expected updated notice JSON")
+  }
+  let whole = opening_text + "\n\nSummary of the relayed chat."
+  let orig_n = match db.tx(fn(t : sql_db::Db) -> Result[Option[Int64], sql_db::SqlError] {
+    edit_opening_in_tx(t, tid, "1700.001", whole, notice_opt, now + 100L)
+  }) {
+    Ok(v) => v
+    Err(_) => None
+  }
+  debug_assert(orig_n.is_some(), "edit_opening_in_tx returned original n")
+  match read_opening_message_if_ready(db, tid, "1700.001") {
+    OpeningRead::Ready(Some((_, cur_text, _, _, _, _))) => debug_assert(cur_text == whole, "merged opening text updated")
+    _ => debug_assert(false, "read_opening_message_if_ready failed")
+  }
+  db.close()
+}
+
+// ── 3. connect_put modelEfforts validation ─────────────────────────────────────────────────────────────────────
+
+test "connect_put validates bind.effort against profile_status modelEfforts and multi-profile intersection" {
+  let db = acp_open_db()
+  let check_p1 = "{\"ok\":true,\"modelEfforts\":{\"codex\":{\"gpt-5\":[\"low\",\"high\"]},\"claude\":{\"sonnet\":[\"low\",\"medium\",\"high\"]}}}"
+  let check_p2 = "{\"ok\":true,\"modelEfforts\":{\"codex\":{\"gpt-5\":[\"high\"]},\"claude\":{\"sonnet\":[\"medium\",\"high\"]}}}"
+  debug_assert(db.run("INSERT OR REPLACE INTO profile_status(profile, check_json) VALUES('p1', ?1)", [base_codec::json_str(check_p1)]).is_ok(), "insert p1")
+  debug_assert(db.run("INSERT OR REPLACE INTO profile_status(profile, check_json) VALUES('p2', ?1)", [base_codec::json_str(check_p2)]).is_ok(), "insert p2")
+  let efforts_map = profile_efforts_from_db(db)
+  db.close()
+
+  let asker = Asker::{ ..asker_as("owner", "ws1", "ws1"), profile_efforts: efforts_map }
+  let cfg_base = fn() -> Array[(String, base_codec::Json)] {
+    json_fields(acp_json("{\"profiles\":[{\"id\":\"p1\",\"name\":\"P1\",\"runtimes\":[\"codex\",\"claude\",\"cursor\"],\"models\":[\"gpt-5\",\"sonnet\"]},{\"id\":\"p2\",\"name\":\"P2\",\"runtimes\":[\"codex\",\"claude\"],\"models\":[\"gpt-5\",\"sonnet\"]}],\"connects\":[]}"))
+  }
+  let bad_mid = acp_json("{\"kind\":\"slack\",\"bind\":{\"runtime\":\"codex\",\"model\":\"gpt-5\",\"effort\":\"medium\"}}")
+  match put_new_connect(cfg_base(), asker, "c-bad-mid", bad_mid) {
+    Err(r) => debug_assert(r.status == 400, "medium rejected with 400")
+    Ok(_) => debug_assert(false, "medium must be rejected by modelEfforts")
+  }
+  let bad_low_both = acp_json("{\"kind\":\"slack\",\"bind\":{\"runtime\":\"codex\",\"model\":\"gpt-5\",\"effort\":\"low\"}}")
+  debug_assert(put_new_connect(cfg_base(), asker, "c-bad-low", bad_low_both) is Err(_), "unpinned intersection excludes low")
+  let ok_low_p1 = acp_json("{\"kind\":\"slack\",\"bind\":{\"runtime\":\"codex\",\"model\":\"gpt-5\",\"profile\":\"p1\",\"effort\":\"low\"}}")
+  debug_assert(put_new_connect(cfg_base(), asker, "c-ok-p1", ok_low_p1) is Ok(_), "pinned to p1 accepts low")
+  let ok_high = acp_json("{\"kind\":\"slack\",\"bind\":{\"runtime\":\"codex\",\"model\":\"gpt-5\",\"effort\":\"high\"}}")
+  debug_assert(put_new_connect(cfg_base(), asker, "c-ok-high", ok_high) is Ok(_), "common effort high accepted")
+  let bad_cursor = acp_json("{\"kind\":\"slack\",\"bind\":{\"runtime\":\"cursor\",\"effort\":\"high\"}}")
+  debug_assert(put_new_connect(cfg_base(), asker, "c-bad-cursor", bad_cursor) is Err(_), "cursor rejects effort")
+}
+
+// ── 4. workspace.ts outbound connect.event cross-station forwarding ────────────────────────────────────────────
+
+test "outbound connect.event routing handles gone stations, away dedupe, may_have_taken, and load ranking" {
+  // 4a. Existing route decisions (workspace.ts:1058-1079)
+  debug_assert(decide_existing_route_action("", "st-a", ["st-a", "st-b"], true, true) is KeepLocal, "empty target stays local")
+  debug_assert(decide_existing_route_action("st-a", "st-a", ["st-a", "st-b"], true, true) is KeepLocal, "self target stays local")
+  debug_assert(decide_existing_route_action("st-b", "st-a", ["st-a", "st-b"], true, false) is Forward(_), "present peer forwards")
+  debug_assert(decide_existing_route_action("st-gone", "st-a", ["st-a", "st-b"], true, false) is GoneDrop, "gone peer non-mention drops")
+  debug_assert(decide_existing_route_action("st-gone", "st-a", ["st-a", "st-b"], true, true) is GoneReopen, "gone peer mention reopens")
+  debug_assert(decide_existing_route_action(station_mesh::HUB_PEER, "st-a", ["st-a"], true, false) is Forward(_), "hub peer never treated as gone")
+
+  // 4b. Away notice dedupe
+  let k = away_key_of("w1", "c1", "C1", "1.1")
+  away_told_clear(k)
+  debug_assert(away_told_should_post(k, false), "first away posts")
+  debug_assert(!away_told_should_post(k, false), "second non-mention suppressed")
+  debug_assert(away_told_should_post(away_key_of("w2", "c1", "C1", "1.1"), false), "the same connect, channel and thread of another workspace posts")
+  debug_assert(away_told_should_post(k, true), "mention always re-posts")
+  away_told_clear(k)
+  debug_assert(away_told_should_post(k, false), "re-arms after clear")
+
+  // 4c. may_have_taken_connect_error
+  debug_assert(!may_have_taken_connect_error("no route to peer"), "pre-write no route is clean failover")
+  debug_assert(!may_have_taken_connect_error("peer offline"), "offline is clean failover")
+  debug_assert(may_have_taken_connect_error("peer request timed out; execution may have happened"), "ambiguous relay timeout pins")
+  debug_assert(may_have_taken_connect_error("connection reset by peer"), "post-write reset pins")
+
+  // 4d. Load-balanced ranking (shared/station-busy.ts + workspace.ts:1131-1163)
+  let d_tasks = acp_json("{\"mode\":\"tasks\",\"sessions\":true,\"acceptAutoChats\":true}")
+  debug_assert(parse_station_load_candidate("st-t", 0, d_tasks, true) is None, "tasks-only excluded")
+  let d_noauto = acp_json("{\"mode\":\"full\",\"sessions\":true,\"acceptAutoChats\":false,\"load\":{}}")
+  debug_assert(parse_station_load_candidate("st-n", 0, d_noauto, true) is None, "autoMode requires acceptAutoChats")
+  debug_assert(parse_station_load_candidate("st-n", 0, d_noauto, false).is_some(), "manual allowlist allows acceptAutoChats=false")
+
+  let d_full = acp_json("{\"mode\":\"full\",\"sessions\":true,\"acceptAutoChats\":true,\"load\":{\"running\":{\"turns\":0},\"cpuBusy\":{\"share\":0.95},\"memory\":{\"totalBytes\":100,\"availableBytes\":90}}}")
+  let d_busy = acp_json("{\"mode\":\"full\",\"sessions\":true,\"acceptAutoChats\":true,\"load\":{\"running\":{\"turns\":2},\"cpuBusy\":{\"share\":0.25},\"memory\":{\"totalBytes\":100,\"availableBytes\":50}}}")
+  let d_idle = acp_json("{\"mode\":\"full\",\"sessions\":true,\"acceptAutoChats\":true,\"load\":{\"running\":{\"turns\":0},\"cpuBusy\":{\"share\":0.10},\"memory\":{\"totalBytes\":100,\"availableBytes\":40}}}")
+  let cands : Array[StationCandidate] = []
+  match parse_station_load_candidate("st-full", 0, d_full, true) { Some(c) => cands.push(c); None => debug_assert(false, "full") }
+  match parse_station_load_candidate("st-busy", 1, d_busy, true) { Some(c) => cands.push(c); None => debug_assert(false, "busy") }
+  match parse_station_load_candidate("st-idle", 2, d_idle, true) { Some(c) => cands.push(c); None => debug_assert(false, "idle") }
+  let ranked = rank_station_candidates(cands, 3, 0)
+  debug_assert(ranked.length() == 3, "all 3 eligible")
+  debug_assert(ranked[0].station == "st-idle", "idle station ranked first")
+  debug_assert(ranked[1].station == "st-busy", "non-full busy ranked before full")
+  debug_assert(ranked[2].station == "st-full", "cpu>=0.9 full station ranked last")
+}
+
+// ── R2 regression tests (Astra R1 P1-1..P1-6 + aliases + allowlist hard-safety invariant) ──────────────────────
+
+test "R2: describe RPC uses method=describe with 1.5s budget, post-write EOF pins, and allowlist refuses local fallback" {
+  // P1-2: Exact wire method name is "describe" (not "remote.describe") and timeout is 1500ms.
+  let desc_req = build_connect_describe_request("ws1")
+  debug_assert(field(desc_req, "method") == "describe", "describe RPC method must be exactly 'describe'")
+  debug_assert(field(desc_req, "workspace") == "ws1", "describe RPC carries workspace")
+  debug_assert(CONNECT_DESCRIBE_TIMEOUT_MS == 1500L, "describe timeout budget is 1500ms")
+
+  // P1-4: Post-write EOF from peer_rpc_serve.pion ("the other station answered nothing") must pin.
+  debug_assert(may_have_taken_connect_error("the other station answered nothing"), "post-write EOF must pin without duplicate dispatch")
+  debug_assert(!may_have_taken_connect_error("no such connect"), "explicit refusal allows failover")
+
+  // Item 7b: Hard allowlist safety invariant (autoMode never falls back locally; manual only if here in pool).
+  debug_assert(decide_fresh_fallback(true, ["st-a", "st-b"], "st-a") is RefusePostAway, "autoMode never falls back locally")
+  debug_assert(decide_fresh_fallback(false, ["st-b", "st-c"], "st-a") is RefusePostAway, "manual allowlist without here refuses local fallback")
+  debug_assert(decide_fresh_fallback(false, ["st-a", "st-b"], "st-a") is FallbackLocal, "manual allowlist containing here allows local fallback")
+}
+
+test "R2: per-thread route gate serializes concurrent mentions and follow-ups in FIFO order and preserves Group metadata" {
+  let rkey = thread_route_key("grp-1", "sp-1", "top-1")
+  let _ = thread_route_finish(rkey)
+  let gl1 = GroupLocalInbound::{
+    connect_id: "grp-1", cws: "ws1", server: "https://grp.example", key_hex: "abcd",
+    space: "sp-1", topic: "top-1", ts: "m1", author: "u1", text: "@bot hi", addressed: true,
+    files_j: "[]", quoted: "q0", q_text: "orig", q_files_j: "[]", brt: "claude", bprof: "p1",
+  }
+  let gl2 = GroupLocalInbound::{ ..gl1, ts: "m2", text: "@bot again", addressed: true }
+  let gl3 = GroupLocalInbound::{ ..gl1, ts: "m3", text: "follow up", addressed: false }
+  debug_assert(thread_route_try_enter(rkey, PendingInboundItem::Group(gl1)), "first mention acquires in-flight gate")
+  debug_assert(!thread_route_try_enter(rkey, PendingInboundItem::Group(gl2)), "second concurrent mention queues behind gate")
+  debug_assert(!thread_route_try_enter(rkey, PendingInboundItem::Group(gl3)), "unmentioned follow-up queues behind gate")
+
+  // Preserves Group server/key/quote metadata across SETTLED_LOCAL_ITEMS.
+  SETTLED_LOCAL_ITEMS.with_lock(fn(m : Map[String, PendingInboundItem]) -> Unit { m.set(rkey, PendingInboundItem::Group(gl1)) })
+  match take_settled_local_item(rkey) {
+    Some(PendingInboundItem::Group(got)) => {
+      debug_assert(got.server == "https://grp.example" && got.key_hex == "abcd" && got.quoted == "q0", "GroupLocalInbound metadata preserved")
+    }
+    _ => debug_assert(false, "expected settled GroupLocalInbound")
+  }
+  let drained = thread_route_finish(rkey)
+  debug_assert(drained.length() == 2, "two queued items drained on settle")
+  match (drained[0], drained[1]) {
+    (PendingInboundItem::Group(a), PendingInboundItem::Group(b)) => {
+      debug_assert(a.ts == "m2" && b.ts == "m3", "FIFO order preserved for queued mention and follow-up")
+    }
+    _ => debug_assert(false, "expected Group items")
+  }
+}
+
+test "R2: Slack 429 backoff aborts on cancellation and modelEfforts resolves agy/devin aliases" {
+  // P1-6: Slack 429 cancellable wait step.
+  let mut got_ms = -1
+  debug_assert(slack_429_wait_step(0, "Retry-After: 5\n", fn(ms : Int) -> Bool { got_ms = ms; true }) is Ok(true) && got_ms == 5000, "normal 429 waits 5000ms")
+  debug_assert(slack_429_wait_step(0, "Retry-After: 300\n", fn(_ms : Int) -> Bool { false }) is Err(_), "cancelled 429 aborts immediately")
+  debug_assert(slack_429_wait_step(SLACK_TRIES, "Retry-After: 1\n", fn(_ms : Int) -> Bool { true }) is Ok(false), "stops after SLACK_TRIES")
+
+  // Item 7a: agy -high and devin fusion-*-sidekick-* aliases resolve via station_sessions.
+  debug_assert(effort_base_model("agy", "gemini-4-neon-high") == "gemini-4-neon", "agy -high strips suffix via station_sessions::agy_base_model")
+  debug_assert(effort_base_model("devin", "fusion-gpt-5-sidekick-mini") == "gpt-5", "devin fusion resolves lead via station_sessions::split_devin_fusion")
+  let cat = acp_json("{\"devin\":{\"gpt-5\":[\"low\",\"high\"]}}")
+  match reported_efforts_for_model("devin", Some("fusion-gpt-5-sidekick-mini"), Some(cat)) {
+    Some(xs) => debug_assert(xs.length() == 2 && xs[0] == "low" && xs[1] == "high", "devin fusion alias matches base model efforts")
+    None => debug_assert(false, "expected devin fusion alias to match catalog")
+  }
+}
+
+// ── R3 regression tests (Astra R2 final 3 P1s) ─────────────────────────────────────────────────────────────────
+
+test "R3: read-phase disconnect error from peer_rpc_serve pins without duplicate fallback" {
+  // Exact wire error string emitted by host_mesh/src/peer_rpc_serve.pion:157,194 on post-Connect disconnect.
+  debug_assert(
+    may_have_taken_connect_error("the other station's connection was gone: the request got no answer from it"),
+    "read-phase disconnect must pin without failover or local fallback",
+  )
+  debug_assert(
+    may_have_taken_connect_error("unrecognized post-write transport fault"),
+    "unknown post-write transport error fails closed to pin",
+  )
+  debug_assert(
+    !may_have_taken_connect_error("the other station could not be reached: dial tcp connection refused"),
+    "pre-write Connect failure allows clean failover",
+  )
+}
+
+test "R3: actor route settlement replays queued Slack card callback and Group edit, and fails closed on pin DB write error" {
+  let db = acp_open_db()
+  let now = 1700000000000L
+  let _ = db.run(
+    "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'group:grp-1','sp-1','top-1','t','u1',?1)",
+    [sql_db::int64_to_json(now)],
+  )
+  let _ = db.run(
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','m-orig','person','u1','before',?1)",
+    [sql_db::int64_to_json(now)],
+  )
+
+  // Part A: Normal settle replays queued Slack card callback (preserving on_done) AND queued GroupEdit in SQLite.
+  let rkey = thread_route_key("grp-1", "sp-1", "top-1")
+  let _ = thread_route_finish(rkey)
+  let dummy_ev = host_connects::ConnectInboundEvent::{
+    kind: "slack", connect_id: "sl-none", workspace: "ws1", surface: "slack:T1",
+    channel: "C1", thread_ts: "1.1", message_ts: "1.2", author: "U1", text: "yes",
+    attachments: None, is_mention: true, bind_runtime: "", bind_profile: "",
+    explicit_runtime: "", explicit_model: "", ack: None, files_json: "",
+    quoted: "",
+    from_bot: false,
+  }
+  let card_cb = Some(fn(_w : World, _ok : Bool) -> Unit {})
+  let ge = GroupLocalEdit::{
+    connect_id: "grp-1", cws: "ws1", server: "https://grp.example", key_hex: "abcd",
+    space: "sp-1", topic: "top-1", ts: "m-orig", text: "after-replay",
+  }
+  let gs = GroupLocalStop::{
+    connect_id: "grp-1", cws: "ws1", server: "https://grp.example", key_hex: "abcd",
+    space: "sp-1", topic: "top-1", mts: "m-stop",
+  }
+  debug_assert(thread_route_try_enter(rkey, PendingInboundItem::Direct(dummy_ev, None)), "acquire route slot")
+  debug_assert(thread_route_is_active(rkey), "thread_route_is_active true while in flight")
+  debug_assert(!thread_route_try_enter(rkey, PendingInboundItem::Direct(dummy_ev, card_cb)), "queue Slack card with on_done")
+  debug_assert(!thread_route_try_enter(rkey, PendingInboundItem::GroupEdit(ge)), "queue GroupEdit")
+  debug_assert(!thread_route_try_enter(rkey, PendingInboundItem::GroupStop(gs)), "queue GroupStop")
+
+  let mut replayed_card_with_cb = 0
+  let mut replayed_group_stop = 0
+  settle_connect_route_core(
+    db, rkey, "grp-1", "sp-1", "top-1", "st-b", false,
+    fn(e : String) -> Unit { panic("unexpected settle error: " + e) },
+    fn(_item : PendingInboundItem) -> Bool { false },
+    fn(item : PendingInboundItem) -> Unit {
+      match item {
+        PendingInboundItem::Direct(_, Some(_)) => replayed_card_with_cb = replayed_card_with_cb + 1
+        PendingInboundItem::GroupEdit(e) => {
+          let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+            let _ = append_group_edit_in_tx(t, 1L, e.ts, "person", "", e.text, now + 1L)?
+            Ok(())
+          })
+        }
+        PendingInboundItem::GroupStop(s) => {
+          if s.mts == "m-stop" { replayed_group_stop = replayed_group_stop + 1 }
+        }
+        _ => ()
+      }
+    },
+    fn(_item : PendingInboundItem) -> Unit { panic("unexpected fail callback") },
+  )
+  debug_assert(!thread_route_is_active(rkey), "route slot released after settle")
+  debug_assert(replayed_card_with_cb == 1, "queued Slack card must preserve on_done callback on replay")
+  debug_assert(replayed_group_stop == 1, "queued GroupStop must preserve operation variant on replay")
+  match db.first("SELECT station FROM connect_threads WHERE connect='grp-1' AND channel='sp-1' AND thread_ts='top-1'", []) {
+    Ok(Some(row)) => debug_assert(text_column(row, "station") == "st-b", "pin persisted in connect_threads")
+    _ => debug_assert(false, "expected connect_threads pin row")
+  }
+  match db.first("SELECT text FROM entries WHERE thread=1 AND kind='edit' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(row)) => debug_assert(text_column(row, "text") == "after-replay", "queued GroupEdit must replay and write edit row")
+    _ => debug_assert(false, "expected replayed GroupEdit row in entries")
+  }
+
+  // Part B: If persisting connect_threads pin fails, queued items must NOT replay locally,
+  // and queued card callbacks must go to on_fail so `answered.drop(asked)` unlocks the card.
+  let _ = db.run("DROP TABLE connect_threads", [])
+  let rkey2 = thread_route_key("grp-1", "sp-1", "top-2")
+  let _ = thread_route_finish(rkey2)
+  let ge2 = GroupLocalEdit::{ ..ge, text: "must-not-write" }
+  debug_assert(thread_route_try_enter(rkey2, PendingInboundItem::Direct(dummy_ev, None)), "acquire slot for pin failure")
+  debug_assert(!thread_route_try_enter(rkey2, PendingInboundItem::Direct(dummy_ev, card_cb)), "queue card for pin failure")
+  debug_assert(!thread_route_try_enter(rkey2, PendingInboundItem::GroupEdit(ge2)), "queue edit for pin failure")
+
+  let mut err_logged = 0
+  let mut failed_cards = 0
+  let mut replayed_on_err = 0
+  settle_connect_route_core(
+    db, rkey2, "grp-1", "sp-1", "top-2", "st-b", false,
+    fn(_e : String) -> Unit { err_logged = err_logged + 1 },
+    fn(_item : PendingInboundItem) -> Bool { replayed_on_err = replayed_on_err + 1; false },
+    fn(_item : PendingInboundItem) -> Unit { replayed_on_err = replayed_on_err + 1 },
+    fn(item : PendingInboundItem) -> Unit {
+      match item {
+        PendingInboundItem::Direct(_, Some(_)) => failed_cards = failed_cards + 1
+        _ => ()
+      }
+    },
+  )
+  debug_assert(err_logged == 1, "pin write failure must be logged")
+  debug_assert(failed_cards == 1, "pin write failure must invoke fail callback for queued Slack card")
+  debug_assert(replayed_on_err == 0, "pin write failure must NOT replay queued items locally")
+  db.close()
+}
+
+test "R3: connect.call edit/cardEnded propagate CancelToken to abort immediately when cancelled" {
+  let cancelled_tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(cancelled_tok)
+
+  let base = "/tmp/sf-r3-cancel-" + clock_monotonic_us().to_string()
+  let _ = station_sys::mkdir_p(base)
+  let _ = station_sys::write_file_atomic(
+    base + "/config.json",
+    "{\"connects\":[{\"id\":\"sl-1\",\"kind\":\"slack\",\"enabled\":true,\"workspace\":\"ws1\",\"slack\":{\"botToken\":\"xoxb-test-cancel\"}}]}".to_bytes(),
+  )
+  let uploads : Mutex[Map[String, ConnectUploadRecord]] = Mutex::new(Map::new())
+  let edit_req = acp_json("{\"op\":\"edit\",\"connect\":{\"id\":\"sl-1\",\"origin\":\"st-a\"},\"args\":[{\"channel\":\"C123\",\"threadTs\":\"1.1\"},\"1.1\",\"hello\"]}")
+  match execute_connect_call(None, base, "st-a", Some("ws1"), "st-b", "ws1", None, None, uploads, edit_req, stop=Some(cancelled_tok)) {
+    Err(e) => debug_assert(e.contains("cancelled"), "connect.call edit must abort immediately on cancelled stop token, got: " + e)
+    Ok(_) => debug_assert(false, "connect.call edit must not succeed when cancelled")
+  }
+  let ended_req = acp_json("{\"op\":\"cardEnded\",\"connect\":{\"id\":\"sl-1\",\"origin\":\"st-a\"},\"args\":[{\"channel\":\"C123\",\"threadTs\":\"1.1\"},\"1.1\",\"done\"]}")
+  match execute_connect_call(None, base, "st-a", Some("ws1"), "st-b", "ws1", None, None, uploads, ended_req, stop=Some(cancelled_tok)) {
+    Err(e) => debug_assert(e.contains("cancelled"), "connect.call cardEnded must abort immediately on cancelled stop token, got: " + e)
+    Ok(_) => debug_assert(false, "connect.call cardEnded must not succeed when cancelled")
+  }
+  let _ = (station_jobs::sys_fs().remove_dir_all)(base)
+}
+
+// ── R4 regression tests (Astra R3 final 2 P1s) ─────────────────────────────────────────────────────────────────
+
+test "R4: pre-write peer transport busy and open_bi failure allow failover while post-write disconnect pins" {
+  // P1 #1a: host_mesh/src/peer_rpc.pion:651 pre-dial capacity full ("peer transport busy") must allow failover.
+  debug_assert(
+    !may_have_taken_connect_error("peer transport busy"),
+    "pre-dial peer transport busy must return false so failover/fallback is allowed",
+  )
+  // P1 #1b: host_mesh/src/peer_rpc_serve.pion:195 & peer_stream.pion:792-801 pre-write Connect/Open failures allow failover.
+  debug_assert(
+    !may_have_taken_connect_error("the other station could not open stream before write: open stream failed"),
+    "pre-write open_bi failure must return false so failover/fallback is allowed",
+  )
+  debug_assert(
+    !may_have_taken_connect_error("the other station did not answer: its connection timed out"),
+    "pre-write Connect timeout from active_tick must return false",
+  )
+  debug_assert(
+    !may_have_taken_connect_error("peer request timed out"),
+    "pre-write Open timeout from active_tick must return false",
+  )
+  // Post-write Read timeout / disconnect must still pin without duplicate sessions.
+  debug_assert(
+    may_have_taken_connect_error("peer request timed out; execution may have happened"),
+    "post-write Read timeout from active_tick (peer_late_words) must return true to pin",
+  )
+  debug_assert(
+    may_have_taken_connect_error("the other station's connection was gone: the request got no answer from it"),
+    "post-write read disconnect must still return true to pin",
+  )
+}
+
+test "R4: queued slack-login-code replays via handle_slack_login_code and actor settlement only enqueues SlackPressJob on WaitPool" {
+  let db = acp_open_db()
+  let now = 1700000000000L
+  let _ = db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('s1','sl-1','s','claude','cc','m','/tmp','tok1',0,?1,?1,'ws1')",
+    [sql_db::int64_to_json(now)],
+  )
+  let _ = db.run(
+    "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'slack:T1','C1','1.1','t','U1',?1)",
+    [sql_db::int64_to_json(now)],
+  )
+  let _ = db.run(
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','sl-1',?1)",
+    [sql_db::int64_to_json(now)],
+  )
+  let _ = db.run(
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,1,'message','1.5','agent','s1','login','{\"type\":\"login\",\"login\":\"login-42\"}',?1)",
+    [sql_db::int64_to_json(now)],
+  )
+  let pool = WaitPool::new(1, 8)
+  let words = host_upkeep::words_for("en")
+  let ok_job = SlackPressJob::{
+    data: "", connect_id: "sl-1", workspace: "ws1", home_ws: "ws1",
+    channel: "C1", user: "U1", thread: "1.1", asked: "1.5",
+    tell: "Sent", payload: "{}", said: "", words: words, ended: "", card_type: "", text: "",
+  }
+  let err_job = SlackPressJob::{ ..ok_job, tell: "Unconfirmed" }
+  let login_ev = host_connects::ConnectInboundEvent::{
+    kind: "slack-login-code", connect_id: "sl-1", workspace: "ws1", surface: "slack:T1",
+    channel: "C1", thread_ts: "1.1", message_ts: "1.5", author: "U1", text: "998877",
+    attachments: None, is_mention: false, bind_runtime: "", bind_profile: "",
+    explicit_runtime: "", explicit_model: "", ack: None, files_json: "",
+    quoted: "",
+    from_bot: false,
+  }
+  let slc = SlackLoginCodeLocal::{
+    ev: login_ev, home: "ws1", channel: "C1", thread: "1.1", asked: "1.5", user: "U1", code: "998877",
+    ok_job: ok_job, err_job: err_job,
+  }
+
+  // Part A: Local replay of queued SlackLoginCode routes through handle_slack_login_code_with_answer
+  // and enqueues SlackPress(ok_job) onto WaitPool (zero synchronous HTTP on actor).
+  let rkey = thread_route_key("sl-1", "C1", "1.1")
+  let _ = thread_route_finish(rkey)
+  debug_assert(thread_route_try_enter(rkey, PendingInboundItem::Direct(login_ev, None)), "acquire route slot")
+  debug_assert(!thread_route_try_enter(rkey, PendingInboundItem::SlackLoginCode(slc)), "queue SlackLoginCode")
+
+  let mut answered_login = ""
+  let mut answered_code = ""
+  settle_connect_route_core(
+    db, rkey, "sl-1", "C1", "1.1", "", false,
+    fn(e : String) -> Unit { panic("unexpected error: " + e) },
+    fn(_item : PendingInboundItem) -> Bool { false },
+    fn(item : PendingInboundItem) -> Unit {
+      match item {
+        PendingInboundItem::SlackLoginCode(s) => {
+          handle_slack_login_code_with_answer(db, pool, s, fn(lid : String, code : String, _inws : Option[station_devices::InWorkspace]) -> Result[Unit, String] {
+            answered_login = lid
+            answered_code = code
+            Ok(())
+          })
+        }
+        _ => debug_assert(false, "expected SlackLoginCode variant on replay")
+      }
+    },
+    fn(_item : PendingInboundItem) -> Unit { panic("unexpected fail") },
+  )
+  debug_assert(answered_login == "login-42" && answered_code == "998877", "queued slack-login-code must route to handle_slack_login_code")
+  match pool.queue.try_recv() {
+    Ok(Some(Job::SlackPress(j))) => debug_assert(j.tell == "Sent", "local login-code ack must be enqueued to WaitPool")
+    _ => debug_assert(false, "expected SlackPress job enqueued on WaitPool")
+  }
+
+  // Part B: Pin DB write failure only enqueues err_job on WaitPool (zero synchronous HTTP on actor).
+  let _ = db.run("DROP TABLE connect_threads", [])
+  let rkey2 = thread_route_key("sl-1", "C1", "1.2")
+  let _ = thread_route_finish(rkey2)
+  debug_assert(thread_route_try_enter(rkey2, PendingInboundItem::Direct(login_ev, None)), "acquire slot for pin failure")
+  debug_assert(!thread_route_try_enter(rkey2, PendingInboundItem::SlackLoginCode(slc)), "queue SlackLoginCode for pin failure")
+  settle_connect_route_core(
+    db, rkey2, "sl-1", "C1", "1.2", "st-b", false,
+    fn(_e : String) -> Unit {},
+    fn(_item : PendingInboundItem) -> Bool { debug_assert(false, "must not run local on pin failure"); false },
+    fn(_item : PendingInboundItem) -> Unit { debug_assert(false, "must not replay on pin failure") },
+    fn(item : PendingInboundItem) -> Unit {
+      match item {
+        PendingInboundItem::SlackLoginCode(s) => { let _ = pool.submit(SlackPress(s.err_job)) }
+        _ => ()
+      }
+    },
+  )
+  match pool.queue.try_recv() {
+    Ok(Some(Job::SlackPress(j))) => debug_assert(j.tell == "Unconfirmed", "pin-failure Slack card notice must be enqueued to WaitPool")
+    _ => debug_assert(false, "expected err_job enqueued on WaitPool")
+  }
+  db.close()
+}

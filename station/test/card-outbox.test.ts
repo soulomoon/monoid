@@ -283,3 +283,89 @@ test("a queue made before a password card had an outcome widens on password save
     assert.equal(db.prepare("SELECT sql FROM sqlite_master WHERE name='card_outbox'").get()?.sql, made);
   } finally { db.close(); }
 });
+
+test("hasCardOutbox caches absence and presence by schema_version while detecting external DDL, version updates, and rolled-back drops", () => {
+  const dir = mkdtempSync(join(tmpdir(), "card-outbox-cache-")), path = join(dir, "store.sqlite");
+  const raw = new DatabaseSync(path), external = new DatabaseSync(path);
+  const queries: string[] = [];
+  let prepares = 0;
+  const wrapStmt = (stmt: ReturnType<DatabaseSync["prepare"]>) => new Proxy(stmt, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      if (key === "get" || key === "all" || key === "run") {
+        return (...args: unknown[]) => {
+          queries.push(target.sourceSQL);
+          return value.apply(target, args);
+        };
+      }
+      return value.bind(target);
+    },
+  });
+  const observed = new Proxy(raw, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      if (key === "prepare") {
+        return (...args: Parameters<DatabaseSync["prepare"]>) => {
+          prepares++;
+          return wrapStmt(target.prepare(...args));
+        };
+      }
+      return value.bind(target);
+    },
+  });
+  const masterCount = () => queries.filter((sql) => sql.includes("sqlite_master")).length;
+  try {
+    raw.exec("PRAGMA journal_mode=WAL");
+    // Absent steady-state: first call scans sqlite_master once, repeated calls at same schema_version scan 0 times
+    // and reuse the cached PRAGMA schema_version statement.
+    for (let i = 0; i < 5; i++) assert.equal(hasCardOutbox(observed), false);
+    assert.equal(masterCount(), 1, "repeated absent checks at unchanged schema_version must not rescan sqlite_master");
+    assert.equal(prepares, 2, "repeated absent checks must prepare PRAGMA schema_version and sqlite_master only once");
+
+    // External connection installs outbox (bumps schema_version): detected immediately, then cached.
+    installCardOutbox(external);
+    const preparesBeforeInstall = prepares;
+    for (let i = 0; i < 4; i++) assert.equal(hasCardOutbox(observed), true);
+    assert.equal(masterCount(), 3, "only the first post-install check scans sqlite_master (meta + tables)");
+    assert.equal(prepares - preparesBeforeInstall, 3, "repeated installed checks must reuse prepared statements");
+
+    // Row-only version bump (no DDL): still detected through the installed cache.
+    external.exec("UPDATE card_outbox_meta SET version=9 WHERE id=1");
+    assert.throws(() => hasCardOutbox(observed), /unsupported version/);
+    external.exec("UPDATE card_outbox_meta SET version=1 WHERE id=1");
+    assert.equal(hasCardOutbox(observed), true);
+    assert.equal(masterCount(), 3, "version re-checks must not rescan sqlite_master");
+
+    // Rolled-back DROP TABLE card_outbox_meta inside a transaction must not poison the absent cache
+    // when later unrelated DDL reaches the same schema_version.
+    let during = 0;
+    observed.exec("BEGIN IMMEDIATE");
+    try {
+      observed.exec("DROP TABLE card_outbox_meta");
+      during = Number(raw.prepare("PRAGMA schema_version").get()!.schema_version);
+      assert.equal(hasCardOutbox(observed), false);
+    } finally {
+      observed.exec("ROLLBACK");
+    }
+    for (let n = Number(raw.prepare("PRAGMA schema_version").get()!.schema_version); n < during; n++)
+      observed.exec(`CREATE TABLE unrelated_drop_${n}(id INTEGER)`);
+    assert.equal(Number(raw.prepare("PRAGMA schema_version").get()!.schema_version), during);
+    assert.equal(hasCardOutbox(observed), true);
+
+    // Partial corruption (missing table) is detected on schema bump.
+    external.exec("DROP TABLE card_outbox_head");
+    assert.throws(() => hasCardOutbox(observed), /tables are missing/);
+
+    // Dropping card_outbox_meta returns cleanly to cached absence.
+    external.exec("DROP TABLE card_outbox_meta");
+    const beforeAbsent = masterCount();
+    for (let i = 0; i < 3; i++) assert.equal(hasCardOutbox(observed), false);
+    assert.equal(masterCount(), beforeAbsent + 1, "post-drop absence is cached after one sqlite_master probe");
+  } finally {
+    external.close();
+    raw.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

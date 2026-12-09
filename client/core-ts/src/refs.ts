@@ -13,6 +13,7 @@ import { encode } from "./ops.ts";
 import { REF_MARK } from "./refLinks.ts";
 import { ofAddress } from "./workspace.ts";
 import { arr as arrU, get as getU } from "./util.ts";
+import { work } from "./work.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -169,6 +170,52 @@ export function opened(data: Data, station: string, key: string): void {
   data.put(TABLE, at, kept.slice(Math.max(kept.length - OPENED_KEPT, 0)));
 }
 
+type RankedRow = { row: J; index: number; rank: number; active: number };
+
+function openedPlaces(opened: readonly (readonly [string, string])[]): Map<string, number> {
+  // Each opened's place, looked up once: a row by its id and by its key, the lower place.
+  const places = new Map<string, number>();
+  opened.forEach(([s, k], at) => {
+    const name = `${s}\u0001${k}`;
+    if (!places.has(name)) places.set(name, at);
+  });
+  return places;
+}
+
+function rankOf(i: J, places: Map<string, number>, fallback: number): number {
+  const s = get(i, "station");
+  let best = fallback;
+  const check = (k: unknown) => {
+    if (typeof k !== "string") return;
+    const at = places.get(`${s}\u0001${k}`);
+    if (at !== undefined && at < best) best = at;
+  };
+  check(get(i, "id"));
+  check(get(i, "session"));
+  for (const a of arr(get(i, "agents"))) check(get(a, "key"));
+  return best;
+}
+
+function activeOf(i: J): number {
+  return typeof get(i, "lastActiveAt") === "number" ? (get(i, "lastActiveAt") as number) : 0;
+}
+
+function compareRanked(aRank: number, aActive: number, aIndex: number, b: RankedRow): number {
+  return aRank - b.rank || b.active - aActive || aIndex - b.index;
+}
+
+function keepTopRanked(bucket: RankedRow[], row: J, rank: number, active: number, index: number, limit: number): void {
+  if (limit <= 0) return;
+  const n = bucket.length;
+  if (n >= limit && compareRanked(rank, active, index, bucket[n - 1]!) >= 0) return;
+  let pos = n;
+  while (pos > 0 && compareRanked(rank, active, index, bucket[pos - 1]!) < 0) pos--;
+  const entry: RankedRow = { row, index, rank, active };
+  if (n < limit) bucket.push(entry);
+  for (let i = bucket.length - 1; i > pos; i--) bucket[i] = bucket[i - 1]!;
+  bucket[pos] = entry;
+}
+
 /// What `query` finds among a `chats` view's rows, on every station of theirs: written on `station`, those of the others
 /// say so (`otherStation`), as an agent reads a chat of any. Those whose title has it first, then those it finds only
 /// in what else they say; each in the order the menu has them: those `opened` (`[station, key]`, the latest first),
@@ -176,31 +223,13 @@ export function opened(data: Data, station: string, key: string): void {
 export function search(chats: J, query: string, station: string | null | undefined, exclude: string | null | undefined, limit: number | null | undefined, opened: readonly (readonly [string, string])[] = []): J {
   const words = terms(query);
   const rows = arr(get(chats, "days")).flatMap((d) => arr(get(d, "items")));
-  // Each opened's place, looked up once: a row by its id and by its key, the lower place.
-  const places = new Map<string, number>();
-  opened.forEach(([s, k], at) => {
-    const name = `${s}\u0001${k}`;
-    if (!places.has(name)) places.set(name, at);
-  });
-  const rank = (i: J): number => {
-    const s = get(i, "station");
-    let best = opened.length;
-    const check = (k: unknown) => {
-      if (typeof k !== "string") return;
-      const at = places.get(`${s}\u0001${k}`);
-      if (at !== undefined && at < best) best = at;
-    };
-    check(get(i, "id"));
-    check(get(i, "session"));
-    for (const a of arr(get(i, "agents"))) check(get(a, "key"));
-    return best;
-  };
+  const places = openedPlaces(opened);
+  const rank = (i: J): number => rankOf(i, places, opened.length);
   const matchesExclude = (i: J): boolean => {
     if (exclude == null) return false;
     if (get(i, "id") === exclude || get(i, "session") === exclude) return true;
     return arr(get(i, "agents")).some((a) => get(a, "key") === exclude);
   };
-  const active = (i: J): number => (typeof get(i, "lastActiveAt") === "number" ? (get(i, "lastActiveAt") as number) : 0);
   // (only what it finds is ranked, cut to `limit` and copied: a letter typed in the `@` menu walked every chat of the
   // workspace's and its others' whole, each copied, 2026-11-17)
   const titledOf = (i: J) => words.length === 0 || hasAll(get(i, "title"), words);
@@ -215,18 +244,21 @@ export function search(chats: J, query: string, station: string | null | undefin
     add(get(i, "stationName"));
     add(get(i, "originText"));
     add(get(get(i, "last"), "preview"));
+    // (its project and tags: a project's or a tag's name finds the chats it has)
+    add(get(i, "project"));
+    for (const tag of arr(get(i, "tags"))) add(tag);
     if (parts.length === 0) return false;
     const combined = parts.join("\n").toLowerCase();
     return words.every((w) => combined.includes(w));
   };
-  const titled: { row: J; index: number; rank: number; active: number }[] = [];
-  const rest: { row: J; index: number; rank: number; active: number }[] = [];
+  const titled: RankedRow[] = [];
+  const rest: RankedRow[] = [];
   rows.forEach((row, index) => {
     if (get(row, "pending") === true || matchesExclude(row)) return;
     const into = titledOf(row) ? titled : restOf(row) ? rest : null;
-    into?.push({ row, index, rank: rank(row), active: active(row) });
+    into?.push({ row, index, rank: rank(row), active: activeOf(row) });
   });
-  const order = (a: { index: number; rank: number; active: number }, b: { index: number; rank: number; active: number }) => a.rank - b.rank || b.active - a.active || a.index - b.index;
+  const order = (a: RankedRow, b: RankedRow) => a.rank - b.rank || b.active - a.active || a.index - b.index;
   titled.sort(order);
   rest.sort(order);
   const found = [...titled, ...rest].slice(0, limit ?? Infinity);
@@ -235,6 +267,52 @@ export function search(chats: J, query: string, station: string | null | undefin
 
 /// At most this many chats of the viewer's other workspaces the `@` menu offers at once.
 export const OUTSIDE_SHOWN = 3;
+
+/// Bounded title-only search of one other workspace's `chats` for `scope`, keeping at most `sharedLimit` rows already
+/// shared with `scope` and `restLimit` unshared rows (in `search`'s order: `opened` latest first, then `lastActiveAt`
+/// descending, then list order). Skips `pending` rows and never ranks, sorts, or copies rows whose title does not hold
+/// every word of `query` (mirrors Pion `listed_search_outside_bounded`).
+export function searchOutside(
+  chats: J,
+  query: string,
+  scope: string,
+  opened: readonly (readonly [string, string])[] | (() => readonly (readonly [string, string])[]) = [],
+  sharedLimit = OUTSIDE_SHOWN,
+  restLimit = OUTSIDE_SHOWN,
+): { shared: J[]; rest: J[] } {
+  const words = terms(query);
+  if (words.length === 0 || (sharedLimit <= 0 && restLimit <= 0)) return { shared: [], rest: [] };
+  let openedRows: readonly (readonly [string, string])[] | null = null;
+  let places: Map<string, number> | null = null;
+  const rank = (i: J): number => {
+    if (openedRows === null) {
+      openedRows = typeof opened === "function" ? opened() : opened;
+      if (openedRows.length > 0) places = openedPlaces(openedRows);
+    }
+    if (places === null) return 0;
+    return rankOf(i, places, openedRows.length);
+  };
+  const shared: RankedRow[] = [];
+  const rest: RankedRow[] = [];
+  let index = 0;
+  for (const d of arr(get(chats, "days"))) {
+    for (const row of arr(get(d, "items"))) {
+      const at = index++;
+      if (get(row, "pending") === true || !hasAll(get(row, "title"), words)) continue;
+      const isShared = arr(get(get(row, "xshare"), "to")).includes(scope);
+      if (isShared) {
+        if (sharedLimit <= 0) continue;
+        work.outsideRanked++;
+        keepTopRanked(shared, row, rank(row), activeOf(row), at, sharedLimit);
+      } else {
+        if (restLimit <= 0) continue;
+        work.outsideRanked++;
+        keepTopRanked(rest, row, rank(row), activeOf(row), at, restLimit);
+      }
+    }
+  }
+  return { shared: shared.map((e) => e.row), rest: rest.map((e) => e.row) };
+}
 
 /// The `@` menu with the viewer's other workspaces' chats (`outside`, each saying whose), as they are offered without
 /// crowding this workspace's: none until something is typed; then only those whose title has it, after this workspace's

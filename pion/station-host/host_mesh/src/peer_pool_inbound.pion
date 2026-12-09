@@ -1,0 +1,154 @@
+import "mesh_door"
+import "station_mesh"
+
+// Inbound QUIC connection management for `PeerPool` (`peer_pool.pion`):
+// keeps one persistent `conn.acceptBi` per inbound connection, never pauses
+// `acceptBi` on capacity limits (excess streams immediately receive structured
+// `"the station is busy; try again shortly"` with `mayHaveRun = false`), and
+// watches `istream.stopped` so abandoned server-side streams release slots immediately.
+
+fn Plane::pool_arm_inbound_accept(self : Plane, ic : InboundConn, now : Int64) -> Unit {
+  let deadline = now + (if ic.outsider { ANSWER_MS } else { INBOUND_IDLE_MS })
+  let q = exchange_for(ic.peer, "", Bytes::new(0), None, None, None, ic.conn, AcceptStream, deadline)
+  q.outsider = ic.outsider
+  self.exchange(q, AcceptStream, mesh_door::direct_conn_accept_bi(ic.conn))
+  ic.accept_call_id = q.call_id
+}
+
+fn Plane::pool_accept_inbound(
+  self : Plane,
+  handle : Int64,
+  peer : String,
+  outsider : Bool,
+  now : Int64,
+) -> Unit {
+  let ic = InboundConn::{
+    conn: handle,
+    peer: peer,
+    outsider: outsider,
+    accept_call_id: 0L,
+    in_flight: 0,
+    idle_since: now,
+  }
+  self.net.pool.inbound.set(handle, ic)
+  self.pool_arm_inbound_accept(ic, now)
+}
+
+fn Plane::pool_accept_stream(self : Plane, q : Exchange, sid : Int64, now : Int64) -> Unit {
+  match self.net.pool.inbound.get(q.connection) {
+    Some(ic) => {
+      ic.accept_call_id = 0L
+      // Never pause `acceptBi`: keep accepting and immediately return a structured `busy` refusal
+      // on excess streams so callers fail fast with `mayHaveRun = false` instead of stalling 30 s.
+      self.pool_arm_inbound_accept(ic, now)
+      if !self.net.below_capacity(ic.peer, None) {
+        if self.net.pool.busy_replies.length() < 64 {
+          let err_bytes = station_mesh::encode_peer_answer_err("the station is busy; try again shortly", true)
+          let cid = self.issue(mesh_door::direct_istream_write(sid, err_bytes))
+          self.net.pool.busy_replies.set(cid, sid)
+        } else {
+          let _ = self.issue(mesh_door::direct_istream_reset(sid, STREAM_STOPPED))
+        }
+        return
+      }
+      ic.in_flight += 1
+    }
+    None => ()
+  }
+  let req = exchange_for(q.peer, "", Bytes::new(0), None, None, None, q.connection, Read, now + ANSWER_MS)
+  req.outsider = q.outsider
+  req.stream = sid
+  self.exchange(req, Read, mesh_door::direct_istream_read(sid))
+}
+
+let DRAIN_FIN_MS : Int64 = 3000L
+let DRAIN_MAX_READS : Int = 8
+
+struct DrainRead {
+  sid : Int64
+  deadline : Int64
+  reads : Int
+}
+
+fn Plane::pool_drain_recv(self : Plane, sid : Int64, now : Int64) -> Unit {
+  if sid < 0L || self.front.is_some() { return }
+  let cid = self.issue(mesh_door::direct_istream_read(sid))
+  self.net.pool.draining_reads.set(cid, DrainRead::{ sid: sid, deadline: now + DRAIN_FIN_MS, reads: 1 })
+}
+
+fn Plane::pool_drain_completed(self : Plane, d : host_shim::ShellDone, now : Int64) -> Bool {
+  let dr = match self.net.pool.draining_reads.get(d.id) { Some(v) => v; None => return false }
+  let _ = self.net.pool.draining_reads.remove(d.id)
+  let eof = d.error == "" && match d.bytes { Some(b) => b.length() == 0; None => true }
+  if eof { return true }
+  if d.error != "" || dr.deadline <= now || dr.reads >= DRAIN_MAX_READS {
+    let _ = self.issue(mesh_door::direct_istream_reset(dr.sid, STREAM_STOPPED))
+    return true
+  }
+  let cid = self.issue(mesh_door::direct_istream_read(dr.sid))
+  self.net.pool.draining_reads.set(cid, DrainRead::{ sid: dr.sid, deadline: dr.deadline, reads: dr.reads + 1 })
+  true
+}
+
+fn Plane::pool_drain_tick(self : Plane, now : Int64) -> Unit {
+  for cid in self.net.pool.draining_reads.keys() {
+    match self.net.pool.draining_reads.get(cid) {
+      Some(dr) if dr.deadline <= now => {
+        let _ = self.net.pool.draining_reads.remove(cid)
+        let _ = self.issue(mesh_door::direct_istream_reset(dr.sid, STREAM_STOPPED))
+      }
+      _ => ()
+    }
+  }
+}
+
+fn Plane::pool_drain_close_all(self : Plane) -> Unit {
+  for cid in self.net.pool.draining_reads.keys() {
+    match self.net.pool.draining_reads.get(cid) {
+      Some(dr) => { let _ = self.issue(mesh_door::direct_istream_reset(dr.sid, STREAM_STOPPED)) }
+      None => ()
+    }
+  }
+  self.net.pool.draining_reads.clear()
+}
+
+fn Plane::pool_release_inbound(self : Plane, q : Exchange, now : Int64) -> Bool {
+  if q.pooled || q.connection < 0L { return false }
+  if self.front.is_none() && q.stream >= 0L && q.frame.head.is_some() && !q.frame.eof {
+    self.pool_drain_recv(q.stream, now)
+    q.stream = -1L
+  }
+  let conn = q.connection
+  match self.net.pool.inbound.get(conn) {
+    Some(ic) => {
+      q.connection = -1L
+      if ic.in_flight > 0 { ic.in_flight -= 1 }
+      if ic.in_flight == 0 { ic.idle_since = now }
+      true
+    }
+    None => false
+  }
+}
+
+fn Plane::pool_inbound_closed(self : Plane, conn : Int64, reason : String) -> Unit {
+  match self.net.pool.inbound.get(conn) {
+    Some(ic) => {
+      let _ = self.net.pool.inbound.remove(conn)
+      if ic.accept_call_id != 0L {
+        let _ = self.net.active.remove(ic.accept_call_id)
+        ic.accept_call_id = 0L
+      }
+    }
+    None => ()
+  }
+  if conn >= 0L {
+    self.release_accepted_conn(conn)
+    let _ = self.issue(mesh_door::direct_conn_close(conn, 0, reason))
+  }
+}
+
+fn Plane::pool_watch_stream_stopped(self : Plane, sid : Int64) -> Unit {
+  if sid < 0L { return }
+  let cid = self.issue(mesh_door::direct_istream_stopped(sid))
+  self.net.pool.stop_watches.set(cid, sid)
+}

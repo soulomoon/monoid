@@ -65,7 +65,7 @@ import { wall } from "./ops/fibers.ts";
 /// given by main.ts).
 /// The station's directories, and what of its launcher the parts ask (ops/launcher.ts): `restartFront` where it keeps a
 /// front it can start anew.
-export class Paths extends Context.Service<Paths, { readonly data: string; readonly app: string; readonly beforeStore?: () => Promise<void>; readonly restartFront?: () => void }>()("stillfail/Paths") {}
+export class Paths extends Context.Service<Paths, { readonly data: string; readonly app: string; readonly beforeStore?: () => Promise<void>; readonly restartFront?: () => void; readonly onHubSleep?: () => void }>()("stillfail/Paths") {}
 
 /// The control plane this station is enrolled in (cloud/plane.ts): cloud.json and its changes, the presence socket,
 /// notices, traces, releases and which credentials it takes. `layer` follows cloud.json's provider (still.fail cloud

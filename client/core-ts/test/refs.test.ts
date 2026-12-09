@@ -4,9 +4,10 @@ import { test } from "node:test";
 import { Effect } from "effect";
 import { Data } from "../src/data.ts";
 import { holdLanguage } from "../src/i18n.ts";
-import { draftAt, expand, KEPT, keep, link, mark, marked, opened, OPENED_KEPT, openedIn, search, title } from "../src/refs.ts";
+import { draftAt, expand, KEPT, keep, link, mark, marked, opened, OPENED_KEPT, openedIn, OUTSIDE_SHOWN, search, searchOutside, title, withOutside } from "../src/refs.ts";
 import { Runner } from "../src/runtime.ts";
 import { FakeHost } from "../src/testing.ts";
+import { work, workSince } from "../src/work.ts";
 
 holdLanguage();
 const data = () => {
@@ -185,4 +186,78 @@ test("expand_and_marked_keep_latest_title_across_legacy_and_many_mark_lookups", 
       "https://x/w/ws/s/st/chats/legacy-only",
     ],
   );
+});
+
+test("searchOutside_skips_non_title_matches_and_keeps_bounded_order_matching_search_and_withOutside", () => {
+  // 3,000 rows matching stationName/project/tags/preview/agentText ("C1") but not title: 0 ranked, 0 opened reads.
+  const nonTitle = {
+    days: [{
+      items: Array.from({ length: 3000 }, (_, i) => ({
+        id: `n${i}`,
+        session: `sn${i}`,
+        title: `对话 ${i}`,
+        station: "wc/c1",
+        stationName: "C1",
+        project: "C1",
+        tags: ["C1"],
+        agents: [{ key: `a${i}`, agentText: "C1" }],
+        last: { preview: "C1 summary" },
+        lastActiveAt: 10_000 - i,
+      })),
+    }],
+  };
+  let openedCalls = 0;
+  const lazyOpened = (): [string, string][] => {
+    openedCalls++;
+    return [["wc/c1", "n0"]];
+  };
+  for (const q of ["", "   ", "C", "C1"]) {
+    const before = { ...work };
+    const found = searchOutside(nonTitle, q, "ws", lazyOpened);
+    assert.deepEqual(found, { shared: [], rest: [] });
+    assert.equal(workSince(before).outsideRanked, 0, `query ${JSON.stringify(q)} must rank 0 non-title rows`);
+  }
+  assert.equal(openedCalls, 0, "openedIn must not be read when no title matches");
+
+  // Mixed title matches: pending skipped, opened latest first, then lastActiveAt desc, then list order; shared & rest
+  // bounded independently and matching search + withOutside identically.
+  const mk = (id: string, ti: string, at: number | undefined, more: Record<string, unknown> = {}) => ({
+    id, session: `s${id}`, title: ti, station: "wc/c1", stationName: "C1", agents: [], last: { preview: "" }, lastActiveAt: at, ...more,
+  });
+  const chats = {
+    days: [
+      {
+        items: [
+          mk("p1", "发布 pending", 9999, { pending: true, xshare: { to: ["ws"], write: false } }),
+          mk("u1", "发布 u1", 100),
+          mk("u2", "发布 u2", 200),
+          mk("u3", "发布 u3", 200),
+          mk("s1", "发布 s1", 50, { xshare: { to: ["ws"], write: false } }),
+          mk("s2", "发布 s2", 300, { xshare: { to: ["ws"], write: false } }),
+          mk("m1", "无关", 5000, { last: { preview: "发布" }, xshare: { to: ["ws"], write: false } }),
+        ],
+      },
+      {
+        items: [
+          mk("u4", "发布 u4", 10),
+          mk("u5", "发布 u5", undefined),
+          mk("s3", "发布 s3", 200, { xshare: { to: ["ws"], write: false } }),
+          mk("s4", "发布 s4", 200, { xshare: { to: ["ws"], write: false } }),
+        ],
+      },
+    ],
+  };
+  const open: [string, string][] = [["wc/c1", "su4"], ["wc/c1", "s1"], ["wc/c1", "s4"]];
+  const expected = withOutside([], search(chats, "发布", null, null, null, open).items, "发布", "ws", undefined).map((i: { id: string }) => i.id);
+  const bounded = searchOutside(chats, "发布", "ws", open, OUTSIDE_SHOWN, OUTSIDE_SHOWN);
+  assert.deepEqual(bounded.shared.map((i: { id: string }) => i.id), ["s1", "s4", "s2"]);
+  assert.deepEqual(bounded.rest.map((i: { id: string }) => i.id), ["u4", "u2", "u3"]);
+  assert.deepEqual([...bounded.shared, ...bounded.rest].slice(0, OUTSIDE_SHOWN).map((i: { id: string }) => i.id), expected);
+
+  // When restLimit is 0, unshared title hits are skipped before ranking.
+  const beforeSharedOnly = { ...work };
+  const sharedOnly = searchOutside(chats, "发布", "ws", open, 2, 0);
+  assert.deepEqual(sharedOnly.shared.map((i: { id: string }) => i.id), ["s1", "s4"]);
+  assert.deepEqual(sharedOnly.rest, []);
+  assert.equal(workSince(beforeSharedOnly).outsideRanked, 4, "only the 4 non-pending shared title rows enter ranking");
 });

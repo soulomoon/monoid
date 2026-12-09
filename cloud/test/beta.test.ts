@@ -284,6 +284,53 @@ test("a station added on the test channel installs its release: on its host, or 
   }
 });
 
+test("a station added by someone who reads English, Japanese or Korean gets an installer that speaks it, quoted for zsh and PowerShell", async () => {
+  const h = await harness();
+  try {
+    const aliceTokens = await h.login("alice");
+    await h.as(aliceTokens, "admin")("POST", `/v1/admin/users/${aliceTokens.subject}/beta`, { on: true });
+    const alice = h.as(aliceTokens);
+    const home = (await (await alice("POST", "/v1/workspaces", { name: "Home" })).json()) as { id: string };
+    type Made = { token: string; install: string; installWindows: string; installDocker: string };
+    const add = async (headers: Record<string, string>, body: Record<string, unknown> = {}) => {
+      const made = await h.fetch(`/v1/workspaces/${home.id}/enrollments`, { method: "POST", headers: { authorization: `Bearer ${aliceTokens.access_token}`, "content-type": "application/json", ...headers }, body: JSON.stringify({ name: "willow", ...body }) });
+      assert.equal(made.status, 200);
+      return (await made.json()) as Made;
+    };
+    const en = await add({ "accept-language": "en-US,en;q=0.9" });
+    assert.equal(en.install, `curl -fsSL '${h.origin}/install.sh?lang=en' | sh -s -- ${en.token}`);
+    assert.equal(en.installWindows, `& ([scriptblock]::Create((irm '${h.origin}/install.ps1?lang=en'))) ${en.token}`);
+    assert.match(en.installDocker, / -e STILLFAIL_LANG=en ghcr\.io\//);
+    // An app that names its language in the body wins over the request's (as adding members does).
+    const ja = await add({ "accept-language": "en" }, { lang: "ja" });
+    assert.equal(ja.install, `curl -fsSL '${h.origin}/install.sh?lang=ja' | sh -s -- ${ja.token}`);
+    const ko = await add({ "x-stillfail-channel": "beta", "accept-language": "ko-KR" });
+    assert.equal(ko.install, `curl -fsSL '${h.betaOrigin}/install.sh?lang=ko' | sh -s -- ${ko.token}`);
+    assert.match(ko.installDocker, /-e STILLFAIL_CHANNEL=beta -e STILLFAIL_LANG=ko /);
+    // Chinese is the installer's own: the command as it always was.
+    const zh = await add({ "accept-language": "zh-CN" });
+    assert.equal(zh.install, `curl -fsSL ${h.origin}/install.sh | sh -s -- ${zh.token}`);
+    assert.ok(!zh.installDocker.includes("STILLFAIL_LANG"));
+    // And what that command fetches speaks it.
+    const script = await (await h.fetch("/install.sh?lang=en")).text();
+    assert.match(script, /Downloading still\.fail station/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("monoid's Docker command keeps its station in a volume of monoid's name, its home and settings inside as before", async () => {
+  const h = await harness({ origin: "https://app.monoid.build" });
+  try {
+    const alice = h.as(await h.login("alice"));
+    const home = (await (await alice("POST", "/v1/workspaces", { name: "Home" })).json()) as { id: string };
+    const made = (await (await alice("POST", `/v1/workspaces/${home.id}/enrollments`, { name: "willow" })).json()) as { token: string; installDocker: string };
+    assert.equal(made.installDocker, `docker run -d --restart unless-stopped -v monoid:/home/stillfail -e STILLFAIL_ORIGIN=https://app.monoid.build ghcr.io/afk-surf/stillfail-station ${made.token}`);
+  } finally {
+    await h.close();
+  }
+});
+
 test("without BETA_ORIGIN there is no test channel", () => {
   assert.equal(betaOrigin({}), null);
   assert.equal(betaOrigin({ BETA_ORIGIN: " " }), null);

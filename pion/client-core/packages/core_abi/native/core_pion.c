@@ -119,6 +119,8 @@ typedef struct core_msg_node {
     size_t len;
     uint8_t *bytes;
     size_t blen;
+    // bytes came beside it, none of them included (`bytes` NULL when none): passed on as bytes, never as none
+    int has_bytes;
 } core_msg_node_t;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -396,7 +398,9 @@ static void *core_worker_main(void *arg) {
             pthread_mutex_unlock(&g_lock);
 
             if (cur_drv.on_send != NULL) {
-                cur_drv.on_send(node->json, node->len, node->bytes, node->blen, cur_drv.user_ctx);
+                static const uint8_t no_bytes = 0;
+                const uint8_t *beside = node->has_bytes ? (node->bytes != NULL ? node->bytes : &no_bytes) : NULL;
+                cur_drv.on_send(node->json, node->len, beside, node->blen, cur_drv.user_ctx);
             } else {
                 static const char no_drv[] = "{\"fatal\":\"core driver not attached\"}";
                 (void)mb_core_emit(no_drv, sizeof(no_drv) - 1, NULL, 0);
@@ -525,6 +529,7 @@ void mb_core_send(const char *json, size_t len, const uint8_t *bytes, size_t ble
     } else {
         node->json = dup_cstr("");
     }
+    node->has_bytes = bytes != NULL;
     if (bytes != NULL && blen > 0) {
         node->bytes = (uint8_t *)malloc(blen);
         if (node->bytes == NULL) {

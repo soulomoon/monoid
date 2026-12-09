@@ -8,7 +8,67 @@ extern "C" fn upkeep_sync(path : Ptr) -> Int
 extern "C" fn upkeep_lock_marker(path : Ptr, marker : Ptr) -> Int
 extern "C" fn upkeep_link(old : Ptr,new : Ptr) -> Int
 extern "C" fn upkeep_file_fingerprint(path : Ptr, buf : Ptr, cap : Int) -> Int
-extern "C" fn rename(old : Ptr,new : Ptr) -> Int
+extern "C" fn upkeep_rename_status(old : Ptr, new : Ptr) -> Int
+
+let WORKSPACE_RENAME_BACKOFF : Array[Int] = [50, 100, 200, 400, 800]
+
+fn rename_retrying_status(
+  from : String,
+  to : String,
+  backoff : Array[Int],
+  do_rename : (String, String) -> Int,
+  do_wait : (Int) -> Bool,
+) -> Int {
+  let mut attempt = 0
+  while true {
+    let rc = do_rename(from, to)
+    if rc == 0 { return 0 }
+    if rc != 1 || attempt >= backoff.length() { return rc }
+    if !do_wait(backoff[attempt]) { return -1 }
+    attempt += 1
+  }
+  -1
+}
+
+fn rename_retrying_with(
+  from : String,
+  to : String,
+  backoff : Array[Int],
+  do_rename : (String, String) -> Int,
+  do_wait : (Int) -> Bool,
+) -> Bool {
+  rename_retrying_status(from, to, backoff, do_rename, do_wait) == 0
+}
+
+fn rename_workspace_retrying_status(w : World, t : host_runtime::CancelToken, from : String, to : String) -> Int {
+  rename_retrying_status(
+    from,
+    to,
+    WORKSPACE_RENAME_BACKOFF,
+    fn(a : String, b : String) -> Int {
+      let rc = upkeep_rename_status(a.as_cstr(), b.as_cstr())
+      let _ = a.length()
+      let _ = b.length()
+      rc
+    },
+    fn(delay_ms : Int) -> Bool {
+      if host_runtime::cancelled(t) { return false }
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, t)
+      match opened {
+        Ok(r) => {
+          let _ = r.wait(w, delay_ms)
+          r.close(w)
+          !host_runtime::cancelled(t)
+        }
+        Err(_) => false
+      }
+    },
+  )
+}
+
+fn rename_workspace_retrying(w : World, t : host_runtime::CancelToken, from : String, to : String) -> Bool {
+  rename_workspace_retrying_status(w, t, from, to) == 0
+}
 
 // Hard link `from` to `to`, failing if `to` already exists (POSIX link / Win32 CreateHardLinkW).
 pub fn hard_link(from : String, to : String) -> Int {
@@ -49,9 +109,44 @@ fn archive_path(given_data : String,given : String) -> String {
   path
 }
 
+fn measure_archive_workspace(t : host_runtime::CancelToken, ws : String, ready : () -> Bool) -> Result[Unit,String] {
+  if !ready() || host_runtime::cancelled(t) { return Err("archive cancelled") }
+  let ask = FootprintAsk::{path:ws,stop_after:2147483648L,max_entries:1000000,max_duration_ms:60000}
+  let measure = footprint::answer_cancel(ask.to_json(),"/",fn() -> Bool { !ready() || host_runtime::cancelled(t) })
+  match base_codec::json_get(measure,"code") { Some(Str("ABORT_ERR")) => return Err("archive cancelled"); _ => () }
+  if !station_common::json_bool_field(measure,"complete").unwrap_or(false) || station_common::json_int64_field(measure,"size").unwrap_or(2147483649L) > 2147483648L { return Err("workspace exceeds the archive budget") }
+  Ok(())
+}
+
 // The session owner holds its archive lease for the entire call. Recheck the
 // lease after slow disk operations. Only canonical station rooms qualify.
 pub fn pack_workspace(w : World,t : host_runtime::CancelToken,data : String,workspace : String,ready : () -> Bool) -> Result[Unit,String] {
+  pack_workspace_body(
+    t,
+    data,
+    workspace,
+    ready,
+    fn(argv : Array[String], timeout_ms : Int) -> Result[String,String] { command(w,t,argv,timeout_ms) },
+    fn(ws : String) -> Result[Unit,String] { check_mounts(w,t,ws) },
+    fn(ws : String) -> Result[String,String] { workspace_manifest(w,t,ws,60000) },
+    fn(trusted : String, ws : String, room : String, temp : String) -> Result[Unit,String] { verify_archive_tree(w,t,trusted,ws,room,temp) },
+    fn(from : String, to : String) -> Int { rename_workspace_retrying_status(w,t,from,to) },
+    fn(root : String, target : String) -> Result[Unit,String] { remove_tree_under_root_cancellable(w,t,root,target,600000) },
+  )
+}
+
+fn pack_workspace_body(
+  t : host_runtime::CancelToken,
+  data : String,
+  workspace : String,
+  ready : () -> Bool,
+  run_cmd : (Array[String], Int) -> Result[String,String],
+  check_mounts_fn : (String) -> Result[Unit,String],
+  manifest_fn : (String) -> Result[String,String],
+  verify_macos_fn : (String, String, String, String) -> Result[Unit,String],
+  rename_fn : (String, String) -> Int,
+  rm_tree_fn : (String, String) -> Result[Unit,String],
+) -> Result[Unit,String] {
   // (its tar, find and zstd are POSIX programs Windows lacks: the workspace stays as it is there, its transcripts packed)
   if station_sys::os_name() == "win32" { return Err("workspace archives are not made on Windows yet") }
   let ws = archive_path(data,workspace)
@@ -61,17 +156,18 @@ pub fn pack_workspace(w : World,t : host_runtime::CancelToken,data : String,work
   let archive = room + "/workspace.tar.zst"
   let retiring = room + "/workspace.retiring"
   if stat(archive).kind != 0 || stat(retiring).kind != 0 { return Err("inspect the existing workspace archive before packing") }
-  let ask = FootprintAsk::{path:ws,stop_after:2147483648L,max_entries:1000000,max_duration_ms:60000}
-  let measure = footprint::answer(ask.to_json(),"/")
-  if !station_common::json_bool_field(measure,"complete").unwrap_or(false) || station_common::json_int64_field(measure,"size").unwrap_or(2147483649L) > 2147483648L { return Err("workspace exceeds the archive budget") }
+  measure_archive_workspace(t,ws,ready)?
   let locks : Array[String] = []
   let temp = room + "/workspace.tar.zst.writing"
   if stat(temp).kind != 0 { return Err("unfinished archive staging file exists") }
-  let result = write_archive(w,t,data,ws,room,temp,archive,retiring,ready,locks)
-  let _ = fs_remove(w,temp)
+  let result = write_archive_body(t,data,ws,room,temp,archive,retiring,ready,locks,run_cmd,check_mounts_fn,manifest_fn,verify_macos_fn,rename_fn,rm_tree_fn)
+  let _ = station_sys::unlink(temp)
   if result.is_err() && stat(archive).kind == 0 {
     for path in locks {
-      if fs_read(w,path).unwrap_or("") == "still.fail archived workspace: " + room + "\n" { let _ = fs_remove(w,path) }
+      match station_sys::read_file_strict(path) {
+        Ok(b) if b.to_string() == "still.fail archived workspace: " + room + "\n" => { let _ = station_sys::unlink(path) }
+        _ => ()
+      }
     }
   }
   result
@@ -92,17 +188,33 @@ fn verify_archive_tree(w : World,t : host_runtime::CancelToken,trusted_root : St
   res
 }
 
-fn write_archive(w : World,t : host_runtime::CancelToken,data : String,ws : String,room : String,temp : String,archive : String,retiring : String,ready : () -> Bool,locks : Array[String]) -> Result[Unit,String] {
+fn write_archive_body(
+  t : host_runtime::CancelToken,
+  data : String,
+  ws : String,
+  room : String,
+  temp : String,
+  archive : String,
+  retiring : String,
+  ready : () -> Bool,
+  locks : Array[String],
+  run_cmd : (Array[String], Int) -> Result[String,String],
+  check_mounts_fn : (String) -> Result[Unit,String],
+  manifest_fn : (String) -> Result[String,String],
+  verify_macos_fn : (String, String, String, String) -> Result[Unit,String],
+  rename_fn : (String, String) -> Int,
+  rm_tree_fn : (String, String) -> Result[Unit,String],
+) -> Result[Unit,String] {
   // Walk links as links, refusing special files and mount crossings. The
   // NUL-delimited manifest also catches entries added while tar was reading.
-  check_mounts(w,t,ws)?
-  let before = workspace_manifest(w,t,ws,60000)?
-  let dots = command(w,t,["find",ws,"-xdev","-type","f","-name",".git","-print0"],60000)?
+  check_mounts_fn(ws)?
+  let before = manifest_fn(ws)?
+  let dots = run_cmd(["find",ws,"-xdev","-type","f","-name",".git","-print0"],60000)?
   let marker = "still.fail archived workspace: " + room + "\n"
   let repos = real(data + "/repos")
   for path in dots.split("\x00") {
     if path == "" { continue }
-    let text = fs_read(w,path)?.trim()
+    let text = match station_sys::read_file_strict(path) { Ok(b) => b.to_string().trim(); Err(_) => return Err("cannot read " + path) }
     if !text.starts_with("gitdir: ") { continue }
     let given = text.slice(8,text.length())
     let base = path.slice(0,path.length()-4)
@@ -113,12 +225,12 @@ fn write_archive(w : World,t : host_runtime::CancelToken,data : String,ws : Stri
     let parts = admin.slice(root.length()+1,admin.length()).split("/")
     let n = parts.length()
     if n < 4 || parts[n-3] != ".git" || parts[n-2] != "worktrees" { continue }
-    let backlink = fs_read(w,admin + "/gitdir")?.trim()
+    let backlink = match station_sys::read_file_strict(admin + "/gitdir") { Ok(b) => b.to_string().trim(); Err(_) => return Err("cannot read " + admin + "/gitdir") }
     if archive_path(data,backlink) != path { return Err("worktree registration does not belong to this checkout") }
     let locked = admin + "/locked"
     let code = upkeep_lock_marker(locked.as_cstr(),marker.as_cstr())
     if code < 0 { return Err("cannot protect archived worktree") }
-    if code == 1 || fs_read(w,locked).unwrap_or("") == marker { locks.push(locked) }
+    if code == 1 || (match station_sys::read_file_strict(locked) { Ok(b) => b.to_string() == marker; Err(_) => false }) { locks.push(locked) }
   }
   let encoded : Array[base_codec::Json] = []
   for path in locks { encoded.push(base_codec::json_str(path)) }
@@ -127,22 +239,40 @@ fn write_archive(w : World,t : host_runtime::CancelToken,data : String,ws : Stri
   let trusted_root = real(data).unwrap_or(data)
   if upkeep_is_macos() == 1 {
     let tar = ["env","-u","TAR_OPTIONS","tar","--zstd","--one-file-system","-C",ws,"-cf",temp,"."]
-    let _ = command(w,t,tar,600000)?
-    let _ = command(w,t,["zstd","-q","-t","--",temp],600000)?
-    verify_archive_tree(w,t,trusted_root,ws,room,temp)?
+    let _ = run_cmd(tar,600000)?
+    let _ = run_cmd(["zstd","-q","-t","--",temp],600000)?
+    verify_macos_fn(trusted_root,ws,room,temp)?
   } else {
     let tar = ["env","-u","TAR_OPTIONS","tar","--zstd","--format=gnu","--one-file-system","-C",ws,"-cf",temp,"."]
-    let _ = command(w,t,tar,600000)?
-    let _ = command(w,t,["zstd","-q","-t","--",temp],600000)?
-    let _ = command(w,t,["env","-u","TAR_OPTIONS","tar","--zstd","-C",ws,"-df",temp],600000)?
+    let _ = run_cmd(tar,600000)?
+    let _ = run_cmd(["zstd","-q","-t","--",temp],600000)?
+    let _ = run_cmd(["env","-u","TAR_OPTIONS","tar","--zstd","-C",ws,"-df",temp],600000)?
   }
-  if before != workspace_manifest(w,t,ws,60000)? || !ready() || host_runtime::cancelled(t) { return Err("workspace changed during archive") }
+  if before != manifest_fn(ws)? || !ready() || host_runtime::cancelled(t) { return Err("workspace changed during archive") }
   if upkeep_sync(temp.as_cstr()) != 0 || upkeep_link(temp.as_cstr(),archive.as_cstr()) != 0 { return Err("cannot publish verified workspace archive") }
   if upkeep_sync(room.as_cstr()) != 0 { return Err("cannot sync workspace archive") }
-  if rename(ws.as_cstr(),retiring.as_cstr()) != 0 { let _ = fs_remove(w,archive); return Err("cannot retire the workspace") }
-  if !fs_mkdir_p(w,ws) { return Err("restore the workspace from workspace.retiring") }
+  let retire_rc = rename_fn(ws, retiring)
+  if retire_rc != 0 {
+    let _ = station_sys::unlink(archive)
+    if host_runtime::cancelled(t) { return Err("archive cancelled") }
+    if retire_rc == 1 { return Err("busy: cannot retire the workspace") }
+    return Err("cannot retire the workspace")
+  }
+  if !station_sys::mkdir_p(ws) { return Err("restore the workspace from workspace.retiring") }
   if upkeep_copy_mode(retiring.as_cstr(),ws.as_cstr()) != 0 { return Err("cannot copy workspace mode") }
   if upkeep_sync(room.as_cstr()) != 0 { return Err("cannot sync the new workspace") }
-  remove_tree_under_root_cancellable(w,t,trusted_root,retiring,600000)?
-  Ok(())
+  match rm_tree_fn(trusted_root,retiring) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      if host_runtime::cancelled(t) { return Err(e) }
+      if stat(retiring).kind != 0 && is_busy_fs_error(e) { return Err("busy: cannot remove workspace.retiring: " + e) }
+      Err(e)
+    }
+  }
+}
+
+fn is_busy_fs_error(e : String) -> Bool {
+  e.contains("EBUSY") || e.contains("EPERM") || e.contains("EACCES") ||
+  e.contains("busy:") || e.contains("Device or resource busy") ||
+  e.contains("Permission denied") || e.contains("Operation not permitted")
 }

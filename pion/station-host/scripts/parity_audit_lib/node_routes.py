@@ -136,10 +136,15 @@ def member_route_objects(repo: Path) -> list[dict[str, Any]]:
                 for path, how in _paths_of_pattern(lit[0], call):
                     routes.append(_route(m.group(1), path, source, line_of(text, m.start()), "member", how))
         # A helper whose pattern is a template of its `path` argument: `route("location", …)` → `/screens/:p/location`.
-        for hm in re.finditer(r"const\s+(\w+)\s*=\s*\(\s*(\w+)\s*:\s*string[^)]*\)\s*=>\s*\(\s*\{", text):
+        for hm in re.finditer(r"const\s+(\w+)\s*=\s*\(\s*(\w+)\s*:\s*string\b", text):
             name, arg = hm.group(1), hm.group(2)
-            body_end = match_close(text, text.find("{", hm.end() - 1), ts=True)
-            body = text[hm.end() - 1:body_end]
+            parameters_end = match_close(text, text.index("(", hm.start()), ts=True)
+            arrow = re.match(r"\s*=>\s*\(\s*\{", text[parameters_end:])
+            if arrow is None:
+                continue
+            body_start = parameters_end + arrow.end() - 1
+            body_end = match_close(text, body_start, ts=True)
+            body = text[body_start:body_end]
             tm = re.search(r"pattern\s*:\s*new\s+RegExp\(\s*`([^`]*)`", body)
             mm = _METHOD_LIT.search(body)
             if not tm or not mm:

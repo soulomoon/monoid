@@ -1,0 +1,214 @@
+// Parity tests for v12 archived-thread zstd restoration and store compatibility on real SQLite:
+// - `station/test/card-outcomes-no-history.test.ts`: compressed v12 `.jsonl.zst` archive restore via
+//   Store::open(..., read_archive=Some(...)) preserving triggers, creating `card_outcomes_incomplete`,
+//   keeping restored old cards out of `card_outcomes`, and aggregating new card outcomes without turns.
+// - `station/test/store-compat.test.ts`: v12 DB + `.jsonl.zst` archive migration via Store::open,
+//   list/answers/stats/turns/messages content parity, `card_outcomes` check, and delivery dedup.
+
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn svc_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("store-v12-compat parity failed: " + msg)
+  }
+}
+
+fn svc_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn svc_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+}
+
+fn svc_temp_dir(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  svc_must(station_sys::mkdir_p(dir), "mkdir_p " + dir)
+  dir
+}
+
+fn svc_rm_tree(dir : String, path : String, archive_file : String) -> Unit {
+  let _ = station_sys::unlink(archive_file)
+  let _ = station_sys::rmdir(dir + "/archive/threads")
+  let _ = station_sys::rmdir(dir + "/archive")
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn svc_v12_base_ddl() -> String {
+  "CREATE TABLE sessions (key TEXT PRIMARY KEY, connect TEXT NOT NULL, scope TEXT NOT NULL, title TEXT, created_by TEXT, runtime TEXT NOT NULL, profile TEXT NOT NULL, profile_pinned INTEGER NOT NULL DEFAULT 0, model TEXT, effort TEXT, runtime_session_id TEXT, workspace TEXT NOT NULL, token TEXT NOT NULL UNIQUE, running INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, archived_at INTEGER, archived_by TEXT, shown_at INTEGER, cwd TEXT);" +
+  "CREATE TABLE threads (id INTEGER PRIMARY KEY AUTOINCREMENT, surface TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, title TEXT, created_by TEXT, created_at INTEGER NOT NULL, archived_at INTEGER, home TEXT, hidden_at INTEGER, hidden_by TEXT, shown_at INTEGER, auto_title TEXT, auto_title_n INTEGER, auto_title_changes INTEGER NOT NULL DEFAULT 0, UNIQUE (surface, channel, thread_ts));" +
+  "CREATE INDEX threads_archived ON threads(archived_at) WHERE archived_at IS NOT NULL;" +
+  "CREATE TABLE items (id INTEGER PRIMARY KEY);" +
+  "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, connect TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (thread, session));" +
+  "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT, attachments TEXT, quotes TEXT, options TEXT, declared TEXT, client TEXT, at INTEGER NOT NULL, PRIMARY KEY (thread, n));" +
+  "CREATE TABLE turns (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'input', started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, declared TEXT, profile TEXT, person TEXT, thread INTEGER);" +
+  "PRAGMA user_version = 12;"
+}
+
+fn svc_make_zst_reader(client : builders_core::ShellClient, archive_dir : String) -> (Int64, (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  fn(tid : Int64, on_line : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+    let fpath = archive_dir + "/threads/" + tid.to_string() + ".jsonl.zst"
+    let zst = match station_sys::read_file_strict(fpath) {
+      Ok(b) => b
+      Err(station_sys::StrictReadErr::NotFound) => return Ok(())
+      Err(station_sys::StrictReadErr::PermissionDenied) => return Err("EACCES: " + fpath)
+      Err(station_sys::StrictReadErr::TooLarge) => return Err("archive too large: " + fpath)
+      Err(station_sys::StrictReadErr::Other) => return Err("archive read failed: " + fpath)
+    }
+    let plain = match client.shell_call_wait("zstd.unpack", base_codec::json_obj([("most", base_codec::json_int(4194304))]), Some(zst)) {
+      Ok((_, Some(b))) => b.to_string()
+      Ok((_, None)) => return Err("zstd.unpack returned empty")
+      Err(e) => return Err(e.message)
+    }
+    for part in plain.split("\n") {
+      on_line(part.to_string())?
+    }
+    Ok(())
+  }
+}
+
+fn svc_make_zst_remover(archive_dir : String) -> (Int64) -> Unit {
+  fn(tid : Int64) -> Unit {
+    let _ = station_sys::unlink(archive_dir + "/threads/" + tid.to_string() + ".jsonl.zst")
+  }
+}
+
+test "parity(card-outcomes-no-history): v12 compressed zstd archive restore preserves triggers, marks incomplete, and aggregates new card outcomes without turns" {
+  let dir = svc_temp_dir("svc-card-outcomes")
+  let path = dir + "/stillfail.db"
+  let arch_dir = dir + "/archive"
+  svc_must(station_sys::mkdir_p(arch_dir + "/threads"), "mkdir archive/threads")
+  let zst_path = arch_dir + "/threads/1.jsonl.zst"
+
+  let _ = host_shim::start(dir, false)
+  let client = builders_core::ShellClient::new()
+
+  // Write a real zstd-compressed v12 archive for thread 1 with an old options card and a person answer
+  let jsonl =
+  "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"target\":null,\"ts\":\"1.1\",\"authorKind\":\"agent\",\"author\":\"s1\",\"text\":\"pick one\",\"attachments\":[],\"quotes\":[],\"declared\":null,\"card\":{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]},\"at\":100}\n" +
+  "{\"thread\":1,\"n\":2,\"kind\":\"message\",\"target\":null,\"ts\":\"1.2\",\"authorKind\":\"person\",\"author\":\"alice@example.com\",\"text\":\"Yes\",\"attachments\":[],\"quotes\":[],\"declared\":null,\"at\":200}\n"
+  let compressed = match client.shell_call_wait("zstd.compress", base_codec::json_obj([]), Some(jsonl.to_bytes())) {
+    Ok((_, Some(b))) => b
+    _ => panic("zstd.compress failed")
+  }
+  svc_must(station_sys::write_file_atomic(zst_path, compressed), "write 1.jsonl.zst")
+
+  // Seed v12 DB with archived thread 1 (no entries in DB yet, archived_at = 300)
+  let old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  svc_exec(
+    old,
+    svc_v12_base_ddl() +
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','ember','thread','claude','cc','/w/s1','s1',1,1);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at,archived_at) VALUES(1,'ember','CHAT','archived-t',1,300);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1);",
+  )
+  old.close()
+
+  // Open via Store::open with real zstd archive reader -> upgrades v12 -> v13
+  let st = match station_store::Store::open(path, read_archive=Some(svc_make_zst_reader(client, arch_dir))) {
+    Ok(s) => s
+    Err(e) => panic("Store::open v12 with archive failed: " + e.message)
+  }
+  svc_must(st.schema_version == 13, "upgraded to v13")
+  svc_must(svc_count(st.db, "SELECT COUNT(*) AS n FROM entries WHERE thread=1", []) == 2, "2 archived entries restored")
+  svc_must(svc_count(st.db, "SELECT COUNT(*) AS n FROM threads WHERE id=1 AND archived_at IS NULL", []) == 1, "archived_at cleared")
+  svc_must(!st.db.has_schema("index", "threads_archived").unwrap_or(true), "threads_archived dropped")
+  svc_must(!st.db.has_schema("table", "items").unwrap_or(true), "items table dropped")
+  svc_must(st.db.has_schema("table", "card_outcomes_incomplete").unwrap_or(false), "card_outcomes_incomplete created")
+  // Restored old card + answer must NOT pollute card_outcomes
+  svc_must(svc_count(st.db, "SELECT COUNT(*) AS n FROM card_outcomes", []) == 0, "restored old card does not populate card_outcomes")
+  // Triggers must still be intact: inserting a NEW card and person answer (with 0 turns rows!) populates card_outcomes
+  svc_must(svc_count(st.db, "SELECT COUNT(*) AS n FROM turns", []) == 0, "no turn history rows")
+  svc_exec(
+    st.db,
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,3,'message','agent','s1','new q','{\"type\":\"options\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}',400);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,4,'message','person','alice@example.com','A',500);",
+  )
+  svc_must(svc_count(st.db, "SELECT COUNT(*) AS n FROM card_outcomes WHERE thread=1 AND n=3 AND answered=1", []) == 1, "new card outcome recorded & answered without turn history")
+
+  st.db.close()
+  svc_rm_tree(dir, path, zst_path)
+}
+
+test "parity(store-compat): v12 DB + zstd archive upgrade preserves messages, turns, reads, and delivery dedup" {
+  let dir = svc_temp_dir("svc-store-compat")
+  let path = dir + "/stillfail.db"
+  let arch_dir = dir + "/archive"
+  svc_must(station_sys::mkdir_p(arch_dir + "/threads"), "mkdir archive/threads")
+  let zst_path = arch_dir + "/threads/2.jsonl.zst"
+
+  let _ = host_shim::start(dir, false)
+  let client = builders_core::ShellClient::new()
+
+  let jsonl =
+  "{\"thread\":2,\"n\":1,\"kind\":\"message\",\"target\":null,\"ts\":\"2.1\",\"authorKind\":\"person\",\"author\":\"bob@example.com\",\"text\":\"archived hello\",\"attachments\":[],\"quotes\":[],\"declared\":null,\"at\":10}\n" +
+  "{\"thread\":2,\"n\":2,\"kind\":\"edit\",\"target\":1,\"ts\":\"2.2\",\"authorKind\":\"person\",\"author\":\"bob@example.com\",\"text\":\"archived edited\",\"attachments\":[],\"quotes\":[],\"declared\":null,\"at\":20}\n" +
+  "{\"thread\":2,\"n\":3,\"kind\":\"message\",\"target\":null,\"ts\":\"2.3\",\"authorKind\":\"station\",\"author\":\"station\",\"text\":\"compacted\",\"attachments\":[],\"quotes\":[],\"declared\":null,\"noticeCode\":{\"key\":\"station.notice.compactFailed\"},\"at\":30}\n"
+  let compressed = match client.shell_call_wait("zstd.compress", base_codec::json_obj([]), Some(jsonl.to_bytes())) {
+    Ok((_, Some(b))) => b
+    _ => panic("zstd.compress failed")
+  }
+  svc_must(station_sys::write_file_atomic(zst_path, compressed), "write 2.jsonl.zst")
+
+  let old = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  svc_exec(
+    old,
+    svc_v12_base_ddl() +
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','ember','thread','claude','cc','/w/s1','s1',1,100);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at,archived_at) VALUES(1,'ember','CHAT','live-t',1,NULL),(2,'ember','CHAT','arch-t',2,50);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1),(2,'s1','ember',2);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,1,'message','person','alice@example.com','live hi',10,'1.1');" +
+    "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('t1','s1','input',10,20,'completed','all_done');",
+  )
+  old.close()
+
+  let st = match station_store::Store::open(path, read_archive=Some(svc_make_zst_reader(client, arch_dir)), remove_archive=Some(svc_make_zst_remover(arch_dir))) {
+    Ok(s) => s
+    Err(e) => panic("Store::open compat failed: " + e.message)
+  }
+  // Verify restored archived thread merged text & noticeCode object parity
+  match st.db.first("SELECT text FROM merged WHERE thread=2 AND n=1", []) {
+    Ok(Some(r)) => svc_must(text_column(r, "text") == "archived edited", "restored archived edit merged: " + text_column(r, "text"))
+    _ => panic("restored merged row missing")
+  }
+  match st.db.first("SELECT json_extract(notice, '$.key') AS k FROM entries WHERE thread=2 AND n=3", []) {
+    Ok(Some(r)) => svc_must(text_column(r, "k") == "station.notice.compactFailed", "noticeCode object preserved: " + text_column(r, "k"))
+    _ => panic("restored noticeCode row missing")
+  }
+  // Verify live thread messages & turns parity
+  let live_msgs = match readops_core::messages_before(st.db, sql_db::int64_to_json(1L), sql_db::int64_to_json(9223372036854775807L), Some(base_codec::json_int(10))) {
+    Ok(v) => base_codec::json_stringify(v)
+    Err(e) => panic("live msgs: " + readops_core::read_error_message(e))
+  }
+  svc_must(live_msgs.contains("live hi"), "live message readable: " + live_msgs)
+  svc_must(svc_count(st.db, "SELECT COUNT(*) AS n FROM turns WHERE id='t1' AND outcome='completed'", []) == 1, "turn preserved")
+  // Verify delivery dedup (INSERT OR IGNORE on deliveries PK (thread, n, session))
+  svc_exec(st.db, "INSERT OR IGNORE INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'s1',30),(1,1,'s1',40);")
+  svc_must(svc_count(st.db, "SELECT COUNT(*) AS n FROM deliveries WHERE thread=1 AND n=1 AND session='s1'", []) == 1, "delivery deduplicated")
+  // Verify answers_since works cleanly on upgraded store
+  svc_must(read_indexes(st.db).is_ok(), "read_indexes on upgraded store")
+  let ans = match readops_chats::answers_since(st.db, base_codec::json_int(0), [sql_db::int64_to_json(1L), sql_db::int64_to_json(2L)]) {
+    Ok(xs) => xs.length()
+    Err(e) => panic("answers_since: " + readops_core::read_error_message(e))
+  }
+  svc_must(ans == 0, "0 answers on upgraded store")
+
+  st.db.close()
+  svc_rm_tree(dir, path, zst_path)
+}

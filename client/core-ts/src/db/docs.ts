@@ -4,7 +4,9 @@ import type { Topic } from "../protocol.ts";
 import { isObject } from "../util.ts";
 import { work } from "../work.ts";
 import { type DbEnv, type Doc, type J, K, frozen, parse } from "./collection.ts";
-import { type SchemaSnapshot, ensureOverviewParts, HOT_PART_COLUMNS, overviewProfilesOf, PART_COLUMNS, partRev, PROFILE_PART_COLUMNS, PROFILE_PART_SET } from "./schema.ts";
+import { type SchemaSnapshot, ensureOverviewParts, ensureSyncTag, HOT_PART_COLUMNS, OVERVIEW_PROFILED, overviewProfilesOf, PART_COLUMNS, partRev, PROFILE_PART_COLUMNS, PROFILE_PART_SET } from "./schema.ts";
+
+export type SyncTagRecord = { etag: string; scope: string };
 
 export class DocsStore {
   readonly #env: DbEnv;
@@ -14,6 +16,8 @@ export class DocsStore {
   #profileParts = false;
   /// Whether `workspace_pref` exists (always true on migrated writable DBs; checked on read-only DBs).
   #workspacePref = true;
+  /// Whether `sync_tag` exists for persisted conditional validators (`overview` / `marks` / `shared`).
+  #syncTag = false;
   /// Which table holds each overview part column this database keeps (`station_part` or `station_part_profiles`).
   readonly #tableOf = new Map<string, "station_part" | "station_part_profiles">();
   /// The profiles read of each station's overview, one by one (overviewProfile): let go of as its profiles change.
@@ -28,6 +32,8 @@ export class DocsStore {
     if (!readOnly) {
       try {
         ensureOverviewParts(sql, snapshot);
+        ensureSyncTag(sql, snapshot);
+        this.#syncTag = true;
         this.#parts = true;
         this.#profileParts = true;
         for (const [column] of HOT_PART_COLUMNS) this.#tableOf.set(column, "station_part");
@@ -42,6 +48,19 @@ export class DocsStore {
     this.#profileParts = snapshot ? snapshot.tables.has("station_part_profiles") : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_part_profiles'").length > 0;
     for (const r of this.#profileParts ? sql.all("PRAGMA table_info(station_part_profiles)") : []) this.#tableOf.set(String(r[1]), "station_part_profiles");
     this.#workspacePref = snapshot ? snapshot.tables.has("workspace_pref") : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_pref'").length > 0;
+    this.#syncTag = snapshot ? snapshot.tables.has("sync_tag") : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_tag'").length > 0;
+  }
+
+  syncTag(station: string, kind: string): SyncTagRecord | null {
+    if (!this.#syncTag) return null;
+    const r = this.#env.sql.all("SELECT etag, scope FROM sync_tag WHERE station = ? AND kind = ?", [station, kind])[0];
+    return typeof r?.[0] === "string" && typeof r?.[1] === "string" ? { etag: r[0], scope: r[1] } : null;
+  }
+
+  #writeOverviewTagInTx(station: string, tag: SyncTagRecord | null | undefined): void {
+    if (!this.#syncTag) return;
+    if (tag === undefined || tag === null) this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = 'overview'", [station]);
+    else this.#env.run("INSERT OR REPLACE INTO sync_tag (station, kind, etag, scope) VALUES (?, 'overview', ?, ?)", [station, tag.etag, tag.scope]);
   }
 
   /// The account's own documents (`me`, `login_sessions`, `admin/<list>`).
@@ -49,8 +68,8 @@ export class DocsStore {
     return this.#doc(K("acct", name), "SELECT json FROM account_doc WHERE name = ?", [name]);
   }
 
-  putAccountDoc(name: string, value: J, confirmed: number | null, topic: Topic | null): void {
-    this.#putDoc(K("acct", name), value, { table: "account_doc", keys: ["name"], of: [name], confirmed }, topic);
+  putAccountDoc(name: string, value: J, confirmed: number | null, topic: Topic | null): boolean {
+    return this.#putDoc(K("acct", name), value, { table: "account_doc", keys: ["name"], of: [name], confirmed }, topic);
   }
 
   dropAccountDoc(name: string, topic: Topic | null): void {
@@ -105,15 +124,29 @@ export class DocsStore {
     return v;
   }
 
-  putStationDoc(station: string, kind: string, value: J, confirmed: number | null, topic: Topic | null, cache = true): void {
+  putStationDoc(station: string, kind: string, value: J, confirmed: number | null, topic: Topic | null, cache = true, tag?: SyncTagRecord | null): void {
     const doc = { table: "station", keys: ["address", "kind"], of: [station, kind], confirmed };
-    this.#putDoc(K("st", station, kind), value, doc, topic, kind === "overview" ? (put) => this.#overviewWritten(station, put) : undefined, cache);
+    const write = () => this.#putDoc(K("st", station, kind), value, doc, topic, kind === "overview" ? (put) => this.#overviewWritten(station, put) : undefined, cache);
+    if (kind === "overview") {
+      this.#env.write(() => {
+        write();
+        this.#writeOverviewTagInTx(station, tag);
+      });
+      return;
+    }
+    write();
   }
 
   dropStationDoc(station: string, kind: string, topic: Topic | null): void {
-    const drop = () => this.#dropDoc(K("st", station, kind), "DELETE FROM station WHERE address = ? AND kind = ?", [station, kind], topic);
-    if (kind === "overview") this.#overviewWritten(station, drop);
-    else drop();
+    const drop = () => {
+      this.#dropDoc(K("st", station, kind), "DELETE FROM station WHERE address = ? AND kind = ?", [station, kind], topic);
+      if (kind === "overview") this.#writeOverviewTagInTx(station, null);
+    };
+    if (kind === "overview") {
+      this.#env.write(() => this.#overviewWritten(station, drop));
+    } else {
+      drop();
+    }
   }
 
   /// What the chat list reads of a station's overview (schema.ts overviewPartOf), undefined while none is held: kept
@@ -147,8 +180,22 @@ export class DocsStore {
   }
 
   /// What the workspace's profiles read of a station's overview (schema.ts overviewProfiledOf), undefined while no
-  /// overview is held: kept beside its part (`station_part.profiled`).
+  /// overview is held: kept beside its part (`station_part_profiles.profiled`). When the full overview is already
+  /// cached in memory, project `OVERVIEW_PROFILED` from it instead of issuing a second SQLite read.
   overviewProfiled(station: string): J {
+    const key = K("profiled", station);
+    if (this.#env.cache.has(key)) return this.#env.cache.get(key) ?? undefined;
+    const full = this.#env.cache.get(K("st", station, "overview"));
+    if (full !== undefined) {
+      let v: J;
+      if (isObject(full)) {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(full)) if ((OVERVIEW_PROFILED as readonly string[]).includes(k)) out[k] = full[k];
+        v = frozen(out);
+      }
+      this.#env.cache.set(key, v ?? null);
+      return v;
+    }
     return this.#overviewColumn(station, "profiled");
   }
 
@@ -352,7 +399,8 @@ export class DocsStore {
   /// beside it: #overviewWritten). Whether it is the same as the one held is SQLite's to say, by a number: no document's
   /// text comes back to be compared. The same: only when it was confirmed changes. Another, or none held: it is put,
   /// kept in the cache as it is, and told.
-  #putDoc(key: string, value: J, doc: Doc, topic: Topic | null, around?: (put: () => void) => void, cache = true): void {
+  #putDoc(key: string, value: J, doc: Doc, topic: Topic | null, around?: (put: () => void) => void, cache = true): boolean {
+    let applied = false;
     this.#env.write(() => {
       const json = JSON.stringify(value);
       const where = doc.keys.map((c) => `${c} = ?`).join(" AND ");
@@ -362,6 +410,7 @@ export class DocsStore {
       if (same?.[0] === 1) {
         if (doc.confirmed !== undefined && doc.confirmed !== null && same[1] !== doc.confirmed) this.#env.run(`UPDATE ${doc.table} SET confirmed = ? WHERE ${where}`, [doc.confirmed, ...doc.of]);
         if (!cache) this.#env.cache.delete(key);
+        applied = true;
         return;
       }
       const columns = [...doc.keys, "json", ...(doc.confirmed === undefined ? [] : ["confirmed"])];
@@ -380,10 +429,12 @@ export class DocsStore {
         if (cache) this.#env.cache.set(key, frozen(JSON.parse(json)));
         else this.#env.cache.delete(key);
         if (topic) this.#env.tell(topic);
+        applied = true;
       };
       if (around === undefined) put();
       else around(put);
     });
+    return applied;
   }
 
   #dropDoc(key: string, del: string, params: SqlValue[], topic: Topic | null): void {

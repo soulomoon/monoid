@@ -11,8 +11,12 @@ import "station_replica"
 pub let DISK_LOW_REFUSAL : String = "disk is low; not accepting copies"
 
 // Whether this station takes copies of others (`config.json` `backup.acceptOthers`, true unless said false).
-fn accepts_others(w : World, data : String) -> Bool {
-  station_replica::read_backup_config(match read_json(w, data + "/config.json") { Ok(j) => j; Err(_) => base_codec::json_null() }).accept_others
+fn accepts_others(data : String) -> Bool {
+  let j = match station_sys::read_file_strict(data + "/config.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(v) => v; Err(_) => base_codec::json_null() }
+    Err(_) => base_codec::json_null()
+  }
+  station_replica::read_backup_config(j).accept_others
 }
 
 // Whether this station's disk is low now (copies.ts `#diskLowPaused`, disk.ts `nextDiskLowPaused`): paused under the low
@@ -32,9 +36,9 @@ fn disk_low_now(data : String, h : CopiesHandle) -> Bool {
 }
 
 // The stations this one took the place of (copies.ts `formerlyOf`).
-fn formerly_of(w : World, data : String) -> Array[String] {
-  match fs_read(w, data + "/replica/formerly.json") {
-    Ok(text) => match base_codec::json_parse(text) {
+fn formerly_of(data : String) -> Array[String] {
+  match station_sys::read_file_strict(data + "/replica/formerly.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
       Ok(j) => { let out : Array[String] = []; for s in json_strings(j) { if station_replica::is_station(s) { out.push(s) } }; out }
       Err(_) => []
     }
@@ -62,25 +66,41 @@ fn replica_refusal(method : String, admitted : String, peer : String, request : 
 }
 
 // One request (peers.ts `serve`); the copies' thread is told of a station that said it is up (`replica.hello`).
-fn serve_replica(w : World, data : String, root : String, req : host_mesh::PeerRequest, h : CopiesHandle) -> Unit {
+fn serve_replica(data : String, root : String, req : host_mesh::PeerRequest, h : CopiesHandle, now_ms : () -> Int64) -> Unit {
   let request = match base_codec::json_parse(req.request) { Ok(v) => v; Err(_) => { req.answer(Err("no such replica request")); return } }
   match replica_refusal(jstr(request, "method"), req.workspace, req.peer, request) { Some(why) => { req.answer(Err(why)); return }; None => () }
   let ws = jstr(request, "workspace")
   let origin = jstr(request, "origin")
   let method = jstr(request, "method")
+  let respond_json_bytes = fn(raw : Bytes) -> Unit {
+    let encs = ("encodings", strs_json(["zstd"]))
+    if jstr(request, "acceptEncoding") == "zstd" {
+      let (body, compressed) = replica_zstd_compress_if_worth(raw)
+      if compressed {
+        answered_bytes(req, [("encoding", base_codec::json_str("zstd")), encs], body)
+        return
+      }
+    }
+    answered_bytes(req, [encs], raw)
+  }
   if method == "replica.hello" {
     let accept = match base_codec::json_get(request, "acceptCopies") { Some(Bool(false)) => false; _ => true }
-    h.heard(req.peer, ws, accept)
+    let peer_zstd = station_common::str_array_contains(json_strings(jget(request, "encodings")), "zstd")
+    h.heard(req.peer, ws, accept, zstd=Some(peer_zstd))
     let formerly : Array[base_codec::Json] = []
-    for s in formerly_of(w, data) { formerly.push(base_codec::json_str(s)) }
-    req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("formerly",base_codec::json_arr(formerly)),("acceptCopies",base_codec::json_bool(accepts_others(w, data) && !disk_low_now(data, h)))]), None)))
+    for s in formerly_of(data) { formerly.push(base_codec::json_str(s)) }
+    req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([
+      ("formerly",base_codec::json_arr(formerly)),
+      ("acceptCopies",base_codec::json_bool(accepts_others(data) && !disk_low_now(data, h))),
+      ("encodings",strs_json(["zstd"])),
+    ]), None)))
     return
   }
-  if method == "replica.list" { answered_bytes(req, [], base_codec::json_stringify(kept_origins(root, ws)).to_bytes()); return }
+  if method == "replica.list" { respond_json_bytes(base_codec::json_stringify(kept_origins(root, ws)).to_bytes()); return }
   match method {
     // (any station of the workspace may ask, as it may for the batches themselves: every member reads every chat)
     "replica.chat" => h.chats.asked(root, ws, origin, req, request)
-    "replica.held" => answered_bytes(req, [], base_codec::json_stringify(held_json(kept_held(root, ws, origin))).to_bytes())
+    "replica.held" => respond_json_bytes(base_codec::json_stringify(held_json(kept_held(root, ws, origin))).to_bytes())
     "replica.get" => {
       let gen = match base_codec::json_get(request, "gen") { Some(Str(g)) => g; _ => "" }
       let name = jstr(request, "name")
@@ -91,16 +111,36 @@ fn serve_replica(w : World, data : String, root : String, req : host_mesh::PeerR
       }
     }
     "replica.put" => {
-      if !accepts_others(w, data) { req.answer(Err("not accepting copies")); return }
+      if !accepts_others(data) { req.answer(Err("not accepting copies")); return }
       if disk_low_now(data, h) { req.answer(Err(DISK_LOW_REFUSAL)); return }
       let bytes = match req.bytes() { Some(b) => b; None => { req.answer(Err("nothing sent")); return } }
+      let enc = jstr(request, "encoding")
       let name = jstr(request, "name")
       let kind = jstr(request, "kind")
-      let done = if kind == "file" { kept_put_file(w, root, ws, origin, name, bytes) } else if kind == "batch" || kind == "head" { kept_put(w, root, ws, origin, jstr(request, "gen"), kind, name, bytes) } else { Err("not a kind of copy") }
+      if enc != "" && !(enc == "zstd" && kind == "head") { req.answer(Err("unsupported replica encoding")); return }
+      let wkey = ws + "\n" + origin
+      kept_write_begin(h.writes, wkey, now_ms())
+      let decoded = if enc == "zstd" {
+        match replica_zstd_decompress_bounded(bytes, PLACE_MOST) {
+          Ok(plain) => Ok(plain)
+          Err(e) => Err("invalid compressed payload: " + e)
+        }
+      } else {
+        Ok(bytes)
+      }
+      let done = match decoded {
+        Ok(payload) => if kind == "file" { kept_put_file(root, ws, origin, name, payload) } else if kind == "batch" || kind == "head" { kept_put(root, ws, origin, jstr(request, "gen"), kind, name, payload) } else { Err("not a kind of copy") }
+        Err(e) => Err(e)
+      }
+      kept_write_end(h.writes, wkey, now_ms())
       match done { Ok(_) => req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok",base_codec::json_bool(true))]), None))); Err(e) => req.answer(Err(e)) }
     }
     "replica.drop" => {
-      match kept_drop(root, ws, origin, jstr(request, "gen"), json_strings(jget(request, "batches")), json_strings(jget(request, "files"))) {
+      let wkey = ws + "\n" + origin
+      kept_write_begin(h.writes, wkey, now_ms())
+      let done = kept_drop(root, ws, origin, jstr(request, "gen"), json_strings(jget(request, "batches")), json_strings(jget(request, "files")))
+      kept_write_end(h.writes, wkey, now_ms())
+      match done {
         Ok(_) => req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok",base_codec::json_bool(true))]), None)))
         Err(e) => req.answer(Err(e))
       }

@@ -1,0 +1,168 @@
+import "base_codec"
+import "host_runtime"
+import "station_common"
+import "station_sys"
+
+struct ChromeTargetWatch {
+  address : String
+  live : AtomicInt
+}
+
+struct ChromePageTarget {
+  id : String
+  opener : String
+  context : String
+  url : String
+  title : String
+}
+
+fn chrome_page_target(info : base_codec::Json) -> Option[ChromePageTarget] {
+  let id = tab_string(info,"targetId")
+  if !valid_chrome_target(id) || tab_string(info,"type") != "page" { return None }
+  Some(ChromePageTarget::{id,opener:tab_string(info,"openerId"),context:tab_string(info,"browserContextId"),url:tab_string(info,"url"),title:tab_string(info,"title")})
+}
+
+enum ChromeTargetNotice {
+  ChromeTargetCreated(ChromePageTarget)
+  ChromeTargetChanged(ChromePageTarget)
+  ChromeTargetDestroyed(String)
+  ChromeTargetCrashed(String, String)
+}
+
+fn ChromeTargetNotice::of(doc : base_codec::Json) -> Option[ChromeTargetNotice] {
+  if tab_string(doc,"sessionId") != "" { return None }
+  let params = base_codec::json_get(doc,"params")?
+  match tab_string(doc,"method") {
+    "Target.targetCreated" => Some(ChromeTargetCreated(chrome_page_target(base_codec::json_get(params,"targetInfo")?)?))
+    "Target.targetInfoChanged" => Some(ChromeTargetChanged(chrome_page_target(base_codec::json_get(params,"targetInfo")?)?))
+    "Target.targetDestroyed" => Some(ChromeTargetDestroyed(station_common::json_str_field(params,"targetId")?))
+    "Target.targetCrashed" => Some(ChromeTargetCrashed(station_common::json_str_field(params,"targetId")?, tab_string(params,"status")))
+    _ => None
+  }
+}
+
+fn BrowserManager::watch_chrome_targets(self : BrowserManager, w : World, children : Scope, box : host_runtime::Mailbox[BrowserCmd]) -> Unit {
+  let process = match self.chrome.running() { Some(process) => process; None => return }
+  if self.chrome.target_watch is Some(watch) && watch.address == process.ws && watch.live.load() == 1 { return }
+  let watch = ChromeTargetWatch::{address:process.ws,live:AtomicInt::new(1)}
+  self.chrome.target_watch = Some(watch)
+  spawn(children,fn() -> Unit {
+    run_chrome_target_watch(w,process.ws,process.stop,box)
+    watch.live.store(0)
+  })
+}
+
+fn run_chrome_target_watch(w : World, address : String, stop : host_runtime::CancelToken, box : host_runtime::Mailbox[BrowserCmd]) -> Unit {
+  let conn = hc_ws_connect(address.as_cstr(),3000)
+  let _ = address.length()
+  if conn == 0L { return }
+  let wake = host_runtime::subscribe(stop)
+  if wake < 0 { hc_ws_close(conn); return }
+  let heard = fn(doc : base_codec::Json) -> Unit {
+    if let Some(event) = ChromeTargetNotice::of(doc) { let _ = box.try_send(ChromeTargets(address,event)) }
+  }
+  let filter = base_codec::json_arr([base_codec::json_obj([input_word("type","page")]),base_codec::json_obj([("exclude",base_codec::json_bool(true))])])
+  if chrome_cdp_exchange(conn,wake,"Target.setDiscoverTargets",base_codec::json_obj([("discover",base_codec::json_bool(true)),("filter",filter)]),heard=heard).is_ok() {
+    while !host_runtime::cancelled(stop) {
+      let (opcode,bytes) = ws_read_once(conn,wake,0)
+      if opcode < 0 || opcode == 8 { break }
+      if opcode == 1 && base_codec::json_parse(bytes.to_string()) is Ok(doc) { heard(doc) }
+    }
+  }
+  host_runtime::unsubscribe(w,stop,wake)
+  hc_ws_close(conn)
+}
+
+fn UserBrowserScreens::at_target(self : UserBrowserScreens, target : String) -> Option[UserBrowserTab] {
+  if target == "" { return None }
+  let rows = self.tabs.lock()
+  let mut found = None
+  for key in rows.keys() {
+    let tab = rows[key]
+    if tab.target == target { found = Some(tab); break }
+  }
+  self.tabs.unlock()
+  found
+}
+
+fn chrome_target_url(raw : String, fallback : String) -> String {
+  if raw == BLANK_PAGE { return raw }
+  match valid_http_url(raw) { Some(url) => url.href(); None => fallback }
+}
+
+fn ChromeHost::child_of(self : ChromeHost, w : World, process : ChromeProcess, opener : String, context : String) -> Bool {
+  if !valid_chrome_target(opener) { return false }
+  let info = chrome_cdp_call(w,process,"Target.getTargetInfo",base_codec::json_obj([input_word("targetId",opener)])).unwrap_or(base_codec::json_null())
+  if let Some(target) = base_codec::json_get(info,"targetInfo") {
+    return tab_string(target,"targetId") == opener && tab_string(target,"type") == "page" && tab_string(target,"browserContextId") == context
+  }
+  false
+}
+
+fn BrowserManager::created_chrome_tab(self : BrowserManager, w : World, process : ChromeProcess, info : ChromePageTarget) -> Unit {
+  let chrome = self.chrome
+  let id = info.id
+  if chrome.known_targets.contains(id) { return }
+  chrome.known_targets.set(id,true)
+  let opener = info.opener
+  if opener == "" || chrome.users.at_target(id).is_some() { return }
+  let context = info.context
+  if let Some(parent) = chrome.users.at_target(opener) {
+    if !chrome.child_of(w,process,opener,context) { return }
+    let tail = match station_sys::random_hex(3) { Ok(hex) => hex; Err(_) => return }
+    chrome.popup_seq += 1
+    let key = "u_p_"+chrome.popup_seq.to_string()+"_"+tail
+    chrome.users.put(UserBrowserTab::{id:key,target:id,title:info.title,url:chrome_target_url(info.url,parent.url),popup:true})
+    self.views.child_opened("browser:"+parent.id,"browser:"+key)
+  } else {
+    for session in chrome.contexts.keys() {
+      if chrome.contexts[session] == context && chrome.child_of(w,process,opener,context) {
+        self.views.child_opened("browser:"+opener,"browser:"+id)
+        break
+      }
+    }
+  }
+}
+
+fn BrowserManager::chrome_target_notice(self : BrowserManager, w : World, address : String, notice : ChromeTargetNotice) -> Unit {
+  let chrome = self.chrome
+  let process = match chrome.process { Some(process) if process.ws == address => process; _ => return }
+  match notice {
+    ChromeTargetCrashed(id, status) => {
+      let _ = status
+      let _ = chrome.known_targets.remove(id)
+      if let Some(tab) = chrome.users.at_target(id) {
+        if tab.popup {
+          chrome.users.tabs.lock().remove(tab.id)
+          chrome.users.tabs.unlock()
+        } else {
+          let _ = chrome.put_user(UserBrowserTab::{..tab,target:""})
+        }
+        let _ = self.views.change_view("browser:"+tab.id,"","end","")
+      } else {
+        let _ = self.views.change_view("browser:"+id,"","end","")
+      }
+    }
+    ChromeTargetDestroyed(id) => {
+      let _ = chrome.known_targets.remove(id)
+      if let Some(tab) = chrome.users.at_target(id) {
+        if tab.popup {
+          chrome.users.tabs.lock().remove(tab.id)
+          chrome.users.tabs.unlock()
+        } else {
+          let _ = chrome.put_user(UserBrowserTab::{..tab,target:""})
+        }
+        let _ = self.views.change_view("browser:"+tab.id,"","end","")
+      }
+    }
+    ChromeTargetCreated(info) | ChromeTargetChanged(info) => {
+      if notice is ChromeTargetCreated(_) { self.created_chrome_tab(w,process,info) }
+      if let Some(tab) = chrome.users.at_target(info.id) {
+        let url = chrome_target_url(info.url,tab.url)
+        let title = info.title
+        if title != tab.title || url != tab.url { let _ = chrome.put_user(UserBrowserTab::{..tab,url,title}) }
+      }
+    }
+  }
+  self.views.changed()
+}

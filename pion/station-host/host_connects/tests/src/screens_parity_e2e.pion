@@ -1,0 +1,342 @@
+import "base_codec"
+import "flate"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "net"
+import "station_sys"
+
+// Live multi-thread E2E parity tests for:
+// - `screens.test.ts` & `screen-pace.test.ts` (in `screens_stream_parity_e2e.pion`)
+// - `self-memory.test.ts`: real `PresenceTools` 63 MiB accepted -> >64 MiB kill (proving OS child exit) + 400 x 4 KiB FIFO
+
+fn spe_write_all(w : World, fd : Int, data : String) -> Result[Unit, String] {
+  let mut off = 0
+  let n = data.length()
+  while off < n {
+    let wrote = tcp_write_nb(w, fd, data, off)
+    if wrote > 0 {
+      off += wrote
+    } else if wrote != net::IO_AGAIN {
+      return Err("socket write failed")
+    }
+  }
+  Ok(())
+}
+
+fn spe_read_all(w : World, fd : Int) -> String {
+  let out = StringBuilder::new()
+  while true {
+    let chunk = StringBuilder::new()
+    let n = tcp_read_nb(w, fd, chunk, 32768)
+    if n > 0 {
+      out.write_string(chunk.to_string())
+    } else {
+      break
+    }
+  }
+  out.to_string()
+}
+
+fn spe_drain_peer_until_done(w : World, peer : Int, done : AtomicInt) -> Unit {
+  let stop = host_runtime::CancelToken::new()
+  let r_res : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let r_opt = match r_res {
+    Ok(r) => {
+      let _ = r.add(w, peer, 0, net::EV_READ)
+      Some(r)
+    }
+    Err(_) => None
+  }
+  let deadline = clock_monotonic_us() + 5000000L
+  while clock_monotonic_us() < deadline {
+    let chunk = StringBuilder::new()
+    let n = tcp_read_nb(w, peer, chunk, 32768)
+    if n > 0 { continue }
+    if n == 0 || done.load() != 0 { break }
+    match r_opt {
+      Some(r) => { let _ = r.wait(w, 10) }
+      None => break
+    }
+  }
+  if let Some(r) = r_opt { r.close(w) }
+}
+
+fn spe_close_pair(w : World, reactor : host_runtime::Reactor[Int], fd : Int, peer : Int) -> Unit {
+  reactor.close(w)
+  tcp_close(w, fd)
+  tcp_close(w, peer)
+}
+
+fn spe_video_payload(stamp : Int64, key : Bool, body_len : Int) -> String {
+  let out = Bytes::new(9 + body_len)
+  out[0] = (if key { 1 } else { 0 }).to_byte()
+  let hi = (stamp >> 32) & 0xffffffffL
+  let lo = stamp & 0xffffffffL
+  out[1] = ((hi >> 24) & 255L).to_int().to_byte()
+  out[2] = ((hi >> 16) & 255L).to_int().to_byte()
+  out[3] = ((hi >> 8) & 255L).to_int().to_byte()
+  out[4] = (hi & 255L).to_int().to_byte()
+  out[5] = ((lo >> 24) & 255L).to_int().to_byte()
+  out[6] = ((lo >> 16) & 255L).to_int().to_byte()
+  out[7] = ((lo >> 8) & 255L).to_int().to_byte()
+  out[8] = (lo & 255L).to_int().to_byte()
+  for i in 0..<body_len { out[9 + i] = ((i & 127) + 1).to_byte() }
+  out.to_string()
+}
+
+fn spe_ack_packet(stamp : Int64) -> String {
+  let out = Bytes::new(12)
+  let hi = (stamp >> 32) & 0xffffffffL
+  let lo = stamp & 0xffffffffL
+  out[0] = ((hi >> 24) & 255L).to_int().to_byte()
+  out[1] = ((hi >> 16) & 255L).to_int().to_byte()
+  out[2] = ((hi >> 8) & 255L).to_int().to_byte()
+  out[3] = (hi & 255L).to_int().to_byte()
+  out[4] = ((lo >> 24) & 255L).to_int().to_byte()
+  out[5] = ((lo >> 16) & 255L).to_int().to_byte()
+  out[6] = ((lo >> 8) & 255L).to_int().to_byte()
+  out[7] = (lo & 255L).to_int().to_byte()
+  host_connects::screen_packet(17, out.to_string())
+}
+
+fn spe_u32(b : Bytes, at : Int) -> Int64 {
+  ((b[at].to_int().to_int64() & 255L) << 24) |
+  ((b[at + 1].to_int().to_int64() & 255L) << 16) |
+  ((b[at + 2].to_int().to_int64() & 255L) << 8) |
+  (b[at + 3].to_int().to_int64() & 255L)
+}
+
+fn spe_j_str(doc : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(doc, key) { Some(Str(s)) => s; _ => "" }
+}
+
+fn spe_j_bool(doc : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(doc, key) { Some(Bool(b)) => b; _ => false }
+}
+
+fn spe_j_int(doc : base_codec::Json, key : String) -> Int {
+  match base_codec::json_get(doc, key) { Some(Num(n, _)) => n.to_int(); _ => 0 }
+}
+
+fn test_presence_tools_stdin_backpressure_and_ordered_400_e2e(w : World, base : String) -> Result[Unit, String] {
+  if station_sys::os_name() == "win32" { return Ok(()) }
+  let mut err_out = ""
+  scope(w, fn(s : Scope) -> Unit {
+    let tools = host_mesh::PresenceTools::new(base, proc_scope=Some(s))
+
+    // Case A: small write succeeds -> 63 x 1 MiB (within 64 MiB threshold) all succeed ->
+    // crossing 64 MiB kills OS child (verified via process.tail exited==true BEFORE stop_all) -> post-exit write rejected.
+    let start_sleep = tools.dispatch_process_op(
+      w,
+      "process.start",
+      base_codec::json_obj([("command", base_codec::json_str("/bin/sleep 30"))]),
+    )
+    let pid_sleep = match start_sleep {
+      Some(doc) if spe_j_bool(doc, "ok") => match base_codec::json_get(doc, "result") { Some(r) => spe_j_str(r, "process_id"); None => "" }
+      _ => ""
+    }
+    if pid_sleep == "" {
+      err_out = "failed to start /bin/sleep"
+      tools.stop_all(w)
+      return
+    }
+    let small_rep = tools.dispatch_process_op(
+      w,
+      "process.write",
+      base_codec::json_obj([("process_id", base_codec::json_str(pid_sleep)), ("data", base_codec::json_str("hello"))]),
+    )
+    let small_ok = match small_rep {
+      Some(doc) if spe_j_bool(doc, "ok") => match base_codec::json_get(doc, "result") { Some(r) => spe_j_int(r, "written") == 5; None => false }
+      _ => false
+    }
+    if !small_ok {
+      err_out = "initial small stdin write failed"
+      tools.stop_all(w)
+      return
+    }
+    let chunk_sb = StringBuilder::new()
+    for _ in 0..<1024 { chunk_sb.write_string("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    let kb64 = chunk_sb.to_string()
+    let mb1_sb = StringBuilder::new()
+    for _ in 0..<16 { mb1_sb.write_string(kb64) }
+    let mb1 = mb1_sb.to_string()
+    let mut accepted_mb = 0
+    let mut overflow_rejected = false
+    for i in 0..<67 {
+      let rep = tools.dispatch_process_op(
+        w,
+        "process.write",
+        base_codec::json_obj([("process_id", base_codec::json_str(pid_sleep)), ("data", base_codec::json_str(mb1))]),
+      )
+      match rep {
+        Some(doc) if spe_j_bool(doc, "ok") => accepted_mb += 1
+        Some(_) => {
+          overflow_rejected = true
+          break
+        }
+        None => {
+          err_out = "unexpected None from process.write at " + i.to_string()
+          tools.stop_all(w)
+          return
+        }
+      }
+    }
+    // At least 63 MiB must be accepted under the 64 MiB STDIN_MOST cap before overflow trips.
+    if accepted_mb < 63 {
+      err_out = "stdin cap tripped too early at " + accepted_mb.to_string() + " MiB (expected >= 63 MiB)"
+      tools.stop_all(w)
+      return
+    }
+    if !overflow_rejected {
+      err_out = "writing >64 MiB to non-reading child stdin was not rejected/killed"
+      tools.stop_all(w)
+      return
+    }
+    // Verify the OS child actually exited BEFORE stop_all is ever called.
+    let mut sleep_exited = false
+    let exit_deadline = clock_monotonic_us() + 5000000L
+    let opened_er : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+    let er : Option[host_runtime::Reactor[Int]] = match opened_er { Ok(r) => Some(r); Err(_) => None }
+    while !sleep_exited && clock_monotonic_us() < exit_deadline {
+      let tail = tools.dispatch_process_op(
+        w,
+        "process.tail",
+        base_codec::json_obj([("process_id", base_codec::json_str(pid_sleep)), ("since", base_codec::json_int(0))]),
+      )
+      if let Some(doc) = tail {
+        if let Some(res) = base_codec::json_get(doc, "result") {
+          sleep_exited = spe_j_bool(res, "exited")
+        }
+      }
+      if !sleep_exited {
+        if let Some(r) = er { let _ = r.wait(w, 15) }
+      }
+    }
+    if let Some(r) = er { r.close(w) }
+    if !sleep_exited {
+      err_out = "overflowing >64 MiB stdin did not kill/exit the OS child process"
+      tools.stop_all(w)
+      return
+    }
+    // Subsequent write after verified OS exit must be rejected.
+    let after_rep = tools.dispatch_process_op(
+      w,
+      "process.write",
+      base_codec::json_obj([("process_id", base_codec::json_str(pid_sleep)), ("data", base_codec::json_str("late"))]),
+    )
+    match after_rep {
+      Some(doc) if !spe_j_bool(doc, "ok") => ()
+      _ => {
+        err_out = "post-exit stdin write was not rejected"
+        tools.stop_all(w)
+        return
+      }
+    }
+
+    // Case B: 400 numbered 4 KiB requests (~1.6 MiB total) written to `/bin/cat` arrive in exact FIFO order 0..399.
+    let start_cat = tools.dispatch_process_op(
+      w,
+      "process.start",
+      base_codec::json_obj([("command", base_codec::json_str("/bin/cat"))]),
+    )
+    let pid_cat = match start_cat {
+      Some(doc) if spe_j_bool(doc, "ok") => match base_codec::json_get(doc, "result") { Some(r) => spe_j_str(r, "process_id"); None => "" }
+      _ => ""
+    }
+    if pid_cat == "" {
+      err_out = "failed to start /bin/cat"
+      tools.stop_all(w)
+      return
+    }
+    let pad_sb = StringBuilder::new()
+    for _ in 0..<64 { pad_sb.write_string("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    let pad4k = pad_sb.to_string()
+    for i in 0..<400 {
+      let line = "req-" + i.to_string() + ":" + pad4k + "\n"
+      let rep = tools.dispatch_process_op(
+        w,
+        "process.write",
+        base_codec::json_obj([
+          ("process_id", base_codec::json_str(pid_cat)),
+          ("data", base_codec::json_str(line)),
+          ("eof", base_codec::json_bool(i == 399)),
+        ]),
+      )
+      match rep {
+        Some(doc) if spe_j_bool(doc, "ok") => ()
+        _ => {
+          err_out = "cat write failed at " + i.to_string()
+          tools.stop_all(w)
+          return
+        }
+      }
+    }
+    let collected = StringBuilder::new()
+    let mut since = 0
+    let mut exited = false
+    let deadline = clock_monotonic_us() + 10000000L
+    let opened_wr : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+    let wait_r : Option[host_runtime::Reactor[Int]] = match opened_wr { Ok(r) => Some(r); Err(_) => None }
+    while !exited && clock_monotonic_us() < deadline {
+      let tail = tools.dispatch_process_op(
+        w,
+        "process.tail",
+        base_codec::json_obj([("process_id", base_codec::json_str(pid_cat)), ("since", base_codec::json_int(since))]),
+      )
+      match tail {
+        Some(doc) if spe_j_bool(doc, "ok") => {
+          if let Some(res) = base_codec::json_get(doc, "result") {
+            let b64 = spe_j_str(res, "data_base64")
+            if b64 != "" {
+              if let Some(b) = base_codec::base64_decode(b64) { collected.write_string(b.to_string()) }
+            }
+            since = spe_j_int(res, "next")
+            exited = spe_j_bool(res, "exited")
+          }
+        }
+        _ => break
+      }
+      if !exited {
+        if let Some(r) = wait_r { let _ = r.wait(w, 10) }
+      }
+    }
+    if let Some(r) = wait_r { r.close(w) }
+    tools.stop_all(w)
+    if !exited {
+      err_out = "cat child did not exit after EOF"
+      return
+    }
+    let lines = collected.to_string().trim().split("\n")
+    if lines.length() != 400 {
+      err_out = "expected 400 ordered cat lines, got " + lines.length().to_string()
+      return
+    }
+    for i in 0..<400 {
+      let prefix = "req-" + i.to_string() + ":"
+      if !lines[i].starts_with(prefix) || lines[i].length() != prefix.length() + pad4k.length() {
+        err_out = "out-of-order or truncated cat line at " + i.to_string()
+        return
+      }
+    }
+  })
+  if err_out != "" { return Err(err_out) }
+  Ok(())
+}
+
+fn test_screens_parity_live_e2e(w : World, base : String) -> Result[Unit, String] {
+  test_screen_stream_eof_coalesce_prefetch_e2e(w)?
+  test_screen_stream_boundary_eof_and_backpressure_e2e(w)?
+  test_screen_stream_stall_pacing_e2e(w)?
+  test_presence_tools_stdin_backpressure_and_ordered_400_e2e(w, base)?
+  let sep = if station_sys::os_name() == "win32" { "\\" } else { "/" }
+  let home = base + sep + "reveal-home"
+  let dl = home + sep + "Downloads"
+  if !station_sys::mkdir_p(dl) { return Err("mkdir reveal Downloads failed") }
+  if host_connects::screen_drop_folder(home) != dl { return Err("screen_drop_folder did not pick Downloads") }
+  let ok_file = dl + sep + "shot.png"
+  if !station_sys::write_file_atomic(ok_file, "png".to_bytes()) { return Err("write shot.png failed") }
+  if host_connects::screen_reveal_allowed(dl, ok_file).is_none() { return Err("reveal_allowed rejected valid file") }
+  if host_connects::screen_reveal_allowed(dl, base).is_some() { return Err("reveal_allowed accepted outside path") }
+  Ok(())
+}

@@ -2,6 +2,7 @@
 // every station at once (`fanout.ask`), a put answered (`state.put.ok`), and a serverless station let sleep only
 // once the hub says so (`sleep.req`: refused, then let), stopping as at any stop and never dialing the hub again.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { createRequire } from "node:module";
@@ -10,7 +11,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { WebSocket } from "ws";
-import { closers, given, launch, setupRetireHarness, skip, stationDir } from "./fault-replica-retire-harness.ts";
+import { binary, children, closers, fresh, given, launch, runner, setupRetireHarness, skip, stationDir } from "./fault-replica-retire-harness.ts";
 import { makeGrantKeysAndSigner } from "./member-door.ts";
 
 const { WebSocketServer } = createRequire(new URL("../../../../station/package.json", import.meta.url))("ws") as typeof import("ws");
@@ -122,7 +123,7 @@ test("station_list and search ask every station through the hub at once; a sleep
   await running.stop();
 });
 
-test("a serverless station asks to sleep once idle, stays awake when refused, and stops once let", { skip, timeout: 60_000 }, async () => {
+test("a standalone serverless station stays awake when refused and exits 42 once allowed to sleep", { skip, timeout: 60_000 }, async () => {
   const { grantKeys } = makeGrantKeysAndSigner();
   const station = stationDir({ language: "en" });
   const hub = await hubOf(() => ({
@@ -142,15 +143,29 @@ test("a serverless station asks to sleep once idle, stays awake when refused, an
     grant_keys: grantKeys, revocations: [], relay_url: "", relay_urls: [], peers: [{ id: station.id, name: "test" }],
   }));
   writeFileSync(join(station.data, "config.json"), JSON.stringify({ language: "en", hub: { url: hub.url, token: "t", mode: "serverless" } }));
-  const running = await launch(station.data, station.app, { PATH: process.env.PATH!, STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0", STILLFAIL_TEST_HUB_IDLE_MS: "200" });
-  const detail = () => `controls=${JSON.stringify(hub.controls.map((c) => c.type))} ${running.err()}`;
+  const wakeFile = join(station.data, "test-wake-handle");
+  writeFileSync(wakeFile, "v1.test.1.signature\n", { mode: 0o400 });
+  const child = spawn(binary!, ["run", "--app", station.app, "--data", station.data], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      PATH: process.env.PATH!, HOME: fresh("home"), STILLFAIL_RUNNER: runner,
+      STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0",
+      STILLFAIL_TEST_HUB_IDLE_MS: "200", STILLFAIL_HUB_WAKE_HANDLE_FILE: wakeFile,
+    },
+  });
+  children.push(child);
+  let output = "";
+  child.stdout!.on("data", (data) => { output += data; });
+  child.stderr!.on("data", (data) => { output += data; });
+  const detail = () => `controls=${JSON.stringify(hub.controls.map((c) => c.type))} ${output.slice(-3000)}`;
   const hello = await given("hub hello", () => hub.controls.find((f) => f.type === "hello"), detail);
   assert.equal(hello.mode, "serverless");
+  assert.deepEqual(hello.wake, { handle: "v1.test.1.signature" });
   const first = await given("first sleep.req", () => hub.controls.find((f) => f.type === "sleep.req"), detail);
   assert.equal(first.epoch, hello.epoch);
   assert.equal(first.reason, "idle");
   await given("asked again after being kept awake", () => hub.controls.filter((f) => f.type === "sleep.req").length >= 2, detail);
-  await given("the station stopped once let sleep", () => !running.alive(), detail);
-  assert.equal(running.child.exitCode, 0, detail());
+  await given("the station stopped once let sleep", () => child.exitCode !== null || child.signalCode !== null, detail);
+  assert.equal(child.exitCode, 42, detail());
   assert.equal(hub.dials(), 1, "never dialed the hub again: " + detail());
 });

@@ -74,6 +74,7 @@ typedef struct test_state {
     int stopped_count;
     int received_count;
     int binary_count;
+    int empty_bytes_count;
     int fatal_count;
     int reentrant_sent;
     int target_count;
@@ -170,6 +171,9 @@ static void on_host_message(const char *json, size_t len, const uint8_t *bytes, 
     st->received_count += 1;
     if (bytes != NULL && blen == 4 && memcmp(bytes, "BIN!", 4) == 0) {
         st->binary_count += 1;
+    }
+    if (bytes != NULL && blen == 0) {
+        st->empty_bytes_count += 1;
     }
     if (!st->reentrant_sent) {
         st->reentrant_sent = 1;
@@ -1047,6 +1051,25 @@ int main(void) {
     assert(g_st.started_count == 1);
     assert(g_st.received_count == 201);
     assert(g_st.binary_count == 100);
+    assert(g_st.empty_bytes_count == 0);
+
+    // 1b. Bytes beside a message, none of them (an empty file's `composer.add`), reach the core as bytes, not as
+    //     none; a message with no bytes stays one with none.
+    {
+        static const char empty_file[] = "{\"id\":4000,\"call\":\"composer.add\"}";
+        static const uint8_t none = 0;
+        pthread_mutex_lock(&g_st.mu);
+        g_st.target_count = g_st.received_count + 2;
+        pthread_mutex_unlock(&g_st.mu);
+        mb_core_send(empty_file, sizeof(empty_file) - 1, &none, 0);
+        mb_core_send(empty_file, sizeof(empty_file) - 1, NULL, 0);
+        pthread_mutex_lock(&g_st.mu);
+        while (g_st.received_count < g_st.target_count) {
+            pthread_cond_wait(&g_st.cv, &g_st.mu);
+        }
+        pthread_mutex_unlock(&g_st.mu);
+        assert(g_st.empty_bytes_count == 1);
+    }
 
     // 2. screen_ack, screen_ack_wait (fallback + dedicated hook), screen_input, route_media
     assert(mb_core_screen_ack(42.0, 9001.0) == 1);

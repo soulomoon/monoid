@@ -1,0 +1,529 @@
+import "base_codec"
+import "host_native"
+import "host_runtime"
+import "http"
+import "js_json"
+import "station_sys"
+
+// Feishu OpenAPI calls for the `feishu_api` agent tool (`station/src/feishu/tool.ts`, `web.ts`):
+// - Caches tenant_access_token per (base, app_id, app_secret) and retries once on 99991663 / 99991661.
+// - Retries HTTP 429 and Feishu rate-limit codes (99991400, 11232, 230020) up to 4 times using
+//   `x-ogw-ratelimit-reset` / `retry-after` (default 1 s, capped at 30 s).
+// - Saves non-JSON responses (images, PDFs, HTML, binaries) losslessly into `<workspace>/uploads/`
+//   using `O_CREAT|O_EXCL` (`create_excl_open_under_nofollow`) with sanitized `Content-Disposition`
+//   names, returning `{"path", "content_type", "size"}`.
+
+let FEISHU_API_RETRIES : Int = 4
+let FEISHU_API_MAX_JSON_CHARS : Int = 60000
+
+struct FeishuTokenEntry {
+  token : String
+  until_ms : Int64
+}
+
+let FEISHU_API_TOKENS : Mutex[Map[String, FeishuTokenEntry]] = Mutex::new(Map::new())
+let FEISHU_UPLOAD_SEQ : AtomicInt = AtomicInt::new(0)
+
+fn feishu_token_cache_key(base : String, app_id : String, app_secret : String) -> String {
+  base + "\u{0}" + app_id + "\u{0}" + app_secret
+}
+
+fn feishu_cached_token(base : String, app_id : String, app_secret : String, now_ms : Int64) -> Result[String, String] {
+  let k = feishu_token_cache_key(base, app_id, app_secret)
+  let m = FEISHU_API_TOKENS.lock()
+  let hit = match m.get(k) {
+    Some(e) if now_ms < e.until_ms => Some(e.token)
+    _ => None
+  }
+  FEISHU_API_TOKENS.unlock()
+  match hit {
+    Some(tok) => return Ok(tok)
+    None => ()
+  }
+  let payload = base_codec::json_stringify(base_codec::json_obj([
+    ("app_id", base_codec::json_str(app_id)),
+    ("app_secret", base_codec::json_str(app_secret)),
+  ]))
+  let (st, raw, _) = match http_request(
+    "POST",
+    base + "/open-apis/auth/v3/tenant_access_token/internal",
+    [("Content-Type", "application/json; charset=utf-8")],
+    payload,
+    15000,
+  ) {
+    Ok(r) => r
+    Err(_) => return Err("Feishu auth request failed")
+  }
+  if st < 200 || st >= 300 {
+    return Err("Feishu auth returned HTTP " + st.to_string())
+  }
+  let parsed = match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(_) => return Err("invalid Feishu auth response")
+  }
+  let code = match base_codec::json_get(parsed, "code") {
+    Some(Num(n, _)) => n.to_int()
+    _ => -1
+  }
+  if code != 0 {
+    return Err("feishu POST /open-apis/auth/v3/tenant_access_token/internal: " + code.to_string() + " " + j_str(parsed, "msg"))
+  }
+  let tok = j_str(parsed, "tenant_access_token")
+  if tok == "" { return Err("feishu gave no tenant_access_token") }
+  let expire = match base_codec::json_get(parsed, "expire") {
+    Some(Num(n, _)) => n.to_int()
+    _ => 7200
+  }
+  let ttl_sec = if expire - 600 > 60 { expire - 600 } else { 60 }
+  let until_ms = now_ms + ttl_sec.to_int64() * 1000L
+  let m2 = FEISHU_API_TOKENS.lock()
+  m2.set(k, FeishuTokenEntry::{ token: tok, until_ms: until_ms })
+  FEISHU_API_TOKENS.unlock()
+  Ok(tok)
+}
+
+fn feishu_clear_cached_token(base : String, app_id : String, app_secret : String) -> Unit {
+  let k = feishu_token_cache_key(base, app_id, app_secret)
+  let m = FEISHU_API_TOKENS.lock()
+  let _ = m.remove(k)
+  FEISHU_API_TOKENS.unlock()
+}
+
+fn http_request_raw_bytes_head(
+  method : String,
+  url : String,
+  headers : Array[(String, String)],
+  body : String,
+  timeout_ms : Int,
+) -> Result[(Int, Bytes, String), String] {
+  let sb = StringBuilder()
+  for h in headers {
+    if h.0.contains("\r") || h.0.contains("\n") || h.1.contains("\r") || h.1.contains("\n") {
+      return Err("invalid HTTP header")
+    }
+    sb.write_string(h.0 + ": " + h.1 + "\n")
+  }
+  let st_ptr = ptr_alloc(4L)
+  let len_ptr = ptr_alloc(4L)
+  let head_ptr = ptr_alloc(16384L)
+  ptr_write_i32(st_ptr, 0L, 0)
+  ptr_write_i32(len_ptr, 0L, 0)
+  ptr_write_u8(head_ptr, 0L, 0)
+  let hdrs_str = sb.to_string()
+  let body_len = body.to_bytes().length()
+  let raw = hc_http_request_head(
+    method.as_cstr(),
+    url.as_cstr(),
+    hdrs_str.as_cstr(),
+    body.as_cstr(),
+    body_len,
+    timeout_ms,
+    -1,
+    st_ptr,
+    len_ptr,
+    head_ptr,
+    16384,
+  )
+  let status = ptr_read_i32(st_ptr, 0L)
+  let rlen = ptr_read_i32(len_ptr, 0L)
+  let head = cstr_to_string(head_ptr)
+  ptr_free(st_ptr)
+  ptr_free(len_ptr)
+  ptr_free(head_ptr)
+  if ptr_is_null(raw) { return Err("HTTP request failed") }
+  let out = if rlen > 0 { bytes_from_ptr(raw, rlen) } else { Bytes::new(0) }
+  ptr_free(raw)
+  Ok((status, out, head))
+}
+
+fn feishu_is_json_content_type(ct_raw : String) -> Bool {
+  let semi = ct_raw.index_of(";")
+  let base_ct = http::ascii_lower((if semi >= 0 { ct_raw.slice(0, semi) } else { ct_raw }).trim())
+  if base_ct == "application/json" { return true }
+  let slash = base_ct.index_of("/")
+  slash > 0 && base_ct.ends_with("+json") && !base_ct.contains(" ") && !base_ct.contains("\t")
+}
+
+fn feishu_is_rate_limit_code(code : Int) -> Bool {
+  code == 99991400 || code == 11232 || code == 230020
+}
+
+fn feishu_is_expired_token_code(code : Int) -> Bool {
+  code == 99991663 || code == 99991661
+}
+
+fn feishu_parse_positive_int(s : String) -> Int {
+  let t = s.trim()
+  if t == "" { return -1 }
+  let b = t.to_bytes()
+  let mut v = 0
+  let mut any = false
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c >= 48 && c <= 57 {
+      any = true
+      v = v * 10 + (c - 48)
+      if v > 1000000 { return 1000000 }
+    } else if c == 46 {
+      break
+    } else {
+      return -1
+    }
+  }
+  if any && v > 0 { v } else { -1 }
+}
+
+fn feishu_retry_delay_ms(head : String) -> Int64 {
+  let raw = {
+    let r1 = http_header_value(head, "x-ogw-ratelimit-reset")
+    if r1 != "" { r1 } else { http_header_value(head, "retry-after") }
+  }
+  let secs = feishu_parse_positive_int(raw)
+  let clamped = if secs <= 0 { 1 } else if secs > 30 { 30 } else { secs }
+  clamped.to_int64() * 1000L
+}
+
+fn feishu_hex_nibble(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else { -1 }
+}
+
+fn feishu_percent_decode(s : String) -> Option[String] {
+  let b = s.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c == 37 {
+      if i + 2 >= b.length() { return None }
+      let hi = feishu_hex_nibble(b[i + 1].to_int() & 0xFF)
+      let lo = feishu_hex_nibble(b[i + 2].to_int() & 0xFF)
+      if hi < 0 || lo < 0 { return None }
+      out.push(((hi << 4) | lo).to_byte())
+      i = i + 3
+    } else {
+      out.push(b[i])
+      i = i + 1
+    }
+  }
+  let res = Bytes::new(out.length())
+  for k in 0..<out.length() { res[k] = out[k] }
+  Some(res.to_string())
+}
+
+fn feishu_extract_disposition_filename(disposition : String) -> String {
+  let mut encoded_name = ""
+  let mut plain_name = ""
+  for part_raw in disposition.split(";") {
+    let part = part_raw.trim()
+    let eq = part.index_of("=")
+    if eq <= 0 { continue }
+    let key = http::ascii_lower(part.slice(0, eq).trim())
+    let raw_v = part.slice(eq + 1, part.length()).trim()
+    if key == "filename*" {
+      let low_v = http::ascii_lower(raw_v)
+      if low_v.starts_with("utf-8''") {
+        let enc = raw_v.slice(7, raw_v.length()).trim()
+        match feishu_percent_decode(enc) {
+          Some(dec) => encoded_name = dec
+          None => ()
+        }
+      }
+    } else if key == "filename" {
+      if raw_v.length() >= 2 && raw_v.starts_with("\"") && raw_v.ends_with("\"") {
+        let inner = raw_v.slice(1, raw_v.length() - 1)
+        let sb = StringBuilder()
+        let mut i = 0
+        while i < inner.length() {
+          if inner.code_unit_at(i) == 92 && i + 1 < inner.length() {
+            sb.write_string(inner.slice(i + 1, i + 2))
+            i = i + 2
+          } else {
+            sb.write_string(inner.slice(i, i + 1))
+            i = i + 1
+          }
+        }
+        plain_name = sb.to_string().trim()
+      } else {
+        plain_name = raw_v.trim()
+      }
+    }
+  }
+  if encoded_name != "" { encoded_name } else { plain_name }
+}
+
+fn feishu_ext_for_mime(ct_raw : String) -> String {
+  let semi = ct_raw.index_of(";")
+  let mime = http::ascii_lower((if semi >= 0 { ct_raw.slice(0, semi) } else { ct_raw }).trim())
+  match mime {
+    "image/jpeg" => ".jpg"
+    "image/png" => ".png"
+    "image/gif" => ".gif"
+    "image/webp" => ".webp"
+    "image/svg+xml" => ".svg"
+    "application/pdf" => ".pdf"
+    "text/html" => ".html"
+    "text/plain" => ".txt"
+    "text/csv" => ".csv"
+    "application/zip" => ".zip"
+    _ => ""
+  }
+}
+
+fn feishu_sanitize_download_name(disposition : String, content_type : String) -> String {
+  let raw = feishu_extract_disposition_filename(disposition)
+  let sb = StringBuilder()
+  let pts = js_json::points(raw)
+  for p in pts {
+    let c = if p.length() == 1 { p.code_unit_at(0) } else { 0x100 }
+    let bad = c == 92 || c == 47 || (c >= 0 && c <= 31) || c == 127 ||
+    c == 60 || c == 62 || c == 58 || c == 34 || c == 124 || c == 63 || c == 42
+    if bad { sb.write_string("_") } else { sb.write_string(p) }
+  }
+  let mut cleaned = sb.to_string()
+  while cleaned.length() > 0 {
+    let last = cleaned.code_unit_at(cleaned.length() - 1)
+    if last == 46 || last == 32 {
+      cleaned = cleaned.slice(0, cleaned.length() - 1)
+    } else {
+      break
+    }
+  }
+  cleaned = cleaned.trim()
+  // Find extension (last '.' with index > 0 and not trailing)
+  let mut dot = -1
+  for i in 0..<cleaned.length() {
+    if cleaned.code_unit_at(i) == 46 { dot = i }
+  }
+  let (raw_stem, raw_ext) = if dot > 0 {
+    (cleaned.slice(0, dot), cleaned.slice(dot, cleaned.length()))
+  } else {
+    (cleaned, "")
+  }
+  let ext = if raw_ext != "" {
+    let epts = js_json::points(raw_ext)
+    let esb = StringBuilder()
+    let emax = if epts.length() < 16 { epts.length() } else { 16 }
+    for i in 0..<emax { esb.write_string(epts[i]) }
+    esb.to_string()
+  } else {
+    feishu_ext_for_mime(content_type)
+  }
+  let stem_src = if raw_stem != "" { raw_stem } else { "file" }
+  let spts = js_json::points(stem_src)
+  let ssb = StringBuilder()
+  let smax = if spts.length() < 32 { spts.length() } else { 32 }
+  for i in 0..<smax { ssb.write_string(spts[i]) }
+  ssb.to_string() + ext
+}
+
+fn feishu_save_upload_bytes(workspace_dir : String, filename : String, bytes : Bytes) -> Result[String, String] {
+  if workspace_dir == "" { return Err("session has no workspace directory") }
+  let uploads_dir = workspace_dir + "/uploads"
+  let _ = station_sys::mkdir_mode(uploads_dir, 493)
+  let now = clock_now_ms_raw()
+  let mut attempt = 0
+  while attempt < 1000 {
+    let seq = FEISHU_UPLOAD_SEQ.fetch_add(1)
+    let rel = now.to_string() + "-" + seq.to_string() + "-" + filename
+    match station_sys::create_excl_open_under_nofollow(uploads_dir, rel, mode=384) {
+      Ok(h) => {
+        let wres = station_sys::file_pwrite(h, 0L, bytes)
+        let _ = station_sys::file_rw_close(h)
+        match wres {
+          Ok(_) => return Ok(uploads_dir + "/" + rel)
+          Err(code) => {
+            let _ = station_sys::unlink(uploads_dir + "/" + rel)
+            return Err("feishu_api upload write failed (" + code.to_string() + ")")
+          }
+        }
+      }
+      Err(-7) => { attempt = attempt + 1 }
+      Err(code) => return Err("feishu_api upload create failed (" + code.to_string() + ")")
+    }
+  }
+  Err("feishu_api could not allocate unique upload file")
+}
+
+fn clock_now_ms_raw() -> Int64 {
+  clock_monotonic_us() / 1000L
+}
+
+fn feishu_cut_json_chars(text : String) -> String {
+  let pts = js_json::points(text)
+  if pts.length() <= FEISHU_API_MAX_JSON_CHARS { return text }
+  let sb = StringBuilder()
+  for i in 0..<FEISHU_API_MAX_JSON_CHARS { sb.write_string(pts[i]) }
+  sb.write_string("… (cut at 60000 characters; ask for less, e.g. a smaller page_size)")
+  sb.to_string()
+}
+
+enum FeishuRawOutcome {
+  JsonBody(String)
+  FileBody(Bytes, String, String)
+  TokenExpired(String)
+  Failed(String)
+}
+
+fn feishu_api_raw_attempt(
+  base : String,
+  http_method : String,
+  raw_path : String,
+  params : base_codec::Json,
+  token : String,
+  sleep_fn : (Int64) -> Unit,
+) -> FeishuRawOutcome {
+  let body = if http_method == "GET" || http_method == "DELETE" { "" } else { base_codec::json_stringify(params) }
+  let url = if http_method == "GET" {
+    let qs = form_encode_json(params)
+    if qs != "" {
+      base + raw_path + (if raw_path.contains("?") { "&" } else { "?" }) + qs
+    } else {
+      base + raw_path
+    }
+  } else {
+    base + raw_path
+  }
+  let hdrs : Array[(String, String)] = [("Authorization", "Bearer " + token)]
+  if body != "" { hdrs.push(("Content-Type", "application/json; charset=utf-8")) }
+  let what = http_method + " " + raw_path
+  let mut attempt = 0
+  while true {
+    let (status, raw_bytes, head) = match http_request_raw_bytes_head(http_method, url, hdrs, body, 30000) {
+      Ok(r) => r
+      Err(e) => return FeishuRawOutcome::Failed("feishu " + what + ": " + e)
+    }
+    if status == 429 && attempt < FEISHU_API_RETRIES {
+      sleep_fn(feishu_retry_delay_ms(head))
+      attempt = attempt + 1
+      continue
+    }
+    let ct_raw = {
+      let c = http_header_value(head, "content-type")
+      if c != "" { c } else { "application/octet-stream" }
+    }
+    if !feishu_is_json_content_type(ct_raw) {
+      if status < 200 || status >= 300 {
+        return FeishuRawOutcome::Failed("feishu " + what + ": " + status.to_string() + " HTTP " + status.to_string())
+      }
+      let disp = http_header_value(head, "content-disposition")
+      return FeishuRawOutcome::FileBody(raw_bytes, ct_raw, disp)
+    }
+    let text = raw_bytes.to_string()
+    let parsed = if text == "" {
+      base_codec::json_obj([])
+    } else {
+      match base_codec::json_parse(text) {
+        Ok(v) => v
+        Err(_) => return FeishuRawOutcome::Failed("feishu " + what + ": " + status.to_string() + " " + text.slice(0, if text.length() < 200 { text.length() } else { 200 }))
+      }
+    }
+    let code = match base_codec::json_get(parsed, "code") {
+      Some(Num(n, _)) => n.to_int()
+      _ => if status >= 200 && status < 300 { 0 } else { status }
+    }
+    if feishu_is_rate_limit_code(code) && attempt < FEISHU_API_RETRIES {
+      sleep_fn(feishu_retry_delay_ms(head))
+      attempt = attempt + 1
+      continue
+    }
+    if code != 0 {
+      let msg = {
+        let m = j_str(parsed, "msg")
+        if m != "" { m } else { "HTTP " + status.to_string() }
+      }
+      let err_s = "feishu " + what + ": " + code.to_string() + " " + msg
+      if feishu_is_expired_token_code(code) {
+        return FeishuRawOutcome::TokenExpired(err_s)
+      }
+      return FeishuRawOutcome::Failed(err_s)
+    }
+    return FeishuRawOutcome::JsonBody(feishu_cut_json_chars(text))
+  }
+  FeishuRawOutcome::Failed("feishu " + what + ": retry loop exhausted")
+}
+
+fn feishu_api_execute(
+  base : String,
+  app_id : String,
+  app_secret : String,
+  workspace_dir : String,
+  method_and_path : String,
+  params : base_codec::Json,
+  sleep_fn : (Int64) -> Unit,
+) -> Result[String, String] {
+  let trimmed = method_and_path.trim()
+  let sp = trimmed.index_of(" ")
+  let (http_method, raw_path) = if sp > 0 {
+    (trimmed.slice(0, sp).trim(), trimmed.slice(sp + 1, trimmed.length()).trim())
+  } else {
+    ("GET", trimmed)
+  }
+  if http_method != "GET" && http_method != "POST" && http_method != "PUT" && http_method != "PATCH" && http_method != "DELETE" {
+    return Err("unsupported HTTP method for feishu_api")
+  }
+  if !raw_path.starts_with("/open-apis/") || raw_path.contains("..") || raw_path.contains("://") {
+    return Err("feishu_api path must start with /open-apis/")
+  }
+  let path_no_q = match raw_path.index_of("?") {
+    i if i >= 0 => raw_path.slice(0, i)
+    _ => raw_path
+  }
+  if path_no_q.starts_with("/open-apis/auth/") || path_no_q.starts_with("/open-apis/application/") || path_no_q.starts_with("/open-apis/app_engine/") {
+    return Err(path_no_q + " is not for agents: it manages the Feishu app itself")
+  }
+  if http_method != "GET" && path_no_q.starts_with("/open-apis/im/v1/messages") && !path_no_q.contains("/reactions") {
+    return Err("use chat_post to send messages to Feishu")
+  }
+  let now = clock_now_ms_raw()
+  let tok = feishu_cached_token(base, app_id, app_secret, now)?
+  let outcome = match feishu_api_raw_attempt(base, http_method, raw_path, params, tok, sleep_fn) {
+    FeishuRawOutcome::TokenExpired(_) => {
+      feishu_clear_cached_token(base, app_id, app_secret)
+      let tok2 = feishu_cached_token(base, app_id, app_secret, clock_now_ms_raw())?
+      feishu_api_raw_attempt(base, http_method, raw_path, params, tok2, sleep_fn)
+    }
+    other => other
+  }
+  match outcome {
+    FeishuRawOutcome::JsonBody(s) => Ok(s)
+    FeishuRawOutcome::FileBody(bytes, ct_raw, disp) => {
+      let safe_name = feishu_sanitize_download_name(disp, ct_raw)
+      let saved_path = feishu_save_upload_bytes(workspace_dir, safe_name, bytes)?
+      Ok(base_codec::json_stringify(base_codec::json_obj([
+        ("path", base_codec::json_str(saved_path)),
+        ("content_type", base_codec::json_str(ct_raw)),
+        ("size", base_codec::json_int(bytes.length())),
+      ])))
+    }
+    FeishuRawOutcome::TokenExpired(e) => Err(e)
+    FeishuRawOutcome::Failed(e) => Err(e)
+  }
+}
+
+/// Calls a Feishu OpenAPI endpoint for the `feishu_api` agent tool: retries expired tokens
+/// (99991663 / 99991661) and rate limits (429 / 99991400 / 11232 / 230020), and saves non-JSON
+/// responses losslessly into `<workspace_dir>/uploads/`.
+pub fn feishu_api_call_or_save(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  home_ws : String,
+  workspace_dir : String,
+  method_and_path : String,
+  params : base_codec::Json,
+  base_override : String = "",
+) -> Result[String, String] {
+  let cfg = find_connect_cfg(w, data, "feishu", connect_id, want_ws, home_ws)?
+  if cfg.feishu_app_id == "" || cfg.feishu_app_secret == "" {
+    return Err("Feishu connect missing app credentials")
+  }
+  let base = if base_override != "" { base_override } else { feishu_base_url(w, cfg.feishu_domain) }
+  feishu_api_execute(base, cfg.feishu_app_id, cfg.feishu_app_secret, workspace_dir, method_and_path, params, fn(ms : Int64) -> Unit {
+    sleep_cancellable(w, stop, ms)
+  })
+}

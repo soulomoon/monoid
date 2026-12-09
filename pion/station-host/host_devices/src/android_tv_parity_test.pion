@@ -1,0 +1,177 @@
+import "base_codec"
+import "protobuf"
+import "station_devices"
+
+// Parity tests for Wave4-M1:
+// - station/test/android-tv.test.ts
+
+test "parity(android-tv): protobuf varint/nested framing, ADB smartsocket guard, mDNS query, and HTTP error status mapping" {
+  // 1. Protobuf pairing & remote envelope encode/decode roundtrip (tv_pair_envelope / tv_envelope / tv_fields)
+  let inner = protobuf::WireWriter::new()
+  inner.write_string_field(1, "stillfail")
+  inner.write_int32_field(2, 6467)
+  let pair_pkt = tv_pair_envelope(10, inner)
+  let fields = match tv_fields(pair_pkt.to_bytes()) {
+    Ok(fs) => fs
+    Err(e) => panic("tv_fields failed: " + e.message)
+  }
+  debug_assert(tv_number(fields, 1) == 2 && tv_number(fields, 2) == 200, "pair protocol version 2 + status 200")
+  let nested = match tv_nested(fields, 10) {
+    Ok(ns) => ns
+    Err(e) => panic("tv_nested failed: " + e.message)
+  }
+  debug_assert(tv_text(nested, 1) == "stillfail" && tv_number(nested, 2) == 6467, "nested pairing fields decoded")
+
+  let rem_inner = protobuf::WireWriter::new()
+  rem_inner.write_int32_field(1, 24)
+  rem_inner.write_int32_field(2, 3)
+  let rem_pkt = tv_envelope(10, rem_inner)
+  let rem_fields = match tv_fields(rem_pkt.to_bytes()) { Ok(fs) => fs; Err(e) => panic(e.message) }
+  let rem_nested = match tv_nested(rem_fields, 10) { Ok(ns) => ns; Err(e) => panic(e.message) }
+  debug_assert(tv_number(rem_nested, 1) == 24 && tv_number(rem_nested, 2) == 3, "remote keycode envelope decoded")
+
+  // 2. ADB smartsocket request guard: allows host:version + bound serial transport/queries, refuses other serials & global services
+  let serial = "192.168.1.50:5555"
+  debug_assert(classify_android_adb_request("host:version", serial) is Query, "host:version allowed")
+  debug_assert(classify_android_adb_request("host:transport:" + serial, serial) is Bind, "bound transport allowed")
+  debug_assert(classify_android_adb_request("host:tport:serial:" + serial, serial) is BindWithId, "bound tport:serial allowed")
+  debug_assert(classify_android_adb_request("host-serial:" + serial + ":get-state", serial) is Query, "bound get-state allowed")
+  debug_assert(classify_android_adb_request("host-serial:" + serial + ":features", serial) is Query, "bound features allowed")
+  debug_assert(classify_android_adb_request("host:devices", serial) is Refused, "global host:devices refused")
+  debug_assert(classify_android_adb_request("host:transport:192.168.1.99:5555", serial) is Refused, "other serial refused")
+  debug_assert(classify_android_adb_request("host-serial:other:get-state", serial) is Refused, "other host-serial refused")
+  debug_assert(classify_android_adb_request("host:kill", serial) is Refused, "host:kill refused")
+  debug_assert(adb_control_length(12) == "000C" && adb_control_length(255) == "00FF", "4-hex ADB frame length")
+
+  // 3. mDNS discovery query encodes all 3 Android TV services
+  let q = android_mdns_query()
+  debug_assert(q.length() > 30 && q[5].to_int() == 3, "mDNS query header has 3 questions")
+  let q_str = q.to_string()
+  debug_assert(q_str.contains("_androidtvremote2") && q_str.contains("_adb-tls-connect") && q_str.contains("_adb-tls-pairing"), "mDNS query names all 3 services")
+
+  // 4. HTTP error status mapping matches AndroidTvError codes
+  debug_assert(station_devices::android_tv_error_http_status("invalid_params") == 400, "400")
+  debug_assert(station_devices::android_tv_error_http_status("auth_failed") == 401, "401")
+  debug_assert(station_devices::android_tv_error_http_status("device_not_found") == 404, "404")
+  debug_assert(station_devices::android_tv_error_http_status("payload_too_large") == 413, "413")
+  debug_assert(station_devices::android_tv_error_http_status("not_supported") == 422, "422")
+  debug_assert(station_devices::android_tv_error_http_status("adb_missing") == 503, "503")
+  let err_reply = android_http_error(station_devices::AndroidTvError::{ code: "internal_error", message: "boom" })
+  debug_assert(err_reply.status == 500, "internal_error -> 500")
+}
+
+test "parity(android-tv): RSA-2048 X.509 cert generation, tv_pair_key, adb_target, protocols, HTTP body, and encrypted credentials AAD" {
+  // 1. Real RSA-2048 self-signed X.509 certificate generation via host_native::android_tv_tls.
+  let raw_id = match host_native::android_tv_tls(true, "{}", -1) {
+    Ok(v) => v
+    Err(e) => panic("android_tv_tls cert gen failed: " + e)
+  }
+  let id_doc = match base_codec::json_parse(raw_id) { Ok(j) => j; Err(e) => panic(e) }
+  let cert_pem = tv_string(id_doc, "certPem")
+  let key_pem = tv_string(id_doc, "keyPem")
+  debug_assert(cert_pem.contains("-----BEGIN CERTIFICATE-----") && cert_pem.contains("-----END CERTIFICATE-----"), "valid PEM cert")
+  debug_assert(key_pem.contains("-----BEGIN PRIVATE KEY-----") || key_pem.contains("-----BEGIN RSA PRIVATE KEY-----"), "valid PEM private key")
+  let pk = base_codec::json_get(id_doc, "publicKey").unwrap_or(base_codec::json_null())
+  let mod_hex = tv_string(pk, "modulus")
+  let exp_hex = tv_string(pk, "exponent")
+  debug_assert(mod_hex.length() == 512, "RSA-2048 modulus is 256 bytes (512 hex chars), got " + mod_hex.length().to_string())
+  debug_assert(exp_hex == "010001", "RSA public exponent is 65537 (010001), got " + exp_hex)
+
+  // 2. tv_pair_key concatenates own (modulus||exponent) + peer (modulus||exponent) in exact order using two distinct certs.
+  let raw_peer = match host_native::android_tv_tls(true, "{}", -1) {
+    Ok(v) => v
+    Err(e) => panic("android_tv_tls peer cert gen failed: " + e)
+  }
+  let peer_doc = match base_codec::json_parse(raw_peer) { Ok(j) => j; Err(e) => panic(e) }
+  let peer_pk = base_codec::json_get(peer_doc, "publicKey").unwrap_or(base_codec::json_null())
+  let peer_mod_hex = tv_string(peer_pk, "modulus")
+  let peer_exp_hex = tv_string(peer_pk, "exponent")
+  debug_assert(peer_mod_hex.length() == 512 && peer_mod_hex != mod_hex, "second RSA-2048 cert has distinct modulus")
+  let secret_prefix = match tv_pair_key(id_doc, peer_doc) { Ok(b) => b; Err(e) => panic("tv_pair_key: " + e.message) }
+  let rev_prefix = match tv_pair_key(peer_doc, id_doc) { Ok(b) => b; Err(e) => panic("tv_pair_key rev: " + e.message) }
+  let expected_hex = mod_hex + exp_hex + peer_mod_hex + peer_exp_hex
+  debug_assert(secret_prefix.length() == (256 + 3) * 2, "secret prefix is 518 bytes (2 * (256 + 3))")
+  debug_assert(base_codec::hex_encode(secret_prefix) == expected_hex, "tv_pair_key preserves exact own||peer concatenation order")
+  debug_assert(base_codec::hex_encode(rev_prefix) != expected_hex, "swapped own/peer order must differ")
+  debug_assert(tv_pair_key(base_codec::json_obj([]), peer_doc).is_err(), "missing RSA publicKey fails closed")
+
+  // 3. adb_target parses IPv4, IPv4:port, [IPv6], [IPv6]:port and rejects invalid/flag hosts.
+  match adb_target("192.168.1.50", 5555) {
+    Ok(t) => debug_assert(t.host == "192.168.1.50" && t.port == 5555 && t.serial() == "192.168.1.50:5555", "bare IPv4 uses fallback port")
+    Err(e) => panic(e.message)
+  }
+  match adb_target("192.168.1.50:37000", 5555) {
+    Ok(t) => debug_assert(t.host == "192.168.1.50" && t.port == 37000, "explicit port overrides fallback")
+    Err(e) => panic(e.message)
+  }
+  match adb_target("[fe80::1]:5555", 6467) {
+    Ok(t) => debug_assert(t.host == "fe80::1" && t.port == 5555 && t.serial() == "[fe80::1]:5555", "bracketed IPv6 preserved")
+    Err(e) => panic(e.message)
+  }
+  debug_assert(adb_target("-evil", 5555).is_err(), "leading dash rejected")
+  debug_assert(adb_target("host;id", 5555).is_err(), "shell metachar rejected")
+  debug_assert(adb_target("192.168.1.50:99999", 5555).is_err(), "out-of-range port rejected")
+
+  // 4. android_tv_protocols filters valid Android TV protocols and device_http_body validates JSON objects.
+  let protos = android_tv_protocols(base_codec::json_obj([
+    ("protocols", base_codec::json_arr([base_codec::json_str("atv_remote"), base_codec::json_str("bogus"), base_codec::json_str("adb")])),
+  ]))
+  debug_assert(protos.length() == 2 && protos[0] == "atv_remote" && protos[1] == "adb", "filters to valid android_tv protocols")
+  debug_assert(device_http_body("").is_ok(), "empty body -> {}")
+  debug_assert(device_http_body("{\"action\":\"home\"}").is_ok(), "valid object body")
+  debug_assert(device_http_body("[1,2]").is_err(), "array body -> 400")
+  debug_assert(device_http_body("{").is_err(), "malformed JSON -> 400")
+
+  // 5. Encrypted device credentials roundtrip + AAD workspace/device binding.
+  let dir = station_sys::tmpdir() + "/sf-atv-creds-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir mesh")
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = (i + 1).to_byte() }
+  debug_assert(station_sys::write_file_atomic(dir + "/mesh/secret.key", seed, mode=384), "write secret.key")
+  let dev_id = "1122334455667788"
+  let creds = base_codec::json_obj([("certPem", base_codec::json_str(cert_pem)), ("host", base_codec::json_str("192.168.1.50"))])
+  debug_assert(keep_device_credentials(dir, "ws-a", dev_id, creds).is_ok(), "keep_device_credentials succeeds")
+  match load_device_credentials(dir, "ws-a", dev_id) {
+    Ok(Some(got)) => debug_assert(tv_string(got, "host") == "192.168.1.50", "decrypted creds match")
+    _ => panic("expected decrypted credentials")
+  }
+  debug_assert(load_device_credentials(dir, "ws-other", dev_id).is_err(), "wrong workspace AAD fails closed")
+  debug_assert(load_device_credentials(dir, "ws-a", "8877665544332211") is Ok(None), "absent device returns None")
+  debug_assert(load_device_credentials(dir, "ws-a", "../escape").is_err(), "invalid device id rejected")
+}
+
+test "parity(android-tv): adb_quote and adb_keyboard prevent shell injection and reject control chars" {
+  // Single-quoting protects &, ;, $(), and escapes embedded single quotes.
+  match adb_quote("https://youtu.be/x?v=1&t=30;id") {
+    Ok(q) => debug_assert(q == "'https://youtu.be/x?v=1&t=30;id'", "URL with & and ; single-quoted")
+    Err(e) => panic("adb_quote failed: " + e.message)
+  }
+  match adb_quote("a'b") {
+    Ok(q) => debug_assert(q == "'a'\\''b'", "embedded single quote escaped")
+    Err(e) => panic("adb_quote single quote failed: " + e.message)
+  }
+  match adb_quote("https://example.com/\nid") {
+    Err(e) => debug_assert(e.code == "invalid_params", "newline rejected with invalid_params")
+    Ok(_) => panic("adb_quote must reject newline")
+  }
+  match adb_quote("bad\u{0}arg") {
+    Err(e) => debug_assert(e.code == "invalid_params", "NUL rejected with invalid_params")
+    Ok(_) => panic("adb_quote must reject NUL")
+  }
+  // adb_keyboard flattens whitespace/newlines to %s and single-quotes shell metachars (&, ;, $(), ').
+  match adb_keyboard("hello world; rm -rf /") {
+    Ok(q) => debug_assert(q == "'hello%sworld;%srm%s-rf%s/'", "spaces -> %s and shell metachars single-quoted")
+    Err(e) => panic("adb_keyboard failed: " + e.message)
+  }
+  match adb_keyboard("hello\nid\r\n&'$(whoami)'") {
+    Ok(q) => {
+      debug_assert(!q.contains("\n") && !q.contains("\r"), "newlines stripped")
+      debug_assert(q == "'hello%sid%s&'\\''$(whoami)'\\'''", "multiline + quotes + $() safely single-quoted")
+    }
+    Err(e) => panic("adb_keyboard multiline failed: " + e.message)
+  }
+  match adb_keyboard("bad\u{0}input") {
+    Err(e) => debug_assert(e.code == "invalid_params", "NUL in keyboard rejected with invalid_params")
+    Ok(_) => panic("adb_keyboard must reject NUL")
+  }
+}

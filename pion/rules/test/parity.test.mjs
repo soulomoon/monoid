@@ -58,11 +58,11 @@ const EXPECTED_EXPORTS = [
   "vault_supersedes_js", "item_supersedes_js",
   "tie_of_js", "fork_before_js", "lock_chain_js", "person_chain_js",
   "roster_js", "carried_js", "roster_carried_js", "roster_moved_js",
-  "state4_js", "state4_carried_js", "state4_moved_js",
+  "state4_js", "state4_carried_js", "state4_moved_js", "linear_js",
   "bind_digest_js", "ws_tag_js", "body_hash_js", "body_refusal_js",
 ];
 
-test("export surface parity (all 37 functions) and Cloudflare Worker zero-RNG load", () => {
+test("export surface parity (all 38 functions) and Cloudflare Worker zero-RNG load", () => {
   for (const name of EXPECTED_EXPORTS) {
     assert.equal(typeof mbRules[name], "function", `MoonBit missing ${name}`);
     assert.equal(typeof pionRules[name], "function", `Pion missing ${name}`);
@@ -653,4 +653,58 @@ test("person_fold_js / person_chain_js recovery_pub & recovery_succeeds parity",
   const piCh = pionRules.person_chain_js([gA, eA1, eA2SecondKey, eA2Revoke], rootA, realCrypto);
   assert.deepEqual(piCh, mbCh, "person_chain_js parity on recovery_pub branching");
   assert.ok(canonical({ v: 1 }) === '{"v":1}');
+});
+
+test("linear_js (a chain that did not move read with its members' own logs) and `settings` parity", async () => {
+  const { endpointProof, sigValid, taggedSigValid, validKeyId } = await import("../../../shared/lock.ts");
+  const { passkeys, signers } = await import("../../../station/test/lock-chains.ts");
+  const { AT, SUB, WS, after, bobLog, bobLogPinned, bobPhone, bobRec, bobWeb, evilLog, evilWeb, linearChain, successorLog, thiefRec } = await import("../../../station/test/lock-linear.ts");
+  const { entryHash, recoveryWsTag } = await import("../../../shared/lock.ts");
+  const tHere = recoveryWsTag(SUB.bob, WS);
+  const tThere = recoveryWsTag(SUB.bob, "01HRULESRULESRULESRULESRU2");
+  const curRoot = entryHash(bobLog()[0]);
+  const realLog = successorLog(bobRec, tHere, curRoot);
+  const thiefLog = successorLog(thiefRec, tHere, curRoot);
+  const thereLog = successorLog(bobRec, tThere, curRoot);
+  const evilRoot = entryHash(evilLog()[0]);
+  const webOf = (id) => ({ id, sub: SUB.bob, kind: "web", label: "page", exp: AT + 86400 });
+  const putPasskey = after("passkey", { id: "pk-bob", sub: SUB.bob, key: passkeys[0].id, label: "key" }, signers[1]);
+  const phone = after("device", { id: bobPhone.hex, sub: SUB.bob, kind: "app", label: "phone", sign_key: bobPhone.id }, signers[1]);
+  const crypto = { sha256Hex: (s) => createHash("sha256").update(s).digest("hex"), sigValid, validKeyId, endpointProof, taggedSigValid };
+  const settings = { origins: ["https://app.monoid.build", "https://example.test"], rp_id: "app.monoid.build", cloud_keys: { keys: [{ kid: "k9" }] } };
+  const chains = [
+    linearChain(false),
+    linearChain(true),
+    linearChain(true, [after("settings", settings, signers[0])]),
+    linearChain(true, [after("settings", { origins: ["https://app.monoid.build"], rp_id: "app.monoid.build" }, signers[0])]),
+    linearChain(true, [after("settings", settings, signers[1])]),
+    linearChain(true, [after("settings", { origins: [], rp_id: "x" }, signers[0])]),
+    linearChain(true, [after("settings", { origins: ["a"], rp_id: "" }, signers[0])]),
+    linearChain(true, [after("member.remove", { sub: "bob" }, signers[0])]),
+    linearChain(true, [after("disable", {}, signers[0])]),
+    linearChain(true, [after("device", webOf(evilWeb.hex), signers[1])]),
+    linearChain(true, [after("device", webOf(bobWeb.hex), signers[1])]),
+    linearChain(true, [after("person", { sub: SUB.bob, person: evilRoot }, signers[1])]),
+    linearChain(true, [phone, after("person", { sub: SUB.bob, person: evilRoot }, bobPhone)]),
+    linearChain(true, [putPasskey, after("device", webOf(evilWeb.hex), passkeys[0])]),
+    linearChain(true, [putPasskey, after("person", { sub: SUB.bob, person: evilRoot }, passkeys[0])]),
+    linearChain(true, [after("person", { sub: SUB.bob, person: entryHash(realLog[0]) }, signers[1])]),
+  ];
+  const logs = [[], [bobLog()], [bobLog(["phone"])], [bobLog(["phone", "web"])], [bobLog(["phone", "web", "web.remove"])], [bobLog(["phone", "laptop.remove"])], [bobLog(["phone", "laptop.remove"]), evilLog()], [bobLog(["phone", "web.remove"])], [bobLog(["phone"]).slice(0, 1), [{ bogus: 1 }]], [bobLogPinned(bobRec, tHere), realLog], [bobLogPinned(bobRec, tHere), thiefLog], [bobLog(["phone", "laptop.remove"]), realLog], [bobLogPinned(bobRec, tThere), thereLog], [realLog]];
+  let checks = 0;
+  for (const [ci, chain] of chains.entries()) {
+    const fMb = mbRules.fold_held_js(chain, null, crypto);
+    const fPi = pionRules.fold_held_js(chain, null, crypto);
+    assert.deepEqual(stripHandles(fPi), stripHandles(fMb), `fold_held_js chain ${ci}`);
+    if ("error" in fMb) continue;
+    for (const [li, given] of logs.entries()) {
+      for (const now of [AT, AT + 200, AT + 29 * 86400, AT + 31 * 86400]) {
+        const mb = mbRules.linear_js(fMb.rules, chain, given, now, crypto);
+        const pi = pionRules.linear_js(fPi.rules, chain, given, now, crypto);
+        assert.deepEqual(stripHandles(pi), stripHandles(mb), `linear_js chain ${ci} logs ${li} now ${now}`);
+        checks++;
+      }
+    }
+  }
+  assert.ok(checks > 100);
 });

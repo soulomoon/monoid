@@ -255,6 +255,7 @@ test("backup settings: S3-only, mixed station+S3, partial failure, unconfigured,
       stations: [A, B],
       acceptOthers: false,
       uploadMbps: 20,
+      evictArchivedAfterDays: 45,
       peers: [
         { station: A, name: "Cedar", acceptOthers: true, online: true },
         { station: B, name: "Aspen", acceptOthers: false, online: false },
@@ -269,6 +270,16 @@ test("backup settings: S3-only, mixed station+S3, partial failure, unconfigured,
   // The upload limit as the station says it; absent from a station before backups were paced.
   assert.equal(mixed.backup.uploadMbps, 20);
   assert.equal("uploadMbps" in s3Only.backup, false);
+  // The days an archived chat stays once its cloud archive holds it; absent from a station before the cloud archive.
+  assert.equal(mixed.backup.evictArchivedAfterDays, 45);
+  assert.equal("evictArchivedAfterDays" in s3Only.backup, false);
+  const evictOf = (v: unknown) => copiesShown({ to: 7, chats: 1, keepers: [], empty: false, manage: true, formerly: [], backup: { mode: "auto", stations: [], acceptOthers: true, evictArchivedAfterDays: v, peers: [], s3: [] } }, c).backup;
+  assert.equal(evictOf(0).evictArchivedAfterDays, 0);
+  assert.equal(evictOf(15).evictArchivedAfterDays, 15);
+  for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "15", null, true]) {
+    assert.equal("evictArchivedAfterDays" in evictOf(bad), false, String(bad));
+  }
+  assert.ok("ok" in conform("StationCopies", { ...mixed, backup: evictOf(0) }));
   assert.ok("ok" in conform("StationCopies", mixed), JSON.stringify(conform("StationCopies", mixed)));
   assert.equal(mixed.backup.peers.length, 2);
   assert.equal(mixed.backup.peers[1].acceptOthers, false);

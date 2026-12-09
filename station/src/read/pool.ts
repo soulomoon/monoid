@@ -39,8 +39,10 @@ import { CLOSED_CARDS_PENDING } from "../store/legacy-closed-cards.ts";
 import { PEOPLE_TIME_PENDING } from "../store/legacy-people-since.ts";
 import { SESSION_BINDINGS_PENDING } from "../store/session-bindings-index.ts";
 import { OUTFLOW_CHATS_PENDING } from "./outflow.ts";
-import { LAST_MESSAGE_PENDING, LEGACY_EDITS_PENDING, LEGACY_SAID_PENDING, PAGE_LETTER_PENDING, REMOTE_RUNS_PENDING, SAID_PENDING, TURN_COUNT_PENDING, USAGE_CHATS_PENDING } from "./store.ts";
+import { CLOUD_CHAT_PENDING, CLOUD_TRANSCRIPTS_PENDING, LAST_MESSAGE_PENDING, LEGACY_EDITS_PENDING, LEGACY_SAID_PENDING, PAGE_LETTER_PENDING, REMOTE_RUNS_PENDING, SAID_PENDING, TURN_COUNT_PENDING, USAGE_CHATS_PENDING } from "./store.ts";
 import { HttpError } from "./views.ts";
+import { code, validCode } from "../ops/notice-code.ts";
+import { genericRefusal } from "../api/request.ts";
 import { repairMergedEditLookup } from "../store/schema.ts";
 import { type Answer, type Ask, type BackfillOptions, MbReader, readerBinary, type ReaderLike, type Ready } from "./mb-reader.ts";
 import { type TelemetryEngine, readerTelemetry } from "./reader-telemetry.ts";
@@ -56,7 +58,14 @@ const IDLE_MS = 60_000;
 export const READS_PENDING = [LEGACY_EDITS_PENDING, LEGACY_SAID_PENDING, PAGE_LETTER_PENDING, LAST_MESSAGE_PENDING, SESSION_BINDINGS_PENDING,
   CC_SESSIONS_PENDING, JOB_NAME_FIRST_PENDING, CARD_POSTS_PENDING, CLOSED_CARDS_PENDING, PEOPLE_TIME_PENDING, TURN_COUNT_PENDING,
   SAID_PENDING, USAGE_CHATS_PENDING, REMOTE_RUNS_PENDING, OUTFLOW_CHATS_PENDING, RECENT_CHAT_PENDING,
-  SESSION_LIST_PENDING, JOB_ENDED_TIME_PENDING];
+  SESSION_LIST_PENDING, JOB_ENDED_TIME_PENDING, CLOUD_CHAT_PENDING, CLOUD_TRANSCRIPTS_PENDING];
+
+/// What brings back what a cloud archive holds before a read refused for it is asked again (replica/cloud-archive.ts):
+/// chats by thread id, histories by session key. Unset: such a read is refused as it came.
+export type CloudBack = {
+  chats: (threads: number[], signal?: AbortSignal) => Promise<void>;
+  transcripts: (sessions: string[], signal?: AbortSignal) => Promise<void>;
+};
 
 /// A read that waited or took longer than this is logged, with what it was.
 const SLOW_MS = 2_000;
@@ -74,6 +83,7 @@ type Asked = {
   background: boolean;
   at: number;
   took: number;
+  onTag?: (tag: string) => void;
   resolve: (text: Text) => void;
   reject: (error: Error) => void;
 };
@@ -92,7 +102,12 @@ type Line = { told: boolean; size: number; room: boolean; slots: Slot[]; waiting
 /// How many sessions' readers are remembered (the most recently read).
 const HOMES = 4096;
 /// How long after the store changes its log is written into the database (`checkpointSoon`): at most this often.
-const CHECKPOINT_MS = 2_000;
+/// Kept at 30 s rather than a few seconds: once a passive checkpoint backfills all frames (`nBackfill == mxFrame`),
+/// SQLite's next writer restarts the WAL (`iFrame == 0`) and calls `fsync(stillfail.db-wal)` on the main thread
+/// even under `PRAGMA synchronous = NORMAL`. On Linux Btrfs under concurrent disk writes, frequent resets turn
+/// ordinary main-thread commits into multi-second stalls while 30 s of WAL growth stays far below `WAL_PAGES`
+/// (`store.ts`, 10,000 pages).
+const CHECKPOINT_MS = 30_000;
 /// Writing the store's log into the database (stillfail-pion `checkpoint`) is no read and waits for no one: it has a reader
 /// of its own (`log`). In line behind reads, a checkpoint may wait as the log grows until the main connection writes it
 /// at its next commit (store.ts WAL_PAGES); on a device reader it can hold up interactive reads while reaching disk.
@@ -104,20 +119,23 @@ const TAIL_READ = "tailRead";
 /// walks): kept on their own lazy line (`places`) so multi-second filesystem/subprocess work never starves SQLite reads
 /// on `moved`.
 const PLACE_OPS = new Set(["sessionPlace", "machineSessions", "machineSession", "memory"]);
-const cancelled = () => new HttpError(503, "read cancelled");
+const cancelled = () => genericRefusal(503, "read cancelled");
+/// What a read is refused with once the station stops (a person can wait for it): its own key, the text unchanged
+/// (`covered` matches messages).
+const stopping = () => new HttpError(502, "station stopping", { errorCode: code("station.refused.station.stopping") });
 /// The scoped reads on the path to showing a chat, and those a device's lists are made of, each of a few rows and the
 /// statistics kept of them (the sidebar, a session's detail and summary, a chat's latest messages). Other page reads,
 /// including new kinds not yet classified, leave room for these, and these go before them: a slow transcript or resource
 /// snapshot can block just as a slow aggregate can. A machine sample (api/host.ts), one job, the jobs up without
 /// their chats, live sidebar delta pushes (`sharedOf`), push notification lookups (`turnNotices`, `saidNotices`),
-/// bounded chat-list search (`searchChatList`), and a session's messages waiting for it (`pendingDeliveries`, on the
+/// bounded chat-list pages and search (`recentChatList`, `searchChatList`), and a session's messages waiting for it (`pendingDeliveries`, on the
 /// way of a message to its agent) are interactive too; jobs with their chats (an older device's, the sidebar made for
 /// it) and workload/usage aggregates (`usage`, `usageWorkload`) are bulk reads. So is the mesh's scope directory
 /// (`internalMeshControl`, small and on the way of every other station's exchange): behind a 24 s statistics read it
 /// held ten stations' `meshScopes.exchange` 22–24 s (2026-11-28). On the `places` line (`room: true`), `sessionPlace`
 /// (file preview) and `machineSession` (single-session preview/resume) are interactive so full-disk `machineSessions`
 /// and `memory` walks always leave one slot for them.
-const INTERACTIVE = new Set(["thread", "chats", "sharedChats", "sharedOf", "chatMarks", "session", "summary", "latestMessages", "openedChatSaid", "chatHistoryMessages", "historyPendingCard", "stateQuestion", "statePendingCard", "deliveryCardState", "pendingDeliveries", "turnNotices", "saidNotices", "searchChatList", "job", "internalMeshControl", "sessionPlace", "machineSession"]);
+const INTERACTIVE = new Set(["thread", "chats", "sharedChats", "sharedOf", "chatMarks", "session", "summary", "latestMessages", "openedChatSaid", "chatHistoryMessages", "historyPendingCard", "stateQuestion", "statePendingCard", "deliveryCardState", "pendingDeliveries", "turnNotices", "saidNotices", "recentChatList", "searchChatList", "job", "internalMeshControl", "sessionPlace", "machineSession"]);
 
 /// One thread's current or older page is interactive. An `after` or explicit range can ask for an unbounded amount on
 /// older clients, so it remains in the background until that request is paged end to end.
@@ -245,6 +263,8 @@ export class Readers {
   private inFlightSessionPlace = new Map<string, InFlightRead>();
   /// The station's data directory, whose database they read.
   readonly data: string;
+  /// What a cloud archive brings back (`CloudBack`), set by the copies' part as it starts.
+  cloudBack: CloudBack | null = null;
   /// What answers in a program's place: a test's reference (test/reference.ts).
   private readonly reference: ((data: string) => ReaderLike) | undefined;
   private readonly backfill: BackfillOptions;
@@ -379,9 +399,12 @@ export class Readers {
               if (!this.closed) log.warn("readers", "preparing workspace up jobs failed", { error: (error as Error).message });
             }).finally(() => { this.preparingWorkspaceUpJobs = false; });
           }
+          if (answer.etag !== undefined) asked.onTag?.(answer.etag);
           asked.resolve(text);
         }
-        else asked.reject(new HttpError(answer.status ?? 500, answer.error ?? "read failed"));
+        // (with the reader's code of it, when one a client takes; none otherwise, as before codes: passed on as `errorCode`,
+        // api/admin.ts `read`)
+        else asked.reject(new HttpError(answer.status ?? 500, answer.error ?? "read failed", { errorCode: validCode(answer.errorCode) ? answer.errorCode : undefined }));
       }
       this.pump(line);
     });
@@ -461,16 +484,16 @@ export class Readers {
   /// page): after every other read waiting, and one at a time. In line with the rest, a sweep's pages (1 to 4 s each on
   /// a station, 2 to 7 MB of a Codex transcript read: 2026-11-03) held the sidebar, a session opened and the rest 10 s and
   /// more behind them, four at once from each device.
-  read(op: string, args: unknown, lang: Ask["lang"], options: { told?: boolean; background?: boolean; signal?: AbortSignal } = {}): Promise<string> {
+  read(op: string, args: unknown, lang: Ask["lang"], options: { told?: boolean; background?: boolean; signal?: AbortSignal; onTag?: (tag: string) => void } = {}): Promise<string> {
     return this.answer(op, args, lang, options).then((text) => typeof text === "string" ? text : text.toString());
   }
 
   /// A read's answer as bytes, for what only passes it on (a device's request): the reader's as it gave them.
-  readBytes(op: string, args: unknown, lang: Ask["lang"], options: { told?: boolean; background?: boolean; signal?: AbortSignal } = {}): Promise<Buffer> {
+  readBytes(op: string, args: unknown, lang: Ask["lang"], options: { told?: boolean; background?: boolean; signal?: AbortSignal; onTag?: (tag: string) => void } = {}): Promise<Buffer> {
     return this.answer(op, args, lang, options).then((text) => typeof text === "string" ? Buffer.from(text) : text);
   }
 
-  private answer(op: string, args: unknown, lang: Ask["lang"], { told = false, background = false, signal }: { told?: boolean; background?: boolean; signal?: AbortSignal } = {}): Promise<Text> {
+  private answer(op: string, args: unknown, lang: Ask["lang"], { told = false, background = false, signal, onTag }: { told?: boolean; background?: boolean; signal?: AbortSignal; onTag?: (tag: string) => void } = {}): Promise<Text> {
     if (op === "usage") return this.usageRead(args, lang, told, signal);
     if (op === "outflowUsage") return this.outflowUsageRead(args, lang, told, background, signal);
     if (op === "outflowChats") return this.outflowChatsRead(args, lang, told, background, signal);
@@ -480,11 +503,11 @@ export class Readers {
     const bg = background || filling(op, args);
     if (op === "timeline" && !told) return this.timelineRead(args, lang, bg, signal);
     if (op === "sessionPlace" && !told && !bg) return this.sessionPlaceRead(args, lang, signal);
-    return this.saidRead(op, args, lang, told, bg, signal);
+    return this.saidRead(op, args, lang, told, bg, signal, onTag);
   }
 
   private coalesce(inFlight: Map<string, InFlightRead>, key: string, run: (signal: AbortSignal) => Promise<Text>, signal?: AbortSignal): Promise<Text> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     if (signal?.aborted) return Promise.reject(cancelled());
     let entry = inFlight.get(key);
     if (entry === undefined) {
@@ -537,7 +560,7 @@ export class Readers {
   }
 
   private openJobsRead(args: unknown, lang: Ask["lang"], signal?: AbortSignal): Promise<Text> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     if (signal?.aborted) return Promise.reject(cancelled());
     const a = args !== null && typeof args === "object" ? (args as { viewer?: unknown; chats?: unknown }) : null;
     const rawViewer = a?.viewer;
@@ -559,7 +582,7 @@ export class Readers {
   }
 
   private timelineRead(args: unknown, lang: Ask["lang"], background: boolean, signal?: AbortSignal): Promise<Text> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     if (signal?.aborted) return Promise.reject(cancelled());
     if (args === null || typeof args !== "object" || Array.isArray(args)) {
       return this.saidRead("timeline", args, lang, false, background, signal);
@@ -595,7 +618,7 @@ export class Readers {
   }
 
   private sessionPlaceRead(args: unknown, lang: Ask["lang"], signal?: AbortSignal): Promise<Text> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     if (signal?.aborted) return Promise.reject(cancelled());
     if (args === null || typeof args !== "object" || Array.isArray(args)) {
       return this.saidRead("sessionPlace", args, lang, false, false, signal);
@@ -615,14 +638,14 @@ export class Readers {
 
   /// Prepare the same old-chat boundary for a sidebar read or the auto-archive check; concurrent requests share work.
   prepareSaid(threads: readonly number[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.said ??= new SaidBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.said.ready(threads, signal), signal);
   }
 
   /// Prepare only the requested chats' last messages in bounded slices for the archive and notices.
   prepareArchiveLast(threads: readonly number[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     // (by the reader's builder, stillfail-pion)
     const path = join(this.data, "stillfail.db");
     this.archiveLast ??= new RequestedBuilder(this.backfill, { args: ["--builder", "archive-last", "--db", path] },
@@ -632,7 +655,7 @@ export class Readers {
 
   /// Share the bounded old-edit preparation between notices, and leave a cancelled request unattended.
   prepareLegacyEdits(signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     // (by the reader's builder, stillfail-pion; a store whose merged view must be switched first repaired by
     // the station's writer, `repairEdits`, and asked again)
     const path = join(this.data, "stillfail.db");
@@ -655,25 +678,26 @@ export class Readers {
     return JSON.parse(await this.read("internalCardMessagePage", { thread, target, before }, "zh", { background: true, signal })) as CardMessagePage;
   }
 
-  /// The state and end time of each of `ids` the store has (store/job-ends.ts `readJobsEnds`), behind interactive work:
-  /// Jobs.collect's and the remote tasks' expiry's lookups, whose cold pages held the station's thread 26-30 s after a
-  /// restart on a busy disk (0.1.12235).
-  async jobsEnds(ids: readonly string[], signal?: AbortSignal): Promise<Record<string, JobEnd>> {
+  /// The state and end time of each of `ids` the store has (store/job-ends.ts `readJobsEnds`): background maintenance
+  /// (`background: true`, default) yields to interactive work, while interactive task prepare/slot checks pass
+  /// `background: false` so foreground room lanes are not delayed behind reader rest or background throttling.
+  async jobsEnds(ids: readonly string[], signal?: AbortSignal, opts?: { background?: boolean }): Promise<Record<string, JobEnd>> {
     if (ids.length === 0) return {};
-    return JSON.parse(await this.read("internalJobsEnds", { ids }, "zh", { background: true, signal })) as Record<string, JobEnd>;
+    return JSON.parse(await this.read("internalJobsEnds", { ids }, "zh", { background: opts?.background ?? true, signal })) as Record<string, JobEnd>;
   }
 
   /// Profile quota hours, 15m spend rollups, and generation speed quarters for `GET /profiles/pace`
   /// (`store/profile-hours.ts` `readProfileHours`), read off the station's main thread so fragmented cold pages
   /// never stall interactive traffic after a restart or periodic refresh.
   async profileHours(req: ProfileHoursReadRequest, signal?: AbortSignal): Promise<ProfileHoursReadResult> {
-    if (req.quotaFromHour === undefined && req.spendFromHour === undefined && req.speedFromQuarter === undefined) return {};
+    if (req.quotaFromHour === undefined && req.spendFromHour === undefined && req.speedFromQuarter === undefined
+      && req.cacheFromHour === undefined && req.cacheFromQuarter === undefined) return {};
     return JSON.parse(await this.read("internalProfileHours", req, "zh", { signal })) as ProfileHoursReadResult;
   }
 
   /// Share the initial old-message scan between pages waiting for it.
   prepareLegacySaid(signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     // (by the reader's builder, stillfail-pion)
     const path = join(this.data, "stillfail.db");
     this.legacySaid ??= new RequestedBuilder(this.backfill, { args: ["--builder", "legacy-said", "--db", path] },
@@ -682,7 +706,7 @@ export class Readers {
   }
 
   prepareJobEndedTime(signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     const path = join(this.data, "stillfail.db");
     this.jobEndedTime ??= new RequestedBuilder(this.backfill, { args: ["--builder", "session-backfill", "--db", path] },
       "thread", "job ended time", (_thread, cancel) => ({ kind: "job-ended-time", cancel }));
@@ -691,7 +715,7 @@ export class Readers {
 
   /// Prepare only the requested old chats' letter-message keys, sharing progress and handover with other readers.
   preparePageLetters(threads: readonly number[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     // (by the reader's builder, stillfail-pion)
     const path = join(this.data, "stillfail.db");
     this.pageLetters ??= new RequestedBuilder(this.backfill, { args: ["--builder", "page-letters", "--db", path] },
@@ -701,91 +725,91 @@ export class Readers {
 
   /// Prepare the old connection bindings for session reads and auto-archiving together.
   prepareSessionBindings(signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.sessionBindings ??= new SessionBindingsBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.sessionBindings.readyIndex(signal), signal);
   }
 
   /// Prepare old pin and keep marks before automatic archiving.
   prepareArchiveMarks(signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.archiveMarks ??= new ArchiveMarkBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.archiveMarks.readyIndex(signal), signal);
   }
 
   /// Prepare the jobs of the sessions an archive check is waiting on.
   prepareSessionUpJobs(sessions: readonly string[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.sessionUpJobs ??= new SessionUpJobsBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.sessionUpJobs.ready(sessions, signal), signal);
   }
 
   /// Prepare old up jobs without holding the reader whose answer asked for it.
   prepareWorkspaceUpJobs(signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.workspaceUpJobs ??= new WorkspaceUpJobsBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.workspaceUpJobs.ready(["all"], signal), signal);
   }
 
   /// Prepare a requested own chat's first member after handover, sharing and cancelling its bounded batches.
   prepareJobNameFirst(owner: string, thread: number, signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.jobNameFirst ??= new JobNameFirstBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.jobNameFirst.ready([JSON.stringify([owner, thread])], signal), signal);
   }
 
   /// Prepare only old threads whose widget sources a delivery needs.
   prepareWidgetSources(threads: readonly number[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.widgetSources ??= new WidgetSourcesBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.widgetSources.ready(threads, signal), signal);
   }
 
   /// Prepare old card posts requested by a read; concurrent reads share this work.
   prepareCardPosts(threads: readonly number[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.cardPosts ??= new CardPostsBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.cardPosts.ready(threads, signal), signal);
   }
 
   /// Prepare only the old closed cards requested by the read.
   prepareClosedCards(threads: readonly number[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.closedCards ??= new ClosedCardsBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.closedCards.ready(threads, signal), signal);
   }
 
   /// Prepare only the old people-time lookups requested by the read.
   preparePeopleSince(threads: readonly number[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.peopleSince ??= new PeopleSinceBuilder(join(this.data,"stillfail.db"),this.backfill);
     return this.covered(this.peopleSince.ready(threads,signal),signal);
   }
 
   /// Prepare the sessions needed to choose a chat's copy destinations.
   prepareCcSessions(sessions: readonly string[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.ccIndex ??= new CcIndexBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.ccIndex.ready(sessions, signal), signal);
   }
 
   /// Prepare the ordered chat names for only the sessions a caller needs.
   prepareSessionChatNames(sessions: readonly string[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.ccIndex ??= new CcIndexBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.ccIndex.readyNames(sessions, signal), signal);
   }
 
   /// Prepare the latest conversation for only the old sessions a caller needs.
   prepareLatestThreads(sessions: readonly string[], signal?: AbortSignal): Promise<void> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+    if (this.closed) return Promise.reject(stopping());
     this.ccIndex ??= new CcIndexBuilder(join(this.data, "stillfail.db"), this.backfill);
     return this.covered(this.ccIndex.readyLatest(sessions, signal), signal);
   }
 
-  private async saidRead(op: string, args: unknown, lang: Ask["lang"], told: boolean, background: boolean, signal?: AbortSignal): Promise<Text> {
+  private async saidRead(op: string, args: unknown, lang: Ask["lang"], told: boolean, background: boolean, signal?: AbortSignal, onTag?: (tag: string) => void): Promise<Text> {
     while (!this.closed) {
-      try { return await this.enqueue(op, args, lang, told, op === CHECKPOINT, background, signal); }
+      try { return await this.enqueue(op, args, lang, told, op === CHECKPOINT, background, signal, onTag); }
       catch (error) {
         if (!(error instanceof HttpError)) throw error;
         if (error.message === LEGACY_EDITS_PENDING) {
@@ -798,6 +822,20 @@ export class Readers {
         }
         if (error.message === JOB_ENDED_TIME_PENDING) {
           await this.prepareJobEndedTime(signal);
+          continue;
+        }
+        if (error.message.startsWith(CLOUD_CHAT_PENDING) && this.cloudBack !== null) {
+          let threads: unknown;
+          try { threads = JSON.parse(error.message.slice(CLOUD_CHAT_PENDING.length)); } catch { throw error; }
+          if (!Array.isArray(threads) || threads.length === 0 || !threads.every((t) => Number.isSafeInteger(t))) throw error;
+          await this.cloudBack.chats(threads as number[], signal);
+          continue;
+        }
+        if (error.message.startsWith(CLOUD_TRANSCRIPTS_PENDING) && this.cloudBack !== null) {
+          let sessions: unknown;
+          try { sessions = JSON.parse(error.message.slice(CLOUD_TRANSCRIPTS_PENDING.length)); } catch { throw error; }
+          if (!Array.isArray(sessions) || sessions.length === 0 || !sessions.every((key) => typeof key === "string")) throw error;
+          await this.cloudBack.transcripts(sessions as string[], signal);
           continue;
         }
         if (error.message.startsWith(PAGE_LETTER_PENDING)) {
@@ -868,7 +906,7 @@ export class Readers {
         await this.prepareSaid(threads, signal);
       }
     }
-    throw new HttpError(502, "station stopping");
+    throw stopping();
   }
 
   private async covered(check: Promise<void>, signal?: AbortSignal): Promise<void> {
@@ -883,7 +921,7 @@ export class Readers {
     }
     catch (error) {
       if (error instanceof HttpError && error.message === "read cancelled") throw error;
-      if (this.closed) throw new HttpError(502, "station stopping");
+      if (this.closed) throw stopping();
       throw new HttpError(503, (error as Error).message);
     }
   }
@@ -905,7 +943,7 @@ export class Readers {
         await this.covered(this.minutes!.readyRemote(), signal);
       }
     }
-    throw new HttpError(502, "station stopping");
+    throw stopping();
   }
 
   /// What the program reads of usage is kept as it is written (store/usage-15m.ts): nothing to wait for.
@@ -925,7 +963,7 @@ export class Readers {
         await this.covered(this.outflowChats.ready(viewer, signal), signal);
       }
     }
-    throw new HttpError(502, "station stopping");
+    throw stopping();
   }
 
   private async recentChatRead(args: unknown, lang: Ask["lang"], told: boolean, signal?: AbortSignal): Promise<Text> {
@@ -941,7 +979,7 @@ export class Readers {
         await this.covered(this.recentChats.readyScope({ ws, home }, signal), signal);
       }
     }
-    throw new HttpError(502, "station stopping");
+    throw stopping();
   }
 
   private async sessionListRead(args: unknown, lang: Ask["lang"], told: boolean, background: boolean, signal?: AbortSignal): Promise<Text> {
@@ -953,12 +991,12 @@ export class Readers {
         await this.covered(this.sessionList.readyIndex(signal), signal);
       }
     }
-    throw new HttpError(502, "station stopping");
+    throw stopping();
   }
 
   /// `first`: before the reads waiting (CHECKPOINT).
-  private enqueue(op: string, args: unknown, lang: Ask["lang"], told: boolean, first = false, background = false, signal?: AbortSignal): Promise<Text> {
-    if (this.closed) return Promise.reject(new HttpError(502, "station stopping"));
+  private enqueue(op: string, args: unknown, lang: Ask["lang"], told: boolean, first = false, background = false, signal?: AbortSignal, onTag?: (tag: string) => void): Promise<Text> {
+    if (this.closed) return Promise.reject(stopping());
     if (signal?.aborted) return Promise.reject(cancelled());
     const tail = op === TAIL_READ;
     const place = PLACE_OPS.has(op);
@@ -984,6 +1022,7 @@ export class Readers {
       const done = () => { finished = true; signal?.removeEventListener("abort", abort); };
       const asked: Asked = {
         ask, session, home: home !== undefined && line.slots.includes(home) ? home : null, background, at: wall.now(), took: 0,
+        ...(onTag ? { onTag } : {}),
         resolve: (text) => { if (!finished) { done(); resolve(text); } },
         reject: (error) => { if (!finished) { done(); reject(error); } },
       };
@@ -1169,7 +1208,7 @@ export class Readers {
     if (this.peopleSince !== null) void this.peopleSince.close();
     if (this.ccIndex !== null) void this.ccIndex.close();
     for (const line of [this.asked, this.told, this.log, this.pages, this.tail, this.places, this.moved]) {
-      for (const asked of line.waiting.splice(0)) asked.reject(new HttpError(502, "station stopping"));
+      for (const asked of line.waiting.splice(0)) asked.reject(stopping());
       for (const { worker } of line.slots) void worker.terminate();
     }
   }

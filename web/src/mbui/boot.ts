@@ -21,10 +21,28 @@ function lang(): Lang {
   return langFor(navigator.language || "", kept);
 }
 
-/** Under the mark: what happened and 重新加载 (said once). */
+/** Under the mark: what happened and 重新加载 (said once; a terminal failure upgrades a prior slow-load notice). */
 function offerReload(failed: boolean): void {
   const b = boot();
-  if (!b || b.querySelector(".again")) return;
+  if (!b) return;
+  const mark = b.querySelector<HTMLElement>(".mark");
+  if (mark && mark.classList.contains("still")) {
+    mark.style.transition = "";
+    mark.style.opacity = "1";
+  }
+  const existing = b.querySelector(".again");
+  if (existing) {
+    if (failed) {
+      const said = b.querySelector<HTMLElement>(".said");
+      if (said) {
+        const l = lang();
+        const product = productOf(location.hostname).name;
+        said.textContent = bootText(l, "web-boot.boot.failed", { product });
+      }
+      b.classList.add("stuck");
+    }
+    return;
+  }
   const l = lang();
   // (the product this host is: monoid on monoid's, client/i18n/brand.ts)
   const product = productOf(location.hostname).name;
@@ -50,6 +68,20 @@ export function bootWaits(): void {
 export function bootFailed(): void {
   clearTimeout(waiting);
   offerReload(true);
+}
+
+/** Out of sight while the page shows something in its place (handoff-page.ts), with no reload offered meanwhile; kept
+ *  in the page to come back (bootShow) should the person go on to the app. */
+export function bootHide(): void {
+  clearTimeout(waiting);
+  const b = boot();
+  if (b) b.hidden = true;
+}
+
+/** Back in sight, as the app is loaded after all. */
+export function bootShow(): void {
+  const b = boot();
+  if (b) b.hidden = false;
 }
 
 /** Taken away from the page at once (the guide put up in the app's place). */
@@ -124,18 +156,19 @@ export function bootMarkOut(): Promise<void> {
 interface Presents { present(...args: unknown[]): unknown }
 
 /** Taken away as the app's first frame is drawn (mbui's host draws every frame through `present`, which the app
- *  calls by name each time: host_js.mbt js_present): the host's own `present` is put back by that first call, so no
- *  frame after it runs anything of this. What is taken away is the bare ground by then (bootMarkOut): nothing of the
- *  mark is ever drawn over the app. */
-export function bootGoesWithFirstFrame(host: Presents | undefined): void {
+ *  calls by name each time: host_js.mbt js_present): the host's own `present` is put back by that first successful
+ *  call, so no frame after it runs anything of this. What is taken away is the bare ground by then (bootMarkOut):
+ *  nothing of the mark is ever drawn over the app. `onPresented` fires synchronously on that first successful frame. */
+export function bootGoesWithFirstFrame(host: Presents | undefined, onPresented?: () => void): void {
   if (!host || typeof host.present !== "function") {
     bootGone();
     return;
   }
   const present = host.present;
   host.present = function (this: unknown, ...args: unknown[]) {
-    host.present = present;
     const drawn = present.apply(this, args);
+    host.present = present;
+    onPresented?.();
     // (the canvas shows what was drawn as the browser paints this frame: the ground goes from the one after)
     requestAnimationFrame(groundOff);
     return drawn;

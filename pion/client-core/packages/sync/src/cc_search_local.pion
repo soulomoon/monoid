@@ -1,0 +1,652 @@
+// Read the local message index after sending the first chat matches. A station reply only merges what is already held.
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+struct SearchChatCache {
+  mut chat_gen : Int64
+  session_gen : Int64
+  words : Array[String]
+  exclude : String
+  limit : Int
+  picker : Bool
+  lang : String
+  opened_places : Map[String, Int]
+  max_open : Int
+  brief_names : Map[String, String]
+  mut complete : Bool
+  mut ranked : Array[(Int, Int, store::SearchChatHit)]
+}
+
+struct LocalSearch {
+  workspace : String
+  mut ready : Bool
+  mut station_keys : String
+  mut hits : Option[Array[store::ListedMessage]]
+  mut chat_context : String
+  mut chat_cache : Option[SearchChatCache]
+}
+
+fn is_ascii_ws_sl(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn is_ascii_ident_sl(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn ascii_lower_byte_sl(c : Int) -> Int {
+  if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn skip_ws_sl(s : String, start : Int) -> Int {
+  let mut i = start
+  while i < s.length() && is_ascii_ws_sl(s.code_unit_at(i)) { i += 1 }
+  i
+}
+
+fn read_word_lower_sl(s : String, start : Int) -> (String, Int) {
+  let mut i = skip_ws_sl(s, start)
+  let sb = StringBuilder::new()
+  while i < s.length() && is_ascii_ident_sl(s.code_unit_at(i)) {
+    sb.write_byte(ascii_lower_byte_sl(s.code_unit_at(i)) as Byte)
+    i += 1
+  }
+  (sb.to_string(), i)
+}
+
+fn read_table_lower_sl(s : String, start : Int) -> (String, Int) {
+  let mut i = skip_ws_sl(s, start)
+  if i >= s.length() { return ("", i) }
+  let c0 = s.code_unit_at(i)
+  let close = if c0 == 34 { 34 } else if c0 == 96 { 96 } else if c0 == 91 { 93 } else { 0 }
+  if close != 0 {
+    i += 1
+    let sb = StringBuilder::new()
+    while i < s.length() && s.code_unit_at(i) != close {
+      let c = s.code_unit_at(i)
+      if c >= 128 { return ("", i) }
+      sb.write_byte(ascii_lower_byte_sl(c) as Byte)
+      i += 1
+    }
+    if i >= s.length() { return ("", i) }
+    return (sb.to_string(), i + 1)
+  }
+  read_word_lower_sl(s, i)
+}
+
+/// Fail-closed target table extractor for a single SQL statement:
+/// - `Some("")` for single non-rollback transaction control statements (`BEGIN`/`COMMIT`/`END`/`SAVEPOINT`/`RELEASE`);
+/// - `Some(table_lower)` for single `INSERT`/`REPLACE`/`UPDATE`/`DELETE` statements with an identifiable target table;
+/// - `None` for multi-statement strings, DDL, `ROLLBACK`, or unrecognized statements (caller must fail closed).
+fn sql_target_table_lower(stmt : String) -> Option[String] {
+  let mut end = stmt.length()
+  while end > 0 && is_ascii_ws_sl(stmt.code_unit_at(end - 1)) { end -= 1 }
+  if end > 0 && stmt.code_unit_at(end - 1) == 59 { end -= 1 }
+  for k in 0..<end {
+    if stmt.code_unit_at(k) == 59 { return None }
+  }
+  let (kw, after_kw) = read_word_lower_sl(stmt, 0)
+  if kw == "begin" || kw == "commit" || kw == "end" || kw == "savepoint" || kw == "release" {
+    return Some("")
+  }
+  let mut pos = after_kw
+  if kw == "insert" {
+    let (w1, p1) = read_word_lower_sl(stmt, pos)
+    if w1 == "or" {
+      let (w2, p2) = read_word_lower_sl(stmt, p1)
+      if w2 != "replace" && w2 != "ignore" && w2 != "abort" && w2 != "fail" && w2 != "rollback" {
+        return None
+      }
+      let (w3, p3) = read_word_lower_sl(stmt, p2)
+      if w3 != "into" { return None }
+      pos = p3
+    } else if w1 == "into" {
+      pos = p1
+    } else {
+      return None
+    }
+  } else if kw == "replace" {
+    let (w1, p1) = read_word_lower_sl(stmt, pos)
+    if w1 != "into" { return None }
+    pos = p1
+  } else if kw == "delete" {
+    let (w1, p1) = read_word_lower_sl(stmt, pos)
+    if w1 != "from" { return None }
+    pos = p1
+  } else if kw == "update" {
+    let (w1, p1) = read_word_lower_sl(stmt, pos)
+    if w1 == "or" {
+      let (w2, p2) = read_word_lower_sl(stmt, p1)
+      if w2 != "replace" && w2 != "ignore" && w2 != "abort" && w2 != "fail" && w2 != "rollback" {
+        return None
+      }
+      pos = p2
+    }
+  } else {
+    return None
+  }
+  let (t0, after_t0) = read_table_lower_sl(stmt, pos)
+  if t0.length() == 0 { return None }
+  let dot_at = skip_ws_sl(stmt, after_t0)
+  let table = if dot_at < end && stmt.code_unit_at(dot_at) == 46 {
+    let (t1, _) = read_table_lower_sl(stmt, dot_at + 1)
+    t1
+  } else {
+    t0
+  }
+  if table.length() == 0 { None } else { Some(table) }
+}
+
+/// Fail-closed check: returns `false` only for single non-rollback transaction statements or
+/// single INSERT/REPLACE/UPDATE/DELETE statements whose target table is provably not `chat`.
+fn sql_may_touch_chat(stmt : String) -> Bool {
+  match sql_target_table_lower(stmt) {
+    Some(table) => table == "chat"
+    None => true
+  }
+}
+
+/// Fail-closed check: returns `false` only for single non-rollback transaction statements or
+/// single INSERT/REPLACE/UPDATE/DELETE statements whose target table is provably not `session`.
+fn sql_may_touch_session(stmt : String) -> Bool {
+  match sql_target_table_lower(stmt) {
+    Some(table) => table == "session"
+    None => true
+  }
+}
+
+fn ClientCore::ensure_search_chat_observer(self : ClientCore) -> Unit {
+  let searches = self.station_searches
+  match searches.observed_db {
+    Some(prev) if physical_equal(prev, self.db) => return
+    _ => ()
+  }
+  searches.chat_table_gen.gen += 1L
+  searches.session_table_gen.gen += 1L
+  searches.moved_table_gen.gen += 1L
+  searches.workspace_table_gen.gen += 1L
+  searches.transcript_table_gen.gen += 1L
+  searches.entry_table_gen.gen += 1L
+  self.opened_kept.clear()
+  self.transcripts.timelines.clear()
+  self.chat_page_reads.outline_people.clear()
+  for key in searches.local.keys() {
+    match searches.local.get(key) {
+      Some(held) => held.chat_cache = None
+      None => ()
+    }
+  }
+  searches.observed_db = Some(self.db)
+  let chat_cell = searches.chat_table_gen
+  let session_cell = searches.session_table_gen
+  let moved_cell = searches.moved_table_gen
+  let workspace_cell = searches.workspace_table_gen
+  let transcript_cell = searches.transcript_table_gen
+  let entry_cell = searches.entry_table_gen
+  self.db.observe_writes(fn(stmt : String) -> Unit {
+    match sql_target_table_lower(stmt) {
+      Some("") => ()
+      Some(table) => {
+        if table == "chat" {
+          chat_cell.gen += 1L
+        } else if table == "session" {
+          session_cell.gen += 1L
+        } else if table == "moved" {
+          moved_cell.gen += 1L
+        } else if table == "workspace" {
+          workspace_cell.gen += 1L
+        } else if table == "transcript" {
+          transcript_cell.gen += 1L
+        } else if table == "entry" {
+          entry_cell.gen += 1L
+        }
+      }
+      None => {
+        chat_cell.gen += 1L
+        session_cell.gen += 1L
+        moved_cell.gen += 1L
+        workspace_cell.gen += 1L
+        transcript_cell.gen += 1L
+        entry_cell.gen += 1L
+      }
+    }
+  })
+}
+
+fn SearchChatCache::hits(self : SearchChatCache) -> Array[store::SearchChatHit] {
+  let out : Array[store::SearchChatHit] = []
+  for item in self.ranked {
+    out.push(item.2)
+  }
+  out
+}
+
+struct VerifiedSearchRow {
+  id : String
+  live : Option[(Option[Int], Int64, String, base_codec::Json)]
+}
+
+fn SearchChatCache::apply_committed(
+  self : SearchChatCache,
+  station : String,
+  verified : Array[VerifiedSearchRow],
+  gen_before : Int64,
+  gen_after : Int64,
+  cur_session_gen : Int64,
+) -> Bool {
+  if self.chat_gen != gen_before || (self.max_open > 0 && self.session_gen != cur_session_gen) {
+    return false
+  }
+  if self.limit <= 0 {
+    self.chat_gen = gen_after
+    return true
+  }
+  let station_name = match self.brief_names.get(station) {
+    Some(name) => name
+    None => {
+      self.chat_gen = gen_after
+      return true
+    }
+  }
+  if verified.length() == 0 {
+    self.chat_gen = gen_after
+    return true
+  }
+  let touched : Map[String, Bool] = Map::new()
+  for row in verified {
+    touched.set(row.id, true)
+  }
+  let old_cutoff : Option[(Int, Int, store::SearchChatHit)] = if !self.complete && self.ranked.length() >= self.limit {
+    Some(self.ranked[self.limit - 1])
+  } else {
+    None
+  }
+  let next : Array[(Int, Int, store::SearchChatHit)] = []
+  for item in self.ranked {
+    if !(item.2.station == station && touched.get(item.2.id).is_some()) {
+      next.push(item)
+    }
+  }
+  for row in verified {
+    match row.live {
+      Some((thread, last_active, stored_json, stored_doc)) =>
+      match views::listed_search_entry(
+        station, station_name, row.id, thread, last_active, stored_json, stored_doc,
+        self.words, self.exclude, self.lang, self.picker, self.opened_places, self.max_open,
+      ) {
+        Some(entry) => next.push(entry)
+        None => ()
+      }
+      None => ()
+    }
+  }
+  let sorted = views::js_sort(next, views::listed_search_cmp)
+  if !self.complete {
+    if sorted.length() < self.limit {
+      return false
+    }
+    match old_cutoff {
+      Some(cutoff) => if views::listed_search_cmp(sorted[self.limit - 1], cutoff) > 0 {
+        return false
+      }
+      None => return false
+    }
+  }
+  let kept : Array[(Int, Int, store::SearchChatHit)] = []
+  let mut complete = self.complete
+  if sorted.length() > self.limit {
+    complete = false
+  }
+  for i in 0..<sorted.length() {
+    if i >= self.limit { break }
+    kept.push(sorted[i])
+  }
+  self.ranked = kept
+  self.complete = complete
+  self.chat_gen = gen_after
+  true
+}
+
+let MAX_INCREMENTAL_SEARCH_PK_ROWS : Int = 32
+
+fn ClientCore::search_chats_committed(
+  self : ClientCore,
+  station : String,
+  rows : Array[RowTold],
+  gen_before : Int64,
+  gen_after : Int64,
+) -> Unit {
+  let local = self.station_searches.local
+  let cur_session_gen = self.station_searches.session_table_gen.gen
+  let mut needs_verify = false
+  for key in local.keys() {
+    match local.get(key) {
+      Some(held) => match held.chat_cache {
+        Some(cache) => if cache.chat_gen == gen_before && cache.limit > 0 && cache.brief_names.get(station).is_some() && (cache.max_open == 0 || cache.session_gen == cur_session_gen) {
+          needs_verify = true
+          break
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  let unique_ids : Array[String] = []
+  if rows.length() > 0 && needs_verify {
+    let seen : Map[String, Bool] = Map::new()
+    for row in rows {
+      if seen.get(row.id).is_none() {
+        seen.set(row.id, true)
+        unique_ids.push(row.id)
+      }
+    }
+  }
+  // Bulk snapshots (>32 distinct rows) fall back to one batched scan instead of N primary-key lookups.
+  if unique_ids.length() > MAX_INCREMENTAL_SEARCH_PK_ROWS {
+    for key in local.keys() {
+      match local.get(key) {
+        Some(held) => match held.chat_cache {
+          Some(cache) => if cache.brief_names.get(station).is_some() {
+            held.chat_cache = None
+          } else if cache.chat_gen == gen_before && (cache.max_open == 0 || cache.session_gen == cur_session_gen) {
+            cache.chat_gen = gen_after
+          } else {
+            held.chat_cache = None
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+    return
+  }
+  let verified : Array[VerifiedSearchRow] = []
+  let mut pk_ok = true
+  for cid in unique_ids {
+    match store::search_chat_pk(self.db, station, cid) {
+      sql::SqlResult::Ok(Some((thread, last_active, json))) =>
+      match base_codec::json_parse(json) {
+        base_codec::JsonParseResult::Ok(doc) => verified.push(VerifiedSearchRow::{ id: cid, live: Some((thread, last_active, json, doc)) })
+        base_codec::JsonParseResult::Err(_) => { pk_ok = false; break }
+      }
+      sql::SqlResult::Ok(None) => verified.push(VerifiedSearchRow::{ id: cid, live: None })
+      sql::SqlResult::Err(_) => { pk_ok = false; break }
+    }
+  }
+  for key in local.keys() {
+    match local.get(key) {
+      Some(held) => match held.chat_cache {
+        Some(cache) => if !pk_ok || !cache.apply_committed(station, verified, gen_before, gen_after, cur_session_gen) {
+          held.chat_cache = None
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+}
+
+fn ClientCore::search_touches_stations(self : ClientCore, topic : protocol::Topic, stations : Array[String]) -> Bool {
+  if topic.name != "search" && topic.name != "chatSearch" {
+    return false
+  }
+  let only = topic_text(topic, "station")
+  for station in stations {
+    if (only.length() == 0 || only == station) && self.search_matches_station(topic, station) {
+      return true
+    }
+  }
+  false
+}
+
+fn ClientCore::search_local_state(self : ClientCore, topic : protocol::Topic, ws : String, defer_messages : Bool = true) -> LocalSearch {
+  let key = protocol::topic_key(topic)
+  let local = self.station_searches.local
+  match local.get(key) {
+    Some(held) if held.workspace == ws => return held
+    _ => ()
+  }
+  let held = LocalSearch::{ workspace: ws, ready: !defer_messages, station_keys: "", hits: None, chat_context: "", chat_cache: None }
+  let epoch = self.account_epoch
+  local.set(key, held)
+  if !defer_messages {
+    return held
+  }
+  let _ = self.rt.fork_quiet_named("search-local", fn(done : (effect::Exit[Unit]) -> Unit) {
+    match local.get(key) {
+      Some(current) if physical_equal(current, held) && self.account_epoch == epoch => {
+        if self.topic_held_now(key) {
+          held.ready = true
+          self.push_subs_where(fn(t : protocol::Topic) -> Bool { protocol::topic_key(t) == key })
+        } else {
+          local.remove(key)
+        }
+      }
+      _ => ()
+    }
+    done(effect::Exit::Succeeded(()))
+  })
+  held
+}
+
+fn ClientCore::search_chat_state(
+  self : ClientCore,
+  topic : protocol::Topic,
+  ws : String,
+  briefs : Array[views::StationBrief],
+  defer_messages : Bool,
+  opened : Array[(String, String)] = [],
+  scope_ok : Bool = true,
+) -> LocalSearch {
+  self.ensure_search_chat_observer()
+  let held = self.search_local_state(topic, ws, defer_messages=defer_messages)
+  let parts : Array[base_codec::Json] = [
+    base_codec::json_str(self.lang),
+    base_codec::json_int64(self.account_epoch),
+    base_codec::json_bool(scope_ok),
+  ]
+  for pair in opened {
+    parts.push(base_codec::json_str(pair.0))
+    parts.push(base_codec::json_str(pair.1))
+  }
+  for brief in briefs {
+    parts.push(base_codec::json_str(brief.address))
+    parts.push(base_codec::json_str(brief.name))
+    parts.push(base_codec::json_int(self.station_gen(brief.address)))
+  }
+  let context = base_codec::json_stringify(base_codec::json_arr(parts))
+  if context != held.chat_context {
+    held.chat_context = context
+    held.chat_cache = None
+  }
+  held
+}
+
+fn ClientCore::search_cached_hits(
+  self : ClientCore,
+  state : LocalSearch,
+  briefs : Array[views::StationBrief],
+  words : Array[String],
+  exclude : String,
+  limit : Int,
+  picker : Bool,
+  opened : Array[(String, String)],
+) -> sql::SqlResult[Array[store::SearchChatHit]] {
+  self.ensure_search_chat_observer()
+  let cur_gen = self.station_searches.chat_table_gen.gen
+  let cur_session_gen = self.station_searches.session_table_gen.gen
+  match state.chat_cache {
+    Some(cache) if cache.chat_gen == cur_gen && (cache.max_open == 0 || cache.session_gen == cur_session_gen) && cache.limit == limit && cache.exclude == exclude && cache.picker == picker && cache.lang == self.lang =>
+    return sql::SqlResult::Ok(cache.hits())
+    _ => ()
+  }
+  let stations : Array[String] = []
+  let brief_names : Map[String, String] = Map::new()
+  for brief in briefs {
+    stations.push(brief.address)
+    brief_names.set(brief.address, brief.name)
+  }
+  let places = views::listed_search_opened_places(opened)
+  if stations.length() == 0 {
+    let cache = SearchChatCache::{
+      chat_gen: cur_gen, session_gen: cur_session_gen, words, exclude, limit, picker, lang: self.lang,
+      opened_places: places, max_open: opened.length(), brief_names, complete: true, ranked: [],
+    }
+    state.chat_cache = Some(cache)
+    return sql::SqlResult::Ok([])
+  }
+  let res = if picker {
+    let eligible = fn(doc : base_codec::Json) -> Bool {
+      let led = match base_codec::json_get(doc, "opener") {
+        Some(op) => present::cj_true(op, "led")
+        None => false
+      }
+      !led && (words.length() > 0 || !present::cj_true(doc, "hidden"))
+    }
+    views::listed_search_ranked_hits(
+      self.db, briefs, stations, words, exclude, limit, self.lang,
+      eligible=eligible, opened=opened, filter_empty_eligible=true,
+    )
+  } else {
+    views::listed_search_ranked_hits(self.db, briefs, stations, words, exclude, limit, self.lang)
+  }
+  match res {
+    sql::SqlResult::Ok((ranked, complete)) => {
+      let cache = SearchChatCache::{
+        chat_gen: self.station_searches.chat_table_gen.gen,
+        session_gen: self.station_searches.session_table_gen.gen,
+        words, exclude, limit, picker, lang: self.lang,
+        opened_places: places, max_open: opened.length(), brief_names, complete, ranked,
+      }
+      state.chat_cache = Some(cache)
+      sql::SqlResult::Ok(cache.hits())
+    }
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+  }
+}
+
+fn ClientCore::search_picker_chat_matches(
+  self : ClientCore,
+  state : LocalSearch,
+  briefs : Array[views::StationBrief],
+  words : Array[String],
+  exclude : String,
+  limit : Int,
+  opened : Array[(String, String)],
+) -> sql::SqlResult[Array[store::SearchChatHit]] {
+  self.search_cached_hits(state, briefs, words, exclude, limit, true, opened)
+}
+
+fn ClientCore::search_chat_matches(
+  self : ClientCore, state : LocalSearch, briefs : Array[views::StationBrief], words : Array[String], limit : Int,
+) -> sql::SqlResult[Array[store::SearchChatHit]] {
+  self.search_cached_hits(state, briefs, words, "", limit, false, [])
+}
+
+fn ClientCore::search_message_author(self : ClientCore, entry : base_codec::Json, chat : base_codec::Json, station : String, local : Bool) -> String {
+  let ws = self.membership.station_workspace(station, fallback_ws=self.workspace)
+  let slack_users : Array[String] = []
+  if local {
+    for user in present::cj_arr(self.choose_overview_or_null(station), "slackUsers") {
+      match user {
+        base_codec::Json::Str(id) => slack_users.push(id)
+        _ => ()
+      }
+    }
+  }
+  let viewer : Array[(String, base_codec::Json)] = []
+  if self.viewer_sub.length() > 0 {
+    viewer.push(("id", base_codec::json_str(self.viewer_sub)))
+  }
+  if self.viewer_marks.me.length() > 0 {
+    viewer.push(("email", base_codec::json_str(self.viewer_marks.me)))
+  }
+  let me = base_codec::json_obj(viewer)
+  present::search_author_name(entry, chat, me, slack_users, self.live_members(ws), self.lang, self.brand_name_now())
+}
+
+fn ClientCore::with_local_search_messages(
+  self : ClientCore, doc : base_codec::Json, topic : protocol::Topic, ws : String,
+  briefs : Array[views::StationBrief], words : Array[String], limit : Int, only_station : String = "",
+) -> base_codec::Json {
+  if words.length() == 0 || briefs.length() == 0 || limit <= 0 {
+    return doc
+  }
+  let by_station : Map[String, views::StationBrief] = Map::new()
+  let stations : Array[String] = []
+  for brief in briefs {
+    if only_station.length() == 0 || only_station == brief.address {
+      stations.push(brief.address)
+      by_station.set(brief.address, brief)
+    }
+  }
+  if stations.length() == 0 {
+    return doc
+  }
+  let held = self.search_local_state(topic, ws)
+  if !held.ready {
+    return doc
+  }
+  let keys = stations.join("\n")
+  if keys != held.station_keys {
+    held.station_keys = keys
+    held.hits = None
+  }
+  let hits = match held.hits {
+    Some(rows) => rows
+    None => match store::search_listed_messages(
+      self.db, stations, words, topic_text(topic, "exclude"), limit + 1,
+      exclude_led=(topic.name == "chatSearch"),
+      post_filter=unicode_terms_filter(words),
+      char_groups=views::unicode_search_char_groups(words),
+    ) {
+      sql::SqlResult::Ok(rows) => {
+        held.hits = Some(rows)
+        rows
+      }
+      sql::SqlResult::Err(_) => return doc
+    }
+  }
+  let messages : Array[base_codec::Json] = []
+  let clock = self.station_clock()
+  let hint = store::device_archive_hint(self.db)
+  for hit in hits {
+    if messages.length() >= limit {
+      break
+    }
+    let brief = match by_station.get(hit.station) { Some(b) => b; None => continue }
+    let doc = search_decode(hit.chat_json)
+    let chat = match self.search_listed_whole(briefs, hit.station, 0, hit.chat_id, views::with_search_thread(doc, hit.thread), hit.pinned_at, hit.last_active, hit.unread, hint) {
+      Some(whole) => present::as_shaped("ChatItem", present::present_times(whole, clock), tolerant=true)
+      None => views::search_message_chat(
+        brief, briefs.length() > 1, hit.chat_id, hit.thread, doc, hit.last_active,
+        self.viewer_marks, self.lang, pinned_at=hit.pinned_at, unread=hit.unread,
+      )
+    }
+    let fields = search_marked(hit.text, words)
+    fields.push(("station", base_codec::json_str(hit.station)))
+    fields.push(("thread", base_codec::json_int(hit.thread)))
+    fields.push(("seq", base_codec::json_int(hit.seq)))
+    fields.push(("chat", chat))
+    fields.push(("by", base_codec::json_str(self.search_message_author(search_decode(hit.entry_json), doc, hit.station, true))))
+    match hit.at {
+      Some(at) => fields.push(("createdAt", base_codec::json_int64(at)))
+      None => ()
+    }
+    messages.push(present::present_times(base_codec::json_obj(fields), clock))
+  }
+  search_fields(doc, [("messages", base_codec::json_arr(messages)), ("messagesMore", base_codec::json_bool(hits.length() > limit))])
+}
+
+fn search_decode(json : String) -> base_codec::Json {
+  match base_codec::json_parse(json) {
+    base_codec::JsonParseResult::Ok(value) => value
+    base_codec::JsonParseResult::Err(_) => base_codec::json_null()
+  }
+}

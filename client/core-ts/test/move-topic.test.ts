@@ -672,3 +672,69 @@ test("chat.dismissMoveFailed persists across Core restart on the same AccountDb,
   assert.deepEqual(values2.get(2)?.moveFailed, { to: "st2", toName: "Cedar", error: "连接超时", at: 2000 });
   core2.close();
 });
+
+test("stationMove targetsOnly returns local targets immediately without GET /move and chatRow follows moved chats", async () => {
+  let moveGets = 0;
+  const wire = (host: FakeHost) => {
+    const inner = new HostWire(host);
+    return { request: (station: StationAddr, head: RequestHead, body: Uint8Array) => inner.request(station, { ...head, headers: [...head.headers, [AT, station.station]] }, body) } as StationWire;
+  };
+  const chatData = chatAnswers([{ thread: 1, session: "k1", title: "Moved Chat" }]);
+  const s = await started(
+    undefined,
+    0,
+    wire,
+    (x) => {
+      x.cloud.role = "owner";
+      x.cloud.also = {
+        stations: [
+          { id: "st", name: "studio", online: true, last_seen: null },
+          { id: "st2", name: "Cedar", online: true, last_seen: null },
+        ],
+      };
+      stationReplies(x.host, (req: HttpRequest) => {
+        const station = req.headers.find(([k]) => k === AT)?.[1] ?? "st";
+        const path = req.url.replace("https://stillfail.test/admin/api", "");
+        if (path === "/overview") return { ...overview, move: { offered: true, chats: [] }, disk: { freeBytes: 4096 } };
+        if (path === "/move" || path.startsWith("/move?")) {
+          moveGets++;
+          return { ws: "ws", to: "", modules: [], moving: null, stopped: [], last: null };
+        }
+        if (path === "/chats") return station === "st" ? chatData["GET /chats"] : [];
+        if (path === "/threads") return station === "st" ? chatData["GET /threads"] : [];
+        if (path === "/sessions") return station === "st" ? chatData["GET /sessions"] : [];
+        return undefined;
+      });
+    },
+  );
+  const ui = s.core.connect();
+  const values = new Map<number, J>();
+  const take = () => {
+    for (const [, m] of s.host.takeEmitted()) {
+      const msg = m as Record<string, unknown>;
+      if ("value" in msg) values.set(msg.id as number, msg.value);
+      else if ("delta" in msg) values.set(msg.id as number, applyOps(values.get(msg.id as number), msg.delta as never));
+    }
+  };
+  subscribe(s.core, ui, 1, { topic: "stationMove", station: S, to: "", module: "", targetsOnly: true } as never);
+  subscribe(s.core, ui, 2, { topic: "chatRow", station: S, session: "k1" } as never);
+  await s.host.time.pass(500);
+  take();
+  assert.equal(moveGets, 0, "targetsOnly must not trigger GET /move");
+  assert.equal(values.get(1)?.targets?.length, 1);
+  assert.equal(values.get(1)?.targets?.[0]?.station, "st2");
+  assert.equal(values.get(1)?.targets?.[0]?.name, "Cedar");
+  assert.equal(values.get(2)?.station, S);
+
+  // Move chat k1 from st -> st2: chatRow(st, k1) follows chatNow to st2 so callers see the moved station.
+  const S2 = "ws/st2";
+  const movedRows = s.core.inner.data.get({ topic: "chatRows", station: S });
+  s.core.inner.data.set({ topic: "chatRows", station: S2 }, movedRows);
+  s.core.inner.data.putMoved(S, "k1", { station: S2, there: 1, thread: 1, at: 1000 });
+  s.core.inner.data.set({ topic: "chatRows", station: S }, []);
+  await s.host.time.pass(200);
+  take();
+  assert.equal(values.get(2)?.station, S2, "chatRow follows moved chat to destination station");
+  assert.equal(values.get(2)?.stationName, "Cedar");
+  s.core.close();
+});

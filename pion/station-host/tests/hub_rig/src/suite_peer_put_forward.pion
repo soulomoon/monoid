@@ -1,0 +1,532 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn phnb_send_peer_put(
+  q : host_mesh::PeerQueue,
+  wake_id : Int64,
+  ws : String,
+  peer : String,
+  req_str : String,
+  sp : Option[host_mesh::Spooled],
+  timeout_ms : Int64,
+) -> Result[base_codec::Json, String] {
+  let inbox = host_mesh::PlaneInbox::new()
+  let _ = q.try_put(host_mesh::PeerRequest::local(ws, peer, req_str, inbox, spool=sp))
+  if wake_id != 0L {
+    sth_push_sys(wake_id, ptr_null(), 0L)
+  } else {
+    host_sessions::wake()
+  }
+  match inbox.input.recv_timeout(timeout_ms) {
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(ans), _))) => Ok(ans.json())
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, Err(e), _))) => Err(e)
+    _ => Err("peer put/read timed out")
+  }
+}
+
+// End-to-end regression for `PeerPutForwardPool` separation from `WaitPool` + spooled & multi-chunk
+// `session.put` stale-link handover forwarding:
+// 1. Holds 6 outbound A->B `session.put` forwards (3 spooled AskFile + 3 chunked Ask, exceeding
+//    WaitPool's 4-worker limit!) blocked at a barrier while Station A is live.
+// 2. WHILE all 6 outbound forwards are blocked in flight, fires 6 concurrent inbound local `session.put`
+//    transfers (3 spooled + 3 multi-chunk) AND 4 normal peer reads (`projects.names` + `session.list`)
+//    into Station A's real `host_sessions::run` -> ALL 10 MUST complete before the barrier releases!
+//    (If remote `session.put` forwarding shared `WaitPool`, this deterministically deadlocks!)
+// 3. Releases the 6 outbound A->B forwards, verifies all receipts and bytes, replays the exact
+//    forwarded requests into Station B's real `host_sessions::run`, and verifies BOTH Station A and
+//    Station B claim all 6 attachments into `uploads/` with exact byte match.
+fn verify_real_put_and_message_forwarding(w : World) -> Unit {
+  let root = station_sys::tmpdir() + "/hub-rig-phnb-put-" + clock_monotonic_us().to_string()
+  let data_a = root + "/a"
+  let data_b = root + "/b"
+  let workdir_a = data_a + "/sessions/chat-on-a/workspace"
+  let workdir_b = data_b + "/sessions/chat-on-b/workspace"
+  rig_assert(
+    station_sys::mkdir_p(data_a + "/mesh") && station_sys::mkdir_p(data_a + "/remote/spool") &&
+    station_sys::mkdir_p(workdir_a + "/uploads") &&
+    station_sys::mkdir_p(data_b + "/mesh") && station_sys::mkdir_p(data_b + "/remote/spool") &&
+    station_sys::mkdir_p(workdir_b + "/uploads"),
+    "mkdir put fwd",
+  )
+  rig_assert(station_sys::write_file_atomic(data_a + "/mesh/cloud.json", "{\"workspace\":\"ws1\"}".to_bytes()), "cloud A")
+  rig_assert(station_sys::write_file_atomic(data_b + "/mesh/cloud.json", "{\"workspace\":\"ws1\"}".to_bytes()), "cloud B")
+
+  // Station A: handed-over chat-on-b -> st-b, plus live local chat-on-a (thread 20).
+  let db_a = match sql_db::Db::create(data_a + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db_a) { Ok(_) => (); Err(e) => panic(e.message) }
+  rig_assert(db_a.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('chat-on-b','st-b','ws1',10,10,10)", []).is_ok(), "handover A->B")
+  rig_assert(db_a.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat-on-a','ember','thread','claude','cc',?1,'chat-on-a',1,1,'ws1')", [base_codec::json_str(workdir_a)]).is_ok(), "session A")
+  rig_assert(db_a.run("INSERT INTO threads(id,surface,channel,thread_ts,home,title,created_at) VALUES(20,'ember','CHAT','20.1','chat-on-a','Live On A',1)", []).is_ok(), "thread A")
+  rig_assert(db_a.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(20,'chat-on-a','ember',1)", []).is_ok(), "link A")
+  db_a.close()
+
+  // Station B: live local chat-on-b (thread 10, no pre-staged files!).
+  let db_b = match sql_db::Db::create(data_b + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db_b) { Ok(_) => (); Err(e) => panic(e.message) }
+  rig_assert(db_b.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat-on-b','ember','thread','claude','cc',?1,'chat-on-b',1,1,'ws1')", [base_codec::json_str(workdir_b)]).is_ok(), "session B")
+  rig_assert(db_b.run("INSERT INTO threads(id,surface,channel,thread_ts,home,title,created_at) VALUES(10,'ember','CHAT','10.1','chat-on-b','Live On B',1)", []).is_ok(), "thread B")
+  rig_assert(db_b.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'chat-on-b','ember',1)", []).is_ok(), "link B")
+  db_b.close()
+
+  let real_a = station_sys::realpath(data_a).unwrap_or(data_a)
+  let real_b = station_sys::realpath(data_b).unwrap_or(data_b)
+  let fwd_spooled : Mutex[Array[(String, String)]] = Mutex::new([])
+  let fwd_chunked : Mutex[Array[String]] = Mutex::new([])
+  let fwd_msg : Mutex[Array[String]] = Mutex::new([])
+
+  // Phase A: Live Station A with 4-worker WaitPool + dedicated 4-worker PeerPutForwardPool.
+  scope(w, fn(s : Scope) -> Unit {
+    let plane_a = host_mesh::PlaneInbox::new()
+    let admin_a_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+    let events_a_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+    let box_a_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+    let admin_a = match admin_a_res { Ok(m) => m; Err(e) => panic(e) }
+    let events_a = match events_a_res { Ok(m) => m; Err(e) => panic(e) }
+    let box_a = match box_a_res { Ok(m) => m; Err(e) => panic(e) }
+    let ready_a : Channel[Bool] = Channel::new(1)
+    let stop_a = host_runtime::CancelToken::new()
+    let put_qa_ch : Channel[(host_mesh::PeerQueue, Int64)] = Channel::new(1)
+    let move_qa_ch : Channel[host_mesh::PeerQueue] = Channel::new(1)
+
+    // Barrier: hold the first 4 outbound `session.put` forwards (saturating all 4 forward workers!)
+    // until all inbound local `session.put`s + normal reads have succeeded on Station A's `WaitPool`.
+    let barrier_armed = AtomicInt::new(1)
+    let held_puts : Channel[(host_mesh::Reply, Int64)] = Channel::new(16)
+
+    spawn(s, fn() -> Unit {
+      let mut got_put = false
+      let mut got_move = false
+      while true {
+        match plane_a.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Serve(methods, _, q, wake_id, _, _, _)) => {
+            if !got_put && methods.contains("session.put") {
+              got_put = true
+              let _ = put_qa_ch.send((q, wake_id))
+            }
+            if !got_move && methods.contains("session.message") {
+              got_move = true
+              let _ = move_qa_ch.send(q)
+            }
+          }
+          Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("station", base_codec::json_str("st-a")), ("home", base_codec::json_str("ws1"))]), None)))
+          }
+          Some(host_mesh::PlaneMessage::Roster(_, reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("stations", base_codec::json_arr([]))]), None)))
+          }
+          Some(host_mesh::PlaneMessage::AskFile(_, dest, req_str, handle, size, _, _, reply)) => {
+            let ro = station_sys::ReadOnlyFile::{ handle: handle, size: size }
+            let raw = match ro.pread(0L, size) { Ok(b) => b.to_string(); Err(_) => "" }
+            let _ = ro.close()
+            if dest != "st-b" {
+              reply.tell(Err("wrong AskFile dest " + dest))
+              continue
+            }
+            let xs = fwd_spooled.lock()
+            xs.push((req_str, raw))
+            fwd_spooled.unlock()
+            if barrier_armed.load() != 0 {
+              let _ = held_puts.send((reply, raw.length().to_int64()))
+            } else {
+              reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("bytes", base_codec::json_int64(raw.length().to_int64()))]), None)))
+            }
+          }
+          Some(host_mesh::PlaneMessage::Ask(_, dest, req_str, _, _, reply)) => {
+            if dest != "st-b" {
+              reply.tell(Err("wrong Ask dest " + dest))
+              continue
+            }
+            let parsed = match base_codec::json_parse(req_str) { Ok(v) => v; Err(_) => base_codec::json_null() }
+            let method = match base_codec::json_get(parsed, "method") { Some(Str(v)) => v; _ => "" }
+            if method == "session.put" {
+              let xs = fwd_chunked.lock()
+              xs.push(req_str)
+              fwd_chunked.unlock()
+              let raw_b64 = match base_codec::json_get(parsed, "data") { Some(Str(v)) => v; _ => "" }
+              let n = match base_codec::base64_decode(raw_b64) { Some(b) => b.length().to_int64(); None => 0L }
+              if barrier_armed.load() != 0 {
+                let _ = held_puts.send((reply, n))
+              } else {
+                reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("bytes", base_codec::json_int64(n))]), None)))
+              }
+            } else {
+              let xs = fwd_msg.lock()
+              xs.push(req_str)
+              fwd_msg.unlock()
+              reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("thread", base_codec::json_str("CHAT/10.1"))]), None)))
+            }
+          }
+          Some(_) => ()
+        }
+      }
+    })
+
+    let mv_a = host_sessions::MoveHandle::start(w, s, data_a, plane_a, box_a)
+    let done_a : Channel[Result[Unit, String]] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let _ = done_a.send(host_sessions::run(w, data_a, "", 1, admin_a, events_a, box_a, ready_a, stop_a, plane=Some(plane_a)))
+    })
+    rig_assert(match ready_a.recv_timeout(10000L) { Ok(Some(true)) => true; _ => false }, "station A ready")
+    let (put_qa, wake_a) = match put_qa_ch.recv_timeout(5000L) { Ok(Some(v)) => v; _ => panic("station A put_q") }
+    let move_qa = match move_qa_ch.recv_timeout(5000L) { Ok(Some(v)) => v; _ => panic("station A move_q") }
+
+    // 1. Launch 6 concurrent outbound A->B `session.put` forwards (3 spooled + 3 multi-chunk).
+    let out_done : Channel[Result[String, String]] = Channel::new(16)
+    for i in 0..<3 {
+      let idx = i
+      spawn(s, fn() -> Unit {
+        let payload = "ab-spooled-" + idx.to_string() + "-payload-0123456789"
+        let sp_path = real_a + "/remote/spool/in-ab-" + idx.to_string()
+        let _ = station_sys::write_file_atomic(sp_path, payload.to_bytes())
+        let body = base_codec::json_stringify(base_codec::json_obj([
+          ("method", base_codec::json_str("session.put")),
+          ("session", base_codec::json_str("sender-c")),
+          ("to", base_codec::json_str("chat-on-b")),
+          ("toWorkspace", base_codec::json_str("ws1")),
+          ("id", base_codec::json_str("ab-sp-" + idx.to_string())),
+          ("name", base_codec::json_str("ab-sp-" + idx.to_string() + ".bin")),
+          ("size", base_codec::json_int64(payload.length().to_int64())),
+        ]))
+        match phnb_send_peer_put(put_qa, wake_a, "ws1", "st-c", body, Some(host_mesh::Spooled::{ path: sp_path, sha256: "ok", error: "" }), 8000L) {
+          Ok(res) => {
+            let n = match base_codec::json_get(res, "bytes") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+            if n == payload.length() { let _ = out_done.send(Ok("ab-sp-" + idx.to_string())) }
+            else { let _ = out_done.send(Err("ab-sp bad bytes")) }
+          }
+          Err(e) => { let _ = out_done.send(Err("ab-sp-" + idx.to_string() + ": " + e)) }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let p1 = "ab-ch-" + idx.to_string() + "-part1-"
+        let p2 = "part2!"
+        let b1 = base_codec::json_stringify(base_codec::json_obj([
+          ("method", base_codec::json_str("session.put")),
+          ("session", base_codec::json_str("sender-c")),
+          ("to", base_codec::json_str("chat-on-b")),
+          ("toWorkspace", base_codec::json_str("ws1")),
+          ("id", base_codec::json_str("ab-ch-" + idx.to_string())),
+          ("name", base_codec::json_str("ab-ch-" + idx.to_string() + ".txt")),
+          ("offset", base_codec::json_int64(0L)),
+          ("data", base_codec::json_str(base_codec::base64_encode(p1.to_bytes()))),
+          ("final", base_codec::json_bool(false)),
+        ]))
+        let b2 = base_codec::json_stringify(base_codec::json_obj([
+          ("method", base_codec::json_str("session.put")),
+          ("session", base_codec::json_str("sender-c")),
+          ("to", base_codec::json_str("chat-on-b")),
+          ("toWorkspace", base_codec::json_str("ws1")),
+          ("id", base_codec::json_str("ab-ch-" + idx.to_string())),
+          ("name", base_codec::json_str("ab-ch-" + idx.to_string() + ".txt")),
+          ("offset", base_codec::json_int64(p1.length().to_int64())),
+          ("data", base_codec::json_str(base_codec::base64_encode(p2.to_bytes()))),
+          ("final", base_codec::json_bool(true)),
+        ]))
+        match phnb_send_peer_put(put_qa, wake_a, "ws1", "st-c", b1, None, 8000L) {
+          Err(e) => { let _ = out_done.send(Err("ab-ch1-" + idx.to_string() + ": " + e)) }
+          Ok(_) => match phnb_send_peer_put(put_qa, wake_a, "ws1", "st-c", b2, None, 8000L) {
+            Ok(res) => {
+              let n = match base_codec::json_get(res, "bytes") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+              if n == p2.length() { let _ = out_done.send(Ok("ab-ch-" + idx.to_string())) }
+              else { let _ = out_done.send(Err("ab-ch2 bad bytes")) }
+            }
+            Err(e) => { let _ = out_done.send(Err("ab-ch2-" + idx.to_string() + ": " + e)) }
+          }
+        }
+      })
+    }
+
+    // Wait until all 4 forward workers are actively blocked at the barrier!
+    let held_list : Array[(host_mesh::Reply, Int64)] = []
+    for _ in 0..<4 {
+      match held_puts.recv_timeout(5000L) {
+        Ok(Some(item)) => held_list.push(item)
+        _ => panic("expected 4 outbound session.put forwards blocked at barrier")
+      }
+    }
+
+    // 2. WHILE all 4 forward workers are blocked (and 2 more forwards are queued behind them!),
+    // fire 6 concurrent INBOUND local `session.put`s (3 spooled + 3 multi-chunk) + 4 normal reads
+    // (`projects.names` + `session.list`) on Station A. ALL 10 MUST finish BEFORE the barrier releases!
+    let local_done : Channel[Result[String, String]] = Channel::new(16)
+    for i in 0..<3 {
+      let idx = i
+      spawn(s, fn() -> Unit {
+        let payload = "ba-spooled-" + idx.to_string() + "-payload-9876543210"
+        let sp_path = real_a + "/remote/spool/in-ba-" + idx.to_string()
+        let _ = station_sys::write_file_atomic(sp_path, payload.to_bytes())
+        let body = base_codec::json_stringify(base_codec::json_obj([
+          ("method", base_codec::json_str("session.put")),
+          ("session", base_codec::json_str("sender-d")),
+          ("to", base_codec::json_str("chat-on-a")),
+          ("toWorkspace", base_codec::json_str("ws1")),
+          ("id", base_codec::json_str("ba-sp-" + idx.to_string())),
+          ("name", base_codec::json_str("ba-sp-" + idx.to_string() + ".bin")),
+          ("size", base_codec::json_int64(payload.length().to_int64())),
+        ]))
+        match phnb_send_peer_put(put_qa, wake_a, "ws1", "st-b", body, Some(host_mesh::Spooled::{ path: sp_path, sha256: "ok", error: "" }), 3000L) {
+          Ok(res) => {
+            let n = match base_codec::json_get(res, "bytes") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+            if n == payload.length() { let _ = local_done.send(Ok("ba-sp-" + idx.to_string())) }
+            else { let _ = local_done.send(Err("ba-sp bad bytes")) }
+          }
+          Err(e) => { let _ = local_done.send(Err("ba-sp-" + idx.to_string() + ": " + e)) }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        let p1 = "ba-ch-" + idx.to_string() + "-part1-"
+        let p2 = "part2!"
+        let b1 = base_codec::json_stringify(base_codec::json_obj([
+          ("method", base_codec::json_str("session.put")),
+          ("session", base_codec::json_str("sender-d")),
+          ("to", base_codec::json_str("chat-on-a")),
+          ("toWorkspace", base_codec::json_str("ws1")),
+          ("id", base_codec::json_str("ba-ch-" + idx.to_string())),
+          ("name", base_codec::json_str("ba-ch-" + idx.to_string() + ".txt")),
+          ("offset", base_codec::json_int64(0L)),
+          ("data", base_codec::json_str(base_codec::base64_encode(p1.to_bytes()))),
+          ("final", base_codec::json_bool(false)),
+        ]))
+        let b2 = base_codec::json_stringify(base_codec::json_obj([
+          ("method", base_codec::json_str("session.put")),
+          ("session", base_codec::json_str("sender-d")),
+          ("to", base_codec::json_str("chat-on-a")),
+          ("toWorkspace", base_codec::json_str("ws1")),
+          ("id", base_codec::json_str("ba-ch-" + idx.to_string())),
+          ("name", base_codec::json_str("ba-ch-" + idx.to_string() + ".txt")),
+          ("offset", base_codec::json_int64(p1.length().to_int64())),
+          ("data", base_codec::json_str(base_codec::base64_encode(p2.to_bytes()))),
+          ("final", base_codec::json_bool(true)),
+        ]))
+        match phnb_send_peer_put(put_qa, wake_a, "ws1", "st-b", b1, None, 3000L) {
+          Err(e) => { let _ = local_done.send(Err("ba-ch1-" + idx.to_string() + ": " + e)) }
+          Ok(_) => match phnb_send_peer_put(put_qa, wake_a, "ws1", "st-b", b2, None, 3000L) {
+            Ok(res) => {
+              let n = match base_codec::json_get(res, "bytes") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+              if n == p2.length() { let _ = local_done.send(Ok("ba-ch-" + idx.to_string())) }
+              else { let _ = local_done.send(Err("ba-ch2 bad bytes")) }
+            }
+            Err(e) => { let _ = local_done.send(Err("ba-ch2-" + idx.to_string() + ": " + e)) }
+          }
+        }
+      })
+    }
+    for r in 0..<2 {
+      let ri = r
+      spawn(s, fn() -> Unit {
+        match phnb_send_peer_put(put_qa, wake_a, "ws1", "st-c", "{\"method\":\"projects.names\"}", None, 3000L) {
+          Ok(_) => { let _ = local_done.send(Ok("proj-" + ri.to_string())) }
+          Err(e) => { let _ = local_done.send(Err("proj-" + ri.to_string() + ": " + e)) }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        match phnb_send_peer_put(put_qa, wake_a, "ws1", "st-c", "{\"method\":\"session.list\",\"args\":{}}", None, 3000L) {
+          Ok(_) => { let _ = local_done.send(Ok("list-" + ri.to_string())) }
+          Err(e) => { let _ = local_done.send(Err("list-" + ri.to_string() + ": " + e)) }
+        }
+      })
+    }
+    for _ in 0..<10 {
+      match local_done.recv_timeout(4000L) {
+        Ok(Some(Ok(_))) => ()
+        Ok(Some(Err(e))) => panic("local put/read blocked by outbound session.put forwards: " + e)
+        _ => panic("local put/read deadlocked on shared WaitPool!")
+      }
+    }
+
+    // 3. Release the barrier and verify all 6 outbound A->B `session.put` forwards complete cleanly!
+    barrier_armed.store(0)
+    for item in held_list {
+      item.0.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("bytes", base_codec::json_int64(item.1))]), None)))
+    }
+    while true {
+      match held_puts.recv_timeout(0L) {
+        Ok(Some(item)) => item.0.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("bytes", base_codec::json_int64(item.1))]), None)))
+        _ => break
+      }
+    }
+    for _ in 0..<6 {
+      match out_done.recv_timeout(5000L) {
+        Ok(Some(Ok(_))) => ()
+        Ok(Some(Err(e))) => panic("outbound A->B session.put forward failed: " + e)
+        _ => panic("outbound A->B session.put forward timed out")
+      }
+    }
+
+    // 4. Send `session.message` on Station A: (a) local claim of all 6 B->A attachments, (b) forwarded A->B message.
+    let files_ba : Array[base_codec::Json] = []
+    let files_ab : Array[base_codec::Json] = []
+    for i in 0..<3 {
+      files_ba.push(base_codec::json_obj([("id", base_codec::json_str("ba-sp-" + i.to_string())), ("name", base_codec::json_str("ba-sp-" + i.to_string() + ".bin"))]))
+      files_ba.push(base_codec::json_obj([("id", base_codec::json_str("ba-ch-" + i.to_string())), ("name", base_codec::json_str("ba-ch-" + i.to_string() + ".txt"))]))
+      files_ab.push(base_codec::json_obj([("id", base_codec::json_str("ab-sp-" + i.to_string())), ("name", base_codec::json_str("ab-sp-" + i.to_string() + ".bin"))]))
+      files_ab.push(base_codec::json_obj([("id", base_codec::json_str("ab-ch-" + i.to_string())), ("name", base_codec::json_str("ab-ch-" + i.to_string() + ".txt"))]))
+    }
+    let msg_ba = base_codec::json_stringify(base_codec::json_obj([
+      ("method", base_codec::json_str("session.message")),
+      ("session", base_codec::json_str("sender-d")),
+      ("to", base_codec::json_str("chat-on-a")),
+      ("toWorkspace", base_codec::json_str("ws1")),
+      ("text", base_codec::json_str("claim 6 ba attachments")),
+      ("from", base_codec::json_obj([("title", base_codec::json_str("Sender D")), ("link", base_codec::json_null())])),
+      ("files", base_codec::json_arr(files_ba)),
+    ]))
+    match phnb_call_queue(move_qa, "ws1", "st-b", msg_ba, 5000L) {
+      Ok(ans) => rig_assert(match base_codec::json_get(ans.json(), "thread") { Some(Str(t)) => t == "CHAT/20.1"; _ => false }, "local A claim thread")
+      Err(e) => panic("local A claim failed: " + e)
+    }
+    let msg_ab = base_codec::json_stringify(base_codec::json_obj([
+      ("method", base_codec::json_str("session.message")),
+      ("session", base_codec::json_str("sender-c")),
+      ("to", base_codec::json_str("chat-on-b")),
+      ("toWorkspace", base_codec::json_str("ws1")),
+      ("text", base_codec::json_str("claim 6 ab attachments")),
+      ("from", base_codec::json_obj([("title", base_codec::json_str("Sender C")), ("link", base_codec::json_null())])),
+      ("files", base_codec::json_arr(files_ab)),
+    ]))
+    match phnb_call_queue(move_qa, "ws1", "st-c", msg_ab, 5000L) {
+      Ok(ans) => rig_assert(match base_codec::json_get(ans.json(), "thread") { Some(Str(t)) => t == "CHAT/10.1"; _ => false }, "forwarded A->B thread")
+      Err(e) => panic("forwarded A->B message failed: " + e)
+    }
+
+    mv_a.stop()
+    host_runtime::cancel(stop_a)
+    host_sessions::wake()
+    plane_a.input.close()
+    let _ = done_a.recv_timeout(5000L)
+    admin_a.release(w)
+    events_a.release(w)
+    box_a.release(w)
+  })
+
+  // Phase B: Deliver the exact 3 spooled + 6 chunked `session.put`s + `session.message` forwarded by A
+  // into Station B's real `host_sessions::run` (no pre-staged files!).
+  let sp_list = fwd_spooled.lock()
+  rig_assert(sp_list.length() == 3, "A forwarded 3 spooled session.puts via AskFile: " + sp_list.length().to_string())
+  let sp_items : Array[(String, String)] = []
+  for item in sp_list { sp_items.push(item) }
+  fwd_spooled.unlock()
+
+  let ch_list = fwd_chunked.lock()
+  rig_assert(ch_list.length() == 6, "A forwarded 6 chunked session.puts via Ask: " + ch_list.length().to_string())
+  let ch_items : Array[String] = []
+  for item in ch_list { ch_items.push(item) }
+  fwd_chunked.unlock()
+
+  let msg_list = fwd_msg.lock()
+  rig_assert(msg_list.length() == 1, "A forwarded 1 session.message via Ask")
+  let fwd_msg_req = msg_list[0]
+  fwd_msg.unlock()
+
+  scope(w, fn(s : Scope) -> Unit {
+    let plane_b = host_mesh::PlaneInbox::new()
+    let admin_b_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+    let events_b_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(64)
+    let box_b_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(64)
+    let admin_b = match admin_b_res { Ok(m) => m; Err(e) => panic(e) }
+    let events_b = match events_b_res { Ok(m) => m; Err(e) => panic(e) }
+    let box_b = match box_b_res { Ok(m) => m; Err(e) => panic(e) }
+    let ready_b : Channel[Bool] = Channel::new(1)
+    let stop_b = host_runtime::CancelToken::new()
+    let put_qb_ch : Channel[(host_mesh::PeerQueue, Int64)] = Channel::new(1)
+    let move_qb_ch : Channel[host_mesh::PeerQueue] = Channel::new(1)
+
+    spawn(s, fn() -> Unit {
+      let mut got_put = false
+      let mut got_move = false
+      while true {
+        match plane_b.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::Serve(methods, _, q, wake_id, _, _, _)) => {
+            if !got_put && methods.contains("session.put") {
+              got_put = true
+              let _ = put_qb_ch.send((q, wake_id))
+            }
+            if !got_move && methods.contains("session.message") {
+              got_move = true
+              let _ = move_qb_ch.send(q)
+            }
+          }
+          Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("station", base_codec::json_str("st-b")), ("home", base_codec::json_str("ws1"))]), None)))
+          }
+          Some(host_mesh::PlaneMessage::Roster(_, reply)) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("stations", base_codec::json_arr([]))]), None)))
+          }
+          Some(_) => ()
+        }
+      }
+    })
+
+    let mv_b = host_sessions::MoveHandle::start(w, s, data_b, plane_b, box_b)
+    let done_b : Channel[Result[Unit, String]] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let _ = done_b.send(host_sessions::run(w, data_b, "", 1, admin_b, events_b, box_b, ready_b, stop_b, plane=Some(plane_b)))
+    })
+    rig_assert(match ready_b.recv_timeout(10000L) { Ok(Some(true)) => true; _ => false }, "station B ready")
+    let (put_qb, wake_b) = match put_qb_ch.recv_timeout(5000L) { Ok(Some(v)) => v; _ => panic("station B put_q") }
+    let move_qb = match move_qb_ch.recv_timeout(5000L) { Ok(Some(v)) => v; _ => panic("station B move_q") }
+
+    for i in 0..<sp_items.length() {
+      let (req_str, raw_str) = sp_items[i]
+      let sp_path = real_b + "/remote/spool/from-a-" + i.to_string()
+      rig_assert(station_sys::write_file_atomic(sp_path, raw_str.to_bytes()), "write B spool")
+      match phnb_send_peer_put(put_qb, wake_b, "ws1", "st-a", req_str, Some(host_mesh::Spooled::{ path: sp_path, sha256: "ok", error: "" }), 5000L) {
+        Ok(res) => rig_assert(match base_codec::json_get(res, "bytes") { Some(Num(n, _)) => n.to_int() == raw_str.length(); _ => false }, "B spooled receipt")
+        Err(e) => panic("B spooled put failed: " + e)
+      }
+    }
+    for req_str in ch_items {
+      match phnb_send_peer_put(put_qb, wake_b, "ws1", "st-a", req_str, None, 5000L) {
+        Ok(_) => ()
+        Err(e) => panic("B chunked put failed: " + e)
+      }
+    }
+    match phnb_call_queue(move_qb, "ws1", "st-a", fwd_msg_req, 5000L) {
+      Ok(ans) => rig_assert(match base_codec::json_get(ans.json(), "thread") { Some(Str(t)) => t == "CHAT/10.1"; _ => false }, "B claim message thread")
+      Err(e) => panic("B claim message failed: " + e)
+    }
+
+    mv_b.stop()
+    host_runtime::cancel(stop_b)
+    host_sessions::wake()
+    plane_b.input.close()
+    let _ = done_b.recv_timeout(5000L)
+    admin_b.release(w)
+    events_b.release(w)
+    box_b.release(w)
+  })
+
+  // Verify ALL 6 attachments claimed on B and ALL 6 attachments claimed on A match exact bytes!
+  let check_claimed = fn(db_path : String, thread_id : Int, prefix : String, suffix : String) -> Unit {
+    let vdb = match sql_db::Db::attach(db_path, wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let row = match vdb.first("SELECT attachments FROM letters WHERE thread=?1 ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(thread_id.to_int64())]) {
+      Ok(Some(r)) => r
+      _ => panic("missing claimed letter on thread " + thread_id.to_string())
+    }
+    vdb.close()
+    let atts = match base_codec::json_parse(match sql_db::row_val(row, "attachments") { Str(s) => s; _ => "" }) {
+      Ok(Arr(xs)) => xs
+      _ => panic("expected attachments array")
+    }
+    rig_assert(atts.length() == 6, "6 attachments claimed on thread " + thread_id.to_string())
+    for i in 0..<3 {
+      let sp_path = match base_codec::json_get(atts[i * 2], "path") { Some(Str(s)) => s; _ => "" }
+      let ch_path = match base_codec::json_get(atts[i * 2 + 1], "path") { Some(Str(s)) => s; _ => "" }
+      let want_sp = prefix + "-spooled-" + i.to_string() + "-payload-" + suffix
+      let want_ch = prefix + "-ch-" + i.to_string() + "-part1-part2!"
+      rig_assert(match station_sys::read_file_strict(sp_path) { Ok(b) => b.to_string() == want_sp; Err(_) => false }, "spooled bytes match: " + want_sp)
+      rig_assert(match station_sys::read_file_strict(ch_path) { Ok(b) => b.to_string() == want_ch; Err(_) => false }, "chunked bytes match: " + want_ch)
+    }
+  }
+  check_claimed(data_b + "/stillfail.db", 10, "ab", "0123456789")
+  check_claimed(data_a + "/stillfail.db", 20, "ba", "9876543210")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

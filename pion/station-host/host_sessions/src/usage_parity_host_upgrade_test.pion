@@ -1,0 +1,368 @@
+// Real v13 upgrade, hot-handover lock readiness, background usage maintenance,
+// zero-extra-WAL main-call verification, and incomplete session_usage isolation.
+
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "host_runtime"
+import "readops_core"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn uh_drop_new_usage_tables(db : sql_db::Db) -> Unit {
+  let trigs = match db.all(
+    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND (name GLOB 'card_outcomes_*' OR name GLOB 'usage_chat_*' OR name GLOB 'usage_main_calls_*' OR name = 'usage_compactions_add' OR name GLOB 'usage_totals_*' OR name GLOB 'usage_context_*')",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(_) => []
+  }
+  for r in trigs {
+    let n = text_column(r, "name")
+    if n != "" { let _ = db.exec("DROP TRIGGER IF EXISTS \"" + n + "\"") }
+  }
+  let tables = [
+    "card_outcomes",
+    "card_outcomes_incomplete",
+    "usage_chat_progress",
+    "usage_chat_dirty_scope",
+    "usage_chat_dirty",
+    "usage_chat_totals",
+    "usage_chat_scopes",
+    "usage_chat_members",
+    "usage_chat_cards",
+    "usage_chat_stats",
+    "usage_compaction_backfill",
+    "usage_compaction_events",
+    "usage_main_calls",
+    "usage_totals",
+    "usage_totals_incremental",
+    "usage_totals_source_all",
+    "usage_contexts",
+  ]
+  for t in tables {
+    let _ = db.exec("DROP TABLE IF EXISTS \"" + t + "\"")
+  }
+}
+
+test "usage-host-upgrade: v13 store upgrades under BEGIN IMMEDIATE handover lock, converges all tables/backfills/retire, hides stale session_usage, and adds 0 extra WAL bytes" {
+  let dir = uc_tmp_dir("usage-host-upgrade")
+  let path = dir + "/stillfail.db"
+  let db = uc_open(path)
+  // Seed a pre-PR v13 store: session, thread, usage call, stale session_usage, and drop new tables.
+  uc_ins_session(db, "old-sess", Some("W1"))
+  let th = uc_open_thread(db, "chat", "CHAT", "t1")
+  uc_join(db, th, "old-sess")
+  let t0 = 1795860000000L
+  let _ = db.run(
+    "INSERT INTO usage(id,at,session,thread,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,rollup_counted) VALUES('old-c1',?1,'old-sess',?2,'a@x','cc','claude','opus',0,0,10,0,0,0,2,1,0)",
+    [sql_db::int64_to_json(t0), sql_db::int64_to_json(th)],
+  )
+  let _ = db.run("INSERT OR REPLACE INTO session_usage(session,usage) VALUES('old-sess','{\"modelCalls\":1,\"inputTokens\":10}')", [])
+  uh_drop_new_usage_tables(db)
+  debug_assert(!uc_ok_bool(db.has_schema("table", "card_outcomes")), "parent v13 lacks card_outcomes")
+  debug_assert(!uc_ok_bool(db.has_schema("table", "usage_chat_progress")), "parent v13 lacks usage_chat_progress")
+  debug_assert(!uc_ok_bool(db.has_schema("table", "usage_compaction_backfill")), "parent v13 lacks usage_compaction_backfill")
+  db.close()
+
+  // Simulate hot handover: former writer holds BEGIN IMMEDIATE while new host opens store.
+  let old_writer = match sql_db::Db::attach(path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  let new_startup = match sql_db::Db::attach(path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  let maint_db = match sql_db::Db::attach(path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut busy_hits = 0
+  let mut ready_hits = 0
+  let token = host_runtime::CancelToken::new()
+  let _ = old_writer.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    // 1. Startup read_indexes fails fast with busy (never hangs handover)
+    debug_assert(read_indexes(new_startup).is_err(), "read_indexes fails fast under BEGIN IMMEDIATE")
+    // 1b. P1-1: While usage_totals does not exist yet and write lock is held, public detail MUST return usage: null (never stale session_usage!)
+    let locked_detail = admin_session_detail_reply(new_startup, "old-sess")
+    debug_assert(locked_detail.status == 200 && locked_detail.body.contains("\"usage\":null"), "missing usage_totals under write lock must return usage:null: " + locked_detail.body)
+    // 2. Maintenance loop with pre-cancelled token exits immediately without hanging
+    let cancel_tok = host_runtime::CancelToken::new()
+    host_runtime::cancel(cancel_tok)
+    usage_maintenance_loop(maint_db, cancel_tok, fn() -> Unit { busy_hits += 1 }, fn() -> Unit { ready_hits += 1 })
+    Ok(())
+  })
+  debug_assert(ready_hits == 0, "cancelled maintenance did not claim ready")
+
+  // 3. Former writer has now released lock: run production usage_maintenance_loop to convergence.
+  usage_maintenance_loop(maint_db, token, fn() -> Unit { busy_hits += 1 }, fn() -> Unit { ready_hits += 1 })
+  debug_assert(ready_hits >= 1, "maintenance notified readers when ready")
+  debug_assert(uc_ok_bool(maint_db.has_schema("table", "card_outcomes")), "card_outcomes installed")
+  debug_assert(uc_ok_bool(maint_db.has_schema("table", "usage_chat_progress")), "usage_chat_progress installed")
+  debug_assert(uc_ok_bool(maint_db.has_schema("table", "usage_contexts")), "usage_contexts installed")
+  debug_assert(uc_ok_bool(maint_db.has_schema("table", "usage_totals_incremental")), "usage_totals_incremental installed")
+  debug_assert(uc_ok_bool(maint_db.has_schema("table", "usage_totals_source_all")), "usage_totals_source_all installed")
+  debug_assert(uc_i64(maint_db, "SELECT done AS n FROM usage_chat_progress WHERE id = 1") == 1L, "chat backfill completed")
+  debug_assert(uc_i64(maint_db, "SELECT COUNT(*) AS n FROM usage_chat_dirty") == 0L, "dirty drained")
+  debug_assert(uc_i64(maint_db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger' AND (name GLOB 'usage_main_calls_*' OR name = 'usage_compactions_add')") == 0L, "retired triggers stopped")
+
+  // 4. Stale/incomplete old session_usage is hidden as null in public admin_get_session_detail,
+  //    and read_indexes on the now-upgraded DB stays strictly read-only even under BEGIN IMMEDIATE!
+  let detail_old = admin_session_detail_reply(maint_db, "old-sess")
+  debug_assert(detail_old.status == 200 && detail_old.body.contains("\"usage\":null"), "stale old session_usage returns null: " + detail_old.body)
+  debug_assert(read_indexes(maint_db).is_ok(), "read_indexes succeeds after lock release")
+  let _ = old_writer.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    debug_assert(read_indexes(new_startup).is_ok(), "read_indexes is read-only under BEGIN IMMEDIATE once upgraded")
+    Ok(())
+  })
+
+  // 5. New session gets complete totals + compact_contexts model/contextWindow via production save_count.
+  debug_assert(counter_schema(maint_db, t0).is_ok(), "counter_schema")
+  uc_ins_session(maint_db, "new-sess", Some("W1"))
+  let _ = ucp_record(maint_db, "new-sess", 1.0, "m1", [(ucp_call("new-c1", (t0 + 1000L).to_double(), "m1", Some(12000.0), output=7.0), ucp_for())])
+  let rstate = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+  debug_assert(maint_db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "new-sess") }).is_ok(), "save_count new-sess")
+  let detail_new = admin_session_detail_reply(maint_db, "new-sess")
+  debug_assert(detail_new.status == 200 && detail_new.body.contains("\"outputTokens\":7") && detail_new.body.contains("\"model\":\"m1\""), "new-sess detail populated from totals + compact_contexts: " + detail_new.body)
+
+  old_writer.close()
+  new_startup.close()
+  maint_db.close()
+  uc_rm_rf(dir)
+
+  // 6. Real WAL comparison after production usage_maintenance_loop: main calls == subagent calls (0 extra WAL bytes).
+  let measure_wal = fn(subagent : Bool) -> Int64 {
+    let wdir = uc_tmp_dir(if subagent { "wal-sub" } else { "wal-main" })
+    let wpath = wdir + "/stillfail.db"
+    let wdb = uc_open(wpath)
+    debug_assert(counter_schema(wdb, 10000L).is_ok(), "counter_schema wal")
+    let tok = host_runtime::CancelToken::new()
+    usage_maintenance_loop(wdb, tok, fn() -> Unit { () }, fn() -> Unit { () })
+    uc_ins_session(wdb, "s", Some("W"))
+    for i in 0..<5 {
+      let c = ucp_call("warm-" + i.to_string(), (10000 + i * 100).to_double(), "m", Some(5000.0), output=10.0, subagent=subagent)
+      let _ = ucp_record(wdb, "s", (i + 1).to_double(), "m", [(c, ucp_for())])
+    }
+    let _ = wdb.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0")
+    for i in 0..<40 {
+      let c = ucp_call("run-" + i.to_string(), (20000 + i * 100).to_double(), "m", Some((6000 + i * 10).to_double()), output=10.0, subagent=subagent)
+      let _ = ucp_record(wdb, "s", (10 + i).to_double(), "m", [(c, ucp_for())])
+    }
+    let sz = match station_sys::read_file_strict(wpath + "-wal") { Ok(bs) => bs.length().to_int64(); Err(_) => panic("wal read failed") }
+    wdb.close()
+    uc_rm_rf(wdir)
+    sz
+  }
+  let wal_main = measure_wal(false)
+  let wal_sub = measure_wal(true)
+  debug_assert(wal_main == wal_sub, "main calls must add 0 extra WAL bytes vs subagent calls (main=" + wal_main.to_string() + ", sub=" + wal_sub.to_string() + ")")
+}
+
+test "usage-host-r3-regressions: pre-15m recovery, model/window switch + late call, runtime W1->W2 dirty drain, and 0 writes to retired usage_main_calls" {
+  // 1. P1-3: Pre-15m v13 DB missing all 5 quarter tables recovers history via usage_maintenance_loop
+  let dir = uc_tmp_dir("usage-host-r3")
+  let path = dir + "/stillfail.db"
+  let db = uc_open(path)
+  debug_assert(counter_schema(db, 1795860000000L).is_ok(), "counter_schema")
+  let t0 = 1795860000000L
+  uc_ins_session(db, "hist-s", Some("W1"))
+  // Drop all 5 quarter tables and triggers BEFORE inserting historical pre-15m call (rollup_counted=0)
+  let q_trigs = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'usage_15m_*'", []) { Ok(rs) => rs; Err(_) => [] }
+  for r in q_trigs { let _ = db.exec("DROP TRIGGER IF EXISTS \"" + text_column(r, "name") + "\"") }
+  for tbl in ["usage_15m", "usage_quarter_totals", "usage_scope_totals", "usage_15m_meta", "usage_15m_replace"] {
+    let _ = db.exec("DROP TABLE IF EXISTS \"" + tbl + "\"")
+  }
+  let _ = db.run(
+    "INSERT INTO usage(id,at,session,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,rollup_counted) VALUES('h1',?1,'hist-s','a@x','cc','claude','opus',0,0,10,0,0,0,6,1,0)",
+    [sql_db::int64_to_json(t0)],
+  )
+  debug_assert(!uc_ok_bool(db.has_schema("table", "usage_15m_meta")), "pre-15m lacks usage_15m_meta")
+  let tok = host_runtime::CancelToken::new()
+  let mut ready_count = 0
+  usage_maintenance_loop(db, tok, fn() -> Unit { () }, fn() -> Unit { ready_count += 1 }, now_ms=t0 + 3600000L)
+  debug_assert(ready_count >= 1, "pre-15m maintenance notified ready")
+  debug_assert(uc_ok_bool(db.has_schema("table", "usage_15m_meta")), "usage_15m_meta installed")
+  debug_assert(uc_i64(db, "SELECT rollup_counted AS n FROM usage WHERE id = 'h1'") == 1L, "historical call rolled up")
+  debug_assert(uc_i64(db, "SELECT COALESCE(SUM(output), 0) AS n FROM usage_15m WHERE session = 'hist-s'") == 6L, "usage_15m has historical output=6")
+  debug_assert(uc_i64(db, "SELECT since IS NULL AS n FROM usage_15m_meta WHERE id = 1") == 1L, "usage_15m_meta.since cleared after backfill")
+
+  // 2. P1-4 + P2-1: Switching model & window (m1/10000 -> m2/20000 -> late older m0/5000) updates session detail accurately,
+  //    and with an active runtime_session_id populates contextTokens, lastCallAt, and cacheMs (1:1 with Node usageNow).
+  uc_ins_session(db, "sw-s", Some("W1"))
+  let _ = db.run("UPDATE sessions SET runtime_session_id = 'rs-sw' WHERE key = 'sw-s'", [])
+  let _ = db.run("INSERT INTO runtime_sessions(session_key, id, profile, at, runtime) VALUES('sw-s', 'rs-sw', 'cc', ?1, 'claude')", [sql_db::int64_to_json(t0)])
+  let mk_win_call = fn(id : String, at : Double, model : String, win : Double, out : Double, ctx : Double, cw : Double) -> builders_usage::Call {
+    builders_usage::Call::{
+      id: id,
+      at: at,
+      model: Some(model),
+      subagent: false,
+      fast: false,
+      input: 10.0,
+      cache_read: 0.0,
+      cache_write: cw,
+      cache_write_long: 0.0,
+      output: out,
+      calls: 1.0,
+      context: Some(ctx),
+      window: Some(win),
+      gen_ms: 0.0,
+    }
+  }
+  let rstate = readops_core::ReaderState::new(builders_core::ShellClient::new(), "/")
+  let _ = ucp_record(db, "sw-s", 1.0, "m1", [(mk_win_call("sw-1", (t0 + 1000L).to_double(), "m1", 10000.0, 3.0, 4000.0, 100.0), ucp_for())])
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "sw-s") }).is_ok(), "save_count 1")
+  let d1 = admin_session_detail_reply(db, "sw-s")
+  debug_assert(d1.body.contains("\"model\":\"m1\"") && d1.body.contains("\"contextWindow\":10000") && d1.body.contains("\"modelCalls\":1") && d1.body.contains("\"contextTokens\":4000") && d1.body.contains("\"cacheMs\":300000"), "call 1 m1/10000 + ctx/cacheMs: " + d1.body)
+
+  let _ = ucp_record(db, "sw-s", 2.0, "m2", [(mk_win_call("sw-2", (t0 + 2000L).to_double(), "m2", 20000.0, 4.0, 4500.0, 0.0), ucp_for())])
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "sw-s") }).is_ok(), "save_count 2")
+  let d2 = admin_session_detail_reply(db, "sw-s")
+  debug_assert(d2.body.contains("\"model\":\"m2\"") && d2.body.contains("\"contextWindow\":20000") && d2.body.contains("\"modelCalls\":2") && d2.body.contains("\"contextTokens\":4500") && d2.body.contains("\"lastCallAt\":" + (t0 + 2000L).to_string()) && !d2.body.contains("\"cacheMs\""), "call 2 m2/20000 + contextTokens=4500 + lastCallAt without a borrowed cache TTL: " + d2.body)
+
+  // Late older call at t0+500 must NOT overwrite latest m2/20000 while still incrementing modelCalls to 3
+  let _ = ucp_record(db, "sw-s", 3.0, "m0", [(mk_win_call("sw-0", (t0 + 500L).to_double(), "m0", 5000.0, 2.0, 2000.0, 0.0), ucp_for())])
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "sw-s") }).is_ok(), "save_count 3")
+  let d3 = admin_session_detail_reply(db, "sw-s")
+  debug_assert(d3.body.contains("\"model\":\"m2\"") && d3.body.contains("\"contextWindow\":20000") && d3.body.contains("\"modelCalls\":3") && d3.body.contains("\"contextTokens\":4500"), "late older call keeps m2/20000/4500 with calls=3: " + d3.body)
+
+  // P2-1: Known-price model (claude-opus-5-5, input=$4/M) computes short (0.0225) and long (0.036) rereadCost;
+  // P1-2: Editing an old call's context invalidates the compact tail and clears model/window/contextTokens/lastCallAt/cacheMs/rereadCost.
+  uc_ins_session(db, "rc-s", Some("W1"))
+  let _ = db.run("UPDATE sessions SET runtime_session_id = 'rs-rc' WHERE key = 'rc-s'", [])
+  let _ = db.run("INSERT INTO runtime_sessions(session_key, id, profile, at, runtime) VALUES('rc-s', 'rs-rc', 'cc', ?1, 'claude')", [sql_db::int64_to_json(t0)])
+  let _ = ucp_record(db, "rc-s", 1.0, "claude-opus-5-5", [(mk_win_call("rc-1", (t0 + 1000L).to_double(), "claude-opus-5-5", 200000.0, 2.0, 4500.0, 100.0), ucp_for())])
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "rc-s") }).is_ok(), "save_count rc short")
+  let d_short = admin_session_detail_reply(db, "rc-s")
+  debug_assert(d_short.body.contains("\"cacheMs\":300000") && d_short.body.contains("\"rereadCost\":0.0225"), "short rereadCost=0.0225: " + d_short.body)
+
+  let long_call = builders_usage::Call::{
+    id: "rc-2", at: (t0 + 2000L).to_double(), model: Some("claude-opus-5-5"), subagent: false, fast: false,
+    input: 10.0, cache_read: 0.0, cache_write: 0.0, cache_write_long: 100.0, output: 2.0, calls: 1.0,
+    context: Some(4500.0), window: Some(200000.0), gen_ms: 0.0,
+  }
+  let _ = ucp_record(db, "rc-s", 2.0, "claude-opus-5-5", [(long_call, ucp_for())])
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "rc-s") }).is_ok(), "save_count rc long")
+  let d_long = admin_session_detail_reply(db, "rc-s")
+  debug_assert(d_long.body.contains("\"cacheMs\":3600000") && d_long.body.contains("\"rereadCost\":0.036"), "long rereadCost=0.036: " + d_long.body)
+
+  // Editing first call's context invalidates compact tail -> save_count clears stale context fields!
+  let _ = db.run("UPDATE usage SET context = 4600 WHERE id = 'rc-1'", [])
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "rc-s") }).is_ok(), "save_count rc invalidated")
+  let d_inv = admin_session_detail_reply(db, "rc-s")
+  debug_assert(d_inv.body.contains("\"model\":null") && d_inv.body.contains("\"contextWindow\":null") && !d_inv.body.contains("contextTokens") && !d_inv.body.contains("lastCallAt") && !d_inv.body.contains("cacheMs") && !d_inv.body.contains("rereadCost"), "invalidated compact tail clears stale context: " + d_inv.body)
+
+  // R6/R7/R8 P2: 2 unpriced turns (with vendor/date/context suffix) -> catalog refresh reprice via learn_catalog -> 3rd turn keeps catalog pricing & updates cost + rereadCost
+  uc_ins_session(db, "rp-s", Some("W1"))
+  let _ = db.run("UPDATE sessions SET runtime_session_id = 'rs-rp' WHERE key = 'rp-s'", [])
+  let _ = db.run("INSERT INTO runtime_sessions(session_key, id, profile, at, runtime) VALUES('rp-s', 'rs-rp', 'cc', ?1, 'claude')", [sql_db::int64_to_json(t0)])
+  let alias_model = "anthropic/claude-haiku-5-5-20261001[1m]"
+  let _ = ucp_record(db, "rp-s", 1.0, alias_model, [
+    (mk_win_call("rp-1", (t0 + 1000L).to_double(), alias_model, 1000000.0, 100.0, 2000.0, 10.0), ucp_for()),
+    (mk_win_call("rp-2", (t0 + 2000L).to_double(), alias_model, 1000000.0, 200.0, 4500.0, 20.0), ucp_for()),
+  ])
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "rp-s", data=dir) }).is_ok(), "save_count 2 unpriced turns")
+  let d_unp = admin_session_detail_reply(db, "rp-s")
+  debug_assert(d_unp.body.contains("\"unpricedCalls\":2") && d_unp.body.contains("\"cost\":0") && !d_unp.body.contains("rereadCost"), "initially 2 unpriced without rereadCost: " + d_unp.body)
+  // Publish model-catalog.json under canonical key `claude-haiku-5-5` -> learn_catalog + price resolves vendor/date/context suffix
+  debug_assert(station_sys::write_file_atomic(
+    dir + "/model-catalog.json",
+    "{\"models\":{\"claude-haiku-5-5\":{\"cost\":{\"input\":4,\"output\":20,\"cacheRead\":0.2}}}}".to_bytes(),
+    384,
+  ), "write model-catalog.json")
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "rp-s", data=dir) }).is_ok(), "reprice with catalog price")
+  let d_rep = admin_session_detail_reply(db, "rp-s")
+  let extract_usage_nums = fn(body : String) -> (Double, Double) {
+    match base_codec::json_parse(body) {
+      Ok(j) => match base_codec::json_get(j, "session") {
+        Some(sess) => match base_codec::json_get(sess, "usage") {
+          Some(u) => (
+            match base_codec::json_get(u, "cost") { Some(Num(v, _)) => v; _ => -1.0 },
+            match base_codec::json_get(u, "rereadCost") { Some(Num(v, _)) => v; _ => -1.0 },
+          )
+          None => (-1.0, -1.0)
+        }
+        None => (-1.0, -1.0)
+      }
+      Err(_) => (-1.0, -1.0)
+    }
+  }
+  let (rep_cost, rep_reread) = extract_usage_nums(d_rep.body)
+  debug_assert(d_rep.body.contains("\"unpricedCalls\":0") && rep_cost > 0.0 && rep_reread > 0.0, "repriced 2 turns get cost>0 & rereadCost: " + d_rep.body)
+  // Turn 3: new call on same aliased model via live counter save_count(data=dir) keeps catalog price, increases cost, preserves & updates rereadCost
+  let _ = ucp_record(db, "rp-s", 1.0, alias_model, [
+    (mk_win_call("rp-3", (t0 + 3000L).to_double(), alias_model, 1000000.0, 300.0, 8000.0, 30.0), ucp_for()),
+  ])
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { save_count(t, rstate, "rp-s", data=dir) }).is_ok(), "save_count turn 3 with catalog")
+  let d_t3 = admin_session_detail_reply(db, "rp-s")
+  let (t3_cost, t3_reread) = extract_usage_nums(d_t3.body)
+  debug_assert(d_t3.body.contains("\"unpricedCalls\":0") && t3_cost > rep_cost && t3_reread > rep_reread, "turn 3 keeps catalog pricing (cost increased, unpricedCalls=0, rereadCost updated): " + d_t3.body)
+
+  // 3. P1-2: Runtime workspace move W1 -> W2 (with W3 untouched) triggers dirty and drains cleanly without restart
+  uc_ins_session(db, "mv-s", Some("W1"))
+  uc_ins_session(db, "w3-s", Some("W3"))
+  let th_mv = uc_open_thread(db, "chat", "CHAT", "mv")
+  let th_w3 = uc_open_thread(db, "chat", "CHAT", "w3")
+  uc_join(db, th_mv, "mv-s")
+  uc_join(db, th_w3, "w3-s")
+  let _ = db.run("UPDATE sessions SET ws = 'W2' WHERE key = 'mv-s'", [])
+  debug_assert(has_usage_chat_dirty(db), "moving W1->W2 dirties usage_chat_dirty")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db, Some("W1"), false)), "W1 dirty before drain")
+  debug_assert(!uc_ok_bool(station_store::usage_chat_stats_ready(db, Some("W2"), false)), "W2 dirty before drain")
+  debug_assert(uc_ok_bool(station_store::usage_chat_stats_ready(db, Some("W3"), false)), "W3 stays ready")
+  let mut move_notified = 0
+  usage_maintenance_loop(db, tok, fn() -> Unit { () }, fn() -> Unit { move_notified += 1 }, now_ms=t0 + 3600000L)
+  debug_assert(move_notified >= 1 && !has_usage_chat_dirty(db), "runtime dirty drained and notified")
+  debug_assert(uc_ok_bool(station_store::usage_chat_stats_ready(db, Some("W1"), false)), "W1 ready after drain")
+  debug_assert(uc_ok_bool(station_store::usage_chat_stats_ready(db, Some("W2"), false)), "W2 ready after drain")
+  debug_assert(uc_actual_summary(db, Some("W2"), false) == ("chat=1", 0L, 0L, 0L), "W2 shows 1 chat after move")
+  debug_assert(uc_actual_summary(db, Some("W3"), false) == ("chat=1", 0L, 0L, 0L), "W3 unaffected")
+  db.close()
+  uc_rm_rf(dir)
+
+  // 4. P2-5: Maintenance skips backfilling usage_main_calls (0 rows inserted) before retiring it
+  let dir2 = uc_tmp_dir("usage-host-r3-p2")
+  let db2 = uc_open(dir2 + "/stillfail.db")
+  uc_ins_session(db2, "old-m", Some("W1"))
+  // Drop usage_main_calls & backfill so historical rows exist before read_indexes installs them
+  let _ = db2.exec("DROP TRIGGER IF EXISTS usage_compactions_add; DROP TRIGGER IF EXISTS usage_main_calls_add; DROP TRIGGER IF EXISTS usage_main_calls_drop; DROP TRIGGER IF EXISTS usage_main_calls_usage_drop; DROP TRIGGER IF EXISTS usage_main_calls_usage_change; DROP TABLE IF EXISTS usage_compaction_backfill; DROP TABLE IF EXISTS usage_compaction_events; DROP TABLE IF EXISTS usage_main_calls;")
+  for i in 0..<64 {
+    let _ = db2.run(
+      "INSERT INTO usage(id,at,session,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls,context) VALUES(?1,?2,'old-m','claude','opus',0,0,10,0,0,0,1,1,120000)",
+      [base_codec::json_str("om-" + i.to_string()), sql_db::int64_to_json(t0 + i.to_int64() * 100L)],
+    )
+  }
+  debug_assert(read_indexes(db2).is_ok(), "read_indexes installs usage_main_calls")
+  let _ = db2.exec("CREATE TEMP TABLE mc_ins (n INTEGER NOT NULL); INSERT INTO mc_ins VALUES (0); CREATE TEMP TRIGGER mc_cnt AFTER INSERT ON main.usage_main_calls BEGIN UPDATE mc_ins SET n = n + 1; END;")
+  usage_maintenance_loop(db2, tok, fn() -> Unit { () }, fn() -> Unit { () }, now_ms=t0 + 3600000L)
+  debug_assert(uc_i64(db2, "SELECT n FROM mc_ins") == 0L, "0 historical rows written into about-to-be-retired usage_main_calls")
+  debug_assert(!uc_ok_bool(db2.has_schema("table", "usage_main_calls")), "usage_main_calls retired and dropped")
+  db2.close()
+  uc_rm_rf(dir2)
+
+  // 5. P1-1: Repeated enqueue_usage_maintenance() never blocks (lock-free AtomicInt) and stop_usage_maintenance cleans up.
+  let wake_slot = UsageMaintSlot::{ woken: AtomicInt::new(0), stop: host_runtime::CancelToken::new() }
+  set_usage_maint_slot(Some(wake_slot))
+  for _ in 0..<10 {
+    enqueue_usage_maintenance()
+  }
+  let seen = wake_slot.woken.load()
+  wake_slot.woken.store(0)
+  debug_assert(seen == 10 && wake_slot.woken.load() == 0, "10 lock-free enqueues recorded and consumed (seen=" + seen.to_string() + ")")
+  stop_usage_maintenance()
+  debug_assert(host_runtime::cancelled(wake_slot.stop), "stop_usage_maintenance cancels slot")
+
+  // 6. Fresh DB zero-write startup guard: `init_schema` already installs compact usage with no retired triggers/tables,
+  // so `usage_maint_install_all` returns Ok(false) and `usage_maintenance_loop` issues 0 DDL/write statements.
+  let dir3 = uc_tmp_dir("usage-host-fresh-zero-write")
+  let db3 = uc_open(dir3 + "/stillfail.db")
+  let mut write_sqls = 0
+  db3.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+    let s = station_common::ascii_lower(sql.trim())
+    if s.starts_with("begin") || s.starts_with("insert") || s.starts_with("update") || s.starts_with("delete") || s.starts_with("create") || s.starts_with("drop") || s.starts_with("alter") {
+      write_sqls += 1
+    }
+  }))
+  let installed = match usage_maint_install_all(db3, t0) { Ok(b) => b; Err(e) => panic(e.message) }
+  debug_assert(!installed, "fresh DB usage_maint_install_all must return Ok(false)")
+  let mut fresh_notified = 0
+  usage_maintenance_loop(db3, tok, fn() -> Unit { () }, fn() -> Unit { fresh_notified += 1 }, now_ms=t0)
+  db3.set_query_observer(None)
+  debug_assert(fresh_notified == 0 && write_sqls == 0, "fresh DB maintenance must execute 0 write/DDL/BEGIN statements (write_sqls=" + write_sqls.to_string() + ")")
+  db3.close()
+  uc_rm_rf(dir3)
+}

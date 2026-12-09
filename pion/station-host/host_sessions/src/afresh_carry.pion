@@ -1,0 +1,450 @@
+// Non-blocking WaitPool Claude subagent transcript carrying across accounts
+// (1:1 with `station/src/sessions/afresh.ts:94-114` `carrySubagents` + `station/src/sessions/actor.ts:549-590`
+// + `station/src/agents/instructions.ts:378-380` `backgroundStopped`).
+
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "host_runtime"
+import "locate"
+import "nodepath"
+import "readops_core"
+import "sql_db"
+import "station_sys"
+
+/// A background subagent or shell command stopped when its session's earlier process ended.
+pub struct BackgroundTask {
+  pub id : String
+  pub kind : String
+  pub description : String
+}
+
+/// Suspended rate-limit account switch awaiting WaitPool Claude subagent carrying before runner launch.
+struct PendingAfreshCarry {
+  row : Map[String, base_codec::Json]
+  turn : String
+  tried : Array[String]
+  pending : Option[PendingInput]
+  thread_id : Int64
+  trigger_ts : String
+  now_ms : Int64
+  on_start : Option[(Map[String, base_codec::Json], String, String, Array[String]) -> Result[Unit, String]]
+}
+
+/// Prompt note for background work stopped with the earlier process (`instructions.ts:378` `backgroundStopped`).
+pub fn background_stopped_note(tasks : Array[BackgroundTask], resumable : Array[String]) -> String {
+  let lines : Array[String] = []
+  for t in tasks {
+    let kind_label = if t.kind == "agent" { "subagent" } else { "background command" }
+    let desc = if t.description == "" { "" } else { " (" + t.description + ")" }
+    let mut can_resume = false
+    for r in resumable {
+      if r == t.id {
+        can_resume = true
+        break
+      }
+    }
+    let suffix = if can_resume { ": SendMessage to it goes on from where it stopped" } else { "" }
+    lines.push("- " + kind_label + " " + t.id + desc + suffix)
+  }
+  "The station ended your earlier process (people stopped you, or it moved this session to another account, took a change to it or started it again), and the work it had going in the background was stopped with it. None of it will report back:\n" +
+  lines.join("\n") +
+  "\nBefore you wait on any of it, check where each got to and start again what is still needed."
+}
+
+/// Decides whether `from_id`'s Claude subagents may be carried to `session_runtime`
+/// (`actor.ts:556-558`: `Ok(true)` when the source record is missing or matches `session_runtime`;
+/// `Ok(false)` when `runtime_sessions` records a different runtime such as `codex`;
+/// `Err(msg)` on SQLite query failure so callers fail closed rather than misclassifying errors as missing).
+fn should_carry_subagents(
+  db : sql_db::Db,
+  key : String,
+  from_id : String,
+  session_runtime : String,
+  use_point_lookup~ : Bool = true,
+) -> Result[Bool, String] {
+  let k = base_codec::json_str(key)
+  let found_runtime : Option[String] = if use_point_lookup {
+    match readops_core::runtime_session_source(db, k, from_id) {
+      Ok(Some(src)) => Some(src.runtime)
+      Ok(None) => None
+      Err(e) => return Err(readops_core::read_error_message(e))
+    }
+  } else {
+    let row = match db.first("SELECT runtime, profile, runtime_session_id FROM sessions WHERE key=?1", [k]) {
+      Ok(Some(r)) => r
+      Ok(None) => Map::new()
+      Err(e) => return Err(e.message)
+    }
+    match readops_core::runtime_session_sources(db, k, row) {
+      Ok(list) => {
+        let mut rt : Option[String] = None
+        for src in list {
+          if src.id == from_id {
+            rt = Some(src.runtime)
+            break
+          }
+        }
+        rt
+      }
+      Err(e) => return Err(readops_core::read_error_message(e))
+    }
+  }
+  match found_runtime {
+    None => Ok(true)
+    Some(rt) => Ok(rt == session_runtime)
+  }
+}
+
+fn afresh_clone_or_copy(src : String, dst : String) -> Bool {
+  match station_sys::clone_file(src, dst, false) {
+    Ok(true) => true
+    _ => match station_sys::read_file_strict(src) {
+      Ok(bytes) => station_sys::write_file_atomic(dst, bytes, 384)
+      Err(_) => false
+    }
+  }
+}
+
+/// Copies (or CoW-clones) stopped Claude subagent transcripts from `from_id` to `to_id` under `to_home`,
+/// reusing `locate::Finder` to find `from_id`'s main transcript across `homes` (with `to_home` first).
+/// Runs off the sessions actor on `WaitPool`.
+pub fn carry_subagents_on_disk(
+  data : String,
+  from_id : String,
+  to_id : String,
+  to_home : String,
+  to_runtime : String,
+  ids : Array[String],
+  profile_homes : Array[String],
+) -> Array[String] {
+  if ids.length() == 0 || to_runtime != "claude" || from_id == "" || to_id == "" || to_home == "" {
+    return []
+  }
+  let homes : Array[String] = [to_home]
+  for h in profile_homes {
+    if h != "" && !homes.contains(h) {
+      homes.push(h)
+    }
+  }
+  let acquired = host_native::acquire_shell(data + "/shell")
+  let finder = locate::Finder::new(builders_core::ShellClient::new(), "/")
+  let main_path_opt = finder.transcript_path("claude", data, homes, from_id, [], true)
+  if acquired { host_native::release_shell() }
+  let main_path = match main_path_opt {
+    Some(p) => p
+    None => return []
+  }
+  let project_dir = nodepath::dirname("/", main_path)
+  let project_name = nodepath::basename("/", project_dir)
+  if project_name == "" || project_name == "." || project_name == "/" {
+    return []
+  }
+  let source_dir = project_dir + "/" + from_id + "/subagents"
+  let target_dir = to_home + "/projects/" + project_name + "/" + to_id + "/subagents"
+  let carried : Array[String] = []
+  for id in ids {
+    if id == "" || id.contains("/") || id.contains("\\") || id == "." || id == ".." {
+      continue
+    }
+    let jsonl_src = source_dir + "/agent-" + id + ".jsonl"
+    if station_sys::lstat_raw(jsonl_src).is_none() {
+      continue
+    }
+    if !station_sys::mkdir_p(target_dir) {
+      continue
+    }
+    let jsonl_dst = target_dir + "/agent-" + id + ".jsonl"
+    if !afresh_clone_or_copy(jsonl_src, jsonl_dst) {
+      continue
+    }
+    let meta_src = source_dir + "/agent-" + id + ".meta.json"
+    if station_sys::lstat_raw(meta_src).is_some() {
+      let _ = afresh_clone_or_copy(meta_src, target_dir + "/agent-" + id + ".meta.json")
+    }
+    carried.push(id)
+  }
+  carried
+}
+
+/// Off-actor `WaitPool` job carrying stopped Claude subagent transcripts across accounts.
+pub struct CarrySubagentsJob {
+  pub key : String
+  pub from_id : String
+  pub to_id : String
+  pub to_home : String
+  pub to_runtime : String
+  pub data : String
+  pub profile_homes_json : String
+  pub stopped_json : String
+  pub allow_carry : Bool
+  pub prompt : String
+  pub box : host_runtime::Mailbox[Request]
+  pub stop : host_runtime::CancelToken
+}
+
+/// Result posted back to the sessions actor once `CarrySubagentsJob` completes on `WaitPool`.
+pub struct SubagentsCarried {
+  pub key : String
+  pub from_id : String
+  pub to_id : String
+  pub resumable_json : String
+  pub prompt : String
+}
+
+fn encode_string_list(items : Array[String]) -> String {
+  let arr : Array[base_codec::Json] = []
+  for s in items { arr.push(base_codec::json_str(s)) }
+  base_codec::json_stringify(base_codec::json_arr(arr))
+}
+
+fn decode_string_list(raw : String) -> Array[String] {
+  match base_codec::json_parse(raw) {
+    Ok(j) => string_items(j)
+    Err(_) => []
+  }
+}
+
+fn encode_bg_tasks(tasks : Array[BackgroundTask]) -> String {
+  let arr : Array[base_codec::Json] = []
+  for t in tasks {
+    arr.push(base_codec::json_obj([
+      ("id", base_codec::json_str(t.id)),
+      ("kind", base_codec::json_str(t.kind)),
+      ("description", base_codec::json_str(t.description)),
+    ]))
+  }
+  base_codec::json_stringify(base_codec::json_arr(arr))
+}
+
+fn decode_bg_tasks(raw : String) -> Array[BackgroundTask] {
+  let out : Array[BackgroundTask] = []
+  match base_codec::json_parse(raw) {
+    Ok(Arr(items)) => {
+      for item in items {
+        out.push(BackgroundTask::{
+          id: field(item, "id"),
+          kind: field(item, "kind"),
+          description: field(item, "description"),
+        })
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+pub fn SubagentsCarried::resumable(self : SubagentsCarried) -> Array[String] {
+  decode_string_list(self.resumable_json)
+}
+
+fn CarrySubagentsJob::run(self : CarrySubagentsJob) -> Unit {
+  let stopped = decode_bg_tasks(self.stopped_json)
+  let profile_homes = decode_string_list(self.profile_homes_json)
+  let subagent_ids : Array[String] = []
+  for t in stopped {
+    if t.kind == "agent" {
+      subagent_ids.push(t.id)
+    }
+  }
+  let resumable = if self.allow_carry && !host_runtime::cancelled(self.stop) {
+    carry_subagents_on_disk(
+      self.data,
+      self.from_id,
+      self.to_id,
+      self.to_home,
+      self.to_runtime,
+      subagent_ids,
+      profile_homes,
+    )
+  } else {
+    []
+  }
+  let next_prompt = if stopped.length() > 0 {
+    noted_prompt(self.prompt, background_stopped_note(stopped, resumable))
+  } else {
+    self.prompt
+  }
+  if self.box.send(Request::SubagentsCarried(SubagentsCarried::{
+    key: self.key,
+    from_id: self.from_id,
+    to_id: self.to_id,
+    resumable_json: encode_string_list(resumable),
+    prompt: next_prompt,
+  })) {
+    wake()
+  }
+}
+
+fn CarrySubagentsJob::refuse(self : CarrySubagentsJob) -> Unit {
+  let stopped = decode_bg_tasks(self.stopped_json)
+  let next_prompt = if stopped.length() > 0 {
+    noted_prompt(self.prompt, background_stopped_note(stopped, []))
+  } else {
+    self.prompt
+  }
+  if self.box.send(Request::SubagentsCarried(SubagentsCarried::{
+    key: self.key,
+    from_id: self.from_id,
+    to_id: self.to_id,
+    resumable_json: "[]",
+    prompt: next_prompt,
+  })) {
+    wake()
+  }
+}
+
+fn session_runtime_id_now(db : sql_db::Db, key : String) -> String {
+  match db.first("SELECT runtime_session_id FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => text_column(r, "runtime_session_id")
+    _ => ""
+  }
+}
+
+fn afresh_profile_homes(w : Option[World], data : String, next_prof : String) -> (String, Array[String]) {
+  let mut to_home = ""
+  let homes : Array[String] = []
+  let cfg = match failover_disk_json(w, data + "/config.json") { Ok(c) => c; Err(_) => return ("", []) }
+  match prop(cfg, "profiles") {
+    Arr(ps) => {
+      for p in ps {
+        let id = field(p, "id")
+        let raw_h = field(p, "home")
+        if raw_h == "" { continue }
+        let abs_h = if raw_h.starts_with("/") { raw_h } else { data + "/" + raw_h }
+        if id == next_prof { to_home = abs_h }
+        if !homes.contains(abs_h) { homes.push(abs_h) }
+      }
+    }
+    _ => ()
+  }
+  (to_home, homes)
+}
+
+/// Production rate-limit account-switch continuation called from `failover.pion::handle_turn_ended_failover_with`.
+/// When stopped background tasks exist on the leaving session and a `WaitPool` is attached, offloads Claude
+/// subagent carrying (`CarrySubagentsJob`) off-actor and resumes runner startup upon `Request::SubagentsCarried`.
+fn resume_rate_limit_switch(
+  w_opt : Option[World],
+  group_opt : Option[Scope],
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  run : Running,
+  next_prof : String,
+  leaving_id : String,
+  committed : Option[(Map[String, base_codec::Json], Option[String])],
+  now_ms : Int64,
+  on_start : Option[(Map[String, base_codec::Json], String, String, Array[String]) -> Result[Unit, String]],
+) -> Bool {
+  let (row, _afresh_note) = match committed {
+    Some(pair) => pair
+    None => return false
+  }
+  owner.borrow.release_slot(key)
+  if failover_needs_borrowed_handoff(w_opt, owner, key, next_prof, text_column(row, "runtime"), text_column(row, "ws")) {
+    return false
+  }
+  let base_prompt = run.prompt
+  let stopped = match owner.failover.stopped_tasks.get(key) {
+    Some(tasks) => {
+      let _ = owner.failover.stopped_tasks.remove(key)
+      tasks
+    }
+    None => []
+  }
+  if leaving_id != "" && stopped.length() > 0 {
+    match owner.failover.waits {
+      Some(pool) => {
+        let rt = text_column(row, "runtime")
+        let allow = match should_carry_subagents(db, key, leaving_id, rt, use_point_lookup=owner.failover.afresh_use_point_lookup) {
+          Ok(v) => v
+          Err(_) => false
+        }
+        let (to_home, homes) = afresh_profile_homes(w_opt, owner.data, next_prof)
+        let to_id = match owner.failover.afresh_next_id {
+          Some(id) => id
+          None => station_sys::random_hex(16).unwrap_or("afresh-" + now_ms.to_string())
+        }
+        if pool.submit(Job::CarrySubagents(CarrySubagentsJob::{
+          key: key,
+          from_id: leaving_id,
+          to_id: to_id,
+          to_home: to_home,
+          to_runtime: rt,
+          data: owner.data,
+          profile_homes_json: encode_string_list(homes),
+          stopped_json: encode_bg_tasks(stopped),
+          allow_carry: allow,
+          prompt: base_prompt,
+          box: owner.box,
+          stop: owner.stop,
+        })) {
+          owner.failover.pending_afresh_carry.set(key, PendingAfreshCarry::{
+            row: row,
+            turn: run.turn,
+            tried: run.tried,
+            pending: run.pending,
+            thread_id: run.thread_id,
+            trigger_ts: run.trigger_ts,
+            now_ms: now_ms,
+            on_start: on_start,
+          })
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  let prompt = if stopped.length() > 0 { noted_prompt(base_prompt, background_stopped_note(stopped, [])) } else { base_prompt }
+  let res = match on_start {
+    Some(cb) => cb(row, run.turn, prompt, run.tried)
+    None => match (w_opt, group_opt) {
+      (Some(w), Some(group)) => start_runner(w, group, engine, db, owner, row, key, run.turn, prompt, false, run.tried)
+      _ => Ok(())
+    }
+  }
+  match res {
+    Ok(_) => true
+    Err(open_err) => handle_open_failure_failover(w_opt, group_opt, engine, db, owner, row, key, run.turn, prompt, open_err, run.pending, run.thread_id, run.trigger_ts, now_ms, on_start=on_start, prior_tried=run.tried)
+  }
+}
+
+/// Actor-side completion handler for `Request::SubagentsCarried`: launches the deferred failover
+/// runner with the carried subagent transcripts on disk and the `backgroundStopped` prompt note.
+fn handle_subagents_carried(
+  w_opt : Option[World],
+  group_opt : Option[Scope],
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  done : SubagentsCarried,
+) -> Unit {
+  let pending = match owner.failover.pending_afresh_carry.get(done.key) {
+    Some(p) => {
+      let _ = owner.failover.pending_afresh_carry.remove(done.key)
+      p
+    }
+    None => return
+  }
+  let res = match pending.on_start {
+    Some(cb) => cb(pending.row, pending.turn, done.prompt, pending.tried)
+    None => match (w_opt, group_opt) {
+      (Some(w), Some(group)) => start_runner(w, group, engine, db, owner, pending.row, done.key, pending.turn, done.prompt, false, pending.tried)
+      _ => Ok(())
+    }
+  }
+  match res {
+    Ok(_) => {
+      if owner.active.contains(done.key) {
+        owner.active[done.key].pending = pending.pending
+        owner.active[done.key].thread_id = pending.thread_id
+        owner.active[done.key].trigger_ts = pending.trigger_ts
+      }
+    }
+    Err(open_err) => {
+      let _ = handle_open_failure_failover(w_opt, group_opt, engine, db, owner, pending.row, done.key, pending.turn, done.prompt, open_err, pending.pending, pending.thread_id, pending.trigger_ts, pending.now_ms, on_start=pending.on_start, prior_tried=pending.tried)
+    }
+  }
+}

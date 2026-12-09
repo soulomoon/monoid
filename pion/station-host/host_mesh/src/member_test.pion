@@ -81,6 +81,7 @@ fn MemFs::as_fs(self : MemFs) -> station_cloud::CloudFs {
     rename_file: fn(from : String, to : String) -> Result[Unit, String] { match self.files.get(from) { Some(v) => { self.files.remove(from); self.files.set(to, v); Ok(()) }; None => Err("ENOENT") } },
     mkdir_p: fn(_ : String) -> Result[Unit, String] { Ok(()) },
     exists: fn(p : String) -> Bool { self.files.contains(p) },
+    with_lock: None,
   }
 }
 
@@ -398,4 +399,118 @@ test "install_members: sets sink and announces member door serving once" {
   let mut count2 = 0
   for line in p.said { if line == "mesh member door serving" { count2 += 1 } }
   debug_assert(count2 == 1, "re-install does not duplicate announcement")
+}
+
+test "member refusal waits for istream.stopped past 500ms after local finish and closes on stopped or monotonic 2s cap" {
+  let plane = wr_plane(wr_cloud(""))
+  let conn = 31L
+  let ctrl = 41L
+  let door = Door::{ conn: conn, device: "dev-refused", state: mesh_door::DoorConn::new(conn), control: ctrl, writing: false, queue: [], viewer: None, lock_id: None, named: "", exp: 0L, iat: 0L, sid: "" }
+  plane.members.doors.set(conn, door)
+
+  // Feed an invalid hello through production member_control_done so DoorConn enters RefusedPendingClose.
+  let t0 = clock_monotonic_us() / 1000L
+  plane.member_control_done(door, CredentialRead, host_shim::ShellDone::{ id: -1L, error: "", json: "{}", bytes: Some("{\"credential\":\"bad\"}\n".to_bytes()) }, 1700000000L)
+  debug_assert(door.state.is_pending_close(), "door enters pending close on refused hello")
+  debug_assert(plane.members.refusal_watching.contains(conn), "refusal watches istream.stopped")
+
+  // Locate WriteControl (in-flight CredentialWrite) and CredentialStopped calls.
+  let mut write_id = 0L
+  let mut stopped_id = 0L
+  for id in plane.members.calls.keys() {
+    match plane.members.calls[id].step {
+      CredentialWrite => write_id = id
+      CredentialStopped => stopped_id = id
+      _ => ()
+    }
+  }
+  debug_assert(write_id != 0L && stopped_id != 0L, "both WriteControl and CredentialStopped issued before FinishControl")
+
+  // Complete local WriteControl, then complete local FinishControl.
+  let _ = plane.members.calls.remove(write_id)
+  plane.member_control_done(door, CredentialWrite, host_shim::ShellDone::{ id: write_id, error: "", json: "{}", bytes: None }, 1700000000L)
+  let mut finish_id = 0L
+  for id in plane.members.calls.keys() {
+    match plane.members.calls[id].step { CredentialWrite => finish_id = id; _ => () }
+  }
+  debug_assert(finish_id != 0L, "FinishControl issued after WriteControl")
+  let _ = plane.members.calls.remove(finish_id)
+  plane.member_control_done(door, CredentialWrite, host_shim::ShellDone::{ id: finish_id, error: "", json: "{}", bytes: None }, 1700000000L)
+  debug_assert(!door.writing && door.queue.length() == 0, "local control write and finish completed")
+  debug_assert(plane.members.doors.contains(conn), "door stays open while transport ACK is still pending")
+
+  // Local finish is done, transport ACK delayed past 500ms (at +800ms): tick must NOT close yet.
+  plane.members_tick(t0 + 800L, 1700000001L)
+  debug_assert(plane.members.doors.contains(conn), "must not close at +800ms before istream.stopped resolves")
+
+  // Transport FIN ACK arrives via CredentialStopped -> closes immediately with Closing call.
+  let _ = plane.members.calls.remove(stopped_id)
+  plane.member_control_done(door, CredentialStopped, host_shim::ShellDone::{ id: stopped_id, error: "", json: "{\"code\":null}", bytes: None }, 1700000001L)
+  debug_assert(!plane.members.doors.contains(conn), "door closes immediately when istream.stopped resolves")
+  let mut saw_closing = false
+  for id in plane.members.calls.keys() {
+    match plane.members.calls[id].step { Closing => saw_closing = true; _ => () }
+  }
+  debug_assert(saw_closing, "conn.close issued on istream.stopped")
+
+  // Second refused door whose transport never ACKs: monotonic 2s cap closes fail-open despite stalled write queue.
+  // Sample t1_before < rearm <= t1_after so both before-cap and at-cap assertions are immune to scheduling pauses.
+  let conn2 = 32L
+  let ctrl2 = 42L
+  let door2 = Door::{ conn: conn2, device: "dev-stalled", state: mesh_door::DoorConn::new(conn2), control: ctrl2, writing: false, queue: [], viewer: None, lock_id: None, named: "", exp: 0L, iat: 0L, sid: "" }
+  plane.members.doors.set(conn2, door2)
+  let t1_before = clock_monotonic_us() / 1000L
+  plane.member_control_done(door2, CredentialRead, host_shim::ShellDone::{ id: -2L, error: "", json: "{}", bytes: Some("{\"credential\":\"bad\"}\n".to_bytes()) }, 1700000000L)
+  let t1_after = clock_monotonic_us() / 1000L
+  debug_assert(door2.writing && door2.queue.length() == 1, "WriteControl is in flight with FinishControl queued behind stalled write")
+  plane.members_tick(t1_before + 1500L, 1700000002L)
+  debug_assert(plane.members.doors.contains(conn2), "still open before 2s monotonic cap")
+  plane.members_tick(t1_after + REFUSED_CLOSE_CAP_MS, 1700000002L)
+  debug_assert(!plane.members.doors.contains(conn2), "fail-open monotonic 2s cap closes stalled refusal")
+  debug_assert(!plane.members.refusal_watching.contains(conn2), "refusal_watching cleaned up on close")
+}
+
+test "admitted door pauses CredentialRead while control write is in flight and resumes on write drain" {
+  let plane = wr_plane(wr_cloud(""))
+  let conn = 55L
+  let ctrl = 65L
+  let state = mesh_door::DoorConn::new(conn)
+  // Admit door into Open phase so subsequent control lines exercise the renewal backpressure path.
+  let _ = state.feed_control(
+    "{\"credential\":\"ok\"}\n".to_bytes(),
+    1000L,
+    fn(_) { mesh_door::AdmitResult::Admitted(base_codec::json_obj([("ok", base_codec::json_bool(true))]), Some(60000L)) },
+    fn(_) { mesh_door::RenewOutcome::SoftError("unused") },
+  )
+  let door = Door::{ conn: conn, device: "dev-backpressure", state, control: ctrl, writing: false, queue: [], viewer: None, lock_id: None, named: "", exp: 0L, iat: 0L, sid: "" }
+  plane.members.doors.set(conn, door)
+
+  // Feed a soft-error renewal line through production member_control_done: starts WriteControl and pauses CredentialRead.
+  plane.member_control_done(
+    door,
+    CredentialRead,
+    host_shim::ShellDone::{ id: -10L, error: "", json: "{}", bytes: Some("{\"credential\":\"bad.jwt\"}\n".to_bytes()) },
+    1700000000L,
+  )
+  debug_assert(door.writing, "renewal reply write is in flight")
+  let mut write_id = 0L
+  let mut read_while_writing = false
+  for id in plane.members.calls.keys() {
+    match plane.members.calls[id].step {
+      CredentialWrite => write_id = id
+      CredentialRead => read_while_writing = true
+      _ => ()
+    }
+  }
+  debug_assert(write_id != 0L && !read_while_writing, "CredentialRead is paused while control write is in flight")
+
+  // Completing CredentialWrite drains the write queue and resumes CredentialRead.
+  let _ = plane.members.calls.remove(write_id)
+  plane.member_control_done(door, CredentialWrite, host_shim::ShellDone::{ id: write_id, error: "", json: "{}", bytes: None }, 1700000000L)
+  debug_assert(!door.writing && door.queue.length() == 0, "control write drained")
+  let mut resumed_read = false
+  for id in plane.members.calls.keys() {
+    match plane.members.calls[id].step { CredentialRead => resumed_read = true; _ => () }
+  }
+  debug_assert(resumed_read, "CredentialRead resumed once control write drained")
 }

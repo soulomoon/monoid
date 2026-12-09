@@ -46,6 +46,46 @@ fn ClientCore::vault_ws_view(self : ClientCore, ws : String) -> Option[base_code
   }
 }
 
+/// Whether the workspace's cloud view says `locked: true`, cached per workspace-table write generation
+/// so hot Hub frame guards (`hub_workspace_allowed`) avoid re-parsing the full workspace document.
+fn ClientCore::vault_ws_locked(self : ClientCore, ws : String) -> Bool {
+  let cache = self.overview_cache
+  let ro = self.db.is_read_only()
+  let gen = self.db.table_generation("workspace")
+  if !ro {
+    if cache.ws_locked_db != self.db.id || cache.ws_locked_gen != gen {
+      cache.ws_locked.clear()
+      cache.ws_locked_db = self.db.id
+      cache.ws_locked_gen = gen
+    } else {
+      match cache.ws_locked.get(ws) {
+        Some(v) => return v
+        None => ()
+      }
+    }
+  }
+  let (locked, cacheable) = match self.db.all(
+    "SELECT CASE WHEN json_valid(json) AND json_type(json, '$.locked') = 'true' THEN 1 ELSE 0 END FROM workspace WHERE id = ?",
+    params=[base_codec::json_str(ws)],
+  ) {
+    sql::SqlResult::Ok(rows) => (rows.length() > 0 && sql::col_int(rows[0], 0) != 0, true)
+    sql::SqlResult::Err(_) =>
+    match store::get_workspace(self.db, ws) {
+      sql::SqlResult::Ok(Some(row)) =>
+      match base_codec::json_parse(row.json) {
+        base_codec::JsonParseResult::Ok(j) => (vj_is_obj(Some(j)) && vj_true(j, "locked"), true)
+        base_codec::JsonParseResult::Err(_) => (false, true)
+      }
+      sql::SqlResult::Ok(None) => (false, true)
+      sql::SqlResult::Err(_) => (false, false)
+    }
+  }
+  if !ro && cacheable {
+    cache.ws_locked.set(ws, locked)
+  }
+  locked
+}
+
 /// Whether the workspace is in safe mode as the vault goes by it (`safeMode`): its lock held on and checking out (a
 /// moved one by its state in force); none held, as its view says (`locked`). A lock that could not be read is safe
 /// mode (never taken for one turned off).
@@ -55,11 +95,7 @@ fn ClientCore::vault_safe(self : ClientCore, ws : String) -> Bool {
   }
   match self.vault_lock_slot(ws) {
     Err(_) => true
-    Ok((None, None)) =>
-    match self.vault_ws_view(ws) {
-      Some(v) => vj_true(v, "locked")
-      None => false
-    }
+    Ok((None, None)) => self.vault_ws_locked(ws)
     Ok((st, eff)) => lock_safe_in(st, eff)
   }
 }
@@ -75,12 +111,12 @@ fn ClientCore::vault_lock_unread(self : ClientCore, ws : String) -> Bool {
 }
 
 /// The lock `ws`'s vaults go by (`lockOf`), or why there is none.
-fn ClientCore::vault_lock_of(self : ClientCore, ws : String) -> Result[vault::LockView, protocol::CoreError] {
+fn ClientCore::vault_lock_of(self : ClientCore, ws : String, shown : Bool = false) -> Result[vault::LockView, protocol::CoreError] {
   if self.lock_reopened(ws) {
     return Err(vault_err("vault_not_signer", i18n::tr(self.lang, "core-misc.vault.notSigner", [])))
   }
   if !self.vault_safe(ws) {
-    return self.vault_personal_lock(ws)
+    return self.vault_personal_lock(ws, shown~)
   }
   let needs = vault_err("vault_needs_lock", i18n::tr(self.lang, "core-misc.vault.needsLock", []))
   match self.vault_lock_slot(ws) {
@@ -90,7 +126,12 @@ fn ClientCore::vault_lock_of(self : ClientCore, ws : String) -> Result[vault::Lo
       if eff.on == "on" {
         Ok(lock_view_of(eff.state))
       } else if eff.on == "waiting" {
-        Err(vault_err("vault_lock_waiting", i18n::tr(self.lang, "core-misc.vault.lockWaiting", [])))
+        // A station that left this device out will give it no logs to wait for (vault.ts, whyNot).
+        if self.lock_left_approvers(ws).is_some() {
+          Err(vault_err("vault_not_signer", i18n::tr(self.lang, "core-misc.vault.notSigner", [])))
+        } else {
+          Err(vault_err("vault_lock_waiting", i18n::tr(self.lang, "core-misc.vault.lockWaiting", [])))
+        }
       } else {
         Err(needs)
       }
@@ -138,14 +179,19 @@ fn vault_active_subs(h : VaultHeldEdit) -> Array[String] {
 
 /// The person's own lock with their teammates' (`personalLockOf` with `personalExtras`): never the person's own chain
 /// replaced by what a station said; a teammate's taken only where it is a member the view names or one of a vault held.
-fn ClientCore::vault_personal_lock(self : ClientCore, ws : String) -> Result[vault::LockView, protocol::CoreError] {
+fn ClientCore::vault_personal_lock(self : ClientCore, ws : String, shown : Bool = false) -> Result[vault::LockView, protocol::CoreError] {
   let standing = match self.personal_standing() {
     "outside" => views::PersonalLockStanding::Outside
     "replaced" => views::PersonalLockStanding::Replaced
     "member" => views::PersonalLockStanding::Member
     _ => views::PersonalLockStanding::NotBegun
   }
-  self.vault_personal_lock_on(ws, standing, self.personal_pinned())
+  let signer = if shown && self.vault_able() && self.device_sign_key.is_none() {
+    self.vault.shown_signer
+  } else {
+    self.device_sign_key
+  }
+  self.vault_personal_lock_on(ws, standing, self.personal_pinned(), my_signer=signer)
 }
 
 /// `personalChecked` of `pinned` (the person's own chain, or a prefix of it) with the teammates' chains and roles.
@@ -154,6 +200,7 @@ fn ClientCore::vault_personal_lock_on(
   ws : String,
   standing : views::PersonalLockStanding,
   pinned : Array[form::Json],
+  my_signer : Option[String] = None,
 ) -> Result[vault::LockView, protocol::CoreError] {
   let sub = self.membership.effective_sub()
   let not_trusted = i18n::tr(self.lang, "core-misc.vault.notTrusted", [])
@@ -202,7 +249,7 @@ fn ClientCore::vault_personal_lock_on(
       chains.push((f.0, fs))
     }
   }
-  match views::personal_lock_of(ws, sub, standing, pinned, chains, roles, native_person_crypto()) {
+  match views::personal_lock_of(ws, sub, standing, pinned, chains, roles, self.verified_person_crypto(), my_signer~) {
     Ok(l) => Ok(l)
     Err(code) =>
     if code == "vault_personal_outside" || code == "vault_no_account" {
@@ -221,7 +268,11 @@ fn vault_entries(lock : vault::LockView) -> Array[(String, vault::Device, Array[
 /// This device in the lock (`me`): the one whose signing key is this app's, its person's own (one an admin put in
 /// under their name signs nothing): `(device, sub)`; on the person's own lock (`ownSub`), theirs alone.
 fn ClientCore::vault_me(self : ClientCore, ws : String, lock : vault::LockView) -> Option[(String, String)] {
-  let key = match self.device_sign_key {
+  self.vault_me_as(ws, lock, self.device_sign_key)
+}
+
+fn ClientCore::vault_me_as(self : ClientCore, ws : String, lock : vault::LockView, signer : Option[String]) -> Option[(String, String)] {
+  let key = match signer {
     Some(k) => k
     None => return None
   }
@@ -256,18 +307,18 @@ fn ClientCore::vault_put_in_by_other(self : ClientCore, lock : vault::LockView) 
 }
 
 /// Whether a vault's version is one the stations take as a copy (`trusted`, rules `vault_ok` with `copy`).
-fn vault_trusted(lock : vault::LockView, v : base_codec::Json) -> Bool {
-  vault::vault_ok(lock, None, codec_to_form(v), true, native_vault_crypto()).is_none()
+fn vault_trusted(lock : vault::LockView, v : base_codec::Json, checks : vault::Crypto = native_vault_crypto()) -> Bool {
+  vault::vault_ok(lock, None, codec_to_form(v), true, checks).is_none()
 }
 
 /// Whether an item's version holds under its vault as the lock takes it (rules `item_ok` with `copy`).
-fn vault_item_trusted(lock : vault::LockView, v : base_codec::Json, i : base_codec::Json) -> Bool {
-  vault::item_ok(lock, codec_to_form(v), None, codec_to_form(i), true, native_vault_crypto()).is_none()
+fn vault_item_trusted(lock : vault::LockView, v : base_codec::Json, i : base_codec::Json, checks : vault::Crypto = native_vault_crypto()) -> Bool {
+  vault::item_ok(lock, codec_to_form(v), None, codec_to_form(i), true, checks).is_none()
 }
 
 /// The members whose own devices a box certificate is of (`certOwners`): none where the rules do not take it.
-fn vault_cert_owners(lock : vault::LockView, cert : base_codec::Json, ever : Bool) -> Array[String] {
-  vault_core::cert_owners(lock, codec_to_form(cert), ever)
+fn vault_cert_owners(lock : vault::LockView, cert : base_codec::Json, ever : Bool, checks : vault::Crypto = native_vault_crypto()) -> Array[String] {
+  vault_core::cert_owners(lock, codec_to_form(cert), ever, checks=checks)
 }
 
 fn vault_is_admin(lock : vault::LockView, sub : String) -> Bool {
@@ -321,7 +372,7 @@ fn ClientCore::vault_certs(self : ClientCore, h : VaultHeldEdit, lock : vault::L
   let mine : Array[(base_codec::Json, String)] = []
   let others : Array[(base_codec::Json, String)] = []
   for c in vault_all_boxes(h) {
-    for sub in vault_cert_owners(lock, c, false) {
+    for sub in self.vault_cert_owners(lock, c, false) {
       if sub == own { mine.push((c, sub)) } else { others.push((c, sub)) }
     }
   }
@@ -332,10 +383,10 @@ fn ClientCore::vault_certs(self : ClientCore, h : VaultHeldEdit, lock : vault::L
 }
 
 /// The latest certificate of `(device, sub)` the lock vouches for (`boxFor`).
-fn vault_box_for(h : VaultHeldEdit, lock : vault::LockView, device : String, sub : String) -> Option[base_codec::Json] {
+fn vault_box_for(h : VaultHeldEdit, lock : vault::LockView, device : String, sub : String, checks : vault::Crypto = native_vault_crypto()) -> Option[base_codec::Json] {
   let mut best : Option[base_codec::Json] = None
   for c in vault_all_boxes(h) {
-    if vj_text(c, "device") != device || !vault_cert_owners(lock, c, false).contains(sub) {
+    if vj_text(c, "device") != device || !vault_cert_owners(lock, c, false, checks=checks).contains(sub) {
       continue
     }
     match best {
@@ -349,6 +400,7 @@ fn vault_box_for(h : VaultHeldEdit, lock : vault::LockView, device : String, sub
 /// What the rules take of what a station says (`fitsWith`): checked against the lock as held here, a vault waiting to
 /// be keyed anew (`waitingAs`) as the lock it waits by took it, its items checked against that lock.
 struct VaultFits {
+  checks : vault::Crypto
   ws : String
   lock : Option[vault::LockView]
   waiting : (base_codec::Json) -> Option[vault::LockView]
@@ -367,7 +419,7 @@ fn VaultFits::item_shaped(self : VaultFits, vid : String, i : base_codec::Json) 
 
 fn VaultFits::vault(self : VaultFits, v : base_codec::Json) -> Bool {
   match self.lock {
-    Some(l) => vault_trusted(l, v) || (self.waiting)(v).is_some()
+    Some(l) => vault_trusted(l, v, checks=self.checks) || (self.waiting)(v).is_some()
     None => false
   }
 }
@@ -375,9 +427,9 @@ fn VaultFits::vault(self : VaultFits, v : base_codec::Json) -> Bool {
 fn VaultFits::item(self : VaultFits, h : VaultHeldEdit, i : base_codec::Json) -> Bool {
   match (self.lock, h.get_in("vaults", vj_text(i, "vault"))) {
     (Some(l), Some(v)) => {
-      let as_ = if vault_trusted(l, v) { Some(l) } else { (self.waiting)(v) }
+      let as_ = if vault_trusted(l, v, checks=self.checks) { Some(l) } else { (self.waiting)(v) }
       match as_ {
-        Some(a) => vault_item_trusted(a, v, i)
+        Some(a) => vault_item_trusted(a, v, i, checks=self.checks)
         None => false
       }
     }
@@ -387,22 +439,22 @@ fn VaultFits::item(self : VaultFits, h : VaultHeldEdit, i : base_codec::Json) ->
 
 fn VaultFits::cert(self : VaultFits, c : base_codec::Json) -> Bool {
   match self.lock {
-    Some(l) => vault::cert_ok(l, Some(codec_to_form(c)), false, native_vault_crypto()).is_none()
+    Some(l) => vault::cert_ok(l, Some(codec_to_form(c)), false, self.checks).is_none()
     None => false
   }
 }
 
 fn VaultFits::ask(self : VaultFits, a : base_codec::Json) -> Bool {
   match self.lock {
-    Some(l) => vault_core::ask_ok(l, codec_to_form(a), false).is_none()
+    Some(l) => vault_core::ask_ok(l, codec_to_form(a), false, checks=self.checks).is_none()
     None => false
   }
 }
 
 fn ClientCore::vault_fits(self : ClientCore, ws : String) -> VaultFits {
   match self.vault_lock_of(ws) {
-    Ok(l) => VaultFits::{ ws, lock: Some(l), waiting: fn(v : base_codec::Json) -> Option[vault::LockView] { self.vault_waiting_as(ws, l, v) } }
-    Err(_) => VaultFits::{ ws, lock: None, waiting: fn(_v : base_codec::Json) -> Option[vault::LockView] { None } }
+    Ok(l) => VaultFits::{ checks: self.vault_verify_crypto(), ws, lock: Some(l), waiting: fn(v : base_codec::Json) -> Option[vault::LockView] { self.vault_waiting_as(ws, l, v) } }
+    Err(_) => VaultFits::{ checks: self.vault_verify_crypto(), ws, lock: None, waiting: fn(_v : base_codec::Json) -> Option[vault::LockView] { None } }
   }
 }
 
@@ -466,7 +518,7 @@ fn ClientCore::vault_to_change(self : ClientCore, ws : String, lock : vault::Loc
     Some(v) =>
     if vj_true(v, "deleted") {
       Err(unknown)
-    } else if vault_trusted(lock, v) {
+    } else if self.vault_trusted(lock, v) {
       Ok(v)
     } else if self.vault_waiting_as(ws, lock, v).is_some() {
       // (waiting to be keyed anew: refused, saying the station it waits for, `waitingError`)

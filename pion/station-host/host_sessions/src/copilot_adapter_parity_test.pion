@@ -1,0 +1,335 @@
+// Adapter parity tests for GitHub Copilot (`station/test/copilot.test.ts:249-392`):
+// 1. Production account-check entry `check_copilot_profile_with` & `copilot_models_with`:
+//    - Local SDK bridge via stdin (no token in env, machine tokens scrubbed, exclusive temp
+//      home cleaned up, 0 HTTP calls).
+//    - Borrowed profile stays strictly in memory (0 child processes), queries `/meta` with
+//      `copilot-integration-id: copilot-sdk` and `copilot-harness-id: copilot-sdk`, renews
+//      lease once on 401, and falls back in-memory to `/models` on 404.
+//    - Auth failures (401/403) fail closed without falling back to `/models` and preserve
+//      prior cached models while setting `state: "login"`.
+//    - Empty catalog returns `state: "login"` with `models: []`; non-auth SDK crash, timeout,
+//      and missing SDK fall back to HTTP `/models` with `copilot_chat_models` filtering.
+// 2. Exclusive temp home creation (`copilot_make_exclusive_temp_home_at`):
+//    - Pre-existing directory with the same name is refused and never deleted; concurrent
+//      temp homes are distinct.
+
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+fn cp_has_temp_models_dir(run_dir : String) -> Bool {
+  match station_sys::read_dir(run_dir) {
+    Some(entries) => {
+      for name in entries {
+        if name.starts_with("copilot-models-") {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn cp_header_val(headers : Array[(String, String)], key : String) -> String {
+  for pair in headers {
+    if pair.0 == key {
+      return pair.1
+    }
+  }
+  ""
+}
+
+test "parity(copilot): check_copilot_profile_with and copilot_models_with cover local SDK, borrowed /meta 401 renewal, /models fallback, empty/403 login state, and exclusive temp homes" {
+  let dir = rl_temp_dir("copilot-models")
+  let home = dir + "/h1"
+  debug_assert(station_sys::mkdir_p(home + "/copilot"), "mkdir copilot home")
+  debug_assert(station_sys::write_file_atomic(home + "/copilot/github-token", "gho_profile\n".to_bytes()), "write github-token")
+  let run_dir = dir + "/run"
+  let words = ac_en()
+
+  let local_prof = station_drivers::Profile::default("cp-local", Some(station_drivers::RuntimeKind::Copilot), home)
+  let borrowed_prof = station_drivers::Profile::{
+    ..station_drivers::Profile::default("cp-borrowed", Some(station_drivers::RuntimeKind::Copilot), dir + "/no-home"),
+    borrowed: true,
+  }
+  let station_env : Array[(String, String)] = [
+    ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+    ("GH_TOKEN", "gho_machine"),
+    ("GITHUB_TOKEN", "gho_machine"),
+    ("COPILOT_GITHUB_TOKEN", "gho_machine"),
+    ("COPILOT_HOME", "/machine/copilot"),
+  ]
+
+  // Verify exclusive temp home refuses pre-existing directory and never deletes its contents.
+  let existing_name = "copilot-models-preexisting"
+  let existing_dir = run_dir + "/" + existing_name
+  let sentinel = existing_dir + "/keep.txt"
+  debug_assert(station_sys::mkdir_p(existing_dir), "create pre-existing dir")
+  debug_assert(station_sys::write_file_atomic(sentinel, "do-not-delete".to_bytes()), "write sentinel")
+  debug_assert(copilot_make_exclusive_temp_home_at(run_dir, existing_name).is_err(), "exclusive temp home must refuse pre-existing directory")
+  let kept_sentinel = match station_sys::read_file_strict(sentinel) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  debug_assert(kept_sentinel == "do-not-delete", "pre-existing directory sentinel untouched")
+  let ex1 = match copilot_make_exclusive_temp_home(dir) { Ok(d) => d; Err(e) => panic(e) }
+  let ex2 = match copilot_make_exclusive_temp_home(dir) { Ok(d) => d; Err(e) => panic(e) }
+  debug_assert(ex1 != ex2, "concurrent exclusive temp homes are distinct")
+  copilot_rm_tree(ex1)
+  copilot_rm_tree(ex2)
+  copilot_rm_tree(existing_dir)
+
+  let mut http_calls = 0
+  let mut meta_mode = "ok"
+  let mut models_mode = "ok"
+  let meta_seen : Array[String] = []
+  let fake_http = fn(url : String, hdrs : Array[(String, String)]) -> Result[(Int, String), String] {
+    http_calls = http_calls + 1
+    let auth = cp_header_val(hdrs, "authorization")
+    let integ = cp_header_val(hdrs, "copilot-integration-id")
+    let harness = cp_header_val(hdrs, "copilot-harness-id")
+    meta_seen.push(url + "|" + auth + "|" + integ + "|" + harness)
+    if url.ends_with("/meta") {
+      if meta_mode == "404" { return Ok((404, "")) }
+      if meta_mode == "403" { return Ok((403, "")) }
+      if auth == "Bearer stale-lease" { return Ok((401, "")) }
+      if auth == "Bearer fresh-lease" {
+        return Ok((
+          200,
+          "{\"models\":{\"data\":[" +
+          "{\"id\":\"gpt-4\",\"model_picker_enabled\":false,\"capabilities\":{\"type\":\"chat\"}}," +
+          "{\"id\":\"gpt-4-no-tools\",\"model_picker_enabled\":true,\"capabilities\":{\"type\":\"chat\",\"supports\":{\"tool_calls\":false}}}," +
+          "{\"id\":\"gpt-5.4\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"type\":\"chat\",\"supports\":{\"tool_calls\":true}}}" +
+          "]}}",
+        ))
+      }
+      return Ok((403, ""))
+    }
+    if url.ends_with("/models") {
+      if models_mode == "empty" { return Ok((200, "{\"data\":[]}")) }
+      if models_mode == "403" { return Ok((403, "")) }
+      return Ok((
+        200,
+        "{\"data\":[" +
+        "{\"id\":\"gpt-4\",\"model_picker_enabled\":false,\"capabilities\":{\"type\":\"chat\"}}," +
+        "{\"id\":\"gpt-4-no-tools\",\"model_picker_enabled\":true,\"capabilities\":{\"type\":\"chat\",\"supports\":{\"tool_calls\":false}}}," +
+        "{\"id\":\"gemini-4-hydrogen\",\"model_picker_enabled\":true,\"capabilities\":{\"type\":\"chat\"}}" +
+        "]}",
+      ))
+    }
+    Ok((404, ""))
+  }
+
+  // 0. Windows case-insensitive env scrubbing across BOTH model discovery (`copilot_models_env`)
+  //    AND session launch (`build_copilot_launch` for local and borrowed profiles):
+  //    mixed-case machine GitHub/Copilot variables must be stripped while unrelated vars stay.
+  let win_env : Array[(String, String)] = [
+    ("Path", "C:\\Windows\\System32"),
+    ("Gh_Token", "marker-gh"),
+    ("Github_Token", "marker-github"),
+    ("Copilot_Github_Token", "marker-cp-gh"),
+    ("Github_Copilot_Api_Token", "marker-cp-api"),
+    ("Copilot_Api_Url", "https://override.example"),
+    ("Copilot_Home", "C:\\machine\\copilot"),
+    ("Stillfail_Copilot_Token", "marker-sf"),
+    ("SAFE_KEEP_VAR", "kept-value"),
+  ]
+  let scrubbed_win = copilot_models_env(win_env, local_prof, dir, os_name="win32")
+  debug_assert(station_drivers::env_get_ci(scrubbed_win, "GH_TOKEN").is_none(), "win32 models scrubbed Gh_Token")
+  debug_assert(station_drivers::env_get_ci(scrubbed_win, "GITHUB_TOKEN").is_none(), "win32 models scrubbed Github_Token")
+  debug_assert(station_drivers::env_get_ci(scrubbed_win, "COPILOT_GITHUB_TOKEN").is_none(), "win32 models scrubbed Copilot_Github_Token")
+  debug_assert(station_drivers::env_get_ci(scrubbed_win, "GITHUB_COPILOT_API_TOKEN").is_none(), "win32 models scrubbed Github_Copilot_Api_Token")
+  debug_assert(station_drivers::env_get_ci(scrubbed_win, "COPILOT_API_URL").is_none(), "win32 models scrubbed Copilot_Api_Url")
+  debug_assert(station_drivers::env_get_ci(scrubbed_win, "COPILOT_HOME").is_none(), "win32 models scrubbed Copilot_Home")
+  debug_assert(station_drivers::env_get_ci(scrubbed_win, "STILLFAIL_COPILOT_TOKEN").is_none(), "win32 models scrubbed Stillfail_Copilot_Token")
+  debug_assert(station_drivers::env_get(scrubbed_win, "SAFE_KEEP_VAR") == Some("kept-value"), "win32 models kept unrelated env var")
+  debug_assert(station_drivers::env_get(scrubbed_win, "STILLFAIL_COPILOT_SDK") == Some(dir), "win32 models set STILLFAIL_COPILOT_SDK")
+
+  let win_local_base = station_drivers::OpenOptions::new(
+    "k-win-local",
+    local_prof,
+    dir,
+    "http://127.0.0.1:43123/mcp",
+    "mcp-marker",
+    dir,
+    fn(_ : String) -> Bool { true },
+    fn() -> String { "11111111-1111-4111-8111-111111111111" },
+  )
+  let win_local_opts = station_drivers::OpenOptions::{
+    ..win_local_base,
+    os_name: "win32",
+    sep: "\\",
+    station_env: win_env,
+    sdk_dir: Some(dir),
+    copilot_token: Some("session-local-marker"),
+  }
+  let win_local_spec = match station_drivers::build_copilot_launch(win_local_opts) { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(station_drivers::env_get_ci(win_local_spec.env, "GH_TOKEN").is_none(), "win32 local launch scrubbed Gh_Token")
+  debug_assert(station_drivers::env_get_ci(win_local_spec.env, "GITHUB_TOKEN").is_none(), "win32 local launch scrubbed Github_Token")
+  debug_assert(station_drivers::env_get_ci(win_local_spec.env, "COPILOT_GITHUB_TOKEN").is_none(), "win32 local launch scrubbed Copilot_Github_Token")
+  debug_assert(station_drivers::env_get_ci(win_local_spec.env, "GITHUB_COPILOT_API_TOKEN").is_none(), "win32 local launch scrubbed Github_Copilot_Api_Token")
+  debug_assert(station_drivers::env_get_ci(win_local_spec.env, "COPILOT_API_URL").is_none(), "win32 local launch scrubbed Copilot_Api_Url")
+  debug_assert(station_drivers::env_get_ci(win_local_spec.env, "COPILOT_HOME").is_none(), "win32 local launch scrubbed Copilot_Home")
+  debug_assert(station_drivers::env_get_ci(win_local_spec.env, "STILLFAIL_COPILOT_TOKEN") == Some("session-local-marker"), "win32 local launch replaced Stillfail_Copilot_Token")
+  debug_assert(station_drivers::env_get(win_local_spec.env, "SAFE_KEEP_VAR") == Some("kept-value"), "win32 local launch kept unrelated var")
+
+  let win_borrowed_opts = station_drivers::OpenOptions::{
+    ..win_local_opts,
+    key: "k-win-borrowed",
+    profile: borrowed_prof,
+    copilot_token: None,
+  }
+  let win_borrowed_spec = match station_drivers::build_copilot_launch(win_borrowed_opts) { Ok(s) => s; Err(e) => panic(e) }
+  debug_assert(station_drivers::env_get_ci(win_borrowed_spec.env, "GH_TOKEN").is_none(), "win32 borrowed launch scrubbed Gh_Token")
+  debug_assert(station_drivers::env_get_ci(win_borrowed_spec.env, "GITHUB_TOKEN").is_none(), "win32 borrowed launch scrubbed Github_Token")
+  debug_assert(station_drivers::env_get_ci(win_borrowed_spec.env, "COPILOT_GITHUB_TOKEN").is_none(), "win32 borrowed launch scrubbed Copilot_Github_Token")
+  debug_assert(station_drivers::env_get_ci(win_borrowed_spec.env, "COPILOT_HOME").is_none(), "win32 borrowed launch scrubbed Copilot_Home")
+  debug_assert(station_drivers::env_get_ci(win_borrowed_spec.env, "STILLFAIL_COPILOT_TOKEN").is_none(), "win32 borrowed launch scrubbed Stillfail_Copilot_Token")
+  debug_assert(station_drivers::env_get(win_borrowed_spec.env, "SAFE_KEEP_VAR") == Some("kept-value"), "win32 borrowed launch kept unrelated var")
+
+  // 1. Local profile SDK bridge succeeds via stdin (token NOT in env, machine tokens scrubbed,
+  //    temp home exclusively created and cleaned up, 0 HTTP calls).
+  let mut bridge_calls = 0
+  let ok_runner = fn(_ne : String, _bp : String, _cwd : String, env_p : Array[(String, String)], sin : String, _tms : Int64) -> Result[(Int, String, String), String] {
+    bridge_calls = bridge_calls + 1
+    debug_assert(station_drivers::env_get(env_p, "GH_TOKEN").is_none(), "GH_TOKEN scrubbed")
+    debug_assert(station_drivers::env_get(env_p, "GITHUB_TOKEN").is_none(), "GITHUB_TOKEN scrubbed")
+    debug_assert(station_drivers::env_get(env_p, "COPILOT_GITHUB_TOKEN").is_none(), "COPILOT_GITHUB_TOKEN scrubbed")
+    debug_assert(station_drivers::env_get(env_p, "COPILOT_HOME").is_none(), "COPILOT_HOME scrubbed")
+    debug_assert(station_drivers::env_get(env_p, "STILLFAIL_COPILOT_TOKEN").is_none(), "STILLFAIL_COPILOT_TOKEN absent from env")
+    debug_assert(station_drivers::env_get(env_p, "STILLFAIL_COPILOT_SDK") == Some(dir), "STILLFAIL_COPILOT_SDK passed")
+    debug_assert(sin.contains("\"token\":\"gho_profile\"") && sin.contains("copilot-models-"), "token and exclusive temp home passed on stdin")
+    Ok((
+      0,
+      "{\"models\":[" +
+      "{\"id\":\"gemini-4-hydrogen\",\"capabilities\":{\"type\":\"chat\",\"supports\":{\"tool_calls\":true}}}," +
+      "{\"id\":\"gpt-5.4\",\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"type\":\"chat\"}}," +
+      "{\"id\":\"gpt-4\",\"model_picker_enabled\":false,\"capabilities\":{\"type\":\"chat\"}}," +
+      "{\"id\":\"gpt-4-no-tools\",\"capabilities\":{\"type\":\"chat\",\"supports\":{\"tool_calls\":false}}}," +
+      "{\"id\":\"claude-opus-5-5\",\"policy\":{\"state\":\"disabled\"},\"capabilities\":{\"type\":\"chat\"}}," +
+      "{\"id\":\"o9\",\"policy\":{\"state\":\"unconfigured\"},\"capabilities\":{\"type\":\"chat\"}}" +
+      "]}\n",
+      "",
+    ))
+  }
+  let chk1 = check_copilot_profile_with(1000L, words, dir, local_prof, None, "node", dir + "/copilot-bridge.mjs", Some(dir), Some("http://127.0.0.1:49999"), station_env, 5000L, None, Some(ok_runner), fake_http)
+  debug_assert(field(chk1, "state") == "ok", "local SDK check state=ok")
+  let chk1_models = string_items(prop(chk1, "models"))
+  debug_assert(chk1_models.length() == 2 && chk1_models[0] == "gemini-4-hydrogen" && chk1_models[1] == "gpt-5.4", "local SDK models filtered: " + chk1_models.join(","))
+  debug_assert(bridge_calls == 1 && http_calls == 0, "local SDK made 1 bridge call and 0 HTTP calls")
+  debug_assert(!cp_has_temp_models_dir(run_dir), "temp copilot-models-* home cleaned up after SDK success")
+
+  // 2. Borrowed profile: stays strictly in memory (0 bridge calls), queries /meta with copilot-sdk
+  //    headers, renews lease once on 401, and returns state=ok.
+  let mut borrowed_bridge_calls = 0
+  let trap_runner = fn(_ne : String, _bp : String, _cwd : String, _env_p : Array[(String, String)], _sin : String, _tms : Int64) -> Result[(Int, String, String), String] {
+    borrowed_bridge_calls = borrowed_bridge_calls + 1
+    Err("trap: borrowed must never spawn bridge")
+  }
+  let rejected : Array[String] = []
+  let lend_fn = fn(_p : station_drivers::Profile, prev : Option[String]) -> Result[CopilotLease, String] {
+    match prev {
+      None => {
+        rejected.push("none")
+        Ok(CopilotLease::{ token: "stale-lease", api: "http://127.0.0.1:49999" })
+      }
+      Some(old) => {
+        rejected.push(old)
+        Ok(CopilotLease::{ token: "fresh-lease", api: "http://127.0.0.1:49999" })
+      }
+    }
+  }
+  let chk2 = check_copilot_profile_with(2000L, words, dir, borrowed_prof, None, "node", dir + "/copilot-bridge.mjs", Some(dir), None, station_env, 5000L, Some(lend_fn), Some(trap_runner), fake_http)
+  debug_assert(field(chk2, "state") == "ok", "borrowed /meta check state=ok")
+  let chk2_models = string_items(prop(chk2, "models"))
+  debug_assert(chk2_models.length() == 1 && chk2_models[0] == "gpt-5.4", "borrowed /meta returned gpt-5.4")
+  debug_assert(rejected.length() == 2 && rejected[0] == "none" && rejected[1] == "stale-lease", "borrowed renewed lease once on 401")
+  debug_assert(borrowed_bridge_calls == 0, "borrowed profile made 0 bridge spawns")
+  let mut saw_sdk_meta = false
+  for seen in meta_seen {
+    if seen == "http://127.0.0.1:49999/meta|Bearer fresh-lease|copilot-sdk|copilot-sdk" {
+      saw_sdk_meta = true
+    }
+  }
+  debug_assert(saw_sdk_meta, "borrowed /meta sent copilot-sdk integration and harness headers with fresh-lease")
+
+  // 2b. Borrowed profile falls back in-memory to /models when /meta returns 404.
+  meta_mode = "404"
+  let chk2b = check_copilot_profile_with(3000L, words, dir, borrowed_prof, None, "node", dir + "/copilot-bridge.mjs", Some(dir), None, station_env, 5000L, Some(lend_fn), Some(trap_runner), fake_http)
+  debug_assert(field(chk2b, "state") == "ok" && string_items(prop(chk2b, "models")) == ["gemini-4-hydrogen"], "borrowed /meta 404 fell back to /models")
+  debug_assert(borrowed_bridge_calls == 0, "borrowed fallback made 0 bridge spawns")
+
+  // 2c. Borrowed profile 403 on /meta fails closed (state=login, preserves prior models, 0 /models fallback).
+  meta_mode = "403"
+  let calls_before_403 = http_calls
+  let chk2c = check_copilot_profile_with(4000L, words, dir, borrowed_prof, Some(["cached-model"]), "node", dir + "/copilot-bridge.mjs", Some(dir), None, station_env, 5000L, Some(lend_fn), Some(trap_runner), fake_http)
+  debug_assert(field(chk2c, "state") == "login", "borrowed 403 returns state=login")
+  debug_assert(string_items(prop(chk2c, "models")) == ["cached-model"], "borrowed 403 preserves prior cached models")
+  debug_assert(http_calls == calls_before_403 + 1, "borrowed /meta 403 did not fall back to /models")
+  meta_mode = "ok"
+  let calls_after_borrowed = http_calls
+
+  // 3. Local profile 401 from SDK (including arbitrary JSON whitespace around `:`) fails closed
+  //    (state=login, preserves prior models, 0 HTTP fallback).
+  debug_assert(copilot_sdk_http_status("failed: {\"status\" \n : \t 401}") == Some(401), "JSON whitespace 401 parsed")
+  debug_assert(copilot_sdk_http_status("failed: {\"status\"\t:\n  403}") == Some(403), "JSON whitespace 403 parsed")
+  let auth_runner = fn(_ne : String, _bp : String, _cwd : String, _env_p : Array[(String, String)], _sin : String, _tms : Int64) -> Result[(Int, String, String), String] {
+    Ok((1, "{\"error\":\"Request models.list failed: {\\\"kind\\\":\\\"http\\\",\\\"status\\\" \\n : \\t 401}\"}\n", ""))
+  }
+  let chk3 = check_copilot_profile_with(5000L, words, dir, local_prof, Some(["prev-m"]), "node", dir + "/copilot-bridge.mjs", Some(dir), Some("http://127.0.0.1:49999"), station_env, 5000L, None, Some(auth_runner), fake_http)
+  debug_assert(field(chk3, "state") == "login" && string_items(prop(chk3, "models")) == ["prev-m"], "SDK 401 returns state=login preserving prior models")
+  debug_assert(http_calls == calls_after_borrowed, "SDK 401 must not fall back to HTTP /models")
+
+  // 4. Non-auth SDK crash falls back to HTTP /models and cleans up temp home.
+  let crash_runner = fn(_ne : String, _bp : String, _cwd : String, _env_p : Array[(String, String)], _sin : String, _tms : Int64) -> Result[(Int, String, String), String] {
+    Ok((1, "", "sdk crashed"))
+  }
+  let chk4 = check_copilot_profile_with(6000L, words, dir, local_prof, None, "node", dir + "/copilot-bridge.mjs", Some(dir), Some("http://127.0.0.1:49999"), station_env, 5000L, None, Some(crash_runner), fake_http)
+  debug_assert(field(chk4, "state") == "ok" && string_items(prop(chk4, "models")) == ["gemini-4-hydrogen"], "broken SDK fell back to /models")
+  debug_assert(!cp_has_temp_models_dir(run_dir), "temp home cleaned up after crash")
+
+  // 5. Real SQLite `profile_status` persistence via unified `keep_profile_check_at` + `status_of`
+  //    (shared by `keep_check`, `keep_checked_at`, and `admin_parts.save_profile_check`):
+  //    200 ok saves models -> 403 preserves prior models automatically -> 200 empty replaces with [].
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(_) => panic("Store::open failed") }
+  let db = store.db
+  let saved_ok = check_copilot_profile_with(7000L, words, dir, local_prof, None, "node", "", None, Some("http://127.0.0.1:49999"), station_env, 5000L, None, None, fake_http)
+  let _ = keep_profile_check_at(db, "cp-local", saved_ok, 7000L)
+  let (prev1, _) = status_of(db, "cp-local")
+  debug_assert(string_items(prop(prev1.unwrap_or(base_codec::json_null()), "models")) == ["gemini-4-hydrogen"], "initial 200 saved models")
+
+  models_mode = "403"
+  let raw_403 = check_copilot_profile_with(8000L, words, dir, local_prof, None, "node", "", None, Some("http://127.0.0.1:49999"), station_env, 5000L, None, None, fake_http)
+  let kept_403 = keep_profile_check_at(db, "cp-local", raw_403, 8000L)
+  debug_assert(string_items(prop(kept_403, "models")) == ["gemini-4-hydrogen"], "keep_profile_check_at returned preserved models on 403")
+  let (prev2, _) = status_of(db, "cp-local")
+  let p2j = prev2.unwrap_or(base_codec::json_null())
+  debug_assert(field(p2j, "state") == "login" && string_items(prop(p2j, "models")) == ["gemini-4-hydrogen"], "403 preserved previously saved models in profile_status")
+
+  models_mode = "empty"
+  let raw_empty = check_copilot_profile_with(9000L, words, dir, local_prof, None, "node", "", None, Some("http://127.0.0.1:49999"), station_env, 5000L, None, None, fake_http)
+  let _ = keep_profile_check_at(db, "cp-local", raw_empty, 9000L)
+  let (prev3, _) = status_of(db, "cp-local")
+  let p3j = prev3.unwrap_or(base_codec::json_null())
+  debug_assert(field(p3j, "state") == "login" && string_items(prop(p3j, "models")).length() == 0, "200 empty catalog overwrote profile_status with []")
+  // 5b. Concurrent stale-check interleaving via `begin_profile_check_ticket` + `keep_profile_check_at`:
+  //     check 1 starts first (pauses), check 2 starts second and saves `login, []`, check 1 resumes
+  //     with `ok, ["sdk-model"]` -> stale write is ignored and SQLite stays `login, []`.
+  let t1 = begin_profile_check_ticket("cp-race")
+  let t2 = begin_profile_check_ticket("cp-race")
+  let newer_login = check_result_at(10100L, "login", "signed out", Some([]), None)
+  let older_ok = check_result_at(10200L, "ok", "works", Some(["sdk-model"]), None)
+  let saved_newer = keep_profile_check_at(db, "cp-race", newer_login, 10100L, ticket=t2, started_at=10050L)
+  debug_assert(field(saved_newer, "state") == "login" && string_items(prop(saved_newer, "models")).length() == 0, "newer check saved login []")
+  let stale_res = keep_profile_check_at(db, "cp-race", older_ok, 10200L, ticket=t1, started_at=10000L)
+  debug_assert(field(stale_res, "state") == "login" && string_items(prop(stale_res, "models")).length() == 0, "stale ticket returned existing login []")
+  let stale_ts = keep_profile_check_at(db, "cp-race", older_ok, 10200L, ticket=0L, started_at=10050L)
+  debug_assert(field(stale_ts, "state") == "login" && string_items(prop(stale_ts, "models")).length() == 0, "stale started_at ignored against newer checked_at")
+  let (race_kept, _) = status_of(db, "cp-race")
+  let race_j = race_kept.unwrap_or(base_codec::json_null())
+  debug_assert(field(race_j, "state") == "login" && string_items(prop(race_j, "models")).length() == 0, "SQLite kept newer login [] after stale write attempts")
+  let _ = db.close()
+
+  rl_rm_tree(dir)
+}

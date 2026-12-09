@@ -1,0 +1,317 @@
+// Parity tests for `station/test/cold-hub.test.ts:631-664,788-1146`:
+// 1. `workspace.retiring` busy-removal deferral (retiring-dir busy vs rename busy).
+// 2. Left runtime session packing (`pack_left_session`): mtime threshold, carried-on subagent
+//    prefix deletion (plain & previously-packed `.jsonl.zst` + `not_carried` memo + zero `.comparing` residue),
+//    archived-session reference protection, and live-session protection.
+// 3. Claude temporary files (`drop_session_tmp_in`, `drop_left_tmp_in`, `legacy_claude_tmp_in`) on archive/left/delete.
+// 4. `ColdPackQueue` cross-session serialization + immediate queued `cancel_pack`, and `ColdRoomIndex`
+//    nested `cwd` conflict detection + archive/unarchive invalidation + symlink mid-follow failure invalidation.
+
+import "base_codec"
+import "builders_replica"
+import "host_runtime"
+import "locate"
+import "sql_db"
+import "station_sys"
+
+fn ch_tmp(tag : String) -> String {
+  let base = station_sys::tmpdir() + "/sf-cold-hub-" + tag + "-" + station_sys::random_hex(6).unwrap_or("0")
+  debug_assert(station_sys::mkdir_p(base), "mkdir " + base)
+  real(base).unwrap_or(base)
+}
+
+fn ch_open_db(path : String) -> sql_db::Db {
+  debug_assert(station_sys::mkdir_p(parent_of(path)), "mkdir db parent")
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("db: " + e.message) }
+  let ddl = "CREATE TABLE sessions(key TEXT PRIMARY KEY, runtime TEXT, profile TEXT, workspace TEXT, cwd TEXT, runtime_session_id TEXT, archived_at INTEGER, running INTEGER DEFAULT 0, original_runtime TEXT); CREATE TABLE runtime_sessions(session_key TEXT, id TEXT, runtime TEXT, profile TEXT, at INTEGER); CREATE INDEX runtime_sessions_by_id ON runtime_sessions(id); CREATE INDEX sessions_by_runtime_id ON sessions(runtime_session_id);"
+  match db.exec(ddl) { Ok(_) => (); Err(e) => panic("ddl: " + e.message) }
+  db
+}
+
+fn ch_write(path : String, text : String) -> Unit {
+  debug_assert(station_sys::mkdir_p(parent_of(path)), "mkdir parent " + path)
+  match fs_write_atomic_bytes(path, text.to_bytes()) { Ok(_) => (); Err(e) => panic("write: " + e) }
+}
+
+test "parity(cold-hub): workspace.retiring busy-removal defers with backoff and finishes once unlocked" {
+  let root = ch_tmp("retiring")
+  let t = host_runtime::CancelToken::new()
+  let retries : Map[String, BusyRetryEntry] = Map::new()
+  let room = root + "/sessions/chat/s-ret"
+  let ws = room + "/workspace"
+  let retiring = room + "/workspace.retiring"
+  debug_assert(station_sys::mkdir_p(ws) && station_sys::mkdir_p(retiring), "mkdir ws & retiring")
+  ch_write(room + "/workspace.tar.zst", "archive-bytes")
+  ch_write(retiring + "/kept.txt", "kept")
+
+  let mut rm_calls = 0
+  let mut hist_calls = 0
+  let mut locked = true
+  let archived_at = 1000L
+  let ttl = 7L * 86400000L
+  let mut now = 2000L
+
+  // Attempt 1: workspace.tar.zst exists + workspace.retiring busy -> defer, pack history, no cold mark.
+  let r1 = pack_archived_room_with(
+    t, retries, "s-ret", archived_at, now, ttl, 65536L, room, ws, false,
+    fn() { panic("measure must not run when workspace.tar.zst already exists") },
+    fn() { panic("re_measure must not run") },
+    fn() { panic("do_pack must not run") },
+    fn() { hist_calls += 1; Ok(()) },
+    remove_retiring=fn() {
+      rm_calls += 1
+      if locked { return Err("busy: EBUSY removing workspace.retiring") }
+      let _ = al_remove_tree_best_effort(retiring)
+      Ok(())
+    },
+  )
+  debug_assert(r1.is_ok(), "busy retiring removal returns Ok (deferred)")
+  debug_assert(rm_calls == 1 && hist_calls == 1, "tried removing retiring and packed history")
+  debug_assert(stat(room + "/cold").kind == 0, "no cold mark while workspace.retiring is busy")
+  debug_assert(retries.contains("s-ret"), "busy retry entry recorded")
+  let until1 = match retries.get("s-ret") { Some(e) => e.until; None => panic("missing retry") }
+  debug_assert(until1 == now + WORKSPACE_BUSY_BACKOFF_MS[0], "first backoff recorded")
+
+  // Attempt 2 after lock clears: removes workspace.retiring, clears retry entry, writes cold mark.
+  now = until1
+  locked = false
+  let r2 = pack_archived_room_with(
+    t, retries, "s-ret", archived_at, now, ttl, 65536L, room, ws, false,
+    fn() { panic("measure must not run") },
+    fn() { panic("re_measure must not run") },
+    fn() { panic("do_pack must not run") },
+    fn() { hist_calls += 1; Ok(()) },
+    remove_retiring=fn() {
+      rm_calls += 1
+      let _ = al_remove_tree_best_effort(retiring)
+      Ok(())
+    },
+  )
+  debug_assert(r2.is_ok(), "unlocked retiring removal succeeds")
+  debug_assert(rm_calls == 2 && stat(retiring).kind == 0, "workspace.retiring removed")
+  debug_assert(stat(room + "/cold").kind == 2 && !retries.contains("s-ret"), "cold written and retry cleared")
+  cold_test_rm_rf(root)
+}
+
+test "parity(cold-hub): pack_left_session packs old left transcripts and deletes carried-on subagent prefixes (plain & packed)" {
+  if station_sys::os_name() == "win32" { return }
+  let root = ch_tmp("left")
+  let data = root + "/data"
+  let db = ch_open_db(data + "/stillfail.db")
+  let ws = data + "/sessions/chat/s1/workspace"
+  debug_assert(station_sys::mkdir_p(ws), "mkdir ws")
+  let left_id = "11111111-2222-4333-8444-555555555555"
+  let cur_id = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+  let _ = db.exec(
+    "INSERT INTO sessions VALUES('s1','claude','p','" + ws + "',NULL,'" + cur_id + "',NULL,0,NULL);" +
+    "INSERT INTO runtime_sessions VALUES('s1','" + left_id + "','claude','p',1000);" +
+    "INSERT INTO runtime_sessions VALUES('s1','" + cur_id + "','claude','p',2000);"
+  )
+
+  let proj = data + "/homes/p/.claude/projects/" + locate::claude_project(ws).unwrap_or("-w")
+  let left_main = proj + "/" + left_id + ".jsonl"
+  let left_a1 = proj + "/" + left_id + "/subagents/agent-a1.jsonl"
+  let left_a2 = proj + "/" + left_id + "/subagents/agent-a2.jsonl"
+  let left_a3 = proj + "/" + left_id + "/subagents/agent-a3.jsonl"
+  let cur_main = proj + "/" + cur_id + ".jsonl"
+  let cur_a1 = proj + "/" + cur_id + "/subagents/agent-a1.jsonl"
+  let cur_a2 = proj + "/" + cur_id + "/subagents/agent-a2.jsonl"
+  ch_write(left_main, "{\"type\":\"user\",\"text\":\"before\"}\n")
+  ch_write(left_a1, "{\"type\":\"user\",\"text\":\"a subagent\"}\n")
+  ch_write(left_a2, "{\"type\":\"user\",\"text\":\"two\"}\n")
+  ch_write(left_a3, "{\"type\":\"user\",\"text\":\"three\"}\n")
+  ch_write(cur_main, "{\"type\":\"user\",\"text\":\"after\"}\n")
+  ch_write(cur_a1, "{\"type\":\"user\",\"text\":\"a subagent\"}\n{\"type\":\"user\",\"text\":\"went on\"}\n")
+  ch_write(cur_a2, "{\"type\":\"user\",\"text\":\"TWO\"}\n")
+
+  let t = host_runtime::CancelToken::new()
+  let not_carried : Map[String, Bool] = Map::new()
+  let not_carried_order : Array[String] = []
+  let now = 1700000000000L
+
+  // 1) Written recently (< LEFT_PACK_AFTER_MS) -> returns 0, nothing packed or deleted.
+  let recent_sec = ((now - LEFT_PACK_AFTER_MS + 60000L) / 1000L).to_double()
+  for p in [left_main, left_a1, left_a2, left_a3] { debug_assert(builders_replica::c_utimes(p, recent_sec) == 0, "utimes recent") }
+  debug_assert(pack_left_session(t, db, data, "s1", left_id, now, not_carried, not_carried_order, left_main).unwrap_or(-1L) == 0L, "recent left untouched")
+  debug_assert(stat(left_main).kind == 2 && stat(left_a1).kind == 2, "recent files stay plain")
+
+  // 2) Current runtime session is never packed.
+  debug_assert(pack_left_session(t, db, data, "s1", cur_id, now, not_carried, not_carried_order, cur_main).unwrap_or(-1L) == 0L, "current never packed")
+
+  // 3) Old enough -> a1 (prefix of current) is DELETED not packed; a2 (diverged), a3 (uncarried), main are PACKED.
+  let old_sec = ((now - LEFT_PACK_AFTER_MS - 60000L) / 1000L).to_double()
+  for p in [left_main, left_a1, left_a2, left_a3] { debug_assert(builders_replica::c_utimes(p, old_sec) == 0, "utimes old") }
+  let freed1 = pack_left_session(t, db, data, "s1", left_id, now, not_carried, not_carried_order, left_main).unwrap_or(-1L)
+  debug_assert(freed1 > 0L, "pack_left_session freed bytes")
+  debug_assert(stat(left_a1).kind == 0 && stat(left_a1 + ".zst").kind == 0, "carried prefix a1 deleted, not packed")
+  debug_assert(stat(left_a2).kind == 0 && stat(left_a2 + ".zst").kind == 2, "diverged a2 packed")
+  debug_assert(stat(left_a3).kind == 0 && stat(left_a3 + ".zst").kind == 2, "uncarried a3 packed")
+  debug_assert(stat(left_main).kind == 0 && stat(left_main + ".zst").kind == 2, "left main packed")
+  debug_assert(stat(cur_main).kind == 2, "current main untouched")
+
+  // 4) Previously-packed subagent (a2.zst diverges, new packed a4.zst matches current):
+  //    a4.zst is deleted (zero .comparing residue), a2.zst stays packed and is memoized in not_carried.
+  let left_a4 = proj + "/" + left_id + "/subagents/agent-a4.jsonl"
+  let cur_a4 = proj + "/" + cur_id + "/subagents/agent-a4.jsonl"
+  ch_write(left_a4, "{\"type\":\"user\",\"text\":\"four\"}\n")
+  debug_assert(pack_transcript_file(t, data, left_a4, fn() { true }).unwrap_or(false), "pre-pack a4")
+  ch_write(cur_a4, "{\"type\":\"user\",\"text\":\"four\"}\n{\"type\":\"user\",\"text\":\"more\"}\n")
+  let freed2 = pack_left_session(t, db, data, "s1", left_id, now, not_carried, not_carried_order, left_main).unwrap_or(-1L)
+  debug_assert(freed2 > 0L, "packed carried a4.zst deleted")
+  debug_assert(stat(left_a4 + ".zst").kind == 0 && stat(left_a4).kind == 0, "a4.zst removed")
+  debug_assert(stat(left_a2 + ".zst").kind == 2, "diverged a2.zst stays packed")
+  for name in station_sys::read_dir(proj + "/" + left_id + "/subagents").unwrap_or([]) {
+    debug_assert(!name.contains("comparing"), "no .comparing temp file left behind")
+  }
+  debug_assert(not_carried.contains(left_a2 + "\x00" + cur_a2), "diverged a2 memoized in not_carried")
+  debug_assert(pack_left_session(t, db, data, "s1", left_id, now, not_carried, not_carried_order, left_main).unwrap_or(-1L) == 0L, "second pass skips memoized a2")
+
+  // 5) Archived session still referencing left_id -> packs instead of deleting; live session -> returns 0.
+  let left_a5 = proj + "/" + left_id + "/subagents/agent-a5.jsonl"
+  let cur_a5 = proj + "/" + cur_id + "/subagents/agent-a5.jsonl"
+  ch_write(left_a5, "{\"type\":\"user\",\"text\":\"five\"}\n")
+  debug_assert(builders_replica::c_utimes(left_a5, old_sec) == 0, "utimes a5")
+  ch_write(cur_a5, "{\"type\":\"user\",\"text\":\"five\"}\n{\"type\":\"user\",\"text\":\"on\"}\n")
+  let _ = db.exec("INSERT INTO sessions VALUES('s-arch','claude','p','" + data + "/sessions/chat/sa/workspace',NULL,'" + left_id + "',500,0,NULL)")
+  let _ = pack_left_session(t, db, data, "s1", left_id, now, not_carried, not_carried_order, left_main)
+  debug_assert(stat(left_a5).kind == 0 && stat(left_a5 + ".zst").kind == 2, "archived reference packs instead of deleting")
+
+  let left_a6 = proj + "/" + left_id + "/subagents/agent-a6.jsonl"
+  ch_write(left_a6, "{\"type\":\"user\",\"text\":\"six\"}\n")
+  debug_assert(builders_replica::c_utimes(left_a6, old_sec) == 0, "utimes a6")
+  let _ = db.exec("INSERT INTO sessions VALUES('s-live','claude','p','" + data + "/sessions/chat/sl/workspace',NULL,'" + left_id + "',NULL,0,NULL)")
+  debug_assert(pack_left_session(t, db, data, "s1", left_id, now, not_carried, not_carried_order, left_main).unwrap_or(-1L) == 0L, "live session blocks pack_left")
+  debug_assert(stat(left_a6).kind == 2, "a6 stays plain when live session uses left_id")
+
+  // 6) Production ArchiveCadence::drop_left_packed_tmp -> session_history_files -> pack_left_session end-to-end.
+  let _ = db.exec("DELETE FROM sessions WHERE key = 's-live'")
+  ch_write(data + "/config.json", "{\"profiles\":[{\"id\":\"p\",\"home\":\"" + data + "/homes/p/.claude\"}]}")
+  let left_id2 = "55555555-6666-4777-8888-999999999999"
+  let _ = db.exec("INSERT INTO runtime_sessions VALUES('s1','" + left_id2 + "','claude','p',1500)")
+  let left_main2 = proj + "/" + left_id2 + ".jsonl"
+  ch_write(left_main2, "{\"type\":\"user\",\"text\":\"via-cadence\"}\n")
+  debug_assert(builders_replica::c_utimes(left_main2, old_sec) == 0, "utimes left_main2")
+  let cad = ArchiveCadence::new(now)
+  debug_assert(cad.drop_left_packed_tmp(t, db, data, now_ms=now).is_ok(), "drop_left_packed_tmp ok")
+  debug_assert(stat(left_main2).kind == 0 && stat(left_main2 + ".zst").kind == 2, "drop_left_packed_tmp packed left_main2 via session_history_files -> pack_left_session")
+
+  db.close()
+  cold_test_rm_rf(root)
+}
+
+test "parity(cold-hub): Claude tmp cleanup on archive, drop_left_tmp threshold, and legacy /tmp removal" {
+  if station_sys::os_name() == "win32" { return }
+  let root = ch_tmp("claudetmp")
+  let data = root + "/data"
+  let fake_tmp = root + "/fake-tmp"
+  let db = ch_open_db(data + "/stillfail.db")
+  let room = data + "/sessions/chat/s-tmp"
+  let ws = room + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws) && station_sys::mkdir_p(fake_tmp), "mkdir ws & fake_tmp")
+  let left_id = "11111111-2222-4333-8444-555555555555"
+  let cur_id = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+  let _ = db.exec(
+    "INSERT INTO sessions VALUES('s-tmp','claude','p','" + ws + "',NULL,'" + cur_id + "',NULL,0,NULL);" +
+    "INSERT INTO runtime_sessions VALUES('s-tmp','" + left_id + "','claude','p',1000);" +
+    "INSERT INTO runtime_sessions VALUES('s-tmp','" + cur_id + "','claude','p',2000);"
+  )
+  let project = locate::claude_project(ws).unwrap_or("-w")
+  let left_dirs = claude_tmp_dirs(ws, project, Some(left_id), tmp_base=fake_tmp)
+  let cur_dirs = claude_tmp_dirs(ws, project, Some(cur_id), tmp_base=fake_tmp)
+  for d in left_dirs { ch_write(d + "/tasks/a.output", "left-payload") }
+  for d in cur_dirs { ch_write(d + "/tasks/a.output", "cur-payload") }
+
+  // 1) drop_left_tmp_in respects LEFT_TMP_AFTER_MS and never deletes current runtime session tmp.
+  debug_assert(drop_left_tmp_in(db, "s-tmp", left_id, 2000L + LEFT_TMP_AFTER_MS - 1L, tmp_base=fake_tmp) == 0L, "left lately kept")
+  debug_assert(drop_left_tmp_in(db, "s-tmp", cur_id, 2000L + LEFT_TMP_AFTER_MS * 10L, tmp_base=fake_tmp) == 0L, "current never dropped")
+  debug_assert(drop_left_tmp_in(db, "s-tmp", left_id, 2000L + LEFT_TMP_AFTER_MS, tmp_base=fake_tmp) > 0L, "left past threshold dropped")
+  for d in left_dirs { debug_assert(stat(d).kind == 0, "left tmp dir removed: " + d) }
+  for d in cur_dirs { debug_assert(stat(d).kind == 1, "current tmp dir kept: " + d) }
+
+  // 2) drop_session_tmp_in removes both <room>/tmp and <tmp_base>/claude-<uid>/<project>.
+  drop_session_tmp_in(ws, tmp_base=fake_tmp)
+  debug_assert(stat(room + "/tmp").kind == 0, "room tmp removed on archive")
+  match legacy_claude_tmp_in(ws, tmp_base=fake_tmp) {
+    Some(leg) => debug_assert(stat(leg).kind == 0, "legacy claude tmp removed")
+    None => panic("expected legacy_claude_tmp_in")
+  }
+  db.close()
+  cold_test_rm_rf(root)
+}
+
+test "parity(cold-hub): ColdPackQueue serializes packs & cancels queued immediately; ColdRoomIndex handles nested cwd & symlink invalidation" {
+  // 1) ColdPackQueue serialization & immediate cancel_pack of queued session.
+  let q = ColdPackQueue::new()
+  debug_assert(q.acquire("s1").is_none(), "s1 acquires immediately")
+  let ch2 = match q.acquire("s2") { Some(c) => c; None => panic("s2 must queue behind s1") }
+  let ch3 = match q.acquire("s3") { Some(c) => c; None => panic("s3 must queue behind s1") }
+  debug_assert(q.cancel_pack("s2"), "cancel_pack removes queued s2")
+  debug_assert(ch2.recv() == Some(false), "s2 wakes immediately with false without waiting on s1")
+  q.release()
+  debug_assert(ch3.recv() == Some(true), "releasing s1 skips cancelled s2 and grants s3")
+  q.release()
+  debug_assert(q.acquire("s4").is_none(), "queue idle after s3 releases")
+  q.release()
+
+  // 1b) Production ColdPackControl::cancel_pack cancels queued waiters, active CancelToken, and clears busy_retries.
+  let cad = ArchiveCadence::new(1000L)
+  cad.busy_retries.set("cad-s1", BusyRetryEntry::{ attempts: 1, until: 999999L })
+  debug_assert(cad.busy_retry_waiting("cad-s1", 1000L), "busy retry active before cancel")
+  debug_assert(cad.pack_control.pack_queue.acquire("cad-s1").is_none(), "cad-s1 holds active slot")
+  let cad_ch2 = match cad.pack_control.pack_queue.acquire("cad-s2") { Some(c) => c; None => panic("cad-s2 must queue") }
+  let active_tok = host_runtime::CancelToken::new()
+  let shutdown_tok = host_runtime::CancelToken::new()
+  let combined_tok = host_runtime::CancelToken::any(shutdown_tok, active_tok)
+  let cancels = cad.pack_control.active_cancels.lock()
+  cancels.set("cad-s1", active_tok)
+  cad.pack_control.active_cancels.unlock()
+  debug_assert(cad.pack_control.cancel_pack("cad-s2"), "ColdPackControl::cancel_pack cancels queued cad-s2")
+  debug_assert(cad_ch2.recv() == Some(false), "queued cad-s2 wakes immediately with false")
+  debug_assert(cad.pack_control.cancel_pack("cad-s1"), "ColdPackControl::cancel_pack cancels active cad-s1")
+  debug_assert(host_runtime::cancelled(active_tok) && host_runtime::cancelled(combined_tok), "active & combined CancelToken cancelled")
+  debug_assert(!cad.busy_retry_waiting("cad-s1", 1000L), "cancel_pack clears busy_retries")
+  // 1c) Shutdown token cancels queued acquire_cancellable immediately and wakes combined_tok.
+  let shutdown_tok2 = host_runtime::CancelToken::new()
+  let pack_tok2 = host_runtime::CancelToken::new()
+  let combined2 = host_runtime::CancelToken::any(shutdown_tok2, pack_tok2)
+  let q_res : Channel[Result[Bool, String]] = Channel::new(1)
+  let pq = cad.pack_control.pack_queue
+  host_runtime::cancel(shutdown_tok2)
+  debug_assert(host_runtime::cancelled(combined2), "shutdown token cancels combined CancelToken::any")
+  let _ = q_res.send(pq.acquire_cancellable(shutdown_tok2, "cad-shutdown"))
+  match q_res.recv() {
+    Some(Err(e)) => debug_assert(e.contains("cancelled"), "acquire_cancellable returns cancelled on shutdown")
+    _ => panic("expected Err(cancelled) from acquire_cancellable")
+  }
+  cad.pack_control.pack_queue.release()
+
+  // 2) ColdRoomIndex nested cwd conflict & archive/unarchive invalidation.
+  let idx = ColdRoomIndex::new()
+  let room1 = "/tmp/r/sessions/cl/s1"
+  let ws1 = room1 + "/workspace"
+  let nested = ws1 + "/sub/nested"
+  let ws2 = "/tmp/r/sessions/cl/other/workspace"
+  let mut now = 1000000L
+  let in_use_both = [InUseSession::{ key: "s2", workspace: ws2, cwd: Some(nested) }]
+  idx.follow_in_use(in_use_both, [], now, fn(p : String) { Ok(Some(p)) })
+  debug_assert(idx.archive_room("s1", Some(room1), true, false, in_use_both, [], now).is_none(), "nested live cwd blocks packing s1")
+  // Archiving s2 removes it from in_use and bumps rows_rev -> immediately allows packing s1.
+  idx.bump_rows()
+  debug_assert(idx.archive_room("s1", Some(room1), true, false, [], [], now) == Some(room1), "archiving sharing session allows packing")
+  // Unarchiving s2 re-blocks immediately.
+  idx.bump_rows()
+  debug_assert(idx.archive_room("s1", Some(room1), true, false, in_use_both, [], now).is_none(), "unarchiving re-blocks immediately")
+
+  // 3) Symlink mid-follow failure invalidates followed cache & blocks conservatively until resolved again.
+  let in_use_sep = [InUseSession::{ key: "s-live", workspace: ws2, cwd: None }]
+  idx.bump_rows()
+  idx.follow_in_use(in_use_sep, [], now, fn(p : String) { Ok(Some(p)) })
+  debug_assert(idx.archive_room("s1", Some(room1), true, false, in_use_sep, [], now) == Some(room1), "disjoint live session allows packing")
+  now += FOLLOWED_MS + 60000L
+  idx.follow_in_use(in_use_sep, [], now, fn(p : String) {
+    if p == ws2 { Err("EINVAL: link changed mid-follow") } else { Ok(Some(p)) }
+  })
+  debug_assert(idx.archive_room("s1", Some(room1), true, false, in_use_sep, [], now).is_none(), "failed re-follow drops stale entry and blocks conservatively")
+  idx.follow_in_use(in_use_sep, [], now, fn(p : String) { Ok(Some(p)) })
+  debug_assert(idx.archive_room("s1", Some(room1), true, false, in_use_sep, [], now) == Some(room1), "clean re-follow allows packing again")
+}

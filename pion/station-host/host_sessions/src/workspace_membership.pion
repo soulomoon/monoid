@@ -1,0 +1,366 @@
+// Joined-workspace membership transition queues (`WorkspaceBack` / `WorkspaceLeft`) and
+// bounded live-actor suspension on workspace removal (`agents.ts:1134-1155`, `hub.ts` `leftWorkspace`).
+// Strictly inspects live in-memory actors/timers via PK point lookups (`SELECT ws FROM sessions WHERE key=?1`),
+// never scanning session history and never blocking the sessions actor.
+import "base_codec"
+import "host_connects"
+import "host_native"
+import "host_runtime"
+import "sql_db"
+import "station_cloud"
+import "station_drivers"
+
+struct FullMembershipView {
+  bound : Bool
+  home : String
+  joined : Array[String]
+}
+
+fn joined_workspaces_in_json(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  let cloud = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => return out }
+  match prop(cloud, "joined") {
+    Arr(items) => {
+      for j in items {
+        let rig = prop(j, "rig")
+        if rig is Bool(true) || rig is Obj(_) { continue }
+        let ws = field(j, "workspace")
+        if ws != "" && !out.contains(ws) { out.push(ws) }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+// Compute effective full memberships via `station_cloud::CloudStore::full_memberships`,
+// excluding rig-mode workspaces and locked/unpinned (`leftOut`) workspaces (1:1 with Node `agents.ts:1134`).
+fn full_membership_view_from_fs(data : String, fs : station_cloud::CloudFs, now_secs : Double) -> FullMembershipView {
+  let store = station_cloud::CloudStore::open(data, fs)
+  if store.removed() {
+    return FullMembershipView::{ bound: false, home: "", joined: [] }
+  }
+  let fms = store.full_memberships(now_secs)
+  if fms.length() == 0 {
+    return FullMembershipView::{ bound: false, home: "", joined: [] }
+  }
+  let home = match store.home() {
+    Some(h) if h != "" => h
+    _ => fms[0].workspace
+  }
+  let joined : Array[String] = []
+  for m in fms {
+    if !m.home && m.workspace != "" && m.workspace != home && !joined.contains(m.workspace) {
+      joined.push(m.workspace)
+    }
+  }
+  FullMembershipView::{ bound: true, home: home, joined: joined }
+}
+
+fn full_membership_view(w : World, data : String) -> FullMembershipView {
+  let now_secs = (clock_now_ms(w) / 1000L).to_double()
+  full_membership_view_from_fs(data, host_native::cloud_files(w), now_secs)
+}
+
+// Compute pending `WorkspaceBack` / `WorkspaceLeft` deltas aligned with Node `agents.ts:1144-1155`:
+// - When station is unbound (either before or after), do not emit per-workspace `WorkspaceLeft`/`WorkspaceBack`.
+// - When a previously joined workspace `W2` is promoted to the new home workspace (`curr.home == W2`),
+//   exclude `W2` from `left` so active turns in the new home are never suspended.
+fn reconcile_joined_workspace_queues(
+  prev : FullMembershipView,
+  curr : FullMembershipView,
+  pending_back : Array[String],
+  pending_left : Array[String],
+) -> (Array[String], Array[String]) {
+  if !prev.bound || !curr.bound {
+    return ([], [])
+  }
+  let next_back : Array[String] = []
+  for ws in pending_back {
+    if curr.joined.contains(ws) && !next_back.contains(ws) { next_back.push(ws) }
+  }
+  for ws in curr.joined {
+    if !prev.joined.contains(ws) && !next_back.contains(ws) { next_back.push(ws) }
+  }
+  let next_left : Array[String] = []
+  for ws in pending_left {
+    if !curr.joined.contains(ws) && ws != curr.home && !next_left.contains(ws) { next_left.push(ws) }
+  }
+  for ws in prev.joined {
+    if !curr.joined.contains(ws) && ws != curr.home && !next_left.contains(ws) { next_left.push(ws) }
+  }
+  (next_back, next_left)
+}
+
+fn flush_pending_workspace_back(
+  pending : Array[String],
+  box : Option[host_runtime::Mailbox[Request]],
+) -> Array[String] {
+  if pending.length() == 0 { return pending }
+  match box {
+    None => []
+    Some(b) => {
+      let remaining : Array[String] = []
+      for ws in pending {
+        if b.try_send(Request::WorkspaceBack(ws)) {
+          wake()
+        } else {
+          remaining.push(ws)
+        }
+      }
+      remaining
+    }
+  }
+}
+
+fn flush_pending_workspace_left(
+  pending : Array[String],
+  box : Option[host_runtime::Mailbox[Request]],
+) -> Array[String] {
+  if pending.length() == 0 { return pending }
+  match box {
+    None => []
+    Some(b) => {
+      let remaining : Array[String] = []
+      for ws in pending {
+        if b.try_send(Request::WorkspaceLeft(ws)) {
+          wake()
+        } else {
+          remaining.push(ws)
+        }
+      }
+      remaining
+    }
+  }
+}
+
+// Collect deduplicated session keys that currently hold live actors, warm runners, left runners, or timers.
+fn collect_live_session_candidates(owner : TurnOwner) -> Array[String] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[String] = []
+  let add = fn(k : String) -> Unit {
+    if k != "" && !seen.contains(k) {
+      seen.set(k, true)
+      out.push(k)
+    }
+  }
+  for k in owner.active.keys() { add(k) }
+  for k in owner.warm.keys() { add(k) }
+  for k in owner.waiting.keys() { add(k) }
+  for id in owner.left.keys() { add(owner.left[id].key) }
+  out
+}
+
+// Filter `candidates` to those belonging to `target_ws` using strictly primary-key point lookups
+// (`SELECT ws FROM sessions WHERE key=?1`, 1:1 with Node `store.sessionWs(key)`).
+// Fails closed on SQLite errors rather than silently dropping or scanning session history.
+fn filter_live_keys_in_workspaces(
+  db : sql_db::Db,
+  candidates : Array[String],
+  target_ws : Array[String],
+  home_ws : String,
+) -> Result[Array[String], String] {
+  if candidates.length() == 0 || target_ws.length() == 0 { return Ok([]) }
+  let target_set : Map[String, Bool] = Map::new()
+  for ws in target_ws { target_set.set(ws, true) }
+  let matched : Array[String] = []
+  for key in candidates {
+    match db.first("SELECT ws FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => {
+        let raw = text_column(r, "ws")
+        let eff = if raw != "" { raw } else { home_ws }
+        if target_set.contains(eff) { matched.push(key) }
+      }
+      Ok(None) => ()
+      Err(e) => return Err(e.message)
+    }
+  }
+  Ok(matched)
+}
+
+// Non-blocking `leftWorkspace(ws)` suspension on the sessions actor:
+// inspects ONLY live actors, warm runners, left runners, and waiting timers (zero session-history scans),
+// marks active turns in `owner.suspending` so their `Ended` callback records `aborted / cut_off` with
+// `running = 1` and zero failure notices, cancels warm runners and waiting timers, and closes matched `owner.left`
+// runners without clobbering unrelated `failover.cap_queue` entries.
+fn suspend_workspace_actors_in_actor(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  ws : String,
+  home_ws : String,
+) -> Result[Array[String], String] {
+  let candidates = collect_live_session_candidates(owner)
+  let matched = filter_live_keys_in_workspaces(db, candidates, [ws], home_ws)?
+  let matched_set : Map[String, Bool] = Map::new()
+  for key in matched { matched_set.set(key, true) }
+  for key in matched {
+    cancel_waiting(owner, key)
+    match owner.active.get(key) {
+      Some(r) => {
+        owner.suspending.set(key, r.turn)
+        host_runtime::cancel(r.stop)
+      }
+      None => ()
+    }
+    match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+  }
+  let left_ids : Array[String] = []
+  for id in owner.left.keys() {
+    if matched_set.contains(owner.left[id].key) { left_ids.push(id) }
+  }
+  for id in left_ids {
+    if owner.data == "" {
+      let _ = owner.left.remove(id)
+    } else if end_left_runner_hard(station_drivers::runners_dir(owner.data, "/"), id).is_ok() {
+      let _ = owner.left.remove(id)
+    }
+  }
+  Ok(matched)
+}
+
+// Handles `Ended` for a turn suspended by `WorkspaceLeft` (`hub.ts` `leftWorkspace` / `mb-actor.ts` `suspend`):
+// records `outcome = "aborted"`, `detail = "cut_off: the station left its workspace"`, keeps `sessions.running = 1`
+// so `backIn(ws)` resumes via `recover:running`, emits 0 failure notices, and never writes `failed_input`.
+fn handle_suspended_turn_ended(
+  engine : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  turn : String,
+  is_compact : Bool,
+  now_ms : Int64,
+) -> Bool {
+  if owner.suspending.get(key) != Some(turn) { return false }
+  let _ = owner.suspending.remove(key)
+  let _ = owner.nudging.remove(key)
+  if is_compact {
+    let _ = db.run("UPDATE sessions SET context_before=NULL WHERE key=?1 AND context_before IS NOT NULL", [base_codec::json_str(key)])
+  }
+  let id = base_codec::json_str(turn)
+  match db.first("SELECT declared,wait_seconds FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL", [id, base_codec::json_str(key)]) {
+    Ok(Some(row)) => {
+      engine.app.gen().counters.now = now_ms.to_double()
+      let _ = engine.store(
+        "endTurn",
+        [
+          id,
+          base_codec::json_str("aborted"),
+          base_codec::json_str("cut_off: the station left its workspace"),
+          sql_db::row_val(row, "declared"),
+          sql_db::row_val(row, "wait_seconds"),
+        ],
+      )
+    }
+    _ => ()
+  }
+  true
+}
+
+fn handle_workspace_left(w : World, db : sql_db::Db, owner : TurnOwner, ws : String) -> Unit {
+  let home_ws = match disk_json(w, owner.data + "/mesh/cloud.json") {
+    Ok(cloud) => field(cloud, "workspace")
+    Err(_) => ""
+  }
+  match suspend_workspace_actors_in_actor(db, owner, ws, home_ws) {
+    Ok(_) => ()
+    Err(e) => io_eprintln(w, "workspace left suspend failed: " + e)
+  }
+}
+
+fn send_running_sessions(owner : TurnOwner, ch : Channel[String]) -> Unit {
+  let keys : Array[String] = []
+  for k in owner.active.keys() {
+    keys.push(k)
+  }
+  let _ = ch.send(keys.join("\n"))
+}
+
+fn downgrade_disk_runner_keys(
+  db : sql_db::Db,
+  runners : String,
+  owner : TurnOwner,
+  ws : String,
+  home_ws : String,
+) -> Result[Array[String], String] {
+  let parts : Array[String] = []
+  let mut has_disk = false
+  let names = read_runners_dir_strict(runners)?
+  for name in names {
+    if name.ends_with(".json") {
+      let id = name.slice(0, name.length() - 5)
+      if warm_kind_of_id(id).is_some() {
+        has_disk = true
+        match runner_key_part_of(id) {
+          Some(p) => parts.push(p)
+          None => ()
+        }
+      }
+    }
+  }
+  for id in owner.left.keys() {
+    if owner.left[id].key == "" {
+      has_disk = true
+      match runner_key_part_of(id) {
+        Some(p) => parts.push(p)
+        None => ()
+      }
+    }
+  }
+  if !has_disk {
+    return Ok([])
+  }
+  let out : Array[String] = []
+  match runner_takeup_sessions(db, parts) {
+    Ok(Some(rows)) => {
+      for r in rows {
+        let k = text_column(r, "key")
+        let raw_ws = text_column(r, "ws")
+        let eff_ws = if raw_ws != "" { raw_ws } else { home_ws }
+        if k != "" && eff_ws == ws {
+          out.push(k)
+        }
+      }
+      Ok(out)
+    }
+    Ok(None) => {
+      let has_ws_idx = match db.has_schema("index", "sessions_of_ws") {
+        Ok(b) => b
+        Err(e) => return Err(e.message)
+      }
+      if has_ws_idx {
+        let lookup_keys : Array[String] = if ws == home_ws { [ws, ""] } else { [ws] }
+        for target in lookup_keys {
+          match db.all("SELECT key FROM sessions INDEXED BY sessions_of_ws WHERE COALESCE(ws, '') = ?1", [base_codec::json_str(target)]) {
+            Ok(rows) => {
+              for r in rows {
+                let k = text_column(r, "key")
+                if k != "" && !out.contains(k) {
+                  out.push(k)
+                }
+              }
+            }
+            Err(e) => return Err(e.message)
+          }
+        }
+        Ok(out)
+      } else {
+        match db.all(
+          "SELECT key FROM sessions INDEXED BY sessions_running WHERE running = 1 AND (ws = ?1 OR (?1 = ?2 AND ws IS NULL))",
+          [base_codec::json_str(ws), base_codec::json_str(home_ws)],
+        ) {
+          Ok(rows) => {
+            for r in rows {
+              let k = text_column(r, "key")
+              if k != "" && !out.contains(k) {
+                out.push(k)
+              }
+            }
+            Ok(out)
+          }
+          Err(e) => Err(e.message)
+        }
+      }
+    }
+    Err(e) => Err(e.message)
+  }
+}

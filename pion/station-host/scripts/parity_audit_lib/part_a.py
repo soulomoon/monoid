@@ -27,29 +27,38 @@ def _subdir(src_rel: str) -> str:
     return src_rel.split("/")[0] if "/" in src_rel else "(root)"
 
 
-def _issues_by_file(c: dict[str, Any], d: dict[str, Any], e: dict[str, Any]) -> tuple[dict[str, list[str]], dict[str, int]]:
-    """Per Node source file, what Parts C/D/E found not carried; and per file how many items it has in all."""
+def _issues_by_file(c: dict[str, Any], d: dict[str, Any], e: dict[str, Any]) -> tuple[dict[str, list[str]], dict[str, int], dict[str, int]]:
+    """Per Node source file, what Parts C/D/E found not carried; how many are wholly missing; and total items."""
     issues: dict[str, list[str]] = collections.defaultdict(list)
+    missing: dict[str, int] = collections.Counter()
     total: dict[str, int] = collections.Counter()
     for r in c["routes"]:
         total[r["source"]] += 1
         if r["status"] != "covered":
             issues[r["source"]].append(f"route {r['status']}: {r['door']} {r['canonical']}")
+            if r["status"] == "missing":
+                missing[r["source"]] += 1
     for r in d["rpcs"]:
+        if r["status"] == "other_role":
+            continue
         for s in r["sources"]:
             total[s] += 1
             if r["status"] != "covered":
                 issues[s].append(f"rpc missing: {r['method']} ({r['kind']})")
+                if r["status"] == "missing":
+                    missing[s] += 1
     for t in e["tools"]:
         total[t["source"]] += 1
         if t["status"] != "covered":
             extra = f" ({', '.join(t['ignored_params'] or t['params_named_only_elsewhere'])})" if t["status"] in ("params_ignored", "params_unproven") else ""
             issues[t["source"]].append(f"mcp {t['status']}: {t['name']}{extra}")
-    return issues, total
+            if t["status"] == "missing":
+                missing[t["source"]] += 1
+    return issues, missing, total
 
 
 def audit_station_src(repo: Path, c: dict[str, Any], d: dict[str, Any], e: dict[str, Any], f: dict[str, Any]) -> dict[str, Any]:
-    issues, total = _issues_by_file(c, d, e)
+    issues, missing_count, total = _issues_by_file(c, d, e)
     stub_files = collections.Counter(x["file"] for x in f["findings"] if x.get("tier") != "runtime_guard")
     src_root = repo / "station" / "src"
 
@@ -100,7 +109,7 @@ def audit_station_src(repo: Path, c: dict[str, Any], d: dict[str, Any], e: dict[
             else:
                 status = "covered"
                 if own:
-                    status = "missing" if len(own) >= total.get(path, 0) > 0 else "partial_or_stub"
+                    status = "missing" if missing_count.get(path, 0) >= total.get(path, 0) > 0 else "partial_or_stub"
                     why.append(f"{len(own)} of its {total.get(path, 0)} routes/requests/tools not carried")
                 if subdir_issue_count.get(sub, 0) and status == "covered":
                     status = "partial_or_stub"

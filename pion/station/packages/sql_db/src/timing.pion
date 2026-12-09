@@ -1,0 +1,230 @@
+// Process-wide and per-connection SQL statement timing (matching `station/src/store/timed.ts`).
+// Never records bound parameter values, only whitespace-collapsed SQL capped at 300 bytes.
+
+pub fn decode_utf8_lossy_bytes(buf : Bytes) -> String {
+  host_shim::decode_utf8_lossy_bytes(buf)
+}
+
+pub fn is_nan_or_inf(n : Double) -> Bool {
+  if n != n {
+    return true
+  }
+  let diff = n - n
+  diff != 0.0
+}
+
+pub fn is_json_null(v : base_codec::Json) -> Bool {
+  match v {
+    base_codec::Json::Null => true
+    _ => false
+  }
+}
+
+let SQL_SLOW_MS : Int64 = 200L
+let SQL_WAITED_MS : Int64 = 20L
+let SQL_SHORT_MAX : Int = 300
+let SQL_WINDOW_MAX_EVENTS : Int = 64
+
+fn is_pure_read_sql(sql : String) -> Bool {
+  if sql.contains(";") {
+    return false
+  }
+  if sql.starts_with("SELECT ") || sql.starts_with("WITH ") {
+    return true
+  }
+  let head = sql.trim()
+  head.starts_with("SELECT ") ||
+  head.starts_with("SELECT\n") ||
+  head.starts_with("SELECT\t") ||
+  head.starts_with("select ") ||
+  head.starts_with("WITH ") ||
+  head.starts_with("WITH\n") ||
+  head.starts_with("with ") ||
+  head.starts_with("VALUES ") ||
+  head.starts_with("VALUES(") ||
+  head.starts_with("EXPLAIN ")
+}
+
+fn short_sql_text(sql : String) -> String {
+  let b = sql.to_bytes()
+  let sb = StringBuilder::new()
+  let mut in_ws = true
+  let mut written = 0
+  let mut truncated = false
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    let is_ws = c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+    if is_ws {
+      if !in_ws {
+        in_ws = true
+      }
+      continue
+    }
+    if in_ws && written > 0 {
+      if written >= SQL_SHORT_MAX {
+        truncated = true
+        break
+      }
+      sb.write_byte(32 as Byte)
+      written = written + 1
+    }
+    in_ws = false
+    if written >= SQL_SHORT_MAX {
+      truncated = true
+      break
+    }
+    sb.write_byte(b[i])
+    written = written + 1
+  }
+  if truncated {
+    sb.write_string("…")
+  }
+  sb.to_string()
+}
+
+pub struct SqlSlowEvent {
+  pub sql : String
+  pub ms : Int64
+  pub rows : Int
+  pub by : String
+  pub failed : Option[String]
+}
+
+pub struct SqlWaitBucket {
+  pub ms : Int64
+  pub calls : Int
+}
+
+pub struct SqlQueryWindow {
+  pub count : Int
+  pub total_ms : Int64
+  pub max_ms : Int64
+  pub slow_count : Int
+  pub slow_events : Array[SqlSlowEvent]
+  pub by : Map[String, SqlWaitBucket]
+}
+
+fn empty_query_window() -> SqlQueryWindow {
+  SqlQueryWindow::{
+    count: 0,
+    total_ms: 0L,
+    max_ms: 0L,
+    slow_count: 0,
+    slow_events: [],
+    by: Map::new(),
+  }
+}
+
+let g_sql_window : Mutex[SqlQueryWindow] = Mutex::new(empty_query_window())
+
+fn record_global_sql_timing(op : String, sql : String, elapsed_ms : Int64, rows : Int, failed : Option[String]) -> Unit {
+  let ms = if elapsed_ms < 0L { 0L } else { elapsed_ms }
+  let w = g_sql_window.lock()
+  let next_by = w.by
+  if ms >= SQL_WAITED_MS {
+    let prev = next_by.get(op).unwrap_or(SqlWaitBucket::{ ms: 0L, calls: 0 })
+    next_by.set(op, SqlWaitBucket::{ ms: prev.ms + ms, calls: prev.calls + 1 })
+  }
+  let next_events = w.slow_events
+  let mut next_slow = w.slow_count
+  if ms >= SQL_SLOW_MS {
+    next_slow = next_slow + 1
+    if next_events.length() < SQL_WINDOW_MAX_EVENTS {
+      next_events.push(SqlSlowEvent::{ sql: short_sql_text(sql), ms: ms, rows: rows, by: op, failed: failed })
+    }
+  }
+  g_sql_window.set(SqlQueryWindow::{
+    count: w.count + 1,
+    total_ms: w.total_ms + ms,
+    max_ms: if ms > w.max_ms { ms } else { w.max_ms },
+    slow_count: next_slow,
+    slow_events: next_events,
+    by: next_by,
+  })
+  g_sql_window.unlock()
+}
+
+/// Snapshot and reset the process-wide SQL timing window (matches `takeQueries()` in `timed.ts`).
+pub fn take_query_window() -> SqlQueryWindow {
+  let snap = g_sql_window.lock()
+  g_sql_window.set(empty_query_window())
+  g_sql_window.unlock()
+  snap
+}
+
+/// Format top `most` waited SQL ops as `<who> <ms>ms×<calls>; ...` (matches `longestWaits`).
+pub fn format_longest_waits(by : Map[String, SqlWaitBucket], most : Int = 3) -> String {
+  if most <= 0 {
+    return ""
+  }
+  let items : Array[(String, SqlWaitBucket)] = []
+  for k in by.keys() {
+    match by.get(k) {
+      Some(v) => items.push((k, v))
+      None => ()
+    }
+  }
+  for i in 1..<items.length() {
+    let cur = items[i]
+    let mut j = i
+    while j > 0 && items[j - 1].1.ms < cur.1.ms {
+      items[j] = items[j - 1]
+      j = j - 1
+    }
+    items[j] = cur
+  }
+  let limit = if items.length() < most { items.length() } else { most }
+  let parts : Array[String] = []
+  for i in 0..<limit {
+    let (k, wb) = items[i]
+    parts.push(k + " " + wb.ms.to_string() + "ms×" + wb.calls.to_string())
+  }
+  parts.join("; ")
+}
+
+pub fn Db::set_timing_hook(
+  self : Db,
+  hook : Option[(String, String, Int64, Int, Option[String]) -> Unit],
+) -> Unit {
+  self.timing = hook
+}
+
+pub fn Db::set_timing_clock(self : Db, clock : Option[() -> Int64]) -> Unit {
+  self.timing_clock = clock
+}
+
+pub fn Db::enable_global_timing(self : Db, on : Bool) -> Unit {
+  self.timing_global = on
+}
+
+/// Scope a business caller tag (`by`) onto timed SQL statements executed inside `f`.
+pub fn Db::with_timing_label[T](self : Db, label : String, f : () -> T) -> T {
+  let prev = self.timing_label
+  self.timing_label = label
+  let res = f()
+  self.timing_label = prev
+  res
+}
+
+fn Db::timing_now(self : Db) -> Int64 {
+  match self.timing_clock {
+    Some(f) => f()
+    None => clock_monotonic_us() / 1000L
+  }
+}
+
+fn Db::timing_finish(self : Db, op : String, sql : String, t0 : Int64, rows : Int, failed : Option[String]) -> Unit {
+  if !self.timing_global && self.timing.is_none() {
+    return
+  }
+  let elapsed = self.timing_now() - t0
+  let ms = if elapsed < 0L { 0L } else { elapsed }
+  let who = if self.timing_label != "" { self.timing_label } else { op }
+  if self.timing_global {
+    record_global_sql_timing(who, sql, ms, rows, failed)
+  }
+  match self.timing {
+    Some(cb) => cb(who, sql, ms, rows, failed)
+    None => ()
+  }
+}

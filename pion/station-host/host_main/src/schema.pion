@@ -1,28 +1,250 @@
+import "base_codec"
+import "builders_core"
 import "host_sessions"
+import "host_shim"
+import "nodepath"
 import "sql_db"
 import "station_store"
+import "station_sys"
+
+fn v12_bytes_to_line(buf : Array[Byte]) -> String {
+  let mut end = buf.length()
+  if end > 0 && (buf[end - 1].to_int() & 0xFF) == 13 {
+    end = end - 1
+  }
+  let out = Bytes::new(end)
+  for i in 0..<end {
+    out[i] = buf[i]
+  }
+  out.to_string()
+}
+
+fn v12_resolve_path_strict(path : String, depth : Int) -> Result[Option[String], String] {
+  if depth > 40 {
+    return Err("ELOOP: " + path)
+  }
+  let raw_parts = path.split("/")
+  let comps : Array[String] = []
+  for p in raw_parts {
+    if p != "" && p != "." {
+      comps.push(p)
+    }
+  }
+  if comps.length() == 0 {
+    return Err("archive path is not a regular file: " + path)
+  }
+  let mut cur = if path.starts_with("/") { "/" } else { "." }
+  for i in 0..<comps.length() {
+    let comp = comps[i]
+    let is_last = i == comps.length() - 1
+    if comp == ".." {
+      cur = nodepath::dirname("/", cur)
+      continue
+    }
+    let next = if cur == "/" { "/" + comp } else { cur + "/" + comp }
+    match station_sys::lstat_raw_err(next) {
+      Ok(raw) => match parse_stat_meta(raw) {
+        Ok(m) if m.is_link => {
+          let target = match station_sys::readlink(next) {
+            Some(t) => if t.starts_with("/") { t } else if cur == "/" { "/" + t } else { cur + "/" + t }
+            None => return Err("readlink failed: " + next)
+          }
+          if is_last {
+            return v12_resolve_path_strict(target, depth + 1)
+          }
+          let mut rest = target
+          for j in (i + 1)..<comps.length() {
+            rest = if rest == "/" { "/" + comps[j] } else { rest + "/" + comps[j] }
+          }
+          return v12_resolve_path_strict(rest, depth + 1)
+        }
+        Ok(m) if !is_last => {
+          if m.is_dir {
+            cur = next
+          } else {
+            return Err("ENOTDIR: " + next)
+          }
+        }
+        Ok(m) => {
+          if m.is_file {
+            return Ok(Some(next))
+          } else {
+            return Err("archive path is not a regular file: " + next)
+          }
+        }
+        Err(_) => return Err("invalid lstat: " + next)
+      }
+      Err(-2) => return Ok(None)
+      Err(c) => return Err("lstat failed (" + c.to_string() + "): " + next)
+    }
+  }
+  Err("archive path is not a regular file: " + path)
+}
+
+fn v12_disk_archive_reader_with_sid(
+  data_dir : String,
+  archive_dir : String,
+  on_sid : Option[(base_codec::Json) -> Unit],
+) -> (Int64, (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  fn(tid : Int64, on_line : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+    let fpath = archive_dir + "/threads/" + tid.to_string() + ".jsonl.zst"
+    // Resolve every component root-to-leaf via lstat + readlink (up to 40 hops):
+    // only a genuinely missing entry inside verified directories returns Ok(None) (ENOENT);
+    // any non-directory intermediate component (including via symlinks), EACCES, ELOOP, or non-regular leaf fails closed.
+    let resolved = match v12_resolve_path_strict(fpath, 0)? {
+      Some(p) => p
+      None => return Ok(())
+    }
+    let zst = match station_sys::read_file_strict(resolved) {
+      Ok(b) => b
+      Err(station_sys::StrictReadErr::NotFound) => return Err("archive disappeared during read: " + fpath)
+      Err(station_sys::StrictReadErr::PermissionDenied) => return Err("EACCES: " + fpath)
+      Err(station_sys::StrictReadErr::TooLarge) => return Err("archive too large: " + fpath)
+      Err(station_sys::StrictReadErr::Other) => return Err("archive read failed: " + fpath)
+    }
+    let _ = host_shim::start(data_dir, false)
+    let client = builders_core::ShellClient::new()
+    let opened = match client.shell_call_wait("zstd.open", base_codec::json_obj([]), None) {
+      Ok((Some(j), _)) => j
+      Ok((None, _)) => return Err("zstd.open returned empty")
+      Err(e) => return Err(e.message)
+    }
+    let sid = match builders_core::json_get_last(opened, "id") {
+      Some(v) => v
+      None => return Err("zstd.open missing stream id")
+    }
+    match on_sid {
+      Some(f) => f(sid)
+      None => ()
+    }
+    let close_stream = fn() -> Unit {
+      let _ = client.shell_call_wait("zstd.close", base_codec::json_obj([("id", sid)]), None)
+    }
+    let mut carry : Array[Byte] = []
+    let mut last_whole = false
+    let mut pos = 0
+    let chunk_size = 65536
+    while pos < zst.length() {
+      let end = if pos + chunk_size < zst.length() { pos + chunk_size } else { zst.length() }
+      let piece = zst.slice(pos, end)
+      pos = end
+      let (meta, out_opt) = match client.shell_call_wait("zstd.push", base_codec::json_obj([("id", sid)]), Some(piece)) {
+        Ok(v) => v
+        Err(e) => {
+          close_stream()
+          return Err(e.message)
+        }
+      }
+      last_whole = match meta {
+        Some(mj) => match base_codec::json_get(mj, "whole") {
+          Some(base_codec::Json::Bool(true)) => true
+          _ => false
+        }
+        None => false
+      }
+      match out_opt {
+        Some(chunk) => {
+          for i in 0..<chunk.length() {
+            let b = chunk[i]
+            if (b.to_int() & 0xFF) == 10 {
+              let line = v12_bytes_to_line(carry)
+              carry = []
+              match on_line(line) {
+                Ok(_) => ()
+                Err(e) => {
+                  close_stream()
+                  return Err(e)
+                }
+              }
+            } else {
+              carry.push(b)
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    close_stream()
+    if !last_whole {
+      return Err("truncated zstd archive: " + fpath)
+    }
+    if carry.length() > 0 {
+      let line = v12_bytes_to_line(carry)
+      on_line(line)?
+    }
+    Ok(())
+  }
+}
+
+fn v12_disk_archive_reader(data_dir : String, archive_dir : String) -> (Int64, (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  v12_disk_archive_reader_with_sid(data_dir, archive_dir, None)
+}
+
+fn v12_disk_archive_remover(archive_dir : String) -> (Int64) -> Unit {
+  fn(tid : Int64) -> Unit {
+    let _ = station_sys::unlink(archive_dir + "/threads/" + tid.to_string() + ".jsonl.zst")
+  }
+}
+
+let SCHEMA_STARTUP_BUSY_TIMEOUT_MS : Int = 5000
+let SCHEMA_NONFATAL_BUSY_TIMEOUT_MS : Int = 250
 
 // A current station can still have a backfill holding a write transaction
-// when the next process starts. Initializing an empty store needs a writer.
+// when the next process starts, or an exiting child (e.g. replica-export)
+// finishing a WAL-close checkpoint with a transient exclusive lock.
+// Wait up to 5 s for schema version check / fresh init, then drop busy_timeout
+// back to 250 ms before best-effort non-fatal DDLs on an existing DB so hot
+// handovers under BEGIN IMMEDIATE never stall startup.
 fn open_schema_db(path : String, now_ms : Int64) -> Result[Option[String], String] {
-  let db = match sql_db::Db::create(path) {
+  let db = match sql_db::Db::create(path, wait_ms=SCHEMA_STARTUP_BUSY_TIMEOUT_MS) {
     Ok(db) => db
-    Err(e) => return Err(e.message)
+    Err(e) => return Err("open schema: " + e.message)
   }
+  let data_dir = if path.ends_with("/stillfail.db") {
+    path.slice(0, path.length() - "/stillfail.db".length())
+  } else {
+    nodepath::dirname("/", path)
+  }
+  let archive_dir = data_dir + "/archive"
+  let mut fresh_schema = false
   let check = match station_store::user_version(db) {
     Ok(v) if v >= station_store::SCHEMA_VERSION => Ok(v)
-    Ok(_) => station_store::init_schema(db,now_ms=now_ms)
+    Ok(_) => {
+      fresh_schema = true
+      station_store::init_schema(
+        db,
+        now_ms=now_ms,
+        read_archive=Some(v12_disk_archive_reader(data_dir, archive_dir)),
+        remove_archive=Some(v12_disk_archive_remover(archive_dir)),
+      )
+    }
     Err(e) => Err(e)
   }
+  if path.ends_with("/stillfail.db") {
+    let data = path.slice(0, path.length() - "/stillfail.db".length())
+    let _ = station_sys::unlink(data + "/search.db")
+  }
   if check.is_ok() {
+    if !fresh_schema {
+      let _ = db.exec("PRAGMA busy_timeout = " + SCHEMA_NONFATAL_BUSY_TIMEOUT_MS.to_string())
+    }
     let _ = station_store::ensure_job_ran_at_column(db)
+    let _ = station_store::ensure_turn_seq_columns(db)
+    let _ = station_store::add_card_outcomes_nonblocking(db)
     let _ = db.exec("CREATE TABLE IF NOT EXISTS signin_asks (id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, body TEXT NOT NULL)")
     let _ = db.exec("CREATE INDEX IF NOT EXISTS signin_asks_by_session ON signin_asks(session,status)")
+    let _ = host_sessions::install_site_signin_save_index(db)
+    if fresh_schema {
+      // Fresh empty DB: initialize session_count_meta (complete=1 when sessions is empty) before any background writers start.
+      // Existing DBs (>= SCHEMA_VERSION) skip this so hot handovers never contend for a write lock here.
+      let _ = station_store::install_session_counts(db)
+      let _ = station_store::install_widget_sources(db)
+    }
   }
   let indexed = match check { Ok(_) => host_sessions::read_indexes(db); Err(e) => Err(e.message) }
   db.close()
   let warn = match indexed { Err(e) => Some(e); Ok(_) => None }
-  match check { Ok(_) => Ok(warn); Err(e) => Err(e.message) }
+  match check { Ok(_) => Ok(warn); Err(e) => Err("open schema: " + e.message) }
 }
 
 fn open_schema(w : World, path : String) -> Result[Unit,String] {

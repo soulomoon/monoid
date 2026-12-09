@@ -258,13 +258,65 @@ class ScreenView: NSObject, SCStreamOutput, SCStreamDelegate {
       windowID = id
       windowFrame = w.frame
       areaLock.unlock()
+      // (one window alone: never under the curtain's)
+      ScreenView.unframedLock.lock()
+      ScreenView.unframed[ObjectIdentifier(self)] = nil
+      ScreenView.unframedLock.unlock()
       return SCContentFilter(desktopIndependentWindow: w)
     }
     areaLock.lock()
     windowID = nil
     windowFrame = nil
     areaLock.unlock()
-    return SCContentFilter(display: display, excludingWindows: [])
+    // (this helper's own windows left out, the curtain's whenever they come: the viewer sees the desktop under them,
+    // Curtain.swift; those of it on screen now, but the curtain's, shown as before)
+    let own = content.applications.filter { $0.processID == getpid() }
+    let kept = content.windows.filter { $0.owningApplication?.processID == getpid() && !Curtain.shared.covers($0.windowID) }
+    areaLock.lock()
+    excludedSelf = !own.isEmpty
+    areaLock.unlock()
+    // (a filter that leaves nothing of this helper out: framed again as the curtain comes)
+    ScreenView.unframedLock.lock()
+    ScreenView.unframed[ObjectIdentifier(self)] = own.isEmpty && counted ? self : nil
+    ScreenView.unframedLock.unlock()
+    return SCContentFilter(display: display, excludingApplications: own, exceptingWindows: kept)
+  }
+
+  /// It is a view of the Mac's displays (not a simulator's, not a made-up one's): counted by the curtain.
+  var counted = false
+  /// Its filter leaves this helper out: ScreenCaptureKit lists an app with no window on screen (this one, an
+  /// accessory, before the curtain's come) as none, and a filter made then leaves nothing out (under `areaLock`).
+  var excludedSelf = false
+  /// The views whose filter left nothing of this helper out, framed again once the curtain's windows are up.
+  private static let unframedLock = NSLock()
+  private static var unframed: [ObjectIdentifier: ScreenView] = [:]
+
+  /// This helper has windows on screen now (the curtain's: Curtain.swift): each view whose filter left it out
+  /// framed again without it, once (a view whose filter leaves it out already is left as it is).
+  static func helperShown() {
+    unframedLock.lock()
+    let views = Array(unframed.values)
+    unframedLock.unlock()
+    for view in views { view.frameWithoutHelper() }
+  }
+
+  func frameWithoutHelper() {
+    Task {
+      guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+        let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first,
+        let stream = queue.sync(execute: { self.ended ? nil : self.stream }), shownWindow().0 == nil
+      else { return }
+      let filter = filter(content, display, nil)
+      guard areaLock.withLock({ excludedSelf }) else {
+        FileHandle.standardError.write(Data("stillfail-helper: the capture still lists no window of the helper's\n".utf8))
+        return
+      }
+      do {
+        try await stream.updateContentFilter(filter)
+      } catch {
+        FileHandle.standardError.write(Data("stillfail-helper: the capture was not framed without the helper: \(error)\n".utf8))
+      }
+    }
   }
 
   /// Until the connection ends: the capture started, the station's asks answered.
@@ -435,6 +487,9 @@ class ScreenView: NSObject, SCStreamOutput, SCStreamDelegate {
       startSynthetic(width, height, moving: mode != "still")
       return
     }
+    // (counted before the view says it opened: a curtain asked as soon as it has is never refused for no view)
+    counted = true
+    if Thread.isMainThread { Curtain.shared.opened() } else { DispatchQueue.main.sync { Curtain.shared.opened() } }
     wake()
     let started = DispatchSemaphore(value: 0)
     Task {
@@ -494,6 +549,10 @@ class ScreenView: NSObject, SCStreamOutput, SCStreamDelegate {
             DispatchQueue.main.async { watch.begin() }
           }
           self.followWindows()
+          // (the curtain came up between the capture's listing and now: framed again without this helper)
+          if (Curtain.shared.host as? MacCurtainHost)?.covering == true, !self.areaLock.withLock({ self.excludedSelf }), self.shownWindow().0 == nil {
+            self.frameWithoutHelper()
+          }
         }
         followDisplay()
       } catch {
@@ -539,6 +598,14 @@ class ScreenView: NSObject, SCStreamOutput, SCStreamDelegate {
     sound?.end()
     pointerLock.end()
     microphone.end()
+    // (the last view of the Mac takes the curtain away)
+    if counted {
+      counted = false
+      ScreenView.unframedLock.lock()
+      ScreenView.unframed[ObjectIdentifier(self)] = nil
+      ScreenView.unframedLock.unlock()
+      DispatchQueue.main.async { Curtain.shared.ended() }
+    }
     // (the last view of a display of the helper's own takes it away)
     if onDisplayOfItsOwn {
       onDisplayOfItsOwn = false

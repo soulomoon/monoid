@@ -119,8 +119,8 @@ test("a station older than 7 days surfaces even when auto-update is on, newer is
   t.set(overview("ws/b"), { ...overviewWith(own({ auto: true, newer: false })), builtAt: now - STALE_BUILD_MS - 1000 });
   await t.read(u, 1);
   assert.deepEqual(
-    u.value.items.map((i: J) => [i.station, i.state, i.stale, i.detail, i.canUpdate]),
-    [["ws/b", "offered", true, "版本已超过 7 天，请尽快升级", true]],
+    u.value.items.map((i: J) => [i.station, i.state, i.stale, i.detail, i.canUpdate, i.canAuto]),
+    [["ws/b", "offered", true, "版本已超过 7 天，请尽快升级", true, false]],
   );
   assert.equal(u.value.labelText, "1 台 station 需要更新");
 
@@ -146,4 +146,33 @@ test("a station older than 7 days surfaces even when auto-update is on, newer is
   t.set(overview("ws/b"), { ...overviewWith(own({ auto: true, newer: false })), builtAt: 0 });
   await t.read(u, 1);
   assert.deepEqual(u.value.items, []);
+});
+
+test("auto-update can be turned on from the dialog only where the station is up, says it is off and is not overridden", async () => {
+  const { t, u } = await rig();
+  const canAuto = () => u.value.items.map((i: J) => [i.station, i.canAuto]);
+  // (`auto: false`: it can)
+  assert.deepEqual(canAuto(), [["ws/a", true]]);
+  // (overridden locally: the station refuses `/updates/auto`, so not offered)
+  t.set(overview("ws/a"), overviewWith(own({ overridden: true })));
+  await t.read(u, 1);
+  assert.deepEqual(canAuto(), [["ws/a", false]]);
+  // (a station from before 自动更新 says no `auto`: listed, but nothing to turn on)
+  const { auto: _auto, ...older } = own();
+  t.set(overview("ws/a"), overviewWith(older));
+  await t.read(u, 1);
+  assert.deepEqual(canAuto(), [["ws/a", false]]);
+  // (under way and away as it hands over: listed, not offered)
+  t.set(overview("ws/a"), overviewWith(own({ state: "updating", percent: 10 })));
+  t.set(link("ws/a"), { state: "offline", cause: "updating" });
+  await t.read(u, 1);
+  assert.deepEqual(canAuto(), [["ws/a", false]]);
+  // (up again under way: offered, as it says it is off)
+  t.set(link("ws/a"), { state: "online" });
+  await t.read(u, 1);
+  assert.deepEqual(canAuto(), [["ws/a", true]]);
+  // (stale with it on already: listed for its age, nothing to turn on)
+  t.set(overview("ws/a"), { ...overviewWith(own({ auto: true, newer: false })), builtAt: t.host.nowMs() - STALE_BUILD_MS - 1000 });
+  await t.read(u, 1);
+  assert.deepEqual(canAuto(), [["ws/a", false]]);
 });

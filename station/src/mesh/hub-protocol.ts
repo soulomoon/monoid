@@ -60,7 +60,7 @@ export type Challenge = { type: "challenge"; nonce: string };
 export type Hello = {
   type: "hello"; protocol: number; role: Role; station: string; workspaces: string[]; mode?: Mode; epoch: number;
   publicKey?: string; signature?: string; token?: string; lastInboxSeq?: number;
-  account?: string; readOnly?: boolean; caps?: string[];
+  account?: string; readOnly?: boolean; caps?: string[]; wake?: { handle: string };
 };
 export type Welcome = {
   type: "welcome"; protocol: number; hubId: string; station: string; epoch: number;
@@ -103,8 +103,18 @@ export type WakeFail = { type: "wake.fail"; taskId: string; error: string };
 /// A generic refusal of a frame (a malformed or too large one, `code: "too_large"`).
 export type FrameErr = { type: "error"; id?: string; code: string; error?: string };
 
+/// Whether an `ask.err` message reports that the peer's `reply` exceeded the hub's frame cap
+/// (peers send `{ type: "reply", id, error: "a reply of <N> bytes is past the hub's <M>" }` when their reply
+/// cannot fit on the hub, which older hubs forward with `code: "error"`).
+export const isReplyTooLarge = (error: string | undefined): boolean =>
+  typeof error === "string" && error.startsWith("a reply of ") && error.includes(" bytes is past the hub's ");
+
 // ── client gateway frames (role: "client" <-> Hub <-> station) ──
 
+export type ClientWake = { type: "client.wake"; id: string; workspace: string; station: string; timeoutMs: number };
+export type ClientWakeReply =
+  | { type: "client.wake.ok"; id: string; status: "online" }
+  | { type: "client.wake.err"; id: string; code: string; error: string };
 export type ClientStations = { type: "client.stations"; id: string; workspace: string };
 export type ClientStationInfo = { station: string; status: string; mode?: string; epoch?: number; at?: number };
 export type ClientStationsOk = { type: "client.stations.ok"; id: string; workspace: string; stations: ClientStationInfo[] };
@@ -124,11 +134,11 @@ export type ConnectorStatus = { type: "connect.status.event"; workspace: string;
 export type ToHub =
   | Hello | Ping | Pong | StatePut | StateSync | Tell | InboxAck | Ask | Reply | FanoutAsk
   | SleepReq | WakePending | WakeFail
-  | ClientStations | (ConnectorCommand & { id: string });
+  | ClientStations | ClientWake | (ConnectorCommand & { id: string });
 export type FromHub =
   | Challenge | Welcome | Ping | Pong | Kicked | StatePutOk | StatePutErr | StateEvent | StateSyncOk
   | TellOk | TellErr | InboxMsg | AskIn | AskOk | AskErr | FanoutAskOk | SleepOk | SleepRejected | WakeTask
-  | ClientStationsOk | ClientLife | ConnectorReply | ConnectorStatus
+  | ClientStationsOk | ClientLife | ClientWakeReply | ConnectorReply | ConnectorStatus
   | FrameErr;
 
 // ── checks ──
@@ -195,6 +205,8 @@ export function isFromHub(f: any): f is FromHub {
     case "sleep.ok": return str(f.id) && nat(f.sleepSeq) && nat(f.epoch);
     case "sleep.rejected": return str(f.id) && typeof f.reason === "string";
     case "wake.task": return str(f.taskId) && str(f.workspace) && str(f.station) && nat(f.attempt);
+    case "client.wake.ok": return str(f.id) && f.status === "online";
+    case "client.wake.err": return str(f.id) && str(f.code) && typeof f.error === "string";
     case "client.stations.ok": return str(f.id) && str(f.workspace) && Array.isArray(f.stations);
     case "client.life": return str(f.workspace) && str(f.station) && str(f.status);
     case "connect.call.ok": return str(f.id) && "result" in f;
@@ -237,6 +249,7 @@ export function isToHub(f: any): f is ToHub {
     case "sleep.req": return str(f.id) && nat(f.lastInboxSeq) && nat(f.epoch);
     case "wake.pending": return str(f.taskId) && nat(f.delayMs);
     case "wake.fail": return str(f.taskId) && typeof f.error === "string";
+    case "client.wake": return str(f.id) && str(f.workspace) && str(f.station) && nat(f.timeoutMs);
     case "client.stations": return str(f.id) && str(f.workspace);
     case "connect.list": return str(f.id) && str(f.workspace);
     case "connect.call": return str(f.id) && str(f.workspace) && str(f.connectId) && str(f.method) && "params" in f;
@@ -257,16 +270,32 @@ export const TELL_METHODS: ReadonlySet<string> = new Set([
   "rig.changed", "rig.hello", "rig.log", "login.told", "move.told", "retire.tell",
 ]);
 
+/// Requests that can start a sleeping peer to complete explicit collaboration.
+export const WAKE_METHODS: ReadonlySet<string> = new Set([
+  "session.read", "session.start", "session.configure", "session.archive", "session.close", "session.size",
+  "task.prepare", "task.start", "task.stop", "task.clean",
+  "vault.run", "vault.capture", "vault.revoke",
+  "share.borrow", "share.lend", "share.quotaReset",
+  "comma.task", "comma.task_back", "connect.call", "mcp.list", "mcp.call",
+]);
+
 /// Requests whose answers or bodies are streams of bytes: never through the hub, whatever they carry.
 export const STREAM_ONLY_METHODS: ReadonlySet<string> = new Set([
   "file.get", "file.put", "task.file", "task.files", "session.file", "drive.walk", "drive.part", "drive.release",
   "replica.put", "replica.get", "replica.chat", "move.repo.bundle", "move.open", "handover.put", "handover.rows",
+  "plugin.registry.get", "plugin.blob.get",
 ]);
 
 /// Requests asked of each station online at once through one `fanout.ask` (search, devices, describe).
 export const FANOUT_METHODS: ReadonlySet<string> = new Set(["search.query", "devices.list", "describe"]);
 
 // ── the hub's address and its settings ──
+
+export function hubModeOf(raw: any, env: Record<string, string | undefined>): Mode {
+  const mode = raw?.hub?.mode;
+  if (mode === "resident" || mode === "serverless") return mode;
+  return env.STILLFAIL_HUB_MODE === "serverless" ? "serverless" : "resident";
+}
 
 export type HubSettings = { url: string; mode: Mode; token?: string; fallback: boolean };
 
@@ -279,7 +308,7 @@ export function hubSettingsOf(raw: any, env: Record<string, string | undefined> 
   if (url === "") return null;
   const checked = hubUrl(url);
   if (checked === null) return null;
-  const mode: Mode = hub?.mode === "serverless" ? "serverless" : "resident";
+  const mode = hubModeOf(raw, env);
   return {
     url: checked,
     mode,

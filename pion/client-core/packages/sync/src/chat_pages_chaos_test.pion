@@ -1,0 +1,377 @@
+// a subscribed chat's window paged by the person (`chat.older` / `chat.newer` / `chat.latest` /
+// `chat.around`) while the agent keeps writing, the station answers pages late and out of order, and the `/events`
+// stream drops and resumes. What the `chat` topic shows is checked against the station's transcript.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+
+let CHAOS_PAGES_SEEDS : Int = 25
+
+fn chaos_pages_stream(st : ChaosStation, miss_pct : Int) -> StationEventStream {
+  StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path : String, _h : Array[(String, String)], on_headers : (Array[(String, String)]) -> Unit, on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      st.reqs.push("SSE " + path)
+      if st.offline {
+        effect::sleep_k(10, fn(_s : effect::Exit[Unit]) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("offline"))) })
+        return
+      }
+      st.conn += 1
+      CHAOS_STATS[5] += 1
+      let conn = st.conn
+      let done : effect::Deferred[Unit] = effect::Deferred::new()
+      st.chunk = Some(on_chunk)
+      st.done = Some(done)
+      st.deliver_at = st.rt.now()
+      let since = match chaos_find(path, "since=ev-") {
+        Some(i) => {
+          let rest = path.slice(i + 9, path.length())
+          let end = match chaos_find(rest, "&") { Some(j) => j; None => rest.length() }
+          match base_codec::parse_int64_str(rest.slice(0, end)) { Some(v) => Some(v.to_int()); None => None }
+        }
+        None => None
+      }
+      let resumes = since.is_some() && st.rng.below(100) >= miss_pct
+      on_headers(if resumes { [("stillfail-resumed", "1")] } else { [] })
+      on_chunk(": ok\n\n".to_bytes())
+      match since {
+        Some(s) => {
+          if resumes {
+            for ev in st.log {
+              if ev.eid > s {
+                chaos_emit(st, ev, 0)
+              }
+            }
+          } else {
+            on_chunk("event: missed\ndata: {}\n\n".to_bytes())
+          }
+        }
+        None => ()
+      }
+      let _ = conn
+      done.wait_k(fn(dex : effect::Exit[Unit]) -> Unit { k(dex) })
+    },
+  }
+}
+
+/// The station's thread 7 as its pages and summary say it, around the chaos station's own routes.
+fn chaos_pages_transport(st : ChaosStation) -> StationTransport {
+  let inner = chaos_transport(st)
+  StationTransport::{
+    request_k: fn(m : String, path : String, h : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      if path == "/batch" {
+        chaos_reply(st, 1, effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST /batch\"}".to_bytes() }), k)
+        return
+      }
+      if m == "GET" && path == "/threads" && !st.offline {
+        // (every thread the station holds, each with how far it goes)
+        let rows : Array[String] = []
+        for th in st.entries.keys() {
+          let last = match st.entries.get(th) { Some(a) => a.length(); None => 0 }
+          rows.push(base_codec::json_stringify(b6c2a_cor_thread_summary_json(th, last, last, 0)))
+        }
+        let delay = 1 + st.rng.below(st.max_reply_ms)
+        chaos_reply(st, delay, chaos_ok("[" + rows.join(",") + "]"), k)
+        return
+      }
+      if m == "GET" && path.starts_with("/threads/") && !path.contains("/entries") && !path.contains("/messages") && !st.offline {
+        match base_codec::parse_int64_str(path.slice(9, path.length())) {
+          Some(v) =>
+          match st.entries.get(v.to_int()) {
+            Some(a) => {
+              let delay = 1 + st.rng.below(st.max_reply_ms)
+              chaos_reply(st, delay, chaos_ok(base_codec::json_stringify(b6c2a_cor_thread_summary_json(v.to_int(), a.length(), a.length(), 0))), k)
+              return
+            }
+            None => ()
+          }
+          None => ()
+        }
+      }
+      (inner.request_k)(m, path, h, body, k)
+    },
+    stream_k: inner.stream_k,
+  }
+}
+
+struct ChaosPagesView {
+  mut cur : Option[base_codec::Json]
+  mut upto : Int
+}
+
+fn chaos_pages_last_value(view : ChaosPagesView, emitted : Array[String]) -> Option[base_codec::Json] {
+  for i in view.upto..<emitted.length() {
+    match base_codec::json_parse(emitted[i]) {
+      base_codec::JsonParseResult::Ok(j) =>
+      match base_codec::json_get(j, "id") {
+        Some(base_codec::Json::Num(id, _)) if id.to_int() == 1 => {
+          match base_codec::json_get(j, "value") {
+            Some(v) => view.cur = Some(v)
+            None => ()
+          }
+          match (view.cur, base_codec::json_get(j, "delta")) {
+            (Some(c), Some(base_codec::Json::Arr(ops))) => view.cur = Some(protocol::apply(c, ops))
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  view.upto = emitted.length()
+  view.cur
+}
+
+/// What the topic shows, as (seq, text).
+fn chaos_pages_shown(v : base_codec::Json) -> Array[(Int, String)] {
+  let out : Array[(Int, String)] = []
+  match base_codec::json_get(v, "messages") {
+    Some(base_codec::Json::Arr(ms)) => {
+      for m in ms {
+        match base_codec::json_get(m, "seq") {
+          Some(base_codec::Json::Num(n, _)) => out.push((n.to_int(), j_str(m, "text")))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn chaos_pages_check(st : ChaosStation, shown : Array[(Int, String)], server_last : Int, contiguous : Bool, what : String) -> Option[String] {
+  let server = match st.entries.get(7) { Some(a) => a; None => [] }
+  for i in 0..<shown.length() {
+    let (n, text) = shown[i]
+    if n < 1 || n > server_last {
+      return Some(what + ": shows seq " + n.to_string() + " the station has not (last " + server_last.to_string() + ")")
+    }
+    let ck = server[n - 1].1
+    let want = if ck.length() == 0 { "e" + n.to_string() } else { "m " + ck }
+    if text != want {
+      return Some(what + ": seq " + n.to_string() + " shows text '" + text + "'")
+    }
+    if i > 0 {
+      let prev = shown[i - 1].0
+      if n <= prev {
+        return Some(what + ": seq " + n.to_string() + " after " + prev.to_string() + " (duplicate or out of order)")
+      }
+      if contiguous && n != prev + 1 {
+        return Some(what + ": gap " + prev.to_string() + " -> " + n.to_string() + " once everything settled")
+      }
+    }
+  }
+  None
+}
+
+/// The host's turn (`core_runtime` `drain_slot_frame`): the frame drained and tallied, and the subscribed `chat` topics
+/// read again (all of them: never fewer than the tally asks for).
+fn chaos_pages_drain(core : ClientCore) -> Unit {
+  let t = ChatTally::new()
+  let s = StationTally::new()
+  let evs = core.drain_frame()
+  if evs.length() == 0 {
+    return
+  }
+  for ev in evs {
+    if !core.tally_chat_event(t, ev) {
+      let _ = core.tally_station_event(s, t, ev)
+    }
+  }
+  let _ = core.station_tally_refresh(s, t, [])
+  core.push_subs_where(fn(tp : protocol::Topic) -> Bool { tp.name == "chat" })
+}
+
+fn chaos_pages_pump(core : ClientCore, rt : effect::Runtime, ms : Int, step~ : Int = 50) -> Unit {
+  let _ = rt.run_ready()
+  chaos_pages_drain(core)
+  let mut left = ms
+  while left > 0 {
+    let d = if left < step { left } else { step }
+    rt.advance(d)
+    let _ = rt.run_ready()
+    chaos_pages_drain(core)
+    left -= d
+  }
+}
+
+/// A message shown both as the station's and still in the outbox (two bubbles of one send), or twice among the messages.
+fn chaos_pages_dup(v : base_codec::Json, what : String) -> Option[String] {
+  let texts : Map[String, Int] = Map::new()
+  for m in chaos_pages_shown(v) {
+    if m.1.starts_with("m ") {
+      match texts.get(m.1) {
+        Some(n) => return Some(what + ": '" + m.1 + "' shown twice (seq " + n.to_string() + " and " + m.0.to_string() + ")")
+        None => texts.set(m.1, m.0)
+      }
+    }
+  }
+  match base_codec::json_get(v, "outbox") {
+    Some(base_codec::Json::Arr(items)) => {
+      for it in items {
+        let t = j_str(it, "text")
+        match texts.get(t) {
+          Some(n) => return Some(what + ": '" + t + "' shown as seq " + n.to_string() + " and still in the outbox (" + base_codec::json_stringify(it) + ")")
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  None
+}
+
+fn chaos_pages_outbox_len(v : base_codec::Json) -> Int {
+  match base_codec::json_get(v, "outbox") {
+    Some(base_codec::Json::Arr(items)) => items.length()
+    _ => 0
+  }
+}
+
+fn chaos_pages_call(core : ClientCore, id : Int, call : String, params : String) -> Unit {
+  let _ = core.handle_wire("{\"id\":" + id.to_string() + ",\"call\":\"" + call + "\",\"params\":" + params + "}")
+}
+
+fn chaos_pages_run(seed : Int, steps : Int, held : Bool, miss_pct : Int, sends : Bool = false) -> Option[String] {
+  let rt = effect::Runtime::new_seeded(seed)
+  let st = chaos_new(rt, seed * 104729 + 7)
+  st.ws = "ws"
+  st.p_drop = 0
+  st.p_lost = 0
+  st.p_500 = 0
+  st.max_reply_ms = 600
+  if sends {
+    st.p_drop = 10
+    st.p_lost = 15
+    st.p_500 = 10
+  }
+  let rng = effect::Rng::new(seed + 99)
+  let start_last = 120 + rng.below(200)
+  for _ in 0..<start_last {
+    let _ = chaos_persist(st, 7, "")
+  }
+  let stn = "ws/s1"
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "chaos-pages-" + seed.to_string(), stn, chaos_pages_transport(st), es=Some(chaos_pages_stream(st, miss_pct)))
+  if held {
+    // the device already holds the latest page from an earlier run
+    let _ = sql::Burst::new(db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+      for n in (start_last - 49)..<(start_last + 1) {
+        match b.run(sql_entry_put(), params=[base_codec::json_str(stn), base_codec::json_int(7), base_codec::json_int(n), base_codec::json_str(chaos_entry_json(7, n, ""))]) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+      }
+      sql::SqlResult::Ok(())
+    })
+  }
+  core.start()
+  chaos_pages_pump(core, rt, 200)
+  let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + stn + "\",\"thread\":7}}")
+  chaos_pages_pump(core, rt, 2000)
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let mut next_id = 100
+  for step in 0..<steps {
+    let a = rng.below(100)
+    if a < 20 {
+      chaos_pages_call(core, next_id, "chat.older", "{\"station\":\"" + stn + "\",\"thread\":7}")
+    } else if a < 32 {
+      chaos_pages_call(core, next_id, "chat.newer", "{\"station\":\"" + stn + "\",\"thread\":7}")
+    } else if a < 42 {
+      chaos_pages_call(core, next_id, "chat.latest", "{\"station\":\"" + stn + "\",\"thread\":7}")
+    } else if a < 54 {
+      let last = match st.entries.get(7) { Some(x) => x.length(); None => 1 }
+      chaos_pages_call(core, next_id, "chat.around", "{\"station\":\"" + stn + "\",\"thread\":7,\"seq\":" + (1 + rng.below(last)).to_string() + "}")
+    } else if sends && a < 66 {
+      let ck = "ck-" + seed.to_string() + "-" + step.to_string()
+      chaos_pages_call(core, next_id, "chat.send", "{\"station\":\"" + stn + "\",\"thread\":7,\"text\":\"m " + ck + "\",\"clientKey\":\"" + ck + "\"}")
+    } else if a < 80 {
+      // the agent writes, one or a burst
+      for _ in 0..<(1 + rng.below(4)) {
+        let _ = chaos_persist(st, 7, "")
+      }
+    } else if a < 88 {
+      chaos_drop_stream(st)
+    } else if a < 92 {
+      st.offline = !st.offline
+    }
+    next_id += 1
+    chaos_pages_pump(core, rt, rng.below(400), step=25)
+    // whatever it shows mid-way: never a duplicate, never out of order, never what the station has not said
+    let server_last = match st.entries.get(7) { Some(x) => x.length(); None => 0 }
+    match chaos_pages_last_value(view, emitted) {
+      Some(v) => {
+        match chaos_pages_check(st, chaos_pages_shown(v), server_last, false, "step " + step.to_string()) {
+          Some(e) => return Some(e)
+          None => ()
+        }
+        match chaos_pages_dup(v, "step " + step.to_string()) {
+          Some(e) => return Some(e)
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  // settle: online, the stream back, everything answered; what is shown failed sent again by the person
+  st.offline = false
+  st.p_drop = 0
+  st.p_lost = 0
+  st.p_500 = 0
+  chaos_pages_pump(core, rt, 70000, step=500)
+  for _ in 0..<4 {
+    let failed : Array[String] = []
+    for m in core.local_outbox.queued_messages {
+      if m.state == "failed" && !m.final_failed { failed.push(m.client_key) }
+    }
+    for ck in failed {
+      next_id += 1
+      chaos_pages_call(core, next_id, "chat.retry", "{\"station\":\"" + stn + "\",\"thread\":7,\"id\":\"" + ck + "\"}")
+    }
+    chaos_pages_pump(core, rt, 20000, step=500)
+  }
+  chaos_pages_call(core, next_id, "chat.latest", "{\"station\":\"" + stn + "\",\"thread\":7}")
+  chaos_pages_pump(core, rt, 5000)
+  let server_last = match st.entries.get(7) { Some(x) => x.length(); None => 0 }
+  let v = match chaos_pages_last_value(view, emitted) {
+    Some(v) => v
+    None => return Some("the chat topic never showed messages")
+  }
+  let shown = chaos_pages_shown(v)
+  match chaos_pages_check(st, shown, server_last, true, "settled") {
+    Some(e) => return Some(e)
+    None => ()
+  }
+  match chaos_pages_dup(v, "settled") {
+    Some(e) => return Some(e)
+    None => ()
+  }
+  if chaos_pages_outbox_len(v) > 0 {
+    return Some("settled: the outbox still shows " + base_codec::json_stringify(base_codec::json_get(v, "outbox").unwrap_or(base_codec::Json::Null)))
+  }
+  if shown.length() == 0 || shown[shown.length() - 1].0 != server_last {
+    let end = if shown.length() == 0 { 0 } else { shown[shown.length() - 1].0 }
+    let p = core.open_chat_page(stn, 7, false)
+    let tail = StringBuilder::new()
+    let from = if st.reqs.length() > 12 { st.reqs.length() - 12 } else { 0 }
+    for r in from..<st.reqs.length() { tail.write_string(st.reqs[r] + " | ") }
+    for r in (if emitted.length() > 6 { emitted.length() - 6 } else { 0 })..<emitted.length() { tail.write_string(" FRAME " + emitted[r].slice(0, if emitted[r].length() > 300 { 300 } else { emitted[r].length() })) }
+    return Some("[chat_latest=" + core.chat_latest(stn, 7).to_string() + " page.first=" + p.first.unwrap_or(-1).to_string() + " page.last=" + p.last.unwrap_or(-1).to_string() + " shown_first=" + (if shown.length() > 0 { shown[0].0 } else { 0 }).to_string() + " n=" + shown.length().to_string() + " reqs: " + tail.to_string() + "] " + "after chat.latest and settling, the window ends at " + end.to_string() + " but the station's last is " + server_last.to_string())
+  }
+  core.stop()
+  None
+}
+
+test "chat pages chaos: paging vs live entries, late pages, stream drops (25 seeds)" {
+  effect::for_seeds(CHAOS_PAGES_SEEDS, fn(seed : Int) -> Option[String] { chaos_pages_run(seed, 40, false, 0) })
+}
+
+test "chat pages chaos: held latest page, missed resumes (25 seeds)" {
+  effect::for_seeds(CHAOS_PAGES_SEEDS, fn(seed : Int) -> Option[String] { chaos_pages_run(seed, 40, true, 50) })
+}
+
+test "chat pages chaos: person sends while paging, faults on sends (25 seeds)" {
+  effect::for_seeds(CHAOS_PAGES_SEEDS, fn(seed : Int) -> Option[String] { chaos_pages_run(seed, 50, seed % 2 == 0, 30, sends=true) })
+}

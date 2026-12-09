@@ -195,7 +195,7 @@ test "parity(inbound-existing-lookup): dedup, edited text preserved, non-message
 }
 
 test "parity(inbound-existing-lookup): Store::insert_message read-only fast path, exact ts, and explicit empty ts dedup" {
-  let path = "/tmp/sf-r4-dup-ro-" + host_shim::wall_ms().to_string() + ".sqlite"
+  let path = station_sys::tmpdir() + "/sf-r4-dup-ro-" + host_shim::wall_ms().to_string() + ".sqlite"
   let store_a = match station_store::Store::open(path, wait_ms=0, now_ms=1L) {
     Ok(s) => s
     Err(e) => panic("Store::open failed: " + e.message)
@@ -251,7 +251,7 @@ test "parity(inbound-existing-lookup): Store::insert_message read-only fast path
 }
 
 test "parity(last-known-read-bounded): 40 viewers x 1000 threads, SQLite VM/fullscan step bound, and LAST_READ_N_SQL plan" {
-  let path = "/tmp/sf-r4-bounded-" + host_shim::wall_ms().to_string() + ".sqlite"
+  let path = station_sys::tmpdir() + "/sf-r4-bounded-" + host_shim::wall_ms().to_string() + ".sqlite"
   let db = match sql_db::Db::create(path) {
     Ok(d) => d
     Err(e) => panic("create bounded db: " + e.message)
@@ -300,8 +300,18 @@ test "parity(last-known-read-bounded): 40 viewers x 1000 threads, SQLite VM/full
     (empty, 1L),
     (negative, -2L),
   ]
+  let mut obs_calls = 0
+  let mut obs_vm = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+    if sql == station_store::LAST_READ_N_SQL {
+      obs_calls += 1
+      obs_vm += vm
+    }
+  }))
   for i in 0..<cases.length() {
     let (tid, expected_n) = cases[i]
+    obs_calls = 0
+    obs_vm = 0
     match sbp_insert_message(db, sbp_msg(tid, "t" + tid.to_string(), "hello", 10L)) {
       Ok((n, fresh)) => {
         debug_assert(fresh, "expected fresh=true")
@@ -309,7 +319,9 @@ test "parity(last-known-read-bounded): 40 viewers x 1000 threads, SQLite VM/full
       }
       Err(e) => panic("insert_message failed: " + e.message)
     }
+    debug_assert(obs_calls == 1 && obs_vm > 0 && obs_vm <= 8192, "insert_message LAST_READ_N_SQL vm_steps out of (0,8192]: " + obs_vm.to_string())
   }
+  db.set_query_observer(None)
 
   // Prove last_known_in_tx executed exact production LAST_READ_N_SQL (statement-cache HIT).
   let kept_after_insert = db.kept_len()
@@ -442,7 +454,42 @@ test "parity(left-behind-job-bounded): 5000ms boundary, PK seek plan, and non-bl
   port4(20006, "j-dead", [], fn(res) { debug_assert(res.is_ok(), "ok4"); done4 = done4 + 1 })
   debug_assert(signals.length() == 3 && pending.length() == 0 && done4 == 1, "leader gone + dead group gets 0 signals and immediate reply")
 
-  // Production SQL constants must use PK seeks, never SCAN.
+  // Production SQL constants must use PK seeks, never SCAN, and stay vm_steps-invariant across 40 vs 400 unrelated processes.
+  let vm_by_scale : Array[Int] = []
+  for unrelated in [40, 400] {
+    let sdb = sbp_open_store()
+    let _ = sdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<unrelated {
+        let _ = t.run("INSERT INTO processes(pgid,started_at,runtime,label) VALUES(?1,1,'job','other')", [sql_db::int64_to_json((10000 + i).to_int64())])?
+      }
+      let _ = t.run("INSERT INTO processes(pgid,started_at,runtime,label) VALUES(987654321,1,'codex','other runtime')", [])?
+      let _ = t.run("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,pgid,started_at,log) VALUES('old-job','old-job','mine','running','old-job','','',987654321,1,'')", [])?
+      Ok(())
+    })
+    let mut proc_vm = 0
+    let mut proc_calls = 0
+    let job_sandboxes : Map[String, base_codec::Json] = Map::new()
+    sdb.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+      if sql.contains("processes") {
+        proc_calls += 1
+        proc_vm += vm
+      }
+    }))
+    // Production stop order (`sessions_jobs_live/src/jobs.pion:2369`): getJob -> endLeftBehind -> jobEnded/update_job_state.
+    let job_row = get_job_store_row(sdb, None, job_sandboxes, "old-job")
+    debug_assert(field(job_row, "id") == "old-job" && field(job_row, "state") == "running", "getJob returned old-job")
+    let mut done_s = 0
+    let p_s = make_end_left_behind_port(sdb, [], fn() -> Int64 { 2000L }, true, 5000L, fn(_) { () }, fn(_) { Some(1L) }, fn(_) { true }, fn(_, _) { () })
+    p_s(987654321, "old-job", [], fn(res) { debug_assert(res.is_ok(), "scaled ok"); done_s += 1 })
+    debug_assert(done_s == 1, "scaled port replied")
+    debug_assert(station_store::update_job_state(sdb, "old-job", "stopped", None, None, Some(2000L)).is_ok(), "scaled stop old-job")
+    sdb.set_query_observer(None)
+    debug_assert(proc_calls >= 2 && proc_vm > 0 && proc_vm <= 512, "scaled processes query vm_steps out of (0,512]: " + proc_vm.to_string())
+    vm_by_scale.push(proc_vm)
+    let _ = sdb.close()
+  }
+  debug_assert(vm_by_scale[0] == vm_by_scale[1], "left-behind-job vm_steps must stay invariant across 40 vs 400 processes: " + vm_by_scale[0].to_string() + " vs " + vm_by_scale[1].to_string())
+
   let job_plan = sbp_explain(db, station_store::JOB_PROCESS_TARGET_SQL, [base_codec::json_str("old-job"), base_codec::json_null()])
   debug_assert(job_plan.contains("SEARCH jobs USING INDEX sqlite_autoindex_jobs_1"), job_plan)
   debug_assert(!job_plan.contains("SCAN jobs"), job_plan)

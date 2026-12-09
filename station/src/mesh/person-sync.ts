@@ -7,7 +7,8 @@
 // what the other lacks keep the same entries, so go by the same chain. A station from before knows only
 // `lock.person.heads` (how long each chain is), `lock.person.get {genesis}` (one chain) and `lock.person.put {chain}`:
 // answered as before, and asked as before where the other is one of them (it does not answer `lock.person.kept` with
-// `logs`). Each station checks every entry itself.
+// `logs`). Each station checks every entry itself. Not in a workspace whose lock did not move (Cloud `cloudLevel`,
+// lock-sync.ts `answerLock`): there the control plane brings each log its chain binds a member by (cloud/person-sync.ts).
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { type Cloud, NOT_GIVEN } from "../cloud/state.ts";
@@ -314,6 +315,9 @@ export function followPersons(cloud: Cloud, chains: PersonChains, call: PeerCall
     for (const m of cloud.memberships()) {
       // (and the bodies it keeps there, and what it lacks: a body come or a statement heard brings it again)
       const w = m.home ? null : m.workspace;
+      // (a workspace whose chain did not move: its lock and the logs it binds its members by are the control plane's to
+      // keep level, Cloud `cloudLevel`; no station of it is asked a person's log or a body there)
+      if (cloud.cloudLevel?.(w, false) === true) continue;
       const heads = `${headsIn(chains, m.workspace)}|${cloud.chain(w) === null ? "" : `${cloud.bodies(w).all().size}:${cloud.lacking(w).length}:${cloud.forceWord(w)}`}`;
       const skipFull = typeof rigsOnly === "function" ? rigsOnly(m.workspace) : rigsOnly;
       if (!skipFull) for (const p of m.peers) if (typeof p?.id === "string" && p.id !== st.station) bring(p.id, m.workspace, heads);

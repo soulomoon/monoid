@@ -18,8 +18,10 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
     emit_fatal("missing data_dir")
     return 0
   }
+  let began = pion_core_wall_now_ms()
   // (every call to still.fail cloud as an account says the app's channel, before any goes: `cloud.ts` `channelHeader`)
   sync::set_cloud_channel_beta(beta)
+  sync::set_host_failed_log(log_runtime_warn)
   // Enforce single-owner process-lifetime directory lock (`<dir>/.core.lock`, 0ms non-blocking):
   // second instance immediately fails fast (`data_dir_locked`) without touching any DB!
   let owner_lock = acquire_dir_owner_lock(dir)
@@ -43,6 +45,7 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
       return 0
     }
   }
+  let shell_opened = rt.now()
   // Startup directory durability fence (Codex P1-4): confirm `<dir>` metadata is synced BEFORE
   // reading `<dir>/accounts` so any prior `-2` rename/unlink is durable before any token is used.
   // If `<dir>` cannot be fsynced transiently, stay fail-closed in `:memory:` and arm an in-instance
@@ -51,16 +54,40 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
   let (accounts, accounts_unread) = if comma.is_some() { ([], false) } else {
     startup_accounts(sync_accounts_dir(dir) == 0, fn() -> AccountsRead { read_accounts_file_sync(dir) })
   }
+  let accounts_read = rt.now()
   let tables = DeviceWrites::new(sh)
   // Account-owned DB lifecycle (Invariant 1):
   // - Single persisted source of truth is `<dir>/accounts` under exclusive `<dir>/.core.lock`.
   // - When signed out (`accounts` empty), NEVER open or touch `default.db`: open `:memory:`.
   // - When signed in, open `account-<sanitized_sub>.db` and resolve workspace/station strictly from it.
   let is_unauth = accounts.length() == 0
+  let mut boot_reads = start_boot_reads(sh, if is_unauth { "" } else { accounts[0].sub })
+  // (several accounts signed in: the one owning the workspace in view mounted first, the others in slots of their own
+  // after its first chats, `account_slots.pion`; none known, the first signed in mounted and every other opened at once)
+  let mut primary_at = 0
+  let mut known_primary = accounts.length() < 2
+  if accounts.length() >= 2 {
+    let _ = shell_native::drain_until(sh, fn() -> Bool { boot_reads.pending == 0 }, timeout_ms=2000L)
+    match startup_primary_sub(accounts, device_prefs_map(boot_reads.prefs), boot_device_doc(boot_reads, "device/choice")) {
+      Some(sub) => {
+        known_primary = true
+        for i in 0..<accounts.length() {
+          if accounts[i].sub == sub {
+            primary_at = i
+          }
+        }
+        if primary_at != 0 {
+          boot_reads = start_boot_reads(sh, sub)
+        }
+      }
+      None => ()
+    }
+  }
+  let primary_sub = if is_unauth { "" } else { accounts[primary_at].sub }
   let db = match if is_unauth {
     open_and_migrate_account_db(sh, ":memory:")
   } else {
-    open_and_migrate_account_db(sh, encode_account_db_name(accounts[0].sub), dir=dir)
+    open_and_migrate_account_db(sh, encode_account_db_name(primary_sub), dir=dir)
   } {
     Ok(d) => d
     Err(msg) => {
@@ -70,10 +97,17 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
       return 0
     }
   }
-  let history = if is_unauth { None } else { import_former_account(sh,dir,db,accounts,accounts[0].sub) }
-  let prefs_map = read_device_prefs_map(sh)
-  // P1-5: Resolve default workspace strictly from this account DB's own workspace list!
-  let default_ws = resolve_account_default_workspace(db, prefs_map)
+  let history = if is_unauth { None } else { import_former_account(sh,dir,db,accounts,primary_sub) }
+  let _ = shell_native::drain_until(sh, fn() -> Bool { boot_reads.pending == 0 }, timeout_ms=2000L)
+  let prefs_read = boot_storage_doc(boot_reads, "device/prefs")
+  let (prefs_map, prefs_is_unread) = device_prefs_from_read(prefs_read)
+  let prefs_unread : Array[Bool] = [prefs_is_unread]
+  // Read this account DB's workspace list once and reuse it for both default workspace resolution and prefs sync (0 extra SQL reads).
+  let (startup_ws_rows, startup_ws_unreadable) = match store::list_workspaces(db) {
+    sql::SqlResult::Ok(rs) => (rs, false)
+    sql::SqlResult::Err(_) => ([], true)
+  }
+  let default_ws = resolve_account_default_workspace(db, prefs_map, ws_rows_opt=Some(startup_ws_rows))
   let default_st = resolve_default_station_for_ws(db, default_ws)
   // Only loopback test HTTP station URLs (`http://127.0.0.1:...`) use `shell_http_transport`.
   // Production `cloud_origin` (e.g. `https://app.still.fail`) is NEVER used as a station HTTP URL;
@@ -83,9 +117,10 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
   } else {
     offline_transport()
   }
-  let active_access = if accounts.length() > 0 { accounts[0].access } else { "" }
-  let active_sub = if accounts.length() > 0 { accounts[0].sub } else { "" }
-  let active_session = if accounts.length() > 0 { accounts[0].session } else { "" }
+  let active_access = if accounts.length() > 0 { accounts[primary_at].access } else { "" }
+  let active_sub = primary_sub
+  let active_session = if accounts.length() > 0 { accounts[primary_at].session } else { "" }
+  let cred_disk_delete_failed : Map[String, Bool] = Map::new()
   let cloud_opt : Option[sync::CloudSync] = if comma.is_none() && origin.length() > 0 {
     Some(sync::CloudSync::new(
       sh,
@@ -94,11 +129,12 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
       token=active_access,
       bound_sub=active_sub,
       bound_session=active_session,
+      shared_delete_failed=Some(cred_disk_delete_failed),
     ))
   } else {
     None
   }
-  let device_conn_seq = match startup_device_conn_seq(sh, db) {
+  let device_conn_seq = match startup_device_conn_seq(sh, db, boot_reads) {
     Ok(v) => v
     Err(err_msg) => {
       db.close()
@@ -118,11 +154,23 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
     conn_seq=Some(device_conn_seq),
   )
   core.utc_offset_min = pion_core_utc_offset_min(pion_core_wall_now_ms())
-  let account_prefs = seed_core_prefs(db, prefs_map, core)
+  core.utc_offset_at = Some(fn(at : Int64) -> Int { pion_core_utc_offset_min(at) })
+  let account_prefs = seed_core_prefs(db, prefs_map, core, prefs_read=prefs_read, prefs_unread=prefs_unread[0], ws_rows_opt=if startup_ws_unreadable { None } else { Some(startup_ws_rows) }, ws_unreadable=startup_ws_unreadable, keep_foreign_ws=accounts.length() > 1)
+  if comma.is_none() {
+    let reporting_prefs = if prefs_map.get("reports") is Some(base_codec::Json::Str("off")) {
+      base_codec::json_obj([("reports", base_codec::json_str("off"))])
+    } else {
+      account_prefs
+    }
+    core.init_client_reporting(reporting_prefs, trace_clock=Some(shell_native::now_ms))
+  }
   // (the brand as the device last said what app it is, till it says so again: `prefs.followApp`)
   core.asks_follow_app(startup_own_app(prefs_map, db, cached=Some(account_prefs)))
-  wire_core_storage(core, sh, prefs_map, tables)
+  wire_core_storage(core, sh, prefs_map, tables, boot_reads, prefs_unread=prefs_unread)
+  let verified = wire_vault_verification(core, sh, tables, boot_storage_doc(boot_reads, vault_verified_storage_key))
+  let keys_shown = wire_vault_keys_shown(core, sh, tables, boot_storage_doc(boot_reads, vault_keys_shown_storage))
   wire_drive_kept(core, sh)
+  core.set_browse_collation(host_collate_names)
   wire_adb_kept(core, sh)
   wire_cap_revs(core, sh)
   wire_asks_host(core, sh, beta)
@@ -132,11 +180,22 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
   if is_unauth {
     core.membership.set_unauthenticated(true)
   } else {
-    mount_startup_account(core, sh, db, prefs_map, accounts)
+    let account_prefs_map : Map[String, base_codec::Json] = Map::new()
+    match account_prefs {
+      base_codec::Json::Obj(fs) => {
+        for i in 0..<fs.length() {
+          account_prefs_map.set(fs[i].0, fs[i].1)
+        }
+      }
+      _ => ()
+    }
+    mount_startup_account(core, db, account_prefs_map, accounts, boot_reads, primary_at=primary_at)
     // (what the account asked and had not saved when the core last stopped goes on)
     core.start_md_upgrade()
     core.downloads_resume()
   }
+  wire_boot_notify(core, sh, tables, boot_reads)
+  let db_ready = rt.now()
   let sess = new_runtime_session(
     dir,
     owner_lock,
@@ -151,9 +210,30 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
     accounts_unread,
     checked_db=true,
     device_writes=Some(tables),
+    cred_disk_delete_failed=Some(cred_disk_delete_failed),
+    prefs_unread=prefs_unread,
   )
-  match history { Some(job) => sess.pool.histories.set(accounts[0].sub,job); None => () }
+  match history { Some(job) => sess.pool.histories.set(primary_sub,job); None => () }
+  sess.slots.beta = beta
+  sess.slots.verified = verified
+  sess.slots.keys_shown = keys_shown
+  if core.client_tracing() { begin_client_startup_trace(sess, began, [
+    ("boot.shell_ms", shell_opened - began),
+    ("ms.accounts", accounts_read - shell_opened),
+    ("ms.db", db_ready - accounts_read),
+  ]) }
   wire_core_session_hooks(sess)
+  if prefs_unread[0] {
+    match boot_reads.device_docs.get("device/prefs") {
+      Some(already_got) => apply_late_device_prefs(sess, already_got)
+      None => {
+        boot_reads.prefs_late = Some(fn(got : sync::HostStorageRead) -> Unit {
+          apply_late_device_prefs(sess, got)
+        })
+      }
+    }
+  }
+  wire_adb_lending(sess)
   sess.comma = match comma {
     Some(options) => Some(CommaProvider::new(options))
     None => None
@@ -171,12 +251,19 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
     }
     None => ()
   }
-  g_session[0] = Some(sess)
+  let installed = rt.now()
+  client_startup_step(sess, "ms.install", installed - db_ready)
+  set_current_session(Some(sess))
   // `secure.*` (src/secure.pion): values kept under `<dir>/secure` (or the system's store), answered on this thread.
   if !secure_open(dir) {
     log_runtime_warn("secure.* unavailable: data directory not named")
   }
   start_device_identity(sess)
+  // (the other accounts signed in here: each in a slot of its own, `account_slots.pion`)
+  if !is_unauth && comma.is_none() {
+    open_startup_slots(sess, known_primary)
+  }
+  core.client_personal_loaded(fn() { client_startup_read(sess, "own_lock_ms") })
   // Emit authoritative startup handshake `{"id": 0, "auth": {"conn": N, ...}}` via host sink.
   let _ = core.emit_auth_handshake()
   if sess.startup_sync_pending {
@@ -186,6 +273,8 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
   if secure_test_asked() {
     secure_self_test(sh.random(48))
   }
+  let attended = rt.now()
+  client_startup_step(sess, "ms.attend", attended - installed)
   // The stations the cached lists name are linked at once, as the cloud's next lists will keep them.
   let _ = reconcile_station_autodial(sess)
   // (the person's own lock read as the account is known, `adb.ts` `accountsKnown`)
@@ -194,13 +283,359 @@ fn start_runtime(dir : String, origin : String, beta : Bool = false, comma : Opt
   sess.core.asks_accounts_said(runtime_account_pictures(sess))
   sess.core.changelog_start()
   match sess.comma { Some(provider) => start_comma_session(sess, provider); None => () }
+  client_startup_step(sess, "ms.rest", rt.now() - attended)
   1
 }
 
-/// Device-level preferences (`device/prefs`, its `device` object when present) read at startup.
-fn read_device_prefs_map(sh : shell::Shell) -> Map[String, base_codec::Json] {
+/// Capture any non-`device` sibling rows (e.g. TS Core's `vaultOauth`) from a `device/prefs` table read
+/// so subsequent Pion writes replace only the `device` row without erasing sibling rows.
+fn is_device_prefs_table(j : base_codec::Json) -> Bool {
+  base_codec::json_get(j, "device") is Some(_) || base_codec::json_get(j, "vaultOauth") is Some(_)
+}
+
+fn capture_prefs_siblings(target : Map[String, base_codec::Json], read : StorageRead) -> Unit {
+  match read {
+    StorageRead::Found(base_codec::Json::Obj(pairs)) => {
+      let obj = base_codec::Json::Obj(pairs)
+      if is_device_prefs_table(obj) {
+        target.clear()
+        for i in 0..<pairs.length() {
+          let (k, v) = pairs[i]
+          if k != "device" {
+            target.set(k, v)
+          }
+        }
+      }
+    }
+    StorageRead::Absent => target.clear()
+    _ => ()
+  }
+}
+
+/// Build the `device/prefs` table JSON document preserving any known sibling rows alongside `"device"`.
+fn device_prefs_table_doc(siblings : Map[String, base_codec::Json], device_doc : base_codec::Json) -> base_codec::Json {
+  let pairs : Array[(String, base_codec::Json)] = [("device", device_doc)]
+  for k in siblings.keys() {
+    if k != "device" {
+      match siblings.get(k) {
+        Some(v) => pairs.push((k, v))
+        None => ()
+      }
+    }
+  }
+  base_codec::json_obj(pairs)
+}
+
+/// Parse `device/prefs` from a tri-state `StorageRead`, returning `(map, unread)`.
+/// `unread` is true when host storage failed/timed out or held non-object JSON, so callers
+/// never resurrect stale SQLite prefs or overwrite an unreadable `device/prefs` document.
+fn device_prefs_from_read(read : StorageRead) -> (Map[String, base_codec::Json], Bool) {
   let prefs_map : Map[String, base_codec::Json] = Map::new()
-  match read_storage_json(sh, "device/prefs") {
+  match read {
+    StorageRead::Found(j) => {
+      let dev_obj = match base_codec::json_get(j, "device") {
+        Some(d) => d
+        None => if is_device_prefs_table(j) { base_codec::json_obj([]) } else { j }
+      }
+      match dev_obj {
+        base_codec::Json::Obj(pairs) => {
+          for i in 0..<pairs.length() {
+            let (k, v) = pairs[i]
+            prefs_map.set(k, v)
+          }
+          (prefs_map, false)
+        }
+        _ => {
+          log_runtime_warn("device/prefs is non-object JSON; treating as unread and refusing overwrite")
+          (prefs_map, true)
+        }
+      }
+    }
+    StorageRead::Absent => (prefs_map, false)
+    StorageRead::ReadError(reason) => {
+      log_runtime_warn("device/prefs unreadable (" + reason + "); preserving host doc untouched")
+      (prefs_map, true)
+    }
+  }
+}
+
+/// Order-independent deep equality on `base_codec::Json` (used to skip redundant SQLite prefs writes on cold start).
+fn json_value_equal(a : base_codec::Json, b : base_codec::Json) -> Bool {
+  match (a, b) {
+    (base_codec::Json::Null, base_codec::Json::Null) => true
+    (base_codec::Json::Bool(x), base_codec::Json::Bool(y)) => x == y
+    (base_codec::Json::Num(x, _), base_codec::Json::Num(y, _)) => x == y
+    (base_codec::Json::Str(x), base_codec::Json::Str(y)) => x == y
+    (base_codec::Json::Arr(xs), base_codec::Json::Arr(ys)) => {
+      if xs.length() != ys.length() { return false }
+      for i in 0..<xs.length() {
+        if !json_value_equal(xs[i], ys[i]) { return false }
+      }
+      true
+    }
+    (base_codec::Json::Obj(xs), base_codec::Json::Obj(ys)) => {
+      if xs.length() != ys.length() { return false }
+      let ym : Map[String, base_codec::Json] = Map::new()
+      for i in 0..<ys.length() {
+        let (k, v) = ys[i]
+        ym.set(k, v)
+      }
+      if ym.keys().length() != xs.length() { return false }
+      for i in 0..<xs.length() {
+        let (k, v) = xs[i]
+        match ym.get(k) {
+          Some(yv) => if !json_value_equal(v, yv) { return false }
+          None => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Apply a `device/prefs` document that arrived after the initial startup drain (either during
+/// `startup_device_conn_seq`'s drain or asynchronously after startup): clears `prefs_unread`,
+/// re-seeds prefs, rebinds default workspace/station when authenticated, syncs sibling slots,
+/// and refreshes the `prefs` topic.
+fn apply_late_device_prefs(raw_sess : RuntimeSession, got : sync::HostStorageRead) -> Unit {
+  let sess = slot_dev(raw_sess)
+  if !sess.prefs_unread[0] || sess.stopped {
+    return
+  }
+  let late_read = match got {
+    sync::HostStorageRead::Found(doc) => StorageRead::Found(doc)
+    sync::HostStorageRead::Absent => StorageRead::Absent
+    sync::HostStorageRead::ReadError(why) => StorageRead::ReadError(why)
+  }
+  let (late_map, still_unread) = device_prefs_from_read(late_read)
+  if still_unread {
+    return
+  }
+  capture_prefs_siblings(sess.device_writes.prefs_siblings, late_read)
+  sess.prefs.clear()
+  for k in late_map.keys() {
+    match late_map.get(k) {
+      Some(v) => sess.prefs.set(k, v)
+      None => ()
+    }
+  }
+  sess.prefs_unread[0] = false
+  let (ws_rows, ws_rows_unreadable) = match store::list_workspaces(sess.db) {
+    sql::SqlResult::Ok(rs) => (rs, false)
+    sql::SqlResult::Err(_) => ([], true)
+  }
+  let prev_dht = slot_dev(sess).core.prefs_dht_on()
+  let prev_dscp = slot_dev(sess).core.prefs_mesh_dscp()
+  let account_prefs = seed_core_prefs(
+    sess.db,
+    sess.prefs,
+    sess.core,
+    prefs_read=late_read,
+    prefs_unread=false,
+    ws_rows_opt=if ws_rows_unreadable { None } else { Some(ws_rows) },
+    ws_unreadable=ws_rows_unreadable,
+    keep_foreign_ws=sess.accounts.length() > 1 || slots_multi(sess),
+  )
+  sess.core.flush_pending_device_meta()
+  if sess.prefs.get("reports") is Some(base_codec::Json::Str("off")) {
+    sess.core.stop_client_reporting()
+  }
+  sess.core.asks_follow_app(startup_own_app(sess.prefs, sess.db, cached=Some(account_prefs)))
+  if !sess.core.membership.is_unauthenticated() {
+    let next_ws = resolve_account_default_workspace(sess.db, sess.prefs, core_opt=Some(sess.core), ws_rows_opt=Some(ws_rows))
+    if next_ws.length() > 0 && next_ws != "ws-default" && next_ws != sess.core.workspace {
+      let next_st = resolve_default_station_for_ws(sess.db, next_ws)
+      rebind_default_told(sess, next_st, next_ws)
+    }
+  }
+  for other in all_slots(sess) {
+    if !physical_equal(other, sess) {
+      let other_prefs = sync_device_prefs_into_account_db(other.db, sess.prefs, core_opt=Some(other.core), preserve_unmentioned_ws=true)
+      other.core.flush_pending_device_meta()
+      if sess.prefs.get("reports") is Some(base_codec::Json::Str("off")) {
+        other.core.stop_client_reporting()
+      }
+      other.core.asks_follow_app(startup_own_app(sess.prefs, other.db, cached=Some(other_prefs)))
+      if !other.core.membership.is_unauthenticated() {
+        let other_ws = resolve_account_default_workspace(other.db, sess.prefs, core_opt=Some(other.core))
+        if other_ws.length() > 0 && other_ws != "ws-default" && other_ws != other.core.workspace {
+          let other_st = resolve_default_station_for_ws(other.db, other_ws)
+          rebind_default_told(other, other_st, other_ws)
+        }
+        other.core.refresh_prefs_topic()
+        reconcile_workspace_prefs_change(other)
+      }
+    }
+  }
+  sess.core.refresh_prefs_topic()
+  if !sess.core.membership.is_unauthenticated() {
+    reconcile_workspace_prefs_change(sess)
+  }
+  let dht_changed = slot_dev(sess).core.prefs_dht_on() != prev_dht
+  let dscp_changed = pion_core_dscp_supported() != 0 && slot_dev(sess).core.prefs_mesh_dscp() != prev_dscp
+  if dht_changed || dscp_changed {
+    match sess.slots.station_mesh {
+      Some(sm) => if !sm.is_closed() { sm.relook() }
+      None => ()
+    }
+  }
+  drain_pending_prefs_calls(slot_dev(sess))
+}
+
+/// Reconcile linked stations, workspace reads, feedback sync, and delayed autodial
+/// whenever effective `workspace` or `otherWorkspaces` preferences change.
+fn reconcile_workspace_prefs_change(sess : RuntimeSession) -> Unit {
+  let _ = reconcile_station_autodial(sess)
+  read_linked_workspaces(sess, only_unfetched=true)
+  sess.core.feedback_sync_linked()
+  autodial_focus_moved(sess)
+}
+
+/// Sync device-level preferences (`prefs_map`) into an account DB's `account_doc("prefs")` (or `core.prefs_override`
+/// when `db.is_read_only()`), enforcing per-account workspace ownership and skipping SQLite writes when already equal.
+fn sync_device_prefs_into_account_db_result(
+  db : sql::Sql,
+  prefs_map : Map[String, base_codec::Json],
+  core_opt : Option[sync::ClientCore] = None,
+  preserve_unmentioned_ws : Bool = false,
+  existing_opt : Option[base_codec::Json] = None,
+  ws_rows_opt : Option[Array[store::WorkspaceRow]] = None,
+  ws_unreadable : Bool = false,
+  prefer_dev_ws_on_err : Bool = false,
+  keep_foreign_ws : Bool = false,
+  force_mirror_write : Bool = false,
+) -> (base_codec::Json, Bool) {
+  let mut existing_unreadable = force_mirror_write
+  let existing = match existing_opt {
+    Some(value) => value
+    None => match store::get_device_prefs(db) {
+      sql::SqlResult::Ok(value) => value
+      sql::SqlResult::Err(_) => {
+        existing_unreadable = true
+        base_codec::json_obj([])
+      }
+    }
+  }
+  let base_pairs : Array[(String, base_codec::Json)] = []
+  let pairs : Array[(String, base_codec::Json)] = []
+  for key in prefs_map.keys() {
+    if key == "workspace" { continue }
+    match prefs_map.get(key) {
+      Some(v) => {
+        base_pairs.push((key, v))
+        pairs.push((key, v))
+      }
+      None => ()
+    }
+  }
+  let dev_ws = match prefs_map.get("workspace") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  let existing_ws = match base_codec::json_get(existing, "workspace") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  let mut ws_failed = ws_unreadable
+  let mut ws_empty = false
+  if !ws_failed && (dev_ws.length() > 0 || (preserve_unmentioned_ws && existing_ws.length() > 0)) {
+    let ws_rows = match ws_rows_opt {
+      Some(rs) => rs
+      None => match store::list_workspaces(db) {
+        sql::SqlResult::Ok(rs) => rs
+        sql::SqlResult::Err(_) => {
+          ws_failed = true
+          []
+        }
+      }
+    }
+    let owns_ws = fn(ws_id : String) -> Bool {
+      if ws_id.length() == 0 { return false }
+      for i in 0..<ws_rows.length() {
+        if ws_rows[i].id == ws_id { return true }
+      }
+      false
+    }
+    if !ws_failed {
+      ws_empty = ws_rows.length() == 0
+      if dev_ws.length() > 0 {
+        if owns_ws(dev_ws) || (ws_rows.length() == 0 && existing_ws.length() == 0) {
+          pairs.push(("workspace", base_codec::json_str(dev_ws)))
+        } else if existing_ws.length() > 0 && (ws_rows.length() == 0 || owns_ws(existing_ws)) {
+          pairs.push(("workspace", base_codec::json_str(existing_ws)))
+        }
+      } else if existing_ws.length() > 0 && (ws_rows.length() == 0 || owns_ws(existing_ws)) {
+        pairs.push(("workspace", base_codec::json_str(existing_ws)))
+      }
+    }
+  }
+  if ws_failed && existing_ws.length() > 0 {
+    pairs.push(("workspace", base_codec::json_str(existing_ws)))
+  }
+  let target = base_codec::json_obj(pairs)
+  let view_target = if (keep_foreign_ws || ((ws_failed || ws_empty) && prefer_dev_ws_on_err)) && dev_ws.length() > 0 {
+    base_pairs.push(("workspace", base_codec::json_str(dev_ws)))
+    base_codec::json_obj(base_pairs)
+  } else {
+    target
+  }
+  // Never overwrite the account SQLite mirror when either its prior prefs doc or workspace ownership could not be read:
+  // keep `view_target` authoritative in `core.prefs_override` so SQLite's saved account workspace is preserved untouched.
+  let mut mirror_ok = !db.is_read_only() && !existing_unreadable && !ws_failed
+  if mirror_ok {
+    if !json_value_equal(existing, target) {
+      match store::put_account_doc(db, "prefs", base_codec::json_stringify(target)) {
+        sql::SqlResult::Ok(_) => ()
+        sql::SqlResult::Err(_) => { mirror_ok = false }
+      }
+    }
+  }
+  let same_as_sqlite = mirror_ok && json_value_equal(target, view_target)
+  match core_opt {
+    Some(c) => {
+      c.set_prefs_override(if same_as_sqlite { None } else { Some(view_target) })
+      match base_codec::json_get(view_target, "lang") {
+        Some(base_codec::Json::Str(l)) => c.set_row_language(i18n::normalize_lang(l))
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  (target, mirror_ok)
+}
+
+fn sync_device_prefs_into_account_db(
+  db : sql::Sql,
+  prefs_map : Map[String, base_codec::Json],
+  core_opt : Option[sync::ClientCore] = None,
+  preserve_unmentioned_ws : Bool = false,
+  existing_opt : Option[base_codec::Json] = None,
+  ws_rows_opt : Option[Array[store::WorkspaceRow]] = None,
+  keep_foreign_ws : Bool = false,
+  force_mirror_write : Bool = false,
+  ws_unreadable : Bool = false,
+  prefer_dev_ws_on_err : Bool = false,
+) -> base_codec::Json {
+  let (target, _) = sync_device_prefs_into_account_db_result(
+    db,
+    prefs_map,
+    core_opt=core_opt,
+    preserve_unmentioned_ws=preserve_unmentioned_ws,
+    existing_opt=existing_opt,
+    ws_rows_opt=ws_rows_opt,
+    keep_foreign_ws=keep_foreign_ws,
+    force_mirror_write=force_mirror_write,
+    ws_unreadable=ws_unreadable,
+    prefer_dev_ws_on_err=prefer_dev_ws_on_err,
+  )
+  target
+}
+
+/// Device-level preferences (`device/prefs`, its `device` object when present) read at startup.
+fn device_prefs_map(doc : Option[base_codec::Json]) -> Map[String, base_codec::Json] {
+  let prefs_map : Map[String, base_codec::Json] = Map::new()
+  match doc {
     Some(j) => {
       let dev_obj = match base_codec::json_get(j, "device") {
         Some(d) => d
@@ -232,23 +667,23 @@ fn read_device_prefs_map(sh : shell::Shell) -> Map[String, base_codec::Json] {
 // - `device/conn_seq_floor` corrupt / decimal / out-of-range: Pion-owned file, so warn and overwrite-repair
 //   from `max(other valid high-water marks + 1, g_last_device_conn_seq + 1, now_ms * 1000L)`.
 // - Storage write failures (disk full / read-only): warn and continue fail-open with in-memory floor + wall clock.
-fn startup_device_conn_seq(sh : shell::Shell, db : sql::Sql) -> Result[Int64, String] {
-  let parse_conn_read = fn(st : StorageRead) -> Int64 {
+fn startup_device_conn_seq(sh : shell::Shell, db : sql::Sql, reads : BootReads) -> Result[Int64, String] {
+  let parse_conn_read = fn(st : sync::HostStorageRead) -> Int64 {
     match st {
-      StorageRead::Found(j) => store::parse_conn_seq_raw(base_codec::json_stringify(j))
+      sync::HostStorageRead::Found(j) => store::parse_conn_seq_raw(base_codec::json_stringify(j))
       _ => 0L
     }
   }
-  let floor_read = read_storage_json_state(sh, "device/conn_seq_floor")
-  let auth_read = read_storage_json_state(sh, "device/auth")
+  let floor_read = boot_device_doc(reads, "device/conn_seq_floor")
+  let auth_read = boot_device_doc(reads, "device/auth")
 
   let floor_conn : Int64 = match floor_read {
-    StorageRead::Absent => 0L
-    StorageRead::ReadError(reason) => {
+    sync::HostStorageRead::Absent => 0L
+    sync::HostStorageRead::ReadError(reason) => {
       log_runtime_warn("device/conn_seq_floor unreadable (" + reason + "); repairing from valid high-water marks")
       0L
     }
-    StorageRead::Found(fj) => {
+    sync::HostStorageRead::Found(fj) => {
       let v = store::parse_conn_seq_raw(base_codec::json_stringify(fj))
       if v <= 0L {
         // Do not misreport our own in-process headroom (`MAX_PERSISTED_CONN_SEQ < g_last_device_conn_seq <= MAX_SAFE_CONN_SEQ`) as corruption.
@@ -263,8 +698,8 @@ fn startup_device_conn_seq(sh : shell::Shell, db : sql::Sql) -> Result[Int64, St
   }
 
   let auth_conn = parse_conn_read(auth_read)
-  let file_conn = parse_conn_read(read_storage_json_state(sh, "conn_seq"))
-  let legacy_conn = parse_conn_read(read_storage_json_state(sh, "device/conn_seq"))
+  let file_conn = parse_conn_read(boot_device_doc(reads, "conn_seq"))
+  let legacy_conn = parse_conn_read(boot_device_doc(reads, "device/conn_seq"))
   let mut storage_device_conn = if auth_conn >= floor_conn { auth_conn } else { floor_conn }
   if file_conn > storage_device_conn {
     storage_device_conn = file_conn
@@ -310,7 +745,7 @@ fn startup_device_conn_seq(sh : shell::Shell, db : sql::Sql) -> Result[Int64, St
   // preserving all sibling fields (such as TS `capRev:*`); when `device/auth` is unreadable/corrupt
   // or non-object, preserve `device/auth` byte-for-byte untouched and continue using `device/conn_seq_floor`.
   match auth_read {
-    StorageRead::Absent => {
+    sync::HostStorageRead::Absent => {
       match write_storage_json(sh, "device/auth", floor_doc) {
         Ok(_) => ()
         Err(e) => {
@@ -320,7 +755,7 @@ fn startup_device_conn_seq(sh : shell::Shell, db : sql::Sql) -> Result[Int64, St
         }
       }
     }
-    StorageRead::Found(base_codec::Json::Obj(pairs)) => {
+    sync::HostStorageRead::Found(base_codec::Json::Obj(pairs)) => {
       let merged_auth_fields : Array[(String, base_codec::Json)] = []
       for i in 0..<pairs.length() {
         let (k, v) = pairs[i]
@@ -338,10 +773,10 @@ fn startup_device_conn_seq(sh : shell::Shell, db : sql::Sql) -> Result[Int64, St
         }
       }
     }
-    StorageRead::Found(_) => {
+    sync::HostStorageRead::Found(_) => {
       log_runtime_warn("device/auth is non-object JSON; preserving device/auth untouched and continuing via device/conn_seq_floor")
     }
-    StorageRead::ReadError(reason) => {
+    sync::HostStorageRead::ReadError(reason) => {
       log_runtime_warn("device/auth unreadable/corrupt (" + reason + "); preserving device/auth untouched and continuing via device/conn_seq_floor")
     }
   }
@@ -360,28 +795,69 @@ fn startup_device_conn_seq(sh : shell::Shell, db : sql::Sql) -> Result[Int64, St
   Ok(device_conn_seq)
 }
 
-/// Seed SQLite `account_doc("prefs")` from host `device/prefs` on first boot and take the core's language from it.
-fn seed_core_prefs(db : sql::Sql, prefs_map : Map[String, base_codec::Json], core : sync::ClientCore) -> base_codec::Json {
-  let mut prefs = match store::get_device_prefs(db) {
-    sql::SqlResult::Ok(value) => value
-    sql::SqlResult::Err(_) => return base_codec::json_obj([])
+/// Keep SQLite `account_doc("prefs")` aligned with host `device/prefs` (the device-wide source of truth,
+/// matching TS Core `data.ts`) and take the core's language from it.
+/// Distinguishes `StorageRead::Absent` (true legacy DB upgrade), `StorageRead::Found` (authoritative even when empty),
+/// and `StorageRead::ReadError` (fail-closed: never resurrect SQLite or overwrite host `device/prefs`).
+fn seed_core_prefs(
+  db : sql::Sql,
+  prefs_map : Map[String, base_codec::Json],
+  core : sync::ClientCore,
+  prefs_read : StorageRead = StorageRead::Absent,
+  prefs_unread : Bool = false,
+  ws_rows_opt : Option[Array[store::WorkspaceRow]] = None,
+  ws_unreadable : Bool = false,
+  keep_foreign_ws : Bool = false,
+) -> base_codec::Json {
+  let (existing, existing_err) = match store::get_device_prefs(db) {
+    sql::SqlResult::Ok(value) => (value, false)
+    sql::SqlResult::Err(_) => (base_codec::json_obj([]), true)
   }
-  if (match prefs { base_codec::Json::Obj(fs) => fs.length() == 0; _ => false }) && prefs_map.keys().length() > 0 {
-    let pairs : Array[(String, base_codec::Json)] = []
-    for key in prefs_map.keys() {
-      match prefs_map.get(key) { Some(v) => pairs.push((key, v)); None => () }
+  if prefs_unread {
+    if !existing_err {
+      match base_codec::json_get(existing, "lang") {
+        Some(base_codec::Json::Str(l)) => core.set_row_language(i18n::normalize_lang(l))
+        _ => ()
+      }
     }
-    let seeded = base_codec::json_obj(pairs)
-    match store::put_account_doc(db, "prefs", base_codec::json_stringify(seeded)) {
-      sql::SqlResult::Ok(_) => prefs = seeded
-      _ => ()
+    return existing
+  }
+  match prefs_read {
+    StorageRead::Found(_) => {
+      sync_device_prefs_into_account_db(db, prefs_map, core_opt=Some(core), preserve_unmentioned_ws=prefs_map.get("workspace").is_none(), existing_opt=Some(existing), ws_rows_opt=ws_rows_opt, ws_unreadable=ws_unreadable, keep_foreign_ws=keep_foreign_ws, force_mirror_write=existing_err, prefer_dev_ws_on_err=true)
+    }
+    StorageRead::ReadError(_) => {
+      if !existing_err {
+        match base_codec::json_get(existing, "lang") {
+          Some(base_codec::Json::Str(l)) => core.set_row_language(i18n::normalize_lang(l))
+          _ => ()
+        }
+      }
+      existing
+    }
+    StorageRead::Absent => {
+      if prefs_map.keys().length() > 0 {
+        sync_device_prefs_into_account_db(db, prefs_map, core_opt=Some(core), preserve_unmentioned_ws=prefs_map.get("workspace").is_none(), existing_opt=Some(existing), ws_rows_opt=ws_rows_opt, ws_unreadable=ws_unreadable, keep_foreign_ws=keep_foreign_ws, force_mirror_write=existing_err, prefer_dev_ws_on_err=true)
+      } else if existing_err {
+        base_codec::json_obj([])
+      } else {
+        // Legacy DB upgrade: SQLite already holds prefs while host `device/prefs` is genuinely absent.
+        match existing {
+          base_codec::Json::Obj(fs) => {
+            for pair in fs {
+              prefs_map.set(pair.0, pair.1)
+            }
+          }
+          _ => ()
+        }
+        match base_codec::json_get(existing, "lang") {
+          Some(base_codec::Json::Str(l)) => core.set_row_language(i18n::normalize_lang(l))
+          _ => ()
+        }
+        existing
+      }
     }
   }
-  match base_codec::json_get(prefs, "lang") {
-    Some(base_codec::Json::Str(s)) => core.set_row_language(i18n::normalize_lang(s))
-    _ => ()
-  }
-  prefs
 }
 
 /// The device's `choice` record as the host read it, and where it is written: one there that could not be read is
@@ -396,18 +872,24 @@ fn wire_device_choice(core : sync::ClientCore, read : StorageRead, save : (base_
   core.set_on_device_choice_saved(save)
 }
 
+/// The device's `choice` record written whole, answered once it is written.
+fn write_device_choice(sh : shell::Shell, tables : DeviceWrites, doc : base_codec::Json) -> Result[Unit, String] {
+  if tables.closed { return Err("device storage closed") }
+  tables.queue(sh,"device/choice",doc)
+  let done = shell_native::drain_until(sh,fn() -> Bool { !tables.writing.contains("device/choice") },timeout_ms=2000L)
+  if !done { return Err("device/choice write timed out") }
+  match tables.failed.get("device/choice") { Some(e) => Err(e); None => Ok(()) }
+}
+
 /// Keep device prefs and the host purge mirror in host storage.
-fn wire_core_storage(core : sync::ClientCore, sh : shell::Shell, prefs_map : Map[String, base_codec::Json], tables : DeviceWrites) -> Unit {
+fn wire_core_storage(core : sync::ClientCore, sh : shell::Shell, prefs_map : Map[String, base_codec::Json], tables : DeviceWrites, reads : BootReads, prefs_unread : Array[Bool] = [false]) -> Unit {
   // The device's `choice` record (`device/choice`, whole, as the TypeScript core keeps it): read once, written as a
   // model's choice changes it.
-  wire_device_choice(core, read_storage_json_state(sh, "device/choice"), fn(doc : base_codec::Json) -> Result[Unit, String] {
-    if tables.closed { return Err("device storage closed") }
-    tables.queue(sh,"device/choice",doc)
-    let done = shell_native::drain_until(sh,fn() -> Bool { !tables.writing.contains("device/choice") },timeout_ms=2000L)
-    if !done { return Err("device/choice write timed out") }
-    match tables.failed.get("device/choice") { Some(e) => Err(e); None => Ok(()) }
+  wire_device_choice(core, boot_storage_doc(reads, "device/choice"), fn(doc : base_codec::Json) -> Result[Unit, String] {
+    write_device_choice(sh, tables, doc)
   })
-  wire_places_and_prefs(core, sh, prefs_map, tables, read_storage_json_state(sh, "device/drive_place"))
+  capture_prefs_siblings(tables.prefs_siblings, boot_storage_doc(reads, "device/prefs"))
+  wire_places_and_prefs(core, sh, prefs_map, tables, boot_storage_doc(reads, "device/drive_place"), prefs_unread=prefs_unread)
   // Non-blocking single-in-flight async host purge mirror (Invariant 2: ZERO sync host reader or `drain_until` in commits!).
   core.membership.set_host_pending_purges_async_writer(fn(
     key : String,
@@ -418,7 +900,7 @@ fn wire_core_storage(core : sync::ClientCore, sh : shell::Shell, prefs_map : Map
   })
 }
 
-fn wire_places_and_prefs(core : sync::ClientCore, sh : shell::Shell, prefs_map : Map[String, base_codec::Json], tables : DeviceWrites, place : StorageRead) -> Unit {
+fn wire_places_and_prefs(core : sync::ClientCore, sh : shell::Shell, prefs_map : Map[String, base_codec::Json], tables : DeviceWrites, place : StorageRead, prefs_unread : Array[Bool] = [false]) -> Unit {
   // Where a drive's files were left (`device/drive_place`, whole, the TypeScript core's `drive_place` table): one there
   // that cannot be read is never written over.
   match place {
@@ -430,46 +912,87 @@ fn wire_places_and_prefs(core : sync::ClientCore, sh : shell::Shell, prefs_map :
     tables.queue(sh, "device/drive_place", doc)
     Ok(())
   })
-  core.set_on_prefs_saved(fn(next_prefs : base_codec::Json) -> Result[Unit, String] {
-    match next_prefs {
-      base_codec::Json::Obj(pairs) => {
-        prefs_map.clear()
-        for i in 0..<pairs.length() {
-          let (k, v) = pairs[i]
-          prefs_map.set(k, v)
-        }
-      }
-      _ => ()
+  core.set_on_prefs_saved_with_explicit(fn(next_prefs : base_codec::Json, ws_explicit : Bool) -> Result[Unit, String] {
+    if prefs_unread[0] {
+      return Err("device/prefs unreadable")
     }
-    tables.queue(sh, "device/prefs", base_codec::json_obj([("device", next_prefs)]))
+    save_primary_device_prefs(prefs_map, tables, sh, next_prefs, ws_explicit)
     Ok(())
   })
 }
 
-/// Mount the persisted active account (`accounts[0]`) on the account DB opened at startup.
+/// Update `prefs_map` and persist `device/prefs` for the primary slot, keeping any previously saved
+/// host `workspace` untouched when the edit did not explicitly change `workspace`.
+fn save_primary_device_prefs(
+  prefs_map : Map[String, base_codec::Json],
+  tables : DeviceWrites,
+  sh : shell::Shell,
+  next_prefs : base_codec::Json,
+  ws_explicit : Bool,
+) -> Unit {
+  let prev_dev_ws = match prefs_map.get("workspace") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  let mut host_prefs = next_prefs
+  match next_prefs {
+    base_codec::Json::Obj(pairs) => {
+      prefs_map.clear()
+      let host_pairs : Array[(String, base_codec::Json)] = []
+      let mut wrote_ws = false
+      for i in 0..<pairs.length() {
+        let (k, v) = pairs[i]
+        if k == "workspace" && !ws_explicit && prev_dev_ws.length() > 0 {
+          let kept = base_codec::json_str(prev_dev_ws)
+          prefs_map.set(k, kept)
+          host_pairs.push((k, kept))
+          wrote_ws = true
+        } else {
+          if k == "workspace" {
+            wrote_ws = true
+          }
+          prefs_map.set(k, v)
+          host_pairs.push((k, v))
+        }
+      }
+      if !ws_explicit && !wrote_ws && prev_dev_ws.length() > 0 {
+        let kept = base_codec::json_str(prev_dev_ws)
+        prefs_map.set("workspace", kept)
+        host_pairs.push(("workspace", kept))
+      }
+      host_prefs = base_codec::json_obj(host_pairs)
+    }
+    _ => ()
+  }
+  tables.queue(sh, "device/prefs", device_prefs_table_doc(tables.prefs_siblings, host_prefs))
+}
+
+/// Mount the account opened first at start (`accounts[primary_at]`, `startup_primary_sub`) on the account DB opened
+/// at startup.
 fn mount_startup_account(
   core : sync::ClientCore,
-  sh : shell::Shell,
   db : sql::Sql,
   prefs_map : Map[String, base_codec::Json],
   accounts : Array[AccountInfo],
+  reads : BootReads,
+  primary_at : Int = 0,
 ) -> Unit {
-  let a0 = accounts[0]
+  let a0 = accounts[primary_at]
   let sub_host_key = sync::host_pending_purges_key_for_sub(a0.sub)
-  let (host_purges_read, host_purges_shared) : (sync::HostStorageRead, Bool) = match read_storage_json_state(sh, sub_host_key) {
-    StorageRead::Found(j) => (sync::HostStorageRead::Found(j), false)
-    StorageRead::Absent => match read_storage_json_state(sh, sync::HOST_PENDING_PURGES_KEY) {
-      StorageRead::Found(sj) => (sync::HostStorageRead::Found(sj), true)
-      StorageRead::Absent => (sync::HostStorageRead::Absent, false)
-      StorageRead::ReadError(reason) => {
+  let (host_purges_read, host_purges_shared) = match boot_device_doc(reads, sub_host_key) {
+    sync::HostStorageRead::Absent => match boot_device_doc(reads, sync::HOST_PENDING_PURGES_KEY) {
+      sync::HostStorageRead::Absent => (sync::HostStorageRead::Absent, false)
+      sync::HostStorageRead::ReadError(reason) => {
         log_runtime_warn("shared pending purges unreadable (" + reason + "); falling back to SQLite meta")
         (sync::HostStorageRead::ReadError(reason), true)
       }
+      found => (found, true)
     }
-    StorageRead::ReadError(reason) => {
+    sync::HostStorageRead::ReadError(reason) => {
       log_runtime_warn("per-account pending purges unreadable (" + reason + "); falling back to SQLite meta")
       (sync::HostStorageRead::ReadError(reason), false)
     }
+    found => (found, false)
   }
   let _ = core.set_db_account_sub(
     a0.sub,
@@ -486,12 +1009,7 @@ fn mount_startup_account(
   }
   let verified_role = verified_viewer_role(core)
   core.set_viewer(a0.email, sub=a0.sub, role=verified_role)
-  match read_storage_json(sh, sync::person_lock_storage_key(a0.sub)) {
-    Some(pjson) => {
-      let _ = core.load_person_lock_json(pjson, a0.sub)
-    }
-    None => ()
-  }
+  mount_boot_personal(core, a0.sub, reads.personal)
   for i in 0..<accounts.length() {
     let ai = accounts[i]
     if ai.session.length() > 0 {
@@ -523,6 +1041,8 @@ fn wire_core_session_hooks(sess : RuntimeSession) -> Unit {
   core.set_wire_sink(fn(j : String, b : Option[Bytes]) -> Unit {
     emit_wire(j, payload=b)
   })
+  // (what the runtime answers itself made again with the router's each minute: `chat`, `stations`)
+  core.set_minute_own(fn() -> Bool { runtime_ticks_shown(sess) }, fn() -> Unit { runtime_ticks_remake(sess) })
   // (which account signed in here a workspace is, of every account's `/v1/me` kept: `workspaces.owner`)
   core.set_workspace_owner_reader(fn(ws : String) -> Option[String] { runtime_workspace_owner(sess, ws) })
   // (which workspaces' stations wait to be dialed behind the one in view: the lock's background reads wait for them)
@@ -540,15 +1060,16 @@ fn wire_core_session_hooks(sess : RuntimeSession) -> Unit {
   ) -> Unit {
     runtime_cloud_op_k(sess, sub, method, path, body, k, after_write=after_write, may_send=may_send)
   })
-  core.set_cloud_lock_exec(fn(
+  core.set_cloud_lock_exec_with_dispatch(fn(
     sub : String,
     method : String,
     path : String,
     body : Option[base_codec::Json],
     may_send : () -> Bool,
+    on_dispatch : () -> Unit,
     k : (Result[sync::CloudReply, protocol::CoreError]) -> Unit,
   ) -> Unit {
-    runtime_cloud_lock_k(sess, sub, method, path, body, may_send, k)
+    runtime_cloud_lock_k(sess, sub, method, path, body, may_send, on_dispatch, k)
   })
   core.set_lock_ask_person(fn(reason : String, k : (Result[Unit, String]) -> Unit) -> Unit {
     secure_ask_k(reason, k)
@@ -589,6 +1110,11 @@ fn wire_core_session_hooks(sess : RuntimeSession) -> Unit {
   core.set_on_workspace_refresh_k(fn(ws : String, done : () -> Unit) -> Unit {
     trigger_workspace_confirm_fetch(sess, ws, done=Some(done))
   })
+  core.set_on_xshare_hold_changed(fn() -> Unit {
+    if !sess.stopped {
+      let _ = reconcile_station_autodial(sess)
+    }
+  })
   core.set_on_station_admission_needed(fn(st : String) -> Unit {
     match sess.mesh_transports.get(st) {
       Some(ctrl) => {
@@ -600,6 +1126,7 @@ fn wire_core_session_hooks(sess : RuntimeSession) -> Unit {
   })
   wire_pair_hooks(sess)
   core.set_on_workspace_lock_changed(fn(ws : String) -> Unit {
+    refresh_hub_workspace(sess, ws)
     // (a try to be approved face to face follows the lock as it moves: `pairs.moved`)
     if ws.length() > 0 {
       sess.core.pair_lock_moved(ws)
@@ -630,7 +1157,7 @@ fn cancel_startup_dir_sync_retry(sess : RuntimeSession) -> Unit {
 fn startup_accounts_none(sess : RuntimeSession, fk : (effect::Exit[Unit]) -> Unit) -> Unit {
   sess.startup_sync_pending = false
   sess.startup_sync_fiber = None
-  keep_runtime_workspace_owners(sess)
+  let _ = keep_runtime_workspace_owners(sess)
   fk(effect::Exit::Succeeded(()))
 }
 

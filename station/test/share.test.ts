@@ -2019,3 +2019,294 @@ test("HOST_DISABLED evicts borrowed Codex and Agy logins on disk so a later offl
   await a.sharing.close();
   await b.sharing.close();
 });
+
+test("reconcile backs off instead of spinning on disk write failures, preserves mid-flight share updates, and deduplicates unchanged state.json writes", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const a = station(cloud, A, () => all, [KEY]);
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock });
+  all.set(A, a).set(B, b);
+
+  // Watch config + start B so real ConfigFile.updateSoon -> config.listen -> reconcile() runs just like production.
+  const realConfigPath = b.config.path;
+  const blocker = join(b.data, "not-a-dir");
+  writeFileSync(blocker, "x");
+  b.config.watch();
+  b.sharing.start();
+  try {
+    await b.sharing.reconcile();
+
+    let getCalls = 0;
+    let failHome = false;
+    const origAsk = (b.sharing as any).deps.ask;
+    (b.sharing as any).deps.ask = async (to: string, ws: string | null, req: any) => {
+      if (req?.method === "share.get") {
+        getCalls++;
+        // Safety valve so an unfixed spin loop fails fast instead of hanging the test runner.
+        if (getCalls > 10) {
+          (b.config as any).path = realConfigPath;
+          failHome = false;
+        }
+      }
+      return origAsk(to, ws, req);
+    };
+
+    // Inject disk write failure at the real writePrivateSoon layer (ConfigFile.updateSoon still runs edit + memory update + tell()).
+    (b.config as any).path = join(blocker, "config.json");
+
+    // 1) Host shares profile -> B hears share.changed and tries to pull + placeProfile -> real ConfigFile.updateSoon fails on disk.
+    //    Must NOT spin in kickBorrowedHost while (lane.again); must settle after 1 attempt and wait for RETRY_MS.
+    await a.sharing.shareProfile("deepseek", true, null);
+    await settle(a);
+    await until(() => getCalls >= 1, "B attempted share.get");
+    await (b.sharing as any).waitLanes();
+    assert.equal(getCalls, 1, `expected 1 share.get attempt before backoff under config write failure, got ${getCalls}`);
+    assert.equal(b.config.raw().profiles.length, 1, "real ConfigFile.updateSoon updated in-memory config before disk write failed");
+    assert.equal(JSON.parse(readFileSync(realConfigPath, "utf8")).profiles.length, 0, "config.json on disk remained unchanged while write failed");
+
+    // 2) Advancing fake clock by RETRY_MS (60s) retries once; still failing on disk -> still 1 attempt (total 2), no spin.
+    await time.adjust(60_000);
+    await until(() => getCalls >= 2, "B retried share.get after 60s backoff");
+    await (b.sharing as any).waitLanes();
+    assert.equal(getCalls, 2, `expected 1 retry after 60s backoff, got ${getCalls}`);
+    assert.equal(JSON.parse(readFileSync(realConfigPath, "utf8")).profiles.length, 0, "disk still unchanged on second failed write");
+
+    // 3) Also test zero-progress guard when an external config.listen fires during a failing placedHome (disk full on mkdir).
+    (b.config as any).path = realConfigPath;
+    failHome = true;
+    const origPlacedHome = (b.sharing as any).placedHome.bind(b.sharing);
+    (b.sharing as any).placedHome = async (home: string | null) => {
+      if (failHome) {
+        // Simulate an unrelated config change waking reconcile() mid-flight before mkdir fails.
+        (b.config as any).tell();
+        throw Object.assign(new Error("ENOSPC: no space left on device, mkdir '...'"), { code: "ENOSPC" });
+      }
+      return origPlacedHome(home);
+    };
+    await time.adjust(120_000);
+    await until(() => getCalls >= 3, "B retried share.get after 120s backoff");
+    await (b.sharing as any).waitLanes();
+    assert.equal(getCalls, 3, `expected zero-progress failure in placedHome to stop after 1 attempt, got ${getCalls}`);
+
+    // 4) Once disk space returns, next scheduled retry succeeds and persists the borrowed profile to disk.
+    failHome = false;
+    await time.adjust(240_000);
+    await settle(b);
+    assert.equal(getCalls, 4);
+    assert.equal(b.config.raw().profiles.length, 1);
+    assert.equal(b.config.raw().profiles[0].share.borrowed, true);
+    assert.equal(JSON.parse(readFileSync(realConfigPath, "utf8")).profiles.length, 1, "recovered retry persisted borrowed profile to config.json");
+
+    // 5) Repeated no-op reconciles do not rewrite unchanged state.json.
+    await b.sharing.stateWritten();
+    const stateFile = (b.sharing as any).stateFile;
+    assert.ok(stateFile, "stateFile initialized");
+    let stateWrites = 0;
+    const origWrite = stateFile.write.bind(stateFile);
+    stateFile.write = (text: string) => {
+      stateWrites++;
+      return origWrite(text);
+    };
+    await b.sharing.reconcile();
+    await b.sharing.reconcile();
+    await b.sharing.stateWritten();
+    assert.equal(stateWrites, 0, `expected 0 state.json writes on no-op reconciles, got ${stateWrites}`);
+  } finally {
+    (b.config as any).path = realConfigPath;
+    b.config.unwatch();
+    await a.sharing.close();
+    await b.sharing.close();
+  }
+});
+
+test("mid-flight share.changed for another share on the same host is not swallowed when an earlier pull fails", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const SECOND = { ...KEY, id: "second", name: "Second", home: "homes/second" };
+  const a = station(cloud, A, () => all, [KEY, SECOND]);
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock });
+  all.set(A, a).set(B, b);
+  b.sharing.start();
+  await b.sharing.reconcile();
+
+  let releaseFirstFail!: () => void;
+  const firstEntered = new Promise<void>((resolve) => {
+    let firstShareId: string | null = null;
+    let firstBlocked = false;
+    const origAsk = (b.sharing as any).deps.ask;
+    (b.sharing as any).deps.ask = async (to: string, ws: string | null, req: any) => {
+      if (req?.method === "share.get") {
+        if (firstShareId === null) firstShareId = String(req.id);
+        if (req.id === firstShareId) {
+          if (!firstBlocked) {
+            firstBlocked = true;
+            resolve();
+            await new Promise<void>((r) => { releaseFirstFail = r; });
+          }
+          throw new Error("simulated first share pull failure");
+        }
+      }
+      return origAsk(to, ws, req);
+    };
+  });
+
+  // 1) Share first profile: B enters share.get for share 1 and blocks.
+  await a.sharing.shareProfile("deepseek", true, null);
+  const id1 = a.config.raw().profiles.find((p: any) => p.id === "deepseek").share.id as string;
+  await settle(a);
+  await firstEntered;
+
+  // 2) While share 1's pull is in flight, hold B's syncLocal behind a gate and deliver share 2 from the same host.
+  let releaseSyncLocal!: () => void;
+  let holdNextSyncLocal = true;
+  const origSyncLocalOnce = (b.sharing as any).syncLocalOnce.bind(b.sharing);
+  (b.sharing as any).syncLocalOnce = async () => {
+    if (holdNextSyncLocal) {
+      holdNextSyncLocal = false;
+      await new Promise<void>((r) => { releaseSyncLocal = r; });
+    }
+    return origSyncLocalOnce();
+  };
+  await a.sharing.shareProfile("second", true, null);
+  const id2 = a.config.raw().profiles.find((p: any) => p.id === "second").share.id as string;
+  await settle(a);
+  assert.ok(id1 && id2 && id1 !== id2);
+
+  // 3) Share 1 fails first (lane exits and records hostFailedSeq) BEFORE share 2's syncLocal finishes and calls kickAllLanes.
+  releaseFirstFail();
+  await until(() => !(b.sharing as any).hostLanes.has(A), "failing lane exited before second reconcile finished syncLocal");
+  releaseSyncLocal();
+  await (b.sharing as any).waitLanes();
+
+  // Share 2 must have been pulled and placed immediately without waiting for RETRY_MS!
+  assert.equal(b.config.raw().profiles.some((p: any) => p.share?.id === id2), true, "second share placed immediately without waiting for backoff");
+
+  await a.sharing.close();
+  await b.sharing.close();
+});
+
+test("partial RPC failure (quotaReset fails while share.version matches on already-checked profile) does not spin under concurrent wakeups", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const a = station(cloud, A, () => all, [SUB]);
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock });
+  all.set(A, a).set(B, b);
+  b.sharing.start();
+
+  await a.sharing.shareProfile("max", true, null);
+  await settle(a, b);
+  const borrowed = b.config.raw().profiles[0];
+  assert.ok(borrowed?.share?.borrowed === true);
+
+  let resetCalls = 0;
+  let versionCalls = 0;
+  let firedWakeups = false;
+  const origAsk = (b.sharing as any).deps.ask;
+  (b.sharing as any).deps.ask = async (to: string, ws: string | null, req: any) => {
+    if (req?.method === "share.quotaReset") {
+      resetCalls++;
+      if (!firedWakeups) {
+        firedWakeups = true;
+        // Inject 5 concurrent wakeups while quotaReset is failing; clock does NOT advance.
+        for (let i = 0; i < 5; i++) (b.config as any).tell();
+      }
+      throw new Error("quotaReset temporarily refused");
+    }
+    if (req?.method === "share.version") {
+      versionCalls++;
+    }
+    return origAsk(to, ws, req);
+  };
+
+  await b.sharing.quotaReset(borrowed.id, "reset-k1");
+  await until(() => resetCalls >= 1, "quotaReset attempted");
+  await (b.sharing as any).waitLanes();
+  assert.equal(resetCalls, 1, `expected 1 quotaReset attempt before backoff, got ${resetCalls}`);
+  assert.equal(versionCalls, 1, `expected 1 share.version call before backoff, got ${versionCalls}`);
+
+  await a.sharing.close();
+  await b.sharing.close();
+});
+
+test("queued newer generation still runs when an in-flight lane throws to outer catch, and statusUpdated advances outbound generation", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const SECOND = { ...KEY, id: "second", name: "Second", home: "homes/second" };
+  const a = station(cloud, A, () => all, [KEY, SECOND]);
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock });
+  all.set(A, a).set(B, b);
+  b.sharing.start();
+  await b.sharing.reconcile();
+
+  // 1) Inbound: old pass throws out of runBorrowedHostOnce AFTER a newer share.changed has already finished syncLocal
+  //    and set lane.again = true on the running host lane.
+  let releaseThrow!: () => void;
+  let throwCount = 0;
+  const origRunHost = (b.sharing as any).runBorrowedHostOnce.bind(b.sharing);
+  const firstEntered = new Promise<void>((resolve) => {
+    (b.sharing as any).runBorrowedHostOnce = async (host: string) => {
+      if (host === A && throwCount === 0) {
+        throwCount++;
+        resolve();
+        await new Promise<void>((r) => { releaseThrow = r; });
+        throw new Error("simulated outer drop failure");
+      }
+      return origRunHost(host);
+    };
+  });
+
+  await a.sharing.shareProfile("deepseek", true, null);
+  await settle(a);
+  await firstEntered;
+
+  // Deliver second share and wait until its syncLocal -> kickAllLanes has set lane.again = true while lane 1 is still blocked.
+  await a.sharing.shareProfile("second", true, null);
+  const id2 = a.config.raw().profiles.find((p: any) => p.id === "second").share.id as string;
+  await settle(a);
+  await until(() => (b.sharing as any).hostLanes.get(A)?.again === true, "second share queued again=true on active host lane");
+
+  // Release the throwing pass: catch must continue for the queued newer generation instead of breaking.
+  releaseThrow();
+  await (b.sharing as any).waitLanes();
+  assert.equal(b.config.raw().profiles.some((p: any) => p.share?.id === id2), true, "second share placed immediately after outer catch");
+
+  // 2) Outbound: statusUpdated bumps hosted.version and outboundChangeSeq while v1 notification is failing,
+  //    so v2 is delivered immediately before the retry timer fires.
+  a.sharing.start();
+  await a.sharing.reconcile();
+  let releaseV1Fail!: () => void;
+  const seenVersions: number[] = [];
+  const origAskA = (a.sharing as any).deps.ask;
+  const v1InFlight = new Promise<void>((resolve) => {
+    let blockedV1 = false;
+    (a.sharing as any).deps.ask = async (to: string, ws: string | null, req: any) => {
+      if (to === B && req?.method === "share.changed") {
+        seenVersions.push(Number(req.version));
+        if (!blockedV1) {
+          blockedV1 = true;
+          resolve();
+          await new Promise<void>((r) => { releaseV1Fail = r; });
+          throw new Error("transient outbound failure on v1");
+        }
+      }
+      return origAskA(to, ws, req);
+    };
+  });
+
+  // Trigger a hosted status update v(n), fail it in flight, then bump via statusUpdated to v(n+1) while v(n) is blocked.
+  a.sharing.statusUpdated("deepseek");
+  await v1InFlight;
+  a.sharing.statusUpdated("deepseek");
+  await until(() => (a.sharing as any).peerLanes.get(B)?.again === true, "newer statusUpdated queued again=true on outbound lane");
+  releaseV1Fail();
+  await (a.sharing as any).waitLanes();
+
+  assert.ok(seenVersions.length >= 2 && seenVersions[seenVersions.length - 1]! > seenVersions[0]!, `expected newer statusUpdated version to be sent immediately without backoff, saw ${JSON.stringify(seenVersions)}`);
+
+  await a.sharing.close();
+  await b.sharing.close();
+});

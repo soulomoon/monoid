@@ -1,3 +1,4 @@
+import "builders_legacy"
 import "crypto"
 import "base_codec"
 import "host_runtime"
@@ -29,6 +30,10 @@ struct WarmRunner {
   // What is said of its process as it is left running for the next station (Node's agent snapshot), before `joined`.
   told : Channel[String]
   mut idle_at : Int64
+  // Started with no shell or file tool (plugin_external.pion); one taken up from the process before is not known to be.
+  no_local_tools : Bool
+  // Process-bound credential lease (e.g. borrowed `agy`), checked for between-turn eviction (`outlived`).
+  lease : Option[station_drivers::CredentialLease]
 }
 
 fn warm_policy(w : World, data : String) -> (Int,Int64) {
@@ -57,15 +62,15 @@ fn trim_left_runners(owner : TurnOwner, now : Int64) -> Int64 {
 }
 
 fn trim_warm(w : World, owner : TurnOwner) -> Int64 {
-  let now = clock_monotonic_us()/1000L
+  let now = owner.mono_ms()
   let soonest = trim_left_runners(owner, now)
   let warm = trim_warm_runners(w,owner,now)
   if soonest >= 0L && (warm < 0L || soonest < warm) { soonest } else { warm }
 }
 
 // The idle warm processes beyond the warm limit ended at once, oldest first, and any other once it idled past the
-// grace (when there is one), as hub.ts `evictIdle`. Returns when the next is due (-1 none).
-fn trim_warm_runners(w : World, owner : TurnOwner, now : Int64) -> Int64 {
+// grace (when there is one), as hub.ts `evictIdle`. Returns `(next_due_ms, evicted_count)` (`-1L` when none due).
+fn trim_warm_runners_at(owner : TurnOwner, now : Int64) -> (Int64, Int) {
   let idle : Array[WarmRunner] = []
   for key in owner.warm.keys() {
     let r = owner.warm[key]
@@ -78,51 +83,303 @@ fn trim_warm_runners(w : World, owner : TurnOwner, now : Int64) -> Int64 {
   }
   let cap = if owner.warm_count > 0 { owner.warm_count } else { 0 }
   let mut excess = idle.length() - cap
+  let mut evicted = 0
   for r in idle {
     if excess > 0 {
       excess = excess - 1
     } else if owner.warm_grace <= 0L {
-      return -1L
+      return (-1L, evicted)
     } else if r.idle_at + owner.warm_grace > now {
-      return r.idle_at + owner.warm_grace - now
+      return (r.idle_at + owner.warm_grace - now, evicted)
     }
-    io_eprintln(w,"evicting idle session process")
     host_runtime::cancel(r.stop)
+    evicted = evicted + 1
   }
-  -1L
+  (-1L, evicted)
 }
 
-fn warm_session(w : World, link : RunnerSocket, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, box : host_runtime::Mailbox[WarmTurn], first : WarmTurn, agent : WarmAgent, told : Channel[String]) -> (Result[Unit,String], Bool) {
-  let reactor : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
-  let wait = match reactor { Ok(r) => r; Err(err) => { let _ = (agent.close)(false); let exited = link.close(w); return (Err(err), exited) } }
-  if !wait.add(w,box.fd,1,net::EV_READ) { wait.close(w); let _ = (agent.close)(false); let exited = link.close(w); return (Err("cannot register warm runner"), exited) }
-  let mut current = first
+fn trim_warm_runners(w : World, owner : TurnOwner, now : Int64) -> Int64 {
+  let (next_due, evicted) = trim_warm_runners_at(owner, now)
+  for _ in 0..<evicted { io_eprintln(w,"evicting idle session process") }
+  next_due
+}
+
+fn evict_all_idle(w : World, owner : TurnOwner) -> Int {
+  let mut evicted = 0
+  for key in owner.warm.keys() {
+    let r = owner.warm[key]
+    if r.idle_at >= 0L && !host_runtime::cancelled(r.stop) {
+      host_runtime::cancel(r.stop)
+      evicted = evicted + 1
+    }
+  }
+  evict_idle_and_model_servers(w, owner, evicted)
+}
+
+let AGY_CATALOG_RETRY_MS : Array[Int] = [1000, 2000, 4000]
+
+fn parse_retry_ms_token(raw : String) -> Option[Int] {
+  let s = raw.trim()
+  if s == "" { return None }
+  let bytes = s.to_bytes()
+  let mut acc = 0
+  let mut i = 0
+  while i < bytes.length() {
+    let b = bytes[i].to_int()
+    if b < 48 || b > 57 { return None }
+    acc = acc * 10 + (b - 48)
+    if acc > 10000 { return None }
+    i = i + 1
+  }
+  Some(acc)
+}
+
+// Test-only: overrides the 3 backoff waits in `AGY_CATALOG_RETRY_MS` (`STILLFAIL_TEST_AGY_RETRY_MS=1,1,1`) so live
+// E2E tests exercise all 4 attempts without sleeping 7 s of wall clock. Length stays fixed at 3; invalid input falls
+// back to production `AGY_CATALOG_RETRY_MS`.
+fn agy_catalog_retry_ms(said : Option[String]) -> Array[Int] {
+  match said {
+    Some(raw) => {
+      let trimmed = raw.trim()
+      if trimmed == "" { return AGY_CATALOG_RETRY_MS }
+      let parts = trimmed.split(",")
+      if parts.length() != AGY_CATALOG_RETRY_MS.length() { return AGY_CATALOG_RETRY_MS }
+      let out : Array[Int] = []
+      for p in parts {
+        match parse_retry_ms_token(p) {
+          Some(n) => out.push(n)
+          None => return AGY_CATALOG_RETRY_MS
+        }
+      }
+      out
+    }
+    None => AGY_CATALOG_RETRY_MS
+  }
+}
+
+enum WarmSessionResult {
+  Done(Result[Unit,String])
+  RetryOpen(String,WarmTurn)
+}
+
+fn agy_wait_retry(w : World, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, ms : Int) -> Bool {
+  if host_runtime::cancelled(stop) || host_runtime::cancelled(leave) { return false }
+  if ms <= 0 { return true }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  match opened {
+    Ok(r) => {
+      let leave_fd = host_runtime::subscribe(leave)
+      if leave_fd < 0 || !r.add(w, leave_fd, 1, net::EV_READ) {
+        if leave_fd >= 0 { host_runtime::unsubscribe(w, leave, leave_fd) }
+        r.close(w)
+        return false
+      }
+      let _ = r.wait(w, ms)
+      r.remove(w, leave_fd)
+      host_runtime::unsubscribe(w, leave, leave_fd)
+      r.close(w)
+      !host_runtime::cancelled(stop) && !host_runtime::cancelled(leave)
+    }
+    Err(_) => false
+  }
+}
+
+// Pure retry loop for fresh Antigravity CLI opens (cold or pre-warmed): carries the active `WarmTurn` out of
+// `RetryOpen` so a pre-warmed `warm_only` turn never drops the real turn received from `box`, allocates a fresh
+// `STILLFAIL_AGY_STATE_DIR` and `--log-file` per retry attempt, and cleans up the previous attempt's state dir
+// after the process has been reaped. A first opening that offered no models asks `probe_no_catalog` (agy.ts
+// `AgyDriver.begin`): a login it says was refused ends the opening with its words at once, never retried as the
+// network's failure.
+fn run_agy_spawn_retries(
+  spec : station_drivers::DriverLaunchSpec,
+  data : String,
+  key : String,
+  first : WarmTurn,
+  is_stopped : () -> Bool,
+  is_leaving : () -> Bool,
+  next_id : () -> String,
+  wait_retry : (Int) -> Bool,
+  on_retry : (Int, String, Int, station_drivers::DriverLaunchSpec, Bool) -> Unit,
+  run_attempt : (Int, WarmTurn, station_drivers::DriverLaunchSpec, Bool) -> (WarmSessionResult, Bool),
+  probe_no_catalog : () -> Option[String],
+  sep~ : String = "",
+  retry_ms~ : Array[Int] = AGY_CATALOG_RETRY_MS,
+) -> (Result[Unit,String], Bool, WarmTurn) {
+  let max_attempts = if spec.runtime is Agy { retry_ms.length() + 1 } else { 1 }
+  let mut attempt = 0
+  let mut active_turn = first
+  let mut final_res : (Result[Unit,String], Bool, WarmTurn) = (Err("agent stopped"), true, active_turn)
+  while attempt < max_attempts {
+    let can_retry = spec.runtime is Agy && attempt < retry_ms.length()
+    let attempt_spec = agy_spec_for_attempt(spec,data,key,attempt,next_id,sep=sep)
+    let (r, ex) = run_attempt(attempt,active_turn,attempt_spec,can_retry)
+    match r {
+      RetryOpen(e, retry_turn) => {
+        let refused = if spec.runtime is Agy && attempt == 0 && e == AGY_NO_CATALOG_ERR && !is_stopped() && !is_leaving() { probe_no_catalog() } else { None }
+        match refused {
+          Some(said) => {
+            final_res = (Err(said), ex, retry_turn)
+            break
+          }
+          None => ()
+        }
+        if is_stopped() || is_leaving() {
+          final_res = (Err(warm_unstarted_stop_reason(is_leaving())), ex, retry_turn)
+          break
+        }
+        if can_retry && agy_retryable_open_error(e) {
+          active_turn = retry_turn
+          let wait_ms = retry_ms[attempt]
+          on_retry(attempt,e,wait_ms,attempt_spec,ex)
+          if !wait_retry(wait_ms) || is_stopped() || is_leaving() {
+            final_res = (Err(warm_unstarted_stop_reason(is_leaving())), ex, active_turn)
+            break
+          }
+          attempt = attempt + 1
+        } else {
+          final_res = (Err(e), ex, retry_turn)
+          break
+        }
+      }
+      Done(done) => {
+        final_res = (done, ex, active_turn)
+        break
+      }
+    }
+  }
+  final_res
+}
+
+fn warm_spawn_params(binary : String, runners : String, id : String, spec : station_drivers::DriverLaunchSpec) -> (Array[String], proc::SpawnOptions) {
+  let argv = [binary,"--dir",runners,"--id",id,"--cwd",spec.cwd,"--",spec.program]
+  for arg in spec.args { argv.push(arg) }
+  let env : Map[String,String] = Map::new()
+  for pair in spec.env { let (k,v)=pair; env.set(k,v) }
+  let options = proc::SpawnOptions::{..proc::spawn_options(),cwd:spec.cwd,env_set:env,clear_env:true}
+  (argv, options)
+}
+
+fn warm_unstarted_stop_reason(leaving : Bool) -> String {
+  if leaving { "station stopped" } else { "agent stopped" }
+}
+
+fn warm_queued_drain_reason(leaving : Bool) -> String {
+  if leaving { "station stopped" } else { "runner closed" }
+}
+
+fn warm_attach_cancel_error(raw : String, leaving : Bool) -> String {
+  if leaving && raw == "agent stopped" { "station stopped" } else { raw }
+}
+
+fn warm_session_run(
+  stop : host_runtime::CancelToken,
+  leave : host_runtime::CancelToken,
+  first : WarmTurn,
+  agent : WarmAgent,
+  told : Channel[String],
+  wait_next : () -> Bool,
+  recv_next : () -> Option[WarmTurn],
+  stop_box : () -> Unit,
+  release_inbox : (host_runtime::Mailbox[String]) -> Unit,
+  leave_link : () -> Unit,
+  close_link : () -> Bool,
+  retry_open~ : Bool = false,
+) -> (WarmSessionResult, Bool, Bool) {
+  let mut unstarted : Option[WarmTurn] = Some(first)
+  let mut first_turn = true
   while !host_runtime::cancelled(stop) {
-    let t = current
+    let t = match unstarted {
+      Some(req) => {
+        unstarted = None
+        req
+      }
+      None => break
+    }
     if t.warm_only {
       // (no turn's: nothing steers it, and its mailbox's wake is let go here, as no turn's end lets it go)
       t.input.inbox.stop()
-      t.input.inbox.release(w)
-      if wait.wait(w,-1).is_err() || host_runtime::cancelled(stop) { break }
-      match box.receive() { Some(req) => { current = req; continue }; None => break }
+      release_inbox(t.input.inbox)
+      if !wait_next() || host_runtime::cancelled(stop) { break }
+      match recv_next() { Some(req) => { unstarted = Some(req); continue }; None => break }
     }
-    let result = (agent.turn)(t)
+    let fail_kind : Array[TurnFailKind] = [TurnFailKind::Other]
+    let result = (agent.turn)(t, fail_kind)
+    match result {
+      Err(e) if retry_open && first_turn && agy_retryable_open_error(e) && !(agent.leavable)() && !host_runtime::cancelled(stop) && !host_runtime::cancelled(leave) => {
+        let _ = (agent.close)(false)
+        let exited = close_link()
+        return (WarmSessionResult::RetryOpen(e, t), false, exited)
+      }
+      _ => ()
+    }
+    first_turn = false
     t.input.inbox.stop()
     match result { Err(_) => host_runtime::cancel(stop); Ok(_) => () }
     // (a turn cut as the station stops while it opened its process, its prompt not written: ended as a turn the station's
     // stop ends, its message given again by the next process; its process ended with it)
-    let error = match result { Err(_) if host_runtime::cancelled(leave) && !(agent.leavable)() => Some("station stopped"); Err(e) => Some(e); Ok(_) => None }
-    let posted = t.input.report(Request::Ended(t.input.key,t.input.turn,error))
+    let (error, kind) = match result {
+      Err(_) if host_runtime::cancelled(leave) && !(agent.leavable)() => (Some("station stopped"), TurnFailKind::Other)
+      Err(e) => (Some(e), fail_kind[0])
+      Ok(_) => (None, TurnFailKind::Other)
+    }
+    let posted = t.input.report(Request::Ended(t.input.key,t.input.turn,error,kind))
     if !posted || error.is_some() { break }
-    if wait.wait(w,-1).is_err() || host_runtime::cancelled(stop) { break }
-    match box.receive() { Some(req) => current=req; None => break }
+    if !wait_next() || host_runtime::cancelled(stop) { break }
+    match recv_next() { Some(req) => unstarted = Some(req); None => break }
   }
-  wait.close(w)
-  let left = host_runtime::cancelled(leave) && (agent.leavable)()
+  stop_box()
+  // If `stop` tripped before `first` or any turn queued in `box` began, always report `Request::Ended` so the
+  // session never stays stuck at `running=1` with an open turn row, and never leave the runner alive when an
+  // unstarted turn was aborted on handover (else a successor adopting the left runner would follow that open
+  // turn with an empty prompt on an idle process that never received it).
+  let mut had_unstarted_turn = false
+  let finish_unstarted = fn(t : WarmTurn) -> Unit {
+    t.input.inbox.stop()
+    if t.warm_only {
+      release_inbox(t.input.inbox)
+    } else {
+      had_unstarted_turn = true
+      let why = warm_unstarted_stop_reason(host_runtime::cancelled(leave))
+      let _ = t.input.report(Request::Ended(t.input.key, t.input.turn, Some(why), TurnFailKind::Other))
+    }
+  }
+  match unstarted {
+    Some(t) => finish_unstarted(t)
+    None => ()
+  }
+  while true {
+    match recv_next() {
+      Some(t) => finish_unstarted(t)
+      None => break
+    }
+  }
+  let left = host_runtime::cancelled(leave) && (agent.leavable)() && !had_unstarted_turn
   let said = (agent.close)(left)
   if left { let _ = told.send(said) }
-  let exited = if left { link.leave(w); false } else { link.close(w) }
-  (Ok(()), exited)
+  let exited = if left { leave_link(); false } else { close_link() }
+  (WarmSessionResult::Done(Ok(())), left, exited)
+}
+
+fn warm_session(w : World, link : RunnerSocket, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, box : host_runtime::Mailbox[WarmTurn], first : WarmTurn, agent : WarmAgent, told : Channel[String], retry_open~ : Bool = false) -> (WarmSessionResult, Bool, Bool) {
+  let reactor : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  let wait = match reactor { Ok(r) => r; Err(err) => { let _ = (agent.close)(false); let exited = link.close(w); return (WarmSessionResult::Done(Err(err)), false, exited) } }
+  if !wait.add(w,box.fd,1,net::EV_READ) { wait.close(w); let _ = (agent.close)(false); let exited = link.close(w); return (WarmSessionResult::Done(Err("cannot register warm runner")), false, exited) }
+  let res = warm_session_run(
+    stop,
+    leave,
+    first,
+    agent,
+    told,
+    fn() -> Bool { wait.wait(w, -1).is_ok() },
+    fn() -> Option[WarmTurn] { box.receive() },
+    fn() -> Unit { box.stop() },
+    fn(inbox : host_runtime::Mailbox[String]) -> Unit { inbox.release(w) },
+    fn() -> Unit { link.leave(w) },
+    fn() -> Bool { link.close(w) },
+    retry_open=retry_open,
+  )
+  wait.close(w)
+  res
 }
 
 // Runner `id` of `key`'s session left running, kept until `due` unless its session goes on first (`trim_left_runners`),
@@ -141,7 +398,7 @@ fn handle_warm_closed(owner : TurnOwner, key : String, stamp : String, retry_lef
   match owner.warm.get(key) {
     Some(r) if r.stamp == stamp => {
       let _ = owner.warm.remove(key)
-      if retry_left { owner.leave_runner(r.id, key, clock_monotonic_us() / 1000L) }
+      finish_warm_closed(owner, r.id, key, retry_left)
     }
     _ => ()
   }
@@ -153,7 +410,7 @@ fn end_left_of(owner : TurnOwner, key : String) -> Unit {
   let ids : Array[String] = []
   for id in owner.left.keys() { if owner.left[id].key == key { ids.push(id) } }
   let runners = station_drivers::runners_dir(owner.data,"/")
-  let now = clock_monotonic_us() / 1000L
+  let now = owner.mono_ms()
   for id in ids {
     if end_left_runner_hard(runners,id).is_ok() { let _ = owner.left.remove(id) } else { owner.keep_left(id,now) }
   }
@@ -164,7 +421,7 @@ fn detach_warm_for_retry(owner : TurnOwner, key : String) -> Unit {
     Some(r) => {
       host_runtime::cancel(r.stop)
       let _ = owner.warm.remove(key)
-      owner.leave_runner(r.id, key, clock_monotonic_us() / 1000L)
+      owner.leave_runner(r.id, key, owner.mono_ms())
     }
     None => ()
   }
@@ -183,6 +440,7 @@ fn read_runners_dir_strict(runners : String) -> Result[Array[String], String] {
 
 enum SpawnedOutcome {
   AttachedLink(Bool)
+  LeftLink
   NaturalEof
   ForcedKill
 }
@@ -191,6 +449,8 @@ fn finalize_spawned_exit(outcome : SpawnedOutcome, child_waited : Bool, runners 
   match outcome {
     // Never overwrite real daemon exit confirmation with launcher `child_wait` status.
     AttachedLink(link_exited) => link_exited
+    // Warm runner intentionally left alive for the successor station on handover.
+    LeftLink => false
     // Handshaking parent exited naturally before emitting `ready`: confirm child waited and no residual `.json`.
     NaturalEof => child_waited && end_left_runner_hard(runners, id).is_ok()
     // Forced-killed a stuck non-ready parent: fail closed (`false`) so `owner.left` + disk scan catch any delayed `.json`.
@@ -202,36 +462,35 @@ fn finalize_spawned_exit(outcome : SpawnedOutcome, child_waited : Bool, runners 
 }
 
 // A new runner for the session's agent, its turns run on it.
-fn spawned(w : World, runners : String, id : String, argv : Array[String], options : proc::SpawnOptions, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, box : host_runtime::Mailbox[WarmTurn], first : WarmTurn, told : Channel[String], agent_of : (RunnerSocket) -> Result[WarmAgent,String]) -> (Result[Unit,String], Bool) {
-  let child = match proc::child_spawn(w,move argv,move options) { Ok(c) => c; Err(e) => return (Err(e), true) }
+fn spawned(w : World, runners : String, id : String, argv : Array[String], options : proc::SpawnOptions, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, box : host_runtime::Mailbox[WarmTurn], first : WarmTurn, told : Channel[String], agent_of : (RunnerSocket) -> Result[WarmAgent,String], retry_open~ : Bool = false) -> (WarmSessionResult, Bool) {
+  let child = match proc::child_spawn(w,move argv,move options) { Ok(c) => c; Err(e) => return (WarmSessionResult::Done(Err(e)), true) }
   let (ran, outcome) = match runner_attach_ex(w,child,stop) {
     Attached(link) => match agent_of(link) {
       Ok(agent) => {
-        let (r, ex) = warm_session(w,link,stop,leave,box,first,agent,told)
-        (r, SpawnedOutcome::AttachedLink(ex))
+        let (r, left, ex) = warm_session(w,link,stop,leave,box,first,agent,told,retry_open=retry_open)
+        (r, if left { SpawnedOutcome::LeftLink } else { SpawnedOutcome::AttachedLink(ex) })
       }
-      Err(e) => { let ex = link.close(w); (Err(e), SpawnedOutcome::AttachedLink(ex)) }
+      Err(e) => {
+        let ex = link.close(w)
+        (WarmSessionResult::Done(Err(warm_attach_cancel_error(e, host_runtime::cancelled(leave)))), SpawnedOutcome::AttachedLink(ex))
+      }
     }
     CancelledAttached(link) => {
       // Cancel drain received `ready`: immediately close the real daemon and use its exit confirmation!
       let ex = link.close(w)
-      (Err("agent stopped"), SpawnedOutcome::AttachedLink(ex))
+      (WarmSessionResult::Done(Err(warm_unstarted_stop_reason(host_runtime::cancelled(leave)))), SpawnedOutcome::AttachedLink(ex))
     }
-    NaturalEof(e) => (Err(e), SpawnedOutcome::NaturalEof)
-    TimedOut(e) => (Err(e), SpawnedOutcome::ForcedKill)
+    NaturalEof(e) => (WarmSessionResult::Done(Err(e)), SpawnedOutcome::NaturalEof)
+    TimedOut(e) => (WarmSessionResult::Done(Err(warm_attach_cancel_error(e, host_runtime::cancelled(leave)))), SpawnedOutcome::ForcedKill)
   }
   // (left running as the station stops, for the next process: neither ended nor waited for)
   let mut child_waited = false
-  if !host_runtime::cancelled(leave) || ran.is_err() {
+  if !(outcome is LeftLink) {
     let _ = proc::child_kill_tree(w,child)
     child_waited = proc::child_wait(w,child).is_ok()
   }
   proc::child_close(w,child)
-  let exited = if host_runtime::cancelled(leave) && ran.is_ok() {
-    false
-  } else {
-    finalize_spawned_exit(outcome, child_waited, runners, id)
-  }
+  let exited = finalize_spawned_exit(outcome, child_waited, runners, id)
   (ran, exited)
 }
 
@@ -291,16 +550,91 @@ fn end_foreign_runners(runners : String) -> Array[String] {
   kept
 }
 
+let RUNNER_TAKEUP_DIRTY_LIMIT : Int = 64
+let RUNNER_TAKEUP_KEY_LIMIT : Int = 8192
+let RUNNER_TAKEUP_NAMES_SQL : String = "SELECT session FROM sandbox_name_rows INDEXED BY sandbox_name_lookup WHERE name = ?1"
+let RUNNER_TAKEUP_DIRTY_SQL : String = "SELECT session FROM sandbox_name_dirty ORDER BY session LIMIT ?1"
+let RUNNER_TAKEUP_SESSIONS_SQL : String = "WITH keys AS (SELECT value AS key FROM json_each(?1) UNION SELECT key FROM sessions INDEXED BY sessions_running WHERE running = 1 AND runtime = 'codex') SELECT s.* FROM keys k CROSS JOIN sessions s ON s.key = k.key ORDER BY s.last_active_at DESC, s.rowid ASC"
+
+fn runner_key_part_of(id : String) -> Option[String] {
+  for k in station_drivers::runtime_kinds() {
+    let prefix = station_drivers::runtime_kind_to_str(k) + "-"
+    if id.starts_with(prefix) && id.length() > prefix.length() {
+      return Some(id.slice(prefix.length(), id.length()))
+    }
+  }
+  None
+}
+
+// 1:1 port of `station/src/store/sandbox-index.ts` `runnerTakeUpSessions`:
+// Single read-snapshot lookup over `sandbox_name_rows` + bounded `sandbox_name_dirty` (<= 64) + running Codex sessions,
+// preserving `ORDER BY s.last_active_at DESC, s.rowid ASC` (including 64-bit rowids) and colliding `key_part` names.
+// Returns `Ok(None)` when the index is absent, disabled, not yet phase 2, dirty > 64, keys > 8192, or any key has NUL.
+fn runner_takeup_sessions(db : sql_db::Db, parts : Array[String]) -> Result[Option[Array[Map[String, base_codec::Json]]], sql_db::SqlError] {
+  db.deferred_tx_err(fn(e : sql_db::SqlError) -> sql_db::SqlError { e }, fn() -> Result[Option[Array[Map[String, base_codec::Json]]], sql_db::SqlError] {
+    let keys : Array[String] = []
+    let seen : Map[String, Bool] = Map::new()
+    if parts.length() > 0 {
+      if !(db.has_schema("table", "sandbox_name_meta")?) { return Ok(None) }
+      let prepared = db.first(
+        "SELECT 1 FROM sandbox_name_meta WHERE id = 1 AND version = 1 AND enabled = 1 AND phase = 2",
+        [],
+      )?
+      if prepared.is_none() { return Ok(None) }
+      let dirty = db.all(RUNNER_TAKEUP_DIRTY_SQL, [base_codec::json_int(RUNNER_TAKEUP_DIRTY_LIMIT + 1)])?
+      if dirty.length() > RUNNER_TAKEUP_DIRTY_LIMIT { return Ok(None) }
+      let wanted : Map[String, Bool] = Map::new()
+      for p in parts { wanted.set(p, true) }
+      for p in wanted.keys() {
+        let rows = db.all(RUNNER_TAKEUP_NAMES_SQL, [base_codec::json_str(builders_legacy::sandbox_name(p))])?
+        for r in rows {
+          let sess = text_column(r, "session")
+          if sess != "" && builders_legacy::key_part(sess) == p && !seen.contains(sess) {
+            seen.set(sess, true)
+            keys.push(sess)
+          }
+        }
+      }
+      for r in dirty {
+        let sess = text_column(r, "session")
+        if sess != "" && wanted.contains(builders_legacy::key_part(sess)) && !seen.contains(sess) {
+          seen.set(sess, true)
+          keys.push(sess)
+        }
+      }
+    }
+    if keys.length() > RUNNER_TAKEUP_KEY_LIMIT { return Ok(None) }
+    let key_json : Array[base_codec::Json] = []
+    for k in keys {
+      if k.contains("\u{0000}") { return Ok(None) }
+      key_json.push(base_codec::json_str(k))
+    }
+    let rows = db.all(RUNNER_TAKEUP_SESSIONS_SQL, [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(key_json)))])?
+    Ok(Some(rows))
+  })
+}
+
 // `agents`: what the handover said of each session's process (Node's agent snapshot), by session.
-fn take_up_left_from(db : sql_db::Db, owner : TurnOwner, keep : Int64, now : Int64, agents~ : Map[String,String] = Map::new()) -> Unit {
+// Fails closed on unreadable or non-directory runners path (e.g. ENOTDIR) rather than silently skipping take-up.
+fn take_up_left_from(db : sql_db::Db, owner : TurnOwner, keep : Int64, now : Int64, agents~ : Map[String,String] = Map::new()) -> Result[Unit, String] {
   let runners = station_drivers::runners_dir(owner.data,"/")
   for id in end_foreign_runners(runners) { owner.keep_left(id,now) }
-  let left = match left_runners_sys(runners) { Ok(v) => v; Err(_) => return }
-  if left.length() == 0 { return }
+  let left = left_runners_sys(runners)?
+  if left.length() == 0 { return Ok(()) }
+  let parts : Array[String] = []
+  for id in left {
+    match runner_key_part_of(id) { Some(p) => parts.push(p); None => () }
+  }
   let held : Map[String,String] = Map::new()
-  match db.all("SELECT key,runtime FROM sessions WHERE runtime IN ('claude','agy','dsh') AND archived_at IS NULL",[]) {
+  let rows_res = match runner_takeup_sessions(db, parts) {
+    Ok(Some(rows)) => Ok(rows)
+    Ok(None) => db.all("SELECT key,runtime,archived_at FROM sessions WHERE runtime IN ('claude','agy','dsh','devin','grok') AND archived_at IS NULL",[])
+    Err(e) => Err(e)
+  }
+  match rows_res {
     Ok(rows) => {
       for r in rows {
+        if !matches_null(sql_db::row_val(r, "archived_at")) { continue }
         let key = text_column(r,"key")
         match warm_runner_id(text_column(r,"runtime"),key) { Some(id) => held.set(id,key); None => () }
       }
@@ -317,12 +651,13 @@ fn take_up_left_from(db : sql_db::Db, owner : TurnOwner, keep : Int64, now : Int
       owner.keep_left(id, now)
     }
   }
+  Ok(())
 }
 
 // The runners left running as the process before stopped: a session's kept for it as an idle one is kept, one whose
 // session is gone (archived, deleted, moved away) ended at once.
-fn take_up_left(_w : World, db : sql_db::Db, owner : TurnOwner, keep : Int64, agents : Map[String,String]) -> Unit {
-  take_up_left_from(db,owner,keep,clock_monotonic_us()/1000L,agents=agents)
+fn take_up_left(_w : World, db : sql_db::Db, owner : TurnOwner, keep : Int64, agents : Map[String,String]) -> Result[Unit, String] {
+  take_up_left_from(db,owner,keep,owner.mono_ms(),agents=agents)
 }
 
 // A runner left by the process before that nothing took up: ended with its agent.
@@ -418,21 +753,26 @@ fn resolve_left_runner_from[T](owner : TurnOwner, runners : String, id : String,
 // CLI's model and thinking level are set in its running process (agy.ts `retune`): not its own.
 // The station's variables for its agents (config.json `agentEnv`, `agent_env`) are part of it: a process started with
 // others is not taken up here or after a hand-over (hub.ts `everyChanged`).
-fn warm_signature(kind : station_drivers::RuntimeKind, row : Map[String,base_codec::Json], claude_artifacts~ : Bool = true, agent_env~ : Array[(String,String)] = [], git~ : String = "") -> String {
+fn warm_signature(kind : station_drivers::RuntimeKind, row : Map[String,base_codec::Json], claude_artifacts~ : Bool = true, agy_proxied~ : Bool = false, agent_env~ : Array[(String,String)] = [], git~ : String = "", no_local~ : Bool = false) -> String {
   let fields : Array[base_codec::Json] = []
-  let own = if kind is Agy { ["profile","runtime","speed","fast","cwd","token"] } else { ["profile","runtime","model","effort","speed","fast","cwd","token"] }
+  let own = if kind is Agy || kind is Devin || kind is Grok { ["profile","runtime","speed","fast","cwd","token"] } else { ["profile","runtime","model","effort","speed","fast","cwd","token"] }
   for k in own { fields.push(sql_db::row_val(row,k)) }
   if kind is Claude && !claude_artifacts { fields.push(base_codec::json_bool(false)) }
+  if kind is Agy && agy_proxied { fields.push(base_codec::json_bool(true)) }
   if agent_env.length() > 0 { fields.push(base_codec::json_str(crypto::sha256_hex(base_codec::json_stringify(env_json(agent_env)).to_bytes()))) }
   // (the member's Git commit identity it was given: one set or changed since is a process anew, hub.ts
   // `refreshMemberGitIdentity`)
   if git != "" { fields.push(base_codec::json_str(git)) }
+  // (one started with no shell or file tool, or with them: an external user's chat never takes up the other's process,
+  // plugin_external.pion)
+  if no_local { fields.push(base_codec::json_str("no-local-tools")) }
   base_codec::json_stringify(base_codec::json_arr(fields))
 }
 
-fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_codec::Json], binary : String, spec : station_drivers::DriverLaunchSpec, first : WarmTurn) -> Result[Unit,String] {
+fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_codec::Json], binary : String, spec : station_drivers::DriverLaunchSpec, fresh : Bool, first : WarmTurn) -> Result[Unit,String] {
   let key = first.input.key
   let claude_artifacts = station_drivers::env_get(spec.env,"CLAUDE_CODE_DISABLE_ARTIFACT") != Some("1")
+  let agy_proxied = (spec.runtime is Agy) && spec.bridge_script.is_some()
   let git = match station_drivers::env_get(spec.env,"STILLFAIL_GIT_MEMBER") {
     Some(member) => {
       let parts = [member]
@@ -441,11 +781,11 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
     }
     None => ""
   }
-  let signature = warm_signature(spec.runtime,row,claude_artifacts=claude_artifacts,agent_env=agent_env_of(disk_json(w,owner.data + "/config.json").unwrap_or(base_codec::json_null())),git=git)
+  let signature = warm_signature(spec.runtime,row,claude_artifacts=claude_artifacts,agy_proxied=agy_proxied,agent_env=agent_env_of(disk_json(w,owner.data + "/config.json").unwrap_or(base_codec::json_null())),git=git,no_local=spec.no_local_tools)
   let previous = owner.warm.get(key)
   match previous {
     Some(old) => {
-      if old.signature == signature && !host_runtime::cancelled(old.stop) && old.box.send(first) { old.idle_at = -1L; return Ok(()) }
+      if !fresh && old.signature == signature && !host_runtime::cancelled(old.stop) && !warm_runner_outlived(old, clock_now_ms(w)) && old.box.send(first) { old.idle_at = -1L; return Ok(()) }
       host_runtime::cancel(old.stop)
     }
     None => ()
@@ -453,27 +793,28 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
   let box : host_runtime::Mailbox[WarmTurn] = host_runtime::Mailbox::new(1)?
   let runners = station_drivers::runners_dir(owner.data,"/")
   let id = station_drivers::runner_id(spec.runtime,key)
-  let slot = WarmRunner::{id:id,stamp:first.input.turn,signature:signature,box:box,stop:host_runtime::CancelToken::new(),leave:host_runtime::CancelToken::new(),joined:Channel::new(1),told:Channel::new(1),idle_at:-1L}
+  let profile_id = text_column(row,"profile")
   // (what the process before said of its process, read before it is taken up)
   let said = match owner.left.get(id) { Some(l) if previous.is_none() => l.agent; _ => "" }
+  let slot_stop = host_runtime::CancelToken::new()
   let adopted = match resolve_left_runner_from(
     owner,
     runners,
     id,
-    clock_monotonic_us()/1000L,
+    owner.mono_ms(),
     previous.is_none(),
-    fn() -> Bool { runs_as(runners,id,spec,signature) && still_open(w,spec.runtime,first.input.profile_home,first.input.resume) },
-    fn(socket : String, pid : Int) -> Result[RunnerSocket,String] { runner_link(w,socket,pid,slot.stop) },
+    fn() -> Bool { !fresh && runs_as(runners,id,spec,signature) && still_open(w,spec.runtime,first.input.profile_home,first.input.resume) },
+    fn(socket : String, pid : Int) -> Result[RunnerSocket,String] { runner_link(w,socket,pid,slot_stop) },
   ) {
     Ok(v) => v
     Err(e) => { box.stop(); box.release(w); return Err(e) }
   }
+  let is_adopted = match adopted { Adopted(_) => true; SpawnFresh => false }
+  let lease = warm_runner_lease_for(w, owner.data, spec, profile_id, first.input.profile_home, is_adopted, said)
+  let slot = WarmRunner::{id:id,stamp:first.input.turn,signature:signature,box:box,stop:slot_stop,leave:host_runtime::CancelToken::new(),joined:Channel::new(1),told:Channel::new(1),idle_at:-1L,no_local_tools:spec.no_local_tools,lease:lease}
   owner.warm.set(key,slot)
-  let argv = [binary,"--dir",runners,"--id",id,"--cwd",spec.cwd,"--",spec.program]
-  for arg in spec.args { argv.push(arg) }
-  let env : Map[String,String] = Map::new()
-  for pair in spec.env { let (k,v)=pair; env.set(k,v) }
-  let options = proc::SpawnOptions::{..proc::spawn_options(),cwd:spec.cwd,env_set:env,clear_env:true}
+  owner.failover.tools.note_warm_process_opened(key, text_column(row, "runtime"), adopted is Adopted(_))
+  let data = owner.data
   let stop = slot.stop
   let leave = slot.leave
   let stamp = slot.stamp
@@ -486,38 +827,118 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
       Some(ch) => match ch.recv() { Some(true) => true; _ => false }
       None => true
     }
-    if !prev_ok {
+    if !prev_ok || host_runtime::cancelled(stop) {
+      let early_exited = match move adopted {
+        Adopted(link) => link.close(w)
+        SpawnFresh => prev_ok
+      }
       host_runtime::cancel(stop)
       box.stop()
-      let _ = first.input.report(Request::Ended(key,first.input.turn,Some("previous runner did not exit")))
-      match box.receive() { Some(left) => { let _ = left.input.report(Request::Ended(key,left.input.turn,Some("runner closed"))) }; None => () }
-      box.release(w)
-      let _ = joined.send(false)
-      let _ = first.input.report(Request::WarmClosed(key,stamp,true))
-      return
-    }
-    let (result, exited) = match move adopted {
-      Adopted(link) => {
-        let env = match left_agent_env(runners,id) { Some((_,e)) => e; None => [] }
-        match warm_agent(w,spec,id,link,first,stop,leave,true,said,env,true) {
-          Ok(agent) => warm_session(w,link,stop,leave,box,first,agent,told)
-          Err(e) => { let ex = link.close(w); (Err(e), ex) }
+      first.input.inbox.stop()
+      if first.warm_only {
+        first.input.inbox.release(w)
+      } else {
+        let why = if !prev_ok { "previous runner did not exit" } else if host_runtime::cancelled(leave) { "station stopped" } else { "agent stopped" }
+        let _ = first.input.report(Request::Ended(key,first.input.turn,Some(why),TurnFailKind::Other))
+      }
+      let drain_why = warm_queued_drain_reason(host_runtime::cancelled(leave))
+      while true {
+        match box.receive() {
+          Some(left) => {
+            left.input.inbox.stop()
+            if left.warm_only {
+              left.input.inbox.release(w)
+            } else {
+              let _ = left.input.report(Request::Ended(key,left.input.turn,Some(drain_why),TurnFailKind::Other))
+            }
+          }
+          None => break
         }
       }
-      SpawnFresh => spawned(w,runners,id,move argv,move options,stop,leave,box,first,told,fn(link : RunnerSocket) -> Result[WarmAgent,String] {
-        match write_who(runners,id,link.pid,spec,signature) { Err(e) => io_eprintln(w,e); Ok(_) => () }
-        warm_agent(w,spec,id,link,first,stop,leave,false,"",[],true)
-      })
+      box.release(w)
+      let retry_left = !early_exited && !host_runtime::cancelled(leave)
+      let _ = joined.send(early_exited)
+      let _ = first.input.report(Request::WarmClosed(key,stamp,retry_left))
+      return
+    }
+    // (whether the opening ended on its login's refusal, said as Node says its words: `agy_open_fail_kind`)
+    let refused : Array[Bool] = [false]
+    let (result, exited, active_turn) = match move adopted {
+      Adopted(link) => {
+        let env = match left_agent_env(runners,id) { Some((_,e)) => e; None => [] }
+        let r_proxied = if spec.runtime is Agy { agy_runner_transport(json_under(runners,id + ".json"), spec) } else { None }
+        match warm_agent(w,spec,id,link,first,stop,leave,true,said,env,true,runner_proxied=r_proxied,profile_id=profile_id) {
+          Ok(agent) => {
+            let (ws, _left, ex) = warm_session(w,link,stop,leave,box,first,agent,told)
+            match ws {
+              Done(r) => (r, ex, first)
+              RetryOpen(e, rt) => (Err(e), ex, rt)
+            }
+          }
+          Err(e) => { let ex = link.close(w); (Err(warm_attach_cancel_error(e, host_runtime::cancelled(leave))), ex, first) }
+        }
+      }
+      SpawnFresh => run_agy_spawn_retries(
+        spec,
+        data,
+        key,
+        first,
+        fn() -> Bool { host_runtime::cancelled(stop) },
+        fn() -> Bool { host_runtime::cancelled(leave) },
+        fn() -> String { new_id(w) },
+        fn(ms : Int) -> Bool { agy_wait_retry(w,stop,leave,ms) },
+        fn(_attempt : Int, e : String, wait_ms : Int, attempt_spec : station_drivers::DriverLaunchSpec, ex : Bool) -> Unit {
+          if ex { forget_who(runners,id) }
+          remove_agy_state_dir(data,key,station_drivers::env_get(attempt_spec.env,"STILLFAIL_AGY_STATE_DIR"))
+          io_eprintln(w,"agy: " + e + "; retrying after " + wait_ms.to_string() + " ms")
+        },
+        fn(_attempt : Int, turn : WarmTurn, attempt_spec : station_drivers::DriverLaunchSpec, can_retry : Bool) -> (WarmSessionResult, Bool) {
+          let (argv, options) = warm_spawn_params(prepare_runner_binary(w, binary), runners, id, attempt_spec)
+          spawned(w,runners,id,move argv,move options,stop,leave,box,turn,told,fn(link : RunnerSocket) -> Result[WarmAgent,String] {
+            match write_who(runners,id,link.pid,attempt_spec,signature) { Err(e) => io_eprintln(w,e); Ok(_) => () }
+            warm_agent(w,attempt_spec,id,link,turn,stop,leave,false,"",[],true,retry_open=can_retry,profile_id=profile_id)
+          },retry_open=can_retry)
+        },
+        fn() -> Option[String] {
+          let said = agy_subscription_no_catalog_probe(w,stop,data,profile_id,first.input.profile_home)
+          if said is Some(_) { refused[0] = true }
+          said
+        },
+        retry_ms=agy_catalog_retry_ms(env_get(w,"STILLFAIL_TEST_AGY_RETRY_MS")),
+      )
     }
     if exited { forget_who(runners,id) }
     host_runtime::cancel(stop)
     box.stop()
-    match result { Err(e) => { let _ = first.input.report(Request::Ended(key,first.input.turn,Some(e))) }; Ok(_) => () }
-    match box.receive() { Some(left) => { let _ = left.input.report(Request::Ended(key,left.input.turn,Some("runner closed"))) }; None => () }
+    match result {
+      Err(e) => {
+        active_turn.input.inbox.stop()
+        if active_turn.warm_only {
+          active_turn.input.inbox.release(w)
+        } else {
+          let _ = active_turn.input.report(Request::Ended(key,active_turn.input.turn,Some(e),if refused[0] { agy_open_fail_kind(e) } else { TurnFailKind::Other }))
+        }
+      }
+      Ok(_) => ()
+    }
+    let drain_why = warm_queued_drain_reason(host_runtime::cancelled(leave))
+    while true {
+      match box.receive() {
+        Some(left) => {
+          left.input.inbox.stop()
+          if left.warm_only {
+            left.input.inbox.release(w)
+          } else {
+            let _ = left.input.report(Request::Ended(key,left.input.turn,Some(drain_why),TurnFailKind::Other))
+          }
+        }
+        None => break
+      }
+    }
     box.release(w)
     let retry_left = !exited && !host_runtime::cancelled(leave)
     let _ = joined.send(exited)
-    let _ = first.input.report(Request::WarmClosed(key,stamp,retry_left))
+    let _ = active_turn.input.report(Request::WarmClosed(key,stamp,retry_left))
   })
   Ok(())
 }

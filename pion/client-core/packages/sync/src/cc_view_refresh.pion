@@ -1,0 +1,225 @@
+// Shared background refresh turns for the router-owned heavy views.
+
+import "base_codec"
+import "effect"
+import "protocol"
+
+let VIEW_COALESCE_MS : Int = 50
+let VIEW_IDLE_MS : Int = 60000
+
+struct ViewRefresh {
+  mut pending : Map[String, (Int64, Int64)]
+  mut order : Array[String]
+  mut wake : Option[effect::Fiber[Unit]]
+  idle_profiles : Map[String, effect::Fiber[Unit]]
+  reports : ViewFlushReports
+}
+
+struct ViewFlushSample {
+  elapsed : Int64
+  compute : Int64
+  diff : Int64
+  topics : Int
+  slowest : String
+  slowest_ms : Int64
+  shape : Int64
+  send : Int64
+  chats_rows : Int64
+  pick_make : Int64
+}
+
+struct ViewFlushReports {
+  mut sent_at : Option[Int64]
+  mut rounds : Int
+  mut elapsed : Int64
+  mut worst : Option[ViewFlushSample]
+}
+
+fn ClientCore::report_view_flush(self : ClientCore, report : ViewFlushSample) -> Unit {
+  if report.elapsed < 50L || self.client_reporting() == Some(false) { return }
+  let summary = self.view_refresh.reports
+  summary.rounds += 1
+  summary.elapsed += report.elapsed
+  let worst = match summary.worst {
+    Some(w) if w.elapsed >= report.elapsed => w
+    _ => report
+  }
+  summary.worst = Some(worst)
+  let now = self.rt.now()
+  match summary.sent_at {
+    Some(at) if now - at < 60000L => return
+    _ => ()
+  }
+  let attrs : Array[(String, base_codec::Json)] = [
+    ("stillfail.rounds", base_codec::json_int(summary.rounds)),
+    ("stillfail.rounds_ms", base_codec::json_int64(summary.elapsed)),
+    ("stillfail.held_ms", base_codec::json_int64(worst.elapsed)),
+    ("stillfail.topics", base_codec::json_int(worst.topics)),
+    ("stillfail.slowest", base_codec::json_str(worst.slowest)),
+    ("stillfail.slowest_ms", base_codec::json_int64(worst.slowest_ms)),
+    ("stillfail.ms.compute", base_codec::json_int64(worst.compute)),
+    ("stillfail.ms.diff", base_codec::json_int64(worst.diff)),
+    ("stillfail.ms.shape", base_codec::json_int64(worst.shape)),
+    ("stillfail.ms.emit", base_codec::json_int64(worst.send)),
+    ("stillfail.ms.chats.rows", base_codec::json_int64(worst.chats_rows)),
+  ]
+  if worst.pick_make > 0L {
+    attrs.push(("stillfail.ms.pick.make", base_codec::json_int64(worst.pick_make)))
+  }
+  self.client_span("core.flush", attrs)
+  summary.sent_at = Some(now)
+  summary.rounds = 0
+  summary.elapsed = 0L
+  summary.worst = None
+}
+
+/// A refresh reports chat rows separately from the remainder of its compute time.
+pub struct ChatListWork {
+  now : () -> Int64
+  started : Int64
+  mut compute : Int64
+  mut rows : Int64
+  mut topics : Int
+}
+
+pub fn ChatListWork::new(now : () -> Int64) -> ChatListWork {
+  ChatListWork::{ now, started: now(), compute: 0L, rows: 0L, topics: 0 }
+}
+
+pub fn ClientCore::start_chat_list_work(self : ClientCore) -> Option[ChatListWork] {
+  if self.client_reporting() == Some(false) { return None }
+  Some(ChatListWork::new(fn() -> Int64 { self.rt.now() }))
+}
+
+pub fn ClientCore::finish_chat_list_work(self : ClientCore, work : Option[ChatListWork]) -> Unit {
+  match work {
+    Some(w) if w.topics > 0 => self.report_view_flush(ViewFlushSample::{
+      elapsed: (w.now)() - w.started, compute: w.compute - w.rows, diff: 0L, topics: w.topics,
+      slowest: "chats", slowest_ms: w.compute, shape: 0L, send: 0L, chats_rows: w.rows, pick_make: 0L,
+    })
+    _ => ()
+  }
+}
+
+fn ViewRefresh::new() -> ViewRefresh {
+  ViewRefresh::{ pending: Map::new(), order: [], wake: None, idle_profiles: Map::new(), reports: ViewFlushReports::{ sent_at: None, rounds: 0, elapsed: 0L, worst: None } }
+}
+
+fn ViewRefresh::clear(self : ViewRefresh) -> Unit {
+  for ws in self.idle_profiles.keys() {
+    self.cancel_profiles_eviction(ws)
+  }
+  self.pending.clear()
+  self.order = []
+  let wake = self.wake
+  self.wake = None
+  match wake { Some(f) => f.interrupt(); None => () }
+}
+
+fn ViewRefresh::cancel_profiles_eviction(self : ViewRefresh, ws : String) -> Unit {
+  match self.idle_profiles.get(ws) {
+    Some(fiber) => {
+      self.idle_profiles.remove(ws)
+      fiber.interrupt()
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::profiles_overview_scope(self : ClientCore, topic : protocol::Topic) -> String {
+  protocol::topic_workspace(topic).unwrap_or(self.workspace)
+}
+
+fn ClientCore::profiles_overview_hidden(self : ClientCore, topic : protocol::Topic) -> Unit {
+  let ws = self.profiles_overview_scope(topic)
+  for shown in self.all_active_topics() {
+    if shown.name == "profilesOverview" && self.profiles_overview_scope(shown) == ws { return }
+  }
+  let refresh = self.view_refresh
+  if refresh.idle_profiles.contains(ws) { return }
+  let fiber = self.rt.fork_quiet_named("profiles overview eviction", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: retire the memo 60 seconds after its last viewer leaves.
+    effect::sleep_later_k(VIEW_IDLE_MS, true, fn(ex : effect::Exit[Unit]) -> Unit {
+      if ex is effect::Exit::Succeeded(_) {
+        refresh.idle_profiles.remove(ws)
+        self.profiles_overview.forget_scope(ws)
+        self.profiles_overview_rows_memo.remove(ws)
+      }
+      done(ex)
+    })
+  })
+  refresh.idle_profiles.set(ws, fiber)
+}
+
+/// Stage a background change only if a displayed, router-owned projection observes it. Opening messages still
+/// evaluate on the caller's turn; a pending refresh updates each displayed key once when the burst ends.
+pub fn ClientCore::queue_view_refresh(self : ClientCore, include : (protocol::Topic) -> Bool) -> Unit {
+  let queue = self.view_refresh
+  for sub in self.router.active_subs_snapshot() {
+    let t = sub.1
+    if protocol::evaluate_topic_policy(t).lazy_when_idle && include(t) && self.router.stage_refresh(sub.0) {
+      let key = protocol::topic_key(t)
+      if !queue.pending.contains(key) { queue.order.push(key) }
+      queue.pending.set(key, (self.auth.auth_gen_of(t).to_int64(), self.auth.vault_gen_of(t).to_int64()))
+    }
+  }
+  if queue.pending.length() == 0 || queue.wake.is_some() { return }
+  queue.wake = Some(self.rt.fork_quiet_named("heavy views", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: coalesce a burst of heavy view invalidations behind opening frames.
+    effect::sleep_k(VIEW_COALESCE_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => {
+          queue.wake = None
+          let pending = queue.pending
+          let order = queue.order
+          queue.pending = Map::new()
+          queue.order = []
+          let start = self.rt.now()
+          let before_pick_make = self.spent_part_ms("pick.make")
+          let timing = protocol::RefreshTiming::{ now: fn() -> Int64 { self.rt.now() }, compute: 0L, diff: 0L, topics: 0, slowest: "", slowest_ms: 0L }
+          let mut shape = 0L
+          let mut send = 0L
+          let outgoing : Map[String, Array[(protocol::Topic, protocol::CoreEvent)]] = Map::new()
+          for entry in self.router.refresh_topics_matching(fn(t : protocol::Topic) -> Bool {
+            let gens = (self.auth.auth_gen_of(t).to_int64(), self.auth.vault_gen_of(t).to_int64())
+            pending.get(protocol::topic_key(t)) == Some(gens)
+          }, timing=Some(timing)) {
+            let key = protocol::topic_key(entry.0)
+            let group = match outgoing.get(key) {
+              Some(entries) => entries
+              None => {
+                let entries : Array[(protocol::Topic, protocol::CoreEvent)] = []
+                outgoing.set(key, entries)
+                entries
+              }
+            }
+            group.push(entry)
+          }
+          for key in order {
+            match outgoing.get(key) {
+              Some(entries) => {
+                for entry in entries {
+                  let (topic, event) = entry
+                  let before_shape = self.rt.now()
+                  let (json, bytes) = self.encode_sub_event(topic, event)
+                  let before_send = self.rt.now()
+                  shape += before_send - before_shape
+                  self.emit_wire_out(json, bytes=bytes)
+                  send += self.rt.now() - before_send
+                }
+              }
+              None => ()
+            }
+          }
+          self.report_view_flush(ViewFlushSample::{
+            elapsed: self.rt.now() - start, compute: timing.compute, diff: timing.diff, topics: timing.topics,
+            slowest: timing.slowest, slowest_ms: timing.slowest_ms, shape, send, chats_rows: 0L,
+            pick_make: self.spent_part_ms("pick.make") - before_pick_make,
+          })
+        }
+        _ => ()
+      }
+      done(ex)
+    })
+  }))
+}

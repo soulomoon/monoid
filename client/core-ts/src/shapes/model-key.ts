@@ -4,8 +4,13 @@
 export const isDigits = (s: string): boolean => s.length > 0 && /^[0-9]+$/.test(s);
 const isAlpha = (s: string) => s.length > 0 && /^[A-Za-z]+$/.test(s);
 
+const KEY_CACHE_MOST = 2048;
+const keyCache = new Map<string, string>();
+
 /// What a model is, however it is spelled: lower case, without its provider's prefix, region, version stamp or date.
 export function key(id: string): string {
+  const cached = keyCache.get(id);
+  if (cached !== undefined) return cached;
   const lower = id.trim().toLowerCase();
   const at = lower.indexOf("[");
   const [base, context] = at >= 0 ? [lower.slice(0, at), lower.slice(at)] : [lower, ""];
@@ -33,7 +38,10 @@ export function key(id: string): string {
     const split = splitDevinFusion(m);
     if (split !== null) m = split.model;
   }
-  return m + context;
+  const out = m + context;
+  if (keyCache.size >= KEY_CACHE_MOST) keyCache.clear();
+  keyCache.set(id, out);
+  return out;
 }
 
 function stamp(s: string): boolean {

@@ -26,6 +26,8 @@
 // apps/desktop/src/main.ts), signed in, its prefs and chats as they were, its sealed keys taken as they are first asked
 // for (win_electron_sealed.h), as apple_engine.m and apple_core.mm have it on the Mac. MB_CORE_TRACE=1 says what the core says (its first 300 bytes) and the app's calls on stderr; MB_CORE_DEBUG=1
 // the core's debug lines; MBUI_SECURE_TEST=1 round-trips secure.* once as the core starts (SECURE_TEST … on stderr).
+// Every allocation here is checked: one that fails answers its call "out of memory" (OOM), or ends the core with that
+// fatal, never a NULL written through.
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -76,16 +78,22 @@ static int tracing(void) {
   return on;
 }
 
+#define OOM "out of memory"
+
+// (malloc'd; NULL when it cannot be)
 static WCHAR *wide(const char *s) {
   int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
   WCHAR *w = malloc((size_t)(n ? n : 1) * sizeof(WCHAR));
+  if (!w) return NULL;
   if (!MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n)) w[0] = 0;
   return w;
 }
 
+// (malloc'd; NULL when it cannot be)
 static char *utf8(const WCHAR *w) {
   int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
   char *s = malloc((size_t)(n ? n : 1));
+  if (!s) return NULL;
   if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL)) s[0] = 0;
   return s;
 }
@@ -176,12 +184,13 @@ static void put_utf8(char *out, size_t *o, unsigned cp) {
   else out[(*o)++] = (char)(0xf0 | (cp >> 18)), out[(*o)++] = (char)(0x80 | ((cp >> 12) & 63)), out[(*o)++] = (char)(0x80 | ((cp >> 6) & 63)), out[(*o)++] = (char)(0x80 | (cp & 63));
 }
 
-// The string at `p` (a JSON string), as UTF-8 (malloc'd); NULL when it is not one.
+// The string at `p` (a JSON string), as UTF-8 (malloc'd); NULL when it is not one, or when it cannot be allocated.
 static char *jstr(const char *p) {
   if (!p || *p != '"') return NULL;
   const char *e = skip_string(p);
   if (!e) return NULL;
   char *out = malloc((size_t)(e - p) * 2 + 1);
+  if (!out) return NULL;
   size_t o = 0;
   for (p++; p < e - 1; p++) {
     if (*p != '\\') {
@@ -244,11 +253,37 @@ static WCHAR *desktop_app_data(void) {
 
 // ── secure.* ──
 
+static SRWLOCK secure_dir_lock = SRWLOCK_INIT;
+
+static WCHAR *secure_dir_dup(void) {
+  AcquireSRWLockShared(&secure_dir_lock);
+  WCHAR *copy = W.secure_dir ? _wcsdup(W.secure_dir) : NULL;
+  ReleaseSRWLockShared(&secure_dir_lock);
+  return copy;
+}
+
+static WCHAR *secure_tombstone_path(const WCHAR *path) {
+  if (!path) return NULL;
+  size_t n = wcslen(path);
+  WCHAR *t = malloc((n + 9) * sizeof(WCHAR));
+  if (!t) return NULL;
+  swprintf(t, n + 9, L"%ls.deleted", path);
+  return t;
+}
+
 // <data>\secure\<the key's UTF-8 in hex>, `.user` after a `user` one's
+// (NULL when it cannot be allocated)
 static WCHAR *secure_path(const char *key, int user) {
-  size_t n = wcslen(W.secure_dir), k = strlen(key);
+  WCHAR *dir = secure_dir_dup();
+  if (!dir) return NULL;
+  size_t n = wcslen(dir), k = strlen(key);
   WCHAR *p = malloc((n + 7 + 2 * k) * sizeof(WCHAR));
-  memcpy(p, W.secure_dir, n * sizeof(WCHAR));
+  if (!p) {
+    free(dir);
+    return NULL;
+  }
+  memcpy(p, dir, n * sizeof(WCHAR));
+  free(dir);
   p[n] = L'\\';
   for (size_t i = 0; i < k; i++) swprintf(p + n + 1 + 2 * i, 3, L"%02x", (unsigned char)key[i]);
   wcscpy_s(p + n + 1 + 2 * k, 6, user ? L".user" : L"");
@@ -265,6 +300,10 @@ static DATA_BLOB entropy(void) {
 // 1 and the bytes, 0 none, -1 failed (why in `why`).
 static int secure_get(const char *key, int user, uint8_t **out, size_t *len, char *why, size_t wl) {
   WCHAR *path = secure_path(key, user);
+  if (!path) {
+    snprintf(why, wl, "secure.get: " OOM);
+    return -1;
+  }
   HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
   free(path);
   if (f == INVALID_HANDLE_VALUE) {
@@ -274,8 +313,17 @@ static int secure_get(const char *key, int user, uint8_t **out, size_t *len, cha
     return -1;
   }
   LARGE_INTEGER size;
-  GetFileSizeEx(f, &size);
+  if (!GetFileSizeEx(f, &size) || size.QuadPart < 0 || size.QuadPart >= MAXDWORD) {
+    snprintf(why, wl, "secure.get: not read (%lu)", GetLastError());
+    CloseHandle(f);
+    return -1;
+  }
   BYTE *sealed = malloc((size_t)size.QuadPart + 1);
+  if (!sealed) {
+    CloseHandle(f);
+    snprintf(why, wl, "secure.get: " OOM);
+    return -1;
+  }
   DWORD got = 0;
   BOOL ok = ReadFile(f, sealed, (DWORD)size.QuadPart, &got, NULL);
   CloseHandle(f);
@@ -287,6 +335,12 @@ static int secure_get(const char *key, int user, uint8_t **out, size_t *len, cha
   }
   free(sealed);
   *out = malloc(plain.cbData ? plain.cbData : 1);
+  if (!*out) {
+    SecureZeroMemory(plain.pbData, plain.cbData);
+    LocalFree(plain.pbData);
+    snprintf(why, wl, "secure.get: " OOM);
+    return -1;
+  }
   memcpy(*out, plain.pbData, plain.cbData);
   *len = plain.cbData;
   SecureZeroMemory(plain.pbData, plain.cbData);
@@ -295,15 +349,25 @@ static int secure_get(const char *key, int user, uint8_t **out, size_t *len, cha
 }
 
 static int secure_set(const char *key, int user, const uint8_t *bytes, size_t blen, char *why, size_t wl) {
-  SHCreateDirectoryExW(NULL, W.secure_dir, NULL);
+  WCHAR *dir = secure_dir_dup();
+  if (dir) {
+    SHCreateDirectoryExW(NULL, dir, NULL);
+    free(dir);
+  }
   DATA_BLOB in = {(DWORD)blen, (BYTE *)bytes}, sealed = {0}, e = entropy();
   if (!CryptProtectData(&in, L"still.fail mbui core", &e, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &sealed)) {
     snprintf(why, wl, "secure.set: not sealed (%lu)", GetLastError());
     return 0;
   }
   WCHAR *path = secure_path(key, user);
+  WCHAR *tmp = path ? malloc((wcslen(path) + 5) * sizeof(WCHAR)) : NULL;
+  if (!tmp) {
+    snprintf(why, wl, "secure.set: " OOM);
+    LocalFree(sealed.pbData);
+    free(path);
+    return 0;
+  }
   size_t n = wcslen(path);
-  WCHAR *tmp = malloc((n + 5) * sizeof(WCHAR));
   swprintf(tmp, n + 5, L"%ls.new", path);
   HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   DWORD put = 0;
@@ -311,7 +375,12 @@ static int secure_set(const char *key, int user, const uint8_t *bytes, size_t bl
   if (f != INVALID_HANDLE_VALUE) ok = FlushFileBuffers(f) && ok, CloseHandle(f);
   // whole or not at all
   ok = ok && MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-  if (!ok) snprintf(why, wl, "secure.set: not written (%lu)", GetLastError()), DeleteFileW(tmp);
+  if (ok) {
+    WCHAR *tomb = secure_tombstone_path(path);
+    if (tomb) DeleteFileW(tomb), free(tomb);
+  } else {
+    snprintf(why, wl, "secure.set: not written (%lu)", GetLastError()), DeleteFileW(tmp);
+  }
   LocalFree(sealed.pbData);
   free(tmp);
   free(path);
@@ -319,16 +388,35 @@ static int secure_set(const char *key, int user, const uint8_t *bytes, size_t bl
 }
 
 // Both values under `key`, whichever there is. Missing files are idempotent; real deletion failures propagate.
+// Writes a `.deleted` tombstone so legacy Electron migration in `secure_read` never resurrects deleted credentials.
 static int secure_delete(const char *key, char *why, size_t wl) {
   int ok = 1;
+  WCHAR *dir = secure_dir_dup();
+  if (dir) {
+    SHCreateDirectoryExW(NULL, dir, NULL);
+    free(dir);
+  }
   for (int user = 0; user < 2; user++) {
     WCHAR *path = secure_path(key, user);
+    if (!path) {
+      if (ok && why && wl) snprintf(why, wl, "secure.delete: " OOM);
+      ok = 0;
+      continue;
+    }
     if (!DeleteFileW(path)) {
       DWORD e = GetLastError();
       if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
         if (ok && why && wl) snprintf(why, wl, "secure.delete: error %lu", (unsigned long)e);
         ok = 0;
       }
+    }
+    WCHAR *tomb = secure_tombstone_path(path);
+    if (tomb) {
+      HANDLE tf = CreateFileW(tomb, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (tf != INVALID_HANDLE_VALUE) {
+        CloseHandle(tf);
+      }
+      free(tomb);
     }
     free(path);
   }
@@ -339,6 +427,14 @@ static int secure_delete(const char *key, char *why, size_t wl) {
 // again here: 1 and the bytes, 0 none, -1 failed (why in `why`).
 static int secure_read(const char *key, int user, uint8_t **out, size_t *len, char *why, size_t wl) {
   int got = secure_get(key, user, out, len, why, wl);
+  if (got == 0) {
+    WCHAR *path = secure_path(key, user);
+    WCHAR *tomb = secure_tombstone_path(path);
+    BOOL deleted = tomb != NULL && GetFileAttributesW(tomb) != INVALID_FILE_ATTRIBUTES;
+    free(tomb);
+    free(path);
+    if (deleted) return 0;
+  }
   WCHAR *desktop = got == 0 ? desktop_app_data() : NULL;
   if (desktop && electron_sealed_get(desktop, key, user, out, len)) {
     char set_why[200] = "";
@@ -432,6 +528,11 @@ static void secure_get_many(uint64_t id, char **keys, size_t n, int user, int as
   int *gots = n ? calloc(n, sizeof(int)) : NULL;
   int any = 0, failed = 0;
   size_t total = 0;
+  if (n && (!vals || !lens || !gots)) {
+    snprintf(why, sizeof why, "secure.getMany: " OOM);
+    failed = 1;
+    n = 0;  // (nothing read, nothing to free in vals)
+  }
   for (size_t i = 0; i < n; i++) {
     if (!keys[i] || !*keys[i]) {
       snprintf(why, sizeof why, "secure.getMany: bad key");
@@ -461,8 +562,14 @@ static void secure_get_many(uint64_t id, char **keys, size_t n, int user, int as
   } else {
     size_t jcap = 16 + n * 24;
     char *jbuf = malloc(jcap);
-    size_t jlen = (size_t)snprintf(jbuf, jcap, "{\"sizes\":[");
     uint8_t *all = total ? malloc(total) : NULL;
+    if (!jbuf || (total && !all)) {
+      answer(id, NULL, "secure.getMany: " OOM, NULL, 0);
+      free(jbuf);
+      free(all);
+      goto done;
+    }
+    size_t jlen = (size_t)snprintf(jbuf, jcap, "{\"sizes\":[");
     size_t at = 0;
     for (size_t i = 0; i < n; i++) {
       if (i > 0) jbuf[jlen++] = ',';
@@ -481,6 +588,7 @@ static void secure_get_many(uint64_t id, char **keys, size_t n, int user, int as
     free(jbuf);
     if (all) SecureZeroMemory(all, total), free(all);
   }
+done:
   for (size_t i = 0; i < n; i++) {
     if (vals && vals[i]) SecureZeroMemory(vals[i], lens[i]), free(vals[i]);
   }
@@ -575,12 +683,23 @@ static void person_queue_job(person_job *j) {
 
 static void person_queue(uint64_t id, int op, char *key, char *reason, const uint8_t *bytes, size_t blen) {
   person_job *j = calloc(1, sizeof *j);
+  if (!j) {
+    free(key);
+    free(reason);
+    answer(id, NULL, OOM, NULL, 0);
+    return;
+  }
   j->id = id;
   j->op = op;
   j->key = key;
   j->reason = reason;
   if (bytes && blen) {
     j->bytes = malloc(blen);
+    if (!j->bytes) {
+      person_free(j);
+      answer(id, NULL, OOM, NULL, 0);
+      return;
+    }
     memcpy(j->bytes, bytes, blen);
     j->blen = blen;
   }
@@ -603,6 +722,11 @@ static void core_secure(uint64_t id, const char *op, const char *json, const uin
     }
     if (user) {
       person_job *j = calloc(1, sizeof *j);
+      if (!j) {
+        free_strs(keys, nkeys);
+        answer(id, NULL, "secure.getMany: " OOM, NULL, 0);
+        return;
+      }
       j->id = id;
       j->op = PERSON_GET_MANY;
       j->keys = keys;
@@ -724,19 +848,29 @@ static void listen_took(void *ctx, const char *json, size_t len, const uint8_t *
     if (!l->waiting) l->waiting_tail = NULL;
     LeaveCriticalSection(&listen_lock);
     char *j = malloc(len + 1);
-    memcpy(j, json, len);
-    j[len] = 0;
-    static const uint8_t none = 0;
-    answer(w->id, j, NULL, blen ? body : &none, blen);
-    free(j);
+    if (j) {
+      memcpy(j, json, len);
+      j[len] = 0;
+      static const uint8_t none = 0;
+      answer(w->id, j, NULL, blen ? body : &none, blen);
+      free(j);
+    } else {
+      answer(w->id, NULL, "listen.next: " OOM, NULL, 0);
+    }
     free(w);
     return;
   }
+  // (one that cannot be kept is let go of: its client is never answered, as by a listener gone)
   request *r = calloc(1, sizeof *r);
-  r->json = malloc(len + 1);
+  if (r) r->json = malloc(len + 1), r->body = malloc(blen ? blen : 1);
+  if (!r || !r->json || !r->body) {
+    LeaveCriticalSection(&listen_lock);
+    if (r) free(r->json), free(r->body), free(r);
+    fprintf(stderr, "[core] listen: a request let go of: " OOM "\n");
+    return;
+  }
   memcpy(r->json, json, len);
   r->json[len] = 0;
-  r->body = malloc(blen ? blen : 1);
   if (blen) memcpy(r->body, body, blen);
   r->blen = blen;
   if (l->requests_tail) l->requests_tail->next = r;
@@ -758,6 +892,11 @@ static void core_listen(uint64_t id, const char *op, const char *json, const uin
       return;
     }
     listening *l = calloc(1, sizeof *l);
+    if (!l) {
+      free(host);
+      answer(id, NULL, "listen.open: " OOM, NULL, 0);
+      return;
+    }
     char why[160] = "";
     int bound = 0;
     // in the list before it can say anything
@@ -802,6 +941,11 @@ static void core_listen(uint64_t id, const char *op, const char *json, const uin
       return;
     }
     waiter *w = calloc(1, sizeof *w);
+    if (!w) {
+      LeaveCriticalSection(&listen_lock);
+      answer(id, NULL, "listen.next: " OOM, NULL, 0);
+      return;
+    }
     w->id = id;
     if (l->waiting_tail) l->waiting_tail->next = w;
     else l->waiting = w;
@@ -940,6 +1084,10 @@ static void core_kept(uint64_t id, const char *op, const char *json) {
   }
   WCHAR *path = wide(at);
   free(at);
+  if (!path) {
+    answer(id, NULL, "kept.read: " OOM, NULL, 0);
+    return;
+  }
   HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   free(path);
   if (f == INVALID_HANDLE_VALUE) {
@@ -948,6 +1096,11 @@ static void core_kept(uint64_t id, const char *op, const char *json) {
   }
   size_t want = (size_t)(end - start), got = 0;
   uint8_t *buf = malloc(want ? want : 1);
+  if (!buf) {
+    CloseHandle(f);
+    answer(id, NULL, "kept.read: " OOM, NULL, 0);
+    return;
+  }
   LARGE_INTEGER at_byte;
   at_byte.QuadPart = (LONGLONG)start;
   int ok = SetFilePointerEx(f, at_byte, NULL, FILE_BEGIN);
@@ -966,6 +1119,10 @@ static void core_kept(uint64_t id, const char *op, const char *json) {
 static void on_app_call(void *ctx, uint64_t id, const char *op, const char *json, size_t len, const uint8_t *bytes, size_t blen) {
   (void)ctx;
   char *j = malloc(len + 1);
+  if (!j) {
+    answer(id, NULL, OOM, NULL, 0);
+    return;
+  }
   memcpy(j, json, len);
   j[len] = 0;
   if (tracing()) fprintf(stderr, "[core trace] -> %llu %s %.*s (here)\n", (unsigned long long)id, op, (int)(len < 120 ? len : 120), j);
@@ -1002,12 +1159,17 @@ static WCHAR *script_path(void) {
   return _wcsdup(exe);
 }
 
+// (NULL: not read, or no memory for it)
 static uint8_t *read_all(const WCHAR *path, size_t *len) {
+  if (!path) return NULL;
   HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
   if (f == INVALID_HANDLE_VALUE) return NULL;
   LARGE_INTEGER size;
-  GetFileSizeEx(f, &size);
-  uint8_t *b = malloc((size_t)size.QuadPart + 1);
+  uint8_t *b = GetFileSizeEx(f, &size) && size.QuadPart >= 0 && size.QuadPart < MAXDWORD ? malloc((size_t)size.QuadPart + 1) : NULL;
+  if (!b) {
+    CloseHandle(f);
+    return NULL;
+  }
   DWORD got = 0;
   BOOL ok = ReadFile(f, b, (DWORD)size.QuadPart, &got, NULL);
   CloseHandle(f);
@@ -1031,7 +1193,7 @@ const char *mb_core_data_dir(void) {
   } else if ((desktop = desktop_app_data()) != NULL) {
     size_t n = wcslen(desktop) + 8;
     path = malloc(n * sizeof(WCHAR));
-    swprintf(path, n, L"%ls\\core", desktop);
+    if (path) swprintf(path, n, L"%ls\\core", desktop);
     free(desktop);
   } else {
     PWSTR local = NULL;
@@ -1040,9 +1202,11 @@ const char *mb_core_data_dir(void) {
     if (!id || !*id) id = L"fail.still.mbui";
     size_t n = wcslen(local) + wcslen(id) + 8;
     path = malloc(n * sizeof(WCHAR));
-    swprintf(path, n, L"%ls\\%ls\\core", local, id);
+    if (path) swprintf(path, n, L"%ls\\%ls\\core", local, id);
     CoTaskMemFree(local);
   }
+  // (none, where it cannot be allocated: asked again, as the core is started again)
+  if (!path) return NULL;
   SHCreateDirectoryExW(NULL, path, NULL);
   dir = utf8(path);
   free(path);
@@ -1056,18 +1220,33 @@ void mb_core_start(const char *data_dir, const char *cloud_origin, int beta, mb_
   W.on_message = on_message;
   W.ctx = ctx;
   WCHAR *dir = wide(data_dir);
+  // (the one before kept until this one is had)
+  WCHAR *secure = dir ? malloc((wcslen(dir) + 10) * sizeof(WCHAR)) : NULL;
+  if (!secure) {
+    free(dir);
+    say_fatal(OOM);
+    return;
+  }
   SHCreateDirectoryExW(NULL, dir, NULL);
-  free(W.secure_dir);
-  size_t n = wcslen(dir) + 10;
-  W.secure_dir = malloc(n * sizeof(WCHAR));
-  swprintf(W.secure_dir, n, L"%ls\\secure", dir);
+  swprintf(secure, wcslen(dir) + 10, L"%ls\\secure", dir);
   free(dir);
+  AcquireSRWLockExclusive(&secure_dir_lock);
+  WCHAR *old_secure = W.secure_dir;
+  W.secure_dir = secure;
+  ReleaseSRWLockExclusive(&secure_dir_lock);
+  free(old_secure);
   if (getenv("MBUI_SECURE_TEST")) secure_test();
   WCHAR *path = script_path();
   size_t len = 0;
   uint8_t *script = read_all(path, &len);
-  char *where = utf8(path);
+  char *where = path ? utf8(path) : NULL;
   free(path);
+  if (!where) {
+    free(script);
+    free(where);
+    say_fatal(OOM);
+    return;
+  }
   if (!script) {
     char why[400];
     snprintf(why, sizeof why, "no core script (core.hbc beside the app, or MB_CORE_BUNDLE): %s", where);

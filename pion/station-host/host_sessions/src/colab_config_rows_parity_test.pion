@@ -1,0 +1,274 @@
+// Production parity tests for:
+// - station/test/config-rows.test.ts (MemberEvents::config_changed + rows_made_with fingerprint stability across profile/token edits and invalidation on connect/review changes)
+// - station/test/colab-service.test.ts (PKCE authorize URL, code extraction, callback capture, partial scope rejection, atomic 0600 tightening + write failure propagation, refresh-token-only check/quota, ccu-info XSSI + X-Colab-Client-Agent + 401 retry + full windows/credits, invalid_grant signedOut, share_refusal)
+
+import "base_codec"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+import "url"
+
+test "parity(config-rows): MemberEvents::config_changed ignores profile/token/share edits and invalidates on connect/review changes" {
+  let dir = station_sys::tmpdir() + "/sf-cfgrows-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir cfgrows dir")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic("open db: " + e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  let ev = open_member_events(dir, db, None)
+
+  let parse_cfg = fn(s : String) -> base_codec::Json {
+    match base_codec::json_parse(s) { Ok(j) => j; Err(e) => panic(e) }
+  }
+  let base = parse_cfg("{\"connects\":[{\"id\":\"ds\",\"kind\":\"slack\",\"slack\":{\"botName\":\"ember\",\"botToken\":\"xoxb-1\"}}],\"automaticDecisions\":{\"completion\":{\"enabled\":false}},\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}")
+  let seq0 = ev.log.at()
+  // Initial seed establishes baseline without emitting spurious chat-changed.
+  debug_assert(!ev.config_changed(base), "initial seed must not emit chat-changed")
+  debug_assert(ev.log.at() == seq0, "no event logged on initial seed")
+
+  let shared = parse_cfg("{\"connects\":[{\"id\":\"ds\",\"kind\":\"slack\",\"slack\":{\"botName\":\"ember\",\"botToken\":\"xoxb-1\"}}],\"automaticDecisions\":{\"completion\":{\"enabled\":false}},\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"},{\"id\":\"borrowed\",\"runtime\":\"codex\",\"home\":\"homes/b\",\"share\":{\"from\":\"other\"}}]}")
+  debug_assert(!ev.config_changed(shared), "adding shared profile must not invalidate rows")
+
+  let edited_models = parse_cfg("{\"connects\":[{\"id\":\"ds\",\"kind\":\"slack\",\"slack\":{\"botName\":\"ember\",\"botToken\":\"xoxb-1\"}}],\"automaticDecisions\":{\"completion\":{\"enabled\":false}},\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"models\":[\"opus\"]}]}")
+  debug_assert(!ev.config_changed(edited_models), "editing profile models must not invalidate rows")
+
+  let edited_token = parse_cfg("{\"connects\":[{\"id\":\"ds\",\"kind\":\"slack\",\"slack\":{\"botName\":\"ember\",\"botToken\":\"xoxb-2\"}}],\"automaticDecisions\":{\"completion\":{\"enabled\":false}},\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}")
+  debug_assert(!ev.config_changed(edited_token), "rotating connect token must not invalidate rows")
+  debug_assert(ev.log.at() == seq0, "no events emitted for profile/token/share edits")
+
+  let added_connect = parse_cfg("{\"connects\":[{\"id\":\"ds\",\"kind\":\"slack\",\"slack\":{\"botName\":\"ember\",\"botToken\":\"xoxb-1\"}},{\"id\":\"fs\",\"kind\":\"feishu\"}],\"automaticDecisions\":{\"completion\":{\"enabled\":false}},\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}")
+  debug_assert(ev.config_changed(added_connect), "adding connect must emit chat-changed")
+  debug_assert(ev.log.at() != seq0, "event logged after adding connect")
+
+  let seq1 = ev.log.at()
+  let removed_connect = parse_cfg("{\"connects\":[],\"automaticDecisions\":{\"completion\":{\"enabled\":false}},\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}")
+  debug_assert(ev.config_changed(removed_connect), "removing connect must emit chat-changed")
+  debug_assert(ev.log.at() != seq1, "event logged after removing connect")
+
+  let seq2 = ev.log.at()
+  let renamed_connect = parse_cfg("{\"connects\":[{\"id\":\"ds\",\"kind\":\"slack\",\"slack\":{\"botName\":\"flint\"}}],\"automaticDecisions\":{\"completion\":{\"enabled\":false}},\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}")
+  debug_assert(ev.config_changed(renamed_connect), "renaming connect botName must emit chat-changed")
+  debug_assert(ev.log.at() != seq2, "event logged after renaming connect")
+
+  let seq3 = ev.log.at()
+  let reviews_on = parse_cfg("{\"connects\":[{\"id\":\"ds\",\"kind\":\"slack\",\"slack\":{\"botName\":\"flint\"}}],\"automaticDecisions\":{\"completion\":{\"enabled\":true}},\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\"}]}")
+  debug_assert(ev.config_changed(reviews_on), "enabling automaticDecisions.completion must emit chat-changed")
+  debug_assert(ev.log.at() != seq3, "event logged after toggling reviews")
+
+  let after = ev.log.after(seq0)
+  debug_assert(after.length() >= 1 && after[after.length() - 1].text.contains("event: chat-changed\n"), "logged event is chat-changed")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(colab-service): PKCE authorize URL, code extraction, callback capture, and share refusal" {
+  let pkce = match generate_colab_pkce() {
+    Ok(p) => p
+    Err(e) => panic("generate_colab_pkce failed: " + e)
+  }
+  debug_assert(pkce.state.length() >= 24, "pkce state length >= 24")
+  debug_assert(pkce.code_verifier.length() >= 32, "pkce verifier length >= 32")
+  debug_assert(pkce.code_challenge.length() >= 32, "pkce challenge length >= 32")
+
+  let auth_url = colab_authorize_url(
+    ColabUrls::{ auth_uri: "https://accounts.google.com/o/oauth2/auth", token_uri: "", userinfo_uri: "", colab_domain: "" },
+    pkce.state,
+    pkce.code_challenge,
+    Some("gpu@example.com"),
+  )
+  let parsed = match url::Url::parse(auth_url) { Ok(u) => u; Err(e) => panic("parse auth_url: " + e.to_string()) }
+  debug_assert(colab_query_param(parsed, "response_type") == Some("code"), "response_type=code")
+  debug_assert(colab_query_param(parsed, "access_type") == Some("offline"), "access_type=offline")
+  debug_assert(colab_query_param(parsed, "prompt") == Some("consent"), "prompt=consent")
+  debug_assert(colab_query_param(parsed, "token_usage") == Some("remote"), "token_usage=remote")
+  debug_assert(colab_query_param(parsed, "code_challenge_method") == Some("S256"), "code_challenge_method=S256")
+  debug_assert(colab_query_param(parsed, "code_challenge") == Some(pkce.code_challenge), "code_challenge matches")
+  debug_assert(colab_query_param(parsed, "state") == Some(pkce.state), "state matches")
+  debug_assert(colab_query_param(parsed, "login_hint") == Some("gpu@example.com"), "login_hint matches")
+  let scope_param = colab_query_param(parsed, "scope").unwrap_or("")
+  debug_assert(scope_param.contains(COLAB_REQUIRED_SCOPE), "scope includes colaboratory")
+
+  let en = host_upkeep::words_for("en")
+  debug_assert(colab_code_of("4/0A-direct-code", pkce.state, en) == Ok("4/0A-direct-code"), "direct code extraction")
+  let cb_url = "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-url-code&state=" + colab_form_encode_part(pkce.state)
+  debug_assert(colab_code_of(cb_url, pkce.state, en) == Ok("4/0A-url-code"), "callback URL code extraction")
+  match colab_code_of("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-url-code&state=wrong", pkce.state, en) {
+    Err(e) => debug_assert(station_common::ascii_lower(e).contains("match"), "wrong state rejected: " + e)
+    Ok(_) => panic("expected wrong state to fail")
+  }
+
+  let auto_url = "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-auto&state=" + colab_form_encode_part(pkce.state)
+  debug_assert(colab_callback_code(Some(auto_url), pkce.state) == Some("4/0A-auto"), "callback auto-capture")
+  debug_assert(colab_callback_code(Some("https://accounts.google.com/signin"), pkce.state) is None, "non-callback URL ignored")
+  debug_assert(colab_callback_code(Some("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0A-auto&state=other"), pkce.state) is None, "mismatched state ignored")
+  debug_assert(colab_share_refusal() == "a colab service account stays on its host station and cannot be shared with other stations", "share refusal matches")
+}
+
+fn colab_assert_mode_0600(path : String, label : String) -> Unit {
+  if station_sys::os_name() == "win32" { return }
+  match station_sys::stat_raw(path) {
+    Some(st_raw) => {
+      let parts = st_raw.split("|")
+      debug_assert(parts.length() >= 7 && parts[0] == "file", label + " stat_raw format: " + st_raw)
+      let mut mode_val = 0
+      for i in 0..<parts[6].length() {
+        mode_val = mode_val * 10 + (parts[6].code_unit_at(i) - 48)
+      }
+      debug_assert((mode_val & 511) == 384, label + " must be 0600, got " + (mode_val & 511).to_string())
+    }
+    None => panic(label + ": missing " + path)
+  }
+}
+
+test "parity(colab-service): scope rejection, atomic 0600 tightening, write error propagation, refresh-only auth, ccu-info XSSI + 401 retry, and invalid_grant signedOut" {
+  let dir = station_sys::tmpdir() + "/sf-colab-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir colab dir")
+  let urls = ColabUrls::{
+    auth_uri: "http://mock.local/oauth2/auth",
+    token_uri: "http://mock.local/token",
+    userinfo_uri: "http://mock.local/userinfo",
+    colab_domain: "http://mock.local",
+  }
+  let mut partial_scope = true
+  let mut refresh_invalid_grant = false
+  let mut ccu_queue : Array[(Int, String)] = [
+    (200, COLAB_XSSI_PREFIX + "{\"currentBalance\":2500.0,\"consumptionRateHourly\":10.05,\"assignmentsCount\":1}"),
+  ]
+  let mut seen_agent = ""
+
+  let ask = fn(method : String, target : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    if method == "POST" && target.ends_with("/token") {
+      if body.contains("grant_type=refresh_token") {
+        if refresh_invalid_grant {
+          return Ok((400, "{\"error\":\"invalid_grant\",\"error_description\":\"Token has been expired or revoked.\"}"))
+        }
+        return Ok((200, "{\"access_token\":\"ya29.refreshed-token\",\"expires_in\":3600,\"scope\":\"" + COLAB_SCOPES.join(" ") + "\"}"))
+      }
+      if partial_scope {
+        return Ok((200, "{\"access_token\":\"ya29.initial-token\",\"refresh_token\":\"1//refresh-token\",\"expires_in\":3600,\"scope\":\"openid https://www.googleapis.com/auth/userinfo.email\"}"))
+      }
+      return Ok((200, "{\"access_token\":\"ya29.initial-token\",\"refresh_token\":\"1//refresh-token\",\"expires_in\":3600,\"scope\":\"" + COLAB_SCOPES.join(" ") + "\"}"))
+    }
+    if method == "GET" && target.ends_with("/userinfo") {
+      return Ok((200, "{\"email\":\"colab-user@example.com\"}"))
+    }
+    if method == "GET" && target.contains("/tun/m/ccu-info") {
+      for kv in hdrs {
+        if kv.0 == "x-colab-client-agent" { seen_agent = kv.1 }
+      }
+      if ccu_queue.length() > 1 {
+        let first = ccu_queue[0]
+        let rest : Array[(Int, String)] = []
+        for i in 1..<ccu_queue.length() { rest.push(ccu_queue[i]) }
+        ccu_queue = rest
+        return Ok(first)
+      }
+      if ccu_queue.length() == 1 { return Ok(ccu_queue[0]) }
+      return Ok((500, "empty"))
+    }
+    Ok((404, "not found"))
+  }
+
+  let en = host_upkeep::words_for("en")
+  let zh = host_upkeep::words_for("zh")
+
+  // 1) Partial scope missing colaboratory is rejected.
+  match exchange_colab_code_with(urls, "code-1", "verifier-1", en, 1700000000000L, ask) {
+    Err(e) => debug_assert(station_common::ascii_lower(e).contains("google colab permission was not granted"), "partial scope error: " + e)
+    Ok(_) => panic("partial scope must be rejected")
+  }
+
+  // 2) Pre-existing 0644 colab-auth.json is atomically tightened to 0600 on write & refresh.
+  let auth_path = dir + "/" + COLAB_AUTH_FILE
+  debug_assert(station_sys::write_file_mode(auth_path, "{\"refresh_token\":\"1//legacy\"}\n".to_bytes(), 420, false), "seed 0644 file")
+  partial_scope = false
+  let auth = match exchange_colab_code_with(urls, "code-ok", "verifier-ok", zh, 1700000000000L, ask) {
+    Ok(a) => a
+    Err(e) => panic("exchange failed: " + e)
+  }
+  debug_assert(auth.email == Some("colab-user@example.com"), "email from userinfo")
+  debug_assert(write_colab_auth(dir, auth), "write colab-auth.json")
+  colab_assert_mode_0600(auth_path, "tightened colab-auth.json")
+
+  match ensure_colab_token_with(dir, urls, 1700003590000L, false, ask) {
+    TokenOk(tok, _) => debug_assert(tok == "ya29.refreshed-token", "near-expiry refresh")
+    TokenErr(_, e) => panic("refresh failed: " + e)
+  }
+  colab_assert_mode_0600(auth_path, "refreshed colab-auth.json")
+  match read_colab_auth_disk(dir) {
+    Ok(Some(saved)) => debug_assert(saved.token == "ya29.refreshed-token", "refreshed token persisted")
+    _ => panic("saved auth missing")
+  }
+
+  match fetch_ccu_info_with(urls, "ya29.refreshed-token", ask) {
+    CcuOk(info) => {
+      debug_assert(info.current_balance == 2500.0, "balance 2500")
+      debug_assert(info.consumption_rate_hourly == 10.05, "rate 10.05")
+      debug_assert(info.assignments_count == 1, "assignments 1")
+    }
+    CcuErr(_, _, e) => panic("ccu failed: " + e)
+  }
+  debug_assert(seen_agent == "colab-cli", "X-Colab-Client-Agent header must be colab-cli, got " + seen_agent)
+
+  // 3) Quota retries once on 401 and formats windows=[], full credits, and zh detail (TS :240-242).
+  ccu_queue = [
+    (401, "unauthorized"),
+    (200, COLAB_XSSI_PREFIX + "{\"currentBalance\":2489.95,\"consumptionRateHourly\":10.05,\"assignmentsCount\":1}"),
+  ]
+  let q = colab_quota_ask(dir, urls, zh, 1700000500000L, ask)
+  debug_assert(field(q, "state") == "ok", "quota state ok: " + base_codec::json_stringify(q))
+  match prop(q, "windows") {
+    Arr(ws) => debug_assert(ws.length() == 0, "quota windows must be empty []")
+    _ => panic("quota windows must be array")
+  }
+  let credits = prop(q, "credits")
+  debug_assert(prop(credits, "hasCredits") is Bool(true), "credits.hasCredits == true")
+  debug_assert(prop(credits, "unlimited") is Bool(false), "credits.unlimited == false")
+  debug_assert(field(credits, "balance") == "2489.95 CU", "credits.balance == 2489.95 CU: " + base_codec::json_stringify(q))
+  debug_assert(field(q, "detail") == "1 台运行中 · 10.05 CU/h", "zh detail: " + field(q, "detail"))
+
+  // 4) Check returns ok with email.
+  ccu_queue = [(200, COLAB_XSSI_PREFIX + "{\"currentBalance\":2500.0,\"consumptionRateHourly\":0,\"assignmentsCount\":0}")]
+  let chk_ok = colab_check_ask(dir, urls, en, 1700000500000L, ask)
+  debug_assert(field(chk_ok, "state") == "ok", "check ok")
+  debug_assert(field(chk_ok, "detail").contains("colab-user@example.com"), "check detail includes email")
+
+  // 5) Refresh-token-only config (no access token yet) refreshes through check and quota.
+  let rt_dir = dir + "/rt-only"
+  debug_assert(station_sys::mkdir_p(rt_dir), "mkdir rt-only")
+  debug_assert(station_sys::write_file_atomic(rt_dir + "/" + COLAB_AUTH_FILE, "{\"refresh_token\":\"1//only-rt\"}\n".to_bytes(), 384), "write rt-only")
+  let rt_chk = colab_check_ask(rt_dir, urls, en, 1700000500000L, ask)
+  debug_assert(field(rt_chk, "state") == "ok", "refresh-token-only check must refresh and return ok")
+  let rt_q = colab_quota_ask(rt_dir, urls, en, 1700000500000L, ask)
+  debug_assert(field(rt_q, "state") == "ok", "refresh-token-only quota must succeed")
+
+  // 6) Persist failure during token refresh propagates TokenErr(false, ...) instead of reporting TokenOk.
+  let fail_dir = dir + "/write-fail"
+  debug_assert(station_sys::mkdir_p(fail_dir), "mkdir write-fail")
+  let fail_auth_path = fail_dir + "/" + COLAB_AUTH_FILE
+  debug_assert(station_sys::write_file_atomic(fail_auth_path, "{\"refresh_token\":\"1//rt-fail\"}\n".to_bytes(), 384), "seed write-fail")
+  let fail_ask = fn(method : String, target : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    // Replace colab-auth.json with a directory mid-refresh so atomic rename over it fails.
+    let _ = station_sys::unlink(fail_auth_path)
+    let _ = station_sys::mkdir_p(fail_auth_path)
+    ask(method, target, hdrs, body)
+  }
+  match ensure_colab_token_with(fail_dir, urls, 1700000500000L, true, fail_ask) {
+    TokenErr(false, msg) => debug_assert(msg.contains("persist"), "persist failure message: " + msg)
+    TokenOk(_, _) => panic("refresh write failure must NOT report TokenOk")
+    TokenErr(true, msg) => panic("refresh write failure must not mark signedOut: " + msg)
+  }
+
+  // 7) invalid_grant marks signedOut on quota and login on check.
+  refresh_invalid_grant = true
+  ccu_queue = [(401, "unauthorized")]
+  let expired = colab_quota_ask(dir, urls, en, 1700000500000L, ask)
+  debug_assert(field(expired, "state") == "unavailable", "expired quota unavailable")
+  debug_assert(prop(expired, "signedOut") is Bool(true), "expired quota signedOut=true")
+  let chk_exp = colab_check_ask(dir, urls, en, 1700000500000L, ask)
+  debug_assert(field(chk_exp, "state") == "login", "expired check state=login")
+
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

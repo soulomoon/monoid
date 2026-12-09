@@ -21,7 +21,7 @@ export const HANDSHAKE_TIMEOUT_MS = 30_000;
 export const CALL_TIMEOUT_MS = 15 * 60_000;
 const STDIO_GRACE_MS = 3_000;
 const HTTP_CLOSE_TIMEOUT_MS = 2_000;
-const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_FRAME_BYTES = 12 * 1024 * 1024;
 const MAX_STDERR_BYTES = 4 * 1024;
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 
@@ -131,7 +131,7 @@ async function readSseStream(
       const { value, done } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
-      if (buf.length > MAX_FRAME_BYTES) throw new Error("SSE frame exceeded 4 MiB limit");
+      if (buf.length > MAX_FRAME_BYTES) throw new Error("SSE frame exceeded 12 MiB limit");
       let idx: number;
       while ((idx = buf.indexOf("\n")) !== -1) {
         let line = buf.slice(0, idx);
@@ -198,7 +198,7 @@ export class StdioMcpClient implements McpClient {
     child.stdout?.on("data", (chunk: Buffer) => {
       stdoutBuf = stdoutBuf.length === 0 ? chunk : Buffer.concat([stdoutBuf, chunk]);
       if (stdoutBuf.length > MAX_FRAME_BYTES) {
-        this.failAll(new Error(`stdio server ${this.name}: stdout line exceeded 4 MiB limit`));
+        this.failAll(new Error(`stdio server ${this.name}: stdout line exceeded 12 MiB limit`));
         void this.close();
         return;
       }

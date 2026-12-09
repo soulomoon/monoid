@@ -1,0 +1,202 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "station_cli"
+import "station_ops"
+import "station_sys"
+
+fn up_test_state(door : host_upkeep::UpdatesDoor, current : String, latest : Option[String]) -> Updates {
+  let items : Map[String, Item] = Map::new()
+  let st = empty_item()
+  st.installed = true
+  st.version = Some(current)
+  st.latest = latest
+  st.channel = Some("stable")
+  items.set("station", st)
+  Updates::{
+    data: "/tmp/updates-parity-none",
+    app: "/tmp/updates-parity-app",
+    door: door,
+    stop: host_runtime::CancelToken::new(),
+    works: Works::{ done: Mutex::new([]) },
+    trusted: Map::new(),
+    release: Some("stable"),
+    installed: "stable",
+    override_meta: None,
+    items: items,
+    kinds: ["station"],
+    checked_at: None,
+    last_check: None,
+    checking: false,
+    again: false,
+    waiters: [],
+    waiters_again: [],
+    planning: None,
+    latest_release: None,
+    latest_included: None,
+    tried: None,
+    retry_due: None,
+    retried: None,
+    retry_at: -1L,
+    retry_wait: 120000L,
+    next_look: 0L,
+    following: None,
+    follow_at: -1L,
+    done_until: -1L,
+    last_setting: "",
+    running: 0,
+    node_install_lock: Mutex::new(0),
+    runtime_gen: Map::new(),
+  }
+}
+
+test "parity(updates-retry): failed auto-update gets one 60s delayed retry respecting vault holds, blocks second failure, unblocks newer release, and never retries timeout" {
+  let door = host_upkeep::UpdatesDoor::new()
+  let u = up_test_state(door, "0.1.1300", Some("0.1.1310"))
+  u.tried = Some("0.1.1310")
+  let mut now = 1000000L
+  let attempts : Array[String] = []
+
+  // Acquire update hold (same mechanism used by VaultDoor::execute and Logins::start) before failure finishes
+  let hold1 = host_runtime::UpdateHold::acquire()
+  debug_assert(door.is_held(), "vault hold active")
+
+  // Confirmed installer exit=1 failure arms retry_at = now + 60_000ms
+  u.on_follow_finished(now, Some("1"), Some(host_upkeep::Said::Text("handover failed: database is locked")), None)
+  debug_assert(u.retry_at == now + STATION_RETRY_MS, "retry armed 60s later")
+  debug_assert(u.retry_due is None, "retry not due immediately")
+
+  // At 59,999ms: still before retry_at; releasing hold wakes UpdatesDoor but cannot bypass the 60s delay
+  now = now + 59999L
+  debug_assert(now < u.retry_at, "1ms shy of retry_at")
+  hold1.release()
+  hold1.release() // idempotent double-release must not underflow
+  debug_assert(!door.is_held(), "hold released")
+  debug_assert(match door.recv(50L) { Ok(Some(host_upkeep::UpdatesAsk::Woken)) => true; _ => false }, "last hold release wakes UpdatesDoor")
+  debug_assert(u.to_update_to_state("stable", true, None) is None, "releasing hold cannot bypass 60s delay")
+
+  // Re-acquire hold right before 60s expires; tick fires retry_due but hold blocks update
+  let hold2 = host_runtime::UpdateHold::acquire()
+  now = now + 1L
+  debug_assert(now >= u.retry_at, "retry_at reached")
+  debug_assert(u.on_retry_tick(now) == Some("0.1.1310"), "retry_due armed for 0.1.1310")
+  debug_assert(u.to_update_to_state("stable", true, None) is None, "vault hold still blocks due retry")
+
+  // Release hold -> update starts once and consumes retried
+  hold2.release()
+  match u.to_update_to_state("stable", true, None) {
+    Some(to) => {
+      debug_assert(to == "0.1.1310", "retries 0.1.1310")
+      attempts.push(to)
+      if u.retry_due == Some(to) { u.retried = Some(to) }
+      u.retry_due = None
+      u.tried = Some(to)
+    }
+    None => panic("expected retry for 0.1.1310 after hold release")
+  }
+  debug_assert(attempts.length() == 1 && attempts[0] == "0.1.1310", "single retry started")
+
+  // Second failure of the same release must NOT schedule another retry
+  u.retry_at = -1L
+  u.on_follow_finished(now, Some("1"), Some(host_upkeep::Said::Text("failed again")), None)
+  debug_assert(u.retry_at == -1L, "second failure does not arm retry_at")
+  debug_assert(u.on_retry_tick(now + 120000L) is None, "already retried once")
+  debug_assert(u.to_update_to_state("stable", true, None) is None, "no endless retry loop")
+
+  // Newer release 0.1.1320 is NOT blocked
+  u.items["station"].latest = Some("0.1.1320")
+  debug_assert(u.to_update_to_state("stable", true, None) == Some("0.1.1320"), "newer release unblocked")
+  attempts.push("0.1.1320")
+  u.tried = Some("0.1.1320")
+
+  // Timeout without exit report (code=None) cancels any due retry so unconfirmed installer exit is never retried
+  let hold3 = host_runtime::UpdateHold::acquire()
+  u.on_follow_finished(now, Some("1"), Some(host_upkeep::Said::Text("exit 1")), None)
+  now = now + 60000L
+  let _ = u.on_retry_tick(now)
+  debug_assert(u.retry_due == Some("0.1.1320"), "retry_due was armed while held")
+  u.on_follow_finished(now, None, Some(said("station.updates.installerTimedOut", [])), None)
+  hold3.release()
+  debug_assert(u.retry_due is None && u.retried == Some("0.1.1320") && u.retry_at == -1L, "timeout cancels retry")
+  debug_assert(u.to_update_to_state("stable", true, None) is None, "unconfirmed installer exit is never retried")
+  door.stop()
+}
+
+test "parity(updates-retry): retry survives unavailable feed/plan failures with exponential backoff until installer starts" {
+  let door = host_upkeep::UpdatesDoor::new()
+  let u = up_test_state(door, "0.1.1300", Some("0.1.1310"))
+  u.tried = Some("0.1.1310")
+  let mut now = 2000000L
+
+  // Initial failure arms 60s delay and 120s backoff
+  u.on_follow_finished(now, Some("1"), Some(host_upkeep::Said::Text("exit 1")), None)
+  debug_assert(u.retry_at == now + 60000L && u.retry_wait == 120000L, "initial 60s delay + 120s backoff")
+
+  // First retry tick at +60s: feed unavailable (latest=None) -> next retry at +120s, backoff doubles to 240s
+  now = now + 60000L
+  u.items["station"].latest = None
+  debug_assert(u.on_retry_tick(now) == Some("0.1.1310"), "tick 1")
+  debug_assert(u.to_update_to_state("stable", true, None) is None, "unavailable feed yields None")
+  debug_assert(u.retry_at == now + 120000L && u.retry_wait == 240000L, "backoff 120s -> 240s")
+
+  // Second retry tick at +120s: feed recovers, plan fails -> retry NOT consumed, next at +240s, backoff -> 480s
+  now = now + 120000L
+  u.items["station"].latest = Some("0.1.1310")
+  debug_assert(u.on_retry_tick(now) == Some("0.1.1310"), "tick 2")
+  debug_assert(u.to_update_to_state("stable", true, None) == Some("0.1.1310"), "eligible once feed recovers")
+  debug_assert(u.retry_at == now + 240000L && u.retry_wait == 480000L, "backoff 240s -> 480s")
+
+  // Third retry tick at +240s: installer starts -> consumes retried
+  now = now + 240000L
+  debug_assert(u.on_retry_tick(now) == Some("0.1.1310"), "tick 3")
+  u.retried = u.retry_due
+  u.retry_due = None
+  debug_assert(u.on_retry_tick(now + 900000L) is None, "installer started at most once again")
+  door.stop()
+}
+
+test "parity(updates-main-thread): UpdatesDoor caches software lines in memory across languages, queues work off-actor, and tracks download progress" {
+  let door = host_upkeep::UpdatesDoor::new()
+  let words_en = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let words_zh = host_upkeep::Words::{ lang: station_ops::Lang::Zh, product: station_ops::stillfail_product() }
+  let u = up_test_state(door, "0.1.1300", Some("0.1.1310"))
+  let codex = empty_item()
+  codex.installed = true
+  codex.version = Some("0.46.0")
+  codex.latest = Some("0.47.0")
+  u.items.set("codex", codex)
+  u.kinds.push("codex")
+
+  // Worker posts Checked/StationRead results into Works queue and wakes UpdatesDoor non-blockingly
+  let st_seen = StationSeen::{ version: Some("0.1.1300"), note: None, channel: "stable", feed: None, included: None }
+  u.works.put(door, Work::StationRead(st_seen))
+  u.works.put(door, Work::Checked)
+  let drained = u.works.take()
+  debug_assert(drained.length() == 2, "Works queue drained 2 off-actor results")
+  debug_assert(u.works.take().length() == 0, "Works queue empty after take")
+
+  // Progress & download percent parsing
+  let dl_progress = u.progress_of(Some("download"))
+  debug_assert(dl_progress is Some(_), "download progress line present")
+  let en_dl = match dl_progress { Some(s) => s.say(words_en); None => "" }
+  let zh_dl = match dl_progress { Some(s) => s.say(words_zh); None => "" }
+  debug_assert(en_dl != "" && zh_dl != "", "localized progress strings non-empty")
+  u.running = 2
+  let drain_progress = u.progress_of(Some("drain"))
+  debug_assert(match drain_progress { Some(s) => s.say(words_en).contains("2"); None => false }, "drain progress shows active turn count")
+  debug_assert(curl_percent("#### 42.7%\r######## 88.0%\n") == Some(88), "curl download percent parsed")
+
+  // UpdatesDoor::show stores lines in memory and signals changes once per burst
+  let line_st = host_upkeep::SoftwareLine::{
+    id: "station", name: "Station", installed: true, version: Some("0.1.1300"), latest: Some("0.1.1310"),
+    newer: true, downgrade: false, earlier: [].to_imm(), channel: Some("stable"), auto: Some(true),
+    auto_after: None, overridden: false, override_base: None, override_kind: None, override_note: None,
+    auto_when: [].to_imm(), auto_held: false, updatable: true, uninstallable: false, repairable: false,
+    note: None, state: "idle", progress: None, percent: None, done: None, message: None, checked_at: Some(1000L),
+  }
+  door.show([line_st])
+  debug_assert(door.next_change(), "change signaled on show")
+  // Door stop cleanly closes change stream
+  door.stop()
+  debug_assert(!door.next_change(), "stopped door ends change stream")
+}

@@ -1,4 +1,5 @@
 import "base_codec"
+import "host_runtime"
 import "host_upkeep"
 
 extern "C" fn hc_win_drive_mask() -> Int
@@ -24,29 +25,148 @@ fn drive_words(w : World, data : String, viewer : DriveViewer) -> host_upkeep::W
   host_upkeep::config_lang(w, data).in_lang(viewer.lang)
 }
 
+fn drive_helper_unreadable(path : String, helper_files : Option[HelperFiles], cached_only : Bool = false) -> Option[Bool] {
+  let hf = match helper_files { Some(hf) => hf; None => return None }
+  let top = if cached_only {
+    match hf.protected_top_cached(path) { Some(t) => t; None => return None }
+  } else {
+    match hf.protected_top_soon(path, hf.mounts_snapshot()) { Some(t) => t; None => return None }
+  }
+  match hf.known(top) {
+    Some((_, "granted")) => Some(false)
+    _ => Some(true)
+  }
+}
+
+/// Extracts configured Drive roots for `viewer` from an already-loaded in-memory `config.json` (zero disk I/O).
+pub fn configured_roots_from_cfg(cfg : base_codec::Json, viewer : DriveViewer) -> Array[String] {
+  let out : Array[String] = []
+  let drv = match base_codec::json_get(cfg, "drive") { Some(d) => d; None => return out }
+  let arr_opt = if viewer.home {
+    base_codec::json_get(drv, "roots")
+  } else if viewer.workspace != "" {
+    match base_codec::json_get(drv, "workspaces") {
+      Some(ws_map) => base_codec::json_get(ws_map, viewer.workspace)
+      None => None
+    }
+  } else {
+    None
+  }
+  match arr_opt {
+    Some(Arr(xs)) => {
+      for x in xs {
+        if x is Str(s) && s.trim() != "" { out.push(s.trim()) }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+pub fn DriveHttpState::cached_root_state(self : DriveHttpState, path : String) -> Option[String] {
+  let m = self.helper_root_states.lock()
+  let v = m.get(path)
+  self.helper_root_states.unlock()
+  v
+}
+
+pub fn DriveHttpState::set_cached_root_state(self : DriveHttpState, path : String, state : String) -> Unit {
+  let m = self.helper_root_states.lock()
+  m.set(path, state)
+  self.helper_root_states.unlock()
+}
+
+/// Off-actor refresh of configured root states into `DriveHttpState.helper_root_states` (works on Linux, macOS, Windows).
+pub fn DriveHttpState::refresh_roots(self : DriveHttpState, roots : Array[String]) -> Bool {
+  let hf = self.get_helper_files()
+  let mut changed = false
+  for r in roots {
+    let prev = self.cached_root_state(r)
+    let view = drive_root_view(r, helper_files=hf, drive_state=Some(self), cached_only=false)
+    let next = match base_codec::json_get(view, "state") { Some(Str(s)) => s; _ => "missing" }
+    if prev != Some(next) { changed = true }
+  }
+  changed
+}
+
+fn run_drive_roots_refresher(
+  w : World,
+  data : String,
+  drive : DriveHttpState,
+  rx : host_runtime::Mailbox[Unit],
+  stop : host_runtime::CancelToken,
+) -> Unit {
+  // Cold-start off-actor warm of configured home drive roots so initial GET /overview has exact states.
+  let initial = read_configured_roots_in_data(data, DriveViewer::local_home())
+  if initial.length() > 0 && drive.refresh_roots(initial) { drive.notify_dirty() }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let reactor = match opened { Ok(r) => r; Err(_) => { rx.release(w); return } }
+  if reactor.add(w, rx.fd, 0, net::EV_READ) {
+    while !host_runtime::cancelled(stop) {
+      let pending = drive.take_pending_roots()
+      if pending.length() > 0 {
+        if drive.refresh_roots(pending) { drive.notify_dirty() }
+        continue
+      }
+      if reactor.wait(w, -1).is_err() { break }
+      while let Some(_) = rx.receive() { () }
+    }
+  }
+  reactor.close(w)
+  rx.release(w)
+}
+
 // A root as the drive and the overview show it (drive.ts `rootView`): there and a folder it may list, or why not.
-fn drive_root_view(path : String) -> base_codec::Json {
-  let state = match stat_follow(path) {
-    Ok(st) if !st.is_dir => "not_a_directory"
-    Ok(_) => if read_dir_names(path).is_none() { "unreadable" } else { "ok" }
-    Err(-13) | Err(-1) => "unreadable"
-    Err(_) => "missing"
+// When `cached_only` is true (overview / sessions actor), never touches disk (no `stat_follow` / `read_dir_names`).
+fn drive_root_view(path : String, helper_files : Option[HelperFiles] = None, drive_state : Option[DriveHttpState] = None, cached_only : Bool = false) -> base_codec::Json {
+  let state = match drive_helper_unreadable(path, helper_files, cached_only=cached_only) {
+    Some(false) => "ok"
+    Some(true) => "unreadable"
+    None => if cached_only {
+      let cached = match drive_state {
+        Some(st) => st.cached_root_state(path)
+        None => match helper_files { Some(hf) => hf.cached_root_state(path); None => None }
+      }
+      cached.unwrap_or("unreadable")
+    } else {
+      match stat_follow(path) {
+        Ok(st) if !st.is_dir => "not_a_directory"
+        Ok(_) => match read_dir_names(path) {
+          Some(_) => "ok"
+          None => match stat_follow(path) {
+            Ok(_) => "unreadable"
+            Err(-13) | Err(-1) => "unreadable"
+            Err(_) => "missing"
+          }
+        }
+        Err(-13) | Err(-1) => "unreadable"
+        Err(_) => "missing"
+      }
+    }
+  }
+  if !cached_only {
+    if let Some(hf) = helper_files { hf.set_cached_root_state(path, state) }
+    if let Some(st) = drive_state { st.set_cached_root_state(path, state) }
   }
   base_codec::json_obj([("path", base_codec::json_str(path)), ("name", base_codec::json_str(drive_base_name(path))), ("state", base_codec::json_str(state))])
 }
 
-fn drive_roots_view(data : String, viewer : DriveViewer) -> base_codec::Json {
+fn drive_roots_view_list(roots : Array[String], helper_files : Option[HelperFiles] = None, drive_state : Option[DriveHttpState] = None, cached_only : Bool = false) -> base_codec::Json {
   let out : Array[base_codec::Json] = []
-  for r in read_configured_roots_in_data(data, viewer) { out.push(drive_root_view(r)) }
+  for r in roots { out.push(drive_root_view(r, helper_files=helper_files, drive_state=drive_state, cached_only=cached_only)) }
   base_codec::json_arr(out)
+}
+
+fn drive_roots_view(data : String, viewer : DriveViewer, helper_files : Option[HelperFiles] = None, drive_state : Option[DriveHttpState] = None, cached_only : Bool = false) -> base_codec::Json {
+  drive_roots_view_list(read_configured_roots_in_data(data, viewer), helper_files=helper_files, drive_state=drive_state, cached_only=cached_only)
 }
 
 // GET /drive: its roots, what the viewer may do, and for one who reaches every folder, the home to start from; copies
 // into it, from its own folders or another station's, are made here (`transfers`).
-pub fn drive_view_json(w : World, data : String, viewer : DriveViewer) -> base_codec::Json {
+pub fn drive_view_json(w : World, data : String, viewer : DriveViewer, helper_files : Option[HelperFiles] = None, drive_state : Option[DriveHttpState] = None) -> base_codec::Json {
   let anywhere = viewer.home && viewer.allow_anywhere
   let fields : Array[(String, base_codec::Json)] = [
-    ("roots", drive_roots_view(data, viewer)),
+    ("roots", drive_roots_view(data, viewer, helper_files=helper_files, drive_state=drive_state)),
     ("manage", base_codec::json_bool(viewer.manage)),
     ("write", base_codec::json_bool(viewer.write)),
   ]
@@ -60,9 +180,18 @@ pub fn drive_view_json(w : World, data : String, viewer : DriveViewer) -> base_c
   base_codec::json_obj(fields)
 }
 
-// The overview's drive (api/overview.ts): the viewer's roots, and the home for one who reaches every folder.
-pub fn drive_overview_json(w : World, data : String, viewer : DriveViewer) -> base_codec::Json {
-  let fields : Array[(String, base_codec::Json)] = [("roots", drive_roots_view(data, viewer))]
+// The overview's drive (api/overview.ts): reads roots from in-memory `cfg` when provided (zero disk I/O)
+// and reads pre-warmed root states from `drive_state.helper_root_states` without blocking the actor.
+pub fn drive_overview_json(w : World, data : String, viewer : DriveViewer, drive_state : Option[DriveHttpState] = None, cfg : Option[base_codec::Json] = None) -> base_codec::Json {
+  let hf = match drive_state { Some(st) => st.get_helper_files(); None => None }
+  let roots = match cfg {
+    Some(c) => configured_roots_from_cfg(c, viewer)
+    None => read_configured_roots_in_data(data, viewer)
+  }
+  if let Some(st) = drive_state {
+    if roots.length() > 0 { st.request_roots_refresh(roots) }
+  }
+  let fields : Array[(String, base_codec::Json)] = [("roots", drive_roots_view_list(roots, helper_files=hf, drive_state=drive_state, cached_only=true))]
   if viewer.home && viewer.allow_anywhere {
     fields.push(("anywhere", base_codec::json_bool(true)))
     fields.push(("home", base_codec::json_str(drive_home(w))))
@@ -70,8 +199,12 @@ pub fn drive_overview_json(w : World, data : String, viewer : DriveViewer) -> ba
   base_codec::json_obj(fields)
 }
 
-fn drive_folder(name : String, path : String, disk : Bool) -> base_codec::Json {
-  let fields : Array[(String, base_codec::Json)] = [("name", base_codec::json_str(name)), ("path", base_codec::json_str(path)), ("unreadable", base_codec::json_bool(read_dir_names(path).is_none()))]
+fn drive_folder(name : String, path : String, disk : Bool, helper_files : Option[HelperFiles] = None) -> base_codec::Json {
+  let unreadable = match drive_helper_unreadable(path, helper_files) {
+    Some(u) => u
+    None => read_dir_names(path).is_none()
+  }
+  let fields : Array[(String, base_codec::Json)] = [("name", base_codec::json_str(name)), ("path", base_codec::json_str(path)), ("unreadable", base_codec::json_bool(unreadable))]
   if disk { fields.push(("disk", base_codec::json_bool(true))) }
   base_codec::json_obj(fields)
 }
@@ -112,20 +245,20 @@ fn drive_crumbs(at : String, home : String, words : host_upkeep::Words) -> base_
 }
 
 // Where a folder to pin usually is (drive.ts `places`): the home's own folders that are there, then the disks mounted.
-fn drive_places(home : String, words : host_upkeep::Words, prot : Array[String]) -> base_codec::Json {
-  let out : Array[base_codec::Json] = [drive_folder(words.tr("station.drive.place.home", []), home, false)]
+fn drive_places(home : String, words : host_upkeep::Words, prot : Array[String], helper_files : Option[HelperFiles] = None) -> base_codec::Json {
+  let out : Array[base_codec::Json] = [drive_folder(words.tr("station.drive.place.home", []), home, false, helper_files=helper_files)]
   for name in DRIVE_PLACES {
     let path = drive_join(home, name)
-    if drive_is_dir(path) { out.push(drive_folder(words.tr("station.drive.place." + name, []), path, false)) }
+    if drive_is_dir(path) { out.push(drive_folder(words.tr("station.drive.place." + name, []), path, false, helper_files=helper_files)) }
   }
   if hc_is_windows() == 1 {
     let mask = hc_win_drive_mask()
-    for i in 0..<26 {
+    for i in 2..<26 {
       if (mask & (1 << i)) == 0 { continue }
       let letter = StringBuilder()
       letter.write_char((65 + i).unsafe_to_char())
       let path = letter.to_string() + ":/"
-      if !is_protected_candidate(path, prot) { out.push(drive_folder(path, path, true)) }
+      if !is_protected_candidate(path, prot) { out.push(drive_folder(path, path, true, helper_files=helper_files)) }
     }
     return base_codec::json_arr(out)
   }
@@ -136,7 +269,7 @@ fn drive_places(home : String, words : host_upkeep::Words, prot : Array[String])
       let path = drive_join(mounts, name)
       let real = path_realpath_opt(path).unwrap_or(path)
       if !drive_is_dir(path) || real == "/" || is_protected_candidate(real, prot) { continue }
-      out.push(drive_folder(name, path, true))
+      out.push(drive_folder(name, path, true, helper_files=helper_files))
     }
   }
   base_codec::json_arr(out)
@@ -151,31 +284,106 @@ fn drive_volume_root(path : String) -> String {
   path.slice(0, 3)
 }
 
-// GET /drive/folders (drive.ts `folders`): the folders in `path` (the home when none) for one who reaches every folder
-// to pin one, hidden and protected ones left out, with the way there and the usual places to start from.
-fn drive_folders_json(w : World, data : String, viewer : DriveViewer, asked : String) -> Result[base_codec::Json, DriveErr] {
+fn drive_folders_with_backend(
+  prot : Array[String],
+  home : String,
+  words : host_upkeep::Words,
+  viewer : DriveViewer,
+  asked : String,
+  helper_files : Option[HelperFiles],
+  backend_opt : Option[HelperBackend],
+) -> Result[base_codec::Json, DriveErr] {
   if !(viewer.home && viewer.allow_anywhere) { return Err(d_err(403, "permission", "a read-only member does not pin folders")) }
-  let home = drive_home(w)
   let at = if asked == "" { home } else { asked }
   if !drive_absolute(at) { return Err(d_err(400, "invalid_request", "an absolute path")) }
   let at = if hc_is_windows() == 1 { at.replace("\\", "/") } else { at }
   let top = drive_volume_root(at)
   let at = if at.length() > top.length() && at.ends_with("/") { at.slice(0, at.length() - 1) } else { at }
-  let prot = protected_dirs(w, data)
-  let words = drive_words(w, data, viewer)
-  let listed = read_dir_names(at)
-  if listed.is_none() && !drive_is_dir(at) { return Err(d_err(404, "not_found", "folder not found")) }
-  let names = drive_sorted(listed.unwrap_or([]))
+  let mounts = match (helper_files, backend_opt) {
+    (Some(hf), Some(backend)) => hf.mounts_soon_with(backend.fetch_mounts)
+    (Some(hf), None) => hf.mounts_snapshot()
+    _ => []
+  }
+  let at_locked = match helper_files { Some(hf) => hf.protected_top_soon(at, mounts); None => None }
+  let visible : Array[(String, String)] = []
+  let mut at_unreadable = false
+  match (helper_files, backend_opt, at_locked) {
+    (Some(hf), Some(backend), Some(ptop)) => {
+      let root_scope = if !path_within(at, ptop) { ptop } else { at }
+      match hf.fs_list(backend, at, DRIVE_MOST_ENTRIES, [root_scope], prot, words) {
+        Ok((items, _)) => {
+          for item in items {
+            let (name, _, real, st_opt) = item
+            if name.starts_with(".") { continue }
+            match st_opt {
+              Some(st) if st.is_dir => {
+                let path = drive_join(at, name)
+                if !is_protected_candidate(real, prot) && !is_protected_candidate(path, prot) {
+                  visible.push((name, path))
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        Err(e) if e.code == "permission" => { at_unreadable = true }
+        Err(e) => return Err(e)
+      }
+    }
+    _ => {
+      let listed = read_dir_names(at)
+      if listed.is_none() && !drive_is_dir(at) { return Err(d_err(404, "not_found", "folder not found")) }
+      at_unreadable = listed.is_none()
+      for name in listed.unwrap_or([]) {
+        if name.starts_with(".") { continue }
+        let path = drive_join(at, name)
+        let real = path_realpath_opt(path).unwrap_or(path)
+        if !drive_is_dir(path) || is_protected_candidate(real, prot) || is_protected_candidate(path, prot) { continue }
+        visible.push((name, path))
+      }
+    }
+  }
+  for i in 1..<visible.length() {
+    let cur = visible[i]
+    let mut j = i
+    while j > 0 && natural_cmp(cur.0, visible[j - 1].0) < 0 {
+      visible[j] = visible[j - 1]
+      j = j - 1
+    }
+    visible[j] = cur
+  }
+  match (helper_files, backend_opt) {
+    (Some(hf), Some(backend)) => {
+      let to_check : Array[String] = []
+      for item in visible {
+        if let Some(pt) = hf.protected_top_soon(item.1, mounts) {
+          if !(hf.known(pt) is Some((_, "granted"))) && !to_check.contains(pt) { to_check.push(pt) }
+        }
+      }
+      if to_check.length() > 0 { hf.refresh_with(backend, to_check) }
+    }
+    _ => ()
+  }
   let entries : Array[base_codec::Json] = []
   let shown : Array[base_codec::Json] = []
-  for name in names {
-    if name.starts_with(".") { continue }
-    let path = drive_join(at, name)
-    let real = path_realpath_opt(path).unwrap_or(path)
-    if !drive_is_dir(path) || is_protected_candidate(real, prot) || is_protected_candidate(path, prot) { continue }
-    let unreadable = read_dir_names(path).is_none()
+  for item in visible {
+    let (name, path) = item
+    let child_locked = match helper_files { Some(hf) => hf.protected_top_soon(path, mounts); None => None }
+    let unreadable = match drive_helper_unreadable(path, helper_files) {
+      Some(u) => u
+      None => read_dir_names(path).is_none()
+    }
     let fields : Array[(String, base_codec::Json)] = [("name", base_codec::json_str(name)), ("path", base_codec::json_str(path)), ("unreadable", base_codec::json_bool(unreadable))]
-    if !unreadable && stat_follow(drive_join(path, ".git")).is_ok() { fields.push(("git", base_codec::json_bool(true))) }
+    if !unreadable && child_locked == at_locked {
+      let has_git = match (helper_files, backend_opt, at_locked) {
+        (Some(hf), Some(backend), Some(ptop)) => {
+          let root_scope = if !path_within(at, ptop) { ptop } else { at }
+          hf.fs_stat(backend, drive_join(path, ".git"), true, [root_scope], prot, words).is_ok()
+        }
+        _ => stat_follow(drive_join(path, ".git")).is_ok()
+      }
+      if has_git { fields.push(("git", base_codec::json_bool(true))) }
+    }
     entries.push(base_codec::json_obj(fields))
     shown.push(base_codec::json_str(name))
   }
@@ -186,16 +394,37 @@ fn drive_folders_json(w : World, data : String, viewer : DriveViewer, asked : St
     ("home", base_codec::json_str(home)),
     ("folders", base_codec::json_arr(shown)),
     ("entries", base_codec::json_arr(entries)),
-    ("unreadable", base_codec::json_bool(listed.is_none())),
+    ("unreadable", base_codec::json_bool(at_unreadable)),
     ("crumbs", drive_crumbs(at, home, words)),
-    ("places", drive_places(home, words, prot)),
+    ("places", drive_places(home, words, prot, helper_files=helper_files)),
   ]))
+}
+
+// GET /drive/folders (drive.ts `folders`): the folders in `path` (the home when none) for one who reaches every folder
+// to pin one, hidden and protected ones left out, with the way there and the usual places to start from.
+fn drive_folders_json(
+  w : World,
+  data : String,
+  viewer : DriveViewer,
+  asked : String,
+  helper_files : Option[HelperFiles] = None,
+  stop : host_runtime::CancelToken = host_runtime::CancelToken::new(),
+) -> Result[base_codec::Json, DriveErr] {
+  let home = match helper_files {
+    Some(hf) if hf.home != "" => hf.home
+    _ => drive_home(w)
+  }
+  let backend_opt = match helper_files {
+    Some(hf) => Some(hf.live_backend(w, stop))
+    None => None
+  }
+  drive_folders_with_backend(protected_dirs(w, data), home, drive_words(w, data, viewer), viewer, asked, helper_files, backend_opt)
 }
 
 // PUT /drive/roots (routes/drive.ts): pinned by a home member who may write (every folder theirs), the folders it names
 // there and none of the station's own data, kept in config.json `drive.roots` through host_upkeep's one writer; a
 // config.json that does not read is left as it is. Answered with the drive as it is then.
-fn drive_put_roots(w : World, data : String, viewer : DriveViewer, body_raw : String) -> Result[base_codec::Json, DriveErr] {
+fn drive_put_roots(w : World, data : String, viewer : DriveViewer, body_raw : String, helper_files : Option[HelperFiles] = None, drive_state : Option[DriveHttpState] = None) -> Result[base_codec::Json, DriveErr] {
   if !(viewer.home && viewer.allow_anywhere) { return Err(d_err(403, "permission", "a read-only member does not pin folders")) }
   let asked = match base_codec::json_parse(body_raw) {
     Ok(j) => match base_codec::json_get(j, "roots") { Some(Arr(xs)) => xs; _ => return Err(d_err(400, "invalid_request", "roots must be an array")) }
@@ -227,5 +456,5 @@ fn drive_put_roots(w : World, data : String, viewer : DriveViewer, body_raw : St
     base_codec::json_obj_set(cfg, "drive", base_codec::json_obj(drv))
     Ok(true)
   })
-  match written { Ok(_) => Ok(drive_view_json(w, data, viewer)); Err(e) => Err(d_err(500, "io", "config.json not written: " + e)) }
+  match written { Ok(_) => Ok(drive_view_json(w, data, viewer, helper_files=helper_files, drive_state=drive_state)); Err(e) => Err(d_err(500, "io", "config.json not written: " + e)) }
 }

@@ -62,6 +62,7 @@ test "runtime: auth.signOut forgets the account by its session though a refresh 
   let sess = signed_in_session(h)
   send(h, sess, "{\"id\":71,\"call\":\"auth.signOut\",\"params\":{\"account\":\"u-a\"}}")
   let out = so_logout(h)
+  account_switch_runtime_must(sess.core.prereg_blocked("u-a"), "logout keeps its block after withdrawal finishes")
   account_switch_runtime_must(call_header(out, "authorization") == "Bearer ref-a", "signed out at the cloud with its refresh token")
   // a refresh lands while the sign-out is out: disk and memory hold the rotated token, same session
   so_set_disk("u-a", "s-a", "ref-a2")
@@ -163,4 +164,230 @@ fn account_switch_runtime_must(cond : Bool, msg : String) -> Unit {
   if !cond {
     panic("check failed: " + msg)
   }
+}
+
+test "r5 P2: failed disk cred delete survives real account.switch A -> B -> A and retries delete on remount" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  let sids : Map[String, String] = Map::new()
+  sids.set("u-a", "s-a")
+  sids.set("u-b", "s-b")
+  set_accounts_file(base_codec::json_stringify(sync::serialize_stored_accounts([so_stored("u-a", "ref-a"), so_stored("u-b", "ref-b")], sessions=Some(sids))))
+  sync_mem_accounts_from_list(sess, [so_stored("u-a", "ref-a"), so_stored("u-b", "ref-b")], sids)
+
+  let ws_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+  // 1. Seed a persisted `cred:<ws>` in u-a's SQLite DB and record `(u-a, ws)` in session-level
+  //    `cred_disk_delete_failed` (simulating both delete & overwrite failing on a temporarily read-only DB).
+  let cred_json = "{\"device\":\"dev-1\",\"session\":\"s-a\",\"credential\":\"cred-old\",\"issued_at\":1000,\"expires_at\":9999999999,\"relay_url\":\"https://r1.example\"}"
+  match store::put_account_doc(sess.db, "cred:" + ws_id, cred_json) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("seed cred doc: " + e.to_string())
+  }
+  sess.cred_disk_delete_failed.set("u-a:" + ws_id, true)
+
+  // 2. Real `account.switch` u-a -> u-b: tears down u-a's `CloudSync` and mounts a new `CloudSync` for u-b.
+  send(h, sess, "{\"id\":101,\"call\":\"account.switch\",\"params\":{\"account\":\"u-b\"}}")
+  reply_storage(h, sync::host_pending_purges_key_for_sub("u-b"), None)
+  reply_storage(h, sync::HOST_PENDING_PURGES_KEY, None)
+  reply_storage(h, sync::person_lock_storage_key("u-b"), None)
+  account_switch_runtime_must(sess.core.db_account_sub == Some("u-b"), "switched to u-b")
+  account_switch_runtime_must(sess.cred_disk_delete_failed.get("u-a:" + ws_id).is_some(), "u-a pending delete survives switch to u-b")
+
+  // 3. Real `account.switch` u-b -> u-a: creates a brand-new `CloudSync` for u-a injected with
+  //    `sess.cred_disk_delete_failed`, which immediately retries and deletes stale `cred:<ws>` from u-a's DB!
+  send(h, sess, "{\"id\":102,\"call\":\"account.switch\",\"params\":{\"account\":\"u-a\"}}")
+  reply_storage(h, sync::host_pending_purges_key_for_sub("u-a"), None)
+  reply_storage(h, sync::HOST_PENDING_PURGES_KEY, None)
+  reply_storage(h, sync::person_lock_storage_key("u-a"), None)
+  account_switch_runtime_must(sess.core.db_account_sub == Some("u-a"), "switched back to u-a")
+  account_switch_runtime_must(sess.cred_disk_delete_failed.get("u-a:" + ws_id).is_none(), "pending delete retried and cleared on remount")
+  match store::get_account_doc(sess.db, "cred:" + ws_id) {
+    sql::SqlResult::Ok(None) => ()
+    sql::SqlResult::Ok(Some(v)) => panic("stale cred:<ws> must be deleted on remount, still found: " + v)
+    sql::SqlResult::Err(e) => panic("read cred doc: " + e.to_string())
+  }
+  // 4. Subsequent `fetch_member_credential_k(..., fresh=false)` on u-a's new `CloudSync` must hit Cloud!
+  match sess.cloud {
+    Some(cs) => {
+      let mut got = ""
+      let _ = h.rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        cs.fetch_member_credential_k(ws_id, "dev-1", 1200L, fn(ex : effect::Exit[sync::MemberCredential]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(c) => got = c.credential
+            _ => ()
+          }
+          k(effect::Exit::Succeeded(()))
+        }, fresh=false)
+      })
+      let _ = h.rt.run_ready()
+      account_switch_runtime_must(got == "", "must not synchronously return stale cred-old after switch A -> B -> A")
+      account_switch_runtime_must(h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + ws_id + "/credential").is_some(), "must fetch fresh credential from Cloud")
+    }
+    None => panic("no cloud bound to u-a after switch back")
+  }
+}
+
+test "r6 P2: fresh cred saved after earlier delete failure clears sub:ws marker and survives real account.switch A -> B -> A" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  let sids : Map[String, String] = Map::new()
+  sids.set("u-a", "s-a")
+  sids.set("u-b", "s-b")
+  set_accounts_file(base_codec::json_stringify(sync::serialize_stored_accounts([so_stored("u-a", "ref-a"), so_stored("u-b", "ref-b")], sessions=Some(sids))))
+  sync_mem_accounts_from_list(sess, [so_stored("u-a", "ref-a"), so_stored("u-b", "ref-b")], sids)
+
+  let ws_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+  // 1. Prior disk delete failed for `(u-a, ws_id)`.
+  sess.cred_disk_delete_failed.set("u-a:" + ws_id, true)
+
+  // 2. Fresh credential fetch succeeds and persists `cred-fresh` to u-a's SQLite DB -> MUST clear `"u-a:" + ws_id`!
+  match sess.cloud {
+    Some(cs) => {
+      let mut got = ""
+      let _ = h.rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        cs.fetch_member_credential_k(ws_id, "dev-1", 1000L, fn(ex : effect::Exit[sync::MemberCredential]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(c) => got = c.credential
+            _ => ()
+          }
+          k(effect::Exit::Succeeded(()))
+        }, fresh=true)
+      })
+      let _ = h.rt.run_ready()
+      match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + ws_id + "/credential") {
+        Some(c) => h.reply(c, 200, "{\"credential\":\"cred-fresh\",\"issued_at\":1000,\"expires_at\":9999999999,\"relay_url\":\"https://r1.example\"}")
+        None => panic("expected credential fetch for u-a")
+      }
+      account_switch_runtime_must(got == "cred-fresh", "got fresh credential")
+      account_switch_runtime_must(sess.cred_disk_delete_failed.get("u-a:" + ws_id).is_none(), "save_persisted_cred must clear sub:ws delete_failed marker")
+    }
+    None => panic("no cloud bound to u-a")
+  }
+
+  // 3. Real `account.switch` u-a -> u-b -> u-a: new `CloudSync` for u-a MUST preserve `cred-fresh` on disk!
+  send(h, sess, "{\"id\":111,\"call\":\"account.switch\",\"params\":{\"account\":\"u-b\"}}")
+  reply_storage(h, sync::host_pending_purges_key_for_sub("u-b"), None)
+  reply_storage(h, sync::HOST_PENDING_PURGES_KEY, None)
+  reply_storage(h, sync::person_lock_storage_key("u-b"), None)
+  account_switch_runtime_must(sess.core.db_account_sub == Some("u-b"), "switched to u-b")
+
+  send(h, sess, "{\"id\":112,\"call\":\"account.switch\",\"params\":{\"account\":\"u-a\"}}")
+  reply_storage(h, sync::host_pending_purges_key_for_sub("u-a"), None)
+  reply_storage(h, sync::HOST_PENDING_PURGES_KEY, None)
+  reply_storage(h, sync::person_lock_storage_key("u-a"), None)
+  account_switch_runtime_must(sess.core.db_account_sub == Some("u-a"), "switched back to u-a")
+
+  match store::get_account_doc(sess.db, "cred:" + ws_id) {
+    sql::SqlResult::Ok(Some(v)) => account_switch_runtime_must(v.contains("cred-fresh"), "cred-fresh must remain intact on disk after switch A -> B -> A, got: " + v)
+    sql::SqlResult::Ok(None) => panic("expected cred-fresh to survive switch A -> B -> A, but it was deleted")
+    sql::SqlResult::Err(e) => panic("expected cred-fresh to survive switch A -> B -> A, sql err: " + e.to_string())
+  }
+}
+
+fn sign_out_with_mesh(stop_during_withdrawal : Bool) -> Unit {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  rsm_answer_me(h, rsm_me([IT_WS1], ["https://relay.example.com"], [], []))
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let addr = IT_WS1 + "/" + IT_ST1
+  let old_mesh = match sess.slots.station_mesh {
+    Some(mesh) => mesh
+    None => panic("the departing account has a mesh")
+  }
+  rv_must(sess.hub_pool.is_some(), "runtime attached the station")
+  let outgoing = sess.mesh_transports[addr]
+  pr_answer_store_and_binds(h)
+  phone_shell_handle(h, ct_shell_op(h, "iroh.connect"), 7001)
+  let credential = ct_take(h, IT_ORIGIN + "/v1/workspaces/" + IT_WS1 + "/credential")
+  h.reply(credential, 200, "{\"credential\":\"test-credential\",\"issued_at\":1000,\"expires_at\":4102444800}")
+  phone_shell_handle(h, phone_shell_take(h, "conn.openBi", 7001), 7101)
+  phone_shell_reply(h, phone_shell_take(h, "istream.write", 7101), base_codec::json_obj([]))
+  phone_shell_reply(h, phone_shell_take(h, "istream.read", 7101), base_codec::json_obj([]), bytes=Some("{\"ok\":true}\n".to_bytes()))
+
+  let (departing_link, _) = outgoing.live_link_identity()
+  rv_must(departing_link > 0, "the departing connection is admitted")
+  let identity = DeviceIdentity::new(runtime_identity_keep(sess.sh))
+  let personal = runtime_personal_host(sess, identity)
+  sess.core.set_personal_host(sync::PersonalHost::{ ..personal, read: fn(_, k) { k(Ok(None)) }, prereg_drop: fn(_, k) { k(Ok(())) } })
+  let held : Array[(Result[Option[Bytes], String]) -> Unit] = []
+  let receipts = sync::prereg_sent_key("u-a")
+  let host = runtime_vault_host(sess)
+  sess.core.set_vault_host(sync::VaultHost::{
+    ..host,
+    storage_get: fn(key, k) { if key == receipts { held.push(k) } else { k(Ok(None)) } },
+    storage_set: fn(_, _, k) { k(Ok(())) },
+    storage_delete: fn(_, k) { k(Ok(())) },
+  })
+  if !stop_during_withdrawal {
+    let sessions : Map[String, String] = Map::new()
+    sessions.set("u-a", "s-a")
+    sessions.set("u-b", "s-b")
+    let accounts = [so_stored("u-a", "ref-a"), so_stored("u-b", "ref-b")]
+    set_accounts_file(base_codec::json_stringify(sync::serialize_stored_accounts(accounts, sessions=Some(sessions))))
+    sync_mem_accounts_from_list(sess, accounts, sessions)
+  }
+  let epoch = sess.core.account_epoch
+  send(h, sess, "{\"id\":71,\"call\":\"auth.signOut\",\"params\":{\"account\":\"u-a\"}}")
+  rv_must(held.length() == 1, "the Vault receipt read is pending")
+  let logout = match h.take_fetch(IT_ORIGIN + "/v1/auth/logout") {
+    Some(call) => call
+    None => panic("cloud logout starts before the receipt read returns")
+  }
+  h.reply(logout, 204, "")
+  if stop_during_withdrawal {
+    rv_must(sess.core.db_account_sub.is_none(), "logout left the runtime signed out")
+  } else {
+    reply_storage(h, sync::host_pending_purges_key_for_sub("u-b"), None)
+    reply_storage(h, sync::HOST_PENDING_PURGES_KEY, None)
+    reply_storage(h, sync::person_lock_storage_key("u-b"), None)
+    rv_must(sess.core.db_account_sub == Some("u-b"), "logout mounted the next account")
+  }
+  rv_must(emitted("\"id\":71,\"ok\":null") == 1, "foreground logout finishes before the receipt read")
+  rv_must(sess.core.prereg_blocked("u-a"), "the unfinished withdrawal still holds its own block")
+  if sess.mesh_transports.get(addr) is Some(next_transport) {
+    let (next_link, _) = next_transport.live_link_identity()
+    rv_must(next_link != departing_link, "a remounted station never reuses the departing connection")
+  }
+  rv_must(!old_mesh.is_closed(), "the departing station mesh stays open for withdrawal")
+
+  if stop_during_withdrawal {
+    rv_must(sess.mesh_transports.length() == 0 && sess.hub_pool.is_none() && sess.slots.station_mesh.is_none(), "the signed-out context has no live mesh or Hub pool")
+    stop_runtime_session(sess)
+    rv_must(old_mesh.is_closed() && !sess.sign_out_routes.contains(epoch), "stop closes the detached routes immediately")
+    return
+  }
+
+  // Ignore the event stream's earlier open. The new open must use the departing account's connection.
+  for call in h.held {
+    if call.op == "conn.openBi" { call.taken = true }
+  }
+  let finish_read = held[0]
+  finish_read(Ok(Some(("{\"" + addr + "\":{\"fp\":\"registered\",\"at\":1}}").to_bytes())))
+  let _ = h.rt.run_ready()
+  phone_shell_handle(h, phone_shell_take(h, "conn.openBi", 7001), 7102)
+  let deletion = phone_shell_take(h, "istream.write", 7102)
+  let request = phone_shell_bytes(deletion)
+  rv_must(request.contains("\"method\":\"DELETE\"") && request.contains("\"path\":\"/admin/api/lock/device-keys\""), "the departing station connection receives the Vault withdrawal")
+  rv_must(sess.core.prereg_blocked("u-a") && !old_mesh.is_closed(), "withdrawal holds the routes until the station replies")
+  phone_shell_reply(h, deletion, base_codec::json_obj([]))
+  let watermark = phone_shell_take(h, "istream.write", 7102)
+  rv_must(phone_shell_bytes(watermark).contains("\"at\":"), "withdrawal carries its revocation watermark")
+  phone_shell_reply(h, watermark, base_codec::json_obj([]))
+  phone_shell_reply(h, phone_shell_take(h, "istream.finish", 7102), base_codec::json_obj([]))
+  phone_shell_reply(h, phone_shell_take(h, "istream.read", 7102), base_codec::json_obj([]), bytes=Some("{\"status\":204,\"headers\":{}}\n".to_bytes()))
+  phone_shell_reply(h, phone_shell_take(h, "istream.read", 7102), base_codec::json_obj([]))
+  rv_must(!sess.core.prereg_blocked("u-a"), "the station reply releases the final block")
+  rv_must(old_mesh.is_closed() && !sess.sign_out_routes.contains(epoch), "withdrawal closes and releases the detached routes")
+  if sess.slots.station_mesh is Some(next_mesh) {
+    rv_must(!next_mesh.is_closed(), "closing the departing routes leaves the next account's mesh open")
+  }
+}
+
+test "runtime: auth.signOut withdraws preregistration over its departing mesh after logout" {
+  sign_out_with_mesh(false)
+}
+
+test "runtime: stopping during auth.signOut closes the departing mesh" {
+  sign_out_with_mesh(true)
 }

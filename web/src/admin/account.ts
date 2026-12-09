@@ -1,10 +1,9 @@
-// Which signed-in account is the console's admin: each is asked once per page load (`admin.me`). A 404 or 403 is a
-// no for good; anything else (the network, a 5xx, too many asks) is asked again a little later, twice, and then said as
-// what failed with a way to try again, never as 没有权限.
+// Probe each signed-in account on page load. The core publishes later access decisions as its events socket reconnects.
 import { useEffect, useState } from "preact/hooks";
 import { useAccounts, type Account } from "../cloud/accounts.ts";
 import { admin } from "../cloud/api.ts";
 import type { CoreError } from "../core/client.ts";
+import { core } from "../core/react.ts";
 
 type Known = "yes" | "no";
 /** Each account's answer, once it is one (a failure that may pass is not kept). */
@@ -54,13 +53,22 @@ export function useAdminAccount(): { account: Account | null | undefined; error:
   useEffect(() => {
     let current = true;
     setError(null);
-    for (const account of list ?? []) {
-      ask(account.sub).then(
-        (answer) => { if (current) setKnown((k) => (k[account.sub] === answer ? k : { ...k, [account.sub]: answer })); },
-        (e: unknown) => { if (current) setError(e instanceof Error ? e : new Error(String(e))); },
-      );
-    }
-    return () => { current = false; };
+    const stops = (list ?? []).map(({ sub }) => {
+      const heard = (answer: Known) => {
+        if (!current) return;
+        answers.set(sub, answer);
+        setKnown((k) => (k[sub] === answer ? k : { ...k, [sub]: answer }));
+      };
+      const stop = core().subscribe({ topic: "admin", account: sub, list: "me" }, () => heard("yes"), (error) => {
+        if (error.status === 401 || error.status === 403 || error.status === 404) heard("no");
+      });
+      ask(sub).then(heard, (e: unknown) => { if (current) setError(e instanceof Error ? e : new Error(String(e))); });
+      return stop;
+    });
+    return () => {
+      current = false;
+      for (const stop of stops) stop();
+    };
   }, [list, round]);
   const retry = () => { setError(null); setRound((n) => n + 1); };
   if (!list) return { account: undefined, error: null, retry };

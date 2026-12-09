@@ -78,7 +78,11 @@ function who(person: Json, ref: string | null): string | null {
   return ref;
 }
 
-const cut = (value: unknown, max: number): string | null => (typeof value === "string" && value !== "" ? [...value].slice(0, max).join("") : null);
+const cut = (value: unknown, max: number): string | null => {
+  if (typeof value !== "string" || value === "") return null;
+  if (value.length <= max) return value;
+  return [...value].slice(0, max).join("");
+};
 
 /// A chat's state as a Comma Task's status: at work, waiting for a person, done, archived.
 function statusOf(chat: Json): string {
@@ -93,33 +97,77 @@ function statusOf(chat: Json): string {
 /// noon gave that day's afternoon alone and wrote it over the whole day's rows.
 export const buildFrom = (now: number): number => Math.floor((now - BUILD_DAYS * DAY_MS) / DAY_MS) * DAY_MS;
 
-/// One station's Stats index rows, by key.
-export function statsRowsOf(given: StationRows, fromDay: string): Map<string, { kind: string; json: string }> {
+const BUILD_ROW_YIELD = 2_000;
+const LOOKUP_BATCH = 500;
+const KNOWN_CACHE_FLOOR = 100_000;
+const utf8Bytes = (key: Uint8Array): string => Buffer.from(key.buffer, key.byteOffset, key.byteLength).toString("utf8");
+const hexBytes = (key: Uint8Array): string => Buffer.from(key.buffer, key.byteOffset, key.byteLength).toString("hex");
+const isDirectKey = (key: string): boolean => !key.includes("\uFFFD") && key.isWellFormed();
+
+const dbSanctioned = new WeakMap<DatabaseSync, number>();
+const getSanctioned = (db: DatabaseSync): number => dbSanctioned.get(db) ?? 0;
+function addSanctioned(db: DatabaseSync, delta: number): number {
+  const next = getSanctioned(db) + delta;
+  dbSanctioned.set(db, next);
+  return next;
+}
+const readTotalChanges = (db: DatabaseSync): number =>
+  (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+const readDataVersion = (db: DatabaseSync): number =>
+  (db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
+const readSchemaVersion = (db: DatabaseSync): number =>
+  (db.prepare("PRAGMA schema_version").get() as { schema_version: number }).schema_version;
+
+function noteOwnWrite<T>(db: DatabaseSync, fn: () => T): T {
+  const before = readTotalChanges(db);
+  const result = fn();
+  const delta = readTotalChanges(db) - before;
+  if (delta > 0) addSanctioned(db, delta);
+  return result;
+}
+
+function addStatsUsageRow(
+  r: Json,
+  fromDay: string,
+  at: string[],
+  station: Json,
+  people: Json,
+  rows: Map<string, { kind: string; json: string }>,
+): void {
+  if (typeof r?.day !== "string" || typeof r?.session !== "string" || r.day < fromDay) return;
+  const row = {
+    day: r.day, session: r.session, thread: r.thread ?? null, person: who(people[r.person], r.person ?? null), personRef: r.person ?? null,
+    account: r.account ?? null, runtime: r.runtime, model: r.model ?? null, calls: r.calls, input: r.input, cacheRead: r.cacheRead,
+    cacheWrite: r.cacheWrite, output: r.output, cost: r.cost ?? null, fast: r.fast === true, ...station,
+  };
+  // Keyed as the station groups them (usagegroups.pion: day, session, thread, person, account, runtime, model, Fast):
+  // two chats of one session, or its Fast and standard calls, on one day are two rows, never one written over the other.
+  const key = [SOURCE, "usage", ...at, r.day, r.session, String(r.thread ?? ""), r.person ?? "", r.account ?? "", r.runtime, r.model ?? "", r.fast === true ? "1" : "0"];
+  rows.set(key.join(SEP), { kind: "usage", json: JSON.stringify(row) });
+}
+
+function addStatsChatRow(c: Json, at: string[], station: Json, rows: Map<string, { kind: string; json: string }>): void {
+  if (typeof c?.thread !== "number") return;
+  const row = {
+    thread: c.thread, surface: c.surface ?? "unknown", title: c.title ?? "", state: c.state ?? null,
+    creator: c.creator === null || c.creator === undefined ? null : who(c.creator, c.creator.ref ?? null),
+    createdAt: c.createdAt ?? 0, lastActiveAt: c.lastActiveAt ?? 0, archived: c.archived === true, agents: c.agents ?? [], ...station,
+  };
+  rows.set([SOURCE, "task", ...at, String(c.thread)].join(SEP), { kind: "task", json: JSON.stringify(row) });
+}
+
+function fillStatsRows(given: StationRows, fromDay: string, rows: Map<string, { kind: string; json: string }>): void {
   const at = given.station === undefined ? [] : [`@${given.station}`];
   const station = given.station === undefined ? {} : { station: given.station };
   const people = given.usage?.people ?? {};
+  for (const r of Array.isArray(given.usage?.rows) ? given.usage.rows : []) addStatsUsageRow(r, fromDay, at, station, people, rows);
+  for (const c of given.chats) addStatsChatRow(c, at, station, rows);
+}
+
+/// One station's Stats index rows, by key.
+export function statsRowsOf(given: StationRows, fromDay: string): Map<string, { kind: string; json: string }> {
   const rows = new Map<string, { kind: string; json: string }>();
-  for (const r of Array.isArray(given.usage?.rows) ? given.usage.rows : []) {
-    if (typeof r?.day !== "string" || typeof r?.session !== "string" || r.day < fromDay) continue;
-    const row = {
-      day: r.day, session: r.session, thread: r.thread ?? null, person: who(people[r.person], r.person ?? null), personRef: r.person ?? null,
-      account: r.account ?? null, runtime: r.runtime, model: r.model ?? null, calls: r.calls, input: r.input, cacheRead: r.cacheRead,
-      cacheWrite: r.cacheWrite, output: r.output, cost: r.cost ?? null, fast: r.fast === true, ...station,
-    };
-    // Keyed as the station groups them (usagegroups.pion: day, session, thread, person, account, runtime, model, Fast):
-    // two chats of one session, or its Fast and standard calls, on one day are two rows, never one written over the other.
-    const key = [SOURCE, "usage", ...at, r.day, r.session, String(r.thread ?? ""), r.person ?? "", r.account ?? "", r.runtime, r.model ?? "", r.fast === true ? "1" : "0"];
-    rows.set(key.join(SEP), { kind: "usage", json: JSON.stringify(row) });
-  }
-  for (const c of given.chats) {
-    if (typeof c?.thread !== "number") continue;
-    const row = {
-      thread: c.thread, surface: c.surface ?? "unknown", title: c.title ?? "", state: c.state ?? null,
-      creator: c.creator === null || c.creator === undefined ? null : who(c.creator, c.creator.ref ?? null),
-      createdAt: c.createdAt ?? 0, lastActiveAt: c.lastActiveAt ?? 0, archived: c.archived === true, agents: c.agents ?? [], ...station,
-    };
-    rows.set([SOURCE, "task", ...at, String(c.thread)].join(SEP), { kind: "task", json: JSON.stringify(row) });
-  }
+  fillStatsRows(given, fromDay, rows);
   return rows;
 }
 
@@ -223,23 +271,29 @@ function connectParticipantsFields(chat: Json): Json {
 /// A chat's link in the app, as Comma takes one: https, at most MAX_URL.
 const urlOf = (url: unknown): Json => (typeof url === "string" && url.startsWith("https://") && url.length <= MAX_URL ? { url } : {});
 
+function addTaskRow(c: Json, stationId: string | undefined, rows: Map<string, { kind: string; json: string }>): void {
+  if (typeof c?.thread !== "number") return;
+  const ref = chatRef(c.thread, stationId);
+  const agent = Array.isArray(c.agents) ? c.agents[0] : undefined;
+  const row = {
+    task: ref, title: cut(c.title, MAX_TITLE) ?? "", status: statusOf(c), surface: c.surface ?? "unknown",
+    created_by: cut(c.creator === null || c.creator === undefined ? null : who(c.creator, c.creator.ref ?? null), MAX_TEXT),
+    created_at: c.createdAt ?? 0, last_activity_at: c.lastActiveAt ?? c.createdAt ?? 0,
+    runtime: cut(agent?.runtime, 40), model: cut(agent?.model, 120), ...(stationId === undefined ? {} : { station: stationId }),
+    ...attentionFields(c), ...urlOf(c.url), ...(c.router === true ? { router: true } : {}), ...participantsFields(c),
+    ...routerConnectsFields(c), ...connectParticipantsFields(c),
+  };
+  rows.set(ref, { kind: "task", json: JSON.stringify(row) });
+}
+
+function fillTaskRows(given: StationRows, rows: Map<string, { kind: string; json: string }>): void {
+  for (const c of given.chats) addTaskRow(c, given.station, rows);
+}
+
 /// One station's Task index rows, by their chat's ref: what Comma lists of a Task, never its messages.
 export function taskRowsOf(given: StationRows): Map<string, { kind: string; json: string }> {
   const rows = new Map<string, { kind: string; json: string }>();
-  for (const c of given.chats) {
-    if (typeof c?.thread !== "number") continue;
-    const ref = chatRef(c.thread, given.station);
-    const agent = Array.isArray(c.agents) ? c.agents[0] : undefined;
-    const row = {
-      task: ref, title: cut(c.title, MAX_TITLE) ?? "", status: statusOf(c), surface: c.surface ?? "unknown",
-      created_by: cut(c.creator === null || c.creator === undefined ? null : who(c.creator, c.creator.ref ?? null), MAX_TEXT),
-      created_at: c.createdAt ?? 0, last_activity_at: c.lastActiveAt ?? c.createdAt ?? 0,
-      runtime: cut(agent?.runtime, 40), model: cut(agent?.model, 120), ...(given.station === undefined ? {} : { station: given.station }),
-      ...attentionFields(c), ...urlOf(c.url), ...(c.router === true ? { router: true } : {}), ...participantsFields(c),
-      ...routerConnectsFields(c), ...connectParticipantsFields(c),
-    };
-    rows.set(ref, { kind: "task", json: JSON.stringify(row) });
-  }
+  fillTaskRows(given, rows);
   return rows;
 }
 
@@ -252,6 +306,16 @@ export class RevIndex {
   /// What each connection's Comma holds: tombstones go once every one holds them.
   readonly #held = new Map<string | symbol, number>();
   #guarded = false;
+  #cacheDataVersion = -1;
+  #cacheSchemaVersion = -1;
+  #cacheRev = -1;
+  #cacheTotalChanges = -1;
+  #cacheSanctioned = -1;
+  #txPending = false;
+  #complete = false;
+  #orderDirty = false;
+  #maxRowid = 0n;
+  readonly #known = new Map<string, { rowid: bigint; keyBytes: Uint8Array | null; json: string }>();
   readonly ready: Promise<void>;
 
   constructor(db: DatabaseSync, name: string, ready: Promise<void> = Promise.resolve()) {
@@ -262,6 +326,30 @@ export class RevIndex {
       CREATE TABLE IF NOT EXISTS ${name} (key TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, rev INTEGER NOT NULL,
         json TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS ${name}_rev ON ${name} (rev);`);
+  }
+
+  invalidateCache(): void {
+    this.#cacheDataVersion = -1;
+    this.#cacheSchemaVersion = -1;
+    this.#cacheRev = -1;
+    this.#cacheTotalChanges = -1;
+    this.#cacheSanctioned = -1;
+    this.#txPending = false;
+    this.#complete = false;
+    this.#orderDirty = false;
+    this.#maxRowid = 0n;
+    this.#known.clear();
+  }
+
+  /// Marks a cache populated inside a caller-managed transaction as committed. If `write()` ran inside a transaction
+  /// that never calls `commitCache()` (for example after an external `ROLLBACK`), the next `write()` invalidates.
+  commitCache(): void {
+    if (!this.#txPending) return;
+    if ((readTotalChanges(this.#db) - this.#cacheTotalChanges) !== (getSanctioned(this.#db) - this.#cacheSanctioned)) {
+      this.invalidateCache();
+      return;
+    }
+    this.#txPending = false;
   }
 
   /// Install after the old process exits: taking a schema write lock during startup could prevent handover itself.
@@ -282,7 +370,7 @@ export class RevIndex {
     let epoch = this.#meta("epoch");
     if (epoch === null) {
       epoch = randomBytes(16).toString("hex");
-      this.#setMeta("epoch", epoch);
+      noteOwnWrite(this.#db, () => this.#setMeta("epoch", epoch!));
     }
     // Earlier senders truncated the NUL-delimited stats keys. A new wire epoch makes Comma rebuild its copy, while
     // an older process still handing over continues to see its own epoch in the shared database.
@@ -309,7 +397,9 @@ export class RevIndex {
     const throughAll = Math.min(...this.#held.values());
     // The trigger records the highest tombstone actually removed in the same statement's transaction, including
     // deletes from older processes. Avoid a separate search of all acknowledged rows when there is nothing to delete.
-    this.#db.prepare(`DELETE FROM ${this.#name} WHERE removed = 1 AND rev <= ?`).run(throughAll);
+    noteOwnWrite(this.#db, () => {
+      this.#db.prepare(`DELETE FROM ${this.#name} WHERE removed = 1 AND rev <= ?`).run(throughAll);
+    });
   }
 
   /// A socket is a distinct reader even when it is replacing a previous socket of the same connect.
@@ -340,28 +430,223 @@ export class RevIndex {
   write(given: Map<string, { kind: string; json: string }>, drop: (row: Json) => boolean,
     candidates?: () => { key: Uint8Array; json: string }[]): number {
     let rev = this.rev();
+    const dv = readDataVersion(this.#db);
+    const sv = readSchemaVersion(this.#db);
+    const tcBefore = readTotalChanges(this.#db);
+    const sanctionedBefore = getSanctioned(this.#db);
+    if (
+      this.#txPending
+      || this.#cacheDataVersion !== dv
+      || this.#cacheSchemaVersion !== sv
+      || this.#cacheRev !== rev
+      || this.#cacheTotalChanges < 0
+      || (tcBefore - this.#cacheTotalChanges) !== (sanctionedBefore - this.#cacheSanctioned)
+    ) {
+      this.invalidateCache();
+    }
+
     let changed = 0;
-    const get = this.#db.prepare(`SELECT json, removed FROM ${this.#name} WHERE key = ?`);
-    const put = this.#db.prepare(
+    let put: ReturnType<DatabaseSync["prepare"]> | null = null;
+    const putStmt = () => (put ??= this.#db.prepare(
       `INSERT INTO ${this.#name} (key, source, kind, rev, json, removed) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT (key) DO UPDATE SET rev = excluded.rev, json = excluded.json, removed = 0`,
-    );
-    for (const [key, row] of given) {
-      const had = get.get(key) as { json: string; removed: number } | undefined;
-      if (had !== undefined && had.removed === 0 && had.json === row.json) continue;
-      put.run(key, SOURCE, row.kind, ++rev, row.json);
-      changed++;
+    ));
+    let getRowid: ReturnType<DatabaseSync["prepare"]> | null = null;
+    const readRowid = (key: string): bigint => {
+      if (getRowid === null) {
+        getRowid = this.#db.prepare(`SELECT rowid AS id FROM ${this.#name} WHERE key = ?`);
+        getRowid.setReadBigInts(true);
+      }
+      return (getRowid.get(key) as { id: bigint }).id;
+    };
+    let tombstone: ReturnType<DatabaseSync["prepare"]> | null = null;
+    const tombstoneStmt = () => (tombstone ??= this.#db.prepare(`UPDATE ${this.#name} SET removed = 1, rev = ? WHERE key = CAST(? AS TEXT)`));
+    const finishCache = () => {
+      const tcAfter = readTotalChanges(this.#db);
+      const sanctionedAfter = addSanctioned(this.#db, tcAfter - tcBefore);
+      this.#cacheDataVersion = dv;
+      this.#cacheSchemaVersion = sv;
+      this.#cacheRev = rev;
+      this.#cacheTotalChanges = tcAfter;
+      this.#cacheSanctioned = sanctionedAfter;
+      this.#txPending = Boolean(this.#db.isTransaction);
+    };
+
+    try {
+      let allGivenDirect = true;
+      for (const key of given.keys()) {
+        if (!isDirectKey(key)) { allGivenDirect = false; break; }
+      }
+
+      // Warm complete-table fast path (e.g. steady-state task_index): 0 table scans (only PK rowid lookups on newly added keys).
+      if (this.#complete && candidates === undefined && allGivenDirect) {
+        for (const [key, row] of given) {
+          const cur = this.#known.get(key);
+          if (cur !== undefined && cur.json === row.json) continue;
+          putStmt().run(key, SOURCE, row.kind, ++rev, row.json);
+          changed++;
+          if (cur !== undefined) {
+            cur.json = row.json;
+          } else {
+            const rowid = readRowid(key);
+            if (rowid < this.#maxRowid) this.#orderDirty = true;
+            else this.#maxRowid = rowid;
+            this.#known.set(key, { rowid, keyBytes: null, json: row.json });
+          }
+        }
+        if (this.#known.size > given.size) {
+          if (this.#orderDirty) {
+            const ordered = [...this.#known.entries()].sort((a, b) => (a[1].rowid < b[1].rowid ? -1 : a[1].rowid > b[1].rowid ? 1 : 0));
+            this.#known.clear();
+            for (const [k, v] of ordered) this.#known.set(k, v);
+            this.#orderDirty = false;
+          }
+          for (const [key, entry] of this.#known) {
+            if (given.has(key)) continue;
+            if (!drop(JSON.parse(entry.json))) continue;
+            tombstoneStmt().run(++rev, entry.keyBytes ?? Buffer.from(key, "utf8"));
+            this.#known.delete(key);
+            changed++;
+          }
+        }
+        if (changed > 0) this.#setMeta("rev", String(rev));
+        finishCache();
+        return changed;
+      }
+
+      // Cold or scoped path: read active candidates before writing so unchanged rows compare in memory.
+      // Rows not in `given` are untouched by `put`, so the tombstone candidate set and rowid order are identical.
+      let kept: { key: Uint8Array; json: string }[];
+      let allKeptDirect = true;
+      const keptDecoded: (string | null)[] = [];
+      if (candidates === undefined) {
+        this.#known.clear();
+        this.#complete = false;
+        this.#orderDirty = false;
+        this.#maxRowid = 0n;
+        const scanStmt = this.#db.prepare(`SELECT rowid AS id, CAST(key AS BLOB) AS key, json FROM ${this.#name} WHERE removed = 0 ORDER BY rowid`);
+        scanStmt.setReadBigInts(true);
+        const rows = scanStmt.all() as { id: bigint; key: Uint8Array; json: string }[];
+        kept = rows;
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i]!;
+          const dk = utf8Bytes(row.key);
+          if (dk.includes("\uFFFD")) {
+            keptDecoded.push(null);
+            allKeptDirect = false;
+          } else {
+            keptDecoded.push(dk);
+            this.#known.set(dk, { rowid: row.id, keyBytes: row.key, json: row.json });
+            if (row.id > this.#maxRowid) this.#maxRowid = row.id;
+          }
+        }
+      } else {
+        kept = candidates();
+        for (let i = 0; i < kept.length; i++) {
+          const row = kept[i]!;
+          const dk = utf8Bytes(row.key);
+          if (dk.includes("\uFFFD")) {
+            keptDecoded.push(null);
+            allKeptDirect = false;
+          } else {
+            keptDecoded.push(dk);
+            const prev = this.#known.get(dk);
+            if (prev !== undefined) {
+              prev.keyBytes = row.key;
+              prev.json = row.json;
+            } else {
+              this.#known.set(dk, { rowid: 0n, keyBytes: row.key, json: row.json });
+            }
+          }
+        }
+      }
+
+      let get: ReturnType<DatabaseSync["prepare"]> | null = null;
+      if (candidates !== undefined && given.size > 0) {
+        // `candidates()` may omit active rows (e.g. stats task rows or chats-only builds); batch-lookup only uncached ones.
+        const missing: string[] = [];
+        for (const key of given.keys()) {
+          if (isDirectKey(key) && !this.#known.has(key)) missing.push(key);
+        }
+        if (missing.length > 0) {
+          let batchStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+          const placeholders = (n: number) => Array(n).fill("?").join(",");
+          for (let off = 0; off < missing.length; off += LOOKUP_BATCH) {
+            const end = Math.min(off + LOOKUP_BATCH, missing.length);
+            const size = end - off;
+            if (size <= 8) {
+              get ??= this.#db.prepare(`SELECT json, removed FROM ${this.#name} WHERE key = ?`);
+              for (let i = off; i < end; i++) {
+                const key = missing[i]!;
+                const had = get.get(key) as { json: string; removed: number } | undefined;
+                if (had !== undefined && had.removed === 0) {
+                  this.#known.set(key, { rowid: 0n, keyBytes: null, json: had.json });
+                }
+              }
+              continue;
+            }
+            const stmt = size === LOOKUP_BATCH
+              ? (batchStmt ??= this.#db.prepare(`SELECT CAST(key AS BLOB) AS key, json FROM ${this.#name} WHERE removed = 0 AND key IN (${placeholders(LOOKUP_BATCH)})`))
+              : this.#db.prepare(`SELECT CAST(key AS BLOB) AS key, json FROM ${this.#name} WHERE removed = 0 AND key IN (${placeholders(size)})`);
+            const slice = missing.slice(off, end);
+            for (const r of stmt.all(...slice) as { key: Uint8Array; json: string }[]) {
+              this.#known.set(utf8Bytes(r.key), { rowid: 0n, keyBytes: r.key, json: r.json });
+            }
+          }
+        }
+      }
+
+      const trackComplete = candidates === undefined && allKeptDirect && allGivenDirect;
+      let fallbackHex: Set<string> | null = null;
+      for (const [key, row] of given) {
+        if (!isDirectKey(key)) {
+          fallbackHex ??= new Set();
+          fallbackHex.add(Buffer.from(key).toString("hex"));
+          get ??= this.#db.prepare(`SELECT json, removed FROM ${this.#name} WHERE key = ?`);
+          const had = get.get(key) as { json: string; removed: number } | undefined;
+          if (had !== undefined && had.removed === 0 && had.json === row.json) continue;
+          putStmt().run(key, SOURCE, row.kind, ++rev, row.json);
+          changed++;
+          continue;
+        }
+        const cur = this.#known.get(key);
+        if (cur !== undefined && cur.json === row.json) continue;
+        putStmt().run(key, SOURCE, row.kind, ++rev, row.json);
+        changed++;
+        if (cur !== undefined) {
+          cur.json = row.json;
+        } else if (trackComplete) {
+          const rowid = readRowid(key);
+          if (rowid < this.#maxRowid) this.#orderDirty = true;
+          else this.#maxRowid = rowid;
+          this.#known.set(key, { rowid, keyBytes: null, json: row.json });
+        } else {
+          this.#known.set(key, { rowid: 0n, keyBytes: null, json: row.json });
+        }
+      }
+
+      for (let i = 0; i < kept.length; i++) {
+        const k = kept[i]!;
+        const dk = keptDecoded[i];
+        if (dk !== null ? given.has(dk) : (fallbackHex !== null && fallbackHex.has(hexBytes(k.key)))) continue;
+        if (!drop(JSON.parse(k.json))) continue;
+        tombstoneStmt().run(++rev, k.key);
+        if (dk !== null) this.#known.delete(dk);
+        changed++;
+      }
+
+      if (changed > 0) this.#setMeta("rev", String(rev));
+      this.#complete = trackComplete;
+      if (!this.#complete && this.#known.size > Math.max(given.size * 2, KNOWN_CACHE_FLOOR)) {
+        for (const key of this.#known.keys()) {
+          if (!given.has(key)) this.#known.delete(key);
+        }
+      }
+      finishCache();
+      return changed;
+    } catch (e) {
+      this.invalidateCache();
+      throw e;
     }
-    // Node's SQLite text reader stops at NUL. Compare and update using the actual stored UTF-8 bytes instead.
-    const keys = new Set([...given.keys()].map((key) => Buffer.from(key).toString("hex")));
-    const kept = candidates?.() ?? this.#db.prepare(`SELECT CAST(key AS BLOB) AS key, json FROM ${this.#name} WHERE removed = 0`).all() as { key: Uint8Array; json: string }[];
-    const tombstone = this.#db.prepare(`UPDATE ${this.#name} SET removed = 1, rev = ? WHERE key = CAST(? AS TEXT)`);
-    for (const k of kept) {
-      if (keys.has(Buffer.from(k.key).toString("hex")) || !drop(JSON.parse(k.json))) continue;
-      tombstone.run(++rev, k.key);
-      changed++;
-    }
-    if (changed > 0) this.#setMeta("rev", String(rev));
-    return changed;
   }
 
   /// Tells those listening, after the transaction that changed it.
@@ -442,8 +727,10 @@ export class CommaStats {
   /// Remembers what `key` made, for BUILD_DAYS (a write asked again later than that is not one Comma retries).
   remember(key: string, n: number): void {
     const now = wall.now();
-    this.#db.prepare("INSERT INTO said (key, n, at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING").run(key, n, now);
-    this.#db.prepare("DELETE FROM said WHERE at < ?").run(now - BUILD_DAYS * DAY_MS);
+    noteOwnWrite(this.#db, () => {
+      this.#db.prepare("INSERT INTO said (key, n, at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING").run(key, n, now);
+      this.#db.prepare("DELETE FROM said WHERE at < ?").run(now - BUILD_DAYS * DAY_MS);
+    });
   }
 
   /// The directories the indexes are kept in (`at`'s and `inWorkspace`'s), made once off the main thread before either.
@@ -604,9 +891,39 @@ export class CommaStats {
     while (this.#building !== null) await this.#building;
   }
 
+  async #buildRows(stations: StationRows[], from: number, valid: () => boolean): Promise<{ fromDay: string; stats: Map<string, { kind: string; json: string }>; tasks: Map<string, { kind: string; json: string }> } | null> {
+    const fromDay = new Date(Math.floor(from / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
+    const stats = new Map<string, { kind: string; json: string }>();
+    const tasks = new Map<string, { kind: string; json: string }>();
+    let processed = 0;
+    const maybeYield = async (): Promise<boolean> => {
+      if (++processed < BUILD_ROW_YIELD) return true;
+      processed = 0;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return !this.#closed && valid();
+    };
+    for (const s of stations) {
+      const at = s.station === undefined ? [] : [`@${s.station}`];
+      const station = s.station === undefined ? {} : { station: s.station };
+      const people = s.usage?.people ?? {};
+      for (const r of Array.isArray(s.usage?.rows) ? s.usage.rows : []) {
+        addStatsUsageRow(r, fromDay, at, station, people, stats);
+        if (!(await maybeYield())) return null;
+      }
+      for (const c of s.chats) {
+        addStatsChatRow(c, at, station, stats);
+        addTaskRow(c, s.station, tasks);
+        if (!(await maybeYield())) return null;
+      }
+    }
+    return { fromDay, stats, tasks };
+  }
+
   // Prepare only as a build needs it. Each batch commits and yields so a first build on an old database does not
   // parse its whole history in one turn; another station's older writer is followed by the index's triggers.
   async #applyBuild(stations: StationRows[], unread: string[], from: number, valid: () => boolean = () => true, includeUsage = true): Promise<void> {
+    const built = await this.#buildRows(stations, from, valid);
+    if (built === null || this.#closed || !valid()) return;
     let installed = false;
     let retryMs = 25;
     let version: number | null = null;
@@ -615,10 +932,10 @@ export class CommaStats {
       try {
         if (!includeUsage) {
           if (!valid()) return;
-          if (this.#apply(stations, unread, from, false, 0, false) !== null) return;
+          if (this.#apply(built, unread, false, 0, false) !== null) return;
         } else {
-          if (!installed) { installStatsAge(this.#db); installed = true; }
-          const ready = statsAgeReady(this.#db, 0) || statsAgeStep(this.#db).done;
+          if (!installed) { noteOwnWrite(this.#db, () => installStatsAge(this.#db)); installed = true; }
+          const ready = statsAgeReady(this.#db, 0) || noteOwnWrite(this.#db, () => statsAgeStep(this.#db)).done;
           // Apply as soon as a batch has caught up. Yielding here would let a steady older writer dirty one row on
           // every turn and keep the build waiting even though each batch had finished all of its work.
           let dirtyLimit: number | null = 0;
@@ -631,7 +948,7 @@ export class CommaStats {
           } else if (!ready) { version = null; activeTurns = 0; }
           // A read can become obsolete while the age index is prepared over several turns.
           if (!valid()) return;
-          if ((ready || dirtyLimit === null) && this.#apply(stations, unread, from, true, dirtyLimit, true) !== null) return;
+          if ((ready || dirtyLimit === null) && this.#apply(built, unread, true, dirtyLimit, true) !== null) return;
         }
         retryMs = 25;
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -654,17 +971,18 @@ export class CommaStats {
   /// given is tombstoned (unless `includeUsage` is false), and so is a chat no longer among them, but not one of a
   /// station not read this time. How many rows of each index changed.
   apply(stations: StationRows[], unread: string[], from: number, includeUsage = true): { stats: number; tasks: number } {
-    return this.#apply(stations, unread, from, false, 0, includeUsage)!;
-  }
-
-  #apply(stations: StationRows[], unread: string[], from: number, indexed: boolean, dirtyLimit: number | null = 0, includeUsage = true): { stats: number; tasks: number } | null {
     const fromDay = new Date(Math.floor(from / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
     const stats = new Map<string, { kind: string; json: string }>();
     const tasks = new Map<string, { kind: string; json: string }>();
     for (const s of stations) {
-      for (const [key, row] of statsRowsOf(s, fromDay)) stats.set(key, row);
-      for (const [key, row] of taskRowsOf(s)) tasks.set(key, row);
+      fillStatsRows(s, fromDay, stats);
+      fillTaskRows(s, tasks);
     }
+    return this.#apply({ fromDay, stats, tasks }, unread, false, 0, includeUsage)!;
+  }
+
+  #apply(built: { fromDay: string; stats: Map<string, { kind: string; json: string }>; tasks: Map<string, { kind: string; json: string }> }, unread: string[], indexed: boolean, dirtyLimit: number | null = 0, includeUsage = true): { stats: number; tasks: number } | null {
+    const { fromDay, stats, tasks } = built;
     const skipped = new Set(unread);
     const read = (row: Json) => !skipped.has(row.station ?? "");
     let changed = { stats: 0, tasks: 0 };
@@ -685,8 +1003,12 @@ export class CommaStats {
         tasks: this.tasks.write(tasks, read),
       };
       this.#db.exec("COMMIT");
+      this.stats.commitCache();
+      this.tasks.commitCache();
     } catch (e) {
       this.#db.exec("ROLLBACK");
+      this.stats.invalidateCache();
+      this.tasks.invalidateCache();
       throw e;
     }
     if (changed.stats > 0) this.stats.changed();

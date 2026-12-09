@@ -2,9 +2,11 @@
 // resource keys.
 
 import "base_codec"
+import "effect"
 import "protocol"
 import "sql"
 import "store"
+import "sync"
 
 /// The runtime topic a call answered by `sess.core` changes, refreshed after it.
 fn affected_topic_for_call(call_name : String) -> Option[String] {
@@ -67,7 +69,7 @@ fn handle_auth_refresh_call(sess : RuntimeSession, id : Int64, params : base_cod
     None => sess_viewer_sub(sess)
   }
   if sub.length() == 0 {
-    emit_call_err(id, "bad_params", "missing sub")
+    emit_call_err(sess, id, "bad_params", "missing sub")
     return
   }
   runtime_refresh_account_token(sess, sub, fn(res : Result[String, String]) -> Unit {
@@ -75,7 +77,7 @@ fn handle_auth_refresh_call(sess : RuntimeSession, id : Int64, params : base_cod
       Ok(_) => protocol::CoreEvent::Ok(id, base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)
       Err(msg) => protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "auth_error", message: msg })
     }
-    emit_reply(ev)
+    emit_reply(sess, ev)
   })
   let _ = drain_and_emit(sess)
 }
@@ -108,10 +110,10 @@ fn call_changed_chat_keys(sess : RuntimeSession, params : base_codec::Json) -> O
 /// The topics refreshed after a call's own topic (`affected_topic_for_call`), in order.
 fn call_refresh_followers(tname : String) -> Array[String] {
   if tname == "chats" || tname == "chat" {
-    ["workspaceMarks", "chatRow"]
+    ["workspaceMarks", "chatRow", "chatWatch"]
   } else if tname == "prefs" {
     // (the language: an open chat's coded notices, a new chat's page, a model control and the forms said again in it)
-    let out = ["chats", "chat", "workspaceMarks", "newChat", "pick", "adbShare", "adbCard", "station", "stationPart", "filesTabs", "driveBrowse", "connects"]
+    let out = ["chats", "chat", "workspaceMarks", "longJobs", "newChat", "pick", "adbShare", "adbCard", "station", "stationPart", "filesTabs", "driveBrowse", "connects"]
     let forms = sync::form_topic_names()
     for i in 0..<forms.length() {
       out.push(forms[i])
@@ -132,8 +134,9 @@ fn call_refresh_followers(tname : String) -> Array[String] {
 }
 
 /// Hand one parsed request the runtime does not answer itself to `sess.core`, then refresh the
-/// runtime topics the call changed (`affected_topic_for_call`, `call_refresh_followers`).
-fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest) -> Unit {
+/// runtime topics the call changed (`affected_topic_for_call`, `call_refresh_followers`). `quiet`: a device call
+/// told to another account's slot beside the primary (`tell_other_slots`), its answer said by the primary's alone.
+fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : Bool = false, reread_tried : Bool = false) -> Unit {
   // Which account's database is mounted is the runtime's to change (account_switch.pion): another account switched
   // to, or one signed out, before the core answers anything of it.
   match req {
@@ -161,6 +164,9 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest) -> Unit 
       handle_wake_call(sess, id, params)
       let _ = drain_and_emit(sess)
       return
+    } else if !reread_tried && is_device_prefs_write_call(call_name, params) && (slot_dev(sess).prefs_unread[0] || slot_dev(sess).prefs_reread_in_flight[0]) {
+      enqueue_prefs_reread_call(sess, req, quiet)
+      return
     }
     _ => ()
   }
@@ -180,9 +186,35 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest) -> Unit 
     protocol::CoreRequest::Unsubscribe(id, _, _) => sess.core.router.active_sub_topic(id)
     _ => None
   }
+  let prev_focus_ws : Array[String] = match req {
+    protocol::CoreRequest::Call(_, "client.focus", _, _) => sess.core.focus_workspaces()
+    _ => []
+  }
   let previous_lang = sess.core.lang
-  match sess.core.handle_request(req) {
+  let prev_net_prefs : Option[(Bool, Option[Int])] = match req {
+    protocol::CoreRequest::Call(_, "prefs.set", params, _) if !quiet && (base_codec::json_get(params, "dht").is_some() || base_codec::json_get(params, "meshDscp").is_some()) =>
+    Some((slot_dev(sess).core.prefs_dht_on(), slot_dev(sess).core.prefs_mesh_dscp()))
+    _ => None
+  }
+  let call_ok = match sess.core.handle_request(req) {
+    Some(protocol::CoreEvent::Err(_, err)) if !reread_tried && err.code == "storage_error" && err.message == "device/prefs unreadable" && slot_dev(sess).prefs_unread[0] => {
+      enqueue_prefs_reread_call(sess, req, quiet)
+      return
+    }
+    Some(ev) if quiet => match ev {
+      protocol::CoreEvent::Ok(_, _, _) => true
+      _ => false
+    }
     Some(ev) => {
+      let ok = match ev {
+        protocol::CoreEvent::Ok(_, _, _) => true
+        _ => false
+      }
+      match (req, ev) {
+        (protocol::CoreRequest::Call(_, "client.device", _, _), protocol::CoreEvent::Ok(_, _, _)) =>
+        sess.core.set_utc_offset(pion_core_utc_offset_min(pion_core_wall_now_ms()))
+        _ => ()
+      }
       let (out_j, out_b) = match sub_topic_opt {
         Some(topic) => sess.core.encode_sub_event(topic, ev)
         None =>
@@ -192,26 +224,49 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest) -> Unit 
             ev,
             protocol::WireOutGen::{ conn: sess.core.auth.conn_seq(), auth_gen: None, vault_gen: None },
           )
-          _ => protocol::encode_core_event(ev)
+          _ => sess.core.encode_call_event(ev)
         }
       }
       emit_wire(out_j, payload=out_b)
+      ok
     }
-    None => ()
+    None => false
   }
   let _ = drain_and_emit(sess)
   // (the workspaces followed or the one in view changed: their stations linked as they now say,
   // `core/execute.ts` `prefsSet` -> `stations.reconcile`)
   match req {
-    protocol::CoreRequest::Call(_, call_name, params, _) => if call_name == "prefs.set" {
+    protocol::CoreRequest::Call(_, call_name, params, _) => if call_name == "prefs.set" && call_ok {
       if base_codec::json_get(params, "otherWorkspaces").is_some() || base_codec::json_get(params, "workspace").is_some() {
-        let _ = reconcile_station_autodial(sess)
-        read_linked_workspaces(sess)
-        autodial_focus_moved(sess)
+        reconcile_workspace_prefs_change(sess)
+      }
+      match prev_net_prefs {
+        Some((was_dht, was_dscp)) => {
+          let dht_changed = slot_dev(sess).core.prefs_dht_on() != was_dht
+          let dscp_changed = pion_core_dscp_supported() != 0 && slot_dev(sess).core.prefs_mesh_dscp() != was_dscp
+          if dht_changed || dscp_changed {
+            match sess.slots.station_mesh {
+              Some(sm) => if !sm.is_closed() { sm.relook() }
+              None => ()
+            }
+          }
+        }
+        None => ()
       }
     } else if call_name == "client.focus" {
+      if sess.core.focus_workspaces() != prev_focus_ws && !sess.core.other_workspaces_on() {
+        let _ = reconcile_station_autodial(sess)
+        read_linked_workspaces(sess, only_unfetched=true)
+        sess.core.feedback_sync_linked()
+      }
+      flush_unseen_runtime_topics(sess)
       // (switched to a workspace whose stations wait to be dialed: dialed at once, `focusChanged`)
       autodial_focus_moved(sess)
+      // (no page in view: an idle on-demand P2P link let go of sooner, `mesh.ts` `setBackground`)
+      let shown = sess.core.attend_shown()
+      station_mesh_of(sess).set_background(!shown)
+      sess.core.fresh_shown(shown)
+      if shown { sess.core.fresh_focus() }
     }
     _ => ()
   }
@@ -243,4 +298,66 @@ fn emit_auth_key_confirmed_refresh(sess : RuntimeSession, ws : String, key : Str
   for i in 0..<topics.length() {
     emit_topic_refresh(sess, topics[i])
   }
+}
+
+fn is_device_prefs_write_call(call_name : String, params : base_codec::Json) -> Bool {
+  call_name == "prefs.set" ||
+  call_name == "files.tabs" ||
+  call_name == "keys.set" ||
+  call_name.starts_with("chat.tabs.") ||
+  (call_name == "station.updateNotice" &&
+    base_codec::json_get(params, "action") is Some(base_codec::Json::Str("dismiss")))
+}
+
+fn drain_pending_prefs_calls(dev : RuntimeSession) -> Unit {
+  dev.prefs_reread_in_flight[0] = false
+  dev.prefs_reread_gen[0] = dev.prefs_reread_gen[0] + 1
+  if dev.prefs_pending_calls.length() == 0 {
+    return
+  }
+  let queued : Array[(RuntimeSession, protocol::CoreRequest, Bool)] = []
+  for i in 0..<dev.prefs_pending_calls.length() {
+    queued.push(dev.prefs_pending_calls[i])
+  }
+  dev.prefs_pending_calls.clear()
+  for i in 0..<queued.length() {
+    let (q_sess, q_req, q_quiet) = queued[i]
+    dispatch_to_core(q_sess, q_req, quiet=q_quiet, reread_tried=true)
+  }
+}
+
+fn enqueue_prefs_reread_call(sess : RuntimeSession, req : protocol::CoreRequest, quiet : Bool) -> Unit {
+  let dev = slot_dev(sess)
+  dev.prefs_pending_calls.push((sess, req, quiet))
+  if dev.prefs_reread_in_flight[0] {
+    return
+  }
+  dev.prefs_reread_in_flight[0] = true
+  let my_gen = dev.prefs_reread_gen[0] + 1
+  dev.prefs_reread_gen[0] = my_gen
+  let _ = dev.core.rt.fork_quiet_named("prefs-reread", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let _ = dev.core.rt.fork_quiet_named("prefs-reread-timeout", fn(tdone : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: a timeout
+      effect::sleep_k(2000, fn(_ : effect::Exit[Unit]) -> Unit {
+        if dev.prefs_reread_gen[0] == my_gen && dev.prefs_reread_in_flight[0] {
+          drain_pending_prefs_calls(dev)
+        }
+        tdone(effect::Exit::Succeeded(()))
+      })
+    })
+    read_storage_json_state_k(dev.sh, "device/prefs", fn(r : sync::HostStorageRead) -> Unit {
+      if dev.prefs_reread_gen[0] == my_gen {
+        match r {
+          sync::HostStorageRead::ReadError(_) => drain_pending_prefs_calls(dev)
+          _ => apply_late_device_prefs(dev, r)
+        }
+      } else if dev.prefs_unread[0] {
+        match r {
+          sync::HostStorageRead::ReadError(_) => ()
+          _ => apply_late_device_prefs(dev, r)
+        }
+      }
+      done(effect::Exit::Succeeded(()))
+    })
+  })
 }

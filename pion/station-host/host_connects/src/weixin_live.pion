@@ -1,0 +1,662 @@
+// WeChat (iLink) live connect worker and persistent binding state.
+// Media download/upload and outbound sending live in weixin_media.pion.
+
+import "base_codec"
+import "connects_proto"
+import "host_runtime"
+import "http"
+import "station_connects"
+import "station_sys"
+
+let WEIXIN_MAX_SEEN_IDS : Int = 2000
+let WEIXIN_MAX_CONTEXT_TOKENS : Int = 500
+let WEIXIN_DEFAULT_POLL_TIMEOUT_MS : Int = 35000
+let WEIXIN_SESSION_EXPIRED_CODE : Int = -14
+let WEIXIN_SESSION_PAUSE_MS : Int64 = 60000L
+
+pub struct WeixinBindingState {
+  pub cursor : String
+  pub seen_ids : Array[String]
+  pub context_tokens : Array[(String, String)]
+}
+
+pub fn empty_weixin_state() -> WeixinBindingState {
+  WeixinBindingState::{ cursor: "", seen_ids: [], context_tokens: [] }
+}
+
+fn sanitize_state_segment(raw : String) -> String {
+  let bytes = raw.to_bytes()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < bytes.length() {
+    let ch = bytes[i].to_int() & 0xFF
+    if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 46 || ch == 95 || ch == 45 {
+      sb.write_byte(bytes[i])
+    } else {
+      sb.write_string("_")
+    }
+    i = i + 1
+  }
+  let s = sb.to_string()
+  if s == "" { "default" } else { s }
+}
+
+pub fn weixin_state_key(cfg : LiveConnectConfig) -> String {
+  let ws = if cfg.workspace.trim() != "" { cfg.workspace.trim() } else { "default" }
+  let bot = if cfg.weixin_bot_id.trim() != "" { cfg.weixin_bot_id.trim() } else { cfg.id.trim() }
+  let binding = if cfg.weixin_binding_id.trim() != "" { cfg.weixin_binding_id.trim() } else { cfg.id.trim() }
+  sanitize_state_segment(ws) + "__" + sanitize_state_segment(bot) + "__" + sanitize_state_segment(binding)
+}
+
+pub fn weixin_state_path(data : String, cfg : LiveConnectConfig) -> String {
+  data + "/connects/weixin/" + weixin_state_key(cfg) + ".json"
+}
+
+pub fn load_weixin_state(data : String, cfg : LiveConnectConfig) -> WeixinBindingState {
+  let path = weixin_state_path(data, cfg)
+  let raw = match station_sys::read_file_strict(path) {
+    Ok(b) => b.to_string()
+    Err(_) => return empty_weixin_state()
+  }
+  let j = match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(_) => return empty_weixin_state()
+  }
+  let cursor = j_str(j, "cursor")
+  let seen_ids : Array[String] = []
+  match base_codec::json_get(j, "seenIds") {
+    Some(Arr(xs)) => {
+      for x in xs {
+        match x {
+          Str(s) if s != "" => seen_ids.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let context_tokens : Array[(String, String)] = []
+  match base_codec::json_get(j, "contextTokens") {
+    Some(Obj(fs)) => {
+      for pair in fs {
+        match pair.1 {
+          Str(v) if pair.0 != "" && v != "" => context_tokens.push((pair.0, v))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  WeixinBindingState::{ cursor: cursor, seen_ids: seen_ids, context_tokens: context_tokens }
+}
+
+pub fn save_weixin_state(data : String, cfg : LiveConnectConfig, st : WeixinBindingState) -> Bool {
+  let dir = data + "/connects/weixin"
+  if !station_sys::mkdir_p(dir) { return false }
+  let seen_json : Array[base_codec::Json] = []
+  for id in st.seen_ids { seen_json.push(base_codec::json_str(id)) }
+  let ctx_fields : Array[(String, base_codec::Json)] = []
+  for pair in st.context_tokens { ctx_fields.push((pair.0, base_codec::json_str(pair.1))) }
+  let doc = base_codec::json_obj([
+    ("cursor", base_codec::json_str(st.cursor)),
+    ("seenIds", base_codec::json_arr(seen_json)),
+    ("contextTokens", base_codec::json_obj(ctx_fields)),
+  ])
+  station_sys::write_file_atomic(weixin_state_path(data, cfg), (base_codec::json_stringify(doc) + "\n").to_bytes(), mode=384)
+}
+
+pub fn cleanup_weixin_state(data : String, cfg : LiveConnectConfig) -> Unit {
+  let _ = station_sys::unlink(weixin_state_path(data, cfg))
+}
+
+pub fn weixin_state_has_seen(st : WeixinBindingState, msg_id : String) -> Bool {
+  for id in st.seen_ids {
+    if id == msg_id { return true }
+  }
+  false
+}
+
+fn weixin_state_with_seen(st : WeixinBindingState, msg_id : String) -> WeixinBindingState {
+  if msg_id == "" || weixin_state_has_seen(st, msg_id) { return st }
+  let next_seen : Array[String] = []
+  let start = if st.seen_ids.length() >= WEIXIN_MAX_SEEN_IDS { st.seen_ids.length() - WEIXIN_MAX_SEEN_IDS + 1 } else { 0 }
+  let mut i = start
+  while i < st.seen_ids.length() {
+    next_seen.push(st.seen_ids[i])
+    i = i + 1
+  }
+  next_seen.push(msg_id)
+  WeixinBindingState::{ cursor: st.cursor, seen_ids: next_seen, context_tokens: st.context_tokens }
+}
+
+fn weixin_state_with_context(st : WeixinBindingState, user_id : String, token : String) -> WeixinBindingState {
+  if user_id == "" || token == "" { return st }
+  let next_ctx : Array[(String, String)] = []
+  for pair in st.context_tokens {
+    if pair.0 != user_id { next_ctx.push(pair) }
+  }
+  next_ctx.push((user_id, token))
+  let trimmed : Array[(String, String)] = []
+  let start = if next_ctx.length() > WEIXIN_MAX_CONTEXT_TOKENS { next_ctx.length() - WEIXIN_MAX_CONTEXT_TOKENS } else { 0 }
+  let mut i = start
+  while i < next_ctx.length() {
+    trimmed.push(next_ctx[i])
+    i = i + 1
+  }
+  WeixinBindingState::{ cursor: st.cursor, seen_ids: st.seen_ids, context_tokens: trimmed }
+}
+
+pub fn weixin_context_token_for(data : String, cfg : LiveConnectConfig, user_id : String) -> String {
+  let st = load_weixin_state(data, cfg)
+  for pair in st.context_tokens {
+    if pair.0 == user_id { return pair.1 }
+  }
+  ""
+}
+
+pub fn weixin_resolve_base_url(raw_base_url : String) -> Result[String, String] {
+  match station_sys::env_get("STILLFAIL_WEIXIN_BASE_URL") {
+    Some(v) if v.trim() != "" => {
+      let s = v.trim()
+      let mut end = s.length()
+      while end > 0 && s.slice(end - 1, end) == "/" { end = end - 1 }
+      return Ok(s.slice(0, end))
+    }
+    _ => ()
+  }
+  let candidate = if raw_base_url.trim() != "" { raw_base_url.trim() } else { station_connects::WEIXIN_DEFAULT_BASE_URL }
+  station_connects::validate_trusted_ilink_url(candidate)
+}
+
+pub fn weixin_resolve_cdn_url(raw_cdn_url : String) -> Result[String, String] {
+  match station_sys::env_get("STILLFAIL_WEIXIN_CDN_BASE_URL") {
+    Some(v) if v.trim() != "" => {
+      let s = v.trim()
+      let mut end = s.length()
+      while end > 0 && s.slice(end - 1, end) == "/" { end = end - 1 }
+      return Ok(s.slice(0, end))
+    }
+    _ => ()
+  }
+  let candidate = if raw_cdn_url.trim() != "" { raw_cdn_url.trim() } else { station_connects::WEIXIN_DEFAULT_CDN_BASE_URL }
+  station_connects::validate_trusted_weixin_cdn_url(candidate)
+}
+
+pub fn weixin_validate_base_url_for_save(raw_base_url : String) -> Result[String, String] {
+  let s = raw_base_url.trim()
+  match station_sys::env_get("STILLFAIL_WEIXIN_BASE_URL") {
+    Some(env) if env.trim() != "" => {
+      match (wx_url_origin_with_port(env), wx_url_origin_with_port(s)) {
+        (Some(expected), Some(actual)) if expected == actual => {
+          let mut end = s.length()
+          while end > 0 && s.slice(end - 1, end) == "/" { end = end - 1 }
+          return Ok(s.slice(0, end))
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+  station_connects::validate_trusted_ilink_url(s)
+}
+
+pub fn weixin_validate_cdn_url_for_save(raw_cdn_url : String) -> Result[String, String] {
+  let s = raw_cdn_url.trim()
+  match station_sys::env_get("STILLFAIL_WEIXIN_CDN_BASE_URL") {
+    Some(env) if env.trim() != "" => {
+      match (wx_url_origin_with_port(env), wx_url_origin_with_port(s)) {
+        (Some(expected), Some(actual)) if expected == actual => {
+          let mut end = s.length()
+          while end > 0 && s.slice(end - 1, end) == "/" { end = end - 1 }
+          return Ok(s.slice(0, end))
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+  station_connects::validate_trusted_weixin_cdn_url(s)
+}
+
+fn wx_int64_field(j : base_codec::Json, key : String, def : Int64) -> Int64 {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(n, repr)) => {
+      if repr != "" && !repr.contains(".") {
+        match base_codec::parse_int64_str(repr) {
+          Some(v) => return v
+          None => ()
+        }
+      }
+      n.to_int64()
+    }
+    _ => def
+  }
+}
+
+pub fn wx_safe_filename(name : String) -> String {
+  let sb = StringBuilder()
+  let bytes = name.to_bytes()
+  let mut i = 0
+  while i < bytes.length() {
+    let b = bytes[i].to_int() & 0xFF
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 46 {
+      sb.write_byte(bytes[i])
+    } else {
+      sb.write_string("_")
+    }
+    i = i + 1
+  }
+  let s = sb.to_string()
+  if s == "" || s == "." || s == ".." { "file.bin" } else { s }
+}
+
+pub fn weixin_auth_headers(bot_token : String, route_tag : String) -> Array[(String, String)] {
+  let hdrs : Array[(String, String)] = [
+    ("Content-Type", "application/json"),
+    ("AuthorizationType", "ilink_bot_token"),
+    ("Authorization", "Bearer " + bot_token),
+    ("X-WECHAT-UIN", base_codec::base64_encode("stillfail".to_bytes())),
+    ("iLink-App-Id", station_connects::WEIXIN_ILINK_APP_ID),
+    ("iLink-App-ClientVersion", station_connects::WEIXIN_ILINK_CLIENT_VERSION),
+  ]
+  if route_tag.trim() != "" {
+    hdrs.push(("SKRouteTag", route_tag.trim()))
+  }
+  hdrs
+}
+
+pub fn build_weixin_getupdates_body(cursor : String) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("get_updates_buf", base_codec::json_str(cursor)),
+    ("base_info", station_connects::weixin_base_info()),
+  ]))
+}
+
+fn wx_url_encode_component(s : String) -> String {
+  let bytes = s.to_bytes()
+  let hex = "0123456789ABCDEF"
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < bytes.length() {
+    let b = bytes[i].to_int() & 0xFF
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 {
+      sb.write_byte(bytes[i])
+    } else {
+      let hi = (b >> 4) & 15
+      let lo = b & 15
+      sb.write_string("%" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+// Checks whether the on-disk config for `cfg.id` still matches this worker's binding fingerprint.
+pub fn weixin_binding_still_current(
+  w : World,
+  data : String,
+  cfg : LiveConnectConfig,
+  expected_fp : String,
+) -> Bool {
+  if data.trim() == "" { return true }
+  for cur in read_connects_config(w, data) {
+    if cur.id == cfg.id {
+      return connect_worker_fingerprint(data, cur) == expected_fp
+    }
+  }
+  false
+}
+
+// Processes one iLink getupdates JSON response body.
+// Fail-closed: only admits messages from `cfg.weixin_user_id` (and the bound bot).
+// Non-blocking media: emits deferred attachment descriptors so a broken CDN object never blocks
+// subsequent messages or cursor advancement.
+// Rebind-safe: re-checks `is_current()` right before delivering each event and before persisting state.
+// Durable ack: only marks seen / advances cursor when `deliver` returns true.
+pub fn weixin_process_poll_batch_checked(
+  data : String,
+  cfg : LiveConnectConfig,
+  st : WeixinBindingState,
+  body : String,
+  is_current : () -> Bool,
+  deliver : (ConnectInboundEvent) -> Bool,
+) -> Result[(WeixinBindingState, Int, Int), String] {
+  let j = match base_codec::json_parse(body) {
+    Ok(v) => v
+    Err(_) => return Err(station_connects::format_weixin_api_error("getupdates", 200, 0L))
+  }
+  let ret = wx_int64_field(j, "ret", 0L)
+  let errcode = wx_int64_field(j, "errcode", 0L)
+  if ret != 0L || errcode != 0L {
+    let code = if errcode != 0L { errcode } else { ret }
+    return Err(station_connects::format_weixin_api_error("getupdates", 200, code))
+  }
+  let next_timeout = wx_int64_field(j, "longpolling_timeout_ms", WEIXIN_DEFAULT_POLL_TIMEOUT_MS.to_int64()).to_int()
+  let next_cursor = j_str(j, "get_updates_buf")
+  let allowed_user = cfg.weixin_user_id.trim()
+  let mut cur_st = st
+  let mut delivered = 0
+  let msgs = match base_codec::json_get(j, "msgs") {
+    Some(Arr(xs)) => xs
+    _ => []
+  }
+  for msg in msgs {
+    if !is_current() {
+      return Err("weixin binding was replaced")
+    }
+    let parsed = match station_connects::parse_weixin_inbound(msg, cfg.weixin_bot_id, allowed_user) {
+      Some(p) => p
+      None => continue
+    }
+    if weixin_state_has_seen(cur_st, parsed.ts) { continue }
+    let deferred_json : Array[base_codec::Json] = []
+    for att in parsed.files {
+      let desc_url = match att.url {
+        Some(u) if u.trim() != "" => u.trim()
+        _ => continue
+      }
+      deferred_json.push(base_codec::json_obj([
+        ("deferred", base_codec::json_bool(true)),
+        ("id", base_codec::json_str(att.id)),
+        ("name", base_codec::json_str(att.name)),
+        ("size", base_codec::json_num(att.size.to_double())),
+        ("url", base_codec::json_str(desc_url)),
+        ("contentType", base_codec::json_str(wx_content_type_for_name(att.name))),
+      ]))
+    }
+    let ev_text = parsed.text.trim()
+    if ev_text == "" && deferred_json.length() == 0 { continue }
+    let ctx_token = j_str(msg, "context_token").trim()
+    let scoped_thread_ts = if cfg.weixin_binding_id.trim() != "" {
+      parsed.thread_ts + "." + cfg.weixin_binding_id.trim()
+    } else {
+      parsed.thread_ts
+    }
+    let att_opt : Option[String] = if deferred_json.length() > 0 {
+      Some(base_codec::json_stringify(base_codec::json_arr(deferred_json)))
+    } else {
+      None
+    }
+    let ev = ConnectInboundEvent::{
+      kind: "weixin",
+      connect_id: cfg.id,
+      workspace: cfg.workspace,
+      surface: "weixin:" + cfg.id,
+      channel: parsed.channel,
+      thread_ts: scoped_thread_ts,
+      message_ts: parsed.ts,
+      author: parsed.user,
+      text: ev_text,
+      attachments: att_opt,
+      is_mention: parsed.addressed,
+      bind_runtime: cfg.bind_runtime,
+      bind_profile: cfg.bind_profile,
+      explicit_runtime: "", explicit_model: "", ack: None,
+      files_json: "",
+      quoted: "",
+      from_bot: false,
+    }
+    if !is_current() {
+      return Err("weixin binding was replaced")
+    }
+    if !deliver(ev) {
+      if !is_current() {
+        return Err("weixin binding was replaced")
+      }
+      // Do NOT advance cursor or mark this message seen; persist any earlier succeeded messages.
+      if delivered > 0 && !save_weixin_state(data, cfg, cur_st) {
+        return Err("weixin inbound delivery not durably accepted; state save also failed")
+      }
+      return Err("weixin inbound delivery not durably accepted")
+    }
+    cur_st = weixin_state_with_seen(cur_st, parsed.ts)
+    if ctx_token != "" {
+      cur_st = weixin_state_with_context(cur_st, parsed.user, ctx_token)
+    }
+    delivered = delivered + 1
+  }
+  if !is_current() {
+    return Err("weixin binding was replaced")
+  }
+  if next_cursor != "" && next_cursor != cur_st.cursor {
+    cur_st = WeixinBindingState::{
+      cursor: next_cursor,
+      seen_ids: cur_st.seen_ids,
+      context_tokens: cur_st.context_tokens,
+    }
+    if !save_weixin_state(data, cfg, cur_st) {
+      return Err("weixin state persistence failed")
+    }
+  } else if delivered > 0 {
+    if !save_weixin_state(data, cfg, cur_st) {
+      return Err("weixin state persistence failed")
+    }
+  }
+  Ok((cur_st, delivered, if next_timeout > 0 { next_timeout } else { WEIXIN_DEFAULT_POLL_TIMEOUT_MS }))
+}
+
+pub fn weixin_process_poll_batch(
+  data : String,
+  cfg : LiveConnectConfig,
+  st : WeixinBindingState,
+  body : String,
+  deliver : (ConnectInboundEvent) -> Bool,
+) -> Result[(WeixinBindingState, Int, Int), String] {
+  weixin_process_poll_batch_checked(data, cfg, st, body, fn() -> Bool { true }, deliver)
+}
+
+pub fn run_weixin_worker(
+  w : World,
+  data : String,
+  cfg : LiveConnectConfig,
+  handle : ConnectsHandle,
+  inbound : Channel[ConnectInboundEvent],
+  on_change : Channel[Bool],
+  stop : host_runtime::CancelToken,
+) -> Unit {
+  let base_url = match weixin_resolve_base_url(cfg.weixin_base_url) {
+    Ok(u) => u
+    Err(e) => {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError(e))
+      let _ = on_change.send(true)
+      return
+    }
+  }
+  let expected_fp = connect_worker_fingerprint(data, cfg)
+  let is_current = fn() -> Bool {
+    !host_runtime::cancelled(stop) && weixin_binding_still_current(w, data, cfg, expected_fp)
+  }
+  let mut st = load_weixin_state(data, cfg)
+  let mut attempts = 0
+  let mut poll_timeout_ms = WEIXIN_DEFAULT_POLL_TIMEOUT_MS
+  let mut marked_connected = false
+  while is_current() {
+    let req_body = build_weixin_getupdates_body(st.cursor)
+    let hdrs = weixin_auth_headers(cfg.weixin_bot_token, cfg.weixin_route_tag)
+    let cancel_fd = host_runtime::subscribe(stop)
+    let resp = http_request_fd(
+      "POST",
+      weixin_api_url(base_url, "/ilink/bot/getupdates", cfg.weixin_route_tag),
+      hdrs,
+      req_body,
+      poll_timeout_ms + 5000,
+      cancel_fd,
+    )
+    if cancel_fd >= 0 { host_runtime::unsubscribe(w, stop, cancel_fd) }
+    if !is_current() { break }
+    match resp {
+      Ok((status, body, _)) if status >= 200 && status < 300 => {
+        let deliver_fn = fn(ev : ConnectInboundEvent) -> Bool {
+          if !is_current() { return false }
+          let ack_ch : Channel[Bool] = Channel::new(1)
+          let stamped = ConnectInboundEvent::{
+            kind: ev.kind,
+            connect_id: ev.connect_id,
+            workspace: ev.workspace,
+            surface: ev.surface,
+            channel: ev.channel,
+            thread_ts: ev.thread_ts,
+            message_ts: ev.message_ts,
+            author: ev.author,
+            text: ev.text,
+            attachments: ev.attachments,
+            is_mention: ev.is_mention,
+            bind_runtime: ev.bind_runtime,
+            bind_profile: ev.bind_profile, explicit_runtime: ev.explicit_runtime, explicit_model: ev.explicit_model,
+            ack: Some(ack_ch),
+            files_json: ev.files_json,
+            quoted: "",
+            from_bot: false,
+          }
+          if !inbound.send(move stamped) { return false }
+          match ack_ch.recv() {
+            Some(ok) => ok
+            None => false
+          }
+        }
+        match weixin_process_poll_batch_checked(data, cfg, st, body, is_current, deliver_fn) {
+          Ok((next_st, _, next_timeout)) => {
+            st = next_st
+            poll_timeout_ms = next_timeout
+            attempts = 0
+            if !marked_connected && is_current() {
+              marked_connected = true
+              let _ = handle.apply_socket_event(cfg.id, SocketEvent::Opened(cfg.weixin_bot_id))
+              let _ = on_change.send(true)
+            }
+          }
+          Err(err) => {
+            attempts = attempts + 1
+            match weixin_poll_error_action(err, is_current(), attempts) {
+              StopLoop => break
+              PauseExpired(pause_ms) => {
+                marked_connected = false
+                let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError(err))
+                let _ = on_change.send(true)
+                sleep_cancellable(w, stop, pause_ms)
+              }
+              Backoff(report, delay_ms) => {
+                if report {
+                  let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError(err))
+                  let _ = on_change.send(true)
+                }
+                sleep_cancellable(w, stop, delay_ms)
+              }
+            }
+          }
+        }
+      }
+      Ok((status, _, _)) => {
+        if !is_current() { break }
+        attempts = attempts + 1
+        let err = station_connects::format_weixin_api_error("getupdates", status, 0L)
+        marked_connected = false
+        let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError(err))
+        let _ = on_change.send(true)
+        sleep_cancellable(w, stop, next_backoff(attempts))
+      }
+      Err(_) => {
+        if !is_current() { break }
+        attempts = attempts + 1
+        sleep_cancellable(w, stop, next_backoff(attempts))
+      }
+    }
+  }
+  if weixin_binding_still_current(w, data, cfg, expected_fp) {
+    let _ = handle.apply_socket_event(cfg.id, SocketEvent::Closed("disconnected"))
+    let _ = on_change.send(true)
+  }
+}
+
+enum WeixinPollErrorAction {
+  StopLoop
+  PauseExpired(Int64)
+  Backoff(Bool, Int64)
+}
+
+fn weixin_poll_error_action(err : String, is_current : Bool, next_attempts : Int) -> WeixinPollErrorAction {
+  if err.contains("binding was replaced") || !is_current {
+    return WeixinPollErrorAction::StopLoop
+  }
+  if err.contains("code " + WEIXIN_SESSION_EXPIRED_CODE.to_string()) {
+    return WeixinPollErrorAction::PauseExpired(WEIXIN_SESSION_PAUSE_MS)
+  }
+  let report = err.contains("persistence") || next_attempts >= 3
+  WeixinPollErrorAction::Backoff(report, next_backoff(next_attempts))
+}
+
+fn weixin_api_url(base_url : String, path : String, route_tag : String) -> String {
+  let rt = route_tag.trim()
+  if rt != "" {
+    base_url + path + "?_cradle_hostname=" + wx_url_encode_component("g" + rt)
+  } else {
+    base_url + path
+  }
+}
+
+fn wx_url_origin_with_port(raw : String) -> Option[String] {
+  let s = raw.trim()
+  let bytes = s.to_bytes()
+  let mut sep = -1
+  let mut i = 0
+  while i + 2 < bytes.length() {
+    if bytes[i].to_int() == 58 && bytes[i + 1].to_int() == 47 && bytes[i + 2].to_int() == 47 {
+      sep = i
+      break
+    }
+    i = i + 1
+  }
+  if sep <= 0 {
+    return None
+  }
+  let scheme_sb = StringBuilder()
+  let mut k = 0
+  while k < sep {
+    let c = bytes[k].to_int() & 0xFF
+    if c >= 65 && c <= 90 {
+      scheme_sb.write_byte((c + 32).to_byte())
+    } else {
+      scheme_sb.write_byte(bytes[k])
+    }
+    k = k + 1
+  }
+  let scheme = scheme_sb.to_string()
+  if scheme != "http" && scheme != "https" {
+    return None
+  }
+  let auth_start = sep + 3
+  let mut auth_end = bytes.length()
+  let mut j = auth_start
+  while j < bytes.length() {
+    let c = bytes[j].to_int() & 0xFF
+    if c == 47 || c == 63 || c == 35 {
+      auth_end = j
+      break
+    }
+    if c == 64 || c <= 32 || c >= 127 {
+      return None
+    }
+    j = j + 1
+  }
+  if auth_end <= auth_start {
+    return None
+  }
+  let auth_sb = StringBuilder()
+  let mut m = auth_start
+  while m < auth_end {
+    let c = bytes[m].to_int() & 0xFF
+    if c >= 65 && c <= 90 {
+      auth_sb.write_byte((c + 32).to_byte())
+    } else {
+      auth_sb.write_byte(bytes[m])
+    }
+    m = m + 1
+  }
+  let mut auth = auth_sb.to_string()
+  if scheme == "http" && auth.ends_with(":80") {
+    auth = auth.slice(0, auth.length() - 3)
+  } else if scheme == "https" && auth.ends_with(":443") {
+    auth = auth.slice(0, auth.length() - 4)
+  }
+  Some(scheme + "://" + auth)
+}

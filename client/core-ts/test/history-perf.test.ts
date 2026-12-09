@@ -2,9 +2,9 @@
 // step by step as a long transcript streams in, and makes again only what changed.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { historyMade, presentHistory, presentHistoryUncached, type Context } from "../src/history.ts";
+import { activity, historyMade, presentHistory, presentHistoryUncached, type Context } from "../src/history.ts";
 import { holdLanguage, setCurrent } from "../src/i18n.ts";
-import { markdown, mdKey, olderMdKeys, refreshMarkdown, type MdStore } from "../src/markdown.ts";
+import { forgetMarkdownHere, markdown, mdKey, olderMdKeys, refreshMarkdown, type MdStore } from "../src/markdown.ts";
 
 holdLanguage();
 // deno-lint-ignore no-explicit-any
@@ -295,4 +295,109 @@ test("what_a_long_history_costs_to_make", (t) => {
   const afresh = run(presentHistoryUncached);
   const kept = run(presentHistory);
   t.diagnostic(`${all.slice(0, at).length} entries, ${Math.round(JSON.stringify(all).length / 1024)} KB; 30 refreshes of steps: ${afresh.streaming} ms afresh, ${kept.streaming} ms kept; 30 entries grown by two: ${afresh.growing} ms afresh, ${kept.growing} ms kept`);
+});
+
+test("history_above_kept_chars_does_not_thrash_markdown_store_or_rebuild_on_streaming_and_append", () => {
+  // Exceed markdown.ts KEPT_CHARS (2_000_000) so early items are evicted from the in-memory markdown LRU.
+  const entries: J[] = [];
+  for (let i = 0; i < 380; i++) {
+    const mdText = `### Turn ${i}\n\n` + Array.from({ length: 22 }, (_, j) => `- Item **${i}.${j}** with \`code_${i}_${j}\` and [link](https://example.com/${i}/${j}) details.`).join("\n");
+    entries.push(freeze({ kind: "assistant", text: mdText, at: new Date(T0 + i * 1000).toISOString() }));
+  }
+  const provisionalText = "**provisional** entry waiting for background refresh";
+  const backing = new Map<string, string>();
+  let gets = 0;
+  const md: MdStore = {
+    has: (k) => backing.has(k),
+    get: (k) => {
+      gets++;
+      return backing.get(k) ?? null;
+    },
+    put: (k, v, replaces) => {
+      if (replaces !== undefined) backing.delete(replaces);
+      backing.set(k, v);
+    },
+    refresh: () => {},
+  };
+  const oldKey = olderMdKeys(mdKey(provisionalText))[0]!;
+  backing.set(oldKey, JSON.stringify(markdown("older provisional reading")));
+  entries.push(freeze({ kind: "assistant", text: provisionalText, at: new Date(T0 + 400_000).toISOString() }));
+
+  forgetMarkdownHere();
+  const c = cx({ md });
+  const frozenTl = Object.freeze(entries.slice());
+  let live: J = { loaded: true, first: 0, timeline: frozenTl, steps: steps(0), usage: { modelCalls: 1 } };
+  const initial = presentHistory(live, c);
+  assert.ok(backing.size > 300, "backed store populated");
+
+  // Streaming ticks with zero transcript changes: 0 items rebuilt and 0 MdStore reads for non-provisional items.
+  // Only the 1 provisional entry is checked by mdSame until refreshed.
+  gets = 0;
+  let made = historyMade.items;
+  for (let k = 1; k <= 10; k++) {
+    live = { ...live, steps: steps(k), phase: { phase: "thinking", since: k }, usage: { modelCalls: k + 1 } };
+    const next = presentHistory(live, c);
+    assert.equal(next.items, initial.items);
+  }
+  assert.equal(historyMade.items - made, 0, "streaming ticks must not rebuild any items");
+  assert.equal(gets, 0, `expected 0 store gets while provisional entry is unrefreshed, saw ${gets}`);
+
+  // Once the provisional entry is refreshed, it invalidates cleanly once and subsequent streaming ticks do 0 store gets.
+  refreshMarkdown(provisionalText, md, oldKey);
+  made = historyMade.items;
+  const refreshed = presentHistory(live, c);
+  assert.equal(historyMade.items - made, 1, "only the refreshed provisional item is rebuilt");
+  assert.deepStrictEqual(refreshed, presentHistoryUncached(live, c));
+
+  gets = 0;
+  made = historyMade.items;
+  for (let k = 11; k <= 20; k++) {
+    live = { ...live, steps: steps(k), phase: { phase: "responding", since: k }, usage: { modelCalls: k + 1 } };
+    const next = presentHistory(live, c);
+    assert.equal(next.items, refreshed.items);
+  }
+  assert.equal(historyMade.items - made, 0, "post-refresh streaming ticks rebuild 0 items");
+  assert.equal(gets, 0, "post-refresh streaming ticks perform 0 MdStore reads even when LRU evicted early items");
+
+  // Appending 1 new entry rebuilds only the new item and reads 0 evicted historical items from MdStore.
+  const appendedTl = Object.freeze([...entries, freeze({ kind: "assistant", text: "**tail** new item", at: new Date(T0 + 500_000).toISOString() })]);
+  gets = 0;
+  made = historyMade.items;
+  const appended = presentHistory({ ...live, timeline: appendedTl }, c);
+  assert.equal(historyMade.items - made, 1, "tail append rebuilds only the appended item");
+  assert.ok(gets <= 2, `tail append must not re-read evicted historical items (saw ${gets} gets)`);
+  assert.deepStrictEqual(appended, presentHistoryUncached({ ...live, timeline: appendedTl }, c));
+});
+
+test("activity_memoizes_frozen_timeline_and_matches_uncached_across_station_and_language_changes", () => {
+  const tl = Object.freeze([
+    freeze({ kind: "user", text: "go" }),
+    freeze({ kind: "tool_call", tool: "mcp__stillfail__station_task", callId: "p1", text: JSON.stringify({ station: "st1aaaaaaaa", action: "prepare", key: "k1", name: "Run tests" }) }),
+    freeze({ kind: "tool_result", callId: "p1", text: "ok" }),
+    freeze({ kind: "tool_call", tool: "Agent", callId: "a1", text: JSON.stringify({ description: "Worker Alpha", prompt: "work" }) }),
+    freeze({ kind: "tool_result", callId: "a1", text: "agentId: workerAlpha123" }),
+    freeze({ kind: "user", text: "next turn" }),
+    freeze({ kind: "tool_call", tool: "mcp__stillfail__station_task", callId: "s1", text: JSON.stringify({ station: "st1aaaaaaaa", action: "start", key: "k1" }) }),
+  ]);
+  const s1 = new Map([["st1aaaaaaaa", "Tokyo"]]);
+  const s2 = new Map([["st1aaaaaaaa", "Osaka"]]);
+  const live = { timeline: tl, steps: [{ id: "st", step: "thinking" }], rate: 42 };
+  const uncached = (stations: ReadonlyMap<string, string>) => activity({ ...live, timeline: tl.slice() }, stations);
+
+  assert.deepStrictEqual(activity(live, s1), uncached(s1));
+  assert.deepStrictEqual(activity(live, s1), uncached(s1));
+  assert.deepStrictEqual(activity(live, s2), uncached(s2));
+  assert.notDeepStrictEqual(activity(live, s1), activity(live, s2), "station rename must invalidate activity cache");
+
+  setCurrent("en");
+  try {
+    assert.deepStrictEqual(activity(live, s1), uncached(s1));
+  } finally {
+    holdLanguage();
+  }
+
+  // Idle turn with no tool_call after last user entry: fast-path matches uncached.
+  const idleTl = Object.freeze([...tl, freeze({ kind: "tool_result", callId: "s1", text: "done" }), freeze({ kind: "user", text: "just think" })]);
+  const idleLive = { timeline: idleTl, steps: [{ id: "t1", step: "thinking" }], rate: 18 };
+  assert.deepStrictEqual(activity(idleLive, s1), activity({ ...idleLive, timeline: idleTl.slice() }, s1));
 });

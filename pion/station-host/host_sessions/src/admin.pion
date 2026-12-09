@@ -1,27 +1,478 @@
 import "base_codec"
+import "crypto"
 import "host_http"
+import "host_mesh"
 import "sql_db"
 
-// A chat opened (POST /sessions) by `creator` in workspace `ws` (None: the local admin, none named).
-fn open_local(w : World, db : sql_db::Db, owner : TurnOwner, body : String, creator : String, ws : Option[String]) -> host_http::Reply {
-  let req = match SessionOpen::from_json(body) { Ok(v) => v; Err(e) => return reply(400,e) }
+// Resolves the initial unlocked project for a new session (station/src/sessions/lifecycle.ts `resolveInitialProject`):
+// explicit `project` wins (validated via normalize_project before creating any session/clientKey), else looks up
+// the creator's carried `preset_projects` preference migrated across `project_rename_events`.
+fn resolve_initial_project(
+  db : sql_db::Db,
+  home_ws : Option[String],
+  ws : Option[String],
+  asked : base_codec::Json,
+  preset_id : String,
+  creator_sub : String,
+) -> Result[Option[String], String] {
+  match base_codec::json_get(asked, "project") {
+    Some(Null) => return Ok(None)
+    Some(Str(s)) => match station_store::normalize_project(s) {
+      Ok(p) => return Ok(Some(p))
+      Err(e) => return Err(e)
+    }
+    Some(_) => return Err("project must be a string or null")
+    None => ()
+  }
+  let pid = preset_id.trim()
+  let sub = creator_sub.trim()
+  if pid == "" || sub == "" { return Ok(None) }
+  let ws_key = match ws { Some(v) if v != "" => v; _ => home_ws.unwrap_or("") }
+  let row_opt = match db.first("SELECT json, meta FROM preset_projects WHERE workspace = ?1 AND sub = ?2", [base_codec::json_str(ws_key), base_codec::json_str(sub)]) {
+    Ok(Some(r)) => Some(r)
+    _ => if ws.is_none() && ws_key != "" {
+      match db.first("SELECT json, meta FROM preset_projects WHERE workspace = '' AND sub = ?1", [base_codec::json_str(sub)]) { Ok(Some(r)) => Some(r); _ => None }
+    } else { None }
+  }
+  let row = match row_opt { Some(r) => r; None => return Ok(None) }
+  let parsed = match base_codec::json_parse(text_column(row, "json")) {
+    Ok(j) => match preset_projects_of(j) { Ok(m) => m; Err(_) => return Ok(None) }
+    Err(_) => return Ok(None)
+  }
+  let meta = preset_projects_meta(text_column(row, "meta"))
+  let renames = rename_events(db, ws_key).unwrap_or([])
+  let (migrated, _, _) = migrate_preset_projects(parsed, renames, Some(meta), fn(name : String) -> Bool { has_local_project(db, ws_key, name, home_ws).unwrap_or(false) })
+  for item in migrated {
+    if item.0 == pid {
+      return Ok(item.1.project)
+    }
+  }
+  Ok(None)
+}
+
+// Registers a new session's non-empty initial project in PROJECTS.jsonl and notifies workspace listeners on change
+// (station/src/sessions/lifecycle.ts `registerInitialProjectSoon`).
+fn register_initial_project(
+  db : sql_db::Db,
+  events : Option[MemberEvents],
+  home_dir : String,
+  ws_key : String,
+  project : Option[String],
+  now_ms : Int64,
+) -> Unit {
+  match project {
+    Some(p) if p != "" && home_dir != "" => {
+      let keep = match pending_rename_op_ids(db, ws_key) { Ok(k) => Some(k); Err(_) => None }
+      match ensure_project_registered(home_dir, p, now_ms.to_double(), keep) {
+        Ok((_, true)) => match events { Some(ev) => tell_projects(ev, ws_key); None => () }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+// Handles an idempotent `clientKey` hit on an existing thread: never mutates the already-created thread's
+// classification (even if NULL), and only ensures PROJECTS.jsonl registration for its existing non-empty project.
+fn client_key_retry_register_project(
+  db : sql_db::Db,
+  events : Option[MemberEvents],
+  home_dir : String,
+  ws_key : String,
+  tid : Int64,
+  now_ms : Int64,
+) -> Unit {
+  let existing_proj = match db.first("SELECT project FROM threads WHERE id=?1", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "project") { Str(p) if p != "" => Some(p); _ => None }
+    _ => None
+  }
+  register_initial_project(db, events, home_dir, ws_key, existing_proj, now_ms)
+}
+
+struct OpenLocalOptions {
+  speed : String
+  fast : Option[Bool]
+  context : Option[Int64]
+  tui : Bool
+  preset_id : String
+  preset_to_write : Option[base_codec::Json]
+}
+
+struct OpenLocalErr {
+  key : String
+  args : Array[(String, String)]
+  raw : String
+}
+
+fn open_err_coded(key : String, args~ : Array[(String, String)] = []) -> OpenLocalErr {
+  OpenLocalErr::{ key, args, raw: "" }
+}
+
+fn open_err_raw(raw : String) -> OpenLocalErr {
+  OpenLocalErr::{ key: "", args: [], raw }
+}
+
+fn open_err_reply(words : host_upkeep::Words, e : OpenLocalErr) -> host_http::Reply {
+  if e.key != "" { said_coded(words, 400, e.key, args=e.args) } else { said(400, e.raw) }
+}
+
+fn open_local_preset_refusal(
+  p : base_codec::Json,
+  here_station : String,
+  mode : String,
+  req_model : Option[String],
+) -> Option[OpenLocalErr] {
+  let name = field(p, "name").trim()
+  let m = prop(p, "model")
+  if m is Obj(_) {
+    let bound_model = field(m, "model").trim()
+    let bound_rt = field(m, "runtime").trim()
+    let asked_model = req_model.unwrap_or("").trim()
+    if bound_model != "" && (asked_model != bound_model || (bound_rt != "" && bound_rt != mode)) {
+      return Some(open_err_coded("station.presets.modelBound", args=[("preset", name), ("model", bound_model)]))
+    }
+  }
+  let named : Array[String] = []
+  let single_st = field(p, "station").trim()
+  if single_st != "" {
+    named.push(single_st)
+  } else {
+    for s in string_items(prop(p, "stations")) {
+      let t = s.trim()
+      if t != "" { named.push(t) }
+    }
+  }
+  if here_station != "" && named.length() > 0 {
+    let mut ok = false
+    for s in named {
+      if s == here_station || s.ends_with("/" + here_station) { ok = true; break }
+    }
+    if !ok {
+      return Some(open_err_coded("station.presets.stationBound", args=[("preset", name)]))
+    }
+  }
+  None
+}
+
+/// Truncate UTF-8 string `s` to at most `max_units` UTF-16 code units without ever splitting a UTF-8 codepoint or a
+/// UTF-16 surrogate pair (`js_json::utf16_len` semantics, matching JS `String.prototype.slice(0, INSTRUCTIONS_MAX)`
+/// safely on codepoint boundaries).
+fn slice_utf16_prefix(s : String, max_units : Int) -> String {
+  if max_units <= 0 { return "" }
+  if js_json::utf16_len(s) <= max_units { return s }
+  let raw = s.to_bytes()
+  let n = raw.length()
+  let mut i = 0
+  let mut units = 0
+  let mut cut = 0
+  while i < n {
+    let b0 = raw[i].to_int()
+    let (step, add) = if b0 < 0x80 {
+      (1, 1)
+    } else if (b0 & 0xE0) == 0xC0 {
+      (2, 1)
+    } else if (b0 & 0xF0) == 0xE0 {
+      (3, 1)
+    } else if (b0 & 0xF8) == 0xF0 {
+      (4, 2)
+    } else {
+      (1, 1)
+    }
+    if i + step > n || units + add > max_units { break }
+    units = units + add
+    i = i + step
+    cut = i
+  }
+  s.slice(0, cut)
+}
+
+fn normalize_preset_for_save(copy : base_codec::Json, here_station : String, is_copy : Bool) -> Result[base_codec::Json, OpenLocalErr] {
+  let copy_name = field(copy, "name").trim()
+  if copy_name == "" || point_count(copy_name) > PRESET_NAME_MAX {
+    return Err(open_err_raw("presetCopy: a preset needs a name"))
+  }
+  let dirs : Array[base_codec::Json] = []
+  for entry in values(prop(copy, "dirs")) {
+    if dirs.length() >= PRESET_DIRS_MAX { break }
+    let path = field(entry, "path").trim()
+    if path == "" { continue }
+    let d : Array[(String, base_codec::Json)] = [("path", base_codec::json_str(path))]
+    let elsewhere_raw = field(entry, "elsewhere").trim()
+    let dir_station = field(entry, "station").trim()
+    let elsewhere = if elsewhere_raw != "" {
+      elsewhere_raw
+    } else if dir_station != "" && here_station != "" && dir_station != here_station && !dir_station.ends_with("/" + here_station) {
+      let sname = field(entry, "stationName").trim()
+      if sname != "" { sname } else { dir_station }
+    } else {
+      ""
+    }
+    if elsewhere != "" { d.push(("elsewhere", base_codec::json_str(elsewhere))) }
+    let repo = field(entry, "repo").trim()
+    if repo != "" { d.push(("repo", base_codec::json_str(repo))) }
+    dirs.push(base_codec::json_obj(d))
+  }
+  let raw_instr = field(copy, "instructions")
+  let instr = if is_copy { slice_utf16_prefix(raw_instr, PRESET_INSTRUCTIONS_MAX) } else { raw_instr }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(field(copy, "id"))),
+    ("name", base_codec::json_str(copy_name)),
+    ("dirs", base_codec::json_arr(dirs)),
+    ("instructions", base_codec::json_str(instr)),
+  ]
+  let model = prop(copy, "model")
+  if model is Obj(_) { fields.push(("model", model)) }
+  let stations = prop(copy, "stations")
+  if stations is Arr(_) { fields.push(("stations", stations)) }
+  Ok(base_codec::json_obj(fields))
+}
+
+fn parse_open_local_options(
+  mode : String,
+  asked : base_codec::Json,
+  resolve_preset : (String) -> Option[base_codec::Json],
+  req_model~ : Option[String] = None,
+  here_station~ : String = "",
+) -> Result[OpenLocalOptions, OpenLocalErr] {
+  let preset_id = field(asked, "preset").trim()
+  let raw_preset_copy = prop(asked, "presetCopy")
+  let has_preset_copy = !(raw_preset_copy is Null)
+  let raw_preset : Option[base_codec::Json] = if has_preset_copy {
+    Some(raw_preset_copy)
+  } else if preset_id != "" {
+    match resolve_preset(preset_id) {
+      Some(p) => Some(p)
+      None => return Err(open_err_raw("no preset " + preset_id))
+    }
+  } else {
+    None
+  }
+  let preset_to_write : Option[base_codec::Json] = match raw_preset {
+    Some(p) => {
+      let norm = normalize_preset_for_save(p, here_station, has_preset_copy)?
+      match open_local_preset_refusal(p, here_station, mode, req_model) {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      Some(norm)
+    }
+    None => None
+  }
+  let speed = field(asked, "speed").trim()
+  if speed != "" {
+    if !["standard", "fast", "ultrafast"].contains(speed) || !["claude", "codex"].contains(mode) {
+      return Err(open_err_coded("station.speed.invalid"))
+    }
+    if speed == "ultrafast" && mode != "codex" {
+      return Err(open_err_coded("station.speed.ultrafast_unavailable"))
+    }
+  }
+  let context : Option[Int64] = match base_codec::json_get(asked, "context") {
+    Some(Null) | None => None
+    Some(Num(n, _)) if n >= 100000.0 && n <= 10000000.0 && sql_db::double_is_i64_integer(n) => {
+      if !["claude", "codex", "agy"].contains(mode) {
+        return Err(open_err_coded("station.session.contextRuntimes"))
+      }
+      Some(n.to_int64())
+    }
+    _ => return Err(open_err_coded("station.session.badContext", args=[("least", "100000")]))
+  }
+  let fast : Option[Bool] = match prop(asked, "fast") {
+    Bool(b) => Some(b)
+    _ => None
+  }
+  let tui = mode == "claude" && prop(asked, "tui") is Bool(true)
+  let effective_preset_id = if preset_id != "" { preset_id } else { field(raw_preset_copy, "id").trim() }
+  Ok(OpenLocalOptions::{ speed, fast, context, tui, preset_id: effective_preset_id, preset_to_write })
+}
+
+fn apply_open_local_options(
+  t : sql_db::Db,
+  key : String,
+  mode : String,
+  creator : String,
+  creator_sub : String,
+  opts : OpenLocalOptions,
+) -> Result[Unit, sql_db::SqlError] {
+  let fast_runtime = mode == "claude" || mode == "codex"
+  let fast_val = if !fast_runtime {
+    base_codec::json_null()
+  } else if opts.speed != "" {
+    base_codec::json_int(if opts.speed == "standard" { 0 } else { 1 })
+  } else {
+    match opts.fast { Some(b) => base_codec::json_int(if b { 1 } else { 0 }); None => base_codec::json_null() }
+  }
+  let context_val = match opts.context {
+    Some(n) => base_codec::json_int64(n)
+    None => base_codec::json_null()
+  }
+  let _ = t.run("UPDATE sessions SET speed=?2, fast=?3, context=?4, tui=?5 WHERE key=?1", [
+    base_codec::json_str(key),
+    nullable_text(opts.speed),
+    fast_val,
+    context_val,
+    base_codec::json_int(if opts.tui { 1 } else { 0 }),
+  ])?
+  let sub_clean = creator_sub.trim()
+  if sub_clean != "" {
+    let _ = t.run("INSERT OR IGNORE INTO session_creators(session_key,email_lower,sub) VALUES(?1,?2,?3)", [
+      base_codec::json_str(key),
+      base_codec::json_str(station_common::ascii_lower(creator)),
+      base_codec::json_str(sub_clean),
+    ])?
+  }
+  match opts.preset_to_write {
+    Some(p) => {
+      let ws_dir = match t.first("SELECT workspace FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key)])? {
+        Some(wr) => text_column(wr, "workspace")
+        None => ""
+      }
+      if ws_dir == "" || !station_sys::write_file_atomic(ws_dir + "/.stillfail-preset.json", (base_codec::json_stringify(p) + "\n").to_bytes()) {
+        return Err(reject("could not save the chat preset"))
+      }
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+// A chat opened (POST /sessions) by `creator` in workspace `ws` (None: the local admin, none named). `plane`: what
+// this station says of itself, for the workspace's policy to judge it by.
+fn open_local(w : World, db : sql_db::Db, owner : TurnOwner, body : String, creator : String, ws : Option[String], lang : String = "", plane~ : Option[host_mesh::PlaneInbox] = None, creator_sub~ : String = "", events~ : Option[MemberEvents] = None) -> host_http::Reply {
+  let req = match SessionOpen::from_json(body) { Ok(v) => v; Err(e) => return said(400,e) }
   let wanted = req.profiles.unwrap_or([])
   match req.profile { Some(id) if wanted.length()==0 => wanted.push(id); _ => () }
-  let mode = req.runtime.unwrap_or("claude")
-  let profile = match select_profile(w,db,owner,mode,req.model,ws,wanted,[],false) { Ok(p) => p; Err(e) => return reply(400,e) }
+  let bad_rt = fn() -> host_http::Reply {
+    let words = host_upkeep::config_lang(w, owner.data)
+    let w2 = if lang != "" { words.in_lang(lang) } else { words }
+    said_coded(w2, 400, "station.admin.badRuntime")
+  }
+  let mode = match req.runtime {
+    Some(r) if r.trim() != "" => {
+      let rt = r.trim()
+      if station_drivers::runtime_kind_from_str(rt).is_none() { return bad_rt() }
+      rt
+    }
+    _ => return bad_rt()
+  }
+  let asked = match base_codec::json_parse(body) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let home_ws = home_workspace(w, owner.data)
+  let ws_key = match ws { Some(v) if v != "" => v; _ => home_ws.unwrap_or("") }
+  let presets_place = presets_at(w, owner.data, ws)
+  let home_dir = match presets_place { Ok(at) => at.home; Err(_) => "" }
+  let here_station = match presets_place { Ok(at) => at.me; Err(_) => "" }
+  let words_lazy = fn() -> host_upkeep::Words {
+    let words0 = host_upkeep::config_lang(w, owner.data)
+    if lang != "" { words0.in_lang(lang) } else { words0 }
+  }
+  let client_key = match base_codec::json_get(asked, "clientKey") { Some(Str(s)) if s.trim() != "" => Some(s.trim()); _ => None }
+  let fixed_id : Option[String] = match client_key {
+    Some(ck) => {
+      let ws_j = match ws { Some(v) if v != "" => base_codec::json_str(v); _ => base_codec::json_null() }
+      let seed = base_codec::json_stringify(base_codec::json_arr([ws_j, base_codec::json_str(creator), base_codec::json_str(ck)]))
+      let id = "c-" + bytes_hex_lower(crypto::sha256(seed.to_bytes())).slice(0, 32)
+      let key_chat = "chat:" + id
+      let key_ember = "ember:" + id
+      let existing_key = match db.first("SELECT key FROM sessions WHERE key=?1 OR key=?2 LIMIT 1", [base_codec::json_str(key_chat), base_codec::json_str(key_ember)]) {
+        Ok(Some(r)) => text_column(r, "key")
+        _ => ""
+      }
+      if existing_key != "" {
+        let tid = match db.first("SELECT id FROM threads WHERE home=?1 LIMIT 1", [base_codec::json_str(existing_key)]) {
+          Ok(Some(r)) => int_column(r, "id")
+          _ => 0L
+        }
+        if tid > 0L {
+          client_key_retry_register_project(db, events, home_dir, ws_key, tid, owner.wall_ms(w))
+          return reply(200, OpenedSession::{key: existing_key, thread: ThreadId::{id: tid}}.to_json())
+        }
+      }
+      Some(id)
+    }
+    None => None
+  }
+  let opts = match parse_open_local_options(
+    mode,
+    asked,
+    fn(pid : String) -> Option[base_codec::Json] {
+      match presets_place { Ok(at) => preset_named(at, pid); Err(_) => None }
+    },
+    req_model=req.model,
+    here_station=here_station,
+  ) {
+    Ok(o) => o
+    Err(e) => return open_err_reply(words_lazy(), e)
+  }
+  let initial_project = match resolve_initial_project(db, home_ws, ws, asked, opts.preset_id, creator_sub) {
+    Ok(p) => p
+    Err(e) => return said(400, e)
+  }
+  let cfg = match open_local_config(w, owner.data) {
+    Ok(c) => c
+    Err(e) => return said(500, e)
+  }
+  match session_open_profile_refusal_with_cfg(cfg, owner.data, words_lazy, mode, wanted, ws, home_ws) {
+    Some(rep) => return rep
+    None => ()
+  }
+  // (one account asked for is run on as asked; any other pick is this station's, which the policy's placement narrows)
+  let admit = if wanted.length() == 1 { None } else { match session_admit(w,db,owner,plane,ws,creator,mode,req.model,asked) { Ok(a) => a; Err(e) => return said(500,e) } }
+  let now_ms = owner.wall_ms(w)
+  let want_uf = opts.speed == "ultrafast"
+  let profile = match select_profile_with_config(Some(w),db,owner,cfg,home_ws,now_ms,mode,req.model,ws,wanted,[],false,allow_unhealthy_fallback=false,admit=admit,require_ultrafast=want_uf) {
+    Ok(p) => p
+    // (an account out of quota is none a placement counts on, and its first turn would move to another)
+    Err(e) if admit.is_some() => return if want_uf { said_coded(words_lazy(), 400, "station.speed.ultrafast_unavailable") } else { said(400,e) }
+    Err(_) => match select_profile_with_config(Some(w),db,owner,cfg,home_ws,now_ms,mode,req.model,ws,wanted,[],false,allow_unhealthy_fallback=true,require_ultrafast=want_uf) {
+      Ok(p) => p
+      // (none for either: as `pool.ts` `pickProfile` makes it, still one that runs its model (asked strictly), a check
+      // of it failed or its allowance blocked, so the chat is made and its first turn says why. A tier of its own,
+      // asked only where the two before gave none: what they would take is never taken from them)
+      Err(_) => match select_profile_with_config(Some(w),db,owner,cfg,home_ws,now_ms,mode,req.model,ws,wanted,[],false,allow_unhealthy_fallback=true,require_ultrafast=want_uf,failed_too=true) {
+        Ok(p) => p
+        Err(e) => match workspace_profile_refusal_code(cfg, owner.data, mode, wanted, ws, home_ws) {
+          Some((key, args)) => return said_coded(words_lazy(), 400, key, args=args)
+          None => if want_uf {
+            return said_coded(words_lazy(), 400, "station.speed.ultrafast_unavailable")
+          } else {
+            return said(400,e)
+          }
+        }
+      }
+    }
+  }
+  if want_uf && !profile_supports_ultrafast(db, profile, req.model) {
+    return said_coded(words_lazy(), 400, "station.speed.ultrafast_unavailable")
+  }
   let model = match req.model { Some(m) => base_codec::json_str(m); None => match profile.model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() } }
   let effort = match req.effort { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
   let opened = db.tx(fn(t : sql_db::Db) -> Result[(String,Int64),sql_db::SqlError] {
-    let pair = new_chat(w,t,owner.data,req.title.unwrap_or(""),base_codec::json_str(creator),base_codec::json_str(mode),base_codec::json_str(profile.id),model,effort,match ws { Some(v) => base_codec::json_str(v); None => base_codec::json_null() },clock_now_ms(w))?
+    let pair = new_chat(w,t,owner.data,req.title.unwrap_or(""),base_codec::json_str(creator),base_codec::json_str(mode),base_codec::json_str(profile.id),model,effort,match ws { Some(v) => base_codec::json_str(v); None => base_codec::json_null() },owner.wall_ms(w),fixed_id=fixed_id)?
+    let (key,tid) = pair
+    apply_open_local_options(t, key, mode, creator, creator_sub, opts)?
     if wanted.length()>0 {
       let ids : Array[base_codec::Json] = []
       for id in wanted { ids.push(base_codec::json_str(id)) }
-      let (key,_) = pair
       let _ = t.run("UPDATE sessions SET profile_pinned=?,profiles=? WHERE key=?",[base_codec::json_int(if wanted.length()==1 { 1 } else { 0 }),base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ids))),base_codec::json_str(key)])?
+    }
+    match initial_project {
+      Some(p) => {
+        let _ = t.run("UPDATE threads SET project=?1, project_locked=0 WHERE id=?2",[base_codec::json_str(p),sql_db::int64_to_json(tid)])?
+      }
+      None => ()
     }
     Ok(pair)
   })
-  match opened { Ok(pair) => { let (key,tid) = pair; told_session(owner,key); reply(200,OpenedSession::{key:key,thread:ThreadId::{id:tid}}.to_json()) }; Err(e) => reply(500,e.message) }
+  match opened {
+    Ok(pair) => {
+      let (key,tid) = pair
+      register_initial_project(db, events, home_dir, ws_key, initial_project, owner.wall_ms(w))
+      told_session(owner,key)
+      chat_made(owner,key,owner.wall_ms(w))
+      reply(200,OpenedSession::{key:key,thread:ThreadId::{id:tid}}.to_json())
+    }
+    Err(e) => reply(500,e.message)
+  }
 }
 
 fn entries(db : sql_db::Db, thread : String) -> host_http::Reply {
@@ -61,6 +512,10 @@ fn set_thread_title(db : sql_db::Db, remoting : Remoting, thread : String, body 
     Err(e) => return reply(500,base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(e.message))])))
   }
   retitled(id)
+  match remoting.devices {
+    Some(dev) => dev.notify_thread_changed(id)
+    None => ()
+  }
   let renamed = [base_codec::json_obj([("type",base_codec::json_str("thread")),("id",sql_db::int64_to_json(id))])]
   remoting.events.changed(renamed)
   match remoting.xshare { Some(x) => x.store_changed(renamed); None => () }

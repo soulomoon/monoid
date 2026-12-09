@@ -1,0 +1,591 @@
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_stateful"
+import "sql_db"
+import "station_store"
+
+// Exact Wave 6 parity tests closing all remaining gaps for:
+// - station/test/mb-legacy.test.ts (edits_step/said_step main path + full row-by-row merged view parity)
+// - station/test/mb-legacy-ids.test.ts (per-kind fresh DBs with mid-walk writes + state-0 repair + id=500 emptying repair)
+// - station/test/mb-legacy-rest.test.ts (fresh DBs with mid-walk step 1/3 writes during legacy-login & page-letter-gc)
+
+fn mb_leg_ex_seed_entries(db : sql_db::Db) -> Unit {
+  mb_p1_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for tid in 1..<4 {
+      match t.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'ember','CHAT',?2,1)",
+        [base_codec::json_int(tid), base_codec::json_str("t-" + tid.to_string())],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      for n in 1..<71 {
+        let is_edit = n % 3 == 0
+        let kind = if is_edit { "edit" } else { "message" }
+        let target = if is_edit { base_codec::json_int(n - 1) } else { base_codec::json_null() }
+        let ak = if n % 2 == 1 { "person" } else { "agent" }
+        match t.run(
+          "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,ts) VALUES(?1,?2,?3,?4,?5,?6,?7,?2,?8)",
+          [
+            base_codec::json_int(tid),
+            base_codec::json_int(n),
+            base_codec::json_str(kind),
+            target,
+            base_codec::json_str(ak),
+            base_codec::json_str("p" + (n % 4).to_string()),
+            base_codec::json_str("entry " + n.to_string()),
+            base_codec::json_str("ts-" + n.to_string()),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    Ok(())
+  })
+}
+
+fn mb_leg_ex_apply_writes(db : sql_db::Db, step : Int) -> Unit {
+  if step == 1 {
+    debug_assert(
+      db.exec(
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,200,'edit',1,'agent','x','late edit',200);" +
+        "UPDATE entries SET target = 4 WHERE thread = 1 AND n = 3;" +
+        "UPDATE entries SET author = 'changed' WHERE thread = 2 AND n = 5;" +
+        "DELETE FROM entries WHERE thread = 2 AND n = 6;" +
+        "INSERT OR REPLACE INTO entries(thread,n,kind,target,author_kind,author,text,at,ts) VALUES(3,71,'message',NULL,'person','by-ts','replaced',71,'ts-7');",
+      ).is_ok(),
+      "step 1 writes",
+    )
+  }
+  if step == 4 {
+    mb_p1_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<201 {
+        match t.run(
+          "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(3,?1,'edit',?2,'agent','x','again',?1)",
+          [base_codec::json_int(300 + n), base_codec::json_int((n % 70) + 1)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    })
+  }
+  if step == 6 {
+    debug_assert(db.exec("UPDATE entries SET target = NULL WHERE thread = 1 AND n = 9").is_ok(), "step 6 clear target")
+  }
+}
+
+fn mb_leg_ex_merged_rows(db : sql_db::Db) -> String {
+  let rows = match db.all("SELECT thread, n, text FROM merged ORDER BY thread, n", []) {
+    Ok(r) => r
+    Err(e) => panic("query merged failed: " + e.message)
+  }
+  let sb = StringBuilder::new()
+  for r in rows {
+    let tid = match sql_db::row_val(r, "thread") { Num(d, _) => d.to_int64().to_string(); _ => "?" }
+    let n = match sql_db::row_val(r, "n") { Num(d, _) => d.to_int64().to_string(); _ => "?" }
+    let txt = mb_p1_str(r, "text")
+    sb.write_string(tid + ":" + n + ":" + txt + "\n")
+  }
+  sb.to_string()
+}
+
+test "mb-legacy exact: edits_step and said_step main path with per-step progression and full merged view parity" {
+  for is_said in [false, true] {
+    let ref_db = mb_b_db()
+    mb_leg_ex_seed_entries(ref_db)
+    let db = mb_b_db()
+    mb_leg_ex_seed_entries(db)
+    debug_assert(db.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop entries_edits")
+    debug_assert(station_store::install_legacy_edits(db, prefer_native=false).is_ok(), "install_legacy_edits")
+    mb_leg_install_said(db)
+
+    let mut step = 0
+    let mut done = false
+    let mut max_dirty = 0L
+    let mut prev_build = -1L
+    while step < 40 && !done {
+      mb_leg_ex_apply_writes(ref_db, step)
+      mb_leg_ex_apply_writes(db, step)
+      let res = if is_said { builders_legacy::said_step(db) } else { builders_legacy::edits_step(db) }
+      match res {
+        Ok(d) => done = d
+        Err(e) => panic("legacy step failed: " + mb_b_err(e))
+      }
+      if !is_said {
+        let cur_dirty = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_edit_dirty")
+        if cur_dirty > max_dirty { max_dirty = cur_dirty }
+        let cur_build = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_edit_build")
+        let scanned = mb_b_count(db, "SELECT scanned AS n FROM legacy_edit_meta WHERE id=1")
+        if !done {
+          debug_assert(scanned == 0L, "edits_step !done must have scanned=0 at step " + step.to_string())
+          debug_assert(cur_build > prev_build, "edits_step build table must advance at step " + step.to_string())
+          if step == 0 {
+            let cn = mb_b_count(db, "SELECT cursor_n AS n FROM legacy_edit_meta WHERE id=1")
+            debug_assert(cn == 64L, "edits_step step 0 exact batch size 64, got cursor_n=" + cn.to_string())
+          }
+        } else {
+          debug_assert(scanned == 1L, "edits_step done must have scanned=1")
+        }
+        prev_build = cur_build
+        // Every single intermediate step's merged view must match ref_db row-for-row
+        debug_assert(
+          mb_leg_ex_merged_rows(db) == mb_leg_ex_merged_rows(ref_db),
+          "merged view parity at step " + step.to_string(),
+        )
+      } else {
+        let cur_build = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_said_build")
+        let scanned = mb_b_count(db, "SELECT scanned AS n FROM legacy_said_meta WHERE id=1")
+        if !done {
+          debug_assert(scanned == 0L, "said_step !done must have scanned=0 at step " + step.to_string())
+          debug_assert(cur_build > prev_build, "said_step build table must advance at step " + step.to_string())
+          if step == 0 {
+            let cn = mb_b_count(db, "SELECT cursor_n AS n FROM legacy_said_meta WHERE id=1")
+            debug_assert(cn == 64L, "said_step step 0 exact batch size 64, got cursor_n=" + cn.to_string())
+          }
+        } else {
+          debug_assert(scanned == 1L, "said_step done must have scanned=1")
+        }
+        prev_build = cur_build
+        debug_assert(
+          mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT thread, n, author_kind, author FROM entries WHERE kind='message' AND letter IS NULL EXCEPT SELECT thread, n, author_kind, author FROM legacy_said)") == 0L,
+          "said view minus entries == 0 at step " + step.to_string(),
+        )
+        debug_assert(
+          mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT thread, n, author_kind, author FROM legacy_said EXCEPT SELECT thread, n, author_kind, author FROM entries WHERE kind='message' AND letter IS NULL)") == 0L,
+          "entries minus said view == 0 at step " + step.to_string(),
+        )
+      }
+      step += 1
+    }
+    // Must not have returned done prematurely (3x70=210 rows / 64 per batch -> >=4 batches, + step 4 burst if reached)
+    debug_assert(done && step >= 4, "step completed naturally in >=4 batches, got " + step.to_string())
+    // Apply any remaining scripted writes (steps 4 & 6) after scan completion and verify live merged/said parity
+    if step <= 4 {
+      mb_leg_ex_apply_writes(ref_db, 4)
+      mb_leg_ex_apply_writes(db, 4)
+    }
+    if step <= 6 {
+      mb_leg_ex_apply_writes(ref_db, 6)
+      mb_leg_ex_apply_writes(db, 6)
+    }
+    if !is_said {
+      let cur_dirty = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_edit_dirty")
+      if cur_dirty > max_dirty { max_dirty = cur_dirty }
+      debug_assert(max_dirty > 64L, "edits_step max_dirty > 64, got " + max_dirty.to_string())
+      debug_assert(mb_leg_ex_merged_rows(db) == mb_leg_ex_merged_rows(ref_db), "full merged view parity after post-scan writes")
+      let mut m_done = false
+      let mut m_steps = 0
+      let mut prev_dirty = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_edit_dirty")
+      while m_steps < 20 && !m_done {
+        match builders_legacy::edits_maintenance(db) {
+          Ok(d) => m_done = d
+          Err(e) => panic("edits_maintenance drain failed: " + mb_b_err(e))
+        }
+        let d_now = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_edit_dirty")
+        if !m_done {
+          debug_assert(d_now < prev_dirty && prev_dirty - d_now <= 64L, "edits_maintenance drains bounded dirty batch at step " + m_steps.to_string())
+        }
+        prev_dirty = d_now
+        m_steps += 1
+      }
+      debug_assert(m_done && m_steps >= 2, "edits_maintenance drained >64 dirty in >=2 batches")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_edit_dirty") == 0L, "legacy_edit_dirty drained")
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT thread, target, n FROM entries WHERE target IS NOT NULL EXCEPT SELECT thread, target, n FROM legacy_edit_build)") == 0L,
+        "entries(target) minus legacy_edit_build == 0",
+      )
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT thread, target, n FROM legacy_edit_build EXCEPT SELECT thread, target, n FROM entries WHERE target IS NOT NULL)") == 0L,
+        "legacy_edit_build minus entries(target) == 0",
+      )
+      debug_assert(mb_leg_ex_merged_rows(db) == mb_leg_ex_merged_rows(ref_db), "merged view identical after dirty drain")
+    } else {
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT thread, n, author_kind, author FROM entries WHERE kind='message' AND letter IS NULL EXCEPT SELECT thread, n, author_kind, author FROM legacy_said)") == 0L,
+        "entries(said) minus legacy_said view == 0",
+      )
+      debug_assert(
+        mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT thread, n, author_kind, author FROM legacy_said EXCEPT SELECT thread, n, author_kind, author FROM entries WHERE kind='message' AND letter IS NULL)") == 0L,
+        "legacy_said view minus entries(said) == 0",
+      )
+    }
+    db.close()
+    ref_db.close()
+  }
+}
+
+fn mb_leg_ids_fresh(setup : String) -> sql_db::Db {
+  let db = mb_b_db()
+  debug_assert(
+    db.exec("DROP INDEX IF EXISTS archive_policy_by_ws; DROP INDEX IF EXISTS decision_checks_lately; DROP INDEX IF EXISTS decision_checks_session").is_ok(),
+    "drop native indexes",
+  )
+  mb_p1_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<301 {
+      let ws = if i % 4 == 0 { base_codec::json_null() } else { base_codec::json_str("w" + (i % 3).to_string()) }
+      match t.run("INSERT INTO archive_policy(id,at,policy,author,summary,ws) VALUES (?1,?1,'p','a','s',?2)", [base_codec::json_int(i), ws]) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      match t.run(
+        "INSERT INTO decision_checks(id,session,created_at,result) VALUES (?1,?2,?3,'r')",
+        [base_codec::json_int(i), base_codec::json_str("s" + (i % 9).to_string()), base_codec::json_int(i * 3)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    Ok(())
+  })
+  debug_assert(station_store::install_archive_policy_index(db).is_ok(), "install_archive_policy_index")
+  debug_assert(
+    db.exec(
+      "CREATE TABLE legacy_decision_time_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL,cursor INTEGER,end_id INTEGER) WITHOUT ROWID;" +
+      "INSERT INTO legacy_decision_time_meta VALUES(1,1,0,NULL,(SELECT MAX(id) FROM decision_checks));" +
+      "CREATE TABLE legacy_decision_time(id INTEGER PRIMARY KEY,created_at INTEGER NOT NULL,session TEXT NOT NULL) WITHOUT ROWID;" +
+      "CREATE INDEX legacy_decision_time_by_created ON legacy_decision_time(created_at,session);" +
+      "CREATE TRIGGER legacy_decision_time_insert AFTER INSERT ON decision_checks BEGIN INSERT INTO legacy_decision_time(id,created_at,session) SELECT id,created_at,session FROM decision_checks WHERE id=NEW.id ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,session=excluded.session; END;" +
+      "CREATE TRIGGER legacy_decision_time_update AFTER UPDATE OF id,created_at,session ON decision_checks WHEN OLD.id IS NOT NEW.id OR OLD.created_at IS NOT NEW.created_at OR OLD.session IS NOT NEW.session BEGIN DELETE FROM legacy_decision_time WHERE id IN (OLD.id,NEW.id); INSERT INTO legacy_decision_time(id,created_at,session) SELECT id,created_at,session FROM decision_checks WHERE id IN (OLD.id,NEW.id); END;" +
+      "CREATE TRIGGER legacy_decision_time_delete AFTER DELETE ON decision_checks BEGIN DELETE FROM legacy_decision_time WHERE id IN (OLD.id); INSERT INTO legacy_decision_time(id,created_at,session) SELECT id,created_at,session FROM decision_checks WHERE id IN (OLD.id); END;" +
+      "CREATE TABLE legacy_decision_session_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL,cursor INTEGER,end_id INTEGER) WITHOUT ROWID;" +
+      "INSERT INTO legacy_decision_session_meta VALUES(1,1,0,NULL,(SELECT MAX(id) FROM decision_checks));" +
+      "CREATE TABLE legacy_decision_session(id INTEGER PRIMARY KEY,session TEXT NOT NULL) WITHOUT ROWID;" +
+      "CREATE INDEX legacy_decision_session_by_session ON legacy_decision_session(session);" +
+      "CREATE TRIGGER legacy_decision_session_insert AFTER INSERT ON decision_checks BEGIN INSERT INTO legacy_decision_session(id,session) SELECT id,session FROM decision_checks WHERE id=NEW.id ON CONFLICT(id) DO UPDATE SET session=excluded.session; END;" +
+      "CREATE TRIGGER legacy_decision_session_update AFTER UPDATE OF id,session ON decision_checks WHEN OLD.id IS NOT NEW.id OR OLD.session IS NOT NEW.session BEGIN DELETE FROM legacy_decision_session WHERE id IN (OLD.id,NEW.id); INSERT INTO legacy_decision_session(id,session) SELECT id,session FROM decision_checks WHERE id IN (OLD.id,NEW.id); END;" +
+      "CREATE TRIGGER legacy_decision_session_delete AFTER DELETE ON decision_checks BEGIN DELETE FROM legacy_decision_session WHERE id IN (OLD.id); INSERT INTO legacy_decision_session(id,session) SELECT id,session FROM decision_checks WHERE id IN (OLD.id); END;",
+    ).is_ok(),
+    "install legacy decision tables",
+  )
+  if setup == "repair" {
+    debug_assert(
+      db.exec(
+        "DROP INDEX legacy_decision_session_by_session;" +
+        "CREATE TABLE legacy_decision_session_repair_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL,cursor INTEGER,end_id INTEGER) WITHOUT ROWID;" +
+        "INSERT INTO legacy_decision_session_repair_meta VALUES(1,1,0,NULL,(SELECT MAX(id) FROM decision_checks));" +
+        "CREATE TABLE legacy_decision_session_repair(id INTEGER PRIMARY KEY,session TEXT NOT NULL) WITHOUT ROWID;" +
+        "CREATE INDEX legacy_decision_session_repair_by_session ON legacy_decision_session_repair(session);" +
+        "CREATE TRIGGER legacy_decision_session_repair_insert AFTER INSERT ON decision_checks BEGIN INSERT INTO legacy_decision_session_repair(id,session) SELECT id,session FROM decision_checks WHERE id=NEW.id ON CONFLICT(id) DO UPDATE SET session=excluded.session; END;" +
+        "CREATE TRIGGER legacy_decision_session_repair_update AFTER UPDATE OF id,session ON decision_checks WHEN OLD.id IS NOT NEW.id OR OLD.session IS NOT NEW.session BEGIN DELETE FROM legacy_decision_session_repair WHERE id IN (OLD.id,NEW.id); INSERT INTO legacy_decision_session_repair(id,session) SELECT id,session FROM decision_checks WHERE id IN (OLD.id,NEW.id); END;" +
+        "CREATE TRIGGER legacy_decision_session_repair_delete AFTER DELETE ON decision_checks BEGIN DELETE FROM legacy_decision_session_repair WHERE id IN (OLD.id); INSERT INTO legacy_decision_session_repair(id,session) SELECT id,session FROM decision_checks WHERE id IN (OLD.id); END;",
+      ).is_ok(),
+      "setup state-0 repair",
+    )
+  } else if setup == "emptying" {
+    debug_assert(
+      db.exec(
+        "DROP INDEX legacy_decision_session_by_session;" +
+        "INSERT INTO decision_checks(id,session,created_at,result) VALUES (500,'s1',1500,'r');" +
+        "CREATE TABLE legacy_decision_session_repair_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL,cursor INTEGER,end_id INTEGER) WITHOUT ROWID;" +
+        "CREATE TABLE legacy_decision_session_repair(id INTEGER PRIMARY KEY,session TEXT NOT NULL) WITHOUT ROWID;" +
+        "INSERT INTO legacy_decision_session_repair(id,session) SELECT id, session FROM decision_checks WHERE id <= 150;" +
+        "INSERT INTO legacy_decision_session_repair_meta VALUES(1,1,2,NULL,NULL);",
+      ).is_ok(),
+      "setup state-2 emptying repair with id=500",
+    )
+  }
+  db
+}
+
+test "mb-legacy-ids exact: per-kind fresh DBs with mid-walk writes, state-0 repair, and id=500 emptying repair" {
+  let cases : Array[(String, String, Int)] = [
+    ("legacy-policy", "plain", 5),
+    ("legacy-decision-time", "plain", 5),
+    ("legacy-decision-session", "plain", 5),
+    ("legacy-decision-session-repair", "repair", 5),
+    ("legacy-decision-session-repair", "emptying", 7),
+  ]
+  for c in cases {
+    let kind = c.0
+    let setup = c.1
+    let min_steps = c.2
+    let db = mb_leg_ids_fresh(setup)
+    let mut n = 0
+    let mut done = false
+    let mut prev_rows = if setup == "emptying" { 150L } else { 0L }
+    let mut prev_comp = if setup == "emptying" { 2L } else { 0L }
+    let mut saw_emptying = false
+    let mut saw_backfill = false
+    while n < 30 && !done {
+      if n == 1 {
+        debug_assert(
+          db.exec(
+            "INSERT INTO archive_policy(id,at,policy,author,summary,ws) VALUES (400,1,'p','a','s','late');" +
+            "UPDATE archive_policy SET ws = 'moved' WHERE id = 7;" +
+            "DELETE FROM archive_policy WHERE id = 290;" +
+            "INSERT INTO decision_checks(id,session,created_at,result) VALUES (400,'late',1,'r');" +
+            "UPDATE decision_checks SET session = 'moved' WHERE id IN (5, 295);" +
+            "DELETE FROM decision_checks WHERE id = 296;",
+          ).is_ok(),
+          "mid-walk writes for " + kind + "/" + setup,
+        )
+      }
+      let res = if kind == "legacy-policy" {
+        builders_legacy::policy_step(db)
+      } else if kind == "legacy-decision-time" {
+        builders_legacy::decision_time_step(db)
+      } else if kind == "legacy-decision-session" {
+        builders_legacy::decision_session_step(db)
+      } else {
+        builders_legacy::decision_session_repair_step(db)
+      }
+      match res {
+        Ok(d) => done = d
+        Err(e) => panic(kind + "/" + setup + " failed: " + mb_b_err(e))
+      }
+      // Per-step exact batch size (64) & intermediate state progression check
+      let expected_cursor = ((n + 1) * 64).to_int64()
+      if kind == "legacy-policy" {
+        let rows = mb_b_count(db, "SELECT COUNT(*) AS n FROM archive_policy_lookup")
+        if !done {
+          let cur = mb_b_count(db, "SELECT cursor AS n FROM archive_policy_lookup_meta WHERE id=1")
+          debug_assert(cur == expected_cursor, "policy exact cursor=" + expected_cursor.to_string() + ", got " + cur.to_string())
+          debug_assert(rows > prev_rows, "policy rows advance at step " + n.to_string())
+        }
+        prev_rows = rows
+      } else if kind == "legacy-decision-time" {
+        let comp = mb_b_count(db, "SELECT complete AS n FROM legacy_decision_time_meta WHERE id=1")
+        let rows = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_decision_time")
+        if !done {
+          let cur = mb_b_count(db, "SELECT cursor AS n FROM legacy_decision_time_meta WHERE id=1")
+          debug_assert(comp == 0L, "decision-time !done must have complete=0")
+          debug_assert(cur == expected_cursor, "decision-time exact cursor=" + expected_cursor.to_string() + ", got " + cur.to_string())
+          debug_assert(rows > prev_rows, "decision-time rows advance at step " + n.to_string())
+        } else {
+          debug_assert(comp == 1L, "decision-time done must have complete=1")
+        }
+        prev_rows = rows
+      } else if kind == "legacy-decision-session" {
+        let comp = mb_b_count(db, "SELECT complete AS n FROM legacy_decision_session_meta WHERE id=1")
+        let rows = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_decision_session")
+        if !done {
+          let cur = mb_b_count(db, "SELECT cursor AS n FROM legacy_decision_session_meta WHERE id=1")
+          debug_assert(comp == 0L, "decision-session !done must have complete=0")
+          debug_assert(cur == expected_cursor, "decision-session exact cursor=" + expected_cursor.to_string() + ", got " + cur.to_string())
+          debug_assert(rows > prev_rows, "decision-session rows advance at step " + n.to_string())
+        } else {
+          debug_assert(comp == 1L, "decision-session done must have complete=1")
+        }
+        prev_rows = rows
+      } else {
+        let comp = mb_b_count(db, "SELECT complete AS n FROM legacy_decision_session_repair_meta WHERE id=1")
+        let rows = mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair")
+        if !done {
+          debug_assert(comp != 1L, "repair !done must not have complete=1")
+          if comp == 2L {
+            saw_emptying = true
+            debug_assert(prev_rows - rows == 64L, "emptying phase must delete exact 64 rows at step " + n.to_string())
+          } else {
+            saw_backfill = true
+            if prev_comp == 2L {
+              debug_assert(rows == 0L, "emptying->backfill transition clears table")
+            } else {
+              let cur = mb_b_count(db, "SELECT cursor AS n FROM legacy_decision_session_repair_meta WHERE id=1")
+              let want_c = if setup == "repair" { expected_cursor } else { ((n - 2) * 64).to_int64() }
+              debug_assert(cur == want_c, "repair exact cursor=" + want_c.to_string() + ", got " + cur.to_string())
+              debug_assert(rows > prev_rows, "repair backfill phase strictly advances at step " + n.to_string())
+            }
+          }
+        } else {
+          debug_assert(comp == 1L, "repair done must have complete=1")
+        }
+        prev_rows = rows
+        prev_comp = comp
+      }
+      n += 1
+    }
+    debug_assert(done && n >= min_steps, kind + "/" + setup + " steps=" + n.to_string())
+    if setup == "emptying" {
+      debug_assert(saw_emptying && saw_backfill, "emptying repair observed both complete=2 emptying and complete=0 backfill")
+    }
+    if kind == "legacy-policy" {
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, ws FROM archive_policy EXCEPT SELECT id, ws FROM archive_policy_lookup)") == 0L, "policy EXCEPT 1")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, ws FROM archive_policy_lookup EXCEPT SELECT id, ws FROM archive_policy)") == 0L, "policy EXCEPT 2")
+    } else if kind == "legacy-decision-time" {
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_decision_time_meta WHERE id=1 AND complete=1") == 1L, "time complete=1")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, created_at, session FROM decision_checks EXCEPT SELECT id, created_at, session FROM legacy_decision_time)") == 0L, "time EXCEPT 1")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, created_at, session FROM legacy_decision_time EXCEPT SELECT id, created_at, session FROM decision_checks)") == 0L, "time EXCEPT 2")
+    } else if kind == "legacy-decision-session" {
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_decision_session_meta WHERE id=1 AND complete=1") == 1L, "session complete=1")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, session FROM decision_checks EXCEPT SELECT id, session FROM legacy_decision_session)") == 0L, "session EXCEPT 1")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, session FROM legacy_decision_session EXCEPT SELECT id, session FROM decision_checks)") == 0L, "session EXCEPT 2")
+    } else {
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair_meta WHERE id=1 AND complete=1") == 1L, "repair complete=1")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name='legacy_decision_session_repair_by_session'") == 1L, "repair index present")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger' AND name LIKE 'legacy_decision_session_repair_%'") == 3L, "repair 3 triggers present")
+      if setup == "emptying" {
+        debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair WHERE id=500 AND session='s1'") == 1L, "id=500 preserved in repair")
+      }
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, session FROM decision_checks EXCEPT SELECT id, session FROM legacy_decision_session_repair)") == 0L, "repair EXCEPT 1")
+      debug_assert(mb_b_count(db, "SELECT COUNT(*) AS n FROM (SELECT id, session FROM legacy_decision_session_repair EXCEPT SELECT id, session FROM decision_checks)") == 0L, "repair EXCEPT 2")
+    }
+    db.close()
+  }
+}
+
+fn mb_leg_rest_fresh() -> sql_db::Db {
+  let db = mb_b_db()
+  let mut long_41 = ""
+  for _ in 0..<41 { long_41 = long_41 + "x" }
+  let mut card_150 = "{\"type\":\"login\""
+  for i in 0..<150 { card_150 = card_150 + ",\"login\":\"t" + i.to_string() + "\"" }
+  card_150 = card_150 + "}"
+  mb_p1_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for tid in 1..<4 {
+      match t.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'ember','CHAT',?2,1)",
+        [base_codec::json_int(tid), base_codec::json_str("r-" + tid.to_string())],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      for n in 1..<121 {
+        let ak = if n % 3 == 0 { "person" } else { "agent" }
+        let card = match n % 5 {
+          0 => base_codec::json_str("{\"type\":\"login\",\"login\":\"user" + n.to_string() + "\"}")
+          1 => base_codec::json_str("{\"type\":\"login\",\"LOGIN\":\"Mixed" + n.to_string() + "\",\"login\":\"ok" + n.to_string() + "\"}")
+          2 => base_codec::json_str("{\"type\":\"login\",\"login\":\"before" + n.to_string() + "\"}\u{0000}\"login\":\"after" + n.to_string() + "\"")
+          3 => base_codec::json_str("{\"type\":\"login\",\"login\":\"" + long_41 + "\",\"login\":\"bad-" + n.to_string() + "\"}")
+          _ => base_codec::json_null()
+        }
+        match t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts,card) VALUES(?1,?2,'message',?3,'x','t',?4,?5,?6)",
+          [
+            base_codec::json_int(tid),
+            base_codec::json_int(n),
+            base_codec::json_str(ak),
+            base_codec::json_int(n * 5),
+            base_codec::json_str("ts-" + n.to_string()),
+            card,
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    match t.run(
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts,card) VALUES(3,121,'message','agent','x','t',999,'ts-many',?1)",
+      [base_codec::json_str(card_150)],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
+    }
+  })
+  db
+}
+
+fn mb_leg_rest_writes(db : sql_db::Db, step : Int) -> Unit {
+  if step == 1 {
+    debug_assert(
+      db.exec(
+        "UPDATE entries SET at = 7 WHERE thread = 1 AND n = 2;" +
+        "UPDATE entries SET author_kind = 'person' WHERE thread = 1 AND n = 4;" +
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,card) VALUES(2,300,'message','agent','x','late',3000,'{\"login\":\"late\"}');" +
+        "DELETE FROM entries WHERE thread = 2 AND n = 10;",
+      ).is_ok(),
+      "rest step 1 writes",
+    )
+  }
+  if step == 3 {
+    debug_assert(db.exec("UPDATE entries SET at = at + 1 WHERE thread = 2 AND n >= 1 AND n <= 80").is_ok(), "rest step 3 80-row burst")
+  }
+}
+
+test "mb-legacy-rest exact: fresh DBs with mid-walk step 1 and step 3 writes during legacy-login and page-letter-gc" {
+  // 1) legacy-login on fresh DB with mid-walk step 1 & step 3 writes (stops naturally on done)
+  let db_l = mb_leg_rest_fresh()
+  mb_leg_install_login_cards(db_l)
+  let mut l_steps = 0
+  let mut l_done = false
+  let mut prev_l_keys = -1L
+  while l_steps < 60 && !l_done {
+    mb_leg_rest_writes(db_l, l_steps)
+    match builders_legacy::login_cards_maintenance(db_l) {
+      Ok(d) => l_done = d
+      Err(e) => panic("login_cards_maintenance failed: " + mb_b_err(e))
+    }
+    let sc = mb_b_count(db_l, "SELECT scanned AS n FROM login_card_meta WHERE id=1")
+    let kc = mb_b_count(db_l, "SELECT COUNT(*) AS n FROM login_card_keys")
+    if !l_done {
+      debug_assert(sc == 0L, "legacy-login !done must have scanned=0 at step " + l_steps.to_string())
+      debug_assert(kc >= prev_l_keys, "legacy-login keys must not regress at step " + l_steps.to_string())
+      if l_steps == 0 {
+        let cn = mb_b_count(db_l, "SELECT cursor_n AS n FROM login_card_meta WHERE id=1")
+        debug_assert(cn == 80L, "legacy-login step 0 exact 64 card rows -> cursor_n=80, got " + cn.to_string())
+      }
+    } else {
+      debug_assert(sc == 1L, "legacy-login done must have scanned=1")
+    }
+    prev_l_keys = kc
+    l_steps += 1
+  }
+  debug_assert(l_done && l_steps >= 5, "legacy-login naturally took >=5 batches, got " + l_steps.to_string())
+  debug_assert(mb_b_count(db_l, "SELECT COUNT(*) AS n FROM login_card_meta WHERE id=1 AND scanned=1") == 1L, "login_card_meta scanned=1")
+  debug_assert(mb_b_count(db_l, "SELECT COUNT(*) AS n FROM login_card_keys") > 150L, "login_card_keys > 150")
+  debug_assert(mb_b_count(db_l, "SELECT COUNT(*) AS n FROM login_card_keys WHERE thread=2 AND n=10") == 0L, "deleted entry 2/10 not indexed")
+  debug_assert(mb_b_count(db_l, "SELECT COUNT(*) AS n FROM login_card_keys WHERE thread=3 AND n=121") == 150L, "150-token card fully indexed")
+  debug_assert(mb_b_count(db_l, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='mixed1'") >= 1L, "ASCII-folded mixed1 indexed")
+  debug_assert(mb_b_count(db_l, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='after2'") == 0L, "post-NUL after2 excluded")
+  db_l.close()
+
+  // 2) page-letter-gc on fresh DB with mid-walk step 1 & step 3 writes (stops naturally on done)
+  let db_g = mb_leg_rest_fresh()
+  let letters = builders_stateful::Letters::new(db_g)
+  match letters.step(3L) { Ok(_) => (); Err(e) => panic("install page_letter tables: " + mb_b_err(e)) }
+  let epoch = mb_b_count(db_g, "SELECT epoch AS n FROM page_letter_meta WHERE id=1")
+  debug_assert(
+    db_g.run(
+      "INSERT OR REPLACE INTO page_letter_scopes(thread,token,epoch,cursor_n,end_n,complete) VALUES(1,'old',?1,NULL,NULL,1)",
+      [base_codec::json_int(epoch.to_int() - 1)],
+    ).is_ok(),
+    "old epoch scope",
+  )
+  debug_assert(db_g.exec("INSERT OR REPLACE INTO page_letter_garbage(thread,token) VALUES(2,'gone')").is_ok(), "garbage scope")
+  mb_p1_tx(db_g, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<101 {
+      match t.run("INSERT OR REPLACE INTO page_letter_rows(thread,token,n) VALUES(1,'old',?1),(2,'gone',?1)", [base_codec::json_int(n)]) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      match t.run("INSERT OR REPLACE INTO page_letter_dirty(thread,token,n) VALUES(1,'old',?1),(2,'gone',?1)", [base_codec::json_int(n)]) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    Ok(())
+  })
+  let mut g_steps = 0
+  let mut g_done = false
+  while g_steps < 60 && !g_done {
+    mb_leg_rest_writes(db_g, g_steps)
+    let before_rem = mb_b_count(db_g, "SELECT COUNT(*) AS n FROM page_letter_rows WHERE token IN ('old','gone')") +
+    mb_b_count(db_g, "SELECT COUNT(*) AS n FROM page_letter_dirty WHERE token IN ('old','gone')")
+    match letters.gc_step() {
+      Ok(d) => g_done = d
+      Err(e) => panic("gc_step failed: " + mb_b_err(e))
+    }
+    let rem = mb_b_count(db_g, "SELECT COUNT(*) AS n FROM page_letter_rows WHERE token IN ('old','gone')") +
+    mb_b_count(db_g, "SELECT COUNT(*) AS n FROM page_letter_dirty WHERE token IN ('old','gone')")
+    if !g_done {
+      let delta = before_rem - rem
+      debug_assert(delta > 0L && delta <= 64L, "page-letter-gc bounded batch (<=64) at step " + g_steps.to_string())
+      if g_steps == 0 {
+        debug_assert(delta == 64L, "page-letter-gc step 0 exact batch size 64, got " + delta.to_string())
+      }
+    } else {
+      debug_assert(rem == 0L, "page-letter-gc done must leave 0 orphan rows")
+    }
+    g_steps += 1
+  }
+  debug_assert(g_done && g_steps >= 5, "page-letter-gc naturally took >=5 batches, got " + g_steps.to_string())
+  debug_assert(mb_b_count(db_g, "SELECT COUNT(*) AS n FROM page_letter_rows WHERE token IN ('old','gone')") == 0L, "orphaned rows reclaimed")
+  debug_assert(mb_b_count(db_g, "SELECT COUNT(*) AS n FROM page_letter_dirty WHERE token IN ('old','gone')") == 0L, "orphaned dirty reclaimed")
+  debug_assert(mb_b_count(db_g, "SELECT COUNT(*) AS n FROM page_letter_garbage") == 0L, "garbage queue drained")
+  db_g.close()
+}

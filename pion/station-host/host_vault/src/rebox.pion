@@ -1,0 +1,313 @@
+import "base_codec"
+import "builders_vault"
+import "crypto"
+import "host_runtime"
+import "sql_db"
+
+// Only pending IDs are traversed after preparation; vault_requests is always looked up
+// by PRIMARY KEY (ws, id). Rowid is fetched as decimal text and sorted in-process as
+// exact 64-bit signed Int64 so EXPLAIN QUERY PLAN has zero SCAN on vault_requests and
+// zero TEMP B-TREE while preserving exact rowid order (including rowids > 2^53).
+let REBOX_READY_SQL : String =
+"SELECT r.ws, r.id, CAST(r.rowid AS TEXT) AS rowid_str FROM vault_rebox_lookup p CROSS JOIN vault_requests r ON r.ws = p.ws AND r.id = p.id WHERE r.status = 'pending'"
+
+let REBOX_LEGACY_SQL : String =
+"SELECT ws, id, CAST(rowid AS TEXT) AS rowid_str FROM vault_requests WHERE status = 'pending'"
+
+let REBOX_BUSY_ATTEMPTS : Int = 40
+
+struct PendingRecoveryRow {
+  ws : String
+  id : String
+  rowid : Int64
+}
+
+struct PendingRecovery {
+  rows : Array[PendingRecoveryRow]
+  used_ready_index : Bool
+}
+
+struct ReboxedRequest {
+  ws : String
+  id : String
+  box_pub : String
+}
+
+fn rebox_index_complete(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  match db.first("SELECT done FROM vault_rebox_backfill WHERE id = 1", []) {
+    Ok(Some(row)) => Ok(sql_db::row_int(row, "done") == 1)
+    Ok(None) => Ok(false)
+    Err(e) => {
+      if e.message.contains("no such table") {
+        Ok(false)
+      } else {
+        Err(e)
+      }
+    }
+  }
+}
+
+fn read_pending_recovery_in_snapshot(db : sql_db::Db) -> Result[PendingRecovery, sql_db::SqlError] {
+  let ready = rebox_index_complete(db)?
+  let sql = if ready { REBOX_READY_SQL } else { REBOX_LEGACY_SQL }
+  let raw = db.all(sql, [])?
+  let by_rowid : Map[Int64, PendingRecoveryRow] = Map::new()
+  let rowids : Array[Int64] = []
+  for row in raw {
+    let ws = row_text(row, "ws")
+    let id = row_text(row, "id")
+    let rid = match sql_db::parse_int64_strict(row_text(row, "rowid_str")) {
+      Some(v) => v
+      None => 0L
+    }
+    by_rowid.set(rid, PendingRecoveryRow::{ ws, id, rowid: rid })
+    rowids.push(rid)
+  }
+  rowids.sort()
+  let rows : Array[PendingRecoveryRow] = []
+  for rid in rowids {
+    match by_rowid.get(rid) {
+      Some(item) => rows.push(item)
+      None => ()
+    }
+  }
+  Ok(PendingRecovery::{ rows, used_ready_index: ready })
+}
+
+// Read pending requests for box recovery in exact 64-bit rowid order inside a
+// single WAL read snapshot (secrets.ts `#pendingForRecovery`).
+fn pending_for_recovery(db : sql_db::Db) -> Result[PendingRecovery, sql_db::SqlError] {
+  if db.autocommit() {
+    db.read_snapshot_err(fn(e : sql_db::SqlError) -> sql_db::SqlError { e }, fn() -> Result[PendingRecovery, sql_db::SqlError] {
+      read_pending_recovery_in_snapshot(db)
+    })
+  } else {
+    read_pending_recovery_in_snapshot(db)
+  }
+}
+
+fn has_json_field(j : base_codec::Json, key : String) -> Bool {
+  base_codec::json_get(j, key).is_some()
+}
+
+fn is_truthy_json(j : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(j, key) {
+    None | Some(Null) | Some(Bool(false)) => false
+    Some(Str(s)) => s != ""
+    Some(Num(n, _)) => n != 0.0
+    _ => true
+  }
+}
+
+// 1:1 with Node `secrets.ts` `tells(r)`:
+// - Non-plain, non-save, and without `browse`/`cross` fields: `{workspace, vault}` when vault != "", else None.
+// - Otherwise (plain, save, browse, or cross): `{workspace, email: owner}` when owner is present, else None.
+// Never falls back to broadcasting `{workspace}` to all workspace members.
+fn rebox_request_target(ws : String, body : base_codec::Json) -> Option[base_codec::Json] {
+  let vault_id = field(body, "vault")
+  if vault_id != "plain" && !is_truthy_json(body, "save") && !has_json_field(body, "browse") && !has_json_field(body, "cross") {
+    if vault_id == "" {
+      return None
+    }
+    return Some(base_codec::json_obj([("workspace", text(ws)), ("vault", text(vault_id))]))
+  }
+  match base_codec::json_get(body, "owner") {
+    Some(Str(owner)) if owner != "" => Some(base_codec::json_obj([("workspace", text(ws)), ("email", text(owner))]))
+    _ => None
+  }
+}
+
+fn VaultActor::publish_reboxed_request(self : VaultActor, ws : String, id : String, body : base_codec::Json) -> Unit {
+  let to = match rebox_request_target(ws, body) {
+    Some(t) => t
+    None => return
+  }
+  let ev_key = "vault-request\x00" + id
+  let map_key = ws + "\x00" + ev_key
+  let changes = self.browser_changes.lock()
+  let wake = changes.length() == 0
+  if changes.length() >= 256 && !changes.contains(map_key) {
+    let _ = changes.remove(changes.keys()[0])
+  }
+  changes.set(map_key, ("vault-request", base_codec::json_stringify(body), base_codec::json_stringify(to), ev_key))
+  self.browser_changes.unlock()
+  if wake { sth_push_sys(1L, ptr_null(), 0L) }
+}
+
+// Rebox a single pending request while holding `self.held` across:
+//   check-held -> read orig body -> CAS UPDATE (`AND body = ?`) -> held.set
+// so concurrent `request_locked` / `request_save_in_db` can never mismatch DB pubkey and held privkey.
+fn VaultActor::rebox_one_in(
+  self : VaultActor,
+  db : sql_db::Db,
+  ws : String,
+  id : String,
+  now : Int64,
+) -> Result[Option[ReboxedRequest], sql_db::SqlError] {
+  let key = held_key(ws, id)
+  let entries = self.held.lock()
+  match entries.get(key) {
+    Some(Pending(_, _)) => {
+      self.held.unlock()
+      return Ok(None)
+    }
+    _ => ()
+  }
+  let kept = match db.first("SELECT body FROM vault_requests WHERE ws = ? AND id = ? AND status = 'pending'", [text(ws), text(id)]) {
+    Ok(Some(r)) => r
+    Ok(None) => {
+      self.held.unlock()
+      return Ok(None)
+    }
+    Err(e) => {
+      self.held.unlock()
+      return Err(e)
+    }
+  }
+  let orig_raw = row_text(kept, "body")
+  let body = match base_codec::json_parse(orig_raw) {
+    Ok(v) => v
+    Err(_) => {
+      self.held.unlock()
+      return Err(sql_db::sql_error(1, "invalid vault_requests body json for " + ws + "/" + id))
+    }
+  }
+  if field(body, "box") == "" {
+    self.held.unlock()
+    return Ok(None)
+  }
+  let private_key = match entropy(32) {
+    Ok(b) => b
+    Err(msg) => {
+      self.held.unlock()
+      return Err(sql_db::sql_error(1, msg))
+    }
+  }
+  let pk = match crypto::x25519_public_key(private_key) {
+    Ok(b) => "x25519:" + crypto::bytes_to_hex(b)
+    Err(_) => {
+      self.held.unlock()
+      return Err(sql_db::sql_error(1, "x25519 public key failed"))
+    }
+  }
+  let updated = match body {
+    Obj(fields) => {
+      let next = fields.copy()
+      base_codec::json_obj_set(next, "box", text(pk))
+      base_codec::json_obj(next)
+    }
+    _ => {
+      self.held.unlock()
+      return Ok(None)
+    }
+  }
+  let updated_raw = base_codec::json_stringify(updated)
+  let update_tx = fn(tx : sql_db::Db) -> Result[Int, sql_db::SqlError] {
+    write_request(
+      tx,
+      "UPDATE vault_requests SET body = ? WHERE ws = ? AND id = ? AND status = 'pending' AND body = ?",
+      [text(updated_raw), text(ws), text(id), text(orig_raw)],
+    )
+  }
+  let saved_res = if db.autocommit() {
+    db.tx(update_tx)
+  } else {
+    db.savepoint_err("vault_rebox_update", update_tx, fn(e : sql_db::SqlError) -> sql_db::SqlError { e })
+  }
+  let saved = match saved_res {
+    Ok(n) => n
+    Err(e) => {
+      self.held.unlock()
+      return Err(e)
+    }
+  }
+  if saved == 1 {
+    entries.set(key, Held::Pending(private_key.to_string(), now + 86400L))
+  }
+  self.held.unlock()
+  if saved == 1 {
+    self.publish_reboxed_request(ws, id, updated)
+    Ok(Some(ReboxedRequest::{ ws, id, box_pub: pk }))
+  } else {
+    Ok(None)
+  }
+}
+
+// Rebox every pending locked request whose ephemeral box key is not held in this actor
+// (after a restart), preserving original rowid order across workspaces (secrets.ts `reboxed`).
+// Single-row parse/storage failures do not block recovering the remaining rows.
+fn VaultActor::rebox_pending_in(self : VaultActor, db : sql_db::Db, now : Int64) -> Result[Array[ReboxedRequest], sql_db::SqlError] {
+  let recovery = pending_for_recovery(db)?
+  let out : Array[ReboxedRequest] = []
+  for row in recovery.rows {
+    match self.rebox_one_in(db, row.ws, row.id, now) {
+      Ok(Some(item)) => out.push(item)
+      Ok(None) => ()
+      Err(e) if sql_db::is_busy(e) => return Err(e)
+      Err(_) => ()
+    }
+  }
+  Ok(out)
+}
+
+// Startup recovery with bounded, cancellable SQLITE_BUSY retries and per-row error isolation.
+fn recover_rebox_with_retry(
+  w : World,
+  actor : VaultActor,
+  db : sql_db::Db,
+  stop : host_runtime::CancelToken,
+) -> Result[Unit, sql_db::SqlError] {
+  let mut recovery : Option[PendingRecovery] = None
+  for _attempt in 0..<REBOX_BUSY_ATTEMPTS {
+    if host_runtime::cancelled(stop) { return Ok(()) }
+    match pending_for_recovery(db) {
+      Ok(r) => {
+        recovery = Some(r)
+        break
+      }
+      Err(e) if sql_db::is_busy(e) => sleep_ms(w, 25)
+      Err(e) => return Err(e)
+    }
+  }
+  let rows = match recovery {
+    Some(r) => r.rows
+    None => return Err(sql_db::sql_error(5, "vault rebox snapshot busy"))
+  }
+  for row in rows {
+    if host_runtime::cancelled(stop) { return Ok(()) }
+    let now = clock_now_ms(w) / 1000L
+    let mut done = false
+    for _attempt in 0..<REBOX_BUSY_ATTEMPTS {
+      if host_runtime::cancelled(stop) { return Ok(()) }
+      match actor.rebox_one_in(db, row.ws, row.id, now) {
+        Ok(_) => {
+          done = true
+          break
+        }
+        Err(e) if sql_db::is_busy(e) => sleep_ms(w, 25)
+        Err(e) => {
+          io_eprintln(w, "vault rebox row " + row.ws + "/" + row.id + ": " + e.message)
+          done = true
+          break
+        }
+      }
+    }
+    if !done {
+      io_eprintln(w, "vault rebox row " + row.ws + "/" + row.id + ": database busy")
+    }
+  }
+  Ok(())
+}
+
+fn backfill_rebox_until_done(w : World, db : sql_db::Db, stop : host_runtime::CancelToken) -> Result[Unit, sql_db::SqlError] {
+  while !host_runtime::cancelled(stop) {
+    match builders_vault::backfill_rebox(db) {
+      Ok(true) => return Ok(())
+      Ok(false) => ()
+      Err(Sql(e)) if sql_db::is_busy(e) => { sleep_ms(w, 25); continue }
+      Err(Sql(e)) => return Err(e)
+      Err(App(msg)) => return Err(sql_db::sql_error(1, msg))
+    }
+  }
+  Ok(())
+}

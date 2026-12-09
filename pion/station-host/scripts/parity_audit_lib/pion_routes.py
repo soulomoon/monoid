@@ -20,7 +20,8 @@ from typing import Any
 
 from .common import PionFn, match_close, pion_functions, pion_prod_files, read_text, rel, blank_comments, line_of
 from .pion_cond import Cons, Scope, and_all, cons_of, resolve_path, split_segs, _split_top, _strip_parens
-from .regex_paths import canonical
+from .regex_paths import PARAM, canonical
+from .screen_mounts import SCREEN_MOUNTS
 
 # A dispatcher reached with a path its caller cut, or a method its caller fixed: where it is read from, and what in the
 # caller says so (every string must be in the caller's file, else the audit stops: a mount never stands unchecked).
@@ -65,13 +66,73 @@ MOUNTS: list[dict[str, Any]] = [
         "strip": "/admin/api",
         "evidence": ("pion/station-host/host_sessions/src/member_reads.pion", ['let changed = ask.method == "POST" && path.starts_with("/changed/")', 'reader_serve::changed_read("/admin/api" + path']),
     },
+    {
+        "fn": "site_signin_member_action",
+        "file": "pion/station-host/host_sessions/src/site_signin_member.pion",
+        "prefix": "",
+        "methods": frozenset({"POST"}),
+        "strip": "",
+        "segments": (("browser", "sign-ins"), 4, "action"),
+        "evidence": ("pion/station-host/host_sessions/src/members.pion", [
+            'if path.starts_with("/browser/sign-ins/")', "site_signin_member(w,db,owner,pool,connects,ask,path)"]),
+        "chain": [("pion/station-host/host_sessions/src/site_signin_member.pion", [
+            'if ask.method != "POST" || parts.length() != 5',
+            "db,owner,id,parts[4],ask.viewer.email,ask.viewer.workspace,"])],
+    },
+    {
+        "fn": "DevicePairActor::route",
+        "file": "pion/station-host/host_sessions/src/device_pairing.pion",
+        "prefix": "",
+        "methods": frozenset({"POST"}),
+        "strip": "",
+        "segments": (("devices", "pair"), 3, "op"),
+        "evidence": ("pion/station-host/host_sessions/src/members.pion", [
+            'if ask.method == "POST" && path.starts_with("/devices/pair/")',
+            "remoting.device_pair_route(s,owner.stop,ask,path.slice(14,path.length()))"]),
+        "chain": [
+            ("pion/station-host/host_sessions/src/device_pair_routes.pion", ["desk.submit(op,ask)"]),
+            ("pion/station-host/host_sessions/src/device_pairing.pion", [
+                "actor.route(workers,op,ask)", "ask.answer(response.status"]),
+        ],
+    },
+    {
+        "fn": "plain_route",
+        "file": "pion/station-host/host_vault/src/plain_routes.pion",
+        "prefix": "/vault",
+        "methods": None,
+        "strip": "",
+        "evidence": ("pion/station-host/host_vault/src/member_routes.pion", ['if rest == "/plain" || rest == "/plain/item" || rest == "/plain/lasts"', "plain_route(db, m, method, rest,"]),
+        "chain": [("pion/station-host/host_sessions/src/members.pion", ['if path.starts_with("/vault/")', "path.slice(6,path.length())"])],
+    },
+    {
+        "fn": "mcp_servers_route",
+        "file": "pion/station-host/host_sessions/src/managed_mcp_door.pion",
+        "prefix": "",
+        "methods": None,
+        "strip": "",
+        "evidence": ("pion/station-host/host_sessions/src/members.pion", ["mcp_servers_route(w,owner.data,m.managed,viewer.manages(),ask.method,path,ask.body,viewer.email)"]),
+    },
+    {
+        "fn": "hub_move_inner",
+        "file": "pion/station-host/host_sessions/src/hub_connect_move.pion",
+        "prefix": "",
+        "methods": frozenset({"POST"}),
+        "strip": "",
+        "segments": (("connects", PARAM, "hub"), 4, "stage"),
+        "evidence": ("pion/station-host/host_sessions/src/connects_calls.pion", [
+            '("POST",4) if parts[0] == "connects" && parts[2] == "hub"', "hub_move(w,self,asker,seg(parts[1]),parts[3],input)"]),
+        "chain": [("pion/station-host/host_sessions/src/hub_connect_move.pion", ["hub_move_inner(w, job, asker, ws, id, stage, input)"])],
+    },
+    *SCREEN_MOUNTS,
 ]
 
-_ANSWERING = re.compile(r"->\s*(?:Option\[)*\s*(?:host_http::Reply|\(Int,\s*String\)|Route|Unit)(?!\w)")
+_ANSWERING = re.compile(r"->\s*(?:Option\[)*\s*(?:host_http::Reply|\(Int,\s*String\)|Route|SettingsRouted|Unit)(?!\w)")
 _MEMBER_SIG = re.compile(r"\bMemberAsk\b|\bViewer\b")
 _MEMBER_RUN = re.compile(r"^Member\w+::run$")
+# Note: `Some(None)` in `Option[Option[Reply]]` dispatchers means async-accepted (answered later), never a refusal.
 _REFUSAL = re.compile(
-    r"^\s*(?:return\s+)?(?:None|Some\(\s*None\s*\)|(?:Some\(\s*)*(?:said|said_json|no|json_error|refuse|lock_said)\(\s*4\d\d"
+    r"^\s*(?:return\s+)?(?:None|(?:Some\(\s*)*(?:said|said_json|no|json_error|refuse|lock_said|screen_admin_error|coded|generic)\(\s*4\d\d"
+    r"|(?:Some\(\s*)*(?:no_route\(|said_coded\(\s*[^,()]+,\s*4\d\d)"
     r"|(?:Some\(\s*)*host_http::Reply::\{\s*status\s*:\s*4\d\d|(?:Some\(\s*)*\(\s*4\d\d\s*,|Route::(?:Not|Missing|Refuse)\b)"
 )
 _INLINE_ASK = re.compile(r"^[ \t]*if\s+(ask\.method\s*==\s*\"[A-Z]+\"\s*&&\s*.*?(?:ask\.path|path_of\(ask\)).*?)\s*\{\s*$", re.M)
@@ -110,7 +171,7 @@ def _wiring(files: list[tuple[str, str]]) -> tuple[dict[str, set[str]], dict[str
             doors = re.findall(r"host_http::Door::(\w+)", dm.group(1)) if dm else []
             if len(doors) != n:
                 raise SystemExit(f"parity_audit: {f} serves {n} doors but names {doors}")
-            for im in re.finditer(r"(?m)^[ \t]*if\s+(.+?)\s*\{\s*$", loop):
+            for im in re.finditer(r"(?m)^[ \t]*if\s+([^{}\n]+?)\s*\{", loop):
                 cond = im.group(1)
                 if not re.search(r"\bi\s*==", cond):
                     continue
@@ -129,6 +190,10 @@ def _wiring(files: list[tuple[str, str]]) -> tuple[dict[str, set[str]], dict[str
                     fn_doors[cm.group(1)] |= which
         # what serve_routes itself adds
     for f, raw in files:
+        if "serve_device_http_stream(" in raw:
+            clean = blank_comments(raw, ts=False)
+            for dm in re.finditer(r"serve_device_http_stream\([^;\n]*?(?:\b[\w]+::)?(\w+_http_routes)\(", clean):
+                fn_doors[dm.group(1)].add("device_bridge")
         if "pub fn serve_routes(" not in raw:
             continue
         clean = blank_comments(raw, ts=False)
@@ -184,6 +249,10 @@ def registered_routes(repo: Path) -> list[dict[str, Any]]:
                 shown = path[len("/admin-api"):] if local_admin else path
                 paths = [shown, shown.rstrip("/") + "/*"] if kind.startswith("prefix") else [shown]
                 for door in doors:
+                    if door == "device_bridge" and kind.startswith("prefix") and shown == "/":
+                        for am in re.finditer(r'\(\s*"([A-Z]+)"\s*,\s*"(/[^"]*)"\s*\)\s*=>', call):
+                            out.append(_route(door, am.group(1), am.group(2), f, line_of(fn.text, fn.body_at + at + am.start()), "registered", stub))
+                        continue
                     for mm in methods:
                         for pp in paths:
                             out.append(_route(door, mm, pp, f, line_of(fn.text, fn.body_at + at), "registered", stub))
@@ -213,6 +282,21 @@ def _scope_of(fn: PionFn, predicates: dict[str, tuple[list[str], str]], prefix: 
         sc.lengths[m.group(1)] = m.group(2)
     for m in re.finditer(r"\blet\s+(\w+)\s*=\s*if\s+(.+?)\s*\{[^{}]*\}\s*else\s*\{\s*\"\"\s*\}", body):
         sc.cond_vars[m.group(1)] = m.group(2)
+    for m in re.finditer(r"^[ \t]*let\s+(\w+)\s*=\s*(.+)$", body, re.M):
+        var, rhs = m.group(1), m.group(2).strip()
+        if var in sc.parts or var in sc.aliases or var in sc.lengths or var in sc.cond_vars:
+            continue
+        if rhs.startswith(("if ", "match ")) or "{" in rhs:
+            continue
+        # Join continuation lines for multi-line boolean expressions ending in `||` / `&&`.
+        end = m.end()
+        while rhs.endswith(("||", "&&")) and end < len(body):
+            nl = body.find("\n", end + 1)
+            nxt = body[end + 1:nl if nl >= 0 else len(body)].strip()
+            rhs = rhs + " " + nxt
+            end = nl if nl >= 0 else len(body)
+        if re.search(r"==|!=|&&|\|\|", rhs):
+            sc.bool_vars[var] = rhs
     return sc
 
 
@@ -231,12 +315,21 @@ def _predicates(fns: list[PionFn]) -> dict[str, tuple[list[str], str]]:
 
 
 class _Walker:
-    def __init__(self, fn: PionFn, scope: Scope, strip: str, emit, callee_methods) -> None:
+    def __init__(self, fn: PionFn, scope: Scope, strip: str, emit, callee_methods, action_segment: int | None = None) -> None:
         self.fn = fn
         self.scope = scope
         self.strip = strip
         self.emit = emit
         self.callee_methods = callee_methods
+        self.action_segment = action_segment
+
+    def route_path(self, constraint: Cons) -> str | None:
+        if self.action_segment is not None and self.action_segment not in constraint.seg_map():
+            return None
+        path = resolve_path(constraint)
+        if path is not None and self.strip and (path == self.strip or path.startswith(self.strip + "/")):
+            return path[len(self.strip):] or "/"
+        return path
 
     def statements(self, text: str):
         """Top-level statements of a block: (start, end) offsets, a statement ending at a newline at depth 0."""
@@ -274,6 +367,9 @@ class _Walker:
             st = stmt.lstrip()
             if st.startswith("if "):
                 ctx = self.if_chain(stmt, base + s, ctx)
+            elif re.match(r"let\s+(?:mut\s+)?\w+(?:\s*:[^=]+)?\s*=\s*if\s+", st):
+                k = stmt.index("if ")
+                ctx = self.if_chain(stmt[k:], base + s + k, ctx)
             elif _match_head(st):
                 ctx = self.match_stmt(stmt, base + s, ctx)
         return ctx
@@ -384,11 +480,9 @@ class _Walker:
             if c.methods is None or len(c.methods) > 3:
                 continue
             for one in split_segs(c):
-                path = resolve_path(one)
+                path = self.route_path(one)
                 if path is None:
                     continue
-                if self.strip and (path == self.strip or path.startswith(self.strip + "/")):
-                    path = path[len(self.strip):] or "/"
                 for m in sorted(c.methods):
                     self.emit(m, path, self.fn, at, how, False)
 
@@ -400,11 +494,9 @@ class _Walker:
         if not refusal:
             for c in ctx:
                 for one in split_segs(c):
-                    path = resolve_path(one)
+                    path = self.route_path(one)
                     if path is None:
                         continue
-                    if self.strip and (path == self.strip or path.startswith(self.strip + "/")):
-                        path = path[len(self.strip):] or "/"
                     methods = one.methods
                     if methods is None:
                         methods = self.callee_methods(block)
@@ -570,11 +662,11 @@ def _loose(needle: str) -> re.Pattern[str]:
 
 def member_routes(repo: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     for m in MOUNTS:
-        ev_file, needles = m["evidence"]
-        ev = read_text(repo / ev_file) if (repo / ev_file).is_file() else ""
-        for needle in needles:
-            if not _loose(needle).search(ev):
-                raise SystemExit(f"parity_audit: mount {m['fn']} is not where {ev_file} hands it (missing {needle!r})")
+        for ev_file, needles in (m["evidence"], *m.get("chain", [])):
+            ev = blank_comments(read_text(repo / ev_file), ts=False) if (repo / ev_file).is_file() else ""
+            for needle in needles:
+                if not _loose(needle).search(ev):
+                    raise SystemExit(f"parity_audit: mount {m['fn']} is not where {ev_file} hands it (missing {needle!r})")
     return member_routes_of([(rel(repo, p), read_text(p)) for p in pion_prod_files(repo)], MOUNTS)
 
 
@@ -638,11 +730,20 @@ def member_routes_of(files: list[tuple[str, str]], mounts: list[dict[str, Any]])
                 if not is_member:
                     continue
             scope = _scope_of(fn, preds, mount["prefix"] if mount else "")
-            ctx = [Cons(methods=mount["methods"])] if mount and mount["methods"] else [Cons()]
+            methods = mount["methods"] if mount else None
+            action_segment = None
+            if mount and "segments" in mount:
+                prefix, length, arg = mount["segments"]
+                action_segment = length - 1
+                scope.parts["__mount_parts"] = 0
+                scope.aliases[arg] = ("__mount_parts", action_segment)
+                ctx = [Cons(methods=methods, prefix=prefix, length=length)]
+            else:
+                ctx = [Cons(methods=methods, prefix=mount.get("route_prefix", ()) if mount else ())]
             guard = guarded.get(fn.short)
             if guard is not None and re.search(r"\b(?:path|api|route)\b", guard):
                 ctx = and_all(ctx, cons_of(guard, Scope(path_prefix=scope.path_prefix))) or ctx
-            walker = _Walker(fn, scope, mount["strip"] if mount else "", emitter(""), callee_methods)
+            walker = _Walker(fn, scope, mount["strip"] if mount else "", emitter(""), callee_methods, action_segment)
             end = walker.walk(fn.body, 0, ctx)
             # What reaches the function's end past every guard is answered there (`personal_records`: GET and PUT of
             # `/stars` once the method was checked): a route when its path and method are both named by then.

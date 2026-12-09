@@ -21,7 +21,7 @@ import { wall } from "../ops/fibers.ts";
 import { type Ways, waysOf } from "../mesh/ways.ts";
 import { globalRelaysOf } from "../mesh/global-relays.ts";
 import { relayTokensOf } from "../mesh/relay-token.ts";
-import { PersonLockRetries, type PersonSyncOptions, applyPersonLockFrame, applyPersonLockRetryFrame, personLockAsksAll, sendPersonLockAsks } from "./person-sync.ts";
+import { PersonLockRetries, type PersonSyncOptions, applyPersonLockFrame, applyPersonLockRetryFrame, neededWord, personLockAsksAll, sendPersonLockAsks } from "./person-sync.ts";
 
 /// The cloud expects a "ping" this often and drops a station silent for three of them.
 const PING_MS = 30_000;
@@ -309,7 +309,20 @@ const connect = (s: CloudState, key: StationKey, plane: ProviderSpec, said: ((ev
               },
             );
           };
-          unlistenPerson = chains.watch(() => reconcile());
+          // (and as a pinned chain binds a member by a log not kept here: asked of the plane whole, person-sync.ts
+          // `personLockAsksNeeded`, since no station brings another such a log any more)
+          let needed = neededWord(s);
+          const unwatch = chains.watch(() => reconcile());
+          const unlisten = s.listen(() => {
+            const now = neededWord(s);
+            if (now === needed) return;
+            needed = now;
+            reconcile();
+          });
+          unlistenPerson = () => {
+            unwatch();
+            unlisten();
+          };
         }
         // The cloud's answering is in the machine's time.
         ping = every(PING_MS, () => { // timer: a heartbeat that keeps the connection

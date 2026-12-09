@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { type EntryRow, type Json, attachment, authorKind, quote, withChange, withLetter, withNoticeCode, withProposal } from "./rows.ts";
+import { type EntryRow, type Json, attachment, authorKind, quote, withChange, withFromBot, withLetter, withNoticeCode, withProposal } from "./rows.ts";
 import { STATION_AUTHOR } from "./rows.ts";
 
 export const threadFile = (archiveDir: string, thread: number): string => join(archiveDir, "threads", `${thread}.jsonl.zst`);
@@ -36,6 +36,7 @@ export function entryJson(e: EntryRow): Record<string, Json> {
   // (the station's words as a code, ops/notice-code.ts; never `notice`, which clients from before read as other words)
   if (e.noticeCode !== undefined) v.noticeCode = e.noticeCode;
   if (e.proposal !== undefined) v.proposal = e.proposal;
+  if (e.fromBot === true) v.fromBot = true;
   return v;
 }
 
@@ -50,7 +51,7 @@ export function archivedEntry(e: Json): EntryRow {
     authorKind: authorKind(e.authorKind), author: e.author, text: e.text ?? null, attachments: (e.attachments ?? []).map(attachment),
     quotes: (e.quotes ?? []).map(quote), declared: e.declared ?? null, client: e.client ?? null, profile: e.profile ?? null, runtime: e.runtime ?? null,
     options: some(e.options), card: some(e.card), at: e.at,
-    ...withLetter(e.letter), ...withChange(e.change), ...withNoticeCode(e.noticeCode), ...withProposal(e.proposal),
+    ...withLetter(e.letter), ...withChange(e.change), ...withNoticeCode(e.noticeCode), ...withProposal(e.proposal), ...withFromBot(e.fromBot),
   };
 }
 

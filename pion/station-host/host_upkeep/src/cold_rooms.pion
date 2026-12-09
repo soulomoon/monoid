@@ -1,0 +1,293 @@
+import "station_sys"
+
+// Cross-session archive pack queue and canonical ancestor room index
+// (`station/src/sessions/cold.ts`: `ColdRooms` `acquirePackSlot`/`releasePackSlot`/`cancelPack`,
+// `followed`/`followedVersion`, `inUseIndex`, `cleanableRoom`, `archiveRoom`, `needsPack`).
+
+let FOLLOWED_MS : Int64 = 900000L
+let FOLLOWED_MAX : Int = 1024
+
+struct FollowedEntry {
+  at : Int64
+  real_path : Option[String]
+}
+
+struct InUseSession {
+  key : String
+  workspace : String
+  cwd : Option[String]
+}
+
+struct ActiveJobCwd {
+  session_key : String
+  cwd : String
+}
+
+struct RoomIndexCache {
+  rows_rev : Int
+  followed_version : Int
+  min_at : Int64
+  owners : Map[String, Option[String]]
+  unfollowed_keys : Map[String, Bool]
+}
+
+struct ColdRoomIndex {
+  followed : Map[String, FollowedEntry]
+  followed_order : Array[String]
+  mut followed_version : Int
+  mut rows_rev : Int
+  mut cached : Option[RoomIndexCache]
+}
+
+fn ColdRoomIndex::new() -> ColdRoomIndex {
+  ColdRoomIndex::{
+    followed: Map::new(),
+    followed_order: [],
+    followed_version: 0,
+    rows_rev: 0,
+    cached: None,
+  }
+}
+
+fn ColdRoomIndex::bump_rows(self : ColdRoomIndex) -> Unit {
+  self.rows_rev += 1
+}
+
+fn ColdRoomIndex::follow_path(
+  self : ColdRoomIndex,
+  path : String,
+  now : Int64,
+  resolver : (String) -> Result[Option[String], String],
+) -> Unit {
+  match self.followed.get(path) {
+    Some(kept) if now - kept.at < FOLLOWED_MS => return
+    _ => ()
+  }
+  match resolver(path) {
+    Ok(resolved) => {
+      let _ = self.followed.remove(path)
+      self.followed.set(path, FollowedEntry::{ at: now, real_path: resolved })
+      self.followed_order.push(path)
+      if self.followed.length() > FOLLOWED_MAX && self.followed_order.length() > 0 {
+        let oldest = self.followed_order[0]
+        let kept : Array[String] = []
+        for j in 1..<self.followed_order.length() { kept.push(self.followed_order[j]) }
+        self.followed_order.clear()
+        for k in kept { self.followed_order.push(k) }
+        let _ = self.followed.remove(oldest)
+      }
+      self.followed_version += 1
+    }
+    Err(_) => {
+      // Link changed mid-follow: drop stale cache entry and bump followed_version so
+      // `in_use_index` treats the session as unfollowed and conservatively blocks packing.
+      if self.followed.contains(path) {
+        let _ = self.followed.remove(path)
+        self.followed_version += 1
+      }
+    }
+  }
+}
+
+fn ColdRoomIndex::follow_in_use(
+  self : ColdRoomIndex,
+  in_use : Array[InUseSession],
+  jobs : Array[ActiveJobCwd],
+  now : Int64,
+  resolver : (String) -> Result[Option[String], String],
+) -> Unit {
+  for s in in_use {
+    self.follow_path(s.workspace, now, resolver)
+    match s.cwd {
+      Some(c) if c != "" && c != s.workspace => self.follow_path(c, now, resolver)
+      _ => ()
+    }
+  }
+  for j in jobs {
+    if j.cwd != "" { self.follow_path(j.cwd, now, resolver) }
+  }
+}
+
+fn mark_ancestors(real_path : String, session_key : String, owners : Map[String, Option[String]]) -> Unit {
+  let mut cur = slashed(real_path)
+  while true {
+    match owners.get(cur) {
+      None => owners.set(cur, Some(session_key))
+      Some(Some(prev)) if prev == session_key => ()
+      Some(_) => owners.set(cur, None)
+    }
+    let next = parent_of(cur)
+    if next == cur || next == "" { break }
+    cur = next
+  }
+}
+
+fn ColdRoomIndex::in_use_index(self : ColdRoomIndex, in_use : Array[InUseSession], now : Int64) -> RoomIndexCache {
+  match self.cached {
+    Some(c) if c.rows_rev == self.rows_rev && c.followed_version == self.followed_version && now - c.min_at < FOLLOWED_MS => return c
+    _ => ()
+  }
+  let owners : Map[String, Option[String]] = Map::new()
+  let unfollowed_keys : Map[String, Bool] = Map::new()
+  let mut min_at = 9223372036854775807L
+  let visit = fn(session_key : String, path : String) -> Unit {
+    match self.followed.get(path) {
+      None => unfollowed_keys.set(session_key, true)
+      Some(kept) => {
+        if kept.at < min_at { min_at = kept.at }
+        match kept.real_path {
+          Some(rp) => mark_ancestors(rp, session_key, owners)
+          None => ()
+        }
+      }
+    }
+  }
+  for s in in_use {
+    visit(s.key, s.workspace)
+    match s.cwd {
+      Some(c) if c != "" && c != s.workspace => visit(s.key, c)
+      _ => ()
+    }
+  }
+  let next = RoomIndexCache::{
+    rows_rev: self.rows_rev,
+    followed_version: self.followed_version,
+    min_at: if min_at == 9223372036854775807L { now } else { min_at },
+    owners,
+    unfollowed_keys,
+  }
+  self.cached = Some(next)
+  next
+}
+
+fn ColdRoomIndex::in_room(self : ColdRoomIndex, path : String, dir : String) -> Bool {
+  match self.followed.get(path) {
+    None => true
+    Some(kept) => match kept.real_path {
+      None => false
+      Some(rp) => {
+        let r = slashed(rp)
+        let d = slashed(dir)
+        r == d || within(r, d)
+      }
+    }
+  }
+}
+
+fn ColdRoomIndex::archive_room(
+  self : ColdRoomIndex,
+  key : String,
+  room : Option[String],
+  archived : Bool,
+  running : Bool,
+  in_use : Array[InUseSession],
+  jobs : Array[ActiveJobCwd],
+  now : Int64,
+) -> Option[String] {
+  let dir = match room { Some(d) if d != "" => slashed(d); _ => return None }
+  if !archived || running { return None }
+  let idx = self.in_use_index(in_use, now)
+  let other_unfollowed = idx.unfollowed_keys.length() > (if idx.unfollowed_keys.contains(key) { 1 } else { 0 })
+  if other_unfollowed { return None }
+  match idx.owners.get(dir) {
+    Some(Some(owner)) if owner != key => return None
+    Some(None) => return None
+    _ => ()
+  }
+  for j in jobs {
+    if j.session_key == key || self.in_room(j.cwd, dir) { return None }
+  }
+  Some(dir)
+}
+
+// Serializes concurrent archive packs across sessions (at most 1 active pack at a time).
+// Entry 0 (when non-empty) is the active pack `(key, None)`; entries 1.. are queued waiters `(key, Some(ch))`.
+// `cancel_pack(key)` removes queued waiters immediately without waiting for the active pack.
+pub struct ColdPackQueue {
+  queue : Mutex[Array[(String, Option[Channel[Bool]])]]
+}
+
+fn ColdPackQueue::new() -> ColdPackQueue {
+  ColdPackQueue::{ queue: Mutex::new([]) }
+}
+
+fn ColdPackQueue::acquire(self : ColdPackQueue, key : String) -> Option[Channel[Bool]] {
+  let q = self.queue.lock()
+  if q.length() == 0 {
+    q.push((key, None))
+    self.queue.unlock()
+    return None
+  }
+  let ch : Channel[Bool] = Channel::new(1)
+  q.push((key, Some(ch)))
+  self.queue.unlock()
+  Some(ch)
+}
+
+fn ColdPackQueue::acquire_cancellable(self : ColdPackQueue, t : host_runtime::CancelToken, key : String) -> Result[Bool, String] {
+  if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+  match self.acquire(key) {
+    None => Ok(true)
+    Some(ch) => {
+      while true {
+        if host_runtime::cancelled(t) {
+          if !self.cancel_pack(key) {
+            if let Ok(Some(true)) = ch.try_recv() { self.release() }
+          }
+          return Err("archive upkeep cancelled")
+        }
+        // timer: bounded wait so shutdown CancelToken interrupts queued cold pack promptly
+        match ch.recv_timeout(25L) {
+          Ok(Some(true)) => {
+            if host_runtime::cancelled(t) {
+              self.release()
+              return Err("archive upkeep cancelled")
+            }
+            return Ok(true)
+          }
+          Ok(_) => return Ok(false)
+          Err(_) => ()
+        }
+      }
+      Ok(false)
+    }
+  }
+}
+
+fn ColdPackQueue::cancel_pack(self : ColdPackQueue, key : String) -> Bool {
+  let q = self.queue.lock()
+  let mut cancelled_any = false
+  if q.length() > 1 {
+    let active = q[0]
+    let kept : Array[(String, Option[Channel[Bool]])] = [active]
+    for i in 1..<q.length() {
+      let w = q[i]
+      if w.0 == key {
+        if let Some(ch) = w.1 { let _ = ch.send(false) }
+        cancelled_any = true
+      } else {
+        kept.push(w)
+      }
+    }
+    q.clear()
+    for w in kept { q.push(w) }
+  }
+  self.queue.unlock()
+  cancelled_any
+}
+
+fn ColdPackQueue::release(self : ColdPackQueue) -> Unit {
+  let q = self.queue.lock()
+  if q.length() <= 1 {
+    q.clear()
+    self.queue.unlock()
+    return
+  }
+  let next = q[1]
+  let kept : Array[(String, Option[Channel[Bool]])] = [(next.0, None)]
+  for i in 2..<q.length() { kept.push(q[i]) }
+  q.clear()
+  for w in kept { q.push(w) }
+  if let Some(ch) = next.1 { let _ = ch.send(true) }
+  self.queue.unlock()
+}

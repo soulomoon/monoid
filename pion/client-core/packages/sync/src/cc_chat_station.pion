@@ -188,10 +188,17 @@ fn ClientCore::with_chat_station(
     None => {
       // (as the chat says it, with why it is down as its stream's state said: `link`'s `cause`)
       let said_link = match base_codec::json_get(v, "link") { Some(l) => l; None => base_codec::Json::Null }
+      // (and which side is too old for the other, as its stream's open was answered: `link`'s `old`, as the pill's)
       match self.station_links.get(station) {
-        Some(seen) => match seen.cause {
-          Some(c) => present::cj_with(said_link, "cause", base_codec::json_str(c))
-          None => said_link
+        Some(seen) => {
+          let caused = match seen.cause {
+            Some(c) => present::cj_with(said_link, "cause", base_codec::json_str(c))
+            None => said_link
+          }
+          match seen.old {
+            Some(o) => present::cj_with(caused, "old", base_codec::json_str(o))
+            None => caused
+          }
         }
         None => said_link
       }
@@ -205,7 +212,7 @@ fn ClientCore::with_chat_station(
   }
   let role = self.ws_view_role(ws, false)
   let manager = role == "owner" || role == "admin"
-  let dismissed = match store::get_device_prefs(self.db) {
+  let dismissed = match self.current_prefs_doc() {
     sql::SqlResult::Ok(prefs) => cj_string(present::cj_get(prefs, "stationUpdatesDismissed").unwrap_or(base_codec::Json::Null), station)
     sql::SqlResult::Err(_) => None
   }
@@ -252,6 +259,15 @@ fn ClientCore::with_chat_station(
   if !offline && projects && role != "viewer" {
     out = present::cj_with(out, "projectsWritable", base_codec::json_bool(true))
   }
+  match base_codec::json_get(out, "thread") {
+    Some(base_codec::Json::Obj(_)) => {
+      out = present::cj_with(out, "publish", base_codec::json_obj([("may", base_codec::json_bool(role != "viewer"))]))
+      if base_codec::json_get(out, "unreadAbove").is_none() {
+        out = present::cj_with(out, "unreadAbove", base_codec::json_bool(false))
+      }
+    }
+    _ => ()
+  }
   if offline {
     out = present::cj_with(out, "offlineNote", base_codec::json_str(views::offline_note(link, name, lang)))
     if cj_string(link, "cause") == Some("updating") {
@@ -290,7 +306,7 @@ fn ClientCore::with_chat_station(
       Some(base_codec::Json::Num(n, _)) => Some(n)
       _ => None
     }
-    let (cold, cold_in) = present::cache_cold(base_codec::json_arr(cold_agents(present::cj_arr(out, "agents"), row_agents)), host.now_ms.to_double(), present::cj_true(context, "afreshWhenCold"), above, lang)
+    let (cold, cold_in) = present::cache_cold(base_codec::json_arr(cold_agents(present::cj_arr(out, "agents"), row_agents)), host.now_ms.to_double(), present::cj_true(context, "afreshWhenCold"), above, lang, agy_hour=present::cj_true(context, "agyColdAfterHour"))
     match cold {
       base_codec::Json::Obj(_) => out = present::cj_with(out, "cacheCold", cold)
       _ => ()
@@ -309,6 +325,10 @@ fn link_shaped(link : base_codec::Json) -> base_codec::Json {
   }
   if present::cj_true(link, "retrying") {
     fs.push(("retrying", base_codec::json_bool(true)))
+  }
+  match cj_string(link, "old") {
+    Some(o) => fs.push(("old", base_codec::json_str(o)))
+    None => ()
   }
   base_codec::json_obj(fs)
 }
@@ -362,6 +382,209 @@ fn ClientCore::chat_again_in(self : ClientCore, ms : Double, now : Int64) -> Uni
   }, true, "chat:cache-cold")
 }
 
+/// `station/sync.ts:3188` `checkRestores`: verifies completed optimistic unarchive restores against
+/// `GET /chats?shared=1&session=<sess>[&thread=<th>]`, guarding confirmed rows or removing ghost rows.
+fn ClientCore::check_restores_for_row(self : ClientCore, st : String, row : RowTold) -> Unit {
+  let restores = self.local_outbox.restores_of(st)
+  if restores.length() == 0 {
+    return
+  }
+  for ov in restores {
+    let rid = match base_codec::json_parse(ov.raw_json) {
+      base_codec::JsonParseResult::Ok(cj) => match base_codec::json_get(cj, "restore") {
+        Some(rj) => j_str(rj, "id")
+        None => ""
+      }
+      base_codec::JsonParseResult::Err(_) => ""
+    }
+    if (rid.length() > 0 && row.id == rid) || rename_row_matches(ov, row) {
+      self.check_restores(st, change_id=Some(ov.op_id), waiting_only=row.after.is_some())
+    }
+  }
+}
+
+pub fn ClientCore::check_restores(
+  self : ClientCore,
+  st : String,
+  change_id : Option[Int] = None,
+  waiting_only : Bool = false,
+  attempt : Int = 0,
+  matching_thread : Option[Int] = None,
+  matching_session : Option[String] = None,
+) -> Unit {
+  if !self.can_read_station(st) || !self.local_outbox.online {
+    return
+  }
+  let transport = match self.local_outbox.transport_for(st) {
+    Some(t) => t
+    None => return
+  }
+  let restores = self.local_outbox.restores_of(st)
+  for ov in restores {
+    if matching_thread.is_some() && matching_thread != ov.resolved_thread { continue }
+    if matching_session.is_some() && matching_session != ov.resolved_session { continue }
+    match change_id {
+      Some(cid) => if ov.op_id != cid { continue }
+      None => ()
+    }
+    let vkey = st + "\u{01}" + ov.op_id.to_string()
+    if waiting_only && ov.restore_guard && self.restore_check_seqs.get(vkey).is_none() {
+      continue
+    }
+    self.restore_check_next += 1L
+    let ver = self.restore_check_next
+    self.restore_check_seqs.set(vkey, ver)
+    let sess = ov.resolved_session.unwrap_or(ov.chat_id)
+    let path = "/chats?shared=1&session=" + encode_uri_component(sess) + match ov.resolved_thread {
+      Some(th) if th > 0 => "&thread=" + th.to_string()
+      _ => ""
+    }
+    let req_fn = transport.request_k
+    let req_account_ep = self.account_epoch
+    let req_run_ep = self.run_epoch
+    let req_ws_gen = self.station_gen(st)
+    let req_st_ep = self.local_outbox.station_epoch(st)
+    let op_id = ov.op_id
+    let _ = self.rt.fork_quiet_named("check-restore:" + st + ":" + op_id.to_string(), fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      req_fn("GET", path, [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+        if self.restore_check_seqs.get(vkey) != Some(ver) {
+          k(effect::Exit::Succeeded(()))
+          return
+        }
+        if self.account_epoch != req_account_ep ||
+        self.run_epoch != req_run_ep ||
+        !self.can_read_station(st) ||
+        self.station_gen(st) != req_ws_gen ||
+        self.local_outbox.station_epoch(st) != req_st_ep {
+          self.restore_check_seqs.remove(vkey)
+          k(effect::Exit::Succeeded(()))
+          return
+        }
+        let retry = match ex {
+          effect::Exit::Failed(_) => true
+          effect::Exit::Succeeded(reply) => reply.status >= 500
+          effect::Exit::Interrupted => false
+        }
+        if retry && attempt < 5 {
+          // timer: retry a failed scoped restore read while it is still the latest check.
+          let _ = self.rt.fork_quiet_named("retry restore read", fn(timer_done : (effect::Exit[Unit]) -> Unit) -> Unit {
+            effect::sleep_k(read_retry_ms() << attempt, fn(wake : effect::Exit[Unit]) -> Unit {
+              if self.restore_check_seqs.get(vkey) == Some(ver) {
+                self.restore_check_seqs.remove(vkey)
+                if wake is effect::Exit::Succeeded(_) && self.account_epoch == req_account_ep && self.run_epoch == req_run_ep &&
+                self.station_gen(st) == req_ws_gen && self.local_outbox.station_epoch(st) == req_st_ep {
+                  self.check_restores(st, change_id=Some(op_id), attempt=attempt + 1)
+                }
+              }
+              timer_done(wake)
+            })
+          })
+          k(effect::Exit::Succeeded(()))
+          return
+        }
+        self.restore_check_seqs.remove(vkey)
+        match ex {
+          effect::Exit::Succeeded(reply) if reply.status >= 200 && reply.status < 300 => {
+            let body_j = match base_codec::json_parse(bytes_to_str(reply.body)) {
+              base_codec::JsonParseResult::Ok(j) => j
+              base_codec::JsonParseResult::Err(_) => {
+                k(effect::Exit::Succeeded(()))
+                return
+              }
+            }
+            let rows_arr = match base_codec::json_get(body_j, "rows") {
+              Some(base_codec::Json::Arr(xs)) => xs
+              _ => {
+                k(effect::Exit::Succeeded(()))
+                return
+              }
+            }
+            let mut cur_ov : Option[ChangingOverlay] = None
+            for r in self.local_outbox.restores_of(st) {
+              if r.op_id == op_id {
+                cur_ov = Some(r)
+                break
+              }
+            }
+            let current = match cur_ov {
+              Some(c) => c
+              None => {
+                k(effect::Exit::Succeeded(()))
+                return
+              }
+            }
+            let row_id = match base_codec::json_parse(current.raw_json) {
+              base_codec::JsonParseResult::Ok(cj) => match base_codec::json_get(cj, "restore") {
+                Some(rj) => j_str(rj, "id")
+                None => ""
+              }
+              base_codec::JsonParseResult::Err(_) => ""
+            }
+            if row_id.length() == 0 {
+              k(effect::Exit::Succeeded(()))
+              return
+            }
+            let mut present_on_st = false
+            for rj in rows_arr {
+              if j_str(rj, "id") == row_id {
+                present_on_st = true
+                break
+              }
+            }
+            if present_on_st {
+              let listed = match current.resolved_thread {
+                Some(th) => match store::get_chat_by_thread(self.db, st, th) {
+                  sql::SqlResult::Ok(Some(_)) => true
+                  _ => false
+                }
+                None => views::chat_record_for_session(self.db, st, current.resolved_session.unwrap_or(row_id)).is_some()
+              }
+              if listed {
+                let _ = self.local_outbox.guard_restore(st, op_id)
+              }
+            } else {
+              match self.local_outbox.plan_restore_settled(st, op_id) {
+                Some((cur_ov, drop_ids, kept_ovs)) => {
+                  let tx_res = sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+                    match b.run("DELETE FROM chat WHERE station = ? AND archived = 0 AND id = ?", params=[base_codec::json_str(st), base_codec::json_str(row_id)]) {
+                      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                      sql::SqlResult::Ok(_) => ()
+                    }
+                    match b.run("DELETE FROM shared_sidecar WHERE station = ? AND id = ?", params=[base_codec::json_str(st), base_codec::json_str(row_id)]) {
+                      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                      sql::SqlResult::Ok(_) => ()
+                    }
+                    for did in drop_ids {
+                      match b.run(sql_changing_delete(), params=[base_codec::json_str(st), base_codec::json_int(did)]) {
+                        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                        sql::SqlResult::Ok(_) => ()
+                      }
+                    }
+                    sql::SqlResult::Ok(())
+                  })
+                  match tx_res {
+                    sql::SqlResult::Ok(_) => {
+                      self.local_outbox.apply_restore_settled(st, cur_ov, kept_ovs)
+                      self.forget_drawn_chats(st, [row_id])
+                      self.rows_memo.row_told(st, row_id, None, None)
+                      self.outbox.tell(CoreEvent::ChatsChanged(st, [row_id]))
+                      self.refresh_chat_rows_and_fleet_for_station(st, false, [(st, row_id)])
+                    }
+                    sql::SqlResult::Err(_) => ()
+                  }
+                }
+                None => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        k(effect::Exit::Succeeded(()))
+      })
+    })
+  }
+}
+
 /// The chats shown told again: the runtime's (`take_device_touched`) and the core's own.
 fn ClientCore::chat_told_again(self : ClientCore) -> Unit {
   self.device_touch("chat")
@@ -401,15 +624,14 @@ fn ClientCore::call_station_update_notice(self : ClientCore, id : Int64, params 
   }
   if action == "dismiss" {
     let v = match version { Some(x) => x; None => "" }
-    match store::dismiss_station_update(self.db, station, v) {
+    let cur_prefs = match self.current_prefs_doc() {
+      sql::SqlResult::Ok(j) => j
+      sql::SqlResult::Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "storage_error", message: "sql_error:" + e.to_string() }))
+    }
+    let next_prefs = store::dismiss_station_update_in(cur_prefs, station, v)
+    match self.commit_prefs_doc(next_prefs) {
       Err(msg) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "storage_error", message: msg }))
-      Ok(saved) => match self.on_prefs_saved {
-        Some(hook) => match hook(saved) {
-          Err(msg) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "storage_error", message: msg }))
-          Ok(_) => ()
-        }
-        None => ()
-      }
+      Ok(_) => ()
     }
     self.device_touch("prefs")
   }
@@ -490,9 +712,22 @@ fn ClientCore::call_chat_dismiss_move_failed(self : ClientCore, id : Int64, para
     sql::SqlResult::Ok(_) => ()
   }
   self.chat_told_again()
-  // (and the list, whose row of it said the move failed: `local.ts` `dismissMoveFailed`'s `rowsChanged`)
+  // (and the list and `chatRow`, whose row of it said the move failed: `local.ts` `dismissMoveFailed`'s `rowsChanged`)
   self.device_touch("chats")
-  self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "chats" })
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+    if t.name == "chats" { return true }
+    if t.name == "chatRow" {
+      let address = topic_text(t, "station")
+      let source = self.membership.canonicalize(if address.length() > 0 { address } else { self.station }, fallback_ws=self.workspace)
+      if source == station { return true }
+      match store::resolve_chat_now(self.db, source, topic_text(t, "session")) {
+        sql::SqlResult::Ok(Some(to)) => to.station == station
+        _ => false
+      }
+    } else {
+      false
+    }
+  })
   Some(protocol::CoreEvent::Ok(id, base_codec::Json::Null, None))
 }
 
@@ -527,10 +762,8 @@ fn sort_newest_first(xs : Array[(String, String, Double)]) -> Unit {
 
 // ── the chats' list ──
 
-/// `views.ts` `#chatsOf`'s `projects` and `projectsWritable`: whether a station of the workspace that is not a rig
-/// keeps projects (its overview's `features`, `stationHasCapability`), and one of them online for a viewer who may
-/// write.
-fn ClientCore::with_chats_projects(self : ClientCore, v : base_codec::Json, ws : String, briefs : Array[views::StationBrief]) -> base_codec::Json {
+/// The station's link and the part of its overview that the `chats` topic reads (`views.ts` `#chatsOf`).
+fn ClientCore::with_chats_station(self : ClientCore, v : base_codec::Json, ws : String, briefs : Array[views::StationBrief], parts : Map[String, base_codec::Json], host : TopicHost, unknown_runtimes : Array[String], working : Array[String], filtered : Bool = false) -> base_codec::Json {
   let rigs : Array[String] = []
   for s in self.choose_ws_stations(ws) {
     let mode = cj_string(s, "mode")
@@ -544,18 +777,49 @@ fn ClientCore::with_chats_projects(self : ClientCore, v : base_codec::Json, ws :
   let role = self.ws_view_role(ws, true)
   let mut projects = false
   let mut writable = false
-  for b in briefs {
-    if rigs.contains(b.id) || !store::station_has_capability(self.choose_overview_or_null(b.address), "projects") {
-      continue
+  let interrupted : Array[base_codec::Json] = []
+  let ins : Array[views::StationTroubleIn] = []
+  let states = present::cj_arr(v, "stations").copy()
+  for i in 0..<briefs.length() {
+    let b = briefs[i]
+    // (its link as its stream said it, else as the host's link has it: up, or being opened)
+    let told = self.station_link_json(b.address)
+    let read = self.chats_listed(b.address)
+    // An attached stream with no result is still opening its first list.
+    let opening = told.is_none() && !read && self.station_events(b.address).is_some() && !self.station_down(b.address)
+    let link = told.unwrap_or(base_codec::json_obj([("state", base_codec::json_str(if b.online { "online" } else { "connecting" }))]))
+    let shown = views::StationTroubleIn::{ address: b.address, name: b.name, online: b.online || opening, link, read }
+    ins.push(shown)
+    let state = shown.list_state()
+    if opening && i < states.length() {
+      states[i] = present::cj_without(states[i], "offline")
     }
-    projects = true
-    // (its state online: up, its link said so where its stream said it, `#chatsOf`'s `state === "online"`)
-    let linked = match self.station_link_told(b.address) {
-      Some(seen) => seen.state == "online"
-      None => true
+    let part = parts.get(b.address).unwrap_or(base_codec::Json::Null)
+    if !rigs.contains(b.id) && store::station_has_capability(part, "projects") {
+      projects = true
+      writable = writable || (state == "online" && role != "viewer")
     }
-    if b.online && linked && b.reconnecting_text.is_none() && role != "viewer" {
-      writable = true
+    let restart = present::cj_at(part, "interrupted")
+    let count = present::pt_u64(base_codec::json_get(restart, "count")).unwrap_or(0.0)
+    if b.online && count > 0.0 {
+      let chats : Array[base_codec::Json] = []
+      for item in present::cj_arr(restart, "items") {
+        let key = cj_string(item, "key").unwrap_or("")
+        if key.length() == 0 { continue }
+        let fields = [("key", base_codec::json_str(key))]
+        match present::pt_u64(base_codec::json_get(item, "thread")) {
+          Some(th) => fields.push(("thread", base_codec::json_num(th)))
+          None => ()
+        }
+        fields.push(("title", base_codec::json_str(cj_string(item, "title").unwrap_or(""))))
+        chats.push(base_codec::json_obj(fields))
+      }
+      interrupted.push(base_codec::json_obj([
+        ("station", base_codec::json_str(b.address)),
+        ("stationName", base_codec::json_str(b.name)),
+        ("count", base_codec::json_num(count)),
+        ("chats", base_codec::json_arr(chats)),
+      ]))
     }
   }
   let mut out = v
@@ -565,26 +829,33 @@ fn ClientCore::with_chats_projects(self : ClientCore, v : base_codec::Json, ws :
   if writable {
     out = present::cj_with(out, "projectsWritable", base_codec::json_bool(true))
   }
-  out
-}
 
-/// `views.ts` `#chatsOf`'s parts of its stations: `projects` and `projectsWritable` (`with_chats_projects`), each row
-/// whose chat's move to another station failed (`#unsentRow`'s `withMove`, `#moveFailedRow`) and the stations not
-/// working as they should, in a line (`trouble`).
-fn ClientCore::with_chats_station(self : ClientCore, v : base_codec::Json, ws : String, briefs : Array[views::StationBrief], host : TopicHost) -> base_codec::Json {
-  let mut out = self.with_chats_moves(self.with_chats_projects(v, ws, briefs), ws, briefs, host)
-  let ins : Array[views::StationTroubleIn] = []
-  for b in briefs {
-    // (its link as its stream said it, else as the host's link has it: up, or being opened)
-    let link = match self.station_link_json(b.address) {
-      Some(l) => l
-      None => base_codec::json_obj([("state", base_codec::json_str(if b.online { "online" } else { "connecting" }))])
-    }
-    ins.push(views::StationTroubleIn::{ address: b.address, name: b.name, online: b.online, link, read: self.chats_listed(b.address) })
+  if interrupted.length() > 0 {
+    out = present::cj_with(out, "interrupted", base_codec::json_arr(interrupted))
   }
-  match views::chats_trouble(ins, host.lang) {
+  out = present::cj_with(out, "stations", base_codec::json_arr(states))
+  let any = present::cj_arr(v, "days").length() > 0 || present::cj_arr(v, "groups").length() > 0 || present::cj_num(v, "more").unwrap_or(0.0) > 0.0
+  let (glyph, note) = views::chats_header_status(ins, briefs, working, any, host.lang, filtered=filtered)
+  out = present::cj_with(present::cj_with(out, "glyph", glyph), "note", present::as_shaped("ListNote", note))
+  let app_keys = self.device_kind == "app" && self.device_app != "web"
+  match views::chats_trouble(ins, host.lang, app_keys=app_keys, unknown_runtimes=unknown_runtimes, web=self.device_app == "web") {
     Some(t) => out = present::cj_with(out, "trouble", t)
     None => ()
+  }
+  // (how many the workspace's view lists: `#chatsOf`'s `members`, null where it lists none)
+  let members = match self.choose_workspace(ws) {
+    Some(view) => match base_codec::json_get(view, "members") {
+      Some(base_codec::Json::Arr(xs)) => base_codec::json_int(xs.length())
+      _ => base_codec::Json::Null
+    }
+    None => base_codec::Json::Null
+  }
+  out = present::cj_with(out, "members", members)
+  // (what `ChatsView` declares and this list does not say, said as none: `conform.ts` of the topic's shape)
+  for field in ["groups", "trouble", "syncing", "interrupted", "projects", "projectsWritable"] {
+    if base_codec::json_get(out, field).is_none() {
+      out = present::cj_with(out, field, base_codec::Json::Null)
+    }
   }
   out
 }
@@ -599,13 +870,11 @@ fn ClientCore::chats_listed(self : ClientCore, station : String) -> Bool {
 
 /// Each row of the list whose station's overview says its chat's move failed (`move.failed`), not let be and not
 /// moving now, with that (`moveFailed`, `views::move_failed_row`); the list as it is where no station's did.
-fn ClientCore::with_chats_moves(self : ClientCore, v : base_codec::Json, ws : String, briefs : Array[views::StationBrief], host : TopicHost) -> base_codec::Json {
+fn ClientCore::with_chats_moves(self : ClientCore, v : base_codec::Json, ws : String, parts : Array[(String, base_codec::Json)]) -> base_codec::Json {
   let moves : Map[String, base_codec::Json] = Map::new()
-  for b in briefs {
-    let mv = present::cj_get(self.choose_overview_or_null(b.address), "move").unwrap_or(base_codec::Json::Null)
-    if present::cj_arr(mv, "failed").length() > 0 {
-      moves.set(b.address, mv)
-    }
+  for part in parts {
+    let (station, moving) = part
+    if present::cj_arr(moving, "failed").length() > 0 { moves.set(station, moving) }
   }
   if moves.keys().length() == 0 {
     return v
@@ -648,4 +917,27 @@ fn rows_moved(parts : Array[base_codec::Json], moved : (base_codec::Json) -> bas
     out.push(present::cj_with(part, "items", base_codec::json_arr(items)))
   }
   out
+}
+
+/// Persist the change before retiring the FIFO entries. The view reads and settles in one synchronous turn.
+fn ClientCore::settle_chat_outbox(self : ClientCore, station : String, th : Int, settled : views::SettledOutbox) -> sql::SqlResult[Unit] {
+  let args = [base_codec::json_str(station), base_codec::json_int(th)]
+  let stmt = if settled.kept.length() == 0 { sql_outbox_delete() } else {
+    args.push(base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(settled.kept))))
+    sql_outbox_put()
+  }
+  match self.db.run(stmt, params=args) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  // (what is kept, as the view settled it (`after` moved on), held as written: a later write of the thread's outbox
+  // writes it, never what was held before)
+  self.local_outbox.adopt_kept(station, th, settled.kept)
+  for ack in settled.arrived {
+    let (ck, n) = ack
+    let _ = self.local_outbox.remove_queued_message_in_thread(station, th, ck)
+    self.outbox.tell(CoreEvent::OutboxResolved(station, th, ck, n))
+  }
+  if self.local_outbox.online && settled.arrived.length() > 0 { self.local_outbox.pump_thread(self.rt, station, th) }
+  sql::SqlResult::Ok(())
 }

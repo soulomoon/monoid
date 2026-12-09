@@ -1,0 +1,583 @@
+// Top-level production parity tests for ReadIndexBuilder + member_reads::answer_read_at_with_cancel
+// handover gating, cancel sharing, and legacy store index orchestration:
+// - station/test/notice-last-bounded.test.ts
+// - station/test/notice-legacy-edits-bounded.test.ts
+// - station/test/old-turn-count-startup.test.ts
+// - station/test/outflow-index-reader.test.ts
+// - station/test/legacy-closed-index-store.test.ts
+// - station/test/legacy-people-since-store.test.ts
+// - station/test/legacy-said-store.test.ts
+// - station/test/legacy-edits-store.test.ts
+// - station/test/legacy-login-store.test.ts
+// - station/test/legacy-decision-session-dropped.test.ts
+// - station/test/legacy-decision-session-store.test.ts
+// - station/test/legacy-decision-time-store.test.ts
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_legacy"
+import "builders_requested"
+import "host_runtime"
+import "host_shim"
+import "readops_chats"
+import "readops_core"
+import "readops_usage"
+import "readops_views"
+import "sql_db"
+import "station_store"
+
+test "rihc parity(notice-last-bounded & notice-legacy-edits-bounded): turnNotices handover, cancel sharing, INSERT OR REPLACE invalidation, and native edits index" {
+  let dir = rihc_dir("notice-last")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','s1',1,1,'w1')", []).is_ok(), "s1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1.1','s1',1)", []).is_ok(), "t1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1)", []).is_ok(), "ts1")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','first',1)", [])?
+      for n in 2..<160 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',1,'person','p','edited',?1)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 159 entries",
+  )
+  // Native entries_edits index exists without needing legacy_edit_meta view.
+  let has_native_idx = match db.first("SELECT 1 FROM sqlite_master WHERE type='index' AND name='entries_edits'", []) { Ok(Some(_)) => true; _ => false }
+  debug_assert(has_native_idx, "native entries_edits index present")
+  let has_legacy_meta = match db.first("SELECT 1 FROM sqlite_master WHERE name='legacy_edit_meta'", []) { Ok(Some(_)) => true; _ => false }
+  debug_assert(!has_legacy_meta, "no legacy_edit_meta table needed when native index present")
+
+  // Handover + cancel sharing for LAST_MESSAGE_PENDING via ArchiveLast on ReadIndexBuilder.
+  let parent = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent, handover_open=false)
+  let tok_a = host_runtime::CancelToken::new()
+  let tok_b = host_runtime::CancelToken::new()
+  let key_al = KEY_ARCHIVE_LAST_PREFIX + "1"
+  let _ = b.try_register_waiter(key_al, tok_a)
+  let ch_b = b.try_register_waiter(key_al, tok_b).unwrap_or(Channel::new(1))
+  debug_assert(rihc_drain(b, db) == 0, "no ArchiveLast prep before handover")
+  host_runtime::cancel(tok_a)
+  b.prune_cancelled_key(key_al)
+  b.release_handover()
+  debug_assert(rihc_drain(b, db) >= 1, "ArchiveLast prepares after handover")
+  rihc_recv_ok(ch_b)
+  // Verify INSERT OR REPLACE on entries invalidates/updates archive_last_message cleanly.
+  debug_assert(db.run("INSERT OR REPLACE INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','replaced',500)", []).is_ok(), "insert or replace")
+  let rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "turnNotices", [("session", base_codec::json_str("s1")), ("ws", base_codec::json_str("w1"))], 1000L, tok_b, bring_cancel=Some(tok_b))
+  debug_assert(rep.status == 200, "turnNotices succeeds after ArchiveLast prep: " + rep.body.to_string())
+  b.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(old-turn-count-startup): turn_counts handover gate, cancel sharing, identical-timestamp EXPLAIN, and catch-up resume" {
+  let dir = rihc_dir("turn-counts")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','s1',1,1,'w1')", []).is_ok(), "s1")
+  // Seed 140 turns with identical started_at to verify keyset tie-breaking & EXPLAIN QUERY PLAN.
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..<141 {
+        let _ = t.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome) VALUES(?1,'s1','input',1000,1000,'completed')", [base_codec::json_str("t-" + i.to_string())])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 140 same-timestamp turns",
+  )
+  // Clear session_turns to simulate an old-startup uncounted session.
+  let _ = db.run("DELETE FROM session_turns WHERE session='s1'", [])
+  let plan_rows = match db.all("EXPLAIN QUERY PLAN SELECT started_at, rowid FROM turns WHERE session_key=?1 AND (started_at > ?2 OR (started_at = ?2 AND rowid > ?3)) ORDER BY started_at, rowid LIMIT 64", [base_codec::json_str("s1"), base_codec::json_int(0), base_codec::json_int(0)]) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message)
+  }
+  let mut uses_index = false
+  for r in plan_rows {
+    let d = text_column(r, "detail")
+    if d.contains("SEARCH") && d.contains("turns") { uses_index = true }
+  }
+  debug_assert(uses_index, "identical-timestamp turn slice must use index SEARCH, not full SCAN")
+
+  // Handover + cancel sharing on ReadIndexBuilder::TurnCounts.
+  let parent = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent, handover_open=false)
+  let tok_a = host_runtime::CancelToken::new()
+  let tok_b = host_runtime::CancelToken::new()
+  let _ = b.try_register_waiter(turn_counts_key("s1"), tok_a)
+  let ch_b = b.try_register_waiter(turn_counts_key("s1"), tok_b).unwrap_or(Channel::new(1))
+  debug_assert(rihc_drain(b, db) == 0, "no turn_counts work before handover")
+  host_runtime::cancel(tok_a)
+  b.prune_cancelled_key(turn_counts_key("s1"))
+  b.release_handover()
+  debug_assert(rihc_drain(b, db) >= 2, "140 turns require >= 2 batches of 64 (catch-up resume)")
+  rihc_recv_ok(ch_b)
+  let cnt = match db.first("SELECT n FROM session_turns WHERE session='s1'", []) { Ok(Some(r)) => int_column(r, "n"); _ => -1L }
+  debug_assert(cnt == 140L, "session_turns.n converged to 140, got " + cnt.to_string())
+  b.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(outflow-index-reader): outflowChats handover gate, abandoned cancel, and shared background preparation" {
+  let dir = rihc_dir("outflow-idx")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','s1',1,1,'w1')", []).is_ok(), "s1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_at) VALUES(1,'chat','CHAT','1.1','OutflowChat','s1',1)", []).is_ok(), "t1")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1)", []).is_ok(), "ts1")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','person','p','hi',50)", []).is_ok(), "m1")
+  let parent = host_runtime::CancelToken::new()
+  // Abandoned read before handover never installs outflow_chat_meta.
+  let b1 = ReadIndexBuilder::new(path, parent, handover_open=false)
+  let tok_ab = host_runtime::CancelToken::new()
+  let _ = b1.try_register_waiter(outflow_chats_key("Ww1"), tok_ab)
+  host_runtime::cancel(tok_ab)
+  b1.release_handover()
+  let _ = rihc_drain(b1, db)
+  let has_meta = match db.first("SELECT 1 FROM sqlite_master WHERE name='outflow_chat_meta'", []) { Ok(Some(_)) => true; _ => false }
+  debug_assert(!has_meta, "abandoned outflow read must not install outflow_chat_meta")
+  b1.stop()
+
+  // Coalesced handover + cancel sharing for Node ws={workspace:"w1", home:false} -> scope "Ww1".
+  let b2 = ReadIndexBuilder::new(path, parent, handover_open=false)
+  let tok_a = host_runtime::CancelToken::new()
+  let tok_b = host_runtime::CancelToken::new()
+  let _ = b2.try_register_waiter(outflow_chats_key("Ww1"), tok_a)
+  let ch_b = b2.try_register_waiter(outflow_chats_key("Ww1"), tok_b).unwrap_or(Channel::new(1))
+  debug_assert(rihc_drain(b2, db) == 0, "handover gate holds outflow_chats")
+  host_runtime::cancel(tok_a)
+  b2.prune_cancelled_key(outflow_chats_key("Ww1"))
+  b2.release_handover()
+  debug_assert(rihc_drain(b2, db) >= 1, "outflow_chats prepares after handover")
+  rihc_recv_ok(ch_b)
+  let done_flag = match db.first("SELECT done FROM outflow_chat_progress WHERE id=1", []) { Ok(Some(r)) => int_column(r, "done"); _ => 0L }
+  debug_assert(done_flag == 1L, "outflow_chat_progress.done must be 1 after prep")
+  // Mark Ww1 dirty directly and verify top-level answer_read_at_with_cancel cleans Ww1 and returns 200 with OutflowChat!
+  debug_assert(
+    db.run("INSERT OR REPLACE INTO outflow_chat_order(scope,thread,at,dirty) VALUES('Ww1',1,50,1)", []).is_ok(),
+    "mark Ww1 dirty",
+  )
+  let ws_obj = base_codec::json_obj([("workspace", base_codec::json_str("w1")), ("home", base_codec::json_bool(false))])
+  set_legacy_edits_handover_ready(true)
+  let rep = answer_read_at_with_cancel(db, dir, Map::new(), "en", "outflowChats", [("ws", ws_obj), ("since", base_codec::json_int(0)), ("limit", base_codec::json_int(10))], 100L, tok_b, bring_cancel=Some(tok_b))
+  debug_assert(rep.status == 200 && rep.body.to_string().contains("OutflowChat"), "outflowChats cleans dirty Ww1 and returns OutflowChat: " + rep.body.to_string())
+  let dirty_left = match db.first("SELECT COUNT(*) AS c FROM outflow_chat_order WHERE scope='Ww1' AND dirty=1", []) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+  debug_assert(dirty_left == 0L, "dirty Ww1 rows must be cleaned to 0, got " + dirty_left.to_string())
+  b2.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(legacy-closed-index-store & legacy-people-since-store): handover + cancel sharing via ReadIndexBuilder" {
+  let dir = rihc_dir("closed-people")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(station_store::install_card_post_index(db).is_ok(), "install_card_post_index")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1)", []).is_ok(), "t1")
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}"
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<80 {
+        let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,?1,'message',?2,'agent','a','ask',?3,?1)", [base_codec::json_int(n), base_codec::json_str(n.to_string() + ".1"), base_codec::json_str(card)])?
+        let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,?1,'p',?2)", [base_codec::json_int(n), base_codec::json_int(n + 100)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 79 cards and closed_cards",
+  )
+  let parent = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent, handover_open=false)
+  let tok_a = host_runtime::CancelToken::new()
+  let tok_b = host_runtime::CancelToken::new()
+  let _ = b.try_register_waiter(closed_cards_key(1L), tok_a)
+  let ch_cc = b.try_register_waiter(closed_cards_key(1L), tok_b).unwrap_or(Channel::new(1))
+  let _ = b.try_register_waiter(people_since_key(1L), tok_a)
+  let ch_ps = b.try_register_waiter(people_since_key(1L), tok_b).unwrap_or(Channel::new(1))
+  debug_assert(rihc_drain(b, db) == 0, "no closed_cards/people_since work before handover")
+  host_runtime::cancel(tok_a)
+  b.prune_cancelled_key(closed_cards_key(1L))
+  b.prune_cancelled_key(people_since_key(1L))
+  b.release_handover()
+  debug_assert(rihc_drain(b, db) >= 2, "closed_cards and people_since prepare after handover")
+  rihc_recv_ok(ch_cc)
+  rihc_recv_ok(ch_ps)
+  b.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+fn rihc_check_said_state(db : sql_db::Db, thread : Int64, label : String) -> Unit {
+  let ts_row = match db.first("SELECT last_n, said_n, person_n, letters, said_other_n, said_other_known FROM thread_state WHERE thread=?1", [sql_db::int64_to_json(thread)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return
+    Err(e) => panic(label + ": thread_state query failed: " + e.message)
+  }
+  let known = int_column(ts_row, "said_other_known")
+  if known != 1L { return }
+  let actual_other = match ts_row.get("said_other_n") { Some(base_codec::Json::Num(n, _)) => Some(n.to_int64()); _ => None }
+  let expected_said = match db.first("SELECT MAX(n) AS m FROM entries WHERE thread=?1 AND kind='message' AND letter IS NULL", [sql_db::int64_to_json(thread)]) {
+    Ok(Some(r)) => match r.get("m") { Some(base_codec::Json::Num(n, _)) => Some(n.to_int64()); _ => None }
+    Ok(None) => None
+    Err(e) => panic(label + ": expected_said query failed: " + e.message)
+  }
+  match expected_said {
+    Some(sn) => {
+      let top_row = match db.first("SELECT author_kind, author FROM entries WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(thread), sql_db::int64_to_json(sn)]) {
+        Ok(Some(r)) => r
+        _ => panic(label + ": missing top said entry")
+      }
+      let top_kind = text_column(top_row, "author_kind")
+      let top_author = text_column(top_row, "author")
+      let expected_other = if top_kind != "person" {
+        None
+      } else {
+        match db.first("SELECT MAX(n) AS m FROM entries WHERE thread=?1 AND kind='message' AND letter IS NULL AND NOT (author_kind='person' AND author=?2)", [sql_db::int64_to_json(thread), base_codec::json_str(top_author)]) {
+          Ok(Some(r)) => match r.get("m") { Some(base_codec::Json::Num(n, _)) => Some(n.to_int64()); _ => None }
+          _ => None
+        }
+      }
+      debug_assert(actual_other == expected_other, label + ": stale said_other_n while said_other_known=1")
+    }
+    None => {
+      debug_assert(actual_other.is_none(), label + ": said_other_n must be NULL when no said message")
+    }
+  }
+}
+
+fn rihc_guard_exists(db : sql_db::Db, thread : Int64) -> Bool {
+  match db.first("SELECT 1 FROM said_state_guard WHERE thread=?1", [sql_db::int64_to_json(thread)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn rihc_said_known(db : sql_db::Db, thread : Int64) -> Int64 {
+  match db.first("SELECT said_other_known FROM thread_state WHERE thread=?1", [sql_db::int64_to_json(thread)]) {
+    Ok(Some(r)) => int_column(r, "said_other_known")
+    _ => -1L
+  }
+}
+
+test "rihc parity(legacy-said-store & legacy-edits-store & legacy-login-store): recursive_triggers ON/OFF 180-step said-state trigger parity + handover" {
+  for recursive in [false, true] {
+    let tag = if recursive { "leg-said-rec-on" } else { "leg-said-rec-off" }
+    let dir = rihc_dir(tag)
+    let path = dir + "/stillfail.db"
+    let db = rihc_open_db(path)
+    let pragma_sql = if recursive { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" }
+    debug_assert(db.exec(pragma_sql).is_ok(), pragma_sql)
+    debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1)", []).is_ok(), "t1")
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 1..<21 {
+          let author = if n % 2 == 1 { "a" } else { "b" }
+          let _ = t.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,?1,'message','person',?2,'seed',?1,?3)", [base_codec::json_int(n), base_codec::json_str(author), base_codec::json_str("seed-" + n.to_string())])?
+        }
+        Ok(())
+      }).is_ok(),
+      "seed 20 messages",
+    )
+    debug_assert(station_store::install_said_state_index(db).is_ok(), "install_said_state_index")
+    // Verify all 3 said-state triggers invalidate said_state_guard & said_other_known on conflict INSERT, UPDATE, and DELETE.
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,21,'message','person','a','m21',21,'s21')", []).is_ok(), "append m21")
+    debug_assert(rihc_said_known(db, 1L) == 1L, tag + ": append different author must set said_other_known=1")
+    rihc_check_said_state(db, 1L, tag + " after m21")
+    // 1) said_state_before_insert: conflict INSERT OR REPLACE clears guard & invalidates said_other_known.
+    debug_assert(db.run("INSERT OR REPLACE INTO said_state_guard(thread,token,author,other_n,ready) VALUES(1,'tok','a',20,1)", []).is_ok(), "seed guard before conflict insert")
+    debug_assert(db.run("INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,20,'message','person','a','rep20',22,'s20r')", []).is_ok(), "conflict insert n=20")
+    debug_assert(!rihc_guard_exists(db, 1L), tag + ": said_state_before_insert must clear said_state_guard on conflict")
+    debug_assert(rihc_said_known(db, 1L) == 0L, tag + ": said_state_before_insert must clear said_other_known on conflict")
+    // 2) said_state_before_update: UPDATE author clears guard & invalidates said_other_known.
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,22,'message','person','b','m22',23,'s22')", []).is_ok(), "append m22")
+    debug_assert(rihc_said_known(db, 1L) == 1L, tag + ": m22 sets said_other_known=1")
+    debug_assert(db.run("INSERT OR REPLACE INTO said_state_guard(thread,token,author,other_n,ready) VALUES(1,'tok','b',21,1)", []).is_ok(), "seed guard before update")
+    debug_assert(db.run("UPDATE entries SET author='a' WHERE thread=1 AND n=22", []).is_ok(), "update author n=22")
+    debug_assert(!rihc_guard_exists(db, 1L), tag + ": said_state_before_update must clear said_state_guard")
+    debug_assert(rihc_said_known(db, 1L) == 0L, tag + ": said_state_before_update must clear said_other_known")
+    // 3) said_state_before_delete: DELETE clears guard & invalidates said_other_known.
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,23,'message','person','b','m23',24,'s23')", []).is_ok(), "append m23")
+    debug_assert(rihc_said_known(db, 1L) == 1L, tag + ": m23 sets said_other_known=1")
+    debug_assert(db.run("INSERT OR REPLACE INTO said_state_guard(thread,token,author,other_n,ready) VALUES(1,'tok','b',22,1)", []).is_ok(), "seed guard before delete")
+    debug_assert(db.run("DELETE FROM entries WHERE thread=1 AND n=22", []).is_ok(), "delete n=22")
+    debug_assert(!rihc_guard_exists(db, 1L), tag + ": said_state_before_delete must clear said_state_guard")
+    debug_assert(rihc_said_known(db, 1L) != 1L, tag + ": said_state_before_delete must not leave said_other_known=1")
+
+    // 180-step randomized DELETE / UPDATE author / UPDATE letter / INSERT OR IGNORE / INSERT OR REPLACE
+    // matching `station/test/legacy-said-store.test.ts:19-71`, asserting no stale said_other_n at every step.
+    let mut seed : Int64 = 539365638L
+    for i in 1..<181 {
+      seed = (seed * 1664525L + 1013904223L) % 2147483647L
+      let n = 1 + (seed % 45L).to_int()
+      seed = (seed * 1664525L + 1013904223L) % 2147483647L
+      let author = if (seed % 3L) == 0L { "a" } else { "b" }
+      seed = (seed * 1664525L + 1013904223L) % 2147483647L
+      let ts = "stamp-" + (seed % 12L).to_string()
+      let m = i % 7
+      let res = if m == 0 {
+        db.run("DELETE FROM entries WHERE thread=1 AND n=?1", [base_codec::json_int(n)])
+      } else if m == 1 {
+        db.run("UPDATE entries SET author=?1 WHERE thread=1 AND n=?2", [base_codec::json_str(author), base_codec::json_int(n)])
+      } else if m == 2 {
+        db.run("UPDATE entries SET letter='letter' WHERE thread=1 AND n=?1", [base_codec::json_int(n)])
+      } else if m == 3 {
+        db.run("INSERT OR IGNORE INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(1,?1,'message','person',?2,'m',?3,?4)", [base_codec::json_int(n), base_codec::json_str(author), base_codec::json_int(i), base_codec::json_str(ts)])
+      } else {
+        let kind = if m == 4 { "edit" } else { "message" }
+        let ak = if i % 5 == 0 { "agent" } else { "person" }
+        let letter_j = if i % 11 == 0 { base_codec::json_str("letter") } else { base_codec::json_null() }
+        db.run("INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,letter,text,at,ts) VALUES(1,?1,?2,?3,?4,?5,'r',?6,?7)", [base_codec::json_int(n), base_codec::json_str(kind), base_codec::json_str(ak), base_codec::json_str(author), letter_j, base_codec::json_int(i), base_codec::json_str(ts)])
+      }
+      match res {
+        Ok(_) => ()
+        Err(e) => panic(tag + " step " + i.to_string() + " SQL failed: " + e.message)
+      }
+      rihc_check_said_state(db, 1L, tag + " step " + i.to_string())
+    }
+    if !recursive {
+      // Prepare LegacySaid & LegacyLogin via ReadIndexBuilder under handover gate.
+      let parent = host_runtime::CancelToken::new()
+      let b = ReadIndexBuilder::new(path, parent, handover_open=false)
+      let tok_a = host_runtime::CancelToken::new()
+      let tok_b = host_runtime::CancelToken::new()
+      let _ = b.try_register_waiter(KEY_LEGACY_SAID, tok_a)
+      let ch_ls = b.try_register_waiter(KEY_LEGACY_SAID, tok_b).unwrap_or(Channel::new(1))
+      let ch_ll = b.try_register_waiter(KEY_LEGACY_LOGIN, tok_b).unwrap_or(Channel::new(1))
+      debug_assert(rihc_drain(b, db) == 0, "handover gate holds LegacySaid & LegacyLogin")
+      host_runtime::cancel(tok_a)
+      b.prune_cancelled_key(KEY_LEGACY_SAID)
+      b.release_handover()
+      debug_assert(rihc_drain(b, db) >= 2, "LegacySaid & LegacyLogin converge after handover")
+      rihc_recv_ok(ch_ls)
+      rihc_recv_ok(ch_ll)
+      b.stop()
+    }
+    db.close()
+    rihc_rm(dir)
+  }
+}
+
+test "rihc parity(legacy-decision-session-dropped, legacy-decision-session-store & legacy-decision-time-store): startup pre-enqueue completes pending decision backfills after handover" {
+  let dir = rihc_dir("leg-decision")
+  let path = dir + "/stillfail.db"
+  let db = rihc_open_db(path)
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','s1',1,1,'w1')", []).is_ok(), "s1")
+  debug_assert(db.run("INSERT INTO decision_checks(id,session,created_at,result) VALUES(1,'s1',100,'answered')", []).is_ok(), "dc1")
+  debug_assert(db.run("INSERT INTO decision_checks(id,session,created_at,result) VALUES(2,'s1',200,'answered')", []).is_ok(), "dc2")
+  // Install pending legacy_decision_time and legacy_decision_session tables (complete=0) so
+  // startup pre-enqueue (`startup_preenqueue_keys()`) MUST drive both to complete=1 after handover.
+  debug_assert(
+    db.exec(
+      "DROP INDEX IF EXISTS decision_checks_session;" +
+      "CREATE TABLE legacy_decision_time_meta(id INTEGER PRIMARY KEY, version INTEGER NOT NULL, complete INTEGER NOT NULL, cursor INTEGER, end_id INTEGER);" +
+      "INSERT INTO legacy_decision_time_meta(id,version,complete,cursor,end_id) VALUES(1,1,0,NULL,2);" +
+      "CREATE TABLE legacy_decision_time(id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, session TEXT NOT NULL);" +
+      "CREATE TABLE legacy_decision_session_meta(id INTEGER PRIMARY KEY, version INTEGER NOT NULL, complete INTEGER NOT NULL, cursor INTEGER, end_id INTEGER);" +
+      "INSERT INTO legacy_decision_session_meta(id,version,complete,cursor,end_id) VALUES(1,1,0,NULL,2);" +
+      "CREATE TABLE legacy_decision_session(id INTEGER PRIMARY KEY, session TEXT NOT NULL);" +
+      "CREATE INDEX legacy_decision_session_by_session ON legacy_decision_session(session);"
+    ).is_ok(),
+    "seed pending legacy decision tables",
+  )
+  let parent = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(path, parent, handover_open=false)
+  // Drive the real production startup pre-enqueue path (NOT manual try_register_waiter).
+  b.enqueue_keys(startup_preenqueue_keys())
+  debug_assert(rihc_drain(b, db) == 0, "handover gate holds startup DecisionTime & DecisionSession")
+  b.release_handover()
+  debug_assert(rihc_drain(b, db) >= 2, "startup pre-enqueue runs DecisionTime & DecisionSession after handover")
+  let dt_complete = match db.first("SELECT complete FROM legacy_decision_time_meta WHERE id=1", []) { Ok(Some(r)) => int_column(r, "complete"); _ => -1L }
+  let ds_complete = match db.first("SELECT complete FROM legacy_decision_session_meta WHERE id=1", []) { Ok(Some(r)) => int_column(r, "complete"); _ => -1L }
+  let dt_rows = match db.first("SELECT COUNT(*) AS c FROM legacy_decision_time", []) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+  let ds_rows = match db.first("SELECT COUNT(*) AS c FROM legacy_decision_session", []) { Ok(Some(r)) => int_column(r, "c"); _ => -1L }
+  debug_assert(dt_complete == 1L && dt_rows == 2L, "startup pre-enqueue must complete legacy_decision_time: complete=" + dt_complete.to_string() + " rows=" + dt_rows.to_string())
+  debug_assert(ds_complete == 1L && ds_rows == 2L, "startup pre-enqueue must complete legacy_decision_session: complete=" + ds_complete.to_string() + " rows=" + ds_rows.to_string())
+  b.stop()
+  db.close()
+  rihc_rm(dir)
+}
+
+test "rihc parity(outflow-index-reader): single in-flight request survives real SQLITE_BUSY worker drop, fails fast on fatal attach error, and nearby exports reuse one worker" {
+  // 1) Real SQLITE_BUSY worker drop mid-request: a concurrent writer holds an exclusive lock on stillfail.db
+  //    so the worker's first outflow step hits real SQLITE_BUSY (closing & dropping its DB connection while
+  //    keeping the single in-flight waiter pending); once the lock releases, the worker re-attaches and
+  //    settles the SAME request without needing a second request (station/test/outflow-index-reader.test.ts:63-73).
+  let dir1 = rihc_dir("outflow-respawn")
+  let path1 = dir1 + "/stillfail.db"
+  let db1 = rihc_open_db(path1)
+  debug_assert(db1.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','claude','cc','/w','tok',1,1,'A');").is_ok(), "sess1")
+  debug_assert(db1.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'chat','CHAT','chat','A chat','lin@example.com',10,'a');").is_ok(), "thr1")
+  debug_assert(db1.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1);").is_ok(), "ts1")
+  debug_assert(db1.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','lin@example.com','body',20);").is_ok(), "e1")
+
+  let parent1 = host_runtime::CancelToken::new()
+  let b1 = ReadIndexBuilder::new(path1, parent1, handover_open=true)
+  let stats1 = ReadIndexWorkerStats::new()
+  let ch1 = match b1.try_register_waiter(outflow_chats_key("WA"), host_runtime::CancelToken::new()) {
+    Some(c) => c
+    None => panic("expected waiter channel")
+  }
+  // Hold a real concurrent OS write lock on stillfail.db (via python3 sqlite3) synchronized deterministically
+  // over stdin/stdout pipes (zero fixed sleep!): the child holds BEGIN EXCLUSIVE until stdin signals release
+  // AFTER we observe real SQLITE_BUSY (`RecoverableDrop`), then commits and real `run_worker_loop` recovers
+  // and settles the SAME in-flight waiter with zero second request!
+  let py_lock = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], isolation_level=None)\nc.execute('BEGIN EXCLUSIVE')\nprint('locked', flush=True)\nsys.stdin.readline()\nc.execute('COMMIT')\nc.close()\nprint('committed', flush=True)\n"
+  let lock_opts = station_sys::SpawnOptions::{
+    program: "python3",
+    args: ["-c", py_lock, path1],
+    env: None,
+    cwd: dir1,
+    new_pgid: false,
+    strip_malloc_space_efficient: false,
+    pipe_stdin: true,
+    pipe_stdout: true,
+    pipe_stderr: false,
+  }
+  let locker = match station_sys::proc_spawn(960101L, lock_opts) {
+    Ok(c) => c
+    Err(e) => panic("spawn sqlite locker: " + e)
+  }
+  // 1a) Wait for child to confirm BEGIN EXCLUSIVE is held before stepping.
+  let mut locked_ready = false
+  let mut buf_str = ""
+  let lock_deadline = host_shim::now_ms() + 5000L
+  while !locked_ready && host_shim::now_ms() < lock_deadline {
+    match host_shim::wait(25L) {
+      Some(host_shim::HostEvent::Sys(id, payload)) if id == 960101L => {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStdout(bs)) => {
+            buf_str = buf_str + bs.to_string()
+            if buf_str.contains("locked") { locked_ready = true }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(locked_ready, "sqlite locker confirmed BEGIN EXCLUSIVE")
+  // 1b) Run the REAL production `run_worker_loop` directly against the held `BEGIN EXCLUSIVE` lock:
+  //     it hits genuine `SQLITE_BUSY` -> `RecoverableDrop`, fires `on_busy_retry` which deterministically
+  //     releases the child lock via stdin and waits for `committed`, then `run_worker_loop`'s own retry
+  //     branch (`continue`) re-attaches and settles the SAME in-flight waiter with zero second request!
+  let busy_retries_seen : Array[Int] = [0]
+  b1.wake.close()
+  b1.run_worker_loop(
+    None,
+    Some(stats1),
+    on_busy_retry=Some(fn() -> Unit {
+      busy_retries_seen[0] = busy_retries_seen[0] + 1
+      if busy_retries_seen[0] == 1 {
+        debug_assert(ch1.try_recv() is Err(_), "single in-flight waiter stays pending during BUSY retry")
+        debug_assert(locker.write_stdin("go\n".to_bytes()), "release sqlite locker via stdin")
+        let mut committed = false
+        let commit_deadline = host_shim::now_ms() + 5000L
+        while !committed && host_shim::now_ms() < commit_deadline {
+          match host_shim::wait(25L) {
+            Some(host_shim::HostEvent::Sys(id, payload)) if id == 960101L => {
+              match station_sys::decode_sys_event(payload) {
+                Some(station_sys::SysEvent::ProcStdout(bs)) => {
+                  buf_str = buf_str + bs.to_string()
+                  if buf_str.contains("committed") { committed = true }
+                }
+                _ => ()
+              }
+            }
+            _ => ()
+          }
+        }
+        debug_assert(committed, "sqlite locker confirmed COMMIT")
+      }
+    }),
+  )
+  let _ = locker.close()
+  match ch1.try_recv() {
+    Ok(Some(Ok(_))) => ()
+    _ => panic("single in-flight prepare_outflow_chats did not resolve Ok after worker loop BUSY recovery")
+  }
+  debug_assert(busy_retries_seen[0] == 1 && stats1.exits.load() == 1 && stats1.starts.load() >= 1, "real run_worker_loop hit BUSY retry branch and recovered same waiter")
+  let row1 = match db1.first("SELECT scope, thread, at FROM outflow_chat_order WHERE scope='WA'", []) {
+    Ok(Some(r)) => r
+    _ => panic("expected settled outflow_chat_order row")
+  }
+  debug_assert(text_column(row1, "scope") == "WA" && int_column(row1, "thread") == 1L && int_column(row1, "at") == 20L, "outflow_chat_order settled to (WA, 1, 20)")
+  b1.stop()
+  db1.close()
+  rihc_rm(dir1)
+
+  // 2) Permanent non-BUSY attach error (nonexistent DB path) MUST fail the in-flight waiter immediately,
+  //    exit `run_worker_loop`, AND immediately fail any subsequent waiter registered on the same held
+  //    `ReadIndexBuilder` reference instead of hanging forever!
+  let bad_dir = rihc_dir("outflow-fatal")
+  let bad_parent = host_runtime::CancelToken::new()
+  let b_bad = ReadIndexBuilder::new(bad_dir + "/no-such-subdir/stillfail.db", bad_parent, handover_open=true)
+  let bad_stats = ReadIndexWorkerStats::new()
+  let ch_bad = match b_bad.try_register_waiter(outflow_chats_key("WA"), host_runtime::CancelToken::new()) {
+    Some(c) => c
+    None => panic("expected bad waiter channel")
+  }
+  // Real production `run_worker_loop` exits by itself on FatalAttach without hanging!
+  b_bad.run_worker_loop(None, Some(bad_stats))
+  match ch_bad.try_recv() {
+    Ok(Some(Err(msg))) => debug_assert(msg != "", "fatal attach failed in-flight waiter with non-empty error")
+    _ => panic("expected fatal attach to immediately reject in-flight waiter")
+  }
+  // Subsequent request on the SAME held `b_bad` reference MUST immediately receive the fatal error (never hang!).
+  let ch_after = match b_bad.try_register_waiter(outflow_chats_key("WB"), host_runtime::CancelToken::new()) {
+    Some(c) => c
+    None => panic("expected immediate error channel on post-fatal registration")
+  }
+  match ch_after.try_recv() {
+    Ok(Some(Err(msg))) => debug_assert(msg != "", "post-fatal waiter immediately received fatal error: " + msg)
+    _ => panic("post-fatal waiter on held ReadIndexBuilder must receive immediate error instead of hanging")
+  }
+  b_bad.stop()
+  rihc_rm(bad_dir)
+
+  // 3) Nearby consecutive chat exports reuse the single worker without respawning
+  //    (station/test/outflow-index-reader.test.ts:75-86).
+  let dir2 = rihc_dir("outflow-reuse")
+  let path2 = dir2 + "/stillfail.db"
+  let db2 = rihc_open_db(path2)
+  debug_assert(db2.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','claude','cc','/w','tok',1,1,'A');").is_ok(), "sess2")
+  debug_assert(db2.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'chat','CHAT','chat','A chat','lin@example.com',10,'a');").is_ok(), "thr2")
+  debug_assert(db2.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1);").is_ok(), "ts2")
+  debug_assert(db2.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','lin@example.com','body',20);").is_ok(), "e2a")
+
+  let parent2 = host_runtime::CancelToken::new()
+  let b2 = ReadIndexBuilder::new(path2, parent2, handover_open=true)
+  let stats2 = ReadIndexWorkerStats::new()
+  let db_opt2 : Array[Option[sql_db::Db]] = [None]
+  let cc2 = builders_requested::Cc::new()
+  let said2 : Map[Int64, builders_requested::SaidScan] = Map::new()
+  let turn2 : Map[String, builders_requested::TurnScan] = Map::new()
+  let ch2a = match b2.try_register_waiter(outflow_chats_key("WA"), host_runtime::CancelToken::new()) { Some(c) => c; None => panic("ch2a") }
+  for _ in 0..<16 {
+    match b2.step_worker_session(None, db_opt2, cc2, said2, turn2, Some(stats2)) {
+      WorkerStepOutcome::Idle | WorkerStepOutcome::FatalAttach(_) => break
+      _ => ()
+    }
+  }
+  debug_assert(match ch2a.try_recv() { Ok(Some(Ok(_))) => true; _ => false }, "first export settled")
+  debug_assert(db2.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,2,'message','person','lin@example.com','body2',70);").is_ok(), "e2b")
+  let ch2b = match b2.try_register_waiter(outflow_chats_key("WA"), host_runtime::CancelToken::new()) { Some(c) => c; None => panic("ch2b") }
+  for _ in 0..<16 {
+    match b2.step_worker_session(None, db_opt2, cc2, said2, turn2, Some(stats2)) {
+      WorkerStepOutcome::Idle | WorkerStepOutcome::FatalAttach(_) => break
+      _ => ()
+    }
+  }
+  debug_assert(match ch2b.try_recv() { Ok(Some(Ok(_))) => true; _ => false }, "second export settled")
+  debug_assert(stats2.starts.load() == 1 && stats2.exits.load() == 0, "nearby exports reused single worker (starts==1, exits==0)")
+  let row2 = match db2.first("SELECT at FROM outflow_chat_order WHERE scope='WA' AND thread=1", []) {
+    Ok(Some(r)) => r
+    _ => panic("expected updated outflow_chat_order row")
+  }
+  debug_assert(int_column(row2, "at") == 70L, "second export settled new message at=70")
+  match db_opt2[0] { Some(d) => d.close(); None => () }
+  b2.stop()
+  db2.close()
+  rihc_rm(dir2)
+}

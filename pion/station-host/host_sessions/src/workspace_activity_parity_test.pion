@@ -1,0 +1,719 @@
+// Parity tests for `station/test/workspace-activity.test.ts`:
+// `workspace_activity` DDL/triggers across recursive_triggers ON/OFF, conflict policies,
+// bounded backfill resumption via `builders_legacy::activity_step` and `ReadIndexBuilder`
+// under handover write lock, selected-workspace EXPLAIN QUERY PLAN, and snapshot isolation.
+
+import "base_codec"
+import "builders_legacy"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn wa_test_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-sessions-wa-" + tag + "-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir wa test dir")
+  dir
+}
+
+fn wa_open_mem() -> sql_db::Db {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+  db
+}
+
+fn wa_add(db : sql_db::Db, key : String, ws : Option[String], token : String) -> Unit {
+  let ws_j = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?2,1,1,?3)",
+      [base_codec::json_str(key), base_codec::json_str(token), ws_j],
+    ).is_ok(),
+    "insert session " + key,
+  )
+}
+
+fn wa_actual(db : sql_db::Db) -> String {
+  let rows = match db.all("SELECT ws, session FROM workspace_activity ORDER BY ws, session", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let out : Array[String] = []
+  for r in rows { out.push(text_column(r, "ws") + ":" + text_column(r, "session")) }
+  out.join(",")
+}
+
+fn wa_expected(db : sql_db::Db) -> String {
+  let rows = match db.all(
+    "SELECT s.ws AS ws, s.key AS session FROM sessions s WHERE s.ws IS NOT NULL AND (s.running = 1 OR EXISTS (SELECT 1 FROM deliveries d WHERE d.session = s.key AND d.delivered_at IS NULL) OR EXISTS (SELECT 1 FROM letter_deliveries d WHERE d.session = s.key AND d.delivered_at IS NULL)) ORDER BY ws, session",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let out : Array[String] = []
+  for r in rows { out.push(text_column(r, "ws") + ":" + text_column(r, "session")) }
+  out.join(",")
+}
+
+fn wa_same(db : sql_db::Db, label : String) -> Unit {
+  let a = wa_actual(db)
+  let e = wa_expected(db)
+  debug_assert(a == e, label + ": actual=" + a + " expected=" + e)
+}
+
+fn wa_drop_activity(db : sql_db::Db) -> Unit {
+  let trs = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'workspace_activity_%'", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for r in trs {
+    debug_assert(db.exec("DROP TRIGGER " + text_column(r, "name")).is_ok(), "drop trigger")
+  }
+  debug_assert(db.exec("DROP TABLE workspace_activity; DROP TABLE workspace_activity_replaced; DROP TABLE workspace_activity_meta").is_ok(), "drop tables")
+}
+
+test "workspace-activity parity: triggers follow writers and replacements under recursive_triggers OFF and ON" {
+  for recursive in [false, true] {
+    let db = wa_open_mem()
+    let tag = if recursive { "rec=ON" } else { "rec=OFF" }
+    debug_assert(db.exec("PRAGMA recursive_triggers = " + (if recursive { "ON" } else { "OFF" })).is_ok(), tag)
+    wa_add(db, "message", Some("W1"), "message")
+    wa_add(db, "letter", Some("W2"), "letter")
+    wa_add(db, "run", None, "run")
+    wa_add(db, "idle", Some("W1"), "idle")
+    debug_assert(match station_store::workspace_activity_ready(db) { Ok(true) => true; _ => false }, tag + " ready")
+
+    debug_assert(db.exec("INSERT INTO deliveries (thread,n,session,delivered_at) VALUES (1,1,'message',NULL),(1,2,'message',NULL)").is_ok(), tag)
+    debug_assert(db.exec("INSERT INTO letter_deliveries (thread,n,session,delivered_at) VALUES (1,1,'letter',NULL)").is_ok(), tag)
+    debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='run'").is_ok(), tag); wa_same(db, tag + " 1")
+    debug_assert(db.exec("UPDATE sessions SET ws='W3' WHERE key='run'").is_ok(), tag); wa_same(db, tag + " 2")
+    debug_assert(db.exec("UPDATE sessions SET ws=NULL WHERE key='run'").is_ok(), tag); wa_same(db, tag + " 3")
+    debug_assert(db.exec("UPDATE deliveries SET delivered_at=2 WHERE n=1 AND session='message'").is_ok(), tag); wa_same(db, tag + " 4")
+    debug_assert(db.exec("UPDATE deliveries SET delivered_at=2 WHERE n=2 AND session='message'").is_ok(), tag); wa_same(db, tag + " 5")
+    debug_assert(db.exec("UPDATE deliveries SET delivered_at=NULL WHERE n=1 AND session='message'").is_ok(), tag); wa_same(db, tag + " 6")
+    debug_assert(db.exec("UPDATE sessions SET ws='W2' WHERE key='message'").is_ok(), tag); wa_same(db, tag + " 7")
+    debug_assert(db.exec("UPDATE sessions SET ws='', running=0 WHERE key='run'").is_ok(), tag); wa_same(db, tag + " 8")
+    debug_assert(db.exec("DELETE FROM letter_deliveries WHERE session='letter'").is_ok(), tag); wa_same(db, tag + " 9")
+    debug_assert(db.exec("INSERT OR REPLACE INTO deliveries (thread,n,session,delivered_at) VALUES (1,1,'message',2)").is_ok(), tag); wa_same(db, tag + " 10")
+
+    wa_add(db, "collision", Some("W1"), "collision")
+    debug_assert(db.exec("INSERT INTO deliveries (thread,n,session,delivered_at) VALUES (1,20,'collision',NULL),(1,21,'collision',2)").is_ok(), tag); wa_same(db, tag + " 11")
+    debug_assert(db.exec("UPDATE OR REPLACE deliveries SET n=20 WHERE n=21 AND session='collision'").is_ok(), tag); wa_same(db, tag + " 12")
+
+    // Replacements displacing another key through its token; rejected insert leaves old marker intact.
+    debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='run'").is_ok(), tag)
+    debug_assert(db.exec("INSERT OR IGNORE INTO sessions (key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES ('ignored','ember','thread','claude','cc','/w','run',1,1,'W1')").is_ok(), tag); wa_same(db, tag + " 13")
+    debug_assert(db.exec("INSERT OR REPLACE INTO sessions (key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES ('replacement','ember','thread','claude','cc','/w','run',1,1,'W2')").is_ok(), tag); wa_same(db, tag + " 14")
+    debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='replacement'").is_ok(), tag); wa_same(db, tag + " 15")
+    debug_assert(db.exec("INSERT OR REPLACE INTO sessions (key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES ('replacement','ember','thread','claude','cc','/w','run',1,1,'W2')").is_ok(), tag); wa_same(db, tag + " 16")
+    debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key IN ('replacement','idle')").is_ok(), tag)
+    debug_assert(db.exec("INSERT OR REPLACE INTO sessions (key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES ('idle','ember','thread','claude','cc','/w','run',1,1,'W1')").is_ok(), tag); wa_same(db, tag + " 17")
+    wa_add(db, "old-key", Some("W1"), "old-token")
+    wa_add(db, "other-key", Some("W2"), "other-token")
+    debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key IN ('old-key','other-key')").is_ok(), tag)
+    debug_assert(db.exec("UPDATE OR REPLACE sessions SET token='other-token' WHERE key='old-key'").is_ok(), tag); wa_same(db, tag + " 18")
+    wa_add(db, "target-key", Some("W2"), "target-key")
+    debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='target-key'").is_ok(), tag)
+    debug_assert(db.exec("UPDATE OR REPLACE sessions SET key='target-key' WHERE key='old-key'").is_ok(), tag); wa_same(db, tag + " 19")
+    debug_assert(db.exec("DELETE FROM sessions WHERE key='message'").is_ok(), tag); wa_same(db, tag + " 20")
+    debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='target-key'").is_ok(), tag); wa_same(db, tag + " 21")
+    debug_assert(db.exec("DELETE FROM sessions WHERE key='target-key'").is_ok(), tag); wa_same(db, tag + " 22")
+    db.close()
+  }
+}
+
+test "workspace-activity parity: writer conflict policy does not fail on already active session" {
+  let db = wa_open_mem()
+  wa_add(db, "busy", Some("W1"), "busy")
+  debug_assert(db.exec("INSERT INTO deliveries (thread,n,session) VALUES (1,1,'busy')").is_ok(), "delivery")
+  debug_assert(db.exec("UPDATE OR FAIL sessions SET running=1 WHERE key='busy'").is_ok(), "UPDATE OR FAIL")
+  debug_assert(db.exec("INSERT OR ABORT INTO letter_deliveries (thread,n,session) VALUES (1,2,'busy')").is_ok(), "INSERT OR ABORT")
+  debug_assert(db.exec("UPDATE OR FAIL deliveries SET delivered_at=1 WHERE session='busy' AND n=1").is_ok(), "UPDATE OR FAIL delivery")
+  wa_same(db, "conflict-policy")
+  db.close()
+}
+
+test "workspace-activity parity: older store installs O(1) and backfills in bounded steps while writes continue" {
+  let db = wa_open_mem()
+  wa_drop_activity(db)
+  for i in 0..<60 { wa_add(db, "old-" + i.to_string(), Some("W1"), "old-" + i.to_string()) }
+  for k in ["b", "d", "f", "h"] { wa_add(db, k, Some("W2"), k) }
+  debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='b'").is_ok(), "run b")
+  debug_assert(db.exec("INSERT INTO deliveries (thread,n,session) VALUES (1,1,'d'),(1,2,'f')").is_ok(), "deliv d,f")
+  debug_assert(db.exec("INSERT INTO letter_deliveries (thread,n,session) VALUES (1,3,'h')").is_ok(), "letter h")
+  debug_assert(station_store::install_workspace_activity(db).is_ok(), "install O(1)")
+  debug_assert(match station_store::workspace_activity_ready(db) { Ok(false) => true; _ => false }, "not ready yet")
+  debug_assert(wa_actual(db) == "", "install does not synchronously scan old rows")
+  debug_assert(match builders_legacy::activity_step(db, limit=2) { Ok(false) => true; _ => false }, "first step partial")
+  wa_add(db, "a", Some("W2"), "a")
+  debug_assert(db.exec("INSERT INTO deliveries (thread,n,session) VALUES (1,4,'a')").is_ok(), "write before cursor")
+  debug_assert(db.exec("DELETE FROM deliveries WHERE session='f'").is_ok(), "delete f")
+  debug_assert(db.exec("UPDATE sessions SET ws='W1' WHERE key='h'").is_ok(), "move h")
+  let mut steps = 1
+  while match station_store::workspace_activity_ready(db) { Ok(false) => true; _ => false } {
+    let _ = match builders_legacy::activity_step(db, limit=2) { Ok(d) => d; Err(_) => panic("activity_step failed") }
+    steps += 1
+    debug_assert(steps < 10, "bounded step count")
+  }
+  wa_same(db, "post-backfill")
+  debug_assert(match builders_legacy::activity_step(db, limit=2) { Ok(true) => true; _ => false }, "idempotent when done")
+  db.close()
+}
+
+test "workspace-activity parity: selected-workspace lookup uses primary key seek and visits only target workspace" {
+  let db = wa_open_mem()
+  wa_add(db, "target", Some("W2"), "target")
+  wa_add(db, "other-active", Some("W1"), "other-active")
+  debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key IN ('target','other-active')").is_ok(), "run")
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<400 {
+        let h = "history-" + i.to_string()
+        let p = "pending-" + i.to_string()
+        t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1,'W2')", [base_codec::json_str(h)])?
+        t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1,'W1')", [base_codec::json_str(p)])?
+        t.run("INSERT INTO deliveries(thread,n,session) VALUES(1,?1,?2)", [base_codec::json_int(i + 1), base_codec::json_str(p)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 800 rows",
+  )
+  let rows = match db.all(station_store::WORKSPACE_ACTIVITY_SQL, [base_codec::json_str("W2")]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  debug_assert(rows.length() == 1 && text_column(rows[0], "key") == "target", "only target returned")
+  let plan_rows = match db.all("EXPLAIN QUERY PLAN " + station_store::WORKSPACE_ACTIVITY_SQL, [base_codec::json_str("W2")]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let parts : Array[String] = []
+  for r in plan_rows { parts.push(text_column(r, "detail")) }
+  let plan = parts.join(" | ")
+  debug_assert(plan.contains("SEARCH a USING PRIMARY KEY (ws=?)"), "plan must seek a PK: " + plan)
+  debug_assert(plan.contains("SEARCH s USING"), "plan must seek s by key: " + plan)
+  db.close()
+}
+
+test "workspace-activity parity: ReadIndexBuilder resumes partial backfill after handover write lock and returning_sessions_in reads one snapshot" {
+  let dir = wa_test_dir("handover")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+  wa_drop_activity(db)
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<130 {
+        let k = "active-" + i.to_string()
+        t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,?2,'W2',1)", [base_codec::json_str(k), base_codec::json_int(i + 1)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 130 active",
+  )
+  debug_assert(read_indexes(db).is_ok(), "v13 read_indexes installs workspace_activity O(1)")
+  debug_assert(match builders_legacy::activity_step(db, limit=1) { Ok(false) => true; _ => false }, "partial step 1")
+
+  // Hold BEGIN IMMEDIATE on a second connection to simulate previous station during handover.
+  let holder = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let bg = ReadIndexBuilder::new(path, host_runtime::CancelToken::new())
+  set_active_read_index_builder(Some(bg))
+  bg.finish_work(ReadIndexWork::JobEnds)
+  enqueue_workspace_activity()
+  let bg_db = match sql_db::Db::attach(path, wait_ms=1) { Ok(d) => d; Err(e) => panic(e.message) }
+  match holder.tx_err(
+    fn(_t : sql_db::Db) -> Result[Unit, String] {
+      // While previous station holds write lock, background step sees SQLITE_BUSY and keeps work queued.
+      match bg.step_one(bg_db) {
+        Err(e) => debug_assert(is_step_busy(e), "activity step sees SQLITE_BUSY during handover")
+        Ok(_) => panic("expected SQLITE_BUSY under handover write lock")
+      }
+      debug_assert(match station_store::workspace_activity_ready(db) { Ok(false) => true; _ => false }, "incomplete during handover lock")
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  ) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let mut steps = 0
+  while steps < 64 {
+    match bg.step_one(bg_db) {
+      Ok(true) => steps += 1
+      Ok(false) => break
+      Err(_) => panic("unexpected bg step error")
+    }
+  }
+  bg.stop()
+  bg_db.close()
+  debug_assert(steps > 0 && steps < 64, "ReadIndexBuilder converged in bounded steps")
+  debug_assert(match station_store::workspace_activity_ready(db) { Ok(true) => true; _ => false }, "workspace_activity ready after handover")
+  let ret = match station_store::returning_sessions_in(db, "W2") { Ok(Some(rs)) => rs; _ => panic("returning_sessions_in") }
+  debug_assert(ret.length() == 130, "all 130 active sessions returned: " + ret.length().to_string())
+
+  // Snapshot isolation: a concurrent writer moving pending delivery during has_pending does not split the snapshot.
+  wa_add(db, "a-old", Some("W3"), "a-old")
+  wa_add(db, "z-new", Some("W3"), "z-new")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(7,'chat','c','t',1)").is_ok(), "thread")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(7,1,'message','person','a','body',1)").is_ok(), "entry")
+  debug_assert(db.exec("INSERT INTO deliveries(thread,n,session) VALUES(7,1,'a-old')").is_ok(), "delivery a-old")
+  let mut changed = false
+  let snap1 = match station_store::returning_sessions_in_with(db, "W3", fn(t : sql_db::Db, key : String) -> Result[Bool, sql_db::SqlError] {
+    if !changed {
+      changed = true
+      holder.tx(fn(wt : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        wt.exec("UPDATE deliveries SET delivered_at=1 WHERE session='a-old'; INSERT INTO deliveries(thread,n,session) VALUES(7,1,'z-new');")
+      })?
+    }
+    station_store::session_has_pending(t, key)
+  }) {
+    Ok(Some(rs)) => rs
+    _ => panic("snap1")
+  }
+  debug_assert(changed, "concurrent writer committed")
+  debug_assert(snap1.length() == 1 && text_column(snap1[0], "key") == "a-old", "snapshot 1 sees a-old")
+  let snap2 = match station_store::returning_sessions_in(db, "W3") { Ok(Some(rs)) => rs; _ => panic("snap2") }
+  debug_assert(snap2.length() == 1 && text_column(snap2[0], "key") == "z-new", "snapshot 2 sees z-new")
+
+  holder.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "workspace-activity parity: missing-table upgrade under write lock stays queued in ReadIndexBuilder and back_in_workspace_with triggers both running and pending sessions" {
+  let dir = wa_test_dir("rejoin")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+  // Simulate pre-upgrade DB: drop workspace_activity* completely, seed sessions in W2 (running + pending + archived) and W3.
+  wa_drop_activity(db)
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(11,'chat','c','t11',1)").is_ok(), "thread 11")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(11,1,'message','person','u','hi',1)").is_ok(), "entry 11")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES('s-run','ember','thread','claude','cc','/w','s-run',1,200,'W2',1)").is_ok(), "s-run")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES('s-pend','ember','thread','claude','cc','/w','s-pend',1,100,'W2',0)").is_ok(), "s-pend")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running,archived_at) VALUES('s-arch','ember','thread','claude','cc','/w','s-arch',1,300,'W2',1,1)").is_ok(), "s-arch")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES('s-other','ember','thread','claude','cc','/w','s-other',1,400,'W3',1)").is_ok(), "s-other")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(11,'s-pend','ember',1)").is_ok(), "thread_sessions for s-pend")
+  debug_assert(db.exec("INSERT INTO deliveries(thread,n,session) VALUES(11,1,'s-pend')").is_ok(), "pending delivery for s-pend")
+
+  let opened : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match opened { Ok(b) => b; Err(e) => panic(e) }
+  register_workspace_activity_sink(path, box)
+
+  let bg = ReadIndexBuilder::new(path, host_runtime::CancelToken::new())
+  set_active_read_index_builder(Some(bg))
+  bg.finish_work(ReadIndexWork::JobEnds)
+
+  // 1. Rejoin before workspace_activity is installed/ready: awaits backfill and enqueues WorkspaceActivity.
+  let awaiting : Map[String, Bool] = Map::new()
+  let recovered : Array[String] = []
+  let kicked : Array[String] = []
+  let online_all = fn(_ : String) -> Bool { true }
+  let ready_before = match back_in_workspace_with(db, "W2", awaiting, fn(_ : String) -> Bool { true }, online_all, fn(k : String) -> Unit { recovered.push(k) }, fn(k : String) -> Unit { kicked.push(k) }) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(!ready_before && awaiting.contains("W2"), "rejoin awaits workspace_activity")
+  match bg.next_work() {
+    WorkspaceActivity => ()
+    _ => panic("expected WorkspaceActivity enqueued")
+  }
+
+  // 2. While another writer holds BEGIN IMMEDIATE on the pre-upgrade DB (tables still absent!),
+  //    step_one MUST return SQLITE_BUSY and KEEP WorkspaceActivity queued (never drop it).
+  let holder = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let bg_db = match sql_db::Db::attach(path, wait_ms=1) { Ok(d) => d; Err(e) => panic(e.message) }
+  match holder.tx_err(
+    fn(_t : sql_db::Db) -> Result[Unit, String] {
+      match bg.step_one(bg_db) {
+        Err(e) => debug_assert(is_step_busy(e), "missing-table install under write lock returns SQLITE_BUSY")
+        Ok(_) => panic("must NOT drop WorkspaceActivity when table install hits write lock")
+      }
+      match bg.next_work() {
+        WorkspaceActivity => ()
+        _ => panic("WorkspaceActivity must remain queued after SQLITE_BUSY")
+      }
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  ) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+
+  // 3. Once lock releases, ReadIndexBuilder installs tables+triggers, backfills to complete=1, and emits WorkspaceActivityReady.
+  //    Even if the sessions mailbox is completely FULL when backfill finishes, undelivered_ready is retained and
+  //    delivered as soon as a slot opens!
+  let full_opened : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(1)
+  let full_box = match full_opened { Ok(b) => b; Err(e) => panic(e) }
+  debug_assert(full_box.try_send(Request::PublishOverview), "fill 1-slot mailbox")
+  let alias_path = dir + "/./stillfail.db"
+  register_workspace_activity_sink(alias_path, full_box)
+  let mut steps = 0
+  while steps < 64 {
+    match bg.step_one(bg_db) {
+      Ok(true) => steps += 1
+      Ok(false) => break
+      Err(_) => panic("unexpected bg step error after unlock")
+    }
+  }
+  debug_assert(steps > 0 && steps < 64, "converged after unlock")
+  debug_assert(match station_store::workspace_activity_ready(db) { Ok(true) => true; _ => false }, "workspace_activity_ready == true")
+  debug_assert(has_undelivered_workspace_activity_ready(path), "full mailbox must retain undelivered WorkspaceActivityReady")
+  debug_assert(has_undelivered_workspace_activity_ready(alias_path), "non-canonical alias path shares canonical sink key")
+  // Drain the occupying slot and flush -> WorkspaceActivityReady MUST arrive!
+  match full_box.receive() {
+    Some(Request::PublishOverview) => ()
+    _ => panic("expected dummy PublishOverview")
+  }
+  debug_assert(flush_workspace_activity_ready(path), "flush succeeds once slot frees")
+  debug_assert(!has_undelivered_workspace_activity_ready(path), "undelivered cleared after delivery")
+  match full_box.receive() {
+    Some(Request::WorkspaceActivityReady) => ()
+    _ => panic("expected Request::WorkspaceActivityReady after slot freed")
+  }
+  // Same non-drop guarantee for WorkspaceBack producer when mailbox is full:
+  debug_assert(full_box.try_send(Request::PublishOverview), "fill 1-slot mailbox for WorkspaceBack")
+  let rem1 = flush_pending_workspace_back(["W2"], Some(full_box))
+  debug_assert(rem1 == ["W2"], "WorkspaceBack stays pending when mailbox full")
+  let _ = full_box.receive()
+  let rem2 = flush_pending_workspace_back(rem1, Some(full_box))
+  debug_assert(rem2.length() == 0, "WorkspaceBack delivered once slot frees")
+  match full_box.receive() {
+    Some(Request::WorkspaceBack(w_got)) if w_got == "W2" => ()
+    _ => panic("expected Request::WorkspaceBack(W2)")
+  }
+  let _ = box
+
+  // 4. Rejoin checks latest-thread connect online status, settles open old turn via endCutOff,
+  //    and triggers BOTH online s-run (recover) and s-pend (kick) while skipping offline-connect session!
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(12,'slack','C1','t12',1)").is_ok(), "thread 12")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES('s-offline','slack-off','thread','claude','cc','/w','s-offline',1,250,'W2',1)").is_ok(), "s-offline")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(12,'s-offline','slack-off',1)").is_ok(), "ts s-offline")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-open','s-run',11,'user',100)").is_ok(), "open turn for s-run")
+
+  let ready_after = match back_in_workspace_with(
+    db,
+    "W2",
+    awaiting,
+    fn(_ : String) -> Bool { true },
+    fn(via : String) -> Bool { via == "ember" || via == "chat" },
+    fn(k : String) -> Unit { recovered.push(k) },
+    fn(k : String) -> Unit { kicked.push(k) },
+  ) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(ready_after && !awaiting.contains("W2"), "rejoin completed and cleared awaiting")
+  debug_assert(recovered == ["s-run"], "recovered online running session only (skipped s-offline): " + recovered.join(","))
+  debug_assert(kicked == ["s-pend"], "kicked pending session: " + kicked.join(","))
+
+  // Settle open turn via settle_cut_off_open_turn_in_db (endCutOff semantics before resume_turn).
+  match settle_cut_off_open_turn_in_db(db, "s-run", 5000L) {
+    Ok(Some(tid)) => debug_assert(tid == "t-open", "settled t-open: " + tid)
+    _ => panic("expected t-open settled")
+  }
+  let settled_row = match db.first("SELECT ended_at, outcome, detail FROM turns WHERE id='t-open'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing t-open")
+  }
+  debug_assert(text_column(settled_row, "outcome") == "aborted" && text_column(settled_row, "detail") == "other: cut off by restart", "old turn settled as cut off")
+  debug_assert(match db.first("SELECT running FROM sessions WHERE key='s-run'", []) { Ok(Some(r)) => match sql_db::row_val(r, "running") { Num(n, _) => n.to_int() == 0; _ => false }; _ => false }, "s-run running cleared by endCutOff")
+
+  // 5. SQL ORDER BY s.last_active_at DESC ordering check.
+  let ordered = match station_store::returning_sessions_in(db, "W2") { Ok(Some(rs)) => rs; _ => panic("returning_sessions_in") }
+  debug_assert(ordered.length() == 3 && text_column(ordered[0], "key") == "s-arch" && text_column(ordered[1], "key") == "s-offline" && text_column(ordered[2], "key") == "s-pend", "ordered by last_active_at DESC")
+
+  unregister_workspace_activity_sink(path)
+  bg.stop()
+  bg_db.close()
+  holder.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "workspace-activity parity: e2e rejoin detects pre-MCP-ready join, picks latest-delivery thread, recognizes remote connects in ws, settles DB open turn, and avoids rig spin" {
+  let dir = wa_test_dir("rejoin-e2e")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+
+  // 1. Pre-MCP-ready workspace join in step_rig_watch:
+  //    cloud.json starts without W2, then gains W2 before first checked_initial pass -> NoChange MUST report cloud_changed=true!
+  let cloud_before = "{\"station\":\"st1\",\"workspace\":\"home\",\"joined\":[]}"
+  let cloud_after = "{\"station\":\"st1\",\"workspace\":\"home\",\"joined\":[{\"workspace\":\"W2\"}]}"
+  let rig_watch = RigWatchState::{
+    checked_initial: false,
+    last_cloud: cloud_before,
+    pending_rig_due: false,
+    retry_at: 0L,
+    backoff_ms: 500L,
+  }
+  let last_joined = joined_workspaces_in_json(rig_watch.last_cloud)
+  debug_assert(last_joined.length() == 0, "initially no joined workspaces")
+  let (should_yield, cloud_changed) = step_rig_watch(
+    rig_watch,
+    1000L,
+    true,
+    cloud_after,
+    fn() -> Bool { false },
+    fn(_snap : String) -> RigApplyOutcome { RigApplyOutcome::NoChange },
+    fn() -> String { cloud_after },
+  )
+  debug_assert(!should_yield && cloud_changed, "initial NoChange must not swallow pre-MCP-ready cloud change")
+  let now_joined = joined_workspaces_in_json(rig_watch.last_cloud)
+  debug_assert(now_joined == ["W2"], "derived W2 from same snapshot: " + now_joined.join(","))
+
+  // 2. Register remote connects: sl-1@origin1 belongs to W2 (online for W2), sl-other@origin1 belongs to W9 (offline for W2).
+  let desc_w2 = base_codec::json_obj([("kind", base_codec::json_str("slack")), ("workspace", base_codec::json_str("W2"))])
+  let desc_w9 = base_codec::json_obj([("kind", base_codec::json_str("slack")), ("workspace", base_codec::json_str("W9"))])
+  debug_assert(remote_connect_learn(dir, "sl-1@origin1", "origin1", desc_w2).is_ok(), "learn sl-1@origin1")
+  debug_assert(remote_connect_learn(dir, "sl-other@origin1", "origin1", desc_w9).is_ok(), "learn sl-other@origin1")
+
+  // 3. Seed threads, deliveries, sessions, and open turns in W2:
+  //    - s-deliv: joined online ember thread 21 (joined_at=1, HAS delivery) THEN joined offline slack-off thread 22 (joined_at=10, NO delivery).
+  //      Delivery-ordered latest thread MUST pick ember -> recovered!
+  //    - s-remote-ok: uses registered remote connect sl-1@origin1 in W2 with open turn t-rem -> recovered & settled!
+  //    - s-remote-wrong-ws: uses sl-other@origin1 (registered in W9, not W2) -> skipped!
+  //    - s-offline-only: joined offline slack-off thread 22 with no online delivery -> skipped!
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(21,'chat','c','t21',1),(22,'slack','C2','t22',2),(23,'slack','C3','t23',3)").is_ok(), "seed threads")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(21,1,'message','person','u','hi',1)").is_ok(), "seed entry")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES('s-deliv','ember','thread','claude','cc','/w','s-deliv',1,300,'W2',1)").is_ok(), "s-deliv")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(21,'s-deliv','ember',1),(22,'s-deliv','slack-off',10)").is_ok(), "ts s-deliv")
+  debug_assert(db.exec("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(21,1,'s-deliv',1)").is_ok(), "delivery on earlier ember thread")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-deliv','s-deliv',21,'user',100)").is_ok(), "open turn t-deliv")
+
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES('s-remote-ok','sl-1@origin1','thread','claude','cc','/w','s-remote-ok',1,200,'W2',1)").is_ok(), "s-remote-ok")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(23,'s-remote-ok','sl-1@origin1',5)").is_ok(), "ts s-remote-ok")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-rem','s-remote-ok',23,'user',100)").is_ok(), "open turn t-rem")
+
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES('s-remote-wrong-ws','sl-other@origin1','thread','claude','cc','/w','s-remote-wrong-ws',1,150,'W2',1)").is_ok(), "s-remote-wrong-ws")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES('s-offline-only','slack-off','thread','claude','cc','/w','s-offline-only',1,100,'W2',1)").is_ok(), "s-offline-only")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(22,'s-offline-only','slack-off',10)").is_ok(), "ts s-offline-only")
+
+  let awaiting : Map[String, Bool] = Map::new()
+  let recovered : Array[String] = []
+  let kicked : Array[String] = []
+  let checker = rejoin_connect_online_checker(dir, "W2", None)
+  let ok = match back_in_workspace_with(db, "W2", awaiting, fn(_ : String) -> Bool { true }, checker, fn(k : String) -> Unit { recovered.push(k) }, fn(k : String) -> Unit { kicked.push(k) }) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(ok, "rejoin completed")
+  debug_assert(recovered == ["s-deliv", "s-remote-ok"], "must recover s-deliv and s-remote-ok only: " + recovered.join(","))
+  debug_assert(kicked.length() == 0, "no pending-only sessions")
+
+  // Verify DB open-turn settlement on both recovered sessions.
+  for pair in [("s-deliv", "t-deliv"), ("s-remote-ok", "t-rem")] {
+    let (sk, tk) = pair
+    debug_assert(settle_cut_off_open_turn_in_db(db, sk, 9000L) == Ok(Some(tk)), "settled " + tk)
+    match db.first("SELECT outcome, ended_at FROM turns WHERE id=?1", [base_codec::json_str(tk)]) {
+      Ok(Some(r)) => debug_assert(text_column(r, "outcome") == "aborted", "aborted " + tk)
+      _ => panic("missing " + tk)
+    }
+  }
+  // Unrecovered offline sessions remain untouched (running=1).
+  debug_assert(match db.first("SELECT running FROM sessions WHERE key='s-remote-wrong-ws'", []) { Ok(Some(r)) => match sql_db::row_val(r, "running") { Num(n, _) => n.to_int() == 1; _ => false }; _ => false }, "s-remote-wrong-ws untouched")
+
+  // 4. Rig anti-spin: with no registered sessions sink, notify_workspace_activity_ready records undelivered=true
+  //    but should_retry_workspace_activity_ready returns false (no 25ms busy spin in rig mode).
+  unregister_workspace_activity_sink(path)
+  notify_workspace_activity_ready(path)
+  debug_assert(has_undelivered_workspace_activity_ready(path), "undelivered recorded")
+  debug_assert(!should_retry_workspace_activity_ready(path), "no 25ms spin retry when no sessions sink is registered")
+  unregister_workspace_activity_sink(path)
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "workspace-activity parity: closing unfinished ReadIndexBuilder settles registered waiter immediately" {
+  let dir = wa_test_dir("close-unfinished")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+  debug_assert(db.exec("UPDATE workspace_activity_meta SET complete=0, cursor=NULL WHERE id=1").is_ok(), "mark incomplete")
+
+  // Start builder with handover gate closed (previous station still active).
+  let bg = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  let ch = bg.register_waiter(KEY_WORKSPACE_ACTIVITY, host_runtime::CancelToken::new())
+  match bg.next_work() {
+    NoneWork => ()
+    _ => panic("handover_open=false must hold work before release")
+  }
+  // Closing unfinished builder settles the waiter immediately with Err("station stopping").
+  bg.stop()
+  match ch.recv_timeout(100L) {
+    Ok(Some(Err(msg))) => debug_assert(msg == "station stopping", "expected station stopping, got: " + msg)
+    _ => panic("closing unfinished builder must settle waiter immediately")
+  }
+  debug_assert(match station_store::workspace_activity_ready(db) { Ok(false) => true; _ => false }, "remains incomplete after close")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "workspace-activity parity: ReadIndexBuilder prepares old recovery waits and awake deadlines after handover without holding activity readiness" {
+  let dir = wa_test_dir("recover-awake")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+  match station_store::install_recover_waits(db) { Ok(_) => (); Err(e) => panic(e.message) }
+
+  wa_add(db, "waiting", Some("W"), "waiting")
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds) VALUES('t','waiting','user',0,1,'completed','waiting',600)").is_ok(),
+    "insert waiting turn",
+  )
+  debug_assert(
+    db.exec("DELETE FROM session_recover_waits; UPDATE session_recover_wait_meta SET cursor=NULL, complete=0 WHERE id=1").is_ok(),
+    "reset recover wait meta",
+  )
+
+  // Phase 1 (TS L174): recover_waits incomplete behind handover; activity lookup remains ready!
+  debug_assert(match station_store::workspace_activity_ready(db) { Ok(true) => true; _ => false }, "activity remains ready")
+  debug_assert(match station_store::awake_wait(db, 100000L, 60000L) { Ok(None) => true; _ => false }, "awake_wait returns None while recover_waits incomplete")
+
+  let bg = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  bg.finish_work(ReadIndexWork::JobEnds)
+  bg.enqueue_keys([KEY_AWAKE_WAITS])
+  match bg.next_work() {
+    NoneWork => ()
+    _ => panic("old waits must not run before handover release")
+  }
+  debug_assert(match db.first("SELECT complete FROM session_recover_wait_meta WHERE id=1", []) { Ok(Some(r)) => match sql_db::row_val(r, "complete") { Num(n, _) => n.to_int() == 0; _ => false }; _ => false }, "recover waits not ready before handover")
+
+  // Release handover -> builder drains recover_waits to complete=1.
+  bg.release_handover()
+  let bg_db = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mut steps = 0
+  while steps < 64 {
+    match bg.step_one(bg_db) {
+      Ok(true) => steps += 1
+      Ok(false) => break
+      Err(_) => panic("unexpected recover_waits step error")
+    }
+  }
+  debug_assert(steps > 0 && steps < 64, "recover waits converged")
+  debug_assert(match db.first("SELECT complete FROM session_recover_wait_meta WHERE id=1", []) { Ok(Some(r)) => match sql_db::row_val(r, "complete") { Num(n, _) => n.to_int() == 1; _ => false }; _ => false }, "recover waits complete")
+  let rec_rows = match db.all("SELECT session FROM session_recover_waits ORDER BY session", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(rec_rows.length() == 1 && text_column(rec_rows[0], "session") == "waiting", "waiting session indexed in session_recover_waits")
+
+  // Phase 2 (TS L204): recover_waits complete, awake_deadlines incomplete behind handover;
+  // original awake_wait comparison works BEFORE preparation, and indexed comparison works AFTER.
+  debug_assert(
+    db.exec("UPDATE session_recover_waits SET awake_deadline=NULL; UPDATE session_awake_wait_meta SET cursor=NULL, complete=0 WHERE id=1").is_ok(),
+    "reset awake wait meta",
+  )
+  debug_assert(match station_store::workspace_activity_ready(db) { Ok(true) => true; _ => false }, "activity still ready")
+  debug_assert(match station_store::awake_wait(db, 100000L, 60000L) { Ok(Some(true)) => true; _ => false }, "original awake_wait comparison works before preparation")
+  debug_assert(match db.first("SELECT complete FROM session_awake_wait_meta WHERE id=1", []) { Ok(Some(r)) => match sql_db::row_val(r, "complete") { Num(n, _) => n.to_int() == 0; _ => false }; _ => false }, "awake waits not ready before handover")
+
+  let bg2 = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  bg2.finish_work(ReadIndexWork::JobEnds)
+  bg2.enqueue_keys([KEY_AWAKE_WAITS])
+  match bg2.next_work() {
+    NoneWork => ()
+    _ => panic("awake waits held before handover release")
+  }
+  bg2.release_handover()
+  let mut steps2 = 0
+  while steps2 < 64 {
+    match bg2.step_one(bg_db) {
+      Ok(true) => steps2 += 1
+      Ok(false) => break
+      Err(_) => panic("unexpected awake_waits step error")
+    }
+  }
+  debug_assert(steps2 > 0 && steps2 < 64, "awake waits converged")
+  debug_assert(match db.first("SELECT complete FROM session_awake_wait_meta WHERE id=1", []) { Ok(Some(r)) => match sql_db::row_val(r, "complete") { Num(n, _) => n.to_int() == 1; _ => false }; _ => false }, "awake waits complete")
+  debug_assert(match station_store::awake_wait(db, 100000L, 60000L) { Ok(Some(true)) => true; _ => false }, "indexed awake_wait still true after preparation")
+
+  bg2.stop()
+  bg.stop()
+  bg_db.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "workspace-activity parity: interrupted worker retries after busy failure and selected-workspace query vm_steps stays bounded" {
+  let dir = wa_test_dir("retry-vm")
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+
+  wa_add(db, "active", Some("W2"), "active")
+  debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='active'").is_ok(), "run active")
+  debug_assert(db.exec("DELETE FROM workspace_activity; UPDATE workspace_activity_meta SET cursor=NULL, complete=0 WHERE id=1").is_ok(), "reset meta")
+
+  let bg = ReadIndexBuilder::new(path, host_runtime::CancelToken::new())
+  bg.finish_work(ReadIndexWork::JobEnds)
+  bg.enqueue_keys([KEY_WORKSPACE_ACTIVITY])
+  let holder = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let bg_db = match sql_db::Db::attach(path, wait_ms=1) { Ok(d) => d; Err(e) => panic(e.message) }
+  // First worker attempt fails with SQLITE_BUSY -> work stays queued for retry.
+  match holder.tx_err(
+    fn(_t : sql_db::Db) -> Result[Unit, String] {
+      match bg.step_one(bg_db) {
+        Err(e) => debug_assert(is_step_busy(e), "busy on first attempt")
+        Ok(_) => panic("expected busy")
+      }
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  ) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  // Retry finishes saved work.
+  let mut steps = 0
+  while steps < 32 {
+    match bg.step_one(bg_db) {
+      Ok(true) => steps += 1
+      Ok(false) => break
+      Err(_) => panic("retry failed")
+    }
+  }
+  debug_assert(steps > 0, "retry executed")
+  let ret = match station_store::returning_sessions_in(db, "W2") { Ok(Some(rs)) => rs; _ => panic("returning_sessions_in") }
+  debug_assert(ret.length() == 1 && text_column(ret[0], "key") == "active", "active returned after retry")
+
+  // Seed 400 other-workspace rows and verify real non-zero vm_steps bound on WORKSPACE_ACTIVITY_SQL.
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<400 {
+        let k = "other-" + i.to_string()
+        t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running) VALUES(?1,'ember','thread','claude','cc','/w',?1,1,1,'W1',1)", [base_codec::json_str(k)])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed 400 W1 active rows",
+  )
+  let mut indexed_vm = 0
+  db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { indexed_vm += vm }))
+  let got_w2 = match db.all(station_store::WORKSPACE_ACTIVITY_SQL, [base_codec::json_str("W2")]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  db.set_query_observer(None)
+  debug_assert(got_w2.length() == 1 && indexed_vm > 0 && indexed_vm < 200, "indexed lookup vm_steps bounded: " + indexed_vm.to_string())
+
+  let mut scan_vm = 0
+  db.set_query_observer(Some(fn(_s : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit { scan_vm += vm }))
+  let _ = db.all("SELECT key FROM sessions WHERE ws='W2' AND running=1 AND title IS NULL", [])
+  db.set_query_observer(None)
+  debug_assert(scan_vm > indexed_vm * 5, "full scan counterexample must cost much more than PK seek: scan=" + scan_vm.to_string() + " indexed=" + indexed_vm.to_string())
+
+  bg.stop()
+  bg_db.close()
+  holder.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

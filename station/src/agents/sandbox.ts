@@ -164,8 +164,44 @@ function sandboxRefusal(s: any): string | null {
   return null;
 }
 
+/// The compute units a pool's accounts have left together, of their allowances as last read: no account named, how many
+/// of them were read, and when the one read longest ago was.
+export type ColabUnits = { balance: string; accountsRead: number; checkedAt: number };
+
+/// Hundredths of a compute unit in a kept balance (accounts/colab.ts: "12.34 CU"), one below none as none; null: no such
+/// balance.
+function colabCents(balance: unknown): number | null {
+  const said = typeof balance === "string" ? /^(-?)(\d{1,12})\.(\d{2}) CU$/.exec(balance) : null;
+  return said === null ? null : said[1] === "-" ? 0 : Number(said[2]! + said[3]!);
+}
+
+const aTime = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+
+/// `quotas`: the pool's accounts' allowances as kept (`Accounts.health`); nothing is asked of Google here. Undefined: none
+/// read.
+export function colabUnitsOf(quotas: readonly unknown[]): ColabUnits | undefined {
+  let cents = 0;
+  let accountsRead = 0;
+  let checkedAt = Infinity;
+  for (const q of quotas as any[]) {
+    const left = q?.state === "ok" && aTime(q.checkedAt) ? colabCents(q.credits?.balance) : null;
+    if (left === null) continue;
+    cents += left;
+    accountsRead++;
+    checkedAt = Math.min(checkedAt, q.checkedAt);
+  }
+  return accountsRead === 0 ? undefined : { balance: `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")} CU`, accountsRead, checkedAt };
+}
+
+/// What another station says its pool has left, as far as it is what `colabUnitsOf` says.
+export function colabUnitsSaid(said: any): ColabUnits | undefined {
+  return colabCents(said?.balance) !== null && aTime(said.accountsRead) && aTime(said.checkedAt)
+    ? { balance: said.balance, accountsRead: said.accountsRead, checkedAt: said.checkedAt }
+    : undefined;
+}
+
 /// What `describe` says of a sandbox in station_list.
-export function sandboxDescribed(d: Sandbox, opts?: { accounts?: number; host?: string }): Json {
+export function sandboxDescribed(d: Sandbox, opts?: { accounts?: number; host?: string; units?: ColabUnits }): Json {
   if (isColab(d)) {
     const accounts = opts?.accounts ?? 0;
     const host = opts?.host;
@@ -175,6 +211,7 @@ export function sandboxDescribed(d: Sandbox, opts?: { accounts?: number; host?: 
       sandboxKind: "colab",
       gpu: d.gpu,
       accounts,
+      ...(opts?.units !== undefined ? { computeUnits: opts.units } : {}),
       ...(host !== undefined ? { host } : {}),
       tasks: true,
       files: true,

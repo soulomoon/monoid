@@ -1,6 +1,7 @@
 import "host_runtime"
 import "net"
 import "base_codec"
+import "nodepath"
 import "station_drivers"
 import "station_sys"
 
@@ -12,24 +13,30 @@ struct AgyState {
   root : String
   leaf : String
   fd : Int
+  mut last_proxy_seq : Int64
+  mut proxy_rearms : Int
 }
 
-fn install_agy_hook(w : World, assets : String, home : String) -> Result[Unit,String] {
-  let dir = station_drivers::agy_gemini_dir(home,"/")+"/config"
+fn install_agy_hook_with(assets : String, home : String, node_exec : String, os_name : String) -> Result[Unit,String] {
+  let fs_sep = if station_sys::os_name() == "win32" { "\\" } else { "/" }
+  let cmd_sep = if os_name == "win32" || os_name == "windows" { "\\" } else { "/" }
+  let dir = nodepath::join(fs_sep, [station_drivers::agy_gemini_dir(home, fs_sep), "config"])
+  let path = nodepath::join(fs_sep, [dir, "hooks.json"])
+  let existing_raw : Option[String] = match station_sys::read_file_strict(path) {
+    Ok(bytes) => Some(bytes.to_string())
+    Err(_) => None
+  }
+  let repo_hook = nodepath::join(cmd_sep, [assets, "repo-rules-hook.mjs"])
+  let stop_hook = nodepath::join(cmd_sep, [assets, "agy-stop-hook.mjs"])
+  let node = station_drivers::hook_node(repo_hook, fn(p : String) -> Bool { station_sys::stat_raw(p).is_some() }, node_exec, cmd_sep)
+  let merged = station_drivers::merge_agy_hooks_json(existing_raw, node, repo_hook, stop_hook, os_name)
+  let text = base_codec::json_stringify(merged) + "\n"
+  match existing_raw {
+    Some(raw) if raw == text => return Ok(())
+    _ => ()
+  }
   if !station_sys::mkdir_p(dir) { return Err("cannot create Agy config directory") }
-  let path = dir+"/hooks.json"
-  let config : Array[(String,base_codec::Json)] = if fs_exists(w,path) {
-    match disk_json(w,path)? { Obj(fields) => fields; _ => return Err("invalid Agy hooks") }
-  } else { [] }
-  let managed : Array[(String,base_codec::Json)] = match prop(base_codec::json_obj(config),"stillfail") { Obj(fields) => fields; _ => [] }
-  let hook = assets+"/agy-stop-hook.mjs"
-  let node = station_drivers::hook_node(hook,fn(path : String) -> Bool { fs_exists(w,path) },"node","/")
-  let command = station_drivers::agy_hook_command(node,hook,"linux")
-  let stop = base_codec::json_arr([base_codec::json_obj([("type",base_codec::json_str("command")),("command",base_codec::json_str(command)),("timeout",base_codec::json_int(10))])])
-  if base_codec::json_stringify(prop(base_codec::json_obj(managed),"Stop")) == base_codec::json_stringify(stop) { return Ok(()) }
-  base_codec::json_obj_set(managed,"Stop",stop)
-  base_codec::json_obj_set(config,"stillfail",base_codec::json_obj(managed))
-  if !station_sys::write_file_atomic(path,(base_codec::json_stringify(base_codec::json_obj(config))+"\n").to_bytes()) { return Err("cannot store Agy Stop hook") }
+  if !station_sys::write_file_atomic(path, text.to_bytes()) { return Err("cannot store Agy hooks") }
   Ok(())
 }
 
@@ -37,7 +44,7 @@ extern "C" fn host_agent_exit_handle(pid : Int) -> Int
 
 // No Antigravity CLI background state to follow: another runtime's turn, or one given no state directory.
 fn AgyState::unwatched() -> AgyState {
-  AgyState::{tracker:station_drivers::AgyStateTracker::new("",None),root:"",leaf:"",fd:-1}
+  AgyState::{tracker:station_drivers::AgyStateTracker::new("",None),root:"",leaf:"",fd:-1,last_proxy_seq:0L,proxy_rearms:0}
 }
 
 // The background state an Antigravity CLI turn of session `key` follows, in the directory its launch names under
@@ -58,7 +65,57 @@ fn agy_state_in(dir : Option[String], data : String, key : String) -> Result[Agy
   if !station_drivers::is_valid_agy_session_id(leaf) || !station_sys::mkdir_p(path) { return Err("cannot create Agy state directory") }
   let fd = host_agy_watch(path.as_cstr())
   if fd<0 { return Err("cannot watch Agy state") }
-  Ok(AgyState::{tracker:tracker,root:root,leaf:leaf,fd:fd})
+  Ok(AgyState::{tracker:tracker,root:root,leaf:leaf,fd:fd,last_proxy_seq:0L,proxy_rearms:0})
+}
+
+let AGY_PROXY_MAX_REARMS : Int = 4
+
+fn agy_read_proxy_signal(root : String, leaf : String) -> Option[(Int64, String, Int)] {
+  if root == "" || leaf == "" { return None }
+  let bytes = match station_sys::read_file_under_nofollow_capped(root, leaf + "/_proxy_reset.json", 4096L) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let parsed = match base_codec::json_parse(bytes.to_string()) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let seq = match base_codec::json_get(parsed, "seq") {
+    Some(Num(n, _)) if n > 0.0 && n == n.to_int64().to_double() => n.to_int64()
+    _ => return None
+  }
+  let level = match base_codec::json_get(parsed, "level") {
+    Some(Num(n, _)) if n == 1.0 || n == 2.0 => n.to_int()
+    _ => return None
+  }
+  let event = match base_codec::json_get(parsed, "event") {
+    Some(Str(s)) if s == "reset" || s == "retry" => s
+    _ => return None
+  }
+  Some((seq, event, level))
+}
+
+fn AgyState::seed_proxy_reset(self : AgyState) -> Unit {
+  match agy_read_proxy_signal(self.root, self.leaf) {
+    Some((seq, _, _)) if seq > self.last_proxy_seq => self.last_proxy_seq = seq
+    _ => ()
+  }
+}
+
+fn AgyState::check_proxy_reset(self : AgyState) -> Bool {
+  match agy_read_proxy_signal(self.root, self.leaf) {
+    Some((seq, _, _)) if seq > self.last_proxy_seq => {
+      self.last_proxy_seq = seq
+      if self.proxy_rearms >= AGY_PROXY_MAX_REARMS { return false }
+      self.proxy_rearms = self.proxy_rearms + 1
+      true
+    }
+    _ => false
+  }
+}
+
+fn AgyState::reset_proxy_rearms(self : AgyState) -> Unit {
+  self.proxy_rearms = 0
 }
 
 fn AgyState::sync(self : AgyState, now : Int64) -> Unit {
@@ -75,6 +132,26 @@ fn AgyState::sync(self : AgyState, now : Int64) -> Unit {
 // No longer followed here, its process left running (warm_agents.pion): its directory kept for whoever takes it up.
 fn AgyState::unwatch(self : AgyState, w : World) -> Unit {
   if self.fd >= 0 { tcp_close(w,self.fd) }
+}
+
+// Removes an Antigravity CLI state directory and its files under `<data>/run/agy-state/<runner_id>/<uuid>`,
+// called both on `AgyState::close` and after `child_wait` when retrying a failed startup (on Windows an open
+// `--log-file` handle can prevent unlink until the child process exits).
+fn remove_agy_state_dir(data : String, key : String, dir : Option[String]) -> Unit {
+  let path = match dir { Some(d) if d != "" => d; _ => return }
+  let sep = if station_sys::os_name() == "win32" { "\\" } else { "/" }
+  let root = data + sep + "run" + sep + "agy-state" + sep + station_drivers::runner_id(station_drivers::RuntimeKind::Agy, key)
+  let prefix = root + sep
+  if !path.starts_with(prefix) { return }
+  let leaf = path.slice(prefix.length(), path.length())
+  if !station_drivers::is_valid_agy_session_id(leaf) { return }
+  match station_sys::read_dir(path) {
+    Some(files) => {
+      for name in files { let _ = station_sys::unlink_under_nofollow(root, leaf + "/" + name) }
+    }
+    None => ()
+  }
+  let _ = station_sys::rmdir_under_nofollow(root, leaf)
 }
 
 fn AgyState::close(self : AgyState, w : World) -> Unit {

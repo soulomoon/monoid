@@ -1,0 +1,96 @@
+import "base_codec"
+import "builders_core"
+import "sql_db"
+import "station_store"
+
+fn signin_queue_fixture() -> sql_db::Db {
+  let db = co_open_mem()
+  co_ok(db.exec(
+    "CREATE TABLE entries(thread INTEGER,n INTEGER,ts TEXT,kind TEXT,author_kind TEXT,author TEXT,text TEXT,card TEXT,at INTEGER,target INTEGER,PRIMARY KEY(thread,n));" +
+    "CREATE TABLE closed_cards(thread INTEGER,n INTEGER,viewer TEXT,at INTEGER,PRIMARY KEY(thread,n,viewer));" +
+    "CREATE TABLE signin_asks(id TEXT PRIMARY KEY,session TEXT,owner TEXT,status TEXT,body TEXT);" +
+    "CREATE INDEX signin_asks_by_session ON signin_asks(session,status);" +
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,10,'first','message','agent','agent','sign in','{\"signin\":{\"id\":\"ask\"}}',50);" +
+    "INSERT INTO signin_asks VALUES('ask','agent','lin@example.test','pending','{\"id\":\"ask\",\"session\":\"agent\",\"thread\":1,\"cardTs\":\"first\",\"status\":\"pending\"}');",
+  ),"create sign-in and its card")
+  db
+}
+
+test "site sign-in denial closes immediately and its queued edit replays once" {
+  let db = signin_queue_fixture()
+  let row = signin_by_id(db,"ask").unwrap_or(base_codec::json_null())
+  co_ok(signin_record_state(db,100L,row,"denied",close=true),"queue denial")
+  debug_assert(field(signin_by_id(db,"ask").unwrap_or(base_codec::json_null()),"status") == "denied","request is denied before replay")
+  debug_assert(co_scalar_str(db,"SELECT CAST(COUNT(*) AS TEXT) AS n FROM closed_cards WHERE thread=1 AND n=10","n") == "1","card closed in the same transaction")
+  debug_assert(co_scalar_str(db,"SELECT CAST(COUNT(*) AS TEXT) AS n FROM entries WHERE kind='edit'","n") == "0","edit is queued")
+  debug_assert(co_ok(next_signin_card(db,101L,None),"replay denial"),"replay found the durable outcome")
+  debug_assert(co_scalar_str(db,"SELECT json_extract(card,'$.signin.outcome.status') AS status FROM entries WHERE kind='edit'","status") == "denied","replayed the denial")
+  debug_assert(!co_ok(next_signin_card(db,102L,None),"read queue again"),"no duplicate edit")
+  db.close()
+}
+
+test "site sign-in rolls back the changed request and closed card if the outbox insert fails" {
+  let db = signin_queue_fixture()
+  co_ok(station_store::install_card_outbox(db),"install outcome queue")
+  co_ok(db.exec("CREATE TRIGGER fail_signin_outcome BEFORE INSERT ON card_outbox BEGIN SELECT RAISE(ABORT,'queue failed'); END;"),"force a failure")
+  let row = signin_by_id(db,"ask").unwrap_or(base_codec::json_null())
+  debug_assert(signin_record_state(db,100L,row,"denied",close=true).is_err(),"deny reports failed queue")
+  debug_assert(co_scalar_str(db,"SELECT status FROM signin_asks WHERE id='ask'","status") == "pending","request was rolled back")
+  debug_assert(co_scalar_str(db,"SELECT CAST(COUNT(*) AS TEXT) AS n FROM closed_cards","n") == "0","card remains open")
+  debug_assert(co_ok(station_store::card_outcome_heads(db,"0"),"read the outbox").is_empty(),"no orphan head")
+  db.close()
+}
+
+test "a legacy browser save decision survives a rejected card edit and replays after the index advances" {
+  let db = signin_queue_fixture()
+  co_ok(db.exec("UPDATE signin_asks SET status='done',body=json_set(body,'$.status','done','$.save','vault-save') WHERE id='ask';"),"a sign-in predates the lookup")
+  co_ok(install_site_signin_save_index(db),"install bounded legacy lookup without scanning rows")
+  debug_assert(co_ok(signin_save_lookup(db,"agent","vault-save"),"lookup before build").is_none(),"legacy row is not scanned at install")
+  co_ok(db.exec("INSERT INTO signin_save_pending VALUES('agent','vault-save','granted');"),"decision waits persistently")
+  debug_assert(co_ok(builders_core::signin_save_step(db,"agent"),"advance the builder"),"small batch completes the old session")
+  co_ok(station_store::install_card_outbox(db),"install outcome queue")
+  co_ok(db.exec("CREATE TRIGGER fail_signin_outcome BEFORE INSERT ON card_outbox BEGIN SELECT RAISE(ABORT,'queue failed'); END;"),"force a failure")
+  let args = [base_codec::json_str("agent"),base_codec::json_str("vault-save"),base_codec::json_str("granted")]
+  let row = co_ok(signin_save_lookup(db,"agent","vault-save"),"lookup the rebuilt save")
+  debug_assert(apply_pending_signin_save(db,120L,args,row).is_err(),"queue failure leaves the decision pending")
+  debug_assert(co_scalar_str(db,"SELECT status FROM signin_save_pending","status") == "granted","the decision survives")
+  co_ok(db.exec("DROP TRIGGER fail_signin_outcome"),"remove the failed store condition")
+  co_ok(apply_pending_signin_save(db,121L,args,row),"replay the saved decision")
+  debug_assert(co_scalar_str(db,"SELECT CAST(COUNT(*) AS TEXT) AS n FROM signin_save_pending","n") == "0","consume the decision atomically")
+  debug_assert(co_ok(next_signin_card(db,122L,None),"apply the queued outcome"),"write the card edit")
+  debug_assert(co_scalar_str(db,"SELECT json_extract(card,'$.signin.outcome.kept') AS kept FROM entries WHERE kind='edit'","kept") == "granted","the original card receives the vault result")
+  db.close()
+}
+
+test "queued sign-in results preserve the previous station's card and later text-only edit" {
+  let db = signin_queue_fixture()
+  let row = signin_by_id(db,"ask").unwrap_or(base_codec::json_null())
+  co_ok(signin_record_state(db,100L,row,"denied",close=true),"queue denial")
+  co_ok(db.exec(
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at,target) " +
+    "VALUES(1,11,'second','edit','agent','agent','older text','{\"signin\":{\"id\":\"ask\",\"why\":\"previous station\"}}',101,10)," +
+    "(1,12,'third','edit','agent','agent','newer text',NULL,102,10)",
+  ),"leave edits before taking over")
+  debug_assert(co_ok(next_signin_card(db,103L,None),"replay the denial"),"the durable outcome is replayed")
+  debug_assert(co_scalar_str(db,"SELECT text FROM entries WHERE thread=1 ORDER BY n DESC LIMIT 1","text") == "newer text","retains the latest text")
+  let entry = co_scalar_str(db,"SELECT card FROM entries WHERE thread=1 ORDER BY n DESC LIMIT 1","card")
+  debug_assert(entry.contains("previous station") && entry.contains("\"status\":\"denied\""),"retains the old card fields and writes the new outcome")
+  db.close()
+}
+
+test "sign-in progress replays in order with only the card's public fields" {
+  let db = signin_queue_fixture()
+  let pending = signin_by_id(db,"ask").unwrap_or(base_codec::json_null())
+  let seed = match pending { Obj(fs) => fs; _ => panic("expected request") }
+  base_codec::json_obj_set(seed,"password",base_codec::json_str("plain fixture"))
+  co_ok(signin_record_state(db,100L,base_codec::json_obj(seed),"person",why="agent",said="Use the page"),"queue the manual step")
+  let manual = signin_by_id(db,"ask").unwrap_or(base_codec::json_null())
+  co_ok(signin_record_state(db,101L,manual,"left"),"queue the signed-in step")
+  let heads = co_ok(station_store::card_outcome_heads(db,"0"),"read the oldest result")
+  debug_assert(heads.length() == 1 && !heads[0].outcome_json.contains("plain fixture"),"only one scrubbed head per card")
+  debug_assert(co_ok(next_signin_card(db,105L,None),"replay manual"),"manual step replays first")
+  debug_assert(co_ok(next_signin_card(db,106L,None),"replay completed"),"completed step replays second")
+  debug_assert(co_scalar_str(db,"SELECT group_concat(status,',') AS seen FROM (SELECT json_extract(card,'$.signin.outcome.status') AS status FROM entries WHERE kind='edit' ORDER BY n)","seen") == "person,left","both results keep their order")
+  debug_assert(co_scalar_str(db,"SELECT CAST(COUNT(*) AS TEXT) AS n FROM entries WHERE card LIKE '%plain fixture%'","n") == "0","replay does not publish credentials")
+  db.close()
+}

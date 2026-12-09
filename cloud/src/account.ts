@@ -58,7 +58,7 @@ export class Account extends DurableObject<Env> {
    * credentials together waited on each other's writes for seconds (2026-11-24: 24 to 30 of them answered in the same
    * millisecond, 2 to 7 s late). An object evicted forgets its counts, and the minute starts again.
    */
-  #quotas = new Map<Quota, { minute: number; requests: number }>();
+  #quotas = new Map<Quota, { minute: number; requests: number; seen: Set<string>; prevSeen: Set<string> }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -96,19 +96,33 @@ export class Account extends DurableObject<Env> {
    * one for every endpoint of every workspace's stations, which used up the account system's minute (2026-11-23: 379
    * refused in 4 minutes, starving `GET /v1/workspaces/:id`).
    */
-  private charge(of: Quota = "quota"): boolean {
+  private charge(of: Quota = "quota", requestId?: string): boolean {
     const minute = Math.floor(nowSeconds() / 60);
     const limit = of === "quota-credential" ? LIMITS.credentialsPerMinute : LIMITS.requestsPerMinute;
     const old = this.#quotas.get(of);
-    const quota = old?.minute === minute ? old : { minute, requests: 0 };
+    const quota =
+      old?.minute === minute
+        ? old
+        : {
+            minute,
+            requests: 0,
+            seen: new Set<string>(),
+            prevSeen: old?.minute === minute - 1 ? old.seen : new Set<string>(),
+          };
+    if (requestId && (quota.seen.has(requestId) || quota.prevSeen.has(requestId))) {
+      this.#quotas.set(of, quota);
+      return true;
+    }
     if (quota.requests >= limit) return false;
     quota.requests++;
+    if (requestId) quota.seen.add(requestId);
     this.#quotas.set(of, quota);
     return true;
   }
   /** This minute's count of a quota (`charge`), as this object counts it. */
   protected quotaOf(of: Quota = "quota"): { minute: number; requests: number } | undefined {
-    return this.#quotas.get(of);
+    const quota = this.#quotas.get(of);
+    return quota ? { minute: quota.minute, requests: quota.requests } : undefined;
   }
 
   /** What moves into another cloud (move.ts): the account and its sessions, its own lock (active + all retired roots), whether it is let into the
@@ -502,11 +516,11 @@ export class Account extends DurableObject<Env> {
    * test channel (`testChannel`), `not_beta` for an account not let in. An object from before takes `"credential"` as
    * the locks' minute, which still keeps the account system's.
    */
-  async live(claims: Claims, testChannel = false, quota: boolean | "credential" = false): Promise<Live> {
+  async live(claims: Claims, testChannel = false, quota: boolean | "credential" = false, requestId?: string): Promise<Live> {
     if (!this.session(this.data(), claims)) return false;
     if (testChannel && !(await this.beta(claims.sub))) return "not_beta";
     const bucket = quota === "credential" ? "quota-credential" : quota ? "quota-lock" : "quota";
-    return this.charge(bucket) ? true : "limited";
+    return this.charge(bucket, requestId) ? true : "limited";
   }
 
   /** Whether an access token's session is still live, not charged to the account's requests a minute: for what has
@@ -570,7 +584,7 @@ export class Account extends DurableObject<Env> {
     const claims = { sub: header(request, "sub") ?? "", sid: header(request, "sid") ?? "" };
     if (!this.session(this.data(), claims)) return denied();
     if (header(request, "channel") === "beta" && !(await this.beta(claims.sub))) return reply({ error: "not_beta" }, 403);
-    if (!this.charge()) return limited();
+    if (!this.charge("quota", header(request, "request-id") ?? undefined)) return limited();
     const now = nowSeconds();
     // Another socket while one is open and was noted within the window: the Directory tells this object already, and
     // nothing is awaited, so nothing can come between.

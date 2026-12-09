@@ -69,6 +69,22 @@ test("member Git commit identity CRUD, per-workspace isolation, legacy ignore, a
     await assert.rejects(() => setGitIdentity(data, { workspace: "ws_company", email: "alice@example.com" }), /provide at least/);
     await assert.rejects(() => setGitIdentity(data, { workspace: "ws_company", email: "alice@example.com", gitName: "Line1\nLine2" }), /single line/);
     await assert.rejects(() => setGitIdentity(data, { workspace: "ws_company", email: "alice@example.com", gitEmail: "bad" }), /invalid gitEmail/);
+    // (each carries its code, its words as before)
+    const coded = async (input: Parameters<typeof setGitIdentity>[1]) => {
+      try {
+        await setGitIdentity(data, input);
+      } catch (e) {
+        return (e as { errorCode?: unknown }).errorCode;
+      }
+      return "none";
+    };
+    const who = { workspace: "ws_company", email: "alice@example.com" };
+    assert.deepEqual(await coded(who), { key: "station.refused.git.nothing" });
+    assert.deepEqual(await coded({ ...who, gitName: "  " }), { key: "station.refused.git.nameEmpty" });
+    assert.deepEqual(await coded({ ...who, gitName: "Line1\nLine2" }), { key: "station.refused.git.nameLine", args: { limit: 256 } });
+    assert.deepEqual(await coded({ ...who, gitEmail: "bad" }), { key: "station.refused.git.badEmail", args: { email: "bad" } });
+    // (the other refusals of the call keep none)
+    assert.equal(await coded({ ...who, email: "not-an-email", gitName: "X" }), undefined);
 
     // Same member in two workspaces on the same station keeps distinct identities.
     const savedCo = await setGitIdentity(data, {

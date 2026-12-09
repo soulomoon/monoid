@@ -1,0 +1,643 @@
+// Production startup v12 -> v13 archive migration tests via `host_main::open_schema_db`:
+// - Real zstd archive restoration through `open_schema_db` (no injected test reader)
+// - Full `noticeCode` object preservation (`json_extract(notice, '$.key')`)
+// - Post-commit unlink & fault-injection retry (ABORT on INSERT leaves .jsonl.zst intact; retry restores 100%)
+// - Non-ENOENT / corrupt zstd error fails closed without deleting source archive
+// - `card-outcomes-no-history` all branches:
+//   (a) archived thread with old options card marks `card_outcomes_incomplete` while preserving triggers for new cards
+//   (b) archived thread without old options card / answers leaves `card_outcomes_incomplete` absent (complete)
+//   (c) archived person answer does NOT mutate existing `card_outcomes` row and marks `card_outcomes_incomplete`
+
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+let s12_counter : AtomicInt = AtomicInt::new(0)
+
+fn s12_temp_dir(prefix : String) -> String {
+  let n = s12_counter.fetch_add(1)
+  let base = station_sys::tmpdir() + "/sf-hm-v12-" + prefix + "-" + host_shim::pid().to_string() + "-" + n.to_string()
+  let _ = station_sys::mkdir_p(base)
+  base
+}
+
+fn s12_row_str(r : Map[String, base_codec::Json], col : String) -> String {
+  match r.get(col) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn s12_cleanup(dir : String) -> Unit {
+  let _ = station_sys::unlink(dir + "/stillfail.db")
+  let _ = station_sys::unlink(dir + "/stillfail.db-wal")
+  let _ = station_sys::unlink(dir + "/stillfail.db-shm")
+  let _ = station_sys::unlink(dir + "/archive/threads/1.jsonl.zst")
+  let _ = station_sys::unlink(dir + "/archive/threads/2.jsonl.zst")
+  let _ = station_sys::rmdir(dir + "/archive/threads")
+  let _ = station_sys::rmdir(dir + "/archive")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn s12_v12_ddl() -> String {
+  "CREATE TABLE sessions (key TEXT PRIMARY KEY, connect TEXT NOT NULL, scope TEXT NOT NULL, title TEXT, created_by TEXT, runtime TEXT NOT NULL, profile TEXT NOT NULL, profile_pinned INTEGER NOT NULL DEFAULT 0, model TEXT, effort TEXT, runtime_session_id TEXT, workspace TEXT NOT NULL, token TEXT NOT NULL UNIQUE, running INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, archived_at INTEGER, archived_by TEXT, shown_at INTEGER, cwd TEXT);" +
+  "CREATE TABLE threads (id INTEGER PRIMARY KEY AUTOINCREMENT, surface TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, title TEXT, created_by TEXT, created_at INTEGER NOT NULL, archived_at INTEGER, home TEXT, hidden_at INTEGER, hidden_by TEXT, shown_at INTEGER, auto_title TEXT, auto_title_n INTEGER, auto_title_changes INTEGER NOT NULL DEFAULT 0, UNIQUE (surface, channel, thread_ts));" +
+  "CREATE INDEX threads_archived ON threads(archived_at) WHERE archived_at IS NOT NULL;" +
+  "CREATE TABLE items (id INTEGER PRIMARY KEY);" +
+  "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, connect TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (thread, session));" +
+  "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT, attachments TEXT, quotes TEXT, options TEXT, declared TEXT, client TEXT, at INTEGER NOT NULL, PRIMARY KEY (thread, n));" +
+  "CREATE TABLE turns (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'input', started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, declared TEXT, profile TEXT, person TEXT, thread INTEGER);" +
+  "PRAGMA user_version = 12;"
+}
+
+fn s12_write_zst(path : String, jsonl : String) -> Unit {
+  let _ = host_shim::start(station_sys::tmpdir(), false)
+  let client = builders_core::ShellClient::new()
+  let compressed = match client.shell_call_wait("zstd.compress", base_codec::json_obj([]), Some(jsonl.to_bytes())) {
+    Ok((_, Some(b))) => b
+    _ => panic("zstd.compress failed")
+  }
+  debug_assert(station_sys::write_file_atomic(path, compressed), "write zst: " + path)
+}
+
+fn s12_exists(path : String) -> Bool {
+  match station_sys::read_file_strict(path) {
+    Ok(_) => true
+    Err(station_sys::StrictReadErr::NotFound) => false
+    Err(_) => true
+  }
+}
+
+test "v12 host_main::open_schema_db migrates archived zstd thread, preserves noticeCode object, and removes archive only after commit" {
+  let dir = s12_temp_dir("notice-commit")
+  let path = dir + "/stillfail.db"
+  let zst_path = dir + "/archive/threads/1.jsonl.zst"
+  debug_assert(station_sys::mkdir_p(dir + "/archive/threads"), "mkdir archive/threads")
+
+  // Seed v12 DB with an archived thread + fault-injection trigger that aborts the first restore INSERT.
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'compat-1', 'Old Chat', 1000, 2000)").is_ok(), "insert archived thread")
+  debug_assert(raw.exec("CREATE TRIGGER fail_restore_once BEFORE INSERT ON entries BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;").is_ok(), "install fault trigger")
+  raw.close()
+
+  let jsonl = "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"before upgrade\",\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1001\"}\n" +
+  "{\"thread\":1,\"n\":2,\"kind\":\"message\",\"authorKind\":\"station\",\"author\":\"station\",\"text\":\"compacted\",\"attachments\":[],\"quotes\":[],\"at\":1002,\"ts\":\"1002\",\"noticeCode\":{\"key\":\"station.notice.compactFailed\",\"args\":{\"n\":1}}}\n"
+  s12_write_zst(zst_path, jsonl)
+
+  // 1. First open_schema_db hits the injected SQLite ABORT -> MUST fail AND leave source .jsonl.zst intact!
+  let first_res = open_schema_db(path, 3000L)
+  debug_assert(first_res.is_err(), "first open_schema_db must fail under injected ABORT")
+  debug_assert(s12_exists(zst_path), "source .jsonl.zst MUST NOT be deleted before commit")
+
+  // 2. Remove the fault trigger and retry open_schema_db -> MUST succeed and restore every row & noticeCode!
+  let fix = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(fix.exec("DROP TRIGGER fail_restore_once").is_ok(), "drop fault trigger")
+  fix.close()
+
+  let retry_res = open_schema_db(path, 3001L)
+  debug_assert(retry_res.is_ok(), "retry open_schema_db must succeed")
+  debug_assert(!s12_exists(zst_path), "source .jsonl.zst removed after transaction commit")
+
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(db) is Ok(13), "upgraded to v13")
+  let restored_text = match db.first("SELECT text FROM merged WHERE thread = 1 AND n = 1", []) {
+    Ok(Some(r)) => s12_row_str(r, "text")
+    _ => ""
+  }
+  debug_assert(restored_text == "before upgrade", "restored merged row present after retry: " + restored_text)
+  let notice_key = match db.first("SELECT json_extract(notice, '$.key') AS k FROM entries WHERE thread = 1 AND n = 2", []) {
+    Ok(Some(r)) => s12_row_str(r, "k")
+    _ => ""
+  }
+  debug_assert(notice_key == "station.notice.compactFailed", "noticeCode object preserved in entries.notice, got: " + notice_key)
+  let notice_arg = match db.first("SELECT json_extract(notice, '$.args.n') AS n FROM entries WHERE thread = 1 AND n = 2", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "n")
+    _ => -1
+  }
+  debug_assert(notice_arg == 1, "noticeCode args preserved")
+  db.close()
+  s12_cleanup(dir)
+}
+
+test "v12 host_main::open_schema_db fails closed on corrupt zstd archive without unlinking source" {
+  let dir = s12_temp_dir("corrupt")
+  let path = dir + "/stillfail.db"
+  let zst_path = dir + "/archive/threads/1.jsonl.zst"
+  debug_assert(station_sys::mkdir_p(dir + "/archive/threads"), "mkdir archive/threads")
+
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'corrupt-1', 'Corrupt', 1000, 2000)").is_ok(), "insert archived thread")
+  raw.close()
+
+  debug_assert(station_sys::write_file_atomic(zst_path, "not-valid-zstd-frame".to_bytes()), "write corrupt zst")
+  let res = open_schema_db(path, 3000L)
+  debug_assert(res.is_err(), "corrupt zstd must fail closed")
+  debug_assert(s12_exists(zst_path), "corrupt zstd file must remain on disk")
+  s12_cleanup(dir)
+}
+
+test "parity(card-outcomes-no-history): host_main::open_schema_db handles with-cards, without-cards, and existing-outcome v12 archives" {
+  // Branch A: archived thread WITH old options card -> marks card_outcomes_incomplete, preserves triggers for new cards
+  let dir_a = s12_temp_dir("cards-with")
+  let path_a = dir_a + "/stillfail.db"
+  debug_assert(station_sys::mkdir_p(dir_a + "/archive/threads"), "mkdir a")
+  let raw_a = match sql_db::Db::create(path_a) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw_a.exec(s12_v12_ddl()).is_ok(), "v12 ddl a")
+  debug_assert(raw_a.exec("INSERT INTO threads (id, surface, channel, thread_ts, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'a', 1000, 2000)").is_ok(), "thread a")
+  raw_a.close()
+  s12_write_zst(
+    dir_a + "/archive/threads/1.jsonl.zst",
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"agent\",\"text\":\"pick\",\"card\":{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]},\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n" +
+    "{\"thread\":1,\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"person\",\"text\":\"yes\",\"attachments\":[],\"quotes\":[],\"at\":1002,\"ts\":\"2\"}\n",
+  )
+  debug_assert(open_schema_db(path_a, 3000L).is_ok(), "open_schema_db branch A")
+  let st_a = match station_store::Store::open(path_a) { Ok(s) => s; Err(e) => panic(e.message) }
+  debug_assert(st_a.db.has_schema("table", "card_outcomes_incomplete") is Ok(true), "branch A: card_outcomes_incomplete created")
+  let old_cnt_a = match st_a.db.first("SELECT COUNT(*) AS n FROM card_outcomes", []) { Ok(Some(r)) => sql_db::row_int(r, "n"); _ => -1 }
+  debug_assert(old_cnt_a == 0, "branch A: old archived card did not populate card_outcomes")
+  let _ = st_a.insert_message(station_store::NewMessage::{
+    thread: 1L, ts: Some("3"), author_kind: "agent", author: "agent", agent_identity: None,
+    text: Some("new pick"), attachments: None, quotes: None, declared: None, client: None,
+    card: Some("{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}"), options: None, proposal: None, at: 3001L,
+  })
+  let _ = st_a.insert_message(station_store::NewMessage::{
+    thread: 1L, ts: Some("4"), author_kind: "person", author: "person", agent_identity: None,
+    text: Some("yes"), attachments: None, quotes: None, declared: None, client: None,
+    card: None, options: None, proposal: None, at: 3002L,
+  })
+  let new_row_a = match st_a.db.first("SELECT answered, said FROM card_outcomes WHERE thread = 1", []) {
+    Ok(Some(r)) => (sql_db::row_int(r, "answered"), sql_db::row_int(r, "said"))
+    _ => (-1, -1)
+  }
+  debug_assert(new_row_a == (1, 1), "branch A: triggers preserved for new cards")
+  st_a.close()
+  s12_cleanup(dir_a)
+
+  // Branch B: archived thread WITHOUT options cards -> card_outcomes_incomplete MUST NOT be created!
+  let dir_b = s12_temp_dir("cards-without")
+  let path_b = dir_b + "/stillfail.db"
+  debug_assert(station_sys::mkdir_p(dir_b + "/archive/threads"), "mkdir b")
+  let raw_b = match sql_db::Db::create(path_b) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw_b.exec(s12_v12_ddl()).is_ok(), "v12 ddl b")
+  debug_assert(raw_b.exec("INSERT INTO threads (id, surface, channel, thread_ts, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'plain', 1000, 2000)").is_ok(), "thread b")
+  raw_b.close()
+  s12_write_zst(
+    dir_b + "/archive/threads/1.jsonl.zst",
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"person\",\"text\":\"hello\",\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n" +
+    "{\"thread\":1,\"n\":2,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"agent\",\"text\":\"hi\",\"attachments\":[],\"quotes\":[],\"at\":1002,\"ts\":\"2\"}\n",
+  )
+  debug_assert(open_schema_db(path_b, 3000L).is_ok(), "open_schema_db branch B")
+  let st_b = match station_store::Store::open(path_b) { Ok(s) => s; Err(e) => panic(e.message) }
+  debug_assert(st_b.db.has_schema("table", "card_outcomes_incomplete") is Ok(false), "branch B: plain archive leaves card_outcomes complete")
+  let b_entries = match st_b.db.first("SELECT COUNT(*) AS n FROM entries WHERE thread = 1", []) { Ok(Some(r)) => sql_db::row_int(r, "n"); _ => -1 }
+  debug_assert(b_entries == 2, "branch B: 2 entries restored")
+  st_b.close()
+  s12_cleanup(dir_b)
+
+  // Branch C: archived person answer MUST NOT mutate an existing card_outcomes row, and MUST mark card_outcomes_incomplete!
+  let dir_c = s12_temp_dir("cards-existing-outcome")
+  let path_c = dir_c + "/stillfail.db"
+  debug_assert(station_sys::mkdir_p(dir_c + "/archive/threads"), "mkdir c")
+  let raw_c = match sql_db::Db::create(path_c) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw_c.exec(s12_v12_ddl()).is_ok(), "v12 ddl c")
+  debug_assert(raw_c.exec("INSERT INTO threads (id, surface, channel, thread_ts, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'ans', 1000, 2000)").is_ok(), "thread c")
+  debug_assert(raw_c.exec("CREATE TABLE card_outcomes (thread INTEGER NOT NULL, n INTEGER NOT NULL, author TEXT NOT NULL, labels TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0, said INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (thread, n))").is_ok(), "preexisting card_outcomes")
+  debug_assert(raw_c.exec("INSERT INTO card_outcomes (thread, n, author, labels, answered, said) VALUES (1, 1, 'agent', '[\"yes\"]', 0, 0)").is_ok(), "seed outcome")
+  raw_c.close()
+  s12_write_zst(
+    dir_c + "/archive/threads/1.jsonl.zst",
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"agent\",\"text\":\"question\",\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n" +
+    "{\"thread\":1,\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"person\",\"text\":\"yes\",\"attachments\":[],\"quotes\":[],\"at\":1002,\"ts\":\"2\"}\n",
+  )
+  debug_assert(open_schema_db(path_c, 3000L).is_ok(), "open_schema_db branch C")
+  let st_c = match station_store::Store::open(path_c) { Ok(s) => s; Err(e) => panic(e.message) }
+  let c_outcome = match st_c.db.first("SELECT answered, said FROM card_outcomes WHERE thread = 1 AND n = 1", []) {
+    Ok(Some(r)) => (sql_db::row_int(r, "answered"), sql_db::row_int(r, "said"))
+    _ => (-1, -1)
+  }
+  debug_assert(c_outcome == (0, 0), "branch C: archived answer must not mutate existing card_outcomes row")
+  debug_assert(st_c.db.has_schema("table", "card_outcomes_incomplete") is Ok(true), "branch C: card_outcomes_incomplete created")
+  st_c.close()
+  s12_cleanup(dir_c)
+
+  // Branch D: agent message with explicit non-options `card` (type="text") AND legacy `options`
+  // must take explicit `card` priority (matching Node store.ts) and NOT create `card_outcomes_incomplete`!
+  let dir_d = s12_temp_dir("cards-priority")
+  let path_d = dir_d + "/stillfail.db"
+  debug_assert(station_sys::mkdir_p(dir_d + "/archive/threads"), "mkdir d")
+  let raw_d = match sql_db::Db::create(path_d) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw_d.exec(s12_v12_ddl()).is_ok(), "v12 ddl d")
+  debug_assert(raw_d.exec("INSERT INTO threads (id, surface, channel, thread_ts, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'prio', 1000, 2000)").is_ok(), "thread d")
+  raw_d.close()
+  s12_write_zst(
+    dir_d + "/archive/threads/1.jsonl.zst",
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"agent\",\"text\":\"enter value\",\"card\":{\"type\":\"text\"},\"options\":[{\"label\":\"legacy\"}],\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n",
+  )
+  debug_assert(open_schema_db(path_d, 3000L).is_ok(), "open_schema_db branch D")
+  let st_d = match station_store::Store::open(path_d) { Ok(s) => s; Err(e) => panic(e.message) }
+  debug_assert(st_d.db.has_schema("table", "card_outcomes_incomplete") is Ok(false), "branch D: explicit text card takes priority over legacy options -> card_outcomes remains complete")
+  let d_entries = match st_d.db.first("SELECT COUNT(*) AS n FROM entries WHERE thread = 1", []) { Ok(Some(r)) => sql_db::row_int(r, "n"); _ => -1 }
+  debug_assert(d_entries == 1, "branch D: 1 entry restored")
+  st_d.close()
+  s12_cleanup(dir_d)
+}
+
+test "v12 host_main::open_schema_db fails closed when archive/threads is a regular file (ENOTDIR) and recovers once fixed" {
+  let dir = s12_temp_dir("enotdir")
+  let path = dir + "/stillfail.db"
+  debug_assert(station_sys::mkdir_p(dir + "/archive"), "mkdir archive")
+  // Occupy archive/threads with a regular file!
+  debug_assert(station_sys::write_file_atomic(dir + "/archive/threads", "not-a-dir".to_bytes()), "write regular file at archive/threads")
+
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'enotdir-1', 'Blocked', 1000, 2000)").is_ok(), "insert archived thread")
+  raw.close()
+
+  // 1. First open_schema_db MUST fail closed and leave DB at v12 (NOT commit v13 with 0 entries!)
+  let res1 = open_schema_db(path, 3000L)
+  debug_assert(res1.is_err(), "open_schema_db must fail closed when archive/threads is a regular file")
+  let chk = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(chk) is Ok(12), "DB must remain at user_version=12 after ENOTDIR failure")
+  chk.close()
+
+  // 2. Replace regular file with real directory + valid archive -> second open_schema_db MUST recover 100%!
+  let _ = station_sys::unlink(dir + "/archive/threads")
+  debug_assert(station_sys::mkdir_p(dir + "/archive/threads"), "mkdir real archive/threads")
+  s12_write_zst(
+    dir + "/archive/threads/1.jsonl.zst",
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"recovered after enotdir\",\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n",
+  )
+  debug_assert(open_schema_db(path, 3001L).is_ok(), "open_schema_db succeeds once archive/threads is restored")
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(db) is Ok(13), "upgraded to v13")
+  let got = match db.first("SELECT text FROM merged WHERE thread = 1 AND n = 1", []) {
+    Ok(Some(r)) => s12_row_str(r, "text")
+    _ => ""
+  }
+  debug_assert(got == "recovered after enotdir", "restored message after ENOTDIR fix: " + got)
+  db.close()
+  s12_cleanup(dir)
+}
+
+test "v12 host_main::open_schema_db streams valid >64 MiB uncompressed zstd archive without hitting 64 MiB cap" {
+  let dir = s12_temp_dir("large-67m")
+  let path = dir + "/stillfail.db"
+  let zst_path = dir + "/archive/threads/1.jsonl.zst"
+  debug_assert(station_sys::mkdir_p(dir + "/archive/threads"), "mkdir archive/threads")
+
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'large-1', 'Large', 1000, 2000)").is_ok(), "insert archived thread")
+  raw.close()
+
+  // Stream-compress 1,024 messages x 65,536-byte payload (~67.2 MiB uncompressed, ~15 KiB compressed).
+  let _ = host_shim::start(station_sys::tmpdir(), false)
+  let client = builders_core::ShellClient::new()
+  let opened = match client.shell_call_wait("zstd.stream", base_codec::json_obj([]), None) {
+    Ok((Some(j), _)) => j
+    _ => panic("zstd.stream open failed")
+  }
+  let sid = match builders_core::json_get_last(opened, "id") {
+    Some(v) => v
+    None => panic("zstd.stream missing id")
+  }
+  // Build a 65,536-byte repeating payload string (2^16 bytes)
+  let mut pad = "a"
+  for _ in 0..<16 {
+    pad = pad + pad
+  }
+  let out_bytes : Array[Byte] = []
+  for i in 1..<1025 {
+    let line = "{\"thread\":1,\"n\":" + i.to_string() + ",\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"" + pad + "\",\"attachments\":[],\"quotes\":[],\"at\":" + (1000 + i).to_string() + ",\"ts\":\"" + i.to_string() + "\"}\n"
+    let finish = i == 1024
+    let args = if finish {
+      base_codec::json_obj([("id", sid), ("finish", base_codec::json_bool(true))])
+    } else {
+      base_codec::json_obj([("id", sid)])
+    }
+    match client.shell_call_wait("zstd.push", args, Some(line.to_bytes())) {
+      Ok((_, Some(b))) => {
+        for j in 0..<b.length() {
+          out_bytes.push(b[j])
+        }
+      }
+      Ok((_, None)) => ()
+      Err(e) => panic("zstd.push compress failed: " + e.message)
+    }
+  }
+  let _ = client.shell_call_wait("zstd.close", base_codec::json_obj([("id", sid)]), None)
+  let zst_buf = Bytes::new(out_bytes.length())
+  for i in 0..<out_bytes.length() {
+    zst_buf[i] = out_bytes[i]
+  }
+  debug_assert(station_sys::write_file_atomic(zst_path, zst_buf), "write large zst")
+
+  debug_assert(open_schema_db(path, 3000L).is_ok(), "open_schema_db must stream >64 MiB uncompressed archive")
+  debug_assert(!s12_exists(zst_path), "large zst removed after commit")
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(db) is Ok(13), "upgraded to v13")
+  let cnt = match db.first("SELECT COUNT(*) AS n FROM entries WHERE thread = 1", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "n")
+    _ => -1
+  }
+  debug_assert(cnt == 1024, "all 1,024 entries restored from >64 MiB archive, got: " + cnt.to_string())
+  let len_last = match db.first("SELECT LENGTH(text) AS n FROM entries WHERE thread = 1 AND n = 1024", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "n")
+    _ => -1
+  }
+  debug_assert(len_last == 65536, "entry 1024 full 65536-byte text preserved, got: " + len_last.to_string())
+  db.close()
+  s12_cleanup(dir)
+}
+
+test "v12 host_main::open_schema_db fails closed on symlink through regular file (ENOTDIR), preserves v12 and symlink, recovers once fixed" {
+  let dir = s12_temp_dir("symlink-enotdir")
+  let path = dir + "/stillfail.db"
+  let threads_dir = dir + "/archive/threads"
+  let blocker = dir + "/not-a-dir"
+  let link_path = threads_dir + "/1.jsonl.zst"
+  debug_assert(station_sys::mkdir_p(threads_dir), "mkdir archive/threads")
+  debug_assert(station_sys::write_file_atomic(blocker, "plain-file".to_bytes()), "write blocker file")
+  debug_assert(station_sys::symlink(blocker + "/child.jsonl.zst", link_path), "create symlink through regular file")
+
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'sym-1', 'Symlink', 1000, 2000)").is_ok(), "insert archived thread")
+  raw.close()
+
+  // 1. Must fail closed (ENOTDIR), stay v12, keep archived_at != NULL, and preserve the symlink itself.
+  debug_assert(open_schema_db(path, 3000L).is_err(), "open_schema_db must reject symlink traversing regular file")
+  debug_assert(station_sys::lstat_raw_err(link_path).is_ok(), "symlink must NOT be deleted on ENOTDIR failure")
+  let chk = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(chk) is Ok(12), "DB must remain v12 after symlink ENOTDIR")
+  let arch_cnt = match chk.first("SELECT COUNT(*) AS n FROM threads WHERE id = 1 AND archived_at IS NOT NULL", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "n")
+    _ => -1
+  }
+  debug_assert(arch_cnt == 1, "archived_at must remain set after symlink ENOTDIR")
+  chk.close()
+
+  // 2. Replace symlink with valid archive file -> retry succeeds and restores message.
+  let _ = station_sys::unlink(link_path)
+  s12_write_zst(
+    link_path,
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"recovered after symlink enotdir\",\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n",
+  )
+  debug_assert(open_schema_db(path, 3001L).is_ok(), "open_schema_db recovers once symlink is fixed")
+  debug_assert(!s12_exists(link_path), "valid archive removed after commit")
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(db) is Ok(13), "upgraded to v13")
+  let got = match db.first("SELECT text FROM merged WHERE thread = 1 AND n = 1", []) {
+    Ok(Some(r)) => s12_row_str(r, "text")
+    _ => ""
+  }
+  debug_assert(got == "recovered after symlink enotdir", "restored message: " + got)
+  db.close()
+  s12_cleanup(dir)
+}
+
+test "v12 host_main::open_schema_db rejects corrupt attachments=[{}] and preserves v12 + source archive; single-pass reader prevents two-pass TOCTOU" {
+  // 1. Corrupt attachments=[{}] must fail closed, preserve v12, archived_at, and source .jsonl.zst (matching Node rows.ts:540).
+  let dir = s12_temp_dir("bad-att")
+  let path = dir + "/stillfail.db"
+  let zst_path = dir + "/archive/threads/1.jsonl.zst"
+  debug_assert(station_sys::mkdir_p(dir + "/archive/threads"), "mkdir archive/threads")
+  s12_write_zst(
+    zst_path,
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"bad att\",\"attachments\":[{}],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n",
+  )
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'att-1', 'BadAtt', 1000, 2000)").is_ok(), "insert archived thread")
+  raw.close()
+
+  debug_assert(open_schema_db(path, 3000L).is_err(), "open_schema_db must reject attachments=[{}]")
+  debug_assert(s12_exists(zst_path), "source .jsonl.zst must be preserved when attachment validation fails")
+  let chk = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(chk) is Ok(12), "DB must remain v12 after invalid attachment")
+  let arch_cnt = match chk.first("SELECT COUNT(*) AS n FROM threads WHERE id = 1 AND archived_at IS NOT NULL", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "n")
+    _ => -1
+  }
+  debug_assert(arch_cnt == 1, "archived_at must remain set after invalid attachment")
+  chk.close()
+  s12_cleanup(dir)
+
+  // 2. Single-pass guarantee: init_schema invokes read_archive strictly ONCE per archived thread
+  //    (eliminating any two-pass TOCTOU where a second open sees a mutated/disappeared file).
+  let db2 = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db2.exec(s12_v12_ddl()).is_ok(), "v12 ddl mem")
+  debug_assert(db2.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'single-1', 'SinglePass', 1000, 2000)").is_ok(), "insert thread")
+  let mut read_calls = 0
+  let mut removed = 0
+  let r = station_store::init_schema(
+    db2,
+    now_ms=3000L,
+    read_archive=Some(fn(_tid : Int64, on_line : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+      read_calls += 1
+      if read_calls > 1 {
+        // Simulate file disappearing on any second open: single-pass must NEVER call us twice!
+        return Ok(())
+      }
+      on_line("{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"single pass body\",\"attachments\":[{\"name\":\"a.txt\",\"path\":\"/tmp/a.txt\",\"size\":12}],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}")
+    }),
+    remove_archive=Some(fn(_tid : Int64) -> Unit { removed += 1 }),
+  )
+  debug_assert(r.is_ok(), "single-pass init_schema succeeds")
+  debug_assert(read_calls == 1, "read_archive must be called strictly ONCE per thread, got: " + read_calls.to_string())
+  debug_assert(removed == 1, "remove_archive called once after commit")
+  let body = match db2.first("SELECT text FROM entries WHERE thread = 1 AND n = 1", []) {
+    Ok(Some(row)) => s12_row_str(row, "text")
+    _ => ""
+  }
+  debug_assert(body == "single pass body", "single-pass restored body intact: " + body)
+  db2.close()
+}
+
+test "v12 v12_disk_archive_reader releases real shell zstd handle via async zstd.close on EOF, zstd error, and callback error" {
+  let dir = s12_temp_dir("zstd-close")
+  let threads_dir = dir + "/archive/threads"
+  debug_assert(station_sys::mkdir_p(threads_dir), "mkdir archive/threads")
+  let valid_zst = threads_dir + "/1.jsonl.zst"
+  s12_write_zst(
+    valid_zst,
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"ok\",\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n",
+  )
+  let bad_zst = threads_dir + "/2.jsonl.zst"
+  debug_assert(station_sys::write_file_atomic(bad_zst, "not-a-valid-zstd-frame".to_bytes()), "write corrupt zst")
+
+  let _ = host_shim::start(dir, false)
+  let client = builders_core::ShellClient::new()
+  let mut last_sid : Option[base_codec::Json] = None
+  let reader = v12_disk_archive_reader_with_sid(dir, dir + "/archive", Some(fn(sid : base_codec::Json) -> Unit { last_sid = Some(sid) }))
+
+  // Path A: normal EOF
+  last_sid = None
+  debug_assert(reader(1L, fn(_line : String) -> Result[Unit, String] { Ok(()) }).is_ok(), "valid zst read succeeds")
+  match last_sid {
+    Some(sid) => {
+      let probe = client.shell_call_wait("zstd.push", base_codec::json_obj([("id", sid)]), Some(Bytes::new(0)))
+      debug_assert(probe.is_err(), "zstd handle must be freed after normal EOF")
+    }
+    None => panic("expected sid on EOF path")
+  }
+
+  // Path B: zstd decompression error
+  last_sid = None
+  debug_assert(reader(2L, fn(_line : String) -> Result[Unit, String] { Ok(()) }).is_err(), "corrupt zst fails")
+  match last_sid {
+    Some(sid) => {
+      let probe = client.shell_call_wait("zstd.push", base_codec::json_obj([("id", sid)]), Some(Bytes::new(0)))
+      debug_assert(probe.is_err(), "zstd handle must be freed after zstd.push error")
+    }
+    None => panic("expected sid on zstd error path")
+  }
+
+  // Path C: line validation callback error
+  last_sid = None
+  debug_assert(reader(1L, fn(_line : String) -> Result[Unit, String] { Err("validation rejected") }).is_err(), "callback error propagates")
+  match last_sid {
+    Some(sid) => {
+      let probe = client.shell_call_wait("zstd.push", base_codec::json_obj([("id", sid)]), Some(Bytes::new(0)))
+      debug_assert(probe.is_err(), "zstd handle must be freed after callback error")
+    }
+    None => panic("expected sid on callback error path")
+  }
+
+  s12_cleanup(dir)
+}
+
+test "v12 host_main::open_schema_db fails closed when intermediate archive/threads symlink traverses regular file (ENOTDIR) and recovers on same DB" {
+  let dir = s12_temp_dir("mid-symlink-enotdir")
+  let path = dir + "/stillfail.db"
+  let ordinary = dir + "/ordinary"
+  let threads_link = dir + "/archive/threads"
+  debug_assert(station_sys::mkdir_p(dir + "/archive"), "mkdir archive")
+  debug_assert(station_sys::write_file_atomic(ordinary, "regular-file".to_bytes()), "write ordinary file")
+  debug_assert(station_sys::symlink(ordinary + "/subdir", threads_link), "symlink archive/threads -> ordinary/subdir")
+
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'mid-1', 'MidSym', 1000, 2000)").is_ok(), "insert archived thread")
+  raw.close()
+
+  // 1. Intermediate symlink through regular file MUST fail closed, stay v12, keep archived_at, and preserve symlink.
+  debug_assert(open_schema_db(path, 3000L).is_err(), "open_schema_db must reject archive/threads -> ordinary/subdir")
+  debug_assert(station_sys::lstat_raw_err(threads_link).is_ok(), "intermediate symlink preserved")
+  let chk = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(chk) is Ok(12), "DB must remain v12 after intermediate symlink ENOTDIR")
+  let arch_cnt = match chk.first("SELECT COUNT(*) AS n FROM threads WHERE id = 1 AND archived_at IS NOT NULL", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "n")
+    _ => -1
+  }
+  debug_assert(arch_cnt == 1, "archived_at preserved")
+  chk.close()
+
+  // 2. Replace symlink with real directory + valid archive -> reopen SAME DB restores 100%.
+  let _ = station_sys::unlink(threads_link)
+  debug_assert(station_sys::mkdir_p(threads_link), "mkdir real archive/threads")
+  s12_write_zst(
+    threads_link + "/1.jsonl.zst",
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"recovered after mid symlink\",\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n",
+  )
+  debug_assert(open_schema_db(path, 3001L).is_ok(), "reopen same DB succeeds after fixing archive/threads")
+  debug_assert(!s12_exists(threads_link + "/1.jsonl.zst"), "archive removed after commit")
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(db) is Ok(13), "upgraded to v13")
+  let got = match db.first("SELECT text FROM merged WHERE thread = 1 AND n = 1", []) {
+    Ok(Some(r)) => s12_row_str(r, "text")
+    _ => ""
+  }
+  debug_assert(got == "recovered after mid symlink", "restored message: " + got)
+  db.close()
+  s12_cleanup(dir)
+}
+
+test "v12 attachment numeric validation accepts 23.0, 2.3e1, and 9223372036854775808 while rejecting fractional, negative, and u32 overflow" {
+  // 1. Valid numeric forms: 23.0, 2.3e1, and 9223372036854775808 (all accepted by Node rows.ts:537)
+  let dir = s12_temp_dir("att-nums-ok")
+  let path = dir + "/stillfail.db"
+  debug_assert(station_sys::mkdir_p(dir + "/archive/threads"), "mkdir archive/threads")
+  s12_write_zst(
+    dir + "/archive/threads/1.jsonl.zst",
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"nums\",\"attachments\":[{\"name\":\"a\",\"path\":\"/a\",\"size\":23.0,\"width\":10.0,\"height\":2e1},{\"name\":\"b\",\"path\":\"/b\",\"size\":2.3e1,\"duration\":9223372036854775808}],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n",
+  )
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'num-ok', 'NumOk', 1000, 2000)").is_ok(), "insert thread")
+  raw.close()
+
+  debug_assert(open_schema_db(path, 3000L).is_ok(), "23.0 / 2.3e1 / 9223372036854775808 must migrate cleanly")
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(db) is Ok(13), "upgraded to v13")
+  let att_raw = match db.first("SELECT attachments FROM entries WHERE thread = 1 AND n = 1", []) {
+    Ok(Some(r)) => s12_row_str(r, "attachments")
+    _ => ""
+  }
+  debug_assert(att_raw.contains("\"size\":23") && att_raw.contains("\"width\":10") && att_raw.contains("\"height\":20"), "normalized integer fields: " + att_raw)
+  db.close()
+  s12_cleanup(dir)
+
+  // 2. Invalid numeric forms: fractional (23.5), negative (-1), and u32 overflow (4294967296) must all fail closed.
+  for bad_att in [
+    "{\"name\":\"a\",\"path\":\"/a\",\"size\":23.5}",
+    "{\"name\":\"a\",\"path\":\"/a\",\"size\":-1}",
+    "{\"name\":\"a\",\"path\":\"/a\",\"size\":23,\"width\":4294967296}",
+  ] {
+    let db_bad = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(db_bad.exec(s12_v12_ddl()).is_ok(), "v12 ddl bad")
+    debug_assert(db_bad.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'num-bad', 'NumBad', 1000, 2000)").is_ok(), "insert bad thread")
+    let line = "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"bad\",\"attachments\":[" + bad_att + "],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}"
+    let res = station_store::init_schema(
+      db_bad,
+      now_ms=3000L,
+      read_archive=Some(fn(_tid : Int64, on_line : (String) -> Result[Unit, String]) -> Result[Unit, String] { on_line(line) }),
+    )
+    debug_assert(res.is_err(), "must reject invalid attachment number: " + bad_att)
+    db_bad.close()
+  }
+}
+
+test "v12 host_main::open_schema_db resolves relative symlink containing alias/../threads in POSIX order without false ELOOP" {
+  let dir = s12_temp_dir("rel-alias-dotdot")
+  let path = dir + "/stillfail.db"
+  let real_parent = dir + "/real_store"
+  let real_sub = real_parent + "/nested"
+  let real_threads = real_parent + "/threads"
+  let archive_dir = dir + "/archive"
+  debug_assert(station_sys::mkdir_p(real_sub), "mkdir real_store/nested")
+  debug_assert(station_sys::mkdir_p(real_threads), "mkdir real_store/threads")
+  debug_assert(station_sys::mkdir_p(archive_dir), "mkdir archive")
+  // archive/alias -> ../real_store/nested ; archive/threads -> alias/../threads
+  // POSIX resolves `alias` first (to real_store/nested), then `..` (to real_store), then `threads` (real_store/threads).
+  // Prematurely collapsing `alias/..` would turn `archive/threads` into `archive/threads` -> false ELOOP!
+  debug_assert(station_sys::symlink(real_sub, archive_dir + "/alias"), "symlink archive/alias")
+  debug_assert(station_sys::symlink("alias/../threads", archive_dir + "/threads"), "symlink archive/threads -> alias/../threads")
+  s12_write_zst(
+    real_threads + "/1.jsonl.zst",
+    "{\"thread\":1,\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"ann@x\",\"text\":\"resolved via alias dotdot\",\"attachments\":[],\"quotes\":[],\"at\":1001,\"ts\":\"1\"}\n",
+  )
+
+  let raw = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(raw.exec(s12_v12_ddl()).is_ok(), "v12 ddl")
+  debug_assert(raw.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at, archived_at) VALUES (1, 'chat', 'CHAT', 'alias-1', 'Alias', 1000, 2000)").is_ok(), "insert thread")
+  raw.close()
+
+  debug_assert(open_schema_db(path, 3000L).is_ok(), "open_schema_db must resolve alias/../threads without ELOOP")
+  debug_assert(!s12_exists(real_threads + "/1.jsonl.zst"), "source archive removed after commit")
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::user_version(db) is Ok(13), "upgraded to v13")
+  let got = match db.first("SELECT text FROM merged WHERE thread = 1 AND n = 1", []) {
+    Ok(Some(r)) => s12_row_str(r, "text")
+    _ => ""
+  }
+  debug_assert(got == "resolved via alias dotdot", "restored message: " + got)
+  db.close()
+  s12_cleanup(dir)
+}

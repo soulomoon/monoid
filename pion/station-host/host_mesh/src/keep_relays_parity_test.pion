@@ -1,0 +1,268 @@
+// Parity tests for `station/test/keep-relays.test.ts` in `host_mesh`:
+// - Relay token partial refusal leaves other relays given it and lets next token proceed.
+// - Turning still.fail's relays off/on and removing workspace relays updates endpoint + setRelayEntries.
+// - Relay entries synced on startup, cleared when `ours` disabled, restored when `ours` re-enabled.
+
+import "base_codec"
+import "host_shim"
+import "station_mesh"
+import "station_sys"
+
+fn krp_held(p : Plane) -> Array[String] {
+  match p.front { Some(f) => f.held; None => [] }
+}
+
+test "parity(keep-relays): partial relay token refusal leaves other relays given it and allows next token" {
+  let p = rt_settled("krp-partial-refuse")
+  p.take_relay_token("fresh", WR_SECS + 3600L, WR_SECS)
+  let held = krp_held(p)
+  debug_assert(held.length() == 2, "both R1 and R2 issued with fresh token")
+  debug_assert(held[0].contains("\"token\":\"fresh\"") && held[1].contains("\"token\":\"fresh\""), "both carry fresh token")
+  // R1 refuses, R2 succeeds.
+  let calls = p.ways_sync.relay_calls.keys()
+  for id in calls {
+    let (_, url) = p.ways_sync.relay_calls.get(id).unwrap_or(("", ""))
+    let err = if url == WR_R1 { "refused" } else { "" }
+    let _ = p.relay_completed(host_shim::ShellDone::{ id: id, error: err, json: "{}", bytes: None }, 1000L)
+  }
+  debug_assert(p.ways_sync.relay.given == "" && p.ways_sync.relay_retry > 0L, "partial refusal does not mark token fully given")
+  // Next token arrives immediately -> issued to both relays without being blocked by prior refusal.
+  p.take_relay_token("next", WR_SECS + 7200L, WR_SECS)
+  let after = krp_held(p)
+  debug_assert(after.length() == 4, "next token issued to both relays")
+  debug_assert(after[2].contains("\"token\":\"next\"") && after[3].contains("\"token\":\"next\""), "both carry next token")
+  rt_answer_all(p, "")
+  debug_assert(p.ways_sync.relay.given == "next", "next token settled")
+}
+
+test "parity(keep-relays): setRelayEntries synced on startup, cleared when ours turned off, restored when turned back on" {
+  let entry = "https://relay-cn.still.example"
+  let cloud_extra = ",\"ways\":{\"relays\":[\"" + WR_OWN + "\"],\"off\":[]},\"relay_entries\":[\"" + entry + "\"],\"relay_entry_targets\":{\"" + entry + "\":\"" + WR_R1 + "\"}"
+  let p = wr_plane(wr_cloud(cloud_extra), front=Some(FrontLink::new("/nonexistent/krp-entries.sock", 1)))
+  p.net.endpoint = 7L
+  p.ways_sync.bound = [WR_R1, WR_R2]
+  p.ways_sync.kept = []
+
+  // Startup sync: inserts WR_OWN, sets relay entries for WR_R1, and calls keep.
+  p.sync_bound_relays(WR_SECS)
+  let h1 = krp_held(p)
+  let mut saw_entries_start = false
+  for line in h1 {
+    if line.contains("\"op\":\"setRelayEntries\"") && line.contains(entry) && line.contains(WR_R1) {
+      saw_entries_start = true
+    }
+  }
+  debug_assert(saw_entries_start, "startup must sync relay_entries via setRelayEntries")
+  rt_answer_all(p, "")
+  debug_assert(p.ways_sync.entries_key != "", "entries_key recorded after completion")
+
+  // Turning off still.fail's relays (`ours`) removes R1 and R2 -> relay_entries cleared to [].
+  match p.ways.set_relays("w1", [WR_OWN], Some("Ada"), 1000L) { Ok(_) => (); Err(e) => panic(e) }
+  match p.ways.set_way("w1", "ours", false, 2000L) { Ok(_) => (); Err(e) => panic(e) }
+  let before_off = krp_held(p).length()
+  p.sync_bound_relays(WR_SECS)
+  let h2 = krp_held(p)
+  let mut saw_entries_cleared = false
+  let mut saw_remove_r1 = false
+  for i in before_off..<h2.length() {
+    if h2[i].contains("\"op\":\"setRelayEntries\"") && h2[i].contains("\"entries\":[]") {
+      saw_entries_cleared = true
+    }
+    if h2[i].contains("\"op\":\"removeRelay\"") && h2[i].contains(WR_R1) {
+      saw_remove_r1 = true
+    }
+  }
+  debug_assert(saw_remove_r1 && saw_entries_cleared, "turning ours off removes R1 and clears relay_entries")
+  rt_answer_all(p, "")
+  debug_assert(p.ways_sync.entries_key == "", "entries_key cleared")
+
+  // Turning `ours` back on -> R1/R2 inserted and relay_entries restored.
+  match p.ways.set_way("w1", "ours", true, 3000L) { Ok(_) => (); Err(e) => panic(e) }
+  let before_on = krp_held(p).length()
+  p.sync_bound_relays(WR_SECS)
+  let h3 = krp_held(p)
+  let mut saw_entries_restored = false
+  for i in before_on..<h3.length() {
+    if h3[i].contains("\"op\":\"setRelayEntries\"") && h3[i].contains(entry) && h3[i].contains(WR_R1) {
+      saw_entries_restored = true
+    }
+  }
+  debug_assert(saw_entries_restored, "turning ours back on restores relay_entries")
+  rt_answer_all(p, "")
+  debug_assert(p.ways_sync.entries_key != "", "entries_key restored")
+}
+
+test "parity(keep-relays): ProbeWatch/RelayRanker corroboration, exponential cooldown persistence across restarts, recent reach, and publicRelays wired in Plane" {
+  let dir = "/tmp/krp-watch-" + host_shim::pid().to_string()
+  let _ = station_sys::mkdir_p(dir + "/run")
+  let recover_path = relay_recover_file(dir)
+  let _ = station_sys::unlink(recover_path)
+
+  let r_a = "https://relay-a.still.example/"
+  let r_b = "https://relay-b.still.example/"
+  let r_c = "https://relay-c.still.example/"
+  let cloud_json = "{\"station\":\"st-a\",\"workspace\":\"w1\",\"origin\":\"https://cloud.still.example\",\"relay_urls\":[\"" + r_a + "\",\"" + r_b + "\",\"" + r_c + "\"],\"peers\":[],\"revocations\":[],\"joined\":[]}"
+  let make_plane = fn() -> Plane {
+    let pl = wr_plane(cloud_json, front=Some(FrontLink::new("/nonexistent/krp-watch.sock", 1)))
+    pl.net.endpoint = 9L
+    pl.ways_sync.relay.data = dir
+    pl.net.relay_sample.endpoint = 9L
+    pl.net.relay_sample.last_status = [
+      station_mesh::RelayStatusRow::{ url: r_a, connected: false, conflict: false },
+      station_mesh::RelayStatusRow::{ url: r_b, connected: false, conflict: false },
+      station_mesh::RelayStatusRow::{ url: r_c, connected: false, conflict: false },
+    ]
+    pl
+  }
+
+  let rank_fast_b = fn(rs : Array[String]) -> Array[station_mesh::RelayRankSample] {
+    let out : Array[station_mesh::RelayRankSample] = []
+    for u in rs {
+      let ms = if u == r_b { 12L } else if u == r_a { 180L } else { 45L }
+      out.push(station_mesh::RelayRankSample::{ relay: u, rtt_ms: Some(ms) })
+    }
+    out
+  }
+  let seq_ok = fn(_u : String) -> (Bool, Option[Int64]) { (true, Some(20L)) }
+  let seq_down = fn(_u : String) -> (Bool, Option[Int64]) { (false, None) }
+
+  let run_probes = fn(pl : Plane, now : Int64, reply_for : (String) -> (String, String)) -> Array[String] {
+    let probed : Array[String] = []
+    while pl.net.relay_sample.probe != 0L {
+      let id = pl.net.relay_sample.probe
+      let url = pl.net.relay_sample.probe_url
+      probed.push(url)
+      let (err, json) = reply_for(url)
+      let handled = pl.relay_sample_done(host_shim::ShellDone::{ id: id, error: err, json: json, bytes: None }, now)
+      debug_assert(handled, "probe completion handled by Plane")
+    }
+    probed
+  }
+
+  // 1. Corroboration: RelayRanker picks fastest relay r_b, issues publicRelays(false),
+  //    and failing r_b + ok r_c clears failures without recovery.
+  let p = make_plane()
+  p.relay_watch_check(0L, WR_SECS, rank_fast_b, seq_ok)
+  let h_pub = krp_held(p)
+  let mut saw_pub_false = false
+  for line in h_pub {
+    if line.contains("\"op\":\"publicRelays\"") && line.contains("\"on\":false") { saw_pub_false = true }
+  }
+  debug_assert(saw_pub_false, "Plane issued publicRelays(false) when relays answer")
+  debug_assert(p.net.relay_sample.ping_relay == "https://relay-b.still.example" && p.net.relay_sample.round_trip == 12L, "RelayRanker picked fastest r_b")
+  let probed0 = run_probes(p, 0L, fn(u : String) -> (String, String) {
+    if u == r_b { ("", "{\"ok\":false,\"stage\":\"endpoint_failed\"}") } else { ("", "{\"ok\":true}") }
+  })
+  debug_assert(probed0.length() == 2 && probed0[0] == r_b && probed0[1] == r_c, "corroborated r_b failure with r_c ok")
+  debug_assert(p.net.relay_sample.watch.failure_count() == 0 && p.net.relay_sample.recover_count == 0, "ok on r_c cleared failures")
+
+  // 2. Startup grace (2 min): 3 corroborated failures within first 2 min do NOT recover; 4th at 2 min recovers & persists cooldown (10 min).
+  let all_fail = fn(_u : String) -> (String, String) { ("", "{\"ok\":false,\"stage\":\"endpoint_failed\"}") }
+  for step in [30000L, 60000L, 90000L] {
+    p.relay_watch_check(step, WR_SECS, rank_fast_b, seq_ok)
+    let ps = run_probes(p, step, all_fail)
+    debug_assert(ps.length() == 3, "three relays corroborate failure each tick")
+  }
+  debug_assert(p.net.relay_sample.recover_count == 0, "no recovery during 2-minute startup grace")
+  p.inbox.set_restart_front_fd(42)
+  p.relay_watch_check(120000L, WR_SECS, rank_fast_b, seq_ok)
+  let _ = run_probes(p, 120000L, all_fail)
+  debug_assert(p.net.relay_sample.recover_count == 1, "recovered at 2 min")
+  debug_assert(p.net.relay_sample.restart_front_requested == 1, "Recover requested real launcher restartFront on front-backed Plane")
+  let kept1 = load_relay_recover_file(recover_path)
+  match kept1 {
+    Some(st) => debug_assert(st.last_recover_at == 120000L && st.cooldown_ms == 600000L, "persisted 10 min cooldown at 2 min")
+    None => panic("expected persisted relay-probe-recover.json")
+  }
+
+  // 3. Restarted Plane loads persisted cooldown: holds off past its own 2-min grace until 12 min, then doubles cooldown to 20 min.
+  //    Without launcher control fd, front-backed Recover issues {"op":"close"} to front control channel.
+  let p2 = make_plane()
+  p2.relay_watch_check(150000L, WR_SECS, rank_fast_b, seq_ok)
+  let _ = run_probes(p2, 150000L, all_fail)
+  for step in [420000L, 450000L, 480000L] {
+    p2.relay_watch_check(step, WR_SECS, rank_fast_b, seq_ok)
+    let _ = run_probes(p2, step, all_fail)
+  }
+  debug_assert(p2.net.relay_sample.recover_count == 0, "restarted Plane honors persisted 10 min cooldown")
+  let before_close = krp_held(p2).length()
+  p2.relay_watch_check(720000L, WR_SECS, rank_fast_b, seq_ok)
+  let _ = run_probes(p2, 720000L, all_fail)
+  debug_assert(p2.net.relay_sample.recover_count == 1, "recovered at 12 min once persisted cooldown elapsed")
+  let after_close = krp_held(p2)
+  let mut saw_front_close = false
+  for i in before_close..<after_close.length() {
+    if after_close[i].contains("\"op\":\"close\"") { saw_front_close = true }
+  }
+  debug_assert(saw_front_close, "front-backed Plane without launcher fd sends op:close on Recover")
+  match load_relay_recover_file(recover_path) {
+    Some(st) => debug_assert(st.last_recover_at == 720000L && st.cooldown_ms == 1200000L, "cooldown doubled to 20 min and persisted")
+    None => panic("expected doubled persisted cooldown")
+  }
+
+  // 4. Recent incoming relay connection via real front accept (f.vias["relay"] -> conn_value("via") -> accepted -> note_relay_reach)
+  //    clears failures and clears persisted cooldown once elapsed.
+  match p2.front {
+    Some(f) => {
+      f.vias.set(77L, "relay")
+      f.remotes.set(77L, "peer-remote")
+      f.alpns.set(77L, "stillfail/station/1")
+    }
+    None => panic("expected front on p2")
+  }
+  p2.net.accepting = 9001L
+  let _ = p2.peer_completed(host_shim::ShellDone::{ id: 9001L, error: "", json: "{\"id\":77}", bytes: None }, 1920000L, WR_SECS)
+  debug_assert(p2.net.relay_sample.last_relay_reach_at == Some(1920000L), "real accept via=relay recorded last_relay_reach_at")
+  p2.relay_watch_check(1950000L, WR_SECS, rank_fast_b, seq_ok)
+  debug_assert(p2.net.relay_sample.probe == 0L, "recent relay reach skips probe")
+  debug_assert(load_relay_recover_file(recover_path).is_none(), "persisted cooldown file removed once cooled down")
+
+  // 4b. Direct (non-front) Plane: relay_watch_tick issues real GET /generate_204 pings, ranks by real measured RTT (no fake 1ms),
+  //     turns publicRelays(true) when all pings fail, and closes wedged endpoint on Recover.
+  let p3 = wr_plane(cloud_json)
+  p3.net.endpoint = 9L
+  p3.ways_sync.relay.data = dir
+  p3.net.relay_sample.endpoint = 9L
+  p3.inbox.listening.store(1)
+  p3.net.relay_sample.last_status = [
+    station_mesh::RelayStatusRow::{ url: r_a, connected: false, conflict: false },
+    station_mesh::RelayStatusRow::{ url: r_b, connected: false, conflict: false },
+    station_mesh::RelayStatusRow::{ url: r_c, connected: false, conflict: false },
+  ]
+  let settle_pings = fn(pl : Plane, start_ms : Int64, ok : Bool) -> Unit {
+    let ids = pl.net.relay_sample.ping_inflight.keys()
+    debug_assert(ids.length() == 3, "relay_watch_tick issued 3 real fetch pings")
+    for id in ids {
+      let (u, _) = pl.net.relay_sample.ping_inflight.get(id).unwrap_or(("", 0L))
+      let rtt = if u.starts_with(r_b) { 25L } else if u.starts_with(r_a) { 140L } else { 60L }
+      let resp = if ok { "{\"status\":204}" } else { "{\"status\":503}" }
+      let handled = pl.relay_sample_done(host_shim::ShellDone::{ id: id, error: "", json: resp, bytes: None }, start_ms + rtt)
+      debug_assert(handled, "ping fetch completion handled")
+    }
+  }
+  for step in [0L, 30000L, 60000L, 90000L, 120200L] {
+    p3.relay_watch_tick(step, WR_SECS)
+    settle_pings(p3, step, true)
+    if step == 0L {
+      debug_assert(p3.net.relay_sample.ping_relay == "https://relay-b.still.example" && p3.net.relay_sample.round_trip == 25L, "real measured RTT 25ms recorded, got relay=" + p3.net.relay_sample.ping_relay + " rtt=" + p3.net.relay_sample.round_trip.to_string())
+    }
+    let _ = run_probes(p3, step + 150L, all_fail)
+  }
+  debug_assert(p3.net.relay_sample.recover_count == 1 && p3.net.endpoint == -1L && p3.inbox.listening.load() == 0, "direct Plane Recover: rc=" + p3.net.relay_sample.recover_count.to_string() + " ep=" + p3.net.endpoint.to_string() + " lst=" + p3.inbox.listening.load().to_string() + " fails=" + p3.net.relay_sample.watch.failure_count().to_string())
+
+  // 5. All relays down triggers publicRelays(true) and skips probing.
+  let before_down = krp_held(p2).length()
+  let rank_none = fn(_rs : Array[String]) -> Array[station_mesh::RelayRankSample] { [] }
+  p2.relay_watch_check(1980000L, WR_SECS, rank_none, seq_down)
+  let after_down = krp_held(p2)
+  let mut saw_pub_true = false
+  for i in before_down..<after_down.length() {
+    if after_down[i].contains("\"op\":\"publicRelays\"") && after_down[i].contains("\"on\":true") { saw_pub_true = true }
+  }
+  debug_assert(saw_pub_true && p2.net.relay_sample.probe == 0L, "all relays down turns on publicRelays and skips probe")
+
+  // 6. Corrupt / unreadable recover file loads as None.
+  let _ = station_sys::write_file_atomic(recover_path, "{not json".to_bytes(), mode=384)
+  debug_assert(load_relay_recover_file(recover_path).is_none(), "corrupt recover file is None")
+  let _ = station_sys::unlink(recover_path)
+}

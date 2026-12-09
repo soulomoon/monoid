@@ -35,6 +35,7 @@ export type AuthBoundary = {
   dependentVaultGens?: Record<string, number>;
   scopes?: Record<string, number>;
   vaults?: Record<string, number>;
+  vaultsAll?: Record<string, number>;
 };
 
 /// Optional connection and generation identity carried on subscription messages.
@@ -125,9 +126,11 @@ export const TOPICS = {
   profilePace: { station: S },
   // What of a station moves to another (`to`, its id; "" none chosen yet), the items of `module` open, `limit` of them
   // (move.ts: a page at a time as its list is scrolled, MOVE_SHOWN_MOST at most).
-  stationMove: { station: S, to: ["string", "def"], module: ["string", "def"], limit: ["u32", "skip"] },
+  stationMove: { station: S, to: ["string", "def"], module: ["string", "def"], limit: ["u32", "skip"], targetsOnly: ["bool", "skipFalse"] },
   net: { station: S },
   way: { station: S },
+  // A workspace's Hub link as it is sampled while its row shows (station/hub-shown.ts): the `hub` view's.
+  hubNet: { workspace: S },
   threads: { station: S },
   thread: { station: S, thread: ["u64", "req"] },
   letters: { station: S, thread: ["u64", "req"] },
@@ -145,6 +148,7 @@ export const TOPICS = {
   adminOverview: { account: S },
   adminRelays: { account: S, range: ["string", "skip"] },
   adminHubLoad: { account: S, range: ["string", "skip"] },
+  adminClientMetrics: { account: S, range: ["string", "skip"] },
   // (how many of its rows go out is no part of it: its window, `chats.window`, views.ts Views `chatsWindow`)
   chats: {
     scope: S,
@@ -164,6 +168,8 @@ export const TOPICS = {
   // offers only as it is pressed, held, swiped or pointed at (its menu, its swipe's question, its time), asked as that
   // begins and held while it is open (apps/mbui sfbase rows.mbt `whole_row`). Null where the station lists no such chat.
   chatRow: { station: S, session: S },
+  // Compact watched-chat projection for native background live notifications (emitted while unseen).
+  chatWatch: { station: S, session: S },
   // A list's stations, each its row (StationRow); one station's page asks that station (StationView), one part of its
   // overview `stationPart` (`part`: one of STATION_PARTS). (`stationsWhole`, the rows with the pages and the models
   // each can run, is the core's own: views/views.ts; no UI asks it.)
@@ -177,6 +183,8 @@ export const TOPICS = {
   // The Profile overview's pools (views/profiles-overview.ts), and what each station said of its accounts' last hours
   // (GET /profiles/pace), read while the overview shows.
   profilesOverview: { scope: S },
+  // The overview's 模型缓存 over one span (`span`: h6, h24, d7; views/model-cache.ts), of the same stations' hours.
+  modelCache: { scope: S, span: S },
   // A list's connects, each its row (ConnectRow); one connect's page asks that connect (ConnectView), and a
   // single-session one's page what its choice of a session lists, `connectCandidates`, while it can open that choice.
   connects: { scope: S, mine: ["bool", "def"] },
@@ -187,6 +195,8 @@ export const TOPICS = {
   agentCard: { station: S, key: S },
   stationNet: { station: S },
   stationDiag: { station: S },
+  // The workspace's Monoid Hub as a row of its own on the stations list and its page (HubView), null where it has none.
+  hub: { scope: S },
   status: { workspace: ["string", "skip"] },
   notices: { workspace: ["string", "skip"] },
   connection: { station: S },
@@ -195,8 +205,8 @@ export const TOPICS = {
   notify: { workspace: ["string", "skip"] },
   chatSearch: { scope: S, query: ["string", "def"], station: ["string", "skip"], exclude: ["string", "skip"], limit: ["u32", "skip"], messages: ["u32", "skip"], elsewhere: ["bool", "skipFalse"] },
   archivedRows: { station: S },
-  archive: { scope: S, q: ["string", "skip"], limit: ["u32", "skip"] },
-  search: { scope: S, query: ["string", "def"], kind: ["string", "skip"], limit: ["u32", "skip"] },
+  archive: { scope: S, q: ["string", "skip"], limit: ["u32", "skip"], project: ["string", "skip"], tag: ["string", "skip"] },
+  search: { scope: S, query: ["string", "def"], kind: ["string", "skip"], limit: ["u32", "skip"], elsewhere: ["bool", "skip"] },
   stationSearch: { station: S, q: S, kind: ["string", "skip"], limit: ["u32", "skip"], archived: ["bool", "skipFalse"] },
   linkPreview: { station: S, url: S },
   filePeek: { station: S, key: S, path: S, line: ["u32", "skip"] },
@@ -218,11 +228,11 @@ export const TOPICS = {
   chatOutline: { station: S, thread: ["u64", "req"] },
   chatSubchats: { station: S, thread: ["u64", "opt"], session: ["string", "opt"], q: S },
   imageNear: { station: S, thread: ["u64", "opt"], session: ["string", "opt"], path: S, at: ["string", "skip"] },
-  longJobs: { scope: S },
+  longJobs: { scope: S, every: ["bool", "skipFalse"] },
   stationUsage: { station: S },
   stationWorkload: { station: S, from: ["u64", "req"], to: ["u64", "req"], stepMs: ["u32", "req"] },
   stationRates: { station: S },
-  usage: { scope: S, days: ["u32", "skip"], split: ["string", "skip"], only: ["object", "skip"], day: ["string", "skip"], all: ["bool", "skip"], prices: ["bool", "skip"] },
+  usage: { scope: S, days: ["u32", "skip"], split: ["string", "skip"], only: ["object", "skip"], day: ["string", "skip"], all: ["bool", "skip"], prices: ["bool", "skip"], autoToOwner: ["bool", "skip"] },
   usageWorkload: { scope: S, days: ["u32", "skip"], day: ["string", "skip"], station: ["string", "skip"] },
   agentRates: { scope: S },
   fleet: { scope: S },
@@ -260,12 +270,17 @@ export const TOPICS = {
   screenCard: { station: S, screen: S },
   terminalCard: { station: S, terminal: S },
   lockDraft: { workspace: S },
+  lockLive: { workspace: S },
   lockPrompts: {},
   vaults: { workspace: S },
   passwords: { workspace: S },
+  /// A workspace's plugins installed on one of its stations (its id), a page of rows at a time (views/plugins.ts).
+  plugins: { workspace: S, station: S, page: ["u32", "skip"] },
+  /// One plugin installed on a station, whole (views/plugins.ts).
+  plugin: { workspace: S, station: S, id: S },
   vaultItems: { workspace: S, vault: S },
   driveTransfers: { workspace: S },
-  driveBrowse: { owner: S, place: S, view: S, station: S, root: S, path: ["string", "def"], write: ["bool", "skipFalse"] },
+  driveBrowse: { owner: S, place: S, view: S, station: S, root: S, path: ["string", "def"], write: ["bool", "skipFalse"], filter: ["string", "skip"] },
   filesTabs: { workspace: S },
   downloads: {},
   vaultUses: { workspace: S, vault: S, item: S },
@@ -321,6 +336,38 @@ export function parseTopic(raw: unknown): Topic | null {
 
 /// A topic by its params: one key per topic, whatever order its params came in.
 export function topicKey(topic: Topic): string {
+  let k1: string | undefined;
+  let k2: string | undefined;
+  let k3: string | undefined;
+  let n = 0;
+  for (const k in topic) {
+    if (!Object.prototype.hasOwnProperty.call(topic, k)) continue;
+    const v = topic[k];
+    if (v === undefined) continue;
+    if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean" && v !== null) return toJson(topic);
+    if (n === 0) k1 = k;
+    else if (n === 1) k2 = k;
+    else if (n === 2) k3 = k;
+    else return toJson(topic);
+    n++;
+  }
+  if (n === 1 && k1 === "topic") return `{"topic":${JSON.stringify(topic.topic)}}`;
+  if (n === 2) {
+    if ((k1 === "topic" && k2 === "station") || (k1 === "station" && k2 === "topic")) {
+      return `{"station":${JSON.stringify(topic.station)},"topic":${JSON.stringify(topic.topic)}}`;
+    }
+    if ((k1 === "topic" && k2 === "workspace") || (k1 === "workspace" && k2 === "topic")) {
+      return `{"topic":${JSON.stringify(topic.topic)},"workspace":${JSON.stringify(topic.workspace)}}`;
+    }
+  }
+  if (
+    n === 3 &&
+    (k1 === "topic" || k2 === "topic" || k3 === "topic") &&
+    (k1 === "station" || k2 === "station" || k3 === "station") &&
+    (k1 === "key" || k2 === "key" || k3 === "key")
+  ) {
+    return `{"key":${JSON.stringify(topic.key)},"station":${JSON.stringify(topic.station)},"topic":${JSON.stringify(topic.topic)}}`;
+  }
   return toJson(topic);
 }
 
@@ -329,7 +376,7 @@ export function sameTopic(a: Topic, b: Topic): boolean {
 }
 
 const STATION_TOPICS = new Set(["link", "overview", "sessions", "host", "hostLive", "net", "way", "threads", "chatRows", "jobs", "archivedRows", "stationUsage", "stationWorkload", "stationRates", "stationResources", "session", "live", "thread", "letters", "slackApp", "jobLog", "drive", "screens", "terminals", "screenCard", "terminalCard", "machineLogins", "machineLogin", "machineLoginScreen", "stationSearch", "memory", "presets", "profilePace", "stationMove", "linkPreview", "filePeek", "messagePeek", "chatPeek"]);
-const VIEWS = new Set(["chats", "chatRow", "stations", "station", "stationPart", "profiles", "profile", "connects", "connect", "connectCandidates", "chat", "history", "agentCard", "stationNet", "stationDiag", "chatSearch", "search", "archive", "chatJobs", "chatLetters", "chatThings", "chatOutline", "chatSubchats", "imageNear", "longJobs", "workspaceMarks", "decisions", "usage", "usageWorkload", "agentRates", "fleet", "stationUpdates", "settings", "resources", "adminList", "adminItem", "adminOverview", "adminRelays", "adminHubLoad", "workspaceWays", "projects", "project", "tags"]);
+const VIEWS = new Set(["chats", "chatRow", "chatWatch", "stations", "station", "stationPart", "profiles", "profile", "connects", "connect", "connectCandidates", "chat", "history", "agentCard", "stationNet", "stationDiag", "chatSearch", "search", "archive", "chatJobs", "chatLetters", "chatThings", "chatOutline", "chatSubchats", "imageNear", "longJobs", "workspaceMarks", "decisions", "usage", "usageWorkload", "agentRates", "fleet", "stationUpdates", "settings", "resources", "adminList", "adminItem", "adminOverview", "adminRelays", "adminHubLoad", "adminClientMetrics", "workspaceWays", "projects", "project", "tags", "hub"]);
 
 /// The station a station topic belongs to; null for the account topics, the core's own and the views.
 export function topicStation(topic: Topic): string | null {

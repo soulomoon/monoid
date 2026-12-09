@@ -1,0 +1,346 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_sessions_host"
+import "station_sys"
+
+// Off-actor `store.jobsEnds` reader for `#remote` (`jobs/remote.ts` `readJobsEnds`).
+// Runs SQLite reads on a dedicated `PRAGMA query_only = ON` connection inside `WaitPool`
+// and overlays live in-memory `JobManager` entries back on the sessions actor.
+
+struct RemoteJobsEndsJob {
+  id : Int64
+  db_path : String
+  ids : Array[String]
+  box : host_runtime::Mailbox[Request]
+}
+
+struct RemoteJobsEndsDesk {
+  mut waits : Option[WaitPool]
+  waiters : Map[Int64, (Array[String], (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit)]
+  mut next : Int64
+}
+
+fn RemoteJobsEndsDesk::new() -> RemoteJobsEndsDesk {
+  RemoteJobsEndsDesk::{ waits: None, waiters: Map::new(), next: 0L }
+}
+
+fn extract_jobs_ends_ids(ids_json : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  match ids_json {
+    Arr(items) => {
+      for v in items {
+        match v {
+          Str(id) if id != "" && !seen.contains(id) => {
+            seen.set(id, true)
+            out.push(id)
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn query_remote_jobs_ends_db(db : sql_db::Db, ids : Array[String]) -> Result[base_codec::Json, String] {
+  let id_jsons : Array[base_codec::Json] = []
+  for id in ids { id_jsons.push(base_codec::json_str(id)) }
+  match readops_core::jobs_ends(db, base_codec::json_obj([("ids", base_codec::json_arr(id_jsons))])) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(readops_core::read_error_message(e))
+  }
+}
+
+fn query_remote_jobs_ends_ro(db_path : String, ids : Array[String]) -> Result[base_codec::Json, String] {
+  if ids.length() == 0 { return Ok(base_codec::json_obj([])) }
+  let ro = match sql_db::Db::attach(db_path, wait_ms=250) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  match ro.exec("PRAGMA query_only = ON;") {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = ro.close()
+      return Err(e.message)
+    }
+  }
+  let res = query_remote_jobs_ends_db(ro, ids)
+  let _ = ro.close()
+  res
+}
+
+fn overlay_jobs_ends(db_json : base_codec::Json, jobs : station_jobs::JobManager, ids : Array[String]) -> base_codec::Json {
+  match db_json {
+    base_codec::Json::Obj(pairs) => {
+      let merged : Array[(String, base_codec::Json)] = []
+      let at : Map[String, Int] = Map::new()
+      for pair in pairs {
+        at.set(pair.0, merged.length())
+        merged.push(pair)
+      }
+      for id in ids {
+        match jobs.get(id) {
+          Some(j) => {
+            let entry = base_codec::json_obj([
+              ("state", base_codec::json_str(state_name(j.state))),
+              ("endedAt", opt_i64(j.ended_at)),
+            ])
+            match at.get(id) {
+              Some(idx) => merged[idx] = (id, entry)
+              None => {
+                at.set(id, merged.length())
+                merged.push((id, entry))
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      base_codec::json_obj(merged)
+    }
+    other => other
+  }
+}
+
+fn remote_store_jobs_ends(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  ids_json : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  let ids = extract_jobs_ends_ids(ids_json)
+  if ids.length() == 0 { return Ok(base_codec::json_obj([])) }
+  let raw = match query_remote_jobs_ends_db(db, ids) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  Ok(overlay_jobs_ends(raw, jobs, ids))
+}
+
+fn RemoteJobsEndsJob::run_with(
+  self : RemoteJobsEndsJob,
+  lookup : (Array[String]) -> Result[base_codec::Json, String],
+) -> Unit {
+  let res = match lookup(self.ids) {
+    Ok(v) => Ok(base_codec::json_stringify(v))
+    Err(e) => Err(e)
+  }
+  if self.box.send(Request::RemoteJobsEndsDone(self.id, res)) { wake() }
+}
+
+fn RemoteJobsEndsJob::run(self : RemoteJobsEndsJob) -> Unit {
+  let db_path = self.db_path
+  self.run_with(fn(ids : Array[String]) -> Result[base_codec::Json, String] {
+    query_remote_jobs_ends_ro(db_path, ids)
+  })
+}
+
+fn RemoteJobsEndsJob::refuse(self : RemoteJobsEndsJob) -> Unit {
+  if self.box.try_send(Request::RemoteJobsEndsDone(self.id, Err("station is stopping"))) { wake() }
+}
+
+fn RemoteJobsEndsDesk::start(
+  self : RemoteJobsEndsDesk,
+  data : String,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  box : host_runtime::Mailbox[Request],
+  args : Array[base_codec::Json],
+  reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit,
+) -> Unit {
+  let ids = extract_jobs_ends_ids(arg(args, 0))
+  if ids.length() == 0 {
+    reply(Ok(base_codec::json_obj([])))
+    return
+  }
+  match self.waits {
+    Some(waits) => {
+      self.next += 1L
+      let req_id = self.next
+      self.waiters.set(req_id, (ids, reply))
+      let job = RemoteJobsEndsJob::{ id: req_id, db_path: data + "/stillfail.db", ids: ids, box: box }
+      if !waits.submit(Job::RemoteJobsEnds(job)) {
+        self.waiters.remove(req_id)
+        reply(Err(rpc_err("the station is busy; ask again shortly")))
+      }
+    }
+    None => match remote_store_jobs_ends(db, jobs, arg(args, 0)) {
+      Ok(res) => reply(Ok(res))
+      Err(msg) => reply(Err(rpc_err(msg)))
+    }
+  }
+}
+
+fn RemoteJobsEndsDesk::finish(
+  self : RemoteJobsEndsDesk,
+  jobs : station_jobs::JobManager,
+  req_id : Int64,
+  res : Result[String, String],
+) -> Unit {
+  match self.waiters.get(req_id) {
+    Some((ids, done)) => {
+      self.waiters.remove(req_id)
+      match res {
+        Ok(raw) => match base_codec::json_parse(raw) {
+          Ok(db_json) => done(Ok(overlay_jobs_ends(db_json, jobs, ids)))
+          Err(e) => done(Err(rpc_err("invalid jobsEnds payload: " + e)))
+        }
+        Err(msg) => done(Err(rpc_err(msg)))
+      }
+    }
+    None => ()
+  }
+}
+
+fn RemoteJobsEndsDesk::close(self : RemoteJobsEndsDesk) -> Unit {
+  for req_id in self.waiters.keys() {
+    match self.waiters.get(req_id) {
+      Some((_, done)) => {
+        self.waiters.remove(req_id)
+        done(Err(rpc_err("station stopping")))
+      }
+      None => ()
+    }
+  }
+}
+
+fn Remoting::start_jobs_ends(
+  self : Remoting,
+  args : Array[base_codec::Json],
+  reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit,
+) -> Unit {
+  self.jobs_ends.start(self.data, self.db, self.jobs, self.box, args, reply)
+}
+
+fn Remoting::finish_jobs_ends(self : Remoting, req_id : Int64, res : Result[String, String]) -> Unit {
+  self.jobs_ends.finish(self.jobs, req_id, res)
+}
+
+// Off-actor `WaitPool` job copying a local/sandbox upload source file into `<real_self>/spool/.part.<rand>`
+// in 256 KiB chunks so the sessions actor performs zero blocking file I/O and receives exactly ONE `MESH_WAKE`.
+struct LocalUploadCopyJob {
+  real_root : String
+  src_rel : String
+  real_self : String
+  part_seq : Int64
+  stop_tok : host_runtime::CancelToken
+  reply : host_mesh::Reply
+}
+
+struct LocalUploadInFlight {
+  real_self : String
+  ro : station_sys::ReadOnlyFile
+  total : Int64
+  offset : Int64
+  part_rel : String
+  part_fd : Int64
+  stop_tok : host_runtime::CancelToken
+  reply : host_mesh::Reply
+}
+
+fn LocalUploadCopyJob::refuse(self : LocalUploadCopyJob) -> Unit {
+  self.reply.tell(Err("station stopping"))
+}
+
+// Opens source + temp spool file and copies at most the first 256 KiB chunk; returns `Some(in_flight)` if more
+// chunks remain (or `None` once already completed/errored and replied). Used directly by `run` and by barrier tests.
+fn LocalUploadCopyJob::open_and_copy_first_chunk(self : LocalUploadCopyJob) -> Option[LocalUploadInFlight] {
+  if host_runtime::cancelled(self.stop_tok) {
+    self.reply.tell(Err("bulk task cancelled"))
+    return None
+  }
+  let ro = match station_sys::file_open_ro_under_nofollow(self.real_root, self.src_rel) {
+    Ok(f) => f
+    Err(_) => { self.reply.tell(Err("input must be a regular file of at most 1 GiB")); return None }
+  }
+  let total = ro.size
+  if total > MAX_FILE {
+    let _ = ro.close()
+    self.reply.tell(Err("input must be a regular file of at most 1 GiB"))
+    return None
+  }
+  let (part_rel, part_fd) = match open_excl_part_under_root(self.real_self, "spool/up", self.part_seq) {
+    Ok(v) => v
+    Err(e) => { let _ = ro.close(); self.reply.tell(Err(e)); return None }
+  }
+  let take = if total > CHUNK.to_int64() { CHUNK } else { total.to_int() }
+  if take > 0 {
+    let chunk = match read_ro_exact(ro, 0L, take.to_int64()) {
+      Ok(b) => b
+      Err(e) => {
+        let _ = ro.close()
+        let _ = station_sys::file_rw_close(part_fd)
+        let _ = station_sys::unlink_under_nofollow(self.real_self, part_rel)
+        self.reply.tell(Err(e))
+        return None
+      }
+    }
+    match station_sys::file_pwrite(part_fd, 0L, chunk) {
+      Ok(_) => ()
+      Err(_) => {
+        let _ = ro.close()
+        let _ = station_sys::file_rw_close(part_fd)
+        let _ = station_sys::unlink_under_nofollow(self.real_self, part_rel)
+        self.reply.tell(Err("cannot write temporary upload file"))
+        return None
+      }
+    }
+  }
+  let next_off = take.to_int64()
+  if next_off < total {
+    return Some(LocalUploadInFlight::{ real_self: self.real_self, ro, total, offset: next_off, part_rel, part_fd, stop_tok: self.stop_tok, reply: self.reply })
+  }
+  let _ = ro.close()
+  if !station_sys::file_rw_close(part_fd) {
+    let _ = station_sys::unlink_under_nofollow(self.real_self, part_rel)
+    self.reply.tell(Err("cannot flush temporary upload file"))
+    return None
+  }
+  let ok = base_codec::json_obj([("part_rel", base_codec::json_str(part_rel)), ("size", base_codec::json_int64(total))])
+  self.reply.tell(Ok(host_mesh::PeerAnswer::of(ok, None)))
+  None
+}
+
+fn LocalUploadInFlight::finish(self : LocalUploadInFlight) -> Unit {
+  let abort = fn(msg : String) -> Unit {
+    let _ = self.ro.close()
+    let _ = station_sys::file_rw_close(self.part_fd)
+    let _ = station_sys::unlink_under_nofollow(self.real_self, self.part_rel)
+    self.reply.tell(Err(msg))
+  }
+  let mut off = self.offset
+  while off < self.total {
+    if host_runtime::cancelled(self.stop_tok) { abort("bulk task cancelled"); return }
+    let rem = self.total - off
+    let take = if rem > CHUNK.to_int64() { CHUNK } else { rem.to_int() }
+    let chunk = match read_ro_exact(self.ro, off, take.to_int64()) {
+      Ok(b) => b
+      Err(e) => { abort(e); return }
+    }
+    match station_sys::file_pwrite(self.part_fd, off, chunk) {
+      Ok(_) => ()
+      Err(_) => { abort("cannot write temporary upload file"); return }
+    }
+    off += take.to_int64()
+  }
+  let _ = self.ro.close()
+  if !station_sys::file_rw_close(self.part_fd) {
+    let _ = station_sys::unlink_under_nofollow(self.real_self, self.part_rel)
+    self.reply.tell(Err("cannot flush temporary upload file"))
+    return
+  }
+  let ok = base_codec::json_obj([("part_rel", base_codec::json_str(self.part_rel)), ("size", base_codec::json_int64(self.total))])
+  self.reply.tell(Ok(host_mesh::PeerAnswer::of(ok, None)))
+}
+
+fn LocalUploadCopyJob::run(self : LocalUploadCopyJob) -> Unit {
+  match self.open_and_copy_first_chunk() {
+    Some(inflight) => inflight.finish()
+    None => ()
+  }
+}

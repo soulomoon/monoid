@@ -1,0 +1,629 @@
+// Guarded card restatement (`begin_card_edit_scan`, `end_card_edit_scan`,
+// `restate_queued_card`, `save_card_outcome`) matching `station/src/store/store.ts`.
+// All transactions go through `sql_db::Db::tx` / `Db::savepoint_err` (zero raw tx SQL).
+
+import "base_codec"
+import "sql_db"
+
+pub struct CardEditScan {
+  pub thread : Int64
+  pub ts : String
+  pub agent : String
+  pub target : String
+  pub token : String
+  pub schema : Int64
+}
+
+pub struct CardEditPrepared {
+  pub scan : CardEditScan
+  pub card : Option[String]
+  pub edit : Option[Option[String]]
+}
+
+pub struct RestateApplied {
+  pub thread : Int64
+  pub edit_n : Int64
+  pub target_n : Int64
+  pub author_kind : String
+  pub author : String
+  pub text : String
+  pub card_json : String
+  pub at : Int64
+  pub closed_n : Option[Int64]
+  pub discarded : Bool
+}
+
+pub enum RestateResult {
+  Applied(RestateApplied)
+  AlreadyDone
+  Pending
+}
+
+struct RestateMessage {
+  n : Int64
+  author_kind : String
+  author : String
+  text : Option[String]
+  attachments : Option[String]
+  quotes : Option[String]
+  card : base_codec::Json
+}
+
+/// Run `body` with `PRAGMA busy_timeout = 0` so an external writer causes an immediate
+/// `SQLITE_BUSY` yield, always restoring the original `busy_timeout`.
+pub fn try_now_db[T](
+  db : sql_db::Db,
+  body : () -> Result[T, sql_db::SqlError],
+) -> Result[T, sql_db::SqlError] {
+  let prev = match db.first("PRAGMA busy_timeout", [])? {
+    Some(r) => row_i64(r, "timeout", 5000L).to_int()
+    None => 5000
+  }
+  db.exec("PRAGMA busy_timeout = 0")?
+  let res = body()
+  let _ = db.exec("PRAGMA busy_timeout = " + prev.to_string())
+  res
+}
+
+fn next_restate_token(db : sql_db::Db) -> Result[String, sql_db::SqlError] {
+  match db.first("SELECT lower(hex(randomblob(16))) AS tok", [])? {
+    Some(r) => {
+      let tok = row_str(r, "tok", "")
+      if tok.length() == 32 {
+        Ok(tok)
+      } else {
+        Err(sql_db::sql_error(1, "failed to generate 16-byte random guard token"))
+      }
+    }
+    None => Err(sql_db::sql_error(1, "failed to generate 16-byte random guard token"))
+  }
+}
+
+/// Save a request, close its card when requested, and enqueue the outcome in one write
+/// transaction. Refuses to run inside an already-open outer transaction so callers
+/// cannot defer store notifications arbitrarily.
+pub fn save_card_outcome(
+  db : sql_db::Db,
+  thread : Int64,
+  ts : String,
+  agent : String,
+  field : String,
+  close : Bool,
+  outcome_json : String,
+  now_ms : Int64,
+  save : (sql_db::Db) -> Result[Unit, sql_db::SqlError],
+) -> Result[(String, Option[Int64]), sql_db::SqlError] {
+  if !db.autocommit() {
+    return Err(sql_db::sql_error(1, "card outcome save must run outside an existing transaction"))
+  }
+  db.tx(fn(t : sql_db::Db) -> Result[(String, Option[Int64]), sql_db::SqlError] {
+    let mut closed_n : Option[Int64] = None
+    let id = save_with_card_outcome(
+      t,
+      thread,
+      ts,
+      agent,
+      field,
+      close,
+      outcome_json,
+      fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        save(tx)?
+        if close {
+          match tx.first(
+            "SELECT n FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' AND author_kind='agent' AND author=?3 AND card IS NOT NULL",
+            [sql_db::int64_to_json(thread), base_codec::json_str(ts), base_codec::json_str(agent)],
+          )? {
+            Some(r) => {
+              let n_val = row_i64(r, "n", 0L)
+              let inserted = tx.run(
+                "INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,?3,?4)",
+                [
+                  sql_db::int64_to_json(thread),
+                  sql_db::int64_to_json(n_val),
+                  base_codec::json_str(agent),
+                  sql_db::int64_to_json(now_ms),
+                ],
+              )?
+              if inserted > 0 {
+                closed_n = Some(n_val)
+              }
+            }
+            None => ()
+          }
+        }
+        Ok(())
+      },
+    )?
+    Ok((id, closed_n))
+  })
+}
+
+/// Register a `card_scan_guard` before paging through older card edits for `item`.
+/// Yields immediately with `SQLITE_BUSY` if another writer holds the database lock.
+pub fn begin_card_edit_scan(
+  db : sql_db::Db,
+  item : CardOutcome,
+  token_override : Option[String] = None,
+) -> Result[Option[CardEditScan], sql_db::SqlError] {
+  try_now_db(db, fn() -> Result[Option[CardEditScan], sql_db::SqlError] {
+    let tj = sql_db::int64_to_json(item.thread)
+    let first = match db.first(
+      "SELECT CAST(n AS TEXT) AS n FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' AND author_kind='agent' AND author=?3 AND card IS NOT NULL",
+      [tj, base_codec::json_str(item.ts), base_codec::json_str(item.agent)],
+    )? {
+      Some(r) => r
+      None => return Ok(None)
+    }
+    let target = row_str(first, "n", "")
+    let checked = ensure_card_scan_guard(db)?
+    let token = match token_override {
+      Some(t) => t
+      None => next_restate_token(db)?
+    }
+    let registered = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+      if restate_guard_schema(t)? != checked {
+        return Ok(false)
+      }
+      let has_ts = if t.has_schema("index", "entries_ts")? { 1 } else { 0 }
+      let _ = t.run(
+        "UPDATE card_scan_meta SET schema_version=?1,has_ts_index=?2 WHERE id=1 AND (schema_version<>?1 OR has_ts_index<>?2)",
+        [sql_db::int64_to_json(checked), base_codec::json_int(has_ts)],
+      )?
+      let _ = t.run(
+        "INSERT INTO card_scan_guard(thread,target,token,dirty) VALUES(?1,CAST(?2 AS INTEGER),?3,0)" +
+        " ON CONFLICT(thread,target) DO UPDATE SET token=excluded.token,dirty=0",
+        [tj, base_codec::json_str(target), base_codec::json_str(token)],
+      )?
+      Ok(true)
+    })?
+    if !registered {
+      return Ok(None)
+    }
+    let verified = db.savepoint_err(
+      "card_edit_scan",
+      fn(t : sql_db::Db) -> Result[Option[CardEditScan], sql_db::SqlError] {
+        let schema = restate_guard_schema(t)?
+        let row = t.first(
+          "SELECT CAST(n AS TEXT) AS n FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' AND author_kind='agent' AND author=?3 AND card IS NOT NULL",
+          [tj, base_codec::json_str(item.ts), base_codec::json_str(item.agent)],
+        )?
+        let guard_row = t.first(
+          "SELECT token,dirty FROM card_scan_guard WHERE thread=?1 AND target=CAST(?2 AS INTEGER)",
+          [tj, base_codec::json_str(target)],
+        )?
+        match (row, guard_row) {
+          (Some(r), Some(g)) => {
+            let rn = row_str(r, "n", "")
+            if schema == checked && rn == target && row_str(g, "token", "") == token && row_i64(g, "dirty", 1L) == 0L {
+              Ok(Some(CardEditScan::{
+                thread: item.thread,
+                ts: item.ts,
+                agent: item.agent,
+                target: rn,
+                token: token,
+                schema: schema,
+              }))
+            } else {
+              Ok(None)
+            }
+          }
+          _ => Ok(None)
+        }
+      },
+      fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    )
+    match verified {
+      Ok(Some(scan)) => Ok(Some(scan))
+      Ok(None) => {
+        let _ = db.run(
+          "DELETE FROM card_scan_guard WHERE thread=?1 AND target=CAST(?2 AS INTEGER) AND token=?3",
+          [tj, base_codec::json_str(target), base_codec::json_str(token)],
+        )
+        Ok(None)
+      }
+      Err(e) => {
+        let _ = db.run(
+          "DELETE FROM card_scan_guard WHERE thread=?1 AND target=CAST(?2 AS INTEGER) AND token=?3",
+          [tj, base_codec::json_str(target), base_codec::json_str(token)],
+        )
+        Err(e)
+      }
+    }
+  })
+}
+
+pub fn end_card_edit_scan(db : sql_db::Db, scan : CardEditScan) -> Result[Unit, sql_db::SqlError] {
+  try_now_db(db, fn() -> Result[Unit, sql_db::SqlError] {
+    let _ = db.run(
+      "DELETE FROM card_scan_guard WHERE thread=?1 AND target=CAST(?2 AS INTEGER) AND token=?3",
+      [sql_db::int64_to_json(scan.thread), base_codec::json_str(scan.target), base_codec::json_str(scan.token)],
+    )?
+    Ok(())
+  })
+}
+
+fn merge_outcome_into_card(card : base_codec::Json, field : String, outcome_json : String) -> base_codec::Json {
+  let outcome = match base_codec::json_parse(outcome_json) {
+    Ok(v) => v
+    Err(_) => base_codec::json_obj([])
+  }
+  let top = match card {
+    base_codec::Json::Obj(items) => items.copy()
+    _ => []
+  }
+  let sub = match base_codec::json_get(card, field) {
+    Some(base_codec::Json::Obj(items)) => items.copy()
+    _ => []
+  }
+  base_codec::json_obj_set(sub, "outcome", outcome)
+  base_codec::json_obj_set(top, field, base_codec::json_obj(sub))
+  base_codec::json_obj(top)
+}
+
+fn read_restate_current(
+  db : sql_db::Db,
+  item : CardOutcome,
+  prepared : Option[CardEditPrepared],
+) -> Result[BoundedProbe[RestateMessage], sql_db::SqlError] {
+  let tj = sql_db::int64_to_json(item.thread)
+  let r = match db.first(
+    "SELECT CAST(n AS TEXT) AS n, card FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' AND author_kind='agent' AND author=?3 AND card IS NOT NULL",
+    [tj, base_codec::json_str(item.ts), base_codec::json_str(item.agent)],
+  )? {
+    Some(row) => row
+    None => return Ok(BoundedProbe::NoMatch)
+  }
+  let n_str = row_str(r, "n", "")
+  let orig_card = row_str(r, "card", "{}")
+  match prepared {
+    Some(p) => if p.scan.target != n_str { return Ok(BoundedProbe::Inconclusive) }
+    None => ()
+  }
+  let has_native = db.has_schema("index", "entries_edits")?
+  let ready = legacy_merged_read_ready(db)?
+  let mut last_card : Option[Option[String]] = None
+  let msg_row = if ready {
+    db.first("SELECT * FROM merged WHERE thread=?1 AND ts=?2", [tj, base_codec::json_str(item.ts)])?
+  } else {
+    let edit_key : Option[String] = match prepared {
+      Some(p) => match p.edit {
+        Some(e) => e
+        None => match bounded_edit_key(db, item.thread, n_str)? {
+          BoundedProbe::Found(k) => Some(k)
+          BoundedProbe::NoMatch => None
+          BoundedProbe::Inconclusive => return Ok(BoundedProbe::Inconclusive)
+        }
+      }
+      None => match bounded_edit_key(db, item.thread, n_str)? {
+        BoundedProbe::Found(k) => Some(k)
+        BoundedProbe::NoMatch => None
+        BoundedProbe::Inconclusive => return Ok(BoundedProbe::Inconclusive)
+      }
+    }
+    let edit_arg = match edit_key {
+      Some(k) => base_codec::json_str(k)
+      None => base_codec::json_null()
+    }
+    let mrow = db.first(LAST_MESSAGE_WITH_EDIT_SQL, [tj, base_codec::json_str(n_str), edit_arg])?
+    match edit_key {
+      None => last_card = Some(None)
+      Some(ek) => {
+        match db.first("SELECT kind, card FROM entries WHERE thread=?1 AND n=CAST(?2 AS INTEGER)", [tj, base_codec::json_str(ek)])? {
+          Some(er) => {
+            if row_str(er, "kind", "") == "edit" {
+              match row_str_opt(er, "card") {
+                Some(c) => last_card = Some(Some(c))
+                None => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    mrow
+  }
+  let msg = match msg_row {
+    Some(m) => m
+    None => return Ok(BoundedProbe::NoMatch)
+  }
+  let final_card_str : String = match prepared {
+    Some(p) => match p.card {
+      Some(c) => c
+      None => orig_card
+    }
+    None => match last_card {
+      Some(Some(c)) => c
+      Some(None) => orig_card
+      None => match bounded_card_edit(db, item.thread, n_str, has_native)? {
+        BoundedProbe::Found(c) => c
+        BoundedProbe::NoMatch => orig_card
+        BoundedProbe::Inconclusive => return Ok(BoundedProbe::Inconclusive)
+      }
+    }
+  }
+  let parsed_card = match base_codec::json_parse(final_card_str) {
+    Ok(v) => v
+    Err(_) => base_codec::json_obj([])
+  }
+  Ok(BoundedProbe::Found(RestateMessage::{
+    n: row_i64(msg, "n", sql_db::parse_int64_strict(n_str).unwrap_or(0L)),
+    author_kind: row_str(msg, "author_kind", "agent"),
+    author: row_str(msg, "author", item.agent),
+    text: row_str_opt(msg, "text"),
+    attachments: row_str_opt(msg, "attachments"),
+    quotes: row_str_opt(msg, "quotes"),
+    card: parsed_card,
+  }))
+}
+
+fn post_exists_for_item(db : sql_db::Db, item : CardOutcome) -> Result[Bool, sql_db::SqlError] {
+  Ok(db.first(
+    "SELECT 1 FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' AND author_kind='agent' AND author=?3 AND card IS NOT NULL",
+    [sql_db::int64_to_json(item.thread), base_codec::json_str(item.ts), base_codec::json_str(item.agent)],
+  )?.is_some())
+}
+
+fn discard_missing_outcome(db : sql_db::Db, item : CardOutcome) -> Result[Option[RestateResult], sql_db::SqlError] {
+  db.tx(fn(t : sql_db::Db) -> Result[Option[RestateResult], sql_db::SqlError] {
+    if post_exists_for_item(t, item)? {
+      return Ok(None)
+    }
+    if complete_card_outcome(t, item.id, item.thread, item.ts)? {
+      Ok(Some(RestateResult::Applied(RestateApplied::{
+        thread: item.thread,
+        edit_n: 0L,
+        target_n: 0L,
+        author_kind: "agent",
+        author: item.agent,
+        text: "",
+        card_json: "",
+        at: 0L,
+        closed_n: None,
+        discarded: true,
+      })))
+    } else {
+      Ok(Some(RestateResult::AlreadyDone))
+    }
+  })
+}
+
+/// Apply the oldest queued outcome to its card, or discard it if its post is gone.
+/// Returns `Applied` when written/discarded, `AlreadyDone` when another consumer already
+/// completed it, or `Pending` when old edits require a guarded paged scan (or scan went stale).
+pub fn restate_queued_card(
+  db : sql_db::Db,
+  item : CardOutcome,
+  now_ms : Int64,
+  prepared : Option[CardEditPrepared] = None,
+  on_after_read : Option[() -> Unit] = None,
+) -> Result[RestateResult, sql_db::SqlError] {
+  match prepared {
+    Some(p) => {
+      if p.scan.thread != item.thread || p.scan.ts != item.ts || p.scan.agent != item.agent {
+        return Err(sql_db::sql_error(1, "card scan belongs to a different outcome"))
+      }
+    }
+    None => ()
+  }
+  let res = try_now_db(db, fn() -> Result[RestateResult, sql_db::SqlError] {
+    if !post_exists_for_item(db, item)? {
+      match discard_missing_outcome(db, item)? {
+        Some(r) => return Ok(r)
+        None => ()
+      }
+    }
+    let token = match prepared {
+      Some(p) => p.scan.token
+      None => next_restate_token(db)?
+    }
+    let tj = sql_db::int64_to_json(item.thread)
+    let mut retries = 0
+    let mut registered = prepared.is_some()
+    let mut final_res : Result[RestateResult, sql_db::SqlError] = Ok(RestateResult::Pending)
+    let mut done = false
+    while !done && retries < 8 {
+      let checked_schema = match prepared {
+        Some(p) => p.scan.schema
+        None => ensure_restate_guard(db)?
+      }
+      if prepared.is_none() {
+        match db.run(
+          "INSERT INTO restate_guard(thread,token,dirty) VALUES(?1,?2,0) ON CONFLICT(thread) DO UPDATE SET token=excluded.token,dirty=0",
+          [tj, base_codec::json_str(token)],
+        ) {
+          Ok(_) => registered = true
+          Err(e) => {
+            if restate_guard_schema(db)? != checked_schema {
+              retries = retries + 1
+              continue
+            }
+            final_res = Err(e)
+            done = true
+            continue
+          }
+        }
+      }
+      let (schema, current_probe) = db.savepoint_err(
+        "restate_card_read",
+        fn(t : sql_db::Db) -> Result[(Int64, BoundedProbe[RestateMessage]), sql_db::SqlError] {
+          let s = restate_guard_schema(t)?
+          match prepared {
+            Some(p) => {
+              let g = t.first(
+                "SELECT token,dirty FROM card_scan_guard WHERE thread=?1 AND target=CAST(?2 AS INTEGER)",
+                [tj, base_codec::json_str(p.scan.target)],
+              )?
+              let ok = match g {
+                Some(gr) => s == checked_schema && row_str(gr, "token", "") == token && row_i64(gr, "dirty", 1L) == 0L
+                None => false
+              }
+              if !ok {
+                return Ok((s, BoundedProbe::Inconclusive))
+              }
+            }
+            None => ()
+          }
+          let probe = read_restate_current(t, item, prepared)?
+          Ok((s, probe))
+        },
+        fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+      )?
+      match on_after_read {
+        Some(hook) => hook()
+        None => ()
+      }
+      let mut msg : RestateMessage = match current_probe {
+        BoundedProbe::Found(m) => m
+        BoundedProbe::Inconclusive => {
+          final_res = Ok(RestateResult::Pending)
+          done = true
+          continue
+        }
+        BoundedProbe::NoMatch => {
+          match discard_missing_outcome(db, item)? {
+            Some(r) => {
+              final_res = Ok(r)
+              done = true
+              continue
+            }
+            None => {
+              retries = retries + 1
+              continue
+            }
+          }
+        }
+      }
+      if schema != checked_schema {
+        retries = retries + 1
+        continue
+      }
+      let tx_outcome = db.tx(fn(t : sql_db::Db) -> Result[(String, Option[RestateApplied]), sql_db::SqlError] {
+        if restate_guard_schema(t)? != schema {
+          return Ok(("retry", None))
+        }
+        let guard_ok = match prepared {
+          Some(p) => match t.first(
+            "SELECT token,dirty FROM card_scan_guard WHERE thread=?1 AND target=CAST(?2 AS INTEGER)",
+            [tj, base_codec::json_str(p.scan.target)],
+          )? {
+            Some(gr) => row_str(gr, "token", "") == token && row_i64(gr, "dirty", 1L) == 0L
+            None => false
+          }
+          None => match t.first("SELECT token,dirty FROM restate_guard WHERE thread=?1", [tj])? {
+            Some(gr) => row_str(gr, "token", "") == token && row_i64(gr, "dirty", 1L) == 0L
+            None => false
+          }
+        }
+        if !guard_ok {
+          if prepared.is_some() {
+            return Ok(("pending", None))
+          }
+          if retries < 1 {
+            return Ok(("retry", None))
+          }
+          match read_restate_current(t, item, None)? {
+            BoundedProbe::Inconclusive => return Ok(("pending", None))
+            BoundedProbe::NoMatch => return Ok(("missing", None))
+            BoundedProbe::Found(m2) => msg = m2
+          }
+        }
+        match prepared {
+          Some(p) => {
+            let _ = t.run(
+              "DELETE FROM card_scan_guard WHERE thread=?1 AND target=CAST(?2 AS INTEGER) AND token=?3",
+              [tj, base_codec::json_str(p.scan.target), base_codec::json_str(token)],
+            )?
+          }
+          None => {
+            let _ = t.run("DELETE FROM restate_guard WHERE thread=?1 AND token=?2", [tj, base_codec::json_str(token)])?
+          }
+        }
+        if !complete_card_outcome(t, item.id, item.thread, item.ts)? {
+          return Ok(("stale", None))
+        }
+        let mut closed_n : Option[Int64] = None
+        if item.close {
+          let changed = t.run(
+            "INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,?3,?4)",
+            [tj, sql_db::int64_to_json(msg.n), base_codec::json_str(item.agent), sql_db::int64_to_json(now_ms)],
+          )?
+          if changed > 0 {
+            closed_n = Some(msg.n)
+          }
+        }
+        let next_n = match t.first("SELECT COALESCE(MAX(n), 0) + 1 AS next_n FROM entries WHERE thread=?1", [tj])? {
+          Some(r) => row_i64(r, "next_n", 1L)
+          None => 1L
+        }
+        let updated_card = base_codec::json_stringify(merge_outcome_into_card(msg.card, item.field, item.outcome_json))
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,text,attachments,quotes,declared,client,card,at)" +
+          " VALUES(?1,?2,'edit',?3,NULL,?4,?5,?6,?7,?8,NULL,NULL,?9,?10)",
+          [
+            tj,
+            sql_db::int64_to_json(next_n),
+            sql_db::int64_to_json(msg.n),
+            base_codec::json_str(msg.author_kind),
+            base_codec::json_str(msg.author),
+            opt_str_to_json(msg.text),
+            opt_str_to_json(msg.attachments),
+            opt_str_to_json(msg.quotes),
+            base_codec::json_str(updated_card),
+            sql_db::int64_to_json(now_ms),
+          ],
+        )?
+        Ok(("applied", Some(RestateApplied::{
+          thread: item.thread,
+          edit_n: next_n,
+          target_n: msg.n,
+          author_kind: msg.author_kind,
+          author: msg.author,
+          text: msg.text.unwrap_or(""),
+          card_json: updated_card,
+          at: now_ms,
+          closed_n: closed_n,
+          discarded: false,
+        })))
+      })?
+      match tx_outcome {
+        ("applied", Some(info)) => { final_res = Ok(RestateResult::Applied(info)); done = true }
+        ("stale", _) => { final_res = Ok(RestateResult::AlreadyDone); done = true }
+        ("pending", _) => { final_res = Ok(RestateResult::Pending); done = true }
+        ("missing", _) => {
+          match discard_missing_outcome(db, item)? {
+            Some(r) => { final_res = Ok(r); done = true }
+            None => retries = retries + 1
+          }
+        }
+        _ => retries = retries + 1
+      }
+    }
+    if registered && prepared.is_none() {
+      let _ = db.run("DELETE FROM restate_guard WHERE thread=?1 AND token=?2", [tj, base_codec::json_str(token)])
+    }
+    final_res
+  })
+  match prepared {
+    Some(p) => { let _ = end_card_edit_scan(db, p.scan) }
+    None => ()
+  }
+  res
+}
+
+pub fn Store::begin_card_edit_scan(self : Store, item : CardOutcome) -> Result[Option[CardEditScan], sql_db::SqlError] {
+  begin_card_edit_scan(self.db, item)
+}
+
+pub fn Store::end_card_edit_scan(self : Store, scan : CardEditScan) -> Result[Unit, sql_db::SqlError] {
+  end_card_edit_scan(self.db, scan)
+}
+
+pub fn Store::restate_queued_card(
+  self : Store,
+  item : CardOutcome,
+  now_ms : Int64,
+  prepared : Option[CardEditPrepared] = None,
+) -> Result[RestateResult, sql_db::SqlError] {
+  restate_queued_card(self.db, item, now_ms, prepared=prepared)
+}

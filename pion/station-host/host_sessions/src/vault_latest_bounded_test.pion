@@ -1,0 +1,92 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+fn vlb_assert(ok : Bool, why : String) -> Unit {
+  if !ok { panic("vault_latest_bounded_test: " + why) }
+}
+
+fn vlb_init_db() -> sql_db::Db {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  vlb_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "core schema")
+  vlb_assert(db.exec(
+    "CREATE INDEX IF NOT EXISTS thread_sessions_session ON thread_sessions(session);" +
+    "CREATE TABLE IF NOT EXISTS latest_thread_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);" +
+    "INSERT OR REPLACE INTO latest_thread_meta(id, version) VALUES(1, 1);" +
+    "CREATE TABLE IF NOT EXISTS latest_thread_scopes(session TEXT PRIMARY KEY, scan_after INTEGER, scan_end INTEGER, complete INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS latest_thread_members(thread INTEGER NOT NULL, session TEXT NOT NULL, PRIMARY KEY(thread, session)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS latest_thread_rows(session TEXT NOT NULL, has_last INTEGER NOT NULL, last_delivery INTEGER NOT NULL, joined_at INTEGER NOT NULL, member_rowid INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(session, has_last DESC, last_delivery DESC, joined_at DESC, member_rowid DESC)) WITHOUT ROWID;"
+  ).is_ok(), "latest_thread schema")
+  db
+}
+
+test "parity(vault-latest-bounded): multi-thread session prepares latest_thread_rows boundedly and picks latest delivered thread without TEMP B-TREE" {
+  for older in [40, 400] {
+    let db = vlb_init_db()
+    vlb_assert(db.run("INSERT INTO sessions(key,connect,scope,title,runtime,profile,model,workspace,token,created_at,last_active_at) VALUES('s','slack','s','t','claude','cc','sonnet','/w/s','tok',1,1)", []).is_ok(), "session")
+    vlb_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack','C','first',1)", []).is_ok(), "first thread")
+    vlb_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','slack',1)", []).is_ok(), "join first")
+    vlb_assert(db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'s',1)", []).is_ok(), "deliver first")
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 0..<older {
+        let tid = (n + 2).to_int64()
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'slack','C',?2,1)", [base_codec::json_int64(tid), base_codec::json_str("old-" + n.to_string())])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s','slack',1)", [base_codec::json_int64(tid)])?
+      }
+      Ok(())
+    })
+    // Deliver on old-0 (thread id 2), even though old-399 has a much higher thread id.
+    vlb_assert(db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,'s',2)", []).is_ok(), "deliver old-0")
+    // Resolve latest thread boundedly via latest_thread_rows preparation.
+    let got = match resolve_latest_thread_bounded(db, "s") { Ok(v) => v; Err(e) => panic(e) }
+    vlb_assert(got == Some(2L), "expected old-0 (id=2) for older=" + older.to_string())
+    // Verify latest_thread_scopes is marked complete.
+    let complete = match db.first("SELECT complete FROM latest_thread_scopes WHERE session='s'", []) {
+      Ok(Some(r)) => match sql_db::row_val(r, "complete") { Num(v, _) => v == 1.0; _ => false }
+      _ => false
+    }
+    vlb_assert(complete, "latest_thread_scopes marked complete")
+    // Verify EXPLAIN QUERY PLAN on LATEST_THREAD_ROW_SQL uses PRIMARY KEY with zero TEMP B-TREE.
+    let plan = match db.all("EXPLAIN QUERY PLAN " + LATEST_THREAD_ROW_SQL, [base_codec::json_str("s")]) {
+      Ok(rows) => rows
+      Err(e) => panic(e.message)
+    }
+    let mut saw_pk = false
+    for row in plan {
+      let detail = text_column(row, "detail")
+      vlb_assert(!detail.contains("TEMP B-TREE"), "no TEMP B-TREE: " + detail)
+      if detail.contains("SEARCH r USING PRIMARY KEY") || (detail.contains("latest_thread_rows") && detail.contains("PRIMARY KEY")) { saw_pk = true }
+    }
+    vlb_assert(saw_pk, "query plan uses latest_thread_rows PRIMARY KEY")
+    db.close()
+  }
+}
+
+test "parity(vault-latest-bounded): single-thread fast path, removed session, and cancelled preparation" {
+  let db = vlb_init_db()
+  vlb_assert(db.run("INSERT INTO sessions(key,connect,scope,title,runtime,profile,model,workspace,token,created_at,last_active_at) VALUES('s1','slack','s1','t','claude','cc','sonnet','/w/s1','tok',1,1)", []).is_ok(), "s1")
+  vlb_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(10,'slack','C','only',1)", []).is_ok(), "t10")
+  vlb_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'s1','slack',1)", []).is_ok(), "join s1")
+  // Single-membership session resolves via O(1) LIMIT 2 probe without writing latest_thread_scopes.
+  let got1 = match resolve_latest_thread_bounded(db, "s1") { Ok(v) => v; Err(e) => panic(e) }
+  vlb_assert(got1 == Some(10L), "single-thread resolved")
+  let scope_count = match db.first("SELECT COUNT(*) AS n FROM latest_thread_scopes", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  vlb_assert(scope_count == 0, "single-thread fast path writes zero latest_thread_scopes")
+  // Removed session returns Ok(None).
+  let got_missing = match resolve_latest_thread_bounded(db, "removed-session") { Ok(v) => v; Err(e) => panic(e) }
+  vlb_assert(got_missing.is_none(), "removed session returns None")
+  // Multi-thread session with cancelled token aborts before preparing.
+  vlb_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(11,'slack','C','second',1)", []).is_ok(), "t11")
+  vlb_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(11,'s1','slack',2)", []).is_ok(), "join s1 second")
+  let tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(tok)
+  match resolve_latest_thread_bounded(db, "s1", cancel=Some(tok)) {
+    Err(e) => vlb_assert(e == "cancelled", "cancelled error: " + e)
+    Ok(_) => panic("expected cancelled")
+  }
+  db.close()
+}

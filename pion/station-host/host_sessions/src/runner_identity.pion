@@ -1,6 +1,8 @@
 import "base_codec"
 import "crypto"
+import "station_common"
 import "station_drivers"
+import "station_hooks_tui"
 import "station_sys"
 
 // Who an agent under a runner runs as: the runtime, its directory, and its environment's variables that say its account
@@ -26,6 +28,9 @@ fn proc_said(pid : Int, what : Int) -> Option[String] {
 fn identity_vars(kind : station_drivers::RuntimeKind) -> Array[String] {
   match kind {
     Agy => ["ANTIGRAVITY_GEMINI_DIR","GEMINI_API_KEY","GOOGLE_API_KEY","STILLFAIL_MCP_TOKEN"]
+    Codex => ["CODEX_HOME","OPENAI_API_KEY","CODEX_API_KEY","OPENCODE_GO_KEY","STILLFAIL_MCP_TOKEN"]
+    Devin => ["DEVIN_SESSIONS_DIR","WINDSURF_API_KEY","STILLFAIL_MCP_TOKEN","STILLFAIL_PEER_HTTP"]
+    Grok => ["GROK_HOME","XAI_API_KEY","GROK_CODE_XAI_API_KEY","STILLFAIL_MCP_TOKEN","STILLFAIL_PEER_HTTP"]
     Dsh => ["DSH_HOME","DEEPSEEK_API_KEY","STILLFAIL_DSH_KEY","STILLFAIL_MCP_TOKEN","STILLFAIL_PEER_HTTP"]
     _ => ["CLAUDE_CONFIG_DIR","CLAUDE_CODE_OAUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_BASE_URL","STILLFAIL_MCP_TOKEN","CLAUDE_CODE_DISABLE_ARTIFACT"]
   }
@@ -38,6 +43,9 @@ fn identity_digest(spec : station_drivers::DriverLaunchSpec, signature : String)
   said.write_string(station_drivers::runtime_kind_to_str(spec.runtime) + "\n" + spec.cwd + "\n")
   if spec.runtime is Claude {
     match spec.opening_meta_json { Some(meta) => said.write_string(meta + "\n"); None => () }
+  }
+  if spec.runtime is Agy && spec.bridge_script.is_some() {
+    said.write_string("agy_proxy=1\n")
   }
   for k in identity_vars(spec.runtime) { said.write_string(k + "=" + station_drivers::env_get(spec.env,k).unwrap_or("") + "\n") }
   crypto::sha256_hex(said.to_string().to_bytes())
@@ -82,18 +90,71 @@ fn env_value(env : Array[String], name : String) -> String {
   ""
 }
 
+fn path_basename_lower(p : String) -> String {
+  let norm = p.replace("\\", "/")
+  let parts = norm.split("/")
+  if parts.length() == 0 { "" } else { station_common::ascii_lower(parts[parts.length() - 1]) }
+}
+
+// Classifies an Antigravity CLI runner's actual launched transport from the `program` and `args`
+// recorded by `stillfail-runner` in `<runners>/<id>.json`:
+// - `Some(true)`: launched behind the loopback CONNECT proxy (`agy-upstream-proxy` subcommand or legacy `.mjs`).
+// - `Some(false)`: launched directly (`agy` binary, or exact match to a direct `spec.program`).
+// - `None`: transport cannot be determined safely (missing/malformed/unrecognized `program` or `args`).
+fn agy_runner_transport(doc : base_codec::Json, spec : station_drivers::DriverLaunchSpec) -> Option[Bool] {
+  let program = field(doc, "program").trim()
+  if program == "" { return None }
+  let raw_args = match prop(doc, "args") {
+    Arr(items) => items
+    _ => return None
+  }
+  let args : Array[String] = []
+  for item in raw_args {
+    match item {
+      Str(s) => args.push(s)
+      _ => return None
+    }
+  }
+  if args.length() > 0 && args[0] == "agy-upstream-proxy" {
+    return Some(true)
+  }
+  for a in args {
+    if a == "--" { break }
+    if path_basename_lower(a) == "agy-upstream-proxy.mjs" {
+      return Some(true)
+    }
+  }
+  let base = path_basename_lower(program)
+  if base == "agy" || base == "agy.exe" || base == "agy.cmd" {
+    return Some(false)
+  }
+  if spec.bridge_script.is_none() && spec.program != "" && program == spec.program {
+    return Some(false)
+  }
+  None
+}
+
 // Whether the agent a runner left by the process before keeps runs as this session's would now: in its directory, on
 // the same account (its profile's home, its token or key, its endpoint), for the same session's tools, and (where this
 // host started it) on the settings it was started for, as a warm process here is kept only for them. One that cannot be
-// told is not taken up, nor a DeepSeek Harness one with no digest of its own.
+// told is not taken up, nor a DeepSeek Harness one with no digest of its own, nor an Antigravity CLI runner whose
+// recorded `program`/`args` transport (proxied vs direct) is unknown or differs from `spec`.
 fn runs_as(runners : String, id : String, spec : station_drivers::DriverLaunchSpec, signature : String) -> Bool {
-  let runner = pid_of(json_under(runners,id + ".json"),"runner")
+  let doc = json_under(runners, id + ".json")
+  let runner = pid_of(doc, "runner")
   if runner == 0 { return false }
   let who = json_under(runners,id + ".who")
   if pid_of(who,"runner") == runner { return field(who,"digest") == identity_digest(spec,signature) }
   // (DeepSeek Harness is told its model and level in its open, which neither its environment nor Node's snapshot says:
   // one with no digest of this host's is not taken up, its session opened again on the settings asked now)
   if spec.runtime is Dsh { return false }
+  if spec.runtime is Agy {
+    let want_proxied = spec.bridge_script.is_some()
+    match agy_runner_transport(doc, spec) {
+      Some(actual) if actual == want_proxied => ()
+      _ => return false
+    }
+  }
   let (pid, env) = match left_agent_env(runners,id) { Some(found) => found; None => return false }
   let cwd = match proc_said(pid,1) { Some(c) => c; None => return false }
   if cwd != spec.cwd && station_sys::realpath(spec.cwd) != Some(cwd) { return false }
@@ -103,14 +164,39 @@ fn runs_as(runners : String, id : String, spec : station_drivers::DriverLaunchSp
   true
 }
 
+// The command-line arguments of the agent runner `id` keeps running: first from `<id>.json`'s persisted `args`
+// (written by `stillfail-runner` on every platform), falling back to OS `/proc/<pid>/cmdline` / `KERN_PROCARGS2`
+// for older runners.
+fn left_agent_argv(runners : String, id : String) -> Option[Array[String]] {
+  let doc = json_under(runners,id + ".json")
+  match prop(doc,"args") {
+    Arr(items) => {
+      let out : Array[String] = []
+      for it in items { match it { Str(s) => out.push(s); _ => () } }
+      if out.length() > 0 { return Some(out) }
+    }
+    _ => ()
+  }
+  let pid = pid_of(doc,"pid")
+  if pid == 0 { return None }
+  match proc_said(pid,2) { Some(raw) => Some(raw.split("\u{0}")); None => None }
+}
+
 // Whether the agent left on a runner was told the station's tools at another door than `mcp_url`: as its snapshot says
-// them (`snap`, Node's), else as its environment does (`env`: DeepSeek Harness's `STILLFAIL_PEER_HTTP`); not told,
-// not moved.
-fn tools_moved(snap : String, env : Option[Array[String]], mcp_url : String) -> Bool {
+// them (`snap`, Node's), else as its environment does (`env`: DeepSeek Harness's `STILLFAIL_PEER_HTTP`), else as a
+// legacy Claude Code process's `--mcp-config` argument does (`argv`: claude.ts `mcpUrlOf`); not told, not moved.
+fn tools_moved(snap : String, env : Option[Array[String]], mcp_url : String, argv : Option[Array[String]] = None) -> Bool {
   let said = match base_codec::json_parse(snap) { Ok(j) => field(j,"tools"); Err(_) => "" }
   if said != "" { return said != mcp_url }
   match env {
-    Some(was) => { let at = env_value(was,"STILLFAIL_PEER_HTTP"); at != "" && at != station_drivers::peer_http_base(mcp_url) }
+    Some(was) => {
+      let at = env_value(was,"STILLFAIL_PEER_HTTP")
+      if at != "" { return at != station_drivers::peer_http_base(mcp_url) }
+    }
+    None => ()
+  }
+  match argv {
+    Some(args) => match station_hooks_tui::mcp_url_of(args) { Some(url) => url != mcp_url; None => false }
     None => false
   }
 }

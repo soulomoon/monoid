@@ -1,0 +1,583 @@
+// The declared window and count reads of chat-reads.ts, kept by their arguments.
+// Only committed changes of the columns each reads invalidate its result.
+import "base_codec"
+import "store"
+import "sql"
+import "i18n"
+
+let told_seen_cap : Int = 1024
+
+struct ListReads {
+  mut body : Option[base_codec::Json]
+  mut moves : base_codec::Json
+  mut unknown_runtimes : Array[String]
+  mut expires : Int64
+  mut group_by_project : Bool
+  mut had_outbox : Bool
+  mut has_pending : Bool
+  mut has_changing : Bool
+  mut told_overflow : Bool
+  mut query : Option[store::ChatWindowQuery]
+  mut filter : store::ChatListFilter
+  mut window : Option[Array[store::ChatWindowRow]]
+  counts : Map[String, (Int, Int)]
+  group_sums : Map[String, Array[store::ChatGroupSum]]
+  told : Map[String, Option[base_codec::Json]]
+  told_seen : Map[String, Bool]
+  opener_keys : Map[String, Bool]
+  slack_users : Map[String, Array[String]]
+}
+
+fn ListReads::new() -> ListReads {
+  ListReads::{
+    body: None,
+    moves: base_codec::Json::Null,
+    unknown_runtimes: [],
+    expires: 0L,
+    group_by_project: false,
+    had_outbox: false,
+    has_pending: false,
+    has_changing: false,
+    told_overflow: false,
+    query: None,
+    filter: store::chat_list_filter_none(),
+    window: None,
+    counts: Map::new(),
+    group_sums: Map::new(),
+    told: Map::new(),
+    told_seen: Map::new(),
+    opener_keys: Map::new(),
+    slack_users: Map::new(),
+  }
+}
+
+fn ListReads::clear_told(self : ListReads) -> Unit {
+  self.told.clear()
+  self.told_seen.clear()
+  self.told_overflow = false
+}
+
+fn ListReads::all_keys_told(self : ListReads, ks : Array[(String, String)], stations : Array[String]) -> Bool {
+  if self.told_overflow {
+    return false
+  }
+  for k in ks {
+    if !stations.contains(k.0) { continue }
+    if !self.told_seen.contains(memo_key(k.0, k.1)) { return false }
+  }
+  true
+}
+
+fn same_list_args(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() { if a[i] != b[i] { return false } }
+  true
+}
+
+// The header can be patched from the held body only while its rows' viewer ids stand.
+fn ListReads::note_slack_users(self : ListReads, addresses : Array[String], users : Map[String, Array[String]]) -> Bool {
+  let mut changed = false
+  for station in addresses {
+    let next = users.get(station).unwrap_or([])
+    if !same_list_args(self.slack_users.get(station).unwrap_or([]), next) {
+      self.slack_users.set(station, next)
+      changed = true
+    }
+  }
+  changed
+}
+
+fn ListReads::begin(self : ListReads, q : store::ChatWindowQuery, f : store::ChatListFilter, keys : Option[Array[(String, String)]]) -> Unit {
+  let was = self.filter
+  let same = match self.query {
+    Some(old) => old.limit == q.limit && old.mine == q.mine && old.watching == q.watching && old.hidden == q.hidden &&
+    same_list_args(q.stations, old.stations) && same_list_args(q.apart_threads, old.apart_threads) &&
+    same_list_args(q.apart_sessions, old.apart_sessions) && f.unread == was.unread && f.tag == was.tag &&
+    f.project == was.project && f.project_mode == was.project_mode
+    None => false
+  }
+  if !same || (match keys { Some(ks) => ks.length() == 0; None => true }) {
+    self.counts.clear()
+    self.group_sums.clear()
+    self.window = None
+    self.clear_told()
+  } else {
+    match keys {
+      Some(dirty) => {
+        for k in dirty {
+          if !q.stations.contains(k.0) { continue }
+          if self.told_overflow || !self.told_seen.contains(memo_key(k.0, k.1)) {
+            self.counts.remove(k.0)
+            self.group_sums.remove(k.0)
+            self.window = None
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  self.query = Some(q)
+  self.filter = f
+}
+
+fn RowsMemo::list_for(self : RowsMemo, key : String) -> ListReads {
+  match self.lists.get(key) { Some(list) => return list; None => () }
+  let list = ListReads::new()
+  if self.list_keys.length() == 8 {
+    self.lists.remove(self.list_keys[self.next_list])
+    self.list_keys[self.next_list] = key
+    self.next_list = (self.next_list + 1) % 8
+  } else { self.list_keys.push(key) }
+  self.lists.set(key, list)
+  list
+}
+
+/// Drop cached list reads for `station` after untracked SQL mutations, viewer mark updates, or incoming moves.
+pub fn RowsMemo::invalidate_station(self : RowsMemo, station : String) -> Unit {
+  self.archive_filters.remove(station)
+  for key in self.list_keys {
+    match self.lists.get(key) {
+      Some(list) => {
+        if list.opener_keys.length() > 0 {
+          list.body = None
+        }
+        match list.query {
+          Some(q) if q.stations.contains(station) => {
+            list.body = None
+            list.window = None
+            list.counts.remove(station)
+            list.group_sums.remove(station)
+            list.clear_told()
+          }
+          None => {
+            list.body = None
+            list.window = None
+            list.clear_told()
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+/// Drop cached list bodies that display resolved opener titles (e.g. when an archived opener row changes).
+pub fn RowsMemo::invalidate_openers(self : RowsMemo) -> Unit {
+  for key in self.list_keys {
+    match self.lists.get(key) {
+      Some(list) if list.opener_keys.length() > 0 => list.body = None
+      _ => ()
+    }
+  }
+}
+
+pub fn RowsMemo::row_told(self : RowsMemo, station : String, id : String, before : Option[base_codec::Json], after : Option[base_codec::Json]) -> Unit {
+  let (projects_changed, tags_changed) = archive_filter_delta(before, after)
+  if projects_changed {
+    self.archive_filters.invalidate_projects(station)
+  }
+  if tags_changed {
+    self.archive_filters.invalidate_tags(station)
+  }
+  for key in self.list_keys {
+    match self.lists.get(key) {
+      Some(list) => list.row_told(station, id, before, after)
+      None => ()
+    }
+  }
+}
+
+fn row_has_tag(doc : base_codec::Json, want : String) -> Bool {
+  for item in j_arr(doc, "tags") {
+    match item {
+      base_codec::Json::Str(t) => if t == want { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn row_explicit_false(doc : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(doc, key) {
+    Some(base_codec::Json::Bool(false)) => true
+    Some(base_codec::Json::Num(v, _)) => v == 0.0
+    Some(base_codec::Json::Null) => true
+    _ => false
+  }
+}
+
+fn row_last_active(doc : base_codec::Json) -> Int64 {
+  match j_opt_int64(doc, "lastActiveAt") {
+    Some(v) => v
+    None => j_opt_int64(doc, "lastActive").unwrap_or(0L)
+  }
+}
+
+fn row_pinned_at(doc : base_codec::Json) -> Option[Int64] {
+  match j_opt_int64(doc, "pinned") {
+    Some(v) => Some(v)
+    None if base_codec::json_get(doc, "pinned").is_some() => None
+    None => j_opt_int64(doc, "pinnedAt")
+  }
+}
+
+fn sort_window_rows(win : Array[store::ChatWindowRow], stations : Array[String]) -> Unit {
+  let place : Map[String, Int] = Map::new()
+  for i in 0..<stations.length() {
+    if place.get(stations[i]).is_none() {
+      place.set(stations[i], i)
+    }
+  }
+  for i in 1..<win.length() {
+    let cur = win[i]
+    let mut j = i - 1
+    while j >= 0 && store::window_before(cur, win[j], place) {
+      win[j + 1] = win[j]
+      j -= 1
+    }
+    win[j + 1] = cur
+  }
+}
+
+fn row_touches_openers(
+  openers : Map[String, Bool],
+  station : String,
+  id : String,
+  before : Option[base_codec::Json],
+  after : Option[base_codec::Json],
+) -> Bool {
+  let mut matched = openers.contains(memo_key(station, id))
+  if !matched {
+    match before {
+      Some(a) => match j_opt_str(a, "session") {
+        Some(s) if s.length() > 0 && openers.contains(memo_key(station, s)) => matched = true
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  if !matched {
+    match after {
+      Some(b) => match j_opt_str(b, "session") {
+        Some(s) if s.length() > 0 && openers.contains(memo_key(station, s)) => matched = true
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  if !matched {
+    return false
+  }
+  match (before, after) {
+    (Some(a), Some(b)) =>
+    !base_codec::json_eq(base_codec::json_get(a, "title").unwrap_or(base_codec::Json::Null), base_codec::json_get(b, "title").unwrap_or(base_codec::Json::Null)) ||
+    !base_codec::json_eq(base_codec::json_get(a, "session").unwrap_or(base_codec::Json::Null), base_codec::json_get(b, "session").unwrap_or(base_codec::Json::Null))
+    _ => true
+  }
+}
+
+fn row_is_apart(doc : base_codec::Json, station : String, q : store::ChatWindowQuery) -> Bool {
+  if q.apart_threads.length() > 0 {
+    match j_opt_int(doc, "thread") {
+      Some(th) => if q.apart_threads.contains(station + "\u{01}" + th.to_string()) { return true }
+      None => ()
+    }
+  }
+  if q.apart_sessions.length() > 0 {
+    match j_opt_str(doc, "session") {
+      Some(s) => if q.apart_sessions.contains(station + "\u{01}" + s) { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+fn row_may_enter_list(doc : base_codec::Json, q : store::ChatWindowQuery, f : store::ChatListFilter) -> Bool {
+  if is_led_subchat(doc) { return false }
+  if q.mine && row_explicit_false(doc, "mine") { return false }
+  if q.hidden == 0 && j_bool(doc, "hidden") { return false }
+  if q.hidden == 1 && !j_bool(doc, "hidden") { return false }
+  if q.watching && !store::has_active_watch(j_arr(doc, "agents")) { return false }
+  if f.unread && row_explicit_false(doc, "unread") { return false }
+  if f.project_mode == 1 {
+    if j_opt_str(doc, "project").unwrap_or("").length() > 0 { return false }
+  } else if f.project_mode == 2 {
+    if j_opt_str(doc, "project") != Some(f.project) { return false }
+  }
+  match f.tag {
+    Some(want) => if !row_has_tag(doc, want) { return false }
+    None => ()
+  }
+  true
+}
+
+fn row_definitely_in_list(doc : base_codec::Json, q : store::ChatWindowQuery, f : store::ChatListFilter) -> Bool {
+  if !row_may_enter_list(doc, q, f) { return false }
+  if q.mine && !j_bool(doc, "mine") { return false }
+  if f.unread && !j_bool(doc, "unread") { return false }
+  true
+}
+
+fn ListReads::row_told(list : ListReads, station : String, id : String, before : Option[base_codec::Json], after : Option[base_codec::Json]) -> Unit {
+  if list.opener_keys.length() > 0 && row_touches_openers(list.opener_keys, station, id, before, after) {
+    list.body = None
+  }
+  let q = match list.query { Some(v) => v; None => return }
+  if !q.stations.contains(station) { return }
+  let dk = memo_key(station, id)
+  if !list.told_seen.contains(dk) {
+    if list.told_seen.length() < told_seen_cap {
+      list.told_seen.set(dk, true)
+    } else {
+      list.told_overflow = true
+    }
+  }
+  let f = list.filter
+  match (before, after) {
+    (Some(a), Some(b)) => if !row_may_enter_list(a, q, f) && !row_may_enter_list(b, q, f) {
+      list.told.remove(dk)
+      return
+    }
+    (Some(a), None) => if !row_may_enter_list(a, q, f) {
+      list.told.remove(dk)
+      return
+    }
+    (None, Some(b)) => if !row_may_enter_list(b, q, f) {
+      list.told.remove(dk)
+      return
+    }
+    (None, None) => ()
+  }
+  // A snapshot may contain every record. Hold only a window's worth until its next read, while updating existing entries.
+  if list.told.contains(dk) || list.told.length() < q.limit { list.told.set(dk, after) }
+  match (before, after) {
+    (Some(a), Some(b)) => {
+      let differs = fn(key : String) -> Bool {
+        !base_codec::json_eq(base_codec::json_get(a,key).unwrap_or(base_codec::Json::Null),base_codec::json_get(b,key).unwrap_or(base_codec::Json::Null))
+      }
+      let shown = differs("mine") || differs("hidden") || is_led_subchat(a) != is_led_subchat(b) ||
+      store::has_active_watch(j_arr(a,"agents")) != store::has_active_watch(j_arr(b,"agents")) ||
+      differs("thread") || differs("session") || (f.unread && differs("unread")) ||
+      (f.project_mode != 0 && differs("project")) || (f.tag.is_some() && differs("tags"))
+      let order_other = differs("pinned") || differs("pinnedAt") || differs("ord")
+      let la_changed = differs("lastActiveAt") || differs("lastActive")
+      let apart_any = row_is_apart(a, station, q) || row_is_apart(b, station, q)
+      let la_a = row_last_active(a)
+      let la_b = row_last_active(b)
+      let mut can_keep_body = false
+      match list.window {
+        Some(win) => {
+          let mut idx = -1
+          for i in 0..<win.length() {
+            if win[i].station == station && win[i].id == id {
+              idx = i
+              break
+            }
+          }
+          if idx >= 0 {
+            if shown || order_other || apart_any {
+              list.window = None
+            } else if la_changed {
+              if la_b >= la_a && row_definitely_in_list(b, q, f) {
+                let mut tied = false
+                let cur_pin = win[idx].pinned_at
+                for k in 0..<win.length() {
+                  if k != idx && win[k].pinned_at == cur_pin && win[k].last_active == la_b {
+                    tied = true
+                    break
+                  }
+                }
+                if tied {
+                  list.window = None
+                } else {
+                  win[idx] = store::ChatWindowRow::{ ..win[idx], last_active: la_b }
+                  sort_window_rows(win, q.stations)
+                }
+              } else {
+                list.window = None
+              }
+            }
+          } else {
+            if shown || order_other {
+              list.window = None
+            } else if la_changed {
+              let tail_blocks = if q.limit > 0 && win.length() == q.limit && row_pinned_at(b).is_none() {
+                let tail = win[win.length() - 1]
+                tail.pinned_at.is_some() || la_b < tail.last_active
+              } else {
+                false
+              }
+              if tail_blocks {
+                can_keep_body = !apart_any && !list.has_pending && !list.has_changing
+              } else {
+                list.window = None
+              }
+            } else {
+              can_keep_body = q.limit > 0 && !apart_any && !list.has_pending && !list.has_changing
+            }
+          }
+        }
+        None => ()
+      }
+      let state_a = store::row_state(j_arr(a,"agents"))
+      let state_b = store::row_state(j_arr(b,"agents"))
+      let counts_changed = shown || (state_a == Some("run")) != (state_b == Some("run")) || differs("running")
+      if counts_changed {
+        list.counts.remove(station)
+      }
+      let mut group_sums_changed = list.group_by_project && !list.group_sums.contains(station)
+      if list.group_sums.contains(station) {
+        let group_meta_changed = shown || differs("project") || state_a != state_b || differs("running") ||
+        differs("tone") || differs("asks") || differs("unread") ||
+        (undecided_of_row(a).length() > 0) != (undecided_of_row(b).length() > 0)
+        if group_meta_changed || apart_any {
+          list.group_sums.remove(station)
+          group_sums_changed = true
+        } else if la_changed {
+          if la_b < la_a || !row_definitely_in_list(b, q, f) {
+            list.group_sums.remove(station)
+            group_sums_changed = true
+          } else if la_b > la_a {
+            let proj = j_opt_str(b, "project").unwrap_or("")
+            let is_unclassified = proj.length() == 0
+            let mut matched = false
+            match list.group_sums.get(station) {
+              Some(sums) => {
+                for s in sums {
+                  if (is_unclassified && s.unclassified) || (!is_unclassified && !s.unclassified && s.project == proj) {
+                    if la_b > s.latest {
+                      s.latest = la_b
+                      group_sums_changed = true
+                    }
+                    matched = true
+                    break
+                  }
+                }
+              }
+              None => ()
+            }
+            if !matched {
+              list.group_sums.remove(station)
+              group_sums_changed = true
+            }
+          }
+        }
+      }
+      if !can_keep_body || counts_changed || group_sums_changed || !list.counts.contains(station) {
+        list.body = None
+      }
+    }
+    _ => {
+      list.body = None
+      list.window = None
+      list.counts.remove(station)
+      list.group_sums.remove(station)
+    }
+  }
+}
+
+fn ListReads::window_rows(self : ListReads, db : sql::Sql, q : store::ChatWindowQuery, f : store::ChatListFilter) -> sql::SqlResult[Array[store::ChatWindowRow]] {
+  match self.window { Some(v) => return sql::SqlResult::Ok(v); None => () }
+  match store::query_chat_window_filtered(db,q,f) {
+    sql::SqlResult::Ok(v) => { self.window = Some(v); sql::SqlResult::Ok(v) }
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+  }
+}
+
+fn ListReads::count(self : ListReads, db : sql::Sql, q : store::ChatWindowQuery, f : store::ChatListFilter) -> sql::SqlResult[Int] {
+  let missing : Array[String] = []
+  for station in q.stations { if !self.counts.contains(station) { missing.push(station) } }
+  match store::read_chat_counts(db, store::ChatWindowQuery::{ ..q, stations: missing }, f, self.counts) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  let mut total = 0
+  for station in q.stations { total += self.counts.get(station).unwrap_or((0,0)).0 }
+  sql::SqlResult::Ok(total)
+}
+
+fn ListReads::group_totals(self : ListReads, db : sql::Sql, q : store::ChatWindowQuery, f : store::ChatListFilter, totals : Map[String, GroupCounts]) -> sql::SqlResult[Unit] {
+  let missing : Array[String] = []
+  for station in q.stations { if !self.group_sums.contains(station) { missing.push(station) } }
+  if missing.length() > 0 {
+    match store::read_chat_group_sums_by_station(db, store::ChatWindowQuery::{ ..q, stations: missing }, f, self.group_sums) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  for station in q.stations {
+    match self.group_sums.get(station) {
+      Some(sums) => group_totals_add_sums(totals, sums)
+      None => ()
+    }
+  }
+  sql::SqlResult::Ok(())
+}
+
+fn list_with_header(body : base_codec::Json, stations : Array[StationBrief], list : ListReads, lang : String, syncing : Option[String], out_working : Array[String], members : Int = 0) -> base_codec::Json {
+  // Station states & glyph summary
+  let station_states : Array[base_codec::Json] = []
+  let mut online_n = 0
+  let mut dim_n = 0
+  let mut working_n = 0
+  let mut running_n = 0
+  for i in 0..<stations.length() {
+    let st = stations[i]
+    let working = list.counts.get(st.address).unwrap_or((0, 0)).1 > 0
+    if working { out_working.push(st.address) }
+    let sf : Array[(String, base_codec::Json)] = [("station", base_codec::json_str(st.address))]
+    if !st.online {
+      dim_n += 1
+      let off_txt = match st.offline_text {
+        Some(t) => t
+        None => i18n::tr(lang, "core-views.station.offline", args=[("name", st.name)])
+      }
+      sf.push(("offline", base_codec::json_str(off_txt)))
+      if st.updating {
+        sf.push(("updating", base_codec::json_bool(true)))
+      }
+    } else {
+      online_n += 1
+      push_opt_str(sf, "reconnecting", st.reconnecting_text)
+      if working { working_n += 1 }
+      running_n += st.running
+    }
+    station_states.push(base_codec::json_obj(sf))
+  }
+
+  let glyph = base_codec::json_obj([
+    ("online", base_codec::json_int(online_n)),
+    ("dim", base_codec::json_int(dim_n)),
+    ("failing", base_codec::json_int(0)),
+    ("working", base_codec::json_int(working_n)),
+    ("running", base_codec::json_int(running_n)),
+    ("summary", base_codec::json_str(i18n::tr(lang, "core-logic.looks.online", args=[("n", online_n.to_string())]))),
+    ("label", base_codec::json_str(if running_n > 0 { i18n::tr(lang, "core-views.station.running_agents", args=[("n", running_n.to_string())]) } else { i18n::tr(lang, "core-logic.looks.none_running") })),
+  ])
+
+  let view_fields = match body { base_codec::Json::Obj(fs) => fs.copy(); _ => [] }
+  // (how many people the scope has, where its workspace's members are known: `#chatsOf`'s `members`)
+  if members > 0 {
+    view_fields.push(("members", base_codec::json_int(members)))
+  }
+  view_fields.push(("leading", base_codec::json_str("agents")))
+  view_fields.push(("stations",base_codec::json_arr(station_states)))
+  view_fields.push(("glyph",glyph))
+  // (while what changed since the device was last with the stations is still being brought: `#chatsOf`'s `syncing`)
+  match syncing {
+    Some(s) => view_fields.push(("syncing", base_codec::json_str(s)))
+    None => ()
+  }
+  base_codec::json_obj(view_fields)
+}
+
+fn list_body_key(ws_key : String, stations : Array[StationBrief], f : ChatFilter, mine : Bool, hidden : Int, watching : Bool, limit : Int, day : Int64) -> String {
+  let parts = [base_codec::json_str(ws_key),base_codec::json_bool(f.unread),base_codec::json_bool(f.unclassified),base_codec::json_bool(f.group_by_project),
+    base_codec::json_bool(mine),base_codec::json_bool(watching),base_codec::json_int(hidden),base_codec::json_int(limit),base_codec::json_int64(day)]
+  for value in [f.project,f.tag] { parts.push(match value { Some(x) => base_codec::json_str(x); None => base_codec::Json::Null }) }
+  for st in stations {
+    parts.push(base_codec::json_arr([base_codec::json_str(st.address),base_codec::json_str(st.name),base_codec::json_str(st.emoji.unwrap_or("")),base_codec::json_str(st.icon.unwrap_or(""))]))
+  }
+  base_codec::json_stringify(base_codec::json_arr(parts))
+}

@@ -13,7 +13,8 @@
 //                                             entries since the last release's, oldest first, as text
 // A stable release's notes are written, not generated: docs/releases/0.1.<n>.md (front matter: version, date, parts;
 // 新功能 / 改进 / 修复), rewritten from `--draft`'s lines since the last stable, shown to a person in the chat and merged
-// into main; `--stable` joins them for the stable channel, and check.sh reads them as CI does. A release is the day
+// into main, with the official site's first three lines in its other languages beside it (0.1.<n>.highlights.json,
+// website/README.md); `--stable` joins them for the stable channel, and check.sh reads them as CI does. A release is the day
 // before's main commit (version: its commit count) and, when there are any, the serious fixes since, the commits saying
 // `Stable: yes` (the user, 2026-11-09), cherry-picked onto it in a branch (`branch: release/<…>`, `base: <the main
 // commit's SHA or count>`; version: the branch's, which a main commit may have too): .github/stable-plan.py.

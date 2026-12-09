@@ -1,0 +1,142 @@
+// `registry-e2e <manifest.json> <plugin.wasm>`: the plugin registry's end-to-end check on a real plugin package
+// (`scripts/ci.sh` gives it `pion/plugin_sdk/examples/sched_vn_affinity`, its module built by the pinned
+// toolchain). Station A installs it in safe mode with an owner device's signature; station B brings itself level
+// over the four plugin requests (head, get, module pieces) and commits; both must then hold the same registry
+// bytes and module bytes. One byte of B's module changed, a member's signature or a cross-workspace replay must
+// each be refused before loading. Prints one JSON line; exit 0 passed, 1 failed, 2 usage or I/O error.
+
+import "crypto"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+
+struct Station {
+  mut r : reg::PluginRegistry
+  blobs : Map[String, Bytes]
+  policy : reg::SafeModePolicy
+}
+
+fn seed(n : Int) -> Bytes {
+  let b = Bytes::new(32)
+  for i in 0..<32 {
+    b[i] = ((n * 37 + i * 11) & 0xFF) as Byte
+  }
+  b
+}
+
+fn key_id(n : Int) -> String {
+  match crypto::ed25519_public_key(seed(n)) {
+    Ok(pk) => "ed25519:" + crypto::bytes_to_hex(pk)
+    Err(_) => ""
+  }
+}
+
+fn Station::ask(self : Station) -> (String, Option[Bytes]) -> Result[(String, Option[Bytes]), String] {
+  fn(rq : String, body : Option[Bytes]) -> Result[(String, Option[Bytes]), String] {
+    let s = reg::serve_call(self.r, rq, body, self.policy, reg::bytes_source(fn(h) { self.blobs.get(h) }))?
+    Ok((reg::answer_text(s.answer), s.answer.body))
+  }
+}
+
+fn run(manifest : String, wasm : Bytes) -> Result[proto::Json, String] {
+  let ws = "ws_e2e"
+  let owner = 1
+  let member = 2
+  let policy = reg::SafeModePolicy::Locked([reg::OwnerKey::{ key_id: key_id(owner), sub: "sub_owner" }])
+  let card = reg::build_approval_request(ws, manifest, wasm)?
+  let sig = reg::sign_install_ed25519(seed(owner), "sub_owner", card)?
+  let entry = reg::entry_of_request(card, "sub_member", Some(sig))
+  let a = Station::{ r: reg::empty_registry(ws), blobs: Map::new(), policy }
+  let _ = reg::verify_install(ws, entry, wasm, policy)?
+  a.blobs.set(entry.wasm_sha256, wasm)
+  a.r = reg::sign_registry_head(seed(owner), "sub_owner", reg::install_entry(a.r, entry)?)?
+  // B brings itself level from A
+  let b = Station::{ r: reg::empty_registry(ws), blobs: Map::new(), policy }
+  let theirs = match reg::fetch_newer(b.r, policy, a.ask())? {
+    Some(t) => t
+    None => return Err("A's head did not beat B's empty registry")
+  }
+  let plan = reg::plan_offer(b.r, theirs, policy, fn(h) { b.blobs.contains(h) })?
+  let pieces = reg::pull_missing(plan, a.ask(), fn(h, bytes) {
+    b.blobs.set(h, bytes)
+    Ok(())
+  })?
+  b.r = reg::commit_offer(plan, fn(h) { b.blobs.get(h) })?
+  let sha_a = reg::registry_sha256(a.r)
+  let sha_b = reg::registry_sha256(b.r)
+  if sha_a != sha_b || reg::canonical_json(a.r) != reg::canonical_json(b.r) {
+    return Err("the registries differ after sync")
+  }
+  let got = b.blobs.get(entry.wasm_sha256).unwrap_or(Bytes::new(0))
+  if crypto::sha256_hex(got) != crypto::sha256_hex(wasm) || got.length() != wasm.length() {
+    return Err("the module bytes differ after sync")
+  }
+  let installed = match reg::find_entry(b.r, entry.id) {
+    Some(e) => e
+    None => return Err("B lost the entry")
+  }
+  let _ = reg::verify_install(ws, installed, got, policy)?
+  // one byte of B's module changed: refused before loading
+  let bad = Bytes::new(got.length())
+  for i in 0..<got.length() {
+    bad[i] = got[i]
+  }
+  bad[got.length() / 2] = (bad[got.length() / 2].to_int() ^ 1) as Byte
+  if reg::verify_install(ws, installed, bad, policy) is Ok(_) {
+    return Err("a module with one byte changed was accepted")
+  }
+  let msig = reg::sign_install_ed25519(seed(member), "sub_member", card)?
+  if reg::verify_install(ws, reg::entry_of_request(card, "sub_member", Some(msig)), wasm, policy) is Ok(_) {
+    return Err("a member's signature was accepted in safe mode")
+  }
+  if reg::verify_install("ws_other", installed, got, policy) is Ok(_) {
+    return Err("an approval was accepted in another workspace")
+  }
+  // a copy whose head a member signed is not taken in safe mode
+  let forged = reg::sign_registry_head(seed(member), "sub_owner", reg::set_enabled(a.r, entry.id, false)?)?
+  if reg::plan_offer(b.r, forged, policy, fn(h) { b.blobs.contains(h) }) is Ok(_) {
+    return Err("a registry head signed by a member was taken in safe mode")
+  }
+  Ok(
+    proto::obj([
+      ("ok", proto::Json::Bool(true)),
+      ("plugin", proto::js(entry.id)),
+      ("wasm_sha256", proto::js(entry.wasm_sha256)),
+      ("wasm_size", proto::ji(entry.wasm_size)),
+      ("tier", proto::js(proto::tier_name(entry.tier))),
+      ("pieces", proto::ji(pieces.to_int64())),
+      ("registry_sha256", proto::js(sha_b)),
+    ]),
+  )
+}
+
+pub fn main(world : World) -> Int {
+  let argv = world_args(world)
+  if argv.length() != 3 {
+    io_eprintln(world, "usage: registry-e2e <manifest.json> <plugin.wasm>")
+    return 2
+  }
+  let manifest = match fs_read(world, argv[1]) {
+    Ok(t) => t
+    Err(e) => {
+      io_eprintln(world, "registry-e2e: cannot read " + argv[1] + ": " + e)
+      return 2
+    }
+  }
+  let wasm = match fs_read_bytes(world, argv[2]) {
+    Ok(b) => b
+    Err(e) => {
+      io_eprintln(world, "registry-e2e: cannot read " + argv[2] + ": " + e)
+      return 2
+    }
+  }
+  match run(manifest, wasm) {
+    Ok(j) => {
+      io_println(world, proto::json_text(j))
+      0
+    }
+    Err(e) => {
+      io_println(world, proto::json_text(proto::obj([("ok", proto::Json::Bool(false)), ("error", proto::js(e))])))
+      1
+    }
+  }
+}

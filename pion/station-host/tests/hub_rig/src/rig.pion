@@ -1,0 +1,794 @@
+import "base_codec"
+import "host_connects"
+import "host_devices"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+extern "C" fn sth_push_sys(id : Int64, bytes : Ptr, length : Int64) -> Unit
+
+// Shared real-Actor test rig (`HubTestRig`) for `host_sessions`.
+// Runs the production `host_sessions::run` (`actor.pion::run`) main loop over a real
+// temporary directory, real SQLite database (`stillfail.db`), real `admin`/`events`
+// mailboxes, deterministic virtual wall/monotonic clocks, and scripted in-process turns.
+
+let HUB_RIG_SEQ : AtomicInt = AtomicInt::new(1)
+
+fn rig_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    debug_assert(false, msg)
+    panic(msg)
+  }
+}
+
+fn rig_usage_schema(db : sql_db::Db) -> Unit {
+  let r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for col in [("counter_cutoff", "INTEGER"), ("counter_anchor", "TEXT"), ("speed", "TEXT")] {
+      let (name, kind) = col
+      let _ = station_store::add_column_if_missing(t, "usage_files", name, kind)?
+    }
+    Ok(())
+  })
+  match r {
+    Ok(_) => ()
+    Err(e) => panic("usage schema: " + e.message)
+  }
+}
+
+fn profile_id_from_home(path : String) -> String {
+  let mut last = -1
+  let mut i = 0
+  while i < path.length() {
+    if path.slice(i, i + 1) == "/" { last = i }
+    i += 1
+  }
+  if last >= 0 && last + 1 < path.length() { path.slice(last + 1, path.length()) } else { path }
+}
+
+struct FakeTurn {
+  key : String
+  turn : String
+  runtime : String
+  compact : Bool
+  profile : String
+  prompt : String
+  resume : String
+  credential : String
+  profile_home : String
+  stop : host_runtime::CancelToken
+  sessions : host_runtime::Mailbox[host_sessions::Request]
+  inbox : host_runtime::Mailbox[String]
+}
+
+fn FakeTurn::mark_written(self : FakeTurn) -> Unit {
+  if self.sessions.send(host_sessions::Request::Written(self.key, self.turn)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::mark_read(self : FakeTurn) -> Unit {
+  if self.sessions.send(host_sessions::Request::Read(self.key, self.turn)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::set_runtime_id(self : FakeTurn, id : String) -> Unit {
+  if self.sessions.send(host_sessions::Request::RuntimeId(self.key, self.turn, id)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::say_answer(self : FakeTurn, text : String) -> Unit {
+  if self.sessions.send(host_sessions::Request::Answer(self.key, self.turn, text)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::say_notice(self : FakeTurn, text : String) -> Unit {
+  if self.sessions.send(host_sessions::Request::Notice(self.key, self.turn, text)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::emit_live(self : FakeTurn, payload : String) -> Unit {
+  if self.sessions.send(host_sessions::Request::LiveEvent(self.key, payload)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::complete(self : FakeTurn) -> Unit {
+  self.inbox.stop()
+  if self.sessions.send(host_sessions::Request::Ended(self.key, self.turn, None, host_sessions::TurnFailKind::Other)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::fail(self : FakeTurn, err : String) -> Unit {
+  self.inbox.stop()
+  if self.sessions.send(host_sessions::Request::Ended(self.key, self.turn, Some(err), host_sessions::TurnFailKind::Other)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::fail_typed(self : FakeTurn, kind : host_sessions::TurnFailKind, err : String) -> Unit {
+  self.inbox.stop()
+  if self.sessions.send(host_sessions::Request::Ended(self.key, self.turn, Some(err), kind)) {
+    host_sessions::wake()
+  }
+}
+
+fn FakeTurn::feed_claude_stream_result(self : FakeTurn, w : World, frame_json : String, compact~ : Bool = false) -> Unit {
+  match host_sessions::drive_claude_stream_result(w, frame_json, self.key, self.turn, compact, self.sessions) {
+    Ok(_) => self.complete()
+    Err((kind, msg)) => self.fail_typed(kind, msg)
+  }
+}
+
+fn FakeTurn::feed_claude_frame(self : FakeTurn, frame_json : String, compact~ : Bool = false) -> Unit {
+  match host_sessions::drive_claude_frame(frame_json, self.key, self.turn, compact, self.sessions) {
+    Ok(true) => self.complete()
+    Ok(false) => ()
+    Err((kind, msg)) => self.fail_typed(kind, msg)
+  }
+}
+
+fn FakeTurn::feed_codex_frame(self : FakeTurn, frame_json : String, thread_id : String, turn_id : String) -> Option[String] {
+  match host_sessions::drive_codex_notification(frame_json, self.key, self.turn, thread_id, turn_id, self.sessions) {
+    Ok(reply_opt) => reply_opt
+    Err(e) => panic("drive_codex_notification: " + e)
+  }
+}
+
+fn FakeTurn::feed_bridge_events(self : FakeTurn, w : World, events_json : String) -> Unit {
+  match host_sessions::drive_bridge_events_json(w, events_json, self.key, self.turn, self.sessions) {
+    Ok(Some((kind, msg))) => self.fail_typed(kind, msg)
+    Ok(None) => ()
+    Err(e) => panic("drive_bridge_events_json: " + e)
+  }
+}
+
+fn FakeTurn::is_stopped(self : FakeTurn) -> Bool {
+  host_runtime::cancelled(self.stop)
+}
+
+fn FakeTurn::take_steer(self : FakeTurn, w : World, timeout_ms~ : Int64 = 2000L) -> Option[String] {
+  let deadline = clock_monotonic_us() / 1000L + timeout_ms
+  while true {
+    match self.inbox.receive() {
+      Some(s) => return Some(s)
+      None => ()
+    }
+    if clock_monotonic_us() / 1000L >= deadline {
+      return None
+    }
+    sleep_ms(w, 5)
+  }
+  None
+}
+
+struct HubTestRig {
+  w : World
+  data : String
+  admin : host_runtime::Mailbox[host_http::Publication]
+  events : host_runtime::Mailbox[host_http::Publication]
+  box : host_runtime::Mailbox[host_sessions::Request]
+  stop : host_runtime::CancelToken
+  actor_done : Channel[Result[Unit, String]]
+  launch_ch : Channel[host_sessions::ActorRunnerRequest]
+  clock : host_sessions::ActorClock
+  turns_ch : Channel[FakeTurn]
+  turns_log : Mutex[Array[FakeTurn]]
+  next_start_err : Mutex[Array[String]]
+  plane : host_mesh::PlaneInbox
+  member_q : Mutex[Option[(host_mesh::MemberQueue, Int64)]]
+  member_waiters : Mutex[Map[Int64, Channel[(Int, String)]]]
+  member_seq : AtomicInt
+  status_procs : host_sessions::StatusProcesses
+  mut closed : Bool
+}
+
+fn hub_rig_default_config(data : String) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws")),
+    ("workspaces", base_codec::json_arr([base_codec::json_str("ws")])),
+    ("language", base_codec::json_str("en")),
+    ("askToName", base_codec::json_bool(false)),
+    ("autoArchiveKeep", base_codec::json_int(0)),
+    ("telemetry", base_codec::json_obj([("traces", base_codec::json_bool(false))])),
+    ("profiles", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("cc")),
+        ("runtime", base_codec::json_str("claude")),
+        ("home", base_codec::json_str(data + "/homes/cc")),
+      ]),
+      base_codec::json_obj([
+        ("id", base_codec::json_str("cx")),
+        ("runtime", base_codec::json_str("codex")),
+        ("home", base_codec::json_str(data + "/homes/cx")),
+      ]),
+    ])),
+  ]))
+}
+
+fn HubTestRig::start_in_dir(
+  w : World,
+  s : Scope,
+  data : String,
+  auto_serving~ : Bool = true,
+  initial_wall_ms~ : Int64 = 1700000000000L,
+  initial_mono_ms~ : Int64 = 100000L,
+  launcher_handed_over~ : Bool = false,
+  ops~ : host_sessions::MemberOps = host_sessions::MemberOps::none(),
+  real_runners~ : Bool = false,
+  with_devices~ : Bool = false,
+  connects~ : Option[host_connects::ConnectsHandle] = None,
+) -> HubTestRig {
+  let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(256)
+  let admin = match admin_res {
+    Ok(m) => m
+    Err(e) => panic("admin mailbox: " + e)
+  }
+  let events_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(256)
+  let events = match events_res {
+    Ok(m) => m
+    Err(e) => panic("events mailbox: " + e)
+  }
+  let box_res : Result[host_runtime::Mailbox[host_sessions::Request], String] = host_runtime::Mailbox::new(256)
+  let box = match box_res {
+    Ok(m) => m
+    Err(e) => panic("box mailbox: " + e)
+  }
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let actor_done : Channel[Result[Unit, String]] = Channel::new(1)
+  let launch_ch : Channel[host_sessions::ActorRunnerRequest] = Channel::new(32)
+  let clock = host_sessions::ActorClock::new(initial_wall_ms, initial_mono_ms)
+  let turns_ch : Channel[FakeTurn] = Channel::new(64)
+  let turns_log : Mutex[Array[FakeTurn]] = Mutex::new([])
+  let next_start_err : Mutex[Array[String]] = Mutex::new([])
+  let plane = host_mesh::PlaneInbox::new()
+  let member_q : Mutex[Option[(host_mesh::MemberQueue, Int64)]] = Mutex::new(None)
+  let member_waiters : Mutex[Map[Int64, Channel[(Int, String)]]] = Mutex::new(Map::new())
+  let member_seq = AtomicInt::new(1)
+
+  spawn(s, fn() -> Unit {
+    while true {
+      match plane.input.recv() {
+        None => break
+        Some(host_mesh::PlaneMessage::Members(mq, wake_id)) => {
+          let _ = member_q.lock()
+          member_q.set(Some((mq, wake_id)))
+          member_q.unlock()
+        }
+        Some(host_mesh::PlaneMessage::Told(tok, status, _kind, body)) => {
+          let ws = member_waiters.lock()
+          let ch = ws.get(tok)
+          let _ = ws.remove(tok)
+          member_waiters.unlock()
+          match ch {
+            Some(c) => { let _ = c.send((status, body)) }
+            None => ()
+          }
+        }
+        Some(host_mesh::PlaneMessage::Rosters(reply)) => {
+          reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([
+            ("station", base_codec::json_str("st")),
+            ("home", base_codec::json_str("ws")),
+            ("workspaces", base_codec::json_arr([])),
+          ]), None)))
+        }
+        Some(host_mesh::PlaneMessage::Roster(_, reply)) => {
+          reply.tell(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([
+            ("stations", base_codec::json_arr([])),
+          ]), None)))
+        }
+        Some(_) => ()
+      }
+    }
+  })
+
+  spawn(s, fn() -> Unit {
+    while true {
+      match launch_ch.recv() {
+        None => break
+        Some(req) => {
+          let st = next_start_err.lock()
+          let injected : Option[String] = st.pop()
+          next_start_err.unlock()
+          match injected {
+            Some(msg) => {
+              let _ = req.reply.send(Err(msg))
+            }
+            None => {
+              let launch = req.launch
+              let ft = FakeTurn::{
+                key: launch.key,
+                turn: launch.turn,
+                runtime: launch.runtime,
+                compact: launch.compact,
+                profile: profile_id_from_home(launch.profile_home),
+                prompt: launch.prompt,
+                resume: launch.resume,
+                credential: launch.credential,
+                profile_home: launch.profile_home,
+                stop: launch.stop,
+                sessions: launch.sessions,
+                inbox: launch.inbox,
+              }
+              let log = turns_log.lock()
+              log.push(ft)
+              turns_log.unlock()
+              let _ = req.reply.send(Ok(()))
+              let _ = turns_ch.send(ft)
+            }
+          }
+        }
+      }
+    }
+  })
+
+  let hooks = host_sessions::ActorHooks::{
+    clock: Some(clock),
+    runner_launches: if real_runners { None } else { Some(launch_ch) },
+  }
+
+  let devices_opt : Option[host_devices::DevicesService] = if with_devices {
+    let dev_cfg = host_devices::DevicesConfig::{
+      db_path: data + "/stillfail.db",
+      home_workspace: "ws",
+      self_pid: 0,
+    }
+    match host_devices::DevicesService::start(w, s, dev_cfg, stop) {
+      Ok(svc) => Some(svc)
+      Err(e) => panic("DevicesService::start: " + e)
+    }
+  } else {
+    None
+  }
+  let ho_flag : Option[AtomicInt] = if launcher_handed_over { Some(AtomicInt::new(1)) } else { None }
+  let status_procs = host_sessions::StatusProcesses::new()
+  spawn(s, fn() -> Unit {
+    let res = host_sessions::run(w, data, "", 1, admin, events, box, ready, stop, plane=Some(plane), devices=move devices_opt, connects=move connects, ops=ops, status_procs=Some(status_procs), hooks=Some(hooks), launcher_handed_over=ho_flag)
+    let _ = actor_done.send(res)
+  })
+  let is_ready = match ready.recv_timeout(10000L) {
+    Ok(Some(v)) => v
+    _ => false
+  }
+  rig_assert(is_ready, "actor.pion::run ready")
+
+  let rig = HubTestRig::{
+    w: w,
+    data: data,
+    admin: admin,
+    events: events,
+    box: box,
+    stop: stop,
+    actor_done: actor_done,
+    launch_ch: launch_ch,
+    clock: clock,
+    turns_ch: turns_ch,
+    turns_log: turns_log,
+    next_start_err: next_start_err,
+    plane: plane,
+    member_q: member_q,
+    member_waiters: member_waiters,
+    member_seq: member_seq,
+    status_procs: status_procs,
+    closed: false,
+  }
+  if auto_serving {
+    rig.serving()
+  }
+  rig
+}
+
+fn HubTestRig::stop_keep_dir(self : HubTestRig) -> Unit {
+  if self.closed { return }
+  self.closed = true
+  host_runtime::cancel(self.stop)
+  host_sessions::wake()
+  match self.actor_done.recv_timeout(10000L) {
+    Ok(Some(Ok(()))) => ()
+    Ok(Some(Err(e))) => panic("actor exited with error on stop_keep_dir: " + e)
+    _ => panic("timeout waiting for actor shutdown in stop_keep_dir")
+  }
+  self.launch_ch.close()
+  self.plane.input.close()
+  self.admin.release(self.w)
+  self.events.release(self.w)
+  self.box.release(self.w)
+}
+
+fn HubTestRig::start(
+  w : World,
+  s : Scope,
+  config_json~ : Option[String] = None,
+  auto_serving~ : Bool = true,
+  initial_wall_ms~ : Int64 = 1700000000000L,
+  initial_mono_ms~ : Int64 = 100000L,
+  ops~ : host_sessions::MemberOps = host_sessions::MemberOps::none(),
+  real_runners~ : Bool = false,
+  with_devices~ : Bool = false,
+  connects~ : Option[host_connects::ConnectsHandle] = None,
+) -> HubTestRig {
+  let seq = HUB_RIG_SEQ.fetch_add(1)
+  let data = station_sys::tmpdir() + "/sf-hub-rig-" + station_sys::random_hex(6).unwrap_or("0") + "-" + seq.to_string()
+  let _ = station_sys::mkdir_p(data + "/homes/cc")
+  let _ = station_sys::mkdir_p(data + "/homes/cx")
+  let _ = station_sys::mkdir_p(data + "/run")
+  let _ = station_sys::mkdir_p(data + "/mesh")
+  let cloud_json = base_codec::json_stringify(base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws")),
+    ("station", base_codec::json_str("st")),
+    ("origin", base_codec::json_str("https://ember.test")),
+    ("workspaces", base_codec::json_arr([base_codec::json_str("ws")])),
+  ]))
+  rig_assert(station_sys::write_file_atomic(data + "/mesh/cloud.json", cloud_json.to_bytes()), "write rig cloud.json")
+  let cfg = match config_json {
+    Some(c) => c
+    None => hub_rig_default_config(data)
+  }
+  rig_assert(station_sys::write_file_atomic(data + "/config.json", cfg.to_bytes()), "write rig config.json")
+  let init_db = match sql_db::Db::create(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create rig db: " + e.message)
+  }
+  match station_store::init_schema(init_db, now_ms=initial_wall_ms) {
+    Ok(_) => ()
+    Err(e) => panic("init rig schema: " + e.message)
+  }
+  match host_sessions::read_indexes(init_db) {
+    Ok(_) => ()
+    Err(e) => panic("init rig read_indexes: " + e)
+  }
+  init_db.close()
+  HubTestRig::start_in_dir(
+    w,
+    s,
+    data,
+    auto_serving=auto_serving,
+    initial_wall_ms=initial_wall_ms,
+    initial_mono_ms=initial_mono_ms,
+    ops=ops,
+    real_runners=real_runners,
+    with_devices=with_devices,
+    connects=move connects,
+  )
+}
+
+fn HubTestRig::fail_next_start(self : HubTestRig, msg : String) -> Unit {
+  let st = self.next_start_err.lock()
+  st.push(msg)
+  self.next_start_err.unlock()
+}
+
+fn HubTestRig::serving(self : HubTestRig) -> Unit {
+  if self.box.send(host_sessions::Request::Serving) {
+    host_sessions::wake()
+  }
+  let _ = self.http(host_sessions::Command::ListChats)
+}
+
+fn HubTestRig::http(self : HubTestRig, cmd : host_sessions::Command) -> host_http::Reply {
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  let pending = host_http::Pending::waiting(ch)
+  rig_assert(self.box.send(host_sessions::Request::Http(cmd, pending)), "send http request to actor")
+  host_sessions::wake()
+  match ch.recv_timeout(10000L) {
+    Ok(Some(rep)) => rep
+    _ => host_http::Reply::{ status: 599, body: "hub rig http timeout" }
+  }
+}
+
+fn HubTestRig::open_chat(
+  self : HubTestRig,
+  runtime~ : String = "claude",
+  profile~ : String = "",
+  profiles~ : Array[String] = [],
+  model~ : String = "",
+  title~ : String = "",
+  text~ : String = "",
+  ws~ : String = "ws",
+) -> (String, String) {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("runtime", base_codec::json_str(runtime)),
+    ("workspace", base_codec::json_str(ws)),
+  ]
+  if profile != "" { fields.push(("profile", base_codec::json_str(profile))) }
+  if profiles.length() > 0 {
+    let arr : Array[base_codec::Json] = []
+    for p in profiles { arr.push(base_codec::json_str(p)) }
+    fields.push(("profiles", base_codec::json_arr(arr)))
+  }
+  if model != "" { fields.push(("model", base_codec::json_str(model))) }
+  if title != "" { fields.push(("title", base_codec::json_str(title))) }
+  if text != "" { fields.push(("text", base_codec::json_str(text))) }
+  let body_str = base_codec::json_stringify(base_codec::json_obj(fields))
+  let (rep_status, rep_body) = if ws != "ws" {
+    self.member_post("/sessions", body_str, ws=ws)
+  } else {
+    let rep = self.http(host_sessions::Command::Open(body_str))
+    (rep.status, rep.body)
+  }
+  rig_assert(rep_status == 200, "open_chat status=" + rep_status.to_string() + " body=" + rep_body)
+  let doc = match base_codec::json_parse(rep_body) {
+    Ok(v) => v
+    Err(e) => panic("open_chat json: " + e)
+  }
+  let key = match base_codec::json_get(doc, "key") { Some(Str(v)) => v; _ => "" }
+  let tid = match base_codec::json_get(doc, "threadId") {
+    Some(Num(n, _)) => n.to_int64().to_string()
+    Some(Str(v)) => v
+    _ => match base_codec::json_get(doc, "thread") {
+      Some(Num(n, _)) => n.to_int64().to_string()
+      Some(Str(v)) => v
+      Some(tobj) => match base_codec::json_get(tobj, "id") {
+        Some(Num(n, _)) => n.to_int64().to_string()
+        Some(Str(v)) => v
+        _ => ""
+      }
+      _ => ""
+    }
+  }
+  rig_assert(key != "", "open_chat returned empty key: " + rep_body)
+  rig_assert(tid != "", "open_chat returned empty threadId: " + rep_body)
+  (key, tid)
+}
+
+fn HubTestRig::send_message(
+  self : HubTestRig,
+  thread_id : String,
+  text : String,
+  from~ : String = "lin@example.com",
+) -> host_http::Reply {
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("text", base_codec::json_str(text)),
+    ("from", base_codec::json_str(from)),
+  ]))
+  self.http(host_sessions::Command::Message(thread_id, body))
+}
+
+fn HubTestRig::mcp(
+  self : HubTestRig,
+  credential : String,
+  tool_name : String,
+  args : base_codec::Json,
+) -> host_http::Reply {
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("jsonrpc", base_codec::json_str("2.0")),
+    ("id", base_codec::json_int(1)),
+    ("method", base_codec::json_str("tools/call")),
+    ("params", base_codec::json_obj([
+      ("name", base_codec::json_str(tool_name)),
+      ("arguments", args),
+    ])),
+  ]))
+  self.http(host_sessions::Command::Mcp("Bearer " + credential, body))
+}
+
+fn HubTestRig::mcp_ok(
+  self : HubTestRig,
+  credential : String,
+  tool_name : String,
+  args : base_codec::Json,
+) -> host_http::Reply {
+  let rep = self.mcp(credential, tool_name, args)
+  rig_assert(rep.status == 200 && !rep.body.contains("\"isError\":true"), "mcp " + tool_name + " failed: status=" + rep.status.to_string() + " body=" + rep.body)
+  rep
+}
+
+fn HubTestRig::thread_addr(self : HubTestRig, tid : String) -> String {
+  let db = self.db()
+  let row = match db.first("SELECT channel, thread_ts FROM threads WHERE id=?1", [base_codec::json_str(tid)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing thread " + tid)
+  }
+  let ch = match sql_db::row_val(row, "channel") { Str(v) => v; _ => "CHAT" }
+  let tts = match sql_db::row_val(row, "thread_ts") { Str(v) => v; _ => "" }
+  db.close()
+  ch + "/" + tts
+}
+
+fn HubTestRig::wait_turn(self : HubTestRig, timeout_ms~ : Int64 = 10000L) -> FakeTurn {
+  match self.turns_ch.recv_timeout(timeout_ms) {
+    Ok(Some(t)) => t
+    _ => {
+      let mut diag = ""
+      match sql_db::Db::attach(self.data + "/stillfail.db", 2000) {
+        Ok(db) => {
+          match db.all("SELECT author_kind, text FROM entries WHERE author_kind='station' ORDER BY rowid DESC LIMIT 3", []) {
+            Ok(rows) => {
+              for r in rows {
+                let txt = match sql_db::row_val(r, "text") { Str(v) => v; _ => "" }
+                diag = diag + " | notice=" + txt
+              }
+            }
+            Err(_) => ()
+          }
+          db.close()
+        }
+        Err(_) => ()
+      }
+      panic("timeout waiting for fake turn (data=" + self.data + diag + ")")
+    }
+  }
+}
+
+fn HubTestRig::try_wait_turn(self : HubTestRig, timeout_ms~ : Int64 = 150L) -> Option[FakeTurn] {
+  match self.turns_ch.recv_timeout(timeout_ms) {
+    Ok(Some(t)) => Some(t)
+    _ => None
+  }
+}
+
+fn HubTestRig::advance_ms(self : HubTestRig, dt_ms : Int64) -> Unit {
+  self.clock.advance(dt_ms)
+  host_sessions::wake()
+  let _ = self.http(host_sessions::Command::ListChats)
+}
+
+fn HubTestRig::is_running(self : HubTestRig, key : String) -> Bool {
+  let ch : Channel[Bool] = Channel::new(1)
+  rig_assert(self.box.send(host_sessions::Request::IsSessionRunning(key, ch)), "send IsSessionRunning")
+  host_sessions::wake()
+  match ch.recv_timeout(10000L) {
+    Ok(Some(v)) => v
+    _ => panic("timeout waiting for IsSessionRunning reply for " + key)
+  }
+}
+
+fn HubTestRig::wait_idle(self : HubTestRig, key : String, timeout_ms~ : Int64 = 5000L) -> Unit {
+  let deadline = clock_monotonic_us() / 1000L + timeout_ms
+  while self.is_running(key) {
+    rig_assert(clock_monotonic_us() / 1000L < deadline, "timeout waiting for idle: " + key)
+    sleep_ms(self.w, 5)
+  }
+}
+
+fn HubTestRig::drain_admin(self : HubTestRig) -> Array[host_http::Publication] {
+  let out : Array[host_http::Publication] = []
+  while true {
+    match self.admin.receive() {
+      Some(p) => out.push(p)
+      None => break
+    }
+  }
+  out
+}
+
+fn HubTestRig::drain_events(self : HubTestRig) -> Array[host_http::Publication] {
+  let out : Array[host_http::Publication] = []
+  while true {
+    match self.events.receive() {
+      Some(p) => out.push(p)
+      None => break
+    }
+  }
+  out
+}
+
+fn HubTestRig::db(self : HubTestRig) -> sql_db::Db {
+  match sql_db::Db::attach(self.data + "/stillfail.db", 5000) {
+    Ok(d) => d
+    Err(e) => panic("attach rig db: " + e.message)
+  }
+}
+
+fn HubTestRig::set_profile_status(self : HubTestRig, id : String, check_json : String, quota_json : String) -> Unit {
+  let db = self.db()
+  let now = sql_db::int64_to_json(self.clock.now_wall())
+  let res = db.run(
+    "INSERT INTO profile_status(profile, check_json, checked_at, quota_json, quota_at) VALUES(?1, ?2, ?3, ?4, ?3) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json, checked_at=excluded.checked_at, quota_json=excluded.quota_json, quota_at=excluded.quota_at",
+    [
+      base_codec::json_str(id),
+      base_codec::json_str(check_json),
+      now,
+      base_codec::json_str(quota_json),
+    ],
+  )
+  db.close()
+  rig_assert(res.is_ok(), "set_profile_status SQL failed for " + id)
+}
+
+fn HubTestRig::session_field(self : HubTestRig, key : String, col : String) -> String {
+  let db = self.db()
+  let res = match db.first("SELECT " + col + " AS v FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "v") { Str(s) => s; Num(n, _) => n.to_int64().to_string(); _ => "" }
+    _ => ""
+  }
+  db.close()
+  res
+}
+
+fn HubTestRig::entries_texts(self : HubTestRig, tid : String) -> Array[String] {
+  let db = self.db()
+  let out : Array[String] = []
+  match db.all("SELECT text FROM entries WHERE thread=?1 ORDER BY n ASC", [base_codec::json_str(tid)]) {
+    Ok(rows) => {
+      for r in rows {
+        match sql_db::row_val(r, "text") { Str(s) => out.push(s); _ => () }
+      }
+    }
+    Err(_) => ()
+  }
+  db.close()
+  out
+}
+
+fn HubTestRig::turn_count(self : HubTestRig) -> Int {
+  let log = self.turns_log.lock()
+  let n = log.length()
+  self.turns_log.unlock()
+  n
+}
+
+fn HubTestRig::write_config(self : HubTestRig, cfg_json : String) -> Unit {
+  rig_assert(station_sys::write_file_atomic(self.data + "/config.json", cfg_json.to_bytes()), "write rig config.json")
+}
+
+fn HubTestRig::member_req(self : HubTestRig, method : String, path : String, body : String, ws~ : String = "ws", role~ : String = "admin", timeout_ms~ : Int64 = 5000L) -> (Int, String) {
+  let mq_opt = self.member_q.lock()
+  let (mq, wake_id) = match mq_opt {
+    Some(pair) => pair
+    None => {
+      self.member_q.unlock()
+      panic("member_q not registered by actor")
+    }
+  }
+  self.member_q.unlock()
+  let tok = self.member_seq.fetch_add(1).to_int64()
+  let ch : Channel[(Int, String)] = Channel::new(1)
+  let wmap = self.member_waiters.lock()
+  wmap.set(tok, ch)
+  self.member_waiters.unlock()
+  let viewer = host_mesh::Viewer::{
+    sub: "u-rig",
+    email: "alice@example.com",
+    name: "Alice",
+    role: role,
+    workspace: ws,
+    home: true,
+    device: "dev-rig",
+    lock_base: None,
+    lock_proof: None,
+  }
+  let ask = host_mesh::MemberAsk::new(viewer, method, path, "{}", body, tok, self.plane)
+  rig_assert(mq.put(host_mesh::MemberNote::Asked(ask)), "member_req put: " + method + " " + path)
+  if wake_id != 0L { sth_push_sys(wake_id, ptr_null(), 0L) } else { host_sessions::wake() }
+  match ch.recv_timeout(timeout_ms) {
+    Ok(Some(res)) => res
+    _ => panic("timeout waiting for member_req reply: " + method + " " + path)
+  }
+}
+
+fn HubTestRig::member_post(self : HubTestRig, path : String, body : String, ws~ : String = "ws", role~ : String = "admin", timeout_ms~ : Int64 = 5000L) -> (Int, String) {
+  self.member_req("POST", path, body, ws=ws, role=role, timeout_ms=timeout_ms)
+}
+
+fn HubTestRig::member_delete(self : HubTestRig, path : String) -> (Int, String) {
+  self.member_req("DELETE", path, "")
+}
+
+fn HubTestRig::close(self : HubTestRig) -> Unit {
+  if self.closed { return }
+  self.closed = true
+  host_runtime::cancel(self.stop)
+  host_sessions::wake()
+  match self.actor_done.recv_timeout(10000L) {
+    Ok(Some(Ok(()))) => ()
+    Ok(Some(Err(e))) => panic("actor exited with error on close: " + e)
+    _ => panic("timeout waiting for actor shutdown in close")
+  }
+  self.launch_ch.close()
+  self.plane.input.close()
+  self.admin.release(self.w)
+  self.events.release(self.w)
+  self.box.release(self.w)
+  let _ = (station_jobs::sys_fs().remove_dir_all)(self.data)
+}

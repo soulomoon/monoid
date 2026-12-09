@@ -10,6 +10,7 @@
 // server's nesting never runs the parser's stack out), where `JSON.parse` would read it.
 
 import "base_codec"
+import "crypto"
 import "vault_core"
 
 /// A refusal as the TypeScript core says it (`CoreError`: its code and its words).
@@ -1127,5 +1128,341 @@ pub fn profile_key_answer(body : Bytes) -> String {
       None => ""
     }
     None => ""
+  }
+}
+
+// ── Create folder & cipher ──
+
+pub struct CreateCipherCustomField {
+  pub name : String
+  pub value : String
+  pub hidden : Bool
+}
+
+pub struct CreateCipherInput {
+  pub name : String
+  pub kind : String
+  pub folder_id : Option[String]
+  pub username : Option[String]
+  pub password : Option[String]
+  pub totp : Option[String]
+  pub uri : Option[String]
+  pub uris : Array[String]
+  pub ssh_private_key : Option[String]
+  pub ssh_public_key : Option[String]
+  pub notes : Option[String]
+  pub custom_fields : Array[CreateCipherCustomField]
+}
+
+fn is_ascii_ws(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+/// Compute the OpenSSH SHA-256 fingerprint (`SHA256:<unpadded-b64>`) of an OpenSSH public key line (`sshKeyFingerprint`).
+pub fn ssh_key_fingerprint(public_key : String) -> Option[String] {
+  let s = vault_core::js_trim(public_key)
+  let mut i = 0
+  let n = s.length()
+  while i < n && !is_ascii_ws(s.code_unit_at(i)) {
+    i += 1
+  }
+  while i < n && is_ascii_ws(s.code_unit_at(i)) {
+    i += 1
+  }
+  let start = i
+  while i < n && !is_ascii_ws(s.code_unit_at(i)) {
+    i += 1
+  }
+  if i <= start {
+    return None
+  }
+  let b64 = s.slice(start, i)
+  let rem = b64.length() % 4
+  let padded = if rem == 0 { b64 } else if rem == 2 { b64 + "==" } else if rem == 3 { b64 + "=" } else { return None }
+  let raw = match from_base64(padded) {
+    Some(b) => if b.length() > 0 { b } else { return None }
+    None => return None
+  }
+  let digest = crypto::sha256(raw)
+  let encoded = base_codec::base64_encode(digest)
+  let mut end = encoded.length()
+  while end > 0 && encoded.code_unit_at(end - 1) == 61 {
+    end -= 1
+  }
+  Some("SHA256:" + encoded.slice(0, end))
+}
+
+/// Build an encrypted personal Bitwarden cipher creation body (`buildCreateCipherBody`).
+/// Uses a fresh 64-byte per-item `cipherKey` wrapped under `user_key` (Bitwarden SDK 2023+ format).
+pub fn build_create_cipher_body(
+  input : CreateCipherInput,
+  user_key : SymmetricKey,
+  random : (Int) -> Bytes,
+) -> Result[base_codec::Json, String] {
+  let raw_cipher_key = random(64)
+  let item_key = match split_symmetric_key(raw_cipher_key) {
+    Ok(k) => k
+    Err(e) => {
+      vault_core::zero_bytes(raw_cipher_key)
+      return Err(e)
+    }
+  }
+  let enc_key = match encrypt_enc_string(raw_cipher_key, user_key, random(16)) {
+    Ok(s) => s
+    Err(e) => {
+      vault_core::zero_bytes(raw_cipher_key)
+      wipe_key(item_key)
+      return Err(e)
+    }
+  }
+  vault_core::zero_bytes(raw_cipher_key)
+  let enc = fn(s : String) -> Result[String, String] {
+    encrypt_enc_string(s.to_bytes(), item_key, random(16))
+  }
+  let cipher_type = if input.kind == "note" { 2 } else if input.kind == "ssh_key" { 5 } else { 1 }
+  let enc_fields : Array[base_codec::Json] = []
+  for cf in input.custom_fields {
+    let cname = vault_core::js_trim(cf.name)
+    if cname.length() == 0 {
+      continue
+    }
+    let en = match enc(cname) { Ok(s) => s; Err(e) => { wipe_key(item_key); return Err(e) } }
+    let ev = match enc(cf.value) { Ok(s) => s; Err(e) => { wipe_key(item_key); return Err(e) } }
+    enc_fields.push(base_codec::json_obj([
+      ("name", base_codec::json_str(en)),
+      ("value", base_codec::json_str(ev)),
+      ("type", base_codec::json_int(if cf.hidden { 1 } else { 0 })),
+      ("linkedId", base_codec::json_null()),
+    ]))
+  }
+  let enc_name = match enc(input.name) { Ok(s) => s; Err(e) => { wipe_key(item_key); return Err(e) } }
+  let notes_val = match input.notes {
+    Some(n) => if n.length() > 0 {
+      match enc(n) { Ok(s) => base_codec::json_str(s); Err(e) => { wipe_key(item_key); return Err(e) } }
+    } else {
+      base_codec::json_null()
+    }
+    None => base_codec::json_null()
+  }
+  let folder_val = match input.folder_id {
+    Some(fid) => {
+      let t = vault_core::js_trim(fid)
+      if t.length() > 0 { base_codec::json_str(t) } else { base_codec::json_null() }
+    }
+    None => base_codec::json_null()
+  }
+  let fs : Array[(String, base_codec::Json)] = [
+    ("type", base_codec::json_int(cipher_type)),
+    ("organizationId", base_codec::json_null()),
+    ("folderId", folder_val),
+    ("name", base_codec::json_str(enc_name)),
+    ("notes", notes_val),
+    ("favorite", base_codec::json_bool(false)),
+    ("reprompt", base_codec::json_int(0)),
+    ("key", base_codec::json_str(enc_key)),
+  ]
+  if enc_fields.length() > 0 {
+    fs.push(("fields", base_codec::json_arr(enc_fields)))
+  }
+  if cipher_type == 1 {
+    let raw_uris : Array[String] = []
+    match input.uri {
+      Some(u) => {
+        let t = vault_core::js_trim(u)
+        if t.length() > 0 {
+          raw_uris.push(t)
+        }
+      }
+      None => ()
+    }
+    for u in input.uris {
+      let t = vault_core::js_trim(u)
+      if t.length() > 0 {
+        let mut seen = false
+        for prev in raw_uris {
+          if prev == t {
+            seen = true
+            break
+          }
+        }
+        if !seen {
+          raw_uris.push(t)
+        }
+      }
+    }
+    let uris : Array[base_codec::Json] = []
+    for u in raw_uris {
+      let eu = match enc(u) { Ok(s) => s; Err(e) => { wipe_key(item_key); return Err(e) } }
+      let checksum = base_codec::base64_encode(crypto::sha256(u.to_bytes()))
+      let ec = match enc(checksum) { Ok(s) => s; Err(e) => { wipe_key(item_key); return Err(e) } }
+      uris.push(
+        base_codec::json_obj([
+          ("uri", base_codec::json_str(eu)),
+          ("uriChecksum", base_codec::json_str(ec)),
+          ("match", base_codec::json_null()),
+        ]),
+      )
+    }
+    let uval = match input.username {
+      Some(u) => if u.length() > 0 {
+        match enc(u) { Ok(s) => base_codec::json_str(s); Err(e) => { wipe_key(item_key); return Err(e) } }
+      } else {
+        base_codec::json_null()
+      }
+      None => base_codec::json_null()
+    }
+    let pval = match input.password {
+      Some(p) => if p.length() > 0 {
+        match enc(p) { Ok(s) => base_codec::json_str(s); Err(e) => { wipe_key(item_key); return Err(e) } }
+      } else {
+        base_codec::json_null()
+      }
+      None => base_codec::json_null()
+    }
+    let tval = match input.totp {
+      Some(t) => {
+        let trimmed = vault_core::js_trim(t)
+        if trimmed.length() > 0 {
+          match enc(trimmed) { Ok(s) => base_codec::json_str(s); Err(e) => { wipe_key(item_key); return Err(e) } }
+        } else {
+          base_codec::json_null()
+        }
+      }
+      None => base_codec::json_null()
+    }
+    fs.push(("login", base_codec::json_obj([
+      ("username", uval),
+      ("password", pval),
+      ("uris", base_codec::json_arr(uris)),
+      ("totp", tval),
+    ])))
+  } else if cipher_type == 2 {
+    fs.push(("secureNote", base_codec::json_obj([("type", base_codec::json_int(0))])))
+  } else if cipher_type == 5 {
+    let pub_text = vault_core::js_trim(input.ssh_public_key.unwrap_or(""))
+    let fp = if pub_text.length() > 0 { ssh_key_fingerprint(pub_text) } else { None }
+    let pk_val = match input.ssh_private_key {
+      Some(pk) => if pk.length() > 0 {
+        match enc(pk) { Ok(s) => base_codec::json_str(s); Err(e) => { wipe_key(item_key); return Err(e) } }
+      } else {
+        base_codec::json_null()
+      }
+      None => base_codec::json_null()
+    }
+    let pub_val = if pub_text.length() > 0 {
+      match enc(pub_text) { Ok(s) => base_codec::json_str(s); Err(e) => { wipe_key(item_key); return Err(e) } }
+    } else {
+      base_codec::json_null()
+    }
+    let fp_val = match fp {
+      Some(f) => match enc(f) { Ok(s) => base_codec::json_str(s); Err(e) => { wipe_key(item_key); return Err(e) } }
+      None => base_codec::json_null()
+    }
+    fs.push(("sshKey", base_codec::json_obj([
+      ("privateKey", pk_val),
+      ("publicKey", pub_val),
+      ("keyFingerprint", fp_val),
+    ])))
+  }
+  wipe_key(item_key)
+  Ok(base_codec::json_obj(fs))
+}
+
+/// `POST /api/folders` request (`createFolder`).
+pub fn create_folder_request(
+  urls : BitwardenUrls,
+  access_token : String,
+  name : String,
+  user_key : SymmetricKey,
+  iv : Bytes,
+) -> Result[BitwardenRequest, String] {
+  let enc_name = match encrypt_enc_string(name.to_bytes(), user_key, iv) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  Ok(BitwardenRequest::{
+    method: "POST",
+    url: urls.api + "/folders",
+    headers: [
+      ("authorization", "Bearer " + access_token),
+      ("content-type", "application/json"),
+      ("accept", "application/json"),
+    ],
+    body: Some(base_codec::json_stringify(base_codec::json_obj([("name", base_codec::json_str(enc_name))])).to_bytes()),
+  })
+}
+
+/// `POST /api/folders` answer (`createFolder`).
+pub fn create_folder_answer(urls : BitwardenUrls, status : Int, body : Bytes, name : String) -> Result[BitwardenFolder, BitwardenError] {
+  let endpoint = urls.api + "/folders"
+  if status == 401 {
+    return Err(bw_err("password_auth_expired", "Bitwarden session expired."))
+  }
+  if status == 404 {
+    return Err(endpoint_not_found("POST", endpoint))
+  }
+  let failed = bw_err("password_save_failed", "Bitwarden folder creation failed (POST " + endpoint + ", HTTP " + status.to_string() + ").")
+  if status < 200 || status >= 300 {
+    return Err(failed)
+  }
+  let fs = match obj_of(parse_json(body)) {
+    Some(fs) => fs
+    None => return Err(failed)
+  }
+  match nonempty(str_field(fs, "id")) {
+    Some(id) => Ok(BitwardenFolder::{ id, name })
+    None => Err(failed)
+  }
+}
+
+/// `POST /api/ciphers` request (`createCipher`).
+pub fn create_cipher_request(urls : BitwardenUrls, access_token : String, body : base_codec::Json) -> BitwardenRequest {
+  BitwardenRequest::{
+    method: "POST",
+    url: urls.api + "/ciphers",
+    headers: [
+      ("authorization", "Bearer " + access_token),
+      ("content-type", "application/json"),
+      ("accept", "application/json"),
+    ],
+    body: Some(base_codec::json_stringify(body).to_bytes()),
+  }
+}
+
+/// `POST /api/ciphers` answer (`createCipher`): returns the created cipher `id`.
+pub fn create_cipher_answer(urls : BitwardenUrls, status : Int, body : Bytes) -> Result[String, BitwardenError] {
+  let endpoint = urls.api + "/ciphers"
+  if status == 401 {
+    return Err(bw_err("password_auth_expired", "Bitwarden session expired."))
+  }
+  if status == 404 {
+    return Err(endpoint_not_found("POST", endpoint))
+  }
+  let parsed = obj_of(parse_json(body))
+  let fail_with = fn() -> BitwardenError {
+    let msg = match parsed {
+      Some(fs) =>
+      match obj_of(field(fs, "ErrorModel")) {
+        Some(m) => str_field(m, "Message").unwrap_or("")
+        None => ""
+      }
+      None => ""
+    }
+    if msg != "" {
+      bw_err("password_save_failed", "Bitwarden save failed: " + msg)
+    } else {
+      bw_err("password_save_failed", "Bitwarden save failed (POST " + endpoint + ", HTTP " + status.to_string() + ").")
+    }
+  }
+  if status < 200 || status >= 300 {
+    return Err(fail_with())
+  }
+  let fs = match parsed {
+    Some(fs) => fs
+    None => return Err(fail_with())
+  }
+  match nonempty(str_field(fs, "id")) {
+    Some(id) => Ok(id)
+    None => Err(fail_with())
   }
 }

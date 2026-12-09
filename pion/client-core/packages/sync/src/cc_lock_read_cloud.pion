@@ -78,31 +78,50 @@ fn ClientCore::read_lock_said(self : ClientCore, ws : String, says : String) -> 
     Some((_, head, _, _)) => if says != "" && head == says {
       return
     }
-    None => ()
+    None =>
+    // Unlocked Hub-routed workspace with no lock held locally: Cloud's explicit `lock: null` (`says == ""`)
+    // must not dial every station over iroh. When a lock IS held locally (`Some(_)`), `says == ""` still
+    // runs reset verification.
+    if says == "" && self.hub_routes().contains(ws) {
+      return
+    }
+  }
+  // (one held turned off, nothing said of another head: nothing to verify, `offSettled`, as `workspace_lock_read_wanted`)
+  if self.lock_off_settled(ws, says=Some(says)) {
+    return
   }
   if !self.lock_read_stands(self.lock_read_fence(ws)) {
     return
   }
   at.set(ws, says)
+  let token = self.pair_next_serial()
+  self.pair.workspace_reads.set(ws, token)
+  // timer: a pairing search waits for a newer head only within its dial budget.
+  self.pair_after(PAIR_DIAL_TRIES * PAIR_REDIAL_MS, "pair lock read", fn() {
+    self.pair_workspace_read_ended(ws, token)
+  })
   // (of a workspace not in view whose stations wait to be dialed behind the one in view: read once they are, not
   // dialing them itself first; their waits are bounded, `OTHER_WORKSPACE_MOST_MS`, so this one is: `readSaid`)
   // (let go of instead: what it would have read is not taken as read, so the same word read again is read)
-  self.dialed_k(ws, fn() { self.read_lock_said_now(ws, says) }, on_cancel=fn() {
+  self.dialed_k(ws, fn() { self.read_lock_said_now(ws, says, token) }, on_cancel=fn() {
     if at.get(ws) == Some(says) {
       at.remove(ws)
     }
+    self.pair_workspace_read_ended(ws, token)
   })
 }
 
 /// The read `read_lock_said` asked, as its stations are dialed (`readSaid`'s `enqueue`).
-fn ClientCore::read_lock_said_now(self : ClientCore, ws : String, says : String) -> Unit {
+fn ClientCore::read_lock_said_now(self : ClientCore, ws : String, says : String, token : Int) -> Unit {
   let at = self.lock_writes.said_read
   if at.get(ws) != Some(says) {
+    self.pair_workspace_read_ended(ws, token)
     return
   }
   let f = self.lock_read_fence(ws)
   if !self.lock_read_stands(f) {
     at.remove(ws)
+    self.pair_workspace_read_ended(ws, token)
     return
   }
   self.read_lock_k(ws, fn(out : LockReadOut) -> Unit {
@@ -134,6 +153,7 @@ fn ClientCore::read_lock_said_now(self : ClientCore, ws : String, says : String)
         }
       }, true, "lock:said-again")
     }
+    self.pair_workspace_read_ended(ws, token)
   })
 }
 
@@ -167,7 +187,12 @@ fn ClientCore::read_lock_cloud_k(self : ClientCore, f : LockReadFence, ends : In
     k(nothing)
     return
   }
-  self.cloud_lock_req_k(f.sub, "GET", workspace_lock_path(ws), None, LOCK_ASKED_MS, stands, fn(step : CloudLockStep) -> Unit {
+  // (what follows what is held, when it is the same lock; all of it otherwise: `/lock?after=<head held's seq, or -1>`)
+  let after = match self.lock_was(ws).head {
+    Some(h) => h.seq
+    None => -1
+  }
+  self.cloud_lock_req_k(f.sub, "GET", workspace_lock_path(ws) + "?after=" + after.to_string(), None, LOCK_ASKED_MS, stands, fn(step : CloudLockStep) -> Unit {
     if !stands() {
       k(nothing)
       return
@@ -212,46 +237,136 @@ fn ClientCore::read_lock_cloud_k(self : ClientCore, f : LockReadFence, ends : In
       }
       None => ()
     }
-    let entries = match cloud_lock_entries_of(j) {
+    let more = match cloud_lock_entries_of(j) {
       Some(es) => es
       None => {
         k(nothing)
         return
       }
     }
-    let c = native_lock_crypto()
-    // (checked before anything is held: the workspace's, every signature, its head its own)
-    match verified_workspace_chain(ws, entries, (self.rt.now() / 1000L).to_double()) {
-      Some(g) => if g != head.genesis || entries.length() != head.seq + 1 || lock_entry_hash(entries[entries.length() - 1], c) != head.hash {
-        k(nothing)
-        return
-      }
-      None => {
-        k(nothing)
-        return
-      }
+    // Of the same lock, what goes on from the head held is taken and one behind changes nothing; a chain gone another
+    // way, or another lock's not from its genesis, is read whole (`readOnce`'s `ahead`, `/lock`).
+    let same = match was.head {
+      Some(h) => h.genesis == head.genesis
+      None => false
     }
-    if active {
-      match self.hold_cloud_chain(ws, entries) {
-        Ok(_) => k(LockReadOut::{ got: true, err: None, cloud: false })
-        Err(msg) => k(LockReadOut::{ got: false, err: Some(msg), cloud: false })
+    if same {
+      match lock_ahead(was, head, more, proto_str(j, "after_hash")) {
+        // (behind or level: what is held, held again as it is, `hold` with the head held)
+        LockAhead::Behind => match was.head {
+          Some(held) => self.read_lock_cloud_take(f, active, held, was.entries, k)
+          None => k(nothing)
+        }
+        LockAhead::On(after_held) => {
+          let whole = was.entries.copy()
+          for e in after_held {
+            whole.push(e)
+          }
+          self.read_lock_cloud_take(f, active, head, whole, k)
+        }
+        LockAhead::Parts => self.read_lock_cloud_whole(f, ends, k)
       }
       return
     }
-    match self.apply_lock_chain_for_workspace(ws, entries, head.genesis, emit_rejected=false, cloud_only=true, from_station=false) {
-      Ok(_) => {
-        self.lock_read_part(ws).known = true
-        self.own_lock_soon(ws)
-        k(LockReadOut::{ got: true, err: None, cloud: false })
-      }
-      Err(msg) =>
-      if msg.contains("failed to persist lock state") || msg.contains("persisted lock state unreadable") {
-        k(LockReadOut::{ got: false, err: Some(msg), cloud: false })
-      } else {
-        k(nothing)
+    if more.length() == 0 || lock_entry_seq(more[0]) != 0 {
+      self.read_lock_cloud_whole(f, ends, k)
+      return
+    }
+    self.read_lock_cloud_take(f, active, head, more, k)
+  })
+}
+
+/// The cloud's chain of `f.ws` read whole (`/lock`), then taken as `read_lock_cloud_take` takes it: of the head it says
+/// with it (the cloud's lock may have gone on since `?after=` was answered), and of the lock held as it is now (what
+/// was held when it was asked may have moved meanwhile: `views/AGENTS.md`, the live pin read again after every await).
+fn ClientCore::read_lock_cloud_whole(self : ClientCore, f : LockReadFence, ends : Int, k : (LockReadOut) -> Unit) -> Unit {
+  let ws = f.ws
+  let nothing = LockReadOut::{ got: false, err: None, cloud: false }
+  let stands = fn() -> Bool { self.lock_read_stands(f) && self.lock_read_part(ws).ends == ends }
+  self.cloud_lock_req_k(f.sub, "GET", workspace_lock_path(ws), None, LOCK_ASKED_MS, stands, fn(step : CloudLockStep) -> Unit {
+    if !stands() {
+      k(nothing)
+      return
+    }
+    let j = match step {
+      CloudLockStep::Done(j) => j
+      CloudLockStep::Refused(err, _, _) => {
+        k(LockReadOut::{ got: false, err: Some(err.code), cloud: false })
+        return
       }
     }
+    // (the cloud alone neither ends nor replaces a lock held: a head of none, or of another lock than the one held
+    // and on, changes nothing)
+    let head = match classify_station_lock_reply(j) {
+      StationLockReply::Head(h) => match lock_head_said_of(h) {
+        Some(x) => x
+        None => {
+          k(nothing)
+          return
+        }
+      }
+      _ => {
+        k(nothing)
+        return
+      }
+    }
+    let was = self.lock_was(ws)
+    let active = was.head.is_some() && !was.off
+    match was.head {
+      Some(h) => if active && h.genesis != head.genesis {
+        k(nothing)
+        return
+      }
+      None => ()
+    }
+    match cloud_lock_entries_of(j) {
+      Some(es) => self.read_lock_cloud_take(f, active, head, es, k)
+      None => k(nothing)
+    }
   })
+}
+
+/// The cloud's chain of `f.ws` as read, whole: checked here (the workspace's, every signature, its head its own) before
+/// anything is held, then held through the one way a chain is held.
+fn ClientCore::read_lock_cloud_take(self : ClientCore, f : LockReadFence, active : Bool, head : LockHeadSaid, entries : Array[form::Json], k : (LockReadOut) -> Unit) -> Unit {
+  let ws = f.ws
+  let nothing = LockReadOut::{ got: false, err: None, cloud: false }
+  let c = native_lock_crypto()
+  // (checked before anything is held: the workspace's, every signature, its head its own)
+  match verified_workspace_chain(ws, entries, (self.rt.now() / 1000L).to_double()) {
+    Some(g) => if g != head.genesis || entries.length() != head.seq + 1 || lock_entry_hash(entries[entries.length() - 1], c) != head.hash {
+      k(nothing)
+      return
+    }
+    None => {
+      k(nothing)
+      return
+    }
+  }
+  if active {
+    match self.hold_cloud_chain(ws, entries) {
+      Ok(_) => k(LockReadOut::{ got: true, err: None, cloud: false })
+      Err(msg) => k(LockReadOut::{ got: false, err: Some(msg), cloud: false })
+    }
+    return
+  }
+  let p_sh = self.lock_read_part(ws)
+  for i in 0..<entries.length() {
+    p_sh.shown.set(lock_entry_hash(entries[i], c), true)
+  }
+  match self.apply_lock_chain_for_workspace(ws, entries, head.genesis, emit_rejected=false, cloud_only=true, from_station=false) {
+    Ok(_) => {
+      self.lock_read_part(ws).known = true
+      self.own_lock_soon(ws)
+      k(LockReadOut::{ got: true, err: None, cloud: false })
+    }
+    Err(msg) =>
+    if msg.contains("failed to persist lock state") || msg.contains("persisted lock state unreadable") {
+      k(LockReadOut::{ got: false, err: Some(msg), cloud: false })
+    } else {
+      k(nothing)
+    }
+  }
 }
 
 /// The failure of a read of the stations and of the cloud after it, as one: the cloud asking to wait first (its wait

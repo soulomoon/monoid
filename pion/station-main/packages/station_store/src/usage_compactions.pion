@@ -1,0 +1,249 @@
+// Main-thread calls and compaction events (`usage_main_calls`, `usage_compaction_events`,
+// `usage_compaction_backfill`), mirroring `station/src/store/usage-compactions.ts` and
+// `station/src/store/usage.ts` (`LAST_CONTEXTS`, `lastContexts`, `compactionPoints`).
+
+import "base_codec"
+import "sql_db"
+
+pub let LAST_CONTEXTS_SQL : String = "SELECT u.turn, u.profile, u.runtime, u.model, u.context, u.context_window, u.at, u.fast, u.cache_write, u.cache_write_long FROM usage_main_calls m JOIN usage u ON u.id = m.id WHERE m.session = ?1 ORDER BY m.at DESC, m.id DESC LIMIT ?2"
+
+pub let USAGE_MAIN_CALLS_NEXT_SQL : String = "SELECT id FROM usage_main_calls WHERE session = ?1 AND (at, id) > (?2, ?3) ORDER BY at, id LIMIT 1"
+
+fn usage_main_calls_next_subquery(row_ref : String) -> String {
+  replace_all_str(
+    replace_all_str(
+      replace_all_str(USAGE_MAIN_CALLS_NEXT_SQL, "?1", row_ref + ".session"),
+      "?2",
+      row_ref + ".at",
+    ),
+    "?3",
+    row_ref + ".id",
+  )
+}
+
+fn usage_main_calls_next_row_subquery(row_ref : String) -> String {
+  replace_all_str(
+    usage_main_calls_next_subquery(row_ref),
+    "SELECT id FROM",
+    "SELECT id, at, model, profile, context FROM",
+  )
+}
+
+fn keep_new_calls_ddl() -> String {
+  "DROP TRIGGER IF EXISTS usage_compactions_add;" +
+  " CREATE TRIGGER usage_compactions_add AFTER INSERT ON usage WHEN NEW.subagent = 0 BEGIN" +
+  " INSERT OR IGNORE INTO usage_main_calls VALUES (NEW.session, NEW.at, NEW.id, NEW.profile, NEW.model, NEW.context);" +
+  " INSERT INTO usage_compactions SELECT at, model, point FROM usage_compaction_events WHERE id = NEW.id;" +
+  " /* trigger */ END;"
+}
+
+pub fn usage_compactions_ddl() -> String {
+  let cfrom = COMPACTED_FROM.to_string()
+  let next_new_id = usage_main_calls_next_subquery("NEW")
+  let next_new_row = usage_main_calls_next_row_subquery("NEW")
+  let next_old_id = usage_main_calls_next_subquery("OLD")
+  let next_old_row = usage_main_calls_next_row_subquery("OLD")
+  "CREATE TABLE usage_main_calls (session TEXT NOT NULL, at INTEGER NOT NULL, id TEXT NOT NULL, profile TEXT, model TEXT, context INTEGER, PRIMARY KEY (session, at, id)) WITHOUT ROWID;" +
+  " CREATE TABLE usage_compaction_events (id TEXT PRIMARY KEY, at INTEGER NOT NULL, model TEXT NOT NULL, point INTEGER NOT NULL) WITHOUT ROWID;" +
+  " CREATE INDEX usage_compaction_events_at ON usage_compaction_events (at);" +
+  " CREATE TABLE usage_compaction_backfill (id INTEGER PRIMARY KEY CHECK (id = 1), after_rowid INTEGER, end_rowid INTEGER, done INTEGER NOT NULL);" +
+  " INSERT INTO usage_compaction_backfill SELECT 1, NULL, MAX(rowid), COUNT(*) = 0 FROM (SELECT rowid FROM usage ORDER BY rowid DESC LIMIT 1);" +
+  " CREATE TRIGGER usage_main_calls_add AFTER INSERT ON usage_main_calls BEGIN" +
+  " INSERT INTO usage_compaction_events SELECT NEW.id, NEW.at, NEW.model, p.context FROM (SELECT context, profile, model FROM usage_main_calls WHERE session = NEW.session AND (at, id) < (NEW.at, NEW.id) ORDER BY at DESC, id DESC LIMIT 1) p WHERE NEW.model IS NOT NULL AND p.context >= " +
+  cfrom +
+  " AND NEW.context * 2 < p.context AND p.profile IS NEW.profile AND p.model IS NEW.model;" +
+  " DELETE FROM usage_compaction_events WHERE id = (" +
+  next_new_id +
+  ");" +
+  " INSERT INTO usage_compaction_events SELECT n.id, n.at, n.model, NEW.context FROM (" +
+  next_new_row +
+  ") n WHERE n.model IS NOT NULL AND NEW.context >= " +
+  cfrom +
+  " AND n.context * 2 < NEW.context AND NEW.profile IS n.profile AND NEW.model IS n.model;" +
+  " /* trigger */ END;" +
+  " CREATE TRIGGER usage_main_calls_drop AFTER DELETE ON usage_main_calls BEGIN" +
+  " DELETE FROM usage_compaction_events WHERE id = OLD.id;" +
+  " DELETE FROM usage_compaction_events WHERE id = (" +
+  next_old_id +
+  ");" +
+  " INSERT INTO usage_compaction_events SELECT n.id, n.at, n.model, p.context FROM (" +
+  next_old_row +
+  ") n, (SELECT context, profile, model FROM usage_main_calls WHERE session = OLD.session AND (at, id) < (OLD.at, OLD.id) ORDER BY at DESC, id DESC LIMIT 1) p WHERE n.model IS NOT NULL AND p.context >= " +
+  cfrom +
+  " AND n.context * 2 < p.context AND p.profile IS n.profile AND p.model IS n.model;" +
+  " /* trigger */ END;" +
+  " CREATE TRIGGER usage_main_calls_usage_drop AFTER DELETE ON usage WHEN OLD.subagent = 0 BEGIN" +
+  " DELETE FROM usage_main_calls WHERE session = OLD.session AND at = OLD.at AND id = OLD.id;" +
+  " /* trigger */ END;" +
+  " CREATE TRIGGER usage_main_calls_usage_change AFTER UPDATE OF id, session, at, profile, model, context, subagent ON usage BEGIN" +
+  " DELETE FROM usage_main_calls WHERE OLD.subagent = 0 AND session = OLD.session AND at = OLD.at AND id = OLD.id;" +
+  " INSERT OR IGNORE INTO usage_main_calls SELECT NEW.session, NEW.at, NEW.id, NEW.profile, NEW.model, NEW.context WHERE NEW.subagent = 0;" +
+  " /* trigger */ END;" +
+  " " +
+  keep_new_calls_ddl()
+}
+
+fn usage_compactions_replaced(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  if has_compact_usage(db)? {
+    return Ok(true)
+  }
+  db.has_schema("table", "usage_retired_detail")
+}
+
+fn usage_compactions_trigger_current(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  match db.first("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'usage_compactions_add'", [])? {
+    Some(r) => Ok(row_str(r, "sql", "").contains("INSERT OR IGNORE INTO usage_main_calls"))
+    None => Ok(false)
+  }
+}
+
+/// Install empty `usage_main_calls` / `usage_compaction_events` / `usage_compaction_backfill`
+/// tables and triggers without scanning old `usage` rows. Skips if compact usage or
+/// `usage_retired_detail` has already replaced it.
+pub fn install_usage_compactions(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  if usage_compactions_replaced(db)? {
+    return Ok(())
+  }
+  let installed = db.has_schema("table", "usage_compaction_backfill")?
+  let current = usage_compactions_trigger_current(db)?
+  if installed && current {
+    return Ok(())
+  }
+  with_write_tx(db, "st_usage_compactions", fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    if usage_compactions_replaced(t)? {
+      return Ok(())
+    }
+    if !t.has_schema("table", "usage_compaction_backfill")? {
+      t.exec(usage_compactions_ddl())
+    } else if !usage_compactions_trigger_current(t)? {
+      t.exec(keep_new_calls_ddl())
+    } else {
+      Ok(())
+    }
+  })
+}
+
+pub fn usage_compactions_ready(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  if usage_compactions_replaced(db)? {
+    return Ok(false)
+  }
+  if !db.has_schema("table", "usage_compaction_backfill")? {
+    return Ok(false)
+  }
+  match db.first("SELECT done FROM usage_compaction_backfill WHERE id = 1", [])? {
+    Some(r) => Ok(row_i64(r, "done", 0L) == 1L)
+    None => Ok(false)
+  }
+}
+
+/// Bounded backfill of old `usage` rows into `usage_main_calls` (and via triggers into `usage_compaction_events`).
+/// Skips immediately when compact usage or `usage_retired_detail` has already replaced `usage_main_calls`.
+pub fn backfill_usage_compactions(db : sql_db::Db, limit : Int = 32) -> Result[(Bool, Int), sql_db::SqlError] {
+  if usage_compactions_replaced(db)? {
+    return Ok((true, 0))
+  }
+  with_write_tx(db, "st_backfill_compactions", fn(t : sql_db::Db) -> Result[(Bool, Int), sql_db::SqlError] {
+    if usage_compactions_replaced(t)? {
+      return Ok((true, 0))
+    }
+    let state = match t.first("SELECT after_rowid, end_rowid, done FROM usage_compaction_backfill WHERE id = 1", [])? {
+      Some(r) => r
+      None => return Ok((true, 0))
+    }
+    if row_i64(state, "done", 0L) != 0L {
+      return Ok((true, 0))
+    }
+    let after_opt = row_i64_opt(state, "after_rowid")
+    let end_rowid = row_i64(state, "end_rowid", 0L)
+    let rows = match after_opt {
+      None => t.all(
+        "SELECT rowid, session, at, id, profile, model, context, subagent FROM usage WHERE rowid <= ?1 ORDER BY rowid LIMIT ?2",
+        [sql_db::int64_to_json(end_rowid), base_codec::json_int(limit)],
+      )?
+      Some(after_r) => t.all(
+        "SELECT rowid, session, at, id, profile, model, context, subagent FROM usage WHERE rowid > ?1 AND rowid <= ?2 ORDER BY rowid LIMIT ?3",
+        [sql_db::int64_to_json(after_r), sql_db::int64_to_json(end_rowid), base_codec::json_int(limit)],
+      )?
+    }
+    for i in 0..<rows.length() {
+      let r = rows[i]
+      if row_i64(r, "subagent", 0L) == 0L {
+        let _ = t.run(
+          "INSERT OR IGNORE INTO usage_main_calls VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+          [
+            sql_db::row_val(r, "session"),
+            sql_db::row_val(r, "at"),
+            sql_db::row_val(r, "id"),
+            sql_db::row_val(r, "profile"),
+            sql_db::row_val(r, "model"),
+            sql_db::row_val(r, "context"),
+          ],
+        )?
+      }
+    }
+    let after_next = if rows.length() > 0 {
+      row_i64(rows[rows.length() - 1], "rowid", end_rowid)
+    } else {
+      end_rowid
+    }
+    let done = rows.length() < limit || after_next >= end_rowid
+    let _ = t.run(
+      "UPDATE usage_compaction_backfill SET after_rowid = ?1, done = ?2 WHERE id = 1",
+      [sql_db::int64_to_json(after_next), base_codec::json_int(if done { 1 } else { 0 })],
+    )?
+    Ok((done, rows.length()))
+  })
+}
+
+/// `store/usage.ts` `compactionPoints`: max compaction point per model since `since`.
+pub fn compaction_points(db : sql_db::Db, since : Int64) -> Result[Array[(String, Int64)], sql_db::SqlError] {
+  if !usage_compactions_ready(db)? {
+    return Ok([])
+  }
+  let rows = db.all(
+    "SELECT model, MAX(point) AS point FROM usage_compaction_events WHERE at >= ?1 GROUP BY model ORDER BY model",
+    [sql_db::int64_to_json(since)],
+  )?
+  let out : Array[(String, Int64)] = []
+  for i in 0..<rows.length() {
+    out.push((row_str(rows[i], "model", ""), row_i64(rows[i], "point", 0L)))
+  }
+  Ok(out)
+}
+
+/// `store/usage.ts` `lastContexts`: reads from `compact_contexts` if compact usage is installed,
+/// else from `usage_main_calls` when `usage_compactions_ready` is true, oldest first.
+pub fn last_contexts(db : sql_db::Db, session : String, limit : Int) -> Result[Array[base_codec::Json], sql_db::SqlError] {
+  if has_compact_usage(db)? {
+    return compact_contexts(db, session, limit)
+  }
+  if limit <= 0 || !usage_compactions_ready(db)? {
+    return Ok([])
+  }
+  let rows = db.all(LAST_CONTEXTS_SQL, [base_codec::json_str(session), base_codec::json_int(limit)])?
+  let out : Array[base_codec::Json] = []
+  let mut idx = rows.length() - 1
+  while idx >= 0 {
+    let r = rows[idx]
+    let fast_v = match sql_db::row_val(r, "fast") {
+      base_codec::Json::Num(n, _) => n != 0.0
+      _ => false
+    }
+    out.push(
+      base_codec::json_obj([
+        ("turn", sql_db::row_val(r, "turn")),
+        ("profile", sql_db::row_val(r, "profile")),
+        ("runtime", sql_db::row_val(r, "runtime")),
+        ("model", sql_db::row_val(r, "model")),
+        ("context", sql_db::row_val(r, "context")),
+        ("window", sql_db::row_val(r, "context_window")),
+        ("at", sql_db::row_val(r, "at")),
+        ("fast", base_codec::json_bool(fast_v)),
+        ("cacheWrite", sql_db::row_val(r, "cache_write")),
+        ("cacheWriteLong", sql_db::row_val(r, "cache_write_long")),
+      ]),
+    )
+    idx = idx - 1
+  }
+  Ok(out)
+}

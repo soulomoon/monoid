@@ -1,0 +1,791 @@
+import "base_codec"
+import "host_runtime"
+import "station_ops"
+
+// Managed local model-server process lifecycle (station/src/agents/model-servers.ts `ModelServers`).
+// Pure deadline-driven state machine (zero per-timer threads, zero polling):
+// - Coalesces concurrent opens into one start (`ensure_begin` / `ensure`).
+// - Tracks 5m idle teardown (`WARM_MS`), 2m startup/readiness deadline (`READY_MS`),
+//   3x crash restart backoff (`1s / 5s / 30s`, reset after 60s healthy run),
+//   memory-pressure eviction (`evict_idle` + 60s `PRESSED_MS`),
+//   stuck-end retry (`END_AGAIN_MS`), external servers, port persistence (`model-servers.json`),
+//   handover adoption (`take_up` / `spares` / `settled`), and non-destructive `close`.
+
+let MODEL_SERVER_WARM_MS : Int64 = 300000L
+let MODEL_SERVER_READY_MS : Int64 = 120000L
+let MODEL_SERVER_PRESSED_MS : Int64 = 60000L
+let MODEL_SERVER_RESTART_AFTER_MS : Int64 = 60000L
+let MODEL_SERVER_RESTART_WAITS_MS : Array[Int64] = [1000L, 5000L, 30000L]
+let MODEL_SERVER_END_AGAIN_MS : Int64 = 30000L
+let MODEL_SERVER_READY_STEPS_MS : Array[Int64] = [100L, 200L, 400L, 800L, 1000L]
+
+fn server_address(port : Int) -> String {
+  "http://127.0.0.1:" + port.to_string()
+}
+
+fn ModelServers::new(deps : ModelServersDeps) -> ModelServers {
+  let entries : Map[String, ModelServerEntry] = Map::new()
+  for r in deps.recipes {
+    entries.set(r.id, ModelServerEntry::{
+      recipe: r,
+      state: EntryState::Cold,
+      process: None,
+      proc_gen: 0L,
+      external: false,
+      port: None,
+      error: None,
+      starting_waiters: None,
+      pending_start: None,
+      pending_ready: None,
+      pending_end_ensure: None,
+      pending_end_query: None,
+      ending_in_flight: false,
+      idle_due: -1L,
+      end_retry_due: -1L,
+      spares: [],
+      pressed_until: 0L,
+      reading: 0,
+      unplaced: false,
+      told: "cold\u{0000}",
+      restarts: 0,
+      restart_due: -1L,
+      restart_why: None,
+      runs: false,
+      looked: None,
+      up_since: 0L,
+    })
+  }
+  ModelServers::{
+    deps: deps,
+    entries: entries,
+    ready: false,
+    closed: false,
+    ports_loaded: false,
+    ports: Map::new(),
+    given: Map::new(),
+    next_query_id: 1L,
+  }
+}
+
+fn ModelServers::now(self : ModelServers) -> Int64 { (self.deps.now_ms)() }
+
+fn ModelServers::users(self : ModelServers, e : ModelServerEntry) -> Int {
+  (self.deps.users)(e.recipe.id) + e.reading
+}
+
+fn ModelServers::not_ended(_self : ModelServers, e : ModelServerEntry) -> ModelServerWords {
+  ModelServerWords::{ key: "station.modelServer.notEnded", args: [("name", e.recipe.name)] }
+}
+
+fn ModelServers::not_ready(self : ModelServers, e : ModelServerEntry) -> ModelServerWords {
+  let secs = ((self.deps.ready_ms + 500L) / 1000L).to_string()
+  ModelServerWords::{ key: "station.modelServer.notReady", args: [("name", e.recipe.name), ("seconds", secs)] }
+}
+
+fn ModelServers::load_ports(self : ModelServers) -> Unit {
+  if self.ports_loaded { return }
+  let (ps, gs) = read_model_server_ports(self.deps.data)
+  for k in ps.keys() { self.ports.set(k, ps[k]) }
+  for k in gs.keys() { self.given.set(k, gs[k]) }
+  self.ports_loaded = true
+}
+
+fn ModelServers::record_at(self : ModelServers, e : ModelServerEntry, port : Int) -> Unit {
+  self.load_ports()
+  let before = e.port
+  e.port = Some(port)
+  let moved = match before {
+    None => e.unplaced
+    Some(b) => b != port
+  }
+  e.unplaced = false
+  if moved {
+    match self.deps.moved { Some(f) => f(e.recipe.id); None => () }
+  }
+  if self.given.get(e.recipe.id) != Some(port) {
+    self.given.set(e.recipe.id, port)
+    let _ = write_model_server_ports(self.deps.data, self.ports, self.given)
+  }
+}
+
+fn ModelServers::port_for(self : ModelServers, e : ModelServerEntry) -> Result[Int, String] {
+  self.load_ports()
+  let kept = self.ports.get(e.recipe.id)
+  match kept {
+    Some(kp) => {
+      if e.port.is_none() { e.port = Some(kp) }
+      if (self.deps.port_free)(kp) { return Ok(kp) }
+    }
+    None => ()
+  }
+  let port = (self.deps.free_port)()?
+  self.ports.set(e.recipe.id, port)
+  write_model_server_ports(self.deps.data, self.ports, self.given)?
+  Ok(port)
+}
+
+fn ModelServers::set_cold(self : ModelServers, e : ModelServerEntry) -> Unit {
+  e.process = None
+  e.proc_gen = 0L
+  e.external = false
+  e.state = EntryState::Cold
+  e.error = None
+  e.ending_in_flight = false
+  e.end_retry_due = -1L
+  self.tell(e)
+}
+
+fn ModelServers::fail_entry(self : ModelServers, e : ModelServerEntry, words : ModelServerWords) -> ModelServerError {
+  e.state = EntryState::Failed
+  e.error = Some(words)
+  self.tell(e)
+  ModelServerError::from_words(words)
+}
+
+fn ModelServers::end_one_proc(self : ModelServers, id : String, proc : ServerProcess) -> EndOutcome {
+  match self.deps.end_proc {
+    Some(f) => f(id, proc)
+    None => match (proc.end)() {
+      Ok(()) => EndOutcome::Done
+      Err(err) => EndOutcome::Failed(err)
+    }
+  }
+}
+
+fn ModelServers::on_end_finished(self : ModelServers, id : String, proc_gen : Int64, res : Result[Unit, String]) -> Unit {
+  if self.closed { return }
+  let e = match self.entries.get(id) { Some(v) => v; None => return }
+  if !(e.state is EntryState::Stopping) || (proc_gen != 0L && e.proc_gen != proc_gen) { return }
+  e.ending_in_flight = false
+  match res {
+    Ok(()) => {
+      self.set_cold(e)
+      match e.pending_end_ensure {
+        Some(model) => {
+          e.pending_end_ensure = None
+          self.start_entry(e, model, false, None)
+        }
+        None => ()
+      }
+    }
+    Err(_) => {
+      e.error = Some(self.not_ended(e))
+      self.tell(e)
+      e.idle_due = -1L
+      e.end_retry_due = self.now() + MODEL_SERVER_END_AGAIN_MS
+      if e.pending_end_ensure.is_some() {
+        e.pending_end_ensure = None
+        let err = ModelServerError::from_words(e.error.unwrap_or(self.not_ended(e)))
+        self.finish_starting(e, Err(err), false, None)
+      }
+    }
+  }
+}
+
+fn ModelServers::finish_end(self : ModelServers, e : ModelServerEntry) -> EndOutcome {
+  if e.ending_in_flight { return EndOutcome::Pending }
+  match e.process {
+    Some(proc) => match self.end_one_proc(e.recipe.id, proc) {
+      EndOutcome::Pending => {
+        e.ending_in_flight = true
+        return EndOutcome::Pending
+      }
+      EndOutcome::Failed(err) => {
+        if !(e.state is EntryState::Stopping) { return EndOutcome::Done }
+        e.error = Some(self.not_ended(e))
+        self.tell(e)
+        e.idle_due = -1L
+        e.end_retry_due = self.now() + MODEL_SERVER_END_AGAIN_MS
+        return EndOutcome::Failed(err)
+      }
+      EndOutcome::Done => ()
+    }
+    None => ()
+  }
+  if e.state is EntryState::Stopping { self.set_cold(e) }
+  EndOutcome::Done
+}
+
+fn ModelServers::end_idle_confirmed(self : ModelServers, e : ModelServerEntry) -> Bool {
+  if !(e.state is EntryState::Up) || e.external || e.process.is_none() || e.starting_waiters.is_some() || e.reading > 0 {
+    return false
+  }
+  e.idle_due = -1L
+  e.state = EntryState::Stopping
+  match self.finish_end(e) {
+    EndOutcome::Done => true
+    EndOutcome::Pending => true
+    EndOutcome::Failed(_) => false
+  }
+}
+
+/// Asks the sessions actor to derive live users asynchronously before ending an idle server or spares.
+/// Returns `true` when deferred to `on_users_reply`, `false` when no async query hook is wired.
+fn ModelServers::request_end_check(self : ModelServers, e : ModelServerEntry, is_evict : Bool) -> Bool {
+  let q = match self.deps.query_users { Some(f) => f; None => return false }
+  match e.pending_end_query {
+    Some((req_id, prev_evict)) => {
+      if is_evict && !prev_evict { e.pending_end_query = Some((req_id, true)) }
+      return true
+    }
+    None => ()
+  }
+  let req_id = self.next_query_id
+  self.next_query_id = req_id + 1L
+  e.pending_end_query = Some((req_id, is_evict))
+  q(e.recipe.id, req_id)
+  true
+}
+
+fn ModelServers::on_users_reply(self : ModelServers, id : String, req_id : Int64, count : Int) -> Unit {
+  if self.closed { return }
+  let e = match self.entries.get(id) { Some(v) => v; None => return }
+  let is_evict = match e.pending_end_query {
+    Some((expected_id, ev)) if expected_id == req_id => ev
+    _ => return
+  }
+  e.pending_end_query = None
+  if count + e.reading > 0 || e.starting_waiters.is_some() {
+    e.idle_due = -1L
+    if is_evict { e.pressed_until = self.now() + MODEL_SERVER_PRESSED_MS }
+    self.tell(e)
+    return
+  }
+  if self.ready && e.spares.length() > 0 {
+    let sp_list : Array[ServerProcess] = []
+    for sp in e.spares { sp_list.push(sp) }
+    e.spares.clear()
+    for sp in sp_list { let _ = self.end_one_proc(e.recipe.id, sp) }
+  }
+  if e.state is EntryState::Up && !e.external && e.process.is_some() {
+    if is_evict || e.pressed_until > self.now() || e.idle_due == -2L {
+      e.idle_due = -1L
+      let _ = self.end_idle_confirmed(e)
+    } else {
+      self.look(e)
+    }
+  }
+}
+
+fn ModelServers::end_idle(self : ModelServers, e : ModelServerEntry) -> Bool {
+  if !(e.state is EntryState::Up) || e.external || e.process.is_none() ||
+  e.starting_waiters.is_some() || e.reading > 0 {
+    return false
+  }
+  if self.deps.query_users.is_some() {
+    e.idle_due = -2L
+    let _ = self.request_end_check(e, false)
+    return false
+  }
+  if self.users(e) > 0 { return false }
+  self.end_idle_confirmed(e)
+}
+
+fn ModelServers::look(self : ModelServers, e : ModelServerEntry) -> Unit {
+  if !self.ready || self.closed { return }
+  if e.spares.length() > 0 && e.starting_waiters.is_none() && self.users(e) == 0 {
+    if !self.request_end_check(e, false) {
+      let sp_list : Array[ServerProcess] = []
+      for sp in e.spares { sp_list.push(sp) }
+      e.spares.clear()
+      for sp in sp_list { let _ = self.end_one_proc(e.recipe.id, sp) }
+    }
+  }
+  if !(e.state is EntryState::Up) { return }
+  if e.external && e.starting_waiters.is_none() && self.users(e) == 0 {
+    self.set_cold(e)
+    return
+  }
+  self.tell(e)
+  if e.external || e.starting_waiters.is_some() || self.users(e) > 0 {
+    e.idle_due = -1L
+    return
+  }
+  if e.pressed_until > self.now() {
+    if self.request_end_check(e, true) { return }
+    e.idle_due = -1L
+    let _ = self.end_idle_confirmed(e)
+    return
+  }
+  if e.idle_due >= 0L || e.idle_due == -2L { return }
+  e.idle_due = self.now() + self.deps.warm_ms
+}
+
+fn ModelServers::used(self : ModelServers) -> Unit {
+  for id in self.entries.keys() { self.look(self.entries[id]) }
+}
+
+fn ModelServers::settled(self : ModelServers) -> Unit {
+  self.ready = true
+  for id in self.entries.keys() {
+    let e = self.entries[id]
+    e.unplaced = e.port.is_none() && self.users(e) > 0
+  }
+  self.used()
+}
+
+fn ModelServers::evict_idle(self : ModelServers) -> Int {
+  let mut ended = 0
+  for id in self.entries.keys() {
+    let e = self.entries[id]
+    if !(e.state is EntryState::Up) || e.external || !self.ready { continue }
+    if self.deps.query_users.is_some() {
+      let _ = self.request_end_check(e, true)
+      continue
+    }
+    e.idle_due = -1L
+    if self.end_idle(e) {
+      ended = ended + 1
+    } else {
+      e.pressed_until = self.now() + MODEL_SERVER_PRESSED_MS
+    }
+  }
+  ended
+}
+
+fn ModelServers::finish_starting(self : ModelServers, e : ModelServerEntry, res : Result[String, ModelServerError], from_restart : Bool, restart_why : Option[ModelServerWords]) -> Unit {
+  let waiters = e.starting_waiters
+  e.starting_waiters = None
+  e.pending_start = None
+  e.pending_ready = None
+  self.look(e)
+  match waiters {
+    Some(ws) => { for cb in ws { cb(res) } }
+    None => ()
+  }
+  if from_restart && res.is_err() {
+    let next_why = match e.error {
+      Some(w) => w
+      None => restart_why.unwrap_or(ModelServerWords::{ key: "station.modelServer.crashed", args: [("name", e.recipe.name), ("detail", "")] })
+    }
+    self.restart_later(e, next_why)
+    self.tell(e)
+  }
+}
+
+fn ModelServers::hold_process(self : ModelServers, e : ModelServerEntry, proc : ServerProcess, port : Int) -> Unit {
+  e.process = Some(proc)
+  e.proc_gen = proc.gen
+  e.up_since = self.now()
+  self.record_at(e, port)
+  e.state = EntryState::Up
+  e.error = None
+  self.tell(e)
+}
+
+fn ModelServers::restart_later(self : ModelServers, e : ModelServerEntry, why : ModelServerWords) -> Unit {
+  if self.users(e) == 0 {
+    e.restarts = 0
+    return
+  }
+  if e.restarts >= MODEL_SERVER_RESTART_WAITS_MS.length() {
+    e.restarts = 0
+    e.state = EntryState::Failed
+    e.error = Some(why)
+    return
+  }
+  let delay = MODEL_SERVER_RESTART_WAITS_MS[e.restarts]
+  e.restarts = e.restarts + 1
+  e.restart_due = self.now() + delay
+  e.restart_why = Some(why)
+}
+
+/// Called when a held or starting process exits (from runner exit event or test `gone()`).
+/// Checks `proc_gen` identity (`e.process !== process` in Node) so a spare's exit never clobbers the held process.
+fn ModelServers::on_process_exited(self : ModelServers, id : String, proc_gen~ : Int64 = 0L, err_text~ : String = "") -> Unit {
+  if self.closed { return }
+  let e = match self.entries.get(id) { Some(v) => v; None => return }
+  // Check if it exited while waiting for health readiness.
+  match e.pending_ready {
+    Some(pr) if (proc_gen == 0L || pr.proc.gen == proc_gen) && (pr.proc.is_exited)() => {
+      let detail = if err_text != "" { err_text } else { (pr.proc.errors)() }
+      let err = self.fail_entry(e, ModelServerWords::{
+        key: "station.modelServer.exited",
+        args: [("name", e.recipe.name), ("detail", model_server_last_line(detail))],
+      })
+      self.finish_starting(e, Err(err), pr.from_restart, pr.restart_why)
+      return
+    }
+    _ => ()
+  }
+  if e.process.is_none() { return }
+  if proc_gen != 0L && e.proc_gen != proc_gen { return }
+  e.idle_due = -1L
+  if e.state is EntryState::Stopping {
+    self.set_cold(e)
+    match e.pending_end_ensure {
+      Some(model) => {
+        e.pending_end_ensure = None
+        self.start_entry(e, model, false, None)
+      }
+      None => ()
+    }
+    return
+  }
+  let detail = if err_text != "" {
+    err_text
+  } else {
+    match e.process { Some(p) => (p.errors)(); None => "" }
+  }
+  e.process = None
+  e.proc_gen = 0L
+  e.state = EntryState::Cold
+  if self.now() - e.up_since >= MODEL_SERVER_RESTART_AFTER_MS {
+    e.restarts = 0
+  }
+  self.restart_later(e, ModelServerWords::{
+    key: "station.modelServer.crashed",
+    args: [("name", e.recipe.name), ("detail", model_server_last_line(detail))],
+  })
+  self.tell(e)
+}
+
+fn ModelServers::step_ready(self : ModelServers, e : ModelServerEntry) -> Unit {
+  let pr = match e.pending_ready { Some(v) => v; None => return }
+  if (self.deps.healthy)(e.recipe, pr.port) {
+    self.hold_process(e, pr.proc, pr.port)
+    self.finish_starting(e, Ok(server_address(pr.port)), pr.from_restart, pr.restart_why)
+    return
+  }
+  if (pr.proc.is_exited)() {
+    let err = self.fail_entry(e, ModelServerWords::{
+      key: "station.modelServer.exited",
+      args: [("name", e.recipe.name), ("detail", model_server_last_line((pr.proc.errors)()))],
+    })
+    self.finish_starting(e, Err(err), pr.from_restart, pr.restart_why)
+    return
+  }
+  let now = self.now()
+  if now >= pr.deadline {
+    if pr.adopted && (!self.ready || self.users(e) > 0) {
+      self.hold_process(e, pr.proc, pr.port)
+      self.finish_starting(e, Ok(server_address(pr.port)), pr.from_restart, pr.restart_why)
+      return
+    }
+    let _ = self.end_one_proc(e.recipe.id, pr.proc)
+    let err = self.fail_entry(e, self.not_ready(e))
+    self.finish_starting(e, Err(err), pr.from_restart, pr.restart_why)
+    return
+  }
+  let idx = if pr.step < MODEL_SERVER_READY_STEPS_MS.length() { pr.step } else { MODEL_SERVER_READY_STEPS_MS.length() - 1 }
+  let rem = pr.deadline - now
+  let step_ms = if MODEL_SERVER_READY_STEPS_MS[idx] < rem { MODEL_SERVER_READY_STEPS_MS[idx] } else if rem > 0L { rem } else { 1L }
+  e.pending_ready = Some(PendingReadyOp::{ ..pr, next_probe: now + step_ms, step: pr.step + 1 })
+}
+
+fn ModelServers::begin_ready(self : ModelServers, e : ModelServerEntry, proc : ServerProcess, port : Int, deadline : Int64, adopted : Bool, from_restart : Bool, restart_why : Option[ModelServerWords]) -> Unit {
+  e.pending_ready = Some(PendingReadyOp::{
+    proc: proc,
+    port: port,
+    deadline: deadline,
+    next_probe: self.now(),
+    step: 0,
+    adopted: adopted,
+    from_restart: from_restart,
+    restart_why: restart_why,
+  })
+  self.step_ready(e)
+}
+
+/// Completes a previously `StartOutcome::Pending(token)` start; ends (or detaches if closed) late process.
+fn ModelServers::complete_start(self : ModelServers, id : String, token : Int64, res : Result[ServerProcess, String]) -> Unit {
+  let e = match self.entries.get(id) { Some(v) => v; None => return }
+  let ps = match e.pending_start {
+    Some(p) if !self.closed && p.token == token => p
+    _ => {
+      match res {
+        Ok(proc) => if self.closed { (proc.detach)() } else { let _ = self.end_one_proc(id, proc) }
+        Err(_) => ()
+      }
+      return
+    }
+  }
+  e.pending_start = None
+  match res {
+    Err(err_msg) => {
+      let err = self.fail_entry(e, ModelServerWords::{
+        key: "station.modelServer.startFailed",
+        args: [("name", e.recipe.name), ("detail", model_server_last_line(err_msg))],
+      })
+      self.finish_starting(e, Err(err), ps.from_restart, ps.restart_why)
+    }
+    Ok(proc) => {
+      self.begin_ready(e, proc, ps.port, ps.deadline, false, ps.from_restart, ps.restart_why)
+    }
+  }
+}
+
+fn ModelServers::start_entry(self : ModelServers, e : ModelServerEntry, model : Option[String], from_restart : Bool, restart_why : Option[ModelServerWords]) -> Unit {
+  match (e.recipe.missing)() {
+    Some(w) => {
+      let err = self.fail_entry(e, w)
+      self.finish_starting(e, Err(err), from_restart, restart_why)
+      return
+    }
+    None => ()
+  }
+  match e.recipe.external {
+    Some(ext_fn) => match ext_fn() {
+      Some(ext_port) => {
+        e.external = true
+        e.process = None
+        self.record_at(e, ext_port)
+        e.state = EntryState::Up
+        e.error = None
+        self.tell(e)
+        self.finish_starting(e, Ok(server_address(ext_port)), from_restart, restart_why)
+        return
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let cmd_fn = match e.recipe.command {
+    Some(f) => f
+    None => {
+      let closed = e.recipe.closed.unwrap_or(ModelServerWords::{ key: "station.modelServer.notInstalled", args: [("name", e.recipe.name)] })
+      let err = self.fail_entry(e, closed)
+      self.finish_starting(e, Err(err), from_restart, restart_why)
+      return
+    }
+  }
+  e.external = false
+  e.state = EntryState::Starting
+  e.error = None
+  self.tell(e)
+  let deadline = self.now() + self.deps.ready_ms
+  let port = match self.port_for(e) {
+    Ok(p) => p
+    Err(err_msg) => {
+      let err = self.fail_entry(e, ModelServerWords::{
+        key: "station.modelServer.startFailed",
+        args: [("name", e.recipe.name), ("detail", model_server_last_line(err_msg))],
+      })
+      self.finish_starting(e, Err(err), from_restart, restart_why)
+      return
+    }
+  }
+  let cmd = match cmd_fn(port, model) {
+    Some(c) => c
+    None => {
+      let closed = e.recipe.closed.unwrap_or(ModelServerWords::{ key: "station.modelServer.notInstalled", args: [("name", e.recipe.name)] })
+      let err = self.fail_entry(e, closed)
+      self.finish_starting(e, Err(err), from_restart, restart_why)
+      return
+    }
+  }
+  match (self.deps.start)(e.recipe, port, Some(cmd)) {
+    StartOutcome::Done(Ok(proc)) => self.begin_ready(e, proc, port, deadline, false, from_restart, restart_why)
+    StartOutcome::Done(Err(err_msg)) => {
+      let err = self.fail_entry(e, ModelServerWords::{
+        key: "station.modelServer.startFailed",
+        args: [("name", e.recipe.name), ("detail", model_server_last_line(err_msg))],
+      })
+      self.finish_starting(e, Err(err), from_restart, restart_why)
+    }
+    StartOutcome::Pending(token) => {
+      e.pending_start = Some(PendingStartOp::{
+        token: token,
+        port: port,
+        deadline: deadline,
+        from_restart: from_restart,
+        restart_why: restart_why,
+      })
+    }
+  }
+}
+
+/// Begins ensuring server `id` is running; invokes `on_done` synchronously if already up/failed, or when ready.
+fn ModelServers::ensure_begin(self : ModelServers, id : String, on_done : (Result[String, ModelServerError]) -> Unit, model~ : Option[String] = None) -> Unit {
+  let e = match self.entries.get(id) {
+    Some(v) => v
+    None => { on_done(Err(ModelServerError::from_plain("unknown model server " + id))); return }
+  }
+  if self.closed {
+    on_done(Err(ModelServerError::from_plain("the station is stopping")))
+    return
+  }
+  e.idle_due = -1L
+  e.pending_end_query = None
+  e.restart_due = -1L
+  e.restart_why = None
+  e.pressed_until = 0L
+  match e.starting_waiters {
+    Some(ws) => { ws.push(on_done); return }
+    None => ()
+  }
+  e.starting_waiters = Some([on_done])
+  if e.state is EntryState::Up && e.external {
+    let live = match e.recipe.external { Some(f) => f(); None => None }
+    if live != e.port {
+      self.set_cold(e)
+    }
+  }
+  if e.state is EntryState::Up {
+    match e.port {
+      Some(p) => { self.finish_starting(e, Ok(server_address(p)), false, None); return }
+      None => ()
+    }
+  }
+  if e.state is EntryState::Stopping {
+    match self.finish_end(e) {
+      EndOutcome::Done => ()
+      EndOutcome::Pending => { e.pending_end_ensure = Some(model); return }
+      EndOutcome::Failed(_) => {
+        let err = ModelServerError::from_words(e.error.unwrap_or(self.not_ended(e)))
+        self.finish_starting(e, Err(err), false, None)
+        return
+      }
+    }
+  }
+  self.start_entry(e, model, false, None)
+}
+
+/// Synchronous `ensure` when start/health complete immediately.
+fn ModelServers::ensure(self : ModelServers, id : String, model~ : Option[String] = None) -> Result[String, ModelServerError] {
+  let out : Array[Option[Result[String, ModelServerError]]] = [None]
+  self.ensure_begin(id, fn(r : Result[String, ModelServerError]) -> Unit { out[0] = Some(r) }, model=model)
+  match out[0] {
+    Some(r) => r
+    None => Err(ModelServerError::from_plain("model server start pending"))
+  }
+}
+
+/// Holds a reading reference on `id` while running `work(addr)` so it is never ended under a person's action.
+fn ModelServers::use_begin(self : ModelServers, id : String, on_ready : (Result[String, ModelServerError]) -> Unit, model~ : Option[String] = None) -> Unit {
+  let e = match self.entries.get(id) {
+    Some(v) => v
+    None => { on_ready(Err(ModelServerError::from_plain("unknown model server " + id))); return }
+  }
+  e.reading = e.reading + 1
+  self.ensure_begin(id, on_ready, model=model)
+}
+
+fn ModelServers::use_end(self : ModelServers, id : String) -> Unit {
+  match self.entries.get(id) {
+    Some(e) => {
+      if e.reading > 0 { e.reading = e.reading - 1 }
+      self.look(e)
+    }
+    None => ()
+  }
+}
+
+fn ModelServers::take_up_entry(self : ModelServers, e : ModelServerEntry, runs : Bool, all : Array[FoundModelServer]) -> Unit {
+  let now = self.now()
+  if e.port.is_none() { e.port = self.given.get(e.recipe.id) }
+  e.runs = runs
+  e.looked = Some(now)
+  if !(e.state is EntryState::Cold) { return }
+  if all.length() == 0 { return }
+  let kept = self.ports.get(e.recipe.id)
+  let mut newest_idx = 0
+  for i in 1..<all.length() {
+    if all[i].started_at > all[newest_idx].started_at { newest_idx = i }
+  }
+  let mut mine_idx = newest_idx
+  match kept {
+    Some(kp) => {
+      for i in 0..<all.length() {
+        if all[i].port == kp { mine_idx = i; break }
+      }
+    }
+    None => ()
+  }
+  let mine = all[mine_idx]
+  for i in 0..<all.length() {
+    if i != mine_idx { e.spares.push(all[i].process) }
+  }
+  e.port = Some(mine.port)
+  e.state = EntryState::Starting
+  e.error = None
+  e.starting_waiters = Some([])
+  self.tell(e)
+  self.begin_ready(e, mine.process, mine.port, now + self.deps.ready_ms, true, false, None)
+}
+
+fn ModelServers::take_up(self : ModelServers) -> Unit {
+  self.load_ports()
+  for id in self.entries.keys() {
+    let e = self.entries[id]
+    let runs = (e.recipe.missing)().is_none()
+    let all = if e.state is EntryState::Cold { (self.deps.found)(e.recipe) } else { [] }
+    self.take_up_entry(e, runs, all)
+  }
+}
+
+/// Earliest armed deadline across all entries (`-1L` if none).
+fn ModelServers::next_due_ms(self : ModelServers) -> Int64 {
+  if self.closed { return -1L }
+  let mut soonest = -1L
+  let consider = fn(t : Int64) -> Unit {
+    if t >= 0L && (soonest < 0L || t < soonest) { soonest = t }
+  }
+  for id in self.entries.keys() {
+    let e = self.entries[id]
+    consider(e.idle_due)
+    consider(e.end_retry_due)
+    consider(e.restart_due)
+    match e.pending_start { Some(ps) => consider(ps.deadline); None => () }
+    match e.pending_ready { Some(pr) => consider(pr.next_probe); None => () }
+  }
+  soonest
+}
+
+/// Advances all timers due at `self.now()`.
+fn ModelServers::tick(self : ModelServers) -> Unit {
+  if self.closed { return }
+  let now = self.now()
+  for id in self.entries.keys() {
+    let e = self.entries[id]
+    match e.pending_start {
+      Some(ps) if now >= ps.deadline => {
+        e.pending_start = None
+        let err = self.fail_entry(e, self.not_ready(e))
+        self.finish_starting(e, Err(err), ps.from_restart, ps.restart_why)
+      }
+      _ => ()
+    }
+    match e.pending_ready {
+      Some(pr) if now >= pr.next_probe => self.step_ready(e)
+      _ => ()
+    }
+    if e.idle_due >= 0L && now >= e.idle_due {
+      e.idle_due = -1L
+      let _ = self.end_idle(e)
+    }
+    if e.end_retry_due >= 0L && now >= e.end_retry_due {
+      e.end_retry_due = -1L
+      if e.state is EntryState::Stopping { let _ = self.finish_end(e) }
+    }
+    if e.restart_due >= 0L && now >= e.restart_due {
+      let why = e.restart_why
+      e.restart_due = -1L
+      e.restart_why = None
+      if e.starting_waiters.is_none() && (e.state is EntryState::Cold || e.state is EntryState::Failed) {
+        e.starting_waiters = Some([])
+        self.start_entry(e, None, true, why)
+      }
+    }
+  }
+}
+
+/// Detaches all running, starting, and spare servers without ending them (handover / station stop),
+/// and settles every in-flight `starting_waiters` callback exactly once with a stop error.
+fn ModelServers::close(self : ModelServers) -> Unit {
+  if self.closed { return }
+  self.closed = true
+  let stop_err = Err(ModelServerError::from_plain("the station is stopping"))
+  for id in self.entries.keys() {
+    let e = self.entries[id]
+    let waiters = e.starting_waiters
+    e.starting_waiters = None
+    e.idle_due = -1L; e.pending_end_query = None; e.pending_end_ensure = None
+    e.end_retry_due = -1L; e.restart_due = -1L; e.restart_why = None; e.pending_start = None
+    match e.pending_ready { Some(pr) => { (pr.proc.detach)(); e.pending_ready = None }; None => () }
+    match e.process { Some(p) => { (p.detach)(); e.process = None }; None => () }
+    for sp in e.spares { (sp.detach)() }
+    e.spares.clear()
+    match waiters { Some(ws) => { for cb in ws { cb(stop_err) } }; None => () }
+  }
+}

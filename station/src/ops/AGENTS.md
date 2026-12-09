@@ -9,7 +9,7 @@
 
 ## Background work yielding and bounded walks
 
-- Start non-interactive builders (`station/src/read/mb-reader.ts` `BACKGROUND_BUILDERS`: backfills, `MbBackfill`, replica exports, workspace footprint, usage counter) under `platform.backgrounded` (`mbSpawned`: `taskpolicy -b` on macOS for disk IO too, `ionice` and `nice` on Linux).
+- Start non-interactive read-only/disk-scan builders (`station/src/read/mb-reader.ts` `BACKGROUND_BUILDERS`: `replica-export`, `footprint`) under `platform.backgrounded` (`taskpolicy -b` on macOS for disk IO too, `ionice` and `nice` on Linux). Start non-interactive SQLite-writing builders (`LOWERED_BUILDERS` and `MbBackfill`: `usage-cache`, `usage-counter`, `usage-retire`, `session-backfill`, `post-blocks`, `session-counts`, `signin-save`) under `platform.lowered(..., BUILDER_NICE)` (`nice -n 10`) rather than `taskpolicy -b` (`PRIO_DARWIN_BG` / `IOPOL_THROTTLE`), so a throttled child holding `BEGIN IMMEDIATE` on `stillfail.db` never priority-inverts foreground main-thread writes.
 - Keep interactive or permit-holding builders (`station/src/read/requested-builder.ts`) and device readers (`--data`, `--serve`, `--sessions`) at normal priority so they never stall users or hold the backfill permit.
 - Walk any tree the station does not own (workspaces, home directories, mirrored directories) through `station/src/ops/walk.ts` `walkBounded`: stay on one filesystem, skip symlinks (use `followLinks` with visited-real-dir tracking only for intentional link trees like `~/.agents/skills` in `codex.ts` `hostSkillsOff`), bound entries, depth, and time, and yield periodically. Codex rollouts (`station/src/read/machine.ts` `transcriptOf`) follow `ROLLOUT_DEPTH` and `ROLLOUT_ENTRIES`.
 

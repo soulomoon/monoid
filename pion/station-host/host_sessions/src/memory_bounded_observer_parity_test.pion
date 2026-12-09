@@ -1,0 +1,289 @@
+import "base_codec"
+import "builders_legacy"
+import "sql_db"
+import "station_store"
+
+// Phase 3 Track ReplicaMemory parity test for `station/test/memory-dirs-bounded.test.ts`:
+// Wraps real production `station_store::session_directory_lookup` with `sql_db::Db::set_query_observer`
+// to verify 40 vs 400 unrelated-session VM-step/row/query invariance (steady-state and +1 dirty row)
+// and EXPLAIN QUERY PLAN on every captured production SQL statement (zero SCAN sessions).
+
+fn mbo_insert_session(
+  db : sql_db::Db,
+  key : String,
+  workspace : String,
+  token : String,
+  last_active : Int64,
+  archived : Option[Int64],
+) -> Unit {
+  let arch_j = match archived {
+    Some(a) => base_codec::json_int64(a)
+    None => base_codec::json_null()
+  }
+  match db.run(
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at) VALUES(?1, 'connected', 'thread', 'codex', 'default', ?2, ?3, 0, ?4, ?5)",
+    [
+      base_codec::json_str(key),
+      base_codec::json_str(workspace),
+      base_codec::json_str(token),
+      base_codec::json_int64(last_active),
+      arch_j,
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert session failed: " + e.message)
+  }
+}
+
+fn mbo_explain_no_sessions_scan(db : sql_db::Db, captured : Array[(String, Array[base_codec::Json])]) -> Unit {
+  debug_assert(captured.length() > 0, "observer captured production SQL statements")
+  for pair in captured {
+    let (sql, params) = pair
+    let plan_rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+      Ok(r) => r
+      Err(e) => panic("EXPLAIN QUERY PLAN failed for `" + sql + "`: " + e.message)
+    }
+    let mut detail = ""
+    for r in plan_rows {
+      match r.get("detail") {
+        Some(base_codec::Json::Str(s)) => detail = detail + s + "\n"
+        _ => ()
+      }
+    }
+    debug_assert(!detail.contains("SCAN sessions"), "production SQL must not SCAN sessions: " + sql + " => " + detail)
+  }
+}
+
+test "phase3 memory-dirs-bounded: set_query_observer 40 vs 400 VM-step/row invariance and captured production EXPLAIN" {
+  let steady_queries : Array[Int] = []
+  let steady_rows : Array[Int] = []
+  let steady_steps : Array[Int] = []
+  let dirty_queries : Array[Int] = []
+  let dirty_rows : Array[Int] = []
+  let dirty_steps : Array[Int] = []
+
+  for unrelated in [40, 400] {
+    let st = match station_store::Store::open(":memory:") {
+      Ok(s) => s
+      Err(e) => panic("Store::open failed: " + e.message)
+    }
+    let db = st.db
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      mbo_insert_session(t, "target", "/sessions/target/workspace", "target-token", 10L, None)
+      for i in 0..<unrelated {
+        mbo_insert_session(
+          t,
+          "other:" + i.to_string(),
+          "/sessions/other-" + i.to_string() + "/workspace",
+          "tok-" + i.to_string(),
+          1L,
+          None,
+        )
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed tx failed: " + e.message)
+    }
+
+    match builders_legacy::directory_install(db) {
+      Ok(_) => ()
+      Err(_) => panic("directory_install failed")
+    }
+    let mut done = false
+    for _step in 0..<64 {
+      match builders_legacy::directory_step(db, limit=64) {
+        Ok(true) => {
+          done = true
+          break
+        }
+        Ok(false) => ()
+        Err(_) => panic("directory_step failed")
+      }
+    }
+    debug_assert(done, "directory_step settled")
+    match station_store::session_directories_ready(db) {
+      Ok(true) => ()
+      Ok(false) => panic("session_directories_ready returned false")
+      Err(e) => panic("session_directories_ready failed: " + e.message)
+    }
+
+    // 1. Steady-state lookup wrapped with real db.set_query_observer.
+    let mut sq = 0
+    let mut sr = 0
+    let mut ss = 0
+    let s_captured : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, steps : Int) -> Unit {
+      sq = sq + 1
+      sr = sr + rows
+      ss = ss + steps
+      s_captured.push((sql, params))
+    }))
+    let found_steady = match station_store::session_directory_lookup(db, "/sessions/target/workspace/sub") {
+      Ok(v) => v
+      Err(e) => panic("steady lookup failed: " + e.message)
+    }
+    db.set_query_observer(None)
+    match found_steady {
+      Some(f) => debug_assert(f.key == Some("target") && f.live, "steady lookup resolved live target")
+      None => debug_assert(false, "expected live target in steady state")
+    }
+    mbo_explain_no_sessions_scan(db, s_captured)
+    steady_queries.push(sq)
+    steady_rows.push(sr)
+    steady_steps.push(ss)
+
+    // 2. Insert 1 new unrelated session (unprepared dirty row) and observe lookup again.
+    mbo_insert_session(db, "other:new", "/sessions/new/workspace", "new-token", 20L, None)
+    let mut dq = 0
+    let mut dr = 0
+    let mut ds = 0
+    let d_captured : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, steps : Int) -> Unit {
+      dq = dq + 1
+      dr = dr + rows
+      ds = ds + steps
+      d_captured.push((sql, params))
+    }))
+    let found_dirty = match station_store::session_directory_lookup(db, "/sessions/target/workspace/sub") {
+      Ok(v) => v
+      Err(e) => panic("dirty lookup failed: " + e.message)
+    }
+    db.set_query_observer(None)
+    match found_dirty {
+      Some(f) => debug_assert(f.key == Some("target") && f.live, "dirty lookup resolved live target")
+      None => debug_assert(false, "expected live target with 1 dirty row")
+    }
+    mbo_explain_no_sessions_scan(db, d_captured)
+    dirty_queries.push(dq)
+    dirty_rows.push(dr)
+    dirty_steps.push(ds)
+
+    db.close()
+  }
+
+  // Exact 40 vs 400 invariance on real production SQLite VM steps, rows, and query count!
+  debug_assert(steady_queries[0] == steady_queries[1], "steady query count invariant across 40 vs 400")
+  debug_assert(steady_rows[0] == steady_rows[1], "steady row count invariant across 40 vs 400")
+  debug_assert(steady_steps[0] == steady_steps[1], "steady VM steps invariant across 40 vs 400")
+  debug_assert(dirty_queries[0] == dirty_queries[1], "dirty query count invariant across 40 vs 400")
+  debug_assert(dirty_rows[0] == dirty_rows[1], "dirty row count invariant across 40 vs 400")
+  debug_assert(dirty_steps[0] == dirty_steps[1], "dirty VM steps invariant across 40 vs 400")
+
+  // 3. Delete old archived + insert new archived + insert live on /same (live always wins).
+  let st2 = match station_store::Store::open(":memory:") {
+    Ok(s) => s
+    Err(e) => panic("Store::open2 failed: " + e.message)
+  }
+  let db2 = st2.db
+  mbo_insert_session(db2, "old", "/same", "old", 1L, Some(1L))
+  match builders_legacy::directory_install(db2) {
+    Ok(_) => ()
+    Err(_) => panic("directory_install2 failed")
+  }
+  match builders_legacy::directory_step(db2, limit=64) {
+    Ok(true) => ()
+    Ok(false) => panic("directory_step2 expected done")
+    Err(_) => panic("directory_step2 failed")
+  }
+  match station_store::session_directory_lookup(db2, "/same/sub") {
+    Ok(Some(f)) => debug_assert(f.key == Some("old") && !f.live, "archived old matches initially")
+    _ => debug_assert(false, "expected archived old")
+  }
+  match db2.run("DELETE FROM sessions WHERE key = 'old'", []) {
+    Ok(_) => ()
+    Err(e) => panic("delete old failed: " + e.message)
+  }
+  mbo_insert_session(db2, "new-archived", "/same", "new-archived", 2L, Some(1L))
+  match station_store::session_directory_lookup(db2, "/same/sub") {
+    Ok(Some(f)) => debug_assert(f.key == Some("new-archived") && !f.live, "new archived resolves after old deleted")
+    _ => debug_assert(false, "expected new-archived")
+  }
+  mbo_insert_session(db2, "live", "/same", "live", 3L, None)
+  match station_store::session_directory_lookup(db2, "/same/sub") {
+    Ok(Some(f)) => debug_assert(f.key == Some("live") && f.live, "live session beats archived on /same")
+    _ => debug_assert(false, "expected live session")
+  }
+  db2.close()
+}
+
+test "phase3 memory-runners-bounded: set_query_observer 40 vs 400 incremental sandbox_step invariance and captured production EXPLAIN" {
+  let step_queries : Array[Int] = []
+  let step_rows : Array[Int] = []
+  let step_vm : Array[Int] = []
+
+  for unrelated in [40, 400] {
+    let st = match station_store::Store::open(":memory:") {
+      Ok(s) => s
+      Err(e) => panic("Store::open failed: " + e.message)
+    }
+    let db = st.db
+    let target_key = "chat:c-1234567890abcdef1234567890"
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      mbo_insert_session(t, target_key, ".", "target", 10L, None)
+      for i in 0..<unrelated {
+        mbo_insert_session(t, "other:" + i.to_string(), ".", "tok-" + i.to_string(), 1L, None)
+      }
+      Ok(())
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("seed tx failed: " + e.message)
+    }
+
+    match builders_legacy::sandbox_enable(db) {
+      Ok(_) => ()
+      Err(_) => panic("sandbox_enable failed")
+    }
+    let mut done = false
+    for _i in 0..<64 {
+      match builders_legacy::sandbox_step(db, limit=64) {
+        Ok(true) => {
+          done = true
+          break
+        }
+        Ok(false) => ()
+        Err(_) => panic("sandbox_step failed")
+      }
+    }
+    debug_assert(done, "initial sandbox_step settled")
+
+    // Insert 1 new unrelated session and observe the incremental sandbox_step with set_query_observer.
+    mbo_insert_session(db, "unrelated:new", ".", "new-tok", 20L, None)
+    let mut q = 0
+    let mut r = 0
+    let mut vm = 0
+    let captured : Array[(String, Array[base_codec::Json])] = []
+    db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], rows : Int, steps : Int) -> Unit {
+      q = q + 1
+      r = r + rows
+      vm = vm + steps
+      // Skip transaction control statements (BEGIN/COMMIT/SAVEPOINT/RELEASE) for EXPLAIN QUERY PLAN.
+      if sql.starts_with("SELECT ") {
+        captured.push((sql, params))
+      }
+    }))
+    match builders_legacy::sandbox_step(db, limit=64) {
+      Ok(true) => ()
+      Ok(false) => panic("expected single incremental sandbox_step to settle")
+      Err(_) => panic("incremental sandbox_step failed")
+    }
+    db.set_query_observer(None)
+
+    mbo_explain_no_sessions_scan(db, captured)
+    step_queries.push(q)
+    step_rows.push(r)
+    step_vm.push(vm)
+
+    // Verify dirty journal is drained and target + new session are both indexed.
+    let dirty_after = match db.all("SELECT session FROM sandbox_name_dirty", []) {
+      Ok(rows) => rows.length()
+      Err(e) => panic("dirty query failed: " + e.message)
+    }
+    debug_assert(dirty_after == 0, "sandbox_name_dirty drained after incremental step")
+    db.close()
+  }
+
+  debug_assert(step_queries[0] == step_queries[1], "incremental sandbox_step query count invariant across 40 vs 400")
+  debug_assert(step_rows[0] == step_rows[1], "incremental sandbox_step row count invariant across 40 vs 400")
+  debug_assert(step_vm[0] == step_vm[1], "incremental sandbox_step VM steps invariant across 40 vs 400")
+}

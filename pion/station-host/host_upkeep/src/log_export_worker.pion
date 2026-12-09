@@ -1,0 +1,659 @@
+// Background OTLP log export actor and process-wide station log hook (station/src/ops/log-export.ts + log.ts).
+// Network I/O runs exclusively on the dedicated worker thread with CancelToken shutdown budget enforcement;
+// callers of `station_log_*` check `telemetry.logs` on enqueue so lines written while disabled never leak.
+import "base_codec"
+import "host_runtime"
+import "js_json"
+import "station_cloud"
+import "station_sys"
+
+extern "C" fn upkeep_write_stderr(bytes : Ptr, length : Int) -> Int
+
+let LOG_BACKOFF_MAX_MS : Int64 = 30000L
+
+struct QueuedLogLine {
+  ms : Int64
+  level : Int
+  at : String
+  message : String
+  fields_json : String
+}
+
+enum LogWorkerCmd {
+  Flush(Channel[Bool])
+  Shutdown(Int64, Channel[Bool])
+}
+
+pub struct LogExportHandle {
+  data : String
+  version : String
+  home : String
+  os : String
+  arch : String
+  runtime : String
+  role : String
+  waiting : Mutex[Array[QueuedLogLine]]
+  dropped : AtomicInt
+  closed : AtomicInt
+  logs_enabled : AtomicInt
+  cmd : Channel[LogWorkerCmd]
+  http_cancel : host_runtime::CancelToken
+  said_failed : Mutex[Int64]
+}
+
+let g_station_log : Mutex[Option[LogExportHandle]] = Mutex::new(None)
+let g_stderr_broken : AtomicInt = AtomicInt::new(0)
+
+fn level_to_int(level : LogLevel) -> Int {
+  match level {
+    LogLevel::Info => 0
+    LogLevel::Warn => 1
+    LogLevel::Error => 2
+  }
+}
+
+fn int_to_level(n : Int) -> LogLevel {
+  if n == 2 { LogLevel::Error } else if n == 1 { LogLevel::Warn } else { LogLevel::Info }
+}
+
+fn to_queued_line(line : LogLine) -> QueuedLogLine {
+  let fields_json = if line.fields.length() == 0 {
+    "{}"
+  } else {
+    base_codec::json_stringify(base_codec::json_obj(line.fields))
+  }
+  QueuedLogLine::{ ms: line.ms, level: level_to_int(line.level), at: line.at, message: line.message, fields_json }
+}
+
+fn from_queued_line(q : QueuedLogLine) -> LogLine {
+  let fields = if q.fields_json == "{}" || q.fields_json == "" {
+    []
+  } else {
+    match base_codec::json_parse(q.fields_json) {
+      Ok(base_codec::Json::Obj(kvs)) => kvs
+      _ => []
+    }
+  }
+  LogLine::{ ms: q.ms, level: int_to_level(q.level), at: q.at, message: q.message, fields }
+}
+
+fn trim_queued_logs(waiting : Array[QueuedLogLine], dropped : Int) -> (Array[QueuedLogLine], Int) {
+  let mut over = waiting.length() - LOG_MAX_WAITING
+  if over <= 0 { return (waiting, dropped) }
+  let next_dropped = dropped + over
+  let kept : Array[QueuedLogLine] = []
+  for line in waiting {
+    if over > 0 && line.level == 0 {
+      over -= 1
+    } else {
+      kept.push(line)
+    }
+  }
+  if over > 0 {
+    let tail : Array[QueuedLogLine] = []
+    for i in over..<kept.length() { tail.push(kept[i]) }
+    (tail, next_dropped)
+  } else {
+    (kept, next_dropped)
+  }
+}
+
+fn doc_logs_enabled(doc : base_codec::Json) -> Bool {
+  match base_codec::json_get(doc, "telemetry") {
+    Some(t) => !(base_codec::json_get(t, "logs") is Some(base_codec::Json::Bool(false)))
+    None => true
+  }
+}
+
+fn config_logs_enabled(data : String) -> Bool {
+  match station_sys::read_file_strict(data + "/config.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(doc) => doc_logs_enabled(doc)
+      Err(_) => true
+    }
+    Err(_) => true
+  }
+}
+
+pub fn LogExportHandle::set_logs_enabled(self : LogExportHandle, enabled : Bool) -> Unit {
+  self.logs_enabled.store(if enabled { 1 } else { 0 })
+  if !enabled {
+    let _ = self.waiting.lock()
+    self.waiting.set([])
+    self.dropped.store(0)
+    self.waiting.unlock()
+  }
+}
+
+/// Reads `config.json` and publishes `logs_enabled` strictly under `upkeep_config_lock()`,
+/// totally ordered with in-process `update_config_now` writes and all other background refreshes.
+fn LogExportHandle::refresh_enabled_locked(self : LogExportHandle) -> Bool {
+  upkeep_config_lock()
+  let enabled = config_logs_enabled(self.data)
+  self.set_logs_enabled(enabled)
+  upkeep_config_unlock()
+  enabled
+}
+
+/// Called strictly inside `upkeep_config_lock()` by `update_config_now` right after persisting `config.json`.
+fn sync_station_log_enabled_from_doc(data : String, doc : base_codec::Json) -> Unit {
+  let enabled = doc_logs_enabled(doc)
+  let h = g_station_log.lock()
+  g_station_log.unlock()
+  match h {
+    Some(exporter) if exporter.data == data => exporter.set_logs_enabled(enabled)
+    _ => ()
+  }
+}
+
+pub fn refresh_station_log_config(data : String) -> Unit {
+  let h = g_station_log.lock()
+  g_station_log.unlock()
+  match h {
+    Some(exporter) if exporter.data == data => { let _ = exporter.refresh_enabled_locked() }
+    _ => ()
+  }
+}
+
+fn enrolled_station_id(data : String) -> Option[String] {
+  match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(doc) => match base_codec::json_get(doc, "station") {
+        Some(base_codec::Json::Str(id)) if id != "" => Some(id)
+        _ => None
+      }
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+fn write_stderr_os(text : String) -> Result[Unit, String] {
+  let bytes = text.to_bytes()
+  if bytes.length() == 0 { return Ok(()) }
+  let rc = upkeep_write_stderr(bytes_data_ptr(bytes), bytes.length())
+  let _ = bytes.length()
+  if rc == 0 { Ok(()) } else if rc == 1 { Err("EPIPE") } else { Err("ENOSPC") }
+}
+
+/// Production stderr write routed through `StderrWriter` closed-stream protection:
+/// marks `g_stderr_broken` on `EIO`/`EPIPE`/`EBADF` to stop pounding closed streams,
+/// while transient errors (e.g. `ENOSPC`) do not permanently silence stderr.
+fn write_stderr_raw(text : String) -> Unit {
+  if g_stderr_broken.load() != 0 { return }
+  let sink = StderrWriter::new(write_stderr_os)
+  sink.write(text)
+  if sink.is_broken() { g_stderr_broken.store(1) }
+}
+
+/// Posts an OTLP JSON log batch to the enrolled control plane's `telemetry.logs` endpoint (`/v1/telemetry/logs`)
+/// signed with the station's Ed25519 key (matching `station/src/cloud/plane.ts:70-121`).
+/// Returns `Sent` with zero HTTP requests when the provider disables telemetry logs (e.g. Comma).
+pub fn post_cloud_logs_with(
+  data : String,
+  body : String,
+  now_ms : Int64,
+  send : (String, String, String) -> Result[Int, String],
+) -> LogSendResult {
+  let cloud_raw = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => b.to_string()
+    Err(_) => return LogSendResult::Retryable("cloud.json not found")
+  }
+  let cloud_doc = match base_codec::json_parse(cloud_raw) {
+    Ok(v) => v
+    Err(_) => return LogSendResult::Retryable("cloud.json invalid")
+  }
+  let prov_raw = match base_codec::json_get(cloud_doc, "provider") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  let spec = station_cloud::spec_of(station_cloud::provider_of(prov_raw))
+  let tele = match spec.telemetry {
+    Some(t) => t
+    None => return LogSendResult::Sent
+  }
+  let logs_path = match tele.logs {
+    Some(p) if p != "" => p
+    _ => return LogSendResult::Sent
+  }
+  let station = match base_codec::json_get(cloud_doc, "station") {
+    Some(base_codec::Json::Str(s)) if s != "" => s
+    _ => return LogSendResult::Retryable("station not enrolled")
+  }
+  let origin = match base_codec::json_get(cloud_doc, "origin") {
+    Some(base_codec::Json::Str(s)) if s != "" => s
+    _ => return LogSendResult::Retryable("cloud origin missing")
+  }
+  let secret_raw = match station_sys::read_file_strict(data + "/mesh/secret.key") {
+    Ok(b) => b
+    Err(_) => return LogSendResult::Retryable("secret.key not found")
+  }
+  let key = match station_cloud::StationKey::from_seed(secret_raw) {
+    Ok(k) => k
+    Err(_) => return LogSendResult::Retryable("secret.key invalid")
+  }
+  let ts = now_ms / 1000L
+  let prefix = if tele.prefixes.length() > 0 { tele.prefixes[0] } else { "stillfail" }
+  let hdrs = match station_cloud::signed_post_headers(origin, station, prefix + "-station-telemetry-v1", body, ts, key) {
+    Ok(h) => h
+    Err(e) => return LogSendResult::Retryable(e)
+  }
+  let sb = StringBuilder()
+  for kv in hdrs {
+    sb.write_string(kv.0 + ": " + kv.1 + "\n")
+  }
+  let url = strip_trailing_slashes(origin) + logs_path
+  match send(url, sb.to_string(), body) {
+    Ok(status) if status >= 200 && status < 300 => LogSendResult::Sent
+    Ok(status) if status >= 400 && status < 500 && status != 429 => {
+      LogSendResult::Refused(status, spec.name + " answered " + status.to_string())
+    }
+    Ok(status) => LogSendResult::Retryable(spec.name + " answered " + status.to_string())
+    Err(e) => LogSendResult::Retryable(e)
+  }
+}
+
+fn post_cloud_logs_http_cancel(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  body : String,
+  now_ms : Int64,
+  timeout_ms : Int,
+) -> LogSendResult {
+  if host_runtime::cancelled(stop) { return LogSendResult::Retryable("shutdown budget exceeded") }
+  let req_ms = if timeout_ms > 0 { timeout_ms } else { 1000 }
+  post_cloud_logs_with(data, body, now_ms, fn(url : String, headers : String, payload_str : String) -> Result[Int, String] {
+    let wake = host_runtime::subscribe(stop)
+    if wake < 0 { return Err("cannot watch log export cancellation") }
+    let payload = payload_str.to_bytes()
+    let out = ptr_alloc(12L)
+    let raw = hn_http_full(
+      "POST".as_cstr(),
+      url.as_cstr(),
+      headers.as_cstr(),
+      bytes_data_ptr(payload),
+      payload.length(),
+      wake,
+      req_ms,
+      16384,
+      out,
+      ptr_offset(out, 4L),
+      ptr_offset(out, 8L),
+    )
+    let _ = payload.length()
+    host_runtime::unsubscribe(w, stop, wake)
+    if ptr_is_null(raw) {
+      ptr_free(out)
+      return Err(if host_runtime::cancelled(stop) { "shutdown budget exceeded" } else { "still.fail cloud unreachable" })
+    }
+    let status = ptr_read_i32(out, 0L)
+    ptr_free(out)
+    ptr_free(raw)
+    Ok(status)
+  })
+}
+
+fn post_cloud_logs_http_sync(data : String, body : String, now_ms : Int64, timeout_ms : Int) -> LogSendResult {
+  let req_ms = if timeout_ms > 0 { timeout_ms } else { 1000 }
+  post_cloud_logs_with(data, body, now_ms, fn(url : String, headers : String, payload_str : String) -> Result[Int, String] {
+    let payload = payload_str.to_bytes()
+    let out = ptr_alloc(12L)
+    let raw = hn_http_full(
+      "POST".as_cstr(),
+      url.as_cstr(),
+      headers.as_cstr(),
+      bytes_data_ptr(payload),
+      payload.length(),
+      -1,
+      req_ms,
+      16384,
+      out,
+      ptr_offset(out, 4L),
+      ptr_offset(out, 8L),
+    )
+    let _ = payload.length()
+    if ptr_is_null(raw) {
+      ptr_free(out)
+      return Err("still.fail cloud unreachable")
+    }
+    let status = ptr_read_i32(out, 0L)
+    ptr_free(out)
+    ptr_free(raw)
+    Ok(status)
+  })
+}
+
+fn drain_handle_with(
+  h : LogExportHandle,
+  now_ms : () -> Int64,
+  mono_deadline_ms : Int64,
+  send : (String, Int64, Int) -> LogSendResult,
+) -> Bool {
+  while true {
+    if host_runtime::cancelled(h.http_cancel) { return false }
+    if !h.refresh_enabled_locked() { return true }
+    let station = match enrolled_station_id(h.data) {
+      Some(id) => id
+      None => return true
+    }
+    let q = h.waiting.lock()
+    if q.length() == 0 {
+      h.waiting.unlock()
+      return true
+    }
+    let take = if q.length() < LOG_MAX_BATCH { q.length() } else { LOG_MAX_BATCH }
+    let batch : Array[QueuedLogLine] = []
+    let rest : Array[QueuedLogLine] = []
+    for i in 0..<q.length() {
+      if i < take { batch.push(q[i]) } else { rest.push(q[i]) }
+    }
+    let batch_dropped = h.dropped.load()
+    h.dropped.store(0)
+    h.waiting.set(rest)
+    h.waiting.unlock()
+
+    let now = now_ms()
+    let timeout_ms = if mono_deadline_ms > 0L {
+      let left = mono_deadline_ms - (clock_monotonic_us() / 1000L)
+      if left <= 0L {
+        let q2 = h.waiting.lock()
+        let merged : Array[QueuedLogLine] = []
+        for l in batch { merged.push(l) }
+        for l in q2 { merged.push(l) }
+        let (nw, nd) = trim_queued_logs(merged, h.dropped.load() + batch_dropped)
+        h.waiting.set(nw)
+        h.dropped.store(nd)
+        h.waiting.unlock()
+        return false
+      }
+      if left > 30000L { 30000 } else { left.to_int() }
+    } else {
+      30000
+    }
+    let lines : Array[LogLine] = []
+    for item in batch { lines.push(from_queued_line(item)) }
+    let opt_or_none = fn(s : String) -> Option[String] { if s == "" { None } else { Some(s) } }
+    let body = build_otlp_logs_body(
+      lines,
+      station,
+      batch_dropped,
+      h.home,
+      now,
+      h.version,
+      opt_or_none(h.os),
+      opt_or_none(h.arch),
+      opt_or_none(h.runtime),
+      opt_or_none(h.role),
+    )
+    match send(body, now, timeout_ms) {
+      LogSendResult::Sent => ()
+      LogSendResult::Refused(_, err) => {
+        let last = h.said_failed.lock()
+        let should_say = now - last > LOG_SAY_FAILED_MS
+        if should_say { h.said_failed.set(now) }
+        h.said_failed.unlock()
+        if should_say {
+          write_stderr_raw(js_json::format_iso_ms(now) + "  WARN telemetry: the station's log not sent error=" + err + "\n")
+        }
+        return false
+      }
+      LogSendResult::Retryable(err) => {
+        let q2 = h.waiting.lock()
+        let merged : Array[QueuedLogLine] = []
+        for l in batch { merged.push(l) }
+        for l in q2 { merged.push(l) }
+        let (nw, nd) = trim_queued_logs(merged, h.dropped.load() + batch_dropped)
+        h.waiting.set(nw)
+        h.dropped.store(nd)
+        h.waiting.unlock()
+        let last = h.said_failed.lock()
+        let should_say = now - last > LOG_SAY_FAILED_MS
+        if should_say { h.said_failed.set(now) }
+        h.said_failed.unlock()
+        if should_say {
+          write_stderr_raw(js_json::format_iso_ms(now) + "  WARN telemetry: the station's log not sent error=" + err + "\n")
+        }
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn new_log_export_handle(
+  data : String,
+  version : String,
+  home : String,
+  os : String,
+  arch : String,
+  runtime : String,
+  role : String,
+) -> LogExportHandle {
+  upkeep_config_lock()
+  let initial_enabled = if config_logs_enabled(data) { 1 } else { 0 }
+  upkeep_config_unlock()
+  LogExportHandle::{
+    data,
+    version,
+    home,
+    os,
+    arch,
+    runtime,
+    role,
+    waiting: Mutex::new([]),
+    dropped: AtomicInt::new(0),
+    closed: AtomicInt::new(0),
+    logs_enabled: AtomicInt::new(initial_enabled),
+    cmd: Channel::new(8),
+    http_cancel: host_runtime::CancelToken::new(),
+    said_failed: Mutex::new(0L),
+  }
+}
+
+pub fn LogExportHandle::start(
+  w : World,
+  s : Scope,
+  data : String,
+  version : String,
+  home : String,
+  role : String,
+  every_ms : Int64 = LOG_EVERY_MS,
+) -> LogExportHandle {
+  let os = station_sys::os_name()
+  let arch = station_sys::arch_name()
+  let runtime = "pion"
+  let h = new_log_export_handle(data, version, home, os, arch, runtime, role)
+  let waiting = h.waiting
+  let dropped = h.dropped
+  let closed = h.closed
+  let logs_enabled = h.logs_enabled
+  let cmd = h.cmd
+  let http_cancel = h.http_cancel
+  let said_failed = h.said_failed
+  spawn(s, fn() -> Unit {
+    let worker_h = LogExportHandle::{ data, version, home, os, arch, runtime, role, waiting, dropped, closed, logs_enabled, cmd, http_cancel, said_failed }
+    let mut backoff_ms = if every_ms > 0L { every_ms } else { LOG_EVERY_MS }
+    while true {
+      // timer: periodic OTLP log batch flush with bounded retry backoff
+      match worker_h.cmd.recv_timeout(backoff_ms) {
+        Ok(Some(LogWorkerCmd::Flush(reply))) => {
+          let ok = drain_handle_with(worker_h, fn() -> Int64 { clock_now_ms(w) }, 0L, fn(body : String, now : Int64, tms : Int) -> LogSendResult {
+            post_cloud_logs_http_cancel(w, worker_h.http_cancel, data, body, now, tms)
+          })
+          backoff_ms = if ok {
+            if every_ms > 0L { every_ms } else { LOG_EVERY_MS }
+          } else {
+            let next = backoff_ms * 2L
+            if next > LOG_BACKOFF_MAX_MS { LOG_BACKOFF_MAX_MS } else { next }
+          }
+          let _ = reply.send(ok)
+          if worker_h.closed.load() != 0 && host_runtime::cancelled(worker_h.http_cancel) { break }
+        }
+        Ok(Some(LogWorkerCmd::Shutdown(mono_deadline_ms, done))) => {
+          worker_h.closed.store(1)
+          let ok = drain_handle_with(worker_h, fn() -> Int64 { clock_now_ms(w) }, mono_deadline_ms, fn(body : String, now : Int64, tms : Int) -> LogSendResult {
+            post_cloud_logs_http_cancel(w, worker_h.http_cancel, data, body, now, tms)
+          })
+          let _ = done.send(ok)
+          break
+        }
+        Ok(None) => break
+        Err(_) => {
+          let ok = drain_handle_with(worker_h, fn() -> Int64 { clock_now_ms(w) }, 0L, fn(body : String, now : Int64, tms : Int) -> LogSendResult {
+            post_cloud_logs_http_cancel(w, worker_h.http_cancel, data, body, now, tms)
+          })
+          backoff_ms = if ok {
+            if every_ms > 0L { every_ms } else { LOG_EVERY_MS }
+          } else {
+            let next = backoff_ms * 2L
+            if next > LOG_BACKOFF_MAX_MS { LOG_BACKOFF_MAX_MS } else { next }
+          }
+          if worker_h.closed.load() != 0 && host_runtime::cancelled(worker_h.http_cancel) { break }
+        }
+      }
+    }
+  })
+  h
+}
+
+/// Non-blocking enqueue: reads only the in-memory `logs_enabled` atomic (zero disk I/O on the hot path).
+pub fn LogExportHandle::add(self : LogExportHandle, line : LogLine) -> Unit {
+  if self.closed.load() != 0 || self.logs_enabled.load() == 0 { return }
+  let q = to_queued_line(line)
+  let buf = self.waiting.lock()
+  if self.closed.load() != 0 {
+    self.waiting.unlock()
+    return
+  }
+  buf.push(q)
+  let (nw, nd) = trim_queued_logs(buf, self.dropped.load())
+  self.waiting.set(nw)
+  self.dropped.store(nd)
+  self.waiting.unlock()
+}
+
+pub fn LogExportHandle::flush_async(self : LogExportHandle) -> Channel[Bool] {
+  let reply : Channel[Bool] = Channel::new(1)
+  let _ = self.cmd.send(LogWorkerCmd::Flush(reply))
+  reply
+}
+
+pub fn LogExportHandle::flush(self : LogExportHandle, timeout_ms : Int64 = 5000L) -> Bool {
+  let reply = self.flush_async()
+  match reply.recv_timeout(timeout_ms) {
+    Ok(Some(ok)) => ok
+    _ => false
+  }
+}
+
+/// Closes intake and flushes queued logs within a hard `timeout_ms` budget (default 5 s).
+/// If an in-flight HTTP request exceeds the budget, cancels `http_cancel` immediately so shutdown never hangs.
+pub fn LogExportHandle::shutdown(self : LogExportHandle, timeout_ms : Int64 = LOG_SHUTDOWN_MS) -> Unit {
+  self.closed.store(1)
+  let budget = if timeout_ms > 0L { timeout_ms } else { LOG_SHUTDOWN_MS }
+  let mono_deadline = clock_monotonic_us() / 1000L + budget
+  let done : Channel[Bool] = Channel::new(1)
+  let sent = self.cmd.send(LogWorkerCmd::Shutdown(mono_deadline, done))
+  if sent {
+    match done.recv_timeout(budget) {
+      Ok(Some(_)) => ()
+      _ => host_runtime::cancel(self.http_cancel)
+    }
+  } else {
+    host_runtime::cancel(self.http_cancel)
+  }
+  self.cmd.close()
+}
+
+pub fn set_station_log(handle : Option[LogExportHandle]) -> Unit {
+  let _ = g_station_log.lock()
+  g_station_log.set(handle)
+  g_station_log.unlock()
+}
+
+let g_error_listener : Mutex[Option[(String, Option[String]) -> Unit]] = Mutex::new(None)
+
+pub fn set_station_error_listener(listener : Option[(String, Option[String]) -> Unit]) -> Unit {
+  let _ = g_error_listener.lock()
+  g_error_listener.set(listener)
+  g_error_listener.unlock()
+}
+
+fn error_field_text(fields : Array[(String, base_codec::Json)]) -> Option[String] {
+  for pair in fields {
+    let (k, v) = pair
+    if k == "error" {
+      match v {
+        Str(s) => return Some(s)
+        _ => return Some(base_codec::json_stringify(v))
+      }
+    }
+  }
+  None
+}
+
+fn error_listener_message(message : String, fields : Array[(String, base_codec::Json)]) -> String {
+  let extras : Array[String] = []
+  for pair in fields {
+    let (k, v) = pair
+    if k == "error" { continue }
+    let txt = match v {
+      Str(s) => s
+      _ => base_codec::json_stringify(v)
+    }
+    extras.push(k + "=" + txt)
+  }
+  if extras.length() == 0 {
+    message
+  } else {
+    message + " (" + extras.join(", ") + ")"
+  }
+}
+
+pub fn station_log_emit_ms(
+  now_ms : Int64,
+  level : LogLevel,
+  at : String,
+  message : String,
+  fields : Array[(String, base_codec::Json)] = [],
+) -> Unit {
+  let line = LogLine::{ ms: now_ms, level, at, message, fields }
+  write_stderr_raw(format_log_stderr_line(line))
+  let h = g_station_log.lock()
+  g_station_log.unlock()
+  match h {
+    Some(exporter) => exporter.add(line)
+    None => ()
+  }
+  if level is LogLevel::Error && at != "telemetry" {
+    let cb = g_error_listener.lock()
+    g_error_listener.unlock()
+    match cb {
+      Some(hear) => hear(error_listener_message(message, fields), error_field_text(fields))
+      None => ()
+    }
+  }
+}
+
+pub fn station_log_emit(
+  w : World,
+  level : LogLevel,
+  at : String,
+  message : String,
+  fields : Array[(String, base_codec::Json)] = [],
+) -> Unit {
+  station_log_emit_ms(clock_now_ms(w), level, at, message, fields)
+}
+
+pub fn station_log_info(w : World, at : String, message : String, fields : Array[(String, base_codec::Json)] = []) -> Unit {
+  station_log_emit(w, LogLevel::Info, at, message, fields)
+}
+
+pub fn station_log_warn(w : World, at : String, message : String, fields : Array[(String, base_codec::Json)] = []) -> Unit {
+  station_log_emit(w, LogLevel::Warn, at, message, fields)
+}
+
+pub fn station_log_error(w : World, at : String, message : String, fields : Array[(String, base_codec::Json)] = []) -> Unit {
+  station_log_emit(w, LogLevel::Error, at, message, fields)
+}

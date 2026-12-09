@@ -24,7 +24,11 @@ test("a person's own is kept, the newer of two, and told to their devices once i
   assert.deepEqual(told, ["w1/u1"]);
   assert.deepEqual((await ask("GET", undefined, { ...viewer, sub: "u2" })).body, { progress: null });
   assert.deepEqual((await ask("GET", undefined, { ...viewer, workspace: "w2" })).body, { progress: null });
-  for (const bad of [null, pref(0, "require"), pref(2000, "require"), pref(10, "loud"), { ...pref(10, "require"), rev: 0 }]) assert.equal((await ask("PUT", { progress: bad })).status, 400);
+  for (const bad of [null, pref(0, "require"), pref(2000, "require"), pref(10, "loud"), { ...pref(10, "require"), duringTurn: "yes" }, { ...pref(10, "require"), rev: 0 }]) assert.equal((await ask("PUT", { progress: bad })).status, 400);
+  // duringTurn: true is kept; duringTurn: false omits the field for wire compatibility.
+  const on = { ...pref(15, "require", 3), duringTurn: true };
+  assert.deepEqual((await ask("PUT", { progress: on })).body, { progress: on });
+  assert.deepEqual((await ask("PUT", { progress: { ...pref(15, "require", 4), duringTurn: false } })).body, { progress: pref(15, "require", 4) });
   assert.equal((await ask("GET", undefined, { ...viewer, sub: "" })).status, 403);
   await r.close();
 });

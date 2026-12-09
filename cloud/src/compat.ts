@@ -23,6 +23,22 @@ export const adminOrigins = (env: { ADMIN_ORIGIN: string; ADMIN_ORIGIN_ALIASES?:
 /** The test channel's origin (BETA_ORIGIN), or null when there is none. Not an alias: what it serves is gated (index.ts). */
 export const betaOrigin = (env: { BETA_ORIGIN?: string }): string | null => env.BETA_ORIGIN?.trim() || null;
 
+/** Additional HTTPS origins allowed to receive OAuth callbacks at `${origin}/oauth/callback` (comma-separated). */
+export function extraOauthOrigins(env: { OAUTH_EXTRA_ORIGINS?: string }): string[] {
+  const out: string[] = [];
+  for (const raw of (env.OAUTH_EXTRA_ORIGINS ?? "").split(",")) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    try {
+      const url = new URL(trimmed);
+      if (url.protocol === "https:" && url.origin === trimmed && !url.username && !url.password) out.push(url.origin);
+    } catch {
+      // Ignore malformed entries rather than throwing on redirect validation.
+    }
+  }
+  return [...new Set(out)];
+}
+
 /** A still.fail request header by its name after the prefix (`station` for x-stillfail-station). */
 export function header(from: Request | Headers, name: string): string | null {
   return (from instanceof Headers ? from : from.headers).get(`x-${PREFIX}-${name}`);

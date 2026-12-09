@@ -1,0 +1,161 @@
+import "station_jobs"
+import "station_sys"
+
+fn rgc_make_temp(prefix : String) -> String {
+  let dir = station_sys::tmpdir() + "/" + prefix + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir temp dir")
+  dir
+}
+
+fn rgc_make_clone(data : String, rel : String) -> String {
+  let repo = data + "/repos/" + rel
+  debug_assert(station_sys::mkdir_p(repo + "/.git/objects/pack"), "mkdir clone pack dir")
+  repo
+}
+
+test "parity(repo-branch-cleanup): summarize_git_error redacts Unix/Windows paths, prioritizes fatal/error, and truncates at 240 chars" {
+  let stderr =
+  "warning: Failed to write bitmap index. Packfile doesn't have full closure\n" +
+  "fatal: unable to create '/Users/secretuser/repos/demo/.git/gc.pid.lock': File exists\n" +
+  "fatal: failed to run repack at C:\\Users\\secretuser\\repos\\demo\\.git\\objects\\pack\\tmp_idx_abc\n"
+  let summary = station_jobs::summarize_git_error(stderr)
+  debug_assert(summary.contains("fatal:"), "prioritizes fatal lines: " + summary)
+  debug_assert(!summary.contains("warning:"), "drops warning lines when fatal exists: " + summary)
+  debug_assert(!summary.contains("secretuser"), "redacts local user: " + summary)
+  debug_assert(!summary.contains("/Users/"), "redacts unix path: " + summary)
+  debug_assert(!summary.contains("C:\\Users\\"), "redacts windows path: " + summary)
+  debug_assert(summary.contains("<path>"), "emits <path> placeholder: " + summary)
+
+  let fallback = station_jobs::summarize_git_error("line 1\n  final non-fatal detail  \n")
+  debug_assert(fallback == "final non-fatal detail", "falls back to last non-empty line")
+  debug_assert(station_jobs::summarize_git_error("   \n\r\n  ") == "", "empty stderr -> empty summary")
+
+  let mut long_msg = "fatal: "
+  for _ in 0..<60 { long_msg = long_msg + "abcdef " }
+  let trunc = station_jobs::summarize_git_error(long_msg)
+  debug_assert(trunc.length() == station_jobs::REPO_GIT_ERR_SUMMARY_MAX && trunc.ends_with("..."), "truncates to 240 with ellipsis")
+
+  // Non-ASCII codepoints (U+012F & 0xFF == 47 '/', U+0127 & 0xFF == 39 '\'') must NOT be treated as '/' or '\'' delimiters,
+  // and ':line:col' suffixes after a path must be preserved rather than swallowed into '<path>'.
+  let non_ascii = station_jobs::summarize_git_error("fatal: token\u{012F}keep and\u{0127}keep at /Users/secretuser/src/a.c:12:34")
+  debug_assert(non_ascii.contains("token\u{012F}keep") && non_ascii.contains("and\u{0127}keep"), "non-ASCII preserved: " + non_ascii)
+  debug_assert(non_ascii.contains("<path>:12:34") && !non_ascii.contains("secretuser"), "line:col preserved: " + non_ascii)
+}
+
+test "parity(repo-branch-cleanup): Upkeep runs gc daily or past >50 packs, skips failed until daily, emits sanitized on_warn, and advances GC round budget cursor" {
+  let data = rgc_make_temp("sf-rgc-upkeep")
+  let repo = rgc_make_clone(data, "demo")
+  let fs = station_jobs::sys_fs()
+  let upkeep = station_jobs::Upkeep::new(data, 42, fs)
+  let base_now = 1800000000000L
+  let mut gcs = 0
+  let mut gc_ok = true
+  let mut gc_err = ""
+  let seen_gc_args : Array[Array[String]] = []
+  let warns : Array[String] = []
+  let fake_git = fn(_dir : String, args : Array[String], _timeout : Int64, _bg : Bool) -> (Bool, String) {
+    if args.contains("--get-all") { return (true, "0\n") }
+    if args.contains("--replace-all") { return (true, "") }
+    if args.contains("gc") && args.contains("--auto") {
+      gcs = gcs + 1
+      seen_gc_args.push(args)
+      return (gc_ok, if gc_ok { "" } else { gc_err })
+    }
+    (true, "")
+  }
+  let run_at = fn(now : Int64) -> Unit {
+    let hooks = station_jobs::UpkeepHooks::{
+      ..station_jobs::empty_upkeep_hooks(),
+      repo_git: Some(fake_git),
+      on_warn: Some(fn(msg : String) -> Unit { warns.push(msg) }),
+    }
+    let cur = upkeep.begin_round(now, hooks)
+    while true {
+      match upkeep.step_upkeep(cur) {
+        station_jobs::UpkeepStep::Done(_) => break
+        station_jobs::UpkeepStep::Yielded(_) => ()
+      }
+    }
+  }
+
+  // 1) Round 1 (daily): runs gc once with -c repack.writeBitmaps=false.
+  run_at(base_now)
+  debug_assert(gcs == 1, "first round is daily: gc runs once")
+  debug_assert(seen_gc_args.length() == 1 && seen_gc_args[0].contains("repack.writeBitmaps=false"), "gc passes repack.writeBitmaps=false")
+
+  // 2) Round 2 (+1h, below 50 packs): no gc.
+  run_at(base_now + station_jobs::HOUR_MS)
+  debug_assert(gcs == 1, "within-day round below 50 packs skips gc")
+
+  // 3) Round 3 (+2h, >50 packs, gc fails): triggers gc, emits sanitized on_warn, skips on next within-day round.
+  for i in 0..<51 {
+    let p = repo + "/.git/objects/pack/pack-" + i.to_string() + ".pack"
+    debug_assert(station_sys::write_file_atomic(p, Bytes::new(0)), "write pack")
+  }
+  gc_ok = false
+  gc_err =
+  "warning: Failed to write bitmap index\n" +
+  "fatal: unable to create '/Users/secretuser/repos/demo/.git/gc.pid.lock': File exists\n" +
+  "fatal: failed at C:\\Users\\secretuser\\repos\\demo\\tmp_idx_abc\n"
+  run_at(base_now + 2L * station_jobs::HOUR_MS)
+  debug_assert(gcs == 2, ">50 packs triggers gc on non-daily round")
+  debug_assert(warns.length() == 1, "failed gc emits on_warn")
+  debug_assert(warns[0].contains("git gc --auto failed in shared clone demo") && warns[0].contains("fatal:") && warns[0].contains("<path>") && !warns[0].contains("secretuser") && !warns[0].contains("/Users/") && !warns[0].contains("C:\\Users\\"), "sanitized warn: " + warns[0])
+
+  run_at(base_now + 3L * station_jobs::HOUR_MS)
+  debug_assert(gcs == 2, "failed clone skipped on subsequent within-day round")
+
+  // 4) Next day (+24h): retries failed clone; once it succeeds, within-day >50 packs triggers gc again.
+  gc_ok = true
+  run_at(base_now + station_jobs::DAY_MS)
+  debug_assert(gcs == 3, "next daily round retries failed clone")
+  run_at(base_now + station_jobs::DAY_MS + station_jobs::HOUR_MS)
+  debug_assert(gcs == 4, "after recovery, within-day >50 packs runs gc again")
+
+  // 5) GC round budget cursor across 3 clones (alpha, beta, gamma) with deterministic virtual clock.
+  let data2 = rgc_make_temp("sf-rgc-cursor")
+  let _ = rgc_make_clone(data2, "alpha")
+  let _ = rgc_make_clone(data2, "beta")
+  let _ = rgc_make_clone(data2, "gamma")
+  let u2 = station_jobs::Upkeep::new(data2, 43, fs)
+  let mut virt_ms = 0L
+  let gc_order : Array[String] = []
+  let cursor_git = fn(dir : String, args : Array[String], _timeout : Int64, _bg : Bool) -> (Bool, String) {
+    if args.contains("--get-all") { return (true, "0\n") }
+    if args.contains("--replace-all") { return (true, "") }
+    if args.contains("gc") && args.contains("--auto") {
+      virt_ms = virt_ms + 120L
+      if dir.ends_with("/alpha") { gc_order.push("alpha") }
+      else if dir.ends_with("/beta") { gc_order.push("beta") }
+      else if dir.ends_with("/gamma") { gc_order.push("gamma") }
+      return (true, "")
+    }
+    (true, "")
+  }
+  let step_cursor = fn(now : Int64) -> Unit {
+    let hooks = station_jobs::UpkeepHooks::{
+      ..station_jobs::empty_upkeep_hooks(),
+      repo_git: Some(cursor_git),
+      gc_round_budget_ms: Some(100L),
+      elapsed_ms: Some(fn() -> Int64 { virt_ms }),
+    }
+    let cur = u2.begin_round(now, hooks)
+    while true {
+      match u2.step_upkeep(cur) {
+        station_jobs::UpkeepStep::Done(_) => break
+        station_jobs::UpkeepStep::Yielded(_) => ()
+      }
+    }
+  }
+  step_cursor(base_now)
+  debug_assert(gc_order.length() == 1 && gc_order[0] == "alpha" && u2.gc_cursor[0] == 1, "round 1 runs alpha and advances cursor to 1")
+  step_cursor(base_now + station_jobs::HOUR_MS)
+  debug_assert(gc_order.length() == 2 && gc_order[1] == "beta" && u2.gc_cursor[0] == 2, "round 2 resumes at beta and advances cursor to 2")
+  step_cursor(base_now + 2L * station_jobs::HOUR_MS)
+  debug_assert(gc_order.length() == 3 && gc_order[2] == "gamma" && u2.gc_cursor[0] == 0, "round 3 finishes gamma and resets cursor to 0")
+  step_cursor(base_now + 3L * station_jobs::HOUR_MS)
+  debug_assert(gc_order.length() == 3, "round 4 within-day has no pending daily clones and runs 0 gcs")
+
+  let _ = (fs.remove_dir_all)(data)
+  let _ = (fs.remove_dir_all)(data2)
+}

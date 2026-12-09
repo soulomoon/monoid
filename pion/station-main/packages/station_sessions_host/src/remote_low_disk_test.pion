@@ -1,0 +1,160 @@
+// Regression tests for low-disk admission gating in `RemoteHost::handle_peer_request`
+// (1:1 parity with `station/src/jobs/remote.ts:529-535` & `station/test/remote-low-disk.test.ts`).
+
+import "base_codec"
+import "station_jobs"
+import "station_ops"
+
+fn rld_expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("FAIL: " + msg)
+  }
+}
+
+test "RemoteHost::handle_peer_request refuses disk-write RPCs under low disk and allows read/stop/cleanup RPCs" {
+  let posted : Array[String] = []
+  let landed_calls : Array[Int] = [0]
+  let sandbox_calls : Array[Int] = [0]
+  let tr = WorkerTransport::{
+    post_actor: fn(m : base_codec::Json) -> Bool {
+      posted.push(base_codec::json_stringify(m))
+      true
+    },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(tr, fn() -> Int64 { 1000L })
+  actors.attach_transport()
+
+  let now_ms : Array[Int64] = [1000L]
+  let cur_tier : Array[Option[station_ops::DiskTier]] = [Some(station_ops::DiskTier::Low)]
+  let gate = station_ops::DiskLowGate::new(
+    fn() -> Option[station_ops::DiskTier] { cur_tier[0] },
+    fn() -> Int64 { now_ms[0] },
+    cache_ms=10000L,
+  )
+
+  let ports = RemoteHostPorts::{
+    ..RemoteHostPorts::noop(),
+    sandboxes_for: fn(_ws : String, cb : (Array[SandboxInfo]) -> Unit) -> Unit {
+      sandbox_calls[0] = sandbox_calls[0] + 1
+      cb([])
+    },
+    land_sync_put_async: fn(_dir : String, _stem : String, _b : Bytes, _max : Int, cb : (Result[String, String]) -> Unit) -> Unit {
+      landed_calls[0] = landed_calls[0] + 1
+      cb(Ok("/tmp/never"))
+    },
+  }
+  let remote = RemoteHost::new(
+    actors,
+    ports,
+    PlacesPort::noop(),
+    RemoteBulkQueue::new(),
+    clock_now=Some(fn() -> Int64 { now_ms[0] }),
+    os="linux",
+    landing_root="/tmp/landing",
+    pid=42,
+    disk_gate=Some(gate),
+  )
+
+  // 1. All 6 disk-write methods are refused with REMOTE_DISK_LOW_REFUSAL before landing or #remote dispatch.
+  let gated = ["task.prepare", "task.start", "sync.begin", "sync.put", "sync.commit", "file.put"]
+  for m in gated {
+    let err_out : Array[String] = [""]
+    let payload : Option[Bytes] = if m == "sync.put" || m == "file.put" { Some("blob".to_bytes()) } else { None }
+    let req = base_codec::json_obj([
+      ("method", base_codec::json_str(m)),
+      ("session", base_codec::json_str("s1")),
+      ("key", base_codec::json_str("k1")),
+    ])
+    remote.handle_peer_request("ws1", "peer-a", req, payload, fn(r : Result[HandleResult, RpcError]) -> Unit {
+      match r {
+        Err(e) => err_out[0] = e.message
+        Ok(_) => err_out[0] = "UNEXPECTED_OK"
+      }
+    })
+    rld_expect(err_out[0] == station_jobs::REMOTE_DISK_LOW_REFUSAL, m + " must fail with REMOTE_DISK_LOW_REFUSAL, got: " + err_out[0])
+  }
+  rld_expect(posted.length() == 0, "gated writes must not dispatch to #remote")
+  rld_expect(landed_calls[0] == 0, "gated sync.put must not land bytes to disk")
+  rld_expect(sandbox_calls[0] == 0, "gated writes must fail before sandbox lookup")
+
+  // 2. Hysteresis (Soft) and probe failure (None) keep write RPCs refused.
+  cur_tier[0] = Some(station_ops::DiskTier::Soft)
+  now_ms[0] = 12000L
+  let soft_err : Array[String] = [""]
+  remote.handle_peer_request("ws1", "peer-a", base_codec::json_obj([("method", base_codec::json_str("task.prepare"))]), None, fn(r) {
+    match r { Err(e) => soft_err[0] = e.message; Ok(_) => soft_err[0] = "OK" }
+  })
+  rld_expect(soft_err[0] == station_jobs::REMOTE_DISK_LOW_REFUSAL, "Soft hysteresis must keep refusing task.prepare")
+
+  cur_tier[0] = None
+  now_ms[0] = 24000L
+  let none_err : Array[String] = [""]
+  remote.handle_peer_request("ws1", "peer-a", base_codec::json_obj([("method", base_codec::json_str("file.put"))]), Some("x".to_bytes()), fn(r) {
+    match r { Err(e) => none_err[0] = e.message; Ok(_) => none_err[0] = "OK" }
+  })
+  rld_expect(none_err[0] == station_jobs::REMOTE_DISK_LOW_REFUSAL, "probe None must preserve paused and keep refusing file.put")
+  rld_expect(posted.length() == 0, "still zero #remote dispatches for refused writes")
+
+  // 3. Read, status, stop, download, and cleanup methods remain allowed while disk is paused.
+  let allowed = [
+    "describe",
+    "task.get",
+    "task.gets",
+    "task.batch",
+    "task.log",
+    "task.list",
+    "task.mirrors",
+    "task.files",
+    "task.stop",
+    "task.clean",
+    "task.collected",
+    "task.release",
+    "sync.manifest",
+    "sync.base",
+    "sync.have",
+    "sync.changes",
+    "file.get",
+    "session.size",
+    "session.close",
+  ]
+  for m in allowed {
+    let before = posted.length()
+    let got_refusal : Array[Bool] = [false]
+    let req = base_codec::json_obj([
+      ("method", base_codec::json_str(m)),
+      ("session", base_codec::json_str("s1")),
+      ("key", base_codec::json_str("k1")),
+    ])
+    remote.handle_peer_request("ws1", "peer-a", req, None, fn(r : Result[HandleResult, RpcError]) -> Unit {
+      match r {
+        Err(e) if e.message == station_jobs::REMOTE_DISK_LOW_REFUSAL => got_refusal[0] = true
+        _ => ()
+      }
+    })
+    rld_expect(!got_refusal[0], m + " must not be refused under low disk")
+    rld_expect(posted.length() == before + 1, m + " must dispatch to #remote")
+  }
+
+  // 4. Recovery to DiskTier::Ok unpauses and allows write RPCs through to #remote.
+  cur_tier[0] = Some(station_ops::DiskTier::Ok)
+  now_ms[0] = 36000L
+  let before_ok = posted.length()
+  let ok_refused : Array[Bool] = [false]
+  remote.handle_peer_request("ws1", "peer-a", base_codec::json_obj([("method", base_codec::json_str("task.prepare"))]), None, fn(r) {
+    match r {
+      Err(e) if e.message == station_jobs::REMOTE_DISK_LOW_REFUSAL => ok_refused[0] = true
+      _ => ()
+    }
+  })
+  rld_expect(!ok_refused[0], "task.prepare must be allowed after recovery to Ok")
+  rld_expect(posted.length() == before_ok + 1, "task.prepare must dispatch to #remote after recovery")
+
+  remote.close()
+  actors.close()
+}

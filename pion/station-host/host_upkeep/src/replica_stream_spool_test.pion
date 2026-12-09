@@ -1,0 +1,287 @@
+// End-to-end unit tests for `builders_replica` OutSpool (>256 KiB Chinese UTF-8
+// straddling 256 KiB `read_file_slice` boundary, fail-closed spool write error,
+// and startup stale `.pass-spool-*` cleanup) against real SQLite + `libstillfail_shell.a`.
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_native"
+import "host_shim"
+import "js_json"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn rss_tmp_dir(tag : String) -> String {
+  let dir = "/tmp/upkeep-spool-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  if !station_sys::mkdir_p(dir) {
+    panic("mkdir_p failed: " + dir)
+  }
+  dir
+}
+
+test "replica export OutSpool round-trips >256 KiB Chinese UTF-8 across 256 KiB chunk boundaries and preserves peer spools" {
+  let root = rss_tmp_dir("utf8")
+  let src = root + "/src"
+  let dst = root + "/dst"
+  if !station_sys::mkdir_p(src + "/replica") || !station_sys::mkdir_p(dst) || !station_sys::mkdir_p(root + "/shell") {
+    panic("mkdir_p failed")
+  }
+  // Seed another exporter's `.pass-spool-*` file to verify Exporter::new does NOT delete a peer run's active spool.
+  let peer_spool = src + "/replica/.pass-spool-deadbeef-0.ndjson"
+  if !station_sys::write_file_atomic(peer_spool, "peer-in-flight\n".to_bytes()) {
+    panic("write peer spool failed")
+  }
+  let db = match sql_db::Db::create(src + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  if db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:zh','chat','thread','claude','cc','/w','t-zh',1,1,NULL)",
+    [],
+  ).is_err() {
+    panic("insert session")
+  }
+  if db.run("INSERT INTO threads(surface,channel,thread_ts,title,created_at) VALUES('ember','C','zh-1','ZH',1)", []).is_err() {
+    panic("insert thread")
+  }
+  let tid = match db.first("SELECT last_insert_rowid() AS id", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  if db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'chat:zh','chat',1)", [sql_db::int64_to_json(tid)]).is_err() {
+    panic("join thread")
+  }
+  // 45 messages x ~7.5 KB of 3-byte Chinese UTF-8 + emoji + control chars (~340 KiB > 256 KiB spool threshold),
+  // guaranteeing multi-byte UTF-8 sequences straddle the 262,144-byte `read_file_slice` chunk boundary.
+  let zh_sb = StringBuilder::new()
+  for _ in 0..<250 {
+    zh_sb.write_string("你好世界测试分块边界")
+  }
+  zh_sb.write_string("\n\t\"\\🚀")
+  let zh_text = zh_sb.to_string()
+  let expected_texts : Array[String] = []
+  let seed_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<46 {
+      let body = n.to_string() + ":" + zh_text
+      expected_texts.push(body)
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','lin@example.com',?3,1)",
+        [sql_db::int64_to_json(tid), sql_db::int64_to_json(n.to_int64()), base_codec::json_str(body)],
+      )?
+    }
+    Ok(())
+  })
+  if seed_res.is_err() {
+    panic("seed failed")
+  }
+  db.close()
+
+  let _ = host_native::acquire_shell(root + "/shell")
+  let mut now_ms = 1000.0
+  let exp = match builders_replica::Exporter::new(
+    builders_core::ShellClient::new(),
+    "/",
+    src + "/stillfail.db",
+    src + "/replica",
+    src,
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    fn() -> Double {
+      now_ms = now_ms + 1.0
+      now_ms
+    },
+    batch_bytes=1048576,
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open exporter: " + e)
+  }
+  // Verify Exporter::new preserves another run's active `.pass-spool-*` file (no cross-instance deletion race).
+  if station_sys::read_file_strict(peer_spool).is_err() {
+    panic("expected Exporter::new to preserve peer .pass-spool-* file")
+  }
+  // Also open a second overlapping Exporter on the same replica dir and verify full 45-row restore still succeeds.
+  let exp_overlap = match builders_replica::Exporter::new(
+    builders_core::ShellClient::new(),
+    "/",
+    src + "/stillfail.db",
+    src + "/replica",
+    src,
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    fn() -> Double { 2000.0 },
+    batch_bytes=1048576,
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open overlapping exporter: " + e)
+  }
+  exp_overlap.close()
+  if station_sys::read_file_strict(peer_spool).is_err() {
+    panic("expected overlapping Exporter::new to preserve peer .pass-spool-* file")
+  }
+  let places = match js_json::parse("{\"home\":\"ws-zh\",\"workspaces\":[{\"workspace\":\"ws-zh\",\"name\":\"zh\"}]}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  exp.set_places(places)
+  let empty_told = js_json::JValue::Obj([])
+  let mut res = match exp.pass(empty_told) {
+    Ok(v) => v
+    Err(e) => panic("export pass: " + e)
+  }
+  while match res.get("more") { Some(js_json::JValue::Bool(true)) => true; _ => false } {
+    res = match exp.pass(empty_told) {
+      Ok(v) => v
+      Err(e) => panic("export pass more: " + e)
+    }
+  }
+  exp.close()
+
+  // Restore and verify every single Chinese UTF-8 message byte-for-byte!
+  let dst_db = match sql_db::Db::create(dst + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  match station_store::init_schema(dst_db) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  dst_db.close()
+  let heads = match res.get("heads") { Some(h) => h; None => panic("missing heads") }
+  let ws_head = match heads.get("ws-zh") { Some(h) => h; None => panic("missing ws-zh head") }
+  let gen = match ws_head.get("gen") { Some(js_json::JValue::Str(u)) => js_json::text(u); _ => panic("missing gen") }
+  let gen_dir = src + "/replica/own/ws-zh/" + gen
+  let copy_gen = dst + "/restore/copy/" + gen
+  let copy_log = copy_gen + "/log"
+  if !station_sys::mkdir_p(copy_log) || !station_sys::mkdir_p(dst + "/restore/copy/files") {
+    panic("mkdir restore")
+  }
+  let head_bytes = match station_sys::read_file_strict(gen_dir + "/head.json") { Ok(b) => b; Err(_) => panic("read head") }
+  if !station_sys::write_file_atomic(copy_gen + "/head.json", head_bytes) {
+    panic("write head")
+  }
+  match ws_head.get("batches") {
+    Some(js_json::JValue::Arr(bs)) => {
+      for b in bs {
+        let nm = match b { js_json::JValue::Str(u) => js_json::text(u); _ => panic("bad batch name") }
+        let bytes = match station_sys::read_file_strict(gen_dir + "/log/" + nm) { Ok(v) => v; Err(_) => panic("read batch") }
+        if !station_sys::write_file_atomic(copy_log + "/" + nm, bytes) {
+          panic("write batch")
+        }
+      }
+    }
+    _ => panic("missing batches")
+  }
+  let ready = "{\"origin\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"workspace\":\"ws-zh\",\"gen\":\"" + gen + "\",\"home\":true}"
+  if !station_sys::write_file_atomic(dst + "/restore/ready.json", ready.to_bytes()) {
+    panic("write ready")
+  }
+  match builders_replica::take_back(builders_core::ShellClient::new(), "/", dst, dst + "/stillfail.db", 2000.0) {
+    Ok(Some(_)) => ()
+    Ok(None) => panic("take_back None")
+    Err(e) => panic("take_back: " + e)
+  }
+  let vdb = match sql_db::Db::attach(dst + "/stillfail.db", wait_ms=2000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let rows = match vdb.all("SELECT n, text FROM entries ORDER BY n", []) { Ok(r) => r; Err(e) => panic(e.message) }
+  vdb.close()
+  if rows.length() != expected_texts.length() {
+    panic("expected " + expected_texts.length().to_string() + " rows, got " + rows.length().to_string())
+  }
+  for i in 0..<expected_texts.length() {
+    let got_text = match sql_db::row_val(rows[i], "text") { Str(s) => s; _ => "" }
+    if got_text != expected_texts[i] {
+      panic("UTF-8 mismatch at row " + i.to_string())
+    }
+  }
+  host_native::release_shell()
+  let _ = remove_tree_under_root("/tmp", root)
+}
+
+test "replica export OutSpool fails closed when replica directory is read-only (spool open error)" {
+  let root = rss_tmp_dir("ro")
+  let src = root + "/src"
+  if !station_sys::mkdir_p(src + "/replica") || !station_sys::mkdir_p(root + "/shell") {
+    panic("mkdir_p failed")
+  }
+  let db = match sql_db::Db::create(src + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  if db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:ro','chat','thread','claude','cc','/w','t-ro',1,1,NULL)",
+    [],
+  ).is_err() {
+    panic("insert session")
+  }
+  if db.run("INSERT INTO threads(surface,channel,thread_ts,title,created_at) VALUES('ember','C','ro-1','RO',1)", []).is_err() {
+    panic("insert thread")
+  }
+  let tid = match db.first("SELECT last_insert_rowid() AS id", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  if db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'chat:ro','chat',1)", [sql_db::int64_to_json(tid)]).is_err() {
+    panic("join thread")
+  }
+  let pad_sb = StringBuilder::new()
+  for _ in 0..<1000 {
+    pad_sb.write_string("abcdefgh")
+  }
+  let pad8000 = pad_sb.to_string()
+  let seed_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<46 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,?2,'message','person','lin@example.com',?3,1)",
+        [sql_db::int64_to_json(tid), sql_db::int64_to_json(n.to_int64()), base_codec::json_str(pad8000)],
+      )?
+    }
+    Ok(())
+  })
+  if seed_res.is_err() {
+    panic("seed failed")
+  }
+  db.close()
+
+  let _ = host_native::acquire_shell(root + "/shell")
+  let mut now_ms = 1000.0
+  let exp = match builders_replica::Exporter::new(
+    builders_core::ShellClient::new(),
+    "/",
+    src + "/stillfail.db",
+    src + "/replica",
+    src,
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    fn() -> Double {
+      now_ms = now_ms + 1.0
+      now_ms
+    },
+    batch_bytes=1048576,
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open exporter: " + e)
+  }
+  let places = match js_json::parse("{\"home\":\"ws-ro\",\"workspaces\":[{\"workspace\":\"ws-ro\",\"name\":\"ro\"}]}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  exp.set_places(places)
+  // Make replica directory read-only so creating `.pass-spool-*` fails with EACCES.
+  if station_sys::chmod(src + "/replica", 365) == false {
+    // 0555 = 365
+    panic("chmod 0555 failed")
+  }
+  let pass_res = exp.pass(js_json::JValue::Obj([]))
+  // Restore write permission before cleanup/assertions.
+  let _ = station_sys::chmod(src + "/replica", 493) // 0755
+  exp.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root("/tmp", root)
+  match pass_res {
+    Ok(_) => panic("expected pass to fail-closed when spool file cannot be opened")
+    Err(msg) => {
+      if !msg.contains("pass spool") {
+        panic("expected pass spool error, got: " + msg)
+      }
+    }
+  }
+}

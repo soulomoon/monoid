@@ -6,6 +6,10 @@
 // devices' and stations' records of the same minutes.
 import { DurableObject } from "cloudflare:workers";
 import { bearerToken, digest, nowSeconds, reply } from "./auth";
+import type { ClientMetricsDelta } from "./client-metrics";
+import { initClientMetrics, nextClientMetricsRefresh, pruneClientMetrics, putClientMetrics, readClientMetrics } from "./client-metrics-store";
+import { slotOf, type ClientMetricsView } from "./client-metrics-view";
+import type { AdminList } from "./types";
 import type { Directory, DirectoryLoad } from "./directory";
 import type { Env } from "./env";
 import type { HubLoad } from "./hub-load";
@@ -22,13 +26,30 @@ import type { RelayHealthSnapshot } from "./relay-registry";
 
 /** How long samples are kept: the week the console shows, and a day more. */
 const KEEP = 8 * 86_400;
+const CLIENT_REFRESH = 60;
 
 /** Every relay's samples, in one object ("primary"). */
 export class RelayLoad extends DurableObject<Env> {
+  #officialRelays: Set<string> | null = null;
+  #hasObservedRelays = false;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS samples (relay TEXT NOT NULL, at INTEGER NOT NULL, load TEXT NOT NULL, PRIMARY KEY (relay, at))");
     initHubLoad(ctx.storage.sql);
+    initClientMetrics(ctx.storage.sql);
+    const { sql } = ctx.storage;
+    const hadSchedule = sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'alarm_due'").toArray().length > 0;
+    if (!hadSchedule) {
+      // An alarm already persisted by an older Worker belongs to Hub load.
+      void ctx.blockConcurrencyWhile(async () => {
+        const pending = await ctx.storage.getAlarm();
+        ctx.storage.transactionSync(() => {
+          sql.exec("CREATE TABLE IF NOT EXISTS alarm_due (kind TEXT PRIMARY KEY, due INTEGER NOT NULL)");
+          if (pending !== null) this.#keepDue("hub/load", Math.ceil(pending / 1000));
+        });
+      });
+    }
     // What the latest probes from China's carriers and Hong Kong found of each relay (probes.ts, index.ts probeAndSay).
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS probes (relay TEXT PRIMARY KEY, at INTEGER NOT NULL, lines TEXT NOT NULL)");
   }
@@ -38,35 +59,103 @@ export class RelayLoad extends DurableObject<Env> {
     const { sql } = this.ctx.storage;
     const accepted = this.ctx.storage.transactionSync(() => {
       pruneHubLoad(sql, now);
-      return putHubLoad(sql, load, now);
+      if (!putHubLoad(sql, load, now)) return false;
+      // Reports arriving in the same minute share a refresh.
+      this.#keepDue("hub/load", hubSlot(now) + HUB_SLOT);
+      return true;
     });
-    // Reports arriving in the same minute share a refresh. Midnight is also a minute boundary.
-    if (accepted) await this.#scheduleHubAlarm(hubSlot(now) + HUB_SLOT);
+    if (accepted) await this.#scheduleAlarm();
   }
 
   hubView(): HubLoadView {
     return readHubLoad(this.ctx.storage.sql, nowSeconds());
   }
 
+  async recordClientMetrics(delta: ClientMetricsDelta): Promise<void> {
+    const now = nowSeconds();
+    const { sql } = this.ctx.storage;
+    this.ctx.storage.transactionSync(() => {
+      putClientMetrics(sql, delta, now, this.#officialRelayHosts(sql));
+      this.#keepDue("client-metrics", slotOf(now, CLIENT_REFRESH) + CLIENT_REFRESH);
+    });
+    await this.#scheduleAlarm();
+  }
+
+  /** Known official relay hostnames cached in DO memory (populated once from samples/probes, updated on record). */
+  #noteOfficialRelay(url: string): void {
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      if (!host) return;
+      if (this.#officialRelays) {
+        this.#officialRelays.add(host);
+        this.#hasObservedRelays = true;
+      }
+    } catch { /* ignore */ }
+  }
+
+  #officialRelayHosts(sql: SqlStorage): Set<string> | undefined {
+    if (this.#officialRelays === null) {
+      const hosts = new Set<string>();
+      const add = (url: string) => {
+        try { const h = new URL(url).hostname.toLowerCase(); if (h) hosts.add(h); } catch { /* ignore */ }
+      };
+      add(ownRelay(this.env));
+      const rows = sql.exec<{ relay: string }>("SELECT DISTINCT relay FROM samples UNION SELECT relay FROM probes").toArray();
+      for (const { relay } of rows) add(relay);
+      this.#officialRelays = hosts;
+      this.#hasObservedRelays = rows.length > 0;
+    }
+    return this.#hasObservedRelays ? this.#officialRelays : undefined;
+  }
+
+  clientMetricsView(): ClientMetricsView {
+    const { sql } = this.ctx.storage;
+    return readClientMetrics(sql, nowSeconds(), this.#officialRelayHosts(sql));
+  }
+
   async alarm(): Promise<void> {
     const now = nowSeconds();
     const { sql } = this.ctx.storage;
-    pruneHubLoad(sql, now);
-    const next = nextHubRefresh(sql, now);
-    if (Number.isFinite(next)) await this.#scheduleHubAlarm(next);
-    await this.env.DIRECTORY.getByName("primary").tellAdmins({ type: "admin", lists: ["hub/load"] });
+    const lists = this.ctx.storage.transactionSync(() => {
+      const due = sql.exec<{ kind: "hub/load" | "client-metrics" }>("SELECT kind FROM alarm_due WHERE due <= ?", now).toArray();
+      sql.exec("DELETE FROM alarm_due WHERE due <= ?", now);
+      for (const { kind } of due) {
+        if (kind === "hub/load") {
+          pruneHubLoad(sql, now);
+          this.#keepDue(kind, nextHubRefresh(sql, now));
+        } else {
+          pruneClientMetrics(sql, now);
+          this.#keepDue(kind, nextClientMetricsRefresh(sql, now));
+        }
+      }
+      return due.map(({ kind }) => kind);
+    });
+    await this.#scheduleAlarm();
+    if (lists.length > 0) await this.env.DIRECTORY.getByName("primary").tellAdmins({ type: "admin", lists });
   }
 
-  async #scheduleHubAlarm(at: number): Promise<void> {
+  #keepDue(kind: Extract<AdminList, "hub/load" | "client-metrics">, due: number): void {
+    if (!Number.isFinite(due)) return;
+    this.ctx.storage.sql.exec(`
+      INSERT INTO alarm_due (kind, due) VALUES (?, ?)
+      ON CONFLICT (kind) DO UPDATE SET due = excluded.due WHERE excluded.due < alarm_due.due
+    `, kind, due);
+  }
+
+  async #scheduleAlarm(): Promise<void> {
     const pending = await this.ctx.storage.getAlarm();
-    if (pending === null || at * 1000 < pending) await this.ctx.storage.setAlarm(at * 1000);
+    const { due } = this.ctx.storage.sql.exec<{ due: number | null }>("SELECT MIN(due) AS due FROM alarm_due").one();
+    if (due !== null && due * 1000 !== pending) await this.ctx.storage.setAlarm(due * 1000);
   }
 
   /** What the probes found now, by relay: each relay's latest kept, those older than KEEP gone. */
   recordProbes(found: Record<string, ProbeLine[]>): void {
     const now = nowSeconds();
     for (const [relay, lines] of Object.entries(found)) {
-      if (lines.length > 0) this.ctx.storage.sql.exec("INSERT OR REPLACE INTO probes (relay, at, lines) VALUES (?, ?, ?)", relay, now, JSON.stringify(lines));
+      if (lines.length > 0) {
+        this.#noteOfficialRelay(relay);
+        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO probes (relay, at, lines) VALUES (?, ?, ?)", relay, now, JSON.stringify(lines));
+      }
     }
     this.ctx.storage.sql.exec("DELETE FROM probes WHERE at < ?", now - KEEP);
   }
@@ -74,6 +163,7 @@ export class RelayLoad extends DurableObject<Env> {
   /** A relay's counters now; what it did since its sample before (relay-load-view.ts `relayMinute`). */
   record(relay: string, load: Load): RelayMinute | null {
     const now = nowSeconds();
+    this.#noteOfficialRelay(relay);
     const before = this.ctx.storage.sql.exec<{ at: number; load: string }>("SELECT at, load FROM samples WHERE relay = ? ORDER BY at DESC LIMIT 1", relay).toArray()[0];
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO samples (relay, at, load) VALUES (?, ?, ?)", relay, now, JSON.stringify(load));
     this.ctx.storage.sql.exec("DELETE FROM samples WHERE relay = ? AND at < ?", relay, now - KEEP);

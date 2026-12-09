@@ -1,15 +1,32 @@
-// Monoid Hub configuration, dynamic ML-DSA-87 signing key lifecycle, and per-workspace allowlist,
-// all managed in Directory SQLite (zero Cloudflare Workers env vars).
+// Monoid Hub configuration, dynamic ML-DSA-87 signing key lifecycle, per-workspace allowlist,
+// and zero-secret ML-DSA-87 Hub identity verification — all managed in Directory SQLite.
 import { ulid } from "ulid";
-import { nowSeconds, randomSecret } from "../auth";
+import { clock, nowSeconds } from "../auth";
 import { generateHubSigningSeed, hubPublicKeyFromSeed, normalizeHubUrl } from "../grants";
-import { hubReportTokenHash, hubReportUrl } from "../hub-load";
-import type { AdminHubConfig, AdminHubMode, AdminHubReportToken, HubPublicKeyEntry } from "../types";
+import {
+  fetchHubIdentityKeys,
+  hubIdentityOrigin,
+  normalizeCloudOrigin,
+  parseHubServiceJwt,
+  verifyHubServiceJwtSignature,
+} from "../hub-identity";
+import type { AdminHubConfig, AdminHubMode, HubPublicKeyEntry } from "../types";
 import type { DirectoryDb, DirectoryHost } from "./db";
 import { LIST, fail } from "./types";
 
 /** Previous ML-DSA-87 public key stays published for 24 h after rotation (2× the 12 h Hub JWT TTL). */
 export const HUB_KEY_ROTATION_GRACE_SEC = 24 * 60 * 60;
+
+const HUB_IDENTITY_TTL_MS = 5 * 60 * 1000;
+const HUB_IDENTITY_REFRESH_COOLDOWN_MS = 10 * 1000;
+const HUB_WAKE_JTI_SKEW_SEC = 30;
+
+type HubKeyLookup =
+  | { status: "ok"; publicKey: string }
+  | { status: "unknown" }
+  | { status: "unavailable" };
+
+export type HubServiceVerifyResult = "ok" | "unauthorized" | "unavailable";
 
 const MODES: readonly AdminHubMode[] = ["off", "allowlist", "all"];
 
@@ -23,8 +40,6 @@ type HubRow = {
   prev_expires_at: number | null;
   updated_at: number;
   updated_by: string;
-  report_token_prefix: string | null;
-  report_token_at: number | null;
 };
 
 export interface HubTokenMaterial {
@@ -40,6 +55,11 @@ export class DirectoryHub {
   #db: DirectoryDb;
   #host: DirectoryHost;
   #pubCache: { keyId: string; publicKey: string } | null = null;
+  #identityGen = 0;
+  #identityCache: { origin: string; gen: number; fetchedAtMs: number; keys: Map<string, string> } | null = null;
+  #identityInFlight: { origin: string; gen: number; promise: Promise<Map<string, string> | null> } | null = null;
+  #identityLastAttemptMs = 0;
+  #identityLastRefreshFailed = false;
 
   constructor(db: DirectoryDb, host: DirectoryHost) {
     this.#db = db;
@@ -56,7 +76,7 @@ export class DirectoryHub {
   /** Reads the singleton `hub_config` row, lazily generating a fresh 32-byte ML-DSA-87 seed on first access. */
   #row(): HubRow {
     const existing = this.#db.one(
-      "SELECT url, mode, signing_seed, key_id, prev_public_key, prev_key_id, prev_expires_at, updated_at, updated_by, report_token_prefix, report_token_at FROM hub_config WHERE id = 1",
+      "SELECT url, mode, signing_seed, key_id, prev_public_key, prev_key_id, prev_expires_at, updated_at, updated_by FROM hub_config WHERE id = 1",
     );
     if (existing) {
       return {
@@ -69,8 +89,6 @@ export class DirectoryHub {
         prev_expires_at: (existing.prev_expires_at as number | null) ?? null,
         updated_at: existing.updated_at as number,
         updated_by: existing.updated_by as string,
-        report_token_prefix: existing.report_token_prefix as string | null,
-        report_token_at: existing.report_token_at as number | null,
       };
     }
     const seed = generateHubSigningSeed();
@@ -94,6 +112,19 @@ export class DirectoryHub {
     const mode = MODES.includes(existing.mode as AdminHubMode) ? (existing.mode as AdminHubMode) : "allowlist";
     if (!url || mode === "off") return null;
     return { url, mode };
+  }
+
+  #configuredUrl(): string {
+    const existing = this.#db.one("SELECT url FROM hub_config WHERE id = 1");
+    return existing && typeof existing.url === "string" ? existing.url : "";
+  }
+
+  #invalidateIdentityCache(): void {
+    this.#identityGen += 1;
+    this.#identityCache = null;
+    this.#identityInFlight = null;
+    this.#identityLastAttemptMs = 0;
+    this.#identityLastRefreshFailed = false;
   }
 
   /** Whether a workspace with `hubEnabled` (0/1/null) gets a Hub URL under the current rollout policy. */
@@ -143,16 +174,12 @@ export class DirectoryHub {
       mode: row.mode,
       key_id: row.key_id,
       public_key: this.#publicKeyFor(row),
-      keys_url: `${publicOrigin.replace(/\/+$/, "")}/.well-known/monoid-hub-keys`,
+      cloud_url: normalizeCloudOrigin(publicOrigin),
       prev_key_id: prevLive ? row.prev_key_id : null,
       prev_expires_at: prevLive ? row.prev_expires_at : null,
       enabled_workspaces: enabledCount,
       updated_at: row.updated_at,
       updated_by: row.updated_by,
-      report_url: hubReportUrl(publicOrigin),
-      report_token_configured: row.report_token_prefix !== null,
-      report_token_prefix: row.report_token_prefix,
-      report_token_at: row.report_token_at,
     };
   }
 
@@ -165,6 +192,7 @@ export class DirectoryHub {
         nextUrl = "";
       } else {
         nextUrl = normalizeHubUrl(input.url, allowInsecure) ?? fail(400, "invalid_hub_url");
+        if (!hubIdentityOrigin(nextUrl, allowInsecure)) fail(400, "invalid_hub_url");
       }
     }
     let nextMode = row.mode;
@@ -172,9 +200,16 @@ export class DirectoryHub {
       if (typeof input.mode !== "string" || !MODES.includes(input.mode as AdminHubMode)) fail(400, "invalid_hub_mode");
       nextMode = input.mode as AdminHubMode;
     }
-    const changed = nextUrl !== row.url || nextMode !== row.mode;
+    if (nextUrl && nextMode !== "off" && !hubIdentityOrigin(nextUrl, allowInsecure)) {
+      fail(400, "invalid_hub_url");
+    }
+    const urlChanged = nextUrl !== row.url;
+    const changed = urlChanged || nextMode !== row.mode;
     const now = nowSeconds();
     this.#db.run("UPDATE hub_config SET url = ?, mode = ?, updated_at = ?, updated_by = ? WHERE id = 1", nextUrl, nextMode, now, by);
+    if (urlChanged) {
+      this.#invalidateIdentityCache();
+    }
     if (changed) {
       // Push updated Hub state to every affected workspace's stations and members (zero polling).
       const affectedWorkspaces = this.#db
@@ -197,13 +232,17 @@ export class DirectoryHub {
     return this.adminConfig(publicOrigin);
   }
 
-  /** Rotates the dynamically generated ML-DSA-87 signing seed, keeping the previous public key live for 24 h grace. */
-  rotateKey(by: string, publicOrigin: string): AdminHubConfig {
+  /** Rotates the dynamically generated ML-DSA-87 signing seed, keeping the previous public key live for 24 h grace.
+   * Refuses 409 `rotation_in_progress` if a previous key is still within its grace window unless `force` is true. */
+  rotateKey(by: string, publicOrigin: string, force = false): AdminHubConfig {
     const row = this.#row();
+    const now = nowSeconds();
+    if (!force && row.prev_public_key && row.prev_expires_at !== null && row.prev_expires_at > now) {
+      fail(409, "rotation_in_progress");
+    }
     const prevPub = this.#publicKeyFor(row);
     const nextSeed = generateHubSigningSeed();
     const nextKeyId = `hub-${ulid()}`;
-    const now = nowSeconds();
     const prevExpiresAt = now + HUB_KEY_ROTATION_GRACE_SEC;
     this.#db.run(
       `UPDATE hub_config
@@ -222,22 +261,127 @@ export class DirectoryHub {
     return this.adminConfig(publicOrigin);
   }
 
-  async rotateReportToken(publicOrigin: string): Promise<AdminHubReportToken> {
-    const report_token = `mhrep_${randomSecret()}`;
-    const hash = await hubReportTokenHash(report_token);
-    const report_token_prefix = report_token.slice(0, 14);
-    const report_token_at = nowSeconds();
-    this.#row();
-    this.#db.run("UPDATE hub_config SET report_token_hash = ?, report_token_prefix = ?, report_token_at = ? WHERE id = 1", hash, report_token_prefix, report_token_at);
-    this.#host.adminChanged("hub");
-    return { report_token, report_token_prefix, report_token_at, report_url: hubReportUrl(publicOrigin) };
+  async #hubPublicKey(origin: string, gen: number, kid: string): Promise<HubKeyLookup> {
+    const nowMs = clock.now();
+    const cached =
+      this.#identityCache && this.#identityCache.origin === origin && this.#identityCache.gen === gen
+        ? this.#identityCache
+        : null;
+    const fresh = cached && nowMs - cached.fetchedAtMs < HUB_IDENTITY_TTL_MS ? cached : null;
+    if (fresh) {
+      const hit = fresh.keys.get(kid);
+      if (hit) return { status: "ok", publicKey: hit };
+    }
+    const canRefresh =
+      this.#identityLastAttemptMs === 0 || nowMs - this.#identityLastAttemptMs >= HUB_IDENTITY_REFRESH_COOLDOWN_MS;
+    if (!canRefresh && !this.#identityInFlight) {
+      return !fresh || this.#identityLastRefreshFailed ? { status: "unavailable" } : { status: "unknown" };
+    }
+    let inflight = this.#identityInFlight;
+    if (!inflight || inflight.origin !== origin || inflight.gen !== gen) {
+      this.#identityLastAttemptMs = nowMs;
+      const promise = fetchHubIdentityKeys(origin).then((keys) => {
+        if (this.#identityInFlight?.promise === promise) {
+          this.#identityInFlight = null;
+        }
+        if (this.#identityGen === gen) {
+          if (keys) {
+            this.#identityCache = { origin, gen, fetchedAtMs: clock.now(), keys };
+            this.#identityLastRefreshFailed = false;
+          } else {
+            this.#identityLastRefreshFailed = true;
+          }
+        }
+        return keys;
+      });
+      inflight = { origin, gen, promise };
+      this.#identityInFlight = inflight;
+    }
+    const refreshed = await inflight.promise;
+    if (this.#identityGen !== gen) return { status: "unknown" };
+    if (refreshed) {
+      const hit = refreshed.get(kid);
+      return hit ? { status: "ok", publicKey: hit } : { status: "unknown" };
+    }
+    // Never serve cached keys past HUB_IDENTITY_TTL_MS when discovery fails.
+    const stillFresh =
+      this.#identityCache &&
+      this.#identityCache.origin === origin &&
+      this.#identityCache.gen === gen &&
+      clock.now() - this.#identityCache.fetchedAtMs < HUB_IDENTITY_TTL_MS
+        ? this.#identityCache
+        : null;
+    const fallback = stillFresh?.keys.get(kid);
+    return fallback ? { status: "ok", publicKey: fallback } : { status: "unavailable" };
   }
 
-  verifyHubReportToken(hashHex: string): boolean {
-    const stored = this.#db.one("SELECT report_token_hash FROM hub_config WHERE id = 1")?.report_token_hash;
-    if (typeof stored !== "string" || !/^[0-9a-f]{64}$/.test(hashHex) || stored.length !== 64) return false;
-    const encoder = new TextEncoder();
-    return crypto.subtle.timingSafeEqual(encoder.encode(stored), encoder.encode(hashHex));
+  async #verifyServiceJwt(
+    jwt: string,
+    publicOrigin: string,
+    method: string,
+    path: string,
+    bodySha256B64: string,
+    allowInsecure: boolean,
+  ): Promise<
+    | { status: "ok"; jti: string; exp: number; gen: number }
+    | { status: "unauthorized" }
+    | { status: "unavailable" }
+  > {
+    const hubUrl = this.#configuredUrl();
+    if (!hubUrl) return { status: "unauthorized" };
+    const identityOrigin = hubIdentityOrigin(hubUrl, allowInsecure);
+    if (!identityOrigin) return { status: "unauthorized" };
+    const gen = this.#identityGen;
+    const expectedAud = normalizeCloudOrigin(publicOrigin);
+    const parsed = parseHubServiceJwt(jwt, expectedAud, method, path, bodySha256B64, nowSeconds());
+    if (!parsed) return { status: "unauthorized" };
+    const lookup = await this.#hubPublicKey(identityOrigin, gen, parsed.kid);
+    if (lookup.status === "unavailable") return { status: "unavailable" };
+    if (lookup.status !== "ok" || this.#identityGen !== gen) return { status: "unauthorized" };
+    // Re-check expiry after async key discovery so a slow fetch cannot push an expired token past the window.
+    if (parsed.exp + HUB_WAKE_JTI_SKEW_SEC <= nowSeconds()) return { status: "unauthorized" };
+    if (!verifyHubServiceJwtSignature(parsed, lookup.publicKey)) return { status: "unauthorized" };
+    return { status: "ok", jti: parsed.jti, exp: parsed.exp, gen };
+  }
+
+  async verifyHubLoad(jwt: string, bodySha256B64: string, publicOrigin: string, allowInsecure: boolean): Promise<HubServiceVerifyResult> {
+    const verified = await this.#verifyServiceJwt(jwt, publicOrigin, "POST", "/v1/hub/load", bodySha256B64, allowInsecure);
+    return verified.status;
+  }
+
+  async wakeTarget(
+    jwt: string,
+    bodySha256B64: string,
+    workspace: string,
+    station: string,
+    publicOrigin: string,
+    allowInsecure: boolean,
+  ) {
+    const verified = await this.#verifyServiceJwt(jwt, publicOrigin, "POST", "/v1/hub/wake", bodySha256B64, allowInsecure);
+    if (verified.status === "unavailable") return { error: "identity_unavailable" } as const;
+    if (verified.status !== "ok") return { error: "unauthorized" } as const;
+    // Atomic replay protection & authorization check inside Directory SQLite after signature verification.
+    const now = nowSeconds();
+    if (verified.exp + HUB_WAKE_JTI_SKEW_SEC <= now) return { error: "unauthorized" } as const;
+    this.#db.run("DELETE FROM hub_wake_jtis WHERE expires_at <= ?", now);
+    const inserted = this.#db.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO hub_wake_jtis (jti, expires_at) VALUES (?, ?)",
+      verified.jti,
+      verified.exp + HUB_WAKE_JTI_SKEW_SEC,
+    );
+    if (inserted.rowsWritten === 0) return { error: "unauthorized" } as const;
+    if (this.#identityGen !== verified.gen) return { error: "unauthorized" } as const;
+
+    const member = this.#db.one(
+      `SELECT w.hub_enabled FROM station_members m JOIN workspaces w ON w.id = m.workspace
+       WHERE m.workspace = ? AND m.station = ? AND m.rig IS NULL`,
+      workspace,
+      station,
+    );
+    if (!member || !this.urlForWorkspace(member.hub_enabled)) return { error: "station_not_member" } as const;
+    const binding = this.#db.one("SELECT l4es_url, l4es_org_id, wake_token FROM workspace_l4es WHERE workspace = ?", workspace);
+    if (!binding) return { error: "l4es_not_bound" } as const;
+    return { url: binding.l4es_url as string, org_id: binding.l4es_org_id as number, wake_token: binding.wake_token as string };
   }
 
   /** Toggles a workspace on or off the Hub allowlist from the Admin Console, immediately pushing to stations & members. */

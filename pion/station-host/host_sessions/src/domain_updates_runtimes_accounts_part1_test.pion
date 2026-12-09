@@ -1,0 +1,226 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+// Domain 7 parity tests (part 1):
+// - `station/test/feedback-notice.test.ts`
+// - `station/test/feedback-notice-bounded.test.ts` (40 vs 400 old-turn observer invariance)
+// - `station/test/runtime-sessions-page-bounded.test.ts` (production `station_store::runtime_sessions_page`)
+// - `station/test/agy-machine.test.ts` (delete-then-reimport + WAL snapshot + error wording)
+
+test "domain7 feedback-notice: NoticeReportJob::build_report formats body/context/logs, scrubs home, deduplicates key, and caps log tail" {
+  let dir = station_sys::tmpdir() + "/sf-dom7-fbnotice-" + station_sys::random_hex(6).unwrap_or("test")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir dir")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  let t0 : Int64 = 1792411200000L // 2026-10-19T12:00:00Z
+  let seed_res = db.tx_err(fn(_t : sql_db::Db) -> Result[Int64, String] {
+    match db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,runtime_session_id,workspace,token,created_at,last_active_at,created_by) VALUES('chat:c-aaa111','chat','chat','codex','pro','gpt-6','019a-codex-thread','/w','t1',1,1,'ada@x.com'),('other','chat','chat','claude','cc',NULL,NULL,'/o','t2',1,1,'ada@x.com')",
+      [],
+    ) { Ok(_) => (); Err(e) => return Err(e.message) }
+    match db.run("INSERT INTO runtime_sessions(session_key,id,profile,runtime,at) VALUES('chat:c-aaa111','019a-codex-thread','pro','codex',1)", []) {
+      Ok(_) => (); Err(e) => return Err(e.message)
+    }
+    let tid = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at,created_by) VALUES('chat','CHAT','1.1',1,'ada@x.com') RETURNING id", []) {
+      Ok(Some(r)) => aaa_int_col(r, "id")
+      Ok(None) => return Err("no tid")
+      Err(e) => return Err(e.message)
+    }
+    match db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'chat:c-aaa111','chat',1)", [sql_db::int64_to_json(tid)]) {
+      Ok(_) => (); Err(e) => return Err(e.message)
+    }
+    match db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail) VALUES('t1','chat:c-aaa111','message',?1,?2,'failed','other: workspace routing discovery timed out')",
+      [sql_db::int64_to_json(t0 - 1500L), sql_db::int64_to_json(t0 - 500L)],
+    ) { Ok(_) => (); Err(e) => return Err(e.message) }
+    match db.run(
+      "INSERT INTO entries(thread,n,kind,author_kind,author,at,text) VALUES(?1,1,'message','person','ada@x.com',?2,'fix it'),(?1,2,'message','station','station',?3,'⚠️ 本轮出错：workspace routing discovery timed out\nmore'),(?1,3,'message','station','station',?4,'已停止当前任务')",
+      [sql_db::int64_to_json(tid), sql_db::int64_to_json(t0 - 2000L), sql_db::int64_to_json(t0), sql_db::int64_to_json(t0 + 100L)],
+    ) { Ok(_) => (); Err(e) => return Err(e.message) }
+    Ok(tid)
+  }, fn(e : sql_db::SqlError) -> String { e.message })
+  let tid = match seed_res { Ok(id) => id; Err(e) => panic(e) }
+  db.close()
+
+  // Write station log matching feedback-notice.test.ts: 1h-old line, 3 matching lines, other session, mesh line.
+  let log_lines_arr : Array[String] = [
+    "2026-10-19T11:00:00.000Z  WARN agents::codex: codex turn error thread=019a-codex-thread error=old",
+    "2026-10-19T11:59:59.000Z  INFO session: turn started session=chat:c-aaa111",
+    "2026-10-19T11:59:59.100Z  WARN agents::codex: codex turn error thread=019a-codex-thread error={\"message\":\"workspace routing discovery timed out\"} cwd=/Users/ada/work",
+    "2026-10-19T11:59:59.200Z  WARN agents::codex: a codex app-server not replaced profile=pro error=busy",
+    "2026-10-19T11:59:59.300Z  INFO session: turn started session=other",
+    "2026-10-19T11:59:59.400Z  INFO mesh: not held",
+  ]
+  debug_assert(station_sys::write_file_atomic(dir + "/stillfail.log", (log_lines_arr.join("\n") + "\n").to_bytes()), "write log")
+
+  let viewer = host_mesh::Viewer::{
+    sub: "u", name: "Ada", email: "ada@x.com", role: "member", workspace: "w", home: true, device: "d", lock_base: None, lock_proof: None,
+  }
+  let ask = host_mesh::MemberAsk::new(viewer, "POST", "/threads/" + tid.to_string() + "/report", "{}", "{\"n\":2}", 1L, host_mesh::PlaneInbox::new())
+  let job = NoticeReportJob::{
+    stop: host_runtime::CancelToken::new(),
+    data: dir,
+    thread_id: tid,
+    channel: "CHAT",
+    thread_ts: "1.1",
+    entry_n: 2L,
+    entry_at: t0,
+    entry_at_num: t0.to_double(),
+    entry_text: "⚠️ 本轮出错：workspace routing discovery timed out\nmore",
+    viewer: viewer,
+    lang: host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() },
+    updates: None,
+    ask: ask,
+  }
+  let cloud = match base_codec::json_parse("{\"origin\":\"https://app\",\"workspace\":\"w\",\"station\":\"s1\"}") { Ok(j) => j; Err(e) => panic(e) }
+  let sw_fields : Array[(String, base_codec::Json)] = [("station", base_codec::json_str("0.1.3600")), ("codex", base_codec::json_str("0.160.0"))]
+  let sw_parts : Array[String] = ["station 0.1.3600", "codex 0.160.0"]
+  let env_names : Array[String] = ["HTTPS_PROXY", "HTTP_PROXY"]
+
+  let r1 = match job.build_report("0.1.3600", sw_fields, sw_parts, env_names, cloud) {
+    Ok(j) => j
+    Err(e) => panic("build_report 1: " + e)
+  }
+  debug_assert(field(r1, "title") == "other: workspace routing discovery timed out", "title: " + field(r1, "title"))
+  debug_assert(field(r1, "area") == "station", "area")
+  debug_assert(field(r1, "reporter") == "Ada (ada@x.com), from the chat", "reporter: " + field(r1, "reporter"))
+  let body = field(r1, "body")
+  debug_assert(body.contains("> 本轮出错：workspace routing discovery timed out\n> more"), "body notice quote")
+  debug_assert(body.contains("**Failure**: other: workspace routing discovery timed out"), "body failure")
+  debug_assert(body.contains("**Agent**: codex, profile pro, model gpt-6"), "body agent")
+  debug_assert(body.contains("station 0.1.3600, codex 0.160.0"), "body versions")
+  debug_assert(body.contains("names only): HTTPS_PROXY, HTTP_PROXY"), "body env names")
+
+  let ctx = prop(r1, "context")
+  debug_assert(field(ctx, "session") == "chat:c-aaa111", "ctx session")
+  debug_assert(field(ctx, "connect") == "chat", "ctx connect")
+  debug_assert(field(ctx, "runtime") == "codex", "ctx runtime")
+  debug_assert(field(ctx, "profile") == "pro", "ctx profile")
+  debug_assert(field(ctx, "model") == "gpt-6", "ctx model")
+  debug_assert(field(ctx, "thread") == "CHAT/1.1", "ctx thread")
+
+  let logs = field(r1, "logs")
+  let kept = logs.split("\n")
+  debug_assert(kept.length() == 3, "expected 3 log lines, got " + kept.length().to_string() + ": " + logs)
+  debug_assert(kept[0].ends_with("turn started session=chat:c-aaa111"), "line 0: " + kept[0])
+  debug_assert(kept[1].contains("discovery timed out") && kept[1].ends_with("cwd=~/work"), "line 1 scrubbed: " + kept[1])
+  debug_assert(kept[2].contains("app-server not replaced profile=pro"), "line 2: " + kept[2])
+
+  // Duplicate report on the same notice produces the exact same idempotency key.
+  let r2 = match job.build_report("0.1.3600", sw_fields, sw_parts, env_names, cloud) {
+    Ok(j) => j
+    Err(e) => panic("build_report 2: " + e)
+  }
+  debug_assert(field(r2, "key") == field(r1, "key") && field(r1, "key").length() == 32, "same notice keeps same 32-hex key")
+
+  // 300-line and 48KiB cap in report_log_tail
+  let pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  let many : Array[String] = []
+  for i in 0..<1000 {
+    let ms = i % 1000
+    let ms_s = if ms < 10 { "00" + ms.to_string() } else if ms < 100 { "0" + ms.to_string() } else { ms.to_string() }
+    many.push("2026-10-19T12:00:00." + ms_s + "Z  INFO session: step " + i.to_string() + " session=k " + pad)
+  }
+  debug_assert(station_sys::write_file_atomic(dir + "/stillfail.log", (many.join("\n") + "\n").to_bytes()), "write 1000 lines")
+  let capped = report_log_tail(dir, t0, t0 + 10000L, ["session=k"], "codex", "/h")
+  let capped_lines = capped.split("\n")
+  debug_assert(capped_lines.length() <= 300, "at most 300 lines")
+  debug_assert(capped.to_bytes().length() <= 49152, "at most 48KiB")
+  debug_assert(capped_lines[capped_lines.length() - 1].contains("step 999 "), "keeps newest line")
+
+  lrm_rm_dir(dir)
+}
+
+test "domain7 feedback-notice-bounded: 40 vs 400 old turns execute identical bounded index steps" {
+  let steps_seen : Array[Int] = []
+  for history in [40, 400] {
+    let dir = station_sys::tmpdir() + "/sf-dom7-fbnd-" + history.to_string() + "-" + station_sys::random_hex(4).unwrap_or("t")
+    debug_assert(station_sys::mkdir_p(dir), "mkdir")
+    let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    let tid = match db.tx_err(fn(_t : sql_db::Db) -> Result[Int64, String] {
+      match db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('mine','ember','mine','codex','p','/w','t1',1,1)", []) { Ok(_) => (); Err(e) => return Err(e.message) }
+      let id = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('ember','CHAT','1',1) RETURNING id", []) {
+        Ok(Some(r)) => aaa_int_col(r, "id")
+        _ => return Err("no tid")
+      }
+      match db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'mine','ember',1)", [sql_db::int64_to_json(id)]) { Ok(_) => (); Err(e) => return Err(e.message) }
+      for i in 0..<history {
+        match db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail) VALUES(?1,'mine','message',?2,?2,'failed','old')", [base_codec::json_str("old-" + i.to_string()), base_codec::json_int(i)]) { Ok(_) => (); Err(e) => return Err(e.message) }
+      }
+      match db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,detail) VALUES('first','mine','message',1000000,1999000,'failed','first'),('second','mine','message',1000001,2001000,'failed','second')", []) { Ok(_) => (); Err(e) => return Err(e.message) }
+      Ok(id)
+    }, fn(e : sql_db::SqlError) -> String { e.message }) { Ok(id) => id; Err(e) => panic(e) }
+
+    let mut turn_steps = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, st : Int) -> Unit {
+      if sql.contains("INDEXED BY turns_by_end") { turn_steps += st }
+    }))
+    let found = match failed_turn_of(db, tid, 2000000.0) { Ok(Some(x)) => x; _ => panic("expected found") }
+    debug_assert(found.session_key == "mine" && found.turn_detail == "first", "equal distance keeps earlier-started")
+    steps_seen.push(turn_steps)
+    db.set_query_observer(None)
+    db.close()
+    lrm_rm_dir(dir)
+  }
+  debug_assert(steps_seen.length() == 2 && steps_seen[0] > 0 && steps_seen[1] - steps_seen[0] <= 20, "40 vs 400 old turns must stay O(log N) bounded")
+}
+
+test "domain7 agy-machine: delete-then-reimport cleans profile files and allows fresh import" {
+  let root = station_sys::tmpdir() + "/sf-dom7-agymach-" + station_sys::random_hex(6).unwrap_or("test")
+  let id = "aaaaaaaa-0000-4000-8000-000000000001"
+  let product = root + "/gemini/antigravity"
+  let source = product + "/conversations/" + id + ".db"
+  let log = product + "/brain/" + id + "/.system_generated/logs/transcript.jsonl"
+  let profile_home = root + "/profile"
+  debug_assert(station_sys::mkdir_p(product + "/conversations"), "mkdir conv")
+  debug_assert(station_sys::mkdir_p(product + "/brain/" + id + "/.system_generated/logs"), "mkdir logs")
+  debug_assert(station_sys::mkdir_p(profile_home), "mkdir profile")
+
+  let log_body = "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>old question</USER_REQUEST>\\nprivate\",\"created_at\":\"2026-10-01T00:00:00Z\"}\n" +
+  "{\"type\":\"TOOL_RESULT\",\"content\":\"private tool\"}\n" +
+  "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"old answer\",\"thinking\":\"private\"}\n"
+  debug_assert(station_sys::write_file_atomic(log, log_body.to_bytes()), "write log")
+
+  let sdb = match sql_db::Db::create(source) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(sdb.exec("PRAGMA journal_mode=WAL; CREATE TABLE trajectory_meta(cascade_id TEXT, trajectory_id TEXT); INSERT INTO trajectory_meta VALUES('" + id + "','" + id + "')").is_ok(), "seed source db")
+  sdb.close()
+
+  let stop = host_runtime::CancelToken::new()
+  // 1. First import succeeds and publishes both native.db and history.jsonl
+  let (words1, staged1) = match agy_import_files_unlocked(id, source, profile_home, stop) {
+    Ok(v) => v
+    Err(e) => panic("first import failed: " + e)
+  }
+  debug_assert(agy_cleanup_staging(staged1), "cleanup staging 1")
+  debug_assert(station_sys::stat_raw(staged1.db_final).is_some(), "db_final exists")
+  debug_assert(station_sys::stat_raw(words1).is_some(), "words1 exists")
+
+  // 2. Duplicate import into occupied profile is refused with already_in_profile
+  match agy_import_files_unlocked(id, source, profile_home, stop) {
+    Err("already_in_profile") => ()
+    other => panic("expected already_in_profile")
+  }
+
+  // 3. Deleting the imported session's profile files allows clean re-import
+  let _ = station_sys::unlink(staged1.db_final)
+  let _ = station_sys::unlink(words1)
+  debug_assert(station_sys::stat_raw(staged1.db_final).is_none(), "db_final deleted")
+  debug_assert(station_sys::stat_raw(words1).is_none(), "words1 deleted")
+
+  let (words2, staged2) = match agy_import_files_unlocked(id, source, profile_home, stop) {
+    Ok(v) => v
+    Err(e) => panic("re-import after delete failed: " + e)
+  }
+  debug_assert(agy_cleanup_staging(staged2), "cleanup staging 2")
+  debug_assert(station_sys::stat_raw(staged2.db_final).is_some() && station_sys::stat_raw(words2).is_some(), "re-imported files exist")
+
+  lrm_rm_dir(root)
+}

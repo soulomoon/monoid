@@ -1,0 +1,359 @@
+// Permanent Round-4 regression suite closing Astra R3 final 6 P2 findings (`indep_r3_test.pion`):
+// - `r4_probe 1/6`: `chatThings` active subscription retains enriched PR card fields across 30-card global LRU eviction (released on unsubscribe/drop/failure)
+// - `r4_probe 2/6`: `check_restores` positive row confirmation updates `changing` atomically in SQLite before mutating memory `restore_guard`, retaining retry on SQL failure
+// - `r4_probe 3/6`: empty `chatSearch(query="", limit=N)` paginates past hidden/led rows without crowding out eligible chats
+// - `r4_probe 4/6`: `chatSearch(messages=N)` excludes `opener.led == true` child chats before `LIMIT` while global `search` keeps them
+// - `r4_probe 5/6`: `on_chats_changed` deferred `rt.after(0)` refreshes only affected `chat` / `chatSubchats` rows without re-reading unrelated open threads
+// - `r4_probe 6/6`: `chatSearch` async `search-local` message delivery reuses computed chat hits on exact invalidation key (0 chat re-scans) and invalidates on any write/opened/lang/auth change
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+import "views"
+import "wire"
+
+test "r4_probe 1/6: chatThings title filter keeps enriched PR card across 30-card LRU eviction and releases on unsubscribe" {
+  let rt = effect::Runtime::new()
+  rt.advance(50000)
+  let pr0 = "https://github.com/acme/app/pull/100"
+  let entries : Array[(Int, String)] = [
+    (1, "{\"thread\":7,\"n\":1,\"kind\":\"message\",\"ts\":\"1.0\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"PR " + pr0 + "\",\"at\":1000}"),
+  ]
+  for i in 1..<31 {
+    let n = i + 1
+    entries.push((n, "{\"thread\":7,\"n\":" + n.to_string() + ",\"kind\":\"message\",\"ts\":\"" + n.to_string() + ".0\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"other https://github.com/acme/app/pull/" + (100 + i).to_string() + "\",\"at\":" + (1000 + i).to_string() + "}"))
+  }
+  let (core, _sim, st, station) = b6e1a_things_core(rt, entries, "r4-things-keep-31")
+  let path0 = "/link-preview?url=" + encode_uri_component(pr0)
+
+  let _ = b6e1a_ct_wire(core, "{\"id\":80,\"subscribe\":{\"topic\":\"chatThings\",\"station\":\"" + station + "\",\"thread\":7,\"q\":\"unique-first\"}}")
+  let _ = rt.run_ready()
+  for i in 0..<31 {
+    let path = "/link-preview?url=" + encode_uri_component("https://github.com/acme/app/pull/" + (100 + i).to_string())
+    b6e1a_ct_must(st.count("GET", path) == 1, "initial fetch issued once for URL " + i.to_string())
+    rt.advance(10)
+    st.answer("GET", path, 200, "{\"kind\":\"github_pull_request\",\"title\":\"" + (if i == 0 { "unique-first" } else { "rest" }) + (100 + i).to_string() + "\",\"state\":\"open\"}")
+    let _ = rt.run_ready()
+    if i == 0 {
+      b6e1a_cc_must(b6e1a_ct_last_for(core, 80, "").contains("unique-first100"), "filter found first title")
+    }
+  }
+  let mut total_gets = 0
+  for i in 0..<31 {
+    let path = "/link-preview?url=" + encode_uri_component("https://github.com/acme/app/pull/" + (100 + i).to_string())
+    total_gets += st.count("GET", path)
+  }
+  b6e1a_ct_must(st.count("GET", path0) == 1 && total_gets == 31, "31 PRs settle at 31 total requests, got total=" + total_gets.to_string())
+
+  let last = b6e1a_ct_last_for(core, 80, "")
+  b6e1a_cc_must(last.contains("unique-first100") && !last.contains("\"pulls\":[]"), "enriched card title must stay in active chatThings sub after LRU eviction: " + last)
+
+  // Unsubscribing releases the per-sub cached card and fresh sub re-reads evicted PR 100:
+  let _ = core.drain_pending_wire_events()
+  let _ = b6e1a_ct_wire(core, "{\"id\":80,\"unsubscribe\":true}")
+  let _ = b6e1a_ct_wire(core, "{\"id\":81,\"subscribe\":{\"topic\":\"chatThings\",\"station\":\"" + station + "\",\"thread\":7,\"q\":\"unique-first\"}}")
+  let _ = rt.run_ready()
+  b6e1a_ct_must(st.count("GET", path0) == 2, "fresh sub after unsubscribe re-fetches evicted PR 100")
+
+  // `NotAnswered` (`forget_card_key`) and `drop_station_memory` (`drop_stations`) also clear per-sub state:
+  st.answer("GET", path0, 200, "{bad-json")
+  let _ = rt.run_ready()
+  b6e1a_ct_must(!core.chat_page_reads.saw_things_card(81L, "{\"station\":\"" + station + "\",\"topic\":\"linkPreview\",\"url\":\"" + pr0 + "\"}", core.station_gen(station)), "NotAnswered clears saw_things_card via forget_card_key")
+  core.chat_page_reads.drop_stations([station])
+  let rem_keys = match core.chat_page_reads.things_cards.get(81L) {
+    Some(m) => m.keys().length()
+    None => 0
+  }
+  b6e1a_ct_must(rem_keys == 0, "drop_stations clears station entries from things_cards")
+}
+
+test "r4_probe 2/6: check_restores positive row confirmation rolls back on SQLite failure and retries cleanly" {
+  let rt = effect::Runtime::new()
+  let (core, sim, st, station) = b6e1a_cc_rig(rt, "r4-guard-restore-tx")
+  let _ = b6e1a_cc_wire(core, "{\"id\":10,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"thread\":8,\"archived\":true}}")
+  let _ = rt.run_ready()
+  st.answer("POST", "/threads/8/archive", 200, "{}")
+  let _ = rt.run_ready()
+  let _ = b6e1a_cc_wire(core, "{\"id\":11,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + station + "\",\"session\":\"k2\",\"thread\":8,\"archived\":false}}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(b6e1a_cc_chats_row(core, CH_WS, "k2").is_some(), "optimistic restore shown before station check")
+  st.answer("DELETE", "/threads/8/archive", 200, "{}")
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("GET", "/chats?shared=1&session=k2&thread=8") == 1, "checkRestores issued scoped GET /chats?shared=1")
+
+  let target = core.local_outbox.restores_of(station)[0]
+  sim.fail_sql_contains = "INSERT OR REPLACE INTO changing"
+  st.answer("GET", "/chats?shared=1&session=k2&thread=8", 200, "{\"rows\":[{\"id\":\"k2\"}]}")
+  let _ = rt.run_ready()
+  sim.fail_sql_contains = ""
+  let disk = sim.changing_rows.get(station + ":" + target.op_id.to_string()).unwrap_or("")
+  b6e1a_cc_must(!target.restore_guard && disk.length() > 0 && !disk.contains("\"restoreGuard\":true"), "memory restore_guard must stay false when SQLite changing update fails: " + disk)
+
+  // Retry succeeds and atomically updates both SQLite and memory:
+  core.check_restores(station, waiting_only=true)
+  let _ = rt.run_ready()
+  b6e1a_cc_must(st.count("GET", "/chats?shared=1&session=k2&thread=8") == 2, "failed guard_restore retries GET /chats?shared=1")
+  st.answer("GET", "/chats?shared=1&session=k2&thread=8", 200, "{\"rows\":[{\"id\":\"k2\"}]}")
+  let _ = rt.run_ready()
+  let disk_ok = sim.changing_rows.get(station + ":" + target.op_id.to_string()).unwrap_or("")
+  b6e1a_cc_must(target.restore_guard && disk_ok.contains("\"restoreGuard\":true"), "retry persists restoreGuard on disk and memory: " + disk_ok)
+}
+
+test "r4_probe 3/6: empty chatSearch(query='', limit=1) paginates past hidden and led rows to find eligible chat" {
+  let rt = effect::Runtime::new()
+  let (core, sim, _st, station) = b6e1a_cc_rig(rt, "r4-empty-search-hidden")
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  let _ = store::upsert_workspace(
+    core.db,
+    CH_WS,
+    "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"studio\",\"online\":true}]}",
+    confirmed=Some(1000L),
+  )
+  sim.chats.clear()
+  sim.chat_order.clear()
+  let mut idx = 140
+  while idx >= 1 {
+    let cid = "c-" + idx.to_string()
+    let title = if idx == 1 { "freshest eligible" } else { "newer hidden " + idx.to_string() }
+    let ts = idx.to_int64() * 100L
+    let ck = station + ":0:" + cid
+    sim.chat_order.push(ck)
+    let hidden_flag = if idx == 1 { "false" } else { "true" }
+    sim.chats.set(ck, SimChatRow::{
+      station,
+      archived: 0,
+      id: cid,
+      ord: (300 - idx).to_double(),
+      thread: Some(idx),
+      session: Some(cid),
+      pinned_at: if idx > 1 { Some(idx.to_int64()) } else { None },
+      last_active: ts,
+      unread: 0,
+      tone: None,
+      asks: 0,
+      json: "{\"hidden\":" + hidden_flag + ",\"id\":\"" + cid + "\",\"session\":\"" + cid + "\",\"thread\":" + idx.to_string() + ",\"title\":\"" + title + "\",\"lastActiveAt\":" + ts.to_string() + ",\"agents\":[{\"key\":\"" + cid + "\",\"runtime\":\"claude\"}]}",
+    })
+    idx -= 1
+  }
+  sim.ran.clear()
+  let result = b6e1a_cc_wire(core, "{\"id\":61,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"\",\"limit\":1}}")
+  let mut picker_queries = 0
+  for q in sim.ran {
+    if q == store::sql_search_picker_recent() {
+      picker_queries += 1
+    }
+  }
+  b6e1a_cc_must(picker_queries == 1, "empty chatSearch must execute sql_search_picker_recent once without multi-page loop: " + picker_queries.to_string())
+  b6e1a_cc_must(result.contains("\"id\":\"c-1\"") && !result.contains("\"items\":[]"), "139 hidden chats must not crowd out eligible row c-1: " + result)
+}
+
+test "r4_probe 4/6: chatSearch(messages=N) excludes opener.led child chat messages before LIMIT while global search keeps them" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-r4-led-msgs") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open failed")
+  }
+  let st = SimStation::new(rt)
+  let station = ch_st("st1")
+  let core = ClientCore::new(CH_WS, station, rt, db, st.transport(), fn() -> Unit { () })
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  core.set_viewer("a@example.com", sub="s1", role="owner")
+  core.set_online(true)
+  let _ = store::upsert_workspace(core.db, CH_WS, "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}", confirmed=Some(1000L))
+  core.attach_station_transport(station, st.transport())
+  core.note_station_link(station, ConnectionState::Connected)
+  sim.lists.set(station, true)
+  core.events.viewer_email = "a@example.com"
+  core.events.shared_viewer = Some(SharedViewer::{ me: "a@example.com", selves: ["a@example.com"], hidden_known: true, muted_known: true })
+  core.events.marks_pending = false
+
+  let other_shared = "{\"id\":\"other\",\"session\":\"other\",\"thread\":null,\"title\":\"另一个\",\"unread\":false,\"mine\":true,\"lastActiveAt\":5000,\"lastActive\":5000,\"agents\":[{\"key\":\"other\",\"runtime\":\"claude\"}],\"mineOf\":[{\"id\":\"a@example.com\",\"email\":\"a@example.com\"}],\"said\":null}"
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-0a"), name: "chat-shared", data: other_shared },
+    wire::Event::{ id: Some("p-0b"), name: "chat-shared", data: b6e1a_merged_row_json("k1", "k2", "7", "") },
+    wire::Event::{ id: Some("p-0c"), name: "chat-shared", data: b6e1a_merged_row_json("k8", "k9", "8", "") },
+  ])
+  let key = station + ":0:k8"
+  let row = match sim.chats.get(key) { Some(r) => r; None => panic("missing fixture chat") }
+  let doc = base_codec::json_stringify(present::cj_with(b6e1a_cc_parse(row.json), "opener", base_codec::json_obj([("led", base_codec::json_bool(true))])))
+  sim.chats.set(key, SimChatRow::{ station, archived: 0, id: row.id, ord: row.ord, thread: row.thread, session: row.session, pinned_at: row.pinned_at, last_active: row.last_active, unread: row.unread, tone: row.tone, asks: row.asks, json: doc })
+  // Put newer message in led child chat (thread 8) FIRST and older message in eligible chat (thread 7), then ask messages=1:
+  sim.said.push((station, 8, 1, 1, 1500L, "only child needle"))
+  sim.said.push((station, 7, 1, 1, 1000L, "eligible parent needle"))
+
+  let _ = b6e1a_cc_wire(core, "{\"id\":1401,\"subscribe\":{\"topic\":\"search\",\"scope\":\"" + CH_WS + "\",\"query\":\"needle\"}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":1402,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"needle\",\"messages\":1}}")
+  let _ = rt.run_ready()
+  let global_shown = b6e1a_ct_last_for(core, 1401, "")
+  let picker_shown = b6e1a_ct_last_for(core, 1402, "")
+  b6e1a_cc_must(global_shown.contains("child needle"), "global search preserves led child chat messages: " + global_shown)
+  b6e1a_cc_must(
+    !picker_shown.contains("child needle") &&
+    !picker_shown.contains("\"id\":\"k8\"") &&
+    picker_shown.contains("parent needle") &&
+    picker_shown.contains("\"id\":\"k1\""),
+    "chatSearch(messages=1) must exclude led child chat before LIMIT and return eligible k1: " + picker_shown,
+  )
+}
+
+test "r4_probe 5/6: on_chats_changed deferred refresh skips unrelated open thread while updating changed chat" {
+  let rt = effect::Runtime::new()
+  let (core, sim, _st, station) = b6e1a_cc_rig(rt, "r4-chats-changed-scoped")
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-stop-0"), name: "chat-shared", data: "{\"id\":\"c-new\",\"session\":\"c-new\",\"thread\":7,\"title\":\"Initial\",\"unread\":false,\"mine\":true,\"lastActiveAt\":9000,\"lastActive\":9000,\"agents\":[{\"key\":\"c-new\",\"runtime\":\"claude\"}],\"said\":null}" },
+  ])
+  rt.advance(5)
+  let _ = rt.run_ready()
+  // Part A (exact `indep_r3` probe): only unrelated `thread: 8` (`chat` + `chatSubchats`) is subscribed -> 0 `FROM thread` SQL reads!
+  let _ = b6e1a_cc_wire(core, "{\"id\":80,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"thread\":8}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":82,\"subscribe\":{\"topic\":\"chatSubchats\",\"station\":\"" + station + "\",\"thread\":8,\"q\":\"\"}}")
+  let _ = core.drain_pending_wire_events()
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-stop-1"), name: "chat-shared", data: "{\"id\":\"c-new\",\"session\":\"c-new\",\"thread\":7,\"title\":\"Fresh\",\"unread\":false,\"mine\":true,\"lastActiveAt\":9999,\"lastActive\":9999,\"agents\":[{\"key\":\"c-new\",\"runtime\":\"claude\"}],\"said\":null}" },
+  ])
+  let _ = core.drain_pending_wire_events()
+  sim.ran.clear()
+  rt.advance(5)
+  let _ = rt.run_ready()
+  let mut thread_sql_reads = 0
+  for stmt in sim.ran {
+    if stmt.contains("FROM thread WHERE station = ? AND id = ?") {
+      thread_sql_reads += 1
+    }
+  }
+  let unrelated_frames = core.drain_pending_wire_events()
+  b6e1a_cc_must(thread_sql_reads == 0 && unrelated_frames.length() == 0, "unrelated open chat thread 8 must perform 0 SQL thread reads on c-new row change; sql_reads=" + thread_sql_reads.to_string())
+
+  // Part B: affected `thread: 7` (`chat` + `chatSubchats`) DOES refresh when its row `"k1"` changes, while `thread: 8` stays untouched;
+  // and when opened child `"k2"` changes, parent `thread: 7` (`chat` via `drawn_pages` + `chatSubchats` via `child_hit`) refreshes too:
+  let _ = b6e1a_cc_wire(core, "{\"id\":81,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"thread\":7}}")
+  let _ = b6e1a_cc_wire(core, "{\"id\":83,\"subscribe\":{\"topic\":\"chatSubchats\",\"station\":\"" + station + "\",\"thread\":7,\"q\":\"\"}}")
+  let _ = core.drain_pending_wire_events()
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-stop-2"), name: "chat-shared", data: "{\"id\":\"k1\",\"session\":\"k1\",\"thread\":7,\"title\":\"Original\",\"unread\":false,\"mine\":true,\"lastActiveAt\":10000,\"lastActive\":10000,\"agents\":[{\"key\":\"k1\",\"runtime\":\"claude\"}],\"opened\":[{\"session\":\"k2\"}],\"said\":null}" },
+  ])
+  let _ = core.drain_pending_wire_events()
+  rt.advance(5)
+  let _ = rt.run_ready()
+  let mut saw80 = false
+  let mut saw81 = false
+  let mut saw83 = false
+  for pair in core.drain_pending_wire_events() {
+    if pair.0.contains("\"id\":80") || pair.0.contains("\"id\":82") {
+      saw80 = true
+    }
+    if pair.0.contains("\"id\":81") {
+      saw81 = true
+    }
+    if pair.0.contains("\"id\":83") {
+      saw83 = true
+    }
+  }
+  b6e1a_cc_must(saw81 && saw83 && !saw80, "affected thread 7 chat + chatSubchats refresh while unrelated thread 8 emits 0 frames")
+
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-stop-3"), name: "chat-shared", data: "{\"id\":\"k2\",\"session\":\"k2\",\"thread\":8,\"title\":\"Child Renamed\",\"unread\":false,\"mine\":true,\"lastActiveAt\":10001,\"lastActive\":10001,\"agents\":[{\"key\":\"k2\",\"runtime\":\"claude\",\"state\":\"working\"}],\"said\":null}" },
+  ])
+  let _ = core.drain_pending_wire_events()
+  rt.advance(5)
+  let _ = rt.run_ready()
+  let mut child_saw81 = false
+  let mut child_saw83 = false
+  for pair in core.drain_pending_wire_events() {
+    if pair.0.contains("\"id\":81") {
+      child_saw81 = true
+    }
+    if pair.0.contains("\"id\":83") {
+      child_saw83 = true
+    }
+  }
+  b6e1a_cc_must(child_saw81 && child_saw83, "child session k2 change refreshes parent thread 7 chat + chatSubchats")
+}
+
+test "r4_probe 6/6: chatSearch async message callback reuses computed chat hits (0 re-scans) and invalidates on write or focus" {
+  let rt = effect::Runtime::new()
+  let (core, sim, _st, station) = b6e1a_cc_rig(rt, "r4-search-reuse-hits")
+  let _ = core.set_db_account_sub("s1")
+  let _ = core.commit_cloud_me(mt_make_me("s1", "a@example.com", [(CH_WS, "W", "owner")]), req_seq=1L)
+  let _ = store::upsert_workspace(
+    core.db,
+    CH_WS,
+    "{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"studio\",\"online\":true}]}",
+    confirmed=Some(1000L),
+  )
+  sim.chats.clear()
+  sim.chat_order.clear()
+  for i in 1..<2566 {
+    let cid = if i == 2565 { "z-last-2565" } else { "c-" + (10000 + i).to_string() }
+    let ck = station + ":0:" + cid
+    let ts = (200000 - i).to_int64()
+    let title = if i == 2565 {
+      "Oldest Équipe2565 Target"
+    } else if i <= 600 {
+      "commonbatch item " + i.to_string()
+    } else {
+      "plain chat"
+    }
+    sim.chat_order.push(ck)
+    sim.chats.set(ck, SimChatRow::{
+      station,
+      archived: 0,
+      id: cid,
+      ord: i.to_double(),
+      thread: Some(i),
+      session: Some(cid),
+      pinned_at: None,
+      last_active: ts,
+      unread: 0,
+      tone: None,
+      asks: 0,
+      json: "{\"id\":\"" + cid + "\",\"session\":\"" + cid + "\",\"thread\":" + i.to_string() + ",\"title\":\"" + title + "\",\"lastActiveAt\":" + ts.to_string() + ",\"agents\":[]}",
+    })
+  }
+  sim.said.push((station, 2565, 1, 1, 1000L, "équipe2565 message hit"))
+  sim.ran.clear()
+  let shown = b6e1a_cc_wire(core, "{\"id\":91,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + CH_WS + "\",\"query\":\"équipe2565\",\"limit\":1,\"messages\":1}}")
+  b6e1a_cc_must(shown.contains("z-last-2565"), "positive result at tail")
+  let pages = fn() -> Int {
+    let mut count = 0
+    for stmt in sim.ran {
+      if stmt == store::sql_search_listed_chats() {
+        count += 1
+      }
+    }
+    count
+  }
+  b6e1a_cc_must(pages() == 21, "initial pass scans 21 pages: " + pages().to_string())
+
+  // Async `search-local` message delivery reuses the first-frame chat hits -> 0 chat table scans!
+  sim.ran.clear()
+  let _ = rt.run_ready()
+  b6e1a_cc_must(pages() == 0, "async message delivery must reuse unchanged chat hits (0 pages), got: " + pages().to_string())
+  let with_msgs = b6e1a_ct_last_for(core, 91, "")
+  b6e1a_cc_must(with_msgs.contains("z-last-2565") && with_msgs.contains("équipe2565 message hit"), "both chat hit and async message hit preserved: " + with_msgs)
+
+  // Committed chat-shared upsert updates active ranked hits incrementally with 0 full scans:
+  let _ = core.events.apply_sse_batch([
+    wire::Event::{ id: Some("p-inv-1"), name: "chat-shared", data: "{\"id\":\"a-top\",\"session\":\"a-top\",\"thread\":9999,\"title\":\"Newest Équipe2565 Top\",\"unread\":false,\"mine\":true,\"lastActiveAt\":999999,\"lastActive\":999999,\"agents\":[],\"said\":null}" },
+  ])
+  let refreshed = b6e1a_ct_last_for(core, 91, "")
+  b6e1a_cc_must(refreshed.contains("a-top") && pages() == 0, "committed chat-shared updates ranked hits incrementally (0 scans), got pages=" + pages().to_string() + ": " + refreshed)
+
+  // Unknown direct SQL write to `chat` falls back cleanly to a full scan:
+  sim.ran.clear()
+  let _ = core.db.run("UPDATE chat SET json = ? WHERE station = ? AND archived = 0 AND id = ?", params=[
+    base_codec::json_str("{\"id\":\"z-last-2565\",\"session\":\"z-last-2565\",\"thread\":2565,\"title\":\"Direct Équipe2565 Override\",\"lastActiveAt\":1999999,\"agents\":[]}"),
+    base_codec::json_str(station),
+    base_codec::json_str("z-last-2565"),
+  ])
+  core.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "chatSearch" })
+  let after_unknown = b6e1a_ct_last_for(core, 91, "")
+  b6e1a_cc_must(after_unknown.contains("z-last-2565") && pages() >= 21, "unknown direct chat write falls back to full scan, got pages=" + pages().to_string() + ": " + after_unknown)
+}

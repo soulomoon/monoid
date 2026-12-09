@@ -1,0 +1,245 @@
+import "base_codec"
+import "effect"
+
+struct WakeIo {
+  id : Int64
+  op : String
+  args : base_codec::Json
+}
+
+struct WakeHttp {
+  rt : effect::Runtime
+  shell : Shell
+  calls : Array[WakeIo]
+  cancelled : Array[Int64]
+}
+
+fn WakeHttp::new(mark : String = "x-hedge") -> WakeHttp {
+  let rt = effect::Runtime::new()
+  let calls : Array[WakeIo] = []
+  let cancelled : Array[Int64] = []
+  let sh = Shell::stood_in(rt, fn(id, op, args, _bytes) -> Unit {
+    calls.push(WakeIo::{ id, op, args })
+  }, fn(op, args) -> AskResult {
+    if op == "fetch.cancel" { cancelled.push(field_opt_int64(args, "id").unwrap_or(-1L)) }
+    AskResult::Ok(base_codec::json_null())
+  }, fn(n) -> Bytes { Bytes::new(n) })
+  sh.enable_request_wakes(mark, "dropped", "gone", "network")
+  WakeHttp::{ rt, shell: sh, calls, cancelled }
+}
+
+fn WakeHttp::wake(self : WakeHttp, away : Int64 = 0L, network : Bool = false, retry : Bool = false) -> Unit {
+  self.shell.wake_requests(RequestWake::{ at: self.rt.now(), away, network, retry })
+  let _ = self.rt.run_ready()
+}
+
+fn WakeHttp::fetch(self : WakeHttp, method_name : String, headers : Array[(String, String)] = []) -> effect::Fiber[FetchResponse] {
+  let call = self.rt.fork_quiet(fn(k : (effect::Exit[FetchResponse]) -> Unit) -> Unit {
+    self.shell.fetch_k(method_name, "https://example.com/", headers, None, k)
+  })
+  let _ = self.rt.run_ready()
+  call
+}
+
+fn WakeHttp::read(self : WakeHttp, id : Int64) -> effect::Fiber[Option[Bytes]] {
+  let call = self.rt.fork_quiet(fn(k : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+    self.shell.stream_read_k(id, k)
+  })
+  let _ = self.rt.run_ready()
+  call
+}
+
+fn WakeHttp::open(self : WakeHttp) -> effect::Fiber[StreamHead] {
+  let call = self.rt.fork_quiet(fn(k : (effect::Exit[StreamHead]) -> Unit) -> Unit {
+    self.shell.stream_open_k("GET", "https://example.com/", [], None, k)
+  })
+  let _ = self.rt.run_ready()
+  call
+}
+
+fn WakeHttp::reply(self : WakeHttp, index : Int, text : String, status : Int = 200) -> Unit {
+  self.shell.answer(self.calls[index].id, base_codec::json_obj([("status", base_codec::json_int(status))]), bytes=Some(text.to_bytes()))
+  let _ = self.rt.run_ready()
+}
+
+fn WakeHttp::fail(self : WakeHttp, index : Int, why : String) -> Unit {
+  self.shell.refuse(self.calls[index].id, why)
+  let _ = self.rt.run_ready()
+}
+
+fn WakeHttp::advance(self : WakeHttp, ms : Int) -> Unit {
+  self.rt.advance(ms)
+  let _ = self.rt.run_ready()
+}
+
+fn wake_http_must(check : Bool, detail : String) -> Unit {
+  if !check { panic(detail) }
+}
+
+fn wake_http_error[A](call : effect::Fiber[A], why : String) -> Bool {
+  match call.poll() {
+    Some(effect::Exit::Failed(effect::EffectError::Custom(text))) => text == why
+    _ => false
+  }
+}
+
+test "wake HTTP: a pending write only drops after enough time away and enough time since dispatch" {
+  let io = WakeHttp::new()
+  let call = io.fetch("POST")
+  io.advance(1500)
+  io.wake(away=1500L)
+  wake_http_must(!call.is_done(), "a short absence leaves the request open")
+  io.advance(1499)
+  io.wake(away=60000L)
+  wake_http_must(!call.is_done(), "a new request is still open")
+  io.advance(1)
+  io.wake(away=60000L)
+  wake_http_must(wake_http_error(call, "dropped"), "an older unanswered request fails on wake")
+  wake_http_must(io.cancelled.contains(io.calls[0].id), "the shell cancels the dropped request")
+}
+
+test "wake HTTP: a pending read is hedged and returns the first answer" {
+  let io = WakeHttp::new()
+  let call = io.fetch("GET")
+  io.wake(network=true)
+  wake_http_must(io.calls.length() == 2 && !call.is_done(), "two attempts are in flight")
+  io.reply(1, "second")
+  io.reply(0, "late first")
+  match call.poll() {
+    Some(effect::Exit::Succeeded(r)) => wake_http_must(r.body == "second".to_bytes(), "the second attempt answered first")
+    _ => panic("the read did not answer")
+  }
+  wake_http_must(io.cancelled.contains(io.calls[0].id), "the losing attempt is cancelled")
+}
+
+test "wake HTTP: GET, HEAD and a marked request hedge with the private header removed" {
+  for method_name in ["GET", "HEAD", "POST", "PUT"] {
+    let io = WakeHttp::new()
+    let marked = method_name == "POST" || method_name == "PUT"
+    let call = io.fetch(method_name, headers=if marked { [("X-Hedge", "1"), ("Accept", "text/plain")] } else { [] })
+    io.wake(retry=true)
+    wake_http_must(io.calls.length() == 2, "the request is eligible: " + method_name)
+    for attempt in io.calls {
+      wake_http_must(parse_headers_json(attempt.args) == (if marked { [("Accept", "text/plain")] } else { [] }), "only public headers go on the wire")
+    }
+    call.interrupt()
+    let _ = io.rt.run_ready()
+  }
+  let no_mark = WakeHttp::new(mark="")
+  let post = no_mark.fetch("POST", headers=[("X-Hedge", "1")])
+  no_mark.wake(retry=true)
+  wake_http_must(no_mark.calls.length() == 1 && !post.is_done(), "a host with no configured marker only hedges reads")
+  post.interrupt()
+  let _ = no_mark.rt.run_ready()
+}
+
+test "wake HTTP: a network change fails an unanswered unmarked request" {
+  let io = WakeHttp::new()
+  let call = io.fetch("DELETE")
+  io.wake(network=true)
+  wake_http_must(wake_http_error(call, "network") && io.calls.length() == 1, "a DELETE is cancelled without a replay")
+}
+
+test "wake HTTP: retry hedges a read and leaves an unanswered write alone" {
+  let io = WakeHttp::new()
+  let write = io.fetch("PATCH")
+  let read = io.fetch("GET")
+  io.wake(retry=true)
+  wake_http_must(io.calls.length() == 3 && !write.is_done(), "only the read has a second attempt")
+  io.fail(1, "first read failed")
+  wake_http_must(!read.is_done(), "the pending hedge can still answer")
+  io.reply(2, "again")
+  wake_http_must(read.is_done(), "the hedge answers")
+  write.interrupt()
+  let _ = io.rt.run_ready()
+}
+
+test "wake HTTP: silence ends a stream and recent bytes keep another stream alive" {
+  let io = WakeHttp::new()
+  let _ = io.open()
+  let _ = io.open()
+  for i in 0..<2 {
+    io.shell.answer(io.calls[i].id, base_codec::json_obj([("id", base_codec::json_int(i + 1)), ("status", base_codec::json_int(200))]))
+  }
+  let _ = io.rt.run_ready()
+  let silence = io.read(1L)
+  let _ = io.read(2L)
+  io.advance(30000)
+  io.reply(3, "hello")
+  let active = io.read(2L)
+  io.wake(away=40000L)
+  wake_http_must(wake_http_error(silence, "gone") && !active.is_done(), "only the silent stream ends")
+  active.interrupt()
+  let _ = io.rt.run_ready()
+}
+
+test "wake HTTP: a stream opened while away goes when it was itself quiet long enough" {
+  let io = WakeHttp::new()
+  io.advance(10000)
+  let _ = io.open()
+  io.shell.answer(io.calls[0].id, base_codec::json_obj([("id", base_codec::json_int(1)), ("status", base_codec::json_int(200))]))
+  let _ = io.rt.run_ready()
+  io.advance(1000)
+  let quiet = io.read(1L)
+  io.advance(28999)
+  io.wake(away=60000L)
+  wake_http_must(!quiet.is_done(), "age counts from the head")
+  io.advance(1)
+  io.wake(away=60000L)
+  wake_http_must(wake_http_error(quiet, "gone"), "the stream then goes")
+}
+
+test "wake HTTP: an unanswered PUT is sent once more after the resend delay" {
+  let io = WakeHttp::new()
+  let call = io.fetch("PUT")
+  io.fail(0, "offline")
+  io.advance(1999)
+  wake_http_must(io.calls.length() == 1 && !call.is_done(), "the failure waits for the network")
+  io.advance(1)
+  wake_http_must(io.calls.length() == 2, "one resend at the deadline")
+  io.reply(1, "saved")
+  wake_http_must(call.is_done(), "answers from the resend")
+}
+
+test "wake HTTP: the network wake releases a PATCH waiting to resend" {
+  let io = WakeHttp::new()
+  let call = io.fetch("PATCH")
+  io.fail(0, "offline")
+  io.wake(network=true)
+  wake_http_must(io.calls.length() == 2, "resends before the timer")
+  io.reply(1, "saved")
+  io.advance(2000)
+  wake_http_must(call.is_done() && io.calls.length() == 2, "the old timer asks nothing")
+}
+
+test "wake HTTP: a failed resent write reports that failure and stops" {
+  let io = WakeHttp::new()
+  let call = io.fetch("PUT")
+  io.fail(0, "offline")
+  io.advance(2000)
+  wake_http_must(io.calls.length() == 2, "the failed request was resent")
+  io.fail(1, "still offline")
+  io.wake(network=true)
+  io.advance(2000)
+  wake_http_must(wake_http_error(call, "still offline") && io.calls.length() == 2, "no third attempt")
+}
+
+test "wake HTTP: a transport error does not resend POST, DELETE or GET, nor does any HTTP response" {
+  for method_name in ["POST", "DELETE", "GET"] {
+    let io = WakeHttp::new()
+    let call = io.fetch(method_name)
+    io.fail(0, "offline")
+    io.wake(network=true)
+    io.advance(2000)
+    wake_http_must(wake_http_error(call, "offline") && io.calls.length() == 1, "transport error: " + method_name)
+  }
+  let io = WakeHttp::new()
+  let call = io.fetch("PUT")
+  io.reply(0, "busy", status=503)
+  io.wake(network=true)
+  io.advance(2000)
+  match call.poll() {
+    Some(effect::Exit::Succeeded(r)) => wake_http_must(r.status == 503 && io.calls.length() == 1, "a response is an answer")
+    _ => panic("missing HTTP response")
+  }
+}

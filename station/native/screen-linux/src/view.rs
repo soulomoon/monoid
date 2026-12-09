@@ -306,7 +306,7 @@ pub fn run(request: &Value, out: Out) {
     let mut prev_scaled = Vec::new();
     let (mut y_plane, mut u_plane, mut v_plane) = (Vec::new(), Vec::new(), Vec::new());
 
-    loop {
+    'capture: loop {
         // 1. Wait until a frame is requested (`next_pending > 0`) or stdin closes.
         let (closed, mut force_key, pending_rate, pending_bounds) = {
             let mut s = control.state.lock().unwrap();
@@ -392,7 +392,16 @@ pub fn run(request: &Value, out: Out) {
                     force_key = true;
                 }
 
-                let (damaged, cursor_changed) = x11.poll_events();
+                let (damaged, cursor_changed) = match x11.poll_events() {
+                    Ok(events) => events,
+                    Err(err) => {
+                        out.json(
+                            OUT_INFO,
+                            json!({ "error": err.to_string(), "code": "capture" }),
+                        );
+                        break 'capture;
+                    }
+                };
                 if codec == "h264" {
                     if let Some(ci) = x11.query_cursor(cursor_changed || first_frame, !first_frame) {
                         if let Some(payload) = ci.custom_payload {
@@ -470,7 +479,10 @@ pub fn run(request: &Value, out: Out) {
                 }
                 continue;
             }
-            Err(_) => break,
+            Err(err) => {
+                out.json(OUT_INFO, json!({ "error": err, "code": "capture" }));
+                break;
+            }
         }
 
         // 7. Crop and scale to even output dimensions.

@@ -70,8 +70,8 @@ test("the_graduated_chat_page_switch_is_no_feature", () => {
   // 试用新对话页 graduated: neither its older prefs field nor its switch turns anything on
   assert.deepEqual(experimentalOf({ chatPage: "nodes" }), {});
   assert.deepEqual(experimentalOf({ chatPage: "nodes", experimental: { chatPage: true, board: true } }), { board: true });
-  assert.deepEqual(Object.keys(FEATURES), ["board", "selectionIntent", "cmdQuote"]);
-  assert.deepEqual(stationFeatureIds(), []);
+  assert.deepEqual(Object.keys(FEATURES), ["board", "selectionIntent", "cmdQuote", "plugins", "rateOverlay", "commaLook", "backupSlowTiming", "stationBackupSlowTiming"]);
+  assert.deepEqual(stationFeatureIds(), ["stationBackupSlowTiming"]);
   assert.equal(stationHasCapability({ features: ["terminal", "projects", "stationMove"] }, "terminal"), true);
   assert.equal(stationHasCapability({ features: ["terminal", "projects", "stationMove"] }, "projects"), true);
   assert.equal(stationHasCapability({ features: ["stationMove"] }, "terminal"), false);
@@ -92,7 +92,7 @@ test("the_switches_are_kept_on_the_device_and_shown_with_the_prefs", async () =>
   assert.equal(v(values, 1).features.board, false);
   // a station's own are its overview's to say, never the prefs'
   assert.equal("terminal" in v(values, 1).features, false);
-  assert.deepEqual(v(values, 1).experimentalItems.map((i: J) => i.id), ["board", "selectionIntent", "cmdQuote"]);
+  assert.deepEqual(v(values, 1).experimentalItems.map((i: J) => i.id), ["board", "selectionIntent", "cmdQuote", "plugins", "rateOverlay", "commaLook"]);
 
   assert.ok((await ask(host, core, ui, 2, "prefs.set", { experimental: { board: true, selectionIntent: true } })).ok !== undefined);
   apply(host, values);
@@ -103,6 +103,15 @@ test("the_switches_are_kept_on_the_device_and_shown_with_the_prefs", async () =>
 
   // refused: an id not registered, a beta one, a value not a switch
   assert.equal((await ask(host, core, ui, 3, "prefs.set", { experimental: { gone: true } })).error.code, "invalid_params");
+  // rateOverlay pref persists valid size,corner pairs and rejects malformed values
+  assert.ok((await ask(host, core, ui, 40, "prefs.set", { rateOverlay: "compact,tr" })).ok !== undefined);
+  apply(host, values);
+  assert.equal(v(values, 1).rateOverlay, "compact,tr");
+  assert.equal((await ask(host, core, ui, 41, "prefs.set", { rateOverlay: "huge,br" })).error.code, "invalid_params");
+  assert.equal((await ask(host, core, ui, 42, "prefs.set", { rateOverlay: "mini,center" })).error.code, "invalid_params");
+  assert.ok((await ask(host, core, ui, 43, "prefs.set", { rateOverlay: null })).ok !== undefined);
+  apply(host, values);
+  assert.equal(v(values, 1).rateOverlay, undefined);
   assert.equal((await ask(host, core, ui, 4, "prefs.set", { experimental: { terminal: true } })).error.code, "invalid_params");
   assert.equal((await ask(host, core, ui, 8, "prefs.set", { experimental: { chatPage: true } })).error.code, "invalid_params");
   assert.equal((await ask(host, core, ui, 9, "prefs.set", { experimental: { farviewNative: true } })).error.code, "invalid_params");

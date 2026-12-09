@@ -1,0 +1,359 @@
+import "base_codec"
+import "builders_core"
+import "builders_stateful"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Real-SQLite parity tests in host_sessions for station/test/builders-stateful.test.ts:
+// - Archive::step & Letters::step cold install and schema_version install cache reuse
+// - 3 independent reinstall scenarios: drop-one trigger, strip-mark trigger, missing-meta
+//   (without bumping PRAGMA schema_version) + page_letter_garbage [oldToken] & gc_step parity
+// - page-letters dirty_overflow exact 64 vs 65 threshold on both scan-completion and reconcile exits
+// - mid-batch restart (fresh Archive/Letters instance) resuming cleanly with bidirectional EXCEPT == 0
+// - deterministic SQLITE_BUSY recovery on file-backed DB and invalid limit bounds
+
+fn bs_tx(db : sql_db::Db, body : (sql_db::Db) -> Result[Unit, sql_db::SqlError]) -> Unit {
+  match db.tx_err(body, fn(e : sql_db::SqlError) -> sql_db::SqlError { e }) {
+    Ok(_) => ()
+    Err(e) => panic("bs_tx failed: " + e.message)
+  }
+}
+
+fn bs_exec(db : sql_db::Db, sql : String, label : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn bs_i64(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(row)) => match row.get("n") {
+      Some(Num(v, _)) => v.to_int64()
+      _ => panic("non-numeric n for: " + sql)
+    }
+    Ok(None) => 0L
+    Err(e) => panic("bs_i64 failed (" + sql + "): " + e.message)
+  }
+}
+
+fn bs_str(db : sql_db::Db, sql : String) -> String {
+  match db.first(sql, []) {
+    Ok(Some(row)) => match row.get("v") {
+      Some(Str(s)) => s
+      _ => ""
+    }
+    Ok(None) => ""
+    Err(e) => panic("bs_str failed (" + sql + "): " + e.message)
+  }
+}
+
+fn bs_fmt(name : String, res : Result[Bool, builders_core::StepError]) -> String {
+  let opt = match res {
+    Ok(b) => Ok(Some(b))
+    Err(e) => Err(e)
+  }
+  builders_core::format_step_response(name, opt)
+}
+
+fn bs_run_archive(arch : builders_stateful::Archive, thread : Int64) -> Int {
+  let mut steps = 0
+  let mut done = false
+  while steps < 50 && !done {
+    done = match arch.step(thread, limit=64) {
+      Ok(b) => b
+      Err(e) => panic("Archive::step failed: " + bs_fmt("archive-last", Err(e)))
+    }
+    steps = steps + 1
+  }
+  debug_assert(done, "Archive::step did not converge")
+  steps
+}
+
+fn bs_run_letters(letb : builders_stateful::Letters, thread : Int64) -> Int {
+  let mut steps = 0
+  let mut done = false
+  while steps < 50 && !done {
+    done = match letb.step(thread, limit=64) {
+      Ok(b) => b
+      Err(e) => panic("Letters::step failed: " + bs_fmt("page-letters", Err(e)))
+    }
+    steps = steps + 1
+  }
+  debug_assert(done, "Letters::step did not converge")
+  steps
+}
+
+test "p3br: builders-stateful: archive-last and page-letters reinstall (drop-one, strip-mark, missing-meta) and gc_step parity" {
+  // 1. Archive::step drop-one and strip-mark reinstall rotate epoch and converge
+  for scenario in 0..<2 {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bs_exec(
+      db,
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','t1','T1',1),(2,'chat','CHAT','t2','T2',2);",
+      "threads",
+    )
+    bs_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      match t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','m1','person','p','hi',1)", []) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      for n in 2..<141 {
+        match t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,?1,'edit',?2,'person','p','ed',?1)", [base_codec::json_int(n), base_codec::json_str("e-" + n.to_string())]) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      match t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1,'message','m2','person','p','hi2',1)", []) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      Ok(())
+    })
+    let arch = builders_stateful::Archive::new(db)
+    let _ = bs_run_archive(arch, 1L)
+    let epoch_before = bs_str(db, "SELECT epoch AS v FROM archive_last_meta WHERE id=1")
+    debug_assert(epoch_before != "", "archive_last_meta epoch initialized")
+
+    if scenario == 0 {
+      bs_exec(db, "DROP TRIGGER archive_last_update;", "drop-one")
+    } else {
+      bs_exec(db, "DROP TRIGGER archive_last_delete; CREATE TRIGGER archive_last_delete BEFORE DELETE ON entries BEGIN SELECT 1; END;", "strip-mark")
+    }
+    let _ = bs_run_archive(arch, 2L)
+    let epoch_after = bs_str(db, "SELECT epoch AS v FROM archive_last_meta WHERE id=1")
+    debug_assert(epoch_after != epoch_before && epoch_after != "", "archive-last must rotate epoch on tamper")
+    let _ = bs_run_archive(arch, 1L)
+    debug_assert(bs_i64(db, "SELECT ready AS n FROM archive_last_guard WHERE thread=1") == 1L, "thread 1 ready=1 after reinstall")
+    debug_assert(bs_i64(db, "SELECT at AS n FROM archive_last_guard WHERE thread=1") == 1L, "thread 1 at=1 after reinstall")
+    debug_assert(bs_i64(db, "SELECT ready AS n FROM archive_last_guard WHERE thread=2") == 1L, "thread 2 ready=1 after reinstall")
+    db.close()
+  }
+
+  // 2. Archive::step missing-meta (DELETE FROM archive_last_meta without bumping schema_version)
+  {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bs_exec(
+      db,
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','t1','T1',1),(2,'chat','CHAT','t2','T2',2);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','m1','person','p','hi',1),(2,1,'message','m2','person','p','hi2',1);",
+      "seed missing-meta",
+    )
+    let arch = builders_stateful::Archive::new(db)
+    let _ = bs_run_archive(arch, 1L)
+    let epoch_before = bs_str(db, "SELECT epoch AS v FROM archive_last_meta WHERE id=1")
+    let sv_before = match db.schema_version() { Ok(v) => v; Err(e) => panic(e.message) }
+    bs_exec(db, "DELETE FROM archive_last_meta;", "delete archive_last_meta")
+    let sv_after = match db.schema_version() { Ok(v) => v; Err(e) => panic(e.message) }
+    debug_assert(base_codec::json_stringify(sv_before) == base_codec::json_stringify(sv_after), "DELETE FROM archive_last_meta must not bump schema_version")
+
+    // 1st step hits cached schema_version -> sees meta missing -> clears cache & returns done=false
+    let first = match arch.step(2L, limit=64) { Ok(b) => b; Err(e) => panic(bs_fmt("archive-last", Err(e))) }
+    debug_assert(!first, "first step after DELETE archive_last_meta must return done=false")
+    let _ = bs_run_archive(arch, 2L)
+    let epoch_after = bs_str(db, "SELECT epoch AS v FROM archive_last_meta WHERE id=1")
+    debug_assert(epoch_after != epoch_before && epoch_after != "", "missing-meta recovery rotates epoch")
+    db.close()
+  }
+
+  // 3. Letters::step drop-one and strip-mark reinstall rotate token, populate exact [oldToken] in garbage, and gc_step cleans it
+  for scenario in 0..<2 {
+    let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+    bs_exec(
+      db,
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','t1','T1',1),(2,'chat','CHAT','t2','T2',2);" +
+      "INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,text,at) VALUES(1,1,'message','{}','l1','agent','a','x',1),(2,1,'message','{}','l2','agent','a','x',2);",
+      "seed page-letters reinstall",
+    )
+    let letb = builders_stateful::Letters::new(db)
+    let _ = bs_run_letters(letb, 1L)
+    let old_tok = bs_str(db, "SELECT token AS v FROM page_letter_scopes WHERE thread=1")
+    debug_assert(old_tok != "", "old token present")
+
+    if scenario == 0 {
+      bs_exec(db, "DROP TRIGGER page_letter_delete;", "drop-one pl")
+    } else {
+      bs_exec(db, "DROP TRIGGER page_letter_insert; CREATE TRIGGER page_letter_insert BEFORE INSERT ON entries BEGIN SELECT 1; END;", "strip-mark pl")
+    }
+    let _ = bs_run_letters(letb, 2L)
+    let _ = bs_run_letters(letb, 1L)
+    debug_assert(bs_i64(db, "SELECT epoch AS n FROM page_letter_meta WHERE id=1") == 2L, "page_letter_meta.epoch == 2")
+    let active_tok = bs_str(db, "SELECT token AS v FROM page_letter_scopes WHERE thread=1")
+    debug_assert(active_tok != old_tok && active_tok != "", "active token rotated")
+    let garb_tok = bs_str(db, "SELECT token AS v FROM page_letter_garbage WHERE thread=1")
+    debug_assert(garb_tok == old_tok, "page_letter_garbage contains exact oldToken")
+    debug_assert(bs_i64(db, "SELECT COUNT(*) AS n FROM page_letter_garbage WHERE thread=1") == 1L, "exact 1 garbage row for thread 1")
+    let gc_done = match letb.gc_step(limit=64) { Ok(b) => b; Err(e) => panic(bs_fmt("page-letters", Err(e))) }
+    debug_assert(gc_done, "gc_step cleans old token garbage")
+    debug_assert(bs_i64(db, "SELECT COUNT(*) AS n FROM page_letter_garbage") == 0L, "page_letter_garbage empty after gc_step")
+    db.close()
+  }
+}
+
+test "p3br: builders-stateful: page-letters dirty_overflow exact 64 vs 65 threshold on scan-completion and reconcile exits" {
+  let counts : Array[Int] = [64, 65]
+  for dirty_count in counts {
+    // Exit 1: incomplete scan finishing (rows < 64) with exactly 64 vs 65 dirty rows
+    {
+      let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+      debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+      bs_exec(db, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','ds','DS',1);", "thread")
+      bs_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 1..<81 {
+          match t.run(
+            "INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,text,at) VALUES(1,?1,'message','{}',?2,'agent','a','x',?1)",
+            [base_codec::json_int(n), base_codec::json_str("ds-" + n.to_string())],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        Ok(())
+      })
+      let letb = builders_stateful::Letters::new(db)
+      let s1 = match letb.step(1L, limit=64) { Ok(b) => b; Err(e) => panic(bs_fmt("page-letters", Err(e))) }
+      debug_assert(!s1, "batch 1 must return done=false")
+      let tok = bs_str(db, "SELECT token AS v FROM page_letter_scopes WHERE thread=1")
+      bs_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 1..<(dirty_count + 1) {
+          match t.run("INSERT INTO page_letter_dirty(thread,token,n) VALUES(1,?1,?2)", [base_codec::json_str(tok), base_codec::json_int(n)]) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        Ok(())
+      })
+      let s2 = match letb.step(1L, limit=64) { Ok(b) => b; Err(e) => panic(bs_fmt("page-letters", Err(e))) }
+      debug_assert(s2 == (dirty_count == 64), "scan-completion exit with " + dirty_count.to_string() + " dirty rows")
+      db.close()
+    }
+
+    // Exit 2: reconcile exit (complete=1) where 64 rows are reconciled, leaving 64 vs 65 remaining
+    {
+      let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+      debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+      bs_exec(
+        db,
+        "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','dr','DR',1);" +
+        "INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,text,at) VALUES(1,1,'message','{}','dr-1','agent','a','x',1);",
+        "seed reconcile",
+      )
+      let letb = builders_stateful::Letters::new(db)
+      let s1 = match letb.step(1L, limit=64) { Ok(b) => b; Err(e) => panic(bs_fmt("page-letters", Err(e))) }
+      debug_assert(s1, "initial 1-row thread done=true")
+      let tok = bs_str(db, "SELECT token AS v FROM page_letter_scopes WHERE thread=1")
+      let total_dirty = 64 + dirty_count
+      bs_tx(db, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 1..<(total_dirty + 1) {
+          match t.run("INSERT INTO page_letter_dirty(thread,token,n) VALUES(1,?1,?2)", [base_codec::json_str(tok), base_codec::json_int(n)]) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        Ok(())
+      })
+      let s2 = match letb.step(1L, limit=64) { Ok(b) => b; Err(e) => panic(bs_fmt("page-letters", Err(e))) }
+      debug_assert(s2 == (dirty_count == 64), "reconcile exit leaving " + dirty_count.to_string() + " dirty rows")
+      db.close()
+    }
+  }
+}
+
+test "p3br: builders-stateful: mid-batch restart resumes cleanly with bidirectional EXCEPT == 0 and SQLITE_BUSY recovery" {
+  let tmp_dir = station_sys::tmpdir() + "/builders-stateful-resume-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_p(tmp_dir), "mkdir tmp_dir")
+  let db_path = tmp_dir + "/stateful.db"
+
+  let db1 = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  bs_exec(db1, "PRAGMA journal_mode = WAL;", "wal")
+  debug_assert(station_store::init_schema(db1, 1).is_ok(), "init_schema")
+  bs_exec(db1, "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','res','Res',1);", "thread")
+  bs_tx(db1, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for n in 1..<261 {
+      let letter = if n % 2 == 0 { base_codec::json_str("{}") } else { base_codec::json_null() }
+      match t.run(
+        "INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,text,at) VALUES(1,?1,'message',?2,?3,'agent','a','x',?1)",
+        [base_codec::json_int(n), letter, base_codec::json_str("r-" + n.to_string())],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    Ok(())
+  })
+
+  // Run 2 batches on first Letters instance, then drop and resume on fresh connection + Letters instance
+  let let1 = builders_stateful::Letters::new(db1)
+  debug_assert(match let1.step(1L, limit=64) { Ok(false) => true; _ => false }, "batch 1 done=false")
+  debug_assert(match let1.step(1L, limit=64) { Ok(false) => true; _ => false }, "batch 2 done=false")
+
+  // Concurrent writes on both wings before restart
+  bs_exec(
+    db1,
+    "DELETE FROM entries WHERE thread=1 AND n=3;" +
+    "INSERT INTO entries(thread,n,kind,letter,ts,author_kind,author,text,at) VALUES(1,500,'message','{}','r-500','agent','a','late',500);",
+    "two-wing concurrent writes",
+  )
+
+  let db2 = match sql_db::Db::create(db_path, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
+  let let2 = builders_stateful::Letters::new(db2)
+
+  // Deterministic SQLITE_BUSY while db1 holds write lock; verify cursor_n and row count stay unchanged during busy
+  let cursor_before_busy = bs_i64(db2, "SELECT cursor_n AS n FROM page_letter_scopes WHERE thread=1")
+  let rows_before_busy = bs_i64(db2, "SELECT COUNT(*) AS n FROM page_letter_rows WHERE thread=1")
+  bs_tx(db1, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run("UPDATE threads SET title = 'Locked' WHERE id = 1", []) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let busy_json = bs_fmt("page-letters", let2.step(1L, limit=64))
+    debug_assert(busy_json == "{\"done\":false}", "SQLITE_BUSY returns {done:false}, got " + busy_json)
+    Ok(())
+  })
+  debug_assert(bs_i64(db2, "SELECT cursor_n AS n FROM page_letter_scopes WHERE thread=1") == cursor_before_busy, "cursor_n unchanged during SQLITE_BUSY")
+  debug_assert(bs_i64(db2, "SELECT COUNT(*) AS n FROM page_letter_rows WHERE thread=1") == rows_before_busy, "page_letter_rows unchanged during SQLITE_BUSY")
+
+  // Resume to completion and verify bidirectional EXCEPT == 0 (merging page_letter_rows + <=64 page_letter_dirty) + ready token + limit bounds
+  let _ = bs_run_letters(let2, 1L)
+  let tok = match builders_stateful::letters_ready_token(db2, base_codec::json_int(1)) {
+    Ok(Some(s)) => s
+    _ => panic("expected ready token")
+  }
+  // One extra reconcile step flushes any <=64 residual page_letter_dirty rows into page_letter_rows
+  let _ = bs_run_letters(let2, 1L)
+  let lr = bs_i64(
+    db2,
+    "SELECT COUNT(*) AS n FROM (" +
+    "SELECT thread, n FROM page_letter_rows WHERE thread=1 AND token='" + tok + "' " +
+    "EXCEPT SELECT thread, n FROM entries WHERE thread=1 AND kind='message' AND letter IS NOT NULL)",
+  )
+  let rl = bs_i64(
+    db2,
+    "SELECT COUNT(*) AS n FROM (" +
+    "SELECT thread, n FROM entries WHERE thread=1 AND kind='message' AND letter IS NOT NULL " +
+    "EXCEPT SELECT thread, n FROM page_letter_rows WHERE thread=1 AND token='" + tok + "')",
+  )
+  debug_assert(lr == 0L && rl == 0L, "page_letter_rows bidirectional EXCEPT == 0: lr=" + lr.to_string() + " rl=" + rl.to_string())
+
+  // Invalid limit bounds rejected as App error
+  debug_assert(
+    bs_fmt("page-letters", let2.step(1L, limit=65)) == "{\"done\":false,\"error\":\"page letter batch must be 1–64\"}",
+    "limit > 64 rejected",
+  )
+  debug_assert(
+    bs_fmt("archive-last", builders_stateful::Archive::new(db2).step(1L, limit=0)) == "{\"done\":false,\"error\":\"archive last batch must be 1–64\"}",
+    "limit < 1 rejected",
+  )
+
+  db2.close()
+  db1.close()
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(db_path + "-wal")
+  let _ = station_sys::unlink(db_path + "-shm")
+  let _ = station_sys::rmdir(tmp_dir)
+}

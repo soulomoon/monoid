@@ -1,0 +1,223 @@
+// Wave 6 Track 5 HubTestRig / World parity suites:
+// 1. clone.test.ts:113-130: 8-way concurrent OS-thread `station_sys::clone_file(..., excl=true)` race
+// 2. context.test.ts:92-125: lowering `context` cap via Settings on idle over-cap session immediately
+//    triggers compaction and preserves `context_before` until compaction completes, and on a running
+//    session defers compaction until the active turn ends without interrupting it.
+
+import "base_codec"
+import "builders_usage"
+import "host_sessions"
+import "sql_db"
+import "station_sys"
+
+fn suite_wave6_clone_excl_race(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let dir = station_sys::tmpdir() + "/sf-clone-excl-race-" + station_sys::random_hex(6).unwrap_or("0") + "-" + HUB_RIG_SEQ.fetch_add(1).to_string()
+    rig_assert(station_sys::mkdir_p(dir), "mkdir clone race dir")
+    let src = dir + "/src.bin"
+    let dst = dir + "/target.bin"
+    let payload_chunks : Array[String] = []
+    for _ in 0..<96 {
+      payload_chunks.push("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ")
+    }
+    let payload = payload_chunks.join("")
+    rig_assert(station_sys::write_file_atomic(src, payload.to_bytes()), "write src.bin")
+
+    let results : Channel[Result[Bool, Int]] = Channel::new(8)
+    for _ in 0..<8 {
+      let src_c = src
+      let dst_c = dst
+      let ch = results
+      spawn(s, fn() -> Unit {
+        let r = station_sys::clone_file(src_c, dst_c, true)
+        let _ = ch.send(r)
+      })
+    }
+
+    let mut ok_count = 0
+    let mut eexist_count = 0
+    for _ in 0..<8 {
+      match results.recv_timeout(5000L) {
+        Ok(Some(Ok(_))) => ok_count = ok_count + 1
+        Ok(Some(Err(code))) => {
+          rig_assert(code == -7, "expected EEXIST (-7), got " + code.to_string())
+          eexist_count = eexist_count + 1
+        }
+        _ => panic("timeout waiting for clone_file worker")
+      }
+    }
+    rig_assert(ok_count == 1, "expected exactly 1 winner, got " + ok_count.to_string())
+    rig_assert(eexist_count == 7, "expected exactly 7 EEXIST losers, got " + eexist_count.to_string())
+
+    // Verify target exists with intact bytes and zero leftover `.clone-*` temp files.
+    match station_sys::read_file_strict(dst) {
+      Ok(b) => rig_assert(b.length() == payload.length(), "dst payload length mismatch")
+      Err(_) => panic("failed reading dst")
+    }
+    match station_sys::read_dir_under_nofollow(dir, ".") {
+      Some(entries) => {
+        for e in entries {
+          let (name, _, _) = e
+          rig_assert(!name.starts_with(".clone-"), "leftover temp file: " + name)
+        }
+      }
+      None => panic("read_dir failed")
+    }
+    let _ = station_sys::unlink(src)
+    let _ = station_sys::unlink(dst)
+    let _ = station_sys::rmdir(dir)
+  })
+}
+
+fn seed_context_usage(rig : HubTestRig, key : String, tid : String, tokens : Double, id : String) -> Unit {
+  let db = rig.db()
+  let ucall = builders_usage::Call::{
+    id: id,
+    at: 1700000001000.0,
+    model: Some("claude-opus-5-5"),
+    subagent: false,
+    fast: false,
+    input: 10.0,
+    cache_read: tokens - 10.0,
+    cache_write: 0.0,
+    cache_write_long: 10.0,
+    output: 1.0,
+    calls: 1.0,
+    context: Some(tokens),
+    window: Some(1000000.0),
+    gen_ms: 0.0,
+  }
+  let ufor = builders_usage::For::{
+    turn: base_codec::json_null(),
+    person: base_codec::json_null(),
+    thread: base_codec::json_str(tid),
+    profile: base_codec::json_str("cc"),
+  }
+  let uwrite = builders_usage::Write::{
+    path: "/tmp/" + id + ".jsonl",
+    file: builders_usage::File::{ session: Some(key), offset: tokens, model: Some("claude-opus-5-5"), speed: None },
+    runtime: "claude",
+    calls: [(ucall, ufor)],
+    min_new_at: Some(1700000001000.0),
+    changed: builders_usage::DoubleCell::{ value: 1.0e30 },
+    cutoff: 0.0,
+    anchor: "",
+  }
+  rig_usage_schema(db)
+  let res = builders_usage::record_all(db, builders_usage::Schema::new(), [uwrite])
+  db.close()
+  match res {
+    Ok(_) => ()
+    Err(e) => panic("seed usage failed for " + id + ": " + e)
+  }
+}
+
+fn suite_wave6_context_lower_cap(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="ctx-lower-cap")
+
+    // Turn 1 establishes a runtime_session_id and ends idle.
+    rig_assert(rig.send_message(tid, "initial message").status == 200, "send initial")
+    let t1 = rig.wait_turn()
+    t1.set_runtime_id("claude-cap-1")
+    t1.mark_written()
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 1"))]))
+    t1.complete()
+    rig.wait_idle(key)
+
+    // Case 1 (context.test.ts:92-107): idle session holding 627,800 tokens; lowering cap to 300,000
+    // immediately triggers compaction and preserves context_before=0 until compaction completes.
+    seed_context_usage(rig, key, tid, 627800.0, "held-627800")
+    let set_rep = rig.http(host_sessions::Command::Settings(key, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(300000))]))))
+    rig_assert(set_rep.status == 200, "Settings lower cap 200: " + set_rep.body)
+
+    let tc = rig.wait_turn()
+    rig_assert(tc.key == key && tc.resume == "claude-cap-1", "auto-compact turn resumes claude-cap-1: " + tc.resume)
+    rig_assert(tc.prompt.contains("/compact"), "auto-compact turn receives /compact prompt: " + tc.prompt)
+    rig_assert(rig.session_field(key, "context") == "300000", "context cap stored as 300000")
+    rig_assert(rig.session_field(key, "context_before") == "0", "context_before preserved as 0 until compacted: " + rig.session_field(key, "context_before"))
+    tc.mark_written()
+    tc.complete()
+    rig.wait_idle(key)
+    rig_assert(rig.session_field(key, "context_before") == "", "context_before cleared to NULL after compaction: " + rig.session_field(key, "context_before"))
+
+    // Verify station posted the compaction completion notice.
+    let db = rig.db()
+    let has_compacted = match db.first("SELECT text FROM entries WHERE thread=?1 AND author_kind='station' ORDER BY n DESC LIMIT 1", [base_codec::json_str(tid)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "text") {
+        Str(t) => t.contains("compacted") || t.contains("压缩")
+        _ => false
+      }
+      _ => false
+    }
+    db.close()
+    rig_assert(has_compacted, "compaction completion notice persisted in thread")
+
+    // Case 2 (context.test.ts:109-125): lowering cap while a turn is running does NOT interrupt
+    // the active turn, keeps context_before=300000, and triggers compaction once the turn finishes.
+    rig_assert(rig.send_message(tid, "running turn").status == 200, "send running turn")
+    let t2 = rig.wait_turn()
+    t2.mark_written()
+    let set_rep2 = rig.http(host_sessions::Command::Settings(key, base_codec::json_stringify(base_codec::json_obj([("context", base_codec::json_int(200000))]))))
+    rig_assert(set_rep2.status == 200, "Settings lower cap during turn 200: " + set_rep2.body)
+    rig_assert(rig.session_field(key, "context_before") == "300000", "context_before keeps previous cap 300000 while running: " + rig.session_field(key, "context_before"))
+    let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("done 2"))]))
+    t2.complete()
+
+    let tc2 = rig.wait_turn()
+    rig_assert(tc2.key == key && tc2.prompt.contains("/compact"), "deferred auto-compact runs after active turn ends")
+    tc2.mark_written()
+    tc2.complete()
+    rig.wait_idle(key)
+    rig_assert(rig.session_field(key, "context_before") == "", "context_before cleared after deferred compaction")
+    rig.close()
+  })
+}
+
+fn suite_wave6_agent_start_errors_steer(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let rig = HubTestRig::start(w, s)
+    let (key, tid) = rig.open_chat(runtime="claude", title="start-err-steer")
+
+    // Launch failure persists a formatted station notice, records a failed turn, and leaves session idle.
+    rig.fail_next_start("claude: command not found")
+    rig_assert(rig.send_message(tid, "first prompt").status == 200, "send first prompt")
+    rig.wait_idle(key)
+    rig_assert(rig.session_field(key, "running") == "0", "session idle after start failure")
+
+    let db = rig.db()
+    let fail_turn_ok = match db.first("SELECT outcome, detail FROM turns WHERE session_key=?1 ORDER BY started_at DESC LIMIT 1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => {
+        let out = match sql_db::row_val(r, "outcome") { Str(v) => v; _ => "" }
+        let det = match sql_db::row_val(r, "detail") { Str(v) => v; _ => "" }
+        out == "failed" && det.contains("command not found")
+      }
+      _ => false
+    }
+    let notice_ok = match db.first("SELECT text FROM entries WHERE thread=?1 AND author_kind='station' ORDER BY n DESC LIMIT 1", [base_codec::json_str(tid)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "text") { Str(v) => v.contains("command not found"); _ => false }
+      _ => false
+    }
+    db.close()
+    rig_assert(fail_turn_ok, "launch failure persisted in turns table")
+    rig_assert(notice_ok, "formatted launch failure notice persisted in entries")
+
+    // Next message starts a live turn; a follow-up message during that turn steers into it without restarting.
+    rig_assert(rig.send_message(tid, "start live turn").status == 200, "send live turn")
+    let t1 = rig.wait_turn()
+    t1.mark_written()
+    rig_assert(rig.send_message(tid, "steered follow-up").status == 200, "send steered message")
+    let steered = match t1.take_steer(w, timeout_ms=2000L) {
+      Some(txt) => txt
+      None => panic("expected steered follow-up in active turn")
+    }
+    rig_assert(steered.contains("steered follow-up"), "steer payload carried message: " + steered)
+    t1.mark_written()
+
+    let _ = rig.mcp_ok(t1.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("steered ok"))]))
+    t1.complete()
+    rig.wait_idle(key)
+    rig.close()
+  })
+}

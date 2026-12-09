@@ -15,6 +15,8 @@ static int64_t g_loop_sends = 0;
 static int64_t g_loop_drops = 0;
 static int64_t g_loop_last_beta = -1;
 static int64_t g_loop_last_blen = -1;
+/* whether the last send had bytes beside it (a pointer), none of them too */
+static int64_t g_loop_last_had_bytes = -1;
 static char *g_loop_last_sent = NULL;
 static char *g_loop_last_posted = NULL;
 static pion_mbc_message_fn g_loop_on_msg = NULL;
@@ -53,6 +55,7 @@ static void loop_start(
 static void loop_send(const char *json, size_t len, const uint8_t *bytes, size_t blen) {
     g_loop_sends += 1;
     g_loop_last_blen = (int64_t)blen;
+    g_loop_last_had_bytes = bytes != NULL;
     free(g_loop_last_sent);
     g_loop_last_sent = loop_dup(json, (int64_t)len);
     if (g_loop_on_msg) {
@@ -123,6 +126,7 @@ static const pion_mbc_engine g_loopback_engine = {
     loop_screen_ack,
     loop_auth_scheme,
     loop_screen_input,
+    NULL,
 };
 
 void pion_mbc_test_install_loopback(void) {
@@ -132,6 +136,7 @@ void pion_mbc_test_install_loopback(void) {
     g_loop_drops = 0;
     g_loop_last_beta = -1;
     g_loop_last_blen = -1;
+    g_loop_last_had_bytes = -1;
     free(g_loop_last_sent);
     g_loop_last_sent = NULL;
     free(g_loop_last_posted);
@@ -156,6 +161,7 @@ int64_t pion_mbc_test_stops(void) { return g_loop_stops; }
 int64_t pion_mbc_test_sends(void) { return g_loop_sends; }
 int64_t pion_mbc_test_drops(void) { return g_loop_drops; }
 int64_t pion_mbc_test_last_blen(void) { return g_loop_last_blen; }
+int64_t pion_mbc_test_last_had_bytes(void) { return g_loop_last_had_bytes; }
 
 void *pion_mbc_test_last_posted(void) {
     const char *s = g_loop_last_posted ? g_loop_last_posted : "";

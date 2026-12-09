@@ -1,0 +1,221 @@
+import "base_codec"
+import "host_shim"
+import "station_cloud"
+import "station_mesh"
+import "station_sys"
+
+fn mesh_tools_test_plane(dir : String, home : String, gateways : Array[String], access : String) -> Plane {
+  let _ = station_sys::mkdir_mode(dir, mode=448)
+  let _ = station_sys::mkdir_mode(home, mode=448)
+  let cfg = base_codec::json_stringify(base_codec::json_obj([
+    ("tools", base_codec::json_obj([("access", base_codec::json_str(access))])),
+  ]))
+  let _ = station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), mode=384)
+  let fs = FaultFs::new()
+  let gw_arr : Array[base_codec::Json] = []
+  for g in gateways { gw_arr.push(base_codec::json_str(g)) }
+  let state_j = base_codec::json_obj([
+    ("station", base_codec::json_str("st-tools-1")),
+    ("origin", base_codec::json_str("https://api.example")),
+    ("workspace", base_codec::json_str("ws-tools")),
+    ("workspace_name", base_codec::json_str("Tools WS")),
+    ("name", base_codec::json_str("tools-station")),
+    ("relay_url", base_codec::json_str("https://relay.example")),
+    ("grant_keys", base_codec::json_obj([("keys", base_codec::json_arr([]))])),
+    ("peers", base_codec::json_arr([])),
+    ("revocations", base_codec::json_arr([])),
+    ("gateway_keys", base_codec::json_arr(gw_arr)),
+  ])
+  fs.files.set(dir + "/mesh/cloud.json", base_codec::json_stringify(state_j))
+  let store = station_cloud::CloudStore::open(dir, fs.as_fs())
+  let key = station_cloud::StationKey::{ seed: test_seed(11), id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+  Plane::{
+    net: PeerTransport::new(),
+    front: None,
+    forwards: Forwards::new(),
+    members: Members::new(),
+    gate: Gate::new(),
+    inbox: PlaneInbox::new(),
+    client: station_cloud::PresenceClient::new(store, key),
+    version: "0.1.0",
+    serial: 0L,
+    stale_open: false,
+    opening: 0L,
+    reading: 0L,
+    sending: 0L,
+    queued: [],
+    next: 0L,
+    last: "",
+    said: [],
+    watchers: [],
+    roster_latches: [],
+    said_watchers: [],
+    synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(),
+    lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []),
+    ways_sync: WaysSyncState::new(),
+    tools: PresenceTools::new(dir, home=home),
+    cloud_entry: CloudEntryWatch::new(dir + "/config.json"),
+    hub: HubRuntime::new(dir, dir + "/config.json", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(),
+    mesh_watch: None,
+    rescue: RescueSide::new(),
+  }
+}
+
+test "parity(device-tools): Plane::accepted routes comma/tools/1 ALPN (plain and hex) and enforces gateway admission" {
+  let ts = host_shim::wall_ms().to_string()
+  let dir = "/tmp/sf-mesh-tools-alpn-" + ts
+  let home = dir + "-home"
+  let p = mesh_tools_test_plane(dir, home, ["gw-allowed"], "full")
+  let f = FrontLink::new(dir + "/front.sock", 9999)
+  f.control = 1L
+  f.writing = true
+  f.remotes.set(10L, "gw-intruder")
+  f.alpns.set(10L, station_mesh::TOOLS_ALPN)
+  f.remotes.set(11L, "gw-allowed")
+  f.alpns.set(11L, base_codec::hex_encode(station_mesh::TOOLS_ALPN.to_bytes()))
+  let plane_with_front = Plane::{ ..p, front: Some(f) }
+
+  // 1. Non-gateway peer is rejected with not_a_gateway (not unserved_alpn).
+  plane_with_front.accepted(10L, 1000L, 100L)
+  debug_assert(plane_with_front.mesh_ops.tools_alpn.conns.length() == 0, "intruder not registered")
+  let mut saw_not_gw = false
+  for msg in f.queue {
+    if msg.contains("not_a_gateway") { saw_not_gw = true }
+  }
+  debug_assert(saw_not_gw, "intruder closed with not_a_gateway")
+
+  // 2. Authorized gateway on hex-encoded comma/tools/1 ALPN is admitted and issues acceptBi.
+  plane_with_front.accepted(11L, 1000L, 100L)
+  debug_assert(plane_with_front.mesh_ops.tools_alpn.conns.length() == 1, "gateway connection admitted")
+  debug_assert(plane_with_front.mesh_ops.tools_alpn.by_accept_call.length() == 1, "acceptBi issued for gateway")
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::rmdir(dir)
+  let _ = station_sys::rmdir(home)
+}
+
+test "parity(device-tools): comma/tools/1 ALPN stream end-to-end dispatch, 12 MiB cap, revocation, timeout, and EOF" {
+  let ts = host_shim::wall_ms().to_string()
+  let dir = "/tmp/sf-mesh-tools-e2e-" + ts
+  let home = dir + "-home"
+  let p = mesh_tools_test_plane(dir, home, ["gw-1"], "full")
+  let ops : Array[(String, String, Option[Bytes])] = []
+  p.gate.shell_tap = Some(fn(op : String, args : String, bytes : Option[Bytes]) -> Unit {
+    ops.push((op, args, bytes))
+  })
+
+  // Accept gateway connection -> issues conn.acceptBi
+  p.tools_alpn_accepted(100L, "gw-1", 1000L)
+  debug_assert(ops.length() == 1 && ops[0].0 == "conn.acceptBi", "acceptBi issued on connect")
+  let accept_call_1 = p.serial
+
+  // First bi-stream arrives (sid = 200) -> re-issues conn.acceptBi + issues istream.read
+  ops.clear()
+  let handled1 = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: accept_call_1, error: "", json: "{\"id\":200}", bytes: None }, 1010L)
+  debug_assert(handled1, "acceptBi completion handled")
+  debug_assert(ops.length() == 2 && ops[0].0 == "conn.acceptBi" && ops[1].0 == "istream.read", "re-issues acceptBi and reads stream")
+  let accept_call_2 = p.serial + 1L
+  let read_call_1 = p.serial
+
+  // Deliver chunked fs.write request across two reads
+  let b64 = base_codec::base64_encode("hello-mesh-tools".to_bytes())
+  let write_req = "{\"op\":\"fs.write\",\"id\":\"req-1\",\"context\":{\"workspace\":\"ws-tools\"},\"args\":{\"path\":\"sub/a.txt\",\"content_base64\":\"" + b64 + "\"}}\n"
+  let mid = write_req.length() / 2
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: read_call_1, error: "", json: "", bytes: Some(write_req.slice(0, mid).to_bytes()) }, 1020L)
+  debug_assert(ops.length() == 1 && ops[0].0 == "istream.read", "partial line requests next chunk")
+  let read_call_2 = p.serial
+
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: read_call_2, error: "", json: "", bytes: Some(write_req.slice(mid, write_req.length()).to_bytes()) }, 1030L)
+  debug_assert(ops.length() == 1 && ops[0].0 == "istream.write", "complete line dispatches and writes reply")
+  let reply_bytes = ops[0].2.unwrap_or(Bytes::new(0)).to_string()
+  debug_assert(reply_bytes.contains("\"ok\":true") && reply_bytes.ends_with("\n"), "fs.write ok reply: " + reply_bytes)
+  let write_call_1 = p.serial
+
+  // Write completes -> issues istream.finish -> stream cleaned up, parent conn stays alive
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: write_call_1, error: "", json: "", bytes: None }, 1040L)
+  debug_assert(ops.length() == 1 && ops[0].0 == "istream.finish", "finishes stream after write")
+  let finish_call_1 = p.serial
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: finish_call_1, error: "", json: "", bytes: None }, 1050L)
+  debug_assert(p.mesh_ops.tools_alpn.streams.length() == 0, "stream dropped after finish")
+  debug_assert(p.mesh_ops.tools_alpn.conns.length() == 1, "parent gateway conn stays open")
+
+  // Second bi-stream reads back the written file via fs.read
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: accept_call_2, error: "", json: "{\"id\":201}", bytes: None }, 1060L)
+  let accept_call_3 = p.serial + 1L
+  let read_call_s2 = p.serial
+  let read_req = "{\"op\":\"fs.read\",\"id\":\"req-2\",\"context\":{\"workspace\":\"ws-tools\"},\"args\":{\"path\":\"sub/a.txt\"}}\n"
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: read_call_s2, error: "", json: "", bytes: Some(read_req.to_bytes()) }, 1070L)
+  debug_assert(ops.length() == 1 && ops[0].0 == "istream.write", "fs.read replies")
+  let read_reply = ops[0].2.unwrap_or(Bytes::new(0)).to_string()
+  debug_assert(read_reply.contains("\"ok\":true") && read_reply.contains(b64), "fs.read returns written bytes: " + read_reply)
+
+  // Third bi-stream exceeds 12 MiB line limit -> invalid_request head too large
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: accept_call_3, error: "", json: "{\"id\":202}", bytes: None }, 1080L)
+  let accept_call_4 = p.serial + 1L
+  let read_call_s3 = p.serial
+  let big_chunk = Bytes::new(12 * 1024 * 1024 + 16)
+  for i in 0..<big_chunk.length() { big_chunk[i] = 65.to_byte() }
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: read_call_s3, error: "", json: "", bytes: Some(big_chunk) }, 1090L)
+  debug_assert(ops.length() == 1 && ops[0].0 == "istream.write", "oversized line writes error reply")
+  let over_reply = ops[0].2.unwrap_or(Bytes::new(0)).to_string()
+  debug_assert(over_reply.contains("\"code\":\"invalid_request\"") && over_reply.contains("head too large"), "12 MiB cap enforced: " + over_reply)
+
+  // Fourth bi-stream times out after 120 s via tools_alpn_tick, and write timeout resets the stream handle.
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: accept_call_4, error: "", json: "{\"id\":203}", bytes: None }, 2000L)
+  let accept_call_5 = p.serial + 1L
+  ops.clear()
+  p.tools_alpn_tick(2000L + 120000L)
+  let mut to_reply = ""
+  for op in ops {
+    if op.0 == "istream.write" {
+      to_reply = op.2.unwrap_or(Bytes::new(0)).to_string()
+    }
+  }
+  debug_assert(to_reply.contains("\"code\":\"invalid_request\"") && to_reply.contains("tools request timed out"), "timeout reply: " + to_reply)
+  ops.clear()
+  p.tools_alpn_tick(2000L + 120000L + 15000L)
+  let mut saw_reset = false
+  for op in ops {
+    if op.0 == "istream.reset" { saw_reset = true }
+  }
+  debug_assert(saw_reset, "write timeout must reset stream handle")
+
+  // Fifth bi-stream: revoke gateway mid-connection -> per-request re-check refuses with forbidden
+  match p.client.store.state {
+    Some(cs) => cs.gateway_keys = Some([])
+    None => ()
+  }
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: accept_call_5, error: "", json: "{\"id\":204}", bytes: None }, 3000L)
+  let read_call_s5 = p.serial
+  ops.clear()
+  let _ = p.tools_alpn_completed(None, host_shim::ShellDone::{ id: read_call_s5, error: "", json: "", bytes: Some(read_req.to_bytes()) }, 3010L)
+  debug_assert(ops.length() == 1 && ops[0].0 == "istream.write", "revoked gateway gets error reply")
+  let rev_reply = ops[0].2.unwrap_or(Bytes::new(0)).to_string()
+  debug_assert(rev_reply.contains("\"code\":\"forbidden\"") && rev_reply.contains("not a gateway"), "revoked gateway refused: " + rev_reply)
+
+  // Shutdown closes active gateway connection and cleans up temp dirs
+  ops.clear()
+  p.tools_alpn_close_all()
+  debug_assert(p.mesh_ops.tools_alpn.conns.length() == 0, "close_all clears conns")
+  let mut saw_close = false
+  for op in ops {
+    if op.0 == "conn.close" { saw_close = true }
+  }
+  debug_assert(saw_close, "close_all closes conn")
+  let _ = station_sys::unlink(home + "/sub/a.txt")
+  let _ = station_sys::rmdir(home + "/sub")
+  let _ = station_sys::rmdir(home)
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::rmdir(dir)
+}

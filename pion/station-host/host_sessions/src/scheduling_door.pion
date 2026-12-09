@@ -1,0 +1,391 @@
+import "base_codec"
+import "form"
+import "host_http"
+import "host_mesh"
+import "host_plugins"
+import "host_upkeep"
+import "sched_core"
+import "sql_db"
+import "station_rules_bridge"
+
+// The workspace's scheduler as members reach it over the mesh: its policy (GET/PUT /scheduling/policy, kept and made
+// level as scheduling_policy.pion and scheduling_sync.pion say), what this station says of itself to it (PUT
+// /scheduling/station, config.json's `scheduling`) and what pion/sched would decide (POST /scheduling/explain,
+// /scheduling/simulate), read-only. Answered on the sessions actor; a decision over the workspace as it stands now
+// waits for its stations' `describe` through the plane, never on this thread. The workspace's schedule plugins ready
+// here run in it (host_plugins `sched.pion`), loaded on the pool's thread for that evaluation alone.
+
+let SCHED_POLICY_BODY_MOST : Int = 262144
+let SCHED_STATION_BODY_MOST : Int = 65536
+let SCHED_EVAL_BODY_MOST : Int = 524288
+let SCHED_SIMULATE_MOST : Int = 100
+let SCHED_EPOCH_END : String = "the scheduling policy's epoch is at its end: no write can follow it"
+
+fn sched_reply(status : Int, fields : Array[(String,base_codec::Json)]) -> host_http::Reply {
+  reply(status,base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+fn sched_refused(status : Int, errors : base_codec::Json) -> host_http::Reply {
+  sched_reply(status,[("ok",base_codec::json_bool(false)),("errors",errors)])
+}
+
+fn sched_member(v : host_mesh::Viewer) -> Bool { v.workspace != "" && v.sub != "" }
+
+fn Remoting::scheduling_route(self : Remoting, w : World, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, path : String) -> SettingsRouted {
+  let a = settings_ask(ask)
+  match (ask.method,path) {
+    ("GET","/scheduling/policy") => self.sched_policy_route(w,owner,ask,a)
+    ("GET","/scheduling/replay-samples") => sched_replay_samples(self.db,ask,self.sched.shadow)
+    ("PUT","/scheduling/policy") => {
+      let (r,changed) = sched_policy_put(self.db,self.events,a)
+      if changed {
+        match sched_policy_read(self.db,a.viewer.workspace) { Ok(p) => self.sched_stands(a.viewer.workspace,p); Err(_) => () }
+        self.sched_sync(Some(a.viewer.workspace))
+      }
+      SettingsAnswered(r)
+    }
+    ("PUT","/scheduling/station") => {
+      let update = fn(f : (Array[(String,base_codec::Json)]) -> Result[Bool,String]) -> Result[Unit,String] { host_upkeep::update_config(w,owner.data,f) }
+      SettingsAnswered(sched_station_put(update,self.plane,a,fn() -> Unit { sched_station_changed(owner) }))
+    }
+    ("POST","/scheduling/explain") | ("POST","/scheduling/simulate") => self.sched_evaluate(w,owner,pool,ask,path == "/scheduling/simulate")
+    ("POST","/scheduling/place") => self.sched_place(w,owner,pool,ask)
+    _ => SettingsNot
+  }
+}
+
+// With what its policy in shadow would have done here (`shadowStats`, scheduling_observe.pion).
+fn sched_policy_get(db : sql_db::Db, ask : SettingsAsk, shadow : SchedShadow) -> host_http::Reply {
+  if !sched_member(ask.viewer) { return said(403,"the scheduling policy belongs to a workspace") }
+  match sched_policy_read(db,ask.viewer.workspace) {
+    Ok(p) => sched_reply(200,sched_policy_fields(p,shadow.stats(ask.viewer.workspace,p.mark()),None))
+    Err(e) => said(500,e)
+  }
+}
+
+// GET /scheduling/policy: what is kept, as `sched_policy_get` says it; where nothing is (epoch 0), with the policy
+// that stands for it now (`defaultPolicy`, scheduling_default.pion) of the workspace's stations as the directory says
+// them, else of this station alone: never refused for the directory.
+fn Remoting::sched_policy_route(self : Remoting, w : World, owner : TurnOwner, ask : host_mesh::MemberAsk, a : SettingsAsk) -> SettingsRouted {
+  let ws = a.viewer.workspace
+  let kept = match sched_policy_read(self.db,ws) { Ok(p) if sched_member(a.viewer) && p.epoch <= 0L => p; _ => return SettingsAnswered(sched_policy_get(self.db,a,self.sched.shadow)) }
+  let stats = self.sched.shadow.stats(ws,kept.mark())
+  let (here,_) = sched_here(owner.data)
+  let cfg = base_codec::json_obj(read_config_obj(w,owner.data))
+  let connects = sched_default_connects(w,owner.data,cfg,ws,here)
+  self.station_directory(Some(ws),fn(rows : Result[Array[base_codec::Json],String]) -> Unit {
+    let listed = match rows { Ok(rs) => rs; Err(_) => [sched_here_row(here,cfg)] }
+    let r = sched_reply(200,sched_policy_fields(kept,stats,Some(sched_default_policy_of(listed,cfg,connects))))
+    ask.answer(r.status,"application/json",r.body)
+  })
+  SettingsLater
+}
+
+// The workspace's last placements its policy in shadow judged here (scheduling_observe.pion `replay_lines`), as
+// `stillfail-sched replay` reads a log: NDJSON (`application/x-ndjson`), one line each, for its owners and admins
+// alone, as they change the policy: what others asked is no member's to read.
+fn sched_replay_samples(db : sql_db::Db, ask : host_mesh::MemberAsk, shadow : SchedShadow) -> SettingsRouted {
+  if !sched_member(ask.viewer) || !ask.viewer.manages() { return SettingsAnswered(said(403,"only workspace owners and admins read the scheduler's replay samples")) }
+  match sched_policy_read(db,ask.viewer.workspace) {
+    Ok(p) => { ask.answer(200,"application/x-ndjson",shadow.replay_lines(ask.viewer.workspace,p.mark(),p.policy())); SettingsLater }
+    Err(e) => SettingsAnswered(said(500,e))
+  }
+}
+
+// `{policy, expectedEpoch?, expectedHash?}` from an owner or admin of the workspace: kept at the next epoch, unless
+// another was kept since the one they read (409: a station's policy may be replaced by another of the same epoch, so
+// the hash is checked too where given). Whether it changed what is kept (the workspace's stations then told).
+fn sched_policy_put(db : sql_db::Db, events : MemberEvents, ask : SettingsAsk) -> (host_http::Reply,Bool) {
+  let v = ask.viewer
+  if !sched_member(v) || !v.manages() { return (said(403,"only workspace owners and admins can change the scheduling policy"),false) }
+  if ask.body.to_bytes().length() > SCHED_POLICY_BODY_MOST { return (said(413,"request too large"),false) }
+  let body = match body_of(ask,false) { Some(Obj(f)) => base_codec::json_obj(f); _ => return (said(400,"expected {policy, expectedEpoch?}"),false) }
+  let expected = match base_codec::json_get(body,"expectedEpoch") {
+    None | Some(Null) => None
+    Some(Num(n,_)) if n >= 0.0 && n <= 9007199254740991.0 && n.to_int64().to_double() == n => Some(n.to_int64())
+    Some(_) => return (said(400,"expectedEpoch is a whole number"),false)
+  }
+  let expected_hash = match base_codec::json_get(body,"expectedHash") {
+    None | Some(Null) => None
+    Some(Str(h)) => Some(h)
+    Some(_) => return (said(400,"expectedHash is the policy's SHA-256"),false)
+  }
+  let (text,hash) = match canonical_policy(prop(body,"policy")) {
+    Ok(c) => c
+    Err(errors) => return (sched_refused(400,errors),false)
+  }
+  if text.to_bytes().length() > SCHED_POLICY_CANONICAL_MOST { return (said(413,"the policy is larger than " + SCHED_POLICY_CANONICAL_MOST.to_string() + " bytes once normalized"),false) }
+  let ws = v.workspace
+  let stale = fn(was : SchedPolicy) -> Bool {
+    (match expected { Some(e) => e != was.epoch; None => false }) || (match expected_hash { Some(h) => h != was.hash; None => false })
+  }
+  let kept = db.tx_err(fn(t : sql_db::Db) -> Result[(SchedPolicy,SchedPolicy),String] {
+    let was = sched_policy_read(t,ws)?
+    if stale(was) { return Ok((was,was)) }
+    // (the same policy again keeps its epoch: nothing to tell)
+    if was.hash == hash { return Ok((was,was)) }
+    if was.epoch >= 9007199254740991L { return Err(SCHED_EPOCH_END) }
+    let now = SchedPolicy::{epoch:was.epoch + 1L,hash:hash,text:text}
+    match sched_policy_keep(t,ws,now) { Ok(_) => Ok((was,now)); Err(e) => Err("cannot save the scheduling policy: " + e.message) }
+  },fn(e : sql_db::SqlError) -> String { "cannot save the scheduling policy: " + e.message })
+  match kept {
+    Err(e) => (said(if e == SCHED_EPOCH_END { 409 } else { 500 },e),false)
+    Ok((was,now)) => {
+      if stale(was) { return (sched_reply(409,[("ok",base_codec::json_bool(false)),("error",base_codec::json_str("the scheduling policy was changed meanwhile: read it again")),("epoch",base_codec::json_int64(was.epoch)),("policyHash",base_codec::json_str(was.hash))]),false) }
+      let changed = !now.same(was)
+      if changed { sched_policy_kept(ws,now); sched_policy_told(events,ws,now) }
+      (sched_reply(200,now.fields(before=[("ok",base_codec::json_bool(true))])),changed)
+    }
+  }
+}
+
+// config.json's `scheduling` was changed here: the overview told, and the share woken, which says the station's labels
+// and egress group to the others (`share.autoChats`), so a profile lent to it by a selector it no longer matches is
+// taken back at once, not at its next pass.
+fn sched_station_changed(owner : TurnOwner) -> Unit {
+  overview_changed(owner)
+  match owner.borrow.share { Some(share) => share.config_changed(); None => () }
+}
+
+// Who may change config.json's `scheduling` (member_copies.pion `manages_backup`): the home workspace's managers.
+fn sched_station_editor(v : host_mesh::Viewer) -> Bool { sched_member(v) && v.home && v.manages() }
+
+// `{scheduling}` from an owner or admin of the home workspace: config.json's `scheduling` (null: none) changed by `update` (host_upkeep's
+// `update_config`), said at once to the workspace's stations and the hub through the host description, `changed` told.
+fn sched_station_put(update : ((Array[(String,base_codec::Json)]) -> Result[Bool,String]) -> Result[Unit,String], plane : Option[host_mesh::PlaneInbox], ask : SettingsAsk, changed : () -> Unit) -> host_http::Reply {
+  // (config.json is the station's, whichever workspaces it serves: its home workspace's managers change it alone)
+  if !sched_station_editor(ask.viewer) { return said(403,"only the owners and admins of this station's home workspace can change how it is scheduled") }
+  if ask.body.to_bytes().length() > SCHED_STATION_BODY_MOST { return said(413,"request too large") }
+  let given = match body_of(ask,false) {
+    Some(Obj(f)) => match base_codec::json_obj_get(f,"scheduling") { Some(s) => s; None => return said(400,"expected {scheduling}") }
+    _ => return said(400,"expected {scheduling}")
+  }
+  let scheduling = match given {
+    Null => base_codec::json_null()
+    _ => match host_upkeep::validate_station_scheduling(given) { Ok(s) => s; Err(errors) => return sched_refused(400,base_codec::json_arr(errors)) }
+  }
+  match update(fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+    if scheduling is Null { fields_drop(fields,"scheduling") } else { base_codec::json_obj_set(fields,"scheduling",scheduling) }
+    Ok(true)
+  }) { Err(e) => return said(500,e); Ok(_) => () }
+  match plane { Some(p) => p.set_host_scheduling(scheduling); None => () }
+  changed()
+  sched_reply(200,[("ok",base_codec::json_bool(true)),("scheduling",scheduling)])
+}
+
+// POST /scheduling/explain and /scheduling/simulate: the policy given (else the workspace's, else the default: over the
+// stations as they are now, the one they compile to, `sched_default_policy_of`), over the world given, else the
+// workspace's stations as they say they are now and this station's accounts. Decided on the
+// wait pool, never on this actor; refused (503) where the pool is full or the stations cannot be listed.
+fn Remoting::sched_evaluate(self : Remoting, w : World, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, simulate : Bool) -> SettingsRouted {
+  let v = ask.viewer
+  if !sched_member(v) { return SettingsAnswered(said(403,"the scheduler belongs to a workspace")) }
+  if ask.body.to_bytes().length() > SCHED_EVAL_BODY_MOST { return SettingsAnswered(said(413,"request too large")) }
+  let body = match base_codec::json_parse(ask.body) { Ok(Obj(f)) => base_codec::json_obj(f); _ => return SettingsAnswered(said(400,"invalid JSON")) }
+  let (policy,defaulted) = match sched_eval_policy(self.db,v.workspace,body) { Ok(p) => p; Err(e) => return SettingsAnswered(said(500,e)) }
+  match sched_eval_refused(policy,body,simulate) { Some(r) => return SettingsAnswered(r); None => () }
+  let now_ms = match prop(body,"nowMs") { Num(_,_) => prop(body,"nowMs"); _ => base_codec::json_int64(owner.wall_ms(w)) }
+  // (`live`: the world is the stations' as they are now, projected for each request on the pool)
+  let job = fn(world : base_codec::Json, live : Bool) -> SchedEvalJob {
+    SchedEvalJob::{ask:ask,plugins:self.plugins,ws:v.workspace,simulate:simulate,policy:base_codec::json_stringify(policy),world:base_codec::json_stringify(world),live:live,body:base_codec::json_stringify(body),now_ms:base_codec::json_stringify(now_ms)}
+  }
+  match prop(body,"world") {
+    Obj(_) => if pool.submit(SchedEvaluate(job(prop(body,"world"),false))) { SettingsLater } else { SettingsAnswered(said(503,"the station is busy; try again shortly")) }
+    _ => {
+      let ws = v.workspace
+      // (none given and none kept: the policy that stands now, of the same stations as the world, so what
+      // GET /scheduling/policy shows and this decision are one)
+      self.station_directory(Some(ws),fn(rows : Result[Array[base_codec::Json],String]) -> Unit {
+        match rows {
+          Err(e) => { let r = sched_reply(503,[("ok",base_codec::json_bool(false)),("error",base_codec::json_str("the workspace's stations could not be listed: " + e))]); ask.answer(r.status,"application/json",r.body) }
+          Ok(rs) => {
+            let live = if defaulted {
+              let (here,_) = sched_here(owner.data)
+              let cfg = base_codec::json_obj(read_config_obj(w,owner.data))
+              let p = sched_default_policy_of(rs,cfg,sched_default_connects(w,owner.data,cfg,ws,here))
+              SchedEvalJob::{..job(sched_live_input(w,self.db,owner,ws,rs),true),policy:base_codec::json_stringify(p)}
+            } else {
+              job(sched_live_input(w,self.db,owner,ws,rs),true)
+            }
+            if !pool.submit(SchedEvaluate(live)) { ask.answer(503,"application/json",said(503,"the station is busy; try again shortly").body) }
+          }
+        }
+      })
+      SettingsLater
+    }
+  }
+}
+
+// An evaluation on the wait pool, everything it needs as JSON text (nothing of the actor's crosses to its thread).
+struct SchedEvalJob {
+  ask : host_mesh::MemberAsk
+  plugins : Option[host_plugins::PluginTools]
+  ws : String
+  simulate : Bool
+  policy : String
+  // The world given, or (`live`) what pion/sched projects the stations' own world of (scheduling_world.pion).
+  world : String
+  live : Bool
+  body : String
+  now_ms : String
+}
+
+fn SchedEvalJob::run(self : SchedEvalJob, w : World, cache : host_plugins::CompiledSchedCache) -> Unit {
+  let j = fn(text : String) -> base_codec::Json { match base_codec::json_parse(text) { Ok(v) => v; Err(_) => base_codec::json_null() } }
+  // (the plugins loaded for this evaluation alone, on this thread, and let go once it is answered)
+  let plugins = sched_plugins_load(w,self.plugins,self.ws,cache)
+  let r = sched_answer_with(plugins,self.simulate,j(self.policy),j(self.world),j(self.body),j(self.now_ms),live=self.live,ws=self.ws)
+  sched_plugins_done(w,plugins)
+  self.ask.answer(r.status,"application/json",r.body)
+}
+
+// The policy an evaluation runs: the one given, else the workspace's kept one, else the default; and whether it is the
+// default (none given, none kept: one read, so a live world compiles the default the same read found).
+fn sched_eval_policy(db : sql_db::Db, ws : String, body : base_codec::Json) -> Result[(base_codec::Json,Bool),String] {
+  match prop(body,"policy") {
+    Null => match sched_policy_read(db,ws) {
+      Ok(p) if p.epoch > 0L => Ok((p.policy(),false))
+      Ok(_) => Ok((default_policy(),true))
+      Err(e) => Err(e)
+    }
+    given => Ok((given,false))
+  }
+}
+
+// What is wrong with an evaluation's shape before anything is asked (the policy itself is checked on the pool, by
+// `sched_answer`).
+fn sched_eval_refused(policy : base_codec::Json, body : base_codec::Json, simulate : Bool) -> Option[host_http::Reply] {
+  match policy { Obj(_) => (); _ => return Some(said(400,"policy is an object")) }
+  match prop(body,"world") { Null | Obj(_) => (); _ => return Some(said(400,"world is an object")) }
+  if simulate {
+    match prop(body,"requests") {
+      Arr(rs) if rs.length() > 0 && rs.length() <= SCHED_SIMULATE_MOST => None
+      _ => Some(said(400,"requests is an array of 1 to " + SCHED_SIMULATE_MOST.to_string() + " requests"))
+    }
+  } else {
+    match prop(body,"request") { Obj(_) => None; _ => Some(said(400,"expected {request, policy?, world?, nowMs?, seed?}")) }
+  }
+}
+
+// Every decision this host makes goes through one of two ways (`sched_static_gate_test`): off the sessions actor,
+// `sched_decide_with_plugins`, with the workspace's schedule plugins where they were loaded on that thread and, for a
+// live world alone, their live schedule signals; on the sessions actor, `sched_decide_actor_soft`, which runs no Wasm
+// and only adds the live signals it was handed (read from memory). A world a member gave is decided with no signal,
+// so the same input gives the same bytes on every end.
+
+// One decision off the actor; the policy, the world, the time and the seed as sched_core takes them.
+fn sched_decide_with_plugins(plugins : Option[host_plugins::SchedPlugins], live : Bool, given : Array[(String,form::Json)], request : base_codec::Json) -> base_codec::Json {
+  sched_decide_core(plugins,match plugins { Some(p) if live => p.soft; _ => [] },given,request)
+}
+
+// One decision on the sessions actor: pion/sched alone, the live signals `soft` added to its world.
+fn sched_decide_actor_soft(soft : Array[host_plugins::SoftTaint], given : Array[(String,form::Json)], request : base_codec::Json) -> base_codec::Json {
+  sched_decide_core(None,soft,given,request)
+}
+
+fn sched_decide_core(plugins : Option[host_plugins::SchedPlugins], soft : Array[host_plugins::SoftTaint], given : Array[(String,form::Json)], request : base_codec::Json) -> base_codec::Json {
+  let fields : Array[(String,form::Json)] = [("request",station_rules_bridge::base_to_form(request))]
+  for kv in given { fields.push(if kv.0 == "world" && soft.length() > 0 { ("world",sched_soft_world(kv.1,soft)) } else { kv }) }
+  let input = form::Json::Obj(fields)
+  station_rules_bridge::form_to_base(match plugins { Some(p) => p.decide(input); None => sched_core::decide_json(input) })
+}
+
+// The workspace's schedule plugins for a decision on this pool thread (`cache` its own), where the station has them.
+fn sched_plugins_load(w : World, plugins : Option[host_plugins::PluginTools], ws : String, cache : host_plugins::CompiledSchedCache) -> Option[host_plugins::SchedPlugins] {
+  match plugins { Some(p) if ws != "" => Some(p.sched_plugins(w,ws,cache)); _ => None }
+}
+
+// The workspace's schedule plugins for a decision of the stations as they are that the station acts on (a task sent,
+// a connect's chat begun): what each called comes to as it runs is kept once for the placement as its plugins are let
+// go (`sched_plugins_done`), three faults within a minute quarantining it here (host_plugins sched.pion
+// `keep_faults`). A member's question (`/scheduling/explain`, `/simulate`, `/place`) and a dry run load them with
+// `sched_plugins_load` alone.
+fn sched_plugins_live(w : World, plugins : Option[host_plugins::PluginTools], ws : String, cache : host_plugins::CompiledSchedCache) -> Option[host_plugins::SchedPlugins] {
+  let sp = sched_plugins_load(w,plugins,ws,cache)
+  match sp { Some(p) => p.keep_faults(); None => () }
+  sp
+}
+
+// Lets the plugins' memory go once the decision is made.
+fn sched_plugins_done(w : World, plugins : Option[host_plugins::SchedPlugins]) -> Unit {
+  match plugins {
+    Some(p) => { for id in p.done() { io_eprintln(w,"plugins: " + id + " still holds memory after a decision") } }
+    None => ()
+  }
+}
+
+// (`live`: `world` is a projection's input, projected for each request's runtime: a station from before, which says
+// no account summary, is taken to have one account of the runtime asked for; a compute task's world is the one
+// station_task "auto" places it in; each with its requester's fair share in workspace `ws` where the policy holds
+// people to one, as a placement reads it: scheduling_fair_share.pion)
+fn sched_answer(simulate : Bool, policy : base_codec::Json, world : base_codec::Json, body : base_codec::Json, now_ms : base_codec::Json, live : Bool = false) -> host_http::Reply {
+  sched_answer_with(None,simulate,policy,world,body,now_ms,live=live)
+}
+
+// `sched_answer`, each decision made with the workspace's schedule plugins where loaded (`sched_decide_with_plugins`).
+fn sched_answer_with(plugins : Option[host_plugins::SchedPlugins], simulate : Bool, policy : base_codec::Json, world : base_codec::Json, body : base_codec::Json, now_ms : base_codec::Json, live : Bool = false, ws : String = "") -> host_http::Reply {
+  match canonical_policy(policy) { Err(errors) => return sched_refused(400,errors); Ok(_) => () }
+  let base : Array[(String,form::Json)] = [("policy",station_rules_bridge::base_to_form(policy)),("nowMs",station_rules_bridge::base_to_form(now_ms))]
+  match prop(body,"seed") { Null => (); seed => base.push(("seed",station_rules_bridge::base_to_form(seed))) }
+  let fixed = if live { form::Json::Null } else { station_rules_bridge::base_to_form(world) }
+  let decide_one = fn(request : base_codec::Json) -> base_codec::Json {
+    let given : Array[(String,form::Json)] = []
+    for kv in base { given.push(kv) }
+    let input = if live && field(request,"kind") == "compute_task" { sched_task_explained(world) } else { world }
+    given.push(("world",if live { station_rules_bridge::base_to_form(sched_fair_world(sched_projected(input,runtime=field(request,"runtime")),policy,input,ws,request)) } else { fixed }))
+    sched_decide_with_plugins(plugins,live,given,request)
+  }
+  if !simulate {
+    let out = decide_one(prop(body,"request"))
+    let lines : Array[base_codec::Json] = []
+    for l in sched_core::explain_lines(station_rules_bridge::base_to_form(out)) { lines.push(base_codec::json_str(l)) }
+    let ok = prop(out,"ok") is Bool(true)
+    let fields : Array[(String,base_codec::Json)] = [("ok",base_codec::json_bool(ok)),("lines",base_codec::json_arr(lines)),("decision",prop(out,"decision")),("trace",prop(out,"trace"))]
+    // (what the workspace's plugins did wrong in it: said here alone, never a trap of theirs)
+    match prop(out,"pluginFaults") { Null => (); f => fields.push(("pluginFaults",f)) }
+    if !ok {
+      fields.push(("error",prop(out,"error")))
+      match prop(out,"errors") { Null => (); e => fields.push(("errors",e)) }
+    }
+    return sched_reply(if ok { 200 } else { 400 },fields)
+  }
+  let results : Array[base_codec::Json] = []
+  let by_action : Array[(String,base_codec::Json)] = []
+  let by_target : Array[(String,base_codec::Json)] = []
+  let by_tier : Array[(String,base_codec::Json)] = []
+  let mut spilled_n = 0
+  let requests = values(prop(body,"requests"))
+  for i in 0..<requests.length() {
+    let out = decide_one(requests[i])
+    let decision = prop(out,"decision")
+    let trace = prop(out,"trace")
+    let ok = prop(out,"ok") is Bool(true)
+    let action = if !ok { "error" } else if decision is Null { "off" } else { field(decision,"action") }
+    let selected = prop(decision,"selected")
+    let mut spilled = false
+    for t in values(prop(trace,"evaluatedTiers")) { if field(t,"outcome") == "spilled" { spilled = true } }
+    sched_count(by_action,action)
+    if selected is Obj(_) {
+      sched_count(by_target,field(selected,"targetId"))
+      sched_count(by_tier,field(selected,"tier"))
+    }
+    if spilled { spilled_n += 1 }
+    let row : Array[(String,base_codec::Json)] = [
+      ("index",base_codec::json_int(i)),("action",base_codec::json_str(action)),("selected",selected),
+      ("why",prop(decision,"why")),("matchedRuleId",prop(trace,"matchedRuleId")),("spilled",base_codec::json_bool(spilled)),
+    ]
+    if !ok { row.push(("error",prop(out,"error"))) }
+    match prop(out,"pluginFaults") { Arr(fs) if fs.length() > 0 => row.push(("pluginFaults",prop(out,"pluginFaults"))); _ => () }
+    results.push(base_codec::json_obj(row))
+  }
+  sched_reply(200,[
+    ("ok",base_codec::json_bool(true)),("total",base_codec::json_int(requests.length())),
+    ("summary",base_codec::json_obj([("byAction",base_codec::json_obj(by_action)),("byTarget",base_codec::json_obj(by_target)),("byTier",base_codec::json_obj(by_tier)),("spilloverCount",base_codec::json_int(spilled_n))])),
+    ("results",base_codec::json_arr(results)),
+  ])
+}
+
+fn sched_count(counts : Array[(String,base_codec::Json)], key : String) -> Unit {
+  let n = match base_codec::json_obj_get(counts,key) { Some(Num(n,_)) => n.to_int(); _ => 0 }
+  base_codec::json_obj_set(counts,key,base_codec::json_int(n + 1))
+}

@@ -1,0 +1,142 @@
+import "base_codec"
+import "builders_core"
+import "host_native"
+import "reader_data"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+import "url"
+
+// Parity tests for Wave4-M1:
+// - station/test/checkpoint.test.ts
+// - station/test/actions-run.test.ts
+
+fn ck_stat_size(path : String) -> Int64 {
+  let raw = match station_sys::stat_raw(path) { Some(s) => s; None => panic("stat_raw failed: " + path) }
+  let parts = raw.split("|")
+  debug_assert(parts.length() >= 2, "stat_raw format: " + raw)
+  let mut acc = 0L
+  let s = parts[1]
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 48 && c <= 57 { acc = acc * 10L + (c - 48).to_int64() }
+  }
+  acc
+}
+
+fn ck_json_int64(j : base_codec::Json, key : String) -> Int64 {
+  match base_codec::json_get(j, key) {
+    Some(Num(n, _)) => n.to_int64()
+    _ => -1L
+  }
+}
+
+test "parity(checkpoint): main connection leaves 1500 WAL pages uncheckpointed and Reader::checkpoint flushes all pages into main DB" {
+  let data = scratch("checkpoint-parity")
+  let path = data + "/stillfail.db"
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("Db::create: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  let before = ck_stat_size(path)
+  debug_assert(db.exec("CREATE TABLE filler (a TEXT)").is_ok(), "create filler")
+  let sb = StringBuilder::new()
+  for _ in 0..<4000 { sb.write_string("x") }
+  let payload = sb.to_string()
+  for _ in 0..<1500 {
+    debug_assert(db.run("INSERT INTO filler (a) VALUES (?1)", [base_codec::json_str(payload)]).is_ok(), "insert filler row")
+  }
+  let mid = ck_stat_size(path)
+  debug_assert(mid - before < 1000L * 4096L, "main connection must not checkpoint WAL pages into DB: delta=" + (mid - before).to_string())
+
+  let reader = reader_data::Reader::new(builders_core::ShellClient::new(), data, "/")
+  let done = match reader.checkpoint(false) {
+    Ok(j) => j
+    Err(e) => panic("reader.checkpoint failed: " + readops_core::read_error_message(e))
+  }
+  let busy = ck_json_int64(done, "busy")
+  let log_pages = ck_json_int64(done, "log")
+  let checkpointed = ck_json_int64(done, "checkpointed")
+  debug_assert(busy == 0L, "checkpoint busy must be 0, got " + busy.to_string())
+  debug_assert(log_pages >= 1500L, "checkpoint log pages >= 1500, got " + log_pages.to_string())
+  debug_assert(checkpointed == log_pages, "all WAL pages checkpointed: " + checkpointed.to_string() + " != " + log_pages.to_string())
+
+  let after = ck_stat_size(path)
+  debug_assert(after - before >= 1500L * 4096L, "main DB size must grow by >= 1500 pages after checkpoint: delta=" + (after - before).to_string())
+
+  let rows = match db.all("SELECT COUNT(*) AS n FROM filler", []) {
+    Ok(rs) => rs
+    Err(e) => panic("count filler: " + e.message)
+  }
+  let count_n = match rows[0].get("n") { Some(Num(n, _)) => n.to_int64(); _ => -1L }
+  debug_assert(rows.length() == 1 && count_n == 1500L, "main connection still reads all 1500 rows")
+  reader.close()
+  db.close()
+}
+
+test "parity(actions-run): actions_run_of URL parsing, run_group classification, job_line step priority and iso_ms" {
+  let parse = fn(s : String) -> url::Url { match url::Url::parse(s) { Ok(u) => u; Err(_) => panic("parse failed: " + s) } }
+  let run_url = parse("https://github.com/o/r/actions/runs/12345678901?check_suite_focus=true")
+  match actions_run_of(run_url) {
+    Some(r) => debug_assert(r.repository == "o/r" && r.id == "12345678901" && r.attempt is None, "run id parsed")
+    None => panic("expected actions_run_of Some")
+  }
+  let attempt_url = parse("https://github.com/o/r/actions/runs/12345678901/attempts/1/")
+  match actions_run_of(attempt_url) {
+    Some(r) => debug_assert(r.repository == "o/r" && r.id == "12345678901" && r.attempt == Some("1"), "attempt 1 parsed")
+    None => panic("expected attempt Some")
+  }
+  for bad in [
+    "https://other.com/o/r/actions/runs/1",
+    "https://github.com/o/r/actions/runs/123extra?check_suite_focus=true",
+    "https://github.com/o/r/actions/runs/12345678901/job/2",
+  ] {
+    debug_assert(actions_run_of(parse(bad)) is None, "unrelated URL rejected: " + bad)
+  }
+
+  // run_group classification matches actions-run.ts
+  debug_assert(run_group("completed", Some("success")) == "passed", "success -> passed")
+  debug_assert(run_group("completed", Some("skipped")) == "skipped", "skipped -> skipped")
+  debug_assert(run_group("completed", Some("failure")) == "failed", "failure -> failed")
+  debug_assert(run_group("completed", Some("cancelled")) == "cancelled", "cancelled -> cancelled")
+  debug_assert(run_group("completed", Some("neutral")) == "neutral", "neutral -> neutral")
+  debug_assert(run_group("in_progress", None) == "running", "in_progress -> running")
+  debug_assert(run_group("queued", None) == "queued", "queued -> queued")
+
+  // job_line extracts failed step for completed job and in_progress step for running job with #step:<n>:1 anchor
+  let target = RunAt::{ repository: "o/r", id: "12345678901", attempt: None }
+  let failed_job = base_codec::json_obj([
+    ("id", base_codec::json_int(100)),
+    ("name", base_codec::json_str("build")),
+    ("status", base_codec::json_str("completed")),
+    ("conclusion", base_codec::json_str("failure")),
+    ("steps", base_codec::json_arr([
+      base_codec::json_obj([("name", base_codec::json_str("Package app")), ("number", base_codec::json_int(3)), ("status", base_codec::json_str("completed")), ("conclusion", base_codec::json_str("success"))]),
+      base_codec::json_obj([("name", base_codec::json_str("Sign")), ("number", base_codec::json_int(4)), ("status", base_codec::json_str("completed")), ("conclusion", base_codec::json_str("failure"))]),
+    ])),
+  ])
+  let fl = job_line(target, failed_job)
+  debug_assert(field(fl, "name") == "build" && field(fl, "step") == "Sign" && field(fl, "url") == "https://github.com/o/r/actions/runs/12345678901/job/100#step:4:1", "failed job_line: " + base_codec::json_stringify(fl))
+
+  let running_job = base_codec::json_obj([
+    ("id", base_codec::json_int(99)),
+    ("name", base_codec::json_str("package")),
+    ("status", base_codec::json_str("in_progress")),
+    ("steps", base_codec::json_arr([
+      base_codec::json_obj([("name", base_codec::json_str("Package app")), ("number", base_codec::json_int(3)), ("status", base_codec::json_str("in_progress"))]),
+    ])),
+  ])
+  let rl = job_line(target, running_job)
+  debug_assert(field(rl, "name") == "package" && field(rl, "step") == "Package app" && field(rl, "url") == "https://github.com/o/r/actions/runs/12345678901/job/99#step:3:1", "running job_line: " + base_codec::json_stringify(rl))
+
+  // iso_ms parses ISO timestamps and computes exact elapsed interval (360000 ms = 6 min)
+  let run_doc = base_codec::json_obj([
+    ("run_started_at", base_codec::json_str("2026-01-01T12:00:00Z")),
+    ("updated_at", base_codec::json_str("2026-01-01T12:06:00Z")),
+  ])
+  let started = match iso_ms(run_doc, "run_started_at") { Num(n, _) => n.to_int64(); _ => -1L }
+  let finished = match iso_ms(run_doc, "updated_at") { Num(n, _) => n.to_int64(); _ => -1L }
+  debug_assert(started > 0L && finished - started == 360000L, "elapsed ms == 360000")
+}

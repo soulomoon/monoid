@@ -1,0 +1,408 @@
+import "base_codec"
+import "sql_db"
+
+// 1:1 port of `station/src/store/session-directory.ts`:
+// Reverse lookup of the directories sessions use (`sessionDirectory`, `sessionDirectoryArguments`).
+
+pub let SESSION_DIR_VERSION : Int = 1
+pub let SESSION_DIR_DIRTY_LIMIT : Int = 64
+
+pub let SESSION_DIR_DIRTY_SQL : String = "SELECT session FROM session_dir_dirty ORDER BY session LIMIT ?1"
+pub let SESSION_DIR_LIVE_MANY_SQL : String = "SELECT 1 FROM sessions INDEXED BY sessions_live WHERE archived_at IS NULL LIMIT 1 OFFSET 32"
+pub let SESSION_DIR_LIVE_FEW_SQL : String = "SELECT key, workspace FROM sessions INDEXED BY sessions_live WHERE archived_at IS NULL ORDER BY last_active_at DESC LIMIT 32"
+pub let SESSION_DIR_INITIAL_SQL : String = "SELECT 1 FROM session_dir_rows INDEXED BY session_dir_root WHERE root >= ?1 AND root < ?2 LIMIT 1"
+pub let SESSION_DIR_ARGUMENTS_SQL : String = "WITH matches AS (SELECT s.key, s.workspace, s.last_active_at, s.rowid AS ordering FROM json_each(?1) roots CROSS JOIN session_dir_rows d INDEXED BY session_dir_root ON d.root = roots.value CROSS JOIN sessions s ON s.key = d.session WHERE s.archived_at IS NULL AND s.workspace = d.root AND s.workspace <> '' AND s.workspace <> '/' AND s.workspace <> ?2 UNION SELECT s.key, s.workspace, s.last_active_at, s.rowid AS ordering FROM json_each(?3) dirty CROSS JOIN sessions s ON s.key = dirty.value WHERE s.archived_at IS NULL AND s.workspace IN (SELECT value FROM json_each(?1)) AND s.workspace <> '' AND s.workspace <> '/' AND s.workspace <> ?2) SELECT key, workspace FROM matches ORDER BY last_active_at DESC, ordering DESC"
+
+let ARGUMENT_CHARS_LIMIT : Int = 262144
+let ARGUMENT_INITIALS_LIMIT : Int = 512
+let ARGUMENT_ROOTS_LIMIT : Int = 8192
+let ARGUMENT_ROOT_CHARS_LIMIT : Int = 1048576
+
+pub struct DirectorySession {
+  pub key : Option[String]
+  pub live : Bool
+}
+
+pub fn session_directory_candidate_sql(live : Bool) -> String {
+  let arch = if live { "" } else { "NOT " }
+  let ord = if live { "DESC" } else { "ASC" }
+  "SELECT s.key FROM session_dir_rows d CROSS JOIN sessions s ON s.key = d.session WHERE d.root = ?1 AND s.archived_at IS " +
+  arch + "NULL AND (s.workspace = d.root OR s.cwd = d.root) ORDER BY s.last_active_at DESC, s.rowid " + ord + " LIMIT 1"
+}
+
+pub fn session_directory_choice_sql(count : Int, live : Bool) -> String {
+  let arch = if live { "" } else { "NOT " }
+  let ord = if live { "DESC" } else { "ASC" }
+  let sb = StringBuilder()
+  sb.write_string("SELECT s.key FROM sessions s WHERE s.key IN (")
+  for i in 0..<count {
+    if i > 0 { sb.write_string(", ") }
+    sb.write_string("?")
+    sb.write_string((i + 1).to_string())
+  }
+  let p_ws = (count + 1).to_string()
+  let p_cwd = (count + 2).to_string()
+  sb.write_string(") AND s.archived_at IS ")
+  sb.write_string(arch)
+  sb.write_string("NULL AND (s.workspace = ?")
+  sb.write_string(p_ws)
+  sb.write_string(" OR s.cwd = ?")
+  sb.write_string(p_cwd)
+  sb.write_string(") ORDER BY s.last_active_at DESC, s.rowid ")
+  sb.write_string(ord)
+  sb.write_string(" LIMIT 1")
+  sb.to_string()
+}
+
+pub fn session_directories_ready(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  if !(db.has_schema("table", "session_dir_meta")?) {
+    return Ok(false)
+  }
+  let found = db.first(
+    "SELECT 1 FROM session_dir_meta WHERE id = 1 AND version = ?1 AND phase = 1 AND NOT EXISTS (SELECT 1 FROM session_dir_dirty LIMIT 1)",
+    [base_codec::json_int(SESSION_DIR_VERSION)],
+  )?
+  Ok(found.is_some())
+}
+
+fn dir_roots_of(dir : String) -> Array[String] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[String] = []
+  let add = fn(s : String) -> Unit {
+    if s != "" && !seen.contains(s) {
+      seen.set(s, true)
+      out.push(s)
+    }
+  }
+  add(dir)
+  for i in 0..<dir.length() {
+    if dir.code_unit_at(i) == 47 {
+      if i > 0 { add(dir.slice(0, i)) }
+      add(dir.slice(0, i + 1))
+    }
+  }
+  // Stable descending sort by length (longest root first).
+  for i in 1..<out.length() {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 && out[j - 1].length() < cur.length() {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = cur
+  }
+  out
+}
+
+fn argument_owners(rows : Array[(String, String)], lines : Array[String], home : String) -> Map[String, String] {
+  let places : Array[(String, String)] = []
+  for i in 0..<rows.length() {
+    let (key, ws) = rows[i]
+    if ws == "" || ws == "/" || ws == home { continue }
+    let dir = if ws.ends_with("/") { ws } else { ws + "/" }
+    places.push((key, dir))
+  }
+  // Stable insertion sort descending by dir length, preserving activity order on ties.
+  for i in 1..<places.length() {
+    let cur = places[i]
+    let mut j = i
+    while j > 0 && places[j - 1].1.length() < cur.1.length() {
+      places[j] = places[j - 1]
+      j -= 1
+    }
+    places[j] = cur
+  }
+  let res : Map[String, String] = Map::new()
+  for i in 0..<lines.length() {
+    let line = lines[i]
+    for p in 0..<places.length() {
+      if line.contains(places[p].1) {
+        res.set(line, places[p].0)
+        break
+      }
+    }
+  }
+  res
+}
+
+fn utf8_decode_at(s : String, pos : Int) -> (Int, Int) {
+  let b0 = s.code_unit_at(pos)
+  if b0 < 0x80 {
+    return (b0, 1)
+  }
+  if (b0 & 0xE0) == 0xC0 && pos + 1 < s.length() {
+    let b1 = s.code_unit_at(pos + 1)
+    return (((b0 & 0x1F) << 6) | (b1 & 0x3F), 2)
+  }
+  if (b0 & 0xF0) == 0xE0 && pos + 2 < s.length() {
+    let b1 = s.code_unit_at(pos + 1)
+    let b2 = s.code_unit_at(pos + 2)
+    return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), 3)
+  }
+  if (b0 & 0xF8) == 0xF0 && pos + 3 < s.length() {
+    let b1 = s.code_unit_at(pos + 1)
+    let b2 = s.code_unit_at(pos + 2)
+    let b3 = s.code_unit_at(pos + 3)
+    return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), 4)
+  }
+  (0xFFFD, 1)
+}
+
+fn utf8_encode_cp(cp : Int) -> String {
+  let bs : Array[Byte] = []
+  if cp < 0x80 {
+    bs.push(cp.to_byte())
+  } else if cp < 0x800 {
+    bs.push((0xC0 | (cp >> 6)).to_byte())
+    bs.push((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    bs.push((0xE0 | (cp >> 12)).to_byte())
+    bs.push((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    bs.push((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    bs.push((0xF0 | (cp >> 18)).to_byte())
+    bs.push((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    bs.push((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    bs.push((0x80 | (cp & 0x3F)).to_byte())
+  }
+  let out = Bytes::new(bs.length())
+  for i in 0..<bs.length() { out[i] = bs[i] }
+  sql_db::decode_utf8_lossy_bytes(out)
+}
+
+fn has_nul_or_slash(lines : Array[String]) -> (Bool, Bool, Int) {
+  let mut has_slash = false
+  let mut has_nul = false
+  let mut total = 0
+  for i in 0..<lines.length() {
+    let s = lines[i]
+    total += s.length()
+    for j in 0..<s.length() {
+      let c = s.code_unit_at(j)
+      if c == 47 { has_slash = true }
+      if c == 0 { has_nul = true }
+    }
+  }
+  (has_slash, has_nul, total)
+}
+
+/// Resolves which live session workspace is named in each argument line (`session-directory.ts` `sessionDirectoryArguments`).
+/// Returns `Ok(None)` when the index is unready, dirty journal > 64, or input exceeds safety bounds.
+pub fn session_directory_arguments(
+  db : sql_db::Db,
+  lines : Array[String],
+  home : String,
+) -> Result[Option[Map[String, String]], sql_db::SqlError] {
+  let (has_slash, has_nul, total_chars) = has_nul_or_slash(lines)
+  if !has_slash {
+    return Ok(Some(Map::new()))
+  }
+  if has_nul || total_chars > ARGUMENT_CHARS_LIMIT {
+    return Ok(None)
+  }
+  db.savepoint_err("session_dir_args", fn(t : sql_db::Db) -> Result[Option[Map[String, String]], sql_db::SqlError] {
+    if t.first(SESSION_DIR_LIVE_MANY_SQL, [])?.is_none() {
+      let few_rows = t.all(SESSION_DIR_LIVE_FEW_SQL, [])?
+      let pairs : Array[(String, String)] = []
+      for i in 0..<few_rows.length() {
+        pairs.push((row_str(few_rows[i], "key", ""), row_str(few_rows[i], "workspace", "")))
+      }
+      return Ok(Some(argument_owners(pairs, lines, home)))
+    }
+    if !(t.has_schema("table", "session_dir_meta")?) {
+      return Ok(None)
+    }
+    let prepared = t.first(
+      "SELECT 1 FROM session_dir_meta WHERE id = 1 AND version = ?1 AND phase = 1",
+      [base_codec::json_int(SESSION_DIR_VERSION)],
+    )?
+    if prepared.is_none() {
+      return Ok(None)
+    }
+    let dirty_rows = t.all(SESSION_DIR_DIRTY_SQL, [base_codec::json_int(SESSION_DIR_DIRTY_LIMIT + 1)])?
+    if dirty_rows.length() > SESSION_DIR_DIRTY_LIMIT {
+      return Ok(None)
+    }
+    let initials : Map[String, Int] = Map::new()
+    for i in 0..<lines.length() {
+      let s = lines[i]
+      let mut pos = 0
+      while pos < s.length() {
+        let (cp, step) = utf8_decode_at(s, pos)
+        if cp == 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+          return Ok(None)
+        }
+        let ch = s.slice(pos, pos + step)
+        if !initials.contains(ch) {
+          initials.set(ch, cp)
+          if initials.length() > ARGUMENT_INITIALS_LIMIT {
+            return Ok(None)
+          }
+        }
+        pos += step
+      }
+    }
+    let starts : Map[String, Bool] = Map::new()
+    for ch in initials.keys() {
+      let cp = initials.get(ch).unwrap_or(0)
+      let next_cp = if cp == 0xD7FF { 0xE000 } else { cp + 1 }
+      let next_ch = utf8_encode_cp(next_cp)
+      if t.first(SESSION_DIR_INITIAL_SQL, [base_codec::json_str(ch), base_codec::json_str(next_ch)])?.is_some() {
+        starts.set(ch, true)
+      }
+    }
+    let dirty_keys : Array[base_codec::Json] = []
+    for i in 0..<dirty_rows.length() {
+      let sk = row_str(dirty_rows[i], "session", "")
+      dirty_keys.push(base_codec::json_str(sk))
+      match t.first("SELECT workspace FROM sessions WHERE key = ?1", [base_codec::json_str(sk)])? {
+        Some(r) => {
+          let ws = row_str(r, "workspace", "")
+          if ws.length() > 0 {
+            let (_, step) = utf8_decode_at(ws, 0)
+            starts.set(ws.slice(0, step), true)
+          }
+        }
+        None => ()
+      }
+    }
+    let roots_seen : Map[String, Bool] = Map::new()
+    let roots_json : Array[base_codec::Json] = []
+    let mut root_chars = 0
+    for i in 0..<lines.length() {
+      let line = lines[i]
+      let at : Array[Int] = []
+      let mut pos = 0
+      while pos < line.length() {
+        let (_, step) = utf8_decode_at(line, pos)
+        let ch = line.slice(pos, pos + step)
+        if starts.contains(ch) {
+          at.push(pos)
+        }
+        if ch == "/" {
+          for a in 0..<at.length() {
+            let start = at[a]
+            if start == pos { continue }
+            let cands = [line.slice(start, pos), line.slice(start, pos + 1)]
+            for c in 0..<cands.length() {
+              let root = cands[c]
+              if root == "" || root == "/" || root == home || roots_seen.contains(root) { continue }
+              roots_seen.set(root, true)
+              roots_json.push(base_codec::json_str(root))
+              root_chars += root.length()
+              if roots_json.length() > ARGUMENT_ROOTS_LIMIT || root_chars > ARGUMENT_ROOT_CHARS_LIMIT {
+                return Ok(None)
+              }
+            }
+          }
+        }
+        pos += step
+      }
+    }
+    if roots_json.length() == 0 {
+      return Ok(Some(Map::new()))
+    }
+    let matched = t.all(
+      SESSION_DIR_ARGUMENTS_SQL,
+      [
+        base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(roots_json))),
+        base_codec::json_str(home),
+        base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(dirty_keys))),
+      ],
+    )?
+    let pairs : Array[(String, String)] = []
+    for i in 0..<matched.length() {
+      pairs.push((row_str(matched[i], "key", ""), row_str(matched[i], "workspace", "")))
+    }
+    Ok(Some(argument_owners(pairs, lines, home)))
+  }, fn(e : sql_db::SqlError) -> sql_db::SqlError { e })
+}
+
+/// Resolves the session owning `dir` using `session_dir_rows` + bounded dirty overlay (`session-directory.ts` `sessionDirectory`).
+/// Returns `Ok(None)` when unready or dirty journal > 64.
+pub fn session_directory_lookup(db : sql_db::Db, dir : String) -> Result[Option[DirectorySession], sql_db::SqlError] {
+  if !(db.has_schema("table", "session_dir_meta")?) {
+    return Ok(None)
+  }
+  db.savepoint_err("session_dir_read", fn(t : sql_db::Db) -> Result[Option[DirectorySession], sql_db::SqlError] {
+    let prepared = t.first(
+      "SELECT 1 FROM session_dir_meta WHERE id = 1 AND version = ?1 AND phase = 1",
+      [base_codec::json_int(SESSION_DIR_VERSION)],
+    )?
+    if prepared.is_none() {
+      return Ok(None)
+    }
+    let dirty_rows = t.all(SESSION_DIR_DIRTY_SQL, [base_codec::json_int(SESSION_DIR_DIRTY_LIMIT + 1)])?
+    if dirty_rows.length() > SESSION_DIR_DIRTY_LIMIT {
+      return Ok(None)
+    }
+    let roots = dir_roots_of(dir)
+    let wanted : Map[String, Bool] = Map::new()
+    for i in 0..<roots.length() { wanted.set(roots[i], true) }
+    let changed : Map[String, Array[String]] = Map::new()
+    for i in 0..<dirty_rows.length() {
+      let sk = row_str(dirty_rows[i], "session", "")
+      match t.first("SELECT workspace, cwd FROM sessions WHERE key = ?1", [base_codec::json_str(sk)])? {
+        Some(r) => {
+          let ws = row_str(r, "workspace", "")
+          let cwd = row_str(r, "cwd", "")
+          if ws != "" && wanted.contains(ws) {
+            let list = changed.get(ws).unwrap_or([])
+            list.push(sk)
+            changed.set(ws, list)
+          }
+          if cwd != "" && cwd != ws && wanted.contains(cwd) {
+            let list = changed.get(cwd).unwrap_or([])
+            list.push(sk)
+            changed.set(cwd, list)
+          }
+        }
+        None => ()
+      }
+    }
+    let modes = [true, false]
+    for m in 0..<modes.length() {
+      let live = modes[m]
+      let cand_sql = session_directory_candidate_sql(live)
+      for i in 0..<roots.length() {
+        let root = roots[i]
+        let mut key : Option[String] = match t.first(cand_sql, [base_codec::json_str(root)])? {
+          Some(r) => Some(row_str(r, "key", ""))
+          None => None
+        }
+        match changed.get(root) {
+          Some(updates) => {
+            let choices : Array[String] = []
+            let seen : Map[String, Bool] = Map::new()
+            match key {
+              Some(k) if k != "" => { seen.set(k, true); choices.push(k) }
+              _ => ()
+            }
+            for u in 0..<updates.length() {
+              if !seen.contains(updates[u]) {
+                seen.set(updates[u], true)
+                choices.push(updates[u])
+              }
+            }
+            if choices.length() > 0 {
+              let args : Array[base_codec::Json] = []
+              for c in 0..<choices.length() { args.push(base_codec::json_str(choices[c])) }
+              args.push(base_codec::json_str(root))
+              args.push(base_codec::json_str(root))
+              key = match t.first(session_directory_choice_sql(choices.length(), live), args)? {
+                Some(r) => Some(row_str(r, "key", ""))
+                None => None
+              }
+            }
+          }
+          None => ()
+        }
+        match key {
+          Some(k) if k != "" => return Ok(Some(DirectorySession::{ key: Some(k), live: live }))
+          _ => ()
+        }
+      }
+    }
+    Ok(Some(DirectorySession::{ key: None, live: false }))
+  }, fn(e : sql_db::SqlError) -> sql_db::SqlError { e })
+}

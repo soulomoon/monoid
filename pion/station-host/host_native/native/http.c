@@ -233,7 +233,7 @@ static int exchange(const hn_request *rq, const char *method, const char *url, i
   hn_put_str(&j, url, strlen(url));
   hn_puts(&j, ",\"redirect\":\"manual\"");
   put_headers(&j, rq->headers, drop_auth);
-  const char *proxy = rq->proxy && *rq->proxy ? rq->proxy : env_proxy(url);
+  const char *proxy = rq->direct ? NULL : (rq->proxy && *rq->proxy ? rq->proxy : env_proxy(url));
   int proxied = proxy != NULL;
   if (proxied) { hn_puts(&j, ",\"proxy\":"); hn_put_str(&j, proxy, strlen(proxy)); }
   if (ca && *ca) { hn_puts(&j, ",\"caPem\":"); hn_put_str(&j, ca, strlen(ca)); }
@@ -592,4 +592,175 @@ void *hn_http_full(const char *method, const char *url, const char *headers, con
   *body_out_len = (int32_t)rs.body_len;
   hn_response_free(&rs);
   return out;
+}
+
+static void hn_copy_err(char *dst, int32_t cap, const char *msg) {
+  if (!dst || cap <= 0) return;
+  if (!msg) { dst[0] = '\0'; return; }
+  snprintf(dst, (size_t)cap, "%s", msg);
+}
+
+// Opens a long-lived HTTP(S) response stream (e.g. legacy HTTP+SSE MCP) via the shell's `stream.open`.
+// Returns a non-negative stream id on HTTP 2xx, or -1 on error / non-2xx / timeout / cancel (closing any
+// opened non-2xx stream and filling `out_status` / `out_err`).
+int64_t hn_http_stream_open(const char *method, const char *url, const char *headers,
+                            int wake, int32_t timeout_ms, int32_t *out_status,
+                            char *out_err, int32_t out_err_cap) {
+  if (out_status) *out_status = 0;
+  hn_copy_err(out_err, out_err_cap, "");
+  char *env_ca = NULL;
+  if (!hn_env_ca(&env_ca)) {
+    hn_copy_err(out_err, out_err_cap, "the CA file SSL_CERT_FILE or NODE_EXTRA_CA_CERTS names cannot be read");
+    return -1;
+  }
+  url_parts u;
+  if (!url || !parse_url(url, &u)) {
+    free(env_ca);
+    hn_copy_err(out_err, out_err_cap, "unsupported URL");
+    return -1;
+  }
+  const char *m = method && *method ? method : "GET";
+  int64_t deadline = timeout_ms > 0 ? hn_now_ms() + timeout_ms : 0;
+  hn_buf j = { 0 };
+  hn_puts(&j, "{\"method\":");
+  hn_put_str(&j, m, strlen(m));
+  hn_puts(&j, ",\"url\":");
+  hn_put_str(&j, url, strlen(url));
+  hn_puts(&j, ",\"redirect\":\"manual\"");
+  put_headers(&j, headers, 0);
+  const char *proxy = env_proxy(url);
+  if (proxy) { hn_puts(&j, ",\"proxy\":"); hn_put_str(&j, proxy, strlen(proxy)); }
+  if (env_ca && *env_ca) { hn_puts(&j, ",\"caPem\":"); hn_put_str(&j, env_ca, strlen(env_ca)); }
+  if (deadline) {
+    int64_t left = deadline - hn_now_ms();
+    hn_puts(&j, ",\"timeoutMs\":");
+    hn_put_int(&j, left > 0 ? left : 1);
+  }
+  hn_puts(&j, "}");
+  free(env_ca);
+  if (j.oom) {
+    hn_buf_free(&j);
+    hn_copy_err(out_err, out_err_cap, "out of memory");
+    return -1;
+  }
+  hn_call *c = hn_start("stream.open", j.p, j.len, NULL, 0, 0);
+  hn_buf_free(&j);
+  if (!c) {
+    hn_copy_err(out_err, out_err_cap, "the network shell did not start");
+    return -1;
+  }
+  int rc = hn_wait(&c, 1, wake, deadline);
+  if (rc != 0) {
+    hn_cancel(c);
+    hn_abandon(c);
+    hn_copy_err(out_err, out_err_cap, rc == HN_WOKEN ? "cancelled" : "timed out");
+    return -1;
+  }
+  if (hn_error(c)) {
+    hn_copy_err(out_err, out_err_cap, hn_error(c));
+    hn_release(c);
+    return -1;
+  }
+  size_t n = 0;
+  const char *a = hn_json(c, &n);
+  int64_t id = hn_int(a, n, "id", -1);
+  int status = (int)hn_int(a, n, "status", 0);
+  hn_release(c);
+  if (out_status) *out_status = (int32_t)status;
+  if (id < 0) {
+    hn_copy_err(out_err, out_err_cap, "no stream");
+    return -1;
+  }
+  if (status < 200 || status >= 300) {
+    char idj[40];
+    snprintf(idj, sizeof idj, "{\"id\":%lld}", (long long)id);
+    hn_tell("stream.close", idj);
+    char msg[64];
+    snprintf(msg, sizeof msg, "SSE connect failed: HTTP %d", status);
+    hn_copy_err(out_err, out_err_cap, msg);
+    return -1;
+  }
+  return id;
+}
+
+// Reads the next chunk from an opened stream. Sets `*out_kind`:
+//  1: data received (returns malloc'd buffer of `*out_len` bytes, or NULL if `*out_len == 0`)
+//  0: clean EOF
+// -2: cancelled via `wake`
+// -3: timed out
+// -1: error (`out_err` filled)
+void *hn_http_stream_read(int64_t stream_id, int wake, int32_t timeout_ms,
+                          int32_t *out_kind, int32_t *out_len,
+                          char *out_err, int32_t out_err_cap) {
+  if (out_kind) *out_kind = -1;
+  if (out_len) *out_len = 0;
+  hn_copy_err(out_err, out_err_cap, "");
+  if (stream_id < 0) {
+    hn_copy_err(out_err, out_err_cap, "invalid stream");
+    return NULL;
+  }
+  int64_t deadline = timeout_ms > 0 ? hn_now_ms() + timeout_ms : 0;
+  hn_buf r = { 0 };
+  hn_puts(&r, "{\"id\":");
+  hn_put_int(&r, stream_id);
+  if (deadline) {
+    int64_t left = deadline - hn_now_ms();
+    hn_puts(&r, ",\"timeoutMs\":");
+    hn_put_int(&r, left > 0 ? left : 1);
+  }
+  hn_puts(&r, "}");
+  if (r.oom) {
+    hn_buf_free(&r);
+    hn_copy_err(out_err, out_err_cap, "out of memory");
+    return NULL;
+  }
+  hn_call *c = hn_start("stream.read", r.p, r.len, NULL, 0, 0);
+  hn_buf_free(&r);
+  if (!c) {
+    hn_copy_err(out_err, out_err_cap, "the network shell did not start");
+    return NULL;
+  }
+  int rc = hn_wait(&c, 1, wake, deadline);
+  if (rc != 0) {
+    hn_cancel(c);
+    hn_abandon(c);
+    if (out_kind) *out_kind = rc == HN_WOKEN ? -2 : -3;
+    hn_copy_err(out_err, out_err_cap, rc == HN_WOKEN ? "cancelled" : "timed out");
+    return NULL;
+  }
+  if (hn_error(c)) {
+    hn_copy_err(out_err, out_err_cap, hn_error(c));
+    hn_release(c);
+    return NULL;
+  }
+  size_t bl = 0;
+  const uint8_t *piece = hn_bytes(c, &bl);
+  if (!piece) {
+    hn_release(c);
+    if (out_kind) *out_kind = 0;
+    return NULL;
+  }
+  if (bl == 0) {
+    hn_release(c);
+    if (out_kind) *out_kind = 1;
+    return NULL;
+  }
+  void *out = malloc(bl);
+  if (!out) {
+    hn_release(c);
+    hn_copy_err(out_err, out_err_cap, "out of memory");
+    return NULL;
+  }
+  memcpy(out, piece, bl);
+  hn_release(c);
+  if (out_kind) *out_kind = 1;
+  if (out_len) *out_len = (int32_t)bl;
+  return out;
+}
+
+void hn_http_stream_close(int64_t stream_id) {
+  if (stream_id < 0) return;
+  char idj[40];
+  snprintf(idj, sizeof idj, "{\"id\":%lld}", (long long)stream_id);
+  hn_tell("stream.close", idj);
 }

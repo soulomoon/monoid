@@ -10,6 +10,7 @@ import "form"
 import "js_json"
 import "lock"
 import "nodepath"
+import "station_ops"
 import "station_rules_bridge"
 
 pub let MODE_PENDING_S : Int64 = 3600.to_int64()
@@ -18,6 +19,58 @@ pub let FORMER_HOST : String = "https://ember.3720.org"
 pub let CURRENT_HOST : String = "https://app.still.fail"
 
 let OFF_LOGS_MAX : Int = 4
+
+// Authoritative per-data-dir monotonic home-workspace generation, bumped atomically in
+// `cloud.json` (`homeGen`) on `write_state` / `CloudStore::save_state` and tracked in memory
+// for legacy writers without `homeGen`. Read-only `home_workspace_gen` never mutates
+// `CloudStore`'s per-subscriber `seen_home_gen` or `last_cloud_raw`.
+let HOME_WS_STATE : Mutex[Map[String, (String, Int64)]] = Mutex::new(Map::new())
+
+fn note_in_mem_home_ws(data : String, ws : String, disk_gen : Int64) -> Int64 {
+  let m = HOME_WS_STATE.lock()
+  let next = match m.get(data) {
+    Some((prev_ws, prev_gen)) => {
+      let base = if disk_gen > prev_gen { disk_gen } else { prev_gen }
+      if prev_ws != ws && disk_gen <= prev_gen { base + 1L } else { base }
+    }
+    None => disk_gen
+  }
+  m.set(data, (ws, next))
+  HOME_WS_STATE.unlock()
+  next
+}
+
+fn read_cloud_home_gen_disk(data : String) -> Int64 {
+  match station_ops::read_text_strict(state_path(data)) {
+    Some(text) => match base_codec::json_parse(text) {
+      Ok(j) => match json_int64_opt(base_codec::json_get(j, "homeGen")) {
+        Some(g) if g >= 0L => g
+        _ => 0L
+      }
+      Err(_) => 0L
+    }
+    None => 0L
+  }
+}
+
+fn sync_station_brand(state : Option[CloudState]) -> Unit {
+  let origin : Option[String] = match state {
+    Some(s) => if s.origin.length() > 0 { Some(s.origin) } else { None }
+    None => None
+  }
+  let _ = station_ops::set_station_cloud(origin)
+}
+
+pub fn home_workspace_gen(data : String) -> Int64 {
+  let disk_gen = read_cloud_home_gen_disk(data)
+  let m = HOME_WS_STATE.lock()
+  let mem_gen = match m.get(data) {
+    Some((_, g)) => g
+    None => 0L
+  }
+  HOME_WS_STATE.unlock()
+  if disk_gen > mem_gen { disk_gen } else { mem_gen }
+}
 
 // ── Types ──
 
@@ -111,6 +164,7 @@ pub struct CloudState {
   pub mut rig_pending : Map[String, RigPendingEntry]
   pub mut rig_due : Array[String]
   pub mut full_pending : Map[String, Int64]
+  pub mut home_gen : Int64
 }
 
 pub struct KeptLock {
@@ -370,6 +424,7 @@ pub struct CloudFs {
   pub rename_file : (String, String) -> Result[Unit, String]
   pub mkdir_p : (String) -> Result[Unit, String]
   pub exists : (String) -> Bool
+  pub with_lock : Option[(String, () -> Result[Unit, String]) -> Result[Unit, String]]
 }
 
 // ── JSON parsing & serialization for CloudState ──
@@ -623,7 +678,45 @@ pub fn move_former_host_text(text : String) -> Option[String] {
 /// Parse `cloud.json` text into `CloudState` (1:1 with `readState` in `station/src/cloud/state.ts`).
 fn cloud_hub_field(raw : Option[base_codec::Json]) -> Option[base_codec::Json] {
   match raw {
-    Some(Obj(fields)) => Some(base_codec::json_obj(fields))
+    Some(Obj(fields)) => {
+      let url = match base_codec::json_obj_get(fields, "url") {
+        Some(Str(u)) => station_common::trim_ascii(u)
+        _ => ""
+      }
+      if url == "" {
+        return None
+      }
+      match base_codec::json_obj_get(fields, "workspaces") {
+        Some(Arr(items)) => {
+          let clean : Array[base_codec::Json] = []
+          for it in items {
+            match it {
+              Str(s) => {
+                let t = station_common::trim_ascii(s)
+                if t != "" {
+                  clean.push(base_codec::json_str(t))
+                }
+              }
+              _ => ()
+            }
+          }
+          if clean.length() == 0 {
+            return None
+          }
+          let out : Array[(String, base_codec::Json)] = []
+          for f in fields {
+            if f.0 == "workspaces" {
+              out.push(("workspaces", base_codec::json_arr(clean)))
+            } else {
+              out.push(f)
+            }
+          }
+          Some(base_codec::json_obj(out))
+        }
+        Some(_) => None
+        None => Some(base_codec::json_obj(fields))
+      }
+    }
     _ => None
   }
 }
@@ -793,6 +886,10 @@ pub fn parse_cloud_state(text : String) -> Result[CloudState, String] {
     rig_pending: rig_pending,
     rig_due: rig_due,
     full_pending: full_pending,
+    home_gen: match json_int64_opt(base_codec::json_obj_get(fields, "homeGen")) {
+      Some(g) if g >= 0L => g
+      _ => 0L
+    },
   })
 }
 
@@ -906,6 +1003,9 @@ pub fn serialize_cloud_state(s : CloudState) -> String {
   fields.push(("origin", base_codec::json_str(s.origin)))
   fields.push(("station", base_codec::json_str(s.station)))
   fields.push(("workspace", base_codec::json_str(s.workspace)))
+  if s.home_gen > 0L {
+    fields.push(("homeGen", base_codec::json_int64(s.home_gen)))
+  }
   fields.push(("workspace_name", base_codec::json_str(s.workspace_name)))
   match s.workspace_emoji {
     Some(e) => if e != "" { fields.push(("workspace_emoji", base_codec::json_str(e))) }
@@ -919,7 +1019,7 @@ pub fn serialize_cloud_state(s : CloudState) -> String {
   fields.push(("relay_url", base_codec::json_str(s.relay_url)))
   fields.push(("relay_urls", str_arr_to_json(s.relay_urls)))
   fields.push(("grant_keys", s.grant_keys))
-  match s.hub { Some(hub) => fields.push(("hub", hub)); None => () }
+  match cloud_hub_field(s.hub) { Some(hub) => fields.push(("hub", hub)); None => () }
   fields.push(("peers", base_codec::json_arr(s.peers)))
   fields.push(("revocations", revocations_to_json(s.revocations)))
   match s.stillfail_relays {
@@ -1028,15 +1128,55 @@ pub fn read_state(data : String, fs : CloudFs, sep : String = "/") -> Result[Opt
     Ok(Some(text)) => {
       match parse_cloud_state(text) {
         Ok(s) => Ok(Some(s))
-        Err(e) => Err(e)
+        Err(e) => Err("could not read " + path + " (invalid JSON; check whether file encryption modified it): " + e)
       }
     }
     Err(e) => Err(e)
   }
 }
 
+let CLOUD_STATE_WRITE_MUTEX : Mutex[Int] = Mutex::new(0)
+
+fn with_cloud_write_lock(
+  fs : CloudFs,
+  data : String,
+  sep : String,
+  f : () -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let _g = CLOUD_STATE_WRITE_MUTEX.lock()
+  let res = match fs.with_lock {
+    Some(locker) => locker(cloud_lock_path(data, sep=sep), f)
+    None => f()
+  }
+  CLOUD_STATE_WRITE_MUTEX.unlock()
+  res
+}
+
+fn cloud_lock_path(data : String, sep : String = "/") -> String {
+  nodepath::join(sep, [data, "mesh", "cloud.lock"])
+}
+
 pub fn write_state(data : String, s : CloudState, fs : CloudFs, sep : String = "/") -> Result[Unit, String] {
-  (fs.write_private_text)(state_path(data, sep=sep), serialize_cloud_state(s))
+  with_cloud_write_lock(fs, data, sep, fn() -> Result[Unit, String] {
+    let prev_opt = read_state(data, fs, sep=sep)?
+    let prev_gen = match prev_opt {
+      Some(p) => p.home_gen
+      None => 0L
+    }
+    let base_gen = if s.home_gen > prev_gen { s.home_gen } else { prev_gen }
+    let next_gen = match prev_opt {
+      Some(p) if p.workspace != s.workspace => base_gen + 1L
+      _ => base_gen
+    }
+    s.home_gen = next_gen
+    match (fs.write_private_text)(state_path(data, sep=sep), serialize_cloud_state(s)) {
+      Ok(_) => {
+        let _ = note_in_mem_home_ws(data, s.workspace, next_gen)
+        Ok(())
+      }
+      Err(e) => Err(e)
+    }
+  })
 }
 
 pub fn read_pending_lock(
@@ -1083,24 +1223,39 @@ fn parse_entry_array(v : Option[form::Json], strict : Bool) -> Result[Array[form
   }
 }
 
-/// Read pinned lock from `lock.json` or `locks/<ws>.json`.
-/// Returns `None` if file absent or turned off (`.off` names its genesis); `Some(KeptLock { entries: [], aside: [],
-/// state: None })` (a lock that admits nobody) if it, or the `.off` beside it, is broken or unreadable.
-pub fn read_lock(
-  data : String,
+enum LockFileState {
+  Missing
+  Text(String)
+  ReadErr
+}
+
+fn lock_file_state_eq(a : LockFileState, b : LockFileState) -> Bool {
+  match (a, b) {
+    (LockFileState::Missing, LockFileState::Missing) => true
+    (LockFileState::ReadErr, LockFileState::ReadErr) => true
+    (LockFileState::Text(x), LockFileState::Text(y)) => x == y
+    _ => false
+  }
+}
+
+fn read_lock_file_state(path : String, fs : CloudFs) -> LockFileState {
+  match (fs.read_text)(path) {
+    Ok(Some(t)) => LockFileState::Text(t)
+    Ok(None) => LockFileState::Missing
+    Err(_) => LockFileState::ReadErr
+  }
+}
+
+fn read_lock_from_state(
+  path : String,
+  raw_state : LockFileState,
   fs : CloudFs,
-  ws : Option[String] = None,
-  sep : String = "/",
   verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
 ) -> Option[KeptLock] {
-  let path = match ws {
-    None => lock_path(data, sep=sep)
-    Some(w) => joined_lock_path(data, w, sep=sep)
-  }
-  let text = match (fs.read_text)(path) {
-    Ok(Some(t)) => t
-    Ok(None) => return None
-    Err(_) => return Some(KeptLock::{ entries: [], aside: [], state: None })
+  let text = match raw_state {
+    LockFileState::Text(t) => t
+    LockFileState::Missing => return None
+    LockFileState::ReadErr => return Some(KeptLock::{ entries: [], aside: [], state: None })
   }
   let parsed = match form::parse_json(text) {
     Ok(j) => j
@@ -1149,6 +1304,24 @@ pub fn read_lock(
     }
     Err(_) => Some(KeptLock::{ entries: entries, aside: [], state: Some(state) })
   }
+}
+
+/// Read pinned lock from `lock.json` or `locks/<ws>.json`.
+/// Returns `None` if file absent or turned off (`.off` names its genesis); `Some(KeptLock { entries: [], aside: [],
+/// state: None })` (a lock that admits nobody) if it, or the `.off` beside it, is broken or unreadable.
+pub fn read_lock(
+  data : String,
+  fs : CloudFs,
+  ws : Option[String] = None,
+  sep : String = "/",
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+) -> Option[KeptLock] {
+  let path = match ws {
+    None => lock_path(data, sep=sep)
+    Some(w) => joined_lock_path(data, w, sep=sep)
+  }
+  let raw_state = read_lock_file_state(path, fs)
+  read_lock_from_state(path, raw_state, fs, verify_fn=verify_fn)
 }
 
 /// Persisted `person-chains.json` document preserving `chains`, `heard`, and `aside` losslessly
@@ -1352,6 +1525,12 @@ struct HomePlaneRoster {
   from_plane : Bool
 }
 
+struct CarriedCacheEntry {
+  lock_head : String
+  entries_len : Int
+  moved : lock::Moved
+}
+
 struct InForceCacheEntry {
   lock_head : String
   chains_fp : String
@@ -1359,6 +1538,7 @@ struct InForceCacheEntry {
   from_secs : Double
   until_secs : Double
   eff : Option[EffectiveLock]
+  word : Option[String]
 }
 
 pub struct CloudStore {
@@ -1376,6 +1556,9 @@ pub struct CloudStore {
   pub mut plane_lock_seqs : Map[String, Option[Int64]]
   pub mut plane_lock_hashes : Map[String, String]
   pub mut plane_parted : Map[String, String]
+  // presence.ts `planeTeller`'s `told`: how far each workspace's chain went as the plane was last told of it on this
+  // socket (`plane_tell`).
+  pub mut plane_told : Map[String, Int64]
   mut home_plane : Option[HomePlaneRoster]
   pub mut moved_offered : Map[String, Array[form::Json]]
   pub mut person_chains : Array[(String, Array[form::Json])]
@@ -1386,10 +1569,16 @@ pub struct CloudStore {
   mut lock_bodies : Map[String, LockBodies]
   pub bootstrap_staged_logs : Map[String, Map[String, Array[base_codec::Json]]]
   mut in_force_cache : Map[String, InForceCacheEntry]
+  mut linear_cache : Map[String, InForceCacheEntry]
+  mut carried_cache : Map[String, CarriedCacheEntry]
   pub mut skipped_rig_ws : Array[String]
   pub mut skipped_rig_frame : Option[base_codec::Json]
   mut last_cloud_raw : Option[String]
-  mut last_lock_raw : Option[String]
+  mut seen_home_gen : Int64
+  mut cached_lock_raw : LockFileState
+  mut last_lock_raw : LockFileState
+  mut joined_cached_raw : Map[String, LockFileState]
+  mut joined_lock_raw : Map[String, LockFileState]
   pub mut on_person_chains_saved : Option[() -> Unit]
 }
 
@@ -1431,11 +1620,21 @@ pub fn CloudStore::open(
     Ok(v) => v
     Err(_) => None
   }
-  let initial_lock_raw = match (fs.read_text)(lock_path(data, sep=sep)) {
-    Ok(v) => v
-    Err(_) => None
+  let lp = lock_path(data, sep=sep)
+  let initial_lock_raw = read_lock_file_state(lp, fs)
+  let initial_joined_lock_raw : Map[String, LockFileState] = Map::new()
+  match state {
+    Some(s) => {
+      for ji in 0..<s.joined.length() {
+        let jw = s.joined[ji].workspace
+        if jw != "" && jw != s.workspace {
+          initial_joined_lock_raw.set(jw, read_lock_file_state(joined_lock_path(data, jw, sep=sep), fs))
+        }
+      }
+    }
+    None => ()
   }
-  let lock = read_lock(data, fs, ws=None, sep=sep, verify_fn=verify_fn)
+  let lock = read_lock_from_state(lp, initial_lock_raw, fs, verify_fn=verify_fn)
   let pdoc = read_person_chains_doc(data, fs, sep=sep)
   let store = CloudStore::{
     data: data,
@@ -1452,6 +1651,7 @@ pub fn CloudStore::open(
     plane_lock_seqs: Map::new(),
     plane_lock_hashes: Map::new(),
     plane_parted: Map::new(),
+    plane_told: Map::new(),
     home_plane: None,
     moved_offered: Map::new(),
     person_chains: pdoc.chains,
@@ -1462,12 +1662,24 @@ pub fn CloudStore::open(
     lock_bodies: Map::new(),
     bootstrap_staged_logs: Map::new(),
     in_force_cache: Map::new(),
+    linear_cache: Map::new(),
+    carried_cache: Map::new(),
     skipped_rig_ws: [],
     skipped_rig_frame: None,
     last_cloud_raw: initial_cloud_raw,
+    seen_home_gen: match state { Some(s) => s.home_gen; None => 0L },
+    cached_lock_raw: initial_lock_raw,
     last_lock_raw: initial_lock_raw,
+    joined_cached_raw: Map::new(),
+    joined_lock_raw: initial_joined_lock_raw,
     on_person_chains_saved: None,
   }
+  let _ = note_in_mem_home_ws(
+    data,
+    match state { Some(s) => s.workspace; None => "" },
+    match state { Some(s) => s.home_gen; None => 0L },
+  )
+  sync_station_brand(state)
   store
 }
 
@@ -1498,8 +1710,16 @@ pub fn CloudStore::reload_state_if_changed(self : CloudStore) -> Bool {
     Some(s) => if s.workspace.length() > 0 { Some(s.workspace) } else { None }
     None => None
   }
+  let next_gen = match next_state {
+    Some(s) => s.home_gen
+    None => 0L
+  }
+  let gen_changed = next_gen != self.seen_home_gen
+  self.seen_home_gen = next_gen
   self.state = next_state
-  if prev_ws != next_ws {
+  let _ = note_in_mem_home_ws(self.data, next_ws.unwrap_or(""), next_gen)
+  sync_station_brand(next_state)
+  if prev_ws != next_ws || gen_changed {
     self.home_plane = None
     self.peers_current = false
   }
@@ -1516,20 +1736,104 @@ pub fn CloudStore::reload_state_if_changed(self : CloudStore) -> Bool {
   true
 }
 
-/// Reload ONLY `lock.json` from disk if its raw content changed since the last load or `keep_lock`,
-/// then re-filter the roster with `refilter(now_secs)`. Returns `false` when unchanged.
+/// Reload `lock.json` and any joined workspace `locks/<ws>.json` from disk using a strict 2x2 invariant:
+/// - `cached_lock_raw` / `joined_cached_raw` is always paired 1:1 with `lock` / `joined_locks` (updated by every cache writer including `lock_of`).
+/// - `last_lock_raw` / `joined_lock_raw` is the last persisted/notified state (never written by `lock_of`).
+/// Parsing happens from the same single read (zero TOCTOU) only when `cache_changed`, so steady-state
+/// healthy, sustained EIO, and persistent corrupt JSON all do zero repeat parses and return `false`.
 pub fn CloudStore::reload_lock_if_changed(self : CloudStore, now_secs : Double) -> Bool {
   let lp = lock_path(self.data, sep=self.sep)
-  let raw_opt = match (self.fs.read_text)(lp) {
-    Ok(v) => v
-    Err(_) => return false
+  let home_state = read_lock_file_state(lp, self.fs)
+  let home_cache_changed = !lock_file_state_eq(home_state, self.cached_lock_raw)
+  let home_notify_changed = !lock_file_state_eq(home_state, self.last_lock_raw)
+  let home_changed = home_cache_changed || home_notify_changed
+  let home_ws = match self.state {
+    Some(s) => s.workspace
+    None => ""
   }
-  if raw_opt == self.last_lock_raw {
+  let joined_ws : Array[String] = []
+  let seen_ws : Map[String, Bool] = Map::new()
+  let jl_keys = self.joined_locks.keys()
+  for i in 0..<jl_keys.length() {
+    let w = jl_keys[i]
+    if w != "" && w != home_ws && !seen_ws.contains(w) {
+      seen_ws.set(w, true)
+      joined_ws.push(w)
+    }
+  }
+  let jr_keys = self.joined_lock_raw.keys()
+  for i in 0..<jr_keys.length() {
+    let w = jr_keys[i]
+    if w != "" && w != home_ws && !seen_ws.contains(w) {
+      seen_ws.set(w, true)
+      joined_ws.push(w)
+    }
+  }
+  match self.state {
+    Some(s) => {
+      for i in 0..<s.joined.length() {
+        let w = s.joined[i].workspace
+        if w != "" && w != home_ws && !seen_ws.contains(w) {
+          seen_ws.set(w, true)
+          joined_ws.push(w)
+        }
+      }
+    }
+    None => ()
+  }
+  let changed_joined : Array[(String, String, LockFileState, Bool, Bool)] = []
+  for i in 0..<joined_ws.length() {
+    let w = joined_ws[i]
+    let jp = joined_lock_path(self.data, w, sep=self.sep)
+    let cur = read_lock_file_state(jp, self.fs)
+    let cache_changed = match self.joined_cached_raw.get(w) {
+      Some(prev_c) => !lock_file_state_eq(cur, prev_c)
+      None => false
+    }
+    let notify_changed = match self.joined_lock_raw.get(w) {
+      Some(prev_n) => !lock_file_state_eq(cur, prev_n)
+      None => {
+        let had_cached = self.joined_locks.get(w).unwrap_or(None) is Some(_)
+        let non_missing = !(cur is LockFileState::Missing)
+        non_missing || had_cached
+      }
+    }
+    if cache_changed || notify_changed {
+      changed_joined.push((w, jp, cur, cache_changed, notify_changed))
+    } else if !self.joined_lock_raw.contains(w) {
+      self.joined_lock_raw.set(w, LockFileState::Missing)
+    }
+  }
+  if !home_changed && changed_joined.length() == 0 {
     return false
   }
-  self.last_lock_raw = raw_opt
-  self.lock = read_lock(self.data, self.fs, ws=None, sep=self.sep, verify_fn=self.verify_fn)
-  self.joined_locks = Map::new()
+  if home_changed {
+    if home_cache_changed {
+      self.cached_lock_raw = home_state
+      self.lock = read_lock_from_state(lp, home_state, self.fs, verify_fn=self.verify_fn)
+    }
+    if home_notify_changed {
+      self.last_lock_raw = home_state
+    }
+    self.joined_locks = Map::new()
+    self.joined_cached_raw = Map::new()
+    self.in_force_cache.remove(self.id_of(None))
+    self.linear_cache.remove(self.id_of(None))
+    self.carried_cache.remove(self.id_of(None))
+  }
+  for i in 0..<changed_joined.length() {
+    let (w, jp, cur, cache_changed, notify_changed) = changed_joined[i]
+    if cache_changed || !self.joined_cached_raw.contains(w) {
+      self.joined_cached_raw.set(w, cur)
+      self.joined_locks.set(w, read_lock_from_state(jp, cur, self.fs, verify_fn=self.verify_fn))
+    }
+    if notify_changed {
+      self.joined_lock_raw.set(w, cur)
+    }
+    self.in_force_cache.remove(w)
+    self.linear_cache.remove(w)
+    self.carried_cache.remove(w)
+  }
   self.refilter(now_secs)
   true
 }
@@ -1549,13 +1853,33 @@ pub fn CloudStore::reload(self : CloudStore) -> Bool {
     Some(s) => if s.workspace.length() > 0 { Some(s.workspace) } else { None }
     None => None
   }
-  self.state = next_state
-  self.lock = read_lock(self.data, self.fs, ws=None, sep=self.sep, verify_fn=self.verify_fn)
-  self.last_lock_raw = match (self.fs.read_text)(lock_path(self.data, sep=self.sep)) {
-    Ok(v) => v
-    Err(_) => None
+  let next_gen = match next_state {
+    Some(s) => s.home_gen
+    None => 0L
   }
+  self.seen_home_gen = next_gen
+  self.state = next_state
+  let _ = note_in_mem_home_ws(self.data, next_ws.unwrap_or(""), next_gen)
+  sync_station_brand(next_state)
+  let lp = lock_path(self.data, sep=self.sep)
+  let home_state = read_lock_file_state(lp, self.fs)
+  self.cached_lock_raw = home_state
+  self.last_lock_raw = home_state
+  self.lock = read_lock_from_state(lp, home_state, self.fs, verify_fn=self.verify_fn)
   self.joined_locks = Map::new()
+  self.joined_cached_raw = Map::new()
+  self.joined_lock_raw = Map::new()
+  match next_state {
+    Some(s) => {
+      for ji in 0..<s.joined.length() {
+        let jw = s.joined[ji].workspace
+        if jw != "" && jw != s.workspace {
+          self.joined_lock_raw.set(jw, read_lock_file_state(joined_lock_path(self.data, jw, sep=self.sep), self.fs))
+        }
+      }
+    }
+    None => ()
+  }
   let home_changed = prev_ws != next_ws
   if home_changed {
     self.home_plane = None
@@ -1637,8 +1961,17 @@ pub fn CloudStore::lock_of(self : CloudStore, ws : Option[String]) -> Option[Kep
   if !stale && !broken_lock(cached) {
     return cached
   }
-  let read = read_lock(self.data, self.fs, ws=if home { None } else { ws }, sep=self.sep, verify_fn=self.verify_fn)
-  if home { self.lock = read } else { self.joined_locks.set(ws.unwrap_or(""), read) }
+  let path = self.lock_file(ws)
+  let raw_state = read_lock_file_state(path, self.fs)
+  let read = read_lock_from_state(path, raw_state, self.fs, verify_fn=self.verify_fn)
+  if home {
+    self.cached_lock_raw = raw_state
+    self.lock = read
+  } else {
+    let w = ws.unwrap_or("")
+    self.joined_cached_raw.set(w, raw_state)
+    self.joined_locks.set(w, read)
+  }
   read
 }
 
@@ -1683,6 +2016,19 @@ pub fn CloudStore::lock_off(self : CloudStore, ws : Option[String] = None) -> Op
   match self.lock_off_checked(ws=ws) {
     Ok(v) => v
     Err(_) => None
+  }
+}
+
+/// Whether `genesis` was locally turned off for `ws` (`.off` record lists it); unreadable `.off` fails closed.
+pub fn CloudStore::is_genesis_off(
+  self : CloudStore,
+  genesis : String,
+  ws : Option[String] = None,
+) -> Result[Bool, String] {
+  let path = self.lock_file(ws)
+  match read_off(path, self.fs)? {
+    Some(r) => Ok(station_common::str_array_contains(r.genesis, genesis))
+    None => Ok(false)
   }
 }
 
@@ -1886,7 +2232,7 @@ pub fn compute_moved_state_word(on : String, st : lock::LockState) -> Option[Str
   for i in 0..<m_keys.length() {
     let k = m_keys[i]
     match st.members.get(k) {
-      Some(mem) => m_arr.push(form::Json::Arr([form::Json::Str(k), form::Json::Str(mem.role)]))
+      Some(mem) => m_arr.push(form::Json::Arr([form::Json::Str(k), form::Json::Str(mem.role), form::Json::Str(mem.email)]))
       None => ()
     }
   }
@@ -2159,6 +2505,126 @@ pub fn CloudStore::take_bodies(
   self.bodies(ws=ws).take(self.id_of(ws), incoming, commits, fs=Some(self.fs), verify_fn=self.verify_fn, sep=self.sep)
 }
 
+fn CloudStore::carried_of_locked(
+  self : CloudStore,
+  id : String,
+  kl : KeptLock,
+  st : lock::LockState,
+) -> lock::Moved {
+  match self.carried_cache.get(id) {
+    Some(c) if c.lock_head == st.head && c.entries_len == kl.entries.length() => return c.moved
+    _ => ()
+  }
+  let m = station_rules_bridge::moved_of(kl.entries, verify_fn=self.verify_fn)
+  self.carried_cache.set(id, CarriedCacheEntry::{ lock_head: st.head, entries_len: kl.entries.length(), moved: m })
+  m
+}
+
+fn CloudStore::in_force_cached(
+  self : CloudStore,
+  now_secs : Double,
+  ws : Option[String],
+  kl : KeptLock,
+  st : lock::LockState,
+  root : String,
+) -> InForceCacheEntry {
+  let id = self.id_of(ws)
+  let bodies = self.bodies(ws=ws)
+  let chains_fp = person_chains_fingerprint(self.person_chains)
+  match self.in_force_cache.get(id) {
+    Some(c) => {
+      if c.lock_head == st.head
+      && c.chains_fp == chains_fp
+      && c.bodies_ver == bodies.version
+      && now_secs >= c.from_secs
+      && now_secs < c.until_secs
+      {
+        return c
+      }
+    }
+    None => ()
+  }
+  let chains : Array[Array[form::Json]] = []
+  let mut i = 0
+  while i < self.person_chains.length() {
+    chains.push(self.person_chains[i].1)
+    i = i + 1
+  }
+  let kept_bodies = bodies.values()
+  let m = self.carried_of_locked(id, kl, st)
+  let s4 = station_rules_bridge::state4_carried(id, m, chains, kept_bodies, now_secs, verify_fn=self.verify_fn)
+  let (eff, word) : (Option[EffectiveLock], Option[String]) = if s4.on == "off" {
+    (None, compute_moved_state_word("off", s4.lock))
+  } else if s4.on == "on" {
+    let w = compute_moved_state_word("on", s4.lock)
+    (Some(EffectiveLock::{ state: Some(s4.lock), waiting: false, word: w }), w)
+  } else {
+    let wait_s4 = station_rules_bridge::state4(id, root, [], [], now_secs, verify_fn=self.verify_fn)
+    let w = compute_moved_state_word(s4.on, wait_s4.lock)
+    (Some(EffectiveLock::{ state: Some(wait_s4.lock), waiting: true, word: w }), w)
+  }
+  let (from_s, until_s) = compute_web_window(self.person_chains, st, now_secs)
+  let entry = InForceCacheEntry::{
+    lock_head: st.head,
+    chains_fp: chains_fp,
+    bodies_ver: bodies.version,
+    from_secs: from_s,
+    until_secs: until_s,
+    eff: eff,
+    word: word,
+  }
+  self.in_force_cache.set(id, entry)
+  entry
+}
+
+/// `ws`'s state where its chain did not move and binds members to their own logs (`persons`; 1:1 with `Cloud.linearOf`
+/// in `station/src/cloud/state.ts`): each bound member's app devices as their log kept here says them now, the chain's
+/// copies of them dropped, and the web pages their log approves beside the chain's own, which stay by their entries; a
+/// member whose log is not kept let in by no app device of theirs until it comes. Made again when the chain or a log
+/// kept changed, or the clock passed a bound web page's `at - web_skew_secs` or `exp`. None where it binds nobody.
+fn CloudStore::linear_cached(
+  self : CloudStore,
+  now_secs : Double,
+  ws : Option[String],
+  kl : KeptLock,
+  st : lock::LockState,
+) -> Option[InForceCacheEntry] {
+  let moved = match st.moved {
+    Some(_) => true
+    None => false
+  }
+  if st.disabled || moved || st.persons.length() == 0 {
+    return None
+  }
+  let id = self.id_of(ws)
+  let chains_fp = person_chains_fingerprint(self.person_chains)
+  match self.linear_cache.get(id) {
+    Some(c) => {
+      if c.lock_head == st.head && c.chains_fp == chains_fp && now_secs >= c.from_secs && now_secs < c.until_secs {
+        return Some(c)
+      }
+    }
+    None => ()
+  }
+  let chains : Array[Array[form::Json]] = []
+  for i in 0..<self.person_chains.length() {
+    chains.push(self.person_chains[i].1)
+  }
+  let r = station_rules_bridge::resolve_linear_persons(st, kl.entries, chains, now_secs, verify_fn=self.verify_fn)
+  let word = compute_moved_state_word("linear", r.lock)
+  let entry = InForceCacheEntry::{
+    lock_head: st.head,
+    chains_fp: chains_fp,
+    bodies_ver: 0,
+    from_secs: r.from,
+    until_secs: r.until,
+    eff: Some(EffectiveLock::{ state: Some(r.lock), waiting: false, word: word }),
+    word: word,
+  }
+  self.linear_cache.set(id, entry)
+  Some(entry)
+}
+
 /// Effective lock state in force for `ws` (1:1 with `Cloud.locked` in `station/src/cloud/state.ts`).
 /// `now_secs` is required (never defaults to 0.0) so web-device `exp` and `web_skew_secs` are always enforced.
 /// When the pinned chain ends in `moved {root}`, computes effective state via `state4_moved`:
@@ -2176,54 +2642,11 @@ pub fn CloudStore::locked(
     None => return Some(EffectiveLock::{ state: None, waiting: false, word: None })
   }
   match st.moved {
-    None => Some(EffectiveLock::{ state: Some(st), waiting: false, word: Some(st.head) })
-    Some(root) => {
-      let id = self.id_of(ws)
-      let bodies = self.bodies(ws=ws)
-      let chains_fp = person_chains_fingerprint(self.person_chains)
-      match self.in_force_cache.get(id) {
-        Some(c) => {
-          if c.lock_head == st.head
-          && c.chains_fp == chains_fp
-          && c.bodies_ver == bodies.version
-          && now_secs >= c.from_secs
-          && now_secs < c.until_secs
-          {
-            return c.eff
-          }
-        }
-        None => ()
-      }
-      let chains : Array[Array[form::Json]] = []
-      let mut i = 0
-      while i < self.person_chains.length() {
-        chains.push(self.person_chains[i].1)
-        i = i + 1
-      }
-      let kept_bodies = bodies.values()
-      let s4 = station_rules_bridge::state4_moved(id, kl.entries, chains, kept_bodies, now_secs, verify_fn=self.verify_fn)
-      let eff : Option[EffectiveLock] = if s4.on == "off" {
-        None
-      } else if s4.on == "on" {
-        Some(EffectiveLock::{ state: Some(s4.lock), waiting: false, word: compute_moved_state_word("on", s4.lock) })
-      } else {
-        let wait_s4 = station_rules_bridge::state4(id, root, [], [], now_secs, verify_fn=self.verify_fn)
-        Some(EffectiveLock::{ state: Some(wait_s4.lock), waiting: true, word: compute_moved_state_word(s4.on, wait_s4.lock) })
-      }
-      let (from_s, until_s) = compute_web_window(self.person_chains, st, now_secs)
-      self.in_force_cache.set(
-        id,
-        InForceCacheEntry::{
-          lock_head: st.head,
-          chains_fp: chains_fp,
-          bodies_ver: bodies.version,
-          from_secs: from_s,
-          until_secs: until_s,
-          eff: eff,
-        },
-      )
-      eff
+    None => match self.linear_cached(now_secs, ws, kl, st) {
+      Some(c) => c.eff
+      None => Some(EffectiveLock::{ state: Some(st), waiting: false, word: Some(st.head) })
     }
+    Some(root) => self.in_force_cached(now_secs, ws, kl, st, root).eff
   }
 }
 
@@ -2251,7 +2674,8 @@ pub fn CloudStore::list(
         i = i + 1
       }
       let kept_bodies = self.bodies(ws=ws).values()
-      let s4 = station_rules_bridge::state4_moved(id, kl.entries, chains, kept_bodies, now_secs, verify_fn=self.verify_fn)
+      let m = self.carried_of_locked(id, kl, st)
+      let s4 = station_rules_bridge::state4_carried(id, m, chains, kept_bodies, now_secs, verify_fn=self.verify_fn)
       if s4.on == "on" || s4.on == "off" {
         Some(EffectiveLock::{ state: Some(s4.lock), waiting: false, word: compute_moved_state_word(s4.on, s4.lock) })
       } else {
@@ -2262,9 +2686,38 @@ pub fn CloudStore::list(
   }
 }
 
-/// The person logs `ws`'s state is made of where its chain moved (1:1 with `Cloud.needs` in
-/// `station/src/cloud/state.ts`): empty when no lock is pinned, disabled, or unmoved; otherwise
-/// contains `root`, every person log bound in the effective `state4_moved` state, and every kept
+/// A word that changes whenever the state in force in `ws` does where its chain moved ("" where it did not):
+/// 1:1 with `Cloud.forceWord` in `station/src/cloud/state.ts`, told to devices with the chain's head
+/// (`lock_events.pion`) so they read again as a member's log or a statement body comes.
+/// Reuses `in_force_cache` (including `"off"` state) so hot-path `members_changed` never re-verifies signatures.
+pub fn CloudStore::force_word(
+  self : CloudStore,
+  now_secs : Double,
+  ws : Option[String] = None,
+) -> String {
+  let kl = match self.lock_of(ws) {
+    Some(l) => l
+    None => return ""
+  }
+  let st = match kl.state {
+    Some(s) => s
+    None => return ""
+  }
+  if st.disabled {
+    return ""
+  }
+  match st.moved {
+    None => match self.linear_cached(now_secs, ws, kl, st) {
+      Some(c) => c.word.unwrap_or("?")
+      None => ""
+    }
+    Some(root) => self.in_force_cached(now_secs, ws, kl, st, root).word.unwrap_or("?")
+  }
+}
+
+/// The person logs `ws`'s state is made of (1:1 with `Cloud.needs` in `station/src/cloud/state.ts`): empty when no
+/// lock is pinned or it is disabled; where its chain did not move, each log it binds a member by (`linear_cached`);
+/// where it moved, `root`, every person log bound in the effective `state4_moved` state, and every kept
 /// personal log carrying a `kind == "ws"` statement tagged for `(ws_id, genesis)`.
 pub fn CloudStore::needs(
   self : CloudStore,
@@ -2285,7 +2738,29 @@ pub fn CloudStore::needs(
   }
   let root = match st.moved {
     Some(r) => r
-    None => return out
+    None => {
+      // (one that did not move: each log a member still in the list stands bound by, as the rules read the bindings,
+      // `linear_cached`)
+      match self.linear_cached(now_secs, ws, kl, st) {
+        Some(c) => match c.eff {
+          Some(eff) => match eff.state {
+            Some(ls) => {
+              let keys = ls.persons.keys()
+              for i in 0..<keys.length() {
+                match ls.persons.get(keys[i]) {
+                  Some(g) => if g.length() > 0 { out.set(g, true) }
+                  None => ()
+                }
+              }
+            }
+            None => ()
+          }
+          None => ()
+        }
+        None => ()
+      }
+      return out
+    }
   }
   let id = self.id_of(ws)
   let chains : Array[Array[form::Json]] = []
@@ -2295,7 +2770,8 @@ pub fn CloudStore::needs(
     i = i + 1
   }
   let kept_bodies = self.bodies(ws=ws).values()
-  let s4 = station_rules_bridge::state4_moved(id, kl.entries, chains, kept_bodies, now_secs, verify_fn=self.verify_fn)
+  let m = self.carried_of_locked(id, kl, st)
+  let s4 = station_rules_bridge::state4_carried(id, m, chains, kept_bodies, now_secs, verify_fn=self.verify_fn)
   out.set(root, true)
   let pkeys = s4.lock.persons.keys()
   i = 0
@@ -3027,6 +3503,9 @@ pub fn CloudStore::grant_keys(
 
 pub fn CloudStore::left_joined(self : CloudStore, ws : String) -> Unit {
   self.plane_lock_seqs.remove(ws)
+  // Intentionally stricter than Node: drop any pending moved-lock offer on workspace leave so stale
+  // offers cannot linger across leave/rejoin; `plane_lock_seqs` is cleared above, so rejoining re-delivers it.
+  let _ = self.moved_offered.remove(ws)
 }
 
 pub let MONOID_ORIGIN : String = "https://app.monoid.build"
@@ -3085,21 +3564,36 @@ pub fn CloudStore::switch_to_monoid_origin(
 pub fn CloudStore::save_state(self : CloudStore) -> Result[Unit, String] {
   match self.state {
     Some(s) => {
-      let body = serialize_cloud_state(s)
-      match (self.fs.write_private_text)(state_path(self.data, sep=self.sep), body) {
-        Ok(_) => {
-          self.last_cloud_raw = Some(body)
-          Ok(())
+      if self.last_cloud_raw == Some(serialize_cloud_state(s)) { return Ok(()) }
+      with_cloud_write_lock(self.fs, self.data, self.sep, fn() -> Result[Unit, String] {
+        let prev_opt = read_state(self.data, self.fs, sep=self.sep)?
+        let prev_gen = match prev_opt {
+          Some(p) => p.home_gen
+          None => self.seen_home_gen
         }
-        Err(e) => Err(e)
-      }
+        let base_gen = if s.home_gen > prev_gen { s.home_gen } else { prev_gen }
+        let next_gen = match prev_opt {
+          Some(p) if p.workspace != s.workspace => base_gen + 1L
+          _ => base_gen
+        }
+        s.home_gen = next_gen
+        let body = serialize_cloud_state(s)
+        match (self.fs.write_private_text)(state_path(self.data, sep=self.sep), body) {
+          Ok(_) => {
+            self.last_cloud_raw = Some(body)
+            self.seen_home_gen = next_gen
+            let _ = note_in_mem_home_ws(self.data, s.workspace, next_gen)
+            sync_station_brand(Some(s))
+            Ok(())
+          }
+          Err(e) => Err(e)
+        }
+      })
     }
     None => Ok(())
   }
 }
 
-/// The lock's state after entry `h`, built from the nearest cached state in `states` along its parents.
-/// 1:1 with `stateAt` in `station/src/cloud/state.ts`.
 /// The lock's state after entry `h`, built from the nearest cached state in `states` along its parents.
 /// Fails closed with `Err(reason)` on missing parent, cycle, or invalid ancestor (never returns `None`
 /// to silently bypass clock/signature checks on long chains).
@@ -3538,11 +4032,20 @@ pub fn CloudStore::keep_lock(
       let _ = (self.fs.remove_file)(reset_receipt_path(path))
       if home {
         self.lock = None
-        self.last_lock_raw = None
+        self.cached_lock_raw = LockFileState::Missing
+        self.last_lock_raw = LockFileState::Missing
       } else {
         match ws {
-          Some(w) => self.joined_locks.set(w, None)
-          None => self.lock = None
+          Some(w) => {
+            self.joined_locks.set(w, None)
+            self.joined_cached_raw.set(w, LockFileState::Missing)
+            self.joined_lock_raw.set(w, LockFileState::Missing)
+          }
+          None => {
+            self.lock = None
+            self.cached_lock_raw = LockFileState::Missing
+            self.last_lock_raw = LockFileState::Missing
+          }
         }
       }
       // The `disable` is committed once `.off` names it (read_lock goes by `.off`): a lock.json left behind is
@@ -3553,8 +4056,20 @@ pub fn CloudStore::keep_lock(
       match (self.fs.write_private_text)(path, lock_body) {
         Ok(_) => {
           let _ = (self.fs.remove_file)(reset_receipt_path(path))
-          if ws is None {
-            self.last_lock_raw = Some(lock_body)
+          if home {
+            self.cached_lock_raw = LockFileState::Text(lock_body)
+            self.last_lock_raw = LockFileState::Text(lock_body)
+          } else {
+            match ws {
+              Some(w) => {
+                self.joined_cached_raw.set(w, LockFileState::Text(lock_body))
+                self.joined_lock_raw.set(w, LockFileState::Text(lock_body))
+              }
+              None => {
+                self.cached_lock_raw = LockFileState::Text(lock_body)
+                self.last_lock_raw = LockFileState::Text(lock_body)
+              }
+            }
           }
         }
         Err(e) => return Err(e)
@@ -3655,14 +4170,18 @@ pub fn CloudStore::succeed(self : CloudStore, ws : String, demote_old_home : Boo
     }
     j = j + 1
   }
-  self.lock = read_lock(self.data, self.fs, ws=None, sep=self.sep, verify_fn=self.verify_fn)
-  self.last_lock_raw = match (self.fs.read_text)(lock_path(self.data, sep=self.sep)) {
-    Ok(v) => v
-    Err(_) => None
-  }
+  let lp_succ = lock_path(self.data, sep=self.sep)
+  let next_home_state = read_lock_file_state(lp_succ, self.fs)
+  self.cached_lock_raw = next_home_state
+  self.last_lock_raw = next_home_state
+  self.lock = read_lock_from_state(lp_succ, next_home_state, self.fs, verify_fn=self.verify_fn)
   self.joined_locks.remove(ws)
+  self.joined_cached_raw.remove(ws)
+  self.joined_lock_raw.remove(ws)
   if demote_old_home && old_home != "" && old_home != ws {
     self.joined_locks.remove(old_home)
+    self.joined_cached_raw.remove(old_home)
+    self.joined_lock_raw.remove(old_home)
   }
   self.plane_lock_seqs.remove(ws)
   Ok(true)

@@ -1,0 +1,562 @@
+// Parity tests for `station/test/replica-low-disk.test.ts:249-258` and
+// `station/test/replica-stations.test.ts` (multi-station 30-day offline catch-up & keeper handover).
+
+import "base_codec"
+import "crypto"
+import "builders_core"
+import "builders_replica"
+import "host_mesh"
+import "host_native"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_sys"
+
+fn rs_put_copy(root : String, gen_dir : String, ws : String, origin : String, head_json : base_codec::Json, batch_names : Array[String]) -> Unit {
+  let gen = jstr(head_json, "gen")
+  for bn in batch_names {
+    let body = rw3_read_bytes(gen_dir + "/log/" + bn)
+    debug_assert(kept_put(root, ws, origin, gen, "batch", bn, body).is_ok(), "kept_put batch " + bn)
+  }
+  let head_bytes = rw3_read_bytes(gen_dir + "/head.json")
+  match kept_put(root, ws, origin, gen, "head", "head.json", head_bytes) {
+    Ok(_) => ()
+    Err(e) => panic("kept_put head.json: " + e)
+  }
+}
+
+test "parity(replica-low-disk): multi-peer Copies::targets failover skips DISK_LOW peer to stand-in and recovers on healthy hello" {
+  let (parent, data) = rw3_tmp("ld-failover")
+  let ws = RW3_HOME
+  let origin = RW3_ORIGIN
+  let p1 = "1111111111111111111111111111111111111111111111111111111111111111"
+  let p2 = "2222222222222222222222222222222222222222222222222222222222222222"
+  let p3 = "3333333333333333333333333333333333333333333333333333333333333333"
+  let of_map : Map[String, Array[String]] = Map::new()
+  of_map.set(ws, [origin, p1, p2, p3])
+  let inbox = host_mesh::PlaneInbox::new()
+  let handle = rw3_make_handle(data)
+  let c = Copies::{
+    data: data, real: data, plane: inbox, handle: handle, stop: handle.stop, exports: Channel::new(1),
+    here: origin, home: ws, known_rosters: true, of: of_map, workspaces: [ws],
+    placed: "", said: "", places_due: false, places_at: -1L, places_tries: 0, disk_at: -1L,
+    backup: station_replica::read_backup_config(base_codec::json_null()),
+    told_sessions: [], told_threads: [], removed_sessions: [], removed_threads: [], marks: [],
+    want_transcripts: false, gather_at: -1L, transcripts_at: -1L, retry_at: -1L, export_tries: 0,
+    heads: Map::new(), keeping: Map::new(), levelling: 0, relevel: Map::new(),
+    accepts: Map::new(), old: Map::new(), online: Map::new(), hellos: Map::new(), next: 0L, hand_at: -1L, hand_tries: 0, hand_backoff: Map::new(), peer_zstd: Map::new(), clock_ms: None,
+  }
+
+  // Initial targets pick the first 2 rendezvous peers (replica_copies == 2).
+  let t0 = c.targets(ws)
+  debug_assert(t0.length() == 2, "initial targets picks 2 keepers: " + t0.length().to_string())
+  let low_peer = t0[0]
+  let healthy_peer = t0[1]
+
+  // Primary keeper refuses with DISK_LOW_REFUSAL -> Copies::on_level_error marks accepts=false and fails over to stand-in.
+  let k_low = c.keeping_of(ws + "\n" + low_peer)
+  let mut failover_targets : Array[String] = []
+  c.on_level_error(
+    ws,
+    low_peer,
+    k_low,
+    Failed::{ why: DISK_LOW_REFUSAL, unreached: false },
+    fn() -> Int64 { 1000L },
+    None,
+    "",
+    "low_peer",
+    fn(_was_away : Bool) -> (String, Bool) { ("error", true) },
+    fn(_msg : String) -> Unit { () },
+    fn() -> Unit { failover_targets = c.targets(ws) },
+  )
+  debug_assert(c.accepts.get(low_peer) == Some(false), "low_peer marked accepts=false immediately")
+  debug_assert(failover_targets.length() == 2 && failover_targets[0] == healthy_peer, "failover immediately replaces low_peer with [healthy_peer, standin]")
+  let standin = failover_targets[1]
+  debug_assert(standin != low_peer && standin != healthy_peer, "stand-in is the 3rd peer")
+
+  // Stand-in keeper receives the replica while low_peer receives 0 puts.
+  let standin_root = data + "/standin-keeper"
+  let gen_id = "mx6n7cah-11223344"
+  let head_bytes = station_replica::head_to_bytes(station_replica::Head::{
+    v: 1, origin: origin, workspace: ws, gen: gen_id, name: "standin", data_dir: "/d",
+    made: 1L, to: 1L, batches: [], files: Map::new(), transcript_files: None,
+    transcript_manifest: None, partial: false, chats: 1, messages: 1, bytes: 10L, runs: [],
+  })
+  debug_assert(kept_put(standin_root, ws, origin, gen_id, "head", "head.json", head_bytes).is_ok(), "standin accepts put")
+  let held = kept_held(standin_root, ws, origin)
+  debug_assert(held.gens.length() == 1 && held.gens[0].gen == gen_id, "standin holds non-empty head after failover")
+
+  // When low_peer recovers (accepts=true), targets returns to the 2 primary keepers.
+  c.accepts.set(low_peer, true)
+  let _ = c.keeping.remove(ws + "\n" + low_peer)
+  let t2 = c.targets(ws)
+  debug_assert(t2.length() == 2 && t2[0] == low_peer, "targets returns to 2 primary keepers after recovery")
+
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "parity(replica-stations): 30-day offline catch-up and keeper handover when roster changes restores losslessly" {
+  let (parent, data) = rw3_tmp("stations-handover")
+  let src_data = data + "/station-a"
+  debug_assert(station_sys::mkdir_p(src_data), "mkdir station-a")
+  debug_assert(host_native::acquire_shell(src_data), "acquire_shell")
+  let db_path = src_data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+
+  // Day 0: Station A writes initial chat and exports to Keeper B.
+  let _ = rw3_insert_chat(db, src_data, "chat:day0", None, 5)
+  let shell = builders_core::ShellClient::new(None)
+  let replica_dir = src_data + "/replica"
+  let mut fake_now = 1700000000000.0
+  let exp = match builders_replica::Exporter::new(shell, "/", db_path, replica_dir, src_data, RW3_ORIGIN, fn() -> Double { fake_now }) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "station-a")]))
+  let p0 = match exp.pass(rw3_nothing_told()) { Ok(v) => v; Err(e) => panic("day0 pass: " + e) }
+  let head0_jv = match rw3_jget(match rw3_jget(p0, "heads") { Some(h) => h; None => panic("heads0") }, RW3_HOME) { Some(h) => h; None => panic("head0") }
+  let head0 = match base_codec::json_parse(js_json::stringify(head0_jv)) { Ok(j) => j; Err(e) => panic(e) }
+  let gen = jstr(head0, "gen")
+  let batches0 : Array[String] = []
+  match base_codec::json_get(head0, "batches") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(s) => batches0.push(s); _ => () } } }
+    _ => ()
+  }
+  let keeper_b = data + "/keeper-b"
+  rs_put_copy(keeper_b, replica_dir + "/own/" + RW3_HOME + "/" + gen, RW3_HOME, RW3_ORIGIN, head0, batches0)
+  let held_b0 = kept_held(keeper_b, RW3_HOME, RW3_ORIGIN)
+  debug_assert(held_b0.gens.length() == 1 && held_b0.gens[0].gen == gen, "Keeper B holds day-0 copy")
+
+  // Day 30 (+30 days offline): Station A adds new chats; roster replaces Keeper B with Keeper C.
+  fake_now = fake_now + 30.0 * 86400.0 * 1000.0
+  let _ = rw3_insert_chat(db, src_data, "chat:day30-a", None, 8)
+  let _ = rw3_insert_chat(db, src_data, "chat:day30-b", None, 7)
+  let p30 = match exp.pass(rw3_nothing_told()) { Ok(v) => v; Err(e) => panic("day30 pass: " + e) }
+  let head30_jv = match rw3_jget(match rw3_jget(p30, "heads") { Some(h) => h; None => panic("heads30") }, RW3_HOME) { Some(h) => h; None => panic("head30") }
+  let head30 = match base_codec::json_parse(js_json::stringify(head30_jv)) { Ok(j) => j; Err(e) => panic(e) }
+  let batches30 : Array[String] = []
+  match base_codec::json_get(head30, "batches") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(s) => batches30.push(s); _ => () } } }
+    _ => ()
+  }
+  debug_assert(batches30.length() > batches0.length(), "day-30 export produced additional batches")
+
+  // Roster handover: select_keeper_targets now selects Keeper C instead of offline Keeper B.
+  let st_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let targets = station_replica::select_keeper_targets(RW3_HOME, RW3_ORIGIN, [RW3_ORIGIN, st_c], "auto", [], Map::new(), Map::new())
+  debug_assert(targets == [st_c], "roster handover selects Keeper C")
+
+  // Keeper C catches up full 30-day history; old Keeper B forgets the workspace when no longer in it.
+  let keeper_c = data + "/keeper-c"
+  rs_put_copy(keeper_c, replica_dir + "/own/" + RW3_HOME + "/" + gen, RW3_HOME, RW3_ORIGIN, head30, batches30)
+  // Put a copy under keeper-b-data/replicas and verify kept_forget_workspaces removes it cleanly.
+  let kb_data = data + "/keeper-b-data"
+  rs_put_copy(kept_root(kb_data), replica_dir + "/own/" + RW3_HOME + "/" + gen, RW3_HOME, RW3_ORIGIN, head30, batches30)
+  kept_forget_workspaces(kb_data, [])
+  let held_b_after = kept_held(kept_root(kb_data), RW3_HOME, RW3_ORIGIN)
+  debug_assert(held_b_after.gens.length() == 0, "Keeper B forgot removed workspace copy")
+
+  // Restore into a fresh station from Keeper C's copy -> all 20 entries (5 + 8 + 7) recovered losslessly!
+  let into = data + "/restored"
+  debug_assert(station_sys::mkdir_p(into + "/restore/copy/" + gen + "/log"), "mkdir restored log")
+  debug_assert(station_sys::mkdir_p(into + "/restore/copy/files"), "mkdir restored files")
+  for bn in batches30 {
+    let bytes = match kept_read(keeper_c, RW3_HOME, RW3_ORIGIN, gen, bn) { Ok(Some(b)) => b; _ => panic("read batch " + bn) }
+    debug_assert(station_sys::write_file_atomic(into + "/restore/copy/" + gen + "/log/" + bn, bytes), "stage batch " + bn)
+  }
+  let head_bytes = match kept_read(keeper_c, RW3_HOME, RW3_ORIGIN, gen, "head.json") { Ok(Some(b)) => b; _ => panic("read head") }
+  debug_assert(station_sys::write_file_atomic(into + "/restore/copy/" + gen + "/head.json", head_bytes), "stage head")
+  let ready = "{\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"" + gen + "\",\"name\":\"station-a\",\"from\":\"keeper-c\"}"
+  debug_assert(station_sys::write_file_atomic(into + "/restore/ready.json", ready.to_bytes()), "write ready")
+  let db_to = rw3_open_db(into + "/stillfail.db")
+  db_to.close()
+  match builders_replica::take_back(shell, "/", into, into + "/stillfail.db", fake_now) {
+    Ok(Some(_)) => ()
+    Ok(None) => panic("take_back returned None")
+    Err(e) => panic("take_back failed: " + e)
+  }
+  let chk = match sql_db::Db::attach(into + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let restored_n = match chk.first("SELECT COUNT(*) AS n FROM entries", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(restored_n == 20, "all 20 entries across 30 days restored losslessly, got " + restored_n.to_string())
+  chk.close()
+  exp.close()
+  db.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "replica-transcript parity: production Copies transcript sweep retry backoff scheduler and in-flight pass cancellation on stop" {
+  let (parent, data) = rw3_tmp("tr-sched")
+  let ws = RW3_HOME
+  let origin = RW3_ORIGIN
+  let inbox = host_mesh::PlaneInbox::new()
+  let handle = rw3_make_handle(data)
+  let of_map : Map[String, Array[String]] = Map::new()
+  of_map.set(ws, [origin])
+  let c = Copies::{
+    data: data, real: data, plane: inbox, handle: handle, stop: handle.stop, exports: Channel::new(1),
+    here: origin, home: ws, known_rosters: true, of: of_map, workspaces: [ws],
+    placed: "", said: "", places_due: false, places_at: -1L, places_tries: 0, disk_at: -1L,
+    backup: station_replica::read_backup_config(base_codec::json_null()),
+    told_sessions: [], told_threads: [], removed_sessions: [], removed_threads: [], marks: [],
+    want_transcripts: false, gather_at: -1L, transcripts_at: -1L, retry_at: -1L, export_tries: 0,
+    heads: Map::new(), keeping: Map::new(), levelling: 0, relevel: Map::new(),
+    accepts: Map::new(), old: Map::new(), online: Map::new(), hellos: Map::new(), next: 0L, hand_at: -1L, hand_tries: 0, hand_backoff: Map::new(), peer_zstd: Map::new(), clock_ms: None,
+  }
+
+  // 1. Session change schedules transcript sweep at now + TRANSCRIPT_GATHER_MS (30s) and gather at now + GATHER_MS (1s).
+  let mut now_ms = 10000L
+  c.told("[{\"type\":\"session\",\"key\":\"chat:tr-1\"}]", now_ms)
+  debug_assert(c.transcripts_at == now_ms + TRANSCRIPT_GATHER_MS, "transcript sweep scheduled at +30s")
+  debug_assert(c.gather_at == now_ms + GATHER_MS, "gather scheduled at +1s")
+
+  // 2. Transcript sweep sets want_transcripts=true; when pass_export fails, want_transcripts is preserved
+  // via merge(told) and retry_after_failure_at applies exponential backoff RETRY_MS * 2^n capped at RETRY_MOST_MS.
+  c.want_transcripts = true
+  let res1 = c.pass_export_with(
+    fn() -> Int64 { now_ms },
+    fn(ask : base_codec::Json) -> Result[base_codec::Json, String] {
+      debug_assert(jtrue(jget(ask, "told"), "transcripts"), "first pass carries transcripts:true")
+      Err("transient exporter failure")
+    },
+    fn(_msg : String) -> Unit { () },
+  )
+  debug_assert(res1.is_none(), "failed export returns None")
+  debug_assert(c.want_transcripts, "want_transcripts preserved after failed pass")
+  debug_assert(c.told_sessions.length() == 1 && c.told_sessions[0] == "chat:tr-1", "told_sessions preserved after failed pass")
+  debug_assert(c.export_tries == 1 && c.retry_at == now_ms + RETRY_MS, "backoff try 1 = RETRY_MS")
+
+  now_ms += RETRY_MS
+  let res2 = c.pass_export_with(
+    fn() -> Int64 { now_ms },
+    fn(_ask : base_codec::Json) -> Result[base_codec::Json, String] { Err("still failing") },
+    fn(_msg : String) -> Unit { () },
+  )
+  debug_assert(res2.is_none(), "second failure returns None")
+  debug_assert(c.export_tries == 2 && c.retry_at == now_ms + RETRY_MS * 2L, "backoff try 2 = 2 * RETRY_MS")
+
+  // Recovery clears retry_at, export_tries, and want_transcripts.
+  now_ms += RETRY_MS * 2L
+  let res3 = c.pass_export_with(
+    fn() -> Int64 { now_ms },
+    fn(ask : base_codec::Json) -> Result[base_codec::Json, String] {
+      debug_assert(jtrue(jget(ask, "told"), "transcripts"), "retry pass still carries transcripts:true")
+      Ok(base_codec::json_obj([("heads", base_codec::json_obj([])), ("more", base_codec::json_bool(false))]))
+    },
+    fn(_msg : String) -> Unit { () },
+  )
+  debug_assert(res3.is_some(), "recovered export returns Some")
+  debug_assert(c.export_tries == 0 && c.retry_at == -1L && !c.want_transcripts, "recovery resets backoff and want_transcripts")
+
+  // 3. In-flight pass cancellation while ask_export is actively waiting on reply (replica-transcript.test.ts:1078):
+  // stopped() is false on entry and first poll, so ask_export queues ExportAsk and enters reply.recv_timeout(250ms),
+  // then stopped() flips true mid-wait -> exits immediately with "station stopping".
+  let mid_exports : Channel[ExportAsk] = Channel::new(2)
+  let mut checks = 0
+  let mid_res = ask_export(mid_exports, fn() -> Bool {
+    checks += 1
+    checks >= 3
+  }, base_codec::json_obj([("type", base_codec::json_str("pass"))]))
+  match mid_res {
+    Err(e) => debug_assert(e == "station stopping", "mid-wait cancel returns station stopping: " + e)
+    Ok(_) => panic("mid-wait cancelled ask_export must not succeed")
+  }
+  debug_assert(checks >= 3, "ask_export actually waited past entry guard into active recv_timeout loop")
+  match mid_exports.recv_timeout(0L) {
+    Ok(Some(queued)) => debug_assert(queued.line.contains("\"type\":\"pass\""), "ExportAsk was actively queued in flight")
+    _ => panic("expected in-flight ExportAsk in exports channel")
+  }
+
+  // 4. Pre-entry stop guard also refuses immediately when stopped via CopiesHandle::stop().
+  handle.stop()
+  match c.export(base_codec::json_obj([("type", base_codec::json_str("pass"))])) {
+    Err(e) => debug_assert(e == "station stopping", "stop cancels export immediately: " + e)
+    Ok(_) => panic("stopped Copies must not run export")
+  }
+
+  // 5. In-flight pass resolving with Ok(non-empty heads, more:true) after stop() must NOT update heads,
+  // notify S3, return workspaces to level, or schedule another pass (copies_pass.pion:122).
+  c.workspaces.push("ws-stop")
+  c.backup.s3.push(station_replica::NormalizedS3Target::{
+    id: "s3-1",
+    name: "s3-1",
+    endpoint: "https://s3.example.com",
+    region: "auto",
+    bucket: "bk",
+    prefix: "",
+    force_path_style: true,
+    access_key_id: "ak",
+    secret_access_key: "sk",
+    encryption_key: "",
+    include_transcripts: false,
+  })
+  let stop_head = station_replica::Head::{
+    v: station_replica::replica_version,
+    origin: "orig-stop",
+    workspace: "ws-stop",
+    gen: "1000-abcdef01",
+    name: "Stop WS",
+    data_dir: "/d",
+    made: 1L,
+    to: 1L,
+    batches: ["0000000001-0000000001-abcdef01.ndjson.zst"],
+    files: Map::new(),
+    transcript_files: None,
+    transcript_manifest: None,
+    partial: false,
+    chats: 1,
+    messages: 1,
+    bytes: 10L,
+    runs: [],
+  }
+  let stop_head_json = station_replica::head_to_json(stop_head)
+  debug_assert(station_replica::as_head(stop_head_json).is_some(), "mock stop head must be accepted by as_head")
+  let non_empty_after_stop = base_codec::json_obj([
+    ("heads", base_codec::json_obj([("ws-stop", stop_head_json)])),
+    ("more", base_codec::json_bool(true)),
+  ])
+  let res5 = c.pass_export_with(
+    fn() -> Int64 { now_ms + 1000L },
+    fn(_ask : base_codec::Json) -> Result[base_codec::Json, String] { Ok(non_empty_after_stop) },
+    fn(_msg : String) -> Unit { () },
+  )
+  debug_assert(res5.is_none(), "post-stop Ok pass must return None")
+  debug_assert(c.heads.get("ws-stop").is_none(), "post-stop Ok pass must not update heads")
+  debug_assert(c.gather_at == -1L, "post-stop Ok pass with more:true must not schedule another pass")
+  let s3_pending = c.handle.s3.pending.lock()
+  let s3_count = s3_pending.length()
+  c.handle.s3.pending.unlock()
+  debug_assert(s3_count == 0, "post-stop Ok pass must not notify S3")
+
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "replica-node-hardening parity: read_verified_own rejects hash mismatch with 0 bytes and returns immutable snapshot against in-place disk mutation" {
+  let (parent, dir) = rw3_tmp("vf-hardening")
+  let file = dir + "/blob.bin"
+  debug_assert(station_sys::write_file_atomic(file, "SENSITIVE-TAMPERED-PAYLOAD".to_bytes()), "write tampered")
+  let wrong_hash = crypto::sha256_hex("EXPECTED-DIFFERENT".to_bytes())
+  match read_verified_own(file, wrong_hash, PLACE_MOST) {
+    Err(e) => debug_assert(e.contains("hash mismatch"), "mismatch rejected with 0 bytes: " + e)
+    Ok(_) => panic("read_verified_own must reject hash mismatch")
+  }
+
+  let good = "VERIFIED-IMMUTABLE-SNAPSHOT-DATA".to_bytes()
+  let good_hash = crypto::sha256_hex(good)
+  debug_assert(station_sys::write_file_atomic(file, good), "write good")
+  let id_before = dir_identity(file)
+  debug_assert(id_before != "", "dir_identity(file) must return non-empty dev:ino before mutation")
+  let snap = match read_verified_own(file, good_hash, PLACE_MOST) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("expected snapshot bytes")
+    Err(e) => panic("read_verified_own good failed: " + e)
+  }
+  // Mutate the file IN PLACE on the same inode via write_at (no rename/replace): returned snapshot stays immutable.
+  debug_assert(
+    station_sys::write_at(file, 0L, "IN-PLACE-MUTATED-ATTACKER-BYTES!".to_bytes(), false, None, None, false).is_ok(),
+    "in-place write_at mutation",
+  )
+  let id_after = dir_identity(file)
+  debug_assert(id_after != "" && id_before == id_after, "in-place mutation must preserve same (dev, ino): " + id_before + " vs " + id_after)
+  debug_assert(station_sys::read_file_strict(file).unwrap_or(Bytes::new(0)).to_string() == "IN-PLACE-MUTATED-ATTACKER-BYTES!", "disk bytes mutated in place")
+  debug_assert(snap.to_string() == "VERIFIED-IMMUTABLE-SNAPSHOT-DATA", "snapshot unaffected by same-inode in-place mutation")
+  let _ = remove_tree_under_root(parent, dir)
+}
+
+test "replica-manifest parity: stage_restore_copy fails closed on tampered manifest leaf hash mismatch and take_back reports exact outcome.missing == 1" {
+  let (parent, data) = rw3_tmp("manifest-bring")
+  let src_data = data + "/src"
+  debug_assert(station_sys::mkdir_p(src_data + "/transcripts/agy"), "mkdir transcripts")
+  debug_assert(host_native::acquire_shell(src_data), "acquire_shell")
+  let src_db_path = src_data + "/stillfail.db"
+  let src_db = rw3_open_db(src_db_path)
+  let tr_path = src_data + "/transcripts/agy/tr-1.jsonl"
+  let mut tr_body = ""
+  for i in 0..<40 { tr_body = tr_body + "{\"type\":\"step\",\"i\":" + i.to_string() + ",\"payload\":\"transcript-chunk-data-0123456789abcdef\"}\n" }
+  debug_assert(station_sys::write_file_atomic(tr_path, tr_body.to_bytes()), "write transcript")
+  debug_assert(
+    src_db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,runtime_session_id,token,created_at,last_active_at,ws) VALUES('chat:m1','chat','thread','agy','default',?1,'tr-1','tok-m1',1,1,NULL)", [base_codec::json_str(src_data + "/sessions/chat/m1/workspace")])?
+      let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'chat','CHAT','1.1','Manifest Chat','p@x',1)", [])?
+      let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:m1','chat',1)", [])?
+      let _ = t.run("INSERT INTO entries(thread,n,ts,author_kind,author,kind,text,at) VALUES(1,1,'1.1','person','p@x','message','hello manifest',10)", [])?
+      Ok(())
+    }).is_ok(),
+    "seed src db",
+  )
+  let shell = builders_core::ShellClient::new(None)
+  let replica_dir = src_data + "/replica"
+  let exp = match builders_replica::Exporter::new(shell, "/", src_db_path, replica_dir, src_data, RW3_ORIGIN, fn() -> Double { 1000.0 }, chunk_bytes=512, compact_heads=true) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "src")]))
+  let mut p = match exp.pass(rw3_nothing_told()) { Ok(v) => v; Err(e) => panic("pass1: " + e) }
+  let tr_told = match js_json::parse("{\"sessions\":[\"chat:m1\"],\"threads\":[1],\"removedSessions\":[],\"removedThreads\":[],\"transcripts\":[\"chat:m1\"],\"noTranscripts\":false}") { Ok(v) => v; Err(e) => panic(e) }
+  p = match exp.pass(tr_told) { Ok(v) => v; Err(e) => panic("pass2: " + e) }
+  let heads = match rw3_jget(p, "heads") { Some(h) => h; None => panic("heads") }
+  let head_jv = match rw3_jget(heads, RW3_HOME) { Some(h) => h; None => panic("head") }
+  let head_json = match base_codec::json_parse(js_json::stringify(head_jv)) { Ok(j) => j; Err(e) => panic(e) }
+  let head = match station_replica::as_head(head_json) { Some(h) => h; None => panic("as_head") }
+  let root_hash = match head.transcript_manifest { Some(r) => r; None => panic("expected compact transcriptManifest") }
+  let loaded = match station_replica::load_transcript_manifest(root_hash, fn(h : String, _m : Int) -> Result[Option[Bytes], String] {
+    match station_sys::read_file_strict(replica_dir + "/manifests/" + h) { Ok(b) => Ok(Some(b)); Err(_) => Ok(None) }
+  }) { Ok(l) => l; Err(e) => panic("load_transcript_manifest: " + e) }
+  let chunk_keys = loaded.files.keys()
+  debug_assert(chunk_keys.length() >= 2, "expected >=2 transcript chunks, got " + chunk_keys.length().to_string())
+  let missing_chunk = chunk_keys[0]
+
+  // Build blob map of manifest root/leaves + all chunks except missing_chunk.
+  let blobs : Map[String, Bytes] = Map::new()
+  blobs.set(root_hash, rw3_read_bytes(replica_dir + "/manifests/" + root_hash))
+  for lh in loaded.leaf_hashes { blobs.set(lh, rw3_read_bytes(replica_dir + "/manifests/" + lh)) }
+  for ck in chunk_keys {
+    if ck != missing_chunk {
+      blobs.set(ck, rw3_read_bytes(replica_dir + "/chunks/" + ck))
+    }
+  }
+  let held_files : Map[String, Bool] = Map::new()
+  for k in blobs.keys() { held_files.set(k, true) }
+  let gen_dir = replica_dir + "/own/" + RW3_HOME + "/" + head.gen
+
+  // 1) Missing single transcript chunk -> stage_restore_copy succeeds and take_back reports exact outcome.missing == 1.
+  let ok_dir = data + "/ok-bring"
+  debug_assert(station_sys::mkdir_p(ok_dir), "mkdir ok_dir")
+  let ok_db = rw3_open_db(ok_dir + "/stillfail.db")
+  ok_db.close()
+  match stage_restore_copy(ok_dir, RW3_HOME, RW3_ORIGIN, head.gen, "peer", head, true, held_files, fn(g : String, name : String) -> Result[Option[Bytes], (String, String)] {
+    if g != "" { Ok(Some(rw3_read_bytes(gen_dir + "/log/" + name))) } else { Ok(blobs.get(name)) }
+  }) {
+    Ok(_) => ()
+    Err((r, why)) => panic("missing single transcript chunk failed stage_restore_copy: " + r + ": " + why)
+  }
+  match builders_replica::take_back(shell, "/", ok_dir, ok_dir + "/stillfail.db", 2000.0) {
+    Ok(Some(_)) => ()
+    Ok(None) => panic("take_back returned None")
+    Err(e) => panic("take_back failed: " + e)
+  }
+  let restored_raw = match station_sys::read_file_strict(ok_dir + "/replica/restored.json") { Ok(b) => b.to_string(); Err(_) => panic("restored.json missing") }
+  let restored_j = match base_codec::json_parse(restored_raw) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(jget(restored_j, "error") is Null, "missing chunk restore error must be null: " + restored_raw)
+  let miss_n = match base_codec::json_get(restored_j, "missing") { Some(Num(n, _)) => n.to_int(); _ => -1 }
+  debug_assert(miss_n == 1, "expected exact outcome.missing == 1, got " + miss_n.to_string() + " raw=" + restored_raw)
+
+  // 2) Tampered manifest leaf -> stage_restore_copy MUST fail closed with hash mismatch!
+  let bad_leaf = loaded.leaf_hashes[0]
+  let bad_dir = data + "/bad-bring"
+  debug_assert(station_sys::mkdir_p(bad_dir), "mkdir bad_dir")
+  let bad_res = stage_restore_copy(bad_dir, RW3_HOME, RW3_ORIGIN, head.gen, "peer", head, true, held_files, fn(g : String, name : String) -> Result[Option[Bytes], (String, String)] {
+    if g != "" { Ok(Some(rw3_read_bytes(gen_dir + "/log/" + name))) }
+    else if name == bad_leaf { Ok(Some("tampered-leaf".to_bytes())) }
+    else { Ok(blobs.get(name)) }
+  })
+  match bad_res {
+    Err((_, why)) => debug_assert(why.contains("hash mismatch") || why.contains("mismatch"), "corrupted manifest leaf fails with mismatch: " + why)
+    Ok(_) => panic("stage_restore_copy must fail closed on tampered manifest leaf")
+  }
+  src_db.close()
+  host_native::release_shell()
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "parity(replica-stations): bounded offline backoff (<=154 asks/day) and Copies::targets dual-keeper failover while newcomer is unreachable" {
+  let (parent, data) = rw3_tmp("stations-backoff-dual")
+  let ws = RW3_HOME
+  let origin = RW3_ORIGIN
+  let p1 = "1111111111111111111111111111111111111111111111111111111111111111"
+  let p2 = "2222222222222222222222222222222222222222222222222222222222222222"
+  let p3 = "3333333333333333333333333333333333333333333333333333333333333333"
+  let candidates = [
+    "4444444444444444444444444444444444444444444444444444444444444444",
+    "5555555555555555555555555555555555555555555555555555555555555555",
+    "6666666666666666666666666666666666666666666666666666666666666666",
+    "7777777777777777777777777777777777777777777777777777777777777777",
+    "8888888888888888888888888888888888888888888888888888888888888888",
+    "9999999999999999999999999999999999999999999999999999999999999999",
+  ]
+  let first_roster = [origin, p1, p2, p3]
+  let mut newcomer = ""
+  for cand in candidates {
+    let r = station_replica::ranked(ws, origin, [origin, p1, p2, p3, cand])
+    if r.length() >= 2 && (r[0] == cand || r[1] == cand) { newcomer = cand; break }
+  }
+  debug_assert(newcomer != "", "found displacing newcomer")
+
+  let of_map : Map[String, Array[String]] = Map::new()
+  of_map.set(ws, first_roster)
+  let inbox = host_mesh::PlaneInbox::new()
+  let handle = rw3_make_handle(data)
+  let c = Copies::{
+    data: data, real: data, plane: inbox, handle: handle, stop: handle.stop, exports: Channel::new(1),
+    here: origin, home: ws, known_rosters: true, of: of_map, workspaces: [ws],
+    placed: "", said: "", places_due: false, places_at: -1L, places_tries: 0, disk_at: -1L,
+    backup: station_replica::read_backup_config(base_codec::json_null()),
+    told_sessions: [], told_threads: [], removed_sessions: [], removed_threads: [], marks: [],
+    want_transcripts: false, gather_at: -1L, transcripts_at: -1L, retry_at: -1L, export_tries: 0,
+    heads: Map::new(), keeping: Map::new(), levelling: 0, relevel: Map::new(),
+    accepts: Map::new(), old: Map::new(), online: Map::new(), hellos: Map::new(), next: 0L, hand_at: -1L, hand_tries: 0, hand_backoff: Map::new(), peer_zstd: Map::new(), clock_ms: None,
+  }
+  let initial_keepers = c.keepers_of(ws)
+  debug_assert(initial_keepers.length() == 2, "2 initial keepers")
+  let offline_keeper = initial_keepers[0]
+
+  // Part 1 (:194): Simulate 24h of offline retries via production Copies::on_level_error.
+  let day_ms : Int64 = 86400000L
+  let mut sim_now : Int64 = 0L
+  let mut asks_in_day = 0
+  let k_off = c.keeping_of(ws + "\n" + offline_keeper)
+  while sim_now < day_ms {
+    asks_in_day += 1
+    let was_err = k_off.error
+    let was_rsn = k_off.reason
+    c.on_level_error(
+      ws, offline_keeper, k_off,
+      Failed::{ why: "peer offline", unreached: true },
+      fn() -> Int64 { sim_now },
+      was_err, was_rsn, "offline_keeper",
+      fn(_was_away : Bool) -> (String, Bool) { ("offline", false) },
+      fn(_msg : String) -> Unit { () },
+      fn() -> Unit { () },
+    )
+    debug_assert(k_off.again_at > sim_now, "backoff schedules future retry")
+    sim_now = k_off.again_at
+  }
+  debug_assert(asks_in_day <= 24 * 6 + 10, "bounded offline asks/day <= 154, got " + asks_in_day.to_string())
+
+  // Part 2 (:227): Newcomer joins roster while unreachable -> Copies::targets retains both initial keepers (>= 2 reachable).
+  k_off.error = None
+  k_off.reason = ""
+  k_off.again_at = -1L
+  let new_roster = [origin, p1, p2, p3, newcomer]
+  c.of.set(ws, new_roster)
+  let new_keepers = c.keepers_of(ws)
+  debug_assert(new_keepers.length() == 2 && new_keepers.contains(newcomer), "newcomer ranks in top-2 keepers")
+  let k_new = c.keeping_of(ws + "\n" + newcomer)
+  c.on_level_error(
+    ws, newcomer, k_new,
+    Failed::{ why: "unreachable", unreached: true },
+    fn() -> Int64 { 1000L },
+    None, "", "newcomer",
+    fn(_was_away : Bool) -> (String, Bool) { ("offline", false) },
+    fn(_msg : String) -> Unit { () },
+    fn() -> Unit { () },
+  )
+  let targets_while_down = c.targets(ws)
+  debug_assert(targets_while_down.contains(initial_keepers[0]) && targets_while_down.contains(initial_keepers[1]), "displaced keeper retained in targets while newcomer unreachable")
+  debug_assert(targets_while_down.length() >= 3, "targets includes unreachable newcomer + 2 reachable keepers")
+
+  // Once newcomer clears error, prune_non_targets drops the displaced keeper, leaving exact new_keepers.
+  k_new.error = None
+  k_new.reason = ""
+  k_new.answers = true
+  k_new.again_at = -1L
+  c.prune_non_targets(ws)
+  let targets_after_up = c.targets(ws)
+  debug_assert(targets_after_up.length() == 2, "exactly 2 keepers after newcomer recovers")
+  debug_assert(targets_after_up.contains(new_keepers[0]) && targets_after_up.contains(new_keepers[1]), "final targets match new keepers")
+
+  let _ = remove_tree_under_root(parent, data)
+}

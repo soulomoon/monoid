@@ -9,6 +9,7 @@ import { type Viewer, managesStation } from "../../mesh/credential.ts";
 import { tr, type Lang } from "../../ops/i18n.ts";
 import { portableName } from "../../ops/paths.ts";
 import { savePolicy } from "../../sessions/archive-policy.ts";
+import { CodedRefusal } from "../../ops/notice-code.ts";
 
 /// Who may share: a workspace manager.
 function manager(viewer: Viewer, lang: Lang) {
@@ -155,7 +156,7 @@ export const routes = ({ accounts, sharing, overview, policies }: AccountsRouteD
         const keys = Object.keys(body);
         const onlyScopeOrPriority =
           keys.length > 0 &&
-          keys.every((k) => k === "priority" || k === "withheld" || k === "workspaces" || (k === "disabledModels" && !a.hasDecisionCapability(profile)));
+          keys.every((k) => k === "priority" || k === "withheld" || k === "workspaces" || k === "contextDefault" || (k === "disabledModels" && !a.hasDecisionCapability(profile)));
         const skipCheck = onlyScopeOrPriority || a.profiles().find((p) => p.id === profile)?.enabled === false;
         if (!skipCheck) void a.check(profile).catch(() => {});
         return answered;
@@ -245,12 +246,15 @@ export const routes = ({ accounts, sharing, overview, policies }: AccountsRouteD
         manager(r.viewer, r.lang);
         const to = input(r).station;
         if (typeof to !== "string" || !/^[0-9a-f]{64}$/.test(to)) throw new Refusal(400, "station must be a station id");
+        let moved: { id: string };
         try {
-          await sharing.moveProfile(segment(id!), to, r.lang);
+          moved = await sharing.moveProfile(segment(id!), to, r.lang);
         } catch (e) {
           throw new Refusal(409, (e as Error).message);
         }
-        return ok(await view(r));
+        // (the overview as every profile write answers it, and the id the account has where it went: it keeps its own
+        // there where that is free; the app's page of it follows it there by this, an older app reads the rest)
+        return ok({ ...((await view(r)) as Record<string, unknown>), movedId: moved.id });
       }),
     ),
     route("POST", /^\/*skills\/+([^/]+)\/+share\/*$/, (r, [name]) =>
@@ -263,7 +267,8 @@ export const routes = ({ accounts, sharing, overview, policies }: AccountsRouteD
         try {
           await sharing.shareSkill(skill, body.on !== false, stations(body.allow));
         } catch (e) {
-          throw new Refusal(409, (e as Error).message);
+          // (the code only a `CodedRefusal` brings: `answer` above stays text alone, the profile routes share it)
+          return error(409, (e as Error).message, e instanceof CodedRefusal ? e.errorCode : undefined);
         }
         return ok({});
       }),

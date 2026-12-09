@@ -1,0 +1,182 @@
+// Real-SQLite parity tests for `station/test/latest-read-bounded.test.ts`:
+// drives production `station_store::LAST_READ_N_SQL` across multi-viewer, sparse/extreme
+// 64-bit rowid, EXPLAIN QUERY PLAN rowid-end seek, and high-cardinality viewer/chat matrices.
+
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+fn lrb_last_read(db : sql_db::Db, thread : Int64) -> Option[Int64] {
+  match db.first(station_store::LAST_READ_N_SQL, [sql_db::int64_to_json(thread)]) {
+    Ok(Some(r)) => match r.get("n") {
+      Some(base_codec::Json::Num(v, _)) => Some(v.to_int64())
+      Some(base_codec::Json::Null) | None => None
+      _ => panic("unexpected n column type")
+    }
+    Ok(None) => None
+    Err(e) => panic("LAST_READ_N_SQL failed: " + e.message)
+  }
+}
+
+test "parity(latest-read-bounded): includes every viewer, ignores other chats, and handles deletes and updates" {
+  let db = lrm_open_mem()
+  debug_assert(lrb_last_read(db, 7L) is None, "empty reads returns None")
+  lrm_run(db, "INSERT INTO reads(viewer,thread,n,at) VALUES('',7,-50,-50)", [])
+  lrm_run(db, "INSERT INTO reads(viewer,thread,n,at) VALUES('a',7,42,42)", [])
+  lrm_run(db, "INSERT INTO reads(viewer,thread,n,at) VALUES('z',7,-1,-1)", [])
+  lrm_run(db, "INSERT INTO reads(viewer,thread,n,at) VALUES('a',8,999,999)", [])
+  debug_assert(lrb_last_read(db, 7L) == Some(42L), "max across viewers for thread 7")
+  debug_assert(lrb_last_read(db, 8L) == Some(999L), "max across viewers for thread 8")
+  lrm_run(db, "DELETE FROM reads WHERE viewer='a' AND thread=7", [])
+  debug_assert(lrb_last_read(db, 7L) == Some(-1L), "negative max preserved after delete")
+  lrm_run(db, "DELETE FROM reads WHERE thread=7", [])
+  debug_assert(lrb_last_read(db, 7L) is None, "None after all thread 7 reads deleted")
+  db.close()
+
+  // 50 viewers + update
+  let db2 = lrm_open_mem()
+  let _ = db2.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<50 {
+      let th = if (i % 2) == 1 { 8L } else { 7L }
+      let v = (i - 100).to_int64()
+      let _ = t.run(
+        "INSERT INTO reads(viewer,thread,n,at) VALUES(?1,?2,?3,?3)",
+        [base_codec::json_str("viewer-" + i.to_string()), sql_db::int64_to_json(th), sql_db::int64_to_json(v)],
+      )?
+    }
+    let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES('last',7,42,42)", [])?
+    Ok(())
+  })
+  debug_assert(lrb_last_read(db2, 7L) == Some(42L), "50 viewers thread 7")
+  debug_assert(lrb_last_read(db2, 8L) == Some(-51L), "50 viewers thread 8")
+  debug_assert(lrb_last_read(db2, 9L) is None, "50 viewers missing thread 9")
+  lrm_run(db2, "UPDATE reads SET n=100, at=100 WHERE viewer='viewer-4' AND thread=7", [])
+  debug_assert(lrb_last_read(db2, 7L) == Some(100L), "updated read reflected")
+  db2.close()
+}
+
+test "parity(latest-read-bounded): small and sparse tables with arbitrary 64-bit rowids return exact latest read" {
+  let modes = [0, 1]
+  for mode in modes {
+    let db = lrm_open_mem()
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<600 {
+        let rid : Int64 = if mode == 0 {
+          -1000000000L - i.to_int64()
+        } else if i == 0 {
+          -4611686018427387904L
+        } else if i == 599 {
+          4611686018427387904L
+        } else {
+          i.to_int64() * 100000L
+        }
+        let viewer = "viewer-" + (i / 2).to_string()
+        let th = 7L + (i % 2).to_int64()
+        let rv = (i - 1000).to_int64()
+        let _ = t.run(
+          "INSERT INTO reads(rowid,viewer,thread,n,at) VALUES(?1,?2,?3,?4,?4)",
+          [sql_db::int64_to_json(rid), base_codec::json_str(viewer), sql_db::int64_to_json(th), sql_db::int64_to_json(rv)],
+        )?
+      }
+      Ok(())
+    })
+    debug_assert(lrb_last_read(db, 7L) == Some(-402L), "sparse rowid thread 7")
+    debug_assert(lrb_last_read(db, 8L) == Some(-401L), "sparse rowid thread 8")
+    debug_assert(lrb_last_read(db, 9L) is None, "sparse rowid missing thread 9")
+    lrm_run(db, "DELETE FROM reads WHERE viewer='viewer-299'", [])
+    debug_assert(lrb_last_read(db, 7L) == Some(-404L), "after delete thread 7")
+    debug_assert(lrb_last_read(db, 8L) == Some(-403L), "after delete thread 8")
+    db.close()
+  }
+}
+
+test "parity(latest-read-bounded): rowid end-seek EXPLAIN QUERY PLAN and multi-viewer high-cardinality lookups" {
+  let db = lrm_open_mem()
+  let edges = ["MIN", "MAX"]
+  for edge in edges {
+    let rows = match db.all("EXPLAIN QUERY PLAN SELECT " + edge + "(rowid) FROM reads", []) {
+      Ok(rs) => rs
+      Err(e) => panic("EXPLAIN failed: " + e.message)
+    }
+    let mut saw_search = false
+    let mut saw_scan = false
+    for r in rows {
+      let detail = match r.get("detail") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+      if detail.starts_with("SEARCH reads") { saw_search = true }
+      if detail.starts_with("SCAN reads") { saw_scan = true }
+    }
+    debug_assert(saw_search && !saw_scan, "expected SEARCH reads without SCAN reads for " + edge)
+  }
+
+  // Single viewer with 5,000 chats: exact hit & missing chat via primary key seek
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for th in 1..<5001 {
+      let _ = t.run(
+        "INSERT INTO reads(viewer,thread,n,at) VALUES('a',?1,?1,?1)",
+        [sql_db::int64_to_json(th.to_int64())],
+      )?
+    }
+    Ok(())
+  })
+  debug_assert(lrb_last_read(db, 4999L) == Some(4999L), "5000-chat single viewer hit")
+  debug_assert(lrb_last_read(db, 6000L) is None, "5000-chat single viewer miss")
+  db.close()
+
+  // High-cardinality viewer/chat matrices (40x1000, 300x200 positive, 300x200 negative rowids)
+  let cases = [(40, 1000, false), (300, 200, false), (300, 200, true)]
+  for c in cases {
+    let (viewers, chats, negative) = c
+    let db_c = lrm_open_mem()
+    let _ = db_c.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for v in 0..<viewers {
+        let vname = "person-" + v.to_string()
+        for th in 1..<(chats + 1) {
+          let id = (v * chats + th).to_int64()
+          let rid = if negative { -id } else { id }
+          let rv = (v * 1000 + th).to_int64()
+          let _ = t.run(
+            "INSERT INTO reads(rowid,viewer,thread,n,at) VALUES(?1,?2,?3,?4,?4)",
+            [sql_db::int64_to_json(rid), base_codec::json_str(vname), sql_db::int64_to_json(th.to_int64()), sql_db::int64_to_json(rv)],
+          )?
+        }
+      }
+      Ok(())
+    })
+    let expect = ((viewers - 1) * 1000 + chats).to_int64()
+    debug_assert(lrb_last_read(db_c, chats.to_int64()) == Some(expect), "matrix hit")
+    debug_assert(lrb_last_read(db_c, (chats + 1).to_int64()) is None, "matrix miss")
+    db_c.close()
+  }
+
+  // Bounded SQLite VM-step invariance across 50 vs 500 unrelated chats (proves O(1) seek, never full scan).
+  let steps : Array[Int] = []
+  for other_chats in [50, 500] {
+    let db_b = lrm_open_mem()
+    let _ = db_b.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for th in 1..<(other_chats + 1) {
+        let _ = t.run(
+          "INSERT INTO reads(viewer,thread,n,at) VALUES('v0',?1,?1,?1)",
+          [sql_db::int64_to_json(th.to_int64())],
+        )?
+      }
+      let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES('v0',999999,77,77)", [])?
+      Ok(())
+    })
+    let _ = db_b.exec("ANALYZE")
+    let mut vm_total = 0
+    let mut rows_total = 0
+    db_b.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], rows : Int, vm_steps : Int) -> Unit {
+      vm_total += vm_steps
+      rows_total += rows
+    }))
+    debug_assert(lrb_last_read(db_b, 999999L) == Some(77L), "target chat hit")
+    db_b.set_query_observer(None)
+    debug_assert(rows_total <= 3, "bounded row visits <= 3, got " + rows_total.to_string())
+    steps.push(vm_total)
+    db_b.close()
+  }
+  debug_assert(
+    steps[1] <= steps[0] + 30,
+    "LAST_READ_N_SQL VM steps must stay O(1) across 50 vs 500 unrelated chats: " + steps[0].to_string() + " vs " + steps[1].to_string(),
+  )
+}

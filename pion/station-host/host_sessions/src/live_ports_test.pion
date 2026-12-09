@@ -1,0 +1,163 @@
+import "base_codec"
+import "host_native"
+import "locate"
+import "sql_db"
+import "station_sessions_host"
+import "station_store"
+import "station_sys"
+
+test "parity(live-host-production): live_ports_for serves array state, cross-runtime locate+current, real usage_totals SQL, length/count, FsChange, and close" {
+  let root = station_sys::tmpdir() + "/live-ports-test-" + station_sys::random_hex(6).unwrap_or("000001")
+  let data = root + "/data"
+  let ws = data + "/sessions/chat/c-live/workspace"
+  let claude_dir = data + "/transcripts/claude/" + locate::claude_project(ws).unwrap_or("")
+  let codex_dir = data + "/transcripts/codex/2026/12/08"
+  debug_assert(station_sys::mkdir_p(ws) && station_sys::mkdir_p(claude_dir) && station_sys::mkdir_p(codex_dir), "mkdir fixture")
+  let shell_dir = root + "/shell"
+  debug_assert(station_sys::mkdir_p(shell_dir) && host_native::acquire_shell(shell_dir), "acquire_shell")
+
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "init_schema")
+  let rid_old = "rollout-2026-12-08-old-codex-1"
+  let rid_cur = "rt-live-1"
+  let codex_path = codex_dir + "/" + rid_old + ".jsonl"
+  let claude_path = claude_dir + "/" + rid_cur + ".jsonl"
+  let codex_line = "{\"type\":\"response_item\",\"timestamp\":\"2026-12-08T09:59:00.000Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"prior codex entry\"}]}}\n"
+  let line1 = "{\"type\":\"user\",\"timestamp\":\"2026-12-08T10:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hello live\"}}\n"
+  let line2 = "{\"type\":\"assistant\",\"timestamp\":\"2026-12-08T10:00:01.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"world live\"}]}}\n"
+  debug_assert(station_sys::write_file_atomic(codex_path, codex_line.to_bytes(), 384), "write codex transcript")
+  debug_assert(station_sys::write_file_atomic(claude_path, (line1 + line2).to_bytes(), 384), "write claude transcript")
+
+  // Cross-runtime session: prior codex runtime_session + current claude runtime_session.
+  debug_assert(db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,model,effort,workspace,token,runtime_session_id,created_at,last_active_at) VALUES('s-live','chat','s-live','claude','cc','claude-opus-5-5','high',?1,'tok-live',?2,1000,1000)",
+    [base_codec::json_str(ws), base_codec::json_str(rid_cur)],
+  ).is_ok(), "insert session")
+  debug_assert(db.run(
+    "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s-live',?1,'cx',900,'codex')",
+    [base_codec::json_str(rid_old)],
+  ).is_ok(), "insert prior codex runtime_session")
+  debug_assert(db.run(
+    "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s-live',?1,'cc',1000,'claude')",
+    [base_codec::json_str(rid_cur)],
+  ).is_ok(), "insert current claude runtime_session")
+  // Seed real `usage_totals` row matching `station/src/store/schema.ts:1006`.
+  debug_assert(db.run(
+    "INSERT INTO usage_totals(session,runtime,model,fast,calls,input,cache_read,cache_write,cache_write_long,output) VALUES('s-live','claude','claude-opus-5-5',0,2,120,30,15,0,45)",
+    [],
+  ).is_ok(), "insert usage_totals")
+
+  // Second session whose current transcript does NOT exist on disk yet -> locate must return current=false!
+  debug_assert(db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,model,effort,workspace,token,runtime_session_id,created_at,last_active_at) VALUES('s-missing-cur','chat','s-missing-cur','claude','cc','claude-opus-5-5','high',?1,'tok-miss','rt-not-written-yet',1000,1000)",
+    [base_codec::json_str(ws)],
+  ).is_ok(), "insert missing-current session")
+  debug_assert(db.run(
+    "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s-missing-cur',?1,'cx',900,'codex')",
+    [base_codec::json_str(rid_old)],
+  ).is_ok(), "insert prior codex for missing-current")
+
+  let delivered_live : Array[String] = []
+  let counted_keys : Array[String] = []
+  let ports = live_ports_for(
+    db,
+    data,
+    fn(k : String, msg : String) -> Unit { delivered_live.push(k + ":" + msg) },
+    fn(_ : String) -> Unit { () },
+    on_count_cb=fn(k : String) -> Unit { counted_keys.push(k) },
+  )
+  let tr = station_sessions_host::WorkerTransport::{
+    post_actor: fn(_j : base_codec::Json) -> Bool { true },
+    post_agent: fn(_j : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (station_sessions_host::SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = station_sessions_host::ActorsHost::new(tr, fn() -> Int64 { 1000L })
+  let mut watch_opened = 0
+  let mut watch_closed = 0
+  let hub = station_sessions_host::LiveFsWatchHub::new_with(
+    LIVE_WATCH_BASE,
+    fn(p : String) -> Bool { station_sys::stat_raw_err(p).is_ok() },
+    fn(_ev_id : Int64, _p : String) -> Option[Int64] { watch_opened += 1; Some(watch_opened.to_int64()) },
+    fn(_h : Int64) -> Bool { watch_closed += 1; true },
+  )
+  let host = station_sessions_host::LiveHost::new(actors, ports, hub.as_port())
+  let _ = host.register()
+
+  // 1) locate preserves per-path runtime (codex + claude) and real current=true
+  let loc_out : Array[base_codec::Json] = []
+  host.handle_rpc("locate", [base_codec::json_str("s-live"), base_codec::json_bool(false)], fn(r) {
+    match r { Ok(v) => loc_out.push(v); Err(e) => panic("locate err: " + e.message) }
+  })
+  debug_assert(loc_out.length() == 1, "locate answered")
+  let loc_s = base_codec::json_stringify(loc_out[0])
+  debug_assert(base_codec::json_get(loc_out[0], "current") is Some(Bool(true)), "current=true when latest transcript exists: " + loc_s)
+  debug_assert(loc_s.contains("\"runtime\":\"codex\"") && loc_s.contains(rid_old) && loc_s.contains(rid_cur), "locate preserves per-path codex runtime and claude path: " + loc_s)
+
+  // 1b) locate returns current=false when prior transcript exists but current transcript is missing on disk
+  let loc_miss : Array[base_codec::Json] = []
+  host.handle_rpc("locate", [base_codec::json_str("s-missing-cur"), base_codec::json_bool(true)], fn(r) {
+    match r { Ok(v) => loc_miss.push(v); Err(e) => panic("locate miss err: " + e.message) }
+  })
+  debug_assert(loc_miss.length() == 1 && (base_codec::json_get(loc_miss[0], "current") is Some(Bool(false))), "current=false when current transcript missing")
+
+  // 2) page returns non-empty parsed entries
+  let page_out : Array[String] = []
+  host.handle_rpc("page", [base_codec::json_str("s-live"), base_codec::json_null(), base_codec::json_int(50), base_codec::json_bool(false)], fn(r) {
+    match r { Ok(v) => page_out.push(base_codec::json_stringify(v)); Err(e) => panic("page err: " + e.message) }
+  })
+  debug_assert(page_out.length() == 1 && page_out[0].contains("world live"), "page returned real non-empty history: " + page_out[0])
+
+  // 3) state returns raw Array (NOT {states:[...]}) matching live.pion:2792, and tailRead succeeds on element 0
+  let st_out : Array[base_codec::Json] = []
+  host.handle_rpc("state", [base_codec::json_str("s-live")], fn(r) {
+    match r { Ok(v) => st_out.push(v); Err(e) => panic("state err: " + e.message) }
+  })
+  debug_assert(st_out.length() == 1, "state answered")
+  let states_arr = match st_out[0] { Arr(xs) => xs; _ => panic("state must return raw JSON array, got: " + base_codec::json_stringify(st_out[0])) }
+  debug_assert(states_arr.length() == 2, "expected 2 transcript states (codex + claude), got " + states_arr.length().to_string())
+  let tail_out : Array[String] = []
+  host.handle_rpc("tailRead", [base_codec::json_str("claude"), states_arr[1]], fn(r) {
+    match r { Ok(v) => tail_out.push(base_codec::json_stringify(v)); Err(e) => panic("tailRead err: " + e.message) }
+  })
+  debug_assert(tail_out.length() == 1 && tail_out[0].contains("\"entries\""), "tailRead answered: " + tail_out[0])
+
+  // 4) usage_of returns real SessionUsage contract (station/src/read/usage.ts); identity_of returns model/effort/runtime
+  let usage = match (ports.usage_of)("s-live") { Some(u) => u; None => panic("expected non-null usage from usage_totals") }
+  let usage_s = base_codec::json_stringify(usage)
+  debug_assert(json_num_opt(usage, "modelCalls") == Some(2.0), "modelCalls=2: " + usage_s)
+  debug_assert(json_num_opt(usage, "inputTokens") == Some(165.0), "inputTokens=165 (120+30+15): " + usage_s)
+  debug_assert(json_num_opt(usage, "cachedTokens") == Some(30.0), "cachedTokens=30: " + usage_s)
+  debug_assert(json_num_opt(usage, "outputTokens") == Some(45.0), "outputTokens=45: " + usage_s)
+  debug_assert(base_codec::json_get(usage, "cost").is_some() && base_codec::json_get(usage, "unpricedCalls").is_some(), "cost & unpricedCalls present: " + usage_s)
+  // 4b) Zero-call session returns complete zero-value SessionUsage (matching station/src/sessions/live.ts:177 noUsage())
+  let zero_u = match (ports.usage_of)("s-missing-cur") { Some(u) => u; None => panic("expected zero-value SessionUsage, not None") }
+  debug_assert(json_num_opt(zero_u, "modelCalls") == Some(0.0) && json_num_opt(zero_u, "inputTokens") == Some(0.0) && json_num_opt(zero_u, "outputTokens") == Some(0.0), "zero-value SessionUsage")
+  let ident = match (ports.identity_of)("s-live") { Some(i) => base_codec::json_stringify(i); None => panic("expected identity") }
+  debug_assert(ident.contains("claude-opus-5-5") && ident.contains("high"), "real identity: " + ident)
+
+  // 5) on_length persists transcript_lengths SQL; on_count forwards to UsageCounter
+  host.handle_tell("length", [base_codec::json_str("s-live"), base_codec::json_int(7)])
+  host.handle_tell("count", [base_codec::json_str("s-live")])
+  let len_row = match db.first("SELECT n FROM transcript_lengths WHERE session='s-live'", []) {
+    Ok(Some(r)) => sql_db::row_val(r, "n")
+    _ => panic("transcript_lengths row missing after on_length")
+  }
+  debug_assert(match len_row { Num(v, _) => v == 7.0; _ => false }, "transcript_lengths.n=7 written by on_length")
+  debug_assert(counted_keys == ["s-live"], "on_count forwarded")
+
+  // 6) FsChange dispatch re-arms watch on Rename, and host.close() disarms active watchers
+  host.handle_tell("arm", [base_codec::json_str("s-live"), base_codec::json_str(claude_path)])
+  debug_assert(hub.active_count() == 1 && watch_opened == 1, "watcher armed")
+  debug_assert(hub.dispatch_fs_event(LIVE_WATCH_BASE + 1L, station_sys::FsChangeKind::Rename), "FsChange Rename dispatched")
+  debug_assert(watch_opened == 2 && watch_closed == 1, "Rename re-armed watch")
+  host.close()
+  debug_assert(hub.active_count() == 0 && watch_closed == 2, "close disarmed watcher")
+
+  db.close()
+  host_native::release_shell()
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), root)
+}

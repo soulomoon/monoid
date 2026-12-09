@@ -1,0 +1,505 @@
+import "base_codec"
+import "builders_legacy"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn wave3_fresh_db(tag : String) -> (String, String, sql_db::Db) {
+  let seq = HUB_RIG_SEQ.fetch_add(1)
+  let raw_dir = station_sys::tmpdir() + "/sf-w3-" + tag + "-" + station_sys::random_hex(6).unwrap_or("0") + "-" + seq.to_string()
+  let _ = station_sys::mkdir_p(raw_dir)
+  let dir = station_sys::realpath(raw_dir).unwrap_or(raw_dir)
+  let path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(path) {
+    Ok(d) => d
+    Err(e) => panic("create db " + tag + ": " + e.message)
+  }
+  match station_store::init_schema(db, now_ms=1700000000000L) {
+    Ok(_) => ()
+    Err(e) => panic("init schema " + tag + ": " + e.message)
+  }
+  (dir, path, db)
+}
+
+fn wave3_i64(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") {
+      Num(v, _) => v.to_int64()
+      _ => -1L
+    }
+    _ => -1L
+  }
+}
+
+// 1. legacy-decision-session-dropped.test.ts:
+// Live `ReadIndexBuilder::start_with_gate` -> `activate()` background Scope worker drains
+// stale dropped-table state (`complete=2`) after `release_handover()`.
+fn suite_wave3_legacy_decision_session_dropped(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, path, db) = wave3_fresh_db("leg-ds-drop")
+    rig_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','s1',1,1,'w1')", []).is_ok(), "seed session")
+    rig_assert(db.run("INSERT INTO decision_checks(id,session,created_at,result) VALUES(1,'s1',100,'answered')", []).is_ok(), "dc1")
+    rig_assert(db.run("INSERT INTO decision_checks(id,session,created_at,result) VALUES(2,'s1',200,'answered')", []).is_ok(), "dc2")
+    rig_assert(
+      db.exec(
+        "DROP INDEX IF EXISTS decision_checks_session;" +
+        "CREATE TABLE legacy_decision_session_repair_meta(id INTEGER PRIMARY KEY, version INTEGER NOT NULL, complete INTEGER NOT NULL, cursor INTEGER, end_id INTEGER);" +
+        "INSERT INTO legacy_decision_session_repair_meta(id,version,complete,cursor,end_id) VALUES(1,1,2,NULL,2);" +
+        "CREATE TABLE legacy_decision_session_repair(id INTEGER PRIMARY KEY, session TEXT NOT NULL);" +
+        "INSERT INTO legacy_decision_session_repair(id,session) VALUES(99,'stale-gone');"
+      ).is_ok(),
+      "seed complete=2 stale repair state",
+    )
+
+    let parent = host_runtime::CancelToken::new()
+    let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+    // While handover gate is closed, background worker MUST NOT touch stale complete=2 state.
+    rig_assert(wave3_i64(db, "SELECT complete AS n FROM legacy_decision_session_repair_meta WHERE id=1", []) == 2L, "gated complete stays 2")
+    rig_assert(wave3_i64(db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair WHERE session='stale-gone'", []) == 1L, "gated stale row untouched")
+
+    b.release_handover()
+    let cancel = host_runtime::CancelToken::new()
+    rig_assert(b.wait_key("\u{0}decision_session", cancel).is_ok(), "live Scope worker completes decision_session")
+
+    let complete = wave3_i64(db, "SELECT complete AS n FROM legacy_decision_session_repair_meta WHERE id=1", [])
+    let stale_cnt = wave3_i64(db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair WHERE session='stale-gone'", [])
+    let real_cnt = wave3_i64(db, "SELECT COUNT(*) AS n FROM legacy_decision_session_repair WHERE session='s1'", [])
+    rig_assert(complete == 1L, "repair+backfill sets complete=1, got " + complete.to_string())
+    rig_assert(stale_cnt == 0L, "stale row drained, got " + stale_cnt.to_string())
+    rig_assert(real_cnt == 2L, "both real rows indexed, got " + real_cnt.to_string())
+
+    b.stop()
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 2. legacy-decision-session-store.test.ts:
+// Live `ReadIndexBuilder::start_with_gate` -> `activate()` background Scope worker completes
+// multi-batch `legacy_decision_session` backfill (80 rows > 64 batch limit) after handover.
+fn suite_wave3_legacy_decision_session_store(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, path, db) = wave3_fresh_db("leg-ds-store")
+    rig_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','claude','cc','/w','s1',1,1,'w1')", []).is_ok(), "seed session")
+    let _ = db.exec("BEGIN")
+    for i in 1..<81 {
+      rig_assert(
+        db.run("INSERT INTO decision_checks(id,session,created_at,result) VALUES(?1,'s1',?2,'answered')", [base_codec::json_int(i), base_codec::json_int(100 + i)]).is_ok(),
+        "seed dc " + i.to_string(),
+      )
+    }
+    let _ = db.exec("COMMIT")
+    rig_assert(
+      db.exec(
+        "DROP INDEX IF EXISTS decision_checks_session;" +
+        "CREATE TABLE legacy_decision_session_meta(id INTEGER PRIMARY KEY, version INTEGER NOT NULL, complete INTEGER NOT NULL, cursor INTEGER, end_id INTEGER);" +
+        "INSERT INTO legacy_decision_session_meta(id,version,complete,cursor,end_id) VALUES(1,1,0,NULL,80);" +
+        "CREATE TABLE legacy_decision_session(id INTEGER PRIMARY KEY, session TEXT NOT NULL);" +
+        "CREATE INDEX legacy_decision_session_by_session ON legacy_decision_session(session);"
+      ).is_ok(),
+      "seed pending legacy_decision_session",
+    )
+
+    let parent = host_runtime::CancelToken::new()
+    let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+    rig_assert(wave3_i64(db, "SELECT complete AS n FROM legacy_decision_session_meta WHERE id=1", []) == 0L, "gated complete stays 0")
+
+    b.release_handover()
+    let cancel = host_runtime::CancelToken::new()
+    rig_assert(b.wait_key("\u{0}decision_session", cancel).is_ok(), "live Scope worker completes 80-row backfill")
+
+    let complete = wave3_i64(db, "SELECT complete AS n FROM legacy_decision_session_meta WHERE id=1", [])
+    let rows = wave3_i64(db, "SELECT COUNT(*) AS n FROM legacy_decision_session", [])
+    rig_assert(complete == 1L && rows == 80L, "complete=1 and 80 rows indexed: complete=" + complete.to_string() + " rows=" + rows.to_string())
+
+    b.stop()
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 3. chat-share-index.test.ts:136-185:
+// Live `ReadIndexBuilder` Scope worker handover gating, close-before-handover settle,
+// post-handover preparation capturing concurrent writer rows, and failed-worker retry.
+fn suite_wave3_chat_share_index(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // (a) Waiting for handover + closing builder settles without installing chat_share_index_meta.
+    {
+      let (dir, path, db) = wave3_fresh_db("share-close")
+      let now = 1700000000000L
+      let _ = db.exec("BEGIN")
+      for i in 0..<40 {
+        let shared = "[{\"workspace\":\"one\",\"used\":" + now.to_string() + "}]"
+        rig_assert(
+          db.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES(?1,?2,0,'a',?3)", [base_codec::json_str("share-" + i.to_string()), base_codec::json_str(shared), sql_db::int64_to_json(now)]).is_ok(),
+          "insert share",
+        )
+      }
+      let _ = db.exec("COMMIT")
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      rig_assert(wave3_i64(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name='chat_share_index_meta'", []) == 0L, "meta absent while gated")
+      b.stop()
+      b.release_handover()
+      rig_assert(wave3_i64(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name='chat_share_index_meta'", []) == 0L, "meta stays absent after stop")
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (b) Old share store prepared on live background Scope worker after handover, including row added by old connection.
+    {
+      let (dir, path, db) = wave3_fresh_db("share-handover")
+      let old = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("attach old: " + e.message) }
+      let now = 1700000000000L
+      let _ = old.exec("BEGIN")
+      for i in 0..<40 {
+        let shared = "[{\"workspace\":\"one\",\"used\":" + now.to_string() + "}]"
+        rig_assert(
+          old.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES(?1,?2,0,'a',?3)", [base_codec::json_str("share-" + i.to_string()), base_codec::json_str(shared), sql_db::int64_to_json(now)]).is_ok(),
+          "old insert",
+        )
+      }
+      let _ = old.exec("COMMIT")
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+      rig_assert(wave3_i64(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name='chat_share_index_meta'", []) == 0L, "meta absent before handover")
+      let later_shared = "[{\"workspace\":\"two\",\"used\":" + now.to_string() + "}]"
+      rig_assert(
+        old.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES('later',?1,0,'a',?2)", [base_codec::json_str(later_shared), sql_db::int64_to_json(now)]).is_ok(),
+        "old insert later",
+      )
+      b.release_handover()
+      let cancel = host_runtime::CancelToken::new()
+      rig_assert(b.wait_key("\u{0}chat_share", cancel).is_ok(), "chat_share prepared after handover")
+      rig_assert(wave3_i64(db, "SELECT phase AS n FROM chat_share_index_meta WHERE id=1", []) == 1L, "chat_share_index_meta phase=1")
+      let live = match station_store::chat_shares(db, now) { Ok(v) => v; Err(e) => panic("chat_shares: " + e.message) }
+      rig_assert(live.length() == 41, "expected 41 live shares, got " + live.length().to_string())
+      let mut has_later = false
+      for pair in live {
+        if pair.0 == "later" { has_later = true }
+      }
+      rig_assert(has_later, "live shares includes 'later'")
+      b.stop()
+      old.close()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+
+    // (c) A later share read retries after a failed preparation worker attempt.
+    {
+      let (dir, path, db) = wave3_fresh_db("share-retry")
+      let now = 1700000000000L
+      let _ = db.exec("BEGIN")
+      for i in 0..<40 {
+        let shared = "[{\"workspace\":\"one\",\"used\":" + now.to_string() + "}]"
+        rig_assert(
+          db.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES(?1,?2,0,'a',?3)", [base_codec::json_str("share-" + i.to_string()), base_codec::json_str(shared), sql_db::int64_to_json(now)]).is_ok(),
+          "insert retry share",
+        )
+      }
+      let _ = db.exec("COMMIT")
+      // Pre-install meta + failing trigger to force first worker attempt to fail cleanly.
+      rig_assert(builders_legacy::share_install(db).is_ok(), "pre-install share meta")
+      rig_assert(db.exec("CREATE TRIGGER fail_share_w3 BEFORE INSERT ON chat_share_targets BEGIN SELECT RAISE(ABORT, 'worker boom'); END").is_ok(), "install failing trigger")
+
+      let parent = host_runtime::CancelToken::new()
+      let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, true)
+      let c1 = host_runtime::CancelToken::new()
+      let r1 = b.wait_key("\u{0}chat_share", c1)
+      rig_assert(r1.is_err(), "first attempt must fail under trigger")
+      rig_assert(wave3_i64(db, "SELECT phase AS n FROM chat_share_index_meta WHERE id=1", []) == 0L, "phase remains 0 after failed attempt")
+
+      // Drop trigger and retry on the same live worker -> succeeds and reaches phase=1 with all 40 shares!
+      rig_assert(db.exec("DROP TRIGGER fail_share_w3").is_ok(), "drop failing trigger")
+      let c2 = host_runtime::CancelToken::new()
+      rig_assert(b.wait_key("\u{0}chat_share", c2).is_ok(), "retry succeeds")
+      rig_assert(wave3_i64(db, "SELECT phase AS n FROM chat_share_index_meta WHERE id=1", []) == 1L, "phase=1 after retry")
+      let live = match station_store::chat_shares(db, now) { Ok(v) => v; Err(e) => panic("chat_shares retry: " + e.message) }
+      rig_assert(live.length() == 40, "expected 40 live shares after retry, got " + live.length().to_string())
+      b.stop()
+      db.close()
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+    }
+  })
+}
+
+// 4. actor-card-state-reader.test.ts:183-209:
+// Delivery readers share old card preparation after handover when one concurrent reader cancels.
+fn suite_wave3_actor_card_state_reader(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, path, db) = wave3_fresh_db("card-reader-ho")
+    let card_json = "{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}"
+    rig_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','old',1)", []).is_ok(), "old thread")
+    rig_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'ember','CHAT','empty',1)", []).is_ok(), "short thread")
+    rig_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(1,1,'message','1.1','agent','worker','pick',?1,1)", [base_codec::json_str(card_json)]).is_ok(), "card msg")
+    rig_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','2.1','person','ada','go',2)", []).is_ok(), "person msg")
+    rig_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(1,2,'worker')", []).is_ok(), "person delivery")
+    rig_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1,'message','1.1','person','ada','hi',1)", []).is_ok(), "short msg")
+    let _ = db.exec("BEGIN")
+    for n in 3..<154 {
+      rig_assert(
+        db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,card,at) VALUES(1,?1,'edit',1,'agent','worker','edit',?2,?1)", [base_codec::json_int(n), base_codec::json_str(card_json)]).is_ok(),
+        "seed edit",
+      )
+    }
+    let _ = db.exec("COMMIT")
+    let _ = host_sessions::read_indexes(db)
+    let _ = db.run("DELETE FROM card_post_scopes WHERE thread=1", [])
+
+    let parent = host_runtime::CancelToken::new()
+    let b = host_sessions::ReadIndexBuilder::start_with_gate(w, s, path, parent, false)
+    let cancel_abandoned = host_runtime::CancelToken::new()
+    let cancel_kept = host_runtime::CancelToken::new()
+    let abandoned_ch : Channel[host_http::Reply] = Channel::new(1)
+    let kept_ch : Channel[host_http::Reply] = Channel::new(1)
+
+    spawn(s, fn() -> Unit {
+      let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb1: " + e.message) }
+      let rep = host_sessions::answer_read_at_with_cancel(
+        rdb, dir, Map::new(), "en", "deliveryCardState",
+        [("thread", base_codec::json_int(1)), ("n", base_codec::json_int(2))],
+        1700000000000L, cancel_abandoned, bring_cancel=Some(cancel_abandoned),
+      )
+      rdb.close()
+      let _ = abandoned_ch.send(rep)
+    })
+    spawn(s, fn() -> Unit {
+      let rdb = match sql_db::Db::attach(path, 5000) { Ok(d) => d; Err(e) => panic("rdb2: " + e.message) }
+      let rep = host_sessions::answer_read_at_with_cancel(
+        rdb, dir, Map::new(), "en", "deliveryCardState",
+        [("thread", base_codec::json_int(1)), ("n", base_codec::json_int(2))],
+        1700000000000L, cancel_kept, bring_cancel=Some(cancel_kept),
+      )
+      rdb.close()
+      let _ = kept_ch.send(rep)
+    })
+
+    // Unblocked short thread resolves to null immediately even while thread 1 is handover-gated!
+    let short_rep = host_sessions::answer_read_at_with_cancel(
+      db, dir, Map::new(), "en", "deliveryCardState",
+      [("thread", base_codec::json_int(2)), ("n", base_codec::json_int(1))],
+      1700000000000L, host_runtime::CancelToken::new(),
+    )
+    rig_assert(short_rep.status == 200 && short_rep.body == "null", "short thread returned null: status=" + short_rep.status.to_string() + " body=" + short_rep.body)
+
+    // Cancel abandoned reader -> must fail with "read cancelled" while kept reader remains waiting.
+    host_runtime::cancel(cancel_abandoned)
+    let ab_rep = match abandoned_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout waiting for abandoned reader") }
+    rig_assert(ab_rep.status == 503 && ab_rep.body.contains("read cancelled"), "abandoned reader cancelled: " + ab_rep.body)
+
+    // Release handover -> kept reader completes with exact ended card state!
+    b.release_handover()
+    let kp_rep = match kept_ch.recv_timeout(5000L) { Ok(Some(r)) => r; _ => panic("timeout waiting for kept reader") }
+    rig_assert(kp_rep.status == 200, "kept reader status=" + kp_rep.status.to_string() + " body=" + kp_rep.body)
+    rig_assert(kp_rep.body.contains("\"author\":\"worker\"") && kp_rep.body.contains("\"ts\":\"1.1\"") && kp_rep.body.contains("\"current\":null"), "kept reader payload: " + kp_rep.body)
+
+    b.stop()
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  })
+}
+
+// 5. many-threads-bounded.test.ts:93-140:
+// Full 10x thread count invariance across turn, state, need_human, refused chat_post,
+// cleared prompt, archive_facts, and kept-chat auto-archive protection.
+fn run_wave3_many_threads(w : World, s : Scope, extra_threads : Int) -> (Int, Int, Int, Int) {
+  let rig = HubTestRig::start(w, s)
+  let (key, tid) = rig.open_chat(runtime="claude", title="w3-many-threads")
+  rig_assert(rig.send_message(tid, "init").status == 200, "send init")
+  let t1 = rig.wait_turn()
+  t1.mark_written()
+  let to_addr = rig.thread_addr(tid)
+  let _ = rig.mcp_ok(t1.credential, "chat_post", base_codec::json_obj([
+    ("to", base_codec::json_str(to_addr)),
+    ("text", base_codec::json_str("hi")),
+    ("kind", base_codec::json_str("all_done")),
+    ("done", base_codec::json_str("answered hi")),
+  ]))
+  t1.complete()
+  rig.wait_idle(key)
+
+  let db = rig.db()
+  let _ = db.exec("BEGIN")
+  let mut recent_tid : Int64 = 0L
+  for i in 0..<extra_threads {
+    let tts = "9000." + i.to_string()
+    let _ = db.run("INSERT INTO threads(surface,channel,thread_ts,home,created_at) VALUES('slack:T1','C2',?1,NULL,1)", [base_codec::json_str(tts)])
+    let new_tid = wave3_i64(db, "SELECT last_insert_rowid() AS n", [])
+    let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'cl',?3)", [sql_db::int64_to_json(new_tid), base_codec::json_str(key), base_codec::json_int(i + 1)])
+    if i == extra_threads - 1 { recent_tid = new_tid }
+  }
+  let _ = db.run("INSERT INTO threads(surface,channel,thread_ts,home,created_at) VALUES('slack:T1','C2','9100.1',NULL,1)", [])
+  let posted_tid = wave3_i64(db, "SELECT last_insert_rowid() AS n", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'cl',?3)", [sql_db::int64_to_json(posted_tid), base_codec::json_str(key), base_codec::json_int(extra_threads + 10)])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(?1,1,'9100.2','message','person','ada@example.com','keep',1700000001)", [sql_db::int64_to_json(posted_tid)])
+  let _ = db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,1,?2,1700000002)", [sql_db::int64_to_json(posted_tid), base_codec::json_str(key)])
+  // Keep chat by someone so auto-archive must leave it unarchived.
+  let _ = db.run("INSERT OR IGNORE INTO kept_chats(person,thread,at) VALUES('someone@example.com',?1,1700000002)", [sql_db::int64_to_json(posted_tid)])
+  let _ = db.run("INSERT OR REPLACE INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES(?1,'r-old','cc',100,'claude')", [base_codec::json_str(key)])
+  let _ = db.run("UPDATE sessions SET runtime_session_id=NULL WHERE key=?1", [base_codec::json_str(key)])
+  let _ = db.exec("COMMIT")
+  db.close()
+
+  rig_assert(rig.send_message(tid, "check bounded").status == 200, "send check bounded")
+  let t2 = rig.wait_turn()
+  let cleared_len = t2.prompt.length()
+  rig_assert(t2.prompt.contains("People cleared your context"), "cleared note present")
+  rig_assert(t2.prompt.contains("C2/9100.1"), "recently heard thread C2/9100.1 present in cleared prompt: " + t2.prompt)
+  t2.mark_written()
+
+  // need_human step
+  let need_rep = rig.mcp_ok(t2.credential, "chat_post", base_codec::json_obj([
+    ("to", base_codec::json_str(to_addr)),
+    ("text", base_codec::json_str("need input?")),
+    ("kind", base_codec::json_str("need_human")),
+    ("need", base_codec::json_str("confirm")),
+  ]))
+  let need_len = need_rep.body.length()
+
+  // refused unknown thread step
+  let ref_rep = rig.mcp(t2.credential, "chat_post", base_codec::json_obj([
+    ("to", base_codec::json_str("C9/1.1")),
+    ("text", base_codec::json_str("x")),
+  ]))
+  rig_assert(ref_rep.body.contains("isError") || ref_rep.status != 200, "refused unknown thread")
+  let refused_len = ref_rep.body.length()
+
+  let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([
+    ("kind", base_codec::json_str("all_done")),
+    ("done", base_codec::json_str("bounded ok")),
+  ]))
+  t2.complete()
+  rig.wait_idle(key)
+
+  // Verify recent_tid was seeded and auto-archive sweep leaves kept session unarchived.
+  rig_assert(recent_tid > 0L, "recent_tid seeded")
+  rig.advance_ms(86400000L * 30L)
+  let db2 = rig.db()
+  let is_unarchived = match db2.first("SELECT archived_at FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "archived_at") { Null => true; _ => false }
+    _ => false
+  }
+  let facts_rep = host_sessions::answer_read_at_with_cancel(
+    db2, rig.data, Map::new(), "en", "archiveFacts",
+    [("keys", base_codec::json_arr([base_codec::json_str(key)]))],
+    1700000000000L, host_runtime::CancelToken::new(),
+  )
+  db2.close()
+  rig_assert(is_unarchived, "kept session stayed unarchived")
+  rig.close()
+  (cleared_len, need_len, refused_len, facts_rep.body.length())
+}
+
+fn suite_wave3_many_threads_bounded(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let (c_s, n_s, r_s, f_s) = run_wave3_many_threads(w, s, 30)
+    let (c_l, n_l, r_l, f_l) = run_wave3_many_threads(w, s, 300)
+    let dc = if c_l >= c_s { c_l - c_s } else { c_s - c_l }
+    let dr = if r_l >= r_s { r_l - r_s } else { r_s - r_l }
+    let dn = if n_l >= n_s { n_l - n_s } else { n_s - n_l }
+    let df = if f_l >= f_s { f_l - f_s } else { f_s - f_l }
+    rig_assert(dc <= 64, "cleared prompt bounded across 10x threads: " + c_s.to_string() + " vs " + c_l.to_string())
+    rig_assert(dr <= 64, "refused text bounded across 10x threads: " + r_s.to_string() + " vs " + r_l.to_string())
+    rig_assert(dn <= 64, "need_human reply bounded across 10x threads: " + n_s.to_string() + " vs " + n_l.to_string())
+    rig_assert(df <= 128, "archiveFacts reply bounded across 10x threads: " + f_s.to_string() + " vs " + f_l.to_string())
+  })
+}
+
+// 6. pending-existence.test.ts:64-109,178-253:
+// Pending session enumeration index plan, 2000-row bounded scan, multi-workspace isolation,
+// and restart takeUp with 200 idle sessions + 1 running session.
+fn suite_wave3_pending_existence(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    // (a) EXPLAIN QUERY PLAN + sorted unique enumeration across deliveries & letter_deliveries.
+    let (dir, _path, db) = wave3_fresh_db("pending-exist")
+    rig_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','t1',1)", []).is_ok(), "t1")
+    let _ = db.exec("BEGIN")
+    for n in 1..<2001 {
+      rig_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(1,?1,'s')", [base_codec::json_int(n)]).is_ok(), "d2000")
+    }
+    rig_assert(db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,2001,'z',NULL),(1,2002,'hidden',1)", []).is_ok(), "dz")
+    rig_assert(db.run("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,1,'s',NULL),(1,2,'a',NULL),(1,3,'delivered',1)", []).is_ok(), "ld")
+    let _ = db.exec("COMMIT")
+    let mut plan_d = ""
+    match db.all("EXPLAIN QUERY PLAN SELECT session FROM deliveries INDEXED BY deliveries_pending WHERE delivered_at IS NULL AND session > ?1 ORDER BY session LIMIT 1", [base_codec::json_str("")]) {
+      Ok(rows) => {
+        for r in rows {
+          match sql_db::row_val(r, "detail") { Str(v) => { plan_d = plan_d + " | " + v }; _ => () }
+        }
+      }
+      Err(e) => panic("plan_d: " + e.message)
+    }
+    let mut plan_l = ""
+    match db.all("EXPLAIN QUERY PLAN SELECT session FROM letter_deliveries INDEXED BY letter_deliveries_pending WHERE delivered_at IS NULL AND session > ?1 ORDER BY session LIMIT 1", [base_codec::json_str("")]) {
+      Ok(rows) => {
+        for r in rows {
+          match sql_db::row_val(r, "detail") { Str(v) => { plan_l = plan_l + " | " + v }; _ => () }
+        }
+      }
+      Err(e) => panic("plan_l: " + e.message)
+    }
+    rig_assert(plan_d.contains("deliveries_pending"), "deliveries uses deliveries_pending index: " + plan_d)
+    rig_assert(plan_l.contains("letter_deliveries_pending"), "letter_deliveries uses letter_deliveries_pending index: " + plan_l)
+
+    // Keyset skip loop visits each session once (3 iterations for a, s, z despite 2000 rows for s).
+    let found : Array[String] = []
+    let mut cursor = ""
+    let mut iters = 0
+    while iters < 20 {
+      iters += 1
+      let next_d = match db.first("SELECT session FROM deliveries INDEXED BY deliveries_pending WHERE delivered_at IS NULL AND session > ?1 ORDER BY session LIMIT 1", [base_codec::json_str(cursor)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "session") { Str(v) => Some(v); _ => None }
+        _ => None
+      }
+      let next_l = match db.first("SELECT session FROM letter_deliveries INDEXED BY letter_deliveries_pending WHERE delivered_at IS NULL AND session > ?1 ORDER BY session LIMIT 1", [base_codec::json_str(cursor)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "session") { Str(v) => Some(v); _ => None }
+        _ => None
+      }
+      let picked = match (next_d, next_l) {
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b })
+        (Some(a), None) => Some(a)
+        (None, Some(b)) => Some(b)
+        (None, None) => None
+      }
+      match picked {
+        Some(k) => { found.push(k); cursor = k }
+        None => break
+      }
+    }
+    rig_assert(found.length() == 3 && found[0] == "a" && found[1] == "s" && found[2] == "z", "sorted unique pending sessions [a,s,z], got " + found.join(","))
+    rig_assert(iters == 4, "exact 4 bounded keyset steps for 3 sessions across 2000 rows, got " + iters.to_string())
+    db.close()
+    let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+
+    // (b) Live restart takeUp with 200 idle sessions + 1 pending session only wakes the pending session!
+    let rig1 = HubTestRig::start(w, s)
+    let data = rig1.data
+    let (active_key, active_tid) = rig1.open_chat(runtime="claude", title="pend-active")
+    rig1.stop_keep_dir()
+
+    let db2 = match sql_db::Db::attach(data + "/stillfail.db", 5000) { Ok(d) => d; Err(e) => panic(e.message) }
+    let _ = db2.exec("BEGIN")
+    for i in 0..<200 {
+      let k = "idle-" + i.to_string()
+      let _ = db2.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w',?1,1,1,'ws')", [base_codec::json_str(k)])
+    }
+    let _ = db2.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(?1,1,'8001.0001','message','person','lin@example.com','wake only me',1700000001000)", [base_codec::json_str(active_tid)])
+    let _ = db2.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,1,?2)", [base_codec::json_str(active_tid), base_codec::json_str(active_key)])
+    let _ = db2.exec("COMMIT")
+    db2.close()
+
+    let rig2 = HubTestRig::start_in_dir(w, s, data, initial_wall_ms=1700000002000L, initial_mono_ms=200000L)
+    let tw = rig2.wait_turn()
+    rig_assert(tw.key == active_key && tw.prompt.contains("wake only me"), "only active pending session woke: " + tw.key)
+    rig_assert(rig2.try_wait_turn(timeout_ms=60L).is_none(), "none of 200 idle sessions woke")
+    tw.mark_written()
+    let _ = rig2.mcp_ok(tw.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("ok"))]))
+    tw.complete()
+    rig2.wait_idle(active_key)
+    rig2.close()
+  })
+}

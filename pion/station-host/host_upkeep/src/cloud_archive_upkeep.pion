@@ -1,0 +1,559 @@
+// Cloud archive eviction, restored-station receipt recovery, bounded upkeep cursor, and direct attachment reads
+// (station/src/replica/cloud-archive.ts). Sealing & exclusive file discovery live in `cloud_archive.pion`.
+
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_common"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn CloudArchive::load_manifest(
+  self : CloudArchive,
+  t : station_replica::NormalizedS3Target,
+  r : station_store::CloudReceipt,
+) -> Result[station_replica::CloudManifest, String] {
+  match self.manifests.get(r.manifest_key) {
+    Some(m) => return Ok(m)
+    None => ()
+  }
+  let client = self.client_of(t)
+  let key_bytes = ca_key_bytes(t)?
+  let enc = s3_get_capped(client, r.manifest_key, CLOUD_MANIFEST_MOST + 1048576)?
+  let sealer = if r.origin != "" { r.origin } else { self.cfg.origin }
+  let ctx = station_replica::Sfb1Context::{ ws: r.ws, origin: sealer, logical_path: station_replica::cloud_manifest_logical(r.archive_id) }
+  let plain = station_replica::sfb1_open(key_bytes, ctx, enc)?
+  if crypto::sha256_hex(plain) != r.manifest_sha256 { return Err("the cloud archive's manifest is not the one sealed") }
+  let m = station_replica::parse_cloud_manifest(plain.to_string(), r.conversation_key, r.archive_id)?
+  if self.manifests.length() >= CLOUD_MANIFESTS_KEPT { self.manifests.clear() }
+  self.manifests.set(r.manifest_key, m)
+  Ok(m)
+}
+
+fn CloudArchive::usable_receipt(
+  self : CloudArchive,
+  db : sql_db::Db,
+  anchor : String,
+  conv : station_store::CloudConversation,
+) -> Result[Option[(station_store::CloudReceipt, station_replica::NormalizedS3Target)], String] {
+  let targets = self.targets(true)
+  let receipts = match station_store::cloud_receipts(db, anchor) { Ok(rs) => rs; Err(e) => return Err(e.message) }
+  for r in receipts {
+    for t in targets {
+      if t.id == r.target_id && station_store::receipt_fresh(r, conv) {
+        return Ok(Some((r, t)))
+      }
+    }
+  }
+  Ok(None)
+}
+
+fn CloudArchive::evict_checked(
+  self : CloudArchive,
+  db : sql_db::Db,
+  anchor : String,
+  conv : station_store::CloudConversation,
+  receipt : station_store::CloudReceipt,
+  target : station_replica::NormalizedS3Target,
+) -> Result[Bool, String] {
+  self.active_anchor = anchor
+  let res = self.evict_checked_inner(db, anchor, conv, receipt, target)
+  self.active_anchor = ""
+  res
+}
+
+fn CloudArchive::evict_checked_inner(
+  self : CloudArchive,
+  db : sql_db::Db,
+  anchor : String,
+  conv : station_store::CloudConversation,
+  receipt : station_store::CloudReceipt,
+  target : station_replica::NormalizedS3Target,
+) -> Result[Bool, String] {
+  let snap_evicted_threads = match station_store::cloud_evicted_threads(db, conv.threads) { Ok(ts) => ts; Err(e) => return Err(e.message) }
+  let snap_evicted_sessions : Array[String] = []
+  for m in conv.members { if m.evicted_at.is_some() { snap_evicted_sessions.push(m.key) } }
+  let snap_max_touched = match station_store::cloud_max_touched_at(db, anchor) { Ok(t) => t; Err(e) => return Err(e.message) }
+  let client = self.client_of(target)
+  match station_replica::s3_head_object(client, receipt.manifest_key) {
+    Ok(Some(sz)) if sz > 0L => ()
+    Ok(_) => {
+      // (gone for sure: sealed anew next round, its manifest not taken from memory again; a refusal or no answer below
+      // leaves the receipt as it is)
+      (self.cfg.log_warn)("cloud-archive: manifest missing for " + anchor + " on target " + target.id + "; keeping on disk, marking receipt stale")
+      let _ = self.manifests.remove(receipt.manifest_key)
+      let _ = station_store::cloud_receipt_stale(db, anchor, receipt.target_id)
+      return Ok(false)
+    }
+    Err(e) => {
+      (self.cfg.log_warn)("cloud-archive: manifest HEAD failed for " + anchor + ": " + s3_error_text(e))
+      return Ok(false)
+    }
+  }
+  let manifest = self.load_manifest(target, receipt)?
+  let obj_keys : Array[String] = [manifest.chat_key]
+  for tr in manifest.transcripts {
+    for c in tr.chunks { if !obj_keys.contains(c.key) { obj_keys.push(c.key) } }
+  }
+  for att in manifest.attachments { if !obj_keys.contains(att.key) { obj_keys.push(att.key) } }
+  let missing : Array[String] = []
+  let mut unreached = false
+  for k in obj_keys {
+    (self.cfg.yield_asks)()
+    if self.is_stopping() { return Ok(false) }
+    match station_replica::s3_head_object(client, k) {
+      Ok(Some(_)) => ()
+      Ok(None) => missing.push(k)
+      Err(e) => {
+        (self.cfg.log_warn)("cloud-archive: object HEAD failed for " + anchor + ": " + s3_error_text(e))
+        unreached = true
+        break
+      }
+    }
+  }
+  if unreached || missing.length() > 0 {
+    if missing.length() > 0 {
+      (self.cfg.log_warn)("cloud-archive: " + missing.length().to_string() + " object(s) missing for " + anchor + "; marking receipt stale")
+      let _ = station_store::cloud_objects_gone(db, station_replica::cloud_target_scope(target), missing)
+      let _ = station_store::cloud_receipt_stale(db, anchor, receipt.target_id)
+    }
+    return Ok(false)
+  }
+  let (real_data, files) = self.exclusive_files(db, conv)?
+  let held : Map[String, String] = Map::new()
+  for tr in manifest.transcripts { held.set(tr.path, tr.sha256) }
+  let going : Array[String] = []
+  for f in files {
+    let rel = match ca_relative_under(f.1, real_data) { Some(r) => r; None => continue }
+    let (sha, _) = ca_file_sha256(f.1)?
+    match held.get(rel) {
+      Some(want) if want == sha => going.push(f.1)
+      _ => {
+        (self.cfg.log_warn)("cloud-archive: transcript mismatch for " + anchor + " (" + rel + "); marking receipt stale")
+        let _ = station_store::cloud_receipt_stale(db, anchor, receipt.target_id)
+        return Ok(false)
+      }
+    }
+  }
+  let sent : Map[String, Bool] = Map::new()
+  for a in manifest.attachments { sent.set(a.session + "\n" + a.name + "\n" + a.sha256, true) }
+  let uploads : Array[String] = []
+  for m in conv.members {
+    for file in ca_uploads_of(m.workspace, real_data)? {
+      let (sha, _) = ca_file_sha256(file)?
+      if !sent.contains(m.key + "\n" + ca_basename(file) + "\n" + sha) {
+        (self.cfg.log_warn)("cloud-archive: upload mismatch for " + anchor + " (" + file + "); marking receipt stale")
+        let _ = station_store::cloud_receipt_stale(db, anchor, receipt.target_id)
+        return Ok(false)
+      }
+      uploads.push(file)
+    }
+  }
+  let fresh_targets : Array[String] = []
+  for r in (match station_store::cloud_receipts(db, anchor) { Ok(rs) => rs; Err(e) => return Err(e.message) }) {
+    if r.target_id == receipt.target_id || station_store::receipt_fresh(r, conv) { fresh_targets.push(r.target_id) }
+  }
+  let member_keys : Array[String] = []
+  for m in conv.members { member_keys.push(m.key) }
+  let plan = station_store::CloudEvictPlan::{
+    anchor: anchor,
+    members: member_keys,
+    threads: conv.threads,
+    max_archived_at: conv.max_archived_at,
+    max_n: conv.max_n,
+    targets: fresh_targets,
+    evicted_threads: snap_evicted_threads,
+    evicted_sessions: snap_evicted_sessions,
+    max_touched_at: snap_max_touched,
+  }
+  // Its target as it was checked, read under the lock `PUT /copies/settings` writes `config.json` under, with the
+  // eviction's transaction (config lock, then the store): a target removed or pointed elsewhere meanwhile holds none of
+  // it, and none is removed or given another key between this check and the eviction past its 409.
+  let want_scope = station_replica::cloud_target_scope(target)
+  let evicted = (self.cfg.config_held)(fn() -> Result[Bool, String] {
+    let mut still_same = false
+    for t in self.targets(true) {
+      if t.id == target.id && station_replica::cloud_target_scope(t) == want_scope && t.encryption_key == target.encryption_key {
+        still_same = true
+      }
+    }
+    if !still_same { return Ok(false) }
+    match station_store::cloud_evict(db, plan, (self.cfg.now)()) {
+      Ok(v) => Ok(v)
+      Err(e) => Err(e.message)
+    }
+  })?
+  if !evicted { return Ok(false) }
+  for p in going {
+    match station_sys::realpath(p) {
+      Some(r) if within(r, real_data) => if !station_sys::unlink(p) { (self.cfg.log_warn)("cloud-archive: failed to unlink evicted transcript " + p) }
+      _ => ()
+    }
+  }
+  for p in uploads {
+    match station_sys::realpath(p) {
+      Some(r) if within(r, real_data) => if !station_sys::unlink(p) { (self.cfg.log_warn)("cloud-archive: failed to unlink evicted upload " + p) }
+      _ => ()
+    }
+  }
+  (self.cfg.on_evicted)(conv.threads, member_keys)
+  (self.cfg.log_info)("cloud-archive: evicted " + anchor + " (transcripts=" + going.length().to_string() + ", uploads=" + uploads.length().to_string() + ")")
+  Ok(true)
+}
+
+fn CloudArchive::evict_now(self : CloudArchive, db : sql_db::Db, anchor : String) -> Result[Bool, String] {
+  let conv = match station_store::cloud_conversation(db, anchor) { Ok(c) => c; Err(e) => return Err(e.message) }
+  if conv.blocked.is_some() || conv.wholly { return Ok(false) }
+  match self.usable_receipt(db, anchor, conv)? {
+    Some((r, t)) => self.evict_checked(db, anchor, conv, r, t)
+    None => Ok(false)
+  }
+}
+
+fn CloudArchive::evict_if_due(self : CloudArchive, db : sql_db::Db, anchor : String, now : Int64, days : Int) -> Result[Bool, String] {
+  let conv = match station_store::cloud_conversation(db, anchor) { Ok(c) => c; Err(e) => return Err(e.message) }
+  if conv.blocked.is_some() || conv.wholly { return Ok(false) }
+  if now - conv.max_archived_at < days.to_int64() * CLOUD_DAY_MS { return Ok(false) }
+  for m in conv.members { if (self.cfg.restoring)(m.key) { return Ok(false) } }
+  let (r, t) = match self.usable_receipt(db, anchor, conv)? { Some(p) => p; None => return Ok(false) }
+  match r.touched_at {
+    Some(at) if now - at < CLOUD_BACK_KEEP_MS => return Ok(false)
+    _ => ()
+  }
+  self.evict_checked(db, anchor, conv, r, t)
+}
+
+/// Restored station receipt discovery across `[origin, ...formerly]` with 10-minute cooldown per `(target, ws, origin)`.
+/// Single-flight guarded by `self.recovering` so yielded asks never re-enter or prematurely hit the cooldown.
+fn CloudArchive::recover_receipts(self : CloudArchive, db : sql_db::Db) -> Result[Int, String] {
+  if self.recovering { return Ok(0) }
+  self.recovering = true
+  let res = self.recover_receipts_inner(db)
+  self.recovering = false
+  res
+}
+
+fn CloudArchive::recover_receipts_inner(self : CloudArchive, db : sql_db::Db) -> Result[Int, String] {
+  let raw_wss = match station_store::cloud_unreceipted_ws(db) { Ok(ws) => ws; Err(e) => return Err(e.message) }
+  let wss : Array[String] = []
+  for w in raw_wss {
+    let resolved = if w == "" { (self.cfg.home)() } else { Some(w) }
+    match resolved { Some(r) if !wss.contains(r) => wss.push(r); _ => () }
+  }
+  if wss.length() == 0 { return Ok(0) }
+  let origins : Array[String] = [self.cfg.origin]
+  for f in (self.cfg.formerly)() { if f != "" && !origins.contains(f) { origins.push(f) } }
+  let now = (self.cfg.now)()
+  let mut recovered = 0
+  for t in self.targets(false) {
+    let key_bytes = match ca_key_bytes(t) { Ok(b) => b; Err(e) => { (self.cfg.log_warn)("cloud-archive: recover skipped target " + t.id + ": " + e); continue } }
+    let client = self.client_of(t)
+    let target_scope = station_replica::cloud_target_scope(t)
+    for ws in wss {
+      // Every archive of each conversation over every origin of this target and workspace; of those that hold what the
+      // conversation kept of itself here, the newest (a station it took the place of later sealed one again: that one),
+      // written only where the target has no fresh receipt of it yet.
+      let found : Map[String, Array[station_store::CloudReceipt]] = Map::new()
+      let searched_now : Array[String] = []
+      for origin in origins {
+        (self.cfg.yield_asks)()
+        if self.is_stopping() { return Ok(recovered) }
+        let slot = target_scope + "\n" + ws + "\n" + origin
+        match self.searched.get(slot) {
+          Some(last) if now - last < CLOUD_RECOVER_AGAIN_MS => continue
+          _ => ()
+        }
+        match self.recover_origin(t, client, key_bytes, ws, origin, now, found) {
+          Ok(true) => searched_now.push(slot)
+          Ok(false) => return Ok(recovered)
+          Err(e) => {
+            // (its listing not read now: that origin asked again next time; the others' archives still stand)
+            (self.cfg.log_warn)("cloud-archive: recover for " + t.id + " not listed: " + e)
+          }
+        }
+      }
+      for ckey in found.keys() {
+        let conv = match station_store::cloud_conversation(db, ckey) { Ok(c) => c; Err(_) => continue }
+        if !conv.evicted { continue }
+        // (only an archive that holds what the conversation kept of itself here: its last entry and letter, how far it
+        // was archived; an older one, sealed before it went on, is no archive of it, and a newer one by a clock ahead
+        // that does not hold it stands in front of none that does)
+        let mut best : Option[station_store::CloudReceipt] = None
+        for c in found[ckey] {
+          if !station_store::receipt_fresh(c, conv) { continue }
+          match best { Some(b) if b.uploaded_at >= c.uploaded_at => (); _ => best = Some(c) }
+        }
+        let rec = match best { Some(r) => r; None => continue }
+        let existing = match station_store::cloud_receipts(db, ckey) { Ok(rs) => rs; Err(_) => continue }
+        let mut held = false
+        for e in existing { if e.target_id == t.id && station_store::receipt_fresh(e, conv) { held = true } }
+        if held { continue }
+        match station_store::put_cloud_receipt_if(db, rec, fn(c : station_store::CloudConversation) -> Bool { c.evicted }) {
+          Ok(true) => {
+            recovered = recovered + 1
+            (self.cfg.log_info)("cloud-archive: recovered receipt for " + ckey + " from target " + t.id)
+          }
+          Ok(false) => ()
+          Err(e) => (self.cfg.log_warn)("cloud-archive: recover receipt write failed for " + ckey + ": " + e.message)
+        }
+      }
+      // (searched whole and without a fault: not searched again for a while)
+      for slot in searched_now { self.searched.set(slot, now) }
+    }
+  }
+  Ok(recovered)
+}
+
+/// The manifests `origin` sealed into target `t` for workspace `ws`, each read and checked, every one of a conversation
+/// kept in `found`, at most `CLOUD_RECOVER_MOST` read a listing page at a time. Ok(true): listed whole;
+/// Ok(false): the station is stopping; an error: the listing was not reached (a manifest not read or not opening is
+/// passed over, said).
+fn CloudArchive::recover_origin(
+  self : CloudArchive,
+  t : station_replica::NormalizedS3Target,
+  client : station_replica::S3Client,
+  key_bytes : Bytes,
+  ws : String,
+  origin : String,
+  now : Int64,
+  found : Map[String, Array[station_store::CloudReceipt]],
+) -> Result[Bool, String] {
+  let conv_prefix = station_replica::cloud_archive_base(key_bytes, t.prefix, ws, origin) + "/conv/"
+  let suffix = "/manifest.json.enc"
+  let pass = CloudRecoverPass::{ read: 0, stopped: false }
+  let listed = station_replica::s3_list_prefix_pages(client, conv_prefix, fn(page : Array[String]) -> Bool {
+    for key in page {
+      (self.cfg.yield_asks)()
+      if self.is_stopping() {
+        pass.stopped = true
+        return false
+      }
+      if !key.ends_with(suffix) { continue }
+      if !key.starts_with(conv_prefix) || key.length() <= conv_prefix.length() + suffix.length() { continue }
+      pass.read = pass.read + 1
+      if pass.read > CLOUD_RECOVER_MOST { return false }
+      let archive_id = key.slice(conv_prefix.length(), key.length() - suffix.length())
+      // (one manifest not read is passed over, said, as Node's `#recoverNow` does: the others of the listing still stand)
+      let enc = match s3_get_capped(client, key, CLOUD_MANIFEST_MOST + 1048576) {
+        Ok(b) => b
+        Err(e) => { (self.cfg.log_warn)("cloud-archive: recover manifest read failed (" + key + "): " + e); continue }
+      }
+      let ctx = station_replica::Sfb1Context::{ ws: ws, origin: origin, logical_path: station_replica::cloud_manifest_logical(archive_id) }
+      let plain = match station_replica::sfb1_open(key_bytes, ctx, enc) {
+        Ok(b) => b
+        Err(e) => { (self.cfg.log_warn)("cloud-archive: recover manifest decrypt failed (" + key + "): " + e); continue }
+      }
+      let j = match base_codec::json_parse(plain.to_string()) { Ok(v) => v; Err(_) => continue }
+      let ckey = station_common::json_str_field(j, "conversationKey").unwrap_or("")
+      if ckey == "" { continue }
+      let m = match station_replica::parse_cloud_manifest(plain.to_string(), ckey, archive_id) { Ok(m) => m; Err(_) => continue }
+      if m.ws != ws { continue }
+      if !found.contains(ckey) { found.set(ckey, []) }
+      found[ckey].push(
+        station_store::CloudReceipt::{
+          conversation_key: ckey,
+          target_id: t.id,
+          ws: ws,
+          archive_id: archive_id,
+          manifest_key: key,
+          manifest_sha256: crypto::sha256_hex(plain),
+          max_archived_at: m.max_archived_at,
+          max_n: station_store::parse_max_n(base_codec::json_stringify(m.max_entry_n_json)),
+          has_chat: true,
+          has_transcripts: true,
+          uploaded_at: m.sealed_at,
+          evicted_at: Some(now),
+          touched_at: None,
+          bytes_chat: m.chat_raw_size,
+          bytes_transcripts: 0L,
+          bytes_uploads: 0L,
+          origin: origin,
+        },
+      )
+    }
+    true
+  })
+  if pass.stopped { return Ok(false) }
+  match listed {
+    Ok(_) => ()
+    Err(e) => return Err("listPrefix failed: " + s3_error_text(e))
+  }
+  Ok(true)
+}
+
+struct CloudRecoverPass {
+  mut read : Int
+  mut stopped : Bool
+}
+
+fn CloudArchive::needs_seal(self : CloudArchive, db : sql_db::Db, anchor : String) -> Bool {
+  let conv = match station_store::cloud_conversation(db, anchor) { Ok(c) => c; Err(_) => return false }
+  if conv.blocked.is_some() { return false }
+  let receipts = match station_store::cloud_receipts(db, anchor) { Ok(rs) => rs; Err(_) => return false }
+  if conv.evicted {
+    for r in receipts { if r.evicted_at.is_some() && station_store::receipt_fresh(r, conv) { return false } }
+    return true
+  }
+  for t in self.targets(true) {
+    let mut fresh = false
+    for r in receipts { if r.target_id == t.id && station_store::receipt_fresh(r, conv) { fresh = true } }
+    if !fresh { return true }
+  }
+  false
+}
+
+fn CloudArchive::whole_if_stale(self : CloudArchive, db : sql_db::Db, anchor : String, now : Int64, days : Int) -> Result[Bool, String] {
+  let conv = match station_store::cloud_conversation(db, anchor) { Ok(c) => c; Err(e) => return Err(e.message) }
+  if conv.blocked.is_some() || !conv.evicted { return Ok(false) }
+  if days > 0 && now - conv.max_archived_at < days.to_int64() * CLOUD_DAY_MS { return Ok(false) }
+  let receipts = match station_store::cloud_receipts(db, anchor) { Ok(rs) => rs; Err(e) => return Err(e.message) }
+  for r in receipts { if r.evicted_at.is_some() && station_store::receipt_fresh(r, conv) { return Ok(false) } }
+  self.active_anchor = anchor
+  let res = cloud_bring_back(self.cfg.data, self.cfg.origin, db, self.targets(false), self.cfg.send, (self.cfg.now)(), anchor, true, true)
+  self.active_anchor = ""
+  res?
+  (self.cfg.log_info)("cloud-archive: brought back stale evicted conversation " + anchor + " to re-seal")
+  Ok(true)
+}
+
+fn CloudArchive::seal_if_stale(self : CloudArchive, db : sql_db::Db, anchor : String) -> Result[Bool, String] {
+  let conv = match station_store::cloud_conversation(db, anchor) { Ok(c) => c; Err(e) => return Err(e.message) }
+  if conv.blocked.is_some() || conv.evicted { return Ok(false) }
+  let receipts = match station_store::cloud_receipts(db, anchor) { Ok(rs) => rs; Err(e) => return Err(e.message) }
+  let mut sealed = false
+  for t in self.targets(true) {
+    let mut fresh = false
+    for r in receipts { if r.target_id == t.id && station_store::receipt_fresh(r, conv) { fresh = true } }
+    if fresh { continue }
+    let _ = self.seal(db, anchor, t.id)?
+    sealed = true
+  }
+  Ok(sealed)
+}
+
+/// Bounded round of cloud archive upkeep: recovers restored receipts, drops derived caches, seals stale conversations,
+/// and evicts due conversations, yielding to interactive asks between steps and stopping immediately on cancel.
+fn CloudArchive::upkeep(self : CloudArchive, db : sql_db::Db, now : Int64) -> Result[CloudUpkeepResult, String] {
+  let done = CloudUpkeepResult::{ sealed: 0, evicted: 0 }
+  if self.targets(true).length() == 0 { return Ok(done) }
+  match station_sys::read_dir(self.cfg.data + "/replica") {
+    Some(ns) => {
+      for n in ns { if n.starts_with("cloud-chat-") { let _ = station_sys::unlink(self.cfg.data + "/replica/" + n) } }
+    }
+    None => ()
+  }
+  match self.recover_receipts(db) {
+    Ok(_) => ()
+    Err(e) => (self.cfg.log_warn)("cloud-archive: recover_receipts failed: " + e)
+  }
+  let days = (self.cfg.backup)().evict_archived_after_days
+  let seen : Map[String, Bool] = Map::new()
+  let mut checked = 0
+  let through = now - CLOUD_SEAL_AFTER_MS
+  while true {
+    (self.cfg.yield_asks)()
+    if self.is_stopping() { return Ok(done) }
+    let page = match station_store::cloud_archived_sessions(db, self.cursor, through, limit=64) {
+      Ok(p) => p
+      Err(e) => return Err(e.message)
+    }
+    if page.length() == 0 {
+      self.cursor = None
+      break
+    }
+    for s in page {
+      (self.cfg.yield_asks)()
+      if self.is_stopping() { return Ok(done) }
+      let anchor = sql_db::conversation_of(db, s.key).unwrap_or(s.key)
+      if seen.contains(anchor) {
+        self.cursor = Some(s)
+        continue
+      }
+      if checked >= self.cfg.check_most || (done.sealed >= self.cfg.seal_most && done.evicted >= self.cfg.evict_most) {
+        return Ok(done)
+      }
+      if done.sealed >= self.cfg.seal_most && self.needs_seal(db, anchor) {
+        return Ok(done)
+      }
+      seen.set(anchor, true)
+      checked = checked + 1
+      self.cursor = Some(s)
+      match self.drop_derived_caches(db, anchor) {
+        Ok(_) => ()
+        Err(e) => (self.cfg.log_warn)("cloud-archive: drop_derived_caches failed for " + anchor + ": " + e)
+      }
+      if done.sealed < self.cfg.seal_most {
+        match self.whole_if_stale(db, anchor, now, days) {
+          Ok(true) => done.sealed = done.sealed + 1
+          Ok(false) => ()
+          Err(e) => (self.cfg.log_warn)("cloud-archive: whole_if_stale failed for " + anchor + ": " + e)
+        }
+      }
+      if done.sealed < self.cfg.seal_most {
+        match self.seal_if_stale(db, anchor) {
+          Ok(true) => done.sealed = done.sealed + 1
+          Ok(false) => ()
+          Err(e) => (self.cfg.log_warn)("cloud-archive: seal failed for " + anchor + ": " + e)
+        }
+      }
+      if days > 0 && done.evicted < self.cfg.evict_most {
+        match self.evict_if_due(db, anchor, now, days) {
+          Ok(true) => done.evicted = done.evicted + 1
+          Ok(false) => ()
+          Err(e) => (self.cfg.log_warn)("cloud-archive: evict failed for " + anchor + ": " + e)
+        }
+      }
+    }
+  }
+  Ok(done)
+}
+
+/// Reads a single attachment directly from the cloud archive without writing it to disk (`cloud-archive.ts` `attachment`).
+fn CloudArchive::attachment(self : CloudArchive, db : sql_db::Db, key : String, name : String) -> Result[Option[Bytes], String] {
+  let away = match station_store::cloud_evicted_session(db, key) { Ok(v) => v; Err(e) => return Err(e.message) }
+  if !away { return Ok(None) }
+  let anchor = sql_db::conversation_of(db, key).unwrap_or(key)
+  let existing = match station_store::cloud_receipts(db, anchor) { Ok(rs) => rs; Err(e) => return Err(e.message) }
+  if existing.length() == 0 {
+    match self.recover_receipts(db) {
+      Ok(_) => ()
+      Err(e) => (self.cfg.log_warn)("cloud-archive: attachment recover_receipts failed: " + e)
+    }
+  }
+  let receipts = match station_store::cloud_receipts(db, anchor) { Ok(rs) => rs; Err(e) => return Err(e.message) }
+  let targets = self.targets(false)
+  for r in receipts {
+    if r.evicted_at.is_none() { continue }
+    for t in targets {
+      if t.id != r.target_id { continue }
+      let m = self.load_manifest(t, r)?
+      for a in m.attachments {
+        if a.session == key && a.name == name {
+          let client = self.client_of(t)
+          let key_bytes = ca_key_bytes(t)?
+          let sealer = if r.origin != "" { r.origin } else { self.cfg.origin }
+          let ctx = station_replica::Sfb1Context::{ ws: r.ws, origin: sealer, logical_path: station_replica::cloud_blob_logical(a.sha256) }
+          // (a range at a time, each opened as it comes: no answer past the transport's bound or deadline)
+          let opener = station_replica::Sfb1StreamOpener::new(key_bytes, ctx)?
+          let parts : Array[Bytes] = []
+          let whole = crypto::Sha256::new()
+          station_replica::s3_get_ranges(client, a.key, CLOUD_RANGE_BYTES, fn(enc : Bytes) -> Result[Unit, String] {
+            for plain in opener.push(enc)? {
+              whole.update(plain)
+              parts.push(plain)
+            }
+            Ok(())
+          })?
+          opener.finish()?
+          if whole.finalize_hex() != a.sha256 { return Err("a file in the cloud archive is not the one sent") }
+          let mut total = 0
+          for p in parts { total = total + p.length() }
+          return Ok(Some(bytes_concat(parts, total)))
+        }
+      }
+      return Ok(None)
+    }
+  }
+  Err("this conversation is kept in its cloud archive on an S3/R2 target that is not configured on this station")
+}
